@@ -51,6 +51,26 @@
 //! - **A reservation returns its frame** (BUF-FIXED): a [`FrameReservation`]
 //!   not consumed by the table returns its frame to the free list when it
 //!   is dropped (mutant RESERVATION-LEAK).
+//! - **A held frame latch marks first when its thread panics** (card
+//!   A-3c-B, Work 7; S-STORE §9.2: "the panicking thread makes the mark
+//!   before it releases any latch, pin or the gate it holds"). Every hold of
+//!   a frame latch is a [`LatchShared`] or a [`LatchExclusive`], whichever
+//!   guard owns it ([`SharedGuard`], [`ExclusiveGuard`], [`VictimGuard`],
+//!   [`CreatedPage`], [`HeldPage`], or the pool's own in a load, a creation
+//!   and `try_victim`), and each begins with a `MarkOnDrop` and ends with a
+//!   `BroadcastOnDrop`: unwinding marks, then releases the cell and the
+//!   latch, then broadcasts (§9.2 item 4). A [`Pin`] and a
+//!   [`FrameReservation`] do the same in their own `Drop`. Tests
+//!   `t_poison_before_unlatch_panic`, `t_poison_before_unlatch_mutex`; mutant
+//!   PANIC-UNPOISONED.
+//! - **Every latch acquisition checks the mark before and after** (card
+//!   A-3c-B, Work 5; §9.2 item 2: "Every latch acquisition ... checks the
+//!   mark"). The after-check is what turns away a reader that was queued on
+//!   a latch when the mark was made: its grant comes after the poisoner's
+//!   release (§9.2 item 1), and the check stops it before it reads a byte.
+//!   Test `t_poison_before_unlatch_invariant`; mutant
+//!   LATCH-NO-POSTGRANT-CHECK. The blocking requests go through
+//!   [`Latch::latch_with`], so a hook reports the queueing (Work 9.1).
 
 use core::fmt;
 use core::mem::ManuallyDrop;
@@ -59,10 +79,11 @@ use core::ops::{Deref, DerefMut};
 use nucleus_env::File;
 
 use super::key::PageKey;
-use super::pool::{HookPoint, Pool};
+use super::pool::{BroadcastOnDrop, HookPoint, MarkOnDrop, Pool};
 use super::sync::StdPrimitives;
 use crate::latch::{Latch, LatchGuard, Mode, TryLatch};
 use crate::meta::Ref;
+use crate::poison::{self, ENGINE_INVARIANT};
 use crate::store::StoreError;
 use crate::sync::{Primitives, RwCell, RwCellReadGuard, RwCellWriteGuard};
 
@@ -135,7 +156,8 @@ pub(crate) struct FrameContent {
 /// A-4c0's task-fair [`Latch`] over the backend `P`, with bypass bound
 /// [`FRAME_LATCH_BOUND`] and room for every thread the pool counts, beside
 /// the frame's content in a [`RwCell`]. Its four methods are card A-3a's,
-/// so no caller changed when the inside did.
+/// so no caller changed when the inside did. Card A-3c-B: each takes the
+/// pool the latch belongs to, for the panic protocol of the hold it grants.
 ///
 /// Invariants owned here:
 /// - The latch excludes; the cell excludes nothing by itself and is never
@@ -150,34 +172,47 @@ pub(crate) struct FrameLatch<P: Primitives = StdPrimitives> {
 /// A held shared latch on a frame's content (card A-3b): the cell's shared
 /// borrow, then the latch's guard. The fields drop in declaration order, so
 /// the cell is released before the latch; [`LatchShared::release`] keeps the
-/// same order.
-pub(crate) struct LatchShared<'a, P: Primitives = StdPrimitives> {
+/// same order. Card A-3c-B, Work 7: a `MarkOnDrop` comes first and a
+/// `BroadcastOnDrop` last, so a panicking thread marks, releases, and
+/// broadcasts.
+pub(crate) struct LatchShared<'a, H: File, P: Primitives = StdPrimitives> {
+    /// Marks first when the thread is panicking.
+    _mark: MarkOnDrop<'a, H, P>,
     content: RwCellReadGuard<'a, P, FrameContent>,
     latch: LatchGuard<'a, P>,
+    /// Broadcasts last when the thread is panicking.
+    _bcast: BroadcastOnDrop<'a, H, P>,
 }
 
 /// A held exclusive latch on a frame's content (card A-3b): the cell's
-/// exclusive borrow, then the latch's guard, dropped in that order.
-pub(crate) struct LatchExclusive<'a, P: Primitives = StdPrimitives> {
+/// exclusive borrow, then the latch's guard, dropped in that order, between
+/// the two halves of the panic protocol (card A-3c-B, Work 7).
+pub(crate) struct LatchExclusive<'a, H: File, P: Primitives = StdPrimitives> {
+    /// Marks first when the thread is panicking.
+    _mark: MarkOnDrop<'a, H, P>,
     content: RwCellWriteGuard<'a, P, FrameContent>,
     latch: LatchGuard<'a, P>,
+    /// Broadcasts last when the thread is panicking.
+    _bcast: BroadcastOnDrop<'a, H, P>,
 }
 
-impl<P: Primitives> Deref for LatchShared<'_, P> {
+impl<H: File, P: Primitives> Deref for LatchShared<'_, H, P> {
     type Target = FrameContent;
+
     fn deref(&self) -> &FrameContent {
         &self.content
     }
 }
 
-impl<P: Primitives> Deref for LatchExclusive<'_, P> {
+impl<H: File, P: Primitives> Deref for LatchExclusive<'_, H, P> {
     type Target = FrameContent;
+
     fn deref(&self) -> &FrameContent {
         &self.content
     }
 }
 
-impl<P: Primitives> DerefMut for LatchExclusive<'_, P> {
+impl<H: File, P: Primitives> DerefMut for LatchExclusive<'_, H, P> {
     fn deref_mut(&mut self) -> &mut FrameContent {
         &mut self.content
     }
@@ -185,7 +220,7 @@ impl<P: Primitives> DerefMut for LatchExclusive<'_, P> {
 
 macro_rules! held_latch {
     ($guard:ident) => {
-        impl<P: Primitives> $guard<'_, P> {
+        impl<H: File, P: Primitives> $guard<'_, H, P> {
             /// The hold's stamps (the latch's W2): its arrival's and its
             /// grant's.
             pub(crate) fn stamps(&self) -> (u64, u64) {
@@ -194,14 +229,21 @@ macro_rules! held_latch {
 
             /// Release the hold: the cell's borrow first, then the latch, so
             /// a writer granted at the release instant finds the cell free.
-            /// Returns the latch's release stamp.
+            /// Returns the latch's release stamp. The two halves of the
+            /// panic protocol go with the hold unwound (card A-3c-B): a
+            /// thread that releases by this call is not panicking.
             ///
             /// # Errors
             ///
             /// [`StoreError::Poisoned`] if the latch's internal mutex is
             /// poisoned, in which case the latch is not released.
             pub(crate) fn release(self) -> Result<u64, StoreError> {
-                let Self { content, latch } = self;
+                let Self {
+                    _mark: _,
+                    content,
+                    latch,
+                    _bcast: _,
+                } = self;
                 drop(content);
                 latch.release()
             }
@@ -250,33 +292,46 @@ impl<P: Primitives> FrameLatch<P> {
         })
     }
 
-    /// Take the latch shared, blocking (§5.3), then the cell under the grant.
+    /// Take the latch shared, blocking (§5.3), then the cell under the
+    /// grant. The hold belongs to `pool`, which the panic protocol needs.
+    /// The request goes through [`Latch::latch_with`], so when it is queued
+    /// `on_queued` is called once, holding nothing of the latch, before its
+    /// first wait (card A-3c-B, Work 9.1: the seam that reports a reader
+    /// waiting on the victim's latch).
     ///
     /// # Errors
     ///
     /// [`StoreError::Poisoned`] if the latch or the cell was poisoned;
     /// [`StoreError::Invalid`] if the cell is busy under the grant (F7). In
     /// both cases the latch's guard is dropped, so the latch is released.
-    pub(crate) fn shared(&self) -> Result<LatchShared<'_, P>, StoreError> {
-        let latch = self.latch.latch(Mode::Shared)?;
+    pub(crate) fn shared<'a, H: File, F: FnOnce()>(
+        &'a self,
+        pool: &'a Pool<H, P>,
+        on_queued: F,
+    ) -> Result<LatchShared<'a, H, P>, StoreError> {
+        let latch = self.latch.latch_with(Mode::Shared, on_queued)?;
         match self.content.try_read()? {
-            Some(content) => Ok(LatchShared { content, latch }),
+            Some(content) => Ok(Self::shared_held(pool, content, latch)),
             None => Err(content_busy()),
         }
     }
 
     /// Take the latch exclusively, blocking (§5.3), then the cell under the
-    /// grant.
+    /// grant; as [`FrameLatch::shared`], queueing included.
     ///
     /// # Errors
     ///
     /// [`StoreError::Poisoned`] if the latch or the cell was poisoned;
     /// [`StoreError::Invalid`] if the cell is busy under the grant (F7). In
     /// both cases the latch's guard is dropped.
-    pub(crate) fn exclusive(&self) -> Result<LatchExclusive<'_, P>, StoreError> {
-        let latch = self.latch.latch(Mode::Exclusive)?;
+    pub(crate) fn exclusive<'a, H: File, F: FnOnce()>(
+        &'a self,
+        pool: &'a Pool<H, P>,
+        on_queued: F,
+    ) -> Result<LatchExclusive<'a, H, P>, StoreError> {
+        let latch = self.latch.latch_with(Mode::Exclusive, on_queued)?;
         match self.content.try_write()? {
-            Some(content) => Ok(LatchExclusive { content, latch }),
+            Some(content) => Ok(Self::exclusive_held(pool, content, latch)),
             None => Err(content_busy()),
         }
     }
@@ -288,11 +343,14 @@ impl<P: Primitives> FrameLatch<P> {
     ///
     /// [`StoreError::Poisoned`] if the latch or the cell was poisoned;
     /// [`StoreError::Invalid`] if the cell is busy under the grant (F7).
-    pub(crate) fn try_shared(&self) -> Result<Option<LatchShared<'_, P>>, StoreError> {
+    pub(crate) fn try_shared<'a, H: File>(
+        &'a self,
+        pool: &'a Pool<H, P>,
+    ) -> Result<Option<LatchShared<'a, H, P>>, StoreError> {
         match self.latch.try_latch(Mode::Shared)? {
             TryLatch::Refused(_) => Ok(None),
             TryLatch::Granted(latch) => match self.content.try_read()? {
-                Some(content) => Ok(Some(LatchShared { content, latch })),
+                Some(content) => Ok(Some(Self::shared_held(pool, content, latch))),
                 None => Err(content_busy()),
             },
         }
@@ -305,13 +363,45 @@ impl<P: Primitives> FrameLatch<P> {
     ///
     /// [`StoreError::Poisoned`] if the latch or the cell was poisoned;
     /// [`StoreError::Invalid`] if the cell is busy under the grant (F7).
-    pub(crate) fn try_exclusive(&self) -> Result<Option<LatchExclusive<'_, P>>, StoreError> {
+    pub(crate) fn try_exclusive<'a, H: File>(
+        &'a self,
+        pool: &'a Pool<H, P>,
+    ) -> Result<Option<LatchExclusive<'a, H, P>>, StoreError> {
         match self.latch.try_latch(Mode::Exclusive)? {
             TryLatch::Refused(_) => Ok(None),
             TryLatch::Granted(latch) => match self.content.try_write()? {
-                Some(content) => Ok(Some(LatchExclusive { content, latch })),
+                Some(content) => Ok(Some(Self::exclusive_held(pool, content, latch))),
                 None => Err(content_busy()),
             },
+        }
+    }
+
+    /// A shared hold of a grant the latch gave, with the cell's borrow and
+    /// the two halves of the panic protocol.
+    fn shared_held<'a, H: File>(
+        pool: &'a Pool<H, P>,
+        content: RwCellReadGuard<'a, P, FrameContent>,
+        latch: LatchGuard<'a, P>,
+    ) -> LatchShared<'a, H, P> {
+        LatchShared {
+            _mark: MarkOnDrop { pool },
+            content,
+            latch,
+            _bcast: BroadcastOnDrop { pool },
+        }
+    }
+
+    /// An exclusive hold of a grant the latch gave, as [`Self::shared_held`].
+    fn exclusive_held<'a, H: File>(
+        pool: &'a Pool<H, P>,
+        content: RwCellWriteGuard<'a, P, FrameContent>,
+        latch: LatchGuard<'a, P>,
+    ) -> LatchExclusive<'a, H, P> {
+        LatchExclusive {
+            _mark: MarkOnDrop { pool },
+            content,
+            latch,
+            _bcast: BroadcastOnDrop { pool },
         }
     }
 
@@ -339,8 +429,8 @@ impl<P: Primitives> FrameLatch<P> {
     /// A failed read, which only a poisoned or busy latch or cell gives,
     /// answers `fallback`, the length the pool built its buffers with: the
     /// store is then failed (§9.2), and the report is no longer R-1's.
-    pub(crate) fn page_len(&self, fallback: usize) -> usize {
-        match self.shared() {
+    pub(crate) fn page_len<H: File>(&self, pool: &Pool<H, P>, fallback: usize) -> usize {
+        match self.shared(pool, || {}) {
             Ok(held) => held.bytes.len(),
             Err(_) => fallback,
         }
@@ -352,6 +442,10 @@ impl<P: Primitives> FrameLatch<P> {
 /// under [`Pin::key`] (BUF-PINNED-STAYS). It takes no latch; its `latch_*`
 /// methods do, and their guards borrow it. The backend `P` is the pool's
 /// (card A-3b, Work 5).
+///
+/// Card A-3c-B (S-STORE §9.2 item 2: "every gate and pin acquisition checks
+/// the mark"): each `latch_*` method checks the mark before its request and
+/// again once the latch is granted, releasing the latch at once on a mark.
 pub struct Pin<'p, H: File, P: Primitives = StdPrimitives> {
     pool: &'p Pool<H, P>,
     frame: FrameId,
@@ -397,22 +491,72 @@ impl<'p, H: File, P: Primitives> Pin<'p, H, P> {
         self.frame
     }
 
+    /// A latch request's common part (card A-3c-B, Work 5 and 9.1): the mark
+    /// is checked before anything is requested, the request announces
+    /// itself, and `take` makes it under the pool's `f`'s latch, passing the
+    /// pool along for the panic protocol of the hold it grants. The latch
+    /// methods of the frame are A-4c0's and A-3b's and may not name the
+    /// store's poison (the sync layer's F1), so their `Poisoned` and `Invalid`
+    /// are raised here, by the `Pin` method on return.
+    fn request<T>(
+        &self,
+        take: impl FnOnce(&'p Pool<H, P>, &'p FrameLatch<P>) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        let pool = self.pool;
+        // Work 5: before.
+        pool.poison.check()?;
+        pool.fire_wb(HookPoint::LatchTaking, self.key, self.frame);
+        let latch = pool.own(pool.latch(self.frame))?;
+        pool.own(take(pool, latch))
+    }
+
+    /// The queueing report of a blocking request (card A-3c-B, Work 9.1):
+    /// made from the latch's own wait, when the arrival is queued, holding
+    /// nothing of the latch.
+    fn queued(&self) -> impl FnOnce() + '_ {
+        move || {
+            self.pool
+                .fire_wb(HookPoint::LatchQueued, self.key, self.frame);
+        }
+    }
+
+    /// A blocking shared request, with Work 5's after-check: a latch granted
+    /// on a marked store is released before the error returns.
+    fn take_shared(&self) -> Result<SharedGuard<'_, H, P>, StoreError> {
+        let content = self
+            .pool
+            .stop_if_marked(self.request(|pool, latch| latch.shared(pool, self.queued()))?)?;
+        Ok(SharedGuard {
+            content,
+            key: self.key,
+            frame: self.frame,
+        })
+    }
+
+    /// A blocking exclusive request, as [`Pin::take_shared`].
+    fn take_exclusive(&self) -> Result<ExclusiveGuard<'_, H, P>, StoreError> {
+        let content = self
+            .pool
+            .stop_if_marked(self.request(|pool, latch| latch.exclusive(pool, self.queued()))?)?;
+        Ok(ExclusiveGuard {
+            content,
+            pool: self.pool,
+            key: self.key,
+            frame: self.frame,
+        })
+    }
+
     /// Latch the frame shared, blocking (§5.3).
     ///
     /// # Errors
     ///
     /// [`StoreError::Poisoned`] if the latch was poisoned;
     /// [`StoreError::Invalid`] if the frame's content cell is busy under the
-    /// latch's grant, an engine invariant violation (F7).
-    pub fn latch_shared(&self) -> Result<SharedGuard<'_, P>, StoreError> {
-        self.pool
-            .fire_wb(super::pool::HookPoint::LatchTaking, self.key, self.frame);
-        let content = self.pool.latch(self.frame)?.shared()?;
-        Ok(SharedGuard {
-            content,
-            key: self.key,
-            frame: self.frame,
-        })
+    /// latch's grant, an engine invariant violation (F7);
+    /// [`StoreError::Stopped`] once a failure was marked, before the request
+    /// or after a grant (card A-3c-B).
+    pub fn latch_shared(&self) -> Result<SharedGuard<'_, H, P>, StoreError> {
+        self.take_shared()
     }
 
     /// Latch the frame exclusively, blocking (§5.3).
@@ -421,17 +565,11 @@ impl<'p, H: File, P: Primitives> Pin<'p, H, P> {
     ///
     /// [`StoreError::Poisoned`] if the latch was poisoned;
     /// [`StoreError::Invalid`] if the frame's content cell is busy under the
-    /// latch's grant (F7).
+    /// latch's grant (F7);
+    /// [`StoreError::Stopped`] once a failure was marked, before the request
+    /// or after a grant (card A-3c-B).
     pub fn latch_exclusive(&self) -> Result<ExclusiveGuard<'_, H, P>, StoreError> {
-        self.pool
-            .fire_wb(super::pool::HookPoint::LatchTaking, self.key, self.frame);
-        let content = self.pool.latch(self.frame)?.exclusive()?;
-        Ok(ExclusiveGuard {
-            content,
-            pool: self.pool,
-            key: self.key,
-            frame: self.frame,
-        })
+        self.take_exclusive()
     }
 
     /// Latch the frame shared if that does not block; `Ok(None)` if it would
@@ -441,19 +579,16 @@ impl<'p, H: File, P: Primitives> Pin<'p, H, P> {
     ///
     /// [`StoreError::Poisoned`] if the latch was poisoned;
     /// [`StoreError::Invalid`] if the frame's content cell is busy under the
-    /// latch's grant (F7).
-    pub fn try_latch_shared(&self) -> Result<Option<SharedGuard<'_, P>>, StoreError> {
-        self.pool
-            .fire_wb(super::pool::HookPoint::LatchTaking, self.key, self.frame);
-        Ok(self
-            .pool
-            .latch(self.frame)?
-            .try_shared()?
-            .map(|content| SharedGuard {
-                content,
-                key: self.key,
-                frame: self.frame,
-            }))
+    /// latch's grant (F7);
+    /// [`StoreError::Stopped`] once a failure was marked.
+    pub fn try_latch_shared(&self) -> Result<Option<SharedGuard<'_, H, P>>, StoreError> {
+        let content = self.request(|pool, latch| latch.try_shared(pool))?;
+        let content = self.pool.stop_if_marked(content)?;
+        Ok(content.map(|content| SharedGuard {
+            content,
+            key: self.key,
+            frame: self.frame,
+        }))
     }
 
     /// Latch the frame exclusively if that does not block; `Ok(None)` if it
@@ -463,53 +598,94 @@ impl<'p, H: File, P: Primitives> Pin<'p, H, P> {
     ///
     /// [`StoreError::Poisoned`] if the latch was poisoned;
     /// [`StoreError::Invalid`] if the frame's content cell is busy under the
-    /// latch's grant (F7).
+    /// latch's grant (F7);
+    /// [`StoreError::Stopped`] once a failure was marked.
     pub fn try_latch_exclusive(&self) -> Result<Option<ExclusiveGuard<'_, H, P>>, StoreError> {
-        self.pool
-            .fire_wb(super::pool::HookPoint::LatchTaking, self.key, self.frame);
-        Ok(self
-            .pool
-            .latch(self.frame)?
-            .try_exclusive()?
-            .map(|content| ExclusiveGuard {
-                content,
-                pool: self.pool,
-                key: self.key,
-                frame: self.frame,
-            }))
+        let content = self.request(|pool, latch| latch.try_exclusive(pool))?;
+        let content = self.pool.stop_if_marked(content)?;
+        Ok(content.map(|content| ExclusiveGuard {
+            content,
+            pool: self.pool,
+            key: self.key,
+            frame: self.frame,
+        }))
+    }
+
+    /// Take the frame's exclusive latch and keep it with the pin, as one
+    /// value (card A-3c-B, Work 3.4; OP-B2): the latch is taken exactly as
+    /// [`Pin::latch_exclusive`] takes it, with the mark checked before the
+    /// request and again after the grant, and is owned together with the
+    /// pin, so [`Pool::fail_stop`] can be given both and release the latch
+    /// before the pin's count.
+    ///
+    /// # Errors
+    ///
+    /// As [`Pin::latch_exclusive`]; the pin's count is lowered by its drop.
+    pub fn into_exclusive(self) -> Result<HeldPage<'p, H, P>, StoreError> {
+        let pool = self.pool;
+        // Work 5: before.
+        pool.poison.check()?;
+        pool.fire_wb(HookPoint::LatchTaking, self.key, self.frame);
+        let latch = pool.own(pool.latch(self.frame))?;
+        let taken = pool.own(latch.exclusive(pool, self.queued()))?;
+        // Work 5: after.
+        let content = pool.stop_if_marked(taken)?;
+        let latch = ExclusiveGuard::held(content, pool, self.key, self.frame);
+        Ok(HeldPage { latch, pin: self })
     }
 }
 
 impl<H: File, P: Primitives> Drop for Pin<'_, H, P> {
     /// Lower the count under the table mutex; a count already 0, impossible by
-    /// construction, stays 0. A `Resident` frame whose last count leaves
+    /// construction, stays 0 and is raised as an engine invariant violation
+    /// (card A-3c-B). A `Resident` frame whose last count leaves
     /// becomes unheld here (U1, card A-3b-0, Work 4), still under that
     /// mutex, so an acquisition waiting for an unpin wakes. Then fire
     /// `Unpinned`. Never panics.
     ///
-    /// The sync layer has no way into a poisoned mutex (card A-3b, Work 5),
-    /// so on a table mutex a panic poisoned this leaves the count where it is
-    /// and returns: the frame stays counted, the pool is unusable, and that
-    /// is right, since the panic poisoned the store (S-STORE §9.2) and
-    /// A-3c's mark fails every later call.
+    /// Card A-3c-B: a thread that is panicking makes the mark first and
+    /// broadcasts last (Work 7). On a table mutex a panic poisoned
+    /// ([`Pool::lock_table_or_stop`], Work 3.8; follow-up A-3b-F5) the
+    /// poison's error is raised, XX000, the mark made if none was, and the
+    /// broadcast is made before this returns leaving the count where it is:
+    /// the store is failed (S-STORE §9.2), and every later call says so.
     fn drop(&mut self) {
+        // Work 7, step (1).
+        let panicking = poison::thread_panicking();
+        if panicking {
+            self.pool.poison.mark(ENGINE_INVARIANT);
+        }
         {
-            let mut t = match self.pool.lock_table() {
+            let mut t = match self.pool.lock_table_or_stop() {
                 Ok(t) => t,
                 Err(_) => return,
             };
             let mut last = false;
+            let mut uncounted = false;
             if let Ok(m) = t.meta_mut(self.frame) {
                 if m.state == FrameState::Resident && m.pins == 1 {
                     m.pins = 0;
                     last = true;
                 } else {
+                    uncounted = m.pins == 0;
                     m.pins = m.pins.saturating_sub(1);
                 }
+            }
+            if uncounted {
+                // Raised while the mutex is held: the mark is made before
+                // it is released.
+                let _ = self.pool.raise_own(StoreError::Internal(format!(
+                    "a Pin on frame {} dropped with its count already 0",
+                    self.frame.0
+                )));
             }
             if last {
                 self.pool.became_unheld(&mut t);
             }
+        }
+        // Work 7, step (3).
+        if panicking {
+            self.pool.broadcast();
         }
         if self.hooks {
             self.pool.fire(HookPoint::Unpinned, self.key, self.frame);
@@ -528,13 +704,13 @@ impl<H: File, P: Primitives> fmt::Debug for Pin<'_, H, P> {
 
 /// A shared latch on a pinned frame (§5.3), borrowing its [`Pin`]. It reads
 /// as the whole page.
-pub struct SharedGuard<'a, P: Primitives = StdPrimitives> {
-    content: LatchShared<'a, P>,
+pub struct SharedGuard<'a, H: File, P: Primitives = StdPrimitives> {
+    content: LatchShared<'a, H, P>,
     key: PageKey,
     frame: FrameId,
 }
 
-impl<P: Primitives> SharedGuard<'_, P> {
+impl<H: File, P: Primitives> SharedGuard<'_, H, P> {
     /// The page's key (§5.1).
     pub fn key(&self) -> PageKey {
         self.key
@@ -581,14 +757,14 @@ impl<P: Primitives> SharedGuard<'_, P> {
     }
 }
 
-impl<P: Primitives> Deref for SharedGuard<'_, P> {
+impl<H: File, P: Primitives> Deref for SharedGuard<'_, H, P> {
     type Target = [u8];
     fn deref(&self) -> &[u8] {
         &self.content.bytes
     }
 }
 
-impl<P: Primitives> fmt::Debug for SharedGuard<'_, P> {
+impl<H: File, P: Primitives> fmt::Debug for SharedGuard<'_, H, P> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SharedGuard")
             .field("key", &self.key)
@@ -602,7 +778,7 @@ impl<P: Primitives> fmt::Debug for SharedGuard<'_, P> {
 /// caller mutates the bytes only after [`ExclusiveGuard::mark_dirty`]
 /// returns `Ok` (A-7a's `write_guard` calls it).
 pub struct ExclusiveGuard<'a, H: File, P: Primitives = StdPrimitives> {
-    content: LatchExclusive<'a, P>,
+    content: LatchExclusive<'a, H, P>,
     pool: &'a Pool<H, P>,
     key: PageKey,
     frame: FrameId,
@@ -611,7 +787,7 @@ pub struct ExclusiveGuard<'a, H: File, P: Primitives = StdPrimitives> {
 impl<'a, H: File, P: Primitives> ExclusiveGuard<'a, H, P> {
     /// A guard over a latch already held on `frame`, a frame of `key`.
     pub(crate) fn held(
-        content: LatchExclusive<'a, P>,
+        content: LatchExclusive<'a, H, P>,
         pool: &'a Pool<H, P>,
         key: PageKey,
         frame: FrameId,
@@ -674,8 +850,8 @@ impl<'a, H: File, P: Primitives> ExclusiveGuard<'a, H, P> {
     ///
     /// # Errors
     /// [`StoreError::Invalid`] on a freed page (§4.2: "Nothing mutates a
-    /// freed page"; only a creation of its key remakes it); the page is then
-    /// unchanged.
+    /// freed page"; only a creation of its key remakes it), raised (XX000,
+    /// card A-3c-B); the page is then unchanged.
     pub fn mark_dirty(&mut self, epoch: u32) -> Result<(), StoreError> {
         self.pool
             .mark_dirty_frame(&mut self.content, self.key, self.frame, epoch)
@@ -734,6 +910,71 @@ impl<H: File, P: Primitives> fmt::Debug for ExclusiveGuard<'_, H, P> {
     }
 }
 
+/// A pin that owns its page's exclusive latch (card A-3c-B, Work 3.4; Notes
+/// OP-B2): what [`Pin::into_exclusive`] gives, for an operation that ends
+/// through [`Pool::fail_stop`] and must hand it the page's latch and its pin
+/// as one value. The latch is declared before the pin, so it drops first
+/// (A-3a's [`CreatedPage`] shape): the latch is released before the pin's
+/// count is lowered, in a drop and in a `fail_stop` alike.
+pub struct HeldPage<'p, H: File, P: Primitives = StdPrimitives> {
+    // Declared first, so it drops first: the latch is released before the
+    // pin's count is lowered.
+    latch: ExclusiveGuard<'p, H, P>,
+    pin: Pin<'p, H, P>,
+}
+
+impl<H: File, P: Primitives> HeldPage<'_, H, P> {
+    /// The page's key (§5.1).
+    pub fn key(&self) -> PageKey {
+        self.pin.key()
+    }
+
+    /// The latched frame (§5.3).
+    pub fn frame(&self) -> FrameId {
+        self.pin.frame()
+    }
+
+    /// The frame's content epoch (§1).
+    pub fn content_epoch(&self) -> u32 {
+        self.latch.content_epoch()
+    }
+
+    /// Whether the page is dirty (§5.2).
+    pub fn is_dirty(&self) -> bool {
+        self.latch.is_dirty()
+    }
+
+    /// As [`ExclusiveGuard::mark_dirty`] (§5.6).
+    ///
+    /// # Errors
+    /// [`StoreError::Invalid`] on a freed page.
+    pub fn mark_dirty(&mut self, epoch: u32) -> Result<(), StoreError> {
+        self.latch.mark_dirty(epoch)
+    }
+}
+
+impl<H: File, P: Primitives> Deref for HeldPage<'_, H, P> {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.latch
+    }
+}
+
+impl<H: File, P: Primitives> DerefMut for HeldPage<'_, H, P> {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        &mut self.latch
+    }
+}
+
+impl<H: File, P: Primitives> fmt::Debug for HeldPage<'_, H, P> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HeldPage")
+            .field("key", &self.pin.key())
+            .field("frame", &self.pin.frame())
+            .finish()
+    }
+}
+
 /// `mark_dirty`'s flag, after [`super::Pool::mark_dirty_frame`] took the
 /// page's §4.1 pin where its clean-to-dirty transition needs one (card A-3c,
 /// Work 6.2).
@@ -756,7 +997,8 @@ pub(crate) fn set_dirty(
 /// [`Pin`] with the frame's exclusive latch held, so no other thread reads
 /// the page before its creator releases that latch (BUF-BORN-LATCHED). It
 /// has [`ExclusiveGuard`]'s methods, and [`CreatedPage::release`] gives back
-/// the pin.
+/// the pin. Card A-3c-B, Work 7: the latch it holds carries the panic
+/// protocol, and the pin under it its own.
 pub struct CreatedPage<'p, H: File, P: Primitives = StdPrimitives> {
     // Declared first, so it drops first: the latch is released before the
     // pin's count is lowered.
@@ -890,20 +1132,38 @@ impl<'p, H: File, P: Primitives> FrameReservation<'p, H, P> {
 impl<H: File, P: Primitives> Drop for FrameReservation<'_, H, P> {
     /// Return the frame to the free list (`Free`, key and freed flag
     /// cleared), under the table mutex. A frame that returns becomes unheld
-    /// here (U2, card A-3b-0, Work 4), still under that mutex. Never panics:
-    /// on a poisoned table mutex it returns and the frame stays `Reserved`.
+    /// here (U2, card A-3b-0, Work 4), still under that mutex. Never panics.
+    ///
+    /// Card A-3c-B: a thread that is panicking makes the mark first and
+    /// broadcasts last (Work 7). On a table mutex a panic poisoned the
+    /// poison's error is raised (XX000) and broadcast (Work 3.8), and the
+    /// frame stays `Reserved`, as when the release below fails; a failed
+    /// release is raised too, as an engine invariant violation (XX000), with
+    /// the mark made before the mutex is released.
     fn drop(&mut self) {
-        // A table mutex a panic poisoned cannot be taken (card A-3b, Work 5):
-        // the frame stays `Reserved`, as when the release below fails, and
-        // the store is poisoned (S-STORE §9.2).
-        let mut t = match self.pool.lock_table() {
-            Ok(t) => t,
-            Err(_) => return,
-        };
-        // Only an engine bug fails this, and `drop` cannot report it: the
-        // frame then stays `Reserved`, which `Pool::stats` shows.
-        if t.release(self.frame).is_ok() {
-            self.pool.became_unheld(&mut t);
+        // Work 7, step (1).
+        let panicking = poison::thread_panicking();
+        if panicking {
+            self.pool.poison.mark(ENGINE_INVARIANT);
+        }
+        {
+            let mut t = match self.pool.lock_table_or_stop() {
+                Ok(t) => t,
+                Err(_) => return,
+            };
+            // Only an engine bug fails the release, and `drop` cannot report
+            // it: the frame then stays `Reserved`, which `Pool::stats` shows.
+            if let Err(e) = t.release(self.frame) {
+                let _ = self.pool.raise_own(StoreError::Internal(format!(
+                    "a frame reservation's release failed: {e}"
+                )));
+            } else {
+                self.pool.became_unheld(&mut t);
+            }
+        }
+        // Work 7, step (3).
+        if panicking {
+            self.pool.broadcast();
         }
     }
 }
@@ -920,9 +1180,11 @@ impl<H: File, P: Primitives> fmt::Debug for FrameReservation<'_, H, P> {
 /// `Pool::try_victim` (S-STORE §5.2: "The evictor takes victims with
 /// `try_latch` and never blocks on a victim"). It reads and writes as the
 /// whole page, for sealing; [`VictimGuard::remove_from_table`] takes the
-/// frame out of the page table if it is still unpinned and clean.
+/// frame out of the page table if it is still unpinned and clean. It has no
+/// `Drop` of its own, since `remove_from_table` takes it apart; the latch it
+/// holds carries the panic protocol (card A-3c-B, Work 7).
 pub struct VictimGuard<'p, H: File, P: Primitives = StdPrimitives> {
-    content: LatchExclusive<'p, P>,
+    content: LatchExclusive<'p, H, P>,
     pool: &'p Pool<H, P>,
     key: PageKey,
     frame: FrameId,
@@ -932,7 +1194,7 @@ impl<'p, H: File, P: Primitives> VictimGuard<'p, H, P> {
     /// A victim guard over `content`, the exclusive latch of `frame`, which
     /// the caller found `Resident` under `key` with no count.
     pub(crate) fn latched(
-        content: LatchExclusive<'p, P>,
+        content: LatchExclusive<'p, H, P>,
         pool: &'p Pool<H, P>,
         key: PageKey,
         frame: FrameId,
@@ -986,7 +1248,9 @@ impl<'p, H: File, P: Primitives> VictimGuard<'p, H, P> {
     /// reference names its new home). Fires `Pinned` holding the latch.
     ///
     /// # Errors
-    /// [`StoreError::Invalid`] if the count is at `u64::MAX` (BUF-NO-WRAP).
+    /// [`StoreError::Invalid`] if the count is at `u64::MAX` (BUF-NO-WRAP);
+    /// [`StoreError::Stopped`] once a failure was marked (card A-3c-B, Work
+    /// 5: the mark is checked before and after the count).
     pub fn pin_frame(&self) -> Result<Pin<'p, H, P>, StoreError> {
         self.pool.pin_latched_victim(self.frame, self.key)
     }

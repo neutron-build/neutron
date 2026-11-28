@@ -40,6 +40,18 @@
 //! Tests `lpid_table`, `t_freeset_lock_order`, `t_freeset_lock_order_boundary`;
 //! mutants ALLOC-RETRY-LOWEST, WB-LPID-SPLIT-HOLD, WB-LPID-EMPTIED-TAKES,
 //! FREESET-LOCK-IO, FREESET-LOCK-INVERT.
+//!
+//! Card A-3c-B (fail-stop, S-STORE §9.2: "an LPID free" and a tree mutation
+//! are gated operations): an allocation and a free check the mark before
+//! they lock and again under the free-set lock, through the state's own
+//! clone of the pool's mark (Work 5); an allocation checks it once more
+//! after its residency pins are taken and before it commits, giving the pins
+//! back on one. Every error of L1–L3 is raised with an operation's context
+//! before the lock is released (Work 4), so each refusal, XX000, poisons
+//! (test `refusals_poison`). The free-set lock's guard carries the panic
+//! protocol's two halves around its mutex (Work 7). Tests `refusals_poison`,
+//! `poison_checks_every_acquisition`; mutants ALLOC-LPIDS-NO-CHECK,
+//! REFUSAL-ACCEPTED.
 
 use core::ops::{Deref, DerefMut};
 
@@ -49,9 +61,10 @@ use super::bitmap::Bitmap;
 use super::frame::Pin;
 use super::gate::GateHold;
 use super::key::PageKey;
-use super::pool::{FireOnDrop, HookPoint, Pool};
-use super::sync::{MutexGuard, Primitives, StdPrimitives};
+use super::pool::{BroadcastOnDrop, FireOnDrop, HookPoint, MarkOnDrop, Pool};
+use super::sync::{Arc, MutexGuard, Primitives, StdPrimitives};
 use super::wb::{NO_FRAME, NO_KEY};
+use crate::poison::{Context, Poison};
 use crate::store::StoreError;
 
 /// The most LPIDs one call takes (card A-3c, Work 5): a split cascading
@@ -61,11 +74,14 @@ pub(crate) const MAX_LPIDS_AT_ONCE: usize = 64;
 
 /// The LPID bitmap and `next_lpid`, under the free-set lock.
 #[derive(Debug)]
-pub(crate) struct LpidState {
+pub(crate) struct LpidState<P: Primitives> {
     /// One past the highest LPID ever allocated (§2.2 `next_lpid`).
     pub(crate) next_lpid: u64,
     /// Bit `x` set = LPID `x` free, for `1 ≤ x < next_lpid` (§4.3).
     pub(crate) free: Bitmap,
+    /// The pool's poison mark (card A-3c-B, Work 3.1), read under the lock
+    /// after it is taken: an allocation or a free holds nothing else.
+    pub(crate) poison: Arc<Poison<P>>,
 }
 
 /// The allocator's counters (the diagnostics of Work 5).
@@ -121,22 +137,28 @@ impl<H: File, P: Primitives> core::fmt::Debug for LpidAlloc<'_, H, P> {
 
 /// The guard of the free-set lock (Work 10): it fires `FreesetUnlocked`
 /// after it unlocks. Its fields drop in order: the mutex first, then the
-/// hook.
+/// hook. Card A-3c-B, Work 7: a `MarkOnDrop` comes first and a
+/// `BroadcastOnDrop` last, so a panicking thread marks, releases the lock,
+/// and broadcasts.
 pub(crate) struct FreesetGuard<'a, H: File, P: Primitives> {
-    inner: MutexGuard<'a, P, LpidState>,
+    /// Marks first when the thread is panicking.
+    _mark: MarkOnDrop<'a, H, P>,
+    inner: MutexGuard<'a, P, LpidState<P>>,
     _fire: FireOnDrop<'a, H, P, true>,
+    /// Broadcasts last when the thread is panicking.
+    _bcast: BroadcastOnDrop<'a, H, P>,
 }
 
 impl<H: File, P: Primitives> Deref for FreesetGuard<'_, H, P> {
-    type Target = LpidState;
+    type Target = LpidState<P>;
 
-    fn deref(&self) -> &LpidState {
+    fn deref(&self) -> &LpidState<P> {
         &self.inner
     }
 }
 
 impl<H: File, P: Primitives> DerefMut for FreesetGuard<'_, H, P> {
-    fn deref_mut(&mut self) -> &mut LpidState {
+    fn deref_mut(&mut self) -> &mut LpidState<P> {
         &mut self.inner
     }
 }
@@ -203,7 +225,12 @@ impl Scratch {
 
 /// The lowest free LPID from `from` on whose MapLeaf is not in
 /// `held_sorted`, if any.
-fn first_outside_held(st: &LpidState, held_sorted: &[u64], f: u64, from: u64) -> Option<u64> {
+fn first_outside_held<P: Primitives>(
+    st: &LpidState<P>,
+    held_sorted: &[u64],
+    f: u64,
+    from: u64,
+) -> Option<u64> {
     let mut at = st.free.first_set_in(from.max(1), st.next_lpid);
     while let Some(x) = at {
         if held_sorted.binary_search(&(x / f)).is_err() {
@@ -240,8 +267,8 @@ fn need_leaf(need: &mut Vec<u64>, leaf: u64) {
 /// state is not changed until [`commit`]. One function on `LpidState` and
 /// the caller's residency answer, so that `wb_unit.rs`'s exhaustive table
 /// drives the same code through the pool (Work 14.1).
-fn plan(
-    st: &LpidState,
+fn plan<P: Primitives>(
+    st: &LpidState<P>,
     f: u64,
     n: usize,
     held: &[u64],
@@ -328,7 +355,7 @@ fn plan(
 /// every one taken from it. The highest of those need not come last: L3
 /// takes L1's candidates from `next_lpid` on before the free LPIDs below it.
 /// Called with the free-set lock held.
-fn commit(st: &mut LpidState, lpids: &[u64]) -> Result<(), StoreError> {
+fn commit<P: Primitives>(st: &mut LpidState<P>, lpids: &[u64]) -> Result<(), StoreError> {
     let old_next = st.next_lpid;
     for &x in lpids {
         if x < old_next {
@@ -352,11 +379,16 @@ impl<H: File, P: Primitives> Pool<H, P> {
     pub(crate) fn lock_freeset(&self) -> Result<FreesetGuard<'_, H, P>, StoreError> {
         self.fire(HookPoint::FreesetLocking, NO_KEY, NO_FRAME);
         let inner = self.lpid_state()?.lock().map_err(|_| {
-            StoreError::Poisoned("the free-set lock was poisoned by a panic".into())
+            self.raise(
+                StoreError::Poisoned("the free-set lock was poisoned by a panic".into()),
+                Context::Operation,
+            )
         })?;
         Ok(FreesetGuard {
+            _mark: MarkOnDrop { pool: self },
             inner,
             _fire: FireOnDrop { pool: self },
+            _bcast: BroadcastOnDrop { pool: self },
         })
     }
 
@@ -378,39 +410,52 @@ impl<H: File, P: Primitives> Pool<H, P> {
     /// [`StoreError::Invalid`] on a pool without write-back, or for `n`
     /// outside `1..=64`; [`StoreError::OutOfMemory`] if a result buffer
     /// cannot be reserved before the lock (nothing is taken);
-    /// [`StoreError::Poisoned`] if a mutex was poisoned.
+    /// [`StoreError::Poisoned`] if a mutex was poisoned. Card A-3c-B: each
+    /// is raised as a gated operation's before the lock is released, so it
+    /// poisons; [`StoreError::Stopped`] once a failure was marked, before
+    /// anything is reserved, under the lock, or after the pins are taken and
+    /// before the LPIDs are committed (Work 5).
     pub fn alloc_lpids(
         &self,
         n: usize,
         held: &[u64],
         _g: &GateHold<'_, H, P>,
     ) -> Result<LpidAlloc<'_, H, P>, StoreError> {
+        // Work 5: before.
+        self.poison.check()?;
+        let raise = |e: StoreError| self.raise(e, Context::Operation);
         let invalid = |what: &str| StoreError::Invalid(format!("LPID allocation: {what}"));
         if self.wb().is_none() {
-            return Err(invalid(
+            return Err(raise(invalid(
                 "the pool was not built with write-back (card A-3c)",
-            ));
+            )));
         }
         if n == 0 || n > MAX_LPIDS_AT_ONCE {
-            return Err(invalid("one call takes 1 to 64 LPIDs"));
+            return Err(raise(invalid("one call takes 1 to 64 LPIDs")));
         }
-        let f = self.cmap()?.fanout();
+        let f = self.own(self.cmap())?.fanout();
         let oom = |what: &str, e: std::collections::TryReserveError| {
             StoreError::OutOfMemory(format!("LPID allocation {what}: {e}"))
         };
         let mut lpids = Vec::new();
-        lpids.try_reserve_exact(n).map_err(|e| oom("LPIDs", e))?;
+        lpids
+            .try_reserve_exact(n)
+            .map_err(|e| raise(oom("LPIDs", e)))?;
         let mut pins: Vec<Pin<'_, H, P>> = Vec::new();
-        pins.try_reserve_exact(n).map_err(|e| oom("pins", e))?;
-        let mut scr = Scratch::new(held.len(), f, n)?;
+        pins.try_reserve_exact(n)
+            .map_err(|e| raise(oom("pins", e)))?;
+        let mut scr = Scratch::new(held.len(), f, n).map_err(raise)?;
 
         let mut st = self.lock_freeset()?;
-        match plan(&st, f, n, held, &mut scr, &mut lpids)? {
+        // Work 5: after the free-set lock is held, read through the state's
+        // own clone of the pool's mark.
+        st.poison.check()?;
+        match plan(&st, f, n, held, &mut scr, &mut lpids).map_err(raise)? {
             Verdict::Restart => {
                 // `leaf` is the MapLeaf of the lowest LPID L3 would choose
                 // under a MapLeaf the caller does not hold: the lowest free
                 // one, else the first from `next_lpid` on past L1's.
-                let fresh = fresh_start(st.next_lpid, &scr.cands)?;
+                let fresh = fresh_start(st.next_lpid, &scr.cands).map_err(raise)?;
                 let leaf = first_outside_held(&st, &scr.held_sorted, f, 1).unwrap_or(fresh) / f;
                 Ok(LpidAlloc::Restart(AllocRestart {
                     leaf,
@@ -441,7 +486,14 @@ impl<H: File, P: Primitives> Pool<H, P> {
                         emptied: Vec::new(),
                     }));
                 }
-                commit(&mut st, &lpids)?;
+                // Work 5: after the pins are taken and before the LPIDs are
+                // committed. On a mark made meanwhile the pins go back under
+                // the lock, as above, and nothing is taken.
+                if let Err(stopped) = self.poison.check() {
+                    drop(pins);
+                    return Err(stopped);
+                }
+                commit(&mut st, &lpids).map_err(raise)?;
                 Ok(LpidAlloc::Taken { lpids, pins })
             }
         }
@@ -455,7 +507,10 @@ impl<H: File, P: Primitives> Pool<H, P> {
     /// [`StoreError::Invalid`] on a pool without write-back, for LPID 0,
     /// for an LPID at or past `next_lpid` or for one already free;
     /// [`StoreError::OutOfMemory`] if the bitmap must grow for it and cannot
-    /// (nothing changes).
+    /// (nothing changes). Card A-3c-B: each is raised as a gated
+    /// operation's (§9.2 lists "an LPID free"), the refusals under the lock
+    /// before it is released, so it poisons; [`StoreError::Stopped`] once a
+    /// failure was marked, before the lock and after it is held (Work 5).
     ///
     /// The bitmap covers the LPIDs below `next_lpid` at construction, and
     /// `alloc_lpids` advances `next_lpid` without growing it, so a released
@@ -465,39 +520,44 @@ impl<H: File, P: Primitives> Pool<H, P> {
     /// it by copying words, and the old one is dropped after the unlock.
     /// `next_lpid` only grows, so the second hold always adopts.
     pub fn release_lpid(&self, lpid: u64) -> Result<(), StoreError> {
+        // Work 5: before.
+        self.poison.check()?;
+        let raise = |e: StoreError| self.raise(e, Context::Operation);
         let invalid = |what: String| StoreError::Invalid(format!("LPID free: {what}"));
         if self.wb().is_none() {
-            return Err(invalid(
+            return Err(raise(invalid(
                 "the pool was not built with write-back (card A-3c)".to_string(),
-            ));
+            )));
         }
         let mut spare: Option<Bitmap> = None;
         loop {
             let mut st = self.lock_freeset()?;
+            // Work 5: after the free-set lock is held.
+            st.poison.check()?;
             if lpid == 0 {
-                return Err(invalid("LPID 0 is null (S-STORE §1)".to_string()));
+                return Err(raise(invalid("LPID 0 is null (S-STORE §1)".to_string())));
             }
             if lpid >= st.next_lpid {
-                return Err(invalid(format!(
+                return Err(raise(invalid(format!(
                     "LPID {lpid} is at or past next_lpid {}",
                     st.next_lpid
-                )));
+                ))));
             }
             if st.free.get(lpid) {
-                return Err(invalid(format!("LPID {lpid} is already free")));
+                return Err(raise(invalid(format!("LPID {lpid} is already free"))));
             }
             let mut old = None;
             if lpid >= st.free.len() {
                 match spare.take() {
                     Some(longer) if lpid < longer.len() => {
-                        old = Some(st.free.adopt(longer)?);
+                        old = Some(st.free.adopt(longer).map_err(raise)?);
                     }
                     _ => {
                         // Reserve a bitmap for every LPID below `next_lpid`
                         // with the lock released, and look again.
                         let want = st.next_lpid;
                         drop(st);
-                        spare = Some(Bitmap::with_len(want)?);
+                        spare = Some(Bitmap::with_len(want).map_err(raise)?);
                         continue;
                     }
                 }
@@ -505,7 +565,7 @@ impl<H: File, P: Primitives> Pool<H, P> {
             let set = st
                 .free
                 .set(lpid, true)
-                .map_err(|_| invalid("a bit past the bitmap".to_string()));
+                .map_err(|_| raise(invalid("a bit past the bitmap".to_string())));
             drop(st);
             drop(old);
             return set;
@@ -519,8 +579,11 @@ impl<H: File, P: Primitives> Pool<H, P> {
     /// [`StoreError::Poisoned`] if the lock was poisoned.
     pub fn lpid_stats(&self) -> Result<LpidStats, StoreError> {
         if self.wb().is_none() {
-            return Err(StoreError::Invalid(
-                "LPID allocation: the pool was not built with write-back (card A-3c)".into(),
+            return Err(self.raise(
+                StoreError::Invalid(
+                    "LPID allocation: the pool was not built with write-back (card A-3c)".into(),
+                ),
+                Context::Operation,
             ));
         }
         let st = self.lock_freeset()?;
@@ -536,8 +599,11 @@ impl<H: File, P: Primitives> Pool<H, P> {
     /// As [`Pool::lpid_stats`].
     pub fn lpid_is_free(&self, x: u64) -> Result<bool, StoreError> {
         if self.wb().is_none() {
-            return Err(StoreError::Invalid(
-                "LPID allocation: the pool was not built with write-back (card A-3c)".into(),
+            return Err(self.raise(
+                StoreError::Invalid(
+                    "LPID allocation: the pool was not built with write-back (card A-3c)".into(),
+                ),
+                Context::Operation,
             ));
         }
         let st = self.lock_freeset()?;

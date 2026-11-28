@@ -51,6 +51,21 @@
 //! `growth_race_inner`, `touch_check_table`; mutants MAPINNER-CREATE-
 //! UNCONDITIONAL, LEVEL-GROW-UNCONDITIONAL, WB-GROW-INDEX-FROM-ROOT,
 //! WB-TOUCH-SKIP.
+//!
+//! Card A-3c-B (fail-stop, S-STORE §9.2): the map and every cell share the
+//! pool's poison mark. A map latch's wait has the mark in its predicate,
+//! tested under the cell's mutex on every wake; a waiter leaving on the mark
+//! undoes its registration (`waiters −= 1`), and [`HookPoint::MapLatchParked`]
+//! fires under that mutex immediately before each wait, naming the MapLeaf
+//! the caller acts for (Work 6 and 11). Every take checks the mark again
+//! once it holds the body and leaves it there on one (Work 5). Every error
+//! is raised before the body, the cell's mutex or the root's is released
+//! (Work 4), a growth's `OutOfMemory` as an operation's. A released
+//! [`LeafParent`] marks first when its thread is panicking (Work 7). Tests
+//! `map_latch_wakeups`, `poison_wait_map_latch`, `poison_checks_every_acquisition`,
+//! `refusals_poison`; mutants MAPLATCH-NO-RETEST, MAPLATCH-UNCOUNTED,
+//! MAPLATCH-NO-NOTIFY, MAPLATCH-NOTIFY-PAST-ONE, WAIT-NO-MARK-MAPLATCH,
+//! BROADCAST-SKIPS-MAPLATCH, MAPLATCH-NO-CHECK.
 
 use nucleus_env::File;
 
@@ -61,7 +76,14 @@ use super::sync::{Arc, Condvar, Mutex, Primitives, StdPrimitives};
 use super::wb::{Hold, NO_FRAME};
 use crate::map::{self, MapGeometry};
 use crate::meta::Ref;
+use crate::poison::{self, Context, ENGINE_INVARIANT, Poison};
 use crate::store::StoreError;
+
+/// The report a map latch's wait makes under its cell's mutex immediately
+/// before each of its condition-variable waits (card A-3c-B, Work 11): the
+/// pool's hook for [`HookPoint::MapLatchParked`], which every caller of a
+/// cell passes down with the MapLeaf it acts for.
+pub(crate) type Parked<'a> = &'a dyn Fn(PageKey);
 
 /// An index into the map's node list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,15 +131,24 @@ struct Slot {
 /// release; a request that finds the body taken waits on `wake`, counted
 /// under the same mutex, and is woken when the body returns. No wake-up can
 /// be lost: the count, the wait and the return all happen under one mutex.
+///
+/// Card A-3c-B: the cell holds the pool's poison mark, reads it in its
+/// wait's predicate under that mutex and at its after-check, and raises its
+/// own errors (XX000) before the mutex is released. The cell has no pool
+/// reference, so its wait's park report is a closure the caller passes down
+/// ([`Parked`]).
 pub(crate) struct BodyCell<P: Primitives> {
+    /// The pool's poison mark (Work 3.1), handed to each cell as it is made.
+    poison: Arc<Poison<P>>,
     slot: Mutex<P, Slot>,
     wake: Condvar<P>,
 }
 
 impl<P: Primitives> BodyCell<P> {
-    /// A cell holding `body`, latched by nobody.
-    fn new(body: InnerBody) -> BodyCell<P> {
+    /// A cell holding `body`, latched by nobody, reading the pool's mark.
+    fn new(body: InnerBody, poison: Arc<Poison<P>>) -> BodyCell<P> {
         BodyCell {
+            poison,
             slot: Mutex::new(Slot {
                 body: Some(body),
                 waiters: 0,
@@ -126,10 +157,23 @@ impl<P: Primitives> BodyCell<P> {
         }
     }
 
+    /// Raise an error of the cell's with the mark it holds (card A-3c-B,
+    /// Work 4). Every error a cell gives is XX000, which marks in every
+    /// context, so the context named here is immaterial.
+    fn raise(&self, e: StoreError) -> StoreError {
+        self.poison.raise(e, Context::ClientRead)
+    }
+
+    /// [`BodyCell::raise`] over a result.
+    fn own<T>(&self, out: Result<T, StoreError>) -> Result<T, StoreError> {
+        out.map_err(|e| self.raise(e))
+    }
+
     /// Take the latch (blocking): the holder owns the body until it gives it
-    /// back with [`BodyCell::give_back`].
-    fn take(&self) -> Result<InnerBody, StoreError> {
-        self.take_then(|| {})
+    /// back with [`BodyCell::give_back`]. The latch acts for MapLeaf `leaf`,
+    /// which its park report names.
+    fn take(&self, leaf: PageKey, parked: Parked<'_>) -> Result<InnerBody, StoreError> {
+        self.take_then(leaf, || {}, parked)
     }
 
     /// [`BodyCell::take`], calling `before_wait` once if the body is taken:
@@ -137,33 +181,66 @@ impl<P: Primitives> BodyCell<P> {
     /// hook it fires holds no mutex (card A-3c, Work 10). The wait then
     /// re-tests under the mutex, so a give-back in between is not lost: it
     /// finds the count raised and notifies, or the waiter finds the body.
-    fn take_then(&self, before_wait: impl FnOnce()) -> Result<InnerBody, StoreError> {
-        let mut s = self.slot.lock().map_err(|_| poisoned("map latch"))?;
-        if s.body.is_none() {
-            s.waiters = s
-                .waiters
-                .checked_add(1)
-                .ok_or_else(|| StoreError::Invalid("a map latch's waiters passed u32".into()))?;
-            drop(s);
-            before_wait();
-            s = self.slot.lock().map_err(|_| poisoned("map latch"))?;
-            while s.body.is_none() {
-                s = self.wake.wait(s).map_err(|_| poisoned("map latch"))?;
-            }
-            s.waiters = s.waiters.saturating_sub(1);
+    ///
+    /// Card A-3c-B, Work 5 and 6 (S-STORE §9.2 items 2–3): the mark is in the
+    /// wait's predicate, tested under the cell's mutex on every wake, and
+    /// `parked` is called under that mutex immediately before each wait. On
+    /// the mark the waiter undoes its registration (`waiters −= 1`) and
+    /// returns [`StoreError::Stopped`]; a re-take that meets a mutex a panic
+    /// poisoned is raised and returned, the registration left in a store
+    /// whose every later call is refused. Once the body is here it is
+    /// checked again: on a mark made meanwhile it is left in its cell and
+    /// nothing is held.
+    fn take_then(
+        &self,
+        leaf: PageKey,
+        before_wait: impl FnOnce(),
+        parked: Parked<'_>,
+    ) -> Result<InnerBody, StoreError> {
+        let mut s = self.own(self.slot.lock().map_err(|_| poisoned("map latch")))?;
+        if s.body.is_some() {
+            // Work 5: after the body is here.
+            return self.own(
+                self.poison
+                    .check()
+                    .and_then(|()| s.body.take().ok_or_else(no_body)),
+            );
         }
-        s.body
-            .take()
-            .ok_or_else(|| StoreError::Invalid("a map latch holder found no body to hold".into()))
+        s.waiters = self.own(
+            s.waiters
+                .checked_add(1)
+                .ok_or_else(|| StoreError::Invalid("a map latch's waiters passed u32".into())),
+        )?;
+        drop(s);
+        before_wait();
+        let mut s = self.own(self.slot.lock().map_err(|_| poisoned("map latch")))?;
+        while s.body.is_none() && self.poison.class().is_none() {
+            parked(leaf);
+            s = self.own(self.wake.wait(s).map_err(|_| poisoned("map latch")))?;
+        }
+        if let Err(stopped) = self.poison.check() {
+            // The waiter undoes its registration.
+            s.waiters = s.waiters.saturating_sub(1);
+            return Err(stopped);
+        }
+        s.waiters = s.waiters.saturating_sub(1);
+        // Work 5: after the body is here.
+        self.poison.check()?;
+        s.body.take().ok_or_else(no_body)
     }
 
-    /// Release the latch: the body returns, and a waiter is woken.
+    /// Release the latch: the body returns, and a waiter is woken. Every
+    /// waiter is woken, and always: a woken waiter re-tests, and a second
+    /// waiter must find for itself that the body is gone again (card
+    /// A-3c-B, follow-up A-3c-F4; test `map_latch_wakeups`).
     fn give_back(&self, body: InnerBody) -> Result<(), StoreError> {
-        let mut s = self.slot.lock().map_err(|_| poisoned("map latch"))?;
+        let mut s = self.own(self.slot.lock().map_err(|_| poisoned("map latch")))?;
         if s.body.is_some() {
-            return Err(StoreError::Invalid(
+            let e = self.raise(StoreError::Invalid(
                 "a MapInner's body was given back while another holder had it".into(),
             ));
+            drop(s);
+            return Err(e);
         }
         s.body = Some(body);
         if s.waiters > 0 {
@@ -174,17 +251,29 @@ impl<P: Primitives> BodyCell<P> {
 
     /// Latch, change or read the body through `f`, and release: the form for
     /// a hold that ends before the call returns. The body is given back
-    /// whatever `f` answers.
+    /// whatever `f` answers; an error of the give-back or of `f` is raised
+    /// (card A-3c-B).
     fn with<R>(
         &self,
+        leaf: PageKey,
+        parked: Parked<'_>,
         f: impl FnOnce(&mut InnerBody) -> Result<R, StoreError>,
     ) -> Result<R, StoreError> {
-        let mut body = self.take()?;
-        let answer = f(&mut body);
+        let mut body = self.take(leaf, parked)?;
+        let answer = f(&mut body).map_err(|e| self.raise(e));
         match (self.give_back(body), answer) {
             (Ok(()), answer) => answer,
             (Err(e), _) => Err(e),
         }
+    }
+
+    /// The broadcast's reach into this cell (card A-3c-B, Work 3.6): wake
+    /// every waiter queued under its mutex, taking the mutex in turn through
+    /// the sync layer's [`Condvar::notify_all_under`], poisoned or not. The
+    /// cell's mutex is never held by `buf` code across a wait, so no
+    /// waiter's predicate test is missed.
+    pub(crate) fn broadcast(&self) {
+        self.wake.notify_all_under(&self.slot);
     }
 }
 
@@ -209,6 +298,9 @@ pub(crate) struct CurrentMap<P: Primitives> {
     root: Mutex<P, (InnerId, u8)>,
     /// Every MapInner, by `InnerId`.
     inners: Mutex<P, Vec<Arc<MapInner<P>>>>,
+    /// The pool's poison mark (card A-3c-B, Work 3.1), handed to each
+    /// MapInner's cell as the map makes it.
+    poison: Arc<Poison<P>>,
 }
 
 /// The map's shape (the diagnostics of Work 3.7).
@@ -258,9 +350,24 @@ impl<P: Primitives> Drop for LeafParent<P> {
     /// Release the latch: the body returns to its cell, waking a waiter. On
     /// a mutex a panic poisoned it cannot, and the body is lost with the
     /// store (S-STORE §9.2). Never panics.
+    ///
+    /// Card A-3c-B: a `LeafParent` holds no pool, so it marks through its
+    /// cell's [`Poison`] and leaves the broadcast to the operation that
+    /// holds it, which took the gate before its first latch (§5.6), so its
+    /// [`GateHold`](super::GateHold) drops after this, and which ends with
+    /// `fail_stop` once its next call is refused. A thread that is panicking
+    /// makes the mark before this release (Work 7); a give-back that fails,
+    /// the mutex a panic poisoned or a body already there, makes it too
+    /// (Work 3.8).
     fn drop(&mut self) {
+        let panicking = poison::thread_panicking();
+        if panicking {
+            self.cell.poison.mark(ENGINE_INVARIANT);
+        }
         let body = core::mem::replace(&mut self.body, InnerBody::empty());
-        let _ = self.cell.give_back(body);
+        if self.cell.give_back(body).is_err() {
+            self.cell.poison.mark(ENGINE_INVARIANT);
+        }
     }
 }
 
@@ -309,6 +416,11 @@ pub(crate) fn touch_check(content_epoch: u32, dirty: bool, e: u32) -> Result<(),
     )))
 }
 
+/// The error of a holder that finds no body in its cell.
+fn no_body() -> StoreError {
+    StoreError::Invalid("a map latch holder found no body to hold".into())
+}
+
 /// The error of a map mutex a panic poisoned.
 fn poisoned(what: &str) -> StoreError {
     StoreError::Poisoned(format!("the page map's {what} was poisoned by a panic"))
@@ -322,9 +434,21 @@ fn oom(what: &str, e: std::collections::TryReserveError) -> StoreError {
 impl<P: Primitives> CurrentMap<P> {
     /// A fresh map (S-STORE §2.3 step 3: "a page map whose root is one empty
     /// MapInner at level 1"): one MapInner at level 1, index 0, content epoch
-    /// `e`, dirty.
-    pub(crate) fn fresh(geom: MapGeometry, e: u32) -> Result<CurrentMap<P>, StoreError> {
-        let root = Arc::new(Self::make_inner(&geom, 1, 0, e, |_| {})?);
+    /// `e`, dirty. Every cell is given the pool's poison mark (card A-3c-B,
+    /// Work 3.1).
+    pub(crate) fn fresh(
+        geom: MapGeometry,
+        e: u32,
+        poison: Arc<Poison<P>>,
+    ) -> Result<CurrentMap<P>, StoreError> {
+        let root = Arc::new(Self::make_inner(
+            &geom,
+            1,
+            0,
+            e,
+            Arc::clone(&poison),
+            |_| {},
+        )?);
         let mut inners = Vec::new();
         inners.try_reserve_exact(1).map_err(|e| oom("nodes", e))?;
         inners.push(root);
@@ -332,7 +456,41 @@ impl<P: Primitives> CurrentMap<P> {
             geom,
             root: Mutex::new((InnerId(0), 1)),
             inners: Mutex::new(inners),
+            poison,
         })
+    }
+
+    /// A clone of the pool's poison mark, for a MapInner the map makes
+    /// (card A-3c-B, Work 3.1).
+    pub(crate) fn poison_clone(&self) -> Arc<Poison<P>> {
+        Arc::clone(&self.poison)
+    }
+
+    /// The broadcast's reach into the map's cells (card A-3c-B, Work 3.6):
+    /// by index over the node list, the list's mutex is taken to clone index
+    /// `i`'s `Arc` and released before the cell's is taken, so no two of
+    /// these mutexes are held at once. The walk ends at the first index the
+    /// list does not hold, or at a node list a panic poisoned: no `buf` code
+    /// can panic under it, and a map latch's holder never waits while it
+    /// holds it (§5.3), so its give-back wakes that cell's waiters.
+    pub(crate) fn broadcast_cells(&self) {
+        let mut at = 0u32;
+        loop {
+            let cell = {
+                let Ok(inners) = self.inners.lock() else {
+                    return;
+                };
+                let Some(node) = usize::try_from(at).ok().and_then(|i| inners.get(i)) else {
+                    return;
+                };
+                Arc::clone(&node.cell)
+            };
+            cell.broadcast();
+            let Some(next) = at.checked_add(1) else {
+                return;
+            };
+            at = next;
+        }
     }
 
     /// The fanout `f`.
@@ -349,6 +507,7 @@ impl<P: Primitives> CurrentMap<P> {
         level: u8,
         index: u64,
         e: u32,
+        poison: Arc<Poison<P>>,
         init: impl FnOnce(&mut [Option<InnerId>]),
     ) -> Result<MapInner<P>, StoreError> {
         let f = usize::try_from(geom.fanout())
@@ -366,12 +525,15 @@ impl<P: Primitives> CurrentMap<P> {
         Ok(MapInner {
             level,
             index,
-            cell: Arc::new(BodyCell::new(InnerBody {
-                content_epoch: e,
-                dirty: true,
-                refs: refs.into_boxed_slice(),
-                children,
-            })),
+            cell: Arc::new(BodyCell::new(
+                InnerBody {
+                    content_epoch: e,
+                    dirty: true,
+                    refs: refs.into_boxed_slice(),
+                    children,
+                },
+                poison,
+            )),
         })
     }
 
@@ -435,7 +597,13 @@ impl<P: Primitives> CurrentMap<P> {
     /// Work 3.4: the level-1 MapInner that holds the MapLeaf `i`'s ref, or
     /// `None` if the map does not cover `i` or the path to it lacks a
     /// MapInner. One map latch at a time, none held while another is taken.
-    fn leaf_parent(&self, i: u64) -> Result<Option<Arc<MapInner<P>>>, StoreError> {
+    /// `parked` is each latch's park report (card A-3c-B, Work 11), and every
+    /// error is raised before a body is given back (Work 4).
+    fn leaf_parent(
+        &self,
+        i: u64,
+        parked: Parked<'_>,
+    ) -> Result<Option<Arc<MapInner<P>>>, StoreError> {
         let (mut id, level) = self.root()?;
         match self.geom.leaf_cover(level) {
             Some(cover) if i < cover => {}
@@ -445,9 +613,9 @@ impl<P: Primitives> CurrentMap<P> {
         while level >= 2 {
             let node = self.inner(id)?;
             let slot = self.slot(i, level)?;
-            let child = node
-                .cell
-                .with(|body| Ok(body.children.get(slot).copied().flatten()))?;
+            let child = node.cell.with(PageKey::MapLeaf(i), parked, |body| {
+                Ok(body.children.get(slot).copied().flatten())
+            })?;
             match child {
                 Some(c) => {
                     id = c;
@@ -460,9 +628,17 @@ impl<P: Primitives> CurrentMap<P> {
     }
 
     /// Work 3.5, the second step of §4.1's two-step write: set the MapLeaf
-    /// `i`'s ref to `r` in its parent, and the ref it replaces.
-    pub(crate) fn set_mapleaf_ref(&self, i: u64, r: Ref, e: u32) -> Result<Ref, StoreError> {
-        let parent = self.leaf_parent(i)?.ok_or_else(|| {
+    /// `i`'s ref to `r` in its parent, and the ref it replaces. The latch
+    /// acts for MapLeaf `i`; `parked` is its park report (card A-3c-B).
+    pub(crate) fn set_mapleaf_ref(
+        &self,
+        i: u64,
+        r: Ref,
+        e: u32,
+        parked: Parked<'_>,
+    ) -> Result<Ref, StoreError> {
+        let key = PageKey::MapLeaf(i);
+        let parent = self.leaf_parent(i, parked)?.ok_or_else(|| {
             StoreError::Invalid(format!("MapLeaf {i} exists but its MapInner path does not"))
         })?;
         let j = usize::try_from(i % self.fanout())
@@ -470,7 +646,7 @@ impl<P: Primitives> CurrentMap<P> {
         // No touch check: a MapInner is never copied (§5.6 "When it
         // copies"). So nothing here can refuse once E6 has marked the
         // MapLeaf written, except engine damage (a missing path or ref).
-        parent.cell.with(|body| {
+        parent.cell.with(key, parked, |body| {
             let old = body
                 .refs
                 .get(j)
@@ -499,17 +675,20 @@ impl<H: File, P: Primitives> CurrentRef<H, P> for CurrentMap<P> {
         key: PageKey,
         hold: &Hold<'_, '_, H, P>,
     ) -> Result<Ref, StoreError> {
+        // The map's park reports go through the pool's hook (card A-3c-B).
+        let parked = |leaf: PageKey| pool.fire_wb(HookPoint::MapLatchParked, leaf, NO_FRAME);
         match key {
             // A MapLeaf's ref is in its parent, always resident: no frame is
             // pinned for it.
-            PageKey::MapLeaf(i) => match self.leaf_parent(i)? {
+            PageKey::MapLeaf(i) => match self.leaf_parent(i, &parked)? {
                 None => Ok(Ref::NULL),
                 Some(parent) => {
-                    let j = usize::try_from(i % self.fanout())
-                        .map_err(|_| StoreError::Invalid("a map slot past usize".into()))?;
-                    parent
-                        .cell
-                        .with(|body| Ok(body.refs.get(j).copied().unwrap_or(Ref::NULL)))
+                    let j = usize::try_from(i % self.fanout()).map_err(|_| {
+                        pool.raise_own(StoreError::Invalid("a map slot past usize".into()))
+                    })?;
+                    parent.cell.with(key, &parked, |body| {
+                        Ok(body.refs.get(j).copied().unwrap_or(Ref::NULL))
+                    })
                 }
             },
             // An LPID's entry is in its MapLeaf's frame, which the load pins
@@ -522,8 +701,9 @@ impl<H: File, P: Primitives> CurrentRef<H, P> for CurrentMap<P> {
                     PinOutcome::Unmapped => Ok(Ref::NULL),
                     PinOutcome::Pinned(p) => {
                         let g = p.latch_shared()?;
-                        let entry = u64::try_from(j)
-                            .map_err(|_| StoreError::Invalid("a map entry past u64".into()))?;
+                        let entry = u64::try_from(j).map_err(|_| {
+                            pool.raise_own(StoreError::Invalid("a map entry past u64".into()))
+                        })?;
                         let r = map::map_ref(&g, &self.geom, entry);
                         drop(g);
                         drop(p);
@@ -536,34 +716,39 @@ impl<H: File, P: Primitives> CurrentRef<H, P> for CurrentMap<P> {
 }
 
 impl<H: File, P: Primitives> Pool<H, P> {
-    /// The map's shape (the diagnostics of Work 3.7).
+    /// The map's shape (the diagnostics of Work 3.7). Not checked against
+    /// the mark (card A-3c-B, Work 5); its errors are raised.
     ///
     /// # Errors
     /// [`StoreError::Invalid`] on a pool without write-back;
     /// [`StoreError::Poisoned`] if a mutex was poisoned.
     pub fn map_shape(&self) -> Result<MapShape, StoreError> {
         let cmap = self.cmap()?;
-        let (_, root_level) = cmap.root()?;
-        let inners = cmap.inners.lock().map_err(|_| poisoned("node list"))?;
-        Ok(MapShape {
-            root_level,
-            inners: u32::try_from(inners.len()).map_err(|_| {
-                StoreError::Invalid("the page map holds more nodes than a u32 names".into())
-            })?,
-        })
+        let (_, root_level) = cmap.root().map_err(|e| self.raise_own(e))?;
+        let inners = cmap
+            .inners
+            .lock()
+            .map_err(|_| self.raise_own(poisoned("node list")))?;
+        let inners = u32::try_from(inners.len()).map_err(|_| {
+            self.raise_own(StoreError::Invalid(
+                "the page map holds more nodes than a u32 names".into(),
+            ))
+        })?;
+        Ok(MapShape { root_level, inners })
     }
 
     /// The position of the level-1 MapInner that holds MapLeaf `leaf`'s ref,
     /// its index at level 1 (`leaf / f`), or `None` if the map does not cover
     /// `leaf` (the diagnostics of Work 3.7): a position no later growth
-    /// changes, since positions count from the leaf level.
+    /// changes, since positions count from the leaf level. Not checked
+    /// against the mark (card A-3c-B, Work 5); its errors are raised.
     ///
     /// # Errors
     /// As [`Pool::map_shape`].
     pub fn leaf_parent_id(&self, leaf: u64) -> Result<Option<u32>, StoreError> {
         let cmap = self.cmap()?;
         Ok(cmap
-            .leaf_parent(leaf)?
+            .leaf_parent(leaf, &|_| {})?
             .map(|node| u32::try_from(node.index).unwrap_or(u32::MAX)))
     }
 
@@ -578,19 +763,34 @@ impl<H: File, P: Primitives> Pool<H, P> {
     /// [`HookPoint::MapLatchWaiting`] fires before this one waits, with the
     /// MapLeaf's key and no frame, holding nothing.
     ///
+    /// Card A-3c-B: the mark is checked on entry and by every map latch the
+    /// call takes, in its wait's predicate and once it holds the body
+    /// (Work 5–6); the wait reports its park under the cell's mutex before
+    /// each of its waits ([`HookPoint::MapLatchParked`], with the MapLeaf's
+    /// key). The [`LeafParent`] the call returns is checked once more and
+    /// given back on a mark.
+    ///
     /// # Errors
     /// [`StoreError::Invalid`] on a pool without write-back or for a missing
-    /// path; [`StoreError::Poisoned`] if a mutex was poisoned.
+    /// path; [`StoreError::Poisoned`] if a mutex was poisoned; each raised;
+    /// [`StoreError::Stopped`] once a failure was marked.
     pub fn latch_leaf_parent(&self, leaf: u64) -> Result<LeafParent<P>, StoreError> {
+        // Work 5: before.
+        self.poison.check()?;
         let cmap = self.cmap()?;
-        let node = cmap.leaf_parent(leaf)?.ok_or_else(|| {
-            StoreError::Invalid(format!("the page map has no MapInner above MapLeaf {leaf}"))
+        let node = cmap.leaf_parent(leaf, &|_| {})?.ok_or_else(|| {
+            self.raise_own(StoreError::Invalid(format!(
+                "the page map has no MapInner above MapLeaf {leaf}"
+            )))
         })?;
         let j = usize::try_from(leaf % cmap.fanout())
-            .map_err(|_| StoreError::Invalid("a map slot past usize".into()))?;
-        let body = node.cell.take_then(|| {
-            self.fire(HookPoint::MapLatchWaiting, PageKey::MapLeaf(leaf), NO_FRAME);
-        })?;
+            .map_err(|_| self.raise_own(StoreError::Invalid("a map slot past usize".into())))?;
+        let key = PageKey::MapLeaf(leaf);
+        let before_wait = || self.fire(HookPoint::MapLatchWaiting, key, NO_FRAME);
+        let parked = |at: PageKey| self.fire_wb(HookPoint::MapLatchParked, at, NO_FRAME);
+        let body = node.cell.take_then(key, before_wait, &parked)?;
+        // Work 5: after the body is held.
+        let body = self.stop_if_marked(body)?;
         Ok(LeafParent {
             cell: Arc::clone(&node.cell),
             body,
@@ -611,82 +811,110 @@ impl<H: File, P: Primitives> Pool<H, P> {
     /// [`HookPoint::GrowLocking`] fires before each MapInner's latch is
     /// taken, with the MapLeaf's key and no frame.
     ///
+    /// Card A-3c-B: the mark is checked on entry and by every map latch the
+    /// growth takes; every error is raised as an operation's before the
+    /// latch it was found under is released (Work 4: a growth is made in a
+    /// gated operation, so its `OutOfMemory` poisons).
+    ///
     /// # Errors
     /// [`StoreError::Invalid`] on a pool without write-back;
     /// [`StoreError::OutOfMemory`] if a node cannot
     /// be allocated, nothing changed; [`StoreError::Poisoned`] if a mutex
-    /// was poisoned.
+    /// was poisoned; [`StoreError::Stopped`] once a failure was marked.
     pub fn grow_map(&self, leaf: u64, g: &GateHold<'_, H, P>) -> Result<(), StoreError> {
+        // Work 5: before.
+        self.poison.check()?;
+        let raise = |e: StoreError| self.raise(e, Context::Operation);
         let cmap = self.cmap()?;
         let e = g.epoch();
         let key = PageKey::MapLeaf(leaf);
+        let parked = |at: PageKey| self.fire_wb(HookPoint::MapLatchParked, at, NO_FRAME);
 
         // A new level, repeated until the root covers `leaf`.
         loop {
-            let (rid, level) = cmap.root()?;
+            let (rid, level) = cmap.root().map_err(raise)?;
             match cmap.geom.leaf_cover(level) {
                 Some(cover) if leaf < cover => break,
                 Some(_) => {}
                 None => {
-                    return Err(StoreError::Invalid(
+                    return Err(raise(StoreError::Invalid(
                         "the page map's root covers more than a u64 index".into(),
-                    ));
+                    )));
                 }
             }
-            let r = cmap.inner(rid)?;
+            let r = cmap.inner(rid).map_err(raise)?;
             // Holding no map latch: the thread has read the root and not yet
             // locked it.
             self.fire(HookPoint::GrowLocking, key, NO_FRAME);
-            r.cell.with(|_body| {
+            r.cell.with(key, &parked, |_body| {
                 // The root again, under the root's latch: whoever changed it
                 // held this same latch to.
-                let now = cmap.root()?;
+                let now = cmap.root().map_err(raise)?;
                 if now != (rid, level) {
                     // Another thread grew the map first: go on from the new
                     // root.
                     return Ok(());
                 }
                 if level == u8::MAX {
-                    return Err(StoreError::Invalid(
+                    return Err(raise(StoreError::Invalid(
                         "the page map's root is at the top level".into(),
-                    ));
+                    )));
                 }
-                let made = CurrentMap::make_inner(&cmap.geom, level + 1, 0, e, |children| {
-                    if let Some(first) = children.first_mut() {
-                        *first = Some(rid);
-                    }
-                })?;
-                let new = cmap.push(made)?;
-                cmap.set_root(new, level + 1)
+                let made = CurrentMap::make_inner(
+                    &cmap.geom,
+                    level + 1,
+                    0,
+                    e,
+                    cmap.poison_clone(),
+                    |children| {
+                        if let Some(first) = children.first_mut() {
+                            *first = Some(rid);
+                        }
+                    },
+                )
+                .map_err(raise)?;
+                let new = cmap.push(made).map_err(raise)?;
+                cmap.set_root(new, level + 1).map_err(raise)
             })?;
         }
 
         // A MapInner, from the root down to level 2.
-        let (mut id, mut level) = cmap.root()?;
+        let (mut id, mut level) = cmap.root().map_err(raise)?;
         while level >= 2 {
-            let node = cmap.inner(id)?;
-            let slot = cmap.slot(leaf, level)?;
+            let node = cmap.inner(id).map_err(raise)?;
+            let slot = cmap.slot(leaf, level).map_err(raise)?;
             self.fire(HookPoint::GrowLocking, key, NO_FRAME);
-            let made = node.cell.with(|body| {
-                // The decision is made under the latch it changes, after the
-                // hook.
-                if let Some(child) = body.children.get(slot).copied().flatten() {
-                    return Ok(child);
-                }
-                // No touch check: a MapInner is never copied (§5.6 "When
-                // it copies"; §4.1 "Growth": "The parent a new MapInner
-                // changes is changed through `write_guard`, which copies no
-                // MapInner").
-                let span = cmap.span(level)?;
-                let made = CurrentMap::make_inner(&cmap.geom, level - 1, leaf / span, e, |_| {})?;
-                let new = cmap.push(made)?;
-                if let Some(place) = body.children.get_mut(slot) {
-                    *place = Some(new);
-                }
-                body.dirty = true;
-                body.content_epoch = e;
-                Ok(new)
-            })?;
+            let made = node
+                .cell
+                .with(key, &parked, |body| {
+                    // The decision is made under the latch it changes, after the
+                    // hook.
+                    if let Some(child) = body.children.get(slot).copied().flatten() {
+                        return Ok(child);
+                    }
+                    // No touch check: a MapInner is never copied (§5.6 "When
+                    // it copies"; §4.1 "Growth": "The parent a new MapInner
+                    // changes is changed through `write_guard`, which copies no
+                    // MapInner").
+                    let span = cmap.span(level).map_err(raise)?;
+                    let made = CurrentMap::make_inner(
+                        &cmap.geom,
+                        level - 1,
+                        leaf / span,
+                        e,
+                        cmap.poison_clone(),
+                        |_| {},
+                    )
+                    .map_err(raise)?;
+                    let new = cmap.push(made).map_err(raise)?;
+                    if let Some(place) = body.children.get_mut(slot) {
+                        *place = Some(new);
+                    }
+                    body.dirty = true;
+                    body.content_epoch = e;
+                    Ok(new)
+                })
+                .map_err(raise)?;
             id = made;
             level -= 1;
         }
@@ -703,28 +931,34 @@ impl<H: File, P: Primitives> Pool<H, P> {
     /// for this page), and its latch is taken blocking: a map latch under at
     /// most one frame latch, the caller's.
     ///
+    /// Card A-3c-B: the touch check's refusal is raised while the MapLeaf's
+    /// latch is held, before it is released (Work 4), and every other error
+    /// too.
+    ///
     /// # Errors
     /// [`StoreError::Invalid`] if the MapLeaf is not resident or the touch
     /// check refuses (Work 6.4); [`StoreError::Poisoned`] if a mutex was
-    /// poisoned.
+    /// poisoned; [`StoreError::Stopped`] once a failure was marked.
     pub(crate) fn set_entry_locked(&self, lpid: u64, r: Ref, e: u32) -> Result<Ref, StoreError> {
+        let raise = |er: StoreError| self.raise(er, Context::Operation);
         let cmap = self.cmap()?;
         let (i, j) = cmap.geom.lpid_entry(lpid);
         let Some(p) = self.pin_resident_internal(PageKey::MapLeaf(i))? else {
-            return Err(StoreError::Invalid(format!(
+            return Err(raise(StoreError::Invalid(format!(
                 "LPID {lpid}'s MapLeaf {i} is not resident: its entry is set only for a page \
                  whose MapLeaf a pin already holds (S-STORE §4.1, §5.6)"
-            )));
+            ))));
         };
         let mut g = p.latch_exclusive()?;
-        touch_check(g.content_epoch(), g.is_dirty(), e)?;
+        // Raised under the MapLeaf's latch, before it is released.
+        touch_check(g.content_epoch(), g.is_dirty(), e).map_err(raise)?;
         // A MapLeaf holds no §4.1 pin: its parent is a MapInner, outside the
         // pool.
         g.mark_dirty(e)?;
-        let entry =
-            u64::try_from(j).map_err(|_| StoreError::Invalid("a map entry past u64".into()))?;
-        let old = map::map_ref(&g, &cmap.geom, entry)?;
-        map::set_map_ref(&mut g, &cmap.geom, entry, r)?;
+        let entry = u64::try_from(j)
+            .map_err(|_| raise(StoreError::Invalid("a map entry past u64".into())))?;
+        let old = map::map_ref(&g, &cmap.geom, entry).map_err(raise)?;
+        map::set_map_ref(&mut g, &cmap.geom, entry, r).map_err(raise)?;
         drop(g);
         drop(p);
         Ok(old)
@@ -733,11 +967,14 @@ impl<H: File, P: Primitives> Pool<H, P> {
     /// [`Pool::set_entry_locked`] for A-4b's free (§4.2 "Freeing"; A-3a
     /// OBL-5) and for the tests' S3 drivers: under the caller's gate hold
     /// `g`, whose epoch the touch check takes. The caller holds the page's
-    /// exclusive latch.
+    /// exclusive latch. Card A-3c-B, Work 5: the mark is checked before
+    /// anything is touched.
     ///
     /// # Errors
     /// As [`Pool::set_entry_locked`].
     pub fn set_entry(&self, lpid: u64, r: Ref, g: &GateHold<'_, H, P>) -> Result<Ref, StoreError> {
+        // Work 5: before.
+        self.poison.check()?;
         self.set_entry_locked(lpid, r, g.epoch())
     }
 }

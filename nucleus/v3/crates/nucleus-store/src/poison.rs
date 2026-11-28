@@ -1,0 +1,295 @@
+//! Fail-stop (card A-3c-B; S-STORE §9.2 "Failure (I-FAIL-STOP)" and the error
+//! table before §1): the class of every [`StoreError`], the poison mark, and
+//! the one place an error is classified and marked.
+//!
+//! S-STORE §9.2: "The poison mark is one atomic store that takes no lock and
+//! holds the error"; "An I/O error (58030), 53100, 53200 or XX001 poisons the
+//! store when it is raised inside any of these: a gated operation (§5.6) ...;
+//! a checkpoint step (§13); a step of a background store job ...; a WAL write
+//! or `sync_data` ... It does so whether or not the operation has mutated a
+//! page yet"; and "An engine invariant violation poisons the store wherever
+//! it is raised, a client read included".
+//!
+//! Invariants owned here:
+//! - **FS-ONE-MARK.** The mark is set at most once and never cleared, and its
+//!   class is the first poisoning error's: [`Poison::mark`] is one
+//!   compare-exchange from 0, so a later error of another class changes
+//!   nothing (test `poison_first_class_wins`).
+//! - **FS-CLASS.** Every [`StoreError`] has exactly one class, by an
+//!   exhaustive match: [`StoreError::sqlstate`] names every variant and has
+//!   no wildcard, so a variant added later fails to compile there until it is
+//!   classified (test `sqlstate_table`, whose table is the spec's).
+//! - **FS-CONTEXT.** The poisoning rule of §9.2 is applied in one place,
+//!   [`Poison::raise`]: an error of the class XX000 marks in every context;
+//!   one of the four physical classes marks inside an operation and never in
+//!   a client read (test `raise_contexts`).
+//!
+//! The mark is read at every acquisition and in every wait of `buf`
+//! (S-STORE §9.2 items 2–3; card A-3c-B, Work 5–6).
+
+use core::fmt;
+
+use crate::store::StoreError;
+use crate::sync::{AtomicU64, Primitives, StdPrimitives};
+
+/// The class of a [`StoreError`]: S-STORE's error table, by PostgreSQL's
+/// condition names (card A-3c-B, Work 2.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Sqlstate {
+    /// XX000, internal error: "an engine invariant violation, a check that
+    /// only an engine bug can fail (§9.2)".
+    InternalError,
+    /// XX001, data corrupted: "an integrity check, of what the device
+    /// returned, failed (§9.2)".
+    DataCorrupted,
+    /// 58030, I/O error.
+    IoError,
+    /// 53100, disk full.
+    DiskFull,
+    /// 53200, out of memory (N16).
+    OutOfMemory,
+    /// 54000, program limit exceeded.
+    ProgramLimitExceeded,
+    /// 55000, object not in prerequisite state (§2.2, §14 step 4a).
+    ObjectNotInPrerequisiteState,
+    /// 22023, invalid parameter value.
+    InvalidParameterValue,
+}
+
+impl Sqlstate {
+    /// The five-digit SQLSTATE code of the class, as S-STORE's error table
+    /// spells it.
+    pub const fn code(self) -> &'static str {
+        match self {
+            Sqlstate::InternalError => "XX000",
+            Sqlstate::DataCorrupted => "XX001",
+            Sqlstate::IoError => "58030",
+            Sqlstate::DiskFull => "53100",
+            Sqlstate::OutOfMemory => "53200",
+            Sqlstate::ProgramLimitExceeded => "54000",
+            Sqlstate::ObjectNotInPrerequisiteState => "55000",
+            Sqlstate::InvalidParameterValue => "22023",
+        }
+    }
+
+    /// Whether an error of this class poisons the store wherever it is
+    /// raised, a client read included (§9.2, "Engine invariant violations"):
+    /// only XX000.
+    pub const fn poisons_in_any_context(self) -> bool {
+        matches!(self, Sqlstate::InternalError)
+    }
+
+    /// Whether an error of this class poisons the store when it is raised
+    /// inside a gated operation, a checkpoint step, a background store job or
+    /// the WAL path (§9.2, "Physical failures poison the store"): XX000, and
+    /// the four physical classes, 58030, 53100, 53200 and XX001.
+    pub const fn poisons_in_operation(self) -> bool {
+        matches!(
+            self,
+            Sqlstate::InternalError
+                | Sqlstate::DataCorrupted
+                | Sqlstate::IoError
+                | Sqlstate::DiskFull
+                | Sqlstate::OutOfMemory
+        )
+    }
+
+    /// The mark's private encoding of a class (FS-ONE-MARK): 1 to 5 for the
+    /// five classes that poison in an operation, in [`Self::poisons_in_operation`]'s
+    /// order, and 0 for a class that poisons nowhere.
+    const fn encode(self) -> u64 {
+        match self {
+            Sqlstate::InternalError => 1,
+            Sqlstate::DataCorrupted => 2,
+            Sqlstate::IoError => 3,
+            Sqlstate::DiskFull => 4,
+            Sqlstate::OutOfMemory => 5,
+            Sqlstate::ProgramLimitExceeded
+            | Sqlstate::ObjectNotInPrerequisiteState
+            | Sqlstate::InvalidParameterValue => 0,
+        }
+    }
+
+    /// The class an encoding names: `None` for 0, the mark of no failure,
+    /// and for a value no class encodes.
+    const fn from_mark(mark: u64) -> Option<Sqlstate> {
+        match mark {
+            1 => Some(Sqlstate::InternalError),
+            2 => Some(Sqlstate::DataCorrupted),
+            3 => Some(Sqlstate::IoError),
+            4 => Some(Sqlstate::DiskFull),
+            5 => Some(Sqlstate::OutOfMemory),
+            _ => None,
+        }
+    }
+}
+
+/// The class of every engine invariant violation and of every panic (§9.2:
+/// "fails with **XX000** ... A panic in store code is one too, and its error
+/// is XX000"). Every mapping and every panic mark names this constant, never
+/// the variant, so that a change of the class is one edit (mutant
+/// INVARIANT-AS-CORRUPT).
+pub const ENGINE_INVARIANT: Sqlstate = Sqlstate::InternalError;
+
+impl StoreError {
+    /// The error's class (card A-3c-B, Work 2.2; FS-CLASS): one arm per
+    /// variant and no wildcard, each from S-STORE's error table or from the
+    /// card that added the variant.
+    ///
+    /// - [`StoreError::Io`] and every [`StoreError::Env`] but `NoSpace` are
+    ///   58030; `EnvError::NoSpace` is 53100.
+    /// - [`StoreError::Corrupt`] is XX001 (§3.3: a check of what the device
+    ///   returned).
+    /// - [`StoreError::ValueTooLarge`] and [`StoreError::KeyTooLarge`] are
+    ///   54000 (§3.2's limits).
+    /// - [`StoreError::OutOfRange`] is [`ENGINE_INVARIANT`]: only an engine
+    ///   bug asks for a never-allocated id.
+    /// - [`StoreError::PoolStarved`], [`StoreError::OutOfMemory`] and
+    ///   [`StoreError::BelowMinimum`] are 53200 (N16).
+    /// - [`StoreError::Invalid`], [`StoreError::Poisoned`] and
+    ///   [`StoreError::Internal`] are [`ENGINE_INVARIANT`]: the engine's
+    ///   bookkeeping, a lock's state, and a mutex a panic poisoned (§9.2).
+    /// - [`StoreError::Restart`] is [`ENGINE_INVARIANT`]: it is never
+    ///   returned to a client (card A-3c), so one that reaches a caller is an
+    ///   engine bug. [`Poison::raise`] marks nothing for it.
+    /// - [`StoreError::Stopped`] carries the mark's class.
+    pub fn sqlstate(&self) -> Sqlstate {
+        match self {
+            StoreError::Io(_) => Sqlstate::IoError,
+            StoreError::Corrupt(_) => Sqlstate::DataCorrupted,
+            StoreError::ValueTooLarge(_) | StoreError::KeyTooLarge(_) => {
+                Sqlstate::ProgramLimitExceeded
+            }
+            StoreError::OutOfRange(_) => ENGINE_INVARIANT,
+            StoreError::PoolStarved => Sqlstate::OutOfMemory,
+            StoreError::Invalid(_) | StoreError::Poisoned(_) | StoreError::Internal(_) => {
+                ENGINE_INVARIANT
+            }
+            StoreError::Env(nucleus_env::EnvError::NoSpace { .. }) => Sqlstate::DiskFull,
+            StoreError::Env(_) => Sqlstate::IoError,
+            StoreError::OutOfMemory(_) | StoreError::BelowMinimum { .. } => Sqlstate::OutOfMemory,
+            StoreError::Restart(_) => ENGINE_INVARIANT,
+            StoreError::Stopped(class) => *class,
+        }
+    }
+}
+
+/// Where an error was raised, as S-STORE §9.2's two rules need to know
+/// (card A-3c-B, Work 2.4; FS-CONTEXT).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Context {
+    /// A call that mutates nothing and holds no gate: a client read, among
+    /// them a pin made holding nothing (§9.2: "Client reads never poison on
+    /// damage they meet in what the device returned"). Only XX000 marks here.
+    ClientRead,
+    /// A context §9.2 lists for its physical failures: a gated operation (a
+    /// call whose [`Hold`](crate::buf::Hold) carries a gate, or that takes a
+    /// `&GateHold`), a dirty eviction (§5.6 lists "every dirty eviction" as a
+    /// gated operation, whatever its caller holds), a checkpoint step and the
+    /// slot allocator. XX000, XX001, 58030, 53100 and 53200 mark here.
+    Operation,
+}
+
+/// The poison mark (S-STORE §9.2 item 1; card A-3c-B, Work 2.3): one atomic
+/// 64-bit store of the backend `P`, holding the class of the first failure.
+///
+/// It takes no lock, so a failing thread makes the mark while it holds a
+/// latch, a pin, the gate or a mutex. The pool owns one, shared as an `Arc`
+/// with the gate, the slot allocator, the LPID state and the current map.
+pub struct Poison<P: Primitives = StdPrimitives> {
+    /// 0 when no failure was marked, else the class's encoding
+    /// ([`Sqlstate::encode`]), which is this module's private matter: tests
+    /// read [`Poison::class`].
+    mark: AtomicU64<P>,
+}
+
+impl<P: Primitives> Poison<P> {
+    /// A mark that no failure made.
+    pub fn new() -> Self {
+        Self {
+            mark: AtomicU64::new(0),
+        }
+    }
+
+    /// Make the mark with `class`, taking no lock and returning no error:
+    /// `true` iff this call set it. A class that poisons nowhere sets nothing
+    /// and answers `false`; a mark already made is kept, so the first
+    /// failure's class wins (FS-ONE-MARK).
+    pub fn mark(&self, class: Sqlstate) -> bool {
+        let encoded = class.encode();
+        if encoded == 0 {
+            return false;
+        }
+        self.mark.compare_exchange(0, encoded).is_ok()
+    }
+
+    /// The class of the first failure, or `None` while no failure was marked.
+    pub fn class(&self) -> Option<Sqlstate> {
+        Sqlstate::from_mark(self.mark.load())
+    }
+
+    /// S-STORE §9.2 item 2 ("every call into the store returns the error"):
+    /// [`StoreError::Stopped`] with the mark's class once a failure was
+    /// marked.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Stopped`] once a failure was marked.
+    pub fn check(&self) -> Result<(), StoreError> {
+        match self.class() {
+            Some(class) => Err(StoreError::Stopped(class)),
+            None => Ok(()),
+        }
+    }
+
+    /// Classify `err` and mark by S-STORE §9.2's context rule (card A-3c-B,
+    /// Work 2.4; FS-CONTEXT): the one place an error is marked, so that no
+    /// call site decides for itself.
+    ///
+    /// A [`StoreError::Restart`] is an outcome and a [`StoreError::Stopped`]
+    /// was marked before: both are returned unchanged and mark nothing. Any
+    /// other error marks with its class when that class poisons in every
+    /// context, or when `ctx` is [`Context::Operation`] and it poisons in an
+    /// operation. The error is returned unchanged either way, with its own
+    /// class and detail, so raising it twice is harmless.
+    pub fn raise(&self, err: StoreError, ctx: Context) -> StoreError {
+        if matches!(err, StoreError::Restart(_) | StoreError::Stopped(_)) {
+            return err;
+        }
+        let class = err.sqlstate();
+        if class.poisons_in_any_context()
+            || (ctx == Context::Operation && class.poisons_in_operation())
+        {
+            self.mark(class);
+        }
+        err
+    }
+}
+
+impl<P: Primitives> Default for Poison<P> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<P: Primitives> fmt::Debug for Poison<P> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // The encoding is not shown: a reader gets the class or `None`, as
+        // a test reads them.
+        f.debug_struct("Poison")
+            .field("class", &self.class())
+            .finish()
+    }
+}
+
+/// Whether the calling thread is panicking (S-STORE §9.2: "the panicking
+/// thread makes the mark before it releases any latch, pin or the gate it
+/// holds"; card A-3c-B, Work 2.5).
+///
+/// This does not break the sync layer's rule F2 ("no thread identity"): on
+/// OS threads it is the standard library's own per-thread answer, and no
+/// test panics under the interleaving harness (every such variant runs on OS
+/// threads), so there it answers `false` and reaches no schedule.
+pub(crate) fn thread_panicking() -> bool {
+    std::thread::panicking()
+}

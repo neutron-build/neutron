@@ -33,6 +33,10 @@
 //!   LPID allocation with the two-generation pending frees (§4.2–§4.5,
 //!   §13 step 6), and dirty eviction to fresh slots (§5.2), in pools built
 //!   with `Pool::with_writeback`.
+//! - `poison` (card A-3c-B): the poison mark and `StoreError::sqlstate`
+//!   (S-STORE §9.2 and its error table); `buf` marks before its first
+//!   release, checks the mark at every acquisition and in its waits, and
+//!   broadcasts through the sync layer's `notify_all_under`.
 //! - `buf`'s frame acquisition and pool sizing (card A-3b-0): clock
 //!   eviction of clean victims with `try_latch`, the wait for an unpin,
 //!   and the minimum pool size at open with R-1-memory's values
@@ -76,19 +80,19 @@
 //!   victims are not evicted, so a pool whose unpinned frames are all dirty
 //!   answers `PoolStarved` (§5.2): A-3c-C;
 //!   no current page map behind its `CurrentRef` in a pool built with
-//!   `Pool::new` (card A-3c builds one for `Pool::with_writeback`); no poison
-//!   check at a pin or in its load wait (§9.2): A-3c-B; no epoch-copy
-//!   reserve, image-record list or step 2, and no eviction of a dirty victim
-//!   from before the last flip (§5.2, §5.6, §13): A-3c-C; no `write_guard`
-//!   (§5.6): A-7a;
+//!   `Pool::new` (card A-3c builds one for `Pool::with_writeback`); no
+//!   epoch-copy reserve, image-record list or step 2, and no eviction of a
+//!   dirty victim from before the last flip (§5.2, §5.6, §13): A-3c-C; no
+//!   `write_guard` (§5.6): A-7a;
 //! - latch scope: `BufferPool`'s guards keep a latch past the call, and
 //!   `fetch_*` reads the store while ancestors are latched (§5.3 "No latch
 //!   escapes a call"; §5.6's restart rule): A-4a retires `pool`; `buf`
 //!   leaves both to its callers (its blocking `pin` may read a page, so a
 //!   caller under latches uses it only where §5.3 allows a read), which
 //!   A-4c's tracker checks;
-//! - fail-stop: no poison mark, and `StoreError` has no SQLSTATE mapping
-//!   (XX000, XX001, 58030, 53100, 53200; §9.2): A-3c-B, A-4c;
+//! - fail-stop (§9.2), beyond `buf` (card A-3c-B): the mark in a frame
+//!   latch's wait predicate: A-4c; the WAL writer's errors: A-7c; C-T0 v8's
+//!   waits: B-1b, B-1c;
 //! - tree: the root id in a `RwLock<PageId>` with the T-ROOT restart, not a
 //!   stable root (§6.3): A-4a; the split separator is the right page's first
 //!   key, not the shortest separator, and no prune-before-split decision
@@ -116,6 +120,7 @@ pub mod map;
 pub mod meta;
 pub mod open;
 pub mod page;
+pub mod poison;
 pub mod pool;
 pub mod store;
 pub mod tree;

@@ -44,6 +44,16 @@
 //!   lock to [`Poisoned`] and never take the guard out of the poisoning.
 //!   Making the mark and mapping the error to XX000 is A-3c's: this layer
 //!   stays free of calls into the store.
+//!
+//!   A lock of a poisoned mutex waits for the mutex's holder and acquires it
+//!   before it reports [`Poisoned`], in every backend: std's `Mutex::lock`
+//!   "will return an error once the mutex is acquired", and the model
+//!   checker's mutex takes its permit before it reads the poison. So
+//!   [`Condvar::notify_all_under`] wakes every waiter that tested its
+//!   predicate under the mutex before the call, since each one released the
+//!   mutex by sleeping before the call could take it, and a thread that takes
+//!   the mutex after the call gets [`Poisoned`] and never sleeps under it: no
+//!   wake-up is lost (card A-3c-B; follow-up A-3b-F5).
 //! - **F6, wasm32.** The module builds for wasm32-unknown-unknown, which the
 //!   gate builds for `nucleus-store` (PLAN-v3 §1.6).
 //! - **F7, a cell is never waited on** (A-3b's Work 1). Store code takes a
@@ -276,6 +286,26 @@ impl<P: Primitives> Condvar<P> {
     /// Wakes every waiter.
     pub fn notify_all(&self) {
         P::condvar_notify_all(&self.raw);
+    }
+
+    /// Wakes every waiter queued with `mutex` held, taking `mutex` in turn
+    /// (card A-3c-B, Work 9.2). S-STORE §9.2 item 4: after the failing
+    /// thread has released everything it holds, it "broadcasts to every wait
+    /// queue, taking each queue's mutex in turn"; and §9.2's mutex clause: a
+    /// mutex that a panic poisoned is one "a thread that then takes it acts
+    /// on nothing it guards: it returns the poison's error", and "only the
+    /// broadcast (item 4) still takes it, to wake the waiters queued under
+    /// it".
+    ///
+    /// It takes `mutex` as [`Mutex::lock`] does: holding it while every
+    /// waiter is woken when that is sound, and once the backend has acquired
+    /// and released it when a panic poisoned it, since a lock of a poisoned
+    /// mutex acquires it before it reports. It hands out no guard and reads
+    /// nothing the mutex guards (F5).
+    pub fn notify_all_under<T: Send>(&self, mutex: &Mutex<P, T>) {
+        let held = P::mutex_lock(&mutex.raw);
+        P::condvar_notify_all(&self.raw);
+        drop(held);
     }
 }
 
