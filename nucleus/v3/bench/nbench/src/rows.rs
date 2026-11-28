@@ -331,11 +331,12 @@ pub const ROWS: &[RowDef] = &[
     // script over the recorded fixtures and holds its output to the
     // reference parser (verdict NB-2, rework 1).
     row!(
-        "oltp-ycsb-pg17", "postgres17", VectorSearch,
+        "oltp-ycsb-pg17", ["postgres17"], VectorSearch,
         "YCSB core A–F over pgwire (JDBC) on PG17, threads 1/16/64 — the C-9 comparison row, Nucleus speaks pgwire (§3.7)",
         ["ops_sec" => HigherIsBetter, "p99_read_us" => LowerIsBetter,
          "avg_read_us" => LowerIsBetter],
-        sweep_ycsb, no_variant, init: true, final: false, reinit: true
+        sweep_ycsb, no_variant, init: true, final: false, reinit: true,
+        probe: false
     ),
     row!(
         "kv-memtier-valkey8", ["valkey8"], Memtier,
@@ -387,28 +388,31 @@ pub const ROWS: &[RowDef] = &[
         probe: true
     ),
     row!(
-        "oltp-sysbench-mysql84", "mysql84", Sysbench,
+        "oltp-sysbench-mysql84", ["mysql84"], Sysbench,
         "sysbench oltp_read_write + oltp_point_select on MySQL 8.4 (InnoDB), threads 1/16/64",
         ["tps" => HigherIsBetter, "qps" => HigherIsBetter,
          "latency_avg_ms" => LowerIsBetter, "p99_ms" => LowerIsBetter],
-        sweep_sysbench, no_variant, init: true, final: false, reinit: true
+        sweep_sysbench, no_variant, init: true, final: false, reinit: true,
+        probe: false
     ),
     row!(
-        "kv-memtier-dragonfly", "dragonfly", Memtier,
+        "kv-memtier-dragonfly", ["dragonfly"], Memtier,
         "memtier GET/SET 1:10 against Dragonfly, pipeline 1/16 — durability-unmatched: \
          the pinned v1.27.1 release has no AOF-equivalent fsync flag (snapshots only; \
          systems/dragonfly/README.md), so this number must not be read against the \
          AOF-matched Redis/Valkey pairs (PLAN-v3 §5.2 rule 3)",
         ["ops_sec" => HigherIsBetter, "p50_ms" => LowerIsBetter,
          "p99_ms" => LowerIsBetter, "kb_per_sec" => HigherIsBetter],
-        sweep_kv_fixed, no_variant, init: true, final: true, reinit: true
+        sweep_kv_fixed, no_variant, init: true, final: true, reinit: true,
+        probe: false
     ),
     row!(
-        "embedded-duckdb-tpch1", "duckdb", DuckdbTpch,
+        "embedded-duckdb-tpch1", ["duckdb"], DuckdbTpch,
         "DuckDB 2.0.1 CLI, embedded TPC-H SF1: dbgen data persisted to a file, 22 queries",
         ["wall_s" => LowerIsBetter, "user_s" => LowerIsBetter,
          "sys_s" => LowerIsBetter, "rss_kb" => LowerIsBetter],
-        sweep_single, no_variant, init: true, final: true, reinit: false
+        sweep_single, no_variant, init: true, final: true, reinit: false,
+        probe: false
     ),
 ];
 
@@ -1092,8 +1096,8 @@ mod tests {
 
     #[test]
     fn only_the_composite_row_probes() {
-        // `probe: false` everywhere except composite-stack, and the
-        // seven single-system rows' plans contain no CrashProbe.
+        // `probe: false` everywhere except composite-stack, and every
+        // single-system row's plan contains no CrashProbe.
         for row in ROWS {
             if row.id == "composite-stack" {
                 assert!(row.probe);
@@ -1196,7 +1200,7 @@ mod tests {
             let starts: Vec<_> = plan(row, &p)
                 .iter()
                 .filter_map(|s| match s {
-                    Step::Start { variant } => Some(variant.clone()),
+                    Step::Start { variant, .. } => Some(variant.clone()),
                     _ => None,
                 })
                 .collect();
@@ -1488,7 +1492,7 @@ mod tests {
         // final, no per-series reinit (the database file persists on the
         // volume across the row's runs).
         let row = RowDef::find("embedded-duckdb-tpch1").expect("row");
-        let sys = SystemDef::find(row.system).expect("system");
+        let sys = SystemDef::find(row.systems[0]).expect("system");
         assert_eq!(sys.kind, SystemKind::Transient);
         assert!(matches!(row.parser, Parser::DuckdbTpch));
         assert!(row.strict_init_digest && row.strict_final_digest);
@@ -1507,7 +1511,7 @@ mod tests {
         // discipline and the same metrics.
         let pg = RowDef::find("oltp-sysbench-pg17").expect("pg row");
         let my = RowDef::find("oltp-sysbench-mysql84").expect("mysql row");
-        assert_eq!(my.system, "mysql84");
+        assert_eq!(my.systems, ["mysql84"]);
         assert!(matches!(my.parser, Parser::Sysbench));
         assert_eq!(my.metrics, pg.metrics);
         assert_eq!(my.strict_init_digest, pg.strict_init_digest);
