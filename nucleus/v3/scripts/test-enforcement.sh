@@ -3203,10 +3203,17 @@ cid, e = pathlib.Path(b).name.split("-")[0], pathlib.Path(b).parent
 # there is `opencode run --standalone`, which reaps no orphans) a killed
 # same-group child stays a zombie and holds the pid's group, and the old
 # probe read that as alive. The state is read first, from /proc: a pid
-# counts as dead when it no longer exists or its state is Z. Read before
-# the kills, so a pid they end still reads alive; a live one is still
-# killed first, whatever EXPR says. Where /proc cannot be read, the
-# kill-based answer stands.
+# counts as dead when it and every member of its group are gone or Z
+# (ENF-HARDEN-1, ENF-ZOMBIE-1-F1: reading the leader alone let a live
+# same-group member that outlives its reaped leader read dead, so row K
+# below stopped checking the group; _state() scans for one, zombies
+# discounted, which is what the old killpg arm covered). Read before the
+# kills, so a pid they end still reads alive; a live one is still killed
+# first, whatever EXPR says. Where /proc cannot be read, or a stat line
+# cannot be read, decoded or parsed, the kill-based answer stands:
+# _state() reads the stat file as bytes and takes a ValueError or an
+# IndexError (neither is an OSError) as unreadable; before, either one
+# escaped res() before the kill loop, and a live process survived it.
 pidf, gone = pathlib.Path(b + ".n.pid"), True
 pid = int(pidf.read_text()) if pidf.exists() else None
 def _state():
@@ -3214,15 +3221,25 @@ def _state():
         return None  # no pid recorded: dead by default, as before
     if not os.path.isdir("/proc"):
         return "?"  # nothing to read: the kill-based answer
+    def stat(p):  # (state, pgrp) of /proc/<p>/stat, read as bytes after the last ')'
+        with open(f"/proc/{p}/stat", "rb") as f:
+            s = f.read().rsplit(b")", 1)[1].split()
+        return s[0].decode("ascii", "replace"), int(s[2])
     try:
-        with open(f"/proc/{pid}/stat") as f:
-            # state is field 3, after the parenthesised comm; comm can hold
-            # spaces and parentheses, so: the first field after the last ')'
-            return f.read().rsplit(")", 1)[1].split()[0]
-    except FileNotFoundError:
-        return None  # no such pid: fully gone, reaped
-    except OSError:
-        return "?"  # present but unreadable: the kill-based answer
+        try:
+            st = stat(pid)[0]
+        except FileNotFoundError:
+            st = None  # no such pid: fully gone, reaped
+        for d in os.listdir("/proc"):
+            try:
+                ms, pg = stat(d) if d.isdigit() else ("", 0)
+            except FileNotFoundError:
+                continue  # exited while we listed
+            if pg == pid and ms != "Z":
+                return "S"  # a live member still holds the group
+        return st
+    except (OSError, ValueError, IndexError):
+        return "?"  # present but unreadable or undecodable: the kill-based answer
 state = _state()
 for kill in (os.killpg, os.kill) if pid is not None else ():  # os.kill: a child left in the runner's own group
     try:
@@ -3471,7 +3488,7 @@ kill "$zk" 2>/dev/null || true; wait "$zk" 2>/dev/null || true
 # probe lets the host's init reap the zombies, which would make the row
 # pass with and without the fix. The CT rows cannot be reused here: in
 # their real-unshare runs the pid file holds a namespace pid, so they
-# remove it before res (lines 3184-3187) — dead() reads the pid file, so
+# remove it before res (the CT note: "The fake's pid file holds a namespace pid in these runs") — dead() reads the pid file, so
 # the probe must run in the same pid world as the fake. ---
 declare -f res >"$t/res.def"
 sed -e '/^import contextlib/a import ctypes; ctypes.CDLL(None).prctl(36, 1, 0, 0, 0)  # ENF-ZOMBIE-1: adopt the run orphans, reap none' -e "\$a import subprocess; sys.exit(subprocess.run(['bash', os.environ['Z_PROBE'], out.name, os.environ['E2E'], os.getcwd()]).returncode)  # ENF-ZOMBIE-1: probe before exit, while the zombies are unreaped" "$t/e2e.py" >"$t/e2e-zns.py"
