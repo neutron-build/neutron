@@ -12,6 +12,12 @@
 //! are skipped. Which files are in scope is decided by
 //! `scripts/check-api-surface.sh`.
 //!
+//! One boundary is not crossed by an entry (card A-1a-B-F2): the associated
+//! fns and consts of a type an entry names. Each needs an entry of its own; a
+//! listed type used to admit every method it has. Their names come from the
+//! core crates' own sources (`inherent_items`), which the script passes with
+//! `--core`; without them this rule is off.
+//!
 //! Also refused (card A-1a-B-F2; each let compiling code use a core item the
 //! path rule never saw):
 //! - a core crate name that is neither a path root nor a plain
@@ -21,11 +27,16 @@
 //!   macro variable, which reads as a glob over everything below;
 //! - `include!` and `#[path = …]`: the script is given `.rs` files by their
 //!   module paths, so an included or redirected file is never read.
+//! - a withheld associated item in the short form (`BTree::open`, also through
+//!   a re-export or qualified) and in the method form (`.root_page()`). The
+//!   method form is matched by name after a dot, because a syntactic lint
+//!   cannot see a receiver's type: a withheld name is refused on every receiver.
 
 use std::process::ExitCode;
 
 const CRATES: [&str; 4] = ["nucleus_store", "nucleus_env", "nucleus_am", "nucleus_txn"];
 
+const USAGE: &str = "usage: xtask api-surface [--core FILE...] -- ALLOWLIST FILE...";
 const INCLUDE_MSG: &str = "`include!` is not allowed in standard-tier code: the lint is given `.rs` files by their module paths and would not read the included file";
 const PATH_MSG: &str = "`#[path = …]` is not allowed in standard-tier code: the lint is given `.rs` files by their module paths and would not read the redirected module";
 /// Rust's strict and reserved keywords. None can name a macro, so `keyword!`
@@ -86,27 +97,54 @@ const KEYWORDS: [&str; 52] = [
 ];
 
 pub fn run(args: &[String]) -> ExitCode {
-    let Some((allow_path, files)) = args.split_first() else {
-        eprintln!("usage: xtask api-surface ALLOWLIST FILE...");
-        return ExitCode::from(2);
-    };
-    let allow = match std::fs::read_to_string(allow_path) {
-        Ok(s) => parse_allowlist(&s),
-        Err(e) => {
-            eprintln!("api-surface: {allow_path}: {e}");
+    let mut core_src: Vec<String> = Vec::new();
+    let mut rest: &[String] = args;
+    if args.first().is_some_and(|a| a.starts_with("--")) {
+        let mut i = 0;
+        while args.get(i).is_some_and(|a| a != "--") {
+            let flag = &args[i];
+            i += 1;
+            let Some(value) = args.get(i) else {
+                eprintln!("api-surface: {flag} needs a value. {USAGE}");
+                return ExitCode::from(2);
+            };
+            match flag.as_str() {
+                "--core" => core_src.push(value.clone()),
+                _ => {
+                    eprintln!("api-surface: unknown option `{flag}`. {USAGE}");
+                    return ExitCode::from(2);
+                }
+            }
+            i += 1;
+        }
+        if args.get(i).is_none() {
+            eprintln!("api-surface: no `--` before ALLOWLIST. {USAGE}");
             return ExitCode::from(2);
         }
+        rest = &args[i + 1..];
+    }
+    let Some((allow_path, files)) = rest.split_first() else {
+        eprintln!("{USAGE}");
+        return ExitCode::from(2);
     };
+    let mut inherent = Inherent::default();
     let mut bad = 0usize;
+    for f in &core_src {
+        match read(f) {
+            Ok(src) => inherent.add(&src),
+            Err(e) => return unreadable(e),
+        }
+    }
+    let allow = match read(allow_path).map(|s| parse_allowlist(&s)) {
+        Ok(a) => a,
+        Err(e) => return unreadable(e),
+    };
     for f in files {
-        let src = match std::fs::read_to_string(f) {
+        let src = match read(f) {
             Ok(s) => s,
-            Err(e) => {
-                eprintln!("api-surface: {f}: {e}");
-                return ExitCode::from(2);
-            }
+            Err(e) => return unreadable(e),
         };
-        for v in check(&src, &allow) {
+        for v in check_with(&src, &allow, &inherent) {
             println!("{f}:{}: {}", v.line, v.msg);
             bad += 1;
         }
@@ -119,6 +157,15 @@ pub fn run(args: &[String]) -> ExitCode {
     }
     println!("api-surface: {} file(s) clean", files.len());
     ExitCode::SUCCESS
+}
+
+fn read(path: &str) -> Result<String, String> {
+    std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))
+}
+
+fn unreadable(e: String) -> ExitCode {
+    eprintln!("api-surface: {e}");
+    ExitCode::from(2)
 }
 
 /// One path per line; `#` comments; a trailing `::*` is the same as the bare path.
@@ -137,15 +184,92 @@ fn allowed(path: &str, allow: &[String]) -> bool {
     })
 }
 
+/// Whether `path` may be used: the prefix rule (`allowed`), and, below the
+/// entry that admits it, no name that is a type stepping into one of its
+/// inherent associated items, each of which needs an entry of its own.
+fn admits(path: &str, allow: &[String], inherent: &Inherent) -> bool {
+    if !allowed(path, allow) {
+        return false;
+    }
+    allow.iter().any(|a| {
+        let Some(rest) = path
+            .strip_prefix(a.as_str())
+            .filter(|r| r.is_empty() || r.starts_with("::"))
+        else {
+            return false;
+        };
+        let mut owner = a.rsplit("::").next();
+        for name in rest.split("::").skip(1) {
+            if owner.is_some_and(|o| inherent.has(o, name)) {
+                return false;
+            }
+            owner = Some(name);
+        }
+        true
+    })
+}
+
+/// The inherent associated items the core crates declare, by type name.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Inherent {
+    items: Vec<(String, String)>,
+}
+
+impl Inherent {
+    /// Adds the inherent items of every `impl` block in `src`.
+    fn add(&mut self, src: &str) {
+        self.items.extend(inherent_items(src));
+    }
+
+    /// The inherent items of a type named `ty`.
+    fn of(&self, ty: &str) -> impl Iterator<Item = &str> {
+        self.items
+            .iter()
+            .filter(move |(t, _)| t == ty)
+            .map(|(_, i)| i.as_str())
+    }
+
+    /// Whether `item` is an inherent associated item of a type named `ty`.
+    fn has(&self, ty: &str, item: &str) -> bool {
+        self.items.iter().any(|(t, i)| t == ty && i == item)
+    }
+}
+
+/// For each allowlist entry, the inherent items of the type it names that no
+/// entry admits.
+fn withheld(allow: &[String], inherent: &Inherent) -> Vec<(String, Vec<String>)> {
+    allow
+        .iter()
+        .filter_map(|entry| {
+            let ty = entry.rsplit("::").next()?;
+            let items: Vec<String> = inherent
+                .of(ty)
+                .filter(|w| !admits(&format!("{entry}::{w}"), allow, inherent))
+                .map(str::to_string)
+                .collect();
+            (!items.is_empty()).then(|| (entry.clone(), items))
+        })
+        .collect()
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct Violation {
     pub line: usize,
     pub msg: String,
 }
 
+/// The lint without the core crates' sources: the associated-item rule is off.
+/// The entry point of the eight original unit tests; the script always passes
+/// the sources and calls `check_with` through `run`.
+#[cfg(test)]
 pub fn check(src: &str, allow: &[String]) -> Vec<Violation> {
+    check_with(src, allow, &Inherent::default())
+}
+
+pub fn check_with(src: &str, allow: &[String], inherent: &Inherent) -> Vec<Violation> {
     let t = lex(src);
     let ctx = contexts(&t);
+    let held = withheld(allow, inherent);
     let mut out = Vec::new();
     for i in 0..t.len() {
         let tok = &t[i].tok;
@@ -175,7 +299,51 @@ pub fn check(src: &str, allow: &[String]) -> Vec<Violation> {
                 msg: PATH_MSG.to_string(),
             });
         }
-        let Some(name) = tok.name() else { continue };
+        // The associated items of a listed type that have no entry of their own.
+        let withheld_name = |n: &str| {
+            held.iter()
+                .find_map(|(_, items)| items.iter().find(|w| w.as_str() == n))
+        };
+        let name = tok.name();
+        // The method form: `.root_page`, matched by name (a receiver's type is not visible here).
+        if *tok == Tok::Punct('.')
+            && let Some(w) = t
+                .get(i + 1)
+                .and_then(|x| x.tok.name())
+                .and_then(withheld_name)
+        {
+            out.push(Violation {
+                line,
+                msg: method_msg(&held, w),
+            });
+        }
+        if let Some((entry, items)) = held.iter().find(|(e, _)| name == e.rsplit("::").next()) {
+            // The short form: `BTree::open` and `<BTree>::open`, when the path rule did not just read the whole path.
+            if !core_rooted(&t, i) {
+                let colon = usize::from(next == Some(&Tok::Punct('>')));
+                if after(colon + 1) == Some(&Tok::Colons) {
+                    match after(colon + 2) {
+                        Some(Tok::Star) => out.push(Violation {
+                            line,
+                            msg: format!(
+                                "`{entry}::*` imports the associated items of the listed type `{entry}`, and `{}` is not in the API allowlist (each needs its own entry)",
+                                items.first().cloned().unwrap_or_default()
+                            ),
+                        }),
+                        Some(x) => {
+                            if let Some(w) = x.name().and_then(|n| items.iter().find(|w| w.as_str() == n)) {
+                                out.push(Violation {
+                                    line,
+                                    msg: short_msg(entry, w),
+                                });
+                            }
+                        }
+                        None => {}
+                    }
+                }
+            }
+        }
+        let Some(name) = name else { continue };
         if !CRATES.contains(&name) {
             continue;
         }
@@ -195,12 +363,7 @@ pub fn check(src: &str, allow: &[String]) -> Vec<Violation> {
                     paths.push((format!("{name}::*"), line));
                 }
                 for (p, l) in paths {
-                    if !allowed(&p, allow) {
-                        out.push(Violation {
-                            line: l,
-                            msg: format!("`{p}` is not in the API allowlist"),
-                        });
-                    }
+                    report(&p, l, allow, inherent, &held, &mut out);
                 }
             }
             _ => {
@@ -216,6 +379,72 @@ pub fn check(src: &str, allow: &[String]) -> Vec<Violation> {
         }
     }
     out
+}
+
+fn associated(entry: &str, w: &str) -> String {
+    format!("`{w}` is an associated item of the listed type `{entry}`; each needs its own entry")
+}
+
+fn short_msg(entry: &str, w: &str) -> String {
+    format!(
+        "`{}::{w}` is `{entry}::{w}`, which is not in the API allowlist ({})",
+        entry.rsplit("::").next().unwrap_or_default(),
+        associated(entry, w)
+    )
+}
+
+fn method_msg(held: &[(String, Vec<String>)], w: &str) -> String {
+    let entries: Vec<&str> = held
+        .iter()
+        .filter(|(_, items)| items.iter().any(|i| i == w))
+        .map(|(e, _)| e.as_str())
+        .collect();
+    format!(
+        "method `{w}` of the listed type(s) {} is not in the API allowlist (a syntactic lint cannot see a receiver's type, so a withheld name is refused after a dot in all standard-tier code)",
+        entries.join(", ")
+    )
+}
+
+/// Judges one path of a core-rooted use tree against the allowlist.
+fn report(
+    p: &str,
+    line: usize,
+    allow: &[String],
+    inherent: &Inherent,
+    held: &[(String, Vec<String>)],
+    out: &mut Vec<Violation>,
+) {
+    if let Some((entry, items)) = p
+        .strip_suffix("::*")
+        .and_then(|owner| held.iter().find(|(e, _)| e == owner))
+    {
+        out.push(Violation {
+            line,
+            msg: format!(
+                "`{p}` imports the associated items of the listed type `{entry}`, and `{}` is not in the API allowlist (each needs its own entry)",
+                items.first().cloned().unwrap_or_default()
+            ),
+        });
+        return;
+    }
+    if admits(p, allow, inherent) {
+        return;
+    }
+    let step = held.iter().find_map(|(e, items)| {
+        let w = p.strip_prefix(e.as_str())?.strip_prefix("::")?;
+        (!w.is_empty() && !w.contains("::"))
+            .then(|| items.iter().find(|i| i.as_str() == w))
+            .flatten()
+            .map(|w| (e.as_str(), w.as_str()))
+    });
+    let msg = match step {
+        Some((entry, w)) => format!(
+            "`{p}` is not in the API allowlist ({})",
+            associated(entry, w)
+        ),
+        None => format!("`{p}` is not in the API allowlist"),
+    };
+    out.push(Violation { line, msg });
 }
 
 /// Whether the core crate name at `i` is a plain root import: `use nucleus_store;`,
@@ -235,6 +464,20 @@ fn bare_import(t: &[Token], ctx: &[Ctx], i: usize) -> bool {
                         && before(2).is_some_and(|j| code(j) && kw(j, "use")))
                     || (kw(k, "crate") && before(2).is_some_and(|j| code(j) && kw(j, "extern"))))
         })
+}
+
+/// Whether the name at `i` continues a path rooted at a core crate: the path
+/// rule reads the whole path then, and the short form would report it twice.
+fn core_rooted(t: &[Token], i: usize) -> bool {
+    let mut k = i;
+    while k >= 2 && t[k - 1].tok == Tok::Colons {
+        let Some(root) = k.checked_sub(2) else { break };
+        if t[root].tok.name().is_none() {
+            break;
+        }
+        k = root;
+    }
+    k != i && t[k].tok.name().is_some_and(|n| CRATES.contains(&n))
 }
 
 /// Expands the path or use tree at `i` under `prefix`; returns the next index.
@@ -410,6 +653,170 @@ fn opens_tree(t: &[Token], i: usize) -> bool {
     }
     // A definition, `macro_rules! name {…}`.
     names_a_macro(1) && punct(2, '!') && tok(3).is_some_and(|x| x.is_kw("macro_rules"))
+}
+
+/// The `pub fn` and `pub const` items of every inherent `impl` block in `src`,
+/// as (type name, item name). The type is the last segment of the `impl`'s
+/// self type, so every `impl` of a type counts, in any file and with any
+/// generic parameters. A block with `for` is a trait impl and is skipped: a
+/// trait's methods come with the trait. Items without a plain `pub` are not
+/// reachable from another crate and are skipped. Impl blocks a macro
+/// generates are not seen.
+pub fn inherent_items(src: &str) -> Vec<(String, String)> {
+    let t = lex(src);
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < t.len() {
+        if t[i].tok.is_kw("impl") && !is_arrow_before(&t, i) {
+            i = impl_block(&t, i + 1, &mut out);
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Whether the tokens before `i` are `->`: `-> impl Trait { … }` is a return
+/// type whose block is the function's body, not an impl block.
+fn is_arrow_before(t: &[Token], i: usize) -> bool {
+    i >= 2 && t[i - 1].tok.is_punct('>') && t[i - 2].tok.is_punct('-')
+}
+
+/// One `impl` block, from just after `impl`; returns the index after it.
+fn impl_block(t: &[Token], mut i: usize, out: &mut Vec<(String, String)>) -> usize {
+    // Generic parameters, then the self type's path.
+    if t.get(i).is_some_and(|x| x.tok.is_punct('<')) {
+        i = skip_angles(t, i + 1);
+    }
+    let mut ty: Option<&str> = None;
+    while let Some(n) = t.get(i).and_then(|x| x.tok.name()) {
+        ty = Some(n);
+        i += 1;
+        if t.get(i).is_some_and(|x| x.tok == Tok::Colons) {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    let Some(ty) = ty else { return skip_impl(t, i) };
+    // Generic arguments on the self type.
+    if t.get(i).is_some_and(|x| x.tok.is_punct('<')) {
+        i = skip_angles(t, i + 1);
+    }
+    match t.get(i).map(|x| &x.tok) {
+        Some(x) if x.is_kw("for") => return skip_impl(t, i),
+        Some(x) if x.is_kw("where") => i = body_start(t, i + 1),
+        Some(Tok::Open) => {}
+        _ => return skip_impl(t, i),
+    }
+    // The body: items at its top level only (a method's own items sit deeper).
+    let mut depth = 1usize;
+    i += 1;
+    while i < t.len() && depth > 0 {
+        match t[i].tok {
+            Tok::Open => depth += 1,
+            Tok::Close => depth -= 1,
+            _ => {}
+        }
+        if depth == 1 && t[i].tok.is_kw("pub") {
+            i = pub_item(t, i + 1, ty, out);
+        } else {
+            i += 1;
+        }
+    }
+    i
+}
+
+/// One item after `pub`, at `i`; records a `fn` or a `const` by name and
+/// returns the index after the name. `pub(crate)` and its like, and anything
+/// else, are skipped without a record.
+fn pub_item(t: &[Token], mut i: usize, ty: &str, out: &mut Vec<(String, String)>) -> usize {
+    let mut record = |i: usize| {
+        if let Some(n) = t.get(i).and_then(|x| x.tok.name()) {
+            out.push((ty.to_string(), n.to_string()));
+        }
+    };
+    loop {
+        match t.get(i).map(|x| &x.tok) {
+            Some(x) if x.is_kw("async") || x.is_kw("unsafe") => i += 1,
+            Some(x) if x.is_kw("extern") => i += 2, // `extern "C" fn`
+            Some(x) if x.is_kw("const") => {
+                if t.get(i + 1).is_some_and(|x| x.tok.is_kw("fn")) {
+                    i += 1; // `const fn`
+                } else {
+                    record(i + 1);
+                    return i + 2;
+                }
+            }
+            Some(x) if x.is_kw("fn") => {
+                record(i + 1);
+                return i + 2;
+            }
+            _ => return i,
+        }
+    }
+}
+
+/// The index of the block that follows a `where` clause: the first `{` outside
+/// every `(`…`)` and `[…]` group of the clause, or the end of the tokens.
+fn body_start(t: &[Token], mut i: usize) -> usize {
+    let mut nest = 0usize;
+    while i < t.len() {
+        match &t[i].tok {
+            Tok::Punct('(') | Tok::Punct('[') => nest += 1,
+            Tok::Punct(')') | Tok::Punct(']') => nest = nest.saturating_sub(1),
+            Tok::Open if nest == 0 => return i,
+            _ => {}
+        }
+        i += 1;
+    }
+    i
+}
+
+/// Skips an impl this reader does not follow: past its block, or its `;`.
+fn skip_impl(t: &[Token], mut i: usize) -> usize {
+    while i < t.len() && t[i].tok != Tok::Open && !t[i].tok.is_punct(';') {
+        i += 1;
+    }
+    if i < t.len() && t[i].tok == Tok::Open {
+        skip_block(t, i + 1)
+    } else {
+        i + 1
+    }
+}
+
+/// Just past the block that opens at `i - 1`.
+fn skip_block(t: &[Token], mut i: usize) -> usize {
+    let mut depth = 1usize;
+    while i < t.len() && depth > 0 {
+        match t[i].tok {
+            Tok::Open => depth += 1,
+            Tok::Close => depth -= 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    i
+}
+
+/// Just past the `>` that closes the `<` before `i`. `->` and `=>` are not closes.
+fn skip_angles(t: &[Token], mut i: usize) -> usize {
+    let mut depth = 1usize;
+    while i < t.len() {
+        let before = i.saturating_sub(1);
+        match &t[i].tok {
+            Tok::Punct('<') => depth += 1,
+            Tok::Punct('>') if !t[before].tok.is_punct('-') && !t[before].tok.is_punct('=') => {
+                depth -= 1;
+                if depth == 0 {
+                    return i + 1;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    i
 }
 
 /// Just enough of a Rust lexer to find paths: comments, string/char literals
@@ -722,9 +1129,7 @@ mod tests {
         assert!(paths("nucleus_txn::Ts::<>::default").is_empty());
     }
 
-    fn list(entries: &[&str]) -> Vec<String> {
-        entries.iter().map(|e| e.to_string()).collect()
-    }
+    // --- card A-1a-B-F2 -----------------------------------------------------
 
     #[test]
     fn raw_identifiers_are_names_never_keywords() {
@@ -742,6 +1147,212 @@ mod tests {
                 .contains("aliasing")
         );
         assert!(check("use nucleus_store::KvError as r#as;", &allow()).is_empty());
+    }
+
+    /// The fake core crate the self-test of scripts/check-api-surface.sh uses.
+    const CORE: &str = "
+        pub struct BTree { root: u64 }
+        pub struct TreeStats { pub height: u32 }
+        impl BTree {
+            pub fn new() -> Self { Self { root: 0 } }
+            pub fn open(root: u64) -> Self { Self { root } }
+            pub const CAP: usize = 16;
+            pub async fn load() -> u64 { 0 }
+            pub unsafe fn raw() {}
+            pub const fn cfn() -> u64 { 1 }
+            pub(crate) fn hidden() {}
+            fn private() {}
+            pub fn root_page(&self) -> u64 { fn nested() -> u64 { 9 } self.root + nested() }
+        }
+        impl core::fmt::Debug for BTree {
+            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result { Ok(()) }
+        }
+        impl<S> Iterator for TreeStats where TreeStats: Sized {
+            type Item = u32;
+            fn next(&mut self) -> Option<u32> { None }
+        }
+        impl TreeStats { pub fn height(&self) -> u32 { self.height } }
+    ";
+
+    fn core() -> Inherent {
+        let mut inherent = Inherent::default();
+        inherent.add(CORE);
+        inherent
+    }
+
+    fn list(entries: &[&str]) -> Vec<String> {
+        entries.iter().map(|e| e.to_string()).collect()
+    }
+
+    #[test]
+    fn inherent_items_reads_pub_fn_and_const_of_inherent_impls() {
+        assert_eq!(
+            inherent_items(CORE),
+            [
+                ("BTree", "new"),
+                ("BTree", "open"),
+                ("BTree", "CAP"),
+                ("BTree", "load"),
+                ("BTree", "raw"),
+                ("BTree", "cfn"),
+                ("BTree", "root_page"),
+                ("TreeStats", "height"),
+            ]
+            .map(|(t, i)| (t.to_string(), i.to_string()))
+        );
+    }
+
+    #[test]
+    fn inherent_items_follows_the_impl_shapes_of_the_real_crates() {
+        assert_eq!(
+            inherent_items(
+                "impl<H: File> Pool<H> where H: File { pub fn new(f: H) -> Self { loop {} } pub fn with(p: H, c: u8) -> Self {} }"
+            ),
+            [("Pool", "new"), ("Pool", "with")].map(|(t, i)| (t.to_string(), i.to_string()))
+        );
+        assert_eq!(
+            inherent_items(
+                "impl<'a, 'p, H: File, P: Primitives> Hold<'a, 'p, H, P> { pub fn mark(&mut self) {} }"
+            ),
+            [("Hold", "mark")].map(|(t, i)| (t.to_string(), i.to_string()))
+        );
+        assert_eq!(
+            inherent_items(
+                "impl<T: Fn() -> u8, U, const N: usize> Foo<T, U, N> { pub const K: [u8; N] = [0; N]; }"
+            ),
+            [("Foo", "K")].map(|(t, i)| (t.to_string(), i.to_string()))
+        );
+        // Trait impls, negative impls and return-position `impl Trait` are not inherent blocks.
+        assert!(inherent_items("impl<H: File, P: Primitives, const FREESET: bool> Drop for FireOnDrop<'_, H, P, FREESET> { fn drop(&mut self) { pub(crate) struct S; } }").is_empty());
+        assert!(inherent_items("impl<H: File, P: Primitives> core::fmt::Debug for GateHold<'_, H, P> { fn fmt(&self) {} }").is_empty());
+        assert!(
+            inherent_items("impl<H: File, P: Primitives> Copy for Hold<'_, '_, H, P> {}")
+                .is_empty()
+        );
+        assert!(
+            inherent_items(
+                "impl !Send for X; impl<T> From<X> for Y<T> where T: Sized { pub fn f() {} }"
+            )
+            .is_empty()
+        );
+        assert!(
+            inherent_items(
+                "fn f() -> impl Iterator<Item = u8> { pub fn g() {} std::iter::empty() }"
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_listed_type_does_not_admit_its_associated_items() {
+        let inherent = core();
+        let both = list(&[
+            "nucleus_store::BTree",
+            "nucleus_store::BTree::open",
+            "nucleus_store::page",
+        ]);
+        for p in [
+            "nucleus_store::BTree",
+            "nucleus_store::BTree::open",
+            "nucleus_store::page::MAX_KEY",
+        ] {
+            assert!(admits(p, &both, &inherent), "{p}");
+        }
+        let tree_only = list(&["nucleus_store::BTree"]);
+        for p in [
+            "nucleus_store::BTree::open",
+            "nucleus_store::BTree::root_page",
+        ] {
+            assert!(allowed(p, &tree_only), "the prefix rule alone allows {p}");
+            assert!(!admits(p, &tree_only, &inherent), "{p}");
+        }
+        assert!(admits("nucleus_store::BTree", &tree_only, &inherent));
+        // A crate-root entry withholds them too; a variant and a module below an entry do not.
+        assert!(!admits(
+            "nucleus_store::BTree::open",
+            &list(&["nucleus_store"]),
+            &inherent
+        ));
+        assert!(admits(
+            "nucleus_txn::visibility::Read::Committed",
+            &list(&["nucleus_txn::visibility::Read"]),
+            &inherent
+        ));
+        assert!(admits(
+            "nucleus_store::page::MAX_KEY",
+            &list(&["nucleus_store::page"]),
+            &inherent
+        ));
+        // Without the core sources the rule is off: `admits` is `allowed`.
+        for p in [
+            "nucleus_store::BTree",
+            "nucleus_store::BTree::open",
+            "nucleus_store::BTreeX",
+        ] {
+            assert_eq!(
+                admits(p, &tree_only, &Inherent::default()),
+                allowed(p, &tree_only),
+                "{p}"
+            );
+        }
+    }
+
+    #[test]
+    fn associated_items_need_their_own_entry_in_every_path_form() {
+        let inherent = core();
+        let a = list(&["nucleus_store::BTree"]);
+        let msgs = |src: &str| {
+            check_with(src, &a, &inherent)
+                .into_iter()
+                .map(|v| v.msg)
+                .collect::<Vec<_>>()
+        };
+        // The long form.
+        assert_eq!(
+            msgs("pub fn f() -> BTree { nucleus_store::BTree::open(1) }"),
+            ["`nucleus_store::BTree::open` is not in the API allowlist (`open` is an associated item of the listed type `nucleus_store::BTree`; each needs its own entry)".to_string()]
+        );
+        // The short form, through an import, a re-export, and qualified.
+        for src in [
+            "use nucleus_store::BTree;\npub fn f() -> BTree { BTree::open(1) }",
+            "pub fn f(t: crate::shim::BTree) -> u64 { crate::shim::BTree::CAP }",
+            "pub fn f() -> core::BTree { <core::BTree>::open(1) }",
+        ] {
+            let m = msgs(src);
+            assert!(
+                m.iter()
+                    .any(|m| m.contains("is not in the API allowlist (`")
+                        && m.contains("associated item of the listed type `nucleus_store::BTree`")),
+                "{src}: {m:?}"
+            );
+        }
+        // The method form, by name after a dot.
+        assert_eq!(
+            msgs("pub fn f(t: &nucleus_store::BTree) -> u64 { t.root_page() }"),
+            ["method `root_page` of the listed type(s) nucleus_store::BTree is not in the API allowlist (a syntactic lint cannot see a receiver's type, so a withheld name is refused after a dot in all standard-tier code)".to_string()]
+        );
+        // A glob below the listed type imports its associated items.
+        assert!(
+            msgs("use nucleus_store::BTree::*;")[0]
+                .contains("imports the associated items of the listed type `nucleus_store::BTree`")
+        );
+        // Once listed, the item passes in every form.
+        let a = list(&[
+            "nucleus_store::BTree",
+            "nucleus_store::BTree::open",
+            "nucleus_store::BTree::root_page",
+        ]);
+        assert!(check_with("use nucleus_store::BTree;\npub fn f(t: &BTree) -> BTree { t.root_page(); BTree::open(1) }", &a, &inherent).is_empty());
+        // A trait's methods come with the trait.
+        let a = list(&["nucleus_env::Env"]);
+        assert!(
+            check_with(
+                "pub fn f<E: nucleus_env::Env>(e: &E) -> u8 { nucleus_env::Env::read(e) }",
+                &a,
+                &inherent
+            )
+            .is_empty()
+        );
     }
 
     #[test]
