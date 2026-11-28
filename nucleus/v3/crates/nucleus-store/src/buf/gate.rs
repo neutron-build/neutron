@@ -45,10 +45,20 @@
 //!   as image `k`'s (§4.1), and set `e := k+1`").
 //! - **The epoch cannot move under a shared hold** (G2), so the epoch
 //!   [`GateHold::epoch`] read at its grant is the gate's for the hold's life.
+//! - **G7, the list opens** (card A-3c-C, Work 5; §13 step 0 item 2: "open
+//!   image `k`'s image-record list (step 2; card S-MU), and set `e := k+1`";
+//!   §15's stand-in S1): the flip opens the image-record list for image `k`,
+//!   the epoch before the advance, under the gate's mutex and after G5's
+//!   refusal; a list open with records refuses it (XX000) and the epoch does
+//!   not move, since "At most one checkpoint runs at a time" (§13). The
+//!   list's mutex nests inside the gate's. Tests `image_list_rules`,
+//!   `flip_refuses_open_list`; mutants FLIP-NO-LIST,
+//!   ADVANCE-EPOCH-OVER-RECORDS.
 //!
 //! Tests `gate_rules`, `s1_records_root`, `gate_try_table`, `evict_holds_gate`,
 //! `t_pin_load_race_k`; mutants WB-GATE-WRITER-STARVE, WB-EPOCH-NOT-ADVANCED,
-//! WB-ROOT-NOT-RECORDED, WB-GATE-BLOCKING.
+//! WB-ROOT-NOT-RECORDED, WB-GATE-BLOCKING, FLIP-NO-LIST,
+//! ADVANCE-EPOCH-OVER-RECORDS.
 
 use nucleus_env::File;
 
@@ -399,11 +409,28 @@ impl<H: File, P: Primitives> FlipGuard<'_, H, P> {
     /// G5: `e := e + 1` (S-STORE §13 step 0 item 2, "set `e := k+1`"), and
     /// the new epoch.
     ///
+    /// Card A-3c-C (Work 5; §13 step 0 item 2: "open image `k`'s image-record
+    /// list (step 2; card S-MU), and set `e := k+1`"; §15's stand-in S1; §13:
+    /// "At most one checkpoint runs at a time"). On a write-back pool, under
+    /// the gate's mutex and in this order: the `u32::MAX` refusal, changing
+    /// nothing; then the image-record list opens for image `k`, the epoch
+    /// before the advance; then the epoch moves. A list that is open and
+    /// holds records refuses the flip (XX000) and the epoch does not move.
+    /// The list's mutex nests inside the gate's: the list is a leaf, and the
+    /// flip holds the gate exclusively, so no gated operation runs between
+    /// the refusal and the advance. A pool built with `Pool::new` has no
+    /// list, and nothing changes for it. The list's own rule is
+    /// `imagelist`'s (`ImageList::open_for`); tests `image_list_rules`,
+    /// `flip_refuses_open_list`; mutants FLIP-NO-LIST,
+    /// ADVANCE-EPOCH-OVER-RECORDS.
+    ///
     /// # Errors
     /// [`StoreError::Invalid`] at `u32::MAX`, with the epoch unchanged (a
     /// flip that would carry the epoch past `2^32 − 1` is an engine
     /// invariant violation; meta's `epoch` is a `u32`), raised under the
     /// gate's mutex before it is released (card A-3c-B, Work 4: G5);
+    /// [`StoreError::Internal`] for a list open with records, raised, the
+    /// epoch unchanged (card A-3c-C);
     /// [`StoreError::Poisoned`] if the gate's mutex was poisoned.
     pub fn advance_epoch(&mut self) -> Result<u32, StoreError> {
         let mut s = self.pool.gate_lock()?;
@@ -414,6 +441,11 @@ impl<H: File, P: Primitives> FlipGuard<'_, H, P> {
             drop(s);
             return Err(e);
         };
+        // The image the flip closes is the epoch before the advance: the
+        // list opens for it, under the gate's mutex, before the epoch moves.
+        if let Some(wb) = self.pool.wb() {
+            wb.list.open_for(&self.pool.poison, s.epoch)?;
+        }
         s.epoch = next;
         Ok(s.epoch)
     }

@@ -194,23 +194,50 @@
 //!   GATE-EXCL-NO-RETEST, GATEHOLD-NO-NOTIFY, FLIPGUARD-NO-NOTIFY,
 //!   MAPLATCH-NO-RETEST, MAPLATCH-UNCOUNTED, MAPLATCH-NO-NOTIFY,
 //!   MAPLATCH-NOTIFY-PAST-ONE.
+//! - **BUF-RESERVE-APART** (card A-3c-C; S-STORE §5.6 "Reserve": "Epoch
+//!   copies come from the `R_EPOCH` reserve"; R-1-memory §4.3): a write-back
+//!   pool's last `R_EPOCH` frames are `Reserved` from construction: never on
+//!   the free list, in the page table or under the clock. No pin, victim or
+//!   frame acquisition reaches one until the reserve's draw (card A-3c-C-B);
+//!   a pool built with `Pool::new` sets none apart. Test `reserve_split`;
+//!   mutants RESERVE-NOT-EXCLUDED, RESERVE-AT-FRONT-UNREPORTED.
+//! - **The unheld event of a write that keeps its victim** (card A-3c, Work
+//!   8.3; follow-up A-3c-F2 item 4): a write that cleans a victim and leaves
+//!   it in the table (`Kept` after E5 or E6) counts as an unheld event, as
+//!   U1–U4 do, so an acquisition waiting at A7 re-tests the pool. Test
+//!   `kept_write_wakes_waiter` (card A-3c-C, Work 11.4, a `Deadlock` in
+//!   every execution without it); mutant KEPT-NO-UNHELD.
+//!
+//! Card A-3c-C: the epoch-copy reserve's frames set apart (Work 1,
+//! `pool::Pool::build` and `Pool::reserve_frames`) and the image-record list
+//! (Work 4, `imagelist`: its keys, its chained index, its register of the
+//!   writes in flight, and the flip that opens it, Work 5 in `gate`), each
+//!   allocated at construction through the allocation seam (`alloc`). Each
+//!   module's own doc states the invariants it owns. The reserve's draw,
+//!   claim and install, and the writes that append to the list, are cards
+//!   A-3c-C-B's and A-3c-C-C's: until they land the list is only opened, and
+//!   nothing appends to it but a test probe.
 //!
 //! # What later cards add (not here)
 //!
-//! Card A-3c-C: the epoch-copy reserve sized from
-//! `PoolSizing::r_epoch`, the image-record list and step 2, and the write of
-//! a dirty victim from before the last flip (§5.2), which `evict` now passes
-//! over (`PrevEpoch`); until it lands `acquire`'s `PoolStarved` remains the
-//! answer when every unpinned frame is dirty and unwritable. Card A-7a:
-//! `write_guard`, whose copy decision `cmap`'s touch check stands in for.
+//! Cards A-3c-C-B and A-3c-C-C (the rest of row A-3c-C): the reserve's draw,
+//! claim and install on the frames card A-3c-C set apart, the writes that
+//! append to the image-record list, among them §5.2's write of a dirty
+//! victim from before the last flip, which `evict` now passes over
+//! (`PrevEpoch`), and step 2's data phase and map phase (§5.2, §5.6, §13);
+//! until they land `acquire`'s `PoolStarved` remains the answer when every
+//! unpinned frame is dirty and unwritable. Card A-7a: `write_guard`, whose
+//! copy decision `cmap`'s touch check stands in for.
 
 mod acquire;
+mod alloc;
 mod bitmap;
 mod cmap;
 mod evict;
 mod fault;
 mod frame;
 mod gate;
+mod imagelist;
 mod key;
 mod lpids;
 mod pool;
@@ -228,6 +255,7 @@ pub use frame::{
     HeldPage, Pin, Removal, SharedGuard, VictimGuard,
 };
 pub use gate::{FlipGuard, GateHold, ImageRoot};
+pub use imagelist::{ImageKey, ImageListInfo, ListProbe, Record};
 pub use key::PageKey;
 pub use lpids::{AllocRestart, LpidAlloc, LpidStats};
 pub use pool::{

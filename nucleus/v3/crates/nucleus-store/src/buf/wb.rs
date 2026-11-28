@@ -32,6 +32,17 @@
 //! so they poison. [`Pool::pin_page`] and [`Pool::entry_of`] are the thin
 //! wrappers of Work 3.5. A constructor marks nothing (Work 3.7). Tests
 //! `writeback_absent`, `raise_contexts`, `refusals_poison`.
+//!
+//! Card A-3c-C (Work 1 and Work 4): a write-back pool sets its epoch-copy
+//! reserve's frames apart (`R_EPOCH`, which its sizing gives to
+//! [`Pool::build`]) and owns the image-record list ([`ImageList`], with the
+//! module's own invariants), sized from the pool's sums and allocated
+//! through the allocation seam (`alloc`) before the pool exists, so before
+//! the seam's flag can be set. The write-back configuration's refusals still
+//! come first, as at card A-3c: the pool's sums are taken before the state is
+//! built, since the list is sized from them, and returned after it.
+
+use core::ops::Range;
 
 use nucleus_env::File;
 
@@ -39,9 +50,11 @@ use super::bitmap::Bitmap;
 use super::cmap::CurrentMap;
 use super::frame::FrameId;
 use super::gate::GateHold;
+use super::imagelist::ImageList;
 use super::key::PageKey;
 use super::lpids::LpidState;
-use super::pool::{PinOutcome, Pool, PoolConfig};
+use super::pool::{PinOutcome, Pool, PoolConfig, Sizes};
+use super::sizing::{H_MIN, OWN_PINNING_THREADS, PoolSizing, STEP2_RESERVE_FRAMES};
 use super::slots::{SlotAlloc, SlotInit, SlotStats, SlotUse};
 use super::sync::{Arc, Mutex, Primitives, StdPrimitives};
 use super::table::FrameMeta;
@@ -255,6 +268,48 @@ pub(crate) struct WriteBack<P: Primitives> {
     pub(crate) lpids: Mutex<P, LpidState<P>>,
     /// How many page writes dirty evictions made (`wb_writes`).
     pub(crate) writes: Mutex<P, u64>,
+    /// The image-record list and its register (card A-3c-C, Work 4.2),
+    /// made through the allocation seam (`alloc`).
+    pub(crate) list: ImageList<P>,
+}
+
+/// The pool's sums of a configuration, as [`Pool::new_with`] takes them and
+/// in its order: the validated sizes, the reserved slots and the sizing
+/// (card A-3c-C, Work 1 and Work 4.2). Each is a sum that allocates nothing
+/// (card A-3b-0, Work 2), so the write-back constructors take them before
+/// the state is built, whose image-record list and reserve they size.
+type Sums = (Sizes, Range<u64>, PoolSizing);
+
+/// The sums of `cfg`, with `size` as the pool's sizing:
+/// [`PoolSizing::compute`], or its twin for a pool below the minimum.
+fn sums(
+    cfg: &PoolConfig,
+    size: fn(u32, u32, u32, u32, u32) -> Result<PoolSizing, StoreError>,
+) -> Result<Sums, StoreError> {
+    let s = super::pool::sizes(*cfg)?;
+    let reserved = crate::meta::reserved_slots(s.page_size)?;
+    let sizing = size(
+        cfg.frames,
+        cfg.callers,
+        OWN_PINNING_THREADS,
+        STEP2_RESERVE_FRAMES,
+        H_MIN,
+    )?;
+    Ok((s, reserved, sizing))
+}
+
+/// What [`WriteBack::build`] hands its constructor (card A-3c-C): the
+/// write-back state and the pool's sums it was given.
+struct Built<P: Primitives> {
+    /// The write-back state, its image-record list made.
+    state: WriteBack<P>,
+    /// The pool's validated sizes.
+    s: Sizes,
+    /// The reserved slots of the replica region.
+    reserved: Range<u64>,
+    /// The pool's sizing, whose `r_epoch` is the reserve [`Pool::build`] sets
+    /// apart.
+    sizing: PoolSizing,
 }
 
 impl<P: Primitives> WriteBack<P> {
@@ -263,12 +318,19 @@ impl<P: Primitives> WriteBack<P> {
     /// the slot allocator and the LPID state as each is made (card A-3c-B,
     /// Work 3.1). Nothing here marks: a failed construction is returned
     /// unraised (Work 3.7).
+    ///
+    /// Card A-3c-C: `sums`, the pool's sums, are returned once the write-back
+    /// configuration's own refusals have had their turn, which keeps card
+    /// A-3c's order of refusals; then the image-record list is allocated
+    /// through the seam, before the map and the slot allocator, whose
+    /// allocations follow as they did.
     fn build<H: File>(
         file: &H,
         page_size: u32,
         wb: &WriteBackConfig,
         poison: &Arc<Poison<P>>,
-    ) -> Result<WriteBack<P>, StoreError> {
+        sums: Result<Sums, StoreError>,
+    ) -> Result<Built<P>, StoreError> {
         let invalid = |what: &str| StoreError::Invalid(format!("write-back pool: {what}"));
         if wb.epoch == 0 {
             return Err(invalid("the epoch is 0 (S-STORE §1: it starts at 1)"));
@@ -303,6 +365,13 @@ impl<P: Primitives> WriteBack<P> {
         }
         let page_len = usize::try_from(page_size).map_err(|_| invalid("a page size past usize"))?;
         let geom = MapGeometry::with_fanout(page_len, wb.fanout)?;
+        // The pool's sums refuse here, after the write-back configuration's
+        // own (card A-3c-C): card A-3c's constructor took them after this
+        // state, and its order of refusals stands.
+        let (s, reserved, sizing) = sums?;
+        // The image-record list, allocated through the seam: the pool does not
+        // exist yet, so the seam's flag cannot be set (Work 4.2, Limit 5).
+        let list = ImageList::new(&sizing)?;
         let cmap = CurrentMap::fresh(geom, wb.epoch, Arc::clone(poison))?;
         let slots = SlotAlloc::new(
             page_size,
@@ -311,15 +380,21 @@ impl<P: Primitives> WriteBack<P> {
             wb.slots.clone(),
             Arc::clone(poison),
         )?;
-        Ok(WriteBack {
-            cmap,
-            slots,
-            lpids: Mutex::new(LpidState {
-                next_lpid: wb.next_lpid,
-                free,
-                poison: Arc::clone(poison),
-            }),
-            writes: Mutex::new(0),
+        Ok(Built {
+            state: WriteBack {
+                cmap,
+                slots,
+                lpids: Mutex::new(LpidState {
+                    next_lpid: wb.next_lpid,
+                    free,
+                    poison: Arc::clone(poison),
+                }),
+                writes: Mutex::new(0),
+                list,
+            },
+            s,
+            reserved,
+            sizing,
         })
     }
 }
@@ -338,6 +413,10 @@ impl<H: File, P: Primitives> Pool<H, P> {
     /// growth, the LPID vectors and a file growth are the write-back's own,
     /// each fallible.
     ///
+    /// Card A-3c-C (Work 1 and Work 4): the pool's last `R_EPOCH` frames are
+    /// set apart as the epoch-copy reserve (`Pool::reserve_frames`), and the
+    /// image-record list is allocated here, through the allocation seam.
+    ///
     /// # Errors
     /// [`StoreError::Invalid`] as [`WriteBackConfig`] documents, and what
     /// [`Pool::new`] gives; [`StoreError::Env`] if the file's length cannot
@@ -350,16 +429,22 @@ impl<H: File, P: Primitives> Pool<H, P> {
         // The pool's poison mark (card A-3c-B): one per pool, made before
         // any of its parts and handed to each.
         let poison = Arc::new(Poison::new());
-        let state = WriteBack::build(&*file, cfg.page_size, &wb, &poison)?;
-        let s = super::pool::sizes(cfg)?;
-        let reserved = crate::meta::reserved_slots(s.page_size)?;
-        let sizing = super::sizing::PoolSizing::compute(
-            cfg.frames,
-            cfg.callers,
-            super::sizing::OWN_PINNING_THREADS,
-            super::sizing::STEP2_RESERVE_FRAMES,
-            super::sizing::H_MIN,
+        // The pool's sums are taken before the state is built, since the
+        // image-record list and the reserve are sized from them; they refuse
+        // after the write-back configuration does (card A-3c's order).
+        let built = WriteBack::build(
+            &*file,
+            cfg.page_size,
+            &wb,
+            &poison,
+            sums(&cfg, PoolSizing::compute),
         )?;
+        let Built {
+            state,
+            s,
+            reserved,
+            sizing,
+        } = built;
         Self::build(file, s, reserved, sizing, wb.epoch, Some(state), poison)
     }
 
@@ -379,16 +464,19 @@ impl<H: File, P: Primitives> Pool<H, P> {
         wb: WriteBackConfig,
     ) -> Result<Pool<H, P>, StoreError> {
         let poison = Arc::new(Poison::new());
-        let state = WriteBack::build(&*file, cfg.page_size, &wb, &poison)?;
-        let s = super::pool::sizes(cfg)?;
-        let reserved = crate::meta::reserved_slots(s.page_size)?;
-        let sizing = super::sizing::PoolSizing::below_minimum(
-            cfg.frames,
-            cfg.callers,
-            super::sizing::OWN_PINNING_THREADS,
-            super::sizing::STEP2_RESERVE_FRAMES,
-            super::sizing::H_MIN,
+        let built = WriteBack::build(
+            &*file,
+            cfg.page_size,
+            &wb,
+            &poison,
+            sums(&cfg, PoolSizing::below_minimum),
         )?;
+        let Built {
+            state,
+            s,
+            reserved,
+            sizing,
+        } = built;
         Self::build(file, s, reserved, sizing, wb.epoch, Some(state), poison)
     }
 
