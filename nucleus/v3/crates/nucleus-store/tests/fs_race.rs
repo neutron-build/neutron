@@ -280,6 +280,9 @@ fn t_poison_before_unlatch_panic() {
         let m_r = r.map(|r| r.join());
         (first, second, r_e, m_r, before)
     });
+    // Read before any later call: a call made holding nothing that is
+    // refused broadcasts on its own (Work 3.5), and would mask the answer.
+    let after = pool.broadcast_count();
     let later_gate = pool.gate_try_shared().map(|_| ());
     let later_pin = pool.pin_page(lpid(2), &Hold::nothing()).map(|_| ());
     assert!(arrived(&first, EvictWritten, l), "{first:?}");
@@ -289,9 +292,8 @@ fn t_poison_before_unlatch_panic() {
     assert_stopped("R", &m_r.unwrap().unwrap(), InternalError).unwrap();
     assert_eq!(pool.poison().class(), Some(InternalError));
     assert!(
-        pool.broadcast_count() > before,
-        "the broadcast count {} did not rise past {before}",
-        pool.broadcast_count()
+        after > before,
+        "the broadcast count {after} did not rise past {before} during E's unwinding"
     );
     assert!(is_stopped(&later_gate, InternalError), "{later_gate:?}");
     assert!(is_stopped(&later_pin, InternalError), "{later_pin:?}");
