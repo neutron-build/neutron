@@ -65,6 +65,33 @@
 //!   cell exists because a frame's bytes need shared and exclusive borrows,
 //!   and neither `unsafe` (N9) nor a primitive outside this layer (F2) may
 //!   provide them. Its first user is A-3b's frame latch.
+//! - **F8, the timed wait** (S-STORE §15 "Timed waits", I-TIMED-WAIT; card
+//!   A-4c0-T). [`Condvar::wait_timeout`] is a condition-variable wait that
+//!   returns when it is notified, spuriously, or once its deadline has
+//!   passed, and says which ([`WaitEnd`]). The caller passes the time left,
+//!   `deadline − Env::now()`, and re-tests its predicate on every return,
+//!   reading `Env::now`: a wait never returns [`WaitEnd::TimedOut`] before
+//!   its deadline, and it is the backend's
+//!   [`Primitives::condvar_wait_timeout`] that decides when the deadline
+//!   has passed.
+//!   - **One clock per build.** [`StdPrimitives`] waits on the platform's
+//!     monotonic clock, which `StdEnv::now` reads. Verdict S-XI traced
+//!     std's wait to `FUTEX_WAIT_BITSET` on `CLOCK_MONOTONIC` on Linux,
+//!     computed after the caller's `now`, so it is never early. A build
+//!     whose `Env` and backend read different clocks (`MemEnv` with
+//!     [`StdPrimitives`]) has no timed wait: its `now` and its deadlines
+//!     are on another clock.
+//!   - **Poison.** F5 holds for the timed wait as for
+//!     [`Primitives::condvar_wait`]: a mutex poisoned while a thread waits
+//!     is [`Poisoned`], never a guard.
+//!   - **No polling.** No store code meets a deadline by sleeping in
+//!     slices, or by re-testing without a wait: a deadline is met only by
+//!     [`Condvar::wait_timeout`], under a predicate it re-tests.
+//!   - **The model checker.** Its own timed wait never times out, so the
+//!     harness's backend models time itself: a test's clock steps move a
+//!     model clock that the backend's
+//!     [`Primitives::condvar_wait_timeout`] and its test `Env::now` both
+//!     read.
 //!
 //! **The table seam (card A-3b, Work 5's table seam).**
 //! [`Primitives::mutex_try_lock`] and [`Mutex::try_lock`]. No
@@ -82,6 +109,7 @@
 
 use core::fmt;
 use core::ops::{Deref, DerefMut};
+use core::time::Duration;
 
 use crate::store::StoreError;
 
@@ -89,6 +117,26 @@ use crate::store::StoreError;
 /// thread held it (S-STORE §9.2; F5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Poisoned;
+
+/// How a timed wait ended (S-STORE §15 "Timed waits", I-TIMED-WAIT; F8): a
+/// wait returns when it is notified, spuriously, or once its deadline has
+/// passed, and this says which.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaitEnd {
+    /// Notified, or woken spuriously: the wait ended for a reason other
+    /// than its deadline.
+    Woken,
+    /// The deadline passed on the build's clock, the clock the build's
+    /// `Env::now` reads.
+    TimedOut,
+}
+
+impl WaitEnd {
+    /// Whether the wait ended because its deadline passed.
+    pub fn timed_out(self) -> bool {
+        matches!(self, WaitEnd::TimedOut)
+    }
+}
 
 /// The primitives a backend provides to the sync layer (S-STORE §15 "The
 /// interleaving harness"; card A-4c0 Work 2).
@@ -132,6 +180,19 @@ pub trait Primitives: Sized + Send + Sync + 'static {
         c: &Self::RawCondvar,
         g: Self::RawGuard<'a, T>,
     ) -> Result<Self::RawGuard<'a, T>, Poisoned>;
+    /// Waits on the condition variable for at most `left`, releasing `g`
+    /// for the wait and taking it back before returning, and says how the
+    /// wait ended (S-STORE §15 "Timed waits", I-TIMED-WAIT; F8).
+    ///
+    /// It returns [`WaitEnd::TimedOut`] only once `left` has passed on the
+    /// backend's clock, the clock the build's `Env::now` reads, and never
+    /// before; any other return is [`WaitEnd::Woken`]. A poisoned mutex is
+    /// [`Poisoned`], never a guard (F5).
+    fn condvar_wait_timeout<'a, T: Send>(
+        c: &Self::RawCondvar,
+        g: Self::RawGuard<'a, T>,
+        left: Duration,
+    ) -> Result<(Self::RawGuard<'a, T>, WaitEnd), Poisoned>;
     /// Wakes one waiter. Which waiter a backend wakes is its own choice.
     fn condvar_notify_one(c: &Self::RawCondvar);
     /// Wakes every waiter.
@@ -276,6 +337,30 @@ impl<P: Primitives> Condvar<P> {
         P::condvar_wait(&self.raw, guard.raw)
             .map(|raw| MutexGuard { raw })
             .map_err(|_| StoreError::Poisoned("sync layer mutex after a wait".into()))
+    }
+
+    /// Waits for at most `left`, releasing `guard` for the wait and taking
+    /// it back before returning, and says how the wait ended (S-STORE §15
+    /// "Timed waits", I-TIMED-WAIT; F8).
+    ///
+    /// The caller passes the time left, `deadline − Env::now()`, and
+    /// re-tests its predicate on every return, reading `Env::now`: a
+    /// [`WaitEnd::Woken`] return is a notify or a spurious wake, and a
+    /// [`WaitEnd::TimedOut`] return means the deadline has passed on the
+    /// build's clock.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Poisoned`] if the mutex was poisoned while waiting
+    /// (S-STORE §9.2; F5). The poison's guard is not handed out.
+    pub fn wait_timeout<'a, T: Send>(
+        &self,
+        guard: MutexGuard<'a, P, T>,
+        left: Duration,
+    ) -> Result<(MutexGuard<'a, P, T>, WaitEnd), StoreError> {
+        P::condvar_wait_timeout(&self.raw, guard.raw, left)
+            .map(|(raw, end)| (MutexGuard { raw }, end))
+            .map_err(|_| StoreError::Poisoned("sync layer mutex after a timed wait".into()))
     }
 
     /// Wakes one waiter, whichever the backend chooses.
@@ -500,6 +585,26 @@ impl Primitives for StdPrimitives {
         g: Self::RawGuard<'a, T>,
     ) -> Result<Self::RawGuard<'a, T>, Poisoned> {
         c.wait(g).map_err(|_| Poisoned)
+    }
+
+    fn condvar_wait_timeout<'a, T: Send>(
+        c: &Self::RawCondvar,
+        g: Self::RawGuard<'a, T>,
+        left: Duration,
+    ) -> Result<(Self::RawGuard<'a, T>, WaitEnd), Poisoned> {
+        // The one platform-clock read of this layer (F8): the standard
+        // library waits on the platform's monotonic clock, which `StdEnv::now`
+        // reads, and answers whether the wait timed out.
+        c.wait_timeout(g, left)
+            .map(|(guard, ended)| {
+                let end = if ended.timed_out() {
+                    WaitEnd::TimedOut
+                } else {
+                    WaitEnd::Woken
+                };
+                (guard, end)
+            })
+            .map_err(|_| Poisoned)
     }
 
     fn condvar_notify_one(c: &Self::RawCondvar) {
