@@ -1054,6 +1054,103 @@ mod tests {
                    TPCH_TOTAL_SYS_S 0.1\nTPCH_MAX_RSS_KB 1\nTPCH_QUERIES 22\n";
         assert!(parse_duckdb_tpch(bad).is_err());
     }
+
+    // ---- card NB-1: the composite client's metrics JSON ----
+
+    #[test]
+    fn composite_traffic_metrics_json_line_parses() {
+        // The client prints its metrics JSON as one line on stdout;
+        // the driver tees stdout into NB_LOG, and progress noise can
+        // surround it. Only the row's metrics are extracted — the
+        // client's transactions/wall_s are evidence, not metrics —
+        // and nothing is invented.
+        let log = "composite client: connecting\n\
+                   probe header written\n\
+                   {\"transactions\": 200, \"wall_s\": 12.5, \"ops_sec\": 16.0, \
+                   \"p50_ms\": 2.25, \"p99_ms\": 9.5}\n";
+        let p = parse_composite(log).expect("parse");
+        let get = |k: &str| {
+            p.metrics
+                .iter()
+                .find(|(m, _)| m == k)
+                .map(|(_, v)| *v)
+                .expect("metric")
+        };
+        assert_eq!(get("ops_sec"), 16.0);
+        assert_eq!(get("p50_ms"), 2.25);
+        assert_eq!(get("p99_ms"), 9.5);
+        assert!(
+            !p.metrics.iter().any(|(m, _)| m == "transactions"),
+            "transactions is not a row metric"
+        );
+        assert!(
+            !p.metrics.iter().any(|(m, _)| m == "wall_s"),
+            "wall_s is not a row metric"
+        );
+    }
+
+    #[test]
+    fn composite_probe_metrics_line_parses_and_absent_fields_are_omitted() {
+        // The composite-verify subcommand prints the probe metrics the
+        // same way; a traffic line has no violations fields, so the
+        // probe fields must simply be absent — never zero-invented.
+        let traffic = "{\"transactions\": 5, \"wall_s\": 1.0, \"ops_sec\": 5.0, \
+                       \"p50_ms\": 1.0, \"p99_ms\": 2.0}\n";
+        let p = parse_composite(traffic).expect("parse");
+        for k in [
+            "violations",
+            "v1_lost_kv",
+            "v2_orphan_kv",
+            "v3_lost_emb",
+            "v4_orphan_emb",
+            "probe_transactions",
+        ] {
+            assert!(
+                !p.metrics.iter().any(|(m, _)| m == k),
+                "traffic line must not carry {k}"
+            );
+        }
+        // the probe line carries them all
+        let probe = "{\"violations\": 7, \"v1_lost_kv\": 2, \"v2_orphan_kv\": 3, \
+                     \"v3_lost_emb\": 1, \"v4_orphan_emb\": 1, \
+                     \"probe_transactions\": 41}\n";
+        let p = parse_composite(probe).expect("parse");
+        let get = |k: &str| {
+            p.metrics
+                .iter()
+                .find(|(m, _)| m == k)
+                .map(|(_, v)| *v)
+                .expect("metric")
+        };
+        assert_eq!(get("violations"), 7.0);
+        assert_eq!(get("v1_lost_kv"), 2.0);
+        assert_eq!(get("v2_orphan_kv"), 3.0);
+        assert_eq!(get("v3_lost_emb"), 1.0);
+        assert_eq!(get("v4_orphan_emb"), 1.0);
+        assert_eq!(get("probe_transactions"), 41.0);
+    }
+
+    #[test]
+    fn composite_parser_takes_the_last_json_line_and_errors_without_one() {
+        // The last JSON line wins (a client that printed an earlier
+        // line, then a final one); no JSON line at all is an error,
+        // never an empty metrics set.
+        let log = "{\"ops_sec\": 1.0, \"p50_ms\": 1.0, \"p99_ms\": 1.0}\n\
+                   {\"ops_sec\": 2.0, \"p50_ms\": 2.0, \"p99_ms\": 2.0}\n";
+        let p = parse_composite(log).expect("parse");
+        assert_eq!(
+            p.metrics
+                .iter()
+                .find(|(m, _)| m == "ops_sec")
+                .map(|(_, v)| *v),
+            Some(2.0)
+        );
+        // non-object JSON lines are skipped, not fatal
+        let log = "[1,2,3]\n{\"ops_sec\": 3.0, \"p50_ms\": 1.0, \"p99_ms\": 1.0}\n";
+        assert!(parse_composite(log).is_ok());
+        assert!(parse_composite("no json here\n").is_err());
+        assert!(parse_composite("").is_err());
+    }
 }
 
 #[cfg(test)]

@@ -1,0 +1,22 @@
+# Pinned pip requirements for the composite-stack app-glue client
+# (card NB-1 Work 4).
+#
+# Every artifact is pinned by its sha256 as published by PyPI's JSON
+# API, recorded on 2026-11-27 the way card B-0 recorded image digests
+# (systems/*/image.txt, 2026-10-17):
+#   https://pypi.org/pypi/psycopg/3.3.9/json
+#   https://pypi.org/pypi/psycopg-binary/3.3.9/json
+#   https://pypi.org/pypi/typing-extensions/4.16.0/json
+#
+# psycopg[binary] 3.3.9 requires typing-extensions>=4.6 on Python < 3.13
+# (the container is Python 3.12), so typing-extensions is part of the
+# one pinned set. psycopg-binary is pinned to the cp312 manylinux
+# x86_64 wheel — the exact artifact the python:3.12-slim container
+# (Debian, glibc, x86_64) installs; a different platform fails the
+# hash check instead of silently installing something else.
+psycopg[binary]==3.3.9 \
+    --hash=sha256:d2d7d04a1ce6dab4f5b27316bea3b52585cafa2f2d631e5b09dd69823f5c26f6
+psycopg-binary==3.3.9 \
+    --hash=sha256:a99f0b9a19ed7a56bf5d6776456b8f15f5364db8853b0f5d184db394a45c391d
+typing-extensions==4.16.0 \
+    --hash=sha256:481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8
