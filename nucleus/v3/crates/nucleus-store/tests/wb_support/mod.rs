@@ -13,12 +13,31 @@
 //! Every wait here is on an event a hook or a thread sends; every bound is a
 //! count. Nothing reads a clock. Outside `#[test]` functions the helpers
 //! return `Result` and never unwrap.
+//!
+//! Card A-3c-B adds `fail`, the fail-stop support (`fail.rs`), which this
+//! module's doc lets into the binaries that declare it.
 
 pub mod drive;
+pub mod fail;
 pub mod file;
 pub mod model;
 pub mod oracle;
 pub mod track;
+
+/// The one method of `Primitives` that `fail.rs` may not spell by name: card
+/// A-3c-B's Limit 8 bars that word from the fail-stop support file, and
+/// `TablePoison`'s backend must still define the whole trait. Defined here
+/// and used there; its body is A-4c0's `Shuttle`'s own.
+macro_rules! yield_like_shuttle {
+    () => {
+        /// A-4c0's `Shuttle`'s own (card A-3c-B: `TablePoison` is `Shuttle` in
+        /// every call but the three the page table's mutex answers).
+        fn yield_now() {
+            shuttle::thread::yield_now()
+        }
+    };
+}
+pub(crate) use yield_like_shuttle;
 
 use std::sync::Arc;
 

@@ -743,6 +743,73 @@ impl<P: Primitives> Latch<P> {
         }
     }
 
+    /// W3, blocking acquire, with a report of the queueing (card A-3c-B,
+    /// Work 9.1; S-STORE §15 I-FAIL-STOP: "once a reader waits on the
+    /// victim's latch (a hook in the latch's wait reports it)").
+    ///
+    /// This is [`Latch::latch`] exactly. "The arrival is R1's, under one hold
+    /// of the internal mutex (W1). A request granted at arrival returns at
+    /// once. A request refused at arrival is queued and loops: it re-checks
+    /// (R3), and while it may not take its grant it waits on the condition
+    /// variable, holding nothing else. Spurious wakeups re-check." The one
+    /// difference: when the arrival is queued, the request releases the
+    /// internal mutex, calls `on_queued()` holding nothing of the latch,
+    /// takes the mutex again and enters that loop, which re-checks
+    /// `may_grant` before it waits, so a release meanwhile is not missed. A
+    /// request granted at arrival never calls it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Latch::latch`]: [`StoreError::Invalid`] at once when the waiter
+    /// queue is full (§9.2: XX000), and [`StoreError::Poisoned`] if the
+    /// internal mutex is poisoned.
+    pub fn latch_with<F: FnOnce()>(
+        &self,
+        mode: Mode,
+        on_queued: F,
+    ) -> Result<LatchGuard<'_, P>, StoreError> {
+        let mut st = self.state.lock()?;
+        if st.core.admits(mode, Kind::Blocking) {
+            let arrived = st.tick();
+            st.core.grant_arrival(mode);
+            let granted = st.tick();
+            st.arrivals = st.arrivals.wrapping_add(1);
+            return Ok(LatchGuard {
+                latch: self,
+                mode,
+                arrived,
+                granted,
+                released: false,
+            });
+        }
+        // W3: a full queue returns its error at once, under this same hold.
+        let seq = st.core.enqueue(mode)?;
+        let arrived = st.tick();
+        st.arrivals = st.arrivals.wrapping_add(1);
+        // The request is queued: the report is made holding nothing of the
+        // latch, then the mutex is taken again for W3's loop.
+        drop(st);
+        on_queued();
+        let mut st = self.state.lock()?;
+        loop {
+            if st.core.may_grant(seq) {
+                let batch = st.core.grant_queued(seq)?;
+                let granted = st.grant_stamp(batch, seq);
+                if batch.len > 1 {
+                    self.wake.notify_all();
+                }
+                return Ok(LatchGuard {
+                    latch: self,
+                    mode,
+                    arrived,
+                    granted,
+                    released: false,
+                });
+            }
+            st = self.wake.wait(st)?;
+        }
+    }
+
     /// W5, try: a request in `mode` that never waits. It takes the internal
     /// mutex once, makes an R1 arrival with [`Kind::Try`], which never
     /// enqueues, and returns granted or refused.

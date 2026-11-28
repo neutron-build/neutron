@@ -24,7 +24,8 @@
 //! - **E4, the slot and the write.** "Every page write (eviction or
 //!   checkpoint) goes to a fresh slot" (§4.4): the slot `alloc` returned,
 //!   never another (I-NO-INPLACE). A failed write leaves the victim dirty and
-//!   in the table.
+//!   in the table, the slot allocated and referenced by nothing; a crash
+//!   reclaims it.
 //! - **E5, an LPID victim.** "Its map entry is updated in memory to
 //!   `(new slot, content epoch, crc)` before its frame leaves the page
 //!   table" (§5.2): entry, clean, superseded home, `EvictEntrySet`, then
@@ -38,7 +39,7 @@
 //!   build: E2 lets only a MapLeaf of content epoch `e` reach E6, and the
 //!   parent's update runs no touch check (a MapInner is never copied, §5.6
 //!   "When it copies"). What can still fail there is engine damage (a
-//!   missing MapInner path, a poisoned mutex), which A-3c-B makes
+//!   missing MapInner path, a poisoned mutex), which card A-3c-B makes
 //!   fail-stop, so the half-written state is never used.
 //! - **E8, holds.** "Under a victim's latch takes only map latches" (§5.3):
 //!   the victim's MapLeaf's latch or, the victim's released, its MapInner's
@@ -51,6 +52,27 @@
 //!   unheld event** (card A-3c, Work 8.3; A-3b-0's A6′): `Kept` after a
 //!   write bumps the generation and wakes the acquisitions waiting for an
 //!   unpin.
+//! - **The fail-stop protocol around E0–E9** (card A-3c-B; S-STORE §9.2: "a
+//!   dirty eviction" is a gated operation, and §4.5: "A failed extension or
+//!   a failed page write is fail-stop"). Every error of the eviction is
+//!   raised with [`Context::Operation`] before the victim's latch or the gate
+//!   is released, so E4's write error and the growth's `set_len` error mark
+//!   (XX001, 58030, 53100, 53200 and XX000 alike) whether or not a page was
+//!   mutated, and E4's state rule stays. E4 checks the mark again
+//!   immediately before `write_at` (§9.2 item 5: "every writer checks the
+//!   mark immediately before it writes"), after [`HookPoint::EvictWrite`]
+//!   fires, and returns [`StoreError::Stopped`] on one: a write already past
+//!   that check completes. After the write, [`HookPoint::EvictWritten`] fires
+//!   with the latch and the gate still held, and a test's one-shot fault
+//!   ([`FaultPoint::EvictWritten`]) can raise there, as the eviction's own
+//!   checks would. A call made with [`Hold::nothing`] that fails broadcasts
+//!   before it returns (Work 3.5), since its thread then holds nothing; one
+//!   made under a caller's hold leaves that to the caller's `fail_stop`.
+//!   Tests `t_poison_before_unlatch_invariant`, `t_poison_before_unlatch_panic`,
+//!   `t_poison_before_unlatch`, `poison_stops_eviction_write`,
+//!   `evict_error_poisons`; mutants POISON-AFTER-UNLATCH, INVARIANT-NOT-POISON,
+//!   PANIC-UNPOISONED, EVICT-WRITE-ERR-UNMARKED, PRE-WRITE-CHECK-MISSING,
+//!   HOLD-NOTHING-NO-BROADCAST.
 //!
 //! Tests `evict_steps`, `mapleaf_two_step`, `mappin_residency`,
 //! `entry_roundtrip`, `row_i_no_inplace`, `t_pin_load_race_h`,
@@ -61,14 +83,16 @@
 
 use nucleus_env::File;
 
+use super::fault::FaultPoint;
 use super::frame::{FrameId, FrameReservation, Pin, Removal, VictimGuard};
 use super::gate::GateHold;
 use super::key::PageKey;
 use super::pool::{HookPoint, Pool};
 use super::sync::{Primitives, StdPrimitives};
-use super::wb::Hold;
+use super::wb::{Hold, NO_FRAME};
 use crate::meta::Ref;
 use crate::page;
+use crate::poison::Context;
 use crate::store::StoreError;
 
 /// What [`Pool::evict_frame`] did (card A-3c, Work 7).
@@ -110,18 +134,38 @@ impl<H: File, P: Primitives> Pool<H, P> {
     /// entry or ref is set before its frame leaves the table, and §4.1's pin
     /// ends. It never blocks on a victim.
     ///
+    /// Card A-3c-B, Work 3.5: the thin wrapper over
+    /// [`Pool::evict_frame_inner`], which broadcasts for a call made with
+    /// [`Hold::nothing`] that fails on a marked store; Work 5: the mark is
+    /// checked before anything is looked at.
+    ///
     /// # Errors
     /// [`StoreError::Invalid`] for a dirty frame of a pool built with
     /// [`Pool::new`], or where E3's checks or the touch check of an LPID
     /// victim's MapLeaf fail (before anything is changed but the slot);
     /// [`StoreError::Env`] if the write fails (the victim then stays dirty
     /// and in the table); [`StoreError::OutOfMemory`] if the slot allocator
-    /// cannot grow; [`StoreError::Poisoned`] if a mutex was poisoned.
+    /// cannot grow; [`StoreError::Poisoned`] if a mutex was poisoned; each
+    /// raised as a gated operation's (card A-3c-B);
+    /// [`StoreError::Stopped`] once a failure was marked, before the victim
+    /// is looked for or before the page is written.
     pub fn evict_frame(
         &self,
         f: FrameId,
         hold: &Hold<'_, '_, H, P>,
     ) -> Result<EvictOutcome<'_, H, P>, StoreError> {
+        let out = self.evict_frame_inner(f, hold);
+        self.after_nothing(hold, out)
+    }
+
+    /// [`Pool::evict_frame`]'s body (card A-3c-B, Work 3.5's inner function).
+    fn evict_frame_inner(
+        &self,
+        f: FrameId,
+        hold: &Hold<'_, '_, H, P>,
+    ) -> Result<EvictOutcome<'_, H, P>, StoreError> {
+        // Work 5: before.
+        self.poison.check()?;
         let Some(v) = self.try_victim(f)? else {
             return Ok(EvictOutcome::NotVictim);
         };
@@ -131,11 +175,17 @@ impl<H: File, P: Primitives> Pool<H, P> {
     /// E1–E9 on a guard `try_victim` granted (Work 7), which A-3b's clock
     /// holds for a dirty candidate (Work 8.2). The gate hold, the caller's
     /// or the try's, lasts until the frame is obtained or kept (E9).
+    ///
+    /// Card A-3c-B, Work 4: a dirty eviction is a gated operation whatever
+    /// its caller holds (§5.6 lists "every dirty eviction"), so every error
+    /// is raised with [`Context::Operation`], before the victim's latch and
+    /// the gate are released.
     pub(crate) fn evict_victim<'p>(
         &'p self,
         mut v: VictimGuard<'p, H, P>,
         hold: &Hold<'_, '_, H, P>,
     ) -> Result<EvictOutcome<'p, H, P>, StoreError> {
+        let raise = |e: StoreError| self.raise(e, Context::Operation);
         // E0: a clean victim, a freed page's included, is dropped with no
         // write. This is A-3b's clean path, reached here from a direct call.
         if !v.is_dirty() {
@@ -146,10 +196,14 @@ impl<H: File, P: Primitives> Pool<H, P> {
         }
         if self.wb().is_none() {
             // A pool built with `Pool::new` writes nothing (Notes OP-8); its
-            // clock passes a dirty frame over before it comes here.
-            return Err(StoreError::Invalid(
+            // clock passes a dirty frame over before it comes here. Raised
+            // with the victim's latch held; the latch is released as the
+            // error returns.
+            let e = raise(StoreError::Invalid(
                 "dirty eviction: the pool was not built with write-back (card A-3c)".into(),
             ));
+            drop(v);
+            return Err(e);
         }
         let f = v.frame();
         let key = v.key();
@@ -176,28 +230,42 @@ impl<H: File, P: Primitives> Pool<H, P> {
         }
 
         // E3: the seal. The bytes are the engine's own.
-        let id = key.header_id()?;
-        let h = page::read_header(&v)
-            .map_err(|err| StoreError::Invalid(format!("a dirty victim's header does not decode, which the engine made (S-STORE §9.2): {err}")))?;
+        let id = key.header_id().map_err(raise)?;
+        let h = page::read_header(&v).map_err(|err| {
+            raise(StoreError::Invalid(format!(
+                "a dirty victim's header does not decode, which the engine made (S-STORE §9.2): {err}"
+            )))
+        })?;
         if !key.admits(h.kind) || h.id != id {
-            return Err(StoreError::Invalid(format!(
+            let e = raise(StoreError::Invalid(format!(
                 "a dirty victim for {key:?} carries kind {:?} and id {:#x}, which its key does not admit (S-STORE §9.2)",
                 h.kind, h.id
             )));
+            drop(v);
+            return Err(e);
         }
-        page::write_header(&mut v, h.kind, h.id, ce)?;
-        let crc = page::seal(&mut v)?;
+        page::write_header(&mut v, h.kind, h.id, ce).map_err(raise)?;
+        let crc = page::seal(&mut v).map_err(raise)?;
 
         // E4: the slot and the write. An error returns it with the victim
         // still dirty and in the table; the slot stays allocated, referenced
-        // by nothing, and a crash reclaims it.
-        let s = self.slots()?.alloc(self.file().as_ref())?;
+        // by nothing, and a crash reclaims it. The slot allocator raises its
+        // own errors (a failed `set_len` among them, §4.5: fail-stop).
+        let s = self.own(self.slots())?.alloc(self.file().as_ref())?;
         self.fire(HookPoint::EvictWrite, key, f);
+        // Card A-3c-B, Work 5 (§9.2 item 5): the writer checks the mark again
+        // immediately before it writes. On a mark nothing new is raised: the
+        // guard and the gate hold drop as the error returns, and the slot
+        // stays allocated and unwritten, as on the write's error.
+        self.poison.check()?;
         let ps = u64::from(self.page_size());
-        let off = s
-            .checked_mul(ps)
-            .ok_or_else(|| StoreError::Invalid("a page write's offset passed u64".into()))?;
-        self.file().write_at(off, &v).map_err(StoreError::Env)?;
+        let off = self.own(
+            s.checked_mul(ps)
+                .ok_or_else(|| StoreError::Invalid("a page write's offset passed u64".into())),
+        )?;
+        self.file()
+            .write_at(off, &v)
+            .map_err(|e| raise(StoreError::Env(e)))?;
         self.count_wb_write()?;
         let home = Ref {
             slot: s,
@@ -205,12 +273,23 @@ impl<H: File, P: Primitives> Pool<H, P> {
             crc,
         };
 
+        // Card A-3c-B, Work 11: the hook fires once the write succeeded,
+        // with the victim's latch and the gate held, before the entry set or
+        // `mark_written`; then the eviction's fault seam (Work 10) can raise
+        // there, through the same path as the eviction's own checks.
+        self.fire_wb(HookPoint::EvictWritten, key, f);
+        if self.take_fault(FaultPoint::EvictWritten, key) {
+            return Err(raise(StoreError::Internal(
+                "injected after the victim's write (t_poison_before_unlatch)".into(),
+            )));
+        }
+
         match key {
             // E5: an LPID victim. The entry, then clean.
             PageKey::Lpid(x) => {
                 let old = self.set_entry_locked(x, home, e)?;
                 v.mark_written(home)?;
-                self.slots()?.supersede(old, e)?;
+                self.own(self.slots())?.supersede(old, e)?;
                 self.fire(HookPoint::EvictEntrySet, key, f);
                 Ok(match v.remove_from_table()? {
                     Removal::Removed(res) => EvictOutcome::Obtained(res),
@@ -225,8 +304,9 @@ impl<H: File, P: Primitives> Pool<H, P> {
                 v.mark_written(home)?;
                 let p = self.pin_frame_internal(f, key)?;
                 drop(v);
-                let old = self.cmap()?.set_mapleaf_ref(i, home, e)?;
-                self.slots()?.supersede(old, e)?;
+                let parked = |at: PageKey| self.fire_wb(HookPoint::MapLatchParked, at, NO_FRAME);
+                let old = self.cmap()?.set_mapleaf_ref(i, home, e, &parked)?;
+                self.own(self.slots())?.supersede(old, e)?;
                 self.fire(HookPoint::EvictEntrySet, key, f);
                 drop(p);
                 let Some(again) = self.try_victim(f)? else {
@@ -249,7 +329,7 @@ impl<H: File, P: Primitives> Pool<H, P> {
     /// 8.3): under the table mutex, bump the generation and wake the
     /// acquisitions waiting for an unpin.
     fn cleaned_victim_left(&self) -> Result<(), StoreError> {
-        let mut t = self.lock_table()?;
+        let mut t = self.own(self.lock_table())?;
         self.became_unheld(&mut t);
         Ok(())
     }
@@ -257,20 +337,22 @@ impl<H: File, P: Primitives> Pool<H, P> {
     /// Work 6.5: E5's pin of the victim's MapLeaf, a crate-private twin of
     /// [`Pool::pin_resident`]. It pins a frame the victim's §4.1 pin already
     /// holds and takes no frame, so it is not an operation's pin and fires
-    /// no `Pinned`.
+    /// no `Pinned`. Card A-3c-B, Work 5: the mark is checked before and after
+    /// the count.
     pub(crate) fn pin_resident_internal(
         &self,
         key: PageKey,
     ) -> Result<Option<Pin<'_, H, P>>, StoreError> {
-        key.header_id()?;
-        let mut t = self.lock_table()?;
-        let Some(f) = t.lookup(key)? else {
+        self.poison.check()?;
+        self.own(key.header_id())?;
+        let mut t = self.own(self.lock_table())?;
+        let Some(f) = self.own(t.lookup(key))? else {
             return Ok(None);
         };
-        if t.meta(f)?.state != super::frame::FrameState::Resident {
+        if t.meta(f).map_err(|e| self.raise_own(e))?.state != super::frame::FrameState::Resident {
             return Ok(None);
         }
-        t.raise(f)?;
+        self.raise_count(&mut t, f)?;
         drop(t);
         Ok(Some(Pin::quiet(self, f, key)))
     }
@@ -278,14 +360,16 @@ impl<H: File, P: Primitives> Pool<H, P> {
     /// Work 6.5: E6's pin on the MapLeaf victim, a crate-private twin of
     /// A-3a's `VictimGuard::pin_frame`: that frame is the one the acquisition
     /// is obtaining, not an extra one, so it fires no `Pinned`. Called with
-    /// the frame's exclusive latch held.
+    /// the frame's exclusive latch held. Card A-3c-B, Work 5: the mark is
+    /// checked before and after the count.
     pub(crate) fn pin_frame_internal(
         &self,
         f: FrameId,
         key: PageKey,
     ) -> Result<Pin<'_, H, P>, StoreError> {
-        let mut t = self.lock_table()?;
-        t.raise(f)?;
+        self.poison.check()?;
+        let mut t = self.own(self.lock_table())?;
+        self.raise_count(&mut t, f)?;
         drop(t);
         Ok(Pin::quiet(self, f, key))
     }

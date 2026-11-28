@@ -23,7 +23,7 @@ use std::sync::Mutex;
 pub struct PageId(pub u64);
 
 /// The crate's error type: one `thiserror` enum per crate (PLAN-v3 §6.1).
-/// Its SQLSTATE mapping is A-3c's and A-4c's (lib.rs, Seed status).
+/// Its SQLSTATE mapping is `StoreError::sqlstate` in `poison` (card A-3c-B).
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
     /// An I/O error from the underlying store or file.
@@ -42,12 +42,10 @@ pub enum StoreError {
     /// A page id was never allocated in this store.
     #[error("page {0:?} was never allocated")]
     OutOfRange(PageId),
-    /// Every frame stayed pinned across two full clock sweeps: the pool is
-    /// smaller than threads × (tree height + 2), below the minimum of
-    /// PLAN-v3 §3.3.
-    /// Card A-3b-0: `buf::Pool`'s frame acquisition returns it when no frame is
-    /// free and every unpinned frame is dirty (A-3c writes dirty victims).
-    #[error("buffer pool starved: no unpinned frame after two clock sweeps")]
+    /// No frame is free and none can be evicted (SQLSTATE 53200, N16): the seed
+    /// `pool` found every frame pinned across two clock sweeps, and `buf::Pool`'s
+    /// acquisition (card A-3b-0) finds every unpinned frame dirty and not writable now.
+    #[error("buffer pool starved: no frame is free and none can be evicted")]
     PoolStarved,
     /// A pool or store was constructed with unusable parameters.
     #[error("invalid configuration: {0}")]
@@ -80,6 +78,17 @@ pub enum StoreError {
     /// may not block. Never returned to a client (card A-3c).
     #[error("restart: {0:?}")]
     Restart(crate::buf::Restart),
+    /// An engine invariant violation that the store's own bookkeeping
+    /// found, or one a test-only fault seam raised as that bookkeeping
+    /// would (S-STORE §9.2 "Engine invariant violations"): XX000, and it
+    /// poisons the store wherever it is raised (card A-3c-B).
+    #[error("internal error: {0}")]
+    Internal(String),
+    /// The store is poisoned (S-STORE §9.2 items 1–2): every call after
+    /// the mark returns the mark's class. Never the error of the call that
+    /// made the mark (card A-3c-B).
+    #[error("the store is stopped by an earlier failure: SQLSTATE {}", .0.code())]
+    Stopped(crate::poison::Sqlstate),
 }
 
 /// The seed's page storage surface (card A-0). E4 implemented it over a

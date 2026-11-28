@@ -20,7 +20,20 @@
 //! - **G4, waits.** "Every wait releases its mutex and sleeps in one step
 //!   ... and re-tests its predicate on every wake" (§9.2 item 3): each wait
 //!   is a facade condition-variable loop. A-3c-B adds the poison mark to
-//!   these predicates (§9.2 item 3, "gate and pin waiters").
+//!   these predicates (§9.2 item 3, "gate and pin waiters"), tested under
+//!   the gate's mutex on every wake, and a park report under that mutex
+//!   immediately before each wait (Work 6 and 11; tests `gate_wait_wakeups`,
+//!   `poison_wait_gate_shared`, `poison_wait_gate_exclusive`,
+//!   `poison_wait_flip`; mutants GATE-SHARED-NO-RETEST,
+//!   GATE-EXCL-NO-RETEST, WAIT-NO-MARK-GATE, GATEHOLD-NO-NOTIFY,
+//!   FLIPGUARD-NO-NOTIFY).
+//! - **The gate checks the mark before and after each grant** (card A-3c-B,
+//!   Work 5; §9.2 item 2: "every gate and pin acquisition checks the mark"):
+//!   a shared hold or the exclusive one granted on a marked store is given
+//!   back under the same hold of the mutex, an exclusive waiter leaving on
+//!   the mark deregisters and wakes the others, and the answer is
+//!   [`StoreError::Stopped`] (test `poison_checks_every_acquisition`; mutant
+//!   GATE-TRY-NO-CHECK).
 //! - **G5, the epoch.** `epoch` starts at 1 when the pool is built (§1: "a
 //!   counter that starts at 1 when the file is created") and changes only
 //!   under the exclusive hold, by [`FlipGuard::advance_epoch`]: `e + 1` in
@@ -41,8 +54,9 @@ use nucleus_env::File;
 
 use super::frame::FrameId;
 use super::pool::{HookPoint, Pool};
-use super::sync::{Condvar, Mutex, MutexGuard, Primitives, StdPrimitives};
+use super::sync::{Arc, Condvar, Mutex, MutexGuard, Primitives, StdPrimitives};
 use super::wb::{NO_FRAME, NO_KEY};
+use crate::poison::{self, ENGINE_INVARIANT, Poison};
 use crate::store::StoreError;
 
 /// The map's root as a flip records it for an image (S-STORE §13 step 0
@@ -77,11 +91,16 @@ pub(crate) struct Gate<P: Primitives> {
     pub(crate) state: Mutex<P, GateState>,
     /// Signalled whenever the state changes (G3).
     pub(crate) changed: Condvar<P>,
+    /// The pool's poison mark (card A-3c-B, Work 3.1): the pool's own, handed
+    /// to the gate at construction. The gate's acquisitions and waits read
+    /// it.
+    pub(crate) poison: Arc<Poison<P>>,
 }
 
 impl<P: Primitives> Gate<P> {
-    /// A gate at `epoch`, open, with nothing recorded.
-    pub(crate) fn new(epoch: u32) -> Gate<P> {
+    /// A gate at `epoch`, open, with nothing recorded, reading the pool's
+    /// mark `poison`.
+    pub(crate) fn new(epoch: u32, poison: Arc<Poison<P>>) -> Gate<P> {
         Gate {
             state: Mutex::new(GateState {
                 shared: 0,
@@ -91,6 +110,7 @@ impl<P: Primitives> Gate<P> {
                 image_root: None,
             }),
             changed: Condvar::new(),
+            poison,
         }
     }
 
@@ -122,22 +142,32 @@ pub struct FlipGuard<'p, H: File, P: Primitives = StdPrimitives> {
 }
 
 impl<H: File, P: Primitives> Pool<H, P> {
-    /// The gate's mutex, or the error a panic left.
+    /// The gate's mutex, or the error a panic left, raised (card A-3c-B,
+    /// Work 4: XX000 marks).
     fn gate_lock(&self) -> Result<MutexGuard<'_, P, GateState>, StoreError> {
         self.gate().state.lock().map_err(|_| {
-            StoreError::Poisoned("the epoch gate's mutex was poisoned by a panic".into())
+            self.raise_own(StoreError::Poisoned(
+                "the epoch gate's mutex was poisoned by a panic".into(),
+            ))
         })
     }
 
     /// Grant a shared hold of the state `s` (G1), which the caller holds.
+    /// Card A-3c-B, Work 5: once the hold is taken the mark is checked again,
+    /// under the same hold of the mutex, and the hold is given back on a
+    /// mark made since the entry's check.
     fn grant_shared(
         &self,
         s: &mut MutexGuard<'_, P, GateState>,
     ) -> Result<GateHold<'_, H, P>, StoreError> {
-        s.shared = s
-            .shared
-            .checked_add(1)
-            .ok_or_else(|| StoreError::Invalid("the gate's shared count is at u64::MAX".into()))?;
+        s.shared =
+            self.own(s.shared.checked_add(1).ok_or_else(|| {
+                StoreError::Invalid("the gate's shared count is at u64::MAX".into())
+            }))?;
+        if let Err(stopped) = self.gate().poison.check() {
+            s.shared = s.shared.saturating_sub(1);
+            return Err(stopped);
+        }
         Ok(GateHold {
             pool: self,
             epoch: s.epoch,
@@ -145,20 +175,30 @@ impl<H: File, P: Primitives> Pool<H, P> {
     }
 
     /// Grant the exclusive hold of the state `s` (G2), which the caller
-    /// holds: the registration ends and the flip holds the gate.
+    /// holds: the registration ends and the flip holds the gate. Card
+    /// A-3c-B, Work 5: on a mark made since the entry's check the gate is
+    /// given back under the same hold, and every waiter is woken, since the
+    /// state they wait on changed (G3).
     fn grant_exclusive(
         &self,
         s: &mut MutexGuard<'_, P, GateState>,
     ) -> Result<FlipGuard<'_, H, P>, StoreError> {
-        s.waiting_exclusive = s.waiting_exclusive.checked_sub(1).ok_or_else(|| {
+        s.waiting_exclusive = self.own(s.waiting_exclusive.checked_sub(1).ok_or_else(|| {
             StoreError::Invalid("the gate has no exclusive request to grant".into())
-        })?;
+        }))?;
         if s.exclusive {
-            return Err(StoreError::Invalid(
+            // Raised under the gate's mutex, which the caller releases as the
+            // error goes back.
+            return Err(self.raise_own(StoreError::Invalid(
                 "the gate is already held exclusively while a second flip is granted".into(),
-            ));
+            )));
         }
         s.exclusive = true;
+        if let Err(stopped) = self.gate().poison.check() {
+            s.exclusive = false;
+            self.gate().changed.notify_all();
+            return Err(stopped);
+        }
         Ok(FlipGuard { pool: self })
     }
 
@@ -174,9 +214,17 @@ impl<H: File, P: Primitives> Pool<H, P> {
     /// an exclusive request only waits (Work 10's sentinel rule), so a test
     /// can tell the two; it fires holding no part of the gate.
     ///
+    /// Card A-3c-B, Work 5 and 6: the mark is checked on entry and again
+    /// once the hold is granted, and it is in the wait's predicate, tested
+    /// under the gate's mutex on every wake; [`HookPoint::GateParked`] fires
+    /// under that mutex immediately before each wait, with frame 0.
+    ///
     /// # Errors
-    /// [`StoreError::Poisoned`] if the gate's mutex was poisoned.
+    /// [`StoreError::Poisoned`] if the gate's mutex was poisoned;
+    /// [`StoreError::Stopped`] once a failure was marked.
     pub fn gate_shared(&self) -> Result<GateHold<'_, H, P>, StoreError> {
+        // Work 5: before.
+        self.gate().poison.check()?;
         let mut s = self.gate_lock()?;
         if Gate::<P>::shared_grantable(&s) {
             return self.grant_shared(&mut s);
@@ -185,10 +233,18 @@ impl<H: File, P: Primitives> Pool<H, P> {
         drop(s);
         self.fire(HookPoint::GateSharedBlocking, NO_KEY, frame);
         let mut s = self.gate_lock()?;
+        // Work 6: the mark is in the predicate, read once per round under
+        // the mutex, and the park report fires under it, immediately before
+        // the wait. A shared waiter leaving on the mark holds nothing to
+        // undo. The park report's frame is the wait's own (Work 11: 0 for a
+        // shared wait), not `GateSharedBlocking`'s, which tells why the
+        // gate is not grantable.
         while !Gate::<P>::shared_grantable(&s) {
-            s = self.gate().changed.wait(s).map_err(|_| {
-                StoreError::Poisoned("the epoch gate's mutex was poisoned by a panic".into())
-            })?;
+            if let Some(class) = self.gate().poison.class() {
+                return Err(StoreError::Stopped(class));
+            }
+            self.fire_wb(HookPoint::GateParked, NO_KEY, FrameId(0));
+            s = self.gate().changed.wait(s).map_err(|e| self.raise_own(e))?;
         }
         self.grant_shared(&mut s)
     }
@@ -196,11 +252,15 @@ impl<H: File, P: Primitives> Pool<H, P> {
     /// Take the gate shared only if that does not block (S-STORE §5.2: an
     /// eviction outside a gated operation "only *tries* to take the gate
     /// shared"): `Ok(None)` while a flip holds the gate or waits for it. It
-    /// never waits.
+    /// never waits. Card A-3c-B, Work 5: the mark is checked before and
+    /// after the hold.
     ///
     /// # Errors
-    /// [`StoreError::Poisoned`] if the gate's mutex was poisoned.
+    /// [`StoreError::Poisoned`] if the gate's mutex was poisoned;
+    /// [`StoreError::Stopped`] once a failure was marked.
     pub fn gate_try_shared(&self) -> Result<Option<GateHold<'_, H, P>>, StoreError> {
+        // Work 5: before.
+        self.gate().poison.check()?;
         let mut s = self.gate_lock()?;
         if Gate::<P>::shared_grantable(&s) {
             return self.grant_shared(&mut s).map(Some);
@@ -215,23 +275,42 @@ impl<H: File, P: Primitives> Pool<H, P> {
     /// granted at once, [`HookPoint::GateExclusiveWaiting`] fires holding
     /// the registration and no gate, and it waits per G4.
     ///
+    /// Card A-3c-B, Work 5 and 6: the mark is checked on entry and again
+    /// once the hold is granted; it is in the wait's predicate, under the
+    /// gate's mutex on every wake, and an exclusive waiter that leaves on
+    /// the mark deregisters (`waiting_exclusive −= 1`) and wakes every
+    /// waiter, since G1 reads that count. [`HookPoint::GateParked`] fires
+    /// under the mutex immediately before each wait, with frame 1.
+    ///
     /// # Errors
-    /// [`StoreError::Poisoned`] if the gate's mutex was poisoned.
+    /// [`StoreError::Poisoned`] if the gate's mutex was poisoned;
+    /// [`StoreError::Stopped`] once a failure was marked.
     pub fn gate_exclusive(&self) -> Result<FlipGuard<'_, H, P>, StoreError> {
+        // Work 5: before.
+        self.gate().poison.check()?;
         let mut s = self.gate_lock()?;
-        s.waiting_exclusive = s.waiting_exclusive.checked_add(1).ok_or_else(|| {
+        s.waiting_exclusive = self.own(s.waiting_exclusive.checked_add(1).ok_or_else(|| {
             StoreError::Invalid("the gate's exclusive requests passed u32".into())
-        })?;
+        }))?;
         if Gate::<P>::exclusive_grantable(&s) {
             return self.grant_exclusive(&mut s);
         }
         drop(s);
         self.fire(HookPoint::GateExclusiveWaiting, NO_KEY, NO_FRAME);
         let mut s = self.gate_lock()?;
+        // Work 6: the mark is in the predicate, read once per round under
+        // the mutex, and the park report fires under it, immediately before
+        // the wait.
         while !Gate::<P>::exclusive_grantable(&s) {
-            s = self.gate().changed.wait(s).map_err(|_| {
-                StoreError::Poisoned("the epoch gate's mutex was poisoned by a panic".into())
-            })?;
+            if let Some(class) = self.gate().poison.class() {
+                // The exclusive waiter deregisters and wakes every waiter:
+                // G1 reads that count.
+                s.waiting_exclusive = s.waiting_exclusive.saturating_sub(1);
+                self.gate().changed.notify_all();
+                return Err(StoreError::Stopped(class));
+            }
+            self.fire_wb(HookPoint::GateParked, NO_KEY, FrameId(1));
+            s = self.gate().changed.wait(s).map_err(|e| self.raise_own(e))?;
         }
         self.grant_exclusive(&mut s)
     }
@@ -239,7 +318,12 @@ impl<H: File, P: Primitives> Pool<H, P> {
     /// Wait until no flip holds the gate or waits for it: `gate_shared()`,
     /// then drop the hold (S-STORE §5.4 "The load": the thread "loads the
     /// page again only once the flip has run"). It fires
-    /// [`HookPoint::GateSharedBlocking`] before it blocks.
+    /// [`HookPoint::GateSharedBlocking`] before it blocks. Card A-3c-B: this
+    /// is the gateless flip waiter's wait of S-STORE §9.2 item 3 ("a thread
+    /// that holds no gate and waits for a pending flip to run before it
+    /// loads a page again"), and it is the gate's own wait, so it takes the
+    /// mark and the broadcast like any other (test `poison_wait_flip`;
+    /// mutants FLIP-WAITER-UNWOKEN, FLIP-WAIT-NO-MARK).
     ///
     /// # Errors
     /// As [`Pool::gate_shared`].
@@ -277,13 +361,26 @@ impl<H: File, P: Primitives> GateHold<'_, H, P> {
 
 impl<H: File, P: Primitives> Drop for GateHold<'_, H, P> {
     /// G3: lower the shared count under the mutex, then wake every waiter.
-    /// On a mutex a panic poisoned nothing can be released: the count stays,
-    /// the gate stays blocked and the store is failed (S-STORE §9.2), which
-    /// A-3c-B's mark makes every later call say. Never panics.
+    /// On a mutex a panic poisoned nothing can be released: the count stays
+    /// and the gate stays blocked. Card A-3c-B: that poison's error is
+    /// raised (XX000, the mark made if none was: §9.2's mutex clause) and
+    /// the broadcast is made (Work 3.8; follow-up A-3b-F5); a thread that is
+    /// panicking makes the mark before this release and broadcasts after it
+    /// (Work 7). Never panics.
     fn drop(&mut self) {
-        if let Ok(mut s) = self.pool.gate_lock() {
-            s.shared = s.shared.saturating_sub(1);
-            self.pool.gate().changed.notify_all();
+        let panicking = poison::thread_panicking();
+        if panicking {
+            self.pool.poison.mark(ENGINE_INVARIANT);
+        }
+        match self.pool.gate_lock() {
+            Ok(mut s) => {
+                s.shared = s.shared.saturating_sub(1);
+                self.pool.gate().changed.notify_all();
+            }
+            Err(_raised) => self.pool.broadcast(),
+        }
+        if panicking {
+            self.pool.broadcast();
         }
     }
 }
@@ -305,13 +402,19 @@ impl<H: File, P: Primitives> FlipGuard<'_, H, P> {
     /// # Errors
     /// [`StoreError::Invalid`] at `u32::MAX`, with the epoch unchanged (a
     /// flip that would carry the epoch past `2^32 − 1` is an engine
-    /// invariant violation; meta's `epoch` is a `u32`);
+    /// invariant violation; meta's `epoch` is a `u32`), raised under the
+    /// gate's mutex before it is released (card A-3c-B, Work 4: G5);
     /// [`StoreError::Poisoned`] if the gate's mutex was poisoned.
     pub fn advance_epoch(&mut self) -> Result<u32, StoreError> {
         let mut s = self.pool.gate_lock()?;
-        s.epoch = s.epoch.checked_add(1).ok_or_else(|| {
-            StoreError::Invalid("the epoch is at u32::MAX and cannot advance".into())
-        })?;
+        let Some(next) = s.epoch.checked_add(1) else {
+            let e = self.pool.raise_own(StoreError::Invalid(
+                "the epoch is at u32::MAX and cannot advance".into(),
+            ));
+            drop(s);
+            return Err(e);
+        };
+        s.epoch = next;
         Ok(s.epoch)
     }
 
@@ -334,11 +437,22 @@ impl<H: File, P: Primitives> FlipGuard<'_, H, P> {
 impl<H: File, P: Primitives> Drop for FlipGuard<'_, H, P> {
     /// G3, and §13 step 0 item 3 ("Release the gate"): clear `exclusive`
     /// under the mutex, then wake every waiter. As [`GateHold`]'s on a
-    /// poisoned mutex. Never panics.
+    /// poisoned mutex (raised, then broadcast; the panic protocol around
+    /// it). Never panics.
     fn drop(&mut self) {
-        if let Ok(mut s) = self.pool.gate_lock() {
-            s.exclusive = false;
-            self.pool.gate().changed.notify_all();
+        let panicking = poison::thread_panicking();
+        if panicking {
+            self.pool.poison.mark(ENGINE_INVARIANT);
+        }
+        match self.pool.gate_lock() {
+            Ok(mut s) => {
+                s.exclusive = false;
+                self.pool.gate().changed.notify_all();
+            }
+            Err(_raised) => self.pool.broadcast(),
+        }
+        if panicking {
+            self.pool.broadcast();
         }
     }
 }

@@ -24,6 +24,14 @@
 //!
 //! Tests `writeback_absent`, `evict_prev_epoch`, `t_pin_load_race_k`,
 //! `t_pin_load_race_k_reload`; mutants WB-GATE-BLOCKING, RELOAD-BEFORE-FLIP.
+//!
+//! Card A-3c-B (fail-stop, S-STORE §9.2): a `Hold` names the context its
+//! call's errors are raised with ([`Context`]), and every write-back call
+//! checks the mark before it acts (Work 5) and raises each error before it
+//! returns (Work 4), the refusals of a pool built with `Pool::new` included,
+//! so they poison. [`Pool::pin_page`] and [`Pool::entry_of`] are the thin
+//! wrappers of Work 3.5. A constructor marks nothing (Work 3.7). Tests
+//! `writeback_absent`, `raise_contexts`, `refusals_poison`.
 
 use nucleus_env::File;
 
@@ -39,6 +47,7 @@ use super::sync::{Arc, Mutex, Primitives, StdPrimitives};
 use super::table::FrameMeta;
 use crate::map::MapGeometry;
 use crate::meta::Ref;
+use crate::poison::{Context, Poison};
 use crate::store::StoreError;
 
 /// The key a hook fires with when it has no page (LPID 0 is null, §1).
@@ -151,6 +160,23 @@ impl<'a, 'p, H: File, P: Primitives> Hold<'a, 'p, H, P> {
     }
 }
 
+impl<H: File, P: Primitives> From<&Hold<'_, '_, H, P>> for Context {
+    /// The context of a call made under `hold` (card A-3c-B, Work 3.2 and
+    /// 3.4; S-STORE §9.2): [`Context::Operation`] iff the caller holds the
+    /// gate. "An operation acquires the gate before its first latch, never
+    /// twice" (§5.6) and every mutation of a gated operation runs under it,
+    /// so a caller that holds the gate is one; a caller that holds latches
+    /// and no gate mutates nothing, so its reads are a client's, whose XX001
+    /// never poisons ("Client reads never poison").
+    fn from(hold: &Hold<'_, '_, H, P>) -> Context {
+        if hold.gate.is_some() {
+            Context::Operation
+        } else {
+            Context::ClientRead
+        }
+    }
+}
+
 // `Copy` by hand: a derive would also ask `H` and `P` for `Clone`, and a
 // pool is not clonable; the fields are a shared reference and three flags.
 impl<H: File, P: Primitives> Clone for Hold<'_, '_, H, P> {
@@ -226,18 +252,22 @@ pub(crate) struct WriteBack<P: Primitives> {
     /// The slot allocator (Work 4).
     pub(crate) slots: SlotAlloc<P>,
     /// The LPID state, under the free-set lock (Work 5).
-    pub(crate) lpids: Mutex<P, LpidState>,
+    pub(crate) lpids: Mutex<P, LpidState<P>>,
     /// How many page writes dirty evictions made (`wb_writes`).
     pub(crate) writes: Mutex<P, u64>,
 }
 
 impl<P: Primitives> WriteBack<P> {
     /// Build the state `wb` describes over `file`, validating it first
-    /// (card A-3c, Work 9).
+    /// (card A-3c, Work 9), and hand `poison`, the pool's mark, to the map,
+    /// the slot allocator and the LPID state as each is made (card A-3c-B,
+    /// Work 3.1). Nothing here marks: a failed construction is returned
+    /// unraised (Work 3.7).
     fn build<H: File>(
         file: &H,
         page_size: u32,
         wb: &WriteBackConfig,
+        poison: &Arc<Poison<P>>,
     ) -> Result<WriteBack<P>, StoreError> {
         let invalid = |what: &str| StoreError::Invalid(format!("write-back pool: {what}"));
         if wb.epoch == 0 {
@@ -273,12 +303,13 @@ impl<P: Primitives> WriteBack<P> {
         }
         let page_len = usize::try_from(page_size).map_err(|_| invalid("a page size past usize"))?;
         let geom = MapGeometry::with_fanout(page_len, wb.fanout)?;
-        let cmap = CurrentMap::fresh(geom, wb.epoch)?;
+        let cmap = CurrentMap::fresh(geom, wb.epoch, Arc::clone(poison))?;
         let slots = SlotAlloc::new(
             page_size,
             wb.slot_count,
             crate::meta::reserved_slots(page_size)?,
             wb.slots.clone(),
+            Arc::clone(poison),
         )?;
         Ok(WriteBack {
             cmap,
@@ -286,6 +317,7 @@ impl<P: Primitives> WriteBack<P> {
             lpids: Mutex::new(LpidState {
                 next_lpid: wb.next_lpid,
                 free,
+                poison: Arc::clone(poison),
             }),
             writes: Mutex::new(0),
         })
@@ -315,7 +347,10 @@ impl<H: File, P: Primitives> Pool<H, P> {
         cfg: PoolConfig,
         wb: WriteBackConfig,
     ) -> Result<Pool<H, P>, StoreError> {
-        let state = WriteBack::build(&*file, cfg.page_size, &wb)?;
+        // The pool's poison mark (card A-3c-B): one per pool, made before
+        // any of its parts and handed to each.
+        let poison = Arc::new(Poison::new());
+        let state = WriteBack::build(&*file, cfg.page_size, &wb, &poison)?;
         let s = super::pool::sizes(cfg)?;
         let reserved = crate::meta::reserved_slots(s.page_size)?;
         let sizing = super::sizing::PoolSizing::compute(
@@ -325,7 +360,7 @@ impl<H: File, P: Primitives> Pool<H, P> {
             super::sizing::STEP2_RESERVE_FRAMES,
             super::sizing::H_MIN,
         )?;
-        Self::build(file, s, reserved, sizing, wb.epoch, Some(state))
+        Self::build(file, s, reserved, sizing, wb.epoch, Some(state), poison)
     }
 
     /// [`Pool::with_writeback`] for a pool below its minimum (card A-3c;
@@ -343,7 +378,8 @@ impl<H: File, P: Primitives> Pool<H, P> {
         cfg: PoolConfig,
         wb: WriteBackConfig,
     ) -> Result<Pool<H, P>, StoreError> {
-        let state = WriteBack::build(&*file, cfg.page_size, &wb)?;
+        let poison = Arc::new(Poison::new());
+        let state = WriteBack::build(&*file, cfg.page_size, &wb, &poison)?;
         let s = super::pool::sizes(cfg)?;
         let reserved = crate::meta::reserved_slots(s.page_size)?;
         let sizing = super::sizing::PoolSizing::below_minimum(
@@ -353,46 +389,71 @@ impl<H: File, P: Primitives> Pool<H, P> {
             super::sizing::STEP2_RESERVE_FRAMES,
             super::sizing::H_MIN,
         )?;
-        Self::build(file, s, reserved, sizing, wb.epoch, Some(state))
+        Self::build(file, s, reserved, sizing, wb.epoch, Some(state), poison)
     }
 
     /// [`Pool::pin_with`] on the pool's own current page map (Work 8.5), the
     /// pin of a write-back pool; `Invalid` on a pool built with
     /// [`Pool::new`].
     ///
+    /// Card A-3c-B, Work 3.5: the thin wrapper over
+    /// [`Pool::pin_page_inner`], which broadcasts for a call made with
+    /// [`Hold::nothing`] that fails on a marked store; Work 5: the mark is
+    /// checked before anything is read.
+    ///
     /// # Errors
     /// As [`Pool::pin_with`], and [`StoreError::Invalid`] on a pool without
-    /// write-back.
+    /// write-back, raised (XX000 marks); [`StoreError::Stopped`] once a
+    /// failure was marked.
     pub fn pin_page(
         &self,
         key: PageKey,
         hold: &Hold<'_, '_, H, P>,
     ) -> Result<PinOutcome<'_, H, P>, StoreError> {
+        let out = self.pin_page_inner(key, hold);
+        self.after_nothing(hold, out)
+    }
+
+    /// [`Pool::pin_page`]'s body (card A-3c-B, Work 3.5's inner function).
+    fn pin_page_inner(
+        &self,
+        key: PageKey,
+        hold: &Hold<'_, '_, H, P>,
+    ) -> Result<PinOutcome<'_, H, P>, StoreError> {
+        // Work 5: before.
+        self.poison.check()?;
         let map = self.cmap()?;
-        self.pin_with(key, map, hold)
+        self.pin_with_inner(key, map, hold)
     }
 
     /// [`Pool::supersede`] stands for S-STORE §4.4's superseded home: free
     /// `old` iff its entry's epoch is the epoch of the caller's gate hold
     /// (Work 4, S4). The decision is made under the gate, so no flip changes
-    /// `e` between the write and the decision.
+    /// `e` between the write and the decision. Card A-3c-B: the mark is
+    /// checked before anything is read.
     ///
     /// # Errors
     /// As [`SlotAlloc::supersede`]; [`StoreError::Invalid`] on a pool without
-    /// write-back.
+    /// write-back, raised; [`StoreError::Stopped`] once a failure was marked.
     pub fn supersede(&self, old: Ref, g: &GateHold<'_, H, P>) -> Result<(), StoreError> {
-        self.slots()?.supersede(old, g.epoch())
+        // Work 5: before.
+        self.poison.check()?;
+        self.own(self.slots())?.supersede(old, g.epoch())
     }
 
     /// Step 6's release (S-STORE §13 step 6; Work 4, S5), the call A-7c's
     /// checkpoint makes with "the slots that image `k−1` references and
-    /// image `k` does not".
+    /// image `k` does not". Card A-3c-B: the mark is checked before anything
+    /// is read.
     ///
     /// # Errors
     /// As [`SlotAlloc::release_step6`]; [`StoreError::Invalid`] on a pool
-    /// without write-back.
+    /// without write-back, raised; [`StoreError::Stopped`] once a failure was
+    /// marked.
     pub fn release_step6(&self, newly_pending: &[u64]) -> Result<(), StoreError> {
-        self.slots()?.release_step6(newly_pending)
+        // Work 5: before.
+        self.poison.check()?;
+        self.own(self.slots())?.release_step6(newly_pending)
     }
 
     /// Install or remove the slot hook (Work 10; `test-hooks` only).
@@ -407,9 +468,10 @@ impl<H: File, P: Primitives> Pool<H, P> {
     ///
     /// # Errors
     /// [`StoreError::Invalid`] on a pool without write-back;
-    /// [`StoreError::Poisoned`] if the mutex was poisoned.
+    /// [`StoreError::Poisoned`] if the mutex was poisoned. Card A-3c-B: not
+    /// checked against the mark (a diagnostic); its errors are raised.
     pub fn slot_use(&self, s: u64) -> Result<SlotUse, StoreError> {
-        self.slots()?.state(s)
+        self.own(self.slots())?.state(s)
     }
 
     /// The slot allocator's counters (the diagnostics of Work 9).
@@ -417,26 +479,45 @@ impl<H: File, P: Primitives> Pool<H, P> {
     /// # Errors
     /// As [`Pool::slot_use`].
     pub fn slot_stats(&self) -> Result<SlotStats, StoreError> {
-        self.slots()?.stats()
+        self.own(self.slots())?.stats()
     }
 
     /// LPID `lpid`'s current entry (the diagnostics of Work 9): the MapLeaf
     /// is pinned with [`Hold::nothing`], which may load it. `Ref::NULL` when
     /// the LPID is unmapped or the MapLeaf was never made (§4.1).
     ///
+    /// Card A-3c-B, Work 3.5: the thin wrapper over
+    /// [`Pool::entry_of_inner`], since it pins with [`Hold::nothing`]: a
+    /// failure on a marked store broadcasts before it returns. Work 5: the
+    /// mark is checked before anything is read.
+    ///
     /// # Errors
     /// What the pin and the latch give; [`StoreError::Invalid`] on a pool
-    /// without write-back.
+    /// without write-back, raised; [`StoreError::Stopped`] once a failure was
+    /// marked.
     pub fn entry_of(&self, lpid: u64) -> Result<Ref, StoreError> {
+        let out = self.entry_of_inner(lpid);
+        self.after_nothing(&Hold::nothing(), out)
+    }
+
+    /// [`Pool::entry_of`]'s body (card A-3c-B, Work 3.5's inner function).
+    fn entry_of_inner(&self, lpid: u64) -> Result<Ref, StoreError> {
+        // Work 5: before.
+        self.poison.check()?;
         let cmap = self.cmap()?;
         let (i, j) = cmap.geom.lpid_entry(lpid);
-        match self.pin_page(PageKey::MapLeaf(i), &Hold::nothing())? {
+        match self.pin_page_inner(PageKey::MapLeaf(i), &Hold::nothing())? {
             PinOutcome::Unmapped => Ok(Ref::NULL),
             PinOutcome::Pinned(p) => {
                 let g = p.latch_shared()?;
-                let entry = u64::try_from(j)
-                    .map_err(|_| StoreError::Invalid("a map entry past u64".into()))?;
-                crate::map::map_ref(&g, &cmap.geom, entry)
+                let entry = u64::try_from(j).map_err(|_| {
+                    self.raise_own(StoreError::Invalid("a map entry past u64".into()))
+                })?;
+                // Raised while the MapLeaf's latch is held.
+                let r = crate::map::map_ref(&g, &cmap.geom, entry);
+                drop(g);
+                drop(p);
+                self.own(r)
             }
         }
     }
@@ -445,13 +526,15 @@ impl<H: File, P: Primitives> Pool<H, P> {
     ///
     /// # Errors
     /// [`StoreError::Invalid`] on a pool without write-back;
-    /// [`StoreError::Poisoned`] if the mutex was poisoned.
+    /// [`StoreError::Poisoned`] if the mutex was poisoned; raised.
     pub fn wb_writes(&self) -> Result<u64, StoreError> {
         let wb = self.writeback()?;
-        wb.writes
-            .lock()
-            .map(|w| *w)
-            .map_err(|_| StoreError::Poisoned("the write counter was poisoned by a panic".into()))
+        let w = wb.writes.lock().map_err(|_| {
+            self.raise_own(StoreError::Poisoned(
+                "the write counter was poisoned by a panic".into(),
+            ))
+        })?;
+        Ok(*w)
     }
 
     /// Frame `f`'s §4.1 pins (the diagnostics of Work 6): a table-only read,
@@ -460,21 +543,25 @@ impl<H: File, P: Primitives> Pool<H, P> {
     ///
     /// # Errors
     /// [`StoreError::Invalid`] if `f` is out of range;
-    /// [`StoreError::Poisoned`] if the mutex was poisoned.
+    /// [`StoreError::Poisoned`] if the mutex was poisoned; raised.
     pub fn map_pin_info(&self, f: FrameId) -> Result<MapPinInfo, StoreError> {
-        let t = self.lock_table()?;
-        let m: FrameMeta = *t.meta(f)?;
+        let t = self.own(self.lock_table())?;
+        let m: FrameMeta = *self.own(t.meta(f))?;
         Ok(MapPinInfo {
             dirty_pins: m.dirty_pins,
             holds_dirty_pin: m.holds_dirty_pin,
         })
     }
 
-    /// Count one page write of a dirty eviction (Work 7, E4).
+    /// Count one page write of a dirty eviction (Work 7, E4). Card A-3c-B:
+    /// raised (XX000) before the counter's mutex is released.
     pub(crate) fn count_wb_write(&self) -> Result<(), StoreError> {
         let wb = self.writeback()?;
         let mut w = wb.writes.lock().map_err(|_| {
-            StoreError::Poisoned("the write counter was poisoned by a panic".into())
+            self.raise(
+                StoreError::Poisoned("the write counter was poisoned by a panic".into()),
+                Context::Operation,
+            )
         })?;
         *w = w.saturating_add(1);
         Ok(())

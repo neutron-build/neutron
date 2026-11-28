@@ -74,6 +74,7 @@ use nucleus_store::buf::{
 use nucleus_store::latch::{Holders, Kind, Latch, LatchCore, Mode, TryLatch};
 use nucleus_store::meta::Ref;
 use nucleus_store::page::{self, Kind as PageKind};
+use nucleus_store::poison::Sqlstate;
 use nucleus_store::sync::{Condvar, Mutex, MutexGuard, Primitives, StdPrimitives, yield_now};
 
 // ---------------------------------------------------------------- the bounds
@@ -1192,12 +1193,6 @@ fn pinned() -> Result<(), String> {
             ));
         }
     }
-    if !matches!(
-        pool.latch_info(FrameId(frames)),
-        Err(StoreError::Invalid(_))
-    ) {
-        return Err("latch_info of a frame past the pool is not Invalid".to_string());
-    }
 
     // `o_frame` grows by exactly one byte per thread.
     let one = pool_at_minimum(1)?.sizing().o_frame;
@@ -1245,6 +1240,21 @@ fn pinned() -> Result<(), String> {
         return Err(format!("after the releases the latch is {info:?}"));
     }
     drop(pin);
+    // Last, since it poisons the store (card A-3c-B, Work 4; S-STORE §9.2):
+    // a frame past the pool is an engine invariant violation, raised as
+    // XX000, and every later acquisition answers `Stopped`.
+    if !matches!(
+        pool.latch_info(FrameId(frames)),
+        Err(StoreError::Invalid(_))
+    ) {
+        return Err("latch_info of a frame past the pool is not Invalid".to_string());
+    }
+    if pool.poison().class() != Some(Sqlstate::InternalError) {
+        return Err(format!(
+            "latch_info's refusal left the class {:?}, where InternalError is expected",
+            pool.poison().class()
+        ));
+    }
     Ok(())
 }
 
@@ -1366,7 +1376,30 @@ fn harness_cell_handoff() {
 
 // ----------------------------------------------------------------- the pool's waits
 
-/// `harness_unheld_pin_drop` (exploration `EXHAUSTIVE`; U1): a pool of 1
+/// The stated cap of [`harness_unheld_pin_drop`]'s and
+/// [`harness_unheld_failed_load`]'s exhaustive searches (card A-3c-B; S-STORE
+/// §15: an exhaustive test "passes only if the search ends within a stated
+/// cap of executions", and one whose search ends within the harness card's
+/// cap is explored exhaustively "whatever cap the test states"). Card
+/// A-3c-B's mark is a facade atomic (its Work 2.3; §15: every atomic of the
+/// store code goes through the sync layer), read at every acquisition, in
+/// every wait predicate and by `Hold::nothing()`'s wrapper after an error,
+/// so each read is a scheduling point: the two searches, 95,737 and 4,637
+/// executions before it, grew to 120,493 and 132,520, past
+/// [`EXHAUSTIVE_CAP`]. They still end, and are still explored whole, within
+/// this cap.
+const UNHELD_CAP: usize = 250_000;
+
+/// The exhaustive exploration of the two tests [`UNHELD_CAP`] names, with
+/// the presets' step limit.
+const UNHELD_EXHAUSTIVE: harness::Bounds = harness::Bounds {
+    explore: Explore::Exhaustive {
+        max_executions: UNHELD_CAP,
+    },
+    max_steps: EXHAUSTIVE.max_steps,
+};
+
+/// `harness_unheld_pin_drop` (exploration exhaustive, cap [`UNHELD_CAP`]; U1): a pool of 1
 /// frame for 2 callers. Main creates `Lpid(1)`, seals it through the created
 /// page's guard, calls `mark_written(Ref { slot: 30, epoch: 1, crc })`, which
 /// is clean and does no I/O, releases, and keeps its pin `p`. T calls
@@ -1413,17 +1446,14 @@ fn settled<H: File, P: Primitives>(pool: &Pool<H, P>) -> Result<(), String> {
 
 #[test]
 fn harness_unheld_pin_drop() {
-    let report = check(EXHAUSTIVE, unheld_pin_drop::<Shuttle>)
+    let report = check(UNHELD_EXHAUSTIVE, unheld_pin_drop::<Shuttle>)
         .map_err(|f| format!("harness_unheld_pin_drop: {f}"))
         .unwrap();
     println!(
-        "harness_unheld_pin_drop: EXHAUSTIVE, {} executions (cap {EXHAUSTIVE_CAP})",
+        "harness_unheld_pin_drop: exhaustive, {} executions (cap {UNHELD_CAP})",
         report.executions
     );
-    assert!(
-        report.executions < EXHAUSTIVE_CAP,
-        "the search reached the cap"
-    );
+    assert!(report.executions < UNHELD_CAP, "the search reached the cap");
 }
 
 /// `harness_unheld_reservation_drop` (exploration `EXHAUSTIVE`; U2): a pool
@@ -1466,7 +1496,7 @@ fn harness_unheld_reservation_drop() {
     );
 }
 
-/// `harness_unheld_failed_load` (exploration `EXHAUSTIVE`; U3): a pool of 1
+/// `harness_unheld_failed_load` (exploration exhaustive, cap [`UNHELD_CAP`]; U3): a pool of 1
 /// frame for 2 callers over a [`ModelFile`] that holds, at slot 10,
 /// `Lpid(9)`'s page with a byte flipped after sealing; a [`StaticMap`] maps
 /// `Lpid(9)` to its reference. Main calls `pin(Lpid(9))`, which must be
@@ -1548,17 +1578,14 @@ fn unheld_failed_load<H: Harness>() -> Result<(), String> {
 
 #[test]
 fn harness_unheld_failed_load() {
-    let report = check(EXHAUSTIVE, unheld_failed_load::<Shuttle>)
+    let report = check(UNHELD_EXHAUSTIVE, unheld_failed_load::<Shuttle>)
         .map_err(|f| format!("harness_unheld_failed_load: {f}"))
         .unwrap();
     println!(
-        "harness_unheld_failed_load: EXHAUSTIVE, {} executions (cap {EXHAUSTIVE_CAP})",
+        "harness_unheld_failed_load: exhaustive, {} executions (cap {UNHELD_CAP})",
         report.executions
     );
-    assert!(
-        report.executions < EXHAUSTIVE_CAP,
-        "the search reached the cap"
-    );
+    assert!(report.executions < UNHELD_CAP, "the search reached the cap");
 }
 
 /// `harness_load_waiter_woken`'s fixture: a pool of 2 frames for 2 callers

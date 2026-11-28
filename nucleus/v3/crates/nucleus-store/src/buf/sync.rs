@@ -21,4 +21,6 @@
 
 pub(crate) use std::sync::Arc;
 
-pub(crate) use crate::sync::{Condvar, Mutex, MutexGuard, Primitives, StdPrimitives, yield_now};
+pub(crate) use crate::sync::{
+    AtomicU64, Condvar, Mutex, MutexGuard, Primitives, StdPrimitives, yield_now,
+};

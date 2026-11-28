@@ -13,6 +13,15 @@
 //! which evictable page the clock takes is not modelled. The table gains two
 //! `try_reserve` rows.
 //!
+//! Card A-3c-B (fail-stop, S-STORE §9.2): the model gains a poisoned flag,
+//! set by an `Invalid` outcome (`Write` on a freed page), an engine invariant
+//! violation. Once it is set, every op that acquires (`Pin`, `PinResident`,
+//! `Write`, `Evict`, `DropClean`, `Create`, `Free`) has outcome
+//! `Stopped(InternalError)` and changes nothing; `Drop(i)` still lowers the
+//! count; `Corrupt(k)` still sets the flag. After the flag is set the driver
+//! compares the outcome, `PoolStats` and `FrameInfo` as before, and reads no
+//! marker and no `is_dirty()` through a held pin: a latch is an acquisition.
+//!
 //! No thread, and no hook outside `transition_table` and the guard `run`
 //! installs, which fails a run that reaches the wait for an unpin, or that
 //! ends more sweeps than the ops it drove (its step budget).
@@ -36,6 +45,7 @@ use nucleus_store::buf::{
 };
 use nucleus_store::meta::Ref;
 use nucleus_store::page::{self, Kind};
+use nucleus_store::poison::Sqlstate;
 use proptest::prelude::*;
 use proptest::test_runner::{RngSeed, TestCaseError};
 
@@ -72,7 +82,12 @@ enum Outcome {
     NotResident,
     /// The op's precondition was unmet; not driven.
     Skipped,
+    /// `mark_dirty` on a freed page: `Invalid` (XX000), which poisons the
+    /// pool (card A-3c-B).
     Invalid,
+    /// Card A-3c-B: the pool is poisoned, and the op's acquisition answers
+    /// `Stopped(InternalError)` (§9.2 item 2).
+    Stopped,
     Dropped,
     Written,
     /// Not resident, or pinned: no victim.
@@ -109,6 +124,8 @@ struct Model {
     /// How many pages the pool's own frame acquisition evicted (card
     /// A-3b-0: `PoolStats::evictions`); the test-only evictor's do not count.
     evictions: u64,
+    /// Card A-3c-B: an `Invalid` outcome was met, and the pool is poisoned.
+    poisoned: bool,
 }
 
 /// The next fresh slot at or after `s`, never a reserved one (§2.4: 256, 257
@@ -194,10 +211,39 @@ impl Model {
         }
     }
 
+    /// What a poisoned pool answers for `op` (card A-3c-B), or `None` when
+    /// the ordinary rules decide: `Drop` and `Corrupt` acquire nothing, and
+    /// an op the driver does not bring to an acquisition (a write or a free
+    /// with no pin held, the eviction of a page that is not resident, which
+    /// the driver learns from the table without acquiring) answers as it
+    /// would on a sound pool.
+    fn poisoned_outcome(&self, op: Op) -> Option<Outcome> {
+        match op {
+            Op::Drop(_) | Op::Corrupt(_) => None,
+            Op::Write(..) | Op::Free(..) if self.held.is_empty() => Some(Outcome::Skipped),
+            Op::Evict(k) | Op::DropClean(k) if !self.res.contains_key(&k) => {
+                Some(Outcome::NoVictim)
+            }
+            Op::Pin(_)
+            | Op::PinResident(_)
+            | Op::Write(..)
+            | Op::Evict(_)
+            | Op::DropClean(_)
+            | Op::Create(_)
+            | Op::Free(_) => Some(Outcome::Stopped),
+        }
+    }
+
     /// Predict `op`'s outcome. For an op that needs a frame from a full pool
     /// `evicted` is the page the pool evicted first (card A-3b-0, Work 11);
-    /// `None` for every other op.
+    /// `None` for every other op. Card A-3c-B: once poisoned, every op that
+    /// acquires answers `Stopped` and changes nothing.
     fn apply(&mut self, op: Op, evicted: Option<PageKey>) -> Result<Outcome, String> {
+        if self.poisoned
+            && let Some(outcome) = self.poisoned_outcome(op)
+        {
+            return Ok(outcome);
+        }
         Ok(match op {
             Op::Pin(k) => {
                 if let Some(r) = self.res.get_mut(&k) {
@@ -262,6 +308,8 @@ impl Model {
                     return Ok(Outcome::Skipped);
                 };
                 if r.freed {
+                    // Card A-3c-B: an XX000, which poisons the pool.
+                    self.poisoned = true;
                     return Ok(Outcome::Invalid);
                 }
                 r.content = v;
@@ -391,6 +439,12 @@ fn text(e: StoreError) -> String {
     e.to_string()
 }
 
+/// Whether `e` is the answer of an acquisition on a poisoned pool,
+/// `Stopped(InternalError)` (card A-3c-B).
+fn stopped(e: &StoreError) -> bool {
+    matches!(e, StoreError::Stopped(c) if *c == Sqlstate::InternalError)
+}
+
 impl<'p> Driver<'p> {
     fn drive(&mut self, op: Op) -> Result<Outcome, String> {
         let pool = self.pool;
@@ -404,15 +458,18 @@ impl<'p> Driver<'p> {
                 Ok(PinOutcome::Unmapped) => Outcome::Unmapped,
                 Err(StoreError::PoolStarved) => Outcome::Starved,
                 Err(StoreError::Corrupt(_)) => Outcome::Corrupt,
+                Err(e) if stopped(&e) => Outcome::Stopped,
                 Err(e) => return Err(format!("pin: {e}")),
             },
-            Op::PinResident(k) => match pool.pin_resident(k).map_err(text)? {
-                Some(p) => {
+            Op::PinResident(k) => match pool.pin_resident(k) {
+                Ok(Some(p)) => {
                     let m = marker(&p).map_err(text)?;
                     self.held.push(p);
                     Outcome::Pinned(m)
                 }
-                None => Outcome::NotResident,
+                Ok(None) => Outcome::NotResident,
+                Err(e) if stopped(&e) => Outcome::Stopped,
+                Err(e) => return Err(format!("pin_resident: {e}")),
             },
             Op::Drop(i) => {
                 if self.held.is_empty() {
@@ -427,7 +484,11 @@ impl<'p> Driver<'p> {
                     return Ok(Outcome::Skipped);
                 }
                 let n = self.held.len();
-                let mut g = self.held[i % n].latch_exclusive().map_err(text)?;
+                let mut g = match self.held[i % n].latch_exclusive() {
+                    Ok(g) => g,
+                    Err(e) if stopped(&e) => return Ok(Outcome::Stopped),
+                    Err(e) => return Err(format!("latch_exclusive: {e}")),
+                };
                 match g.mark_dirty(1) {
                     Ok(()) => {
                         g[MARK] = v;
@@ -441,7 +502,12 @@ impl<'p> Driver<'p> {
                 let Some(f) = pool.frame_of(k).map_err(text)? else {
                     return Ok(Outcome::NoVictim);
                 };
-                let Some(mut v) = pool.try_victim(f).map_err(text)? else {
+                let v = match pool.try_victim(f) {
+                    Ok(v) => v,
+                    Err(e) if stopped(&e) => return Ok(Outcome::Stopped),
+                    Err(e) => return Err(format!("try_victim: {e}")),
+                };
+                let Some(mut v) = v else {
                     return Ok(Outcome::NoVictim);
                 };
                 if v.is_dirty() {
@@ -471,7 +537,12 @@ impl<'p> Driver<'p> {
                 let Some(f) = pool.frame_of(k).map_err(text)? else {
                     return Ok(Outcome::NoVictim);
                 };
-                let Some(v) = pool.try_victim(f).map_err(text)? else {
+                let v = match pool.try_victim(f) {
+                    Ok(v) => v,
+                    Err(e) if stopped(&e) => return Ok(Outcome::Stopped),
+                    Err(e) => return Err(format!("try_victim: {e}")),
+                };
+                let Some(v) = v else {
                     return Ok(Outcome::NoVictim);
                 };
                 match v.remove_from_table().map_err(text)? {
@@ -492,6 +563,7 @@ impl<'p> Driver<'p> {
                 let res = match pool.reserve() {
                     Ok(res) => res,
                     Err(StoreError::PoolStarved) => return Ok(Outcome::Starved),
+                    Err(e) if stopped(&e) => return Ok(Outcome::Stopped),
                     Err(e) => return Err(format!("reserve: {e}")),
                 };
                 if had && pool.frame_of(k).map_err(text)?.is_none() {
@@ -518,7 +590,11 @@ impl<'p> Driver<'p> {
                 }
                 let n = self.held.len();
                 let p = &self.held[i % n];
-                let mut g = p.latch_exclusive().map_err(text)?;
+                let mut g = match p.latch_exclusive() {
+                    Ok(g) => g,
+                    Err(e) if stopped(&e) => return Ok(Outcome::Stopped),
+                    Err(e) => return Err(format!("latch_exclusive: {e}")),
+                };
                 self.map.clear(p.key());
                 g.mark_freed().map_err(text)?;
                 Outcome::Freed
@@ -543,6 +619,19 @@ impl<'p> Driver<'p> {
 /// choices this oracle does not model (card A-3b-0, Work 11): `buf_evict`'s
 /// `clock_order` pins them.
 fn compare(model: &Model, d: &Driver<'_>, keys: &[PageKey], buckets0: u32) -> Result<(), String> {
+    compare_pools(model, d, keys, buckets0, model.poisoned)
+}
+
+/// [`compare`]'s body; `poisoned` says whether the marker of a held pin may
+/// still be read (card A-3c-B: a latch is an acquisition, which the mark
+/// refuses).
+fn compare_pools(
+    model: &Model,
+    d: &Driver<'_>,
+    keys: &[PageKey],
+    buckets0: u32,
+    poisoned: bool,
+) -> Result<(), String> {
     let PoolStats {
         frames,
         free,
@@ -620,6 +709,14 @@ fn compare(model: &Model, d: &Driver<'_>, keys: &[PageKey], buckets0: u32) -> Re
     }
     for (p, &k) in d.held.iter().zip(&model.held) {
         let r = model.res.get(&k).copied();
+        if poisoned {
+            // Card A-3c-B: no latch on a poisoned pool; the pin's key is
+            // all that is compared.
+            if p.key() != k {
+                return Err(format!("held pin {:?}, model {k:?}", p.key()));
+            }
+            continue;
+        }
         let g = p.latch_shared().map_err(text)?;
         let got = (
             p.key(),
@@ -781,6 +878,7 @@ fn run(
         reads: 0,
         next_slot: 40,
         evictions: 0,
+        poisoned: false,
     };
     for p in pages {
         map.set(p.key, p.r);
@@ -804,8 +902,9 @@ fn run(
         let before = full.then(|| resident(&pool, keys)).transpose()?;
         let logged = log.len();
         d.reserve_evicted = None;
-        let got = if model.would_wait(op) {
-            // Every frame is held: not driven.
+        let got = if model.would_wait(op) && !model.poisoned {
+            // Every frame is held: not driven. (Card A-3c-B: a poisoned
+            // pool is driven, and answers `Stopped`.)
             None
         } else {
             // Driven: the step budget allows one `SweepEnded` for it.

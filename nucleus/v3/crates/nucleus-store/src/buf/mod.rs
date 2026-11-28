@@ -33,6 +33,42 @@
 //! three variants, judged by the harness's monitor, and the pool's waits,
 //! where a lost wake-up is a `Deadlock` and not a hang.
 //!
+//! Card A-3c-B: fail-stop (S-STORE §9.2), on the mark of `crate::poison`:
+//! - **BUF-RAISE.** Every error a function of `buf` returns is raised
+//!   through `Pool::raise` before the function releases anything it holds
+//!   (§9.2 item 1: "The failing operation makes it before it releases its
+//!   first latch, the gate or a pin"), with the call's context: this
+//!   module's every `Invalid`, `Poisoned` and `Internal` is a poisoning
+//!   XX000, and an XX001, 58030, 53100 or 53200 poisons inside a gated
+//!   operation, a dirty eviction, the slot allocator or an LPID free, never
+//!   in a client read (`Context::from(&Hold)`). Tests `raise_contexts`,
+//!   `refusals_poison`, `evict_error_poisons`; mutants
+//!   RAISE-READ-XX001-POISONS, RAISE-GATED-XX001-UNMARKED,
+//!   EVICT-WRITE-ERR-UNMARKED, GROWTH-ERR-UNMARKED, OTHER-CLASS-UNMAPPED.
+//! - **BUF-CHECK.** Every acquisition entry point checks the mark first, and
+//!   again once it holds what it acquired, giving it back on a mark (§9.2
+//!   item 2). The releases, the guards' methods on what a thread holds and
+//!   the read-only report and test seams are not checked. Test
+//!   `poison_checks_every_acquisition`; mutant NO-CHECK.
+//! - **BUF-WAIT-MARK.** Every wait of `buf` (the load wait, `wait_settled`,
+//!   the unpin wait, both gate waits and the map latch's) has the mark in its
+//!   predicate, tested under the wait's own mutex on every wake, and reports
+//!   its park under that mutex immediately before each wait (§9.2 item 3).
+//!   Tests `poison_wait_*`; mutant POISON-LOST-WAKEUP.
+//! - **BUF-BROADCAST.** `Pool::fail_stop` and `Pool::broadcast` release
+//!   everything an operation holds and then wake every queue, one mutex at a
+//!   time, through the sync layer's `Condvar::notify_all_under` (§9.2 item
+//!   4); a call made with `Hold::nothing` that fails, a `Drop` that meets a
+//!   poisoned mutex and a panicking thread's guards broadcast too. Tests
+//!   `fail_stop_order`, `poison_wait_*`, `poison_mutex_waiters`; mutants
+//!   POISON-AFTER-UNLATCH, BROADCAST-BEFORE-RELEASE, BROADCAST-SKIPS-*,
+//!   BROADCAST-SKIPS-POISONED, DROP-POISON-SILENT, HOLD-NOTHING-NO-BROADCAST,
+//!   PANIC-NO-BROADCAST.
+//! - **BUF-PANIC.** A guard whose release frees a latch, a pin, the gate, a
+//!   reservation, a map latch's body or a pool mutex marks before it and
+//!   broadcasts after it when its thread is panicking (§9.2's panic clause).
+//!   Test `t_poison_before_unlatch_panic`; mutant PANIC-UNPOISONED.
+//!
 //! # Invariants owned here
 //!
 //! Each names the tests that pin it and the mutants they kill. Test names in
@@ -145,19 +181,23 @@
 //!   releases the cell before the latch. Test `harness_cell_handoff`; mutant
 //!   CELL-RELEASE-ORDER.
 //! - **No lost wake-up in the pool's own waits** (cards A-3a and A-3b-0;
-//!   judged here since card A-3b): a pin's wait for a load and the frame
+//!   judged here since card A-3b; card A-3c-B adds the gate's and the map
+//!   latch's re-tests and wake-ups): a pin's wait for a load and the frame
 //!   acquisition's wait for an unpin end. Tests `harness_load_waiter_woken`,
 //!   `harness_unheld_pin_drop`, `harness_unheld_reservation_drop`,
 //!   `harness_unheld_failed_load`; mutants LOAD-NO-NOTIFY,
 //!   WAIT-NO-RECHECK, UNPIN-NO-NOTIFY, WAIT-NO-REGISTER,
-//!   RESERVATION-DROP-NO-NOTIFY, CLEANUP-NO-NOTIFY, each a `Deadlock`.
+//!   RESERVATION-DROP-NO-NOTIFY, CLEANUP-NO-NOTIFY, each a `Deadlock`;
+//!   `gate_wait_wakeups` and `map_latch_wakeups` (card A-3c-B, follow-up
+//!   A-3c-F4): G4's two waits and the map latch's re-test on every wake and
+//!   wake on both kinds of release. Mutants GATE-SHARED-NO-RETEST,
+//!   GATE-EXCL-NO-RETEST, GATEHOLD-NO-NOTIFY, FLIPGUARD-NO-NOTIFY,
+//!   MAPLATCH-NO-RETEST, MAPLATCH-UNCOUNTED, MAPLATCH-NO-NOTIFY,
+//!   MAPLATCH-NOTIFY-PAST-ONE.
 //!
 //! # What later cards add (not here)
 //!
-//! Card A-3c-B: the poison mark in every acquisition and wait predicate here
-//! (§9.2), the broadcast, and the mapping of this module's `Invalid` (every
-//! one an engine invariant violation when an engine caller meets it) to XX000
-//! (§9.2 at draft 7.20). Card A-3c-C: the epoch-copy reserve sized from
+//! Card A-3c-C: the epoch-copy reserve sized from
 //! `PoolSizing::r_epoch`, the image-record list and step 2, and the write of
 //! a dirty victim from before the last flip (§5.2), which `evict` now passes
 //! over (`PrevEpoch`); until it lands `acquire`'s `PoolStarved` remains the
@@ -168,6 +208,7 @@ mod acquire;
 mod bitmap;
 mod cmap;
 mod evict;
+mod fault;
 mod frame;
 mod gate;
 mod key;
@@ -181,9 +222,10 @@ mod wb;
 
 pub use cmap::{LeafParent, MapShape};
 pub use evict::EvictOutcome;
+pub use fault::{Fault, FaultPoint};
 pub use frame::{
-    CreatedPage, ExclusiveGuard, FRAME_LATCH_BOUND, FrameId, FrameReservation, FrameState, Pin,
-    Removal, SharedGuard, VictimGuard,
+    CreatedPage, ExclusiveGuard, FRAME_LATCH_BOUND, FrameId, FrameReservation, FrameState,
+    HeldPage, Pin, Removal, SharedGuard, VictimGuard,
 };
 pub use gate::{FlipGuard, GateHold, ImageRoot};
 pub use key::PageKey;

@@ -11,8 +11,10 @@
 //!   `max(1 MiB, file_len / 16)`, rounded down to a whole number of slots
 //!   ... The new slots are free"): one `set_len` under the allocator's own
 //!   mutex, so two allocators never grow twice. "A failed extension ... is
-//!   fail-stop" (§4.5) is A-3c-B's; here its error is returned and the
-//!   allocator's state is unchanged.
+//!   fail-stop" (§4.5): card A-3c-B raises the error under that mutex, with
+//!   the allocator's context (an allocation is made inside a dirty eviction
+//!   or a checkpoint step), so it marks, and the allocator's state is
+//!   unchanged (test `evict_error_poisons`; mutant GROWTH-ERR-UNMARKED).
 //! - **S3, reserved slots are never free** (§2.4: "reserved: never a page
 //!   home ..., and referenced by every image, so never free in a slot
 //!   bitmap"; §4.3): no path sets one's bit, and `supersede` and
@@ -35,6 +37,16 @@
 //! `row_i_free_safe`, `t_two_gen`, `t_replica_region`, `evict_steps`; mutants
 //! WB-SLOT-NOT-LOWEST, WB-GROW-ONE-SLOT, WB-SUPERSEDE-NEVER,
 //! WB-PENDING-NEVER-FREED, FREE-EARLY, FREE-ONE-GEN, REPLICA-SLOT-FREE.
+//!
+//! Card A-3c-B (fail-stop, S-STORE §9.2): the allocator shares the pool's
+//! poison mark. Every call that takes a slot or changes a set checks the
+//! mark before it and again once it holds its mutex (§9.2 item 2; Work 5);
+//! a growth checks it again immediately before `set_len` (§9.2 item 5); every
+//! error is raised with the allocator's context, an operation's (§9.2 lists a
+//! dirty eviction and a checkpoint step), before the mutex is released
+//! (Work 4). A constructor marks nothing (Work 3.7). Tests `slot_table`,
+//! `refusals_poison`, `poison_checks_every_acquisition`; mutants
+//! SLOT-ALLOC-NO-CHECK, REFUSAL-ACCEPTED.
 
 use core::ops::Range;
 
@@ -43,6 +55,7 @@ use nucleus_env::File;
 use super::bitmap::Bitmap;
 use super::sync::{Arc, Mutex, MutexGuard, Primitives, StdPrimitives};
 use crate::meta::Ref;
+use crate::poison::{Context, Poison};
 use crate::store::StoreError;
 
 /// The lowest slot that can be a page's home: slots 0–2 are page 0 and the
@@ -122,6 +135,9 @@ pub struct SlotAlloc<P: Primitives = StdPrimitives> {
     /// The reserved slots of the replica region (§2.4), never free.
     reserved: Range<u64>,
     state: Mutex<P, SlotState>,
+    /// The pool's poison mark (card A-3c-B, Work 3.1): the pool's own, or
+    /// one a test hands a standalone allocator.
+    poison: Arc<Poison<P>>,
     /// The slot hook (card A-3c, `test-hooks`).
     #[cfg(feature = "test-hooks")]
     hook: Mutex<P, Option<SlotHook>>,
@@ -148,12 +164,15 @@ impl<P: Primitives> SlotAlloc<P> {
     /// range is empty or lies past `slot_count` (§2.4: "the reserved slots
     /// always lie in `[3, slot_count)`"), or `init` names a slot outside
     /// `[3, slot_count)`, a reserved one, one in both lists or one twice;
-    /// [`StoreError::OutOfMemory`] if a bitmap cannot be allocated.
+    /// [`StoreError::OutOfMemory`] if a bitmap cannot be allocated. Card
+    /// A-3c-B, Work 3.7: each is returned unraised; a failed construction
+    /// marks nothing, and `poison` is left as it was.
     pub fn new(
         page_size: u32,
         slot_count: u64,
         reserved: Range<u64>,
         init: SlotInit,
+        poison: Arc<Poison<P>>,
     ) -> Result<SlotAlloc<P>, StoreError> {
         let bad = |what: &str| StoreError::Invalid(format!("slot allocator: {what}"));
         if !crate::meta::is_page_size(page_size) {
@@ -213,6 +232,7 @@ impl<P: Primitives> SlotAlloc<P> {
                 pending,
                 growths: 0,
             }),
+            poison,
             #[cfg(feature = "test-hooks")]
             hook: Mutex::new(None),
         })
@@ -221,6 +241,22 @@ impl<P: Primitives> SlotAlloc<P> {
     /// The state, under its mutex.
     fn lock(&self) -> Result<MutexGuard<'_, P, SlotState>, StoreError> {
         self.state.lock().map_err(|_| poisoned())
+    }
+
+    /// Raise `e` with the allocator's context (card A-3c-B, Work 2.4 and 4).
+    /// A slot is allocated and a set is changed inside a dirty eviction
+    /// (§5.6 lists "every dirty eviction" as a gated operation) or a
+    /// checkpoint step, both contexts S-STORE §9.2 lists for its physical
+    /// failures, so the allocator's errors poison as an operation's: a
+    /// failed `set_len` (58030 or 53100) and a bitmap that cannot grow
+    /// (53200) mark, and every refusal, XX000, marks wherever it is raised.
+    fn raise(&self, e: StoreError) -> StoreError {
+        self.poison.raise(e, Context::Operation)
+    }
+
+    /// [`SlotAlloc::raise`] over a result.
+    fn own<T>(&self, out: Result<T, StoreError>) -> Result<T, StoreError> {
+        out.map_err(|e| self.raise(e))
     }
 
     /// The lowest free slot, cleared (S1), or `None` when none is free.
@@ -269,23 +305,45 @@ impl<P: Primitives> SlotAlloc<P> {
     /// the file first if none is free (S2). The slot hook fires with the
     /// slot after the mutex is released and before the slot is returned.
     ///
+    /// Card A-3c-B: the mark is checked before the call, again immediately
+    /// before the growth's `set_len` (§9.2 item 5) and again once the slot
+    /// is taken (the call's one after-check), when it is given back on a
+    /// mark.
+    ///
     /// # Errors
     /// [`StoreError::Env`] (58030, 53100) if `set_len` fails;
     /// [`StoreError::OutOfMemory`] if the bitmap cannot grow: the
     /// allocator's state is then unchanged;
-    /// [`StoreError::Poisoned`] if the mutex was poisoned.
+    /// [`StoreError::Poisoned`] if the mutex was poisoned; each raised under
+    /// the allocator's mutex (fail-stop, §4.5);
+    /// [`StoreError::Stopped`] once a failure was marked.
     pub fn alloc<H: File>(&self, file: &H) -> Result<u64, StoreError> {
+        // Work 5: before.
+        self.poison.check()?;
         let slot = {
-            let mut s = self.lock()?;
-            match Self::take_lowest(&mut s)? {
+            let mut s = self.own(self.lock())?;
+            let taken = match Self::take_lowest(&mut s).map_err(|e| self.raise(e))? {
                 Some(slot) => slot,
                 None => {
-                    self.grow(&mut s, file)?;
-                    Self::take_lowest(&mut s)?.ok_or_else(|| {
-                        StoreError::Invalid("a grown slot allocator has no free slot".into())
-                    })?
+                    // Work 5: the growth is a write, so the mark is checked
+                    // immediately before it, under the allocator's mutex.
+                    self.poison.check()?;
+                    self.grow(&mut s, file).map_err(|e| self.raise(e))?;
+                    Self::take_lowest(&mut s)
+                        .map_err(|e| self.raise(e))?
+                        .ok_or_else(|| {
+                            StoreError::Invalid("a grown slot allocator has no free slot".into())
+                        })
+                        .map_err(|e| self.raise(e))?
                 }
+            };
+            // Work 5: after the slot is taken. On a mark made meanwhile the
+            // slot is free again under the same hold, and nothing was had.
+            if let Err(stopped) = self.poison.check() {
+                s.free.set(taken, true).map_err(|e| self.raise(e))?;
+                return Err(stopped);
             }
+            taken
         };
         self.fire(slot);
         Ok(slot)
@@ -308,20 +366,28 @@ impl<P: Primitives> SlotAlloc<P> {
     /// # Errors
     /// [`StoreError::Invalid`] if `old.slot` is fixed, reserved, past
     /// `slot_count` or already free, or if `old.epoch > e`; nothing changes.
+    /// Card A-3c-B: each refusal is an engine invariant violation (XX000),
+    /// raised under the mutex before it is released, so it poisons (test
+    /// `refusals_poison`); [`StoreError::Stopped`] once a failure was
+    /// marked, before anything is read or after the mutex is held.
     pub fn supersede(&self, old: Ref, e: u32) -> Result<(), StoreError> {
+        // Work 5: before.
+        self.poison.check()?;
         if old.slot == 0 {
             return Ok(());
         }
         let bad = |what: &str| StoreError::Invalid(format!("superseded home {old:?}: {what}"));
-        let mut s = self.lock()?;
+        let mut s = self.own(self.lock())?;
+        // Work 5: after the mutex is held.
+        self.poison.check()?;
         if !is_page_slot(old.slot, &self.reserved) {
-            return Err(bad("its slot is fixed or reserved (S-STORE §4.4)"));
+            return Err(self.raise(bad("its slot is fixed or reserved (S-STORE §4.4)")));
         }
         if old.slot >= s.slot_count {
-            return Err(bad("its slot is past slot_count"));
+            return Err(self.raise(bad("its slot is past slot_count")));
         }
         if s.free.get(old.slot) {
-            return Err(bad("its slot is already free"));
+            return Err(self.raise(bad("its slot is already free")));
         }
         match old.epoch.cmp(&e) {
             core::cmp::Ordering::Equal => {
@@ -329,11 +395,15 @@ impl<P: Primitives> SlotAlloc<P> {
                 // most one of the two sets.
                 s.pending
                     .set(old.slot, false)
-                    .map_err(|_| bad("not a slot"))?;
-                s.free.set(old.slot, true).map_err(|_| bad("not a slot"))
+                    .map_err(|_| self.raise(bad("not a slot")))?;
+                s.free
+                    .set(old.slot, true)
+                    .map_err(|_| self.raise(bad("not a slot")))
             }
             core::cmp::Ordering::Less => Ok(()),
-            core::cmp::Ordering::Greater => Err(bad("its epoch is above the current one")),
+            core::cmp::Ordering::Greater => {
+                Err(self.raise(bad("its epoch is above the current one")))
+            }
         }
     }
 
@@ -349,26 +419,33 @@ impl<P: Primitives> SlotAlloc<P> {
     /// is one image `k−2` referenced and image `k−1` does not, so it is
     /// never among those image `k−1` references; taking it would leave it
     /// both free (the old generation's move) and pending, and `alloc` could
-    /// hand it out while an image may still read it.
+    /// hand it out while an image may still read it. Card A-3c-B: each
+    /// refusal is an engine invariant violation (XX000), raised under the
+    /// mutex before it is released, so it poisons (test `refusals_poison`);
+    /// the mark is checked before the call and after the mutex is held.
     pub fn release_step6(&self, newly_pending: &[u64]) -> Result<(), StoreError> {
+        // Work 5: before.
+        self.poison.check()?;
         let bad = |what: String| StoreError::Invalid(format!("step 6's release: {what}"));
-        let mut s = self.lock()?;
+        let mut s = self.own(self.lock())?;
+        // Work 5: after the mutex is held.
+        self.poison.check()?;
         for &slot in newly_pending {
             if !is_page_slot(slot, &self.reserved) {
-                return Err(bad(format!(
+                return Err(self.raise(bad(format!(
                     "slot {slot} is fixed or reserved, and a reserved slot is never free (S-STORE §2.4)"
-                )));
+                ))));
             }
             if slot >= s.slot_count {
-                return Err(bad(format!("slot {slot} is past slot_count")));
+                return Err(self.raise(bad(format!("slot {slot} is past slot_count"))));
             }
             if s.free.get(slot) {
-                return Err(bad(format!("slot {slot} is free")));
+                return Err(self.raise(bad(format!("slot {slot} is free"))));
             }
             if s.pending.get(slot) {
-                return Err(bad(format!(
+                return Err(self.raise(bad(format!(
                     "slot {slot} is already pending, and this release frees it"
-                )));
+                ))));
             }
         }
         // A duplicate is told with the free bitmap as a scratch set, which
@@ -383,26 +460,26 @@ impl<P: Primitives> SlotAlloc<P> {
             }
             s.free
                 .set(slot, true)
-                .map_err(|_| bad("a slot past the bitmap".into()))?;
+                .map_err(|_| self.raise(bad("a slot past the bitmap".into())))?;
         }
         for &slot in newly_pending {
             s.free
                 .set(slot, false)
-                .map_err(|_| bad("a slot past the bitmap".into()))?;
+                .map_err(|_| self.raise(bad("a slot past the bitmap".into())))?;
         }
         if twice {
-            return Err(bad("a slot is listed twice".into()));
+            return Err(self.raise(bad("a slot is listed twice".into())));
         }
         // Move the old generation to free, then make `newly_pending` the
         // pending generation: one bit per slot (R-1-memory §5.2).
         let mut at = s.pending.first_set_in(0, s.slot_count);
         while let Some(slot) = at {
-            s.pending.set(slot, false)?;
-            s.free.set(slot, true)?;
+            s.pending.set(slot, false).map_err(|e| self.raise(e))?;
+            s.free.set(slot, true).map_err(|e| self.raise(e))?;
             at = s.pending.first_set_in(slot.saturating_add(1), s.slot_count);
         }
         for &slot in newly_pending {
-            s.pending.set(slot, true)?;
+            s.pending.set(slot, true).map_err(|e| self.raise(e))?;
         }
         Ok(())
     }
@@ -410,9 +487,9 @@ impl<P: Primitives> SlotAlloc<P> {
     /// What slot `s` is (the diagnostics of Work 4).
     ///
     /// # Errors
-    /// [`StoreError::Poisoned`] if the mutex was poisoned.
+    /// [`StoreError::Poisoned`] if the mutex was poisoned (raised: XX000).
     pub fn state(&self, s: u64) -> Result<SlotUse, StoreError> {
-        let held = self.lock()?;
+        let held = self.own(self.lock())?;
         Ok(if s < FIRST_PAGE_SLOT {
             SlotUse::Fixed
         } else if self.reserved.contains(&s) {
@@ -431,9 +508,9 @@ impl<P: Primitives> SlotAlloc<P> {
     /// The counters (the diagnostics of Work 4).
     ///
     /// # Errors
-    /// [`StoreError::Poisoned`] if the mutex was poisoned.
+    /// [`StoreError::Poisoned`] if the mutex was poisoned (raised: XX000).
     pub fn stats(&self) -> Result<SlotStats, StoreError> {
-        let held = self.lock()?;
+        let held = self.own(self.lock())?;
         Ok(SlotStats {
             slot_count: held.slot_count,
             free: held.free.count_ones(),
@@ -454,6 +531,11 @@ impl<P: Primitives> SlotAlloc<P> {
     fn fire(&self, slot: u64) {
         #[cfg(feature = "test-hooks")]
         {
+            // Card A-3c-B, Work 7: no hook fires while its thread is
+            // panicking.
+            if crate::poison::thread_panicking() {
+                return;
+            }
             let hook = self.hook.lock().ok().and_then(|s| s.clone());
             if let Some(hook) = hook {
                 hook(slot);

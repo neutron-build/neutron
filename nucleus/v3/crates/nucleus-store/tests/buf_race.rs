@@ -1192,54 +1192,76 @@ fn create_vs_freed() {
 }
 
 /// The freed branch's error path gives the claim back (verdict A-3a, finding
-/// 2; card A-3a-F2): with `g`'s latch poisoned, a creation of `K` returns
-/// `Poisoned` and the table's mirror says the frame is freed again, as its
-/// content still is (the latch's failing path writes nothing; the content
-/// cannot be read through the poisoned latch, so the test judges the mirror).
-/// The give-back comes before the claim's pin is dropped, and `Unpinned`
-/// fires after that pin's count is lowered: a hook installed for the call
-/// records the mirror at `Unpinned`, and its one record must be the whole
-/// `FrameInfo`: `Resident` under `K`, freed, with the stale name's one pin
-/// and the clock's bit set (card A-3a-F2-F1-F1). A hook fires holding no
-/// mutex; a firing under the table mutex would hang the test on `frame_info`,
-/// so the hook asks `table_free()` first and records an error instead of
-/// calling it. The frame keeps its key and its one pin, and the creation's
-/// reservation is back on the free list. FREED-STAYS-CLAIMED,
-/// GIVEBACK-AFTER-PIN-DROP, UNPINNED-BEFORE-LOWER and UNPINNED-UNDER-MUTEX
-/// fail it.
+/// 2; card A-3a-F2): a creation of `K` that has claimed the freed frame `g`
+/// and then fails on `g`'s latch gives the claim back, so the table's mirror
+/// says the frame is freed again, as its content still is (the failing path
+/// writes nothing; the test judges the mirror). The give-back comes before
+/// the claim's pin is dropped, and `Unpinned` fires after that pin's count is
+/// lowered: a hook installed for the call records the mirror at `Unpinned`,
+/// and its one record must be the whole `FrameInfo`: `Resident` under `K`,
+/// freed, with the stale name's one pin and the clock's bit set (card
+/// A-3a-F2-F1-F1). A hook fires holding no mutex; a firing under the table
+/// mutex would hang the test on `frame_info`, so the hook asks `table_free()`
+/// first and records an error instead of calling it. The frame keeps its key
+/// and its one pin, and the creation's reservation is back on the free list.
+/// FREED-STAYS-CLAIMED, GIVEBACK-AFTER-PIN-DROP, UNPINNED-BEFORE-LOWER and
+/// UNPINNED-UNDER-MUTEX fail it.
+///
+/// Card A-3c-B (S-STORE §9.2: "the panicking thread makes the mark before it
+/// releases any latch, pin or the gate it holds", and every later call
+/// returns the error): a panic under `g`'s latch now poisons the store, so a
+/// creation started after it is refused at its entry and never reaches the
+/// freed branch. The panic is therefore placed where the creation has
+/// claimed `g` and not yet latched it, at its `FreedClaimed` hook (which
+/// holds only the claim's pin): another thread pins `g`, latches it
+/// exclusively and panics. The creation's latch is then granted on a marked
+/// store, and the latch's after-check (card A-3c-B, Work 5) fails it before
+/// it touches the poisoned cell: the error is `Stopped(InternalError)`, and
+/// the give-back runs as it did for the cell's `Poisoned`.
 #[test]
 fn create_freed_poison() {
     use std::sync::{Arc, Mutex};
 
     use nucleus_store::buf::Hook;
+    use nucleus_store::poison::Sqlstate;
 
     use HookPoint::Unpinned;
 
     const K: PageKey = PageKey::Lpid(8);
     let (_file, map, pool) = fixture(3).unwrap();
     let pool = Arc::new(pool);
-    let (stale, g) = freed_frame(&pool, &map, K).unwrap();
-    // Poison g's latch with a panic under it, inside `catch_unwind`. The
-    // panic hook is not replaced (it is process-wide), and the table mutex
-    // is not held here: only the latch is poisoned.
-    let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let _held = stale.latch_exclusive().unwrap();
-        panic!("poison the freed frame's latch for create_freed_poison");
-    }));
-    assert!(
-        poisoned.is_err(),
-        "the panic under the latch was not caught"
-    );
+    // The stale name's pin is held to the end, as the mirror's one pin.
+    let (_stale, g) = freed_frame(&pool, &map, K).unwrap();
     let before = pool.stats().unwrap();
     // A hook for the one call (card A-3a-F2-F1): at `Unpinned` for `(K, g)`,
     // the creator's pin dropping, it records the table's mirror. `Unpinned`
     // fires holding no mutex, so `frame_info` can take the table mutex there.
-    // The pool is a strong clone inside the hook: the cycle it makes with
-    // the pool's hook slot ends at the `set_hook(None)` after the call.
+    // At `FreedClaimed` for `(K, g)` (card A-3c-B), once, another thread
+    // poisons `g`'s latch with a panic under it, and the hook records
+    // whether that thread panicked. The panic hook is not replaced (it is
+    // process-wide), and the creator holds only its claim's pin there. The
+    // pool is a strong clone inside the hook: the cycle it makes with the
+    // pool's hook slot ends at the `set_hook(None)` after the call.
     let seen: Arc<Mutex<Vec<Result<FrameInfo, String>>>> = Arc::default();
+    let panicked: Arc<Mutex<Vec<bool>>> = Arc::default();
     let sink = Arc::clone(&seen);
+    let panic_sink = Arc::clone(&panicked);
     let in_hook = Arc::clone(&pool);
     let hook: Hook = Arc::new(move |point, key, frame| {
+        if point == FreedClaimed && key == K && frame == g {
+            let mut done = panic_sink.lock().unwrap();
+            if done.is_empty() {
+                let pool = Arc::clone(&in_hook);
+                let joined = thread::spawn(move || {
+                    let p = pool.pin_frame(g).unwrap().unwrap();
+                    let _held = p.latch_exclusive().unwrap();
+                    panic!("poison the freed frame's latch for create_freed_poison");
+                })
+                .join();
+                done.push(joined.is_err());
+            }
+            return;
+        }
         if point == Unpinned && key == K && frame == g {
             // The table mutex first: a firing that holds it must fail the
             // test, not hang it on `frame_info`.
@@ -1255,7 +1277,16 @@ fn create_freed_poison() {
     pool.set_hook(Some(hook));
     let made = pool.create(pool.reserve().unwrap(), K, Kind::Leaf, 2);
     pool.set_hook(None);
-    assert!(matches!(made, Err(StoreError::Poisoned(_))), "{made:?}");
+    assert_eq!(
+        *panicked.lock().unwrap(),
+        vec![true],
+        "the panic under g's latch was not caught at FreedClaimed"
+    );
+    assert!(
+        matches!(made, Err(StoreError::Stopped(Sqlstate::InternalError))),
+        "{made:?}"
+    );
+    assert_eq!(pool.poison().class(), Some(Sqlstate::InternalError));
     let seen: Vec<Result<FrameInfo, String>> = seen.lock().unwrap().clone();
     assert_eq!(
         seen.len(),

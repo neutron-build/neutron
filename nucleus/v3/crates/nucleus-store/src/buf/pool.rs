@@ -36,6 +36,17 @@
 //! the waits' liveness mutants, which on OS threads only hang. No step moved.
 //! A table mutex a panic poisoned can no longer be taken "anyway": a `Drop`
 //! that meets one returns and leaves what it would have changed (§9.2).
+//!
+//! Card A-3c-B adds the fail-stop protocol around the steps, moving none:
+//! every error a function here returns is raised (`Pool::raise`) before the
+//! function releases anything it holds (§9.2 item 1); every acquisition
+//! checks the mark before and after (`Pool::poison`, §9.2 item 2); every
+//! wait has the mark in its predicate and reports its park under its own
+//! mutex (§9.2 item 3); `Pool::fail_stop` and `Pool::broadcast` are the
+//! poisoner's release and broadcast (§9.2 item 4); and a `Drop` of the pool's
+//! guards marks first when its thread is panicking. A `Drop` that meets a
+//! table mutex a panic poisoned raises that and broadcasts (follow-up
+//! A-3b-F5), where the paragraph above said it only returns.
 
 use core::fmt;
 use core::ops::{Deref, DerefMut, Range};
@@ -43,6 +54,7 @@ use std::collections::TryReserveError;
 
 use nucleus_env::File;
 
+use super::fault::FaultPoint;
 use super::frame::{
     CreatedPage, ExclusiveGuard, FrameContent, FrameId, FrameLatch, FrameReservation, FrameState,
     LatchExclusive, Pin, Removal, VictimGuard, set_dirty,
@@ -51,12 +63,13 @@ use super::gate::Gate;
 use super::key::PageKey;
 use super::lpids::LpidState;
 use super::slots::SlotAlloc;
-use super::sync::{Arc, Condvar, Mutex, MutexGuard, Primitives, StdPrimitives};
+use super::sync::{Arc, AtomicU64, Condvar, Mutex, MutexGuard, Primitives, StdPrimitives};
 use super::table::{FrameMeta, Table, bucket_index};
 use super::wb::{Hold, MAX_CALLERS, NO_FRAME, NO_KEY, WriteBack};
 use crate::latch::LatchInfo;
 use crate::meta::{self, Ref};
 use crate::page::{self, Kind};
+use crate::poison::{self, Context, ENGINE_INVARIANT, Poison};
 use crate::store::StoreError;
 
 use super::sizing::{H_MIN, OWN_PINNING_THREADS, PoolSizing, STEP2_RESERVE_FRAMES};
@@ -232,7 +245,11 @@ pub struct PoolFootprint {
 /// without it firing compiles to nothing. A hook fires holding no pool mutex;
 /// the latches each point holds are in card A-3a's hook table, in card
 /// A-3b-0's (Work 6) for `Evicted`, `SweepEnded`, `UnpinWait`, `SweepStep`
-/// and `PassEnded`, and in card A-3a-F2's for `FreedClaimed`. S-STORE §15's
+/// and `PassEnded`, and in card A-3a-F2's for `FreedClaimed`. Card A-3c-B
+/// (Work 11) names two exceptions, each one S-STORE §15 asks for: its
+/// [`HookPoint::TableLocked`] and its park reports fire under the mutex they
+/// name, report-only but for `TableLocked`'s one pause, and in a write-back
+/// pool only. No hook fires while its thread is panicking. S-STORE §15's
 /// `t_pin_load_race` names four of them: *missed* is
 /// [`HookPoint::MissReserved`], *published*
 /// [`HookPoint::LoadPublished`], *resolved* [`HookPoint::LoadResolved`] and
@@ -353,6 +370,43 @@ pub enum HookPoint {
     /// and the firing thread holds no map latch and no mutex. The seam that
     /// places a race on the map latch's wait (test `map_latch_wait`).
     MapLatchWaiting,
+    /// Card A-3c-B, Work 11: a blocking frame-latch request was queued,
+    /// before its first wait. The key and frame are the page's; the firing
+    /// thread holds that page's pin, no latch and no mutex.
+    LatchQueued,
+    /// Card A-3c-B, Work 11: E5's and E6's, after E4's `write_at` succeeded
+    /// and before the fault seam and E5's entry set or E6's `mark_written`.
+    /// The firing thread holds the victim's exclusive latch and the gate (the
+    /// caller's hold or E1's try); no map latch; no mutex.
+    EvictWritten,
+    /// Card A-3c-B, Work 11: at the start of `Pool::broadcast()`. Key
+    /// `PageKey::Lpid(0)`, frame `FrameId(u32::MAX)`; the firing thread
+    /// holds whatever the broadcasting thread holds, no mutex.
+    PoisonBroadcast,
+    /// Card A-3c-B, Work 11: `lock_table`, just after the page table's mutex
+    /// is taken (S-STORE §15's mutex variant: "a hook pauses A-3c's own code
+    /// inside the page table's lock"). No key, no frame; the firing thread
+    /// holds the table's mutex.
+    TableLocked,
+    /// Card A-3c-B, Work 11: the load wait's park report (P2 (b)), and
+    /// `wait_settled`'s, under the page table's mutex immediately before
+    /// each of its condition-variable waits (S-STORE §15: "the sync layer's
+    /// wait reports it"). The load wait's key and frame; `wait_settled`'s
+    /// key and no frame. Report only.
+    LoadParked,
+    /// Card A-3c-B, Work 11: A7's park report, under the page table's mutex
+    /// immediately before each of its condition-variable waits: the key the
+    /// acquisition is for or none, and no frame. Report only.
+    UnpinParked,
+    /// Card A-3c-B, Work 11: the gate's park report, under the gate's mutex
+    /// immediately before each of its condition-variable waits (both of G4's
+    /// waits, `wait_for_flip`'s included): no key, and frame 0 for a shared
+    /// wait or 1 for an exclusive one. Report only.
+    GateParked,
+    /// Card A-3c-B, Work 11: the map latch's park report, under its cell's
+    /// mutex immediately before each of its condition-variable waits: the
+    /// MapLeaf its caller acts for, and no frame. Report only.
+    MapLatchParked,
 }
 
 /// A test hook (card A-3a; S-STORE §15's hook-placed interleavings): called
@@ -402,6 +456,53 @@ pub struct Pool<H: File, P: Primitives = StdPrimitives> {
     /// The test hook (card A-3a, `test-hooks`).
     #[cfg(feature = "test-hooks")]
     hook: Mutex<P, Option<Hook>>,
+    /// The poison mark (card A-3c-B, Work 3.1): one per pool, shared with
+    /// the gate, the slot allocator, the LPID state and the current map.
+    pub(crate) poison: Arc<Poison<P>>,
+    /// How many broadcasts were made (`Pool::broadcast_count`, Work 3.6).
+    broadcasts: AtomicU64<P>,
+    /// The one-shot fault (card A-3c-B, Work 10, `test-hooks`).
+    #[cfg(feature = "test-hooks")]
+    pub(crate) fault: Mutex<P, Option<super::fault::Fault>>,
+}
+
+/// The first half of the panic protocol (card A-3c-B, Work 7; S-STORE §9.2:
+/// "the panicking thread makes the mark before it releases any latch, pin or
+/// the gate it holds"): a guard's first field, whose `Drop` makes the mark
+/// with [`ENGINE_INVARIANT`] when its thread is panicking, before the fields
+/// declared after it release what they hold. On a thread that is not
+/// panicking it does nothing.
+pub(crate) struct MarkOnDrop<'a, H: File, P: Primitives> {
+    /// The pool whose mark is made.
+    pub(crate) pool: &'a Pool<H, P>,
+}
+
+impl<H: File, P: Primitives> Drop for MarkOnDrop<'_, H, P> {
+    /// Mark first, if panicking.
+    fn drop(&mut self) {
+        if poison::thread_panicking() {
+            self.pool.poison.mark(ENGINE_INVARIANT);
+        }
+    }
+}
+
+/// The second half of the panic protocol (card A-3c-B, Work 7; S-STORE §9.2
+/// item 4: a panicking thread "broadcasts after each latch, pin or the gate
+/// it releases"): a guard's last field, whose `Drop` broadcasts once every
+/// field declared before it has released what it held. On a thread that is
+/// not panicking it does nothing.
+pub(crate) struct BroadcastOnDrop<'a, H: File, P: Primitives> {
+    /// The pool whose queues are woken.
+    pub(crate) pool: &'a Pool<H, P>,
+}
+
+impl<H: File, P: Primitives> Drop for BroadcastOnDrop<'_, H, P> {
+    /// Broadcast last, if panicking.
+    fn drop(&mut self) {
+        if poison::thread_panicking() {
+            self.pool.broadcast();
+        }
+    }
 }
 
 /// A hook a guard fires when it drops (card A-3c, Work 10): the half of a
@@ -430,17 +531,27 @@ impl<H: File, P: Primitives, const FREESET: bool> Drop for FireOnDrop<'_, H, P, 
 
 /// The page table's mutex, held (card A-3c, Work 10's table-lock seam): the
 /// one guard every acquisition of the table mutex in `buf` goes through.
-/// `TableLocking` fired just before the mutex was taken, and `TableUnlocked`
-/// fires just after it is released, holding no mutex; both in a write-back
-/// pool only (see [`Pool::fire_wb`]). A condition-variable wait on the
-/// table mutex fires nothing: [`TableGuard::into_parts`] takes the guard out
-/// without unlocking or firing, and the caller re-wraps what the wait
+/// `TableLocking` fired just before the mutex was taken, `TableLocked` fires
+/// just after it was taken, under it (card A-3c-B), and `TableUnlocked`
+/// fires just after it is released, holding no mutex; all three in a
+/// write-back pool only (see [`Pool::fire_wb`]). A condition-variable wait on
+/// the table mutex fires nothing: [`TableGuard::into_parts`] takes the guard
+/// out without unlocking or firing, and the caller re-wraps what the wait
 /// returns.
+///
+/// Card A-3c-B, Work 7: the guard is a `buf` guard whose release is the
+/// mutex, and it can have no `Drop` of its own, since `into_parts` takes it
+/// apart. So its fields drop in the panic protocol's order: [`MarkOnDrop`]
+/// first, the mutex, the unlock hook, and [`BroadcastOnDrop`] last.
 pub(crate) struct TableGuard<'a, H: File, P: Primitives> {
-    /// The mutex guard: declared first, so it is released before the hook.
+    /// Marks first when the thread is panicking.
+    mark: MarkOnDrop<'a, H, P>,
+    /// The mutex guard: declared before the hook, so it is released first.
     inner: MutexGuard<'a, P, Table>,
     /// The `TableUnlocked` half.
     fire: FireOnDrop<'a, H, P, false>,
+    /// Broadcasts last when the thread is panicking.
+    _bcast: BroadcastOnDrop<'a, H, P>,
 }
 
 impl<H: File, P: Primitives> Deref for TableGuard<'_, H, P> {
@@ -461,16 +572,35 @@ impl<'a, H: File, P: Primitives> TableGuard<'a, H, P> {
     /// Wrap a guard the caller holds.
     fn new(pool: &'a Pool<H, P>, inner: MutexGuard<'a, P, Table>) -> TableGuard<'a, H, P> {
         TableGuard {
+            mark: MarkOnDrop { pool },
             inner,
             fire: FireOnDrop { pool },
+            _bcast: BroadcastOnDrop { pool },
         }
     }
 
     /// The guard itself, for a condition-variable wait on the table mutex,
-    /// which neither unlocks nor fires on the way out.
+    /// which neither unlocks nor fires on the way out. The two halves of
+    /// the panic protocol go with it: a thread holds the mutex through the
+    /// wait with neither, and takes both back with the guard the wait
+    /// returns. Not panicking here, by construction, so they do nothing.
     fn into_parts(self) -> (MutexGuard<'a, P, Table>, FireOnDrop<'a, H, P, false>) {
-        let TableGuard { inner, fire } = self;
+        let TableGuard {
+            inner,
+            fire,
+            mark: _,
+            _bcast: _,
+        } = self;
         (inner, fire)
+    }
+
+    /// Fire a park report under the held mutex (card A-3c-B, Work 11): the
+    /// one place a wait's report is made, immediately before that wait, with
+    /// the mutex the wait releases. A pause here would hold the mutex, so a
+    /// test only reports these; and the guard is whole while the hook runs,
+    /// so a panic in it runs the protocol the type's doc states.
+    pub(crate) fn park(&self, point: HookPoint, key: PageKey, frame: FrameId) {
+        self.mark.pool.fire_wb(point, key, frame);
     }
 }
 
@@ -630,7 +760,7 @@ impl<H: File, P: Primitives> Pool<H, P> {
             STEP2_RESERVE_FRAMES,
             H_MIN,
         )?;
-        Self::build(file, s, reserved, sizing, 1, None)
+        Self::build(file, s, reserved, sizing, 1, None, Arc::new(Poison::new()))
     }
 
     /// [`Pool::new_below_minimum_for_tests`] on the backend `P` (card A-3b,
@@ -657,14 +787,20 @@ impl<H: File, P: Primitives> Pool<H, P> {
             STEP2_RESERVE_FRAMES,
             H_MIN,
         )?;
-        Self::build(file, s, reserved, sizing, 1, None)
+        Self::build(file, s, reserved, sizing, 1, None, Arc::new(Poison::new()))
     }
 
     /// Card A-3a's allocations (BUF-FIXED), for a validated configuration,
-    /// its sizing, the epoch its gate starts at and its write-back state
-    /// (card A-3c: `None`, or what [`Pool::with_writeback`] built). Neither
+    /// its sizing, the epoch its gate starts at, its write-back state
+    /// (card A-3c: `None`, or what [`Pool::with_writeback`] built) and its
+    /// poison mark (card A-3c-B, Work 3.1: made by the caller, which hands
+    /// the same one to the write-back state it built). Neither
     /// `Pool::new` nor [`Pool::new_below_minimum_for_tests`] allocates
     /// before it is called.
+    ///
+    /// Work 3.7: a constructor marks nothing. Every refusal here is returned
+    /// unraised, since a failed construction leaves no store to poison
+    /// (§5.4: refused "and writes nothing").
     pub(crate) fn build(
         file: Arc<H>,
         s: Sizes,
@@ -672,6 +808,7 @@ impl<H: File, P: Primitives> Pool<H, P> {
         sizing: PoolSizing,
         epoch: u32,
         wb: Option<WriteBack<P>>,
+        poison: Arc<Poison<P>>,
     ) -> Result<Pool<H, P>, StoreError> {
         // Every frame latch's waiter queue has `threads` entries, and
         // `LatchCore::new_at` takes a capacity of at most 65,535 (card A-3c,
@@ -748,10 +885,14 @@ impl<H: File, P: Primitives> Pool<H, P> {
             settled: Condvar::new(),
             unheld: Condvar::new(),
             sizing,
-            gate: Gate::new(epoch),
+            gate: Gate::new(epoch, Arc::clone(&poison)),
             wb,
             #[cfg(feature = "test-hooks")]
             hook: Mutex::new(None),
+            poison,
+            broadcasts: AtomicU64::new(0),
+            #[cfg(feature = "test-hooks")]
+            fault: Mutex::new(None),
         })
     }
 
@@ -781,15 +922,50 @@ impl<H: File, P: Primitives> Pool<H, P> {
     pub(crate) fn lock_table(&self) -> Result<TableGuard<'_, H, P>, StoreError> {
         self.fire_wb(HookPoint::TableLocking, NO_KEY, NO_FRAME);
         let inner = self.table.lock().map_err(|_| poisoned_table())?;
-        Ok(TableGuard::new(self, inner))
+        // Card A-3c-B: the guard exists before the point fires, so a panic
+        // in the hook unwinds through it (mark, release, broadcast).
+        let guard = TableGuard::new(self, inner);
+        self.fire_wb(HookPoint::TableLocked, NO_KEY, NO_FRAME);
+        Ok(guard)
+    }
+
+    /// [`Pool::lock_table`] for a `Drop` (card A-3c-B, Work 3.8; follow-up
+    /// A-3b-F5): on a table mutex a panic poisoned, the error is raised
+    /// (XX000, the mark made if none was: §9.2's mutex clause) and the
+    /// broadcast is made here, before the error goes back for the `Drop` to
+    /// leave what it would have changed. A waiter parked on `settled` or
+    /// `unheld` is woken by that broadcast, since it reaches a poisoned
+    /// mutex (Work 9.2), and ends at its re-take with the error.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Poisoned`], raised, if the table mutex was poisoned.
+    pub(crate) fn lock_table_or_stop(&self) -> Result<TableGuard<'_, H, P>, StoreError> {
+        match self.lock_table() {
+            Ok(t) => Ok(t),
+            Err(e) => {
+                let e = self.raise_own(e);
+                self.broadcast();
+                Err(e)
+            }
+        }
     }
 
     /// Wait for a load to end: release the table mutex, sleep on the
-    /// condition variable, and lock it again. The wait itself fires nothing.
+    /// condition variable, and lock it again. The wait itself fires nothing;
+    /// the caller fires its park report through [`TableGuard::park`] before
+    /// it calls this, under the mutex (card A-3c-B, Work 11).
+    ///
+    /// Card A-3c-B, Work 6: a re-take that meets a mutex a panic poisoned is
+    /// raised (XX000) and returned; the caller's registration is left in a
+    /// store whose every later call is refused.
     fn wait<'t>(&'t self, t: TableGuard<'t, H, P>) -> Result<TableGuard<'t, H, P>, StoreError> {
         let (inner, fire) = t.into_parts();
         core::mem::forget(fire);
-        let inner = self.settled.wait(inner).map_err(|_| poisoned_table())?;
+        let inner = self
+            .settled
+            .wait(inner)
+            .map_err(|_| self.raise_own(poisoned_table()))?;
         Ok(TableGuard::new(self, inner))
     }
 
@@ -798,16 +974,19 @@ impl<H: File, P: Primitives> Pool<H, P> {
     ///
     /// Card A-3b, Work 5: the sync layer hands back no guard from a mutex a
     /// panic poisoned while the caller waited (its F5), so the caller, a
-    /// registered waiter, returns the error with its count still raised.
-    /// That count is stale in a pool nobody can use: the panic poisoned the
-    /// store (S-STORE §9.2), and A-3c's mark fails every later call.
+    /// registered waiter, returns the error. Card A-3c-B: that error is
+    /// raised (XX000); the panic poisoned the store (S-STORE §9.2), and the
+    /// mark fails every later call.
     pub(crate) fn wait_for_unheld<'t>(
         &'t self,
         t: TableGuard<'t, H, P>,
     ) -> Result<TableGuard<'t, H, P>, StoreError> {
         let (inner, fire) = t.into_parts();
         core::mem::forget(fire);
-        let inner = self.unheld.wait(inner).map_err(|_| poisoned_table())?;
+        let inner = self
+            .unheld
+            .wait(inner)
+            .map_err(|_| self.raise_own(poisoned_table()))?;
         Ok(TableGuard::new(self, inner))
     }
 
@@ -825,11 +1004,166 @@ impl<H: File, P: Primitives> Pool<H, P> {
     ///
     /// # Errors
     /// [`StoreError::Invalid`] on a pool built with [`Pool::new`] (Notes
-    /// OP-8): every write-back call answers so.
+    /// OP-8): every write-back call answers so, and card A-3c-B raises it
+    /// (XX000 marks in every context).
     pub(crate) fn writeback(&self) -> Result<&WriteBack<P>, StoreError> {
         self.wb.as_ref().ok_or_else(|| {
-            StoreError::Invalid("the pool was not built with write-back (card A-3c)".into())
+            self.raise_own(StoreError::Invalid(
+                "the pool was not built with write-back (card A-3c)".into(),
+            ))
         })
+    }
+
+    /// The pool's poison mark (card A-3c-B, Work 3.1; S-STORE §9.2 item 1):
+    /// one per pool, the same one the gate, the slot allocator, the LPID
+    /// state and the current map hold. A test reads its class through
+    /// [`Poison::class`]; no caller marks through it, since every error is
+    /// raised through [`Pool::raise`].
+    pub fn poison(&self) -> &Arc<Poison<P>> {
+        &self.poison
+    }
+
+    /// Raise `err` for this pool (card A-3c-B, Work 3.2): classify it and
+    /// mark by S-STORE §9.2's context rule, [`Poison::raise`], which is the
+    /// one place that decides. The error comes back unchanged, so a caller
+    /// writes `.map_err(|e| self.raise(e, ctx))?` and returns what it would
+    /// have returned.
+    ///
+    /// The rule (§9.2): an engine invariant violation, XX000, marks wherever
+    /// it is raised; 58030, 53100, 53200 and XX001 mark inside
+    /// [`Context::Operation`] only, since "Client reads never poison on
+    /// damage they meet in what the device returned".
+    pub fn raise(&self, err: StoreError, ctx: Context) -> StoreError {
+        self.poison.raise(err, ctx)
+    }
+
+    /// Raise an error of the engine's own: one whose class is XX000
+    /// ([`StoreError::Invalid`], [`StoreError::Poisoned`],
+    /// [`StoreError::Internal`]), at a site that knows no [`Hold`] (card
+    /// A-3c-B, Work 4). XX000 marks in every context, so the context named
+    /// here changes nothing; a site whose error can be of another class
+    /// passes its own context through [`Pool::raise`].
+    pub(crate) fn raise_own(&self, err: StoreError) -> StoreError {
+        self.poison.raise(err, Context::ClientRead)
+    }
+
+    /// [`Pool::raise_own`] over a result (card A-3c-B, Work 4): the idiom of
+    /// a site that holds a table guard, a latch or nothing, for a result
+    /// whose error is XX000 (`Invalid`, `Poisoned`, or a `Stopped` that was
+    /// already marked and comes back unchanged).
+    pub(crate) fn own<T>(&self, out: Result<T, StoreError>) -> Result<T, StoreError> {
+        out.map_err(|e| self.raise_own(e))
+    }
+
+    /// Work 5's after-check (card A-3c-B): `held` is something the caller
+    /// has just acquired. Once the mark was made meanwhile, it is released
+    /// by dropping it here, before the error returns, and the answer is
+    /// [`StoreError::Stopped`]; a mark made after a grant that waited comes
+    /// after the poisoner's release (§9.2 item 1), and this check stops the
+    /// caller before it acts on what it was given.
+    pub(crate) fn stop_if_marked<T>(&self, held: T) -> Result<T, StoreError> {
+        match self.poison.check() {
+            Ok(()) => Ok(held),
+            Err(stopped) => {
+                drop(held);
+                Err(stopped)
+            }
+        }
+    }
+
+    /// Raise frame `f`'s pin count by one under the table mutex, with Work
+    /// 5's after-check (card A-3c-B): a count is an acquisition, so once the
+    /// mark was made after the entry's check the count is given back under
+    /// the same hold, the frame being then exactly as it was, and the answer
+    /// is [`StoreError::Stopped`].
+    pub(crate) fn raise_count(&self, t: &mut Table, f: FrameId) -> Result<(), StoreError> {
+        t.raise(f).map_err(|e| self.raise_own(e))?;
+        match self.poison.check() {
+            Ok(()) => Ok(()),
+            Err(stopped) => match t.lower(f) {
+                Ok(_) => Err(stopped),
+                // Not reachable: the count was raised under this same hold.
+                Err(e) => Err(self.raise_own(e)),
+            },
+        }
+    }
+
+    /// End a failing operation that holds `held`: its latches, pins and
+    /// gate, everything it has not released (card A-3c-B, Work 3.3; S-STORE
+    /// §9.2 items 1 and 4). The caller passes a tuple or struct whose fields
+    /// are in release order, each latch before the pin it borrows from,
+    /// since struct fields and tuple elements drop in order;
+    /// [`Pin::into_exclusive`] makes a page's latch and its pin one value.
+    ///
+    /// In this order:
+    /// - **F1.** An error of a class outside §9.2's five (54000, 55000,
+    ///   22023) is replaced: "an error of another class raised inside one of
+    ///   the contexts below ... is an engine invariant violation (XX000)".
+    ///   Then the error is raised with [`Context::Operation`]: the mark is
+    ///   made here, before anything is released, and the first class wins.
+    /// - **F2.** `held` is dropped: every latch, pin and the gate.
+    /// - **F3.** [`Pool::broadcast`]: "the poisoner releases every latch,
+    ///   pin, the gate ... and **then** broadcasts to every wait queue".
+    /// - **F4.** The error is returned.
+    ///
+    /// A caller whose error came from a pool call made with
+    /// [`Hold::nothing`] holds nothing and need not call it: that call
+    /// broadcast before it returned (Work 3.5).
+    pub fn fail_stop<T>(&self, err: StoreError, held: T) -> StoreError {
+        // F1.
+        let class = err.sqlstate();
+        let err = if class.poisons_in_operation() {
+            err
+        } else {
+            StoreError::Internal(format!("{} inside a gated operation: {err}", class.code()))
+        };
+        let err = self.raise(err, Context::Operation);
+        // F2: everything the operation holds, in the caller's order.
+        drop(held);
+        // F3.
+        self.broadcast();
+        // F4.
+        err
+    }
+
+    /// Wake every wait queue of the pool (card A-3c-B, Work 3.6; S-STORE §9.2
+    /// item 4: "broadcasts to every wait queue, taking each queue's mutex in
+    /// turn"), one queue at a time and one mutex at a time:
+    /// - `settled`, then `unheld`, each under the page table's mutex;
+    /// - the gate's `changed`, under the gate's mutex;
+    /// - in a write-back pool, every MapInner's map-latch condition variable,
+    ///   under its cell's mutex, by index over the node list.
+    ///
+    /// Each notify goes through the sync layer's
+    /// [`Condvar::notify_all_under`](crate::sync::Condvar::notify_all_under),
+    /// so a queue whose mutex a panic poisoned is reached all the same: that
+    /// is the primitive's point (follow-up A-3b-F5). The walk of the node
+    /// list ends at the first index the list does not hold, or at a node
+    /// list a panic poisoned (no `buf` code can panic under it, and a map
+    /// latch's holder never waits while it holds it, §5.3, so its give-back
+    /// wakes that cell's waiters).
+    ///
+    /// It takes no latch, fires no hook under a mutex, holds no two of these
+    /// mutexes at once, and returns nothing. Every waiter it wakes re-tests
+    /// the mark (Work 6), so a broadcast made after the mark wakes nobody
+    /// wrongly.
+    pub fn broadcast(&self) {
+        self.fire_wb(HookPoint::PoisonBroadcast, NO_KEY, NO_FRAME);
+        self.broadcasts.fetch_add(1);
+        self.settled.notify_all_under(&self.table);
+        self.unheld.notify_all_under(&self.table);
+        self.gate.changed.notify_all_under(&self.gate.state);
+        if let Some(wb) = self.wb.as_ref() {
+            wb.cmap.broadcast_cells();
+        }
+    }
+
+    /// How many broadcasts the pool made (card A-3c-B, Work 3.6): a
+    /// diagnostic for the panic variant, which cannot see the panicking
+    /// thread's guards drop. Not checked against the mark (Work 5): it
+    /// serves no page content and changes nothing.
+    pub fn broadcast_count(&self) -> u64 {
+        self.broadcasts.load()
     }
 
     /// The current page map (Work 3).
@@ -844,7 +1178,7 @@ impl<H: File, P: Primitives> Pool<H, P> {
 
     /// The LPID state under the free-set lock (Work 5); the caller holds the
     /// lock.
-    pub(crate) fn lpid_state(&self) -> Result<&Mutex<P, LpidState>, StoreError> {
+    pub(crate) fn lpid_state(&self) -> Result<&Mutex<P, LpidState<P>>, StoreError> {
         Ok(&self.writeback()?.lpids)
     }
 
@@ -908,8 +1242,11 @@ impl<H: File, P: Primitives> Pool<H, P> {
     ///
     /// [`StoreError::Invalid`] if `f` is out of range;
     /// [`StoreError::Poisoned`] if the latch's internal mutex is poisoned.
+    /// Both are raised (card A-3c-B, Work 4): each is XX000 and marks.
     pub fn latch_info(&self, f: FrameId) -> Result<LatchInfo, StoreError> {
-        self.latch(f)?.info()
+        self.latch(f)
+            .and_then(FrameLatch::info)
+            .map_err(|e| self.raise_own(e))
     }
 
     /// The byte offset of `slot` if it can be a page's home (S-STORE §4.4:
@@ -933,9 +1270,17 @@ impl<H: File, P: Primitives> Pool<H, P> {
     /// Card A-3b, Work 5: the hook's mutex is the sync layer's, so a harness
     /// run schedules it too. Nothing under that mutex can panic, so it is
     /// never poisoned; were it, nothing fires.
+    ///
+    /// Card A-3c-B, Work 7: no hook fires while its thread is panicking. The
+    /// point returns at once, before it takes the hook mutex, so a hook
+    /// cannot block a panicking thread's unwinding or act on a store its
+    /// guards are releasing.
     pub(crate) fn fire(&self, point: HookPoint, key: PageKey, frame: FrameId) {
         #[cfg(feature = "test-hooks")]
         {
+            if poison::thread_panicking() {
+                return;
+            }
             let hook = self.hook.lock().ok().and_then(|slot| slot.clone());
             if let Some(hook) = hook {
                 hook(point, key, frame);
@@ -994,27 +1339,81 @@ impl<H: File, P: Primitives> Pool<H, P> {
     /// nothing has the pool end its load, wait for the flip and load again
     /// (§5.4 "The load"). `pin` is this at [`Hold::nothing`].
     ///
+    /// Card A-3c-B, Work 3.5: the thin wrapper over [`Pool::pin_with_inner`].
+    /// A call made with [`Hold::nothing`] whose thread then fails holds no
+    /// latch, no gate and no page being loaded, so it is its own poisoner:
+    /// when the inner function answers `Err` on a marked store, the
+    /// broadcast (§9.2 item 4: "the poisoner releases ... and **then**
+    /// broadcasts") is made here, before the error returns.
+    ///
     /// # Errors
     /// As [`Pool::pin`], and [`StoreError::Restart`] for a caller that holds
-    /// something when a flip is pending and no frame could be taken.
+    /// something when a flip is pending and no frame could be taken;
+    /// [`StoreError::Stopped`] once a failure was marked (card A-3c-B).
     pub fn pin_with(
         &self,
         key: PageKey,
         map: &impl CurrentRef<H, P>,
         hold: &Hold<'_, '_, H, P>,
     ) -> Result<PinOutcome<'_, H, P>, StoreError> {
+        let out = self.pin_with_inner(key, map, hold);
+        self.after_nothing(hold, out)
+    }
+
+    /// The `Hold::nothing()` rule (card A-3c-B, Work 3.5): the second half
+    /// of a thin wrapper over an inner function. When the hold is
+    /// [`Hold::nothing`], the inner function's result is an `Err` and the
+    /// store is marked, the broadcast is made before the error returns: the
+    /// inner function's guards are all dropped by then, and a thread whose
+    /// hold is `nothing` holds no latch, no gate and no page being loaded
+    /// (card A-3c, Work 8.1). A call under any other hold leaves the
+    /// broadcast to its caller's [`Pool::fail_stop`].
+    pub(crate) fn after_nothing<T>(
+        &self,
+        hold: &Hold<'_, '_, H, P>,
+        out: Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        if hold.is_nothing() && out.is_err() && self.poison.class().is_some() {
+            self.broadcast();
+        }
+        out
+    }
+
+    /// [`Pool::pin_with`]'s steps P1–P10 (card A-3c-B, Work 3.5's inner
+    /// function). Every error is raised with the call's context, the
+    /// hold's ([`Context::From`]), before the function releases anything it
+    /// holds; every acquisition checks the mark before and after (Work 5),
+    /// and the load wait has it in its predicate (Work 6).
+    pub(crate) fn pin_with_inner(
+        &self,
+        key: PageKey,
+        map: &impl CurrentRef<H, P>,
+        hold: &Hold<'_, '_, H, P>,
+    ) -> Result<PinOutcome<'_, H, P>, StoreError> {
+        let ctx = Context::from(hold);
+        let raise = |e: StoreError| self.raise(e, ctx);
+        // Work 5: before anything is touched.
+        self.poison.check()?;
         // P1.
-        let id = key.header_id()?;
+        let id = key.header_id().map_err(raise)?;
         loop {
             // P2.
-            let mut t = self.lock_table()?;
-            if let Some(f) = t.lookup(key)? {
-                match t.meta(f)?.state {
+            let mut t = self.lock_table().map_err(raise)?;
+            if let Some(f) = t.lookup(key).map_err(raise)? {
+                match t.meta(f).map_err(raise)?.state {
                     // (a) Resident: no reference is read.
                     FrameState::Resident => {
-                        t.raise(f)?;
+                        // Card A-3c-B, Work 10: the client read's fault seam,
+                        // before the count is raised. The mark is made under
+                        // the table mutex, which is released after it.
+                        if self.take_fault(FaultPoint::PinHit, key) {
+                            return Err(raise(StoreError::Internal(
+                                "injected in a pin (t_poison_before_unlatch)".into(),
+                            )));
+                        }
+                        self.raise_count(&mut t, f)?;
                         // A user pin sets the clock's bit (card A-3b-0, Work 3).
-                        t.meta_mut(f)?.referenced = true;
+                        t.meta_mut(f).map_err(raise)?.referenced = true;
                         drop(t);
                         let pin = Pin::counted(self, f, key);
                         self.fire(HookPoint::Pinned, key, f);
@@ -1022,22 +1421,52 @@ impl<H: File, P: Primitives> Pool<H, P> {
                     }
                     // (b) Loading: wait for that load, holding a count.
                     FrameState::Loading => {
-                        t.raise(f)?;
+                        self.raise_count(&mut t, f)?;
                         drop(t);
                         self.fire(HookPoint::LoadWaiting, key, f);
-                        let mut t = self.lock_table()?;
-                        while t.meta(f)?.state == FrameState::Loading {
+                        let mut t = self.lock_table().map_err(raise)?;
+                        // Card A-3c-B, Work 6: the mark is in the predicate,
+                        // tested under the mutex on every wake, and the park
+                        // report fires under it, immediately before the wait.
+                        // The mark is in the predicate, read once per round
+                        // under the mutex: before each park and after each
+                        // wake. The class a round found is kept, so no
+                        // second read is made.
+                        let mut stopped = self.poison.class().map(StoreError::Stopped);
+                        while stopped.is_none()
+                            && t.meta(f).map_err(raise)?.state == FrameState::Loading
+                        {
+                            t.park(HookPoint::LoadParked, key, f);
                             t = self.wait(t)?;
+                            stopped = self.poison.class().map(StoreError::Stopped);
+                        }
+                        if let Some(stopped) = stopped {
+                            // The mark was made: the waiter undoes what it
+                            // registered, as the Orphan path below does, and
+                            // returns the error. A `Loading` frame keeps its
+                            // loader's count, so nothing else changes; an
+                            // Orphan at 0 becomes Free (U4); a `Resident`
+                            // frame at 0 is unheld (U1).
+                            let state = t.meta(f).map_err(raise)?.state;
+                            if t.lower(f).map_err(raise)? == 0 {
+                                if state == FrameState::Orphan {
+                                    t.release(f).map_err(raise)?;
+                                }
+                                if matches!(state, FrameState::Orphan | FrameState::Resident) {
+                                    self.became_unheld(&mut t);
+                                }
+                            }
+                            drop(t);
+                            return Err(stopped);
                         }
                         drop(t);
                         self.fire(HookPoint::WaitWoken, key, f);
-                        let mut t = self.lock_table()?;
-                        match t.meta(f)?.state {
-                            // A counted frame cannot change key.
+                        let mut t = self.lock_table().map_err(raise)?;
+                        match t.meta(f).map_err(raise)?.state {
+                            // The waiter is served: a user pin sets the
+                            // clock's bit (card A-3b-0, Work 3).
                             FrameState::Resident => {
-                                // The waiter is served: a user pin sets the
-                                // clock's bit (card A-3b-0, Work 3).
-                                t.meta_mut(f)?.referenced = true;
+                                t.meta_mut(f).map_err(raise)?.referenced = true;
                                 drop(t);
                                 let pin = Pin::counted(self, f, key);
                                 self.fire(HookPoint::Pinned, key, f);
@@ -1045,8 +1474,8 @@ impl<H: File, P: Primitives> Pool<H, P> {
                             }
                             // The load failed: never take its frame.
                             FrameState::Orphan => {
-                                if t.lower(f)? == 0 {
-                                    t.release(f)?;
+                                if t.lower(f).map_err(raise)? == 0 {
+                                    t.release(f).map_err(raise)?;
                                     // U4 (card A-3b-0, Work 4): the last count
                                     // left an Orphan frame.
                                     self.became_unheld(&mut t);
@@ -1054,10 +1483,16 @@ impl<H: File, P: Primitives> Pool<H, P> {
                                 drop(t);
                                 continue;
                             }
-                            other => return Err(bad_state(f, other, "after a wait for its load")),
+                            other => {
+                                return Err(raise(bad_state(
+                                    f,
+                                    other,
+                                    "after a wait for its load",
+                                )));
+                            }
                         }
                     }
-                    other => return Err(bad_state(f, other, "in the page table")),
+                    other => return Err(raise(bad_state(f, other, "in the page table"))),
                 }
             }
             // (c) Absent.
@@ -1065,15 +1500,16 @@ impl<H: File, P: Primitives> Pool<H, P> {
 
             // P3: the frame acquisition in its waiting form, for this key, so
             // that `pin` may wait for an unpin (card A-3b-0, Work 5). Its
-            // `None` cannot occur there.
+            // `None` cannot occur there. The acquisition raises its own
+            // errors and checks the mark around the frame it takes.
             // Card A-3c, Work 8.3 and 8.4: a flip pending with no frame it
             // could take is a restart, handled as the load's is.
             let res = match self.acquire(true, Some(key), hold)? {
                 super::acquire::Acquired::Frame(res) => res,
                 super::acquire::Acquired::None => {
-                    return Err(StoreError::Invalid(
+                    return Err(raise(StoreError::Invalid(
                         "a waiting frame acquisition returned no frame".into(),
-                    ));
+                    )));
                 }
                 super::acquire::Acquired::FlipPending => {
                     self.restart_or_wait(key, hold, super::wb::Restart::FlipPending)?;
@@ -1085,16 +1521,24 @@ impl<H: File, P: Primitives> Pool<H, P> {
 
             // P4: publish the frame as Loading only if the key is still
             // absent, under the same mutex hold as the look.
-            let mut t = self.lock_table()?;
-            if t.lookup(key)?.is_some() {
+            let mut t = self.lock_table().map_err(raise)?;
+            if t.lookup(key).map_err(raise)?.is_some() {
                 drop(t);
                 // The reservation is never dropped under the table mutex:
                 // its drop takes that mutex.
                 drop(res);
                 continue;
             }
-            t.insert(key, f)?;
-            let m = t.meta_mut(f)?;
+            // Work 5's after-check, under the hold and before the frame is
+            // published: on a mark made meanwhile the reservation goes back
+            // to the free list, unwrapped.
+            if let Err(stopped) = self.poison.check() {
+                drop(t);
+                drop(res);
+                return Err(stopped);
+            }
+            t.insert(key, f).map_err(raise)?;
+            let m = t.meta_mut(f).map_err(raise)?;
             m.state = FrameState::Loading;
             m.key = Some(key);
             m.pins = 1;
@@ -1103,7 +1547,7 @@ impl<H: File, P: Primitives> Pool<H, P> {
             let f = res.consume();
             self.fire(HookPoint::LoadPublished, key, f);
 
-            return match self.load(f, key, id, map, hold) {
+            return match self.load(f, key, id, map, hold, ctx) {
                 // Work 8.4: the load ended for a pending flip, serving
                 // nothing; whether its thread waits for the flip or returns
                 // the restart is what it holds.
@@ -1123,6 +1567,10 @@ impl<H: File, P: Primitives> Pool<H, P> {
     /// (`wait_for_flip`), after which it loads the page again; any other
     /// caller gets the `Restart` back and releases what it holds itself
     /// (A-4a's), a caller in a load being the outer load, which then ends.
+    ///
+    /// Card A-3c-B: the wait is a gate wait, so it has the mark in its
+    /// predicate and ends with [`StoreError::Stopped`] on a poisoned store;
+    /// a restart is an outcome and marks nothing.
     fn restart_or_wait(
         &self,
         key: PageKey,
@@ -1142,6 +1590,12 @@ impl<H: File, P: Primitives> Pool<H, P> {
     /// reference is read under it marked *in a load* (card A-3c, Work 8.1),
     /// so that a frame the map's own nested pin needs is taken as a load's
     /// may be: never by blocking on the gate (S-STORE §5.2, §5.3).
+    ///
+    /// Card A-3c-B, Work 4 and 5: `ctx` is the pin's context, and every
+    /// error of the load is raised with it before anything the loader holds
+    /// is released, the frame's exclusive latch included (P8: detect, raise,
+    /// drop the latch, clean up, return). The latch P8 takes is checked
+    /// again once it is held.
     fn load(
         &self,
         f: FrameId,
@@ -1149,12 +1603,14 @@ impl<H: File, P: Primitives> Pool<H, P> {
         id: u64,
         map: &impl CurrentRef<H, P>,
         hold: &Hold<'_, '_, H, P>,
+        ctx: Context,
     ) -> Result<PinOutcome<'_, H, P>, StoreError> {
+        let raise = |e: StoreError| self.raise(e, ctx);
         // P5: the reference, holding only the count on f.
         let nested = hold.in_load();
         let r = match map.current_ref_with(self, key, &nested) {
             Ok(r) => r,
-            Err(e) => return self.abandon(f, key, false, e),
+            Err(e) => return self.abandon(f, key, false, raise(e)),
         };
 
         // P6: unmapped. No slot is read.
@@ -1166,33 +1622,36 @@ impl<H: File, P: Primitives> Pool<H, P> {
         // P7: only a page slot is read.
         self.fire(HookPoint::LoadResolved, key, f);
         let Some(off) = self.home_offset(r.slot) else {
-            let e = StoreError::Corrupt(format!(
+            let e = raise(StoreError::Corrupt(format!(
                 "the reference names slot {}, which is never a page home (S-STORE §4.4)",
                 r.slot
-            ));
+            )));
             return self.abandon(f, key, false, e);
         };
 
         // P8: the read, under the frame's exclusive latch (only a
         // `try_victim`, which backs off from a Loading frame, can hold it).
-        let mut c = match self.latch(f).and_then(FrameLatch::exclusive) {
+        let mut c = match self.latch(f).and_then(|l| l.exclusive(self, || {})) {
             Ok(c) => c,
-            Err(e) => return self.abandon(f, key, false, e),
+            Err(e) => return self.abandon(f, key, false, raise(e)),
         };
         let n = match self.file.read_at(off, &mut c.bytes) {
             Ok(n) => n,
             Err(e) => {
+                // Raised while the latch is held; the latch is dropped, then
+                // the frame is cleaned up.
+                let err = raise(StoreError::Env(e));
                 drop(c);
-                return self.abandon(f, key, true, StoreError::Env(e));
+                return self.abandon(f, key, true, err);
             }
         };
         if n < self.page_len {
             drop(c);
-            let e = StoreError::Corrupt(format!(
+            let e = raise(StoreError::Corrupt(format!(
                 "slot {} read {n} of {} bytes: the reference names a page past the end of \
                  the file (S-STORE §3.3)",
                 r.slot, self.page_len
-            ));
+            )));
             return self.abandon(f, key, true, e);
         }
         self.fire(HookPoint::LoadRead, key, f);
@@ -1211,6 +1670,7 @@ impl<H: File, P: Primitives> Pool<H, P> {
         });
         if let Err(e) = checked {
             drop(c);
+            let e = raise(e);
             return self.abandon(f, key, true, e);
         }
         c.dirty = false;
@@ -1219,8 +1679,8 @@ impl<H: File, P: Primitives> Pool<H, P> {
         drop(c);
 
         // P10.
-        let mut t = self.lock_table()?;
-        let m = t.meta_mut(f)?;
+        let mut t = self.lock_table().map_err(raise)?;
+        let m = t.meta_mut(f).map_err(raise)?;
         m.state = FrameState::Resident;
         // The loader is served a page: a user pin sets the clock's bit
         // (card A-3b-0, Work 3).
@@ -1233,7 +1693,9 @@ impl<H: File, P: Primitives> Pool<H, P> {
         Ok(PinOutcome::Pinned(pin))
     }
 
-    /// End a failed load into `f` (the cleanup), then return `e`.
+    /// End a failed load into `f` (the cleanup), then return `e`, which the
+    /// caller raised before it called this (card A-3c-B, Work 4): the
+    /// cleanup releases the loader's count after the mark is made.
     fn abandon<T>(
         &self,
         f: FrameId,
@@ -1248,19 +1710,22 @@ impl<H: File, P: Primitives> Pool<H, P> {
     /// The cleanup of a load that serves nothing (latch already dropped):
     /// count the read if one was issued, take `f` out of the table, lower the
     /// loader's count, and make the frame `Free` if no waiter counts it,
-    /// `Orphan` (keeping its key) otherwise; then wake every waiter.
+    /// `Orphan` (keeping its key) otherwise; then wake every waiter. Card
+    /// A-3c-B: on a table mutex a panic poisoned, the error is raised
+    /// (XX000) and the frame stays as it was, its waiters woken by the
+    /// panicking thread's broadcast.
     fn end_load(&self, f: FrameId, key: PageKey, read: bool) -> Result<(), StoreError> {
-        let mut t = self.lock_table()?;
+        let mut t = self.lock_table().map_err(|e| self.raise_own(e))?;
         if read {
             t.reads = t.reads.saturating_add(1);
         }
-        t.remove(key, f)?;
-        if t.lower(f)? == 0 {
-            t.release(f)?;
+        t.remove(key, f).map_err(|e| self.raise_own(e))?;
+        if t.lower(f).map_err(|e| self.raise_own(e))? == 0 {
+            t.release(f).map_err(|e| self.raise_own(e))?;
             // U3 (card A-3b-0, Work 4): the loader's was the last count.
             self.became_unheld(&mut t);
         } else {
-            t.meta_mut(f)?.state = FrameState::Orphan;
+            t.meta_mut(f).map_err(|e| self.raise_own(e))?.state = FrameState::Orphan;
         }
         self.settled.notify_all();
         Ok(())
@@ -1276,19 +1741,23 @@ impl<H: File, P: Primitives> Pool<H, P> {
     /// (card A-3c, Work 6.5; `pin_resident_internal`, `pin_frame_internal`).
     ///
     /// # Errors
-    /// [`StoreError::Invalid`] for `Lpid(0)` or a count at `u64::MAX`.
+    /// [`StoreError::Invalid`] for `Lpid(0)` or a count at `u64::MAX`;
+    /// [`StoreError::Stopped`] once a failure was marked (card A-3c-B: the
+    /// mark is checked before anything is touched and after the count).
     pub fn pin_resident(&self, key: PageKey) -> Result<Option<Pin<'_, H, P>>, StoreError> {
-        key.header_id()?;
-        let mut t = self.lock_table()?;
-        let Some(f) = t.lookup(key)? else {
+        // Work 5: before.
+        self.poison.check()?;
+        self.own(key.header_id())?;
+        let mut t = self.own(self.lock_table())?;
+        let Some(f) = self.own(t.lookup(key))? else {
             return Ok(None);
         };
-        if t.meta(f)?.state != FrameState::Resident {
+        if t.meta(f).map_err(|e| self.raise_own(e))?.state != FrameState::Resident {
             return Ok(None);
         }
-        t.raise(f)?;
+        self.raise_count(&mut t, f)?;
         // A user pin sets the clock's bit (card A-3b-0, Work 3).
-        t.meta_mut(f)?.referenced = true;
+        t.meta_mut(f).map_err(|e| self.raise_own(e))?.referenced = true;
         drop(t);
         let pin = Pin::counted(self, f, key);
         self.fire(HookPoint::Pinned, key, f);
@@ -1302,17 +1771,21 @@ impl<H: File, P: Primitives> Pool<H, P> {
     ///
     /// # Errors
     /// [`StoreError::Invalid`] if `f` is out of range or its count is at
-    /// `u64::MAX`.
+    /// `u64::MAX`; [`StoreError::Stopped`] once a failure was marked
+    /// (card A-3c-B, Work 5).
     pub fn pin_frame(&self, f: FrameId) -> Result<Option<Pin<'_, H, P>>, StoreError> {
-        let mut t = self.lock_table()?;
-        let m = *t.meta(f)?;
+        // Work 5: before.
+        self.poison.check()?;
+        let mut t = self.own(self.lock_table())?;
+        let m = *t.meta(f).map_err(|e| self.raise_own(e))?;
         if m.state != FrameState::Resident {
             return Ok(None);
         }
         let key = m
             .key
-            .ok_or_else(|| StoreError::Invalid(format!("resident frame {} has no key", f.0)))?;
-        t.raise(f)?;
+            .ok_or_else(|| StoreError::Invalid(format!("resident frame {} has no key", f.0)))
+            .map_err(|e| self.raise_own(e))?;
+        self.raise_count(&mut t, f)?;
         drop(t);
         let pin = Pin::counted(self, f, key);
         self.fire(HookPoint::Pinned, key, f);
@@ -1346,18 +1819,37 @@ impl<H: File, P: Primitives> Pool<H, P> {
     /// caller holding nothing waits a pending flip out and goes on; any
     /// other gets [`StoreError::Restart`] back.
     ///
+    /// Card A-3c-B, Work 3.5: the thin wrapper over
+    /// [`Pool::reserve_with_inner`], which broadcasts for a call made with
+    /// [`Hold::nothing`] that fails on a marked store.
+    ///
     /// # Errors
-    /// As [`Pool::reserve`], and [`StoreError::Restart`] as above.
+    /// As [`Pool::reserve`], and [`StoreError::Restart`] as above;
+    /// [`StoreError::Stopped`] once a failure was marked.
     pub fn reserve_with(
         &self,
         hold: &Hold<'_, '_, H, P>,
     ) -> Result<FrameReservation<'_, H, P>, StoreError> {
+        let out = self.reserve_with_inner(hold);
+        self.after_nothing(hold, out)
+    }
+
+    /// [`Pool::reserve_with`]'s body (card A-3c-B, Work 3.5's inner
+    /// function). The acquisition raises its own errors, with this call's
+    /// context, and checks the mark around the frame it takes.
+    fn reserve_with_inner(
+        &self,
+        hold: &Hold<'_, '_, H, P>,
+    ) -> Result<FrameReservation<'_, H, P>, StoreError> {
+        // Work 5: before.
+        self.poison.check()?;
         loop {
             match self.acquire(true, None, hold)? {
                 super::acquire::Acquired::Frame(res) => return Ok(res),
                 super::acquire::Acquired::None => {
-                    return Err(StoreError::Invalid(
-                        "a waiting frame acquisition returned no frame".into(),
+                    return Err(self.raise(
+                        StoreError::Invalid("a waiting frame acquisition returned no frame".into()),
+                        Context::from(hold),
                     ));
                 }
                 super::acquire::Acquired::FlipPending => {
@@ -1385,12 +1877,28 @@ impl<H: File, P: Primitives> Pool<H, P> {
     /// try that never blocks. A flip pending with no frame it could take is
     /// `Ok(None)`, the caller's restart.
     ///
+    /// Card A-3c-B, Work 3.5: the thin wrapper over
+    /// [`Pool::try_reserve_with_inner`], which broadcasts for a call made
+    /// with [`Hold::nothing`] that fails on a marked store.
+    ///
     /// # Errors
     /// As [`Pool::try_reserve`].
     pub fn try_reserve_with(
         &self,
         hold: &Hold<'_, '_, H, P>,
     ) -> Result<Option<FrameReservation<'_, H, P>>, StoreError> {
+        let out = self.try_reserve_with_inner(hold);
+        self.after_nothing(hold, out)
+    }
+
+    /// [`Pool::try_reserve_with`]'s body (card A-3c-B, Work 3.5's inner
+    /// function).
+    fn try_reserve_with_inner(
+        &self,
+        hold: &Hold<'_, '_, H, P>,
+    ) -> Result<Option<FrameReservation<'_, H, P>>, StoreError> {
+        // Work 5: before.
+        self.poison.check()?;
         match self.acquire(false, None, hold)? {
             super::acquire::Acquired::Frame(res) => Ok(Some(res)),
             super::acquire::Acquired::None | super::acquire::Acquired::FlipPending => Ok(None),
@@ -1418,6 +1926,11 @@ impl<H: File, P: Primitives> Pool<H, P> {
     /// two creations of one freed key never both remake it: the second gets
     /// `Exists`.
     ///
+    /// Card A-3c-B, Work 4 and 5: the mark is checked before anything is
+    /// touched, again once C2's latch is held, and around each count; every
+    /// error is raised (XX000) before the latch, the table mutex or the
+    /// reservation is released.
+    ///
     /// # Errors
     /// [`StoreError::Invalid`] if `res` belongs to another pool, the key has
     /// no header id, the key does not admit `kind`, or a count is at
@@ -1426,7 +1939,8 @@ impl<H: File, P: Primitives> Pool<H, P> {
     /// pool the key is an LPID's whose MapLeaf is not resident (card A-3c,
     /// Work 6.2); [`StoreError::Poisoned`] if a latch or the mutex was poisoned
     /// (if it is the latch of a freed frame this call had claimed, the claim
-    /// is first given back and the frame is freed again, card A-3a-F2).
+    /// is first given back and the frame is freed again, card A-3a-F2);
+    /// [`StoreError::Stopped`] once a failure was marked.
     pub fn create<'p>(
         &'p self,
         res: FrameReservation<'p, H, P>,
@@ -1434,25 +1948,33 @@ impl<H: File, P: Primitives> Pool<H, P> {
         kind: Kind,
         epoch: u32,
     ) -> Result<CreateOutcome<'p, H, P>, StoreError> {
+        // Work 5: before anything is touched. A refused call hands its
+        // reservation back to the free list by the reservation's drop. The
+        // call's one after-check is in C4, once the latch and the count are
+        // both held.
+        self.poison.check()?;
         // C1.
         if !res.is_of(self) {
-            return Err(StoreError::Invalid(
+            return Err(self.raise_own(StoreError::Invalid(
                 "the reservation belongs to another pool".into(),
-            ));
-        }
-        let id = key.header_id()?;
-        if !key.admits(kind) {
-            return Err(StoreError::Invalid(format!(
-                "{key:?} cannot be a {kind:?} page (S-STORE §3.1)"
             )));
+        }
+        let id = self.own(key.header_id())?;
+        if !key.admits(kind) {
+            return Err(self.raise_own(StoreError::Invalid(format!(
+                "{key:?} cannot be a {kind:?} page (S-STORE §3.1)"
+            ))));
         }
 
         // C2: latch and initialise the reserved frame, out of the table
         // (only a `try_victim`, which backs off from a Reserved frame, can
-        // hold its latch).
+        // hold its latch, so it never waits). Work 5: what the call
+        // acquires is checked again once it is all held, under C4's hold of
+        // the table mutex and before the frame is published, and given back
+        // on a mark (below).
         let r = res.frame();
-        let mut c = self.latch(r)?.exclusive()?;
-        init_page(&mut c, kind, id, epoch)?;
+        let mut c = self.own(self.latch(r).and_then(|l| l.exclusive(self, || {})))?;
+        init_page(&mut c, kind, id, epoch).map_err(|e| self.raise_own(e))?;
 
         // C3.
         self.fire(HookPoint::CreateReady, key, r);
@@ -1462,14 +1984,29 @@ impl<H: File, P: Primitives> Pool<H, P> {
         // it, which the MapLeaf must be resident for; else nothing changes
         // and the reservation returns to the free list by its drop.
         let fanout = self.dirty_pin_fanout();
-        let mut t = self.lock_table()?;
-        let Some(g) = t.lookup(key)? else {
-            let leaf = dirty_pin_target(&t, key, fanout)?;
+        let mut t = self.own(self.lock_table())?;
+        let Some(g) = self.own(t.lookup(key))? else {
+            let leaf = dirty_pin_target(&t, key, fanout).map_err(|e| self.raise_own(e))?;
             if let Some(lf) = leaf {
-                take_dirty_pin(&mut t, lf, r)?;
+                take_dirty_pin(&mut t, lf, r).map_err(|e| self.raise_own(e))?;
             }
-            t.insert(key, r)?;
-            let m = t.meta_mut(r)?;
+            // Work 5's after-check, under the hold and before the frame is
+            // published: the §4.1 pin taken above ends again, and the latch
+            // and the reservation go back unwrapped.
+            if let Err(stopped) = self.poison.check() {
+                if let (Some(lf), PageKey::Lpid(x)) = (leaf, key) {
+                    let last = end_dirty_pin(&mut t, PageKey::MapLeaf(x / fanout), r, lf)
+                        .map_err(|e| self.raise_own(e))?;
+                    if last {
+                        self.became_unheld(&mut t);
+                    }
+                }
+                drop(t);
+                drop(c);
+                return Err(stopped);
+            }
+            t.insert(key, r).map_err(|e| self.raise_own(e))?;
+            let m = t.meta_mut(r).map_err(|e| self.raise_own(e))?;
             m.state = FrameState::Resident;
             m.key = Some(key);
             m.pins = 1;
@@ -1487,7 +2024,7 @@ impl<H: File, P: Primitives> Pool<H, P> {
             self.fire(HookPoint::Pinned, key, r);
             return Ok(CreateOutcome::Created(CreatedPage::new(guard, pin)));
         };
-        let m = *t.meta(g)?;
+        let m = *t.meta(g).map_err(|e| self.raise_own(e))?;
         match m.state {
             FrameState::Loading => {
                 drop(t);
@@ -1498,15 +2035,28 @@ impl<H: File, P: Primitives> Pool<H, P> {
                 // Card A-3c, Work 6.2: the revived page is born dirty too, so
                 // §4.1's pin is taken in the hold that claims the frame,
                 // before anything changes.
-                let leaf = dirty_pin_target(&t, key, fanout)?;
+                let leaf = dirty_pin_target(&t, key, fanout).map_err(|e| self.raise_own(e))?;
                 if let Some(lf) = leaf {
-                    take_dirty_pin(&mut t, lf, g)?;
+                    take_dirty_pin(&mut t, lf, g).map_err(|e| self.raise_own(e))?;
                 }
-                t.raise(g)?;
+                // The pin's count, with Work 5's after-check: on a mark made
+                // meanwhile the §4.1 pin ends again and nothing was claimed.
+                if let Err(e) = self.raise_count(&mut t, g) {
+                    if let (Some(lf), PageKey::Lpid(x)) = (leaf, key) {
+                        let last = end_dirty_pin(&mut t, PageKey::MapLeaf(x / fanout), g, lf)
+                            .map_err(|er| self.raise_own(er))?;
+                        if last {
+                            self.became_unheld(&mut t);
+                        }
+                    }
+                    drop(t);
+                    drop(c);
+                    return Err(e);
+                }
                 // Claimed in the hold that decided: a second creation of the
                 // key now finds the frame live (`Exists`) and never remakes
                 // the page over this one's.
-                let m = t.meta_mut(g)?;
+                let m = t.meta_mut(g).map_err(|e| self.raise_own(e))?;
                 m.freed = false;
                 m.holds_dirty_pin = leaf.is_some();
                 // A user pin sets the clock's bit (card A-3b-0, Work 3).
@@ -1520,7 +2070,8 @@ impl<H: File, P: Primitives> Pool<H, P> {
                 // threads (§6.8) and `try_victim`.
                 let made = self
                     .latch(g)
-                    .and_then(FrameLatch::exclusive)
+                    .and_then(|l| l.exclusive(self, || {}))
+                    .and_then(|gc| self.stop_if_marked(gc))
                     .and_then(|mut gc| {
                         init_page(&mut gc, kind, id, epoch)
                             .map(|()| ExclusiveGuard::held(gc, self, key, g))
@@ -1528,23 +2079,27 @@ impl<H: File, P: Primitives> Pool<H, P> {
                 let guard = match made {
                     Ok(guard) => guard,
                     Err(e) => {
-                        // The claim is given back before the error is
-                        // returned, so before `pin` drops: the frame is
-                        // freed again by the table's mirror, as it still is
-                        // by its content (card A-3a-F2), and the §4.1 pin
-                        // taken with the claim ends (card A-3c, Work 6.3).
-                        let mut t = self.lock_table()?;
+                        // Raised first, with the claim's pin and the
+                        // reservation still held. The claim is given back
+                        // before the error is returned, so before `pin`
+                        // drops: the frame is freed again by the table's
+                        // mirror, as it still is by its content (card
+                        // A-3a-F2), and the §4.1 pin taken with the claim
+                        // ends (card A-3c, Work 6.3).
+                        let e = self.raise_own(e);
+                        let mut t = self.own(self.lock_table())?;
                         if let (Some(lf), PageKey::Lpid(x)) = (leaf, key) {
                             // `DirtyPinned` fires only once the page is
                             // made, so none fired for this pin and none
                             // `DirtyUnpinned` fires for its end. Its end may
                             // be the MapLeaf's last count: an unheld event.
-                            let last = end_dirty_pin(&mut t, PageKey::MapLeaf(x / fanout), g, lf)?;
+                            let last = end_dirty_pin(&mut t, PageKey::MapLeaf(x / fanout), g, lf)
+                                .map_err(|er| self.raise_own(er))?;
                             if last {
                                 self.became_unheld(&mut t);
                             }
                         }
-                        t.meta_mut(g)?.freed = true;
+                        t.meta_mut(g).map_err(|er| self.raise_own(er))?.freed = true;
                         return Err(e);
                     }
                 };
@@ -1555,16 +2110,16 @@ impl<H: File, P: Primitives> Pool<H, P> {
                 Ok(CreateOutcome::Created(CreatedPage::new(guard, pin)))
             }
             FrameState::Resident => {
-                t.raise(g)?;
+                self.raise_count(&mut t, g)?;
                 // A user pin sets the clock's bit (card A-3b-0, Work 3).
-                t.meta_mut(g)?.referenced = true;
+                t.meta_mut(g).map_err(|e| self.raise_own(e))?.referenced = true;
                 drop(t);
                 drop(c);
                 let pin = Pin::counted(self, g, key);
                 self.fire(HookPoint::Pinned, key, g);
                 Ok(CreateOutcome::Exists(pin, res))
             }
-            other => Err(bad_state(g, other, "in the page table")),
+            other => Err(self.raise_own(bad_state(g, other, "in the page table"))),
         }
     }
 
@@ -1577,38 +2132,69 @@ impl<H: File, P: Primitives> Pool<H, P> {
     /// through its [`CurrentRef`] (for an LPID, its MapLeaf's; for a MapLeaf,
     /// its MapInner path's).
     ///
+    /// Card A-3c-B, Work 5 and 6: the mark is checked on entry and is in the
+    /// wait's predicate, under the table mutex on every wake.
+    ///
     /// # Errors
-    /// [`StoreError::Poisoned`] if the table mutex was poisoned.
+    /// [`StoreError::Poisoned`] if the table mutex was poisoned;
+    /// [`StoreError::Stopped`] once a failure was marked.
     pub fn wait_settled(&self, key: PageKey) -> Result<(), StoreError> {
-        let t = self.lock_table()?;
-        let Some(f) = loading_frame(&t, key)? else {
+        // Work 5: before.
+        self.poison.check()?;
+        let t = self.own(self.lock_table())?;
+        let Some(f) = self.own(loading_frame(&t, key))? else {
             return Ok(());
         };
         drop(t);
         self.fire(HookPoint::LoadWaiting, key, f);
-        let mut t = self.lock_table()?;
-        while loading_frame(&t, key)?.is_some() {
+        let mut t = self.own(self.lock_table())?;
+        // Work 6: the mark is in the predicate, tested under the mutex on
+        // every entry into the wait and on every wake, and the park report
+        // fires under it, immediately before the wait. The mark is read
+        // once per round.
+        let mut stopped = self.poison.class().map(StoreError::Stopped);
+        while stopped.is_none()
+            && loading_frame(&t, key)
+                .map_err(|e| self.raise_own(e))?
+                .is_some()
+        {
+            t.park(HookPoint::LoadParked, key, NO_FRAME);
             t = self.wait(t)?;
+            stopped = self.poison.class().map(StoreError::Stopped);
         }
-        Ok(())
+        drop(t);
+        match stopped {
+            Some(stopped) => Err(stopped),
+            None => Ok(()),
+        }
     }
 
     /// Take frame `f` as an eviction victim if it is `Resident` with no pin
     /// (S-STORE §5.2: "The evictor takes victims with `try_latch` and never
     /// blocks on a victim"; steps V1–V2). It never blocks.
     ///
+    /// Card A-3c-B, Work 5: the mark is checked before the request and again
+    /// once the latch is held, since `try_latch` can queue behind a holder
+    /// whose release follows the poisoner's mark; a latch granted on a
+    /// marked store is released at once and nothing is read under it.
+    ///
     /// # Errors
     /// [`StoreError::Invalid`] if `f` is out of range;
-    /// [`StoreError::Poisoned`] if its latch or the mutex was poisoned.
+    /// [`StoreError::Poisoned`] if its latch or the mutex was poisoned;
+    /// [`StoreError::Stopped`] once a failure was marked.
     pub fn try_victim(&self, f: FrameId) -> Result<Option<VictimGuard<'_, H, P>>, StoreError> {
+        // Work 5: before.
+        self.poison.check()?;
         // V1. The request announces itself first (card A-3c, Work 10).
         self.fire_wb(HookPoint::LatchTaking, NO_KEY, f);
-        let Some(c) = self.latch(f)?.try_exclusive()? else {
+        let latch = self.latch(f).map_err(|e| self.raise_own(e))?;
+        let Some(c) = self.own(latch.try_exclusive(self))? else {
             return Ok(None);
         };
-        // V2.
-        let t = self.lock_table()?;
-        let m = *t.meta(f)?;
+        // V2. (Work 5's after-check is the latch's own, between its grant
+        // and the cell.)
+        let t = self.own(self.lock_table())?;
+        let m = *t.meta(f).map_err(|e| self.raise_own(e))?;
         drop(t);
         match (m.state, m.key) {
             (FrameState::Resident, Some(key)) if m.pins == 0 => {
@@ -1622,14 +2208,16 @@ impl<H: File, P: Primitives> Pool<H, P> {
     }
 
     /// `VictimGuard::pin_frame`: raise `f`'s count while its exclusive latch
-    /// is held, and fire `Pinned` still holding it.
+    /// is held, and fire `Pinned` still holding it. Card A-3c-B: the mark is
+    /// checked before and after the count.
     pub(crate) fn pin_latched_victim(
         &self,
         f: FrameId,
         key: PageKey,
     ) -> Result<Pin<'_, H, P>, StoreError> {
-        let mut t = self.lock_table()?;
-        t.raise(f)?;
+        self.poison.check()?;
+        let mut t = self.own(self.lock_table())?;
+        self.raise_count(&mut t, f)?;
         drop(t);
         let pin = Pin::counted(self, f, key);
         self.fire(HookPoint::Pinned, key, f);
@@ -1637,24 +2225,28 @@ impl<H: File, P: Primitives> Pool<H, P> {
     }
 
     /// `VictimGuard::remove_from_table` (steps R1–R2), with the victim's
-    /// exclusive latch `content`.
+    /// exclusive latch `content`. Card A-3c-B, Work 4: an error is raised
+    /// before the table mutex and the latch are released.
     pub(crate) fn remove_victim<'p>(
         &'p self,
-        content: LatchExclusive<'p, P>,
+        content: LatchExclusive<'p, H, P>,
         key: PageKey,
         f: FrameId,
     ) -> Result<Removal<'p, H, P>, StoreError> {
         // R1.
         self.fire(HookPoint::RemoveLatched, key, f);
         // R2: only an unpinned, clean frame leaves the table.
-        let mut t = self.lock_table()?;
-        let m = *t.meta(f)?;
+        let mut t = self.own(self.lock_table())?;
+        let m = *t.meta(f).map_err(|e| self.raise_own(e))?;
         if m.state != FrameState::Resident || m.key != Some(key) {
-            return Err(bad_state(f, m.state, "under a victim's latch"));
+            let e = self.raise_own(bad_state(f, m.state, "under a victim's latch"));
+            drop(t);
+            drop(content);
+            return Err(e);
         }
         if m.pins == 0 && !content.dirty {
-            t.remove(key, f)?;
-            let m = t.meta_mut(f)?;
+            t.remove(key, f).map_err(|e| self.raise_own(e))?;
+            let m = t.meta_mut(f).map_err(|e| self.raise_own(e))?;
             m.state = FrameState::Reserved;
             m.key = None;
             m.freed = false;
@@ -1675,7 +2267,9 @@ impl<H: File, P: Primitives> Pool<H, P> {
     /// home's epoch is the content epoch, the bytes pass §3.3 against the
     /// home and the key's header id, and the key admits their kind. Card
     /// A-3c, Work 6.3: a dirty LPID page's §4.1 pin on its MapLeaf ends here,
-    /// under the page's latch (the frame `f` of the guard that calls).
+    /// under the page's latch (the frame `f` of the guard that calls). Card
+    /// A-3c-B: every refusal is raised (XX000) before the page's latch is
+    /// released.
     pub(crate) fn mark_written(
         &self,
         c: &mut FrameContent,
@@ -1684,32 +2278,33 @@ impl<H: File, P: Primitives> Pool<H, P> {
         home: Ref,
     ) -> Result<(), StoreError> {
         if self.home_offset(home.slot).is_none() {
-            return Err(StoreError::Invalid(format!(
+            return Err(self.raise_own(StoreError::Invalid(format!(
                 "slot {} is never a page home (S-STORE §4.4)",
                 home.slot
-            )));
+            ))));
         }
         if c.freed {
-            return Err(StoreError::Invalid(format!(
+            return Err(self.raise_own(StoreError::Invalid(format!(
                 "{key:?} was freed and is never written (S-STORE §4.2)"
-            )));
+            ))));
         }
         if home.epoch != c.content_epoch {
-            return Err(StoreError::Invalid(format!(
+            return Err(self.raise_own(StoreError::Invalid(format!(
                 "the home's epoch {} is not the content epoch {}",
                 home.epoch, c.content_epoch
-            )));
+            ))));
         }
-        let h = page::verify(&c.bytes, &home, key.header_id()?).map_err(|e| {
-            StoreError::Invalid(format!(
+        let id = self.own(key.header_id())?;
+        let h = page::verify(&c.bytes, &home, id).map_err(|e| {
+            self.raise_own(StoreError::Invalid(format!(
                 "the bytes do not match their home (S-STORE §3.3): {e}"
-            ))
+            )))
         })?;
         if !key.admits(h.kind) {
-            return Err(StoreError::Invalid(format!(
+            return Err(self.raise_own(StoreError::Invalid(format!(
                 "a {:?} page written for {key:?} (S-STORE §3.1)",
                 h.kind
-            )));
+            ))));
         }
         let was_dirty = c.dirty;
         c.dirty = false;
@@ -1723,27 +2318,32 @@ impl<H: File, P: Primitives> Pool<H, P> {
     /// under the table mutex taken under the frame's latch. Card A-3c, Work
     /// 6.3: a dirty LPID page's §4.1 pin on its MapLeaf ends here too
     /// (S-STORE §4.2: "the pin its MapLeaf holds for it while it is dirty
-    /// ends").
+    /// ends"). Card A-3c-B: every error is raised (XX000) before the table
+    /// mutex is released.
     pub(crate) fn mark_freed(&self, c: &mut FrameContent, f: FrameId) -> Result<(), StoreError> {
         let was_dirty = c.dirty;
-        let mut t = self.lock_table()?;
-        let key = t.meta(f)?.key;
+        let mut t = self.own(self.lock_table())?;
+        let key = t.meta(f).map_err(|e| self.raise_own(e))?.key;
         let mut ended = None;
         if was_dirty
             && let Some(PageKey::Lpid(x)) = key
             && let Some(leaf) = self.dirty_pin_leaf_of(PageKey::Lpid(x))
         {
-            let lf = t.lookup(leaf)?.ok_or_else(|| {
-                StoreError::Invalid(format!(
-                    "LPID {x}'s MapLeaf frame is missing where its §4.1 pin ends (S-STORE §4.1)"
-                ))
-            })?;
-            if end_dirty_pin(&mut t, leaf, f, lf)? {
+            let lf = t
+                .lookup(leaf)
+                .map_err(|e| self.raise_own(e))?
+                .ok_or_else(|| {
+                    StoreError::Invalid(format!(
+                        "LPID {x}'s MapLeaf frame is missing where its §4.1 pin ends (S-STORE §4.1)"
+                    ))
+                })
+                .map_err(|e| self.raise_own(e))?;
+            if end_dirty_pin(&mut t, leaf, f, lf).map_err(|e| self.raise_own(e))? {
                 self.became_unheld(&mut t);
             }
             ended = Some((leaf, lf));
         }
-        let m = t.meta_mut(f)?;
+        let m = t.meta_mut(f).map_err(|e| self.raise_own(e))?;
         c.dirty = false;
         c.freed = true;
         m.freed = true;
@@ -1759,6 +2359,8 @@ impl<H: File, P: Primitives> Pool<H, P> {
     /// write-back pool, §4.1's pin is taken from a resident MapLeaf under the
     /// page's latch, before the dirty flag is set, and a cold or missing
     /// MapLeaf fails the transition with nothing changed; then the flag.
+    /// Card A-3c-B: each refusal is raised (XX000) while the page's latch,
+    /// and where it is held the table mutex, is still held.
     pub(crate) fn mark_dirty_frame(
         &self,
         c: &mut FrameContent,
@@ -1767,9 +2369,9 @@ impl<H: File, P: Primitives> Pool<H, P> {
         epoch: u32,
     ) -> Result<(), StoreError> {
         if c.freed {
-            return Err(StoreError::Invalid(format!(
+            return Err(self.raise_own(StoreError::Invalid(format!(
                 "{key:?} was freed and is never mutated again (S-STORE §4.2)"
-            )));
+            ))));
         }
         if self.wb.is_some()
             && !c.dirty
@@ -1778,23 +2380,25 @@ impl<H: File, P: Primitives> Pool<H, P> {
             let fanout = self.dirty_pin_fanout();
             let leaf = PageKey::MapLeaf(x / fanout);
             let lf = {
-                let mut t = self.lock_table()?;
-                match t.lookup(leaf)? {
+                let mut t = self.own(self.lock_table())?;
+                match self.own(t.lookup(leaf))? {
                     Some(lf) => {
-                        take_dirty_pin(&mut t, lf, f)?;
+                        take_dirty_pin(&mut t, lf, f).map_err(|e| self.raise_own(e))?;
                         lf
                     }
                     None => {
-                        return Err(StoreError::Invalid(format!(
+                        let e = self.raise_own(StoreError::Invalid(format!(
                             "LPID {x}'s MapLeaf {leaf:?} is not resident: its operation pins it \
                              before its first mutation (S-STORE §5.6, R-1-memory §4.4)"
                         )));
+                        drop(t);
+                        return Err(e);
                     }
                 }
             };
             self.fire(HookPoint::DirtyPinned, leaf, lf);
         }
-        set_dirty(c, key, epoch)
+        set_dirty(c, key, epoch).map_err(|e| self.raise_own(e))
     }
 
     /// The fanout of a write-back pool's map, or 0 in a pool built with
@@ -1820,13 +2424,13 @@ impl<H: File, P: Primitives> Pool<H, P> {
     fn end_dirty_pin_of(&self, key: PageKey, f: FrameId) -> Result<(), StoreError> {
         if let Some(leaf) = self.dirty_pin_leaf_of(key) {
             let lf = {
-                let mut t = self.lock_table()?;
-                let lf = t.lookup(leaf)?.ok_or_else(|| {
+                let mut t = self.own(self.lock_table())?;
+                let lf = t.lookup(leaf).map_err(|e| self.raise_own(e))?.ok_or_else(|| {
                     StoreError::Invalid(format!(
                         "{key:?}'s MapLeaf frame is missing where its §4.1 pin ends (S-STORE §4.1)"
                     ))
-                })?;
-                if end_dirty_pin(&mut t, leaf, f, lf)? {
+                }).map_err(|e| self.raise_own(e))?;
+                if end_dirty_pin(&mut t, leaf, f, lf).map_err(|e| self.raise_own(e))? {
                     self.became_unheld(&mut t);
                 }
                 lf
@@ -1844,9 +2448,11 @@ impl<H: File, P: Primitives> Pool<H, P> {
     /// # Errors
     /// [`StoreError::Invalid`] if the free list's length is not the number of
     /// `Free` frames (an engine invariant violation), or the pool has no
-    /// frame; [`StoreError::Poisoned`] if the mutex was poisoned.
+    /// frame; [`StoreError::Poisoned`] if the mutex was poisoned. Card
+    /// A-3c-B: each is raised (XX000 marks), though the report itself is not
+    /// checked against the mark (Work 5).
     pub fn stats(&self) -> Result<PoolStats, StoreError> {
-        let t = self.lock_table()?;
+        let t = self.own(self.lock_table())?;
         let mut s = PoolStats {
             frames: 0,
             free: 0,
@@ -1857,7 +2463,7 @@ impl<H: File, P: Primitives> Pool<H, P> {
             reads: t.reads,
             buckets: u32::try_from(t.bucket_count()).unwrap_or(u32::MAX),
             evictions: t.evictions,
-            clock_hand: t.clock_hand()?,
+            clock_hand: self.own(t.clock_hand())?,
             unpin_waiters: t.unpin_waiters,
         };
         for m in t.metas() {
@@ -1872,11 +2478,13 @@ impl<H: File, P: Primitives> Pool<H, P> {
             *n = n.saturating_add(1);
         }
         if s.free != t.free_len() {
-            return Err(StoreError::Invalid(format!(
+            let e = self.raise_own(StoreError::Invalid(format!(
                 "{} frames are Free but the free list holds {}",
                 s.free,
                 t.free_len()
             )));
+            drop(t);
+            return Err(e);
         }
         Ok(s)
     }
@@ -1886,8 +2494,8 @@ impl<H: File, P: Primitives> Pool<H, P> {
     /// # Errors
     /// [`StoreError::Invalid`] if `f` is out of range.
     pub fn frame_info(&self, f: FrameId) -> Result<FrameInfo, StoreError> {
-        let t = self.lock_table()?;
-        let m = *t.meta(f)?;
+        let t = self.own(self.lock_table())?;
+        let m = *self.own(t.meta(f))?;
         Ok(FrameInfo {
             state: m.state,
             key: m.key,
@@ -1903,7 +2511,7 @@ impl<H: File, P: Primitives> Pool<H, P> {
     /// # Errors
     /// [`StoreError::Invalid`] if the table's chain is broken.
     pub fn frame_of(&self, key: PageKey) -> Result<Option<FrameId>, StoreError> {
-        self.lock_table()?.lookup(key)
+        self.own(self.own(self.lock_table())?.lookup(key))
     }
 
     /// The page-table bucket `key` lands in: its hash masked by the bucket
@@ -1971,7 +2579,7 @@ impl<H: File, P: Primitives> Pool<H, P> {
     /// may have poisoned it.
     pub fn footprint(&self) -> PoolFootprint {
         let page_bytes = self.latches.iter().fold(0u64, |sum, l| {
-            sum.saturating_add(wide(l.page_len(self.page_len)))
+            sum.saturating_add(wide(l.page_len(self, self.page_len)))
         });
         let latches = wide(self.latches.len());
         let queues = self
@@ -2009,10 +2617,12 @@ impl<H: File, P: Primitives> Pool<H, P> {
     /// [`StoreError::Invalid`] if `f` is out of range or not `Resident`.
     #[cfg(feature = "test-hooks")]
     pub fn force_pins(&self, f: FrameId, n: u64) -> Result<(), StoreError> {
-        let mut t = self.lock_table()?;
-        let m = t.meta_mut(f)?;
+        let mut t = self.own(self.lock_table())?;
+        let m = self.own(t.meta_mut(f))?;
         if m.state != FrameState::Resident {
-            return Err(bad_state(f, m.state, "where force_pins needs Resident"));
+            let e = self.raise_own(bad_state(f, m.state, "where force_pins needs Resident"));
+            drop(t);
+            return Err(e);
         }
         m.pins = n;
         Ok(())
