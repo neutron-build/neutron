@@ -3435,6 +3435,14 @@ expect_ok "runner e2e: BG: a second kill_child still kills a leader that is aliv
 #         member stays a zombie holding the group;
 #   XZ-c: a waited child — fully gone;
 #   XZ-d: a live child.
+# ENF-HARDEN-1 (ENF-ZOMBIE-1-F2), the shapes no row pinned:
+#   XZ-e: a SIGSTOPped child — stopped, so alive;
+#   XZ-f: a live child whose comm is b'\xff\xfe': /proc/<pid>/stat does not
+#         decode as text;
+#   XZ-g: a group leader killed AND reaped by the keeper, its same-group
+#         member still LIVE (rows K and BG's shape before the member died);
+#   XZ-h: a second live child (res() kills a live pid before it answers,
+#         so two rows cannot share XZ-d).
 # It writes each pid to $e/XZ-<x>.n.pid, touches $e/XZ.ready, then sleeps:
 # the corpses exist only while their non-reaping parent lives. exec: the
 # `kill "$zk"` below must reach the keeper itself; without it only the
@@ -3444,6 +3452,12 @@ zkeeper() { PYTHONDONTWRITEBYTECODE=1 exec python3 - "$e" <<'P'
 import ctypes, os, pathlib, signal, subprocess, sys, time
 ctypes.CDLL(None).prctl(36, 1, 0, 0, 0)  # PR_SET_CHILD_SUBREAPER: adopt orphans, reap none
 e = pathlib.Path(sys.argv[1])
+def state(p):  # the state letter of /proc/<p>/stat, or None once p is gone
+    try:
+        with open(f"/proc/{p}/stat", "rb") as f:
+            return f.read().rsplit(b")", 1)[1].split()[0]
+    except OSError:
+        return None
 a = subprocess.Popen([sys.executable, "-c",
     "import ctypes, time; ctypes.CDLL(None).prctl(15, b'zomb (ie)'); time.sleep(300)"])
 for _ in range(500):  # bounded: the child sets its comm before sleeping
@@ -3464,20 +3478,64 @@ os.kill(member, signal.SIGKILL)  # the member: adopted by this subreaper when th
                                  # leader died, killed, never reaped
 g = subprocess.Popen(["true"]); g.wait()  # fully gone
 d = subprocess.Popen(["sleep", "300"])  # live
-for name, pid in (("a", a.pid), ("b", lead.pid), ("c", g.pid), ("d", d.pid)):
+# The new children never write, and their stdout is not the suite's: a
+# survivor (a mutant that drops res()'s kills) must not hold the suite's
+# output open.
+stopped = subprocess.Popen(["sleep", "300"], stdout=subprocess.DEVNULL)
+stopped.send_signal(signal.SIGSTOP)
+for _ in range(1500):  # bounded: a stopped process reads T only once it has taken the signal
+    if state(stopped.pid) == b"T":
+        break
+    time.sleep(0.02)
+else:
+    sys.exit("the stopped child never read T")
+undec = subprocess.Popen([sys.executable, "-c",
+    "import ctypes, time; ctypes.CDLL(None).prctl(15, b'\\xff\\xfe'); time.sleep(300)"],
+    stdout=subprocess.DEVNULL)
+for _ in range(1500):  # bounded: the child sets its comm before sleeping; bytes: it does not decode
+    try:
+        if open(f"/proc/{undec.pid}/comm", "rb").read().strip() == b"\xff\xfe":
+            break
+    except OSError:
+        pass
+    time.sleep(0.02)
+else:
+    sys.exit("the child never set its undecodable comm")
+live2 = subprocess.Popen(["sleep", "300"], stdout=subprocess.DEVNULL)  # live, for the "(res answers)" row
+glead = subprocess.Popen(["bash", "-c", "sleep 300 & echo $!; wait"],
+                         stdout=subprocess.PIPE, process_group=0)
+gmember = int(glead.stdout.readline())
+glead.kill(); glead.wait()  # the leader killed AND reaped; its member, adopted
+                            # here, stays LIVE and holds the leader's group
+for name, pid in (("a", a.pid), ("b", lead.pid), ("c", g.pid), ("d", d.pid),
+                  ("e", stopped.pid), ("f", undec.pid), ("g", glead.pid), ("h", live2.pid)):
     (e / f"XZ-{name}.n.pid").write_text(f"{pid}\n")
 (e / "XZ.ready").touch()
 time.sleep(300)
 P
 }
 zkeeper & zk=$!
-i=0; while [ ! -e "$e/XZ.ready" ] && [ "$i" -lt 500 ]; do sleep 0.02; i=$((i + 1)); done
-expect_ok "runner e2e: Z: premise: the keeper recorded its four pids" bash -c 'for x in a b c d; do [ -s "$1/XZ-$x.n.pid" ] || exit 1; done' _ "$e"
+i=0; while [ ! -e "$e/XZ.ready" ] && [ "$i" -lt 4000 ]; do sleep 0.02; i=$((i + 1)); done
+expect_ok "runner e2e: Z: premise: the keeper recorded its eight pids" bash -c 'for x in a b c d e f g h; do [ -s "$1/XZ-$x.n.pid" ] || exit 1; done' _ "$e"
 expect_ok "runner e2e: Z: a zombie counts as dead" res XZ-a "dead()"
 expect_ok "runner e2e: Z: a reaped leader whose zombie member holds the group counts as dead (rows K and BG's worker input)" res XZ-b "dead()"
 expect_ok "runner e2e: Z: a gone pid counts as dead" res XZ-c "dead()"
 expect_no "runner e2e: Z: a live process is not dead" res XZ-d "dead()"
 expect_ok "runner e2e: Z: a live one is killed first, whatever EXPR says" bash -c 'p=$(cat "$1/XZ-d.n.pid") || exit 1; s=$(ps -o stat= -p "$p" 2>/dev/null) || true; [ -z "$s" ] || [ "${s#Z}" != "$s" ]' _ "$e"
+# ENF-HARDEN-1 (ENF-ZOMBIE-1-F2): the contract items no row pinned (verdict
+# ENF-ZOMBIE-1, findings 2 and 3): a stopped process is alive (its mutant
+# was UNCAUGHT); an undecodable comm still gets an answer (the old read
+# raised past the kill loop, and a live process survived res()); a live
+# same-group member keeps its reaped leader's group alive (F1's member
+# scan); a missing pid file is dead, as before (UNCAUGHT). "(res answers)"
+# asks for res()'s own answer, exit 0: the expect_no row above also passes
+# when res() crashes. XZ-none has no pid file at all.
+expect_ok "runner e2e: Z: a stopped process is not dead" res XZ-e "not dead()"
+expect_ok "runner e2e: Z: a live process is not dead (res answers)" res XZ-h "not dead()"
+expect_ok "runner e2e: Z: an undecodable comm still gets an answer" res XZ-f "not dead()"
+expect_ok "runner e2e: Z: a reaped leader whose LIVE member holds the group is not dead" res XZ-g "not dead()"
+expect_ok "runner e2e: Z: premise: no pid file was written for XZ-none" test ! -e "$e/XZ-none.n.pid"
+expect_ok "runner e2e: Z: a missing pid file counts as dead" res XZ-none "dead()"
 kill "$zk" 2>/dev/null || true; wait "$zk" 2>/dev/null || true
 # --- ENF-ZOMBIE-1, rows K and BG themselves under a PID 1 that reaps no
 # orphans: the driver copy below is that PID 1 in miniature. It adopts the
