@@ -22,6 +22,16 @@
 //!   its return by a scheduling choice, so a sampled run reaches it in
 //!   some executions only, and a test that holds the wakes puts the second
 //!   event inside it in every execution.
+//! - **A-4c0-T-F1**, the rules of the backend that no test of the first
+//!   pass reached: `t_timed_wait_harness_zero` (T2's zero wait),
+//!   `t_timed_wait_harness_notify_untimed` (T4's `notify_one` beside an
+//!   untimed waiter: alone, and with a timed waiter parked first),
+//!   `t_timed_wait_harness_notify_one_timed` (T4: `notify_one` wakes the
+//!   earliest-registered of two timed waiters and no other) and
+//!   `t_timed_wait_harness_notify_all_timed` (T4: `notify_all` reaches
+//!   both). The rework's exact checks also make every return say the same
+//!   through `WaitEnd::timed_out()` as through its `WaitEnd`, and end with
+//!   a step that finds nothing waiting.
 //! - **The OS-thread form**, on `StdPrimitives` with `StdEnv` (unix only):
 //!   `t_timed_wait_os_timeout` and `t_timed_wait_os_notify`.
 //! - **F8 and F5**: `sync_condvar_timed_poison_std` and
@@ -640,6 +650,273 @@ fn t_timed_wait_harness_no_clock() {
     assert_eq!(
         failure.message, NO_CLOCK,
         "the execution failed with another text than T1's"
+    );
+}
+
+// --------------------------------- A-4c0-T-F1 (the rules that no test reached)
+
+/// F1's scenario, T2's zero wait: `A` waits 4 ms, is timed out by the step,
+/// and then waits for no time at all. A deadline that is not later than the
+/// clock is not registered: the wait answers `TimedOut` at once, with the
+/// clock where it was, and the next step finds nothing waiting.
+fn zero_wait() -> Result<(), String> {
+    let env = ModelEnv::new();
+    let shared: Arc<One> = Arc::new((Mutex::new(()), Condvar::new()));
+    let a = Shuttle::spawn({
+        let env = Arc::clone(&env);
+        let shared = Arc::clone(&shared);
+        move || -> Result<(Waited, Waited), String> {
+            let first = waiter(&env, &shared.0, &shared.1, B_LEFT)?;
+            let guard = shared
+                .0
+                .lock()
+                .map_err(|e| format!("A's lock answered {e:?}"))?;
+            let before = env.now();
+            let (end, after) = {
+                let (_guard, end) = shared
+                    .1
+                    .wait_timeout(guard, Duration::ZERO)
+                    .map_err(|e| format!("A's timed wait answered {e:?}"))?;
+                (end, env.now())
+            };
+            Ok((first, (end, before, after)))
+        }
+    });
+    env.await_waiting(1)?;
+    let s1 = env.step()?;
+    let (first, zero) = Shuttle::join(a)??;
+    let s2 = env.step()?;
+    require(
+        (s1, s2) == (Some(B_LEFT), None),
+        format!(
+            "the steps answered {s1:?} and {s2:?}, where Some({B_LEFT:?}) and None are required"
+        ),
+    )?;
+    ended(
+        &first,
+        WaitEnd::TimedOut,
+        Duration::ZERO,
+        B_LEFT,
+        "A's first wait",
+    )?;
+    ended(&zero, WaitEnd::TimedOut, B_LEFT, B_LEFT, "A's wait of zero")
+}
+
+/// F1: `check(EXHAUSTIVE, ..)`, ending within the cap.
+#[test]
+fn t_timed_wait_harness_zero() {
+    let report = check(EXHAUSTIVE, zero_wait).unwrap();
+    println!(
+        "t_timed_wait_harness_zero: {:?}, {} executions (cap {EXHAUSTIVE_CAP})",
+        EXHAUSTIVE.explore, report.executions
+    );
+    assert!(
+        report.executions < EXHAUSTIVE_CAP,
+        "the search reached the cap"
+    );
+}
+
+/// The state of the `notify_one` scenarios under its mutex, (flag, parked):
+/// `U` sets parked before it waits, and ends its waits once the flag is set;
+/// `ready`, which main waits on until then; and `c`, the condition variable
+/// of every waiter.
+type Untimed = (
+    Mutex<Shuttle, (bool, bool)>,
+    Condvar<Shuttle>,
+    Condvar<Shuttle>,
+);
+
+/// F1's scenario, T4's `notify_one` beside an untimed waiter: `U` waits on
+/// `c`, and counts its returns from the wait. With `timed`, `A` is a timed
+/// waiter on the same condition variable, on a mutex of its own, parked
+/// first, and `U` keeps waiting until the flag is set. Main waits until `U`
+/// is parked (it holds the mutex, which `U` released only by waiting), then
+/// notifies once.
+///
+/// `notify_one` wakes no untimed waiter while a timed one is waiting, and
+/// one otherwise. So alone, `U`'s one wait ends at the `notify_one`; beside
+/// `A`, only the `notify_all` that follows the flag can end it. Either way
+/// `U` returns once.
+fn notify_one_untimed(timed: bool) -> Result<(), String> {
+    let env = ModelEnv::new();
+    let shared: Arc<Untimed> =
+        Arc::new((Mutex::new((false, false)), Condvar::new(), Condvar::new()));
+    let a = if timed {
+        let own: Mutex<Shuttle, ()> = Mutex::new(());
+        let a = Shuttle::spawn({
+            let env = Arc::clone(&env);
+            let shared = Arc::clone(&shared);
+            move || waiter(&env, &own, &shared.2, A_LEFT)
+        });
+        env.await_waiting(1)?;
+        Some(a)
+    } else {
+        None
+    };
+    let u = Shuttle::spawn({
+        let shared = Arc::clone(&shared);
+        move || -> Result<usize, String> {
+            let (mutex, ready, c) = &*shared;
+            let mut guard = mutex
+                .lock()
+                .map_err(|e| format!("U's lock answered {e:?}"))?;
+            guard.1 = true;
+            ready.notify_all();
+            // Alone, one wait, which only a notify on `c` can end. Beside
+            // `A`, a re-test after every return, until the flag is set.
+            let mut returns = 1;
+            guard = c
+                .wait(guard)
+                .map_err(|e| format!("U's wait answered {e:?}"))?;
+            while timed && !guard.0 {
+                returns += 1;
+                guard = c
+                    .wait(guard)
+                    .map_err(|e| format!("U's wait answered {e:?}"))?;
+            }
+            Ok(returns)
+        }
+    });
+    let (mutex, ready, c) = &*shared;
+    let mut guard = mutex
+        .lock()
+        .map_err(|e| format!("main's lock answered {e:?}"))?;
+    while !guard.1 {
+        guard = ready
+            .wait(guard)
+            .map_err(|e| format!("main's wait answered {e:?}"))?;
+    }
+    c.notify_one();
+    drop(guard);
+    match a {
+        Some(a) => {
+            let a = Shuttle::join(a)??;
+            let mut guard = mutex
+                .lock()
+                .map_err(|e| format!("main's lock answered {e:?}"))?;
+            guard.0 = true;
+            c.notify_all();
+            drop(guard);
+            let returns = Shuttle::join(u)??;
+            require(
+                returns == 1,
+                format!(
+                    "U returned {returns} times from its wait beside the timed waiter, \
+                     where 1 is required: `notify_one` wakes no untimed waiter then"
+                ),
+            )?;
+            ended(&a, WaitEnd::Woken, Duration::ZERO, Duration::ZERO, "A")
+        }
+        None => {
+            let returns = Shuttle::join(u)??;
+            require(
+                returns == 1,
+                format!("U returned {returns} times from its wait, where 1 is required"),
+            )
+        }
+    }
+}
+
+/// F1: `check(EXHAUSTIVE, ..)` for `notify_one_untimed(false)` and for
+/// `notify_one_untimed(true)`, each ending within the cap.
+#[test]
+fn t_timed_wait_harness_notify_untimed() {
+    let alone = check(EXHAUSTIVE, || notify_one_untimed(false)).unwrap();
+    println!(
+        "t_timed_wait_harness_notify_untimed: {:?}, notify_one_untimed(false), \
+         {} executions (cap {EXHAUSTIVE_CAP})",
+        EXHAUSTIVE.explore, alone.executions
+    );
+    let beside = check(EXHAUSTIVE, || notify_one_untimed(true)).unwrap();
+    println!(
+        "t_timed_wait_harness_notify_untimed: {:?}, notify_one_untimed(true), \
+         {} executions (cap {EXHAUSTIVE_CAP})",
+        EXHAUSTIVE.explore, beside.executions
+    );
+    assert!(
+        alone.executions < EXHAUSTIVE_CAP && beside.executions < EXHAUSTIVE_CAP,
+        "the search reached the cap: {alone:?}, {beside:?}"
+    );
+}
+
+/// F1's scenario, T4 with two timed waiters on one condition variable:
+/// `A1` parks first and `A2` second, both waiting 10 ms on `c`. A
+/// `notify_one` wakes the earliest-registered waiting timed waiter and no
+/// other: `A1` ends `Woken`, and `A2` is still waiting for the step that
+/// times it out. A `notify_all` reaches both.
+fn notify_timed(all: bool) -> Result<(), String> {
+    let env = ModelEnv::new();
+    let shared: Arc<One> = Arc::new((Mutex::new(()), Condvar::new()));
+    let a1 = Shuttle::spawn({
+        let env = Arc::clone(&env);
+        let shared = Arc::clone(&shared);
+        move || waiter(&env, &shared.0, &shared.1, A_LEFT)
+    });
+    env.await_waiting(1)?;
+    let a2 = Shuttle::spawn({
+        let env = Arc::clone(&env);
+        let shared = Arc::clone(&shared);
+        move || waiter(&env, &shared.0, &shared.1, A_LEFT)
+    });
+    env.await_waiting(2)?;
+    if all {
+        shared.1.notify_all();
+    } else {
+        shared.1.notify_one();
+    }
+    let a1 = Shuttle::join(a1)??;
+    if all {
+        let a2 = Shuttle::join(a2)??;
+        ended(&a1, WaitEnd::Woken, Duration::ZERO, Duration::ZERO, "A1")?;
+        ended(&a2, WaitEnd::Woken, Duration::ZERO, Duration::ZERO, "A2")
+    } else {
+        env.await_waiting(1)?;
+        let s = env.step()?;
+        let a2 = Shuttle::join(a2)??;
+        require(
+            s == Some(A_LEFT),
+            format!("the step answered {s:?}, where Some({A_LEFT:?}) is required"),
+        )?;
+        ended(
+            &a1,
+            WaitEnd::Woken,
+            Duration::ZERO,
+            Duration::ZERO,
+            "A1, the earliest registered",
+        )?;
+        ended(&a2, WaitEnd::TimedOut, Duration::ZERO, A_LEFT, "A2")
+    }
+}
+
+/// F1: `check(EXHAUSTIVE, ..)` for `notify_timed(false)`, ending within the
+/// cap.
+#[test]
+fn t_timed_wait_harness_notify_one_timed() {
+    let report = check(EXHAUSTIVE, || notify_timed(false)).unwrap();
+    println!(
+        "t_timed_wait_harness_notify_one_timed: {:?}, {} executions (cap {EXHAUSTIVE_CAP})",
+        EXHAUSTIVE.explore, report.executions
+    );
+    assert!(
+        report.executions < EXHAUSTIVE_CAP,
+        "the search reached the cap"
+    );
+}
+
+/// F1: `check(PCT, ..)` and `check(RANDOM, ..)` for `notify_timed(true)`. The
+/// exhaustive search of that fixture went past 400,000 executions in the
+/// rework's probe, so it is sampled.
+#[test]
+fn t_timed_wait_harness_notify_all_timed() {
+    let pct = check(PCT, || notify_timed(true)).unwrap();
+    println!(
+        "t_timed_wait_harness_notify_all_timed: {:?}, {} executions",
+        PCT.explore, pct.executions
+    );
+    let random = check(RANDOM, || notify_timed(true)).unwrap();
+    println!(
+        "t_timed_wait_harness_notify_all_timed: {:?}, {} executions",
+        RANDOM.explore, random.executions
     );
 }
 
