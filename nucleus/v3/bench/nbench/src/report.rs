@@ -70,6 +70,50 @@ fn find_row(id: &str) -> Option<&'static RowDef> {
     ROWS.iter().find(|r| r.id == id)
 }
 
+/// The crash-probe block for one results document (card NB-1 Work 7):
+/// the violations line with all four kinds and the probe transaction
+/// count, the ops-complexity constant `systems=N` (§5.1 metrics), and
+/// the probe's honesty note — a container SIGKILL is not a power cut
+/// (card NB-1 Open point 3) — which every report carrying probe
+/// numbers must also carry.
+///
+/// Pure: empty when the results hold no probe execution or no
+/// violations number, so a row without a probe never prints the block.
+fn probe_lines(v: &Value, systems: usize) -> Vec<String> {
+    let metrics = v.get("probe").and_then(|p| p.get("metrics"));
+    let Some(violations) = metrics
+        .and_then(|m| m.get("violations"))
+        .and_then(Value::as_f64)
+    else {
+        return Vec::new();
+    };
+    let kind = |k: &str| {
+        let n = metrics
+            .and_then(|m| m.get(k))
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0) as i64;
+        format!("{k}={n}")
+    };
+    let txns = metrics
+        .and_then(|m| m.get("probe_transactions"))
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0) as i64;
+    vec![
+        format!(
+            "crash probe: {violations} violations ({}, {}, {}, {}), probe_transactions={txns}",
+            kind("v1_lost_kv"),
+            kind("v2_orphan_kv"),
+            kind("v3_lost_emb"),
+            kind("v4_orphan_emb")
+        ),
+        format!("ops complexity: systems={systems}"),
+        "honesty: a container SIGKILL is not a power cut — the host \
+         page cache survives; Qdrant's WAL config is stock and recorded, \
+         not tuned"
+            .to_string(),
+    ]
+}
+
 /// Render one results file (one row) into table lines appended to `out`.
 fn render_row(out: &mut String, v: &Value) -> Result<()> {
     let row_id = v.get("row").and_then(Value::as_str).unwrap_or("?");
@@ -193,6 +237,14 @@ fn render_row(out: &mut String, v: &Value) -> Result<()> {
                 }
             }
         }
+    }
+    // Card NB-1 Work 7: for a row whose results hold a probe
+    // execution, the violations per kind, the ops-complexity constant
+    // (§5.1 metrics) and the probe's honesty note. REPORT-PROBE-HIDDEN
+    // (never printing the violations line) empties this block.
+    let systems = row.map(|r| r.systems.len()).unwrap_or(0);
+    for line in probe_lines(v, systems) {
+        let _ = writeln!(out, "- {line}");
     }
     let _ = writeln!(out);
     Ok(())
@@ -411,5 +463,114 @@ mod tests {
             back.get("row").and_then(Value::as_str),
             Some("kv-memtier-valkey8")
         );
+    }
+
+    // ---- card NB-1: the crash-probe report block ----
+
+    fn composite_results() -> Value {
+        Value::obj(vec![
+            ("row", Value::s("composite-stack")),
+            (
+                "system",
+                Value::s("compositepg17,compositeredis7,compositeqdrant"),
+            ),
+            (
+                "series",
+                Value::Arr(vec![Value::obj(vec![
+                    (
+                        "config",
+                        Value::Arr(vec![Value::Arr(vec![
+                            Value::s("transactions"),
+                            Value::s("200"),
+                        ])]),
+                    ),
+                    (
+                        "cold",
+                        Value::obj(vec![(
+                            "metrics",
+                            Value::obj(vec![("ops_sec", Value::n(48.0))]),
+                        )]),
+                    ),
+                    (
+                        "warm",
+                        Value::obj(vec![
+                            ("runs", Value::n(1.0)),
+                            (
+                                "metrics",
+                                Value::obj(vec![
+                                    ("ops_sec", metric_entry(&[50.0; 1], 50.0, 49.0, 51.0)),
+                                    ("p99_ms", metric_entry(&[2.0; 1], 2.0, 1.9, 2.1)),
+                                ]),
+                            ),
+                        ]),
+                    ),
+                ])]),
+            ),
+            ("digest", Value::obj(vec![("voided", Value::Bool(false))])),
+            (
+                "probe",
+                Value::obj(vec![
+                    ("mode", Value::s("probe-verify")),
+                    ("traffic_exit", Value::n(0.0)),
+                    (
+                        "metrics",
+                        Value::obj(vec![
+                            ("violations", Value::n(3.0)),
+                            ("v1_lost_kv", Value::n(1.0)),
+                            ("v2_orphan_kv", Value::n(0.0)),
+                            ("v3_lost_emb", Value::n(0.0)),
+                            ("v4_orphan_emb", Value::n(2.0)),
+                            ("probe_transactions", Value::n(41.0)),
+                        ]),
+                    ),
+                ]),
+            ),
+        ])
+    }
+
+    #[test]
+    fn probe_execution_prints_violations_kinds_and_honesty_note() {
+        // Card NB-1 Work 7 / mutant REPORT-PROBE-HIDDEN: a results
+        // document holding a probe execution must print the violations
+        // line (with every kind), the ops-complexity constant
+        // systems=3 (§5.1 metrics) and the probe's honesty note.
+        let files = vec![("composite-stack.json".to_string(), composite_results())];
+        let md = generate("2026-11-27", &files).expect("report");
+        assert!(
+            md.contains("crash probe: 3 violations"),
+            "the violations line: {md}"
+        );
+        for kind in [
+            "v1_lost_kv=1",
+            "v2_orphan_kv=0",
+            "v3_lost_emb=0",
+            "v4_orphan_emb=2",
+        ] {
+            assert!(md.contains(kind), "kind {kind} missing:\n{md}");
+        }
+        assert!(md.contains("probe_transactions=41"), "{md}");
+        assert!(md.contains("ops complexity: systems=3"), "{md}");
+        assert!(
+            md.contains("a container SIGKILL is not a power cut"),
+            "the honesty note rides with the probe numbers: {md}"
+        );
+    }
+
+    #[test]
+    fn rows_without_a_probe_print_no_probe_block() {
+        // A results document with no probe field (every existing row)
+        // keeps its report exactly as before: no probe block.
+        let files = vec![("kv-memtier-valkey8.json".to_string(), fixture_results())];
+        let md = generate("2026-11-27", &files).expect("report");
+        assert!(!md.contains("crash probe:"), "{md}");
+        assert!(!md.contains("ops complexity"), "{md}");
+        // and a probe object without a violations number says nothing
+        let mut partial = composite_results();
+        if let Value::Obj(top) = &mut partial {
+            top.retain(|(k, _)| k != "probe");
+        }
+        let files = vec![("x.json".to_string(), partial)];
+        let md = generate("2026-11-27", &files).expect("report");
+        assert!(!md.contains("crash probe:"), "{md}");
     }
 }

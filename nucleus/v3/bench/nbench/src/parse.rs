@@ -563,6 +563,61 @@ pub fn parse_duckdb_tpch(log: &str) -> Result<ParsedRun> {
     })
 }
 
+/// Parse the composite-stack client's metrics JSON from a driver log
+/// (card NB-1 Work 7).
+///
+/// The client (and the `composite-verify` subcommand) print their
+/// metrics JSON as one line on stdout; the driver tees stdout into
+/// `NB_LOG`. The traffic shape is
+/// `{"transactions": N, "wall_s": X, "ops_sec": Y, "p50_ms": Z,
+/// "p99_ms": W}` and the probe shape is `{"violations": V,
+/// "v1_lost_kv": .., "v2_orphan_kv": .., "v3_lost_emb": ..,
+/// "v4_orphan_emb": .., "probe_transactions": N}`. Only the metrics
+/// the row reports are extracted — `ops_sec`, `p50_ms`, `p99_ms`, and
+/// the probe metrics when present — and **absent fields are omitted,
+/// never invented** (§5.2 rule 8: no wrong numbers).
+pub fn parse_composite(log: &str) -> Result<ParsedRun> {
+    // The last JSON-object line of the log that yields at least one
+    // known metric: the client's metrics line is its final output.
+    for line in log.lines().rev() {
+        let line = line.trim();
+        if !line.starts_with('{') {
+            continue;
+        }
+        let Ok(v) = crate::json::parse(line) else {
+            continue;
+        };
+        let mut metrics = Vec::new();
+        for (k, val) in v.pairs().unwrap_or(&[]) {
+            let known = matches!(
+                k.as_str(),
+                "ops_sec"
+                    | "p50_ms"
+                    | "p99_ms"
+                    | "violations"
+                    | "v1_lost_kv"
+                    | "v2_orphan_kv"
+                    | "v3_lost_emb"
+                    | "v4_orphan_emb"
+                    | "probe_transactions"
+            );
+            if known && let Some(n) = val.as_f64() {
+                metrics.push((k.clone(), n));
+            }
+        }
+        if !metrics.is_empty() {
+            return Ok(ParsedRun {
+                metrics,
+                digest: None,
+            });
+        }
+    }
+    Err(Error::Parse {
+        what: "composite",
+        line: "no metrics JSON line in the driver log".into(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -998,6 +1053,153 @@ mod tests {
         let bad = "TPCH_TOTAL_WALL_S \nTPCH_TOTAL_USER_S 1.0\n\
                    TPCH_TOTAL_SYS_S 0.1\nTPCH_MAX_RSS_KB 1\nTPCH_QUERIES 22\n";
         assert!(parse_duckdb_tpch(bad).is_err());
+    }
+
+    // ---- card NB-1: the composite client's metrics JSON ----
+
+    #[test]
+    fn composite_traffic_metrics_json_line_parses() {
+        // The client prints its metrics JSON as one line on stdout;
+        // the driver tees stdout into NB_LOG, and progress noise can
+        // surround it. Only the row's metrics are extracted — the
+        // client's transactions/wall_s are evidence, not metrics —
+        // and nothing is invented.
+        let log = "composite client: connecting\n\
+                   probe header written\n\
+                   {\"transactions\": 200, \"wall_s\": 12.5, \"ops_sec\": 16.0, \
+                   \"p50_ms\": 2.25, \"p99_ms\": 9.5}\n";
+        let p = parse_composite(log).expect("parse");
+        let get = |k: &str| {
+            p.metrics
+                .iter()
+                .find(|(m, _)| m == k)
+                .map(|(_, v)| *v)
+                .expect("metric")
+        };
+        assert_eq!(get("ops_sec"), 16.0);
+        assert_eq!(get("p50_ms"), 2.25);
+        assert_eq!(get("p99_ms"), 9.5);
+        assert!(
+            !p.metrics.iter().any(|(m, _)| m == "transactions"),
+            "transactions is not a row metric"
+        );
+        assert!(
+            !p.metrics.iter().any(|(m, _)| m == "wall_s"),
+            "wall_s is not a row metric"
+        );
+    }
+
+    #[test]
+    fn composite_probe_metrics_line_parses_and_absent_fields_are_omitted() {
+        // The composite-verify subcommand prints the probe metrics the
+        // same way; a traffic line has no violations fields, so the
+        // probe fields must simply be absent — never zero-invented.
+        let traffic = "{\"transactions\": 5, \"wall_s\": 1.0, \"ops_sec\": 5.0, \
+                       \"p50_ms\": 1.0, \"p99_ms\": 2.0}\n";
+        let p = parse_composite(traffic).expect("parse");
+        for k in [
+            "violations",
+            "v1_lost_kv",
+            "v2_orphan_kv",
+            "v3_lost_emb",
+            "v4_orphan_emb",
+            "probe_transactions",
+        ] {
+            assert!(
+                !p.metrics.iter().any(|(m, _)| m == k),
+                "traffic line must not carry {k}"
+            );
+        }
+        // the probe line carries them all
+        let probe = "{\"violations\": 7, \"v1_lost_kv\": 2, \"v2_orphan_kv\": 3, \
+                     \"v3_lost_emb\": 1, \"v4_orphan_emb\": 1, \
+                     \"probe_transactions\": 41}\n";
+        let p = parse_composite(probe).expect("parse");
+        let get = |k: &str| {
+            p.metrics
+                .iter()
+                .find(|(m, _)| m == k)
+                .map(|(_, v)| *v)
+                .expect("metric")
+        };
+        assert_eq!(get("violations"), 7.0);
+        assert_eq!(get("v1_lost_kv"), 2.0);
+        assert_eq!(get("v2_orphan_kv"), 3.0);
+        assert_eq!(get("v3_lost_emb"), 1.0);
+        assert_eq!(get("v4_orphan_emb"), 1.0);
+        assert_eq!(get("probe_transactions"), 41.0);
+    }
+
+    #[test]
+    fn composite_recorded_run_fixture_parses() {
+        // The real client's metrics JSON line, recorded 2026-11-27 from
+        // the smoke-shaped traffic pass (200 transactions, dim 8; see
+        // the fixture's provenance note in composite/README.md). Pins
+        // the exact output shape the parser must read from the log.
+        let log = include_str!("fixtures/composite-run.json");
+        let p = parse_composite(log).expect("fixture parses");
+        let get = |k: &str| {
+            p.metrics
+                .iter()
+                .find(|(m, _)| m == k)
+                .map(|(_, v)| *v)
+                .expect("metric")
+        };
+        assert!((get("ops_sec") - 593.6852972838757).abs() < 1e-9);
+        assert!((get("p50_ms") - 1.4802940422669053).abs() < 1e-9);
+        assert!((get("p99_ms") - 3.987703996244818).abs() < 1e-9);
+        assert_eq!(
+            p.metrics.len(),
+            3,
+            "only the row's metrics: {:?}",
+            p.metrics
+        );
+    }
+
+    #[test]
+    fn composite_recorded_probe_fixture_parses() {
+        // The real composite-verify metrics line from the same
+        // recorded probe (the crash landed after the smoke-sized
+        // traffic had fully committed, so every kind is 0 — recorded
+        // exactly as measured).
+        let log = include_str!("fixtures/composite-probe.json");
+        let p = parse_composite(log).expect("fixture parses");
+        let get = |k: &str| {
+            p.metrics
+                .iter()
+                .find(|(m, _)| m == k)
+                .map(|(_, v)| *v)
+                .expect("metric")
+        };
+        assert_eq!(get("violations"), 0.0);
+        assert_eq!(get("v1_lost_kv"), 0.0);
+        assert_eq!(get("v2_orphan_kv"), 0.0);
+        assert_eq!(get("v3_lost_emb"), 0.0);
+        assert_eq!(get("v4_orphan_emb"), 0.0);
+        assert_eq!(get("probe_transactions"), 200.0);
+        assert_eq!(p.metrics.len(), 6, "{:?}", p.metrics);
+    }
+
+    #[test]
+    fn composite_parser_takes_the_last_json_line_and_errors_without_one() {
+        // The last JSON line wins (a client that printed an earlier
+        // line, then a final one); no JSON line at all is an error,
+        // never an empty metrics set.
+        let log = "{\"ops_sec\": 1.0, \"p50_ms\": 1.0, \"p99_ms\": 1.0}\n\
+                   {\"ops_sec\": 2.0, \"p50_ms\": 2.0, \"p99_ms\": 2.0}\n";
+        let p = parse_composite(log).expect("parse");
+        assert_eq!(
+            p.metrics
+                .iter()
+                .find(|(m, _)| m == "ops_sec")
+                .map(|(_, v)| *v),
+            Some(2.0)
+        );
+        // non-object JSON lines are skipped, not fatal
+        let log = "[1,2,3]\n{\"ops_sec\": 3.0, \"p50_ms\": 1.0, \"p99_ms\": 1.0}\n";
+        assert!(parse_composite(log).is_ok());
+        assert!(parse_composite("no json here\n").is_err());
+        assert!(parse_composite("").is_err());
     }
 }
 

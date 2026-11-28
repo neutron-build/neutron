@@ -41,11 +41,11 @@ use crate::params::Params;
 use crate::parse::{self, ParsedRun};
 use crate::podman;
 use crate::report;
-use crate::rows::{self, Ready, RowDef, Step, SystemDef, SystemKind};
+use crate::rows::{self, Ready, RowDef, Series, Step, SystemDef, SystemKind};
 use crate::stats;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// What a completed row run produced.
@@ -354,6 +354,12 @@ fn failure_message_tail(stderr: &[u8], log: &Path) -> String {
 }
 
 /// Context for one driver execution (keeps the argument list small).
+///
+/// `system` is the row's **first** system (card NB-1 Work 2): the
+/// `NB_CONTAINER`/`NB_PORT` the driver sees refer to it, and the
+/// composite driver and digest name the other two systems' ports and
+/// containers explicitly — they are fixed in the `SystemDef`s and
+/// recorded in provenance, so there is no env indirection to drift.
 struct ExecCtx<'a> {
     root: &'a Path,
     row: &'a RowDef,
@@ -362,14 +368,32 @@ struct ExecCtx<'a> {
     params: &'a Params,
 }
 
-/// Execute one driver script for one planned execution.
-fn exec_driver(
+/// One prepared driver invocation: the bash command with its full env
+/// contract, plus the log and metrics paths the runner owns.
+///
+/// Extracted from `exec_driver` (card NB-1 Work 3) so the crash probe
+/// can spawn the SAME driver shape — identical mode/series/index
+/// naming, identical env — without waiting for it: the probe-traffic
+/// child must see exactly the environment a measured execution sees.
+struct DriverInvocation {
+    /// The bash command running `driver.sh`, env fully set.
+    cmd: Command,
+    /// Log path (`NB_LOG`).
+    log: PathBuf,
+    /// Metrics path (`NB_METRICS`).
+    metrics_file: PathBuf,
+    /// Execution tag (series + mode + index) used in error messages.
+    tag: String,
+}
+
+/// Build one driver invocation for a (mode, series, index) execution.
+fn driver_invocation(
     ctx: &ExecCtx<'_>,
     mode: &str,
     series: &[(String, String)],
     index: usize,
     workdir: &Path,
-) -> Result<ParsedRun> {
+) -> Result<DriverInvocation> {
     let ExecCtx {
         root,
         row,
@@ -417,15 +441,31 @@ fn exec_driver(
     }
     let path = std::env::var("PATH").unwrap_or_default();
     cmd.env("PATH", format!("{}:{}", bin_dir.display(), path));
+    Ok(DriverInvocation {
+        cmd,
+        log,
+        metrics_file,
+        tag,
+    })
+}
 
-    let out = cmd.output().map_err(Error::Io)?;
+/// Execute one driver script for one planned execution.
+fn exec_driver(
+    ctx: &ExecCtx<'_>,
+    mode: &str,
+    series: &[(String, String)],
+    index: usize,
+    workdir: &Path,
+) -> Result<ParsedRun> {
+    let mut inv = driver_invocation(ctx, mode, series, index, workdir)?;
+    let out = inv.cmd.output().map_err(Error::Io)?;
     if !out.status.success() {
         return Err(Error::Command {
-            name: format!("driver {} [{tag}]", row.id),
+            name: format!("driver {} [{}]", ctx.row.id, inv.tag),
             status: out.status.code().unwrap_or(-1),
             // The driver tees its tool's output into NB_LOG, so an
             // empty stderr must not hide the reason (card B-0-F6).
-            stderr_tail: failure_message_tail(&out.stderr, &log),
+            stderr_tail: failure_message_tail(&out.stderr, &inv.log),
         });
     }
     if mode == "init" || mode == "reinit" {
@@ -433,7 +473,7 @@ fn exec_driver(
         // measurement; their evidence is the digest step that follows.
         return Ok(ParsedRun::default());
     }
-    parse_result(row, &log, &metrics_file)
+    parse_result(ctx.row, &inv.log, &inv.metrics_file)
 }
 
 fn parse_result(row: &RowDef, log: &Path, metrics_file: &Path) -> Result<ParsedRun> {
@@ -476,6 +516,7 @@ fn parse_result(row: &RowDef, log: &Path, metrics_file: &Path) -> Result<ParsedR
         rows::Parser::Sysbench => parse::parse_sysbench(&text),
         rows::Parser::Memtier => parse::parse_memtier(&text),
         rows::Parser::Speedtest1 => parse::parse_speedtest1(&text),
+        rows::Parser::Composite => parse::parse_composite(&text),
         rows::Parser::VectorSearch => Err(Error::Usage(
             "vector rows must write NB_METRICS json".into(),
         )),
@@ -661,6 +702,211 @@ fn parsed_to_metrics_value(p: &ParsedRun) -> Value {
     )
 }
 
+// ---- card NB-1 Work 3: the crash-consistency probe ----
+
+/// One action of the crash-consistency probe's execution plan.
+///
+/// Pure data: [`probe_plan`] builds the list, [`run_probe`] interprets
+/// it. The plan is built from the row and the params alone, so the
+/// sequencing rule — traffic, delay, SIGKILL every system in row
+/// order, wait for the traffic child, restart every system in row
+/// order, verify — is unit-tested without touching a container.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum ProbeAction {
+    /// Spawn `driver.sh` with `NB_MODE=probe-traffic` without waiting.
+    SpawnTraffic,
+    /// Let the traffic run for this many seconds before the kill.
+    Wait {
+        /// Seconds of traffic before the crash.
+        secs: u64,
+    },
+    /// SIGKILL one system's container (the crash).
+    Kill {
+        /// Which system of the row is being killed.
+        system: &'static str,
+        /// The container to kill.
+        container: String,
+        /// The signal — always `SIGKILL`: a container SIGKILL is the
+        /// probe's defined crash (a graceful stop is not a crash).
+        signal: &'static str,
+    },
+    /// Wait for the traffic child to exit and record its exit code.
+    WaitTrafficExit,
+    /// Restart one system (readiness wait included).
+    Restart {
+        /// Which system of the row is being restarted.
+        system: &'static str,
+    },
+    /// Execute the driver with `NB_MODE=probe-verify`.
+    Verify,
+}
+
+/// The probe's execution plan (card NB-1 Work 3), in order:
+/// [`SpawnTraffic`], [`Wait`] for `p.comp_crash_delay_s` seconds,
+/// [`Kill`] with SIGKILL for each system in row order,
+/// [`WaitTrafficExit`], [`Restart`] for each system in row order,
+/// [`Verify`].
+///
+/// Only Server systems have containers to kill and restart; a row of
+/// transient systems would have nothing to crash, and the composite
+/// row's three systems are all servers.
+pub(crate) fn probe_plan(row: &RowDef, p: &Params) -> Vec<ProbeAction> {
+    // (system name, container) for every Server system of the row,
+    // in row order — one place, so the Kill and Restart loops cannot
+    // disagree about which systems the stack crashes.
+    let servers: Vec<(&'static str, String)> = row
+        .systems
+        .iter()
+        .filter_map(|name| {
+            let sys = SystemDef::find(name)?;
+            (sys.kind == SystemKind::Server).then(|| (*name, sys.container()))
+        })
+        .collect();
+    let mut out = Vec::with_capacity(2 + 2 * servers.len() + 2);
+    out.push(ProbeAction::SpawnTraffic);
+    out.push(ProbeAction::Wait {
+        secs: p.comp_crash_delay_s,
+    });
+    for (name, container) in &servers {
+        out.push(ProbeAction::Kill {
+            system: name,
+            container: container.clone(),
+            signal: "SIGKILL",
+        });
+    }
+    out.push(ProbeAction::WaitTrafficExit);
+    for (name, _) in &servers {
+        out.push(ProbeAction::Restart { system: name });
+    }
+    out.push(ProbeAction::Verify);
+    out
+}
+
+/// What one probe run produced.
+struct ProbeOutcome {
+    /// Exit code of the probe-traffic child. The crash is expected, so
+    /// the child's job is to record its ledger and exit 0; a non-zero
+    /// exit is a driver error and fails the row.
+    traffic_exit: i32,
+    /// The parsed probe-verify execution (the verifier's metrics JSON).
+    verify: ParsedRun,
+}
+
+/// Execute the probe plan for a row (card NB-1 Work 3).
+///
+/// The traffic child is spawned through the same
+/// [`driver_invocation`] a measured execution uses — same env, same
+/// tag naming — with its stdout/stderr discarded: the driver tees the
+/// client's output into `NB_LOG` itself, and the log plus the ledger
+/// in `NB_OUT` are the evidence. The kill goes through the same
+/// [`podman::podman`] wrapper every other podman call uses (§5.2
+/// rule 1).
+fn run_probe(
+    ctx: &ExecCtx<'_>,
+    images: &[(&'static str, String)],
+    workdir: &Path,
+) -> Result<ProbeOutcome> {
+    let mut traffic_child: Option<std::process::Child> = None;
+    let mut traffic_exit: i32 = 0;
+    let mut verify = ParsedRun::default();
+    for action in probe_plan(ctx.row, ctx.params) {
+        match action {
+            ProbeAction::SpawnTraffic => {
+                let mut inv = driver_invocation(ctx, "probe-traffic", &[], 0, workdir)?;
+                let child = inv
+                    .cmd
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .map_err(Error::Io)?;
+                traffic_child = Some(child);
+            }
+            ProbeAction::Wait { secs } => {
+                std::thread::sleep(Duration::from_secs(secs));
+            }
+            ProbeAction::Kill {
+                container, signal, ..
+            } => {
+                podman::podman(&["kill", "--signal", signal, &container])?;
+            }
+            ProbeAction::WaitTrafficExit => {
+                let mut child = traffic_child
+                    .take()
+                    .ok_or_else(|| Error::Usage("probe plan waits before spawning".into()))?;
+                let status = child.wait().map_err(Error::Io)?;
+                traffic_exit = status.code().unwrap_or(-1);
+                if traffic_exit != 0 {
+                    return Err(Error::Command {
+                        name: format!("probe-traffic {} [probe-traffic-0]", ctx.row.id),
+                        status: traffic_exit,
+                        stderr_tail: probe_traffic_tail(workdir),
+                    });
+                }
+            }
+            ProbeAction::Restart { system } => {
+                let sys = SystemDef::find(system)
+                    .ok_or_else(|| Error::Usage(format!("unknown system {system}")))?;
+                let image = images
+                    .iter()
+                    .find(|(n, _)| *n == system)
+                    .map(|(_, pin)| pin.as_str())
+                    .ok_or_else(|| Error::Usage(format!("no image pin for {system}")))?;
+                start_system(ctx.root, sys, image, None)?;
+            }
+            ProbeAction::Verify => {
+                verify = exec_driver(ctx, "probe-verify", &[], 0, workdir)?;
+            }
+        }
+    }
+    Ok(ProbeOutcome {
+        traffic_exit,
+        verify,
+    })
+}
+
+/// Error tail for a failed probe-traffic child: the child's stderr was
+/// discarded (the driver tees into `NB_LOG`), so the log's tail is the
+/// only evidence of why the driver failed (same fallback as
+/// [`failure_message_tail`], for a command whose stderr cannot be
+/// captured).
+fn probe_traffic_tail(workdir: &Path) -> String {
+    let log = workdir.join("probe-traffic-0.log");
+    match std::fs::read(&log) {
+        Ok(bytes) => {
+            let t = crate::podman::stderr_tail(&bytes);
+            if t.trim().is_empty() {
+                format!("no stderr; log {} is empty", log.display())
+            } else {
+                format!("no stderr; tail of {}:\n{}", log.display(), t.trim_end())
+            }
+        }
+        Err(e) => format!("no stderr; log {} unreadable: {e}", log.display()),
+    }
+}
+
+/// Append one parsed execution to its (series, mode) group, creating
+/// the group on its first member.
+///
+/// The warm-run statistics select groups by mode `"run"` (§5.2 rule
+/// 5); probe executions are recorded under mode `"probe-verify"` and
+/// can therefore never join the warm statistics (card NB-1: probe
+/// executions are not measurements).
+fn record_execution(
+    executions: &mut Vec<(Series, &'static str, Vec<ParsedRun>)>,
+    series: Series,
+    mode: &'static str,
+    parsed: ParsedRun,
+) {
+    if let Some(entry) = executions
+        .iter_mut()
+        .find(|(s, m, _)| *m == mode && s == &series)
+    {
+        entry.2.push(parsed);
+    } else {
+        executions.push((series, mode, vec![parsed]));
+    }
+}
+
 /// The end-of-row load rule (escalation nv3-B-0-esc-1, rework round 4
 /// item a): `load1` at results-write time strictly above the host CPU
 /// count — the same comparison the chain scripts apply at row start —
@@ -708,9 +954,29 @@ pub fn run_row(
     tag: Option<&str>,
 ) -> Result<RunOutcome> {
     let row = RowDef::find(row_id).ok_or_else(|| Error::UnknownRow(row_id.into()))?;
-    let system = SystemDef::find(row.system)
-        .ok_or_else(|| Error::Usage(format!("unknown system {}", row.system)))?;
-    let image = read_image_pin(root, system)?;
+    // Every system of the row, in row order: a multi-system row (the
+    // composite stack, card NB-1 Work 2) starts and stops all of them.
+    let row_systems: Vec<&'static SystemDef> = row
+        .systems
+        .iter()
+        .map(|name| {
+            SystemDef::find(name).ok_or_else(|| Error::Usage(format!("unknown system {name}")))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let images: Vec<(&'static str, String)> = row_systems
+        .iter()
+        .map(|s| Ok((s.name, read_image_pin(root, s)?)))
+        .collect::<Result<Vec<_>>>()?;
+    // The row's FIRST system backs NB_CONTAINER/NB_PORT (card NB-1
+    // Work 2); the composite driver and digest name the other ports
+    // explicitly, and every system's port lands in provenance.
+    let system = row_systems
+        .first()
+        .ok_or_else(|| Error::Usage(format!("row {} has no systems", row.id)))?;
+    let first_image = images
+        .first()
+        .map(|(_, pin)| pin.as_str())
+        .ok_or_else(|| Error::Usage(format!("row {} has no image pins", row.id)))?;
     let date = utc_date();
     let smoke = tag == Some("smoke");
     let results_dir = if smoke {
@@ -760,26 +1026,40 @@ pub fn run_row(
         }
     }
 
-    stop_system(system);
+    for sys in &row_systems {
+        stop_system(sys);
+    }
 
     let mut digest_records: Vec<(String, Value)> = Vec::new();
     let mut voided = false;
     /// One (series, mode) group and its parsed executions.
     type Executions = Vec<(Vec<(String, String)>, &'static str, Vec<ParsedRun>)>;
     let mut executions: Executions = Vec::new();
+    // The probe's traffic-child exit code, when the row ran one.
+    let mut probe_traffic_exit: Option<i32> = None;
 
     let exec_ctx = ExecCtx {
         root,
         row,
         system,
-        image: &image,
+        image: first_image,
         params,
     };
 
     for step in rows::plan(row, params) {
         match step {
-            Step::Start { variant } => {
-                start_system(root, system, &image, variant.as_deref())?;
+            Step::Start {
+                system: name,
+                variant,
+            } => {
+                let sys = SystemDef::find(name)
+                    .ok_or_else(|| Error::Usage(format!("unknown system {name}")))?;
+                let image = images
+                    .iter()
+                    .find(|(n, _)| *n == name)
+                    .map(|(_, pin)| pin.as_str())
+                    .ok_or_else(|| Error::Usage(format!("no image pin for {name}")))?;
+                start_system(root, sys, image, variant.as_deref())?;
             }
             Step::Exec {
                 mode,
@@ -787,14 +1067,7 @@ pub fn run_row(
                 index,
             } => {
                 let parsed = exec_driver(&exec_ctx, mode, &series, index, &workdir)?;
-                if let Some(entry) = executions
-                    .iter_mut()
-                    .find(|(s, m, _)| *m == mode && s == &series)
-                {
-                    entry.2.push(parsed);
-                } else {
-                    executions.push((series, mode, vec![parsed]));
-                }
+                record_execution(&mut executions, series, mode, parsed);
             }
             Step::Digest { phase, strict } => {
                 let digest_ctx = DigestCtx {
@@ -824,9 +1097,20 @@ pub fn run_row(
                     break;
                 }
             }
+            Step::CrashProbe => {
+                let outcome = run_probe(&exec_ctx, &images, &workdir)?;
+                // The probe's executions are recorded in the results
+                // but excluded from the warm-run statistics: the group
+                // is mode "probe-verify", which the warm stats never
+                // select (card NB-1 Work 3).
+                record_execution(&mut executions, Vec::new(), "probe-verify", outcome.verify);
+                probe_traffic_exit = Some(outcome.traffic_exit);
+            }
         }
     }
-    stop_system(system);
+    for sys in &row_systems {
+        stop_system(sys);
+    }
 
     // Cross-run digest equality: when the tool itself prints a per-run
     // content digest (speedtest1 --verify Verification Hash), every run
@@ -936,9 +1220,37 @@ pub fn run_row(
             .collect(),
     );
 
+    // The probe's own execution record (card NB-1 Work 3): the
+    // probe-verify group holds the verifier's metrics (violations and
+    // its kinds); the warm statistics above never select mode
+    // "probe-verify", so these numbers are evidence, not measurements.
+    let probe_value = {
+        let group = executions
+            .iter()
+            .find(|(s, m, _)| s.is_empty() && *m == "probe-verify")
+            .and_then(|(_, _, runs)| runs.first());
+        match (probe_traffic_exit, group) {
+            (Some(exit), Some(run)) => Value::obj(vec![
+                ("mode", Value::s("probe-verify")),
+                ("traffic_exit", Value::n(exit as f64)),
+                ("metrics", parsed_to_metrics_value(run)),
+            ]),
+            _ => Value::Null,
+        }
+    };
+
     let results = Value::obj(vec![
         ("row", Value::s(row.id)),
-        ("system", Value::s(system.name)),
+        (
+            "system",
+            Value::s(
+                &row_systems
+                    .iter()
+                    .map(|s| s.name)
+                    .collect::<Vec<_>>()
+                    .join(","),
+            ),
+        ),
         ("date", Value::s(&date)),
         ("tag", Value::s(tag.unwrap_or(""))),
         ("params", params_obj),
@@ -956,8 +1268,15 @@ pub fn run_row(
                     load_at_end.clone(),
                 ),
                 (
+                    // every system of the row (§5.2 rule 6): the
+                    // composite stack's three pins are all recorded
                     "images",
-                    Value::Obj(vec![(system.name.to_string(), Value::s(&image))]),
+                    Value::Obj(
+                        images
+                            .iter()
+                            .map(|(name, pin)| (name.to_string(), Value::s(pin)))
+                            .collect(),
+                    ),
                 ),
                 (
                     "limits",
@@ -967,6 +1286,27 @@ pub fn run_row(
                         ("network", Value::s("host")),
                         ("volume", Value::s(system.volume)),
                     ]),
+                ),
+                (
+                    // The stack's per-system config (card NB-1: the
+                    // composite driver's non-first ports are fixed in
+                    // the SystemDefs and recorded here): name, host
+                    // port, volume, memory and cpu limits per system.
+                    "systems",
+                    Value::Arr(
+                        row_systems
+                            .iter()
+                            .map(|s| {
+                                Value::obj(vec![
+                                    ("name", Value::s(s.name)),
+                                    ("port", Value::n(s.port() as f64)),
+                                    ("volume", Value::s(s.volume)),
+                                    ("memory", Value::s(s.mem_limit)),
+                                    ("cpus", Value::s(s.cpus)),
+                                ])
+                            })
+                            .collect(),
+                    ),
                 ),
                 ("versions", Value::s(versions.trim())),
                 (
@@ -984,6 +1324,7 @@ pub fn run_row(
         ("digest", digest_obj),
         ("anomalies", Value::Arr(anomalies)),
         ("series", Value::Arr(series_out)),
+        ("probe", probe_value),
     ]);
 
     let file_name = if smoke {
@@ -1355,6 +1696,162 @@ mod tests {
         std::fs::write(&empty, "").expect("write empty log");
         let msg = failure_message_tail(b"", &empty);
         assert_eq!(msg, format!("no stderr; log {} is empty", empty.display()));
+    }
+
+    // ---- card NB-1: the crash probe plan and the execution groups ----
+
+    #[test]
+    fn probe_plan_kills_and_restarts_every_system_in_row_order() {
+        // Card NB-1 Work 3's sequence, pinned: traffic, the delay from
+        // comp_crash_delay_s, SIGKILL per system in row order, wait
+        // for the traffic child, restart per system in row order,
+        // verify. KILL-GRACEFUL (stopping the units instead of
+        // SIGKILL) fails the signal assertion; RESTART-DROPPED (a
+        // missing system restart) fails the order assertion.
+        let row = RowDef::find("composite-stack").expect("row");
+        let p = Params::with_overrides(&[("comp_crash_delay_s", "3")]).expect("overrides");
+        let plan = probe_plan(row, &p);
+        let kill = |a: &ProbeAction| match a {
+            ProbeAction::Kill {
+                system,
+                container,
+                signal,
+            } => Some((*system, container.clone(), *signal)),
+            _ => None,
+        };
+        let restart = |a: &ProbeAction| match a {
+            ProbeAction::Restart { system } => Some(*system),
+            _ => None,
+        };
+        assert!(matches!(plan.first(), Some(ProbeAction::SpawnTraffic)));
+        assert_eq!(
+            plan.iter().skip(1).find_map(|a| match a {
+                ProbeAction::Wait { secs } => Some(*secs),
+                _ => None,
+            }),
+            Some(3),
+            "the wait carries comp_crash_delay_s"
+        );
+        let kills: Vec<_> = plan.iter().filter_map(kill).collect();
+        assert_eq!(
+            kills,
+            vec![
+                (
+                    "compositepg17",
+                    "nbench-compositepg17".to_string(),
+                    "SIGKILL"
+                ),
+                (
+                    "compositeredis7",
+                    "nbench-compositeredis7".to_string(),
+                    "SIGKILL"
+                ),
+                (
+                    "compositeqdrant",
+                    "nbench-compositeqdrant".to_string(),
+                    "SIGKILL"
+                ),
+            ],
+            "one SIGKILL per system, in row order"
+        );
+        let restarts: Vec<&'static str> = plan.iter().filter_map(restart).collect();
+        assert_eq!(
+            restarts,
+            vec!["compositepg17", "compositeredis7", "compositeqdrant"],
+            "one restart per system, in row order, after the traffic wait"
+        );
+        // the full ordering, as one pinned sequence
+        let kinds: Vec<&str> = plan
+            .iter()
+            .map(|a| match a {
+                ProbeAction::SpawnTraffic => "spawn",
+                ProbeAction::Wait { .. } => "wait",
+                ProbeAction::Kill { .. } => "kill",
+                ProbeAction::WaitTrafficExit => "exit",
+                ProbeAction::Restart { .. } => "restart",
+                ProbeAction::Verify => "verify",
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                "spawn", "wait", "kill", "kill", "kill", "exit", "restart", "restart", "restart",
+                "verify"
+            ]
+        );
+        // a row without a probe still gets a plan when asked — the
+        // runner only asks for probe rows — and a single-system row
+        // kills and restarts exactly its own system.
+        let kv = RowDef::find("kv-memtier-redis7").expect("row");
+        let plan = probe_plan(kv, &Params::default());
+        let kills: Vec<_> = plan.iter().filter_map(kill).collect();
+        assert_eq!(
+            kills,
+            vec![("redis7", "nbench-redis7".to_string(), "SIGKILL")]
+        );
+    }
+
+    #[test]
+    fn probe_verify_executions_group_apart_from_warm_runs() {
+        // Card NB-1 mutant PROBE-IN-STATS (probe-verify executions
+        // counted among the warm runs): the (series, mode) grouping
+        // must put a probe-verify execution in its OWN group, where
+        // the warm-run selection (mode "run") can never find it, and
+        // the row's series aggregation must not gain a warm run from
+        // it. The probe's traffic_exit is recorded next to the group.
+        /// One (series, mode) group and its parsed executions (the
+        /// runner's own Executions type, restated for the test).
+        type Executions = Vec<(Vec<(String, String)>, &'static str, Vec<ParsedRun>)>;
+        let mut executions: Executions = Vec::new();
+        record_execution(
+            &mut executions,
+            vec![],
+            "probe-verify",
+            ParsedRun {
+                metrics: vec![("violations".to_string(), 3.0)],
+                digest: None,
+            },
+        );
+        // a warm run of the same (empty) series goes to its own group
+        record_execution(
+            &mut executions,
+            vec![],
+            "run",
+            ParsedRun {
+                metrics: vec![("ops_sec".to_string(), 50.0)],
+                digest: None,
+            },
+        );
+        // a second probe-verify joins the probe group
+        record_execution(
+            &mut executions,
+            vec![],
+            "probe-verify",
+            ParsedRun {
+                metrics: vec![("violations".to_string(), 3.0)],
+                digest: None,
+            },
+        );
+        assert_eq!(executions.len(), 2, "two groups: probe-verify and run");
+        let probe_group = executions
+            .iter()
+            .find(|(s, m, _)| s.is_empty() && *m == "probe-verify")
+            .expect("the probe-verify group exists");
+        assert_eq!(probe_group.2.len(), 2, "probe executions group together");
+        // the warm-run selection the results writer uses: mode "run"
+        // only — the probe group's executions never join it
+        let warm: Vec<&ParsedRun> = executions
+            .iter()
+            .filter(|(s, m, _)| s.is_empty() && *m == "run")
+            .flat_map(|(_, _, runs)| runs.iter())
+            .collect();
+        assert_eq!(warm.len(), 1, "exactly the one warm run");
+        assert!(
+            !warm
+                .iter()
+                .any(|r| r.metrics.iter().any(|(k, _)| k == "violations")),
+            "a violations metric must never land in the warm statistics"
+        );
     }
 
     // ---- card B-0-F7-F1: one build profile for all rows (J5) ----

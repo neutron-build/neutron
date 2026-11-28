@@ -17,6 +17,9 @@ bench/nbench/
                        variants (durability pairs), vendor tuning
                        sources; client-tool images (sysbenchcli,
                        ycsbcli) build the load generators here
+  systems/compositeclient/  the composite row's app-glue client image
+                       (pinned python:3.12-slim + hashed psycopg set,
+                       card NB-1)
   workloads/<row>/     driver.sh (one execution), digest.sh (result-set
                        hash), prepare.sh (client images / datasets),
                        smoke.sh (tagged-smoke structural check,
@@ -34,6 +37,11 @@ Rows: `oltp-pgbench-pg17`, `oltp-sysbench-pg17`,
 `kv-memtier-dragonfly`, `embedded-duckdb-tpch1` (card NB-3).
 Systems: `postgres17`, `pgvector17`, `valkey8`, `redis7`, `qdrant`,
 `sqlite` (B-0); `mysql84`, `dragonfly`, `duckdb` (NB-3).
+
+The composite row (`composite-stack`, card NB-1) runs three systems
+concurrently — `compositepg17` (5434), `compositeredis7` (6381) and
+`compositeqdrant` (6334) — behind the app-glue client, and ends with a
+crash-consistency probe (see `workloads/composite-stack/README.md`).
 
 ## Usage
 

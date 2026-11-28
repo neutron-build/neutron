@@ -81,6 +81,21 @@ pub struct Params {
     /// 5): `CALL dbgen(sf=...)`. Default 1 per PLAN-v3 §5.1's embedded
     /// row ("embedded TPC-H SF1").
     pub tpch_sf: u64,
+    /// composite-stack: transactions per client execution (card NB-1
+    /// Work 7; the smoke form runs 200, §7.7.4).
+    pub comp_transactions: u64,
+    /// composite-stack: embedding dimension of the deterministic
+    /// transaction stream.
+    pub comp_dim: u64,
+    /// composite-stack: every Nth transaction also runs the join query
+    /// (filtered vector search + SQL `id = ANY(...)`).
+    pub query_every: u64,
+    /// composite-stack: top-k of the Qdrant filtered search leg of the
+    /// join query.
+    pub comp_join_limit: u64,
+    /// composite-stack: seconds of traffic before the crash probe
+    /// SIGKILLs the stack (card NB-1 Work 3).
+    pub comp_crash_delay_s: u64,
 }
 
 impl Default for Params {
@@ -120,6 +135,11 @@ impl Default for Params {
             queries: 10_000,
             st_size: 10_000,
             tpch_sf: 1,
+            comp_transactions: 10_000,
+            comp_dim: 128,
+            query_every: 10,
+            comp_join_limit: 10,
+            comp_crash_delay_s: 5,
         }
     }
 }
@@ -175,6 +195,11 @@ impl Params {
             "queries" => self.queries = parse_u64(v)?,
             "st_size" => self.st_size = parse_u64(v)?,
             "tpch_sf" => self.tpch_sf = parse_u64(v)?,
+            "comp_transactions" => self.comp_transactions = parse_u64(v)?,
+            "comp_dim" => self.comp_dim = parse_u64(v)?,
+            "query_every" => self.query_every = parse_u64(v)?,
+            "comp_join_limit" => self.comp_join_limit = parse_u64(v)?,
+            "comp_crash_delay_s" => self.comp_crash_delay_s = parse_u64(v)?,
             _ => return Err(Error::Usage(format!("unknown parameter {k}"))),
         }
         Ok(())
@@ -217,6 +242,17 @@ impl Params {
             ("queries".into(), self.queries.to_string()),
             ("st_size".into(), self.st_size.to_string()),
             ("tpch_sf".into(), self.tpch_sf.to_string()),
+            (
+                "comp_transactions".into(),
+                self.comp_transactions.to_string(),
+            ),
+            ("comp_dim".into(), self.comp_dim.to_string()),
+            ("query_every".into(), self.query_every.to_string()),
+            ("comp_join_limit".into(), self.comp_join_limit.to_string()),
+            (
+                "comp_crash_delay_s".into(),
+                self.comp_crash_delay_s.to_string(),
+            ),
         ]
     }
 }
@@ -339,5 +375,59 @@ mod tests {
         assert!(p.set("nope", "1").is_err());
         assert!(p.set("runs", "five").is_err());
         assert!(p.set("clients", "1,,2").is_err());
+        assert!(p.set("comp_transactions", "many").is_err());
+        assert!(p.set("comp_dim", "").is_err());
+    }
+
+    #[test]
+    fn composite_params_default_round_trip() {
+        // Card NB-1 Work 7: the composite row's knobs are named
+        // parameters with documented defaults, overridable by --set,
+        // and serialized into the results JSON (§5.2 rule 6).
+        let p = Params::default();
+        assert_eq!(p.comp_transactions, 10_000);
+        assert_eq!(p.comp_dim, 128);
+        assert_eq!(p.query_every, 10);
+        assert_eq!(p.comp_join_limit, 10);
+        assert_eq!(p.comp_crash_delay_s, 5);
+        let pairs = p.to_pairs();
+        for (k, want) in [
+            ("comp_transactions", "10000"),
+            ("comp_dim", "128"),
+            ("query_every", "10"),
+            ("comp_join_limit", "10"),
+            ("comp_crash_delay_s", "5"),
+        ] {
+            assert_eq!(
+                pairs
+                    .iter()
+                    .find(|(key, _)| key == k)
+                    .map(|(_, v)| v.as_str()),
+                Some(want),
+                "default {k} must round-trip through to_pairs"
+            );
+        }
+        // overrides apply and survive a re-serialization
+        let p = Params::with_overrides(&[
+            ("comp_transactions", "200"),
+            ("comp_dim", "8"),
+            ("query_every", "10"),
+            ("comp_join_limit", "3"),
+            ("comp_crash_delay_s", "3"),
+        ])
+        .expect("overrides");
+        assert_eq!(p.comp_transactions, 200);
+        assert_eq!(p.comp_dim, 8);
+        assert_eq!(p.query_every, 10);
+        assert_eq!(p.comp_join_limit, 3);
+        assert_eq!(p.comp_crash_delay_s, 3);
+        let pairs = p.to_pairs();
+        assert_eq!(
+            pairs
+                .iter()
+                .find(|(k, _)| k == "comp_transactions")
+                .map(|(_, v)| v.as_str()),
+            Some("200")
+        );
     }
 }
