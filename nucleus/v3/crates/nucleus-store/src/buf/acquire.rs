@@ -548,15 +548,25 @@ impl<H: File, P: Primitives> Pool<H, P> {
     /// the same hold, and returns [`StoreError::Stopped`].
     fn wait_unheld(&self, g1: u64, key: PageKey) -> Result<(), StoreError> {
         let mut t = self.own(self.lock_table())?;
+        let mut stopped = None;
         loop {
-            if t.unheld_events != g1 || self.poison.class().is_some() {
+            // The mark is read once per round, under the mutex.
+            if let Some(class) = self.poison.class() {
+                stopped = Some(StoreError::Stopped(class));
+                break;
+            }
+            if t.unheld_events != g1 {
                 break;
             }
             t.park(HookPoint::UnpinParked, key, NO_FRAME);
             t = self.wait_for_unheld(t)?;
         }
+        // The waiter deregisters under the same hold, on either exit.
         t.unpin_waiters = t.unpin_waiters.saturating_sub(1);
         drop(t);
-        self.poison.check()
+        match stopped {
+            Some(stopped) => Err(stopped),
+            None => Ok(()),
+        }
     }
 }

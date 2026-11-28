@@ -305,9 +305,10 @@ impl<P: Primitives> SlotAlloc<P> {
     /// the file first if none is free (S2). The slot hook fires with the
     /// slot after the mutex is released and before the slot is returned.
     ///
-    /// Card A-3c-B: the mark is checked before the call, again under the
-    /// mutex, again immediately before the growth's `set_len` (§9.2 item 5)
-    /// and again once the slot is taken, when it is given back on a mark.
+    /// Card A-3c-B: the mark is checked before the call, again immediately
+    /// before the growth's `set_len` (§9.2 item 5) and again once the slot
+    /// is taken (the call's one after-check), when it is given back on a
+    /// mark.
     ///
     /// # Errors
     /// [`StoreError::Env`] (58030, 53100) if `set_len` fails;
@@ -321,8 +322,6 @@ impl<P: Primitives> SlotAlloc<P> {
         self.poison.check()?;
         let slot = {
             let mut s = self.own(self.lock())?;
-            // Work 5: after the mutex is held.
-            self.poison.check()?;
             let taken = match Self::take_lowest(&mut s).map_err(|e| self.raise(e))? {
                 Some(slot) => slot,
                 None => {

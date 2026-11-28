@@ -641,7 +641,9 @@ fn pool_starved_all_dirty() {
     let got = pool.reserve().map_err(text);
     assert_eq!(
         got.err().as_deref(),
-        Some("buffer pool starved: no unpinned frame after two clock sweeps")
+        // Card A-3c-B (follow-up A-3b-0-F3): the text says no frame can be
+        // evicted.
+        Some("buffer pool starved: no frame is free and none can be evicted")
     );
     assert_eq!(log.since(0, SweepEnded).len(), 1);
     // `try_reserve()`: one more, then `None`.

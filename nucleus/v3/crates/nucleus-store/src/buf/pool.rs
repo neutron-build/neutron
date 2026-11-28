@@ -1428,13 +1428,19 @@ impl<H: File, P: Primitives> Pool<H, P> {
                         // Card A-3c-B, Work 6: the mark is in the predicate,
                         // tested under the mutex on every wake, and the park
                         // report fires under it, immediately before the wait.
-                        while t.meta(f).map_err(raise)?.state == FrameState::Loading
-                            && self.poison.class().is_none()
+                        // The mark is in the predicate, read once per round
+                        // under the mutex: before each park and after each
+                        // wake. The class a round found is kept, so no
+                        // second read is made.
+                        let mut stopped = self.poison.class().map(StoreError::Stopped);
+                        while stopped.is_none()
+                            && t.meta(f).map_err(raise)?.state == FrameState::Loading
                         {
                             t.park(HookPoint::LoadParked, key, f);
                             t = self.wait(t)?;
+                            stopped = self.poison.class().map(StoreError::Stopped);
                         }
-                        if let Err(stopped) = self.poison.check() {
+                        if let Some(stopped) = stopped {
                             // The mark was made: the waiter undoes what it
                             // registered, as the Orphan path below does, and
                             // returns the error. A `Loading` frame keeps its
@@ -1946,7 +1952,9 @@ impl<H: File, P: Primitives> Pool<H, P> {
         epoch: u32,
     ) -> Result<CreateOutcome<'p, H, P>, StoreError> {
         // Work 5: before anything is touched. A refused call hands its
-        // reservation back to the free list by the reservation's drop.
+        // reservation back to the free list by the reservation's drop. The
+        // call's one after-check is in C4, once the latch and the count are
+        // both held.
         self.poison.check()?;
         // C1.
         if !res.is_of(self) {
@@ -1963,14 +1971,12 @@ impl<H: File, P: Primitives> Pool<H, P> {
 
         // C2: latch and initialise the reserved frame, out of the table
         // (only a `try_victim`, which backs off from a Reserved frame, can
-        // hold its latch). Work 5: the latch is checked again once it is
-        // held, and given back with the reservation on a mark.
+        // hold its latch, so it never waits). Work 5: what the call
+        // acquires is checked again once it is all held, under C4's hold of
+        // the table mutex and before the frame is published, and given back
+        // on a mark (below).
         let r = res.frame();
         let mut c = self.own(self.latch(r)?.exclusive(self, || {}))?;
-        if let Err(stopped) = self.poison.check() {
-            drop(c);
-            return Err(stopped);
-        }
         init_page(&mut c, kind, id, epoch).map_err(|e| self.raise_own(e))?;
 
         // C3.
@@ -2146,18 +2152,24 @@ impl<H: File, P: Primitives> Pool<H, P> {
         self.fire(HookPoint::LoadWaiting, key, f);
         let mut t = self.own(self.lock_table())?;
         // Work 6: the mark is in the predicate, tested under the mutex on
-        // every wake, and the park report fires under it, immediately
-        // before the wait.
-        while loading_frame(&t, key)
-            .map_err(|e| self.raise_own(e))?
-            .is_some()
-            && self.poison.class().is_none()
+        // every entry into the wait and on every wake, and the park report
+        // fires under it, immediately before the wait. The mark is read
+        // once per round.
+        let mut stopped = self.poison.class().map(StoreError::Stopped);
+        while stopped.is_none()
+            && loading_frame(&t, key)
+                .map_err(|e| self.raise_own(e))?
+                .is_some()
         {
             t.park(HookPoint::LoadParked, key, NO_FRAME);
             t = self.wait(t)?;
+            stopped = self.poison.class().map(StoreError::Stopped);
         }
         drop(t);
-        self.poison.check()
+        match stopped {
+            Some(stopped) => Err(stopped),
+            None => Ok(()),
+        }
     }
 
     /// Take frame `f` as an eviction victim if it is `Resident` with no pin

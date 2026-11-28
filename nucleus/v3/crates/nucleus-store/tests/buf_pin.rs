@@ -16,6 +16,13 @@
 //! `FrameInfo` and `PoolStats` literals, which name the reference bit and the
 //! acquisition's counters; and the pools of fewer frames than §5.4's minimum,
 //! which open through the test-only constructor with every assertion kept.
+//!
+//! Card A-3c-B (fail-stop, S-STORE §9.2) restructures the cases that went on
+//! after an `Invalid`, which is now a poisoning XX000: each case runs on its
+//! own fresh fixture, keeps every assertion it had, and adds the error's
+//! class, the pool's, and one later acquisition that answers `Stopped`. A
+//! `Corrupt` or a failed read in a client's pin poisons nothing (§9.2:
+//! "Client reads never poison"), so those tests go on as before.
 
 mod buf_support;
 
@@ -34,6 +41,7 @@ use nucleus_store::buf::{
 use nucleus_store::map::{self, Radix};
 use nucleus_store::meta::Ref;
 use nucleus_store::page::{self, Kind};
+use nucleus_store::poison::Sqlstate;
 
 const L1: PageKey = PageKey::Lpid(1);
 const L2: PageKey = PageKey::Lpid(2);
@@ -71,6 +79,32 @@ macro_rules! error {
         }
     };
 }
+
+/// Whether `r` is the answer of an acquisition on a poisoned pool,
+/// `Err(Stopped(InternalError))` (card A-3c-B): the class of every `Invalid`.
+fn is_stopped<T>(r: &Result<T, StoreError>) -> bool {
+    matches!(r, Err(StoreError::Stopped(c)) if *c == Sqlstate::InternalError)
+}
+
+/// The class of an `Err`, as `StoreError::sqlstate` gives it.
+fn class_of<T>(r: &Result<T, StoreError>) -> Option<Sqlstate> {
+    r.as_ref().err().map(StoreError::sqlstate)
+}
+
+/// A refused reference for `mark_written`, from the one that would be
+/// accepted.
+type BadHome = fn(Ref) -> Ref;
+
+/// A call on a pool that takes a frame id: what `range_checks` refuses.
+type FrameCall = fn(&Pool<FaultFile>) -> Result<(), StoreError>;
+
+/// A call on a pool that needs the test map and a frame id: what
+/// `pin_count_overflow` refuses.
+type KeyedCall = fn(&Pool<FaultFile>, &TestMap, FrameId) -> Result<(), StoreError>;
+
+/// A call on a pool that needs the test map and a page key: what `key_rules`
+/// refuses.
+type KeyedPageCall = fn(&Pool<FaultFile>, &TestMap, PageKey) -> Result<(), StoreError>;
 
 /// A frame that is `Free` in `pool`.
 fn free_frame(pool: &Pool<FaultFile>) -> Result<FrameId, StoreError> {
@@ -402,7 +436,10 @@ fn create_outcomes() {
         assert_eq!(c[16..20], 2u32.to_le_bytes());
         assert_eq!(pool.stats().unwrap().free, free);
     }
-    // (d) refused creations return their reservation.
+    // (d) refused creations return their reservation. Card A-3c-B (Work
+    // 14): each refusal is XX000 and poisons the pool, so each of the three
+    // `create` calls has its own fresh fixture, and ends with `reserve()`
+    // answering `Stopped(InternalError)`.
     for (key, kind) in [
         (PageKey::Lpid(0), Kind::Leaf),
         (PageKey::Lpid(3), Kind::MapLeaf),
@@ -412,6 +449,11 @@ fn create_outcomes() {
         let free = pool.stats().unwrap().free;
         let e = error!(pool.create(pool.reserve().unwrap(), key, kind, 1));
         assert!(matches!(e, StoreError::Invalid(_)), "{e:?}");
+        assert_eq!(class_of::<()>(&Err(e)), Some(Sqlstate::InternalError));
+        assert_eq!(pool.stats().unwrap().free, free);
+        assert_eq!(pool.poison().class(), Some(Sqlstate::InternalError));
+        let later = pool.reserve().map(|_| ());
+        assert!(is_stopped(&later), "reserve after the refusal: {later:?}");
         assert_eq!(pool.stats().unwrap().free, free);
     }
     // (e) every frame pinned: no frame to take without a wait. Card A-3b-0
@@ -522,82 +564,172 @@ fn remove_rules() {
 
 #[test]
 fn mark_written_checks() {
-    let (_file, _map, pool) = fixture(2).unwrap();
-    let mut c = created!(pool.create(pool.reserve().unwrap(), PageKey::Lpid(3), Kind::Leaf, 1));
-    c[MARK] = 0x33;
-    c.mark_dirty(1).unwrap();
-    let crc = page::seal(&mut c).unwrap();
+    // Card A-3c-B (Work 14): each refused reference on its own fresh fixture
+    // (create, marker, `mark_dirty(1)`, seal, the refused `mark_written`),
+    // since each refusal poisons the pool; each ends with `pin_resident` on
+    // the page answering `Stopped`. The bytes are the same on every fixture,
+    // so their crc is too.
+    macro_rules! fresh {
+        ($pool:ident, $c:ident, $crc:ident) => {
+            let (_file, _map, $pool) = fixture(2).unwrap();
+            let mut $c =
+                created!($pool.create($pool.reserve().unwrap(), PageKey::Lpid(3), Kind::Leaf, 1));
+            $c[MARK] = 0x33;
+            $c.mark_dirty(1).unwrap();
+            let $crc = page::seal(&mut $c).unwrap();
+        };
+    }
     let home = |slot, epoch, crc| Ref { slot, epoch, crc };
-    for bad in [
-        home(0, 1, crc),
-        home(1, 1, crc),
-        home(256, 1, crc),
-        home(20, 1, crc ^ 1),
-        home(20, 2, crc),
-    ] {
-        let e = error!(c.mark_written(bad));
-        assert!(matches!(e, StoreError::Invalid(_)), "{bad:?}: {e:?}");
-        assert!(c.is_dirty(), "{bad:?}");
+    let cases: [(&str, BadHome); 5] = [
+        ("slot 0", |r| Ref { slot: 0, ..r }),
+        ("slot 1", |r| Ref { slot: 1, ..r }),
+        ("a reserved slot", |r| Ref { slot: 256, ..r }),
+        ("another crc", |r| Ref {
+            crc: r.crc ^ 1,
+            ..r
+        }),
+        ("another epoch", |r| Ref { epoch: 2, ..r }),
+    ];
+    for (what, bad) in cases {
+        fresh!(pool, c, crc);
+        let e = error!(c.mark_written(bad(home(20, 1, crc))));
+        assert!(matches!(e, StoreError::Invalid(_)), "{what}: {e:?}");
+        assert!(c.is_dirty(), "{what}");
+        drop(c);
+        assert_eq!(class_of::<()>(&Err(e)), Some(Sqlstate::InternalError));
+        assert_eq!(pool.poison().class(), Some(Sqlstate::InternalError));
+        let later = pool.pin_resident(PageKey::Lpid(3)).map(|_| ());
+        assert!(is_stopped(&later), "{what}: pin_resident after: {later:?}");
     }
     // A body byte changed after sealing.
-    c[MARK] = 0x34;
-    let e = error!(c.mark_written(home(20, 1, crc)));
-    assert!(matches!(e, StoreError::Invalid(_)), "{e:?}");
-    assert!(c.is_dirty());
-    let crc2 = page::seal(&mut c).unwrap();
-    c.mark_written(home(20, 1, crc2)).unwrap();
-    assert!(!c.is_dirty());
+    {
+        fresh!(pool, c, crc);
+        c[MARK] = 0x34;
+        let e = error!(c.mark_written(home(20, 1, crc)));
+        assert!(matches!(e, StoreError::Invalid(_)), "{e:?}");
+        assert!(c.is_dirty());
+        drop(c);
+        assert_eq!(class_of::<()>(&Err(e)), Some(Sqlstate::InternalError));
+        assert_eq!(pool.poison().class(), Some(Sqlstate::InternalError));
+        let later = pool.pin_resident(PageKey::Lpid(3)).map(|_| ());
+        assert!(
+            is_stopped(&later),
+            "a changed body: pin_resident after: {later:?}"
+        );
+    }
+    // The accepted case, on another fresh fixture: re-seal, `Ok`, not dirty.
+    {
+        fresh!(pool, c, _crc);
+        let crc2 = page::seal(&mut c).unwrap();
+        c.mark_written(home(20, 1, crc2)).unwrap();
+        assert!(!c.is_dirty());
+        drop(c);
+        assert_eq!(pool.poison().class(), None);
+    }
 }
 
 #[test]
 fn freed_frame() {
-    let (file, map, pool) = fixture(2).unwrap();
-    let mut c = created!(pool.create(pool.reserve().unwrap(), L4, Kind::Leaf, 1));
-    let writes = file.writes();
-    c.mark_freed().unwrap();
-    assert!(c.is_freed());
-    assert!(!c.is_dirty());
-    let e = error!(c.mark_dirty(1));
-    assert!(matches!(e, StoreError::Invalid(_)), "{e:?}");
-    assert!(!c.is_dirty());
-    let f = c.frame();
-    drop(c.release());
-    let v = pool.try_victim(f).unwrap().expect("unpinned");
-    let Removal::Removed(res) = v.remove_from_table().unwrap() else {
-        panic!("a freed, unpinned frame is removed");
-    };
-    // Beyond the card: the removed frame is Reserved with no key and no
-    // freed mark.
-    assert_eq!(
-        pool.frame_info(res.frame()).unwrap(),
-        FrameInfo {
-            state: FrameState::Reserved,
-            key: None,
-            pins: 0,
-            freed: false,
-            // Card A-3b-0: a frame that becomes `Reserved` loses the clock's
-            // bit its creation set.
-            referenced: false
-        }
-    );
-    drop(res);
-    assert_eq!(file.writes(), writes);
-    let out = pool.pin(L4, &map).unwrap();
-    assert!(matches!(out, PinOutcome::Unmapped), "{out:?}");
+    // Card A-3c-B (Work 14): `mark_dirty` on a freed page is now a poisoning
+    // XX000, so the test's two halves run on two fresh fixtures. (i) The
+    // freed frame leaves unwritten and the LPID is unmapped.
+    {
+        let (file, map, pool) = fixture(2).unwrap();
+        let mut c = created!(pool.create(pool.reserve().unwrap(), L4, Kind::Leaf, 1));
+        let writes = file.writes();
+        c.mark_freed().unwrap();
+        assert!(c.is_freed());
+        assert!(!c.is_dirty());
+        let f = c.frame();
+        drop(c.release());
+        let v = pool.try_victim(f).unwrap().expect("unpinned");
+        let Removal::Removed(res) = v.remove_from_table().unwrap() else {
+            panic!("a freed, unpinned frame is removed");
+        };
+        // Beyond the card: the removed frame is Reserved with no key and no
+        // freed mark.
+        assert_eq!(
+            pool.frame_info(res.frame()).unwrap(),
+            FrameInfo {
+                state: FrameState::Reserved,
+                key: None,
+                pins: 0,
+                freed: false,
+                // Card A-3b-0: a frame that becomes `Reserved` loses the clock's
+                // bit its creation set.
+                referenced: false
+            }
+        );
+        drop(res);
+        assert_eq!(file.writes(), writes);
+        let out = pool.pin(L4, &map).unwrap();
+        assert!(matches!(out, PinOutcome::Unmapped), "{out:?}");
+        assert_eq!(pool.poison().class(), None);
+    }
+    // (ii) `mark_dirty` on the freed page: `Invalid`, still not dirty, the
+    // pool poisoned with class `InternalError`, and `try_victim` afterwards
+    // answering `Stopped`.
+    {
+        let (_file, _map, pool) = fixture(2).unwrap();
+        let mut c = created!(pool.create(pool.reserve().unwrap(), L4, Kind::Leaf, 1));
+        c.mark_freed().unwrap();
+        assert!(c.is_freed());
+        assert!(!c.is_dirty());
+        let e = error!(c.mark_dirty(1));
+        assert!(matches!(e, StoreError::Invalid(_)), "{e:?}");
+        assert!(!c.is_dirty());
+        let f = c.frame();
+        drop(c.release());
+        assert_eq!(class_of::<()>(&Err(e)), Some(Sqlstate::InternalError));
+        assert_eq!(pool.poison().class(), Some(Sqlstate::InternalError));
+        let later = pool.try_victim(f).map(|_| ());
+        assert!(
+            is_stopped(&later),
+            "try_victim after the refusal: {later:?}"
+        );
+    }
 }
 
 #[test]
 fn pin_count_overflow() {
-    let (file, map, pool) = fixture(1).unwrap();
-    put_leaf(&file, &map, 1, 10, 0x11).unwrap();
-    let f = pinned!(pool.pin(L1, &map)).frame();
-    pool.force_pins(f, u64::MAX).unwrap();
-    let invalid = |e: StoreError| assert!(matches!(e, StoreError::Invalid(_)), "{e:?}");
-    invalid(error!(pool.pin_resident(L1)));
-    invalid(error!(pool.pin(L1, &map)));
-    invalid(error!(pool.pin_frame(f)));
-    assert_eq!(pool.frame_info(f).unwrap().pins, u64::MAX);
-    pool.force_pins(f, 0).unwrap();
+    // Card A-3c-B (Work 14): three fresh fixtures, one per call, since the
+    // refusal poisons the pool; each ends with the later call the card names
+    // answering `Stopped`, then `force_pins(f, 0)` as before.
+    let calls: [(&str, KeyedCall); 3] = [
+        ("pin_resident", |pool, _map, _f| {
+            pool.pin_resident(L1).map(|_| ())
+        }),
+        ("pin", |pool, map, _f| pool.pin(L1, map).map(|_| ())),
+        ("pin_frame", |pool, _map, f| pool.pin_frame(f).map(|_| ())),
+    ];
+    let later: [KeyedCall; 3] = [
+        |pool, _map, f| pool.pin_frame(f).map(|_| ()),
+        |pool, _map, f| pool.pin_frame(f).map(|_| ()),
+        |pool, _map, _f| pool.pin_resident(L1).map(|_| ()),
+    ];
+    for ((what, call), later) in calls.into_iter().zip(later) {
+        let (file, map, pool) = fixture(1).unwrap();
+        put_leaf(&file, &map, 1, 10, 0x11).unwrap();
+        let f = pinned!(pool.pin(L1, &map)).frame();
+        pool.force_pins(f, u64::MAX).unwrap();
+        let e = error!(call(&pool, &map, f));
+        assert!(matches!(e, StoreError::Invalid(_)), "{what}: {e:?}");
+        assert_eq!(
+            class_of::<()>(&Err(e)),
+            Some(Sqlstate::InternalError),
+            "{what}"
+        );
+        assert_eq!(pool.frame_info(f).unwrap().pins, u64::MAX, "{what}");
+        assert_eq!(
+            pool.poison().class(),
+            Some(Sqlstate::InternalError),
+            "{what}"
+        );
+        let got = later(&pool, &map, f);
+        assert!(is_stopped(&got), "{what}: the later call: {got:?}");
+        assert_eq!(pool.frame_info(f).unwrap().pins, u64::MAX, "{what}");
+        pool.force_pins(f, 0).unwrap();
+    }
 }
 
 #[test]
@@ -1051,23 +1183,43 @@ fn key_rules() {
         assert_eq!(PageKey::Lpid(9).admits(kind), lpid, "{kind:?}");
         assert_eq!(PageKey::MapLeaf(9).admits(kind), mapleaf, "{kind:?}");
     }
-    // Refused before the table, the map or a frame is touched.
-    let (file, map, pool) = fixture(2).unwrap();
-    put_leaf(&file, &map, 1, 10, 0x11).unwrap();
-    let before = pool.stats().unwrap();
+    // Refused before the table, the map or a frame is touched. Card A-3c-B
+    // (Work 14): each refusal is a poisoning XX000, so each key is refused
+    // by each call first on its own fixture; the other call then answers
+    // `Stopped`, and nothing was touched.
     for key in [PageKey::Lpid(0), PageKey::MapLeaf(1 << 56)] {
-        assert!(
-            matches!(pool.pin(key, &map), Err(StoreError::Invalid(_))),
-            "{key:?}"
+        let refused = |what: &str, call: KeyedPageCall, other: KeyedPageCall| {
+            let (file, map, pool) = fixture(2).unwrap();
+            put_leaf(&file, &map, 1, 10, 0x11).unwrap();
+            let before = pool.stats().unwrap();
+            let e = error!(call(&pool, &map, key));
+            assert!(matches!(e, StoreError::Invalid(_)), "{key:?} {what}: {e:?}");
+            assert_eq!(class_of::<()>(&Err(e)), Some(Sqlstate::InternalError));
+            assert_eq!(map.lookups(), 0, "{key:?} {what}");
+            assert_eq!(pool.stats().unwrap(), before, "{key:?} {what}");
+            assert_eq!(pool.poison().class(), Some(Sqlstate::InternalError));
+            let later = other(&pool, &map, key);
+            assert!(
+                is_stopped(&later),
+                "{key:?} {what}: the other call: {later:?}"
+            );
+            assert_eq!(map.lookups(), 0, "{key:?} {what}");
+            assert_eq!(pool.stats().unwrap(), before, "{key:?} {what}");
+        };
+        refused(
+            "by pin",
+            |pool, map, key| pool.pin(key, map).map(|_| ()),
+            |pool, _map, key| pool.pin_resident(key).map(|_| ()),
         );
-        assert!(
-            matches!(pool.pin_resident(key), Err(StoreError::Invalid(_))),
-            "{key:?}"
+        refused(
+            "by pin_resident",
+            |pool, _map, key| pool.pin_resident(key).map(|_| ()),
+            |pool, map, key| pool.pin(key, map).map(|_| ()),
         );
     }
-    assert_eq!(map.lookups(), 0);
-    assert_eq!(pool.stats().unwrap(), before);
-    // An Overflow page is an LPID's: it loads and it is created.
+    // An Overflow page is an LPID's: it loads and it is created, on a fresh
+    // fixture.
+    let (file, map, pool) = fixture(2).unwrap();
     map.set(
         PageKey::Lpid(6),
         put(&file, 13, Kind::Overflow, 6, 1, 0x66).unwrap(),
@@ -1293,24 +1445,68 @@ fn guard_accessors() {
 /// state check are refused.
 #[test]
 fn range_checks() {
-    let (file, map, pool) = fixture(2).unwrap();
-    let past = FrameId(2);
-    let invalid = |e: StoreError| assert!(matches!(e, StoreError::Invalid(_)), "{e:?}");
-    invalid(error!(pool.pin_frame(past)));
-    invalid(error!(pool.try_victim(past)));
-    invalid(error!(pool.frame_info(past)));
-    invalid(error!(pool.frame_info(FrameId(u32::MAX))));
-    invalid(error!(pool.force_pins(FrameId(0), 1)));
-    let (_file2, _map2, other) = fixture(2).unwrap();
-    let theirs = other.reserve().unwrap();
-    let free = other.stats().unwrap().free;
-    invalid(error!(pool.create(theirs, L2, Kind::Leaf, 1)));
-    assert_eq!(other.stats().unwrap().free, free + 1);
-    assert_eq!(pool.stats().unwrap().free, 2);
-    put_leaf(&file, &map, 1, 10, 0x11).unwrap();
-    let p = pinned!(pool.pin(L1, &map));
-    assert!(pool.table_free());
-    drop(p);
+    // Card A-3c-B (Work 14): every refusal here is a poisoning XX000, so
+    // each runs on its own fresh fixture, and a later acquisition answers
+    // `Stopped`.
+    let cases: [(&str, FrameCall); 5] = [
+        ("pin_frame past the pool", |pool| {
+            pool.pin_frame(FrameId(2)).map(|_| ())
+        }),
+        ("try_victim past the pool", |pool| {
+            pool.try_victim(FrameId(2)).map(|_| ())
+        }),
+        ("frame_info past the pool", |pool| {
+            pool.frame_info(FrameId(2)).map(|_| ())
+        }),
+        ("frame_info of u32::MAX", |pool| {
+            pool.frame_info(FrameId(u32::MAX)).map(|_| ())
+        }),
+        ("force_pins on a Free frame", |pool| {
+            pool.force_pins(FrameId(0), 1)
+        }),
+    ];
+    for (what, call) in cases {
+        let (_file, _map, pool) = fixture(2).unwrap();
+        let e = error!(call(&pool));
+        assert!(matches!(e, StoreError::Invalid(_)), "{what}: {e:?}");
+        assert_eq!(
+            class_of::<()>(&Err(e)),
+            Some(Sqlstate::InternalError),
+            "{what}"
+        );
+        assert_eq!(
+            pool.poison().class(),
+            Some(Sqlstate::InternalError),
+            "{what}"
+        );
+        let later = pool.reserve().map(|_| ());
+        assert!(is_stopped(&later), "{what}: reserve after: {later:?}");
+    }
+    // Another pool's reservation: refused, and it returns to its own pool's
+    // free list.
+    {
+        let (_file, _map, pool) = fixture(2).unwrap();
+        let (_file2, _map2, other) = fixture(2).unwrap();
+        let theirs = other.reserve().unwrap();
+        let free = other.stats().unwrap().free;
+        let e = error!(pool.create(theirs, L2, Kind::Leaf, 1));
+        assert!(matches!(e, StoreError::Invalid(_)), "{e:?}");
+        assert_eq!(class_of::<()>(&Err(e)), Some(Sqlstate::InternalError));
+        assert_eq!(pool.poison().class(), Some(Sqlstate::InternalError));
+        let later = pool.reserve().map(|_| ());
+        assert!(is_stopped(&later), "reserve after: {later:?}");
+        assert_eq!(other.stats().unwrap().free, free + 1);
+        assert_eq!(pool.stats().unwrap().free, 2);
+    }
+    // A pin holds the table mutex free: while a pin is held the mutex is
+    // not.
+    {
+        let (file, map, pool) = fixture(2).unwrap();
+        put_leaf(&file, &map, 1, 10, 0x11).unwrap();
+        let p = pinned!(pool.pin(L1, &map));
+        assert!(pool.table_free());
+        drop(p);
+    }
 }
 
 /// A chain as long as the pool: a walk reaches its tail, and the tail leaves

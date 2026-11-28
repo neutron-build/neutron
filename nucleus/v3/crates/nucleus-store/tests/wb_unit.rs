@@ -9,6 +9,12 @@
 //! of the build), fanout, `slot_count` and epoch. Every marker is a distinct
 //! byte. The models are written in the tests from S-STORE's sentences as the
 //! card restates them; none calls the code it judges.
+//!
+//! Card A-3c-B (fail-stop, S-STORE §9.2) restructures the cases that went on
+//! after an error that now poisons the store, each onto its own fixture, and
+//! keeps every assertion: the slot and LPID models gain a poisoned flag, the
+//! refused calls are `Invalid` with class `InternalError` and the next call
+//! `Stopped(InternalError)`. `SlotAlloc::new` takes the pool's poison mark.
 
 mod wb_support;
 
@@ -24,12 +30,24 @@ use nucleus_store::buf::{
 };
 use nucleus_store::meta::Ref;
 use nucleus_store::page::Kind;
+use nucleus_store::poison::{Poison, Sqlstate};
 use nucleus_store::sync::StdPrimitives;
 use wb_support::drive::{
     evict, evict_out, s1_flip, s3_free, s3_make_mapleaf, s3_new_page, s3_touch,
 };
+use wb_support::fail::{assert_class, assert_stopped};
 use wb_support::file::WbFile;
 use wb_support::{H_MIN_TEST, PS, f_min, frame_of, min_f, pin, pin_read, wb_pool, wb_pool_on};
+
+/// A poison mark for a standalone allocator (card A-3c-B, Work 3.1): the
+/// pool's own, unmarked.
+fn fresh_poison() -> Arc<Poison<StdPrimitives>> {
+    Arc::new(Poison::new())
+}
+
+/// The class of a poisoning refusal (card A-3c-B, Work 14): every `Invalid`
+/// of the write-back is an engine invariant violation.
+const INVARIANT: Sqlstate = Sqlstate::InternalError;
 
 /// The key of an LPID.
 fn lpid(x: u64) -> PageKey {
@@ -132,6 +150,9 @@ enum SlotAnswer {
     Release { list: Vec<u64>, refused: bool },
     /// `Flip`: the test's own epoch moves; nothing is driven.
     Flip,
+    /// Card A-3c-B: a refusal poisoned the allocator, so the op answers
+    /// `Stopped(InternalError)` and changes nothing (§9.2 item 2).
+    Stopped,
 }
 
 /// The slot model, written from Work 4's S1–S5 text: the free, pending and
@@ -146,6 +167,9 @@ struct SlotModel {
     growths: u64,
     /// The slots this sequence allocated, in order.
     alloc_order: Vec<u64>,
+    /// Card A-3c-B: a refusal was driven, an engine invariant violation that
+    /// poisons the allocator (§9.2).
+    poisoned: bool,
 }
 
 /// The reserved slot of the fixture.
@@ -168,6 +192,7 @@ impl SlotModel {
             e: 1,
             growths: 0,
             alloc_order: Vec::new(),
+            poisoned: false,
         }
     }
 
@@ -185,6 +210,7 @@ impl SlotModel {
     /// refused; a slot already free is refused.
     fn supersede(&mut self, slot: u64, epoch: u32) -> bool {
         if self.free.contains(&slot) {
+            self.poisoned = true;
             return true;
         }
         match epoch.cmp(&self.e) {
@@ -195,7 +221,10 @@ impl SlotModel {
                 false
             }
             std::cmp::Ordering::Less => false,
-            std::cmp::Ordering::Greater => true,
+            std::cmp::Ordering::Greater => {
+                self.poisoned = true;
+                true
+            }
         }
     }
 
@@ -210,6 +239,7 @@ impl SlotModel {
                 || self.free.contains(&s)
                 || !seen.insert(s)
             {
+                self.poisoned = true;
                 return true;
             }
         }
@@ -227,6 +257,10 @@ impl SlotModel {
 
     /// Apply `op` and say what the test drives.
     fn apply(&mut self, op: SlotOp) -> SlotAnswer {
+        // Card A-3c-B: once poisoned, every op but `Flip` answers `Stopped`.
+        if self.poisoned && !matches!(op, SlotOp::Flip) {
+            return SlotAnswer::Stopped;
+        }
         match op {
             SlotOp::Alloc => {
                 let slot = match self.free.iter().next().copied() {
@@ -265,11 +299,15 @@ impl SlotModel {
                     refused,
                 }
             }
-            SlotOp::SupersedeReserved => SlotAnswer::Supersede {
-                slot: SLOT5,
-                epoch: self.e,
-                refused: true,
-            },
+            SlotOp::SupersedeReserved => {
+                // Card A-3c-B: a refused supersede poisons the allocator.
+                self.poisoned = true;
+                SlotAnswer::Supersede {
+                    slot: SLOT5,
+                    epoch: self.e,
+                    refused: true,
+                }
+            }
             SlotOp::ReleaseEmpty => {
                 self.release(&[]);
                 SlotAnswer::Release {
@@ -366,8 +404,14 @@ fn slot_table() {
     file.set_len(8 * u64::from(PS)).unwrap();
     every_sequence(11, 4, |seq| {
         sequences += 1;
-        let alloc =
-            SlotAlloc::<StdPrimitives>::new(PS, 8, SLOT5..SLOT5 + 1, SlotInit::Fresh).unwrap();
+        let alloc = SlotAlloc::<StdPrimitives>::new(
+            PS,
+            8,
+            SLOT5..SLOT5 + 1,
+            SlotInit::Fresh,
+            fresh_poison(),
+        )
+        .unwrap();
         let mut model = SlotModel::fresh();
         let mut e = 1u32;
         for &digit in seq {
@@ -398,6 +442,25 @@ fn slot_table() {
                     assert_eq!(got, refused, "release {list:?} in {seq:?}");
                 }
                 SlotAnswer::Flip => e += 1,
+                SlotAnswer::Stopped => {
+                    // Card A-3c-B: the op is driven and answers
+                    // `Stopped(InternalError)`; `check_slots` then sees
+                    // nothing changed.
+                    let got: Result<(), StoreError> = match op {
+                        SlotOp::Alloc => alloc.alloc(&*file).map(|_| ()),
+                        SlotOp::SupersedeCur
+                        | SlotOp::SupersedeOld
+                        | SlotOp::SupersedeFuture
+                        | SlotOp::SupersedeReserved => alloc.supersede(Ref::NULL, e),
+                        SlotOp::ReleaseEmpty
+                        | SlotOp::ReleaseOldestUsed
+                        | SlotOp::ReleaseReserved
+                        | SlotOp::ReleaseFree
+                        | SlotOp::ReleaseTwice => alloc.release_step6(&[]),
+                        SlotOp::Flip => Ok(()),
+                    };
+                    assert_stopped(&format!("{op:?} in {seq:?}"), &got, INVARIANT).unwrap();
+                }
             }
             check_slots(&alloc, &model).unwrap();
         }
@@ -405,31 +468,86 @@ fn slot_table() {
     assert_eq!(sequences, 11 + 11 * 11 + 11 * 11 * 11 + 11 * 11 * 11 * 11);
 }
 
-/// One growth case of `slot_growth`: drain every free slot, fail the
-/// extension once (nothing changes), then grow by `want` slots.
+/// A drained allocator of a growth case, with its file and its mark.
+struct Drained {
+    /// The file of `slot_count` slots.
+    file: Arc<WbFile>,
+    /// The allocator, no slot of it free.
+    alloc: SlotAlloc<StdPrimitives>,
+    /// Its mark.
+    poison: Arc<Poison<StdPrimitives>>,
+}
+
+/// The drained allocator of a growth case: every free slot taken, on a file
+/// of `slot_count` slots, with its mark.
+fn drained(page_size: u32, slot_count: u64, reserved: Range<u64>) -> Result<Drained, StoreError> {
+    let file = Arc::new(WbFile::new().map_err(StoreError::Env)?);
+    file.set_len(slot_count * u64::from(page_size))
+        .map_err(StoreError::Env)?;
+    let poison = fresh_poison();
+    let alloc = SlotAlloc::<StdPrimitives>::new(
+        page_size,
+        slot_count,
+        reserved,
+        SlotInit::Fresh,
+        Arc::clone(&poison),
+    )?;
+    let free = alloc.stats()?.free;
+    for _ in 0..free {
+        let slot = alloc.alloc(&*file)?;
+        assert!(slot >= 3, "a page slot");
+    }
+    assert_eq!(alloc.stats()?.free, 0);
+    Ok(Drained {
+        file,
+        alloc,
+        poison,
+    })
+}
+
+/// One growth case of `slot_growth`, the failed extension (card A-3c-B, Work
+/// 14: its own allocator, since the failure is fail-stop, §4.5): drain every
+/// free slot and fail the extension once; nothing changes, the error is
+/// 58030, the allocator is poisoned with class `IoError`, and with the fault
+/// cleared the next `alloc` is `Stopped(IoError)`.
+fn failed_growth_case(
+    page_size: u32,
+    slot_count: u64,
+    reserved: Range<u64>,
+) -> Result<(), StoreError> {
+    let Drained {
+        file,
+        alloc,
+        poison,
+    } = drained(page_size, slot_count, reserved)?;
+    let before = alloc.stats()?;
+    assert_eq!(before.free, 0);
+    let len_before = file.len().map_err(StoreError::Env)?;
+    file.fail_set_len(true);
+    let failed = alloc.alloc(&*file);
+    assert!(matches!(&failed, Err(StoreError::Env(_))));
+    assert_class("a failed extension", &failed, Sqlstate::IoError).map_err(StoreError::Invalid)?;
+    assert_eq!(poison.class(), Some(Sqlstate::IoError));
+    assert_eq!(alloc.stats()?, before);
+    assert_eq!(file.len().map_err(StoreError::Env)?, len_before);
+    file.fail_set_len(false);
+    let next = alloc.alloc(&*file);
+    assert_stopped("alloc after the failed extension", &next, Sqlstate::IoError)
+        .map_err(StoreError::Invalid)?;
+    assert_eq!(alloc.stats()?, before);
+    assert_eq!(file.len().map_err(StoreError::Env)?, len_before);
+    Ok(())
+}
+
+/// One growth case of `slot_growth`, the growth itself: drain every free
+/// slot, then grow by `want` slots.
 fn growth_case(
     page_size: u32,
     slot_count: u64,
     reserved: Range<u64>,
     want: u64,
 ) -> Result<(), StoreError> {
-    let file = Arc::new(WbFile::new().map_err(StoreError::Env)?);
-    file.set_len(slot_count * u64::from(page_size))
-        .map_err(StoreError::Env)?;
-    let alloc = SlotAlloc::<StdPrimitives>::new(page_size, slot_count, reserved, SlotInit::Fresh)?;
-    let free = alloc.stats()?.free;
-    for _ in 0..free {
-        let slot = alloc.alloc(&*file)?;
-        assert!(slot >= 3, "a page slot");
-    }
-    let before = alloc.stats()?;
-    assert_eq!(before.free, 0);
-    let len_before = file.len().map_err(StoreError::Env)?;
-    file.fail_set_len(true);
-    assert!(matches!(alloc.alloc(&*file), Err(StoreError::Env(_))));
-    assert_eq!(alloc.stats()?, before);
-    assert_eq!(file.len().map_err(StoreError::Env)?, len_before);
-    file.fail_set_len(false);
+    let Drained { file, alloc, .. } = drained(page_size, slot_count, reserved)?;
     assert_eq!(alloc.alloc(&*file)?, slot_count, "the old slot_count");
     let after = alloc.stats()?;
     assert_eq!(
@@ -457,13 +575,20 @@ fn growth_case(
 /// 16)` rounded down to whole slots). At 4 KiB, `slot_count` 258 grows by
 /// 256 slots, 4,100 by 256 (`16,793,600 / 16` bytes is 256.25 slots) and
 /// 8,192 by 512; at 64 KiB, `slot_count` 17 grows by 16. A failed extension
-/// changes nothing. Mutant WB-GROW-ONE-SLOT.
+/// changes nothing, and (card A-3c-B) stops the allocator. Mutant
+/// WB-GROW-ONE-SLOT.
 #[test]
 fn slot_growth() {
-    growth_case(PS, 258, 256..258, 256).unwrap();
-    growth_case(PS, 4100, 256..258, 256).unwrap();
-    growth_case(PS, 8192, 256..258, 512).unwrap();
-    growth_case(65536, 17, 16..17, 16).unwrap();
+    let cases = [
+        (PS, 258u64, 256u64..258, 256u64),
+        (PS, 4100, 256..258, 256),
+        (PS, 8192, 256..258, 512),
+        (65536, 17, 16..17, 16),
+    ];
+    for (page_size, slot_count, reserved, want) in cases {
+        failed_growth_case(page_size, slot_count, reserved.clone()).unwrap();
+        growth_case(page_size, slot_count, reserved, want).unwrap();
+    }
 }
 
 /// `slot_given_init` (card A-3c, Work 14.1): `SlotInit::Given` refuses slot
@@ -473,9 +598,17 @@ fn slot_growth() {
 #[test]
 fn slot_given_init() {
     let bad = |free: Vec<u64>, pending: Vec<u64>| {
-        let r =
-            SlotAlloc::<StdPrimitives>::new(PS, 600, 256..258, SlotInit::Given { free, pending });
+        let poison = fresh_poison();
+        let r = SlotAlloc::<StdPrimitives>::new(
+            PS,
+            600,
+            256..258,
+            SlotInit::Given { free, pending },
+            Arc::clone(&poison),
+        );
         assert!(is_invalid(&r));
+        // Card A-3c-B (Work 3.7): a constructor marks nothing.
+        assert_eq!(poison.class(), None, "a refused construction marks nothing");
     };
     bad(vec![0], vec![]);
     bad(vec![1], vec![]);
@@ -494,6 +627,7 @@ fn slot_given_init() {
             free: vec![258, 3],
             pending: vec![4],
         },
+        fresh_poison(),
     )
     .unwrap();
     for (s, want) in [
@@ -593,6 +727,12 @@ enum LpStep {
     Warm(u64),
     /// Make MapLeaf 3.
     Make3,
+    /// `release_lpid(x)` of an LPID at or past `next_lpid`, or already free:
+    /// refused, `Invalid` (card A-3c-B).
+    ReleaseRefused(u64),
+    /// Card A-3c-B: the pool is poisoned; the op answers
+    /// `Stopped(InternalError)` and changes nothing.
+    Stopped,
 }
 
 /// The LPID model, written from §4.2 and §5.6 as Work 5's L1–L3 restate them.
@@ -603,6 +743,9 @@ struct LpModel {
     made: BTreeSet<u64>,
     resident: BTreeSet<u64>,
     held: BTreeSet<u64>,
+    /// Card A-3c-B: a refused release was driven, an engine invariant
+    /// violation that poisons the pool (§9.2).
+    poisoned: bool,
 }
 
 impl LpModel {
@@ -615,6 +758,7 @@ impl LpModel {
             made: BTreeSet::from([0, 1, 2]),
             resident: BTreeSet::from([0, 1, 2]),
             held: BTreeSet::new(),
+            poisoned: false,
         }
     }
 
@@ -725,6 +869,15 @@ impl LpModel {
 
     /// Apply `op`.
     fn apply(&mut self, op: LpOp) -> LpStep {
+        // Card A-3c-B: once poisoned, every op answers `Stopped`, but the
+        // eviction of a MapLeaf that is not resident, which the driver
+        // learns from the table without acquiring: that op is not driven.
+        if self.poisoned {
+            return match op {
+                LpOp::Cold(i) if !self.resident.contains(&i) => LpStep::Skipped,
+                _ => LpStep::Stopped,
+            };
+        }
         match op {
             LpOp::A1 | LpOp::A1Held | LpOp::A2 | LpOp::A2Held => {
                 let (n, use_held) = match op {
@@ -744,7 +897,10 @@ impl LpModel {
             }
             LpOp::Release(x) => {
                 if x >= self.next || self.free.contains(&x) {
-                    return LpStep::Skipped;
+                    // Card A-3c-B: driven, where the model used to skip it:
+                    // the pool refuses it, and the refusal poisons.
+                    self.poisoned = true;
+                    return LpStep::ReleaseRefused(x);
                 }
                 self.free.insert(x);
                 LpStep::Release(x)
@@ -903,6 +1059,32 @@ fn lpid_table() {
                     drop(g);
                 }
                 LpStep::Release(x) => pool.release_lpid(x).unwrap(),
+                LpStep::ReleaseRefused(x) => {
+                    // Card A-3c-B: `Invalid`, class `InternalError`; the
+                    // next op is `Stopped`.
+                    let got = pool.release_lpid(x);
+                    assert!(is_invalid(&got), "{seq:?}");
+                    assert_eq!(pool.poison().class(), Some(INVARIANT), "{seq:?}");
+                }
+                LpStep::Stopped => {
+                    let got: Result<(), StoreError> = match op {
+                        LpOp::A1 | LpOp::A1Held | LpOp::A2 | LpOp::A2Held => {
+                            match pool.gate_shared() {
+                                Ok(g) => pool.alloc_lpids(1, &[], &g).map(|_| ()),
+                                Err(e) => Err(e),
+                            }
+                        }
+                        LpOp::Release(x) => pool.release_lpid(x),
+                        LpOp::Cold(i) => match pool.frame_of(mapleaf(i)) {
+                            Ok(Some(f)) => pool.evict_frame(f, &Hold::nothing()).map(|_| ()),
+                            Ok(None) => Ok(()),
+                            Err(e) => Err(e),
+                        },
+                        LpOp::Warm(i) => pool.pin_page(mapleaf(i), &Hold::nothing()).map(|_| ()),
+                        LpOp::Make3 => s3_make_mapleaf(&pool, 3),
+                    };
+                    assert_stopped(&format!("{op:?} in {seq:?}"), &got, INVARIANT).unwrap();
+                }
                 LpStep::Cold(i) => {
                     evict_out(&pool, mapleaf(i)).unwrap();
                 }
@@ -1102,13 +1284,31 @@ fn lpid_held_scripts() {
     }
     // (g) One call takes 1 to 64 LPIDs (Work 5): 0 and 65 are `Invalid`; 64
     // is answered (here a restart at MapLeaf 3, which is not made), and
-    // nothing is taken.
-    {
+    // nothing is taken. Card A-3c-B (Work 14): each refusal poisons the pool
+    // with XX000 and a later `gate_try_shared` is `Stopped`, so the three
+    // calls run on three fresh fixtures.
+    for n in [0usize, 65] {
         let (_file, pool) = lp_fixture().unwrap();
         let g = pool.gate_shared().unwrap();
-        assert!(is_invalid(&pool.alloc_lpids(0, &[], &g)), "(g) 0");
-        assert!(is_invalid(&pool.alloc_lpids(65, &[], &g)), "(g) 65");
+        let refused = pool.alloc_lpids(n, &[], &g);
+        assert!(is_invalid(&refused), "(g) {n}");
+        assert_eq!(
+            refused.as_ref().err().map(|e| e.sqlstate()),
+            Some(INVARIANT)
+        );
+        assert_eq!(pool.poison().class(), Some(INVARIANT), "(g) {n}");
         drop(g);
+        let later = pool.gate_try_shared().map(|_| ());
+        assert_stopped(
+            "gate_try_shared after the refused allocation",
+            &later,
+            INVARIANT,
+        )
+        .unwrap();
+        assert_eq!(pool.lpid_stats().unwrap(), stats(6, 0), "(g) {n}");
+    }
+    {
+        let (_file, pool) = lp_fixture().unwrap();
         assert_eq!(lp_alloc(&pool, 64, &[]).unwrap(), restart(3, &[]), "(g) 64");
         assert_eq!(pool.lpid_stats().unwrap(), stats(6, 0), "(g)");
     }
@@ -1120,25 +1320,45 @@ fn lpid_held_scripts() {
 /// image `k−2` referenced and `k−1` does not), and taking it would leave it
 /// both free, by the old generation's move, and pending, so that `alloc`
 /// could hand out a slot an image may still read. `Invalid`, changing
-/// nothing.
+/// nothing. Card A-3c-B (Work 14): the refusal poisons (class
+/// `InternalError`, and a later release is `Stopped`), so the accepted
+/// release runs on another fresh allocator.
 #[test]
 fn release_step6_pending_refused() {
-    let alloc = SlotAlloc::<StdPrimitives>::new(
-        PS,
-        600,
-        256..258,
-        SlotInit::Given {
-            free: vec![3],
-            pending: vec![4],
-        },
-    )
-    .unwrap();
+    // An allocator with slot 3 free and slot 4 pending.
+    let fresh = || {
+        SlotAlloc::<StdPrimitives>::new(
+            PS,
+            600,
+            256..258,
+            SlotInit::Given {
+                free: vec![3],
+                pending: vec![4],
+            },
+            fresh_poison(),
+        )
+        .unwrap()
+    };
+    // The refused release, on its own allocator.
+    let alloc = fresh();
     let before = alloc.stats().unwrap();
     assert!(is_invalid(&alloc.release_step6(&[5, 4])));
     assert_eq!(alloc.stats().unwrap(), before);
     assert_eq!(alloc.state(4).unwrap(), SlotUse::Pending);
     assert_eq!(alloc.state(5).unwrap(), SlotUse::Used);
+    assert_eq!(
+        alloc.supersede(Ref::NULL, 1).unwrap_err().sqlstate(),
+        INVARIANT
+    );
+    assert_stopped(
+        "release_step6(&[5]) after the refusal",
+        &alloc.release_step6(&[5]),
+        INVARIANT,
+    )
+    .unwrap();
+    assert_eq!(alloc.stats().unwrap(), before);
     // The next release frees slot 4 once: free, and no longer pending.
+    let alloc = fresh();
     alloc.release_step6(&[5]).unwrap();
     assert_eq!(alloc.state(4).unwrap(), SlotUse::Free);
     assert_eq!(alloc.state(5).unwrap(), SlotUse::Pending);
@@ -1433,17 +1653,31 @@ fn evict_steps() {
     assert_eq!(pin_read(pool, lpid(1)).unwrap(), 0xA3);
 
     // The error case, on a fresh fixture: the write fails at the slot the
-    // oracle predicts; nothing else changes; cleared, the eviction goes on.
+    // oracle predicts; nothing else changes. Card A-3c-B (Work 14): a dirty
+    // eviction's write error is fail-stop (§4.5), class `IoError`, so the
+    // eviction is not retried on this pool: with the fault cleared it answers
+    // `Stopped(IoError)`, and `entry_of`, which pins, is not called after the
+    // failure.
     let (file, pool) = wb_pool::<StdPrimitives>(18, 4, 600, 1, H_MIN_TEST).unwrap();
     let oracle = wb_support::oracle::WbOracle::new(PS, 600, 1);
     let (x, p) = s3_new_page(&pool, 0xB1).unwrap();
     assert_eq!(x, 1);
     let fx = p.frame();
+    let entry_before = pool.entry_of(1).unwrap();
+    assert_eq!(entry_before, Ref::NULL);
     drop(p);
     let at = oracle.predict_alloc() * u64::from(PS);
     assert_eq!(at, 3 * u64::from(PS));
     file.fail_write_at(Some(at));
-    assert!(matches!(evict(&pool, lpid(1)), Err(StoreError::Env(_))));
+    let failed = evict(&pool, lpid(1));
+    assert!(matches!(&failed, Err(StoreError::Env(_))));
+    assert_class(
+        "a dirty eviction's failed write",
+        &failed,
+        Sqlstate::IoError,
+    )
+    .unwrap();
+    assert_eq!(pool.poison().class(), Some(Sqlstate::IoError));
     assert_eq!(pool.frame_of(lpid(1)).unwrap(), Some(fx));
     assert_eq!(
         pool.map_pin_info(fx).unwrap(),
@@ -1452,14 +1686,13 @@ fn evict_steps() {
             holds_dirty_pin: true
         }
     );
-    assert_eq!(pool.entry_of(1).unwrap(), Ref::NULL);
     assert_eq!(pool.wb_writes().unwrap(), 0);
     assert!(file.writes().is_empty());
     file.fail_write_at(None);
-    assert!(matches!(
-        evict(&pool, lpid(1)).unwrap(),
-        EvictOutcome::Obtained(_)
-    ));
+    let again = evict(&pool, lpid(1));
+    assert_stopped("evict after the failed write", &again, Sqlstate::IoError).unwrap();
+    assert_eq!(pool.frame_of(lpid(1)).unwrap(), Some(fx));
+    assert!(file.writes().is_empty());
 }
 
 /// The body of `mapleaf_two_step` and its variant (card A-3c, Work 14.1):
@@ -1684,122 +1917,189 @@ fn mappin_residency() {
     ));
 }
 
+/// `dirty_needs_resident_mapleaf`'s fixture (card A-3c, Work 6.2): page `x` =
+/// LPID 1 written and clean again, MapLeaf 0 evicted.
+fn cold_mapleaf_fixture() -> Result<
+    (
+        Pool<WbFile, StdPrimitives>,
+        u64,
+        nucleus_store::buf::FrameId,
+    ),
+    StoreError,
+> {
+    let (_file, pool) =
+        wb_pool::<StdPrimitives>(18, 4, 600, 1, H_MIN_TEST).map_err(StoreError::Invalid)?;
+    let (x, p) = s3_new_page(&pool, 0x11)?;
+    assert_eq!(x, 1);
+    drop(p);
+    evict_out(&pool, lpid(x))?;
+    // x again, clean; MapLeaf 0 evicted.
+    let p = pin(&pool, lpid(x), &Hold::nothing())?;
+    let fx = p.frame();
+    drop(p);
+    evict_out(&pool, mapleaf(0))?;
+    assert_eq!(pool.frame_of(mapleaf(0))?, None);
+    Ok((pool, x, fx))
+}
+
 /// `dirty_needs_resident_mapleaf` (card A-3c, Work 6.2): a clean page whose
 /// MapLeaf is not resident is not dirtied, and a creation under a cold
-/// MapLeaf changes nothing. Mutant WB-DIRTY-COLD-IGNORED.
+/// MapLeaf changes nothing. Mutant WB-DIRTY-COLD-IGNORED. Card A-3c-B (Work
+/// 14): each refusal is a poisoning XX000, so the two cases run on two fresh
+/// fixtures, each followed by a `pin_page` that answers `Stopped`.
 #[test]
 fn dirty_needs_resident_mapleaf() {
     assert_eq!(min_f(1), 18);
-    let (_file, pool) = wb_pool::<StdPrimitives>(18, 4, 600, 1, H_MIN_TEST).unwrap();
-    let (x, p) = s3_new_page(&pool, 0x11).unwrap();
-    assert_eq!(x, 1);
-    drop(p);
-    evict_out(&pool, lpid(x)).unwrap();
-    // x again, clean; MapLeaf 0 evicted.
-    let p = pin(&pool, lpid(x), &Hold::nothing()).unwrap();
-    let fx = p.frame();
-    drop(p);
-    evict_out(&pool, mapleaf(0)).unwrap();
-    assert_eq!(pool.frame_of(mapleaf(0)).unwrap(), None);
-    let p = pin(&pool, lpid(x), &Hold::nothing()).unwrap();
+    // The `mark_dirty` case.
     {
-        let mut g = p.latch_exclusive().unwrap();
-        assert!(!g.is_dirty());
-        assert!(is_invalid(&g.mark_dirty(1)));
-        assert!(!g.is_dirty(), "the page stays clean");
-    }
-    assert_eq!(
-        pool.map_pin_info(fx).unwrap(),
-        MapPinInfo {
-            dirty_pins: 0,
-            holds_dirty_pin: false
+        let (pool, x, fx) = cold_mapleaf_fixture().unwrap();
+        let p = pin(&pool, lpid(x), &Hold::nothing()).unwrap();
+        {
+            let mut g = p.latch_exclusive().unwrap();
+            assert!(!g.is_dirty());
+            let refused = g.mark_dirty(1);
+            assert!(is_invalid(&refused));
+            assert_eq!(
+                refused.as_ref().err().map(|e| e.sqlstate()),
+                Some(INVARIANT)
+            );
+            assert!(!g.is_dirty(), "the page stays clean");
         }
-    );
+        drop(p);
+        assert_eq!(
+            pool.map_pin_info(fx).unwrap(),
+            MapPinInfo {
+                dirty_pins: 0,
+                holds_dirty_pin: false
+            }
+        );
+        assert_eq!(pool.poison().class(), Some(INVARIANT));
+        let later = pool.pin_page(lpid(x), &Hold::nothing()).map(|_| ());
+        assert_stopped("pin_page after the refused mark_dirty", &later, INVARIANT).unwrap();
+    }
     // LPID 9 lies under MapLeaf 2, which was never made.
-    let free_before = pool.stats().unwrap().free;
-    let res = pool.reserve().unwrap();
-    assert!(is_invalid(&pool.create(res, lpid(9), Kind::Leaf, 1)));
-    assert_eq!(pool.stats().unwrap().free, free_before);
-    assert_eq!(pool.frame_of(lpid(9)).unwrap(), None);
+    {
+        let (pool, x, _fx) = cold_mapleaf_fixture().unwrap();
+        assert_eq!(x, 1);
+        let free_before = pool.stats().unwrap().free;
+        let res = pool.reserve().unwrap();
+        let refused = pool.create(res, lpid(9), Kind::Leaf, 1);
+        assert!(is_invalid(&refused));
+        assert_eq!(
+            refused.as_ref().err().map(|e| e.sqlstate()),
+            Some(INVARIANT)
+        );
+        assert_eq!(pool.stats().unwrap().free, free_before);
+        assert_eq!(pool.frame_of(lpid(9)).unwrap(), None);
+        assert_eq!(pool.poison().class(), Some(INVARIANT));
+        let later = pool.pin_page(lpid(9), &Hold::nothing()).map(|_| ());
+        assert_stopped("pin_page after the refused create", &later, INVARIANT).unwrap();
+    }
+}
+
+/// `touch_check_table`'s fixture (card A-3c, Work 6.4): `n` 1, `F` 18, fanout
+/// 4, `slot_count` 600, epoch 1. LPIDs 1..5: x = 1 under MapLeaf 0, y = 5
+/// under MapLeaf 1. Every page written, so both MapLeafs are dirty at
+/// content epoch 1; LPIDs 2, 3 and 4 freed before the flip, so that (c)'s
+/// page lies under MapLeaf 0; then MapLeaf 0 written, which leaves MapLeaf 1
+/// dirty; then the flip, which answers the new epoch. Card A-3c-B (Work
+/// 14): one fixture per case, since the refused case poisons the pool.
+fn touch_fixture() -> Result<(Pool<WbFile, StdPrimitives>, u64, u64), StoreError> {
+    assert_eq!(min_f(1), 18);
+    let (_file, pool) =
+        wb_pool::<StdPrimitives>(18, 4, 600, 1, H_MIN_TEST).map_err(StoreError::Invalid)?;
+    let mut pages = Vec::new();
+    for m in 0x21..=0x25u8 {
+        let (v, p) = s3_new_page(&pool, m)?;
+        pages.push(v);
+        drop(p);
+    }
+    assert_eq!(pages, vec![1, 2, 3, 4, 5]);
+    for &v in &pages {
+        evict_out(&pool, lpid(v))?;
+    }
+    for v in [2u64, 3, 4] {
+        s3_free(&pool, v, 4)?;
+    }
+    evict_out(&pool, mapleaf(0))?;
+    assert_eq!(s1_flip(&pool)?, 2);
+    Ok((pool, 1, 5))
 }
 
 /// `touch_check_table` (card A-3c, Work 6.4), each case after `s1_flip`:
 /// (a) a clean MapLeaf at the old epoch may be mutated; (b) a dirty one may
 /// not, and nothing changes; (c) once mutated, it goes on. Mutant
-/// WB-TOUCH-SKIP.
+/// WB-TOUCH-SKIP. Card A-3c-B (Work 14): (b) on its own fixture, since its
+/// refusal poisons the pool with XX000; its reads that need an acquisition
+/// are made before the refusal, and that y is still dirty is read from the
+/// table (`map_pin_info`), since a latch on it is an acquisition the mark
+/// refuses. (a) then (c) run on another fixture.
 #[test]
 fn touch_check_table() {
-    assert_eq!(min_f(1), 18);
-    let (_file, pool) = wb_pool::<StdPrimitives>(18, 4, 600, 1, H_MIN_TEST).unwrap();
-    // LPIDs 1..5: x = 1 under MapLeaf 0, y = 5 under MapLeaf 1.
-    let mut pages = Vec::new();
-    for m in 0x21..=0x25u8 {
-        let (v, p) = s3_new_page(&pool, m).unwrap();
-        pages.push(v);
-        drop(p);
-    }
-    assert_eq!(pages, vec![1, 2, 3, 4, 5]);
-    let (x, y) = (1u64, 5u64);
-    // Every page written: both MapLeafs dirty at content epoch 1.
-    for &v in &pages {
-        evict_out(&pool, lpid(v)).unwrap();
-    }
-    // LPIDs 2, 3 and 4 freed before the flip, so that (c)'s page lies under
-    // MapLeaf 0; then MapLeaf 0 written, which leaves MapLeaf 1 dirty.
-    for v in [2u64, 3, 4] {
-        s3_free(&pool, v, 4).unwrap();
-    }
-    evict_out(&pool, mapleaf(0)).unwrap();
-    assert_eq!(s1_flip(&pool).unwrap(), 2);
     // (b) y touched under the dirty MapLeaf 1: the eviction is refused and
     // nothing changes.
     {
-        let p = pin(&pool, lpid(y), &Hold::nothing()).unwrap();
-        s3_touch(&pool, &p, 0x23).unwrap();
+        let (pool, _x, y) = touch_fixture().unwrap();
+        let fy = {
+            let p = pin(&pool, lpid(y), &Hold::nothing()).unwrap();
+            s3_touch(&pool, &p, 0x23).unwrap();
+            let g = p.latch_shared().unwrap();
+            assert!(g.is_dirty(), "y is dirty once touched");
+            assert_eq!(g.content_epoch(), 2);
+            drop(g);
+            p.frame()
+        };
+        let entry_before = pool.entry_of(y).unwrap();
+        assert_ne!(entry_before.slot, 0);
+        let refused = evict(&pool, lpid(y));
+        assert!(is_invalid(&refused), "a dirty MapLeaf from the old epoch");
+        assert_eq!(
+            refused.as_ref().err().map(|e| e.sqlstate()),
+            Some(INVARIANT)
+        );
+        assert_eq!(pool.poison().class(), Some(INVARIANT));
+        assert!(
+            pool.map_pin_info(fy).unwrap().holds_dirty_pin,
+            "y is still dirty"
+        );
+        assert_eq!(pool.frame_of(lpid(y)).unwrap(), Some(fy));
+        let later = pool.pin_page(lpid(y), &Hold::nothing()).map(|_| ());
+        assert_stopped("pin_page after the refused eviction", &later, INVARIANT).unwrap();
     }
-    let entry_before = pool.entry_of(y).unwrap();
-    assert_ne!(entry_before.slot, 0);
-    assert!(
-        is_invalid(&evict(&pool, lpid(y))),
-        "a dirty MapLeaf from the old epoch"
-    );
-    {
-        let p = pin(&pool, lpid(y), &Hold::nothing()).unwrap();
-        let g = p.latch_shared().unwrap();
-        assert!(g.is_dirty(), "y is still dirty");
-        assert_eq!(g.content_epoch(), 2);
-    }
-    assert_eq!(pool.entry_of(y).unwrap(), entry_before);
     // (a) x touched and evicted under MapLeaf 0, clean at content epoch 1:
     // the mutation goes on, and MapLeaf 0 is then dirty at content epoch 2.
+    // Then (c) z under MapLeaf 0 (the freed LPID 2, the lowest free):
+    // touched and evicted.
     {
-        let p = pin(&pool, lpid(x), &Hold::nothing()).unwrap();
-        s3_touch(&pool, &p, 0x24).unwrap();
+        let (pool, x, _y) = touch_fixture().unwrap();
+        {
+            let p = pin(&pool, lpid(x), &Hold::nothing()).unwrap();
+            s3_touch(&pool, &p, 0x24).unwrap();
+        }
+        assert!(matches!(
+            evict(&pool, lpid(x)).unwrap(),
+            EvictOutcome::Obtained(_)
+        ));
+        {
+            let p = pin(&pool, mapleaf(0), &Hold::nothing()).unwrap();
+            let g = p.latch_exclusive().unwrap();
+            assert!(g.is_dirty(), "MapLeaf 0 is dirty");
+            assert_eq!(g.content_epoch(), 2, "at content epoch 2");
+        }
+        let (z, p) = s3_new_page(&pool, 0x26).unwrap();
+        assert_eq!(z, 2);
+        drop(p);
+        {
+            let p = pin(&pool, lpid(z), &Hold::nothing()).unwrap();
+            s3_touch(&pool, &p, 0x26).unwrap();
+        }
+        assert!(matches!(
+            evict(&pool, lpid(z)).unwrap(),
+            EvictOutcome::Obtained(_)
+        ));
+        assert_eq!(pin_read(&pool, lpid(z)).unwrap(), 0x26);
+        assert_eq!(pool.poison().class(), None);
     }
-    assert!(matches!(
-        evict(&pool, lpid(x)).unwrap(),
-        EvictOutcome::Obtained(_)
-    ));
-    {
-        let p = pin(&pool, mapleaf(0), &Hold::nothing()).unwrap();
-        let g = p.latch_exclusive().unwrap();
-        assert!(g.is_dirty(), "MapLeaf 0 is dirty");
-        assert_eq!(g.content_epoch(), 2, "at content epoch 2");
-    }
-    // (c) z under MapLeaf 0 (the freed LPID 2, the lowest free): touched and
-    // evicted.
-    let (z, p) = s3_new_page(&pool, 0x26).unwrap();
-    assert_eq!(z, 2);
-    drop(p);
-    {
-        let p = pin(&pool, lpid(z), &Hold::nothing()).unwrap();
-        s3_touch(&pool, &p, 0x26).unwrap();
-    }
-    assert!(matches!(
-        evict(&pool, lpid(z)).unwrap(),
-        EvictOutcome::Obtained(_)
-    ));
-    assert_eq!(pin_read(&pool, lpid(z)).unwrap(), 0x26);
 }
 
 /// `map_mutation_after_flip` (card A-3c, Work 3.5, 3.7 and 6.4, against
@@ -2006,6 +2306,19 @@ fn s1_records_root() {
     let mut flip = pool.gate_exclusive().unwrap();
     assert!(is_invalid(&flip.advance_epoch()));
     assert_eq!(pool.epoch().unwrap(), u32::MAX);
+    // Card A-3c-B (Work 14): the refusal is XX000 and poisons; `epoch`,
+    // not checked, still reads `u32::MAX`, and a later acquisition is
+    // `Stopped`.
+    assert_eq!(pool.poison().class(), Some(INVARIANT));
+    assert_eq!(pool.epoch().unwrap(), u32::MAX);
+    let later = pool.gate_try_shared().map(|_| ());
+    assert_stopped(
+        "gate_try_shared after the refused advance_epoch",
+        &later,
+        INVARIANT,
+    )
+    .unwrap();
+    drop(flip);
 }
 
 /// `gate_try_table` (card A-3c, Work 14.1; G1, G2): shared holds are
@@ -2034,12 +2347,17 @@ fn gate_try_table() {
     assert!(pool.gate_try_shared().unwrap().is_some());
 }
 
-/// `writeback_absent` (card A-3c, Notes OP-8): a pool built with `Pool::new`
-/// refuses every write-back call, creates pages without §4.1's pin, and has
-/// a gate.
-#[test]
-fn writeback_absent() {
-    let file = Arc::new(WbFile::new().unwrap());
+/// One write-back call on a fresh pool built with `Pool::new` (card A-3c-B,
+/// Work 14): `Invalid` of class `InternalError`, which poisons the pool, and
+/// a later `gate_try_shared` is `Stopped`.
+fn refused_on_fresh(
+    what: &str,
+    call: impl FnOnce(
+        &Pool<WbFile, StdPrimitives>,
+        &nucleus_store::buf::GateHold<'_, WbFile, StdPrimitives>,
+    ) -> Result<(), StoreError>,
+) -> Result<(), StoreError> {
+    let file = Arc::new(WbFile::new().map_err(StoreError::Env)?);
     let pool = Pool::new_below_minimum_for_tests(
         Arc::clone(&file),
         PoolConfig {
@@ -2047,19 +2365,77 @@ fn writeback_absent() {
             page_size: PS,
             callers: 2,
         },
+    )?;
+    let g = pool.gate_try_shared()?.ok_or_else(|| {
+        StoreError::Invalid("a pool built with `Pool::new` has a gate".to_string())
+    })?;
+    let got = call(&pool, &g);
+    assert!(is_invalid(&got), "{what}");
+    assert_eq!(
+        got.as_ref().err().map(|e| e.sqlstate()),
+        Some(INVARIANT),
+        "{what}"
+    );
+    assert_eq!(pool.poison().class(), Some(INVARIANT), "{what}");
+    drop(g);
+    assert_stopped(
+        &format!("gate_try_shared after the refused {what}"),
+        &pool.gate_try_shared().map(|_| ()),
+        INVARIANT,
     )
+    .map_err(StoreError::Invalid)?;
+    Ok(())
+}
+
+/// `writeback_absent` (card A-3c, Notes OP-8): a pool built with `Pool::new`
+/// refuses every write-back call, creates pages without §4.1's pin, and has
+/// a gate. Card A-3c-B (Work 14): each write-back call on its own fresh pool,
+/// since the refusal, `Invalid`, poisons with class `InternalError` and a
+/// later `gate_try_shared` is `Stopped`; the creation and the gate's hold run
+/// on a fresh unpoisoned pool, as before.
+#[test]
+fn writeback_absent() {
+    // A pool built with `Pool::new`.
+    let fresh = || {
+        let file = Arc::new(WbFile::new().unwrap());
+        Pool::new_below_minimum_for_tests(
+            Arc::clone(&file),
+            PoolConfig {
+                frames: 3,
+                page_size: PS,
+                callers: 2,
+            },
+        )
+        .unwrap()
+    };
+    // It has a gate.
+    {
+        let pool = fresh();
+        let g = pool.gate_try_shared().unwrap();
+        assert!(g.is_some());
+    }
+    refused_on_fresh("pin_page", |pool, _g| {
+        pool.pin_page(lpid(1), &Hold::nothing()).map(|_| ())
+    })
     .unwrap();
-    let g = pool.gate_try_shared().unwrap();
-    assert!(g.is_some());
-    let g = g.unwrap();
-    assert!(is_invalid(&pool.pin_page(lpid(1), &Hold::nothing())));
-    assert!(is_invalid(&pool.alloc_lpids(1, &[], &g)));
-    assert!(is_invalid(&pool.grow_map(0, &g)));
-    assert!(is_invalid(&pool.latch_leaf_parent(0)));
-    assert!(is_invalid(&pool.set_entry(1, Ref::NULL, &g)));
-    assert!(is_invalid(&pool.supersede(Ref::NULL, &g)));
-    assert!(is_invalid(&pool.release_step6(&[])));
-    assert!(is_invalid(&pool.release_lpid(1)));
+    refused_on_fresh("alloc_lpids", |pool, g| {
+        pool.alloc_lpids(1, &[], g).map(|_| ())
+    })
+    .unwrap();
+    refused_on_fresh("grow_map", |pool, g| pool.grow_map(0, g)).unwrap();
+    refused_on_fresh("latch_leaf_parent", |pool, _g| {
+        pool.latch_leaf_parent(0).map(|_| ())
+    })
+    .unwrap();
+    refused_on_fresh("set_entry", |pool, g| {
+        pool.set_entry(1, Ref::NULL, g).map(|_| ())
+    })
+    .unwrap();
+    refused_on_fresh("supersede", |pool, g| pool.supersede(Ref::NULL, g)).unwrap();
+    refused_on_fresh("release_step6", |pool, _g| pool.release_step6(&[])).unwrap();
+    refused_on_fresh("release_lpid", |pool, _g| pool.release_lpid(1)).unwrap();
+    // A page is created without §4.1's pin on a fresh pool.
+    let pool = fresh();
     let res = pool.reserve().unwrap();
     let made = pool.create(res, lpid(2), Kind::Leaf, 1).unwrap();
     let nucleus_store::buf::CreateOutcome::Created(c) = made else {
@@ -2073,10 +2449,17 @@ fn writeback_absent() {
         }
     );
     assert!(c.is_dirty());
-    // The dirty frame is not written: the eviction is refused.
+    // The dirty frame is not written: the eviction is refused, here the
+    // pool's first refusal (card A-3c-B): XX000, which poisons.
     let fx = c.frame();
     drop(c);
-    assert!(is_invalid(&pool.evict_frame(fx, &Hold::nothing())));
+    let refused = pool.evict_frame(fx, &Hold::nothing());
+    assert!(is_invalid(&refused));
+    assert_eq!(
+        refused.as_ref().err().map(|e| e.sqlstate()),
+        Some(INVARIANT)
+    );
+    assert_eq!(pool.poison().class(), Some(INVARIANT));
 }
 
 /// `freed_frame_not_written` (card A-3c, Work 14.1; S-STORE §4.2 "Freeing":

@@ -233,15 +233,17 @@ impl<H: File, P: Primitives> Pool<H, P> {
         drop(s);
         self.fire(HookPoint::GateSharedBlocking, NO_KEY, frame);
         let mut s = self.gate_lock()?;
-        // Work 6: the mark is in the predicate, and the park report fires
-        // under the mutex, immediately before the wait.
-        while !Gate::<P>::shared_grantable(&s) && self.gate().poison.class().is_none() {
+        // Work 6: the mark is in the predicate, read once per round under
+        // the mutex, and the park report fires under it, immediately before
+        // the wait. A shared waiter leaving on the mark holds nothing to
+        // undo.
+        while !Gate::<P>::shared_grantable(&s) {
+            if let Some(class) = self.gate().poison.class() {
+                return Err(StoreError::Stopped(class));
+            }
             self.fire_wb(HookPoint::GateParked, NO_KEY, frame);
             s = self.gate().changed.wait(s).map_err(|e| self.raise_own(e))?;
         }
-        drop(s);
-        self.gate().poison.check()?;
-        let mut s = self.gate_lock()?;
         self.grant_shared(&mut s)
     }
 
@@ -294,16 +296,19 @@ impl<H: File, P: Primitives> Pool<H, P> {
         drop(s);
         self.fire(HookPoint::GateExclusiveWaiting, NO_KEY, NO_FRAME);
         let mut s = self.gate_lock()?;
-        // Work 6: the mark is in the predicate, and the park report fires
-        // under the mutex, immediately before the wait.
-        while !Gate::<P>::exclusive_grantable(&s) && self.gate().poison.class().is_none() {
+        // Work 6: the mark is in the predicate, read once per round under
+        // the mutex, and the park report fires under it, immediately before
+        // the wait.
+        while !Gate::<P>::exclusive_grantable(&s) {
+            if let Some(class) = self.gate().poison.class() {
+                // The exclusive waiter deregisters and wakes every waiter:
+                // G1 reads that count.
+                s.waiting_exclusive = s.waiting_exclusive.saturating_sub(1);
+                self.gate().changed.notify_all();
+                return Err(StoreError::Stopped(class));
+            }
             self.fire_wb(HookPoint::GateParked, NO_KEY, FrameId(1));
             s = self.gate().changed.wait(s).map_err(|e| self.raise_own(e))?;
-        }
-        if let Err(stopped) = self.gate().poison.check() {
-            s.waiting_exclusive = s.waiting_exclusive.saturating_sub(1);
-            self.gate().changed.notify_all();
-            return Err(stopped);
         }
         self.grant_exclusive(&mut s)
     }

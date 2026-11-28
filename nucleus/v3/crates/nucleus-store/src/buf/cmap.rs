@@ -200,11 +200,8 @@ impl<P: Primitives> BodyCell<P> {
         let mut s = self.own(self.slot.lock().map_err(|_| poisoned("map latch")))?;
         if s.body.is_some() {
             // Work 5: after the body is here.
-            return self.own(
-                self.poison
-                    .check()
-                    .and_then(|()| s.body.take().ok_or_else(no_body)),
-            );
+            self.poison.check()?;
+            return s.body.take().ok_or_else(no_body);
         }
         s.waiters = self.own(
             s.waiters
@@ -214,18 +211,22 @@ impl<P: Primitives> BodyCell<P> {
         drop(s);
         before_wait();
         let mut s = self.own(self.slot.lock().map_err(|_| poisoned("map latch")))?;
-        while s.body.is_none() && self.poison.class().is_none() {
+        // Work 6: the mark is read once per round, under the mutex, before
+        // the park report and the wait.
+        loop {
+            if let Some(class) = self.poison.class() {
+                // The waiter undoes its registration and returns the error;
+                // its count goes under the same hold.
+                s.waiters = s.waiters.saturating_sub(1);
+                return Err(StoreError::Stopped(class));
+            }
+            if s.body.is_some() {
+                break;
+            }
             parked(leaf);
             s = self.own(self.wake.wait(s).map_err(|_| poisoned("map latch")))?;
         }
-        if let Err(stopped) = self.poison.check() {
-            // The waiter undoes its registration.
-            s.waiters = s.waiters.saturating_sub(1);
-            return Err(stopped);
-        }
         s.waiters = s.waiters.saturating_sub(1);
-        // Work 5: after the body is here.
-        self.poison.check()?;
         s.body.take().ok_or_else(no_body)
     }
 
@@ -788,9 +789,8 @@ impl<H: File, P: Primitives> Pool<H, P> {
         let key = PageKey::MapLeaf(leaf);
         let before_wait = || self.fire(HookPoint::MapLatchWaiting, key, NO_FRAME);
         let parked = |at: PageKey| self.fire_wb(HookPoint::MapLatchParked, at, NO_FRAME);
+        // Work 5's after-check is the cell's own, once it holds the body.
         let body = node.cell.take_then(key, before_wait, &parked)?;
-        // Work 5: after the body is held.
-        let body = self.stop_if_marked(body)?;
         Ok(LeafParent {
             cell: Arc::clone(&node.cell),
             body,
