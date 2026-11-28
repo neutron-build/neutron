@@ -4152,13 +4152,26 @@ expect_ok "runner e2e: ACC: premise: through the no-op shim a line sees the open
 RT=/run/user/$(id -u)
 SUITE_NS=$(readlink /proc/self/ns/pid)
 export MSK_T=$t
-touch "$RT/nv3-suite-marker"
-expect_ok "runner mask: premise: the marker is visible in this environment's runtime dir" test -e "$RT/nv3-suite-marker"
+# ENF-HARDEN-1 (ENF-FASTGATE-1-F1; verdict ENF-FASTGATE-1's anomaly): the
+# marker is this run's alone. Every host-level run of this suite by the same
+# uid used to touch and remove one fixed path, $RT/nv3-suite-marker, so a
+# run beside it could remove the marker between a row's touch and its read:
+# the opt-in row went red, and wherever the runtime dir holds nothing but
+# the marker (fresh-gate's own container, an isolated run) every "not
+# visible" row then passed with the mask off. mark_new makes a new one per
+# call: another run is another caller, and neither can remove the other's.
+# mark_make is this run's: MARK the path, MARKNAME what a listing of the
+# runtime dir shows, MSK_MARKNAME the same for the python probes.
+mark_new() { mktemp "$RT/nv3-suite-marker.XXXXXXXX"; }
+mark_make() { MARK=$(mark_new); MARKNAME=${MARK##*/}; export MSK_MARKNAME=$MARKNAME; }
+mark_make
+expect_ok "runner mask: premise: the marker is visible in this environment's runtime dir" test -e "$MARK"
 # Payloads for the rows: connect-only probes (nothing is ever sent), a plant
 # attempt in a fake $HOME, and kernel-level unmask attempts (no mount(8) uid gate).
 cat >"$t/msk-rt.sh" <<'M'
 #!/usr/bin/env bash
 ls -A "$1"
+echo "listing=$?"
 echo "ssh-entries $(ls -A "$HOME/.ssh" 2>/dev/null | grep -c .)"
 python3 - "$1/bus" <<'Q'
 import socket, sys
@@ -4219,7 +4232,7 @@ if which == "nested":
 if which == "mask-runtime":
     code, out = rc.finish_contained(rc.spawn_contained(["bash", os.environ["MSK_T"] + "/msk-rt.sh", "/run/user/" + str(os.getuid())], os.getcwd(), dict(os.environ, E2E_NS="real"), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True), 60)
     print(out)
-    sys.exit(0 if code == 0 and "nv3-suite-marker" not in out and "connect-failed" in out and "connect-ok" not in out and "ssh-entries 0" in out else 1)
+    sys.exit(0 if code == 0 and "listing=0" in out and os.environ["MSK_MARKNAME"] not in out and "connect-failed" in out and "connect-ok" not in out and "ssh-entries 0" in out else 1)
 if which == "ro-home":
     env = dict(os.environ, HOME=os.environ["MSK_T"] + "/fakehome", E2E_NS="real")
     code, out = rc.finish_contained(rc.spawn_contained(["bash", os.environ["MSK_T"] + "/msk-ro.sh"], os.getcwd(), env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True), 60)
@@ -4237,6 +4250,23 @@ if which == "unmask":
     print(out)
     ok = code == 0 and "ok-BAD" not in out and "direct EPERM EPERM" in out and "nested EINVAL EINVAL" in out and "leftovers []" in out
     sys.exit(0 if ok else 1)
+if which == "rt-listing":
+    # ENF-HARDEN-1: the runtime dir as a container lists it, one entry per line;
+    # the exit status is ls's own, so a listing that never happened fails the row.
+    # MSK_KEEP=1 is the podman opt-in (the runtime dir stays mounted).
+    code, out = rc.finish_contained(rc.spawn_contained(["ls", "-A", "/run/user/" + str(os.getuid())], os.getcwd(), dict(os.environ, E2E_NS="real"), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, keep_runtime=os.environ.get("MSK_KEEP") == "1"), 60)
+    print(out)
+    sys.exit(code)
+if which == "mask-off-seen":
+    # ENF-HARDEN-1: the verdict's X-MASK-OFF, a copy of the runner whose mask_env
+    # never hides the runtime dir, in place of the real one for one container.
+    # This run's marker must be listed: that is what fails MASK-NONE when the
+    # mask is really off.
+    s2 = importlib.util.spec_from_file_location("rc_nomask", os.environ["MSK_NOMASK"])
+    nm = importlib.util.module_from_spec(s2); s2.loader.exec_module(nm)
+    code, out = nm.finish_contained(nm.spawn_contained(["ls", "-A", "/run/user/" + str(os.getuid())], os.getcwd(), dict(os.environ, E2E_NS="real"), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True), 60)
+    print(out)
+    sys.exit(0 if code == 0 and os.environ["MSK_MARKNAME"] in out.split() else 1)
 if which == "cwd-escape":
     # R1 (rework): the fake home copies the real layout — the worktree two levels
     # below $HOME, its parent no writable exception — so a relative write one
@@ -4516,17 +4546,81 @@ expect_ok "runner trust: that refusal started nothing either" ct_untouched XNG
 rt_listing='ls -A /run/user/$(id -u) >"$FAKE_OC_N".rt'
 E2E_NS=real e2ea XOM "$rt_listing" work --attempts 1
 rm -f "$e/XOM.n.pid"
-expect_ok "runner opt-in: a card with no Container line keeps the runtime dir masked" bash -c '! grep -qx nv3-suite-marker "$1"' _ "$e/XOM.n.rt"
+# ENF-HARDEN-1: a "not visible" answer needs its listing. The old assertion
+# passed when the listing file was missing (verdict ENF-FASTGATE-1: it did
+# so in a control run where the runner never started), so the file must exist.
+rt_lacks() { [ -e "$1" ] && ! grep -qxF -- "$2" "$1"; }
+rt_has() { [ -e "$1" ] && grep -qxF -- "$2" "$1"; }
+expect_ok "runner opt-in: a card with no Container line keeps the runtime dir masked" rt_lacks "$e/XOM.n.rt" "$MARKNAME"
+expect_no "runner opt-in: a missing listing fails the masked row, so it cannot pass vacuously" rt_lacks "$e/XOM.n.rt.missing" "$MARKNAME"
 expect_ok "runner opt-in: the no-line run passes, contained" res XOM "rc == 0 and r['pass'] and $closed"
 e2eac() { local n=$1 acc=$2 oc=$3 id=${1%%-*}; shift 3; rm -f "$e/$n.n"
   printf '# CARD %s: e2e\n\nClass: test        Author: S (t)        Status: ready\nBase: e2e/base        Depends: —        Gate: S\nContainer: podman\n\n## Goal\nt\n\n## Touch only\n- nucleus/v3/spikes/\n\n## Acceptance\n- `%s`\n- `cd nucleus/v3 && bash scripts/gate.sh`\n' "$id" "$acc" >"$e/cards/$id.local.md"
   (cd "$r" && FAKE_OC=$oc FAKE_OC_N=$e/$n.n E2E=$e PYTHONDONTWRITEBYTECODE=1 python3 "$t/e2e.py" "$v3/tools/run_card.py" "$e/$n" "$e/cards/$id.local.md" --base e2e/base "$@") || true; }
 E2E_NS=real e2eac XOI "$rt_listing" work --attempts 1
 rm -f "$e/XOI.n.pid"
-expect_ok "runner opt-in: a Container: podman line keeps the runtime dir for that card" bash -c 'grep -qx nv3-suite-marker "$1"' _ "$e/XOI.n.rt"
+expect_ok "runner opt-in: a Container: podman line keeps the runtime dir for that card" rt_has "$e/XOI.n.rt" "$MARKNAME"
 expect_ok "runner opt-in: the opt-in run passes and its output says the runtime dir stays mounted" \
   res XOI "rc == 0 and r['pass'] and $closed and '[XOI] Container: podman: the runtime dir' in out"
-rm -f "$RT/nv3-suite-marker"
+# ENF-HARDEN-1: two runs beside each other (a promote beside a gate, parallel
+# mutant runs). Another run is another mark_new; its end-of-block rm has
+# landed before this run's reads, the worst case of the window. This run's
+# marker is still there, still hidden from a masked container and still
+# visible to an opt-in one. With one shared path that rm took the marker:
+# the opt-in row went red.
+two_runs_other_rm() {
+  local m2 rc=0
+  m2=$(mark_new); rm -f "$m2"
+  [ -e "$MARK" ] || { echo "the other run's rm took this run's marker"; rc=1; }
+  MSK_KEEP=1 msk_rc rt-listing >"$t/two.oi" || { echo "the opt-in listing did not run:"; cat "$t/two.oi"; rc=1; }
+  grep -qxF -- "$MARKNAME" "$t/two.oi" || { echo "this run's marker is not in the opt-in listing:"; cat "$t/two.oi"; rc=1; }
+  msk_rc mask-runtime || rc=1
+  rm -f "$m2"
+  return "$rc"
+}
+expect_ok "runner mask: two runs: another run's marker removal leaves this run's marker there, hidden from a masked container and visible to an opt-in one (PER-RUN-MARKER)" two_runs_other_rm
+# The blinding itself. X-MASK-OFF (the verdict's probe mutant: a copy of the
+# runner whose mask_env never hides the runtime dir) must still be seen by
+# the check that fails MASK-NONE, with another run's rm in the window. With
+# the shared marker in a runtime dir holding nothing else, that check saw
+# an empty dir and passed: nine red rows went green.
+mask_off_copy() {
+  PYTHONDONTWRITEBYTECODE=1 python3 - "$v3/tools/run_card.py" "$t/run_card.nomask.py" <<'N' || return 1
+import pathlib, sys
+lines = pathlib.Path(sys.argv[1]).read_text().split("\n")
+hits = [i for i, l in enumerate(lines) if l.strip() == 'hide.insert(0, pathlib.Path(f"/run/user/{os.getuid()}"))']
+if len(hits) != 1:
+    sys.exit(f"the runner hides the runtime dir on {len(hits)} lines, not 1")
+lines[hits[0]] = lines[hits[0]][:8] + "pass  # the copy never hides the runtime dir"
+pathlib.Path(sys.argv[2]).write_text("\n".join(lines))
+N
+  [ "$(diff "$v3/tools/run_card.py" "$t/run_card.nomask.py" | grep -c '^[<>]')" -eq 2 ] && ! grep -qF "hide.insert(0," "$t/run_card.nomask.py" && PYTHONDONTWRITEBYTECODE=1 python3 -c 'import ast, sys; ast.parse(open(sys.argv[1]).read())' "$t/run_card.nomask.py"
+}
+expect_ok "runner mask: premise: the mask-off copy of the runner exists, one line different, parses, and never hides the runtime dir" mask_off_copy
+two_runs_mask_off() {
+  local m2 rc=0
+  m2=$(mark_new); rm -f "$m2"
+  MSK_NOMASK=$t/run_card.nomask.py msk_rc mask-off-seen || rc=1
+  rm -f "$m2"
+  return "$rc"
+}
+expect_ok "runner mask: two runs: with the mask off and another run's marker removal in the window, this run's marker is still seen, so the masked row is not blinded (PER-RUN-MARKER)" two_runs_mask_off
+# The other way round: this run's own end-of-block rm, with a run still
+# inside its block beside it. Its marker survives, visible to an opt-in
+# container. The rm inside the row is this run's; the line after the row
+# repeats it, for an abort inside the row.
+two_runs_this_rm() {
+  local m2 rc=0
+  m2=$(mark_new)
+  rm -f "$MARK"
+  [ -e "$m2" ] || { echo "this run's rm took the other run's marker"; rc=1; }
+  MSK_KEEP=1 msk_rc rt-listing >"$t/two.oi" || { echo "the opt-in listing did not run:"; cat "$t/two.oi"; rc=1; }
+  grep -qxF -- "${m2##*/}" "$t/two.oi" || { echo "the other run's marker is not in the opt-in listing:"; cat "$t/two.oi"; rc=1; }
+  rm -f "$m2"
+  return "$rc"
+}
+expect_ok "runner mask: two runs: this run's marker removal leaves a run still inside its block its marker, visible to an opt-in container (PER-RUN-MARKER)" two_runs_this_rm
+rm -f "$MARK"
 # ACC-NO-END: a same-group child of one line, the only thing kill_child's killpg (not
 # the namespace) reaches, must be dead when the next line starts. Through the no-op
 # shim, where the group kill is all there is, as for BG. .sg proves line 1 ran.
@@ -5203,16 +5297,16 @@ expect_ok "fresh-gate: FGC: (planted PATH) nothing is left" fg_clean
 # worker code with every row green. The stub gate is that worker code: it reads
 # the runtime dir and ~/.ssh from inside, and its stdout passes through
 # fresh-gate unchanged, so the row sees exactly what the worker saw.
-touch "$RT/nv3-suite-marker"
-expect_ok "premise: FG-NOHIDE: the marker is visible in this environment's runtime dir" test -e "$RT/nv3-suite-marker"
+mark_make  # ENF-HARDEN-1: a fresh one for this block; its name goes into the stub gate below
+expect_ok "premise: FG-NOHIDE: the marker is visible in this environment's runtime dir" test -e "$MARK"
 git -C "$r" checkout -q -b card/v3-FGNH nucleus/v3-scaffold
-printf '#!/usr/bin/env bash\necho "runhide=$(ls -A /run/user/$(id -u) 2>/dev/null | grep -c .) ssh=$(ls -A "$HOME/.ssh" 2>/dev/null | grep -c .) marker=$(ls -A /run/user/$(id -u) 2>/dev/null | grep -cx nv3-suite-marker)"\necho "GATE EXIT=0"\nexit 0\n' >"$r/nucleus/v3/scripts/gate.sh"
+printf '#!/usr/bin/env bash\necho "runhide=$(ls -A /run/user/$(id -u) 2>/dev/null | grep -c .) ssh=$(ls -A "$HOME/.ssh" 2>/dev/null | grep -c .) marker=$(ls -A /run/user/$(id -u) 2>/dev/null | grep -cx %s)"\necho "GATE EXIT=0"\nexit 0\n' "$MARKNAME" >"$r/nucleus/v3/scripts/gate.sh"
 git -C "$r" add nucleus/v3/scripts/gate.sh && git -C "$r" commit -qm "nucleus v3: FGNH work" && git -C "$r" checkout -q nucleus/v3-scaffold
 fgrun card/v3-FGNH
 fgnh() { fg_show; [ "$(cat "$t/fg.rc")" = 0 ] && [ "$(tail -n 1 "$t/fg.out")" = "GATE EXIT=0" ] && grep -qxF "runhide=0 ssh=0 marker=0" "$t/fg.out"; }
 expect_ok "fresh-gate: FGC: the gate's worker code sees neither the runtime dir nor ~/.ssh (FG-NOHIDE)" fgnh
 expect_ok "fresh-gate: FGC: (FG-NOHIDE) nothing is left" fg_clean
-rm -f "$RT/nv3-suite-marker"
+rm -f "$MARK"
 # A HOME whose masks cannot be set up: the setup shell's first mount fails, the
 # probe never answers, and the whole thing is a refusal — the gate never ran.
 HOME=$t/fg-no-such-home fgrun card/v3-FGR
