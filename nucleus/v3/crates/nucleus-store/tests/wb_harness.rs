@@ -17,7 +17,8 @@
 //! Mutants: LOAD-KEPT-ACROSS-RESTART, WB-GATE-BLOCKING, WB-GATE-WRITER-
 //! STARVE (`t_pin_load_race_k`), RELOAD-BEFORE-FLIP (its variant),
 //! FREESET-LOCK-IO, FREESET-LOCK-INVERT (`t_freeset_lock_order` and its
-//! boundary variant), EVICT-SKIP-DIRTY, POOL-GROW (`row_i_pool_bound_e4`).
+//! boundary variant), EVICT-SKIP-DIRTY, POOL-GROW (`row_i_pool_bound_e4`);
+//! KEPT-NO-UNHELD (`kept_write_wakes_waiter`, card A-3c-C, Work 11.4).
 
 mod harness;
 mod wb_support;
@@ -27,24 +28,26 @@ use std::fmt::Debug;
 use std::sync::Arc;
 
 use harness::{Bounds, Explore, Harness, Shuttle, check};
+use nucleus_store::StoreError;
 use nucleus_store::buf::{
-    FrameId, FrameInfo, FrameState, Hold, HookPoint, LpidAlloc, PageKey, PinOutcome, Pool,
-    PoolConfig,
+    EvictOutcome, FrameId, FrameInfo, FrameState, Hold, Hook, HookPoint, LpidAlloc, PageKey,
+    PinOutcome, Pool, PoolConfig,
 };
 use nucleus_store::meta::Ref;
 use nucleus_store::page;
-use nucleus_store::sync::Primitives;
+use nucleus_store::sync::{Mutex, Primitives};
 use wb_support::drive::{
     evict_out, s1_flip, s3_free, s3_make_mapleaf, s3_mapleaf_pin, s3_new_page,
 };
+use wb_support::fail::{Holds, Tell, hold_here};
 use wb_support::file::WbFile;
 use wb_support::model::{Event, ModelPauser};
 use wb_support::track::Tracker;
 use wb_support::{H_MIN_TEST, MARK, PS, min_f, pin, pin_read, wb_pool};
 
 use HookPoint::{
-    GateExclusiveWaiting, GateSharedBlocking, LoadPublished, LoadWaiting, MapLatchWaiting,
-    Restarting, UnpinWait, WaitWoken,
+    EvictWrite, GateExclusiveWaiting, GateSharedBlocking, LoadPublished, LoadWaiting,
+    MapLatchWaiting, Restarting, UnpinParked, UnpinWait, WaitWoken,
 };
 
 /// The key with no page: what the gate's hooks fire with.
@@ -978,6 +981,246 @@ const MAP_LATCH_BOUNDS: Bounds = Bounds {
 fn map_latch_wait() {
     let report = check(MAP_LATCH_BOUNDS, map_latch_scenario::<Shuttle>)
         .map_err(|f| format!("map_latch_wait: {f}"))
+        .unwrap();
+    assert_eq!(report.executions, 1000, "PCT's executions");
+}
+
+// ------------------------------- A-3c-F2 item 4: a Kept write's unheld event
+
+/// The name R tells the controller once it has pinned `v`, and parks on
+/// until W's second park report releases it.
+const R_PINNED: &str = "R pinned";
+
+/// The exploration of `kept_write_wakes_waiter` (card A-3c-C, Work 11.4).
+const KEPT_BOUNDS: Bounds = Bounds {
+    explore: Explore::Pct {
+        seed: 0xA3CC_0101,
+        depth: 3,
+        executions: 1000,
+    },
+    max_steps: 200_000,
+};
+
+/// The scenario of `kept_write_wakes_waiter`: the fixture, then E, R and W
+/// under the controller, which records what each did and judges only once
+/// every thread has ended.
+fn kept_write<H: Harness>() -> Result<(), String> {
+    assert_eq!(min_f(3), 46);
+    let (_file, pool) = wb_pool::<H>(46, 4, 600, 1, H_MIN_TEST)?;
+    let pool: Shared<H> = Arc::new(pool);
+    // Pages `v` and `u` under MapLeaf 0, both dirty and unpinned: MapLeaf 0
+    // holds a §4.1 pin for each, so neither E5's `mark_written` of `v` nor
+    // E5's own pin of MapLeaf 0 (which sets `v`'s entry) can be the
+    // MapLeaf's last count, and neither is an unheld event. The only one is
+    // E's `Kept`.
+    let (v, p_v) = s3_new_page(&*pool, 0x61).map_err(said)?;
+    let (u, p_u) = s3_new_page(&*pool, 0x62).map_err(said)?;
+    if v != 1 || u != 2 {
+        return Err(format!("v is LPID {v} and u is LPID {u}, not 1 and 2"));
+    }
+    drop(p_v);
+    // `u`'s pin is the controller's: `u` is no victim, and its §4.1 pin
+    // keeps MapLeaf 0 held once `v` is written.
+    let p_u = p_u;
+    let f_v = pool
+        .frame_of(lpid(v))
+        .map_err(said)?
+        .ok_or("v has no frame")?;
+    let m = pool
+        .frame_of(mapleaf(0))
+        .map_err(said)?
+        .ok_or("MapLeaf 0 has no frame")?;
+    // Every other ordinary frame is held by a reservation of the
+    // controller's: the 41 ordinary frames less `v`, `u` and MapLeaf 0.
+    let mut reserved = Vec::new();
+    for _ in 0..38 {
+        reserved.push(pool.reserve().map_err(said)?);
+    }
+    let st = pool.stats().map_err(said)?;
+    // The 5 reserve frames are `Reserved` too, so `reserved` counts 43.
+    if (st.resident, st.free, st.reserved) != (3, 0, 43) {
+        return Err(format!("the fixture's pool is {st:?}"));
+    }
+    if pool.map_pin_info(m).map_err(said)?.dirty_pins != 2
+        || pool.frame_info(m).map_err(said)?.pins != 2
+    {
+        return Err("MapLeaf 0 is held by anything but v's and u's §4.1 pins".to_string());
+    }
+    let kv = lpid(v);
+    let pz = Arc::new(ModelPauser::<H>::new());
+    let holds = Arc::new(Holds::<H>::new());
+    let parks = Arc::new(Mutex::<H, usize>::new(0));
+    // The hook is the pauser's, then a count of the park reports at A7: the
+    // second is W's re-park, and it alone releases R, by an event the hook
+    // sends, never a clock.
+    let inner = pz.hook();
+    let hook: Hook = {
+        let parks = Arc::clone(&parks);
+        let holds = Arc::clone(&holds);
+        Arc::new(move |point, key, frame| {
+            inner(point, key, frame);
+            if point == UnpinParked
+                && let Ok(mut n) = parks.lock()
+            {
+                *n += 1;
+                if *n == 2 {
+                    let _ = holds.release(R_PINNED);
+                }
+            }
+        })
+    };
+    pool.set_hook(Some(hook));
+    pz.pause_at(EvictWrite, kv)?;
+    pz.report(UnpinParked, NO_KEY)?;
+
+    // E: the evictor, paused at E4's `EvictWrite`, where it holds `v`'s
+    // exclusive latch and its gate try-hold, and `v` is unpinned.
+    let e = {
+        let pool = Arc::clone(&pool);
+        let pz = Arc::clone(&pz);
+        H::spawn(move || {
+            let _done = DoneOnDrop { pz, name: "E" };
+            pool.evict_frame(f_v, &Hold::nothing())
+                .map(|out| matches!(out, EvictOutcome::Kept))
+        })
+    };
+    let mut problem = match pz.next_event()? {
+        ev if arrived(&ev, EvictWrite, kv) => None,
+        ev => Some(format!(
+            "E's first event was {ev:?}, not Arrived(EvictWrite)"
+        )),
+    };
+    // R: a count on `v`'s frame, so `v` is pinned; it then tells the
+    // controller and parks until the hook's second park report.
+    let mut r = None;
+    if problem.is_none() {
+        r = Some({
+            let pool = Arc::clone(&pool);
+            let pz = Arc::clone(&pz);
+            let holds = Arc::clone(&holds);
+            H::spawn(move || -> Result<(), StoreError> {
+                let tell: Tell = {
+                    let pz = Arc::clone(&pz);
+                    Arc::new(move |name| pz.done(name))
+                };
+                let _done = DoneOnDrop { pz, name: "R" };
+                let pin = pool.pin_frame(f_v)?;
+                hold_here(&holds, &tell, R_PINNED)?;
+                drop(pin);
+                Ok(())
+            })
+        });
+        match pz.next_event()? {
+            Event::Done(n) if n == R_PINNED => {}
+            ev => {
+                problem = Some(format!(
+                    "R's first event was {ev:?}, not Done(\"{R_PINNED}\")"
+                ))
+            }
+        }
+    }
+    // W: finds every ordinary frame held and parks at A7: its park report.
+    let mut w = None;
+    if problem.is_none() {
+        w = Some({
+            let pool = Arc::clone(&pool);
+            let pz = Arc::clone(&pz);
+            H::spawn(move || {
+                let _done = DoneOnDrop { pz, name: "W" };
+                pool.reserve().map(|res| res.frame())
+            })
+        });
+        match pz.next_event()? {
+            ev if seen(&ev, UnpinParked, NO_KEY) => {}
+            ev => {
+                problem = Some(format!(
+                    "W's first event was {ev:?}, not its park report UnpinParked"
+                ));
+            }
+        }
+    }
+    // E is released: its write ends `Kept` (R's pin), which is the unheld
+    // event, and W, woken, finds `v` still pinned by R and parks again: a
+    // second park report. The hook then releases R, whose unpin is U1's
+    // event, and W takes `v`'s frame. The ends of E, R and W and W's second
+    // park come interleaved; all are taken before any is judged.
+    let mut got: BTreeSet<&'static str> = BTreeSet::new();
+    let mut park_reports = 1;
+    if problem.is_none() {
+        pz.release(EvictWrite, kv)?;
+        for _ in 0..64 {
+            match pz.next_event()? {
+                Event::Seen(HookPoint::UnpinParked, k, _) if k == NO_KEY => park_reports += 1,
+                Event::Done(n) => {
+                    got.insert(n);
+                }
+                other => {
+                    problem = Some(format!("an unexpected event: {other:?}"));
+                    break;
+                }
+            }
+            if got.len() == 3 {
+                break;
+            }
+        }
+    }
+    // Release everything, join, and only then judge.
+    pz.release_all()?;
+    holds.release(R_PINNED).map_err(said)?;
+    let r_e = H::join(e).map_err(said)?;
+    let r_r = r.map(H::join);
+    let r_w = w.map(H::join);
+    drop(p_u);
+    drop(reserved);
+    if let Some(problem) = problem {
+        return Err(problem);
+    }
+    if got != BTreeSet::from(["E", "R", "W"]) {
+        return Err(format!(
+            "the threads that ended are {got:?}, not E, R and W"
+        ));
+    }
+    if park_reports != 2 {
+        return Err(format!("W's park reports were {park_reports}, not two"));
+    }
+    let kept = r_e.map_err(said)?;
+    if !kept {
+        return Err("E's eviction did not end Kept".to_string());
+    }
+    r_r.ok_or("R was not started")?
+        .map_err(said)?
+        .map_err(said)?;
+    let got_w = r_w
+        .ok_or("W was not started")?
+        .map_err(said)?
+        .map_err(said)?;
+    if got_w != f_v {
+        return Err(format!("W took {got_w:?}, not v's frame {f_v:?}"));
+    }
+    Ok(())
+}
+
+/// `kept_write_wakes_waiter` (card A-3c-C, Work 11.4; follow-up A-3c-F2
+/// item 4; A-3c Work 8.3's rule "a write that cleans a victim and leaves it
+/// in the table counts as an unheld event"): a frame acquisition parked at
+/// A7 is woken by a dirty eviction's `Kept`. `n` 3, `F` 46 (`N` 41), fanout
+/// 4, `slot_count` 600. E is paused at `EvictWrite` with `v` latched and
+/// unpinned; R pins `v` (a count); W, finding every ordinary frame held,
+/// parks at A7 (park report 1). Released, E's write ends `Kept`, since `v`
+/// is pinned: `cleaned_victim_left` is the unheld event that wakes W, which
+/// re-parks (park report 2), since `v` is still pinned. The hook's second
+/// park report releases R; its unpin wakes W, which takes `v`'s frame. Pass:
+/// every execution ends with W's reservation obtained and `Done` from E, R
+/// and W. Notes, SF-C13: the rule is redundant for liveness by verdict
+/// A-3c's ruling (d), and this test pins it as card A-3c states it. Mutant
+/// KEPT-NO-UNHELD (`cleaned_victim_left` not called at E5's and E6's
+/// `Kept`): `Deadlock` in every execution, since W never re-parks and R is
+/// never released. The controller waits only on events a correct build
+/// sends: E's pause, R's tell, W's first park report, then the three ends.
+#[test]
+fn kept_write_wakes_waiter() {
+    let report = check(KEPT_BOUNDS, kept_write::<Shuttle>)
+        .map_err(|f| format!("kept_write_wakes_waiter: {f}"))
         .unwrap();
     assert_eq!(report.executions, 1000, "PCT's executions");
 }
