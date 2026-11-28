@@ -18,9 +18,12 @@
 //! # Determinism, the harness's invariant
 //!
 //! A model test's result is a function of its bounds, its code and the
-//! pinned model checker. No clock, environment variable, OS randomness,
-//! hash-iteration order or thread identity may reach the schedules or the
-//! outcome. So a failure reproduces by running the same test again, which
+//! pinned model checker. No platform clock, environment variable, OS
+//! randomness, hash-iteration order or thread identity may reach the
+//! schedules or the outcome. The model clock ([`clock::ModelEnv`]; card
+//! A-4c0-T) is the harness's own state, which only a test's clock steps
+//! move ([`clock::ModelEnv::step`]). So a failure reproduces by running the
+//! same test again, which
 //! fails at the same execution; by [`replay`] of its schedule; and by a
 //! [`census`], whose resumed runs continue the same scheduler state. The
 //! model checker reads `SHUTTLE_RANDOM_SEED` itself; the seed guard turns
@@ -79,12 +82,14 @@
 use std::any::Any;
 use std::cell::RefCell;
 use std::fmt;
+use std::ops::{Deref, DerefMut};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
 
-use nucleus_store::sync::{Poisoned, Primitives, StdPrimitives};
+use nucleus_store::sync::{Poisoned, Primitives, StdPrimitives, WaitEnd};
 use shuttle::scheduler::{
     DfsScheduler, PctScheduler, RandomScheduler, ReplayScheduler, Schedule, Scheduler, Task, TaskId,
 };
@@ -96,8 +101,11 @@ use shuttle::sync::{
 };
 use shuttle::{Config, FailurePersistence, MaxSteps, Runner};
 
+pub mod clock;
 pub mod monitor;
 pub mod suite;
+
+use clock::{Registration, Registrations};
 
 /// The model checker's backend for the store's sync layer (card A-4c0 Work
 /// 5; S-STORE §15: "a test build with the checker's").
@@ -107,12 +115,106 @@ pub mod suite;
 /// library's, so a holder's panic poisons it (F5), and its condition variable
 /// has no spurious wakeups and wakes, on `notify_one`, whichever waiter the
 /// scheduler picks.
+///
+/// **The timed wait** (card A-4c0-T; S-STORE §15 "Timed waits"; the rules
+/// T1 to T8 are [`clock`]'s). The model checker has no time, so the backend
+/// models it itself:
+/// - **T8.** The model checker's own `Condvar::wait_timeout` is not used,
+///   because it never times out; nor is its thread park, because a parked
+///   task stays a scheduling candidate at every step, so a park loop's
+///   exhaustive search never ends.
+/// - A timed waiter registers on the clock of the execution
+///   ([`clock::ModelEnv`], built by the test inside the execution) and
+///   sleeps on a condition variable of its own, so that a clock step's wake
+///   and a notify's are both kept (T2, T5).
+/// - **T4, `notify_one`** wakes the earliest-registered timed waiter on the
+///   condition variable that is still waiting, if there is one, and
+///   otherwise one untimed waiter, as before the timed wait existed.
+///   `notify_all` wakes both kinds. So when both kinds wait on one
+///   condition variable, the schedules in which `notify_one` picks the
+///   untimed waiter are not explored; a card that mixes the two kinds
+///   states its test for that other choice.
+/// - A lock, an untimed wait, or a notify on a condition variable that has
+///   no registered timed waiter makes exactly the model checker's calls it
+///   made before the timed wait existed, so no untimed schedule changes.
 pub struct Shuttle;
+
+/// The model checker's mutex guard with its mutex (card A-4c0-T Work 2): a
+/// timed waiter must take its mutex again once its wait ends, and the model
+/// checker's guard gives no way back to its mutex. It derefs to the guard's
+/// value, and dropping it releases the mutex.
+pub struct ModelGuard<'a, T: Send + 'a> {
+    /// The mutex that is held.
+    mutex: &'a ModelMutex<T>,
+    /// The model checker's guard.
+    guard: ModelMutexGuard<'a, T>,
+}
+
+impl<T: Send> Deref for ModelGuard<'_, T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.guard
+    }
+}
+
+impl<T: Send> DerefMut for ModelGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.guard
+    }
+}
+
+/// The model checker's condition variable with the timed waiters registered
+/// on it (card A-4c0-T Work 2): the backend's condition variable.
+///
+/// The ids live in a [`StdMutex`] that is never held across a call to the
+/// model checker (T6), so looking at them is no scheduling point. With no
+/// id registered, every call is as it was before the timed wait existed.
+pub struct TimedCondvar {
+    /// The model checker's condition variable, for the untimed waiters.
+    condvar: ModelCondvar,
+    /// The timed waiters registered on it, in registration order.
+    ids: Registrations,
+}
+
+impl TimedCondvar {
+    /// The timed waiters registered on this condition variable, in
+    /// registration order. The list's mutex is released before any call to
+    /// the model checker.
+    fn registered(&self) -> Vec<Registration> {
+        match self.ids.lock() {
+            Ok(list) => list.clone(),
+            // The list is held only across a push and a removal, so no
+            // panic can poison it. An empty list leaves the untimed waiters
+            // to the model checker.
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// T4, `notify_one`'s half for the timed waiters: marks *notified* the
+    /// earliest-registered entry on this condition variable that is still
+    /// waiting, notifies its waiter, and answers that it did. Answers false
+    /// when no such entry is.
+    fn notify_one_timed(&self) -> bool {
+        self.registered()
+            .iter()
+            .any(|registration| registration.clock.notify(registration.id))
+    }
+
+    /// T4, `notify_all`'s half for the timed waiters: marks *notified* every
+    /// entry registered on this condition variable that is still waiting,
+    /// and notifies each.
+    fn notify_all_timed(&self) {
+        for registration in self.registered() {
+            registration.clock.notify(registration.id);
+        }
+    }
+}
 
 impl Primitives for Shuttle {
     type RawMutex<T: Send> = ModelMutex<T>;
-    type RawGuard<'a, T: Send + 'a> = ModelMutexGuard<'a, T>;
-    type RawCondvar = ModelCondvar;
+    type RawGuard<'a, T: Send + 'a> = ModelGuard<'a, T>;
+    type RawCondvar = TimedCondvar;
     type RawAtomicU64 = ModelAtomicU64;
     type RawRwCell<T: Send + Sync> = ModelRwLock<T>;
     type RawReadGuard<'a, T: Send + Sync + 'a> = ModelRwLockReadGuard<'a, T>;
@@ -123,36 +225,71 @@ impl Primitives for Shuttle {
     }
 
     fn mutex_lock<T: Send>(m: &Self::RawMutex<T>) -> Result<Self::RawGuard<'_, T>, Poisoned> {
-        m.lock().map_err(|_| Poisoned)
+        m.lock()
+            .map(|guard| ModelGuard { mutex: m, guard })
+            .map_err(|_| Poisoned)
     }
 
     fn mutex_try_lock<T: Send>(
         m: &Self::RawMutex<T>,
     ) -> Result<Option<Self::RawGuard<'_, T>>, Poisoned> {
         match m.try_lock() {
-            Ok(guard) => Ok(Some(guard)),
+            Ok(guard) => Ok(Some(ModelGuard { mutex: m, guard })),
             Err(ModelTryLockError::WouldBlock) => Ok(None),
             Err(ModelTryLockError::Poisoned(_)) => Err(Poisoned),
         }
     }
 
     fn condvar_new() -> Self::RawCondvar {
-        ModelCondvar::new()
+        TimedCondvar {
+            condvar: ModelCondvar::new(),
+            ids: StdMutex::new(Vec::new()),
+        }
     }
 
     fn condvar_wait<'a, T: Send>(
         c: &Self::RawCondvar,
         g: Self::RawGuard<'a, T>,
     ) -> Result<Self::RawGuard<'a, T>, Poisoned> {
-        c.wait(g).map_err(|_| Poisoned)
+        let ModelGuard { mutex, guard } = g;
+        c.condvar
+            .wait(guard)
+            .map(|guard| ModelGuard { mutex, guard })
+            .map_err(|_| Poisoned)
+    }
+
+    fn condvar_wait_timeout<'a, T: Send>(
+        c: &Self::RawCondvar,
+        g: Self::RawGuard<'a, T>,
+        left: Duration,
+    ) -> Result<(Self::RawGuard<'a, T>, WaitEnd), Poisoned> {
+        let ModelGuard { mutex, guard } = g;
+        // T1: the clock of this execution. A timed wait with no live clock
+        // is a misuse of the backend, and fails the execution.
+        let found = clock::current();
+        let Some(clock) = found else {
+            assert!(
+                found.is_none(),
+                "a Shuttle timed wait with no live clock: ModelEnv::new() runs inside the execution first (T1)"
+            );
+            return Err(Poisoned);
+        };
+        let (guard, end) = clock.timed_wait(mutex, guard, left, &c.ids)?;
+        Ok((ModelGuard { mutex, guard }, end))
     }
 
     fn condvar_notify_one(c: &Self::RawCondvar) {
-        c.notify_one();
+        // T4: a waiting timed waiter first; otherwise the model checker's
+        // own choice among the untimed waiters.
+        if !c.notify_one_timed() {
+            c.condvar.notify_one();
+        }
     }
 
     fn condvar_notify_all(c: &Self::RawCondvar) {
-        c.notify_all();
+        // T4: the untimed waiters as before, then every waiting timed one.
+        c.condvar.notify_all();
+        c.notify_all_timed();
     }
 
     fn atomic_u64_new(v: u64) -> Self::RawAtomicU64 {
