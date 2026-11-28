@@ -307,9 +307,6 @@ proptest! {
                     ts
                 );
             }
-            // The bytes are §7.2's formulas'.
-            prop_assert_eq!(entry::upper(small), oracle_upper(small));
-            prop_assert_eq!(entry::upper(big), oracle_upper(big));
         }
         // Inside a group the newest version is first: ts descending, the
         // provisional head (suffix `u64::MAX`) before every version.
@@ -329,6 +326,7 @@ proptest! {
             }
             // The bytes are §7.2's formulas'.
             prop_assert_eq!(entry::prefix(key), oracle_prefix(key));
+            prop_assert_eq!(entry::upper(key), oracle_upper(key));
             for ts in TS.into_iter().chain([u64::MAX]) {
                 prop_assert_eq!(entry::entry_key(key, ts), oracle_entry_key(key, ts));
             }
