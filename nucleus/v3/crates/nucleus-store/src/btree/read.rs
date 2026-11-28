@@ -20,9 +20,11 @@
 //!   call that may load or wait, made holding nothing, and the descent starts
 //!   again at the root. The parent's latch is released only once the child is
 //!   latched. A `SharedGuard` borrows its `Pin` and `buf` has no owned shared
-//!   guard, so the descent recurses, one call per level holding that level's
-//!   pin; the parents' pins stay until the call returns, at most the tree's
-//!   height (§5.4's path term). A child that would be pinned at depth `H + 1`
+//!   guard, so the descent recurses: each level's call owns its page's latch,
+//!   latches its child while it still holds that, and passes the child's latch
+//!   on to the next call; each level's pin stays in the frame that took it
+//!   until the call below returns, at most the tree's height (§5.4's path
+//!   term). A child that would be pinned at depth `H + 1`
 //!   stops with [`StoreError::HeightBound`] before that pin. Tests
 //!   `reader_restarts_on_cold_child`, `reader_waits_for_load_unlatched`,
 //!   `reader_height_bound`, `get_seek_on_built_trees`; mutants
@@ -44,7 +46,7 @@
 use nucleus_env::File;
 
 use super::{EntryPair, Events, fire};
-use crate::buf::{Hold, PageKey, Pin, PinOutcome, Pool};
+use crate::buf::{Hold, PageKey, Pin, PinOutcome, Pool, SharedGuard};
 use crate::page::{self, PageKind};
 use crate::poison::ENGINE_INVARIANT;
 use crate::store::StoreError;
@@ -153,19 +155,24 @@ fn once<H: File, P: Primitives>(
     // that page again or passed it (§5.4's path term).
     let mut cold: Option<Pin<H, P>> = None;
     loop {
-        // R2: the bound, then the root, pinned holding nothing.
+        // R2: the bound, then the root, pinned holding nothing and latched.
+        // The block ends the root's pin with the descent.
         let h_max = pool.height_bound();
-        let root_pin = pin(pool, PageKey::Lpid(root), "root")?;
-        let kept = cold.take();
-        let found = descend(pool, root_pin, key, 1, h_max, None, exact);
-        // The descent has ended: the cold page's pin goes before any other is
-        // taken.
-        drop(kept);
+        let found = {
+            let root_pin = pin(pool, PageKey::Lpid(root), "root")?;
+            match root_pin.latch_shared() {
+                Ok(root_latch) => level(root_latch, pool, key, 1, h_max, None, exact),
+                Err(e) => Err(e),
+            }
+        };
+        // The descent has ended, and with it every latch and pin of it but the
+        // cold page's: that pin goes before any other is taken.
+        drop(cold.take());
         match found? {
             Descent::Leaf(found, bound) => return Ok((found, bound)),
             Descent::Cold(cold_page) => {
                 // R3: every latch and pin of the descent is released, and
-                // nothing is held when the page is read says so.
+                // nothing is held when the page is read: the event says so.
                 fire!(events, ReaderRestart { cold: cold_page });
                 cold = Some(pin(pool, cold_page, "child")?);
             }
@@ -173,21 +180,21 @@ fn once<H: File, P: Primitives>(
     }
 }
 
-/// R3 and R4 on the page `pin` holds, at `depth` from the root (the root is
-/// depth 1), under the bound `bound` the path above gave. The page is latched
-/// shared here; a child that is resident is latched before this page's latch
-/// is released, and this page's pin stays until the child's call returns.
-fn descend<H: File, P: Primitives>(
+/// One level of the descent, R3 and R4, on the page under `g`, a shared latch
+/// this call owns, at `depth` from the root (the root is depth 1), under the
+/// bound `bound` the path above gave. The caller owns the page's pin and keeps
+/// it until this call returns, so every ancestor's pin lives while the pages
+/// below it are read: at most the tree's height (§5.4's path term).
+fn level<H: File, P: Primitives>(
+    g: SharedGuard<'_, H, P>,
     pool: &Pool<H, P>,
-    pin: Pin<H, P>,
     key: &[u8],
     depth: u32,
     h_max: u32,
     bound: Option<Vec<u8>>,
     exact: bool,
 ) -> Result<Descent, StoreError> {
-    let named = pin.key();
-    let g = pin.latch_shared()?;
+    let named = g.key();
     let h = page::header(&g).map_err(|e| damaged(named, e))?;
     match h.kind {
         PageKind::Leaf => {
@@ -231,20 +238,19 @@ fn descend<H: File, P: Primitives>(
             }
             let child_key = PageKey::Lpid(child.0);
             match pool.pin_resident(child_key)? {
-                // The child is resident: it is latched, then the parent's
-                // latch is released (§6.2); the parent's pin stays until the
-                // child's call returns.
+                // The child is resident: it is latched while its parent still
+                // is, and only then is the parent's latch released (§6.2: "They
+                // hold the parent while they latch the child"). The parent's
+                // pin stays with the caller until the child's call returns.
                 Some(child_pin) => {
+                    let child_latch = child_pin.latch_shared()?;
                     drop(g);
-                    descend(pool, child_pin, key, next_depth, h_max, bound, exact)
+                    level(child_latch, pool, key, next_depth, h_max, bound, exact)
                 }
                 // Not resident, a page being loaded included (§5.4 "The
                 // load"): return up the recursion, which releases every latch
                 // and pin, before anything is pinned.
-                None => {
-                    drop(g);
-                    Ok(Descent::Cold(child_key))
-                }
+                None => Ok(Descent::Cold(child_key)),
             }
         }
     }

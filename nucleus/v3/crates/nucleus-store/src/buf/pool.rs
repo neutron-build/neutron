@@ -767,19 +767,14 @@ impl<H: File, P: Primitives> Pool<H, P> {
     /// tree that checks it.
     pub fn height_bound(&self) -> u32 {
         #[cfg(feature = "test-hooks")]
-        if let Some(lowered) = self.lowered_height() {
-            return lowered;
+        {
+            // One load; 0 is none, and a value that is not a `u32` reads as none.
+            let lowered = self.height_override.load();
+            if let Some(h) = u32::try_from(lowered).ok().filter(|h| *h != 0) {
+                return h;
+            }
         }
         self.sizing.height
-    }
-
-    /// The height bound a test lowered, if any (card A-4a-B, Work 2): one
-    /// load, 0 being none. A value that is not a `u32` cannot be stored and
-    /// reads as none.
-    #[cfg(feature = "test-hooks")]
-    fn lowered_height(&self) -> Option<u32> {
-        let h = self.height_override.load();
-        u32::try_from(h).ok().filter(|h| *h != 0)
     }
 
     /// [`Pool::new`] on the backend `P` (card A-3b, Work 5): the same checks,

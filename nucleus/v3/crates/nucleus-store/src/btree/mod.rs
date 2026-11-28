@@ -312,7 +312,8 @@ impl<'p, H: File, P: Primitives> BTree<'p, H, P> {
 
     /// A handle on the tree whose root page is `root`: no I/O, no check that
     /// `root` names a Leaf page. A root that is not a tree page is `Corrupt`
-    /// at the first read.
+    /// at the first read; LPID 0, which is null (§1), is the pool's own
+    /// `Invalid`, as for any key that names no page.
     pub fn at(pool: &'p Pool<H, P>, root: u64) -> Self {
         #[cfg(not(feature = "test-hooks"))]
         return BTree { pool, root };
