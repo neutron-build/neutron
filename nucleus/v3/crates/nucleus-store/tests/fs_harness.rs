@@ -71,9 +71,6 @@ const HALF: u8 = 0x5A;
 /// `t_poison_wakeup_race_flip` (A-3c's `0x11`).
 const M_X: u8 = 0x11;
 
-/// `K`'s marker in the load fixture.
-const M_K: u8 = 0x12;
-
 /// `L`'s marker in `poison_wait_gate_shared`.
 const M_L: u8 = 0x41;
 
@@ -353,22 +350,20 @@ fn before_unlatch<H: Harness>() -> Result<(), String> {
 // ----------------------------------------------------------------- the waits
 
 /// The fixture of the load and settled waits (card A-3c-B, Work 15.3: "the
-/// load, settled and unpin waits `n` 3, `F` 46`"): pages `L` = LPID 1
-/// (marker `M_X`) and `K` = LPID 2 (marker `M_K`) by `s3_new_page`, their
-/// pins dropped, both evicted: neither is resident, and both are mapped, so
-/// a pin of either loads it.
+/// load, settled and unpin waits `n` 3, `F` 46`"): page `L` = LPID 1
+/// (marker `M_X`) by `s3_new_page`, its pin dropped, evicted: it is not
+/// resident and it is mapped, so a pin of it loads it. LPID 2 is never
+/// allocated: the settled wait's `K`.
 fn load_fixture<H: Harness>() -> Result<Shared<H>, String> {
     let pool = open_pool::<H>(46)?;
-    for (m, marker) in [(1, M_X), (2, M_K)] {
-        let (x, p) = s3_new_page(&*pool, marker).map_err(said)?;
-        if x != m {
-            return Err(format!("page {m} got LPID {x}"));
-        }
-        drop(p);
-        evict_out(&pool, lpid(m)).map_err(said)?;
-        if pool.frame_of(lpid(m)).map_err(said)?.is_some() {
-            return Err(format!("LPID {m} is resident after its eviction"));
-        }
+    let (x, p) = s3_new_page(&*pool, M_X).map_err(said)?;
+    if x != 1 {
+        return Err(format!("page L got LPID {x}"));
+    }
+    drop(p);
+    evict_out(&pool, lpid(1)).map_err(said)?;
+    if pool.frame_of(lpid(1)).map_err(said)?.is_some() {
+        return Err("LPID 1 is resident after its eviction".to_string());
     }
     Ok(pool)
 }
@@ -450,11 +445,17 @@ fn poison_wait_settled() {
     assert_eq!(report.executions, EXECUTIONS, "PCT's executions");
 }
 
-/// The scenario of [`poison_wait_settled`]: `K` = LPID 2 of the load
-/// fixture, mapped and not resident.
+/// The scenario of [`poison_wait_settled`]: `K` = LPID 2, an LPID never
+/// allocated (card A-3c-B, Work 15.3: "`K` an LPID never allocated"; the
+/// load fixture allocates LPID 1 only). T1's pin of it publishes a
+/// `Loading` frame for it at P4, before its load reads the map and finds no
+/// entry, so T1 paused at `LoadPublished` keeps `K` loading.
 fn wait_settled<H: Harness>() -> Result<(), String> {
     let pool = load_fixture::<H>()?;
     let k = lpid(2);
+    if pool.lpid_stats().map_err(said)?.next_lpid != 2 {
+        return Err("LPID 2 is not the next LPID of the load fixture".to_string());
+    }
     let pz = Arc::new(ModelPauser::<H>::new());
     pool.set_hook(Some(pz.hook()));
     pz.pause_at(LoadPublished, k)?;
