@@ -332,6 +332,13 @@ fn image_list_rules() {
         }
         let refused = probe.append(ImageKey::Lpid(100), home(90));
         refused_internal("the F + 1th record", &refused, &pool).unwrap();
+        // The refusal is the bound's own: nothing was appended, and the list
+        // still holds `F` records (a report, which a marked store answers).
+        assert_eq!(
+            pool.image_list_info().unwrap().records,
+            f,
+            "after the F + 1th"
+        );
     }
     // `close` empties the list; a second flip re-opens it for image 2.
     {

@@ -412,11 +412,14 @@ impl<P: Primitives> ImageList<P> {
             }
             let pos = u32::try_from(s.records.len())
                 .map_err(|_| State::broken("a record position past u32"))?;
+            // Pushed before it is linked, so that a list which lost its
+            // bound above grows here, where `image_list_rules` counts it,
+            // and not only in the index's own refusal.
+            s.records.push(Record { key, home });
             let old = s.head(key)?;
             *s.next
                 .get_mut(State::at(pos)?)
                 .ok_or_else(|| State::broken("a record position out of range"))? = old;
-            s.records.push(Record { key, home });
             s.set_head(key, Some(pos))?;
             Ok(())
         })
