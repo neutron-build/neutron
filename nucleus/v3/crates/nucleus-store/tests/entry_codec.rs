@@ -291,7 +291,11 @@ proptest! {
             // `upper(k)` is above every entry of `k`, and below every entry
             // of the pair's larger key.
             prop_assert_eq!(entry::upper(small), oracle_upper(small));
-            for ts in TS {
+            prop_assert_eq!(entry::upper(big), oracle_upper(big));
+            // Every suffix, the two reserved ones included: `!0` is `0xFF × 8`,
+            // the greatest suffix there is, which `upper` exceeds by its ninth
+            // byte alone.
+            for ts in [0u64, 1, 7, u64::MAX - 1, u64::MAX] {
                 prop_assert!(
                     entry::entry_key(small, ts) < entry::upper(small),
                     "upper({:?}) is not above its entry @{}",
@@ -606,8 +610,12 @@ fn row_i_enc_roundtrip() {
     assert!(!entry::same_group(&e(b"a", 1), &e(b"aa", 1)));
     assert!(!entry::same_group(&e(b"a", 1), &e(b"a\x00", 1)));
     assert!(!entry::same_group(&e(b"a", 1), &e(b"a", 1)[..9]));
+    // The least length of an entry key is the terminator and the suffix.
+    assert!(entry::same_group(&[0u8; 10], &[0u8; 10]));
+    assert!(entry::same_group(&bare, &bare));
     assert!(!entry::same_group(&[0u8; 9], &[0u8; 9]));
     assert!(!entry::same_group(&[0u8; 10], &[0u8; 11]));
+    assert!(!entry::same_group(&[0u8; 10], &[1u8; 10]));
     assert!(!entry::same_group(&[], &[]));
     assert!(entry::same_group(&e(b"\x00", 1), &e(b"\x00", u64::MAX)));
 }

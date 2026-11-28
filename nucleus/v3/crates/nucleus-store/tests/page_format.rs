@@ -1282,6 +1282,25 @@ fn split_keeps_identity() {
             // ckey(6): the counter's four bytes, one past the three they share.
             assert_eq!(sep, 6u32.to_be_bytes().to_vec(), "{ctx}: separator");
         }
+        // A split point that leaves a page empty is the caller's bug: nothing
+        // is then written. Six cells with the pending one: `m` is 1 to 5.
+        for m in [0usize, 6, 7] {
+            let (mut left, mut right) = (
+                named_page(ps, Kind::Leaf, id_left, EPOCH, crc_left).unwrap(),
+                named_page(ps, Kind::Inner, id_right, EPOCH, crc_right).unwrap(),
+            );
+            left[24..].copy_from_slice(&lf[24..]);
+            let (before_left, before_right) = (left.clone(), right.clone());
+            expect_invalid(
+                page::leaf_split_at(&mut left, &mut right, (&pending.0, &pending.1), m),
+                &format!("{ctx}: m = {m}"),
+            );
+            assert_eq!(
+                (left, right),
+                (before_left, before_right),
+                "{ctx}: m = {m}: a refused split changed a page"
+            );
+        }
 
         // An inner page of four cells and a right-most child, and the
         // pending cell between the second and the third.
@@ -1394,6 +1413,31 @@ fn inner_list_helpers() {
             }
             assert_eq!(page::right_child(p).unwrap(), rc, "{ctx}: right child");
         };
+
+        // (0) The costs the tree budgets with: a leaf cell's is its slot, its
+        // 6-byte header, its key and its value; an inner cell's is its slot,
+        // its 10-byte header and its separator. The maximum cells are A-2's
+        // (`LIMITS`), and no cost passes `usize`.
+        for [ps, _, _, k, v, leaf, inner] in LIMITS {
+            assert_eq!(page::leaf_cell_cost(k, v).unwrap(), leaf, "{ps} bytes");
+            assert_eq!(page::inner_cell_cost(k).unwrap(), inner, "{ps} bytes");
+            assert_eq!(page::max_leaf_cost(ps), leaf, "{ps} bytes");
+            assert_eq!(page::max_inner_cost(ps), inner, "{ps} bytes");
+        }
+        assert_eq!(page::leaf_cell_cost(334, 669).unwrap(), 4 + 6 + 334 + 669);
+        assert_eq!(page::inner_cell_cost(334).unwrap(), 4 + 10 + 334);
+        expect_invalid(
+            page::leaf_cell_cost(usize::MAX, 1),
+            "a leaf cost past usize",
+        );
+        expect_invalid(
+            page::leaf_cell_cost(1, usize::MAX),
+            "a leaf cost past usize",
+        );
+        expect_invalid(
+            page::inner_cell_cost(usize::MAX),
+            "an inner cost past usize",
+        );
 
         // (a) Eleven maximum separators, the most that fit.
         let eleven: Vec<(PageId, Vec<u8>)> = (0..11)
