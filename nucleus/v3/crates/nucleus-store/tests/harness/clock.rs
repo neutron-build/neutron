@@ -15,7 +15,7 @@
 //! The clock is harness state, not store code: F2's complete mediation binds
 //! store code, and no store build compiles this module.
 //!
-//! # The rules (T1 to T8; S-STORE §15 "Timed waits", S-XI-F1 (a), (b))
+//! # The rules (T1 to T9; S-STORE §15 "Timed waits", S-XI-F1 (a), (b))
 //!
 //! - **T1, one clock per execution.** [`ModelEnv::new`] is called inside an
 //!   execution. It builds a clock at zero with no waiter and makes it the
@@ -47,18 +47,20 @@
 //!   `condvar_notify_one` and `condvar_notify_all`, which call
 //!   [`ModelEnv::notify`].
 //! - **T5, the return** ([`ModelEnv::timed_wait`]). The waiter waits on its
-//!   own condition variable until its entry is no longer *waiting*. It then
-//!   removes its entry and its id, releases the clock's mutex, takes back
-//!   `m` (a poisoned `m` is [`Poisoned`], never the guard), and returns
-//!   [`WaitEnd::TimedOut`] if and only if its entry was marked *timed out*.
-//!   There is no spurious return: the model checker has no spurious
-//!   wakeups.
+//!   own condition variable until its entry is no longer *waiting*, and
+//!   then, while wakes are held (T9), on [`ModelEnv::release_wakes`]'s
+//!   condition variable. It then removes its entry and its id, releases
+//!   the clock's mutex, takes back `m` (a poisoned `m` is [`Poisoned`],
+//!   never the guard), and returns [`WaitEnd::TimedOut`] if and only if
+//!   its entry was marked *timed out*. There is no spurious return: the
+//!   model checker has no spurious wakeups.
 //! - **T6, lock order.** `m` comes first, then the clock's mutex, which is
 //!   a leaf: nothing takes `m` while holding it. A notify takes the clock's
 //!   mutex after `m`, whether or not it holds the waiter's `m`;
-//!   [`ModelEnv::step`] and [`ModelEnv::await_waiting`] hold nothing else.
-//!   The ids of a condition variable live in a [`std::sync::Mutex`] that is
-//!   never held across a call to the model checker.
+//!   [`ModelEnv::step`], [`ModelEnv::await_waiting`], [`ModelEnv::hold_wakes`]
+//!   and [`ModelEnv::release_wakes`] hold nothing else. The ids of a
+//!   condition variable live in a [`std::sync::Mutex`] that is never held
+//!   across a call to the model checker.
 //! - **T7, the `Env`.** [`Env::now`] reads a copy of the clock that only
 //!   [`ModelEnv::step`] writes, under the clock's mutex, through an
 //!   [`AtomicU64`]: reading the time is not a scheduling point and never
@@ -69,6 +71,19 @@
 //! - **T8, what is not used.** The model checker's `Condvar::wait_timeout`
 //!   (it never times out) and its thread park (a parked task stays a
 //!   spuriously wakeable scheduling candidate at every step).
+//! - **T9, held wakes** (a seam for tests; verdict A-4c0-T, RW-2; the
+//!   hook-steered form of S-STORE §15, card S-KAPPA). While
+//!   [`ModelEnv::hold_wakes`] is in force, a waiter whose wake has come
+//!   does not take its entry: it stays parked, with the entry still in the
+//!   clock, until [`ModelEnv::release_wakes`]. S-STORE §15: "a deadline may
+//!   pass at any point of an execution". Between a waiter's wake and its
+//!   return the model checker offers only a scheduling choice, so a sampled
+//!   run reaches that window in some executions only; a test that holds the
+//!   wakes runs a step, or a notify, inside it in every execution. T3 marks
+//!   only *waiting* entries, and so does T4: whichever of a notify and the
+//!   step that reaches the deadline comes first decides how the wait ends,
+//!   and the other one changes nothing. The seam is off unless a test turns
+//!   it on, so no other test's schedules change.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -126,6 +141,8 @@ struct Clock {
     entries: BTreeMap<u64, Entry>,
     /// The next entry's id.
     next_id: u64,
+    /// T9: whether wakes are held.
+    held: bool,
 }
 
 impl Clock {
@@ -223,6 +240,9 @@ pub struct ModelEnv {
     /// `await_waiting`'s condition variable (T2), notified at every
     /// registration and waited on under the clock's mutex.
     changed: Arc<ModelCondvar>,
+    /// T9's condition variable: the waiters whose wake is held wait on it
+    /// under the clock's mutex, and [`ModelEnv::release_wakes`] notifies it.
+    released: Arc<ModelCondvar>,
     /// A copy of the clock that `now` reads with no scheduling point; only
     /// [`ModelEnv::step`] writes it, under the clock's mutex (T7).
     copy: AtomicU64,
@@ -256,8 +276,10 @@ impl ModelEnv {
                 now: Duration::ZERO,
                 entries: BTreeMap::new(),
                 next_id: 0,
+                held: false,
             }),
             changed: Arc::new(ModelCondvar::new()),
+            released: Arc::new(ModelCondvar::new()),
             copy: AtomicU64::new(0),
             sleep_mutex: Mutex::new(()),
             sleep_condvar: Condvar::new(),
@@ -273,9 +295,10 @@ impl ModelEnv {
         current().is_some_and(|clock| std::ptr::eq(Arc::as_ptr(&clock), self))
     }
 
-    /// T2 and T5, for a waiter that holds `guard` of `m` and waits for at
-    /// most `left`: parks it on a condition variable of its own until a
-    /// step times its entry out or a notify marks it, and takes `m` back.
+    /// T2, T5 and T9, for a waiter that holds `guard` of `m` and waits for
+    /// at most `left`: parks it on a condition variable of its own until a
+    /// step times its entry out or a notify marks it, and, while the wakes
+    /// are held, until they are released; then it takes `m` back.
     /// `ids` is the list of the condition variable the waiter waits on;
     /// the entry's id is added to it and taken out again here.
     ///
@@ -323,6 +346,15 @@ impl ModelEnv {
         // mutex, until the entry is no longer waiting.
         while clock.is_waiting(id) {
             clock = match mine.wait(clock) {
+                Ok(clock) => clock,
+                Err(_) => return Err(Poisoned),
+            };
+        }
+        // T9: a held wake waits here, with its entry still in the clock and
+        // marked as the step or the notify left it, until the wakes are
+        // released.
+        while clock.held {
+            clock = match self.released.wait(clock) {
                 Ok(clock) => clock,
                 Err(_) => return Err(Poisoned),
             };
@@ -403,6 +435,36 @@ impl ModelEnv {
                 .wait(clock)
                 .map_err(|_| CLOCK_POISONED.to_string())?;
         }
+        Ok(())
+    }
+
+    /// T9: holds every wake from now on. A waiter that a step or a notify
+    /// wakes while the wakes are held stays parked, with its entry in the
+    /// clock, until [`ModelEnv::release_wakes`]. A test holds the wakes to
+    /// run a clock step, or a notify, between a waiter's wake and its
+    /// return. A test that never releases them leaves its waiter parked,
+    /// which the harness reports as a deadlock.
+    ///
+    /// # Errors
+    ///
+    /// The clock's mutex is poisoned.
+    pub fn hold_wakes(&self) -> Result<(), String> {
+        let mut clock = self.clock.lock().map_err(|_| CLOCK_POISONED.to_string())?;
+        clock.held = true;
+        Ok(())
+    }
+
+    /// T9: releases the wakes. Every waiter that a step or a notify woke
+    /// while the wakes were held then takes its entry, as the first of the
+    /// two left it marked, and returns.
+    ///
+    /// # Errors
+    ///
+    /// The clock's mutex is poisoned.
+    pub fn release_wakes(&self) -> Result<(), String> {
+        let mut clock = self.clock.lock().map_err(|_| CLOCK_POISONED.to_string())?;
+        clock.held = false;
+        self.released.notify_all();
         Ok(())
     }
 }

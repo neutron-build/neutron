@@ -117,7 +117,7 @@ use clock::{Registration, Registrations};
 /// scheduler picks.
 ///
 /// **The timed wait** (card A-4c0-T; S-STORE §15 "Timed waits"; the rules
-/// T1 to T8 are [`clock`]'s). The model checker has no time, so the backend
+/// T1 to T9 are [`clock`]'s). The model checker has no time, so the backend
 /// models it itself:
 /// - **T8.** The model checker's own `Condvar::wait_timeout` is not used,
 ///   because it never times out; nor is its thread park, because a parked
@@ -268,8 +268,12 @@ impl Primitives for Shuttle {
         // is a misuse of the backend, and fails the execution.
         let found = clock::current();
         let Some(clock) = found else {
+            // The else arm holds only when `found` is `None`, so the assert
+            // is what ends the execution: never a returned `Poisoned`, which
+            // a caller would take for a poisoned mutex (verdict A-4c0-T,
+            // RW-1).
             assert!(
-                found.is_none(),
+                found.is_some(),
                 "a Shuttle timed wait with no live clock: ModelEnv::new() runs inside the execution first (T1)"
             );
             return Err(Poisoned);
