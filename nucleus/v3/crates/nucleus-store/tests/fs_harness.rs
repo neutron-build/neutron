@@ -245,7 +245,7 @@ fn open_pool<H: Harness>(frames: u32) -> Result<Shared<H>, String> {
 /// E's answer and the write log.
 #[test]
 fn t_poison_before_unlatch() {
-    let report = check(bounds(0xA3CB_0001), move || before_unlatch::<Shuttle>())
+    let report = check(bounds(0xA3CB_0001), before_unlatch::<Shuttle>)
         .map_err(|f| format!("t_poison_before_unlatch: {f}"))
         .unwrap();
     assert_eq!(report.executions, EXECUTIONS, "PCT's executions");
@@ -379,7 +379,7 @@ fn load_fixture<H: Harness>() -> Result<Shared<H>, String> {
 /// comes while T1 is paused).
 #[test]
 fn poison_wait_load() {
-    let report = check(bounds(0xA3CB_0101), move || wait_load::<Shuttle>())
+    let report = check(bounds(0xA3CB_0101), wait_load::<Shuttle>)
         .map_err(|f| format!("poison_wait_load: {f}"))
         .unwrap();
     assert_eq!(report.executions, EXECUTIONS, "PCT's executions");
@@ -444,7 +444,7 @@ fn wait_load<H: Harness>() -> Result<(), String> {
 /// BROADCAST-SKIPS-TABLE: `Deadlock` in every execution.
 #[test]
 fn poison_wait_settled() {
-    let report = check(bounds(0xA3CB_0102), move || wait_settled::<Shuttle>())
+    let report = check(bounds(0xA3CB_0102), wait_settled::<Shuttle>)
         .map_err(|f| format!("poison_wait_settled: {f}"))
         .unwrap();
     assert_eq!(report.executions, EXECUTIONS, "PCT's executions");
@@ -500,7 +500,7 @@ fn wait_settled<H: Harness>() -> Result<(), String> {
 /// every execution.
 #[test]
 fn poison_wait_unpin() {
-    let report = check(bounds(0xA3CB_0103), move || wait_unpin::<Shuttle>())
+    let report = check(bounds(0xA3CB_0103), wait_unpin::<Shuttle>)
         .map_err(|f| format!("poison_wait_unpin: {f}"))
         .unwrap();
     assert_eq!(report.executions, EXECUTIONS, "PCT's executions");
@@ -611,7 +611,7 @@ fn wait_unpin<H: Harness>() -> Result<(), String> {
 /// execution.
 #[test]
 fn poison_wait_gate_shared() {
-    let report = check(bounds(0xA3CB_0104), move || wait_gate_shared::<Shuttle>())
+    let report = check(bounds(0xA3CB_0104), wait_gate_shared::<Shuttle>)
         .map_err(|f| format!("poison_wait_gate_shared: {f}"))
         .unwrap();
     assert_eq!(report.executions, EXECUTIONS, "PCT's executions");
@@ -755,7 +755,7 @@ fn wait_gate_exclusive<H: Harness>() -> Result<(), String> {
 /// W answers `Ok` once S1 leaves).
 #[test]
 fn poison_wait_flip() {
-    let report = check(bounds(0xA3CB_0106), move || wait_flip::<Shuttle>())
+    let report = check(bounds(0xA3CB_0106), wait_flip::<Shuttle>)
         .map_err(|f| format!("poison_wait_flip: {f}"))
         .unwrap();
     assert_eq!(report.executions, EXECUTIONS, "PCT's executions");
@@ -823,7 +823,7 @@ fn wait_flip<H: Harness>() -> Result<(), String> {
 /// `Deadlock` in every execution.
 #[test]
 fn poison_wait_map_latch() {
-    let report = check(bounds(0xA3CB_0107), move || wait_map_latch::<Shuttle>())
+    let report = check(bounds(0xA3CB_0107), wait_map_latch::<Shuttle>)
         .map_err(|f| format!("poison_wait_map_latch: {f}"))
         .unwrap();
     assert_eq!(report.executions, EXECUTIONS, "PCT's executions");
@@ -910,7 +910,7 @@ fn race_fixture<H: Harness>() -> Result<(Shared<H>, u64), String> {
 /// judged on `poison_wait_flip`.
 #[test]
 fn t_poison_wakeup_race_flip() {
-    let report = check(bounds(0xA3CB_0201), move || wakeup_race::<Shuttle>())
+    let report = check(bounds(0xA3CB_0201), wakeup_race::<Shuttle>)
         .map_err(|f| format!("t_poison_wakeup_race_flip: {f}"))
         .unwrap();
     assert_eq!(report.executions, EXECUTIONS, "PCT's executions");
@@ -1032,7 +1032,7 @@ fn wakeup_race<H: Harness>() -> Result<(), String> {
 /// DROP-POISON-SILENT: `Deadlock` in every execution.
 #[test]
 fn poison_mutex_waiters() {
-    let report = check(bounds(0xA3CB_0202), move || mutex_waiters::<TablePoison>())
+    let report = check(bounds(0xA3CB_0202), mutex_waiters::<TablePoison>)
         .map_err(|f| format!("poison_mutex_waiters: {f}"))
         .unwrap();
     assert_eq!(report.executions, EXECUTIONS, "PCT's executions");
@@ -1171,7 +1171,7 @@ impl Harness for TablePoison {
 /// `Deadlock` in (2).
 #[test]
 fn gate_wait_wakeups() {
-    let report = check(bounds(0xA3CB_0301), move || gate_wakeups::<Shuttle>())
+    let report = check(bounds(0xA3CB_0301), gate_wakeups::<Shuttle>)
         .map_err(|f| format!("gate_wait_wakeups: {f}"))
         .unwrap();
     assert_eq!(report.executions, EXECUTIONS, "PCT's executions");
@@ -1313,7 +1313,7 @@ fn gate_wakeups<H: Harness>() -> Result<(), String> {
 /// MAPLATCH-NOTIFY-PAST-ONE: `Deadlock` in (2).
 #[test]
 fn map_latch_wakeups() {
-    let report = check(bounds(0xA3CB_0302), move || map_latch_wake::<Shuttle>())
+    let report = check(bounds(0xA3CB_0302), map_latch_wake::<Shuttle>)
         .map_err(|f| format!("map_latch_wakeups: {f}"))
         .unwrap();
     assert_eq!(report.executions, EXECUTIONS, "PCT's executions");
