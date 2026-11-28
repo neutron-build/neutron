@@ -1027,10 +1027,13 @@ fn growth_race_inner() {
 /// `latched_pin_restarts_for_flip` (card A-4a; verdict A-3c's SW-W07,
 /// A-3c-F6: `is_nothing` ignores `latched`). `n` 1, `F` 18, fanout 2,
 /// `slot_count` 600, epoch 1. Page `X` made by `s3_new_page`, written and
-/// evicted, so that it has a home and no frame; then every frame holds a
-/// dirty, unpinned page (`s3_new_page` and `s3_touch`, pins dropped) until
-/// the free list is empty. The controller holds the gate shared; S's flip
-/// registers behind it. T, which holds frame latches and no gate, pins `X`:
+/// evicted, so that it has a home and no frame; then every ordinary frame
+/// holds a dirty, unpinned page (`s3_new_page` and `s3_touch`, pins dropped)
+/// until the free list is empty; the pool's 3 last frames at `F` 18 are the
+/// epoch-copy reserve's, `Reserved` from construction (card A-3c-C, Work
+/// 10), so both `stats()` tuples count 3 in `reserved`. The controller
+/// holds the gate shared; S's flip registers behind it. T, which holds
+/// frame latches and no gate, pins `X`:
 /// its acquisition finds no free frame and no clean victim, and passes each
 /// dirty one over for the pending flip. A pin whose caller holds latches
 /// answers `Err(StoreError::Restart(Restart::FlipPending))` at once, and
@@ -1067,10 +1070,13 @@ fn latched_pin_restarts_for_flip() {
         filled += 1;
     }
     let st = pool.stats().unwrap();
+    // Card A-3c-C, Work 10: `reserved` counts the epoch-copy reserve's 3
+    // frames, `Reserved` from construction at `F` 18 (`N` 15), beside the
+    // controller's reservations, of which there are none.
     assert_eq!(
         (st.free, st.reserved, st.loading, st.orphan),
-        (0, 0, 0, 0),
-        "every frame holds a page"
+        (0, 3, 0, 0),
+        "every ordinary frame holds a page; the 3 reserve frames are Reserved"
     );
     assert!(filled > 0, "the fixture filled the pool");
     assert_eq!(pool.frame_of(lpid(x)).unwrap(), None);
@@ -1116,7 +1122,8 @@ fn latched_pin_restarts_for_flip() {
     // T's answer left X without a frame, and took none.
     assert_eq!(pool.frame_of(lpid(x)).unwrap(), None);
     let st = pool.stats().unwrap();
-    assert_eq!((st.free, st.reserved, st.loading, st.orphan), (0, 0, 0, 0));
+    // Card A-3c-C, Work 10: as above, the 3 reserve frames in `reserved`.
+    assert_eq!((st.free, st.reserved, st.loading, st.orphan), (0, 3, 0, 0));
     assert_eq!(pool.poison().class(), None);
     // No restart report was left behind the first event either.
     assert!(pz.drain().into_iter().all(|e| matches!(e, Event::Done(_))));
