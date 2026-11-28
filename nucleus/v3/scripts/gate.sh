@@ -94,6 +94,12 @@ else
   echo "gate: enforcement-tests runs: ${enf//$'\n'/; }"
   step enforcement-tests bash scripts/test-enforcement.sh
 fi
+# The API-surface lint's own test runs on every card (A-1a-B-F2). It is not a
+# row of the suite above, which runs only for a tooling change: the lint
+# guards engine code, and its inputs include xtask/ (its parser, outside that
+# change list) and the layout of crates/, which any card can change. It is
+# fast and deterministic: fixtures in a temp directory, no git, no container.
+step api-surface-selftest bash scripts/check-api-surface.sh --self-test
 step api-surface bash scripts/check-api-surface.sh
 echo "GATE EXIT=$gate"
 exit "$gate"
