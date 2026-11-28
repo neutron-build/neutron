@@ -22,11 +22,12 @@
 use std::any::type_name;
 use std::cell::Cell;
 use std::sync::Arc;
+use std::time::Duration;
 
 use super::yield_like_shuttle;
 use nucleus_store::StoreError;
 use nucleus_store::poison::Sqlstate;
-use nucleus_store::sync::{Condvar, Mutex, Poisoned, Primitives, StdPrimitives};
+use nucleus_store::sync::{Condvar, Mutex, Poisoned, Primitives, StdPrimitives, WaitEnd};
 use shuttle::sync::atomic::AtomicU64 as ModelAtomicU64;
 use shuttle::sync::atomic::Ordering;
 use shuttle::sync::{
@@ -312,6 +313,26 @@ impl Primitives for TablePoison {
         } else {
             waited
         }
+    }
+
+    /// The timed wait this backend has (card A-4c0-T, Work 8; ORCHESTRATOR
+    /// AMENDMENT 1). `Shuttle`'s timed wait is out of reach here: this file
+    /// is compiled by binaries that do not include the harness, and this
+    /// backend's guard and condition variable are the model checker's own.
+    /// So the call is exactly `condvar_wait`, `TablePoison`'s poison report
+    /// included, answered `WaitEnd::Woken`; the time left is not read.
+    ///
+    /// `TablePoison` has no model clock, so a timed wait on it never times
+    /// out. No test may use a timed wait on `TablePoison` (none does: it
+    /// serves only A-3c-B's poison tests). A test that did would hang the
+    /// model checker, which reports it as a deadlock: so the misuse fails
+    /// loudly, never silently.
+    fn condvar_wait_timeout<'a, T: Send>(
+        c: &Self::RawCondvar,
+        g: Self::RawGuard<'a, T>,
+        _left: Duration,
+    ) -> Result<(Self::RawGuard<'a, T>, WaitEnd), Poisoned> {
+        TablePoison::condvar_wait(c, g).map(|guard| (guard, WaitEnd::Woken))
     }
 
     fn condvar_notify_one(c: &Self::RawCondvar) {
