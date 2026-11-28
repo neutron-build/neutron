@@ -596,10 +596,12 @@ fn flip_case_a() -> Result<(), String> {
                 }
             }
         }
-        // C's latch is let go.
+        // The controller lets go of what it holds, C's latch and the gate,
+        // before it joins T: a T that waits for the flip ends all the same,
+        // and the events already read judge it.
         drop(victim);
-        let r_t = t.join();
         drop(hold);
+        let r_t = t.join();
         let r_x = x.join();
         drop(reserved);
         Ok((seen_x, first_t, next, r_t, r_x))
@@ -629,7 +631,7 @@ fn flip_case_b() -> Result<(), String> {
     let (_c, f_c) = clean_page(&pool, &mut reserved)?;
     // The controller holds a pin on C.
     let c_pin = pin(&pool, lpid(_c), &Hold::nothing()).map_err(said)?;
-    let hold = pool.gate_shared().map_err(said)?;
+    let mut hold = Some(pool.gate_shared().map_err(said)?);
     let pz = Pauser::new();
     pool.set_hook(Some(pz.hook()));
     pz.pause_at(PassEnded, NO_KEY);
@@ -651,6 +653,9 @@ fn flip_case_b() -> Result<(), String> {
             // The unheld event that frees no frame, then T's release.
             drop(c_pin);
             pz.release_all();
+            // The controller lets go of the gate before it reads on, so a T
+            // that waits for the flip ends: the events judge it.
+            drop(hold.take());
             for _ in 0..BOUND {
                 let ev = pz.next_event();
                 if seen(&ev, Restarting, NO_KEY) {
@@ -662,8 +667,8 @@ fn flip_case_b() -> Result<(), String> {
             }
         }
         let r_t = t.join();
-        drop(hold);
         let r_x = x.join();
+        drop(hold);
         drop(reserved);
         Ok((seen_x, first_t, restarts, r_t, r_x))
     })?;
