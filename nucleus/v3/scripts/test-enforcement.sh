@@ -4619,7 +4619,7 @@ two_runs_this_rm() {
   rm -f "$m2"
   return "$rc"
 }
-expect_ok "runner mask: two runs: this run's marker removal leaves a run still inside its block its marker, visible to an opt-in container (PER-RUN-MARKER)" two_runs_this_rm
+expect_ok "runner mask: two runs: this run's marker removal leaves another run's marker in place while that run is still inside its block, and an opt-in container still lists it (PER-RUN-MARKER)" two_runs_this_rm
 rm -f "$MARK"
 # ACC-NO-END: a same-group child of one line, the only thing kill_child's killpg (not
 # the namespace) reaches, must be dead when the next line starts. Through the no-op
