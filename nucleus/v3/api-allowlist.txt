@@ -1,8 +1,15 @@
 # Public items of the core crates (nucleus-store, nucleus-env, nucleus-am,
 # nucleus-txn) that standard-tier (non-core) code may use. Checked by
 # scripts/check-api-surface.sh. One crate-qualified path per line (underscored
-# crate names); an entry allows itself and everything below it (variants,
-# associated items). Widening this is a premium decision.
+# crate names); an entry allows itself and everything below it (modules,
+# variants), with one exception (card A-1a-B-F2): the associated fns and consts
+# of a type an entry names each need an entry of their own. So an entry
+# `nucleus_store::BTree` allows the type and admits neither `BTree::open` nor
+# `t.root_page()`; list `nucleus_store::BTree::open` to allow the first. A name
+# withheld that way is also refused as a method call after a dot anywhere in
+# standard-tier code, because the lint cannot see a receiver's type: withhold
+# names that are distinctive, or list the item. A trailing `::*` is the same as
+# the bare path. Widening this is a premium decision.
 # Provenance (card A-1a): the header of nucleus/v2/api-allowlist.txt at
-# 187cb226a9bf57ab2a7ba6b2b90fb28cdaf27c6b. No entries yet: no standard-tier
-# crate uses a core crate (PLAN-v3 §6.1).
+# 187cb226a9bf57ab2a7ba6b2b90fb28cdaf27c6b; the exception is card A-1a-B-F2's.
+# No entries yet: no standard-tier crate uses a core crate (PLAN-v3 §6.1).
