@@ -3203,10 +3203,17 @@ cid, e = pathlib.Path(b).name.split("-")[0], pathlib.Path(b).parent
 # there is `opencode run --standalone`, which reaps no orphans) a killed
 # same-group child stays a zombie and holds the pid's group, and the old
 # probe read that as alive. The state is read first, from /proc: a pid
-# counts as dead when it no longer exists or its state is Z. Read before
-# the kills, so a pid they end still reads alive; a live one is still
-# killed first, whatever EXPR says. Where /proc cannot be read, the
-# kill-based answer stands.
+# counts as dead when it and every member of its group are gone or Z
+# (ENF-HARDEN-1, ENF-ZOMBIE-1-F1: reading the leader alone let a live
+# same-group member that outlives its reaped leader read dead, so row K
+# below stopped checking the group; _state() scans for one, zombies
+# discounted, which is what the old killpg arm covered). Read before the
+# kills, so a pid they end still reads alive; a live one is still killed
+# first, whatever EXPR says. Where /proc cannot be read, or a stat line
+# cannot be read, decoded or parsed, the kill-based answer stands:
+# _state() reads the stat file as bytes and takes a ValueError or an
+# IndexError (neither is an OSError) as unreadable; before, either one
+# escaped res() before the kill loop, and a live process survived it.
 pidf, gone = pathlib.Path(b + ".n.pid"), True
 pid = int(pidf.read_text()) if pidf.exists() else None
 def _state():
@@ -3214,15 +3221,25 @@ def _state():
         return None  # no pid recorded: dead by default, as before
     if not os.path.isdir("/proc"):
         return "?"  # nothing to read: the kill-based answer
+    def stat(p):  # (state, pgrp) of /proc/<p>/stat, read as bytes after the last ')'
+        with open(f"/proc/{p}/stat", "rb") as f:
+            s = f.read().rsplit(b")", 1)[1].split()
+        return s[0].decode("ascii", "replace"), int(s[2])
     try:
-        with open(f"/proc/{pid}/stat") as f:
-            # state is field 3, after the parenthesised comm; comm can hold
-            # spaces and parentheses, so: the first field after the last ')'
-            return f.read().rsplit(")", 1)[1].split()[0]
-    except FileNotFoundError:
-        return None  # no such pid: fully gone, reaped
-    except OSError:
-        return "?"  # present but unreadable: the kill-based answer
+        try:
+            st = stat(pid)[0]
+        except FileNotFoundError:
+            st = None  # no such pid: fully gone, reaped
+        for d in os.listdir("/proc"):
+            try:
+                ms, pg = stat(d) if d.isdigit() else ("", 0)
+            except FileNotFoundError:
+                continue  # exited while we listed
+            if pg == pid and ms != "Z":
+                return "S"  # a live member still holds the group
+        return st
+    except (OSError, ValueError, IndexError):
+        return "?"  # present but unreadable or undecodable: the kill-based answer
 state = _state()
 for kill in (os.killpg, os.kill) if pid is not None else ():  # os.kill: a child left in the runner's own group
     try:
@@ -3418,6 +3435,14 @@ expect_ok "runner e2e: BG: a second kill_child still kills a leader that is aliv
 #         member stays a zombie holding the group;
 #   XZ-c: a waited child — fully gone;
 #   XZ-d: a live child.
+# ENF-HARDEN-1 (ENF-ZOMBIE-1-F2), the shapes no row pinned:
+#   XZ-e: a SIGSTOPped child — stopped, so alive;
+#   XZ-f: a live child whose comm is b'\xff\xfe': /proc/<pid>/stat does not
+#         decode as text;
+#   XZ-g: a group leader killed AND reaped by the keeper, its same-group
+#         member still LIVE (rows K and BG's shape before the member died);
+#   XZ-h: a second live child (res() kills a live pid before it answers,
+#         so two rows cannot share XZ-d).
 # It writes each pid to $e/XZ-<x>.n.pid, touches $e/XZ.ready, then sleeps:
 # the corpses exist only while their non-reaping parent lives. exec: the
 # `kill "$zk"` below must reach the keeper itself; without it only the
@@ -3427,6 +3452,12 @@ zkeeper() { PYTHONDONTWRITEBYTECODE=1 exec python3 - "$e" <<'P'
 import ctypes, os, pathlib, signal, subprocess, sys, time
 ctypes.CDLL(None).prctl(36, 1, 0, 0, 0)  # PR_SET_CHILD_SUBREAPER: adopt orphans, reap none
 e = pathlib.Path(sys.argv[1])
+def state(p):  # the state letter of /proc/<p>/stat, or None once p is gone
+    try:
+        with open(f"/proc/{p}/stat", "rb") as f:
+            return f.read().rsplit(b")", 1)[1].split()[0]
+    except OSError:
+        return None
 a = subprocess.Popen([sys.executable, "-c",
     "import ctypes, time; ctypes.CDLL(None).prctl(15, b'zomb (ie)'); time.sleep(300)"])
 for _ in range(500):  # bounded: the child sets its comm before sleeping
@@ -3447,20 +3478,64 @@ os.kill(member, signal.SIGKILL)  # the member: adopted by this subreaper when th
                                  # leader died, killed, never reaped
 g = subprocess.Popen(["true"]); g.wait()  # fully gone
 d = subprocess.Popen(["sleep", "300"])  # live
-for name, pid in (("a", a.pid), ("b", lead.pid), ("c", g.pid), ("d", d.pid)):
+# The new children never write, and neither of their output streams is the
+# suite's: a survivor (a mutant that drops res()'s kills) must not hold the
+# suite's output open.
+stopped = subprocess.Popen(["sleep", "300"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+stopped.send_signal(signal.SIGSTOP)
+for _ in range(1500):  # bounded: a stopped process reads T only once it has taken the signal
+    if state(stopped.pid) == b"T":
+        break
+    time.sleep(0.02)
+else:
+    sys.exit("the stopped child never read T")
+undec = subprocess.Popen([sys.executable, "-c",
+    "import ctypes, time; ctypes.CDLL(None).prctl(15, b'\\xff\\xfe'); time.sleep(300)"],
+    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+for _ in range(1500):  # bounded: the child sets its comm before sleeping; bytes: it does not decode
+    try:
+        if open(f"/proc/{undec.pid}/comm", "rb").read().strip() == b"\xff\xfe":
+            break
+    except OSError:
+        pass
+    time.sleep(0.02)
+else:
+    sys.exit("the child never set its undecodable comm")
+live2 = subprocess.Popen(["sleep", "300"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)  # live, for the "(res answers)" row
+glead = subprocess.Popen(["bash", "-c", "sleep 300 & echo $!; wait"],
+                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, process_group=0)
+gmember = int(glead.stdout.readline())
+glead.kill(); glead.wait()  # the leader killed AND reaped; its member, adopted
+                            # here, stays LIVE and holds the leader's group
+for name, pid in (("a", a.pid), ("b", lead.pid), ("c", g.pid), ("d", d.pid),
+                  ("e", stopped.pid), ("f", undec.pid), ("g", glead.pid), ("h", live2.pid)):
     (e / f"XZ-{name}.n.pid").write_text(f"{pid}\n")
 (e / "XZ.ready").touch()
 time.sleep(300)
 P
 }
 zkeeper & zk=$!
-i=0; while [ ! -e "$e/XZ.ready" ] && [ "$i" -lt 500 ]; do sleep 0.02; i=$((i + 1)); done
-expect_ok "runner e2e: Z: premise: the keeper recorded its four pids" bash -c 'for x in a b c d; do [ -s "$1/XZ-$x.n.pid" ] || exit 1; done' _ "$e"
+i=0; while [ ! -e "$e/XZ.ready" ] && [ "$i" -lt 4000 ]; do sleep 0.02; i=$((i + 1)); done
+expect_ok "runner e2e: Z: premise: the keeper recorded its eight pids" bash -c 'for x in a b c d e f g h; do [ -s "$1/XZ-$x.n.pid" ] || exit 1; done' _ "$e"
 expect_ok "runner e2e: Z: a zombie counts as dead" res XZ-a "dead()"
 expect_ok "runner e2e: Z: a reaped leader whose zombie member holds the group counts as dead (rows K and BG's worker input)" res XZ-b "dead()"
 expect_ok "runner e2e: Z: a gone pid counts as dead" res XZ-c "dead()"
 expect_no "runner e2e: Z: a live process is not dead" res XZ-d "dead()"
 expect_ok "runner e2e: Z: a live one is killed first, whatever EXPR says" bash -c 'p=$(cat "$1/XZ-d.n.pid") || exit 1; s=$(ps -o stat= -p "$p" 2>/dev/null) || true; [ -z "$s" ] || [ "${s#Z}" != "$s" ]' _ "$e"
+# ENF-HARDEN-1 (ENF-ZOMBIE-1-F2): the contract items no row pinned (verdict
+# ENF-ZOMBIE-1, findings 2 and 3): a stopped process is alive (its mutant
+# was UNCAUGHT); an undecodable comm still gets an answer (the old read
+# raised past the kill loop, and a live process survived res()); a live
+# same-group member keeps its reaped leader's group alive (F1's member
+# scan); a missing pid file is dead, as before (UNCAUGHT). "(res answers)"
+# asks for res()'s own answer, exit 0: the expect_no row above also passes
+# when res() crashes. XZ-none has no pid file at all.
+expect_ok "runner e2e: Z: a stopped process is not dead" res XZ-e "not dead()"
+expect_ok "runner e2e: Z: a live process is not dead (res answers)" res XZ-h "not dead()"
+expect_ok "runner e2e: Z: an undecodable comm still gets an answer" res XZ-f "not dead()"
+expect_ok "runner e2e: Z: a reaped leader whose LIVE member holds the group is not dead" res XZ-g "not dead()"
+expect_ok "runner e2e: Z: premise: no pid file was written for XZ-none" test ! -e "$e/XZ-none.n.pid"
+expect_ok "runner e2e: Z: a missing pid file counts as dead" res XZ-none "dead()"
 kill "$zk" 2>/dev/null || true; wait "$zk" 2>/dev/null || true
 # --- ENF-ZOMBIE-1, rows K and BG themselves under a PID 1 that reaps no
 # orphans: the driver copy below is that PID 1 in miniature. It adopts the
@@ -3471,7 +3546,7 @@ kill "$zk" 2>/dev/null || true; wait "$zk" 2>/dev/null || true
 # probe lets the host's init reap the zombies, which would make the row
 # pass with and without the fix. The CT rows cannot be reused here: in
 # their real-unshare runs the pid file holds a namespace pid, so they
-# remove it before res (lines 3184-3187) — dead() reads the pid file, so
+# remove it before res (the CT note: "The fake's pid file holds a namespace pid in these runs") — dead() reads the pid file, so
 # the probe must run in the same pid world as the fake. ---
 declare -f res >"$t/res.def"
 sed -e '/^import contextlib/a import ctypes; ctypes.CDLL(None).prctl(36, 1, 0, 0, 0)  # ENF-ZOMBIE-1: adopt the run orphans, reap none' -e "\$a import subprocess; sys.exit(subprocess.run(['bash', os.environ['Z_PROBE'], out.name, os.environ['E2E'], os.getcwd()]).returncode)  # ENF-ZOMBIE-1: probe before exit, while the zombies are unreaped" "$t/e2e.py" >"$t/e2e-zns.py"
@@ -4077,13 +4152,26 @@ expect_ok "runner e2e: ACC: premise: through the no-op shim a line sees the open
 RT=/run/user/$(id -u)
 SUITE_NS=$(readlink /proc/self/ns/pid)
 export MSK_T=$t
-touch "$RT/nv3-suite-marker"
-expect_ok "runner mask: premise: the marker is visible in this environment's runtime dir" test -e "$RT/nv3-suite-marker"
+# ENF-HARDEN-1 (ENF-FASTGATE-1-F1; verdict ENF-FASTGATE-1's anomaly): the
+# marker is this run's alone. Every host-level run of this suite by the same
+# uid used to touch and remove one fixed path, $RT/nv3-suite-marker, so a
+# run beside it could remove the marker between a row's touch and its read:
+# the opt-in row went red, and wherever the runtime dir holds nothing but
+# the marker (fresh-gate's own container, an isolated run) every "not
+# visible" row then passed with the mask off. mark_new makes a new one per
+# call: another run is another caller, and neither can remove the other's.
+# mark_make is this run's: MARK the path, MARKNAME what a listing of the
+# runtime dir shows, MSK_MARKNAME the same for the python probes.
+mark_new() { mktemp "$RT/nv3-suite-marker.XXXXXXXX"; }
+mark_make() { MARK=$(mark_new); MARKNAME=${MARK##*/}; export MSK_MARKNAME=$MARKNAME; }
+mark_make
+expect_ok "runner mask: premise: the marker is visible in this environment's runtime dir" test -e "$MARK"
 # Payloads for the rows: connect-only probes (nothing is ever sent), a plant
 # attempt in a fake $HOME, and kernel-level unmask attempts (no mount(8) uid gate).
 cat >"$t/msk-rt.sh" <<'M'
 #!/usr/bin/env bash
 ls -A "$1"
+echo "listing=$?"
 echo "ssh-entries $(ls -A "$HOME/.ssh" 2>/dev/null | grep -c .)"
 python3 - "$1/bus" <<'Q'
 import socket, sys
@@ -4144,7 +4232,7 @@ if which == "nested":
 if which == "mask-runtime":
     code, out = rc.finish_contained(rc.spawn_contained(["bash", os.environ["MSK_T"] + "/msk-rt.sh", "/run/user/" + str(os.getuid())], os.getcwd(), dict(os.environ, E2E_NS="real"), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True), 60)
     print(out)
-    sys.exit(0 if code == 0 and "nv3-suite-marker" not in out and "connect-failed" in out and "connect-ok" not in out and "ssh-entries 0" in out else 1)
+    sys.exit(0 if code == 0 and "listing=0" in out and os.environ["MSK_MARKNAME"] not in out and "connect-failed" in out and "connect-ok" not in out and "ssh-entries 0" in out else 1)
 if which == "ro-home":
     env = dict(os.environ, HOME=os.environ["MSK_T"] + "/fakehome", E2E_NS="real")
     code, out = rc.finish_contained(rc.spawn_contained(["bash", os.environ["MSK_T"] + "/msk-ro.sh"], os.getcwd(), env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True), 60)
@@ -4162,6 +4250,23 @@ if which == "unmask":
     print(out)
     ok = code == 0 and "ok-BAD" not in out and "direct EPERM EPERM" in out and "nested EINVAL EINVAL" in out and "leftovers []" in out
     sys.exit(0 if ok else 1)
+if which == "rt-listing":
+    # ENF-HARDEN-1: the runtime dir as a container lists it, one entry per line;
+    # the exit status is ls's own, so a listing that never happened fails the row.
+    # MSK_KEEP=1 is the podman opt-in (the runtime dir stays mounted).
+    code, out = rc.finish_contained(rc.spawn_contained(["ls", "-A", "/run/user/" + str(os.getuid())], os.getcwd(), dict(os.environ, E2E_NS="real"), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, keep_runtime=os.environ.get("MSK_KEEP") == "1"), 60)
+    print(out)
+    sys.exit(code)
+if which == "mask-off-seen":
+    # ENF-HARDEN-1: the verdict's X-MASK-OFF, a copy of the runner whose mask_env
+    # never hides the runtime dir, in place of the real one for one container.
+    # This run's marker must be listed: that is what fails MASK-NONE when the
+    # mask is really off.
+    s2 = importlib.util.spec_from_file_location("rc_nomask", os.environ["MSK_NOMASK"])
+    nm = importlib.util.module_from_spec(s2); s2.loader.exec_module(nm)
+    code, out = nm.finish_contained(nm.spawn_contained(["ls", "-A", "/run/user/" + str(os.getuid())], os.getcwd(), dict(os.environ, E2E_NS="real"), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True), 60)
+    print(out)
+    sys.exit(0 if code == 0 and os.environ["MSK_MARKNAME"] in out.split() else 1)
 if which == "cwd-escape":
     # R1 (rework): the fake home copies the real layout — the worktree two levels
     # below $HOME, its parent no writable exception — so a relative write one
@@ -4441,17 +4546,81 @@ expect_ok "runner trust: that refusal started nothing either" ct_untouched XNG
 rt_listing='ls -A /run/user/$(id -u) >"$FAKE_OC_N".rt'
 E2E_NS=real e2ea XOM "$rt_listing" work --attempts 1
 rm -f "$e/XOM.n.pid"
-expect_ok "runner opt-in: a card with no Container line keeps the runtime dir masked" bash -c '! grep -qx nv3-suite-marker "$1"' _ "$e/XOM.n.rt"
+# ENF-HARDEN-1: a "not visible" answer needs its listing. The old assertion
+# passed when the listing file was missing (verdict ENF-FASTGATE-1: it did
+# so in a control run where the runner never started), so the file must exist.
+rt_lacks() { [ -e "$1" ] && ! grep -qxF -- "$2" "$1"; }
+rt_has() { [ -e "$1" ] && grep -qxF -- "$2" "$1"; }
+expect_ok "runner opt-in: a card with no Container line keeps the runtime dir masked" rt_lacks "$e/XOM.n.rt" "$MARKNAME"
+expect_no "runner opt-in: a missing listing fails the masked row, so it cannot pass vacuously" rt_lacks "$e/XOM.n.rt.missing" "$MARKNAME"
 expect_ok "runner opt-in: the no-line run passes, contained" res XOM "rc == 0 and r['pass'] and $closed"
 e2eac() { local n=$1 acc=$2 oc=$3 id=${1%%-*}; shift 3; rm -f "$e/$n.n"
   printf '# CARD %s: e2e\n\nClass: test        Author: S (t)        Status: ready\nBase: e2e/base        Depends: —        Gate: S\nContainer: podman\n\n## Goal\nt\n\n## Touch only\n- nucleus/v3/spikes/\n\n## Acceptance\n- `%s`\n- `cd nucleus/v3 && bash scripts/gate.sh`\n' "$id" "$acc" >"$e/cards/$id.local.md"
   (cd "$r" && FAKE_OC=$oc FAKE_OC_N=$e/$n.n E2E=$e PYTHONDONTWRITEBYTECODE=1 python3 "$t/e2e.py" "$v3/tools/run_card.py" "$e/$n" "$e/cards/$id.local.md" --base e2e/base "$@") || true; }
 E2E_NS=real e2eac XOI "$rt_listing" work --attempts 1
 rm -f "$e/XOI.n.pid"
-expect_ok "runner opt-in: a Container: podman line keeps the runtime dir for that card" bash -c 'grep -qx nv3-suite-marker "$1"' _ "$e/XOI.n.rt"
+expect_ok "runner opt-in: a Container: podman line keeps the runtime dir for that card" rt_has "$e/XOI.n.rt" "$MARKNAME"
 expect_ok "runner opt-in: the opt-in run passes and its output says the runtime dir stays mounted" \
   res XOI "rc == 0 and r['pass'] and $closed and '[XOI] Container: podman: the runtime dir' in out"
-rm -f "$RT/nv3-suite-marker"
+# ENF-HARDEN-1: two runs beside each other (a promote beside a gate, parallel
+# mutant runs). Another run is another mark_new; its end-of-block rm has
+# landed before this run's reads, the worst case of the window. This run's
+# marker is still there, still hidden from a masked container and still
+# visible to an opt-in one. With one shared path that rm took the marker:
+# the opt-in row went red.
+two_runs_other_rm() {
+  local m2 rc=0
+  m2=$(mark_new); rm -f "$m2"
+  [ -e "$MARK" ] || { echo "the other run's rm took this run's marker"; rc=1; }
+  MSK_KEEP=1 msk_rc rt-listing >"$t/two.oi" || { echo "the opt-in listing did not run:"; cat "$t/two.oi"; rc=1; }
+  grep -qxF -- "$MARKNAME" "$t/two.oi" || { echo "this run's marker is not in the opt-in listing:"; cat "$t/two.oi"; rc=1; }
+  msk_rc mask-runtime || rc=1
+  rm -f "$m2"
+  return "$rc"
+}
+expect_ok "runner mask: two runs: another run's marker removal leaves this run's marker there, hidden from a masked container and visible to an opt-in one (PER-RUN-MARKER)" two_runs_other_rm
+# The blinding itself. X-MASK-OFF (the verdict's probe mutant: a copy of the
+# runner whose mask_env never hides the runtime dir) must still be seen by
+# the check that fails MASK-NONE, with another run's rm in the window. With
+# the shared marker in a runtime dir holding nothing else, that check saw
+# an empty dir and passed: nine red rows went green.
+mask_off_copy() {
+  PYTHONDONTWRITEBYTECODE=1 python3 - "$v3/tools/run_card.py" "$t/run_card.nomask.py" <<'N' || return 1
+import pathlib, sys
+lines = pathlib.Path(sys.argv[1]).read_text().split("\n")
+hits = [i for i, l in enumerate(lines) if l.strip() == 'hide.insert(0, pathlib.Path(f"/run/user/{os.getuid()}"))']
+if len(hits) != 1:
+    sys.exit(f"the runner hides the runtime dir on {len(hits)} lines, not 1")
+lines[hits[0]] = lines[hits[0]][:8] + "pass  # the copy never hides the runtime dir"
+pathlib.Path(sys.argv[2]).write_text("\n".join(lines))
+N
+  [ "$(diff "$v3/tools/run_card.py" "$t/run_card.nomask.py" | grep -c '^[<>]')" -eq 2 ] && ! grep -qF "hide.insert(0," "$t/run_card.nomask.py" && PYTHONDONTWRITEBYTECODE=1 python3 -c 'import ast, sys; ast.parse(open(sys.argv[1]).read())' "$t/run_card.nomask.py"
+}
+expect_ok "runner mask: premise: the mask-off copy of the runner exists, one line different, parses, and never hides the runtime dir" mask_off_copy
+two_runs_mask_off() {
+  local m2 rc=0
+  m2=$(mark_new); rm -f "$m2"
+  MSK_NOMASK=$t/run_card.nomask.py msk_rc mask-off-seen || rc=1
+  rm -f "$m2"
+  return "$rc"
+}
+expect_ok "runner mask: two runs: with the mask off and another run's marker removal in the window, this run's marker is still seen, so the masked row is not blinded (PER-RUN-MARKER)" two_runs_mask_off
+# The other way round: this run's own end-of-block rm, with a run still
+# inside its block beside it. Its marker survives, visible to an opt-in
+# container. The rm inside the row is this run's; the line after the row
+# repeats it, for an abort inside the row.
+two_runs_this_rm() {
+  local m2 rc=0
+  m2=$(mark_new)
+  rm -f "$MARK"
+  [ -e "$m2" ] || { echo "this run's rm took the other run's marker"; rc=1; }
+  MSK_KEEP=1 msk_rc rt-listing >"$t/two.oi" || { echo "the opt-in listing did not run:"; cat "$t/two.oi"; rc=1; }
+  grep -qxF -- "${m2##*/}" "$t/two.oi" || { echo "the other run's marker is not in the opt-in listing:"; cat "$t/two.oi"; rc=1; }
+  rm -f "$m2"
+  return "$rc"
+}
+expect_ok "runner mask: two runs: this run's marker removal leaves another run's marker in place while that run is still inside its block, and an opt-in container still lists it (PER-RUN-MARKER)" two_runs_this_rm
+rm -f "$MARK"
 # ACC-NO-END: a same-group child of one line, the only thing kill_child's killpg (not
 # the namespace) reaches, must be dead when the next line starts. Through the no-op
 # shim, where the group kill is all there is, as for BG. .sg proves line 1 ran.
@@ -5128,16 +5297,16 @@ expect_ok "fresh-gate: FGC: (planted PATH) nothing is left" fg_clean
 # worker code with every row green. The stub gate is that worker code: it reads
 # the runtime dir and ~/.ssh from inside, and its stdout passes through
 # fresh-gate unchanged, so the row sees exactly what the worker saw.
-touch "$RT/nv3-suite-marker"
-expect_ok "premise: FG-NOHIDE: the marker is visible in this environment's runtime dir" test -e "$RT/nv3-suite-marker"
+mark_make  # ENF-HARDEN-1: a fresh one for this block; its name goes into the stub gate below
+expect_ok "premise: FG-NOHIDE: the marker is visible in this environment's runtime dir" test -e "$MARK"
 git -C "$r" checkout -q -b card/v3-FGNH nucleus/v3-scaffold
-printf '#!/usr/bin/env bash\necho "runhide=$(ls -A /run/user/$(id -u) 2>/dev/null | grep -c .) ssh=$(ls -A "$HOME/.ssh" 2>/dev/null | grep -c .) marker=$(ls -A /run/user/$(id -u) 2>/dev/null | grep -cx nv3-suite-marker)"\necho "GATE EXIT=0"\nexit 0\n' >"$r/nucleus/v3/scripts/gate.sh"
+printf '#!/usr/bin/env bash\necho "runhide=$(ls -A /run/user/$(id -u) 2>/dev/null | grep -c .) ssh=$(ls -A "$HOME/.ssh" 2>/dev/null | grep -c .) marker=$(ls -A /run/user/$(id -u) 2>/dev/null | grep -cx %s)"\necho "GATE EXIT=0"\nexit 0\n' "$MARKNAME" >"$r/nucleus/v3/scripts/gate.sh"
 git -C "$r" add nucleus/v3/scripts/gate.sh && git -C "$r" commit -qm "nucleus v3: FGNH work" && git -C "$r" checkout -q nucleus/v3-scaffold
 fgrun card/v3-FGNH
 fgnh() { fg_show; [ "$(cat "$t/fg.rc")" = 0 ] && [ "$(tail -n 1 "$t/fg.out")" = "GATE EXIT=0" ] && grep -qxF "runhide=0 ssh=0 marker=0" "$t/fg.out"; }
 expect_ok "fresh-gate: FGC: the gate's worker code sees neither the runtime dir nor ~/.ssh (FG-NOHIDE)" fgnh
 expect_ok "fresh-gate: FGC: (FG-NOHIDE) nothing is left" fg_clean
-rm -f "$RT/nv3-suite-marker"
+rm -f "$MARK"
 # A HOME whose masks cannot be set up: the setup shell's first mount fails, the
 # probe never answers, and the whole thing is a refusal — the gate never ran.
 HOME=$t/fg-no-such-home fgrun card/v3-FGR
