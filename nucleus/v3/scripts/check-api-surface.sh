@@ -61,8 +61,10 @@ lint() (
 lint_body() {
   local root=$1 dir crate f rc entries kind t
   local dirs=() manifests=(Cargo.toml) core_src=() files=() links=()
-  local tmp args
+  local args
   cd "$root" || { echo "api-surface: cannot enter $root" >&2; exit 2; }
+  # tmp is not local: the EXIT trap runs after this function has returned
+  # (when xtask's status is the body's), and a local would be gone by then.
   tmp=$(mktemp -d) || { echo "api-surface: cannot create a temporary directory" >&2; exit 2; }
   trap 'rm -rf "$tmp"' EXIT
   for f in Cargo.toml CORE_PATHS api-allowlist.txt; do
@@ -242,11 +244,19 @@ shim() {
   printf 'pub use nucleus_store::*;\n' >"$d/src/lib.rs"
 }
 
-# run_case: the real lint on the fixture; its output in st_out, its status in st_rc.
+# run_case: the real lint on the fixture; its output in st_out, its status in
+# st_rc. The lint's temporary directories go to a directory of the self-test,
+# which must be empty again once the lint has returned.
 run_case() {
   st_rc=0
-  st_out=$(lint "$st_case" 2>&1) || st_rc=$?
+  st_left=
+  st_out=$(TMPDIR="$st_t/lint-tmp" lint "$st_case" 2>&1) || st_rc=$?
+  [ -z "$(ls -A "$st_t/lint-tmp")" ] || st_left="left a temporary directory behind: $(ls -A "$st_t/lint-tmp" | tr '\n' ' ')"
+  [ "$st_out" != *"unbound variable"* ] || st_left="${st_left:+$st_left; }a shell error in the script itself"
 }
+
+# broken NAME WHY: a failure of the script itself, whatever the case expected.
+broken() { bad "$1" "$2"; return 0; }
 
 # ok NAME / bad NAME WHY: one case's result.
 ok() { echo "ok   api-surface self-test: $1"; }
@@ -260,6 +270,7 @@ bad() {
 refused() {
   st_cases=$((st_cases + 1))
   run_case
+  [ -z "$st_left" ] || { broken "$1" "$st_left"; return 0; }
   if [ "$st_rc" -eq 0 ]; then
     bad "$1" "exit 0; wanted a refusal naming: $2"
   elif grep -qF -- "$2" <<<"$st_out"; then
@@ -273,7 +284,7 @@ refused() {
 clean() {
   st_cases=$((st_cases + 1))
   run_case
-  if [ "$st_rc" -eq 0 ]; then ok "$1"; else bad "$1" "exit $st_rc; wanted exit 0"; fi
+  if [ -n "$st_left" ]; then broken "$1" "$st_left"; elif [ "$st_rc" -eq 0 ]; then ok "$1"; else bad "$1" "exit $st_rc; wanted exit 0"; fi
 }
 
 self_test() {
@@ -284,7 +295,7 @@ self_test() {
   trap 'rm -rf "$st_t"' EXIT
   st_case=$st_t/case
   local out=$st_t/outside
-  mkdir -p "$out"
+  mkdir -p "$out" "$st_t/lint-tmp"
 
   # The rules the lint had before this card, kept.
   fx
@@ -310,7 +321,8 @@ use nucleus_env;'
 /* nucleus_store::page::SLOT */
 pub const S: &str = "nucleus_store::page::SLOT include!(\"x\")";
 pub fn f(path: &mut &str) { *path = "x.rs"; }
-pub fn g(x: &dyn nucleus_env::Env) -> u8 { x.read() }'
+pub fn g(x: &dyn nucleus_env::Env) -> u8 { x.read() }
+pub fn h(e: &Error) -> bool { matches!(e, Error::Io { path, .. } if path == "page") }'
   allow nucleus_env::Env
   clean COMMENTS-AND-STRINGS
   fx
@@ -324,7 +336,7 @@ pub fn f() -> usize { nucleus_store::page::
   fx
   st_cases=$((st_cases + 1))
   run_case
-  if [ "$st_rc" -eq 0 ] && [ "$st_out" = "api-surface: no files in scope" ]; then ok NO-STANDARD-CRATES; else bad NO-STANDARD-CRATES "wanted exit 0 and exactly: api-surface: no files in scope"; fi
+  if [ -n "$st_left" ]; then broken NO-STANDARD-CRATES "$st_left"; elif [ "$st_rc" -eq 0 ] && [ "$st_out" = "api-surface: no files in scope" ]; then ok NO-STANDARD-CRATES; else bad NO-STANDARD-CRATES "wanted exit 0 and exactly: api-surface: no files in scope"; fi
   fx
   printf 'crates/zz-std/src/premium.rs\n' >>"$st_case/CORE_PATHS"
   std 'pub fn k() -> usize { 0 }'
@@ -343,7 +355,8 @@ pub fn d() -> u64 { nucleus_txn::Ts::ZERO }'
   st_cases=$((st_cases + 1))
   run_case
   name=C10-ALL-CORE-CRATES
-  if [ "$st_rc" -ne 0 ] && grep -qF 'lib.rs:1: `nucleus_store::' <<<"$st_out" && grep -qF 'lib.rs:2: `nucleus_env::' <<<"$st_out" &&
+  if [ -n "$st_left" ]; then broken "$name" "$st_left"
+  elif [ "$st_rc" -ne 0 ] && grep -qF 'lib.rs:1: `nucleus_store::' <<<"$st_out" && grep -qF 'lib.rs:2: `nucleus_env::' <<<"$st_out" &&
     grep -qF 'lib.rs:3: `nucleus_am::' <<<"$st_out" && grep -qF 'lib.rs:4: `nucleus_txn::' <<<"$st_out"; then ok "$name"; else bad "$name" "wanted one violation per core crate, on lines 1 to 4"; fi
 
   # B1: the crate name reached through a local macro.
