@@ -277,7 +277,7 @@ impl<H: File, P: Primitives> Pool<H, P> {
         // with the victim's latch and the gate held, before the entry set or
         // `mark_written`; then the eviction's fault seam (Work 10) can raise
         // there, through the same path as the eviction's own checks.
-        self.fire(HookPoint::EvictWritten, key, f);
+        self.fire_wb(HookPoint::EvictWritten, key, f);
         if self.take_fault(FaultPoint::EvictWritten, key) {
             return Err(raise(StoreError::Internal(
                 "injected after the victim's write (t_poison_before_unlatch)".into(),

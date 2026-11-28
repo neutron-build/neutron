@@ -1631,7 +1631,7 @@ impl<H: File, P: Primitives> Pool<H, P> {
 
         // P8: the read, under the frame's exclusive latch (only a
         // `try_victim`, which backs off from a Loading frame, can hold it).
-        let mut c = match self.latch(f).map_err(raise)?.exclusive(self, || {}) {
+        let mut c = match self.latch(f).and_then(|l| l.exclusive(self, || {})) {
             Ok(c) => c,
             Err(e) => return self.abandon(f, key, false, raise(e)),
         };
@@ -1973,7 +1973,7 @@ impl<H: File, P: Primitives> Pool<H, P> {
         // the table mutex and before the frame is published, and given back
         // on a mark (below).
         let r = res.frame();
-        let mut c = self.own(self.latch(r)?.exclusive(self, || {}))?;
+        let mut c = self.own(self.latch(r).and_then(|l| l.exclusive(self, || {})))?;
         init_page(&mut c, kind, id, epoch).map_err(|e| self.raise_own(e))?;
 
         // C3.

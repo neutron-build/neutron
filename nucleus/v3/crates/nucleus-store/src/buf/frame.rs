@@ -329,9 +329,12 @@ impl<P: Primitives> FrameLatch<P> {
             drop(latch);
             return Err(stopped);
         }
-        match self.content.try_read()? {
-            Some(content) => Ok(Self::shared_held(pool, content, latch)),
-            None => Err(content_busy()),
+        // Card A-3c-B, Work 4: a cell error is raised while the latch is
+        // still held, which the guard releases as the error returns.
+        match self.content.try_read() {
+            Ok(Some(content)) => Ok(Self::shared_held(pool, content, latch)),
+            Ok(None) => Err(pool.raise_own(content_busy())),
+            Err(e) => Err(pool.raise_own(e)),
         }
     }
 
@@ -354,9 +357,11 @@ impl<P: Primitives> FrameLatch<P> {
             drop(latch);
             return Err(stopped);
         }
-        match self.content.try_write()? {
-            Some(content) => Ok(Self::exclusive_held(pool, content, latch)),
-            None => Err(content_busy()),
+        // Card A-3c-B, Work 4: raised while the latch is held.
+        match self.content.try_write() {
+            Ok(Some(content)) => Ok(Self::exclusive_held(pool, content, latch)),
+            Ok(None) => Err(pool.raise_own(content_busy())),
+            Err(e) => Err(pool.raise_own(e)),
         }
     }
 
@@ -379,9 +384,11 @@ impl<P: Primitives> FrameLatch<P> {
                     drop(latch);
                     return Err(stopped);
                 }
-                match self.content.try_read()? {
-                    Some(content) => Ok(Some(Self::shared_held(pool, content, latch))),
-                    None => Err(content_busy()),
+                // Card A-3c-B, Work 4: raised while the latch is held.
+                match self.content.try_read() {
+                    Ok(Some(content)) => Ok(Some(Self::shared_held(pool, content, latch))),
+                    Ok(None) => Err(pool.raise_own(content_busy())),
+                    Err(e) => Err(pool.raise_own(e)),
                 }
             }
         }
@@ -406,9 +413,11 @@ impl<P: Primitives> FrameLatch<P> {
                     drop(latch);
                     return Err(stopped);
                 }
-                match self.content.try_write()? {
-                    Some(content) => Ok(Some(Self::exclusive_held(pool, content, latch))),
-                    None => Err(content_busy()),
+                // Card A-3c-B, Work 4: raised while the latch is held.
+                match self.content.try_write() {
+                    Ok(Some(content)) => Ok(Some(Self::exclusive_held(pool, content, latch))),
+                    Ok(None) => Err(pool.raise_own(content_busy())),
+                    Err(e) => Err(pool.raise_own(e)),
                 }
             }
         }
