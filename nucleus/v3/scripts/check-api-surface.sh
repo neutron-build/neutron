@@ -232,6 +232,9 @@ T
   printf '%s\n' "$1" >"$st_case/crates/zz-std/src/lib.rs"
 }
 
+# file NAME CONTENT: one more file of the standard-tier crate, under its src/.
+file() { mkdir -p "$st_case/crates/zz-std/src/$(dirname "$1")"; printf '%s\n' "$2" >"$st_case/crates/zz-std/src/$1"; }
+
 # allow ENTRY...: entries for the fixture's allowlist.
 allow() { printf '%s\n' "$@" >>"$st_case/api-allowlist.txt"; }
 
@@ -509,7 +512,7 @@ pub fn f() -> BTree { BTree::open(1) }'
   fx
   std 'pub fn f(t: &nucleus_store::BTree) -> u64 { t.root_page() }'
   allow nucleus_store::BTree
-  refused B6-METHOD-RECEIVER 'method `root_page` of the listed type(s) nucleus_store::BTree is not in the API allowlist'
+  refused B6-METHOD-RECEIVER 'method `root_page` of the listed type `nucleus_store::BTree` is not in the API allowlist'
   fx
   std 'pub fn f(t: &nucleus_store::BTree) -> u64 { t.root_page() }'
   allow nucleus_store::BTree nucleus_store::BTree::root_page
@@ -525,7 +528,8 @@ pub async fn g() -> u64 { nucleus_store::BTree::load().await }'
   refused B6-CONST-AND-ASYNC 'api-surface: 2 violation(s).'
   fx
   std 'mod shim { pub use nucleus_store::BTree; }
-pub fn f() -> usize { shim::BTree::CAP }'
+pub fn f() -> usize { shim::BTree::CAP }
+pub fn g() -> BTree { shim::BTree::<u8>::open(1) }'
   allow nucleus_store::BTree
   refused B6-REEXPORTED-SHORT '`BTree::CAP` is `nucleus_store::BTree::CAP`, which is not in the API allowlist'
   fx
@@ -533,6 +537,68 @@ pub fn f() -> usize { shim::BTree::CAP }'
 pub fn f() -> BTree { <BTree>::open(1) }'
   allow nucleus_store::BTree
   refused B6-QUALIFIED '`BTree::open` is `nucleus_store::BTree::open`, which is not in the API allowlist'
+  # The path rule stops at the type before a `>` or a turbofish: the item is
+  # not part of the path it read, so the short form must report it.
+  fx
+  std 'pub fn f() -> nucleus_store::BTree { <nucleus_store::BTree>::open(1) }'
+  allow nucleus_store::BTree
+  refused B6-QUALIFIED-LONG '`BTree::open` is `nucleus_store::BTree::open`, which is not in the API allowlist' '`nucleus_store::BTree::open` is not in'
+  fx
+  std 'pub fn f() -> nucleus_store::BTree { nucleus_store::BTree::<u8>::open(1) }'
+  allow nucleus_store::BTree
+  refused B6-TURBOFISH '`BTree::open` is `nucleus_store::BTree::open`, which is not in the API allowlist'
+  # Another name the crate gives the type: `use … as`, a `type` alias, a glob
+  # under it, and a re-export that another file uses under a second name.
+  fx
+  std 'use nucleus_store::BTree as T;
+pub fn f() -> T { T::open(1) }'
+  allow nucleus_store::BTree
+  refused B6-ALIAS-USE '`BTree::open` is `nucleus_store::BTree::open`, which is not in the API allowlist'
+  fx
+  std 'type T = nucleus_store::BTree;
+pub fn f() -> T { T::open(1) }'
+  allow nucleus_store::BTree
+  refused B6-ALIAS-TYPE '`BTree::open` is `nucleus_store::BTree::open`, which is not in the API allowlist'
+  fx
+  std 'mod a;
+pub use a::Tree as T2;
+pub fn f() -> crate::T2 { crate::T2::open(1) }'
+  file a.rs 'pub use nucleus_store::BTree as Tree;'
+  allow nucleus_store::BTree
+  refused B6-ALIAS-REEXPORT '`BTree::open` is `nucleus_store::BTree::open`, which is not in the API allowlist' 'crates/zz-std/src/a.rs:'
+  fx
+  std 'use nucleus_store::BTree as T;
+pub fn f() { let _ = T::*; }'
+  allow nucleus_store::BTree
+  refused B6-GLOB-UNDER-ALIAS 'imports the associated items of the listed type `nucleus_store::BTree`'
+  # The method form is by name, so it is applied to the files that name the
+  # type. A file that names neither the type nor a name of it is free to call
+  # a method of that name on its own types; here the lib names the type.
+  fx
+  std 'pub fn f(t: &nucleus_store::BTree) -> u64 { t.root_page() }'
+  file other.rs 'pub struct Thing;
+impl Thing {
+    pub fn root_page(&self) -> u64 {
+        0
+    }
+}
+pub fn g(x: &Thing) -> u64 {
+    x.root_page()
+}'
+  allow nucleus_store::BTree
+  refused B6-RECEIVER-OTHER-FILE 'crates/zz-std/src/lib.rs:1: method `root_page` of the listed type `nucleus_store::BTree` is not in the API allowlist' 'api-surface: 2 violation(s)'
+  fx
+  std 'pub fn g(x: &Thing) -> u64 {
+    x.root_page()
+}'
+  file other.rs 'pub struct Thing;
+impl Thing {
+    pub fn root_page(&self) -> u64 {
+        0
+    }
+}'
+  allow nucleus_store::BTree
+  clean B6-RECEIVER-FAR-FILE
   fx
   std 'pub fn f<E: nucleus_env::Env>(e: &E) -> u8 { nucleus_env::Env::read(e) }'
   allow nucleus_env::Env

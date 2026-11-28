@@ -27,10 +27,16 @@
 //!   macro variable, which reads as a glob over everything below;
 //! - `include!` and `#[path = …]`: the script is given `.rs` files by their
 //!   module paths, so an included or redirected file is never read;
-//! - a withheld associated item in the short form (`BTree::open`, also through
-//!   a re-export or qualified) and in the method form (`.root_page()`). The
-//!   method form is matched by name after a dot, because a syntactic lint
-//!   cannot see a receiver's type: a withheld name is refused on every receiver.
+//! - a withheld associated item in the short form (`BTree::open`, also under
+//!   another name the crate gives the type, through a re-export, qualified as
+//!   `<nucleus_store::BTree>::open`, or behind a turbofish as
+//!   `nucleus_store::BTree::<u8>::open`) and in the method form
+//!   (`.root_page()`). The method form is matched by name after a dot, because
+//!   a syntactic lint cannot see a receiver's type: a withheld name is refused
+//!   on every receiver, in each file that names the type or one of its names
+//!   (`Aliases`). A file that names neither cannot hold a value of the type
+//!   except through another name, so there the name is free: `Env::open` and
+//!   `BTree::open` are different items.
 
 use std::process::ExitCode;
 
@@ -168,12 +174,19 @@ pub fn run(args: &[String]) -> ExitCode {
         Ok(a) => a,
         Err(e) => return unreadable(e),
     };
-    for f in files {
-        let src = match read(f) {
-            Ok(s) => s,
-            Err(e) => return unreadable(e),
-        };
-        for v in check_with(&src, &allow, &inherent) {
+    // Every file is read before any is judged: the names a crate gives a
+    // listed type are read from all of its files.
+    let sources: Vec<(String, String)> = match files
+        .iter()
+        .map(|f| read(f).map(|src| (f.clone(), src)))
+        .collect::<Result<_, _>>()
+    {
+        Ok(s) => s,
+        Err(e) => return unreadable(e),
+    };
+    let texts: Vec<&str> = sources.iter().map(|(_, src)| src.as_str()).collect();
+    for ((f, _), violations) in sources.iter().zip(check_files(&texts, &allow, &inherent)) {
+        for v in violations {
             println!("{f}:{}: {}", v.line, v.msg);
             bad += 1;
         }
@@ -281,6 +294,134 @@ fn withheld(allow: &[String], inherent: &Inherent) -> Vec<(String, Vec<String>)>
         .collect()
 }
 
+/// The names a standard-tier crate gives to a listed type that has withheld
+/// items: the type's own last segment; every name a `use` item binds its path
+/// to (`use nucleus_store::BTree as T;`, a re-export in any module); every
+/// `type NAME = …;` whose right side is its path; and, by name and across the
+/// crate's files, every `use` of one of those again.
+#[derive(Debug, Default)]
+pub struct Aliases {
+    names: Vec<(String, Vec<String>)>,
+}
+
+impl Aliases {
+    /// The names of the type an entry names.
+    fn of(&self, entry: &str) -> &[String] {
+        self.names
+            .iter()
+            .find(|(e, _)| e == entry)
+            .map_or(&[], |(_, n)| n.as_slice())
+    }
+}
+
+/// `Aliases` for one crate, whose files are `sources`.
+pub fn aliases(sources: &[&str], allow: &[String], inherent: &Inherent) -> Aliases {
+    let held = withheld(allow, inherent);
+    let entry_of = |path: &str| {
+        held.iter()
+            .find(|(e, _)| e == path)
+            .map(|(e, _)| e.as_str())
+    };
+    let mut names: Vec<(String, Vec<String>)> = held
+        .iter()
+        .map(|(e, _)| {
+            (
+                e.clone(),
+                vec![e.rsplit("::").next().unwrap_or_default().to_string()],
+            )
+        })
+        .collect();
+    // (the name a `use` item imports, the name it binds it to), for the items
+    // that do not name a listed type themselves.
+    let mut imports: Vec<(String, String)> = Vec::new();
+    for src in sources {
+        let t = lex(src);
+        let ctx = contexts(&t);
+        for i in 0..t.len() {
+            if ctx[i] != Ctx::Code {
+                continue;
+            }
+            if t[i].tok.is_kw("use") {
+                let leading = usize::from(t.get(i + 1).is_some_and(|x| x.tok == Tok::Colons));
+                let mut leaves = Vec::new();
+                tree(&t, i + 1 + leading, "", &mut leaves);
+                for (path, _, end) in leaves {
+                    let path = path.strip_prefix(':').unwrap_or(&path);
+                    let imported = path.rsplit("::").next().unwrap_or_default();
+                    let local = alias_at(&t, end).unwrap_or(imported);
+                    match entry_of(path) {
+                        Some(entry) => bind(&mut names, entry, local),
+                        None => imports.push((imported.to_string(), local.to_string())),
+                    }
+                }
+            } else if t[i].tok.is_kw("type") {
+                // `type NAME<…> = …;`: a name for the type on the right side.
+                let mut k = i + 2;
+                if t.get(k).is_some_and(|x| x.tok.is_punct('<')) {
+                    k = skip_angles(&t, k + 1);
+                }
+                if !t.get(k).is_some_and(|x| x.tok.is_punct('=')) {
+                    continue;
+                }
+                let Some(x) = t.get(i + 1).and_then(|x| x.tok.name()) else {
+                    continue;
+                };
+                let stop = (k..t.len())
+                    .find(|&j| t[j].tok.is_punct(';'))
+                    .unwrap_or(t.len());
+                for j in k..stop {
+                    if !is_core_root(&t, &ctx, j) {
+                        continue;
+                    }
+                    let mut leaves = Vec::new();
+                    tree(&t, j + 2, t[j].tok.name().unwrap_or_default(), &mut leaves);
+                    if let Some(entry) = leaves.iter().find_map(|(p, _, _)| entry_of(p)) {
+                        bind(&mut names, entry, x);
+                    }
+                }
+            }
+        }
+    }
+    // A re-export of a re-export: by name, until nothing new is bound.
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (imported, local) in &imports {
+            for (_, ns) in names.iter_mut() {
+                if ns.iter().any(|n| n == imported) && !ns.iter().any(|n| n == local) {
+                    ns.push(local.clone());
+                    changed = true;
+                }
+            }
+        }
+    }
+    Aliases { names }
+}
+
+/// Binds `name` to the type an entry names, once.
+fn bind(names: &mut [(String, Vec<String>)], entry: &str, name: &str) {
+    if let Some((_, ns)) = names.iter_mut().find(|(e, _)| e == entry)
+        && !ns.iter().any(|n| n == name)
+    {
+        ns.push(name.to_string());
+    }
+}
+
+/// The name a `use` leaf at `end` is bound to by `as`, when it is.
+fn alias_at(t: &[Token], end: usize) -> Option<&str> {
+    t.get(end + 1)
+        .filter(|x| x.tok.name() == Some("as"))
+        .and_then(|_| t.get(end + 2))
+        .and_then(|x| x.tok.name())
+}
+
+/// Whether `i` is the crate-name token of a core-rooted path in code.
+fn is_core_root(t: &[Token], ctx: &[Ctx], i: usize) -> bool {
+    ctx[i] == Ctx::Code
+        && t[i].tok.name().is_some_and(|n| CRATES.contains(&n))
+        && t.get(i + 1).is_some_and(|x| x.tok == Tok::Colons)
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct Violation {
     pub line: usize,
@@ -295,11 +436,42 @@ pub fn check(src: &str, allow: &[String]) -> Vec<Violation> {
     check_with(src, allow, &Inherent::default())
 }
 
+/// The lint on the files of one crate, in order. They are judged together:
+/// the names a listed type goes under are read from all of them.
+pub fn check_files(sources: &[&str], allow: &[String], inherent: &Inherent) -> Vec<Vec<Violation>> {
+    let aliases = aliases(sources, allow, inherent);
+    sources
+        .iter()
+        .map(|src| check_in(src, allow, inherent, &aliases))
+        .collect()
+}
+
+/// The lint on one file that is the whole crate (the unit tests' entry point;
+/// `run` judges a crate's files together, through `check_files`).
+#[cfg(test)]
 pub fn check_with(src: &str, allow: &[String], inherent: &Inherent) -> Vec<Violation> {
+    check_in(src, allow, inherent, &aliases(&[src], allow, inherent))
+}
+
+fn check_in(src: &str, allow: &[String], inherent: &Inherent, aliases: &Aliases) -> Vec<Violation> {
     let t = lex(src);
     let ctx = contexts(&t);
     let held = withheld(allow, inherent);
+    // The listed types this file names, by their own segment or by another
+    // name the crate gives them. A method call on one can only be in a file
+    // that names it, so the method form is applied to those alone.
+    let mut named = vec![false; held.len()];
+    for tok in &t {
+        let Some(n) = tok.tok.name() else { continue };
+        for (k, (entry, _)) in held.iter().enumerate() {
+            if !named[k] && aliases.of(entry).iter().any(|a| a == n) {
+                named[k] = true;
+            }
+        }
+    }
     let mut out = Vec::new();
+    // The last token of every core-rooted path the path rule read whole.
+    let mut read: Vec<usize> = Vec::new();
     for i in 0..t.len() {
         let tok = &t[i].tok;
         let next = t.get(i + 1).map(|x| &x.tok);
@@ -340,35 +512,53 @@ pub fn check_with(src: &str, allow: &[String], inherent: &Inherent) -> Vec<Viola
                 .get(i + 1)
                 .and_then(|x| x.tok.name())
                 .and_then(withheld_name)
+            && let Some(k) = held
+                .iter()
+                .enumerate()
+                .find(|(k, (_, items))| named[*k] && items.iter().any(|x| x == w))
+                .map(|(k, _)| k)
         {
             out.push(Violation {
                 line,
-                msg: method_msg(&held, w),
+                msg: method_msg(&held[k].0, w),
             });
         }
-        if let Some((entry, items)) = held.iter().find(|(e, _)| name == e.rsplit("::").next()) {
-            // The short form: `BTree::open` and `<BTree>::open`, when the path rule did not just read the whole path.
-            if !core_rooted(&t, i) {
-                let colon = usize::from(next == Some(&Tok::Punct('>')));
-                if after(colon + 1) == Some(&Tok::Colons) {
-                    match after(colon + 2) {
-                        Some(Tok::Star) => out.push(Violation {
-                            line,
-                            msg: format!(
-                                "`{entry}::*` imports the associated items of the listed type `{entry}`, and `{}` is not in the API allowlist (each needs its own entry)",
-                                items.first().cloned().unwrap_or_default()
-                            ),
-                        }),
-                        Some(x) => {
-                            if let Some(w) = x.name().and_then(|n| items.iter().find(|w| w.as_str() == n)) {
-                                out.push(Violation {
-                                    line,
-                                    msg: short_msg(entry, w),
-                                });
-                            }
+        // The short form: `BTree::open`, `<BTree>::open`, `<nucleus_store::BTree>::open`,
+        // `nucleus_store::BTree::<u8>::open`, and the same under another name the crate
+        // gives the type (`T::open`). The path rule reports an item itself only when it
+        // read the whole path up to it (`nucleus_store::BTree::open`): it stops at the
+        // type before a `>` or a turbofish. So `read` tells whether it reached this item,
+        // and an item is never reported twice.
+        if let Some(k0) = held
+            .iter()
+            .position(|(e, _)| name.is_some_and(|n| aliases.of(e).iter().any(|a| a == n)))
+        {
+            let (entry, items) = &held[k0];
+            let mut k = i + 1;
+            if after(1) == Some(&Tok::Colons) && after(2) == Some(&Tok::Punct('<')) {
+                k = skip_angles(&t, i + 3); // a turbofish on the type
+            }
+            if t.get(k).is_some_and(|x| x.tok == Tok::Punct('>')) {
+                k += 1; // the closing angle of a qualified path
+            }
+            if t.get(k).is_some_and(|x| x.tok == Tok::Colons) && !read.contains(&(k + 1)) {
+                match t.get(k + 1).map(|x| &x.tok) {
+                    Some(Tok::Star) => out.push(Violation {
+                        line,
+                        msg: format!(
+                            "`{entry}::*` imports the associated items of the listed type `{entry}`, and `{}` is not in the API allowlist (each needs its own entry)",
+                            items.first().cloned().unwrap_or_default()
+                        ),
+                    }),
+                    Some(x) => {
+                        if let Some(w) = x.name().and_then(|n| items.iter().find(|w| w.as_str() == n)) {
+                            out.push(Violation {
+                                line,
+                                msg: short_msg(entry, w),
+                            });
                         }
-                        None => {}
                     }
+                    None => {}
                 }
             }
         }
@@ -389,9 +579,10 @@ pub fn check_with(src: &str, allow: &[String], inherent: &Inherent) -> Vec<Viola
                     tree(&t, i + 2, name, &mut paths);
                 } else {
                     // `nucleus_store::$x`: a macro variable reads as a glob.
-                    paths.push((format!("{name}::*"), line));
+                    paths.push((format!("{name}::*"), line, i));
                 }
-                for (p, l) in paths {
+                read.extend(paths.iter().map(|(_, _, end)| *end));
+                for (p, l, _) in paths {
                     report(&p, l, allow, inherent, &held, &mut out);
                 }
             }
@@ -422,15 +613,9 @@ fn short_msg(entry: &str, w: &str) -> String {
     )
 }
 
-fn method_msg(held: &[(String, Vec<String>)], w: &str) -> String {
-    let entries: Vec<&str> = held
-        .iter()
-        .filter(|(_, items)| items.iter().any(|i| i == w))
-        .map(|(e, _)| e.as_str())
-        .collect();
+fn method_msg(entry: &str, w: &str) -> String {
     format!(
-        "method `{w}` of the listed type(s) {} is not in the API allowlist (a syntactic lint cannot see a receiver's type, so a withheld name is refused after a dot in all standard-tier code)",
-        entries.join(", ")
+        "method `{w}` of the listed type `{entry}` is not in the API allowlist (a syntactic lint cannot see a receiver's type, so a withheld name is refused after a dot in every file that names the type or one of its names)"
     )
 }
 
@@ -495,26 +680,13 @@ fn bare_import(t: &[Token], ctx: &[Ctx], i: usize) -> bool {
         })
 }
 
-/// Whether the name at `i` continues a path rooted at a core crate: the path
-/// rule reads the whole path then, and the short form would report it twice.
-fn core_rooted(t: &[Token], i: usize) -> bool {
-    let mut k = i;
-    while k >= 2 && t[k - 1].tok == Tok::Colons {
-        let Some(root) = k.checked_sub(2) else { break };
-        if t[root].tok.name().is_none() {
-            break;
-        }
-        k = root;
-    }
-    k != i && t[k].tok.name().is_some_and(|n| CRATES.contains(&n))
-}
-
 /// Expands the path or use tree at `i` under `prefix`; returns the next index.
-fn tree(t: &[Token], i: usize, prefix: &str, out: &mut Vec<(String, usize)>) -> usize {
+/// Each leaf is (path, line, the index of the token the path ends at).
+fn tree(t: &[Token], i: usize, prefix: &str, out: &mut Vec<(String, usize, usize)>) -> usize {
     let Some(tok) = t.get(i) else { return i };
     match &tok.tok {
         Tok::Star => {
-            out.push((format!("{prefix}::*"), tok.line));
+            out.push((format!("{prefix}::*"), tok.line, i));
             i + 1
         }
         Tok::Open => {
@@ -524,7 +696,7 @@ fn tree(t: &[Token], i: usize, prefix: &str, out: &mut Vec<(String, usize)>) -> 
                     None => return j,
                     Some(Tok::Close) => return j + 1,
                     Some(Tok::Ident(s)) if s == "self" => {
-                        out.push((prefix.to_string(), t[j].line));
+                        out.push((prefix.to_string(), t[j].line, j));
                         j = skip_alias(t, j + 1);
                     }
                     Some(_) => {
@@ -542,10 +714,10 @@ fn tree(t: &[Token], i: usize, prefix: &str, out: &mut Vec<(String, usize)>) -> 
                 tree(t, i + 2, &path, out)
             } else if macro_segment(t, i) {
                 // `page::$x`: the rest of the path is a macro variable, which reads as a glob.
-                out.push((format!("{path}::*"), tok.line));
+                out.push((format!("{path}::*"), tok.line, i));
                 i + 1
             } else {
-                out.push((path, tok.line));
+                out.push((path, tok.line, i));
                 skip_alias(t, i + 1)
             }
         }
@@ -1355,33 +1527,118 @@ mod tests {
                 "{src}: {m:?}"
             );
         }
+        // The path rule stops at the type before a `>` or a turbofish, so the
+        // full path inside the brackets does not make these long forms.
+        for (src, item) in [
+            ("pub fn f() -> usize { <nucleus_store::BTree>::CAP }", "CAP"),
+            (
+                "pub fn f() -> usize { nucleus_store::BTree::<u8>::CAP }",
+                "CAP",
+            ),
+            (
+                "pub fn f() -> BTree { <nucleus_store::BTree>::open(1) }",
+                "open",
+            ),
+            (
+                "pub fn f() -> BTree { nucleus_store::BTree::<u8>::open(1) }",
+                "open",
+            ),
+        ] {
+            let m = msgs(src);
+            assert_eq!(m.len(), 1, "{src}: {m:?}");
+            assert!(
+                m[0].contains(&format!(
+                    "`{item}` is an associated item of the listed type `nucleus_store::BTree`"
+                )),
+                "{src}: {m:?}"
+            );
+        }
+        // An item the path rule did read is reported once, whatever the use tree.
+        assert_eq!(msgs("use nucleus_store::BTree::open;").len(), 1);
+        assert_eq!(msgs("use nucleus_store::{BTree::open};").len(), 1);
         // The method form, by name after a dot.
         assert_eq!(
             msgs("pub fn f(t: &nucleus_store::BTree) -> u64 { t.root_page() }"),
-            ["method `root_page` of the listed type(s) nucleus_store::BTree is not in the API allowlist (a syntactic lint cannot see a receiver's type, so a withheld name is refused after a dot in all standard-tier code)".to_string()]
+            ["method `root_page` of the listed type `nucleus_store::BTree` is not in the API allowlist (a syntactic lint cannot see a receiver's type, so a withheld name is refused after a dot in every file that names the type or one of its names)".to_string()]
         );
-        // A glob below the listed type imports its associated items.
+    }
+
+    #[test]
+    fn a_listed_type_is_followed_under_the_names_the_crate_gives_it() {
+        let inherent = core();
+        let a = list(&["nucleus_store::BTree"]);
+        // Another name for the type: `use … as`, a `type` alias, a re-export in
+        // another module, and a glob under it.
+        for (src, names_it) in [
+            (
+                "use nucleus_store::BTree as T;\npub fn f() -> T { T::open(1) }",
+                "associated item of the listed type `nucleus_store::BTree`",
+            ),
+            (
+                "use nucleus_store::{BTree as T};\npub fn f() -> usize { <T>::CAP }",
+                "associated item of the listed type `nucleus_store::BTree`",
+            ),
+            (
+                "type T = nucleus_store::BTree;\npub fn f() -> T { T::open(1) }",
+                "associated item of the listed type `nucleus_store::BTree`",
+            ),
+            (
+                "type T<S> = nucleus_store::BTree<S>;\npub fn f() -> T<u8> { T::<u8>::open(1) }",
+                "associated item of the listed type `nucleus_store::BTree`",
+            ),
+            (
+                "mod shim { pub use nucleus_store::BTree as Tree; }\npub fn f() -> usize { shim::Tree::CAP }",
+                "associated item of the listed type `nucleus_store::BTree`",
+            ),
+            (
+                "use nucleus_store::BTree as T;\npub fn f() { let _ = T::*; }",
+                "imports the associated items of the listed type `nucleus_store::BTree`",
+            ),
+        ] {
+            let m = check_with(src, &a, &inherent);
+            assert_eq!(m.len(), 1, "{src}: {m:?}");
+            assert!(m[0].msg.contains(names_it), "{src}: {:?}", m[0].msg);
+        }
+        // Across files: the name is read where it is bound and refused where it
+        // is used, through a re-export of a re-export.
+        let lib = "mod a;\npub use a::Tree as T2;\n";
+        let a_mod = "pub use nucleus_store::BTree as Tree;\n";
+        let other = "pub fn f() -> crate::T2 { crate::T2::open(1) }";
+        let v = check_files(&[lib, a_mod, other], &a, &inherent);
+        assert!(v[0].is_empty() && v[1].is_empty(), "{v:?}");
+        assert_eq!(v[2].len(), 1);
         assert!(
-            msgs("use nucleus_store::BTree::*;")[0]
-                .contains("imports the associated items of the listed type `nucleus_store::BTree`")
+            v[2][0]
+                .msg
+                .contains("associated item of the listed type `nucleus_store::BTree`")
         );
-        // Once listed, the item passes in every form.
-        let a = list(&[
-            "nucleus_store::BTree",
-            "nucleus_store::BTree::open",
-            "nucleus_store::BTree::root_page",
-        ]);
-        assert!(check_with("use nucleus_store::BTree;\npub fn f(t: &BTree) -> BTree { t.root_page(); BTree::open(1) }", &a, &inherent).is_empty());
-        // A trait's methods come with the trait.
-        let a = list(&["nucleus_env::Env"]);
-        assert!(
-            check_with(
-                "pub fn f<E: nucleus_env::Env>(e: &E) -> u8 { nucleus_env::Env::read(e) }",
-                &a,
-                &inherent
-            )
-            .is_empty()
+        // The crate's own files, judged one by one, see none of it: a listed
+        // type's own segment is a name everywhere.
+        assert_eq!(check_with(other, &a, &inherent).len(), 0);
+    }
+
+    #[test]
+    fn the_method_form_applies_to_the_files_that_name_the_type() {
+        let inherent = core();
+        let a = list(&["nucleus_store::BTree"]);
+        // A file that names neither the type nor a name the crate gives it can
+        // call `.root_page()` on what it likes.
+        let far = "pub struct Thing;\nimpl Thing { pub fn root_page(&self) -> u64 { 0 } }\npub fn g(t: &Thing) -> u64 { t.root_page() }";
+        assert!(check_with(far, &a, &inherent).is_empty());
+        // The same calls in a file that names the type are refused, on any receiver.
+        let near = "pub fn f(t: &nucleus_store::BTree) -> u64 { t.root_page() }\npub fn g(x: &Thing) -> u64 { x.root_page() }";
+        assert_eq!(check_with(near, &a, &inherent).len(), 2);
+        // Naming it in one file does not reach another: here neither file is the whole crate.
+        let v = check_files(
+            &[
+                "pub fn f(t: &nucleus_store::BTree) -> u64 { t.root_page() }",
+                far,
+            ],
+            &a,
+            &inherent,
         );
+        assert_eq!(v[0].len(), 1);
+        assert!(v[1].is_empty(), "{v:?}");
     }
 
     #[test]
