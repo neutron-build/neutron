@@ -11,8 +11,20 @@
 # Scope: every .rs file under crates/ except the core crates below and the
 # paths in CORE_PATHS. New crates are in scope by default.
 #
-# Besides a path that is not in the allowlist (the rules in
-# xtask/src/api_surface.rs), the lint refuses:
+# What the lint refuses. The path rules are in xtask/src/api_surface.rs, the
+# manifest rules in xtask/src/api_deps.rs, the rest here:
+# - a path that is not in the allowlist, and an aliased crate root (it would
+#   hide later paths);
+# - a core crate name that is neither a path root nor a plain
+#   `use nucleus_store;` / `extern crate nucleus_store;` item (it could only be
+#   handed to a macro, which builds the path out of sight), and a path that
+#   continues into a macro variable (it reads as a glob);
+# - an `include!` or `#[path = …]` whose target is not a plain string literal
+#   naming an existing `.rs` file inside the crate's own directory: the lint
+#   reads a crate's `.rs` files by path, so it would not read such a target;
+# - an associated fn or const of an allowlisted type that has no entry of its
+#   own, in any path to it and, in a file that names the type, as a method
+#   call (the allowlist's header says more);
 # - a renamed dependency on a core crate, because the lint matches crate names.
 #   The grep below reads the manifests as text (so it also sees the root
 #   manifest's [workspace.dependencies], which cargo lists only where a crate
