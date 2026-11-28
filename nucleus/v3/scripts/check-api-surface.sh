@@ -25,7 +25,8 @@
 # - a symbolic link under a non-core crate: the lint reads files by path, and
 #   a link can leave the crate or bring in another crate's source.
 #
-# Exit: 0 clean, 1 a rule is broken, 2 an input cannot be read.
+# Exit: 0 clean; non-zero otherwise (1 a rule is broken, or cargo could not
+# read the workspace's manifests; 2 a file or a document could not be read).
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
