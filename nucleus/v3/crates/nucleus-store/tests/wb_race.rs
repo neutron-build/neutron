@@ -450,8 +450,10 @@ fn t_pin_load_race_f() {
     assert_eq!(x, 2);
     assert_eq!(pool.frame_of(k).unwrap(), Some(f3));
     assert_eq!(pin_read(&pool, k).unwrap().map(|(_, m)| m), Some(0xF3));
+    // Card A-3c-C, Work 10: the pool's 5 last frames are the epoch-copy
+    // reserve's, so 41 of its 46 frames are ordinary and 39 are free here.
     let st = pool.stats().unwrap();
-    assert_eq!((st.resident, st.free), (2, 44));
+    assert_eq!((st.resident, st.free), (2, 39));
 }
 
 /// (g) `K` created, then freed (§4.2), with a pin kept on its frame as a
@@ -782,7 +784,10 @@ fn flip_pending_rechecks_free() {
     let (_file, pool) = wb_pool::<StdPrimitives>(18, 4, 600, 1, H_MIN_TEST).unwrap();
     let (v, p) = s3_new_page(&pool, 0x61).unwrap();
     drop(p);
-    let mut reserved: Vec<_> = (0..16).map(|_| pool.reserve().unwrap()).collect();
+    // Card A-3c-C, Work 10: 13 reservations, 3 fewer than card A-3c's 16:
+    // the pool's 3 last frames are the epoch-copy reserve's, and two
+    // ordinary frames are in use at `F` 18 (`N` 15).
+    let mut reserved: Vec<_> = (0..13).map(|_| pool.reserve().unwrap()).collect();
     assert_eq!(pool.stats().unwrap().free, 0);
     let m0 = pool.frame_of(mapleaf(0)).unwrap().unwrap();
     assert_eq!(pool.map_pin_info(m0).unwrap().dirty_pins, 1);
@@ -1022,10 +1027,13 @@ fn growth_race_inner() {
 /// `latched_pin_restarts_for_flip` (card A-4a; verdict A-3c's SW-W07,
 /// A-3c-F6: `is_nothing` ignores `latched`). `n` 1, `F` 18, fanout 2,
 /// `slot_count` 600, epoch 1. Page `X` made by `s3_new_page`, written and
-/// evicted, so that it has a home and no frame; then every frame holds a
-/// dirty, unpinned page (`s3_new_page` and `s3_touch`, pins dropped) until
-/// the free list is empty. The controller holds the gate shared; S's flip
-/// registers behind it. T, which holds frame latches and no gate, pins `X`:
+/// evicted, so that it has a home and no frame; then every ordinary frame
+/// holds a dirty, unpinned page (`s3_new_page` and `s3_touch`, pins dropped)
+/// until the free list is empty; the pool's 3 last frames at `F` 18 are the
+/// epoch-copy reserve's, `Reserved` from construction (card A-3c-C, Work
+/// 10), so both `stats()` tuples count 3 in `reserved`. The controller
+/// holds the gate shared; S's flip registers behind it. T, which holds
+/// frame latches and no gate, pins `X`:
 /// its acquisition finds no free frame and no clean victim, and passes each
 /// dirty one over for the pending flip. A pin whose caller holds latches
 /// answers `Err(StoreError::Restart(Restart::FlipPending))` at once, and
@@ -1062,10 +1070,13 @@ fn latched_pin_restarts_for_flip() {
         filled += 1;
     }
     let st = pool.stats().unwrap();
+    // Card A-3c-C, Work 10: `reserved` counts the epoch-copy reserve's 3
+    // frames, `Reserved` from construction at `F` 18 (`N` 15), beside the
+    // controller's reservations, of which there are none.
     assert_eq!(
         (st.free, st.reserved, st.loading, st.orphan),
-        (0, 0, 0, 0),
-        "every frame holds a page"
+        (0, 3, 0, 0),
+        "every ordinary frame holds a page; the 3 reserve frames are Reserved"
     );
     assert!(filled > 0, "the fixture filled the pool");
     assert_eq!(pool.frame_of(lpid(x)).unwrap(), None);
@@ -1111,7 +1122,8 @@ fn latched_pin_restarts_for_flip() {
     // T's answer left X without a frame, and took none.
     assert_eq!(pool.frame_of(lpid(x)).unwrap(), None);
     let st = pool.stats().unwrap();
-    assert_eq!((st.free, st.reserved, st.loading, st.orphan), (0, 0, 0, 0));
+    // Card A-3c-C, Work 10: as above, the 3 reserve frames in `reserved`.
+    assert_eq!((st.free, st.reserved, st.loading, st.orphan), (0, 3, 0, 0));
     assert_eq!(pool.poison().class(), None);
     // No restart report was left behind the first event either.
     assert!(pz.drain().into_iter().all(|e| matches!(e, Event::Done(_))));

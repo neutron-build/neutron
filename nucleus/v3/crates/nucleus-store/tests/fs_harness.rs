@@ -98,13 +98,15 @@ const FANOUT: u64 = 4;
 /// The page file's slot count of every fixture.
 const SLOTS: u64 = 600;
 
-/// The last page of the pinned fixtures: LPIDs 1..=35 lie under MapLeafs
-/// 0..=8.
-const PAGES: u64 = 35;
+/// The last page of the pinned fixtures: LPIDs 1..=30 lie under MapLeafs
+/// 0..=7.
+const PAGES: u64 = 30;
 
-/// The last MapLeaf the pinned fixtures pin. `PAGES` need MapLeafs 0..=8;
-/// 9 and 10 are made for the two frames left, so 35 pages and 11 MapLeafs
-/// fill a pool of 46 frames.
+/// The last MapLeaf the pinned fixtures pin. `PAGES` need MapLeafs 0..=7;
+/// 8, 9 and 10 are made for the three frames left, so 30 pages and 11
+/// MapLeafs fill the 41 ordinary frames of a pool of 46 (card A-3c-C, Work
+/// 10: its other 5 frames are the epoch-copy reserve's; card A-3c's fixture
+/// had 35 pages and MapLeafs 9 and 10 for 46 frames).
 const LAST_LEAF: u64 = 10;
 
 /// The key of an LPID.
@@ -513,13 +515,15 @@ fn page_marker(m: u64) -> Result<u8, String> {
     u8::try_from(m).map_err(|_| format!("marker {m} is past a byte"))
 }
 
-/// Hold every frame of a 46-frame pool by a pin on a clean page, in a pool
-/// that holds nothing (card A-3c-B, Work 15.3: "every ordinary frame held by
-/// pins the controller took (pages and MapLeafs by `pin_page`, none dirty)").
-/// Pages 1..=35 are made dirty and MapLeafs 9 and 10 with them; every page
-/// and every MapLeaf is then written and evicted, and all but the LPIDs in
-/// `absent` are loaded again and pinned. The pins are returned in the order
-/// taken; the pool has `absent.len()` free frames.
+/// Hold every ordinary frame of a 46-frame pool by a pin on a clean page,
+/// in a pool that holds nothing (card A-3c-B, Work 15.3: "every ordinary
+/// frame held by pins the controller took (pages and MapLeafs by `pin_page`,
+/// none dirty)"). Pages 1..=30 are made dirty and MapLeafs 8..=10 with
+/// them; every page and every MapLeaf is then written and evicted, and all
+/// but the LPIDs in `absent` are loaded again and pinned. The pins are
+/// returned in the order taken; the pool has `absent.len()` free ordinary
+/// frames (card A-3c-C, Work 10: 41 ordinary frames; the 5 reserve frames
+/// are never free).
 fn pin_every_frame<'p, H: Harness>(
     pool: &'p Shared<H>,
     absent: &[u64],
@@ -531,7 +535,7 @@ fn pin_every_frame<'p, H: Harness>(
         }
         drop(p);
     }
-    for i in 9..=LAST_LEAF {
+    for i in 8..=LAST_LEAF {
         s3_make_mapleaf(&**pool, i).map_err(said)?;
     }
     for m in 1..=PAGES {
@@ -874,9 +878,10 @@ fn wait_map_latch<H: Harness>() -> Result<(), String> {
 /// builds its own (`n` 3, `F` 46, fanout 64, `slot_count` 600, epoch 1), with
 /// `L`'s home slot read by `entry_of(1)` between `L`'s eviction and `M`'s:
 /// page `L` = LPID 1 (marker `M_X`) evicted to its home; MapLeaf 0 = `M`
-/// evicted; MapLeafs 1..=46 made, empty, dirty and unpinned, so that all 46
-/// frames hold dirty pages and `L` and `M` are not resident. The pool and
-/// `L`'s home slot.
+/// evicted; MapLeafs 1..=41 made, empty, dirty and unpinned, so that all 41
+/// ordinary frames hold dirty pages and `L` and `M` are not resident (card
+/// A-3c-C, Work 10: the pool's other 5 frames are the epoch-copy
+/// reserve's). The pool and `L`'s home slot.
 fn race_fixture<H: Harness>() -> Result<(Shared<H>, u64), String> {
     assert_eq!(min_f(3), 46);
     let (_file, pool) = wb_pool::<H>(46, 64, SLOTS, 1, H_MIN_TEST)?;
@@ -889,7 +894,7 @@ fn race_fixture<H: Harness>() -> Result<(Shared<H>, u64), String> {
     evict_out(&pool, lpid(1)).map_err(said)?;
     let home = pool.entry_of(1).map_err(said)?.slot;
     evict_out(&pool, mapleaf(0)).map_err(said)?;
-    for i in 1..=46u64 {
+    for i in 1..=41u64 {
         s3_make_mapleaf(&*pool, i).map_err(said)?;
     }
     if pool.frame_of(lpid(1)).map_err(said)?.is_some()
@@ -898,7 +903,7 @@ fn race_fixture<H: Harness>() -> Result<(Shared<H>, u64), String> {
         return Err("L or M is resident".to_string());
     }
     let st = pool.stats().map_err(said)?;
-    if (st.resident, st.free) != (46, 0) {
+    if (st.resident, st.free) != (41, 0) {
         return Err(format!("the fixture's pool is {st:?}"));
     }
     Ok((pool, home))
@@ -1054,7 +1059,9 @@ fn mutex_waiters<H: Harness>() -> Result<(), String> {
     // The execution's first line clears the seam's switch.
     TablePoison::clear();
     let pool = open_pool::<H>(46)?;
-    // 45 frames held by clean pins, `L`'s MapLeaf among them; one free.
+    // 40 ordinary frames held by clean pins, `L`'s MapLeaf among them; one
+    // free (card A-3c-C, Work 10: 41 ordinary frames; the 5 reserve frames
+    // are never free).
     let mut pins = pin_every_frame(&pool, &[1])?;
     let l = lpid(1);
     if pool.frame_of(l).map_err(said)?.is_some() {

@@ -55,15 +55,16 @@ pub const H_MIN: u32 = 5;
 pub const OWN_PINNING_THREADS: u32 = 0;
 
 /// `s`: the reserve frames S-STORE §13 step 2 holds at once (R-1-memory §4.3,
-/// §12), as the build reports it. Provisionally 1, `max(w, 1)` for a data
-/// phase that writes one page at a time; card A-3c, which builds step 2's data
-/// phase, sets it.
+/// §12), as the build reports it. Step 2's data phase writes one copy at a
+/// time and its map phase holds at most one detached frame (R-1-memory §4.3:
+/// `s = max(w, 1)`; card A-3c-C-B and A-3c-C-C).
 pub const STEP2_RESERVE_FRAMES: u32 = 1;
 
 /// The image-record list's record, in bytes (R-1-memory §4.1, §12): a frame's
-/// share of the list in `o_frame`. Provisionally 24 bytes; card A-3c replaces
-/// it with its record's size.
-pub const IMAGE_RECORD_BYTES: u32 = 24;
+/// share of the list in `o_frame`. An upper bound, on every target, of one
+/// image-record list record and its share of the list's index (card A-3c-C,
+/// Work 4.1); test `image_record_bytes_bound`.
+pub const IMAGE_RECORD_BYTES: u32 = 48;
 
 /// How many frames above the minimum add one frame to the epoch-copy reserve:
 /// `R_EPOCH = R_EPOCH_min + ⌊(F − F_min) / 32⌋` (R-1-memory §4.3; the slope

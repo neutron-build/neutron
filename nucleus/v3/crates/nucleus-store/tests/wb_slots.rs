@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use nucleus_env::File;
 use nucleus_store::StoreError;
-use nucleus_store::buf::{EvictOutcome, FrameId, Hold, PageKey, Pool};
+use nucleus_store::buf::{EvictOutcome, FrameId, FrameState, Hold, PageKey, Pool};
 use nucleus_store::sync::StdPrimitives;
 use wb_support::drive::{
     evict, evict_if_resident, evict_out, s1_flip, s3_free, s3_new_page, s3_release, s3_touch,
@@ -383,9 +383,20 @@ fn t_replica_region() {
     }
     let stats = pool.stats().unwrap();
     assert_eq!(stats.frames, 18);
-    for f in 0..18u32 {
+    // Card A-3c-C, Work 10: the pool's 3 last frames are the epoch-copy
+    // reserve's (`N` = 15), `Reserved`, with no key and no pin; the loop
+    // covers the 15 ordinary ones.
+    for f in 0..15u32 {
         let out = pool.evict_frame(FrameId(f), &Hold::nothing()).unwrap();
         drop(out);
+    }
+    for f in 15..18u32 {
+        let info = pool.frame_info(FrameId(f)).unwrap();
+        assert_eq!(
+            (info.state, info.key, info.pins),
+            (FrameState::Reserved, None, 0),
+            "frame {f}"
+        );
     }
     assert!(file.violations().is_empty(), "{:?}", file.violations());
     assert_eq!(lock(&oracle).slot_count(), 514);

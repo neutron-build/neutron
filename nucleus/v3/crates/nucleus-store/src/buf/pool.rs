@@ -47,6 +47,13 @@
 //! guards marks first when its thread is panicking. A `Drop` that meets a
 //! table mutex a panic poisoned raises that and broadcasts (follow-up
 //! A-3b-F5), where the paragraph above said it only returns.
+//!
+//! Card A-3c-C (Work 1) sets the epoch-copy reserve's frames apart in a
+//! write-back pool, without moving a step: its last `R_EPOCH` frames are
+//! `Reserved` from construction (BUF-RESERVE-APART, the module doc of `buf`),
+//! so every path that takes or evicts a frame finds only the `N = F −
+//! R_EPOCH` ordinary ones; a pool built with `Pool::new` sets none apart.
+//! [`Pool::reserve_frames`] names them.
 
 use core::fmt;
 use core::ops::{Deref, DerefMut, Range};
@@ -453,6 +460,10 @@ pub struct Pool<H: File, P: Primitives = StdPrimitives> {
     /// with `Pool::new`, which never writes, takes no §4.1 pin and answers
     /// `Invalid` to every write-back call.
     wb: Option<WriteBack<P>>,
+    /// `R_EPOCH`: how many of the pool's last frames are the epoch-copy
+    /// reserve's, set apart at construction (card A-3c-C, Work 1;
+    /// BUF-RESERVE-APART). 0 in a pool built with `Pool::new`.
+    reserve: u32,
     /// The test hook (card A-3a, `test-hooks`).
     #[cfg(feature = "test-hooks")]
     hook: Mutex<P, Option<Hook>>,
@@ -760,6 +771,8 @@ impl<H: File, P: Primitives> Pool<H, P> {
             STEP2_RESERVE_FRAMES,
             H_MIN,
         )?;
+        // No write-back state, so no reserve is set apart: a pool built with
+        // `Pool::new` runs no checkpoint (card A-3c-C, Work 1, OP-8).
         Self::build(file, s, reserved, sizing, 1, None, Arc::new(Poison::new()))
     }
 
@@ -787,6 +800,8 @@ impl<H: File, P: Primitives> Pool<H, P> {
             STEP2_RESERVE_FRAMES,
             H_MIN,
         )?;
+        // No write-back state, so no reserve is set apart (card A-3c-C, Work
+        // 1): as [`Pool::new_with`].
         Self::build(file, s, reserved, sizing, 1, None, Arc::new(Poison::new()))
     }
 
@@ -801,6 +816,15 @@ impl<H: File, P: Primitives> Pool<H, P> {
     /// Work 3.7: a constructor marks nothing. Every refusal here is returned
     /// unraised, since a failed construction leaves no store to poison
     /// (§5.4: refused "and writes nothing").
+    ///
+    /// Card A-3c-C, Work 1 (BUF-RESERVE-APART): a pool with write-back state
+    /// sets its last `R_EPOCH` frames apart as the epoch-copy reserve,
+    /// `u32::try_from(sizing.r_epoch)`, refused with `Invalid` if it does
+    /// not fit; a pool built with [`Pool::new`] and its test twins, which
+    /// have no write-back state, set none apart, since they run no
+    /// checkpoint. The count is taken from what `build` is given rather than
+    /// passed as an eighth parameter: clippy's `too_many_arguments` refuses
+    /// one and this card's Limit 6 gives no `allow`.
     pub(crate) fn build(
         file: Arc<H>,
         s: Sizes,
@@ -821,8 +845,30 @@ impl<H: File, P: Primitives> Pool<H, P> {
                 sizing.threads
             )));
         }
+        // Card A-3c-C, Work 1 (BUF-RESERVE-APART): the last `reserve` frames
+        // are the epoch-copy reserve's, `R_EPOCH` of a pool with write-back
+        // state. Both the fit and this are refused before any allocation: one
+        // ordinary frame at least must be left.
         let too_wide = || StoreError::Invalid("pool size past usize".into());
+        let reserve: u32 = match &wb {
+            Some(_) => u32::try_from(sizing.r_epoch).map_err(|_| {
+                StoreError::Invalid(format!(
+                    "the epoch-copy reserve of {} frames is not a frame count this build takes \
+                     (R-1-memory §4.3)",
+                    sizing.r_epoch
+                ))
+            })?,
+            None => 0,
+        };
         let frames = usize::try_from(s.frames).map_err(|_| too_wide())?;
+        let reserve_len = usize::try_from(reserve).map_err(|_| too_wide())?;
+        if reserve_len >= frames {
+            return Err(StoreError::Invalid(format!(
+                "a pool of {} frames cannot set apart an epoch-copy reserve of {reserve} \
+                 (S-STORE §5.6, R-1-memory §4.3)",
+                s.frames
+            )));
+        }
         let buckets_len = usize::try_from(s.buckets).map_err(|_| too_wide())?;
         let page_len = usize::try_from(s.page_size).map_err(|_| too_wide())?;
 
@@ -862,17 +908,43 @@ impl<H: File, P: Primitives> Pool<H, P> {
         }
         meta_v.resize(frames, FrameMeta::FREE);
         buckets.resize(buckets_len, None);
-        free.extend((0..s.frames).rev().map(FrameId));
+        // The free stack (card A-3c-C, Work 1): the ordinary frames
+        // `[N−1, …, 0]`, so pops give frame 0, then 1, as at card A-3a, and
+        // the reserve's `[N, F)` on top of them. The stack is `F` ids long,
+        // as its allocation always was (the footprint measures `F`).
+        let ordinary = s.frames - reserve;
+        free.extend((0..ordinary).rev().map(FrameId));
+        free.extend((ordinary..s.frames).map(FrameId));
         let table_lens = TableLens {
             metas: wide(meta_v.len()),
             buckets: wide(buckets.len()),
             free: wide(free.len()),
         };
-        let table = Table::new(
+        let mut table = Table::new(
             buckets.into_boxed_slice(),
             meta_v.into_boxed_slice(),
             free.into_boxed_slice(),
         )?;
+        // The reserve's frames `[N, F)` leave the free list before the pool
+        // exists, by the table's own take, which makes each `Reserved` with
+        // no key and no count and clears its reference bit. The stack pops
+        // from its top, so exactly they come off and `[N−1, …, 0]` is left.
+        // No `FrameReservation` is made for one, so none ever returns to the
+        // list: they are never on the free list, in the page table or under
+        // the clock (BUF-RESERVE-APART).
+        for _ in 0..reserve_len {
+            match table.reserve_free() {
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    return Err(StoreError::Invalid(
+                        "the free list ran out before the epoch-copy reserve's frames were set \
+                         apart"
+                            .into(),
+                    ));
+                }
+                Err(e) => return Err(e),
+            }
+        }
         Ok(Pool {
             file,
             page_size: s.page_size,
@@ -887,6 +959,7 @@ impl<H: File, P: Primitives> Pool<H, P> {
             sizing,
             gate: Gate::new(epoch, Arc::clone(&poison)),
             wb,
+            reserve,
             #[cfg(feature = "test-hooks")]
             hook: Mutex::new(None),
             poison,
@@ -900,6 +973,45 @@ impl<H: File, P: Primitives> Pool<H, P> {
     pub fn frames(&self) -> u32 {
         // `new` built one latch per frame of a `u32` count.
         u32::try_from(self.latches.len()).unwrap_or(u32::MAX)
+    }
+
+    /// The epoch-copy reserve's frames (card A-3c-C, Work 1; S-STORE §5.6
+    /// "Reserve": "Epoch copies come from the `R_EPOCH` reserve"; R-1-memory
+    /// §4.3): the last `R_EPOCH` frames of a write-back pool, `[N, F)` with
+    /// `N = F − R_EPOCH`. They are `Reserved` from construction and never on
+    /// the free list, in the page table or under the clock
+    /// (BUF-RESERVE-APART): no pin, victim or frame acquisition reaches one
+    /// until the reserve's draw (card A-3c-C-B). `F..F` on a pool built with
+    /// `Pool::new`, which sets none apart, since it runs no checkpoint. A
+    /// range, read with no lock: fixed at construction.
+    pub fn reserve_frames(&self) -> Range<u32> {
+        let f = self.frames();
+        f.saturating_sub(self.reserve)..f
+    }
+
+    /// The `i`th frame of the reserve (card A-3c-C, Work 1; for A-3c-C-B's
+    /// draw and claim): frame `N + i`, the frame [`Pool::reserve_frames`]
+    /// names at `i`. No lock, and nothing is taken: the caller latches it.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Invalid`], raised, if `i` is past the reserve.
+    pub fn reserve_frame(&self, i: u32) -> Result<FrameId, StoreError> {
+        if i >= self.reserve {
+            return Err(self.raise_own(StoreError::Invalid(format!(
+                "the epoch-copy reserve has {} frames and none is number {i} (S-STORE §5.6)",
+                self.reserve
+            ))));
+        }
+        self.reserve_frames()
+            .start
+            .checked_add(i)
+            .map(FrameId)
+            .ok_or_else(|| {
+                self.raise_own(StoreError::Invalid(
+                    "a reserve frame's id passed u32".into(),
+                ))
+            })
     }
 
     /// The page size (§2.1).

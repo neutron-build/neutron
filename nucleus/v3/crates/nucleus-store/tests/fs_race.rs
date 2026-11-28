@@ -480,13 +480,15 @@ fn flip_fixture() -> Result<(Pool<WbFile, StdPrimitives>, u64), String> {
     Ok((pool, v))
 }
 
-/// The other 16 frames of the fixture, reserved by the controller: none is
-/// free.
+/// The other 13 ordinary frames of the fixture, reserved by the controller:
+/// none is free (card A-3c-C, Work 10: 3 fewer than card A-3c's 16, the
+/// pool's 3 last frames at `F` 18 being the epoch-copy reserve's, with two
+/// ordinary frames in use).
 fn all_reserved<'p>(
     pool: &'p Pool<WbFile, StdPrimitives>,
 ) -> Result<Vec<FrameReservation<'p, WbFile, StdPrimitives>>, String> {
     let mut reserved = Vec::new();
-    for _ in 0..16 {
+    for _ in 0..13 {
         reserved.push(pool.reserve().map_err(said)?);
     }
     if pool.stats().map_err(said)?.free != 0 {

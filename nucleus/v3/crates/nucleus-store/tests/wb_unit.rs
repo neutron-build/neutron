@@ -1587,29 +1587,33 @@ fn cmap_growth() {
     }
 }
 
-/// `entry_roundtrip` (card A-3c, Work 14.1): twelve pages written and their
+/// `entry_roundtrip` (card A-3c, Work 14.1): eleven pages written and their
 /// MapLeafs, every frame gone, each page loaded again through its entry; the
 /// first pin under a MapLeaf reads the MapLeaf's home before the page's.
+/// (Card A-3c-C, Work 10: card A-3c's twelve pages and four MapLeafs filled
+/// 16 of the pool's 18 frames; its 3 last frames are now the epoch-copy
+/// reserve's, 15 are ordinary, and the highest page went. LPIDs 1, 4 and 8,
+/// the first under their MapLeafs, keep their roles.)
 #[test]
 fn entry_roundtrip() {
     let (file, pool) = wb_pool::<StdPrimitives>(18, 4, 600, 1, H_MIN_TEST).unwrap();
-    for x in 1..=12u64 {
+    for x in 1..=11u64 {
         let (_x, p) = s3_new_page(&pool, x as u8).unwrap();
         drop(p);
     }
-    for x in 1..=12u64 {
+    for x in 1..=11u64 {
         evict_out(&pool, lpid(x)).unwrap();
     }
-    for i in 0..=3u64 {
+    for i in 0..=2u64 {
         evict_out(&pool, mapleaf(i)).unwrap();
     }
-    for x in 1..=12u64 {
+    for x in 1..=11u64 {
         assert_eq!(pool.frame_of(lpid(x)).unwrap(), None);
     }
-    for i in 0..=3u64 {
+    for i in 0..=2u64 {
         assert_eq!(pool.frame_of(mapleaf(i)).unwrap(), None);
     }
-    for x in 1..=12u64 {
+    for x in 1..=11u64 {
         let reads_before = file.reads().len();
         let m = pin_read(&pool, lpid(x)).unwrap();
         assert_eq!(m, x as u8, "LPID {x}'s marker");
