@@ -228,7 +228,7 @@ fn raise_contexts() {
         for (ctx, want) in [(Context::ClientRead, read), (Context::Operation, operation)] {
             let poison = Poison::<StdPrimitives>::new();
             let raised = poison.raise(mk(), ctx);
-            assert_eq!(said(&raised), said(&mk()), "raised unchanged in {ctx:?}");
+            assert_eq!(said(&raised), said(mk()), "raised unchanged in {ctx:?}");
             assert_eq!(poison.class(), want, "{raised:?} in {ctx:?}");
             match want {
                 Some(class) => {
@@ -466,10 +466,11 @@ fn probe_acquisitions(poisoned: bool) -> Result<(), String> {
         pool.pin_resident(lpid(3)).map(|_| ()),
     )?;
     judge(poisoned, "pin_frame", pool.pin_frame(f3).map(|_| ()))?;
-    judge(poisoned, "VictimGuard::pin_frame", {
-        let got = held_victim.pin_frame().map(|_| ());
-        got
-    })?;
+    judge(
+        poisoned,
+        "VictimGuard::pin_frame",
+        held_victim.pin_frame().map(|_| ()),
+    )?;
     judge(poisoned, "reserve", pool.reserve().map(|_| ()))?;
     judge(
         poisoned,
