@@ -235,6 +235,10 @@ T
 # file NAME CONTENT: one more file of the standard-tier crate, under its src/.
 file() { mkdir -p "$st_case/crates/zz-std/src/$(dirname "$1")"; printf '%s\n' "$2" >"$st_case/crates/zz-std/src/$1"; }
 
+# crate_file NAME CONTENT: one more file of the standard-tier crate, anywhere
+# under it (examples/, tests/), as the script lists them.
+crate_file() { mkdir -p "$st_case/crates/zz-std/$(dirname "$1")"; printf '%s\n' "$2" >"$st_case/crates/zz-std/$1"; }
+
 # allow ENTRY...: entries for the fixture's allowlist.
 allow() { printf '%s\n' "$@" >>"$st_case/api-allowlist.txt"; }
 
@@ -396,28 +400,59 @@ pub fn c() -> usize { m!(page); page::SLOT }'
 pub fn f() -> usize { r#as::page::SLOT }'
   refused B1-RAW-AS 'aliasing `nucleus_store` is not allowed'
 
-  # B2: include! and #[path], and a target from outside the crate directory.
+  # B2: include! and #[path]. The lint reads a crate's .rs files by path, so a
+  # target is allowed only when it is a plain string literal naming an
+  # existing regular .rs file inside the crate's own directory.
   fx
   std 'include!("inc.txt");'
   printf 'pub fn k() -> usize { nucleus_store::page::SLOT }\n' >"$st_case/crates/zz-std/src/inc.txt"
-  refused B2-INCLUDE '`include!` is not allowed in standard-tier code'
+  refused B2-INCLUDE '`include!` of `inc.txt` is not allowed in standard-tier code: the lint reads a crate'"'"'s `.rs` files by path, and this target is not a `.rs` file'
   fx
   std 'macro_rules! m { ($f:literal) => { include!($f); } }'
-  refused B2-INCLUDE-IN-MACRO '`include!` is not allowed in standard-tier code'
+  refused B2-INCLUDE-IN-MACRO '`include!` whose target is not a plain string literal is not allowed in standard-tier code'
+  fx
+  std 'include!(concat!("part", ".rs"));'
+  refused B2-INCLUDE-CONCAT '`include!` whose target is not a plain string literal is not allowed in standard-tier code'
   fx
   std '#[path = "hidden.txt"]
 mod hidden;'
   printf 'pub fn h() -> usize { nucleus_store::page::SLOT }\n' >"$st_case/crates/zz-std/src/hidden.txt"
-  refused B2-PATH-ATTR '`#[path = …]` is not allowed in standard-tier code'
+  refused B2-PATH-ATTR '`#[path = …]` of `hidden.txt` is not allowed in standard-tier code: the lint reads a crate'"'"'s `.rs` files by path, and this target is not a `.rs` file'
   fx
   std '#[cfg_attr(unix, path = "hidden.txt")]
 mod hidden;'
-  refused B2-PATH-ATTR-CFG '`#[path = …]` is not allowed in standard-tier code'
+  refused B2-PATH-ATTR-CFG '`#[path = …]` of `hidden.txt` is not allowed in standard-tier code'
   fx
-  std 'pub fn k() -> usize { 0 }' '[lib]' 'path = "../../shared/lib.rs"'
-  mkdir -p "$st_case/shared"
-  printf 'pub fn k() -> usize { nucleus_store::page::SLOT }\n' >"$st_case/shared/lib.rs"
-  refused B2-LIB-PATH-OUTSIDE 'target `zz_std` (lib): it compiles'
+  std '#[path = "nope.rs"]
+mod nope;'
+  refused B2-PATH-MISSING 'this target is a file that does not exist'
+  fx
+  std '#[path = "par\u{74}.rs"]
+mod part;'
+  crate_file src/part.rs 'pub fn part() {}'
+  refused B2-PATH-ESCAPED '`#[path = …]` of `par\u{74}.rs` is not allowed in standard-tier code: the lint reads a crate'"'"'s `.rs` files by path, and this target is a path with an escape in it'
+  fx
+  std '#[path = "../../../outside.rs"]
+mod outside;'
+  mkdir -p "$out"
+  printf 'pub fn o() -> usize { nucleus_store::page::SLOT }\n' >"$out/outside.rs"
+  refused B2-PATH-OUTSIDE '`#[path = …]` of `../../../outside.rs` is not allowed in standard-tier code: the lint reads a crate'"'"'s `.rs` files by path, and this target is outside the crate'"'"'s own directory'
+  fx
+  std "#[path = \"$out/outside.rs\"]"$'\n''mod outside;'
+  refused B2-PATH-ABSOLUTE 'this target is an absolute path'
+  # Allowed: a plain .rs literal inside the crate. The first shape is the
+  # first real standard-tier crate's (nucleus-wire's example pulls in the
+  # tests' support module).
+  fx
+  std 'pub fn k() -> usize { 0 }'
+  crate_file examples/smoke.rs '#[path = "../tests/support/mod.rs"]
+mod support;'
+  crate_file tests/support/mod.rs 'pub struct Backend;'
+  clean B2-CONTROL-PATH-RS
+  fx
+  std 'include!("part.rs");'
+  crate_file src/part.rs 'pub fn part() {}'
+  clean B2-CONTROL-INCLUDE-RS
   fx
   std 'pub const S: &str = include_str!("x.txt");
 #[doc = include_str!("x.txt")]
@@ -425,6 +460,11 @@ pub struct A;
 pub const U: &[u8] = include_bytes!("x.bin");
 pub fn h(path: &str) -> &str { path }'
   clean B2-CONTROL-INCLUDE-STR
+  fx
+  std 'pub fn k() -> usize { 0 }' '[lib]' 'path = "../../shared/lib.rs"'
+  mkdir -p "$st_case/shared"
+  printf 'pub fn k() -> usize { nucleus_store::page::SLOT }\n' >"$st_case/shared/lib.rs"
+  refused B2-LIB-PATH-OUTSIDE 'target `zz_std` (lib): it compiles'
 
   # B3: renamed dependencies.
   fx
@@ -555,7 +595,8 @@ pub fn f() -> T { T::open(1) }'
   allow nucleus_store::BTree
   refused B6-ALIAS-USE '`BTree::open` is `nucleus_store::BTree::open`, which is not in the API allowlist'
   fx
-  std 'type T = nucleus_store::BTree;
+  std 'use nucleus_store::BTree;
+type T = BTree;
 pub fn f() -> T { T::open(1) }'
   allow nucleus_store::BTree
   refused B6-ALIAS-TYPE '`BTree::open` is `nucleus_store::BTree::open`, which is not in the API allowlist'

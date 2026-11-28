@@ -25,8 +25,12 @@
 //!   can only be handed to a macro, which builds the path out of sight;
 //! - `::` followed by anything but a name, a brace tree, `*` or a turbofish: a
 //!   macro variable, which reads as a glob over everything below;
-//! - `include!` and `#[path = …]`: the script is given `.rs` files by their
-//!   module paths, so an included or redirected file is never read;
+//! - an `include!` or `#[path = …]` whose target is not a file this lint
+//!   reads. The script reads a crate's `.rs` files by path, so a target is
+//!   allowed only when it is a plain string literal, without escapes, naming
+//!   an existing regular `.rs` file inside the crate's own directory; a
+//!   non-`.rs` file, a file outside the crate, a non-literal target and a
+//!   path with an escape in it are refused, wherever the directive is;
 //! - a withheld associated item in the short form (`BTree::open`, also under
 //!   another name the crate gives the type, through a re-export, qualified as
 //!   `<nucleus_store::BTree>::open`, or behind a turbofish as
@@ -44,8 +48,8 @@ use crate::api_deps;
 
 const CRATES: [&str; 4] = ["nucleus_store", "nucleus_env", "nucleus_am", "nucleus_txn"];
 const USAGE: &str = "usage: xtask api-surface [--metadata FILE --core-crates NAME[,NAME]...] [--core FILE...] -- ALLOWLIST FILE...";
-const INCLUDE_MSG: &str = "`include!` is not allowed in standard-tier code: the lint is given `.rs` files by their module paths and would not read the included file";
-const PATH_MSG: &str = "`#[path = …]` is not allowed in standard-tier code: the lint is given `.rs` files by their module paths and would not read the redirected module";
+const INCLUDE: &str = "`include!`";
+const PATH: &str = "`#[path = …]`";
 /// Rust's strict and reserved keywords. None can name a macro, so `keyword!`
 /// followed by a delimiter is not an invocation (`return !{ … }` is code).
 const KEYWORDS: [&str; 52] = [
@@ -184,7 +188,10 @@ pub fn run(args: &[String]) -> ExitCode {
         Ok(s) => s,
         Err(e) => return unreadable(e),
     };
-    let texts: Vec<&str> = sources.iter().map(|(_, src)| src.as_str()).collect();
+    let texts: Vec<(&str, &str)> = sources
+        .iter()
+        .map(|(f, src)| (f.as_str(), src.as_str()))
+        .collect();
     for ((f, _), violations) in sources.iter().zip(check_files(&texts, &allow, &inherent)) {
         for v in violations {
             println!("{f}:{}: {}", v.line, v.msg);
@@ -296,9 +303,10 @@ fn withheld(allow: &[String], inherent: &Inherent) -> Vec<(String, Vec<String>)>
 
 /// The names a standard-tier crate gives to a listed type that has withheld
 /// items: the type's own last segment; every name a `use` item binds its path
-/// to (`use nucleus_store::BTree as T;`, a re-export in any module); every
-/// `type NAME = …;` whose right side is its path; and, by name and across the
-/// crate's files, every `use` of one of those again.
+/// to (`use nucleus_store::BTree as T;`, a re-export in any module); and, by
+/// name and across the crate's files, every name bound to one of those again:
+/// a `use` of a re-export (`pub use a::Tree as T2;`), or a type alias whose
+/// right side mentions one (`type T = BTree<MemStore>;`).
 #[derive(Debug, Default)]
 pub struct Aliases {
     names: Vec<(String, Vec<String>)>,
@@ -331,9 +339,10 @@ pub fn aliases(sources: &[&str], allow: &[String], inherent: &Inherent) -> Alias
             )
         })
         .collect();
-    // (the name a `use` item imports, the name it binds it to), for the items
-    // that do not name a listed type themselves.
-    let mut imports: Vec<(String, String)> = Vec::new();
+    // Every name bound to something other than a listed type's own path, with
+    // the names that thing goes by: for a `use` item, the name it imports;
+    // for a type alias, every name its right side mentions.
+    let mut bindings: Vec<(String, Vec<String>)> = Vec::new();
     for src in sources {
         let t = lex(src);
         let ctx = contexts(&t);
@@ -351,11 +360,11 @@ pub fn aliases(sources: &[&str], allow: &[String], inherent: &Inherent) -> Alias
                     let local = alias_at(&t, end).unwrap_or(imported);
                     match entry_of(path) {
                         Some(entry) => bind(&mut names, entry, local),
-                        None => imports.push((imported.to_string(), local.to_string())),
+                        None => bindings.push((local.to_string(), vec![imported.to_string()])),
                     }
                 }
             } else if t[i].tok.is_kw("type") {
-                // `type NAME<…> = …;`: a name for the type on the right side.
+                // `type NAME<…> = …;`
                 let mut k = i + 2;
                 if t.get(k).is_some_and(|x| x.tok.is_punct('<')) {
                     k = skip_angles(&t, k + 1);
@@ -369,26 +378,22 @@ pub fn aliases(sources: &[&str], allow: &[String], inherent: &Inherent) -> Alias
                 let stop = (k..t.len())
                     .find(|&j| t[j].tok.is_punct(';'))
                     .unwrap_or(t.len());
-                for j in k..stop {
-                    if !is_core_root(&t, &ctx, j) {
-                        continue;
-                    }
-                    let mut leaves = Vec::new();
-                    tree(&t, j + 2, t[j].tok.name().unwrap_or_default(), &mut leaves);
-                    if let Some(entry) = leaves.iter().find_map(|(p, _, _)| entry_of(p)) {
-                        bind(&mut names, entry, x);
-                    }
-                }
+                let mentioned = t[k + 1..stop]
+                    .iter()
+                    .filter_map(|x| x.tok.name())
+                    .map(str::to_string)
+                    .collect();
+                bindings.push((x.to_string(), mentioned));
             }
         }
     }
-    // A re-export of a re-export: by name, until nothing new is bound.
+    // A name bound to a name: by name, across the files, until nothing new is bound.
     let mut changed = true;
     while changed {
         changed = false;
-        for (imported, local) in &imports {
+        for (local, mentioned) in &bindings {
             for (_, ns) in names.iter_mut() {
-                if ns.iter().any(|n| n == imported) && !ns.iter().any(|n| n == local) {
+                if mentioned.iter().any(|m| ns.contains(m)) && !ns.contains(local) {
                     ns.push(local.clone());
                     changed = true;
                 }
@@ -415,45 +420,163 @@ fn alias_at(t: &[Token], end: usize) -> Option<&str> {
         .and_then(|x| x.tok.name())
 }
 
-/// Whether `i` is the crate-name token of a core-rooted path in code.
-fn is_core_root(t: &[Token], ctx: &[Ctx], i: usize) -> bool {
-    ctx[i] == Ctx::Code
-        && t[i].tok.name().is_some_and(|n| CRATES.contains(&n))
-        && t.get(i + 1).is_some_and(|x| x.tok == Tok::Colons)
-}
-
 #[derive(Debug, PartialEq, Eq)]
 pub struct Violation {
     pub line: usize,
     pub msg: String,
 }
 
-/// The lint without the core crates' sources: the associated-item rule is off.
-/// The entry point of the eight original unit tests; the script always passes
-/// the sources and calls `check_with` through `run`.
-#[cfg(test)]
-pub fn check(src: &str, allow: &[String]) -> Vec<Violation> {
-    check_with(src, allow, &Inherent::default())
+/// The lint on the files of one crate, in order: for each, its violations.
+/// They are judged together: the names a listed type goes under are read
+/// from all of them. Each path is as the caller names the file (relative to
+/// the current directory or absolute); the target of an `include!` or
+/// `#[path = …]` is judged against it (`target_problem`).
+pub fn check_files(
+    files: &[(&str, &str)],
+    allow: &[String],
+    inherent: &Inherent,
+) -> Vec<Vec<Violation>> {
+    let aliases = aliases(
+        &files.iter().map(|(_, src)| *src).collect::<Vec<_>>(),
+        allow,
+        inherent,
+    );
+    files
+        .iter()
+        .map(|(path, src)| {
+            let (mut violations, directives) = scan(src, allow, inherent, &aliases);
+            for d in directives {
+                let what = if d.path_attr { PATH } else { INCLUDE };
+                let problem = match d.literal.as_deref() {
+                    Some(target) => target_problem(path, Some(target)).map(|why| {
+                        format!(
+                            "{what} of `{target}` is not allowed in standard-tier code: the lint reads a crate's `.rs` files by path, and this target is {why}"
+                        )
+                    }),
+                    // A target built from anything but a plain string literal cannot be followed.
+                    None => Some(format!(
+                        "{what} whose target is not a plain string literal is not allowed in standard-tier code: the lint reads a crate's `.rs` files by path, and cannot follow this target"
+                    )),
+                };
+                if let Some(msg) = problem {
+                    violations.push(Violation {
+                        line: d.line,
+                        msg,
+                    });
+                }
+            }
+            violations.sort_by_key(|v| v.line);
+            violations
+        })
+        .collect()
 }
 
-/// The lint on the files of one crate, in order. They are judged together:
-/// the names a listed type goes under are read from all of them.
-pub fn check_files(sources: &[&str], allow: &[String], inherent: &Inherent) -> Vec<Vec<Violation>> {
-    let aliases = aliases(sources, allow, inherent);
-    sources
-        .iter()
-        .map(|src| check_in(src, allow, inherent, &aliases))
-        .collect()
+/// An `include!(…)` or a `#[path = …]` in a scanned file, with the text of
+/// its target between the quotes when that is a string literal.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Directive {
+    pub line: usize,
+    pub path_attr: bool,
+    pub literal: Option<String>,
+}
+
+/// Why the target of an `include!` or `#[path = …]` in `file` is not a file
+/// this lint reads, or `None` when it is one. It is one when the target is a
+/// plain string literal, without escapes, that names an existing regular
+/// file ending in `.rs` inside the directory of `file`'s own crate
+/// (`crates/<name>/`): the script lists every such file. The path is taken
+/// from the directory of `file`, and also from `<that directory>/<file's
+/// stem>/`, which is where rustc looks for a module inside an inline module
+/// of a file that is not a `mod.rs`. A path with `..` that would leave the
+/// crate directory from the directory of `file` is refused whatever lies
+/// deeper. A target that cannot be found is refused too: never a guess.
+fn target_problem(file: &str, literal: Option<&str>) -> Option<&'static str> {
+    // A target that is not a plain string literal cannot be followed.
+    let literal = literal?;
+    if literal.starts_with('/') {
+        return Some("an absolute path");
+    }
+    if literal.contains('\\') {
+        return Some("a path with an escape in it");
+    }
+    if !literal.ends_with(".rs") {
+        return Some("not a `.rs` file");
+    }
+    let absolute = file.starts_with('/');
+    let mut parts: Vec<&str> = file.split('/').filter(|p| !p.is_empty()).collect();
+    let unknown = "in a file that is not under crates/<crate>/, so its crate directory is unknown";
+    let Some(k) = (0..parts.len().saturating_sub(1)).find(|&k| parts[k] == "crates") else {
+        return Some(unknown);
+    };
+    let Some(stem) = parts.last().and_then(|f| f.strip_suffix(".rs")) else {
+        return Some(unknown);
+    };
+    let depth = k + 2;
+    parts.pop();
+    // Ok(true): a regular file; Ok(false): no file there; Err: refused.
+    let judge = |base: &[&str]| -> Result<bool, &'static str> {
+        let mut out = Vec::from(base);
+        for p in literal.split('/') {
+            match p {
+                "" | "." => {}
+                ".." => {
+                    if out.len() <= depth {
+                        return Err("outside the crate's own directory");
+                    }
+                    out.pop();
+                }
+                _ => out.push(p),
+            }
+        }
+        let path = out.join("/");
+        let path = if absolute { format!("/{path}") } else { path };
+        match std::fs::symlink_metadata(&path) {
+            Ok(m) if m.file_type().is_symlink() => Err("a symbolic link"),
+            Ok(m) if !m.file_type().is_file() => Err("not a regular file"),
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(_) => Err("a file that cannot be read"),
+        }
+    };
+    let from_file = match judge(&parts) {
+        Ok(found) => found,
+        Err(why) => return Some(why),
+    };
+    let mut from_stem = parts.clone();
+    from_stem.push(stem);
+    let from_stem = match judge(&from_stem) {
+        Ok(found) => found,
+        Err(why) => return Some(why),
+    };
+    if from_file || from_stem {
+        None
+    } else {
+        Some("a file that does not exist")
+    }
 }
 
 /// The lint on one file that is the whole crate (the unit tests' entry point;
 /// `run` judges a crate's files together, through `check_files`).
 #[cfg(test)]
 pub fn check_with(src: &str, allow: &[String], inherent: &Inherent) -> Vec<Violation> {
-    check_in(src, allow, inherent, &aliases(&[src], allow, inherent))
+    scan(src, allow, inherent, &aliases(&[src], allow, inherent)).0
 }
 
-fn check_in(src: &str, allow: &[String], inherent: &Inherent, aliases: &Aliases) -> Vec<Violation> {
+/// The lint without the core crates' sources: the associated-item rule is off.
+/// The entry point of the eight original unit tests; the script always passes
+/// the sources and goes through `check_files`.
+#[cfg(test)]
+pub fn check(src: &str, allow: &[String]) -> Vec<Violation> {
+    check_with(src, allow, &Inherent::default())
+}
+
+/// One file: its violations, and the `include!` and `#[path = …]` it holds.
+fn scan(
+    src: &str,
+    allow: &[String],
+    inherent: &Inherent,
+    aliases: &Aliases,
+) -> (Vec<Violation>, Vec<Directive>) {
     let t = lex(src);
     let ctx = contexts(&t);
     let held = withheld(allow, inherent);
@@ -470,6 +593,7 @@ fn check_in(src: &str, allow: &[String], inherent: &Inherent, aliases: &Aliases)
         }
     }
     let mut out = Vec::new();
+    let mut directives = Vec::new();
     // The last token of every core-rooted path the path rule read whole.
     let mut read: Vec<usize> = Vec::new();
     for i in 0..t.len() {
@@ -482,9 +606,10 @@ fn check_in(src: &str, allow: &[String], inherent: &Inherent, aliases: &Aliases)
             && next == Some(&Tok::Punct('!'))
             && t.get(i + 2).is_some_and(|x| x.tok.delim().is_some())
         {
-            out.push(Violation {
+            directives.push(Directive {
                 line,
-                msg: INCLUDE_MSG.to_string(),
+                path_attr: false,
+                literal: string_at(after(3)),
             });
         }
         // `path =` inside a macro's token trees or an attribute's brackets. `==`
@@ -495,9 +620,10 @@ fn check_in(src: &str, allow: &[String], inherent: &Inherent, aliases: &Aliases)
             && next == Some(&Tok::Punct('='))
             && after(2) != Some(&Tok::Punct('='))
         {
-            out.push(Violation {
+            directives.push(Directive {
                 line,
-                msg: PATH_MSG.to_string(),
+                path_attr: true,
+                literal: string_at(after(2)),
             });
         }
         // The associated items of a listed type that have no entry of their own.
@@ -598,7 +724,15 @@ fn check_in(src: &str, allow: &[String], inherent: &Inherent, aliases: &Aliases)
             }
         }
     }
-    out
+    (out, directives)
+}
+
+/// The text between the quotes of a string-literal token.
+fn string_at(tok: Option<&Tok>) -> Option<String> {
+    match tok {
+        Some(Tok::Str(s)) => Some(s.clone()),
+        _ => None,
+    }
 }
 
 fn associated(entry: &str, w: &str) -> String {
@@ -759,7 +893,10 @@ enum Tok {
     Star,
     /// One punctuation character that is none of the above.
     Punct(char),
-    /// A literal, a number, or anything else without a role here.
+    /// A string literal: its text between the quotes, as written (escapes
+    /// are not decoded).
+    Str(String),
+    /// A char literal, a number, or anything else without a role here.
     Other,
 }
 
@@ -1051,8 +1188,10 @@ fn lex(src: &str) -> Vec<Token> {
                 continue;
             }
             '"' => {
-                i = string(&c, i + 1, &mut line);
-                Tok::Other
+                let end = string(&c, i + 1, &mut line);
+                let tok = Tok::Str(c[i + 1..end.saturating_sub(1)].iter().collect());
+                i = end;
+                tok
             }
             '\'' => {
                 i = quote(&c, i);
@@ -1084,8 +1223,10 @@ fn lex(src: &str) -> Vec<Token> {
                 let word: String = c[start..i].iter().collect();
                 match (word.as_str(), c.get(i)) {
                     ("b" | "c", Some('"')) => {
-                        i = string(&c, i + 1, &mut line);
-                        Tok::Other
+                        let end = string(&c, i + 1, &mut line);
+                        let tok = Tok::Str(c[i + 1..end.saturating_sub(1)].iter().collect());
+                        i = end;
+                        tok
                     }
                     ("r" | "br" | "cr", Some('"' | '#')) => {
                         let mut j = i;
@@ -1093,8 +1234,12 @@ fn lex(src: &str) -> Vec<Token> {
                             j += 1;
                         }
                         if c.get(j) == Some(&'"') {
-                            i = raw_string(&c, j + 1, j - i, &mut line);
-                            Tok::Other
+                            let hashes = j - i;
+                            let end = raw_string(&c, j + 1, hashes, &mut line);
+                            let tok =
+                                Tok::Str(c[j + 1..end.saturating_sub(hashes + 1)].iter().collect());
+                            i = end;
+                            tok
                         } else if word == "r"
                             && j - i == 1
                             && c.get(j).is_some_and(|k| *k == '_' || k.is_alphabetic())
@@ -1583,6 +1728,10 @@ mod tests {
                 "associated item of the listed type `nucleus_store::BTree`",
             ),
             (
+                "use nucleus_store::BTree;\ntype T = BTree;\npub fn f() -> T { T::open(1) }",
+                "associated item of the listed type `nucleus_store::BTree`",
+            ),
+            (
                 "type T<S> = nucleus_store::BTree<S>;\npub fn f() -> T<u8> { T::<u8>::open(1) }",
                 "associated item of the listed type `nucleus_store::BTree`",
             ),
@@ -1604,7 +1753,15 @@ mod tests {
         let lib = "mod a;\npub use a::Tree as T2;\n";
         let a_mod = "pub use nucleus_store::BTree as Tree;\n";
         let other = "pub fn f() -> crate::T2 { crate::T2::open(1) }";
-        let v = check_files(&[lib, a_mod, other], &a, &inherent);
+        let v = check_files(
+            &[
+                ("crates/zz/src/lib.rs", lib),
+                ("crates/zz/src/a.rs", a_mod),
+                ("crates/zz/src/other.rs", other),
+            ],
+            &a,
+            &inherent,
+        );
         assert!(v[0].is_empty() && v[1].is_empty(), "{v:?}");
         assert_eq!(v[2].len(), 1);
         assert!(
@@ -1631,8 +1788,11 @@ mod tests {
         // Naming it in one file does not reach another: here neither file is the whole crate.
         let v = check_files(
             &[
-                "pub fn f(t: &nucleus_store::BTree) -> u64 { t.root_page() }",
-                far,
+                (
+                    "crates/zz/src/lib.rs",
+                    "pub fn f(t: &nucleus_store::BTree) -> u64 { t.root_page() }",
+                ),
+                ("crates/zz/src/other.rs", far),
             ],
             &a,
             &inherent,
@@ -1770,63 +1930,212 @@ mod tests {
     }
 
     #[test]
-    fn include_and_path_attributes_are_refused_whatever_the_context() {
-        let a = list(&[]);
-        let inc = |src: &str| {
-            check(src, &a)
+    fn include_and_path_directives_are_found_whatever_the_context() {
+        let none = list(&[]);
+        let empty = Inherent::default();
+        let found = |src: &str| {
+            scan(src, &none, &empty, &Aliases::default())
+                .1
                 .into_iter()
-                .filter(|v| v.msg == INCLUDE_MSG)
-                .count()
+                .map(|d| (d.line, d.path_attr, d.literal))
+                .collect::<Vec<_>>()
         };
-        assert_eq!(inc("include!(\"inc.txt\");"), 1);
-        assert_eq!(inc("std::include! { \"inc.rs\" }"), 1);
+        let d =
+            |line, path_attr, literal: Option<&str>| (line, path_attr, literal.map(str::to_string));
+        // `include!`: with a plain, a raw and a byte string, in every bracket.
         assert_eq!(
-            inc("macro_rules! m { ($f:literal) => { include!($f); } }"),
-            1
-        );
-        assert_eq!(inc("mod a { #[cfg(unix)] include!(\"u.txt\"); }"), 1);
-        assert_eq!(
-            inc(
-                "const S: &str = \"include!(\\\"x\\\")\"; // include!(\"x\")\nconst T: &str = include_str!(\"x.txt\");\nconst U: &[u8] = include_bytes!(\"x.bin\");\nfn include(x: u8) {}"
-            ),
-            0
-        );
-        let path = |src: &str| {
-            check(src, &a)
-                .into_iter()
-                .filter(|v| v.msg == PATH_MSG)
-                .count()
-        };
-        assert_eq!(path("#[path = \"hidden.txt\"]\nmod hidden;"), 1);
-        assert_eq!(path("#[cfg_attr(unix, path = \"u.rs\")] mod u;"), 1);
-        assert_eq!(path("#! [path = \"x.rs\"]"), 1);
-        assert_eq!(
-            path("macro_rules! m { ($p:literal) => { #[path = $p] mod hidden; } }"),
-            1
+            found("include!(\"inc.txt\");"),
+            [d(1, false, Some("inc.txt"))]
         );
         assert_eq!(
-            path(
+            found("std::include! { r\"inc.rs\" }"),
+            [d(1, false, Some("inc.rs"))]
+        );
+        assert_eq!(
+            found("#[doc = include!(\"x.rs\")]\nstruct A;"),
+            [d(1, false, Some("x.rs"))]
+        );
+        // The text is kept as written, escapes included: one hides a path.
+        assert_eq!(
+            found("include!(\"a\\\"b.rs\");")[0].2.as_deref(),
+            Some("a\\\"b.rs")
+        );
+        // A target that is not a plain string literal.
+        assert_eq!(
+            found("include!(concat!(\"a\", \".rs\"));"),
+            [d(1, false, None)]
+        );
+        assert_eq!(
+            found("macro_rules! m { ($f:literal) => { include!($f); } }"),
+            [d(1, false, None)]
+        );
+        assert_eq!(
+            found("mod a { #[cfg(unix)] include!(\"u.txt\"); }"),
+            [d(1, false, Some("u.txt"))]
+        );
+        assert!(found("const S: &str = \"include!(\\\"x\\\")\"; // include!(\"x\")\nconst T: &str = include_str!(\"x.txt\");\nconst U: &[u8] = include_bytes!(\"x.bin\");\nfn include(x: u8) {}").is_empty());
+        // `path = …` inside an attribute's brackets, directly and through `cfg_attr`.
+        assert_eq!(
+            found("#[path = \"hidden.txt\"]\nmod hidden;"),
+            [d(1, true, Some("hidden.txt"))]
+        );
+        assert_eq!(
+            found("#[cfg_attr(unix, path = \"u.rs\")] mod u;"),
+            [d(1, true, Some("u.rs"))]
+        );
+        assert_eq!(found("#! [path = \"x.rs\"]"), [d(1, true, Some("x.rs"))]);
+        assert_eq!(
+            found("#[path = r\"x.rs\"] mod x;"),
+            [d(1, true, Some("x.rs"))]
+        );
+        // Inside a macro's rules, with a macro variable or a meta variable for the target.
+        assert_eq!(
+            found("macro_rules! m { ($p:literal) => { #[path = $p] mod hidden; } }"),
+            [d(1, true, None)]
+        );
+        assert_eq!(
+            found(
                 "macro_rules! load { (#[$a:meta] $m:ident) => { #$a mod $m; } } load!(#[path = \"x.txt\"] hidden);"
             ),
-            1
+            [d(1, true, Some("x.txt"))]
         );
         assert_eq!(
-            path(
+            found(
                 "macro_rules! load { ($a:meta $m:ident) => { #[$a] mod $m; } } load!(path = \"x.txt\" hidden);"
             ),
-            1
+            [d(1, true, Some("x.txt"))]
         );
-        // A `matches!` guard on a field named `path` is a comparison, not the attribute.
-        assert_eq!(
-            path("matches!(e, EnvError::Io { kind, path, .. } if path == \"page\" && path != x)"),
-            0
-        );
-        // In code, a variable named `path` is free, and a string is skipped.
-        assert_eq!(
-            path(
-                "pub fn f(path: &mut &str) { *path = \"x.rs\"; }\nlet mut path = \"y\";\n#[doc = \"path = x\"]\nstruct S;"
+        // In code, a variable named `path` is free, a `matches!` guard on a field
+        // named `path` is a comparison, and strings are skipped.
+        assert!(found("pub fn f(path: &mut &str) { *path = \"x.rs\"; }\nlet mut path = \"y\";\n#[doc = \"path = x\"]\nstruct S;\nlet _ = matches!(e, Error::Io { path, .. } if path == \"x\" && path != y);").is_empty());
+    }
+
+    #[test]
+    fn include_and_path_targets_are_judged_against_the_crate_directory() {
+        // A crate as the script lists it: crates/zz/, with a module, a test
+        // support module, an example that pulls it in (the shape of the first
+        // real standard-tier crate, nucleus-wire), and a non-.rs file.
+        let dir =
+            std::env::temp_dir().join(format!("xtask-api-surface-targets-{}", std::process::id()));
+        let crate_dir = dir.join("crates/zz");
+        for (rel, text) in [
+            ("src/lib.rs", ""),
+            ("src/part.rs", "pub fn part() {}\n"),
+            ("tests/support/mod.rs", "pub struct Backend;\n"),
+            ("examples/smoke.rs", ""),
+            ("inc.txt", "pub fn hidden() {}\n"),
+        ] {
+            let f = crate_dir.join(rel);
+            std::fs::create_dir_all(f.parent().expect("a parent")).expect("a directory");
+            std::fs::write(f, text).expect("a file");
+        }
+        std::fs::write(dir.join("outside.rs"), "pub fn outside() {}\n").expect("a file");
+        let at = |rel: &str| format!("{}/{}", crate_dir.display(), rel);
+        let none = list(&[]);
+        let empty = Inherent::default();
+        let judged = |path: &str, src: &str| {
+            check_files(&[(path, src)], &none, &empty)
+                .into_iter()
+                .next()
+                .unwrap_or_default()
+        };
+        // Allowed: a plain `.rs` literal inside the crate, from the file's
+        // directory and from the file's stem directory (a module inside an
+        // inline module of a file that is not a mod.rs).
+        for (path, src) in [
+            (
+                at("examples/smoke.rs"),
+                "#[path = \"../tests/support/mod.rs\"]\nmod support;",
             ),
-            0
-        );
+            (at("src/lib.rs"), "#[path = \"part.rs\"]\nmod part;"),
+            (at("src/lib.rs"), "#[path = \"./part.rs\"]\nmod part;"),
+            (at("src/lib.rs"), "#[path = r\"part.rs\"]\nmod part;"),
+            (at("src/lib.rs"), "include!(\"part.rs\");"),
+            (
+                at("src/other.rs"),
+                "mod inline { #[path = \"part.rs\"] mod part; }",
+            ),
+        ] {
+            assert!(judged(&path, src).is_empty(), "{src}");
+        }
+        // Refused, with the reason.
+        for (path, src, why) in [
+            (
+                at("src/lib.rs"),
+                "include!(\"inc.txt\");",
+                "is not a `.rs` file",
+            ),
+            (
+                at("src/lib.rs"),
+                "#[path = \"hidden.txt\"]\nmod hidden;",
+                "is not a `.rs` file",
+            ),
+            (
+                at("src/lib.rs"),
+                "#[path = \"nope.rs\"]\nmod nope;",
+                "is a file that does not exist",
+            ),
+            // From src/lib.rs that names src/src/part.rs, which is not there.
+            (
+                at("src/lib.rs"),
+                "#[path = \"src/part.rs\"]\nmod part;",
+                "is a file that does not exist",
+            ),
+            (
+                at("src/lib.rs"),
+                "include!(\"../../../outside.rs\");",
+                "is outside the crate's own directory",
+            ),
+            (
+                at("src/lib.rs"),
+                "#[path = \"../../../outside.rs\"] mod outside;",
+                "is outside the crate's own directory",
+            ),
+            (
+                at("examples/smoke.rs"),
+                "#[path = \"../../../../../outside.rs\"] mod o;",
+                "is outside the crate's own directory",
+            ),
+            (
+                at("src/lib.rs"),
+                &format!("#[path = \"{}\"] mod o;", dir.join("outside.rs").display()),
+                "is an absolute path",
+            ),
+            (
+                at("src/lib.rs"),
+                "include!(concat!(\"part\", \".rs\"));",
+                "and cannot follow this target",
+            ),
+            (
+                at("src/lib.rs"),
+                "include!($f);",
+                "and cannot follow this target",
+            ),
+            (
+                at("src/lib.rs"),
+                "#[path = \"par\\u{74}.rs\"] mod p;",
+                "is a path with an escape in it",
+            ),
+            (
+                at("src/lib.rs"),
+                "#[path = \"src\"] mod dir;",
+                "is not a `.rs` file",
+            ),
+            (
+                "elsewhere/lib.rs".to_string(),
+                "#[path = \"part.rs\"] mod part;",
+                "so its crate directory is unknown",
+            ),
+        ] {
+            let v = judged(&path, src);
+            assert_eq!(v.len(), 1, "{src}: {v:?}");
+            assert!(
+                v[0].msg.contains("is not allowed in standard-tier code"),
+                "{:?}",
+                v[0].msg
+            );
+            assert!(v[0].msg.ends_with(why), "{src}: {:?}", v[0].msg);
+        }
+        std::fs::remove_dir_all(&dir).expect("the removal");
     }
 }
