@@ -309,7 +309,26 @@ impl<P: Primitives> FrameLatch<P> {
         pool: &'a Pool<H, P>,
         on_queued: F,
     ) -> Result<LatchShared<'a, H, P>, StoreError> {
+        self.shared_checked(pool, on_queued, true)
+    }
+
+    /// [`FrameLatch::shared`] with or without the after-check: the report's
+    /// page-length read ([`FrameLatch::page_len`]) is not checked (card
+    /// A-3c-B, Work 5), an acquisition is.
+    fn shared_checked<'a, H: File, F: FnOnce()>(
+        &'a self,
+        pool: &'a Pool<H, P>,
+        on_queued: F,
+        check: bool,
+    ) -> Result<LatchShared<'a, H, P>, StoreError> {
         let latch = self.latch.latch_with(Mode::Shared, on_queued)?;
+        // Work 5: the after-check comes between the latch's grant and the
+        // cell, so a reader queued when the mark was made is turned away
+        // before it touches the frame, a cell a panic poisoned included.
+        if check && let Err(stopped) = pool.poison.check() {
+            drop(latch);
+            return Err(stopped);
+        }
         match self.content.try_read()? {
             Some(content) => Ok(Self::shared_held(pool, content, latch)),
             None => Err(content_busy()),
@@ -330,6 +349,11 @@ impl<P: Primitives> FrameLatch<P> {
         on_queued: F,
     ) -> Result<LatchExclusive<'a, H, P>, StoreError> {
         let latch = self.latch.latch_with(Mode::Exclusive, on_queued)?;
+        // Work 5: the after-check, between the grant and the cell.
+        if let Err(stopped) = pool.poison.check() {
+            drop(latch);
+            return Err(stopped);
+        }
         match self.content.try_write()? {
             Some(content) => Ok(Self::exclusive_held(pool, content, latch)),
             None => Err(content_busy()),
@@ -349,10 +373,17 @@ impl<P: Primitives> FrameLatch<P> {
     ) -> Result<Option<LatchShared<'a, H, P>>, StoreError> {
         match self.latch.try_latch(Mode::Shared)? {
             TryLatch::Refused(_) => Ok(None),
-            TryLatch::Granted(latch) => match self.content.try_read()? {
-                Some(content) => Ok(Some(Self::shared_held(pool, content, latch))),
-                None => Err(content_busy()),
-            },
+            TryLatch::Granted(latch) => {
+                // Work 5: the after-check, between the grant and the cell.
+                if let Err(stopped) = pool.poison.check() {
+                    drop(latch);
+                    return Err(stopped);
+                }
+                match self.content.try_read()? {
+                    Some(content) => Ok(Some(Self::shared_held(pool, content, latch))),
+                    None => Err(content_busy()),
+                }
+            }
         }
     }
 
@@ -369,10 +400,17 @@ impl<P: Primitives> FrameLatch<P> {
     ) -> Result<Option<LatchExclusive<'a, H, P>>, StoreError> {
         match self.latch.try_latch(Mode::Exclusive)? {
             TryLatch::Refused(_) => Ok(None),
-            TryLatch::Granted(latch) => match self.content.try_write()? {
-                Some(content) => Ok(Some(Self::exclusive_held(pool, content, latch))),
-                None => Err(content_busy()),
-            },
+            TryLatch::Granted(latch) => {
+                // Work 5: the after-check, between the grant and the cell.
+                if let Err(stopped) = pool.poison.check() {
+                    drop(latch);
+                    return Err(stopped);
+                }
+                match self.content.try_write()? {
+                    Some(content) => Ok(Some(Self::exclusive_held(pool, content, latch))),
+                    None => Err(content_busy()),
+                }
+            }
         }
     }
 
@@ -430,7 +468,7 @@ impl<P: Primitives> FrameLatch<P> {
     /// answers `fallback`, the length the pool built its buffers with: the
     /// store is then failed (§9.2), and the report is no longer R-1's.
     pub(crate) fn page_len<H: File>(&self, pool: &Pool<H, P>, fallback: usize) -> usize {
-        match self.shared(pool, || {}) {
+        match self.shared_checked(pool, || {}, false) {
             Ok(held) => held.bytes.len(),
             Err(_) => fallback,
         }
@@ -520,12 +558,11 @@ impl<'p, H: File, P: Primitives> Pin<'p, H, P> {
         }
     }
 
-    /// A blocking shared request, with Work 5's after-check: a latch granted
-    /// on a marked store is released before the error returns.
+    /// A blocking shared request. Work 5's after-check is the latch's own
+    /// ([`FrameLatch::shared`]): a latch granted on a marked store is
+    /// released before the cell is touched.
     fn take_shared(&self) -> Result<SharedGuard<'_, H, P>, StoreError> {
-        let content = self
-            .pool
-            .stop_if_marked(self.request(|pool, latch| latch.shared(pool, self.queued()))?)?;
+        let content = self.request(|pool, latch| latch.shared(pool, self.queued()))?;
         Ok(SharedGuard {
             content,
             key: self.key,
@@ -535,9 +572,7 @@ impl<'p, H: File, P: Primitives> Pin<'p, H, P> {
 
     /// A blocking exclusive request, as [`Pin::take_shared`].
     fn take_exclusive(&self) -> Result<ExclusiveGuard<'_, H, P>, StoreError> {
-        let content = self
-            .pool
-            .stop_if_marked(self.request(|pool, latch| latch.exclusive(pool, self.queued()))?)?;
+        let content = self.request(|pool, latch| latch.exclusive(pool, self.queued()))?;
         Ok(ExclusiveGuard {
             content,
             pool: self.pool,
@@ -583,7 +618,6 @@ impl<'p, H: File, P: Primitives> Pin<'p, H, P> {
     /// [`StoreError::Stopped`] once a failure was marked.
     pub fn try_latch_shared(&self) -> Result<Option<SharedGuard<'_, H, P>>, StoreError> {
         let content = self.request(|pool, latch| latch.try_shared(pool))?;
-        let content = self.pool.stop_if_marked(content)?;
         Ok(content.map(|content| SharedGuard {
             content,
             key: self.key,
@@ -602,7 +636,6 @@ impl<'p, H: File, P: Primitives> Pin<'p, H, P> {
     /// [`StoreError::Stopped`] once a failure was marked.
     pub fn try_latch_exclusive(&self) -> Result<Option<ExclusiveGuard<'_, H, P>>, StoreError> {
         let content = self.request(|pool, latch| latch.try_exclusive(pool))?;
-        let content = self.pool.stop_if_marked(content)?;
         Ok(content.map(|content| ExclusiveGuard {
             content,
             pool: self.pool,
@@ -627,9 +660,9 @@ impl<'p, H: File, P: Primitives> Pin<'p, H, P> {
         pool.poison.check()?;
         pool.fire_wb(HookPoint::LatchTaking, self.key, self.frame);
         let latch = pool.own(pool.latch(self.frame))?;
-        let taken = pool.own(latch.exclusive(pool, self.queued()))?;
-        // Work 5: after.
-        let content = pool.stop_if_marked(taken)?;
+        // Work 5: the after-check is the latch's own, between its grant and
+        // the cell.
+        let content = pool.own(latch.exclusive(pool, self.queued()))?;
         let latch = ExclusiveGuard::held(content, pool, self.key, self.frame);
         Ok(HeldPage { latch, pin: self })
     }

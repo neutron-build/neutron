@@ -1384,7 +1384,7 @@ impl<H: File, P: Primitives> Pool<H, P> {
     /// hold's ([`Context::From`]), before the function releases anything it
     /// holds; every acquisition checks the mark before and after (Work 5),
     /// and the load wait has it in its predicate (Work 6).
-    fn pin_with_inner(
+    pub(crate) fn pin_with_inner(
         &self,
         key: PageKey,
         map: &impl CurrentRef<H, P>,
@@ -1632,10 +1632,7 @@ impl<H: File, P: Primitives> Pool<H, P> {
         // P8: the read, under the frame's exclusive latch (only a
         // `try_victim`, which backs off from a Loading frame, can hold it).
         let mut c = match self.latch(f).map_err(raise)?.exclusive(self, || {}) {
-            Ok(c) => match self.stop_if_marked(c) {
-                Ok(c) => c,
-                Err(stopped) => return self.abandon(f, key, false, stopped),
-            },
+            Ok(c) => c,
             Err(e) => return self.abandon(f, key, false, raise(e)),
         };
         let n = match self.file.read_at(off, &mut c.bytes) {
@@ -2194,9 +2191,8 @@ impl<H: File, P: Primitives> Pool<H, P> {
         let Some(c) = self.own(latch.try_exclusive(self))? else {
             return Ok(None);
         };
-        // Work 5: after. The latch is given back before the error returns.
-        let c = self.stop_if_marked(c)?;
-        // V2.
+        // V2. (Work 5's after-check is the latch's own, between its grant
+        // and the cell.)
         let t = self.own(self.lock_table())?;
         let m = *t.meta(f).map_err(|e| self.raise_own(e))?;
         drop(t);

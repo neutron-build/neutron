@@ -423,7 +423,7 @@ impl<H: File, P: Primitives> Pool<H, P> {
         // Work 5: before.
         self.poison.check()?;
         let map = self.cmap()?;
-        self.pin_with(key, map, hold)
+        self.pin_with_inner(key, map, hold)
     }
 
     /// [`Pool::supersede`] stands for S-STORE §4.4's superseded home: free
@@ -506,7 +506,7 @@ impl<H: File, P: Primitives> Pool<H, P> {
         self.poison.check()?;
         let cmap = self.cmap()?;
         let (i, j) = cmap.geom.lpid_entry(lpid);
-        match self.pin_page(PageKey::MapLeaf(i), &Hold::nothing())? {
+        match self.pin_page_inner(PageKey::MapLeaf(i), &Hold::nothing())? {
             PinOutcome::Unmapped => Ok(Ref::NULL),
             PinOutcome::Pinned(p) => {
                 let g = p.latch_shared()?;
