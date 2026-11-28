@@ -450,8 +450,10 @@ fn t_pin_load_race_f() {
     assert_eq!(x, 2);
     assert_eq!(pool.frame_of(k).unwrap(), Some(f3));
     assert_eq!(pin_read(&pool, k).unwrap().map(|(_, m)| m), Some(0xF3));
+    // Card A-3c-C, Work 10: the pool's 5 last frames are the epoch-copy
+    // reserve's, so 41 of its 46 frames are ordinary and 39 are free here.
     let st = pool.stats().unwrap();
-    assert_eq!((st.resident, st.free), (2, 44));
+    assert_eq!((st.resident, st.free), (2, 39));
 }
 
 /// (g) `K` created, then freed (§4.2), with a pin kept on its frame as a
@@ -782,7 +784,10 @@ fn flip_pending_rechecks_free() {
     let (_file, pool) = wb_pool::<StdPrimitives>(18, 4, 600, 1, H_MIN_TEST).unwrap();
     let (v, p) = s3_new_page(&pool, 0x61).unwrap();
     drop(p);
-    let mut reserved: Vec<_> = (0..16).map(|_| pool.reserve().unwrap()).collect();
+    // Card A-3c-C, Work 10: 13 reservations, 3 fewer than card A-3c's 16:
+    // the pool's 3 last frames are the epoch-copy reserve's, and two
+    // ordinary frames are in use at `F` 18 (`N` 15).
+    let mut reserved: Vec<_> = (0..13).map(|_| pool.reserve().unwrap()).collect();
     assert_eq!(pool.stats().unwrap().free, 0);
     let m0 = pool.frame_of(mapleaf(0)).unwrap().unwrap();
     assert_eq!(pool.map_pin_info(m0).unwrap().dirty_pins, 1);

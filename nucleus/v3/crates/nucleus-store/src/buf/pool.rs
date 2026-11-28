@@ -908,7 +908,13 @@ impl<H: File, P: Primitives> Pool<H, P> {
         }
         meta_v.resize(frames, FrameMeta::FREE);
         buckets.resize(buckets_len, None);
-        free.extend((0..s.frames).rev().map(FrameId));
+        // The free stack (card A-3c-C, Work 1): the ordinary frames
+        // `[N−1, …, 0]`, so pops give frame 0, then 1, as at card A-3a, and
+        // the reserve's `[N, F)` on top of them. The stack is `F` ids long,
+        // as its allocation always was (the footprint measures `F`).
+        let ordinary = s.frames - reserve;
+        free.extend((0..ordinary).rev().map(FrameId));
+        free.extend((ordinary..s.frames).map(FrameId));
         let table_lens = TableLens {
             metas: wide(meta_v.len()),
             buckets: wide(buckets.len()),
@@ -919,13 +925,13 @@ impl<H: File, P: Primitives> Pool<H, P> {
             meta_v.into_boxed_slice(),
             free.into_boxed_slice(),
         )?;
-        // Card A-3c-C, Work 1: the reserve's frames `[N, F)` leave the free
-        // list by the table's own take, which makes each `Reserved` with no
-        // key and no count and clears its reference bit. The stack is
-        // `[F−1, …, 0]`, so the top `reserve` frames come off, `[N, F)`, and
-        // `[N−1, …, 0]` is left. No `FrameReservation` is made for one, so
-        // none ever returns to the list: they are never on the free list, in
-        // the page table or under the clock (BUF-RESERVE-APART).
+        // The reserve's frames `[N, F)` leave the free list before the pool
+        // exists, by the table's own take, which makes each `Reserved` with
+        // no key and no count and clears its reference bit. The stack pops
+        // from its top, so exactly they come off and `[N−1, …, 0]` is left.
+        // No `FrameReservation` is made for one, so none ever returns to the
+        // list: they are never on the free list, in the page table or under
+        // the clock (BUF-RESERVE-APART).
         for _ in 0..reserve_len {
             match table.reserve_free() {
                 Ok(Some(_)) => {}

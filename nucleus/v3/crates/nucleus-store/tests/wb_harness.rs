@@ -102,8 +102,10 @@ fn seen(e: &Event, point: HookPoint, key: PageKey) -> bool {
 /// The fixture of `t_pin_load_race_k` and its variant (card A-3c, Work
 /// 14.4): `n` 3, `F` 46, fanout 64, `slot_count` 600, epoch 1. Page `L` =
 /// LPID 1 (marker `0x11`) under MapLeaf 0 = `M`; `L` evicted, then `M`; then
-/// MapLeafs 1..46 made by `s3_make_mapleaf`, empty, dirty and unpinned, so
-/// that all 46 frames hold dirty pages and `L` and `M` are not resident.
+/// MapLeafs 1..=41 made by `s3_make_mapleaf`, empty, dirty and unpinned, so
+/// that all 41 ordinary frames hold dirty pages and `L` and `M` are not
+/// resident (card A-3c-C, Work 10: the pool's other 5 frames are the
+/// epoch-copy reserve's, `Reserved` and out of ordinary use).
 fn race_k_fixture<H: Harness>() -> Result<Shared<H>, String> {
     assert_eq!(min_f(3), 46);
     let (_file, pool) = wb_pool::<H>(46, 64, 600, 1, H_MIN_TEST)?;
@@ -114,7 +116,7 @@ fn race_k_fixture<H: Harness>() -> Result<Shared<H>, String> {
     drop(p);
     evict_out(&pool, lpid(1)).map_err(said)?;
     evict_out(&pool, mapleaf(0)).map_err(said)?;
-    for i in 1..=46u64 {
+    for i in 1..=41u64 {
         s3_make_mapleaf(&pool, i).map_err(said)?;
     }
     if pool.frame_of(lpid(1)).map_err(said)?.is_some()
@@ -123,7 +125,7 @@ fn race_k_fixture<H: Harness>() -> Result<Shared<H>, String> {
         return Err("L or M is resident".to_string());
     }
     let st = pool.stats().map_err(said)?;
-    if (st.resident, st.free) != (46, 0) {
+    if (st.resident, st.free) != (41, 0) {
         return Err(format!("the fixture's pool is {st:?}"));
     }
     Ok(Arc::new(pool))
@@ -456,20 +458,37 @@ fn t_pin_load_race_k_reload() {
 
 /// The fixture of `t_freeset_lock_order` and its boundary variant (card
 /// A-3c, Work 14.4): `n` 3, `F` 46, fanout 4, `slot_count` 600, epoch 1.
-/// Without `boundary`: pages for LPIDs 1..35 (MapLeafs 0..8, all dirty);
+/// Pages for LPIDs 1..35 (MapLeafs 0..8, all dirty). Without `boundary`:
 /// `s3_free(5)`; pages 4, 6, 7, 8 and page 5's freed frame evicted, then
-/// MapLeaf 1, the MapLeaf of the lowest free LPID; MapLeafs 9..16 made,
-/// empty and dirty, so that all 46 frames are taken by dirty pages and
-/// pinned MapLeafs. (The card names pages 4, 6, 7 and page 5's frame, then
-/// MapLeaf 1, and MapLeafs 9..15: page 8 is dirty under MapLeaf 1, whose
-/// §4.1 pin keeps the MapLeaf from leaving, so page 8 goes too and one more
-/// MapLeaf fills its frame.) With `boundary`: no LPID freed and MapLeaf 1 not evicted;
-/// `next_lpid` 36, a MapLeaf boundary at fanout 4; MapLeaf 9 not made;
-/// MapLeafs 11 and 12 made instead, to fill the pool.
+/// MapLeaf 1, the MapLeaf of the lowest free LPID; MapLeafs 9..14 made,
+/// empty and dirty, so that all 41 ordinary frames are taken by dirty pages
+/// and pinned MapLeafs. (The card names pages 4, 6, 7 and page 5's frame,
+/// then MapLeaf 1, and MapLeafs 9..15: page 8 is dirty under MapLeaf 1,
+/// whose §4.1 pin keeps the MapLeaf from leaving, so page 8 goes too and
+/// one more MapLeaf fills its frame.) With `boundary`: no LPID freed and
+/// MapLeaf 1 not evicted; `next_lpid` 36, a MapLeaf boundary at fanout 4;
+/// MapLeaf 9 not made; the pool is full without any filler. Each form
+/// asserts, before its threads start, that no ordinary frame is free.
+///
+/// Card A-3c-C, Work 10: the pool's other 5 frames are the epoch-copy
+/// reserve's, and its 41 ordinary frames hold card A-3c's 35 pages and 9
+/// MapLeafs (44) only if three pages leave. The highest pages that no role
+/// names do, each as the next page after it is made: LPIDs 1..32 and their
+/// 8 MapLeafs fill the 41 frames exactly, and pages 33, 34 and 35 are each
+/// made in the frame of page 30, 31 and 32, evicted first. So no acquisition
+/// of the fixture runs the clock (which at 41 frames took pages 1, 2 and 3,
+/// the ones B evicts), `next_lpid` stays 36, and every page or MapLeaf a
+/// role names keeps it: in the form without `boundary` the named evictions
+/// leave 6 frames free, which 6 fillers take (card A-3c had 2 free and 8);
+/// in the boundary form none is free when the pages are made (card A-3c had
+/// 2, and MapLeafs 11 and 12 took them).
 fn freeset_fixture<H: Harness>(boundary: bool) -> Result<Shared<H>, String> {
     assert_eq!(min_f(3), 46);
     let (_file, pool) = wb_pool::<H>(46, 4, 600, 1, H_MIN_TEST)?;
     for m in 1..=35u64 {
+        if m >= 33 {
+            evict_out(&pool, lpid(m - 3)).map_err(said)?;
+        }
         let (x, p) = s3_new_page(&pool, u8::try_from(m).unwrap_or(u8::MAX)).map_err(said)?;
         if x != m {
             return Err(format!("page {m} got LPID {x}"));
@@ -489,13 +508,10 @@ fn freeset_fixture<H: Harness>(boundary: bool) -> Result<Shared<H>, String> {
         {
             return Err("LPID 5 is not the one free LPID".to_string());
         }
-        for i in 9..=16u64 {
+        for i in 9..=14u64 {
             s3_make_mapleaf(&pool, i).map_err(said)?;
         }
     } else {
-        for i in [11u64, 12] {
-            s3_make_mapleaf(&pool, i).map_err(said)?;
-        }
         if pool.lpid_stats().map_err(said)?.free != 0 {
             return Err("an LPID is free in the boundary fixture".to_string());
         }
@@ -680,6 +696,11 @@ fn t_freeset_lock_order_boundary() {
 /// The scenario of `row_i_pool_bound_e4` (card A-3c, Work 14.4): one model
 /// thread; `n` 1, `F` 18, fanout 4, `slot_count` 600, epoch 1. 72 (`4 × F`)
 /// iterations of `s3_new_page` with the pin dropped; the pool never grows.
+/// Card A-3c-C, Work 10: the pool's 3 last frames are the epoch-copy
+/// reserve's, so only its `N` = 15 ordinary frames are ever free, and every
+/// frame acquisition past the first `N` evicts; the iterations and the
+/// frame-count and footprint checks are unchanged (`stats().frames` is
+/// still `F`).
 fn pool_bound_e4<H: Primitives>() -> Result<(), String> {
     let (n, f) = (1u32, 18u32);
     assert_eq!(min_f(n), f);
@@ -757,8 +778,10 @@ fn row_i_pool_bound_e4() {
 /// The scenario of `dirty_pin_end_wakes_waiter` (card A-3c, Work 6.3, with
 /// A-3b-0's A7; the implementer's review). `n` 1, `F` 18, fanout 4,
 /// `slot_count` 600, epoch 1. Page `x` (LPID 1) dirty and pinned by the
-/// controller; its MapLeaf `M` held only by `x`'s §4.1 pin; the other 16
-/// frames reserved by the controller: every frame is held. W, holding
+/// controller; its MapLeaf `M` held only by `x`'s §4.1 pin; the other 13
+/// ordinary frames reserved by the controller: every ordinary frame is held
+/// (card A-3c-C, Work 10: 3 fewer than card A-3c's 16, the pool's other 3
+/// frames being the epoch-copy reserve's). W, holding
 /// nothing, reserves a frame and waits at A7 for an unpin (paused at
 /// `UnpinWait`, registered, the generation read). The controller then ends
 /// `x`'s §4.1 pin through `x`'s exclusive latch, by `mark_freed` or, with
@@ -780,7 +803,7 @@ fn dirty_pin_end<H: Harness>(by_write: bool) -> Result<(), String> {
         .map_err(said)?
         .ok_or("MapLeaf 0 is not resident")?;
     let mut reserved = Vec::new();
-    for _ in 0..16 {
+    for _ in 0..13 {
         reserved.push(pool.reserve().map_err(said)?);
     }
     let held = (

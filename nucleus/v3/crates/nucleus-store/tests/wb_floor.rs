@@ -144,36 +144,43 @@ fn t_pool_floor_scattered() {
     }
     assert_eq!(pool.lpid_stats().unwrap().next_lpid, 124);
     assert_eq!(pool.map_shape().unwrap().root_level, 6);
-    // Every page and every MapLeaf evicted: all 94 frames free, every page
-    // and MapLeaf with a home.
+    // Every page and every MapLeaf evicted: all 89 ordinary frames free,
+    // every page and MapLeaf with a home. (Card A-3c-C, Work 10: the pool's
+    // other 5 frames are the epoch-copy reserve's, `R_EPOCH` = 5, `Reserved`
+    // and never free; `N` = `F − R_EPOCH` = 89.)
     for x in 1..=123u64 {
         evict_if_resident(&pool, lpid(x)).unwrap();
     }
     for i in 0..=61u64 {
         evict_if_resident(&pool, mapleaf(i)).unwrap();
     }
-    assert_eq!(pool.stats().unwrap().free, f);
+    assert_eq!(pool.stats().unwrap().free, 89);
+    assert_eq!(pool.stats().unwrap().reserved, 5);
     assert_eq!(
         pool.wb_writes().unwrap(),
         123 + 62,
         "every page and MapLeaf written"
     );
 
-    // The fill: for i in 0..=46, pin MapLeaf i (a load), pin page 2i + 1 (a
-    // load), touch it (its §4.1 pin on MapLeaf i), drop both pins.
-    for i in 0..=46u64 {
+    // The fill: for i in 0..=43, pin MapLeaf i (a load), pin page 2i + 1 (a
+    // load), touch it (its §4.1 pin on MapLeaf i), drop both pins. Card
+    // A-3c-C, Work 10: 44 pairs, 3 fewer than card A-3c's 47, which fill
+    // the 89 ordinary frames and leave one free; R-1-SPEC's arithmetic
+    // holds as it did (`O` = 89 − 42 − 14 = 33 obtainable).
+    for i in 0..=43u64 {
         let m = pin(&pool, mapleaf(i), &Hold::nothing()).unwrap();
         let p = pin(&pool, lpid(2 * i + 1), &Hold::nothing()).unwrap();
         s3_touch(&pool, &p, 0x80 + u8::try_from(i).unwrap()).unwrap();
         drop(p);
         drop(m);
     }
-    // The layout, before the threads start: 47 dirty unpinned pages and
-    // their 47 MapLeafs, each MapLeaf held only by its page's §4.1 pin;
-    // MapLeafs 48..61 are not resident.
+    // The layout, before the threads start: 44 dirty unpinned pages and
+    // their 44 MapLeafs, each MapLeaf held only by its page's §4.1 pin, on
+    // the 89 ordinary frames, one of them free; the 5 reserve frames are
+    // `Reserved`; MapLeafs 45..61 are not resident.
     let st = pool.stats().unwrap();
-    assert_eq!((st.resident, st.free, st.reserved), (f, 0, 0));
-    for i in 0..=46u64 {
+    assert_eq!((st.resident, st.free, st.reserved), (88, 1, 5));
+    for i in 0..=43u64 {
         let fm = frame_of(&pool, mapleaf(i)).unwrap();
         assert_eq!(
             pool.map_pin_info(fm).unwrap(),
@@ -192,7 +199,7 @@ fn t_pool_floor_scattered() {
             }
         );
     }
-    for i in 48..=61u64 {
+    for i in 45..=61u64 {
         assert_eq!(pool.frame_of(mapleaf(i)).unwrap(), None);
     }
 
