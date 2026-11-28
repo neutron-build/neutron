@@ -74,6 +74,7 @@ use nucleus_store::buf::{
 use nucleus_store::latch::{Holders, Kind, Latch, LatchCore, Mode, TryLatch};
 use nucleus_store::meta::Ref;
 use nucleus_store::page::{self, Kind as PageKind};
+use nucleus_store::poison::Sqlstate;
 use nucleus_store::sync::{Condvar, Mutex, MutexGuard, Primitives, StdPrimitives, yield_now};
 
 // ---------------------------------------------------------------- the bounds
@@ -1192,12 +1193,6 @@ fn pinned() -> Result<(), String> {
             ));
         }
     }
-    if !matches!(
-        pool.latch_info(FrameId(frames)),
-        Err(StoreError::Invalid(_))
-    ) {
-        return Err("latch_info of a frame past the pool is not Invalid".to_string());
-    }
 
     // `o_frame` grows by exactly one byte per thread.
     let one = pool_at_minimum(1)?.sizing().o_frame;
@@ -1245,6 +1240,21 @@ fn pinned() -> Result<(), String> {
         return Err(format!("after the releases the latch is {info:?}"));
     }
     drop(pin);
+    // Last, since it poisons the store (card A-3c-B, Work 4; S-STORE §9.2):
+    // a frame past the pool is an engine invariant violation, raised as
+    // XX000, and every later acquisition answers `Stopped`.
+    if !matches!(
+        pool.latch_info(FrameId(frames)),
+        Err(StoreError::Invalid(_))
+    ) {
+        return Err("latch_info of a frame past the pool is not Invalid".to_string());
+    }
+    if pool.poison().class() != Some(Sqlstate::InternalError) {
+        return Err(format!(
+            "latch_info's refusal left the class {:?}, where InternalError is expected",
+            pool.poison().class()
+        ));
+    }
     Ok(())
 }
 
