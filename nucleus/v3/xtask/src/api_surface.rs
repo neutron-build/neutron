@@ -74,14 +74,14 @@ pub fn check(src: &str, allow: &[String]) -> Vec<Violation> {
     let t = lex(src);
     let mut out = Vec::new();
     for (i, tok) in t.iter().enumerate() {
-        let Tok::Ident(name) = &tok.tok else { continue };
-        if !CRATES.contains(&name.as_str()) {
+        let Some(name) = tok.tok.name() else { continue };
+        if !CRATES.contains(&name) {
             continue;
         }
         // `m::nucleus_store` is checked like the crate: `use nucleus_store;` makes
         // `crate::nucleus_store::…` resolve, so a prefix must not exempt a path.
         match t.get(i + 1).map(|x| &x.tok) {
-            Some(Tok::Ident(a)) if a == "as" => out.push(Violation {
+            Some(x) if x.name() == Some("as") => out.push(Violation {
                 line: tok.line,
                 msg: format!("aliasing `{name}` is not allowed (it hides paths from this lint)"),
             }),
@@ -128,12 +128,12 @@ fn tree(t: &[Token], i: usize, prefix: &str, out: &mut Vec<(String, usize)>) -> 
                 }
             }
         }
-        Tok::Ident(s) => {
+        Tok::Ident(s) | Tok::Raw(s) => {
             let path = format!("{prefix}::{s}");
             let more = t.get(i + 1).map(|x| &x.tok) == Some(&Tok::Colons)
                 && matches!(
                     t.get(i + 2).map(|x| &x.tok),
-                    Some(Tok::Ident(_) | Tok::Open | Tok::Star)
+                    Some(Tok::Ident(_) | Tok::Raw(_) | Tok::Open | Tok::Star)
                 );
             if more {
                 tree(t, i + 2, &path, out)
@@ -148,7 +148,7 @@ fn tree(t: &[Token], i: usize, prefix: &str, out: &mut Vec<(String, usize)>) -> 
 
 fn skip_alias(t: &[Token], i: usize) -> usize {
     match t.get(i).map(|x| &x.tok) {
-        Some(Tok::Ident(a)) if a == "as" => i + 2,
+        Some(x) if x.name() == Some("as") => i + 2,
         _ => i,
     }
 }
@@ -156,11 +156,26 @@ fn skip_alias(t: &[Token], i: usize) -> usize {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Tok {
     Ident(String),
+    /// A raw identifier, `r#name`: a name, never a keyword.
+    Raw(String),
     Colons,
     Open,
     Close,
     Star,
+    /// One punctuation character that is none of the above.
+    Punct(char),
+    /// A literal, a number, or anything else without a role here.
     Other,
+}
+
+impl Tok {
+    /// The name of an identifier, raw or not.
+    fn name(&self) -> Option<&str> {
+        match self {
+            Tok::Ident(s) | Tok::Raw(s) => Some(s),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -244,8 +259,19 @@ fn lex(src: &str) -> Vec<Token> {
                         if c.get(j) == Some(&'"') {
                             i = raw_string(&c, j + 1, j - i, &mut line);
                             Tok::Other
+                        } else if word == "r"
+                            && j - i == 1
+                            && c.get(j).is_some_and(|k| *k == '_' || k.is_alphabetic())
+                        {
+                            // Raw identifier `r#name`: one token, a name that is never a keyword.
+                            i = j;
+                            let start = i;
+                            while i < c.len() && (c[i] == '_' || c[i].is_alphanumeric()) {
+                                i += 1;
+                            }
+                            Tok::Raw(c[start..i].iter().collect())
                         } else if word == "r" && j - i == 1 {
-                            // Raw identifier `r#name`: lex `name` next.
+                            // Raw identifier (card A-1a): lex `name` next.
                             i = j;
                             continue;
                         } else {
@@ -254,6 +280,10 @@ fn lex(src: &str) -> Vec<Token> {
                     }
                     _ => Tok::Ident(word),
                 }
+            }
+            _ if ch.is_ascii_punctuation() => {
+                i += 1;
+                Tok::Punct(ch)
             }
             _ => {
                 i += 1;
@@ -462,5 +492,23 @@ mod tests {
             ["nucleus_store::Op"]
         );
         assert!(paths("nucleus_txn::Ts::<>::default").is_empty());
+    }
+
+    #[test]
+    fn raw_identifiers_are_names_never_keywords() {
+        // A raw identifier reads as its name, as it did before it got a token of
+        // its own, and a path is reported without `r#`: an entry never has it.
+        assert_eq!(paths("use r#nucleus_store::page;"), ["nucleus_store::page"]);
+        assert_eq!(paths("use nucleus_store::r#type;"), ["nucleus_store::type"]);
+        assert_eq!(
+            paths("use nucleus_store::{r#mod, r#fn};"),
+            ["nucleus_store::mod", "nucleus_store::fn"]
+        );
+        assert!(
+            check("use nucleus_store as r#as;", &allow())[0]
+                .msg
+                .contains("aliasing")
+        );
+        assert!(check("use nucleus_store::KvError as r#as;", &allow()).is_empty());
     }
 }
