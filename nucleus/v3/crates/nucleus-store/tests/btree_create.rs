@@ -1,0 +1,574 @@
+//! `create` and §5.6's allocation arm on `btree` (card A-4a-B, Work 12;
+//! S-STORE §5.6 "Restart", §4.1 "Growth", §5.4 "The load", §6.3, §6.8
+//! "CreateTree", §9.2): the empty leaf root and its events, the map's growth,
+//! the restart that finds its MapLeaf made, the emptied MapLeaf's dropped pin,
+//! the restart bound, the creation's wait for a load, damage at a creation,
+//! and the restart that meets a poisoned store.
+//!
+//! Each threaded test: a 128-frame store for two callers (`2 × F_min(2)`,
+//! `F_min(2)` = 64), where a second thread runs, so no frame acquisition in
+//! the test waits; `std::thread::scope`; a `Pauser` on the pool for the
+//! pool's own points and a `Steer` on the tree for its events. The controller
+//! records what it sees, releases every paused thread, joins, and only then
+//! asserts; while a thread is paused the controller calls the pool only in
+//! ways that need nothing the paused thread holds. No test waits on time: a
+//! runaway restart loop fails its `Steer` budget.
+//!
+//! Mutants: MAPLEAF-CREATE-AGAIN (`restart_finds_mapleaf_made`), A4-NO-GROWTH
+//! (`create_grows_map`), RESTART-KEEPS-EMPTY-MAPLEAF
+//! (`restart_drops_emptied_mapleaf`), ALLOC-RETRY-LOWEST
+//! (`create_restart_bound`), CREATE-WAIT-UNDER-MAPLEAF
+//! (`create_waits_for_load_unlatched`), CREATE-EXISTS-ACCEPTED and
+//! POISON-AFTER-RELEASE (`create_exists_is_damage`), RESTART-ON-STOPPED
+//! (`create_restart_meets_poison`).
+
+mod btree_support;
+mod buf_support;
+
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread;
+
+use btree_support::{
+    FANOUT, Steer, SteerEvent, TS, TreeFile, ek, evict_all, evict_out, frame_of, free_lpid,
+    leak_check, pin, probe, store,
+};
+use buf_support::{Event, Pauser, spawn};
+use nucleus_store::StoreError;
+use nucleus_store::btree::{BTree, RestartCause, TreeEvent, TreeHook};
+use nucleus_store::buf::{Hold, HookPoint, PageKey, PinOutcome, Pool};
+use nucleus_store::page;
+use nucleus_store::poison::Sqlstate;
+
+/// Lock a test mutex, recovering from poison: a panicking test thread must
+/// not turn a record into a second panic.
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The key of an LPID.
+fn lpid(x: u64) -> PageKey {
+    PageKey::Lpid(x)
+}
+
+/// The key of the MapLeaf at index `i`.
+fn mapleaf(i: u64) -> PageKey {
+    PageKey::MapLeaf(i)
+}
+
+/// A store for two threads: 128 frames, `2 × F_min(2)` with `F_min(2)` = 64.
+fn two_caller_store() -> Result<(Arc<TreeFile>, Pool<TreeFile>), StoreError> {
+    assert_eq!(btree_support::f_min(2, 5), 64);
+    store(4096, 128, FANOUT, 2)
+}
+
+/// On a fresh store `create` returns a tree whose root is LPID 1, with the
+/// events of one restart at the MapLeaf that does not exist yet; a second
+/// `create` makes LPID 2 with no restart (card A-4a-B, Work 12; §6.3, §6.8).
+#[test]
+fn create_makes_empty_leaf_root() {
+    let (_file, pool) = store(4096, 34, FANOUT, 1).expect("a fresh store");
+    let steer = Steer::new();
+    steer.restart_budget(8);
+    let tree = BTree::create_with_hook(&pool, steer.hook()).expect("create");
+    assert_eq!(tree.root(), 1, "the root is LPID 1");
+    assert_eq!(
+        steer.log(),
+        vec![
+            TreeEvent::GateAcquired,
+            TreeEvent::BeforeAlloc { lpids: 1 },
+            TreeEvent::GateReleased { mutated: false },
+            TreeEvent::Restart {
+                cause: RestartCause::NeedMapLeaf(0),
+                mutated: false,
+            },
+            TreeEvent::RestartPinned,
+            TreeEvent::GateAcquired,
+            TreeEvent::BeforeAlloc { lpids: 1 },
+            TreeEvent::FirstMutation,
+            TreeEvent::Allocated { lpids: vec![1] },
+            TreeEvent::GateReleased { mutated: true },
+        ],
+        "the events of the creation, in order"
+    );
+    let stats = tree.check().expect("the new tree checks");
+    assert_eq!((stats.height, stats.pages), (1, 1));
+    assert_eq!(tree.pages().expect("pages"), vec![1]);
+    assert_eq!(tree.get(&ek(1, TS)).expect("get"), None);
+    assert_eq!(tree.seek_ge(&[]).expect("seek_ge"), None);
+    // A second `create` makes LPID 2 with no restart.
+    let seen = steer.log().len();
+    let second = BTree::create_with_hook(&pool, steer.hook()).expect("the second create");
+    assert_eq!(second.root(), 2);
+    let later = steer.log()[seen..].to_vec();
+    assert!(
+        later
+            .iter()
+            .all(|e| !matches!(e, TreeEvent::Restart { .. })),
+        "the second create restarted: {later:?}"
+    );
+    leak_check(&pool, &[tree, second]).expect("no leak");
+}
+
+/// With a test fanout of 2, 40 `create`s need MapLeafs past the map's first
+/// level: the arm's restarts grow the map (§4.1 "Growth", I-MAP-GROW), every
+/// tree is the LPID `create` returned, and no LPID leaks (card A-4a-B, Work
+/// 12; mutant A4-NO-GROWTH).
+#[test]
+fn create_grows_map() {
+    let (_file, pool) = store(4096, 128, 2, 1).expect("a store");
+    let steer = Steer::new();
+    steer.restart_budget(64);
+    let mut trees: Vec<BTree<'_, TreeFile>> = Vec::new();
+    for root in 1..=40u64 {
+        let tree = BTree::create_with_hook(&pool, steer.hook()).expect("a create");
+        assert_eq!(tree.root(), root, "the root is the LPID create returned");
+        tree.check().expect("the new tree checks");
+        trees.push(tree);
+    }
+    let shape = pool.map_shape().expect("the map's shape");
+    assert!(
+        shape.root_level > 1,
+        "the arm's restarts did not grow the map"
+    );
+    assert_eq!(
+        trees.iter().map(BTree::root).collect::<Vec<u64>>(),
+        (1..=40).collect::<Vec<u64>>(),
+        "the roots are 1 to 40"
+    );
+    leak_check(&pool, &trees).expect("no leak");
+}
+
+/// A4's exists branch (card A-4a-B, Work 12; §5.6 "Restart": "It looks in the
+/// page table first, as a pin does"; mutant MAPLEAF-CREATE-AGAIN): three
+/// `create`s take LPIDs 1–3, so MapLeaf 1 does not exist; tree A restarts for
+/// it, and at that `Restart`, when A holds no latch and no gate, the hook on
+/// the same thread makes tree B, whose own restart makes MapLeaf 1 and maps
+/// B's root there; A's A4 then finds it, and `CreateReady` fired for the
+/// MapLeaf exactly once.
+#[test]
+fn restart_finds_mapleaf_made() {
+    let (_file, pool) = store(4096, 34, FANOUT, 1).expect("a fresh store");
+    let pool = Arc::new(pool);
+    for _ in 0..3 {
+        drop(BTree::create(&pool).expect("a create"));
+    }
+    assert_eq!(pool.lpid_stats().expect("stats").next_lpid, 4);
+    assert_eq!(
+        pool.frame_of(mapleaf(1)).expect("frame_of"),
+        None,
+        "MapLeaf 1 does not exist"
+    );
+    // The pool's hook counts `CreateReady` for MapLeaf 1.
+    let ready = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&ready);
+    pool.set_hook(Some(Arc::new(move |point, key, _frame| {
+        if point == HookPoint::CreateReady && key == mapleaf(1) {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }
+    })));
+    // The tree's hook: at A's `Restart`, on the same thread, tree B.
+    let once = Arc::new(AtomicBool::new(false));
+    let made: Arc<Mutex<Option<Result<u64, StoreError>>>> = Arc::new(Mutex::new(None));
+    let hook: TreeHook = {
+        let pool = Arc::clone(&pool);
+        let once = Arc::clone(&once);
+        let made = Arc::clone(&made);
+        Arc::new(move |event: &TreeEvent| {
+            if matches!(
+                event,
+                TreeEvent::Restart {
+                    cause: RestartCause::NeedMapLeaf(1),
+                    ..
+                }
+            ) && !once.swap(true, Ordering::SeqCst)
+            {
+                *lock(&made) = Some(BTree::create(&pool).map(|t| t.root()));
+            }
+        })
+    };
+    let a = BTree::create_with_hook(&pool, hook).expect("tree A");
+    let b_root = match &*lock(&made) {
+        Some(Ok(root)) => *root,
+        other => panic!("tree B was not made at A's restart: {other:?}"),
+    };
+    assert_eq!(
+        ready.load(Ordering::SeqCst),
+        1,
+        "CreateReady fired for MapLeaf 1 exactly once"
+    );
+    assert_eq!(a.root() / FANOUT, 1, "A's root is under MapLeaf 1");
+    assert_eq!(b_root / FANOUT, 1, "B's root is under MapLeaf 1");
+    let b = BTree::at(&pool, b_root);
+    a.check().expect("A checks");
+    b.check().expect("B checks");
+    leak_check(
+        &pool,
+        &[
+            a,
+            b,
+            BTree::at(&pool, 1),
+            BTree::at(&pool, 2),
+            BTree::at(&pool, 3),
+        ],
+    )
+    .expect("no leak");
+}
+
+/// A restart drops an emptied MapLeaf's pin (card evidence for
+/// RESTART-KEEPS-EMPTY-MAPLEAF; §5.6 "Restart": "Each such restart drops the
+/// pin of every MapLeaf left with no free LPID before it pins another"; S-STORE
+/// §15.1's pool-floor variant, judged at A-4a-E). Four `create`s take LPIDs
+/// 1–4, so MapLeaf `A` = 1 exists and holds `next_lpid` 5; `evict_all` makes
+/// `A` cold. T1's `create` restarts for `A` and pins it; at its retry's
+/// `BeforeAlloc` the controller takes every LPID left under `A` with three
+/// `create`s; T1 then restarts again with `EmptiedMapLeaf(A)`, and at its
+/// `RestartPinned` no operation holds a pin on `A` but `A`'s own §4.1 pins.
+#[test]
+fn restart_drops_emptied_mapleaf() {
+    let (_file, pool) = two_caller_store().expect("a store");
+    for _ in 0..4 {
+        drop(BTree::create(&pool).expect("a create"));
+    }
+    assert_eq!(pool.lpid_stats().expect("stats").next_lpid, 5);
+    evict_all(&pool).expect("everything evicted");
+    let a = mapleaf(1);
+    let steer = Steer::new();
+    steer.restart_budget(8);
+    steer.report("restart", |e: &TreeEvent| {
+        matches!(e, TreeEvent::Restart { .. })
+    });
+    // The retry's `BeforeAlloc` is T1's second; the pause after its second
+    // restart is T1's second `RestartPinned`.
+    let allocs = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&allocs);
+    steer.pause_when("alloc", move |e: &TreeEvent| {
+        matches!(e, TreeEvent::BeforeAlloc { .. }) && count.fetch_add(1, Ordering::SeqCst) == 1
+    });
+    let pinned = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&pinned);
+    steer.pause_when("pinned", move |e: &TreeEvent| {
+        matches!(e, TreeEvent::RestartPinned) && count.fetch_add(1, Ordering::SeqCst) == 1
+    });
+    let (took, pins, dirty_pins, root) = thread::scope(|s| {
+        // T1 runs `create` of tree U.
+        let t1 = s.spawn(|| BTree::create_with_hook(&pool, steer.hook()).map(|t| t.root()));
+        // T1's first restart: for `A`, cold.
+        match steer.next_event() {
+            SteerEvent::Seen(
+                tag,
+                TreeEvent::Restart {
+                    cause: RestartCause::NeedMapLeaf(1),
+                    mutated: false,
+                },
+            ) => assert_eq!(tag, "restart"),
+            other => panic!("T1's first restart: {other:?}"),
+        }
+        // T1's retry, about to take its LPIDs under `A`, which it pins.
+        match steer.next_event() {
+            SteerEvent::Arrived("alloc") => {}
+            other => panic!("T1's retry did not reach BeforeAlloc: {other:?}"),
+        }
+        // The controller takes every LPID left under `A`, one at a time; T1
+        // holds the gate shared, a frame and its pin on `A`, none of which a
+        // `create` needs.
+        let mut took: Vec<u64> = Vec::new();
+        for _ in 0..3 {
+            took.push(
+                BTree::create(&pool)
+                    .expect("the controller's create")
+                    .root(),
+            );
+        }
+        steer.release("alloc");
+        // T1's second restart: `A` is emptied.
+        match steer.next_event() {
+            SteerEvent::Seen(
+                tag,
+                TreeEvent::Restart {
+                    cause: RestartCause::EmptiedMapLeaf(1),
+                    mutated: false,
+                },
+            ) => assert_eq!(tag, "restart"),
+            other => panic!("T1's second restart: {other:?}"),
+        }
+        // T1 pinned the next MapLeaf and dropped `A`'s pin.
+        match steer.next_event() {
+            SteerEvent::Arrived("pinned") => {}
+            other => panic!("T1 did not reach its second RestartPinned: {other:?}"),
+        }
+        let f = frame_of(&pool, a).expect("A's frame");
+        let pins = pool.frame_info(f).expect("A's pins").pins;
+        let dirty_pins = pool.map_pin_info(f).expect("A's §4.1 pins").dirty_pins;
+        steer.release("pinned");
+        let root = t1.join().expect("T1 did not panic").expect("T1's create");
+        (took, pins, dirty_pins, root)
+    });
+    assert_eq!(took, vec![5, 6, 7], "the LPIDs left under A");
+    assert_eq!(dirty_pins, 3, "one §4.1 pin per dirty root under A");
+    assert_eq!(pins, dirty_pins, "an operation still holds a pin on A");
+    assert_eq!(root, 8, "U's root is under the next MapLeaf");
+    assert_eq!(root / FANOUT, 2);
+    assert_eq!(steer.restarts(), 2);
+    let trees: Vec<BTree<'_, TreeFile>> = (1..=8).map(|x| BTree::at(&pool, x)).collect();
+    leak_check(&pool, &trees).expect("no leak");
+}
+
+/// The restart bound (card evidence for ALLOC-RETRY-LOWEST, judged at
+/// A-4a-C; §5.6 "Restart": "with no concurrent allocation and no change to its
+/// path, an allocation restarts at most once in all; each further restart is
+/// charged to LPIDs another operation took or to a change another operation
+/// made to its path ... a free only adds LPIDs"). Five `create`s make spares
+/// at LPIDs 1–5, whose handles are dropped; `evict_all`; so `next_lpid` is 6,
+/// under MapLeaf 1, which is cold and maps spares 4 and 5. At each `Restart`
+/// of the next `create`, a hook on the same thread frees the next of spares
+/// 1, 2 and 3 and evicts MapLeaf 0, up to three times: a free takes no LPID
+/// and changes no path, so one restart suffices.
+#[test]
+fn create_restart_bound() {
+    let (_file, pool) = store(4096, 34, FANOUT, 1).expect("a fresh store");
+    let pool = Arc::new(pool);
+    let spares: Vec<BTree<'_, TreeFile>> = (0..5)
+        .map(|_| BTree::create(&pool).expect("a spare"))
+        .collect();
+    assert_eq!(
+        spares.iter().map(BTree::root).collect::<Vec<u64>>(),
+        vec![1, 2, 3, 4, 5]
+    );
+    drop(spares);
+    evict_all(&pool).expect("everything evicted");
+    assert_eq!(pool.lpid_stats().expect("stats").next_lpid, 6);
+    let freed = Arc::new(AtomicUsize::new(0));
+    let errors: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let steer = Steer::new();
+    steer.restart_budget(4);
+    let inner = steer.hook();
+    let hook: TreeHook = {
+        let pool = Arc::clone(&pool);
+        let freed = Arc::clone(&freed);
+        let errors = Arc::clone(&errors);
+        Arc::new(move |event: &TreeEvent| {
+            inner(event);
+            if !matches!(event, TreeEvent::Restart { .. }) {
+                return;
+            }
+            // The same thread, holding no latch and no gate.
+            let n = freed.fetch_add(1, Ordering::SeqCst);
+            if n < 3 {
+                let spare = u64::try_from(n).unwrap_or(u64::MAX) + 1;
+                let out =
+                    free_lpid(&pool, spare, FANOUT).and_then(|_old| evict_out(&pool, mapleaf(0)));
+                if let Err(e) = out {
+                    lock(&errors).push(format!("at restart {n}: {e:?}"));
+                }
+            }
+        })
+    };
+    let tree = BTree::create_with_hook(&pool, hook).expect("create");
+    assert!(
+        lock(&errors).is_empty(),
+        "the hook's free or eviction failed: {:?}",
+        lock(&errors)
+    );
+    assert_eq!(tree.root(), 6, "the tree is rooted at 6 after one restart");
+    assert_eq!(freed.load(Ordering::SeqCst), 1, "the hook ran once");
+    assert_eq!(steer.restarts(), 1, "exactly one restart");
+    assert!(
+        !pool.lpid_is_free(6).expect("lpid_is_free"),
+        "6 is allocated"
+    );
+    // Spares 2–5 are allocated and unreachable: counted as such.
+    let trees: Vec<BTree<'_, TreeFile>> = (2..=5)
+        .map(|x| BTree::at(&pool, x))
+        .chain(std::iter::once(tree))
+        .collect();
+    leak_check(&pool, &trees).expect("no leak");
+}
+
+/// A creation waits for a load holding no map latch (card evidence for
+/// CREATE-WAIT-UNDER-MAPLEAF on `create`'s creation; S-STORE §5.4 "The load":
+/// "the creation waits for that load to end and looks again, holding no map
+/// latch"; §15.1's case (l), judged at A-4a-E). The next LPID `K`, its MapLeaf
+/// resident and made; T1, a test-only pin (S3), runs `pin_page(Lpid(K),
+/// &Hold::nothing())`, paused at `LoadPublished`; T3 runs `create`, which
+/// allocates `K`, finds it `Loading` and waits; at T3's `LoadWaiting` report
+/// for `K` the controller pins `MapLeaf(K / 4)` and records `probe` of it,
+/// then releases T1. A `false` probe poisons the store first, so every wait
+/// ends and the test fails on its record instead of hanging.
+#[test]
+fn create_waits_for_load_unlatched() {
+    let (_file, pool) = two_caller_store().expect("a store");
+    let first = BTree::create(&pool).expect("a tree");
+    let k = pool.lpid_stats().expect("stats").next_lpid;
+    assert_eq!(first.root() + 1, k);
+    assert!(
+        pool.frame_of(mapleaf(k / FANOUT))
+            .expect("frame_of")
+            .is_some(),
+        "K's MapLeaf is resident"
+    );
+    let pauser = Pauser::new();
+    pool.set_hook(Some(pauser.hook()));
+    pauser.pause_at(HookPoint::LoadPublished, lpid(k));
+    pauser.report(HookPoint::LoadWaiting, lpid(k));
+    let (arrived, seen, probe_at_report, t1_out, t3_out) = thread::scope(|s| {
+        // T1, a test-only pin (S3), loads `K`, of which no page is mapped,
+        // and is paused once its frame is published.
+        let t1 = spawn(s, &pauser, "T1", || {
+            pool.pin_page(lpid(k), &Hold::nothing())
+                .map(|outcome| matches!(outcome, PinOutcome::Unmapped))
+        });
+        let arrived = pauser.next_event();
+        // Then T3 runs `create`, which allocates `K`.
+        let t3 = spawn(s, &pauser, "T3", || BTree::create(&pool).map(|t| t.root()));
+        // T3's `LoadWaiting` for `K`: T1 is the loader and fires none.
+        let seen = pauser.next_event();
+        let probed: Option<Result<bool, String>> = match &seen {
+            Event::Seen(point, at, _) if *point == HookPoint::LoadWaiting && *at == lpid(k) => {
+                let out = pin(&pool, mapleaf(k / FANOUT), &Hold::nothing()).and_then(|p| probe(&p));
+                Some(out.map_err(|e| format!("{e:?}")))
+            }
+            _ => None,
+        };
+        if probed == Some(Ok(false)) {
+            // The creation holds the MapLeaf's latch while it waits: T1's
+            // load needs that latch, so end every wait (§9.2) and let the
+            // test fail on its record.
+            let _ = pool.fail_stop(
+                StoreError::Corrupt("S3: a stand-in gated operation".into()),
+                (),
+            );
+        }
+        pauser.release_all();
+        let t1_out = t1.join();
+        let t3_out = t3.join();
+        (arrived, seen, probed, t1_out, t3_out)
+    });
+    assert!(
+        matches!(arrived, Event::Arrived(point, at, _) if point == HookPoint::LoadPublished && at == lpid(k)),
+        "T1 did not pause at K's LoadPublished: {arrived:?}"
+    );
+    assert!(
+        matches!(seen, Event::Seen(point, at, _) if point == HookPoint::LoadWaiting && at == lpid(k)),
+        "T3 did not report LoadWaiting for K: {seen:?}"
+    );
+    assert_eq!(
+        probe_at_report,
+        Some(Ok(true)),
+        "the creation holds the MapLeaf's latch while it waits for the load"
+    );
+    assert!(
+        t1_out.expect("T1 did not panic").expect("T1's pin"),
+        "T1's pin is not Unmapped"
+    );
+    let root = t3_out.expect("T3 did not panic").expect("T3's create");
+    assert_eq!(root, k, "T3's tree is rooted at K");
+    let tree = BTree::at(&pool, root);
+    // One frame holds `K`, with T3's page.
+    let f = frame_of(&pool, lpid(k)).expect("K's frame");
+    let p = pin(&pool, lpid(k), &Hold::nothing()).expect("K pinned");
+    assert_eq!(p.frame(), f);
+    let g = p.latch_exclusive().expect("K latched");
+    let header = page::read_header(&g).expect("K's header");
+    drop(g);
+    drop(p);
+    assert_eq!(
+        (header.kind, header.id),
+        (page::Kind::Leaf, k),
+        "the frame holds T3's leaf page"
+    );
+    tree.check().expect("the new tree checks");
+}
+
+/// A creation that finds its LPID's page live is damage (S-STORE §5.4 "The
+/// load": "A frame that holds an allocated LPID's page live is damage (XX001,
+/// §9.2)"; mutants CREATE-EXISTS-ACCEPTED, POISON-AFTER-RELEASE): a live
+/// root's LPID is released while its page is resident and not freed, so the
+/// bitmap calls a live LPID free; the next `create` allocates it, and its
+/// creation answers `Corrupt` with the mark made before its first release.
+#[test]
+fn create_exists_is_damage() {
+    let (_file, pool) = store(4096, 34, FANOUT, 1).expect("a fresh store");
+    let first = BTree::create(&pool).expect("a tree");
+    let r = first.root();
+    drop(first);
+    pool.release_lpid(r).expect("the live root's LPID released");
+    // The pool's hook records, at the first `Unpinned` after A-3a's `Pinned`
+    // of `Lpid(r)`, the mark's class.
+    let seen_pinned = Arc::new(AtomicBool::new(false));
+    let record: Arc<Mutex<Option<Option<Sqlstate>>>> = Arc::new(Mutex::new(None));
+    let poison: Arc<nucleus_store::poison::Poison> = Arc::clone(pool.poison());
+    let seen = Arc::clone(&seen_pinned);
+    let rec = Arc::clone(&record);
+    pool.set_hook(Some(Arc::new(move |point, key, _frame| {
+        if point == HookPoint::Pinned && key == lpid(r) {
+            seen.store(true, Ordering::SeqCst);
+        } else if point == HookPoint::Unpinned && seen.load(Ordering::SeqCst) {
+            let mut record = lock(&rec);
+            if record.is_none() {
+                *record = Some(poison.class());
+            }
+        }
+    })));
+    let before = pool.broadcast_count();
+    let err = BTree::create(&pool).expect_err("a creation that finds its LPID live");
+    assert!(matches!(err, StoreError::Corrupt(_)), "{err:?}");
+    assert_eq!(
+        *lock(&record),
+        Some(Some(Sqlstate::DataCorrupted)),
+        "the mark did not precede the first release"
+    );
+    assert!(
+        pool.broadcast_count() > before,
+        "the poison did not broadcast"
+    );
+    // Every later call returns it.
+    let later = BTree::create(&pool).expect_err("create on a stopped store");
+    assert!(
+        matches!(later, StoreError::Stopped(Sqlstate::DataCorrupted)),
+        "{later:?}"
+    );
+    let tree = BTree::at(&pool, r);
+    let got = tree.get(&ek(1, TS)).expect_err("get on a stopped store");
+    assert!(
+        matches!(got, StoreError::Stopped(Sqlstate::DataCorrupted)),
+        "{got:?}"
+    );
+    let said = tree.check().expect_err("check on a stopped store");
+    assert!(said.contains("stopped by an earlier failure"), "{said}");
+}
+
+/// A restart that meets a poisoned store ends there (§9.2 item 2: "every call
+/// into the store returns the error"; mutant RESTART-ON-STOPPED): the hook
+/// poisons the store at `create`'s first `Restart`, and `create` returns
+/// `Stopped(DataCorrupted)` after exactly one `Restart`, with no panic from
+/// the restart budget.
+#[test]
+fn create_restart_meets_poison() {
+    let (_file, pool) = store(4096, 34, FANOUT, 1).expect("a fresh store");
+    let pool = Arc::new(pool);
+    let steer = Steer::new();
+    steer.restart_budget(3);
+    let inner = steer.hook();
+    let once = Arc::new(AtomicBool::new(false));
+    let hook: TreeHook = {
+        let pool = Arc::clone(&pool);
+        let once = Arc::clone(&once);
+        Arc::new(move |event: &TreeEvent| {
+            inner(event);
+            if matches!(event, TreeEvent::Restart { .. }) && !once.swap(true, Ordering::SeqCst) {
+                pool.fail_stop(
+                    StoreError::Corrupt("S3: a stand-in gated operation".into()),
+                    (),
+                );
+            }
+        })
+    };
+    let err = BTree::create_with_hook(&pool, hook).expect_err("create meets a poisoned store");
+    assert!(
+        matches!(err, StoreError::Stopped(Sqlstate::DataCorrupted)),
+        "{err:?}"
+    );
+    assert_eq!(steer.restarts(), 1, "exactly one Restart");
+    assert_eq!(pool.poison().class(), Some(Sqlstate::DataCorrupted));
+}
