@@ -3478,10 +3478,10 @@ os.kill(member, signal.SIGKILL)  # the member: adopted by this subreaper when th
                                  # leader died, killed, never reaped
 g = subprocess.Popen(["true"]); g.wait()  # fully gone
 d = subprocess.Popen(["sleep", "300"])  # live
-# The new children never write, and their stdout is not the suite's: a
-# survivor (a mutant that drops res()'s kills) must not hold the suite's
-# output open.
-stopped = subprocess.Popen(["sleep", "300"], stdout=subprocess.DEVNULL)
+# The new children never write, and neither of their output streams is the
+# suite's: a survivor (a mutant that drops res()'s kills) must not hold the
+# suite's output open.
+stopped = subprocess.Popen(["sleep", "300"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 stopped.send_signal(signal.SIGSTOP)
 for _ in range(1500):  # bounded: a stopped process reads T only once it has taken the signal
     if state(stopped.pid) == b"T":
@@ -3491,7 +3491,7 @@ else:
     sys.exit("the stopped child never read T")
 undec = subprocess.Popen([sys.executable, "-c",
     "import ctypes, time; ctypes.CDLL(None).prctl(15, b'\\xff\\xfe'); time.sleep(300)"],
-    stdout=subprocess.DEVNULL)
+    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 for _ in range(1500):  # bounded: the child sets its comm before sleeping; bytes: it does not decode
     try:
         if open(f"/proc/{undec.pid}/comm", "rb").read().strip() == b"\xff\xfe":
@@ -3501,9 +3501,9 @@ for _ in range(1500):  # bounded: the child sets its comm before sleeping; bytes
     time.sleep(0.02)
 else:
     sys.exit("the child never set its undecodable comm")
-live2 = subprocess.Popen(["sleep", "300"], stdout=subprocess.DEVNULL)  # live, for the "(res answers)" row
+live2 = subprocess.Popen(["sleep", "300"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)  # live, for the "(res answers)" row
 glead = subprocess.Popen(["bash", "-c", "sleep 300 & echo $!; wait"],
-                         stdout=subprocess.PIPE, process_group=0)
+                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, process_group=0)
 gmember = int(glead.stdout.readline())
 glead.kill(); glead.wait()  # the leader killed AND reaped; its member, adopted
                             # here, stays LIVE and holds the leader's group
