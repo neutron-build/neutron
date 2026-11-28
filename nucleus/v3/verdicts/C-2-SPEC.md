@@ -1,120 +1,157 @@
 Card: C-2-SPEC
 Class: spec
 Card-gate: P
-Verdict: REWORK
+Verdict: MERGE-WITH-FOLLOWUPS
 Gate-tier: P
-Gate-model: claude-opus-5-5 (high)
-Gate-session: T3 review sub-agent for thread 45584af2-e651-490e-862c-3402320cffa3 (an independent P gate; this agent wrote neither the card, nor its application a7724a81, nor any earlier verdict, and is not the orchestrator)
+Gate-model: claude-opus-5-5 (medium)
+Gate-session: T3 review sub-agent for thread 45584af2-e651-490e-862c-3402320cffa3, the confirming gate after rework 1 (an independent P gate; this agent wrote neither the card, nor its applications a7724a81 and d85b23df, nor the first verdict 5eb8a619, and is not the orchestrator)
 Date: 2026-11-28
 Gate-exit: GATE EXIT=0
-Commit: a7724a814953feca70081273b72cffc56040a3f9
-Mutants: spec text, none in code. The doc's 26 named mutants were judged by reading against their §6 pairs: 24 caught as stated; GROUP-BY-OUTPUT-FIRST caught, but with a different outcome from the one the doc states (NIT-1); CAST-STEP-FIRST is UNCAUGHT, because it is equivalent on its pair under PG17's own step 3 (RW-6). The gate's own mutants against §5, each a missed check that PG17 makes (observed on 17.11, below): PRIV-USING-UNRECORDED UNCAUGHT; PRIV-ARBITER-UNRECORDED UNCAUGHT; PRIV-EXCLUDED-UNRECORDED UNCAUGHT; PRIV-BIND-ROLE UNCAUGHT; PRIV-WHERE-UNRECORDED UNCAUGHT; PRIV-OPFUNC-UNRECORDED UNCAUGHT; PRIV-DEFAULT-COL-UNRECORDED UNCAUGHT
-Followups: C-2-SPEC-F1, C-2-SPEC-F2
+Commit: d85b23df9bd89322b7fee61644e1dd79524cc34c
+Mutants: spec text, none in code. The doc's 38 named mutants were judged by reading against their §6 pairs, and the new and privilege ones also against this gate's PG 17.11 re-observation (below): 38 caught. The gate's own: PRIV-USING-LEFT-UNRECORDED UNCAUGHT (C-2-SPEC-F3); PRIV-UPSERT-TARGET-READS-UNRECORDED caught; PRIV-DOUPDATE-WHERE-UNRECORDED caught; PRIV-SET-RHS-UNRECORDED caught; PRIV-DELETE-RETURNING-UNRECORDED caught; PRIV-INSERT-SELECT-SOURCE-UNRECORDED caught; PRIV-EXPLAIN-EXEMPT caught; PRIV-CAST-FUNC-UNRECORDED caught; the step 2/3 swap confirmed equivalent (catalog query below)
+Followups: C-2-SPEC-F1, C-2-SPEC-F2, C-2-SPEC-F3, C-2-SPEC-F4
 
 ## Verdict in brief
 
-**REWORK**, on `a7724a814953feca70081273b72cffc56040a3f9`. The mechanics are clean: scope is exactly the two files, Acceptance lines 1–9 pass in both locales, and the doc's cast table, type rows, resolution and common-type outcomes match PG 17.11 wherever this gate re-ran them. The privilege part (§5, tier R), however, leaves out three checks that PG17 makes, and so does its test plan. Each is a missed check, which is a security defect:
-- the columns read by a USING or NATURAL join;
-- the ON CONFLICT arbiter columns and the columns its DO UPDATE reads, `excluded` included;
-- the target columns that are given DEFAULT in INSERT.
-
-None of §5's tests catches a check made against the binding role instead of the current role, a WHERE read left out of the record of an UPDATE or a DELETE, or an operator's function left unrecorded. Two defects in the F part make pairs unpassable or a mutant equivalent: `count(a)` has no resolution path under the doc's own fixture rule, and CAST-STEP-FIRST cannot fail its pair. E-1 is a refinement, not a conflict (ruled below).
+**MERGE-WITH-FOLLOWUPS**, on `d85b23df9bd89322b7fee61644e1dd79524cc34c`. The rework resolves RW-1 to RW-7 and T-6. Every privilege rule the first gate found missing is now in §5.1/§5.2, each with an observed pair and a named mutant that the pair kills. This gate re-observed them on PG 17.11 and every outcome matches the doc. One of the gate's own mutants is uncaught: a binder that records the common columns of a USING or NATURAL join only on the *right* input passes every §5 pair, because the only USING pair (`r5`) can fail only on the right input's side. §5.1's rule text ("on both of its inputs") is correct, so this is a gap in the test plan, not in the spec. A later card can close it with one pair, which this gate observed, so it is follow-up C-2-SPEC-F3 and does not block the merge. Mechanics are clean, and the revert commit's subject is acceptable to the merge tooling (ruled below).
 
 ## Gate run
 
-- **Scaffold extract** (GATE-PROMPT step 1): the shallow `--no-local` clone of `nucleus/v3-scaffold` printed **f7e6c715bcad079814eac363232528d0aac72ab9**, with no `EXTRACT FAILED` line. The ref later advanced to fe8418ff (NB-2's merge); `git diff --stat f7e6c715 fe8418ff -- nucleus/v3/docs/` is empty, so the card's anchors still hold.
-- **The run:** `systemd-run --user --scope --quiet -p CPUWeight=10000 -- env PATH=$HOME/.cargo/bin:$PATH CARGO_TARGET_DIR=$HOME/.cache/nv3-target/gate-C-2-SPEC bash "$fg/fresh-gate.sh" a7724a814953feca70081273b72cffc56040a3f9`, from `~/Workspace/neutron-v3`. Stdout and stderr were captured separately in `~/.cache/nv3-review/gate-C-2-SPEC/fg1.out` and `fg1.err`.
+- **Scaffold extract** (GATE-PROMPT step 1): the shallow `--no-local` clone of `nucleus/v3-scaffold` printed **fe8418ffccdb6443263bd98f77b70f266fbffc37**. There was no `EXTRACT FAILED` line.
+- **The run:** `systemd-run --user --scope --quiet -p CPUWeight=10000 -- env PATH=$HOME/.cargo/bin:$PATH CARGO_TARGET_DIR=$HOME/.cache/nv3-target/gate-C-2-SPEC bash "$fg/fresh-gate.sh" d85b23df9bd89322b7fee61644e1dd79524cc34c`, run from `~/Workspace/neutron-v3`. Stdout went to `~/.cache/nv3-review/gate2-C-2-SPEC/fg1.out` and stderr to `fg1.err`, separately.
 - Its lines, verbatim:
-  - `fresh-gate: commit a7724a814953feca70081273b72cffc56040a3f9`
-  - `fresh-gate: base f7e6c715bcad079814eac363232528d0aac72ab9`
-  - `fresh-gate: checks passed (5015 files hashed in 2.54 s)`
+  - `fresh-gate: commit d85b23df9bd89322b7fee61644e1dd79524cc34c`
+  - `fresh-gate: base fe8418ffccdb6443263bd98f77b70f266fbffc37`
+  - `fresh-gate: checks passed (5016 files hashed in 3.24 s)`
   - `fresh-gate: 2 file(s) matched through their eol conversion`
   - `STEP test EXIT=0`, `STEP clippy EXIT=0`, `STEP fmt EXIT=0`, `STEP deny EXIT=0`, `STEP wasm32 EXIT=0`, `STEP core-paths-selftest EXIT=0`
   - `gate: enforcement-tests runs: the change touches the tooling: nucleus/v3/docs/README.md`, then `test-enforcement: all passed`, `STEP enforcement-tests EXIT=0`
   - `STEP api-surface EXIT=0`
-  - the literal last line: `GATE EXIT=0` (process exit 0; `fg1.err` empty; no `not ok` line)
-- **Known load rows (FAST-TRACK §3):** none failed, so no re-run was needed. The enforcement step ran, because docs/README.md is on gate.sh's tooling list.
+  - the literal last line: `GATE EXIT=0` (process exit 0; `fg1.err` empty apart from the wrapper's `rc=0`; no `not ok` line)
+- **Known load rows (FAST-TRACK §3):** none failed, so no re-run of the enforcement step was needed.
 - `$fg` was removed afterwards.
 
 ## Mechanics
 
-- **Scope.** `git diff nucleus/v3-scaffold...HEAD --stat` touches only `nucleus/v3/docs/C-2-binder.md` (+244) and `nucleus/v3/docs/README.md` (+4/−1). Both are in Touch only, and nothing protected is touched. The tip is one commit on f7e6c715. The doc's sha256 is 3d8adaf5…a3d, as the card's Dry run states. The card's sha256 is 7d552586…277e.
-- **Acceptance lines 1–9**, taken by the runner's own `parse_card` (`id=C-2-SPEC`, 2 Touch only paths, 10 lines, `validate_card` → None), run by `/bin/sh -c` in the worktree: 9 of 9 pass in the default locale, and 9 of 9 under `LC_ALL=C` (`~/.cache/nv3-review/gate-C-2-SPEC/acc.out`). Line 10 is the fresh-gate run above.
+- **History.** The tip is two commits on the first verdict 5eb8a619: 13524d0b (`git revert --no-edit a7724a81`, as the card's Work step 1 prescribes) and d85b23df (the re-application). `git diff --stat nucleus/v3-scaffold...HEAD` lists:
+  - `nucleus/v3/docs/C-2-binder.md` (+261);
+  - `nucleus/v3/docs/README.md` (+4/−1);
+  - the gate-owned `nucleus/v3/verdicts/C-2-SPEC.md`.
+
+  The two doc files are both in Touch only, and nothing protected is touched. 13524d0b leaves both doc files at the scaffold's content.
+- **Hashes.** The card's sha256 is c8c90811…295a (395 lines). The doc's is 7eadefb1…5312 (261 lines), and README.md's is 94222656…81f4.
+- **Re-application.** This gate re-ran `apply_c2spec.py` on the card into an archive of 13524d0b. It printed `blocks=2 doc_lines=261`, and both outputs are byte-identical to the tip's (`cmp`).
+- **Acceptance lines 1–9**, taken from the card and run by `/bin/sh -c` in the worktree: 9 of 9 pass in the default locale, and 9 of 9 under `LC_ALL=C` (`~/.cache/nv3-review/gate2-C-2-SPEC/acc.out`). Line 10 is the fresh-gate run above.
+
+## The revert commit's subject (ruling)
+
+The subject is `Revert "nucleus v3: C-2-SPEC: …"`, git's default. **The merge tooling accepts it.**
+- `merge-card.sh` and `enforce-lib.sh` (`check_merge`, `clean_merge`) read no subject of a card-branch commit. They read:
+  - the tip's tree, which must be the verdict commit changing only `verdicts/C-2-SPEC.md`;
+  - the verdict's fields;
+  - the range's changed paths.
+- The only subject rule is `audit-merges.sh`. It applies to first-parent commits of the scaffold (`^nucleus v3: merge card/v3-<ID> (`). merge-card creates that merge commit itself, and a card branch's own commits sit behind its second parent.
+- The card's own Work step 1 prescribes `git revert --no-edit`, and its "nucleus v3: C-2-SPEC" prefix rule (Work step 4) names the apply commit, which follows it.
+- So this is no REWORK item.
+
+## RW-1 to RW-7 and T-6
+
+- **RW-1 resolved:** §5.1 records a USING or NATURAL join's common columns on both inputs, with PRIV-USING-UNRECORDED and the `r5` pairs. See F3 for the mirror pair.
+- **RW-2 resolved:** §5.1's ON CONFLICT bullet covers four things:
+  - the arbiter's columns, for DO NOTHING and DO UPDATE alike, with no-target DO NOTHING adding nothing;
+  - UPDATE on the columns SET assigns;
+  - SELECT on the columns SET or WHERE reads, through the target or through `excluded`;
+  - mutants PRIV-ARBITER-, PRIV-EXCLUDED- and PRIV-UPSERT-UPDATE-UNRECORDED, with pairs for roles `r6`, `r7`, `r12`, `r13` and `r8`.
+- **RW-3 resolved:** INSERT records every target-list column, DEFAULT included, and DEFAULT VALUES records the empty set (PRIV-DEFAULT-COL-UNRECORDED, `r10`).
+- **RW-4 resolved:** §5.2 checks against the role current at execution, not the binding role, and adds three mutants:
+  - PRIV-BIND-ROLE, with the `pq` pair;
+  - PRIV-WHERE-UNRECORDED, with the `r10` and `r14` pairs;
+  - PRIV-OPFUNC-UNRECORDED, with the `int4pl` and `int8` pairs.
+
+  §7 gives the execution pairs to C-5 and C-6.
+- **RW-5 resolved:**
+  - (a) Views and sequences are outside the slice: 0A000 whatever the role (§4). O-5 names the spec card that admits them, due before C-11 or D-10e.
+  - (b) §5.3 re-binds when the catalog version is older, with USAGE-NOT-REBOUND and the `r9` pair (ruling T-2 below).
+- **RW-6 resolved:** step 3 is stated as `func_get_detail` does it. The mutant is now LOOSE-CAST-STEP, and the `int4($1)` → 42725 pair kills it. The step swap is recorded as equivalent. This gate's catalog query found **zero** one-argument functions named after a §3.1 type, with a §3.1 argument, that are not a `pg_cast` function, so the equivalence holds.
+- **RW-7 resolved:**
+  - (a) `"any"` is in §3.1 and §3.5, with PG17's rule, ANY-NOT-ADMITTED and `count("any")` among the fixture's rows.
+  - (b) Polymorphic, variadic and defaulted candidates are dropped at collection. O-3 records the costs. POLY-NOT-DROPPED is killed by `array_length(ARRAY[1], 1)`, which gives 0A000 in the doc and 42883 under the mutant.
+- **T-6 resolved:** §8 lists only `EXCEPT` as unobserved.
+- **First verdict's NITs:** NIT-1 to NIT-4 are addressed (GROUP BY's outcome, the HINTs, the §7 forms and Needs, `pg_temp`).
 
 ## Observations on PostgreSQL 17.11 (this gate's own)
 
-The pinned image `docker.io/library/postgres:17@sha256:2d2b8998…f9e3` ran through nbench's `bin/nb-podman` with `--rm --network=none`, a throwaway initdb, and the fixture of doc §6 plus the extra roles named below. The probes and their outputs are `~/.cache/nv3-review/gate-C-2-SPEC/pg/g1.sql`–`g3.sql` and `.out`. `SELECT version()` printed `PostgreSQL 17.11 (Debian 17.11-1.pgdg13+2)`. Afterwards no container named `nv3-gate-c2spec*` remained.
+**Setup.**
+- The pinned image `docker.io/library/postgres:17@sha256:2d2b8998…f9e3` ran through nbench's `bin/nb-podman run --rm --network=none`, with a throwaway initdb and the §6 roles.
+- The probe is `~/.cache/nv3-review/gate2-C-2-SPEC/pg/h1.sql` and its output is `h1.out`.
+- `SELECT version()` printed `PostgreSQL 17.11 (Debian 17.11-1.pgdg13+2)`. Afterwards no `nv3-gate2*` container remained.
 
-**The doc's claims, re-run (all agree with the doc):**
-- §5.2's pairs: as `r1`: t, pt b/*, INSERT pt(a), f1, pv, ps.x, and EXECUTE pp and EXPLAIN after the REVOKE; as `r4`, FOR UPDATE and FOR KEY SHARE run; as `r2` with `search_path = s2, public`, `SELECT * FROM t` gives public.t's columns.
-- §3.4's `pg_cast` table. This gate re-extracted it and it matches row for row, `i`/`a`/`e` and `b` included.
-- §3.1's OIDs, array OIDs, categories and preferred flags.
-- §3.5: `1 + 1.5` numeric; `1 + '1'` integer; `round(1)` double precision; `1.5::float4 + 1` double precision; `'a' || 'b'` text; `nullif(1, 2.5)` numeric; `now() - '1 day'` gives 22007; `'1' + '1'` and `-'1'` give 42725 with the doc's HINT; `ff(1)` gives 42725; `count(a)` bigint.
-- EXPLAIN VERBOSE shows `text((b = 'x'::text)), float8(a), (a)::text, 5`.
-- §3.6: `'a'::varchar UNION 'b'::text` varchar; the CASE with an ELSE of text gives text; `coalesce(1::int2, 1::int4, 1.5)` numeric.
-- §3.7: `JOIN … ON 1` gives 42804 `argument of JOIN/ON must be type boolean, not type integer`, and `LIMIT 1.5` runs.
+**RW-2, ON CONFLICT on `t`.**
+- As `r6`: `(a) DO NOTHING` → `permission denied for table t`; no-target `DO NOTHING` runs.
+- As `r7`:
+  - `(a) DO UPDATE SET b = 'z'` and `(a) DO NOTHING` run.
+  - `SET b = excluded.b`, `SET b = t.b || 'y'` and `SET b = 'z' WHERE t.c > 0` → denied.
+- As `r12`: `SET b = excluded.b` runs; `SET b = excluded.c::text` and `… WHERE excluded.c > 0` → denied.
+- As `r13` and as `r8`: DO UPDATE → denied.
 
-**Four of §8's "not observed" points, now observed:**
-- **The operator's and the cast's functions are checked.** After `REVOKE EXECUTE ON FUNCTION int4pl(int4,int4)` and `int8(int4)` FROM PUBLIC, as `r1`: `SELECT a + 1 FROM pt`, `SELECT 1 + 1` and `SELECT a FROM pt WHERE a + 1 > 0` each give 42501 `permission denied for function int4pl`, and `SELECT a::int8 FROM pt` gives `… function int8`.
-- **A prepared statement is re-bound when the effective path changes.** `PREPARE q4 AS SELECT * FROM t2`, then `SET search_path = s2, public`, then `EXECUTE q4` returns s2.t2's row. When the re-bind changes the output columns, `EXECUTE q3` (`SELECT * FROM t`) fails with 0A000 `cached plan must not change result type` (C-2-SPEC-F1).
-- **`$user`.** A statement prepared as `postgres` and executed as `r2`, which owns schema `r2`, is re-bound to `r2.t2`.
-- **The 42804 construct words**: `CASE types boolean and integer` (the ELSE first, which confirms §3.6's order), `COALESCE`, `GREATEST`, `LEAST`, `VALUES`, `ARRAY` and `INTERSECT types integer and boolean cannot be matched`.
+**RW-4, the role current at execution.** `PREPARE pq AS SELECT * FROM t` was bound as `postgres`. Then, after `SET ROLE r1`, both `EXECUTE pq` and `EXPLAIN EXECUTE pq` → `permission denied for table t`.
 
-**Checks PG17 makes that the doc leaves out** (the source of RW-1 to RW-5):
-- **USING and NATURAL** (role `r5`: SELECT on t, SELECT (d) on u). `SELECT d FROM t JOIN u USING (a)` and `SELECT d FROM t NATURAL JOIN u` each give `permission denied for table u`. `SELECT d FROM t JOIN u ON true` runs.
-- **The ON CONFLICT arbiter.** As `r6` (INSERT on t only), `INSERT INTO t VALUES (1) ON CONFLICT (a) DO NOTHING` gives `permission denied for table t`, while `… ON CONFLICT DO NOTHING` and a plain INSERT run. As `r13` (INSERT, UPDATE (b)), `… ON CONFLICT (a) DO UPDATE SET b = 'z'` is denied. As `r11` (INSERT, UPDATE (b), SELECT (a)), the same statement runs, and so does `… (a) DO NOTHING`.
-- **DO UPDATE reads.** As `r7` (INSERT, UPDATE (b), SELECT (a)), `… DO UPDATE SET b = excluded.b` is denied. As `r12` (SELECT (a, b)), `SET b = excluded.b` runs, while `SET b = excluded.c::text`, `… WHERE excluded.c > 0` and `… WHERE t.c > 0` are each denied. As `r8` (INSERT, SELECT, no UPDATE), DO UPDATE is denied.
-- **INSERT's target list.** As `r10` (UPDATE (a), INSERT (a) on t), `INSERT INTO t(a, b) VALUES (9, DEFAULT)` is denied, while `INSERT INTO t DEFAULT VALUES` runs. `UPDATE t SET a = 1` passes the check (it then hits 23505), while `UPDATE t SET a = 1 WHERE c = 0` and `UPDATE t SET a = c` are denied, and so are `INSERT INTO t(a) SELECT a FROM u` (for u) and `DELETE FROM t`.
-- **The current role, not the binder's.** `PREPARE pq AS SELECT * FROM t` as `postgres`, then `SET ROLE r1`, `EXECUTE pq` and `EXPLAIN EXECUTE pq` each give `permission denied for table t`.
-- **Schema USAGE after a REVOKE.** As `r9`, which has USAGE on ps, `PREPARE q AS SELECT * FROM ps.x` runs. After `REVOKE USAGE ON SCHEMA ps FROM r9`, `EXECUTE q` gives 42501 `permission denied for schema ps`, because PG17 re-analyses after the namespace change. A statement prepared as `postgres` and executed as `r1` (no USAGE on ps) runs, and so does the doc's reading of that case.
+**RW-4, operator and cast functions.** EXECUTE on `int4pl(int4,int4)` and on `int8(int4)` was revoked from PUBLIC. Then, as `r1`:
+- `SELECT a + 1 FROM pt`, `SELECT 1 + 1` and `SELECT a FROM pt WHERE a + 1 > 0` → `permission denied for function int4pl`;
+- `SELECT a::int8 FROM pt` → `… function int8`.
 
-## Findings (REWORK: each is a defect)
+**RW-3 and the WHERE reads.**
+- As `r10`:
+  - `INSERT INTO t VALUES (10)` and `INSERT INTO t DEFAULT VALUES` run.
+  - `UPDATE t SET a = 1` passes the check and then hits 23505.
+  - `INSERT INTO t VALUES (11, 'x')`, `INSERT INTO t(a, b) VALUES (9, DEFAULT)`, `UPDATE t SET a = 1 WHERE c = 0`, `UPDATE t SET a = c` and `DELETE FROM t` → denied for t.
+  - `INSERT INTO t(a) SELECT a FROM u` → denied for u.
+- As `r14`: `DELETE FROM t WHERE c = 0` and `DELETE FROM t RETURNING a` → denied. This gate did not re-run the unqualified `DELETE FROM t`.
 
-**Privilege part (§5, tier R):**
-- **RW-1. USING and NATURAL columns are not in §5.1's record.** §5.1 lists where a read column comes from ("the select list, WHERE, ON, GROUP BY, …"), and the list has no entry for a USING or NATURAL join's implied condition. PG17 requires SELECT on each input's copy of the common columns (observed above). Under the doc's text, a role with SELECT on t and on u (d) alone would run `SELECT d FROM t JOIN u USING (a)`, and so learn which rows of t have a match in u.a, a column it cannot read. *Fix:* §5.1 records the common columns of both inputs. Add that pair to §5.2 or §6, with a mutant (PRIV-USING-UNRECORDED) on `t_priv_record`'s row.
-- **RW-2. ON CONFLICT is not in the record.** §5.1 says nothing about it. PG17 records three things (observed):
-  - SELECT on the conflict target's columns, for DO NOTHING as well as DO UPDATE (it is the existence probe);
-  - SELECT on every column that DO UPDATE's SET or WHERE reads, through the target or through `excluded`;
-  - UPDATE on the columns SET assigns.
+**RW-7, `"any"`.**
+- `pg_proc` has exactly two `count` rows: `count("any")` and `count()`.
+- `count(a)`, `count(*)` and `count('x')` are each bigint.
+- `'1' || 2` gives text `12`, and `array_length(ARRAY[1], 1)` gives 1. These are O-3's recorded costs.
 
-  Under the doc's text, a role with INSERT alone runs `INSERT … ON CONFLICT (a) DO NOTHING`, and the row count tells it whether a key exists. *Fix:* state the three rules. Add the `r6`, `r7` or `r12`, and `r13` pairs, with mutants PRIV-ARBITER-UNRECORDED and PRIV-EXCLUDED-UNRECORDED.
-- **RW-3. "The columns inserted" is undefined for DEFAULT.** PG17 records every column of INSERT's target list, whether written or the first n, including one whose value is DEFAULT. DEFAULT VALUES gives an empty set (observed). The doc's wording admits leaving a DEFAULT-valued column out, which is a missed check. *Fix:* define the set, and add the `r10` pair.
-- **RW-4. §5's tests miss three ways the check can go wrong.** Each fails no pair in the doc:
-  - **PRIV-BIND-ROLE:** the check runs at every execution, but against the role that bound the statement. Every §5.2 pair binds and executes as one role, and PRIV-AT-BIND-ONLY is caught only because the REVOKE changes that same role's grants. A statement prepared by a superuser and executed after `SET ROLE` would run. *Pair:* PREPARE as `postgres`, `SET ROLE r1`, EXECUTE → 42501 (observed). Its forms belong to C-5, and to C-6 for a cached plan.
-  - **PRIV-WHERE-UNRECORDED:** UPDATE's SET and WHERE reads, and DELETE's WHERE reads, are not recorded. No pair reads a column in an UPDATE or a DELETE that the role may modify but not read. *Pair:* the `r10` pairs above.
-  - **PRIV-OPFUNC-UNRECORDED:** an operator's function, or a cast's, gets no EXECUTE check. The only function pair is a direct call, `f1()`. *Pair:* the `int4pl` and `int8` REVOKE pairs above, which are now observed.
+**Re-binding (§2.3, §5.3).**
+- `q4` after `SET search_path = s2, public` returns 200 (s2.t2's row).
+- `q5` after `SET ROLE r2` returns 300 (r2.t2's row).
+- The `r9` pair: EXECUTE runs before the REVOKE of USAGE and gives `permission denied for schema ps` after it.
+- `q2` (bound as postgres, run as r1) runs.
 
-  §7.7.2 gates this part at R. It needs a pair that fails on each clause of §5.1 and §5.2, and today it has none for these three.
-- **RW-5. Two gaps a later card would turn into holes.**
-  - **(a) Views.** §1.2 admits relation kind *view*, and §5.2 checks the view itself (observed `permission denied for view pv`). Nothing says who expands a view, or against which role its base relations are checked. PG17 checks them as the view's owner, or as the invoker under `security_invoker`. C-3 builds its IR from the bound statement, and a view's base relations that reach it unchecked would be readable by anyone allowed to create a view. *Fix:* either specify expansion and the base-relation check in §5, or put views outside the slice (0A000) until a spec card does so before D-10e.
-  - **(b) Schema USAGE after a REVOKE.** §5.3 checks USAGE only at binding. A reuse is invalidated only by the catalog version (§3.6) or the effective path (§2.3). PG17 re-analyses after a REVOKE of USAGE on a schema the statement names, and then fails (observed). *Fix:* §5.3 states that a GRANT or REVOKE on a schema changes the catalog version that a bound statement records, or that reuse rechecks `usage` for each named schema. Add the `r9` pair (C-6 and D-11a forms).
+**This gate's own pairs.**
+- As `r5`: `SELECT d FROM t JOIN u USING (a)` and `… NATURAL JOIN u` → denied for u; `JOIN u ON true` runs.
+- **The mirror**, as `r5m` (SELECT on u, SELECT (b) on t): `SELECT b FROM t JOIN u USING (a)` → `permission denied for table t`, while `SELECT b FROM t JOIN u ON true` runs (F3).
+- With `int4lt(int4,int4)` revoked from PUBLIC, as `r1`: `SELECT a FROM pt ORDER BY a` runs, and `SELECT a FROM pt WHERE a < 1` → `permission denied for function int4lt` (NIT-1).
 
-**Other parts (F):**
-- **RW-6. CAST-STEP-FIRST is equivalent on its pair.** PG17's step 3 (`func_get_detail`) treats a one-argument call as a cast only for an unknown literal, or when `find_coercion_pathway` gives RELABELTYPE or COERCEVIAIO. bool → text and int4 → float8 have `pg_cast` function rows (§3.4), so they give FUNC. `text(b = 'x')` and `float8(a)` are therefore function calls whichever of steps 2 and 3 runs first, and the mutant does not fail its pair. The quoted manual sentence ("could be converted … by applying that type's I/O functions") is looser than the code. An implementer following it literally would bind `text(b = 'x')` as a cast node. *Fix:* state step 3's condition as the code does: an unknown literal, a binary-coercible type, or an I/O conversion with no `pg_cast` row. Rename the mutant to what the pair does catch, e.g. LOOSE-CAST-STEP, "step 3 takes any explicitly castable argument". If a step-order mutant is kept, give it a distinguishing pair or record it as equivalent.
-- **RW-7. `count(a)` cannot be resolved under the doc's own rules, and §3.5's out-of-slice rule contradicts O-3.**
-  - **(a)** PG17's only one-argument `count` is `count("any")` (observed in `pg_proc`). §6's fixture keeps only rows "whose argument types are all in §3.1", and §3.1 has no `"any"`. §3.5 has no rule for an `"any"` parameter either. So §3.5's pair `SELECT avg(a), sum(a), sum(c), count(a), max(b) FROM t` → …, int8, … fails with 42883 in the double. `SELECT count(count(*)) FROM t` likewise depends on the order of resolution and nesting. *Fix:* admit `"any"` parameters, with PG17's rule: any argument is accepted with no coercion, an unknown argument stays unknown, there is no exact match, and the type is not preferred. Then add `count("any")` to the fixture's rows.
-  - **(b)** §3.5 says that a call collecting a polymorphic, variadic or defaulted candidate fails with 0A000. O-3 and D-6 say `'1' || 2` fails with 42883. That is true only if such candidates are never collected: PG17's `||` includes `text || anynonarray`. Its `=` includes `anyarray = anyarray`, and `max` includes `max(anyarray)` and `max(anyenum)`. Under §3.5 as written, a catalog or registry holding PG17's rows, as the adapter card's full form would, makes every `=`, every `||` and `max(b)` fail with 0A000. *Fix:* say which it is. Either such candidates are dropped at collection, which matches the fixture rule, O-3 and `'a' || 'b'` → text, with a sentence on why dropping never yields a resolution other than PG17's, or the registry holds none. Make the pairs agree with the choice.
+**T-3 probes.** `NULL || NULL`, `NULL = NULL` (boolean), `'a' || NULL` (text), `max(NULL)` (text) and `NULL < NULL` all resolve in PG17. This gate found no slice call where PG17 gives 42725 and the reduced candidate set resolves.
 
 ## Rulings asked for
 
-- **E-1: a refinement, not a conflict.** PLAN-v3 §3.6's "keyed on (statement, catalog version, parameter types)" names the lookup key. It does not say that a hit is reused whatever the session, and PG17's own plan cache revalidates a hit against the search path. This gate observed that (q4 re-bound to s2.t2, and `$user` re-bound to r2.t2). Reusing a hit across effective paths would bind names the current session cannot see, or, through a lost USAGE, may not see. So the doc's rule is required, and it is consistent with the plan. **Plan text:** adopt the card's P-5 at the next plan card, with one sharpening: "and reused only under the effective search path its statement was bound with (which depends on the current role through `$user` and schema USAGE; C-2 spec §2.3)". Whether that is a key component or a reuse check is C-6's choice. Note for D-11b: once RLS exists, PG17 also re-plans when the role changes for an RLS-dependent plan, so the same §3.6 line will need the role.
-- **T-1 (polymorphic, variadic and defaulted functions staged until before C-11):** sound. PG17's polymorphic families deserve their own observed vectors, and the cost is errors, not wrong answers. The staging must be stated consistently (RW-7 (b)), and the pseudo-type `"any"` is needed now (RW-7 (a)).
-- **T-2 (the adapter card):** agreed. The plan card should cut it as a named row, with Depends B-4a and C-4b–f (the registry's `input` and candidate rows), as P-1 says.
-- **T-3 (RLS):** not a plan conflict for this card. Row C-2's deliverable names no RLS. D-11a/b delivers roles, GRANT and RLS, and builds the rewrite in the binder layer that §3.6 lists. The plan card should reword D-11a/b's Depends cell to say "the RLS rewrite, built by D-11a/b in nucleus-sql's binder layer, on C-2's privilege record". D-11b carries the role-in-reuse rule noted under E-1.
-- **T-4 (the parse step on C-2's card):** agreed. It is the binder's input, and no other row is a better owner. Pin the `sqlparser` version on C-2's card, and record the AST forms that §4 rejects.
-- **T-5 (one `not supported yet: ` prefix for our 0A000 messages):** fine.
-- **T-6 (§8's unobserved list):** four of its points are now observed (above). The rework should move them into the body with the vectors from this verdict.
-- **O-1 (CHAR(n) needs a C-Q3s spec card before C-9):** agreed. It is on C-9's critical path, because NBench OLTP's sysbench and TPC-C schemas use CHAR(n). Until then, failing with 0A000 is honest. P-4 stands.
-- **"Full forms only" (D-4):** right. PLAN-v3 §9's legend says "An in-memory double never counts toward a §8 criterion or a spec-named test". §7 gives each test a full-form owner, and the double rows "count toward nothing". See NIT-3 for two gaps in §7's Needs and Form.
+- **T-3 (dropping candidates can turn a PG17 42725 into a resolution): acceptable, with a follow-up.**
+  - Why it is bounded: the effect is limited to statements PG17 rejects. §3.5's argument that a kept winner stays the winner is sound. This gate checked it step by step, including each "keep all if none" clause and step e's category choice, and polymorphic parameters never exact-match at c. So no result that PG17 returns can change.
+  - What is open: the cases are not enumerated. I-BIND-RESOLVE's "apart from the dropped candidates' recorded cases" is therefore open-ended in that direction.
+  - What closes it: the O-3 spec card, due before C-11, must enumerate those cases over the fixture's committed rows, or show that there are none (C-2-SPEC-F4). G3 also flags any accepted-versus-error divergence in its corpus.
+- **T-2 (the USAGE re-check depends on D-11a bumping the catalog version and on C-5 and C-6 re-binding): safe to leave to those cards as stated.**
+  - Before D-11a there is no GRANT or REVOKE, so no stale-USAGE hole can exist.
+  - §5.3 and I-BIND-REUSE state the requirement on C-5 and C-6: re-bind when the recorded version is older.
+  - §7 gives USAGE-NOT-REBOUND to D-11a in full form, and D-11a needs C-5 and C-6, so the first real REVOKE is tested end to end.
+  - A missing version check in C-5 or C-6 would surface at D-11a's gate as a cross-card fix rather than earlier. That cost is acceptable, and §5.2's per-execution check still guards table and function privileges meanwhile.
+  - See NIT-2 for D-11a's form.
 
 ## Notes
 
-- NIT-1: GROUP-BY-OUTPUT-FIRST's stated outcome is wrong. Under the mutant, `GROUP BY b` groups by output `b`, which is `t.a`, so `b AS a` (`t.b`) is ungrouped and the statement fails with 42803 naming `"t.b"`. It does not bind. The mutant is still caught, because the pair checks `"t.a"`.
-- NIT-2: PG17 gives HINTs that the doc's pairs leave out: `SELECT * FROM t, (SELECT t.a) s` adds HINT `To reference that table, you must mark this subquery with LATERAL.`, and `SELECT t.a FROM t AS x` gives HINT `Perhaps you meant to reference the table alias "x".` (observed). §6 checks "the … HINT the pair gives". Either give the HINTs, or say that a pair with no HINT checks none.
-- NIT-3: in §7, C-5's and C-6's rows do not say whether their form is the double or the full one. D-11a's full form of the `EXECUTE pp` pair also needs C-5's prepared statements, and its Needs cell names only C-2 and B-4a.
-- NIT-4: §2.3's effective path leaves out `pg_temp`. That is harmless while the slice has no temporary tables, but worth one clause.
+- NIT-1: §5.1's "every function the statement calls: an operator's implementing function … included" should say *written* operators and casts, including implicit coercions. PG17 does not check the sort or equality operators that ORDER BY, GROUP BY, DISTINCT, set operations or the arbiter index use implicitly. This gate observed it: `ORDER BY a` runs with `int4lt` revoked. A literal reading over-checks, which is safe, but it diverges.
+- NIT-2: §7's D-11a row for `t_bind_reuse`'s `r9` pair should name both forms: EXECUTE (C-5) and a reused cached plan (C-6). Its Needs already lists both.
+- NIT-3: §5.1's SELECT bullet lists "the target's columns that UPDATE's SET and WHERE … read". UPDATE … FROM's and DELETE … USING's other items are covered by "every column the statement reads", but no pair reads one. This is optional.
 
 ## Follow-ups
 
-- **C-2-SPEC-F1 (C-5's card): a re-bind that changes the output columns.** PG17 re-binds a prepared statement when its effective path changes. If the new binding's output columns differ, EXECUTE fails with 0A000 `cached plan must not change result type` (observed: `PREPARE q3 AS SELECT * FROM t`, then `SET search_path = s2, public`, then `EXECUTE q3`). §2.3's "binds afresh" says nothing about this case. C-5's card, which owns prepared statements, must carry it, and C-6 must carry the cached-plan analogue.
-- **C-2-SPEC-F2 (the next plan card): E-1's plan text.** Apply E-1's ruling to PLAN-v3 §3.6 as the sharpened P-5 above, together with the card's P-1 to P-4 as amended by the T-2 and T-3 rulings.
+- **C-2-SPEC-F1 (C-5's card):** carried over from the first verdict, unchanged. A re-bind that changes the output columns fails with 0A000 `cached plan must not change result type`, and C-6 must carry the cached-plan analogue.
+- **C-2-SPEC-F2 (the next plan card):** carried over from the first verdict, unchanged. Apply E-1's plan text to PLAN-v3 §3.6, together with P-1 to P-4 as amended by its T-2 and T-3 rulings.
+- **C-2-SPEC-F3 (C-2's privilege part; doc §5 at its next draft): the left input's copy of a USING or NATURAL join's common columns.**
+  - The gap: the only USING and NATURAL pairs (`r5`: SELECT on all of t, SELECT (d) on u) fail only when the right input's copy goes unrecorded. A binder that records the common columns on the right input alone (PRIV-USING-LEFT-UNRECORDED) passes every §5 pair, yet lets a role with SELECT on u and on t (b) learn which rows of t match u.a.
+  - The fix: `t_priv_record` must add the mirror pair, observed here. Role `r5m` holds SELECT on u and SELECT (b) on t. As `r5m`, `SELECT b FROM t JOIN u USING (a)` and `SELECT b FROM t NATURAL JOIN u` → 42501 `permission denied for table t`, while `SELECT b FROM t JOIN u ON true` runs.
+  - The NATURAL form was not run here: its common columns are `a` alone, as with USING (a), and it must be observed when the pair is added.
+  - The doc's next draft should add the role to §6's fixture and the pair to §5.2.
+- **C-2-SPEC-F4 (the O-3 spec card, before C-11): the 42725-to-resolution cases.** Enumerate, over the fixture's committed `pg_operator` and `pg_proc` rows, the calls on which PG17 fails with 42725 and the reduced candidate set resolves, or show that there are none. Record them as I-BIND-RESOLVE's exceptions, or extend §3.5 so that they fail as PG17 does.
