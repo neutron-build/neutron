@@ -28,7 +28,8 @@ use std::sync::Mutex as StdMutex;
 use nucleus_env::{EnvError, File};
 use nucleus_store::StoreError;
 use nucleus_store::buf::{
-    CreateOutcome, FrameId, Hold, PageKey, Pool, PoolConfig, SlotAlloc, SlotInit, SlotStats,
+    CreateOutcome, FrameId, Hold, LpidAlloc, PageKey, Pool, PoolConfig, SlotAlloc, SlotInit,
+    SlotStats,
 };
 use nucleus_store::meta::Ref;
 use nucleus_store::page::Kind;
@@ -424,6 +425,15 @@ fn probe_acquisitions(poisoned: bool) -> Result<(), String> {
         .try_victim(f4)
         .map_err(said)?
         .ok_or("LPID 4's frame is no victim")?;
+    // MapLeaf 1 (LPIDs 4..=7), pinned before the mark, as an allocation's
+    // restart keeps it: an allocation that names it as held takes the
+    // lowest free LPID under it and pins nothing of its own (S-STORE §5.6
+    // "Restart", L1), so only the allocation's own checks can refuse it
+    // (mutant ALLOC-LPIDS-NO-CHECK).
+    let held_leaf = pool
+        .pin_resident(PageKey::MapLeaf(1))
+        .map_err(said)?
+        .ok_or("MapLeaf 1 is not resident")?;
     let own = SlotAlloc::<StdPrimitives>::new(
         PS,
         600,
@@ -535,6 +545,31 @@ fn probe_acquisitions(poisoned: bool) -> Result<(), String> {
         "alloc_lpids",
         pool.alloc_lpids(1, &[], &held_gate).map(|_| ()),
     )?;
+    // Under the held MapLeaf: on the sound twin it is `Taken` with no pin.
+    let under_held = pool.alloc_lpids(1, &[1], &held_gate);
+    if !poisoned {
+        match &under_held {
+            Ok(LpidAlloc::Taken { lpids, pins }) if lpids.len() == 1 && pins.is_empty() => {}
+            Ok(LpidAlloc::Taken { lpids, pins }) => {
+                return Err(format!(
+                    "alloc_lpids under the held MapLeaf took {lpids:?} with {} new pins, where \
+                     one LPID and no pin are expected",
+                    pins.len()
+                ));
+            }
+            Ok(LpidAlloc::Restart(r)) => {
+                return Err(format!(
+                    "alloc_lpids under the held MapLeaf restarted for {r:?} on the sound twin"
+                ));
+            }
+            Err(e) => return Err(format!("alloc_lpids under the held MapLeaf failed: {e}")),
+        }
+    }
+    judge(
+        poisoned,
+        "alloc_lpids under a held MapLeaf",
+        under_held.map(|_| ()),
+    )?;
     judge(poisoned, "release_lpid", pool.release_lpid(1))?;
     judge(poisoned, "grow_map", pool.grow_map(0, &held_gate))?;
     judge(
@@ -632,6 +667,7 @@ fn probe_acquisitions(poisoned: bool) -> Result<(), String> {
     // victim guard is released first: it holds one frame's latch.
     drop(held_victim);
     answers()?;
+    drop(held_leaf);
     drop(held_gate);
     Ok(())
 }
