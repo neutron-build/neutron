@@ -236,12 +236,14 @@ impl<H: File, P: Primitives> Pool<H, P> {
         // Work 6: the mark is in the predicate, read once per round under
         // the mutex, and the park report fires under it, immediately before
         // the wait. A shared waiter leaving on the mark holds nothing to
-        // undo.
+        // undo. The park report's frame is the wait's own (Work 11: 0 for a
+        // shared wait), not `GateSharedBlocking`'s, which tells why the
+        // gate is not grantable.
         while !Gate::<P>::shared_grantable(&s) {
             if let Some(class) = self.gate().poison.class() {
                 return Err(StoreError::Stopped(class));
             }
-            self.fire_wb(HookPoint::GateParked, NO_KEY, frame);
+            self.fire_wb(HookPoint::GateParked, NO_KEY, FrameId(0));
             s = self.gate().changed.wait(s).map_err(|e| self.raise_own(e))?;
         }
         self.grant_shared(&mut s)

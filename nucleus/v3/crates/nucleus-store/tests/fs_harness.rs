@@ -1,0 +1,1446 @@
+//! Card A-3c-B's fail-stop tests under A-4c0's interleaving harness (Work
+//! 15.3; S-STORE §15 I-FAIL-STOP, §9.2 items 1–5, and follow-ups A-3a-F3,
+//! A-3b-F5 and A-3c-F4): `t_poison_before_unlatch`'s main form, every wait of
+//! `buf` ending on the mark, `t_poison_wakeup_race`'s flip-waiter variant,
+//! the mutex clause's pool-wait form without a panic, and the re-tests and
+//! wake-ups of the gate's and the map latch's waits.
+//!
+//! Every test is a scenario generic over `H: Harness`, run through `check`
+//! under `Explore::Pct { seed, depth: 3, executions: 1000 }` with a step
+//! budget of 200,000 (the harness's floor), the seed its own. The body builds
+//! its fixture inside each execution, on the model checker's backend, so the
+//! harness runs the pool's own code: the page table's mutex and its two
+//! condition variables, the gate, the map's latches, the free-set lock and
+//! the mark's atomics. A pass needs every execution to pass and end within
+//! the budget; a `Failure` of any class fails the test, `Deadlock` and
+//! `StepLimit` included.
+//!
+//! Each scenario is a controller: it records what each thread reports, lets
+//! every thread end, and only then judges. A report is an event of A-3c's
+//! `ModelPauser`: a hook's `Arrived` or `Seen`, or `Done(name)`. A name
+//! reaches the controller as `Done(name)`, since `ModelPauser::Event` has no
+//! other form that carries one: `wb_support::fail`'s `hold_here` and
+//! `PauseOnDrop` tell a name, and the card's `Arrived(name)` is that event
+//! here. Every wait of the controller is on an event a hook or a thread
+//! sends; every bound is a count.
+//!
+//! No test here panics under the harness (Notes SF-B9): the mutex clause runs
+//! on `TablePoison`, the panic-free seam of `wb_support/fail.rs`, whose
+//! `Harness` implementation is in this file, the one test binary that
+//! includes the harness.
+//!
+//! Mutants: POISON-AFTER-UNLATCH (`t_poison_before_unlatch`); POISON-LOST-
+//! WAKEUP in its five wait forms, BROADCAST-SKIPS-TABLE / -UNHELD / -GATE /
+//! -MAPLATCH, FLIP-WAITER-UNWOKEN and FLIP-WAIT-NO-MARK (`poison_wait_*`);
+//! FLIP-WAITER-UNWOKEN's run (`t_poison_wakeup_race_flip`, ESCALATE E-1);
+//! BROADCAST-SKIPS-POISONED and DROP-POISON-SILENT (`poison_mutex_waiters`);
+//! GATE-SHARED-NO-RETEST, GATE-EXCL-NO-RETEST, GATEHOLD-NO-NOTIFY and
+//! FLIPGUARD-NO-NOTIFY (`gate_wait_wakeups`); MAPLATCH-NO-RETEST,
+//! MAPLATCH-UNCOUNTED, MAPLATCH-NO-NOTIFY and MAPLATCH-NOTIFY-PAST-ONE
+//! (`map_latch_wakeups`).
+
+mod harness;
+mod wb_support;
+
+use std::sync::Arc;
+
+use harness::{Bounds, Explore, Harness, Shuttle, check};
+use nucleus_store::StoreError;
+use nucleus_store::buf::{
+    Fault, FaultPoint, FrameId, Hold, HookPoint, PageKey, Pin, PinOutcome, Pool,
+};
+use nucleus_store::poison::Sqlstate;
+use wb_support::drive::{evict_out, s1_flip, s3_make_mapleaf, s3_new_page};
+use wb_support::fail::{
+    Holds, PauseOnDrop, RELEASED, TablePoison, Tell, assert_stopped, class_of, hold_here,
+};
+use wb_support::file::WbFile;
+use wb_support::model::{Event, ModelPauser};
+use wb_support::{H_MIN_TEST, MARK, PS, min_f, pin, said, wb_pool};
+
+use HookPoint::{
+    GateExclusiveWaiting, GateParked, LoadParked, LoadPublished, LoadWaiting, MapLatchParked,
+    MissReserved, Restarting, UnpinParked,
+};
+use Sqlstate::{DataCorrupted, InternalError};
+
+/// The byte of a half-done change (card A-3c-B, Work 15).
+const HALF: u8 = 0x5A;
+
+/// `X`'s marker in `t_poison_before_unlatch`, and page `L`'s in
+/// `t_poison_wakeup_race_flip` (A-3c's `0x11`).
+const M_X: u8 = 0x11;
+
+/// `K`'s marker in the load fixture.
+const M_K: u8 = 0x12;
+
+/// `L`'s marker in `poison_wait_gate_shared`.
+const M_L: u8 = 0x41;
+
+/// The step budget of every test (card A-3c-B, Work 15.3).
+const MAX_STEPS: usize = 200_000;
+
+/// The executions of every test: the harness's floor.
+const EXECUTIONS: usize = 1000;
+
+/// The key with no page: what a hook for no page fires with.
+const NO_KEY: PageKey = PageKey::Lpid(0);
+
+/// The frame a shared gate wait's park report carries.
+const SHARED_WAIT: FrameId = FrameId(0);
+
+/// The frame an exclusive gate wait's park report carries.
+const EXCLUSIVE_WAIT: FrameId = FrameId(1);
+
+/// A bound on the events a controller reads past the ones it names: a count.
+const BOUND: usize = 64;
+
+/// The fanout of every fixture.
+const FANOUT: u64 = 4;
+
+/// The page file's slot count of every fixture.
+const SLOTS: u64 = 600;
+
+/// The last page of the pinned fixtures: LPIDs 1..=35 lie under MapLeafs
+/// 0..=8.
+const PAGES: u64 = 35;
+
+/// The last MapLeaf the pinned fixtures pin. `PAGES` need MapLeafs 0..=8;
+/// 9 and 10 are made for the two frames left, so 35 pages and 11 MapLeafs
+/// fill a pool of 46 frames.
+const LAST_LEAF: u64 = 10;
+
+/// The key of an LPID.
+fn lpid(x: u64) -> PageKey {
+    PageKey::Lpid(x)
+}
+
+/// The key of a MapLeaf.
+fn mapleaf(i: u64) -> PageKey {
+    PageKey::MapLeaf(i)
+}
+
+/// A pool on the backend `H` behind an `Arc`, as every thread of a scenario
+/// shares it.
+type Shared<H> = Arc<Pool<WbFile, H>>;
+
+/// The bounds of every test: PCT depth 3, 1,000 executions, the seed its own.
+fn bounds(seed: u64) -> Bounds {
+    Bounds {
+        explore: Explore::Pct {
+            seed,
+            depth: 3,
+            executions: EXECUTIONS,
+        },
+        max_steps: MAX_STEPS,
+    }
+}
+
+/// Sends `Done(name)` when dropped: at the end of a thread's closure, and on
+/// its way out of a panic.
+struct DoneOnDrop<H: Harness> {
+    pz: Arc<ModelPauser<H>>,
+    name: &'static str,
+}
+
+impl<H: Harness> Drop for DoneOnDrop<H> {
+    fn drop(&mut self) {
+        self.pz.done(self.name);
+    }
+}
+
+/// Spawn a thread named `name` whose answer is `body()`'s, with `Done(name)`
+/// sent when its closure ends.
+fn spawn_as<H: Harness, T: Send + 'static, F>(
+    pz: &Arc<ModelPauser<H>>,
+    name: &'static str,
+    body: F,
+) -> <H as Harness>::Handle<Result<T, StoreError>>
+where
+    F: FnOnce() -> Result<T, StoreError> + Send + 'static,
+{
+    let pz = Arc::clone(pz);
+    H::spawn(move || {
+        let _done = DoneOnDrop { pz, name };
+        body()
+    })
+}
+
+/// A tell through the pauser: `Done(name)`.
+fn teller<H: Harness>(pz: &Arc<ModelPauser<H>>) -> Tell {
+    let pz = Arc::clone(pz);
+    Arc::new(move |name| pz.done(name))
+}
+
+/// Whether `e` is `Arrived(point, key, _)`.
+fn arrived(e: &Event, point: HookPoint, key: PageKey) -> bool {
+    matches!(e, Event::Arrived(p, k, _) if *p == point && *k == key)
+}
+
+/// Whether `e` is `Seen(point, key, _)`.
+fn seen(e: &Event, point: HookPoint, key: PageKey) -> bool {
+    matches!(e, Event::Seen(p, k, _) if *p == point && *k == key)
+}
+
+/// Whether `e` is a gate park report with `frame`.
+fn gate_parked(e: &Event, frame: FrameId) -> bool {
+    matches!(e, Event::Seen(p, _, f) if *p == GateParked && *f == frame)
+}
+
+/// Whether `e` is `Done(name)` for one of `names`.
+fn ended(e: &Event, names: &[&'static str]) -> bool {
+    matches!(e, Event::Done(n) if names.contains(n))
+}
+
+/// A refusal of the test's own, in the form an `Invalid` error takes.
+fn invalid(what: &str) -> StoreError {
+    StoreError::Invalid(what.to_string())
+}
+
+/// The card's "poison" (Work 15): S3's stand-in, whose operation holds
+/// nothing when it fails, so its class is `DataCorrupted`. The error it was
+/// given, which the caller checks.
+fn poison<H: Harness>(pool: &Shared<H>) -> StoreError {
+    pool.fail_stop(
+        StoreError::Corrupt("S3: a stand-in gated operation".into()),
+        (),
+    )
+}
+
+/// Read a pinned page's marker under the shared latch.
+fn marker_of<H: Harness>(p: &Pin<'_, WbFile, H>) -> Result<u8, StoreError> {
+    let g = p.latch_shared()?;
+    g.get(MARK)
+        .copied()
+        .ok_or_else(|| invalid("a page shorter than the marker's byte"))
+}
+
+/// Pin `key` through the pool under `hold` and read its marker:
+/// `Ok(Some(marker))` when pinned, `Ok(None)` when `key` is unmapped, the
+/// error otherwise.
+fn read_key<H: Harness>(
+    pool: &Shared<H>,
+    key: PageKey,
+    hold: &Hold<'_, '_, WbFile, H>,
+) -> Result<Option<u8>, StoreError> {
+    match pool.pin_page(key, hold)? {
+        PinOutcome::Pinned(p) => marker_of(&p).map(Some),
+        PinOutcome::Unmapped => Ok(None),
+    }
+}
+
+/// A write-back pool of `frames` frames at the lowered height floor, epoch 1.
+fn open_pool<H: Harness>(frames: u32) -> Result<Shared<H>, String> {
+    let (_file, pool) = wb_pool::<H>(frames, FANOUT, SLOTS, 1, H_MIN_TEST)?;
+    Ok(Arc::new(pool))
+}
+
+// ------------------------------------------------------ t_poison_before_unlatch
+
+/// `t_poison_before_unlatch` (seed `0xA3CB_0001`; the main form: "a stand-in
+/// failing gated operation; the evictor's `try_latch`"). Mutant
+/// POISON-AFTER-UNLATCH (the held guards drop before the mark): at
+/// `Done("released")` no mark is made, so E evicts `X`, which is dirty, and
+/// writes it with `HALF`, and R reads `HALF`; it fails in every execution at
+/// E's answer and the write log.
+#[test]
+fn t_poison_before_unlatch() {
+    let report = check(bounds(0xA3CB_0001), move || before_unlatch::<Shuttle>())
+        .map_err(|f| format!("t_poison_before_unlatch: {f}"))
+        .unwrap();
+    assert_eq!(report.executions, EXECUTIONS, "PCT's executions");
+}
+
+/// The scenario of [`t_poison_before_unlatch`]: `n` 3, `F` 46, fanout 4,
+/// `slot_count` 600, epoch 1. Page `X` = LPID 1 by `s3_new_page` (marker
+/// `M_X`), dropped, evicted to `s1`; MapLeaf 0 resident.
+fn before_unlatch<H: Harness>() -> Result<(), String> {
+    assert_eq!(min_f(3), 46);
+    let (file, pool) = wb_pool::<H>(46, FANOUT, SLOTS, 1, H_MIN_TEST)?;
+    let pool: Shared<H> = Arc::new(pool);
+    let (x, p) = s3_new_page(&*pool, M_X).map_err(said)?;
+    if x != 1 {
+        return Err(format!("X is LPID {x}, not 1"));
+    }
+    drop(p);
+    evict_out(&pool, lpid(1)).map_err(said)?;
+    let writes = file.writes().len();
+    if pool.frame_of(lpid(1)).map_err(said)?.is_some() {
+        return Err("X is resident after its eviction".to_string());
+    }
+    let key = lpid(1);
+    let pz = Arc::new(ModelPauser::<H>::new());
+    let holds = Arc::new(Holds::<H>::new());
+    // S: the stand-in, S3's gated operation made to fail with XX001. Its
+    // half-done change is made under X's exclusive latch and the gate; it
+    // fails through the pool's own fail-stop code, which owns the latch, the
+    // pin and the gate, and parks S once they are gone.
+    let s = {
+        let pool = Arc::clone(&pool);
+        let holds = Arc::clone(&holds);
+        let tell = teller(&pz);
+        let pz = Arc::clone(&pz);
+        H::spawn(move || -> Result<(), StoreError> {
+            let _done = DoneOnDrop { pz, name: "S" };
+            let g = pool.gate_shared()?;
+            let p = match pool.pin_page(key, &Hold::gated(&g))? {
+                PinOutcome::Pinned(p) => p,
+                PinOutcome::Unmapped => return Err(invalid("S found X unmapped")),
+            };
+            let mut hp = p.into_exclusive()?;
+            hp.mark_dirty(g.epoch())?;
+            match hp.get_mut(MARK) {
+                Some(at) => *at = HALF,
+                None => return Err(invalid("a page shorter than the marker's byte")),
+            }
+            Err(pool.fail_stop(
+                StoreError::Corrupt("S3: stand-in failure".into()),
+                (hp, g, PauseOnDrop::new(holds, tell)),
+            ))
+        })
+    };
+    // Done("released"): S has released X's latch, X's pin and the gate, and
+    // has made the mark; S holds nothing of the store.
+    let ev = pz.next_event()?;
+    if ev != Event::Done(RELEASED) {
+        return Err(format!(
+            "S's first event was {ev:?}, not Done(\"{RELEASED}\")"
+        ));
+    }
+    // X is resident again: S's pin loaded it.
+    let f_x = pool
+        .frame_of(lpid(1))
+        .map_err(said)?
+        .ok_or("X is not resident after S's pin")?;
+    // E: the evictor's try_latch.
+    let r_e = {
+        let pool = Arc::clone(&pool);
+        H::join(spawn_as(&pz, "E", move || {
+            pool.evict_frame(f_x, &Hold::nothing()).map(|_| ())
+        }))
+        .map_err(said)?
+    };
+    // R: a reader.
+    let r_r = {
+        let pool = Arc::clone(&pool);
+        H::join(spawn_as(&pz, "R", move || {
+            read_key(&pool, key, &Hold::nothing())?.ok_or_else(|| invalid("R found X unmapped"))
+        }))
+        .map_err(said)?
+    };
+    holds.release(RELEASED).map_err(said)?;
+    let r_s = H::join(s).map_err(said)?;
+    assert_stopped("E", &r_e, DataCorrupted)?;
+    assert_stopped("R", &r_r, DataCorrupted)?;
+    let after = file.writes().len();
+    if after != writes {
+        return Err(format!(
+            "{} page writes came after the setup",
+            after - writes
+        ));
+    }
+    match r_s {
+        Err(StoreError::Corrupt(_)) => (),
+        other => return Err(format!("S returned {other:?}, not Corrupt")),
+    }
+    let class = pool.poison().class();
+    if class != Some(DataCorrupted) {
+        return Err(format!("the class is {class:?}, not DataCorrupted"));
+    }
+    Ok(())
+}
+
+// ----------------------------------------------------------------- the waits
+
+/// The fixture of the load and settled waits (card A-3c-B, Work 15.3: "the
+/// load, settled and unpin waits `n` 3, `F` 46`"): pages `L` = LPID 1
+/// (marker `M_X`) and `K` = LPID 2 (marker `M_K`) by `s3_new_page`, their
+/// pins dropped, both evicted: neither is resident, and both are mapped, so
+/// a pin of either loads it.
+fn load_fixture<H: Harness>() -> Result<Shared<H>, String> {
+    let pool = open_pool::<H>(46)?;
+    for (m, marker) in [(1, M_X), (2, M_K)] {
+        let (x, p) = s3_new_page(&*pool, marker).map_err(said)?;
+        if x != m {
+            return Err(format!("page {m} got LPID {x}"));
+        }
+        drop(p);
+        evict_out(&pool, lpid(m)).map_err(said)?;
+        if pool.frame_of(lpid(m)).map_err(said)?.is_some() {
+            return Err(format!("LPID {m} is resident after its eviction"));
+        }
+    }
+    Ok(pool)
+}
+
+/// `poison_wait_load` (seed `0xA3CB_0101`; §9.2 item 3): a waiter parked in
+/// the load wait ends on the mark. Mutants WAIT-NO-MARK-LOAD and
+/// BROADCAST-SKIPS-TABLE: `Deadlock` in every execution (`Done("W")` never
+/// comes while T1 is paused).
+#[test]
+fn poison_wait_load() {
+    let report = check(bounds(0xA3CB_0101), move || wait_load::<Shuttle>())
+        .map_err(|f| format!("poison_wait_load: {f}"))
+        .unwrap();
+    assert_eq!(report.executions, EXECUTIONS, "PCT's executions");
+}
+
+/// The scenario of [`poison_wait_load`].
+fn wait_load<H: Harness>() -> Result<(), String> {
+    let pool = load_fixture::<H>()?;
+    let l = lpid(1);
+    let pz = Arc::new(ModelPauser::<H>::new());
+    pool.set_hook(Some(pz.hook()));
+    pz.pause_at(LoadPublished, l)?;
+    pz.report(LoadParked, l)?;
+    // T1 holds its count on L's Loading frame; no latch, no gate, no mutex.
+    let t1 = spawn_as(&pz, "T1", {
+        let pool = Arc::clone(&pool);
+        move || pool.pin_page(l, &Hold::nothing()).map(|_| ())
+    });
+    let ev = pz.next_event()?;
+    if !arrived(&ev, LoadPublished, l) {
+        return Err(format!(
+            "T1's first event was {ev:?}, not Arrived(LoadPublished)"
+        ));
+    }
+    // W: its count on L's Loading frame, parked in the load wait.
+    let w = spawn_as(&pz, "W", {
+        let pool = Arc::clone(&pool);
+        move || pool.pin_page(l, &Hold::nothing()).map(|_| ())
+    });
+    let ev = pz.next_event()?;
+    if !seen(&ev, LoadParked, l) {
+        return Err(format!(
+            "W's first event was {ev:?}, not its park report LoadParked"
+        ));
+    }
+    // The controller poisons, holding nothing: W must return before T1 is
+    // released.
+    if !matches!(poison(&pool), StoreError::Corrupt(_)) {
+        return Err("the stand-in's error is not Corrupt".to_string());
+    }
+    let ev = pz.next_event()?;
+    if ev != Event::Done("W") {
+        return Err(format!(
+            "after the mark the next event was {ev:?}, not Done(\"W\")"
+        ));
+    }
+    let r_w = H::join(w).map_err(said)?;
+    assert_stopped("W", &r_w, DataCorrupted)?;
+    // T1 is released: its load stops at its next check with Stopped, and
+    // its cleanup leaves `frame_of(L)` `None`.
+    pz.release(LoadPublished, l)?;
+    let r_t1 = H::join(t1).map_err(said)?;
+    assert_stopped("T1", &r_t1, DataCorrupted)?;
+    if pool.frame_of(l).map_err(said)?.is_some() {
+        return Err("L's frame is still in the page table".to_string());
+    }
+    Ok(())
+}
+
+/// `poison_wait_settled` (seed `0xA3CB_0102`): a waiter parked in
+/// `wait_settled` ends on the mark. Mutants WAIT-NO-MARK-SETTLED and
+/// BROADCAST-SKIPS-TABLE: `Deadlock` in every execution.
+#[test]
+fn poison_wait_settled() {
+    let report = check(bounds(0xA3CB_0102), move || wait_settled::<Shuttle>())
+        .map_err(|f| format!("poison_wait_settled: {f}"))
+        .unwrap();
+    assert_eq!(report.executions, EXECUTIONS, "PCT's executions");
+}
+
+/// The scenario of [`poison_wait_settled`]: `K` = LPID 2 of the load
+/// fixture, mapped and not resident.
+fn wait_settled<H: Harness>() -> Result<(), String> {
+    let pool = load_fixture::<H>()?;
+    let k = lpid(2);
+    let pz = Arc::new(ModelPauser::<H>::new());
+    pool.set_hook(Some(pz.hook()));
+    pz.pause_at(LoadPublished, k)?;
+    pz.report(LoadParked, k)?;
+    let t1 = spawn_as(&pz, "T1", {
+        let pool = Arc::clone(&pool);
+        move || pool.pin_page(k, &Hold::nothing()).map(|_| ())
+    });
+    let ev = pz.next_event()?;
+    if !arrived(&ev, LoadPublished, k) {
+        return Err(format!(
+            "T1's first event was {ev:?}, not Arrived(LoadPublished)"
+        ));
+    }
+    // W: no count, parked in wait_settled.
+    let w = spawn_as(&pz, "W", {
+        let pool = Arc::clone(&pool);
+        move || pool.wait_settled(k)
+    });
+    let ev = pz.next_event()?;
+    if !seen(&ev, LoadParked, k) {
+        return Err(format!(
+            "W's first event was {ev:?}, not its park report LoadParked"
+        ));
+    }
+    poison(&pool);
+    let ev = pz.next_event()?;
+    if ev != Event::Done("W") {
+        return Err(format!(
+            "after the mark the next event was {ev:?}, not Done(\"W\")"
+        ));
+    }
+    let r_w = H::join(w).map_err(said)?;
+    assert_stopped("W", &r_w, DataCorrupted)?;
+    pz.release(LoadPublished, k)?;
+    let r_t1 = H::join(t1).map_err(said)?;
+    assert_stopped("T1", &r_t1, DataCorrupted)?;
+    Ok(())
+}
+
+/// `poison_wait_unpin` (seed `0xA3CB_0103`): A7's wait ends on the mark.
+/// Mutants WAIT-NO-MARK-UNPIN and BROADCAST-SKIPS-UNHELD: `Deadlock` in
+/// every execution.
+#[test]
+fn poison_wait_unpin() {
+    let report = check(bounds(0xA3CB_0103), move || wait_unpin::<Shuttle>())
+        .map_err(|f| format!("poison_wait_unpin: {f}"))
+        .unwrap();
+    assert_eq!(report.executions, EXECUTIONS, "PCT's executions");
+}
+
+/// The marker of page `m` of the pinned fixtures: `m` itself, a distinct
+/// byte per page.
+fn page_marker(m: u64) -> Result<u8, String> {
+    u8::try_from(m).map_err(|_| format!("marker {m} is past a byte"))
+}
+
+/// Hold every frame of a 46-frame pool by a pin on a clean page, in a pool
+/// that holds nothing (card A-3c-B, Work 15.3: "every ordinary frame held by
+/// pins the controller took (pages and MapLeafs by `pin_page`, none dirty)").
+/// Pages 1..=35 are made dirty and MapLeafs 9 and 10 with them; every page
+/// and every MapLeaf is then written and evicted, and all but the LPIDs in
+/// `absent` are loaded again and pinned. The pins are returned in the order
+/// taken; the pool has `absent.len()` free frames.
+fn pin_every_frame<'p, H: Harness>(
+    pool: &'p Shared<H>,
+    absent: &[u64],
+) -> Result<Vec<Pin<'p, WbFile, H>>, String> {
+    for m in 1..=PAGES {
+        let (x, p) = s3_new_page(&**pool, page_marker(m)?).map_err(said)?;
+        if x != m {
+            return Err(format!("page {m} got LPID {x}"));
+        }
+        drop(p);
+    }
+    for i in 9..=LAST_LEAF {
+        s3_make_mapleaf(&**pool, i).map_err(said)?;
+    }
+    for m in 1..=PAGES {
+        evict_out(pool, lpid(m)).map_err(said)?;
+    }
+    for i in 0..=LAST_LEAF {
+        evict_out(pool, mapleaf(i)).map_err(said)?;
+    }
+    let mut pins = Vec::new();
+    for m in 1..=PAGES {
+        if absent.contains(&m) {
+            continue;
+        }
+        pins.push(pin(pool, lpid(m), &Hold::nothing()).map_err(said)?);
+    }
+    for i in 0..=LAST_LEAF {
+        pins.push(pin(pool, mapleaf(i), &Hold::nothing()).map_err(said)?);
+    }
+    let st = pool.stats().map_err(said)?;
+    let want = u32::try_from(absent.len()).map_err(|_| "too many absent pages".to_string())?;
+    if st.free != want {
+        return Err(format!(
+            "the fixture's pool has {} free frames, not {want}",
+            st.free
+        ));
+    }
+    Ok(pins)
+}
+
+/// The scenario of [`poison_wait_unpin`].
+fn wait_unpin<H: Harness>() -> Result<(), String> {
+    let pool = open_pool::<H>(46)?;
+    let pins = pin_every_frame(&pool, &[])?;
+    let pz = Arc::new(ModelPauser::<H>::new());
+    pool.set_hook(Some(pz.hook()));
+    pz.report(UnpinParked, NO_KEY)?;
+    // W holds the gate and no frame; it is parked at A7.
+    let w = {
+        let pool = Arc::clone(&pool);
+        let pz = Arc::clone(&pz);
+        H::spawn(move || -> Result<(), StoreError> {
+            let _done = DoneOnDrop { pz, name: "W" };
+            let g = pool.gate_shared()?;
+            pool.reserve_with(&Hold::mutated(&g)).map(|_| ())
+        })
+    };
+    let ev = pz.next_event()?;
+    if !matches!(ev, Event::Seen(UnpinParked, _, _)) {
+        return Err(format!(
+            "W's first event was {ev:?}, not its park report UnpinParked"
+        ));
+    }
+    if pool.stats().map_err(said)?.unpin_waiters != 1 {
+        return Err("W is not counted as an unpin waiter".to_string());
+    }
+    poison(&pool);
+    let ev = pz.next_event()?;
+    if ev != Event::Done("W") {
+        return Err(format!(
+            "after the mark the next event was {ev:?}, not Done(\"W\")"
+        ));
+    }
+    let r_w = H::join(w).map_err(said)?;
+    assert_stopped("W", &r_w, DataCorrupted)?;
+    // W undid what it registered.
+    if pool.stats().map_err(said)?.unpin_waiters != 0 {
+        return Err("W is still counted as an unpin waiter".to_string());
+    }
+    // The controller then drops its pins.
+    drop(pins);
+    Ok(())
+}
+
+/// `poison_wait_gate_shared` (seed `0xA3CB_0104`): the gate's shared wait
+/// ends on the mark, and the poisoner is a client read's `PinHit`, whose
+/// wrapper broadcasts (Work 3.5). Mutants WAIT-NO-MARK-GATE,
+/// BROADCAST-SKIPS-GATE and HOLD-NOTHING-NO-BROADCAST: `Deadlock` in every
+/// execution.
+#[test]
+fn poison_wait_gate_shared() {
+    let report = check(bounds(0xA3CB_0104), move || wait_gate_shared::<Shuttle>())
+        .map_err(|f| format!("poison_wait_gate_shared: {f}"))
+        .unwrap();
+    assert_eq!(report.executions, EXECUTIONS, "PCT's executions");
+}
+
+/// The scenario of [`poison_wait_gate_shared`]: `n` 1, `F` 18; `L` = LPID 1
+/// made by `s3_new_page` before the threads start, and resident.
+fn wait_gate_shared<H: Harness>() -> Result<(), String> {
+    let pool = open_pool::<H>(18)?;
+    let (x, p) = s3_new_page(&*pool, M_L).map_err(said)?;
+    if x != 1 {
+        return Err(format!("L is LPID {x}, not 1"));
+    }
+    drop(p);
+    let l = lpid(1);
+    let holds = Arc::new(Holds::<H>::new());
+    let pz = Arc::new(ModelPauser::<H>::new());
+    pool.set_hook(Some(pz.hook()));
+    pz.report(GateParked, NO_KEY)?;
+    // X holds the gate exclusively until the controller lets it go.
+    let x_thread = {
+        let pool = Arc::clone(&pool);
+        let pz = Arc::clone(&pz);
+        let holds = Arc::clone(&holds);
+        let tell = teller(&pz);
+        H::spawn(move || -> Result<(), StoreError> {
+            let _done = DoneOnDrop { pz, name: "X" };
+            let flip = pool.gate_exclusive()?;
+            hold_here(&holds, &tell, "X holds")?;
+            drop(flip);
+            Ok(())
+        })
+    };
+    let ev = pz.next_event()?;
+    if ev != Event::Done("X holds") {
+        return Err(format!("X's first event was {ev:?}, not Done(\"X holds\")"));
+    }
+    // W: no part of the gate, parked in the gate's shared wait.
+    let w = {
+        let pool = Arc::clone(&pool);
+        let pz = Arc::clone(&pz);
+        H::spawn(move || -> Result<(), StoreError> {
+            let _done = DoneOnDrop { pz, name: "W" };
+            let g = pool.gate_shared()?;
+            drop(g);
+            Ok(())
+        })
+    };
+    let ev = pz.next_event()?;
+    if !gate_parked(&ev, SHARED_WAIT) {
+        return Err(format!(
+            "W's first event was {ev:?}, not its park report GateParked with frame 0"
+        ));
+    }
+    // The poisoner: a client read's pin fails with XX000 through the seam,
+    // and its wrapper broadcasts.
+    pool.set_fault(Some(Fault {
+        point: FaultPoint::PinHit,
+        key: l,
+    }));
+    let refused = pool.pin_page(l, &Hold::nothing()).map(|_| ());
+    if class_of(&refused) != Some(InternalError) {
+        return Err(format!(
+            "the client read's pin answered {refused:?}, not an error of class XX000"
+        ));
+    }
+    let ev = pz.next_event()?;
+    if ev != Event::Done("W") {
+        return Err(format!(
+            "after the mark the next event was {ev:?}, not Done(\"W\")"
+        ));
+    }
+    let r_w = H::join(w).map_err(said)?;
+    assert_stopped("W", &r_w, InternalError)?;
+    // Release X.
+    holds.release("X holds").map_err(said)?;
+    H::join(x_thread).map_err(said)?.map_err(said)?;
+    Ok(())
+}
+
+/// `poison_wait_gate_exclusive` (seed `0xA3CB_0105`): the flip's wait ends on
+/// the mark. Mutants WAIT-NO-MARK-GATE and BROADCAST-SKIPS-GATE: `Deadlock`
+/// in every execution.
+#[test]
+fn poison_wait_gate_exclusive() {
+    let report = check(bounds(0xA3CB_0105), move || {
+        wait_gate_exclusive::<Shuttle>()
+    })
+    .map_err(|f| format!("poison_wait_gate_exclusive: {f}"))
+    .unwrap();
+    assert_eq!(report.executions, EXECUTIONS, "PCT's executions");
+}
+
+/// The scenario of [`poison_wait_gate_exclusive`].
+fn wait_gate_exclusive<H: Harness>() -> Result<(), String> {
+    let pool = open_pool::<H>(18)?;
+    // The controller holds the gate shared.
+    let hold = pool.gate_shared().map_err(said)?;
+    let pz = Arc::new(ModelPauser::<H>::new());
+    pool.set_hook(Some(pz.hook()));
+    pz.report(GateParked, NO_KEY)?;
+    // X: its registration, parked in the gate's exclusive wait.
+    let x = {
+        let pool = Arc::clone(&pool);
+        let pz = Arc::clone(&pz);
+        H::spawn(move || -> Result<(), StoreError> {
+            let _done = DoneOnDrop { pz, name: "X" };
+            let flip = pool.gate_exclusive()?;
+            drop(flip);
+            Ok(())
+        })
+    };
+    let ev = pz.next_event()?;
+    if !gate_parked(&ev, EXCLUSIVE_WAIT) {
+        return Err(format!(
+            "X's first event was {ev:?}, not its park report GateParked with frame 1"
+        ));
+    }
+    poison(&pool);
+    let ev = pz.next_event()?;
+    if ev != Event::Done("X") {
+        return Err(format!(
+            "after the mark the next event was {ev:?}, not Done(\"X\")"
+        ));
+    }
+    let r_x = H::join(x).map_err(said)?;
+    assert_stopped("X", &r_x, DataCorrupted)?;
+    // Not blocked by a stale registration.
+    let later = pool.gate_try_shared().map(|_| ());
+    assert_stopped("gate_try_shared after", &later, DataCorrupted)?;
+    drop(hold);
+    Ok(())
+}
+
+/// `poison_wait_flip` (seed `0xA3CB_0106`; FLIP-WAITER-UNWOKEN's judge,
+/// ESCALATE E-1): a thread that holds no gate and waits for a pending flip
+/// ends on the mark, and the poisoner holds no part of the gate while the
+/// controller keeps it: only the broadcast can have woken the two. Mutants
+/// FLIP-WAITER-UNWOKEN, FLIP-WAIT-NO-MARK, WAIT-NO-MARK-GATE and
+/// BROADCAST-SKIPS-GATE: `Deadlock` in every execution (FLIP-WAIT-NO-MARK:
+/// W answers `Ok` once S1 leaves).
+#[test]
+fn poison_wait_flip() {
+    let report = check(bounds(0xA3CB_0106), move || wait_flip::<Shuttle>())
+        .map_err(|f| format!("poison_wait_flip: {f}"))
+        .unwrap();
+    assert_eq!(report.executions, EXECUTIONS, "PCT's executions");
+}
+
+/// The scenario of [`poison_wait_flip`].
+fn wait_flip<H: Harness>() -> Result<(), String> {
+    let pool = open_pool::<H>(18)?;
+    // The controller holds the gate shared until both threads have returned.
+    let hold = pool.gate_shared().map_err(said)?;
+    let pz = Arc::new(ModelPauser::<H>::new());
+    pool.set_hook(Some(pz.hook()));
+    pz.report(GateParked, NO_KEY)?;
+    // S1: its registration, parked in the gate's exclusive wait: a flip is
+    // pending.
+    let s1 = spawn_as(&pz, "S1", {
+        let pool = Arc::clone(&pool);
+        move || s1_flip(&pool)
+    });
+    let ev = pz.next_event()?;
+    if !gate_parked(&ev, EXCLUSIVE_WAIT) {
+        return Err(format!(
+            "S1's first event was {ev:?}, not its park report GateParked with frame 1"
+        ));
+    }
+    // W: no part of the gate, parked in its wait for the flip.
+    let w = spawn_as(&pz, "W", {
+        let pool = Arc::clone(&pool);
+        move || pool.wait_for_flip()
+    });
+    let ev = pz.next_event()?;
+    if !gate_parked(&ev, SHARED_WAIT) {
+        return Err(format!(
+            "W's first event was {ev:?}, not its park report GateParked with frame 0"
+        ));
+    }
+    poison(&pool);
+    // Each leaves on the mark, in either order.
+    let mut left = [false; 2];
+    for _ in 0..2 {
+        let ev = pz.next_event()?;
+        match ev {
+            Event::Done("W") => left[0] = true,
+            Event::Done("S1") => left[1] = true,
+            ev => {
+                return Err(format!(
+                    "after the mark an event was {ev:?}, not Done(\"W\") or Done(\"S1\")"
+                ));
+            }
+        }
+    }
+    if left != [true; 2] {
+        return Err("a thread left twice".to_string());
+    }
+    let r_w = H::join(w).map_err(said)?;
+    let r_s1 = H::join(s1).map_err(said)?;
+    assert_stopped("W", &r_w, DataCorrupted)?;
+    assert_stopped("S1", &r_s1, DataCorrupted)?;
+    drop(hold);
+    Ok(())
+}
+
+/// `poison_wait_map_latch` (seed `0xA3CB_0107`): the map latch's wait ends on
+/// the mark. Mutants WAIT-NO-MARK-MAPLATCH and BROADCAST-SKIPS-MAPLATCH:
+/// `Deadlock` in every execution.
+#[test]
+fn poison_wait_map_latch() {
+    let report = check(bounds(0xA3CB_0107), move || wait_map_latch::<Shuttle>())
+        .map_err(|f| format!("poison_wait_map_latch: {f}"))
+        .unwrap();
+    assert_eq!(report.executions, EXECUTIONS, "PCT's executions");
+}
+
+/// The scenario of [`poison_wait_map_latch`].
+fn wait_map_latch<H: Harness>() -> Result<(), String> {
+    let pool = open_pool::<H>(18)?;
+    // The controller holds the body of MapLeaf 0's parent.
+    let lp = pool.latch_leaf_parent(0).map_err(said)?;
+    let pz = Arc::new(ModelPauser::<H>::new());
+    pool.set_hook(Some(pz.hook()));
+    pz.report(MapLatchParked, mapleaf(0))?;
+    // W: its request counted, parked in the map latch's wait.
+    let w = {
+        let pool = Arc::clone(&pool);
+        let pz = Arc::clone(&pz);
+        H::spawn(move || -> Result<(), StoreError> {
+            let _done = DoneOnDrop { pz, name: "W" };
+            let lp = pool.latch_leaf_parent(0)?;
+            drop(lp);
+            Ok(())
+        })
+    };
+    let ev = pz.next_event()?;
+    if !seen(&ev, MapLatchParked, mapleaf(0)) {
+        return Err(format!(
+            "W's first event was {ev:?}, not its park report MapLatchParked"
+        ));
+    }
+    poison(&pool);
+    let ev = pz.next_event()?;
+    if ev != Event::Done("W") {
+        return Err(format!(
+            "after the mark the next event was {ev:?}, not Done(\"W\")"
+        ));
+    }
+    let r_w = H::join(w).map_err(said)?;
+    assert_stopped("W", &r_w, DataCorrupted)?;
+    drop(lp);
+    Ok(())
+}
+
+// ------------------------------------------------------- t_poison_wakeup_race
+
+/// The fixture of `t_poison_wakeup_race_flip`, as A-3c's `race_k_fixture`
+/// builds its own (`n` 3, `F` 46, fanout 64, `slot_count` 600, epoch 1), with
+/// `L`'s home slot read by `entry_of(1)` between `L`'s eviction and `M`'s:
+/// page `L` = LPID 1 (marker `M_X`) evicted to its home; MapLeaf 0 = `M`
+/// evicted; MapLeafs 1..=46 made, empty, dirty and unpinned, so that all 46
+/// frames hold dirty pages and `L` and `M` are not resident. The pool and
+/// `L`'s home slot.
+fn race_fixture<H: Harness>() -> Result<(Shared<H>, u64), String> {
+    assert_eq!(min_f(3), 46);
+    let (_file, pool) = wb_pool::<H>(46, 64, SLOTS, 1, H_MIN_TEST)?;
+    let pool: Shared<H> = Arc::new(pool);
+    let (l, p) = s3_new_page(&*pool, M_X).map_err(said)?;
+    if l != 1 {
+        return Err(format!("L is LPID {l}, not 1"));
+    }
+    drop(p);
+    evict_out(&pool, lpid(1)).map_err(said)?;
+    let home = pool.entry_of(1).map_err(said)?.slot;
+    evict_out(&pool, mapleaf(0)).map_err(said)?;
+    for i in 1..=46u64 {
+        s3_make_mapleaf(&*pool, i).map_err(said)?;
+    }
+    if pool.frame_of(lpid(1)).map_err(said)?.is_some()
+        || pool.frame_of(mapleaf(0)).map_err(said)?.is_some()
+    {
+        return Err("L or M is resident".to_string());
+    }
+    let st = pool.stats().map_err(said)?;
+    if (st.resident, st.free) != (46, 0) {
+        return Err(format!("the fixture's pool is {st:?}"));
+    }
+    Ok((pool, home))
+}
+
+/// `t_poison_wakeup_race_flip` (seed `0xA3CB_0201`; §15.1's flip-waiter
+/// variant as §15 words it): T2 fails with XX001 inside a gated operation
+/// while T1 is parked in its wait for the flip. It passes under
+/// FLIP-WAITER-UNWOKEN, for the reason ESCALATE E-1 gives; that mutant is
+/// judged on `poison_wait_flip`.
+#[test]
+fn t_poison_wakeup_race_flip() {
+    let report = check(bounds(0xA3CB_0201), move || wakeup_race::<Shuttle>())
+        .map_err(|f| format!("t_poison_wakeup_race_flip: {f}"))
+        .unwrap();
+    assert_eq!(report.executions, EXECUTIONS, "PCT's executions");
+}
+
+/// The scenario of [`t_poison_wakeup_race_flip`].
+fn wakeup_race<H: Harness>() -> Result<(), String> {
+    let (pool, home) = race_fixture::<H>()?;
+    let l = lpid(1);
+    let pz = Arc::new(ModelPauser::<H>::new());
+    pool.set_hook(Some(pz.hook()));
+    pz.pause_at(LoadPublished, l)?;
+    pz.report(LoadWaiting, l)?;
+    pz.report(GateExclusiveWaiting, NO_KEY)?;
+    pz.report(Restarting, l)?;
+    pz.report(GateParked, NO_KEY)?;
+    // T1: holds its count on L's Loading frame, which it obtained by a dirty
+    // eviction under a gate try; no latch, no gate, no mutex.
+    let t1 = spawn_as(&pz, "T1", {
+        let pool = Arc::clone(&pool);
+        move || read_key(&pool, l, &Hold::nothing())?.ok_or_else(|| invalid("T1 found L unmapped"))
+    });
+    let ev = pz.next_event()?;
+    if !arrived(&ev, LoadPublished, l) {
+        return Err(format!(
+            "T1's first event was {ev:?}, not Arrived(LoadPublished)"
+        ));
+    }
+    // T1 is past its own MissReserved: the pause there is armed for T2's
+    // second look.
+    pz.pause_at(MissReserved, l)?;
+    // T2: the gate shared and its count on L's frame; it is in the load wait.
+    let t2 = {
+        let pool = Arc::clone(&pool);
+        let pz = Arc::clone(&pz);
+        H::spawn(move || -> Result<u8, StoreError> {
+            let _done = DoneOnDrop { pz, name: "T2" };
+            let g = pool.gate_shared()?;
+            match read_key(&pool, l, &Hold::gated(&g)) {
+                Ok(Some(m)) => Ok(m),
+                Ok(None) => Err(invalid("T2 found L unmapped")),
+                // T2's pin error ends its operation through the pool's own
+                // fail-stop code, which owns the gate hold.
+                Err(e) => Err(pool.fail_stop(e, g)),
+            }
+        })
+    };
+    let ev = pz.next_event()?;
+    if !seen(&ev, LoadWaiting, l) {
+        return Err(format!(
+            "T2's first event was {ev:?}, not Seen(LoadWaiting)"
+        ));
+    }
+    // S1: its registration; the flip waits.
+    let s1_thread = spawn_as(&pz, "S1", {
+        let pool = Arc::clone(&pool);
+        move || s1_flip(&pool)
+    });
+    let ev = pz.next_event()?;
+    if !seen(&ev, GateExclusiveWaiting, NO_KEY) {
+        return Err(format!(
+            "S1's first event was {ev:?}, not Seen(GateExclusiveWaiting)"
+        ));
+    }
+    // Damage L's home, so that T2's own load of L fails §3.3.
+    pool.file()
+        .poke(home * u64::from(PS) + 200, &[0xFF])
+        .map_err(said)?;
+    pz.release(LoadPublished, l)?;
+    // T2's Arrived(MissReserved) (missed, when it looks again: T2 holds the
+    // gate shared and its reservation) and T1's park report (frame 0: T1 is
+    // parked in its wait for the flip), in either order; T1's Restarting is
+    // reported and released at once.
+    let mut got_miss = false;
+    let mut got_park = false;
+    for _ in 0..BOUND {
+        let ev = pz.next_event()?;
+        if arrived(&ev, MissReserved, l) {
+            got_miss = true;
+        } else if gate_parked(&ev, SHARED_WAIT) {
+            got_park = true;
+        }
+        if got_miss && got_park {
+            break;
+        }
+    }
+    if !(got_miss && got_park) {
+        return Err(format!(
+            "the controller saw MissReserved {got_miss} and the park report {got_park}"
+        ));
+    }
+    // T2 is released: its load of L fails, inside its gated operation.
+    pz.release(MissReserved, l)?;
+    let r_t2 = H::join(t2).map_err(said)?;
+    let r_t1 = H::join(t1).map_err(said)?;
+    let r_s1 = H::join(s1_thread).map_err(said)?;
+    assert_stopped("T1", &r_t1, DataCorrupted)?;
+    match r_t2 {
+        Err(StoreError::Corrupt(_)) => (),
+        other => return Err(format!("T2 returned {other:?}, not Corrupt")),
+    }
+    assert_stopped("S1", &r_s1, DataCorrupted)?;
+    // No flip ran.
+    let epoch = pool.epoch().map_err(said)?;
+    if epoch != 1 {
+        return Err(format!("the epoch is {epoch}, not 1: the flip ran"));
+    }
+    Ok(())
+}
+
+// --------------------------------------------------------- poison_mutex_waiters
+
+/// `poison_mutex_waiters` (seed `0xA3CB_0202`; follow-up A-3b-F5's pool-wait
+/// form of §9.2's mutex clause, and A-3a-F3's two paths): the pool runs on
+/// `TablePoison`. Once the controller makes the page table's mutex answer as
+/// a panic left it and drops a pin, that `Pin::drop` meets the poison, raises
+/// it (XX000: the mark) and broadcasts (Work 3.8), and the waiters parked on
+/// the table's condition variables end. Mutants BROADCAST-SKIPS-POISONED and
+/// DROP-POISON-SILENT: `Deadlock` in every execution.
+#[test]
+fn poison_mutex_waiters() {
+    let report = check(bounds(0xA3CB_0202), move || mutex_waiters::<TablePoison>())
+        .map_err(|f| format!("poison_mutex_waiters: {f}"))
+        .unwrap();
+    assert_eq!(report.executions, EXECUTIONS, "PCT's executions");
+}
+
+/// Whether `r` is an error of class XX000: the mutex's poison or the mark.
+fn assert_xx000(what: &str, r: &Result<(), StoreError>) -> Result<(), String> {
+    match class_of(r) {
+        Some(InternalError) => Ok(()),
+        _ => Err(format!(
+            "{what} answered {r:?}, not an error of class XX000"
+        )),
+    }
+}
+
+/// The scenario of [`poison_mutex_waiters`].
+fn mutex_waiters<H: Harness>() -> Result<(), String> {
+    // The execution's first line clears the seam's switch.
+    TablePoison::clear();
+    let pool = open_pool::<H>(46)?;
+    // 45 frames held by clean pins, `L`'s MapLeaf among them; one free.
+    let mut pins = pin_every_frame(&pool, &[1])?;
+    let l = lpid(1);
+    if pool.frame_of(l).map_err(said)?.is_some() {
+        return Err("L is resident in the fixture".to_string());
+    }
+    let pz = Arc::new(ModelPauser::<H>::new());
+    pool.set_hook(Some(pz.hook()));
+    pz.pause_at(LoadPublished, l)?;
+    pz.report(LoadParked, l)?;
+    pz.report(UnpinParked, NO_KEY)?;
+    // T1's load takes the last free frame: every frame is held. T1 holds its
+    // count on L's Loading frame.
+    let t1 = spawn_as(&pz, "T1", {
+        let pool = Arc::clone(&pool);
+        move || pool.pin_page(l, &Hold::nothing()).map(|_| ())
+    });
+    let ev = pz.next_event()?;
+    if !arrived(&ev, LoadPublished, l) {
+        return Err(format!(
+            "T1's first event was {ev:?}, not Arrived(LoadPublished)"
+        ));
+    }
+    // W2: its count on L's Loading frame, parked in the load wait.
+    let w2 = spawn_as(&pz, "W2", {
+        let pool = Arc::clone(&pool);
+        move || pool.pin_page(l, &Hold::nothing()).map(|_| ())
+    });
+    let ev = pz.next_event()?;
+    if !seen(&ev, LoadParked, l) {
+        return Err(format!(
+            "W2's first event was {ev:?}, not its park report LoadParked"
+        ));
+    }
+    // W1: no frame, parked at A7.
+    let w1 = spawn_as(&pz, "W1", {
+        let pool = Arc::clone(&pool);
+        move || pool.reserve().map(|_| ())
+    });
+    let ev = pz.next_event()?;
+    if !matches!(ev, Event::Seen(UnpinParked, _, _)) {
+        return Err(format!(
+            "W1's first event was {ev:?}, not its park report UnpinParked"
+        ));
+    }
+    // The table's mutex answers as a panic left it, and one pin is dropped:
+    // that Pin::drop meets the poison, raises it and broadcasts.
+    TablePoison::poison_table();
+    drop(pins.pop());
+    // W1 and W2 return before T1 is released, in either order.
+    let mut left = [false; 2];
+    for _ in 0..2 {
+        let ev = pz.next_event()?;
+        match ev {
+            Event::Done("W1") => left[0] = true,
+            Event::Done("W2") => left[1] = true,
+            ev => {
+                return Err(format!(
+                    "after the poison an event was {ev:?}, not Done(\"W1\") or Done(\"W2\")"
+                ));
+            }
+        }
+    }
+    if left != [true; 2] {
+        return Err("a waiter left twice".to_string());
+    }
+    let r_w1 = H::join(w1).map_err(said)?;
+    let r_w2 = H::join(w2).map_err(said)?;
+    assert_xx000("W1", &r_w1)?;
+    assert_xx000("W2", &r_w2)?;
+    // T1 is released: its load's next take of the table fails likewise.
+    pz.release(LoadPublished, l)?;
+    let r_t1 = H::join(t1).map_err(said)?;
+    assert_xx000("T1", &r_t1)?;
+    let class = pool.poison().class();
+    if class != Some(InternalError) {
+        return Err(format!("the class is {class:?}, not InternalError"));
+    }
+    drop(pins);
+    Ok(())
+}
+
+/// `TablePoison`'s threads: the model checker's, as A-4c0's `Shuttle` spawns
+/// them.
+impl Harness for TablePoison {
+    type Handle<T: Send + 'static> = shuttle::thread::JoinHandle<T>;
+
+    fn spawn<F, T>(f: F) -> Self::Handle<T>
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        shuttle::thread::spawn(f)
+    }
+
+    fn join<T: Send + 'static>(handle: Self::Handle<T>) -> Result<T, String> {
+        handle.join().map_err(|payload| {
+            if let Some(text) = payload.downcast_ref::<String>() {
+                text.clone()
+            } else if let Some(text) = payload.downcast_ref::<&str>() {
+                (*text).to_string()
+            } else {
+                "a panic whose payload is not a string".to_string()
+            }
+        })
+    }
+}
+
+// ------------------------------------------------ the re-tests and wake-ups
+
+/// `gate_wait_wakeups` (seed `0xA3CB_0301`; follow-up A-3c-F4: G4's re-test
+/// on both gate waits, and G3's wake on both kinds of release). Mutants
+/// GATE-SHARED-NO-RETEST and GATE-EXCL-NO-RETEST: in (1) `Done("W")` or
+/// `Done("X holds")` comes in place of the second park report, in every
+/// execution; GATEHOLD-NO-NOTIFY: `Deadlock` in (1); FLIPGUARD-NO-NOTIFY:
+/// `Deadlock` in (2).
+#[test]
+fn gate_wait_wakeups() {
+    let report = check(bounds(0xA3CB_0301), move || gate_wakeups::<Shuttle>())
+        .map_err(|f| format!("gate_wait_wakeups: {f}"))
+        .unwrap();
+    assert_eq!(report.executions, EXECUTIONS, "PCT's executions");
+}
+
+/// Count a gate park report of `ev`: X's (frame 1) or W's (frame 0).
+fn count_parks(ev: &Event, park_x: &mut usize, park_w: &mut usize) {
+    if gate_parked(ev, EXCLUSIVE_WAIT) {
+        *park_x += 1;
+    } else if gate_parked(ev, SHARED_WAIT) {
+        *park_w += 1;
+    }
+}
+
+/// The scenario of [`gate_wait_wakeups`]: `n` 1, `F` 18.
+fn gate_wakeups<H: Harness>() -> Result<(), String> {
+    let pool = open_pool::<H>(18)?;
+    // The controller takes two shared holds.
+    let h1 = pool.gate_shared().map_err(said)?;
+    let h2 = pool.gate_shared().map_err(said)?;
+    let holds = Arc::new(Holds::<H>::new());
+    let pz = Arc::new(ModelPauser::<H>::new());
+    pool.set_hook(Some(pz.hook()));
+    pz.report(GateParked, NO_KEY)?;
+    // X: its registration; once granted, it holds the gate until the
+    // controller lets it go.
+    let x = {
+        let pool = Arc::clone(&pool);
+        let pz = Arc::clone(&pz);
+        let holds = Arc::clone(&holds);
+        let tell = teller(&pz);
+        H::spawn(move || -> Result<(), StoreError> {
+            let _done = DoneOnDrop { pz, name: "X" };
+            let flip = pool.gate_exclusive()?;
+            hold_here(&holds, &tell, "X holds")?;
+            drop(flip);
+            Ok(())
+        })
+    };
+    let went_on = ["X", "W", "X holds"];
+    // X registers before W asks: W's wait needs X's request, so the
+    // controller has X's park report first.
+    let ev = pz.next_event()?;
+    if !gate_parked(&ev, EXCLUSIVE_WAIT) {
+        return Err(format!(
+            "X's first event was {ev:?}, not its park report GateParked with frame 1"
+        ));
+    }
+    // W: no part of the gate.
+    let w = {
+        let pool = Arc::clone(&pool);
+        let pz = Arc::clone(&pz);
+        H::spawn(move || -> Result<(), StoreError> {
+            let _done = DoneOnDrop { pz, name: "W" };
+            let g = pool.gate_shared()?;
+            drop(g);
+            Ok(())
+        })
+    };
+    let ev = pz.next_event()?;
+    if !gate_parked(&ev, SHARED_WAIT) {
+        return Err(format!(
+            "W's first event was {ev:?}, not its park report GateParked with frame 0"
+        ));
+    }
+    // (1) The controller has X's and W's park reports: frames 1 and 0.
+    let (mut park_x, mut park_w) = (1, 1);
+    // `h2` is dropped: X woke with a shared holder left and W with a flip
+    // registered; each re-tested and parked again, and neither went on.
+    drop(h2);
+    let (base_x, base_w) = (park_x, park_w);
+    for _ in 0..BOUND {
+        let ev = pz.next_event()?;
+        if ended(&ev, &went_on) {
+            return Err(format!("in (1) a thread went on: {ev:?}"));
+        }
+        count_parks(&ev, &mut park_x, &mut park_w);
+        if park_x > base_x && park_w > base_w {
+            break;
+        }
+    }
+    if park_x != base_x + 1 || park_w != base_w + 1 {
+        return Err(format!(
+            "in (1) the controller saw {} park reports from X and {} from W past the first, not one from each",
+            park_x - base_x,
+            park_w - base_w
+        ));
+    }
+    // (2) `h1` is dropped: X is granted and holds the gate, and W, woken by
+    // the same release, finds the gate held or a flip registered and parks
+    // a third time, in either order.
+    drop(h1);
+    let mut x_held = false;
+    let mut parks = 0;
+    for _ in 0..BOUND {
+        let ev = pz.next_event()?;
+        if ev == Event::Done("X holds") {
+            x_held = true;
+        } else if gate_parked(&ev, SHARED_WAIT) {
+            parks += 1;
+        } else if ended(&ev, &["X", "W"]) {
+            return Err(format!(
+                "in (2), before X was released, a thread ended: {ev:?}"
+            ));
+        }
+        if x_held && parks >= 1 {
+            break;
+        }
+    }
+    if !x_held || parks != 1 {
+        return Err(format!(
+            "in (2) X held the gate {x_held} and W parked {parks} times, not once"
+        ));
+    }
+    // The controller releases X: W is granted once X's FlipGuard drops.
+    holds.release("X holds").map_err(said)?;
+    let mut dones = 0;
+    for _ in 0..BOUND {
+        let ev = pz.next_event()?;
+        if ended(&ev, &["X", "W"]) {
+            dones += 1;
+        }
+        if dones == 2 {
+            break;
+        }
+    }
+    if dones != 2 {
+        return Err(format!("in (2) {dones} threads ended, not two"));
+    }
+    H::join(x).map_err(said)?.map_err(said)?;
+    H::join(w).map_err(said)?.map_err(said)?;
+    Ok(())
+}
+
+/// `map_latch_wakeups` (seed `0xA3CB_0302`; follow-up A-3c-F4: the map
+/// latch's re-test and wake-ups). Mutant MAPLATCH-NO-RETEST: in (1) the
+/// waiter that found no body answers `Invalid`, in every execution;
+/// MAPLATCH-UNCOUNTED and MAPLATCH-NO-NOTIFY: `Deadlock` in (1);
+/// MAPLATCH-NOTIFY-PAST-ONE: `Deadlock` in (2).
+#[test]
+fn map_latch_wakeups() {
+    let report = check(bounds(0xA3CB_0302), move || map_latch_wake::<Shuttle>())
+        .map_err(|f| format!("map_latch_wakeups: {f}"))
+        .unwrap();
+    assert_eq!(report.executions, EXECUTIONS, "PCT's executions");
+}
+
+/// The name a waiter of `map_latch_wakeups` reports once it holds the body.
+fn holds_name(name: &'static str) -> &'static str {
+    match name {
+        "Wa" => "Wa holds",
+        _ => "Wb holds",
+    }
+}
+
+/// One of `map_latch_wakeups`' waiters: `latch_leaf_parent(0)`, then
+/// `hold_here("<its name> holds")`, then its `LeafParent` is dropped.
+fn spawn_latch_waiter<H: Harness>(
+    pz: &Arc<ModelPauser<H>>,
+    pool: &Shared<H>,
+    holds: &Arc<Holds<H>>,
+    name: &'static str,
+) -> <H as Harness>::Handle<Result<(), StoreError>> {
+    let pz = Arc::clone(pz);
+    let pool = Arc::clone(pool);
+    let holds = Arc::clone(holds);
+    let tell = teller(&pz);
+    let told = holds_name(name);
+    H::spawn(move || -> Result<(), StoreError> {
+        let _done = DoneOnDrop { pz, name };
+        let lp = pool.latch_leaf_parent(0)?;
+        hold_here(&holds, &tell, told)?;
+        drop(lp);
+        Ok(())
+    })
+}
+
+/// The scenario of [`map_latch_wakeups`]: `n` 1, `F` 18.
+fn map_latch_wake<H: Harness>() -> Result<(), String> {
+    let pool = open_pool::<H>(18)?;
+    // The controller holds the body of MapLeaf 0's parent.
+    let lp = pool.latch_leaf_parent(0).map_err(said)?;
+    let holds = Arc::new(Holds::<H>::new());
+    let pz = Arc::new(ModelPauser::<H>::new());
+    pool.set_hook(Some(pz.hook()));
+    pz.report(MapLatchParked, mapleaf(0))?;
+    let wa = spawn_latch_waiter(&pz, &pool, &holds, "Wa");
+    let wb = spawn_latch_waiter(&pz, &pool, &holds, "Wb");
+    let went_on = ["Wa", "Wb", "Wa holds", "Wb holds"];
+    // (1) Two park reports, one per waiter: a harness condition variable
+    // never wakes a waiter that has not been notified.
+    let mut parks = 0;
+    for _ in 0..BOUND {
+        let ev = pz.next_event()?;
+        if ended(&ev, &went_on) {
+            return Err(format!(
+                "before the body was given back a waiter went on: {ev:?}"
+            ));
+        }
+        if seen(&ev, MapLatchParked, mapleaf(0)) {
+            parks += 1;
+        }
+        if parks == 2 {
+            break;
+        }
+    }
+    if parks != 2 {
+        return Err(format!("the controller saw {parks} park reports, not two"));
+    }
+    // The body is given back: one waiter holds it and the other, woken while
+    // the first holds the body, found none and parked again, in either
+    // order, and neither ended.
+    drop(lp);
+    let mut again = 0;
+    let mut first: Option<&'static str> = None;
+    for _ in 0..BOUND {
+        let ev = pz.next_event()?;
+        match ev {
+            Event::Done(n) if n == "Wa holds" || n == "Wb holds" => {
+                if first.replace(n).is_some() {
+                    return Err(format!("in (1) a second waiter holds the body: {ev:?}"));
+                }
+            }
+            _ if seen(&ev, MapLatchParked, mapleaf(0)) => again += 1,
+            _ if ended(&ev, &["Wa", "Wb"]) => {
+                return Err(format!("in (1) a waiter ended: {ev:?}"));
+            }
+            _ => (),
+        }
+        if again == 1 && first.is_some() {
+            break;
+        }
+    }
+    let first = match (first, again) {
+        (Some(name), 1) => name,
+        (name, again) => {
+            return Err(format!(
+                "in (1) {again} more park reports came and the holder is {name:?}, not one and one"
+            ));
+        }
+    };
+    let second = if first == "Wa holds" {
+        "Wb holds"
+    } else {
+        "Wa holds"
+    };
+    // (2) The first holder is released: the second then holds the body, is
+    // released too, and both return Ok.
+    holds.release(first).map_err(said)?;
+    let mut second_seen = false;
+    let mut dones = 0;
+    for _ in 0..BOUND {
+        let ev = pz.next_event()?;
+        if ev == Event::Done(second) {
+            second_seen = true;
+            holds.release(second).map_err(said)?;
+        } else if ended(&ev, &["Wa", "Wb"]) {
+            dones += 1;
+        }
+        if dones == 2 {
+            break;
+        }
+    }
+    if !second_seen || dones != 2 {
+        return Err(format!(
+            "in (2) the second held the body {second_seen} and {dones} waiters ended, not two"
+        ));
+    }
+    H::join(wa).map_err(said)?.map_err(said)?;
+    H::join(wb).map_err(said)?.map_err(said)?;
+    Ok(())
+}
