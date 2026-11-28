@@ -67,7 +67,10 @@ case ${NB_MODE:?} in
     } > "${NB_OUT}/versions.txt" 2>&1
     ;;
   cold|warmup|run)
-    client "${NB_MODE}" \
+    # The runner's pass kind (cold/warmup/run) selects which execution
+    # this is; the client's mode is always "traffic" (the app
+    # transaction loop).
+    client traffic \
       --pg-port "$PG_PORT" --redis-port "$REDIS_PORT" --qdrant-port "$QDRANT_PORT" \
       --pg-db "${NB_DB:?}" --table events --collection "$COLLECTION" \
       --transactions "${NB_P_COMP_TRANSACTIONS:?}" --dim "${NB_P_COMP_DIM:?}" \

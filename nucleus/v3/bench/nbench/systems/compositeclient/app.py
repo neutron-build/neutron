@@ -235,7 +235,11 @@ class QdrantConn:
             f"/collections/{collection}",
             {
                 "vectors": {"size": dim, "distance": "Euclid"},
-                "hnsw_config": {"m": m, "ef_construction": ef_construction},
+                # Qdrant's config field is `ef_construct` (the same key
+                # the harness's own qdrant_create uses); anything else
+                # is silently ignored and the collection falls back to
+                # the default 100.
+                "hnsw_config": {"m": m, "ef_construct": ef_construction},
             },
         )
         self._request(

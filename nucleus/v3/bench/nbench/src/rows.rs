@@ -761,14 +761,25 @@ pub const SYSTEMS: &[SystemDef] = &[
         mount: "/qdrant/storage",
         mem_limit: "24g",
         cpus: "16",
-        // Stock, no server flags (same as qdrant): HNSW parameters are
-        // per-collection at load time; the client acknowledges upserts
-        // with wait=true, which is the stack's fixed durability story
-        // for the embedding leg (card NB-1; §5.2 rule 3).
+        // Stock config except PORT PLUMBING, via Qdrant's documented
+        // environment configuration (qdrant.tech docs, "Configuration"):
+        // a stock Qdrant serves REST on 6333 and gRPC on 6334, so the
+        // card's fixed port 6334 for this system's REST API needs
+        // QDRANT__SERVICE__HTTP_PORT=6334 (with gRPC moved to 6335 to
+        // keep the slots distinct). No tuning args: HNSW parameters
+        // are per-collection at load time; the client acknowledges
+        // upserts with wait=true, which is the stack's fixed
+        // durability story for the embedding leg (card NB-1; §5.2
+        // rule 3).
         base_args: &[],
         variants: &[],
         ready: Ready::Http { port: 6334 },
-        run_extra: &[],
+        run_extra: &[
+            "-e",
+            "QDRANT__SERVICE__HTTP_PORT=6334",
+            "-e",
+            "QDRANT__SERVICE__GRPC_PORT=6335",
+        ],
     },
 ];
 

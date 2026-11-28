@@ -15,16 +15,18 @@
 set -euo pipefail
 . "${NB_HARNESS}/lib/nb-lib.sh"
 
-# The psql exec talks to the container's local Unix socket (no port
-# needed, like oltp-sysbench-pg17's digest); redis-cli and the Qdrant
-# info name their ports explicitly (fixed in the SystemDefs).
+# The psql exec talks over the container's local Unix socket (like
+# oltp-sysbench-pg17's digest) at the configured port — the composite
+# PG listens on 5434, so the socket is .s.PGSQL.5434 and psql needs
+# -p; redis-cli and the Qdrant info name their ports explicitly (fixed
+# in the SystemDefs).
 REDIS_PORT=6381
 QDRANT_PORT=6334
 REDIS_C=nbench-compositeredis7
 
 {
   printf 'pg:%s\n' \
-    "$(nb-podman exec "${NB_CONTAINER:?}" psql -U postgres -d "${NB_DB:?}" -tA \
+    "$(nb-podman exec "${NB_CONTAINER:?}" psql -U postgres -d "${NB_DB:?}" -p "${NB_PORT:?}" -tA \
         -c "SELECT count(*), coalesce(sum(id),0) FROM events")"
   printf 'redis:%s\n' \
     "$(nb-podman exec "$REDIS_C" redis-cli -p "$REDIS_PORT" GET nbench:comp:counter)"

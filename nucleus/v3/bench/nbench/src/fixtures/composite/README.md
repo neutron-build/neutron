@@ -25,3 +25,15 @@ the probe-traffic ledger write):
 - `redis.json` — `{"counter": N}` (post-restart counter; `null` means
   the key vanished).
 - `qdrant.json` — `{"ids": [...]}` (post-restart Qdrant point ids).
+
+# Recorded parse fixtures
+
+- `composite-run.json` — the app-glue client's metrics JSON line, the
+  exact last line of a real traffic pass's driver log. Recorded
+  2026-11-27 from the smoke-shaped traffic pass (200 transactions,
+  dim 8) run against the live stack during this card's
+  end-to-end bring-up (`work/<date>/composite-stack-smoke/cold-0.log`).
+- `composite-probe.json` — the `composite-verify` subcommand's metrics
+  JSON line from the same day's crash probe (the crash landed after
+  the smoke-sized traffic had fully committed, so every kind is 0 —
+  recorded exactly as measured).

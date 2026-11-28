@@ -1131,6 +1131,56 @@ mod tests {
     }
 
     #[test]
+    fn composite_recorded_run_fixture_parses() {
+        // The real client's metrics JSON line, recorded 2026-11-27 from
+        // the smoke-shaped traffic pass (200 transactions, dim 8; see
+        // the fixture's provenance note in composite/README.md). Pins
+        // the exact output shape the parser must read from the log.
+        let log = include_str!("fixtures/composite-run.json");
+        let p = parse_composite(log).expect("fixture parses");
+        let get = |k: &str| {
+            p.metrics
+                .iter()
+                .find(|(m, _)| m == k)
+                .map(|(_, v)| *v)
+                .expect("metric")
+        };
+        assert!((get("ops_sec") - 593.6852972838757).abs() < 1e-9);
+        assert!((get("p50_ms") - 1.4802940422669053).abs() < 1e-9);
+        assert!((get("p99_ms") - 3.987703996244818).abs() < 1e-9);
+        assert_eq!(
+            p.metrics.len(),
+            3,
+            "only the row's metrics: {:?}",
+            p.metrics
+        );
+    }
+
+    #[test]
+    fn composite_recorded_probe_fixture_parses() {
+        // The real composite-verify metrics line from the same
+        // recorded probe (the crash landed after the smoke-sized
+        // traffic had fully committed, so every kind is 0 — recorded
+        // exactly as measured).
+        let log = include_str!("fixtures/composite-probe.json");
+        let p = parse_composite(log).expect("fixture parses");
+        let get = |k: &str| {
+            p.metrics
+                .iter()
+                .find(|(m, _)| m == k)
+                .map(|(_, v)| *v)
+                .expect("metric")
+        };
+        assert_eq!(get("violations"), 0.0);
+        assert_eq!(get("v1_lost_kv"), 0.0);
+        assert_eq!(get("v2_orphan_kv"), 0.0);
+        assert_eq!(get("v3_lost_emb"), 0.0);
+        assert_eq!(get("v4_orphan_emb"), 0.0);
+        assert_eq!(get("probe_transactions"), 200.0);
+        assert_eq!(p.metrics.len(), 6, "{:?}", p.metrics);
+    }
+
+    #[test]
     fn composite_parser_takes_the_last_json_line_and_errors_without_one() {
         // The last JSON line wins (a client that printed an earlier
         // line, then a final one); no JSON line at all is an error,
