@@ -52,6 +52,15 @@
 //!   page-local prune marks, as byte functions; `page` gains the shortest
 //!   separator (§6.4), identity-keeping splits and rebuilds, and A-2-F1's
 //!   and A-2-F2's refusals.
+//! - `btree` (cards A-4a-B, A-4a-C): the B+tree on `buf` (S-STORE §6): the
+//!   handle `BTree` over a write-back pool, named by a root LPID that is
+//!   fixed at creation (§6.3); `create`, which takes its root's LPID through
+//!   §5.6's allocation arm and its restarts and makes an empty leaf there;
+//!   the reader's descent of `get` and `seek_ge`, shared latches top-down,
+//!   a cold child pinned holding nothing after every latch is released
+//!   (§6.2, §5.3, §5.4), with the height bound's depth check; and `check`
+//!   and `pages`. Card A-4a-C adds the writer: `insert`, the split, and the
+//!   §15.1 forms that judge these rules.
 //! - `page`'s slotted body, `pool`, `store` and `tree` (card A-0, re-based
 //!   on §3.1 by card A-2): the E0 spike's B+tree, copied with provenance
 //!   from `spikes/e0-btree`. They meet E0's invariants (T-ORDER, T-COUPLING,
@@ -116,6 +125,8 @@
 //! - WAL: the record codec (§12.2, §12.3) is card A-6a's; segments, the
 //!   writer and the walk (§12.1, §12.4–§12.6): A-6b, A-6c, A-6d; the
 //!   checkpoint (§13): A-7a, A-7b, A-7c; recovery (§14): A-7d.
+//! - the tree: the B+tree on `buf` is `btree`; the seed `tree` and `pool`
+//!   stay until A-4a-D retires them.
 //!
 //! Every later A-card that removes a departure deletes or narrows its line.
 #![deny(clippy::indexing_slicing)]
@@ -124,6 +135,7 @@
 // nucleus/v3/spikes/e0-btree/src/lib.rs at 7ccd1cff8ef926f95a240b15d4b9c6a346251efe
 // lines 27-34, without the spike's file-backed store, which is not copied.
 
+pub mod btree;
 pub mod buf;
 mod codec;
 pub mod crc;

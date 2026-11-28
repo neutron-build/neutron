@@ -475,6 +475,12 @@ pub struct Pool<H: File, P: Primitives = StdPrimitives> {
     /// The one-shot fault (card A-3c-B, Work 10, `test-hooks`).
     #[cfg(feature = "test-hooks")]
     pub(crate) fault: Mutex<P, Option<super::fault::Fault>>,
+    /// The height bound a test build lowered (card A-4a-B, Work 2;
+    /// `test-hooks`): 0 for none, else the value
+    /// [`Pool::lower_height_bound_for_tests`] set, which
+    /// [`Pool::height_bound`] answers in place of `sizing.height`.
+    #[cfg(feature = "test-hooks")]
+    height_override: AtomicU64<P>,
 }
 
 /// The first half of the panic protocol (card A-3c-B, Work 7; S-STORE §9.2:
@@ -750,6 +756,32 @@ impl<H: File, P: Primitives> Pool<H, P> {
         self.sizing
     }
 
+    /// The height bound `H` every descent and root split checks (S-STORE
+    /// §5.4: "A descent that would pin a page at depth `H + 1` stops with
+    /// 53200 before that pin"; R-1-memory §4.5: "`max tree height` is the
+    /// open's height bound `H`", "set from its pool"): [`Self::sizing`]'s
+    /// `height` or, in a `test-hooks` build, the value
+    /// [`Self::lower_height_bound_for_tests`] set (card A-4a-B, Work 2). A
+    /// read of it is one facade atomic load under `test-hooks`, a field read
+    /// without. No decision a correct run of `buf` makes reads it: it is the
+    /// tree that checks it.
+    pub fn height_bound(&self) -> u32 {
+        #[cfg(feature = "test-hooks")]
+        if let Some(lowered) = self.lowered_height() {
+            return lowered;
+        }
+        self.sizing.height
+    }
+
+    /// The height bound a test lowered, if any (card A-4a-B, Work 2): one
+    /// load, 0 being none. A value that is not a `u32` cannot be stored and
+    /// reads as none.
+    #[cfg(feature = "test-hooks")]
+    fn lowered_height(&self) -> Option<u32> {
+        let h = self.height_override.load();
+        u32::try_from(h).ok().filter(|h| *h != 0)
+    }
+
     /// [`Pool::new`] on the backend `P` (card A-3b, Work 5): the same checks,
     /// allocations and order, with the pool's mutexes, condition variables
     /// and frame latches over `P`. Production calls [`Pool::new`], which is
@@ -966,6 +998,8 @@ impl<H: File, P: Primitives> Pool<H, P> {
             broadcasts: AtomicU64::new(0),
             #[cfg(feature = "test-hooks")]
             fault: Mutex::new(None),
+            #[cfg(feature = "test-hooks")]
+            height_override: AtomicU64::new(0),
         })
     }
 
@@ -2737,6 +2771,33 @@ impl<H: File, P: Primitives> Pool<H, P> {
             return Err(e);
         }
         m.pins = n;
+        Ok(())
+    }
+
+    /// Lower the pool's height bound to `h` (card A-4a-B, Work 2;
+    /// `test-hooks` only): S-STORE §15 "Stand-ins", S3's last case, "the
+    /// open's height bound `H`, lowered by a test-only call as an open with a
+    /// smaller pool sets it (R-1-memory §4.5)", which `t_height_bound` (b)
+    /// names. From now on [`Pool::height_bound`] answers `h`, the bound the
+    /// tree checks, while [`Pool::sizing`] keeps reporting the open's own
+    /// numbers (R-1-memory §8's report).
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Invalid`] unless `1 ≤ h ≤ sizing().height`, so a test
+    /// may lower the bound and not raise it past the pool's own, raised
+    /// through [`Pool::fail_stop`]: XX000, the mark and then the broadcast.
+    #[cfg(feature = "test-hooks")]
+    pub fn lower_height_bound_for_tests(&self, h: u32) -> Result<(), StoreError> {
+        if !(1..=self.sizing.height).contains(&h) {
+            let own = self.sizing.height;
+            let err = StoreError::Invalid(format!(
+                "the height bound {h} is outside 1..={own}, the pool's own (R-1-memory §4.2: a \
+                 test build may lower H_min, not raise it)"
+            ));
+            return Err(self.fail_stop(err, ()));
+        }
+        self.height_override.store(u64::from(h));
         Ok(())
     }
 
