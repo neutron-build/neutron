@@ -44,6 +44,11 @@
 //! - `buf`'s frame latch (card A-3b): A-4c0's task-fair `latch::Latch`
 //!   with a bypass bound of 1 and a fixed waiter queue, beside a content
 //!   cell, and `buf` on the store's sync layer (S-STORE §5.3, §15).
+//! - `entry` and `prune` (card A-4a): §7.2's entry keys and §7.3's values
+//!   with the write-side check (I-ENC-ORDER, I-ENC-ROUNDTRIP), and §10.3's
+//!   page-local prune marks, as byte functions; `page` gains the shortest
+//!   separator (§6.4), identity-keeping splits and rebuilds, and A-2-F1's
+//!   and A-2-F2's refusals.
 //! - `page`'s slotted body, `pool`, `store` and `tree` (card A-0, re-based
 //!   on §3.1 by card A-2): the E0 spike's B+tree, copied with provenance
 //!   from `spikes/e0-btree`. They meet E0's invariants (T-ORDER, T-COUPLING,
@@ -116,12 +121,14 @@
 pub mod buf;
 mod codec;
 pub mod crc;
+pub mod entry;
 pub mod map;
 pub mod meta;
 pub mod open;
 pub mod page;
 pub mod poison;
 pub mod pool;
+pub mod prune;
 pub mod store;
 pub mod tree;
 pub mod wal;

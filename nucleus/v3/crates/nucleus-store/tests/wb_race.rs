@@ -18,11 +18,19 @@
 //! WB-NO-GATE and OWN-1 (`evict_holds_gate`), WB-GATE-WRITER-STARVE (`gate_rules`),
 //! LEVEL-GROW-UNCONDITIONAL (`growth_race_level`),
 //! MAPINNER-CREATE-UNCONDITIONAL (`growth_race_inner`).
+//!
+//! Card A-4a (verdict A-3c's A-3c-F6, 380b0b3e; S-STORE §5.2, §5.3, §4.1,
+//! §4.4): SW-C12 (`growth_race_level`: the root's level at T2's pause),
+//! SW-C17 (`growth_race_inner`: T2 paused at its second `GrowLocking`),
+//! SW-W07 (`latched_pin_restarts_for_flip`), SW-T02
+//! (`entry_set_waits_for_mapleaf_latch`) and OWN-3
+//! (`entry_set_before_supersede`).
 
 mod buf_support;
 mod wb_support;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::thread;
 
@@ -30,7 +38,7 @@ use buf_support::{Event, Pauser, spawn};
 use nucleus_store::StoreError;
 use nucleus_store::buf::{
     EvictOutcome, FrameId, FrameInfo, FrameState, Hold, HookPoint, MapShape, PageKey, Pin,
-    PinOutcome, Pool,
+    PinOutcome, Pool, Restart, SlotUse,
 };
 use nucleus_store::page::{self, Kind};
 use nucleus_store::sync::StdPrimitives;
@@ -41,8 +49,9 @@ use wb_support::file::WbFile;
 use wb_support::{H_MIN_TEST, MARK, PS, min_f, pin, wb_pool};
 
 use HookPoint::{
-    EvictEntrySet, EvictWrite, GateExclusiveWaiting, GateSharedBlocking, GrowLocking,
-    LoadPublished, LoadResolved, LoadWaiting, MissReserved, Pinned, Restarting, SweepEnded,
+    EvictEntrySet, EvictWrite, GateExclusiveWaiting, GateSharedBlocking, GrowLocking, LatchQueued,
+    LatchTaking, LoadPublished, LoadResolved, LoadWaiting, MissReserved, Pinned, Restarting,
+    SweepEnded,
 };
 
 /// The key with no page: what the gate's hooks fire with.
@@ -849,6 +858,14 @@ fn flip_pending_rechecks_free() {
 /// first `GrowLocking` (it has read the root as `(R, 1)` and holds its gate
 /// and no map latch) while T1 grows the map for leaf 5 to the end; T2 then
 /// continues from the new root and changes nothing.
+///
+/// Card A-4a (verdict A-3c's SW-C12, A-3c-F6): the stated precondition is
+/// asserted. At T2's pause the controller records `map_shape()?.root_level`,
+/// and the test asserts it was 1, "the root still `(R, 1)`": the hook fired
+/// before any level was made. With no `GrowLocking` before a new level, T2's
+/// first firing comes after it made the levels itself: 3 at the pause, and
+/// LEVEL-GROW-UNCONDITIONAL's kill would rest on a hook placement nothing
+/// checks.
 #[test]
 fn growth_race_level() {
     assert_eq!(min_f(3), 46);
@@ -859,14 +876,17 @@ fn growth_race_level() {
     let pz = Pauser::new();
     pool.set_hook(Some(pz.hook()));
     pz.pause_at(GrowLocking, mapleaf(5));
-    let (first, after, t1_id, r2) = thread::scope(|s| {
+    let (first, after, t1_id, level_at_pause, r2) = thread::scope(|s| {
         let t2 = spawn(s, &pz, "T2", || -> Result<(), StoreError> {
             let g = pool.gate_shared()?;
             pool.grow_map(5, &g)
         });
         let first = pz.next_event();
-        let (mut after, mut t1_id, mut t1) = (None, None, None);
+        let (mut after, mut t1_id, mut t1, mut level_at_pause) = (None, None, None, None);
         if arrived(&first, GrowLocking, mapleaf(5)) {
+            // T2 has read the root and locked nothing of the map: the
+            // shape is read without waiting on what T2 holds.
+            level_at_pause = pool.map_shape().ok().map(|shape| shape.root_level);
             let h = spawn(s, &pz, "T1", || -> Result<Option<u32>, StoreError> {
                 let g = pool.gate_shared()?;
                 pool.grow_map(5, &g)?;
@@ -879,9 +899,14 @@ fn growth_race_level() {
         if let Some(joined) = t1 {
             t1_id = joined.ok().and_then(|r| r.ok()).flatten();
         }
-        (first, after, t1_id, t2.join())
+        (first, after, t1_id, level_at_pause, t2.join())
     });
     assert!(arrived(&first, GrowLocking, mapleaf(5)), "{first:?}");
+    assert_eq!(
+        level_at_pause,
+        Some(1),
+        "the root is still `(R, 1)` where T2 paused"
+    );
     assert_eq!(after, Some(Event::Done("T1")));
     r2.unwrap().unwrap();
     assert_eq!(
@@ -898,10 +923,21 @@ fn growth_race_level() {
 
 /// `growth_race_inner` (card evidence for MAPINNER-CREATE-UNCONDITIONAL,
 /// A-4a's row; card A-3c, Work 14.3): fanout 2, grown for leaf 4 first, so
-/// that leaf 6's MapInner is the only one missing. T2 paused at its first
-/// `GrowLocking` (no level is needed, so it fires before T2 locks the root;
-/// T2 holds its gate and no map latch) while T1 grows the map for leaf 6;
-/// T2 then finds the MapInner T1 made and makes no other.
+/// that leaf 6's MapInner is the only one missing. T2 paused at its
+/// `GrowLocking` before it locks the level-2 MapInner `(2, 1)`, the parent
+/// that lacks the MapInner (it holds its gate and no map latch) while T1
+/// grows the map for leaf 6; T2 then finds the MapInner T1 made and makes
+/// no other.
+///
+/// Card A-4a (verdict A-3c's SW-C17, A-3c-F6): the pause is at T2's second
+/// `GrowLocking`, not its first. The first fires before T2 locks the root,
+/// one level above the parent that lacks the MapInner; a growth that read
+/// that parent's child before its hook and latch, and then decided on that
+/// read, would make the read after T1 ended if it paused at the first. The
+/// test's hook counts the firings for `mapleaf(6)` and hands only the second
+/// to the `Pauser`: there T2 has read nothing of `(2, 1)`, so what it finds
+/// once released is what T1 left, and the mutant makes a second MapInner
+/// (`inners` 7, or `leaf_parent_id(6)` other than T1's).
 #[test]
 fn growth_race_inner() {
     assert_eq!(min_f(3), 46);
@@ -919,17 +955,36 @@ fn growth_race_inner() {
             inners: 5
         }
     );
+    // The path to leaf 6: the root (3, 0), whose child at slot 1 is the
+    // level-2 MapInner (2, 1), which lacks the MapInner for leaves 6 and 7.
+    // T2's growth fires `GrowLocking` twice: before each of the two latches.
     let pz = Pauser::new();
-    pool.set_hook(Some(pz.hook()));
     pz.pause_at(GrowLocking, mapleaf(6));
-    let (first, after, t1_id, r2) = thread::scope(|s| {
+    let firings = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&firings);
+    let pauser = pz.hook();
+    pool.set_hook(Some(Arc::new(move |point, key, frame| {
+        if point == GrowLocking && key == mapleaf(6) {
+            // T1 is spawned once T2 is paused, so the firings before the
+            // pause are T2's.
+            let n = counted.fetch_add(1, Ordering::SeqCst) + 1;
+            if n != 2 {
+                return;
+            }
+        }
+        pauser(point, key, frame);
+    })));
+    let (first, after, t1_id, firings_at_pause, r2) = thread::scope(|s| {
         let t2 = spawn(s, &pz, "T2", || -> Result<(), StoreError> {
             let g = pool.gate_shared()?;
             pool.grow_map(6, &g)
         });
         let first = pz.next_event();
-        let (mut after, mut t1_id, mut t1) = (None, None, None);
+        let (mut after, mut t1_id, mut t1, mut firings_at_pause) = (None, None, None, None);
         if arrived(&first, GrowLocking, mapleaf(6)) {
+            // T2 has read the root and (2, 1)'s place in it, and locked
+            // nothing of the map: the count is read without waiting.
+            firings_at_pause = Some(firings.load(Ordering::SeqCst));
             let h = spawn(s, &pz, "T1", || -> Result<Option<u32>, StoreError> {
                 let g = pool.gate_shared()?;
                 pool.grow_map(6, &g)?;
@@ -942,9 +997,14 @@ fn growth_race_inner() {
         if let Some(joined) = t1 {
             t1_id = joined.ok().and_then(|r| r.ok()).flatten();
         }
-        (first, after, t1_id, t2.join())
+        (first, after, t1_id, firings_at_pause, t2.join())
     });
     assert!(arrived(&first, GrowLocking, mapleaf(6)), "{first:?}");
+    assert_eq!(
+        firings_at_pause,
+        Some(2),
+        "T2 paused at its second `GrowLocking`"
+    );
     assert_eq!(after, Some(Event::Done("T1")));
     r2.unwrap().unwrap();
     assert_eq!(
@@ -957,4 +1017,298 @@ fn growth_race_inner() {
     let id = pool.leaf_parent_id(6).unwrap();
     assert!(id.is_some());
     assert_eq!(id, t1_id, "leaf 6's parent is the one T1 recorded");
+}
+
+/// `latched_pin_restarts_for_flip` (card A-4a; verdict A-3c's SW-W07,
+/// A-3c-F6: `is_nothing` ignores `latched`). `n` 1, `F` 18, fanout 2,
+/// `slot_count` 600, epoch 1. Page `X` made by `s3_new_page`, written and
+/// evicted, so that it has a home and no frame; then every frame holds a
+/// dirty, unpinned page (`s3_new_page` and `s3_touch`, pins dropped) until
+/// the free list is empty. The controller holds the gate shared; S's flip
+/// registers behind it. T, which holds frame latches and no gate, pins `X`:
+/// its acquisition finds no free frame and no clean victim, and passes each
+/// dirty one over for the pending flip. A pin whose caller holds latches
+/// answers `Err(StoreError::Restart(Restart::FlipPending))` at once, and
+/// fires no `Restarting`: it must not wait for the flip while it holds
+/// latches (S-STORE §5.3). The mutant treats the latched hold as holding
+/// nothing: T fires `Restarting` and waits for the flip.
+#[test]
+fn latched_pin_restarts_for_flip() {
+    assert_eq!(min_f(1), 18);
+    let (_file, pool) = wb_pool::<StdPrimitives>(18, 2, 600, 1, H_MIN_TEST).unwrap();
+    let (x, p) = s3_new_page(&pool, 0xE1).unwrap();
+    drop(p);
+    evict_out(&pool, lpid(x)).unwrap();
+    assert_eq!(
+        pool.frame_of(lpid(x)).unwrap(),
+        None,
+        "X has a home and no frame"
+    );
+    // Fill: a MapLeaf that the next LPID's page needs is made first, so that
+    // the creation of no page restarts into an eviction; each page is then
+    // touched and its pin dropped.
+    let mut filled = 0usize;
+    while pool.stats().unwrap().free > 0 {
+        let next = pool.lpid_stats().unwrap().next_lpid;
+        if pool.frame_of(mapleaf(next / 2)).unwrap().is_none() {
+            s3_make_mapleaf(&pool, next / 2).unwrap();
+        }
+        if pool.stats().unwrap().free == 0 {
+            break;
+        }
+        let (_y, p) = s3_new_page(&pool, 0xE2).unwrap();
+        s3_touch(&pool, &p, 0xE3).unwrap();
+        drop(p);
+        filled += 1;
+    }
+    let st = pool.stats().unwrap();
+    assert_eq!(
+        (st.free, st.reserved, st.loading, st.orphan),
+        (0, 0, 0, 0),
+        "every frame holds a page"
+    );
+    assert!(filled > 0, "the fixture filled the pool");
+    assert_eq!(pool.frame_of(lpid(x)).unwrap(), None);
+
+    let pz = Pauser::new();
+    pool.set_hook(Some(pz.hook()));
+    pz.report(GateExclusiveWaiting, NO_KEY);
+    pz.report(Restarting, lpid(x));
+    let hold = pool.gate_shared().unwrap();
+    let (first_s, first_t, r_t, r_s) = thread::scope(|s| {
+        let flip = spawn(s, &pz, "S", || s1_flip(&pool));
+        // S holds its registration: every gate try now fails.
+        let first_s = pz.next_event();
+        let (mut first_t, mut t) = (None, None);
+        if seen(&first_s, GateExclusiveWaiting, NO_KEY) {
+            t = Some(spawn(s, &pz, "T", || {
+                pool.pin_page(lpid(x), &Hold::latched()).map(|_| ())
+            }));
+            // T holds no frame, no latch of the pool's, no gate and no mutex.
+            // The first of T's restart report (there it holds nothing and
+            // waits for the flip) and T's end.
+            first_t = Some(pz.next_event());
+        }
+        // The gate opens once T has returned or its restart report has come,
+        // whichever came first, so that no build hangs here.
+        drop(hold);
+        (first_s, first_t, t.map(|h| h.join()), flip.join())
+    });
+    assert!(seen(&first_s, GateExclusiveWaiting, NO_KEY), "{first_s:?}");
+    assert_eq!(
+        first_t,
+        Some(Event::Done("T")),
+        "T returned before any `Restarting` fired"
+    );
+    let r_t = r_t.unwrap();
+    assert!(
+        matches!(r_t, Ok(Err(StoreError::Restart(Restart::FlipPending)))),
+        "T answers the restart: {r_t:?}"
+    );
+    // S's flip completes: the epoch moved.
+    assert_eq!(r_s.unwrap().unwrap(), 2);
+    assert_eq!(pool.epoch().unwrap(), 2);
+    // T's answer left X without a frame, and took none.
+    assert_eq!(pool.frame_of(lpid(x)).unwrap(), None);
+    let st = pool.stats().unwrap();
+    assert_eq!((st.free, st.reserved, st.loading, st.orphan), (0, 0, 0, 0));
+    assert_eq!(pool.poison().class(), None);
+    // No restart report was left behind the first event either.
+    assert!(pz.drain().into_iter().all(|e| matches!(e, Event::Done(_))));
+}
+
+/// The fixture of `entry_set_waits_for_mapleaf_latch` and
+/// `entry_set_before_supersede` (card A-4a): `n` 3, `F` 46, fanout 2,
+/// `slot_count` 600, epoch 1. Page `X` = LPID 1 under MapLeaf 0, made,
+/// written once in epoch 1, then dirtied again: its next eviction writes it
+/// to a second home and sets its entry under MapLeaf 0's exclusive latch.
+type DirtyAgain = (Arc<WbFile>, Pool<WbFile, StdPrimitives>, u64);
+
+fn dirty_again_fixture() -> Result<DirtyAgain, StoreError> {
+    let (file, pool) =
+        wb_pool::<StdPrimitives>(46, 2, 600, 1, H_MIN_TEST).map_err(StoreError::Invalid)?;
+    let (x, p) = s3_new_page(&pool, 0xE1)?;
+    if x != 1 {
+        return Err(StoreError::Invalid(format!(
+            "the fixture's page is LPID {x}, not 1"
+        )));
+    }
+    drop(p);
+    evict_out(&pool, lpid(x))?;
+    let first = pool.entry_of(x)?;
+    if first.slot == 0 || first.epoch != 1 {
+        return Err(StoreError::Invalid(format!("X's first home is {first:?}")));
+    }
+    {
+        let p = pin(&pool, lpid(x), &Hold::nothing())?;
+        s3_touch(&pool, &p, 0xE2)?;
+    }
+    Ok((file, pool, x))
+}
+
+/// The slot of the last page write the log records for LPID `x`.
+fn last_home(file: &WbFile, x: u64) -> u64 {
+    file.writes()
+        .into_iter()
+        .rev()
+        .find(|w| w.kind == 3 && w.id == x)
+        .map(|w| w.offset / u64::from(PS))
+        .unwrap_or(0)
+}
+
+/// `entry_set_waits_for_mapleaf_latch` (card A-4a; verdict A-3c's SW-T02,
+/// A-3c-F6: the entry set takes its MapLeaf's latch by try and refuses when
+/// busy). Page `X` made, written once and dirtied again. The controller
+/// pins `MapLeaf(X / 2)` and latches it shared; E evicts `Lpid(X)`: its
+/// entry set's latch request queues on the MapLeaf's latch (`LatchQueued`)
+/// and waits, where a refusal would poison the store. Once E's request is
+/// queued, or E has ended, whichever comes first, the controller releases
+/// its latch; E then sets the entry and finishes. E5's pin of the MapLeaf
+/// fires no `Pinned`, so `LatchQueued` is the first event of E's that the
+/// controller is told of.
+#[test]
+fn entry_set_waits_for_mapleaf_latch() {
+    assert_eq!(min_f(3), 46);
+    let (file, pool, x) = dirty_again_fixture().unwrap();
+    let first_home = pool.entry_of(x).unwrap().slot;
+    let m = pin(&pool, mapleaf(x / 2), &Hold::nothing()).unwrap();
+    let f_m = m.frame();
+    let shared = m.latch_shared().unwrap();
+    let pz = Pauser::new();
+    pool.set_hook(Some(pz.hook()));
+    pz.report(LatchQueued, mapleaf(x / 2));
+    let (first, r_e) = thread::scope(|s| {
+        let e = spawn(s, &pz, "E", || evict(&pool, lpid(x)));
+        // E holds X's exclusive latch and its gate try-hold; no map latch.
+        // It ends at once if its entry set does not wait; else its latch
+        // request queues on the MapLeaf's latch, where the controller's
+        // shared latch holds it.
+        let first = pz.next_event();
+        // Once E's request is queued, or E has ended, whichever came first,
+        // the controller releases its latch.
+        drop(shared);
+        (first, e.join())
+    });
+    drop(m);
+    assert_eq!(
+        first,
+        Event::Seen(LatchQueued, mapleaf(x / 2), f_m),
+        "E's entry set queued on the MapLeaf's latch"
+    );
+    assert!(
+        matches!(&r_e, Ok(Ok(EvictOutcome::Obtained(_)))),
+        "E's eviction: {r_e:?}"
+    );
+    // The entry names the new home, and the page reloads from it.
+    let new_home = last_home(&file, x);
+    assert_ne!(new_home, first_home, "X was written to a second home");
+    assert_eq!(
+        pool.entry_of(x).unwrap().slot,
+        new_home,
+        "the entry names the new home"
+    );
+    assert_eq!(pool.frame_of(lpid(x)).unwrap(), None);
+    assert_eq!(
+        pin_read(&pool, lpid(x)).unwrap().map(|(_, marker)| marker),
+        Some(0xE2)
+    );
+    assert_eq!(pool.poison().class(), None, "the store is not poisoned");
+}
+
+/// `entry_set_before_supersede` (card A-4a; verdict A-3c's OWN-3,
+/// A-3c-F6: E5 supersedes the old home before the entry names the new
+/// one). Page `X` made and written once in epoch 1 (its home `old`), then
+/// dirtied again. A `Pauser` pauses E's eviction of `Lpid(X)` at the first
+/// `LatchTaking` for `MapLeaf(X / 2)` after E's `EvictWrite` for `Lpid(X)`:
+/// the entry set's latch request, where E holds X's latch, its gate
+/// try-hold and a pin on the MapLeaf, and no mutex. At the pause the
+/// controller records `pool.slot_use(old.slot)`, then releases. In the
+/// window before the entry names the new home, the old slot must still be
+/// `Used` (§4.4's item 3: the current map still references it), and it is
+/// freed at once once the entry is set, its epoch being `e`. The mutant
+/// supersedes first: `Free` at the pause. Any later latch request of the
+/// MapLeaf before E ends is recorded too; a correct build makes none.
+#[test]
+fn entry_set_before_supersede() {
+    assert_eq!(min_f(3), 46);
+    let (file, pool, x) = dirty_again_fixture().unwrap();
+    let old = pool.entry_of(x).unwrap();
+    assert_eq!(pool.slot_use(old.slot).unwrap(), SlotUse::Used);
+    let f_x = pool.frame_of(lpid(x)).unwrap();
+    let pz = Pauser::new();
+    pool.set_hook(Some(pz.hook()));
+    pz.pause_at(LatchTaking, mapleaf(x / 2));
+    pz.report(EvictWrite, lpid(x));
+    pz.report(LatchTaking, mapleaf(x / 2));
+    let (events, records, r_e) = thread::scope(|s| {
+        let e = spawn(s, &pz, "E", || evict(&pool, lpid(x)));
+        // Up to E's latch request of the MapLeaf (there it holds X's latch,
+        // its gate try-hold and a pin on the MapLeaf; no map latch, no
+        // mutex), or E's end, whichever comes first.
+        let mut events: Vec<Event> = Vec::new();
+        let mut records: Vec<Option<SlotUse>> = Vec::new();
+        let mut others = 0usize;
+        loop {
+            let ev = pz.next_event();
+            if arrived(&ev, LatchTaking, mapleaf(x / 2)) {
+                events.push(ev);
+                records.push(pool.slot_use(old.slot).ok());
+                break;
+            }
+            let ended = done(&ev, "E");
+            events.push(ev);
+            if ended {
+                break;
+            }
+            others += 1;
+            assert!(others < 16, "an unexpected event: {events:?}");
+        }
+        pz.release_all();
+        // The latch requests of the MapLeaf that follow, until E ends.
+        let mut others = 0usize;
+        loop {
+            let ev = pz.next_event();
+            if seen(&ev, LatchTaking, mapleaf(x / 2)) {
+                events.push(ev);
+                records.push(pool.slot_use(old.slot).ok());
+                continue;
+            }
+            let ended = done(&ev, "E");
+            events.push(ev);
+            if ended {
+                break;
+            }
+            others += 1;
+            assert!(others < 16, "an unexpected event: {events:?}");
+        }
+        (events, records, e.join())
+    });
+    assert_eq!(
+        events.first(),
+        Some(&Event::Seen(EvictWrite, lpid(x), f_x.unwrap())),
+        "E wrote X before its entry set"
+    );
+    assert!(
+        events
+            .get(1)
+            .is_some_and(|e| arrived(e, LatchTaking, mapleaf(x / 2))),
+        "E paused at the entry set's latch request: {events:?}"
+    );
+    assert_eq!(events.last(), Some(&Event::Done("E")));
+    assert_eq!(
+        records,
+        vec![Some(SlotUse::Used)],
+        "the old home is used at the entry set's latch request"
+    );
+    assert!(
+        matches!(&r_e, Ok(Ok(EvictOutcome::Obtained(_)))),
+        "E's eviction: {r_e:?}"
+    );
+    // Once the entry names the new home, the old one is superseded at once:
+    // its epoch is the current one (§4.4).
+    assert_eq!(pool.slot_use(old.slot).unwrap(), SlotUse::Free);
+    let new_home = last_home(&file, x);
+    assert_ne!(new_home, old.slot);
+    assert_eq!(pool.entry_of(x).unwrap().slot, new_home);
+    assert_eq!(pool.poison().class(), None);
 }

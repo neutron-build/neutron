@@ -1162,7 +1162,13 @@ fn lp_alloc(
 /// defects the implementer's review found, an LPID handed out twice in one
 /// call (e) and `next_lpid` left below an LPID taken from it (f); the
 /// bound `1 ≤ n ≤ 64` (g); and the LPID bitmap's growth by adoption, which
-/// keeps its bits (h).
+/// keeps its bits (h). Card A-4a appends verdict A-3c's A-3c-F6 (380b0b3e),
+/// each answer worked out from L1–L3 as above: (i) SW-L02, `next_lpid` at
+/// a held MapLeaf's last LPID, where L3 would hand `next_lpid` out twice;
+/// (j) SW-L07, exactly `n` held candidates beside an emptied held MapLeaf,
+/// which L1 must take where the mutant restarts; (k) SW-B02, a free LPID
+/// under a later MapLeaf in the bitmap's first word, which must not count
+/// as the emptied held MapLeaf's candidate.
 #[test]
 fn lpid_held_scripts() {
     let taken = |lpids: &[u64], pinned: &[u64]| LpAnswer::Taken {
@@ -1312,6 +1318,142 @@ fn lpid_held_scripts() {
         assert_eq!(lp_alloc(&pool, 64, &[]).unwrap(), restart(3, &[]), "(g) 64");
         assert_eq!(pool.lpid_stats().unwrap(), stats(6, 0), "(g)");
     }
+    // (i) SW-L02 (card A-4a; A-3c-F6): MapLeafs 3 and 4 made, `next_lpid` 6
+    // at the held MapLeaf 3's first LPID, with 7 its last. One asked: L1
+    // counts 6 and 7 as free under the held MapLeaf, and takes 6, pinning
+    // nothing new. Three asked: 7 is the one candidate left, so L3 adds the
+    // LPIDs from `next_lpid` on past it, 8 and 9 under MapLeaf 4, which it
+    // pins. `fresh_start` past L1's candidate at `next_lpid` is what keeps
+    // 7 from being handed out twice; `next_lpid` passes every LPID taken.
+    {
+        let (_file, pool) = lp_fixture().unwrap();
+        s3_make_mapleaf(&pool, 3).unwrap();
+        s3_make_mapleaf(&pool, 4).unwrap();
+        let _h3 = pin(&pool, mapleaf(3), &Hold::nothing()).unwrap();
+        assert_eq!(pool.lpid_stats().unwrap(), stats(6, 0), "(i): the fixture");
+        assert_eq!(lp_alloc(&pool, 1, &[3]).unwrap(), taken(&[6], &[]), "(i)");
+        assert_eq!(pool.lpid_stats().unwrap(), stats(7, 0), "(i): 6 taken");
+        assert_eq!(
+            lp_alloc(&pool, 3, &[3]).unwrap(),
+            taken(&[7, 8, 9], &[4]),
+            "(i): 7 once"
+        );
+        assert_eq!(pool.lpid_stats().unwrap(), stats(10, 0), "(i)");
+        for x in [6u64, 7, 8, 9] {
+            assert!(!pool.lpid_is_free(x).unwrap(), "(i): LPID {x} taken");
+        }
+    }
+    // (j) SW-L07 (card A-4a; A-3c-F6): LPID 1 free under MapLeaf 0, which
+    // is held, beside MapLeaf 2, held and left with no free LPID. One asked
+    // and one candidate: L1 takes 1 and pins nothing new; the emptied
+    // MapLeaf 2 restarts only when the candidates are fewer than `n`.
+    {
+        let (_file, pool) = lp_fixture().unwrap();
+        pool.release_lpid(1).unwrap();
+        let _h0 = pin(&pool, mapleaf(0), &Hold::nothing()).unwrap();
+        let _h2 = pin(&pool, mapleaf(2), &Hold::nothing()).unwrap();
+        assert_eq!(
+            lp_alloc(&pool, 1, &[0, 2]).unwrap(),
+            taken(&[1], &[]),
+            "(j)"
+        );
+        assert_eq!(pool.lpid_stats().unwrap(), stats(6, 0), "(j)");
+        assert!(!pool.lpid_is_free(1).unwrap(), "(j): LPID 1 taken");
+        assert_eq!(pool.poison().class(), None, "(j)");
+    }
+    // (k) SW-B02 (card A-4a; A-3c-F6): LPID 5 free, under MapLeaf 2, in the
+    // bitmap's first word with the LPIDs of MapLeaf 1 (2 and 3, both
+    // taken), which is held. MapLeaf 1 has no candidate: nothing is taken
+    // under a MapLeaf the caller does not hold, and the restart names the
+    // MapLeaf of the lowest free LPID, 2, and drops 1. LPID 5 stays free.
+    {
+        let (_file, pool) = lp_fixture().unwrap();
+        pool.release_lpid(5).unwrap();
+        let _h1 = pin(&pool, mapleaf(1), &Hold::nothing()).unwrap();
+        assert_eq!(lp_alloc(&pool, 1, &[1]).unwrap(), restart(2, &[1]), "(k)");
+        assert_eq!(pool.lpid_stats().unwrap(), stats(6, 1), "(k)");
+        assert!(pool.lpid_is_free(5).unwrap(), "(k): LPID 5 still free");
+        assert!(
+            !pool.lpid_is_free(2).unwrap() && !pool.lpid_is_free(3).unwrap(),
+            "(k)"
+        );
+        assert_eq!(pool.poison().class(), None, "(k)");
+    }
+}
+
+/// `leaf_past_cover_unmapped` (card A-4a; verdict A-3c's SW-C06, A-3c-F6:
+/// `leaf_parent` takes `i == cover` as covered). `n` 1, `F` 18, fanout 2,
+/// `slot_count` 600, epoch 1. MapLeaf 0 made by `s3_new_page` and written
+/// (its LPID page evicted, then `MapLeaf(0)`, so that it has a home): the
+/// fresh map's root is one level-1 MapInner covering MapLeafs 0 and 1. A
+/// pin of MapLeaf 2, one past the root's cover, is `Unmapped`, and nothing
+/// is marked: the map does not cover it, and no path through slot 0 loads
+/// MapLeaf 0's home under MapLeaf 2's name. The mutant descends through
+/// slot 0 and loads MapLeaf 0's home: `Corrupt` from the id check.
+#[test]
+fn leaf_past_cover_unmapped() {
+    assert_eq!(min_f(1), 18);
+    let (file, pool) = wb_pool::<StdPrimitives>(18, 2, 600, 1, H_MIN_TEST).unwrap();
+    let (x, p) = s3_new_page(&pool, 0xD1).unwrap();
+    assert_eq!(x, 1);
+    drop(p);
+    evict_out(&pool, lpid(x)).unwrap();
+    evict_out(&pool, mapleaf(0)).unwrap();
+    // MapLeaf 0 has a home: its parent's ref names the slot it was written to.
+    let home = pool.latch_leaf_parent(0).unwrap().leaf_ref();
+    assert_ne!(home.slot, 0, "MapLeaf 0 has a home");
+    assert_eq!(home.epoch, 1);
+    assert_eq!(
+        home_in_log(&file, 6, 0),
+        Some(home.slot),
+        "the parent's ref names MapLeaf 0's home"
+    );
+    assert_eq!(
+        pool.map_shape().unwrap(),
+        nucleus_store::buf::MapShape {
+            root_level: 1,
+            inners: 1
+        }
+    );
+    assert_eq!(pool.leaf_parent_id(0).unwrap(), Some(0));
+    assert_eq!(pool.leaf_parent_id(1).unwrap(), Some(0));
+
+    // The pins past the cover: MapLeaf 2, and LPID 5, which lies under it.
+    for key in [mapleaf(2), lpid(5)] {
+        let ctx = format!("{key:?}");
+        let (free_before, reads_before) = (pool.stats().unwrap().free, file.reads().len());
+        let got = pool.pin_page(key, &Hold::nothing());
+        assert!(
+            matches!(&got, Ok(PinOutcome::Unmapped)),
+            "{ctx}: expected Unmapped, got {got:?}"
+        );
+        assert_eq!(pool.poison().class(), None, "{ctx}: nothing is marked");
+        assert_eq!(pool.frame_of(key).unwrap(), None, "{ctx}: no frame is left");
+        assert_eq!(
+            pool.stats().unwrap().free,
+            free_before,
+            "{ctx}: the free list"
+        );
+        assert_eq!(file.reads().len(), reads_before, "{ctx}: no slot is read");
+    }
+
+    // The diagnostic says the same: the map does not cover MapLeaf 2.
+    assert_eq!(
+        pool.leaf_parent_id(2).unwrap(),
+        None,
+        "MapLeaf 2 is not covered"
+    );
+
+    // Once the map is grown for MapLeaf 2, its pin finds the page.
+    s3_make_mapleaf(&pool, 2).unwrap();
+    assert_eq!(pool.map_shape().unwrap().root_level, 2);
+    // The level-1 MapInner of leaves 2 and 3: index 1.
+    assert_eq!(pool.leaf_parent_id(2).unwrap(), Some(1));
+    assert!(matches!(
+        pool.pin_page(mapleaf(2), &Hold::nothing()).unwrap(),
+        PinOutcome::Pinned(_)
+    ));
+    assert_eq!(pool.poison().class(), None);
 }
 
 /// `release_step6_pending_refused` (card A-3c, Work 4, S5; the implementer's

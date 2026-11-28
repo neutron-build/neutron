@@ -1,6 +1,7 @@
 // Provenance (card A-0): nucleus/v3/spikes/e0-btree/src/page.rs at 7ccd1cff8ef926f95a240b15d4b9c6a346251efe lines 1-849.
 // Seed copy; the spike file stays the E0 evidence record (PLAN-v3 §9 A-0).
 // Edits (card A-2): new §3.1 page header, seal/verify and §3.2 size limits; the slotted body moved under it (offsets, u32 free pointers), E0's constants replaced, A-0-F2's checked subtractions, a u16 fit check in compact; unit tests rebuilt.
+// Edits (card A-4a): A-2-F1's and A-2-F2's refusals (compact on overlapping cells, header on a Leaf's right-child field, leaf_cell's checked sum); `init_body` and the splits' and rebuilds' `reset_body`, which keep a page's identity (§3.3); `leaf_cell_cost`, `inner_cell_cost`, `shortest_separator` (§6.4), `leaf_split_at`, `inner_rebuild` and `inner_split_list`, the helpers the tree's writer (A-4a-B, A-4a-C) calls. Every pub function A-2 wrote keeps its signature and behaviour, the two refusals and the kept identity aside.
 #![deny(clippy::indexing_slicing)]
 //! The page header (S-STORE §3.1), the check of a page read through a
 //! reference (§3.3, I-INTEGRITY), the size limits (§3.2, I-KEY-SIZE), and
@@ -75,6 +76,35 @@
 //!   that both halves can always accept one more maximum-size cell; the
 //!   separator of a leaf split is the first key of the right page (card
 //!   X-0 Work 5), and an inner split moves its middle separator up.
+//!
+//! Card A-4a adds, each rule quoting S-STORE:
+//! - P-LAYOUT, completed (A-2-F1, A-2-F2; verdict A-2, finding (a) and
+//!   judgment call 6): [`compact`] refuses cells that overlap, before it
+//!   writes a byte of the page, since cells that do not overlap "sum to at
+//!   most the cell area" and so never make `cur < free_end`; [`header`]
+//!   refuses a Leaf whose right-child field (bytes 36..44) is not 0, since
+//!   the B+tree header's table says "0 in a Leaf"; [`leaf_cell`]'s length
+//!   sum is checked, "so a 32-bit build cannot overflow".
+//! - P-SEPARATOR (§6.4): the split separator is "the shortest byte string
+//!   `s` with `last(left) < s ≤ first(right)`". [`shortest_separator`]
+//!   gives it for `a < b`: `b`'s prefix one byte past the longest common
+//!   prefix of `a` and `b`, since a shorter string is a prefix of both and
+//!   so not above `a`. [`leaf_split`] keeps card A-2's separator (the right
+//!   page's first key); [`leaf_split_at`] splits at a chosen cell count and
+//!   returns the shortest separator, as the tree's split will (§6.4 "may
+//!   fall inside a group, so `s` may include ts bytes").
+//! - P-IDENTITY (§3.3: the header `id` and `epoch` are what the next read
+//!   of the page compares): a split or a rebuild never changes a page's
+//!   `id`, `epoch` or `crc`. [`init_body`] and the private `reset_body` the
+//!   splits and rebuilds use write the kind, the reserved bytes and an
+//!   empty B+tree body, and leave those three fields as they are.
+//!   [`init`] is unchanged: a fresh buffer gets `id` 0 and `epoch` 0.
+//! - P-SPLIT over a cell list (for the tree's writer, cards A-4a-B and
+//!   A-4a-C): [`leaf_cell_cost`] and [`inner_cell_cost`] are the checked
+//!   costs a cell's slot included; [`inner_rebuild`] writes an Inner page
+//!   from a list in strictly ascending separator order and answers `false`,
+//!   the page untouched, when the list does not fit; [`inner_split_list`]
+//!   is [`inner_split`] over a list, with A-2's balance.
 //!
 //! The seed writes its pages with `id` 0, `epoch` 0 and `crc` 0 and never
 //! seals or verifies them; A-3a and A-3c call [`seal`] and [`verify`]
@@ -489,6 +519,10 @@ pub struct Header {
 /// Parse and validate the header (P-PARSE, P-LAYOUT): the page header
 /// through [`read_header`], whose kind must be 3 (Leaf) or 4 (Inner), then
 /// the B+tree header after it.
+///
+/// Card A-4a (A-2-F2): a Leaf whose right-child field (bytes 36..44) is
+/// not 0 is `Corrupt`. The B+tree header's table says "right-most child
+/// page id (inner pages; 0 in a leaf)", and nothing reads a leaf's field.
 pub fn header(buf: &[u8]) -> Result<Header, StoreError> {
     let len = buf.len();
     let kind = match read_header(buf)?.kind {
@@ -508,6 +542,9 @@ pub fn header(buf: &[u8]) -> Result<Header, StoreError> {
     let free_start = u32_rd(buf, FREE_START_AT)? as usize;
     let free_end = u32_rd(buf, FREE_END_AT)? as usize;
     let right_child = PageId(u64_rd(buf, RIGHT_CHILD_AT)?);
+    if kind == PageKind::Leaf && right_child.0 != 0 {
+        return Err(corrupt("a Leaf's right-most child field is not 0"));
+    }
     if HEADER + SLOT * nslots > free_start {
         return Err(corrupt("slot array overlaps the cell area"));
     }
@@ -544,6 +581,14 @@ pub fn init(buf: &mut [u8], kind: PageKind) -> Result<(), StoreError> {
     };
     u32_wr(buf, CRC_AT, 0)?;
     write_header(buf, k, 0, 0)?;
+    write_empty_body(buf, len)
+}
+
+/// Write the B+tree body header of an empty page (card A-2's table): `nslots`
+/// 0, reserved 0, `free_start` 44, `free_end` `len`, right-most child 0. The
+/// page header (bytes 0..24) is not touched. `len` must be an allowed page
+/// size, which every caller has checked.
+fn write_empty_body(buf: &mut [u8], len: usize) -> Result<(), StoreError> {
     u16_wr(buf, NSLOTS_AT, 0)?;
     u16_wr(buf, BODY_RESERVED_AT, 0)?;
     u32_wr(buf, FREE_START_AT, HEADER as u32)?;
@@ -551,6 +596,106 @@ pub fn init(buf: &mut [u8], kind: PageKind) -> Result<(), StoreError> {
     u32_wr(buf, FREE_END_AT, len as u32)?;
     u64_wr(buf, RIGHT_CHILD_AT, 0)?;
     Ok(())
+}
+
+/// Make `buf` an empty page of the given kind, keeping its identity
+/// (S-STORE §3.1, §3.3; card A-4a): write the page header's `kind` (3 or 4),
+/// zero its `flags` and reserved bytes (5..8 and 20..24), and write an empty
+/// B+tree body (`nslots` 0, reserved 0, `free_start` 44, `free_end` the page
+/// length, right child 0). The header's `crc`, `id` and `epoch` are left as
+/// they are: a page read through a reference is checked against them (§3.3),
+/// so a body written into a page keeps the page's name. The tree calls this
+/// on a page that the pool's `create` made (zeroed, its header written),
+/// where [`init`] would write `id` 0 and `epoch` 0 over the page's own.
+///
+/// A body change leaves the `crc` stale until the page is sealed; that is
+/// true of every write here ([`seal`] is the writer's last step).
+///
+/// # Errors
+/// [`StoreError::Invalid`] if the page's length is not one of
+/// `meta::PAGE_SIZES`; the page is then unchanged.
+pub fn init_body(buf: &mut [u8], kind: PageKind) -> Result<(), StoreError> {
+    reset_body(buf, kind)
+}
+
+/// What [`init_body`] does, which the splits and the rebuilds use on both
+/// pages (card A-4a): the right page's preparation and the rebuilds' first
+/// step, so that a split never resets a page's `id` or `epoch` (§3.3's
+/// check at the page's next read).
+fn reset_body(buf: &mut [u8], kind: PageKind) -> Result<(), StoreError> {
+    let len = buf.len();
+    if !is_page_len(len) {
+        return Err(StoreError::Invalid(format!(
+            "a page of {len} bytes is not an allowed page size"
+        )));
+    }
+    let k = match kind {
+        PageKind::Leaf => Kind::Leaf,
+        PageKind::Inner => Kind::Inner,
+    };
+    // These codec writes are `Invalid` past the buffer's end; an allowed
+    // page length holds every field, so none can fail here.
+    put_u8(buf, KIND_AT, k as u8)?;
+    put_u8(buf, FLAGS_AT, 0)?;
+    put_u16(buf, RESERVED_U16_AT, 0)?;
+    put_u32(buf, RESERVED_U32_AT, 0)?;
+    write_empty_body(buf, len)
+}
+
+/// The bytes a leaf cell of a `klen`-byte key and a `vlen`-byte value takes
+/// on its page, its slot included (card A-4a; the slotted body's layout,
+/// §3.1): `SLOT + LEAF_HDR + klen + vlen`, the same sum [`leaf_insert`]
+/// and [`leaf_split`] budget.
+///
+/// # Errors
+/// [`StoreError::Invalid`] if the sum passes `usize` (a caller's bug: no
+/// page holds such a cell).
+pub fn leaf_cell_cost(klen: usize, vlen: usize) -> Result<usize, StoreError> {
+    SLOT.checked_add(LEAF_HDR)
+        .and_then(|c| c.checked_add(klen))
+        .and_then(|c| c.checked_add(vlen))
+        .ok_or_else(|| StoreError::Invalid("a leaf cell's cost passed usize".into()))
+}
+
+/// The bytes an inner cell of a `klen`-byte separator take on its page, its
+/// slot included (card A-4a; §3.1): `SLOT + INNER_HDR + klen`, the same sum
+/// [`inner_insert`] and [`inner_split`] budget.
+///
+/// # Errors
+/// [`StoreError::Invalid`] if the sum passes `usize` (a caller's bug: no
+/// page holds such a cell).
+pub fn inner_cell_cost(klen: usize) -> Result<usize, StoreError> {
+    SLOT.checked_add(INNER_HDR)
+        .and_then(|c| c.checked_add(klen))
+        .ok_or_else(|| StoreError::Invalid("an inner cell's cost passed usize".into()))
+}
+
+/// The split separator of `a` and `b` (S-STORE §6.4): "the shortest byte
+/// string `s` with `last(left) < s ≤ first(right)`", for `a = last(left)`
+/// and `b = first(right)`. It is `b`'s prefix of length `p + 1`, where `p`
+/// is the length of the longest common prefix of `a` and `b`.
+///
+/// Why that is the shortest (card A-4a): `s` begins with the `p` bytes `a`
+/// and `b` share and then takes `b`'s next byte, where `a` is either one
+/// byte smaller or already ended, so `a < s`; and `s` is a prefix of `b`,
+/// so `s ≤ b`. Any shorter `s'` with `s' ≤ b` is a prefix of those same `p`
+/// bytes, so also a prefix of `a`, so `s' ≤ a`. Under N3 = (b) a separator
+/// may fall inside a version group, so it may include ts bytes (§6.4).
+///
+/// # Errors
+/// [`StoreError::Invalid`] unless `a < b`.
+pub fn shortest_separator(a: &[u8], b: &[u8]) -> Result<Vec<u8>, StoreError> {
+    if !(a < b) {
+        return Err(StoreError::Invalid(format!(
+            "the shortest separator of two keys needs a < b, for keys of {} and {} bytes",
+            a.len(),
+            b.len()
+        )));
+    }
+    let p = a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count();
+    // `p + 1 ≤ b.len()`: were all of `b` the common prefix, `a` would hold
+    // it and more, or be `b`, and neither is below `b`.
+    Ok(b.iter().take(p + 1).copied().collect())
 }
 
 /// The page kind.
@@ -573,6 +718,10 @@ pub fn slot(buf: &[u8], i: usize) -> Result<(usize, usize), StoreError> {
 }
 
 /// Leaf cell `i` as `(key, value)` byte strings.
+///
+/// Card A-4a (A-2-F2): the cell's length sum is checked, so that on a 32-bit
+/// target, where a `vlen` near `u32::MAX` could pass `usize`, the sum is
+/// `Corrupt` and never an arithmetic overflow.
 pub fn leaf_cell(buf: &[u8], i: usize) -> Result<(&[u8], &[u8]), StoreError> {
     let (off, len) = slot(buf, i)?;
     let cell = buf
@@ -580,14 +729,20 @@ pub fn leaf_cell(buf: &[u8], i: usize) -> Result<(&[u8], &[u8]), StoreError> {
         .ok_or_else(|| corrupt("cell out of bounds"))?;
     let klen = u16_rd(cell, 0)? as usize;
     let vlen = u32_rd(cell, 2)? as usize;
-    if LEAF_HDR + klen + vlen != len {
+    let key_end = LEAF_HDR
+        .checked_add(klen)
+        .ok_or_else(|| corrupt("leaf cell length mismatch"))?;
+    let total = key_end
+        .checked_add(vlen)
+        .ok_or_else(|| corrupt("leaf cell length mismatch"))?;
+    if total != len {
         return Err(corrupt("leaf cell length mismatch"));
     }
     let key = cell
-        .get(LEAF_HDR..LEAF_HDR + klen)
+        .get(LEAF_HDR..key_end)
         .ok_or_else(|| corrupt("key out of bounds"))?;
     let val = cell
-        .get(LEAF_HDR + klen..LEAF_HDR + klen + vlen)
+        .get(key_end..total)
         .ok_or_else(|| corrupt("value out of bounds"))?;
     Ok((key, val))
 }
@@ -929,6 +1084,15 @@ fn has_room(buf: &[u8], need: usize) -> Result<bool, StoreError> {
 /// The running subtraction is checked (card X-0-F4 Work 3): overlapping
 /// slots can sum past the page size, which is [`StoreError::Corrupt`],
 /// never an arithmetic panic (P-PARSE). On error the page is unmodified.
+///
+/// Card A-4a (A-2-F1): cells that lie inside the cell area but overlap each
+/// other are refused too, still before any byte of the page is written. A
+/// correct store never writes such a page (its inserts carve from `free_end`
+/// down and its splits and compactions lay cells out contiguously), but
+/// damaged bytes that pass §3.3's CRC can describe one, and compacting it
+/// would write over the slot array or the page header. Cells that do not
+/// overlap fill at most the cell area, so their compacted top `cur` is never
+/// below `free_end`; `cur < free_end` is the overlap.
 pub fn compact(buf: &mut [u8]) -> Result<(), StoreError> {
     let h = header(buf)?;
     let ps = buf.len();
@@ -960,6 +1124,13 @@ pub fn compact(buf: &mut [u8]) -> Result<(), StoreError> {
             .ok_or_else(|| corrupt("compaction target out of bounds"))?;
         dst.copy_from_slice(src);
     }
+    // Every cell is placed in the scratch copy and no page byte is written
+    // yet (A-2-F1): refuse the overlap before the copy back.
+    if cur < h.free_end {
+        return Err(corrupt(
+            "the page's cells overlap: they fill more than the cell area",
+        ));
+    }
     let cell_area = scratch
         .get(cur..)
         .ok_or_else(|| corrupt("compaction scratch out of bounds"))?;
@@ -987,23 +1158,13 @@ type LeafBytes = (Vec<u8>, Vec<u8>);
 /// An inner cell lifted out of a page.
 type InnerBytes = (PageId, Vec<u8>);
 
-/// Split a full leaf, including the pending insert `(key, value)` that did
-/// not fit, into `left` (rewritten) and `right` (uninitialized).
-///
-/// Both pages end up non-empty; every cell including the pending one lands
-/// on exactly one side. Returns the separator, which is **the first key of
-/// the right page** (card X-0 Work 5; the SPLIT-OFF-BY-ONE mutation of the
-/// card's evidence list is exactly this choice being wrong).
-///
-/// The split point minimises the byte difference between the halves, which
-/// keeps P-SPLIT satisfiable: each side's cost stays near half the total
-/// and the page always had room for the cells it keeps plus the pending
-/// one, since the pre-split total was below capacity.
-pub fn leaf_split(
-    left: &mut [u8],
-    right: &mut [u8],
+/// `left`'s leaf cells with the pending insert at its sorted position: what
+/// [`leaf_split`] and [`leaf_split_at`] split (card A-2's collection, which
+/// card A-4a shares between them, with the same refusals in the same order).
+fn leaf_cells_with_pending(
+    left: &[u8],
     pending: (&[u8], &[u8]),
-) -> Result<Vec<u8>, StoreError> {
+) -> Result<Vec<LeafBytes>, StoreError> {
     if header(left)?.kind != PageKind::Leaf {
         return Err(corrupt("leaf_split on an inner page"));
     }
@@ -1018,17 +1179,43 @@ pub fn leaf_split(
         Err(p) => p,
     };
     cells.insert(pos, (pending.0.to_vec(), pending.1.to_vec()));
-    let n = cells.len();
-    if n < 2 {
+    if cells.len() < 2 {
         return Err(corrupt("leaf split with fewer than two cells"));
     }
-    let costs: Vec<usize> = cells
-        .iter()
-        .map(|(k, v)| SLOT + LEAF_HDR + k.len() + v.len())
-        .collect();
+    Ok(cells)
+}
+
+/// Split a full leaf, including the pending insert `(key, value)` that did
+/// not fit, into `left` (rewritten) and `right` (uninitialized).
+///
+/// Both pages end up non-empty; every cell including the pending one lands
+/// on exactly one side. Returns the separator, which is **the first key of
+/// the right page** (card X-0 Work 5; the SPLIT-OFF-BY-ONE mutation of the
+/// card's evidence list is exactly this choice being wrong).
+///
+/// The split point minimises the byte difference between the halves, which
+/// keeps P-SPLIT satisfiable: each side's cost stays near half the total
+/// and the page always had room for the cells it keeps plus the pending
+/// one, since the pre-split total was below capacity.
+///
+/// Card A-4a: behaviour and separator are card A-2's. Each page keeps the
+/// `id`, `epoch` and `crc` its header carries, `right`'s included, so a
+/// tree passes a right page whose header was already written. The tree's own
+/// split, which chooses its point and returns the shortest separator
+/// (§6.4), is [`leaf_split_at`].
+pub fn leaf_split(
+    left: &mut [u8],
+    right: &mut [u8],
+    pending: (&[u8], &[u8]),
+) -> Result<Vec<u8>, StoreError> {
+    let cells = leaf_cells_with_pending(left, pending)?;
+    let mut costs: Vec<usize> = Vec::with_capacity(cells.len());
+    for (k, v) in cells.iter() {
+        costs.push(leaf_cell_cost(k.len(), v.len())?);
+    }
     // m = number of cells kept on the left; both sides must be non-empty.
-    let m = split_at_half(&costs, 1, n - 1)?;
-    init(right, PageKind::Leaf)?;
+    let m = split_at_half(&costs, 1, costs.len() - 1)?;
+    reset_body(right, PageKind::Leaf)?;
     rebuild_leaf(left, cells.iter().take(m))?;
     rebuild_leaf(right, cells.iter().skip(m))?;
     let sep = cells
@@ -1038,12 +1225,58 @@ pub fn leaf_split(
     Ok(sep)
 }
 
+/// [`leaf_split`] at a chosen point (card A-4a; S-STORE §6.4): the `m` first
+/// of the cells with the pending one stay on `left` and the rest go to
+/// `right`. The separator returned is the shortest one, what
+/// [`shortest_separator`] gives for `last(left)` and `first(right)`, where
+/// [`leaf_split`] returns the right page's first key.
+///
+/// Each page keeps the `id`, `epoch` and `crc` its header carries, `right`'s
+/// included (§3.3).
+///
+/// # Errors
+/// [`StoreError::Corrupt`] as [`leaf_split`] gives it; [`StoreError::Invalid`]
+/// unless `1 ≤ m < n`, `n` the cells with the pending one (so that both
+/// pages end up non-empty): nothing is then written.
+pub fn leaf_split_at(
+    left: &mut [u8],
+    right: &mut [u8],
+    pending: (&[u8], &[u8]),
+    m: usize,
+) -> Result<Vec<u8>, StoreError> {
+    let cells = leaf_cells_with_pending(left, pending)?;
+    let n = cells.len();
+    if m == 0 || m >= n {
+        return Err(StoreError::Invalid(format!(
+            "a leaf split keeps 1 to {} cells on the left, not {m}",
+            n - 1
+        )));
+    }
+    reset_body(right, PageKind::Leaf)?;
+    rebuild_leaf(left, cells.iter().take(m))?;
+    rebuild_leaf(right, cells.iter().skip(m))?;
+    let last_left = cells
+        .get(m - 1)
+        .map(|(k, _)| k.as_slice())
+        .ok_or_else(|| corrupt("split point out of range"))?;
+    let first_right = cells
+        .get(m)
+        .map(|(k, _)| k.as_slice())
+        .ok_or_else(|| corrupt("split point out of range"))?;
+    // The cells are in strictly ascending key order (the leaf's and the
+    // pending one at its sorted position), so `last_left < first_right`.
+    shortest_separator(last_left, first_right)
+}
+
 /// Split a full inner page, including the pending `(child, sep)` cell that
 /// did not fit, into `left` (rewritten) and `right` (uninitialized).
 ///
 /// The separator at the split point moves up (returned); its child becomes
 /// the right-most child of the left page; the old right-most child carries
 /// over to the right page. Both sides keep at least one cell.
+///
+/// Card A-4a: the cell list with the pending one is split by
+/// [`inner_split_list`]; behaviour and errors are card A-2's.
 pub fn inner_split(
     left: &mut [u8],
     right: &mut [u8],
@@ -1066,14 +1299,17 @@ pub fn inner_split(
         }
     }
     cells.insert(pos, (pending.0, pending.1.to_vec()));
-    let n = cells.len();
-    if n < 3 {
-        return Err(corrupt("inner split with fewer than three cells"));
-    }
-    let costs: Vec<usize> = cells
-        .iter()
-        .map(|(_, k)| SLOT + INNER_HDR + k.len())
-        .collect();
+    inner_split_list(left, right, &cells, h.right_child)
+}
+
+/// The cell of an inner split that moves up (card A-2's balance, which
+/// card A-4a shares between [`inner_split`] and [`inner_split_list`]): the
+/// index `s` in `1..=n − 2` minimising the byte difference `|left − right|`
+/// with `left = sum(costs[..s])`, `right = sum(costs[s + 1..])`, the first
+/// such index on a tie. Both sides keep at least one cell. Called with at
+/// least three costs, which [`inner_split_list`] checks.
+fn inner_split_point(costs: &[usize]) -> usize {
+    let n = costs.len();
     let total: usize = costs.iter().sum();
     // s = cells kept on the left; cells[s] moves up; cells[s+1..] go right.
     // s ranges 1..=n-2 so both sides keep at least one cell.
@@ -1091,16 +1327,93 @@ pub fn inner_split(
         }
         prefix += costs.get(i).copied().unwrap_or(0);
     }
-    let s = best;
+    best
+}
+
+/// [`inner_split`] over a given cell list (card A-4a, for the tree's split,
+/// which assembles the list itself): `cells` are all the cells with the
+/// pending one in separator order, and `rightmost` the right-most child the
+/// page being split had. The list is split by card A-2's balance; the middle
+/// separator is returned and moves up; its child becomes `left`'s right-most
+/// child and `rightmost` becomes `right`'s. Both sides keep at least one
+/// cell. Each page keeps the `id`, `epoch` and `crc` its header carries
+/// (§3.3).
+///
+/// # Errors
+/// [`StoreError::Corrupt`] with fewer than three cells (nothing is then
+/// written), or from the rebuild of a side whose separators are not in
+/// ascending order; [`StoreError::Invalid`] for a page of a length outside
+/// `meta::PAGE_SIZES`.
+pub fn inner_split_list(
+    left: &mut [u8],
+    right: &mut [u8],
+    cells: &[(PageId, Vec<u8>)],
+    rightmost: PageId,
+) -> Result<Vec<u8>, StoreError> {
+    if cells.len() < 3 {
+        return Err(corrupt("inner split with fewer than three cells"));
+    }
+    let mut costs: Vec<usize> = Vec::with_capacity(cells.len());
+    for (_, sep) in cells {
+        costs.push(inner_cell_cost(sep.len())?);
+    }
+    let s = inner_split_point(&costs);
     let (up_child, up_sep) = cells
         .get(s)
         .map(|(c, k)| (*c, k.clone()))
         .ok_or_else(|| corrupt("inner split point out of range"))?;
-    let old_right = h.right_child;
-    init(right, PageKind::Inner)?;
+    reset_body(right, PageKind::Inner)?;
     rebuild_inner(left, cells.iter().take(s), up_child)?;
-    rebuild_inner(right, cells.iter().skip(s + 1), old_right)?;
+    rebuild_inner(right, cells.iter().skip(s + 1), rightmost)?;
     Ok(up_sep)
+}
+
+/// Rewrite `buf` as an Inner page holding `cells` and the right-most child
+/// `rightmost` (card A-4a; for the tree's stable root, S-STORE §6.3: "rewrite
+/// the root as an inner page with two children"). The page keeps the `id`,
+/// `epoch` and `crc` its header carries (§3.3), whatever kind it was: a root
+/// Leaf becomes an Inner page under the same name.
+///
+/// The separators must be in strictly ascending order, which is checked
+/// before any byte is written. The answer is `false`, with the page
+/// byte-for-byte unchanged, when the cells do not fit the page, so that a
+/// caller can choose another split point.
+///
+/// # Errors
+/// [`StoreError::Corrupt`] for a list not in strictly ascending separator
+/// order (I-TREE, §6.1), nothing written; [`StoreError::Invalid`] for a page
+/// of a length outside `meta::PAGE_SIZES`, nothing written.
+pub fn inner_rebuild(
+    buf: &mut [u8],
+    cells: &[(PageId, Vec<u8>)],
+    rightmost: PageId,
+) -> Result<bool, StoreError> {
+    let len = buf.len();
+    if !is_page_len(len) {
+        return Err(StoreError::Invalid(format!(
+            "a page of {len} bytes is not an allowed page size"
+        )));
+    }
+    let out_of_order = cells
+        .iter()
+        .zip(cells.iter().skip(1))
+        .any(|(a, b)| a.1 >= b.1);
+    if out_of_order {
+        return Err(corrupt("inner rebuild out of order"));
+    }
+    let mut need = 0usize;
+    for (_, sep) in cells {
+        need = need
+            .checked_add(inner_cell_cost(sep.len())?)
+            .ok_or_else(|| StoreError::Invalid("an inner page's cells passed usize".into()))?;
+    }
+    // A cell of a list that fits is at most the usable bytes, below 65536,
+    // so its offset and length fit their u16 slot fields.
+    if need > usable(len) {
+        return Ok(false);
+    }
+    rebuild_inner(buf, cells.iter(), rightmost)?;
+    Ok(true)
 }
 
 /// Pick `m` (cells for the left page) in `[lo, hi]` minimising the byte
@@ -1128,12 +1441,14 @@ fn split_at_half(costs: &[usize], lo: usize, hi: usize) -> Result<usize, StoreEr
     Ok(best)
 }
 
-/// Rebuild a leaf page from cells that arrive in ascending key order.
+/// Rebuild a leaf page from cells that arrive in ascending key order,
+/// keeping the page's `id`, `epoch` and `crc` (card A-4a: `reset_body`, not
+/// [`init`]).
 fn rebuild_leaf<'a, I>(buf: &mut [u8], cells: I) -> Result<(), StoreError>
 where
     I: Iterator<Item = &'a LeafBytes>,
 {
-    init(buf, PageKind::Leaf)?;
+    reset_body(buf, PageKind::Leaf)?;
     for (k, v) in cells {
         let pos = match leaf_find(buf, k)? {
             Ok(_) => return Err(corrupt("duplicate key in rebuild")),
@@ -1147,12 +1462,13 @@ where
 }
 
 /// Rebuild an inner page from cells that arrive in ascending separator
-/// order, plus its right-most child.
+/// order, plus its right-most child, keeping the page's `id`, `epoch` and
+/// `crc` (card A-4a: `reset_body`, not [`init`]).
 fn rebuild_inner<'a, I>(buf: &mut [u8], cells: I, rightmost: PageId) -> Result<(), StoreError>
 where
     I: Iterator<Item = &'a InnerBytes>,
 {
-    init(buf, PageKind::Inner)?;
+    reset_body(buf, PageKind::Inner)?;
     let mut last: Option<Vec<u8>> = None;
     for (child, sep) in cells {
         if let Some(l) = last.as_deref()

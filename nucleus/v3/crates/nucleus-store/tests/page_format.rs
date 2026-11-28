@@ -131,14 +131,19 @@ fn oracle_map_ok(page: &[u8], f: usize, level: u8, index: u64) -> bool {
 
 /// The slotted body's B+tree header judged from raw bytes (card A-2's
 /// table): `Some((kind byte, nslots, free_start, free_end))` exactly when
-/// the page header decodes with kind 3 or 4, bytes 26..28 are zero and
-/// `44 + 4·nslots ≤ free_start ≤ free_end ≤ len`.
+/// the page header decodes with kind 3 or 4, bytes 26..28 are zero,
+/// `44 + 4·nslots ≤ free_start ≤ free_end ≤ len`, and (card A-4a, A-2-F2:
+/// the same table's "0 in a Leaf") a Leaf's right-child bytes 36..44 are
+/// zero. That last clause makes the oracle stricter by exactly the refusal
+/// `header` gained; without it `fuzz_slotted` reported a disagreement on
+/// every mutated Leaf whose bytes 36..44 a random overwrite had set.
 fn oracle_slotted(page: &[u8]) -> Option<(u8, usize, usize, usize)> {
     let (_, kind, _, _) = oracle_header(page)?;
     let nslots = usize::from(u16::from_le_bytes([page[24], page[25]]));
     let free_start = le_u32(page, 28) as usize;
     let free_end = le_u32(page, 32) as usize;
     ((kind == 3 || kind == 4)
+        && (kind == 4 || page[36..44] == [0; 8])
         && page[26..28] == [0, 0]
         && 44 + 4 * nslots <= free_start
         && free_start <= free_end
@@ -1065,6 +1070,632 @@ fn slotted_every_page_size() {
 }
 
 // ---------------------------------------------------------------------------
+// The slotted body's refusals and the tree's page helpers (card A-4a)
+// ---------------------------------------------------------------------------
+
+/// A Leaf of 8192 bytes whose three slots name the same `len` bytes at
+/// offset 200: each cell lies inside `[free_end, len)` with `free_end` 200,
+/// so `header` accepts the page and `slot` each cell, and the three overlap.
+fn overlapping_cells_page(len: usize) -> Result<Vec<u8>, StoreError> {
+    let mut p = vec![0u8; 8192];
+    page::init(&mut p, PageKind::Leaf)?;
+    p[24..26].copy_from_slice(&3u16.to_le_bytes());
+    p[28..32].copy_from_slice(&((44 + 3 * 4) as u32).to_le_bytes());
+    p[32..36].copy_from_slice(&200u32.to_le_bytes());
+    for i in 0..3 {
+        p[44 + 4 * i..44 + 4 * i + 2].copy_from_slice(&200u16.to_le_bytes());
+        p[44 + 4 * i + 2..44 + 4 * i + 4].copy_from_slice(&(len as u16).to_le_bytes());
+    }
+    p[200..200 + len].copy_from_slice(&patterned(len));
+    Ok(p)
+}
+
+/// A-2-F1 (card A-4a; verdict A-2, finding (a)): three overlapping cells at
+/// offset 200 of an 8192-byte Leaf, of 2716, 2727, 2730 and 2700 bytes each,
+/// the gate's four probes. Each is refused with `Corrupt`, byte for byte
+/// unchanged. Three of 2716 fill the page's usable bytes (their compacted
+/// top is 44, the slot array's); three of 2727 and of 2730 would write over
+/// the page header; three of 2700 leave 92 bytes, where the unguarded
+/// compaction laid the cells out and returned `Ok`. Non-overlapping cells
+/// fill at most the cell area, so their top is never below `free_end`.
+/// Mutant COMPACT-OVERLAP-UNGUARDED.
+#[test]
+fn compact_overlapping_cells() {
+    for len in [2716usize, 2727, 2730, 2700] {
+        let ctx = format!("three cells of {len} bytes at 200");
+        let mut p = overlapping_cells_page(len).unwrap();
+        // The fixture: a page and cells every reader accepts, one by one.
+        assert_eq!(page::header(&p).unwrap().nslots, 3, "{ctx}: header");
+        for i in 0..3 {
+            assert_eq!(page::slot(&p, i).unwrap(), (200, len), "{ctx}: slot {i}");
+        }
+        let before = p.clone();
+        expect_any_corrupt(page::compact(&mut p), &ctx);
+        assert_eq!(p, before, "{ctx}: a refused compaction changed the page");
+    }
+}
+
+/// A-2-F2 (card A-4a; verdict A-2, judgment call 6): the B+tree header's
+/// table says "right-most child page id (inner pages; 0 in a leaf)". At
+/// every page size, an `init`ed Leaf with any one bit of bytes 36..44 set
+/// is `Corrupt` from `header`, and so from the readers that go through it;
+/// an Inner page with the same bit set is a page whose right-most child is
+/// that value. Mutant LEAF-RIGHT-CHILD-UNCHECKED.
+///
+/// This file's raw-byte oracle `oracle_slotted` carries the same Leaf rule
+/// (card A-4a, ESCALATE 1's fix), so `fuzz_slotted` holds `header` to it on
+/// every mutated Leaf.
+#[test]
+fn leaf_right_child_nonzero() {
+    for ps in SIZES {
+        for bit in 0..64 {
+            let v = 1u64 << bit;
+            let ctx = format!("{ps} bytes, bit {bit}");
+            let mut leaf = vec![0u8; ps];
+            page::init(&mut leaf, PageKind::Leaf).unwrap();
+            leaf[36..44].copy_from_slice(&v.to_le_bytes());
+            expect_any_corrupt(page::header(&leaf), &format!("{ctx}: Leaf, header"));
+            expect_any_corrupt(page::free_bytes(&leaf), &format!("{ctx}: Leaf, free_bytes"));
+            expect_any_corrupt(page::slot(&leaf, 0), &format!("{ctx}: Leaf, slot"));
+            let mut inner = vec![0u8; ps];
+            page::init(&mut inner, PageKind::Inner).unwrap();
+            inner[36..44].copy_from_slice(&v.to_le_bytes());
+            let h = page::header(&inner).unwrap();
+            assert_eq!(
+                (h.kind, h.nslots, h.right_child),
+                (PageKind::Inner, 0, PageId(v)),
+                "{ctx}: Inner"
+            );
+            assert_eq!(page::right_child(&inner).unwrap(), PageId(v), "{ctx}");
+        }
+    }
+}
+
+/// `init_body` keeps a page's identity (card A-4a; S-STORE §3.1, §3.3): at
+/// every page size, over a header `write_header` wrote with an id and an
+/// epoch and any `crc`, it leaves bytes 0..4 and 8..20 as they were, writes
+/// the kind it is asked for, the reserved bytes 0 and an empty B+tree body,
+/// and leaves the rest of the page alone; `header` then accepts the page
+/// with no slot. A length outside `PAGE_SIZES` is `Invalid` and writes
+/// nothing. Mutants on `reset_body` (REBUILD-RESETS-IDENTITY among them).
+#[test]
+fn init_body_keeps_identity() {
+    const ID: u64 = 0x0102_0304_0506_0708;
+    const EPOCH: u32 = 9;
+    const CRC: u32 = 0xDEAD_BEEF;
+    for ps in SIZES {
+        for (kind, kb) in [(PageKind::Leaf, 3u8), (PageKind::Inner, 4)] {
+            let ctx = format!("{ps} bytes, {kind:?}");
+            let mut p = patterned(ps);
+            page::write_header(&mut p, Kind::Leaf, ID, EPOCH).unwrap();
+            p[..4].copy_from_slice(&CRC.to_le_bytes());
+            let before = p.clone();
+            page::init_body(&mut p, kind).unwrap();
+            assert_eq!(p[..4], CRC.to_le_bytes(), "{ctx}: crc @0 kept");
+            assert_eq!(p[4], kb, "{ctx}: kind @4");
+            assert_eq!(p[5..8], [0; 3], "{ctx}: flags and reserved @5");
+            assert_eq!(p[8..16], ID.to_le_bytes(), "{ctx}: id @8 kept");
+            assert_eq!(p[16..20], EPOCH.to_le_bytes(), "{ctx}: epoch @16 kept");
+            assert_eq!(p[20..24], [0; 4], "{ctx}: reserved @20");
+            assert_eq!(p[24..44], init_bytes(ps, kb)[24..44], "{ctx}: body");
+            assert_eq!(p[44..], before[44..], "{ctx}: the rest untouched");
+            let h = page::header(&p).unwrap();
+            assert_eq!(
+                (h.kind, h.nslots, h.free_start, h.free_end, h.right_child),
+                (kind, 0, 44, ps, PageId(0)),
+                "{ctx}: header"
+            );
+            assert_eq!(
+                page::read_header(&p).unwrap(),
+                PageHeader {
+                    crc: CRC,
+                    kind: Kind::from_byte(kb).unwrap(),
+                    id: ID,
+                    epoch: EPOCH,
+                },
+                "{ctx}: page header"
+            );
+        }
+    }
+    for len in BAD_LENS {
+        let mut p = patterned(len);
+        let before = p.clone();
+        expect_invalid(
+            page::init_body(&mut p, PageKind::Leaf),
+            &format!("{len} bytes"),
+        );
+        assert_eq!(
+            p, before,
+            "{len} bytes: a refused init_body changed the page"
+        );
+    }
+}
+
+/// A page's identity as its header carries it: `(crc field, id, epoch)`.
+fn identity(p: &[u8]) -> Result<(Vec<u8>, u64, u32), StoreError> {
+    let h = page::read_header(p)?;
+    Ok((p[..4].to_vec(), h.id, h.epoch))
+}
+
+/// `write_header` over a patterned page, then a `crc` field of its own, so
+/// that all three identity fields are non-zero and no two are alike.
+fn named_page(ps: usize, kind: Kind, id: u64, epoch: u32, crc: u8) -> Result<Vec<u8>, StoreError> {
+    let mut p = patterned(ps);
+    page::write_header(&mut p, kind, id, epoch)?;
+    p[..4].fill(crc);
+    Ok(p)
+}
+
+/// Splits and rebuilds keep a page's identity (card A-4a Work 1.4; S-STORE
+/// §3.3: the next read of a page compares its `id` and `epoch` to the
+/// reference): `leaf_split_at`, `inner_split` and `inner_split_list` on pages
+/// whose headers carry ids 7 and 8 and epoch 3 leave both pages' `crc`, `id`
+/// and `epoch` as they were, the right page's included, and split the cells
+/// as they say. Mutant REBUILD-RESETS-IDENTITY.
+#[test]
+fn split_keeps_identity() {
+    const EPOCH: u32 = 3;
+    for ps in SIZES {
+        let ctx = format!("{ps} bytes");
+        let (id_left, id_right) = (7u64, 8u64);
+        let (crc_left, crc_right) = (0xC1u8, 0xC2u8);
+        let val = |b: u8| vec![b; 30];
+
+        // A leaf of five cells, and the pending one after them: six cells,
+        // of which `leaf_split_at` keeps 3 on the left.
+        let mut lf = vec![0u8; ps];
+        page::init(&mut lf, PageKind::Leaf).unwrap();
+        let mut leaf_cells: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        for i in 0..5u32 {
+            let (k, v) = (ckey(2 * i, 20), val(i as u8));
+            let pos = page::leaf_find(&lf, &k).unwrap().unwrap_err();
+            assert!(page::leaf_insert(&mut lf, pos, &k, &v).unwrap(), "{ctx}");
+            leaf_cells.push((k, v));
+        }
+        let pending = (ckey(9, 20), val(0xEE));
+        leaf_cells.push(pending.clone());
+        {
+            let (mut left, mut right) = (
+                named_page(ps, Kind::Leaf, id_left, EPOCH, crc_left).unwrap(),
+                named_page(ps, Kind::Leaf, id_right, EPOCH, crc_right).unwrap(),
+            );
+            // The left page's body is the leaf's.
+            left[24..].copy_from_slice(&lf[24..]);
+            let (want_left, want_right) = (identity(&left).unwrap(), identity(&right).unwrap());
+            let sep =
+                page::leaf_split_at(&mut left, &mut right, (&pending.0, &pending.1), 3).unwrap();
+            assert_eq!(identity(&left).unwrap(), want_left, "{ctx}: leaf, left");
+            assert_eq!(identity(&right).unwrap(), want_right, "{ctx}: leaf, right");
+            assert_eq!(
+                (
+                    page::header(&left).unwrap().nslots,
+                    page::header(&right).unwrap().nslots
+                ),
+                (3, 3),
+                "{ctx}: leaf, three cells each"
+            );
+            for (page, cells) in [(&left, &leaf_cells[..3]), (&right, &leaf_cells[3..])] {
+                for (i, (k, v)) in cells.iter().enumerate() {
+                    assert_eq!(
+                        page::leaf_cell(page, i).unwrap(),
+                        (k.as_slice(), v.as_slice()),
+                        "{ctx}: leaf, cell {i}"
+                    );
+                }
+            }
+            // The shortest separator of the cells at the split, ckey(4) and
+            // ckey(6): the counter's four bytes, one past the three they share.
+            assert_eq!(sep, 6u32.to_be_bytes().to_vec(), "{ctx}: separator");
+        }
+        // A split point that leaves a page empty is the caller's bug: nothing
+        // is then written. Six cells with the pending one: `m` is 1 to 5.
+        for m in [0usize, 6, 7] {
+            let (mut left, mut right) = (
+                named_page(ps, Kind::Leaf, id_left, EPOCH, crc_left).unwrap(),
+                named_page(ps, Kind::Inner, id_right, EPOCH, crc_right).unwrap(),
+            );
+            left[24..].copy_from_slice(&lf[24..]);
+            let (before_left, before_right) = (left.clone(), right.clone());
+            expect_invalid(
+                page::leaf_split_at(&mut left, &mut right, (&pending.0, &pending.1), m),
+                &format!("{ctx}: m = {m}"),
+            );
+            assert_eq!(
+                (left, right),
+                (before_left, before_right),
+                "{ctx}: m = {m}: a refused split changed a page"
+            );
+        }
+
+        // An inner page of four cells and a right-most child, and the
+        // pending cell between the second and the third.
+        let rc = PageId(0xF1E2_D3C4_B5A6_9788);
+        let child_of = |i: u64| PageId(0xA1B2_C3D4_E5F6_0000 + i);
+        let base: Vec<(PageId, Vec<u8>)> = (0..4u64)
+            .map(|i| (child_of(i), ckey(u32::try_from(i).unwrap(), 20)))
+            .collect();
+        let mut between = ckey(1, 20);
+        *between.last_mut().unwrap() = 0x34;
+        let inner_pending = (child_of(9), between);
+        let mut inner_cells = base.clone();
+        inner_cells.insert(2, inner_pending.clone());
+        for via_split in [true, false] {
+            let (mut left, mut right) = (
+                named_page(ps, Kind::Inner, id_left, EPOCH, crc_left).unwrap(),
+                named_page(ps, Kind::Inner, id_right, EPOCH, crc_right).unwrap(),
+            );
+            // The left page's body: an empty one over the header just
+            // written, then the four cells through `inner_insert`.
+            left[24..44].copy_from_slice(&init_bytes(ps, 4)[24..44]);
+            for (i, (child, sep)) in base.iter().enumerate() {
+                assert!(
+                    page::inner_insert(&mut left, i, *child, sep).unwrap(),
+                    "{ctx}: inner fixture"
+                );
+            }
+            page::set_right_child(&mut left, rc).unwrap();
+            let (want_left, want_right) = (identity(&left).unwrap(), identity(&right).unwrap());
+            let up = if via_split {
+                page::inner_split(&mut left, &mut right, (inner_pending.0, &inner_pending.1))
+            } else {
+                page::inner_split_list(&mut left, &mut right, &inner_cells, rc)
+            }
+            .unwrap();
+            let what = if via_split {
+                "inner_split"
+            } else {
+                "inner_split_list"
+            };
+            assert_eq!(identity(&left).unwrap(), want_left, "{ctx}: {what}, left");
+            assert_eq!(
+                identity(&right).unwrap(),
+                want_right,
+                "{ctx}: {what}, right"
+            );
+            // The cell that moved up, and where each side starts.
+            let s = inner_cells
+                .iter()
+                .position(|(_, k)| k.as_slice() == up.as_slice())
+                .unwrap();
+            assert!(
+                (1..inner_cells.len() - 1).contains(&s),
+                "{ctx}: {what}, split point"
+            );
+            let (hl, hr) = (page::header(&left).unwrap(), page::header(&right).unwrap());
+            assert_eq!(
+                (hl.nslots, hr.nslots, hl.right_child, hr.right_child),
+                (s, inner_cells.len() - s - 1, inner_cells[s].0, rc),
+                "{ctx}: {what}, cells and children"
+            );
+            for (page, cells) in [(&left, &inner_cells[..s]), (&right, &inner_cells[s + 1..])] {
+                for (i, (child, sep)) in cells.iter().enumerate() {
+                    assert_eq!(
+                        page::inner_cell(page, i).unwrap(),
+                        (*child, sep.as_slice()),
+                        "{ctx}: {what}, cell {i}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// The inner page's helpers over a cell list (card A-4a): `inner_rebuild`
+/// and `inner_split_list` at every page size. `inner_rebuild` of a list that
+/// fits gives a page whose cells and right child read back as the list, with
+/// the page's identity kept; of one that does not fit it answers `false`
+/// with the page byte for byte unchanged; of an out-of-order list it is
+/// `Corrupt`, nothing written. `inner_split_list` of an overfull list leaves
+/// every cell on exactly one side or moved up, both sides non-empty, keys in
+/// order. Mutant INNER-LIST-UNORDERED.
+#[test]
+fn inner_list_helpers() {
+    for ps in SIZES {
+        let (kmax, u) = (page::k_max(ps), page::usable(ps));
+        let ctx = format!("{ps} bytes");
+        let child_of = |i: usize| PageId(0xA1B2_C3D4_E5F6_0000 + i as u64);
+        let rc = PageId(0xF1E2_D3C4_B5A6_9788);
+        // The cost of a list, by the test's own sum: a slot and a 10-byte
+        // cell header per cell, then the separators.
+        let cost =
+            |cells: &[(PageId, Vec<u8>)]| cells.iter().map(|(_, k)| 14 + k.len()).sum::<usize>();
+
+        // A leaf root's page, named: `inner_rebuild` makes it an Inner page
+        // under the same name.
+        let root = || named_page(ps, Kind::Leaf, 42, 7, 0x7B).unwrap();
+        let read_back = |p: &[u8], cells: &[(PageId, Vec<u8>)]| {
+            assert_eq!(
+                page::header(p).unwrap().nslots,
+                cells.len(),
+                "{ctx}: nslots"
+            );
+            for (i, (child, sep)) in cells.iter().enumerate() {
+                assert_eq!(
+                    page::inner_cell(p, i).unwrap(),
+                    (*child, sep.as_slice()),
+                    "{ctx}: cell {i}"
+                );
+            }
+            assert_eq!(page::right_child(p).unwrap(), rc, "{ctx}: right child");
+        };
+
+        // (0) The costs the tree budgets with: a leaf cell's is its slot, its
+        // 6-byte header, its key and its value; an inner cell's is its slot,
+        // its 10-byte header and its separator. The maximum cells are A-2's
+        // (`LIMITS`), and no cost passes `usize`.
+        for [ps, _, _, k, v, leaf, inner] in LIMITS {
+            assert_eq!(page::leaf_cell_cost(k, v).unwrap(), leaf, "{ps} bytes");
+            assert_eq!(page::inner_cell_cost(k).unwrap(), inner, "{ps} bytes");
+            assert_eq!(page::max_leaf_cost(ps), leaf, "{ps} bytes");
+            assert_eq!(page::max_inner_cost(ps), inner, "{ps} bytes");
+        }
+        assert_eq!(page::leaf_cell_cost(334, 669).unwrap(), 4 + 6 + 334 + 669);
+        assert_eq!(page::inner_cell_cost(334).unwrap(), 4 + 10 + 334);
+        expect_invalid(
+            page::leaf_cell_cost(usize::MAX, 1),
+            "a leaf cost past usize",
+        );
+        expect_invalid(
+            page::leaf_cell_cost(1, usize::MAX),
+            "a leaf cost past usize",
+        );
+        expect_invalid(
+            page::inner_cell_cost(usize::MAX),
+            "an inner cost past usize",
+        );
+
+        // (a) Eleven maximum separators, the most that fit.
+        let eleven: Vec<(PageId, Vec<u8>)> = (0..11)
+            .map(|i| (child_of(i), ckey(i as u32, kmax)))
+            .collect();
+        assert_eq!(cost(&eleven), 11 * page::max_inner_cost(ps), "{ctx}");
+        // (b) Twelve cells that fill the page exactly, and the same list one
+        // byte longer: the one that does not fit.
+        let (n, overhead) = (12usize, 14 * 12);
+        let (base, extra) = ((u - overhead) / n, (u - overhead) % n);
+        assert!(base < kmax, "{ctx}: the fixture's separators are legal");
+        let full: Vec<(PageId, Vec<u8>)> = (0..n)
+            .map(|i| (child_of(i), ckey(i as u32, base + usize::from(i < extra))))
+            .collect();
+        assert_eq!(cost(&full), u, "{ctx}: the full list");
+        let mut over = full.clone();
+        let last = over.last_mut().unwrap();
+        last.1.push(0x35);
+        assert_eq!(cost(&over), u + 1, "{ctx}: the list one byte over");
+
+        for cells in [&eleven, &full] {
+            let mut p = root();
+            let want = identity(&p).unwrap();
+            assert!(page::inner_rebuild(&mut p, cells, rc).unwrap(), "{ctx}");
+            assert_eq!(identity(&p).unwrap(), want, "{ctx}: identity kept");
+            assert_eq!(page::read_header(&p).unwrap().kind, Kind::Inner, "{ctx}");
+            read_back(&p, cells);
+            // A rebuilt page is contiguous: what is left is its free space.
+            assert_eq!(
+                page::free_bytes(&p).unwrap(),
+                u - cost(cells),
+                "{ctx}: free"
+            );
+        }
+        // (c) The list that does not fit: `false`, the page unchanged.
+        {
+            let mut p = root();
+            let before = p.clone();
+            assert!(!page::inner_rebuild(&mut p, &over, rc).unwrap(), "{ctx}");
+            assert_eq!(p, before, "{ctx}: a refused rebuild changed the page");
+            // Twelve maximum separators do not fit either.
+            let twelve: Vec<(PageId, Vec<u8>)> = (0..12)
+                .map(|i| (child_of(i), ckey(i as u32, kmax)))
+                .collect();
+            assert!(cost(&twelve) > u, "{ctx}");
+            assert!(!page::inner_rebuild(&mut p, &twelve, rc).unwrap(), "{ctx}");
+            assert_eq!(p, before, "{ctx}: a refused rebuild changed the page");
+        }
+        // (d) No cell: an Inner page with the right-most child only.
+        {
+            let mut p = root();
+            assert!(page::inner_rebuild(&mut p, &[], rc).unwrap(), "{ctx}");
+            read_back(&p, &[]);
+        }
+        // (e) Not strictly ascending: refused, nothing written.
+        {
+            let (mut up, mut same) = (full.clone(), full.clone());
+            up.swap(0, 1);
+            same[1].1 = same[0].1.clone();
+            let mut tail = full.clone();
+            tail.last_mut().unwrap().1 = tail[0].1.clone();
+            let reversed: Vec<(PageId, Vec<u8>)> = full.iter().rev().cloned().collect();
+            for cells in [&up, &same, &tail, &reversed] {
+                let mut p = root();
+                let before = p.clone();
+                expect_any_corrupt(page::inner_rebuild(&mut p, cells, rc), &ctx);
+                assert_eq!(p, before, "{ctx}: a refused rebuild changed the page");
+            }
+        }
+        // (f) A page of a length outside PAGE_SIZES.
+        for len in BAD_LENS {
+            let mut p = patterned(len);
+            let before = p.clone();
+            expect_invalid(
+                page::inner_rebuild(&mut p, &eleven, rc),
+                &format!("{len} bytes"),
+            );
+            assert_eq!(p, before, "{len} bytes: a refused rebuild changed the page");
+        }
+
+        // (g) `inner_split_list` of an overfull list: twelve maximum
+        // separators, with a right-most child.
+        let twelve: Vec<(PageId, Vec<u8>)> = (0..12)
+            .map(|i| (child_of(i), ckey(i as u32, kmax)))
+            .collect();
+        for cells in [&twelve, &over] {
+            let (mut left, mut right) = (
+                named_page(ps, Kind::Inner, 7, 3, 0xC1).unwrap(),
+                named_page(ps, Kind::Inner, 8, 3, 0xC2).unwrap(),
+            );
+            let (want_left, want_right) = (identity(&left).unwrap(), identity(&right).unwrap());
+            let up = page::inner_split_list(&mut left, &mut right, cells, rc).unwrap();
+            assert_eq!(identity(&left).unwrap(), want_left, "{ctx}: split, left");
+            assert_eq!(identity(&right).unwrap(), want_right, "{ctx}: split, right");
+            // The cell that moved up is one of the list's, not an end one.
+            let s = cells
+                .iter()
+                .position(|(_, k)| k.as_slice() == up.as_slice())
+                .unwrap_or_else(|| panic!("{ctx}: the separator that moved up is not in the list"));
+            assert!((1..cells.len() - 1).contains(&s), "{ctx}: split point {s}");
+            let (hl, hr) = (page::header(&left).unwrap(), page::header(&right).unwrap());
+            assert_eq!(
+                (hl.nslots, hr.nslots, hl.right_child, hr.right_child),
+                (s, cells.len() - s - 1, cells[s].0, rc),
+                "{ctx}: every cell on one side or moved up, both sides non-empty"
+            );
+            for (page, part) in [(&left, &cells[..s]), (&right, &cells[s + 1..])] {
+                for (i, (child, sep)) in part.iter().enumerate() {
+                    assert_eq!(
+                        page::inner_cell(page, i).unwrap(),
+                        (*child, sep.as_slice()),
+                        "{ctx}: split, cell {i}"
+                    );
+                }
+                // Keys in order on the page, and on the right of what moved up.
+                for i in 1..page::header(page).unwrap().nslots {
+                    assert!(
+                        page::inner_cell(page, i - 1).unwrap().1
+                            < page::inner_cell(page, i).unwrap().1,
+                        "{ctx}: split, separators in order"
+                    );
+                }
+            }
+            assert!(
+                page::inner_cell(&left, s - 1).unwrap().1 < up.as_slice()
+                    && up.as_slice() < page::inner_cell(&right, 0).unwrap().1,
+                "{ctx}: what moved up lies between the sides"
+            );
+        }
+        // (h) Fewer than three cells: no split, both pages unchanged.
+        for keep in [0usize, 1, 2] {
+            let cells: Vec<(PageId, Vec<u8>)> = twelve.iter().take(keep).cloned().collect();
+            let (mut left, mut right) = (root(), named_page(ps, Kind::Inner, 8, 3, 0xC2).unwrap());
+            let (before_left, before_right) = (left.clone(), right.clone());
+            expect_any_corrupt(
+                page::inner_split_list(&mut left, &mut right, &cells, rc),
+                &ctx,
+            );
+            assert_eq!(
+                (left, right),
+                (before_left, before_right),
+                "{ctx}: {keep} cells"
+            );
+        }
+    }
+}
+
+/// A small generator for the test's own keys (card A-4a: SplitMix64, so the
+/// pairs are the same on every run).
+struct Rng(u64);
+
+impl Rng {
+    /// The next 64 random bits.
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    /// A random byte of `alphabet`.
+    fn byte(&mut self, alphabet: &[u8]) -> u8 {
+        alphabet[(self.next() % alphabet.len() as u64) as usize]
+    }
+}
+
+/// Whether `s` separates `a` from `b` (S-STORE §6.4): `a < s ≤ b`.
+fn separates(a: &[u8], s: &[u8], b: &[u8]) -> bool {
+    a < s && s <= b
+}
+
+/// The test's own oracle for a shortest separator: `s` separates `a` from
+/// `b`, and no proper prefix of `s` does.
+fn is_shortest_separator(a: &[u8], s: &[u8], b: &[u8]) -> bool {
+    separates(a, s, b) && (0..s.len()).all(|l| !separates(a, &s[..l], b))
+}
+
+/// `shortest_separator` (card A-4a; S-STORE §6.4: "the shortest byte string
+/// `s` with `last(left) < s ≤ first(right)`"): the card's directed cases,
+/// with what the function gives for each; the two refusals; and 2,000 pairs
+/// from a fixed-seed generator, checked against the test's own oracle, which
+/// asks only what §6.4 says. Mutant SEP-NOT-SHORTEST (the larger key whole,
+/// which separates in every directed case but is shortest in none but the
+/// 334-byte one, and is caught by the pairs and by `("a", "abc")`).
+#[test]
+fn shortest_separator_cases() {
+    // A 334-byte pair differing in its last byte only: all 334 are needed.
+    let mut long_b = vec![0x41u8; 334];
+    *long_b.last_mut().unwrap() = 0x42;
+    let long_a = vec![0x41u8; 334];
+    let cases: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = vec![
+        (b"a".to_vec(), b"b".to_vec(), b"b".to_vec()),
+        (b"abc".to_vec(), b"abd".to_vec(), b"abd".to_vec()),
+        (b"ab".to_vec(), b"abc".to_vec(), b"abc".to_vec()),
+        (
+            vec![0x61, 0x62, 0x00],
+            vec![0x61, 0x62, 0x01],
+            vec![0x61, 0x62, 0x01],
+        ),
+        (vec![0x61, 0xFF], b"b".to_vec(), b"b".to_vec()),
+        // Not in the card's list, and the one directed case where the larger
+        // key whole is no separator: its prefix "ab" is the shortest.
+        (b"a".to_vec(), b"abc".to_vec(), b"ab".to_vec()),
+        (long_a, long_b.clone(), long_b.clone()),
+    ];
+    for (a, b, want) in &cases {
+        assert!(a < b, "the fixture: {a:?} < {b:?}");
+        assert_eq!(
+            page::shortest_separator(a, b).unwrap(),
+            *want,
+            "for {a:?} and {b:?}"
+        );
+        assert!(
+            is_shortest_separator(a, want, b),
+            "oracle for {a:?} and {b:?}"
+        );
+    }
+    for (a, b) in [
+        (b"b".to_vec(), b"a".to_vec()),
+        (b"a".to_vec(), b"a".to_vec()),
+    ] {
+        expect_invalid(page::shortest_separator(&a, &b), "unless a < b");
+    }
+    // 2,000 pairs: keys of 0 to 40 bytes from three alphabets, the second
+    // built to share a prefix of any length with the first.
+    let alphabets: [&[u8]; 3] = [
+        &(0u8..=255).collect::<Vec<u8>>(),
+        &[0x00, 0x01, 0x61, 0xFE, 0xFF],
+        &[0x00, 0x01],
+    ];
+    let mut rng = Rng(0x0A4A_0001_0000_0001);
+    let mut pairs = 0usize;
+    while pairs < 2000 {
+        let alphabet = alphabets[(rng.next() % 3) as usize];
+        let a: Vec<u8> = (0..rng.next() % 41).map(|_| rng.byte(alphabet)).collect();
+        let shared = rng.next() % (a.len() as u64 + 1);
+        let mut b: Vec<u8> = a[..shared as usize].to_vec();
+        b.extend((0..rng.next() % 41).map(|_| rng.byte(alphabet)));
+        if a == b {
+            continue;
+        }
+        pairs += 1;
+        let (a, b) = if a < b { (a, b) } else { (b, a) };
+        let s = page::shortest_separator(&a, &b).unwrap();
+        assert!(
+            is_shortest_separator(&a, &s, &b),
+            "for {a:?} and {b:?}: {s:?}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
 // map.rs: positions, geometry, map pages
 // ---------------------------------------------------------------------------
 
@@ -1632,7 +2263,8 @@ fn fuzz_map(data: &[u8]) -> Result<(), String> {
 /// `header` agrees with the raw-byte oracle, and `slot`, `leaf_cell` and
 /// `inner_cell` for every slot `header` admits, `free_bytes`,
 /// `hole_bytes`, `is_safe`, `leaf_find`, `inner_route` and `compact` on a
-/// copy each return `Ok` or `Corrupt`.
+/// copy each return `Ok` or `Corrupt`. A compaction that returns `Ok`
+/// leaves a page `header` accepts (card A-4a, A-2-F1).
 fn fuzz_slotted(data: &[u8]) -> Result<(), String> {
     let page = fit(data, 4096);
     fn ok_or_corrupt<T: std::fmt::Debug>(
@@ -1679,7 +2311,16 @@ fn fuzz_slotted(data: &[u8]) -> Result<(), String> {
     ok_or_corrupt("leaf_find", page::leaf_find(&page, &page[100..120]))?;
     ok_or_corrupt("inner_route", page::inner_route(&page, &page[200..230]))?;
     let mut copy = page.clone();
-    ok_or_corrupt("compact", page::compact(&mut copy))
+    let compacted = page::compact(&mut copy);
+    let compact_ok = compacted.is_ok();
+    ok_or_corrupt("compact", compacted)?;
+    if compact_ok {
+        // Card A-4a (A-2-F1): `compact` returning `Ok` implies `header` is
+        // `Ok` on the copy.
+        page::header(&copy)
+            .map_err(|e| format!("compact returned Ok but header refuses the copy: {e:?}"))?;
+    }
+    Ok(())
 }
 
 /// Every target on one page; `tail` is the 24 reference bytes `fuzz_verify`
