@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # Provenance (card A-1a): nucleus/v2/scripts/check-api-surface.sh at 187cb226a9bf57ab2a7ba6b2b90fb28cdaf27c6b.
-# Card A-1a-B-F2 hardened it after verdicts/A-1a-B.md (its bypass table).
+# Card A-1a-B-F2 hardened it after verdicts/A-1a-B.md (its bypass table) and
+# added --self-test.
 # Standard-tier code may use only the allowlisted public API of the core crates
 # nucleus-store, nucleus-env, nucleus-am and nucleus-txn (PLAN-v3 §6.1). Allowlist: api-allowlist.txt.
 #
-#   check-api-surface.sh   the lint, on this workspace (nucleus/v3)
+#   check-api-surface.sh              the lint, on this workspace (nucleus/v3)
+#   check-api-surface.sh --self-test  the lint's own test, on fixtures in a temp dir
 #
 # Scope: every .rs file under crates/ except the core crates below and the
 # paths in CORE_PATHS. New crates are in scope by default.
@@ -36,8 +38,9 @@ real=$(cd "$here/.." && pwd)
 # CORE_PATHS only, so the S-editable rest of those crates is still linted.
 core_crates="nucleus-store nucleus-env nucleus-am nucleus-txn"
 
-# xtask CMD...: the lint's parser, built from this workspace, by the command
-# the step always ran. (A caller in another directory names the workspace.)
+# xtask CMD...: the lint's parser, built from this workspace. In this
+# workspace it is the command the step always ran; the self-test runs the lint
+# on a fixture, so there the workspace is named.
 xtask() {
   if [ "$PWD" = "$real" ]; then
     cargo run -q -p xtask -- "$@"
@@ -137,7 +140,389 @@ lint_body() {
   xtask api-surface ${args[@]+"${args[@]}"} ${core_src[@]+"${core_src[@]}"} -- api-allowlist.txt ${files[@]+"${files[@]}"}
 }
 
+# --- self-test ---------------------------------------------------------------
+# The lint's own test (card A-1a-B-F2): a throwaway workspace per case, and
+# the real `lint` through the real xtask. It needs cargo (it builds xtask, and
+# reads each fixture's manifests as the lint does) and no network. It prints
+# one line per case, `ok   api-surface self-test: NAME` or `FAIL …` with the
+# lint's output indented under it, then `api-surface: self-test: N case(s), M
+# failed`, and exits 1 if M is not 0.
+
+# fx: a fresh fixture workspace in $st_case: a root manifest, a CORE_PATHS, an
+# empty allowlist and fake core crates shaped like the real ones (nucleus-am
+# has no CORE_PATHS line, as the real one until B-00).
+fx() {
+  local c
+  rm -rf "$st_case"
+  mkdir -p "$st_case/crates"
+  # Members: the crates under crates/. A crate under spikes/ or bench/ is a
+  # path dependency of a case's crate, never a member the rules read.
+  printf '[workspace]\nresolver = "3"\nmembers = ["crates/*"]\n' >"$st_case/Cargo.toml"
+  printf 'crates/nucleus-store/\ncrates/nucleus-env/\napi-allowlist.txt\n' >"$st_case/CORE_PATHS"
+  : >"$st_case/api-allowlist.txt"
+  for c in nucleus-store nucleus-env nucleus-am; do
+    mkdir -p "$st_case/crates/$c/src"
+    printf '[package]\nname = "%s"\nversion = "0.1.0"\nedition = "2024"\n' "$c" >"$st_case/crates/$c/Cargo.toml"
+    printf 'pub fn f() -> u8 { 1 }\n' >"$st_case/crates/$c/src/lib.rs"
+  done
+  cat >"$st_case/crates/nucleus-env/src/lib.rs" <<'R'
+pub trait Env {
+    fn read(&self) -> u8;
+}
+R
+  cat >"$st_case/crates/nucleus-store/src/lib.rs" <<'R'
+pub mod page {
+    pub const SLOT: usize = 4;
+}
+pub mod tree;
+pub use tree::BTree;
+R
+  cat >"$st_case/crates/nucleus-store/src/tree.rs" <<'R'
+pub struct BTree {
+    root: u64,
+}
+impl BTree {
+    pub fn new() -> Self {
+        Self { root: 0 }
+    }
+    pub fn open(root: u64) -> Self {
+        Self { root }
+    }
+    pub const CAP: usize = 16;
+    pub async fn load() -> u64 {
+        0
+    }
+    pub(crate) fn hidden() {}
+    fn private() {}
+    pub fn root_page(&self) -> u64 {
+        fn nested() -> u64 {
+            9
+        }
+        self.root + nested()
+    }
+}
+impl core::fmt::Debug for BTree {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        Ok(())
+    }
+}
+R
+}
+
+# std LIB_RS [MANIFEST-LINE...]: the standard-tier crate crates/zz-std, which
+# depends on nucleus-store and nucleus-env by path, with LIB_RS as its source
+# and the MANIFEST-LINEs appended to its manifest.
+std() {
+  local line
+  mkdir -p "$st_case/crates/zz-std/src"
+  cat >"$st_case/crates/zz-std/Cargo.toml" <<'T'
+[package]
+name = "zz-std"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+nucleus-store = { path = "../nucleus-store" }
+nucleus-env = { path = "../nucleus-env" }
+T
+  for line in "${@:2}"; do printf '%s\n' "$line" >>"$st_case/crates/zz-std/Cargo.toml"; done
+  printf '%s\n' "$1" >"$st_case/crates/zz-std/src/lib.rs"
+}
+
+# allow ENTRY...: entries for the fixture's allowlist.
+allow() { printf '%s\n' "$@" >>"$st_case/api-allowlist.txt"; }
+
+# shim DIR NAME PATH-TO-NUCLEUS-STORE: a crate at DIR (relative to the
+# fixture, or absolute) named NAME that re-exports nucleus-store whole.
+shim() {
+  local d=$1
+  case $d in /*) ;; *) d=$st_case/$d ;; esac
+  mkdir -p "$d/src"
+  printf '[package]\nname = "%s"\nversion = "0.1.0"\nedition = "2024"\n\n[dependencies]\nnucleus-store = { path = "%s" }\n' "$2" "$3" >"$d/Cargo.toml"
+  printf 'pub use nucleus_store::*;\n' >"$d/src/lib.rs"
+}
+
+# run_case: the real lint on the fixture; its output in st_out, its status in st_rc.
+run_case() {
+  st_rc=0
+  st_out=$(lint "$st_case" 2>&1) || st_rc=$?
+}
+
+# ok NAME / bad NAME WHY: one case's result.
+ok() { echo "ok   api-surface self-test: $1"; }
+bad() {
+  echo "FAIL api-surface self-test: $1 ($2)"
+  sed 's/^/     /' <<<"$st_out"
+  st_fails=$((st_fails + 1))
+}
+
+# refused NAME PATTERN: the lint refuses the fixture, and its output holds PATTERN.
+refused() {
+  st_cases=$((st_cases + 1))
+  run_case
+  if [ "$st_rc" -eq 0 ]; then
+    bad "$1" "exit 0; wanted a refusal naming: $2"
+  elif grep -qF -- "$2" <<<"$st_out"; then
+    ok "$1"
+  else
+    bad "$1" "exit $st_rc, but nothing names: $2"
+  fi
+}
+
+# clean NAME: the lint passes the fixture.
+clean() {
+  st_cases=$((st_cases + 1))
+  run_case
+  if [ "$st_rc" -eq 0 ]; then ok "$1"; else bad "$1" "exit $st_rc; wanted exit 0"; fi
+}
+
+self_test() {
+  local st_cases=0 st_fails=0 name
+  local via='macro_rules! via { ($c:ident) => { $c::page::SLOT } }'
+  # st_t is global on purpose: the EXIT trap removes it after this function returns.
+  st_t=$(mktemp -d) || { echo "api-surface: self-test: cannot create a temporary directory" >&2; exit 1; }
+  trap 'rm -rf "$st_t"' EXIT
+  st_case=$st_t/case
+  local out=$st_t/outside
+  mkdir -p "$out"
+
+  # The rules the lint had before this card, kept.
+  fx
+  std 'pub fn k() -> usize { nucleus_store::page::SLOT }'
+  allow nucleus_store::page::SLOT
+  clean CLEAN-LISTED
+  fx
+  std 'pub fn k() -> usize { nucleus_store::page::SLOT }'
+  refused REFUSE-UNLISTED '`nucleus_store::page::SLOT` is not in the API allowlist'
+  fx
+  std 'use nucleus_store as s;'
+  refused REFUSE-ALIAS 'aliasing `nucleus_store` is not allowed'
+  fx
+  std 'use nucleus_store;
+use ::nucleus_store;
+extern crate nucleus_store;
+pub use nucleus_store;
+#[cfg(unix)]
+use nucleus_env;'
+  clean ALLOW-BARE-IMPORT
+  fx
+  std '// use nucleus_store as s; include!("x.txt"); #[path = "y"] mod m;
+/* nucleus_store::page::SLOT */
+pub const S: &str = "nucleus_store::page::SLOT include!(\"x\")";
+pub fn f(path: &mut &str) { *path = "x.rs"; }
+pub fn g(x: &dyn nucleus_env::Env) -> u8 { x.read() }'
+  allow nucleus_env::Env
+  clean COMMENTS-AND-STRINGS
+  fx
+  std '#[cfg(any())]
+use nucleus_store::{
+    page::SLOT
+};
+pub fn f() -> usize { nucleus_store::page::
+    SLOT }'
+  refused SPLIT-AND-CFG '`nucleus_store::page::SLOT` is not in the API allowlist'
+  fx
+  st_cases=$((st_cases + 1))
+  run_case
+  if [ "$st_rc" -eq 0 ] && [ "$st_out" = "api-surface: no files in scope" ]; then ok NO-STANDARD-CRATES; else bad NO-STANDARD-CRATES "wanted exit 0 and exactly: api-surface: no files in scope"; fi
+  fx
+  printf 'crates/zz-std/src/premium.rs\n' >>"$st_case/CORE_PATHS"
+  std 'pub fn k() -> usize { 0 }'
+  printf 'pub fn k() -> usize { nucleus_store::page::SLOT }\n' >"$st_case/crates/zz-std/src/premium.rs"
+  clean G3-CORE-PATHS-EXEMPT
+  std 'pub fn k() -> usize { nucleus_store::page::SLOT }'
+  refused G3-CORE-PATHS-NEIGHBOUR 'crates/zz-std/src/lib.rs:1: `nucleus_store::page::SLOT` is not in the API allowlist'
+  fx
+  printf 'pub fn k() -> usize { nucleus_store::page::SLOT }\n' >"$st_case/crates/nucleus-am/src/lib.rs"
+  clean C11-CORE-DIR-EXEMPT
+  fx
+  std 'pub fn a() -> usize { nucleus_store::page::SLOT }
+pub fn b(e: &dyn nucleus_env::Env) -> u8 { e.read() }
+pub fn c() -> u8 { nucleus_am::Heap::new() }
+pub fn d() -> u64 { nucleus_txn::Ts::ZERO }'
+  st_cases=$((st_cases + 1))
+  run_case
+  name=C10-ALL-CORE-CRATES
+  if [ "$st_rc" -ne 0 ] && grep -qF 'lib.rs:1: `nucleus_store::' <<<"$st_out" && grep -qF 'lib.rs:2: `nucleus_env::' <<<"$st_out" &&
+    grep -qF 'lib.rs:3: `nucleus_am::' <<<"$st_out" && grep -qF 'lib.rs:4: `nucleus_txn::' <<<"$st_out"; then ok "$name"; else bad "$name" "wanted one violation per core crate, on lines 1 to 4"; fi
+
+  # B1: the crate name reached through a local macro.
+  fx
+  std "$via"'
+pub fn k() -> usize { via!(nucleus_store) }'
+
+  refused B1-MACRO-IDENT 'is used as a bare identifier'
+  fx
+  std 'macro_rules! via2 { (use $c:ident) => { $c::page::SLOT } }
+pub fn k() -> usize { via2!(use nucleus_store) }'
+  refused B1-USE-AS-MACRO-ARG 'is used as a bare identifier'
+  fx
+  std "$via"'
+macro_rules! trap { (use $x:ident) => { $x } }
+pub fn b() -> usize { let q = 1; let _ = trap!(use q); via!(nucleus_store) }'
+  refused B1-USE-IN-MATCHER 'is used as a bare identifier'
+  fx
+  std "$via"'
+pub fn d() -> usize { let r#use = via!(nucleus_store); r#use }'
+
+  refused B1-RAW-USE 'is used as a bare identifier'
+  fx
+  std 'macro_rules! m { ($x:ident) => { use nucleus_store::$x; } }
+pub fn c() -> usize { m!(page); page::SLOT }'
+  refused B1-MACRO-SEGMENT '`nucleus_store::*` is not in the API allowlist'
+  fx
+  std 'use nucleus_store as r#as;
+pub fn f() -> usize { r#as::page::SLOT }'
+  refused B1-RAW-AS 'aliasing `nucleus_store` is not allowed'
+
+  # B2: include! and #[path], and a target from outside the crate directory.
+  fx
+  std 'include!("inc.txt");'
+  printf 'pub fn k() -> usize { nucleus_store::page::SLOT }\n' >"$st_case/crates/zz-std/src/inc.txt"
+  refused B2-INCLUDE '`include!` is not allowed in standard-tier code'
+  fx
+  std 'macro_rules! m { ($f:literal) => { include!($f); } }'
+  refused B2-INCLUDE-IN-MACRO '`include!` is not allowed in standard-tier code'
+  fx
+  std '#[path = "hidden.txt"]
+mod hidden;'
+  printf 'pub fn h() -> usize { nucleus_store::page::SLOT }\n' >"$st_case/crates/zz-std/src/hidden.txt"
+  refused B2-PATH-ATTR '`#[path = …]` is not allowed in standard-tier code'
+  fx
+  std '#[cfg_attr(unix, path = "hidden.txt")]
+mod hidden;'
+  refused B2-PATH-ATTR-CFG '`#[path = …]` is not allowed in standard-tier code'
+  fx
+  std 'pub fn k() -> usize { 0 }' '[lib]' 'path = "../../shared/lib.rs"'
+  mkdir -p "$st_case/shared"
+  printf 'pub fn k() -> usize { nucleus_store::page::SLOT }\n' >"$st_case/shared/lib.rs"
+  refused B2-LIB-PATH-OUTSIDE 'target `zz_std` (lib): it compiles'
+  fx
+  std 'pub const S: &str = include_str!("x.txt");
+#[doc = include_str!("x.txt")]
+pub struct A;
+pub const U: &[u8] = include_bytes!("x.bin");
+pub fn h(path: &str) -> &str { path }'
+  clean B2-CONTROL-INCLUDE-STR
+
+  # B3: renamed dependencies.
+  fx
+  std 'pub fn k() -> usize { st::page::SLOT }' '[dependencies.st]' "package = 'nucleus-store'" 'path = "../nucleus-store"'
+  refused B3-RENAME-SINGLE-QUOTED 'dependency `st`: the core crate `nucleus-store` renamed'
+  fx
+  std 'pub fn k() -> usize { sx::page::SLOT }' '[dependencies.sx]' 'package = "nucleus\u002dstore"' 'path = "../nucleus-store"'
+  refused B3-RENAME-ESCAPED 'dependency `sx`: the core crate `nucleus-store` renamed'
+  fx
+  # The grep reads only double quotes, so this one reaches the manifest rules.
+  std 'pub fn k() -> usize { 0 }' '[dev-dependencies.dv]' "package = 'nucleus-store'" 'path = "../nucleus-store"'
+  refused B3-RENAME-DEV-DEP 'dependency `dv` (dev): the core crate `nucleus-store` renamed'
+  fx
+  std 'pub fn k() -> usize { 0 }'
+  printf '[workspace.dependencies]\nst = { package = "nucleus-store", path = "crates/nucleus-store" }\n' >>"$st_case/Cargo.toml"
+  refused B3-RENAME-ROOT 'api-surface: renamed core-crate dependencies are not allowed'
+  fx
+  std 'pub fn k() -> usize { nucleus_store::page::SLOT }'
+  allow nucleus_store::page::SLOT
+  clean B3-CONTROL-UNRENAMED
+
+  # B4: symbolic links.
+  fx
+  std 'pub fn k() -> usize { nucleus_store::page::SLOT }'
+  rm "$st_case/crates/zz-std/src/lib.rs"
+  printf 'pub fn k() -> usize { nucleus_store::page::SLOT }\n' >"$out/b4.rs"
+  ln -s "$out/b4.rs" "$st_case/crates/zz-std/src/lib.rs"
+  refused B4-SYMLINK-FILE 'api-surface: a symbolic link under a non-core crate: crates/zz-std/src/lib.rs -> '
+  fx
+  std 'pub fn k() -> usize { 0 }'
+  mkdir -p "$out/vendor"
+  printf 'pub fn v() -> usize { nucleus_store::page::SLOT }\n' >"$out/vendor/lib.rs"
+  ln -s "$out/vendor" "$st_case/crates/zz-std/src/vendor"
+  refused B4-SYMLINK-DIR 'api-surface: a symbolic link under a non-core crate: crates/zz-std/src/vendor -> '
+  fx
+  std 'pub fn k() -> usize { nucleus_store::page::SLOT }'
+  mv "$st_case/crates/zz-std" "$out/zz-std"
+  ln -s "$out/zz-std" "$st_case/crates/zz-std"
+  refused B4-SYMLINK-CRATE-DIR 'api-surface: a symbolic link for a crate directory: crates/zz-std -> '
+
+  # B5: a re-export through spikes/, bench/ or a crate outside the workspace.
+  fx
+  std 'pub fn k() -> usize { zz_shim::page::SLOT }' '[dependencies.zz-shim]' 'path = "../../spikes/zz-shim"'
+  shim spikes/zz-shim zz-shim ../../crates/nucleus-store
+  refused B5-SHIM-SPIKES 'dependency `zz-shim`: a path dependency outside `crates/`'
+  fx
+  std 'pub fn k() -> usize { zz_bshim::page::SLOT }' '[dependencies.zz-bshim]' 'path = "../../bench/zz-bshim"'
+  shim bench/zz-bshim zz-bshim ../../crates/nucleus-store
+  refused B5-SHIM-BENCH 'dependency `zz-bshim`: a path dependency outside `crates/`'
+  fx
+  std 'pub fn k() -> usize { shim::page::SLOT }' '[dependencies.shim]' "path = \"$out/shim\""
+  shim "$out/shim" shim "$st_case/crates/nucleus-store"
+  refused B5-SHIM-OUTSIDE 'dependency `shim`: a path dependency outside `crates/`'
+  fx
+  std 'pub fn k() -> usize { nucleus_store::page::SLOT }'
+  allow nucleus_store::page::SLOT
+  clean B5-CONTROL-CORE-PATH-DEP
+
+  # B6: the associated items of an allowlisted type.
+  fx
+  std 'pub fn f() -> nucleus_store::BTree { nucleus_store::BTree::open(1) }'
+  allow nucleus_store::BTree
+  refused B6-METHOD-LONG '`nucleus_store::BTree::open` is not in the API allowlist (`open` is an associated item of the listed type `nucleus_store::BTree`; each needs its own entry)'
+  fx
+  std 'use nucleus_store::BTree;
+pub fn f() -> BTree { BTree::open(1) }'
+  allow nucleus_store::BTree
+  refused B6-METHOD-SHORT '`BTree::open` is `nucleus_store::BTree::open`, which is not in the API allowlist'
+  fx
+  std 'pub fn f(t: &nucleus_store::BTree) -> u64 { t.root_page() }'
+  allow nucleus_store::BTree
+  refused B6-METHOD-RECEIVER 'method `root_page` of the listed type(s) nucleus_store::BTree is not in the API allowlist'
+  fx
+  std 'pub fn f(t: &nucleus_store::BTree) -> u64 { t.root_page() }'
+  allow nucleus_store::BTree nucleus_store::BTree::root_page
+  clean B6-METHOD-LISTED
+  fx
+  std 'use nucleus_store::BTree::*;'
+  allow nucleus_store::BTree
+  refused B6-GLOB-BELOW-TYPE 'imports the associated items of the listed type `nucleus_store::BTree`'
+  fx
+  std 'pub fn f() -> usize { nucleus_store::BTree::CAP }
+pub async fn g() -> u64 { nucleus_store::BTree::load().await }'
+  allow nucleus_store::BTree
+  refused B6-CONST-AND-ASYNC 'api-surface: 2 violation(s).'
+  fx
+  std 'mod shim { pub use nucleus_store::BTree; }
+pub fn f() -> usize { shim::BTree::CAP }'
+  allow nucleus_store::BTree
+  refused B6-REEXPORTED-SHORT '`BTree::CAP` is `nucleus_store::BTree::CAP`, which is not in the API allowlist'
+  fx
+  std 'use nucleus_store::BTree;
+pub fn f() -> BTree { <BTree>::open(1) }'
+  allow nucleus_store::BTree
+  refused B6-QUALIFIED '`BTree::open` is `nucleus_store::BTree::open`, which is not in the API allowlist'
+  fx
+  std 'pub fn f<E: nucleus_env::Env>(e: &E) -> u8 { nucleus_env::Env::read(e) }'
+  allow nucleus_env::Env
+  clean B6-CONTROL-TRAIT
+
+  # The script's own failure paths.
+  fx
+  std 'pub fn k() -> usize { 0 }' 'this is not a manifest'
+  refused METADATA-FAILS 'api-surface: cargo metadata failed on '
+  fx
+  mkdir -p "$st_case/crates/zz-empty/src"
+  printf 'pub fn k() -> usize { 0 }\n' >"$st_case/crates/zz-empty/src/lib.rs"
+  refused MANIFEST-MISSING 'api-surface: crates/zz-empty/Cargo.toml is missing'
+  st_cases=$((st_cases + 1))
+  name=GATE-WIRING
+  st_out="scripts/gate.sh:"
+  if grep -qxF 'step api-surface-selftest bash scripts/check-api-surface.sh --self-test' "$real/scripts/gate.sh" &&
+    grep -qxF 'step api-surface bash scripts/check-api-surface.sh' "$real/scripts/gate.sh"; then ok "$name"; else bad "$name" "lacks one of its two api-surface step lines"; fi
+  echo "api-surface: self-test: $st_cases case(s), $st_fails failed"
+  [ "$st_fails" -eq 0 ]
+}
+
 case "${1:-}" in
+  --self-test) self_test ;;
   '') lint "$real" ;;
-  *) echo "usage: check-api-surface.sh" >&2; exit 2 ;;
+  *) echo "usage: check-api-surface.sh [--self-test]" >&2; exit 2 ;;
 esac
