@@ -1417,11 +1417,6 @@ fn leaf_past_cover_unmapped() {
     );
     assert_eq!(pool.leaf_parent_id(0).unwrap(), Some(0));
     assert_eq!(pool.leaf_parent_id(1).unwrap(), Some(0));
-    assert_eq!(
-        pool.leaf_parent_id(2).unwrap(),
-        None,
-        "MapLeaf 2 is not covered"
-    );
 
     // The pins past the cover: MapLeaf 2, and LPID 5, which lies under it.
     for key in [mapleaf(2), lpid(5)] {
@@ -1441,6 +1436,13 @@ fn leaf_past_cover_unmapped() {
         );
         assert_eq!(file.reads().len(), reads_before, "{ctx}: no slot is read");
     }
+
+    // The diagnostic says the same: the map does not cover MapLeaf 2.
+    assert_eq!(
+        pool.leaf_parent_id(2).unwrap(),
+        None,
+        "MapLeaf 2 is not covered"
+    );
 
     // Once the map is grown for MapLeaf 2, its pin finds the page.
     s3_make_mapleaf(&pool, 2).unwrap();
