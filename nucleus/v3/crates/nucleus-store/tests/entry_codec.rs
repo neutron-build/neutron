@@ -289,12 +289,9 @@ proptest! {
                 }
             }
             // `upper(k)` is above every entry of `k`, and below every entry
-            // of the pair's larger key.
-            prop_assert_eq!(entry::upper(small), oracle_upper(small));
-            prop_assert_eq!(entry::upper(big), oracle_upper(big));
-            // Every suffix, the two reserved ones included: `!0` is `0xFF × 8`,
-            // the greatest suffix there is, which `upper` exceeds by its ninth
-            // byte alone.
+            // of the pair's larger key; every suffix, the two reserved ones
+            // included, since `!0` is `0xFF × 8`, the greatest suffix there
+            // is, which `upper` exceeds by its ninth byte alone.
             for ts in [0u64, 1, 7, u64::MAX - 1, u64::MAX] {
                 prop_assert!(
                     entry::entry_key(small, ts) < entry::upper(small),
@@ -310,13 +307,14 @@ proptest! {
                     ts
                 );
             }
+            // The bytes are §7.2's formulas'.
+            prop_assert_eq!(entry::upper(small), oracle_upper(small));
+            prop_assert_eq!(entry::upper(big), oracle_upper(big));
         }
         // Inside a group the newest version is first: ts descending, the
         // provisional head (suffix `u64::MAX`) before every version.
         for key in cases.iter().flat_map(|(a, b)| [a, b]) {
-            prop_assert_eq!(entry::prefix(key), oracle_prefix(key));
             for ts in TS.into_iter().chain([u64::MAX]) {
-                prop_assert_eq!(entry::entry_key(key, ts), oracle_entry_key(key, ts));
                 prop_assert_eq!(entry::seek(key, ts), entry::entry_key(key, ts));
                 for other in TS.into_iter().chain([u64::MAX]) {
                     prop_assert_eq!(
@@ -328,6 +326,11 @@ proptest! {
                         other
                     );
                 }
+            }
+            // The bytes are §7.2's formulas'.
+            prop_assert_eq!(entry::prefix(key), oracle_prefix(key));
+            for ts in TS.into_iter().chain([u64::MAX]) {
+                prop_assert_eq!(entry::entry_key(key, ts), oracle_entry_key(key, ts));
             }
             // The seek for the newest version is the all-zero ts suffix (the
             // smallest), inside the key's own group.
