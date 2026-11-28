@@ -10,22 +10,12 @@
 # the smoke pass is sized to finish under five minutes on a warm
 # cache, with first-time fetches outside it).
 #
-# Environment repair (probe-gated; see session-bridge.py): some runner
-# sandboxes make the user manager's private socket — the transport of
-# `systemd-run --user --unit` and `systemctl --user`, i.e. every unit
-# start/stop the harness performs — fail sd-bus's local-transport
-# peer-credential check with ENODATA, while the user-bus path
-# (`systemd-run --wait --pipe`, every nb-podman call) keeps working and
-# the manager's socket itself accepts plain connections. The smoke
-# probes that transport first: on a healthy host nothing extra runs and
-# the smoke proceeds exactly as written. Only when the probe fails does
-# it start session-bridge.py — a pure byte relay from a shim
-# systemd/private (owned by this session, so the sd-bus check passes)
-# to the real manager's private socket — and repoint XDG_RUNTIME_DIR
-# at a shim directory (systemd/private = the relay, bus/containers/crun
-# symlinked to the real ones, so podman state is untouched). The
-# harness's commands are not modified — no dbus message is inspected,
-# rewritten or synthesized. The relay is killed when the smoke exits.
+# This script runs on a real host: the gate runs it plainly on a fresh
+# clone of the pinned commit (card NB-1 Host smoke; Opus ruling
+# ruling-NB-containment.md, 2026-11-27) — a worker sandbox cannot
+# start the real rows, and no relay or re-exec may bridge that
+# boundary. It therefore performs no environment repair of its own:
+# plain build, cleanup, run, report, assert.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
@@ -48,61 +38,6 @@ export PATH="$PWD/bin:$PATH"
 DATE=$(date -u +%F)
 WORK="$PWD/work/$DATE/composite-stack-smoke"
 mkdir -p "$WORK"
-
-# --- probe-gated environment repair (see the header comment) ---
-BRIDGE_PID=""
-REAL_XDG="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
-
-# The probe uses the harness's own unit-start shape on a throwaway
-# unit (`true`, --collect): success means the private-socket transport
-# is healthy and the smoke runs as written.
-unit_transport_ok() {
-  systemd-run --user --unit nbench-smoke-env-probe --collect --quiet true \
-    >/dev/null 2>&1
-}
-
-if ! unit_transport_ok; then
-  echo "--- unit-start transport broken (systemd-run --user --unit fails);"
-  echo "--- starting the session-bus bridge (probe-gated env repair, see smoke.sh header)"
-  # The shim dir's systemd/private socket path must fit AF_UNIX's
-  # 107-byte limit: this worktree's per-run work dir is too deep, so
-  # use a short per-invocation dir under work/ and fall back to mktemp
-  # if the extract path itself is too long.
-  XDG_FAKE="$PWD/work/xdg-smoke-$$"
-  if [ $(( ${#XDG_FAKE} + 15 )) -gt 107 ]; then
-    XDG_FAKE=$(mktemp -d)
-  fi
-  mkdir -p "$XDG_FAKE/systemd"
-  # bus: the user-bus path of systemd-run --wait --pipe (used when
-  # DBUS_SESSION_BUS_ADDRESS is unset). containers, crun: rootless
-  # podman's runtime state, so the shim directory shares the real
-  # container/volume state instead of forking a second podman store.
-  ln -sfn "$REAL_XDG/bus" "$XDG_FAKE/bus"
-  for d in containers crun; do
-    if [ -e "$REAL_XDG/$d" ]; then ln -sfn "$REAL_XDG/$d" "$XDG_FAKE/$d"; fi
-  done
-  python3 "$PWD/workloads/composite-stack/session-bridge.py" \
-    "$XDG_FAKE/systemd/private" "$REAL_XDG/systemd/private" &
-  BRIDGE_PID=$!
-  bridge_up=""
-  for _ in $(seq 1 50); do
-    [ -S "$XDG_FAKE/systemd/private" ] && { bridge_up=1; break; }
-    sleep 0.1
-  done
-  if [ -z "$bridge_up" ]; then
-    kill "$BRIDGE_PID" 2>/dev/null || true
-    echo "SMOKE FAIL: session-bridge.py never listened" >&2
-    exit 1
-  fi
-  export XDG_RUNTIME_DIR="$XDG_FAKE"
-  if ! unit_transport_ok; then
-    kill "$BRIDGE_PID" 2>/dev/null || true
-    echo "SMOKE FAIL: the bridge did not repair unit start" >&2
-    exit 1
-  fi
-  echo "--- bridge up (pid $BRIDGE_PID): unit start/stop relayed to the real user manager"
-fi
-trap '[ -n "$BRIDGE_PID" ] && kill "$BRIDGE_PID" 2>/dev/null || true' EXIT
 
 echo "--- cleanup any previous nbench servers"
 "$BIN" cleanup
