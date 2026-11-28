@@ -461,6 +461,20 @@ pub fn h(path: &str) -> &str { path }'
   std 'pub fn k() -> usize { nucleus_store::page::SLOT }'
   allow nucleus_store::page::SLOT
   clean B5-CONTROL-CORE-PATH-DEP
+  # A crate under spikes/ is a workspace member, as the real ones are, and
+  # depends on a crate outside the workspace, as e1-bench does on the v2
+  # crates. It is not standard-tier code, and no standard-tier crate depends
+  # on it: the lint has nothing to say about it.
+  fx
+  std 'pub fn k() -> usize { nucleus_store::page::SLOT }'
+  allow nucleus_store::page::SLOT
+  shim spikes/zz-spike zz-spike ../../crates/nucleus-store
+  printf '[workspace]\nresolver = "3"\nmembers = ["crates/*", "spikes/*"]\n' >"$st_case/Cargo.toml"
+  printf '\n[dependencies.v2]\npath = "%s/v2"\n' "$out" >>"$st_case/spikes/zz-spike/Cargo.toml"
+  mkdir -p "$out/v2/src"
+  printf '[package]\nname = "v2"\nversion = "0.1.0"\nedition = "2024"\n' >"$out/v2/Cargo.toml"
+  printf 'pub fn v() -> u8 { 2 }\n' >"$out/v2/src/lib.rs"
+  clean B5-CONTROL-SPIKE-OWN-DEPS
 
   # B6: the associated items of an allowlisted type.
   fx

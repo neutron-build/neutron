@@ -54,7 +54,17 @@ pub fn manifest_problems(meta: &str, core: &[String]) -> Result<(Vec<Problem>, u
         let dir = Path::new(manifest)
             .parent()
             .ok_or_else(|| format!("manifest_path `{manifest}` has no directory"))?;
-        let dir = canonical(&dir.to_string_lossy())?;
+        // A package whose manifest is not under crates/ (spikes/, bench/, …)
+        // is not in the lint's scope: nothing of it is read, and its directory
+        // need not be readable. One under crates/ is read whole or it is an error.
+        let under_crates = dir
+            .to_string_lossy()
+            .starts_with(format!("{root}/crates/").as_str());
+        let dir = match canonical(&dir.to_string_lossy()) {
+            Ok(d) => d,
+            Err(_) if !under_crates => continue,
+            Err(e) => return Err(e),
+        };
         // Only a crate directly under crates/ that is not a core crate is standard-tier code.
         let is_standard = crates_dir.as_deref() == dir.parent()
             && !dir
@@ -623,6 +633,22 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn a_crate_that_is_not_under_crates_is_not_read() {
+        // The real spikes/e1-bench depends on the v2 crates by path. It is a
+        // workspace member and not standard-tier code: its manifest is not read.
+        let doc = meta(&format!(
+            "{},{},{}",
+            package("nucleus-env", "/ws/crates/nucleus-env", &deps(&[])),
+            package("zz-std", "/ws/crates/zz-std", &deps(&["plain"])),
+            package("zz-spike", "/ws/spikes/zz-spike", &deps(&["outside"])),
+        ));
+        // The fixture leaves the spike's directory out: nothing of it is read.
+        let (m, n) = fixture("spike", &doc).expect("a readable document");
+        assert!(m.is_empty(), "{m:#?}");
+        assert_eq!(n, 1);
     }
 
     #[test]
