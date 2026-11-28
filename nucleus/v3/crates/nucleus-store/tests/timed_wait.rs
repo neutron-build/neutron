@@ -9,6 +9,19 @@
 //!   `t_timed_wait_harness_notify`, `t_timed_wait_harness_ties` (S-XI-F1
 //!   (b)) and `t_timed_wait_harness_sleep` (only a clock step moves the
 //!   clock).
+//! - **The rework** (verdict A-4c0-T): `t_timed_wait_harness_rewait`
+//!   (RW-2 (a): TIMED-EARLY for a wait that begins after a clock step),
+//!   `t_timed_wait_harness_notify_then_step` (RW-2 (b): TIMED-NOTIFY-LOST
+//!   by a step that reaches the deadline after the notify, before the
+//!   waiter returns), `t_timed_wait_harness_step_then_notify` (RW-2 (c): a
+//!   notify that lands after the step reached the deadline, before the
+//!   waiter returns) and `t_timed_wait_harness_no_clock` (RW-1: T1's
+//!   misuse check).
+//!   The two middle ones hold the wakes ([`harness::clock::ModelEnv`]'s
+//!   T9): the model checker fills the window between a waiter's wake and
+//!   its return by a scheduling choice, so a sampled run reaches it in
+//!   some executions only, and a test that holds the wakes puts the second
+//!   event inside it in every execution.
 //! - **The OS-thread form**, on `StdPrimitives` with `StdEnv` (unix only):
 //!   `t_timed_wait_os_timeout` and `t_timed_wait_os_notify`.
 //! - **F8 and F5**: `sync_condvar_timed_poison_std` and
@@ -36,7 +49,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use harness::clock::ModelEnv;
-use harness::{EXHAUSTIVE, EXHAUSTIVE_CAP, Harness, PCT, RANDOM, Shuttle, check};
+use harness::{Class, EXHAUSTIVE, EXHAUSTIVE_CAP, Harness, PCT, RANDOM, Shuttle, check};
 use nucleus_store::StoreError;
 use nucleus_store::sync::{Condvar, Mutex, WaitEnd};
 
@@ -79,6 +92,13 @@ const NOTIFY_D: Duration = Duration::from_millis(10);
 const TIED: Duration = Duration::from_millis(6);
 /// 4.4: how long `S` sleeps.
 const SLEEP_D: Duration = Duration::from_millis(5);
+/// RW-2 (a): the second wait of the waiter that waits again. It begins once
+/// the first step has moved the clock to 4 ms, so its deadline is 14 ms.
+const AGAIN_LEFT: Duration = Duration::from_millis(10);
+/// RW-1: T1's text in `Shuttle::condvar_wait_timeout`
+/// (`tests/harness/mod.rs`), which the no-clock case pins.
+const NO_CLOCK: &str =
+    "a Shuttle timed wait with no live clock: ModelEnv::new() runs inside the execution first (T1)";
 
 /// A check that answers with its text instead of panicking.
 fn require(condition: bool, what: impl Into<String>) -> Result<(), String> {
@@ -113,6 +133,9 @@ fn waiter(
 /// Two waiters of one mutex, each on a condition variable of its own.
 type Pair = (Mutex<Shuttle, ()>, Condvar<Shuttle>, Condvar<Shuttle>);
 
+/// One waiter of one mutex, on its one condition variable.
+type One = (Mutex<Shuttle, ()>, Condvar<Shuttle>);
+
 /// What `waiter` answers, with what the test requires of it.
 type Waited = (WaitEnd, Duration, Duration);
 
@@ -126,6 +149,37 @@ fn timed_out_at(waited: &Waited, left: Duration, who: &str) -> Result<(), String
         format!(
             "{who} ended {end:?} with the clock at {before:?} before and {after:?} after, \
              where TimedOut, zero and at least {left:?} are required"
+        ),
+    )
+}
+
+/// Whether a waiter ended exactly as a test requires: with the `WaitEnd`
+/// `end`, the clock at `before` when it registered and at `after` when it
+/// returned. The tests that use it state the three exactly, because between
+/// a waiter's registration and its return only the steps the test names can
+/// move the clock. The return's `timed_out()` must also say the same as its
+/// `WaitEnd`: `Woken` is not timed out, and `TimedOut` is.
+fn ended(
+    waited: &Waited,
+    end: WaitEnd,
+    before: Duration,
+    after: Duration,
+    who: &str,
+) -> Result<(), String> {
+    let (got, got_before, got_after) = *waited;
+    require(
+        (got, got_before, got_after) == (end, before, after),
+        format!(
+            "{who} ended {got:?} with the clock at {got_before:?} before and {got_after:?} after, \
+             where {end:?}, {before:?} and {after:?} are required"
+        ),
+    )?;
+    require(
+        got.timed_out() == (got == WaitEnd::TimedOut),
+        format!(
+            "{who}'s return {got:?} says timed_out() is {}, where {} is required",
+            got.timed_out(),
+            got == WaitEnd::TimedOut
         ),
     )
 }
@@ -348,6 +402,244 @@ fn t_timed_wait_harness_sleep() {
     assert!(
         report.executions < EXHAUSTIVE_CAP,
         "the search reached the cap"
+    );
+}
+
+// ------------------------------------------------ the rework (verdict A-4c0-T)
+
+/// RW-2 (a)'s scenario, TIMED-EARLY for a wait that begins after a clock
+/// step: `A` waits 4 ms, is timed out by the first step, and waits again,
+/// 10 ms. Its second wait begins with the clock at 4 ms, so its deadline is
+/// 14 ms: a deadline counted from zero instead of from the clock would end
+/// it at 10 ms. Main steps the clock to each deadline, then once more with
+/// nothing waiting.
+fn rewait() -> Result<(), String> {
+    let env = ModelEnv::new();
+    let shared: Arc<One> = Arc::new((Mutex::new(()), Condvar::new()));
+    let a = Shuttle::spawn({
+        let env = Arc::clone(&env);
+        let shared = Arc::clone(&shared);
+        move || -> Result<(Waited, Waited), String> {
+            let first = waiter(&env, &shared.0, &shared.1, B_LEFT)?;
+            let second = waiter(&env, &shared.0, &shared.1, AGAIN_LEFT)?;
+            Ok((first, second))
+        }
+    });
+    env.await_waiting(1)?;
+    let s1 = env.step()?;
+    env.await_waiting(1)?;
+    let s2 = env.step()?;
+    let s3 = env.step()?;
+    let (first, second) = Shuttle::join(a)??;
+    let end = env.now();
+    let again = B_LEFT + AGAIN_LEFT;
+    require(
+        (s1, s2, s3) == (Some(B_LEFT), Some(again), None),
+        format!(
+            "the steps answered {s1:?}, {s2:?} and {s3:?}, where Some({B_LEFT:?}), Some({again:?}) \
+             and None are required"
+        ),
+    )?;
+    ended(
+        &first,
+        WaitEnd::TimedOut,
+        Duration::ZERO,
+        B_LEFT,
+        "A's first wait",
+    )?;
+    ended(
+        &second,
+        WaitEnd::TimedOut,
+        B_LEFT,
+        again,
+        "A's second wait, begun after a step",
+    )?;
+    require(
+        end == again,
+        format!("the clock reads {end:?} at the end, where {again:?} is required"),
+    )
+}
+
+/// RW-2 (a): `check(PCT, ..)` and `check(RANDOM, ..)`. The exhaustive search
+/// of this fixture went past 400,000 executions in the rework's probe, so it
+/// is sampled.
+#[test]
+fn t_timed_wait_harness_rewait() {
+    let pct = check(PCT, rewait).unwrap();
+    println!(
+        "t_timed_wait_harness_rewait: {:?}, {} executions",
+        PCT.explore, pct.executions
+    );
+    let random = check(RANDOM, rewait).unwrap();
+    println!(
+        "t_timed_wait_harness_rewait: {:?}, {} executions",
+        RANDOM.explore, random.executions
+    );
+}
+
+/// RW-2 (b)'s scenario, a notify that a later step overrides (a
+/// TIMED-NOTIFY-LOST form): `A` and `B` wait 10 ms, on `ca` and on `cb`.
+/// Main waits until both are parked, holds the wakes (T9), notifies `A`,
+/// steps the clock to their deadline, and releases the wakes. So the step
+/// runs after the notify and before `A` returns, in every execution, and
+/// `A` must still end `Woken`: T3 marks only entries that are still waiting.
+fn notify_then_step() -> Result<(), String> {
+    let env = ModelEnv::new();
+    let shared: Arc<Pair> = Arc::new((Mutex::new(()), Condvar::new(), Condvar::new()));
+    let a = Shuttle::spawn({
+        let env = Arc::clone(&env);
+        let shared = Arc::clone(&shared);
+        move || waiter(&env, &shared.0, &shared.1, A_LEFT)
+    });
+    let b = Shuttle::spawn({
+        let env = Arc::clone(&env);
+        let shared = Arc::clone(&shared);
+        move || waiter(&env, &shared.0, &shared.2, A_LEFT)
+    });
+    env.await_waiting(2)?;
+    env.hold_wakes()?;
+    shared.1.notify_one();
+    let s = env.step()?;
+    env.release_wakes()?;
+    let a = Shuttle::join(a)??;
+    let b = Shuttle::join(b)??;
+    let end = env.now();
+    require(
+        s == Some(A_LEFT),
+        format!("the step answered {s:?}, where Some({A_LEFT:?}) is required"),
+    )?;
+    ended(
+        &a,
+        WaitEnd::Woken,
+        Duration::ZERO,
+        A_LEFT,
+        "A, notified before the step",
+    )?;
+    ended(&b, WaitEnd::TimedOut, Duration::ZERO, A_LEFT, "B")?;
+    require(
+        end == A_LEFT,
+        format!("the clock reads {end:?} at the end, where {A_LEFT:?} is required"),
+    )
+}
+
+/// RW-2 (b): `check(PCT, ..)` and `check(RANDOM, ..)`. The exhaustive search
+/// of this fixture went past 400,000 executions in the rework's probe, so it
+/// is sampled.
+#[test]
+fn t_timed_wait_harness_notify_then_step() {
+    let pct = check(PCT, notify_then_step).unwrap();
+    println!(
+        "t_timed_wait_harness_notify_then_step: {:?}, {} executions",
+        PCT.explore, pct.executions
+    );
+    let random = check(RANDOM, notify_then_step).unwrap();
+    println!(
+        "t_timed_wait_harness_notify_then_step: {:?}, {} executions",
+        RANDOM.explore, random.executions
+    );
+}
+
+/// RW-2 (c)'s scenario, a notify that overrides an earlier timeout: `A`
+/// waits 10 ms. Main waits until it is parked, holds the wakes (T9), steps
+/// the clock to its deadline, notifies `A`, and releases the wakes. So the
+/// notify lands after the step and before `A` returns, in every execution,
+/// and `A` must still end `TimedOut`: T4 marks only entries that are still
+/// waiting, so a notify for an entry that a step already timed out reaches
+/// no timed waiter.
+fn step_then_notify() -> Result<(), String> {
+    let env = ModelEnv::new();
+    let shared: Arc<One> = Arc::new((Mutex::new(()), Condvar::new()));
+    let a = Shuttle::spawn({
+        let env = Arc::clone(&env);
+        let shared = Arc::clone(&shared);
+        move || waiter(&env, &shared.0, &shared.1, A_LEFT)
+    });
+    env.await_waiting(1)?;
+    env.hold_wakes()?;
+    let s = env.step()?;
+    shared.1.notify_one();
+    env.release_wakes()?;
+    let a = Shuttle::join(a)??;
+    let end = env.now();
+    require(
+        s == Some(A_LEFT),
+        format!("the step answered {s:?}, where Some({A_LEFT:?}) is required"),
+    )?;
+    ended(
+        &a,
+        WaitEnd::TimedOut,
+        Duration::ZERO,
+        A_LEFT,
+        "A, timed out before the notify",
+    )?;
+    require(
+        end == A_LEFT,
+        format!("the clock reads {end:?} at the end, where {A_LEFT:?} is required"),
+    )
+}
+
+/// RW-2 (c): `check(EXHAUSTIVE, ..)`, ending within the cap.
+#[test]
+fn t_timed_wait_harness_step_then_notify() {
+    let report = check(EXHAUSTIVE, step_then_notify).unwrap();
+    println!(
+        "t_timed_wait_harness_step_then_notify: {:?}, {} executions (cap {EXHAUSTIVE_CAP})",
+        EXHAUSTIVE.explore, report.executions
+    );
+    assert!(
+        report.executions < EXHAUSTIVE_CAP,
+        "the search reached the cap"
+    );
+}
+
+/// RW-1's scenario (T1): a timed wait in an execution that built no clock.
+/// The execution must fail inside the wait, so the body returns only when
+/// the wait answered instead.
+fn no_clock() -> Result<(), String> {
+    let mutex: Mutex<Shuttle, ()> = Mutex::new(());
+    let c: Condvar<Shuttle> = Condvar::new();
+    let guard = mutex
+        .lock()
+        .map_err(|e| format!("the lock answered {e:?}"))?;
+    match c.wait_timeout(guard, NOTIFY_D) {
+        Ok((_guard, end)) => Err(format!(
+            "a Shuttle timed wait with no live clock returned Ok({end:?})"
+        )),
+        Err(error) => Err(format!(
+            "a Shuttle timed wait with no live clock returned {error:?}"
+        )),
+    }
+}
+
+/// RW-1: a `Shuttle` timed wait with no live clock fails its execution by
+/// `assert!`, as a panic with T1's text, at the first execution. A returned
+/// `Poisoned` would be a violation instead, since the body then returns its
+/// `Err`.
+#[test]
+fn t_timed_wait_harness_no_clock() {
+    let failure = check(EXHAUSTIVE, no_clock)
+        .expect_err("a Shuttle timed wait with no live clock passed its execution");
+    println!(
+        "t_timed_wait_harness_no_clock: {:?}, the execution fails as {}: {}",
+        EXHAUSTIVE.explore,
+        failure.class.name(),
+        failure.message
+    );
+    assert_eq!(
+        failure.class,
+        Class::Panic,
+        "the execution failed as {:?} ({}), where a panic is required",
+        failure.class,
+        failure.message
+    );
+    assert_eq!(
+        failure.execution, 0,
+        "the execution failed at {}, where the first execution is required",
+        failure.execution
+    );
+    assert_eq!(
+        failure.message, NO_CLOCK,
+        "the execution failed with another text than T1's"
     );
 }
 
