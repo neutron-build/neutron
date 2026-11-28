@@ -131,14 +131,19 @@ fn oracle_map_ok(page: &[u8], f: usize, level: u8, index: u64) -> bool {
 
 /// The slotted body's B+tree header judged from raw bytes (card A-2's
 /// table): `Some((kind byte, nslots, free_start, free_end))` exactly when
-/// the page header decodes with kind 3 or 4, bytes 26..28 are zero and
-/// `44 + 4·nslots ≤ free_start ≤ free_end ≤ len`.
+/// the page header decodes with kind 3 or 4, bytes 26..28 are zero,
+/// `44 + 4·nslots ≤ free_start ≤ free_end ≤ len`, and (card A-4a, A-2-F2:
+/// the same table's "0 in a Leaf") a Leaf's right-child bytes 36..44 are
+/// zero. That last clause makes the oracle stricter by exactly the refusal
+/// `header` gained; without it `fuzz_slotted` reported a disagreement on
+/// every mutated Leaf whose bytes 36..44 a random overwrite had set.
 fn oracle_slotted(page: &[u8]) -> Option<(u8, usize, usize, usize)> {
     let (_, kind, _, _) = oracle_header(page)?;
     let nslots = usize::from(u16::from_le_bytes([page[24], page[25]]));
     let free_start = le_u32(page, 28) as usize;
     let free_end = le_u32(page, 32) as usize;
     ((kind == 3 || kind == 4)
+        && (kind == 4 || page[36..44] == [0; 8])
         && page[26..28] == [0, 0]
         && 44 + 4 * nslots <= free_start
         && free_start <= free_end
@@ -1117,9 +1122,9 @@ fn compact_overlapping_cells() {
 /// an Inner page with the same bit set is a page whose right-most child is
 /// that value. Mutant LEAF-RIGHT-CHILD-UNCHECKED.
 ///
-/// This file's raw-byte oracle `oracle_slotted` (card A-2) does not know
-/// the Leaf rule, so `fuzz_slotted` can disagree with `header` on a Leaf
-/// whose right-child bytes a mutation set: card A-4a's ESCALATE 1.
+/// This file's raw-byte oracle `oracle_slotted` carries the same Leaf rule
+/// (card A-4a, ESCALATE 1's fix), so `fuzz_slotted` holds `header` to it on
+/// every mutated Leaf.
 #[test]
 fn leaf_right_child_nonzero() {
     for ps in SIZES {
