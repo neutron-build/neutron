@@ -26,7 +26,7 @@
 //! - `::` followed by anything but a name, a brace tree, `*` or a turbofish: a
 //!   macro variable, which reads as a glob over everything below;
 //! - `include!` and `#[path = …]`: the script is given `.rs` files by their
-//!   module paths, so an included or redirected file is never read.
+//!   module paths, so an included or redirected file is never read;
 //! - a withheld associated item in the short form (`BTree::open`, also through
 //!   a re-export or qualified) and in the method form (`.root_page()`). The
 //!   method form is matched by name after a dot, because a syntactic lint
@@ -34,9 +34,10 @@
 
 use std::process::ExitCode;
 
-const CRATES: [&str; 4] = ["nucleus_store", "nucleus_env", "nucleus_am", "nucleus_txn"];
+use crate::api_deps;
 
-const USAGE: &str = "usage: xtask api-surface [--core FILE...] -- ALLOWLIST FILE...";
+const CRATES: [&str; 4] = ["nucleus_store", "nucleus_env", "nucleus_am", "nucleus_txn"];
+const USAGE: &str = "usage: xtask api-surface [--metadata FILE --core-crates NAME[,NAME]...] [--core FILE...] -- ALLOWLIST FILE...";
 const INCLUDE_MSG: &str = "`include!` is not allowed in standard-tier code: the lint is given `.rs` files by their module paths and would not read the included file";
 const PATH_MSG: &str = "`#[path = …]` is not allowed in standard-tier code: the lint is given `.rs` files by their module paths and would not read the redirected module";
 /// Rust's strict and reserved keywords. None can name a macro, so `keyword!`
@@ -97,6 +98,8 @@ const KEYWORDS: [&str; 52] = [
 ];
 
 pub fn run(args: &[String]) -> ExitCode {
+    let mut metadata: Option<String> = None;
+    let mut core_crates: Vec<String> = Vec::new();
     let mut core_src: Vec<String> = Vec::new();
     let mut rest: &[String] = args;
     if args.first().is_some_and(|a| a.starts_with("--")) {
@@ -109,6 +112,14 @@ pub fn run(args: &[String]) -> ExitCode {
                 return ExitCode::from(2);
             };
             match flag.as_str() {
+                "--metadata" => metadata = Some(value.clone()),
+                "--core-crates" => {
+                    core_crates = value
+                        .split(',')
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .collect();
+                }
                 "--core" => core_src.push(value.clone()),
                 _ => {
                     eprintln!("api-surface: unknown option `{flag}`. {USAGE}");
@@ -123,6 +134,10 @@ pub fn run(args: &[String]) -> ExitCode {
         }
         rest = &args[i + 1..];
     }
+    if metadata.is_some() != !core_crates.is_empty() {
+        eprintln!("api-surface: --metadata and --core-crates are given together. {USAGE}");
+        return ExitCode::from(2);
+    }
     let Some((allow_path, files)) = rest.split_first() else {
         eprintln!("{USAGE}");
         return ExitCode::from(2);
@@ -132,6 +147,20 @@ pub fn run(args: &[String]) -> ExitCode {
     for f in &core_src {
         match read(f) {
             Ok(src) => inherent.add(&src),
+            Err(e) => return unreadable(e),
+        }
+    }
+    if let Some(f) = &metadata {
+        match read(f).and_then(|text| api_deps::manifest_problems(&text, &core_crates)) {
+            Ok((problems, crates)) => {
+                for p in &problems {
+                    println!("{}: {}", p.place, p.msg);
+                }
+                bad += problems.len();
+                println!(
+                    "api-surface: dependencies and targets of {crates} standard-tier crate(s) checked"
+                );
+            }
             Err(e) => return unreadable(e),
         }
     }
