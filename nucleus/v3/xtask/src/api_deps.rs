@@ -482,8 +482,14 @@ mod tests {
     // The rules read the file system (canonicalise), so the fixture lives in a
     // temp directory of its own per call: the tests run in parallel threads.
     fn fixture(tag: &str, doc: &str) -> Result<(Vec<Problem>, usize), String> {
+        fixture_with(tag, doc, &[])
+    }
+
+    // `extra`: directories (with a lib.rs, so a target there can be read) that
+    // a case adds to the fixture.
+    fn fixture_with(tag: &str, doc: &str, extra: &[&str]) -> Result<(Vec<Problem>, usize), String> {
         let dir = std::env::temp_dir().join(format!("xtask-api-deps-{}-{tag}", std::process::id()));
-        for p in [
+        let mut dirs: Vec<&str> = [
             "ws/crates/nucleus-store/src",
             "ws/crates/nucleus-env/src",
             "ws/crates/zz-std/src",
@@ -492,11 +498,13 @@ mod tests {
             "ws/spikes/zz-shim/src",
             "ws/bench/zz-bshim/src",
             "elsewhere/shim/src",
-        ] {
+        ]
+        .to_vec();
+        dirs.extend(extra.iter().copied());
+        for p in dirs {
             std::fs::create_dir_all(dir.join(p)).expect("fixture directory");
         }
-        // Every target's source: the rules read it (canonicalise), as a build would.
-        for f in [
+        let mut files: Vec<String> = [
             "ws/crates/nucleus-store/src/lib.rs",
             "ws/crates/nucleus-env/src/lib.rs",
             "ws/crates/zz-std/src/lib.rs",
@@ -504,7 +512,13 @@ mod tests {
             "ws/spikes/zz-shim/src/lib.rs",
             "elsewhere/shim/src/lib.rs",
             "ws/shared/lib.rs",
-        ] {
+        ]
+        .iter()
+        .map(|f| f.to_string())
+        .collect();
+        files.extend(extra.iter().map(|d| format!("{d}/lib.rs")));
+        // Every target's source: the rules read it (canonicalise), as a build would.
+        for f in files {
             std::fs::write(dir.join(f), "").expect("fixture file");
         }
         let doc = doc
@@ -635,18 +649,32 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_crate_that_is_not_under_crates_is_not_read() {
-        // The real spikes/e1-bench depends on the v2 crates by path. It is a
-        // workspace member and not standard-tier code: its manifest is not read.
-        let doc = meta(&format!(
+    fn spike_document() -> String {
+        // The real spikes/e1-bench: a workspace member that depends on a crate
+        // outside the workspace by path (there, the v2 crates).
+        meta(&format!(
             "{},{},{}",
             package("nucleus-env", "/ws/crates/nucleus-env", &deps(&[])),
             package("zz-std", "/ws/crates/zz-std", &deps(&["plain"])),
             package("zz-spike", "/ws/spikes/zz-spike", &deps(&["outside"])),
-        ));
-        // The fixture leaves the spike's directory out: nothing of it is read.
-        let (m, n) = fixture("spike", &doc).expect("a readable document");
+        ))
+    }
+
+    #[test]
+    fn a_crate_that_is_not_under_crates_is_not_read() {
+        // A member under spikes/ is not standard-tier code. Its own path
+        // dependency outside crates/ is not judged, and it is not counted.
+        let (m, n) = fixture_with("spike", &spike_document(), &["ws/spikes/zz-spike/src"])
+            .expect("a readable document");
+        assert!(m.is_empty(), "{m:#?}");
+        assert_eq!(n, 1);
+    }
+
+    #[test]
+    fn an_unreadable_directory_outside_crates_is_not_an_error() {
+        // Nothing of a package outside crates/ is read, not even its directory:
+        // the fixture leaves the spike's out, and the document is still judged.
+        let (m, n) = fixture("gone", &spike_document()).expect("a readable document");
         assert!(m.is_empty(), "{m:#?}");
         assert_eq!(n, 1);
     }
