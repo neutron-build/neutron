@@ -30,6 +30,10 @@ pub enum Parser {
     /// DuckDB TPC-H driver (TPCH_* summary lines from the driver log;
     /// card NB-3 Work 5).
     DuckdbTpch,
+    /// Composite-stack app-glue client: the metrics JSON line it
+    /// prints on stdout (card NB-1 Work 7). Absent fields are
+    /// omitted, never invented.
+    Composite,
 }
 
 /// Metric direction, for honest ratio reporting.
@@ -126,8 +130,11 @@ pub struct SystemDef {
 pub struct RowDef {
     /// Row id, also `workloads/<id>/` and the results file name.
     pub id: &'static str,
-    /// System registry name.
-    pub system: &'static str,
+    /// System registry names, in row order. Multi-system rows (the
+    /// composite stack, card NB-1 Work 2) run every system
+    /// concurrently behind one driver; single-system rows carry a
+    /// one-element list and behave exactly as before.
+    pub systems: &'static [&'static str],
     /// Log parser.
     pub parser: Parser,
     /// Short description for the report.
@@ -148,6 +155,11 @@ pub struct RowDef {
     /// counts). False for rows whose dataset is immutable (vector) or
     /// private to each run (sqlite).
     pub reinit_per_series: bool,
+    /// End the row with one crash-consistency probe after the final
+    /// digest (card NB-1 Work 3; §5.1's "consistency violations of the
+    /// stack under crash" metric). False everywhere except
+    /// `composite-stack`.
+    pub probe: bool,
 }
 
 fn kv_pair(k: &str, v: String) -> (String, String) {
@@ -263,14 +275,15 @@ fn no_variant(_: &Series) -> Option<&'static str> {
 
 macro_rules! row {
     (
-        $id:literal, $system:literal, $parser:ident, $desc:literal,
+        $id:literal, [$($system:literal),* $(,)?], $parser:ident, $desc:literal,
         [$($metric:literal => $dir:ident),* $(,)?],
         $sweep:ident, $variant:ident,
-        init: $init:literal, final: $final:literal, reinit: $reinit:literal
+        init: $init:literal, final: $final:literal, reinit: $reinit:literal,
+        probe: $probe:literal
     ) => {
         RowDef {
             id: $id,
-            system: $system,
+            systems: &[$($system),*],
             parser: Parser::$parser,
             description: $desc,
             metrics: &[$(($metric, Direction::$dir)),*],
@@ -279,27 +292,31 @@ macro_rules! row {
             strict_init_digest: $init,
             strict_final_digest: $final,
             reinit_per_series: $reinit,
+            probe: $probe,
         }
     };
 }
 
 /// All rows the harness knows (card B-0 Work item 3; Nucleus columns are
-/// filled by later cards C-9/D-*).
+/// filled by later cards C-9/D-*). The composite row is card NB-1
+/// (PLAN-v3 §5.1's headline row, harness side only).
 pub const ROWS: &[RowDef] = &[
     row!(
-        "oltp-pgbench-pg17", "postgres17", Pgbench,
+        "oltp-pgbench-pg17", ["postgres17"], Pgbench,
         "pgbench TPC-B (scale 100), clients 1/16/64, synchronous_commit on/off",
         ["tps" => HigherIsBetter, "latency_avg_ms" => LowerIsBetter,
          "p50_us" => LowerIsBetter, "p99_us" => LowerIsBetter,
          "p999_us" => LowerIsBetter],
-        sweep_pgbench, variant_pgbench, init: true, final: false, reinit: true
+        sweep_pgbench, variant_pgbench, init: true, final: false, reinit: true,
+        probe: false
     ),
     row!(
-        "oltp-sysbench-pg17", "postgres17", Sysbench,
+        "oltp-sysbench-pg17", ["postgres17"], Sysbench,
         "sysbench oltp_read_write + oltp_point_select on PG17, threads 1/16/64",
         ["tps" => HigherIsBetter, "qps" => HigherIsBetter,
          "latency_avg_ms" => LowerIsBetter, "p99_ms" => LowerIsBetter],
-        sweep_sysbench, no_variant, init: true, final: false, reinit: true
+        sweep_sysbench, no_variant, init: true, final: false, reinit: true,
+        probe: false
     ),
     // NB-2 scope note: this row parses driver-side through the
     // NB_METRICS protocol (the `VectorSearch` arm — the harness's one
@@ -321,37 +338,53 @@ pub const ROWS: &[RowDef] = &[
         sweep_ycsb, no_variant, init: true, final: false, reinit: true
     ),
     row!(
-        "kv-memtier-valkey8", "valkey8", Memtier,
+        "kv-memtier-valkey8", ["valkey8"], Memtier,
         "memtier GET/SET 1:10 against Valkey 8, pipeline 1/16, AOF always/everysec",
         ["ops_sec" => HigherIsBetter, "p50_ms" => LowerIsBetter,
          "p99_ms" => LowerIsBetter, "kb_per_sec" => HigherIsBetter],
-        sweep_kv, variant_kv, init: true, final: true, reinit: true
+        sweep_kv, variant_kv, init: true, final: true, reinit: true,
+        probe: false
     ),
     row!(
-        "kv-memtier-redis7", "redis7", Memtier,
+        "kv-memtier-redis7", ["redis7"], Memtier,
         "memtier GET/SET 1:10 against Redis 7, pipeline 1/16, AOF always/everysec",
         ["ops_sec" => HigherIsBetter, "p50_ms" => LowerIsBetter,
          "p99_ms" => LowerIsBetter, "kb_per_sec" => HigherIsBetter],
-        sweep_kv, variant_kv, init: true, final: true, reinit: true
+        sweep_kv, variant_kv, init: true, final: true, reinit: true,
+        probe: false
     ),
     row!(
-        "vector-sift1m-qdrant", "qdrant", VectorSearch,
+        "vector-sift1m-qdrant", ["qdrant"], VectorSearch,
         "ann-benchmarks SIFT1M (HNSW m=16, ef_construction=200), recall@10 vs QPS",
         ["qps" => HigherIsBetter, "recall_at_10" => HigherIsBetter,
          "p50_ms" => LowerIsBetter, "p99_ms" => LowerIsBetter],
-        sweep_ef, no_variant, init: true, final: true, reinit: false
+        sweep_ef, no_variant, init: true, final: true, reinit: false,
+        probe: false
     ),
     row!(
-        "vector-sift1m-pgvector", "pgvector17", VectorSearch,
+        "vector-sift1m-pgvector", ["pgvector17"], VectorSearch,
         "ann-benchmarks SIFT1M via pgvector HNSW (m=16, ef_construction=200), recall@10 vs QPS",
         ["qps" => HigherIsBetter, "recall_at_10" => HigherIsBetter],
-        sweep_ef, no_variant, init: true, final: true, reinit: false
+        sweep_ef, no_variant, init: true, final: true, reinit: false,
+        probe: false
     ),
     row!(
-        "embedded-sqlite-speedtest1", "sqlite", Speedtest1,
+        "embedded-sqlite-speedtest1", ["sqlite"], Speedtest1,
         "SQLite speedtest1 from the amalgamation (in container)",
         ["wall_s" => LowerIsBetter, "user_s" => LowerIsBetter, "sys_s" => LowerIsBetter],
-        sweep_single, no_variant, init: true, final: true, reinit: false
+        sweep_single, no_variant, init: true, final: true, reinit: false,
+        probe: false
+    ),
+    row!(
+        "composite-stack",
+        ["compositepg17", "compositeredis7", "compositeqdrant"],
+        Composite,
+        "PG17 + Redis 7 + Qdrant as one stack behind the app-glue client \
+         (all-fsync-per-commit), one crash-consistency probe",
+        ["ops_sec" => HigherIsBetter, "p50_ms" => LowerIsBetter,
+         "p99_ms" => LowerIsBetter],
+        sweep_single, no_variant, init: true, final: true, reinit: true,
+        probe: true
     ),
     row!(
         "oltp-sysbench-mysql84", "mysql84", Sysbench,
@@ -638,6 +671,105 @@ pub const SYSTEMS: &[SystemDef] = &[
         ready: Ready::None,
         run_extra: &[],
     },
+    // ---- the composite stack (card NB-1 Work 1) ----
+    //
+    // Three systems, one row: `composite-stack` starts all of them
+    // concurrently behind one app-glue client. Each reuses the digest
+    // pin B-0 recorded on 2026-10-17 for its single-system twin
+    // (systems/postgres17|redis7|qdrant/image.txt, byte-for-byte).
+    // Durability is FIXED, not swept (§5.2 rule 3): the pair here is
+    // the stack itself, all-fsync-per-commit — PG synchronous_commit=on
+    // and Redis appendfsync always are baked into the base args, and
+    // Qdrant upserts are acknowledged with wait=true by the client —
+    // so all three carry `variants: &[]`.
+    SystemDef {
+        name: "compositepg17",
+        kind: SystemKind::Server,
+        volume: "nbench-comp-pg-data",
+        mount: "/var/lib/postgresql/data",
+        mem_limit: "24g",
+        cpus: "16",
+        // Same PostgreSQL production guidance as postgres17 (same
+        // engine, same vendor docs; see systems/postgres17/README.md),
+        // on its own port 5434 so the stack coexists with the
+        // single-system rows on the host network, plus
+        // synchronous_commit=on baked in: the stack's durability is
+        // fixed, not swept (card NB-1; §5.2 rule 3).
+        base_args: &[
+            "-c",
+            "port=5434",
+            "-c",
+            "shared_buffers=6GB",
+            "-c",
+            "max_wal_size=8GB",
+            "-c",
+            "checkpoint_timeout=15min",
+            "-c",
+            "synchronous_commit=on",
+        ],
+        variants: &[],
+        ready: Ready::PgIsready {
+            db: "nbench",
+            port: 5434,
+        },
+        run_extra: &[
+            "-e",
+            "POSTGRES_USER=postgres",
+            "-e",
+            "POSTGRES_PASSWORD=postgres",
+            "-e",
+            "POSTGRES_DB=nbench",
+        ],
+    },
+    SystemDef {
+        name: "compositeredis7",
+        kind: SystemKind::Server,
+        volume: "nbench-comp-redis-data",
+        mount: "/data",
+        mem_limit: "12g",
+        cpus: "16",
+        // Same redis.io production guidance as redis7 (see
+        // systems/redis7/README.md) on its own port 6381, with the
+        // durable fsync policy --appendfsync always baked in: the
+        // stack's durability is fixed, not swept (card NB-1; §5.2
+        // rule 3).
+        base_args: &[
+            "--port",
+            "6381",
+            "--appendonly",
+            "yes",
+            "--save",
+            "",
+            "--appendfsync",
+            "always",
+            "--maxmemory",
+            "6gb",
+            "--maxmemory-policy",
+            "noeviction",
+        ],
+        variants: &[],
+        ready: Ready::RespPing {
+            cli: "redis-cli",
+            port: 6381,
+        },
+        run_extra: &[],
+    },
+    SystemDef {
+        name: "compositeqdrant",
+        kind: SystemKind::Server,
+        volume: "nbench-comp-qdrant-storage",
+        mount: "/qdrant/storage",
+        mem_limit: "24g",
+        cpus: "16",
+        // Stock, no server flags (same as qdrant): HNSW parameters are
+        // per-collection at load time; the client acknowledges upserts
+        // with wait=true, which is the stack's fixed durability story
+        // for the embedding leg (card NB-1; §5.2 rule 3).
+        base_args: &[],
+        variants: &[],
+        ready: Ready::Http { port: 6334 },
+        run_extra: &[],
+    },
 ];
 
 impl SystemDef {
@@ -651,11 +783,14 @@ impl SystemDef {
         match self.name {
             "postgres17" => 5432,
             "pgvector17" => 5433,
+            "compositepg17" => 5434,
             "valkey8" => 6379,
             "redis7" => 6380,
+            "compositeredis7" => 6381,
             "qdrant" => 6333,
             "mysql84" => 3307,
             "dragonfly" => 6382,
+            "compositeqdrant" => 6334,
             _ => 0,
         }
     }
@@ -669,8 +804,15 @@ impl SystemDef {
 /// One planned action.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Step {
-    /// Start (or restart) the system container, optionally with a variant.
-    Start { variant: Option<String> },
+    /// Start (or restart) one system's container, optionally with a
+    /// variant. Multi-system rows carry one Start per system, in row
+    /// order (card NB-1 Work 2).
+    Start {
+        /// Which system of the row to start.
+        system: &'static str,
+        /// Named durability variant, if any.
+        variant: Option<String>,
+    },
     /// Execute the workload driver once.
     Exec {
         /// init / cold / warmup / run.
@@ -682,6 +824,11 @@ pub enum Step {
     },
     /// Run the digest script and compare when strict.
     Digest { phase: &'static str, strict: bool },
+    /// The crash-consistency probe (card NB-1 Work 3): emitted by
+    /// `plan()` immediately after the final digest for rows with
+    /// `probe: true`, and never anywhere else. Executed by the
+    /// runner's `run_probe` through the pure `probe_plan`.
+    CrashProbe,
 }
 
 /// Build the full ordered plan for a row (the §5.2 sequencing, in one place).
@@ -691,12 +838,25 @@ pub enum Step {
 /// state, then one cold run, warmup runs and `>= 5` warm runs. The
 /// reinit digest uses the same expectation as the init digest: a
 /// deterministic dataset reproduces it, and a mismatch voids the run.
+///
+/// Multi-system rows (card NB-1 Work 2): *every* system of the row is
+/// started before the init exec, in row order, and every series
+/// restarts *every* system into the row's `variant_of` result —
+/// `start_system` refuses an unknown variant, so a wrong pairing fails
+/// loudly rather than silently restarting one system without its
+/// durability setting. Probe rows end with one [`Step::CrashProbe`]
+/// immediately after the final digest.
 pub fn plan(row: &RowDef, p: &Params) -> Vec<Step> {
     let mut steps = Vec::new();
-    if let Some(sys) = SystemDef::find(row.system)
-        && sys.kind == SystemKind::Server
-    {
-        steps.push(Step::Start { variant: None });
+    for name in row.systems {
+        if let Some(sys) = SystemDef::find(name)
+            && sys.kind == SystemKind::Server
+        {
+            steps.push(Step::Start {
+                system: name,
+                variant: None,
+            });
+        }
     }
     steps.push(Step::Exec {
         mode: "init",
@@ -711,7 +871,18 @@ pub fn plan(row: &RowDef, p: &Params) -> Vec<Step> {
     });
     for series in (row.sweep)(p) {
         let variant = (row.variant_of)(&series).map(|v| v.to_string());
-        steps.push(Step::Start { variant });
+        // Unconditional per-system Start, exactly as the single-system
+        // plan always did per series: a transient system's Start is a
+        // no-op restart in the runner, and existing rows' step
+        // sequences are unchanged (card NB-1 Work 2). The variant
+        // applies to every system of the row; a system that does not
+        // declare it fails loudly in start_system.
+        for name in row.systems {
+            steps.push(Step::Start {
+                system: name,
+                variant: variant.clone(),
+            });
+        }
         if row.reinit_per_series {
             steps.push(Step::Exec {
                 mode: "reinit",
@@ -749,6 +920,9 @@ pub fn plan(row: &RowDef, p: &Params) -> Vec<Step> {
         phase: "final",
         strict: row.strict_final_digest,
     });
+    if row.probe {
+        steps.push(Step::CrashProbe);
+    }
     steps
 }
 
@@ -835,12 +1009,145 @@ mod tests {
                 "{}: digest does not follow init",
                 row.id
             );
-            // And a final digest closes the row.
-            assert!(
-                matches!(steps.last(), Some(Step::Digest { phase: "final", .. })),
-                "{}: no final digest",
+            // A final digest closes the row, and the crash probe (the
+            // only thing allowed after it) immediately follows it with
+            // nothing after the probe (card NB-1 Work 2).
+            match steps.as_slice() {
+                [.., Step::Digest { phase: "final", .. }] => {}
+                [.., Step::Digest { phase: "final", .. }, Step::CrashProbe] => {
+                    assert!(row.probe, "{}: probe step on a non-probe row", row.id);
+                }
+                _ => panic!("{}: no final digest closing the row", row.id),
+            }
+        }
+    }
+
+    #[test]
+    fn composite_plan_starts_every_system_and_ends_with_the_probe() {
+        // Card NB-1 Work 2: the composite row's plan starts ALL THREE
+        // systems before the init exec, in row order; the crash probe
+        // runs immediately after the final digest and nothing follows
+        // it. AUX-SYSTEM-UNSTARTED (starting only the first system),
+        // PROBE-STEP-DROPPED (omitting CrashProbe) and
+        // PROBE-BEFORE-DIGEST (emitting it before the final digest)
+        // all fail here.
+        let p = Params::default();
+        let row = RowDef::find("composite-stack").expect("row");
+        let steps = plan(row, &p);
+        // every system of the row is a Server: three initial Starts
+        let firsts: Vec<&'static str> = steps
+            .iter()
+            .take(3)
+            .filter_map(|s| match s {
+                Step::Start {
+                    system,
+                    variant: None,
+                } => Some(*system),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            firsts,
+            vec!["compositepg17", "compositeredis7", "compositeqdrant"],
+            "the three systems start in row order before anything else"
+        );
+        assert!(
+            matches!(steps.get(3), Some(Step::Exec { mode: "init", .. })),
+            "the init exec follows the three starts"
+        );
+        // exactly one probe step, immediately after the final digest
+        let probes: Vec<usize> = steps
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| matches!(s, Step::CrashProbe))
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(probes, vec![steps.len() - 1], "one probe, last");
+        assert!(
+            matches!(
+                steps.get(steps.len() - 2),
+                Some(Step::Digest { phase: "final", .. })
+            ),
+            "the probe immediately follows the final digest"
+        );
+        // every per-series restart restarts all three systems too
+        // (sweep_single: one series, so 3 initial + 3 series restarts)
+        let starts = steps
+            .iter()
+            .filter(|s| matches!(s, Step::Start { .. }))
+            .count();
+        assert_eq!(starts, 6, "initial + per-series restarts, all systems");
+    }
+
+    #[test]
+    fn only_the_composite_row_probes() {
+        // `probe: false` everywhere except composite-stack, and the
+        // seven single-system rows' plans contain no CrashProbe.
+        for row in ROWS {
+            if row.id == "composite-stack" {
+                assert!(row.probe);
+            } else {
+                assert!(!row.probe, "{} unexpectedly probes", row.id);
+                let steps = plan(row, &Params::default());
+                assert!(
+                    !steps.iter().any(|s| matches!(s, Step::CrashProbe)),
+                    "{}: unexpected probe step",
+                    row.id
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn every_row_starts_exactly_its_own_systems() {
+        // The Start steps come in batches: the initial batch is the
+        // row's Server systems only (the single-system plan's rule),
+        // every per-series batch is ALL the row's systems in row order
+        // (a transient system's Start is a no-op restart, and existing
+        // rows' sequences are unchanged — card NB-1 Work 2).
+        let p = Params::default();
+        for row in ROWS {
+            let steps = plan(row, &p);
+            let starts: Vec<&'static str> = steps
+                .iter()
+                .filter_map(|s| match s {
+                    Step::Start { system, .. } => Some(*system),
+                    _ => None,
+                })
+                .collect();
+            let servers: Vec<&'static str> = row
+                .systems
+                .iter()
+                .copied()
+                .filter(|name| {
+                    SystemDef::find(name)
+                        .map(|s| s.kind == SystemKind::Server)
+                        .unwrap_or(false)
+                })
+                .collect();
+            let n_series = (row.sweep)(&p).len();
+            assert_eq!(
+                starts.len(),
+                servers.len() + n_series * row.systems.len(),
+                "{}: unexpected Start count",
                 row.id
             );
+            assert_eq!(
+                &starts[..servers.len()],
+                &servers[..],
+                "{}: initial starts are the row's server systems",
+                row.id
+            );
+            for (i, chunk) in starts[servers.len()..]
+                .chunks(row.systems.len())
+                .enumerate()
+            {
+                assert_eq!(
+                    chunk, row.systems,
+                    "{} series {}: restart batch out of row order",
+                    row.id, i
+                );
+            }
         }
     }
 
@@ -852,7 +1159,7 @@ mod tests {
         let starts: Vec<_> = steps
             .iter()
             .filter_map(|s| match s {
-                Step::Start { variant } => Some(variant.clone()),
+                Step::Start { variant, .. } => Some(variant.clone()),
                 _ => None,
             })
             .collect();

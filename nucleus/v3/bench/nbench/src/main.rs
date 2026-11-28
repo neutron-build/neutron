@@ -6,6 +6,8 @@
 //! - `report`              — regenerate the Markdown report for a date
 //! - `cleanup`             — stop every nbench server container
 //! - `vec-*`               — vector workload helpers used by driver scripts
+//! - `composite-verify`    — the composite stack's crash-consistency
+//!   verifier (card NB-1, pure over four files)
 //! - `host-info`           — print host provenance JSON
 //!
 //! Invariant owned here: argument parsing never panics and every usage
@@ -24,6 +26,7 @@ mod rows;
 mod runner;
 mod stats;
 mod vector;
+mod verify;
 
 use error::{Error, Result};
 use json::Value;
@@ -55,6 +58,7 @@ USAGE:
   nbench vec-qdrant-version --host H --port P
   nbench vec-pg-copy       --base F
   nbench vec-pg-search     --container C --query F --truth F --ef N [--limit K] [--port P] [--metrics-out F]
+  nbench composite-verify  --ledger F --pg F --redis F --qdrant F [--metrics-out F]
 ";
 
 fn arg_value(args: &[String], name: &str) -> Option<String> {
@@ -1025,6 +1029,46 @@ fn cmd_vec_pg_search(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// The composite-stack crash-consistency verifier (card NB-1 Work 5),
+/// wired like the vec-* helpers: pure over the probe's four input
+/// files (the ledger the probe-traffic client wrote, and the PG /
+/// Redis / Qdrant post-restart snapshots). Prints the metrics JSON
+/// `{"violations", "v1_lost_kv", "v2_orphan_kv", "v3_lost_emb",
+/// "v4_orphan_emb", "probe_transactions"}` on stdout (or writes it to
+/// `--metrics-out`); the rules live in [`crate::verify`], never in the
+/// client.
+fn cmd_composite_verify(args: &[String]) -> Result<()> {
+    let ledger = required(args, "ledger")?;
+    let pg = required(args, "pg")?;
+    let redis = required(args, "redis")?;
+    let qdrant = required(args, "qdrant")?;
+    let metrics_out = arg_value(args, "metrics-out");
+    let verdict = verify::verify_files(
+        &PathBuf::from(&ledger),
+        &PathBuf::from(&pg),
+        &PathBuf::from(&redis),
+        &PathBuf::from(&qdrant),
+    )?;
+    let v = Value::Obj(
+        verify::verdict_metrics(&verdict)
+            .into_iter()
+            .map(|(k, n)| (k, Value::n(n)))
+            .collect(),
+    );
+    eprintln!(
+        "composite-verify: {} violations (v1_lost_kv={}, v2_orphan_kv={}, \
+         v3_lost_emb={}, v4_orphan_emb={}) over {} probe transactions",
+        verdict.violations.total(),
+        verdict.violations.v1_lost_kv,
+        verdict.violations.v2_orphan_kv,
+        verdict.violations.v3_lost_emb,
+        verdict.violations.v4_orphan_emb,
+        verdict.probe_transactions
+    );
+    write_metrics_json(metrics_out.as_deref(), &v)?;
+    Ok(())
+}
+
 fn cmd_run(args: &[String]) -> Result<()> {
     let row_id = args
         .first()
@@ -1114,7 +1158,7 @@ fn cmd_report(args: &[String]) -> Result<()> {
 fn cmd_list() -> Result<()> {
     println!("rows:");
     for r in rows::ROWS {
-        println!("  {} (system: {})", r.id, r.system);
+        println!("  {} (systems: {})", r.id, r.systems.join(", "));
     }
     println!("systems:");
     for s in rows::SYSTEMS {
@@ -1154,6 +1198,7 @@ fn main() {
         Some("vec-recall") => ok_or_print(cmd_vec_recall(&argv[1..])),
         Some("vec-pg-copy") => ok_or_print(cmd_vec_pg_copy(&argv[1..])),
         Some("vec-pg-search") => ok_or_print(cmd_vec_pg_search(&argv[1..])),
+        Some("composite-verify") => ok_or_print(cmd_composite_verify(&argv[1..])),
         _ => {
             eprint!("{USAGE}");
             std::process::exit(2);

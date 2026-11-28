@@ -563,6 +563,61 @@ pub fn parse_duckdb_tpch(log: &str) -> Result<ParsedRun> {
     })
 }
 
+/// Parse the composite-stack client's metrics JSON from a driver log
+/// (card NB-1 Work 7).
+///
+/// The client (and the `composite-verify` subcommand) print their
+/// metrics JSON as one line on stdout; the driver tees stdout into
+/// `NB_LOG`. The traffic shape is
+/// `{"transactions": N, "wall_s": X, "ops_sec": Y, "p50_ms": Z,
+/// "p99_ms": W}` and the probe shape is `{"violations": V,
+/// "v1_lost_kv": .., "v2_orphan_kv": .., "v3_lost_emb": ..,
+/// "v4_orphan_emb": .., "probe_transactions": N}`. Only the metrics
+/// the row reports are extracted — `ops_sec`, `p50_ms`, `p99_ms`, and
+/// the probe metrics when present — and **absent fields are omitted,
+/// never invented** (§5.2 rule 8: no wrong numbers).
+pub fn parse_composite(log: &str) -> Result<ParsedRun> {
+    // The last JSON-object line of the log that yields at least one
+    // known metric: the client's metrics line is its final output.
+    for line in log.lines().rev() {
+        let line = line.trim();
+        if !line.starts_with('{') {
+            continue;
+        }
+        let Ok(v) = crate::json::parse(line) else {
+            continue;
+        };
+        let mut metrics = Vec::new();
+        for (k, val) in v.pairs().unwrap_or(&[]) {
+            let known = matches!(
+                k.as_str(),
+                "ops_sec"
+                    | "p50_ms"
+                    | "p99_ms"
+                    | "violations"
+                    | "v1_lost_kv"
+                    | "v2_orphan_kv"
+                    | "v3_lost_emb"
+                    | "v4_orphan_emb"
+                    | "probe_transactions"
+            );
+            if known && let Some(n) = val.as_f64() {
+                metrics.push((k.clone(), n));
+            }
+        }
+        if !metrics.is_empty() {
+            return Ok(ParsedRun {
+                metrics,
+                digest: None,
+            });
+        }
+    }
+    Err(Error::Parse {
+        what: "composite",
+        line: "no metrics JSON line in the driver log".into(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
