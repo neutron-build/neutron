@@ -266,17 +266,21 @@ bad() {
   st_fails=$((st_fails + 1))
 }
 
-# refused NAME PATTERN: the lint refuses the fixture, and its output holds PATTERN.
+# refused NAME PATTERN [AFTER]: the lint refuses the fixture and its output
+# holds PATTERN; with AFTER, it does not hold AFTER: the lint stopped at the
+# first rule, before it reached the one that would name AFTER.
 refused() {
   st_cases=$((st_cases + 1))
   run_case
   [ -z "$st_left" ] || { broken "$1" "$st_left"; return 0; }
   if [ "$st_rc" -eq 0 ]; then
     bad "$1" "exit 0; wanted a refusal naming: $2"
-  elif grep -qF -- "$2" <<<"$st_out"; then
-    ok "$1"
-  else
+  elif ! grep -qF -- "$2" <<<"$st_out"; then
     bad "$1" "exit $st_rc, but nothing names: $2"
+  elif [ $# -ge 3 ] && grep -qF -- "$3" <<<"$st_out"; then
+    bad "$1" "the refusal names $2, but the lint went on to name: $3"
+  else
+    ok "$1"
   fi
 }
 
@@ -444,7 +448,9 @@ pub fn h(path: &str) -> &str { path }'
   rm "$st_case/crates/zz-std/src/lib.rs"
   printf 'pub fn k() -> usize { nucleus_store::page::SLOT }\n' >"$out/b4.rs"
   ln -s "$out/b4.rs" "$st_case/crates/zz-std/src/lib.rs"
-  refused B4-SYMLINK-FILE 'api-surface: a symbolic link under a non-core crate: crates/zz-std/src/lib.rs -> '
+  # Refused by the link rule alone: the target rule would refuse this crate
+  # too (its lib.rs resolves outside the crate), and must not be reached.
+  refused B4-SYMLINK-FILE 'api-surface: a symbolic link under a non-core crate: crates/zz-std/src/lib.rs -> ' 'it compiles'
   fx
   std 'pub fn k() -> usize { 0 }'
   mkdir -p "$out/vendor"
