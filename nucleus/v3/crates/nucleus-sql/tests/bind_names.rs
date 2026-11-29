@@ -166,6 +166,13 @@ fn t_bind_names() {
         ("postgres", DEFAULT_PATH, "SELECT a + 1 AS a FROM t GROUP BY a", Expect::Outputs(&[("a", "integer")])),
         ("postgres", DEFAULT_PATH, "SELECT (SELECT max(t.a) FROM u) FROM t", Expect::Outputs(&[("max", "integer")])),
         ("postgres", DEFAULT_PATH, "SELECT a, (SELECT max(t.a) FROM u) FROM t", Expect::Err("42803", "column \"t.a\" must appear in the GROUP BY clause or be used in an aggregate function", "", "")),
+        // An aggregate of the level in ORDER BY groups the level too (§2.6; PG 17.11, observed).
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t ORDER BY count(*)", Expect::Err("42803", "column \"t.a\" must appear in the GROUP BY clause or be used in an aggregate function", "", "")),
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t ORDER BY max(a)", Expect::Err("42803", "column \"t.a\" must appear in the GROUP BY clause or be used in an aggregate function", "", "")),
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t ORDER BY count(*), a", Expect::Err("42803", "column \"t.a\" must appear in the GROUP BY clause or be used in an aggregate function", "", "")),
+        ("postgres", DEFAULT_PATH, "SELECT 1 FROM t ORDER BY count(*)", Expect::Outputs(&[("?column?", "integer")])),
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t GROUP BY a ORDER BY count(*)", Expect::Outputs(&[("a", "integer")])),
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t ORDER BY (SELECT max(x) FROM s2.t)", Expect::Outputs(&[("a", "integer")])),
         ("postgres", DEFAULT_PATH, "SELECT count(count(*)) FROM t", Expect::Err("42803", "aggregate function calls cannot be nested", "", "")),
         ("postgres", DEFAULT_PATH, "SELECT * FROM t WHERE count(*) > 0", Expect::Err("42803", "aggregate functions are not allowed in WHERE", "", "")),
         ("postgres", DEFAULT_PATH, "SELECT * FROM t JOIN u ON count(*) > 0", Expect::Err("42803", "aggregate functions are not allowed in JOIN conditions", "", "")),

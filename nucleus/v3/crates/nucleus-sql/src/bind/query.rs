@@ -799,8 +799,6 @@ impl Binder<'_> {
         let distinct = matches!(select.distinct, Some(Distinct::Distinct));
         // An unknown literal of the select list keeps `?column?` in a grouped
         // level too: nothing renames it (§2.5's observed pair; PG 17.11).
-        // §2.6: in a grouped level, a column of the level outside every aggregate is ungrouped.
-        let grouped = !group_by.is_empty() || having.is_some() || self.levels[level].has_aggregate;
         // Each item's output name, as bound, when the item has exactly one
         // output column: what ORDER BY's bare name matches first (§2.6).
         let mut item_names = Vec::with_capacity(counts.len());
@@ -822,6 +820,11 @@ impl Binder<'_> {
                 });
             }
         }
+        // §2.6: a level is grouped by GROUP BY, HAVING or an aggregate of its
+        // own, the select list's, HAVING's or ORDER BY's; ORDER BY is bound
+        // by now, so an aggregate it brings is seen. In a grouped level, a
+        // column of the level outside every aggregate is ungrouped.
+        let grouped = !group_by.is_empty() || having.is_some() || self.levels[level].has_aggregate;
         if grouped {
             for item in &select_list {
                 self.check_ungrouped(&item.expr, level, &group_by, &group_columns)?;
