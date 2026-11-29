@@ -1388,6 +1388,32 @@ pub fn k() -> usize {
 }'
   allow nucleus_store::BTree
   clean B6-CONTROL-HEAD-VOUCHED
+  # A name imported from std without `as`, used as a path's root: std's whole.
+  fx
+  std 'use std::thread;
+use std::collections::HashMap;
+pub fn k() -> usize {
+    thread::Builder::new().spawn(|| ()).is_err() as usize + HashMap::<String, u8>::new().len()
+}'
+  allow nucleus_store::BTree
+  clean B6-CONTROL-FOREIGN-IMPORT
+  # A module that gives its name to a function too: a function has no
+  # associated items, so the name is still the module's as a path's head.
+  fx
+  std 'pub mod catalog {
+    pub struct Stat;
+}
+impl catalog::Stat {
+    pub const CAP: usize = 3;
+    pub fn new() -> Self {
+        catalog::Stat
+    }
+}
+pub fn catalog() -> usize {
+    catalog::Stat::CAP
+}'
+  allow nucleus_store::BTree
+  clean B6-CONTROL-MODULE-NAMED-LIKE-FN
 
   # `Self` in an impl whose self type the lint cannot resolve to a type of its
   # own (the third gate's N4): it may be the listed type, and is judged as one.

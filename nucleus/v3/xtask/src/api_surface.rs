@@ -5618,6 +5618,16 @@ mod tests {
             },
         );
         assert!(v.iter().all(|f| f.is_empty()), "{v:?}");
+        // A name imported from std without `as` is std's whole (`thread::Builder::new()`,
+        // six paths in nucleus-wire refused before it was read so); a module
+        // that gives its name to a function too is still the module's.
+        for src in [
+            "use std::thread;\npub fn k() -> bool { thread::Builder::new().spawn(|| ()).is_err() }",
+            "pub mod catalog { pub struct Stat; }\nimpl catalog::Stat { pub const CAP: usize = 3; pub fn new() -> Self { catalog::Stat } }\npub fn catalog() -> usize { catalog::Stat::CAP }\npub fn k() -> usize {\n    let _ = catalog::Stat::new();\n    catalog::Stat::CAP\n}",
+            "extern crate std as s;\npub fn k() -> usize { s::option::Option::<u8>::None.unwrap_or(0) as usize }",
+        ] {
+            assert!(msgs(src).is_empty(), "{src}: {:?}", msgs(src));
+        }
         // Without the metadata, `dep` and `zz_a` are no roots the lint can
         // name: refused, both.
         let v = check_all(&tokens, None, &a, &inherent, &[], &Crates::default());
