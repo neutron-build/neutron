@@ -22,7 +22,7 @@ pub mod name;
 pub mod query;
 pub mod resolve;
 
-use sqlparser::ast::Statement;
+use sqlparser::ast::{ObjectName, Statement};
 
 use crate::catalog::{Catalog, PgType, SchemaId, TypeRow};
 use crate::error::{BindError, Notice};
@@ -382,6 +382,17 @@ impl<'a> Binder<'a> {
         self.type_named(&[part]).ok()
     }
 
+    /// Resolve a `Custom` type name to the type it names (§2.3), for an
+    /// output column's name (§2.5): `None` when it names no type. It raises
+    /// no NOTICE: binding the cast raised the name's (§2.1).
+    pub(crate) fn custom_namer(&self) -> impl FnMut(&ObjectName) -> Option<u32> + '_ {
+        move |name| {
+            types::name_parts(name)
+                .ok()
+                .and_then(|parts| self.lookup_type(&parts, &mut Vec::new()).ok())
+        }
+    }
+
     /// A NOTICE.
     pub(crate) fn notice(&mut self, notice: Notice) {
         self.notices.push(notice);
@@ -400,35 +411,53 @@ impl<'a> Binder<'a> {
 
     /// Look a type name up through the catalog (§2.3): absent → 42704.
     fn type_named(&mut self, parts: &[sqlparser::ast::Ident]) -> Result<u32, BindError> {
+        let mut notices = Vec::new();
+        let oid = self.lookup_type(parts, &mut notices)?;
+        self.notices.extend(notices);
+        Ok(oid)
+    }
+
+    /// [`Binder::type_named`], with the identifiers' NOTICEs (§2.1) delivered
+    /// to `notices`: a qualified name is its schema's alone, with one part
+    /// the effective path's is searched (§2.2). Absent → 42704
+    /// `type "%s" does not exist`, naming a qualified name as written after
+    /// §2.1 (`public.int4`, as PG17 does); a missing schema → 3F000 naming
+    /// the schema alone.
+    fn lookup_type(
+        &self,
+        parts: &[sqlparser::ast::Ident],
+        notices: &mut Vec<Notice>,
+    ) -> Result<u32, BindError> {
         let mut folded = Vec::with_capacity(parts.len());
         for part in parts {
-            folded.push(name::identifier(part, &mut self.notices));
+            folded.push(name::identifier(part, notices));
         }
-        let written = parts
-            .iter()
-            .map(|p| p.value.as_str())
-            .collect::<Vec<_>>()
-            .join(".");
+        let written = folded.join(".");
         let name_parts = name::NameParts {
             parts: folded,
             written: written.clone(),
         };
-        let path = self.path.clone();
         let target = name::resolve_target(self, &name_parts, &mut |_| {
-            BindError::SchemaNotFound(written.clone())
+            // The schema is the part before the name, for two or three parts.
+            let schema = name_parts
+                .parts
+                .get(name_parts.parts.len().saturating_sub(2))
+                .cloned()
+                .unwrap_or_else(|| written.clone());
+            BindError::SchemaNotFound(schema)
         })?;
         match target {
             name::Target::Path(name) => {
-                for schema in &path {
+                for schema in &self.path {
                     if let Some(row) = self.cat.type_named(*schema, name) {
                         return Ok(row.oid);
                     }
                 }
-                Err(BindError::TypeNotFound(name.to_owned()))
+                Err(BindError::TypeNotFound(written))
             }
             name::Target::Schema(schema, name) => match self.cat.type_named(schema, name) {
                 Some(row) => Ok(row.oid),
-                None => Err(BindError::TypeNotFound(name.to_owned())),
+                None => Err(BindError::TypeNotFound(written)),
             },
         }
     }

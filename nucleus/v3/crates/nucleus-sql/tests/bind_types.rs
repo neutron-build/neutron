@@ -50,6 +50,36 @@ fn t_bind_types() {
         ("SELECT 1::numeric(5, -1001)", Expect::Err("22023", "NUMERIC scale -1001 must be between -1000 and 1000", "", "")),
         ("SELECT 1::float(0)", Expect::Err("22023", "precision for type float must be at least 1 bit", "", "")),
         ("SELECT 1::float(54)", Expect::Err("22023", "precision for type float must be less than 54 bits", "", "")),
+        // §2.2 and §2.3 for types (the second gate's R8, observed on PG 17.11): a type of
+        // §3.1 under another spelling, quoted or schema-qualified, is that type, named by
+        // §2.5 as the keyword spelling is; such a spelling takes §3.1's typmod rules.
+        ("SELECT 1::pg_catalog.int4, 1::\"int4\", CAST(1 AS \"numeric\"), '1'::\"varchar\", pg_catalog.int4 '1', \"numeric\" '1', \"interval\" '1 day', '{1}'::\"int4\"[]", Expect::Outputs(&[("int4", I), ("int4", I), ("numeric", "numeric"), ("varchar", "character varying"), ("int4", I), ("numeric", "numeric"), ("interval", "interval"), ("int4", "integer[]")])),
+        ("SELECT 1::pg_catalog.\"double precision\", 1::pg_catalog.numeric(5,2), 1::\"numeric\"(5,2), 'x'::pg_catalog.varchar(2), 1::\"varchar\"(2), '1'::pg_catalog.interval(2), '2024-01-01'::pg_catalog.timestamp(3), '2024-01-01 00:00:00+00'::pg_catalog.timestamptz(3), '00:00:00'::pg_catalog.time(3), pg_catalog.int4 '1'::pg_catalog.int8", Expect::Outputs(&[
+            ("float8", "double precision"), ("numeric", "numeric(5,2)"), ("numeric", "numeric(5,2)"), ("varchar", "character varying(2)"), ("varchar", "character varying(2)"),
+            ("interval", "interval(2)"), ("timestamp", "timestamp(3) without time zone"), ("timestamptz", "timestamp(3) with time zone"), ("time", "time(3) without time zone"), ("int8", "bigint"),
+        ])),
+        ("SELECT 1::\"INT4\"", Expect::Err("42704", "type \"INT4\" does not exist", "", "")),
+        ("SELECT 1::public.int4", Expect::Err("42704", "type \"public.int4\" does not exist", "", "")),
+        ("SELECT 1::pg_catalog.nosuch", Expect::Err("42704", "type \"pg_catalog.nosuch\" does not exist", "", "")),
+        ("SELECT 1::nosuch_schema.int4", Expect::Err("3F000", "schema \"nosuch_schema\" does not exist", "", "")),
+        ("SELECT '1'::\"bpchar\"", Expect::Err("0A000", "not supported yet: type character", "", "")),
+        ("SELECT 1::\"json\"", Expect::Err("0A000", "not supported yet: type json", "", "")),
+        ("SELECT 1::pg_catalog.oid", Expect::Err("0A000", "not supported yet: type oid", "", "")),
+        ("SELECT 1::pg_catalog.bpchar(3)", Expect::Err("0A000", "not supported yet: type pg_catalog.bpchar with type modifiers", "", "")),
+        ("SELECT 1::text(5)", Expect::Err("42601", "type modifier is not allowed for type \"text\"", "", "")),
+        ("SELECT 1::\"text\"(5)", Expect::Err("42601", "type modifier is not allowed for type \"text\"", "", "")),
+        ("SELECT 1::pg_catalog.text(5)", Expect::Err("42601", "type modifier is not allowed for type \"pg_catalog.text\"", "", "")),
+        ("SELECT 1::pg_catalog.int4(5)", Expect::Err("42601", "type modifier is not allowed for type \"pg_catalog.int4\"", "", "")),
+        ("SELECT 1::\"int4\"(2)", Expect::Err("42601", "type modifier is not allowed for type \"int4\"", "", "")),
+        ("SELECT 1::\"nosuch\"(2)", Expect::Err("42704", "type \"nosuch\" does not exist", "", "")),
+        ("SELECT 1::pg_catalog.numeric(0)", Expect::Err("22023", "NUMERIC precision 0 must be between 1 and 1000", "", "")),
+        ("SELECT 1::pg_catalog.varchar(0)", Expect::Err("22023", "length for type varchar must be at least 1", "", "")),
+        ("SELECT '1'::pg_catalog.varchar(10485761)", Expect::Err("22023", "length for type varchar cannot exceed 10485760", "", "")),
+        // A type's name is named by a function's 42883 and a missing schema's 3F000 as PG 17.11
+        // writes them: the schema alone, the function as written after §2.1.
+        ("SELECT pg_catalog.coalesce(1,2)", Expect::Err("42883", "function pg_catalog.coalesce(integer, integer) does not exist", "", "No function matches the given name and argument types. You might need to add explicit type casts.")),
+        ("SELECT public.ff(1, 1)", Expect::Err("42883", "function public.ff(integer, integer) does not exist", "", "No function matches the given name and argument types. You might need to add explicit type casts.")),
+        ("SELECT \"MySchema\".\"MyFunc\"(1)", Expect::Err("3F000", "schema \"MySchema\" does not exist", "", "")),
         // §3.2: literals.
         ("SELECT 2147483647, 2147483648, 9223372036854775808, -2147483648, 0x10", Expect::Outputs(&[("?column?", I), ("?column?", "bigint"), ("?column?", "numeric"), ("?column?", I), ("?column?", I)])),
         ("SELECT 1.5, 1e3, 'y', NULL, TRUE, FALSE, int4 '5'", Expect::Outputs(&[("?column?", "numeric"), ("?column?", "numeric"), ("?column?", T), ("?column?", T), ("?column?", "boolean"), ("?column?", "boolean"), ("int4", I)])),

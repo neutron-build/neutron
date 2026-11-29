@@ -11,9 +11,9 @@
 //! What is the double's own, and why:
 //! - **Schemas.** `public`, `s2`, `ps`, `r2` and `pg_catalog` take ids above
 //!   60000 (T-6); so do the five `public` functions and the sequence.
-//! - **Types outside §3.1.** `bpchar`, `name` and `oid` are added as type
-//!   rows, so that §3.1's sentence for a type the catalog has outside the set
-//!   can be run; the binder refuses a value of any of them.
+//! - **Types outside §3.1.** `bpchar`, `name`, `oid` and `json` are added as
+//!   type rows, so that §3.1's sentence for a type the catalog has outside
+//!   the set can be run; the binder refuses a value of any of them.
 //! - **`input`.** It validates what §3.3 and §3.7's pairs reach (integer,
 //!   boolean, date, timestamptz, uuid) with the doc's messages, and accepts
 //!   the other literals of §2 to §4 as they are written.
@@ -112,6 +112,7 @@ fn type_by_regtype(name: &str) -> Option<u32> {
         "anycompatiblemultirange" => 4538,
         "name" => 19,
         "oid" => 26,
+        "json" => 114,
         "\"char\"" => 18,
         "money" => 790,
         "bit" => 1560,
@@ -168,7 +169,12 @@ fn type_rows() -> Vec<TypeRow> {
             });
         }
     }
-    for (oid, array_oid, category) in [(1042u32, 1014u32, 'S'), (19, 1003, 'S'), (26, 1028, 'N')] {
+    for (oid, array_oid, category) in [
+        (1042u32, 1014u32, 'S'),
+        (19, 1003, 'S'),
+        (26, 1028, 'N'),
+        (114, 199, 'U'),
+    ] {
         rows.push(TypeRow {
             oid,
             array_oid,
@@ -874,6 +880,7 @@ const TYPE_NAMES: &[(u32, &str)] = &[
     (1042, "bpchar"),
     (19, "name"),
     (26, "oid"),
+    (114, "json"),
 ];
 
 /// Bind one statement as a role with a search path.

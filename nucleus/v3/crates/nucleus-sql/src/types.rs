@@ -935,7 +935,7 @@ fn fields_spelled_type(fields: &Option<sqlparser::ast::IntervalFields>) -> Strin
 
 /// A type name's parts, as the binder's lookup takes them: every part must
 /// be an identifier.
-fn name_parts(name: &ObjectName) -> Result<Vec<sqlparser::ast::Ident>, BindError> {
+pub(crate) fn name_parts(name: &ObjectName) -> Result<Vec<sqlparser::ast::Ident>, BindError> {
     let mut parts = Vec::with_capacity(name.0.len());
     for part in &name.0 {
         match part {
@@ -1031,29 +1031,85 @@ pub(crate) fn resolve_data_type(
             }
         }
         Written::Custom(name, modifiers) => {
-            if !modifiers.is_empty() {
-                return Err(unsupported_type(format!(
-                    "{} with type modifiers",
-                    name.0
-                        .iter()
-                        .map(|part| match part {
-                            sqlparser::ast::ObjectNamePart::Identifier(id) => id.value.as_str(),
-                            sqlparser::ast::ObjectNamePart::Function(_) => "",
-                        })
-                        .collect::<Vec<_>>()
-                        .join(".")
-                )));
-            }
-            match lookup(&name_parts(name)?)? {
-                oid if is_scalar(oid) => {
-                    // The pin makes a keyword type `Custom` only when a typmod
-                    // it does not take was written (`text(5)`): PG17's error.
-                    Err(BindError::TypmodNotAllowed(format_type(PgType::bare(oid))))
+            // A name the pin does not take as a type keyword (§2.2, §2.3): a
+            // type of §3.1 under another spelling, quoted or schema-qualified
+            // (`"int4"`, `pg_catalog.int4`), a type outside §3.1, or no type.
+            // It is named as written, after §2.1.
+            let parts = name_parts(name)?;
+            let mut notices = Vec::new();
+            let written: Vec<String> = parts
+                .iter()
+                .map(|part| crate::bind::name::identifier(part, &mut notices))
+                .collect();
+            let written = written.join(".");
+            let oid = lookup(&parts)?;
+            if !is_scalar(oid) {
+                if !modifiers.is_empty() {
+                    return Err(unsupported_type(format!("{written} with type modifiers")));
                 }
-                oid => Err(unsupported_type(format_type(PgType::bare(oid)))),
+                return Err(unsupported_type(format_type(PgType::bare(oid))));
             }
+            custom_type(oid, &written, modifiers)
         }
         Written::Outside(spelling) => Err(unsupported_type(spelling)),
+    }
+}
+
+/// A `Custom` spelling of a type of §3.1 with what was written after it
+/// (§3.1's typmod rules; PG 17.11, observed): nothing is the bare type;
+/// `varchar(n)`, `numeric(p[, s])`, `time(p)`, `timestamp(p)`,
+/// `timestamptz(p)` and `interval(p)` take the rules of their keyword
+/// spellings; a modifier on a type that takes none is PG17's 42601, naming
+/// the type as written (`pg_catalog.int4(5)`); a modifier that is not a
+/// plain number is outside the slice.
+fn custom_type(
+    oid: u32,
+    written: &str,
+    modifiers: &[sqlparser::ast::TypeModifier],
+) -> Result<ResolvedType, BindError> {
+    use sqlparser::ast::TypeModifier;
+    let mut numbers = Vec::with_capacity(modifiers.len());
+    for modifier in modifiers {
+        match modifier {
+            TypeModifier::Number(text, false) => match text.parse::<u64>() {
+                Ok(n) => numbers.push(n),
+                Err(_) => {
+                    return Err(unsupported_type(format!("{written} with type modifiers")));
+                }
+            },
+            TypeModifier::Number(_, true)
+            | TypeModifier::Identifier(_)
+            | TypeModifier::String(_) => {
+                return Err(unsupported_type(format!("{written} with type modifiers")));
+            }
+        }
+    }
+    match (oid, numbers.as_slice()) {
+        (_, []) => Ok(ResolvedType::bare(oid)),
+        (VARCHAR, [n]) => Ok(ResolvedType::with(VARCHAR, typmod_varchar(*n)?, None)),
+        (NUMERIC, [p]) => Ok(ResolvedType::with(NUMERIC, typmod_numeric(*p, 0)?, None)),
+        (NUMERIC, [p, s]) => Ok(ResolvedType::with(
+            NUMERIC,
+            typmod_numeric(*p, *s as i64)?,
+            None,
+        )),
+        (TIME, [p]) => {
+            let (typmod, notice) = precision_typmod(Some(*p), "TIME", false);
+            Ok(ResolvedType::with(TIME, typmod, notice))
+        }
+        (TIMESTAMP, [p]) => {
+            let (typmod, notice) = precision_typmod(Some(*p), "TIMESTAMP", false);
+            Ok(ResolvedType::with(TIMESTAMP, typmod, notice))
+        }
+        (TIMESTAMPTZ, [p]) => {
+            let (typmod, notice) = precision_typmod(Some(*p), "TIMESTAMP", true);
+            Ok(ResolvedType::with(TIMESTAMPTZ, typmod, notice))
+        }
+        (INTERVAL, [p]) => {
+            let (p, notice) = precision_typmod(Some(*p), "INTERVAL", false);
+            Ok(ResolvedType::with(INTERVAL, interval_typmod(p), notice))
+        }
+        _ => Err(BindError::TypmodNotAllowed(written.to_owned())),
     }
 }
 
@@ -1091,10 +1147,16 @@ pub fn slice_name(oid: u32) -> Option<&'static str> {
 /// The §3.1 name of the type a cast or a typed literal is written to (§2.5):
 /// `slice_name` of the type it resolves to, by the spellings `written`
 /// classifies, an array type its element type's without `[]` (`'{1}'::integer[]`
-/// gives `int4`). `None` for a type outside §3.1, which never reaches an
-/// output column: binding refuses it first. Derived through `written`, whose
-/// match is exhaustive (D-7).
-pub(crate) fn slice_type_name(dt: &DataType) -> Option<&'static str> {
+/// gives `int4`). A `Custom` name is resolved through `custom`, which gives
+/// the type it names on the effective path (§2.3), so `"int4"` and
+/// `pg_catalog.int4` are named `int4` as the keyword spelling is. `None` for
+/// a type outside §3.1, which never reaches an output column: binding
+/// refuses it first. Derived through `written`, whose match is exhaustive
+/// (D-7).
+pub(crate) fn slice_type_name(
+    dt: &DataType,
+    custom: &mut dyn FnMut(&ObjectName) -> Option<u32>,
+) -> Option<&'static str> {
     Some(match written(dt) {
         Written::Scalar(oid) | Written::Integer(oid, _) => slice_name(oid)?,
         Written::Float(info) => match info {
@@ -1115,8 +1177,9 @@ pub(crate) fn slice_type_name(dt: &DataType) -> Option<&'static str> {
             TimezoneInfo::WithTimeZone | TimezoneInfo::Tz => "timestamptz",
         },
         Written::Interval { .. } => "interval",
-        Written::Array(def) => slice_type_name(array_element_type(def).ok()?)?,
-        Written::Custom(..) | Written::Outside(_) => return None,
+        Written::Array(def) => slice_type_name(array_element_type(def).ok()?, custom)?,
+        Written::Custom(name, _) => slice_name(custom(name)?)?,
+        Written::Outside(_) => return None,
     })
 }
 

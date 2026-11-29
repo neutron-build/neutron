@@ -485,7 +485,15 @@ pub(crate) fn resolve_function(
     let mut notices = Vec::new();
     let parts = name::object_name(name, &mut notices)?;
     let target = name::resolve_target(b, &parts, &mut |_| {
-        BindError::SchemaNotFound(parts.written.clone())
+        // A missing schema is named alone, as PG17 names it (3F000).
+        BindError::SchemaNotFound(
+            parts
+                .parts
+                .get(parts.parts.len().saturating_sub(2))
+                .or(parts.parts.first())
+                .cloned()
+                .unwrap_or_default(),
+        )
     })?;
     let last = parts.parts.last().cloned().unwrap_or_default();
     let inputs: Vec<u32> = args.iter().map(|a| a.ty.oid).collect();
@@ -523,7 +531,9 @@ pub(crate) fn resolve_function(
         },
         arity,
     );
-    let text = call_text(&last, &inputs, star);
+    // The call as PG17 writes it in its errors: the name's parts after §2.1,
+    // joined by periods (`pg_catalog.coalesce(integer, integer)`).
+    let text = call_text(&parts.parts.join("."), &inputs, star);
     if rows.is_empty() {
         return Err(if had_any {
             crate::bind::not_supported(format!(

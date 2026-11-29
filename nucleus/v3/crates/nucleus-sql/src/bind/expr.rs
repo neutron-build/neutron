@@ -12,8 +12,8 @@
 
 use sqlparser::ast::{
     BinaryOperator, DataType, Expr as AExpr, Function, FunctionArg, FunctionArgExpr,
-    FunctionArguments, Ident, InTarget, ObjectNamePart, Select, SelectItem, SetExpr as ASetExpr,
-    UnaryOperator, Value,
+    FunctionArguments, Ident, InTarget, ObjectName, ObjectNamePart, Select, SelectItem,
+    SetExpr as ASetExpr, UnaryOperator, Value,
 };
 
 use crate::bind::coerce::{self, Context, Failure};
@@ -1105,17 +1105,19 @@ impl Colname {
 /// The output column's name (§2.5, draft 3; PG17 `FigureColname`): an alias
 /// wins; otherwise the expression's name, strong or weak, and `?column?`
 /// when it has none. `bound` is the expression as bound, when it is at hand
-/// ([`figure_colname`]).
+/// ([`figure_colname`]). `custom` resolves a `Custom` type name to the type
+/// it names (§2.3), for a cast's name.
 pub(crate) fn output_name(
     alias: Option<&Ident>,
     expr: &AExpr,
     bound: Option<&Expr>,
     notices: &mut Vec<crate::error::Notice>,
+    custom: &mut dyn FnMut(&ObjectName) -> Option<u32>,
 ) -> String {
     if let Some(alias) = alias {
         return crate::bind::name::identifier(alias, notices);
     }
-    figure_colname(expr, bound, notices)
+    figure_colname(expr, bound, notices, custom)
         .map(Colname::name)
         .unwrap_or_else(|| "?column?".to_owned())
 }
@@ -1141,6 +1143,7 @@ fn figure_colname(
     expr: &AExpr,
     bound: Option<&Expr>,
     notices: &mut Vec<crate::error::Notice>,
+    custom: &mut dyn FnMut(&ObjectName) -> Option<u32>,
 ) -> Option<Colname> {
     let mut node = expr;
     while let AExpr::Nested(inner) = node {
@@ -1168,7 +1171,7 @@ fn figure_colname(
                 subqueries,
                 ..
             }) => subqueries.first()?.outputs.first()?.name.clone(),
-            _ => first_output_name(query, notices),
+            _ => first_output_name(query, notices, custom),
         }),
         AExpr::Case { else_result, .. } => {
             // The bound CASE's arguments: the operand when written, each
@@ -1183,7 +1186,7 @@ fn figure_colname(
             };
             match else_result
                 .as_deref()
-                .and_then(|expr| figure_colname(expr, bound_else, notices))
+                .and_then(|expr| figure_colname(expr, bound_else, notices, custom))
             {
                 Some(Colname::Strong(name)) => strong(name),
                 Some(Colname::Weak(_)) | None => Some(Colname::Weak("case".to_owned())),
@@ -1202,15 +1205,15 @@ fn figure_colname(
                 // coerce) leaves its argument's node as the bound expression.
                 other => other,
             };
-            match figure_colname(expr, bound_arg, notices) {
+            match figure_colname(expr, bound_arg, notices, custom) {
                 Some(Colname::Strong(name)) => strong(name),
-                Some(Colname::Weak(_)) | None => {
-                    Some(Colname::Weak(types::slice_type_name(data_type)?.to_owned()))
-                }
+                Some(Colname::Weak(_)) | None => Some(Colname::Weak(
+                    types::slice_type_name(data_type, custom)?.to_owned(),
+                )),
             }
         }
         AExpr::TypedString(typed) => Some(Colname::Weak(
-            types::slice_type_name(&typed.data_type)?.to_owned(),
+            types::slice_type_name(&typed.data_type, custom)?.to_owned(),
         )),
         // `interval 'string'` is a typed literal the pin builds its own way.
         AExpr::Interval(_) => Some(Colname::Weak("interval".to_owned())),
@@ -1277,11 +1280,12 @@ fn figure_colname(
 fn first_output_name(
     query: &sqlparser::ast::Query,
     notices: &mut Vec<crate::error::Notice>,
+    custom: &mut dyn FnMut(&ObjectName) -> Option<u32>,
 ) -> String {
     let mut body: &ASetExpr = &query.body;
     loop {
         match body {
-            ASetExpr::Select(select) => return first_select_name(select, notices),
+            ASetExpr::Select(select) => return first_select_name(select, notices, custom),
             ASetExpr::Query(inner) => body = &inner.body,
             ASetExpr::SetOperation { left, .. } => body = left.as_ref(),
             ASetExpr::Values(_) => return "column1".to_owned(),
@@ -1297,12 +1301,16 @@ fn first_output_name(
 /// The name of a SELECT's first output column: its first item's alias, else
 /// the item's name. A wildcard's first column needs the scope, so it is
 /// `?column?` here.
-fn first_select_name(select: &Select, notices: &mut Vec<crate::error::Notice>) -> String {
+fn first_select_name(
+    select: &Select,
+    notices: &mut Vec<crate::error::Notice>,
+    custom: &mut dyn FnMut(&ObjectName) -> Option<u32>,
+) -> String {
     match select.projection.first() {
         Some(SelectItem::ExprWithAlias { alias, .. }) => {
             crate::bind::name::identifier(alias, notices)
         }
-        Some(SelectItem::UnnamedExpr(expr)) => figure_colname(expr, None, notices)
+        Some(SelectItem::UnnamedExpr(expr)) => figure_colname(expr, None, notices, custom)
             .map(Colname::name)
             .unwrap_or_else(|| "?column?".to_owned()),
         Some(SelectItem::ExprWithAliases { .. })

@@ -886,9 +886,15 @@ impl Binder<'_> {
                 let mut more = Vec::new();
                 let output = match alias {
                     Some(alias) => Some(crate::bind::name::identifier(alias, &mut more)),
-                    None => {
-                        out_expr.map(|e| crate::bind::expr::output_name(None, e, None, &mut more))
-                    }
+                    None => out_expr.map(|e| {
+                        crate::bind::expr::output_name(
+                            None,
+                            e,
+                            None,
+                            &mut more,
+                            &mut self.custom_namer(),
+                        )
+                    }),
                 };
                 self.notices.extend(more);
                 if output.as_deref() == Some(name.as_str()) {
@@ -969,10 +975,17 @@ impl Binder<'_> {
                 let alias = alias.map(|alias| crate::bind::name::identifier(alias, &mut notices));
                 // The expression's name (§2.5). A scalar subquery's is its
                 // query's first output column's, which only binding knows
-                // when that column is a wildcard's first.
+                // when that column is a wildcard's first; a `Custom` type
+                // name is resolved through the catalog (§2.3).
                 let name = match &alias {
                     Some(alias) => alias.clone(),
-                    None => crate::bind::expr::output_name(None, expr, Some(&bound), &mut notices),
+                    None => crate::bind::expr::output_name(
+                        None,
+                        expr,
+                        Some(&bound),
+                        &mut notices,
+                        &mut self.custom_namer(),
+                    ),
                 };
                 self.notices.extend(notices);
                 let (relation, attno) = match &bound.head {
