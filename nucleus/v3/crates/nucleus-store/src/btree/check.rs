@@ -37,8 +37,11 @@
 //!   XX001"; §7.3: a reserved tag is XX001; new). Tests
 //!   `check_rejects_undecodable_entry`, `check_rejects_reserved_tag`; mutant
 //!   CHECK-NO-DECODE.
-//! - **No depth passes the height bound** (§5.4; new). Test
-//!   `reader_height_bound`.
+//! - **No depth passes the height bound** (§5.4; new): a tree of exactly
+//!   `H` levels checks, and the walk of a taller one stops with 53200 before
+//!   the page at depth `H + 1` is pinned. Tests `reader_height_bound`
+//!   (a taller tree), `height_bound_admits_a_tree_of_h_levels` (card A-4a-B's
+//!   rework: exactly `H`).
 //! - **One latch at a time, quiescent use**: the walk pins, latches, reads and
 //!   releases one page before the next, so it holds one page latch and one pin
 //!   at a time and reads a page under no latch (§5.3). It is a client read: a

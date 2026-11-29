@@ -2,7 +2,10 @@
 //! §5.4, §6.6): `get` and `seek_ge` against a `BTreeMap` on built trees at
 //! every page size, resident and cold; the two races that are card evidence
 //! for S-STORE §15.1's `t_root_latch_fair` cold variant; the height bound's
-//! descent half; the reads that never poison; and the two height seams.
+//! descent half; the reads that never poison; and the two height seams; then,
+//! from the card's rework (A-4a-B-F1 (a), (d), (f) and (h)), the height
+//! bound's boundary, the read side's damage and its broadcast, the seam's
+//! upper end, and the cold page's kept pin.
 //!
 //! Each threaded test: a 34-frame store at 4096 bytes, fanout 4 (`F_min(1)`),
 //! `std::thread::scope`, a `Pauser` installed with `set_hook`. Every pause
@@ -16,16 +19,25 @@
 //! READER-WAIT-UNDER-LATCH (`reader_waits_for_load_unlatched`),
 //! HEIGHT-DESCENT-UNCHECKED and H-LOWER-IGNORED (`reader_height_bound`),
 //! READ-POISONS (`read_faults_never_poison`), H-LOWER-IGNORED
-//! (`height_bound_seams`), H-MIN-IGNORED (`test_h_min_knob`).
+//! (`height_bound_seams`), H-MIN-IGNORED (`test_h_min_knob`); and, each rule
+//! made a pass-through: the root counted at depth 2
+//! (`height_bound_admits_a_tree_of_h_levels`), a cell naming LPID 0 unchecked
+//! (`read_rejects_cell_naming_lpid_zero`), an unmapped child raised as XX000
+//! (`read_rejects_unmapped_child`), the read's broadcast dropped
+//! (`read_broadcasts_after_releasing`), `H` refused by the seam
+//! (`height_bound_seams`), and the cold pin dropped (`reader_keeps_its_cold_pin`).
 
 mod btree_support;
 mod buf_support;
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use btree_support::{
-    FANOUT, PS, Shape, Steer, TS, TreeFile, build, ek, evict_all, evict_out, f_min, height_for,
-    invalid, leaf, over, pin, prefix_of, probe, store, store_at_floor, upper_of, value_of, walk,
+    FANOUT, PS, Shape, Steer, TS, TreeFile, build, build_inner_over, ek, evict_all, evict_out,
+    evicted, f_min, free_lpid, height_for, invalid, leaf, over, pin, pins_on, prefix_of, probe,
+    said, store, store_at_floor, upper_of, value_of, walk,
 };
 use buf_support::{Event, Pauser, spawn};
 use nucleus_store::StoreError;
@@ -35,6 +47,10 @@ use nucleus_store::poison::Sqlstate;
 
 /// The seed of the test's random byte strings: fixed, so a failure replays.
 const SEED: u64 = 0x5EED_A4A0_4B00_0011;
+
+/// What a hook of these tests records for the test's own thread (card
+/// A-4a-B's rework): a list of readings, each an answer or its error as text.
+type Readings<T> = Arc<Mutex<Vec<Result<T, String>>>>;
 
 /// A leaf of the user keys `a..=b` at `TS`, each with its value.
 fn leaf_of(a: u64, b: u64) -> Result<Shape, StoreError> {
@@ -447,7 +463,9 @@ fn read_faults_never_poison() {
 /// The two height seams of `buf` (card A-4a-B, Work 2; R-1-memory §4.2,
 /// §4.5): `height_bound` is the open's `H`, and a test build lowers it while
 /// `sizing()` keeps reporting the open's numbers; outside `1..=H` the call is
-/// an engine invariant violation.
+/// an engine invariant violation, and `H` itself is accepted (card A-4a-B's
+/// rework; S-STORE §5.4's `t_height_bound` (c): a test-only call raises the
+/// bound again).
 #[test]
 fn height_bound_seams() {
     let (_file, pool) = one_caller_store().expect("a store");
@@ -462,6 +480,15 @@ fn height_bound_seams() {
         .expect("the bound lowered to 3");
     assert_eq!(pool.height_bound(), 3);
     assert_eq!(pool.sizing().height, 5);
+    // The upper end: the pool's own `H` sets the bound back to it.
+    pool.lower_height_bound_for_tests(sizing.height)
+        .expect("the pool's own H is accepted");
+    assert_eq!(pool.height_bound(), 5);
+    assert_eq!(
+        pool.poison().class(),
+        None,
+        "a call at the pool's own H marks nothing"
+    );
     for h in [0u32, 6] {
         let (_file, pool) = one_caller_store().expect("a fresh store");
         let err = pool
@@ -514,4 +541,319 @@ fn test_h_min_knob() {
         ),
         Ok(_) => panic!("a pool below the default floor opened"),
     }
+}
+
+/// A tree of exactly `height` levels and `2^height − 1` pages (card A-4a-B's
+/// rework; A-4a-B-F1 (a)): `2^(height−1)` leaves, each holding one entry,
+/// and above them each level pairs the pages of the level below two by two,
+/// so that every inner page has one cell, whose separator is its right-most
+/// child's first key. The user keys ascend from the left-most leaf, 1 to
+/// `2^(height−1)`.
+fn shape_tall(height: u32) -> Result<Shape, StoreError> {
+    let leaves = 1u64 << (height - 1);
+    let mut level: Vec<Shape> = (1..=leaves)
+        .map(|u| leaf_of(u, u))
+        .collect::<Result<Vec<_>, StoreError>>()?;
+    for _ in 1..height {
+        let mut above: Vec<Shape> = Vec::new();
+        let mut pages = level.into_iter();
+        while let Some(left) = pages.next() {
+            let right = pages
+                .next()
+                .ok_or_else(|| invalid("a level of an odd page count"))?;
+            above.push(over(vec![left, right])?);
+        }
+        level = above;
+    }
+    level
+        .into_iter()
+        .next()
+        .ok_or_else(|| invalid("a tree of no level"))
+}
+
+/// What the height bound `h` lets a tree of exactly `h` levels do, and what
+/// it forbids a tree of `h + 1` (card A-4a-B's rework; A-4a-B-F1 (a);
+/// S-STORE §5.4: "A descent that would pin a page at depth `H + 1` stops with
+/// 53200 before that pin, which a client read returns to its caller"). On the
+/// tree of `h` levels: `get` of the first and the last user key, `check()`
+/// and `pages()`, each of which reaches depth `h`. On the tree of `h + 1`
+/// levels: `get` of the same two keys and `check()` answer 53200 for the
+/// depth `h + 1`. Nothing marks the store.
+fn bound_at(pool: &Pool<TreeFile>, h: u32, exact: u64, taller: u64) -> Result<(), StoreError> {
+    let leaves = 1u64 << (h - 1);
+    let tree = BTree::at(pool, exact);
+    for u in [1, leaves] {
+        let got = tree.get(&ek(u, TS))?;
+        if got != Some(value_of(u)?) {
+            return Err(invalid(&format!(
+                "an entry of the {h}-level tree, user key {u}: {got:?}"
+            )));
+        }
+    }
+    let stats = tree
+        .check()
+        .map_err(|e| invalid(&format!("check of the {h}-level tree: {e}")))?;
+    let pages = usize::try_from((1u64 << h) - 1).unwrap_or(usize::MAX);
+    if (stats.height, stats.pages) != (usize::try_from(h).unwrap_or(usize::MAX), pages) {
+        return Err(invalid(&format!(
+            "the {h}-level tree checks as {:?}",
+            (stats.height, stats.pages)
+        )));
+    }
+    let listed = tree.pages()?;
+    if listed.len() != pages {
+        return Err(invalid(&format!(
+            "the {h}-level tree lists {} pages, not {pages}",
+            listed.len()
+        )));
+    }
+    let tree = BTree::at(pool, taller);
+    for u in [1, 2 * leaves] {
+        match tree.get(&ek(u, TS)) {
+            Err(StoreError::HeightBound { depth, bound }) if depth == h + 1 && bound == h => {}
+            other => {
+                return Err(invalid(&format!(
+                    "an entry of the {}-level tree under the bound {h}: {other:?}",
+                    h + 1
+                )));
+            }
+        }
+    }
+    match tree.check() {
+        Err(e) if e.contains(&format!("height bound {h}")) => {}
+        Ok(stats) => {
+            return Err(invalid(&format!(
+                "check accepted a tree of {} levels under the bound {h}: {stats:?}",
+                h + 1
+            )));
+        }
+        Err(e) => return Err(invalid(&format!("check of the tall tree: {e}"))),
+    }
+    match pool.poison().class() {
+        None => Ok(()),
+        Some(class) => Err(invalid(&format!(
+            "a client read's 53200 marked the store: {class:?}"
+        ))),
+    }
+}
+
+/// The height bound's boundary (card A-4a-B's rework; A-4a-B-F1 (a); S-STORE
+/// §5.4: "A descent that would pin a page at depth `H + 1` stops with 53200
+/// before that pin"): a tree of exactly `H` levels reads and checks under the
+/// bound `H`, and one of `H + 1` levels does not. At the pool's own `H`, and
+/// again at a lowered bound, as an open with a smaller pool would set it
+/// (S3).
+#[test]
+fn height_bound_admits_a_tree_of_h_levels() {
+    let (_file, pool) = one_caller_store().expect("a store");
+    let h = pool.height_bound();
+    assert_eq!(h, 5, "the pool's own H");
+    let exact = build(&pool, &shape_tall(h).expect("the shape")).expect("a tree of H levels");
+    let taller = build(&pool, &shape_tall(h + 1).expect("the shape")).expect("H + 1 levels");
+    bound_at(&pool, h, exact, taller).expect("at the pool's own H");
+    pool.lower_height_bound_for_tests(3)
+        .expect("the bound lowered to 3");
+    let exact = build(&pool, &shape_tall(3).expect("the shape")).expect("a tree of 3 levels");
+    let taller = build(&pool, &shape_tall(4).expect("the shape")).expect("a tree of 4 levels");
+    bound_at(&pool, 3, exact, taller).expect("at the lowered bound");
+    assert_eq!(pool.poison().class(), None);
+}
+
+/// An inner cell that names LPID 0 (card A-4a-B's rework; A-4a-B-F1 (d);
+/// S-STORE §1: LPID 0 is null; §5.4 "What a pin finds"; §9.2: "Client reads
+/// never poison"): the read answers XX001 naming the cell, restarts nowhere
+/// and marks nothing, and the subtree beside the cell still reads.
+#[test]
+fn read_rejects_cell_naming_lpid_zero() {
+    let (_file, pool) = one_caller_store().expect("a store");
+    let right = build(&pool, &leaf_of(60, 70).expect("a leaf's shape")).expect("the right leaf");
+    let root = build_inner_over(&pool, &[(0, ek(50, TS))], right).expect("the damaged root");
+    let steer = Steer::new();
+    let tree = BTree::at(&pool, root).with_hook(steer.hook());
+    let before = pool.broadcast_count();
+    let err = tree
+        .get(&ek(10, TS))
+        .expect_err("a read through a cell that names LPID 0");
+    assert!(matches!(err, StoreError::Corrupt(_)), "{err:?}");
+    assert!(
+        format!("{err:?}").contains("names LPID 0"),
+        "unexpected message: {err:?}"
+    );
+    assert_eq!(err.sqlstate().code(), "XX001");
+    assert_eq!(
+        pool.poison().class(),
+        None,
+        "a client read's XX001 poisons nothing"
+    );
+    assert_eq!(
+        pool.broadcast_count(),
+        before,
+        "a client read's XX001 broadcasts nothing"
+    );
+    assert!(
+        steer.log().is_empty(),
+        "the read restarted: {:?}",
+        steer.log()
+    );
+    assert_eq!(
+        tree.get(&ek(60, TS)).expect("the right leaf's entry"),
+        Some(value_of(60).expect("the value"))
+    );
+}
+
+/// A child that a pin finds unmapped (card A-4a-B's rework; A-4a-B-F1 (d);
+/// S-STORE §5.4 "What a pin finds": "a pin that finds a referenced LPID
+/// unmapped has found damage (XX001, §9.2)"; §9.2: "Client reads never
+/// poison"): the leaf on the key's path is written, freed (S3) and gone from
+/// the pool. The read restarts once for it, and its pin of it answers XX001;
+/// nothing is marked and nothing is broadcast.
+#[test]
+fn read_rejects_unmapped_child() {
+    let (pool, root, leaf, key, _pauser) = race_fixture().expect("the fixture");
+    let PageKey::Lpid(x) = leaf else {
+        panic!("the fixture's leaf is an LPID page: {leaf:?}")
+    };
+    evict_all(&pool).expect("everything evicted");
+    free_lpid(&pool, x, FANOUT).expect("the leaf's LPID freed");
+    evict_all(&pool).expect("everything evicted");
+    let steer = Steer::new();
+    let tree = BTree::at(&pool, root).with_hook(steer.hook());
+    let before = pool.broadcast_count();
+    let err = tree.get(&key).expect_err("a read whose child is unmapped");
+    assert!(matches!(err, StoreError::Corrupt(_)), "{err:?}");
+    assert!(
+        format!("{err:?}").contains("is unmapped"),
+        "unexpected message: {err:?}"
+    );
+    assert_eq!(err.sqlstate().code(), "XX001");
+    assert_eq!(
+        pool.poison().class(),
+        None,
+        "a client read's XX001 poisons nothing"
+    );
+    assert_eq!(
+        pool.broadcast_count(),
+        before,
+        "a client read's XX001 broadcasts nothing"
+    );
+    assert_eq!(steer.log(), vec![TreeEvent::ReaderRestart { cold: leaf }]);
+}
+
+/// Lock a test mutex, recovering from poison: a panicking test thread must
+/// not turn a record into a second panic.
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A read's XX000 is followed by the broadcast, after the read released
+/// what it held (card A-4a-B's rework; A-4a-B-F1 (d); S-STORE §9.2 item 4:
+/// "the poisoner releases every latch, pin, the gate ... and **then**
+/// broadcasts"). T1's `get` is paused at the root's `Pinned`, where it holds
+/// that pin and no latch. The controller marks the store there, which is the poisoner's
+/// own broadcast, and releases T1: T1's next pool call answers `Stopped`,
+/// the read drops its pin and broadcasts, and the count grows past the
+/// poisoner's. The controller records, releases, joins, and only then does
+/// the test assert.
+#[test]
+fn read_broadcasts_after_releasing() {
+    let (pool, root, _leaf, key, pauser) = race_fixture().expect("the fixture");
+    pauser.pause_at(HookPoint::Pinned, PageKey::Lpid(root));
+    let steer = Steer::new();
+    let (arrived, poisoned, after, got) = std::thread::scope(|s| {
+        // T1 runs `get(k)` on the height-2 tree.
+        let t1 = spawn(s, &pauser, "T1", || {
+            BTree::at(&pool, root).with_hook(steer.hook()).get(&key)
+        });
+        let arrived = pauser.next_event();
+        // At the pause T1 holds the root's pin, no latch and no mutex: the
+        // controller marks the store, as a gated operation failing would.
+        let _ = pool.fail_stop(
+            StoreError::Corrupt("S3: a stand-in gated operation".into()),
+            (),
+        );
+        let poisoned = pool.broadcast_count();
+        pauser.release_all();
+        let got = t1.join();
+        (arrived, poisoned, pool.broadcast_count(), got)
+    });
+    assert!(
+        matches!(arrived, Event::Arrived(point, at, _) if point == HookPoint::Pinned && at == PageKey::Lpid(root)),
+        "T1 did not pause at the root's pin: {arrived:?}"
+    );
+    assert_eq!(
+        pool.poison().class(),
+        Some(Sqlstate::DataCorrupted),
+        "the controller's mark"
+    );
+    assert!(
+        matches!(got, Ok(Err(StoreError::Stopped(Sqlstate::DataCorrupted)))),
+        "the read did not answer Stopped: {got:?}"
+    );
+    assert!(
+        after > poisoned,
+        "the read did not broadcast after it released: {poisoned} then {after}"
+    );
+    assert!(
+        steer.log().is_empty(),
+        "the read restarted: {:?}",
+        steer.log()
+    );
+}
+
+/// The cold page's pin survives the re-descent (card A-4a-B's rework;
+/// A-4a-B-F1 (h); S-STORE §5.4's path term; §5.3: "A reader that needs a
+/// non-resident page releases its latches, pins the page and re-descends"):
+/// once `ReaderRestart` has pinned the leaf, the next descent finds it
+/// resident, because the reader still holds that pin. The pool's hook tries
+/// to evict the leaf once, at the root's second `Pinned`, during that
+/// descent: the thread then holds the root's new pin, the cold pin and no
+/// latch, so the call is made holding nothing, as its `Hold` says. The hook
+/// also reads how many pins the leaf's frame has.
+#[test]
+fn reader_keeps_its_cold_pin() {
+    let (pool, root, leaf, key, pauser) = race_fixture().expect("the fixture");
+    let pool = Arc::new(pool);
+    evict_out(&pool, leaf).expect("the leaf evicted");
+    let tried: Readings<(u64, bool)> = Arc::new(Mutex::new(Vec::new()));
+    let root_pinned = Arc::new(AtomicUsize::new(0));
+    let inner = pauser.hook();
+    let hook_pool = Arc::clone(&pool);
+    pool.set_hook(Some(Arc::new({
+        let tried = Arc::clone(&tried);
+        let root_pinned = Arc::clone(&root_pinned);
+        move |point, fired, frame| {
+            inner(point, fired, frame);
+            if point == HookPoint::Pinned
+                && fired == PageKey::Lpid(root)
+                && root_pinned.fetch_add(1, Ordering::SeqCst) == 1
+            {
+                // The re-descent's pin on the root: the leaf's frame's pins,
+                // and whether the leaf can be evicted.
+                let read = pins_on(&hook_pool, leaf)
+                    .and_then(|pins| evicted(&hook_pool, leaf).map(|evicted| (pins, evicted)));
+                lock(&tried).push(read.map_err(said));
+            }
+        }
+    })));
+    let steer = Steer::new();
+    let got = BTree::at(&pool, root).with_hook(steer.hook()).get(&key);
+    assert_eq!(
+        got.expect("the read"),
+        Some(value_of(4).expect("the value"))
+    );
+    assert_eq!(
+        root_pinned.load(Ordering::SeqCst),
+        2,
+        "the root is pinned once by each descent"
+    );
+    assert_eq!(
+        *lock(&tried),
+        vec![Ok((1, false))],
+        "the leaf's frame during the re-descent: one pin, the cold one, and no eviction"
+    );
+    assert_eq!(
+        steer.log(),
+        vec![TreeEvent::ReaderRestart { cold: leaf }],
+        "one restart for the cold leaf"
+    );
 }

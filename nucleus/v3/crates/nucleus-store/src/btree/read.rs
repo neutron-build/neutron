@@ -10,8 +10,13 @@
 //! - **R2, the root is pinned holding nothing** (§5.3: a pin that may load is
 //!   made with no latch held; §5.4 "What a pin finds": "a pin that finds a
 //!   referenced LPID unmapped has found damage (XX001, §9.2)"). The height
-//!   bound `H` is read at each descent from the root. Tests
-//!   `get_seek_on_built_trees`, `reader_height_bound`.
+//!   bound `H` is read at each descent from the root, and the root is depth
+//!   1: a tree of exactly `H` levels reads under it. An inner cell that names
+//!   LPID 0, which is null (§1), and a child a pin finds unmapped are each
+//!   `Corrupt`, before any pin of the child. Tests `get_seek_on_built_trees`,
+//!   `reader_height_bound`, `height_bound_admits_a_tree_of_h_levels`,
+//!   `read_rejects_cell_naming_lpid_zero`, `read_rejects_unmapped_child`
+//!   (the last three from card A-4a-B's rework).
 //! - **R3, coupling and the cold-page restart** (§6.2; §5.3: "A reader that
 //!   needs a non-resident page releases its latches, pins the page and
 //!   re-descends"; §5.4 "A page being loaded is not resident"): an Inner page
@@ -24,11 +29,16 @@
 //!   latches its child while it still holds that, and passes the child's latch
 //!   on to the next call; each level's pin stays in the frame that took it
 //!   until the call below returns, at most the tree's height (§5.4's path
-//!   term). A child that would be pinned at depth `H + 1`
-//!   stops with [`StoreError::HeightBound`] before that pin. Tests
-//!   `reader_restarts_on_cold_child`, `reader_waits_for_load_unlatched`,
-//!   `reader_height_bound`, `get_seek_on_built_trees`; mutants
-//!   READER-IO-UNDER-LATCH, READER-WAIT-UNDER-LATCH, HEIGHT-DESCENT-UNCHECKED.
+//!   term). The cold page's pin is kept until the next descent has pinned
+//!   that page again, and an eviction of it during that descent does not get
+//!   it. A child that would be pinned at depth `H + 1` stops with
+//!   [`StoreError::HeightBound`] before that pin, and one of exactly `H`
+//!   levels does not. Tests `reader_restarts_on_cold_child`,
+//!   `reader_waits_for_load_unlatched`, `reader_height_bound`,
+//!   `height_bound_admits_a_tree_of_h_levels`, `reader_keeps_its_cold_pin`
+//!   (the last two from card A-4a-B's rework), `get_seek_on_built_trees`;
+//!   mutants READER-IO-UNDER-LATCH, READER-WAIT-UNDER-LATCH,
+//!   HEIGHT-DESCENT-UNCHECKED.
 //! - **R4, the leaf's answer** (§6.1: "Every key below child `i` lies in
 //!   `[sep(i−1), sep(i))`"; §6.6): `get` finds the exact key or none;
 //!   `seek_ge` takes the first slot at or after `from`, and when the leaf has
@@ -41,7 +51,11 @@
 //!   client read returns to its caller"): a read raises nothing of its own,
 //!   and an XX000 a lower layer raised, which marked already, is returned
 //!   after the read dropped what it holds, then the broadcast is made (§9.2
-//!   item 4). Test `read_faults_never_poison`; mutant READ-POISONS.
+//!   item 4). A `Corrupt` of the read's marks nothing and broadcasts
+//!   nothing. Tests `read_faults_never_poison`,
+//!   `read_broadcasts_after_releasing` (card A-4a-B's rework: the broadcast
+//!   after the release), `read_rejects_cell_naming_lpid_zero`,
+//!   `read_rejects_unmapped_child`; mutant READ-POISONS.
 
 use nucleus_env::File;
 

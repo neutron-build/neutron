@@ -27,26 +27,37 @@
 //!   `check_rejects_separator_below_inherited_bound`,
 //!   `check_rejects_key_below_previous_separator_in_inner_page`,
 //!   `check_rejects_undecodable_entry`, `check_rejects_reserved_tag`,
-//!   `check_rejects_wrong_kind_or_id`; mutants CHILD0-LO-NONE,
-//!   SEP-HI-UNCHECKED, G-SEP-LO-SKIPPED, G-LO-PRECEDENCE, CHECK-NO-DECODE,
-//!   CHECK-NO-HEADER.
+//!   `check_rejects_wrong_kind_or_id`; and, from card A-4a-B's rework, one
+//!   test for each rule that had none that sees it reject:
+//!   `check_rejects_leaf_keys_out_of_order`, `check_rejects_equal_leaf_keys`,
+//!   `check_rejects_separators_out_of_order`, `check_rejects_page_reached_twice`,
+//!   `check_rejects_leaves_at_two_depths`, `check_rejects_empty_inner_page`,
+//!   `check_rejects_overlapping_cells`, `check_rejects_key_at_or_above_leaf_bound`,
+//!   `check_rejects_key_above_rightmost_inherited_bound`; mutants
+//!   CHILD0-LO-NONE, SEP-HI-UNCHECKED, G-SEP-LO-SKIPPED, G-LO-PRECEDENCE,
+//!   CHECK-NO-DECODE, CHECK-NO-HEADER.
 //! - **Reader coupling and the cold-page restart** (§6.2: "Readers use shared
 //!   latches, top-down. They hold the parent while they latch the child"; §5.3:
 //!   "A reader's hold includes no page read"; §5.4 "The load": "A page being
 //!   loaded is not resident"). A reader holds no gate, latches each parent
 //!   shared until its child is latched, and on a child that is not resident
 //!   releases every latch and pin before it pins the child holding nothing
-//!   (`read.rs`). Test `get_seek_on_built_trees` (the oracle is a `BTreeMap`);
-//!   `reader_restarts_on_cold_child` and `reader_waits_for_load_unlatched`,
-//!   which are card evidence for S-STORE §15.1's `t_root_latch_fair` cold
-//!   variant, judged there at A-4a-E; mutants READER-IO-UNDER-LATCH,
-//!   READER-WAIT-UNDER-LATCH, SEEK-BOUND-EXCLUSIVE.
+//!   (`read.rs`), and keeps the cold page's pin until the next descent has
+//!   pinned that page again. Test `get_seek_on_built_trees` (the oracle is a
+//!   `BTreeMap`); `reader_restarts_on_cold_child` and
+//!   `reader_waits_for_load_unlatched`, which are card evidence for S-STORE
+//!   §15.1's `t_root_latch_fair` cold variant, judged there at A-4a-E;
+//!   `reader_keeps_its_cold_pin` (card A-4a-B's rework); mutants
+//!   READER-IO-UNDER-LATCH, READER-WAIT-UNDER-LATCH, SEEK-BOUND-EXCLUSIVE.
 //! - **The height bound's descent half** (§5.4: "A descent that would pin a
 //!   page at depth `H + 1` stops with 53200 before that pin, which a client
 //!   read returns to its caller"; R-1-memory §4.5). `H` is
-//!   [`Pool::height_bound`], read at each descent from the root. Tests
-//!   `reader_height_bound` (HEIGHT-DESCENT-UNCHECKED's reader half; `t_height_bound`
-//!   in full is A-4a-C's), `height_bound_seams`, `test_h_min_knob`; mutants
+//!   [`Pool::height_bound`], read at each descent from the root: a tree of
+//!   exactly `H` levels reads and checks, and the page at depth `H + 1` is
+//!   never pinned. Tests `reader_height_bound` (HEIGHT-DESCENT-UNCHECKED's
+//!   reader half; `t_height_bound` in full is A-4a-C's),
+//!   `height_bound_admits_a_tree_of_h_levels` (card A-4a-B's rework: the
+//!   boundary), `height_bound_seams`, `test_h_min_knob`; mutants
 //!   HEIGHT-DESCENT-UNCHECKED, H-LOWER-IGNORED, H-MIN-IGNORED.
 //! - **§5.6's allocation arm, A1–A5** (`alloc.rs`): the allocation is the
 //!   operation's first mutation, taken under the gate in one hold of the
@@ -54,13 +65,18 @@
 //!   frames and the MapLeaf pins it still needs, drops an emptied MapLeaf's
 //!   pin before it pins another, and makes the MapLeaf resident in a gated
 //!   operation of its own, the frame first and the MapInner's latch released
-//!   before any load or wait. Tests `create_makes_empty_leaf_root`,
-//!   `create_grows_map`, `restart_finds_mapleaf_made`,
-//!   `restart_drops_emptied_mapleaf` (card evidence for RESTART-KEEPS-EMPTY-
-//!   MAPLEAF, S-STORE §15.1's pool-floor variant at A-4a-E),
-//!   `create_restart_bound` (card evidence for ALLOC-RETRY-LOWEST, judged at
-//!   A-4a-C), `create_waits_for_load_unlatched` (card evidence for
-//!   CREATE-WAIT-UNDER-MAPLEAF, S-STORE §15.1's case (l) at A-4a-E); mutants
+//!   before any load or wait, and a restart for a frame reserves holding
+//!   nothing and keeps the frame across the retry. Tests
+//!   `create_makes_empty_leaf_root`, `create_grows_map`,
+//!   `restart_finds_mapleaf_made`, `restart_drops_emptied_mapleaf` (card
+//!   evidence for RESTART-KEEPS-EMPTY-MAPLEAF, S-STORE §15.1's pool-floor
+//!   variant at A-4a-E), `create_restart_bound` (card evidence for
+//!   ALLOC-RETRY-LOWEST, judged at A-4a-C), `create_waits_for_load_unlatched`
+//!   (card evidence for CREATE-WAIT-UNDER-MAPLEAF, S-STORE §15.1's case (l)
+//!   at A-4a-E); and, from card A-4a-B's rework,
+//!   `create_keeps_the_mapleaf_pins_from_taken` (A2's pins),
+//!   `restart_drops_emptied_pin_before_pinning_another` (the order, and the
+//!   reserved frame kept), `create_restarts_for_no_frame`; mutants
 //!   RESTART-KEEPS-EMPTY-MAPLEAF, ALLOC-RETRY-LOWEST, CREATE-WAIT-UNDER-
 //!   MAPLEAF, MAPLEAF-CREATE-AGAIN, A4-NO-GROWTH.
 //! - **I-ROOT-STABLE's creation half** (§6.3: "A tree's root LPID is fixed
@@ -72,9 +88,12 @@
 //!   Tests `create_makes_empty_leaf_root` (the root is LPID 1 and `pages()` is
 //!   `[1]`), `create_grows_map` (each root is the LPID `create` returned).
 //! - **Fail-stop** (§9.2; the table below). Tests `read_faults_never_poison`,
-//!   `create_exists_is_damage`, `create_restart_meets_poison`; mutants
-//!   READ-POISONS, CREATE-EXISTS-ACCEPTED, POISON-AFTER-RELEASE,
-//!   RESTART-ON-STOPPED.
+//!   `create_exists_is_damage`, `create_restart_meets_poison`; and, from card
+//!   A-4a-B's rework, `read_broadcasts_after_releasing` (a read's XX000 is
+//!   followed by the broadcast, after the release),
+//!   `read_rejects_cell_naming_lpid_zero` and `read_rejects_unmapped_child`
+//!   (a read's XX001 marks nothing); mutants READ-POISONS,
+//!   CREATE-EXISTS-ACCEPTED, POISON-AFTER-RELEASE, RESTART-ON-STOPPED.
 //!
 //! # Fail-stop (§9.2), kept by every function
 //!
