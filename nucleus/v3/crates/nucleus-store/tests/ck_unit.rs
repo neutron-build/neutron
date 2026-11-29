@@ -1232,7 +1232,9 @@ fn claim_record_under_latch() {
             let mut probes = lock(&seen);
             if let Some(probe) = probe {
                 // The release count starts at `ClaimWritten`.
-                probes.unlatched = false;
+                if at == 0 {
+                    probes.unlatched = false;
+                }
                 probes.at[at] = Some(probe);
             } else if point == HookPoint::ReserveUnlatched
                 && probes.at[0].is_some()
