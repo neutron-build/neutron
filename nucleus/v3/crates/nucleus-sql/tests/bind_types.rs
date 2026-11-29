@@ -73,6 +73,7 @@ fn t_bind_types() {
         ("SELECT 1::\"int4\"(2)", Expect::Err("42601", "type modifier is not allowed for type \"int4\"", "", "")),
         ("SELECT 1::\"nosuch\"(2)", Expect::Err("42704", "type \"nosuch\" does not exist", "", "")),
         ("SELECT 1::pg_catalog.numeric(0)", Expect::Err("22023", "NUMERIC precision 0 must be between 1 and 1000", "", "")),
+        ("SELECT 1::pg_catalog.numeric(5,2,3)", Expect::Err("22023", "invalid NUMERIC type modifier", "", "")),
         ("SELECT 1::pg_catalog.varchar(0)", Expect::Err("22023", "length for type varchar must be at least 1", "", "")),
         ("SELECT '1'::pg_catalog.varchar(10485761)", Expect::Err("22023", "length for type varchar cannot exceed 10485760", "", "")),
         // A type's name is named by a function's 42883 and a missing schema's 3F000 as PG 17.11

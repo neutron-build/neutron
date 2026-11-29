@@ -1093,6 +1093,10 @@ fn custom_type(
             typmod_numeric(*p, *s as i64)?,
             None,
         )),
+        // PG17 refuses a third modifier before it reads the other two.
+        (NUMERIC, [_, _, ..]) => Err(BindError::InvalidTypmod(
+            "invalid NUMERIC type modifier".to_owned(),
+        )),
         (TIME, [p]) => {
             let (typmod, notice) = precision_typmod(Some(*p), "TIME", false);
             Ok(ResolvedType::with(TIME, typmod, notice))

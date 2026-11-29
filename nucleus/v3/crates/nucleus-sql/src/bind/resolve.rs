@@ -534,15 +534,6 @@ pub(crate) fn resolve_function(
     // The call as PG17 writes it in its errors: the name's parts after §2.1,
     // joined by periods (`pg_catalog.coalesce(integer, integer)`).
     let text = call_text(&parts.parts.join("."), &inputs, star);
-    if rows.is_empty() {
-        return Err(if had_any {
-            crate::bind::not_supported(format!(
-                "polymorphic, variadic or defaulted parameters in {text}"
-            ))
-        } else {
-            BindError::FunctionNotFound(text)
-        });
-    }
     let candidates: Vec<Candidate> = rows
         .into_iter()
         .map(|(args, resolved)| Candidate { args, resolved })
@@ -556,11 +547,14 @@ pub(crate) fn resolve_function(
     {
         return Ok(Some(found));
     }
-    // Step 3: the function-style cast.
+    // Step 3: the function-style cast. PG17 `func_get_detail` tries it once
+    // the exact match has failed, whether or not a function of the name
+    // exists, and by a name of one, two or three parts, where §2.2 says it
+    // points: `"varchar"(1)` and `pg_catalog.int4(1)` are casts, and
+    // `public.int4(1)` names no type.
     if !star
         && args.len() == 1
-        && parts.parts.len() == 1
-        && let Some(to) = b.type_name_oid(&parts.parts[0])
+        && let Some(to) = b.type_at(&target)
     {
         let arg = &args[0];
         let is_string_constant = arg.ty.oid == types::UNKNOWN
@@ -568,6 +562,15 @@ pub(crate) fn resolve_function(
         if is_string_constant || relabel_path(b, arg.ty.oid, to) {
             return Ok(None);
         }
+    }
+    if candidates.is_empty() {
+        return Err(if had_any {
+            crate::bind::not_supported(format!(
+                "polymorphic, variadic or defaulted parameters in {text}"
+            ))
+        } else {
+            BindError::FunctionNotFound(text)
+        });
     }
     match select_candidate(b, candidates, &inputs) {
         Pick::One(one) => Ok(Some(one)),

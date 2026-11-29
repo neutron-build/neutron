@@ -986,7 +986,15 @@ impl Binder<'_> {
                         }
                     }
                 }
-                let target = PgType::bare(self.type_named(&idents)?);
+                // A type outside §3.1 is refused as a written one is (§3.1):
+                // `bpchar('x')` names a type the slice has no value of.
+                let oid = self.type_named(&idents)?;
+                if !types::is_scalar(oid) {
+                    return Err(types::unsupported_type(types::format_type(PgType::bare(
+                        oid,
+                    ))));
+                }
+                let target = PgType::bare(oid);
                 let operand = bound
                     .into_iter()
                     .next()

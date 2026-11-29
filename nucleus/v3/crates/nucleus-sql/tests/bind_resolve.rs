@@ -44,6 +44,18 @@ fn t_bind_resolve() {
         ("SELECT avg(a), sum(a), sum(c), count(a), max(b) FROM t", Expect::Outputs(&[("avg", "numeric"), ("sum", "bigint"), ("sum", "numeric"), ("count", "bigint"), ("max", "text")])),
         ("SELECT count(a), count(*), count('x') FROM t", Expect::Outputs(&[("count", "bigint"), ("count", "bigint"), ("count", "bigint")])),
         ("SELECT int4('5'), text(1)", Expect::Outputs(&[("int4", "integer"), ("text", "text")])),
+        // §3.5's step 3 by a quoted or a qualified name, and with no function
+        // of the name at all (PG 17.11, observed; the rework's R8): the cast
+        // is tried once the exact match has failed, by a name of one, two or
+        // three parts, where §2.2 says it points.
+        ("SELECT \"varchar\"('x'), \"varchar\"(1), \"numeric\"(3.5)", Expect::Outputs(&[("varchar", "character varying"), ("varchar", "character varying"), ("numeric", "numeric")])),
+        ("SELECT pg_catalog.int4(1), pg_catalog.int4('1'), pg_catalog.int8('1'), pg_catalog.text('x'), pg_catalog.date('2024-01-01')", Expect::Outputs(&[("int4", "integer"), ("int4", "integer"), ("int8", "bigint"), ("text", "text"), ("date", "date")])),
+        ("SELECT \"uuid\"('00000000-0000-0000-0000-000000000000')", Expect::Outputs(&[("uuid", "uuid")])),
+        ("SELECT public.int4(1)", Expect::Err("42883", "function public.int4(integer) does not exist", "", NO_FUNCTION)),
+        ("SELECT public.text(1)", Expect::Err("42883", "function public.text(integer) does not exist", "", NO_FUNCTION)),
+        ("SELECT pg_catalog.int4(1, 2)", Expect::Err("42883", "function pg_catalog.int4(integer, integer) does not exist", "", NO_FUNCTION)),
+        // A type outside §3.1 is refused as a function-style cast as by `::`.
+        ("SELECT \"bpchar\"('x')", Expect::Err("0A000", "not supported yet: type character", "", "")),
         ("SELECT text(b = 'x'), float8(a) FROM t", Expect::Outputs(&[("text", "text"), ("float8", "double precision")])),
         ("SELECT text($1)", Expect::Params(&[("text", "text")], &[25])),
         ("SELECT int4($1)", Expect::Err("42725", "function int4(unknown) is not unique", "", AMBIGUOUS_FUNCTION)),

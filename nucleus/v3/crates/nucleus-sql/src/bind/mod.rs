@@ -376,10 +376,21 @@ impl<'a> Binder<'a> {
         self.param_types.get(index - 1).copied().unwrap_or(0)
     }
 
-    /// The OID of the type a single-part name has on the effective path, or `None`.
-    pub(crate) fn type_name_oid(&mut self, name: &str) -> Option<u32> {
-        let part = sqlparser::ast::Ident::new(name.to_owned());
-        self.type_named(&[part]).ok()
+    /// The type a name points to (§2.2), or `None`: §3.5's step 3 asks
+    /// whether a call's name is a type's, by one part the path's and by
+    /// two or three its schema's alone. No NOTICE is raised: the cast, if
+    /// it is one, binds the name again (§2.1).
+    pub(crate) fn type_at(&self, target: &name::Target<'_>) -> Option<u32> {
+        match target {
+            name::Target::Path(name) => self
+                .path
+                .iter()
+                .find_map(|schema| self.cat.type_named(*schema, name))
+                .map(|row| row.oid),
+            name::Target::Schema(schema, name) => {
+                self.cat.type_named(*schema, name).map(|row| row.oid)
+            }
+        }
     }
 
     /// Resolve a `Custom` type name to the type it names (§2.3), for an
