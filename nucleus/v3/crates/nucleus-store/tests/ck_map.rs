@@ -1374,6 +1374,15 @@ fn record_after_take_refused() {
     record_after_take_refused_case().unwrap_or_else(|e| panic!("{e}"));
 }
 
+/// What C's call answered in `record_after_take_refused`, and what the
+/// forged append answered.
+struct Forged {
+    /// C's checkpoint, which ends on the mark the forged append made.
+    c: Result<ImageMapRoot, String>,
+    /// The forged append's own answer.
+    append: Result<(), StoreError>,
+}
+
 /// `record_after_take_refused`'s controller.
 fn record_after_take_refused_case() -> Result<(), String> {
     let (_file, pool) = ckpt_fixture::<StdPrimitives>(31, &[], &[], false)?;
@@ -1397,31 +1406,35 @@ fn record_after_take_refused_case() -> Result<(), String> {
         }
     });
     pool.set_slot_hook(Some(hook));
-    let (r_c, forged) = thread::scope(
-        |s| -> Result<(Result<ImageMapRoot, String>, Result<(), StoreError>), String> {
-            let c = s.spawn(|| s1_checkpoint(&pool).map_err(said));
-            // The data phase writes nothing on this fixture, so the first
-            // allocation is the map phase's write of MapLeaf 0.
-            let _ = at_rx.recv();
-            let seen = pool.image_map_info().map_err(said)?;
-            let forged = pool.image_list_probe().map_err(said)?.append(
-                ImageKey::map(0, 0),
-                Ref {
-                    slot: 3,
-                    epoch: 1,
-                    crc: 0,
-                },
-            );
-            let _ = go_tx.send(());
-            let r_c = joined(c.join())?;
-            if seen.taken_to < 1 || seen.built != (0, 0) {
-                return Err(format!(
-                    "at the alloc C had not taken MapLeaf 0 and built none: {seen:?}"
-                ));
-            }
-            Ok((r_c, forged))
-        },
-    )?;
+    let Forged {
+        c: r_c,
+        append: forged,
+    } = thread::scope(|s| -> Result<Forged, String> {
+        let c = s.spawn(|| s1_checkpoint(&pool).map_err(said));
+        // The data phase writes nothing on this fixture, so the first
+        // allocation is the map phase's write of MapLeaf 0.
+        let _ = at_rx.recv();
+        let seen = pool.image_map_info().map_err(said)?;
+        let forged = pool.image_list_probe().map_err(said)?.append(
+            ImageKey::map(0, 0),
+            Ref {
+                slot: 3,
+                epoch: 1,
+                crc: 0,
+            },
+        );
+        let _ = go_tx.send(());
+        let r_c = joined(c.join())?;
+        if seen.taken_to < 1 || seen.built != (0, 0) {
+            return Err(format!(
+                "at the alloc C had not taken MapLeaf 0 and built none: {seen:?}"
+            ));
+        }
+        Ok(Forged {
+            c: r_c,
+            append: forged,
+        })
+    })?;
     pool.set_slot_hook(None);
     // C's own call ends on the mark the forged append made.
     if r_c.is_ok() {

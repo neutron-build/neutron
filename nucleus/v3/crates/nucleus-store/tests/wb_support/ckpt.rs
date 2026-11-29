@@ -350,6 +350,7 @@ pub fn s2_read_image(
         map_pages: 0,
     };
     // The page at `slot`, verified against `r` and `id`.
+    type PageAt<'a> = &'a dyn Fn(u64, &Ref, u64) -> Result<Vec<u8>, String>;
     let page_at = |slot: u64, r: &Ref, id: u64| -> Result<Vec<u8>, String> {
         let bytes = file.peek(slot * ps, ps as usize).map_err(said)?;
         nucleus_store::page::verify(&bytes, r, id).map_err(said)?;
@@ -357,13 +358,12 @@ pub fn s2_read_image(
     };
     // The map page at `(level, index)` through `r`, walked.
     fn walk(
-        file: &WbFile,
         geom: &MapGeometry,
         read: &mut ImageRead,
         level: u8,
         index: u64,
         r: Ref,
-        page_at: &dyn Fn(u64, &Ref, u64) -> Result<Vec<u8>, String>,
+        page_at: PageAt<'_>,
     ) -> Result<(), String> {
         let bytes = page_at(
             r.slot,
@@ -391,7 +391,7 @@ pub fn s2_read_image(
                 read.slots.insert(cr.slot);
             } else {
                 let (cl, ci) = geom.child(level, index, c).map_err(said)?;
-                walk(file, geom, read, cl, ci, cr, page_at)?;
+                walk(geom, read, cl, ci, cr, page_at)?;
             }
         }
         Ok(())
@@ -399,7 +399,7 @@ pub fn s2_read_image(
     if root.root.is_null() {
         return Err("the image root is null".into());
     }
-    walk(file, geom, &mut read, root.level, 0, root.root, &page_at)?;
+    walk(geom, &mut read, root.level, 0, root.root, &page_at)?;
     Ok(read)
 }
 

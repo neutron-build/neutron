@@ -540,6 +540,12 @@ fn flip_pending_needs_own_pass() {
     flip_case_c().unwrap_or_else(|e| panic!("(c): {e}"));
 }
 
+/// How many passes T may end after the controller let go of C's latch in
+/// `flip_pending_needs_own_pass` (a) before it takes C (card A-3c-C-C, Work
+/// 10b: A-3c-C-B-F4): a count, with slack over the one pass a correct build
+/// ends there.
+const PASSES_AFTER_RELEASE: usize = 4;
+
 /// The controller's reader of T's events in case (a): the next one past the
 /// reported `SweepStep`s, which is the paused `SweepEnded` or a restart.
 fn next_past_steps(pz: &Pauser) -> Result<Event, String> {
@@ -625,18 +631,31 @@ fn flip_case_a() -> Result<(), String> {
             // controller held the latch, not by any code: a controller
             // descheduled before `drop(victim)` lets them pass `BOUND`. They
             // are skipped without counting, so the bound stays on the events
-            // a correct build bounds. The stream is finite: the latch was let
-            // go above, and T's next look takes C, which ends T.
+            // a correct build bounds (card A-3c-C-B, RW-1). What is bounded
+            // is the passes T ends once C's latch was let go (card
+            // A-3c-C-C, Work 10b: A-3c-C-B-F4): each ends with a
+            // `SweepEnded`, reported from here on, since the pause at it was
+            // released above. A correct build ends at most the pass in
+            // progress at the release before T's next look takes C; a T that
+            // busy-retries forever ends pass after pass, and the count fails
+            // the test instead of hanging it (the gate's G7).
+            pz.report(SweepEnded, NO_KEY);
+            let mut passes = 0;
             let mut others = 0;
-            while others < BOUND {
+            while others < BOUND && passes <= PASSES_AFTER_RELEASE {
                 let ev = pz.next_event();
                 if seen(&ev, SweepStep, NO_KEY) {
                     continue;
                 }
-                others += 1;
                 if seen(&ev, SweepEnded, NO_KEY) {
+                    passes += 1;
+                    if passes > PASSES_AFTER_RELEASE {
+                        after = ev;
+                        break;
+                    }
                     continue;
                 }
+                others += 1;
                 after = ev;
                 break;
             }

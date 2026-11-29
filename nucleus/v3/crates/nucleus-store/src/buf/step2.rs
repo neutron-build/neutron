@@ -321,6 +321,17 @@ enum Base {
     Image,
 }
 
+/// A MapLeaf's place in the walk (M4 and M5): its level-1 MapInner, its
+/// index and its slot there.
+struct LeafSlot<'a, P: Primitives> {
+    /// The level-1 MapInner that holds its refs.
+    parent: &'a Arc<MapInner<P>>,
+    /// The MapLeaf's index.
+    i: u64,
+    /// Its slot in the MapInner.
+    c: usize,
+}
+
 /// What the hold of the MapInner's latch that chose a slot decided.
 enum Choice {
     /// The table holds a frame of the MapLeaf: back to (ii).
@@ -722,7 +733,7 @@ impl<H: File, P: Primitives> Pool<H, P> {
             })?;
 
         // M3, the walk, in post-order.
-        self.map_walk(&recorded, level, 0, k, &mut *buffers, &parked)?;
+        self.map_walk(&recorded, level, 0, k, &mut buffers, &parked)?;
 
         // M6, the end: the recorded root's ref, then the list closes.
         self.poison.check()?;
@@ -799,7 +810,7 @@ impl<H: File, P: Primitives> Pool<H, P> {
                 let c64 = u64::try_from(c)
                     .map_err(|_| raise(StoreError::Invalid("a map slot past u64".into())))?;
                 let (_, i) = geom.child(level, index, c64).map_err(raise)?;
-                if self.map_leaf(node, i, c, k, buffers, parked)? {
+                if self.map_leaf(&LeafSlot { parent: node, i, c }, k, buffers, parked)? {
                     child_written = true;
                 }
             }
@@ -870,9 +881,7 @@ impl<H: File, P: Primitives> Pool<H, P> {
     /// was written.
     fn map_leaf(
         &self,
-        parent: &Arc<MapInner<P>>,
-        i: u64,
-        c: usize,
+        slot: &LeafSlot<'_, P>,
         k: u32,
         buffers: &mut MapBuffers,
         parked: Parked<'_>,
@@ -882,11 +891,11 @@ impl<H: File, P: Primitives> Pool<H, P> {
         let list = &wb.list;
         let geom = wb.cmap.geom;
         let f = geom.fanout();
+        let LeafSlot { parent, i, c } = *slot;
         let key = PageKey::MapLeaf(i);
         let page0 = buffers.page(0).map_err(raise)?;
         let mut seen_newer = false;
-        let Some(source) = self.map_leaf_source(parent, i, c, k, page0, &mut seen_newer, parked)?
-        else {
+        let Some(source) = self.map_leaf_source(slot, k, page0, &mut seen_newer, parked)? else {
             // "A MapLeaf with no base ... has no epoch-`k` content and is not
             // part of image `k`": nothing to write; built all the same.
             parent
@@ -981,9 +990,7 @@ impl<H: File, P: Primitives> Pool<H, P> {
     /// latch. The steps (i) to (v) and the re-check are the module doc's.
     fn map_leaf_source(
         &self,
-        parent: &Arc<MapInner<P>>,
-        i: u64,
-        c: usize,
+        slot: &LeafSlot<'_, P>,
         k: u32,
         page0: &mut [u8],
         seen_newer: &mut bool,
@@ -992,6 +999,7 @@ impl<H: File, P: Primitives> Pool<H, P> {
         let raise = |e: StoreError| self.raise(e, Context::Operation);
         let wb = self.writeback().map_err(raise)?;
         let list = &wb.list;
+        let LeafSlot { parent, i, c } = *slot;
         let key = PageKey::MapLeaf(i);
         let ikey = ImageKey::map(0, i);
         // Whether (iii), the copy again, follows a frame found at `k+1`.
