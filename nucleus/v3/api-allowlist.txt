@@ -15,8 +15,10 @@
 # the standard library or a dependency, and each segment between. A type
 # alias, a generic parameter, an associated type and a projection are never
 # proved (`T::Item::CAP`, `Id::<BTree>::CAP`, `<Id<BTree>>::CAP`,
-# `<BTree as Same>::Me::open`): the type can be reached that way. A turbofish
-# on a proven head is free (`Vec::<u32>::new()`). A
+# `<BTree as Same>::Me::open`): the type can be reached that way. Nor is a
+# name proved in a crate that binds a name to a type through a macro
+# variable (`type $x`, `use … as $x` in a rule). A turbofish on a proven
+# head is free (`Vec::<u32>::new()`). A
 # name withheld that way is also refused as a method call after a dot, on
 # every receiver in all standard-tier code, because the lint cannot see a
 # receiver's type: a value of the type reaches a file that never names it by

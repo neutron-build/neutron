@@ -108,6 +108,14 @@
 //!     every segment after the root is a module or a type the core crates
 //!     declare (a const of a listed type is a path root into it: `Ref::NULL`).
 //!
+//!   None of these is proven when a crate the lint reads binds a name to a
+//!   type through a macro variable (`type $x`, `use … as $x` in a rule): the
+//!   name is a token of an invocation, and can be a prelude name's or a crate
+//!   root's (`pub type std<A> = A;` at a crate's root compiles). So a
+//!   withheld name is then refused after `::` at every path, until the names
+//!   are bound without a macro; and no segment below a core root is proven
+//!   when a core crate does it. No real crate binds a name that way.
+//!
 //!   Not proven, so refused: a type alias (`Id::<BTree>::CAP`, `Y::CAP`), a
 //!   name bound by `use … as`, a generic parameter (`T::Item::CAP` for `T:
 //!   IntoIterator<Item = BTree>`), an associated type, a projection
@@ -894,7 +902,7 @@ pub struct Crates {
     pub externals: Vec<String>,
 }
 
-/// What the lint can vouch for in a crate, by name (the fourth round's rule:
+/// What the lint can vouch for in a crate, by name (the third REWORK's rule:
 /// a withheld name after `::` is refused unless the path's head is proved to
 /// be something other than a listed type, so the heads are allowlisted, not
 /// the forms denied). A name is proven when it is:
@@ -934,6 +942,29 @@ struct Heads {
     core_values: HashSet<String>,
     siblings: Vec<String>,
     externals: Vec<String>,
+    /// The standard-tier files bind a name to a type through a macro variable
+    /// (`type $x`, `use … as $x` in a rule): no identifier of theirs is
+    /// proven then (`names_by_macro`).
+    by_macro: bool,
+    /// The same for the core crates' files: no segment below a core root is.
+    core_by_macro: bool,
+}
+
+/// Whether any of the files binds a name to a type through a macro variable:
+/// `type $x`, or `as $x` (a `use … as $x`). The name is a token of an
+/// invocation, or of an expansion nested in one, and the lint cannot say
+/// which name it bound or to what: a type alias so made can be anything's,
+/// under a prelude name's or a crate root's included (rustc accepts `pub type
+/// std<A> = A;` at a crate's root). So when a crate does this, nothing it
+/// names is proven: the remedy is to bind names without a macro. No real
+/// crate does (measured: nucleus-wire, nucleus-sql, the core crates and the
+/// gate's cost file hold no such rule).
+fn names_by_macro(tokens: &[Vec<Token>]) -> bool {
+    tokens.iter().any(|t| {
+        (0..t.len().saturating_sub(1)).any(|i| {
+            (t[i].tok.is_kw("type") || t[i].tok.is_kw("as")) && t[i + 1].tok == Tok::Punct('$')
+        })
+    })
 }
 
 impl Heads {
@@ -950,6 +981,8 @@ impl Heads {
             core_values,
             siblings: crates.siblings.clone(),
             externals: crates.externals.clone(),
+            by_macro: names_by_macro(sources),
+            core_by_macro: names_by_macro(core),
         };
         h.core_types.extend(core_modules);
         for t in sources {
@@ -1024,7 +1057,7 @@ impl Heads {
     /// type hides behind. `listed` says whether a name is a name of a listed
     /// type: such a name is the short form's to judge, never proven here.
     fn vouches(&self, name: &str, listed: &dyn Fn(&str) -> Option<usize>) -> bool {
-        if listed(name).is_some() || self.others.contains(name) {
+        if listed(name).is_some() || self.others.contains(name) || self.by_macro {
             return false;
         }
         self.types.contains(name)
@@ -1037,8 +1070,10 @@ impl Heads {
     /// Whether a path rooted at `name` is the toolchain's or a dependency's
     /// whole: the root itself, or a name imported from there.
     fn foreign_root(&self, name: &str) -> bool {
-        matches!(self.root(name), Some(Root::Std) | Some(Root::External))
-            || self.foreign.contains(name)
+        !self.others.contains(name)
+            && !self.by_macro
+            && (matches!(self.root(name), Some(Root::Std) | Some(Root::External))
+                || self.foreign.contains(name))
     }
 }
 
@@ -1056,7 +1091,7 @@ impl Heads {
     /// nowhere as a fn, a const, a static or an alias: then what is written
     /// below it in a core-rooted path is that module's or that type's own.
     fn core_vouches(&self, name: &str) -> bool {
-        self.core_types.contains(name) && !self.core_values.contains(name)
+        !self.core_by_macro && self.core_types.contains(name) && !self.core_values.contains(name)
     }
 }
 
@@ -1209,6 +1244,8 @@ struct Unproven {
     path: String,
     /// The head is a bracket or a macro variable, so there is no segment to name.
     headless: bool,
+    /// The files bind names by macro (`Heads::by_macro`): no name would do.
+    by_macro: bool,
 }
 
 /// What a path's segments are judged against: the file, the listed types by
@@ -1245,6 +1282,7 @@ impl Judge<'_> {
             seg,
             path: path.clone(),
             headless,
+            by_macro: false, // set where the judge is called, when it is why
         };
         let judged: Vec<usize> = if judge_last {
             p.segs.clone()
@@ -1281,6 +1319,11 @@ impl Judge<'_> {
                 }
             }
             return Ok(());
+        }
+        if heads.by_macro {
+            // A name bound by macro can be anything, a crate root's included:
+            // nothing here is proven.
+            return Err(fail(p.head, false));
         }
         if heads.foreign_root(name(p.head)) {
             return Ok(()); // the toolchain's or a dependency's, whole
@@ -2309,6 +2352,7 @@ fn scan(
                         seg: i,
                         path: String::new(),
                         headless: true,
+                        by_macro: false,
                     })
                 },
                 |p| {
@@ -2322,12 +2366,29 @@ fn scan(
                     }
                     .vouched(&p, false)
                     .err()
+                    .map(|mut u| {
+                        // A path rooted in a core crate is that crate's names.
+                        u.by_macro = heads.by_macro
+                            || (heads.core_by_macro
+                                && matches!(
+                                    heads.root(t[p.head].tok.name().unwrap_or_default()),
+                                    Some(Root::Core)
+                                ));
+                        u
+                    })
                 },
             );
             if let Some(u) = failed {
                 for k in owners(w) {
                     let msg = if u.headless {
                         headless_msg(&held[k].0, w)
+                    } else if u.by_macro {
+                        by_macro_msg(
+                            &held[k].0,
+                            w,
+                            &u.path,
+                            t[u.seg].tok.name().unwrap_or_default(),
+                        )
                     } else {
                         head_msg(
                             &held[k].0,
@@ -2447,6 +2508,13 @@ fn through_msg(entry: &str, seg: &str, w: &str) -> String {
 fn head_msg(entry: &str, w: &str, path: &str, seg: &str) -> String {
     format!(
         "`{w}` is withheld from the listed type `{entry}`, and the path to it is `{path}`: its segment `{seg}` is not one the lint can vouch for (a module or a type this crate declares, a name of the prelude, another crate's), so it may be the listed type behind a type alias, a generic parameter's associated type or a projection. A withheld name is refused after any such name: the item needs its own entry, or the path a head the lint can vouch for"
+    )
+}
+
+/// The message of a withheld name in a crate that binds names by macro.
+fn by_macro_msg(entry: &str, w: &str, path: &str, seg: &str) -> String {
+    format!(
+        "`{w}` is withheld from the listed type `{entry}`, and the path to it is `{path}`: its segment `{seg}` is not one the lint can vouch for, because a crate the lint reads binds a name to a type through a macro variable (`type $x`, `use … as $x` in a rule), and a name bound that way can be any type's alias, under a prelude name's or a crate root's. So it may be the listed type: the item needs its own entry, or the names a binding that is not made by a macro"
     )
 }
 
@@ -2620,6 +2688,9 @@ fn self_resolved(
                 return false;
             };
             let name = |k: usize| t[k].tok.name().unwrap_or_default();
+            if heads.by_macro {
+                return false; // as in `Judge::vouched`: nothing is proven
+            }
             if heads.foreign_root(name(p.head)) {
                 return true; // the toolchain's or a dependency's, whole
             }
@@ -3948,7 +4019,7 @@ mod tests {
         }
         // An impl for a projection is not resolved: `type Out = BTree` in the
         // impl for `u8` is legal, so `Self` there may be the listed type (the
-        // fourth round). The first version let it pass because the qualifying
+        // third REWORK). The first version let it pass because the qualifying
         // type was not listed.
         let m = msgs(
             "pub trait Tr { type Out; }\nimpl Tr for u8 { type Out = u8; }\npub trait Ext { fn go() -> u64; }\nimpl Ext for <u8 as Tr>::Out {\n    fn go() -> u64 { Self::open(7) }\n}",
@@ -4963,7 +5034,7 @@ mod tests {
             "{m:?}"
         );
         // The same in an impl for the crate's own type is the cost of the
-        // fourth round: `X` is a type alias, and the lint does not resolve
+        // third REWORK: `X` is a type alias, and the lint does not resolve
         // what an alias stands for, so it cannot vouch for the head. The item
         // is the crate's own; the remedy is a name that is not an alias.
         let m = msgs(
@@ -5307,7 +5378,7 @@ mod tests {
         assert_eq!(m.len(), 2, "{m:?}");
         assert!(m[0].1.starts_with("`CAP` follows `>::`"), "{m:?}");
         assert!(m[1].1.starts_with("macro `m!` is given `CAP`"), "{m:?}");
-        // Narrowed (the third gate, finding 4): a turbofish, or generic
+        // Narrowed (the third REWORK, finding 4): a turbofish, or generic
         // arguments, on a head the lint can vouch for are the toolchain's or
         // the crate's own, and free. The first version refused them as the
         // collision, six `Vec::<…>::new()` paths in nucleus-wire among them.
@@ -5547,6 +5618,15 @@ mod tests {
                 "the path to it is `{path}`: its segment `{seg}` is not one the lint can vouch for"
             )
         };
+        // A by-name alias whose name a declared type shares, in another module
+        // (`s::Id`): the binding wins, the declaration does not vouch for it.
+        let m = msgs(
+            "pub mod s { pub struct Id; }\npub type Id<A> = A;\npub trait Same { type Me; }\nimpl<A> Same for A { type Me = A; }\nfn g<T: Same<Me = nucleus_store::BTree>>() -> usize {\n    Id::<T::Me>::CAP\n}\npub fn k() -> usize {\n    g::<nucleus_store::BTree>()\n}",
+        );
+        assert!(
+            m.len() == 1 && m[0].1.starts_with("`CAP` follows `>::`"),
+            "{m:?}"
+        );
         // The gate's N7 and N7b: a shorthand projection off a generic
         // parameter. The parameter is no head the lint can vouch for, and
         // neither is the associated type.
@@ -5771,7 +5851,7 @@ mod tests {
         }
         // `impl Trait` in a method's signature is no impl block: read as one,
         // the method's body passed for the block and `Self` in it for another
-        // type's. Both compiled and passed the third round's lint clean.
+        // type's. Both compiled and passed the second REWORK's lint clean.
         for (src, line) in [
             (
                 "pub trait Ext { fn c(x: impl Copy) -> usize; }\nimpl Ext for nucleus_store::BTree {\n    fn c(_x: impl Copy) -> usize {\n        Self::CAP\n    }\n}",
@@ -5986,5 +6066,122 @@ mod tests {
             msgs("macro_rules! c { ($m:ident) => { $m } }\npub fn k() -> usize { c!(x) }")
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn a_crate_that_binds_a_name_by_macro_proves_no_name() {
+        let inherent = core();
+        let a = list(&["nucleus_store::BTree"]);
+        let mk = "macro_rules! mk { ($n:ident) => { pub type $n<A> = A; } }\n";
+        let same = |used: &str| {
+            format!(
+                "pub trait Same {{ type Me; }}\nimpl<A> Same for A {{ type Me = A; }}\nfn g<T: Same<Me = nucleus_store::BTree>>() -> usize {{\n    {used}\n}}\npub fn k() -> usize {{\n    g::<nucleus_store::BTree>()\n}}"
+            )
+        };
+        // Found by this rule's own audit, each compiling and clean before: a
+        // name bound by macro is no proven head, whatever else vouches for
+        // that name by name (a declaration that never expands, a same-named
+        // type in another module, a prelude name), and the listed type is
+        // then written nowhere in the path.
+        for src in [
+            format!(
+                "macro_rules! dead {{ () => {{ pub struct Id; }} }}\n{mk}mk!(Id);\n{}",
+                same("Id::<T::Me>::CAP")
+            ),
+            format!(
+                "pub mod s {{ pub struct Id; }}\n{mk}mk!(Id);\n{}",
+                same("Id::<T::Me>::CAP")
+            ),
+            format!("{mk}mk!(Vec);\n{}", same("Vec::<T::Me>::CAP")),
+            format!(
+                "pub type self_id<A> = A;\npub mod s {{ pub struct Id; }}\nmacro_rules! mk {{ ($n:ident) => {{ pub use crate::self_id as $n; }} }}\nmk!(Id);\n{}",
+                same("Id::<T::Me>::CAP")
+            ),
+        ] {
+            let m = check_with(&src, &a, &inherent);
+            assert!(
+                m.len() == 1 && m[0].msg.starts_with("`CAP` follows `>::`"),
+                "{src}: {m:?}"
+            );
+        }
+        // `Self` in an impl for such an alias may be the listed type.
+        let m = check_with(
+            &format!(
+                "pub mod s {{ pub struct Id; }}\n{mk}mk!(Id);\npub trait Ext {{ fn c() -> usize; }}\nimpl Ext for Id<nucleus_store::BTree> {{\n    fn c() -> usize {{\n        Self::CAP\n    }}\n}}"
+            ),
+            &a,
+            &inherent,
+        );
+        assert!(
+            m.len() == 1
+                && m[0].msg.starts_with("`Self::CAP`: `Self` is the self type of an impl whose head the lint cannot vouch for"),
+            "{m:?}"
+        );
+        // The cost, in such a crate only: its own type's withheld name is
+        // refused too, and the message says why. A name not withheld is free,
+        // and a listed item is.
+        let own = format!(
+            "{mk}mk!(Z);\npub struct Own;\nimpl Own {{\n    pub const CAP: usize = 1;\n    pub fn len(&self) -> usize {{ 0 }}\n}}\npub fn k() -> usize {{\n    let o = Own;\n    o.len() + Own::CAP\n}}"
+        );
+        let m = check_with(&own, &a, &inherent);
+        assert!(
+            m.len() == 1
+                && m[0]
+                    .msg
+                    .contains("binds a name to a type through a macro variable"),
+            "{m:?}"
+        );
+        let both = list(&["nucleus_store::BTree", "nucleus_store::BTree::CAP"]);
+        assert!(check_with(&own, &both, &inherent).is_empty());
+        // A macro that binds no name by a variable leaves every head proven.
+        assert!(
+            check_with(
+                "macro_rules! q { () => { pub struct Q2; } }\nq!();\nimpl Q2 { pub const CAP: usize = 1; }\npub fn k() -> usize { Q2::CAP }",
+                &a,
+                &inherent
+            )
+            .is_empty()
+        );
+        // The core crates: a name they bind by macro proves no segment of
+        // theirs either. `impl Ext for Alias<BTree>` in standard-tier code,
+        // with `Alias` an alias a core crate makes by macro and a struct of
+        // the same name elsewhere in that crate, is for the listed type: its
+        // `Self::CAP` was free while the struct vouched for the name. An
+        // alias written by name is never vouched, rule or no rule.
+        let core = |rules: &str, by_macro: bool| {
+            let mk = "macro_rules! mk { ($n:ident) => { pub type $n<A> = A; } }\n";
+            format!(
+                "{}pub struct BTree;\nimpl BTree {{ pub fn new() -> Self {{ BTree }} pub const CAP: usize = 1; }}\npub mod other {{ pub struct Alias; }}\npub mod sub {{ {}pub mod inner {{ use crate::mk; {rules} }} }}\n",
+                if by_macro { mk } else { "" },
+                if by_macro { "pub use crate::mk; " } else { "" }
+            )
+        };
+        let self_maybe =
+            "`Self::CAP`: `Self` is the self type of an impl whose head the lint cannot vouch for";
+        let a2 = list(&["nucleus_store::BTree", "nucleus_store::sub"]);
+        let std = "pub trait Ext { fn c() -> usize; }\nimpl Ext for nucleus_store::sub::inner::Alias<nucleus_store::BTree> {\n    fn c() -> usize {\n        Self::CAP\n    }\n}";
+        let run = |core_src: &str, std_src: &str| {
+            check_files_core(
+                &[core_src],
+                &[("crates/zz/src/lib.rs", std_src)],
+                &a2,
+                &inherent,
+            )
+        };
+        // An alias written by name is never vouched, rule or no rule.
+        for by_macro in [false, true] {
+            let v = run(&core("pub type Alias<A> = A;", by_macro), std);
+            assert_eq!(v[0].len(), 1, "{v:?}");
+            assert!(v[0][0].msg.starts_with(self_maybe), "{v:?}");
+        }
+        // The same alias made by macro: a struct of that name elsewhere in
+        // the core crate vouched for it before the rule.
+        let v = run(&core("mk!(Alias);", true), std);
+        assert_eq!(v[0].len(), 1, "{v:?}");
+        assert!(v[0][0].msg.starts_with(self_maybe), "{v:?}");
+        // A core crate's own type under a core root is resolved, as before.
+        let real = "pub trait Ext { fn c() -> usize; }\nimpl Ext for nucleus_store::sub::inner::Real {\n    fn c() -> usize {\n        Self::CAP\n    }\n}";
+        let v = run(&core("pub struct Real;", false), real);
+        assert!(v[0].is_empty(), "{v:?}");
     }
 }

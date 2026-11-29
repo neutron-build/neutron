@@ -174,7 +174,7 @@ pub fn manifest_problems(meta: &str, core: &[String]) -> Result<(Vec<Problem>, u
 }
 
 /// The crate names the API-surface lint needs from the same document (card
-/// A-1a-B-F2's fourth round): the standard-tier crates beside each other
+/// A-1a-B-F2's third REWORK): the standard-tier crates beside each other
 /// (`siblings`, as Rust names them), and the crates they depend on that are
 /// neither core crates nor packages of this workspace (`externals`, under the
 /// name the code uses: a dependency's `rename`, else its name). Nothing is
