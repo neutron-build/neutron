@@ -1391,6 +1391,29 @@ pub fn k() -> usize {
 }'
   allow nucleus_store::BTree
   clean B6-CONTROL-FOREIGN-RENAMED-ELSEWHERE
+  # The bound name, when a declared type in another module shares it: the
+  # second route of the audit, through `use … as` instead of `type`.
+  fx
+  std 'pub mod s {
+    pub struct Id;
+}
+pub type self_id<A> = A;
+use crate::self_id as Id;
+pub trait Same {
+    type Me;
+}
+impl<A> Same for A {
+    type Me = A;
+}
+fn g<T: Same<Me = nucleus_store::BTree>>() -> usize {
+    Id::<T::Me>::CAP
+}
+pub fn k() -> usize {
+    g::<nucleus_store::BTree>()
+}
+'
+  allow nucleus_store::BTree
+  refused B6-HEAD-USE-AS-NAME-SHARED 'crates/zz-std/src/lib.rs:13: `CAP` follows `>::` and is withheld from the listed type `nucleus_store::BTree`'
   # The same by name, with a declared type of that name in another module:
   # the binding wins, the declaration does not vouch for the name.
   fx
@@ -1922,6 +1945,26 @@ impl Ext for Id<nucleus_store::BTree> {
 '
   allow nucleus_store::BTree
   refused B6-SELF-RESOLVED-BY-NAME-BOUND-BY-MACRO 'crates/zz-std/src/lib.rs:15: `Self::CAP`: `Self` is the self type of an impl whose head the lint cannot vouch for'
+  # The same under a crate root's own name (`mk!(std)`), as an impl's self type:
+  # not resolved.
+  fx
+  std 'macro_rules! mk {
+    ($n:ident) => {
+        pub type $n<A> = A;
+    };
+}
+mk!(std);
+pub trait Ext {
+    fn c() -> usize;
+}
+impl Ext for std<nucleus_store::BTree> {
+    fn c() -> usize {
+        Self::CAP
+    }
+}
+'
+  allow nucleus_store::BTree
+  refused B6-SELF-RESOLVED-BY-NAME-BOUND-BY-MACRO-ROOT 'crates/zz-std/src/lib.rs:12: `Self::CAP`: `Self` is the self type of an impl whose head the lint cannot vouch for'
   fx
   std 'pub type self_id<A> = A;
 pub mod s {
@@ -1965,6 +2008,21 @@ pub fn k() -> usize {
 '
   allow nucleus_store::BTree
   refused B6-NAME-BOUND-BY-MACRO-COST 'crates/zz-std/src/lib.rs:12: `CAP` is withheld from the listed type `nucleus_store::BTree`, and the path to it is `Own::CAP`: its segment `Own` is not one the lint can vouch for, because a crate the lint reads binds a name to a type through a macro variable'
+  # In such a crate nothing is proven, a path rooted in `std` included:
+  # `std::sync::Once::new()` is refused while `new` is withheld (the cost).
+  fx
+  std 'macro_rules! mk {
+    ($n:ident) => {
+        pub type $n<A> = A;
+    };
+}
+mk!(Z);
+pub fn k() -> std::sync::Once {
+    std::sync::Once::new()
+}
+'
+  allow nucleus_store::BTree
+  refused B6-NAME-BOUND-BY-MACRO-COST-STD-ROOT 'crates/zz-std/src/lib.rs:8: `new` is withheld from the listed type `nucleus_store::BTree`, and the path to it is `std::sync::Once::new`: its segment `std` is not one the lint can vouch for, because a crate the lint reads binds a name to a type through a macro variable'
   fx
   std 'macro_rules! q {
     () => {
