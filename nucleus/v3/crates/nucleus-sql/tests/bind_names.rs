@@ -396,11 +396,21 @@ fn t_bind_names() {
             Head::Cast(cast) => format!("cast {:?}", cast.method),
             other => panic!("{sql}: {other:?}"),
         };
-        (
-            head,
-            refs_in(&s, select_list),
-            nucleus_sql::types::format_type(item.ty),
-        )
+        // The statement's own level only: `column_refs` visits a FROM
+        // subquery's select list too (§5.1), and its reads are not the
+        // merged column's.
+        let level = match &s.query.as_ref().unwrap().body {
+            nucleus_sql::SetExpr::Select(select) => select.level,
+            _ => panic!("{sql}: not one SELECT"),
+        };
+        let reads = s
+            .column_refs()
+            .into_iter()
+            .filter(|(_, _, _, c)| *c == select_list)
+            .filter(|(rte, _, _, _)| s.range_table[*rte].level == level)
+            .map(|(rte, attno, _, _)| (entry_name(&s, rte), attno))
+            .collect();
+        (head, reads, nucleus_sql::types::format_type(item.ty))
     };
     // Same type: the copy the join kind gives, as it is.
     for (sql, head, reads) in [
@@ -560,6 +570,52 @@ fn t_bind_names() {
         vec![("t".to_owned(), 1), ("u".to_owned(), 1)]
     );
     assert_eq!(functions(&s), vec![("=".to_owned(), "int4eq".to_owned())]);
+    // The statement's walk visits each FROM subquery's query after the
+    // statement's own expressions, by range-table order (§5.1: every column
+    // the statement reads; the query is kept in its entry, §4): the select
+    // list reads s's first output, then the subquery's WHERE and select list
+    // read t's `a` and `c`.
+    let s = bind(
+        &c,
+        "postgres",
+        DEFAULT_PATH,
+        "SELECT s.b FROM (SELECT a + 1 AS b, c FROM t WHERE a > 1) s",
+    )
+    .unwrap();
+    assert_eq!(
+        s.column_refs()
+            .into_iter()
+            .map(|(rte, attno, name, clause)| {
+                (entry_name(&s, rte), attno, name, format!("{clause:?}"))
+            })
+            .collect::<Vec<_>>(),
+        vec![
+            ("s".to_owned(), 1, "b".to_owned(), "SelectList".to_owned()),
+            ("t".to_owned(), 1, "a".to_owned(), "Where".to_owned()),
+            ("t".to_owned(), 1, "a".to_owned(), "SelectList".to_owned()),
+            ("t".to_owned(), 3, "c".to_owned(), "SelectList".to_owned()),
+        ]
+    );
+    // Nested: each once, the inner subquery's entry before the outer's.
+    let s = bind(
+        &c,
+        "postgres",
+        DEFAULT_PATH,
+        "SELECT * FROM (SELECT b FROM (SELECT b FROM t WHERE b = 'x') s1) s2",
+    )
+    .unwrap();
+    assert_eq!(
+        s.column_refs()
+            .into_iter()
+            .map(|(rte, _, _, _)| entry_name(&s, rte))
+            .collect::<Vec<_>>(),
+        vec![
+            "s2".to_owned(),
+            "t".to_owned(),
+            "t".to_owned(),
+            "s1".to_owned()
+        ]
+    );
     let s = bind(
         &c,
         "postgres",

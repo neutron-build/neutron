@@ -882,10 +882,12 @@ pub struct BoundStatement {
 }
 
 impl BoundQuery {
-    /// Visit every expression node of the query, subqueries included, each
-    /// once, parent before children, by iteration over the expression
-    /// chains (B6). The query's own nesting bounds the recursion into
-    /// subqueries and set operations.
+    /// Visit every expression node of the query, the subqueries of its
+    /// expressions included, each once, parent before children, by iteration
+    /// over the expression chains (B6). The query's own nesting bounds the
+    /// recursion into subqueries and set operations. The queries of FROM
+    /// subqueries are entries of the range table, not parts of the query's
+    /// expressions: [`BoundStatement::for_each_expr`] visits them.
     pub fn for_each_expr(&self, f: &mut dyn FnMut(&Expr)) {
         let mut roots = Vec::new();
         push_query_roots(self, &mut roots);
@@ -969,7 +971,9 @@ fn visit_with_subqueries(expr: &Expr, f: &mut dyn FnMut(&Expr)) {
 impl BoundStatement {
     /// Visit every expression node of the statement, subqueries included,
     /// each once, parent before children, by iteration over the expression
-    /// chains (B6).
+    /// chains (B6): the statement's query and clauses, then each FROM
+    /// subquery's query, by range-table order (§5.1: every column the
+    /// statement reads).
     pub fn for_each_expr(&self, f: &mut dyn FnMut(&Expr)) {
         if let Some(query) = &self.query {
             query.for_each_expr(f);
@@ -999,6 +1003,13 @@ impl BoundStatement {
             }
             if let Some(expr) = where_clause {
                 visit_with_subqueries(expr, f);
+            }
+        }
+        // Each FROM subquery's query, once: it is an entry of the range
+        // table, never a part of another query's expressions.
+        for rte in &self.range_table {
+            if let RteKind::Subquery { query } = &rte.kind {
+                query.for_each_expr(f);
             }
         }
     }
