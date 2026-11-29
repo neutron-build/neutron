@@ -839,18 +839,24 @@ fn restart_drops_emptied_pin_before_pinning_another() {
 /// frame that an acquisition can reach is resident and pinned, as holds at
 /// the pool floor would hold them, so `create`'s try under the gate answers
 /// `None`. The restart releases the gate, reserves holding nothing, and waits
-/// for an unpin. At that wait the controller releases T2, the thread that
-/// holds every pin, and the waiting reserve takes one of the frames T2 held.
-/// The frame is then the operation's: the retry reserves no second one.
+/// for an unpin. At that wait the controller gives one pin back, and the
+/// waiting reserve takes that frame, the only one it can take. The frame is
+/// then the operation's: the retry reserves no second one.
 ///
-/// T2 is a test-only pin (S3): it takes a pin on every page and is paused
-/// once the last of them is made, so that it holds all of them at its pause
-/// and no latch, no gate and no mutex.
+/// T2 is a test-only pin (S3): it takes a pin on every page and ends once
+/// they are made, the pins living on in a list the controller holds. The
+/// pin given back is an LPID page's, whose eviction leaves every MapLeaf
+/// resident, so the retry's allocation is the same whatever frame it is.
+/// The controller keeps the other pins until T1 has ended, since T1's try
+/// must still find no frame on its retry, and gives them all up if T1 waits
+/// for an unpin a second time, so that no wait of T1's can outlive the
+/// script.
 ///
-/// The controller waits on the `Pauser` alone: T2's pause, T1's wait for an
-/// unpin, and both threads' `Done` come there, so a T1 that ends early, by
-/// the restart budget or by an error, ends the script instead of hanging
-/// it. It records, releases, joins, and only then does the test assert.
+/// The controller waits on the `Pauser` alone: T1's waits for an unpin and
+/// both threads' `Done` come there, and it joins T1 only once T1's `Done`
+/// has come and it holds nothing. So a T1 that ends early, by the restart
+/// budget or by an error, ends the script instead of hanging it. It records,
+/// joins, and only then does the test assert.
 #[test]
 fn create_restarts_for_no_frame() {
     let (_file, pool) = store(4096, 34, FANOUT, 1).expect("a store");
@@ -895,10 +901,16 @@ fn create_restarts_for_no_frame() {
     // holds A-3c-C's epoch-copy reserve too, so each count below is read
     // against this one.
     let base = stats.reserved;
-    let (last_frame, last) = holders.last().copied().expect("a frame holds a page");
+    // The frame whose pin is given back.
+    let (spare_frame, _spare) = holders
+        .iter()
+        .copied()
+        .find(|(_, key)| matches!(key, PageKey::Lpid(_)))
+        .expect("a frame holds an LPID page");
+    // T2's pins, for the controller to give back.
+    let held: Arc<Mutex<Vec<Pin<'_, TreeFile>>>> = Arc::new(Mutex::new(Vec::new()));
     let pauser = Pauser::new();
     pool.set_hook(Some(pauser.hook()));
-    pauser.pause_at(HookPoint::Pinned, last);
     // A plain reservation's acquisition has no key: LPID 0, which is null.
     pauser.report(HookPoint::UnpinWait, lpid(0));
     // The tree's hook: the log, the budget, and how many frames are reserved
@@ -923,11 +935,10 @@ fn create_restarts_for_no_frame() {
             lock(&reserved_at).push((at, read));
         })
     };
-    let (arrived, seen, at_wait, out) = thread::scope(|s| {
-        // T2, a test-only pin (S3), takes a pin on every page and is paused
-        // once the last of them is made.
+    let (t2_out, t2_done, seen, at_wait, waits, t1_out) = thread::scope(|s| {
+        // T2, a test-only pin (S3), takes a pin on every page; it ends once
+        // they are made, and its pins live on in the controller's list.
         let t2 = spawn(s, &pauser, "T2", || {
-            let mut pins: Vec<Pin<'_, TreeFile>> = Vec::new();
             for (_, key) in &holders {
                 let pin = match pool.pin_page(*key, &Hold::nothing())? {
                     PinOutcome::Pinned(p) => p,
@@ -935,42 +946,67 @@ fn create_restarts_for_no_frame() {
                         return Err(invalid("a page the test made resident is unmapped"));
                     }
                 };
-                pins.push(pin);
+                lock(&held).push(pin);
             }
-            drop(pins);
             Ok(())
         });
-        let arrived = pauser.next_event();
+        let t2_out = t2.join();
+        // T2's own `Done`, taken before T1 starts, so that every event the
+        // script takes next is T1's or one of T1's waits.
+        let t2_done = pauser.next_event();
         // T1 runs `create`.
         let t1 = spawn(s, &pauser, "T1", || {
             BTree::create_with_hook(&pool, hook).map(|t| t.root())
         });
-        // T1's wait for an unpin, if it comes to one: T2 is the holder and
-        // fires none. At it T1 holds nothing and the table's mutex is free.
-        let seen = pauser.next_event();
-        let at_wait: Option<Result<(u32, u32), String>> = match &seen {
-            Event::Seen(point, at, _) if *point == HookPoint::UnpinWait && *at == lpid(0) => Some(
-                pool.stats()
-                    .map(|s| (s.reserved, s.unpin_waiters))
-                    .map_err(said),
-            ),
-            _ => None,
+        // T1's waits for an unpin, if it comes to any: T2 is gone, so T1 is
+        // the only thread that can wait. At a wait T1 holds nothing and the
+        // table's mutex is free.
+        let mut at_wait: Option<Result<(u32, u32), String>> = None;
+        let mut waits = 0usize;
+        let seen = loop {
+            let event = pauser.next_event();
+            match &event {
+                Event::Seen(point, at, _) if *point == HookPoint::UnpinWait && *at == lpid(0) => {
+                    let mut held = lock(&held);
+                    if waits == 0 {
+                        at_wait = Some(
+                            pool.stats()
+                                .map(|s| (s.reserved, s.unpin_waiters))
+                                .map_err(said),
+                        );
+                        // The one pin given back: T1's reserve takes that
+                        // frame, the only one it can take.
+                        if let Some(at) = held.iter().position(|p| p.frame() == spare_frame) {
+                            drop(held.remove(at));
+                        }
+                    } else {
+                        // A second wait: everything is given back.
+                        held.clear();
+                    }
+                    waits += 1;
+                }
+                _ => break event,
+            }
         };
-        // T2's pins go, and T1's waiting reserve takes one of their frames.
         pauser.release_all();
-        let t2_out = t2.join();
+        // From here the controller holds nothing of the pool's, so it can
+        // join T1 whatever T1 waits for.
+        lock(&held).clear();
         let t1_out = t1.join();
-        (arrived, seen, at_wait, (t1_out, t2_out))
+        (t2_out, t2_done, seen, at_wait, waits, t1_out)
     });
+    t2_out
+        .expect("T2 did not panic")
+        .expect("T2's pins on every page");
     assert!(
-        matches!(arrived, Event::Arrived(point, at, _) if point == HookPoint::Pinned && at == last),
-        "T2 did not pause at its last pin, on {last:?} in frame {}: {arrived:?}",
-        last_frame.0
+        matches!(t2_done, Event::Done("T2")),
+        "T2 did not end after its pins were made: {t2_done:?}"
     );
     assert!(
-        matches!(seen, Event::Seen(point, at, _) if point == HookPoint::UnpinWait && at == lpid(0)),
-        "T1 did not wait for an unpin: {seen:?}"
+        matches!(seen, Event::Done("T1")),
+        "T1 did not end while the controller held the other pins: {seen:?}"
     );
+    assert_eq!(waits, 1, "T1's waits for an unpin");
     assert_eq!(
         at_wait,
         Some(Ok((base, 1))),
@@ -1004,10 +1040,6 @@ fn create_restarts_for_no_frame() {
         "at the Restart the operation holds no frame of its own; at the RestartPinned \
          the one the restart reserved; at the retry's BeforeAlloc that one and no other"
     );
-    let (t1_out, t2_out) = out;
-    t2_out
-        .expect("T2 did not panic")
-        .expect("T2's pins on every page");
     let root = t1_out.expect("T1 did not panic").expect("T1's create");
     assert_eq!(root, x, "the root is the next LPID");
     assert_eq!(pool.stats().expect("stats").unpin_waiters, 0);
