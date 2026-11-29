@@ -1124,9 +1124,11 @@ fn split_prefers_group_boundary() {
     let inside: Vec<Cell> = vec![
         cell_of_cost(&a, 5, 1000).expect("a cell"),
         cell_of_cost(&a, 6, 1000).expect("a cell"),
-        cell_of_cost(&b, 5, 50).expect("a cell"),
+        // Within B the larger ts comes first (§7.2), so the 50-byte cell
+        // takes ts 7 to lead its group.
+        cell_of_cost(&b, 7, 50).expect("a cell"),
         cell_of_cost(&b, 6, 690).expect("a cell"),
-        cell_of_cost(&b, 7, 690).expect("a cell"),
+        cell_of_cost(&b, 5, 690).expect("a cell"),
     ];
     let outside: Vec<Cell> = vec![
         cell_of_cost(&a, 5, quarter(4096)).expect("a cell"),
