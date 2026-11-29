@@ -1,9 +1,10 @@
-//! The B+tree on `buf` (S-STORE §6; card A-4a-B, row A-4a's second card):
-//! the handle over a write-back pool, the operation context of a gated
-//! operation and its restarts, the reader's descent, §5.6's allocation arm
-//! with the `create` that uses it, and `check`. At this card the tree has no
-//! insert: card A-4a-C adds the writer, and card A-4a-D retires the seed's
-//! `tree` and `pool` and re-exports this module's handle at the crate root.
+//! The B+tree on `buf` (S-STORE §6; cards A-4a-B and A-4a-C, row A-4a's
+//! second and third cards): the handle over a write-back pool, the operation
+//! context of a gated operation and its restarts, the reader's descent, §5.6's
+//! allocation arm with the `create` that uses it, the writer's descent and
+//! leaf step with its split plan and `insert`, and `check`. The seed's `tree`
+//! and `pool` stay until card A-4a-D retires them and re-exports this
+//! module's handle at the crate root.
 //!
 //! The tree adds no synchronisation of its own (Limit 1): every latch, pin,
 //! gate hold and wait it reaches is one of `buf`'s, each with the poison mark
@@ -13,7 +14,8 @@
 //! # Invariants owned here
 //!
 //! Each names the tests that pin it and the mutants they kill. Tests are in
-//! `tests/btree_read.rs`, `tests/btree_check.rs` and `tests/btree_create.rs`.
+//! `tests/btree_read.rs`, `tests/btree_check.rs`, `tests/btree_create.rs`,
+//! `tests/btree_split.rs`, `tests/btree_model.rs` and `tests/btree_spec.rs`.
 //!
 //! - **I-TREE's read side** (§6.1: "Every key below child `i` lies in
 //!   `[sep(i−1), sep(i))`"; "Leaves hold entries with strictly ascending
@@ -36,6 +38,23 @@
 //!   `check_rejects_key_above_rightmost_inherited_bound`; mutants
 //!   CHILD0-LO-NONE, SEP-HI-UNCHECKED, G-SEP-LO-SKIPPED, G-LO-PRECEDENCE,
 //!   CHECK-NO-DECODE, CHECK-NO-HEADER.
+//! - **I-TREE's write side** (§6.1; card A-4a-C, `write.rs` and `plan.rs`):
+//!   the writer changes only pages of a path it holds exclusively, top-down,
+//!   and a split's separator is the shortest one between the halves
+//!   (§6.4, P-SEPARATOR), so every descent routes as §6.1 says. Tests
+//!   `tree_model_exact` (the oracle is a `BTreeMap` over §6.1 and §9.1
+//!   alone), `split_orders_exhaustive`, `split_separator_shortest`,
+//!   `split_prefers_group_boundary`, `split_boundaries_every_page_size`
+//!   (each with the test's own oracle for the separator and the split point);
+//!   mutants SPLIT-OFF-BY-ONE, SEP-NOT-UPDATED, SEP-NOT-SHORTEST,
+//!   SPLIT-IGNORES-GROUPS, LEAF-SAFE-INNER-COST.
+//! - **T-COUPLING** (§6.2: "Writers use latch coupling ... release every
+//!   ancestor once the latched child is *safe*"; card A-0-F4: the test asserts
+//!   the structure): a split never reaches past its retained path, and one
+//!   that would is an engine invariant violation, XX000. Tests
+//!   `tree_model_exact`, `split_without_retained_ancestor_refused` (through
+//!   [`BTree::insert_early_release`], the seed's X-0-F1-F1 hook); mutants
+//!   COUPLING-EARLY-RELEASE, G-ERR-AS-ROOT.
 //! - **Reader coupling and the cold-page restart** (§6.2: "Readers use shared
 //!   latches, top-down. They hold the parent while they latch the child"; §5.3:
 //!   "A reader's hold includes no page read"; §5.4 "The load": "A page being
@@ -55,10 +74,18 @@
 //!   [`Pool::height_bound`], read at each descent from the root: a tree of
 //!   exactly `H` levels reads and checks, and the page at depth `H + 1` is
 //!   never pinned. Tests `reader_height_bound` (HEIGHT-DESCENT-UNCHECKED's
-//!   reader half; `t_height_bound` in full is A-4a-C's),
-//!   `height_bound_admits_a_tree_of_h_levels` (card A-4a-B's rework: the
-//!   boundary), `height_bound_seams`, `test_h_min_knob`; mutants
-//!   HEIGHT-DESCENT-UNCHECKED, H-LOWER-IGNORED, H-MIN-IGNORED.
+//!   reader half), `height_bound_admits_a_tree_of_h_levels` (card A-4a-B's
+//!   rework: the boundary), `height_bound_seams`, `test_h_min_knob`, and,
+//!   with the writer's half, `t_height_bound` and `t_height_bound_lowered`
+//!   (card A-4a-C); mutants HEIGHT-DESCENT-UNCHECKED, H-LOWER-IGNORED,
+//!   H-MIN-IGNORED, HEIGHT-SPLIT-UNCHECKED.
+//! - **The height bound's split half** (§5.4: "An operation whose reservation
+//!   includes a root split of a tree of `H` levels raises 53200 before its
+//!   first mutation"; card A-4a-C, `write.rs` L4 and `plan.rs` step 5): the
+//!   plan is made on owned copies, `PlanReady` fires, and a root split of a
+//!   tree of `H` levels fails the insert before its first mutation, which
+//!   poisons the store. Tests `t_height_bound`, `t_height_bound_lowered`;
+//!   mutants HEIGHT-SPLIT-UNCHECKED, HEIGHT-DESCENT-UNCHECKED.
 //! - **§5.6's allocation arm, A1–A5** (`alloc.rs`): the allocation is the
 //!   operation's first mutation, taken under the gate in one hold of the
 //!   free-set lock; a restart happens only before it, keeps the reserved
@@ -78,7 +105,12 @@
 //!   `restart_drops_emptied_pin_before_pinning_another` (the order, and the
 //!   reserved frame kept), `create_restarts_for_no_frame`; mutants
 //!   RESTART-KEEPS-EMPTY-MAPLEAF, ALLOC-RETRY-LOWEST, CREATE-WAIT-UNDER-
-//!   MAPLEAF, MAPLEAF-CREATE-AGAIN, A4-NO-GROWTH.
+//!   MAPLEAF, MAPLEAF-CREATE-AGAIN, A4-NO-GROWTH; and, at card A-4a-C,
+//!   `t_alloc_restart_progress` (ALLOC-RETRY-LOWEST on A-3c's allocator),
+//!   `t_alloc_restart_progress_no_free` (ALLOC-NEW-MAPLEAF-IN-PLACE),
+//!   `t_alloc_restart_progress_dirty` (DIRTY-MAPLEAF-PIN-DROPPED),
+//!   `split_waits_for_load_unlatched` (CREATE-WAIT-UNDER-MAPLEAF on a
+//!   split's creation).
 //! - **I-ROOT-STABLE's creation half** (§6.3: "A tree's root LPID is fixed
 //!   when the tree is created and never changes"; §6.8 "allocates a root
 //!   leaf"). [`BTree::create`] returns a handle whose root is the one LPID it
@@ -87,20 +119,89 @@
 //!   call is S-STORE §15's stand-in S5, a second tree made by a test-only call.
 //!   Tests `create_makes_empty_leaf_root` (the root is LPID 1 and `pages()` is
 //!   `[1]`), `create_grows_map` (each root is the LPID `create` returned).
+//! - **I-ROOT-STABLE's split half** (§6.3: "Root split: move the root's cells
+//!   into two new pages and rewrite the root as an inner page with two
+//!   children"; card A-4a-C, `write.rs` L9): a root split leaves the root's
+//!   LPID and its header identity where they are. Test `row_i_root_stable`
+//!   (after every root split the root LPID is the original and a descent from
+//!   it reads every key); mutant ROOT-MOVES.
+//! - **The restart rule** (§5.6 "Restart": "An operation restarts only before
+//!   its first mutation; an LPID allocation counts as one"; "After its first
+//!   mutation an operation never restarts"; card A-4a-C): the writer restarts
+//!   only before L7's `Taken`, and from L8 on every error fails the
+//!   operation; the `Restart` and `GateReleased` events report the flag as it
+//!   is. Tests `t_split_reserve_order` and its variants (every `Restart` has
+//!   `mutated: false`), `create_makes_empty_leaf_root`; mutant
+//!   SPLIT-RESERVE-AFTER-PRUNE.
+//! - **The split's atomicity and reservation order** (§6.4 "Atomicity": "The
+//!   insert decides whether it splits from the prune's marks, before the
+//!   prune mutates"; "An insert that does not split reserves nothing"; §5.6:
+//!   "A split's reservation precedes its prune"; §10.3: the prune "must run
+//!   before a leaf split", "in one page mutation"; open point OP-C2, the
+//!   reservation is exact; card A-4a-C, `write.rs` L2–L8 and `plan.rs`): the
+//!   fit tests and the plan run on owned copies, L5–L7 reserve exactly what
+//!   the plan needs before the first mutation, and L8 (2) applies exactly the
+//!   marks. Tests `t_split_reserve_order` and its variants,
+//!   `t_split_reserve_order_marks_fit`, `split_boundaries_every_page_size`,
+//!   `tree_model_exact` (`leak_check`); mutants SPLIT-RESERVE-AFTER-PRUNE,
+//!   SPLIT-RESERVE-ALWAYS, RESERVE-OVER, ROOT-RESERVE-ONE, PRUNE-NOT-APPLIED.
+//! - **I-LINK-ATOMIC's split half** (§5.6: "An operation that allocates
+//!   several LPIDs, such as a split that also splits its parent, takes them
+//!   in one hold of the free-set lock"; an LPID is taken in the gated
+//!   operation that links it): L7 takes the plan's LPIDs in one call and L8
+//!   creates and links each. Tests `t_alloc_restart_progress`,
+//!   `tree_model_exact` (`leak_check`), `split_boundaries_every_page_size`
+//!   (the LPID counts); mutants ALLOC-RETRY-LOWEST, RESERVE-OVER.
+//! - **The MapLeafs of the pages to dirty are pinned first, and kept across a
+//!   restart** (§5.6 "Restart": "the operation pins it before its first
+//!   mutation, reading a cold one in place only where §5.3 lets it read, with
+//!   no inner page's exclusive latch held, and otherwise restarting to pin
+//!   it. A restart keeps these pins with its reservation's"; card S-MU; open
+//!   point OP-C3, the writer always restarts; §4.1 "Residency"): L5 pins each
+//!   clean page's MapLeaf before the first mutation, a cold one restarts the
+//!   operation pinning it holding nothing, and a retry keeps the pins and
+//!   releases those no planned page needs (`op.rs`'s `restart`). Tests
+//!   `t_split_reserve_order`'s dirty variant, `t_alloc_restart_progress_dirty`,
+//!   `t_alloc_restart_progress_no_free` (the probes); mutants
+//!   DIRTY-MAPLEAF-UNDER-P, DIRTY-MAPLEAF-PIN-DROPPED, DIRTY-MAPLEAF-UNPINNED.
+//! - **The prune's application** (§10.3: the prune "must run before a leaf
+//!   split", "in one page mutation", and deletes exactly what `prune::marks`
+//!   marked with the `w` the prune will use; §6.4: it "applies exactly those
+//!   marks"): L8 (2) removes the marked cells, highest slot first, in the
+//!   leaf's one mutation. Tests `split_boundaries_every_page_size` (family
+//!   (B)), `t_split_reserve_order` (the pruned versions are gone); mutant
+//!   PRUNE-NOT-APPLIED.
+//! - **I-ENTRY-UNIQUE** (§9.1: inserting an ordinary entry whose key exists
+//!   "with an identical value: a no-op"; "with a different value: XX001"):
+//!   [`BTree::insert`] answers [`Inserted::Identical`] and mutates nothing,
+//!   or fails `Corrupt`, which poisons. Tests `insert_existing_key`,
+//!   `tree_model_exact` (`ReInsert`); mutants DUP-OVERWRITES.
+//! - **The write-side check is XX000** (§3.2 "Apply never sees it"; §9.2: an
+//!   error of another class inside a gated operation is an engine invariant
+//!   violation; A-2-F3; open point OP-C4): `insert` refuses a key past
+//!   `K_MAX`, a value past `V_INLINE` and an entry `validate_entry` refuses
+//!   with `Invalid`, through `fail_stop`, before the gate. Tests
+//!   `tree_size_checks_every_page_size`, `insert_validates_entries`; mutants
+//!   G4-TREE-KMAX-PLUS1, VALIDATE-OFF.
+//! - **One mutation entry point** (§5.6: a page is marked dirty before its
+//!   first mutation, at the gate's epoch; `write.rs`'s `mutate`): test
+//!   `mutation_takes_current_epoch`; mutant MUTATE-OLD-EPOCH.
 //! - **Fail-stop** (§9.2; the table below). Tests `read_faults_never_poison`,
 //!   `create_exists_is_damage`, `create_restart_meets_poison`; and, from card
 //!   A-4a-B's rework, `read_broadcasts_after_releasing` (a read's XX000 is
 //!   followed by the broadcast, after the release),
 //!   `read_rejects_cell_naming_lpid_zero` and `read_rejects_unmapped_child`
-//!   (a read's XX001 marks nothing); mutants READ-POISONS,
-//!   CREATE-EXISTS-ACCEPTED, POISON-AFTER-RELEASE, RESTART-ON-STOPPED.
+//!   (a read's XX001 marks nothing), and, from card A-4a-C,
+//!   `insert_existing_key` (the mark precedes the insert's first release);
+//!   mutants READ-POISONS, CREATE-EXISTS-ACCEPTED, POISON-AFTER-RELEASE,
+//!   RESTART-ON-STOPPED, INSERT-ERR-NO-POISON.
 //!
 //! # Fail-stop (§9.2), kept by every function
 //!
 //! | Call | Error | Poisons |
 //! |---|---|---|
 //! | any call on a poisoned store | `Stopped(class)`, from the entry check ([`Poison::check`]) before anything | no: it is marked already |
-//! | [`BTree::create`], from the gate's first acquisition to its end, restarts included | every error, a lower layer's included | yes: [`Pool::fail_stop`] with the whole context, which marks with [`Context::Operation`] before the context is dropped and broadcasts after (an error of a class outside §9.2's five becomes XX000) |
+//! | [`BTree::create`], [`BTree::insert`], from the gate's first acquisition to its end, restarts included; and `insert`'s sizes and validity, before the gate | every error, a lower layer's included: an entry `insert` refuses is XX000, since "Apply never sees it" (§3.2) | yes: [`Pool::fail_stop`] with the whole context, which marks with [`Context::Operation`] before the context is dropped and broadcasts after (an error of a class outside §9.2's five becomes XX000) |
 //! | [`BTree::get`], [`BTree::seek_ge`], [`BTree::check`], [`BTree::pages`] | `Corrupt` (XX001), `Env` (58030), [`StoreError::HeightBound`] (53200) | no ("Client reads never poison"; §5.4: "which a client read returns to its caller") |
 //! | the same | an XX000 a lower layer raised, which marked already | the read drops what it holds, then calls [`Pool::broadcast`] (§9.2 item 4: the poisoner releases, **then** broadcasts) |
 //!
@@ -110,11 +211,15 @@
 //! wait it reaches has the mark in its predicate and is reached by the
 //! broadcast (BUF-WAIT-MARK, BUF-BROADCAST). Every error the tree itself makes
 //! inside `create` (`Corrupt` for a creation that finds its LPID live,
-//! `Internal` for a restart after a mutation) is raised through `fail_stop`
-//! while the context is still held. A read raises nothing of its own above
-//! XX001 and 53200: an LPID a page references that a pin finds unmapped is
-//! `Corrupt` ("a pin that finds a referenced LPID unmapped has found damage
-//! (XX001, §9.2)"), and so is an inner cell that names LPID 0.
+//! `Internal` for a restart after a mutation) and inside `insert` (`Corrupt`
+//! for a re-insert with a different value or a pin that finds a referenced
+//! LPID unmapped, `HeightBound`, and `Internal` for a plan/apply drift or a
+//! restart after a mutation) is raised through `fail_stop` while the context
+//! is still held. A restart makes no mark (§9.2: "A restart is no failure").
+//! A read raises nothing of its own above XX001 and 53200: an LPID a page
+//! references that a pin finds unmapped is `Corrupt` ("a pin that finds a
+//! referenced LPID unmapped has found damage (XX001, §9.2)"), and so is an
+//! inner cell that names LPID 0.
 //!
 //! [`Poison::check`]: crate::poison::Poison::check
 //! [`Context::Operation`]: crate::poison::Context::Operation
@@ -122,7 +227,9 @@
 mod alloc;
 mod check;
 mod op;
+mod plan;
 mod read;
+mod write;
 
 use core::fmt;
 
@@ -156,6 +263,18 @@ pub struct TreeStats {
 /// An entry as [`BTree::seek_ge`] answers it: its entry key and its entry
 /// value, copied out of the leaf (S-STORE §6.1; §7).
 pub type EntryPair = (Vec<u8>, Vec<u8>);
+
+/// What [`BTree::insert`] did (card A-4a-C, Work 1; S-STORE §9.1
+/// I-ENTRY-UNIQUE).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Inserted {
+    /// The entry was new to the tree, or a version its group did not hold:
+    /// it is in a leaf now.
+    New,
+    /// The tree held the entry with the same value: nothing changed (§9.1:
+    /// "with an **identical** value: a no-op").
+    Identical,
+}
 
 /// A B+tree (S-STORE §6) over a write-back [`Pool`]: every page is read
 /// through the pool (§3.3 checked on every load), and the tree is named by its
@@ -211,7 +330,8 @@ pub enum TreeEvent {
     },
     /// After a restart released the gate. The thread holds the kept pins and
     /// the reserved frames only. In a correct build `mutated` is false at
-    /// every `Restart`.
+    /// every `Restart`; the event reports the flag as it is, so a restart
+    /// after a mutation shows it (card A-4a-C).
     Restart {
         /// Why the operation restarted.
         cause: RestartCause,
@@ -229,10 +349,29 @@ pub enum TreeEvent {
         /// The page the read is about to pin.
         cold: PageKey,
     },
+    /// An insert's split plan, made (card A-4a-C, Work 4's L4 and Work 5,
+    /// step 4): the decision whether it splits, on owned copies of the path,
+    /// before its height check. The thread holds the gate and the path's
+    /// latches, and nothing reserved.
+    PlanReady {
+        /// How many pages the split creates (§5.4's reservation term).
+        new_pages: u32,
+        /// Whether the root splits (§6.3).
+        root_split: bool,
+        /// The tree's height before the split: the leaf's depth.
+        height: u32,
+    },
+    /// After a root split rewrote the root as an inner page with two
+    /// children, under its own LPID (card A-4a-C, Work 4's L9; §6.3
+    /// I-ROOT-STABLE). The thread holds the root's latch and the gate.
+    RootSplit {
+        /// The tree's height after the split.
+        height_after: u32,
+    },
 }
 
-/// Why a gated operation restarted (card A-4a-B, Work 1; `test-hooks` only).
-/// At this card these three; card A-4a-C adds the writer's.
+/// Why a gated operation restarted (card A-4a-B, Work 1; card A-4a-C, Work
+/// 1; `test-hooks` only).
 #[cfg(feature = "test-hooks")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RestartCause {
@@ -246,6 +385,14 @@ pub enum RestartCause {
     /// left with no free LPID, is not pinned through the retry: the restart
     /// drops its pin before it pins another (§5.6 "Restart").
     EmptiedMapLeaf(u64),
+    /// The page, a child the latched path referenced, was not resident
+    /// (§5.3: no I/O under an inner page's exclusive latch): the restart
+    /// pins it holding nothing and keeps the pin (card A-4a-C).
+    ColdPage(PageKey),
+    /// The MapLeaf at this index, of a clean page the writer will dirty, was
+    /// not resident (§5.6 "Restart", card S-MU): the restart pins it holding
+    /// nothing and keeps the pin (card A-4a-C).
+    ColdMapLeaf(u64),
 }
 
 /// A test hook of the tree: called with every [`TreeEvent`] the handle's
@@ -424,6 +571,58 @@ impl<'p, H: File, P: Primitives> BTree<'p, H, P> {
             Ok(found) => Ok(found),
             Err(e) => Err(read::read_error(self.pool, e)),
         }
+    }
+
+    /// Put one entry into the tree (card A-4a-C, Work 1; S-STORE §9.1 "one
+    /// entry insert", §6.2, §6.4): `key` is an entry key (§7.2), `value` an
+    /// entry value (§7.3), and `w` the watermark the leaf's page-local prune
+    /// uses before a split (§10.1, §10.3; 0 prunes nothing), which the caller
+    /// vouches for as §10.1 asks. A gated operation (§5.6): the writer
+    /// descends with exclusive latch coupling, restarts before its first
+    /// mutation for a cold page, a cold MapLeaf, a frame or its allocation,
+    /// and then either inserts in place, prunes and inserts in one page
+    /// mutation, or splits, the root under its own LPID (§6.3). An entry the
+    /// tree already holds with the same value changes nothing.
+    ///
+    /// # Errors
+    ///
+    /// The first error of the operation, a lower layer's included, after
+    /// [`Pool::fail_stop`] marked the store with it and released everything
+    /// the operation held (§9.2); [`StoreError::Corrupt`] for a tree page
+    /// that fails to decode, a referenced LPID a pin finds unmapped, or an
+    /// entry the tree holds with a different value (§9.1);
+    /// [`StoreError::HeightBound`] for a descent or a root split past the
+    /// pool's height bound (§5.4); [`StoreError::Invalid`] for an entry key
+    /// past `K_MAX`, an entry value past `V_INLINE` or an entry
+    /// [`entry::validate_entry`] refuses, each an engine invariant violation
+    /// since "Apply never sees it" (§3.2), raised before the gate;
+    /// [`StoreError::Stopped`] once a failure was marked.
+    pub fn insert(&self, key: &[u8], value: &[u8], w: u64) -> Result<Inserted, StoreError> {
+        write::insert(self.pool, self.root, key, value, w, false, self.events())
+    }
+
+    /// [`Self::insert`] with W4's safety test reporting every child safe
+    /// (card A-4a-C, Work 1; the seed's X-0-F1-F1 hook): each ancestor's
+    /// latch is released as soon as its child is latched, the exact shape of
+    /// the COUPLING-EARLY-RELEASE and G-SAFE-LAX mutants, so a split of a
+    /// non-root leaf reaches the plan with no retained parent, which is an
+    /// engine invariant violation (XX000, T-COUPLING) that poisons the store;
+    /// the tree is then left as a failed insert leaves it. Never call outside
+    /// tests. The `test-hooks` feature never reaches crates outside this
+    /// workspace, nor any normal (non-test) build; no workspace crate other
+    /// than nucleus-store may reference it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::insert`].
+    #[cfg(feature = "test-hooks")]
+    pub fn insert_early_release(
+        &self,
+        key: &[u8],
+        value: &[u8],
+        w: u64,
+    ) -> Result<Inserted, StoreError> {
+        write::insert(self.pool, self.root, key, value, w, true, self.events())
     }
 
     /// Validate the whole tree and return its shape (card A-4a-B, Work 7; the

@@ -1,5 +1,5 @@
 //! The operation context of one gated operation and its restart (S-STORE §5.6
-//! "Acquisition" and "Restart"; card A-4a-B, Work 4).
+//! "Acquisition" and "Restart"; card A-4a-B, Work 4; card A-4a-C, Work 2).
 //!
 //! Invariants owned here:
 //! - **Release order** (§5.6 "Acquisition": "An operation acquires the gate
@@ -18,20 +18,30 @@
 //!   counts as one"; "After its first mutation an operation never restarts and
 //!   never releases the gate before its end"): `Op::restart` while `mutated`
 //!   is an engine invariant violation, XX000 through `fail_stop`. Test
-//!   `create_makes_empty_leaf_root` (every `Restart` has `mutated` false).
+//!   `create_makes_empty_leaf_root` (every `Restart` has `mutated` false);
+//!   card A-4a-C's `t_split_reserve_order` (mutant SPLIT-RESERVE-AFTER-PRUNE:
+//!   the `Restart` and `GateReleased` events report the flag as it is, so a
+//!   restart after the prune shows `mutated: true`).
 //! - **A restart keeps no pin but what it needs** (§5.6 "Restart": "pins what
 //!   it needs, keeping no pin but the page it found cold, its reservation's
-//!   pages and MapLeafs"; "Each such restart drops the pin of every MapLeaf
-//!   left with no free LPID before it pins another"): the restart keeps the
-//!   reserved frames and the held MapLeaf pins, drops the emptied ones before
-//!   it pins another, and pins what its cause needs before the operation
-//!   takes the gate again. Tests `create_restart_bound`,
-//!   `restart_drops_emptied_mapleaf`;
-//!   `restart_drops_emptied_pin_before_pinning_another` (card A-4a-B's
-//!   rework: the order, read at the pool's `CreateReady` for the MapLeaf the
-//!   restart makes, and the reserved frame, read at each `Restart`); mutants
+//!   pages and MapLeafs, and the MapLeafs of the pages it will dirty"; "Each
+//!   such restart drops the pin of every MapLeaf left with no free LPID before
+//!   it pins another"): the restart keeps the reserved frames, the held
+//!   MapLeaf pins, the cold page's pin and the dirty-MapLeaf pins, drops the
+//!   emptied ones before it pins another, and pins what its cause needs
+//!   before the operation takes the gate again. Tests `create_restart_bound`,
+//!   `restart_drops_emptied_mapleaf`, `restart_drops_emptied_pin_before_pinning_another`
+//!   (card A-4a-B's rework), card A-4a-C's `t_alloc_restart_progress_dirty`
+//!   (mutant DIRTY-MAPLEAF-PIN-DROPPED) and `reader_keeps_its_cold_pin`'s
+//!   writer twin, `t_split_reserve_order`'s dirty variant; mutants
 //!   RESTART-KEEPS-EMPTY-MAPLEAF, ALLOC-RETRY-LOWEST (both in `alloc.rs`'s
 //!   arm and A-3c's allocator).
+//! - **The cold page's pin lasts until the retry's descent reaches or passes
+//!   it** (§5.4's path term: "plus the one page a restart pinned cold ..., which
+//!   its retry's descent reaches or releases: at most `h + 2`"): the writer
+//!   drops the kept cold pin once its descent has latched a page at that depth
+//!   ([`Op::passed`]), and a restart for another cold page replaces it, so a
+//!   thread holds at most one.
 //! - **A restart for a frame reserves holding nothing** (§5.3: "with no
 //!   evictable frame it releases its latches and restarts"; §5.4: "A thread
 //!   that cannot pin a frame because every frame is pinned waits for an
@@ -40,6 +50,24 @@
 //!   and may wait, and the frame it gives is the operation's across the
 //!   retry, which then takes no second one. Test
 //!   `create_restarts_for_no_frame` (card A-4a-B's rework).
+//! - **A cold page is pinned holding nothing** (§5.3: "An operation that needs
+//!   a non-resident page releases its latches, pins the page (loading it), and
+//!   restarts from the root"; §5.4 "What a pin finds": "a pin that finds a
+//!   referenced LPID unmapped has found damage (XX001, §9.2)"): the restart
+//!   releases the path's latches and the gate, then `pin_page`s the page with
+//!   [`Hold::nothing`], which may load or wait for a pending flip itself; an
+//!   unmapped LPID is `Corrupt`. Tests `t_alloc_restart_progress_no_free`
+//!   (the probes), `reader_restarts_on_cold_child`'s writer twin; mutants
+//!   COUPLING-EARLY-RELEASE's reads under a latch.
+//! - **A cold MapLeaf of a page to dirty is pinned holding nothing** (§5.6
+//!   "Restart": "the operation pins it before its first mutation, reading a
+//!   cold one in place only where §5.3 lets it read, with no inner page's
+//!   exclusive latch held, and otherwise restarting to pin it"; card S-MU):
+//!   the same release, then `pin_page(MapLeaf(i))`, and the pin stays with the
+//!   dirty-MapLeaf pins across the retry. Tests `t_split_reserve_order`'s
+//!   dirty variant and `t_alloc_restart_progress_dirty` (the probes at each
+//!   load); mutants DIRTY-MAPLEAF-UNDER-P, DIRTY-MAPLEAF-PIN-DROPPED,
+//!   DIRTY-MAPLEAF-UNPINNED (with L5, in `write.rs`).
 //! - **The bound** (§5.6 "Restart": "with no concurrent allocation and no
 //!   change to its path, an allocation restarts at most once in all; each
 //!   further restart is charged to LPIDs another operation took or to a change
@@ -55,31 +83,116 @@ use nucleus_env::File;
 
 use super::alloc;
 use super::{Events, fire};
-use crate::buf::{AllocRestart, CreatedPage, FrameReservation, GateHold, Hold, Pin, Pool};
+use crate::buf::{
+    AllocRestart, CreatedPage, FrameReservation, GateHold, HeldPage, Hold, PageKey, Pin,
+    PinOutcome, Pool,
+};
 use crate::store::StoreError;
 use crate::sync::Primitives;
 
-/// How one attempt of an operation ended (card A-4a-B, Work 4).
-pub(crate) enum Progress {
-    /// The operation is done: at this card, with the page it made, whose LPID
-    /// this carries.
-    Done(u64),
+/// How one attempt of an operation ended (card A-4a-B, Work 4). `T` is what
+/// the operation answers: the root's LPID for `create`, [`super::Inserted`]
+/// for `insert` (card A-4a-C, Work 1).
+pub(crate) enum Progress<T = u64> {
+    /// The operation is done, with what it answers.
+    Done(T),
     /// It restarted, and starts again at its gate acquisition.
     Retry,
 }
 
-/// What one gated operation of the tree holds (card A-4a-B, Work 4), its
-/// fields in release order: the page it created (its exclusive latch, then its
-/// pin), the MapLeaf pins the arm keeps from its restarts, the MapLeaf pins
-/// the allocation took, the reserved frames, and the gate; then what it has
-/// done. A struct's fields drop in declaration order, so dropping an `Op`, or
-/// giving it to [`Pool::fail_stop`], releases every latch before its pin,
-/// every pin before the reserved frames, and the gate last.
+/// One page of the writer's latched path (card A-4a-C, Work 2): the page's
+/// exclusive latch with its pin, as [`Pin::into_exclusive`] gives them, and
+/// the page's LPID and depth from the root (the root is depth 1).
+pub(crate) struct Held<'o, H: File, P: Primitives> {
+    /// The latched page and its pin.
+    pub(super) page: HeldPage<'o, H, P>,
+    /// The page's LPID.
+    pub(super) lpid: u64,
+    /// The page's depth from the root, the root being 1.
+    pub(super) depth: u32,
+}
+
+/// The page a restart pinned cold (card A-4a-C, Work 2; §5.4's path term):
+/// its pin, which names the page ([`Pin::key`]), and the depth the descent
+/// found it at; the pin lasts until the retry's descent has latched a page at
+/// that depth.
+pub(crate) struct Cold<'o, H: File, P: Primitives> {
+    /// The depth the descent found the page at.
+    pub(super) depth: u32,
+    /// The cold page's pin.
+    pub(super) pin: Pin<'o, H, P>,
+}
+
+impl<H: File, P: Primitives> Cold<'_, H, P> {
+    /// The cold page's key.
+    pub(super) fn key(&self) -> PageKey {
+        self.pin.key()
+    }
+}
+
+/// Why an operation restarts (card A-4a-C, Work 2): the arms of
+/// [`Op::restart`]. A-4a-B's two are reached from its `Option<&AllocRestart>`
+/// as before.
+pub(crate) enum Cause<'a> {
+    /// No frame could be taken where the caller may not block (§5.3).
+    NoFrame,
+    /// A-4a-B's allocation arm: nothing was taken, and the restart makes
+    /// MapLeaf `leaf` resident (§5.6 "Restart").
+    Alloc(&'a AllocRestart),
+    /// The page `key`, a child the latched path referenced at `depth`, is not
+    /// resident (§5.3: no I/O under an inner page's exclusive latch).
+    ColdPage {
+        /// The cold page.
+        key: PageKey,
+        /// Its depth from the root.
+        depth: u32,
+    },
+    /// MapLeaf `index`, of a clean page the operation will dirty, is not
+    /// resident (§5.6 "Restart", card S-MU).
+    ColdMapLeaf(u64),
+}
+
+impl<'a> From<Option<&'a AllocRestart>> for Cause<'a> {
+    /// A-4a-B's arms: `None` is a restart for a frame, `Some` the allocation's.
+    fn from(mapleafs: Option<&'a AllocRestart>) -> Self {
+        match mapleafs {
+            None => Cause::NoFrame,
+            Some(r) => Cause::Alloc(r),
+        }
+    }
+}
+
+/// The error of a caller's bug: an engine invariant violation (XX000).
+pub(super) fn internal(what: &str) -> StoreError {
+    StoreError::Internal(what.to_string())
+}
+
+/// What one gated operation of the tree holds (card A-4a-B, Work 4; card
+/// A-4a-C, Work 2), its fields in release order: the page `create` made (its
+/// exclusive latch, then its pin), the pages the writer made, the latched
+/// path, top-down, the restart's cold pin, the MapLeaf pins of the pages the
+/// writer will dirty, the MapLeaf pins the arm keeps from its restarts, the
+/// MapLeaf pins the allocation took, the reserved frames, and the gate; then
+/// what it has done. A struct's fields drop in declaration order, so dropping
+/// an `Op`, or giving it to [`Pool::fail_stop`], releases every latch before
+/// its pin, every pin before the reserved frames, and the gate last.
 pub(crate) struct Op<'o, H: File, P: Primitives> {
     /// The pool the operation runs on.
     pub(crate) pool: &'o Pool<H, P>,
-    /// The page the operation created, its exclusive latch and its pin.
+    /// The page `create` made, its exclusive latch and its pin (card
+    /// A-4a-B).
     pub(super) created: Option<CreatedPage<'o, H, P>>,
+    /// The pages the writer's split made, in the order their LPIDs were
+    /// taken (card A-4a-C): each its exclusive latch, then its pin.
+    pub(super) new_pages: Vec<CreatedPage<'o, H, P>>,
+    /// The writer's latched path, top-down; its last page is the leaf.
+    pub(super) path: Vec<Held<'o, H, P>>,
+    /// The page a restart pinned cold, kept until the retry's descent
+    /// reaches or passes it.
+    pub(super) cold: Option<Cold<'o, H, P>>,
+    /// The pins on the MapLeafs of the clean pages the writer will dirty
+    /// `(MapLeaf index, pin)`, kept across a restart (card S-MU).
+    pub(super) dirty_pins: Vec<(u64, Pin<'o, H, P>)>,
     /// The MapLeaf pins the arm keeps from its restarts: `(MapLeaf index,
     /// pin)`.
     pub(super) held: Vec<(u64, Pin<'o, H, P>)>,
@@ -91,11 +204,12 @@ pub(crate) struct Op<'o, H: File, P: Primitives> {
     /// The gate, from the attempt's acquisition to its end or its restart.
     gate: Option<GateHold<'o, H, P>>,
     /// Whether the operation has mutated: its first mutation is its
-    /// allocation (§5.6).
+    /// allocation, or the first page it dirties (§5.6).
     pub(super) mutated: bool,
     /// How many frames the attempt wants reserved before its first mutation:
-    /// one for `create`, the pages of a split for card A-4a-C's writer.
-    frames_wanted: usize,
+    /// one for `create`, the pages of a split for the writer (card A-4a-C
+    /// sets it from its plan).
+    pub(super) frames_wanted: usize,
     /// How many restarts the operation has made.
     restarts: u32,
 }
@@ -106,6 +220,10 @@ impl<'o, H: File, P: Primitives> Op<'o, H, P> {
         Op {
             pool,
             created: None,
+            new_pages: Vec::new(),
+            path: Vec::new(),
+            cold: None,
+            dirty_pins: Vec::new(),
             held: Vec::new(),
             alloc_pins: Vec::new(),
             reserved: Vec::new(),
@@ -137,6 +255,19 @@ impl<'o, H: File, P: Primitives> Op<'o, H, P> {
         })
     }
 
+    /// Note that the descent latched the page `key` at `depth` (card
+    /// A-4a-C, Work 2): the cold page a restart pinned is then pinned by the
+    /// path, if it is that page, or passed, once the descent is at or below
+    /// its depth, so its kept pin goes (§5.4's path term: "which its retry's
+    /// descent reaches or releases").
+    pub(super) fn passed(&mut self, key: PageKey, depth: u32) {
+        if let Some(cold) = self.cold.as_ref()
+            && (cold.key() == key || cold.depth <= depth)
+        {
+            self.cold = None;
+        }
+    }
+
     /// Run the operation (card A-4a-B, Work 4): `attempt` is one attempt,
     /// from its gate acquisition to its end or its restart. A restart starts
     /// a new attempt; the operation ends when an attempt answers `Done`, and
@@ -144,11 +275,11 @@ impl<'o, H: File, P: Primitives> Op<'o, H, P> {
     /// layer's included, ends it through [`Pool::fail_stop`] with the whole
     /// context, so the mark comes before the first release and the broadcast
     /// after the last (§9.2 items 1 and 4).
-    pub(crate) fn run(
+    pub(crate) fn run<T>(
         mut self,
         events: Events<'_>,
-        mut attempt: impl FnMut(&mut Self, Events<'_>) -> Result<Progress, StoreError>,
-    ) -> Result<u64, StoreError> {
+        mut attempt: impl FnMut(&mut Self, Events<'_>) -> Result<Progress<T>, StoreError>,
+    ) -> Result<T, StoreError> {
         loop {
             match attempt(&mut self, events) {
                 Ok(Progress::Done(made)) => {
@@ -170,6 +301,10 @@ impl<'o, H: File, P: Primitives> Op<'o, H, P> {
     /// it after its last latch").
     fn finish(mut self, events: Events<'_>) {
         self.created = None;
+        self.new_pages.clear();
+        self.path.clear();
+        self.cold = None;
+        self.dirty_pins.clear();
         self.held.clear();
         self.alloc_pins.clear();
         self.reserved.clear();
@@ -182,26 +317,35 @@ impl<'o, H: File, P: Primitives> Op<'o, H, P> {
         self.gate = None;
     }
 
-    /// The restart (S-STORE §5.6 "Restart"; card A-4a-B, Work 4). It is legal
-    /// only while the operation has not mutated; otherwise it is an engine
-    /// invariant violation, which ends the operation through `run`. In order:
-    /// `GateReleased { mutated: false }` fires, the gate is released, the
-    /// reserved frames and the held MapLeaf pins are kept, `Restart` fires,
-    /// and then, by cause:
-    /// - `mapleafs` is `None` (no frame could be taken): frames are reserved
-    ///   with [`Pool::reserve_with`] made holding nothing, one at a time, until
-    ///   the context holds as many as its attempt wanted; that call may wait
-    ///   for an unpin or a pending flip, holding nothing (§5.4, §5.2);
-    /// - `mapleafs` is `Some`: the pin of every MapLeaf in `emptied` is
-    ///   dropped, then the arm's A4 makes `leaf` resident and its pin is kept.
+    /// The restart (S-STORE §5.6 "Restart"; card A-4a-B, Work 4; card
+    /// A-4a-C, Work 2). It is legal only while the operation has not mutated;
+    /// otherwise it is an engine invariant violation, which ends the operation
+    /// through `run`. In order: `GateReleased` fires with the flag as it is,
+    /// the gate is released, the path's latches go, the reserved frames, the
+    /// held MapLeaf pins, the cold pin and the dirty-MapLeaf pins are kept,
+    /// `Restart` fires, and then, by cause:
+    /// - `NoFrame`: frames are reserved with [`Pool::reserve_with`] made
+    ///   holding nothing, one at a time, until the context holds as many as
+    ///   its attempt wanted; that call may wait for an unpin or a pending
+    ///   flip, holding nothing (§5.4, §5.2);
+    /// - `Alloc(r)`: the pin of every MapLeaf in `r.emptied` is dropped, then
+    ///   the arm's A4 makes `r.leaf` resident and its pin is kept;
+    /// - `ColdPage`: the page is pinned with [`Pool::pin_page`] made holding
+    ///   nothing, which may load it or wait for a pending flip itself, and
+    ///   the pin is kept as the cold pin, replacing any it kept; an unmapped
+    ///   LPID is damage (XX001);
+    /// - `ColdMapLeaf(i)`: the same for `MapLeaf(i)`, its pin kept with the
+    ///   dirty-MapLeaf pins; a MapLeaf of an existing page that was never
+    ///   made is an engine invariant violation.
     ///
     /// Then `RestartPinned` fires, and the operation starts again at its gate
-    /// acquisition.
-    pub(super) fn restart(
+    /// acquisition. The `Retry` it answers is the caller's `Progress<T>`, so
+    /// a caller returns it as it is.
+    pub(super) fn restart<'a, T>(
         &mut self,
         events: Events<'_>,
-        mapleafs: Option<&AllocRestart>,
-    ) -> Result<Progress, StoreError> {
+        cause: impl Into<Cause<'a>>,
+    ) -> Result<Progress<T>, StoreError> {
         if self.mutated {
             return Err(StoreError::Internal(format!(
                 "restart number {} after the operation's first mutation: an operation restarts \
@@ -210,17 +354,26 @@ impl<'o, H: File, P: Primitives> Op<'o, H, P> {
             )));
         }
         self.restarts = self.restarts.saturating_add(1);
-        fire!(events, GateReleased { mutated: false });
+        fire!(
+            events,
+            GateReleased {
+                mutated: self.mutated
+            }
+        );
         self.gate = None;
-        match mapleafs {
-            None => {
-                fire!(
-                    events,
-                    Restart {
-                        cause: super::RestartCause::NoFrame,
-                        mutated: false,
-                    }
-                );
+        self.path.clear();
+        let cause = cause.into();
+        #[cfg(feature = "test-hooks")]
+        let reported = reported(&cause);
+        fire!(
+            events,
+            Restart {
+                cause: reported,
+                mutated: self.mutated,
+            }
+        );
+        match cause {
+            Cause::NoFrame => {
                 while self.reserved.len() < self.frames_wanted {
                     // The waiting form, made holding nothing: the pool itself
                     // ends its load, waits for a pending flip and loads again
@@ -229,22 +382,57 @@ impl<'o, H: File, P: Primitives> Op<'o, H, P> {
                     self.reserved.push(res);
                 }
             }
-            Some(r) => {
-                fire!(
-                    events,
-                    Restart {
-                        cause: super::restart_cause(r),
-                        mutated: false,
-                    }
-                );
+            Cause::Alloc(r) => {
                 // "Each such restart drops the pin of every MapLeaf left with
                 // no free LPID before it pins another" (§5.6).
                 self.held.retain(|(leaf, _)| !r.emptied.contains(leaf));
                 let pin = alloc::pin_mapleaf(self.pool, r.leaf)?;
                 self.held.push((r.leaf, pin));
             }
+            Cause::ColdPage { key, depth } => {
+                // Holding nothing: the pin may load the page, and waits for a
+                // pending flip itself (§5.4 "The load").
+                let pin = match self.pool.pin_page(key, &Hold::nothing())? {
+                    PinOutcome::Pinned(p) => p,
+                    PinOutcome::Unmapped => {
+                        return Err(StoreError::Corrupt(format!(
+                            "the tree's page {key:?}, which its parent names, is unmapped: a \
+                             pin that finds a referenced LPID unmapped has found damage \
+                             (S-STORE §5.4, §9.2)"
+                        )));
+                    }
+                };
+                // The one cold pin a thread keeps (§5.4's path term).
+                self.cold = Some(Cold { depth, pin });
+            }
+            Cause::ColdMapLeaf(index) => {
+                let key = PageKey::MapLeaf(index);
+                let pin = match self.pool.pin_page(key, &Hold::nothing())? {
+                    PinOutcome::Pinned(p) => p,
+                    PinOutcome::Unmapped => {
+                        return Err(StoreError::Internal(format!(
+                            "MapLeaf {index}, of a page the operation will dirty, was never \
+                             made (S-STORE §4.1, §5.6)"
+                        )));
+                    }
+                };
+                self.dirty_pins.push((index, pin));
+            }
         }
         fire!(events, RestartPinned);
         Ok(Progress::Retry)
+    }
+}
+
+/// What the `Restart` event reports for a cause (card A-4a-C, Work 1): in a
+/// `test-hooks` build the matching [`super::RestartCause`]; nothing without
+/// the feature, since the type does not exist then.
+#[cfg(feature = "test-hooks")]
+fn reported(cause: &Cause<'_>) -> super::RestartCause {
+    match cause {
+        Cause::NoFrame => super::RestartCause::NoFrame,
+        Cause::Alloc(r) => super::restart_cause(r),
+        Cause::ColdPage { key, .. } => super::RestartCause::ColdPage(*key),
+        Cause::ColdMapLeaf(index) => super::RestartCause::ColdMapLeaf(*index),
     }
 }

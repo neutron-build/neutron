@@ -1,0 +1,836 @@
+//! The writer: the descent with exclusive coupling and the leaf step (card
+//! A-4a-C, Work 3–4; S-STORE §5.3 "No I/O while holding an exclusive latch on
+//! an inner node", §5.4's height bound, "What a pin finds" and "The load",
+//! §5.6 "Restart", §6.2 "Writers use latch coupling", §6.3 "Root split", §6.4
+//! "Atomicity", §9.1, §9.2, §10.3).
+//!
+//! Invariants owned here (the plan's are `plan.rs`'s):
+//! - **I-TREE's write side** (§6.1: "Every key below child `i` lies in
+//!   `[sep(i−1), sep(i))`"; "Leaves hold entries with strictly ascending
+//!   keys"): the writer latches a path top-down, exclusively, and changes
+//!   only pages it holds, so every half-tree a reader can latch is
+//!   consistent; the leaf step runs the page routines the plan ran on copies.
+//!   Tests `tree_model_exact` (the oracle is a `BTreeMap`),
+//!   `split_orders_exhaustive`, `split_boundaries_every_page_size`; mutants
+//!   SPLIT-OFF-BY-ONE, SEP-NOT-UPDATED.
+//! - **T-COUPLING** (§6.2: "they release every ancestor once the latched child
+//!   is *safe*, meaning it has room for one more maximum-size cell"): W4
+//!   keeps a child's ancestors latched until the child passes [`page::is_safe`],
+//!   and a split never reaches past the retained path (`plan.rs` refuses it).
+//!   Tests `tree_model_exact`, `split_without_retained_ancestor_refused`
+//!   (through `insert_early_release`, the seed's X-0-F1-F1 hook); mutants
+//!   COUPLING-EARLY-RELEASE, LEAF-SAFE-INNER-COST, G-ERR-AS-ROOT.
+//! - **I-ROOT-STABLE** (§6.3: "A tree's root LPID is fixed when the tree is
+//!   created and never changes"; "Root split: move the root's cells into two
+//!   new pages and rewrite the root as an inner page with two children"): L9
+//!   keeps the root's LPID and its header identity. Test `row_i_root_stable`;
+//!   mutant ROOT-MOVES.
+//! - **The restart rule** (§5.6 "Restart": "An operation restarts only before
+//!   its first mutation; an LPID allocation counts as one"): W3, W4, L5, L6
+//!   and L7 restart; from L8 on every error fails the operation. Test
+//!   `t_split_reserve_order` (every `Restart` has `mutated: false`); mutant
+//!   SPLIT-RESERVE-AFTER-PRUNE.
+//! - **No I/O under an inner page's exclusive latch** (§5.3; §5.4 "The load":
+//!   "A page being loaded is not resident"): a child or root that is not
+//!   resident restarts, pinning it holding nothing; a creation that finds its
+//!   page being loaded waits with [`Pool::wait_settled`], holding the tree's
+//!   latches and no map latch. Tests `t_split_reserve_order`,
+//!   `t_alloc_restart_progress_no_free`, `split_waits_for_load_unlatched`
+//!   (card evidence for CREATE-WAIT-UNDER-MAPLEAF); mutants
+//!   ALLOC-READ-UNDER-P, ALLOC-NEW-MAPLEAF-IN-PLACE, DIRTY-MAPLEAF-UNDER-P,
+//!   CREATE-WAIT-UNDER-MAPLEAF.
+//! - **The prune decides, the reservation precedes it** (§6.4 "Atomicity":
+//!   "The insert decides whether it splits from the prune's marks, before the
+//!   prune mutates"; "An insert that does not split reserves nothing"; §10.3:
+//!   the prune "must run before a leaf split", "in one page mutation"; §5.6:
+//!   "A split's reservation precedes its prune"): L2–L4 decide on owned
+//!   copies, L5–L7 reserve exactly what the plan needs, and L8 (2) applies
+//!   exactly those marks. Tests `t_split_reserve_order`,
+//!   `t_split_reserve_order_marks_fit`, `split_boundaries_every_page_size`;
+//!   mutants SPLIT-RESERVE-AFTER-PRUNE, SPLIT-RESERVE-ALWAYS, PRUNE-NOT-APPLIED,
+//!   RESERVE-OVER.
+//! - **The MapLeafs of the pages to dirty are pinned first** (§5.6 "Restart",
+//!   card S-MU; §4.1 "Residency"): L5 keeps a pin on each clean page's
+//!   MapLeaf before the first mutation and across a restart, so `mark_dirty`
+//!   finds it resident; a retry drops each kept pin no planned page needs.
+//!   Tests `t_split_reserve_order`'s dirty variant,
+//!   `t_alloc_restart_progress_dirty`; mutants DIRTY-MAPLEAF-UNDER-P,
+//!   DIRTY-MAPLEAF-PIN-DROPPED, DIRTY-MAPLEAF-UNPINNED.
+//! - **I-LINK-ATOMIC's split half** (§5.6: "An operation that allocates
+//!   several LPIDs, such as a split that also splits its parent, takes them
+//!   in one hold of the free-set lock"; an LPID is mapped in the gated
+//!   operation that links it): L7 takes the plan's LPIDs through A-4a-B's
+//!   A1–A3 and L8 creates and links each in the same attempt. Tests
+//!   `t_alloc_restart_progress`, `tree_model_exact` (`leak_check`); mutants
+//!   ALLOC-RETRY-LOWEST, RESERVE-OVER.
+//! - **The height bound's split half** (§5.4: "An operation whose reservation
+//!   includes a root split of a tree of `H` levels raises 53200 before its
+//!   first mutation", which poisons): L4 checks the plan after `PlanReady`
+//!   fires; W4 checks each descent. Tests `t_height_bound`,
+//!   `t_height_bound_lowered`; mutants HEIGHT-SPLIT-UNCHECKED,
+//!   HEIGHT-DESCENT-UNCHECKED.
+//! - **I-ENTRY-UNIQUE** (§9.1: an identical re-insert is "a no-op"; a
+//!   different value is XX001): L1. Test `insert_existing_key`; mutants
+//!   DUP-OVERWRITES, INSERT-ERR-NO-POISON, POISON-AFTER-RELEASE.
+//! - **The write-side check is XX000** (§3.2: "Apply never sees it"; §9.2: an
+//!   error of another class inside a gated operation "is an engine invariant
+//!   violation"; A-2-F3): W1 refuses a key past `K_MAX`, a value past
+//!   `V_INLINE` and an entry [`entry::validate_entry`] refuses, through
+//!   `fail_stop`, before the gate. Tests `tree_size_checks_every_page_size`
+//!   (G4-TREE-KMAX-PLUS1), `insert_validates_entries` (VALIDATE-OFF).
+//! - **L10, one mutation entry point** (§5.6: a page is marked dirty before
+//!   its first mutation): [`mutate`] marks the page at the gate's epoch and
+//!   fires `FirstMutation` once. Test `mutation_takes_current_epoch`; mutant
+//!   MUTATE-OLD-EPOCH.
+
+use nucleus_env::File;
+
+use super::op::{Cause, Held, Op, Progress, internal};
+use super::plan::{self, InnerCells, Plan};
+use super::{Events, Inserted, fire};
+use crate::buf::{CreateOutcome, CreatedPage, HeldPage, Hold, LpidAlloc, PageKey, Pool};
+use crate::entry;
+use crate::page::{self, Kind, PageKind};
+use crate::prune;
+use crate::store::{PageId, StoreError};
+use crate::sync::Primitives;
+
+/// What one `insert` operates on.
+struct Args<'a> {
+    /// The tree's root LPID.
+    root: u64,
+    /// The entry key.
+    key: &'a [u8],
+    /// The entry value.
+    value: &'a [u8],
+    /// The prune's watermark (§10.1, §10.3).
+    w: u64,
+    /// The test hook's shape: W4 reports every child safe.
+    early_release: bool,
+}
+
+/// [`BTree::insert`](super::BTree::insert)'s operation (card A-4a-C, Work
+/// 1 and 3): the entry check, the sizes and validity, then the attempts until
+/// one ends the leaf step.
+pub(super) fn insert<H: File, P: Primitives>(
+    pool: &Pool<H, P>,
+    root: u64,
+    key: &[u8],
+    value: &[u8],
+    w: u64,
+    early_release: bool,
+    events: Events<'_>,
+) -> Result<Inserted, StoreError> {
+    // W1: the entry check (the fail-stop table), then the sizes and the
+    // entry's validity, each an engine invariant violation since "Apply never
+    // sees it" (§3.2), raised before the gate is acquired.
+    pool.poison().check()?;
+    if let Err(refused) = entry_checks(pool, key, value) {
+        return Err(pool.fail_stop(refused, ()));
+    }
+    let args = Args {
+        root,
+        key,
+        value,
+        w,
+        early_release,
+    };
+    let op = Op::new(pool, 0);
+    op.run(events, |op, events| attempt(op, events, &args))
+}
+
+/// W1's checks (card A-4a-C, Work 1; A-2-F3; §3.2, §7.2, §7.3): the entry
+/// key is at most [`page::k_max`] of the pool's page size, the entry value at
+/// most [`page::v_inline`], and [`entry::validate_entry`] admits the entry.
+/// Each refusal is `Invalid` naming the check.
+fn entry_checks<H: File, P: Primitives>(
+    pool: &Pool<H, P>,
+    key: &[u8],
+    value: &[u8],
+) -> Result<(), StoreError> {
+    let page_size = usize::try_from(pool.page_size())
+        .map_err(|_| internal("a page size past usize (S-STORE §2.1)"))?;
+    let k_max = page::k_max(page_size);
+    if key.len() > k_max {
+        return Err(StoreError::Invalid(format!(
+            "insert: the entry key is {} bytes, past K_MAX {k_max} (S-STORE §3.2, §7.2)",
+            key.len()
+        )));
+    }
+    let v_inline = page::v_inline(page_size);
+    if value.len() > v_inline {
+        return Err(StoreError::Invalid(format!(
+            "insert: the entry value is {} bytes, past V_INLINE {v_inline} (S-STORE §3.2, §7.3)",
+            value.len()
+        )));
+    }
+    entry::validate_entry(key, value).map_err(|e| match e {
+        StoreError::Invalid(what) => StoreError::Invalid(format!("insert: {what}")),
+        other => other,
+    })
+}
+
+/// One attempt of `insert` (card A-4a-C, Work 3–4): W2–W4, then the leaf step.
+fn attempt<'o, H: File, P: Primitives>(
+    op: &mut Op<'o, H, P>,
+    events: Events<'_>,
+    args: &Args<'_>,
+) -> Result<Progress<Inserted>, StoreError> {
+    // W2: the gate, its epoch and the height bound.
+    op.take_gate()?;
+    fire!(events, GateAcquired);
+    let e = op.gate()?.epoch();
+    let pool = op.pool;
+    let h_max = pool.height_bound();
+
+    // W3: the root, pinned only if resident (§5.3), latched exclusively.
+    let root_key = PageKey::Lpid(args.root);
+    let Some(pin) = pool.pin_resident(root_key)? else {
+        return op.restart(
+            events,
+            Cause::ColdPage {
+                key: root_key,
+                depth: 1,
+            },
+        );
+    };
+    let page = pin.into_exclusive()?;
+    op.path.push(Held {
+        page,
+        lpid: args.root,
+        depth: 1,
+    });
+    op.passed(root_key, 1);
+
+    // W4: while the latched page is Inner, route, check the height bound,
+    // pin the child only if resident, latch it, and release every ancestor
+    // once it is safe (§6.2).
+    let mut depth = 1u32;
+    loop {
+        let step = {
+            let cur = top(op)?;
+            let named = cur.page.key();
+            let h = page::header(&cur.page).map_err(|err| damaged(named, err))?;
+            if h.kind == PageKind::Leaf {
+                break;
+            }
+            let (_, child) =
+                page::inner_route(&cur.page, args.key).map_err(|err| damaged(named, err))?;
+            let next = depth.saturating_add(1);
+            if next > h_max {
+                return Err(StoreError::HeightBound {
+                    depth: next,
+                    bound: h_max,
+                });
+            }
+            if child.0 == 0 {
+                return Err(StoreError::Corrupt(format!(
+                    "page {named:?}: a cell routes to LPID 0, which is null (S-STORE §1)"
+                )));
+            }
+            (child.0, next)
+        };
+        let (child_lpid, next) = step;
+        let child_key = PageKey::Lpid(child_lpid);
+        // §5.3: no I/O under an inner page's exclusive latch, and a page
+        // being loaded is not resident (§5.4 "The load").
+        let Some(pin) = pool.pin_resident(child_key)? else {
+            return op.restart(
+                events,
+                Cause::ColdPage {
+                    key: child_key,
+                    depth: next,
+                },
+            );
+        };
+        let page = pin.into_exclusive()?;
+        let safe = args.early_release || page::is_safe(&page)?;
+        if safe {
+            op.path.clear();
+        }
+        op.path.push(Held {
+            page,
+            lpid: child_lpid,
+            depth: next,
+        });
+        depth = next;
+        op.passed(child_key, depth);
+    }
+
+    // W5: the leaf step.
+    leaf_step(op, events, args, e, h_max)
+}
+
+/// The leaf step (card A-4a-C, Work 4): L1–L4 decide, L5–L7 reserve, L8–L11
+/// mutate and end.
+fn leaf_step<'o, H: File, P: Primitives>(
+    op: &mut Op<'o, H, P>,
+    events: Events<'_>,
+    args: &Args<'_>,
+    e: u32,
+    h_max: u32,
+) -> Result<Progress<Inserted>, StoreError> {
+    // L1: an existing key (§9.1, I-ENTRY-UNIQUE).
+    {
+        let leaf = top(op)?;
+        let named = leaf.page.key();
+        if let Ok(i) = page::leaf_find(&leaf.page, args.key).map_err(|err| damaged(named, err))? {
+            let (_, held) = page::leaf_cell(&leaf.page, i).map_err(|err| damaged(named, err))?;
+            if held == args.value {
+                // Identical: no mutation; `run`'s `finish` releases
+                // everything and fires `GateReleased { mutated: false }`.
+                return Ok(Progress::Done(Inserted::Identical));
+            }
+            return Err(StoreError::Corrupt(format!(
+                "page {named:?}: §9.1: the entry key holds a different value (I-ENTRY-UNIQUE)"
+            )));
+        }
+    }
+
+    // L2: the fit test, on an owned copy of the leaf.
+    let fits = {
+        let leaf = top(op)?;
+        let mut copy = leaf.page.to_vec();
+        accepts(&mut copy, args.key, args.value, &[])?
+    };
+    if fits {
+        return fit(op, events, args, e, &[]);
+    }
+
+    // L3: the prune's marks (§10.3), then the fit test with them counted as
+    // gone (§6.4 "Atomicity").
+    let marks = {
+        let leaf = top(op)?;
+        let cells = leaf_cells(&leaf.page).map_err(|err| damaged(leaf.page.key(), err))?;
+        prune::marks(&cells, args.w).map_err(|err| damaged(leaf.page.key(), err))?
+    };
+    let fits = {
+        let leaf = top(op)?;
+        let mut copy = leaf.page.to_vec();
+        accepts(&mut copy, args.key, args.value, &marks)?
+    };
+    if fits {
+        return fit(op, events, args, e, &marks);
+    }
+
+    // L4: the split, planned on owned copies of the path.
+    let plan = plan::make(&op.path, args.key, args.value, &marks)?;
+    // The event's count: a plan of more pages than a u32 names cannot be made.
+    fire!(
+        events,
+        PlanReady {
+            new_pages: u32::try_from(plan.new_pages).unwrap_or(u32::MAX),
+            root_split: plan.root_split,
+            height: plan.height,
+        }
+    );
+    // Work 5, step 5: the height (§5.4), before the first mutation.
+    if plan.root_split && plan.height >= h_max {
+        return Err(StoreError::HeightBound {
+            depth: h_max.saturating_add(1),
+            bound: h_max,
+        });
+    }
+
+    // L5: the MapLeafs of the pages the split will dirty (§5.6, card S-MU).
+    let leaf_at = op.path.len().saturating_sub(1);
+    let mut to_dirty: Vec<usize> = Vec::with_capacity(plan.levels.len().saturating_add(1));
+    to_dirty.push(leaf_at);
+    for level in &plan.levels {
+        to_dirty.push(level.at);
+    }
+    if !pin_mapleafs(op, events, &to_dirty)? {
+        return Ok(Progress::Retry);
+    }
+
+    // L6: exactly `new_pages` frames (§5.4's reservation term), the form
+    // that never waits (§5.3).
+    op.frames_wanted = plan.new_pages;
+    while op.reserved.len() > plan.new_pages {
+        op.reserved.pop();
+    }
+    while op.reserved.len() < plan.new_pages {
+        let taken = match op.pool.try_reserve_with(&Hold::gated_latched(op.gate()?)) {
+            Ok(Some(res)) => Some(res),
+            Ok(None) | Err(StoreError::Restart(_)) => None,
+            Err(err) => return Err(err),
+        };
+        match taken {
+            Some(res) => op.reserved.push(res),
+            None => return op.restart(events, Cause::NoFrame),
+        }
+    }
+
+    // L7: the LPIDs, A-4a-B's A1–A3 for `new_pages` of them in one hold of
+    // the free-set lock. `Taken` is the operation's first mutation.
+    let fanout = op.pool.cmap()?.fanout();
+    fire!(
+        events,
+        BeforeAlloc {
+            lpids: u32::try_from(plan.new_pages).unwrap_or(u32::MAX),
+        }
+    );
+    let held: Vec<u64> = op.held.iter().map(|(leaf, _)| *leaf).collect();
+    let (lpids, pins) = match op.pool.alloc_lpids(plan.new_pages, &held, op.gate()?) {
+        Ok(LpidAlloc::Taken { lpids, pins }) => (lpids, pins),
+        Ok(LpidAlloc::Restart(r)) => return op.restart(events, Cause::Alloc(&r)),
+        Err(err) => return Err(err),
+    };
+    op.mutated = true;
+    fire!(events, FirstMutation);
+    // A2: the new pins, and the held pins under which an LPID was taken,
+    // stay; the other held pins are dropped (§5.4's third term).
+    op.held
+        .retain(|(leaf, _)| lpids.iter().any(|x| x / fanout == *leaf));
+    op.alloc_pins.extend(pins);
+    fire!(
+        events,
+        Allocated {
+            lpids: lpids.clone(),
+        }
+    );
+
+    // L8–L9: from here no restart; every error fails the operation.
+    split(op, events, args, e, &plan, &marks, &lpids)?;
+    // L11: `run`'s `finish` releases every latch, pin and unused frame and
+    // fires `GateReleased { mutated: true }`.
+    Ok(Progress::Done(Inserted::New))
+}
+
+/// The last page of the path.
+fn top<'o, 'p, H: File, P: Primitives>(
+    op: &'p Op<'o, H, P>,
+) -> Result<&'p Held<'o, H, P>, StoreError> {
+    op.path
+        .last()
+        .ok_or_else(|| internal("the writer's path holds no page"))
+}
+
+/// A page-parsing error, named by the page it was found in.
+fn damaged(named: PageKey, e: StoreError) -> StoreError {
+    StoreError::Corrupt(format!("page {named:?}: {e}"))
+}
+
+/// A plan/apply drift (Work 4's L8): an engine invariant violation.
+fn drift(what: &str) -> StoreError {
+    StoreError::Internal(format!(
+        "plan/apply drift: {what} (the execution refused what the plan accepted on a copy)"
+    ))
+}
+
+/// A plan/apply drift from a page routine's error.
+fn drift_from(what: &str, e: StoreError) -> StoreError {
+    StoreError::Internal(format!(
+        "plan/apply drift: {what}: {e} (the execution refused what the plan accepted on a copy)"
+    ))
+}
+
+/// A leaf's cells as [`prune::marks`] takes them: each a borrowed key and value.
+type BorrowedCells<'a> = Vec<(&'a [u8], &'a [u8])>;
+
+/// The cells of a leaf, as [`prune::marks`] takes them.
+fn leaf_cells(buf: &[u8]) -> Result<BorrowedCells<'_>, StoreError> {
+    let h = page::header(buf)?;
+    let mut cells: BorrowedCells<'_> = Vec::with_capacity(h.nslots);
+    for i in 0..h.nslots {
+        cells.push(page::leaf_cell(buf, i)?);
+    }
+    Ok(cells)
+}
+
+/// Whether an owned copy of a leaf takes `(key, value)` once the `marks`
+/// are counted as gone (Work 4's L2 and L3; the seed's fit test): the marked
+/// cells are removed, highest slot first, then `page::leaf_insert` says.
+fn accepts(copy: &mut [u8], key: &[u8], value: &[u8], marks: &[usize]) -> Result<bool, StoreError> {
+    for &i in marks.iter().rev() {
+        page::leaf_remove(copy, i)?;
+    }
+    match page::leaf_find(copy, key)? {
+        Ok(_) => Err(internal("the leaf holds the key the step inserts")),
+        Err(pos) => page::leaf_insert(copy, pos, key, value),
+    }
+}
+
+/// L5 for the path pages at `to_dirty` (card A-4a-C, Work 4; §5.6 "Restart";
+/// card S-MU): each clean page's MapLeaf is pinned, kept from an earlier
+/// attempt or taken now, before the first mutation; a cold one restarts the
+/// operation, which pins it holding nothing. First each kept pin that no
+/// page there needs is released. Answers `false` when the attempt restarted.
+fn pin_mapleafs<'o, H: File, P: Primitives>(
+    op: &mut Op<'o, H, P>,
+    events: Events<'_>,
+    to_dirty: &[usize],
+) -> Result<bool, StoreError> {
+    let pool = op.pool;
+    let fanout = pool.cmap()?.fanout();
+    // The MapLeaf indexes the step needs, each once.
+    let mut needed: Vec<u64> = Vec::with_capacity(to_dirty.len());
+    for &at in to_dirty {
+        let page = op
+            .path
+            .get(at)
+            .ok_or_else(|| internal("the writer's path names no page to dirty"))?;
+        // A dirty page's MapLeaf is already held by §4.1's pin.
+        if !page.page.is_dirty() {
+            let index = page.lpid / fanout;
+            if !needed.contains(&index) {
+                needed.push(index);
+            }
+        }
+    }
+    // "A retry releases, before it pins another, each that no page it now
+    // plans to dirty needs" (§5.6).
+    op.dirty_pins.retain(|(index, _)| needed.contains(index));
+    for &index in &needed {
+        if op.dirty_pins.iter().any(|(kept, _)| *kept == index) {
+            continue;
+        }
+        match pool.pin_resident(PageKey::MapLeaf(index))? {
+            Some(pin) => op.dirty_pins.push((index, pin)),
+            None => {
+                op.restart::<()>(events, Cause::ColdMapLeaf(index))?;
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// L10, the one mutation entry point (card A-4a-C, Work 4; §5.6): mark
+/// `page` dirty at the gate's epoch `e`, so on a clean LPID page A-3c takes
+/// §4.1's pin from the MapLeaf L5 pinned (`write_guard` replaces this call at
+/// A-7a), firing `FirstMutation` if the operation has not mutated, before
+/// the caller changes the page. The header's `epoch` is the page writer's
+/// at the seal (§3.1), not this call's.
+fn mutate<H: File, P: Primitives>(
+    mutated: &mut bool,
+    events: Events<'_>,
+    page: &mut HeldPage<'_, H, P>,
+    e: u32,
+) -> Result<(), StoreError> {
+    page.mark_dirty(e)?;
+    if !*mutated {
+        *mutated = true;
+        fire!(events, FirstMutation);
+    }
+    Ok(())
+}
+
+/// The FIT and PRUNE-FIT ends (Work 4's L5, L8 and L11): nothing is reserved;
+/// the leaf's MapLeaf is pinned if the leaf is clean, then in one latch hold
+/// the leaf is marked dirty, the marked cells removed and the cell inserted.
+fn fit<'o, H: File, P: Primitives>(
+    op: &mut Op<'o, H, P>,
+    events: Events<'_>,
+    args: &Args<'_>,
+    e: u32,
+    marks: &[usize],
+) -> Result<Progress<Inserted>, StoreError> {
+    let leaf_at = op.path.len().saturating_sub(1);
+    if !pin_mapleafs(op, events, &[leaf_at])? {
+        return Ok(Progress::Retry);
+    }
+    let Op { mutated, path, .. } = op;
+    let leaf = path
+        .last_mut()
+        .ok_or_else(|| internal("the writer's path holds no leaf"))?;
+    let named = leaf.page.key();
+    mutate(mutated, events, &mut leaf.page, e)?;
+    for &i in marks.iter().rev() {
+        page::leaf_remove(&mut leaf.page, i).map_err(|err| drift_from("the leaf's prune", err))?;
+    }
+    let pos = match page::leaf_find(&leaf.page, args.key).map_err(|err| damaged(named, err))? {
+        Ok(_) => return Err(drift("the leaf holds the key its copy did not")),
+        Err(pos) => pos,
+    };
+    if !page::leaf_insert(&mut leaf.page, pos, args.key, args.value)
+        .map_err(|err| damaged(named, err))?
+    {
+        return Err(drift("the leaf refused the cell its copy took"));
+    }
+    Ok(Progress::Done(Inserted::New))
+}
+
+/// The page kind a new page of the plan is created as.
+fn kind_of(kind: PageKind) -> Kind {
+    match kind {
+        PageKind::Leaf => Kind::Leaf,
+        PageKind::Inner => Kind::Inner,
+    }
+}
+
+/// The LPID of the `i`-th page the allocation gave.
+fn allocated(lpids: &[u64], i: usize) -> Result<&u64, StoreError> {
+    lpids
+        .get(i)
+        .ok_or_else(|| internal("the allocation gave fewer LPIDs than the plan needs"))
+}
+
+/// L8 and L9 (card A-4a-C, Work 4): from the `Taken` of L7 on, every error
+/// fails the operation. In order: each new page is created in a reserved
+/// frame; the leaf is marked dirty and the marks applied; the plan is
+/// executed bottom-up with the LPIDs in order; a root split rewrites the root.
+fn split<'o, H: File, P: Primitives>(
+    op: &mut Op<'o, H, P>,
+    events: Events<'_>,
+    args: &Args<'_>,
+    e: u32,
+    plan: &Plan,
+    marks: &[usize],
+    lpids: &[u64],
+) -> Result<(), StoreError> {
+    let pool = op.pool;
+    // (1) Create each new page (§5.4 "The load"), born dirty at `e` in its
+    // reserved frame.
+    for (i, kind) in plan.kinds.iter().enumerate() {
+        let x = *allocated(lpids, i)?;
+        let key = PageKey::Lpid(x);
+        loop {
+            let Some(res) = op.reserved.pop() else {
+                return Err(internal(
+                    "the split holds no reserved frame for a page it creates (S-STORE §5.4)",
+                ));
+            };
+            match pool.create(res, key, kind_of(*kind), e)? {
+                CreateOutcome::Created(mut made) => {
+                    page::init_body(&mut made, *kind)?;
+                    op.new_pages.push(made);
+                    break;
+                }
+                // A frame holds an allocated LPID's page live: damage.
+                CreateOutcome::Exists(pin, res) => {
+                    op.alloc_pins.push(pin);
+                    op.reserved.push(res);
+                    return Err(StoreError::Corrupt(format!(
+                        "a frame holds LPID {x}'s page live where the allocator called the LPID \
+                         free (S-STORE §5.4, §9.2)"
+                    )));
+                }
+                // Being loaded: wait for that load holding the tree's
+                // latches and no map latch, then look again.
+                CreateOutcome::Loading(res) => {
+                    op.reserved.push(res);
+                    pool.wait_settled(key)?;
+                }
+            }
+        }
+    }
+
+    // (2) The leaf: mutate, then the prune's marks, highest slot first
+    // (§10.3: the prune "must run before a leaf split"; §6.4: it "applies
+    // exactly those marks").
+    {
+        let Op { mutated, path, .. } = op;
+        let leaf = path
+            .last_mut()
+            .ok_or_else(|| internal("the writer's path holds no leaf"))?;
+        mutate(mutated, events, &mut leaf.page, e)?;
+        for &i in marks.iter().rev() {
+            page::leaf_remove(&mut leaf.page, i)
+                .map_err(|err| drift_from("the leaf's prune", err))?;
+        }
+    }
+
+    // (3) Bottom-up, with the LPIDs in order.
+    let leaf_is_root = plan.root_split && plan.levels.is_empty();
+    // What the level below split into: its LPID, the new page's, the separator.
+    let mut child: Option<(u64, u64, Vec<u8>)> = None;
+    // How many new pages were linked.
+    let mut taken = 0usize;
+    if !leaf_is_root {
+        let Op {
+            path, new_pages, ..
+        } = op;
+        let leaf = path
+            .last_mut()
+            .ok_or_else(|| internal("the writer's path holds no leaf"))?;
+        let right = new_pages
+            .first_mut()
+            .ok_or_else(|| internal("the split made no page for the leaf's right half"))?;
+        let leaf_lpid = leaf.lpid;
+        let sep = page::leaf_split_at(&mut leaf.page, right, (args.key, args.value), plan.leaf.m)
+            .map_err(|err| drift_from("the leaf's split", err))?;
+        if sep != plan.leaf.s1 {
+            return Err(drift("the leaf's separator differs from the plan's"));
+        }
+        child = Some((leaf_lpid, *allocated(lpids, 0)?, sep));
+        taken = 1;
+    }
+
+    for level in &plan.levels {
+        let Some((below, new, sep)) = child.clone() else {
+            return Err(internal("a level of the plan changes nothing below it"));
+        };
+        // The separator change, on the page as it is.
+        let (list, rightmost) = {
+            let page = op
+                .path
+                .get(level.at)
+                .ok_or_else(|| internal("the writer's path names no ancestor"))?;
+            plan::separator_change(&page.page, below, new, &sep)?
+        };
+        let page_is_root = level.at == 0 && op.path.first().is_some_and(|page| page.depth == 1);
+        if level.absorbs {
+            let Op { mutated, path, .. } = op;
+            let page = path
+                .get_mut(level.at)
+                .ok_or_else(|| internal("the writer's path names no ancestor"))?;
+            mutate(mutated, events, &mut page.page, e)?;
+            if !page::inner_rebuild(&mut page.page, &list, rightmost)
+                .map_err(|err| drift_from("an ancestor's absorb", err))?
+            {
+                return Err(drift("an ancestor no longer absorbs what its copy did"));
+            }
+            break;
+        }
+        if page_is_root {
+            // L9: the root's content goes into its two new pages, and the
+            // root is rewritten under its own LPID (§6.3, I-ROOT-STABLE).
+            root_split(
+                op,
+                events,
+                e,
+                plan,
+                &(list, rightmost),
+                level.up.as_deref(),
+                lpids,
+            )?;
+            break;
+        }
+        let index = taken;
+        taken = taken.saturating_add(1);
+        let new_lpid = *allocated(lpids, index)?;
+        let Op {
+            mutated,
+            path,
+            new_pages,
+            ..
+        } = op;
+        let page = path
+            .get_mut(level.at)
+            .ok_or_else(|| internal("the writer's path names no ancestor"))?;
+        let page_lpid = page.lpid;
+        let right = new_pages
+            .get_mut(index)
+            .ok_or_else(|| internal("the split made no page for an ancestor's right half"))?;
+        mutate(mutated, events, &mut page.page, e)?;
+        let up = page::inner_split_list(&mut page.page, right, &list, rightmost)
+            .map_err(|err| drift_from("an ancestor's split", err))?;
+        if level.up.as_ref() != Some(&up) {
+            return Err(drift("an ancestor's separator differs from the plan's"));
+        }
+        child = Some((page_lpid, new_lpid, up));
+    }
+
+    if leaf_is_root {
+        // L9 for a leaf root: its cells after the prune and the new cell,
+        // split at the plan's point, go into the two new pages, and the root
+        // is rewritten under its own LPID (§6.3, I-ROOT-STABLE).
+        let Op {
+            path, new_pages, ..
+        } = op;
+        let root = path
+            .last_mut()
+            .ok_or_else(|| internal("the writer's path holds no root"))?;
+        let (a_lpid, b_lpid) = (*allocated(lpids, 0)?, *allocated(lpids, 1)?);
+        let (a, b) = {
+            let (left, rest) = new_pages.split_at_mut(1);
+            (
+                left.first_mut()
+                    .ok_or_else(|| internal("the root split made no left page"))?,
+                rest.first_mut()
+                    .ok_or_else(|| internal("the root split made no right page"))?,
+            )
+        };
+        copy_body(&root.page, a)?;
+        let sep = page::leaf_split_at(a, b, (args.key, args.value), plan.leaf.m)
+            .map_err(|err| drift_from("the leaf root's split", err))?;
+        if sep != plan.leaf.s1 {
+            return Err(drift("the leaf root's separator differs from the plan's"));
+        }
+        if !page::inner_rebuild(&mut root.page, &[(PageId(a_lpid), sep)], PageId(b_lpid))
+            .map_err(|err| drift_from("the leaf root's rewrite", err))?
+        {
+            return Err(drift("the rewritten root refused its two children"));
+        }
+        fire!(events, RootSplit { height_after: 2 });
+    }
+    Ok(())
+}
+
+/// L9 for an inner root (card A-4a-C, Work 4; §6.3): the root's cell list
+/// after its separator change, `list`, is split by [`page::inner_split_list`]
+/// into its two new pages, the last the allocation gave, and the root is
+/// rewritten under its own LPID as an Inner page holding the left page and
+/// the separator that moved up, with the right page as its right-most child.
+fn root_split<H: File, P: Primitives>(
+    op: &mut Op<'_, H, P>,
+    events: Events<'_>,
+    e: u32,
+    plan: &Plan,
+    change: &(InnerCells, PageId),
+    up_planned: Option<&[u8]>,
+    lpids: &[u64],
+) -> Result<(), StoreError> {
+    let (list, rightmost) = (&change.0, change.1);
+    let b_at = plan
+        .new_pages
+        .checked_sub(1)
+        .ok_or_else(|| internal("a root split makes no page"))?;
+    let a_at = b_at
+        .checked_sub(1)
+        .ok_or_else(|| internal("a root split makes one page"))?;
+    let (a_lpid, b_lpid) = (*allocated(lpids, a_at)?, *allocated(lpids, b_at)?);
+    let Op {
+        mutated,
+        path,
+        new_pages,
+        ..
+    } = op;
+    let root = path
+        .first_mut()
+        .ok_or_else(|| internal("the writer's path holds no root"))?;
+    let (a, b) = {
+        let (left, rest) = new_pages.split_at_mut(a_at);
+        (
+            left.last_mut()
+                .ok_or_else(|| internal("the root split made no left page"))?,
+            rest.first_mut()
+                .ok_or_else(|| internal("the root split made no right page"))?,
+        )
+    };
+    mutate(mutated, events, &mut root.page, e)?;
+    let up = page::inner_split_list(a, b, list, rightmost)
+        .map_err(|err| drift_from("the root's split", err))?;
+    if up_planned != Some(up.as_slice()) {
+        return Err(drift("the root's separator differs from the plan's"));
+    }
+    if !page::inner_rebuild(&mut root.page, &[(PageId(a_lpid), up)], PageId(b_lpid))
+        .map_err(|err| drift_from("the root's rewrite", err))?
+    {
+        return Err(drift("the rewritten root refused its two children"));
+    }
+    fire!(
+        events,
+        RootSplit {
+            height_after: plan.height.saturating_add(1),
+        }
+    );
+    Ok(())
+}
+
+/// The body of `from` over `to`'s, keeping `to`'s header (§3.3: a page's
+/// `id` is what the next read compares).
+fn copy_body<H: File, P: Primitives>(
+    from: &HeldPage<'_, H, P>,
+    to: &mut CreatedPage<'_, H, P>,
+) -> Result<(), StoreError> {
+    let body = from
+        .get(page::HEADER..)
+        .ok_or_else(|| internal("a page shorter than its header"))?;
+    let target = to
+        .get_mut(page::HEADER..)
+        .ok_or_else(|| internal("a page shorter than its header"))?;
+    target.copy_from_slice(body);
+    Ok(())
+}
