@@ -1,4 +1,5 @@
-// New in card A-1a-B-F2 (verdicts/A-1a-B.md, bypass table, follow-up F2).
+// New in card A-1a-B-F2 (verdicts/A-1a-B.md, bypass table, follow-up F2). The
+// card's REWORK (verdicts/A-1a-B-F2.md) added the proc-macro and build-script rule.
 //! The manifest half of the API-surface lint: what
 //! `cargo metadata --no-deps --format-version 1` says about every standard-tier
 //! crate. Cargo decodes the manifests, so a renamed core dependency is seen
@@ -6,7 +7,7 @@
 //! `package = "name"`), and path dependencies and targets are known by where
 //! they really are.
 //!
-//! Three rules, for each crate directly under `crates/` that is not a core
+//! Four rules, for each crate directly under `crates/` that is not a core
 //! crate (the lint's scope: `spikes/`, `bench/` and the rest are not read):
 //! - a dependency renamed from a core crate (`package = "nucleus-store"` under
 //!   any other name, of any kind and for any target): the lint matches crate names;
@@ -14,7 +15,11 @@
 //!   through `spikes/`, `bench/` or a crate outside the workspace, which could
 //!   re-export a core crate whole;
 //! - a target whose source is outside the crate's own directory: a file the
-//!   script's listing of `crates/<crate>/` would not reach.
+//!   script's listing of `crates/<crate>/` would not reach;
+//! - a `proc-macro` or `custom-build` target: what a macro expands to, and
+//!   what a build script writes, are code the lint does not read. A proc-macro
+//!   crate needs no dependency at all (`proc_macro` ships with the toolchain)
+//!   and can return any path as Rust text.
 //!
 //! Paths are canonicalised on both sides, so a symbolic link cannot pass for a
 //! directory inside `crates/`. A document this reader cannot read is an error:
@@ -146,6 +151,17 @@ pub fn manifest_problems(meta: &str, core: &[String]) -> Result<(Vec<Problem>, u
                 .collect::<Vec<_>>()
                 .join("/");
             let real = canonical(src).map_err(|e| format!("target `{name}` ({kinds}): {e}"))?;
+            // What a proc macro expands to, and what a build script writes,
+            // is code this lint never reads as the crate's own files.
+            if kinds
+                .split('/')
+                .any(|k| k == "proc-macro" || k == "custom-build")
+            {
+                out.push(Problem {
+                    place: place.clone(),
+                    msg: format!("target `{name}` ({kinds}): a proc-macro crate or a build script is not allowed in a standard-tier crate. What a macro expands to, and what a build script writes, is code the lint does not read"),
+                });
+            }
             if !real.starts_with(&dir) {
                 out.push(Problem {
                     place: place.clone(),
@@ -698,6 +714,50 @@ mod tests {
                 "crates/zz-std/Cargo.toml: target `zz_std` (lib): it compiles `{}/ws/shared/lib.rs`, which is outside the crate's own directory. Standard-tier code is compiled from files under its own crate directory only",
                 root.display()
             )]
+        );
+    }
+
+    #[test]
+    fn a_proc_macro_or_build_script_target_is_refused() {
+        let clean = package("zz-two", "/ws/crates/zz-two", &deps(&[]));
+        // The crate's lib, as a proc-macro crate; and the crate with a build script.
+        let r#macro = package("zz-std", "/ws/crates/zz-std", &deps(&["plain"]))
+            .replace(r#""kind":["lib"]"#, r#""kind":["proc-macro"]"#);
+        let build = package("zz-std", "/ws/crates/zz-std", &deps(&["plain"])).replace(
+            r#""targets":[{"kind":["lib"],"#,
+            r#""targets":[{"kind":["custom-build"],"crate_types":["bin"],"name":"build-script-build","src_path":"/ws/crates/zz-std/src/lib.rs"},{"kind":["lib"],"#,
+        );
+        assert_ne!(
+            r#macro,
+            package("zz-std", "/ws/crates/zz-std", &deps(&["plain"]))
+        );
+        assert_ne!(
+            build,
+            package("zz-std", "/ws/crates/zz-std", &deps(&["plain"]))
+        );
+        for (tag, std) in [("procmacro", r#macro), ("build", build)] {
+            let (m, n) =
+                fixture(tag, &meta(&format!("{clean},{std}"))).expect("a readable document");
+            assert_eq!(n, 2);
+            assert_eq!(m.len(), 1, "{m:#?}");
+            assert_eq!(m[0].place, "crates/zz-std/Cargo.toml");
+            assert!(
+                m[0].msg.contains(": a proc-macro crate or a build script is not allowed in a standard-tier crate. What a macro expands to, and what a build script writes, is code the lint does not read"),
+                "{m:#?}"
+            );
+        }
+        // The other kinds of target are the crate's own code, which the lint reads.
+        assert!(
+            fixture(
+                "kinds",
+                &meta(&format!(
+                    "{clean},{}",
+                    package("zz-std", "/ws/crates/zz-std", &deps(&["plain", "registry"]))
+                ))
+            )
+            .expect("a readable document")
+            .0
+            .is_empty()
         );
     }
 

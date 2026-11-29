@@ -264,6 +264,21 @@ shim() {
   printf 'pub use nucleus_store::*;\n' >"$d/src/lib.rs"
 }
 
+# proc_macro_crate: a proc-macro crate under crates/ (zz-pm), depending on
+# nothing: `proc_macro` ships with the toolchain. Its one macro returns a core
+# path as Rust text, which the lint does not read.
+proc_macro_crate() {
+  mkdir -p "$st_case/crates/zz-pm/src"
+  printf '[package]\nname = "zz-pm"\nversion = "0.1.0"\nedition = "2024"\n\n[lib]\nproc-macro = true\n' >"$st_case/crates/zz-pm/Cargo.toml"
+  cat >"$st_case/crates/zz-pm/src/lib.rs" <<'R'
+use proc_macro::TokenStream;
+#[proc_macro]
+pub fn go(_: TokenStream) -> TokenStream {
+    "::nucleus_store::BTree::open(7).root_page()".parse().unwrap_or_default()
+}
+R
+}
+
 # run_case: the real lint on the fixture; its output in st_out, its status in
 # st_rc. The lint's temporary directories go to a directory of the self-test,
 # which must be empty again once the lint has returned. A shell error of the
@@ -552,6 +567,22 @@ pub fn h(path: &str) -> &str { path }'
   printf '[package]\nname = "v2"\nversion = "0.1.0"\nedition = "2024"\n' >"$out/v2/Cargo.toml"
   printf 'pub fn v() -> u8 { 2 }\n' >"$out/v2/src/lib.rs"
   clean B5-CONTROL-SPIKE-OWN-DEPS
+
+  # B7: a proc-macro crate under crates/ (it needs no dependency at all) or a
+  # build script: what they produce is code the lint does not read.
+  fx
+  proc_macro_crate
+  std 'pub fn k() -> u64 { zz_pm::go!() }' 'zz-pm = { path = "../zz-pm" }'
+  allow nucleus_store::page::SLOT
+  refused B7-PROC-MACRO 'crates/zz-pm/Cargo.toml: target `zz_pm` (proc-macro): a proc-macro crate or a build script is not allowed in a standard-tier crate'
+  fx
+  std 'pub fn k() -> usize { 0 }'
+  crate_file build.rs 'fn main() {}'
+  refused B7-BUILD-SCRIPT 'crates/zz-std/Cargo.toml: target `build-script-build` (custom-build): a proc-macro crate or a build script is not allowed in a standard-tier crate'
+  fx
+  std 'pub fn k() -> usize { 0 }'
+  crate_file src/bin/tool.rs 'fn main() {}'
+  clean B7-CONTROL-BIN
 
   # B6: the associated items of an allowlisted type.
   fx
