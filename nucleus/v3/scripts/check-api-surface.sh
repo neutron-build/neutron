@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 # Provenance (card A-1a): nucleus/v2/scripts/check-api-surface.sh at 187cb226a9bf57ab2a7ba6b2b90fb28cdaf27c6b.
 # Card A-1a-B-F2 hardened it after verdicts/A-1a-B.md (its bypass table) and
-# added --self-test.
+# added --self-test. Its REWORK (verdicts/A-1a-B-F2.md) closed the routes that
+# verdict found: a directive under another name, a listed type under a name the
+# lint did not follow, the method form's scope, a proc-macro crate, a build
+# script, and this self-test's shell-error check.
 # Standard-tier code may use only the allowlisted public API of the core crates
 # nucleus-store, nucleus-env, nucleus-am and nucleus-txn (PLAN-v3 §6.1). Allowlist: api-allowlist.txt.
 #
@@ -21,19 +24,27 @@
 #   continues into a macro variable (it reads as a glob);
 # - an `include!` or `#[path = …]` whose target is not a plain string literal
 #   naming an existing `.rs` file inside the crate's own directory: the lint
-#   reads a crate's `.rs` files by path, so it would not read such a target;
+#   reads a crate's `.rs` files by path, so it would not read such a target.
+#   A directive the lint would not see is refused first: the identifier
+#   `include` anywhere it is not the `include!(…)` directive itself (imported
+#   under another name, or passed to a macro), and a macro rule that builds a
+#   macro call (`$x!(…)`) or an attribute (`#[$x = …]`) from a macro variable;
 # - an associated fn or const of an allowlisted type that has no entry of its
-#   own, in any path to it and, in a file that names the type, as a method
-#   call (the allowlist's header says more);
+#   own, in any path to it, as `Self` inside an `impl` for the type, and as a
+#   method call after a dot, in all standard-tier code. A type is
+#   allowlisted through an entry that names it and through a module or
+#   crate-root entry above it (the allowlist's header says more);
 # - a renamed dependency on a core crate, because the lint matches crate names.
 #   The grep below reads the manifests as text (so it also sees the root
 #   manifest's [workspace.dependencies], which cargo lists only where a crate
 #   uses it); the rules in xtask/src/api_deps.rs read what cargo decoded
 #   (`cargo metadata`), so no quoting can hide a rename from them;
-# - a path dependency that leaves crates/, and a target compiled from outside
-#   its own crate directory: standard-tier code could be routed through a crate
-#   that re-exports a core crate whole (spikes/, bench/, or one outside the
-#   workspace);
+# - a path dependency that leaves crates/, a target compiled from outside
+#   its own crate directory, and a proc-macro crate or a build script:
+#   standard-tier code could be routed through a crate that re-exports a core
+#   crate whole (spikes/, bench/, or one outside the workspace), or through
+#   code the lint does not read (what a macro expands to, what a build script
+#   writes);
 # - a symbolic link under a non-core crate: the lint reads files by path, and
 #   a link can leave the crate or bring in another crate's source.
 #

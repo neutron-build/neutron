@@ -1,7 +1,9 @@
 // Provenance (card A-1a): nucleus/v2/xtask/src/api_surface.rs at 187cb226a9bf57ab2a7ba6b2b90fb28cdaf27c6b.
 // Card A-1a-B-F2 hardened it after verdicts/A-1a-B.md (its bypass table): the
 // rules it added are the second list in the module docs. The eight original unit
-// tests are unchanged.
+// tests are unchanged. The card's REWORK (verdicts/A-1a-B-F2.md) closed the
+// routes that verdict found: a directive reached under another name, a listed
+// type under a name the lint did not follow, and the method form's scope.
 //! API-surface lint (PLAN-v3 §6.1): standard-tier code may use only allowlisted
 //! public items of the core crates nucleus-store, nucleus-env, nucleus-am and nucleus-txn.
 //!
@@ -13,9 +15,12 @@
 //! `scripts/check-api-surface.sh`.
 //!
 //! One boundary is not crossed by an entry (card A-1a-B-F2): the associated
-//! fns and consts of a type an entry names. Each needs an entry of its own; a
-//! listed type used to admit every method it has. Their names come from the
-//! core crates' own sources (`inherent_items`), which the script passes with
+//! fns and consts of a listed type. Each needs an entry of its own; a listed
+//! type used to admit every method it has. A type is listed when an entry
+//! names it, and when a module or crate-root entry above it admits its path:
+//! the module each type is declared in is read from the core crate's file
+//! layout and its inline `mod` blocks. The items' names come from the core
+//! crates' own sources (`inherent_items`), which the script passes with
 //! `--core`; without them this rule is off.
 //!
 //! Also refused (card A-1a-B-F2; each let compiling code use a core item the
@@ -30,17 +35,29 @@
 //!   allowed only when it is a plain string literal, without escapes, naming
 //!   an existing regular `.rs` file inside the crate's own directory; a
 //!   non-`.rs` file, a file outside the crate, a non-literal target and a
-//!   path with an escape in it are refused, wherever the directive is;
+//!   path with an escape in it are refused, wherever the directive is. A
+//!   directive the lint would not see is refused before that rule is reached:
+//!   the identifier `include`, raw or not, anywhere it is not the `include!(…)`
+//!   directive itself (it could be imported under another name, or handed to
+//!   a macro as an argument); and a macro rule that builds a macro call
+//!   (`$x!(…)`) or an attribute (`#[$x = …]`, `cfg_attr(…, $x = …)`) from a
+//!   macro variable, also when the `=` is one too (`#[$x $e "…"]`, and a
+//!   whole attribute forwarded, `#[$x]`, is not that); and a `path` attribute
+//!   whose `=` is left to a macro variable (`#[path $e "…"]`);
 //! - a withheld associated item in the short form (`BTree::open`, also under
 //!   another name the crate gives the type, through a re-export, qualified as
-//!   `<nucleus_store::BTree>::open`, or behind a turbofish as
-//!   `nucleus_store::BTree::<u8>::open`) and in the method form
-//!   (`.root_page()`). The method form is matched by name after a dot, because
-//!   a syntactic lint cannot see a receiver's type: a withheld name is refused
-//!   on every receiver, in each file that names the type or one of its names
-//!   (`Aliases`). A file that names neither cannot hold a value of the type
-//!   except through another name, so there the name is free: `Env::open` and
-//!   `BTree::open` are different items.
+//!   `<nucleus_store::BTree>::open`, behind a turbofish as
+//!   `nucleus_store::BTree::<u8>::open`, and as `Self::open` inside an
+//!   `impl … for <listed type>` block) and in the method form (`.root_page()`).
+//!   The method form is matched by name after a dot, because a syntactic lint
+//!   cannot see a receiver's type: a withheld name is refused on every
+//!   receiver, in all standard-tier code. A value of a listed type reaches a
+//!   file that never names it through inference, so nothing narrower holds. A
+//!   same-named method of another type is the collision, and listing the item
+//!   is the remedy. The names a crate gives a listed type (`Aliases`) are read
+//!   from `use` and `type` items wherever they are written, a macro body
+//!   included; one whose name is a macro variable (`type $n = …;`) cannot be
+//!   followed, and is refused.
 
 use std::collections::HashMap;
 use std::process::ExitCode;
@@ -642,7 +659,12 @@ pub struct Directive {
 /// (`crates/<name>/`): the script lists every such file. The path is taken
 /// from the directory of `file`, and also from `<that directory>/<file's
 /// stem>/`, which is where rustc looks for a module inside an inline module
-/// of a file that is not a `mod.rs`. A path with `..` that would leave the
+/// of a file that is not a `mod.rs`. That second base is an approximation:
+/// rustc resolves the attribute from a directory deeper still when the
+/// inline module is nested (`<directory>/<stem>/<module>/…`). That is
+/// harmless in this direction: this base is the shallower one, so a target
+/// found from it is inside the crate for rustc too, and the script lists
+/// every `.rs` file there. A path with `..` that would leave the
 /// crate directory from the directory of `file` is refused whatever lies
 /// deeper. A target that cannot be found is refused too: never a guess.
 fn target_problem(file: &str, literal: Option<&str>) -> Option<&'static str> {
