@@ -2295,8 +2295,8 @@ fn compact_refuses_one_byte_of_overlap() -> Result<(), StoreError> {
         );
         field(&mut buf, 32, &((ps - 100) as u32).to_le_bytes());
         // The slots, from 44: the first cell is the cell area's first 90
-        // bytes; the second lies inside it, `len` bytes ending 11 short of
-        // the page's end.
+        // bytes; the second lies inside it: `len` bytes from 11 before the
+        // page's end.
         field(&mut buf, 44, &((ps - 90) as u16).to_le_bytes());
         field(&mut buf, 46, &90u16.to_le_bytes());
         field(&mut buf, 48, &((ps - 11) as u16).to_le_bytes());
