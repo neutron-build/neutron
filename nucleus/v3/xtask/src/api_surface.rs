@@ -107,6 +107,7 @@
 //!   - a core crate's root, when the allowlist admits the path whole and
 //!     every segment after the root is a module or a type the core crates
 //!     declare (a const of a listed type is a path root into it: `Ref::NULL`).
+//!
 //!   Not proven, so refused: a type alias (`Id::<BTree>::CAP`, `Y::CAP`), a
 //!   name bound by `use … as`, a generic parameter (`T::Item::CAP` for `T:
 //!   IntoIterator<Item = BTree>`), an associated type, a projection
