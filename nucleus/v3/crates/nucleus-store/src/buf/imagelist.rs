@@ -386,12 +386,14 @@ impl State {
         Ok(n)
     }
 
-    /// The position of the list's record for `key`, if it holds one: the
-    /// first its chain holds.
+    /// The position of the list's record for `key` if it holds one: the one
+    /// appended first, the lowest position, whether the key has one record
+    /// or two (a map page's), so that a read before [`Self::sort`] and the
+    /// sorted prefix's binary search after it answer the same record.
     fn find(&self, key: ImageKey) -> Result<Option<u32>, StoreError> {
         let mut first = None;
         self.walk(key, |pos| {
-            if first.is_none() {
+            if first.is_none_or(|f| pos < f) {
                 first = Some(pos);
             }
             Ok(())
@@ -753,8 +755,8 @@ impl<P: Primitives> ImageList<P> {
     }
 
     /// The home the list records for `key`, if it holds a record for it
-    /// (Work 4.3; card A-3c-C-C, Work 2's M1): the first record of the key
-    /// in the list's order. After [`Self::sort`] the sorted prefix is
+    /// (Work 4.3; card A-3c-C-C, Work 2's M1): the key's record appended
+    /// first, the lowest position, before and after [`Self::sort`] alike. After [`Self::sort`] the sorted prefix is
     /// searched by binary search and the tail by a scan; before it the
     /// index's chain is walked. A report, not checked against the mark.
     ///
