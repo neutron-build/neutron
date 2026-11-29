@@ -174,6 +174,92 @@ fn t_bind_surface() {
             "(SELECT a FROM t GROUP BY a) FOR UPDATE",
             lock_restricted!("FOR UPDATE", "GROUP BY clause"),
         ),
+        // HAVING, between GROUP BY and the aggregates (PG17
+        // `CheckSelectLocking`; observed on PG 17.11 by the rework), and the
+        // same one parenthesis deep and with OF.
+        (
+            "SELECT 1 FROM t HAVING true FOR UPDATE",
+            lock_restricted!("FOR UPDATE", "HAVING clause"),
+        ),
+        (
+            "SELECT 1 FROM t HAVING true FOR SHARE",
+            lock_restricted!("FOR SHARE", "HAVING clause"),
+        ),
+        (
+            "(SELECT 1 FROM t HAVING true) FOR UPDATE",
+            lock_restricted!("FOR UPDATE", "HAVING clause"),
+        ),
+        (
+            "SELECT 1 FROM t HAVING true FOR UPDATE OF t",
+            lock_restricted!("FOR UPDATE", "HAVING clause"),
+        ),
+        // §4's restrictions on a FROM subquery a locking clause reaches: the
+        // clause is pushed down into it, and its own body is checked, with
+        // or without OF (observed on PG 17.11 by the rework).
+        (
+            "SELECT * FROM (SELECT count(*) FROM t) s FOR UPDATE",
+            lock_restricted!("FOR UPDATE", "aggregate functions"),
+        ),
+        (
+            "SELECT * FROM (SELECT count(*) FROM t) s FOR UPDATE OF s",
+            lock_restricted!("FOR UPDATE", "aggregate functions"),
+        ),
+        (
+            "SELECT * FROM (SELECT count(*) FROM t) s FOR SHARE",
+            lock_restricted!("FOR SHARE", "aggregate functions"),
+        ),
+        (
+            "SELECT * FROM (SELECT a FROM t GROUP BY a) s FOR UPDATE",
+            lock_restricted!("FOR UPDATE", "GROUP BY clause"),
+        ),
+        (
+            "SELECT * FROM (SELECT DISTINCT a FROM t) s FOR UPDATE",
+            lock_restricted!("FOR UPDATE", "DISTINCT clause"),
+        ),
+        (
+            "SELECT * FROM (SELECT a FROM t UNION SELECT a FROM u) s FOR UPDATE",
+            lock_restricted!("FOR UPDATE", "UNION/INTERSECT/EXCEPT"),
+        ),
+        (
+            "SELECT * FROM (SELECT 1 FROM t HAVING true) s FOR UPDATE",
+            lock_restricted!("FOR UPDATE", "HAVING clause"),
+        ),
+        (
+            "SELECT * FROM (SELECT DISTINCT a FROM t GROUP BY a) s FOR UPDATE",
+            lock_restricted!("FOR UPDATE", "DISTINCT clause"),
+        ),
+        (
+            "SELECT * FROM (SELECT 1 FROM t GROUP BY a HAVING true) s FOR UPDATE",
+            lock_restricted!("FOR UPDATE", "GROUP BY clause"),
+        ),
+        (
+            "SELECT 1 FROM t ORDER BY count(*) FOR UPDATE",
+            lock_restricted!("FOR UPDATE", "aggregate functions"),
+        ),
+        (
+            "SELECT * FROM (SELECT a FROM t) s, (SELECT count(*) FROM u) v FOR UPDATE OF v",
+            lock_restricted!("FOR UPDATE", "aggregate functions"),
+        ),
+        // OF names the level's own inputs only: a subquery's alias, never a
+        // relation inside it or an alias one level down.
+        (
+            "SELECT * FROM (SELECT a FROM t) s FOR UPDATE OF t",
+            Expect::Err(
+                "42P01",
+                "relation \"t\" in FOR UPDATE clause not found in FROM clause",
+                "",
+                "",
+            ),
+        ),
+        (
+            "SELECT * FROM (SELECT * FROM (SELECT * FROM t) s1) s2 FOR UPDATE OF s1",
+            Expect::Err(
+                "42P01",
+                "relation \"s1\" in FOR UPDATE clause not found in FROM clause",
+                "",
+                "",
+            ),
+        ),
         (
             "SELECT a FROM t FOR UPDATE OF u",
             Expect::Err(
@@ -217,16 +303,7 @@ fn t_bind_surface() {
         "SELECT * FROM t FOR UPDATE NOWAIT",
         Expect::Outputs(&[("a", "integer"), ("b", "text"), ("c", "bigint")]),
     );
-    // FOR SHARE's DISTINCT clause and UNION, each naming its own clause,
-    // and the parenthesized forms: the derived cases above, and a subquery's
-    // aggregate is not the outer query's.
-    run(
-        &c,
-        "postgres",
-        DEFAULT_PATH,
-        "SELECT * FROM (SELECT count(*) FROM t) s FOR UPDATE",
-        Expect::Outputs(&[("count", "bigint")]),
-    );
+    // The parenthesized forms: the derived cases above.
     run(
         &c,
         "postgres",
@@ -249,5 +326,169 @@ fn t_bind_surface() {
             .locks
             .iter()
             .all(|l| l.mode == nucleus_sql::LockMode::Update)
+    );
+    // §4's locking clause over a FROM subquery (the second gate's R7; PG
+    // 17.11, observed): the clause is pushed down to the subquery's
+    // relations, recursively, and each lock is recorded in the query that
+    // owns the relation, a subquery's own clauses included; OF names a
+    // subquery's alias as it names a relation; a VALUES list locks nothing.
+    // A lock is (mode, relation, NOWAIT or SKIP LOCKED).
+    type Lock = (&'static str, &'static str, bool);
+    // The FROM subqueries a case names, each by alias with their locks.
+    type Subs = &'static [(&'static str, &'static [Lock])];
+    let locks_at = |s: &nucleus_sql::BoundStatement, alias: Option<&str>| {
+        let name = |rte: usize| s.range_table[rte].exposed.clone().unwrap_or_default();
+        let query = match alias {
+            None => s.query.as_ref().expect("a query"),
+            Some(alias) => match s
+                .range_table
+                .iter()
+                .find(|r| r.exposed.as_deref() == Some(alias))
+            {
+                Some(r) => match &r.kind {
+                    nucleus_sql::RteKind::Subquery { query } => query.as_ref(),
+                    _ => panic!("{alias} is not a subquery"),
+                },
+                None => panic!("no FROM item {alias}"),
+            },
+        };
+        query
+            .locks
+            .iter()
+            .map(|l| (format!("{:?}", l.mode), name(l.rte), l.nonblock.is_some()))
+            .collect::<Vec<_>>()
+    };
+    // The locks of the statement's query and of each FROM subquery by
+    // alias; a subquery not named holds none.
+    let placed = |sql: &str, top: &[Lock], subs: Subs| {
+        let s = support::bind(&c, "postgres", DEFAULT_PATH, sql).unwrap();
+        let triples = |want: &[Lock]| {
+            want.iter()
+                .map(|(mode, relation, nonblock)| {
+                    (mode.to_string(), relation.to_string(), *nonblock)
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            locks_at(&s, None),
+            triples(top),
+            "{sql}: the statement's query"
+        );
+        for (alias, want) in subs {
+            assert_eq!(locks_at(&s, Some(alias)), triples(want), "{sql}: {alias}");
+        }
+        for r in &s.range_table {
+            if let nucleus_sql::RteKind::Subquery { query } = &r.kind
+                && !subs
+                    .iter()
+                    .any(|(alias, _)| r.exposed.as_deref() == Some(*alias))
+            {
+                assert!(
+                    query.locks.is_empty(),
+                    "{sql}: {} holds a lock",
+                    r.exposed.clone().unwrap_or_default()
+                );
+            }
+        }
+    };
+    // With or without OF, with NOWAIT, one parenthesis deep.
+    placed(
+        "SELECT * FROM (SELECT a FROM t) s FOR UPDATE",
+        &[],
+        &[("s", &[("Update", "t", false)])],
+    );
+    placed(
+        "SELECT * FROM (SELECT a FROM t OFFSET 0) s FOR UPDATE OF s",
+        &[],
+        &[("s", &[("Update", "t", false)])],
+    );
+    placed(
+        "SELECT * FROM (SELECT a FROM t) s FOR SHARE",
+        &[],
+        &[("s", &[("Share", "t", false)])],
+    );
+    placed(
+        "SELECT * FROM (SELECT a FROM t) s FOR UPDATE NOWAIT",
+        &[],
+        &[("s", &[("Update", "t", true)])],
+    );
+    placed(
+        "SELECT * FROM ((SELECT a FROM t)) s FOR UPDATE",
+        &[],
+        &[("s", &[("Update", "t", false)])],
+    );
+    placed(
+        "SELECT * FROM (SELECT a FROM t ORDER BY a LIMIT 1) s FOR UPDATE",
+        &[],
+        &[("s", &[("Update", "t", false)])],
+    );
+    // Nested: the innermost query owns the relation.
+    placed(
+        "SELECT * FROM (SELECT * FROM (SELECT * FROM t) s1) s2 FOR UPDATE",
+        &[],
+        &[("s1", &[("Update", "t", false)]), ("s2", &[])],
+    );
+    // Siblings: each is reached, and OF picks one.
+    placed(
+        "SELECT * FROM (SELECT a FROM t) s, u FOR UPDATE",
+        &[("Update", "u", false)],
+        &[("s", &[("Update", "t", false)])],
+    );
+    placed(
+        "SELECT * FROM (SELECT a FROM t) s, u FOR UPDATE OF u",
+        &[("Update", "u", false)],
+        &[("s", &[])],
+    );
+    placed(
+        "SELECT * FROM (SELECT a FROM t) s, u FOR UPDATE OF s",
+        &[],
+        &[("s", &[("Update", "t", false)])],
+    );
+    placed(
+        "SELECT * FROM t JOIN (SELECT a FROM u) s ON true FOR UPDATE",
+        &[("Update", "t", false)],
+        &[("s", &[("Update", "u", false)])],
+    );
+    placed(
+        "SELECT * FROM (SELECT a FROM t) s, (SELECT count(*) FROM u) v FOR UPDATE OF s",
+        &[],
+        &[("s", &[("Update", "t", false)]), ("v", &[])],
+    );
+    // A VALUES list locks nothing, named by OF or reached without it.
+    placed(
+        "SELECT * FROM (VALUES (1)) v FOR UPDATE",
+        &[],
+        &[("v", &[])],
+    );
+    placed(
+        "SELECT * FROM (VALUES (1)) v FOR UPDATE OF v",
+        &[],
+        &[("v", &[])],
+    );
+    placed(
+        "SELECT * FROM t, (VALUES (1)) v FOR UPDATE",
+        &[("Update", "t", false)],
+        &[("v", &[])],
+    );
+    placed(
+        "SELECT * FROM (SELECT * FROM (VALUES (1)) v) s FOR UPDATE",
+        &[],
+        &[("s", &[]), ("v", &[])],
+    );
+    // A subquery's own clause stays where its relation is, beside a pushed one.
+    placed(
+        "SELECT * FROM (SELECT a FROM t FOR UPDATE) s",
+        &[],
+        &[("s", &[("Update", "t", false)])],
+    );
+    placed(
+        "SELECT * FROM (SELECT a FROM t FOR SHARE) s FOR UPDATE",
+        &[],
+        &[("s", &[("Share", "t", false), ("Update", "t", false)])],
+    );
+    placed(
+        "SELECT * FROM (SELECT a FROM t) s FOR UPDATE FOR SHARE",
+        &[],
+        &[("s", &[("Update", "t", false), ("Share", "t", false)])],
     );
 }

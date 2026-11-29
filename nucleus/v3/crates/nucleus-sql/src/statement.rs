@@ -162,8 +162,14 @@ pub enum RteKind {
         /// The relation's name, as looked up.
         name: String,
     },
-    /// A subquery; its columns are the subquery's outputs.
-    Subquery,
+    /// A subquery in FROM; its columns are the subquery's outputs. It keeps
+    /// the subquery as bound, as PG17's entry keeps its query: the row locks
+    /// on its relations are that query's `locks`, its own clauses' and those
+    /// a clause of the level above pushed down into it (§4).
+    Subquery {
+        /// The subquery as bound.
+        query: Box<BoundQuery>,
+    },
     /// A VALUES list; its columns are the list's.
     Values,
     /// A join of two inputs. A USING or NATURAL join's common columns come
@@ -767,7 +773,10 @@ pub struct BoundQuery {
     pub offset: Option<Expr>,
     /// `FETCH ... WITH TIES`.
     pub with_ties: bool,
-    /// The row-locking clauses, each on the relations it names.
+    /// The row-locking clauses, each on the relations it names. When the
+    /// query is a FROM subquery, these are also the locks a clause of the
+    /// level above pushed down into it, so that a relation is locked in the
+    /// query that owns it (§4, PG17's push-down into subqueries).
     pub locks: Vec<RowLock>,
 }
 

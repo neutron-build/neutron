@@ -34,7 +34,7 @@ use crate::catalog::{PgType, RelationKind};
 use crate::error::BindError;
 use crate::statement::{
     BoundQuery, BoundSelect, BoundValues, CastHead, CastMethod, Clause, CoercionContext, Expr,
-    FromItem, Head, Join, JoinKind, LockMode, NonBlock, OutputColumn, RteColumn, RteKind,
+    FromItem, Head, Join, JoinKind, LockMode, NonBlock, OutputColumn, RowLock, RteColumn, RteKind,
     SelectItem as BoundItem, SetExpr, SetOp, SortKey, UsingColumn, UsingCopy,
 };
 use crate::types;
@@ -285,10 +285,14 @@ impl Binder<'_> {
                 }
             }
         }
-        // The row-locking clauses (§4).
+        // The row-locking clauses (§4). Each is checked against this level's
+        // body, then locks every input of the level's FROM items, or the one
+        // OF names; a FROM subquery has it pushed down the same way, so that
+        // a relation is locked in the query that owns it (PG17
+        // `transformLockingClause` and the planner's push-down).
         let mut locks = Vec::new();
         for lock in &query.locks {
-            self.check_lock(&body, lock)?;
+            Self::check_lock(&body, lock)?;
             let mode = match lock.lock_type {
                 LockType::Update => LockMode::Update,
                 LockType::Share => LockMode::Share,
@@ -298,27 +302,26 @@ impl Binder<'_> {
                 Some(sqlparser::ast::NonBlock::Nowait) => Some(NonBlock::Nowait),
                 Some(sqlparser::ast::NonBlock::SkipLocked) => Some(NonBlock::SkipLocked),
             };
-            let candidates = locked_relations(self, &body);
             let targets: Vec<usize> = match &lock.of {
-                None => candidates.iter().map(|(rte, _)| *rte).collect(),
+                None => self.level_inputs(&body),
                 Some(name) => {
                     let parts = crate::bind::name::object_name(name, &mut self.notices)?;
                     if parts.parts.len() != 1 {
                         return Err(BindError::LockRelationNotFound(parts.written.clone()));
                     }
                     let wanted = parts.parts[0].clone();
-                    match candidates.iter().find(|(_, exposed)| *exposed == wanted) {
+                    match self
+                        .lock_candidates(&body)
+                        .into_iter()
+                        .find(|(_, exposed)| *exposed == wanted)
+                    {
                         None => return Err(BindError::LockRelationNotFound(wanted)),
-                        Some((rte, _)) => vec![*rte],
+                        Some((rte, _)) => vec![rte],
                     }
                 }
             };
             for rte in targets {
-                locks.push(crate::statement::RowLock {
-                    mode,
-                    rte,
-                    nonblock,
-                });
+                self.lock_input(rte, &mut locks, mode, nonblock, lock)?;
             }
         }
         let outputs = set_outputs(&body).to_vec();
@@ -388,11 +391,14 @@ impl Binder<'_> {
         })
     }
 
-    /// §4's four restrictions on a row-locking clause, each naming its own
-    /// clause (PG17 `CheckSelectLocking`: DISTINCT, then GROUP BY, then the
-    /// aggregates), on the one SELECT the body is through the parentheses of
-    /// nested queries; a set operation is refused at any such depth.
-    fn check_lock(&self, body: &SetExpr, lock: &LockClause) -> Result<(), BindError> {
+    /// §4's restrictions on a row-locking clause, each naming its own clause
+    /// (PG17 `CheckSelectLocking`: a set operation, DISTINCT, GROUP BY,
+    /// HAVING, then the aggregates), on the one SELECT the body is through
+    /// the parentheses of nested queries; a set operation is refused at any
+    /// such depth. It reads the body as bound, so a fault of binding is
+    /// reported first (T-8), and it serves a level's own body and a FROM
+    /// subquery a clause is pushed into alike.
+    fn check_lock(body: &SetExpr, lock: &LockClause) -> Result<(), BindError> {
         let word = match lock.lock_type {
             LockType::Update => "FOR UPDATE",
             LockType::Share => "FOR SHARE",
@@ -416,9 +422,124 @@ impl Binder<'_> {
             if !select.group_by.is_empty() {
                 return Err(denied("GROUP BY clause"));
             }
+            if select.having.is_some() {
+                return Err(denied("HAVING clause"));
+            }
             if select.has_aggregate {
                 return Err(denied("aggregate functions"));
             }
+        }
+        Ok(())
+    }
+
+    /// The inputs of a query level's FROM items, in FROM order: each item's
+    /// first relation and each join's right input, a parenthesized join's
+    /// inputs in order. An input is a relation, a FROM subquery or a VALUES
+    /// list, never a join (§4: PG17 locks the relations of the level and
+    /// pushes the clause into its subqueries).
+    fn level_inputs(&self, body: &SetExpr) -> Vec<usize> {
+        let Some(select) = the_select(body) else {
+            return Vec::new();
+        };
+        let mut inputs = Vec::new();
+        for item in &select.from {
+            self.push_inputs(item.base, true, &mut inputs);
+            for join in &item.joins {
+                // A join's left input is the item so far: its right one is new.
+                self.push_inputs(join.rte, false, &mut inputs);
+            }
+        }
+        inputs
+    }
+
+    /// The relations an entry brings to its FROM item: both inputs of a
+    /// join entry that is wholly new (`with_left`), else its right input
+    /// alone, a join nested there likewise; any other entry is the input.
+    /// By iteration (B6).
+    fn push_inputs(&self, rte: usize, with_left: bool, inputs: &mut Vec<usize>) {
+        let mut stack = vec![(rte, with_left)];
+        while let Some((rte, with_left)) = stack.pop() {
+            if let RteKind::Join { left, right, .. } = &self.rte[rte].kind {
+                let mut fresh: Vec<(usize, bool)> = Vec::with_capacity(2);
+                if with_left {
+                    fresh.push((*left, true));
+                }
+                fresh.push((*right, true));
+                stack.extend(fresh.into_iter().rev());
+            } else {
+                inputs.push(rte);
+            }
+        }
+    }
+
+    /// What OF can name at a query level (§4): the level's inputs by the
+    /// names they are referenced by (§2.4), a subquery's or a VALUES list's
+    /// being its alias.
+    fn lock_candidates(&self, body: &SetExpr) -> Vec<(usize, String)> {
+        self.level_inputs(body)
+            .into_iter()
+            .filter_map(|rte| self.rte[rte].exposed.clone().map(|exposed| (rte, exposed)))
+            .collect()
+    }
+
+    /// Lock one input of a query level for a row-locking clause (§4): a
+    /// relation takes the lock; a FROM subquery has it pushed down; a VALUES
+    /// list locks nothing, named by OF or reached without it.
+    fn lock_input(
+        &mut self,
+        rte: usize,
+        locks: &mut Vec<RowLock>,
+        mode: LockMode,
+        nonblock: Option<NonBlock>,
+        lock: &LockClause,
+    ) -> Result<(), BindError> {
+        match &self.rte[rte].kind {
+            RteKind::Relation { .. } => locks.push(RowLock {
+                mode,
+                rte,
+                nonblock,
+            }),
+            RteKind::Subquery { .. } => self.push_lock(rte, mode, nonblock, lock)?,
+            RteKind::Join { .. } | RteKind::Values | RteKind::Excluded { .. } => {}
+        }
+        Ok(())
+    }
+
+    /// Push a row-locking clause into a FROM subquery (§4; PG17 pushes the
+    /// lock down to its base relations): §4's restrictions are checked on
+    /// the subquery's own body, then each of its inputs is locked as the
+    /// level's own are, its subqueries included, and the locks are recorded
+    /// in the subquery's query. The subquery is out of its entry meanwhile,
+    /// since its inputs' entries are read.
+    fn push_lock(
+        &mut self,
+        rte: usize,
+        mode: LockMode,
+        nonblock: Option<NonBlock>,
+        lock: &LockClause,
+    ) -> Result<(), BindError> {
+        let RteKind::Subquery { query } = &mut self.rte[rte].kind else {
+            return Ok(());
+        };
+        let mut subquery = std::mem::replace(query.as_mut(), empty_query());
+        let result = self.lock_subquery(&mut subquery, mode, nonblock, lock);
+        if let RteKind::Subquery { query } = &mut self.rte[rte].kind {
+            **query = subquery;
+        }
+        result
+    }
+
+    /// [`Binder::push_lock`]'s work on the subquery taken out of its entry.
+    fn lock_subquery(
+        &mut self,
+        subquery: &mut BoundQuery,
+        mode: LockMode,
+        nonblock: Option<NonBlock>,
+        lock: &LockClause,
+    ) -> Result<(), BindError> {
+        Self::check_lock(&subquery.body, lock)?;
+        for input in self.level_inputs(&subquery.body) {
+            self.lock_input(input, &mut subquery.locks, mode, nonblock, lock)?;
         }
         Ok(())
     }
@@ -1364,7 +1485,16 @@ impl Binder<'_> {
                     .as_ref()
                     .map(|alias| crate::bind::name::identifier(&alias.name, &mut self.notices));
                 let count = columns.len();
-                let rte = self.add_rte(RteKind::Subquery, exposed.clone(), columns);
+                // The subquery stays in its entry, as PG17's stays in its
+                // range-table entry: a locking clause of the level above is
+                // pushed down into it (§4).
+                let rte = self.add_rte(
+                    RteKind::Subquery {
+                        query: Box::new(bound),
+                    },
+                    exposed.clone(),
+                    columns,
+                );
                 let item = self.simple_item(rte, exposed, None, None, count);
                 self.register_factor(&item)?;
                 Ok(item)
@@ -1850,9 +1980,10 @@ fn is_desc(item: &OrderByExpr) -> bool {
 fn relation_id(rte: &crate::statement::Rte) -> Option<crate::catalog::CatalogId> {
     match &rte.kind {
         RteKind::Relation { id, .. } => Some(*id),
-        RteKind::Excluded { .. } | RteKind::Join { .. } | RteKind::Subquery | RteKind::Values => {
-            None
-        }
+        RteKind::Excluded { .. }
+        | RteKind::Join { .. }
+        | RteKind::Subquery { .. }
+        | RteKind::Values => None,
     }
 }
 
@@ -1991,31 +2122,19 @@ fn the_select(body: &SetExpr) -> Option<&BoundSelect> {
     }
 }
 
-/// The relations a lock of the query's own level can name: every catalog
-/// relation of the level's FROM items, a join's inputs included.
-fn locked_relations(b: &Binder<'_>, body: &SetExpr) -> Vec<(usize, String)> {
-    let Some(select) = the_select(body) else {
-        return Vec::new();
-    };
-    let mut found = Vec::new();
-    let mut stack: Vec<usize> = Vec::new();
-    for item in &select.from {
-        stack.push(item.base);
-        stack.extend(item.joins.iter().map(|join| join.rte));
+/// A bound query with nothing in it: what a FROM subquery's entry holds
+/// while its query is out for a locking clause to be pushed into it.
+fn empty_query() -> BoundQuery {
+    BoundQuery {
+        body: SetExpr::Values(BoundValues {
+            rows: Vec::new(),
+            outputs: Vec::new(),
+        }),
+        outputs: Vec::new(),
+        order_by: Vec::new(),
+        limit: None,
+        offset: None,
+        with_ties: false,
+        locks: Vec::new(),
     }
-    while let Some(rte) = stack.pop() {
-        match &b.rte[rte].kind {
-            RteKind::Relation { .. } => {
-                if !found.iter().any(|(r, _)| *r == rte) {
-                    found.push((rte, b.rte[rte].exposed.clone().unwrap_or_default()));
-                }
-            }
-            RteKind::Join { left, right, .. } => {
-                stack.push(*left);
-                stack.push(*right);
-            }
-            RteKind::Subquery | RteKind::Values | RteKind::Excluded { .. } => {}
-        }
-    }
-    found
 }

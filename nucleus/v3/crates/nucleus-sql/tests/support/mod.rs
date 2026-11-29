@@ -921,7 +921,7 @@ pub fn rte_names(statement: &nucleus_sql::BoundStatement) -> Vec<String> {
             r.exposed.clone().unwrap_or_else(|| match &r.kind {
                 nucleus_sql::RteKind::Relation { name, .. } => name.clone(),
                 nucleus_sql::RteKind::Join { .. } => "<join>".to_owned(),
-                nucleus_sql::RteKind::Subquery => "<subquery>".to_owned(),
+                nucleus_sql::RteKind::Subquery { .. } => "<subquery>".to_owned(),
                 nucleus_sql::RteKind::Values => "<values>".to_owned(),
                 nucleus_sql::RteKind::Excluded { .. } => "excluded".to_owned(),
             })
