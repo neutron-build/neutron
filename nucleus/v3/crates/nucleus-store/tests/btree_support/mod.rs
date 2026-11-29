@@ -3,10 +3,11 @@
 // each declare `mod btree_support;` and use a subset of it, so the rest would
 // warn as dead code in each (the precedent is tests/wb_support/mod.rs).
 
-//! Shared fixtures for card A-4a-B's tests of `btree` (Work 8): the page file
-//! with its one-shot faults, the store and its lowered-floor twin, the entry
-//! helpers, hand-built trees, the test-only free, the leak check and `Steer`,
-//! the controller for tree events.
+//! Shared fixtures for cards A-4a-B and A-4a-C's tests of `btree` (Work 8
+//! of each): the page file with its one-shot faults, the store and its
+//! lowered-floor twin, the entry helpers, hand-built trees, the test-only
+//! free, the leak check and `Steer`, the controller for tree events; and, from
+//! card A-4a-C, the stand-ins S1's flip and S3's empty MapLeaf.
 //!
 //! Every wait here is on an event a hook or a thread sends, and every bound is
 //! a count. Nothing reads a clock. Outside `#[test]` functions the helpers
@@ -24,11 +25,12 @@ use nucleus_store::PageId;
 use nucleus_store::StoreError;
 use nucleus_store::btree::{BTree, EntryPair, TreeEvent, TreeHook};
 use nucleus_store::buf::{
-    EvictOutcome, FrameId, Hold, PageKey, Pin, PinOutcome, Pool, PoolConfig, WriteBackConfig,
+    CreateOutcome, EvictOutcome, FrameId, Hold, PageKey, Pin, PinOutcome, Pool, PoolConfig,
+    WriteBackConfig,
 };
 use nucleus_store::entry::{self, Tag};
 use nucleus_store::meta::Ref;
-use nucleus_store::page::{self, PageKind};
+use nucleus_store::page::{self, Kind, PageKind};
 
 /// The page sizes every fixture runs at (S-STORE §2.1).
 pub const PS: [u32; 5] = [4096, 8192, 16384, 32768, 65536];
@@ -419,6 +421,81 @@ pub fn free_lpid(pool: &Pool<TreeFile>, x: u64, fanout: u64) -> Result<Ref, Stor
     drop(leaf);
     drop(g);
     Ok(old)
+}
+
+/// S1, the stand-in flip (card A-4a-C, Work 8; S-STORE §15 "Stand-ins" S1),
+/// as `wb_support::drive::s1_flip`: `gate_exclusive()`;
+/// `record_image_root(map_shape()?.root_level)`; `advance_epoch()`; drop the
+/// guard; the new epoch. Nothing else of §13 step 0 item 2. A test makes one
+/// flip per store and, after it, only the operation it judges (Limit 4): no
+/// eviction of a dirty page, no free and no map entry, so no MapLeaf is
+/// mutated in the new epoch.
+pub fn s1_flip(pool: &Pool<TreeFile>) -> Result<u32, StoreError> {
+    let mut flip = pool.gate_exclusive()?;
+    let shape = pool.map_shape()?;
+    flip.record_image_root(shape.root_level)?;
+    flip.advance_epoch()?;
+    drop(flip);
+    pool.epoch()
+}
+
+/// S3, the restart's half that makes a MapLeaf resident, in a gated
+/// operation of its own (card A-4a-C, Work 8; S-STORE §5.6 "Restart"), as
+/// A-4a-B's A4 does it and `wb_support::drive::s3_mapleaf_pin` stands for it:
+/// the frame first, holding no latch; the growth call; then
+/// `latch_leaf_parent`, and the MapLeaf is created in that frame only if no
+/// frame for it is in the page table and the ref is still null; else the
+/// unused frame is given back and the MapLeaf pinned, the MapInner's latch
+/// released before any load or wait (§5.3, §5.4). Answers the pin.
+fn mapleaf_pin<'p>(pool: &'p Pool<TreeFile>, leaf: u64) -> Result<Pin<'p, TreeFile>, StoreError> {
+    let g = pool.gate_shared()?;
+    let key = PageKey::MapLeaf(leaf);
+    let res = pool.reserve_with(&Hold::gated(&g))?;
+    pool.grow_map(leaf, &g)?;
+    let parent = pool.latch_leaf_parent(leaf)?;
+    if let Some(p) = pool.pin_resident(key)? {
+        drop(parent);
+        drop(res);
+        drop(g);
+        return Ok(p);
+    }
+    let absent = pool.frame_of(key)?.is_none();
+    if absent && parent.leaf_ref().is_null() {
+        match pool.create(res, key, Kind::MapLeaf, g.epoch())? {
+            CreateOutcome::Created(c) => {
+                let p = c.release();
+                drop(parent);
+                drop(g);
+                Ok(p)
+            }
+            // Another thread loads the MapLeaf: the latch goes before the
+            // wait for that load.
+            CreateOutcome::Loading(res) => {
+                drop(res);
+                drop(parent);
+                pin(pool, key, &Hold::gated(&g))
+            }
+            // Another restart made it first: its pin.
+            CreateOutcome::Exists(p, res) => {
+                drop(res);
+                drop(parent);
+                drop(g);
+                Ok(p)
+            }
+        }
+    } else {
+        drop(res);
+        drop(parent);
+        pin(pool, key, &Hold::gated(&g))
+    }
+}
+
+/// S3, a MapLeaf made and left empty, dirty and unpinned (card A-4a-C, Work
+/// 8; as `wb_support::drive::s3_make_mapleaf`): [`mapleaf_pin`]'s half with
+/// the pin dropped.
+pub fn make_mapleaf(pool: &Pool<TreeFile>, leaf: u64) -> Result<(), StoreError> {
+    drop(mapleaf_pin(pool, leaf)?);
+    Ok(())
 }
 
 /// A user key as the fixtures write them: `u` as 8 big-endian bytes, so that

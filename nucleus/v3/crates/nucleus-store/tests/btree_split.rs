@@ -1,0 +1,1655 @@
+//! `insert` and the split on `btree` (card A-4a-C, Work 6; S-STORE §6.4, §9.1,
+//! §10.3, A-2-F3): every insertion order of six maximum cells at every page
+//! size; the split's boundaries at the byte, at every page size; the shortest
+//! separator and the group-boundary preference; the sizes and validity a
+//! write checks; the re-insert of an existing key; the epoch a mutation
+//! takes; and the split's creation waiting for a load holding no map latch.
+//!
+//! Each store is at fanout 4. `split_waits_for_load_unlatched` runs on a
+//! 128-frame store for three callers (`2 × F_min(2)`, `F_min(2)` = 64), where
+//! two threads run and the controller calls in; its controller records what
+//! it sees, releases every paused thread, joins, and only then asserts. No
+//! test waits on time.
+//!
+//! The oracles here are the tests' own: §6.4's separator ("the shortest byte
+//! string `s` with `last(left) < s ≤ first(right)`") is checked by asking
+//! that of `s` and of each of its proper prefixes, and Work 5.1's split point
+//! is computed from the rule's words (the byte-balanced point, and a group
+//! boundary in the preference window), over the cells' costs as the page
+//! layout gives them (§3.1: a slot, the cell's `klen`/`vlen` header, the key
+//! and the value). None calls `plan.rs` or `prune::marks`.
+//!
+//! Mutants: SPLIT-OFF-BY-ONE, SPLIT-IGNORES-GROUPS (`split_orders_exhaustive`,
+//! the second with `split_prefers_group_boundary`), SEP-NOT-SHORTEST
+//! (`split_separator_shortest`, `split_orders_exhaustive`), RESERVE-OVER,
+//! ROOT-RESERVE-ONE and PRUNE-NOT-APPLIED (`split_boundaries_every_page_size`),
+//! G4-TREE-KMAX-PLUS1 (`tree_size_checks_every_page_size`), DUP-OVERWRITES,
+//! INSERT-ERR-NO-POISON and POISON-AFTER-RELEASE (`insert_existing_key`),
+//! VALIDATE-OFF (`insert_validates_entries`), MUTATE-OLD-EPOCH
+//! (`mutation_takes_current_epoch`), CREATE-WAIT-UNDER-MAPLEAF
+//! (`split_waits_for_load_unlatched`).
+
+mod btree_support;
+mod buf_support;
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+use btree_support::{
+    FANOUT, PS, Steer, TreeFile, build, build_inner_over, ek, invalid, leak_check, live, pin, said,
+    store, walk,
+};
+use buf_support::{Event, Pauser, spawn};
+use nucleus_store::StoreError;
+use nucleus_store::btree::{BTree, Inserted, TreeEvent};
+use nucleus_store::buf::{Hold, HookPoint, PageKey, PinOutcome, Pool};
+use nucleus_store::entry;
+use nucleus_store::page;
+use nucleus_store::poison::Sqlstate;
+
+/// Lock a test mutex, recovering from poison: a panicking test thread must
+/// not turn a record into a second panic.
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The key of an LPID.
+fn lpid(x: u64) -> PageKey {
+    PageKey::Lpid(x)
+}
+
+/// The key of the MapLeaf at index `i`.
+fn mapleaf(i: u64) -> PageKey {
+    PageKey::MapLeaf(i)
+}
+
+/// The slots a [`small_store`] has for pages, past its reserved ones.
+const SMALL_SPARE: u64 = 24;
+
+/// `U`, the usable bytes of a page (§3.1's slotted body under the 44-byte
+/// headers), as the fixture computes it.
+fn usable(ps: u32) -> usize {
+    usize::try_from(ps).unwrap_or(0) - 44
+}
+
+/// `Q`, the cost of one maximum cell, a quarter of `U` (§3.2: four of them
+/// fill a page).
+fn quarter(ps: u32) -> usize {
+    usable(ps) / 4
+}
+
+/// The cost of a leaf cell: a 4-byte slot, the 6-byte `klen`/`vlen` header,
+/// the key and the value (§3.1's layout).
+fn cell_cost(key: &[u8], value: &[u8]) -> usize {
+    4 + 6 + key.len() + value.len()
+}
+
+/// The cost of an inner cell: a 4-byte slot, the 10-byte `klen`/child header
+/// and the separator.
+fn inner_cost(sep: &[u8]) -> usize {
+    4 + 10 + sep.len()
+}
+
+/// A fixture's leaf cell: an entry key and its entry value, as the fixtures
+/// hand them to `build` and to `insert`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Cell {
+    /// The entry key.
+    key: Vec<u8>,
+    /// The entry value.
+    value: Vec<u8>,
+}
+
+impl Cell {
+    /// The cell as `btree_support::build` takes it.
+    fn shape(&self) -> btree_support::Cell {
+        btree_support::Cell {
+            key: self.key.clone(),
+            value: self.value.clone(),
+        }
+    }
+}
+
+/// A leaf shape of `cells`, in the order given (the fixture sorted them).
+fn leaf_shape(cells: &[Cell]) -> btree_support::Shape {
+    btree_support::Shape::leaf(cells.iter().map(Cell::shape).collect())
+}
+
+/// A cell of the entry `(user_key, ts)` whose live value fills it to `cost`
+/// bytes: `cost − 10` split between the key the entry layout gives and the
+/// value (the tag byte, then `0x5A` bytes). `Err` when no such cell exists
+/// (the value would have no tag byte).
+fn cell_of_cost(user_key: &[u8], ts: u64, cost: usize) -> Result<Cell, StoreError> {
+    let key = entry::entry_key(user_key, ts);
+    let vlen = cost
+        .checked_sub(10)
+        .and_then(|c| c.checked_sub(key.len()))
+        .ok_or_else(|| invalid("a cell's cost is below its key's"))?;
+    if vlen == 0 {
+        return Err(invalid("a cell's value would have no tag byte"));
+    }
+    let value = live(&vec![0x5A; vlen - 1])?;
+    Ok(Cell { key, value })
+}
+
+/// A user key of `len` bytes, each `byte`: no zero bytes, so its entry key is
+/// `len + 10` bytes.
+fn user_key(byte: u8, len: usize) -> Vec<u8> {
+    vec![byte; len]
+}
+
+/// A user key of `len` bytes: `byte`, then `len − 2` bytes of `fill`, then
+/// `last`.
+fn user_key_ending(byte: u8, fill: u8, last: u8, len: usize) -> Vec<u8> {
+    let mut k = vec![fill; len];
+    if let Some(first) = k.first_mut() {
+        *first = byte;
+    }
+    if let Some(l) = k.last_mut() {
+        *l = last;
+    }
+    k
+}
+
+/// The test's oracle for §6.4's separator of `a < b` and a candidate `s`: `s`
+/// separates (`a < s ≤ b`) and no proper prefix of `s` does.
+fn separates(a: &[u8], s: &[u8], b: &[u8]) -> bool {
+    fn between(a: &[u8], s: &[u8], b: &[u8]) -> bool {
+        a < s && s <= b
+    }
+    between(a, s, b) && (0..s.len()).all(|l| !between(a, &s[..l], b))
+}
+
+/// The test's oracle for the shortest separator of `a < b` (§6.4): the bytes
+/// the two share, then `b`'s next byte.
+fn shortest(a: &[u8], b: &[u8]) -> Vec<u8> {
+    let shared = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    b.get(..shared + 1)
+        .map(|s| s.to_vec())
+        .unwrap_or_else(|| b.to_vec())
+}
+
+/// The test's oracle for "the same group" (§7.2): two entry keys of one user
+/// key are equal but for their last 8 bytes, the ts suffixes.
+fn same_group(a: &[u8], b: &[u8]) -> bool {
+    a.len() >= 10 && b.len() >= 10 && a.get(..a.len() - 8) == b.get(..b.len() - 8)
+}
+
+/// The test's oracle for Work 5.1's split point over `cells` (in key order)
+/// at a page of `ps` bytes: the byte-balanced point (least `|left − right|`
+/// of the costs, ties to the left), unless a group boundary lies in the
+/// preference window (the left share of the cost in the middle third, and
+/// each half with room for one more maximum cell), in which case the boundary
+/// nearest the byte midpoint, ties to the left. Answers how many cells stay
+/// on the left.
+fn split_point(cells: &[Cell], ps: u32) -> usize {
+    let n = cells.len();
+    let costs: Vec<usize> = cells.iter().map(|c| cell_cost(&c.key, &c.value)).collect();
+    let total: usize = costs.iter().sum();
+    let left = |m: usize| -> usize { costs.iter().take(m).sum() };
+    let (mut balanced, mut best) = (1, usize::MAX);
+    for m in 1..n {
+        let diff = left(m).abs_diff(total - left(m));
+        if diff < best {
+            best = diff;
+            balanced = m;
+        }
+    }
+    let (lo, hi) = (total.div_ceil(3), 2 * total / 3);
+    let (u, q) = (usable(ps), quarter(ps));
+    let (mut chosen, mut nearest) = (balanced, usize::MAX);
+    for m in 1..n {
+        let (Some(before), Some(after)) = (cells.get(m - 1), cells.get(m)) else {
+            continue;
+        };
+        let (l, r) = (left(m), total - left(m));
+        let in_window = lo <= l && l <= hi && l + q <= u && r + q <= u;
+        if in_window && !same_group(&before.key, &after.key) {
+            let diff = (2 * l).abs_diff(total);
+            if diff < nearest {
+                nearest = diff;
+                chosen = m;
+            }
+        }
+    }
+    chosen
+}
+
+/// The test's oracle for card A-2's inner split point over `costs`: the index
+/// `s` in `1..=n − 2` minimising `|left − right|` with `left = sum(..s)` and
+/// `right = sum(s + 1..)`, the first on a tie.
+fn inner_point(costs: &[usize]) -> usize {
+    let n = costs.len();
+    let total: usize = costs.iter().sum();
+    let (mut best, mut best_diff) = (1, usize::MAX);
+    let mut prefix = 0usize;
+    for (i, c) in costs.iter().enumerate() {
+        if (1..n.saturating_sub(1)).contains(&i) {
+            let right = total - prefix - c;
+            let diff = prefix.abs_diff(right);
+            if diff < best_diff {
+                best_diff = diff;
+                best = i;
+            }
+        }
+        prefix += c;
+    }
+    best
+}
+
+/// A leaf page's cells as a test reads them: each an entry key and its value.
+type LeafCells = Vec<(Vec<u8>, Vec<u8>)>;
+
+/// An inner page as a test reads it: its `(child, separator)` cells, its
+/// right-most child and its free bytes.
+type InnerCells = (Vec<(u64, Vec<u8>)>, u64, usize);
+
+/// A leaf page's cells, read through the pool under a shared latch.
+fn leaf_cells(pool: &Pool<TreeFile>, x: u64) -> Result<LeafCells, StoreError> {
+    let p = pin(pool, lpid(x), &Hold::nothing())?;
+    let g = p.latch_shared()?;
+    let h = page::header(&g)?;
+    let mut cells = Vec::with_capacity(h.nslots);
+    for i in 0..h.nslots {
+        let (k, v) = page::leaf_cell(&g, i)?;
+        cells.push((k.to_vec(), v.to_vec()));
+    }
+    Ok(cells)
+}
+
+/// An inner page's cells `(child, separator)` and its right-most child, read
+/// through the pool under a shared latch; with its free bytes.
+fn inner_cells(pool: &Pool<TreeFile>, x: u64) -> Result<InnerCells, StoreError> {
+    let p = pin(pool, lpid(x), &Hold::nothing())?;
+    let g = p.latch_shared()?;
+    let h = page::header(&g)?;
+    let mut cells = Vec::with_capacity(h.nslots);
+    for i in 0..h.nslots {
+        let (c, s) = page::inner_cell(&g, i)?;
+        cells.push((c.0, s.to_vec()));
+    }
+    Ok((cells, page::right_child(&g)?.0, page::free_bytes(&g)?))
+}
+
+/// A leaf page's free bytes, read through the pool.
+fn leaf_free(pool: &Pool<TreeFile>, x: u64) -> Result<usize, StoreError> {
+    let p = pin(pool, lpid(x), &Hold::nothing())?;
+    let g = p.latch_shared()?;
+    page::free_bytes(&g)
+}
+
+/// `count` cells whose entry keys are `K_MAX` bytes (a user key of `K_MAX −
+/// 10` bytes starting with `0x01`, the last byte numbering the cell) and
+/// whose costs sum to `total`, as evenly as the bytes allow: they sort below
+/// every key starting with a larger byte.
+fn filler_cells(count: usize, total: usize, ps: u32) -> Result<Vec<Cell>, StoreError> {
+    let k_len = page::k_max(usize::try_from(ps).unwrap_or(0)).saturating_sub(10);
+    let (q, r) = (total / count, total % count);
+    let mut cells = Vec::with_capacity(count);
+    for i in 0..count {
+        let cost = q + usize::from(i < r);
+        let last = u8::try_from(1 + i).map_err(|_| invalid("too many filler cells"))?;
+        let key = user_key_ending(0x01, 0x01, last, k_len);
+        cells.push(cell_of_cost(&key, 5, cost)?);
+    }
+    Ok(cells)
+}
+
+/// A leaf root holding `cells` and exactly `free` bytes free: filler cells
+/// are built to what the others leave, none when that is nothing. Answers
+/// the root's LPID and every cell it holds, in key order.
+fn leaf_root_with_free(
+    pool: &Pool<TreeFile>,
+    ps: u32,
+    free: usize,
+    cells: &[Cell],
+) -> Result<(u64, Vec<Cell>), StoreError> {
+    let used: usize = cells.iter().map(|c| cell_cost(&c.key, &c.value)).sum();
+    let fill = usable(ps)
+        .checked_sub(free)
+        .and_then(|f| f.checked_sub(used))
+        .ok_or_else(|| invalid("the fixture's cells do not leave that much free"))?;
+    let count = if fill == 0 {
+        0
+    } else {
+        1 + (fill - 1) / quarter(ps)
+    };
+    let mut all = if count == 0 {
+        Vec::new()
+    } else {
+        filler_cells(count, fill, ps)?
+    };
+    all.extend_from_slice(cells);
+    all.sort_by(|a, b| a.key.cmp(&b.key));
+    let root = build(pool, &leaf_shape(&all))?;
+    let got = leaf_free(pool, root)?;
+    if got != free {
+        return Err(invalid(&format!(
+            "the fixture's leaf root has {got} bytes free, not {free}"
+        )));
+    }
+    Ok((root, all))
+}
+
+/// The new cell a fixture inserts: the largest key of its leaf, a user key of
+/// `0xFF` bytes, at the cost given.
+fn new_cell(klen_user: usize, cost: usize) -> Result<Cell, StoreError> {
+    cell_of_cost(&user_key(0xFF, klen_user), 7, cost)
+}
+
+/// Every insertion order of `n` items, lexicographic (Heap's algorithm would
+/// do; this is the plain recursion).
+fn orders<T: Clone>(items: &[T]) -> Vec<Vec<T>> {
+    if items.len() <= 1 {
+        return vec![items.to_vec()];
+    }
+    let mut out = Vec::new();
+    for (i, item) in items.iter().enumerate() {
+        let mut rest = items.to_vec();
+        rest.remove(i);
+        for mut order in orders(&rest) {
+            order.insert(0, item.clone());
+            out.push(order);
+        }
+    }
+    out
+}
+
+/// A store whose file is as short as it can be: [`store`] over a file of
+/// [`small_slots`] slots, so that a test which makes thousands of stores does
+/// not pay for 600.
+fn small_store(ps: u32, frames: u32) -> Result<(Arc<TreeFile>, Pool<TreeFile>), StoreError> {
+    let slots = small_slots(ps)?;
+    let file = Arc::new(TreeFile::new().map_err(nucleus_store::StoreError::Env)?);
+    file.set_len(slots * u64::from(ps))
+        .map_err(nucleus_store::StoreError::Env)?;
+    let pool = Pool::with_writeback(
+        Arc::clone(&file),
+        nucleus_store::buf::PoolConfig {
+            frames,
+            page_size: ps,
+            callers: 1,
+        },
+        nucleus_store::buf::WriteBackConfig::fresh(ps, FANOUT, slots),
+    )?;
+    Ok((file, pool))
+}
+
+/// How many slots a [`small_store`]'s file has at `ps`: past the replica
+/// region's reserved slots (§2.4), which a page's home never is, plus
+/// `SMALL_SPARE` for the pages these trees write.
+fn small_slots(ps: u32) -> Result<u64, StoreError> {
+    Ok(nucleus_store::meta::reserved_slots(ps)?.end + SMALL_SPARE)
+}
+
+/// On a fresh store and tree at `ps`, every one of the 720 orders of six
+/// maximum cells (two user keys of `K_MAX − 10` bytes differing in their last
+/// byte, three versions each at ts 30, 20 and 10) ends in a tree of height 2
+/// whose root LPID is the one `create` returned, whose separator is the
+/// shortest one by the test's oracle, and whose split point is the one Work
+/// 5.1's rule gives by the test's oracle (card A-4a-C, Work 6; §6.4). At
+/// every page size.
+#[test]
+fn split_orders_exhaustive() {
+    for &ps in PS.iter() {
+        let k_len = page::k_max(usize::try_from(ps).unwrap_or(0)) - 10;
+        let q = quarter(ps);
+        let mut entries: Vec<Cell> = Vec::with_capacity(6);
+        for key in [user_key(0x41, k_len), user_key(0x42, k_len)] {
+            for ts in [30u64, 20, 10] {
+                entries.push(cell_of_cost(&key, ts, q).expect("a maximum cell"));
+            }
+        }
+        let mut sorted = entries.clone();
+        sorted.sort_by(|a, b| a.key.cmp(&b.key));
+        assert_eq!(orders(&entries).len(), 720, "the orders of six entries");
+        for order in orders(&entries) {
+            let (_file, pool) = small_store(ps, 34).expect("a fresh store");
+            let tree = BTree::create(&pool).expect("a tree");
+            let original = tree.root();
+            let mut at_split: Vec<Cell> = Vec::with_capacity(5);
+            for (i, cell) in order.iter().enumerate() {
+                let out = tree.insert(&cell.key, &cell.value, 0);
+                assert!(
+                    matches!(out, Ok(Inserted::New)),
+                    "insert {i} at {ps}: {:?}",
+                    out.map_err(said)
+                );
+                if i < 5 {
+                    at_split.push(cell.clone());
+                }
+            }
+            at_split.sort_by(|a, b| a.key.cmp(&b.key));
+            let last = order.last().cloned().expect("six entries");
+            let stats = tree.check().expect("the tree checks");
+            assert_eq!(stats.height, 2, "height after six, at {ps}");
+            assert_eq!(stats.pages, 3, "two leaves and the root, at {ps}");
+            assert_eq!(tree.root(), original, "the root LPID is unchanged");
+            assert_eq!(
+                walk(&tree, 16).expect("the walk"),
+                sorted
+                    .iter()
+                    .map(|c| (c.key.clone(), c.value.clone()))
+                    .collect::<Vec<_>>(),
+                "the six entries in order, at {ps}"
+            );
+            // The separator and the split point, by the test's oracles.
+            let (cells, right_child, _free) = inner_cells(&pool, original).expect("the root");
+            assert_eq!(cells.len(), 1, "a root over two leaves, at {ps}");
+            let (left_child, s) = cells.first().cloned().expect("the root's cell");
+            let left = leaf_cells(&pool, left_child).expect("the left leaf");
+            let right = leaf_cells(&pool, right_child).expect("the right leaf");
+            let (last_left, first_right) = (
+                left.last()
+                    .map(|(k, _)| k.clone())
+                    .expect("a non-empty left"),
+                right
+                    .first()
+                    .map(|(k, _)| k.clone())
+                    .expect("a non-empty right"),
+            );
+            assert!(
+                separates(&last_left, &s, &first_right),
+                "the separator {s:?} at {ps}: {last_left:?} < s ≤ {first_right:?}"
+            );
+            assert_eq!(
+                s,
+                shortest(&last_left, &first_right),
+                "the shortest, at {ps}"
+            );
+            let m = split_point(&at_split, ps);
+            let last_goes_left = last.key < s;
+            assert_eq!(
+                (left.len(), right.len()),
+                (
+                    m + usize::from(last_goes_left),
+                    at_split.len() - m + usize::from(!last_goes_left)
+                ),
+                "the split point at {ps}, order {:?}",
+                order
+                    .iter()
+                    .map(|c| c.key.last().copied())
+                    .collect::<Vec<_>>()
+            );
+            leak_check(&pool, &[tree]).expect("no leak");
+        }
+    }
+}
+
+/// The four maximum cells a fixture's target leaf holds at `ps`: user keys of
+/// `K_MAX − 10` bytes, `0xFF` then `0x01`s, the last byte 1 to 4, at ts 5,
+/// each of cost `Q`.
+fn target_cells(ps: u32) -> Result<Vec<Cell>, StoreError> {
+    let k_len = page::k_max(usize::try_from(ps).unwrap_or(0)) - 10;
+    (1..=4u8)
+        .map(|i| {
+            let key = user_key_ending(0xFF, 0x01, i, k_len);
+            cell_of_cost(&key, 5, quarter(ps))
+        })
+        .collect()
+}
+
+/// The cell a fixture inserts into its target leaf: the next key after
+/// [`target_cells`]' at ts 7, of cost `Q`.
+fn target_new_cell(ps: u32) -> Result<Cell, StoreError> {
+    let k_len = page::k_max(usize::try_from(ps).unwrap_or(0)) - 10;
+    cell_of_cost(&user_key_ending(0xFF, 0x01, 5, k_len), 7, quarter(ps))
+}
+
+/// An empty leaf.
+fn empty_leaf(pool: &Pool<TreeFile>) -> Result<u64, StoreError> {
+    build(pool, &leaf_shape(&[]))
+}
+
+/// An inner page over two empty leaves, its one cell's separator `sep`: the
+/// smallest child a height-3 fixture can put under its root.
+fn small_inner(pool: &Pool<TreeFile>, sep: Vec<u8>) -> Result<u64, StoreError> {
+    let a = empty_leaf(pool)?;
+    let b = empty_leaf(pool)?;
+    build_inner_over(pool, &[(a, sep)], b)
+}
+
+/// A fixture separator: `base + i`, then zeros to `len` bytes. With one
+/// `base` per level of the tree the pages' separators order as the tree
+/// needs: a parent's fillers sit below its child's fillers.
+fn sep_at(base: u8, i: usize, len: usize) -> Vec<u8> {
+    let mut sep = vec![0x00; len];
+    if let Some(first) = sep.first_mut() {
+        *first = base + u8::try_from(i).unwrap_or(0);
+    }
+    sep
+}
+
+/// How many filler children an inner page needs to leave exactly `free`
+/// bytes free at `ps`: each separator at most `K_MAX` bytes.
+fn fillers_for(ps: u32, free: usize) -> usize {
+    let need = usable(ps).saturating_sub(free);
+    let per = page::k_max(usize::try_from(ps).unwrap_or(0)) + 14;
+    need.div_ceil(per)
+}
+
+/// How long each of an inner page's `n` separators must be so that the page
+/// has exactly `free` bytes free at `ps`: as even as the bytes allow, and
+/// none past `K_MAX`.
+fn separator_lengths(ps: u32, free: usize, n: usize) -> Result<Vec<usize>, StoreError> {
+    let seps = usable(ps)
+        .checked_sub(free)
+        .and_then(|u| u.checked_sub(14 * n))
+        .ok_or_else(|| invalid("the fixture's inner page cannot leave that much free"))?;
+    if n == 0 || seps < n || seps > n * page::k_max(usize::try_from(ps).unwrap_or(0)) {
+        return Err(invalid(&format!(
+            "the fixture's inner page needs {seps} separator bytes over {n} cells"
+        )));
+    }
+    let (q, r) = (seps / n, seps % n);
+    Ok((0..n).map(|i| q + usize::from(i < r)).collect())
+}
+
+/// An inner page over `children` (counted by the caller as [`fillers_for`]
+/// says) and `right`, its separators [`sep_at`] of `base` then `i`, sized so
+/// that the page has exactly `free` bytes free: every separator below
+/// `0xFF`, where the target leaf's keys start. Answers the page's LPID, and
+/// its free bytes as the pool reads them.
+fn inner_with_free(
+    pool: &Pool<TreeFile>,
+    ps: u32,
+    children: &[u64],
+    right: u64,
+    free: usize,
+    base: u8,
+) -> Result<(u64, usize), StoreError> {
+    let n = children.len();
+    let lens = separator_lengths(ps, free, n)?;
+    let mut cells: Vec<(u64, Vec<u8>)> = Vec::with_capacity(n);
+    for (i, child) in children.iter().enumerate() {
+        let len = *lens.get(i).ok_or_else(|| invalid("a separator length"))?;
+        cells.push((*child, sep_at(base, i, len)));
+    }
+    let page = build_inner_over(pool, &cells, right)?;
+    let (_, _, got) = inner_cells(pool, page)?;
+    if got != free {
+        return Err(invalid(&format!(
+            "the fixture's inner page has {got} bytes free, not {free}"
+        )));
+    }
+    Ok((page, got))
+}
+
+/// The last event of one kind a `Steer` logged: an insert fires `PlanReady`
+/// once per attempt, and the plan is the same on each.
+fn last_of_kind(steer: &Steer, kind: &str) -> Option<TreeEvent> {
+    let all = events_of_kind(steer, kind);
+    let last = all.last()?.clone();
+    assert!(
+        all.iter().all(|e| *e == last),
+        "the {kind} events differ across attempts: {all:?}"
+    );
+    Some(last)
+}
+
+/// The events of one kind a `Steer` logged.
+fn events_of_kind(steer: &Steer, kind: &str) -> Vec<TreeEvent> {
+    steer
+        .log()
+        .into_iter()
+        .filter(|e| {
+            matches!(
+                (kind, e),
+                ("plan", TreeEvent::PlanReady { .. })
+                    | ("root", TreeEvent::RootSplit { .. })
+                    | ("first", TreeEvent::FirstMutation)
+            )
+        })
+        .collect()
+}
+
+/// The split's boundaries at the byte (card A-4a-C, Work 6; §6.4
+/// "Atomicity", §5.4's reservation term, §6.3; §10.3), at every page size,
+/// with fixtures built by hand and the new cell at the last position of its
+/// leaf. **(A)** A leaf root with `C − 1`, `C` and `C + 1` bytes free for a
+/// new cell of cost `C = Q`: the last two insert in place with no `PlanReady`;
+/// the first splits the root (two LPIDs, `PlanReady { new_pages: 2,
+/// root_split: true }`). **(B)** A leaf root holding prunable versions of
+/// cost `G` (`w` covering them) and `F0` bytes free: a cell of `F0 + G`
+/// prunes and inserts with nothing allocated; one of `F0 + G + 1` splits;
+/// no pruned version remains in either. **(C)** Height 2, a full target leaf
+/// and a root whose free space is the cost of the separator the split makes
+/// minus 1, exactly, and plus 1: the root absorbs (one LPID) or splits
+/// (three LPIDs, height 3). **(D)** Height 3: a non-root parent one byte
+/// short of the separator's cost under a root with room (two LPIDs, height
+/// 3), and the same with the root also one byte short (four LPIDs, height 4).
+/// In every case the walk equals the oracle, `check` and `leak_check` pass,
+/// and the root LPID is unchanged. Mutants RESERVE-OVER, ROOT-RESERVE-ONE
+/// ((A)), PRUNE-NOT-APPLIED ((B)).
+#[test]
+fn split_boundaries_every_page_size() {
+    for &ps in PS.iter() {
+        let q = quarter(ps);
+
+        // (A) a leaf root with C − 1, C and C + 1 bytes free for a cell of Q.
+        let new = target_new_cell(ps).expect("the new cell");
+        for free in [q - 1, q, q + 1] {
+            let (_file, pool) = store(ps, 34, FANOUT, 1).expect("a store");
+            let steer = Steer::new();
+            let (root, held) = leaf_root_with_free(&pool, ps, free, &[]).expect("the leaf root");
+            let before = pool.lpid_stats().expect("stats").next_lpid;
+            let tree = BTree::at(&pool, root).with_hook(steer.hook());
+            let out = tree.insert(&new.key, &new.value, 0);
+            assert!(
+                matches!(out, Ok(Inserted::New)),
+                "(A) free {free} at {ps}: {:?}",
+                out.map_err(said)
+            );
+            let stats = tree.check().expect("(A) the tree checks");
+            let plans = last_of_kind(&steer, "plan");
+            let roots = events_of_kind(&steer, "root");
+            let after = pool.lpid_stats().expect("stats").next_lpid;
+            if free >= q {
+                assert_eq!(stats.height, 1, "(A) in place at {ps}");
+                assert!(plans.is_none() && roots.is_empty(), "(A) no plan at {ps}");
+                assert_eq!(after, before, "(A) nothing allocated at {ps}");
+            } else {
+                assert_eq!(stats.height, 2, "(A) the root splits at {ps}");
+                assert_eq!(
+                    plans,
+                    Some(TreeEvent::PlanReady {
+                        new_pages: 2,
+                        root_split: true,
+                        height: 1
+                    }),
+                    "(A) the plan at {ps}"
+                );
+                assert_eq!(
+                    roots,
+                    vec![TreeEvent::RootSplit { height_after: 2 }],
+                    "(A) the root split at {ps}"
+                );
+                assert_eq!(after, before + 2, "(A) two LPIDs at {ps}");
+            }
+            assert_eq!(tree.root(), root, "(A) the root LPID at {ps}");
+            let mut oracle: BTreeMap<Vec<u8>, Vec<u8>> = held
+                .iter()
+                .map(|c| (c.key.clone(), c.value.clone()))
+                .collect();
+            oracle.insert(new.key.clone(), new.value.clone());
+            let got: BTreeMap<Vec<u8>, Vec<u8>> =
+                walk(&tree, 64).expect("(A) the walk").into_iter().collect();
+            assert_eq!(got, oracle, "(A) the walk at {ps}");
+            leak_check(&pool, &[tree]).expect("(A) no leak");
+        }
+
+        // (B) a leaf root with prunable versions and F0 bytes free.
+        let f0 = 100usize;
+        let xk = user_key(0x02, 8);
+        let mut kept: Vec<Cell> = Vec::new();
+        let mut pruned: Vec<Cell> = Vec::new();
+        for ts in [30u64, 20, 10] {
+            let c = cell_of_cost(&xk, ts, 39).expect("a version of X");
+            if ts == 30 {
+                kept.push(c);
+            } else {
+                pruned.push(c);
+            }
+        }
+        let g: usize = pruned.iter().map(|c| cell_cost(&c.key, &c.value)).sum();
+        for cost in [f0 + g, f0 + g + 1] {
+            let (_file, pool) = store(ps, 34, FANOUT, 1).expect("a store");
+            let steer = Steer::new();
+            let mut cells: Vec<Cell> = kept.clone();
+            cells.extend(pruned.iter().cloned());
+            let (root, held) = leaf_root_with_free(&pool, ps, f0, &cells).expect("the leaf root");
+            let before = pool.lpid_stats().expect("stats").next_lpid;
+            let tree = BTree::at(&pool, root).with_hook(steer.hook());
+            let new = new_cell(20, cost).expect("the new cell");
+            let out = tree.insert(&new.key, &new.value, 30);
+            assert!(
+                matches!(out, Ok(Inserted::New)),
+                "(B) cost {cost} at {ps}: {:?}",
+                out.map_err(said)
+            );
+            let stats = tree.check().expect("(B) the tree checks");
+            let after = pool.lpid_stats().expect("stats").next_lpid;
+            let got: BTreeMap<Vec<u8>, Vec<u8>> =
+                walk(&tree, 64).expect("(B) the walk").into_iter().collect();
+            // Every cell the root held but the two pruned versions, and the
+            // new one.
+            let pruned_keys: Vec<&Vec<u8>> = pruned.iter().map(|c| &c.key).collect();
+            let mut oracle: BTreeMap<Vec<u8>, Vec<u8>> = held
+                .iter()
+                .filter(|c| !pruned_keys.contains(&&c.key))
+                .map(|c| (c.key.clone(), c.value.clone()))
+                .collect();
+            oracle.insert(new.key.clone(), new.value.clone());
+            assert_eq!(
+                got, oracle,
+                "(B) the walk at {ps}: no pruned version remains"
+            );
+            assert_eq!(tree.root(), root, "(B) the root LPID at {ps}");
+            if cost <= f0 + g {
+                assert_eq!(stats.height, 1, "(B) pruned and inserted in place at {ps}");
+                assert_eq!(after, before, "(B) nothing allocated at {ps}");
+            } else {
+                assert_eq!(stats.height, 2, "(B) the root splits at {ps}");
+                assert_eq!(after, before + 2, "(B) two LPIDs at {ps}");
+            }
+            leak_check(&pool, &[tree]).expect("(B) no leak");
+        }
+
+        // (C) height 2: a full target leaf under a root with cost_s − 1,
+        // cost_s and cost_s + 1 bytes free.
+        let target = target_cells(ps).expect("the target's cells");
+        let new = target_new_cell(ps).expect("the new cell");
+        let mut at_split = target.clone();
+        at_split.push(new.clone());
+        at_split.sort_by(|a, b| a.key.cmp(&b.key));
+        let m = split_point(&at_split, ps);
+        let s = shortest(
+            &at_split.get(m - 1).expect("left's last").key,
+            &at_split.get(m).expect("right's first").key,
+        );
+        let cost_s = inner_cost(&s);
+        for free in [cost_s - 1, cost_s, cost_s + 1] {
+            let (_file, pool) = store(ps, 34, FANOUT, 1).expect("a store");
+            let steer = Steer::new();
+            let t = build(&pool, &leaf_shape(&target)).expect("the target leaf");
+            let children: Vec<u64> = (0..fillers_for(ps, free))
+                .map(|_| empty_leaf(&pool))
+                .collect::<Result<_, _>>()
+                .expect("the root's fillers");
+            let (p, got) = inner_with_free(&pool, ps, &children, t, free, 0x11).expect("the root");
+            assert_eq!(got, free);
+            let before = pool.lpid_stats().expect("stats").next_lpid;
+            let tree = BTree::at(&pool, p).with_hook(steer.hook());
+            let out = tree.insert(&new.key, &new.value, 0);
+            assert!(
+                matches!(out, Ok(Inserted::New)),
+                "(C) free {free} at {ps}: {:?}",
+                out.map_err(said)
+            );
+            let stats = tree.check().expect("(C) the tree checks");
+            let plans = last_of_kind(&steer, "plan");
+            let roots = events_of_kind(&steer, "root");
+            let after = pool.lpid_stats().expect("stats").next_lpid;
+            let got: BTreeMap<Vec<u8>, Vec<u8>> =
+                walk(&tree, 64).expect("(C) the walk").into_iter().collect();
+            let oracle: BTreeMap<Vec<u8>, Vec<u8>> = at_split
+                .iter()
+                .map(|c| (c.key.clone(), c.value.clone()))
+                .collect();
+            assert_eq!(got, oracle, "(C) the walk at {ps}");
+            assert_eq!(tree.root(), p, "(C) the root LPID at {ps}");
+            if free >= cost_s {
+                assert_eq!(stats.height, 2, "(C) the root absorbs at {ps}");
+                assert_eq!(after, before + 1, "(C) one LPID at {ps}");
+                assert_eq!(
+                    plans,
+                    Some(TreeEvent::PlanReady {
+                        new_pages: 1,
+                        root_split: false,
+                        height: 2
+                    }),
+                    "(C) at {ps}"
+                );
+                assert!(roots.is_empty(), "(C) no root split at {ps}");
+            } else {
+                assert_eq!(stats.height, 3, "(C) the root splits at {ps}");
+                assert_eq!(after, before + 3, "(C) three LPIDs at {ps}");
+                assert_eq!(
+                    plans,
+                    Some(TreeEvent::PlanReady {
+                        new_pages: 3,
+                        root_split: true,
+                        height: 2
+                    }),
+                    "(C) at {ps}"
+                );
+                assert_eq!(
+                    roots,
+                    vec![TreeEvent::RootSplit { height_after: 3 }],
+                    "(C) at {ps}"
+                );
+            }
+            leak_check(&pool, &[tree]).expect("(C) no leak");
+        }
+
+        // (D) height 3: the parent one byte short, under a root with room,
+        // and under a root also one byte short.
+        let n_p = fillers_for(ps, cost_s - 1);
+        for root_short in [false, true] {
+            let (_file, pool) = store(ps, 34, FANOUT, 1).expect("a store");
+            let steer = Steer::new();
+            let t = build(&pool, &leaf_shape(&target)).expect("the target leaf");
+            let children: Vec<u64> = (0..n_p)
+                .map(|_| empty_leaf(&pool))
+                .collect::<Result<_, _>>()
+                .expect("the parent's fillers");
+            let (p, _) =
+                inner_with_free(&pool, ps, &children, t, cost_s - 1, 0x11).expect("the parent");
+            // The separator that moves up when the parent splits, by the
+            // test's oracles: its cells, then the target's, split at card
+            // A-2's balance.
+            let (p_cells, _, _) = inner_cells(&pool, p).expect("the parent's cells");
+            let mut list: Vec<(u64, Vec<u8>)> = p_cells.clone();
+            list.push((t, s.clone()));
+            let up: Vec<u8> = {
+                let costs: Vec<usize> = list.iter().map(|(_, sep)| inner_cost(sep)).collect();
+                list.get(inner_point(&costs))
+                    .map(|(_, sep)| sep.clone())
+                    .expect("the up separator")
+            };
+            let cost_up = inner_cost(&up);
+            let r = if root_short {
+                // The root's fillers: each an inner page over two empty
+                // leaves, its own separator inside the bounds the root's
+                // separators give it (`sep_at(0x01, i − 1, ..)` up to
+                // `sep_at(0x01, i, ..)`), and every root separator below
+                // the parent's fillers (0x11 on), so below `up`.
+                let n_r = fillers_for(ps, cost_up - 1);
+                let lens = separator_lengths(ps, cost_up - 1, n_r).expect("the root's separators");
+                let mut x: Vec<u64> = Vec::with_capacity(n_r);
+                for i in 0..n_r {
+                    let own = if i == 0 {
+                        vec![0x00, 0x01]
+                    } else {
+                        let mut own = sep_at(0x01, i - 1, *lens.get(i - 1).expect("a length"));
+                        if let Some(last) = own.last_mut() {
+                            *last = 0x01;
+                        }
+                        own
+                    };
+                    x.push(small_inner(&pool, own).expect("a filler of the root"));
+                }
+                inner_with_free(&pool, ps, &x, p, cost_up - 1, 0x01)
+                    .expect("the root")
+                    .0
+            } else {
+                let x = small_inner(&pool, vec![0x01]).expect("a child of the root");
+                // The child's bound sits above the separator its own page
+                // holds ([0x01]) and below the parent's fillers (0x11 on).
+                build_inner_over(&pool, &[(x, vec![0x02])], p).expect("the root")
+            };
+            let before = pool.lpid_stats().expect("stats").next_lpid;
+            let tree = BTree::at(&pool, r).with_hook(steer.hook());
+            let out = tree.insert(&new.key, &new.value, 0);
+            assert!(
+                matches!(out, Ok(Inserted::New)),
+                "(D) root short {root_short} at {ps}: {:?}",
+                out.map_err(said)
+            );
+            let stats = tree.check().expect("(D) the tree checks");
+            let plans = last_of_kind(&steer, "plan");
+            let roots = events_of_kind(&steer, "root");
+            let after = pool.lpid_stats().expect("stats").next_lpid;
+            let got: BTreeMap<Vec<u8>, Vec<u8>> =
+                walk(&tree, 64).expect("(D) the walk").into_iter().collect();
+            let oracle: BTreeMap<Vec<u8>, Vec<u8>> = at_split
+                .iter()
+                .map(|c| (c.key.clone(), c.value.clone()))
+                .collect();
+            assert_eq!(got, oracle, "(D) the walk at {ps}");
+            assert_eq!(tree.root(), r, "(D) the root LPID at {ps}");
+            if root_short {
+                assert_eq!(stats.height, 4, "(D) the root splits at {ps}");
+                assert_eq!(after, before + 4, "(D) four LPIDs at {ps}");
+                assert_eq!(
+                    plans,
+                    Some(TreeEvent::PlanReady {
+                        new_pages: 4,
+                        root_split: true,
+                        height: 3
+                    }),
+                    "(D) at {ps}"
+                );
+                assert_eq!(
+                    roots,
+                    vec![TreeEvent::RootSplit { height_after: 4 }],
+                    "(D) at {ps}"
+                );
+            } else {
+                assert_eq!(stats.height, 3, "(D) the root absorbs at {ps}");
+                assert_eq!(after, before + 2, "(D) two LPIDs at {ps}");
+                assert_eq!(
+                    plans,
+                    Some(TreeEvent::PlanReady {
+                        new_pages: 2,
+                        root_split: false,
+                        height: 3
+                    }),
+                    "(D) at {ps}"
+                );
+                assert!(roots.is_empty(), "(D) no root split at {ps}");
+            }
+            leak_check(&pool, &[tree]).expect("(D) no leak");
+        }
+    }
+}
+
+/// A leaf root built to hold exactly `cells` at 4096 bytes, on a fresh
+/// 34-frame store: the fixture of the directed split tests, which size their
+/// cells to fill the leaf themselves. Answers the root's LPID.
+fn directed_root(pool: &Pool<TreeFile>, cells: &[Cell]) -> Result<u64, StoreError> {
+    let used: usize = cells.iter().map(|c| cell_cost(&c.key, &c.value)).sum();
+    let free = usable(4096)
+        .checked_sub(used)
+        .ok_or_else(|| invalid("the cells overfill the leaf"))?;
+    leaf_root_with_free(pool, 4096, free, cells).map(|(root, _)| root)
+}
+
+/// What a root split left: the separator in the root and the two leaves'
+/// cells.
+struct SplitShape {
+    /// The root's separator.
+    sep: Vec<u8>,
+    /// The left leaf's cells.
+    left: LeafCells,
+    /// The right leaf's cells.
+    right: LeafCells,
+}
+
+/// Read a root split's shape through the pool.
+fn split_shape(pool: &Pool<TreeFile>, root: u64) -> Result<SplitShape, StoreError> {
+    let (cells, right_child, _) = inner_cells(pool, root)?;
+    let (left_child, sep) = cells
+        .first()
+        .cloned()
+        .ok_or_else(|| invalid("the root has one cell"))?;
+    Ok(SplitShape {
+        sep,
+        left: leaf_cells(pool, left_child)?,
+        right: leaf_cells(pool, right_child)?,
+    })
+}
+
+/// The shortest separator (card A-4a-C, Work 6; §6.4 "the shortest byte string
+/// `s` with `last(left) < s ≤ first(right)`", which "may include ts bytes";
+/// P-SEPARATOR), on directed leaves where it is one byte, part of a ts suffix
+/// or the whole right key. The split lands where the rule says and the
+/// separator is the shortest by the test's oracle. Mutant SEP-NOT-SHORTEST.
+#[test]
+fn split_separator_shortest() {
+    // One byte: the groups' user keys differ in their first byte.
+    let (a, b) = (user_key(0x61, 323), user_key(0x62, 323));
+    let one_byte: Vec<Cell> = vec![
+        cell_of_cost(&a, 5, 1000).expect("a cell"),
+        cell_of_cost(&a, 6, 500).expect("a cell"),
+        cell_of_cost(&b, 5, 1000).expect("a cell"),
+        cell_of_cost(&b, 6, 1000).expect("a cell"),
+    ];
+    // Part of a ts suffix: within a group the larger ts comes first (§7.2),
+    // so `k/400, k/300, k/257, k/6` is the order and the new `k/5` is last;
+    // the byte-balanced point, 3, falls between `k/257` (`!257` ends
+    // `FE FE`) and `k/6` (`!6` ends `FF F9`), whose suffixes differ in their
+    // seventh byte.
+    let k = user_key(0x41, 323);
+    let x = user_key(0x42, 323);
+    let suffix: Vec<Cell> = vec![
+        cell_of_cost(&k, 400, 600).expect("a cell"),
+        cell_of_cost(&k, 300, 600).expect("a cell"),
+        cell_of_cost(&k, 257, 1000).expect("a cell"),
+        cell_of_cost(&k, 6, quarter(4096)).expect("a cell"),
+    ];
+    // The whole right key: the byte-balanced point, 3, falls between `k/6`
+    // and `k/5`, whose suffixes differ in their last byte only; the new cell
+    // is another group's, the largest.
+    let whole: Vec<Cell> = vec![
+        cell_of_cost(&k, 300, 600).expect("a cell"),
+        cell_of_cost(&k, 257, 600).expect("a cell"),
+        cell_of_cost(&k, 6, quarter(4096)).expect("a cell"),
+        cell_of_cost(&k, 5, quarter(4096)).expect("a cell"),
+    ];
+    let cases: Vec<(&str, Vec<Cell>, Cell, Vec<u8>)> = vec![
+        (
+            "one byte",
+            one_byte,
+            cell_of_cost(&b, 7, 600).expect("the new cell"),
+            vec![0x62],
+        ),
+        (
+            "part of a ts suffix",
+            suffix,
+            cell_of_cost(&k, 5, 1000).expect("the new cell"),
+            entry::entry_key(&k, 6)
+                .get(..332)
+                .expect("a prefix")
+                .to_vec(),
+        ),
+        (
+            "the whole right key",
+            whole,
+            cell_of_cost(&x, 5, 1000).expect("the new cell"),
+            entry::entry_key(&k, 5),
+        ),
+    ];
+    for (named, cells, new, want) in cases {
+        let (_file, pool) = store(4096, 34, FANOUT, 1).expect("a store");
+        let old_cost: usize = cells.iter().map(|c| cell_cost(&c.key, &c.value)).sum();
+        assert!(
+            usable(4096) - old_cost < cell_cost(&new.key, &new.value),
+            "{named}: the new cell must not fit"
+        );
+        let root = directed_root(&pool, &cells).expect("the leaf root");
+        let tree = BTree::at(&pool, root);
+        let out = tree.insert(&new.key, &new.value, 0);
+        assert!(
+            matches!(out, Ok(Inserted::New)),
+            "{named}: {:?}",
+            out.map_err(said)
+        );
+        let shape = split_shape(&pool, root).expect("the split's shape");
+        let mut sorted = cells.clone();
+        sorted.push(new.clone());
+        sorted.sort_by(|a, b| a.key.cmp(&b.key));
+        let m = split_point(&sorted, 4096);
+        assert_eq!(shape.left.len(), m, "{named}: the split point");
+        assert_eq!(
+            (
+                shape.left.first().map(|(k, _)| k.clone()),
+                shape.right.last().map(|(k, _)| k.clone())
+            ),
+            (
+                sorted.first().map(|c| c.key.clone()),
+                sorted.last().map(|c| c.key.clone())
+            ),
+            "{named}: every cell on one side"
+        );
+        assert_eq!(
+            shape.sep,
+            want,
+            "{named}: the separator; got {:?} want {:?}",
+            shape.sep.get(shape.sep.len().saturating_sub(9)..),
+            want.get(want.len().saturating_sub(9)..)
+        );
+        let (last_left, first_right) = (
+            shape
+                .left
+                .last()
+                .map(|(k, _)| k.clone())
+                .expect("a non-empty left"),
+            shape
+                .right
+                .first()
+                .map(|(k, _)| k.clone())
+                .expect("a non-empty right"),
+        );
+        assert!(
+            separates(&last_left, &shape.sep, &first_right),
+            "{named}: the oracle"
+        );
+        assert_eq!(
+            shape.sep,
+            shortest(&last_left, &first_right),
+            "{named}: the shortest"
+        );
+        tree.check().expect("the tree checks");
+        leak_check(&pool, &[tree]).expect("no leak");
+    }
+    // The "ts suffix" case's separator includes ts bytes, and only ts bytes
+    // past the user key: 323 + 2 bytes of escaped key and terminator, then 7
+    // of the 8 suffix bytes (`!257` and `!6` differ in their seventh), and
+    // it is not the whole key; the "whole right key" case's is.
+    let k = user_key(0x41, 323);
+    let s = entry::entry_key(&k, 6)
+        .get(..332)
+        .expect("a prefix")
+        .to_vec();
+    assert_eq!(s.len(), 323 + 2 + 7);
+    assert_ne!(
+        entry::entry_key(&k, 257).get(..332),
+        entry::entry_key(&k, 6).get(..332)
+    );
+    assert_eq!(
+        entry::entry_key(&k, 257).get(..331),
+        entry::entry_key(&k, 6).get(..331)
+    );
+    assert_ne!(s, entry::entry_key(&k, 6));
+    assert_eq!(
+        entry::entry_key(&k, 6).get(..332),
+        entry::entry_key(&k, 5).get(..332)
+    );
+}
+
+/// The split-point preference (card A-4a-C, Work 6; §6.4 "Split-point
+/// preference": a leaf split "should prefer a group boundary within the
+/// middle third of the page"; Work 5.1's window and open point OP-C1): a
+/// boundary inside the preference window is taken over the byte-balanced
+/// point; one outside it is not; and one in the middle third that would leave
+/// a half without room for a maximum cell is not. Mutant SPLIT-IGNORES-GROUPS.
+#[test]
+fn split_prefers_group_boundary() {
+    let (a, b, c) = (user_key(0x41, 323), vec![0x42], user_key(0x43, 324));
+    // Total 4130: the boundary at 2 has 2000 on its left, in the window; the
+    // byte-balanced point is 3 (2050 against 2080).
+    let inside: Vec<Cell> = vec![
+        cell_of_cost(&a, 5, 1000).expect("a cell"),
+        cell_of_cost(&a, 6, 1000).expect("a cell"),
+        cell_of_cost(&b, 5, 50).expect("a cell"),
+        cell_of_cost(&b, 6, 690).expect("a cell"),
+        cell_of_cost(&b, 7, 690).expect("a cell"),
+    ];
+    let outside: Vec<Cell> = vec![
+        cell_of_cost(&a, 5, quarter(4096)).expect("a cell"),
+        cell_of_cost(&a, 6, quarter(4096)).expect("a cell"),
+        cell_of_cost(&a, 7, quarter(4096)).expect("a cell"),
+        cell_of_cost(&b, 5, 300).expect("a cell"),
+    ];
+    let no_room: Vec<Cell> = vec![
+        cell_of_cost(&a, 5, 912).expect("a cell"),
+        cell_of_cost(&a, 6, 912).expect("a cell"),
+        cell_of_cost(&b, 5, 740).expect("a cell"),
+        cell_of_cost(&b, 6, 740).expect("a cell"),
+        cell_of_cost(&b, 7, 740).expect("a cell"),
+    ];
+    let cases: Vec<(&str, Vec<Cell>, Cell, usize, usize)> = vec![
+        // The boundary at 3 is in the window; the byte-balanced point is 2.
+        (
+            "inside",
+            inside,
+            cell_of_cost(&c, 5, 700).expect("the new cell"),
+            2,
+            3,
+        ),
+        // The boundary at 3 is past the middle third; the byte-balanced
+        // point, 2, splits group A.
+        (
+            "outside",
+            outside,
+            cell_of_cost(&c, 5, 800).expect("the new cell"),
+            2,
+            3,
+        ),
+        // The boundary at 2 is in the middle third but its right half would
+        // have no room for a maximum cell; the byte-balanced point, 3, is
+        // taken.
+        (
+            "no room",
+            no_room,
+            cell_of_cost(&c, 5, quarter(4096)).expect("the new cell"),
+            3,
+            2,
+        ),
+    ];
+    for (named, cells, new, want, other) in cases {
+        let (_file, pool) = store(4096, 34, FANOUT, 1).expect("a store");
+        let old_cost: usize = cells.iter().map(|c| cell_cost(&c.key, &c.value)).sum();
+        assert!(
+            usable(4096) - old_cost < cell_cost(&new.key, &new.value),
+            "{named}: the new cell must not fit"
+        );
+        let root = directed_root(&pool, &cells).expect("the leaf root");
+        let tree = BTree::at(&pool, root);
+        let out = tree.insert(&new.key, &new.value, 0);
+        assert!(
+            matches!(out, Ok(Inserted::New)),
+            "{named}: {:?}",
+            out.map_err(said)
+        );
+        let shape = split_shape(&pool, root).expect("the split's shape");
+        let mut sorted = cells.clone();
+        sorted.push(new.clone());
+        sorted.sort_by(|p, q| p.key.cmp(&q.key));
+        let m = split_point(&sorted, 4096);
+        assert_ne!(want, other, "{named}: the fixture distinguishes the rules");
+        assert_eq!(m, want, "{named}: the oracle's point");
+        assert_eq!(
+            shape.left.len(),
+            want,
+            "{named}: the split point the build took"
+        );
+        let at = |i: usize| sorted.get(i).map(|cell| cell.key.as_slice());
+        if named == "inside" {
+            // The build split at the group boundary, not one cell into B.
+            assert!(
+                !same_group(at(1).expect("A2"), at(2).expect("B1")),
+                "{named}: a boundary"
+            );
+        }
+        let (last_left, first_right) = (
+            shape
+                .left
+                .last()
+                .map(|(k, _)| k.clone())
+                .expect("a non-empty left"),
+            shape
+                .right
+                .first()
+                .map(|(k, _)| k.clone())
+                .expect("a non-empty right"),
+        );
+        assert!(
+            separates(&last_left, &shape.sep, &first_right),
+            "{named}: the oracle"
+        );
+        tree.check().expect("the tree checks");
+        leak_check(&pool, &[tree]).expect("no leak");
+    }
+}
+
+/// The tree's size checks (A-2-F3; card A-4a-C, Work 6; §3.2, §7.2, §7.3),
+/// at every page size at the encoded-entry bounds: `insert` takes an entry
+/// key of exactly `K_MAX` bytes (a user key of `K_MAX − 10` non-zero bytes)
+/// with a value of exactly `V_INLINE` bytes, and refuses, each on a fresh
+/// store, an entry key of `K_MAX + 1` bytes and a value of `V_INLINE + 1`
+/// bytes with `Invalid` naming the check, before the gate: no `GateAcquired`
+/// and no `FirstMutation` fire, and the store is poisoned with XX000. Mutant
+/// G4-TREE-KMAX-PLUS1.
+#[test]
+fn tree_size_checks_every_page_size() {
+    for &ps in PS.iter() {
+        let (k_max, v_inline) = (page::k_max(ps as usize), page::v_inline(ps as usize));
+        // At the bounds: taken.
+        {
+            let (_file, pool) = store(ps, 34, FANOUT, 1).expect("a store");
+            let tree = BTree::create(&pool).expect("a tree");
+            let key = entry::entry_key(&user_key(0x41, k_max - 10), 5);
+            let value = live(&vec![0x42; v_inline - 1]).expect("a value");
+            assert_eq!(
+                (key.len(), value.len()),
+                (k_max, v_inline),
+                "the bounds at {ps}"
+            );
+            let out = tree.insert(&key, &value, 0);
+            assert!(
+                matches!(out, Ok(Inserted::New)),
+                "at the bounds at {ps}: {:?}",
+                out.map_err(said)
+            );
+            assert_eq!(
+                tree.get(&key).expect("the entry at {ps}"),
+                Some(value),
+                "the entry at {ps}"
+            );
+            tree.check().expect("the tree checks");
+            leak_check(&pool, &[tree]).expect("no leak");
+        }
+        let cases: Vec<(&str, Vec<u8>, Vec<u8>, &str)> = vec![
+            (
+                "the key",
+                entry::entry_key(&user_key(0x41, k_max - 9), 5),
+                live(&[0x42]).expect("a value"),
+                "K_MAX",
+            ),
+            (
+                "the value",
+                entry::entry_key(&user_key(0x41, 8), 5),
+                live(&vec![0x42; v_inline]).expect("a value"),
+                "V_INLINE",
+            ),
+        ];
+        for (named, key, value, said_check) in cases {
+            let (_file, pool) = store(ps, 34, FANOUT, 1).expect("a fresh store");
+            let steer = Steer::new();
+            let tree = BTree::create_with_hook(&pool, steer.hook()).expect("a tree");
+            let before = steer.log().len();
+            let out = tree.insert(&key, &value, 0);
+            let err = out.expect_err(named);
+            let text = said(&err);
+            assert!(
+                matches!(err, StoreError::Invalid(_)),
+                "{named} at {ps}: {text}"
+            );
+            assert!(text.contains(said_check), "{named} at {ps}: {text}");
+            let later = steer.log()[before..].to_vec();
+            assert!(
+                later
+                    .iter()
+                    .all(|e| !matches!(e, TreeEvent::GateAcquired | TreeEvent::FirstMutation)),
+                "{named} at {ps}: the gate was taken or a mutation fired: {later:?}"
+            );
+            assert_eq!(
+                pool.poison().class(),
+                Some(Sqlstate::InternalError),
+                "{named} at {ps}: poisoned"
+            );
+        }
+    }
+}
+
+/// Every refusal of `validate_entry` through `insert` (card A-4a-C, Work 6;
+/// §7.1, §7.3; the write side's check): each returns `Invalid`, fires no
+/// `FirstMutation`, and poisons the store, on a fresh store each. Mutant
+/// VALIDATE-OFF.
+#[test]
+fn insert_validates_entries() {
+    let k = user_key(0x41, 8);
+    let cases: Vec<(&str, Vec<u8>, Vec<u8>)> = vec![
+        (
+            "a key past its terminator",
+            vec![0x41, 0x00, 0x00, 0x01],
+            live(&[1]).expect("a value"),
+        ),
+        (
+            "a key with a lone zero",
+            {
+                let mut key = entry::entry_key(&[0x41, 0x00], 5);
+                key.truncate(key.len() - 1);
+                key
+            },
+            live(&[1]).expect("a value"),
+        ),
+        (
+            "ts 0",
+            entry::entry_key(&k, 0),
+            live(&[1]).expect("a value"),
+        ),
+        ("an empty value", entry::entry_key(&k, 5), Vec::new()),
+        ("a reserved tag", entry::entry_key(&k, 5), vec![9]),
+        (
+            "a tombstone with a body",
+            entry::entry_key(&k, 5),
+            vec![1, 1],
+        ),
+        (
+            "a chain of the wrong length",
+            entry::entry_key(&k, 5),
+            vec![4; 15],
+        ),
+        (
+            "an ordinary tag at the provisional suffix",
+            entry::entry_key(&k, u64::MAX),
+            live(&[1]).expect("a value"),
+        ),
+        (
+            "a provisional tag at a commit ts",
+            entry::entry_key(&k, 5),
+            {
+                let mut v = vec![6];
+                v.extend([0u8; 21]);
+                v
+            },
+        ),
+        (
+            "a provisional tombstone of the wrong length",
+            entry::entry_key(&k, u64::MAX),
+            vec![7; 20],
+        ),
+        ("a chain", entry::entry_key(&k, 5), vec![4; 17]),
+        (
+            "a chain with key_changed",
+            entry::entry_key(&k, 5),
+            vec![5; 17],
+        ),
+        (
+            "a provisional chain",
+            entry::entry_key(&k, u64::MAX),
+            vec![8; 38],
+        ),
+    ];
+    for (named, key, value) in cases {
+        assert!(
+            entry::validate_entry(&key, &value).is_err(),
+            "{named}: the fixture is one validate_entry refuses"
+        );
+        let (_file, pool) = store(4096, 34, FANOUT, 1).expect("a fresh store");
+        let steer = Steer::new();
+        let tree = BTree::create_with_hook(&pool, steer.hook()).expect("a tree");
+        let before = steer.log().len();
+        let out = tree.insert(&key, &value, 0);
+        let err = out.expect_err(named);
+        assert!(
+            matches!(err, StoreError::Invalid(_)),
+            "{named}: {}",
+            said(&err)
+        );
+        let later = steer.log()[before..].to_vec();
+        assert!(
+            !later.iter().any(|e| matches!(e, TreeEvent::FirstMutation)),
+            "{named}: a mutation fired: {later:?}"
+        );
+        assert_eq!(
+            pool.poison().class(),
+            Some(Sqlstate::InternalError),
+            "{named}: poisoned"
+        );
+    }
+}
+
+/// Re-inserting an entry (card A-4a-C, Work 6; §9.1 I-ENTRY-UNIQUE; §9.2 item
+/// 1): with its value it returns `Identical`, changes nothing and fires no
+/// `FirstMutation`; with another value it returns `Corrupt` and the store is
+/// poisoned, the mark made before the insert's first release: on a tree whose
+/// root is a leaf, a pool hook records the poison's class at the first
+/// `Unpinned` after the root's `Pinned`. Mutants DUP-OVERWRITES,
+/// INSERT-ERR-NO-POISON, POISON-AFTER-RELEASE.
+#[test]
+fn insert_existing_key() {
+    let (_file, pool) = store(4096, 34, FANOUT, 1).expect("a store");
+    let steer = Steer::new();
+    let tree = BTree::create_with_hook(&pool, steer.hook()).expect("a tree");
+    let root = tree.root();
+    let key = ek(7, 5);
+    let value = live(&[1, 2, 3]).expect("a value");
+    let other = live(&[9]).expect("another value");
+    assert!(matches!(tree.insert(&key, &value, 0), Ok(Inserted::New)));
+    let before = steer.log().len();
+    assert!(
+        matches!(tree.insert(&key, &value, 0), Ok(Inserted::Identical)),
+        "an identical re-insert"
+    );
+    let later = steer.log()[before..].to_vec();
+    assert!(
+        !later.iter().any(|e| matches!(e, TreeEvent::FirstMutation)),
+        "the re-insert fired a FirstMutation: {later:?}"
+    );
+    assert_eq!(
+        tree.get(&key).expect("the entry"),
+        Some(value.clone()),
+        "the entry is as it was"
+    );
+    assert_eq!(
+        tree.pages().expect("the pages"),
+        vec![root],
+        "the root is a leaf"
+    );
+    // The pool's hook records, at the first `Unpinned` after the root's
+    // `Pinned`, the mark's class.
+    let seen_pinned = Arc::new(AtomicBool::new(false));
+    let record: Arc<Mutex<Option<Option<Sqlstate>>>> = Arc::new(Mutex::new(None));
+    let poison: Arc<nucleus_store::poison::Poison> = Arc::clone(pool.poison());
+    let seen = Arc::clone(&seen_pinned);
+    let rec = Arc::clone(&record);
+    pool.set_hook(Some(Arc::new(move |point, at, _frame| {
+        if point == HookPoint::Pinned && at == lpid(root) {
+            seen.store(true, Ordering::SeqCst);
+        } else if point == HookPoint::Unpinned && seen.load(Ordering::SeqCst) {
+            let mut record = lock(&rec);
+            if record.is_none() {
+                *record = Some(poison.class());
+            }
+        }
+    })));
+    let before = pool.broadcast_count();
+    let err = tree.insert(&key, &other, 0).expect_err("a different value");
+    assert!(matches!(err, StoreError::Corrupt(_)), "{err:?}");
+    assert_eq!(
+        *lock(&record),
+        Some(Some(Sqlstate::DataCorrupted)),
+        "the mark did not precede the first release"
+    );
+    assert!(
+        pool.broadcast_count() > before,
+        "the poison did not broadcast"
+    );
+    assert_eq!(pool.poison().class(), Some(Sqlstate::DataCorrupted));
+    // Every later call returns it.
+    let later = tree.get(&key).expect_err("get on a stopped store");
+    assert!(
+        matches!(later, StoreError::Stopped(Sqlstate::DataCorrupted)),
+        "{later:?}"
+    );
+    let again = tree
+        .insert(&key, &value, 0)
+        .expect_err("insert on a stopped store");
+    assert!(
+        matches!(again, StoreError::Stopped(Sqlstate::DataCorrupted)),
+        "{again:?}"
+    );
+}
+
+/// A mutation takes the gate's epoch (card A-4a-C, Work 6; L10; §5.6, §3.1):
+/// a tree with three entries at epoch 1; S1's flip makes `e = 2`; an insert
+/// that fits its leaf; the leaf's frame then has content epoch 2, read through
+/// a shared latch on a pin the test takes after the insert. Nothing is
+/// evicted after the flip (Limit 4). Mutant MUTATE-OLD-EPOCH.
+#[test]
+fn mutation_takes_current_epoch() {
+    let (_file, pool) = store(4096, 34, FANOUT, 1).expect("a store");
+    let tree = BTree::create(&pool).expect("a tree");
+    for u in 1..=3u64 {
+        let value = live(&[u8::try_from(u).unwrap_or(0)]).expect("a value");
+        assert!(matches!(
+            tree.insert(&ek(u, 5), &value, 0),
+            Ok(Inserted::New)
+        ));
+    }
+    let root = tree.root();
+    {
+        let p = pin(&pool, lpid(root), &Hold::nothing()).expect("the root pinned");
+        let g = p.latch_shared().expect("the root latched");
+        assert_eq!(g.content_epoch(), 1, "dirty at epoch 1");
+        assert!(g.is_dirty());
+    }
+    assert_eq!(btree_support::s1_flip(&pool).expect("S1's flip"), 2);
+    let value = live(&[4]).expect("a value");
+    assert!(
+        matches!(tree.insert(&ek(4, 5), &value, 0), Ok(Inserted::New)),
+        "an insert that fits"
+    );
+    let p = pin(&pool, lpid(root), &Hold::nothing()).expect("the root pinned");
+    let g = p.latch_shared().expect("the root latched");
+    assert_eq!(g.content_epoch(), 2, "the mutation took the gate's epoch");
+    assert!(g.is_dirty());
+    drop(g);
+    drop(p);
+    assert_eq!(
+        pool.stats().expect("stats").resident,
+        2,
+        "nothing was evicted after the flip"
+    );
+    tree.check().expect("the tree checks");
+    leak_check(&pool, &[tree]).expect("no leak");
+}
+
+/// A split's creation waits for a load holding no map latch (card A-4a-C,
+/// Work 6; card evidence for CREATE-WAIT-UNDER-MAPLEAF with a split's
+/// creation; S-STORE §5.4 "The load": "the creation waits for that load to
+/// end and looks again, holding no map latch"; §15.1's case (l), judged at
+/// A-4a-E). A height-1 tree whose leaf root is full, so the next insert
+/// splits it; the LPID `K` the split will take has its MapLeaf resident; T1,
+/// a test-only pin (S3), runs `pin_page(Lpid(K), &Hold::nothing())`, paused at
+/// `LoadPublished`; T3 runs the insert, whose L8 (1) finds `K` `Loading` and
+/// waits; at T3's `LoadWaiting` report for `K` the controller pins
+/// `MapLeaf(K / 4)`, records its `probe`, poisons the store if the probe was
+/// `false` (so every wait ends and the test fails on its record), and
+/// releases T1. Pass: the probe is `true`; T1's pin is `Unmapped`; the insert
+/// returns `New`; one frame holds `K`, with T3's page.
+#[test]
+fn split_waits_for_load_unlatched() {
+    // Three callers: T1, T3 and the controller.
+    let (_file, pool) = store(4096, 128, FANOUT, 3).expect("a store");
+    let first = BTree::create(&pool).expect("a tree");
+    let root = first.root();
+    // Fill the root: four maximum cells, so the fifth splits it.
+    for i in 1..=4u8 {
+        let cell = cell_of_cost(
+            &user_key_ending(0x01, 0x01, i, page::k_max(4096) - 10),
+            5,
+            quarter(4096),
+        )
+        .expect("a maximum cell");
+        assert!(matches!(
+            first.insert(&cell.key, &cell.value, 0),
+            Ok(Inserted::New)
+        ));
+    }
+    assert_eq!(first.check().expect("checks").height, 1);
+    let k = pool.lpid_stats().expect("stats").next_lpid;
+    assert!(
+        pool.frame_of(mapleaf(k / FANOUT))
+            .expect("frame_of")
+            .is_some(),
+        "K's MapLeaf is resident"
+    );
+    let new = target_new_cell(4096).expect("the new cell");
+    let pauser = Pauser::new();
+    pool.set_hook(Some(pauser.hook()));
+    pauser.pause_at(HookPoint::LoadPublished, lpid(k));
+    pauser.report(HookPoint::LoadWaiting, lpid(k));
+    let tree = first;
+    let (arrived, seen, probed, t1_out, t3_out) = thread::scope(|s| {
+        // T1, a test-only pin (S3), loads `K`, of which no page is mapped,
+        // and is paused once its frame is published.
+        let t1 = spawn(s, &pauser, "T1", || {
+            pool.pin_page(lpid(k), &Hold::nothing())
+                .map(|outcome| matches!(outcome, PinOutcome::Unmapped))
+        });
+        let arrived = pauser.next_event();
+        // Then T3 runs the insert, which allocates K and K + 1.
+        let t3 = spawn(s, &pauser, "T3", || tree.insert(&new.key, &new.value, 0));
+        // T3's `LoadWaiting` for K: T1 is the loader and fires none.
+        let seen = pauser.next_event();
+        let probed: Option<Result<bool, String>> = match &seen {
+            Event::Seen(point, at, _) if *point == HookPoint::LoadWaiting && *at == lpid(k) => {
+                let out = pin(&pool, mapleaf(k / FANOUT), &Hold::nothing())
+                    .and_then(|p| btree_support::probe(&p));
+                Some(out.map_err(|e| format!("{e:?}")))
+            }
+            _ => None,
+        };
+        if probed == Some(Ok(false)) {
+            // The creation holds the MapLeaf's latch while it waits: T1's
+            // load needs that latch, so end every wait (§9.2) and let the
+            // test fail on its record.
+            let _ = pool.fail_stop(
+                StoreError::Corrupt("S3: a stand-in gated operation".into()),
+                (),
+            );
+        }
+        pauser.release_all();
+        let t1_out = t1.join();
+        let t3_out = t3.join();
+        (arrived, seen, probed, t1_out, t3_out)
+    });
+    assert!(
+        matches!(arrived, Event::Arrived(point, at, _) if point == HookPoint::LoadPublished && at == lpid(k)),
+        "T1 did not pause at K's LoadPublished: {arrived:?}"
+    );
+    assert!(
+        matches!(seen, Event::Seen(point, at, _) if point == HookPoint::LoadWaiting && at == lpid(k)),
+        "T3 did not report LoadWaiting for K: {seen:?}"
+    );
+    assert_eq!(
+        probed,
+        Some(Ok(true)),
+        "the creation holds the MapLeaf's latch while it waits for the load"
+    );
+    assert!(
+        t1_out.expect("T1 did not panic").expect("T1's pin"),
+        "T1's pin is not Unmapped"
+    );
+    let out = t3_out.expect("T3 did not panic");
+    assert!(
+        matches!(out, Ok(Inserted::New)),
+        "the insert: {:?}",
+        out.map_err(said)
+    );
+    assert_eq!(tree.root(), root, "the root LPID is unchanged");
+    assert_eq!(tree.check().expect("checks").height, 2);
+    // One frame holds K, with T3's leaf page.
+    let f = btree_support::frame_of(&pool, lpid(k)).expect("K's frame");
+    let p = pin(&pool, lpid(k), &Hold::nothing()).expect("K pinned");
+    assert_eq!(p.frame(), f);
+    let g = p.latch_exclusive().expect("K latched");
+    let header = page::read_header(&g).expect("K's header");
+    drop(g);
+    drop(p);
+    assert_eq!(
+        (header.kind, header.id),
+        (page::Kind::Leaf, k),
+        "the frame holds T3's leaf page"
+    );
+    let got: BTreeMap<Vec<u8>, Vec<u8>> = walk(&tree, 16).expect("the walk").into_iter().collect();
+    assert_eq!(got.len(), 5);
+    leak_check(&pool, &[tree]).expect("no leak");
+}

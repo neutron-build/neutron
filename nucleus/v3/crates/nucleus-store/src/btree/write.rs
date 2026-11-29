@@ -790,12 +790,15 @@ fn root_split<H: File, P: Primitives>(
     let root = path
         .first_mut()
         .ok_or_else(|| internal("the writer's path holds no root"))?;
+    // The two pages the allocation gave last, in LPID order.
     let (a, b) = {
-        let (left, rest) = new_pages.split_at_mut(a_at);
+        let (_, rest) = new_pages.split_at_mut(a_at);
+        let (left, right) = rest.split_at_mut(1);
         (
-            left.last_mut()
+            left.first_mut()
                 .ok_or_else(|| internal("the root split made no left page"))?,
-            rest.first_mut()
+            right
+                .first_mut()
                 .ok_or_else(|| internal("the root split made no right page"))?,
         )
     };
@@ -819,17 +822,19 @@ fn root_split<H: File, P: Primitives>(
     Ok(())
 }
 
-/// The body of `from` over `to`'s, keeping `to`'s header (§3.3: a page's
-/// `id` is what the next read compares).
+/// The slotted body of `from` over `to`'s: the B+tree header (the slot
+/// count and the free pointers) and everything after it, keeping `to`'s page
+/// header, whose `id` is what the next read compares (§3.3; §3.1: the
+/// 24-byte page header, then the 20-byte B+tree header).
 fn copy_body<H: File, P: Primitives>(
     from: &HeldPage<'_, H, P>,
     to: &mut CreatedPage<'_, H, P>,
 ) -> Result<(), StoreError> {
     let body = from
-        .get(page::HEADER..)
+        .get(page::PAGE_HEADER..)
         .ok_or_else(|| internal("a page shorter than its header"))?;
     let target = to
-        .get_mut(page::HEADER..)
+        .get_mut(page::PAGE_HEADER..)
         .ok_or_else(|| internal("a page shorter than its header"))?;
     target.copy_from_slice(body);
     Ok(())
