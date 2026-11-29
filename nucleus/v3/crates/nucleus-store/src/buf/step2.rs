@@ -321,6 +321,17 @@ enum Base {
     Image,
 }
 
+/// The walk's fixed inputs (M3): the image being built and the level its
+/// root is at, which step 0 recorded (§13 step 0 item 2).
+#[derive(Clone, Copy)]
+struct Walk {
+    /// The image: `k`, the epoch the flip closed.
+    k: u32,
+    /// The level step 0 recorded: the walk starts at the recorded root
+    /// `(l_k, 0)`.
+    l_k: u8,
+}
+
 /// A MapLeaf's place in the walk (M4 and M5): its level-1 MapInner, its
 /// index and its slot there.
 struct LeafSlot<'a, P: Primitives> {
@@ -732,8 +743,9 @@ impl<H: File, P: Primitives> Pool<H, P> {
                 )))
             })?;
 
-        // M3, the walk, in post-order.
-        self.map_walk(&recorded, level, 0, k, &mut buffers, &parked)?;
+        // M3, the walk, in post-order, from the recorded root.
+        let walk = Walk { k, l_k: level };
+        self.map_walk(&recorded, level, 0, walk, &mut buffers, &parked)?;
 
         // M6, the end: the recorded root's ref, then the list closes.
         self.poison.check()?;
@@ -761,16 +773,23 @@ impl<H: File, P: Primitives> Pool<H, P> {
     /// recorded root or its buffer holds a non-null ref. Written or not, the
     /// page is marked built. One latch at a time; nothing is held across a
     /// child's walk. The answer is whether the page was written.
+    ///
+    /// `walk.l_k` is the level step 0 recorded: the walk starts at the recorded
+    /// root `(l_k, 0)` and only descends, so a page of the walk at `l_k` is
+    /// that root, whether or not a growth in epoch `k+1` has put a new root
+    /// above it (§4.1 "Growth": "a level added in epoch `k+1` is not part of
+    /// image `k`").
     fn map_walk(
         &self,
         node: &Arc<MapInner<P>>,
         level: u8,
         index: u64,
-        k: u32,
+        walk: Walk,
         buffers: &mut MapBuffers,
         parked: Parked<'_>,
     ) -> Result<bool, StoreError> {
         let raise = |e: StoreError| self.raise(e, Context::Operation);
+        let Walk { k, l_k } = walk;
         let wb = self.writeback().map_err(raise)?;
         let geom = wb.cmap.geom;
         let f = geom.fanout();
@@ -800,7 +819,7 @@ impl<H: File, P: Primitives> Pool<H, P> {
                 if let Some(cid) = child {
                     let (cl, ci) = geom.child(level, index, c64).map_err(raise)?;
                     let child_node = wb.cmap.inner(cid).map_err(raise)?;
-                    if self.map_walk(&child_node, cl, ci, k, buffers, parked)? {
+                    if self.map_walk(&child_node, cl, ci, walk, buffers, parked)? {
                         child_written = true;
                     }
                 }
@@ -832,11 +851,12 @@ impl<H: File, P: Primitives> Pool<H, P> {
                 Ok(())
             })
             .map_err(raise)?;
-        // M3.3: whether to write it.
+        // M3.3: whether to write it. The recorded root is the page of the
+        // walk at `l_k`, not the map's current root, which a growth in epoch
+        // `k+1` may have moved above it.
         let image = self.image_ref_checked(level, index)?;
         let any_ref = (0..f).any(|c| map::map_ref(page, &geom, c).is_ok_and(|r| !r.is_null()));
-        let (_, root_level, _) = wb.cmap.root().map_err(raise)?;
-        let is_root = root_level == level;
+        let is_root = level == l_k;
         let write = child_written || (image.is_null() && (is_root || any_ref));
         if write {
             let r = self.map_write(page, k)?;
