@@ -48,7 +48,9 @@
 //!   ([`Op::passed`]), and a restart for another cold page replaces it, so a
 //!   thread holds at most one. Tests `reader_keeps_its_cold_pin` (card
 //!   A-4a-B's rework), `writer_restarts_on_cold_child` (card A-4a-C's
-//!   rework: at the cold child's first `Unpinned` it is latched); mutants
+//!   rework: at the cold child's first `Unpinned` it is latched) and
+//!   `writer_drops_the_cold_pin_its_descent_passes` (the same: the descent
+//!   routes past it, and no pin is left by the first mutation); mutants
 //!   PASSED-NEVER, PASSED-DEPTH-LT, W4-PASSED-OFF.
 //! - **A restart for a frame reserves holding nothing** (§5.3: "with no
 //!   evictable frame it releases its latches and restarts"; §5.4: "A thread

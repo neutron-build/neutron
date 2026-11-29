@@ -14,7 +14,8 @@
 //! `probe`s. No test waits on time: a runaway restart loop fails the
 //! controller's budget.
 //!
-//! Two tests of the rework record, release, join and only then assert.
+//! Three tests come from the rework. Two of them record, release, join and
+//! only then assert.
 //! `reader_holds_its_parent_against_a_split` races a reader against a
 //! writer's split on a 128-frame store for three callers:
 //! the reader is paused just before it latches its child, the controller
@@ -22,7 +23,9 @@
 //! waits for the writer's end.
 //! `writer_restarts_on_cold_child` pauses the writer at the load it
 //! publishes and at the first pin it lowers on its cold child, where the
-//! controller probes.
+//! controller probes. The third, `writer_drops_the_cold_pin_its_descent_passes`,
+//! runs on one thread: a tree hook splits the cold page between the restart
+//! and its retry, and records the pins left on it.
 //!
 //! S1 (Limit 4): a test makes one flip per store and, after it, only the
 //! insert it judges. That insert creates pages and pins MapLeafs, and sets no
@@ -40,9 +43,10 @@
 //! From card A-4a-C's rework, for A-4a-B-F2: READER-PARENT-EARLY-RELEASE
 //! (card A-4a-B's G03; `reader_holds_its_parent_against_a_split`, a reader
 //! against a split).
-//! Also from the rework, the optional A-4a-C-F2 (a),
-//! `writer_restarts_on_cold_child` (the gate's G03, G05, G42, G48 and G53 on
-//! the cold-page path).
+//! Also from the rework, the optional A-4a-C-F2 (a):
+//! `writer_restarts_on_cold_child` (the gate's G03, G05, G42 and G53 on the
+//! cold-page path) and `writer_drops_the_cold_pin_its_descent_passes` (G48,
+//! with G05 and G53).
 
 mod btree_support;
 mod buf_support;
@@ -55,8 +59,8 @@ use std::thread::{Scope, ScopedJoinHandle};
 
 use btree_support::{
     FANOUT, Shape, Steer, TreeFile, build, build_inner_over, evict_all, evict_out, evicted, f_min,
-    free_lpid, height_for, invalid, leak_check, live, make_mapleaf, pin, probe, rewrite, s1_flip,
-    said, store, store_at_floor, walk,
+    free_lpid, height_for, invalid, leak_check, live, make_mapleaf, pin, pins_on, probe, rewrite,
+    s1_flip, said, store, store_at_floor, walk,
 };
 use nucleus_store::PageId;
 use nucleus_store::StoreError;
@@ -1702,9 +1706,11 @@ fn reader_holds_its_parent_against_a_split() {
 /// holds it while the kept pin goes; `New`; the tree checks. Mutants (the
 /// gate's sweep): COLD-PAGE-PIN-UNDER-LATCH (G03: a load under the
 /// latches), COLDPAGE-NOT-KEPT (G42: `B` evicted, a second restart),
-/// PASSED-NEVER, PASSED-DEPTH-LT and W4-PASSED-OFF (G05, G48, G53: `B`'s
-/// first `Unpinned` finds it free). The `Unpinned` pause is one shot: the
-/// controller's own probe of `B` lowers a pin on it too.
+/// PASSED-NEVER and W4-PASSED-OFF (G05, G53: `B`'s first `Unpinned` finds
+/// it free). It cannot reach the depth arm of `Op::passed`, since the
+/// descent latches the cold page itself:
+/// `writer_drops_the_cold_pin_its_descent_passes` does. The `Unpinned` pause
+/// is one shot: the controller's own probe of `B` lowers a pin on it too.
 #[test]
 fn writer_restarts_on_cold_child() {
     // Two callers: T1 and the controller.
@@ -1818,6 +1824,130 @@ fn writer_restarts_on_cold_child() {
         "the split's page is LPID {next}"
     );
     // The pad 4 and the empty leaf's spare 2 are allocated: 2 is reached.
+    // Pad 4 is allocated and unreachable: counted as such.
+    leak_check(&pool, &[tree, BTree::at(&pool, 4)]).expect("no leak");
+}
+
+/// The kept cold pin goes once the retry's descent has passed its page (card
+/// A-4a-C's rework, the optional A-4a-C-F2 (a); §5.4's path term: the cold
+/// page's pin lasts until the retry's descent "reaches or releases" it; the
+/// depth arm of [`Op::passed`], which `writer_restarts_on_cold_child` cannot
+/// reach: there the descent latches the cold page itself): the fixture of
+/// that test, and a tree hook that, at the restart's `RestartPinned` (the
+/// thread holds the cold pin, no latch and no gate), splits `B` from the same
+/// thread with an insert of its own. The retry's descent then routes past
+/// `B`, to the new page `N` that now holds its key's range. Pass: one
+/// restart, `ColdPage(B)`; the nested insert answers `New`; at the insert's
+/// `FirstMutation`, the first moment the descent is over, no pin is left on
+/// `B`, since it went when the descent latched `N`, a page at the cold
+/// page's depth; `New`; the tree checks. Mutants (the gate's sweep):
+/// PASSED-DEPTH-LT (G48: the pin is kept for a page at the same depth), with
+/// PASSED-NEVER and W4-PASSED-OFF (G05, G53).
+#[test]
+fn writer_drops_the_cold_pin_its_descent_passes() {
+    let pool = Arc::new(store(4096, 68, FANOUT, 2).expect("a store").1);
+    let p = small_tree(&pool).expect("the tree");
+    drop(BTree::create(&pool).expect("a pad"));
+    let b = 1u64;
+    evict_all(&pool).expect("everything evicted");
+    reload(&pool, p).expect("P reloaded");
+    drop(pin(&pool, mapleaf(1), &Hold::nothing()).expect("the next LPID's MapLeaf resident"));
+    assert!(
+        pool.frame_of(lpid(b)).expect("frame_of").is_none(),
+        "B is cold"
+    );
+    // The nested insert's cell sorts after B's own cells and before the
+    // insert's key, so the split sends that key's range to the new page.
+    let nested = cell_of_cost(&[0x03; 20], 7, 200).expect("the nested insert's cell");
+    let new = new_cell(200).expect("the new cell");
+    let steer = Steer::new();
+    steer.restart_budget(4);
+    let nested_once = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let nested_out: Arc<Mutex<Option<Result<(), String>>>> = Arc::new(Mutex::new(None));
+    let pins: Arc<Mutex<Vec<Result<u64, String>>>> = Arc::new(Mutex::new(Vec::new()));
+    let inner = steer.hook();
+    let hook: TreeHook = {
+        let pool = Arc::clone(&pool);
+        let once = Arc::clone(&nested_once);
+        let out = Arc::clone(&nested_out);
+        let pins = Arc::clone(&pins);
+        let nested = Cell {
+            key: nested.key.clone(),
+            value: nested.value.clone(),
+        };
+        Arc::new(move |event: &TreeEvent| {
+            match event {
+                TreeEvent::RestartPinned
+                    if !once.swap(true, std::sync::atomic::Ordering::SeqCst) =>
+                {
+                    // A handle without the hook: the nested insert's own events
+                    // do not reach it.
+                    *lock(&out) = Some(
+                        BTree::at(&pool, p)
+                            .insert(&nested.key, &nested.value, 0)
+                            .map(|_| ())
+                            .map_err(|e| format!("{e:?}")),
+                    );
+                }
+                TreeEvent::FirstMutation => {
+                    lock(&pins).push(pins_on(&pool, lpid(b)).map_err(|e| format!("{e:?}")));
+                }
+                _ => {}
+            }
+            // Every event reaches the `Steer`'s log too.
+            inner(event);
+        })
+    };
+    let tree = BTree::at(&pool, p).with_hook(hook);
+    let out = tree.insert(&new.key, &new.value, 30);
+    assert!(
+        matches!(out, Ok(Inserted::New)),
+        "the insert: {:?}",
+        out.map_err(said)
+    );
+    assert_eq!(
+        lock(&nested_out).clone(),
+        Some(Ok(())),
+        "the nested insert that splits B"
+    );
+    assert_eq!(
+        lock(&pins).clone(),
+        vec![Ok(0)],
+        "at the insert's FirstMutation B has no pin: the descent passed it"
+    );
+    let restarts = steer.restarts();
+    let causes: Vec<RestartCause> = steer
+        .log()
+        .into_iter()
+        .filter_map(|e| match e {
+            TreeEvent::Restart {
+                cause,
+                mutated: false,
+            } => Some(cause),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(causes, vec![RestartCause::ColdPage(lpid(b))]);
+    assert_eq!(restarts, 1, "one restart");
+    assert!(!pool.poison().class().is_some(), "the store was poisoned");
+    let stats = tree.check().expect("the tree checks");
+    assert_eq!(stats.height, 2);
+    let got = walk(&tree, 32).expect("the walk");
+    assert_eq!(
+        got.len(),
+        9,
+        "B's seven cells, the nested insert's and the new one"
+    );
+    assert!(
+        got.iter()
+            .any(|(k, v)| *k == nested.key && *v == nested.value),
+        "the nested insert's entry"
+    );
+    assert!(
+        got.iter().any(|(k, v)| *k == new.key && *v == new.value),
+        "the insert's entry"
+    );
+    assert_eq!(tree.pages().expect("pages").len(), 4, "A, B, N and P");
     // Pad 4 is allocated and unreachable: counted as such.
     leak_check(&pool, &[tree, BTree::at(&pool, 4)]).expect("no leak");
 }
