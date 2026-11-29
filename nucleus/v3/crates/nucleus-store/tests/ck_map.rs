@@ -32,6 +32,14 @@
 //! (`recheck_order`); NULL-BASE-UNCHECKED (`null_base_rechecked`);
 //! PENDING-HOME-FREED (`pending_home_kept`); RECORD-AFTER-TAKE-ACCEPTED
 //! (`record_after_take_refused`).
+//!
+//! Card evidence for the gate's sweep over the map phase (its category (8),
+//! a swapped `cr`/`ir` comparison in M4 (v), and its `≤ k`/`== k` tests):
+//! `newer_current_home` (the current home the newer of the two),
+//! `empty_image_root` (the recorded root's clause of M3.3), the second run
+//! of `record_after_take_refused` (an LPID's record after the map phase
+//! began), and the image refs a MapInner or a MapLeaf keeps when the map
+//! phase does not write it (`map_phase_basic`, `map_inner_from_image_refs`).
 
 mod buf_support;
 mod wb_support;
@@ -54,7 +62,9 @@ use wb_support::ckpt::{
     EpochOracle, ImageRead, ckpt_fixture, first_touch, s1_checkpoint, s2_check, s2_read_image,
     s3_touch_leaves,
 };
-use wb_support::drive::{evict, evict_out, s1_flip, s3_make_mapleaf, s3_new_page, s3_touch};
+use wb_support::drive::{
+    evict, evict_out, s1_flip, s3_make_mapleaf, s3_new_page, s3_touch, slot_bytes,
+};
 use wb_support::file::WbFile;
 use wb_support::oracle::{Use, WbOracle};
 use wb_support::{H_MIN_TEST, PS, min_f, pin, said, wb_pool};
@@ -191,6 +201,36 @@ fn released(
     Ok(writes[at + 1..].iter().any(|w| w.offset / PS64 == slot))
 }
 
+/// Whether MapLeaf `i`'s current home is still `slot`, holding the page its
+/// ref names (§3.3, through the file's bytes and never the pool; S-STORE
+/// §15 I-CKPT-AT-T's MAP-HOME-SLOT-REUSED: "the reload reads a reused slot
+/// and fails its CRC check with XX001"): a home the map phase freed is taken
+/// by its next write, since `alloc` takes the lowest free slot (§4.5), so
+/// `slot_use` alone cannot tell a kept home from a reused one. Mutant
+/// MAP-HOME-SLOT-FREED.
+fn home_intact(
+    file: &WbFile,
+    pool: &Pool<WbFile, StdPrimitives>,
+    i: u64,
+    slot: u64,
+) -> Result<(), String> {
+    let r = pool.latch_leaf_parent(i).map_err(said)?.leaf_ref();
+    if r.slot != slot {
+        return Err(format!(
+            "MapLeaf {i}'s current home is slot {}, not {slot}",
+            r.slot
+        ));
+    }
+    let bytes = slot_bytes(file, slot)?;
+    let id = nucleus_store::map::position_id(nucleus_store::map::Radix::Map, 0, i).map_err(said)?;
+    if nucleus_store::page::verify(&bytes, &r, id).is_err() {
+        return Err(format!(
+            "slot {slot}, MapLeaf {i}'s current home, no longer holds the page its ref names"
+        ));
+    }
+    Ok(())
+}
+
 /// 9.1 `map_phase_basic` (card A-3c-C-C, Work 9; S-STORE §13 step 2: "each
 /// MapLeaf from its epoch-`k` content with the list's records for its
 /// entries applied, and each MapInner from its children's image refs"): two
@@ -210,6 +250,7 @@ fn map_phase_basic_case() -> Result<(), String> {
     // Page 3 in epoch 2, under MapLeaf 0.
     touched_and_evicted(&pool, 3, 0xC3)?;
     oracle.wrote(3, 0xC3);
+    let inner_1_1 = pool.image_ref(1, 1).map_err(said)?;
     if s1_flip(&pool).map_err(said)? != 3 {
         return Err("the second flip gave an epoch other than 3".into());
     }
@@ -217,6 +258,11 @@ fn map_phase_basic_case() -> Result<(), String> {
     s3_touch_leaves(&pool, &[0]).map_err(said)?;
     let root = s1_checkpoint(&pool).map_err(said)?;
     check_image(&file, root, &oracle, 2, &pool, 2)?;
+    // MapLeafs 4..7 are unchanged since image 1, so the MapInner above them
+    // is not written and "keeps its image ref, which image `k` names too".
+    if pool.image_ref(1, 1).map_err(said)? != inner_1_1 {
+        return Err("the MapInner at (1, 1) was rewritten with no child written".into());
+    }
     if pool.poison().class().is_some() {
         return Err("the store is poisoned".into());
     }
@@ -645,6 +691,7 @@ fn listed_home_kept_case() -> Result<(), String> {
 fn map_frees_rewritten_list_slot() {
     one_record_case().unwrap_or_else(|e| panic!("one record: {e}"));
     two_record_case().unwrap_or_else(|e| panic!("two records: {e}"));
+    two_releasable_case().unwrap_or_else(|e| panic!("two releasable records: {e}"));
 }
 
 /// `map_frees_rewritten_list_slot`, the card's first case.
@@ -684,6 +731,8 @@ fn one_record_case() -> Result<(), String> {
     if pool.slot_use(s2).map_err(said)? != SlotUse::Used {
         return Err("MapLeaf 2's current home was freed".into());
     }
+    // ... and it is still MapLeaf 2's home, holding its page.
+    home_intact(&file, &pool, 2, s2)?;
     if pool.poison().class().is_some() {
         return Err("the store is poisoned".into());
     }
@@ -746,6 +795,68 @@ fn two_record_case() -> Result<(), String> {
     if pool.slot_use(s2).map_err(said)? != SlotUse::Used {
         return Err("MapLeaf 2's current home was freed".into());
     }
+    // ... and it is still MapLeaf 2's home, holding its page.
+    home_intact(&file, &pool, 2, s2)?;
+    if pool.poison().class().is_some() {
+        return Err("the store is poisoned".into());
+    }
+    Ok(())
+}
+
+/// `map_frees_rewritten_list_slot`'s second two-record case (mutant 18, in
+/// its reading that frees one record of the key and no other): two records
+/// for MapLeaf 2, the §5.2 write's `s_a` and a claimed copy's `s_c`, neither
+/// its current home (a second eviction moved that to `s_b`) nor pending, so
+/// M5 must release both. A phase that frees only the first of them leaves
+/// the other `Used`, whatever order it reads them in.
+fn two_releasable_case() -> Result<(), String> {
+    let (file, pool) = ckpt_fixture::<StdPrimitives>(31, &[1, 2, 3, 4], &[2, 3, 5], false)?;
+    // The previous-epoch write: record `s_a`, which E6 makes the home.
+    evict_out(&pool, mapleaf(2)).map_err(said)?;
+    let s_a = pool
+        .image_record(ImageKey::map(0, 2))
+        .map_err(said)?
+        .ok_or("MapLeaf 2's previous-epoch write left no record")?
+        .slot;
+    // MapLeaf 2 reloaded and first-touched (its copy), then evicted in epoch
+    // 2: an ordinary write, no record; its home moves to `s_b`, and `s_a`,
+    // which the list names, is kept (S4's MapLeaf clause).
+    first_touch(&pool, mapleaf(2), 0).map_err(said)?;
+    evict_out(&pool, mapleaf(2)).map_err(said)?;
+    let s_b = pool.latch_leaf_parent(2).map_err(said)?.leaf_ref().slot;
+    if s_b == s_a
+        || pool.image_list_info().map_err(said)?.records != 1
+        || pool.slot_use(s_a).map_err(said)? != SlotUse::Used
+    {
+        return Err("the second eviction did not move the home past the listed slot".into());
+    }
+    // Pages 1..4's copies fill the reserve (five frames); MapLeaf 3's first
+    // touch claims the oldest, MapLeaf 2's: record `s_c`.
+    for x in 1..=4u64 {
+        first_touch(
+            &pool,
+            lpid(x),
+            u8::try_from(0xA0 + x).map_err(|_| "marker")?,
+        )
+        .map_err(said)?;
+    }
+    first_touch(&pool, mapleaf(3), 0).map_err(said)?;
+    if pool.image_list_info().map_err(said)?.records != 2 {
+        return Err("the list does not hold exactly the key's two records".into());
+    }
+    let (s_c, _) = last_write(&file, 6, 2).ok_or("the claim wrote no page for MapLeaf 2")?;
+    if s_c == s_a || s_c == s_b {
+        return Err(format!(
+            "the claim's slot {s_c} is the §5.2 write's {s_a} or the home {s_b}"
+        ));
+    }
+    s1_checkpoint(&pool).map_err(said)?;
+    for slot in [s_c, s_a] {
+        if !released(&pool, &file, slot, 2)? {
+            return Err(format!("record slot {slot} of MapLeaf 2 was not released"));
+        }
+    }
+    home_intact(&file, &pool, 2, s_b)?;
     if pool.poison().class().is_some() {
         return Err("the store is poisoned".into());
     }
@@ -869,6 +980,7 @@ fn map_inner_from_image_refs_case() -> Result<(), String> {
     oracle.flip();
     let root = s1_checkpoint(&pool).map_err(said)?;
     check_image(&file, root, &oracle, 2, &pool, 1)?;
+    let m_image = pool.image_ref(0, 0).map_err(said)?;
     // Epoch 3: M stays resident and unchanged; Y touched and evicted.
     touched_and_evicted(&pool, 5, 0xB5)?;
     oracle.wrote(5, 0xB5);
@@ -878,6 +990,12 @@ fn map_inner_from_image_refs_case() -> Result<(), String> {
     oracle.flip();
     let root = s1_checkpoint(&pool).map_err(said)?;
     let read = check_image(&file, root, &oracle, 3, &pool, 1)?;
+    // "image 3 writes N and P, not M": M's content epoch is below `k` and no
+    // record names an entry of it, so it is not written and keeps its image
+    // ref.
+    if pool.image_ref(0, 0).map_err(said)? != m_image {
+        return Err("M was rewritten by checkpoint 3, which changes nothing it maps".into());
+    }
     let got: BTreeMap<u64, u8> = read
         .markers
         .iter()
@@ -1367,15 +1485,21 @@ fn pending_home_kept_case() -> Result<(), String> {
 /// 9.16 `record_after_take_refused` (card A-3c-C-C, Work 9; S-STORE 7.26 §13
 /// step 2: "no record for a map page whose content the map phase has taken
 /// is appended later, whether or not it has built the page yet, and such an
-/// append is an engine invariant violation"; a forged append, fault
-/// injection: no caller makes it). Mutant RECORD-AFTER-TAKE-ACCEPTED (the
-/// refusal tests `is_built` only). The pause is between the take and the
-/// build: the slot hook fires in the map phase's `alloc` for MapLeaf 0's
-/// page, after the take and before `mark_built`, so the forged append meets
-/// a MapLeaf taken and not built, which `is_built` alone would let through.
+/// append is an engine invariant violation"; and §13 step 2: "an append for a
+/// page other than a map page after it has started is an engine invariant
+/// violation"; forged appends, fault injection: no caller makes either).
+/// Mutant RECORD-AFTER-TAKE-ACCEPTED (the refusal tests `is_built` only).
+/// The pause is between the take and the build: the slot hook fires in the
+/// map phase's `alloc` for MapLeaf 0's page, after the take and before
+/// `mark_built`, so the forged append meets a MapLeaf taken and not built,
+/// which `is_built` alone would let through. The second run forges the
+/// record of an LPID page, which the map phase's start refuses.
 #[test]
 fn record_after_take_refused() {
-    record_after_take_refused_case().unwrap_or_else(|e| panic!("{e}"));
+    record_after_take_refused_case(ImageKey::map(0, 0))
+        .unwrap_or_else(|e| panic!("a map page's record: {e}"));
+    record_after_take_refused_case(ImageKey::Lpid(7))
+        .unwrap_or_else(|e| panic!("an LPID's record: {e}"));
 }
 
 /// What C's call answered in `record_after_take_refused`, and what the
@@ -1387,23 +1511,24 @@ struct Forged {
     append: Result<(), StoreError>,
 }
 
-/// `record_after_take_refused`'s controller.
-fn record_after_take_refused_case() -> Result<(), String> {
+/// `record_after_take_refused`'s controller: the forged record is for `key`.
+/// C's arrival at its first allocation is an event the slot hook sends
+/// (`Done("A")`); should C end before any, its own `Done("C")` ends the wait,
+/// so a map phase that allocates nothing fails the test instead of hanging
+/// it.
+fn record_after_take_refused_case(key: ImageKey) -> Result<(), String> {
     let (_file, pool) = ckpt_fixture::<StdPrimitives>(31, &[], &[], false)?;
-    let (at_tx, at_rx) = mpsc::channel::<()>();
+    let pz = Pauser::new();
+    pool.set_hook(Some(pz.hook()));
     let (go_tx, go_rx) = mpsc::channel::<()>();
-    let at_tx = Mutex::new(Some(at_tx));
     let go_rx = Mutex::new(go_rx);
     let armed = AtomicBool::new(true);
+    let at = pz.clone();
     let hook: SlotHook = Arc::new(move |_slot| {
         if !armed.swap(false, Ordering::SeqCst) {
             return;
         }
-        if let Ok(mut t) = at_tx.lock()
-            && let Some(t) = t.take()
-        {
-            let _ = t.send(());
-        }
+        at.done("A");
         // Held here, under nothing of the pool, until the test lets go.
         if let Ok(rx) = go_rx.lock() {
             let _ = rx.recv();
@@ -1414,13 +1539,30 @@ fn record_after_take_refused_case() -> Result<(), String> {
         c: r_c,
         append: forged,
     } = thread::scope(|s| -> Result<Forged, String> {
-        let c = s.spawn(|| s1_checkpoint(&pool).map_err(said));
         // The data phase writes nothing on this fixture, so the first
         // allocation is the map phase's write of MapLeaf 0.
-        let _ = at_rx.recv();
+        let c = spawn(s, &pz, "C", || s1_checkpoint(&pool).map_err(said));
+        let mut at_alloc = false;
+        loop {
+            match pz.next_event() {
+                Event::Done("A") => {
+                    at_alloc = true;
+                    break;
+                }
+                Event::Done(_) | Event::Disconnected => break,
+                Event::Arrived(..) | Event::Seen(..) => {}
+            }
+        }
+        if !at_alloc {
+            let _ = go_tx.send(());
+            let r_c = joined(c.join())?;
+            return Err(format!(
+                "C made no allocation for the forged record to follow: {r_c:?}"
+            ));
+        }
         let seen = pool.image_map_info().map_err(said)?;
         let forged = pool.image_list_probe().map_err(said)?.append(
-            ImageKey::map(0, 0),
+            key,
             Ref {
                 slot: 3,
                 epoch: 1,
@@ -1452,6 +1594,94 @@ fn record_after_take_refused_case() -> Result<(), String> {
             "the forged append did not poison: {:?}",
             pool.poison().class()
         ));
+    }
+    Ok(())
+}
+
+/// The epoch-`k` home when the current home is the newer of the two (card
+/// A-3c-C-C, Work 6's M4 (v); S-STORE 7.26 §13 step 2: "its current home, if
+/// that home's ref carries an epoch at most `k` and the MapLeaf either has no
+/// image ref or has one whose epoch is lower than that home's ref's;
+/// otherwise its image ref's slot"): the gate's sweep (8), a swapped
+/// `cr`/`ir` comparison, would take the image ref's page here. After image 1,
+/// page 1 is rewritten and MapLeaf 0 is evicted in epoch 2 before the flip,
+/// so at checkpoint 2 its current home carries epoch `k`, its image ref epoch
+/// `k − 1`, and no frame, copy or record exists: image 2 takes the current
+/// home, and page 1 reads its epoch-2 marker.
+#[test]
+fn newer_current_home() {
+    newer_current_home_case().unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// `newer_current_home`'s body.
+fn newer_current_home_case() -> Result<(), String> {
+    let (file, pool) = ckpt_fixture::<StdPrimitives>(31, &[], &[], false)?;
+    let mut oracle = fixture_oracle(31, &[], &[])?;
+    let root = s1_checkpoint(&pool).map_err(said)?;
+    check_image(&file, root, &oracle, 1, &pool, 2)?;
+    let ir = pool.image_ref(0, 0).map_err(said)?;
+    // Epoch 2: page 1 rewritten and evicted, which mutates MapLeaf 0 (taken
+    // by image 1: no copy), then MapLeaf 0 evicted: an ordinary write, whose
+    // home carries epoch 2.
+    touched_and_evicted(&pool, 1, 0xA1)?;
+    oracle.wrote(1, 0xA1);
+    evict_out(&pool, mapleaf(0)).map_err(said)?;
+    let cr = pool.latch_leaf_parent(0).map_err(said)?.leaf_ref();
+    if cr.epoch != 2 || ir.epoch != 1 || cr.slot == ir.slot {
+        return Err(format!(
+            "MapLeaf 0's current home is {cr:?} and its image ref {ir:?}: not epochs 2 and 1"
+        ));
+    }
+    if pool.frame_of(mapleaf(0)).map_err(said)?.is_some() {
+        return Err("MapLeaf 0 is resident".into());
+    }
+    if s1_flip(&pool).map_err(said)? != 3 {
+        return Err("the second flip gave an epoch other than 3".into());
+    }
+    oracle.flip();
+    let root = s1_checkpoint(&pool).map_err(said)?;
+    let read = check_image(&file, root, &oracle, 2, &pool, 2)?;
+    if read.markers.get(&1) != Some(&0xA1) {
+        return Err(format!(
+            "page 1's marker is {:?}, not 0xA1",
+            read.markers.get(&1)
+        ));
+    }
+    if pool.poison().class().is_some() {
+        return Err("the store is poisoned".into());
+    }
+    Ok(())
+}
+
+/// The recorded root is written when it has no image ref, though nothing
+/// under it is (M3.3: "I has no image ref and (it is the recorded root or
+/// `buf[L]` holds a non-null ref)", Notes OP-C4): a store with no page
+/// checkpoints to an image whose map is one page, the root, and maps
+/// nothing. Without the root's clause the map phase answers "image `k` has
+/// no root" and stops a sound store.
+#[test]
+fn empty_image_root() {
+    empty_image_root_case().unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// `empty_image_root`'s body.
+fn empty_image_root_case() -> Result<(), String> {
+    let (file, pool) = wb_pool::<StdPrimitives>(46, 4, 600, 1, H_MIN_TEST)?;
+    let mut oracle = EpochOracle::new();
+    if s1_flip(&pool).map_err(said)? != 2 {
+        return Err("the flip gave an epoch other than 2".into());
+    }
+    oracle.flip();
+    let root = s1_checkpoint(&pool).map_err(said)?;
+    let read = check_image(&file, root, &oracle, 1, &pool, 1)?;
+    if !read.mapped.is_empty() || read.map_pages != 1 {
+        return Err(format!(
+            "image 1 maps {:?} with {} map pages",
+            read.mapped, read.map_pages
+        ));
+    }
+    if pool.poison().class().is_some() {
+        return Err("the store is poisoned".into());
     }
     Ok(())
 }
