@@ -944,9 +944,7 @@ impl Binder<'_> {
                         wanted.push(col.name.clone());
                     }
                 }
-                if wanted.is_empty() {
-                    return Err(not_supported("NATURAL JOIN with no common column"));
-                }
+                // No common column: a cross product, as in PG17 (§4 admits NATURAL).
                 wanted
             }
             JoinConstraint::None | JoinConstraint::On(_) => Vec::new(),
@@ -979,12 +977,23 @@ impl Binder<'_> {
             });
         }
         let is_common = |name: &str| using_cols.iter().any(|u| u.name == name);
+        // The merged column is the left input's copy, the right one's for a RIGHT
+        // join (PG17 `buildMergedJoinVar`). A FULL join's is COALESCE of the two
+        // in PG17, which no bound node expresses yet: it takes the left copy
+        // (this card's RESULT, ESCALATE).
         let mut cols: Vec<JoinColumn> = using_cols
             .iter()
-            .map(|u| JoinColumn {
-                name: u.name.clone(),
-                rte: u.left.0,
-                attno: u.left.1,
+            .map(|u| {
+                let (rte, attno) = if kind == JoinKind::Right {
+                    u.right
+                } else {
+                    u.left
+                };
+                JoinColumn {
+                    name: u.name.clone(),
+                    rte,
+                    attno,
+                }
             })
             .collect();
         cols.extend(left.cols.iter().filter(|c| !is_common(&c.name)).cloned());

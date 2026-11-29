@@ -49,7 +49,7 @@ fn t_bind_resolve() {
         ("SELECT int4($1)", Expect::Err("42725", "function int4(unknown) is not unique", "", AMBIGUOUS_FUNCTION)),
         ("SELECT '1' || 2", Expect::Err("42883", "operator does not exist: unknown || integer", "", NO_OPERATOR)),
         ("SELECT array_length(ARRAY[1], 1)", Expect::Err("0A000", "not supported yet: polymorphic, variadic or defaulted parameters in array_length(integer[], integer)", "", "")),
-        // The zero-argument `count()` of the double is reached by `count(*)`.
+        // The zero-argument `count()` (2803 in the fixture) is reached by `count(*)`.
         ("SELECT count(*) FROM t", Expect::Outputs(&[("count", "bigint")])),
     ]
     .into_iter()

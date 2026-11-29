@@ -158,19 +158,18 @@ pub fn effective_path(input: &BindInput<'_>) -> Vec<SchemaId> {
         if entry.is_empty() {
             continue;
         }
-        let name = if entry == "$user" || entry == "\"$user\"" {
+        // `$user` is the role's name as it is; a quoted entry is kept as written; an
+        // unquoted one folds ASCII letters (§2.1).
+        let folded = if entry == "$user" || entry == "\"$user\"" {
             input.role.to_owned()
-        } else {
+        } else if entry.starts_with('"') {
             unquote_entry(entry)
+        } else {
+            entry.to_ascii_lowercase()
         };
-        if name.is_empty() {
+        if folded.is_empty() {
             continue;
         }
-        let folded = if name.starts_with('"') {
-            name
-        } else {
-            name.chars().map(|c| c.to_ascii_lowercase()).collect()
-        };
         let Some(schema) = input.catalog.namespace(&folded) else {
             continue;
         };

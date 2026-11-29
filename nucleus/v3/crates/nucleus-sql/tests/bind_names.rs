@@ -189,4 +189,50 @@ fn t_bind_names() {
     assert!(
         matches!(&s.range_table[0].kind, RteKind::Relation { schema, .. } if schema == "public")
     );
+
+    // Derived from §2.1, §2.3 and §2.4, each observed on PG 17.11 by card C-2a's review: a
+    // RIGHT join's merged USING column is the right input's copy (EXPLAIN VERBOSE: `u.a`), a
+    // LEFT join's the left one's (`t.a`); NATURAL with no common column is a cross product; a
+    // quoted path entry is not folded, so `"S2"` names no schema.
+    let s = bind(
+        &c,
+        "postgres",
+        DEFAULT_PATH,
+        "SELECT a FROM t RIGHT JOIN u USING (a)",
+    )
+    .unwrap();
+    assert_eq!(
+        first_ref(&s, nucleus_sql::Clause::SelectList),
+        ("u".into(), 1)
+    );
+    let s = bind(
+        &c,
+        "postgres",
+        DEFAULT_PATH,
+        "SELECT a FROM t LEFT JOIN u USING (a)",
+    )
+    .unwrap();
+    assert_eq!(
+        first_ref(&s, nucleus_sql::Clause::SelectList),
+        ("t".into(), 1)
+    );
+    run(
+        &c,
+        "postgres",
+        DEFAULT_PATH,
+        "SELECT * FROM t NATURAL JOIN s2.only2",
+        Expect::Outputs(&[
+            ("a", "integer"),
+            ("b", "text"),
+            ("c", "bigint"),
+            ("y", "integer"),
+        ]),
+    );
+    run(
+        &c,
+        "postgres",
+        "\"S2\", public",
+        "SELECT * FROM only2",
+        Expect::Err("42P01", "relation \"only2\" does not exist", "", ""),
+    );
 }
