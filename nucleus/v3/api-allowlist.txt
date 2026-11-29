@@ -8,7 +8,13 @@
 # So an entry `nucleus_store::BTree` allows the type and admits neither
 # `BTree::open` nor `t.root_page()`; list `nucleus_store::BTree::open` to
 # allow the first. The type is followed under every name a crate gives it
-# (`use … as T`, a `type` alias, a re-export, `Self` in an `impl` for it). A
+# (`use … as T`, a `type` alias, a re-export, `Self` in an `impl` for it) and
+# under every name a core crate gives it. A withheld name is refused at any
+# point of a path rooted at the type, after `>::` whatever stands inside the
+# brackets included (`<Id<BTree>>::CAP`, `<BTree as Same>::Me::open`): the
+# type can be reached that way through a generic alias or an associated type
+# that is the type. So a same-named item of another type is refused there too
+# (`Vec::<u8>::new()`): list the item. A
 # name withheld that way is also refused as a method call after a dot, on
 # every receiver in all standard-tier code, because the lint cannot see a
 # receiver's type: a value of the type reaches a file that never names it by
