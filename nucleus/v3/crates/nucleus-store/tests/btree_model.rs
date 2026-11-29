@@ -1,26 +1,31 @@
 //! `insert` against a `BTreeMap` and the stable root (card A-4a-C, Work 7;
 //! S-STORE §15.1's rows I-TREE and I-ROOT-STABLE at A-4a; §6.1, §6.2, §6.3,
 //! §6.4, §9.1; A-0-F4): a proptest of mixed operations whose oracle is a
-//! `BTreeMap` driven by §6.1 and §9.1 alone; the T-COUPLING refusal, asserted
-//! on the structure; and three root splits under one root LPID.
+//! `BTreeMap` driven by §6.1 and §9.1 alone, then a tall phase that takes the
+//! same tree to three levels, so that non-root parents take splits (verdict
+//! A-4a-C-F3 (a); the rework's row 2); the T-COUPLING refusal, asserted on
+//! the structure; and three root splits under one root LPID.
 //!
 //! Every store is at 4096 bytes and fanout 4. No test waits on time. The
 //! proptest's seed is fixed, so a failure replays.
 //!
 //! Mutants: SPLIT-OFF-BY-ONE, SEP-NOT-UPDATED, COUPLING-EARLY-RELEASE,
 //! LEAF-SAFE-INNER-COST, RESERVE-OVER and ROOT-RESERVE-ONE (`tree_model_exact`,
-//! the last two through `leak_check`); G-ERR-AS-ROOT
+//! the last two through `leak_check`; SEP-NOT-UPDATED in its card form, a
+//! non-root parent, through the tall phase); G-ERR-AS-ROOT
 //! (`split_without_retained_ancestor_refused`); ROOT-MOVES and
 //! SPLIT-OFF-BY-ONE (`row_i_root_stable`).
 
 mod btree_support;
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use btree_support::tomb as tombstone;
 use btree_support::{FANOUT, Steer, TreeFile, invalid, leak_check, live, pin, said, store, walk};
 use nucleus_store::StoreError;
-use nucleus_store::btree::{BTree, Inserted, TreeEvent};
+use nucleus_store::btree::{BTree, Inserted, TreeEvent, TreeHook};
 use nucleus_store::buf::{Hold, PageKey, Pool};
 use nucleus_store::entry;
 use nucleus_store::page;
@@ -30,6 +35,17 @@ use proptest::test_runner::{RngSeed, TestCaseError};
 
 /// How many user keys the model's space has.
 const KEYS: usize = 48;
+
+/// The long groups the tall phase of `tree_model_exact` inserts into: the
+/// last `TALL_KEYS` of the model's, whose separators are 200 bytes or more.
+const TALL_KEYS: usize = 12;
+
+/// How many splits under a non-root parent the tall phase waits for, once
+/// the tree is three levels high.
+const TALL_SPLITS: usize = 12;
+
+/// The most inserts the tall phase makes.
+const TALL_INSERTS: usize = 4_000;
 
 /// The ts the model gives an entry no insert can have: `get`'s and `seek_ge`'s
 /// "never inserted".
@@ -162,6 +178,74 @@ impl Model {
     }
 }
 
+impl Op {
+    /// A number for the tall phase's seed to fold in: the operation's key
+    /// index and, where it has one, the position it names.
+    fn tag(&self) -> u64 {
+        match self {
+            Op::Insert { key, .. } | Op::Get { key, at: None } => *key as u64,
+            Op::Get { key, at: Some(at) } | Op::SeekGe { key, at, .. } => *key as u64 + *at as u64,
+            Op::ReInsert { at } => *at as u64,
+            Op::Check => 0,
+        }
+    }
+}
+
+/// What the tall phase of `tree_model_exact` counts from the tree's events
+/// (verdict A-4a-C-F3 (a)).
+#[derive(Default)]
+struct Tall {
+    /// How many root splits made the tree three levels high.
+    roots: AtomicUsize,
+    /// How many plans were made for a leaf three levels down, which is under
+    /// a non-root parent.
+    under: AtomicUsize,
+}
+
+/// The tree hook that counts into `tall`. `PlanReady` fires once per attempt,
+/// so a split that restarted before its allocation is counted more than
+/// once; the phase compares the count before and after each insert.
+fn tall_hook(tall: Arc<Tall>) -> TreeHook {
+    Arc::new(move |event: &TreeEvent| match event {
+        TreeEvent::RootSplit { height_after: 3 } => {
+            tall.roots.fetch_add(1, Ordering::SeqCst);
+        }
+        TreeEvent::PlanReady { height: 3, .. } => {
+            tall.under.fetch_add(1, Ordering::SeqCst);
+        }
+        _ => {}
+    })
+}
+
+/// Where the tall phase inserts, drawn per case: a xorshift64* generator
+/// seeded from the case's operations. The proptest's random values are all
+/// spent in them, and a failure must replay from the seed alone, so the
+/// phase's positions come from the case's own content.
+struct Draw(u64);
+
+impl Draw {
+    /// A generator seeded from `ops`' tags.
+    fn new(ops: &[Op]) -> Draw {
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64 ^ ((ops.len() as u64) << 7);
+        for op in ops {
+            seed = seed
+                .wrapping_mul(0x100_0000_01B3)
+                .wrapping_add(op.tag() + 1);
+        }
+        Draw(seed | 1)
+    }
+
+    /// The next value.
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.0 = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+}
+
 /// The tree's shape as the model expects it: `check` passes, the walk equals
 /// the oracle, nothing leaks and the root is the LPID `create` returned.
 fn shape_holds(
@@ -204,10 +288,28 @@ proptest! {
     /// from `create`, 1 to 600 operations weighted `Insert` 5, `ReInsert` 1,
     /// `Get` 2, `SeekGe` 2 and `Check` 1, with `w = 0`. Every 50 operations
     /// and at the end the tree's shape holds.
+    ///
+    /// Then the tall phase (card A-4a-C's rework, row 2; verdict A-4a-C-F3
+    /// (a)). The generated operations leave the tree two levels high: at most
+    /// 600 of them are fewer than 300 inserts, and two hundred leaves of
+    /// these keys fit one root. No leaf is then three levels down, so no
+    /// non-root parent ever takes a split, and §6.2's separator change for a
+    /// child under one is never driven (the gate's detector D1). So the model
+    /// goes on from where the operations left it: it inserts maximum cells
+    /// of the long groups (keys 36..48), a fresh version at the next ts of
+    /// its counter, into groups drawn by [`Draw`] from the case, until the
+    /// tree is three levels high and `TALL_SPLITS` inserts since have each
+    /// split a leaf under a non-root parent, at most `TALL_INSERTS` inserts.
+    /// Then the tree's shape holds and the tree is three levels high. Mutant
+    /// SEP-NOT-UPDATED in its card form, a non-root parent left without its
+    /// split child's separator change, orphans the new page: the walk lacks
+    /// its entries and `leak_check` finds its LPID.
     #[test]
     fn tree_model_exact(ops in proptest::collection::vec(op(), 1..=600)) {
         let (_file, pool) = store(4096, 34, FANOUT, 1).map_err(|e| TestCaseError::fail(e.to_string()))?;
-        let tree = BTree::create(&pool).map_err(|e| TestCaseError::fail(e.to_string()))?;
+        let tall = Arc::new(Tall::default());
+        let tree = BTree::create_with_hook(&pool, tall_hook(Arc::clone(&tall)))
+            .map_err(|e| TestCaseError::fail(e.to_string()))?;
         let original = tree.root();
         prop_assert_eq!(original, 1, "the first tree's root is LPID 1");
         let mut model = Model::new();
@@ -315,6 +417,60 @@ proptest! {
             }
         }
         shape_holds(&pool, &tree, &model, original, ops.len())?;
+
+        // The tall phase: maximum cells of the long groups, at drawn
+        // positions, until three levels and `TALL_SPLITS` splits under a
+        // non-root parent.
+        let value = live(&vec![0u8; page::v_inline(4096) - 1])
+            .map_err(|e| TestCaseError::fail(e.to_string()))?;
+        let mut draw = Draw::new(&ops);
+        let (mut three, mut splits, mut made) = (0usize, 0usize, 0usize);
+        for i in 0..TALL_INSERTS {
+            if three > 0 && splits >= TALL_SPLITS {
+                break;
+            }
+            let group = KEYS - TALL_KEYS + (draw.next() % TALL_KEYS as u64) as usize;
+            let user = user_key(group).map_err(|e| TestCaseError::fail(e.to_string()))?;
+            let ts = model.next_ts;
+            model.next_ts += 1;
+            let key = entry::entry_key(&user, ts);
+            prop_assert!(!model.oracle.contains_key(&key), "tall {i}: the entry is fresh");
+            let (roots, under) = (
+                tall.roots.load(Ordering::SeqCst),
+                tall.under.load(Ordering::SeqCst),
+            );
+            let out = tree.insert(&key, &value, 0);
+            prop_assert!(
+                matches!(out, Ok(Inserted::New)),
+                "tall {i}: insert: {:?}",
+                out.map_err(said)
+            );
+            model.oracle.insert(key.clone(), value.clone());
+            model.inserted.push(key);
+            if tall.roots.load(Ordering::SeqCst) > roots {
+                three += 1;
+            }
+            if three > 0 && tall.under.load(Ordering::SeqCst) > under {
+                splits += 1;
+            }
+            made += 1;
+        }
+        prop_assert!(
+            three >= 1,
+            "the tall phase: the tree is not three levels high after {made} inserts"
+        );
+        prop_assert!(
+            splits >= TALL_SPLITS,
+            "the tall phase: {splits} splits under a non-root parent in {made} inserts, \
+             fewer than {TALL_SPLITS}"
+        );
+        prop_assert_eq!(three, 1, "the tall phase: one root split, to three levels");
+        shape_holds(&pool, &tree, &model, original, ops.len() + made)?;
+        let height = tree
+            .check()
+            .map_err(|e| TestCaseError::fail(format!("tall: check failed: {e}")))?
+            .height;
+        prop_assert_eq!(height, 3, "the tall phase leaves the tree three levels high");
     }
 }
 
