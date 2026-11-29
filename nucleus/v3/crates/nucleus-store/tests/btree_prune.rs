@@ -14,12 +14,13 @@
 //!
 //! After each operation: every entry the walk finds is an oracle entry with
 //! its value; every oracle entry with `ts > w` is found by `get`; and for
-//! every user key and each `S` in {`w`, the midpoint of `w` and the last ts,
-//! the last ts, `u64::MAX − 1`}, `newest_at` equals the oracle's newest
-//! version `≤ S`. Every 25 operations and at the end, `check()` and
-//! `leak_check`. The store is at 4096 bytes with 34 frames and fanout 4; the
-//! proptest runs 48 cases from a fixed seed, with persistence off, so a
-//! failure replays.
+//! every user key and each distinct `S` of {`w`, the midpoint of `w` and the
+//! last ts, the last ts, `u64::MAX − 1`} (`w` rises to the last ts and stays
+//! there, which makes the first three one snapshot for most of a case),
+//! `newest_at` equals the oracle's newest version `≤ S`. Every 25 operations
+//! and at the end, `check()` and `leak_check`. The store is at 4096 bytes
+//! with 34 frames and fanout 4; the proptest runs 48 cases from a fixed
+//! seed, with persistence off, so a failure replays.
 //!
 //! Mutants: PRUNE-W-MAX (L3 marks with `u64::MAX`: an oracle entry with
 //! `ts > w` is gone, and a key's newest version `≤ S` reads as an older one),
@@ -96,16 +97,16 @@ enum Op {
 
 fn op() -> impl Strategy<Value = Op> {
     prop_oneof![
-        3 => (0..KEYS, 0..VALUE_MAX).prop_map(|(key, len)| Op::Put { key, len }),
-        2 => (0..KEYS).prop_map(|key| Op::Tomb { key }),
+        2 => (0..KEYS, 0..VALUE_MAX).prop_map(|(key, len)| Op::Put { key, len }),
+        1 => (0..KEYS).prop_map(|key| Op::Tomb { key }),
         2 => (1..=16u64).prop_map(|by| Op::AdvanceW { by }),
         1 => Just(Op::Check),
     ]
 }
 
 /// A put's value has fewer than this many bytes: small enough that a leaf
-/// holds a dozen versions, so splits, and with them prunes, happen inside a
-/// case.
+/// holds a dozen versions and the tree fits the 34 frames, so every split
+/// is a prune before it, and each read after an operation is cheap.
 const VALUE_MAX: usize = 200;
 
 /// The model's state: the oracle and what the operations resolve against.
@@ -279,10 +280,19 @@ fn reads_hold(tree: &BTree<'_, TreeFile>, model: &Model, at: usize) -> Result<()
             }
         }
     }
-    // Each user key's newest version at or below each `S`.
+    // Each user key's newest version at or below each `S`. The four are
+    // asked in ascending order, and one asked already is not asked again:
+    // `w` rises to the last ts and stays there for most of a case, which
+    // makes `w`, the midpoint and the last ts one snapshot.
     let last_ts = model.last_ts();
     let mid = model.w + (last_ts - model.w) / 2;
+    let mut snapshots: Vec<u64> = Vec::with_capacity(4);
     for s in [model.w, mid, last_ts, u64::MAX - 1] {
+        if snapshots.last() != Some(&s) {
+            snapshots.push(s);
+        }
+    }
+    for &s in &snapshots {
         for (u, user) in model.users.iter().enumerate() {
             let got = newest_at(tree, user, s).map_err(|e| fail(e.to_string()))?;
             let want = model.newest(u, s).map_err(|e| fail(e.to_string()))?;
