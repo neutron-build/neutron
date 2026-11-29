@@ -1131,10 +1131,31 @@ struct ClaimProbe {
     in_flight: u32,
     /// `reserve_find(Lpid(1))`.
     found: Option<u32>,
-    /// Who holds frame `N`'s latch; read at `ClaimWritten` only.
-    holders: Option<Holders>,
+    /// Who holds frame `N`'s latch.
+    holders: Holders,
     /// `reserve_slot(0)`; read at `ClaimWritten` only.
     slot0: Option<ReserveSlotInfo>,
+}
+
+/// What the hook of `claim_record_under_latch` holds (card A-3c-C-B, Work
+/// 9.2): the probe at each point, and whether frame `N`'s latch was released
+/// between them.
+struct Probes {
+    /// `[ClaimWritten, ClaimRecorded]`.
+    at: [Option<ClaimProbe>; 2],
+    /// Whether `ReserveUnlatched` fired for frame `N` after `ClaimWritten`
+    /// and before `ClaimRecorded`.
+    unlatched: bool,
+}
+
+impl Probes {
+    /// Nothing recorded.
+    fn new() -> Probes {
+        Probes {
+            at: [None, None],
+            unlatched: false,
+        }
+    }
 }
 
 /// `claim_record_under_latch` (card A-3c-C-B, Work 9.2; S-STORE §5.6
@@ -1188,39 +1209,54 @@ fn claim_record_under_latch() {
         oracle.wrote(w.kind, w.id, w.offset / u64::from(PS), w.epoch);
     }
     let want = oracle.predict_alloc();
-    let seen: Arc<Mutex<[Option<ClaimProbe>; 2]>> = Arc::new(Mutex::new([None, None]));
+    let seen: Arc<Mutex<Probes>> = Arc::new(Mutex::new(Probes::new()));
     {
         let seen = Arc::clone(&seen);
         pool.set_hook(Some(Arc::new(move |point, _key, frame| {
-            let at = match point {
-                HookPoint::ClaimWritten => 0,
-                HookPoint::ClaimRecorded => 1,
-                _ => return,
-            };
             if frame != f_n {
                 return;
             }
             // Hooks fire holding no pool mutex, so each report can be read.
-            let probe = ClaimProbe {
+            let at = match point {
+                HookPoint::ClaimWritten => 0,
+                HookPoint::ClaimRecorded => 1,
+                _ => usize::MAX,
+            };
+            let probe = (at < 2).then(|| ClaimProbe {
                 record: pool.image_record(ImageKey::Lpid(1)).unwrap(),
                 in_flight: pool.image_list_info().unwrap().in_flight,
                 found: pool.reserve_find(ImageKey::Lpid(1)).unwrap(),
-                holders: (at == 0).then(|| pool.latch_info(f_n).unwrap().holders),
+                holders: pool.latch_info(f_n).unwrap().holders,
                 slot0: (at == 0).then(|| pool.reserve_slot(0).unwrap()),
-            };
-            lock(&seen)[at] = Some(probe);
+            });
+            let mut probes = lock(&seen);
+            if let Some(probe) = probe {
+                // The release count starts at `ClaimWritten`.
+                probes.unlatched = false;
+                probes.at[at] = Some(probe);
+            } else if point == HookPoint::ReserveUnlatched
+                && probes.at[0].is_some()
+                && probes.at[1].is_none()
+            {
+                // A release of the claimed frame's latch between the two
+                // points.
+                probes.unlatched = true;
+            }
         })));
     }
     let writes_before = file.writes().len();
     first_touch(&pool, lpid(6), 0xA6).unwrap();
-    let written: ClaimProbe = lock(&seen)[0].expect("ClaimWritten fired for frame N");
-    let recorded: ClaimProbe = lock(&seen)[1].expect("ClaimRecorded fired for frame N");
+    let probes = lock(&seen);
+    let written: ClaimProbe = probes.at[0].expect("ClaimWritten fired for frame N");
+    let recorded: ClaimProbe = probes.at[1].expect("ClaimRecorded fired for frame N");
+    let unlatched = probes.unlatched;
+    drop(probes);
     // At `ClaimWritten`: no record yet, the register holds the frame, the
     // latch held, and the copy findable at frame `N` as `Claiming` (R-1's
     // probe).
     assert_eq!(written.record, None);
     assert_eq!(written.in_flight, 1);
-    assert_eq!(written.holders, Some(Holders::Exclusive));
+    assert_eq!(written.holders, Holders::Exclusive);
     assert_eq!(written.found, Some(0));
     assert_eq!(
         written.slot0,
@@ -1230,14 +1266,24 @@ fn claim_record_under_latch() {
             seq: 0
         })
     );
-    // At `ClaimRecorded`: the record is in the list and the copy is no longer
-    // findable.
+    // At `ClaimRecorded`: the record is in the list, the copy is no longer
+    // findable, and the claim still holds the claimed frame's latch, which
+    // was not released between the two points.
     let record = recorded
         .record
         .expect("the record is listed at ClaimRecorded");
     assert_eq!((record.slot, record.epoch), (want, 1));
     assert_eq!(recorded.found, None);
     assert_eq!(recorded.in_flight, 0);
+    assert_eq!(
+        recorded.holders,
+        Holders::Exclusive,
+        "the claimed frame's latch at ClaimRecorded"
+    );
+    assert!(
+        !unlatched,
+        "the claimed frame's latch was released between ClaimWritten and ClaimRecorded"
+    );
     // The record's slot carries page 1's epoch-1 marker, written at epoch 1.
     let bytes = slot_bytes(&file, record.slot).unwrap();
     assert_eq!(bytes.get(MARK).copied(), Some(0x81));
