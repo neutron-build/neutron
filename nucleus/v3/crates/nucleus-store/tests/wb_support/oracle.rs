@@ -146,6 +146,29 @@ impl WbOracle {
         }
     }
 
+    /// A MapLeaf's eviction wrote it to `slot` at `epoch` (card A-3c-C-C,
+    /// Work 5; S-STORE §4.4's last paragraph: "or an eviction home of a
+    /// MapLeaf that no image-record list names, whatever epoch its ref
+    /// carries, since no image names one: step 2 writes each MapLeaf it
+    /// changes in image `k` to a slot of its own and names every other by
+    /// its image ref"), written from that sentence and not from `slots.rs`:
+    /// with `listed` saying whether the image-record list names the old home,
+    /// the old home is freed iff its epoch is `e` (as `wrote`'s) or it is
+    /// unlisted, whatever epoch its ref carries; a listed one stays for the
+    /// map phase. Test `mapleaf_home_freed`.
+    pub fn wrote_mapleaf(&mut self, i: u64, slot: u64, epoch: u32, listed: bool) {
+        const MAPLEAF: u8 = 6;
+        self.grow_for(slot);
+        if let Some((old, old_epoch)) = self.home.get(&(MAPLEAF, i)).copied()
+            && old != 0
+            && (old_epoch == self.e || !listed)
+        {
+            self.set_use(old, Use::Free);
+        }
+        self.set_use(slot, Use::Used);
+        self.home.insert((MAPLEAF, i), (slot, epoch));
+    }
+
     /// A flip: `e += 1`.
     pub fn flip(&mut self) {
         self.e += 1;

@@ -93,7 +93,9 @@ use nucleus_store::meta::Ref;
 use nucleus_store::page::Kind;
 use nucleus_store::poison::Sqlstate;
 use nucleus_store::sync::StdPrimitives;
-use wb_support::ckpt::{ckpt_fixture, ckpt_fixture_full, first_touch, pin_and_drop};
+use wb_support::ckpt::{
+    ckpt_fixture, ckpt_fixture_full, first_touch, pin_and_drop, s3_touch_leaves,
+};
 use wb_support::drive::{
     epoch_written_at, evict, evict_out, s1_flip, s3_new_page, s3_touch, slot_bytes,
 };
@@ -1493,6 +1495,11 @@ fn claim_record_under_latch() {
 #[test]
 fn data_phase_writes_and_adopts() {
     let (file, pool) = ckpt_fixture::<StdPrimitives>(31, &[1, 5, 9], &[], false).unwrap();
+    // Card A-3c-C-C, Work 8: the adoptions set entries in MapLeafs 0, 1 and
+    // 2, which the touch check refuses at content epoch `e − 1` until the
+    // map phase has taken them (§5.6), so each is pre-touched first: three
+    // copies, none claimed.
+    s3_touch_leaves(&pool, &[0, 1, 2]).unwrap();
     // Page 2: resident and clean, in content epoch 1.
     pin_and_drop(&pool, 2).unwrap();
     {
@@ -1623,6 +1630,10 @@ fn data_phase_copies() {
     first_touch(&pool, lpid(1), 0xA1).unwrap();
     first_touch(&pool, lpid(2), 0xA2).unwrap();
     first_touch(&pool, mapleaf(2), 0).unwrap();
+    // Card A-3c-C-C, Work 8: page 3's adoption sets an entry in MapLeaf 0,
+    // which the touch check refuses at content epoch `e − 1` until the map
+    // phase has taken it (§5.6); pre-touched last, its copy is the newest.
+    s3_touch_leaves(&pool, &[0]).unwrap();
     let old1 = pool.entry_of(1).unwrap();
     let old2 = pool.entry_of(2).unwrap();
     assert_eq!((old1.epoch, old2.epoch), (1, 1));
@@ -1650,11 +1661,18 @@ fn data_phase_copies() {
         assert_eq!(pool.entry_of(x).unwrap(), old, "page {x}'s entry");
         assert_eq!(pool.slot_use(r.slot).unwrap(), SlotUse::Used);
     }
-    // The copies' frames went back to the reserve; the last two were never
-    // drawn.
+    // The copies' frames went back to the reserve; the last one was never
+    // drawn, and the one before it holds MapLeaf 0's pre-touch's copy.
     assert_eq!(pool.reserve_slot(0).unwrap(), ReserveSlotInfo::Free);
     assert_eq!(pool.reserve_slot(1).unwrap(), ReserveSlotInfo::Free);
-    assert_eq!(pool.reserve_slot(3).unwrap(), ReserveSlotInfo::Free);
+    assert_eq!(
+        pool.reserve_slot(3).unwrap(),
+        ReserveSlotInfo::Copy {
+            key: ImageKey::map(0, 0),
+            content_epoch: 1,
+            seq: 3
+        }
+    );
     assert_eq!(pool.reserve_slot(4).unwrap(), ReserveSlotInfo::Free);
     // MapLeaf 2's copy is the map phase's.
     assert_eq!(
@@ -1726,12 +1744,13 @@ fn data_phase_copies() {
             "reserve frame {index}"
         );
     }
+    // Two copies are the map phase's: MapLeaf 2's and MapLeaf 0's.
     assert_eq!(
         pool.reserve_info().unwrap(),
         ReserveInfo {
             frames: 5,
-            free: 4,
-            copies: 1,
+            free: 3,
+            copies: 2,
             taken: 0,
             detached: 0
         }
@@ -1754,6 +1773,10 @@ fn data_phase_copies() {
 #[test]
 fn data_phase_skips_listed() {
     let (_file, pool) = ckpt_fixture::<StdPrimitives>(31, &[8], &[], false).unwrap();
+    // Card A-3c-C-C, Work 8: the eviction's entry set mutates MapLeaf 2,
+    // which maps LPID 8, at content epoch `e − 1`, which needs the epoch
+    // copy until the map phase has taken it (§5.6).
+    s3_touch_leaves(&pool, &[2]).unwrap();
     assert!(matches!(
         evict(&pool, lpid(8)).unwrap(),
         EvictOutcome::Obtained(_)
@@ -1786,13 +1809,16 @@ fn data_phase_skips_listed() {
     assert_eq!(pool.poison().class(), None);
 }
 
-/// `copy_predicate_table` (card A-3c-C-B, Work 9.8; S-STORE §5.6 "When it
-/// copies": "It copies only if the frame's content epoch `< e`, **and** that
-/// content is not yet at a slot the image map references (the page is dirty
-/// with respect to image `k`)"; §15 S1's A-3c clause): after the flip,
-/// `needs_epoch_copy` answers by the page's dirtiness at content epoch 1,
-/// for an LPID page and for a MapLeaf alike, and `false` at the current
-/// epoch. Mutant COPY-PREDICATE-CLEAN-LPID (the clean page's row).
+/// `copy_predicate_table` (card A-3c-C-B, Work 9.8, converted at card
+/// A-3c-C-C, Work 8; S-STORE §5.6 "When it copies": "It copies only if the
+/// frame's content epoch `< e`, **and** that content is not yet at a slot the
+/// image map references (the page is dirty with respect to image `k`)", and
+/// its MapLeaf sentence: "A MapLeaf whose content epoch is `e − 1` is copied
+/// at its first mutation in epoch `e`, whether or not its frame is dirty"):
+/// after the flip, `needs_epoch_copy` answers by the page's dirtiness at
+/// content epoch 1 for an LPID page, `true` for a MapLeaf at content epoch 1
+/// dirty or clean, and `false` at the current epoch. Mutant
+/// COPY-PREDICATE-CLEAN-LPID (the clean page's row).
 #[test]
 fn copy_predicate_table() {
     let (_file, pool) = ckpt_fixture::<StdPrimitives>(31, &[1], &[2], false).unwrap();
@@ -1808,9 +1834,11 @@ fn copy_predicate_table() {
         needs(mapleaf(2)),
         "MapLeaf 2: dirty at the flip, content epoch 1"
     );
+    // Card A-3c-C-C, Work 3 and Work 8: §5.6 copies a MapLeaf "whether or
+    // not its frame is dirty", so this row is `true`.
     assert!(
-        !needs(mapleaf(0)),
-        "MapLeaf 0: clean, content epoch 1 (S1's A-3c clause; A-3c-C-C turns this row to true)"
+        needs(mapleaf(0)),
+        "MapLeaf 0: clean, content epoch 1, and the map phase has not taken it"
     );
     first_touch(&pool, lpid(1), 0xA1).unwrap();
     assert!(
@@ -1845,6 +1873,12 @@ fn prev_epoch_fixture(flips: u32) -> Result<PrevFixture, String> {
     }
     for _ in 0..flips {
         s1_flip(&pool).map_err(said)?;
+    }
+    if flips == 1 {
+        // Card A-3c-C-C, Work 8: the victim's entry set mutates MapLeaf 0 at
+        // content epoch `e − 1`, which needs the epoch copy until the map
+        // phase has taken it (§5.6). After two flips the MapLeaf is at `e − 2`.
+        s3_touch_leaves(&pool, &[0]).map_err(said)?;
     }
     let f_x = frame_of(&pool, lpid(x)).map_err(said)?;
     Ok((file, pool, f_x))
@@ -2321,12 +2355,15 @@ fn reserve_index_data_phase_removes_head() {
 /// reserve index 2, page 2's index 0 and page 3's, the newest, index 1. The
 /// data phase passes the frames in index order, so the first copy it
 /// unlinks is neither the oldest nor the newest. All three are written and
-/// listed, and a claim after the data phase finds nothing: the copies' list
-/// is empty, with no link left to a freed frame (mutant SR08: the middle
-/// copy's `older` link unset, so its unlink moves `oldest` past the oldest
-/// and the last unlink leaves it on a freed frame; mutant SR23: D2 does not
-/// unlink, and the claim meets a freed frame in the list. Each is `Err`,
-/// the table broken).
+/// listed, and a claim after the data phase, before the map phase (card
+/// A-3c-C-C's rework, RW-2: the map phase's own unlink would hide a broken
+/// list), takes the one copy left, MapLeaf 1's pre-touch's, and meets no
+/// other: no link is left to a freed frame (mutant SR08: the middle copy's
+/// `older` link unset, so its unlink moves `oldest` past the oldest and the
+/// last unlink leaves it on a freed frame; mutant SR23: D2 does not unlink,
+/// and the claim meets a freed frame in the list. Each is `Err`, the table
+/// broken). The claim's record is then MapLeaf 1's source for the map phase,
+/// which releases its slot.
 #[test]
 fn data_phase_unlinks_middle_copy() {
     let (file, pool) = ckpt_fixture::<StdPrimitives>(31, &[1, 2, 3, 4], &[], false).unwrap();
@@ -2341,6 +2378,11 @@ fn data_phase_unlinks_middle_copy() {
     first_touch(&pool, lpid(2), 0xA2).unwrap();
     h1.release_unused();
     first_touch(&pool, lpid(3), 0xA3).unwrap();
+    // Card A-3c-C-C, Work 8: page 4's adoption sets an entry in MapLeaf 1,
+    // which maps LPID 4, and the touch check refuses at content epoch `e − 1`
+    // until the map phase has taken it (§5.6); pre-touched last, its copy is
+    // in index 3.
+    s3_touch_leaves(&pool, &[1]).unwrap();
     // The copies' list, oldest first: index 2 (page 1), 0 (page 2), 1
     // (page 3).
     for (i, x, seq) in [(2u32, 1u64, 0u64), (0, 2, 1), (1, 3, 2)] {
@@ -2380,6 +2422,69 @@ fn data_phase_unlinks_middle_copy() {
         .unwrap()
         .expect("page 4 is listed");
     assert_eq!(pool.entry_of(4).unwrap(), r4, "page 4 is adopted");
+    assert_eq!(pool.image_list_info().unwrap().records, 4);
+    // Card A-3c-C-C, Work 8, restored by its rework (verdict A-3c-C-C, RW-2):
+    // the copies' list is checked after the data phase and before the map
+    // phase, as card A-3c-C-B's test read it. The data phase wrote the three
+    // pages' copies and gave their frames back, and one copy is left,
+    // MapLeaf 1's pre-touch's, the newest, at index 3. The claim after the
+    // data phase must take it and meet no other: with the middle copy's
+    // `older` link unset, D2's unlinks leave `oldest` on a freed frame and
+    // the claim errs there (mutant SR08); with D2 not unlinking, the claim
+    // meets a freed frame in the list (mutant SR23). Each is `Err`, the
+    // table broken. (After the map phase the claim could not tell: the map
+    // phase's own unlink of this newest copy resets `oldest` and `newest`,
+    // and finds the list D2 left broken empty.)
+    assert_eq!(
+        pool.reserve_info().unwrap(),
+        ReserveInfo {
+            frames: 5,
+            free: 4,
+            copies: 1,
+            taken: 0,
+            detached: 0
+        }
+    );
+    for i in 0..3u32 {
+        assert_eq!(
+            pool.reserve_slot(i).unwrap(),
+            ReserveSlotInfo::Free,
+            "reserve frame {i}"
+        );
+    }
+    let claimed = pool
+        .reserve_claim()
+        .expect("the copies' list is whole after the data phase")
+        .expect("MapLeaf 1's copy is in the copies' list");
+    assert_eq!(
+        claimed.index(),
+        3,
+        "the claim took a copy other than MapLeaf 1's"
+    );
+    assert_eq!(
+        pool.reserve_slot(3).unwrap(),
+        ReserveSlotInfo::Taken,
+        "the claimed frame, still held by the claim"
+    );
+    claimed.release_unused();
+    // The claim wrote MapLeaf 1's copy and listed it: a record at content
+    // epoch 1 whose slot holds MapLeaf 1's page. No copy is left, and none is
+    // met.
+    let rc = pool
+        .image_record(ImageKey::map(0, 1))
+        .unwrap()
+        .expect("the claim of MapLeaf 1's copy is listed");
+    assert_eq!(rc.epoch, 1, "the claim's record");
+    {
+        let bytes = slot_bytes(&file, rc.slot).unwrap();
+        let id = nucleus_store::map::position_id(nucleus_store::map::Radix::Map, 0, 1).unwrap();
+        nucleus_store::page::verify(&bytes, &rc, id).unwrap();
+    }
+    assert_eq!(pool.image_list_info().unwrap().records, 5);
+    assert!(
+        pool.reserve_claim().unwrap().is_none(),
+        "a copy is left in the list after the data phase"
+    );
     assert_eq!(
         pool.reserve_info().unwrap(),
         ReserveInfo {
@@ -2390,13 +2495,54 @@ fn data_phase_unlinks_middle_copy() {
             detached: 0
         }
     );
-    // A claim after the data phase: no copy is left, and none is met.
+    // The map phase: MapLeaf 1's frame is at epoch 2 and its copy is gone,
+    // so its source is the claim's record; once its page is written, the
+    // record's slot, which is neither the MapLeaf's current home nor
+    // pending, is released (M5).
+    pool.step2_map().unwrap();
+    assert_eq!(
+        pool.reserve_info().unwrap(),
+        ReserveInfo {
+            frames: 5,
+            free: 5,
+            copies: 0,
+            taken: 0,
+            detached: 0
+        }
+    );
     assert!(
         pool.reserve_claim().unwrap().is_none(),
         "a copy is left in the list after the data phase"
     );
-    assert_eq!(pool.image_list_info().unwrap().records, 4);
+    assert!(
+        released_by_map(&pool, &file, rc.slot, 1).unwrap(),
+        "the map phase did not release the claim's record slot"
+    );
     assert_eq!(pool.poison().class(), None);
+}
+
+/// Whether the map phase released `slot`, which the list recorded for
+/// MapLeaf `i` and the map phase rewrote (card A-3c-C-C, Work 6's M5): after
+/// the checkpoint the slot is `Free`, or a write of the map phase later than
+/// its write of MapLeaf `i`'s page landed on it, since `alloc` takes the
+/// lowest free slot (§4.5) and only a released slot can be taken there.
+fn released_by_map(
+    pool: &Pool<WbFile, StdPrimitives>,
+    file: &WbFile,
+    slot: u64,
+    i: u64,
+) -> Result<bool, String> {
+    if pool.slot_use(slot).map_err(said)? == SlotUse::Free {
+        return Ok(true);
+    }
+    let writes = file.writes();
+    let at = writes
+        .iter()
+        .rposition(|w| w.kind == 6 && w.id == i)
+        .ok_or_else(|| format!("MapLeaf {i}'s page was never written"))?;
+    Ok(writes[at + 1..]
+        .iter()
+        .any(|w| w.offset / u64::from(PS) == slot))
 }
 
 /// The fixture of the header-lag tests (card A-3c-C-B's rework; verdict
@@ -2618,6 +2764,9 @@ fn data_phase_first_and_last_frame() {
             ckpt_fixture::<StdPrimitives>(31, &[1, 2, 3, 4, 5, 6], &[], false).unwrap();
         let n = pool.reserve_frames().start;
         assert_eq!(n, 41, "N = F − R is 46 − 5 at n 3");
+        // Card A-3c-C-C, Work 8: the adoptions set entries in MapLeafs 0 and
+        // 1, pre-touched first (§5.6); the pages' frames do not move.
+        s3_touch_leaves(&pool, &[0, 1]).unwrap();
         assert_eq!(
             frame_of(&pool, lpid(6)).unwrap(),
             FrameId(0),
@@ -2728,19 +2877,23 @@ struct RegisterProbe {
 /// append, the record is listed and the register still holds the frame,
 /// which leaves it only by `ClaimRecorded` (mutant OWN1: the claim drops
 /// its guard after the write, before the append, so the register is empty
-/// at `ImageAppended` while a concurrent drain could pass).
+/// at `ImageAppended` while a concurrent drain could pass). Card A-3c-C-C,
+/// Work 10b (verdict A-3c-C-B NIT-1): the pool is owned by the test behind
+/// an `Arc` the hook shares, and the hook is removed before the test ends, so
+/// the pool drops with it instead of being leaked.
 #[test]
 fn claim_register_held_through_append() {
     let (_file, pool) = ckpt_fixture::<StdPrimitives>(31, &[1, 2, 3, 4, 5, 6], &[], false).unwrap();
-    let pool: &'static Pool<WbFile, StdPrimitives> = Box::leak(Box::new(pool));
+    let pool: Arc<Pool<WbFile, StdPrimitives>> = Arc::new(pool);
     let f_n = FrameId(pool.reserve_frames().start);
     for x in 1..=5u64 {
-        first_touch(pool, lpid(x), u8::try_from(0xA0 + x).unwrap()).unwrap();
+        first_touch(&pool, lpid(x), u8::try_from(0xA0 + x).unwrap()).unwrap();
     }
     assert_eq!(pool.reserve_find(ImageKey::Lpid(1)).unwrap(), Some(0));
     let seen: Arc<Mutex<Vec<(HookPoint, RegisterProbe)>>> = Arc::new(Mutex::new(Vec::new()));
     {
         let seen = Arc::clone(&seen);
+        let hook_pool = Arc::clone(&pool);
         pool.set_hook(Some(Arc::new(move |point, _key, frame| {
             // Hooks fire holding no pool mutex, so each report can be read.
             if frame == f_n
@@ -2750,16 +2903,18 @@ fn claim_register_held_through_append() {
                 )
             {
                 let probe = RegisterProbe {
-                    listed: pool.image_record(ImageKey::Lpid(1)).unwrap().is_some(),
-                    in_flight: pool.image_list_info().unwrap().in_flight,
-                    found: pool.reserve_find(ImageKey::Lpid(1)).unwrap(),
-                    slot0: pool.reserve_slot(0).unwrap(),
+                    listed: hook_pool.image_record(ImageKey::Lpid(1)).unwrap().is_some(),
+                    in_flight: hook_pool.image_list_info().unwrap().in_flight,
+                    found: hook_pool.reserve_find(ImageKey::Lpid(1)).unwrap(),
+                    slot0: hook_pool.reserve_slot(0).unwrap(),
                 };
                 lock(&seen).push((point, probe));
             }
         })));
     }
-    first_touch(pool, lpid(6), 0xA6).unwrap();
+    first_touch(&pool, lpid(6), 0xA6).unwrap();
+    // The hook is removed: it held the pool's own `Arc`.
+    pool.set_hook(None);
     let seen = lock(&seen).clone();
     let points: Vec<HookPoint> = seen.iter().map(|(point, _)| *point).collect();
     assert_eq!(
@@ -2820,14 +2975,18 @@ fn claim_register_held_through_append() {
 /// frame; at `ImageAppended`, after the append, the record is listed and
 /// the register still holds the frame, which it has left by `EvictEntrySet`
 /// (mutant OWN2: the write drops its guard after `VictimWritten`, before
-/// the append).
+/// the append). Card A-3c-C-C, Work 10b (verdict A-3c-C-B NIT-1): the pool
+/// is owned by the test behind an `Arc` the hook shares, and the hook is
+/// removed before the test ends, so the pool drops with it instead of being
+/// leaked.
 #[test]
 fn prev_epoch_register_held_through_append() {
     let (_file, pool, _f_x) = prev_epoch_fixture(1).unwrap();
-    let pool: &'static Pool<WbFile, StdPrimitives> = Box::leak(Box::new(pool));
+    let pool: Arc<Pool<WbFile, StdPrimitives>> = Arc::new(pool);
     let seen: Arc<Mutex<Vec<(HookPoint, bool, u32)>>> = Arc::new(Mutex::new(Vec::new()));
     {
         let seen = Arc::clone(&seen);
+        let hook_pool = Arc::clone(&pool);
         pool.set_hook(Some(Arc::new(move |point, key, _frame| {
             // Hooks fire holding no pool mutex, so each report can be read.
             if key == lpid(1)
@@ -2836,16 +2995,18 @@ fn prev_epoch_register_held_through_append() {
                     HookPoint::VictimWritten | HookPoint::ImageAppended | HookPoint::EvictEntrySet
                 )
             {
-                let listed = pool.image_record(ImageKey::Lpid(1)).unwrap().is_some();
-                let in_flight = pool.image_list_info().unwrap().in_flight;
+                let listed = hook_pool.image_record(ImageKey::Lpid(1)).unwrap().is_some();
+                let in_flight = hook_pool.image_list_info().unwrap().in_flight;
                 lock(&seen).push((point, listed, in_flight));
             }
         })));
     }
     assert!(matches!(
-        evict(pool, lpid(1)).unwrap(),
+        evict(&pool, lpid(1)).unwrap(),
         EvictOutcome::Obtained(_)
     ));
+    // The hook is removed: it held the pool's own `Arc`.
+    pool.set_hook(None);
     let seen = lock(&seen).clone();
     assert_eq!(
         seen,

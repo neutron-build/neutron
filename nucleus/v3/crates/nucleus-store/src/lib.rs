@@ -41,7 +41,7 @@
 //!   A-3c-C): the reserve set apart from ordinary use and the list a flip
 //!   opens (S-STORE §5.6, §13); the reserve's draw and claim, S3's first
 //!   touch, §5.2's previous-epoch write and step 2's data phase (card
-//!   A-3c-C-B).
+//!   A-3c-C-B); step 2's map phase and the image refs (card A-3c-C-C).
 //! - `buf`'s frame acquisition and pool sizing (card A-3b-0): clock
 //!   eviction of clean victims with `try_latch`, the wait for an unpin,
 //!   and the minimum pool size at open with R-1-memory's values
@@ -111,9 +111,7 @@
 //!   A-3c-C-B);
 //!   no current page map behind its `CurrentRef` in a pool built with
 //!   `Pool::new` (card A-3c builds one for `Pool::with_writeback`); no
-//!   step 2's map phase (§13): A-3c-C-C, on the reserve's frames and the
-//!   image-record list card A-3c-C sets apart and opens; no `write_guard`
-//!   (§5.6): A-7a;
+//!   `write_guard` (§5.6): A-7a;
 //! - latch scope: `BufferPool`'s guards keep a latch past the call, and
 //!   `fetch_*` reads the store while ancestors are latched (§5.3 "No latch
 //!   escapes a call"; §5.6's restart rule): A-4a retires `pool`; `buf`

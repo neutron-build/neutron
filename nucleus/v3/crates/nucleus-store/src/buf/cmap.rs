@@ -26,31 +26,64 @@
 //!   at `(1, index)` is the current ref of the MapLeaf at `index·f + j`: its
 //!   home, or `Ref::NULL` "from its making (§5.6 "Restart") until a write of
 //!   its frame gives it one". At level ≥ 2 `children[j]` names the child
-//!   MapInner "from its making"; this card neither reads nor writes the
-//!   `refs` of a level ≥ 2 (A-3c-C's map phase and A-7b/A-7d own them).
-//! - **`content_epoch` and `dirty`** follow §1 and §5.6 "When it copies": a
-//!   mutation sets `dirty = true` and `content_epoch = e`; nothing here
-//!   clears `dirty` (the map phase writes MapInners, A-3c-C).
+//!   MapInner "from its making", and `refs[j]` is that child's image ref
+//!   (below).
+//! - **A MapInner carries neither `content_epoch` nor `dirty`** (card
+//!   A-3c-C-C, Work 1; verdict A-3c's NIT): §5.6 "When it copies" says of
+//!   the map phase's parents "It never copies a MapInner", and §13 step 2
+//!   builds each MapInner "from its children's image refs (§4.1), never from
+//!   a MapInner's epoch-`k` content", so no reader of a MapInner needs either
+//!   (card A-3c wrote both and read neither).
+//! - **The image refs** (§4.1: "Every map page also has an **image ref**, the
+//!   ref with which the newest image names it, kept in memory beside the
+//!   current map ... a MapLeaf's in its MapInner beside its current ref, 16
+//!   bytes a MapLeaf (R-1-memory §5.2), and a MapInner's with the MapInners.
+//!   Only step 2's map phase sets an image ref, for a page once it has
+//!   written it for image `k` (§13 step 2), and the open sets every one from
+//!   the image it opens (§14 step 2); a page made since the newest image has
+//!   none, and no pin or load reads one"): a level-1 MapInner's
+//!   [`InnerBody::image_refs`]`[c]` is MapLeaf `index·f + c`'s image ref,
+//!   `Ref::NULL` at the MapInner's making, allocated with it (growth, which
+//!   may allocate: §4.1, R-1-memory §5.2); at level ≥ 2 `refs[c]` is child
+//!   MapInner `c`'s image ref, `Ref::NULL` at making; the root's image ref
+//!   is the root tuple's third field ([`CurrentMap::root`]). "A new MapInner
+//!   has no image ref; checkpoint `k+1` builds a level added in epoch `k+1`
+//!   from its children's image refs, the old root's among them" (§4.1
+//!   "Growth"): so **a new level moves the old root's image ref**
+//!   ([`Pool::grow_map`]): the new root is made with `refs[0]` equal to it
+//!   and the root tuple's image becomes `Ref::NULL`. The map phase sets an
+//!   image ref where it lives ([`Pool::set_image_ref`]: a root's in the root
+//!   tuple, under its own latch and the root mutex, so a growth cannot move
+//!   it meanwhile; any other MapInner's in its parent's `refs[c]`, under the
+//!   parent's latch) and [`Pool::image_ref`] is its diagnostic. Tests
+//!   `image_refs_set`, `root_image_moves`, `map_inner_from_image_refs`
+//!   (`tests/ck_map.rs`); mutants IMAGE-REF-UNSET, ROOT-IMAGE-NOT-MOVED,
+//!   GROW-NO-MOVE, INNER-FROM-CURRENT.
 //! - **Growth** (§4.1 "Growth", I-MAP-GROW): "a new level under the current
 //!   root's exclusive latch, made only if the root is unchanged and still
 //!   lacks the index; a MapInner under its parent's exclusive latch, made
 //!   only if the ref is still null; neither obtains a frame or reads a
 //!   page". Positions count from the leaf level, so a new level changes no
 //!   page's id (card A-2's `position_id`).
-//! - **The touch check** (Work 6.4) stands in for `write_guard`'s copy
-//!   decision until A-7a, on a MapLeaf's entries only: "It never copies a
-//!   MapInner" (§5.6 "When it copies", card S-MU), so a MapInner's ref or
-//!   child is set with no check. A MapLeaf mutation in epoch `e` of content
-//!   from an earlier epoch needs the epoch copy A-7a builds and is `Invalid`
-//!   here, except for a clean MapLeaf after S1's stand-in flip, which S1
-//!   counts as the map phase having taken its content (see `touch_check`).
+//! - **The touch check by §5.6** (card A-3c-C-C, Work 3; "When it copies":
+//!   "A MapLeaf whose content epoch is `e − 1` is copied at its first
+//!   mutation in epoch `e`, whether or not its frame is dirty and whatever
+//!   slot it was loaded from, unless the map phase has taken that content for
+//!   image `e − 1`"), on a MapLeaf's entries only: "It never copies a
+//!   MapInner", so a MapInner's ref or child is set with no check. A MapLeaf
+//!   mutation in epoch `e` of content epoch `e − 1` needs the epoch copy
+//!   A-7a builds and is `Invalid` here, unless the image-record list says the
+//!   map phase took that content ([`ImageList::taken`]; S-STORE 7.26 §13
+//!   step 2's take, read under the MapLeaf's own latch). `dirty` no longer
+//!   decides, which ends S1's A-3c clause (§15; SF-C10). See `touch_check`.
 //! - **A load reads the map holding no map latch while it pins or waits**
 //!   (§5.4: "No thread waits for a load while it holds a map latch"; §4.2).
 //!
 //! Tests `cmap_growth`, `entry_roundtrip`, `growth_race_level`,
-//! `growth_race_inner`, `touch_check_table`; mutants MAPINNER-CREATE-
-//! UNCONDITIONAL, LEVEL-GROW-UNCONDITIONAL, WB-GROW-INDEX-FROM-ROOT,
-//! WB-TOUCH-SKIP.
+//! `growth_race_inner`, `touch_check_table`, `taken_rules` (`tests/ck_map.rs`);
+//! mutants MAPINNER-CREATE-UNCONDITIONAL, LEVEL-GROW-UNCONDITIONAL,
+//! WB-GROW-INDEX-FROM-ROOT, WB-TOUCH-SKIP, TAKEN-NEVER,
+//! TOUCH-CHECK-DIRTY-ONLY.
 //!
 //! Card A-3c-B (fail-stop, S-STORE §9.2): the map and every cell share the
 //! pool's poison mark. A map latch's wait has the mark in its predicate,
@@ -70,6 +103,7 @@
 use nucleus_env::File;
 
 use super::gate::GateHold;
+use super::imagelist::ImageList;
 use super::key::PageKey;
 use super::pool::{CurrentRef, HookPoint, PinOutcome, Pool};
 use super::sync::{Arc, Condvar, Mutex, Primitives, StdPrimitives};
@@ -92,15 +126,15 @@ pub(crate) struct InnerId(pub(crate) u32);
 /// A MapInner's content: what its map latch guards.
 #[derive(Debug)]
 pub(crate) struct InnerBody {
-    /// The epoch of the content (§1), which a mutation sets to `e`.
-    pub(crate) content_epoch: u32,
-    /// Whether the body was mutated since the map phase last wrote it
-    /// (§5.6 "When it copies"); set by every mutation, cleared by nothing
-    /// at this card.
-    pub(crate) dirty: bool,
     /// At level 1, the current refs of the MapLeafs it covers (§4.1); at
-    /// level ≥ 2, what the open loaded, which this card does not touch.
+    /// level ≥ 2, child MapInner `c`'s image ref (§4.1; the module doc's
+    /// rule on image refs), `Ref::NULL` at the MapInner's making.
     pub(crate) refs: Box<[Ref]>,
+    /// At level 1, the image refs of the MapLeafs it covers, one per slot
+    /// (§4.1; R-1-memory §5.2: "16 bytes a MapLeaf"), `Ref::NULL` at the
+    /// MapInner's making and set only by the map phase and the open; empty at
+    /// level ≥ 2, where `refs` carries the children's image refs.
+    pub(crate) image_refs: Box<[Ref]>,
     /// The children MapInners, set from each one's making; at level 1, all
     /// `None`.
     pub(crate) children: Box<[Option<InnerId>]>,
@@ -111,11 +145,24 @@ impl InnerBody {
     /// the real one back: no refs and no children, which allocates nothing.
     fn empty() -> InnerBody {
         InnerBody {
-            content_epoch: 0,
-            dirty: false,
             refs: Vec::new().into_boxed_slice(),
+            image_refs: Vec::new().into_boxed_slice(),
             children: Vec::new().into_boxed_slice(),
         }
+    }
+
+    /// Whether `r` is a ref of this body's: `refs` at level ≥ 2 (a child's
+    /// image ref), `image_refs` at level 1 (a MapLeaf's image ref). The
+    /// map phase's M3.1 reads a level-1 MapInner's MapLeafs' image refs
+    /// "never from a level-1 MapInner's current refs" (§13 step 2; mutant
+    /// INNER-FROM-CURRENT).
+    pub(crate) fn image_ref_at(&self, level: u8, slot: usize) -> Ref {
+        let refs = if level == 1 {
+            &self.image_refs
+        } else {
+            &self.refs
+        };
+        refs.get(slot).copied().unwrap_or(Ref::NULL)
     }
 }
 
@@ -279,8 +326,12 @@ impl<P: Primitives> BodyCell<P> {
     /// (card A-3c-B).
     ///
     /// `checked` is false only for a read-only diagnostic, whose take is
-    /// [`BodyCell::take_unchecked`] (card A-3c-B, Work 5).
-    fn with<R>(
+    /// [`BodyCell::take_unchecked`] (card A-3c-B, Work 5). The map phase
+    /// (card A-3c-C-C) holds a MapInner's latch through this: one latch at
+    /// a time, and under it the page table's, the reserve's and the list's
+    /// mutexes, each a leaf, and the [`HookPoint::MapRecheckLooked`] report,
+    /// under none of them.
+    pub(crate) fn with<R>(
         &self,
         leaf: PageKey,
         parked: Parked<'_>,
@@ -326,8 +377,14 @@ pub(crate) struct MapInner<P: Primitives> {
 pub(crate) struct CurrentMap<P: Primitives> {
     /// The store's page size and fanout.
     pub(crate) geom: MapGeometry,
-    /// The root's id and level, under their own mutex.
-    root: Mutex<P, (InnerId, u8)>,
+    /// The root's id and level, and **the root's image ref**
+    /// (`root_image`, §4.1: the ref with which the newest image names the
+    /// root; `Ref::NULL` for a fresh map, and A-7d's open sets it), under
+    /// their own mutex. The image is the tuple's third field because a new
+    /// level moves it ([`Pool::grow_map`]) and the map phase sets it there
+    /// ([`Pool::set_image_ref`]), both under the old root's latch and this
+    /// mutex, the growth's nesting.
+    root: Mutex<P, (InnerId, u8, Ref)>,
     /// Every MapInner, by `InnerId`.
     inners: Mutex<P, Vec<Arc<MapInner<P>>>>,
     /// The pool's poison mark (card A-3c-B, Work 3.1), handed to each
@@ -412,42 +469,6 @@ impl<P: Primitives> core::fmt::Debug for LeafParent<P> {
     }
 }
 
-/// Work 6.4's touch check, on a MapLeaf's frame: whether a mutation of its
-/// entries may go on in epoch `e` without `write_guard`'s epoch copy (§5.6
-/// "When it copies", A-7a's). A MapInner is never copied (§5.6: "It never
-/// copies a MapInner"), so no MapInner mutation calls it.
-///
-/// - Content epoch `e`: no copy is needed.
-/// - Above `e`: engine damage.
-/// - Below `e` and dirty: the content of image `e − 1` is only in this
-///   frame, so the mutation needs the copy, which A-7a builds: `Invalid`.
-/// - Below `e` and clean: S-STORE 7.23 copies "whether or not its frame is
-///   dirty ... unless the map phase has taken that content for image
-///   `e − 1`". Before A-7c only S1 flips, and S1 runs no step 2. This card
-///   reads S1 as counting its flip as the map phase having taken every clean
-///   MapLeaf's content, the sentence its implementer's report proposes for
-///   S-STORE §15 S1 (card A-3c, ESCALATE 3): so the mutation goes on. It
-///   loses nothing at this card: no image is read before A-3c-C, and §4.4's
-///   rule here frees no home whose epoch is below `e` before step 6.
-pub(crate) fn touch_check(content_epoch: u32, dirty: bool, e: u32) -> Result<(), StoreError> {
-    if content_epoch == e {
-        return Ok(());
-    }
-    if content_epoch > e {
-        return Err(StoreError::Invalid(format!(
-            "a map page's content epoch {content_epoch} is above the current epoch {e}"
-        )));
-    }
-    if !dirty {
-        // S1's flip counts as the map phase having taken this content.
-        return Ok(());
-    }
-    Err(StoreError::Invalid(format!(
-        "this map-page mutation needs write_guard's epoch copy (S-STORE §5.6), A-7a's: \
-         content epoch {content_epoch}, epoch {e}"
-    )))
-}
-
 /// The error of a holder that finds no body in its cell.
 fn no_body() -> StoreError {
     StoreError::Invalid("a map latch holder found no body to hold".into())
@@ -465,28 +486,26 @@ fn oom(what: &str, e: std::collections::TryReserveError) -> StoreError {
 
 impl<P: Primitives> CurrentMap<P> {
     /// A fresh map (S-STORE §2.3 step 3: "a page map whose root is one empty
-    /// MapInner at level 1"): one MapInner at level 1, index 0, content epoch
-    /// `e`, dirty. Every cell is given the pool's poison mark (card A-3c-B,
-    /// Work 3.1).
+    /// MapInner at level 1"): one MapInner at level 1, index 0, every ref
+    /// null and no image ref (§4.1: "A new MapInner has no image ref"). Every
+    /// cell is given the pool's poison mark (card A-3c-B, Work 3.1).
     pub(crate) fn fresh(
         geom: MapGeometry,
-        e: u32,
         poison: Arc<Poison<P>>,
     ) -> Result<CurrentMap<P>, StoreError> {
         let root = Arc::new(Self::make_inner(
             &geom,
             1,
             0,
-            e,
             Arc::clone(&poison),
-            |_| {},
+            |_, _| {},
         )?);
         let mut inners = Vec::new();
         inners.try_reserve_exact(1).map_err(|e| oom("nodes", e))?;
         inners.push(root);
         Ok(CurrentMap {
             geom,
-            root: Mutex::new((InnerId(0), 1)),
+            root: Mutex::new((InnerId(0), 1, Ref::NULL)),
             inners: Mutex::new(inners),
             poison,
         })
@@ -538,38 +557,48 @@ impl<P: Primitives> CurrentMap<P> {
         self.geom.fanout()
     }
 
-    /// Make a MapInner at `(level, index)`, content epoch `e`, dirty, every
-    /// ref null and no child, with `init` to set its children. Every
-    /// allocation is fallible but the `Arc`s, which std makes abort on
-    /// failure (it has no fallible `Arc::new` on this toolchain).
+    /// Make a MapInner at `(level, index)`, every ref null and no child,
+    /// with `init` to set its children and, for a new root, its first ref
+    /// (the old root's image ref, moved: the module doc's rule). At level 1
+    /// the MapLeafs' image refs are allocated with it, one per slot, null
+    /// (§4.1; R-1-memory §5.2: "16 bytes a MapLeaf"), which is the growth's
+    /// own allocation; at level ≥ 2 there are none. Every allocation is
+    /// fallible but the `Arc`s, which std makes abort on failure (it has no
+    /// fallible `Arc::new` on this toolchain).
     fn make_inner(
         geom: &MapGeometry,
         level: u8,
         index: u64,
-        e: u32,
         poison: Arc<Poison<P>>,
-        init: impl FnOnce(&mut [Option<InnerId>]),
+        init: impl FnOnce(&mut [Ref], &mut [Option<InnerId>]),
     ) -> Result<MapInner<P>, StoreError> {
         let f = usize::try_from(geom.fanout())
             .map_err(|_| StoreError::Invalid("a map fanout past usize".into()))?;
         let mut refs = Vec::new();
         refs.try_reserve_exact(f).map_err(|e| oom("refs", e))?;
         refs.resize(f, Ref::NULL);
+        let mut image_refs = Vec::new();
+        if level == 1 {
+            image_refs
+                .try_reserve_exact(f)
+                .map_err(|e| oom("image refs", e))?;
+            image_refs.resize(f, Ref::NULL);
+        }
         let mut children = Vec::new();
         children
             .try_reserve_exact(f)
             .map_err(|e| oom("children", e))?;
         children.resize(f, None);
         let mut children = children.into_boxed_slice();
-        init(&mut children);
+        let mut refs = refs.into_boxed_slice();
+        init(&mut refs, &mut children);
         Ok(MapInner {
             level,
             index,
             cell: Arc::new(BodyCell::new(
                 InnerBody {
-                    content_epoch: e,
-                    dirty: true,
-                    refs: refs.into_boxed_slice(),
+                    refs,
+                    image_refs: image_refs.into_boxed_slice(),
                     children,
                 },
                 poison,
@@ -577,22 +606,23 @@ impl<P: Primitives> CurrentMap<P> {
         })
     }
 
-    /// The root's id and level.
-    fn root(&self) -> Result<(InnerId, u8), StoreError> {
+    /// The root's id, level and image ref.
+    pub(crate) fn root(&self) -> Result<(InnerId, u8, Ref), StoreError> {
         self.root.lock().map(|r| *r).map_err(|_| poisoned("root"))
     }
 
-    /// Set the root.
-    fn set_root(&self, id: InnerId, level: u8) -> Result<(), StoreError> {
+    /// Set the root: its id, its level and its image ref.
+    fn set_root(&self, id: InnerId, level: u8, image: Ref) -> Result<(), StoreError> {
         self.root
             .lock()
-            .map(|mut r| *r = (id, level))
+            .map(|mut r| *r = (id, level, image))
             .map_err(|_| poisoned("root"))
     }
 
     /// Node `id`: a clone of its `Arc`, which keeps it alive whatever the
-    /// node list does.
-    fn inner(&self, id: InnerId) -> Result<Arc<MapInner<P>>, StoreError> {
+    /// node list does. The map phase (card A-3c-C-C) reaches a child
+    /// MapInner by the id its parent's `children` names.
+    pub(crate) fn inner(&self, id: InnerId) -> Result<Arc<MapInner<P>>, StoreError> {
         let inners = self.inners.lock().map_err(|_| poisoned("node list"))?;
         inners
             .get(
@@ -634,26 +664,33 @@ impl<P: Primitives> CurrentMap<P> {
             .map_err(|_| StoreError::Invalid("a map slot past usize".into()))
     }
 
-    /// Work 3.4: the level-1 MapInner that holds the MapLeaf `i`'s ref, or
-    /// `None` if the map does not cover `i` or the path to it lacks a
-    /// MapInner. One map latch at a time, none held while another is taken.
+    /// The MapInner at `stop` on the path to MapLeaf `i`, or `None` if the
+    /// map does not cover `i`, the path to it lacks a MapInner, or the root
+    /// is below `stop`. Work 3.4's `leaf_parent` is this at `stop` 1; card
+    /// A-3c-C-C's map phase and image refs use it for a MapInner's parent
+    /// and for the recorded root (`children[0]` from the current root). One
+    /// map latch at a time, none held while another is taken.
     /// `parked` is each latch's park report (card A-3c-B, Work 11), and every
     /// error is raised before a body is given back (Work 4). `checked` is
-    /// false only for the read-only diagnostic [`Pool::leaf_parent_id`],
-    /// which is not checked against the mark (Work 5).
-    fn leaf_parent(
+    /// false only for a read-only diagnostic, which is not checked against
+    /// the mark (Work 5).
+    pub(crate) fn ancestor(
         &self,
         i: u64,
+        stop: u8,
         parked: Parked<'_>,
         checked: bool,
     ) -> Result<Option<Arc<MapInner<P>>>, StoreError> {
-        let (mut id, level) = self.root().map_err(|e| self.raise(e))?;
+        let (mut id, level, _) = self.root().map_err(|e| self.raise(e))?;
         match self.geom.leaf_cover(level) {
             Some(cover) if i < cover => {}
             _ => return Ok(None),
         }
+        if stop > level {
+            return Ok(None);
+        }
         let mut level = level;
-        while level >= 2 {
+        while level > stop {
             let node = self.inner(id).map_err(|e| self.raise(e))?;
             let slot = self.slot(i, level).map_err(|e| self.raise(e))?;
             let child = node
@@ -672,16 +709,41 @@ impl<P: Primitives> CurrentMap<P> {
         self.inner(id).map(Some).map_err(|e| self.raise(e))
     }
 
+    /// Work 3.4: the level-1 MapInner that holds the MapLeaf `i`'s ref, or
+    /// `None` if the map does not cover `i` or the path to it lacks a
+    /// MapInner: [`Self::ancestor`] at level 1.
+    fn leaf_parent(
+        &self,
+        i: u64,
+        parked: Parked<'_>,
+        checked: bool,
+    ) -> Result<Option<Arc<MapInner<P>>>, StoreError> {
+        self.ancestor(i, 1, parked, checked)
+    }
+
     /// Work 3.5, the second step of §4.1's two-step write: set the MapLeaf
     /// `i`'s ref to `r` in its parent, and the ref it replaces. The latch
     /// acts for MapLeaf `i`; `parked` is its park report (card A-3c-B).
+    ///
+    /// Card A-3c-C-C, Work 5 (§4.4's last paragraph; S-STORE 7.26 §13 step
+    /// 2 and §4.4 item 3; Notes OP-C3): in the same hold of the MapInner's
+    /// latch that sets the ref, under the list's mutex (which nests inside
+    /// it), the call reads whether the list still names the superseded home
+    /// (`listed`, [`ImageList::names`]: the map phase's M5 decides a record
+    /// slot's release under this same latch, so a slot is freed once, by one
+    /// of them) and clears the pending mark of the list's records for the
+    /// MapLeaf ([`ImageList::clear_pending`]: the home a §5.2 write made and
+    /// whose ref it had yet to set is now the current home, which §4.4 item
+    /// 3 counts with the current map). The caller frees the old home by
+    /// [`SlotAlloc::supersede_mapleaf`]`(old, e, listed)`.
     pub(crate) fn set_mapleaf_ref(
         &self,
         i: u64,
         r: Ref,
-        e: u32,
         parked: Parked<'_>,
-    ) -> Result<Ref, StoreError> {
+        list: &ImageList<P>,
+        poison: &Poison<P>,
+    ) -> Result<(Ref, bool), StoreError> {
         let key = PageKey::MapLeaf(i);
         let parent = self.leaf_parent(i, parked, true)?.ok_or_else(|| {
             self.raise(StoreError::Invalid(format!(
@@ -692,7 +754,8 @@ impl<P: Primitives> CurrentMap<P> {
             .map_err(|_| self.raise(StoreError::Invalid("a map slot past usize".into())))?;
         // No touch check: a MapInner is never copied (§5.6 "When it
         // copies"). So nothing here can refuse once E6 has marked the
-        // MapLeaf written, except engine damage (a missing path or ref).
+        // MapLeaf written, except engine damage (a missing path or ref) or
+        // the list's own refusals, each raised under the latch.
         parent.cell.with(key, parked, true, |body| {
             let old = body
                 .refs
@@ -704,9 +767,9 @@ impl<P: Primitives> CurrentMap<P> {
                 .get_mut(j)
                 .ok_or_else(|| StoreError::Invalid("a map ref past the fanout".into()))?;
             *place = r;
-            body.dirty = true;
-            body.content_epoch = e;
-            Ok(old)
+            let listed = list.names(poison, i, old.slot)?;
+            list.clear_pending(poison, i)?;
+            Ok((old, listed))
         })
     }
 }
@@ -774,7 +837,7 @@ impl<H: File, P: Primitives> Pool<H, P> {
     /// [`StoreError::Poisoned`] if a mutex was poisoned.
     pub fn map_shape(&self) -> Result<MapShape, StoreError> {
         let cmap = self.cmap()?;
-        let (_, root_level) = cmap.root().map_err(|e| self.raise_own(e))?;
+        let (_, root_level, _) = cmap.root().map_err(|e| self.raise_own(e))?;
         let inners = cmap
             .inners
             .lock()
@@ -851,11 +914,22 @@ impl<H: File, P: Primitives> Pool<H, P> {
 
     /// Work 3.7, growth (S-STORE §4.1 "Growth", I-MAP-GROW): grow the map
     /// until the path to MapLeaf `leaf` exists, in the caller's own gated
-    /// operation `g` and before it makes the MapLeaf. A new level is made
+    /// operation `g`, before it makes the MapLeaf. A new level is made
     /// under the current root's latch only if the root is unchanged and
     /// still does not cover `leaf`; a MapInner is made under its parent's
     /// latch only if the parent's child is still null. One map latch at a
     /// time, top-down; no frame, no page read, no wait.
+    ///
+    /// Card A-3c-C-C, Work 1 (§4.1 "Growth": "A new MapInner has no image
+    /// ref; checkpoint `k+1` builds a level added in epoch `k+1` from its
+    /// children's image refs, the old root's among them"): **a new level
+    /// moves the old root's image ref**. Under the old root's latch and the
+    /// root mutex, the existing nesting, the new root is made with
+    /// `refs[0]` equal to the old root's image ref, whatever it is, and the
+    /// root tuple's image becomes `Ref::NULL`: the new root has none until
+    /// a map phase writes it, and the old root's, once set, lives in the new
+    /// root's first ref. A level-1 MapInner made here gets its MapLeafs'
+    /// image refs with it, null.
     ///
     /// [`HookPoint::GrowLocking`] fires before each MapInner's latch is
     /// taken, with the MapLeaf's key and no frame.
@@ -867,21 +941,27 @@ impl<H: File, P: Primitives> Pool<H, P> {
     ///
     /// # Errors
     /// [`StoreError::Invalid`] on a pool without write-back;
-    /// [`StoreError::OutOfMemory`] if a node cannot
+    /// [`StoreError::OutOfMemory`] if a node or its image refs cannot
     /// be allocated, nothing changed; [`StoreError::Poisoned`] if a mutex
     /// was poisoned; [`StoreError::Stopped`] once a failure was marked.
-    pub fn grow_map(&self, leaf: u64, g: &GateHold<'_, H, P>) -> Result<(), StoreError> {
+    /// Test `root_image_moves` (`tests/ck_map.rs`); mutants
+    /// ROOT-IMAGE-NOT-MOVED, GROW-NO-MOVE.
+    ///
+    /// `_g` is the caller's gate hold, under which the growth runs ("in that
+    /// restart's own gated operation", §4.1 "Growth"): since a MapInner
+    /// carries no content epoch (the module doc), nothing here reads its
+    /// epoch, and the parameter stays for the call's shape.
+    pub fn grow_map(&self, leaf: u64, _g: &GateHold<'_, H, P>) -> Result<(), StoreError> {
         // Work 5: before.
         self.poison.check()?;
         let raise = |e: StoreError| self.raise(e, Context::Operation);
         let cmap = self.cmap()?;
-        let e = g.epoch();
         let key = PageKey::MapLeaf(leaf);
         let parked = |at: PageKey| self.fire_wb(HookPoint::MapLatchParked, at, NO_FRAME);
 
         // A new level, repeated until the root covers `leaf`.
         loop {
-            let (rid, level) = cmap.root().map_err(raise)?;
+            let (rid, level, _) = cmap.root().map_err(raise)?;
             match cmap.geom.leaf_cover(level) {
                 Some(cover) if leaf < cover => break,
                 Some(_) => {}
@@ -899,7 +979,7 @@ impl<H: File, P: Primitives> Pool<H, P> {
                 // The root again, under the root's latch: whoever changed it
                 // held this same latch to.
                 let now = cmap.root().map_err(raise)?;
-                if now != (rid, level) {
+                if (now.0, now.1) != (rid, level) {
                     // Another thread grew the map first: go on from the new
                     // root.
                     return Ok(());
@@ -913,9 +993,13 @@ impl<H: File, P: Primitives> Pool<H, P> {
                     &cmap.geom,
                     level + 1,
                     0,
-                    e,
                     cmap.poison_clone(),
-                    |children| {
+                    |refs, children| {
+                        // The new level moves the old root's image ref
+                        // (§4.1): the new root's first ref is it.
+                        if let Some(first) = refs.first_mut() {
+                            *first = now.2;
+                        }
                         if let Some(first) = children.first_mut() {
                             *first = Some(rid);
                         }
@@ -923,12 +1007,12 @@ impl<H: File, P: Primitives> Pool<H, P> {
                 )
                 .map_err(raise)?;
                 let new = cmap.push(made).map_err(raise)?;
-                cmap.set_root(new, level + 1).map_err(raise)
+                cmap.set_root(new, level + 1, Ref::NULL).map_err(raise)
             })?;
         }
 
         // A MapInner, from the root down to level 2.
-        let (mut id, mut level) = cmap.root().map_err(raise)?;
+        let (mut id, mut level, _) = cmap.root().map_err(raise)?;
         while level >= 2 {
             let node = cmap.inner(id).map_err(raise)?;
             let slot = cmap.slot(leaf, level).map_err(raise)?;
@@ -950,17 +1034,14 @@ impl<H: File, P: Primitives> Pool<H, P> {
                         &cmap.geom,
                         level - 1,
                         leaf / span,
-                        e,
                         cmap.poison_clone(),
-                        |_| {},
+                        |_, _| {},
                     )
                     .map_err(raise)?;
                     let new = cmap.push(made).map_err(raise)?;
                     if let Some(place) = body.children.get_mut(slot) {
                         *place = Some(new);
                     }
-                    body.dirty = true;
-                    body.content_epoch = e;
                     Ok(new)
                 })
                 .map_err(raise)?;
@@ -986,8 +1067,9 @@ impl<H: File, P: Primitives> Pool<H, P> {
     ///
     /// # Errors
     /// [`StoreError::Invalid`] if the MapLeaf is not resident or the touch
-    /// check refuses (Work 6.4); [`StoreError::Poisoned`] if a mutex was
-    /// poisoned; [`StoreError::Stopped`] once a failure was marked.
+    /// check refuses (Work 3 of card A-3c-C-C: the mutation needs an epoch
+    /// copy); [`StoreError::Poisoned`] if a mutex was poisoned;
+    /// [`StoreError::Stopped`] once a failure was marked.
     pub(crate) fn set_entry_locked(&self, lpid: u64, r: Ref, e: u32) -> Result<Ref, StoreError> {
         let raise = |er: StoreError| self.raise(er, Context::Operation);
         let cmap = self.cmap()?;
@@ -999,8 +1081,10 @@ impl<H: File, P: Primitives> Pool<H, P> {
             ))));
         };
         let mut g = p.latch_exclusive()?;
-        // Raised under the MapLeaf's latch, before it is released.
-        touch_check(g.content_epoch(), g.is_dirty(), e).map_err(raise)?;
+        // Raised under the MapLeaf's latch, before it is released. The
+        // check names the MapLeaf's index (card A-3c-C-C, Work 3): the list's
+        // mutex is taken under this latch, which is a leaf's nest.
+        self.touch_check(i, g.content_epoch(), e)?;
         // A MapLeaf holds no §4.1 pin: its parent is a MapInner, outside the
         // pool.
         g.mark_dirty(e)?;
@@ -1011,6 +1095,246 @@ impl<H: File, P: Primitives> Pool<H, P> {
         drop(g);
         drop(p);
         Ok(old)
+    }
+
+    /// The touch check by §5.6 (card A-3c-C-C, Work 3; A-3c-F2 item 2), on
+    /// the MapLeaf `leaf`'s frame, whose content epoch is `content_epoch`,
+    /// for a mutation of its entries in epoch `e`: whether it may go on
+    /// without `write_guard`'s epoch copy (A-7a's). "It never copies a
+    /// MapInner" (§5.6 "When it copies"), so no MapInner mutation calls it.
+    /// S-STORE §5.6 "When it copies": "A MapLeaf whose content epoch is
+    /// `e − 1` is copied at its first mutation in epoch `e`, whether or not
+    /// its frame is dirty and whatever slot it was loaded from, unless the
+    /// map phase has taken that content for image `e − 1`". So:
+    /// - content epoch `e`: go on;
+    /// - above `e`: engine damage;
+    /// - `e − 1`: go on iff the image-record list says the map phase took
+    ///   the MapLeaf's content for image `e − 1` ([`ImageList::taken`], S-STORE
+    ///   7.26 §13 step 2's take: from a frame under its latch, from a slot
+    ///   under its MapInner's latch, "a writer's copy decision ... see[s] the
+    ///   take under [its] own latch", which is this frame's); else the
+    ///   mutation needs the copy and is `Invalid`;
+    /// - below `e − 1`: go on (the content's checkpoint took it).
+    ///
+    /// `dirty` no longer decides, which ends S1's A-3c clause (§15; SF-C10).
+    /// [`Pool::needs_epoch_copy`]'s MapLeaf branch answers `true` exactly
+    /// where this refuses for want of a copy. Test `taken_rules`
+    /// (`tests/ck_map.rs`); mutants TAKEN-NEVER, TOUCH-CHECK-DIRTY-ONLY.
+    ///
+    /// # Errors
+    /// [`StoreError::Invalid`] as above, raised;
+    /// [`StoreError::Internal`] or [`StoreError::Poisoned`] of the list,
+    /// raised; [`StoreError::Stopped`] once a failure was marked.
+    pub(crate) fn touch_check(
+        &self,
+        leaf: u64,
+        content_epoch: u32,
+        e: u32,
+    ) -> Result<(), StoreError> {
+        match content_epoch.cmp(&e) {
+            core::cmp::Ordering::Equal => Ok(()),
+            core::cmp::Ordering::Greater => Err(self.raise(
+                StoreError::Invalid(format!(
+                    "a map page's content epoch {content_epoch} is above the current epoch {e}"
+                )),
+                Context::Operation,
+            )),
+            core::cmp::Ordering::Less => {
+                if e.checked_sub(1) != Some(content_epoch) {
+                    // Below `e − 1`: its content's checkpoint took it.
+                    return Ok(());
+                }
+                if self
+                    .writeback()?
+                    .list
+                    .taken(&self.poison, leaf, content_epoch)?
+                {
+                    return Ok(());
+                }
+                Err(self.raise(
+                    StoreError::Invalid(format!(
+                        "this mutation of MapLeaf {leaf} needs write_guard's epoch copy (S-STORE \
+                         §5.6), A-7a's: content epoch {content_epoch}, epoch {e}, and the map \
+                         phase has not taken that content for image {content_epoch}"
+                    )),
+                    Context::Operation,
+                ))
+            }
+        }
+    }
+
+    /// The image ref of the map page at `(level, index)` (card A-3c-C-C, Work
+    /// 1; §4.1: "the ref with which the newest image names it"): level 0 from
+    /// its level-1 parent's image refs, `image_refs[index mod f]`; level ≥ 1
+    /// from its parent's `refs[index mod f]`, or the root tuple's for the
+    /// root; [`Ref::NULL`] for a page that does not exist (a MapLeaf beyond
+    /// the root's cover or under no MapInner, a MapInner the map does not
+    /// hold) and for one the map phase has not written. A diagnostic, not
+    /// checked against the mark (card A-3c-B, Work 5); its errors are raised.
+    /// Test `image_refs_set` (`tests/ck_map.rs`); mutants IMAGE-REF-UNSET,
+    /// ROOT-IMAGE-NOT-MOVED, GROW-NO-MOVE.
+    ///
+    /// # Errors
+    /// [`StoreError::Invalid`] on a pool without write-back or for a position
+    /// past a `u64`; [`StoreError::Poisoned`] if a mutex was poisoned; each
+    /// raised.
+    pub fn image_ref(&self, level: u8, index: u64) -> Result<Ref, StoreError> {
+        let none = |_at: PageKey| {};
+        self.image_ref_with(level, index, &none, false)
+    }
+
+    /// [`Pool::image_ref`] as store code reads it (card A-3c-C-C, Work 6's
+    /// M3.3 and M6): checked against the mark by every map latch it takes,
+    /// with the pool's park report, and raised as a checkpoint step's.
+    pub(crate) fn image_ref_checked(&self, level: u8, index: u64) -> Result<Ref, StoreError> {
+        let parked = |at: PageKey| self.fire_wb(HookPoint::MapLatchParked, at, NO_FRAME);
+        self.image_ref_with(level, index, &parked, true)
+            .map_err(|e| self.raise(e, Context::Operation))
+    }
+
+    /// [`Pool::image_ref`]'s body, with the latch takes checked or not.
+    fn image_ref_with(
+        &self,
+        level: u8,
+        index: u64,
+        none: &dyn Fn(PageKey),
+        checked: bool,
+    ) -> Result<Ref, StoreError> {
+        let raise = |er: StoreError| self.raise_own(er);
+        let cmap = self.cmap()?;
+        if level == 0 {
+            let parent = cmap.ancestor(index, 1, none, checked).map_err(raise)?;
+            return match parent {
+                None => Ok(Ref::NULL),
+                Some(parent) => {
+                    let j = usize::try_from(index % cmap.fanout())
+                        .map_err(|_| raise(StoreError::Invalid("a map slot past usize".into())))?;
+                    parent
+                        .cell
+                        .with(PageKey::MapLeaf(index), none, checked, |body| {
+                            Ok(body.image_refs.get(j).copied().unwrap_or(Ref::NULL))
+                        })
+                }
+            };
+        }
+        let (_, root_level, root_image) = cmap.root().map_err(raise)?;
+        if level == root_level {
+            // The root is the MapInner at index 0 of its level.
+            return Ok(if index == 0 { root_image } else { Ref::NULL });
+        }
+        if level > root_level {
+            return Ok(Ref::NULL);
+        }
+        let span = cmap
+            .geom
+            .leaf_cover(level)
+            .ok_or_else(|| raise(StoreError::Invalid("a map level past u64's cover".into())))?;
+        // The first MapLeaf the MapInner covers is on the path to its parent.
+        let leaf = index
+            .checked_mul(span)
+            .ok_or_else(|| raise(StoreError::Invalid("a map index past u64".into())))?;
+        let parent = cmap
+            .ancestor(leaf, level + 1, none, checked)
+            .map_err(raise)?;
+        match parent {
+            None => Ok(Ref::NULL),
+            Some(parent) => {
+                let c = usize::try_from(index % cmap.fanout())
+                    .map_err(|_| raise(StoreError::Invalid("a map slot past usize".into())))?;
+                parent
+                    .cell
+                    .with(PageKey::MapLeaf(leaf), none, checked, |body| {
+                        Ok(body.refs.get(c).copied().unwrap_or(Ref::NULL))
+                    })
+            }
+        }
+    }
+
+    /// Set the image ref of the MapInner at `(level, index)`, `level ≥ 1`, to
+    /// `r` (card A-3c-C-C, Work 6's M3.3; §13 step 2: "Once it has written a
+    /// page, the map phase sets the page's image ref to the new ref"): where
+    /// it lives (§4.1; the module doc's rule on image refs). The root's is
+    /// set in the root tuple under the root mutex, and that hold is taken
+    /// under the root's own latch after the root was re-read to be that
+    /// MapInner, since a growth moves a root's image ref under the same two
+    /// (the existing nesting); a growth that added a level meanwhile has
+    /// moved it into the new root's `refs[0]`, and this goes there instead.
+    /// Any other MapInner's is set in its parent's `refs[index mod f]` under
+    /// the parent's latch, since positions count from the leaf level and
+    /// never change. One map latch at a time.
+    ///
+    /// # Errors
+    /// [`StoreError::Invalid`] or [`StoreError::Internal`] where the map holds
+    /// no such MapInner or its parent (engine damage); [`StoreError::Poisoned`]
+    /// if a mutex was poisoned; each raised as a checkpoint step's before the
+    /// latch it was found under is released; [`StoreError::Stopped`] once a
+    /// failure was marked.
+    pub(crate) fn set_image_ref(&self, level: u8, index: u64, r: Ref) -> Result<(), StoreError> {
+        let raise = |er: StoreError| self.raise(er, Context::Operation);
+        let cmap = self.cmap()?;
+        let parked = |at: PageKey| self.fire_wb(HookPoint::MapLatchParked, at, NO_FRAME);
+        loop {
+            let (rid, root_level, _) = cmap.root().map_err(raise)?;
+            if level == root_level {
+                if index != 0 {
+                    return Err(raise(StoreError::Internal(format!(
+                        "the page map's root is at level {level} and no MapInner of that level \
+                         has index {index} (S-STORE §4.1)"
+                    ))));
+                }
+                let node = cmap.inner(rid).map_err(raise)?;
+                let mut set = false;
+                node.cell
+                    .with(PageKey::MapLeaf(0), &parked, true, |_body| {
+                        // The root again, under its latch.
+                        let now = cmap.root().map_err(raise)?;
+                        if (now.0, now.1) == (rid, level) {
+                            cmap.set_root(rid, level, r).map_err(raise)?;
+                            set = true;
+                        }
+                        Ok(())
+                    })?;
+                if set {
+                    return Ok(());
+                }
+                // The root moved under the latch request: the image ref now
+                // lives in the new root's first ref.
+                continue;
+            }
+            if level > root_level {
+                return Err(raise(StoreError::Internal(format!(
+                    "no MapInner of the page map is at level {level}: the root is at {root_level}"
+                ))));
+            }
+            let span = cmap
+                .geom
+                .leaf_cover(level)
+                .ok_or_else(|| raise(StoreError::Invalid("a map level past u64's cover".into())))?;
+            let leaf = index
+                .checked_mul(span)
+                .ok_or_else(|| raise(StoreError::Invalid("a map index past u64".into())))?;
+            let parent = cmap
+                .ancestor(leaf, level + 1, &parked, true)?
+                .ok_or_else(|| {
+                    raise(StoreError::Internal(format!(
+                        "the MapInner at ({level}, {index}) has no parent in the page map \
+                         (S-STORE §4.1)"
+                    )))
+                })?;
+            let c = usize::try_from(index % cmap.fanout())
+                .map_err(|_| raise(StoreError::Invalid("a map slot past usize".into())))?;
+            return parent
+                .cell
+                .with(PageKey::MapLeaf(leaf), &parked, true, |body| {
+                    let place = body
+                        .refs
+                        .get_mut(c)
+                        .ok_or_else(|| StoreError::Invalid("a map ref past the fanout".into()))?;
+                    *place = r;
+                    Ok(())
+                })
+                .map_err(raise);
+        }
     }
 
     /// [`Pool::set_entry_locked`] for A-4b's free (§4.2 "Freeing"; A-3a

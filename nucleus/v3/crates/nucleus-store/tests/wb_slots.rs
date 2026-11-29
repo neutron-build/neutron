@@ -19,6 +19,7 @@ use nucleus_env::File;
 use nucleus_store::StoreError;
 use nucleus_store::buf::{EvictOutcome, FrameId, FrameState, Hold, PageKey, Pool};
 use nucleus_store::sync::StdPrimitives;
+use wb_support::ckpt::s3_touch_leaves;
 use wb_support::drive::{
     evict, evict_if_resident, evict_out, s1_flip, s3_free, s3_new_page, s3_release, s3_touch,
 };
@@ -244,6 +245,11 @@ fn free_safe_fixture() -> Result<FreeSafe, StoreError> {
     }
     assert_eq!(s1_flip(&pool)?, 2);
     lock(&oracle).flip();
+    // Card A-3c-C-C, Work 8: each eviction of phase 2 sets an entry in a
+    // MapLeaf at content epoch `e − 1`, which the touch check refuses until
+    // the map phase has taken it (§5.6): the three MapLeafs are pre-touched
+    // first, three copies and no claim at `F` 18, `R` 3.
+    s3_touch_leaves(&pool, &[0, 1, 2])?;
     // Phase 2.
     let keeps: Vec<_> = (0..3u64)
         .map(|i| pin(&pool, mapleaf(i), &Hold::nothing()))

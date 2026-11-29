@@ -1,10 +1,9 @@
-//! Step 2's data phase (card A-3c-C-B, Work 6; S-STORE §13 step 2, its data
-//! phase; §5.3 "Why latching cannot deadlock"; §4.4; §9.2): the phase of the
-//! checkpoint that writes every page's epoch-`k` content that is not already
-//! at a slot the image map will reference, and lists each write in the
-//! image-record list, so that the map phase (card A-3c-C-C) builds image
-//! `k`'s map from it. The map phase, the image refs and S2's read-back are
-//! A-3c-C-C's.
+//! Step 2 (card A-3c-C-B, Work 6, and card A-3c-C-C, Work 6; S-STORE §13
+//! step 2, its data phase and its map phase; §4.1; §5.3 "Why latching cannot
+//! deadlock"; §4.4; §9.2): the phase of the checkpoint that writes every
+//! page's epoch-`k` content that is not already at a slot the image map will
+//! reference, lists each write in the image-record list, and then builds
+//! image `k`'s map from that list and the image refs.
 //!
 //! Invariants owned here, each rule quoting S-STORE §13 step 2:
 //! - **D1, the frames, first** ("every page other than a map page whose
@@ -42,7 +41,7 @@
 //!   waits for a claim or an install that holds it; a copy of an LPID page
 //!   with content epoch `≤ k` is written and listed, and its frame goes back
 //!   to the reserve. "A copy is never adopted (its page was mutated in epoch
-//!   `k+1`)." A map page's copy is the map phase's (A-3c-C-C). Tests
+//!   `k+1`)." A map page's copy is the map phase's (M4 (i)). Tests
 //!   `data_phase_copies`; mutants DATA-PHASE-ADOPTS-COPY,
 //!   DATA-PHASE-SKIPS-COPIES, DATA-PHASE-WRITES-MAP-COPY.
 //! - **Every write of epoch-`k` content appends its record before the frame's
@@ -58,17 +57,124 @@
 //!
 //! Tests `data_phase_writes_and_adopts`, `data_phase_copies`,
 //! `data_phase_skips_listed`.
+//!
+//! # The map phase (card A-3c-C-C, Work 6)
+//!
+//! [`Pool::step2_map`], run by the checkpointer holding nothing after
+//! [`Pool::step2_data`]. Each step quotes S-STORE §13 step 2:
+//! - **M0, the drain.** "then the **map phase**, once the data phase has
+//!   ended and no write of epoch-`k` content is in flight, whether a claim
+//!   (§5.6), a §5.2 previous-epoch victim or a data-phase write: it waits on
+//!   each such write's latched frame, holding no latch, so the list is
+//!   complete when it starts, and an append for a page other than a map page
+//!   after it has started is an engine invariant violation". The register is
+//!   copied into the map phase's buffer ([`ImageList::begin_map_phase`]);
+//!   each entry of the copy is visited, an empty one skipped, since a write
+//!   that leaves empties its entry in place and a registration takes the
+//!   first empty one; an ordinary frame is pinned and latched, blocking, and
+//!   both dropped, and a reserve frame is latched, blocking, and released.
+//!   Once every entry is drained the phase starts
+//!   ([`ImageList::start_map`]), and only from there is an `Lpid` append
+//!   refused: the append of a previous-epoch victim or a claim in flight at
+//!   the drain is accepted (amendment RW-1). The checkpointer holds nothing
+//!   but, briefly, one pin. Mutants DRAIN-STOPS-AT-HOLE,
+//!   STARTED-BEFORE-DRAIN.
+//! - **M1, the records.** [`ImageList::sort`].
+//! - **M2, the root.** "The built page is written to a fresh slot, and that
+//!   slot is recorded in its parent's buffer, up to the root that step 0
+//!   recorded (§4.1 "Growth"); a level added in epoch `k+1` is not part of
+//!   image `k`": from the current root, `children[0]` is followed down to
+//!   `(L_k, 0)`.
+//! - **M3, the walk.** "in post-order (children before their parent)": for
+//!   a MapInner at level ≥ 2 each child MapInner the body names is walked; at
+//!   level 1 each slot is a MapLeaf, M4 then M5. **M3.1**: under the
+//!   MapInner's latch its buffer is initialised at `(L, j)` for image `k` and
+//!   each ref is set "from its children's image refs (§4.1), never from a
+//!   MapInner's epoch-`k` content", at level 1 the MapLeafs' image refs
+//!   "never from a level-1 MapInner's current refs: those name its MapLeafs'
+//!   current homes". **M3.3**: "each MapInner a child of which it writes" is
+//!   written, and so is a MapInner with no image ref that is the recorded
+//!   root or whose buffer holds a non-null ref (a level-1 MapInner with no
+//!   image ref and only null children's refs is not written: its subtree
+//!   maps nothing in image `k`; Notes OP-C4); "Once it has written a page,
+//!   the map phase sets the page's image ref to the new ref; a page it does
+//!   not write keeps its image ref, which image `k` names too". Written or
+//!   not, the page is marked built ([`ImageList::mark_built`]).
+//! - **M4, a MapLeaf's source.** "Its source is decided under that source's
+//!   latch and re-checked": (i) its epoch copy, latched, re-checked under the
+//!   reserve's mutex to be that key's `Copy`, read, detached under the copy's
+//!   latch, the latch released, the frame returned to the reserve "only after
+//!   it has released that latch and before it latches its next source"; (ii)
+//!   its frame, latched, at content epoch `≤ k` read and taken under the
+//!   latch, at `k+1` noted (`seen_newer`: "every later frame of it is at
+//!   `k+1` or above"), a load in flight waited for holding nothing; (iii)
+//!   the copy again, only after (ii) found `k+1`; (iv) the list's record for
+//!   it; else (v) its epoch-`k` home (S-STORE 7.26, SF-C8): "its current
+//!   home, if that home's ref carries an epoch at most `k` and the MapLeaf
+//!   either has no image ref or has one whose epoch is lower than that home's
+//!   ref's; otherwise its image ref's slot (§4.1)". (iv) and (v) are chosen
+//!   under the MapInner's latch, with the MapLeaf out of the page table
+//!   unless `seen_newer`; the slot is read holding no latch; and under that
+//!   latch again the re-check is made in its order (S-STORE 7.26, SF-C9 with
+//!   its gate's R-1 and R-2): the table holds no frame of the MapLeaf, the
+//!   reserve's index no copy of it, [`HookPoint::MapRecheckLooked`], then
+//!   unless the base is a record the list no record for it, and for a
+//!   current-home base that the MapLeaf's ref is unchanged field for field;
+//!   on any failure the read is discarded and the source decided again. The
+//!   take is made under that latch once the re-check passes, and the read is
+//!   `page::verify`ed with its position's id. A MapLeaf with no base is taken
+//!   in the hold of the latch that chose, once the reserve's and the list's
+//!   looks find nothing: "has no epoch-`k` content and is not part of image
+//!   `k`". Mutants TAKEN-BEFORE-READ, SLOT-NO-RECHECK, RECHECK-IGNORES-RECORD,
+//!   RECHECK-RECORD-FIRST, NULL-BASE-UNCHECKED, EPOCH-K-HOME-CURRENT.
+//! - **M5, which MapLeafs are written.** "each MapLeaf whose epoch-`k`
+//!   content has content epoch `k`, or for one of whose entries the list
+//!   holds a record": built "from its epoch-`k` content, with the list's
+//!   records for its entries applied", written to a fresh slot with header
+//!   epoch `k`, and under the MapInner's latch its image ref is set, it is
+//!   marked built, and "a slot the list records for a map page it rewrites
+//!   leaves §4.4 item 2 once the new one is written; it is reusable only if
+//!   no other reference of §4.4 holds it, since it may be the page's current
+//!   home, or the home that a §5.2 write of the page's frame has made and
+//!   whose parent ref that write has yet to set ... the map phase decides
+//!   this under the MapInner's latch, which that write takes to set the ref,
+//!   and frees no such home (mutant PENDING-HOME-FREED)": every record of the
+//!   key whose slot is neither the current ref nor pending is released
+//!   through [`SlotAlloc::free_rewritten`]. Mutants IMAGE-REF-UNSET,
+//!   MAP-LIST-SLOT-NOT-FREED, MAP-HOME-SLOT-FREED, M5-FREES-ONE-RECORD,
+//!   PENDING-HOME-FREED.
+//! - **M6, the end.** "The map phase never makes a slot a map page's current
+//!   home: only a write of the page's live frame does": no current ref, no
+//!   frame's dirtiness and no LPID entry is changed. The recorded root's ref
+//!   is its written ref or its image ref ("image `k` has no root" is an
+//!   engine invariant violation), the list is closed, and
+//!   [`ImageMapRoot`] is returned. The map phase "holds at most one latch at
+//!   a time", and every error is raised before the latch, pin or mutex it
+//!   occurs under is released.
+//!
+//! Tests in `tests/ck_map.rs`: `map_phase_basic`, `image_refs_set`,
+//! `taken_rules`, `taken_after_read`, `map_dirty_mapleaf_home`,
+//! `mapleaf_home_freed`, `listed_home_kept`, `map_frees_rewritten_list_slot`,
+//! `root_image_moves`, `map_inner_from_image_refs`, `map_refuses_after_abandon`,
+//! `recheck_sees_record`, `recheck_order`, `null_base_rechecked`,
+//! `pending_home_kept`, `record_after_take_refused`,
+//! `drain_waits_for_inflight_victim`.
 
 use nucleus_env::File;
 
+use super::alloc::{AllocSeam, boxed_slice, reserve_exact};
+use super::cmap::{MapInner, Parked};
 use super::frame::{FrameId, FrameState};
+use super::gate::ImageRoot;
 use super::imagelist::ImageKey;
 use super::key::PageKey;
 use super::pool::{HookPoint, Pool};
-use super::sync::Primitives;
-use super::wb::{Hold, NO_KEY};
+use super::sizing::PoolSizing;
+use super::sync::{Arc, Primitives, StdPrimitives};
+use super::wb::{Hold, NO_FRAME, NO_KEY};
+use crate::map::{self, Radix};
 use crate::meta::Ref;
-use crate::page;
+use crate::page::{self, Kind};
 use crate::poison::Context;
 use crate::store::StoreError;
 
@@ -81,6 +187,180 @@ pub struct DataPhase {
     pub adopted: u64,
     /// The epoch copies D2 wrote.
     pub copies_written: u64,
+}
+
+/// What [`Pool::step2_map`] returns (card A-3c-C-C, Work 6; §13 step 2:
+/// "up to the root that step 0 recorded"): image `k`'s map root, as S2's
+/// read-back reads the image from it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImageMapRoot {
+    /// The image: `k`, the epoch the flip closed.
+    pub image: u32,
+    /// The root's level, which step 0 recorded (§13 step 0 item 2).
+    pub level: u8,
+    /// The root's ref in image `k`: the page the map phase wrote, or the
+    /// root's image ref when it wrote none.
+    pub root: Ref,
+}
+
+/// How many radix levels the deepest radix a `u64` LPID allows at `fanout`
+/// has (card A-3c-C-C, Work 6's buffers; S-STORE §5.7: "one map page's
+/// buffer per radix level, for the deepest radix a `u64` LPID allows";
+/// R-1-memory §5.1: "`L` is the map's radix depth for a `u64` LPID: 9, 8,
+/// 7, 6 and 6 at 4, 8, 16, 32 and 64 KiB pages"): the least `n ≥ 1` with
+/// `fanout^n ≥ 2^64`, since a MapLeaf's index for a `u64` LPID is below
+/// `2^64 / fanout` and a root at level `n − 1` covers `fanout^(n−1)` indexes.
+/// The buffers are levels `0..n`.
+pub(crate) fn map_levels(fanout: u64) -> usize {
+    let mut n = 1usize;
+    let mut cover = Some(fanout);
+    while let Some(c) = cover {
+        n += 1;
+        cover = c.checked_mul(fanout);
+    }
+    n
+}
+
+/// The map phase's buffers (card A-3c-C-C, Work 6 and Limit 5; S-STORE §5.7:
+/// "one map page's buffer per radix level, for the deepest radix a `u64`
+/// LPID allows; reserved at open (R-1), so a checkpoint allocates none of
+/// it"; R-1-memory §5.1): one page per level, `buf[L]`, made at construction
+/// through the allocation seam in the write-back constructors, and the
+/// drain's copy of the in-flight register (`threads + 1` entries, made the
+/// same way). Nothing here allocates again.
+pub(crate) struct MapBuffers {
+    /// One page per radix level: the page at level `L` is built in
+    /// `pages[L]`.
+    pages: Vec<Box<[u8]>>,
+    /// M0's copy of the register, which the drain walks.
+    register: Box<[Option<FrameId>]>,
+}
+
+impl MapBuffers {
+    /// The buffers of a pool with `page_size`-byte pages, the map's fanout
+    /// `fanout` and the sizing `sizing` (card A-3c-C-C, Limit 5): every
+    /// page through [`boxed_slice`], so a failed reservation is 53200 and
+    /// nothing is allocated while the seam's flag is set. The pool does not
+    /// exist yet, so the flag cannot be. Nothing here marks.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::OutOfMemory`] (53200) if an allocation fails;
+    /// [`StoreError::Invalid`] if a size does not fit this target.
+    pub(crate) fn new(
+        page_size: usize,
+        fanout: u64,
+        sizing: &PoolSizing,
+    ) -> Result<MapBuffers, StoreError> {
+        let seam: AllocSeam<StdPrimitives> = AllocSeam::new();
+        let invalid = |what: &str| StoreError::Invalid(format!("map phase's buffers: {what}"));
+        let levels = map_levels(fanout);
+        let mut pages: Vec<Box<[u8]>> = Vec::new();
+        reserve_exact(&mut pages, levels, &seam)?;
+        for _ in 0..levels {
+            pages.push(boxed_slice(page_size, 0u8, &seam)?);
+        }
+        let entries = usize::try_from(sizing.threads)
+            .map_err(|_| invalid("a thread count past usize"))?
+            .checked_add(1)
+            .ok_or_else(|| invalid("a register size past usize"))?;
+        let register = boxed_slice(entries, None, &seam)?;
+        Ok(MapBuffers { pages, register })
+    }
+
+    /// The buffer of the page at `level`.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Invalid`] if `level` is past the deepest radix.
+    pub(crate) fn page(&mut self, level: u8) -> Result<&mut [u8], StoreError> {
+        let levels = self.pages.len();
+        self.pages
+            .get_mut(usize::from(level))
+            .map(|page| page.as_mut())
+            .ok_or_else(|| {
+                StoreError::Invalid(format!(
+                    "a map page at level {level} has no buffer: the deepest radix a u64 LPID \
+                     allows has {levels} levels (S-STORE §5.7)"
+                ))
+            })
+    }
+
+    /// The drain's copy of the register, which [`super::imagelist::ImageList::begin_map_phase`]
+    /// fills.
+    pub(crate) fn register(&mut self) -> &mut [Option<FrameId>] {
+        self.register.as_mut()
+    }
+}
+
+/// Where a MapLeaf's epoch-`k` content was read from (M4), into `buf[0]`,
+/// and the content epoch it carries.
+enum Source {
+    /// Its frame, under the frame's latch, at content epoch `ce`.
+    Frame { ce: u32 },
+    /// Its epoch copy, under the copy's latch, at content epoch `ce`.
+    Copy { ce: u32 },
+    /// A slot the re-check passed: the list's record, its current home or
+    /// its image ref, read and `page::verify`ed against `base`.
+    Slot(Ref),
+}
+
+impl Source {
+    /// The content epoch of the bytes in `buf[0]`.
+    fn content_epoch(&self) -> u32 {
+        match *self {
+            Source::Frame { ce } | Source::Copy { ce } => ce,
+            Source::Slot(base) => base.epoch,
+        }
+    }
+}
+
+/// Which slot M4 chose under the MapInner's latch (S-STORE 7.26 §13 step 2):
+/// the re-check's looks depend on it ("then, unless the base is a record,
+/// that the list holds no record for the MapLeaf ... and, for its current
+/// home, that the MapLeaf's ref is unchanged, field for field").
+#[derive(Clone, Copy)]
+enum Base {
+    /// The list's record for the MapLeaf (iv).
+    Record,
+    /// Its current home, which the re-check finds unchanged (v).
+    Current(Ref),
+    /// Its image ref's slot (v).
+    Image,
+}
+
+/// The walk's fixed inputs (M3): the image being built and the level its
+/// root is at, which step 0 recorded (§13 step 0 item 2).
+#[derive(Clone, Copy)]
+struct Walk {
+    /// The image: `k`, the epoch the flip closed.
+    k: u32,
+    /// The level step 0 recorded: the walk starts at the recorded root
+    /// `(l_k, 0)`.
+    l_k: u8,
+}
+
+/// A MapLeaf's place in the walk (M4 and M5): its level-1 MapInner, its
+/// index and its slot there.
+struct LeafSlot<'a, P: Primitives> {
+    /// The level-1 MapInner that holds its refs.
+    parent: &'a Arc<MapInner<P>>,
+    /// The MapLeaf's index.
+    i: u64,
+    /// Its slot in the MapInner.
+    c: usize,
+}
+
+/// What the hold of the MapInner's latch that chose a slot decided.
+enum Choice {
+    /// The table holds a frame of the MapLeaf: back to (ii).
+    Frame,
+    /// The source is decided again from (i).
+    Again,
+    /// The MapLeaf has no epoch-`k` content, and was taken.
+    None,
+    /// The slot `Ref` through `Base` is the source to read.
+    Slot(Ref, Base),
 }
 
 impl<H: File, P: Primitives> Pool<H, P> {
@@ -266,7 +546,7 @@ impl<H: File, P: Primitives> Pool<H, P> {
     /// LPID page with content epoch `≤ k` is written, listed, and its frame
     /// goes back to the reserve, never adopted. A map page's copy, `Free`,
     /// `Claiming`, `Taken` or `Detached` is let go: it is the map phase's
-    /// (A-3c-C-C) or another thread's.
+    /// (M4 (i)) or another thread's.
     fn step2_copy(&self, index: u32, k: u32, out: &mut DataPhase) -> Result<(), StoreError> {
         let raise = |er: StoreError| self.raise(er, Context::Operation);
         let f = self.reserve_id(index);
@@ -326,6 +606,631 @@ impl<H: File, P: Primitives> Pool<H, P> {
         self.reserve_unlatch(index, held)?;
         self.reserve_free(index)?;
         out.copies_written = out.copies_written.saturating_add(1);
+        Ok(())
+    }
+
+    /// Step 2's **map phase** (card A-3c-C-C, Work 6; S-STORE §13 step 2):
+    /// run by the checkpointer holding nothing, after [`Pool::step2_data`],
+    /// for image `k = epoch − 1`, the image the last flip opened the list
+    /// for and recorded the root's level for. M0 drains the writes of
+    /// epoch-`k` content in flight, M1 sorts the list, M2 finds the root
+    /// step 0 recorded, M3 walks it in post-order (M4 decides each MapLeaf's
+    /// source, M5 writes the MapLeafs and M3.3 the MapInners, setting image
+    /// refs), and M6 returns the root's ref and closes the list. The module
+    /// doc states each step with its quote. The map phase never changes a
+    /// current ref, a frame's dirtiness or an LPID entry, and holds at most
+    /// one latch at a time.
+    ///
+    /// Card A-3c-B, Work 3.5: the thin wrapper over
+    /// [`Pool::step2_map_inner`]; a call that fails on a marked store
+    /// broadcasts before it returns, since its thread then holds nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Internal`] unless the flip recorded image `k`'s root,
+    /// the list is open for `k` and no stand-in flip abandoned an image
+    /// (§15 S1), for two map phases at once, where a path of the map is
+    /// missing or image `k` has no root, and for the list's refusals;
+    /// [`StoreError::Invalid`] on a pool built with [`Pool::new`] or for a
+    /// page whose position has no id;
+    /// [`StoreError::Corrupt`] (XX001) for a source slot whose page fails
+    /// §3.3, raised as a checkpoint step's, so it poisons;
+    /// [`StoreError::Env`] (58030) if a read or a write fails, raised as a
+    /// checkpoint step's; [`StoreError::OutOfMemory`] if the slot allocator
+    /// cannot grow; [`StoreError::Poisoned`] if a mutex or a latch was
+    /// poisoned; [`StoreError::Stopped`] once a failure was marked.
+    pub fn step2_map(&self) -> Result<ImageMapRoot, StoreError> {
+        let out = self.step2_map_inner();
+        self.after_nothing(&Hold::nothing(), out)
+    }
+
+    /// [`Pool::step2_map`]'s body: M0 to M6. Every error is raised with
+    /// [`Context::Operation`], a checkpoint step's (§9.2), before the latch,
+    /// pin or mutex it occurs under is released.
+    fn step2_map_inner(&self) -> Result<ImageMapRoot, StoreError> {
+        let raise = |e: StoreError| self.raise(e, Context::Operation);
+        // As D0: the mark, then the image and the list.
+        self.poison.check()?;
+        let e = self.epoch().map_err(raise)?;
+        let k = e.checked_sub(1).ok_or_else(|| {
+            raise(StoreError::Internal(
+                "the epoch is 0, where §1 starts it at 1".into(),
+            ))
+        })?;
+        let Some(ImageRoot { image, level }) = self.image_root().map_err(raise)? else {
+            return Err(raise(StoreError::Internal(
+                "step 2's map phase run while no flip recorded an image root (S-STORE §13 step 0 \
+                 item 2)"
+                    .into(),
+            )));
+        };
+        if image != k {
+            return Err(raise(StoreError::Internal(format!(
+                "step 2's map phase run for image {k} while the last flip recorded image \
+                 {image}'s root (S-STORE §13)"
+            ))));
+        }
+        let wb = self.writeback().map_err(raise)?;
+        let open_for = wb.list.info(&self.poison).map_err(raise)?.image;
+        if open_for != Some(k) {
+            return Err(raise(StoreError::Internal(format!(
+                "step 2's map phase run while the image-record list is open for {open_for:?}, not \
+                 for image {k} (S-STORE §13 step 0 item 2 opens it)"
+            ))));
+        }
+        if wb.list.map_info(&self.poison).map_err(raise)?.abandoned {
+            return Err(raise(StoreError::Internal(
+                "step 2's map phase run in a store where a stand-in flip abandoned an image: an \
+                 image after one a stand-in flip abandoned is never built (S-STORE §15 S1, §13 \
+                 step 2's epoch-`k` home)"
+                    .into(),
+            )));
+        }
+        // The map phase's buffers, borrowed for the phase's life: at most one
+        // checkpoint runs at a time (§13), so a second borrower is damage.
+        let mut buffers = match wb.map_buf.try_lock().map_err(|p| {
+            raise(StoreError::Poisoned(format!(
+                "the map phase's buffers: {p}"
+            )))
+        })? {
+            Some(buffers) => buffers,
+            None => {
+                return Err(raise(StoreError::Internal(
+                    "two map phases at once (S-STORE §13: at most one checkpoint runs at a time)"
+                        .into(),
+                )));
+            }
+        };
+        let parked = |at: PageKey| self.fire_wb(HookPoint::MapLatchParked, at, NO_FRAME);
+
+        // M0, the drain: the register is copied, then each frame whose
+        // write of epoch-`k` content was in flight is latched, blocking, so
+        // the write, whose record precedes its latch's release, is complete.
+        // Every entry of the copy is visited, an empty one skipped: a write
+        // that leaves empties its entry in place and a registration takes the
+        // first empty one, so an in-flight write can sit past a hole
+        // (amendment RW-1).
+        wb.list
+            .begin_map_phase(&self.poison, buffers.register())
+            .map_err(raise)?;
+        self.fire_wb(HookPoint::MapPhaseStarted, NO_KEY, NO_FRAME);
+        let reserve = self.reserve_frames();
+        // The register's copy is walked in place: the drain allocates nothing.
+        for f in buffers.register().iter().flatten() {
+            self.fire_wb(HookPoint::MapDrainWait, NO_KEY, *f);
+            if reserve.contains(&f.0) {
+                // A reserve frame: a claim's, whose latch it holds until its
+                // record is appended and it answers the frame.
+                let index = f.0 - reserve.start;
+                let held = self
+                    .own(self.latch(*f))?
+                    .exclusive(self, || self.fire_wb(HookPoint::LatchQueued, NO_KEY, *f))
+                    .map_err(raise)?;
+                self.fire_wb(HookPoint::ReserveLatched, NO_KEY, *f);
+                self.reserve_unlatch(index, held)?;
+            } else if let Some(p) = self.pin_frame(*f).map_err(raise)? {
+                let g = p.latch_exclusive().map_err(raise)?;
+                drop(g);
+                drop(p);
+            }
+        }
+        // Every entry is drained, so the list is complete: the map phase
+        // starts here (amendment RW-1). An append in flight at the drain was
+        // accepted; from here an `Lpid` append is an engine invariant
+        // violation, and after the data phase no epoch-`k` LPID write can
+        // begin: D1 left no dirty frame of content epoch `≤ k` not in
+        // flight, and D2 left no LPID copy.
+        wb.list.start_map(&self.poison).map_err(raise)?;
+
+        // M1, the records.
+        wb.list.sort(&self.poison).map_err(raise)?;
+
+        // M2, the root step 0 recorded: `children[0]` from the current root
+        // down `L − L_k` levels, which is the MapInner at `(L_k, 0)` on the
+        // path to MapLeaf 0. A level added in epoch `k+1` is not walked.
+        let recorded = wb
+            .cmap
+            .ancestor(0, level, &parked, true)
+            .map_err(raise)?
+            .ok_or_else(|| {
+                raise(StoreError::Internal(format!(
+                    "the page map's root is below level {level}, which the flip recorded for \
+                     image {k} (S-STORE §13 step 0 item 2)"
+                )))
+            })?;
+
+        // M3, the walk, in post-order, from the recorded root.
+        let walk = Walk { k, l_k: level };
+        self.map_walk(&recorded, level, 0, walk, &mut buffers, &parked)?;
+
+        // M6, the end: the recorded root's ref, then the list closes.
+        self.poison.check()?;
+        let root = self.image_ref(level, 0).map_err(raise)?;
+        if root.is_null() {
+            return Err(raise(StoreError::Internal(format!(
+                "image {k} has no root: the map phase wrote none at level {level} and the root \
+                 has no image ref (S-STORE §13 step 2)"
+            ))));
+        }
+        wb.list.close(&self.poison).map_err(raise)?;
+        Ok(ImageMapRoot {
+            image: k,
+            level,
+            root,
+        })
+    }
+
+    /// M3 on the MapInner `node` at `(level, index)` (card A-3c-C-C, Work 6;
+    /// §13 step 2: "in post-order (children before their parent)"): at level
+    /// ≥ 2 each child MapInner the body names is walked first; at level 1
+    /// each slot is a MapLeaf, M4 then M5. Then M3.1 fills `buf[level]` from
+    /// the children's image refs under the node's latch, and M3.3 writes the
+    /// page iff a child was written, or the node has no image ref and is the
+    /// recorded root or its buffer holds a non-null ref. Written or not, the
+    /// page is marked built. One latch at a time; nothing is held across a
+    /// child's walk. The answer is whether the page was written.
+    ///
+    /// `walk.l_k` is the level step 0 recorded: the walk starts at the recorded
+    /// root `(l_k, 0)` and only descends, so a page of the walk at `l_k` is
+    /// that root, whether or not a growth in epoch `k+1` has put a new root
+    /// above it (§4.1 "Growth": "a level added in epoch `k+1` is not part of
+    /// image `k`").
+    fn map_walk(
+        &self,
+        node: &Arc<MapInner<P>>,
+        level: u8,
+        index: u64,
+        walk: Walk,
+        buffers: &mut MapBuffers,
+        parked: Parked<'_>,
+    ) -> Result<bool, StoreError> {
+        let raise = |e: StoreError| self.raise(e, Context::Operation);
+        let Walk { k, l_k } = walk;
+        let wb = self.writeback().map_err(raise)?;
+        let geom = wb.cmap.geom;
+        let f = geom.fanout();
+        let width = usize::try_from(f)
+            .map_err(|_| raise(StoreError::Invalid("a map fanout past usize".into())))?;
+        // The MapInner's first MapLeaf names its latch's park report.
+        let span = geom
+            .leaf_cover(level)
+            .ok_or_else(|| raise(StoreError::Invalid("a map level past u64's cover".into())))?;
+        let first = index
+            .checked_mul(span)
+            .ok_or_else(|| raise(StoreError::Invalid("a map index past u64".into())))?;
+        let latch_key = PageKey::MapLeaf(first);
+        let mut child_written = false;
+        if level >= 2 {
+            for c in 0..width {
+                let c64 = u64::try_from(c)
+                    .map_err(|_| raise(StoreError::Invalid("a map slot past u64".into())))?;
+                // The child at `c`, read under the parent's latch and let go
+                // before the child is walked.
+                let child = node
+                    .cell
+                    .with(latch_key, parked, true, |body| {
+                        Ok(body.children.get(c).copied().flatten())
+                    })
+                    .map_err(raise)?;
+                if let Some(cid) = child {
+                    let (cl, ci) = geom.child(level, index, c64).map_err(raise)?;
+                    let child_node = wb.cmap.inner(cid).map_err(raise)?;
+                    if self.map_walk(&child_node, cl, ci, walk, buffers, parked)? {
+                        child_written = true;
+                    }
+                }
+            }
+        } else {
+            for c in 0..width {
+                let c64 = u64::try_from(c)
+                    .map_err(|_| raise(StoreError::Invalid("a map slot past u64".into())))?;
+                let (_, i) = geom.child(level, index, c64).map_err(raise)?;
+                if self.map_leaf(&LeafSlot { parent: node, i, c }, k, buffers, parked)? {
+                    child_written = true;
+                }
+            }
+        }
+        // M3.1: the page at `(level, index)` for image `k`, each ref from
+        // the children's image refs, under the node's latch.
+        let page = buffers.page(level).map_err(raise)?;
+        node.cell
+            .with(latch_key, parked, true, |body| {
+                map::init_map_page(page, &geom, level, index, k).map_err(raise)?;
+                for c in 0..f {
+                    let r = body.image_ref_at(
+                        level,
+                        usize::try_from(c)
+                            .map_err(|_| StoreError::Invalid("a map slot past usize".into()))?,
+                    );
+                    map::set_map_ref(page, &geom, c, r).map_err(raise)?;
+                }
+                Ok(())
+            })
+            .map_err(raise)?;
+        // M3.3: whether to write it. The recorded root is the page of the
+        // walk at `l_k`, not the map's current root, which a growth in epoch
+        // `k+1` may have moved above it.
+        let image = self.image_ref_checked(level, index)?;
+        let any_ref = (0..f).any(|c| map::map_ref(page, &geom, c).is_ok_and(|r| !r.is_null()));
+        let is_root = level == l_k;
+        let write = child_written || (image.is_null() && (is_root || any_ref));
+        if write {
+            let r = self.map_write(page, k)?;
+            // "Once it has written a page, the map phase sets the page's
+            // image ref to the new ref", where it lives (§4.1).
+            self.set_image_ref(level, index, r)?;
+            self.fire_wb(HookPoint::MapBuilt, NO_KEY, NO_FRAME);
+        }
+        wb.list
+            .mark_built(&self.poison, level, index)
+            .map_err(raise)?;
+        Ok(write)
+    }
+
+    /// Seal a built map page with header epoch `k`, write it to a fresh slot
+    /// (§4.4) and answer its ref (M3.3 and M5's write): the mark is checked
+    /// immediately before the write (§9.2 item 5).
+    fn map_write(&self, page: &mut [u8], k: u32) -> Result<Ref, StoreError> {
+        let raise = |e: StoreError| self.raise(e, Context::Operation);
+        let crc = page::seal(page).map_err(raise)?;
+        let s = self.own(self.slots())?.alloc(self.file().as_ref())?;
+        self.poison.check()?;
+        let ps = u64::from(self.page_size());
+        let off = self.own(
+            s.checked_mul(ps)
+                .ok_or_else(|| StoreError::Invalid("a page write's offset passed u64".into())),
+        )?;
+        self.file()
+            .write_at(off, page)
+            .map_err(|er| raise(StoreError::Env(er)))?;
+        Ok(Ref {
+            slot: s,
+            epoch: k,
+            crc,
+        })
+    }
+
+    /// M4 and M5 on MapLeaf `i`, slot `c` of the level-1 MapInner `parent`
+    /// (card A-3c-C-C, Work 6): its source is decided ([`Self::map_source`]),
+    /// and it is written iff it has one and its content epoch is `k` or the
+    /// list holds a record for one of its entries. The answer is whether it
+    /// was written.
+    fn map_leaf(
+        &self,
+        slot: &LeafSlot<'_, P>,
+        k: u32,
+        buffers: &mut MapBuffers,
+        parked: Parked<'_>,
+    ) -> Result<bool, StoreError> {
+        let raise = |e: StoreError| self.raise(e, Context::Operation);
+        let wb = self.writeback().map_err(raise)?;
+        let list = &wb.list;
+        let geom = wb.cmap.geom;
+        let f = geom.fanout();
+        let LeafSlot { parent, i, c } = *slot;
+        let key = PageKey::MapLeaf(i);
+        let page0 = buffers.page(0).map_err(raise)?;
+        let mut seen_newer = false;
+        let Some(source) = self.map_leaf_source(slot, k, page0, &mut seen_newer, parked)? else {
+            // "A MapLeaf with no base ... has no epoch-`k` content and is not
+            // part of image `k`": nothing to write; built all the same.
+            parent
+                .cell
+                .with(key, parked, true, |_body| {
+                    list.mark_built(&self.poison, 0, i).map_err(raise)
+                })
+                .map_err(raise)?;
+            return Ok(false);
+        };
+        let lo = i
+            .checked_mul(f)
+            .ok_or_else(|| raise(StoreError::Invalid("a map index past u64".into())))?;
+        let hi = lo
+            .checked_add(f)
+            .ok_or_else(|| raise(StoreError::Invalid("a map index past u64".into())))?;
+        let records = list.lpid_records(&self.poison, lo, hi).map_err(raise)?;
+        let listed = records.end > records.start;
+        let write = source.content_epoch() == k || listed;
+        if !write {
+            // "a page it does not write keeps its image ref, which image `k`
+            // names too": one whose content epoch is below `k` was written by
+            // the map phase that took it, which set its image ref; a null one
+            // here is damage.
+            let image = parent
+                .cell
+                .with(key, parked, true, |body| {
+                    Ok(body.image_refs.get(c).copied().unwrap_or(Ref::NULL))
+                })
+                .map_err(raise)?;
+            if image.is_null() {
+                return Err(raise(StoreError::Internal(format!(
+                    "MapLeaf {i}'s epoch-{k} content has content epoch {} and no record names \
+                     an entry of it, and the MapLeaf has no image ref (S-STORE §13 step 2)",
+                    source.content_epoch()
+                ))));
+            }
+            parent
+                .cell
+                .with(key, parked, true, |_body| {
+                    list.mark_built(&self.poison, 0, i).map_err(raise)
+                })
+                .map_err(raise)?;
+            return Ok(false);
+        }
+        // "built ... from its epoch-`k` content, with the list's records for
+        // its entries applied".
+        for pos in records {
+            let record = list.record_at(&self.poison, pos).map_err(raise)?;
+            let ImageKey::Lpid(x) = record.key else {
+                return Err(raise(StoreError::Internal(
+                    "a map record among the sorted prefix's Lpid records".into(),
+                )));
+            };
+            map::set_map_ref(page0, &geom, x % f, record.home).map_err(raise)?;
+        }
+        let id = map::position_id(Radix::Map, 0, i).map_err(raise)?;
+        page::write_header(page0, Kind::MapLeaf, id, k).map_err(raise)?;
+        let r = self.map_write(page0, k)?;
+        // Under the MapInner's latch: the image ref, the mark, and the
+        // release of the list's slots for the page, none the current home
+        // nor a pending record's.
+        let slots = self.own(self.slots())?;
+        parent
+            .cell
+            .with(key, parked, true, |body| {
+                let place = body
+                    .image_refs
+                    .get_mut(c)
+                    .ok_or_else(|| StoreError::Invalid("a map slot past the fanout".into()))?;
+                *place = r;
+                list.mark_built(&self.poison, 0, i)?;
+                let mut recorded = [(Ref::NULL, false); 2];
+                let n = list.map_records(&self.poison, i, &mut recorded)?;
+                let current = body.refs.get(c).copied().unwrap_or(Ref::NULL);
+                for (home, pending) in recorded.iter().take(n) {
+                    if home.slot != current.slot && !*pending {
+                        slots.free_rewritten(home.slot)?;
+                    }
+                }
+                Ok(())
+            })
+            .map_err(raise)?;
+        self.fire_wb(HookPoint::MapBuilt, key, NO_FRAME);
+        Ok(true)
+    }
+
+    /// M4: decide MapLeaf `i`'s source (card A-3c-C-C, Work 6; §13 step 2:
+    /// "Its source is decided under that source's latch and re-checked"),
+    /// reading it into `page0` when one is found; `None` when the MapLeaf
+    /// has no epoch-`k` content, once its take was made under the MapInner's
+    /// latch. The steps (i) to (v) and the re-check are the module doc's.
+    fn map_leaf_source(
+        &self,
+        slot: &LeafSlot<'_, P>,
+        k: u32,
+        page0: &mut [u8],
+        seen_newer: &mut bool,
+        parked: Parked<'_>,
+    ) -> Result<Option<Source>, StoreError> {
+        let raise = |e: StoreError| self.raise(e, Context::Operation);
+        let wb = self.writeback().map_err(raise)?;
+        let list = &wb.list;
+        let LeafSlot { parent, i, c } = *slot;
+        let key = PageKey::MapLeaf(i);
+        let ikey = ImageKey::map(0, i);
+        // Whether (iii), the copy again, follows a frame found at `k+1`.
+        let mut after_frame = false;
+        loop {
+            // (i), or (iii) after (ii) found the frame at `k+1`: the copy.
+            if let Some(index) = self.reserve_find(ikey).map_err(raise)? {
+                let f = self.reserve_id(index);
+                let held = self
+                    .own(self.latch(f))?
+                    .exclusive(self, || self.fire_wb(HookPoint::LatchQueued, key, f))
+                    .map_err(raise)?;
+                self.fire_wb(HookPoint::ReserveLatched, NO_KEY, f);
+                let copy = match self.reserve_slot(index)? {
+                    super::reserve::ReserveSlotInfo::Copy {
+                        key: found,
+                        content_epoch,
+                        ..
+                    } if found == ikey => Some(content_epoch),
+                    _ => None,
+                };
+                if let Some(ce) = copy {
+                    // Read under the copy's latch, then, still under it,
+                    // `Detached` (unlinked); the latch is released; the frame
+                    // is returned to the reserve only after that and before
+                    // the next source is latched (§5.6 "Reserve").
+                    page0.copy_from_slice(&held.bytes);
+                    self.reserve_detach(index)?;
+                    self.reserve_unlatch(index, held)?;
+                    self.fire_wb(HookPoint::MapDetached, key, f);
+                    self.reserve_free(index)?;
+                    self.fire_wb(HookPoint::MapReturned, key, f);
+                    list.take(&self.poison, i)?;
+                    return Ok(Some(Source::Copy { ce }));
+                }
+                // Not that copy any more: go on.
+                self.reserve_unlatch(index, held)?;
+            }
+            // (ii), the frame. A load in flight is waited for, holding
+            // nothing, and the look made again.
+            let mut frame: Option<Source> = None;
+            loop {
+                self.fire_wb(HookPoint::MapSourceFrame, key, NO_FRAME);
+                if let Some(p) = self.pin_resident(key)? {
+                    let g = p.latch_exclusive()?;
+                    let ce = g.content_epoch();
+                    if ce <= k {
+                        page0.copy_from_slice(&g);
+                        // The take from a frame is made under its latch.
+                        list.take(&self.poison, i)?;
+                        drop(g);
+                        drop(p);
+                        frame = Some(Source::Frame { ce });
+                        break;
+                    }
+                    // `k+1`: every later frame of the MapLeaf is at `k+1` or
+                    // above.
+                    drop(g);
+                    drop(p);
+                    *seen_newer = true;
+                    break;
+                }
+                if self.frame_of(key)?.is_some() {
+                    self.wait_settled(key)?;
+                    continue;
+                }
+                break;
+            }
+            if let Some(source) = frame {
+                return Ok(Some(source));
+            }
+            if *seen_newer && !after_frame {
+                // (iii): the copy again, once, since one may have been
+                // installed meanwhile.
+                after_frame = true;
+                continue;
+            }
+            // (iv)/(v): under the MapInner's latch, which holds the refs.
+            let seen = *seen_newer;
+            let choice = parent
+                .cell
+                .with(key, parked, true, |body| {
+                    if !seen && self.frame_of(key)?.is_some() {
+                        // A frame is back: (ii) decides.
+                        return Ok(Choice::Frame);
+                    }
+                    let cr = body.refs.get(c).copied().unwrap_or(Ref::NULL);
+                    let ir = body.image_refs.get(c).copied().unwrap_or(Ref::NULL);
+                    let base = if let Some(home) = list.get(&self.poison, ikey)? {
+                        Some((home, Base::Record))
+                    } else if !cr.is_null()
+                        && cr.epoch <= k
+                        && (ir.is_null() || ir.epoch < cr.epoch)
+                    {
+                        // The epoch-`k` home is the current home only when
+                        // it is the newer of the two (SF-C8).
+                        Some((cr, Base::Current(cr)))
+                    } else if !ir.is_null() {
+                        Some((ir, Base::Image))
+                    } else {
+                        None
+                    };
+                    match base {
+                        Some((home, base)) => Ok(Choice::Slot(home, base)),
+                        None => {
+                            // A null base: the re-check's looks, in their
+                            // order, in the hold of the latch that chose.
+                            if self.reserve_find(ikey)?.is_some() {
+                                return Ok(Choice::Again);
+                            }
+                            self.fire_wb(HookPoint::MapRecheckLooked, key, NO_FRAME);
+                            if list.get(&self.poison, ikey)?.is_some() {
+                                return Ok(Choice::Again);
+                            }
+                            list.take(&self.poison, i)?;
+                            Ok(Choice::None)
+                        }
+                    }
+                })
+                .map_err(raise)?;
+            match choice {
+                Choice::Frame => continue,
+                Choice::Again => {
+                    after_frame = false;
+                    continue;
+                }
+                Choice::None => return Ok(None),
+                Choice::Slot(base, kind) => {
+                    // Holding nothing: the read, then the re-check under the
+                    // MapInner's latch again.
+                    self.fire_wb(HookPoint::MapSourceSlot, key, NO_FRAME);
+                    self.map_read_slot(base.slot, page0)?;
+                    let seen = *seen_newer;
+                    let held = parent
+                        .cell
+                        .with(key, parked, true, |body| {
+                            if !seen && self.frame_of(key)?.is_some() {
+                                return Ok(false);
+                            }
+                            if self.reserve_find(ikey)?.is_some() {
+                                return Ok(false);
+                            }
+                            self.fire_wb(HookPoint::MapRecheckLooked, key, NO_FRAME);
+                            if !matches!(kind, Base::Record)
+                                && list.get(&self.poison, ikey)?.is_some()
+                            {
+                                return Ok(false);
+                            }
+                            if let Base::Current(cr) = kind
+                                && body.refs.get(c) != Some(&cr)
+                            {
+                                return Ok(false);
+                            }
+                            // The take from a slot is made here, under the
+                            // MapInner's latch, with the re-check passed.
+                            list.take(&self.poison, i)?;
+                            Ok(true)
+                        })
+                        .map_err(raise)?;
+                    if !held {
+                        after_frame = false;
+                        continue;
+                    }
+                    let id = map::position_id(Radix::Map, 0, i).map_err(raise)?;
+                    // §3.3 on the bytes the device returned: XX001, which a
+                    // checkpoint step raises, and so poisons (§9.2).
+                    page::verify(page0, &base, id).map_err(raise)?;
+                    return Ok(Some(Source::Slot(base)));
+                }
+            }
+        }
+    }
+
+    /// Read the page at `slot` into `page` through the page file (M4's slot
+    /// read), holding nothing: a read error is 58030 and a short read XX001,
+    /// as a load's are.
+    fn map_read_slot(&self, slot: u64, page: &mut [u8]) -> Result<(), StoreError> {
+        let raise = |e: StoreError| self.raise(e, Context::Operation);
+        let ps = u64::from(self.page_size());
+        let off = slot.checked_mul(ps).ok_or_else(|| {
+            raise(StoreError::Corrupt(format!(
+                "slot {slot} has no offset in the page file (S-STORE §3.3)"
+            )))
+        })?;
+        let n = self
+            .file()
+            .read_at(off, page)
+            .map_err(|er| raise(StoreError::Env(er)))?;
+        if n < page.len() {
+            return Err(raise(StoreError::Corrupt(format!(
+                "slot {slot} read {n} of {} bytes: the reference names a page past the end of the \
+                 file (S-STORE §3.3)",
+                page.len()
+            ))));
+        }
         Ok(())
     }
 }

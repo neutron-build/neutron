@@ -35,14 +35,19 @@
 //!   the last flip that no list can take, which a correct build never reaches
 //!   (card A-3c-C-B, Notes SF-C12); `ce < e − 1` is A-3c's path, an ordinary
 //!   dirty eviction with no record (a MapLeaf whose content an earlier map
-//!   phase took, or a page of an image a stand-in flip abandoned). The
-//!   stand-in's limit: an LPID victim's entry set at `e` then meets the touch
-//!   check, which refuses where its MapLeaf is dirty in the pool at the flip,
-//!   until A-7a's `write_guard` copies it. Tests `evict_prev_epoch`,
-//!   `prev_epoch_mapleaf`, `prev_epoch_record_under_latch`,
-//!   `prev_epoch_older`; mutants PREV-EPOCH-NO-RECORD,
-//!   PREV-EPOCH-NOT-REGISTERED, PREV-EPOCH-RECORD-AFTER-RELEASE,
-//!   PREV-EPOCH-RECORD-EPOCH-E, PREV-EPOCH-OLDER-RECORDED (card A-3c-C-B).
+//!   phase took, or a page of an image a stand-in flip abandoned). Card
+//!   A-3c-C-C, Work 4 (§13 step 2: "A map page whose epoch-`k` content it
+//!   has taken counts as written for image `k`"): a MapLeaf victim at `ce == e − 1`
+//!   that the map phase took ([`super::imagelist::ImageList::taken`], read
+//!   under the victim's latch) is A-3c's path too, with no record, whatever
+//!   the list; any other previous-epoch MapLeaf appends its record
+//!   **pending** ([`ImageList::append_pending`], S-OMICRON-F1), since E6
+//!   sets its ref only once the victim's latch is released. Tests
+//!   `evict_prev_epoch`, `prev_epoch_mapleaf`, `prev_epoch_record_under_latch`,
+//!   `prev_epoch_older`, `taken_rules` (card A-3c-C-C); mutants
+//!   PREV-EPOCH-NO-RECORD, PREV-EPOCH-NOT-REGISTERED,
+//!   PREV-EPOCH-RECORD-AFTER-RELEASE, PREV-EPOCH-RECORD-EPOCH-E,
+//!   PREV-EPOCH-OLDER-RECORDED (card A-3c-C-B), E2-TAKEN-RECORDED.
 //!   Card A-3c's WB-PREV-EPOCH-EVICTED, the pass-over's mutant, retires with
 //!   the pass-over: `evict_prev_epoch` now asserts the write.
 //! - **E3, the seal.** "A page's writer, a dirty eviction (§5.2) ..., sets
@@ -65,10 +70,20 @@
 //!   that, and only if no one has dirtied or pinned it meanwhile." Nothing
 //!   between `mark_written` and the ref's update can refuse on a correct
 //!   build: E2′ lets only a MapLeaf of content epoch `e` or `e − 1` with the
-//!   list open reach E6, and the parent's update runs no touch check (a
-//!   MapInner is never copied, §5.6 "When it copies"). What can still fail there is engine damage (a
-//!   missing MapInner path, a poisoned mutex), which card A-3c-B makes
-//!   fail-stop, so the half-written state is never used.
+//!   list open, or one the map phase took, reach E6, and the parent's update
+//!   runs no touch check (a MapInner is never copied, §5.6 "When it copies").
+//!   Card A-3c-C-C, Work 5 (§4.4's last paragraph; S-OMICRON-F1; ruling E2):
+//!   once the victim guard is dropped and before the MapInner's latch is
+//!   taken, [`HookPoint::MapLeafRefSetting`] fires, and
+//!   [`CurrentMap::set_mapleaf_ref`] returns the superseded ref with whether
+//!   the list still names it, read in the same hold that sets the ref and
+//!   clears the pending mark; [`SlotAlloc::supersede_mapleaf`] then frees
+//!   that home iff its epoch is `e` or no list names it, since no image
+//!   names one. What can still fail there is engine damage (a missing
+//!   MapInner path, a poisoned mutex), which card A-3c-B makes fail-stop, so
+//!   the half-written state is never used. Tests `mapleaf_home_freed`,
+//!   `listed_home_kept`, `pending_home_kept` (card A-3c-C-C); mutants
+//!   S4-MAPLEAF-NEVER, S4-MAPLEAF-IGNORES-LIST.
 //! - **E8, holds.** "Under a victim's latch takes only map latches" (§5.3):
 //!   the victim's MapLeaf's latch or, the victim's released, its MapInner's
 //!   mutex; the slot mutex; the page table. No tree latch, no free-set lock,
@@ -256,28 +271,35 @@ impl<H: File, P: Primitives> Pool<H, P> {
         // entered in the list's register first, and the guard leaves it on
         // every path. A victim of a lower content epoch is written with no
         // record (§5.2, card S-OMICRON), as one of the current epoch is.
+        // Card A-3c-C-C, Work 4 (§13 step 2: "A map page whose epoch-`k`
+        // content it has taken counts as written for image `k`"): a MapLeaf
+        // the map phase took is A-3c's path too, with no record, whatever
+        // the list: its epoch-`k` content is at the slot the map phase wrote
+        // or named, which image `k` holds through its image ref, never
+        // through the home this write gives it. The take is read under the
+        // victim's latch, which a take from a frame needs, and a take from a
+        // slot needs the MapLeaf out of the table.
         let ce = v.content_epoch();
         let previous = e.checked_sub(1) == Some(ce);
         let flight = if previous {
-            let open_for_k = self
-                .writeback()?
-                .list
-                .info(&self.poison)
-                .map_err(raise)?
-                .image
-                == Some(ce);
-            if !open_for_k {
-                return Err(raise(StoreError::Internal(format!(
-                    "a dirty victim for {key:?} has content epoch {ce}, below the current epoch \
-                     {e} and at the last flip's image, whose image-record list is not open \
-                     (S-STORE §5.2, §13 step 2)"
-                ))));
+            let list = &self.writeback()?.list;
+            let taken = match key {
+                PageKey::MapLeaf(i) => list.taken(&self.poison, i, ce)?,
+                PageKey::Lpid(_) => false,
+            };
+            if taken {
+                None
+            } else {
+                let open_for_k = list.info(&self.poison).map_err(raise)?.image == Some(ce);
+                if !open_for_k {
+                    return Err(raise(StoreError::Internal(format!(
+                        "a dirty victim for {key:?} has content epoch {ce}, below the current epoch \
+                         {e} and at the last flip's image, whose image-record list is not open \
+                         (S-STORE §5.2, §13 step 2)"
+                    ))));
+                }
+                Some(InFlight::register(list, &self.poison, f)?)
             }
-            Some(InFlight::register(
-                &self.writeback()?.list,
-                &self.poison,
-                f,
-            )?)
         } else {
             None
         };
@@ -340,13 +362,24 @@ impl<H: File, P: Primitives> Pool<H, P> {
             // The previous-epoch write's record (§5.2; card A-3c-C-B, Work
             // 5a), appended under the victim's latch, after the write: the
             // page counts as written for image `k`. Then the register is
-            // left, before the entry or ref is set.
+            // left, before the entry or ref is set. Card A-3c-C-C, Work 4
+            // (S-OMICRON-F1; S-STORE 7.26 §13 step 2): a MapLeaf's is
+            // pending, since E6 sets its ref only after the victim's latch
+            // is released; until then the slot is a home whose ref its write
+            // has yet to set, which the map phase frees no copy of.
             let ikey = match key {
                 PageKey::Lpid(x) => ImageKey::Lpid(x),
                 PageKey::MapLeaf(i) => ImageKey::map(0, i),
             };
             self.fire_wb(HookPoint::VictimWritten, key, f);
-            self.writeback()?.list.append(&self.poison, ikey, home)?;
+            match key {
+                PageKey::MapLeaf(_) => {
+                    self.writeback()?
+                        .list
+                        .append_pending(&self.poison, ikey, home)?
+                }
+                PageKey::Lpid(_) => self.writeback()?.list.append(&self.poison, ikey, home)?,
+            }
             self.fire_wb(HookPoint::ImageAppended, key, f);
             drop(flight);
         }
@@ -366,14 +399,28 @@ impl<H: File, P: Primitives> Pool<H, P> {
                     }
                 })
             }
-            // E6: a MapLeaf victim, by §4.1's two-step write.
+            // E6: a MapLeaf victim, by §4.1's two-step write. Card A-3c-C-C,
+            // Work 5 (S-OMICRON-F1; ruling E2): once the victim guard is
+            // dropped (the frame's latch released, its pin kept, its
+            // register entry left) and before the MapInner's latch is taken,
+            // `MapLeafRefSetting` fires: the one point where a test can hold
+            // a write in §4.1's two-step window, where the map phase may
+            // take the MapLeaf from its frame, rewrite it and pass the
+            // pending record over.
             PageKey::MapLeaf(i) => {
                 v.mark_written(home)?;
                 let p = self.pin_frame_internal(f, key)?;
                 drop(v);
+                self.fire_wb(HookPoint::MapLeafRefSetting, key, f);
                 let parked = |at: PageKey| self.fire_wb(HookPoint::MapLatchParked, at, NO_FRAME);
-                let old = self.cmap()?.set_mapleaf_ref(i, home, e, &parked)?;
-                self.own(self.slots())?.supersede(old, e)?;
+                let wb = self.writeback()?;
+                // The ref is set, and in the same hold of the MapInner's
+                // latch the list says whether it still names the superseded
+                // home and the pending mark is cleared (Work 5).
+                let (old, listed) =
+                    wb.cmap
+                        .set_mapleaf_ref(i, home, &parked, &wb.list, &self.poison)?;
+                self.own(self.slots())?.supersede_mapleaf(old, e, listed)?;
                 self.fire(HookPoint::EvictEntrySet, key, f);
                 drop(p);
                 let Some(again) = self.try_victim(f)? else {

@@ -63,6 +63,7 @@ use super::pool::{PinOutcome, Pool, PoolConfig, Sizes};
 use super::reserve::Reserve;
 use super::sizing::{H_MIN, OWN_PINNING_THREADS, PoolSizing, STEP2_RESERVE_FRAMES};
 use super::slots::{SlotAlloc, SlotInit, SlotStats, SlotUse};
+use super::step2::MapBuffers;
 use super::sync::{Arc, Mutex, Primitives, StdPrimitives};
 use super::table::FrameMeta;
 use crate::map::MapGeometry;
@@ -282,6 +283,13 @@ pub(crate) struct WriteBack<P: Primitives> {
     /// made through the allocation seam (`alloc`) in the write-back
     /// constructors, as the list is.
     pub(crate) reserve: Reserve<P>,
+    /// The map phase's buffers (card A-3c-C-C, Work 6 and Limit 5; `step2`),
+    /// made through the seam at the same point, and held by the map phase
+    /// for its life, under this mutex, which it tries and never waits for:
+    /// at most one checkpoint runs at a time (§13), so a second map phase is
+    /// an engine invariant violation. Nothing else takes it, so it is on no
+    /// cycle whatever the map phase holds it across.
+    pub(crate) map_buf: Mutex<P, MapBuffers>,
 }
 
 /// The pool's sums of a configuration, as [`Pool::new_with`] takes them and
@@ -382,11 +390,17 @@ impl<P: Primitives> WriteBack<P> {
         let (s, reserved, sizing) = sums?;
         // The image-record list, allocated through the seam: the pool does not
         // exist yet, so the seam's flag cannot be set (Work 4.2, Limit 5).
-        let list = ImageList::new(&sizing)?;
+        // Card A-3c-C-C, Work 2: it takes the fanout, which names a map
+        // page's leaf-range end for the map phase's walk.
+        let list = ImageList::new(&sizing, geom.fanout())?;
         // The epoch-copy reserve's table (card A-3c-C-B, Work 1), likewise:
         // sized from the reserve's frame count, before the pool exists.
         let reserve = Reserve::new(&sizing)?;
-        let cmap = CurrentMap::fresh(geom, wb.epoch, Arc::clone(poison))?;
+        // The map phase's buffers (card A-3c-C-C, Limit 5): one page per
+        // radix level and the drain's copy of the register, likewise made
+        // before the pool exists, so the seam's flag cannot be set.
+        let map_buf = Mutex::new(MapBuffers::new(page_len, geom.fanout(), &sizing)?);
+        let cmap = CurrentMap::fresh(geom, Arc::clone(poison))?;
         let slots = SlotAlloc::new(
             page_size,
             wb.slot_count,
@@ -406,6 +420,7 @@ impl<P: Primitives> WriteBack<P> {
                 writes: Mutex::new(0),
                 list,
                 reserve,
+                map_buf,
             },
             s,
             reserved,
