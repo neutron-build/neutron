@@ -12,9 +12,14 @@
 //!   Test `create_makes_empty_leaf_root`.
 //! - **A2, the pins the operation keeps** (§5.4's third term: "the MapLeafs
 //!   one gated operation pins for the LPIDs it allocates or frees, at most one
-//!   per LPID"): the allocation's new pins and the held pins under which an
-//!   LPID was taken stay with the operation until its end; every other held
-//!   pin is dropped. Test `create_restart_bound`.
+//!   per LPID"; §5.6 "Restart": "A restarted allocation keeps the MapLeaf pins
+//!   its restart took"): the allocation's new pins and the held pins under
+//!   which an LPID was taken stay with the operation until its end; every
+//!   other held pin is dropped. A-3c's allocator pins, of the LPIDs'
+//!   MapLeafs, only those the operation does not already hold (its L3), so
+//!   at this card, which asks for one LPID, a `create` that restarted keeps
+//!   its restart's pin and one that did not keeps the allocation's own.
+//!   Test `create_keeps_the_mapleaf_pins_from_taken` (card A-4a-B's rework).
 //! - **A3, nothing taken, so the restart is legal** (§5.6: "An LPID allocation
 //!   takes its LPID under the free-set lock only if that LPID's MapLeaf is
 //!   resident ... Otherwise it restarts, which is legal only before the first

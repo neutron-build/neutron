@@ -3,16 +3,24 @@
 //! "CreateTree", §9.2): the empty leaf root and its events, the map's growth,
 //! the restart that finds its MapLeaf made, the emptied MapLeaf's dropped pin,
 //! the restart bound, the creation's wait for a load, damage at a creation,
-//! and the restart that meets a poisoned store.
+//! and the restart that meets a poisoned store; then, from the card's rework
+//! (A-4a-B-F1 (b), (c) and (g)), the pins A2 keeps, the restart's order and
+//! its kept frame, and the restart for a frame.
 //!
-//! Each threaded test: a 128-frame store for two callers (`2 × F_min(2)`,
-//! `F_min(2)` = 64), where a second thread runs, so no frame acquisition in
-//! the test waits; `std::thread::scope`; a `Pauser` on the pool for the
-//! pool's own points and a `Steer` on the tree for its events. The controller
-//! records what it sees, releases every paused thread, joins, and only then
-//! asserts; while a thread is paused the controller calls the pool only in
-//! ways that need nothing the paused thread holds. No test waits on time: a
-//! runaway restart loop fails its `Steer` budget.
+//! Each threaded test: `std::thread::scope`; a `Pauser` on the pool for the
+//! pool's own points and a `Steer` on the tree for its events.
+//! `restart_drops_emptied_mapleaf` and `create_waits_for_load_unlatched` run
+//! on a 128-frame store for two callers (`2 × F_min(2)`, `F_min(2)` = 64),
+//! where a second thread runs, so no frame acquisition in them waits;
+//! `create_restarts_for_no_frame` runs on a 34-frame store at the pool floor,
+//! where the test holds every frame on purpose. The controller records what
+//! it sees, releases every paused thread, joins, and only then asserts; while
+//! a thread is paused the controller calls the pool only in ways that need
+//! nothing the paused thread holds. No test waits on time: a runaway restart
+//! loop fails its `Steer` budget, and a thread a `Steer` controls reports its
+//! end to it (`Steer::spawn`), as one a `Pauser` controls does
+//! (`buf_support::spawn`), so a changed event sequence fails the test instead
+//! of hanging it.
 //!
 //! Mutants: MAPLEAF-CREATE-AGAIN (`restart_finds_mapleaf_made`), A4-NO-GROWTH
 //! (`create_grows_map`), RESTART-KEEPS-EMPTY-MAPLEAF
@@ -20,7 +28,12 @@
 //! (`create_restart_bound`), CREATE-WAIT-UNDER-MAPLEAF
 //! (`create_waits_for_load_unlatched`), CREATE-EXISTS-ACCEPTED and
 //! POISON-AFTER-RELEASE (`create_exists_is_damage`), RESTART-ON-STOPPED
-//! (`create_restart_meets_poison`).
+//! (`create_restart_meets_poison`); and, each rule made a pass-through: A2's
+//! kept pins (`create_keeps_the_mapleaf_pins_from_taken`), the emptied pin
+//! dropped after the new one is pinned and the reserved frame dropped at a
+//! restart (`restart_drops_emptied_pin_before_pinning_another`), and the
+//! restart for a frame that reserves nothing, reserves by a try, or is
+//! followed by a second reservation (`create_restarts_for_no_frame`).
 
 mod btree_support;
 mod buf_support;
@@ -31,12 +44,12 @@ use std::thread;
 
 use btree_support::{
     FANOUT, Steer, SteerEvent, TS, TreeFile, ek, evict_all, evict_out, frame_of, free_lpid,
-    leak_check, pin, probe, said, store,
+    invalid, leak_check, pin, pins_on, probe, said, store,
 };
 use buf_support::{Event, Pauser, spawn};
 use nucleus_store::StoreError;
 use nucleus_store::btree::{BTree, RestartCause, TreeEvent, TreeHook};
-use nucleus_store::buf::{Hold, HookPoint, PageKey, PinOutcome, Pool};
+use nucleus_store::buf::{FrameId, FrameState, Hold, HookPoint, PageKey, Pin, PinOutcome, Pool};
 use nucleus_store::page;
 use nucleus_store::poison::Sqlstate;
 
@@ -45,6 +58,13 @@ use nucleus_store::poison::Sqlstate;
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
+
+/// What a hook of these tests records for the test's own thread (card
+/// A-4a-B's rework): a list of readings, each an answer or its error as text.
+type Readings<T> = Arc<Mutex<Vec<Result<T, String>>>>;
+
+/// [`Readings`], each reading named by the tree event it was taken at.
+type NamedReadings<T> = Arc<Mutex<Vec<(&'static str, Result<T, String>)>>>;
 
 /// The key of an LPID.
 fn lpid(x: u64) -> PageKey {
@@ -636,4 +656,361 @@ fn create_restart_meets_poison() {
     );
     assert_eq!(steer.restarts(), 1, "exactly one Restart");
     assert_eq!(pool.poison().class(), Some(Sqlstate::DataCorrupted));
+}
+
+/// A frame's own pins (card A-4a-B's rework): how many pins it has, less the
+/// §4.1 pins the dirty pages under it hold on it, which belong to no
+/// operation (S-STORE §4.1: a dirty page pins its MapLeaf).
+fn own_pins(pool: &Pool<TreeFile>, key: PageKey) -> Result<u64, StoreError> {
+    let f = frame_of(pool, key)?;
+    let pins = pool.frame_info(f)?.pins;
+    let dirty = pool.map_pin_info(f)?.dirty_pins;
+    Ok(pins.saturating_sub(dirty))
+}
+
+/// A2, the pins the operation keeps (card A-4a-B's rework; A-4a-B-F1 (b);
+/// S-STORE §5.4's third term: "the MapLeafs one gated operation pins for the
+/// LPIDs it allocates or frees, at most one per LPID"; §5.6 "Restart": "A
+/// restarted allocation keeps the MapLeaf pins its restart took"): from
+/// `Taken` to the creation the operation holds one pin of its own on its
+/// LPID's MapLeaf, and A2 drops neither kind. On a fresh store the first
+/// `create` restarts for MapLeaf 0, and its pin is the restart's: A-3c's
+/// allocator pins, of the LPIDs' MapLeafs, only those the operation does not
+/// already hold (its L3). The second `create` takes no restart, and its pin
+/// is the allocation's own. The hook reads the frame's own pins at
+/// `FirstMutation` and at `Allocated` of each.
+#[test]
+fn create_keeps_the_mapleaf_pins_from_taken() {
+    let (_file, pool) = store(4096, 34, FANOUT, 1).expect("a fresh store");
+    let pool = Arc::new(pool);
+    let pins_at: NamedReadings<u64> = Arc::new(Mutex::new(Vec::new()));
+    let hook: TreeHook = {
+        let pool = Arc::clone(&pool);
+        let pins_at = Arc::clone(&pins_at);
+        Arc::new(move |event: &TreeEvent| match event {
+            TreeEvent::FirstMutation => {
+                // Before the allocation answers its LPIDs: MapLeaf 0's, under
+                // which the store's first two LPIDs lie.
+                let read = own_pins(&pool, mapleaf(0)).map_err(said);
+                lock(&pins_at).push(("first", read));
+            }
+            TreeEvent::Allocated { lpids } => {
+                let read = lpids
+                    .first()
+                    .ok_or_else(|| invalid("Allocated named no LPID"))
+                    .and_then(|x| own_pins(&pool, mapleaf(x / FANOUT)));
+                lock(&pins_at).push(("allocated", read.map_err(said)));
+            }
+            _ => {}
+        })
+    };
+    let first = BTree::create_with_hook(&pool, hook.clone()).expect("the first create");
+    let second = BTree::create_with_hook(&pool, hook).expect("the second create");
+    assert_eq!((first.root(), second.root()), (1, 2));
+    assert_eq!(
+        *lock(&pins_at),
+        vec![
+            ("first", Ok(1)),
+            ("allocated", Ok(1)),
+            ("first", Ok(1)),
+            ("allocated", Ok(1))
+        ],
+        "from Taken to the creation each operation holds one pin of its own on \
+         its LPID's MapLeaf: the first create's is its restart's, the second's \
+         its allocation's"
+    );
+    leak_check(&pool, &[first, second]).expect("no leak");
+}
+
+/// The restart drops an emptied MapLeaf's pin before it pins another
+/// (§5.6 "Restart": "Each such restart drops the pin of every MapLeaf left
+/// with no free LPID before it pins another"; card A-4a-B's rework;
+/// A-4a-B-F1 (c)), and keeps the frame its attempt reserved across each
+/// restart (§5.6 "Restart": it keeps "its reservation's pages"). The fixture
+/// of `restart_drops_emptied_mapleaf` on one thread: at the first `Restart`
+/// the hook, on the same thread, makes the three trees that empty `A`. The
+/// pool's hook reads `A`'s frame when A4 is about to create the next
+/// MapLeaf: `A` then holds its §4.1 pins and no operation's. The tree's hook
+/// reads how many frames are reserved at each `Restart`: the first attempt's
+/// frame is still one more than before the operation.
+#[test]
+fn restart_drops_emptied_pin_before_pinning_another() {
+    let (_file, pool) = two_caller_store().expect("a store");
+    let pool = Arc::new(pool);
+    for _ in 0..4 {
+        drop(BTree::create(&pool).expect("a create"));
+    }
+    assert_eq!(pool.lpid_stats().expect("stats").next_lpid, 5);
+    evict_all(&pool).expect("everything evicted");
+    let a = mapleaf(1);
+    let b = mapleaf(2);
+    // The pool's hook: `A`'s frame when A4 is about to create MapLeaf 2.
+    let a_at_create: Readings<(u64, u64)> = Arc::new(Mutex::new(Vec::new()));
+    pool.set_hook(Some(Arc::new({
+        let pool = Arc::clone(&pool);
+        let a_at_create = Arc::clone(&a_at_create);
+        move |point, key, _frame| {
+            if point == HookPoint::CreateReady && key == b {
+                let read = pins_on(&pool, a).and_then(|pins| {
+                    // What `A`'s frame must be left with: its §4.1 pins.
+                    let dirty =
+                        frame_of(&pool, a).and_then(|f| pool.map_pin_info(f).map(|i| i.dirty_pins));
+                    dirty.map(|dirty_pins| (pins, dirty_pins))
+                });
+                lock(&a_at_create).push(read.map_err(said));
+            }
+        }
+    })));
+    // The tree's hook: the reserved frames at each `Restart`, and at the
+    // first the three `create`s, on the same thread, which then holds no
+    // latch and no gate.
+    // How many frames are reserved before the operation. `stats()`'s count
+    // holds A-3c-C's epoch-copy reserve too, `Reserved` from construction, so
+    // each count below is read against this one.
+    let base = pool.stats().expect("stats").reserved;
+    let steer = Steer::new();
+    steer.restart_budget(8);
+    let inner = steer.hook();
+    let reserved_at: Readings<u32> = Arc::new(Mutex::new(Vec::new()));
+    let took: Arc<Mutex<Vec<Result<u64, String>>>> = Arc::new(Mutex::new(Vec::new()));
+    let once = Arc::new(AtomicBool::new(false));
+    let hook: TreeHook = {
+        let pool = Arc::clone(&pool);
+        let reserved_at = Arc::clone(&reserved_at);
+        let took = Arc::clone(&took);
+        let once = Arc::clone(&once);
+        Arc::new(move |event: &TreeEvent| {
+            inner(event);
+            if let TreeEvent::Restart { cause, .. } = event {
+                lock(&reserved_at).push(pool.stats().map(|s| s.reserved).map_err(said));
+                if matches!(cause, RestartCause::NeedMapLeaf(1))
+                    && !once.swap(true, Ordering::SeqCst)
+                {
+                    for _ in 0..3 {
+                        lock(&took).push(BTree::create(&pool).map(|t| t.root()).map_err(said));
+                    }
+                }
+            }
+        })
+    };
+    let tree = BTree::create_with_hook(&pool, hook).expect("create");
+    assert_eq!(
+        *lock(&took),
+        vec![Ok(5), Ok(6), Ok(7)],
+        "the LPIDs left under A, taken by the hook"
+    );
+    let causes: Vec<RestartCause> = steer
+        .log()
+        .into_iter()
+        .filter_map(|e| match e {
+            TreeEvent::Restart { cause, .. } => Some(cause),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        causes,
+        vec![
+            RestartCause::NeedMapLeaf(1),
+            RestartCause::EmptiedMapLeaf(1)
+        ],
+        "the restarts, in order"
+    );
+    assert_eq!(
+        *lock(&reserved_at),
+        vec![Ok(base + 1), Ok(base + 1)],
+        "at each Restart, the frames reserved before the operation and the one its \
+         first attempt reserved"
+    );
+    assert_eq!(
+        *lock(&a_at_create),
+        vec![Ok((3, 3))],
+        "A's frame when A4 made MapLeaf 2: its pins, and its §4.1 pins"
+    );
+    assert_eq!(tree.root(), 8, "the root is under the next MapLeaf");
+    assert_eq!(tree.root() / FANOUT, 2);
+    let trees: Vec<BTree<'_, TreeFile>> = (1..=8).map(|x| BTree::at(&pool, x)).collect();
+    leak_check(&pool, &trees).expect("no leak");
+}
+
+/// A restart for a frame (card A-4a-B's rework; A-4a-B-F1 (g); S-STORE §5.3:
+/// "with no evictable frame it releases its latches and restarts"; §5.4: "A
+/// thread that cannot pin a frame because every frame is pinned waits for an
+/// unpin"; §5.6 "Restart": the restart "reserves holding nothing"): every
+/// frame that an acquisition can reach is resident and pinned, as holds at
+/// the pool floor would hold them, so `create`'s try under the gate answers
+/// `None`. The restart releases the gate, reserves holding nothing, and waits
+/// for an unpin. At that wait the controller releases T2, the thread that
+/// holds every pin, and the waiting reserve takes one of the frames T2 held.
+/// The frame is then the operation's: the retry reserves no second one.
+///
+/// T2 is a test-only pin (S3): it takes a pin on every page and is paused
+/// once the last of them is made, so that it holds all of them at its pause
+/// and no latch, no gate and no mutex.
+///
+/// The controller waits on the `Pauser` alone: T2's pause, T1's wait for an
+/// unpin, and both threads' `Done` come there, so a T1 that ends early, by
+/// the restart budget or by an error, ends the script instead of hanging
+/// it. It records, releases, joins, and only then does the test assert.
+#[test]
+fn create_restarts_for_no_frame() {
+    let (_file, pool) = store(4096, 34, FANOUT, 1).expect("a store");
+    let pool = Arc::new(pool);
+    let frames = pool.frames();
+    // More pages than frames, so that frames run out.
+    for _ in 0..frames + 8 {
+        drop(BTree::create(&pool).expect("a create"));
+    }
+    let x = pool.lpid_stats().expect("stats").next_lpid;
+    // The next LPID's MapLeaf resident, then pages until no frame is free.
+    drop(pin(&pool, mapleaf(x / FANOUT), &Hold::nothing()).expect("the MapLeaf pinned"));
+    for page in 1..x {
+        if pool.frame_of(lpid(page)).expect("frame_of").is_none() {
+            drop(pin(&pool, lpid(page), &Hold::nothing()).expect("the page pinned"));
+        }
+    }
+    // The frames that hold a page. The pool's last `R_EPOCH` frames are card
+    // A-3c-C's epoch-copy reserve, `Reserved` from construction and beyond
+    // every frame acquisition (S-STORE §5.6 "Reserve"), so they are none of
+    // these, and the acquisitions above never reached them.
+    let mut holders: Vec<(FrameId, PageKey)> = Vec::new();
+    for f in 0..frames {
+        let info = pool.frame_info(FrameId(f)).expect("a frame's info");
+        if info.state == FrameState::Resident {
+            holders.push((FrameId(f), info.key.expect("a resident frame holds a page")));
+        }
+    }
+    let stats = pool.stats().expect("stats");
+    assert_eq!(stats.free, 0, "no frame is free");
+    assert_eq!(
+        usize::try_from(stats.reserved).expect("a count past usize"),
+        pool.reserve_frames().len(),
+        "the reserved frames are the epoch-copy reserve's, and only those"
+    );
+    assert_eq!(
+        usize::try_from(stats.resident).expect("a count past usize"),
+        holders.len(),
+        "every frame but the reserve's holds a page"
+    );
+    // How many frames are reserved before the operation. `stats()`'s count
+    // holds A-3c-C's epoch-copy reserve too, so each count below is read
+    // against this one.
+    let base = stats.reserved;
+    let (last_frame, last) = holders.last().copied().expect("a frame holds a page");
+    let pauser = Pauser::new();
+    pool.set_hook(Some(pauser.hook()));
+    pauser.pause_at(HookPoint::Pinned, last);
+    // A plain reservation's acquisition has no key: LPID 0, which is null.
+    pauser.report(HookPoint::UnpinWait, lpid(0));
+    // The tree's hook: the log, the budget, and how many frames are reserved
+    // at the `Restart`, at the `RestartPinned` and at the retry's
+    // `BeforeAlloc`, read on T1's own thread.
+    let steer = Steer::new();
+    steer.restart_budget(4);
+    let inner = steer.hook();
+    let reserved_at: NamedReadings<u32> = Arc::new(Mutex::new(Vec::new()));
+    let hook: TreeHook = {
+        let pool = Arc::clone(&pool);
+        let reserved_at = Arc::clone(&reserved_at);
+        Arc::new(move |event: &TreeEvent| {
+            inner(event);
+            let at = match event {
+                TreeEvent::Restart { .. } => "restart",
+                TreeEvent::RestartPinned => "pinned",
+                TreeEvent::BeforeAlloc { .. } => "before_alloc",
+                _ => return,
+            };
+            let read = pool.stats().map(|s| s.reserved).map_err(said);
+            lock(&reserved_at).push((at, read));
+        })
+    };
+    let (arrived, seen, at_wait, out) = thread::scope(|s| {
+        // T2, a test-only pin (S3), takes a pin on every page and is paused
+        // once the last of them is made.
+        let t2 = spawn(s, &pauser, "T2", || {
+            let mut pins: Vec<Pin<'_, TreeFile>> = Vec::new();
+            for (_, key) in &holders {
+                let pin = match pool.pin_page(*key, &Hold::nothing())? {
+                    PinOutcome::Pinned(p) => p,
+                    PinOutcome::Unmapped => {
+                        return Err(invalid("a page the test made resident is unmapped"));
+                    }
+                };
+                pins.push(pin);
+            }
+            drop(pins);
+            Ok(())
+        });
+        let arrived = pauser.next_event();
+        // T1 runs `create`.
+        let t1 = spawn(s, &pauser, "T1", || {
+            BTree::create_with_hook(&pool, hook).map(|t| t.root())
+        });
+        // T1's wait for an unpin, if it comes to one: T2 is the holder and
+        // fires none. At it T1 holds nothing and the table's mutex is free.
+        let seen = pauser.next_event();
+        let at_wait: Option<Result<(u32, u32), String>> = match &seen {
+            Event::Seen(point, at, _) if *point == HookPoint::UnpinWait && *at == lpid(0) => Some(
+                pool.stats()
+                    .map(|s| (s.reserved, s.unpin_waiters))
+                    .map_err(said),
+            ),
+            _ => None,
+        };
+        // T2's pins go, and T1's waiting reserve takes one of their frames.
+        pauser.release_all();
+        let t2_out = t2.join();
+        let t1_out = t1.join();
+        (arrived, seen, at_wait, (t1_out, t2_out))
+    });
+    assert!(
+        matches!(arrived, Event::Arrived(point, at, _) if point == HookPoint::Pinned && at == last),
+        "T2 did not pause at its last pin, on {last:?} in frame {}: {arrived:?}",
+        last_frame.0
+    );
+    assert!(
+        matches!(seen, Event::Seen(point, at, _) if point == HookPoint::UnpinWait && at == lpid(0)),
+        "T1 did not wait for an unpin: {seen:?}"
+    );
+    assert_eq!(
+        at_wait,
+        Some(Ok((base, 1))),
+        "at its wait the restart holds no frame of its own, and it is the one waiter"
+    );
+    assert_eq!(
+        steer.log(),
+        vec![
+            TreeEvent::GateAcquired,
+            TreeEvent::GateReleased { mutated: false },
+            TreeEvent::Restart {
+                cause: RestartCause::NoFrame,
+                mutated: false
+            },
+            TreeEvent::RestartPinned,
+            TreeEvent::GateAcquired,
+            TreeEvent::BeforeAlloc { lpids: 1 },
+            TreeEvent::FirstMutation,
+            TreeEvent::Allocated { lpids: vec![x] },
+            TreeEvent::GateReleased { mutated: true },
+        ],
+        "one restart for a frame, then the creation"
+    );
+    assert_eq!(
+        *lock(&reserved_at),
+        vec![
+            ("restart", Ok(base)),
+            ("pinned", Ok(base + 1)),
+            ("before_alloc", Ok(base + 1))
+        ],
+        "at the Restart the operation holds no frame of its own; at the RestartPinned \
+         the one the restart reserved; at the retry's BeforeAlloc that one and no other"
+    );
+    let (t1_out, t2_out) = out;
+    t2_out
+        .expect("T2 did not panic")
+        .expect("T2's pins on every page");
+    let root = t1_out.expect("T1 did not panic").expect("T1's create");
+    assert_eq!(root, x, "the root is the next LPID");
+    assert_eq!(pool.stats().expect("stats").unpin_waiters, 0);
+    let trees: Vec<BTree<'_, TreeFile>> = (1..=x).map(|p| BTree::at(&pool, p)).collect();
+    leak_check(&pool, &trees).expect("no leak");
 }

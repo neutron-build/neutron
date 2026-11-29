@@ -23,11 +23,23 @@
 //!   it needs, keeping no pin but the page it found cold, its reservation's
 //!   pages and MapLeafs"; "Each such restart drops the pin of every MapLeaf
 //!   left with no free LPID before it pins another"): the restart keeps the
-//!   reserved frames and the held MapLeaf pins, drops the emptied ones, and
-//!   pins what its cause needs before the operation takes the gate again.
-//!   Tests `create_restart_bound`, `restart_drops_emptied_mapleaf`; mutants
+//!   reserved frames and the held MapLeaf pins, drops the emptied ones before
+//!   it pins another, and pins what its cause needs before the operation
+//!   takes the gate again. Tests `create_restart_bound`,
+//!   `restart_drops_emptied_mapleaf`;
+//!   `restart_drops_emptied_pin_before_pinning_another` (card A-4a-B's
+//!   rework: the order, read at the pool's `CreateReady` for the MapLeaf the
+//!   restart makes, and the reserved frame, read at each `Restart`); mutants
 //!   RESTART-KEEPS-EMPTY-MAPLEAF, ALLOC-RETRY-LOWEST (both in `alloc.rs`'s
 //!   arm and A-3c's allocator).
+//! - **A restart for a frame reserves holding nothing** (§5.3: "with no
+//!   evictable frame it releases its latches and restarts"; §5.4: "A thread
+//!   that cannot pin a frame because every frame is pinned waits for an
+//!   unpin"; §5.6 "Restart": the restart "reserves holding nothing"): the
+//!   gate is released, [`Pool::reserve_with`] is made with [`Hold::nothing`]
+//!   and may wait, and the frame it gives is the operation's across the
+//!   retry, which then takes no second one. Test
+//!   `create_restarts_for_no_frame` (card A-4a-B's rework).
 //! - **The bound** (§5.6 "Restart": "with no concurrent allocation and no
 //!   change to its path, an allocation restarts at most once in all; each
 //!   further restart is charged to LPIDs another operation took or to a change
