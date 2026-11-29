@@ -2,20 +2,15 @@
 //!
 //! One catalog serves every test. It is built from `pg17_fixture.tsv`, PG
 //! 17.11's `pg_type`, `pg_cast`, `pg_operator` and `pg_proc` rows, copied
-//! byte for byte with the query that produced them (`pg17_catalog.sql`), and
+//! byte for byte with the query that produced them (`pg17_catalog.sql`,
+//! revised by the card's review so that `<>` and the zero-argument `now()`
+//! and `count()` are extracted too), and
 //! from §6's fixture: the schemas, relations, one sequence, five functions,
 //! the roles and their grants.
 //!
 //! What is the double's own, and why:
 //! - **Schemas.** `public`, `s2`, `ps`, `r2` and `pg_catalog` take ids above
 //!   60000 (T-6); so do the five `public` functions and the sequence.
-//! - **Zero-argument functions.** The committed rows hold none: the
-//!   extraction's row is NULL for a function without arguments, because
-//!   `string_agg` over an empty set is NULL (ESCALATE in this card's RESULT).
-//!   §2.5 and §3.5's pairs need `now()` and `count()`, so the double adds
-//!   PG17's rows for them (`now` 1299, `timestamptz`; `count()` 2140, an
-//!   aggregate of `bigint`) with the argument types the extraction would
-//!   have given: none.
 //! - **Types outside §3.1.** `bpchar`, `name` and `oid` are added as type
 //!   rows, so that §3.1's sentence for a type the catalog has outside the set
 //!   can be run; the binder refuses a value of any of them.
@@ -266,24 +261,6 @@ impl MemCatalog {
                     },
                 ));
             }
-        }
-        // The zero-argument rows the extraction lost (this module's doc).
-        for (oid, name, result, aggregate) in
-            [(1299u64, "now", 1184u32, false), (2140, "count", 20, true)]
-        {
-            functions.push((
-                SchemaId(PG_CATALOG),
-                FunctionRow {
-                    id: CatalogId(oid),
-                    name: name.to_owned(),
-                    args: Vec::new(),
-                    result,
-                    aggregate,
-                    polymorphic: false,
-                    variadic: None,
-                    has_defaults: false,
-                },
-            ));
         }
         catalog.functions = functions;
         for line in FIXTURE.lines() {

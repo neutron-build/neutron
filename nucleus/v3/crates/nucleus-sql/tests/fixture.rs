@@ -15,25 +15,25 @@ fn t_fixture_pg17_rows() {
     let tsv = include_bytes!("support/pg17_fixture.tsv");
     assert_eq!(
         hex(&sha256(sql)),
-        "f3a55ea54465a522bb4ebe15babf633645f80f8ad729d24c8d22fb835046f273"
+        "180469f12e3aa11eeaa11acaaa95f180383f171a598bf81e9bb880e35ce05bad"
     );
     assert_eq!(
         hex(&sha256(tsv)),
-        "644e4a33e3f8385f33f3fb14e182e7cfb25d9a269d512d702eb8c3b4efb401a4"
+        "eb205dc67a9ee3fd17b678b4e028e8ec8b77ce81ae4fd68be1fa4338060f3eff"
     );
     let text = std::str::from_utf8(tsv).unwrap();
     let lines: Vec<&str> = text.lines().collect();
-    assert_eq!(lines.len(), 570);
+    assert_eq!(lines.len(), 640);
     assert_eq!(lines.iter().filter(|l| l.starts_with('#')).count(), 6);
     assert_eq!(lines.iter().filter(|l| l.starts_with("type\t")).count(), 30);
     assert_eq!(lines.iter().filter(|l| l.starts_with("cast\t")).count(), 59);
     assert_eq!(
         lines.iter().filter(|l| l.starts_with("oper\t")).count(),
-        181
+        215
     );
     assert_eq!(
         lines.iter().filter(|l| l.starts_with("func\t")).count(),
-        294
+        330
     );
 
     let c = MemCatalog::new();
@@ -62,6 +62,21 @@ fn t_fixture_pg17_rows() {
     assert!(
         eq.iter()
             .any(|o| o.left == Some(2277) && o.right == 2277 && o.function.name == "array_eq")
+    );
+    // The zero-argument rows and `<>`, which the first extraction lost
+    // (`string_agg` over no arguments is NULL; `<>` was not among the names).
+    assert!(
+        c.function("now", &[])
+            .is_some_and(|r| r.id.0 == 1299 && r.result == 1184)
+    );
+    assert!(
+        c.function("count", &[])
+            .is_some_and(|r| r.id.0 == 2803 && r.result == 20 && r.aggregate)
+    );
+    assert!(
+        c.operators(pg, "<>", 2)
+            .iter()
+            .any(|o| o.left == Some(23) && o.right == 23 && o.function.name == "int4ne")
     );
     // A row with an argument outside §3.1 is absent.
     assert!(!f("text", &[142]));

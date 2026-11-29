@@ -260,10 +260,8 @@ fn t_bind_limits() {
         shape("SELECT 1 FROM t WHERE a = 0 OR (a = 1 OR a = 2)"),
         vec![vec![0, 1], vec![0, 0]]
     );
-    // (The doc's statement writes `<>`; the fixture holds no `<>` row, so the
-    // AND tree is checked with `=`.)
     assert_eq!(
-        shape("SELECT 1 FROM t WHERE a = 0 AND a = 1 AND a = 2"),
+        shape("SELECT 1 FROM t WHERE a <> 0 AND a <> 1 AND a <> 2"),
         flat
     );
 
