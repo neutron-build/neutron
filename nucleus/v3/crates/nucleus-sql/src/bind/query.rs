@@ -190,19 +190,6 @@ fn value_kind(value: &Value) -> ValueKind<'_> {
     }
 }
 
-/// Whether a parse-tree expression is a bare literal of unknown type: a
-/// string constant or NULL, parentheses aside.
-fn is_bare_unknown_literal(expr: &AExpr) -> bool {
-    let mut node = expr;
-    while let AExpr::Nested(inner) = node {
-        node = inner;
-    }
-    matches!(
-        as_value(node).map(|value| value_kind(&value.value)),
-        Some(ValueKind::String | ValueKind::Null)
-    )
-}
-
 /// Whether a parse-tree expression is a bare integer constant.
 fn integer_constant(expr: &AExpr) -> Option<usize> {
     match as_value(expr).map(|value| value_kind(&value.value)) {
@@ -678,34 +665,21 @@ impl Binder<'_> {
                 Some(coerce::to_boolean(self, bound, "HAVING")?)
             }
         };
-        // The select list (§2.5).
+        // The select list (§2.5). How many output columns each select-list
+        // item gave (a wildcard gives several).
         let mut select_list = Vec::new();
         let mut outputs = Vec::new();
-        // How many output columns each select-list item gave (a wildcard gives
-        // several), and the output items that are a bare unknown literal
-        // without an alias (§2.5's pair).
         let mut counts = Vec::with_capacity(select.projection.len());
-        let mut bare_literals = Vec::new();
         for (item, (expr, alias)) in select.projection.iter().zip(&written) {
             let before = outputs.len();
             self.bind_select_item(item, *expr, *alias, &mut select_list, &mut outputs)?;
             counts.push(outputs.len() - before);
-            if alias.is_none() && expr.is_some_and(is_bare_unknown_literal) {
-                bare_literals.push(outputs.len() - 1);
-            }
         }
         let distinct = matches!(select.distinct, Some(Distinct::Distinct));
+        // An unknown literal of the select list is `?column?` in any level,
+        // grouped or not (§2.5's observed pair; PG 17.11, observed).
         // §2.6: in a grouped level, a column of the level outside every aggregate is ungrouped.
         let grouped = !group_by.is_empty() || having.is_some() || self.levels[level].has_aggregate;
-        if grouped {
-            // In a grouped level an unresolved literal is named by the type it
-            // takes, text, as a cast is (§2.5's pair; PG17, observed).
-            for index in bare_literals {
-                if outputs[index].name == "?column?" && outputs[index].r#type.oid == types::TEXT {
-                    outputs[index].name = "text".to_owned();
-                }
-            }
-        }
         // Each item's output name, as bound, when the item has exactly one
         // output column: what ORDER BY's bare name matches first (§2.6).
         let mut item_names = Vec::with_capacity(counts.len());

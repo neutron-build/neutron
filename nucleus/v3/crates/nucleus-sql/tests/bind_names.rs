@@ -118,12 +118,22 @@ fn t_bind_names() {
         ("postgres", DEFAULT_PATH, "SELECT * FROM t, (SELECT t.a) s", Expect::Err("42P01", "invalid reference to FROM-clause entry for table \"t\"", "There is an entry for table \"t\", but it cannot be referenced from this part of the query.", "To reference that table, you must mark this subquery with LATERAL.")),
         ("postgres", DEFAULT_PATH, "SELECT * FROM t NATURAL JOIN u", Expect::Outputs(&[("a", "integer"), ("b", "text"), ("c", "bigint"), ("d", "text")])),
         // §2.5 output column names.
+        // §2.5's observed pair, draft 3, the 19 names as the doc gives them: the
+        // unknown literals of a grouped level are `?column?` of type text, as
+        // in any other level (items 8 to 10).
         ("postgres", DEFAULT_PATH, "SELECT 1, a+1, count(*), CASE WHEN true THEN 1 END, coalesce(1,2), 1::int4, 'x'::text, 'y', NULL, (SELECT 1), EXISTS(SELECT 1), ARRAY[1], a, s.a, -a, a IS NULL, nullif(1,1), greatest(1,2), cast(a AS int8) FROM (SELECT 1 AS a) s GROUP BY a", Expect::Outputs(&[
             ("?column?", "integer"), ("?column?", "integer"), ("count", "bigint"), ("case", "integer"), ("coalesce", "integer"),
-            ("int4", "integer"), ("text", "text"), ("text", "text"), ("text", "text"), ("?column?", "integer"), ("exists", "boolean"),
+            ("int4", "integer"), ("text", "text"), ("?column?", "text"), ("?column?", "text"), ("?column?", "integer"), ("exists", "boolean"),
             ("array", "integer[]"), ("a", "integer"), ("a", "integer"), ("?column?", "integer"), ("?column?", "boolean"),
             ("nullif", "integer"), ("greatest", "integer"), ("a", "bigint"),
         ])),
+        // Derived from §2.5 (the gate's R1 of the second verdict): an unknown
+        // literal is `?column?` of type text in every grouped form.
+        ("postgres", DEFAULT_PATH, "SELECT 'y' FROM t GROUP BY 1", Expect::Outputs(&[("?column?", "text")])),
+        ("postgres", DEFAULT_PATH, "SELECT (SELECT 'y' FROM t GROUP BY 1)", Expect::Outputs(&[("?column?", "text")])),
+        ("postgres", DEFAULT_PATH, "SELECT 'y' FROM t HAVING true", Expect::Outputs(&[("?column?", "text")])),
+        ("postgres", DEFAULT_PATH, "SELECT 'y', count(*) FROM t", Expect::Outputs(&[("?column?", "text"), ("count", "bigint")])),
+        ("postgres", DEFAULT_PATH, "SELECT * FROM (SELECT 'y' FROM t GROUP BY 1) s", Expect::Outputs(&[("?column?", "text")])),
         // §2.6 grouping and ordering.
         ("postgres", DEFAULT_PATH, "SELECT a AS b FROM t ORDER BY b", Expect::Outputs(&[("b", "integer")])),
         ("postgres", DEFAULT_PATH, "SELECT a AS x, b AS x FROM t ORDER BY x", Expect::Err("42702", "ORDER BY \"x\" is ambiguous", "", "")),
