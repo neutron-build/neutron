@@ -63,7 +63,10 @@
 //! `prev_epoch_register_held_through_append` (a frame stays in the list's
 //! register until its record is appended) and
 //! `claim_refused_copy_stays_findable` (K10 makes a claimed copy unfindable
-//! only once its record is appended).
+//! only once its record is appended). The gate's model-checker probes of
+//! these orders catch their mutants in some executions of an exploration
+//! only, which is not a kill the harness counts; these tests read the same
+//! orders where one thread sees them.
 //!
 //! Mutants (the rework; the gate's sweep ids): SR01, SR05
 //! (`reserve_index_chain`); SR62 (`reserve_index_claim_removes_tail`); SR24
