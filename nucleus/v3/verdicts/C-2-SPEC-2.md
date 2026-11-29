@@ -1,158 +1,116 @@
 Card: C-2-SPEC-2
 Class: spec
 Card-gate: P
-Verdict: REWORK
+Verdict: MERGE
 Gate-tier: P
-Gate-model: claude-opus-5-5 (high)
-Gate-session: T3 review sub-agent for thread 45584af2-e651-490e-862c-3402320cffa3, the independent P gate of card C-2-SPEC-2 (this agent wrote neither the card, nor its application aab0ec97, nor the amendments, and is not the orchestrator)
+Gate-model: claude-opus-5-5 (medium)
+Gate-session: T3 review sub-agent 1ea08650-b694-4212-b69c-abd8b1868757 for thread 45584af2-e651-490e-862c-3402320cffa3, the independent confirming P gate of card C-2-SPEC-2 after rework 1 (this agent wrote neither the card, nor its applications aab0ec97 and 6702cc6e, nor the first verdict 64e358f4, and is not the orchestrator)
 Date: 2026-11-28
 Gate-exit: GATE EXIT=0
-Commit: aab0ec974d76caab0565933713ee4613fdf907bc
-Mutants: spec text, none in code. The 11 new named mutants were judged by reading against their pairs: INPUT-TYPMOD caught, LENGTH-NODE-DROPPED caught, LENGTH-EXPLICIT-LOST caught, STAGED-AS-SYNTAX caught, OPERATOR-BOUND-OFF caught, DEPTH-COUNTS-TOTAL caught, DEPTH-ADDS-AT-ENTRY caught, NEST-LIMIT-RAISED caught, SPINE-RECURSIVE caught only if the binder's debug frame per chain level is over about 210 bytes (NIT-4), OR-NOT-FLATTENED caught, PRIV-USING-LEFT-UNRECORDED caught (this gate re-observed the r5m pair). The gate's own: BRACKETS-UNCOUNTED UNCAUGHT, WORDS-ANDOR-ONLY UNCAUGHT, GROUPS-SUMMED UNCAUGHT (all three: C-2-SPEC-2-F1); NEST-LIMIT-LOWERED (limit 32) caught (abs 46 pair)
-Followups: C-2-SPEC-2-F1
+Commit: 6702cc6ec684257c64b46ee89abc8f726caee74f
+Mutants: spec text, none in code; judged against their pairs, the four rework mutants also on a probe of the pin. STRICT-DIALECT-OFF caught (probe: PG dialect parses 47 NOTs, 47 CASEs and 24 = ANY levels give 42601-class syntax errors), BRACKETS-UNCOUNTED caught (subscripts 5,001), WORDS-ANDOR-ONLY caught (IS NULL 10,001), GROUPS-SUMMED caught (AND groups 9,998), CASE-NOT-SPLIT caught (20,000-branch CASE); SPINE-RECURSIVE caught (512 KiB pair, NIT-4 closed). The gate's own: RESERVE-NOT-CASE-ONLY (dialect reserves only NOT and CASE) caught by the = ANY 23/24 pair (probe: 24 levels still give "Expected: :, found: ="); RESERVE-R-ONLY (dialect reserves the 77 words alone, dropping the PostgreSQL dialect's own list) equivalent on every input tried (no pair can catch it; see NIT-1)
+Followups: none
 
 ## Verdict in brief
 
-**REWORK**, on `aab0ec974d76caab0565933713ee4613fdf907bc`, for one spec defect, RW-1. §1.3's nesting rule says that every statement past the pinned parser's nesting limit fails with 54001, and that NOT nests to 47. On `sqlparser` 0.64.0 neither holds:
-- For NOT, CASE and `= ANY(ARRAY[…])`, the pin swallows its own `RecursionLimitExceeded` and returns an ordinary syntax error, so the parse step cannot tell those refusals from 42601.
-- At 47, `SELECT NOT … NOT a FROM t` is not refused. It parses with another meaning: 46 NOTs over a column named `not`, aliased `a`.
-
-Everything else holds:
-- The mechanics are exact: my own applier reproduces the doc byte for byte, and Acceptance 1–11 pass in both locales.
-- Every PG 17.11 claim the brief named was re-observed and matches.
-- The E-2 and E-4 rulings are sound.
-- Fresh-gate is clean.
-
-The defect is in text the card wrote, and the fix is small, so this is REWORK, not ESCALATE.
-
-## Gate run
-
-- **Scaffold extract** (GATE-PROMPT step 1), into `/var/tmp/tmp.HR7IQ0dVsw` (TMPDIR under /var/tmp). The shallow `--no-local` clone printed **17f5ee9242d853b4728155c6cd39cc1fb6508505**. There was no `EXTRACT FAILED` line.
-- **The run**, from `~/Workspace/neutron-v3`: `systemd-run --user --scope --quiet -p CPUWeight=10000 -- env PATH=$HOME/.cargo/bin:$PATH CARGO_TARGET_DIR=$HOME/.cache/nv3-target/gate-C-2-SPEC-2 TMPDIR=/var/tmp bash "$fg/fresh-gate.sh" aab0ec974d76caab0565933713ee4613fdf907bc`. The scope started. Stdout and stderr went separately to `~/.cache/nv3-review/gate-C-2-SPEC-2/fg.out` and `fg.err`.
-- **Its lines, verbatim:**
-  - `fresh-gate: commit aab0ec974d76caab0565933713ee4613fdf907bc`
-  - `fresh-gate: base 17f5ee9242d853b4728155c6cd39cc1fb6508505`
-  - `fresh-gate: checks passed (5094 files hashed in 4.90 s)`
-  - `fresh-gate: 2 file(s) matched through their eol conversion`
-  - `STEP test EXIT=0`, `STEP clippy EXIT=0`, `STEP fmt EXIT=0`, `advisories ok, bans ok, licenses ok, sources ok`, `STEP deny EXIT=0`, `STEP wasm32 EXIT=0`, `STEP core-paths-selftest EXIT=0`
-  - `STEP enforcement-tests SKIPPED (no scripts/ or tools/ change)`
-  - `api-surface: no files in scope`, `STEP api-surface EXIT=0`
-  - the literal last line: `GATE EXIT=0` (process exit 0; `fg.err` empty)
-- **Known load rows (FAST-TRACK §3):** none failed, so the enforcement step was not re-run. The only slow-test notices were "has been running for over 60 seconds" lines, and every test passed.
-- `$fg` was removed afterwards.
+**MERGE**, on `6702cc6ec684257c64b46ee89abc8f726caee74f` (d6998e45 reverts aab0ec97; 6702cc6e re-applies the reworked card). RW-1, C-2-SPEC-2-F1 and NIT-1 of the first verdict are resolved. The resolution was checked on the pin with the gate's own probe and against PG 17.11.
 
 ## Mechanics
+- **Card:** sha256 `dd6bdfc9…56e5`, 398 lines, 15 blocks.
+- **Doc at tip:** sha256 `7b8664fc98a677956c7cd9150737238afc370b1c95838115b1d72df4be3faea8`, 287 lines. This equals the card's dry-run result.
+- **Scope:** `git diff nucleus/v3-scaffold...6702cc6e` touches only `nucleus/v3/docs/C-2-binder.md` (numstat 43/17) and this verdict file. Both are allowed. No protected path is touched.
+- **Acceptance lines 1–11:** extracted by the gate's own parser and run on a fresh `--no-local` clone at the tip, in the default locale (en_CA.UTF-8) and under `LC_ALL=C`. All 11 pass in both.
+- **Planted faults:** three, each caught by lines 7 and 9:
+  - "nest to 46" changed to 47;
+  - the CASE/END group clause dropped;
+  - "(observed)" dropped from the dialect sentence.
 
-- **Scope.** `git diff --stat nucleus/v3-scaffold...HEAD` lists only `nucleus/v3/docs/C-2-binder.md` (34+, 17−), the card's one Touch only path. The tip is one commit on 17f5ee92, the worktree is clean, and nothing is in a protected path.
-- **The doc.** The base doc is sha256 `7eadefb1…5312` (the Base line). The tip doc is `517840deb526515a294ca43e2a39c2e87549859b7b4e6c61a022343cd11e5f57`, 278 lines. Card sha256: `07abc2a65474c8e5edd209d51100c3b6b0739c0e9cdaf9d8d95ad0718784be76`.
-- **My own applier** (`gate-C-2-SPEC-2/mech/myapply.py`, written without reading `apply_blocks.py`) does the following:
-  - parses the card's 17 blocks itself;
-  - checks that each Old occurs once in the untouched file, in file order and without overlap;
-  - replaces `<date>` with 2026-11-28.
+  The clone's tree was restored to clean afterwards.
+- **Fresh-gate:**
+  - prefixed with `systemd-run --user --scope -p CPUWeight=10000`, TMPDIR=/var/tmp;
+  - scaffold extract 17f5ee9242d853b4728155c6cd39cc1fb6508505.
 
-  The result is **byte-identical** (`cmp`) to the tip's doc.
-- **Acceptance 1–11.** I parsed them from the card myself and ran each with `/bin/sh -c` on a fresh `--no-local` clone at the tip. They pass 11 of 11 in the default locale (en_CA.UTF-8) and 11 of 11 under `LC_ALL=C`. Line 12 is the fresh-gate run above.
-- **My own planted faults,** each caught (failing lines in parentheses): "NOT to 47" changed to 46 (9, 11); a trailing newline (9, 11); the release stack floor changed from 2 MiB to 1 MiB (7, 9, 11). The clone was restored clean.
+  Its lines:
+  ```
+  fresh-gate: commit 6702cc6ec684257c64b46ee89abc8f726caee74f
+  fresh-gate: base 17f5ee9242d853b4728155c6cd39cc1fb6508505
+  fresh-gate: checks passed (5095 files hashed in 1.68 s)
+  fresh-gate: 2 file(s) matched through their eol conversion
+  STEP test EXIT=0 / clippy EXIT=0 / fmt EXIT=0 / deny EXIT=0 / wasm32 EXIT=0 / core-paths-selftest EXIT=0
+  STEP enforcement-tests SKIPPED (no scripts/ or tools/ change)
+  STEP api-surface EXIT=0
+  GATE EXIT=0
+  ```
+  stderr was empty. No FAST-TRACK §3 known load or zombie rows appeared. The host load average was about 25 during the run.
 
-## PG 17.11 checks
+## RW-1: resolved on the pin
+**The probe.** The gate built its own probe, `~/.cache/nv3-review/gate2-C-2-SPEC-2/probe`:
+- `sqlparser =0.64.0`, `std` only, release build on a 64 MiB thread.
+- `Strict(PostgreSqlDialect)` was generated from `dialect/postgresql.rs`. It forwards all 64 methods that `impl Dialect for PostgreSqlDialect` overrides, plus `dialect()`.
+- `is_reserved_for_identifier` = the PostgreSQL dialect's own answer OR the PG17 catcode-R words.
+- The word list was fetched by the gate from the pinned image: `pg_get_keywords()`, 78 words with catcode R. 77 of them are pin keywords; ANALYSE is not. Both counts match D-8.
+- The recursion limit is the default 50.
+- Only one place in the pin reads `is_reserved_for_identifier`: `parser/mod.rs:1954`, in the `Err` arm of the reserved-word prefix. So only the recovery of a construct that failed can change.
 
-These ran through `nucleus/v3/bench/nbench/bin/nb-podman`, on the pinned image `postgres:17@sha256:2d2b8998…`, with `--network none` and `--rm`. The script is `gate-C-2-SPEC-2/pg/gen.py` and the output is `pg/q2.out` (`PostgreSQL 17.11 (Debian 17.11-1.pgdg13+2)`).
+**Shapes, the PostgreSQL dialect → Strict.**
 
-**Housekeeping.**
-- A first run (`q.out`) held a 400,000-term `SELECT count(*) … OR …` without an index. It was still running after more than 16 minutes, and `pg_cancel_backend` did not stop it.
-- I removed that container (`podman rm -f`) and re-ran with the card's own form at 100,000 terms (`SELECT 1 FROM t WHERE …`).
-- The card's record (`pg/q9.out`) shows the 400,000-term form finishing in 44.7 s, so the doc's 400,000 claim rests on that record, not on this gate.
-- Both containers are gone.
+| Shape | Last depth that parses (both dialects) | At the next depth and beyond, PG → Strict |
+|---|---|---|
+| NOT, select list | 46 | at 47, PG **parses (the misparse)** → RecursionLimitExceeded; from 48, "Expected: end of statement" → RecursionLimitExceeded |
+| NOT in WHERE | 46 | syntax error → RecursionLimitExceeded |
+| CASE in a select list, in WHERE, with ELSE | 46 | syntax error at col 18/28 → RecursionLimitExceeded |
+| `= ANY (ARRAY[…])` | 23 | "Expected: :" → RecursionLimitExceeded |
+| NOT over CASE | 23 | syntax error → RecursionLimitExceeded |
+| `NOT a = ((…))` (the enclosing case D-8 names) | 44 | syntax error → RecursionLimitExceeded |
+| `abs(`, parentheses | 46 | RecursionLimitExceeded either way |
+| FROM subqueries, EXISTS | 23 | RecursionLimitExceeded either way |
 
-| Claim | Observed by this gate |
-|---|---|
-| 54001 for an over-deep statement, and its condition name | `SELECT 1 + … + 1` with 5,000 `+` gives `54001: stack depth limit exceeded`, HINT `max_stack_depth`, at `check_stack_depth`; 4,000 `+` runs. `EXCEPTION WHEN statement_too_complex` catches SQLSTATE 54001, and `program_limit_exceeded` catches 54000. |
-| 6,000 inside plus 6,000 after | 54001 |
-| A 20,000-row INSERT, IN with 20,000 elements, a large OR | `INSERT 0 20000`; IN with 20,000 runs; an OR of 100,000 terms runs; an OR of 5,001 terms runs |
-| PREPARE and EXECUTE with a typmod | `PREPARE p1`, `p2` and `p3` all succeed and are listed in `pg_prepared_statements`. Then `EXECUTE p1` gives 22001 `value too long for type character varying(3)`, `EXECUTE p2` gives `abc`, and `EXECUTE p3` gives 22003 `numeric field overflow` with the doc's DETAIL. `'abc   '` is inserted as `abc`, length 3. |
-| D-6's trees (`debug_print_parse`) | For `'abcdef'::varchar(3)`: FUNCEXPR 669, funcformat 1, args a varchar Const with typmod −1, int4 7, and bool true. For `INSERT … ('abcd')`: the same with funcformat 2 and bool false. For `'1 day 02:03:04.5678'::interval(1)`: a Const with typmod 2147418113 and no FUNCEXPR. `(a=0 OR a=1) OR a=2` gives one OR of three arguments; `a=0 OR (a=1 OR a=2)` gives a nested OR. |
-| `FOR UPDATE OF t, u` | Runs (0 rows), as does `… OF t FOR UPDATE OF u`. `count(*) … FOR NO KEY UPDATE` and `… FOR KEY SHARE` give 0A000 `… is not allowed with aggregate functions`. `(SELECT 1) WITH ORDINALITY` gives 42601 `syntax error at or near "WITH"`. `DELETE … WHERE CURRENT OF c` gives 34000. |
-| The `r5m` pair | As `r5m` (SELECT on `u`, SELECT (b) on `t`): `USING (a)` and `NATURAL JOIN` give 42501 `permission denied for table t`, and `ON true` runs |
-| Nesting in PG17 | 1,000 nested `abs(` runs; 10,000 parentheses give 42601 `memory exhausted at or near "("` |
+At every depth up to the limit, the two dialects give identical ASTs (Debug hash). §1.3's numbers hold exactly: NOT and CASE nest to 46, and `= ANY` and subqueries to 23. Past each limit, every shape now gives the parser's nesting refusal, so 54001 is reachable as written.
+
+**Below the limits, nothing changes for the doc.** The gate extracted every code-quoted statement in the tip's doc that has no ellipsis: 82 of them, its own extraction. 80 give the same AST under both dialects. The other two are `SELECT NOT , 1` and `SELECT CASE , 1`, which §1.3 itself names. The author's 300-line corpus gives 298 the same and the same two different.
+
+The gate's own 42-statement set covered:
+- current_*, user, session_user and system_user;
+- CAST, ARRAY, quantified comparisons, quoted reserved names, `t.all`, FOR UPDATE OF, FETCH, FILTER, trim, overlay, substring, extract, interval, EXISTS;
+- reserved words used bare.
+
+In that set, only `SELECT case FROM t` and `SELECT cast FROM t` changed, besides the two above. PG 17.11 gives 42601 for all four (observed, network off). Every difference moves toward PG17.
+
+**T-7 ruling: accepted.** PLAN-v3 §3.6 (line 262) says "the `sqlparser` crate, PostgreSQL dialect". The wrapper keeps that dialect's behaviour:
+- It reports the PostgreSQL dialect's `TypeId`, so the parser's `dialect_of!(… PostgreSqlDialect)` paths apply.
+- It forwards every override.
+- It changes only the recovery after a reserved-word prefix fails, and it changes it to PG17's own grammar rule.
+
+It uses the crate's public `Dialect` trait, with no fork and no git source. This is a configuration of the PostgreSQL dialect, not a different dialect. The 42601 fallback is not needed.
+
+## F1, CASE-NOT-SPLIT and NIT-1
+**The pairs.** Each mutant was checked against its pair as written in §6:
+- BRACKETS-UNCOUNTED: with `[`/`]` uncounted, 5,001 subscripts have depth 0. They pass the depth pass and reach the binder's 0A000, where the pair wants the operator DETAIL.
+- WORDS-ANDOR-ONLY: 10,001 IS would have depth 0, so it binds where it must fail.
+- GROUPS-SUMMED: 9,998 AND groups would sum far past 10,000, so the binding pair fails.
+- CASE-NOT-SPLIT: a 20,000-branch CASE would hold 20,000 `=` in one segment, so it is refused where it must bind.
+
+**Arithmetic from §1.3's rule.** The gate recomputed each depth:
+- OR chain: 5,000 terms gives 9,999; 5,001 gives 10,001.
+- AND groups: 9,998 gives 9,997 + 3 = 10,000; 9,999 gives 10,001.
+- IS NULL: 10,000 / 10,001.
+- Subscripts: 5,000 gives 10,000.
+- IN list: 2. VALUES: 1. 20,000-branch CASE: 1.
+- 6,000 + 6,000: 12,000.
+
+All match the doc.
+
+**PG 17.11 spot-checks** (pinned image `postgres:17@sha256:2d2b8998…f9e3`, through nbench's `nb-podman run --rm --network=none`):
+- `SELECT a IS NULL … FROM t` fails with 54001 at both 10,000 and 10,001 IS. This matches "fails at 10,000".
+- The OR of 9,999 `(a = i AND b = 'x')` groups runs.
+- A searched CASE of 20,000 branches runs. NIT-1 is closed: draft 2 binds it.
+- NOT×47, NOT×48, CASE×47 and `= ANY`×24 all run in PG17. This matches "PG17 runs each at 1,000", and these are the shapes the system now refuses with its own 54001.
 
 ## Findings
+None blocking.
 
-### RW-1 (defect): §1.3's nesting rule does not hold on the pin
+- NIT-1: §1.3's dialect bullet says the 78 words "are reserved for identifiers". It does not say whether the PostgreSQL dialect's own list (EXISTS, STRUCT, TRIM; INTERVAL excepted) stays reserved as well. The probe built it as a union. The R-only variant gave identical results on every shape and on all three corpora, so the choice has no observed effect. C-2a's card may want to name it.
+- NIT-2: JOIN … ON conditions form one segment, so a statement whose join conditions hold more than 10,000 operators is refused. PG17 would run such a join. The doc records this as a deliberate limit, which is acceptable as written.
 
-These were measured with a probe crate on `sqlparser =0.64.0`, PostgreSqlDialect, `with_recursion_limit(50)`. Sources are in `gate-C-2-SPEC-2/probe/src/bin/{nestvar,notast,fallback}.rs` and outputs in the matching `.txt` files. The error *variant* was checked, not just Ok or Err.
-
-**1. Admitted, but with another meaning.** At 47, `SELECT NOT … NOT a FROM t` parses as 46 `NOT`s over `Identifier("NOT")` with alias `a`. `SELECT NOT×47 true` parses the same way, with alias `true`. At 46, a real 46-level NOT is built. In WHERE, 46 parses correctly and 47 is a syntax error.
-
-So the doc's "NOT to 47" (from `e2/nest_stack.out`, which recorded Ok or Err only) is wrong. A real NOT nesting stops at 46, and the 47th level is accepted silently with another meaning. A binder following draft 2 would answer 42703 `column "not" does not exist`, where PG17 runs the statement. If a relation had a column `"not"`, it would return a wrong value.
-
-**2. Refused, but not as a nesting refusal.** Past the limit, the pin returns `ParserError("Expected: end of statement, …")`, not `RecursionLimitExceeded`, for:
-- NOT, from 48;
-- CASE (`CASE WHEN true THEN … END`, and its ELSE form), from 47;
-- `1 = ANY(ARRAY[` nesting, from 24.
-
-The pin does return `RecursionLimitExceeded` for parentheses, `abs(`, `coalesce(`, CAST, unary minus, INTERVAL, ARRAY, ROW, BETWEEN, `substring`, nested joins, parenthesized queries, and FROM, EXISTS, IN and scalar subqueries. So §1.3's pairs (`abs` 46/47, FROM subqueries 23/24) are unaffected.
-
-**3. Why this is a defect.**
-- §1.3 says "A statement past it fails with DETAIL `The statement nests more deeply than the parser allows.`", and §4 says "a refusal at the parser's nesting limit stays 54001".
-- For the shapes in point 2, the parse step only sees a syntax error. Under §4's own rule it must then answer 42601 with the parser's message.
-- So, as written, the rule cannot be met for NOT, CASE and `= ANY`. The doc also lists CASE among the shapes that "nest to 46", which implies 54001 at 47.
-
-**Safety is not affected.** The recursion counter still stops the descent, so the swallowed errors produce a shallow tree or an error, never a deeper stack.
-
-**4. What the rework must do** (the design is the author's choice):
-- (a) Correct "NOT to 47" to 46.
-- (b) Record the NOT×47 misparse, and rule on it. Either refuse it, for example with a token-level bound on NOT and CASE nesting kept below the parser's limit, or carry it as an open point under I-BIND-SURFACE.
-- (c) Say what the parse step answers past the limit for the shapes the pin reports as syntax errors. Either accept 42601 there and record it, or specify a detection the parse step can actually make.
-- (d) Add a pair for whichever ruling is chosen.
-
-**Related, but not caused by this card:** the pin also parses `SELECT NOT NOT FROM t` as `NOT NOT "FROM" AS t` at depth 2. Reserved words are taken as identifiers regardless of the limit. C-2a's I-BIND-SURFACE should know of this (NIT-5).
-
-## Rulings on the brief's items 3 and 4
-
-**Item 3: is staging the lock forms with 0A000 right for a PG-compatible replacement?** Yes, as an interim measure.
-- An exact 0A000 is honest. It never takes a weaker row lock than the one asked for, which is the danger a rewrite has, because `LockClause` has no span.
-- I confirmed that `LockClause { lock_type: Update|Share, of: Option<ObjectName> }` and `parse_lock` are as the card says.
-- Detection runs only on the parser's error path, so it cannot fire on a statement that parses. The pin rejected the OF list in all 9 forms I tried: top level, lower case, NOWAIT, SKIP LOCKED, a qualified name, a FROM subquery, an INSERT … SELECT, an IN subquery, and VALUES. The legal neighbours parse: `FOR UPDATE OF t FOR UPDATE OF u`, and a scalar subquery with one OF followed by a comma.
-- The plan to move the pin is sound. A spec card re-measures §1.3's limits and returns the strengths with their restriction pairs.
-- There is no safer choice short of a fork. An ordinal mapping of rewritten lock clauses onto `Query.locks` is possible, but it is fragile, so I agree it should not be used.
-- **Owner-level:**
-  - the upstream pull requests for the OF list and for WHERE CURRENT OF (outward-facing);
-  - any vendoring or `[patch]` fork, which `deny.toml`'s `allow-git = []` forbids, and which I do not recommend.
-- Priority: FOR NO KEY UPDATE is what ORMs emit for "no key" locking (for example Django's `select_for_update(no_key=True)`; this is my recollection, not checked). The pin move that returns the two strengths should therefore come early.
-- I did not check upstream's PR 2988 myself (no network); that rests on the card's record.
-
-**Item 4: the depth rule.**
-- **Can it refuse a legitimate statement?** Yes, by design: an OR of more than 5,000 terms, 47 nested parentheses, `abs(` or CASE, and 24 nested subqueries, all of which PG17 runs.
-- **There is one refusal the doc does not record.** Searched-CASE branches and JOIN … ON conditions are not comma segments. So `CASE WHEN a = 0 THEN 0 WHEN a = 1 …` with more than 10,000 branches is refused, although PG17 runs 20,000 branches (observed here) and the pin parses 200,000 flat in 2.2 s (NIT-1).
-- **Can a hostile statement still crash the process?** I found no route:
-  - Every recursion in the pin goes through one of its six guarded entry points (`parse_statement`, `parse_subexpr`, `parse_data_type_helper`, `parse_query`, `parse_table_factor`, `parse_interval`).
-  - Dots are a flat `Vec` (`parse_compound_expr`). INTERVAL is guarded.
-  - At the nesting limit, 17 shapes at depths up to 60 parse or fail in under 2 ms each, so there is no exponential backtracking.
-  - Flat inputs (IN, VALUES, searched CASE, dots, select lists, joins) grow near-linearly up to 200,000 elements. The 200,000 rows were noisy under fresh-gate's load.
-  - The depth pass is linear.
-- **Remaining risks:**
-  - The binder's own frames are unmeasured until C-2a's `t_bind_limits` runs, which the card says.
-  - The `[`/`]` and operator-word parts of the bound are load-bearing, and no pair tests them (F1).
-
-## Follow-up
-
-- **C-2-SPEC-2-F1** (a test-plan gap; it can be folded into the rework). Three mutants of §1.3's operator depth survive every pair in `t_bind_limits`:
-  - **BRACKETS-UNCOUNTED**: the `[` and `]` of a group are not operator tokens. The card measured subscript chains aborting at 20,000 in a debug build on 2 MiB, and statements of that kind would pass the bound.
-  - **WORDS-ANDOR-ONLY**: only AND and OR are counted among the words. UNION, IS and COLLATE chains then pass.
-  - **GROUPS-SUMMED**: a segment adds the depths of its groups instead of taking the greatest. This over-refuses: an OR of AND groups is refused near 2,500 groups instead of 9,999.
-
-  Add pairs for:
-  - a subscript chain over the bound (it is outside the slice, but the depth pass runs before the binder);
-  - a word chain other than AND and OR (for example `x IS NULL IS NULL …`);
-  - `SELECT count(*) FROM t WHERE (a = 0 AND b = 'x') OR …`, which binds with 9,998 groups and fails with 9,999, as the "Observed" bullet already measures.
-
-  Name the three mutants.
-
-## NITs
-
-- NIT-1: §1.3's "Observed" bullet should record that searched-CASE branches and JOIN … ON conditions count toward the depth: a searched CASE of more than 10,000 branches is refused, and PG17 runs 20,000. Alternatively, a later draft could make WHEN, THEN and ELSE divide segments inside CASE … END; the pin's CASE keeps its branches in a `Vec`.
-- NIT-2: the card says "B4, B9, B15 and B17 insert after their Old". B10 and B11 also keep their Old as a prefix, and B17 is not a pure insert-after (it splits O-5 from the Changelog). This has no effect on the result.
-- NIT-3: the Changelog says "The slice narrows by the two lock strengths and OF lists …; no other rule is weakened". §1.3's limits also refuse statements that draft 1 did not limit, so name them there.
-- NIT-4: SPINE-RECURSIVE is killed only if a recursive walk's debug frame exceeds about 210 bytes per level: the pin's own drop of a 20,000-operator chain fits in 2 MiB. Prefer a pair that cannot depend on frame size, for example 10,000 `+` on a thread with a smaller stack, or a structural check.
-- NIT-5: the pin takes reserved words as identifiers or aliases where PG17 does not (`SELECT NOT NOT FROM t` parses at depth 2 as `NOT NOT "FROM" AS t`). Worth a line in §4 or §8 for C-2a.
-- NIT-6 (T-4): as I recall, Rust's wasm32 targets link with a 1 MiB stack by default, so D-5 must raise it. I have not checked this.
+## Scratch
+- `~/.cache/nv3-review/gate2-C-2-SPEC-2/`: `probe/` (the wrapper and the shapes), `probe_m/` (the gate's two dialect mutants), `shapes.txt`, `corpus_*.sql`, `pg/`, `pgkw/`, `pg2/` (PG 17.11 runs), `mech/` (Acceptance and planted faults), `fg.out` and `fg.err`.
