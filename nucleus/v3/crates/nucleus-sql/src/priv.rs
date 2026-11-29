@@ -208,9 +208,9 @@ pub fn record(statement: &BoundStatement) -> PrivRecord {
     }
     // Rule e: a row-locking clause of every query of the statement needs
     // UPDATE on the empty set, on each relation it locks: the top query's
-    // locks, each FROM subquery's (its own clauses and those a clause of
-    // the level above pushed down into it, card C-2a's R7) and each
-    // expression subquery's (card C-2a-F5).
+    // locks, each FROM subquery's (its own clauses and those a clause of the
+    // level above pushed down into it, card C-2a's R7), each parenthesized
+    // arm's and each expression subquery's (card C-2a-F5).
     for_each_query(statement, &mut |query| {
         for lock in &query.locks {
             if let Some(entry) = relation_mut(&mut record, &by_rte, lock.rte) {
@@ -428,12 +428,15 @@ fn called_function(head: &Head) -> Option<&FuncRef> {
 
 /// Visit every query of a statement once, each for its row-locking clauses
 /// (rule e): the statement's own query (a SELECT's, an INSERT's source),
-/// each FROM subquery's query by range-table order, and each expression
-/// subquery's query at every depth. The range table is the statement's, so
-/// a FROM subquery is an entry of it wherever it sits, and is met once here;
-/// an expression subquery is met from the expressions of the query it is
-/// written in. By iteration over the expression chains (B6); the recursion
-/// follows a query's nesting alone, which the parser's limit bounds.
+/// each FROM subquery's query by range-table order, each parenthesized query
+/// of a body at any depth, and each expression subquery's query at every
+/// depth. The range table is the statement's, so a FROM subquery is an entry
+/// of it wherever it sits, and is met once here; an expression subquery is
+/// met from the expressions of the query it is written in. A bound query is
+/// held in one of four places (the statement, a FROM entry, a body and an
+/// expression's subqueries), and each is visited. By iteration over the
+/// expression chains (B6); the recursion follows a query's nesting alone,
+/// which the parser's limit bounds.
 pub(crate) fn for_each_query(statement: &BoundStatement, f: &mut dyn FnMut(&BoundQuery)) {
     if let Some(query) = &statement.query {
         visit_query(query, f);
@@ -468,13 +471,39 @@ pub(crate) fn for_each_query(statement: &BoundStatement, f: &mut dyn FnMut(&Boun
     }
 }
 
-/// A query, then the expression subqueries written in its own expressions.
+/// A query, then every query below it once: each parenthesized query of its
+/// body at any depth, then the expression subqueries written in the
+/// expressions under it.
 fn visit_query(query: &BoundQuery, f: &mut dyn FnMut(&BoundQuery)) {
     f(query);
+    visit_parenthesized(&query.body, f);
     let mut roots = Vec::new();
     push_query_roots(query, &mut roots);
     for root in roots {
         visit_subqueries(root, f);
+    }
+}
+
+/// The parenthesized queries of a body, at any depth: their own queries
+/// alone, each once. An arm of a set operation is one, and its locking
+/// clause, if any, is its own [`BoundQuery::locks`]: the record is made from
+/// whatever the binder bound, so it holds that lock as any other. The
+/// expressions of these queries are among the roots of the query holding the
+/// body ([`push_query_roots`] follows a [`SetExpr::Query`]), so their
+/// expression subqueries are visited with those roots, and not here.
+fn visit_parenthesized(body: &SetExpr, f: &mut dyn FnMut(&BoundQuery)) {
+    match body {
+        SetExpr::Query(query) => {
+            f(query);
+            visit_parenthesized(&query.body, f);
+        }
+        SetExpr::Select(_) | SetExpr::Values(_) => {}
+        SetExpr::SetOperation { first, rest } => {
+            visit_parenthesized(first, f);
+            for step in rest {
+                visit_parenthesized(&step.right, f);
+            }
+        }
     }
 }
 

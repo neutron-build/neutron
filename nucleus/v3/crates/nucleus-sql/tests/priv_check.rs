@@ -636,4 +636,52 @@ fn t_priv_check() {
         failures.join("\n")
     );
     assert!(cases.len() >= 80, "{} pairs", cases.len());
+
+    // Rule e, for every query the binder bound (`priv_record.rs`, the arms'
+    // locking clauses): a locking clause in a parenthesized arm of a set
+    // operation, which PG 17.11 refuses and the binder binds (card C-2b's
+    // ESCALATE). While it binds, `r2`, which holds SELECT on every table of
+    // `public` and no UPDATE, is denied the locked relation, and passes with
+    // UPDATE granted on it. Read only for a statement that binds, so that
+    // refusing the shape breaks nothing.
+    let arms = [
+        (
+            "(SELECT a FROM t FOR UPDATE) UNION SELECT a FROM u",
+            "t",
+            &["t"][..],
+        ),
+        (
+            "SELECT a FROM t UNION (SELECT a FROM u FOR UPDATE)",
+            "u",
+            &["u"][..],
+        ),
+        (
+            "SELECT * FROM ((SELECT a FROM t FOR UPDATE) UNION ALL SELECT a FROM u) s",
+            "t",
+            &["t"][..],
+        ),
+    ];
+    for (sql, denied, granted) in arms {
+        let mut c = MemCatalog::new();
+        if let Ok(statement) = bind(&c, "r2", DEFAULT_PATH, sql) {
+            assert_eq!(
+                check(&statement.privileges, "r2", &c).map_err(|error| parts(&error)),
+                Err((
+                    "42501".to_owned(),
+                    format!("permission denied for table {denied}"),
+                    None,
+                    None,
+                )),
+                "{sql}"
+            );
+            for relation in granted {
+                c.grant_relation("r2", relation, Privilege::Update, None);
+            }
+            assert_eq!(
+                check(&statement.privileges, "r2", &c),
+                Ok(()),
+                "{sql}, with UPDATE on {granted:?}"
+            );
+        }
+    }
 }

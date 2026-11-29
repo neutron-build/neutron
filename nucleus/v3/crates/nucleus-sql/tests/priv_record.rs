@@ -483,6 +483,59 @@ fn t_priv_record() {
     );
     assert!(cases.len() >= 42, "{} cases", cases.len());
 
+    // Rule e holds for every query the binder bound. A locking clause
+    // written in a parenthesized arm of a set operation is that arm's query's
+    // lock. PG 17.11 refuses the shape, with 0A000 `FOR UPDATE is not
+    // allowed with UNION/INTERSECT/EXCEPT` (observed on 17.11 by card C-2b's
+    // finishing run, `x3`), where the binder binds it: card C-2a's to refuse
+    // (card C-2b's ESCALATE). While the binder binds it, the record holds the
+    // lock like any other; these rows are read only for a statement that
+    // binds, so that refusing the shape, as PG 17.11 does, breaks nothing
+    // (the rows then read nothing).
+    let arms: &[(&str, &[Entry], &[Fun])] = &[
+        (
+            "(SELECT a FROM t FOR UPDATE) UNION SELECT a FROM u",
+            &[
+                ("t", Some(&[1]), None, Some(&[]), false),
+                ("u", Some(&[1]), None, None, false),
+            ],
+            &[],
+        ),
+        (
+            "SELECT a FROM t UNION (SELECT a FROM u FOR UPDATE)",
+            &[
+                ("t", Some(&[1]), None, None, false),
+                ("u", Some(&[1]), None, Some(&[]), false),
+            ],
+            &[],
+        ),
+        (
+            "SELECT a FROM t UNION ALL (SELECT a FROM u FOR SHARE) ORDER BY 1",
+            &[
+                ("t", Some(&[1]), None, None, false),
+                ("u", Some(&[1]), None, Some(&[]), false),
+            ],
+            &[],
+        ),
+        (
+            "SELECT * FROM ((SELECT a FROM t FOR UPDATE) UNION ALL SELECT a FROM u) s",
+            &[
+                ("t", Some(&[1]), None, Some(&[]), false),
+                ("u", Some(&[1]), None, None, false),
+            ],
+            &[],
+        ),
+    ];
+    for (sql, entries, functions) in arms {
+        if let Ok(statement) = bind(&c, "postgres", DEFAULT_PATH, sql) {
+            assert_eq!(
+                statement.privileges,
+                expected(&c, entries, functions),
+                "{sql}"
+            );
+        }
+    }
+
     // P1: the record is built for no role. A statement bound by other
     // roles, whose grants differ, has the same record.
     let by_roles: [(&str, &[&str]); 3] = [
