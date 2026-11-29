@@ -641,8 +641,7 @@ fn flip_case_a() -> Result<(), String> {
             // the test instead of hanging it (the gate's G7).
             pz.report(SweepEnded, NO_KEY);
             let mut passes = 0;
-            let mut others = 0;
-            while others < BOUND && passes <= PASSES_AFTER_RELEASE {
+            while passes <= PASSES_AFTER_RELEASE {
                 let ev = pz.next_event();
                 if seen(&ev, SweepStep, NO_KEY) {
                     continue;
@@ -655,7 +654,6 @@ fn flip_case_a() -> Result<(), String> {
                     }
                     continue;
                 }
-                others += 1;
                 after = ev;
                 break;
             }
