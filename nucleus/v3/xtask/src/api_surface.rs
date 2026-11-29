@@ -50,6 +50,10 @@ const CRATES: [&str; 4] = ["nucleus_store", "nucleus_env", "nucleus_am", "nucleu
 const USAGE: &str = "usage: xtask api-surface [--metadata FILE --core-crates NAME[,NAME]...] [--core FILE...] -- ALLOWLIST FILE...";
 const INCLUDE: &str = "`include!`";
 const PATH: &str = "`#[path = …]`";
+const BARE_INCLUDE: &str = "`include` is used as a bare identifier: it may only be the `include!(…)` directive itself, whose target the lint judges, because under another name (`use std::include as inc;`) or as a macro argument (`m!(include)`, for a rule that calls `$i!(…)`) it builds a directive the lint does not see";
+const VARIABLE_CALL: &str = "a macro call whose name is a macro variable (`$x!(…)`) is not allowed in standard-tier code: it can be `include!` under a name the lint does not see";
+const VARIABLE_ATTR: &str = "an attribute whose name is a macro variable (`#[$x = …]`) is not allowed in standard-tier code: it can be `#[path = …]` under a name the lint does not see, also when its `=` is passed too";
+const PATH_BY_VARIABLE: &str = "`path` in an attribute is followed by a macro variable: `#[path = …]` can be assembled from the name written here and a `=` a macro passes, which hides the directive from the lint";
 /// Rust's strict and reserved keywords. None can name a macro, so `keyword!`
 /// followed by a delimiter is not an invocation (`return !{ … }` is code).
 const KEYWORDS: [&str; 52] = [
@@ -601,10 +605,10 @@ fn scan(
         let next = t.get(i + 1).map(|x| &x.tok);
         let after = |n: usize| t.get(i + n).map(|x| &x.tok);
         let line = t[i].line;
-        // `include!`, wherever it is.
-        if tok.is_kw("include")
+        // `include!(…)`, under its own name or a raw one, wherever it is.
+        if tok.name() == Some("include")
             && next == Some(&Tok::Punct('!'))
-            && t.get(i + 2).is_some_and(|x| x.tok.delim().is_some())
+            && after(2).is_some_and(|x| x.delim().is_some())
         {
             directives.push(Directive {
                 line,
@@ -612,10 +616,75 @@ fn scan(
                 literal: string_at(after(3)),
             });
         }
+        // `include` by any other route: imported under another name
+        // (`use std::include as inc;`), handed to a macro as an argument
+        // (`m!(include)`), defined over. The directive is judged by its
+        // target; a name for it would not be seen at all.
+        else if tok.name() == Some("include") {
+            out.push(Violation {
+                line,
+                msg: BARE_INCLUDE.to_string(),
+            });
+        }
+        // A macro variable, `$x`.
+        let variable = *tok == Tok::Punct('$') && after(1).is_some_and(|x| x.name().is_some());
+        // A macro rule that calls a macro named by a variable: `$x!(…)` can be `include!`.
+        if variable
+            && after(2) == Some(&Tok::Punct('!'))
+            && after(3).is_some_and(|x| x.delim().is_some())
+        {
+            out.push(Violation {
+                line,
+                msg: VARIABLE_CALL.to_string(),
+            });
+        }
+        // A macro rule that names an attribute by a variable, inside an
+        // attribute's brackets: `#[$x = …]`, `cfg_attr(…, $x = …)`. It can be
+        // `#[path = …]`, whose name cannot be imported and renamed.
+        if variable
+            && ctx[i] == Ctx::Attr
+            && after(2) == Some(&Tok::Punct('='))
+            && after(3) != Some(&Tok::Punct('='))
+        {
+            out.push(Violation {
+                line,
+                msg: VARIABLE_ATTR.to_string(),
+            });
+        }
+        // An attribute named `path`, with what follows its name supplied by a
+        // macro variable (`#[path $e "hidden.txt"]`, called with `m!(=)`): the
+        // `=` is not written next to the name, so the rule below reads nothing.
+        if ctx[i] == Ctx::Attr && tok.name() == Some("path") && next == Some(&Tok::Punct('$')) {
+            out.push(Violation {
+                line,
+                msg: PATH_BY_VARIABLE.to_string(),
+            });
+        }
+        // An attribute named by a macro variable, whatever follows the name:
+        // one that starts the attribute or follows a `,` inside it, and is not
+        // a whole attribute forwarded (`#[$a]`, `cfg_attr(…, $a)`). Its name
+        // and its `=` can both be passed (`#[$a $e "…"]`, called with
+        // `m!(path, =)`), so the two rules above do not see it.
+        if variable
+            && ctx[i] == Ctx::Attr
+            && after(2) != Some(&Tok::Punct('=')) // the rule above has that one
+            && i.checked_sub(1)
+                .and_then(|k| t.get(k))
+                .is_some_and(|p| p.tok == Tok::Punct('[') || p.tok == Tok::Punct(','))
+            && !matches!(
+                after(2),
+                Some(Tok::Punct(']') | Tok::Punct(')') | Tok::Punct(','))
+            )
+        {
+            out.push(Violation {
+                line,
+                msg: VARIABLE_ATTR.to_string(),
+            });
+        }
         // `path =` inside a macro's token trees or an attribute's brackets. `==`
         // is not it: a `matches!` guard (`Foo { path, .. } if path == "x"`) is
         // ordinary code inside a macro's arguments.
-        if ctx[i] == Ctx::Tree
+        if ctx[i] != Ctx::Code
             && tok.name() == Some("path")
             && next == Some(&Tok::Punct('='))
             && after(2) != Some(&Tok::Punct('='))
@@ -943,21 +1012,24 @@ enum Ctx {
     /// Ordinary code: an item here is the item it reads as.
     Code,
     /// Inside a macro's token trees (the arguments of an invocation, or the
-    /// rules of `macro_rules!`) or inside an attribute's brackets. `use` and
-    /// `path` here are tokens a macro can match or build.
+    /// rules of `macro_rules!`). `use` and `path` here are tokens a macro can
+    /// match or build.
     Tree,
+    /// Inside an attribute's brackets (`#[…]`, `#![…]`).
+    Attr,
 }
 
 /// For each token, where it sits (see `Ctx`).
 fn contexts(t: &[Token]) -> Vec<Ctx> {
     let mut out = vec![Ctx::Code; t.len()];
-    // Every unclosed delimiter, and whether the group it opened is a token tree.
-    let mut open: Vec<(char, bool)> = Vec::new();
+    // Every unclosed delimiter, and the kind of group it opened.
+    let mut open: Vec<(char, Ctx)> = Vec::new();
     for i in 0..t.len() {
-        let inside = open.last().is_some_and(|s| s.1);
-        out[i] = if inside { Ctx::Tree } else { Ctx::Code };
+        let inside = open.last().map(|s| s.1);
+        out[i] = inside.unwrap_or(Ctx::Code);
         if let Some((d, true)) = t[i].tok.delim() {
-            open.push((d, inside || opens_tree(t, i)));
+            // A group is what it opens, or else what it sits in.
+            open.push((d, group_kind(t, i).or(inside).unwrap_or(Ctx::Code)));
         } else if let Some((d, false)) = t[i].tok.delim() {
             // Delimiters are balanced in valid Rust; a stray close pops nothing.
             if let Some(k) = open.iter().rposition(|s| s.0 == d) {
@@ -968,9 +1040,10 @@ fn contexts(t: &[Token]) -> Vec<Ctx> {
     out
 }
 
-/// Whether the delimiter opening at `i` opens an attribute's brackets or a
-/// macro's token trees.
-fn opens_tree(t: &[Token], i: usize) -> bool {
+/// The kind of group the delimiter opening at `i` opens: an attribute's
+/// brackets, or a macro's token trees; `None` for an ordinary block, list or
+/// tuple.
+fn group_kind(t: &[Token], i: usize) -> Option<Ctx> {
     let tok = |k: usize| {
         t.get(i.checked_sub(k).unwrap_or(usize::MAX))
             .map(|x| &x.tok)
@@ -983,14 +1056,15 @@ fn opens_tree(t: &[Token], i: usize) -> bool {
     };
     // An attribute, `#[` or `#![`, wherever it is.
     if punct(1, '#') || (punct(1, '!') && punct(2, '#')) {
-        return true;
+        return Some(Ctx::Attr);
     }
     // An invocation, `name!(…)`, `name![…]`, `name!{…}`.
     if punct(1, '!') {
-        return names_a_macro(2);
+        return names_a_macro(2).then_some(Ctx::Tree);
     }
     // A definition, `macro_rules! name {…}`.
-    names_a_macro(1) && punct(2, '!') && tok(3).is_some_and(|x| x.is_kw("macro_rules"))
+    (names_a_macro(1) && punct(2, '!') && tok(3).is_some_and(|x| x.is_kw("macro_rules")))
+        .then_some(Ctx::Tree)
 }
 
 /// The `pub fn` and `pub const` items of every inherent `impl` block in `src`,
@@ -2008,6 +2082,182 @@ mod tests {
         // In code, a variable named `path` is free, a `matches!` guard on a field
         // named `path` is a comparison, and strings are skipped.
         assert!(found("pub fn f(path: &mut &str) { *path = \"x.rs\"; }\nlet mut path = \"y\";\n#[doc = \"path = x\"]\nstruct S;\nlet _ = matches!(e, Error::Io { path, .. } if path == \"x\" && path != y);").is_empty());
+    }
+
+    #[test]
+    fn include_and_path_cannot_be_reached_under_another_name() {
+        let none = list(&[]);
+        let empty = Inherent::default();
+        let v = |src: &str| check(src, &none);
+        // `include` outside the directive: imported under another name, handed
+        // to a macro as an argument, defined over, an item named after it,
+        // raw or not.
+        let bare = |src: &str| v(src).into_iter().filter(|v| v.msg == BARE_INCLUDE).count();
+        assert_eq!(
+            bare("use std::include as inc;\npub fn k() -> u64 { inc!(\"inc.txt\") }"),
+            1
+        );
+        assert_eq!(bare("use std::{include as inc};"), 1);
+        assert_eq!(
+            bare(
+                "macro_rules! m { ($i:ident) => { $i!(\"inc.txt\") } }\npub fn k() -> u64 { m!(include) }"
+            ),
+            1
+        );
+        assert_eq!(bare("macro_rules! include { ($f:expr) => { 1 } }"), 1);
+        assert_eq!(bare("pub fn include(x: u8) -> u8 { x }"), 1);
+        assert_eq!(bare("let r#include = 3;"), 1);
+        assert_eq!(bare("pub fn k() -> u64 { ::core::include!(1) }"), 0);
+        // The directive itself, raw or qualified, in every bracket: found, and judged by its target.
+        let found = |src: &str| {
+            scan(src, &none, &empty, &Aliases::default())
+                .1
+                .into_iter()
+                .map(|d| d.literal)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            found("r#include!(\"inc.txt\");"),
+            [Some("inc.txt".to_string())]
+        );
+        assert_eq!(
+            found("::core::include![\"inc.txt\"];"),
+            [Some("inc.txt".to_string())]
+        );
+        assert_eq!(
+            found("include! { \"inc.txt\" }"),
+            [Some("inc.txt".to_string())]
+        );
+        // A macro call named by a macro variable: it can be `include!`.
+        let calls = |src: &str| {
+            v(src)
+                .into_iter()
+                .filter(|v| v.msg == VARIABLE_CALL)
+                .count()
+        };
+        assert_eq!(
+            calls("macro_rules! m { ($i:ident) => { $i!(\"inc.txt\") } }"),
+            1
+        );
+        assert_eq!(
+            calls("macro_rules! m { ($i:ident) => { $i![\"inc.txt\"] } }"),
+            1
+        );
+        assert_eq!(calls("macro_rules! m { () => { $crate::m!(); } }"), 0);
+        assert_eq!(
+            calls("macro_rules! m { ($i:ident, $g:group) => { $i $g } }"),
+            0
+        );
+        // An attribute named by a macro variable: it can be `#[path = …]`.
+        let attrs = |src: &str| {
+            v(src)
+                .into_iter()
+                .filter(|v| v.msg == VARIABLE_ATTR)
+                .count()
+        };
+        assert_eq!(
+            attrs("macro_rules! m { ($a:ident) => { #[$a = \"hidden.txt\"] pub mod hidden; } }"),
+            1
+        );
+        assert_eq!(
+            attrs(
+                "macro_rules! m { ($a:ident) => { #[cfg_attr(all(), $a = \"hidden.txt\")] pub mod hidden; } }"
+            ),
+            1
+        );
+        // Forwarding a whole attribute is not naming one, and a macro variable assigned in code is not an attribute.
+        assert_eq!(
+            attrs("macro_rules! load { ($a:meta $m:ident) => { #[$a] mod $m; } }"),
+            0
+        );
+        assert_eq!(
+            attrs("macro_rules! set { ($v:ident, $e:expr) => { $v = $e; } }"),
+            0
+        );
+        assert_eq!(
+            attrs("macro_rules! m { ($a:ident) => { #[$a] fn $a() {} } }"),
+            0
+        );
+        // A `path` attribute whose `=` a macro passes: the name is written, the `=` is not.
+        let supplied = |src: &str| {
+            v(src)
+                .into_iter()
+                .filter(|v| v.msg == PATH_BY_VARIABLE)
+                .count()
+        };
+        assert_eq!(
+            supplied(
+                r#"macro_rules! m { ($e:tt) => { #[path $e "hidden.txt"] pub mod hidden; } }"#
+            ),
+            1
+        );
+        assert_eq!(
+            supplied(
+                r#"macro_rules! m { ($e:tt) => { #[cfg_attr(all(), path $e "hidden.txt")] pub mod hidden; } }"#
+            ),
+            1
+        );
+        assert_eq!(
+            supplied(
+                r#"macro_rules! m { ($($e:tt)*) => { #[path $($e)* "hidden.txt"] pub mod hidden; } }"#
+            ),
+            1
+        );
+        // The attribute written whole, a `path` in a macro's arguments, and
+        // the name as a bare argument of another attribute.
+        assert_eq!(
+            supplied(r#"macro_rules! m { ($v:literal) => { #[path = $v] mod h; } }"#),
+            0
+        );
+        assert_eq!(supplied("#[path = \"x.rs\"] mod x;"), 0);
+        assert_eq!(
+            supplied("matches!(e, Error::Io { path, .. } if path == \"x\")"),
+            0
+        );
+        assert_eq!(
+            supplied("#[doc(alias(\"path\"))] struct A; #[foo(path)] struct B;"),
+            0
+        );
+        // The name and the `=` both passed to the attribute.
+        assert_eq!(
+            attrs(
+                "macro_rules! m { ($a:ident, $e:tt) => { #[cfg_attr(all(), $a $e \"hidden.txt\")] pub mod hidden; } }"
+            ),
+            1
+        );
+        assert_eq!(
+            attrs(
+                "macro_rules! m { ($a:ident, $e:tt) => { #[$a $e \"hidden.txt\"] pub mod hidden; } }"
+            ),
+            1
+        );
+        // A whole attribute forwarded, and a variable as an attribute's value or argument.
+        assert_eq!(
+            attrs("macro_rules! m { ($a:meta) => { #[$a] struct S; } }"),
+            0
+        );
+        assert_eq!(
+            attrs("macro_rules! m { ($a:meta) => { #[cfg_attr(all(), $a)] struct S; } }"),
+            0
+        );
+        assert_eq!(
+            attrs(
+                "macro_rules! m { ($a:meta, $b:meta) => { #[cfg_attr(all(), $a, $b)] struct S; } }"
+            ),
+            0
+        );
+        assert_eq!(
+            attrs("macro_rules! m { ($x:expr) => { #[doc = $x] struct S; } }"),
+            0
+        );
+        assert_eq!(
+            attrs("macro_rules! m { ($x:expr) => { #[foo($x)] struct S; } }"),
+            0
+        );
+        assert_eq!(
+            attrs("macro_rules! m { ($x:expr) => { #[foo(a, $x)] struct S; } }"),
+            0
+        );
     }
 
     #[test]

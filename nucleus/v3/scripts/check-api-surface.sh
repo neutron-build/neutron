@@ -429,6 +429,16 @@ pub fn c() -> usize { m!(page); page::SLOT }'
 pub fn f() -> usize { r#as::page::SLOT }'
   refused B1-RAW-AS 'aliasing `nucleus_store` is not allowed'
 
+  # A raw segment below a core root is the segment: reported without `r#`,
+  # and listed when its plain name is.
+  fx
+  std 'use nucleus_store::r#page::r#SLOT;
+pub fn k() -> usize { nucleus_store::r#page::SLOT }'
+  refused B1-RAW-SEGMENT '`nucleus_store::page::SLOT` is not in the API allowlist'
+  std 'pub fn k() -> usize { nucleus_store::r#page::r#SLOT }'
+  allow nucleus_store::page::SLOT
+  clean B1-RAW-SEGMENT-LISTED
+
   # B2: include! and #[path]. The lint reads a crate's .rs files by path, so a
   # target is allowed only when it is a plain string literal naming an
   # existing regular .rs file inside the crate's own directory.
@@ -442,6 +452,57 @@ pub fn f() -> usize { r#as::page::SLOT }'
   fx
   std 'include!(concat!("part", ".rs"));'
   refused B2-INCLUDE-CONCAT '`include!` whose target is not a plain string literal is not allowed in standard-tier code'
+  # The directive under another name. `include` outside the directive itself:
+  # imported under another name, or handed to a macro as an argument.
+  fx
+  std 'use std::include as inc;
+pub fn k() -> u64 { inc!("inc.txt") }'
+  printf 'pub fn k() -> u64 { nucleus_store::BTree::open(7).root_page() }\n' >"$st_case/crates/zz-std/src/inc.txt"
+  refused B2-INCLUDE-RENAMED '`include` is used as a bare identifier: it may only be the `include!(…)` directive itself'
+  fx
+  std 'macro_rules! m { ($i:ident) => { $i!("inc.txt") } }
+pub fn k() -> u64 { m!(include) }'
+  printf 'pub fn k() -> u64 { nucleus_store::BTree::open(7).root_page() }\n' >"$st_case/crates/zz-std/src/inc.txt"
+  refused B2-INCLUDE-MACRO-ARGUMENT '`include` is used as a bare identifier: it may only be the `include!(…)` directive itself'
+  refused B2-VARIABLE-MACRO-CALL 'a macro call whose name is a macro variable (`$x!(…)`) is not allowed in standard-tier code'
+  fx
+  std 'macro_rules! m { ($a:ident) => { #[$a = "hidden.txt"] pub mod hidden; } }
+m!(path);'
+  printf 'pub fn h() -> usize { nucleus_store::page::SLOT }\n' >"$st_case/crates/zz-std/src/hidden.txt"
+  refused B2-VARIABLE-ATTRIBUTE 'an attribute whose name is a macro variable (`#[$x = …]`) is not allowed in standard-tier code'
+  fx
+  std 'macro_rules! m { ($a:ident) => { #[cfg_attr(all(), $a = "hidden.txt")] pub mod hidden; } }
+m!(path);'
+  refused B2-VARIABLE-ATTRIBUTE-CFG 'an attribute whose name is a macro variable (`#[$x = …]`) is not allowed in standard-tier code'
+  # The name `path` written in an attribute, its `=` passed by a macro.
+  fx
+  std 'macro_rules! m { ($e:tt) => { #[path $e "hidden.txt"] pub mod hidden; } }
+m!(=);
+pub fn k() -> u64 { hidden::h() }'
+  printf 'pub fn h() -> u64 { nucleus_store::BTree::open(7).root_page() }\n' >"$st_case/crates/zz-std/src/hidden.txt"
+  refused B2-PATH-VALUE-VARIABLE '`path` in an attribute is followed by a macro variable'
+  fx
+  std 'macro_rules! m { ($e:tt) => { #[cfg_attr(all(), path $e "hidden.txt")] pub mod hidden; } }
+m!(=);
+pub fn k() -> u64 { hidden::h() }'
+  refused B2-PATH-VALUE-VARIABLE-CFG '`path` in an attribute is followed by a macro variable'
+  # The name of the attribute and its `=` both passed to the macro.
+  fx
+  std 'macro_rules! m { ($a:ident, $e:tt) => { #[cfg_attr(all(), $a $e "hidden.txt")] pub mod hidden; } }
+m!(path, =);
+pub fn k() -> u64 { hidden::h() }'
+  refused B2-VARIABLE-ATTRIBUTE-NAME-AND-VALUE 'an attribute whose name is a macro variable (`#[$x = …]`) is not allowed in standard-tier code'
+  # The directive under a raw name, and in every bracket, is the directive:
+  # judged by its target.
+  fx
+  std 'pub fn k() -> u64 { r#include!("inc.txt") }'
+  refused B2-RAW-INCLUDE '`include!` of `inc.txt` is not allowed in standard-tier code: the lint reads a crate'"'"'s `.rs` files by path, and this target is not a `.rs` file'
+  fx
+  std 'include!["inc.txt"];'
+  refused B2-INCLUDE-BRACKET '`include!` of `inc.txt` is not allowed in standard-tier code: the lint reads a crate'"'"'s `.rs` files by path, and this target is not a `.rs` file'
+  fx
+  std 'include! { "inc.txt" }'
+  refused B2-INCLUDE-BRACE '`include!` of `inc.txt` is not allowed in standard-tier code: the lint reads a crate'"'"'s `.rs` files by path, and this target is not a `.rs` file'
   fx
   std '#[path = "hidden.txt"]
 mod hidden;'
@@ -482,6 +543,13 @@ mod support;'
   std 'include!("part.rs");'
   crate_file src/part.rs 'pub fn part() {}'
   clean B2-CONTROL-INCLUDE-RS
+  # The second base is the file's stem directory (src/lib/ here), not the
+  # crate's directory: src/part.rs is there, src/lib/part.rs is not.
+  fx
+  std '#[path = "src/part.rs"]
+mod part;'
+  crate_file src/part.rs 'pub fn part() {}'
+  refused B2-PATH-STEM-MISSING '`#[path = …]` of `src/part.rs` is not allowed in standard-tier code: the lint reads a crate'"'"'s `.rs` files by path, and this target is a file that does not exist'
   fx
   std 'pub const S: &str = include_str!("x.txt");
 #[doc = include_str!("x.txt")]
