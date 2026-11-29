@@ -480,6 +480,59 @@ impl<H: File, P: Primitives> Pool<H, P> {
         Self::build(file, s, reserved, sizing, wb.epoch, Some(state), poison)
     }
 
+    /// [`Pool::with_writeback`] with a lower height floor (card A-4a-B, Work
+    /// 2; `test-hooks` only): R-1-memory §4.2's "A test build may lower
+    /// `H_min`", as S-STORE §15 "Stand-ins" S3's `t_height_bound` (b) needs.
+    /// It is `with_writeback` with `height_floor = h_min` in
+    /// [`PoolSizing::compute`](super::sizing::PoolSizing::compute): the
+    /// minimum is enforced at that floor, `F_min = 4n(h_min + 2) + 2(n + s +
+    /// 1)`, and a pool at it reports `H = h_min` (R-1-memory §4.5). The pool's
+    /// sums are that constructor's with `h_min` in place of `H_MIN`, so the
+    /// image-record list and the reserve, which card A-3c-C sizes from them,
+    /// are sized at that floor too. Nothing else changes: the same reach rule
+    /// as [`Pool::with_writeback_below_minimum_for_tests`], and no store path
+    /// calls it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Pool::with_writeback`], its minimum taken at `h_min`.
+    #[cfg(feature = "test-hooks")]
+    pub fn with_writeback_at_floor_for_tests(
+        file: Arc<H>,
+        cfg: PoolConfig,
+        wb: WriteBackConfig,
+        h_min: u32,
+    ) -> Result<Pool<H, P>, StoreError> {
+        // The pool's poison mark (card A-3c-B): one per pool, made before
+        // any of its parts and handed to each.
+        let poison = Arc::new(Poison::new());
+        // The pool's sums are taken before the state is built, as in
+        // `with_writeback` (card A-3c-C: the image-record list and the reserve
+        // are sized from them, and they refuse after the write-back
+        // configuration does). [`sums`] builds `H_MIN` into its sizing and
+        // takes no floor, so they are summed here in its order, at `h_min`.
+        let sums = (|| -> Result<Sums, StoreError> {
+            let s = super::pool::sizes(cfg)?;
+            let reserved = crate::meta::reserved_slots(s.page_size)?;
+            let sizing = super::sizing::PoolSizing::compute(
+                cfg.frames,
+                cfg.callers,
+                super::sizing::OWN_PINNING_THREADS,
+                super::sizing::STEP2_RESERVE_FRAMES,
+                h_min,
+            )?;
+            Ok((s, reserved, sizing))
+        })();
+        let built = WriteBack::build(&*file, cfg.page_size, &wb, &poison, sums)?;
+        let Built {
+            state,
+            s,
+            reserved,
+            sizing,
+        } = built;
+        Self::build(file, s, reserved, sizing, wb.epoch, Some(state), poison)
+    }
+
     /// [`Pool::pin_with`] on the pool's own current page map (Work 8.5), the
     /// pin of a write-back pool; `Invalid` on a pool built with
     /// [`Pool::new`].

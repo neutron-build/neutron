@@ -1,0 +1,311 @@
+//! `check` and `pages` (card A-4a-B, Work 7): the seed's `check` (`tree.rs`,
+//! card A-0), ported onto the pool, as cards X-0-F3 and X-0-F3-F1 tightened
+//! its bounds rules.
+//!
+//! Invariants owned here (I-TREE, S-STORE §6.1):
+//! - **T-ORDER's bound rules** (§6.1: "Every key below child `i` lies in
+//!   `[sep(i−1), sep(i))`"): child 0 of an inner page inherits the page's own
+//!   `lo` (X-0-F3), every separator lies inside the page's inherited bounds
+//!   (X-0-F3), and later children take the previous separator as their `lo`
+//!   (X-0-F3-F1, before `lo`). Tests
+//!   `check_rejects_key_below_leftmost_subtree_bound` (CHILD0-LO-NONE),
+//!   `check_rejects_separator_outside_inherited_bounds` (SEP-HI-UNCHECKED),
+//!   `check_rejects_separator_below_inherited_bound` (G-SEP-LO-SKIPPED),
+//!   `check_rejects_key_below_previous_separator_in_inner_page`
+//!   (G-LO-PRECEDENCE).
+//! - **A leaf's keys lie inside its bounds** (§6.1: "Every key below child
+//!   `i` lies in `[sep(i−1), sep(i))`", the right-most child under the page's
+//!   own `hi`): a key below `lo` and a key at or above `hi` are each damage.
+//!   Tests `check_rejects_key_below_leftmost_subtree_bound` and
+//!   `check_rejects_key_below_previous_separator_in_inner_page` (below `lo`),
+//!   `check_rejects_key_at_or_above_leaf_bound`,
+//!   `check_rejects_key_above_rightmost_inherited_bound`.
+//! - **Shape**: keys strictly ascending in each leaf, separators strictly
+//!   ascending in each inner page, every page reachable exactly once, no cell
+//!   overlap, all leaves at one depth, no empty inner page. One damage each:
+//!   tests `check_rejects_leaf_keys_out_of_order`, `check_rejects_equal_leaf_keys`,
+//!   `check_rejects_separators_out_of_order`, `check_rejects_page_reached_twice`,
+//!   `check_rejects_overlapping_cells`, `check_rejects_leaves_at_two_depths`,
+//!   `check_rejects_empty_inner_page`. No false positive: test
+//!   `check_accepts_a_valid_three_level_tree`.
+//! - **Every page is a tree page named by its LPID** (§3.1, §3.3; new): each
+//!   page is read through the pool, so a load is checked (I-INTEGRITY), and a
+//!   resident page's header `kind` is Leaf or Inner and its `id` is the LPID it
+//!   was reached by. Test `check_rejects_wrong_kind_or_id`; mutant
+//!   CHECK-NO-HEADER.
+//! - **Every entry decodes** (§7.2 "Decoding": "A key that does not decode is
+//!   XX001"; §7.3: a reserved tag is XX001; new). Tests
+//!   `check_rejects_undecodable_entry`, `check_rejects_reserved_tag`; mutant
+//!   CHECK-NO-DECODE.
+//! - **No depth passes the height bound** (§5.4; new): a tree of exactly
+//!   `H` levels checks, and the walk of a taller one stops with 53200 before
+//!   the page at depth `H + 1` is pinned. Tests `reader_height_bound`
+//!   (a taller tree), `height_bound_admits_a_tree_of_h_levels` (card A-4a-B's
+//!   rework: exactly `H`).
+//! - **One latch at a time, quiescent use**: the walk pins, latches, reads and
+//!   releases one page before the next, so it holds one page latch and one pin
+//!   at a time and reads a page under no latch (§5.3). It is a client read: a
+//!   device error gives `Err`, never poison (§9.2).
+//!
+//! Tests are in `tests/btree_check.rs` and `tests/btree_read.rs`.
+
+use nucleus_env::File;
+
+use super::TreeStats;
+use super::read::{damaged, pin};
+use crate::buf::{PageKey, Pool};
+use crate::entry;
+use crate::page::{self, Kind, PageKind};
+use crate::store::StoreError;
+use crate::sync::Primitives;
+
+use std::collections::HashSet;
+
+/// A page the walk has still to visit (the seed's `CheckEntry`): the bounds
+/// are inclusive of `lo` and exclusive of `hi` (T-ORDER).
+struct Visit {
+    /// The page's LPID.
+    id: u64,
+    /// The least key the page may hold, if bounded.
+    lo: Option<Vec<u8>>,
+    /// The key past the greatest the page may hold, if bounded.
+    hi: Option<Vec<u8>>,
+    /// The page's depth from the root, the root being 1.
+    depth: u32,
+}
+
+/// Walk the tree from `root` and answer its shape and the LPIDs the walk
+/// reached, ascending. With `rules` set, every rule of the module doc is
+/// checked and a violation is a `Corrupt` naming it; without it only what the
+/// walk needs to go on is checked (a page that is a tree page named by its
+/// LPID, reachable once, no deeper than the height bound).
+pub(super) fn walk<H: File, P: Primitives>(
+    pool: &Pool<H, P>,
+    root: u64,
+    rules: bool,
+) -> Result<(TreeStats, Vec<u64>), StoreError> {
+    let page_size = usize::try_from(pool.page_size())
+        .map_err(|_| StoreError::Internal("a page size past usize (S-STORE §2.1)".to_string()))?;
+    let h_max = pool.height_bound();
+    let mut reached: Vec<u64> = Vec::new();
+    let mut seen: HashSet<u64> = HashSet::new();
+    let mut stack: Vec<Visit> = vec![Visit {
+        id: root,
+        lo: None,
+        hi: None,
+        depth: 1,
+    }];
+    let mut height = 0usize;
+    let mut occupied = 0usize;
+    let mut leaf_depth: Option<u32> = None;
+    while let Some(visit) = stack.pop() {
+        let Visit { id, lo, hi, depth } = visit;
+        let named = PageKey::Lpid(id);
+        if id == 0 {
+            return Err(StoreError::Corrupt(
+                "the walk reached LPID 0, which is null and names no page (S-STORE §1)".to_string(),
+            ));
+        }
+        if !seen.insert(id) {
+            return Err(StoreError::Corrupt(format!(
+                "page {named:?} is reachable more than once"
+            )));
+        }
+        reached.push(id);
+        // One page at a time: pinned holding nothing (the load is checked,
+        // §3.3), latched shared, read, and both released before the next.
+        let pin = pin(pool, named, "page")?;
+        let g = pin.latch_shared()?;
+        // The header: a tree page named by the LPID it was reached by.
+        let page_header = page::read_header(&g).map_err(|e| damaged(named, e))?;
+        match page_header.kind {
+            Kind::Leaf | Kind::Inner => {}
+            other => {
+                return Err(StoreError::Corrupt(format!(
+                    "page {named:?}: header kind {} is not a tree page's, Leaf or Inner (S-STORE \
+                     §3.1)",
+                    other as u8
+                )));
+            }
+        }
+        if page_header.id != id {
+            return Err(StoreError::Corrupt(format!(
+                "page {named:?}: header id {} is not its LPID {id} (S-STORE §3.3)",
+                page_header.id
+            )));
+        }
+        let h = page::header(&g).map_err(|e| damaged(named, e))?;
+        if h.nslots > 0 && page::slot(&g, 0).is_err() {
+            return Err(StoreError::Corrupt(format!(
+                "page {named:?}: first slot invalid"
+            )));
+        }
+        // No cell overlaps: the cells live in `[free_end, page_size)`.
+        let mut spans: Vec<(usize, usize)> = Vec::with_capacity(h.nslots);
+        for i in 0..h.nslots {
+            let s = page::slot(&g, i).map_err(|e| damaged(named, e))?;
+            spans.push(s);
+            occupied = occupied.saturating_add(page::SLOT + s.1);
+        }
+        spans.sort_unstable();
+        let mut prev_end = h.free_end;
+        for (off, len) in spans.iter() {
+            if *off < prev_end || off.saturating_add(*len) > page_size {
+                return Err(StoreError::Corrupt(format!(
+                    "page {named:?}: cell at {off}+{len} overlaps (previous end {prev_end})"
+                )));
+            }
+            prev_end = off.saturating_add(*len);
+        }
+        match h.kind {
+            PageKind::Leaf => {
+                let mut prev: Option<Vec<u8>> = None;
+                for i in 0..h.nslots {
+                    let (k, v) = page::leaf_cell(&g, i).map_err(|e| damaged(named, e))?;
+                    if rules {
+                        if let Some(p) = prev.as_deref()
+                            && p >= k
+                        {
+                            return Err(StoreError::Corrupt(format!(
+                                "page {named:?}: keys out of order at slot {i}"
+                            )));
+                        }
+                        if let Some(l) = lo.as_deref()
+                            && k < l
+                        {
+                            return Err(StoreError::Corrupt(format!(
+                                "page {named:?}: key below the subtree bound"
+                            )));
+                        }
+                        if let Some(hb) = hi.as_deref()
+                            && k >= hb
+                        {
+                            return Err(StoreError::Corrupt(format!(
+                                "page {named:?}: key above the subtree bound"
+                            )));
+                        }
+                        // Every entry decodes (§7.2, §7.3).
+                        if let Err(e) = entry::decode_key(k) {
+                            return Err(StoreError::Corrupt(format!(
+                                "page {named:?}: the entry key at slot {i} does not decode \
+                                 (S-STORE §7.2): {e}"
+                            )));
+                        }
+                        if let Err(e) = entry::decode_value(v) {
+                            return Err(StoreError::Corrupt(format!(
+                                "page {named:?}: the entry value at slot {i} does not decode \
+                                 (S-STORE §7.3): {e}"
+                            )));
+                        }
+                    }
+                    prev = Some(k.to_vec());
+                }
+                match leaf_depth {
+                    None => leaf_depth = Some(depth),
+                    Some(d) if rules && d != depth => {
+                        return Err(StoreError::Corrupt(format!(
+                            "leaves at different depths: {d} and {depth}"
+                        )));
+                    }
+                    _ => {}
+                }
+                height = height.max(usize::try_from(depth).unwrap_or(usize::MAX));
+            }
+            PageKind::Inner => {
+                if h.nslots == 0 {
+                    return Err(StoreError::Corrupt(format!(
+                        "inner page {named:?} has no cells"
+                    )));
+                }
+                let next_depth = depth.saturating_add(1);
+                if next_depth > h_max {
+                    // No depth passes the height bound (§5.4).
+                    return Err(StoreError::HeightBound {
+                        depth: next_depth,
+                        bound: h_max,
+                    });
+                }
+                let mut prev_sep: Option<Vec<u8>> = None;
+                for i in 0..h.nslots {
+                    let (child, sep) = page::inner_cell(&g, i).map_err(|e| damaged(named, e))?;
+                    if rules {
+                        if let Some(p) = prev_sep.as_deref()
+                            && p >= sep
+                        {
+                            return Err(StoreError::Corrupt(format!(
+                                "page {named:?}: separators out of order at cell {i}"
+                            )));
+                        }
+                        // A separator must also sit inside the bounds this
+                        // page inherited from its own parent (X-0-F3): one
+                        // outside `[lo, hi)` misroutes every lookup that
+                        // passes through the page, and the child bounds
+                        // derived from it would hide the damage a level
+                        // further down.
+                        if let Some(l) = lo.as_deref()
+                            && sep < l
+                        {
+                            return Err(StoreError::Corrupt(format!(
+                                "page {named:?}: separator at cell {i} below the subtree bound"
+                            )));
+                        }
+                        if let Some(hb) = hi.as_deref()
+                            && sep >= hb
+                        {
+                            return Err(StoreError::Corrupt(format!(
+                                "page {named:?}: separator at cell {i} above the subtree bound"
+                            )));
+                        }
+                    }
+                    // Child 0 has no separator to its left, so it inherits the
+                    // page's own lower bound (X-0-F3); later children take the
+                    // previous separator, whose standing against `lo` the
+                    // check above just established.
+                    let child_lo = prev_sep.clone().or_else(|| lo.clone());
+                    let child_hi = Some(sep.to_vec());
+                    if child.0 == 0 {
+                        return Err(StoreError::Corrupt(format!(
+                            "page {named:?}: cell {i} names LPID 0, which is null (S-STORE §1)"
+                        )));
+                    }
+                    stack.push(Visit {
+                        id: child.0,
+                        lo: child_lo,
+                        hi: child_hi,
+                        depth: next_depth,
+                    });
+                    prev_sep = Some(sep.to_vec());
+                }
+                // The right-most child keeps the last separator as its lower
+                // bound: the checks above already proved that separator
+                // `>= lo`, so taking the max with `lo` would add nothing
+                // (X-0-F3).
+                if h.right_child.0 == 0 {
+                    return Err(StoreError::Corrupt(format!(
+                        "page {named:?}: its right-most child is LPID 0, which is null (S-STORE \
+                         §1)"
+                    )));
+                }
+                stack.push(Visit {
+                    id: h.right_child.0,
+                    lo: prev_sep,
+                    hi,
+                    depth: next_depth,
+                });
+                height = height.max(usize::try_from(depth).unwrap_or(usize::MAX));
+            }
+        }
+    }
+    reached.sort_unstable();
+    let usable = page_size.saturating_sub(page::HEADER);
+    let pages = reached.len();
+    let fill_factor = occupied as f64 / (pages.max(1) as f64 * usable as f64);
+    Ok((
+        TreeStats {
+            height,
+            pages,
+            fill_factor,
+        },
+        reached,
+    ))
+}

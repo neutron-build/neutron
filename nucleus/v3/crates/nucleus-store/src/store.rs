@@ -73,6 +73,18 @@ pub enum StoreError {
         /// `threads × 3 × (H_min + 2) + R_EPOCH + R_MAP` (R-1-memory §4.2).
         minimum: u64,
     },
+    /// A descent would pin a tree page at depth `depth`, one past the open's
+    /// height bound `bound` (S-STORE §5.4; R-1-memory §4.5): SQLSTATE 53200.
+    /// A client read returns it to its caller and poisons nothing; raised
+    /// inside a gated operation it poisons the store (S-STORE §9.2). The root
+    /// is depth 1 (card A-4a-B).
+    #[error("a descent to depth {depth} passes the height bound {bound} (S-STORE §5.4)")]
+    HeightBound {
+        /// The depth the descent was about to pin.
+        depth: u32,
+        /// The bound `H` it passes.
+        bound: u32,
+    },
     /// The operation must release what it holds and restart (S-STORE §5.2,
     /// §5.3): no frame could be obtained without blocking where the caller
     /// may not block. Never returned to a client (card A-3c).

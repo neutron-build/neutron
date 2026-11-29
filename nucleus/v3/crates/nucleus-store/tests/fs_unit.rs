@@ -128,6 +128,7 @@ fn sqlstate_table() {
             },
             "53200",
         ),
+        (HeightBound { depth: 6, bound: 5 }, "53200"),
         (Restart(nucleus_store::buf::Restart::FlipPending), "XX000"),
         (Internal("x".into()), "XX000"),
         (Stopped(S::InternalError), "XX000"),
@@ -153,6 +154,7 @@ fn sqlstate_table() {
             | Env(_)
             | OutOfMemory(_)
             | BelowMinimum { .. }
+            | HeightBound { .. }
             | Restart(_)
             | Internal(_)
             | Stopped(_) => true,

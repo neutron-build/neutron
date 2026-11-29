@@ -146,6 +146,10 @@ impl StoreError {
     ///   bug asks for a never-allocated id.
     /// - [`StoreError::PoolStarved`], [`StoreError::OutOfMemory`] and
     ///   [`StoreError::BelowMinimum`] are 53200 (N16).
+    /// - [`StoreError::HeightBound`] is [`Sqlstate::OutOfMemory`], 53200: a
+    ///   descent past the open's height bound stops before the pin, as a pool
+    ///   that cannot hold the path would (S-STORE §5.4; R-1-memory §4.5; card
+    ///   A-4a-B).
     /// - [`StoreError::Invalid`], [`StoreError::Poisoned`] and
     ///   [`StoreError::Internal`] are [`ENGINE_INVARIANT`]: the engine's
     ///   bookkeeping, a lock's state, and a mutex a panic poisoned (§9.2).
@@ -168,6 +172,7 @@ impl StoreError {
             StoreError::Env(nucleus_env::EnvError::NoSpace { .. }) => Sqlstate::DiskFull,
             StoreError::Env(_) => Sqlstate::IoError,
             StoreError::OutOfMemory(_) | StoreError::BelowMinimum { .. } => Sqlstate::OutOfMemory,
+            StoreError::HeightBound { .. } => Sqlstate::OutOfMemory,
             StoreError::Restart(_) => ENGINE_INVARIANT,
             StoreError::Stopped(class) => *class,
         }
