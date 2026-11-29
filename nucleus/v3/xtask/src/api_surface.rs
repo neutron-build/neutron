@@ -42,6 +42,7 @@
 //!   except through another name, so there the name is free: `Env::open` and
 //!   `BTree::open` are different items.
 
+use std::collections::HashMap;
 use std::process::ExitCode;
 
 use crate::api_deps;
@@ -160,7 +161,10 @@ pub fn run(args: &[String]) -> ExitCode {
     let mut bad = 0usize;
     for f in &core_src {
         match read(f) {
-            Ok(src) => inherent.add(&src),
+            Ok(src) => inherent.add_in(
+                module_of(f).as_ref().map(|(k, m)| (k.as_str(), m.as_str())),
+                &src,
+            ),
             Err(e) => return unreadable(e),
         }
     }
@@ -262,47 +266,145 @@ fn admits(path: &str, allow: &[String], inherent: &Inherent) -> bool {
     })
 }
 
-/// The inherent associated items the core crates declare, by type name.
+/// The inherent associated items the core crates declare: one per `pub fn`
+/// and `pub const` of an inherent `impl` block, as (crate, module, type,
+/// item). The module is where the type is declared, below its crate root:
+/// read from the place of the file that declares it and from the inline `mod`
+/// blocks around the `impl`. It is `None` when the layout does not say: a
+/// `#[path = …]` or an `include!` in the crate's sources, or a source read
+/// without a place.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Inherent {
-    items: Vec<(String, String)>,
+    items: Vec<(String, Option<String>, String, String)>,
+    /// The crates whose module layout could not be read from their files.
+    unmapped: Vec<String>,
 }
 
 impl Inherent {
-    /// Adds the inherent items of every `impl` block in `src`.
+    /// Adds the inherent items of every `impl` block in `src`, a source whose
+    /// place is not known: its types are listed through a type entry alone.
     fn add(&mut self, src: &str) {
-        self.items.extend(inherent_items(src));
+        let (items, _) = inherent_in(src);
+        self.items.extend(
+            items
+                .into_iter()
+                .map(|(_, ty, item)| (String::new(), None, ty, item)),
+        );
+    }
+
+    /// Adds those of the file that is module `module` below the root of core
+    /// crate `krate` (`""` is the root itself).
+    fn add_in(&mut self, place: Option<(&str, &str)>, src: &str) {
+        let Some((krate, module)) = place else {
+            return self.add(src);
+        };
+        let (items, relocated) = inherent_in(src);
+        // A file that includes another, or loads a module by `#[path]`, can
+        // declare in a module that is not its place: nothing in the crate is
+        // placed for certain.
+        if relocated && !self.unmapped.iter().any(|k| k == krate) {
+            self.unmapped.push(krate.to_string());
+        }
+        self.items
+            .extend(items.into_iter().map(|(inline, ty, item)| {
+                let path = [module, inline.as_str()]
+                    .iter()
+                    .filter(|s| !s.is_empty())
+                    .copied()
+                    .collect::<Vec<_>>()
+                    .join("::");
+                (krate.to_string(), Some(path), ty, item)
+            }));
     }
 
     /// The inherent items of a type named `ty`.
     fn of(&self, ty: &str) -> impl Iterator<Item = &str> {
         self.items
             .iter()
-            .filter(move |(t, _)| t == ty)
-            .map(|(_, i)| i.as_str())
+            .filter(move |(_, _, t, _)| t == ty)
+            .map(|(_, _, _, i)| i.as_str())
     }
 
     /// Whether `item` is an inherent associated item of a type named `ty`.
     fn has(&self, ty: &str, item: &str) -> bool {
-        self.items.iter().any(|(t, i)| t == ty && i == item)
+        self.items.iter().any(|(_, _, t, i)| t == ty && i == item)
+    }
+
+    /// Every type of crate `krate` that has inherent items, once each, with
+    /// the module it is declared in (`None`: the layout does not say).
+    fn types_in(&self, krate: &str) -> Vec<(Option<&str>, &str)> {
+        let unmapped = self.unmapped.iter().any(|k| k == krate);
+        let mut out: Vec<(Option<&str>, &str)> = Vec::new();
+        for (k, module, ty, _) in &self.items {
+            if k != krate {
+                continue;
+            }
+            let module = if unmapped { None } else { module.as_deref() };
+            if out.iter().any(|(m, t)| *m == module && t == ty) {
+                continue;
+            }
+            out.push((module, ty));
+        }
+        out
     }
 }
 
-/// For each allowlist entry, the inherent items of the type it names that no
-/// entry admits.
+/// Each listed type that has inherent items no entry admits: its path, and
+/// those items. A type is listed through an entry that names it, and through
+/// a module or crate-root entry above it, which admits its path. (Any other
+/// entry of a core crate is read as one of those two: a fn or a const has no
+/// type below it.) When the crate's layout does not say where a type is
+/// declared, every entry of that crate lists it.
 fn withheld(allow: &[String], inherent: &Inherent) -> Vec<(String, Vec<String>)> {
-    allow
-        .iter()
-        .filter_map(|entry| {
-            let ty = entry.rsplit("::").next()?;
-            let items: Vec<String> = inherent
-                .of(ty)
-                .filter(|w| !admits(&format!("{entry}::{w}"), allow, inherent))
-                .map(str::to_string)
-                .collect();
-            (!items.is_empty()).then(|| (entry.clone(), items))
-        })
-        .collect()
+    let mut out: Vec<(String, Vec<String>)> = Vec::new();
+    let mut hold = |path: String, ty: &str| {
+        if out.iter().any(|(p, _)| *p == path) {
+            return;
+        }
+        let items: Vec<String> = inherent
+            .of(ty)
+            .filter(|w| !admits(&format!("{path}::{w}"), allow, inherent))
+            .map(str::to_string)
+            .collect();
+        if !items.is_empty() {
+            out.push((path, items));
+        }
+    };
+    let mut types: HashMap<&str, Vec<(Option<&str>, &str)>> = HashMap::new();
+    for entry in allow {
+        let ty = entry.rsplit("::").next().unwrap_or_default();
+        if inherent.of(ty).next().is_some() {
+            hold(entry.clone(), ty);
+            continue;
+        }
+        let (krate, below) = entry.split_once("::").unwrap_or((entry.as_str(), ""));
+        for (module, ty) in types
+            .entry(krate)
+            .or_insert_with(|| inherent.types_in(krate))
+            .iter()
+            .copied()
+        {
+            if let Some(m) = module
+                && !below.is_empty()
+                && m != below
+                && !m.starts_with(&format!("{below}::"))
+            {
+                continue;
+            }
+            let path = match module {
+                Some(m) => [krate, m]
+                    .iter()
+                    .filter(|s| !s.is_empty())
+                    .copied()
+                    .chain([ty])
+                    .collect::<Vec<_>>()
+                    .join("::"),
+                None => format!("{entry}::{ty}"),
+            };
+            hold(path, ty);
+        }
+    }
+    out
 }
 
 /// The names a standard-tier crate gives to a listed type that has withheld
@@ -310,30 +412,35 @@ fn withheld(allow: &[String], inherent: &Inherent) -> Vec<(String, Vec<String>)>
 /// to (`use nucleus_store::BTree as T;`, a re-export in any module); and, by
 /// name and across the crate's files, every name bound to one of those again:
 /// a `use` of a re-export (`pub use a::Tree as T2;`), or a type alias whose
-/// right side mentions one (`type T = BTree<MemStore>;`).
+/// right side mentions one (`type T = BTree<MemStore>;`). The items are read
+/// wherever they are written, a macro's body included.
 #[derive(Debug, Default)]
 pub struct Aliases {
-    names: Vec<(String, Vec<String>)>,
+    /// For each name, the first listed type that goes by it: an index into
+    /// the held types the names were built beside.
+    by_name: HashMap<String, usize>,
 }
 
 impl Aliases {
-    /// The names of the type an entry names.
-    fn of(&self, entry: &str) -> &[String] {
-        self.names
-            .iter()
-            .find(|(e, _)| e == entry)
-            .map_or(&[], |(_, n)| n.as_slice())
+    /// The first listed type a name is a name of.
+    fn listed(&self, name: &str) -> Option<usize> {
+        self.by_name.get(name).copied()
     }
 }
 
-/// `Aliases` for one crate, whose files are `sources`.
-pub fn aliases(sources: &[&str], allow: &[String], inherent: &Inherent) -> Aliases {
-    let held = withheld(allow, inherent);
+/// `Aliases` for one crate, whose files are `sources` and whose listed types
+/// are `held` (`withheld`); and, for each file,
+/// its `use` and `type` items that bind a name for a listed type to a macro
+/// variable (`pub type $n = nucleus_store::BTree;`, `use … as $n;`). Such a
+/// name is whatever a macro passes, so it cannot be followed: each is a
+/// violation.
+pub fn aliases(sources: &[&str], held: &[(String, Vec<String>)]) -> (Aliases, Vec<Vec<Violation>>) {
     let entry_of = |path: &str| {
         held.iter()
             .find(|(e, _)| e == path)
             .map(|(e, _)| e.as_str())
     };
+    // In the order of `held`: an index into one is an index into the other.
     let mut names: Vec<(String, Vec<String>)> = held
         .iter()
         .map(|(e, _)| {
@@ -347,38 +454,48 @@ pub fn aliases(sources: &[&str], allow: &[String], inherent: &Inherent) -> Alias
     // the names that thing goes by: for a `use` item, the name it imports;
     // for a type alias, every name its right side mentions.
     let mut bindings: Vec<(String, Vec<String>)> = Vec::new();
-    for src in sources {
+    // A binding whose name is a macro variable: (file, line, keyword, the
+    // names the item mentions).
+    let mut variable: Vec<(usize, usize, &'static str, Vec<String>)> = Vec::new();
+    for (f, src) in sources.iter().enumerate() {
         let t = lex(src);
-        let ctx = contexts(&t);
         for i in 0..t.len() {
-            if ctx[i] != Ctx::Code {
-                continue;
-            }
             if t[i].tok.is_kw("use") {
                 let leading = usize::from(t.get(i + 1).is_some_and(|x| x.tok == Tok::Colons));
                 let mut leaves = Vec::new();
                 tree(&t, i + 1 + leading, "", &mut leaves);
                 for (path, _, end) in leaves {
-                    let path = path.strip_prefix(':').unwrap_or(&path);
+                    let path = path.trim_start_matches(':');
                     let imported = path.rsplit("::").next().unwrap_or_default();
-                    let local = alias_at(&t, end).unwrap_or(imported);
-                    match entry_of(path) {
-                        Some(entry) => bind(&mut names, entry, local),
-                        None => bindings.push((local.to_string(), vec![imported.to_string()])),
+                    // Under its own name the leaf is a name of the type; under
+                    // another, that name is bound; a name a macro passes
+                    // cannot be followed.
+                    match alias_at(&t, end) {
+                        Some(None) => {
+                            variable.push((f, t[end + 2].line, "use", vec![imported.to_string()]))
+                        }
+                        Some(Some(local)) => match entry_of(path) {
+                            Some(entry) => bind(&mut names, entry, local),
+                            None => bindings.push((local.to_string(), vec![imported.to_string()])),
+                        },
+                        None => match entry_of(path) {
+                            Some(entry) => bind(&mut names, entry, imported),
+                            None => {
+                                bindings.push((imported.to_string(), vec![imported.to_string()]))
+                            }
+                        },
                     }
                 }
             } else if t[i].tok.is_kw("type") {
-                // `type NAME<…> = …;`
-                let mut k = i + 2;
+                // `type NAME<…> = …;`, the name being a macro variable or not.
+                let named_by_variable = t.get(i + 1).is_some_and(|x| x.tok.is_punct('$'));
+                let mut k = i + 2 + usize::from(named_by_variable);
                 if t.get(k).is_some_and(|x| x.tok.is_punct('<')) {
                     k = skip_angles(&t, k + 1);
                 }
                 if !t.get(k).is_some_and(|x| x.tok.is_punct('=')) {
                     continue;
                 }
-                let Some(x) = t.get(i + 1).and_then(|x| x.tok.name()) else {
-                    continue;
-                };
                 let stop = (k..t.len())
                     .find(|&j| t[j].tok.is_punct(';'))
                     .unwrap_or(t.len());
@@ -387,6 +504,13 @@ pub fn aliases(sources: &[&str], allow: &[String], inherent: &Inherent) -> Alias
                     .filter_map(|x| x.tok.name())
                     .map(str::to_string)
                     .collect();
+                if named_by_variable {
+                    variable.push((f, t[i].line, "type", mentioned));
+                    continue;
+                }
+                let Some(x) = t.get(i + 1).and_then(|x| x.tok.name()) else {
+                    continue;
+                };
                 bindings.push((x.to_string(), mentioned));
             }
         }
@@ -404,7 +528,28 @@ pub fn aliases(sources: &[&str], allow: &[String], inherent: &Inherent) -> Alias
             }
         }
     }
-    Aliases { names }
+    let mut unfollowable = vec![Vec::new(); sources.len()];
+    for (f, line, kw, mentioned) in variable {
+        let Some(entry) = names
+            .iter()
+            .zip(held)
+            .find(|((_, ns), _)| mentioned.iter().any(|m| ns.contains(m)))
+            .map(|(_, (e, _))| e)
+        else {
+            continue;
+        };
+        unfollowable[f].push(Violation {
+            line,
+            msg: format!("a `{kw}` item whose name is a macro variable makes a name for the listed type `{entry}`: the lint cannot follow a name a macro passes, so the type needs a name of its own here, or each item its own entry"),
+        });
+    }
+    let mut by_name = HashMap::new();
+    for (k, (_, ns)) in names.iter().enumerate() {
+        for n in ns {
+            by_name.entry(n.clone()).or_insert(k);
+        }
+    }
+    (Aliases { by_name }, unfollowable)
 }
 
 /// Binds `name` to the type an entry names, once.
@@ -416,15 +561,18 @@ fn bind(names: &mut [(String, Vec<String>)], entry: &str, name: &str) {
     }
 }
 
-/// The name a `use` leaf at `end` is bound to by `as`, when it is.
-fn alias_at(t: &[Token], end: usize) -> Option<&str> {
-    t.get(end + 1)
-        .filter(|x| x.tok.name() == Some("as"))
-        .and_then(|_| t.get(end + 2))
-        .and_then(|x| x.tok.name())
+/// The name a `use` leaf at `end` is bound to by `as`, when it is: `None`
+/// without `as`; `Some(None)` for `as $x`, a name a macro passes; else the name.
+fn alias_at(t: &[Token], end: usize) -> Option<Option<&str>> {
+    t.get(end + 1).filter(|x| x.tok.name() == Some("as"))?;
+    Some(if t.get(end + 2).is_some_and(|x| x.tok.is_punct('$')) {
+        None
+    } else {
+        t.get(end + 2).and_then(|x| x.tok.name())
+    })
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Violation {
     pub line: usize,
     pub msg: String,
@@ -440,15 +588,18 @@ pub fn check_files(
     allow: &[String],
     inherent: &Inherent,
 ) -> Vec<Vec<Violation>> {
-    let aliases = aliases(
+    // Once for the crate: every file is judged against the same listed types.
+    let held = withheld(allow, inherent);
+    let (aliases, unfollowable) = aliases(
         &files.iter().map(|(_, src)| *src).collect::<Vec<_>>(),
-        allow,
-        inherent,
+        &held,
     );
     files
         .iter()
-        .map(|(path, src)| {
-            let (mut violations, directives) = scan(src, allow, inherent, &aliases);
+        .enumerate()
+        .map(|(f, (path, src))| {
+            let (mut violations, directives) = scan(src, allow, inherent, &held, &aliases);
+            violations.extend(unfollowable[f].iter().cloned());
             for d in directives {
                 let what = if d.path_attr { PATH } else { INCLUDE };
                 let problem = match d.literal.as_deref() {
@@ -563,7 +714,12 @@ fn target_problem(file: &str, literal: Option<&str>) -> Option<&'static str> {
 /// `run` judges a crate's files together, through `check_files`).
 #[cfg(test)]
 pub fn check_with(src: &str, allow: &[String], inherent: &Inherent) -> Vec<Violation> {
-    scan(src, allow, inherent, &aliases(&[src], allow, inherent)).0
+    let held = withheld(allow, inherent);
+    let (aliases, unfollowable) = aliases(&[src], &held);
+    let (mut violations, _) = scan(src, allow, inherent, &held, &aliases);
+    violations.extend(unfollowable[0].iter().cloned());
+    violations.sort_by_key(|v| v.line);
+    violations
 }
 
 /// The lint without the core crates' sources: the associated-item rule is off.
@@ -575,27 +731,26 @@ pub fn check(src: &str, allow: &[String]) -> Vec<Violation> {
 }
 
 /// One file: its violations, and the `include!` and `#[path = …]` it holds.
+/// `held` is `withheld` for the crate, computed once for all of its files.
 fn scan(
     src: &str,
     allow: &[String],
     inherent: &Inherent,
+    held: &[(String, Vec<String>)],
     aliases: &Aliases,
 ) -> (Vec<Violation>, Vec<Directive>) {
     let t = lex(src);
     let ctx = contexts(&t);
-    let held = withheld(allow, inherent);
-    // The listed types this file names, by their own segment or by another
-    // name the crate gives them. A method call on one can only be in a file
-    // that names it, so the method form is applied to those alone.
-    let mut named = vec![false; held.len()];
-    for tok in &t {
-        let Some(n) = tok.tok.name() else { continue };
-        for (k, (entry, _)) in held.iter().enumerate() {
-            if !named[k] && aliases.of(entry).iter().any(|a| a == n) {
-                named[k] = true;
-            }
+    let self_of = self_types(&t, aliases);
+    // The listed type a name at `i` is a name of: its own segment, another
+    // name the crate gives it, or `Self` inside an impl for it.
+    let listed = |i: usize| {
+        if t[i].tok.is_kw("Self") {
+            self_of[i]
+        } else {
+            t[i].tok.name().and_then(|n| aliases.listed(n))
         }
-    }
+    };
     let mut out = Vec::new();
     let mut directives = Vec::new();
     // The last token of every core-rooted path the path rule read whole.
@@ -695,40 +850,34 @@ fn scan(
                 literal: string_at(after(2)),
             });
         }
-        // The associated items of a listed type that have no entry of their own.
-        let withheld_name = |n: &str| {
-            held.iter()
-                .find_map(|(_, items)| items.iter().find(|w| w.as_str() == n))
-        };
-        let name = tok.name();
-        // The method form: `.root_page`, matched by name (a receiver's type is not visible here).
+        // The method form: `.root_page`, matched by name (a receiver's type is
+        // not visible here), on every receiver: a value of a listed type
+        // reaches a file that never names it through inference.
         if *tok == Tok::Punct('.')
-            && let Some(w) = t
-                .get(i + 1)
-                .and_then(|x| x.tok.name())
-                .and_then(withheld_name)
-            && let Some(k) = held
-                .iter()
-                .enumerate()
-                .find(|(k, (_, items))| named[*k] && items.iter().any(|x| x == w))
-                .map(|(k, _)| k)
+            && let Some(w) = t.get(i + 1).and_then(|x| x.tok.name())
+            && let Some((entry, _)) = held.iter().find(|(_, items)| items.iter().any(|x| x == w))
         {
             out.push(Violation {
                 line,
-                msg: method_msg(&held[k].0, w),
+                msg: method_msg(entry, w),
             });
         }
         // The short form: `BTree::open`, `<BTree>::open`, `<nucleus_store::BTree>::open`,
-        // `nucleus_store::BTree::<u8>::open`, and the same under another name the crate
-        // gives the type (`T::open`). The path rule reports an item itself only when it
-        // read the whole path up to it (`nucleus_store::BTree::open`): it stops at the
-        // type before a `>` or a turbofish. So `read` tells whether it reached this item,
-        // and an item is never reported twice.
-        if let Some(k0) = held
-            .iter()
-            .position(|(e, _)| name.is_some_and(|n| aliases.of(e).iter().any(|a| a == n)))
-        {
+        // `nucleus_store::BTree::<u8>::open`, `Self::open` inside an impl for the type,
+        // and the same under another name the crate gives the type (`T::open`). The path
+        // rule reports an item itself only when it read the whole path up to it
+        // (`nucleus_store::BTree::open`): it stops at the type before a `>` or a turbofish.
+        // So `read` tells whether it reached this item, and an item is never
+        // reported twice.
+        if let Some(k0) = listed(i) {
             let (entry, items) = &held[k0];
+            // The type's own segment, as the other messages lead with it;
+            // `Self` where the code says so.
+            let shown = if tok.is_kw("Self") {
+                "Self"
+            } else {
+                entry.rsplit("::").next().unwrap_or_default()
+            };
             let mut k = i + 1;
             if after(1) == Some(&Tok::Colons) && after(2) == Some(&Tok::Punct('<')) {
                 k = skip_angles(&t, i + 3); // a turbofish on the type
@@ -741,7 +890,7 @@ fn scan(
                     Some(Tok::Star) => out.push(Violation {
                         line,
                         msg: format!(
-                            "`{entry}::*` imports the associated items of the listed type `{entry}`, and `{}` is not in the API allowlist (each needs its own entry)",
+                            "`{shown}::*` imports the associated items of the listed type `{entry}`, and `{}` is not in the API allowlist (each needs its own entry)",
                             items.first().cloned().unwrap_or_default()
                         ),
                     }),
@@ -749,7 +898,7 @@ fn scan(
                         if let Some(w) = x.name().and_then(|n| items.iter().find(|w| w.as_str() == n)) {
                             out.push(Violation {
                                 line,
-                                msg: short_msg(entry, w),
+                                msg: short_msg(entry, shown, w),
                             });
                         }
                     }
@@ -757,7 +906,9 @@ fn scan(
                 }
             }
         }
-        let Some(name) = name else { continue };
+        let Some(name) = tok.name() else {
+            continue;
+        };
         if !CRATES.contains(&name) {
             continue;
         }
@@ -778,7 +929,7 @@ fn scan(
                 }
                 read.extend(paths.iter().map(|(_, _, end)| *end));
                 for (p, l, _) in paths {
-                    report(&p, l, allow, inherent, &held, &mut out);
+                    report(&p, l, allow, inherent, held, aliases, &mut out);
                 }
             }
             _ => {
@@ -808,32 +959,192 @@ fn associated(entry: &str, w: &str) -> String {
     format!("`{w}` is an associated item of the listed type `{entry}`; each needs its own entry")
 }
 
-fn short_msg(entry: &str, w: &str) -> String {
+/// The message of a withheld item reached through a type's name. `shown` is
+/// the type's own segment, or `Self`.
+fn short_msg(entry: &str, shown: &str, w: &str) -> String {
     format!(
-        "`{}::{w}` is `{entry}::{w}`, which is not in the API allowlist ({})",
-        entry.rsplit("::").next().unwrap_or_default(),
+        "`{shown}::{w}` is `{entry}::{w}`, which is not in the API allowlist ({})",
         associated(entry, w)
     )
 }
 
 fn method_msg(entry: &str, w: &str) -> String {
     format!(
-        "method `{w}` of the listed type `{entry}` is not in the API allowlist (a syntactic lint cannot see a receiver's type, so a withheld name is refused after a dot in every file that names the type or one of its names)"
+        "method `{w}` of the listed type `{entry}` is not in the API allowlist (a syntactic lint cannot see a receiver's type, so a withheld name is refused after a dot on every receiver, in all standard-tier code: a same-named method of another type needs the item listed)"
     )
 }
 
-/// Judges one path of a core-rooted use tree against the allowlist.
+/// For each token, the listed type its innermost `impl` block is for, when
+/// that is one: `Self` there is a name for the type. The blocks are read in
+/// any context (an `impl` inside a macro body is one where the macro is
+/// invoked), and a block whose self type is not a listed type clears the mark
+/// inside it.
+fn self_types(t: &[Token], aliases: &Aliases) -> Vec<Option<usize>> {
+    let mut out = vec![None; t.len()];
+    let listed = |name: &str| aliases.listed(name);
+    for i in 0..t.len() {
+        if !t[i].tok.is_kw("impl") || is_arrow_before(t, i) {
+            continue;
+        }
+        if let Some((k, end)) = impl_self(t, i, &listed)
+            && end <= t.len()
+        {
+            out[i..end].fill(k);
+        }
+    }
+    out
+}
+
+/// The `impl` block at `i`: the listed type its self type is (`None` when it
+/// is another type), and the index just past the block. `None` when there is
+/// no block: `impl Trait` as a type.
+fn impl_self(
+    t: &[Token],
+    i: usize,
+    listed: &dyn Fn(&str) -> Option<usize>,
+) -> Option<(Option<usize>, usize)> {
+    let mut j = i + 1;
+    if t.get(j).is_some_and(|x| x.tok.is_punct('<')) {
+        j = skip_angles(t, j + 1); // generic parameters
+    }
+    // The self type: the first type, or the one after `for` in an
+    // `impl Trait for Type`. It ends at a `where` clause or at the block.
+    let mut nest = 0usize;
+    let mut self_at = j;
+    let mut k = j;
+    while k < t.len() {
+        match &t[k].tok {
+            Tok::Punct('(') | Tok::Punct('[') => {
+                nest += 1;
+                k += 1;
+            }
+            Tok::Punct(')') | Tok::Punct(']') => {
+                nest = nest.saturating_sub(1);
+                k += 1;
+            }
+            Tok::Open if nest == 0 => break,
+            Tok::Punct(';') if nest == 0 => return None, // `impl !Trait for Type;`
+            Tok::Punct('<') if nest == 0 => k = skip_angles(t, k + 1), // generic arguments
+            x if nest == 0 && x.is_kw("where") => break,
+            // The self type follows, unless the `for` opens a bound on the trait.
+            x if nest == 0 && x.is_kw("for") && !bound_for(t, k) => {
+                self_at = k + 1;
+                k += 1;
+            }
+            _ => k += 1,
+        }
+    }
+    let body = if t.get(k).is_some_and(|x| x.tok.is_kw("where")) {
+        body_start(t, k + 1)
+    } else {
+        k
+    };
+    if !t.get(body).is_some_and(|x| x.tok == Tok::Open) {
+        return None;
+    }
+    Some((self_type(t, self_at, k, listed), skip_block(t, body + 1)))
+}
+
+/// Whether the `for` at `k` opens a bound on the trait (`impl for<'a> Fn(&'a u8)
+/// for Type`), not the self type (`for Type`, `for <Type as Trait>::Out`): a
+/// `for<…>` whose `>` is not followed by `::`. A qualified path always is.
+fn bound_for(t: &[Token], k: usize) -> bool {
+    t.get(k + 1).is_some_and(|x| x.tok.is_punct('<'))
+        && t.get(skip_angles(t, k + 2))
+            .is_some_and(|x| x.tok != Tok::Colons)
+}
+
+/// The listed type a self type spanning `from..to` is, by name: a plain path
+/// (`nucleus_store::BTree`, `BTree<'a>`) by its last segment; a qualified path
+/// (`<BTree as Tr>::Out`) by the qualifying type too, since the associated
+/// type can be the listed type itself. A reference (`&BTree`) is not the type:
+/// `Self::item` there does not reach its inherent items.
+fn self_type(
+    t: &[Token],
+    from: usize,
+    to: usize,
+    listed: &dyn Fn(&str) -> Option<usize>,
+) -> Option<usize> {
+    if t.get(from).is_some_and(|x| x.tok.is_punct('&')) {
+        return None;
+    }
+    if t.get(from).is_some_and(|x| x.tok.is_punct('<')) {
+        let (_, qualifier) = path_end(t, from + 1)?;
+        return listed(qualifier).or_else(|| {
+            t[from..to]
+                .iter()
+                .rev()
+                .find_map(|x| x.tok.name())
+                .and_then(listed)
+        });
+    }
+    let (end, last) = path_end(t, from)?;
+    (end == to).then_some(last).and_then(listed)
+}
+
+/// A plain path at `i`: an optional leading `::`, then names separated by
+/// `::`, each with optional generic arguments. Just past it, and the last
+/// name. `None` when no path starts at `i`.
+fn path_end(t: &[Token], mut i: usize) -> Option<(usize, &str)> {
+    if t.get(i).is_some_and(|x| x.tok == Tok::Colons) {
+        i += 1;
+    }
+    let mut last = t.get(i).and_then(|x| x.tok.name())?;
+    i += 1;
+    loop {
+        if t.get(i).is_some_and(|x| x.tok.is_punct('<')) {
+            i = skip_angles(t, i + 1);
+        }
+        if t.get(i).is_some_and(|x| x.tok == Tok::Colons)
+            && let Some(next) = t.get(i + 1).and_then(|x| x.tok.name())
+        {
+            last = next;
+            i += 2;
+        } else {
+            return Some((i, last));
+        }
+    }
+}
+
+/// Where a core crate's source file is, read from its path: the crate as Rust
+/// names it, and the module below its root. `crates/nucleus-store/src/lib.rs`
+/// is the root of `nucleus_store`; `src/a/b.rs` and `src/a/b/mod.rs` are
+/// `a::b`. `None` for any other shape.
+fn module_of(file: &str) -> Option<(String, String)> {
+    let parts: Vec<&str> = file.split('/').filter(|p| !p.is_empty()).collect();
+    let k = (0..parts.len().saturating_sub(3))
+        .find(|&k| parts[k] == "crates" && parts[k + 2] == "src")?;
+    let krate = parts[k + 1].replace('-', "_");
+    let (name, dirs) = parts.split_last()?;
+    let stem = name.strip_suffix(".rs")?;
+    let mut module: Vec<&str> = dirs[k + 3..].to_vec();
+    if stem != "mod" && !(module.is_empty() && (stem == "lib" || stem == "main")) {
+        module.push(stem);
+    }
+    Some((krate, module.join("::")))
+}
+
+/// Judges one path of a core-rooted use tree against the allowlist. A listed
+/// type is found by name: the path that reaches it can be a re-export
+/// (`nucleus_store::BTree::open` for a type declared in `tree`).
 fn report(
     p: &str,
     line: usize,
     allow: &[String],
     inherent: &Inherent,
     held: &[(String, Vec<String>)],
+    aliases: &Aliases,
     out: &mut Vec<Violation>,
 ) {
+    let listed = |name: &str| {
+        aliases
+            .listed(name)
+            .map(|k| (held[k].0.as_str(), held[k].1.as_slice()))
+    };
     if let Some((entry, items)) = p
         .strip_suffix("::*")
-        .and_then(|owner| held.iter().find(|(e, _)| e == owner))
+        .and_then(|owner| owner.rsplit("::").next())
+        .and_then(listed)
     {
         out.push(Violation {
             line,
@@ -847,12 +1158,13 @@ fn report(
     if admits(p, allow, inherent) {
         return;
     }
-    let step = held.iter().find_map(|(e, items)| {
-        let w = p.strip_prefix(e.as_str())?.strip_prefix("::")?;
-        (!w.is_empty() && !w.contains("::"))
-            .then(|| items.iter().find(|i| i.as_str() == w))
-            .flatten()
-            .map(|w| (e.as_str(), w.as_str()))
+    let step = p.rsplit_once("::").and_then(|(owner, w)| {
+        listed(owner.rsplit("::").next()?).and_then(|(entry, items)| {
+            items
+                .iter()
+                .find(|i| i.as_str() == w)
+                .map(|w| (entry, w.as_str()))
+        })
     });
     let msg = match step {
         Some((entry, w)) => format!(
@@ -1074,18 +1386,66 @@ fn group_kind(t: &[Token], i: usize) -> Option<Ctx> {
 /// trait's methods come with the trait. Items without a plain `pub` are not
 /// reachable from another crate and are skipped. Impl blocks a macro
 /// generates are not seen.
+///
+/// The entry point of the unit tests; the lint reads the modules too
+/// (`inherent_in`).
+#[cfg(test)]
 pub fn inherent_items(src: &str) -> Vec<(String, String)> {
+    inherent_in(src)
+        .0
+        .into_iter()
+        .map(|(_, ty, item)| (ty, item))
+        .collect()
+}
+
+/// `inherent_items` with the inline `mod` blocks each `impl` sits in, joined
+/// by `::` (empty at the file's own level); and whether the file holds an
+/// `include!(…)` or a `#[path = …]`, which makes where its declarations lie
+/// depend on more than the file's place.
+fn inherent_in(src: &str) -> (Vec<(String, String, String)>, bool) {
     let t = lex(src);
     let mut out = Vec::new();
     let mut i = 0;
+    // The inline modules open at a token, each with the brace depth at which
+    // it opened: its `}` closes at that depth again.
+    let mut scope: Vec<(&str, usize)> = Vec::new();
+    let mut depth = 0usize;
     while i < t.len() {
-        if t[i].tok.is_kw("impl") && !is_arrow_before(&t, i) {
-            i = impl_block(&t, i + 1, &mut out);
-        } else {
-            i += 1;
+        match &t[i].tok {
+            Tok::Open => {
+                depth += 1;
+                i += 1;
+            }
+            Tok::Close => {
+                depth = depth.saturating_sub(1);
+                while scope.last().is_some_and(|(_, d)| *d == depth) {
+                    scope.pop();
+                }
+                i += 1;
+            }
+            // `mod name {`: an inline module.
+            _ if t[i].tok.is_kw("mod") && t.get(i + 2).is_some_and(|x| x.tok == Tok::Open) => {
+                if let Some(n) = t.get(i + 1).and_then(|x| x.tok.name()) {
+                    scope.push((n, depth));
+                }
+                i += 2;
+            }
+            _ if t[i].tok.is_kw("impl") && !is_arrow_before(&t, i) => {
+                let module = scope.iter().map(|(n, _)| *n).collect::<Vec<_>>().join("::");
+                i = impl_block(&t, i + 1, &module, &mut out);
+            }
+            _ => i += 1,
         }
     }
-    out
+    let ctx = contexts(&t);
+    let relocated = (0..t.len()).any(|i| {
+        (t[i].tok.name() == Some("include") && t.get(i + 1).is_some_and(|x| x.tok.is_punct('!')))
+            || (ctx[i] == Ctx::Attr
+                && t[i].tok.name() == Some("path")
+                && t.get(i + 1).is_some_and(|x| x.tok.is_punct('='))
+                && t.get(i + 2).is_some_and(|x| x.tok != Tok::Punct('=')))
+    });
+    (out, relocated)
 }
 
 /// Whether the tokens before `i` are `->`: `-> impl Trait { … }` is a return
@@ -1094,8 +1454,14 @@ fn is_arrow_before(t: &[Token], i: usize) -> bool {
     i >= 2 && t[i - 1].tok.is_punct('>') && t[i - 2].tok.is_punct('-')
 }
 
-/// One `impl` block, from just after `impl`; returns the index after it.
-fn impl_block(t: &[Token], mut i: usize, out: &mut Vec<(String, String)>) -> usize {
+/// One `impl` block, from just after `impl`, in module `module`; returns the
+/// index after it.
+fn impl_block(
+    t: &[Token],
+    mut i: usize,
+    module: &str,
+    out: &mut Vec<(String, String, String)>,
+) -> usize {
     // Generic parameters, then the self type's path.
     if t.get(i).is_some_and(|x| x.tok.is_punct('<')) {
         i = skip_angles(t, i + 1);
@@ -1131,7 +1497,7 @@ fn impl_block(t: &[Token], mut i: usize, out: &mut Vec<(String, String)>) -> usi
             _ => {}
         }
         if depth == 1 && t[i].tok.is_kw("pub") {
-            i = pub_item(t, i + 1, ty, out);
+            i = pub_item(t, i + 1, module, ty, out);
         } else {
             i += 1;
         }
@@ -1139,13 +1505,19 @@ fn impl_block(t: &[Token], mut i: usize, out: &mut Vec<(String, String)>) -> usi
     i
 }
 
-/// One item after `pub`, at `i`; records a `fn` or a `const` by name and
-/// returns the index after the name. `pub(crate)` and its like, and anything
-/// else, are skipped without a record.
-fn pub_item(t: &[Token], mut i: usize, ty: &str, out: &mut Vec<(String, String)>) -> usize {
+/// One item after `pub`, at `i`, in module `module`; records a `fn` or a
+/// `const` by name and returns the index after the name. `pub(crate)` and
+/// its like, and anything else, are skipped without a record.
+fn pub_item(
+    t: &[Token],
+    mut i: usize,
+    module: &str,
+    ty: &str,
+    out: &mut Vec<(String, String, String)>,
+) -> usize {
     let mut record = |i: usize| {
         if let Some(n) = t.get(i).and_then(|x| x.tok.name()) {
-            out.push((ty.to_string(), n.to_string()));
+            out.push((module.to_string(), ty.to_string(), n.to_string()));
         }
     };
     loop {
@@ -1775,10 +2147,15 @@ mod tests {
         // An item the path rule did read is reported once, whatever the use tree.
         assert_eq!(msgs("use nucleus_store::BTree::open;").len(), 1);
         assert_eq!(msgs("use nucleus_store::{BTree::open};").len(), 1);
-        // The method form, by name after a dot.
+        // The method form, by name after a dot, on every receiver.
         assert_eq!(
             msgs("pub fn f(t: &nucleus_store::BTree) -> u64 { t.root_page() }"),
-            ["method `root_page` of the listed type `nucleus_store::BTree` is not in the API allowlist (a syntactic lint cannot see a receiver's type, so a withheld name is refused after a dot in every file that names the type or one of its names)".to_string()]
+            ["method `root_page` of the listed type `nucleus_store::BTree` is not in the API allowlist (a syntactic lint cannot see a receiver's type, so a withheld name is refused after a dot on every receiver, in all standard-tier code: a same-named method of another type needs the item listed)".to_string()]
+        );
+        // `Self`, inside an impl for the type in standard-tier code.
+        assert_eq!(
+            msgs("pub trait Ext { fn go() -> u64; }\nimpl Ext for nucleus_store::BTree {\n    fn go() -> u64 { Self::open(1) }\n}"),
+            ["`Self::open` is `nucleus_store::BTree::open`, which is not in the API allowlist (`open` is an associated item of the listed type `nucleus_store::BTree`; each needs its own entry)".to_string()]
         );
     }
 
@@ -1846,242 +2223,342 @@ mod tests {
         // The crate's own files, judged one by one, see none of it: a listed
         // type's own segment is a name everywhere.
         assert_eq!(check_with(other, &a, &inherent).len(), 0);
+        // Written inside a macro's body, a `use` or a `type` under a fixed
+        // name is followed like any other.
+        for src in [
+            "macro_rules! m { () => { use nucleus_store::BTree as T; } }\nm!();\npub fn f() -> T { T::open(1) }",
+            "macro_rules! m { () => { pub type T = nucleus_store::BTree; } }\nm!();\npub fn f() -> usize { T::CAP }",
+            "use nucleus_store::BTree;\nmacro_rules! m { () => { pub type T = BTree; } }\nm!();\npub fn f() -> usize { T::CAP }",
+        ] {
+            let m = check_with(src, &a, &inherent);
+            assert_eq!(m.len(), 1, "{src}: {m:?}");
+            assert!(m[0].msg.starts_with("`BTree::"), "{src}: {:?}", m[0].msg);
+            assert!(
+                m[0].msg.contains("is `nucleus_store::BTree::"),
+                "{src}: {:?}",
+                m[0].msg
+            );
+        }
+        // A name a macro passes cannot be followed: binding one for the type
+        // is refused, there, before the items it would hide.
+        for (src, kw, line) in [
+            (
+                "macro_rules! m { ($n:ident) => { pub type $n = nucleus_store::BTree; } }\nm!(T);\npub fn f() -> usize { T::CAP }",
+                "type",
+                1,
+            ),
+            (
+                "macro_rules! m { ($n:ident) => { pub use nucleus_store::BTree as $n; } }\nm!(T);\npub fn f() -> usize { T::CAP }",
+                "use",
+                1,
+            ),
+            (
+                "use nucleus_store::BTree as T;\nmacro_rules! m { ($n:ident) => { pub type $n = T; } }\nm!(U);\npub fn f() -> usize { U::CAP }",
+                "type",
+                2,
+            ),
+        ] {
+            let m = check_with(src, &a, &inherent);
+            assert_eq!(m.len(), 1, "{src}: {m:?}");
+            assert_eq!(m[0].line, line, "{src}: {m:?}");
+            assert!(
+                m[0].msg.starts_with(&format!("a `{kw}` item whose name is a macro variable makes a name for the listed type `nucleus_store::BTree`")),
+                "{src}: {:?}",
+                m[0].msg
+            );
+        }
+        // For a type that is not listed, such a name is free.
+        assert!(
+            check_with(
+                "macro_rules! m { ($n:ident) => { pub type $n = u8; } }\nm!(T);\npub fn f() -> T { 1 }",
+                &a,
+                &inherent
+            )
+            .is_empty()
+        );
     }
 
     #[test]
-    fn the_method_form_applies_to_the_files_that_name_the_type() {
+    fn self_is_a_name_for_the_type_inside_an_impl_for_it() {
         let inherent = core();
         let a = list(&["nucleus_store::BTree"]);
-        // A file that names neither the type nor a name the crate gives it can
-        // call `.root_page()` on what it likes.
+        let msgs = |src: &str| {
+            check_with(src, &a, &inherent)
+                .into_iter()
+                .map(|v| (v.line, v.msg))
+                .collect::<Vec<_>>()
+        };
+        // A trait implemented for the listed type in standard-tier code.
+        let m = msgs(
+            "pub trait Ext { fn go() -> u64; }\nimpl Ext for nucleus_store::BTree {\n    fn go() -> u64 { Self::open(7).root_page() + <Self>::CAP as u64 }\n}",
+        );
+        assert_eq!(m.len(), 3, "{m:?}");
+        assert!(
+            m[0].1
+                .starts_with("`Self::open` is `nucleus_store::BTree::open`"),
+            "{m:?}"
+        );
+        assert!(m[1].1.starts_with("method `root_page`"), "{m:?}");
+        assert!(
+            m[2].1
+                .starts_with("`Self::CAP` is `nucleus_store::BTree::CAP`"),
+            "{m:?}"
+        );
+        assert_eq!([m[0].0, m[1].0, m[2].0], [3, 3, 3]);
+        // Under another name the crate gives the type; with generic parameters
+        // and a where clause; through the associated type of a local trait;
+        // inside a macro body; in an impl the `where` clause of which names
+        // `Self` itself.
+        for src in [
+            "use nucleus_store::BTree as T;\npub trait Ext { fn go() -> u64; }\nimpl<'a> Ext for T {\n    fn go() -> u64 { Self::open(7) }\n}",
+            "pub trait Ext<T> { fn go() -> T; }\nimpl<T: Copy> Ext<T> for nucleus_store::BTree where T: Sized {\n    fn go() -> T { let _ = Self::CAP; loop {} }\n}",
+            "pub trait Tr { type Out; }\npub trait Ext { fn go() -> u64; }\nimpl Tr for nucleus_store::BTree { type Out = nucleus_store::BTree; }\nimpl Ext for <nucleus_store::BTree as Tr>::Out {\n    fn go() -> u64 { Self::open(7) }\n}",
+            "pub trait Ext { fn go(&self) -> usize; }\nimpl Ext for crate::shim::BTree where Self: Sized {\n    fn go(&self) -> usize { Self::CAP }\n}",
+            "pub trait Tr<'a> { fn go() -> u64; }\nimpl for<'a> Tr<'a> for nucleus_store::BTree {\n    fn go() -> u64 { Self::open(7) }\n}",
+            "pub trait Ext { fn go() -> u64; }\npub fn with() { macro_rules! mk { () => { impl Ext for nucleus_store::BTree { fn go() -> u64 { Self::open(7) } } } } mk!(); }",
+        ] {
+            let m = msgs(src);
+            assert_eq!(m.len(), 1, "{src}: {m:?}");
+            assert!(m[0].1.starts_with("`Self::"), "{src}: {m:?}");
+            assert!(
+                m[0].1.contains("is `nucleus_store::BTree::"),
+                "{src}: {m:?}"
+            );
+        }
+        // `Self` is the type of its own impl: another type's impl nested in
+        // one for the listed type, a trait's default method, a reference to
+        // the type (whose `Self::item` does not reach its inherent items), an
+        // `impl Trait` type, a `for<'a>` bound.
+        for src in [
+            "pub trait Ext { fn go() -> usize; }\nimpl Ext for nucleus_store::BTree {\n    fn go() -> usize {\n        struct Inner;\n        impl Inner { pub const CAP: usize = 1; fn h() -> usize { <Self>::CAP } }\n        Inner::h()\n    }\n}",
+            "pub trait Ext { fn go() -> usize { Self::CAP } }",
+            "pub trait Ext { fn go() -> usize; }\nimpl Ext for &nucleus_store::BTree {\n    fn go() -> usize { Self::CAP }\n}",
+            "pub fn f(x: impl nucleus_store::BTree) -> usize { let _ = Self::CAP; 1 }",
+            "pub trait Tr<'a> { fn go() -> u64; }\nimpl<'a> for<'b> Tr<'b> for Wrapper<'a> {\n    fn go() -> u64 { Self::CAP }\n}",
+            "pub trait Tr { type Out; }\nimpl Tr for u8 { type Out = u8; }\npub trait Ext { fn go() -> u64; }\nimpl Ext for <u8 as Tr>::Out {\n    fn go() -> u64 { Self::open(7) }\n}",
+        ] {
+            let m: Vec<_> = msgs(src)
+                .into_iter()
+                .filter(|(_, m)| m.starts_with("`Self::"))
+                .collect();
+            assert!(m.is_empty(), "{src}: {m:?}");
+        }
+        // Past the inner impl the outer one holds again.
+        let m = msgs(
+            "pub trait Ext { fn go() -> usize; }\nimpl Ext for nucleus_store::BTree {\n    fn go() -> usize {\n        struct Inner;\n        impl Inner { pub const CAP: usize = 1; }\n        let _ = Inner::CAP;\n        Self::CAP\n    }\n}",
+        );
+        assert_eq!(m.len(), 1, "{m:?}");
+        assert_eq!(m[0].0, 7);
+    }
+
+    #[test]
+    fn a_type_below_a_module_entry_is_listed() {
+        // The fake core crate as the script passes it, each file with its place.
+        let mut inherent = Inherent::default();
+        let place = |file: &str| module_of(file).map(|(k, m)| (&*k.leak(), &*m.leak()));
+        inherent.add_in(
+            place("crates/nucleus-store/src/lib.rs"),
+            "pub mod page { pub struct Stat { n: u32 } impl Stat { pub fn fresh() -> Self { Self { n: 0 } } } }\npub mod tree;",
+        );
+        inherent.add_in(place("crates/nucleus-store/src/tree.rs"), CORE);
+        let msgs = |src: &str, a: &[String]| {
+            check_with(src, a, &inherent)
+                .into_iter()
+                .map(|v| v.msg)
+                .collect::<Vec<_>>()
+        };
+        let tree = list(&["nucleus_store::tree"]);
+        let btree = || {
+            ["new", "open", "CAP", "load", "raw", "cfn", "root_page"]
+                .map(str::to_string)
+                .to_vec()
+        };
+        // A module entry: each type below it is listed, and its items are not.
+        assert_eq!(
+            withheld(&tree, &inherent),
+            [
+                ("nucleus_store::tree::BTree".to_string(), btree()),
+                (
+                    "nucleus_store::tree::TreeStats".to_string(),
+                    ["height"].map(str::to_string).to_vec()
+                )
+            ]
+        );
+        let m = msgs(
+            "use nucleus_store::tree::BTree;\npub fn k() -> u64 { let t = BTree::open(7); t.root_page() }",
+            &tree,
+        );
+        assert_eq!(m.len(), 2, "{m:?}");
+        assert!(
+            m[0].starts_with("`BTree::open` is `nucleus_store::tree::BTree::open`"),
+            "{m:?}"
+        );
+        assert!(
+            m[1].starts_with("method `root_page` of the listed type `nucleus_store::tree::BTree`"),
+            "{m:?}"
+        );
+        // The long form names the listed type, as for an entry that names it.
+        let m = msgs(
+            "pub fn k() -> u64 { nucleus_store::tree::BTree::open(7) }",
+            &tree,
+        );
+        assert_eq!(m.len(), 1, "{m:?}");
+        assert!(m[0].starts_with("`nucleus_store::tree::BTree::open` is not in the API allowlist (`open` is an associated item of the listed type `nucleus_store::tree::BTree`"), "{m:?}");
+        // A glob below the type imports its items; an entry for the item admits that item alone.
+        assert!(msgs("use nucleus_store::tree::BTree::*;", &tree)[0].starts_with("`nucleus_store::tree::BTree::*` imports the associated items of the listed type `nucleus_store::tree::BTree`"));
+        let m = msgs(
+            "use nucleus_store::tree::BTree;\npub fn k() -> u64 { let t = BTree::open(7); t.root_page() }",
+            &list(&["nucleus_store::tree", "nucleus_store::tree::BTree::open"]),
+        );
+        assert_eq!(m.len(), 1, "{m:?}");
+        assert!(m[0].starts_with("method `root_page`"), "{m:?}");
+        // A crate-root entry lists every type of the crate: one in a file of its own, one in an inline module.
+        let root = list(&["nucleus_store"]);
+        let m = msgs(
+            "use nucleus_store::BTree;\npub fn k() -> u64 { let t = BTree::open(7); t.root_page() }",
+            &root,
+        );
+        assert_eq!(m.len(), 2, "{m:?}");
+        assert!(
+            m[0].starts_with("`BTree::open` is `nucleus_store::tree::BTree::open`"),
+            "{m:?}"
+        );
+        assert!(
+            m[1].starts_with("method `root_page` of the listed type `nucleus_store::tree::BTree`"),
+            "{m:?}"
+        );
+        // The path that reaches the type is the re-export at the root: the item is still found by the type's name.
+        let m = msgs("use nucleus_store::BTree::open;", &root);
+        assert_eq!(m, ["`nucleus_store::BTree::open` is not in the API allowlist (`open` is an associated item of the listed type `nucleus_store::tree::BTree`; each needs its own entry)".to_string()]);
+        let fresh = "`Stat::fresh` is `nucleus_store::page::Stat::fresh`, which is not in the API allowlist (`fresh` is an associated item of the listed type `nucleus_store::page::Stat`; each needs its own entry)".to_string();
+        assert_eq!(
+            msgs(
+                "use nucleus_store::page::Stat;\npub fn k() -> Stat { Stat::fresh() }",
+                &root
+            ),
+            [fresh.as_str()]
+        );
+        // The entry that stops at the inline module, and the item listed under it.
+        assert_eq!(
+            msgs(
+                "use nucleus_store::page::Stat;\npub fn k() -> Stat { Stat::fresh() }",
+                &list(&["nucleus_store::page"])
+            ),
+            [fresh.as_str()]
+        );
+        assert!(msgs("use nucleus_store::page::Stat;\npub fn k() -> Stat { nucleus_store::page::Stat::fresh() }", &list(&["nucleus_store::page", "nucleus_store::page::Stat::fresh"])).is_empty());
+        // A sibling module lists nothing; nor does another crate's entry, nor any entry when the sources were read without their places.
+        assert!(withheld(&list(&["nucleus_store::page::MAX"]), &inherent).is_empty());
+        assert!(withheld(&list(&["nucleus_env::tree"]), &inherent).is_empty());
+        let mut placeless = Inherent::default();
+        placeless.add(CORE);
+        assert!(withheld(&list(&["nucleus_store", "nucleus_store::tree"]), &placeless).is_empty());
+        assert_eq!(
+            withheld(&list(&["nucleus_store::BTree"]), &placeless),
+            [("nucleus_store::BTree".to_string(), btree())]
+        );
+        // A source with an `include!` or a `#[path = …]`: the crate's layout no longer says where its types are, so every entry of the crate lists them.
+        let mut unmapped = Inherent::default();
+        unmapped.add_in(
+            place("crates/nucleus-store/src/lib.rs"),
+            "#[path = \"elsewhere/tree.rs\"] pub mod tree;",
+        );
+        unmapped.add_in(place("crates/nucleus-store/src/tree.rs"), CORE);
+        let own =
+            "pub fn k(t: &crate::shim::BTree) -> u64 { let _ = BTree::open(7); t.root_page() }";
+        let m = msgs(own, &tree);
+        assert_eq!(m.len(), 2, "{m:?}");
+        assert!(
+            m[0].starts_with("`BTree::open` is `nucleus_store::tree::BTree::open`"),
+            "{m:?}"
+        );
+        assert!(
+            m[1].starts_with("method `root_page` of the listed type `nucleus_store::tree::BTree`"),
+            "{m:?}"
+        );
+        let m: Vec<String> = check_with(own, &list(&["nucleus_store::page::MAX"]), &unmapped)
+            .into_iter()
+            .map(|v| v.msg)
+            .collect();
+        assert_eq!(m.len(), 2, "{m:?}");
+        assert!(
+            m[0].starts_with("`BTree::open` is `nucleus_store::page::MAX::BTree::open`"),
+            "{m:?}"
+        );
+        assert!(
+            m[1].starts_with(
+                "method `root_page` of the listed type `nucleus_store::page::MAX::BTree`"
+            ),
+            "{m:?}"
+        );
+        assert_eq!(
+            unmapped.types_in("nucleus_store"),
+            [(None, "BTree"), (None, "TreeStats")]
+        );
+        // Each type once, in the order the sources were read.
+        assert_eq!(
+            inherent.types_in("nucleus_store"),
+            [
+                (Some("page"), "Stat"),
+                (Some("tree"), "BTree"),
+                (Some("tree"), "TreeStats")
+            ]
+        );
+        assert!(inherent.types_in("nucleus_env").is_empty());
+    }
+
+    #[test]
+    fn the_method_form_applies_to_all_standard_tier_code() {
+        let inherent = core();
+        let a = list(&["nucleus_store::BTree"]);
+        // A withheld name is refused after a dot on every receiver: a value
+        // of the listed type reaches a file that never names it by inference,
+        // through a function's return type, a field, a deref, another crate.
         let far = "pub struct Thing;\nimpl Thing { pub fn root_page(&self) -> u64 { 0 } }\npub fn g(t: &Thing) -> u64 { t.root_page() }";
-        assert!(check_with(far, &a, &inherent).is_empty());
-        // The same calls in a file that names the type are refused, on any receiver.
+        let v = check_with(far, &a, &inherent);
+        assert_eq!(v.len(), 1, "{v:?}"); // the definition is not a call
+        assert_eq!(v[0].line, 3);
+        assert!(
+            v[0].msg
+                .starts_with("method `root_page` of the listed type `nucleus_store::BTree`")
+        );
+        // The same calls in a file that names the type.
         let near = "pub fn f(t: &nucleus_store::BTree) -> u64 { t.root_page() }\npub fn g(x: &Thing) -> u64 { x.root_page() }";
         assert_eq!(check_with(near, &a, &inherent).len(), 2);
-        // Naming it in one file does not reach another: here neither file is the whole crate.
+        // Across files: the type is named in one, the value inferred in another.
         let v = check_files(
             &[
                 (
-                    "crates/zz/src/lib.rs",
-                    "pub fn f(t: &nucleus_store::BTree) -> u64 { t.root_page() }",
+                    "crates/zz/src/a.rs",
+                    "pub fn mk() -> nucleus_store::BTree { nucleus_store::BTree::new() }",
                 ),
-                ("crates/zz/src/other.rs", far),
+                (
+                    "crates/zz/src/lib.rs",
+                    "mod a;\npub fn k() -> u64 { a::mk().root_page() }",
+                ),
             ],
-            &a,
+            &list(&["nucleus_store::BTree", "nucleus_store::BTree::new"]),
             &inherent,
         );
-        assert_eq!(v[0].len(), 1);
-        assert!(v[1].is_empty(), "{v:?}");
-    }
-
-    #[test]
-    fn a_bare_core_crate_name_is_refused_outside_a_plain_import() {
-        let a = list(&["nucleus_store::page::SLOT"]);
-        let bare = |src: &str| {
-            let v = check(src, &a);
-            assert!(
-                v.iter().all(|v| v.msg.contains("bare identifier")),
-                "{src}: {v:?}"
-            );
-            v.len()
-        };
-        // The six bypasses' forms, each compiled by the author.
-        assert_eq!(
-            bare(
-                "macro_rules! via { ($c:ident) => { $c::page::SLOT } }\npub fn k() -> usize { via!(nucleus_store) }"
-            ),
-            1
-        );
-        assert_eq!(
-            bare(
-                "macro_rules! via2 { (use $c:ident) => { $c::page::SLOT } }\npub fn k() -> usize { via2!(use nucleus_store) }"
-            ),
-            1
-        );
-        assert_eq!(
-            bare(
-                "macro_rules! trap { (use $x:ident) => { $x } }\npub fn b() -> usize { let q = 1; let _ = trap!(use q); via!(nucleus_store) }"
-            ),
-            1
-        );
-        assert_eq!(
-            bare("pub fn d() -> usize { let r#use = via!(nucleus_store); r#use }"),
-            1
-        );
-        assert_eq!(bare("pub fn m() { let nucleus_store = 1; }"), 1);
-        assert_eq!(bare("mod nucleus_store { pub fn x() {} }"), 1);
-        // A plain root import is allowed, in code only.
-        assert!(check("use nucleus_store;\nuse ::nucleus_store;\nextern crate nucleus_store;\npub use nucleus_store;\npub extern crate nucleus_txn;\n#[macro_use] extern crate nucleus_am;\nmod m { use nucleus_store; }", &a).is_empty());
-        assert_eq!(bare("macro_rules! m { () => { use nucleus_store; } }"), 1);
-        // An alias is still an alias, raw identifier or not.
+        assert!(v[0].is_empty() && v[1].len() == 1, "{v:?}");
+        // A listed name is free, and a call inside a macro's arguments is a call.
         assert!(
-            check(
-                "use nucleus_store as r#as;\npub fn f() -> usize { r#as::page::SLOT }",
-                &a
-            )[0]
-            .msg
-            .contains("aliasing")
-        );
-        assert!(
-            check("pub fn f() -> usize { r#nucleus_store::page::OTHER }", &a)[0]
-                .msg
-                .contains("`nucleus_store::page::OTHER`")
-        );
-    }
-
-    #[test]
-    fn token_trees_are_not_code() {
-        let a = list(&[]);
-        // `return !{ … }` is code: `return` is a keyword, so the `!` is an operator.
-        assert!(
-            check(
-                "pub fn f() -> bool { return !{ use nucleus_store; true } }",
-                &a
-            )
-            .is_empty()
-        );
-        assert!(check("pub fn f(x: bool) -> bool { let _ = if !{ use nucleus_store; true } { 1 } else { 2 }; x }", &a).is_empty());
-        // A block opened by a macro argument is a token tree, also when it holds a block.
-        assert!(check("macro_rules! m { ($b:block) => { $b } }\npub fn f() -> bool { m!({ use nucleus_store; true }) }", &a)[0].msg.contains("bare identifier"));
-    }
-
-    #[test]
-    fn a_path_that_continues_into_a_macro_variable_reads_as_a_glob() {
-        let a = list(&["nucleus_store::page::SLOT"]);
-        let p = |src: &str| {
-            check(src, &a)
-                .into_iter()
-                .map(|v| v.msg.split('`').nth(1).unwrap_or_default().to_string())
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(
-            p("macro_rules! m { ($x:ident) => { use nucleus_store::$x; } }"),
-            ["nucleus_store::*"]
-        );
-        assert_eq!(
-            p("macro_rules! m { ($x:ident) => { use nucleus_store::page::$x; } }"),
-            ["nucleus_store::page::*"]
-        );
-        // The crate root listed: both globs fall under it, as anything below that entry does.
-        let a = list(&["nucleus_store"]);
-        assert!(
-            check(
-                "macro_rules! m { ($x:ident) => { use nucleus_store::$x; } }",
-                &a
-            )
-            .is_empty()
-        );
-        assert!(
-            check(
-                "macro_rules! m { ($x:ident) => { use nucleus_store::page::$x; } }",
-                &a
-            )
-            .is_empty()
-        );
-        // A deeper entry admits only its own glob.
-        let a = list(&["nucleus_store::page"]);
-        assert!(
-            check(
-                "macro_rules! m { ($x:ident) => { use nucleus_store::page::$x; } }",
-                &a
+            check_with(
+                "pub fn f(t: &nucleus_store::BTree) -> u64 { t.root_page() }",
+                &list(&["nucleus_store::BTree", "nucleus_store::BTree::root_page"]),
+                &inherent
             )
             .is_empty()
         );
         assert_eq!(
-            check(
-                "macro_rules! m { ($x:ident) => { use nucleus_store::$x; } }",
-                &a
+            check_with(
+                "pub fn f(t: &Thing) -> u64 { format!(\"{}\", t.root_page()) }",
+                &a,
+                &inherent
             )
             .len(),
             1
         );
-        // A turbofish still stops the path: `Op` is reported, `new` is not.
-        assert_eq!(
-            p("let _ = nucleus_store::Op::<u8>::new();"),
-            ["nucleus_store::Op"]
-        );
-    }
-
-    #[test]
-    fn include_and_path_directives_are_found_whatever_the_context() {
-        let none = list(&[]);
-        let empty = Inherent::default();
-        let found = |src: &str| {
-            scan(src, &none, &empty, &Aliases::default())
-                .1
-                .into_iter()
-                .map(|d| (d.line, d.path_attr, d.literal))
-                .collect::<Vec<_>>()
-        };
-        let d =
-            |line, path_attr, literal: Option<&str>| (line, path_attr, literal.map(str::to_string));
-        // `include!`: with a plain, a raw and a byte string, in every bracket.
-        assert_eq!(
-            found("include!(\"inc.txt\");"),
-            [d(1, false, Some("inc.txt"))]
-        );
-        assert_eq!(
-            found("std::include! { r\"inc.rs\" }"),
-            [d(1, false, Some("inc.rs"))]
-        );
-        assert_eq!(
-            found("#[doc = include!(\"x.rs\")]\nstruct A;"),
-            [d(1, false, Some("x.rs"))]
-        );
-        // The text is kept as written, escapes included: one hides a path.
-        assert_eq!(
-            found("include!(\"a\\\"b.rs\");")[0].2.as_deref(),
-            Some("a\\\"b.rs")
-        );
-        // A target that is not a plain string literal.
-        assert_eq!(
-            found("include!(concat!(\"a\", \".rs\"));"),
-            [d(1, false, None)]
-        );
-        assert_eq!(
-            found("macro_rules! m { ($f:literal) => { include!($f); } }"),
-            [d(1, false, None)]
-        );
-        assert_eq!(
-            found("mod a { #[cfg(unix)] include!(\"u.txt\"); }"),
-            [d(1, false, Some("u.txt"))]
-        );
-        assert!(found("const S: &str = \"include!(\\\"x\\\")\"; // include!(\"x\")\nconst T: &str = include_str!(\"x.txt\");\nconst U: &[u8] = include_bytes!(\"x.bin\");\nfn include(x: u8) {}").is_empty());
-        // `path = …` inside an attribute's brackets, directly and through `cfg_attr`.
-        assert_eq!(
-            found("#[path = \"hidden.txt\"]\nmod hidden;"),
-            [d(1, true, Some("hidden.txt"))]
-        );
-        assert_eq!(
-            found("#[cfg_attr(unix, path = \"u.rs\")] mod u;"),
-            [d(1, true, Some("u.rs"))]
-        );
-        assert_eq!(found("#! [path = \"x.rs\"]"), [d(1, true, Some("x.rs"))]);
-        assert_eq!(
-            found("#[path = r\"x.rs\"] mod x;"),
-            [d(1, true, Some("x.rs"))]
-        );
-        // Inside a macro's rules, with a macro variable or a meta variable for the target.
-        assert_eq!(
-            found("macro_rules! m { ($p:literal) => { #[path = $p] mod hidden; } }"),
-            [d(1, true, None)]
-        );
-        assert_eq!(
-            found(
-                "macro_rules! load { (#[$a:meta] $m:ident) => { #$a mod $m; } } load!(#[path = \"x.txt\"] hidden);"
-            ),
-            [d(1, true, Some("x.txt"))]
-        );
-        assert_eq!(
-            found(
-                "macro_rules! load { ($a:meta $m:ident) => { #[$a] mod $m; } } load!(path = \"x.txt\" hidden);"
-            ),
-            [d(1, true, Some("x.txt"))]
-        );
-        // In code, a variable named `path` is free, a `matches!` guard on a field
-        // named `path` is a comparison, and strings are skipped.
-        assert!(found("pub fn f(path: &mut &str) { *path = \"x.rs\"; }\nlet mut path = \"y\";\n#[doc = \"path = x\"]\nstruct S;\nlet _ = matches!(e, Error::Io { path, .. } if path == \"x\" && path != y);").is_empty());
     }
 
     #[test]
@@ -2110,7 +2587,7 @@ mod tests {
         assert_eq!(bare("pub fn k() -> u64 { ::core::include!(1) }"), 0);
         // The directive itself, raw or qualified, in every bracket: found, and judged by its target.
         let found = |src: &str| {
-            scan(src, &none, &empty, &Aliases::default())
+            scan(src, &none, &empty, &[], &Aliases::default())
                 .1
                 .into_iter()
                 .map(|d| d.literal)
@@ -2258,6 +2735,288 @@ mod tests {
             attrs("macro_rules! m { ($x:expr) => { #[foo(a, $x)] struct S; } }"),
             0
         );
+    }
+
+    #[test]
+    fn a_core_file_s_place_is_read_from_its_path() {
+        for (file, krate, module) in [
+            ("crates/nucleus-store/src/lib.rs", "nucleus_store", ""),
+            ("/ws/crates/nucleus-env/src/main.rs", "nucleus_env", ""),
+            ("crates/nucleus-store/src/tree.rs", "nucleus_store", "tree"),
+            (
+                "crates/nucleus-store/src/buf/mod.rs",
+                "nucleus_store",
+                "buf",
+            ),
+            (
+                "crates/nucleus-store/src/buf/pool.rs",
+                "nucleus_store",
+                "buf::pool",
+            ),
+            (
+                "crates/nucleus-store/src/wal/segment.rs",
+                "nucleus_store",
+                "wal::segment",
+            ),
+            (
+                "crates/nucleus-store/src/bin/tool.rs",
+                "nucleus_store",
+                "bin::tool",
+            ),
+        ] {
+            assert_eq!(
+                module_of(file),
+                Some((krate.to_string(), module.to_string())),
+                "{file}"
+            );
+        }
+        for file in [
+            "xtask/src/api_surface.rs",
+            "crates/nucleus-store/src",
+            "elsewhere/lib.rs",
+            "crates/nucleus-store/src/lib.txt",
+            "",
+        ] {
+            assert_eq!(module_of(file), None, "{file}");
+        }
+        // The reader places each impl by the file's module and the inline
+        // `mod` blocks around it, and tells a file that relocates code.
+        let (items, relocated) = inherent_in(
+            "pub mod page { pub struct Stat; impl Stat { pub fn fresh() {} } }\nimpl Top { pub fn t() {} }\nmod tests { impl Top { #[test] pub fn t2() {} } }\npub mod out;\n",
+        );
+        assert_eq!(
+            items,
+            [
+                ("page", "Stat", "fresh"),
+                ("", "Top", "t"),
+                ("tests", "Top", "t2")
+            ]
+            .map(|(m, t, i)| (m.to_string(), t.to_string(), i.to_string()))
+        );
+        assert!(!relocated);
+        assert!(inherent_in("include!(\"x.rs\");").1);
+        assert!(inherent_in("#![path = \"x.rs\"]").1);
+        assert!(inherent_in("#[cfg_attr(unix, path = \"x.rs\")] mod x;").1);
+        assert!(
+            !inherent_in(
+                "pub fn f(path: u8) { let path = 1; matches!(e, E { path, .. } if path == 1) }"
+            )
+            .1
+        );
+        // The old entry point reads the same items without the modules.
+        assert_eq!(
+            inherent_items("pub mod a { impl X { pub fn f() {} } }"),
+            [("X".to_string(), "f".to_string())]
+        );
+    }
+
+    #[test]
+    fn a_bare_core_crate_name_is_refused_outside_a_plain_import() {
+        let a = list(&["nucleus_store::page::SLOT"]);
+        let bare = |src: &str| {
+            let v = check(src, &a);
+            assert!(
+                v.iter().all(|v| v.msg.contains("bare identifier")),
+                "{src}: {v:?}"
+            );
+            v.len()
+        };
+        // The six bypasses' forms, each compiled by the author.
+        assert_eq!(
+            bare(
+                "macro_rules! via { ($c:ident) => { $c::page::SLOT } }\npub fn k() -> usize { via!(nucleus_store) }"
+            ),
+            1
+        );
+        assert_eq!(
+            bare(
+                "macro_rules! via2 { (use $c:ident) => { $c::page::SLOT } }\npub fn k() -> usize { via2!(use nucleus_store) }"
+            ),
+            1
+        );
+        assert_eq!(
+            bare(
+                "macro_rules! trap { (use $x:ident) => { $x } }\npub fn b() -> usize { let q = 1; let _ = trap!(use q); via!(nucleus_store) }"
+            ),
+            1
+        );
+        assert_eq!(
+            bare("pub fn d() -> usize { let r#use = via!(nucleus_store); r#use }"),
+            1
+        );
+        assert_eq!(bare("pub fn m() { let nucleus_store = 1; }"), 1);
+        assert_eq!(bare("mod nucleus_store { pub fn x() {} }"), 1);
+        // A plain root import is allowed, in code only.
+        assert!(check("use nucleus_store;\nuse ::nucleus_store;\nextern crate nucleus_store;\npub use nucleus_store;\npub extern crate nucleus_txn;\n#[macro_use] extern crate nucleus_am;\nmod m { use nucleus_store; }", &a).is_empty());
+        assert_eq!(bare("macro_rules! m { () => { use nucleus_store; } }"), 1);
+        // An alias is still an alias, raw identifier or not.
+        assert!(
+            check(
+                "use nucleus_store as r#as;\npub fn f() -> usize { r#as::page::SLOT }",
+                &a
+            )[0]
+            .msg
+            .contains("aliasing")
+        );
+        assert!(
+            check("pub fn f() -> usize { r#nucleus_store::page::OTHER }", &a)[0]
+                .msg
+                .contains("`nucleus_store::page::OTHER`")
+        );
+    }
+
+    #[test]
+    fn token_trees_are_not_code() {
+        let a = list(&[]);
+        // `return !{ … }` is code: `return` is a keyword, so the `!` is an operator.
+        assert!(
+            check(
+                "pub fn f() -> bool { return !{ use nucleus_store; true } }",
+                &a
+            )
+            .is_empty()
+        );
+        assert!(check("pub fn f(x: bool) -> bool { let _ = if !{ use nucleus_store; true } { 1 } else { 2 }; x }", &a).is_empty());
+        // A block opened by a macro argument is a token tree, also when it holds a block.
+        assert!(check("macro_rules! m { ($b:block) => { $b } }\npub fn f() -> bool { m!({ use nucleus_store; true }) }", &a)[0].msg.contains("bare identifier"));
+    }
+
+    #[test]
+    fn a_path_that_continues_into_a_macro_variable_reads_as_a_glob() {
+        let a = list(&["nucleus_store::page::SLOT"]);
+        let p = |src: &str| {
+            check(src, &a)
+                .into_iter()
+                .map(|v| v.msg.split('`').nth(1).unwrap_or_default().to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            p("macro_rules! m { ($x:ident) => { use nucleus_store::$x; } }"),
+            ["nucleus_store::*"]
+        );
+        assert_eq!(
+            p("macro_rules! m { ($x:ident) => { use nucleus_store::page::$x; } }"),
+            ["nucleus_store::page::*"]
+        );
+        // The crate root listed: both globs fall under it, as anything below that entry does.
+        let a = list(&["nucleus_store"]);
+        assert!(
+            check(
+                "macro_rules! m { ($x:ident) => { use nucleus_store::$x; } }",
+                &a
+            )
+            .is_empty()
+        );
+        assert!(
+            check(
+                "macro_rules! m { ($x:ident) => { use nucleus_store::page::$x; } }",
+                &a
+            )
+            .is_empty()
+        );
+        // A deeper entry admits only its own glob.
+        let a = list(&["nucleus_store::page"]);
+        assert!(
+            check(
+                "macro_rules! m { ($x:ident) => { use nucleus_store::page::$x; } }",
+                &a
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            check(
+                "macro_rules! m { ($x:ident) => { use nucleus_store::$x; } }",
+                &a
+            )
+            .len(),
+            1
+        );
+        // A turbofish still stops the path: `Op` is reported, `new` is not.
+        assert_eq!(
+            p("let _ = nucleus_store::Op::<u8>::new();"),
+            ["nucleus_store::Op"]
+        );
+    }
+
+    #[test]
+    fn include_and_path_directives_are_found_whatever_the_context() {
+        let none = list(&[]);
+        let empty = Inherent::default();
+        let found = |src: &str| {
+            scan(src, &none, &empty, &[], &Aliases::default())
+                .1
+                .into_iter()
+                .map(|d| (d.line, d.path_attr, d.literal))
+                .collect::<Vec<_>>()
+        };
+        let d =
+            |line, path_attr, literal: Option<&str>| (line, path_attr, literal.map(str::to_string));
+        // `include!`: with a plain, a raw and a byte string, in every bracket.
+        assert_eq!(
+            found("include!(\"inc.txt\");"),
+            [d(1, false, Some("inc.txt"))]
+        );
+        assert_eq!(
+            found("std::include! { r\"inc.rs\" }"),
+            [d(1, false, Some("inc.rs"))]
+        );
+        assert_eq!(
+            found("#[doc = include!(\"x.rs\")]\nstruct A;"),
+            [d(1, false, Some("x.rs"))]
+        );
+        // The text is kept as written, escapes included: one hides a path.
+        assert_eq!(
+            found("include!(\"a\\\"b.rs\");")[0].2.as_deref(),
+            Some("a\\\"b.rs")
+        );
+        // A target that is not a plain string literal.
+        assert_eq!(
+            found("include!(concat!(\"a\", \".rs\"));"),
+            [d(1, false, None)]
+        );
+        assert_eq!(
+            found("macro_rules! m { ($f:literal) => { include!($f); } }"),
+            [d(1, false, None)]
+        );
+        assert_eq!(
+            found("mod a { #[cfg(unix)] include!(\"u.txt\"); }"),
+            [d(1, false, Some("u.txt"))]
+        );
+        assert!(found("const S: &str = \"include!(\\\"x\\\")\"; // include!(\"x\")\nconst T: &str = include_str!(\"x.txt\");\nconst U: &[u8] = include_bytes!(\"x.bin\");\nfn include(x: u8) {}").is_empty());
+        // `path = …` inside an attribute's brackets, directly and through `cfg_attr`.
+        assert_eq!(
+            found("#[path = \"hidden.txt\"]\nmod hidden;"),
+            [d(1, true, Some("hidden.txt"))]
+        );
+        assert_eq!(
+            found("#[cfg_attr(unix, path = \"u.rs\")] mod u;"),
+            [d(1, true, Some("u.rs"))]
+        );
+        assert_eq!(found("#! [path = \"x.rs\"]"), [d(1, true, Some("x.rs"))]);
+        assert_eq!(
+            found("#[path = r\"x.rs\"] mod x;"),
+            [d(1, true, Some("x.rs"))]
+        );
+        // Inside a macro's rules, with a macro variable or a meta variable for the target.
+        assert_eq!(
+            found("macro_rules! m { ($p:literal) => { #[path = $p] mod hidden; } }"),
+            [d(1, true, None)]
+        );
+        assert_eq!(
+            found(
+                "macro_rules! load { (#[$a:meta] $m:ident) => { #$a mod $m; } } load!(#[path = \"x.txt\"] hidden);"
+            ),
+            [d(1, true, Some("x.txt"))]
+        );
+        assert_eq!(
+            found(
+                "macro_rules! load { ($a:meta $m:ident) => { #[$a] mod $m; } } load!(path = \"x.txt\" hidden);"
+            ),
+            [d(1, true, Some("x.txt"))]
+        );
+        // In code, a variable named `path` is free, a `matches!` guard on a field
+        // named `path` is a comparison, and strings are skipped.
+        assert!(found("pub fn f(path: &mut &str) { *path = \"x.rs\"; }\nlet mut path = \"y\";\n#[doc = \"path = x\"]\nstruct S;\nlet _ = matches!(e, Error::Io { path, .. } if path == \"x\" && path != y);").is_empty());
     }
 
     #[test]

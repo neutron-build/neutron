@@ -725,9 +725,121 @@ pub fn f() -> crate::T2 { crate::T2::open(1) }'
 pub fn f() { let _ = T::*; }'
   allow nucleus_store::BTree
   refused B6-GLOB-UNDER-ALIAS 'imports the associated items of the listed type `nucleus_store::BTree`'
-  # The method form is by name, so it is applied to the files that name the
-  # type. A file that names neither the type nor a name of it is free to call
-  # a method of that name on its own types; here the lib names the type.
+  # `Self`, inside an impl for the type in standard-tier code, is the type.
+  fx
+  std 'pub trait Ext { fn go() -> usize; }
+impl Ext for nucleus_store::BTree {
+    fn go() -> usize {
+        let _t = Self::open(7);
+        <Self>::CAP
+    }
+}
+pub fn k() -> usize {
+    <nucleus_store::BTree as Ext>::go()
+}'
+  allow nucleus_store::BTree
+  refused B6-SELF-SHORT 'crates/zz-std/src/lib.rs:4: `Self::open` is `nucleus_store::BTree::open`, which is not in the API allowlist'
+  refused B6-SELF-QUALIFIED 'crates/zz-std/src/lib.rs:5: `Self::CAP` is `nucleus_store::BTree::CAP`, which is not in the API allowlist'
+  fx
+  std 'pub trait Ext { fn go() -> usize; }
+pub struct Thing;
+impl Thing {
+    pub fn open() -> usize {
+        1
+    }
+    pub const CAP: usize = 2;
+}
+impl Ext for Thing {
+    fn go() -> usize {
+        Self::open() + <Self>::CAP
+    }
+}'
+  allow nucleus_store::BTree
+  clean B6-CONTROL-SELF-OWN
+  # A module entry, and a crate-root entry, list the types declared below
+  # them: their items are not admitted. (In the fake core crate BTree is
+  # declared in tree.rs and re-exported at the root.)
+  fx
+  std 'use nucleus_store::tree::BTree;
+pub fn k() -> u64 {
+    let t = BTree::open(7);
+    t.root_page()
+}'
+  allow nucleus_store::tree
+  refused B6-MODULE-ENTRY 'crates/zz-std/src/lib.rs:3: `BTree::open` is `nucleus_store::tree::BTree::open`, which is not in the API allowlist'
+  fx
+  std 'pub fn k() -> u64 { nucleus_store::tree::BTree::open(7) }'
+  allow nucleus_store::tree
+  refused B6-MODULE-ENTRY-LONG '`nucleus_store::tree::BTree::open` is not in the API allowlist (`open` is an associated item of the listed type `nucleus_store::tree::BTree`; each needs its own entry)'
+  allow nucleus_store::tree::BTree::open
+  clean B6-MODULE-ENTRY-ITEM-LISTED
+  fx
+  std 'use nucleus_store::BTree;
+pub fn k() -> u64 {
+    let t = BTree::open(7);
+    t.root_page()
+}'
+  allow nucleus_store
+  refused B6-ROOT-ENTRY '`BTree::open` is `nucleus_store::tree::BTree::open`, which is not in the API allowlist'
+  std 'use nucleus_store::BTree::open;
+pub fn k() -> u64 {
+    open(7).root_page()
+}'
+  refused B6-ROOT-ENTRY-LONG '`nucleus_store::BTree::open` is not in the API allowlist (`open` is an associated item of the listed type `nucleus_store::tree::BTree`; each needs its own entry)'
+  # A name bound inside a macro's body, under a fixed name, is followed like any other.
+  fx
+  std 'macro_rules! m {
+    () => {
+        use nucleus_store::BTree as T;
+    };
+}
+m!();
+pub fn k() -> u64 {
+    T::open(7).root_page()
+}'
+  allow nucleus_store::BTree
+  refused B6-ALIAS-IN-MACRO '`BTree::open` is `nucleus_store::BTree::open`, which is not in the API allowlist'
+  fx
+  std 'macro_rules! m {
+    () => {
+        pub type T = nucleus_store::BTree;
+    };
+}
+m!();
+pub fn k() -> usize {
+    T::CAP
+}'
+  allow nucleus_store::BTree
+  refused B6-TYPE-ALIAS-IN-MACRO '`BTree::CAP` is `nucleus_store::BTree::CAP`, which is not in the API allowlist'
+  # A name a macro passes cannot be followed: binding one for the type is refused.
+  fx
+  std 'macro_rules! m {
+    ($n:ident) => {
+        pub type $n = nucleus_store::BTree;
+    };
+}
+m!(T);
+pub fn k() -> usize {
+    let _t = T::open(7);
+    T::CAP
+}'
+  allow nucleus_store::BTree
+  refused B6-TYPE-ALIAS-MACRO-VARIABLE 'crates/zz-std/src/lib.rs:3: a `type` item whose name is a macro variable makes a name for the listed type `nucleus_store::BTree`'
+  fx
+  std 'macro_rules! m {
+    ($n:ident) => {
+        pub use nucleus_store::BTree as $n;
+    };
+}
+m!(T);
+pub fn k() -> usize {
+    T::CAP
+}'
+  allow nucleus_store::BTree
+  refused B6-USE-MACRO-VARIABLE 'crates/zz-std/src/lib.rs:3: a `use` item whose name is a macro variable makes a name for the listed type `nucleus_store::BTree`'
+  # The method form is by name, on every receiver in all standard-tier code:
+  # a value of a listed type reaches a file that never names it by inference.
+  # A definition is not a call: the call is refused once, in each file.
   fx
   std 'pub fn f(t: &nucleus_store::BTree) -> u64 { t.root_page() }'
   file other.rs 'pub struct Thing;
@@ -740,19 +852,23 @@ pub fn g(x: &Thing) -> u64 {
     x.root_page()
 }'
   allow nucleus_store::BTree
-  refused B6-RECEIVER-OTHER-FILE 'crates/zz-std/src/lib.rs:1: method `root_page` of the listed type `nucleus_store::BTree` is not in the API allowlist' 'api-surface: 2 violation(s)'
+  st_cases=$((st_cases + 1))
+  run_case
+  name=B6-RECEIVER-OTHER-FILE
+  if [ -n "$st_left" ]; then broken "$name" "$st_left"
+  elif [ "$st_rc" -ne 0 ] && grep -qF 'crates/zz-std/src/lib.rs:1: method `root_page` of the listed type `nucleus_store::BTree` is not in the API allowlist' <<<"$st_out" &&
+    grep -qF 'crates/zz-std/src/other.rs:8: method `root_page` of the listed type `nucleus_store::BTree` is not in the API allowlist' <<<"$st_out" &&
+    [ "$(grep -c 'method `root_page`' <<<"$st_out")" -eq 2 ]; then ok "$name"
+  else bad "$name" "wanted the call in each file refused once: 2 violations"; fi
+  # The type is named in one file; the value is inferred in another.
   fx
-  std 'pub fn g(x: &Thing) -> u64 {
-    x.root_page()
-}'
-  file other.rs 'pub struct Thing;
-impl Thing {
-    pub fn root_page(&self) -> u64 {
-        0
-    }
-}'
-  allow nucleus_store::BTree
-  clean B6-RECEIVER-FAR-FILE
+  std 'mod a;
+pub fn k() -> u64 { a::mk().root_page() }'
+  file a.rs 'pub fn mk() -> nucleus_store::BTree { nucleus_store::BTree::new() }'
+  allow nucleus_store::BTree nucleus_store::BTree::new
+  refused B6-RECEIVER-FAR-FILE 'crates/zz-std/src/lib.rs:2: method `root_page` of the listed type `nucleus_store::BTree` is not in the API allowlist' 'crates/zz-std/src/a.rs:'
+  allow nucleus_store::BTree::root_page
+  clean B6-RECEIVER-FAR-FILE-LISTED
   fx
   std 'pub fn f<E: nucleus_env::Env>(e: &E) -> u8 { nucleus_env::Env::read(e) }'
   allow nucleus_env::Env
