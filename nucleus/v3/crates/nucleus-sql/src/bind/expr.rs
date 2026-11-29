@@ -502,11 +502,7 @@ impl Binder<'_> {
             AExpr::Subquery(query) => {
                 let bound = self.bind_subquery(query)?;
                 if bound.outputs.len() != 1 {
-                    return Err(if bound.outputs.is_empty() {
-                        BindError::SubqueryNotScalar
-                    } else {
-                        BindError::SubqueryTooManyColumns
-                    });
+                    return Err(BindError::SubqueryNotScalar);
                 }
                 let ty = bound.outputs[0].r#type;
                 Ok(Expr::node(
@@ -697,10 +693,11 @@ impl Binder<'_> {
                     return Err(not_supported("$0"));
                 }
                 let given = self.input.param_types.get(index - 1).copied().unwrap_or(0);
-                let oid = if given != 0 {
-                    given
-                } else {
-                    self.param_type(index)
+                // Undetermined so far: unknown until the first type it is coerced to (§3.3).
+                let oid = match (given, self.param_type(index)) {
+                    (given, _) if given != 0 => given,
+                    (_, resolved) if resolved != 0 => resolved,
+                    _ => types::UNKNOWN,
                 };
                 let ty = PgType::bare(oid);
                 Ok(Expr::leaf(ty, Head::Param { index }))
@@ -1128,6 +1125,10 @@ pub(crate) fn output_name(
         AExpr::Array(_) => Some("array".to_owned()),
         AExpr::TypedString(typed) => Some(type_word(&typed.data_type)),
         AExpr::Interval(_) => Some("interval".to_owned()),
+        // A parameter gives its own text.
+        AExpr::Value(sqlparser::ast::ValueWithSpan { value: sqlparser::ast::Value::Placeholder(text), .. }) => {
+            Some(text.clone())
+        }
         // A scalar subquery of one output column takes that column's name.
         AExpr::Subquery(query) => match query.body.as_ref() {
             sqlparser::ast::SetExpr::Select(inner) if inner.projection.len() == 1 => {

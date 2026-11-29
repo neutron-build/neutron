@@ -369,31 +369,25 @@ pub fn format_type(ty: PgType) -> String {
     if let Some(elem) = array_element(ty.oid) {
         return format!("{}[]", scalar_row(elem).map(|t| t.name).unwrap_or(""));
     }
-    let Some(t) = TYPES
-        .iter()
-        .chain(OUTSIDE_TYPES.iter())
-        .find(|t| t.oid == ty.oid)
-    else {
+    let Some(t) = TYPES.iter().chain(OUTSIDE_TYPES.iter()).find(|t| t.oid == ty.oid) else {
         return format!("<{}>", ty.oid);
     };
-    let typmod = match ty.oid {
-        TIME | TIMESTAMP | TIMESTAMPTZ => {
-            // PG17 prints a written precision of 0, and none for the default.
-            if ty.typmod >= 0 {
-                format!("({})", ty.typmod)
-            } else {
-                String::new()
-            }
-        }
-        _ if ty.typmod >= 0 => typmod_suffix(ty.oid, ty.typmod),
-        _ => String::new(),
+    let has_zone = matches!(ty.oid, TIME | TIMESTAMP | TIMESTAMPTZ | 1266);
+    let zone = if has_zone {
+        if t.name.ends_with(" with time zone") { " with time zone" } else { " without time zone" }
+    } else {
+        ""
     };
-    let zone = match ty.oid {
-        TIMESTAMPTZ => " with time zone",
-        TIME | TIMESTAMP => " without time zone",
-        _ => "",
+    let name = t.name.trim_end_matches(" without time zone").trim_end_matches(" with time zone");
+    // PG17 prints a written precision of time types between the keywords and the zone.
+    let typmod = if ty.typmod >= 0 && matches!(ty.oid, TIME | TIMESTAMP | TIMESTAMPTZ | 1266) {
+        format!("({})", ty.typmod)
+    } else if ty.typmod >= 0 {
+        typmod_suffix(ty.oid, ty.typmod)
+    } else {
+        String::new()
     };
-    format!("{}{typmod}{zone}", t.name)
+    format!("{name}{typmod}{zone}")
 }
 
 /// `format_type`'s part after the type's keywords, for a typmod of at least 0.
@@ -1139,13 +1133,15 @@ pub(crate) fn written_word(dt: &DataType) -> String {
         Date => s("date"),
         Date32 => s("date32"),
         Time(f0, f1) => match f1 {
-            TimezoneInfo::WithTimeZone | TimezoneInfo::Tz => s("zone"),
+            TimezoneInfo::Tz => s("timetz"),
+            TimezoneInfo::WithTimeZone => s("zone"),
             TimezoneInfo::None | TimezoneInfo::WithoutTimeZone => s("time"),
         },
         Datetime(..) => s("datetime"),
         Datetime64(..) => s("datetime64"),
         Timestamp(f0, f1) => match f1 {
-            TimezoneInfo::WithTimeZone | TimezoneInfo::Tz => s("zone"),
+            TimezoneInfo::Tz => s("timestamptz"),
+            TimezoneInfo::WithTimeZone => s("zone"),
             TimezoneInfo::None | TimezoneInfo::WithoutTimeZone => s("timestamp"),
         },
         TimestampNtz(..) => s("ntz"),

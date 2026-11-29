@@ -73,27 +73,25 @@ impl Binder<'_> {
 
         // The source, with the scope rule of §2.4: the target is an item of the
         // statement's level, which a source with a FROM of its own cannot see.
+        let values_ast = match insert.source.as_ref().map(|source| source.body.as_ref()) {
+            Some(ASetExpr::Values(values)) => Some(values),
+            _ => None,
+        };
         let mut query = None;
         let mut default_values = false;
         let mut width = 0;
-        match &insert.source {
-            None => default_values = true,
-            Some(source) => {
-                let hide = match source.body.as_ref() {
-                    ASetExpr::Select(select) => !select.from.is_empty(),
-                    ASetExpr::Values(_) => true,
-                    _ => true,
-                };
-                if hide {
-                    self.barriers.push(self.level());
-                }
-                let bound = self.bind_query(source);
-                if hide {
-                    self.barriers.pop();
-                }
-                query = Some(bound?);
-                width = query.as_ref().map(|q| q.outputs.len()).unwrap_or(0);
-            }
+        if insert.source.is_none() {
+            default_values = true;
+        } else if let Some(values) = values_ast {
+            width = values.rows.first().map(|row| row.content.len()).unwrap_or(0);
+        } else {
+            let source = insert.source.as_ref().ok_or(BindError::NoStatement(usize::MAX))?;
+            self.barriers.push(self.level());
+            let bound = self.bind_query(source);
+            self.barriers.pop();
+            let bound = bound?;
+            width = bound.outputs.len();
+            query = Some(bound);
         }
         if !default_values {
             if !listed {
@@ -113,19 +111,44 @@ impl Binder<'_> {
         } else {
             target_columns.clear();
         }
-
-        // Each value coerces to its column's type and typmod in assignment context.
-        if let Some(bound) = query.as_mut() {
-            let targets: Vec<(PgType, String)> = target_columns
+        let targets: Vec<(PgType, String)> = target_columns
+            .iter()
+            .map(|attno| {
+                let column = columns.iter().find(|c| c.attno == *attno);
+                (column.map(|c| c.r#type).unwrap_or_else(types::unknown), column.map(|c| c.name.clone()).unwrap_or_default())
+            })
+            .collect();
+        if let Some(values) = values_ast {
+            // Each value is bound against its own column (PG17's `transformInsertRow`):
+            // no type is taken across the rows first.
+            let mut rows = Vec::with_capacity(values.rows.len());
+            for row in &values.rows {
+                if row.content.len() > target_columns.len() {
+                    return Err(BindError::InsertMoreExpressions);
+                }
+                if row.content.len() < target_columns.len() {
+                    return Err(BindError::InsertMoreTargets);
+                }
+                let mut bound = Vec::with_capacity(row.content.len());
+                for (expr, (ty, name)) in row.content.iter().zip(&targets) {
+                    bound.push(self.bind_insert_value(expr, *ty, name)?);
+                }
+                rows.push(bound);
+            }
+            let outputs: Vec<OutputColumn> = targets
                 .iter()
-                .map(|attno| {
-                    let column = columns.iter().find(|c| c.attno == *attno);
-                    (
-                        column.map(|c| c.r#type).unwrap_or_else(types::unknown),
-                        column.map(|c| c.name.clone()).unwrap_or_default(),
-                    )
-                })
+                .map(|(ty, name)| OutputColumn { name: name.clone(), r#type: *ty, relation: None, attno: None })
                 .collect();
+            query = Some(crate::statement::BoundQuery {
+                body: crate::statement::SetExpr::Values(crate::statement::BoundValues { rows, outputs: outputs.clone() }),
+                outputs,
+                order_by: Vec::new(),
+                limit: None,
+                offset: None,
+                with_ties: false,
+                locks: Vec::new(),
+            });
+        } else if let Some(bound) = query.as_mut() {
             coerce_query_to_columns(&mut self, bound, &targets)?;
         }
         let conflict = self.bind_conflict(insert, target_rte, &columns, &exposed)?;
@@ -147,6 +170,17 @@ impl Binder<'_> {
             None,
             None,
         )
+    }
+
+    /// One value of a VALUES row (§3.8): `DEFAULT` is the column's default;
+    /// anything else is bound and coerced to the column's type and typmod in
+    /// assignment context.
+    fn bind_insert_value(&mut self, expr: &sqlparser::ast::Expr, ty: PgType, column: &str) -> Result<Expr, BindError> {
+        if is_default(expr) {
+            return Ok(Expr::leaf(ty, Head::Default));
+        }
+        let bound = self.bind_expr(expr, Clause::Values)?;
+        coerce::coerce(self, bound, ty, Context::Assignment, &Failure::Column(column.to_owned()))
     }
 
     /// ON CONFLICT (§3.8).
@@ -247,6 +281,10 @@ impl Binder<'_> {
                         Some(coerce::to_boolean(self, bound, "WHERE")?)
                     }
                 };
+                // `excluded` is an item only inside DO UPDATE's SET and WHERE (§3.8).
+                let level = self.level();
+                self.levels[level].names.pop();
+                self.levels[level].items.pop();
                 ConflictAction::DoUpdate {
                     assignments,
                     where_clause,

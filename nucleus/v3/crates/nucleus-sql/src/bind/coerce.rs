@@ -89,6 +89,10 @@ pub(crate) fn can_coerce(b: &Binder<'_>, from: u32, to: u32, ctx: CoercionContex
     if from == types::UNKNOWN || from == to {
         return true;
     }
+    if ctx == CoercionContext::Explicit && types::array_of(from) == Some(to) {
+        // `x::int4[]`: an explicit cast of an element to its array makes a one-element array (PG17).
+        return true;
+    }
     if let (Some(fe), Some(te)) = (types::array_element(from), types::array_element(to)) {
         return can_coerce(b, fe, te, ctx);
     }
@@ -172,6 +176,11 @@ pub(crate) fn coerce(
     }
     if expr.ty.oid == target.oid {
         return same_type(b, expr, target, ctx);
+    }
+    if ctx == CoercionContext::Explicit && types::array_of(expr.ty.oid) == Some(target.oid) {
+        let elem_type = PgType::bare(expr.ty.oid);
+        let elem = same_type(b, expr, elem_type, ctx)?;
+        return Ok(Expr::node(PgType::bare(target.oid), Head::Array, vec![elem], Vec::new()));
     }
     let from = expr.ty.oid;
     match method(b, from, target.oid, ctx) {

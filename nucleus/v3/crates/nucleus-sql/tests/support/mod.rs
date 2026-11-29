@@ -635,6 +635,9 @@ const TYPE_NAMES: &[(u32, &str)] = &[
     (3802, "jsonb"),
     (705, "unknown"),
     (2276, "any"),
+    (1042, "bpchar"),
+    (19, "name"),
+    (26, "oid"),
 ];
 
 /// Bind one statement as a role with a search path.
@@ -677,4 +680,68 @@ pub fn rte_names(statement: &nucleus_sql::BoundStatement) -> Vec<String> {
             })
         })
         .collect()
+}
+
+/// Bind one statement with the parameter types a client gave.
+pub fn bind_with(
+    catalog: &MemCatalog,
+    role: &str,
+    search_path: &str,
+    sql: &str,
+    param_types: &[u32],
+) -> Result<nucleus_sql::BoundStatement, nucleus_sql::BindError> {
+    let parsed = nucleus_sql::parse(sql)?;
+    let input = nucleus_sql::BindInput { role, database: "postgres", search_path, catalog, param_types };
+    parsed.bind(0, &input)
+}
+
+/// What a pair says of its statement.
+#[derive(Debug, Clone, Copy)]
+pub enum Expect {
+    /// Binds, with these output columns: name and type.
+    Outputs(&'static [(&'static str, &'static str)]),
+    /// Binds, with these output columns and these parameter types.
+    Params(&'static [(&'static str, &'static str)], &'static [u32]),
+    /// Fails with this SQLSTATE, message, DETAIL and HINT (`""` for none).
+    Err(&'static str, &'static str, &'static str, &'static str),
+}
+
+impl std::fmt::Display for Expect {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Expect::Outputs(columns) => write!(f, "outputs {columns:?}"),
+            Expect::Params(columns, params) => write!(f, "outputs {columns:?}, parameters {params:?}"),
+            Expect::Err(code, message, detail, hint) => {
+                write!(f, "error {code} {message:?} {detail:?} {hint:?}")
+            }
+        }
+    }
+}
+
+fn as_outputs(wanted: &[(&str, &str)]) -> Vec<(String, String)> {
+    wanted.iter().map(|(n, t)| (n.to_string(), t.to_string())).collect()
+}
+
+/// Run one case of a table and check its outcome exactly.
+pub fn run(catalog: &MemCatalog, role: &str, path: &str, sql: &str, expected: Expect) {
+    let found = bind(catalog, role, path, sql);
+    match (&found, expected) {
+        (Ok(statement), Expect::Outputs(wanted)) => {
+            assert_eq!(outputs(statement), as_outputs(wanted), "{sql}");
+        }
+        (Ok(statement), Expect::Params(wanted, params)) => {
+            assert_eq!(outputs(statement), as_outputs(wanted), "{sql}");
+            assert_eq!(statement.param_types, params, "{sql}");
+        }
+        (Err(error), Expect::Err(code, message, detail, hint)) => {
+            let want = (
+                code.to_string(),
+                message.to_string(),
+                (!detail.is_empty()).then(|| detail.to_string()),
+                (!hint.is_empty()).then(|| hint.to_string()),
+            );
+            assert_eq!(parts(error), want, "{sql}");
+        }
+        (found, expected) => panic!("{sql}: expected {expected}, found {found:?}"),
+    }
 }

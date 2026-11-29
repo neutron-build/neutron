@@ -8,38 +8,9 @@
 mod support;
 
 use nucleus_sql::{Head, RteKind};
-use support::{bind, outputs, parts, rte_names, MemCatalog, DEFAULT_PATH};
+use support::{bind, rte_names, Expect, MemCatalog, DEFAULT_PATH};
 
-/// What a pair says of its statement.
-#[derive(Debug, Clone, Copy)]
-enum Expect {
-    /// Binds, with these output columns: name and type.
-    Outputs(&'static [(&'static str, &'static str)]),
-    /// Fails with this SQLSTATE, message, DETAIL and HINT (`""` for none).
-    Err(&'static str, &'static str, &'static str, &'static str),
-}
-
-fn run(catalog: &MemCatalog, role: &str, path: &str, sql: &str, expected: Expect) {
-    let found = bind(catalog, role, path, sql);
-    match (&found, expected) {
-        (Ok(statement), Expect::Outputs(wanted)) => {
-            let found = outputs(statement);
-            let wanted: Vec<(String, String)> = wanted.iter().map(|(n, t)| (n.to_string(), t.to_string())).collect();
-            assert_eq!(found, wanted, "{sql}");
-        }
-        (Err(error), Expect::Err(code, message, detail, hint)) => {
-            let found = parts(error);
-            let want = (
-                code.to_string(),
-                message.to_string(),
-                (!detail.is_empty()).then(|| detail.to_string()),
-                (!hint.is_empty()).then(|| hint.to_string()),
-            );
-            assert_eq!(found, want, "{sql}");
-        }
-        (found, expected) => panic!("{sql}: expected {expected:?}, found {found:?}"),
-    }
-}
+use support::run;
 
 /// The range-table entry and attribute number of the first column reference
 /// of a bound expression's kind, found through the statement's `ColumnRef` nodes.
