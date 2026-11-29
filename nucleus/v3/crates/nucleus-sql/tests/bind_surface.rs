@@ -151,6 +151,43 @@ fn t_bind_surface() {
             "SELECT a FROM t UNION SELECT a FROM u FOR SHARE",
             lock_restricted!("FOR SHARE", "UNION/INTERSECT/EXCEPT"),
         ),
+        // A locking clause written in a parenthesized arm of a set operation
+        // is refused as one written after the operation is (above), naming
+        // its clause, with the leftmost arm's word; through the parentheses
+        // of a FROM subquery's set operation too (PG 17.11, observed by card
+        // C-2b, `x3`; card C-2c, follow-up C-2a-F6).
+        (
+            "(SELECT a FROM t) UNION (SELECT a FROM u FOR UPDATE)",
+            lock_restricted!("FOR UPDATE", "UNION/INTERSECT/EXCEPT"),
+        ),
+        (
+            "(SELECT a FROM t FOR UPDATE) UNION (SELECT a FROM u)",
+            lock_restricted!("FOR UPDATE", "UNION/INTERSECT/EXCEPT"),
+        ),
+        (
+            "(SELECT a FROM t FOR UPDATE) UNION (SELECT a FROM u FOR SHARE)",
+            lock_restricted!("FOR UPDATE", "UNION/INTERSECT/EXCEPT"),
+        ),
+        (
+            "SELECT a FROM t UNION (SELECT a FROM u FOR UPDATE)",
+            lock_restricted!("FOR UPDATE", "UNION/INTERSECT/EXCEPT"),
+        ),
+        (
+            "SELECT a FROM t UNION ALL (SELECT a FROM u FOR UPDATE)",
+            lock_restricted!("FOR UPDATE", "UNION/INTERSECT/EXCEPT"),
+        ),
+        (
+            "SELECT a FROM t UNION ALL (SELECT a FROM u FOR UPDATE) ORDER BY 1",
+            lock_restricted!("FOR UPDATE", "UNION/INTERSECT/EXCEPT"),
+        ),
+        (
+            "SELECT a FROM t INTERSECT (SELECT a FROM u FOR UPDATE)",
+            lock_restricted!("FOR UPDATE", "UNION/INTERSECT/EXCEPT"),
+        ),
+        (
+            "SELECT * FROM ((SELECT a FROM t FOR UPDATE) UNION ALL SELECT a FROM u) s",
+            lock_restricted!("FOR UPDATE", "UNION/INTERSECT/EXCEPT"),
+        ),
         // The same restrictions one parenthesis deep: the lock on a
         // parenthesized query reaches the SELECT or the set operation it
         // wraps (derived from §4, observed on PG 17.11 by card C-2a's rework).
@@ -191,6 +228,13 @@ fn t_bind_surface() {
         ),
         (
             "SELECT 1 FROM t HAVING true FOR UPDATE OF t",
+            lock_restricted!("FOR UPDATE", "HAVING clause"),
+        ),
+        // HAVING before the aggregates when the HAVING clause holds one:
+        // the same 0A000 (PG 17.11, observed by card C-2a's gate; verdict
+        // C-2a's X2; card C-2c, follow-up C-2a-F4).
+        (
+            "SELECT 1 FROM t HAVING count(*) > 0 FOR UPDATE",
             lock_restricted!("FOR UPDATE", "HAVING clause"),
         ),
         // §4's restrictions on a FROM subquery a locking clause reaches: the
