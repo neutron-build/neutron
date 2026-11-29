@@ -213,21 +213,25 @@
 //! (Work 4, `imagelist`: its keys, its chained index, its register of the
 //!   writes in flight, and the flip that opens it, Work 5 in `gate`), each
 //!   allocated at construction through the allocation seam (`alloc`). Each
-//!   module's own doc states the invariants it owns. The reserve's draw,
-//!   claim and install, and the writes that append to the list, are cards
-//!   A-3c-C-B's and A-3c-C-C's: until they land the list is only opened, and
-//!   nothing appends to it but a test probe.
+//!   module's own doc states the invariants it owns.
+//!
+//! Card A-3c-C-B: the reserve's table, draw, claim, install and release
+//! (Work 1–4, `reserve`), §5.2's previous-epoch write (Work 5a, in `evict`,
+//! which replaces card A-3c's E2 pass-over), the copy predicate S3's first
+//! touch asks (`Pool::needs_epoch_copy`, Work 5) and step 2's data phase
+//! (Work 6, `step2`), each with the invariants its own module doc states. The
+//! writes that append to the image-record list are these three's, and each
+//! appends under the written frame's latch before it releases it (§13 step
+//! 2). The map phase is card A-3c-C-C's.
 //!
 //! # What later cards add (not here)
 //!
-//! Cards A-3c-C-B and A-3c-C-C (the rest of row A-3c-C): the reserve's draw,
-//! claim and install on the frames card A-3c-C set apart, the writes that
-//! append to the image-record list, among them §5.2's write of a dirty
-//! victim from before the last flip, which `evict` now passes over
-//! (`PrevEpoch`), and step 2's data phase and map phase (§5.2, §5.6, §13);
-//! until they land `acquire`'s `PoolStarved` remains the answer when every
-//! unpinned frame is dirty and unwritable. Card A-7a: `write_guard`, whose
-//! copy decision `cmap`'s touch check stands in for.
+//! Card A-3c-C-C (the rest of row A-3c-C): step 2's map phase (§13), which
+//! detaches the map pages' copies, the image refs and the touch check by
+//! §5.6, on the frames, the list, the reserve's draw and claim and the data
+//! phase that cards A-3c-C and A-3c-C-B built. Card A-7a: `write_guard`, whose
+//! copy decision `cmap`'s touch check and `Pool::needs_epoch_copy` stand in
+//! for.
 
 mod acquire;
 mod alloc;
@@ -241,8 +245,10 @@ mod imagelist;
 mod key;
 mod lpids;
 mod pool;
+mod reserve;
 mod sizing;
 mod slots;
+mod step2;
 mod sync;
 mod table;
 mod wb;
@@ -262,8 +268,10 @@ pub use pool::{
     CreateOutcome, CurrentRef, FrameInfo, Hook, HookPoint, PinOutcome, Pool, PoolConfig,
     PoolFootprint, PoolStats,
 };
+pub use reserve::{ReserveFrame, ReserveInfo, ReserveSlotInfo};
 pub use sizing::{
     H_MIN, IMAGE_RECORD_BYTES, OWN_PINNING_THREADS, PoolSizing, STEP2_RESERVE_FRAMES,
 };
 pub use slots::{SlotAlloc, SlotHook, SlotInit, SlotStats, SlotUse};
+pub use step2::DataPhase;
 pub use wb::{Hold, MapPinInfo, Restart, WriteBackConfig};

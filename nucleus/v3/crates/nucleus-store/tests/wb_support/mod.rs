@@ -16,7 +16,11 @@
 //!
 //! Card A-3c-B adds `fail`, the fail-stop support (`fail.rs`), which this
 //! module's doc lets into the binaries that declare it.
+//!
+//! Card A-3c-C-B adds `ckpt`, the checkpoint support (`ckpt.rs`): S3's first
+//! touch, as `write_guard`'s will be, and the checkpoint fixture.
 
+pub mod ckpt;
 pub mod drive;
 pub mod fail;
 pub mod file;

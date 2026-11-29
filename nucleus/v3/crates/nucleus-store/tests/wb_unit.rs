@@ -25,8 +25,9 @@ use std::sync::{Arc, Mutex};
 use nucleus_env::File;
 use nucleus_store::StoreError;
 use nucleus_store::buf::{
-    AllocRestart, EvictOutcome, Hold, HookPoint, ImageRoot, LpidAlloc, LpidStats, MapPinInfo,
-    PageKey, Pin, PinOutcome, Pool, PoolConfig, SlotAlloc, SlotInit, SlotStats, SlotUse,
+    AllocRestart, EvictOutcome, Hold, HookPoint, ImageKey, ImageListInfo, ImageRoot, LpidAlloc,
+    LpidStats, MapPinInfo, PageKey, Pin, PinOutcome, Pool, PoolConfig, SlotAlloc, SlotInit,
+    SlotStats, SlotUse,
 };
 use nucleus_store::meta::Ref;
 use nucleus_store::page::Kind;
@@ -37,7 +38,11 @@ use wb_support::drive::{
 };
 use wb_support::fail::{assert_class, assert_stopped};
 use wb_support::file::WbFile;
-use wb_support::{H_MIN_TEST, PS, f_min, frame_of, min_f, pin, pin_read, wb_pool, wb_pool_on};
+use wb_support::oracle::WbOracle;
+use wb_support::{
+    H_MIN_TEST, MARK, PS, drive::slot_bytes, f_min, frame_of, min_f, pin, pin_read, wb_pool,
+    wb_pool_on,
+};
 
 /// A poison mark for a standalone allocator (card A-3c-B, Work 3.1): the
 /// pool's own, unmarked.
@@ -2297,27 +2302,101 @@ fn map_mutation_after_flip() {
     assert_eq!(pool.leaf_parent_id(9).unwrap(), Some(2));
 }
 
-/// `evict_prev_epoch` (card A-3c, Work 7, E2): a dirty page from before the
-/// flip is passed over until A-3c-C writes it. Mutant
-/// WB-PREV-EPOCH-EVICTED.
+/// `evict_prev_epoch` (card A-3c-C-B, Work 9.9 (a); rewritten, as Work 5a
+/// replaces card A-3c's E2 pass-over by §5.2's previous-epoch write:
+/// "Dirty victims from the previous epoch"): a dirty page from before the
+/// flip is written to a fresh slot at its content epoch `k = e − 1`, its
+/// record is appended to the image-record list before the victim's latch is
+/// released (the hook at `VictimWritten` sees the register hold the frame and
+/// no record yet, and the victim's latch taken), and its entry is then set at
+/// `e`, its old home kept. `n` 1, `F` 18, fanout 4, `slot_count` 600. Mutants
+/// PREV-EPOCH-NO-RECORD (no record), PREV-EPOCH-NOT-REGISTERED (`in_flight`
+/// 0 at the hook), PREV-EPOCH-RECORD-EPOCH-E (the record's epoch is 2).
 #[test]
 fn evict_prev_epoch() {
     assert_eq!(min_f(1), 18);
     let (file, pool) = wb_pool::<StdPrimitives>(18, 4, 600, 1, H_MIN_TEST).unwrap();
+    let pool: &'static Pool<WbFile, StdPrimitives> = Box::leak(Box::new(pool));
     let (x, p) = s3_new_page(&pool, 0x31).unwrap();
+    assert_eq!(x, 1);
     drop(p);
+    // The page, then its MapLeaf: each clean, home entry epoch 1.
+    evict_out(&pool, lpid(x)).unwrap();
+    evict_out(&pool, mapleaf(0)).unwrap();
+    {
+        let p = pin(&pool, lpid(x), &Hold::nothing()).unwrap();
+        s3_touch(&pool, &p, 0x32).unwrap();
+    }
+    let f_x = frame_of(&pool, lpid(x)).unwrap();
+    let old = pool.entry_of(x).unwrap();
+    assert_eq!(old.epoch, 1, "the old home's entry carries epoch 1");
     assert_eq!(s1_flip(&pool).unwrap(), 2);
+    // The slot the next write takes, as the oracle names it from the writes
+    // the fixture made.
+    let mut oracle = WbOracle::new(PS, 600, 1);
+    for w in file.writes() {
+        oracle.wrote(w.kind, w.id, w.offset / u64::from(PS), w.epoch);
+    }
+    let want = oracle.predict_alloc();
+    // The recording hook: what the list and the victim's latch are at
+    // `VictimWritten`.
+    type Seen = Option<(ImageListInfo, bool)>;
+    let seen: Arc<Mutex<Seen>> = Arc::new(Mutex::new(None));
+    {
+        let seen = Arc::clone(&seen);
+        pool.set_hook(Some(Arc::new(move |point, key, _frame| {
+            if point == HookPoint::VictimWritten && key == lpid(x) {
+                let info = pool.image_list_info().unwrap();
+                // `None` while another hold of the same latch stands: the
+                // victim is no victim.
+                let taken = pool.try_victim(f_x).unwrap().is_some();
+                *lock(&seen) = Some((info, taken));
+            }
+        })));
+    }
+    let writes_before = file.writes().len();
     assert!(matches!(
         evict(&pool, lpid(x)).unwrap(),
-        EvictOutcome::PrevEpoch
+        EvictOutcome::Obtained(_)
     ));
-    assert!(file.writes().is_empty());
-    let f = frame_of(&pool, lpid(x)).unwrap();
-    let p = pool.pin_resident(lpid(x)).unwrap().unwrap();
-    let g = p.latch_shared().unwrap();
-    assert!(g.is_dirty());
-    assert_eq!(g.content_epoch(), 1);
-    assert_eq!(p.frame(), f);
+    // One new write, header epoch 1, at the slot the oracle named.
+    let writes = file.writes();
+    assert_eq!(
+        writes.len(),
+        writes_before + 1,
+        "the write log's new writes"
+    );
+    let w = writes.last().unwrap();
+    assert_eq!(w.epoch, 1, "the written header's epoch");
+    assert_eq!(w.id, x, "the written header's id");
+    assert_eq!(w.offset / u64::from(PS), want, "the written slot");
+    // The hook saw the register hold the frame, no record, the latch taken.
+    let (at_hook, taken) = lock(&seen).expect("VictimWritten fired");
+    assert_eq!((at_hook.in_flight, at_hook.records), (1, 0));
+    assert!(
+        !taken,
+        "try_victim took the victim at VictimWritten: its latch is not held"
+    );
+    assert_eq!(at_hook.image, Some(1));
+    // The record, the entry and the register afterwards.
+    let record = pool.image_record(ImageKey::Lpid(x)).unwrap();
+    let record = record.expect("the page's record is listed");
+    assert_eq!((record.slot, record.epoch), (want, 1));
+    let bytes = slot_bytes(&file, want).unwrap();
+    nucleus_store::page::verify(&bytes, &record, x).expect("the slot's bytes match the record");
+    assert_eq!(
+        bytes.get(MARK).copied(),
+        Some(0x32),
+        "the slot holds the page's last marker"
+    );
+    assert_eq!(pool.entry_of(x).unwrap(), record);
+    assert_eq!(pool.image_list_info().unwrap().in_flight, 0);
+    assert_eq!(pool.image_list_info().unwrap().records, 1);
+    // The old home is kept (its epoch 1 is below `e`), the new one used.
+    assert_eq!(pool.slot_use(old.slot).unwrap(), SlotUse::Used);
+    assert_ne!(old.slot, want);
+    assert_eq!(pin_read(&pool, lpid(x)).unwrap(), 0x32);
+    assert_eq!(pool.poison().class(), None);
 }
 
 /// `pin_hook_kinds` (card A-3c, Work 6.5): §4.1's pins fire `DirtyPinned` and

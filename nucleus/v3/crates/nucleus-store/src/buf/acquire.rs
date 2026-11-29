@@ -25,7 +25,7 @@
 //!   and restarts (§5.3)", read for every restart, with A-3b-0-F1's
 //!   sentence: no acquisition answers `PoolStarved` or a restart on the
 //!   strength of the shared hand alone): a dirty victim the sweep passed
-//!   over as `FlipPending` is passed over, as a previous-epoch one is, and
+//!   over as `FlipPending` is passed over, and
 //!   the acquisition looks again on a free frame or a moved generation (A5)
 //!   and retries a busy pass (A6); only when its own pass (A6′) passed a
 //!   dirty victim over for the flip and nothing makes it look again does it
@@ -75,11 +75,13 @@
 //!
 //! Card A-3c (Work 8.2 and 8.3): the acquisition takes the caller's `Hold`,
 //! so that a dirty victim it meets is evicted under a gated caller's hold or
-//! a gate try that never blocks; `FlipPending`, `PrevEpoch` and `Kept` move
-//! the clock on, as a latched or pinned frame does. A write that cleans a
-//! victim and leaves it in the table counts as an unheld event, which
-//! `evict_victim` does, so A6′'s argument holds (verdict A-3b-0 (0f83f9c1),
-//! follow-up A-3b-0-F1).
+//! a gate try that never blocks; `FlipPending` and `Kept` move the clock on,
+//! as a latched or pinned frame does. A write that cleans a victim and leaves
+//! it in the table counts as an unheld event, which `evict_victim` does, so
+//! A6′'s argument holds (verdict A-3b-0 (0f83f9c1),
+//! follow-up A-3b-0-F1). Card A-3c-C-B (Work 5a): a dirty victim from before
+//! the last flip is no longer passed over but written, §5.2's previous-epoch
+//! write, recorded in the image-record list.
 //!
 //! Card A-3c-B (fail-stop, S-STORE §9.2): every error the acquisition
 //! returns is raised with the caller's context before it releases anything
@@ -147,8 +149,8 @@ enum Step {
 enum Sweep<'p, H: File, P: Primitives> {
     /// It took no victim: `busy` if a frame was momentarily latched, pinned
     /// or kept. A dirty victim passed over for a pending flip is passed
-    /// over, as a previous-epoch one is (card A-3c-B, Work 8), and the
-    /// acquisition's own pass decides whether the flip is what remains.
+    /// over (card A-3c-B, Work 8), and the acquisition's own pass decides
+    /// whether the flip is what remains.
     Over { busy: bool },
     /// A victim left the page table and is the caller's reservation.
     Found(FrameReservation<'p, H, P>),
@@ -197,7 +199,8 @@ impl<H: File, P: Primitives> Pool<H, P> {
     /// # Errors
     /// [`StoreError::PoolStarved`] when `wait` is set, no frame is free and
     /// every unpinned frame is dirty and cannot be written (a pool built
-    /// with `Pool::new`, or a dirty set from before a flip, A-3c-C's);
+    /// with `Pool::new`, which writes none; a write-back pool writes a dirty
+    /// victim from before the last flip, card A-3c-C-B);
     /// [`StoreError::Invalid`], [`StoreError::Env`] or
     /// [`StoreError::OutOfMemory`] as a dirty eviction gives them;
     /// [`StoreError::Invalid`] or [`StoreError::Poisoned`] as `try_victim`,
@@ -365,9 +368,10 @@ impl<H: File, P: Primitives> Pool<H, P> {
     /// `VictimGuard::mark_written`). Card A-3c adds one, E5's and E6's
     /// `Kept`, and closes the gap it would open: that path counts an unheld
     /// event, and a `Kept` is `busy` besides. So every unpinned frame is
-    /// dirty and unwritable, in a pool built with `Pool::new` or from before
-    /// a flip (A-3c-C's), when `PoolStarved` is the answer; a dirty frame
-    /// that can be written is written. With
+    /// dirty and unwritable, in a pool built with `Pool::new`, when
+    /// `PoolStarved` is the answer; a dirty frame that can be written is
+    /// written, a victim from before the last flip included (card A-3c-C-B,
+    /// Work 5a). With
     /// `busy` true at A6 or A6′, a frame was momentarily latched or pinned by
     /// another thread: an evictor's brief victim latch, or a pin whose drop
     /// moves the generation. A7 waits exactly when every frame is held (§5.4:
@@ -407,8 +411,8 @@ impl<H: File, P: Primitives> Pool<H, P> {
                 Some(Step::Candidate(f)) => match self.take_candidate(f, hold)? {
                     Taken::Got(res) => return Ok(Sweep::Found(res)),
                     Taken::Busy => busy = true,
-                    // Passed over: never written, from the previous epoch,
-                    // or for a pending flip, which the own pass decides on.
+                    // Passed over: never written, for a pending flip, which
+                    // the own pass decides on.
                     Taken::Passed | Taken::FlipPending => {}
                 },
             }
@@ -514,7 +518,7 @@ impl<H: File, P: Primitives> Pool<H, P> {
             }
             EvictOutcome::Kept => Taken::Busy,
             EvictOutcome::FlipPending => Taken::FlipPending,
-            EvictOutcome::PrevEpoch | EvictOutcome::NotVictim => Taken::Passed,
+            EvictOutcome::NotVictim => Taken::Passed,
         })
     }
 
