@@ -14,12 +14,15 @@
 //! `probe`s. No test waits on time: a runaway restart loop fails the
 //! controller's budget.
 //!
-//! One test of the rework, `reader_holds_its_parent_against_a_split`, races
-//! a reader against a writer's split on a 128-frame store for three callers:
+//! Two tests of the rework record, release, join and only then assert.
+//! `reader_holds_its_parent_against_a_split` races a reader against a
+//! writer's split on a 128-frame store for three callers:
 //! the reader is paused just before it latches its child, the controller
 //! probes the parent there, and only its probe decides whether the controller
-//! waits for the writer's end; it, too, records, releases, joins and only
-//! then asserts.
+//! waits for the writer's end.
+//! `writer_restarts_on_cold_child` pauses the writer at the load it
+//! publishes and at the first pin it lowers on its cold child, where the
+//! controller probes.
 //!
 //! S1 (Limit 4): a test makes one flip per store and, after it, only the
 //! insert it judges. That insert creates pages and pins MapLeafs, and sets no
@@ -37,6 +40,9 @@
 //! From card A-4a-C's rework, for A-4a-B-F2: READER-PARENT-EARLY-RELEASE
 //! (card A-4a-B's G03; `reader_holds_its_parent_against_a_split`, a reader
 //! against a split).
+//! Also from the rework, the optional A-4a-C-F2 (a),
+//! `writer_restarts_on_cold_child` (the gate's G03, G05, G42, G48 and G53 on
+//! the cold-page path).
 
 mod btree_support;
 mod buf_support;
@@ -48,7 +54,7 @@ use std::thread;
 use std::thread::{Scope, ScopedJoinHandle};
 
 use btree_support::{
-    FANOUT, Shape, Steer, TreeFile, build, build_inner_over, evict_all, evict_out, f_min,
+    FANOUT, Shape, Steer, TreeFile, build, build_inner_over, evict_all, evict_out, evicted, f_min,
     free_lpid, height_for, invalid, leak_check, live, make_mapleaf, pin, probe, rewrite, s1_flip,
     said, store, store_at_floor, walk,
 };
@@ -1679,4 +1685,139 @@ fn reader_holds_its_parent_against_a_split() {
     assert_eq!(walk(&tree, 16).expect("the walk").len(), 5, "five entries");
     assert_eq!(tree.root(), p, "the root LPID is unchanged");
     leak_check(&pool, &[tree]).expect("no leak");
+}
+
+/// S-STORE §5.3's cold page on the writer's side (card A-4a-C's rework, the
+/// optional A-4a-C-F2 (a); §5.3: "An operation that needs a non-resident page
+/// releases its latches, pins the page (loading it), and restarts from the
+/// root"; §5.4's path term: the cold pin lasts "which its retry's descent
+/// reaches or releases"; §5.6 "Restart": "keeping no pin but the page it
+/// found cold"; the writer's twin of `reader_restarts_on_cold_child`): a
+/// height-2 tree whose full target leaf `B` is evicted, with its root `P`
+/// and every MapLeaf the insert needs resident. T1 inserts a cell `B`
+/// cannot take, so it splits. Pass: one restart, `ColdPage(B)`, not mutated;
+/// at the load T1 publishes, `P` is free, since T1 holds no latch there; at
+/// `RestartPinned`, `B` cannot be evicted, since the restart's pin holds it;
+/// at `B`'s first `Unpinned`, `B` is latched, since the retry's descent
+/// holds it while the kept pin goes; `New`; the tree checks. Mutants (the
+/// gate's sweep): COLD-PAGE-PIN-UNDER-LATCH (G03: a load under the
+/// latches), COLDPAGE-NOT-KEPT (G42: `B` evicted, a second restart),
+/// PASSED-NEVER, PASSED-DEPTH-LT and W4-PASSED-OFF (G05, G48, G53: `B`'s
+/// first `Unpinned` finds it free). The `Unpinned` pause is one shot: the
+/// controller's own probe of `B` lowers a pin on it too.
+#[test]
+fn writer_restarts_on_cold_child() {
+    // Two callers: T1 and the controller.
+    let pool = Arc::new(store(4096, 68, FANOUT, 2).expect("a store").1);
+    let p = small_tree(&pool).expect("the tree");
+    // The target `B` is 1, the empty leaf 2, `P` 3; a pad at 4 makes MapLeaf
+    // 1, so `next_lpid` 5 lies under a MapLeaf that exists.
+    drop(BTree::create(&pool).expect("a pad"));
+    let b = 1u64;
+    let next = pool.lpid_stats().expect("stats").next_lpid;
+    assert_eq!((next, next / FANOUT), (5, 1));
+    evict_all(&pool).expect("everything evicted");
+    reload(&pool, p).expect("P reloaded");
+    drop(pin(&pool, mapleaf(1), &Hold::nothing()).expect("the next LPID's MapLeaf resident"));
+    assert!(
+        pool.frame_of(lpid(b)).expect("frame_of").is_none(),
+        "B is cold"
+    );
+    let ctl = Ctl::new();
+    ctl.restart_budget(4);
+    pool.set_hook(Some(ctl.pool_hook()));
+    ctl.pause_each(
+        "load",
+        move |m| matches!(m, Msg::Pool(HookPoint::LoadPublished, k, _) if *k == lpid(b)),
+    );
+    ctl.pause_when(
+        "unpin",
+        move |m| matches!(m, Msg::Pool(HookPoint::Unpinned, k, _) if *k == lpid(b)),
+    );
+    // At each `RestartPinned` (T1 holds no latch and no gate): can `B` be
+    // evicted? Not while the restart's pin holds it.
+    let kept: Arc<Mutex<Vec<Result<bool, String>>>> = Arc::new(Mutex::new(Vec::new()));
+    let inner = ctl.tree_hook();
+    let hook: TreeHook = {
+        let pool = Arc::clone(&pool);
+        let kept = Arc::clone(&kept);
+        Arc::new(move |event: &TreeEvent| {
+            if matches!(event, TreeEvent::RestartPinned) {
+                lock(&kept).push(evicted(&pool, lpid(b)).map_err(|e| format!("{e:?}")));
+            }
+            inner(event);
+        })
+    };
+    let tree = BTree::at(&pool, p).with_hook(hook);
+    let new = new_cell(200).expect("the new cell");
+    let (t1_out, record) = thread::scope(|s| {
+        let t1 = ctl.spawn(s, "T1", || tree.insert(&new.key, &new.value, 30));
+        let mut record: Vec<(&'static str, Result<bool, String>)> = Vec::new();
+        loop {
+            let seen = ctl.next();
+            let ended = matches!(seen, Seen::Done("T1") | Seen::Disconnected);
+            if let Seen::Arrived(tag, _) = &seen {
+                // At "load" T1 publishes `B`'s load: probe `P`. At "unpin" T1
+                // lowered a pin on `B`: probe `B`.
+                let probed = match *tag {
+                    "load" => probe_page(&pool, p),
+                    _ => probe_page(&pool, b),
+                }
+                .map_err(|e| format!("{e:?}"));
+                if *tag == "load" && matches!(probed, Ok(false)) {
+                    // A page is read under the tree's latches: end every wait
+                    // (§9.2) and let the test fail on its record.
+                    let _ = pool.fail_stop(
+                        StoreError::Corrupt("S3: a stand-in gated operation".into()),
+                        (),
+                    );
+                }
+                record.push((*tag, probed));
+                ctl.release(tag);
+            }
+            if ended {
+                break;
+            }
+        }
+        ctl.release_all();
+        let t1_out = t1.join();
+        (t1_out, record)
+    });
+    assert_eq!(
+        record,
+        vec![("load", Ok(true)), ("unpin", Ok(false))],
+        "at B's load P is free, since T1 holds no latch; at B's first Unpinned B is latched, since the descent holds it"
+    );
+    assert_eq!(
+        lock(&kept).clone(),
+        vec![Ok(false)],
+        "at RestartPinned the restart's pin holds B"
+    );
+    let restarts = ctl.restarts();
+    assert!(
+        restarts.iter().all(|(_, mutated)| !mutated),
+        "a restart followed a mutation: {restarts:?}"
+    );
+    let causes: Vec<RestartCause> = restarts.iter().map(|(c, _)| *c).collect();
+    assert_eq!(
+        causes,
+        vec![RestartCause::ColdPage(lpid(b))],
+        "one restart, for the cold child"
+    );
+    let out = t1_out.expect("T1 did not panic");
+    assert!(
+        matches!(out, Ok(Inserted::New)),
+        "the insert: {:?}",
+        out.map_err(said)
+    );
+    assert!(!pool.poison().class().is_some(), "the store was poisoned");
+    let stats = tree.check().expect("the tree checks");
+    assert_eq!(stats.height, 2);
+    assert!(
+        tree.pages().expect("pages").contains(&next),
+        "the split's page is LPID {next}"
+    );
+    // The pad 4 and the empty leaf's spare 2 are allocated: 2 is reached.
+    // Pad 4 is allocated and unreachable: counted as such.
+    leak_check(&pool, &[tree, BTree::at(&pool, 4)]).expect("no leak");
 }
