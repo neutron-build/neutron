@@ -767,6 +767,19 @@ impl Ext for Thing {
 }'
   allow nucleus_store::BTree
   clean B6-CONTROL-SELF-OWN
+  # A method that returns `impl Trait`: its `impl` is a return type, not an impl of its own.
+  fx
+  std 'pub trait Ext {
+    fn go(&self) -> impl core::fmt::Debug;
+}
+impl Ext for nucleus_store::BTree {
+    fn go(&self) -> impl core::fmt::Debug {
+        Self::CAP;
+        1
+    }
+}'
+  allow nucleus_store::BTree
+  refused B6-SELF-IMPL-TRAIT-RETURN 'crates/zz-std/src/lib.rs:6: `Self::CAP` is `nucleus_store::BTree::CAP`, which is not in the API allowlist'
   # A module entry, and a crate-root entry, list the types declared below
   # them: their items are not admitted. (In the fake core crate BTree is
   # declared in tree.rs and re-exported at the root.)

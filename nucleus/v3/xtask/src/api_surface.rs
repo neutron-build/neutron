@@ -2338,6 +2338,8 @@ mod tests {
             "pub trait Ext { fn go(&self) -> usize; }\nimpl Ext for crate::shim::BTree where Self: Sized {\n    fn go(&self) -> usize { Self::CAP }\n}",
             "pub trait Tr<'a> { fn go() -> u64; }\nimpl for<'a> Tr<'a> for nucleus_store::BTree {\n    fn go() -> u64 { Self::open(7) }\n}",
             "pub trait Ext { fn go() -> u64; }\npub fn with() { macro_rules! mk { () => { impl Ext for nucleus_store::BTree { fn go() -> u64 { Self::open(7) } } } } mk!(); }",
+            // A method that returns `impl Trait`: its `impl` is a return type, not an impl of its own.
+            "pub trait Ext { fn go(&self) -> impl core::fmt::Debug; }\nimpl Ext for nucleus_store::BTree {\n    fn go(&self) -> impl core::fmt::Debug {\n        Self::CAP;\n        1\n    }\n}",
         ] {
             let m = msgs(src);
             assert_eq!(m.len(), 1, "{src}: {m:?}");
