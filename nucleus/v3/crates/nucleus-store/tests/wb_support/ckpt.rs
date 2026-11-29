@@ -67,18 +67,19 @@ fn made_marker(x: u64) -> Result<u8, String> {
 }
 
 /// The checkpoint fixture (card A-3c-C-B, Work 8; S-STORE §13 step 2, §5.2,
-/// §5.6): `n` 3, `F` 46 (`R` 5, `N` 41), fanout 4, `slot_count` 600, epoch
-/// 1. LPIDs `1..=lpids` by `s3_new_page` (marker `0x10 + x % 0x30`), every
-/// pin dropped; every page evicted, then every MapLeaf (each clean, home
-/// entry epoch 1). For each `x` in `dirty_pages`: pin `Lpid(x)`, `s3_touch(0x80
-/// + x % 0x40)`, drop (dirty at the flip, content epoch 1; its MapLeaf
-/// resident and clean). For each MapLeaf `i` in `dirty_mapleafs`: pin
-/// `Lpid(4i + 1)` (LPID 1 for MapLeaf 0), `s3_touch(0x40 + i)`, drop, evict
-/// it (its entry set leaves MapLeaf `i` dirty, unpinned, content epoch 1).
-/// With `fail_alloc`, `set_fail_alloc_after_open(true)` right after the pool
-/// is built. Then `s1_flip` (image 1; `e` = 2; the list open). The pool and
-/// its file. With `lpids` 31 the map is MapLeafs 0..7 under a root at level
-/// 2.
+/// §5.6): `n` 3, `F` 46 (`R` 5, `N` 41), fanout 4, `slot_count` 600 and
+/// epoch 1, in which LPIDs `1..=lpids` are made by `s3_new_page` (marker
+/// `0x10 + x % 0x30`), every pin dropped; every page is evicted, then every
+/// MapLeaf (each clean, its home entry at epoch 1). For each `x` in
+/// `dirty_pages`: pin `Lpid(x)`, touch it with [`s3_touch`] at the marker
+/// `0x80` plus `x % 0x40`, and drop the pin (dirty at the flip, content
+/// epoch 1; its MapLeaf resident and clean). For each MapLeaf `i` in
+/// `dirty_mapleafs`: pin `Lpid(4i + 1)` (LPID 1 for MapLeaf 0), touch it at
+/// the marker `0x40` plus `i`, drop, evict it (its entry set leaves MapLeaf
+/// `i` dirty, unpinned, content epoch 1). With `fail_alloc`, the call
+/// `set_fail_alloc_after_open(true)` comes right after the pool is built.
+/// Then `s1_flip` (image 1; `e` = 2; the list open). The pool and its file.
+/// With `lpids` 31 the map is MapLeafs 0..7 under a root at level 2.
 pub fn ckpt_fixture<P: Primitives>(
     lpids: u64,
     dirty_pages: &[u64],

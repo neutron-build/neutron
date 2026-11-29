@@ -1179,7 +1179,7 @@ fn claim_record_under_latch() {
     assert_eq!(n, 41, "N = F − R is 46 − 5 at n 3");
     let f_n = FrameId(n);
     for x in 1..=5u64 {
-        first_touch(&pool, lpid(x), u8::try_from(0xA0 + x).unwrap()).unwrap();
+        first_touch(pool, lpid(x), u8::try_from(0xA0 + x).unwrap()).unwrap();
     }
     // The reserve is full; page 1's copy is the oldest, in frame `N`.
     assert_eq!(
@@ -1245,7 +1245,7 @@ fn claim_record_under_latch() {
         })));
     }
     let writes_before = file.writes().len();
-    first_touch(&pool, lpid(6), 0xA6).unwrap();
+    first_touch(pool, lpid(6), 0xA6).unwrap();
     let probes = lock(&seen);
     let written: ClaimProbe = probes.at[0].expect("ClaimWritten fired for frame N");
     let recorded: ClaimProbe = probes.at[1].expect("ClaimRecorded fired for frame N");
@@ -1583,9 +1583,11 @@ fn copy_predicate_table() {
 /// `x` = LPID 1 made and evicted, MapLeaf 0 evicted, then `x` pinned and
 /// touched in epoch 1 (dirty at content epoch 1; MapLeaf 0 resident and
 /// clean); then `flips` stand-in flips. The file, the pool and `x`'s frame.
-fn prev_epoch_fixture(
-    flips: u32,
-) -> Result<(Arc<WbFile>, Pool<WbFile, StdPrimitives>, FrameId), String> {
+///
+/// The type [`prev_epoch_fixture`] answers.
+type PrevFixture = (Arc<WbFile>, Pool<WbFile, StdPrimitives>, FrameId);
+
+fn prev_epoch_fixture(flips: u32) -> Result<PrevFixture, String> {
     assert_eq!(min_f(1), 18);
     let (file, pool) = wb_pool::<StdPrimitives>(18, 4, 600, 1, H_MIN_TEST)?;
     let (x, p) = s3_new_page(&pool, 0x31).map_err(said)?;
@@ -1671,7 +1673,7 @@ fn prev_epoch_record_under_latch() {
         })));
     }
     assert!(matches!(
-        evict(&pool, lpid(1)).unwrap(),
+        evict(pool, lpid(1)).unwrap(),
         EvictOutcome::Obtained(_)
     ));
     let listed = lock(&listed).clone();

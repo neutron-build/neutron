@@ -2317,20 +2317,20 @@ fn evict_prev_epoch() {
     assert_eq!(min_f(1), 18);
     let (file, pool) = wb_pool::<StdPrimitives>(18, 4, 600, 1, H_MIN_TEST).unwrap();
     let pool: &'static Pool<WbFile, StdPrimitives> = Box::leak(Box::new(pool));
-    let (x, p) = s3_new_page(&pool, 0x31).unwrap();
+    let (x, p) = s3_new_page(pool, 0x31).unwrap();
     assert_eq!(x, 1);
     drop(p);
     // The page, then its MapLeaf: each clean, home entry epoch 1.
-    evict_out(&pool, lpid(x)).unwrap();
-    evict_out(&pool, mapleaf(0)).unwrap();
+    evict_out(pool, lpid(x)).unwrap();
+    evict_out(pool, mapleaf(0)).unwrap();
     {
-        let p = pin(&pool, lpid(x), &Hold::nothing()).unwrap();
-        s3_touch(&pool, &p, 0x32).unwrap();
+        let p = pin(pool, lpid(x), &Hold::nothing()).unwrap();
+        s3_touch(pool, &p, 0x32).unwrap();
     }
-    let f_x = frame_of(&pool, lpid(x)).unwrap();
+    let f_x = frame_of(pool, lpid(x)).unwrap();
     let old = pool.entry_of(x).unwrap();
     assert_eq!(old.epoch, 1, "the old home's entry carries epoch 1");
-    assert_eq!(s1_flip(&pool).unwrap(), 2);
+    assert_eq!(s1_flip(pool).unwrap(), 2);
     // The slot the next write takes, as the oracle names it from the writes
     // the fixture made.
     let mut oracle = WbOracle::new(PS, 600, 1);
@@ -2356,7 +2356,7 @@ fn evict_prev_epoch() {
     }
     let writes_before = file.writes().len();
     assert!(matches!(
-        evict(&pool, lpid(x)).unwrap(),
+        evict(pool, lpid(x)).unwrap(),
         EvictOutcome::Obtained(_)
     ));
     // One new write, header epoch 1, at the slot the oracle named.
@@ -2395,7 +2395,7 @@ fn evict_prev_epoch() {
     // The old home is kept (its epoch 1 is below `e`), the new one used.
     assert_eq!(pool.slot_use(old.slot).unwrap(), SlotUse::Used);
     assert_ne!(old.slot, want);
-    assert_eq!(pin_read(&pool, lpid(x)).unwrap(), 0x32);
+    assert_eq!(pin_read(pool, lpid(x)).unwrap(), 0x32);
     assert_eq!(pool.poison().class(), None);
 }
 
