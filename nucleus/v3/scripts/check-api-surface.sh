@@ -1025,6 +1025,68 @@ pub fn k() -> usize {
 }'
   allow nucleus_store::BTree
   refused B6-ALIAS-TO-SELF 'crates/zz-std/src/lib.rs:7: `BTree::CAP` is `nucleus_store::BTree::CAP`, which is not in the API allowlist'
+  # An item's name is not passed to a macro that steps into it from a listed
+  # type's name, from `Self`, or from a receiver: the item would then be
+  # written nowhere the path rules look.
+  fx
+  std 'use nucleus_store::BTree;
+macro_rules! c {
+    ($f:ident) => {
+        BTree::$f
+    };
+}
+pub fn k() -> usize {
+    c!(CAP)
+}'
+  allow nucleus_store::BTree
+  refused B6-ITEM-NAME-TO-MACRO 'crates/zz-std/src/lib.rs:4: `BTree::$…` steps from the listed type `nucleus_store::BTree` into an item whose name a macro passes'
+  refused B6-ITEM-NAME-TO-MACRO-ARGUMENT 'crates/zz-std/src/lib.rs:8: macro `c!` is given `CAP`, a name withheld from the listed type `nucleus_store::BTree`, and its rules step from a macro variable into an item'
+  fx
+  std 'macro_rules! c {
+    ($f:ident) => {
+        Self::$f
+    };
+}
+pub trait Ext {
+    fn go() -> usize;
+}
+impl Ext for nucleus_store::BTree {
+    fn go() -> usize {
+        c!(CAP)
+    }
+}
+pub fn k() -> usize {
+    <nucleus_store::BTree as Ext>::go()
+}'
+  allow nucleus_store::BTree
+  refused B6-SELF-ITEM-NAME-TO-MACRO 'crates/zz-std/src/lib.rs:11: macro `c!` is invoked inside an impl for the listed type `nucleus_store::BTree`, and its body reaches an item of the type through `Self` whose name a macro passes'
+  fx
+  std 'use nucleus_store::BTree;
+macro_rules! call {
+    ($x:expr, $m:ident) => {
+        $x.$m()
+    };
+}
+pub fn k(t: &BTree) -> u64 {
+    call!(t, root_page)
+}'
+  allow nucleus_store::BTree
+  refused B6-METHOD-NAME-TO-MACRO 'crates/zz-std/src/lib.rs:8: macro `call!` is given `root_page`, a name withheld from the listed type `nucleus_store::BTree`, and its rules step from a macro variable into an item'
+  # Free: a macro of the toolchain has no rules in this crate, and one of the
+  # crate whose rules step from nothing.
+  fx
+  std 'macro_rules! show {
+    ($x:ident) => {
+        println!("{}", $x)
+    };
+}
+pub fn k(new: u64, root_page: u64) -> String {
+    assert!(root_page > 0);
+    show!(root_page);
+    format!("{}", new)
+}'
+  allow nucleus_store::BTree
+  clean B6-CONTROL-WITHHELD-NAME-IN-MACRO
   # The method form is by name, on every receiver in all standard-tier code:
   # a value of a listed type reaches a file that never names it by inference.
   # A definition is not a call: the call is refused once, in each file.
