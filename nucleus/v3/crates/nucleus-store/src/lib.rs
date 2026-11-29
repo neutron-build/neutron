@@ -59,8 +59,18 @@
 //!   the reader's descent of `get` and `seek_ge`, shared latches top-down,
 //!   a cold child pinned holding nothing after every latch is released
 //!   (§6.2, §5.3, §5.4), with the height bound's depth check; and `check`
-//!   and `pages`. Card A-4a-C adds the writer: `insert`, the split, and the
-//!   §15.1 forms that judge these rules.
+//!   and `pages`. Card A-4a-C adds the writer: `insert`, whose descent
+//!   latches exclusively and releases each ancestor once its child is safe
+//!   (§6.2), whose leaf step decides from the prune's marks on owned copies
+//!   whether it inserts, prunes or splits (§6.4, §10.3), whose split plan
+//!   takes the shortest separator and prefers a group boundary in the middle
+//!   third (§6.4), keeps the root's LPID (§6.3), reserves exactly its pages
+//!   and LPIDs before its first mutation, pins the MapLeaf of each clean page
+//!   it dirties before that mutation and keeps those pins across a restart
+//!   (§5.6, card S-MU), restarts for a cold page, a cold MapLeaf, a frame or
+//!   its allocation only before that mutation, and refuses a descent or a
+//!   root split past the height bound (§5.4); and the §15.1 forms that judge
+//!   these rules.
 //! - `page`'s slotted body, `pool`, `store` and `tree` (card A-0, re-based
 //!   on §3.1 by card A-2): the E0 spike's B+tree, copied with provenance
 //!   from `spikes/e0-btree`. They meet E0's invariants (T-ORDER, T-COUPLING,
@@ -113,14 +123,12 @@
 //! - fail-stop (§9.2), beyond `buf` (card A-3c-B): the mark in a frame
 //!   latch's wait predicate: A-4c; the WAL writer's errors: A-7c; C-T0 v8's
 //!   waits: B-1b, B-1c;
-//! - tree: the root id in a `RwLock<PageId>` with the T-ROOT restart, not a
-//!   stable root (§6.3): A-4a; the split separator is the right page's first
-//!   key, not the shortest separator, and no prune-before-split decision
-//!   (§6.4): A-4a; keys are plain user keys, not versioned entries (§7):
-//!   A-4a; no pack or page free, T-NOMERGE (§6.5): A-4b; the range iterator
-//!   latches its whole cursor stack for its lifetime, not parked cursors
-//!   (§6.6): A-4e; no prefix truncation: A-4d; no overflow chains, so a
-//!   value longer than `V_INLINE` is refused (§6.7): A-5;
+//! - `btree`: no delete, pack, page free or root collapse (§6.5): A-4b; no
+//!   parked cursor or scan, only `seek_ge` (§6.6, §8): A-4e; no prefix
+//!   truncation: A-4d; no overflow chains, so tags 4, 5 and 8 and values over
+//!   `V_INLINE` are refused at insert (§6.7): A-5; the prune's `w` is its
+//!   caller's argument (§10.1): B-1c; no latch-scope tracker (§5.3): A-4c;
+//!   the seed `tree` and `pool` remain until A-4a-D.
 //! - no tree directory or root table (§6.8): A-7b;
 //! - WAL: the record codec (§12.2, §12.3) is card A-6a's; segments, the
 //!   writer and the walk (§12.1, §12.4–§12.6): A-6b, A-6c, A-6d; the
