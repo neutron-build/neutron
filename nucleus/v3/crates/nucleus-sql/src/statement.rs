@@ -1,0 +1,1035 @@
+//! The bound statement: plain data (card C-2a, D-6; docs/C-2-binder.md §1.1).
+//!
+//! Invariant owned: **the shape of a bound statement**. It holds what §1.1
+//! lists and every fact §5.1 will name, as fields: for each column
+//! reference its range-table entry, attribute number and clause; for each
+//! operator call its implementing function, by id and name; for each cast
+//! its function when the `pg_cast` row has one; each range-table relation's
+//! catalog name and its columns' attribute numbers; each join's kind, USING
+//! columns and both inputs; INSERT's target columns and UPDATE's SET
+//! columns; the locking clauses with their modes and relations; ON
+//! CONFLICT's parts and `excluded`; AND and OR as n-ary nodes (§1.3); and
+//! each length coercion as its node, with its function, target typmod and
+//! explicit flag (§3.4); and each USING or NATURAL join's comparison, `l = r`
+//! for each common column, an operator call recorded with its implementing
+//! function (§2.4, §5.1). It holds no parse-tree value, so C-2b and C-3 read
+//! it without the pin's AST (B7).
+//!
+//! Invariant owned too: **B3** — every [`Expr`] carries a type OID and a
+//! typmod, −1 when none, and every coercion is a cast node. And **B6** for
+//! the walks this crate makes of a bound statement: dropping one follows a
+//! chain by iteration ([`Expr`]'s `Drop`), and so do the visitor and the
+//! equality the binder uses for GROUP BY and DISTINCT.
+
+use crate::catalog::{CatalogId, PgType, RelationKind, SchemaId};
+use crate::error::Notice;
+
+/// The clause of the statement a node was bound in: §5.1's list of where a
+/// column is read, and the places an aggregate is forbidden (§2.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Clause {
+    /// A select list.
+    SelectList,
+    /// A WHERE clause.
+    Where,
+    /// A JOIN's ON condition.
+    JoinOn,
+    /// A GROUP BY clause.
+    GroupBy,
+    /// A HAVING clause.
+    Having,
+    /// An ORDER BY item that is an expression over the input.
+    OrderBy,
+    /// A LIMIT, OFFSET or FETCH count.
+    Limit,
+    /// A RETURNING list.
+    Returning,
+    /// A VALUES row.
+    Values,
+    /// The right side of an UPDATE's SET.
+    Set,
+    /// ON CONFLICT's target columns.
+    ConflictTarget,
+    /// The right side of ON CONFLICT DO UPDATE's SET.
+    ConflictSet,
+    /// ON CONFLICT DO UPDATE's WHERE.
+    ConflictWhere,
+}
+
+/// The kind of a bound statement (docs/C-2-binder.md §1.1, §4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StatementKind {
+    /// A SELECT, VALUES or set operation.
+    Select,
+    /// An INSERT.
+    Insert,
+    /// An UPDATE.
+    Update,
+    /// A DELETE.
+    Delete,
+}
+
+/// An output column (§1.1 item 4): its name (§2.5), type and typmod, and,
+/// for a plain column reference, its relation's id and attribute number
+/// (RowDescription's table OID and column number; `None` otherwise).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutputColumn {
+    /// The column's name.
+    pub name: String,
+    /// The column's type and typmod.
+    pub r#type: PgType,
+    /// The relation's id, for a plain column reference.
+    pub relation: Option<CatalogId>,
+    /// The attribute number, for a plain column reference.
+    pub attno: Option<u16>,
+}
+
+/// A column of a range-table entry: its name, where it lives and its type.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RteColumn {
+    /// The column's name.
+    pub name: String,
+    /// The attribute number: the relation's for a relation, the output's
+    /// position for a subquery or VALUES list, and for a join the number the
+    /// column has in `source`. A join's merged column has the number of the
+    /// copy it reads, or 0 for a COALESCE of both (§2.4).
+    pub attno: u16,
+    /// The column's type and typmod. A merged column's is the common type
+    /// and typmod.
+    pub r#type: PgType,
+    /// For a join's column, the input that holds it: the copy a merged column
+    /// reads, or `None` for a COALESCE of both.
+    pub source: Option<usize>,
+}
+
+/// One input's copy of a USING or NATURAL join's common column (§2.4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UsingCopy {
+    /// A column of the range-table entry `rte`, attribute `attno`.
+    Column {
+        /// The entry.
+        rte: usize,
+        /// The attribute number.
+        attno: u16,
+    },
+    /// The input's own merged column of that name: the input is a join, and
+    /// this copy is what an enclosing join's comparison reads (§2.4, §5.1).
+    /// That join's `using` list names the column again.
+    Merged {
+        /// The input's range-table entry: a join.
+        join: usize,
+    },
+}
+
+/// A column of a USING or NATURAL join: its name and each input's copy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UsingColumn {
+    /// The column's name.
+    pub name: String,
+    /// The left input's copy.
+    pub left: UsingCopy,
+    /// The right input's copy.
+    pub right: UsingCopy,
+}
+
+/// The kind of a join (docs/C-2-binder.md §4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum JoinKind {
+    /// INNER or a plain JOIN.
+    Inner,
+    /// LEFT [OUTER].
+    Left,
+    /// RIGHT [OUTER].
+    Right,
+    /// FULL OUTER.
+    Full,
+    /// CROSS.
+    Cross,
+}
+
+/// What a range-table entry is (§1.1 item 2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RteKind {
+    /// A catalog relation.
+    Relation {
+        /// The relation's id.
+        id: CatalogId,
+        /// Table, view or sequence. A view or sequence never reaches a
+        /// bound statement (§4).
+        kind: RelationKind,
+        /// The schema's name, as looked up.
+        schema: String,
+        /// The relation's name, as looked up.
+        name: String,
+    },
+    /// A subquery in FROM; its columns are the subquery's outputs. It keeps
+    /// the subquery as bound, as PG17's entry keeps its query: the row locks
+    /// on its relations are that query's `locks`, its own clauses' and those
+    /// a clause of the level above pushed down into it (§4).
+    Subquery {
+        /// The subquery as bound.
+        query: Box<BoundQuery>,
+    },
+    /// A VALUES list; its columns are the list's.
+    Values,
+    /// A join of two inputs. A USING or NATURAL join's common columns come
+    /// first, once: each is the merged column of §2.4, of the common type and
+    /// typmod, and the bound expressions read the copy the join kind gives
+    /// (`Join::using` holds the comparisons).
+    Join {
+        /// The join's kind.
+        kind: JoinKind,
+        /// The left input's entry.
+        left: usize,
+        /// The right input's entry.
+        right: usize,
+        /// The USING or NATURAL join's common columns.
+        using: Vec<UsingColumn>,
+    },
+    /// `excluded` in ON CONFLICT DO UPDATE (§3.8): the proposed row.
+    Excluded {
+        /// The target's entry.
+        target: usize,
+    },
+}
+
+/// One entry of the range table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rte {
+    /// What the entry is.
+    pub kind: RteKind,
+    /// The name it is referenced by: its alias, else its relation's name;
+    /// `None` for an unaliased subquery or a join.
+    pub exposed: Option<String>,
+    /// The columns it exposes, in order.
+    pub columns: Vec<RteColumn>,
+    /// The query level it belongs to.
+    pub level: usize,
+}
+
+/// The context a cast was made in (docs/C-2-binder.md §3.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CoercionContext {
+    /// §3.5's arguments and §3.6's common types.
+    Implicit,
+    /// §3.7 and §3.8.
+    Assignment,
+    /// `CAST`, `::`, typed literals and function-style casts.
+    Explicit,
+}
+
+/// How a cast reaches its type (§3.4).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum CastMethod {
+    /// The `pg_cast` row's function.
+    Function,
+    /// A binary-coercible row: a relabel.
+    Binary,
+    /// A relabel of a value to another typmod of the same type: the value as
+    /// it is. No `pg_cast` row and no function. A USING or NATURAL join's
+    /// copy of the common type with another typmod is relabelled to −1 this
+    /// way (§2.4); it is no length coercion (§3.4).
+    Relabel,
+    /// An I/O conversion: a text output read back as the target.
+    Io,
+    /// An array to an array: each element by the inner method.
+    ArrayElement(Box<CastMethod>),
+}
+
+/// A call of a function: the function, and for an aggregate its level.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct FuncHead {
+    /// The function, by id and name.
+    pub function: crate::catalog::FuncRef,
+    /// Whether the function is an aggregate (§2.6).
+    pub aggregate: bool,
+    /// `DISTINCT` inside the aggregate (§4).
+    pub distinct: bool,
+    /// `f(*)`: the call was written with a star and has no arguments.
+    pub star: bool,
+    /// The query level an aggregate belongs to (§2.6).
+    pub level: usize,
+}
+
+/// A call of an operator (docs/C-2-binder.md §3.5).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct OpHead {
+    /// The operator's name, the statement's own text.
+    pub operator: String,
+    /// The operator's id in the catalog.
+    pub id: CatalogId,
+    /// The function that implements it, by id and name.
+    pub function: crate::catalog::FuncRef,
+}
+
+/// A cast node (§3.4). The node's type is the target.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CastHead {
+    /// How the cast reaches its type.
+    pub method: CastMethod,
+    /// The cast's function, when the row has one.
+    pub function: Option<crate::catalog::FuncRef>,
+    /// The context the cast was made in.
+    pub context: CoercionContext,
+}
+
+/// An `IS` test of one operand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum IsTest {
+    /// `IS NULL`.
+    Null,
+    /// `IS NOT NULL`.
+    NotNull,
+    /// `IS TRUE`.
+    True,
+    /// `IS NOT TRUE`.
+    NotTrue,
+    /// `IS FALSE`.
+    False,
+    /// `IS NOT FALSE`.
+    NotFalse,
+}
+
+/// `ANY`/`SOME` or `ALL` before a subquery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Quantifier {
+    /// `ANY` or `SOME`.
+    Any,
+    /// `ALL`.
+    All,
+}
+
+/// Everything a bound expression node is but its children and its type.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Head {
+    /// A column reference: its range-table entry, attribute number and clause.
+    Column {
+        /// The range-table entry.
+        rte: usize,
+        /// The attribute number.
+        attno: u16,
+        /// The column's name.
+        name: String,
+        /// The clause it was bound in.
+        clause: Clause,
+    },
+    /// A constant: its text in the type's output form, `None` for NULL.
+    Const {
+        /// The text, `None` for NULL.
+        text: Option<String>,
+    },
+    /// A parameter `$index`.
+    Param {
+        /// The parameter's number, from 1.
+        index: usize,
+    },
+    /// `DEFAULT`, in a VALUES row or an UPDATE's SET: the target column's default.
+    Default,
+    /// A function call. Arguments: the call's.
+    Func(FuncHead),
+    /// An operator call. Arguments: the operand (prefix) or the two operands.
+    Op(OpHead),
+    /// The AND of its arguments (§1.3: n-ary).
+    And,
+    /// The OR of its arguments (§1.3: n-ary).
+    Or,
+    /// The NOT of its argument.
+    Not,
+    /// An `IS` test of its argument.
+    Is(IsTest),
+    /// `IS [NOT] DISTINCT FROM` of its two arguments, through their type's
+    /// equality operator's function.
+    IsDistinctFrom {
+        /// Whether `NOT` was written.
+        negated: bool,
+        /// The equality operator, by id and name.
+        operator: OpHead,
+    },
+    /// A cast of its argument; the node's type is the target.
+    Cast(CastHead),
+    /// A length coercion of its argument (§3.4): the target type's
+    /// same-type `pg_cast` row's function, applied to the value, the target
+    /// typmod (the node's type's) and, when the function takes a third,
+    /// `explicit`. Never evaluated at binding.
+    LengthCoercion {
+        /// The function, by id and name.
+        function: crate::catalog::FuncRef,
+        /// Whether the context is explicit.
+        explicit: bool,
+    },
+    /// CASE. Arguments: the operand when `has_operand`, then each WHEN's
+    /// condition and result, then the ELSE result when `has_else`.
+    Case {
+        /// Whether an operand was written.
+        has_operand: bool,
+        /// How many WHEN clauses there are.
+        whens: usize,
+        /// Whether an ELSE was written.
+        has_else: bool,
+    },
+    /// COALESCE of its arguments.
+    Coalesce,
+    /// GREATEST of its arguments.
+    Greatest,
+    /// LEAST of its arguments.
+    Least,
+    /// NULLIF of its two arguments, through the `=` operator's function; the
+    /// node's type is the operator's left input type (§3.6).
+    Nullif {
+        /// The `=` operator's implementing function.
+        function: crate::catalog::FuncRef,
+    },
+    /// `[NOT] IN` a list. Arguments: the expression, then the list.
+    InList {
+        /// Whether `NOT` was written.
+        negated: bool,
+    },
+    /// `[NOT] IN` a subquery, through the `=` operator. Arguments: the
+    /// expression. Subqueries: one.
+    InSubquery {
+        /// Whether `NOT` was written.
+        negated: bool,
+        /// The comparison operator.
+        op: OpHead,
+    },
+    /// `expr op ANY|ALL (subquery)`. Arguments: the expression. Subqueries: one.
+    Quantified {
+        /// `ANY`/`SOME` or `ALL`.
+        quantifier: Quantifier,
+        /// The comparison operator.
+        op: OpHead,
+    },
+    /// `[NOT] EXISTS`. Subqueries: one.
+    Exists {
+        /// Whether `NOT` was written.
+        negated: bool,
+    },
+    /// A scalar subquery. Subqueries: one.
+    ScalarSubquery,
+    /// An array constructor; the node's type is the array type.
+    Array,
+}
+
+/// A subquery inside an expression: its outputs and its bound query.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Subquery {
+    /// The subquery's output columns.
+    pub outputs: Vec<OutputColumn>,
+    /// The subquery.
+    pub query: Box<BoundQuery>,
+}
+
+/// A bound expression node (B3): its type, the innermost query level of the
+/// column references below it (the maximum when there are none), its head
+/// and its children.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Expr {
+    /// The node's type and typmod.
+    pub ty: PgType,
+    /// The innermost level among the levels of the column references below
+    /// this node; [`Expr::NO_LEVEL`] when there are none.
+    pub var_level: usize,
+    /// What the node is.
+    pub head: Head,
+    /// Its expression children, in order.
+    pub args: Vec<Expr>,
+    /// Its subqueries, in order.
+    pub subqueries: Vec<Subquery>,
+}
+
+impl Expr {
+    /// The `var_level` of a node with no column reference below it.
+    pub const NO_LEVEL: usize = usize::MAX;
+
+    /// A leaf node of a known type.
+    pub(crate) fn leaf(ty: PgType, head: Head) -> Expr {
+        Expr {
+            ty,
+            var_level: Expr::NO_LEVEL,
+            head,
+            args: Vec::new(),
+            subqueries: Vec::new(),
+        }
+    }
+
+    /// Take the node apart. `Expr` implements `Drop` (its walk is iterative),
+    /// so its fields cannot be moved out of it one by one.
+    pub(crate) fn into_parts(mut self) -> (PgType, usize, Head, Vec<Expr>, Vec<Subquery>) {
+        let args = std::mem::take(&mut self.args);
+        let subqueries = std::mem::take(&mut self.subqueries);
+        let head = std::mem::replace(&mut self.head, Head::Or);
+        (self.ty, self.var_level, head, args, subqueries)
+    }
+
+    /// A typed NULL: the placeholder a node leaves behind while it is moved.
+    pub(crate) fn placeholder() -> Expr {
+        Expr::leaf(crate::types::unknown(), Head::Const { text: None })
+    }
+
+    /// A column reference of the given level.
+    pub(crate) fn column(
+        ty: PgType,
+        rte: usize,
+        attno: u16,
+        name: String,
+        clause: Clause,
+        level: usize,
+    ) -> Expr {
+        Expr {
+            ty,
+            var_level: level,
+            head: Head::Column {
+                rte,
+                attno,
+                name,
+                clause,
+            },
+            args: Vec::new(),
+            subqueries: Vec::new(),
+        }
+    }
+
+    /// A node with children. Its `var_level` is the innermost level of theirs.
+    pub(crate) fn node(ty: PgType, head: Head, args: Vec<Expr>, subqueries: Vec<Subquery>) -> Expr {
+        let mut var_level = Expr::NO_LEVEL;
+        for arg in &args {
+            var_level = var_level.min(arg.var_level);
+        }
+        for subquery in &subqueries {
+            var_level = var_level.min(subquery_level(&subquery.query));
+        }
+        Expr {
+            ty,
+            var_level,
+            head,
+            args,
+            subqueries,
+        }
+    }
+
+    /// The node's type.
+    pub fn ty(&self) -> PgType {
+        self.ty
+    }
+
+    /// The node's head.
+    pub fn head(&self) -> &Head {
+        &self.head
+    }
+
+    /// The node's expression children.
+    pub fn args(&self) -> &[Expr] {
+        &self.args
+    }
+
+    /// The node's subqueries.
+    pub fn subqueries(&self) -> &[Subquery] {
+        &self.subqueries
+    }
+
+    /// Visit this expression and every node below it, each once, parent
+    /// before children, by iteration (B6). The subqueries' own expressions
+    /// are not visited here: they belong to their query; use
+    /// [`BoundStatement::for_each_expr`] for the whole statement.
+    pub fn for_each(&self, f: &mut dyn FnMut(&Expr)) {
+        let mut stack = vec![self];
+        while let Some(expr) = stack.pop() {
+            f(expr);
+            for arg in expr.args.iter().rev() {
+                stack.push(arg);
+            }
+        }
+    }
+
+    /// Whether two expressions are the same expression: equal in type, head
+    /// and children, the clause a column reference was bound in aside. This
+    /// is the equality of §2.6 (a GROUP BY expression, a DISTINCT select
+    /// list item). By iteration over the expression chains (B6).
+    pub fn same_as(&self, other: &Expr) -> bool {
+        let mut stack = vec![(self, other)];
+        while let Some((a, b)) = stack.pop() {
+            if a.ty != b.ty || !head_equal(&a.head, &b.head) || a.args.len() != b.args.len() {
+                return false;
+            }
+            if a.subqueries != b.subqueries {
+                return false;
+            }
+            for (x, y) in a.args.iter().zip(b.args.iter()) {
+                stack.push((x, y));
+            }
+        }
+        true
+    }
+}
+
+/// `Head` equality with the clause of a column reference left out.
+fn head_equal(a: &Head, b: &Head) -> bool {
+    match (a, b) {
+        (
+            Head::Column {
+                rte,
+                attno,
+                name,
+                clause: _,
+            },
+            Head::Column {
+                rte: rte_b,
+                attno: attno_b,
+                name: name_b,
+                clause: _,
+            },
+        ) => rte == rte_b && attno == attno_b && name == name_b,
+        (x, y) => x == y,
+    }
+}
+
+/// The innermost level of a query's column references, `Expr::NO_LEVEL` when none.
+fn subquery_level(query: &BoundQuery) -> usize {
+    let mut level = Expr::NO_LEVEL;
+    query.for_each_expr(&mut |e| level = level.min(e.var_level));
+    level
+}
+
+impl Drop for Expr {
+    // By iteration (B6, SPINE-RECURSIVE): a chain of 10,000 operators must
+    // drop within the smallest stack §1.3 gives. A child's own `Drop` then
+    // finds nothing to do.
+    fn drop(&mut self) {
+        let mut stack = std::mem::take(&mut self.args);
+        while let Some(mut child) = stack.pop() {
+            stack.append(&mut child.args);
+        }
+    }
+}
+
+/// A select-list item or a RETURNING item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelectItem {
+    /// The item's expression.
+    pub expr: Expr,
+    /// Its alias, when written.
+    pub alias: Option<String>,
+}
+
+/// One ORDER BY item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SortKey {
+    /// The expression, over the input or the select list's expression for an
+    /// output reference (§2.6).
+    pub expr: Expr,
+    /// `DESC`.
+    pub desc: bool,
+    /// `NULLS FIRST` (`Some(true)`) or `NULLS LAST` (`Some(false)`).
+    pub nulls_first: Option<bool>,
+}
+
+/// A row-locking clause's lock on one relation (§4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RowLock {
+    /// The lock's mode: C-T0's four.
+    pub mode: LockMode,
+    /// The locked relation's range-table entry.
+    pub rte: usize,
+    /// `NOWAIT` or `SKIP LOCKED`.
+    pub nonblock: Option<NonBlock>,
+}
+
+/// The row-lock modes of C-T0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LockMode {
+    /// `FOR KEY SHARE`: staged until the pin parses it (§4).
+    KeyShare,
+    /// `FOR SHARE`.
+    Share,
+    /// `FOR NO KEY UPDATE`: staged until the pin parses it (§4).
+    NoKeyUpdate,
+    /// `FOR UPDATE`.
+    Update,
+}
+
+/// The non-blocking options of a row-locking clause.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum NonBlock {
+    /// `NOWAIT`.
+    Nowait,
+    /// `SKIP LOCKED`.
+    SkipLocked,
+}
+
+/// A FROM item: its first relation and the joins applied to it, left to right.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FromItem {
+    /// The first relation's range-table entry.
+    pub base: usize,
+    /// The joins, each joining the item so far to its right input.
+    pub joins: Vec<Join>,
+}
+
+/// One join of a FROM item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Join {
+    /// The join's range-table entry.
+    pub rte: usize,
+    /// The join's ON condition, coerced to boolean, when it has one.
+    pub on: Option<Expr>,
+    /// A USING or NATURAL join's comparison of each common column, `l = r`
+    /// in the order the columns were given: operator calls resolved by §3.5
+    /// and recorded with their implementing function (§2.4, §5.1), so that
+    /// C-2b's record holds them. Empty for ON and for a join with no
+    /// condition.
+    pub using: Vec<Expr>,
+}
+
+/// A bound SELECT: one query level.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoundSelect {
+    /// The FROM items.
+    pub from: Vec<FromItem>,
+    /// The WHERE clause, coerced to boolean.
+    pub where_clause: Option<Expr>,
+    /// The GROUP BY expressions.
+    pub group_by: Vec<Expr>,
+    /// The attribute numbers and entries of the plain grouping columns.
+    pub group_columns: Vec<(usize, u16)>,
+    /// The HAVING clause, coerced to boolean.
+    pub having: Option<Expr>,
+    /// The select list.
+    pub select_list: Vec<SelectItem>,
+    /// `DISTINCT`.
+    pub distinct: bool,
+    /// The level's index in the statement's stack of levels.
+    pub level: usize,
+    /// The output columns, in order (§1.1 item 4).
+    pub outputs: Vec<OutputColumn>,
+    /// Whether an aggregate belongs to this level (§2.6).
+    pub has_aggregate: bool,
+    /// The ORDER BY items that belong to this level, moved to the query.
+    pub(crate) order_by: Vec<SortKey>,
+}
+
+/// A bound VALUES list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoundValues {
+    /// The rows, each with the same number of expressions.
+    pub rows: Vec<Vec<Expr>>,
+    /// The output columns, `column1`, `column2`, ...
+    pub outputs: Vec<OutputColumn>,
+}
+
+/// A set operation (docs/C-2-binder.md §3.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SetOperator {
+    /// `UNION`.
+    Union,
+    /// `INTERSECT`.
+    Intersect,
+    /// `EXCEPT`.
+    Except,
+}
+
+/// One step of a chain of set operations: its operator and its right operand.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SetOp {
+    /// `UNION`, `INTERSECT` or `EXCEPT`.
+    pub operator: SetOperator,
+    /// `ALL`.
+    pub all: bool,
+    /// The step's right operand.
+    pub right: Box<SetExpr>,
+}
+
+/// The body of a query.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SetExpr {
+    /// A SELECT.
+    Select(Box<BoundSelect>),
+    /// A VALUES list.
+    Values(BoundValues),
+    /// A parenthesized query, with its own ORDER BY and LIMIT.
+    Query(Box<BoundQuery>),
+    /// A chain of set operations, left to right: `first`, then each step's
+    /// operator applied to the result so far and the step's right operand.
+    /// The chain is flat, so a long one is not deep (B6).
+    SetOperation {
+        /// The leftmost operand.
+        first: Box<SetExpr>,
+        /// The steps, left to right.
+        rest: Vec<SetOp>,
+    },
+}
+
+/// A bound query: a body with its ORDER BY, LIMIT and locking clauses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoundQuery {
+    /// The query's body.
+    pub body: SetExpr,
+    /// The output columns, in order (§1.1 item 4).
+    pub outputs: Vec<OutputColumn>,
+    /// The ORDER BY items.
+    pub order_by: Vec<SortKey>,
+    /// The LIMIT count, coerced to bigint.
+    pub limit: Option<Expr>,
+    /// The OFFSET count, coerced to bigint.
+    pub offset: Option<Expr>,
+    /// `FETCH ... WITH TIES`.
+    pub with_ties: bool,
+    /// The row-locking clauses, each on the relations it names. When the
+    /// query is a FROM subquery, these are also the locks a clause of the
+    /// level above pushed down into it, so that a relation is locked in the
+    /// query that owns it (§4, PG17's push-down into subqueries).
+    pub locks: Vec<RowLock>,
+}
+
+/// An assignment of a column: an UPDATE's SET, or ON CONFLICT DO UPDATE's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Assignment {
+    /// The assigned column's attribute number in the target.
+    pub attno: u16,
+    /// The assigned expression, coerced to the column's type.
+    pub value: Expr,
+}
+
+/// ON CONFLICT (docs/C-2-binder.md §3.8).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Conflict {
+    /// The conflict target's columns, by attribute number.
+    pub target_columns: Vec<u16>,
+    /// What to do.
+    pub action: ConflictAction,
+}
+
+/// ON CONFLICT's action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConflictAction {
+    /// `DO NOTHING`.
+    DoNothing,
+    /// `DO UPDATE SET ... [WHERE ...]`.
+    DoUpdate {
+        /// The assigned columns and their values.
+        assignments: Vec<Assignment>,
+        /// The WHERE clause, coerced to boolean.
+        where_clause: Option<Expr>,
+    },
+}
+
+/// An INSERT's target and conflict clause.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Insert {
+    /// The target's range-table entry.
+    pub target: usize,
+    /// The target columns, by attribute number; the first n of the table
+    /// when no list was written.
+    pub columns: Vec<u16>,
+    /// `DEFAULT VALUES`: no source.
+    pub default_values: bool,
+    /// `ON CONFLICT`, when written.
+    pub conflict: Option<Conflict>,
+}
+
+/// An UPDATE's target, assignments and FROM items.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Update {
+    /// The target's range-table entry.
+    pub target: usize,
+    /// The SET assignments.
+    pub assignments: Vec<Assignment>,
+    /// The FROM items' range-table entries.
+    pub from: Vec<usize>,
+}
+
+/// A DELETE's target and USING items.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Delete {
+    /// The target's range-table entry.
+    pub target: usize,
+    /// The USING items' range-table entries.
+    pub using: Vec<usize>,
+}
+
+/// A bound statement (docs/C-2-binder.md §1.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoundStatement {
+    /// The statement's kind.
+    pub kind: StatementKind,
+    /// The range table.
+    pub range_table: Vec<Rte>,
+    /// The statement's query: a SELECT's; an INSERT's source, when it has one.
+    pub query: Option<BoundQuery>,
+    /// An UPDATE's or a DELETE's WHERE clause, coerced to boolean.
+    pub where_clause: Option<Expr>,
+    /// An INSERT's, UPDATE's or DELETE's RETURNING list.
+    pub returning: Vec<SelectItem>,
+    /// The output columns: the query's, or RETURNING's.
+    pub outputs: Vec<OutputColumn>,
+    /// The INSERT, when the statement is one.
+    pub insert: Option<Insert>,
+    /// The UPDATE, when the statement is one.
+    pub update: Option<Update>,
+    /// The DELETE, when the statement is one.
+    pub delete: Option<Delete>,
+    /// The types of `$1` … `$n`, every one determined (§1.1 item 5).
+    pub param_types: Vec<u32>,
+    /// The NOTICEs and WARNINGs of binding (§2.1, §3.1).
+    pub notices: Vec<Notice>,
+    /// The effective search path the statement was bound with (§1.1 item 6).
+    pub effective_path: Vec<SchemaId>,
+    /// The catalog version it read.
+    pub catalog_version: u64,
+    /// The role it was bound as.
+    pub role: String,
+    /// The `search_path` setting it was bound with.
+    pub search_path: String,
+}
+
+impl BoundQuery {
+    /// Visit every expression node of the query, the subqueries of its
+    /// expressions included, each once, parent before children, by iteration
+    /// over the expression chains (B6). The query's own nesting bounds the
+    /// recursion into subqueries and set operations. The queries of FROM
+    /// subqueries are entries of the range table, not parts of the query's
+    /// expressions: [`BoundStatement::for_each_expr`] visits them.
+    pub fn for_each_expr(&self, f: &mut dyn FnMut(&Expr)) {
+        let mut roots = Vec::new();
+        push_query_roots(self, &mut roots);
+        for root in roots {
+            root.for_each(&mut |expr| {
+                f(expr);
+                for subquery in &expr.subqueries {
+                    subquery.query.for_each_expr(f);
+                }
+            });
+        }
+    }
+
+    /// The output columns, in order.
+    pub fn outputs(&self) -> &[OutputColumn] {
+        &self.outputs
+    }
+}
+
+/// Push every expression root that is directly in a query (not in a
+/// subquery of an expression: the visitor descends into those).
+pub(crate) fn push_query_roots<'a>(query: &'a BoundQuery, roots: &mut Vec<&'a Expr>) {
+    push_set_roots(&query.body, roots);
+    for key in &query.order_by {
+        roots.push(&key.expr);
+    }
+    if let Some(limit) = &query.limit {
+        roots.push(limit);
+    }
+    if let Some(offset) = &query.offset {
+        roots.push(offset);
+    }
+}
+
+fn push_set_roots<'a>(body: &'a SetExpr, roots: &mut Vec<&'a Expr>) {
+    match body {
+        SetExpr::Select(select) => {
+            if let Some(expr) = &select.where_clause {
+                roots.push(expr);
+            }
+            roots.extend(select.group_by.iter());
+            if let Some(expr) = &select.having {
+                roots.push(expr);
+            }
+            roots.extend(select.select_list.iter().map(|item| &item.expr));
+            roots.extend(select.order_by.iter().map(|key| &key.expr));
+            for item in &select.from {
+                for join in &item.joins {
+                    if let Some(on) = &join.on {
+                        roots.push(on);
+                    }
+                    roots.extend(join.using.iter());
+                }
+            }
+        }
+        SetExpr::Values(values) => {
+            for row in &values.rows {
+                roots.extend(row.iter());
+            }
+        }
+        SetExpr::Query(query) => push_query_roots(query, roots),
+        SetExpr::SetOperation { first, rest } => {
+            push_set_roots(first, roots);
+            for step in rest {
+                push_set_roots(&step.right, roots);
+            }
+        }
+    }
+}
+
+/// Visit an expression and the subqueries below it.
+fn visit_with_subqueries(expr: &Expr, f: &mut dyn FnMut(&Expr)) {
+    expr.for_each(&mut |e| {
+        f(e);
+        for subquery in &e.subqueries {
+            subquery.query.for_each_expr(f);
+        }
+    });
+}
+
+impl BoundStatement {
+    /// Visit every expression node of the statement, subqueries included,
+    /// each once, parent before children, by iteration over the expression
+    /// chains (B6): the statement's query and clauses, then each FROM
+    /// subquery's query, by range-table order (§5.1: every column the
+    /// statement reads).
+    pub fn for_each_expr(&self, f: &mut dyn FnMut(&Expr)) {
+        if let Some(query) = &self.query {
+            query.for_each_expr(f);
+        }
+        if let Some(expr) = &self.where_clause {
+            visit_with_subqueries(expr, f);
+        }
+        for item in &self.returning {
+            visit_with_subqueries(&item.expr, f);
+        }
+        if let Some(update) = &self.update {
+            for assignment in &update.assignments {
+                visit_with_subqueries(&assignment.value, f);
+            }
+        }
+        if let Some(conflict) = self
+            .insert
+            .as_ref()
+            .and_then(|insert| insert.conflict.as_ref())
+            && let ConflictAction::DoUpdate {
+                assignments,
+                where_clause,
+            } = &conflict.action
+        {
+            for assignment in assignments {
+                visit_with_subqueries(&assignment.value, f);
+            }
+            if let Some(expr) = where_clause {
+                visit_with_subqueries(expr, f);
+            }
+        }
+        // Each FROM subquery's query, once: it is an entry of the range
+        // table, never a part of another query's expressions.
+        for rte in &self.range_table {
+            if let RteKind::Subquery { query } = &rte.kind {
+                query.for_each_expr(f);
+            }
+        }
+    }
+
+    /// Every column reference of the statement, in the order
+    /// [`BoundStatement::for_each_expr`] visits it: its range-table entry,
+    /// attribute number, name and clause.
+    pub fn column_refs(&self) -> Vec<(usize, u16, String, Clause)> {
+        let mut refs = Vec::new();
+        self.for_each_expr(&mut |expr| {
+            if let Head::Column {
+                rte,
+                attno,
+                name,
+                clause,
+            } = &expr.head
+            {
+                refs.push((*rte, *attno, name.clone(), *clause));
+            }
+        });
+        refs
+    }
+}

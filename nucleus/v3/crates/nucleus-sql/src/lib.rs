@@ -1,0 +1,57 @@
+//! The parse step and the binder of Nucleus v3 (PLAN-v3 §3.1, §3.6; card C-2a).
+//!
+//! This crate is the language layer's first half: [`parse`] turns a query
+//! string into the pinned `sqlparser` trees under the limits of
+//! `docs/C-2-binder.md` §1.3, and `bind` turns one statement into a
+//! [`BoundStatement`]: plain data that names and types every node, resolved
+//! through the [`Catalog`] trait. Normative design: `docs/C-2-binder.md`,
+//! §1 to §4 (names and scopes, the type set, coercion and resolution, the
+//! slice surface). Privileges (§5) are card C-2b's and the RLS rewrite
+//! D-11's; the IR that C-3 builds from a bound statement is not here.
+//!
+//! # The contract
+//!
+//! - **B1** — the binder reads the catalog only through [`Catalog`], in one
+//!   snapshot. The eleven calls are the doc's §1.2, and there is no other.
+//! - **B2** — binding reads no row and writes nothing (§1.1). A NOTICE or
+//!   WARNING is returned on the bound statement, never printed.
+//! - **B3** — every node of a bound statement has a type OID and a typmod,
+//!   −1 when none, and every coercion is a cast node (§1.1, §3.3, §3.4).
+//!   The one exception is the doc's own: an unknown argument of a `"any"`
+//!   parameter stays unknown (§3.5).
+//! - **B4** — a form outside §4 is refused with 0A000, and none is accepted
+//!   and ignored (§4; PLAN rev 2 Appendix A.0).
+//! - **B5** — every error is the doc's text for its pair (§1.3 to §4).
+//! - **B6** — the parse step never hands the binder a statement past §1.3's
+//!   limits, and every walk follows a chain by iteration.
+//! - **B7** — a message never formats a parse-tree value: the pin's
+//!   `Display` recurses without a guard in this feature set, and a message
+//!   comes from the bound statement's data or the binder's own tables.
+//!
+//! # What the caller gives
+//!
+//! A thread with at least 2 MiB of stack free in a release build and 16 MiB
+//! in a debug build (§1.3 "The stack"), for the parse step and for binding.
+#![forbid(unsafe_code)]
+
+pub mod catalog;
+pub mod error;
+pub mod parse;
+pub mod types;
+
+mod statement;
+mod surface;
+
+pub mod bind;
+
+pub use bind::{BindInput, effective_path};
+pub use catalog::{
+    CastContext, CastRow, Catalog, CatalogId, Column, Const, FuncRef, FunctionRow, InputError,
+    Object, OperatorRow, PgType, Privilege, Relation, RelationKind, SchemaId, TypeRow,
+};
+pub use error::{BindError, ErrorParts, Notice, Severity};
+pub use parse::{Parsed, PgDialect, parse};
+pub use statement::{
+    BoundQuery, BoundSelect, BoundStatement, CastMethod, Clause, Expr, Head, JoinKind, LockMode,
+    OutputColumn, Rte, RteKind, SelectItem, SetExpr, StatementKind, UsingColumn, UsingCopy,
+};
