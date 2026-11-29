@@ -21,10 +21,11 @@ pub(crate) fn common_type(
 ) -> Result<PgType, BindError> {
     // 1. All of one type, not unknown.
     let first = inputs.first().copied();
-    if let Some(first) = first {
-        if inputs.iter().all(|t| t.oid == first.oid) && first.oid != types::UNKNOWN {
-            return Ok(first);
-        }
+    if let Some(first) = first
+        && inputs.iter().all(|t| t.oid == first.oid)
+        && first.oid != types::UNKNOWN
+    {
+        return Ok(first);
     }
     // 2. All unknown: text. Else the unknown inputs are ignored below.
     let known: Vec<PgType> = inputs

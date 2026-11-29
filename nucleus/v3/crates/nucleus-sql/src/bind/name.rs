@@ -40,7 +40,7 @@ pub(crate) fn identifier(id: &Ident, notices: &mut Vec<Notice>) -> String {
 
 /// §2.1's length rule, with its NOTICE.
 pub(crate) fn truncate_identifier(name: String, notices: &mut Vec<Notice>) -> String {
-    if name.len() <= NAMEDATALEN - 1 {
+    if name.len() < NAMEDATALEN {
         return name;
     }
     let mut cut = NAMEDATALEN - 1;
@@ -184,12 +184,10 @@ pub fn effective_path(input: &BindInput<'_>) -> Vec<SchemaId> {
             path.push(schema);
         }
     }
-    if !names_pg_catalog {
-        if let Some(pg_catalog) = input.catalog.namespace("pg_catalog") {
-            let mut full = vec![pg_catalog];
-            full.extend(path);
-            return full;
-        }
+    if !names_pg_catalog && let Some(pg_catalog) = input.catalog.namespace("pg_catalog") {
+        let mut full = vec![pg_catalog];
+        full.extend(path);
+        return full;
     }
     path
 }

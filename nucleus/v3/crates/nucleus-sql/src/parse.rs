@@ -550,10 +550,10 @@ pub fn operator_depth(tokens: &[TokenWithSpan]) -> usize {
                 }
             }
             Kind::Open(bracket) => {
-                if bracket == Bracket::Square {
-                    if let Some(top) = stack.last_mut() {
-                        top.segment_operators += 1;
-                    }
+                if bracket == Bracket::Square
+                    && let Some(top) = stack.last_mut()
+                {
+                    top.segment_operators += 1;
                 }
                 stack.push(Group::default());
                 brackets.push(bracket);
@@ -566,10 +566,10 @@ pub fn operator_depth(tokens: &[TokenWithSpan]) -> usize {
                 if brackets.last() == Some(&bracket) {
                     brackets.pop();
                     close_group(&mut stack);
-                    if bracket == Bracket::Square {
-                        if let Some(top) = stack.last_mut() {
-                            top.segment_operators += 1;
-                        }
+                    if bracket == Bracket::Square
+                        && let Some(top) = stack.last_mut()
+                    {
+                        top.segment_operators += 1;
                     }
                 }
                 // A closing token that closes no group is skipped; the parser reports it.
@@ -580,9 +580,10 @@ pub fn operator_depth(tokens: &[TokenWithSpan]) -> usize {
                 }
             }
             Kind::Case => {
-                let mut group = Group::default();
-                group.is_case = true;
-                stack.push(group);
+                stack.push(Group {
+                    is_case: true,
+                    ..Group::default()
+                });
             }
             Kind::End => {
                 if stack.len() > 1 && stack[stack.len() - 1].is_case {
@@ -591,10 +592,8 @@ pub fn operator_depth(tokens: &[TokenWithSpan]) -> usize {
             }
             Kind::Divider => {
                 let is_case = stack.last().is_some_and(|g| g.is_case);
-                if is_case {
-                    if let Some(top) = stack.last_mut() {
-                        top.close_segment();
-                    }
+                if is_case && let Some(top) = stack.last_mut() {
+                    top.close_segment();
                 }
             }
             Kind::Semi => {

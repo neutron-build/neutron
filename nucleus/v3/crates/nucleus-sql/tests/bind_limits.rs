@@ -6,6 +6,9 @@
 //! made and dropped on a 2 MiB one. An overflow ends the process, which
 //! fails the run.
 
+// Test code: its helpers may unwrap and panic (PLAN-v3 §6.1).
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 mod support;
 
 use nucleus_sql::{BindInput, Head, Parsed, PgDialect, parse};

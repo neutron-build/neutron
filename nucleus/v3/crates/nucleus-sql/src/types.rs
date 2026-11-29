@@ -446,6 +446,13 @@ fn interval_fields(range: i32) -> Option<&'static str> {
     const HOUR: i32 = 8;
     const MINUTE: i32 = 16;
     const SECOND: i32 = 32;
+    const YEAR_TO_MONTH: i32 = YEAR | MONTH;
+    const DAY_TO_HOUR: i32 = DAY | HOUR;
+    const DAY_TO_MINUTE: i32 = DAY | HOUR | MINUTE;
+    const DAY_TO_SECOND: i32 = DAY | HOUR | MINUTE | SECOND;
+    const HOUR_TO_MINUTE: i32 = HOUR | MINUTE;
+    const HOUR_TO_SECOND: i32 = HOUR | MINUTE | SECOND;
+    const MINUTE_TO_SECOND: i32 = MINUTE | SECOND;
     Some(match range {
         YEAR => "year",
         MONTH => "month",
@@ -453,13 +460,13 @@ fn interval_fields(range: i32) -> Option<&'static str> {
         HOUR => "hour",
         MINUTE => "minute",
         SECOND => "second",
-        YEAR | MONTH => "year to month",
-        DAY | HOUR => "day to hour",
-        DAY | HOUR | MINUTE => "day to minute",
-        DAY | HOUR | MINUTE | SECOND => "day to second",
-        HOUR | MINUTE => "hour to minute",
-        HOUR | MINUTE | SECOND => "hour to second",
-        MINUTE | SECOND => "minute to second",
+        YEAR_TO_MONTH => "year to month",
+        DAY_TO_HOUR => "day to hour",
+        DAY_TO_MINUTE => "day to minute",
+        DAY_TO_SECOND => "day to second",
+        HOUR_TO_MINUTE => "hour to minute",
+        HOUR_TO_SECOND => "hour to second",
+        MINUTE_TO_SECOND => "minute to second",
         _ => return None,
     })
 }
@@ -1143,14 +1150,14 @@ pub(crate) fn written_word(dt: &DataType) -> String {
         Boolean => s("boolean"),
         Date => s("date"),
         Date32 => s("date32"),
-        Time(f0, f1) => match f1 {
+        Time(_f0, f1) => match f1 {
             TimezoneInfo::Tz => s("timetz"),
             TimezoneInfo::WithTimeZone => s("zone"),
             TimezoneInfo::None | TimezoneInfo::WithoutTimeZone => s("time"),
         },
         Datetime(..) => s("datetime"),
         Datetime64(..) => s("datetime64"),
-        Timestamp(f0, f1) => match f1 {
+        Timestamp(_f0, f1) => match f1 {
             TimezoneInfo::Tz => s("timestamptz"),
             TimezoneInfo::WithTimeZone => s("zone"),
             TimezoneInfo::None | TimezoneInfo::WithoutTimeZone => s("timestamp"),
@@ -1213,7 +1220,7 @@ fn array_element_word(def: &sqlparser::ast::ArrayElemTypeDef) -> &DataType {
 pub(crate) fn type_has_collation(dt: &DataType) -> bool {
     match written(dt) {
         Written::Outside(spelling) => spelling.ends_with(" COLLATE"),
-        Written::Array(def) => array_element_type(def).is_ok_and(|elem| type_has_collation(elem)),
+        Written::Array(def) => array_element_type(def).is_ok_and(type_has_collation),
         _ => false,
     }
 }

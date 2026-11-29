@@ -35,16 +35,16 @@ impl Binder<'_> {
         self.output_clause = Clause::SelectList;
         let bound = self.bind_query(query)?;
         let outputs = bound.outputs.clone();
-        self.finish_statement(
-            StatementKind::Select,
-            Some(bound),
-            None,
-            Vec::new(),
+        self.finish_statement(StatementParts {
+            kind: StatementKind::Select,
+            query: Some(bound),
+            where_clause: None,
+            returning: Vec::new(),
             outputs,
-            None,
-            None,
-            None,
-        )
+            insert: None,
+            update: None,
+            delete: None,
+        })
     }
 
     /// An INSERT (§3.8).
@@ -178,16 +178,16 @@ impl Binder<'_> {
             conflict,
         };
         self.pop_level();
-        self.finish_statement(
-            StatementKind::Insert,
+        self.finish_statement(StatementParts {
+            kind: StatementKind::Insert,
             query,
-            None,
+            where_clause: None,
             returning,
             outputs,
-            Some(insert),
-            None,
-            None,
-        )
+            insert: Some(insert),
+            update: None,
+            delete: None,
+        })
     }
 
     /// One value of a VALUES row (§3.8): `DEFAULT` is the column's default;
@@ -396,16 +396,16 @@ impl Binder<'_> {
             from,
         };
         self.pop_level();
-        self.finish_statement(
-            StatementKind::Update,
-            None,
+        self.finish_statement(StatementParts {
+            kind: StatementKind::Update,
+            query: None,
             where_clause,
             returning,
             outputs,
-            None,
-            Some(bound),
-            None,
-        )
+            insert: None,
+            update: Some(bound),
+            delete: None,
+        })
     }
 
     /// A DELETE (§3.8).
@@ -442,16 +442,16 @@ impl Binder<'_> {
             using,
         };
         self.pop_level();
-        self.finish_statement(
-            StatementKind::Delete,
-            None,
+        self.finish_statement(StatementParts {
+            kind: StatementKind::Delete,
+            query: None,
             where_clause,
             returning,
             outputs,
-            None,
-            None,
-            Some(bound),
-        )
+            insert: None,
+            update: None,
+            delete: Some(bound),
+        })
     }
 
     /// A WHERE clause of UPDATE or DELETE, coerced to boolean (§3.7).
@@ -516,32 +516,22 @@ impl Binder<'_> {
     }
 
     /// The statement: every parameter determined (§3.3), and what §1.1 lists.
-    fn finish_statement(
-        self,
-        kind: StatementKind,
-        query: Option<crate::statement::BoundQuery>,
-        where_clause: Option<Expr>,
-        returning: Vec<BoundItem>,
-        outputs: Vec<OutputColumn>,
-        insert: Option<BoundInsert>,
-        update: Option<BoundUpdate>,
-        delete: Option<Delete>,
-    ) -> Result<BoundStatement, BindError> {
+    fn finish_statement(self, parts: StatementParts) -> Result<BoundStatement, BindError> {
         for (index, oid) in self.param_types.iter().enumerate() {
             if *oid == 0 {
                 return Err(BindError::UndeterminedParameter(index + 1));
             }
         }
         Ok(BoundStatement {
-            kind,
+            kind: parts.kind,
             range_table: self.rte,
-            query,
-            where_clause,
-            returning,
-            outputs,
-            insert,
-            update,
-            delete,
+            query: parts.query,
+            where_clause: parts.where_clause,
+            returning: parts.returning,
+            outputs: parts.outputs,
+            insert: parts.insert,
+            update: parts.update,
+            delete: parts.delete,
             param_types: self.param_types,
             notices: self.notices,
             effective_path: self.path,
@@ -550,6 +540,18 @@ impl Binder<'_> {
             search_path: self.input.search_path.to_owned(),
         })
     }
+}
+
+/// What the statement's parts are, before they become a [`BoundStatement`].
+struct StatementParts {
+    kind: StatementKind,
+    query: Option<crate::statement::BoundQuery>,
+    where_clause: Option<Expr>,
+    returning: Vec<BoundItem>,
+    outputs: Vec<OutputColumn>,
+    insert: Option<BoundInsert>,
+    update: Option<BoundUpdate>,
+    delete: Option<Delete>,
 }
 
 /// Keep the module's imports to what it uses.

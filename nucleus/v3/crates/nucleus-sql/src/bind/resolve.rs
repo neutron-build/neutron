@@ -12,7 +12,7 @@
 
 use sqlparser::ast::{BinaryOperator, ObjectName, UnaryOperator};
 
-use crate::bind::name::{self, NameParts, Target};
+use crate::bind::name::{self, Target};
 use crate::bind::{Binder, coerce};
 use crate::catalog::{CatalogId, FuncRef};
 use crate::error::BindError;
@@ -181,7 +181,7 @@ fn select_candidate(b: &Binder<'_>, candidates: Vec<Candidate>, inputs: &[u32]) 
         }
     }
     // e. Unknown arguments: the category at each such position.
-    if inputs.iter().any(|&i| i == types::UNKNOWN) {
+    if inputs.contains(&types::UNKNOWN) {
         let before = alive.clone();
         let mut selected: Vec<char> = Vec::new();
         for (i, &input) in inputs.iter().enumerate() {
@@ -234,32 +234,27 @@ fn select_candidate(b: &Binder<'_>, candidates: Vec<Candidate>, inputs: &[u32]) 
             .copied()
             .filter(|&i| i != types::UNKNOWN)
             .collect();
-        if let Some(&first) = known.first() {
-            if known.iter().all(|&k| k == first) {
-                let passing: Vec<Candidate> = alive
-                    .into_iter()
-                    .filter(|c| {
-                        inputs.iter().enumerate().all(|(i, &input)| {
-                            input != types::UNKNOWN
-                                || c.args[i] == types::ANY
-                                || coerce::can_coerce(
-                                    b,
-                                    first,
-                                    c.args[i],
-                                    coerce::Context::Implicit,
-                                )
-                        })
+        if let Some(&first) = known.first()
+            && known.iter().all(|&k| k == first)
+        {
+            let passing: Vec<Candidate> = alive
+                .into_iter()
+                .filter(|c| {
+                    inputs.iter().enumerate().all(|(i, &input)| {
+                        input != types::UNKNOWN
+                            || c.args[i] == types::ANY
+                            || coerce::can_coerce(b, first, c.args[i], coerce::Context::Implicit)
                     })
-                    .collect();
-                if passing.len() == 1 {
-                    return passing
-                        .into_iter()
-                        .next()
-                        .map(|c| Pick::One(c.resolved))
-                        .unwrap_or(Pick::NotFound);
-                }
-                return Pick::Ambiguous;
+                })
+                .collect();
+            if passing.len() == 1 {
+                return passing
+                    .into_iter()
+                    .next()
+                    .map(|c| Pick::One(c.resolved))
+                    .unwrap_or(Pick::NotFound);
             }
+            return Pick::Ambiguous;
         }
         return if alive.len() == 1 {
             alive
@@ -317,7 +312,7 @@ pub(crate) fn resolve_operator(
         arity,
     );
     let _ = &mut rows;
-    let text = operator_text(name, &inputs);
+    let text = operator_text(name, inputs);
     if rows.is_empty() {
         return Err(if had_any {
             crate::bind::not_supported(format!(
@@ -353,7 +348,7 @@ pub(crate) fn resolve_operator(
             return Ok(exact);
         }
     }
-    match select_candidate(b, candidates, &inputs) {
+    match select_candidate(b, candidates, inputs) {
         Pick::One(one) => Ok(one),
         Pick::NotFound => Err(BindError::OperatorNotFound(text)),
         Pick::Ambiguous => Err(BindError::OperatorNotUnique(text)),
@@ -443,7 +438,6 @@ pub(crate) fn binary_name(op: &BinaryOperator) -> String {
 
 /// A prefix operator's name as PG17's `pg_operator` has it.
 pub(crate) fn unary_name(op: &UnaryOperator) -> &'static str {
-    use UnaryOperator::*;
     match op {
         UnaryOperator::Not => "NOT",
         UnaryOperator::Minus => "-",
@@ -539,29 +533,30 @@ pub(crate) fn resolve_function(
             BindError::FunctionNotFound(text)
         });
     }
-    let mut candidates: Vec<Candidate> = rows
+    let candidates: Vec<Candidate> = rows
         .into_iter()
         .map(|(args, resolved)| Candidate { args, resolved })
         .collect();
     // Step 2: an exact match; unknown never finds one.
-    if !inputs.iter().any(|&i| i == types::UNKNOWN) {
-        if let Some(found) = candidates
+    if !inputs.contains(&types::UNKNOWN)
+        && let Some(found) = candidates
             .iter()
             .find(|c| c.args == inputs)
             .map(|c| c.resolved.clone())
-        {
-            return Ok(Some(found));
-        }
+    {
+        return Ok(Some(found));
     }
     // Step 3: the function-style cast.
-    if !star && args.len() == 1 && parts.parts.len() == 1 {
-        if let Some(to) = b.type_name_oid(&parts.parts[0]) {
-            let arg = &args[0];
-            let is_string_constant = arg.ty.oid == types::UNKNOWN
-                && matches!(&arg.head, crate::statement::Head::Const { text: Some(_) });
-            if is_string_constant || relabel_path(b, arg.ty.oid, to) {
-                return Ok(None);
-            }
+    if !star
+        && args.len() == 1
+        && parts.parts.len() == 1
+        && let Some(to) = b.type_name_oid(&parts.parts[0])
+    {
+        let arg = &args[0];
+        let is_string_constant = arg.ty.oid == types::UNKNOWN
+            && matches!(&arg.head, crate::statement::Head::Const { text: Some(_) });
+        if is_string_constant || relabel_path(b, arg.ty.oid, to) {
+            return Ok(None);
         }
     }
     match select_candidate(b, candidates, &inputs) {

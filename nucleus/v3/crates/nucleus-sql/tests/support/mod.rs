@@ -26,6 +26,11 @@
 //!   a set of attribute numbers; a role's own entry wins over `PUBLIC`'s.
 //!   `postgres` answers true to every `privilege` and `usage` call.
 
+// Test code: the double may unwrap and panic on a malformed fixture, and a
+// test helper is used by some test files only (PLAN-v3 §6.1: "Tests may
+// unwrap/expect/panic; the engine may not").
+#![allow(dead_code, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use std::collections::HashMap;
 
 use nucleus_sql::{
@@ -121,7 +126,7 @@ fn type_by_regtype(name: &str) -> Option<u32> {
         other => {
             return other
                 .strip_suffix("[]")
-                .and_then(|elem| type_by_regtype(elem))
+                .and_then(type_by_regtype)
                 .map(|elem| {
                     TYPE_ARRAYS
                         .iter()
@@ -183,7 +188,7 @@ fn type_rows() -> Vec<TypeRow> {
 fn type_by_typname(name: &str) -> u32 {
     TYPE_NAMES
         .iter()
-        .find(|(oid, n)| *n == name)
+        .find(|(_oid, n)| *n == name)
         .map(|(oid, _)| *oid)
         .unwrap_or_else(|| panic!("typname {name}"))
 }
@@ -199,7 +204,7 @@ fn parse_function(text: &str) -> Option<(String, Vec<u32>)> {
     } else {
         args_text
             .split(',')
-            .map(|a| type_by_regtype(a))
+            .map(type_by_regtype)
             .collect::<Option<Vec<_>>>()?
     };
     Some((name, args))
@@ -238,7 +243,7 @@ impl MemCatalog {
                     Vec::new()
                 } else {
                     f[5].split(',')
-                        .map(|a| type_by_regtype(a))
+                        .map(type_by_regtype)
                         .collect::<Option<Vec<_>>>()
                         .unwrap()
                 };

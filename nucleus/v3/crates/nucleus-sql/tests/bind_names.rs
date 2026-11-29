@@ -5,6 +5,9 @@
 //! exactly: the output columns' names and types, the binding of the
 //! reference the pair names, or the SQLSTATE, message, DETAIL and HINT.
 
+// Test code: its helpers may unwrap and panic (PLAN-v3 §6.1).
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 mod support;
 
 use nucleus_sql::{Head, RteKind};

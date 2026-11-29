@@ -353,7 +353,7 @@ impl<'a> Binder<'a> {
         }
     }
 
-    fn bind_statement(mut self, statement: &Statement) -> Result<BoundStatement, BindError> {
+    fn bind_statement(self, statement: &Statement) -> Result<BoundStatement, BindError> {
         match statement {
             Statement::Query(query) => self.bind_query_statement(query),
             Statement::Insert(insert) => self.bind_insert(insert),

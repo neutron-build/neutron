@@ -28,22 +28,6 @@ use crate::statement::{
 };
 use crate::types;
 
-/// A query with nothing in it.
-pub(crate) fn empty_query() -> BoundQuery {
-    BoundQuery {
-        body: SetExpr::Values(BoundValues {
-            rows: Vec::new(),
-            outputs: Vec::new(),
-        }),
-        outputs: Vec::new(),
-        order_by: Vec::new(),
-        limit: None,
-        offset: None,
-        with_ties: false,
-        locks: Vec::new(),
-    }
-}
-
 /// The name of a set operation as the errors write it.
 fn operator_name(op: &SetOperator) -> &'static str {
     match op {
@@ -142,11 +126,11 @@ impl Binder<'_> {
         if let SetExpr::Select(select) = &mut body {
             order_by = std::mem::take(&mut select.order_by);
         }
-        if let Some(items) = order_items {
-            if !matches!(body, SetExpr::Select(_)) {
-                for item in items {
-                    order_by.push(self.bind_output_order(&body, item)?);
-                }
+        if let Some(items) = order_items
+            && !matches!(body, SetExpr::Select(_))
+        {
+            for item in items {
+                order_by.push(self.bind_output_order(&body, item)?);
             }
         }
         // LIMIT, OFFSET and FETCH (§3.7).
@@ -423,7 +407,7 @@ impl Binder<'_> {
                     }),
                 );
                 coerce_set_outputs(self, &mut right, &common, operator_name(op))?;
-                step.right = Box::new(right);
+                *step.right = right;
             }
             coerce_set_outputs(self, &mut right, &common, operator_name(op))?;
             rest.push(SetOp {
@@ -1059,8 +1043,14 @@ impl Binder<'_> {
                 Ok(item)
             }
             TableFactor::Derived {
-                subquery, alias, ..
+                lateral,
+                subquery,
+                alias,
+                ..
             } => {
+                if *lateral {
+                    return Err(not_supported("LATERAL"));
+                }
                 // A subquery in FROM never sees its siblings (§2.4).
                 self.barriers.push(self.level());
                 self.push_level();
@@ -1093,8 +1083,7 @@ impl Binder<'_> {
                 alias: None,
             } => self.bind_table_with_joins(table_with_joins),
             TableFactor::NestedJoin { alias: Some(_), .. } => Err(not_supported("aliased joins")),
-            TableFactor::Function { lateral: true, .. }
-            | TableFactor::Derived { lateral: true, .. } => Err(not_supported("LATERAL")),
+            TableFactor::Function { lateral: true, .. } => Err(not_supported("LATERAL")),
             TableFactor::TableFunction { .. }
             | TableFactor::UNNEST { .. }
             | TableFactor::Function { .. } => Err(not_supported("set-returning functions in FROM")),
@@ -1173,10 +1162,10 @@ impl Binder<'_> {
             RelationKind::Sequence => return Err(not_supported("sequences")),
             RelationKind::Table => {}
         }
-        if let Some(alias) = alias {
-            if !alias.columns.is_empty() || alias.at.is_some() {
-                return Err(not_supported("column aliases"));
-            }
+        if let Some(alias) = alias
+            && (!alias.columns.is_empty() || alias.at.is_some())
+        {
+            return Err(not_supported("column aliases"));
         }
         let exposed = match alias {
             Some(alias) => crate::bind::name::identifier(&alias.name, &mut self.notices),
@@ -1341,11 +1330,9 @@ impl Binder<'_> {
                 Head::Func(head) if head.aggregate && head.level == level => continue,
                 Head::Column {
                     rte, attno, name, ..
-                } => {
-                    if self.rte[*rte].level == level && !group_columns.contains(&(*rte, *attno)) {
-                        let relation = self.rte[*rte].exposed.clone().unwrap_or_default();
-                        return Err(BindError::Ungrouped(format!("{relation}.{name}")));
-                    }
+                } if self.rte[*rte].level == level && !group_columns.contains(&(*rte, *attno)) => {
+                    let relation = self.rte[*rte].exposed.clone().unwrap_or_default();
+                    return Err(BindError::Ungrouped(format!("{relation}.{name}")));
                 }
                 _ => {}
             }
@@ -1468,15 +1455,13 @@ pub(crate) fn coerce_query_to_columns(
     query: &mut BoundQuery,
     targets: &[(PgType, String)],
 ) -> Result<(), BindError> {
-    let mut position = 0usize;
-    coerce_body_to_columns(b, &mut query.body, targets, &mut position)
+    coerce_body_to_columns(b, &mut query.body, targets)
 }
 
 fn coerce_body_to_columns(
     b: &mut Binder<'_>,
     body: &mut SetExpr,
     targets: &[(PgType, String)],
-    position: &mut usize,
 ) -> Result<(), BindError> {
     let one = |b: &mut Binder<'_>, expr: &mut Expr, ty: PgType, name: &str| {
         let moved = std::mem::replace(expr, Expr::placeholder());
@@ -1508,7 +1493,7 @@ fn coerce_body_to_columns(
                 output.r#type = *ty;
             }
         }
-        SetExpr::Query(query) => coerce_body_to_columns(b, &mut query.body, targets, position)?,
+        SetExpr::Query(query) => coerce_body_to_columns(b, &mut query.body, targets)?,
         SetExpr::SetOperation { .. } => {
             let types: Vec<PgType> = targets.iter().map(|(ty, _)| *ty).collect();
             coerce_set_outputs(b, body, &types, "INSERT")?;

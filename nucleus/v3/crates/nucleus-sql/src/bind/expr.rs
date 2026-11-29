@@ -215,13 +215,11 @@ impl Binder<'_> {
             op: UnaryOperator::Minus,
             expr,
         } = node
+            && let AExpr::Value(value) = expr.as_ref()
+            && let Value::Number(text, false) = &value.value
         {
-            if let AExpr::Value(value) = expr.as_ref() {
-                if let Value::Number(text, false) = &value.value {
-                    let (ty, text) = types::number_literal(text, true);
-                    return Ok(Expr::leaf(ty, Head::Const { text: Some(text) }));
-                }
-            }
+            let (ty, text) = types::number_literal(text, true);
+            return Ok(Expr::leaf(ty, Head::Const { text: Some(text) }));
         }
         let mut chain = Vec::new();
         let mut current = node;
@@ -460,7 +458,7 @@ impl Binder<'_> {
     /// Bind a node that ends a chain.
     fn bind_leaf(&mut self, node: &AExpr, clause: Clause) -> Result<Expr, BindError> {
         match node {
-            AExpr::Identifier(id) => self.resolve_column(&[id.clone()], clause),
+            AExpr::Identifier(id) => self.resolve_column(std::slice::from_ref(id), clause),
             AExpr::CompoundIdentifier(parts) => self.resolve_column(parts, clause),
             AExpr::Value(value) => self.bind_value(value),
             AExpr::TypedString(typed) => {

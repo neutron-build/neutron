@@ -941,18 +941,16 @@ impl BoundStatement {
             .insert
             .as_ref()
             .and_then(|insert| insert.conflict.as_ref())
-        {
-            if let ConflictAction::DoUpdate {
+            && let ConflictAction::DoUpdate {
                 assignments,
                 where_clause,
             } = &conflict.action
-            {
-                for assignment in assignments {
-                    visit_with_subqueries(&assignment.value, f);
-                }
-                if let Some(expr) = where_clause {
-                    visit_with_subqueries(expr, f);
-                }
+        {
+            for assignment in assignments {
+                visit_with_subqueries(&assignment.value, f);
+            }
+            if let Some(expr) = where_clause {
+                visit_with_subqueries(expr, f);
             }
         }
     }

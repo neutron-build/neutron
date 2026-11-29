@@ -245,10 +245,10 @@ fn check_query(query: &Query) -> Result<(), BindError> {
         }
         Some(LimitClause::OffsetCommaLimit { .. }) => return Err(refuse("LIMIT offset, count")),
     }
-    if let Some(fetch) = &query.fetch {
-        if let Some(quantity) = &fetch.quantity {
-            check_expr(quantity)?;
-        }
+    if let Some(fetch) = &query.fetch
+        && let Some(quantity) = &fetch.quantity
+    {
+        check_expr(quantity)?;
     }
     for lock in &query.locks {
         if let Some(name) = &lock.of {
@@ -337,7 +337,7 @@ fn check_select(select: &Select) -> Result<(), BindError> {
     match &select.group_by {
         GroupByExpr::All(_) => return Err(refuse("GROUP BY ALL")),
         GroupByExpr::Expressions(exprs, modifiers) => {
-            for modifier in modifiers {
+            if let Some(modifier) = modifiers.iter().next() {
                 return Err(match modifier {
                     sqlparser::ast::GroupByWithModifier::Rollup => refuse("GROUP BY WITH ROLLUP"),
                     sqlparser::ast::GroupByWithModifier::Cube => refuse("GROUP BY WITH CUBE"),
@@ -462,7 +462,7 @@ fn check_table_with_joins(item: &sqlparser::ast::TableWithJoins) -> Result<(), B
             JoinOperator::ArrayJoin
             | JoinOperator::LeftArrayJoin
             | JoinOperator::InnerArrayJoin => Err(refuse("ARRAY JOIN")),
-        };
+        }?;
     }
     Ok(())
 }
@@ -549,7 +549,7 @@ fn check_table_factor(factor: &TableFactor) -> Result<(), BindError> {
             alias,
             sample,
         } => {
-            if let Some(_) = sample {
+            if sample.is_some() {
                 return Err(refuse("TABLESAMPLE"));
             }
             if *lateral {
@@ -831,7 +831,7 @@ fn check_expr(root: &Expr) -> Result<(), BindError> {
             Expr::Lambda(_) => return Err(refuse("lambda functions")),
             Expr::MemberOf(_) => return Err(refuse("MEMBER OF")),
             Expr::CompoundFieldAccess { access_chain, .. } => {
-                for access in access_chain {
+                if let Some(access) = access_chain.iter().next() {
                     match access {
                         sqlparser::ast::AccessExpr::Subscript(_) => {
                             return Err(refuse("subscripts"));
@@ -906,7 +906,7 @@ fn check_function(function: &sqlparser::ast::Function) -> Result<(), BindError> 
             if list.duplicate_treatment == Some(sqlparser::ast::DuplicateTreatment::All) {
                 // `ALL` inside a call is the default; the binder records only DISTINCT.
             }
-            for clause in &list.clauses {
+            if let Some(clause) = list.clauses.first() {
                 return Err(match clause {
                     FunctionArgumentClause::IgnoreOrRespectNulls(_) => refuse("IGNORE NULLS"),
                     FunctionArgumentClause::Where(_) => refuse("FILTER"),
