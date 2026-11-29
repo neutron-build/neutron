@@ -755,8 +755,7 @@ impl Binder<'_> {
                 Clause::SelectList,
                 level,
             );
-            let mut name = name;
-            crate::bind::name::truncate_identifier(std::mem::take(&mut name), &mut self.notices);
+            let name = crate::bind::name::truncate_identifier(name, &mut self.notices);
             outputs.push(OutputColumn {
                 name,
                 r#type: ty,

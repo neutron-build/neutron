@@ -47,7 +47,7 @@ pub mod bind;
 pub use bind::{BindInput, effective_path};
 pub use catalog::{
     CastContext, CastRow, Catalog, CatalogId, Column, Const, FuncRef, FunctionRow, InputError,
-    Object, PgType, Privilege, Relation, RelationKind, SchemaId, TypeRow,
+    Object, OperatorRow, PgType, Privilege, Relation, RelationKind, SchemaId, TypeRow,
 };
 pub use error::{BindError, ErrorParts, Notice, Severity};
 pub use parse::{Parsed, PgDialect, parse};

@@ -1,0 +1,680 @@
+//! The in-memory catalog double (card C-2a, Work 4, D-8; docs/C-2-binder.md §6).
+//!
+//! One catalog serves every test. It is built from `pg17_fixture.tsv`, PG
+//! 17.11's `pg_type`, `pg_cast`, `pg_operator` and `pg_proc` rows, copied
+//! byte for byte with the query that produced them (`pg17_catalog.sql`), and
+//! from §6's fixture: the schemas, relations, one sequence, five functions,
+//! the roles and their grants.
+//!
+//! What is the double's own, and why:
+//! - **Schemas.** `public`, `s2`, `ps`, `r2` and `pg_catalog` take ids above
+//!   60000 (T-6); so do the five `public` functions and the sequence.
+//! - **Zero-argument functions.** The committed rows hold none: the
+//!   extraction's row is NULL for a function without arguments, because
+//!   `string_agg` over an empty set is NULL (ESCALATE in this card's RESULT).
+//!   §2.5 and §3.5's pairs need `now()` and `count()`, so the double adds
+//!   PG17's rows for them (`now` 1299, `timestamptz`; `count()` 2140, an
+//!   aggregate of `bigint`) with the argument types the extraction would
+//!   have given: none.
+//! - **Types outside §3.1.** `bpchar`, `name` and `oid` are added as type
+//!   rows, so that §3.1's sentence for a type the catalog has outside the set
+//!   can be run; the binder refuses a value of any of them.
+//! - **`input`.** It validates what §3.3 and §3.7's pairs reach (integer,
+//!   boolean, date, timestamptz, uuid) with the doc's messages, and accepts
+//!   the other literals of §2 to §4 as they are written.
+//! - **Grants** are stored per (role, object, privilege): on a table, or on
+//!   a set of attribute numbers; a role's own entry wins over `PUBLIC`'s.
+//!   `postgres` answers true to every `privilege` and `usage` call.
+
+use std::collections::HashMap;
+
+use nucleus_sql::{
+    CastContext, CastRow, Catalog, CatalogId, Column, Const, FuncRef, FunctionRow, InputError, Object, PgType,
+    Privilege, Relation, RelationKind, SchemaId, TypeRow,
+};
+
+/// The committed rows, as the author extracted them.
+const FIXTURE: &str = include_str!("pg17_fixture.tsv");
+
+/// The committed query.
+#[allow(dead_code)]
+const QUERY: &str = include_str!("pg17_catalog.sql");
+
+/// `pg_catalog`.
+pub const PG_CATALOG: u64 = 60_005;
+/// `public`.
+pub const PUBLIC: u64 = 60_001;
+/// `s2`.
+pub const S2: u64 = 60_002;
+/// `ps`.
+pub const PS: u64 = 60_003;
+/// `r2`.
+pub const R2: u64 = 60_004;
+
+/// A grant: on the relation itself, or on a set of its columns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Grant {
+    /// The privilege on the whole relation.
+    Table,
+    /// The privilege on these attribute numbers.
+    Columns(Vec<u16>),
+}
+
+/// The in-memory catalog double.
+#[derive(Debug, Clone)]
+pub struct MemCatalog {
+    schemas: Vec<(&'static str, SchemaId)>,
+    types: Vec<TypeRow>,
+    relations: HashMap<SchemaId, Vec<(String, Relation)>>,
+    functions: Vec<(SchemaId, FunctionRow)>,
+    operators: Vec<(SchemaId, OperatorTypeRow)>,
+    casts: HashMap<(u32, u32), CastRow>,
+    grants: HashMap<(String, String, Privilege), Option<Grant>>,
+    usage: HashMap<(String, u64), bool>,
+    version: u64,
+}
+
+/// Keep the operator rows as the trait gives them.
+type OperatorTypeRow = nucleus_sql::OperatorRow;
+
+/// PG17's OIDs for the types a function text or a cast row names, by the
+/// spelling `regtype` gives them.
+fn type_by_regtype(name: &str) -> Option<u32> {
+    Some(match name.trim() {
+        "boolean" => 16,
+        "smallint" => 21,
+        "integer" => 23,
+        "bigint" => 20,
+        "real" => 700,
+        "double precision" => 701,
+        "numeric" => 1700,
+        "text" => 25,
+        "character varying" => 1043,
+        "bytea" => 17,
+        "date" => 1082,
+        "time without time zone" => 1083,
+        "timestamp without time zone" => 1114,
+        "timestamp with time zone" => 1184,
+        "interval" => 1186,
+        "uuid" => 2950,
+        "jsonb" => 3802,
+        "\"any\"" => 2276,
+        "anyarray" => 2277,
+        "anyelement" => 2283,
+        "anynonarray" => 2776,
+        "anyenum" => 3500,
+        "anyrange" => 3831,
+        "anymultirange" => 4537,
+        "anycompatible" => 5077,
+        "anycompatiblearray" => 5078,
+        "anycompatiblenonarray" => 5079,
+        "anycompatiblerange" => 5080,
+        "anycompatiblemultirange" => 4538,
+        "name" => 19,
+        "oid" => 26,
+        "\"char\"" => 18,
+        "money" => 790,
+        "bit" => 1560,
+        "time with time zone" => 1266,
+        "regclass" => 2205,
+        "xml" => 142,
+        other => {
+            return other
+                .strip_suffix("[]")
+                .and_then(|elem| type_by_regtype(elem))
+                .map(|elem| TYPE_ARRAYS.iter().find(|(e, _)| *e == elem).map(|(_, a)| *a).unwrap_or(0));
+        }
+    })
+}
+
+const TYPE_ARRAYS: &[(u32, u32)] = &[
+    (16, 1000),
+    (21, 1005),
+    (23, 1007),
+    (20, 1016),
+    (700, 1021),
+    (701, 1022),
+    (1700, 1231),
+    (25, 1009),
+    (1043, 1015),
+    (17, 1001),
+    (1082, 1182),
+    (1083, 1183),
+    (1114, 1115),
+    (1184, 1185),
+    (1186, 1187),
+    (2950, 2951),
+    (3802, 3807),
+];
+
+/// The committed type rows plus the double's.
+fn type_rows() -> Vec<TypeRow> {
+    let mut rows = Vec::new();
+    for line in FIXTURE.lines() {
+        if let Some(rest) = line.strip_prefix("type\t") {
+            let fields: Vec<&str> = rest.split('\t').collect();
+            // type: oid, name, array oid, category, preferred, kind.
+            rows.push(TypeRow {
+                oid: fields[0].parse().unwrap(),
+                array_oid: fields[2].parse().unwrap(),
+                category: fields[3].chars().next().unwrap(),
+                preferred: fields[4] == "true",
+            });
+        }
+    }
+    for (oid, array_oid, category) in [(1042u32, 1014u32, 'S'), (19, 1003, 'S'), (26, 1028, 'N')] {
+        rows.push(TypeRow { oid, array_oid, category, preferred: false });
+    }
+    rows
+}
+
+/// A cast row names its types as `pg_type.typname` spells them.
+fn type_by_typname(name: &str) -> u32 {
+    TYPE_NAMES.iter().find(|(oid, n)| *n == name).map(|(oid, _)| *oid).unwrap_or_else(|| panic!("typname {name}"))
+}
+
+/// Split a function text such as `"numeric"(numeric,integer)` into its name
+/// and its argument types.
+fn parse_function(text: &str) -> Option<(String, Vec<u32>)> {
+    let open = text.find('(')?;
+    let name = text[..open].trim_matches('"').to_owned();
+    let args_text = text[open + 1..].strip_suffix(')')?;
+    let args = if args_text.trim().is_empty() {
+        Vec::new()
+    } else {
+        args_text.split(',').map(|a| type_by_regtype(a)).collect::<Option<Vec<_>>>()?
+    };
+    Some((name, args))
+}
+
+impl MemCatalog {
+    /// Build the catalog: the committed rows and §6's fixture.
+    pub fn new() -> MemCatalog {
+        let mut catalog = MemCatalog {
+            schemas: Vec::new(),
+            types: type_rows(),
+            relations: HashMap::new(),
+            functions: Vec::new(),
+            operators: Vec::new(),
+            casts: HashMap::new(),
+            grants: HashMap::new(),
+            usage: HashMap::new(),
+            version: 1,
+        };
+        for (name, id) in [("public", PUBLIC), ("s2", S2), ("ps", PS), ("r2", R2), ("pg_catalog", PG_CATALOG)] {
+            catalog.schemas.push((name, SchemaId(id)));
+        }
+        // The committed rows.
+        let mut functions: Vec<(SchemaId, FunctionRow)> = Vec::new();
+        for line in FIXTURE.lines() {
+            if let Some(rest) = line.strip_prefix("func\t") {
+                let f: Vec<&str> = rest.split('\t').collect();
+                // func: oid, schema, name, kind, nargs, args, result, variadic, has_defaults.
+                let args: Vec<u32> = if f[5].is_empty() {
+                    Vec::new()
+                } else {
+                    f[5].split(',').map(|a| type_by_regtype(a)).collect::<Option<Vec<_>>>().unwrap()
+                };
+                let polymorphic = args.iter().any(|a| nucleus_sql::types::is_polymorphic(*a));
+                functions.push((
+                    SchemaId(PG_CATALOG),
+                    FunctionRow {
+                        id: CatalogId(f[0].parse().unwrap()),
+                        name: f[2].to_owned(),
+                        args,
+                        result: type_by_regtype(f[6]).unwrap(),
+                        aggregate: f[3] == "a",
+                        polymorphic,
+                        variadic: if f[7] == "-" { None } else { type_by_regtype(f[7]) },
+                        has_defaults: f[8] == "true",
+                    },
+                ));
+            }
+        }
+        // The zero-argument rows the extraction lost (this module's doc).
+        for (oid, name, result, aggregate) in [
+            (1299u64, "now", 1184u32, false),
+            (2140, "count", 20, true),
+        ] {
+            functions.push((
+                SchemaId(PG_CATALOG),
+                FunctionRow {
+                    id: CatalogId(oid),
+                    name: name.to_owned(),
+                    args: Vec::new(),
+                    result,
+                    aggregate,
+                    polymorphic: false,
+                    variadic: None,
+                    has_defaults: false,
+                },
+            ));
+        }
+        catalog.functions = functions;
+        for line in FIXTURE.lines() {
+            if let Some(rest) = line.strip_prefix("oper\t") {
+                // oper: oid, schema, name, kind, left, right, result, function.
+                let f: Vec<&str> = rest.split('\t').collect();
+                let arity = if f[3] == "b" { 2 } else { 1 };
+                let (left, right) = if f[3] == "b" {
+                    (Some(type_by_regtype(f[4]).unwrap()), type_by_regtype(f[5]).unwrap())
+                } else {
+                    (None, type_by_regtype(f[5]).unwrap())
+                };
+                let function = catalog.function_ref(f[7]);
+                catalog.operators.push((
+                    SchemaId(PG_CATALOG),
+                    OperatorTypeRow {
+                        id: CatalogId(f[0].parse().unwrap()),
+                        name: f[2].to_owned(),
+                        left,
+                        right,
+                        result: type_by_regtype(f[6]).unwrap(),
+                        function,
+                    },
+                ));
+                let _ = arity;
+            } else if let Some(rest) = line.strip_prefix("cast\t") {
+                // cast: source, target, context, method, function.
+                let f: Vec<&str> = rest.split('\t').collect();
+                let function = if f[4] == "-" { None } else { Some(catalog.function_ref(f[4])) };
+                catalog.casts.insert(
+                    (type_by_typname(f[0]), type_by_typname(f[1])),
+                    CastRow {
+                        context: match f[2] {
+                            "i" => CastContext::Implicit,
+                            "a" => CastContext::Assignment,
+                            "e" => CastContext::Explicit,
+                            other => panic!("cast context {other}"),
+                        },
+                        binary: f[3] == "b",
+                        function,
+                    },
+                );
+            }
+        }
+        catalog.fixture_relations();
+        catalog.fixture_functions();
+        catalog.fixture_grants();
+        catalog
+    }
+
+    /// The function a cast or operator row names: its `FuncRef`.
+    fn function_ref(&self, text: &str) -> FuncRef {
+        let (name, args) = parse_function(text).expect("a function text");
+        for (schema, row) in &self.functions {
+            let _ = schema;
+            if row.name == name && row.args == args {
+                return FuncRef { id: row.id, name: row.name.clone() };
+            }
+        }
+        panic!("no function row for {text}");
+    }
+
+    fn add_relation(&mut self, schema: u64, name: &str, kind: RelationKind, columns: Vec<Column>, unique_sets: Vec<Vec<u16>>) {
+        let id = CatalogId(70_000 + self.relations.values().map(|v| v.len() as u64).sum::<u64>() + 1);
+        self.relations.entry(SchemaId(schema)).or_default().push((
+            name.to_owned(),
+            Relation { id, kind, columns, unique_sets },
+        ));
+    }
+
+    /// §6's relations and the one sequence.
+    fn fixture_relations(&mut self) {
+        let int4 = || PgType::bare(23);
+        let text = || PgType::bare(25);
+        let int8 = || PgType::bare(20);
+        let col = |attno: u16, name: &str, ty: PgType| Column { attno, name: name.to_owned(), r#type: ty, has_default: false };
+        self.add_relation(PUBLIC, "t", RelationKind::Table, vec![col(1, "a", int4()), col(2, "b", text()), col(3, "c", int8())], vec![vec![1]]);
+        self.add_relation(PUBLIC, "u", RelationKind::Table, vec![col(1, "a", int4()), col(2, "d", text())], Vec::new());
+        self.add_relation(
+            PUBLIC,
+            "tv",
+            RelationKind::Table,
+            vec![
+                col(1, "v", PgType::with_typmod(1043, 7)),
+                col(2, "n", PgType::with_typmod(1700, 327686)),
+                col(3, "i", int4()),
+                col(4, "tx", text()),
+            ],
+            Vec::new(),
+        );
+        self.add_relation(PUBLIC, "pt", RelationKind::Table, vec![col(1, "a", int4()), col(2, "b", int4())], Vec::new());
+        self.add_relation(PUBLIC, "cp", RelationKind::Table, vec![col(1, "a", int4()), col(2, "b", int4())], Vec::new());
+        self.add_relation(PUBLIC, "np", RelationKind::Table, vec![col(1, "a", int4())], Vec::new());
+        self.add_relation(PUBLIC, "t2", RelationKind::Table, vec![col(1, "a", int4())], Vec::new());
+        self.add_relation(PUBLIC, "pv", RelationKind::View, vec![col(1, "a", int4())], Vec::new());
+        self.add_relation(PUBLIC, "sq", RelationKind::Sequence, Vec::new(), Vec::new());
+        self.add_relation(S2, "t", RelationKind::Table, vec![col(1, "x", int4())], Vec::new());
+        self.add_relation(S2, "only2", RelationKind::Table, vec![col(1, "y", int4())], Vec::new());
+        self.add_relation(S2, "t2", RelationKind::Table, vec![col(1, "a", int4())], Vec::new());
+        self.add_relation(PS, "x", RelationKind::Table, vec![col(1, "a", int4())], Vec::new());
+        self.add_relation(R2, "t2", RelationKind::Table, vec![col(1, "a", int4())], Vec::new());
+    }
+
+    /// §6's five functions, each returning int4.
+    fn fixture_functions(&mut self) {
+        for (n, name, args) in [
+            (0u64, "f1", vec![]),
+            (1, "ff", vec![20u32]),
+            (2, "ff", vec![1700]),
+            (3, "gg", vec![20, 23]),
+            (4, "gg", vec![23, 20]),
+        ] {
+            self.functions.push((
+                SchemaId(PUBLIC),
+                FunctionRow {
+                    id: CatalogId(61_000 + n),
+                    name: name.to_owned(),
+                    args,
+                    result: 23,
+                    aggregate: false,
+                    polymorphic: false,
+                    variadic: None,
+                    has_defaults: false,
+                },
+            ));
+        }
+    }
+
+    fn grant(&mut self, role: &str, relation: &str, privilege: Privilege, grant: Option<Grant>) {
+        self.grants.insert((role.to_owned(), relation.to_owned(), privilege), grant);
+    }
+
+    /// §6's roles and grants.
+    fn fixture_grants(&mut self) {
+        for role in ["r1", "r2", "r3", "r4", "r5", "r5m", "r6", "r7", "r8", "r9", "r10", "r12", "r13", "r14"] {
+            self.usage.insert((role.to_owned(), PUBLIC), true);
+        }
+        self.usage.insert(("r2".to_owned(), R2), true);
+        self.usage.insert(("r9".to_owned(), PS), true);
+        self.grant("r1", "f1", Privilege::Execute, None);
+        self.grant("r1", "pt", Privilege::Select, Some(Grant::Columns(vec![1])));
+        self.grant("r1", "ps.x", Privilege::Select, Some(Grant::Table));
+        self.grant("r2", "t", Privilege::Select, Some(Grant::Table));
+        for rel in ["u", "tv", "pt", "cp", "np", "t2"] {
+            self.grant("r2", rel, Privilege::Select, Some(Grant::Table));
+        }
+        self.grant("r2", "s2.t", Privilege::Select, Some(Grant::Table));
+        self.grant("r2", "s2.only2", Privilege::Select, Some(Grant::Table));
+        self.grant("r2", "s2.t2", Privilege::Select, Some(Grant::Table));
+        self.grant("r2", "r2.t2", Privilege::Select, Some(Grant::Table));
+        self.grant("r3", "t", Privilege::Select, Some(Grant::Table));
+        self.grant("r3", "cp", Privilege::Select, Some(Grant::Columns(vec![1])));
+        self.grant("r3", "np", Privilege::Insert, Some(Grant::Columns(vec![1])));
+        self.grant("r4", "t", Privilege::Select, Some(Grant::Table));
+        self.grant("r4", "t", Privilege::Update, Some(Grant::Columns(vec![1])));
+        self.grant("r5", "t", Privilege::Select, Some(Grant::Table));
+        self.grant("r5", "u", Privilege::Select, Some(Grant::Columns(vec![2])));
+        self.grant("r5m", "u", Privilege::Select, Some(Grant::Table));
+        self.grant("r5m", "t", Privilege::Select, Some(Grant::Columns(vec![2])));
+        self.grant("r6", "t", Privilege::Insert, Some(Grant::Table));
+        self.grant("r7", "t", Privilege::Insert, Some(Grant::Table));
+        self.grant("r7", "t", Privilege::Update, Some(Grant::Columns(vec![2])));
+        self.grant("r7", "t", Privilege::Select, Some(Grant::Columns(vec![1])));
+        self.grant("r8", "t", Privilege::Insert, Some(Grant::Table));
+        self.grant("r8", "t", Privilege::Select, Some(Grant::Table));
+        self.grant("r10", "t", Privilege::Insert, Some(Grant::Columns(vec![1])));
+        self.grant("r10", "t", Privilege::Update, Some(Grant::Columns(vec![1])));
+        self.grant("r12", "t", Privilege::Insert, Some(Grant::Table));
+        self.grant("r12", "t", Privilege::Update, Some(Grant::Columns(vec![2])));
+        self.grant("r12", "t", Privilege::Select, Some(Grant::Columns(vec![1, 2])));
+        self.grant("r13", "t", Privilege::Insert, Some(Grant::Table));
+        self.grant("r13", "t", Privilege::Update, Some(Grant::Columns(vec![2])));
+        self.grant("r14", "t", Privilege::Delete, Some(Grant::Table));
+    }
+
+    /// The `FuncRef` of a function of that name and argument types.
+    pub fn function(&self, name: &str, args: &[u32]) -> Option<&FunctionRow> {
+        self.functions.iter().map(|(_, row)| row).find(|row| row.name == name && row.args == args)
+    }
+
+    /// The `CastRow` of a pair.
+    pub fn cast_row(&self, source: u32, target: u32) -> Option<&CastRow> {
+        self.casts.get(&(source, target))
+    }
+
+    /// Every cast row the catalog has.
+    pub fn all_casts(&self) -> Vec<((u32, u32), &CastRow)> {
+        let mut rows: Vec<((u32, u32), &CastRow)> = self.casts.iter().map(|(k, v)| (*k, v)).collect();
+        rows.sort_by_key(|(k, _)| *k);
+        rows
+    }
+
+    /// The catalog version (C-2b's mutations raise it).
+    pub fn set_version(&mut self, version: u64) {
+        self.version = version;
+    }
+
+    fn relation_key(&self, id: CatalogId) -> Option<String> {
+        for relations in self.relations.values() {
+            for (name, relation) in relations {
+                if relation.id == id {
+                    return Some(name.to_owned());
+                }
+            }
+        }
+        None
+    }
+}
+
+impl Default for MemCatalog {
+    fn default() -> Self {
+        MemCatalog::new()
+    }
+}
+
+/// The input function of the double (§3.3): it validates the integer, boolean,
+/// date, timestamptz and uuid literals the doc's pairs reach, with the doc's
+/// messages, and accepts every other literal as written.
+fn input(r#type: PgType, text: &str) -> Result<Const, InputError> {
+    let error = |code: &str, message: String| InputError { code: code.to_owned(), message, detail: None };
+    let invalid = |spelling: &str| error("22P02", format!("invalid input syntax for type {spelling}: \"{text}\""));
+    let constant = |out: String| Ok(Const { r#type, text: Some(out) });
+    match r#type.oid {
+        21 | 23 | 20 => {
+            let value: i128 = text.parse().map_err(|_| invalid(if r#type.oid == 21 { "smallint" } else if r#type.oid == 23 { "integer" } else { "bigint" }))?;
+            let fits = match r#type.oid {
+                21 => value >= i16::MIN as i128 && value <= i16::MAX as i128,
+                23 => value >= i32::MIN as i128 && value <= i32::MAX as i128,
+                _ => value >= i64::MIN as i128 && value <= i64::MAX as i128,
+            };
+            if !fits {
+                return Err(error("22003", format!("value \"{}\" is out of range for type {}", text, if r#type.oid == 21 { "smallint" } else if r#type.oid == 23 { "integer" } else { "bigint" })));
+            }
+            constant(value.to_string())
+        }
+        16 => match text.to_ascii_lowercase().as_str() {
+            "t" | "true" | "yes" | "on" | "1" => constant("true".to_owned()),
+            "f" | "false" | "no" | "off" | "0" => constant("false".to_owned()),
+            _ => Err(invalid("boolean")),
+        },
+        1082 => {
+            let parts: Vec<i32> = text.split('-').map(|p| p.parse().map_err(|_| 0)).collect::<Result<_, _>>().map_err(|_| invalid("date"))?;
+            if parts.len() != 3 {
+                return Err(invalid("date"));
+            }
+            let valid = parts[1] >= 1 && parts[1] <= 12 && parts[2] >= 1 && parts[2] <= 31;
+            if !valid {
+                return Err(error("22008", format!("date/time field value out of range: \"{text}\"")));
+            }
+            constant(text.to_owned())
+        }
+        1184 => {
+            let date = text.split_whitespace().next().unwrap_or("");
+            let looks_like = date.len() == 10 && date.as_bytes().get(4) == Some(&b'-') && date.as_bytes().get(7) == Some(&b'-');
+            if !looks_like {
+                return Err(invalid("timestamp with time zone"));
+            }
+            let parts: Vec<i32> = date.split('-').map(|p| p.parse().map_err(|_| 0)).collect::<Result<_, _>>().map_err(|_| invalid("timestamp with time zone"))?;
+            let valid = parts[1] >= 1 && parts[1] <= 12 && parts[2] >= 1 && parts[2] <= 31;
+            if !valid {
+                return Err(error("22008", format!("date/time field value out of range: \"{text}\"")));
+            }
+            constant(text.to_owned())
+        }
+        2950 => {
+            let groups: Vec<&str> = text.split('-').collect();
+            let ok = groups.len() == 5
+                && [8usize, 4, 4, 4, 12].iter().zip(&groups).all(|(n, g)| g.len() == *n && g.bytes().all(|b| b.is_ascii_hexdigit()));
+            if !ok {
+                return Err(invalid("uuid"));
+            }
+            constant(text.to_ascii_lowercase())
+        }
+        700 | 701 | 1700 => {
+            let spelling = if r#type.oid == 700 { "real" } else if r#type.oid == 701 { "double precision" } else { "numeric" };
+            text.parse::<f64>().map_err(|_| invalid(spelling))?;
+            constant(text.to_owned())
+        }
+        _ => constant(text.to_owned()),
+    }
+}
+
+impl Catalog for MemCatalog {
+    fn namespace(&self, name: &str) -> Option<SchemaId> {
+        self.schemas.iter().find(|(n, _)| *n == name).map(|(_, id)| *id)
+    }
+
+    fn relation(&self, schema: SchemaId, name: &str) -> Option<Relation> {
+        self.relations.get(&schema)?.iter().find(|(n, _)| n == name).map(|(_, r)| r.clone())
+    }
+
+    fn type_named(&self, schema: SchemaId, name: &str) -> Option<TypeRow> {
+        if schema.0 == PG_CATALOG {
+            self.types.iter().find(|t| t.oid == type_by_regtype(name).unwrap_or(0) || spelling(t.oid) == name).copied()
+        } else {
+            None
+        }
+    }
+
+    fn type_of(&self, oid: u32) -> Option<TypeRow> {
+        self.types.iter().find(|t| t.oid == oid).copied()
+    }
+
+    fn functions(&self, schema: SchemaId, name: &str) -> Vec<FunctionRow> {
+        self.functions.iter().filter(|(s, row)| *s == schema && row.name == name).map(|(_, row)| row.clone()).collect()
+    }
+
+    fn operators(&self, schema: SchemaId, name: &str, arity: u8) -> Vec<OperatorTypeRow> {
+        self.operators
+            .iter()
+            .filter(|(s, row)| {
+                *s == schema
+                    && row.name == name
+                    && if row.left.is_some() { arity == 2 } else { arity == 1 }
+            })
+            .map(|(_, row)| row.clone())
+            .collect()
+    }
+
+    fn cast(&self, source: u32, target: u32) -> Option<CastRow> {
+        self.casts.get(&(source, target)).cloned()
+    }
+
+    fn input(&self, r#type: PgType, text: &str) -> Result<Const, InputError> {
+        input(r#type, text)
+    }
+
+    fn privilege(&self, role: &str, object: Object, privilege: Privilege, columns: &[u16]) -> bool {
+        if role == "postgres" {
+            return true;
+        }
+        let Object::Relation(id) = object else {
+            // EXECUTE: PUBLIC holds it on every function; a role's own entry says otherwise.
+            let Object::Function(function) = object else { return false; };
+            let name = self.functions.iter().map(|(_, row)| row).find(|row| row.id == function).map(|row| row.name.clone()).unwrap_or_default();
+            return self.grants.get(&(role.to_owned(), name, privilege)).is_some_and(|g| g.is_some());
+        };
+        let Some(name) = self.relation_key(id) else {
+            return false;
+        };
+        let lookup = |who: &str| self.grants.get(&(who.to_owned(), name.clone(), privilege));
+        let held = lookup(role).or_else(|| lookup("PUBLIC")).cloned().flatten();
+        match held {
+            None => false,
+            Some(Grant::Table) => true,
+            Some(Grant::Columns(held)) => columns.is_empty() || columns.iter().all(|c| held.contains(c)),
+        }
+    }
+
+    fn usage(&self, role: &str, schema: SchemaId) -> bool {
+        if role == "postgres" || schema.0 == PG_CATALOG {
+            return true;
+        }
+        self.usage.get(&(role.to_owned(), schema.0)).copied().unwrap_or(false)
+    }
+
+    fn version(&self) -> u64 {
+        self.version
+    }
+}
+
+/// How `pg_type.typname` spells an OID of the committed rows.
+fn spelling(oid: u32) -> &'static str {
+    TYPE_NAMES.iter().find(|(o, _)| *o == oid).map(|(_, n)| *n).unwrap_or("")
+}
+
+const TYPE_NAMES: &[(u32, &str)] = &[
+    (16, "bool"),
+    (21, "int2"),
+    (23, "int4"),
+    (20, "int8"),
+    (700, "float4"),
+    (701, "float8"),
+    (1700, "numeric"),
+    (25, "text"),
+    (1043, "varchar"),
+    (17, "bytea"),
+    (1082, "date"),
+    (1083, "time"),
+    (1114, "timestamp"),
+    (1184, "timestamptz"),
+    (1186, "interval"),
+    (2950, "uuid"),
+    (3802, "jsonb"),
+    (705, "unknown"),
+    (2276, "any"),
+];
+
+/// Bind one statement as a role with a search path.
+pub fn bind(catalog: &MemCatalog, role: &str, search_path: &str, sql: &str) -> Result<nucleus_sql::BoundStatement, nucleus_sql::BindError> {
+    let parsed = nucleus_sql::parse(sql)?;
+    let input = nucleus_sql::BindInput { role, database: "postgres", search_path, catalog, param_types: &[] };
+    parsed.bind(0, &input)
+}
+
+/// The default search path of §6.
+pub const DEFAULT_PATH: &str = "\"$user\", public";
+
+/// An error's SQLSTATE, message, DETAIL and HINT as the tests compare them.
+pub fn parts(error: &nucleus_sql::BindError) -> (String, String, Option<String>, Option<String>) {
+    let parts = error.parts();
+    (parts.sqlstate, parts.message, parts.detail, parts.hint)
+}
+
+/// The output columns' names and types.
+pub fn outputs(statement: &nucleus_sql::BoundStatement) -> Vec<(String, String)> {
+    statement
+        .outputs
+        .iter()
+        .map(|c| (c.name.clone(), nucleus_sql::types::format_type(c.r#type)))
+        .collect()
+}
+
+/// The exposed name (else the relation's name) of each range-table entry.
+pub fn rte_names(statement: &nucleus_sql::BoundStatement) -> Vec<String> {
+    statement
+        .range_table
+        .iter()
+        .map(|r| {
+            r.exposed.clone().unwrap_or_else(|| match &r.kind {
+                nucleus_sql::RteKind::Relation { name, .. } => name.clone(),
+                nucleus_sql::RteKind::Join { .. } => "<join>".to_owned(),
+                nucleus_sql::RteKind::Subquery => "<subquery>".to_owned(),
+                nucleus_sql::RteKind::Values => "<values>".to_owned(),
+                nucleus_sql::RteKind::Excluded { .. } => "excluded".to_owned(),
+            })
+        })
+        .collect()
+}
