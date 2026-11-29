@@ -31,7 +31,7 @@ use std::thread;
 
 use btree_support::{
     FANOUT, Steer, SteerEvent, TS, TreeFile, ek, evict_all, evict_out, frame_of, free_lpid,
-    leak_check, pin, probe, store,
+    leak_check, pin, probe, said, store,
 };
 use buf_support::{Event, Pauser, spawn};
 use nucleus_store::StoreError;
@@ -215,6 +215,85 @@ fn restart_finds_mapleaf_made() {
     .expect("no leak");
 }
 
+/// What the controller of `restart_drops_emptied_mapleaf` recorded, in the
+/// order it saw it: each event it took, each of its `create`s' answer, and
+/// what it read of `A`'s frame at T1's second `RestartPinned`.
+#[derive(Debug, Default)]
+struct Record {
+    /// The events the controller took from the `Steer`, in order.
+    events: Vec<SteerEvent>,
+    /// The controller's `create`s of the trees that empty `A`, in order: the
+    /// root each made, or its error as text.
+    took: Vec<Result<u64, String>>,
+    /// At T1's second `RestartPinned`, `A`'s frame through the pool: its pin
+    /// count and its §4.1 pin count, or the error as text.
+    a: Option<Result<(u64, u64), String>>,
+}
+
+impl Record {
+    /// Take the next event of the `Steer` and keep it. `false` once one says
+    /// T1 ended or no sender is left: nothing the script waits for can come
+    /// from T1 any more, so the script stops there.
+    fn next(&mut self, steer: &Steer) -> bool {
+        let event = steer.next_event();
+        let going = !event.is_end();
+        self.events.push(event);
+        going
+    }
+
+    /// Read `A`'s frame through the pool: its pin count and its §4.1 pin
+    /// count, the answer kept as it came.
+    fn read_a(&mut self, pool: &Pool<TreeFile>, a: PageKey) {
+        self.a = Some(
+            frame_of(pool, a)
+                .and_then(|f| {
+                    let pins = pool.frame_info(f).map(|i| i.pins)?;
+                    let dirty_pins = pool.map_pin_info(f).map(|i| i.dirty_pins)?;
+                    Ok((pins, dirty_pins))
+                })
+                .map_err(said),
+        );
+    }
+}
+
+/// The controller's script for `restart_drops_emptied_mapleaf`: a record and
+/// nothing else, so the test asserts on it after T1 is released and joined
+/// (card A-4a-B's "For the gate": a changed event sequence fails the test
+/// instead of hanging it). It takes four events; at one that says T1 ended it
+/// stops, since the rest of the script waits for what T1 would have sent.
+fn script(steer: &Steer, pool: &Pool<TreeFile>, a: PageKey) -> Record {
+    let mut record = Record::default();
+    // 1. T1's first restart: for `A`, cold.
+    if !record.next(steer) {
+        return record;
+    }
+    // 2. T1's retry, about to take its LPIDs under `A`, which it pins.
+    if !record.next(steer) {
+        return record;
+    }
+    // The controller takes every LPID left under `A`, one at a time; T1
+    // holds the gate shared, a frame and its pin on `A`, none of which a
+    // `create` needs.
+    for _ in 0..3 {
+        record
+            .took
+            .push(BTree::create(pool).map(|t| t.root()).map_err(said));
+    }
+    steer.release("alloc");
+    // 3. T1's second restart: `A` is emptied.
+    if !record.next(steer) {
+        return record;
+    }
+    // 4. T1 pinned the next MapLeaf and dropped `A`'s pin: it is paused
+    // there, holding no latch and nothing of the table's.
+    if !record.next(steer) {
+        return record;
+    }
+    record.read_a(pool, a);
+    steer.release("pinned");
+    record
+}
+
 /// A restart drops an emptied MapLeaf's pin (card evidence for
 /// RESTART-KEEPS-EMPTY-MAPLEAF; §5.6 "Restart": "Each such restart drops the
 /// pin of every MapLeaf left with no free LPID before it pins another"; S-STORE
@@ -224,6 +303,8 @@ fn restart_finds_mapleaf_made() {
 /// `BeforeAlloc` the controller takes every LPID left under `A` with three
 /// `create`s; T1 then restarts again with `EmptiedMapLeaf(A)`, and at its
 /// `RestartPinned` no operation holds a pin on `A` but `A`'s own §4.1 pins.
+/// The controller records all of that, releases T1, joins it, and only then
+/// does the test assert.
 #[test]
 fn restart_drops_emptied_mapleaf() {
     let (_file, pool) = two_caller_store().expect("a store");
@@ -250,63 +331,47 @@ fn restart_drops_emptied_mapleaf() {
     steer.pause_when("pinned", move |e: &TreeEvent| {
         matches!(e, TreeEvent::RestartPinned) && count.fetch_add(1, Ordering::SeqCst) == 1
     });
-    let (took, pins, dirty_pins, root) = thread::scope(|s| {
-        // T1 runs `create` of tree U.
-        let t1 = s.spawn(|| BTree::create_with_hook(&pool, steer.hook()).map(|t| t.root()));
-        // T1's first restart: for `A`, cold.
-        match steer.next_event() {
+    let (t1_out, record) = thread::scope(|s| {
+        // T1 runs `create` of tree U; its end, by a panic included, reaches
+        // the controller as `Done("T1")`.
+        let t1 = steer.spawn(s, "T1", || {
+            BTree::create_with_hook(&pool, steer.hook()).map(|t| t.root())
+        });
+        let record = script(&steer, &pool, a);
+        steer.release_all();
+        let t1_out = t1.join();
+        (t1_out, record)
+    });
+    let Record { events, took, a } = record;
+    assert_eq!(
+        events,
+        vec![
             SteerEvent::Seen(
-                tag,
+                "restart",
                 TreeEvent::Restart {
                     cause: RestartCause::NeedMapLeaf(1),
-                    mutated: false,
-                },
-            ) => assert_eq!(tag, "restart"),
-            other => panic!("T1's first restart: {other:?}"),
-        }
-        // T1's retry, about to take its LPIDs under `A`, which it pins.
-        match steer.next_event() {
-            SteerEvent::Arrived("alloc") => {}
-            other => panic!("T1's retry did not reach BeforeAlloc: {other:?}"),
-        }
-        // The controller takes every LPID left under `A`, one at a time; T1
-        // holds the gate shared, a frame and its pin on `A`, none of which a
-        // `create` needs.
-        let mut took: Vec<u64> = Vec::new();
-        for _ in 0..3 {
-            took.push(
-                BTree::create(&pool)
-                    .expect("the controller's create")
-                    .root(),
-            );
-        }
-        steer.release("alloc");
-        // T1's second restart: `A` is emptied.
-        match steer.next_event() {
+                    mutated: false
+                }
+            ),
+            SteerEvent::Arrived("alloc"),
             SteerEvent::Seen(
-                tag,
+                "restart",
                 TreeEvent::Restart {
                     cause: RestartCause::EmptiedMapLeaf(1),
-                    mutated: false,
-                },
-            ) => assert_eq!(tag, "restart"),
-            other => panic!("T1's second restart: {other:?}"),
-        }
-        // T1 pinned the next MapLeaf and dropped `A`'s pin.
-        match steer.next_event() {
-            SteerEvent::Arrived("pinned") => {}
-            other => panic!("T1 did not reach its second RestartPinned: {other:?}"),
-        }
-        let f = frame_of(&pool, a).expect("A's frame");
-        let pins = pool.frame_info(f).expect("A's pins").pins;
-        let dirty_pins = pool.map_pin_info(f).expect("A's §4.1 pins").dirty_pins;
-        steer.release("pinned");
-        let root = t1.join().expect("T1 did not panic").expect("T1's create");
-        (took, pins, dirty_pins, root)
-    });
-    assert_eq!(took, vec![5, 6, 7], "the LPIDs left under A");
+                    mutated: false
+                }
+            ),
+            SteerEvent::Arrived("pinned"),
+        ],
+        "the events of T1's two restarts, in order"
+    );
+    assert_eq!(took, vec![Ok(5), Ok(6), Ok(7)], "the LPIDs left under A");
+    let (pins, dirty_pins) = a
+        .expect("A's frame at T1's second RestartPinned")
+        .expect("A's frame was read");
     assert_eq!(dirty_pins, 3, "one §4.1 pin per dirty root under A");
     assert_eq!(pins, dirty_pins, "an operation still holds a pin on A");
+    let root = t1_out.expect("T1 did not panic").expect("T1's create");
     assert_eq!(root, 8, "U's root is under the next MapLeaf");
     assert_eq!(root / FANOUT, 2);
     assert_eq!(steer.restarts(), 2);

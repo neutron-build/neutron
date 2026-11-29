@@ -17,6 +17,7 @@ use std::collections::BTreeSet;
 use std::io::ErrorKind;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread::{Scope, ScopedJoinHandle};
 
 use nucleus_env::{Env, EnvError, File, MemEnv, MemFile, OpenMode};
 use nucleus_store::PageId;
@@ -713,8 +714,21 @@ pub enum SteerEvent {
     Arrived(&'static str),
     /// A reported event fired, and the thread went on.
     Seen(&'static str, TreeEvent),
+    /// A thread spawned by [`Steer::spawn`] ended (sent on its way out,
+    /// even by a panic): nothing it had to send can still come.
+    Done(&'static str),
     /// No sender is left (never expected: the controller holds one).
     Disconnected,
+}
+
+impl SteerEvent {
+    /// Whether the event says the thread that sent it can send no more: its
+    /// closure ended, or no sender is left. A controller whose script waits
+    /// for that thread's next event stops here, since `next_event` would
+    /// otherwise wait for an event that will never be sent.
+    pub fn is_end(&self) -> bool {
+        matches!(self, SteerEvent::Done(_) | SteerEvent::Disconnected)
+    }
 }
 
 /// A predicate on a tree event.
@@ -809,8 +823,11 @@ impl Shared {
 /// `buf_support::Pauser` is: one-shot pauses by a predicate on `TreeEvent`,
 /// which send `Arrived(tag)` and block until `release(tag)`; reports, which
 /// send `Seen(tag, event)`; a log of every event; and a restart budget. A
-/// predicate must not call the `Steer` it belongs to: it runs under the
-/// `Steer`'s own lock, never a lock of the pool's.
+/// thread it steers is started by [`Steer::spawn`], which sends `Done(name)`
+/// when the thread's closure ends, by a panic included, as
+/// `buf_support::spawn` does for a `Pauser`. A predicate must not call the
+/// `Steer` it belongs to: it runs under the `Steer`'s own lock, never a lock
+/// of the pool's.
 #[derive(Clone)]
 pub struct Steer {
     shared: Arc<Shared>,
@@ -871,6 +888,29 @@ impl Steer {
         Arc::new(move |event: &TreeEvent| shared.fire(event))
     }
 
+    /// Send `Done(name)`: [`Steer::spawn`] does, when its thread's closure
+    /// ends.
+    pub fn done(&self, name: &'static str) {
+        self.shared.send(SteerEvent::Done(name));
+    }
+
+    /// Run `f` on scope `s` as thread `name`, a thread this controller
+    /// steers: it sends `Done(name)` when its closure ends, by a panic
+    /// included, so a controller that waits for an event of a thread which
+    /// ended early gets that instead of waiting for ever.
+    pub fn spawn<'scope, 'env, T: Send + 'scope>(
+        &self,
+        s: &'scope Scope<'scope, 'env>,
+        name: &'static str,
+        f: impl FnOnce() -> T + Send + 'scope,
+    ) -> ScopedJoinHandle<'scope, T> {
+        let steer = self.clone();
+        s.spawn(move || {
+            let _done = DoneOnDrop { steer, name };
+            f()
+        })
+    }
+
     /// The next event, blocking until one comes.
     pub fn next_event(&self) -> SteerEvent {
         lock(&self.rx).recv().unwrap_or(SteerEvent::Disconnected)
@@ -915,5 +955,20 @@ impl Steer {
             .iter()
             .filter(|e| matches!(e, TreeEvent::Restart { .. }))
             .count()
+    }
+}
+
+/// Sends `Done(name)` when dropped: at the end of a thread's closure, and on
+/// its way out of a panic, as `buf_support`'s `DoneOnDrop` does for a
+/// `Pauser`. It is made first in the closure, so it drops last, after every
+/// latch and pin the closure held.
+struct DoneOnDrop {
+    steer: Steer,
+    name: &'static str,
+}
+
+impl Drop for DoneOnDrop {
+    fn drop(&mut self) {
+        self.steer.done(self.name);
     }
 }
