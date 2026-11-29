@@ -2355,12 +2355,15 @@ fn reserve_index_data_phase_removes_head() {
 /// reserve index 2, page 2's index 0 and page 3's, the newest, index 1. The
 /// data phase passes the frames in index order, so the first copy it
 /// unlinks is neither the oldest nor the newest. All three are written and
-/// listed, and a claim after the data phase finds nothing: the copies' list
-/// is empty, with no link left to a freed frame (mutant SR08: the middle
-/// copy's `older` link unset, so its unlink moves `oldest` past the oldest
-/// and the last unlink leaves it on a freed frame; mutant SR23: D2 does not
-/// unlink, and the claim meets a freed frame in the list. Each is `Err`,
-/// the table broken).
+/// listed, and a claim after the data phase, before the map phase (card
+/// A-3c-C-C's rework, RW-2: the map phase's own unlink would hide a broken
+/// list), takes the one copy left, MapLeaf 1's pre-touch's, and meets no
+/// other: no link is left to a freed frame (mutant SR08: the middle copy's
+/// `older` link unset, so its unlink moves `oldest` past the oldest and the
+/// last unlink leaves it on a freed frame; mutant SR23: D2 does not unlink,
+/// and the claim meets a freed frame in the list. Each is `Err`, the table
+/// broken). The claim's record is then MapLeaf 1's source for the map phase,
+/// which releases its slot.
 #[test]
 fn data_phase_unlinks_middle_copy() {
     let (file, pool) = ckpt_fixture::<StdPrimitives>(31, &[1, 2, 3, 4], &[], false).unwrap();
@@ -2420,10 +2423,82 @@ fn data_phase_unlinks_middle_copy() {
         .expect("page 4 is listed");
     assert_eq!(pool.entry_of(4).unwrap(), r4, "page 4 is adopted");
     assert_eq!(pool.image_list_info().unwrap().records, 4);
-    // Card A-3c-C-C, Work 8: the map phase takes MapLeaf 1's pre-touch's
-    // copy, the one the data phase left, so that the reserve is as this test
-    // ends: empty. (The list's count is read above, before the map phase
-    // closes it.)
+    // Card A-3c-C-C, Work 8, restored by its rework (verdict A-3c-C-C, RW-2):
+    // the copies' list is checked after the data phase and before the map
+    // phase, as card A-3c-C-B's test read it. The data phase wrote the three
+    // pages' copies and gave their frames back, and one copy is left,
+    // MapLeaf 1's pre-touch's, the newest, at index 3. The claim after the
+    // data phase must take it and meet no other: with the middle copy's
+    // `older` link unset, D2's unlinks leave `oldest` on a freed frame and
+    // the claim errs there (mutant SR08); with D2 not unlinking, the claim
+    // meets a freed frame in the list (mutant SR23). Each is `Err`, the
+    // table broken. (After the map phase the claim could not tell: the map
+    // phase's own unlink of this newest copy resets `oldest` and `newest`,
+    // and finds the list D2 left broken empty.)
+    assert_eq!(
+        pool.reserve_info().unwrap(),
+        ReserveInfo {
+            frames: 5,
+            free: 4,
+            copies: 1,
+            taken: 0,
+            detached: 0
+        }
+    );
+    for i in 0..3u32 {
+        assert_eq!(
+            pool.reserve_slot(i).unwrap(),
+            ReserveSlotInfo::Free,
+            "reserve frame {i}"
+        );
+    }
+    let claimed = pool
+        .reserve_claim()
+        .expect("the copies' list is whole after the data phase")
+        .expect("MapLeaf 1's copy is in the copies' list");
+    assert_eq!(
+        claimed.index(),
+        3,
+        "the claim took a copy other than MapLeaf 1's"
+    );
+    assert_eq!(
+        pool.reserve_slot(3).unwrap(),
+        ReserveSlotInfo::Taken,
+        "the claimed frame, still held by the claim"
+    );
+    claimed.release_unused();
+    // The claim wrote MapLeaf 1's copy and listed it: a record at content
+    // epoch 1 whose slot holds MapLeaf 1's page. No copy is left, and none is
+    // met.
+    let rc = pool
+        .image_record(ImageKey::map(0, 1))
+        .unwrap()
+        .expect("the claim of MapLeaf 1's copy is listed");
+    assert_eq!(rc.epoch, 1, "the claim's record");
+    {
+        let bytes = slot_bytes(&file, rc.slot).unwrap();
+        let id = nucleus_store::map::position_id(nucleus_store::map::Radix::Map, 0, 1).unwrap();
+        nucleus_store::page::verify(&bytes, &rc, id).unwrap();
+    }
+    assert_eq!(pool.image_list_info().unwrap().records, 5);
+    assert!(
+        pool.reserve_claim().unwrap().is_none(),
+        "a copy is left in the list after the data phase"
+    );
+    assert_eq!(
+        pool.reserve_info().unwrap(),
+        ReserveInfo {
+            frames: 5,
+            free: 5,
+            copies: 0,
+            taken: 0,
+            detached: 0
+        }
+    );
+    // The map phase: MapLeaf 1's frame is at epoch 2 and its copy is gone,
+    // so its source is the claim's record; once its page is written, the
+    // record's slot, which is neither the MapLeaf's current home nor
+    // pending, is released (M5).
     pool.step2_map().unwrap();
     assert_eq!(
         pool.reserve_info().unwrap(),
@@ -2435,12 +2510,39 @@ fn data_phase_unlinks_middle_copy() {
             detached: 0
         }
     );
-    // A claim after step 2: no copy is left, and none is met.
     assert!(
         pool.reserve_claim().unwrap().is_none(),
         "a copy is left in the list after the data phase"
     );
+    assert!(
+        released_by_map(&pool, &file, rc.slot, 1).unwrap(),
+        "the map phase did not release the claim's record slot"
+    );
     assert_eq!(pool.poison().class(), None);
+}
+
+/// Whether the map phase released `slot`, which the list recorded for
+/// MapLeaf `i` and the map phase rewrote (card A-3c-C-C, Work 6's M5): after
+/// the checkpoint the slot is `Free`, or a write of the map phase later than
+/// its write of MapLeaf `i`'s page landed on it, since `alloc` takes the
+/// lowest free slot (§4.5) and only a released slot can be taken there.
+fn released_by_map(
+    pool: &Pool<WbFile, StdPrimitives>,
+    file: &WbFile,
+    slot: u64,
+    i: u64,
+) -> Result<bool, String> {
+    if pool.slot_use(slot).map_err(said)? == SlotUse::Free {
+        return Ok(true);
+    }
+    let writes = file.writes();
+    let at = writes
+        .iter()
+        .rposition(|w| w.kind == 6 && w.id == i)
+        .ok_or_else(|| format!("MapLeaf {i}'s page was never written"))?;
+    Ok(writes[at + 1..]
+        .iter()
+        .any(|w| w.offset / u64::from(PS) == slot))
 }
 
 /// The fixture of the header-lag tests (card A-3c-C-B's rework; verdict
