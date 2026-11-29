@@ -414,6 +414,64 @@ pub enum HookPoint {
     /// mutex immediately before each of its condition-variable waits: the
     /// MapLeaf its caller acts for, and no frame. Report only.
     MapLatchParked,
+    /// Card A-3c-C-B, Work 3.1 (DR2): the draw chose a `Free` reserve frame
+    /// and is about to try its latch. Key `PageKey::Lpid(0)`, the frame. The
+    /// firing thread holds its caller's holds (in `write_guard`, the page's
+    /// latch); nothing of the reserve.
+    DrawCandidate,
+    /// Card A-3c-C-B, Work 3.2 (K3): the claim chose the oldest copy it can
+    /// claim and is about to try its latch. The key is the copy's page's
+    /// (`Lpid(x)` or `MapLeaf(i)`), the frame the reserve's. The firing
+    /// thread holds its caller's holds; nothing of the reserve.
+    ClaimCandidate,
+    /// Card A-3c-C-B, Work 2, 3 and 6: after any reserve frame's latch is
+    /// granted, by a draw, a claim, an install's frame, a release or the data
+    /// phase. Key `PageKey::Lpid(0)`, the frame. The firing thread holds that
+    /// latch.
+    ReserveLatched,
+    /// Card A-3c-C-B, Work 2, 3 and 6: after any reserve frame's latch is
+    /// released. Key `PageKey::Lpid(0)`, the frame. The firing thread holds
+    /// nothing of it.
+    ReserveUnlatched,
+    /// Card A-3c-C-B, Work 3.2 (K5): the claim was granted the candidate
+    /// frame's latch, before its re-check. The key is the copy's page's, the
+    /// frame the reserve's. The firing thread holds the candidate's latch.
+    ClaimLatched,
+    /// Card A-3c-C-B, Work 3.2 (K8): before the claim's `write_at` of the
+    /// copy it claimed. The key is the copy's page's, the frame the reserve's.
+    ClaimWrite,
+    /// Card A-3c-C-B, Work 3.2 (K9): after the claim's `write_at`, before the
+    /// append. The key is the copy's page's, the frame the reserve's. The
+    /// firing thread holds the claimed frame's latch and its caller's holds.
+    ClaimWritten,
+    /// Card A-3c-C-B, Work 3.2 (K10): after the claim's append. The key is the
+    /// copy's page's, the frame the reserve's. The firing thread holds the
+    /// claimed frame's latch and its caller's holds.
+    ClaimRecorded,
+    /// Card A-3c-C-B, Work 5a: after a previous-epoch victim's `write_at`,
+    /// `EvictWritten` and the fault seam, before its append (S-STORE §5.2).
+    /// The firing thread holds the victim's exclusive latch and the gate.
+    VictimWritten,
+    /// Card A-3c-C-B, Work 3.2, 5a and 6: after every successful `append` to
+    /// the image-record list, outside the list's mutex (S-STORE §13 step 2).
+    /// The key is the written page's (`Lpid(x)` or `MapLeaf(i)`), the frame
+    /// the one written. The firing thread holds the appender's holds.
+    ImageAppended,
+    /// Card A-3c-C-B, Work 6 (D1): the data phase chose a frame, before
+    /// `pin_frame`. The key is the frame's page's, the frame. The firing
+    /// thread holds nothing.
+    Step2Picked,
+    /// Card A-3c-C-B, Work 6 (D1): before the data phase's `write_at` of a
+    /// dirty frame. The firing thread holds the frame's pin and latch.
+    Step2Write,
+    /// Card A-3c-C-B, Work 6 (D1): before `set_entry_locked` adopts a written
+    /// frame's new slot as the page's home. The firing thread holds the
+    /// frame's pin and latch.
+    Adopting,
+    /// Card A-3c-C-B, Work 6 (D2): before the data phase's `write_at` of an
+    /// epoch copy. The key is the copy's page's, the frame the reserve's. The
+    /// firing thread holds the copy's latch.
+    Step2CopyWrite,
 }
 
 /// A test hook (card A-3a; S-STORE §15's hook-placed interleavings): called
@@ -1459,7 +1517,8 @@ impl<H: File, P: Primitives> Pool<H, P> {
     /// [`StoreError::Invalid`] for `Lpid(0)` (before anything is touched) or a
     /// count at `u64::MAX`; [`StoreError::PoolStarved`] when no frame is free
     /// and every unpinned frame is dirty and cannot be written (a pool built
-    /// with `Pool::new`, or a dirty set from before a flip, A-3c-C's; §5.2);
+    /// with `Pool::new`, which writes none; §5.2; a write-back pool writes a
+    /// dirty victim from before the last flip, §5.2, card A-3c-C-B);
     /// [`StoreError::Corrupt`] (XX001) for
     /// a reference naming slot 1, 2, a reserved slot or a slot past `u64`, a
     /// short read, a §3.3 mismatch or a kind the key does not admit;
@@ -1949,7 +2008,8 @@ impl<H: File, P: Primitives> Pool<H, P> {
     /// # Errors
     /// [`StoreError::PoolStarved`] when no frame is free and every unpinned
     /// frame is dirty and cannot be written (a pool built with `Pool::new`,
-    /// or a dirty set from before a flip, A-3c-C's; §5.2);
+    /// which writes none; §5.2; a write-back pool writes a dirty victim from
+    /// before the last flip, §5.2, card A-3c-C-B);
     /// [`StoreError::Poisoned`] if the table mutex was poisoned.
     pub fn reserve(&self) -> Result<FrameReservation<'_, H, P>, StoreError> {
         self.reserve_with(&Hold::nothing())
@@ -2653,6 +2713,52 @@ impl<H: File, P: Primitives> Pool<H, P> {
     /// [`StoreError::Invalid`] if the table's chain is broken.
     pub fn frame_of(&self, key: PageKey) -> Result<Option<FrameId>, StoreError> {
         self.own(self.own(self.lock_table())?.lookup(key))
+    }
+
+    /// The copy predicate (card A-3c-C-B, Work 5; S-STORE §5.6 "When it
+    /// copies": "It copies only if the frame's content epoch `< e`, **and**
+    /// that content is not yet at a slot the image map references (the page
+    /// is dirty with respect to image `k`)"): the stand-in for `write_guard`'s
+    /// copy decision that S3's first touch asks (§15 S3: "`write_guard`'s
+    /// first touch, copy and install, which call the reserve's draw and
+    /// claim"). Called holding `g`, the page's exclusive latch, it reads `e`
+    /// from the gate:
+    /// - `false` if the frame's content epoch is `e`: nothing to copy;
+    /// - [`StoreError::Internal`] if it is above `e`: engine damage;
+    /// - an LPID page: whether it is dirty, since a dirty page's content is
+    ///   at no slot the image map references;
+    /// - a MapLeaf: whether it is dirty, here. S1's A-3c clause (§15) counts
+    ///   a MapLeaf not dirty in the pool at the flip as taken for image `k`,
+    ///   so that its content is at its current home, while one dirty at the
+    ///   flip still needs the copy. This is `cmap::touch_check`'s refusal read
+    ///   as a predicate, and the two answer together; card A-3c-C-C changes
+    ///   both to §5.6's rule.
+    ///
+    /// It is the touch check's twin, for S3 only: A-7a's `write_guard`
+    /// replaces both. Its callers make no flip race with it (card A-3c-C-B,
+    /// Notes OP-B3): `e` is read with the gate not held.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Internal`] for a content epoch above `e`, raised;
+    /// [`StoreError::Poisoned`] if the gate's mutex was poisoned, raised.
+    pub fn needs_epoch_copy(&self, g: &ExclusiveGuard<'_, H, P>) -> Result<bool, StoreError> {
+        let e = self.epoch()?;
+        let ce = g.content_epoch();
+        if ce == e {
+            return Ok(false);
+        }
+        if ce > e {
+            return Err(self.raise_own(StoreError::Internal(format!(
+                "a page's content epoch {ce} is above the current epoch {e}"
+            ))));
+        }
+        Ok(match g.key() {
+            PageKey::Lpid(_) => g.is_dirty(),
+            // S1's A-3c clause: a MapLeaf not dirty in the pool at the flip
+            // counts as taken (cmap::touch_check).
+            PageKey::MapLeaf(_) => g.is_dirty(),
+        })
     }
 
     /// The page-table bucket `key` lands in: its hash masked by the bucket

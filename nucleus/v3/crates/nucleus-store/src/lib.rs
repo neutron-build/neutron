@@ -39,7 +39,9 @@
 //!   broadcasts through the sync layer's `notify_all_under`.
 //! - `buf`'s image-record list and the epoch-copy reserve's frames (card
 //!   A-3c-C): the reserve set apart from ordinary use and the list a flip
-//!   opens (S-STORE §5.6, §13).
+//!   opens (S-STORE §5.6, §13); the reserve's draw and claim, S3's first
+//!   touch, §5.2's previous-epoch write and step 2's data phase (card
+//!   A-3c-C-B).
 //! - `buf`'s frame acquisition and pool sizing (card A-3b-0): clock
 //!   eviction of clean victims with `try_latch`, the wait for an unpin,
 //!   and the minimum pool size at open with R-1-memory's values
@@ -92,18 +94,16 @@
 //! - pool: the seed tree runs on `pool`, whose victims are picked by pin
 //!   count and whose dirty victims are written back in place under the same
 //!   id (§5.2, I-NO-INPLACE): A-4a moves the tree onto `buf` and retires
-//!   `pool`. `buf` (card A-3c): in a pool built with `Pool::new`, and in a
-//!   write-back pool for a dirty set from before the last flip, dirty
+//!   `pool`. `buf` (card A-3c): in a pool built with `Pool::new`, dirty
 //!   victims are not evicted, so a pool whose unpinned frames are all dirty
-//!   answers `PoolStarved` (§5.2): the write-back pool's is A-3c-C-B's, §5.2's
-//!   previous-epoch write (a pool built with `Pool::new` writes none, for
-//!   good);
+//!   answers `PoolStarved` (§5.2), for good: such a pool writes none (a
+//!   write-back pool writes a dirty victim from before the last flip, card
+//!   A-3c-C-B);
 //!   no current page map behind its `CurrentRef` in a pool built with
 //!   `Pool::new` (card A-3c builds one for `Pool::with_writeback`); no
-//!   draw or claim on the epoch-copy reserve, no step 2 and no eviction of a
-//!   dirty victim from before the last flip (§5.2, §5.6, §13): A-3c-C-B and
-//!   A-3c-C-C, on the reserve's frames and the image-record list card A-3c-C
-//!   sets apart and opens; no `write_guard` (§5.6): A-7a;
+//!   step 2's map phase (§13): A-3c-C-C, on the reserve's frames and the
+//!   image-record list card A-3c-C sets apart and opens; no `write_guard`
+//!   (§5.6): A-7a;
 //! - latch scope: `BufferPool`'s guards keep a latch past the call, and
 //!   `fetch_*` reads the store while ancestors are latched (§5.3 "No latch
 //!   escapes a call"; §5.6's restart rule): A-4a retires `pool`; `buf`

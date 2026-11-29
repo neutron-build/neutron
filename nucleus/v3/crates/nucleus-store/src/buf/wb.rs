@@ -41,6 +41,12 @@
 //! the seam's flag can be set. The write-back configuration's refusals still
 //! come first, as at card A-3c: the pool's sums are taken before the state is
 //! built, since the list is sized from them, and returned after it.
+//!
+//! Card A-3c-C-B (Work 1): the state also owns the epoch-copy reserve's table
+//! ([`Reserve`], with the module's own invariants), made through the seam at
+//! the same point, after the pool's sums; its draw, claim and install, §5.2's
+//! previous-epoch write and step 2's data phase are in `reserve`, `evict`
+//! and `step2`.
 
 use core::ops::Range;
 
@@ -54,6 +60,7 @@ use super::imagelist::ImageList;
 use super::key::PageKey;
 use super::lpids::LpidState;
 use super::pool::{PinOutcome, Pool, PoolConfig, Sizes};
+use super::reserve::Reserve;
 use super::sizing::{H_MIN, OWN_PINNING_THREADS, PoolSizing, STEP2_RESERVE_FRAMES};
 use super::slots::{SlotAlloc, SlotInit, SlotStats, SlotUse};
 use super::sync::{Arc, Mutex, Primitives, StdPrimitives};
@@ -271,6 +278,10 @@ pub(crate) struct WriteBack<P: Primitives> {
     /// The image-record list and its register (card A-3c-C, Work 4.2),
     /// made through the allocation seam (`alloc`).
     pub(crate) list: ImageList<P>,
+    /// The epoch-copy reserve's table (card A-3c-C-B, Work 1; `reserve`),
+    /// made through the allocation seam (`alloc`) in the write-back
+    /// constructors, as the list is.
+    pub(crate) reserve: Reserve<P>,
 }
 
 /// The pool's sums of a configuration, as [`Pool::new_with`] takes them and
@@ -372,6 +383,9 @@ impl<P: Primitives> WriteBack<P> {
         // The image-record list, allocated through the seam: the pool does not
         // exist yet, so the seam's flag cannot be set (Work 4.2, Limit 5).
         let list = ImageList::new(&sizing)?;
+        // The epoch-copy reserve's table (card A-3c-C-B, Work 1), likewise:
+        // sized from the reserve's frame count, before the pool exists.
+        let reserve = Reserve::new(&sizing)?;
         let cmap = CurrentMap::fresh(geom, wb.epoch, Arc::clone(poison))?;
         let slots = SlotAlloc::new(
             page_size,
@@ -391,6 +405,7 @@ impl<P: Primitives> WriteBack<P> {
                 }),
                 writes: Mutex::new(0),
                 list,
+                reserve,
             },
             s,
             reserved,

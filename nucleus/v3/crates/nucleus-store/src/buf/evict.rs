@@ -14,9 +14,37 @@
 //!   operation's hold; any other eviction ... only *tries* to take the gate
 //!   shared" (§5.2). A failed try is `FlipPending`: the victim is released
 //!   and nothing is written.
-//! - **E2, the epoch.** "Dirty victims from the previous epoch" (§5.2) need
-//!   the image-record list, A-3c-C's: until then they are passed over
-//!   (`PrevEpoch`).
+//! - **E2′, the epoch** (card A-3c-C-B, Work 5a, which replaces A-3c's E2
+//!   pass-over; §5.2 "Dirty victims from the previous epoch": "If the
+//!   victim's content epoch is `k < e` during checkpoint `k` (after the
+//!   flip, before step 2 has written that page), the write's record is also
+//!   appended to the image-record list (§13 step 2) before the victim's
+//!   latch is released, and the page counts as written for image `k`"). With
+//!   `ce` the victim's content epoch and `e` the hold's: `ce == e` is
+//!   A-3c's path, unchanged; `ce == e − 1` with the list open for image
+//!   `e − 1` is the **previous-epoch write**: the victim's frame is entered
+//!   in the list's register first (an `InFlight` guard, so step 2's data
+//!   phase passes the frame over and every path leaves the register), E3
+//!   writes the header at `ce` and E4 the page, then, after `EvictWritten`
+//!   and the fault seam, [`HookPoint::VictimWritten`] fires, the record
+//!   `append`s under the victim's latch and [`HookPoint::ImageAppended`]
+//!   fires, and E5 or E6 follows exactly as A-3c's (the entry or ref set at
+//!   `e`, `mark_written`, `supersede(old, e)`, whose old home has epoch
+//!   `≤ ce < e` and so is kept, as image `k` may reference it); `ce == e − 1`
+//!   with no list open for `e − 1` is `Internal`, a dirty frame from before
+//!   the last flip that no list can take, which a correct build never reaches
+//!   (card A-3c-C-B, Notes SF-C12); `ce < e − 1` is A-3c's path, an ordinary
+//!   dirty eviction with no record (a MapLeaf whose content an earlier map
+//!   phase took, or a page of an image a stand-in flip abandoned). The
+//!   stand-in's limit: an LPID victim's entry set at `e` then meets the touch
+//!   check, which refuses where its MapLeaf is dirty in the pool at the flip,
+//!   until A-7a's `write_guard` copies it. Tests `evict_prev_epoch`,
+//!   `prev_epoch_mapleaf`, `prev_epoch_record_under_latch`,
+//!   `prev_epoch_older`; mutants PREV-EPOCH-NO-RECORD,
+//!   PREV-EPOCH-NOT-REGISTERED, PREV-EPOCH-RECORD-AFTER-RELEASE,
+//!   PREV-EPOCH-RECORD-EPOCH-E, PREV-EPOCH-OLDER-RECORDED (card A-3c-C-B).
+//!   Card A-3c's WB-PREV-EPOCH-EVICTED, the pass-over's mutant, retires with
+//!   the pass-over: `evict_prev_epoch` now asserts the write.
 //! - **E3, the seal.** "A page's writer, a dirty eviction (§5.2) ..., sets
 //!   `epoch` to the content epoch of the bytes it writes before it seals the
 //!   page" (§3.1). The victim's header is the engine's own (§9.2: "a page
@@ -36,9 +64,9 @@
 //!   exclusively and sets the ref. An eviction drops the frame only after
 //!   that, and only if no one has dirtied or pinned it meanwhile." Nothing
 //!   between `mark_written` and the ref's update can refuse on a correct
-//!   build: E2 lets only a MapLeaf of content epoch `e` reach E6, and the
-//!   parent's update runs no touch check (a MapInner is never copied, §5.6
-//!   "When it copies"). What can still fail there is engine damage (a
+//!   build: E2′ lets only a MapLeaf of content epoch `e` or `e − 1` with the
+//!   list open reach E6, and the parent's update runs no touch check (a
+//!   MapInner is never copied, §5.6 "When it copies"). What can still fail there is engine damage (a
 //!   missing MapInner path, a poisoned mutex), which card A-3c-B makes
 //!   fail-stop, so the half-written state is never used.
 //! - **E8, holds.** "Under a victim's latch takes only map latches" (§5.3):
@@ -77,7 +105,7 @@
 //! Tests `evict_steps`, `mapleaf_two_step`, `mappin_residency`,
 //! `entry_roundtrip`, `row_i_no_inplace`, `t_pin_load_race_h`,
 //! `evict_holds_gate`, `freed_frame_not_written`; mutants INPLACE-EVICT,
-//! EVICT-UNLINK-BEFORE-ENTRY, WB-PREV-EPOCH-EVICTED, WB-ENTRY-BEFORE-WRITE,
+//! EVICT-UNLINK-BEFORE-ENTRY, WB-ENTRY-BEFORE-WRITE,
 //! WB-MAPLEAF-UNPINNED-GAP, WB-EVICT-FREED-WRITTEN, MAP-DROP-BEFORE-REF,
 //! WB-NO-GATE, WB-GATE-BLOCKING.
 
@@ -86,6 +114,7 @@ use nucleus_env::File;
 use super::fault::FaultPoint;
 use super::frame::{FrameId, FrameReservation, Pin, Removal, VictimGuard};
 use super::gate::GateHold;
+use super::imagelist::{ImageKey, InFlight};
 use super::key::PageKey;
 use super::pool::{HookPoint, Pool};
 use super::sync::{Primitives, StdPrimitives};
@@ -109,9 +138,6 @@ pub enum EvictOutcome<'p, H: File, P: Primitives = StdPrimitives> {
     /// The victim is dirty and a flip holds the gate or waits for it: the
     /// caller restarts (S-STORE §5.2).
     FlipPending,
-    /// The victim is dirty from before the current epoch: it waits for
-    /// A-3c-C's image record.
-    PrevEpoch,
 }
 
 impl<H: File, P: Primitives> core::fmt::Debug for EvictOutcome<'_, H, P> {
@@ -121,7 +147,6 @@ impl<H: File, P: Primitives> core::fmt::Debug for EvictOutcome<'_, H, P> {
             EvictOutcome::Kept => f.write_str("Kept"),
             EvictOutcome::NotVictim => f.write_str("NotVictim"),
             EvictOutcome::FlipPending => f.write_str("FlipPending"),
-            EvictOutcome::PrevEpoch => f.write_str("PrevEpoch"),
         }
     }
 }
@@ -143,10 +168,12 @@ impl<H: File, P: Primitives> Pool<H, P> {
     /// [`StoreError::Invalid`] for a dirty frame of a pool built with
     /// [`Pool::new`], or where E3's checks or the touch check of an LPID
     /// victim's MapLeaf fail (before anything is changed but the slot);
-    /// [`StoreError::Env`] if the write fails (the victim then stays dirty
-    /// and in the table); [`StoreError::OutOfMemory`] if the slot allocator
-    /// cannot grow; [`StoreError::Poisoned`] if a mutex was poisoned; each
-    /// raised as a gated operation's (card A-3c-B);
+    /// [`StoreError::Internal`] for a previous-epoch victim with no
+    /// image-record list open for its image (E2′), or where the list refuses
+    /// its record; [`StoreError::Env`] if the write fails (the victim then
+    /// stays dirty and in the table); [`StoreError::OutOfMemory`] if the slot
+    /// allocator cannot grow; [`StoreError::Poisoned`] if a mutex was
+    /// poisoned; each raised as a gated operation's (card A-3c-B);
     /// [`StoreError::Stopped`] once a failure was marked, before the victim
     /// is looked for or before the page is written.
     pub fn evict_frame(
@@ -223,11 +250,37 @@ impl<H: File, P: Primitives> Pool<H, P> {
         };
         let e = gate.epoch();
 
-        // E2: a victim from before the epoch is A-3c-C's.
+        // E2′ (card A-3c-C-B, Work 5a): a victim whose content epoch is the
+        // image's, `k = e − 1`, is written for image `k`: its record goes to
+        // the image-record list, which must be open for `k`. Its frame is
+        // entered in the list's register first, and the guard leaves it on
+        // every path. A victim of a lower content epoch is written with no
+        // record (§5.2, card S-OMICRON), as one of the current epoch is.
         let ce = v.content_epoch();
-        if ce < e {
-            return Ok(EvictOutcome::PrevEpoch);
-        }
+        let previous = e.checked_sub(1) == Some(ce);
+        let flight = if previous {
+            let open_for_k = self
+                .writeback()?
+                .list
+                .info(&self.poison)
+                .map_err(raise)?
+                .image
+                == Some(ce);
+            if !open_for_k {
+                return Err(raise(StoreError::Internal(format!(
+                    "a dirty victim for {key:?} has content epoch {ce}, below the current epoch \
+                     {e} and at the last flip's image, whose image-record list is not open \
+                     (S-STORE §5.2, §13 step 2)"
+                ))));
+            }
+            Some(InFlight::register(
+                &self.writeback()?.list,
+                &self.poison,
+                f,
+            )?)
+        } else {
+            None
+        };
 
         // E3: the seal. The bytes are the engine's own.
         let id = key.header_id().map_err(raise)?;
@@ -282,6 +335,20 @@ impl<H: File, P: Primitives> Pool<H, P> {
             return Err(raise(StoreError::Internal(
                 "injected after the victim's write (t_poison_before_unlatch)".into(),
             )));
+        }
+        if let Some(flight) = flight {
+            // The previous-epoch write's record (§5.2; card A-3c-C-B, Work
+            // 5a), appended under the victim's latch, after the write: the
+            // page counts as written for image `k`. Then the register is
+            // left, before the entry or ref is set.
+            let ikey = match key {
+                PageKey::Lpid(x) => ImageKey::Lpid(x),
+                PageKey::MapLeaf(i) => ImageKey::map(0, i),
+            };
+            self.fire_wb(HookPoint::VictimWritten, key, f);
+            self.writeback()?.list.append(&self.poison, ikey, home)?;
+            self.fire_wb(HookPoint::ImageAppended, key, f);
+            drop(flight);
         }
 
         match key {

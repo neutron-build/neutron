@@ -52,6 +52,13 @@
 //!   a call that changes the list checks the mark before it takes the mutex
 //!   and again under it (BUF-CHECK); the two diagnostics are reports, not
 //!   checked against the mark; nothing here waits on a condition variable.
+//! - **The register's guard** (card A-3c-C-B, Work 3.2's K7 and Work 5a): an
+//!   [`InFlight`] holds a frame's entry from the moment its write of epoch-`k`
+//!   content begins until the guard drops, on every path. Its leaving
+//!   ([`ImageList::deregister_release`]) is a release, not checked against
+//!   the mark (card A-3c-B, Work 5), since a write that failed appends no
+//!   record; step 2's data phase asks [`ImageList::in_flight`] whether a
+//!   frame's write is in flight.
 //!
 //! Tests `image_list_rules`, `flip_refuses_open_list`,
 //! `list_reserved_at_open`, `image_record_bytes_bound`.
@@ -241,6 +248,22 @@ impl State {
             None => Ok(None),
             Some(_) => Err(Self::broken("a bucket chain with more links than records")),
         }
+    }
+
+    /// Take `f` out of the register (card A-3c-C-B): under the list's mutex.
+    fn leave(s: &mut State, f: FrameId) -> Result<(), StoreError> {
+        let taken = s
+            .in_flight
+            .iter_mut()
+            .find(|e| **e == Some(f))
+            .ok_or_else(|| {
+                StoreError::Internal(format!(
+                    "frame {} is not in the image-record list's register",
+                    f.0
+                ))
+            })?;
+        *taken = None;
+        Ok(())
     }
 }
 
@@ -476,19 +499,39 @@ impl<P: Primitives> ImageList<P> {
     /// [`StoreError::Internal`] if `f` is not registered, raised;
     /// [`StoreError::Stopped`] once a failure was marked.
     pub(crate) fn deregister(&self, poison: &Poison<P>, f: FrameId) -> Result<(), StoreError> {
-        self.under(poison, Entry::Acquire, |s| {
-            let taken = s
-                .in_flight
-                .iter_mut()
-                .find(|e| **e == Some(f))
-                .ok_or_else(|| {
-                    StoreError::Internal(format!(
-                        "frame {} is not in the image-record list's register",
-                        f.0
-                    ))
-                })?;
-            *taken = None;
-            Ok(())
+        self.under(poison, Entry::Acquire, |s| State::leave(s, f))
+    }
+
+    /// Leave the register as a release: [`Self::deregister`]'s effect with no
+    /// check of the mark (card A-3c-B, Work 5: "The releases, the guards'
+    /// methods on what a thread holds and the read-only report and test seams
+    /// are not checked"). It is the `Drop` of an [`InFlight`] guard, whose
+    /// thread may be leaving a path that failed and marked the store: that
+    /// write appends no record, so its entry goes whatever the mark says.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Internal`] if `f` is not registered, raised;
+    /// [`StoreError::Poisoned`] if the mutex was poisoned, raised.
+    pub(crate) fn deregister_release(
+        &self,
+        poison: &Poison<P>,
+        f: FrameId,
+    ) -> Result<(), StoreError> {
+        self.under(poison, Entry::Report, |s| State::leave(s, f))
+    }
+
+    /// Whether the register holds `f`: a write of epoch-`k` content by that
+    /// frame is in flight and has yet to append its record (card A-3c-C-B,
+    /// Work 6's D1; §5.2, §13 step 2). A report, not checked against the
+    /// mark.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Poisoned`] if the mutex was poisoned, raised.
+    pub(crate) fn in_flight(&self, poison: &Poison<P>, f: FrameId) -> Result<bool, StoreError> {
+        self.under(poison, Entry::Report, |s| {
+            Ok(s.in_flight.contains(&Some(f)))
         })
     }
 
@@ -635,5 +678,52 @@ impl<P: Primitives> ListProbe<'_, P> {
     /// [`StoreError::Internal`], raised, if `f` is not registered.
     pub fn deregister(&self, f: FrameId) -> Result<(), StoreError> {
         self.list.deregister(self.poison, f)
+    }
+}
+
+/// A frame's entry in the list's register, held as a guard (card A-3c-C-B,
+/// Work 3.2's K7 and Work 5a): made by [`InFlight::register`] when a write of
+/// epoch-`k` content begins that has yet to append its record, a claim's or a
+/// previous-epoch victim's, so that step 2's data phase passes the frame
+/// over (§5.2) and the map phase knows whose latch to wait on (§13 step 2).
+/// Its `Drop` leaves the register on every path: a success, an error that
+/// marked the store, or an unwinding. An error of the leaving is raised
+/// (XX000), never returned: a frame that was not registered is an engine
+/// invariant violation.
+pub(crate) struct InFlight<'a, P: Primitives> {
+    /// The list.
+    list: &'a ImageList<P>,
+    /// The pool's mark, which the list's refusals are raised through.
+    poison: &'a Poison<P>,
+    /// The frame whose write is in flight.
+    frame: FrameId,
+}
+
+impl<'a, P: Primitives> InFlight<'a, P> {
+    /// Enter `f` in the register and hold its entry (card A-3c-C-B): the
+    /// list's `register`, with the mark checked before and under the mutex.
+    ///
+    /// # Errors
+    ///
+    /// As the list's `register`: [`StoreError::Internal`], raised, if every
+    /// entry is taken; [`StoreError::Stopped`] once a failure was marked.
+    pub(crate) fn register(
+        list: &'a ImageList<P>,
+        poison: &'a Poison<P>,
+        f: FrameId,
+    ) -> Result<InFlight<'a, P>, StoreError> {
+        list.register(poison, f)?;
+        Ok(InFlight {
+            list,
+            poison,
+            frame: f,
+        })
+    }
+}
+
+impl<P: Primitives> Drop for InFlight<'_, P> {
+    /// Leave the register, as a release: with no check of the mark.
+    fn drop(&mut self) {
+        let _ = self.list.deregister_release(self.poison, self.frame);
     }
 }
