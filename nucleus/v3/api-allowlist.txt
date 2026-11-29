@@ -9,12 +9,14 @@
 # `BTree::open` nor `t.root_page()`; list `nucleus_store::BTree::open` to
 # allow the first. The type is followed under every name a crate gives it
 # (`use … as T`, a `type` alias, a re-export, `Self` in an `impl` for it) and
-# under every name a core crate gives it. A withheld name is refused at any
-# point of a path rooted at the type, after `>::` whatever stands inside the
-# brackets included (`<Id<BTree>>::CAP`, `<BTree as Same>::Me::open`): the
-# type can be reached that way through a generic alias or an associated type
-# that is the type. So a same-named item of another type is refused there too
-# (`Vec::<u8>::new()`): list the item. A
+# under every name a core crate gives it. A withheld name after `::` is
+# refused unless the head of its path is proved to be something other than a
+# listed type: a type or a module the crate declares, a name of the prelude,
+# the standard library or a dependency, and each segment between. A type
+# alias, a generic parameter, an associated type and a projection are never
+# proved (`T::Item::CAP`, `Id::<BTree>::CAP`, `<Id<BTree>>::CAP`,
+# `<BTree as Same>::Me::open`): the type can be reached that way. A turbofish
+# on a proven head is free (`Vec::<u32>::new()`). A
 # name withheld that way is also refused as a method call after a dot, on
 # every receiver in all standard-tier code, because the lint cannot see a
 # receiver's type: a value of the type reaches a file that never names it by

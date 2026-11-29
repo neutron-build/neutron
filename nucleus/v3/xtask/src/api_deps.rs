@@ -173,6 +173,76 @@ pub fn manifest_problems(meta: &str, core: &[String]) -> Result<(Vec<Problem>, u
     Ok((out, crates))
 }
 
+/// The crate names the API-surface lint needs from the same document (card
+/// A-1a-B-F2's fourth round): the standard-tier crates beside each other
+/// (`siblings`, as Rust names them), and the crates they depend on that are
+/// neither core crates nor packages of this workspace (`externals`, under the
+/// name the code uses: a dependency's `rename`, else its name). Nothing is
+/// read from the file system: a name is taken from the document or not at
+/// all. A document this reader cannot read is an error, never an empty list.
+pub fn crate_names(meta: &str, core: &[String]) -> Result<(Vec<String>, Vec<String>), String> {
+    let doc = Json::parse(meta)?;
+    let root = doc
+        .get("workspace_root")
+        .and_then(Json::as_str)
+        .ok_or("no workspace_root string")?;
+    let packages = doc
+        .get("packages")
+        .and_then(Json::as_arr)
+        .ok_or("no packages array")?;
+    let rust_name = |s: &str| s.replace('-', "_");
+    let workspace: Vec<String> = packages
+        .iter()
+        .filter_map(|p| p.get("name").and_then(Json::as_str))
+        .map(rust_name)
+        .collect();
+    let mut siblings = Vec::new();
+    let mut externals = Vec::new();
+    for package in packages {
+        let manifest = package
+            .get("manifest_path")
+            .and_then(Json::as_str)
+            .ok_or("a package without manifest_path")?;
+        let Some(dir) = Path::new(manifest).parent() else {
+            continue;
+        };
+        // Only a crate directly under crates/ that is not a core crate is
+        // standard-tier code (`manifest_problems` reads the same boundary).
+        if !dir
+            .to_string_lossy()
+            .starts_with(format!("{root}/crates/").as_str())
+            || dir
+                .file_name()
+                .is_some_and(|n| core.iter().any(|c| n == c.as_str()))
+        {
+            continue;
+        }
+        if let Some(n) = package.get("name").and_then(Json::as_str)
+            && !siblings.iter().any(|s| s == n)
+        {
+            siblings.push(rust_name(n));
+        }
+        for dep in package
+            .get("dependencies")
+            .and_then(Json::as_arr)
+            .ok_or("a package without a dependencies array")?
+        {
+            let name = dep
+                .get("name")
+                .and_then(Json::as_str)
+                .ok_or("a dependency without a name")?;
+            let local = rust_name(dep.get("rename").and_then(Json::as_str).unwrap_or(name));
+            // A core crate is one under whichever name it is depended on (the
+            // manifest rules refuse a rename): never another crate's.
+            let is_core = core.iter().any(|c| c == name || rust_name(c) == local);
+            if !is_core && !workspace.contains(&local) && !externals.contains(&local) {
+                externals.push(local);
+            }
+        }
+    }
+    Ok((siblings, externals))
+}
+
 /// The path of a dependency when it is a path dependency: cargo's `path`
 /// member (`--no-deps`), or the directory in a `path+file://…` source.
 fn dep_path(dep: &Json) -> Result<Option<String>, String> {
@@ -824,5 +894,49 @@ mod tests {
         assert!(
             manifest_problems(&meta(&package("zz", "/no/such/dir", &deps(&[]))), &core()).is_err()
         );
+    }
+
+    #[test]
+    fn crate_names_are_read_from_the_metadata() {
+        // Nothing is read from the file system: the document alone.
+        let std = package(
+            "zz-std",
+            "/ws/crates/zz-std",
+            &deps(&["plain", "registry", "spike", "bench"]),
+        );
+        let two = package("zz-two", "/ws/crates/zz-two", &deps(&[]));
+        let core_pkg = package("nucleus-store", "/ws/crates/nucleus-store", &deps(&[]));
+        let spike = package("zz-shim", "/ws/spikes/zz-shim", &deps(&[]));
+        let bench = package("zz-bshim", "/ws/bench/zz-bshim", &deps(&[]));
+        let (siblings, externals) = crate_names(
+            &meta(&format!("{std},{two},{core_pkg},{spike},{bench}")),
+            &core(),
+        )
+        .expect("a readable document");
+        // The standard-tier crates, as Rust names them; the dependencies that
+        // are neither core crates nor packages of the workspace.
+        assert_eq!(siblings, ["zz_std", "zz_two"]);
+        assert_eq!(externals, ["thiserror"]);
+        // A dependency under the name the code uses: its rename.
+        let renamed = std.replace(
+            "\"name\":\"thiserror\",\"source\":\"registry+https://github.com/rust-lang/crates.io-index\",\"req\":\"*\",\"kind\":null,\"rename\":null",
+            "\"name\":\"thiserror\",\"source\":\"registry+https://github.com/rust-lang/crates.io-index\",\"req\":\"*\",\"kind\":null,\"rename\":\"terr\"",
+        );
+        assert_ne!(renamed, std, "the replacement did not take");
+        let (_, externals) = crate_names(
+            &meta(&format!("{renamed},{two},{core_pkg},{spike},{bench}")),
+            &core(),
+        )
+        .expect("a readable document");
+        assert_eq!(externals, ["terr"]);
+        // A core crate depended on under another name is a core crate still
+        // (the manifest rules refuse that rename): never an external one.
+        let (_, externals) = crate_names(
+            &meta(&package("zz-std", "/ws/crates/zz-std", &deps(&["single"]))),
+            &core(),
+        )
+        .expect("a readable document");
+        assert!(externals.is_empty(), "{externals:?}");
+        assert!(crate_names("{", &core()).is_err());
     }
 }

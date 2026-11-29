@@ -10,7 +10,12 @@
 # into it. A second REWORK closed three routes a confirming gate found: a
 # listed type reached through a type-level identity (`<Id<BTree>>::CAP`), a
 # macro of the crate renamed by `use`, and a step whose `.` is handed to a
-# macro as a variable (`join!($x, ., $m)`).
+# macro as a variable (`join!($x, ., $m)`). A third REWORK inverted the rule
+# on a type reached under a name the lint cannot see: a withheld name after
+# `::` is refused unless the path's head is proved to be something else, and
+# the heads are allowlisted; and it closed a withheld name at any place in a
+# crate macro's invocation, and a withheld literal next to a macro variable
+# in a rule.
 # Standard-tier code may use only the allowlisted public API of the core crates
 # nucleus-store, nucleus-env, nucleus-am and nucleus-txn (PLAN-v3 §6.1). Allowlist: api-allowlist.txt.
 #
@@ -44,11 +49,20 @@
 #   item), a `Self` written in a macro's rules is followed to where an
 #   `impl` for the type invokes the macro, and an item's name is not passed
 #   to a macro that steps into it (`BTree::$f`). A withheld name is not given
-#   to a macro of the crate at all, whatever its rules (`$x.$m()`,
-#   `join!($x, ., $m)`); it is refused at any point of a path rooted at the
-#   type, after `>::` whatever stands inside the brackets included
-#   (`<Id<BTree>>::CAP`, `<BTree as Same>::Me::open`); and a macro of the
-#   crate is not renamed by `use`;
+#   to a macro of the crate at all, wherever it stands in the invocation
+#   (`$x.$m()`, `join!($x, ., $m)`, `x::root_page`); a withheld literal of a
+#   rule is refused next to a macro variable (`BTree $a CAP`, called
+#   `m!(::)`). A withheld name after `::` is refused unless the head of its
+#   path is proved to be something other than a listed type: a type or a
+#   module the crate declares, `crate`/`self`/`super`, a name of the prelude,
+#   `std`/`core`/`alloc`, a dependency, and each segment between; a type
+#   alias, a generic parameter, an associated type, a projection and a
+#   bracket are never proved (`T::Item::CAP`, `Id::<BTree>::CAP`,
+#   `<Id<BTree>>::CAP`, `<BTree as Same>::Me::open`). A turbofish on a proven
+#   head is free (`Vec::<u32>::new()`). `Self` is judged by the same heads
+#   (`impl Ext for Id<BTree>` may be the listed type; `impl Trait` in a
+#   method's signature is no impl block); and a macro of the crate is not
+#   renamed by `use`;
 # - a renamed dependency on a core crate, because the lint matches crate names.
 #   The grep below reads the manifests as text (so it also sees the root
 #   manifest's [workspace.dependencies], which cargo lists only where a crate
@@ -288,6 +302,16 @@ shim() {
   mkdir -p "$d/src"
   printf '[package]\nname = "%s"\nversion = "0.1.0"\nedition = "2024"\n\n[dependencies]\nnucleus-store = { path = "%s" }\n' "$2" "$3" >"$d/Cargo.toml"
   printf 'pub use nucleus_store::*;\n' >"$d/src/lib.rs"
+}
+
+# sibling NAME LIB_RS: one more standard-tier crate, crates/NAME, which depends
+# on the core crates by path. Its files are read with the first crate's; the
+# standard crate may depend on it (a MANIFEST-LINE of std).
+sibling() {
+  local d=$st_case/crates/$1
+  mkdir -p "$d/src"
+  printf '[package]\nname = "%s"\nversion = "0.1.0"\nedition = "2024"\n\n[dependencies]\nnucleus-store = { path = "../nucleus-store" }\nnucleus-env = { path = "../nucleus-env" }\n' "$1" >"$d/Cargo.toml"
+  printf '%s\n' "$2" >"$d/src/lib.rs"
 }
 
 # proc_macro_crate: a proc-macro crate under crates/ (zz-pm), depending on
@@ -1240,16 +1264,461 @@ pub fn k() -> usize {
   allow nucleus_store::BTree
   refused B6-ANGLE-PROJECTION '`open` follows `>::` and is withheld from the listed type `nucleus_store::BTree`' '`BTree::open` is'
   refused B6-ANGLE-PROJECTION-CONST 'crates/zz-std/src/lib.rs:9: `CAP` follows `>::` and is withheld from the listed type `nucleus_store::BTree`' 'api-surface: 3 violation(s)'
-  # The cost, as after a dot: a same-named item of another type is refused
-  # until the item is listed.
+  # Narrowed (the third gate, finding 4): a turbofish, or generic arguments, on
+  # a head the lint can vouch for are the toolchain's or the crate's own, and
+  # free. The first version refused them as the collision, which cost
+  # nucleus-wire six `Vec::<…>::new()` paths and no remedy but listing `new`
+  # on every listed type that has it.
+  fx
+  std 'pub fn k() -> Vec<u8> {
+    Vec::<u32>::new()
+}'
+  allow nucleus_store::BTree
+  clean B6-CONTROL-TURBOFISH-PRELUDE
+  fx
+  std 'use std::collections::HashMap;
+pub fn k() -> usize {
+    Vec::<u32>::new().len() + HashMap::<String, u8>::new().len() + Vec::<u8>::with_capacity(4).len()
+}'
+  allow nucleus_store::BTree
+  clean B6-CONTROL-TURBOFISH-STDLIB
+  fx
+  std 'pub struct Wrap<A>(pub A);
+impl<A> Wrap<A> {
+    pub const CAP: usize = 1;
+}
+pub fn k() -> usize {
+    Wrap::<u8>::CAP + Wrap<u8>::CAP
+}'
+  allow nucleus_store::BTree
+  clean B6-CONTROL-GENERIC-ARGS-OWN-TYPE
   fx
   std 'pub fn k() -> Vec<u8> {
     Vec::<u8>::new()
 }'
-  allow nucleus_store::BTree
-  refused B6-ANGLE-COLLISION '`new` follows `>::` and is withheld from the listed type `nucleus_store::BTree`'
   allow nucleus_store::BTree::new
   clean B6-CONTROL-ANGLE-LISTED
+  # The path goes on past the item: judged again, segment by segment.
+  fx
+  std 'pub fn k() -> u8 {
+    Vec::<u8>::IntoIter::new().count() as u8
+}'
+  allow nucleus_store::BTree
+  refused B6-TURBOFISH-THEN-PROJECTION 'crates/zz-std/src/lib.rs:2: `new` is withheld from the listed type `nucleus_store::BTree`, and the path to it is `Vec::IntoIter::new`: its segment `IntoIter` is not one the lint can vouch for'
+  # An alias made by a macro is no proven head: the listed type inside the
+  # turbofish is read by the short form.
+  fx
+  std 'macro_rules! mk {
+    ($n:ident) => {
+        pub type $n<A> = A;
+    };
+}
+mk!(V2);
+pub fn k() -> usize {
+    V2::<nucleus_store::BTree>::CAP
+}'
+  allow nucleus_store::BTree
+  refused B6-ALIAS-BY-MACRO-TURBOFISH 'crates/zz-std/src/lib.rs:8: `BTree::CAP` is `nucleus_store::BTree::CAP`'
+
+  # Rule H (the fourth round). A withheld name after `::` is refused unless
+  # the path's head is proved to be something other than a listed type: a
+  # type or a module the crate declares, a name of the prelude, another
+  # crate's root, and each segment between. Anything else may be the listed
+  # type behind a type alias, a generic parameter's associated type or a
+  # projection. The third gate's N7 and N7b: a shorthand projection off a
+  # generic parameter.
+  fx
+  std 'pub trait Same {
+    type Me;
+}
+impl<A> Same for A {
+    type Me = A;
+}
+fn g<T: Same<Me = nucleus_store::BTree>>() -> usize {
+    T::Me::CAP
+}
+pub fn k() -> usize {
+    g::<nucleus_store::BTree>()
+}'
+  allow nucleus_store::BTree
+  refused B6-HEAD-GENERIC-PARAMETER 'crates/zz-std/src/lib.rs:8: `CAP` is withheld from the listed type `nucleus_store::BTree`, and the path to it is `T::Me::CAP`: its segment `T` is not one the lint can vouch for'
+  fx
+  std 'fn g<T: IntoIterator<Item = nucleus_store::BTree>>() -> usize {
+    T::Item::CAP
+}
+pub fn k() -> usize {
+    g::<Option<nucleus_store::BTree>>()
+}'
+  allow nucleus_store::BTree
+  refused B6-HEAD-STD-SHORTHAND 'crates/zz-std/src/lib.rs:2: `CAP` is withheld from the listed type `nucleus_store::BTree`, and the path to it is `T::Item::CAP`: its segment `T` is not one the lint can vouch for'
+  # A type alias is no proven head, whatever it stands for.
+  fx
+  std 'pub type Y = u8;
+pub fn k() -> usize {
+    Y::CAP
+}'
+  allow nucleus_store::BTree
+  refused B6-HEAD-ALIAS-PLAIN 'crates/zz-std/src/lib.rs:3: `CAP` is withheld from the listed type `nucleus_store::BTree`, and the path to it is `Y::CAP`: its segment `Y` is not one the lint can vouch for'
+  fx
+  std 'pub type Id<A> = A;
+pub fn k() -> usize {
+    Id::<u8>::CAP
+}'
+  allow nucleus_store::BTree
+  refused B6-HEAD-ALIAS-TURBOFISH 'crates/zz-std/src/lib.rs:3: `CAP` follows `>::` and is withheld from the listed type `nucleus_store::BTree`'
+  # A module the crate does not declare.
+  fx
+  std 'pub fn k() -> usize {
+    crate::m::CAP
+}'
+  allow nucleus_store::BTree
+  refused B6-HEAD-UNDECLARED-MODULE 'crates/zz-std/src/lib.rs:2: `CAP` is withheld from the listed type `nucleus_store::BTree`, and the path to it is `crate::m::CAP`: its segment `m` is not one the lint can vouch for'
+  # Proven heads: a type and a module the crate declares, under `crate`,
+  # `self`, `::`, and the prelude.
+  fx
+  std 'pub struct Thing;
+impl Thing {
+    pub const CAP: usize = 3;
+}
+pub mod m {
+    pub const CAP: usize = 2;
+}
+pub fn k() -> usize {
+    Thing::CAP + crate::m::CAP + self::m::CAP + ::m::CAP + u8::MAX as usize + core::option::Option::<u8>::None.unwrap_or(0) as usize
+}'
+  allow nucleus_store::BTree
+  clean B6-CONTROL-HEAD-VOUCHED
+
+  # `Self` in an impl whose self type the lint cannot resolve to a type of its
+  # own (the third gate's N4): it may be the listed type, and is judged as one.
+  fx
+  std 'pub type Id<A> = A;
+pub trait Ext {
+    fn c() -> usize;
+}
+impl Ext for Id<nucleus_store::BTree> {
+    fn c() -> usize {
+        let _t = Self::open(7);
+        Self::CAP
+    }
+}'
+  allow nucleus_store::BTree
+  refused B6-SELF-UNRESOLVED-ALIAS 'crates/zz-std/src/lib.rs:7: `Self::open`: `Self` is the self type of an impl whose head the lint cannot vouch for (a type alias, a generic parameter, a projection or a name it cannot place), so it may be the listed type `nucleus_store::BTree`, and `open` is withheld from that type'
+  refused B6-SELF-UNRESOLVED-ALIAS-CONST 'crates/zz-std/src/lib.rs:8: `Self::CAP`: `Self` is the self type of an impl whose head the lint cannot vouch for' 'follows `>::`'
+  fx
+  std 'pub trait Same {
+    type Me;
+}
+impl<A> Same for A {
+    type Me = A;
+}
+pub trait Ext {
+    fn c() -> usize;
+}
+impl<T: Same<Me = nucleus_store::BTree>> Ext for T {
+    fn c() -> usize {
+        Self::Me::CAP
+    }
+}'
+  allow nucleus_store::BTree
+  refused B6-SELF-UNRESOLVED-GENERIC 'crates/zz-std/src/lib.rs:12: `CAP` is withheld from the listed type `nucleus_store::BTree`, and the path to it is `Self::Me::CAP`: its segment `Me` is not one the lint can vouch for'
+  fx
+  std 'pub type Id<A> = A;
+pub trait Ext {
+    fn c() -> usize;
+}
+impl Ext for Id<nucleus_store::BTree> {
+    fn c() -> usize {
+        let _ = Self::$f;
+        0
+    }
+}'
+  allow nucleus_store::BTree
+  refused B6-SELF-UNRESOLVED-VARIABLE 'crates/zz-std/src/lib.rs:7: `Self::$…` steps from a self type the lint cannot resolve, which may be the listed type `nucleus_store::BTree`'
+  fx
+  std 'pub type Id<A> = A;
+pub trait Ext {
+    fn c() -> usize;
+}
+impl Ext for Id<nucleus_store::BTree> {
+    fn c() -> usize {
+        let _ = call!(Self);
+        0
+    }
+}'
+  allow nucleus_store::BTree
+  refused B6-SELF-UNRESOLVED-ARGUMENT 'crates/zz-std/src/lib.rs:7: `Self` is handed to a macro as an argument inside an impl whose self type the lint cannot resolve'
+  fx
+  std 'macro_rules! go {
+    () => {
+        Self::CAP
+    };
+}
+pub type Id<A> = A;
+pub trait Ext {
+    fn c() -> usize;
+}
+impl Ext for Id<nucleus_store::BTree> {
+    fn c() -> usize {
+        go!()
+    }
+}'
+  allow nucleus_store::BTree
+  refused B6-SELF-UNRESOLVED-MACRO 'crates/zz-std/src/lib.rs:12: macro `go!` is invoked inside an impl whose self type the lint cannot resolve to a type of its own, so `Self` there may be the listed type `nucleus_store::BTree`, and its body reaches an item of the type through `Self`'
+  # Resolved: a reference's referent (rustc reaches no inherent item of it
+  # through the reference), the prelude, a type the crate declares.
+  fx
+  std 'pub trait Ext {
+    fn c() -> usize;
+}
+pub struct Thing;
+impl Thing {
+    pub const CAP: usize = 1;
+}
+impl Ext for &nucleus_store::BTree {
+    fn c() -> usize {
+        0
+    }
+}
+impl Ext for Vec<nucleus_store::BTree> {
+    fn c() -> usize {
+        Self::new().len()
+    }
+}
+impl Ext for Thing {
+    fn c() -> usize {
+        Self::CAP
+    }
+}'
+  allow nucleus_store::BTree nucleus_store::BTree::new
+  clean B6-CONTROL-SELF-RESOLVED
+  # `impl Trait` in a method's signature is no impl block. Read as one (an
+  # `impl` keyword anywhere), the method's body passed for the block, and
+  # `Self` in it for another type's: these two compiled and passed the third
+  # round's lint clean.
+  fx
+  std 'pub trait Ext { fn c(x: impl Copy) -> usize; }
+impl Ext for nucleus_store::BTree {
+    fn c(_x: impl Copy) -> usize {
+        Self::CAP
+    }
+}'
+  allow nucleus_store::BTree
+  refused B6-SELF-IMPL-TRAIT-ARGUMENT 'crates/zz-std/src/lib.rs:4: `Self::CAP` is `nucleus_store::BTree::CAP`'
+  fx
+  std 'pub trait Ext { fn c() -> Box<impl Copy>; }
+impl Ext for nucleus_store::BTree {
+    fn c() -> Box<impl Copy> {
+        let _ = Self::CAP;
+        Box::new(1)
+    }
+}'
+  allow nucleus_store::BTree
+  refused B6-SELF-BOX-IMPL-TRAIT-RETURN 'crates/zz-std/src/lib.rs:4: `Self::CAP` is `nucleus_store::BTree::CAP`'
+  # Between `Self` and the name, a segment may be the listed type in an impl
+  # for a declared type too (`type Me = BTree;` is legal there): the alias
+  # reader binds `Me` by name, and the item is reported under the type's own.
+  fx
+  std 'pub trait Same { type Me; }
+pub struct Thing;
+impl Same for Thing { type Me = nucleus_store::BTree; }
+pub trait Ext { fn c() -> usize; }
+impl Ext for Thing {
+    fn c() -> usize {
+        Self::Me::CAP
+    }
+}'
+  allow nucleus_store::BTree
+  refused B6-SELF-OWN-TYPE-PROJECTION 'crates/zz-std/src/lib.rs:7: `BTree::CAP` is `nucleus_store::BTree::CAP`'
+
+  # Rule M (the fourth round). A withheld name is refused wherever it stands in
+  # the invocation of a macro the crate defines: a rule can match a literal
+  # prefix or suffix, or take the tokens whole, so no position is free. The
+  # third gate's N5, N6, N15, N11 and N8.
+  fx
+  std 'macro_rules! call {
+    ($x:expr, x::$m:ident) => {
+        $x.$m()
+    };
+}
+pub fn k() -> u64 {
+    let t = nucleus_store::BTree::new();
+    call!(t, x::root_page)
+}'
+  allow nucleus_store::BTree nucleus_store::BTree::new
+  refused B6-NAME-IN-MACRO-PREFIXED 'crates/zz-std/src/lib.rs:8: macro `call!` is given `root_page`, a name withheld from the listed type `nucleus_store::BTree`'
+  fx
+  std 'macro_rules! call { ($x:expr, < $m:ident) => { $x.$m() } }
+pub fn k() -> u64 { let t = nucleus_store::BTree::new(); call!(t, < root_page) }'
+  allow nucleus_store::BTree nucleus_store::BTree::new
+  refused B6-NAME-IN-MACRO-AFTER-LT 'crates/zz-std/src/lib.rs:2: macro `call!` is given `root_page`'
+  fx
+  std 'macro_rules! call { ($x:expr, $m:ident :: x) => { $x.$m() } }
+pub fn k() -> u64 { let t = nucleus_store::BTree::new(); call!(t, root_page::x) }'
+  allow nucleus_store::BTree nucleus_store::BTree::new
+  refused B6-NAME-IN-MACRO-SUFFIXED 'crates/zz-std/src/lib.rs:2: macro `call!` is given `root_page`'
+  fx
+  std 'macro_rules! call { ($x:expr, . $m:ident) => { $x.$m() } }
+pub fn k() -> u64 { let t = nucleus_store::BTree::new(); call!(t, .root_page) }'
+  allow nucleus_store::BTree nucleus_store::BTree::new
+  refused B6-NAME-IN-MACRO-AFTER-DOT 'crates/zz-std/src/lib.rs:2: macro `call!` is given `root_page`' 'method `root_page` of the listed type'
+  fx
+  std 'macro_rules! call { ($x:expr, $m:ident) => { $x.$m() } }
+pub fn k() -> u64 { let t = nucleus_store::BTree::new(); call!(t, r#root_page) }'
+  allow nucleus_store::BTree nucleus_store::BTree::new
+  refused B6-NAME-IN-MACRO-RAW 'crates/zz-std/src/lib.rs:2: macro `call!` is given `root_page`'
+  fx
+  std 'macro_rules! m { ($e:expr) => { $e } }
+pub fn k() -> usize {
+    m!(T::CAP)
+}'
+  allow nucleus_store::BTree
+  refused B6-NAME-IN-MACRO-PATH 'crates/zz-std/src/lib.rs:3: macro `m!` is given `CAP`, a name withheld from the listed type `nucleus_store::BTree`' 'the path to it is'
+  # Inside a macro of the toolchain that the crate macro takes whole, and
+  # inside a rule.
+  fx
+  std 'macro_rules! m { ($e:expr) => { $e } }
+pub fn k(root_page: u64) -> String {
+    m!(format!("{}", root_page))
+}'
+  allow nucleus_store::BTree
+  refused B6-NAME-IN-MACRO-NESTED 'crates/zz-std/src/lib.rs:3: macro `m!` is given `root_page`'
+  fx
+  std 'macro_rules! inner { ($x:expr) => { () } }
+macro_rules! outer { () => { inner!(CAP) } }
+pub fn k() {
+    outer!();
+}'
+  allow nucleus_store::BTree
+  refused B6-NAME-IN-MACRO-IN-RULE 'crates/zz-std/src/lib.rs:2: macro `inner!` is given `CAP`'
+  # The toolchain's macros, given the same tokens: free.
+  fx
+  std 'pub mod x {
+    pub const root_page: u64 = 1;
+}
+pub fn k(root_page: u64) -> u64 {
+    assert_eq!(x::root_page, 1);
+    assert_eq!(root_page, 2);
+    root_page
+}'
+  allow nucleus_store::BTree
+  clean B6-CONTROL-TOOLCHAIN-ANYWHERE
+
+  # Rule T (the fourth round). In a rule, a withheld name that a macro variable
+  # or a repetition stands next to is refused: what the macro is given can
+  # join the path. The third gate's N9, N10 and N10b.
+  fx
+  std 'macro_rules! m {
+    ($a:tt) => {
+        nucleus_store::BTree $a CAP
+    };
+}
+pub fn k() -> usize {
+    m!(::)
+}'
+  allow nucleus_store::BTree
+  refused B6-NAME-AFTER-PIECE 'crates/zz-std/src/lib.rs:3: `CAP` is withheld from the listed type `nucleus_store::BTree`, and in this rule it follows a macro variable or a repetition directly'
+  fx
+  std 'pub type Id<A> = A;
+macro_rules! m { ($a:tt) => { <Id<nucleus_store::BTree> $a :: CAP } }
+pub fn k() -> usize { m!(>) }'
+  allow nucleus_store::BTree
+  refused B6-NAME-AFTER-PIECE-COLONS 'crates/zz-std/src/lib.rs:2: `CAP` is withheld from the listed type `nucleus_store::BTree`, and the path to it is rooted in something the lint cannot read as a type'
+  fx
+  std 'macro_rules! m { ($a:tt) => { <nucleus_store::BTree $a :: CAP } }
+pub fn k() -> usize { m!(>) }'
+  allow nucleus_store::BTree
+  refused B6-NAME-AFTER-PIECE-ANGLE 'crates/zz-std/src/lib.rs:1: `CAP` is withheld from the listed type `nucleus_store::BTree`, and the path to it is rooted in something the lint cannot read as a type'
+  fx
+  std 'macro_rules! c { ($t:path) => { $t::CAP } }
+pub fn k() -> usize { c!(x) }'
+  allow nucleus_store::BTree
+  refused B6-NAME-AFTER-VARIABLE-HEAD 'crates/zz-std/src/lib.rs:1: `CAP` is withheld from the listed type `nucleus_store::BTree`, and the path to it is rooted in something the lint cannot read as a type'
+  fx
+  std 'macro_rules! m { ($($a:tt)*) => { $($a)* :: CAP } }
+pub fn k() -> usize { m!(x) }'
+  allow nucleus_store::BTree
+  refused B6-NAME-AFTER-REPETITION 'crates/zz-std/src/lib.rs:1: `CAP` is withheld from the listed type `nucleus_store::BTree`, and the path to it is rooted in something the lint cannot read as a type'
+  fx
+  std 'macro_rules! m { ($($a:tt)*) => { $($a)* :: CAP } }
+pub fn k() -> usize { m!(nucleus_store::BTree) }'
+  allow nucleus_store::BTree
+  refused B6-PIECES-LISTED-ROOT 'crates/zz-std/src/lib.rs:1: `CAP` is withheld from the listed type `nucleus_store::BTree`, and the path to it is rooted in something the lint cannot read as a type'
+  # The third gate's MYB: an item's name a macro passes, after a segment the
+  # lint cannot see through, written in a rule.
+  fx
+  std 'pub trait Same { type Me; }
+impl<A> Same for A { type Me = A; }
+macro_rules! c { ($f:ident) => { <nucleus_store::BTree as Same>::Me::$f } }
+pub fn k() -> usize { c!(CAP) }'
+  allow nucleus_store::BTree
+  refused B6-THROUGH-PROJECTION-VARIABLE 'crates/zz-std/src/lib.rs:3: `Me::$…` steps through a type the lint cannot see into an item whose name a macro passes'
+  fx
+  std 'macro_rules! call { ($x:expr, $m:ident) => { $x.$m() } }
+use crate::{call as cc};
+pub fn k() -> u64 { let t = nucleus_store::BTree::new(); cc!(t, root_page) }'
+  allow nucleus_store::BTree nucleus_store::BTree::new
+  refused B6-RENAME-IN-GROUP 'crates/zz-std/src/lib.rs:2: `use call as cc;` renames a macro the crate defines'
+
+  # A sibling standard-tier crate: its files are read too. An alias or a
+  # re-export of the listed type there is the listed type's name here (the
+  # third gate's N1 and N1b), and a macro it exports is judged by its rules
+  # (N2 and N3).
+  fx
+  sibling zz-a 'pub use nucleus_store::BTree as Tree;'
+  std 'pub fn k() -> usize {
+    zz_a::Tree::CAP
+}' 'zz-a = { path = "../zz-a" }'
+  allow nucleus_store::BTree
+  refused B6-SIBLING-REEXPORT 'crates/zz-std/src/lib.rs:2: `BTree::CAP` is `nucleus_store::BTree::CAP`'
+  fx
+  sibling zz-a 'pub type Tree = nucleus_store::BTree;'
+  std 'pub fn k() -> usize {
+    zz_a::Tree::CAP
+}' 'zz-a = { path = "../zz-a" }'
+  allow nucleus_store::BTree
+  refused B6-SIBLING-ALIAS 'crates/zz-std/src/lib.rs:2: `BTree::CAP` is `nucleus_store::BTree::CAP`'
+  fx
+  sibling zz-a '#[macro_export]
+macro_rules! call {
+    ($x:expr, $m:ident) => {
+        $x.$m()
+    };
+}'
+  std 'pub fn k() -> u64 {
+    let t = nucleus_store::BTree::new();
+    zz_a::call!(t, root_page)
+}' 'zz-a = { path = "../zz-a" }'
+  allow nucleus_store::BTree nucleus_store::BTree::new
+  refused B6-SIBLING-MACRO-METHOD 'crates/zz-std/src/lib.rs:3: macro `call!` is given `root_page`'
+  fx
+  sibling zz-a '#[macro_export]
+macro_rules! go {
+    () => {
+        Self::CAP
+    };
+}'
+  std 'pub trait Ext {
+    fn c() -> usize;
+}
+impl Ext for nucleus_store::BTree {
+    fn c() -> usize {
+        zz_a::go!()
+    }
+}' 'zz-a = { path = "../zz-a" }'
+  allow nucleus_store::BTree
+  refused B6-SIBLING-MACRO-SELF 'crates/zz-std/src/lib.rs:6: macro `go!` is invoked inside an impl for the listed type `nucleus_store::BTree`'
+  # A sibling's own declared type is a head the lint can vouch for.
+  fx
+  sibling zz-a 'pub struct Other;
+impl Other {
+    pub const CAP: usize = 3;
+}'
+  std 'pub fn k() -> usize {
+    zz_a::Other::CAP
+}' 'zz-a = { path = "../zz-a" }'
+  allow nucleus_store::BTree
+  clean B6-CONTROL-SIBLING-OWN-TYPE
 
   # The projection written without brackets: a path rooted at the listed type
   # goes on past a segment the lint cannot see, which may be the type itself
