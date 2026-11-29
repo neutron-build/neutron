@@ -20,6 +20,13 @@
 //!   Tests `tree_model_exact`, `split_without_retained_ancestor_refused`
 //!   (through `insert_early_release`, the seed's X-0-F1-F1 hook); mutants
 //!   COUPLING-EARLY-RELEASE, LEAF-SAFE-INNER-COST, G-ERR-AS-ROOT.
+//! - **No guard is a local when an error can arise** (§9.2 item 1: "The
+//!   failing operation makes [the mark] before it releases its first latch,
+//!   the gate or a pin"; `op.rs`'s release order): W4 puts the child on the
+//!   path before `page::is_safe` reads its header, and L8 (1) puts each
+//!   created page in the context before `page::init_body`. Test
+//!   `insert_marks_before_releasing_a_damaged_child` (card A-4a-C's
+//!   rework); mutant W4-SAFE-ON-A-LOCAL.
 //! - **I-ROOT-STABLE** (§6.3: "A tree's root LPID is fixed when the tree is
 //!   created and never changes"; "Root split: move the root's cells into two
 //!   new pages and rewrite the root as an inner page with two children"): L9
@@ -244,15 +251,21 @@ fn attempt<'o, H: File, P: Primitives>(
             );
         };
         let page = pin.into_exclusive()?;
-        let safe = args.early_release || page::is_safe(&page)?;
-        if safe {
-            op.path.clear();
-        }
         op.path.push(Held {
             page,
             lpid: child_lpid,
             depth: next,
         });
+        // The safety test reads a guard the context holds (§9.2 item 1): a
+        // child whose header it refuses stays latched and pinned there until
+        // `fail_stop` has marked the store (card A-4a-C's rework, R2).
+        let safe = args.early_release || page::is_safe(&top(op)?.page)?;
+        if safe {
+            // Every ancestor above the child (§6.2), each its latch then its
+            // pin; the child stays.
+            let child_at = op.path.len().saturating_sub(1);
+            op.path.drain(..child_at);
+        }
         depth = next;
         op.passed(child_key, depth);
     }
@@ -592,9 +605,15 @@ fn split<'o, H: File, P: Primitives>(
                 ));
             };
             match pool.create(res, key, kind_of(*kind), e)? {
-                CreateOutcome::Created(mut made) => {
-                    page::init_body(&mut made, *kind)?;
+                CreateOutcome::Created(made) => {
+                    // The context holds the page before anything can fail on
+                    // it (§9.2 item 1; card A-4a-C's rework, R2).
                     op.new_pages.push(made);
+                    let made = op
+                        .new_pages
+                        .last_mut()
+                        .ok_or_else(|| internal("the split lost a page it had just made"))?;
+                    page::init_body(made, *kind)?;
                     break;
                 }
                 // A frame holds an allocated LPID's page live: damage.

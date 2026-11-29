@@ -3,8 +3,9 @@
 //! size; the split's boundaries at the byte, at every page size; the shortest
 //! separator and the group-boundary preference; the sizes and validity a
 //! write checks; the re-insert of an existing key; the epoch a mutation
-//! takes; the split's creation waiting for a load holding no map latch; and,
-//! from card A-4a-C's rework, the release order of a restart.
+//! takes; the split's creation waiting for a load holding no map latch; and, from
+//! card A-4a-C's rework, the release order of a restart and the mark before
+//! a damaged child's release.
 //!
 //! Each store is at fanout 4. `split_waits_for_load_unlatched` runs on a
 //! 128-frame store for three callers (`2 × F_min(2)`, `F_min(2)` = 64), where
@@ -29,7 +30,8 @@
 //! VALIDATE-OFF (`insert_validates_entries`), MUTATE-OLD-EPOCH
 //! (`mutation_takes_current_epoch`), CREATE-WAIT-UNDER-MAPLEAF
 //! (`split_waits_for_load_unlatched`); and, from card A-4a-C's rework,
-//! RESTART-GATE-BEFORE-PATH (`restart_releases_its_latches_before_its_gate`).
+//! RESTART-GATE-BEFORE-PATH (`restart_releases_its_latches_before_its_gate`),
+//! W4-SAFE-ON-A-LOCAL (`insert_marks_before_releasing_a_damaged_child`).
 
 mod btree_support;
 mod buf_support;
@@ -40,8 +42,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use btree_support::{
-    FANOUT, PS, Steer, TreeFile, build, build_inner_over, ek, evict_all, invalid, leak_check, live,
-    pin, probe, said, store, walk,
+    FANOUT, PS, Steer, TreeFile, build, build_inner_over, ek, evict_all, invalid, leaf, leak_check,
+    live, over, pin, probe, rewrite, said, store, walk,
 };
 use buf_support::{Event, Pauser, spawn};
 use nucleus_store::StoreError;
@@ -1589,6 +1591,92 @@ fn restart_releases_its_latches_before_its_gate() {
     let mut trees: Vec<BTree<'_, TreeFile>> = vec![tree];
     trees.extend([2u64, 3, 4].iter().map(|x| BTree::at(&pool, *x)));
     leak_check(&pool, &trees).expect("no leak");
+}
+
+/// The mark precedes the release of a child its header refuses (card
+/// A-4a-C's rework, R2; §9.2 item 1: "The failing operation makes [the mark]
+/// before it releases its first latch, the gate or a pin"; §6.2's safety
+/// test, which reads the child's header): a root over leaves `a` and `b`;
+/// `b`'s B+tree header carries a non-zero reserved field (bytes 26..28),
+/// which `page::header` refuses, written through `rewrite`. An insert that
+/// routes to `b` fails W4's safety test. A pool hook records the poison's
+/// class at `b`'s first `Unpinned` after its `Pinned`. Pass: `Corrupt`; the
+/// record is `Some(DataCorrupted)`: `b` stayed latched and pinned in the
+/// operation's context until `fail_stop` had marked the store; the poison
+/// broadcast; no `FirstMutation` fired; every later call answers `Stopped`.
+/// Mutant W4-SAFE-ON-A-LOCAL.
+#[test]
+fn insert_marks_before_releasing_a_damaged_child() {
+    let (_file, pool) = store(4096, 34, FANOUT, 1).expect("a store");
+    let shape = over(vec![
+        leaf(&[(1, 5)]).expect("leaf a"),
+        leaf(&[(3, 5)]).expect("leaf b"),
+    ])
+    .expect("the root's shape");
+    let root = build(&pool, &shape).expect("the tree");
+    let (_, b, _) = inner_cells(&pool, root).expect("the root's cells");
+    assert_eq!(
+        leaf_cells(&pool, b).expect("b's cells").len(),
+        1,
+        "the root's right-most child is b"
+    );
+    rewrite(&pool, b, |g| {
+        g.get_mut(26..28)
+            .ok_or_else(|| invalid("the page's bytes 26..28"))?
+            .copy_from_slice(&[0x01, 0x00]);
+        Ok(())
+    })
+    .expect("b's header damaged");
+    {
+        let p = pin(&pool, lpid(b), &Hold::nothing()).expect("b pinned");
+        let g = p.latch_shared().expect("b latched");
+        assert!(
+            page::header(&g).is_err(),
+            "the damage is one page::header refuses"
+        );
+    }
+    let steer = Steer::new();
+    let seen_pinned = Arc::new(AtomicBool::new(false));
+    let record: Arc<Mutex<Option<Option<Sqlstate>>>> = Arc::new(Mutex::new(None));
+    let poison: Arc<nucleus_store::poison::Poison> = Arc::clone(pool.poison());
+    let seen = Arc::clone(&seen_pinned);
+    let rec = Arc::clone(&record);
+    pool.set_hook(Some(Arc::new(move |point, at, _frame| {
+        if point == HookPoint::Pinned && at == lpid(b) {
+            seen.store(true, Ordering::SeqCst);
+        } else if point == HookPoint::Unpinned && at == lpid(b) && seen.load(Ordering::SeqCst) {
+            let mut record = lock(&rec);
+            if record.is_none() {
+                *record = Some(poison.class());
+            }
+        }
+    })));
+    let tree = BTree::at(&pool, root).with_hook(steer.hook());
+    let before = pool.broadcast_count();
+    let err = tree
+        .insert(&ek(4, 5), &live(&[1]).expect("a value"), 0)
+        .expect_err("an insert that routes to b");
+    assert!(matches!(err, StoreError::Corrupt(_)), "{err:?}");
+    assert_eq!(
+        *lock(&record),
+        Some(Some(Sqlstate::DataCorrupted)),
+        "the mark did not precede the child's release"
+    );
+    assert!(
+        pool.broadcast_count() > before,
+        "the poison did not broadcast"
+    );
+    assert_eq!(pool.poison().class(), Some(Sqlstate::DataCorrupted));
+    let log = steer.log();
+    assert!(
+        !log.iter().any(|e| matches!(e, TreeEvent::FirstMutation)),
+        "the failed insert mutated: {log:?}"
+    );
+    let later = tree.get(&ek(1, 5)).expect_err("get on a stopped store");
+    assert!(
+        matches!(later, StoreError::Stopped(Sqlstate::DataCorrupted)),
+        "{later:?}"
+    );
 }
 
 /// A mutation takes the gate's epoch (card A-4a-C, Work 6; L10; §5.6, §3.1):
