@@ -224,14 +224,30 @@
 //! appends under the written frame's latch before it releases it (§13 step
 //! 2). The map phase is card A-3c-C-C's.
 //!
+//! Card A-3c-C-C: the image refs (`cmap`, §4.1: a MapLeaf's beside its
+//! current ref, a MapInner's with the MapInners, the root's in the root
+//! tuple, moved by a new level), step 2's map phase (`step2`, Work 6's M0–M6,
+//! its module doc quotes §13 step 2 for each), the list's map-phase state
+//! (`imagelist`: `taken`, the walk's built mark, the sort and the map phase's
+//! refusals), the touch check and the copy predicate by §5.6 (`cmap`,
+//! `Pool::needs_epoch_copy`: S1's A-3c clause ended here), E2′'s `taken` case
+//! and E6's `MapLeafRefSetting` (`evict`), S4's MapLeaf clause
+//! (`SlotAlloc::supersede_mapleaf`, `free_rewritten`) and the map phase's
+//! buffers, made at construction through the seam (`step2::MapBuffers`, in
+//! `wb`). Each with the invariants its own module doc states.
+//!
 //! # What later cards add (not here)
 //!
-//! Card A-3c-C-C (the rest of row A-3c-C): step 2's map phase (§13), which
-//! detaches the map pages' copies, the image refs and the touch check by
-//! §5.6, on the frames, the list, the reserve's draw and claim and the data
-//! phase that cards A-3c-C and A-3c-C-B built. Card A-7a: `write_guard`, whose
-//! copy decision `cmap`'s touch check and `Pool::needs_epoch_copy` stand in
-//! for.
+//! Card A-7a: `write_guard`, whose copy decision `cmap`'s touch check and
+//! `Pool::needs_epoch_copy` stand in for (A-7a asks the list's `taken` where
+//! they do, and copies where `needs_epoch_copy` says). Card A-7b: the free
+//! set, the slot bitmap and persistence (image `k`'s slot bitmap from the
+//! built map, and the free set after `step2_map`). Card A-7d: the open, which
+//! sets every image ref and the root tuple's, and keeps a MapLeaf home it set
+//! from an image out of S4's MapLeaf clause (§4.4: "The home a MapLeaf had
+//! from the open is an image's slot, which step 6 frees"). `t_step2_waits_for_claimed_copy`'s
+//! variants (A-3c-C-D) and the reserve's harness tests (A-3c-C-E) are the
+//! rest of row A-3c-C.
 
 mod acquire;
 mod alloc;
@@ -261,7 +277,7 @@ pub use frame::{
     HeldPage, Pin, Removal, SharedGuard, VictimGuard,
 };
 pub use gate::{FlipGuard, GateHold, ImageRoot};
-pub use imagelist::{ImageKey, ImageListInfo, ListProbe, Record};
+pub use imagelist::{ImageKey, ImageListInfo, ImageMapInfo, ListProbe, Record};
 pub use key::PageKey;
 pub use lpids::{AllocRestart, LpidAlloc, LpidStats};
 pub use pool::{
@@ -273,5 +289,5 @@ pub use sizing::{
     H_MIN, IMAGE_RECORD_BYTES, OWN_PINNING_THREADS, PoolSizing, STEP2_RESERVE_FRAMES,
 };
 pub use slots::{SlotAlloc, SlotHook, SlotInit, SlotStats, SlotUse};
-pub use step2::DataPhase;
+pub use step2::{DataPhase, ImageMapRoot};
 pub use wb::{Hold, MapPinInfo, Restart, WriteBackConfig};

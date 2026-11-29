@@ -472,6 +472,52 @@ pub enum HookPoint {
     /// epoch copy. The key is the copy's page's, the frame the reserve's. The
     /// firing thread holds the copy's latch.
     Step2CopyWrite,
+    /// Card A-3c-C-C, Work 6 (M0): the map phase began, after
+    /// `begin_map_phase` copied the register and before its first drain
+    /// wait. Key `PageKey::Lpid(0)`, frame `FrameId(u32::MAX)`. The firing
+    /// thread, the checkpointer, holds nothing.
+    MapPhaseStarted,
+    /// Card A-3c-C-C, Work 6 (M0): before each drain wait, with the frame
+    /// whose epoch-`k` write was in flight, which the map phase is about to
+    /// latch. Key `PageKey::Lpid(0)`. The firing thread holds nothing.
+    MapDrainWait,
+    /// Card A-3c-C-C, Work 6 (M4 (ii)): the map phase is about to look for
+    /// MapLeaf `i`'s frame, before `pin_resident`; with the MapLeaf's key
+    /// and no frame. The firing thread holds nothing.
+    MapSourceFrame,
+    /// Card A-3c-C-C, Work 6 (M4 (iv)/(v)): the map phase chose a slot for
+    /// MapLeaf `i`'s content, under its MapInner's latch, and is about to
+    /// read it; with the MapLeaf's key and no frame. The firing thread holds
+    /// nothing.
+    MapSourceSlot,
+    /// Card A-3c-C-C, Work 6 (M4 (iv)/(v), and a null base's re-check): in
+    /// the re-check under MapLeaf `i`'s MapInner's latch, between its look
+    /// at the reserve and its look at the list (S-STORE 7.26 §13 step 2's
+    /// order: the reserve, then the list); with the MapLeaf's key and no
+    /// frame. The firing thread holds that MapInner's latch, which no claim
+    /// takes, and no mutex.
+    MapRecheckLooked,
+    /// Card A-3c-C-C, Work 5 (E6): a MapLeaf eviction wrote its victim and
+    /// set its frame clean, and is about to latch the MapInner to set the
+    /// ref (§4.1's two-step window); with the MapLeaf's key and the victim's
+    /// frame. The firing thread holds that frame's pin and the gate, no
+    /// latch and no mutex.
+    MapLeafRefSetting,
+    /// Card A-3c-C-C, Work 6 (M4 (i)): the map phase detached a MapLeaf's
+    /// epoch copy and released its latch; before it returns the frame. With
+    /// the MapLeaf's key and the reserve frame's. The firing thread holds
+    /// nothing of the reserve.
+    MapDetached,
+    /// Card A-3c-C-C, Work 6 (M4 (i)): the map phase returned the detached
+    /// copy's frame to the reserve, before it latches its next source; with
+    /// the MapLeaf's key and the reserve frame's. The firing thread holds
+    /// nothing of the reserve.
+    MapReturned,
+    /// Card A-3c-C-C, Work 6 (M3.3 and M5): the map phase wrote a map page
+    /// for image `k` and set its image ref; with the MapLeaf's key, or
+    /// `PageKey::Lpid(0)` for a MapInner, and no frame. The firing thread
+    /// holds nothing.
+    MapBuilt,
 }
 
 /// A test hook (card A-3a; S-STORE §15's hook-placed interleavings): called
@@ -2727,21 +2773,28 @@ impl<H: File, P: Primitives> Pool<H, P> {
     /// - [`StoreError::Internal`] if it is above `e`: engine damage;
     /// - an LPID page: whether it is dirty, since a dirty page's content is
     ///   at no slot the image map references;
-    /// - a MapLeaf: whether it is dirty, here. S1's A-3c clause (§15) counts
-    ///   a MapLeaf not dirty in the pool at the flip as taken for image `k`,
-    ///   so that its content is at its current home, while one dirty at the
-    ///   flip still needs the copy. This is `cmap::touch_check`'s refusal read
-    ///   as a predicate, and the two answer together; card A-3c-C-C changes
-    ///   both to §5.6's rule.
+    /// - a MapLeaf: by §5.6's MapLeaf sentence, which card A-3c-C-C's Work 3
+    ///   builds (A-3c-F2 item 2): "A MapLeaf whose content epoch is `e − 1`
+    ///   is copied at its first mutation in epoch `e`, whether or not its
+    ///   frame is dirty and whatever slot it was loaded from, unless the map
+    ///   phase has taken that content for image `e − 1`". So `true` at
+    ///   content epoch `e − 1` unless the list says taken
+    ///   ([`super::imagelist::ImageList::taken`]), `false` below it. This is
+    ///   `Pool::touch_check`'s refusal read as a predicate, and the two
+    ///   answer together: S1's A-3c clause ended at card A-3c-C-C (§15;
+    ///   SF-C10). Test `taken_rules` (`tests/ck_map.rs`); mutants
+    ///   TAKEN-NEVER, TOUCH-CHECK-DIRTY-ONLY.
     ///
     /// It is the touch check's twin, for S3 only: A-7a's `write_guard`
     /// replaces both. Its callers make no flip race with it (card A-3c-C-B,
-    /// Notes OP-B3): `e` is read with the gate not held.
+    /// Notes OP-B3): `e` is read with the gate not held; the take is read
+    /// under the page's latch, as the touch check reads it.
     ///
     /// # Errors
     ///
     /// [`StoreError::Internal`] for a content epoch above `e`, raised;
-    /// [`StoreError::Poisoned`] if the gate's mutex was poisoned, raised.
+    /// [`StoreError::Poisoned`] if the gate's or the list's mutex was
+    /// poisoned, raised.
     pub fn needs_epoch_copy(&self, g: &ExclusiveGuard<'_, H, P>) -> Result<bool, StoreError> {
         let e = self.epoch()?;
         let ce = g.content_epoch();
@@ -2755,9 +2808,12 @@ impl<H: File, P: Primitives> Pool<H, P> {
         }
         Ok(match g.key() {
             PageKey::Lpid(_) => g.is_dirty(),
-            // S1's A-3c clause: a MapLeaf not dirty in the pool at the flip
-            // counts as taken (cmap::touch_check).
-            PageKey::MapLeaf(_) => g.is_dirty(),
+            // §5.6's MapLeaf sentence: copied at `e − 1` unless the map
+            // phase took that content (cmap::touch_check's twin).
+            PageKey::MapLeaf(i) => {
+                e.checked_sub(1) == Some(ce)
+                    && !self.writeback()?.list.taken(&self.poison, i, ce)?
+            }
         })
     }
 

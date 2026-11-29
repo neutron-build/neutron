@@ -15,7 +15,8 @@
 //!   which "is one atomic store that takes no lock" (§9.2 item 1). So the
 //!   list's mutex nests inside the epoch gate's, never the reverse: the flip
 //!   opens the list under the gate's mutex (`FlipGuard::advance_epoch`'s, in
-//!   `gate.rs`, Work 5).
+//!   `gate.rs`, Work 5), and inside a MapInner's latch, which the map phase,
+//!   E6 and the touch check take above it (card A-3c-C-C).
 //! - **Keyed apart** (§13 step 2: "a page is an LPID, or a map page's
 //!   position in image `k`'s radix, counted from the leaf level and keyed
 //!   apart from LPIDs, so that no record for a map page can collide with one
@@ -27,41 +28,103 @@
 //!   changes no record's meaning". Test `image_list_rules`; mutant
 //!   MAP-KEY-AS-LPID (this card's evidence for S-STORE's MAP-POSITION-AS-LPID,
 //!   judged at A-3c-C-D).
-//! - **One record per page, at most `F`** (§13 step 2: the data phase writes
-//!   no page "the image-record list holds no earlier record for"; §5.7:
-//!   "≤ F records, one per page whose epoch-`k` content was dirty at the
-//!   flip"): `append` refuses, as an engine invariant violation, a key the
-//!   list already holds and an `F + 1`st record; the vector's capacity is
-//!   `F` and nothing grows it. Tests `image_list_rules`,
-//!   `list_reserved_at_open`; mutants LIST-DUPLICATE-ALLOWED,
-//!   LIST-OVERFLOW-ALLOWED, LIST-ALLOC-LAZY.
+//! - **One record per LPID page, at most two per map page, at most `F`**
+//!   (§13 step 2: the data phase writes no page "the image-record list holds
+//!   no earlier record for"; §5.7: "≤ F records, one per page whose epoch-`k`
+//!   content was dirty at the flip"): `append` refuses, as an engine
+//!   invariant violation, a second record for an `Lpid` key and an `F + 1`st
+//!   record; the vector's capacity is `F` and nothing grows it. A map page's
+//!   records are at most two (card A-3c-C-C, Work 6's M5; S-OMICRON's T-5):
+//!   a §5.2 previous-epoch write's, which [`ImageList::append_pending`]
+//!   marks pending until E6 sets the ref, and a claimed copy's, which arises
+//!   when the MapLeaf is reloaded after that write and first-touched, since
+//!   §5.6 copies a MapLeaf "whether or not its frame is dirty and whatever
+//!   slot it was loaded from"; a third is refused. Tests `image_list_rules`,
+//!   `map_frees_rewritten_list_slot` (its two-record case);
+//!   mutants LIST-DUPLICATE-ALLOWED, LIST-OVERFLOW-ALLOWED, LIST-ALLOC-LAZY.
 //! - **Reserved at open** (§5.7: "reserved at open (R-1), so a checkpoint
-//!   allocates none of it"): the four arrays are made by the write-back
+//!   allocates none of it"): the list's arrays are made by the write-back
 //!   constructors through the allocation seam (`alloc`) and the list
-//!   allocates never again. Test `list_reserved_at_open`.
+//!   allocates never again, [`ImageList::sort`] included, which sorts in
+//!   place. Test `list_reserved_at_open`.
 //! - **The flip opens it** (§13 step 0 item 2: "open image `k`'s
 //!   image-record list (step 2; card S-MU), and set `e := k+1`"; §15's
 //!   stand-in S1; "At most one checkpoint runs at a time", §13): the flip
 //!   opens the list for image `k` before the epoch moves; a list that is
 //!   open and holds records refuses the flip, XX000, and the epoch does not
-//!   move. Tests `image_list_rules`, `flip_refuses_open_list`; mutants
-//!   FLIP-NO-LIST, ADVANCE-EPOCH-OVER-RECORDS.
-//! - **Fail-stop** (card A-3c-B; S-STORE §9.2): every refusal is an engine
-//!   invariant violation, [`StoreError::Internal`] (XX000), raised with
-//!   [`Context::Operation`] before the list's mutex is released (BUF-RAISE);
-//!   a call that changes the list checks the mark before it takes the mutex
-//!   and again under it (BUF-CHECK); the two diagnostics are reports, not
-//!   checked against the mark; nothing here waits on a condition variable.
+//!   move. A second stand-in flip over an open, empty list **abandons** the
+//!   image before (§15 S1, card S-OMICRON's SF-C11: "a second stand-in flip
+//!   before step 2 has built the image the first opened abandons that image
+//!   if its list holds no record, and step 2's map phase then builds no later
+//!   image in that store"): [`ImageList::abandoned`] stays set, and
+//!   `step2_map` refuses on it. Tests `image_list_rules`,
+//!   `flip_refuses_open_list`, `map_refuses_after_abandon` (card A-3c-C-C);
+//!   mutants FLIP-NO-LIST, ADVANCE-EPOCH-OVER-RECORDS, MAP-ABANDON-UNCHECKED.
 //! - **The register's guard** (card A-3c-C-B, Work 3.2's K7 and Work 5a): an
 //!   [`InFlight`] holds a frame's entry from the moment its write of epoch-`k`
 //!   content begins until the guard drops, on every path. Its leaving
 //!   ([`ImageList::deregister_release`]) is a release, not checked against
 //!   the mark (card A-3c-B, Work 5), since a write that failed appends no
 //!   record; step 2's data phase asks [`ImageList::in_flight`] whether a
-//!   frame's write is in flight.
+//!   frame's write is in flight, and the map phase's drain reads the register
+//!   through [`ImageList::begin_map_phase`].
+//! - **The map phase's state** (card A-3c-C-C, Work 2; S-STORE 7.26 §13 step
+//!   2), under the list's mutex:
+//!   - **`taken`** ("A map page whose epoch-`k` content it has taken counts
+//!     as written for image `k`"; §5.6 "When it copies": "... unless the map
+//!     phase has taken that content for image `e − 1`"; SF-C9): a MapLeaf's
+//!     content is taken from its frame under the frame's latch, or from a
+//!     slot, or with no base, under its MapInner's latch with the MapLeaf out
+//!     of the page table, and only once the slot's re-check passed. So every
+//!     reader of [`ImageList::taken`] decides under a latch that excludes the
+//!     take: a writer's copy decision and the touch check under the frame's
+//!     latch, an evictor's §5.2 record under the victim's, and a claim's
+//!     append after its re-check found no take ([`ImageList::append`]'s
+//!     refusal). `taken_to` is a prefix: the walk visits MapLeafs in index
+//!     order and takes each it reaches, and `last_built` covers every
+//!     MapLeaf of an image once the map phase closed the list. Tests
+//!     `taken_rules`, `taken_after_read`; mutants TAKEN-NEVER,
+//!     TAKEN-BEFORE-READ, E2-TAKEN-RECORDED.
+//!   - **The map phase's refusals** (§13 step 2: "an append for a page other
+//!     than a map page after it has started is an engine invariant
+//!     violation"; S-STORE 7.26: "no record for a map page whose content the
+//!     map phase has taken is appended later, whether or not it has built the
+//!     page yet, and such an append is an engine invariant violation"; card
+//!     S-OMICRON's C9b): `append` refuses an `Lpid` key once the map phase
+//!     began, a `Map { 0, i }` key the walk took, and a `Map { level, index }`
+//!     key whose page it built ([`ImageList::is_built`]). Test
+//!     `record_after_take_refused`; mutant RECORD-AFTER-TAKE-ACCEPTED.
+//!   - **The pending mark** (S-OMICRON-F1; S-STORE 7.26 §13 step 2: "the
+//!     home that a §5.2 write of the page's frame has made and whose parent
+//!     ref that write has yet to set (§4.1's two-step write), which §4.4 item
+//!     3 counts with the current map: the map phase decides this under the
+//!     MapInner's latch, which that write takes to set the ref, and frees no
+//!     such home"): a record appended by a previous-epoch write of a MapLeaf
+//!     is pending until E6 sets the ref, in the same hold of the MapInner's
+//!     latch in which the map phase decides a record slot's release
+//!     ([`ImageList::clear_pending`], [`ImageList::names`]; Notes OP-C3), so
+//!     a slot is freed once, by one of them. The mark is a per-record array
+//!     beside the records, not a field of [`Record`]: 48 bytes a frame bound
+//!     the record and its index share (R-1-memory §4.1; test
+//!     `image_record_bytes_bound`), which a 40-byte record would pass. Test
+//!     `pending_home_kept`; mutant PENDING-HOME-FREED.
+//!   - **M1, the sort** (§13 step 2: "each MapLeaf ... with the list's
+//!     records for its entries applied"): once the map phase began,
+//!     [`ImageList::sort`] orders the records by key in place, a stable
+//!     order on the positions, and rebuilds the index in place; `get` then
+//!     searches the sorted prefix by binary search and the tail, what was
+//!     appended since, by a scan, and [`ImageList::lpid_records`] is the
+//!     sorted prefix's `Lpid` records of a range.
+//! - **Fail-stop** (card A-3c-B; S-STORE §9.2): every refusal is an engine
+//!   invariant violation, [`StoreError::Internal`] (XX000), raised with
+//!   [`Context::Operation`] before the list's mutex is released (BUF-RAISE);
+//!   a call that changes the list checks the mark before it takes the mutex
+//!   and again under it (BUF-CHECK); the two diagnostics are reports, not
+//!   checked against the mark; nothing here waits on a condition variable.
 //!
 //! Tests `image_list_rules`, `flip_refuses_open_list`,
-//! `list_reserved_at_open`, `image_record_bytes_bound`.
+//! `list_reserved_at_open`, `image_record_bytes_bound` (card A-3c-C), and
+//! card A-3c-C-C's in `tests/ck_map.rs`.
 
 use nucleus_env::File;
 
@@ -79,6 +142,11 @@ use crate::store::StoreError;
 /// rotate below moves to the high half, where a map key's small tag never
 /// reaches.
 const LPID_TAG: u64 = 0x5bd1_e995;
+
+/// A link of the index that names no next record: the end of a bucket's
+/// chain (Work 2 of card A-3c-C-C: the links are `u32`, a record's position,
+/// which is below the pool's `2^31` frames, and this value is none's).
+const NO_LINK: u32 = u32::MAX;
 
 /// A page as the image-record list keys it (S-STORE §13 step 2: "a page is
 /// an LPID, or a map page's position in image `k`'s radix, counted from the
@@ -135,7 +203,9 @@ impl ImageKey {
 /// One record of the list (S-STORE §13 step 2: every write of epoch-`k`
 /// content "appends `(page, slot, crc)` to the image-record list before it
 /// releases the written frame's latch"): the page, by its [`ImageKey`], and
-/// the home the write gave it.
+/// the home the write gave it. Whether the record is pending (S-OMICRON-F1)
+/// is kept beside the records, not in them: the module doc's rule on the
+/// pending mark.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Record {
     /// The page the write was of.
@@ -158,22 +228,57 @@ pub struct ImageListInfo {
     pub in_flight: u32,
 }
 
+/// The list's map-phase state (card A-3c-C-C, Work 2; a report, which
+/// [`Pool::image_map_info`] answers and may be stale once returned).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImageMapInfo {
+    /// Whether the map phase began: [`ImageList::begin_map_phase`] ran and
+    /// the list was not closed since.
+    pub map_started: bool,
+    /// Every MapLeaf with an index below this has had its epoch-`k` content
+    /// taken (a prefix).
+    pub taken_to: u64,
+    /// The last page the walk completed, as its leaf-range end
+    /// `(index + 1)·f^level` and its level.
+    pub built: (u64, u8),
+    /// How many records [`ImageList::sort`] ordered: the sorted prefix.
+    pub sorted: u32,
+    /// The image whose map phase last closed the list.
+    pub last_built: Option<u32>,
+    /// Whether a stand-in flip abandoned an image in this store (§15 S1).
+    pub abandoned: bool,
+}
+
 /// The list under its mutex (Work 4.2): all of it, and nothing that latches,
 /// fires, reads a file or waits.
 struct State {
     /// The image the list is open for.
     image: Option<u32>,
-    /// The records, in the order appended; capacity `F`, never grown.
+    /// The map's fanout `f` (§4.1), which names a page's leaf-range end.
+    fanout: u64,
+    /// The records, in the order appended until the sort, by key after it;
+    /// capacity `F`, never grown.
     records: Vec<Record>,
     /// `buckets.len() − 1`: the hash's mask.
     mask: u64,
     /// The index's bucket heads: a record's position, `None` for no record.
     buckets: Box<[Option<u32>]>,
-    /// Each record's link to the next record of its bucket.
-    next: Box<[Option<u32>]>,
+    /// Each record's link to the next record of its bucket, `NO_LINK` at
+    /// the chain's end.
+    next: Box<[u32]>,
+    /// Each record's pending mark (the module doc's rule on it), one per
+    /// record, beside it so that the two move together.
+    pending: Box<[bool]>,
     /// The in-flight register: the frames whose epoch-`k` writes have yet to
     /// append. `sizing().threads + 1` entries.
     in_flight: Box<[Option<FrameId>]>,
+    /// The map phase's state (card A-3c-C-C, Work 2).
+    map_started: bool,
+    taken_to: u64,
+    built: (u64, u8),
+    sorted: u32,
+    last_built: Option<u32>,
+    abandoned: bool,
 }
 
 impl State {
@@ -218,6 +323,17 @@ impl State {
             .get(Self::at(pos)?)
             .copied()
             .ok_or_else(|| Self::broken("a record position out of range"))
+            .map(|l| (l != NO_LINK).then_some(l))
+    }
+
+    /// Set record `pos`'s link.
+    fn set_link(&mut self, pos: u32, next: Option<u32>) -> Result<(), StoreError> {
+        let place = self
+            .next
+            .get_mut(Self::at(pos)?)
+            .ok_or_else(|| Self::broken("a record position out of range"))?;
+        *place = next.unwrap_or(NO_LINK);
+        Ok(())
     }
 
     /// Record `pos`.
@@ -227,27 +343,102 @@ impl State {
             .ok_or_else(|| Self::broken("a record position out of range"))
     }
 
-    /// The position of the list's record for `key`, if it holds one: a walk
-    /// of `key`'s bucket comparing whole keys. A chain holds one link per
+    /// Visit, in the order `key`'s bucket chain holds them, every record of
+    /// the list for `key`: `f` with its position. A chain holds one link per
     /// record, so more links than records is a cycle, an engine invariant
     /// violation that stops here rather than loops.
-    fn find(&self, key: ImageKey) -> Result<Option<u32>, StoreError> {
+    fn walk(
+        &self,
+        key: ImageKey,
+        mut f: impl FnMut(u32) -> Result<(), StoreError>,
+    ) -> Result<(), StoreError> {
         let mut cur = self.head(key)?;
         for _ in 0..self.records.len() {
             match cur {
-                None => return Ok(None),
+                None => return Ok(()),
                 Some(pos) => {
                     if self.record(pos)?.key == key {
-                        return Ok(Some(pos));
+                        f(pos)?;
                     }
                     cur = self.link(pos)?;
                 }
             }
         }
         match cur {
-            None => Ok(None),
+            None => Ok(()),
             Some(_) => Err(Self::broken("a bucket chain with more links than records")),
         }
+    }
+
+    /// The positions of the list's records for `key`, in the order its chain
+    /// holds them, written into `out`: how many were written. A caller that
+    /// changes the list by them does so once the walk is done.
+    fn positions_of(&self, key: ImageKey, out: &mut [u32]) -> Result<usize, StoreError> {
+        let mut n = 0usize;
+        self.walk(key, |pos| {
+            let place = out.get_mut(n).ok_or_else(|| {
+                Self::broken("more records for a key than the caller has room for")
+            })?;
+            *place = pos;
+            n += 1;
+            Ok(())
+        })?;
+        Ok(n)
+    }
+
+    /// The position of the list's record for `key`, if it holds one: the
+    /// first its chain holds.
+    fn find(&self, key: ImageKey) -> Result<Option<u32>, StoreError> {
+        let mut first = None;
+        self.walk(key, |pos| {
+            if first.is_none() {
+                first = Some(pos);
+            }
+            Ok(())
+        })?;
+        Ok(first)
+    }
+
+    /// How many records the list holds for `key`.
+    fn count(&self, key: ImageKey) -> Result<u32, StoreError> {
+        let mut n = 0u32;
+        self.walk(key, |_| {
+            n = n.saturating_add(1);
+            Ok(())
+        })?;
+        Ok(n)
+    }
+
+    /// The leaf-range end of the map page at `(level, index)` (card
+    /// A-3c-C-C, Work 2; §4.1: "the MapInner at level `L` and index `j`
+    /// covers MapLeaf indexes `[j·f^L, (j+1)·f^L)`"): `(index + 1)·f^level`.
+    fn end(&self, level: u8, index: u64) -> Result<u64, StoreError> {
+        index
+            .checked_add(1)
+            .and_then(|e| {
+                self.fanout
+                    .checked_pow(u32::from(level))
+                    .and_then(|p| e.checked_mul(p))
+            })
+            .ok_or_else(|| Self::broken("a map page's leaf-range end passed u64"))
+    }
+
+    /// Whether the map phase completed the page at `(level, index)`: its
+    /// range end is below the last completed page's, or equal to it with the
+    /// page's level at most that page's (post-order completes pages in order
+    /// of the end, a descendant before its ancestor, whose end is the same).
+    fn is_built(&self, level: u8, index: u64) -> Result<bool, StoreError> {
+        let end = self.end(level, index)?;
+        Ok(end < self.built.0 || (end == self.built.0 && level <= self.built.1))
+    }
+
+    /// Whether the map phase took MapLeaf `i`'s content for image `k` (card
+    /// A-3c-C-C, Work 2; the module doc's rule on `taken`): open for `k`,
+    /// begun, and `i < taken_to`; or `k` the image whose map phase closed
+    /// the list, which took every MapLeaf of it.
+    fn taken(&self, i: u64, k: u32) -> bool {
+        (self.image == Some(k) && self.map_started && i < self.taken_to)
+            || self.last_built == Some(k)
     }
 
     /// Take `f` out of the register (card A-3c-C-B): under the list's mutex.
@@ -296,9 +487,10 @@ enum Entry {
 }
 
 impl<P: Primitives> ImageList<P> {
-    /// Build the list of a pool with `sizing` (Work 4.2; §5.7: "reserved at
-    /// open"): `F` records with room for `F` and no more, an index of
-    /// `next_power_of_two(2F)` bucket heads and `F` links, and a register of
+    /// Build the list of a pool with `sizing` and the map's fanout `fanout`
+    /// (Work 4.2; §5.7: "reserved at open"): `F` records with room for `F`
+    /// and no more, their links and pending marks, an index of
+    /// `next_power_of_two(2F)` bucket heads, and a register of
     /// `sizing().threads + 1` entries, each through a seam whose flag is
     /// clear: the pool does not exist yet, so none can be set. Nothing here
     /// marks (card A-3c-B, Work 3.7).
@@ -307,7 +499,7 @@ impl<P: Primitives> ImageList<P> {
     ///
     /// [`StoreError::OutOfMemory`] (53200) if an allocation fails;
     /// [`StoreError::Invalid`] if a size does not fit this target.
-    pub(crate) fn new(sizing: &PoolSizing) -> Result<ImageList<P>, StoreError> {
+    pub(crate) fn new(sizing: &PoolSizing, fanout: u64) -> Result<ImageList<P>, StoreError> {
         let seam: AllocSeam<P> = AllocSeam::new();
         let too_wide = || StoreError::Invalid("image-record list: a size past usize".into());
         let frames = usize::try_from(sizing.frames).map_err(|_| too_wide())?;
@@ -322,7 +514,8 @@ impl<P: Primitives> ImageList<P> {
         let mut records: Vec<Record> = Vec::new();
         reserve_exact(&mut records, frames, &seam)?;
         let buckets = boxed_slice(heads, None, &seam)?;
-        let next = boxed_slice(frames, None, &seam)?;
+        let next = boxed_slice(frames, NO_LINK, &seam)?;
+        let pending = boxed_slice(frames, false, &seam)?;
         let in_flight = boxed_slice(entries, None, &seam)?;
         // `heads` is a power of two of at least 2, so the mask is exact.
         let mask = u64::try_from(heads - 1).map_err(|_| too_wide())?;
@@ -331,11 +524,19 @@ impl<P: Primitives> ImageList<P> {
             seam,
             state: Mutex::new(State {
                 image: None,
+                fanout,
                 records,
                 mask,
                 buckets,
                 next,
+                pending,
                 in_flight,
+                map_started: false,
+                taken_to: 0,
+                built: (0, 0),
+                sorted: 0,
+                last_built: None,
+                abandoned: false,
             }),
         })
     }
@@ -373,7 +574,8 @@ impl<P: Primitives> ImageList<P> {
     /// a list open with a record refuses, XX000, since its image's records
     /// await step 2's map phase and "At most one checkpoint runs at a time"
     /// (§13). A list re-opened while empty abandons the image before, which
-    /// no step 2 built (Notes, SF-C11).
+    /// no step 2 built (§15 S1; card S-OMICRON's SF-C11): the store builds
+    /// no later image, and `step2_map` refuses.
     ///
     /// # Errors
     ///
@@ -387,6 +589,7 @@ impl<P: Primitives> ImageList<P> {
             }
             Some(_) if s.records.is_empty() => {
                 s.image = Some(image);
+                s.abandoned = true;
                 Ok(())
             }
             Some(k) => Err(StoreError::Internal(format!(
@@ -396,20 +599,95 @@ impl<P: Primitives> ImageList<P> {
         })
     }
 
+    /// The refusals `append` makes for a map page's record once the map
+    /// phase began (card A-3c-C-C, Work 2; §13 step 2: "an append for a page
+    /// other than a map page after it has started is an engine invariant
+    /// violation"; S-STORE 7.26 §13 step 2: "no record for a map page whose
+    /// content the map phase has taken is appended later, whether or not it
+    /// has built the page yet, and such an append is an engine invariant
+    /// violation"): under the mutex, which the caller holds.
+    fn refuse_taken(s: &State, key: ImageKey) -> Result<(), StoreError> {
+        match key {
+            ImageKey::Lpid(x) => {
+                if s.map_started {
+                    return Err(StoreError::Internal(format!(
+                        "a record for LPID {x} appended to the image-record list after the map \
+                         phase began (S-STORE §13 step 2)"
+                    )));
+                }
+                Ok(())
+            }
+            ImageKey::Map { level: 0, index } => {
+                if s.image.is_some_and(|k| s.taken(index, k)) {
+                    return Err(StoreError::Internal(format!(
+                        "a record for MapLeaf {index} appended after the map phase took its \
+                         content (S-STORE §13 step 2)"
+                    )));
+                }
+                Ok(())
+            }
+            ImageKey::Map { level, index } => {
+                if s.is_built(level, index)? {
+                    return Err(StoreError::Internal(format!(
+                        "a record for the map page at ({level}, {index}) appended after the map \
+                         phase built it (S-STORE §13 step 2)"
+                    )));
+                }
+                Ok(())
+            }
+        }
+    }
+
     /// Append the record of a write of epoch-`k` content (Work 4.3; §13
-    /// step 2): `key`'s page was written to `home`.
+    /// step 2): `key`'s page was written to `home`, and the record is not
+    /// pending ([`Self::append_pending`] appends one that is).
     ///
     /// # Errors
     ///
     /// [`StoreError::Internal`], raised, if the list is not open, if it
-    /// holds `F` records (§5.7: "≤ F records"), or if it holds a record for
-    /// `key` (one record per page, §13 step 2); [`StoreError::Stopped`] once
-    /// a failure was marked.
+    /// holds `F` records (§5.7: "≤ F records"), if the map phase began and
+    /// `key` is an `Lpid`'s or a map page's it took or built, if it holds a
+    /// record for an `Lpid` key (one record per page, §13 step 2), or if it
+    /// holds two for a map key (the module doc's rule);
+    /// [`StoreError::Stopped`] once a failure was marked.
     pub(crate) fn append(
         &self,
         poison: &Poison<P>,
         key: ImageKey,
         home: Ref,
+    ) -> Result<(), StoreError> {
+        self.append_with(poison, key, home, false)
+    }
+
+    /// Append a **pending** record for the map page `key` (card A-3c-C-C,
+    /// Work 4; S-OMICRON-F1; S-STORE 7.26 §13 step 2): the record of a §5.2
+    /// previous-epoch write of a MapLeaf, made under the victim's latch
+    /// before the evictor sets the MapLeaf's ref, so the home is one "whose
+    /// parent ref that write has yet to set (§4.1's two-step write)". The
+    /// map phase frees no pending home (M5), and E6 clears the mark
+    /// ([`Self::clear_pending`]) in the hold that sets the ref.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::append`], and [`StoreError::Internal`] for an `Lpid` key,
+    /// which no two-step write makes.
+    pub(crate) fn append_pending(
+        &self,
+        poison: &Poison<P>,
+        key: ImageKey,
+        home: Ref,
+    ) -> Result<(), StoreError> {
+        self.append_with(poison, key, home, true)
+    }
+
+    /// [`Self::append`] and [`Self::append_pending`]: one append, with the
+    /// record pending iff `pending` and `key` a map page's.
+    fn append_with(
+        &self,
+        poison: &Poison<P>,
+        key: ImageKey,
+        home: Ref,
+        pending: bool,
     ) -> Result<(), StoreError> {
         self.under(poison, Entry::Acquire, |s| {
             if s.image.is_none() {
@@ -419,6 +697,13 @@ impl<P: Primitives> ImageList<P> {
                         .into(),
                 ));
             }
+            if pending && !matches!(key, ImageKey::Map { .. }) {
+                return Err(StoreError::Internal(format!(
+                    "a pending record for {key:?}: only a MapLeaf's two-step write makes one \
+                     (S-STORE §4.1, §13 step 2)"
+                )));
+            }
+            Self::refuse_taken(s, key)?;
             // The links are one per record, so their count is the list's `F`.
             if s.records.len() >= s.next.len() {
                 return Err(StoreError::Internal(format!(
@@ -427,11 +712,29 @@ impl<P: Primitives> ImageList<P> {
                     s.records.len()
                 )));
             }
-            if s.find(key)?.is_some() {
-                return Err(StoreError::Internal(format!(
-                    "a second record for {key:?} in the image-record list (S-STORE §13 step 2: \
-                     the list holds at most one record per page)"
-                )));
+            match key {
+                // One record per LPID page (§13 step 2: the data phase writes
+                // no page "the image-record list holds no earlier record
+                // for").
+                ImageKey::Lpid(_) => {
+                    if s.find(key)?.is_some() {
+                        return Err(StoreError::Internal(format!(
+                            "a second record for {key:?} in the image-record list (S-STORE §13 \
+                             step 2: the list holds at most one record per page)"
+                        )));
+                    }
+                }
+                // A map page's: at most two, a §5.2 write's and a claimed
+                // copy's (the module doc's rule; S-OMICRON's T-5).
+                ImageKey::Map { .. } => {
+                    if s.count(key)? >= 2 {
+                        return Err(StoreError::Internal(format!(
+                            "a third record for {key:?} in the image-record list (S-STORE §13 \
+                             step 2, §5.6: a map page has a §5.2 write's record and a claimed \
+                             copy's)"
+                        )));
+                    }
+                }
             }
             let pos = u32::try_from(s.records.len())
                 .map_err(|_| State::broken("a record position past u32"))?;
@@ -440,16 +743,20 @@ impl<P: Primitives> ImageList<P> {
             // and not only in the index's own refusal.
             s.records.push(Record { key, home });
             let old = s.head(key)?;
-            *s.next
+            s.set_link(pos, old)?;
+            *s.pending
                 .get_mut(State::at(pos)?)
-                .ok_or_else(|| State::broken("a record position out of range"))? = old;
+                .ok_or_else(|| State::broken("a record position out of range"))? = pending;
             s.set_head(key, Some(pos))?;
             Ok(())
         })
     }
 
     /// The home the list records for `key`, if it holds a record for it
-    /// (Work 4.3): a report, not checked against the mark.
+    /// (Work 4.3; card A-3c-C-C, Work 2's M1): the first record of the key
+    /// in the list's order. After [`Self::sort`] the sorted prefix is
+    /// searched by binary search and the tail by a scan; before it the
+    /// index's chain is walked. A report, not checked against the mark.
     ///
     /// # Errors
     ///
@@ -457,12 +764,129 @@ impl<P: Primitives> ImageList<P> {
     /// [`StoreError::Poisoned`] if the mutex was poisoned, raised.
     pub(crate) fn get(&self, poison: &Poison<P>, key: ImageKey) -> Result<Option<Ref>, StoreError> {
         self.under(poison, Entry::Report, |s| {
-            let home = match s.find(key)? {
-                Some(pos) => Some(s.record(pos)?.home),
-                None => None,
-            };
-            Ok(home)
+            if s.sorted == 0 {
+                return Ok(match s.find(key)? {
+                    Some(pos) => Some(s.record(pos)?.home),
+                    None => None,
+                });
+            }
+            let sorted =
+                usize::try_from(s.sorted).map_err(|_| State::broken("a count past usize"))?;
+            let prefix = s
+                .records
+                .get(..sorted)
+                .ok_or_else(|| State::broken("a sorted count past the records"))?;
+            if let Ok(at) = prefix.binary_search_by(|r| r.key.cmp(&key)) {
+                // The first of the key's records: the sort is stable.
+                let mut at = at;
+                while at > 0
+                    && prefix
+                        .get(at - 1)
+                        .ok_or_else(|| State::broken("a position out of range"))?
+                        .key
+                        == key
+                {
+                    at -= 1;
+                }
+                return Ok(Some(
+                    prefix
+                        .get(at)
+                        .ok_or_else(|| State::broken("a position out of range"))?
+                        .home,
+                ));
+            }
+            let tail = s
+                .records
+                .get(sorted..)
+                .ok_or_else(|| State::broken("a sorted count past the records"))?;
+            Ok(tail.iter().find(|r| r.key == key).map(|r| r.home))
         })
+    }
+
+    /// The sorted prefix's `Lpid` records for LPIDs in `[lo, hi)`, as the
+    /// range of their positions (card A-3c-C-C, Work 2's M5; §13 step 2:
+    /// "each MapLeaf from its epoch-`k` content with the list's records for
+    /// its entries applied"): since the derived order of [`ImageKey`] puts
+    /// every `Lpid` before every `Map` and LPIDs in order, and an `Lpid` key
+    /// has one record, they are contiguous. Read each with
+    /// [`Self::record_at`]. Empty if [`Self::sort`] did not run. A report.
+    ///
+    /// # Errors
+    ///
+    /// An engine invariant violation of a count, raised;
+    /// [`StoreError::Poisoned`] if the mutex was poisoned, raised.
+    pub(crate) fn lpid_records(
+        &self,
+        poison: &Poison<P>,
+        lo: u64,
+        hi: u64,
+    ) -> Result<core::ops::Range<u32>, StoreError> {
+        self.under(poison, Entry::Report, |s| {
+            let sorted =
+                usize::try_from(s.sorted).map_err(|_| State::broken("a count past usize"))?;
+            let prefix = s
+                .records
+                .get(..sorted)
+                .ok_or_else(|| State::broken("a sorted count past the records"))?;
+            if lo >= hi {
+                return Ok(0..0);
+            }
+            let start = prefix.partition_point(|r| r.key < ImageKey::Lpid(lo));
+            let end = prefix.partition_point(|r| r.key <= ImageKey::Lpid(hi - 1));
+            Ok(
+                u32::try_from(start).map_err(|_| State::broken("a position past u32"))?
+                    ..u32::try_from(end).map_err(|_| State::broken("a position past u32"))?,
+            )
+        })
+    }
+
+    /// Record `pos` of the sorted prefix (card A-3c-C-C, Work 2): a report.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Internal`] if `pos` is past the sorted prefix, raised.
+    pub(crate) fn record_at(&self, poison: &Poison<P>, pos: u32) -> Result<Record, StoreError> {
+        self.under(poison, Entry::Report, |s| {
+            if pos >= s.sorted {
+                return Err(State::broken("a record read past the sorted prefix"));
+            }
+            Ok(*s.record(pos)?)
+        })
+    }
+
+    /// Every record the list holds for MapLeaf `i` (card A-3c-C-C, Work 6's
+    /// M5; "for every record the list holds for the key (there may be two:
+    /// a §5.2 write's and a claimed copy's, T-5)"): each home and whether it
+    /// is pending, written into `out` in the list's order; how many were
+    /// written. A report.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Internal`] if the list holds more than `out.len()`,
+    /// raised; [`StoreError::Poisoned`] if the mutex was poisoned, raised.
+    pub(crate) fn map_records(
+        &self,
+        poison: &Poison<P>,
+        i: u64,
+        out: &mut [(Ref, bool)],
+    ) -> Result<usize, StoreError> {
+        let mut n = 0usize;
+        self.under(poison, Entry::Report, |s| {
+            s.walk(ImageKey::map(0, i), |pos| {
+                let place = out.get_mut(n).ok_or_else(|| {
+                    State::broken("more records for a map page than any write makes")
+                })?;
+                *place = (
+                    s.record(pos)?.home,
+                    *s.pending
+                        .get(State::at(pos)?)
+                        .ok_or_else(|| State::broken("a record position out of range"))?,
+                );
+                n += 1;
+                Ok(())
+            })
+        })?;
+        Ok(n)
     }
 
     /// Enter `f` in the register: an epoch-`k` write in flight that has yet
@@ -483,7 +907,7 @@ impl<P: Primitives> ImageList<P> {
                 .ok_or_else(|| {
                     StoreError::Internal(format!(
                         "a registration in the image-record list's register, whose {entries} \
-                     entries are all taken (R-1-memory §4.3)"
+                         entries are all taken (R-1-memory §4.3)"
                     ))
                 })?;
             *free = Some(f);
@@ -536,19 +960,33 @@ impl<P: Primitives> ImageList<P> {
     }
 
     /// Close the list (Work 4.3; §5.7: "emptied once the map phase has
-    /// applied them"; A-3c-C-C's map phase calls it): records, index and
-    /// register emptied, open for no image.
+    /// applied them"; A-3c-C-C's map phase calls it): records, index, the
+    /// pending marks and register emptied, open for no image, the map
+    /// phase's prefix, walk and sort cleared, and `last_built` the image
+    /// whose map phase closed it, so every MapLeaf of that image counts as
+    /// taken for it (the module doc's rule on `taken`). `abandoned` stays
+    /// what it was: a store whose stand-in flip abandoned an image builds no
+    /// later one.
     ///
     /// # Errors
     ///
     /// [`StoreError::Stopped`] once a failure was marked.
     pub(crate) fn close(&self, poison: &Poison<P>) -> Result<(), StoreError> {
         self.under(poison, Entry::Acquire, |s| {
+            let image = s.image;
             s.records.clear();
             s.buckets.fill(None);
-            s.next.fill(None);
+            s.next.fill(NO_LINK);
+            s.pending.fill(false);
             s.in_flight.fill(None);
             s.image = None;
+            s.map_started = false;
+            s.taken_to = 0;
+            s.built = (0, 0);
+            s.sorted = 0;
+            if let Some(k) = image {
+                s.last_built = Some(k);
+            }
             Ok(())
         })
     }
@@ -569,6 +1007,287 @@ impl<P: Primitives> ImageList<P> {
                 in_flight: u32::try_from(in_flight)
                     .map_err(|_| State::broken("a register count past u32"))?,
             })
+        })
+    }
+
+    /// The list's map-phase state (card A-3c-C-C, Work 2): a report.
+    ///
+    /// # Errors
+    ///
+    /// An engine invariant violation of a count past `u32`, raised;
+    /// [`StoreError::Poisoned`] if the mutex was poisoned, raised.
+    pub(crate) fn map_info(&self, poison: &Poison<P>) -> Result<ImageMapInfo, StoreError> {
+        self.under(poison, Entry::Report, |s| {
+            Ok(ImageMapInfo {
+                map_started: s.map_started,
+                taken_to: s.taken_to,
+                built: s.built,
+                sorted: s.sorted,
+                last_built: s.last_built,
+                abandoned: s.abandoned,
+            })
+        })
+    }
+
+    // ---- The map phase's state (card A-3c-C-C, Work 2) ----
+
+    /// **M0**: the map phase begins (card A-3c-C-C, Work 6; §13 step 2:
+    /// "then the **map phase**, once the data phase has ended and no write of
+    /// epoch-`k` content is in flight ... it waits on each such write's
+    /// latched frame, holding no latch, so the list is complete when it
+    /// starts"): `map_started` is set and the register is copied into `buf`,
+    /// the map phase's own register buffer, which the drain then walks: the
+    /// frames whose writes are in flight, to wait on each. From here an
+    /// `Lpid` append is an engine invariant violation ([`Self::append`]).
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Internal`] if the list is open for no image or `buf` is
+    /// shorter than the register, raised;
+    /// [`StoreError::Stopped`] once a failure was marked.
+    pub(crate) fn begin_map_phase(
+        &self,
+        poison: &Poison<P>,
+        buf: &mut [Option<FrameId>],
+    ) -> Result<(), StoreError> {
+        self.under(poison, Entry::Acquire, |s| {
+            if s.image.is_none() {
+                return Err(StoreError::Internal(
+                    "the map phase began while the image-record list is open for no image \
+                     (S-STORE §13 step 0 item 2 opens it)"
+                        .into(),
+                ));
+            }
+            if buf.len() < s.in_flight.len() {
+                return Err(State::broken("a register buffer shorter than the register"));
+            }
+            s.map_started = true;
+            let (dst, _) = buf.split_at_mut(s.in_flight.len());
+            dst.copy_from_slice(&s.in_flight);
+            Ok(())
+        })
+    }
+
+    /// The map phase took MapLeaf `i`'s content for image `k` (card
+    /// A-3c-C-C, Work 2; §13 step 2: "A map page whose epoch-`k` content it
+    /// has taken counts as written for image `k`"): every MapLeaf below `i`
+    /// was taken before it, so `taken_to` is `max(taken_to, i + 1)`. The
+    /// caller holds the latch the take is made under (the module doc's rule
+    /// on `taken`).
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Stopped`] once a failure was marked.
+    pub(crate) fn take(&self, poison: &Poison<P>, i: u64) -> Result<(), StoreError> {
+        self.under(poison, Entry::Acquire, |s| {
+            s.taken_to = s.taken_to.max(i.saturating_add(1));
+            Ok(())
+        })
+    }
+
+    /// Whether the map phase took MapLeaf `i`'s content for image `k` (card
+    /// A-3c-C-C, Work 2; the module doc's rule on `taken`): the list is open
+    /// for `k`, the map phase began and `i < taken_to`; or `k` is the image
+    /// whose map phase last closed the list, which took every MapLeaf of it.
+    /// A report.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Poisoned`] if the mutex was poisoned, raised.
+    pub(crate) fn taken(&self, poison: &Poison<P>, i: u64, k: u32) -> Result<bool, StoreError> {
+        self.under(poison, Entry::Report, |s| Ok(s.taken(i, k)))
+    }
+
+    /// The map phase completed the page at `(level, index)`, written or not
+    /// (card A-3c-C-C, Work 2): the walk's last completed page is it, as its
+    /// leaf-range end and its level. Post-order completes pages in order of
+    /// that end, so [`Self::is_built`] reads one comparison.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Internal`] if the end passes a `u64`, raised;
+    /// [`StoreError::Stopped`] once a failure was marked.
+    pub(crate) fn mark_built(
+        &self,
+        poison: &Poison<P>,
+        level: u8,
+        index: u64,
+    ) -> Result<(), StoreError> {
+        self.under(poison, Entry::Acquire, |s| {
+            let end = s.end(level, index)?;
+            s.built = (end, level);
+            Ok(())
+        })
+    }
+
+    /// Whether the list still names MapLeaf `i`'s superseded home `slot`
+    /// (card A-3c-C-C, Work 5; §4.4's last paragraph: "an eviction home of a
+    /// MapLeaf that no image-record list names, whatever epoch its ref
+    /// carries"): a record for `Map { 0, i }` with that slot exists and the
+    /// map phase has not built the MapLeaf. Once it has, M5 decided that
+    /// slot's release under the same MapInner latch (Notes OP-C3), so the
+    /// evictor is the one to free it. A report.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Internal`] of the index or of a leaf-range end, raised;
+    /// [`StoreError::Poisoned`] if the mutex was poisoned, raised.
+    pub(crate) fn names(&self, poison: &Poison<P>, i: u64, slot: u64) -> Result<bool, StoreError> {
+        self.under(poison, Entry::Report, |s| {
+            let mut named = false;
+            s.walk(ImageKey::map(0, i), |pos| {
+                if s.record(pos)?.home.slot == slot {
+                    named = true;
+                }
+                Ok(())
+            })?;
+            Ok(named && !s.is_built(0, i)?)
+        })
+    }
+
+    /// Clear the pending mark of every record the list holds for MapLeaf `i`
+    /// (card A-3c-C-C, Work 5; S-OMICRON-F1): E6 calls it in the hold of the
+    /// MapInner's latch that sets the ref, so the home is the current one,
+    /// which §4.4 item 3 counts with the current map.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Stopped`] once a failure was marked.
+    pub(crate) fn clear_pending(&self, poison: &Poison<P>, i: u64) -> Result<(), StoreError> {
+        self.under(poison, Entry::Acquire, |s| {
+            // Two records at most for a map page (the module doc's rule).
+            let mut positions = [0u32; 2];
+            let n = s.positions_of(ImageKey::map(0, i), &mut positions)?;
+            for pos in positions.iter().take(n) {
+                if let Some(mark) = s.pending.get_mut(State::at(*pos)?) {
+                    *mark = false;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// **M1**: sort the records by key in place and rebuild the index in
+    /// place, with no allocation (card A-3c-C-C, Work 2; §5.7: "reserved at
+    /// open (R-1), so a checkpoint allocates none of it"; §13 step 2: "each
+    /// MapLeaf from its epoch-`k` content with the list's records for its
+    /// entries applied"). The order is stable, on the positions before the
+    /// sort, so a key's records keep the order they were appended in. The
+    /// index's own arrays are the scratch: its bucket heads, which the rebuild
+    /// fills afresh, hold the positions being ordered, and its links the
+    /// permutation; then the records and their pending marks move together by
+    /// it. From here `get` searches the sorted prefix by binary search and
+    /// the tail, appended since, by a scan.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Internal`] of the index, raised;
+    /// [`StoreError::Stopped`] once a failure was marked.
+    pub(crate) fn sort(&self, poison: &Poison<P>) -> Result<(), StoreError> {
+        self.under(poison, Entry::Acquire, |s| {
+            let n = s.records.len();
+            let broken = |what: &str| State::broken(what);
+            let n32 = u32::try_from(n).map_err(|_| broken("a record count past u32"))?;
+            if n == 0 {
+                s.sorted = 0;
+                return Ok(());
+            }
+            let State {
+                records,
+                buckets,
+                next,
+                pending,
+                ..
+            } = s;
+            // 1. The positions, in the bucket heads (scratch, which step 5
+            //    fills afresh): `heads[at]` is the position of the record
+            //    that belongs at `at`.
+            let heads = buckets
+                .get_mut(..n)
+                .ok_or_else(|| broken("more records than the index holds heads for"))?;
+            for (at, head) in heads.iter_mut().enumerate() {
+                *head = Some(u32::try_from(at).map_err(|_| broken("a record position past u32"))?);
+            }
+            let key_at = |p: &Option<u32>| -> Result<ImageKey, StoreError> {
+                let p = p.ok_or_else(|| broken("a position that is none"))?;
+                records
+                    .get(usize::try_from(p).map_err(|_| broken("a position past usize"))?)
+                    .map(|r| r.key)
+                    .ok_or_else(|| broken("a position past the records"))
+            };
+            // 2. Ordered by key, then by position: a stable order that
+            //    `sort_unstable` gives with no allocation. A broken link is
+            //    an engine invariant violation, kept and raised after the
+            //    sort, since a comparator cannot answer one.
+            let mut order_err: Option<StoreError> = None;
+            heads.sort_unstable_by(|a, b| match (key_at(a), key_at(b)) {
+                (Ok(ka), Ok(kb)) => ka.cmp(&kb).then(a.cmp(b)),
+                (Err(e), _) | (_, Err(e)) => {
+                    if order_err.is_none() {
+                        order_err = Some(e);
+                    }
+                    core::cmp::Ordering::Equal
+                }
+            });
+            if let Some(e) = order_err {
+                return Err(e);
+            }
+            // 3. The destination of the record now at each position, in the
+            //    links (scratch too): `dest[src] = at`.
+            let dest = next
+                .get_mut(..n)
+                .ok_or_else(|| broken("more records than the index holds links for"))?;
+            for (at, src) in heads.iter().enumerate() {
+                let at = u32::try_from(at).map_err(|_| broken("a record position past u32"))?;
+                let src = usize::try_from(src.ok_or_else(|| broken("a position that is none"))?)
+                    .map_err(|_| broken("a position past usize"))?;
+                *dest
+                    .get_mut(src)
+                    .ok_or_else(|| broken("a position past the links"))? = at;
+            }
+            // 4. The records and their pending marks move together, by the
+            //    permutation's cycles: each swap puts one record where it
+            //    belongs and marks the place fixed. Every place the loop
+            //    reaches is checked against the arrays first, so no swap is
+            //    out of range.
+            if records.len() != n || pending.len() < n || dest.len() != n {
+                return Err(broken(
+                    "records, pending marks and links of different counts",
+                ));
+            }
+            for i in 0..n {
+                loop {
+                    let d = dest
+                        .get(i)
+                        .copied()
+                        .ok_or_else(|| broken("a position past the links"))?;
+                    if usize::try_from(d).ok() == Some(i) {
+                        break;
+                    }
+                    let j = usize::try_from(d).map_err(|_| broken("a position past usize"))?;
+                    if j >= n {
+                        return Err(broken("a permutation place past the records"));
+                    }
+                    records.swap(i, j);
+                    pending.swap(i, j);
+                    dest.swap(i, j);
+                }
+            }
+            // 5. The index, rebuilt in place over the sorted records.
+            s.buckets.fill(None);
+            s.next.fill(NO_LINK);
+            for pos in 0..n32 {
+                let key = s
+                    .records
+                    .get(usize::try_from(pos).map_err(|_| broken("a position past usize"))?)
+                    .map(|r| r.key)
+                    .ok_or_else(|| broken("a record position past the records"))?;
+                let old = s.head(key)?;
+                s.set_link(pos, old)?;
+                s.set_head(key, Some(pos))?;
+            }
+            s.sorted = n32;
+            Ok(())
         })
     }
 }
@@ -598,12 +1317,25 @@ impl<H: File, P: Primitives> Pool<H, P> {
         wb.list.info(&self.poison)
     }
 
+    /// The image-record list's map-phase state (card A-3c-C-C, Work 2):
+    /// `taken_to`, the walk's last completed page, the sort and the
+    /// abandoned mark. A diagnostic, not checked against the mark.
+    ///
+    /// # Errors
+    ///
+    /// As [`Pool::image_record`].
+    pub fn image_map_info(&self) -> Result<ImageMapInfo, StoreError> {
+        let wb = self.writeback()?;
+        wb.list.map_info(&self.poison)
+    }
+
     /// The test seam into the image-record list (`test-hooks` only; card
     /// A-3c-C, Work 4.3: A-3a's reach rule for test seams): a
-    /// [`ListProbe`], whose calls are the list's own, unchanged. Until card
-    /// A-3c-C-B nothing but a probe appends to the list, so this is how this
-    /// card's list tests reach it. No workspace crate other than
-    /// nucleus-store may reference it.
+    /// [`ListProbe`], whose calls are the list's own, unchanged. A test
+    /// appends through it where no caller of the store does (card
+    /// A-3c-C-C's `record_after_take_refused`: a forged append, fault
+    /// injection). No workspace crate other than nucleus-store may reference
+    /// it.
     ///
     /// # Errors
     ///

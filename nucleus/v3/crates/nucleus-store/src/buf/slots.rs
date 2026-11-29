@@ -23,7 +23,14 @@
 //!   referenced is reusable as soon as the page's new home is written ...
 //!   a writer tells by its ref's epoch, the current one"): a superseded home
 //!   is freed iff its entry's epoch is `e`. Every other home may be
-//!   referenced by an image and only step 6 frees it.
+//!   referenced by an image and only step 6 frees it. **S4's MapLeaf clause**
+//!   (card A-3c-C-C, Work 5; §4.4's last paragraph: "or an eviction home of a
+//!   MapLeaf that no image-record list names, whatever epoch its ref carries,
+//!   since no image names one"): [`SlotAlloc::supersede_mapleaf`] also frees
+//!   a home the list does not name, and a listed one stays for the map
+//!   phase, whose M5 releases each slot the list recorded for a map page it
+//!   rewrote through [`SlotAlloc::free_rewritten`] once, never the MapLeaf's
+//!   current home nor a pending record's.
 //! - **S5, two-generation pending frees** (§13 step 6; I-TWO-GEN): "move to
 //!   free the slots pending since the previous step 6 ... make pending the
 //!   slots that image `k−1` references and image `k` does not".
@@ -34,9 +41,13 @@
 //!   released.
 //!
 //! Tests `slot_table`, `slot_growth`, `slot_given_init`, `row_i_no_inplace`,
-//! `row_i_free_safe`, `t_two_gen`, `t_replica_region`, `evict_steps`; mutants
-//! WB-SLOT-NOT-LOWEST, WB-GROW-ONE-SLOT, WB-SUPERSEDE-NEVER,
-//! WB-PENDING-NEVER-FREED, FREE-EARLY, FREE-ONE-GEN, REPLICA-SLOT-FREE.
+//! `row_i_free_safe`, `t_two_gen`, `t_replica_region`, `evict_steps`;
+//! `mapleaf_home_freed`, `listed_home_kept`, `map_frees_rewritten_list_slot`
+//! (card A-3c-C-C, `tests/ck_map.rs`); mutants WB-SLOT-NOT-LOWEST,
+//! WB-GROW-ONE-SLOT, WB-SUPERSEDE-NEVER, WB-PENDING-NEVER-FREED, FREE-EARLY,
+//! FREE-ONE-GEN, REPLICA-SLOT-FREE, S4-MAPLEAF-NEVER,
+//! S4-MAPLEAF-IGNORES-LIST, MAP-LIST-SLOT-NOT-FREED, MAP-HOME-SLOT-FREED,
+//! M5-FREES-ONE-RECORD.
 //!
 //! Card A-3c-B (fail-stop, S-STORE §9.2): the allocator shares the pool's
 //! poison mark. Every call that takes a slot or changes a set checks the
@@ -371,6 +382,14 @@ impl<P: Primitives> SlotAlloc<P> {
     /// `refusals_poison`); [`StoreError::Stopped`] once a failure was
     /// marked, before anything is read or after the mutex is held.
     pub fn supersede(&self, old: Ref, e: u32) -> Result<(), StoreError> {
+        self.supersede_home(old, e, false)
+    }
+
+    /// [`Self::supersede`] and [`Self::supersede_mapleaf`]'s body: the four
+    /// refusals, then the slot is freed iff its entry's epoch is `e` or, with
+    /// `unlisted_frees` (S4's MapLeaf clause for a home no list names), the
+    /// caller found it unlisted.
+    fn supersede_home(&self, old: Ref, e: u32, unlisted_frees: bool) -> Result<(), StoreError> {
         // Work 5: before.
         self.poison.check()?;
         if old.slot == 0 {
@@ -389,22 +408,110 @@ impl<P: Primitives> SlotAlloc<P> {
         if s.free.get(old.slot) {
             return Err(self.raise(bad("its slot is already free")));
         }
+        let free = |s: &mut SlotState| -> Result<(), StoreError> {
+            // A freed slot is no longer pending either: a slot is in at
+            // most one of the two sets.
+            s.pending
+                .set(old.slot, false)
+                .map_err(|_| self.raise(bad("not a slot")))?;
+            s.free
+                .set(old.slot, true)
+                .map_err(|_| self.raise(bad("not a slot")))
+        };
         match old.epoch.cmp(&e) {
-            core::cmp::Ordering::Equal => {
-                // A freed slot is no longer pending either: a slot is in at
-                // most one of the two sets.
-                s.pending
-                    .set(old.slot, false)
-                    .map_err(|_| self.raise(bad("not a slot")))?;
-                s.free
-                    .set(old.slot, true)
-                    .map_err(|_| self.raise(bad("not a slot")))
-            }
-            core::cmp::Ordering::Less => Ok(()),
             core::cmp::Ordering::Greater => {
                 Err(self.raise(bad("its epoch is above the current one")))
             }
+            core::cmp::Ordering::Equal => free(&mut s),
+            // S4's MapLeaf clause: a home no list names, whatever epoch its
+            // ref carries.
+            core::cmp::Ordering::Less if unlisted_frees => free(&mut s),
+            core::cmp::Ordering::Less => Ok(()),
         }
+    }
+
+    /// S4's MapLeaf clause (card A-3c-C-C, Work 5; A-3c-F2 item 3; §4.4's
+    /// last paragraph: "A slot that only the current map referenced is
+    /// reusable as soon as the page's new home is written ... or an eviction
+    /// home of a MapLeaf that no image-record list names, whatever epoch its
+    /// ref carries, since no image names one: step 2 writes each MapLeaf it
+    /// changes in image `k` to a slot of its own and names every other by
+    /// its image ref"): the MapLeaf's home `old` is superseded by a write of
+    /// its frame in the epoch `e` the caller holds the gate for, and `listed`
+    /// says whether the image-record list still names it
+    /// ([`super::imagelist::ImageList::names`], read by E6 in the same hold
+    /// of the MapInner's latch that set the new ref). The home is freed iff
+    /// `old.epoch == e` (as [`Self::supersede`]: written in this epoch with
+    /// this epoch's content, which no image references) or `!listed` (an
+    /// eviction home no list names: the map phase does not name it, since it
+    /// never makes a slot a map page's current home, §13 step 2, and writes
+    /// each MapLeaf it changes to a slot of its own). A listed home is kept
+    /// for the map phase's M5, which decides its release under that same
+    /// latch, so a slot is freed once (Notes OP-C3). The refusals and the
+    /// poison rules are [`Self::supersede`]'s. At this card no open exists,
+    /// so every MapLeaf home is an eviction home; A-7d's open must keep a
+    /// home it set from an image out of this clause (§4.4: "The home a
+    /// MapLeaf had from the open is an image's slot, which step 6 frees").
+    /// Tests `mapleaf_home_freed`, `listed_home_kept` (`tests/ck_map.rs`);
+    /// mutants S4-MAPLEAF-NEVER, S4-MAPLEAF-IGNORES-LIST.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::supersede`].
+    pub fn supersede_mapleaf(&self, old: Ref, e: u32, listed: bool) -> Result<(), StoreError> {
+        self.supersede_home(old, e, !listed)
+    }
+
+    /// A slot the image-record list recorded for a map page that the map
+    /// phase rewrote (card A-3c-C-C, Work 5 and Work 6's M5; §13 step 2: "A
+    /// slot the list records for a map page it rewrites leaves §4.4 item 2
+    /// once the new one is written; it is reusable only if no other reference
+    /// of §4.4 holds it, since it may be the page's current home, or the home
+    /// that a §5.2 write of the page's frame has made and whose parent ref
+    /// that write has yet to set"): the caller, holding the MapInner's latch,
+    /// has decided that `slot` is neither (M5 skips the MapLeaf's current ref
+    /// and a pending record's home), and this sets it free. [`Self::alloc`]
+    /// may hand it out again at once. An engine invariant violation (XX000,
+    /// raised under the mutex, so it poisons) if `slot` is fixed, reserved,
+    /// past `slot_count`, already free or pending: the map phase releases
+    /// each recorded slot once, and only a slot the list's write allocated.
+    /// Tests `map_frees_rewritten_list_slot`, `mapleaf_home_freed`
+    /// (`tests/ck_map.rs`); mutants MAP-LIST-SLOT-NOT-FREED,
+    /// MAP-HOME-SLOT-FREED, M5-FREES-ONE-RECORD.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Invalid`] as above, nothing changing;
+    /// [`StoreError::Poisoned`] if the mutex was poisoned;
+    /// [`StoreError::Stopped`] once a failure was marked.
+    pub fn free_rewritten(&self, slot: u64) -> Result<(), StoreError> {
+        // Work 5: before.
+        self.poison.check()?;
+        let bad = |what: &str| {
+            StoreError::Invalid(format!(
+                "a rewritten map page's recorded slot {slot}: {what}"
+            ))
+        };
+        let mut s = self.own(self.lock())?;
+        // Work 5: after the mutex is held.
+        self.poison.check()?;
+        if !is_page_slot(slot, &self.reserved) {
+            return Err(self.raise(bad("it is fixed or reserved (S-STORE §4.4)")));
+        }
+        if slot >= s.slot_count {
+            return Err(self.raise(bad("it is past slot_count")));
+        }
+        if s.free.get(slot) {
+            return Err(self.raise(bad("it is already free")));
+        }
+        if s.pending.get(slot) {
+            return Err(self.raise(bad(
+                "it is pending, which only step 6 frees (S-STORE §13 step 6)",
+            )));
+        }
+        s.free
+            .set(slot, true)
+            .map_err(|_| self.raise(bad("not a slot")))
     }
 
     /// S5: step 6's release, the call A-7c's checkpoint makes with "the slots
