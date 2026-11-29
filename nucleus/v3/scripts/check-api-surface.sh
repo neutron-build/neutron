@@ -871,6 +871,155 @@ pub fn k() -> usize {
 }'
   allow nucleus_store::BTree
   refused B6-USE-MACRO-VARIABLE 'crates/zz-std/src/lib.rs:3: a `use` item whose name is a macro variable makes a name for the listed type `nucleus_store::BTree`'
+  # A name of the listed type is not handed to a macro as an argument: a macro
+  # can step from it into an item (`$t::open`). The type's own name; `Self`.
+  fx
+  std 'use nucleus_store::BTree;
+macro_rules! call {
+    ($t:ident) => {
+        $t::open(7)
+    };
+}
+pub fn k() -> u64 {
+    let _t: BTree = call!(BTree);
+    1
+}'
+  allow nucleus_store::BTree
+  refused B6-NAME-TO-MACRO 'crates/zz-std/src/lib.rs:8: `BTree` is a name for the listed type `nucleus_store::BTree`, handed to a macro as an argument'
+  fx
+  std 'macro_rules! call {
+    ($t:ident) => {
+        $t::open(7)
+    };
+}
+pub trait Ext {
+    fn go() -> u64;
+}
+impl Ext for nucleus_store::BTree {
+    fn go() -> u64 {
+        call!(Self)
+    }
+}
+pub fn k() -> u64 {
+    <nucleus_store::BTree as Ext>::go()
+}'
+  allow nucleus_store::BTree
+  refused B6-SELF-TO-MACRO 'crates/zz-std/src/lib.rs:11: `Self` is a name for the listed type `nucleus_store::BTree`, handed to a macro as an argument'
+  # A listed type used as a type, or as a path to a listed item, inside a
+  # macro's arguments is ordinary use.
+  fx
+  std 'use nucleus_store::BTree;
+pub fn k() -> bool {
+    assert!(core::mem::size_of::<BTree>() > 0);
+    assert!(core::mem::size_of::<Vec<BTree>>() > 0);
+    let _ = format!("{}", BTree::new());
+    true
+}'
+  allow nucleus_store::BTree nucleus_store::BTree::new
+  clean B6-CONTROL-TYPE-IN-MACRO-ARGS
+  # `Self` reached through a macro: the item is written in a rule, and lands
+  # inside an impl for the type where the macro is invoked.
+  fx
+  std 'macro_rules! go {
+    () => {
+        Self::open(7)
+    };
+}
+pub trait Ext {
+    fn go() -> u64;
+}
+impl Ext for nucleus_store::BTree {
+    fn go() -> u64 {
+        let _t = go!();
+        1
+    }
+}
+pub fn k() -> u64 {
+    <nucleus_store::BTree as Ext>::go()
+}'
+  allow nucleus_store::BTree
+  refused B6-SELF-IN-MACRO 'crates/zz-std/src/lib.rs:11: macro `go!` is invoked inside an impl for the listed type `nucleus_store::BTree`, and its body reaches an item of the type through `Self`'
+  # Through two macros, whose rules are in another file of the crate: the
+  # invocation is refused, the rules are not.
+  fx
+  std 'mod macros;
+pub trait Ext {
+    fn go() -> u64;
+}
+impl Ext for nucleus_store::BTree {
+    fn go() -> u64 {
+        outer!()
+    }
+}
+pub fn k() -> u64 {
+    <nucleus_store::BTree as Ext>::go()
+}'
+  file macros.rs 'macro_rules! outer {
+    () => {
+        inner!()
+    };
+}
+macro_rules! inner {
+    () => {
+        <Self>::CAP as u64
+    };
+}'
+  allow nucleus_store::BTree
+  refused B6-SELF-IN-NESTED-MACROS 'crates/zz-std/src/lib.rs:7: macro `outer!` is invoked inside an impl for the listed type `nucleus_store::BTree`, and its body reaches an item of the type through `Self`' 'crates/zz-std/src/macros.rs:'
+  # Free: the same rule invoked in an impl for the crate's own type; a rule
+  # with no `Self` in one for the listed type.
+  fx
+  std 'macro_rules! go {
+    () => {
+        Self::open(7)
+    };
+}
+macro_rules! m {
+    () => {
+        fn l(&self) -> u64 {
+            1
+        }
+    };
+}
+pub struct Thing;
+impl Thing {
+    pub fn open() -> u64 {
+        1
+    }
+}
+pub trait Ext {
+    fn go() -> u64;
+}
+impl Ext for Thing {
+    fn go() -> u64 {
+        let _ = go!();
+        1
+    }
+}
+impl Ext for nucleus_store::BTree {
+    fn go() -> u64 {
+        m!();
+        1
+    }
+}'
+  allow nucleus_store::BTree
+  clean B6-CONTROL-MACRO-SELF
+  # A type alias to `Self`, inside an impl for the type, is a name for the type.
+  fx
+  std 'pub trait Ext {
+    fn go() -> usize;
+}
+impl Ext for nucleus_store::BTree {
+    fn go() -> usize {
+        type X = Self;
+        X::CAP
+    }
+}
+pub fn k() -> usize {
+    <nucleus_store::BTree as Ext>::go()
+}'
+  allow nucleus_store::BTree
+  refused B6-ALIAS-TO-SELF 'crates/zz-std/src/lib.rs:7: `BTree::CAP` is `nucleus_store::BTree::CAP`, which is not in the API allowlist'
   # The method form is by name, on every receiver in all standard-tier code:
   # a value of a listed type reaches a file that never names it by inference.
   # A definition is not a call: the call is refused once, in each file.
