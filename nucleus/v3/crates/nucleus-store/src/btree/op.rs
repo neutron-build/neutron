@@ -37,16 +37,16 @@
 //!   before the operation takes the gate again. Tests `create_restart_bound`,
 //!   `restart_drops_emptied_mapleaf`, `restart_drops_emptied_pin_before_pinning_another`
 //!   (card A-4a-B's rework), card A-4a-C's `t_alloc_restart_progress_dirty`
-//!   (mutant DIRTY-MAPLEAF-PIN-DROPPED) and `reader_keeps_its_cold_pin`'s
-//!   writer twin, `t_split_reserve_order`'s dirty variant; mutants
-//!   RESTART-KEEPS-EMPTY-MAPLEAF, ALLOC-RETRY-LOWEST (both in `alloc.rs`'s
-//!   arm and A-3c's allocator).
+//!   (mutant DIRTY-MAPLEAF-PIN-DROPPED), `t_split_reserve_order`'s dirty
+//!   variant; mutants RESTART-KEEPS-EMPTY-MAPLEAF, ALLOC-RETRY-LOWEST (both
+//!   in `alloc.rs`'s arm and A-3c's allocator).
 //! - **The cold page's pin lasts until the retry's descent reaches or passes
 //!   it** (§5.4's path term: "plus the one page a restart pinned cold ..., which
 //!   its retry's descent reaches or releases: at most `h + 2`"): the writer
 //!   drops the kept cold pin once its descent has latched a page at that depth
 //!   ([`Op::passed`]), and a restart for another cold page replaces it, so a
-//!   thread holds at most one.
+//!   thread holds at most one. The reader's test is `reader_keeps_its_cold_pin`
+//!   (card A-4a-B's rework); the writer's is A-4a-C-F2 (a), not yet written.
 //! - **A restart for a frame reserves holding nothing** (§5.3: "with no
 //!   evictable frame it releases its latches and restarts"; §5.4: "A thread
 //!   that cannot pin a frame because every frame is pinned waits for an
@@ -61,9 +61,11 @@
 //!   referenced LPID unmapped has found damage (XX001, §9.2)"): the restart
 //!   releases the path's latches and the gate, then `pin_page`s the page with
 //!   [`Hold::nothing`], which may load or wait for a pending flip itself; an
-//!   unmapped LPID is `Corrupt`. Tests `t_alloc_restart_progress_no_free`
-//!   (the probes), `reader_restarts_on_cold_child`'s writer twin; mutants
-//!   COUPLING-EARLY-RELEASE's reads under a latch.
+//!   unmapped LPID is `Corrupt`. The reader's test is
+//!   `reader_restarts_on_cold_child`; the writer's cold child is A-4a-C-F2
+//!   (a), which no test of this card drives (`t_alloc_restart_progress_no_free`
+//!   probes at its allocation's MapLeaf loads, its path being resident);
+//!   mutants COUPLING-EARLY-RELEASE's reads under a latch.
 //! - **A cold MapLeaf of a page to dirty is pinned holding nothing** (§5.6
 //!   "Restart": "the operation pins it before its first mutation, reading a
 //!   cold one in place only where §5.3 lets it read, with no inner page's

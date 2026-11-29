@@ -116,7 +116,7 @@ pub(crate) struct Level {
 /// ([`entry::same_group`] false) lies in the preference window, in which case
 /// the boundary nearest the byte midpoint, ties to the left. The window holds
 /// the split points whose left share of the total cost `T` lies in
-/// `[⌈T/3⌉, ⌊2T/3⌉]` and that leave each half room for one more
+/// `[⌈T/3⌉, ⌊2T/3⌋]` and that leave each half room for one more
 /// maximum-size cell (`page::max_leaf_cost` of a page of `page_size` bytes).
 /// The separator is [`page::shortest_separator`] of the cells either side.
 pub(crate) fn leaf_point(cells: &Cells, page_size: usize) -> Result<(usize, Vec<u8>), StoreError> {

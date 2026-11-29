@@ -550,9 +550,10 @@ fn fixture(pool: &Pool<TreeFile>, variant: Variant) -> Result<Fixture, StoreErro
     let new = new_cell(200)?;
     let (p, leaf, restarts, shape, spares): Layout = match variant {
         Variant::Base => {
-            // LPIDs 1–4 under MapLeaf 0, 5 under MapLeaf 1: the next free
-            // LPID, 6, lies under a MapLeaf that exists (5 was allocated
-            // there), maps no page the insert changes, and is left cold.
+            // LPIDs 1–3 under MapLeaf 0, 4 and 5 under MapLeaf 1 (the
+            // fanout is 4): the next free LPID, 6, lies under a MapLeaf that
+            // exists (4 and 5 were allocated there), maps no page the insert
+            // changes, and is left cold.
             let target = target_cells(30, &prunable)?;
             let bound = first_key(&target)?;
             let leaf = build(pool, &leaf_shape(target))?;

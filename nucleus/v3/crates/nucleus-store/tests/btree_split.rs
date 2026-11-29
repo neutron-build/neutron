@@ -1384,7 +1384,7 @@ fn split_prefers_group_boundary() {
         cell_of_cost(&b, 7, 740).expect("a cell"),
     ];
     let cases: Vec<(&str, Vec<Cell>, Cell, usize, usize)> = vec![
-        // The boundary at 3 is in the window; the byte-balanced point is 2.
+        // The boundary at 2 is in the window; the byte-balanced point is 3.
         (
             "inside",
             inside,
