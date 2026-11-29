@@ -1748,12 +1748,15 @@ macro_rules! c { ($f:ident) => { <nucleus_store::BTree as Same>::Me::$f } }
 pub fn k() -> usize { c!(CAP) }'
   allow nucleus_store::BTree
   refused B6-THROUGH-PROJECTION-VARIABLE 'crates/zz-std/src/lib.rs:3: `Me::$…` steps through a type the lint cannot see into an item whose name a macro passes'
+  # The gate's N14, in a form rustc accepts: a `macro_rules!` macro is not at
+  # the crate's root until it is re-exported (as the gate wrote it, E0432).
   fx
   std 'macro_rules! call { ($x:expr, $m:ident) => { $x.$m() } }
+pub(crate) use call;
 use crate::{call as cc};
 pub fn k() -> u64 { let t = nucleus_store::BTree::new(); cc!(t, root_page) }'
   allow nucleus_store::BTree nucleus_store::BTree::new
-  refused B6-RENAME-IN-GROUP 'crates/zz-std/src/lib.rs:2: `use call as cc;` renames a macro the crate defines'
+  refused B6-RENAME-IN-GROUP 'crates/zz-std/src/lib.rs:3: `use call as cc;` renames a macro the crate defines'
 
   # A sibling standard-tier crate: its files are read too. An alias or a
   # re-export of the listed type there is the listed type's name here (its
