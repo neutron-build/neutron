@@ -14,6 +14,13 @@
 //! `probe`s. No test waits on time: a runaway restart loop fails the
 //! controller's budget.
 //!
+//! One test of the rework, `reader_holds_its_parent_against_a_split`, races
+//! a reader against a writer's split on a 128-frame store for three callers:
+//! the reader is paused just before it latches its child, the controller
+//! probes the parent there, and only its probe decides whether the controller
+//! waits for the writer's end; it, too, records, releases, joins and only
+//! then asserts.
+//!
 //! S1 (Limit 4): a test makes one flip per store and, after it, only the
 //! insert it judges. That insert creates pages and pins MapLeafs, and sets no
 //! map entry; the pool has frames to spare, so nothing is evicted after the
@@ -27,6 +34,9 @@
 //! (`t_alloc_restart_progress_no_free`), DIRTY-MAPLEAF-PIN-DROPPED
 //! (`t_alloc_restart_progress_dirty`), HEIGHT-SPLIT-UNCHECKED and
 //! HEIGHT-DESCENT-UNCHECKED (`t_height_bound`, `t_height_bound_lowered`).
+//! From card A-4a-C's rework, for A-4a-B-F2: READER-PARENT-EARLY-RELEASE
+//! (card A-4a-B's G03; `reader_holds_its_parent_against_a_split`, a reader
+//! against a split).
 
 mod btree_support;
 mod buf_support;
@@ -1546,4 +1556,127 @@ fn t_height_bound_lowered() {
         Some(Sqlstate::OutOfMemory),
         "the gated operation's 53200 poisons"
     );
+}
+
+/// What the controller of `reader_holds_its_parent_against_a_split`
+/// recorded, in the order it saw it.
+#[derive(Debug)]
+struct ReaderRecord {
+    /// T2's arrival at `LatchTaking(B)`.
+    arrived: Option<Seen>,
+    /// The probe of `P` while T2 was held there.
+    on_p: Option<Result<bool, String>>,
+    /// Every event the controller took after it started T1, when it waited
+    /// for T1's end; nothing when it did not.
+    events: Vec<Seen>,
+}
+
+/// A reader holds its parent while it latches its child, so a split cannot
+/// move the entry it reads (card A-4a-C's rework, for A-4a-B-F2; S-STORE
+/// §6.2: "Readers use shared latches, top-down. They hold the parent while
+/// they latch the child"; §6.1: "Every key below child `i` lies in
+/// `[sep(i−1), sep(i))`"; card A-4a-B's mutant G03,
+/// READER-PARENT-EARLY-RELEASE): a root `P` over an empty leaf and a full
+/// leaf `B` of four maximum cells. T2 reads `B`'s third entry and is paused
+/// at `LatchTaking(B)`, just before it latches `B`: it holds `P` shared and a
+/// pin on `B`, and no latch on `B`. The controller probes `P` there, then
+/// starts T1, whose insert splits `B` and moves that entry to the new page.
+/// Pass: the probe finds `P` latched, since the reader holds its parent;
+/// released, T2 answers the entry's value and T1 answers `New`. If the probe
+/// found `P` free, the parent went before the child was latched: nothing
+/// then holds T1, and the controller waits for T1's end before it releases
+/// T2, so that the record shows what the reader answers, an entry moved
+/// under a pin it holds. The controller records, releases, joins, and only
+/// then does the test assert. Mutant G03.
+#[test]
+fn reader_holds_its_parent_against_a_split() {
+    // Three callers: T1, T2 and the controller.
+    let pool = Arc::new(store(4096, 128, FANOUT, 3).expect("a store").1);
+    let k_len = page::k_max(4096) - 10;
+    let key_of = |last: u8| {
+        let mut key = vec![0xFF];
+        key.extend(vec![0x01; k_len - 2]);
+        key.push(last);
+        key
+    };
+    let cells: Vec<Cell> = (1..=4u8)
+        .map(|i| cell_of_cost(&key_of(i), 5, U / 4))
+        .collect::<Result<_, _>>()
+        .expect("B's cells");
+    // B's third entry: the split at two cells moves it to the new page.
+    let (key, value) = {
+        let third = cells.get(2).expect("B's third cell");
+        (third.key.clone(), third.value.clone())
+    };
+    let new = cell_of_cost(&key_of(5), 7, U / 4).expect("the new cell");
+    let bound = first_key(&cells).expect("B's first key");
+    let b = build(&pool, &leaf_shape(cells)).expect("B");
+    let a = empty_leaf(&pool).expect("A");
+    let p = build_inner_over(&pool, &[(a, bound)], b).expect("P");
+    let ctl = Ctl::new();
+    pool.set_hook(Some(ctl.pool_hook()));
+    ctl.pause_when(
+        "child",
+        move |m| matches!(m, Msg::Pool(HookPoint::LatchTaking, k, _) if *k == lpid(b)),
+    );
+    let tree = BTree::at(&pool, p).with_hook(ctl.tree_hook());
+    let (t1_out, t2_out, record) = thread::scope(|s| {
+        let t2 = ctl.spawn(s, "T2", || tree.get(&key));
+        // 1. T2 is about to latch B: it holds P shared and a pin on B.
+        let mut record = ReaderRecord {
+            arrived: Some(ctl.next()),
+            on_p: None,
+            events: Vec::new(),
+        };
+        record.on_p = Some(probe_page(&pool, p).map_err(|e| format!("{e:?}")));
+        // 2. T1's insert splits B and moves the entry T2 reads.
+        let t1 = ctl.spawn(s, "T1", || tree.insert(&new.key, &new.value, 0));
+        if record.on_p.as_ref() == Some(&Ok(true)) {
+            // The reader let its parent go: nothing holds T1. Let T1 end,
+            // that the record show what T2 then answers; the test fails on
+            // the probe.
+            loop {
+                let seen = ctl.next();
+                let ended = matches!(seen, Seen::Done("T1") | Seen::Disconnected);
+                record.events.push(seen);
+                if ended {
+                    break;
+                }
+            }
+        }
+        ctl.release("child");
+        let t2_out = t2.join();
+        let t1_out = t1.join();
+        (t1_out, t2_out, record)
+    });
+    assert!(
+        matches!(
+            &record.arrived,
+            Some(Seen::Arrived("child", Msg::Pool(HookPoint::LatchTaking, k, _))) if *k == lpid(b)
+        ),
+        "T2 did not pause just before it latches B: {:?}",
+        record.arrived
+    );
+    assert_eq!(
+        record.on_p,
+        Some(Ok(false)),
+        "the reader holds P while it is about to latch B; T1's events {:?}",
+        record.events
+    );
+    let got = t2_out.expect("T2 did not panic");
+    assert!(
+        matches!(&got, Ok(found) if *found == Some(value.clone())),
+        "the reader's answer: {:?}",
+        got.map_err(said)
+    );
+    assert!(
+        matches!(t1_out.expect("T1 did not panic"), Ok(Inserted::New)),
+        "T1's insert"
+    );
+    assert!(!pool.poison().class().is_some(), "the store was poisoned");
+    let stats = tree.check().expect("the tree checks");
+    assert_eq!(stats.height, 2, "the leaf split under P");
+    assert_eq!(walk(&tree, 16).expect("the walk").len(), 5, "five entries");
+    assert_eq!(tree.root(), p, "the root LPID is unchanged");
+    leak_check(&pool, &[tree]).expect("no leak");
 }
