@@ -122,6 +122,12 @@ fn arrived(e: &Event, point: HookPoint, key: PageKey) -> bool {
     matches!(e, Event::Arrived(p, k, _) if *p == point && *k == key)
 }
 
+/// Whether `e` is `Seen(point, key)`: a reported firing, of a thread that
+/// went on.
+fn seen(e: &Event, point: HookPoint, key: PageKey) -> bool {
+    matches!(e, Event::Seen(p, k, _) if *p == point && *k == key)
+}
+
 /// Read image `k` back through S2 and compare it with the oracle: the
 /// mapped set, every marker, the root's level, and every slot referenced
 /// `Used`.
@@ -1198,13 +1204,20 @@ fn recheck_case(y_first: bool) -> Result<(), String> {
         }
         // Y holds the copy's latch and MapLeaf 4's, before its append: the
         // record is not in the list and the copy is still in the index.
+        // C's queueing on the copy's latch is reported: should C go back to
+        // the copy instead of choosing a slot (a build that finds it no base,
+        // or no image ref), the controller must see it, or C, held on the
+        // latch of a copy Y is paused on, waits with the controller for an
+        // event that never comes.
+        pz.report(HookPoint::LatchQueued, mapleaf(0));
         pz.pause_at(HookPoint::MapSourceSlot, mapleaf(0));
         pz.release(HookPoint::MapSourceFrame, mapleaf(0));
         if y_first {
             // `recheck_sees_record`: C makes its choice (the image ref, its
             // home being at epoch 3) while Y is paused.
             let chose = pz.next_event();
-            if !arrived(&chose, HookPoint::MapSourceSlot, mapleaf(0)) {
+            let queued = seen(&chose, HookPoint::LatchQueued, mapleaf(0));
+            if !arrived(&chose, HookPoint::MapSourceSlot, mapleaf(0)) && !queued {
                 pz.release_all();
                 return Ok((
                     first,
@@ -1216,9 +1229,14 @@ fn recheck_case(y_first: bool) -> Result<(), String> {
             // Y goes on and ends before C reads.
             pz.release(HookPoint::ClaimWritten, mapleaf(0));
             let r_y = y.join();
+            let note = if queued {
+                "C queued on the copy's latch after its look, choosing no slot"
+            } else {
+                ""
+            };
             pz.release(HookPoint::MapSourceSlot, mapleaf(0));
             release_until_c_done(&pz);
-            Ok((first, String::new(), c.join(), r_y))
+            Ok((first, note.to_string(), c.join(), r_y))
         } else {
             // `recheck_order`: C reads and re-checks while Y is paused. Its
             // choice's pause comes first; then its re-check's first look is
