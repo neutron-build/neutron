@@ -266,13 +266,15 @@ shim() {
 
 # run_case: the real lint on the fixture; its output in st_out, its status in
 # st_rc. The lint's temporary directories go to a directory of the self-test,
-# which must be empty again once the lint has returned.
+# which must be empty again once the lint has returned. A shell error of the
+# script itself (set -u: "unbound variable") fails the case whatever it
+# expected: `case` matches the pattern; `[ … != *pattern* ]` does not.
 run_case() {
   st_rc=0
   st_left=
   st_out=$(TMPDIR="$st_t/lint-tmp" lint "$st_case" 2>&1) || st_rc=$?
   [ -z "$(ls -A "$st_t/lint-tmp")" ] || st_left="left a temporary directory behind: $(ls -A "$st_t/lint-tmp" | tr '\n' ' ')"
-  [ "$st_out" != *"unbound variable"* ] || st_left="${st_left:+$st_left; }a shell error in the script itself"
+  case $st_out in *"unbound variable"*) st_left="${st_left:+$st_left; }a shell error in the script itself" ;; esac
 }
 
 # broken NAME WHY: a failure of the script itself, whatever the case expected.
