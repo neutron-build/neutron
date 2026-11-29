@@ -43,6 +43,26 @@
 //! (`evict_prev_epoch`, `prev_epoch_mapleaf`); PREV-EPOCH-RECORD-AFTER-RELEASE
 //! (`prev_epoch_record_under_latch`); PREV-EPOCH-OLDER-RECORDED
 //! (`prev_epoch_older`).
+//!
+//! The rework's single-threaded tests (card A-3c-C-B, verdict REWORK:
+//! A-3c-C-B-F1): the gaps the gate's sweep found in the
+//! reserve's index and list and in the data phase:
+//! `reserve_index_chain`, `reserve_index_claim_removes_tail` and
+//! `reserve_index_data_phase_removes_head` (five keys in one bucket of the
+//! index: each found, a miss past a full chain, a second copy refused for
+//! each, the chain's tail removed by a claim and its head by the data
+//! phase); `data_phase_unlinks_middle_copy` (D2 unlinks a copy that is not
+//! the oldest, and a claim after the data phase finds no copy);
+//! `data_phase_rewrites_lagged_header`, `claim_rewrites_lagged_header` and
+//! `data_phase_rewrites_lagged_copy_header` (a page whose header epoch lags
+//! its content epoch: D1, K8 and D2 write the header at the content epoch);
+//! `data_phase_first_and_last_frame` (D1 passes frame 0 and frame `N − 1`).
+//!
+//! Mutants (the rework; the gate's sweep ids): SR01, SR05
+//! (`reserve_index_chain`); SR62 (`reserve_index_claim_removes_tail`); SR24
+//! (`reserve_index_data_phase_removes_head`); SR08, SR23
+//! (`data_phase_unlinks_middle_copy`); SS21, SR57, SS37 (the header-lag
+//! tests, in the order above); SS04, SS03 (`data_phase_first_and_last_frame`).
 
 mod wb_support;
 
@@ -61,7 +81,7 @@ use nucleus_store::meta::Ref;
 use nucleus_store::page::Kind;
 use nucleus_store::poison::Sqlstate;
 use nucleus_store::sync::StdPrimitives;
-use wb_support::ckpt::{ckpt_fixture, first_touch, pin_and_drop};
+use wb_support::ckpt::{ckpt_fixture, ckpt_fixture_full, first_touch, pin_and_drop};
 use wb_support::drive::{
     epoch_written_at, evict, evict_out, s1_flip, s3_new_page, s3_touch, slot_bytes,
 };
@@ -1926,5 +1946,746 @@ fn prev_epoch_older() {
     assert_ne!(entry.slot, 0, "the page has a home");
     assert_eq!(entry.epoch, 1, "its new entry's epoch is the content epoch");
     assert_eq!(pool.frame_of(lpid(1)).unwrap(), None);
+    assert_eq!(pool.poison().class(), None);
+}
+
+// ------------------------------------------- card A-3c-C-B, the rework
+
+/// The bucket `key` hashes to in the index of a reserve of `r` frames (card
+/// A-3c-C-B, Work 1; S-STORE §5.6 "Reserve"): the low bits of
+/// [`ImageKey::hash64`] under the mask of the index's `next_power_of_two(2r)`
+/// heads. Computed here from the card's text, not asked of the build.
+fn bucket_of(key: ImageKey, r: u32) -> u64 {
+    let heads = u64::from(r)
+        .checked_mul(2)
+        .and_then(|twice| twice.checked_next_power_of_two())
+        .unwrap_or(u64::MAX);
+    key.hash64() & heads.wrapping_sub(1)
+}
+
+/// The marker of page `x` as `ckpt_fixture` makes it for a dirty page (card
+/// A-3c-C-B, Work 8): `0x80 + x % 0x40`, as a byte.
+fn dirty_marker(x: u64) -> u8 {
+    u8::try_from(0x80 + x % 0x40).unwrap_or(u8::MAX)
+}
+
+/// Copy page `x`'s bytes, read under their shared latch, into `frame` and
+/// install the frame as the page's epoch copy at `content_epoch` (card
+/// A-3c-C-B's rework): the install `reserve_table` makes, on a frame the
+/// caller chose.
+fn install_page_copy(
+    pool: &Pool<WbFile, StdPrimitives>,
+    mut frame: ReserveFrame<'_, WbFile, StdPrimitives>,
+    x: u64,
+    content_epoch: u32,
+) -> Result<(), StoreError> {
+    {
+        let p = pin(pool, PageKey::Lpid(x), &Hold::nothing())?;
+        let g = p.latch_shared()?;
+        frame.bytes_mut().copy_from_slice(&g);
+    }
+    frame.install(ImageKey::Lpid(x), content_epoch)
+}
+
+/// Check the record `r` of `Lpid(x)` (card A-3c-C-B's rework): listed at
+/// `epoch`; its slot's bytes carry `marker` at `MARK` and a header at
+/// `epoch`; the write log names `epoch` for the slot; and the read-back's
+/// `page::verify` passes. `what` names the record in an error.
+fn check_record(
+    file: &WbFile,
+    r: Ref,
+    x: u64,
+    epoch: u32,
+    marker: u8,
+    what: &str,
+) -> Result<(), String> {
+    if r.epoch != epoch {
+        return Err(format!(
+            "{what}: the record's epoch is {}, not {epoch}",
+            r.epoch
+        ));
+    }
+    let bytes = slot_bytes(file, r.slot)?;
+    if bytes.get(MARK).copied() != Some(marker) {
+        return Err(format!(
+            "{what}: the slot holds marker {:?}, not {marker:#x}",
+            bytes.get(MARK)
+        ));
+    }
+    let h = nucleus_store::page::read_header(&bytes).map_err(said)?;
+    if h.epoch != epoch {
+        return Err(format!(
+            "{what}: the slot's header epoch is {}, not {epoch}",
+            h.epoch
+        ));
+    }
+    if epoch_written_at(file, r.slot) != Some(epoch) {
+        return Err(format!(
+            "{what}: the write log names epoch {:?} for the slot, not {epoch}",
+            epoch_written_at(file, r.slot)
+        ));
+    }
+    nucleus_store::page::verify(&bytes, &r, x).map_err(said)?;
+    Ok(())
+}
+
+/// `reserve_index_chain` (card A-3c-C-B's rework; verdict A-3c-C-B-F1 (a);
+/// S-STORE §5.6 "Reserve": the index holds a key once, "a page has one epoch
+/// copy"): in a reserve of 5 frames the index has 16 buckets, and LPIDs 6,
+/// 8, 10, 11 and 30 hash to one of them, bucket 6. Their five copies fill
+/// the reserve, so the bucket's chain holds every slot. Each key is found at
+/// its own slot, and LPID 62, of the same bucket with no copy, is not
+/// found: the lookup walks all five links and stops at the chain's end
+/// (mutant SR01, whose walk stops one link short and calls the chain
+/// broken). Then, on a fresh fixture for each of four of the keys, a second
+/// copy of it is refused, `Internal`, whether the key is at the chain's
+/// head, at its middle links or at its tail (mutant SR05: an insert that
+/// loses the older head finds the newest key alone).
+#[test]
+fn reserve_index_chain() {
+    const R: u32 = 5;
+    const KEYS: [u64; 5] = [6, 8, 10, 11, 30];
+    const MISSING: u64 = 62;
+    assert_eq!(min_f(3), 46);
+    assert_eq!(r_epoch(3, min_f(3), H_MIN_TEST), R);
+    // The five keys share a bucket, the missing key shares it, and no other
+    // page of the fixture is in it.
+    let bucket = bucket_of(ImageKey::Lpid(KEYS[0]), R);
+    for k in KEYS {
+        assert_eq!(bucket_of(ImageKey::Lpid(k), R), bucket, "Lpid({k})");
+    }
+    assert_eq!(bucket_of(ImageKey::Lpid(MISSING), R), bucket);
+    for x in (1..=31u64).filter(|x| !KEYS.contains(x)) {
+        assert_ne!(bucket_of(ImageKey::Lpid(x), R), bucket, "Lpid({x})");
+    }
+    {
+        let (_file, pool) = ckpt_fixture::<StdPrimitives>(31, &KEYS, &[], false).unwrap();
+        assert_eq!(pool.reserve_frames(), 41..46);
+        for (i, &x) in KEYS.iter().enumerate() {
+            first_touch(&pool, lpid(x), dirty_marker(x)).unwrap();
+            assert_eq!(
+                pool.reserve_slot(i as u32).unwrap(),
+                ReserveSlotInfo::Copy {
+                    key: ImageKey::Lpid(x),
+                    content_epoch: 1,
+                    seq: i as u64
+                },
+                "Lpid({x})'s copy"
+            );
+        }
+        assert_eq!(
+            pool.reserve_info().unwrap(),
+            ReserveInfo {
+                frames: R,
+                free: 0,
+                copies: R,
+                taken: 0,
+                detached: 0
+            }
+        );
+        for (i, &x) in KEYS.iter().enumerate() {
+            assert_eq!(
+                pool.reserve_find(ImageKey::Lpid(x)).unwrap(),
+                Some(i as u32),
+                "Lpid({x})"
+            );
+        }
+        assert_eq!(
+            pool.reserve_find(ImageKey::Lpid(MISSING)).unwrap(),
+            None,
+            "a key of the bucket with no copy"
+        );
+        assert_eq!(pool.poison().class(), None);
+    }
+    // A second copy refused for each key: each refusal marks, so each runs
+    // on a fresh fixture.
+    for refused in [6u64, 8, 10, 11] {
+        let (_file, pool) = ckpt_fixture::<StdPrimitives>(31, &[6, 8, 10, 11], &[], false).unwrap();
+        for x in [6u64, 8, 10, 11] {
+            first_touch(&pool, lpid(x), dirty_marker(x)).unwrap();
+        }
+        let frame = pool
+            .reserve_draw()
+            .unwrap()
+            .expect("the fifth frame is free");
+        assert_eq!(frame.index(), 4, "Lpid({refused})");
+        let got = install_page_copy(&pool, frame, refused, 1);
+        refused_internal(
+            &format!("an install of a second copy of Lpid({refused})"),
+            &got,
+            &pool,
+        )
+        .unwrap();
+        assert_eq!(
+            pool.reserve_slot(4).unwrap(),
+            ReserveSlotInfo::Free,
+            "Lpid({refused}): the refused frame went back"
+        );
+    }
+}
+
+/// `reserve_index_claim_removes_tail` (card A-3c-C-B's rework; verdict
+/// A-3c-C-B-F1 (a); S-STORE §5.6 "Reserve", K10: the claimed copy's "index
+/// entry removed"): four keys of one bucket of the index, LPIDs 6, 8, 10
+/// and 11 in bucket 6, each copied; the oldest copy, LPID 6's, is the last
+/// link of the bucket's chain. A claim takes it, and its entry leaves the
+/// chain from the tail: the other three are each still found, and the
+/// claimed key is not. The claimed frame is then installed with a copy of a
+/// fifth key of the bucket, LPID 30, and a lookup of the claimed key and of
+/// a key with no copy walks the chain to its end (mutant SR62: the entry
+/// K10 leaves makes the reused slot's link a cycle, which the lookup calls
+/// broken).
+#[test]
+fn reserve_index_claim_removes_tail() {
+    const R: u32 = 5;
+    let (file, pool) = ckpt_fixture::<StdPrimitives>(31, &[6, 8, 10, 11, 30], &[], false).unwrap();
+    let found = |x: u64| pool.reserve_find(ImageKey::Lpid(x)).unwrap();
+    for (i, &x) in [6u64, 8, 10, 11].iter().enumerate() {
+        first_touch(&pool, lpid(x), dirty_marker(x)).unwrap();
+        assert_eq!(
+            pool.reserve_slot(i as u32).unwrap(),
+            ReserveSlotInfo::Copy {
+                key: ImageKey::Lpid(x),
+                content_epoch: 1,
+                seq: i as u64
+            },
+            "Lpid({x})'s copy"
+        );
+    }
+    // Bucket 6's chain, head first: 3 (LPID 11), 2 (10), 1 (8), 0 (6).
+    assert_eq!(
+        [found(6), found(8), found(10), found(11)],
+        [Some(0), Some(1), Some(2), Some(3)]
+    );
+    // The claim takes the oldest copy, LPID 6's, the chain's tail.
+    let frame = pool
+        .reserve_claim()
+        .unwrap()
+        .expect("four copies are held and none is claimed");
+    assert_eq!(frame.index(), 0, "the oldest copy is in frame N");
+    let r6 = pool
+        .image_record(ImageKey::Lpid(6))
+        .unwrap()
+        .expect("the claim's record is listed");
+    check_record(
+        &file,
+        r6,
+        6,
+        1,
+        dirty_marker(6),
+        "the claim's record of Lpid(6)",
+    )
+    .unwrap();
+    assert_eq!(pool.reserve_slot(0).unwrap(), ReserveSlotInfo::Taken);
+    // Its entry left the chain from the tail: the rest are each still found.
+    assert_eq!(
+        [found(6), found(8), found(10), found(11)],
+        [None, Some(1), Some(2), Some(3)]
+    );
+    // The claimed frame becomes the copy of a fifth key of the bucket: the
+    // chain's head now.
+    install_page_copy(&pool, frame, 30, 1).unwrap();
+    assert_eq!(
+        pool.reserve_slot(0).unwrap(),
+        ReserveSlotInfo::Copy {
+            key: ImageKey::Lpid(30),
+            content_epoch: 1,
+            seq: 4
+        }
+    );
+    // Bucket 6's chain: 0 (LPID 30), 3 (11), 2 (10), 1 (8).
+    assert_eq!(
+        [found(30), found(11), found(10), found(8)],
+        [Some(0), Some(3), Some(2), Some(1)]
+    );
+    // The claimed key, and a key of the bucket with no copy, are not found:
+    // each lookup walks the chain to its end.
+    assert_eq!(found(6), None, "the claimed key");
+    assert_eq!(found(62), None, "a key of the bucket with no copy");
+    assert_eq!(
+        pool.reserve_info().unwrap(),
+        ReserveInfo {
+            frames: R,
+            free: 1,
+            copies: 4,
+            taken: 0,
+            detached: 0
+        }
+    );
+    assert_eq!(pool.poison().class(), None);
+}
+
+/// `reserve_index_data_phase_removes_head` (card A-3c-C-B's rework; verdict
+/// A-3c-C-B-F1 (a); S-STORE §5.6 "Reserve"; §13 step 2's D2): three keys of
+/// one bucket of the index, LPIDs 6, 8 and 10 in bucket 6, copied so that
+/// the newest, LPID 10's, holds the lowest reserve index: it is the head of
+/// the bucket's chain, and the data phase, which passes the reserve's
+/// frames in index order, detaches it first. Every copy is written and
+/// listed, every slot is `Free`, and no key is found. The freed frames are
+/// then drawn for copies of two more keys of the bucket, LPIDs 11 and 30,
+/// and each is found while the three written ones, and a key with no copy,
+/// are not (mutant SR24: D2 leaves each copy's entry in the index, and the
+/// stale head makes the reused slot's link a cycle).
+#[test]
+fn reserve_index_data_phase_removes_head() {
+    let (file, pool) = ckpt_fixture::<StdPrimitives>(31, &[6, 8, 10], &[], false).unwrap();
+    let found = |x: u64| pool.reserve_find(ImageKey::Lpid(x)).unwrap();
+    // Frame N (index 0) is held while LPID 6 and LPID 8 are copied, and let
+    // go before LPID 10: its copy, the newest, takes index 0.
+    let held = pool.reserve_draw().unwrap().expect("the reserve is free");
+    assert_eq!(held.index(), 0);
+    first_touch(&pool, lpid(6), dirty_marker(6)).unwrap();
+    first_touch(&pool, lpid(8), dirty_marker(8)).unwrap();
+    held.release_unused();
+    first_touch(&pool, lpid(10), dirty_marker(10)).unwrap();
+    for (i, x, seq) in [(0u32, 10u64, 2u64), (1, 6, 0), (2, 8, 1)] {
+        assert_eq!(
+            pool.reserve_slot(i).unwrap(),
+            ReserveSlotInfo::Copy {
+                key: ImageKey::Lpid(x),
+                content_epoch: 1,
+                seq
+            },
+            "reserve frame {i}"
+        );
+    }
+    // Bucket 6's chain, head first: 0 (LPID 10), 1 (6), 2 (8).
+    assert_eq!([found(10), found(6), found(8)], [Some(0), Some(1), Some(2)]);
+    // The data phase: D2 passes index 0 first, the chain's head. The pages
+    // were mutated by their first touches, so D1 writes none.
+    let phase = pool.step2_data().unwrap();
+    assert_eq!(
+        phase,
+        DataPhase {
+            written: 0,
+            adopted: 0,
+            copies_written: 3
+        }
+    );
+    for (x, slot) in [(6u64, 1u32), (8, 2), (10, 0)] {
+        let r = pool
+            .image_record(ImageKey::Lpid(x))
+            .unwrap()
+            .expect("the copy is listed");
+        check_record(&file, r, x, 1, dirty_marker(x), "the copy's record").unwrap();
+        assert_eq!(found(x), None, "Lpid({x}) after the data phase");
+        assert_eq!(
+            pool.reserve_slot(slot).unwrap(),
+            ReserveSlotInfo::Free,
+            "reserve frame {slot}"
+        );
+    }
+    // The freed frames are drawn again, in index order, for copies of two
+    // more keys of the bucket.
+    let f0 = pool.reserve_draw().unwrap().expect("every frame is free");
+    assert_eq!(f0.index(), 0);
+    install_page_copy(&pool, f0, 11, 1).unwrap();
+    let f1 = pool.reserve_draw().unwrap().expect("four frames are free");
+    assert_eq!(f1.index(), 1);
+    install_page_copy(&pool, f1, 30, 1).unwrap();
+    // Bucket 6's chain: 1 (LPID 30), 0 (11).
+    assert_eq!([found(11), found(30)], [Some(0), Some(1)]);
+    assert_eq!(
+        [found(6), found(8), found(10), found(62)],
+        [None, None, None, None]
+    );
+    assert_eq!(
+        pool.reserve_info().unwrap(),
+        ReserveInfo {
+            frames: 5,
+            free: 3,
+            copies: 2,
+            taken: 0,
+            detached: 0
+        }
+    );
+    assert_eq!(pool.poison().class(), None);
+}
+
+/// `data_phase_unlinks_middle_copy` (card A-3c-C-B's rework; verdict
+/// A-3c-C-B-F1 (b); S-STORE §5.6 "Reserve": the copies form a list in
+/// install order, and "dirty-evicts the oldest epoch copy it can claim"):
+/// pages 1, 2 and 3 are copied so that page 1's copy, the oldest, holds
+/// reserve index 2, page 2's index 0 and page 3's, the newest, index 1. The
+/// data phase passes the frames in index order, so the first copy it
+/// unlinks is neither the oldest nor the newest. All three are written and
+/// listed, and a claim after the data phase finds nothing: the copies' list
+/// is empty, with no link left to a freed frame (mutant SR08: the middle
+/// copy's `older` link unset, so its unlink moves `oldest` past the oldest
+/// and the last unlink leaves it on a freed frame; mutant SR23: D2 does not
+/// unlink, and the claim meets a freed frame in the list. Each is `Err`,
+/// the table broken).
+#[test]
+fn data_phase_unlinks_middle_copy() {
+    let (file, pool) = ckpt_fixture::<StdPrimitives>(31, &[1, 2, 3, 4], &[], false).unwrap();
+    // Indices 0 and 1 are held while page 1 is copied, and let go in turn
+    // before pages 2 and 3 are.
+    let h0 = pool.reserve_draw().unwrap().expect("the reserve is free");
+    assert_eq!(h0.index(), 0);
+    let h1 = pool.reserve_draw().unwrap().expect("four frames are free");
+    assert_eq!(h1.index(), 1);
+    first_touch(&pool, lpid(1), 0xA1).unwrap();
+    h0.release_unused();
+    first_touch(&pool, lpid(2), 0xA2).unwrap();
+    h1.release_unused();
+    first_touch(&pool, lpid(3), 0xA3).unwrap();
+    // The copies' list, oldest first: index 2 (page 1), 0 (page 2), 1
+    // (page 3).
+    for (i, x, seq) in [(2u32, 1u64, 0u64), (0, 2, 1), (1, 3, 2)] {
+        assert_eq!(
+            pool.reserve_slot(i).unwrap(),
+            ReserveSlotInfo::Copy {
+                key: ImageKey::Lpid(x),
+                content_epoch: 1,
+                seq
+            },
+            "reserve frame {i}"
+        );
+    }
+    // D1 writes page 4, left dirty at content epoch 1; pages 1, 2 and 3 were
+    // mutated by their first touches. D2 passes index 0 first: page 2's
+    // copy, between the oldest and the newest.
+    let phase = pool.step2_data().unwrap();
+    assert_eq!(
+        phase,
+        DataPhase {
+            written: 1,
+            adopted: 1,
+            copies_written: 3
+        }
+    );
+    for (x, marker) in [(1u64, 0x81u8), (2, 0x82), (3, 0x83)] {
+        let r = pool
+            .image_record(ImageKey::Lpid(x))
+            .unwrap()
+            .expect("the copy is listed");
+        check_record(&file, r, x, 1, marker, "the copy's record").unwrap();
+        // A copy is never adopted.
+        assert_ne!(pool.entry_of(x).unwrap().slot, r.slot, "page {x}'s entry");
+    }
+    let r4 = pool
+        .image_record(ImageKey::Lpid(4))
+        .unwrap()
+        .expect("page 4 is listed");
+    assert_eq!(pool.entry_of(4).unwrap(), r4, "page 4 is adopted");
+    assert_eq!(
+        pool.reserve_info().unwrap(),
+        ReserveInfo {
+            frames: 5,
+            free: 5,
+            copies: 0,
+            taken: 0,
+            detached: 0
+        }
+    );
+    // A claim after the data phase: no copy is left, and none is met.
+    assert!(
+        pool.reserve_claim().unwrap().is_none(),
+        "a copy is left in the list after the data phase"
+    );
+    assert_eq!(pool.image_list_info().unwrap().records, 4);
+    assert_eq!(pool.poison().class(), None);
+}
+
+/// The fixture of the header-lag tests (card A-3c-C-B's rework; verdict
+/// A-3c-C-B-F1 (c); OP-B1): page 7 written at epoch 1 by the fixture's
+/// evictions and reloaded clean; after the first flip (image 1, which no
+/// checkpoint completes) it is touched, so its content epoch is 2 while its
+/// header still says 1; a second flip then opens image 2 (`e` 3, `k` 2),
+/// whose map needs the page's epoch-2 content. `dirty` names the pages the
+/// fixture leaves dirty at content epoch 1; page 7 is not among them. The
+/// file and the pool.
+fn lag_fixture(dirty: &[u64]) -> Result<(Arc<WbFile>, Pool<WbFile, StdPrimitives>), String> {
+    const LAG: u64 = 7;
+    if dirty.contains(&LAG) {
+        return Err("page 7 is the lagging page, clean at the fixture's flip".to_string());
+    }
+    let (file, pool) = ckpt_fixture::<StdPrimitives>(31, dirty, &[], false)?;
+    {
+        let p = pin(&pool, lpid(LAG), &Hold::nothing()).map_err(said)?;
+        let g = p.latch_shared().map_err(said)?;
+        let h = nucleus_store::page::read_header(&g).map_err(said)?;
+        if g.is_dirty() || g.content_epoch() != 1 || h.epoch != 1 {
+            return Err(format!(
+                "page 7 is dirty {} at content epoch {} with header epoch {}, not clean at \
+                 content epoch 1 with header epoch 1",
+                g.is_dirty(),
+                g.content_epoch(),
+                h.epoch
+            ));
+        }
+    }
+    {
+        let p = pin(&pool, lpid(LAG), &Hold::nothing()).map_err(said)?;
+        s3_touch(&pool, &p, 0x77).map_err(said)?;
+    }
+    let e = s1_flip(&pool).map_err(said)?;
+    if e != 3 {
+        return Err(format!("the second flip gave epoch {e}, not 3"));
+    }
+    {
+        let p = pin(&pool, lpid(LAG), &Hold::nothing()).map_err(said)?;
+        let g = p.latch_shared().map_err(said)?;
+        let h = nucleus_store::page::read_header(&g).map_err(said)?;
+        if !g.is_dirty() || g.content_epoch() != 2 || h.epoch != 1 {
+            return Err(format!(
+                "page 7 is dirty {} at content epoch {} with header epoch {}, not dirty at \
+                 content epoch 2 with header epoch 1, the lag",
+                g.is_dirty(),
+                g.content_epoch(),
+                h.epoch
+            ));
+        }
+    }
+    let list = pool.image_list_info().map_err(said)?;
+    if list.image != Some(2) || list.records != 0 {
+        return Err(format!(
+            "the list is {list:?}, not open and empty for image 2"
+        ));
+    }
+    Ok((file, pool))
+}
+
+/// `data_phase_rewrites_lagged_header` (card A-3c-C-B's rework; verdict
+/// A-3c-C-B-F1 (c); OP-B1; S-STORE §13 step 2: the record's epoch is the
+/// content epoch, and the read-back's `page::verify` refuses a slot whose
+/// header epoch differs from its record's): page 7 is dirty at content
+/// epoch 2 with a header at epoch 1 when the data phase writes it for image
+/// 2. D1 writes the header at the content epoch, so the slot passes
+/// `page::verify` (mutant SS21: the header keeps the bytes' epoch 1).
+#[test]
+fn data_phase_rewrites_lagged_header() {
+    let (file, pool) = lag_fixture(&[]).unwrap();
+    assert_eq!(pool.epoch().unwrap(), 3);
+    let phase = pool.step2_data().unwrap();
+    assert_eq!(
+        phase,
+        DataPhase {
+            written: 1,
+            adopted: 1,
+            copies_written: 0
+        }
+    );
+    let r = pool
+        .image_record(ImageKey::Lpid(7))
+        .unwrap()
+        .expect("page 7 is listed");
+    check_record(&file, r, 7, 2, 0x77, "page 7's record").unwrap();
+    assert_eq!(pool.entry_of(7).unwrap(), r, "page 7 is adopted");
+    assert_eq!(
+        pool.image_list_info().unwrap(),
+        ImageListInfo {
+            image: Some(2),
+            records: 1,
+            in_flight: 0
+        }
+    );
+    assert_eq!(pool.poison().class(), None);
+}
+
+/// `claim_rewrites_lagged_header` (card A-3c-C-B's rework; verdict
+/// A-3c-C-B-F1 (c); OP-B1; S-STORE §5.6 "Reserve", K8: the header is
+/// written "as E3", at the copy's content epoch): page 7's first touch
+/// after the second flip copies it at content epoch 2, and the copy's bytes
+/// carry the lagging header, at epoch 1. The reserve then fills with copies
+/// of pages 1 to 4, dirty at content epoch 1, and page 5's first touch,
+/// which finds nothing to draw, claims the oldest copy, page 7's. The claim
+/// writes the header at the copy's content epoch, so the slot passes
+/// `page::verify` (mutant SR57: the header keeps the bytes' epoch 1).
+#[test]
+fn claim_rewrites_lagged_header() {
+    let (file, pool) = lag_fixture(&[1, 2, 3, 4, 5]).unwrap();
+    first_touch(&pool, lpid(7), 0x78).unwrap();
+    assert_eq!(
+        pool.reserve_slot(0).unwrap(),
+        ReserveSlotInfo::Copy {
+            key: ImageKey::Lpid(7),
+            content_epoch: 2,
+            seq: 0
+        },
+        "page 7's copy, the oldest"
+    );
+    for x in [1u64, 2, 3, 4] {
+        first_touch(&pool, lpid(x), dirty_marker(x)).unwrap();
+    }
+    assert_eq!(
+        pool.reserve_find(ImageKey::Lpid(7)).unwrap(),
+        Some(0),
+        "page 7's copy is still in the reserve"
+    );
+    assert_eq!(
+        pool.reserve_info().unwrap(),
+        ReserveInfo {
+            frames: 5,
+            free: 0,
+            copies: 5,
+            taken: 0,
+            detached: 0
+        }
+    );
+    // Page 5's first touch: the draw finds nothing, and the claim takes the
+    // oldest copy, page 7's.
+    first_touch(&pool, lpid(5), dirty_marker(5)).unwrap();
+    let r = pool
+        .image_record(ImageKey::Lpid(7))
+        .unwrap()
+        .expect("the claim's record is listed");
+    // The slot carries the epoch-2 content, page 7's marker 0x77 from its
+    // touch at epoch 2, under a header at epoch 2.
+    check_record(&file, r, 7, 2, 0x77, "the claim's record of page 7").unwrap();
+    assert_eq!(
+        pool.reserve_slot(0).unwrap(),
+        ReserveSlotInfo::Copy {
+            key: ImageKey::Lpid(5),
+            content_epoch: 1,
+            seq: 5
+        },
+        "page 5's copy, installed in the claimed frame"
+    );
+    assert_eq!(pool.image_list_info().unwrap().records, 1);
+    assert_eq!(pool.poison().class(), None);
+}
+
+/// `data_phase_rewrites_lagged_copy_header` (card A-3c-C-B's rework; verdict
+/// A-3c-C-B-F1 (c); OP-B1; S-STORE §13 step 2's D2: a copy is written at
+/// its content epoch): page 7's first touch after the second flip copies it
+/// at content epoch 2, with the lagging header. The data phase writes pages
+/// 1 to 4 and page 7's copy, whose header D2 writes at the copy's content
+/// epoch, so the slot passes `page::verify` (mutant SS37: the header keeps
+/// the bytes' epoch 1).
+#[test]
+fn data_phase_rewrites_lagged_copy_header() {
+    let (file, pool) = lag_fixture(&[1, 2, 3, 4]).unwrap();
+    let old = pool.entry_of(7).unwrap();
+    assert_eq!(old.epoch, 1);
+    first_touch(&pool, lpid(7), 0x78).unwrap();
+    let phase = pool.step2_data().unwrap();
+    assert_eq!(
+        phase,
+        DataPhase {
+            written: 4,
+            adopted: 4,
+            copies_written: 1
+        }
+    );
+    let r = pool
+        .image_record(ImageKey::Lpid(7))
+        .unwrap()
+        .expect("page 7's copy is listed");
+    // The copy carries the epoch-2 content under a header at epoch 2, and
+    // is never adopted.
+    check_record(&file, r, 7, 2, 0x77, "the copy's record of page 7").unwrap();
+    assert_eq!(pool.entry_of(7).unwrap(), old, "page 7's entry");
+    assert_eq!(pool.reserve_slot(0).unwrap(), ReserveSlotInfo::Free);
+    assert_eq!(
+        pool.image_list_info().unwrap(),
+        ImageListInfo {
+            image: Some(2),
+            records: 5,
+            in_flight: 0
+        }
+    );
+    assert_eq!(pool.poison().class(), None);
+}
+
+/// `data_phase_first_and_last_frame` (card A-3c-C-B's rework; verdict
+/// A-3c-C-B-F1 (d); S-STORE §13 step 2: "the dirty frames with content
+/// epoch `≤ k`", every one): D1 passes every ordinary frame, the first and
+/// the last. In the checkpoint fixture the sixth dirty page, LPID 6, sits in
+/// frame 0 (mutant SS04: D1 passes frames `1..N` and writes five); in
+/// [`ckpt_fixture_full`] 32 pages made and never evicted take every ordinary
+/// frame, and LPID 32, dirty since its creation at content epoch 1, sits in
+/// frame `N − 1` (mutant SS03: D1 passes frames `0..N − 1` and writes 31).
+/// That fixture pre-touches its nine MapLeafs, which leaves four records of
+/// map pages in the list; the data phase adds 32.
+#[test]
+fn data_phase_first_and_last_frame() {
+    // Frame 0.
+    {
+        let (file, pool) =
+            ckpt_fixture::<StdPrimitives>(31, &[1, 2, 3, 4, 5, 6], &[], false).unwrap();
+        let n = pool.reserve_frames().start;
+        assert_eq!(n, 41, "N = F − R is 46 − 5 at n 3");
+        assert_eq!(
+            frame_of(&pool, lpid(6)).unwrap(),
+            FrameId(0),
+            "the fixture puts Lpid(6) in frame 0"
+        );
+        for x in 1..=5u64 {
+            assert!(frame_of(&pool, lpid(x)).unwrap().0 > 0, "Lpid({x})");
+        }
+        let phase = pool.step2_data().unwrap();
+        assert_eq!(
+            phase,
+            DataPhase {
+                written: 6,
+                adopted: 6,
+                copies_written: 0
+            }
+        );
+        for x in 1..=6u64 {
+            let r = pool
+                .image_record(ImageKey::Lpid(x))
+                .unwrap()
+                .expect("the page is listed");
+            check_record(&file, r, x, 1, dirty_marker(x), "the record").unwrap();
+            assert_eq!(pool.entry_of(x).unwrap(), r, "page {x} is adopted");
+        }
+        assert_eq!(
+            pool.image_list_info().unwrap(),
+            ImageListInfo {
+                image: Some(1),
+                records: 6,
+                in_flight: 0
+            }
+        );
+        assert_eq!(pool.poison().class(), None);
+    }
+    // Frame N − 1.
+    let (file, pool) = ckpt_fixture_full::<StdPrimitives>().unwrap();
+    let n = pool.reserve_frames().start;
+    assert_eq!(n, 41, "N = F − R is 46 − 5 at n 3");
+    assert_eq!(
+        frame_of(&pool, lpid(32)).unwrap(),
+        FrameId(n - 1),
+        "the fixture puts Lpid(32) in frame N − 1"
+    );
+    assert_eq!(
+        frame_of(&pool, lpid(1)).unwrap(),
+        FrameId(1),
+        "the first page made is in frame 1"
+    );
+    assert_eq!(
+        pool.frame_info(FrameId(n - 1)).unwrap().state,
+        FrameState::Resident,
+        "frame N − 1 holds a page"
+    );
+    let phase = pool.step2_data().unwrap();
+    assert_eq!(
+        phase,
+        DataPhase {
+            written: 32,
+            adopted: 32,
+            copies_written: 0
+        }
+    );
+    for x in [1u64, 2, 31, 32] {
+        let r = pool
+            .image_record(ImageKey::Lpid(x))
+            .unwrap()
+            .expect("the page is listed");
+        // A page made by the fixture carries the marker `0x10 + x % 0x30`.
+        let marker = u8::try_from(0x10 + x % 0x30).unwrap();
+        check_record(&file, r, x, 1, marker, "the record").unwrap();
+        assert_eq!(pool.entry_of(x).unwrap(), r, "page {x} is adopted");
+    }
+    assert_eq!(
+        pool.image_list_info().unwrap(),
+        ImageListInfo {
+            image: Some(1),
+            records: 36,
+            in_flight: 0
+        }
+    );
     assert_eq!(pool.poison().class(), None);
 }

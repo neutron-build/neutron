@@ -3,7 +3,9 @@
 //! S3, §5.6 "When it copies" and "Reserve"), and the checkpoint fixture its
 //! tests start from (§13 step 2). Each driver is doc-commented with the card
 //! it stands for. Nothing here is store code: a driver calls the pool the way
-//! its card says that caller will.
+//! its card says that caller will. The card's rework adds one fixture,
+//! [`ckpt_fixture_full`], whose last dirty page sits in the pool's last
+//! ordinary frame (verdict A-3c-C-B-F1 (d)).
 //!
 //! Every wait is on an event a hook or a thread sends; every bound is a
 //! count. Nothing reads a clock. Outside `#[test]` functions the helpers
@@ -17,7 +19,7 @@ use nucleus_store::sync::Primitives;
 
 use super::drive::{evict_out, s1_flip, s3_new_page, s3_touch};
 use super::file::WbFile;
-use super::{H_MIN_TEST, MARK, pin, said, wb_pool};
+use super::{H_MIN_TEST, MARK, min_f, pin, said, wb_pool};
 
 /// An `Invalid` error with `what`: the form a driver's own refusals take.
 fn invalid(what: &str) -> StoreError {
@@ -121,6 +123,67 @@ pub fn ckpt_fixture<P: Primitives>(
     let e = s1_flip(&pool).map_err(said)?;
     if e != 2 {
         return Err(format!("the fixture's flip gave epoch {e}, not 2"));
+    }
+    Ok((file, pool))
+}
+
+/// The fixture of `data_phase_first_and_last_frame` (card A-3c-C-B's rework;
+/// verdict A-3c-C-B-F1 (d); S-STORE §13 step 2: "the dirty frames with
+/// content epoch `≤ k`"): `n` 3, `F` 46 (`R` 5, `N` 41), fanout 4,
+/// `slot_count` 600, epoch 1. LPIDs `1..=32` are made by `s3_new_page`
+/// (marker `0x10 + x % 0x30`), every pin dropped, and none is evicted: a
+/// fresh pool's free stack pops frame 0, 1, 2, …, and with their nine
+/// MapLeafs the pages take all 41 ordinary frames, so LPID 32 sits in frame
+/// `N − 1`, the last one D1 passes. Every page is dirty since its creation,
+/// at content epoch 1. Then `s1_flip` runs (image 1; `e` 2; the list open),
+/// and each MapLeaf, resident and dirty since its creation, is pre-touched
+/// through [`s3_first_touch`] (S1's A-3c clause: D1's adoptions set an entry
+/// in it, which the touch check refuses while it is dirty at an epoch below
+/// `e`; card A-3c-C-B, Work 5a's stand-in limit and Work 9.10's rule (ii)).
+/// The reserve's five frames take the first five copies, and the next four
+/// first touches claim the oldest ones, whose four records are listed. The
+/// pool and its file.
+pub fn ckpt_fixture_full<P: Primitives>() -> Result<(Arc<WbFile>, Pool<WbFile, P>), String> {
+    if min_f(3) != 46 {
+        return Err(format!("F_min(3) is {}, not 46", min_f(3)));
+    }
+    let (file, pool) = wb_pool::<P>(46, 4, 600, 1, H_MIN_TEST)?;
+    let frames = pool.reserve_frames();
+    if frames != (41..46) {
+        return Err(format!("the reserve is {frames:?}, not 41..46"));
+    }
+    let mut made = Vec::new();
+    for x in 1..=32u64 {
+        let (got, p) = s3_new_page(&pool, made_marker(x)?).map_err(said)?;
+        made.push(got);
+        drop(p);
+    }
+    if made != (1..=32).collect::<Vec<u64>>() {
+        return Err(format!("the pages made are {made:?}, not LPIDs 1..=32"));
+    }
+    let stats = pool.stats().map_err(said)?;
+    if (stats.free, stats.evictions) != (0, 0) {
+        return Err(format!(
+            "after 32 pages {} frame(s) are free and {} eviction(s) ran, not none of either",
+            stats.free, stats.evictions
+        ));
+    }
+    let e = s1_flip(&pool).map_err(said)?;
+    if e != 2 {
+        return Err(format!("the fixture's flip gave epoch {e}, not 2"));
+    }
+    // LPIDs `1..=32` lie under MapLeafs `0..=8`, each resident: a resident
+    // hit needs no free frame.
+    for i in 0..=8u64 {
+        let p = pin(&pool, PageKey::MapLeaf(i), &Hold::nothing()).map_err(said)?;
+        s3_first_touch(&pool, &p, 0).map_err(said)?;
+    }
+    let listed = pool.image_list_info().map_err(said)?;
+    if (listed.image, listed.records, listed.in_flight) != (Some(1), 4, 0) {
+        return Err(format!(
+            "after the nine pre-touches the list is {listed:?}, not image 1 with four records \
+             and nothing in flight"
+        ));
     }
     Ok((file, pool))
 }
