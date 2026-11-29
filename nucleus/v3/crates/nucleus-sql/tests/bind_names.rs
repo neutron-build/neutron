@@ -26,14 +26,56 @@ fn first_ref(
         .into_iter()
         .find(|(_, _, _, c)| *c == clause)
         .unwrap_or_else(|| panic!("no column reference in {clause:?}"));
-    let name = match &statement.range_table[found.0].kind {
+    (entry_name(statement, found.0), found.1)
+}
+
+/// The exposed name (else the relation's name) of a range-table entry.
+fn entry_name(statement: &nucleus_sql::BoundStatement, rte: usize) -> String {
+    match &statement.range_table[rte].kind {
         RteKind::Relation { name, .. } => name.clone(),
-        _ => statement.range_table[found.0]
+        _ => statement.range_table[rte]
             .exposed
             .clone()
             .unwrap_or_default(),
+    }
+}
+
+/// Every column reference bound in `clause`, in the order the statement's
+/// `ColumnRef` nodes give them: its entry's name and attribute number.
+fn refs_in(
+    statement: &nucleus_sql::BoundStatement,
+    clause: nucleus_sql::Clause,
+) -> Vec<(String, u16)> {
+    statement
+        .column_refs()
+        .into_iter()
+        .filter(|(_, _, _, c)| *c == clause)
+        .map(|(rte, attno, _, _)| (entry_name(statement, rte), attno))
+        .collect()
+}
+
+/// The expression of the statement's first select-list item.
+fn first_item(statement: &nucleus_sql::BoundStatement) -> &nucleus_sql::Expr {
+    let nucleus_sql::SetExpr::Select(select) = &statement.query.as_ref().unwrap().body else {
+        panic!("not one SELECT");
     };
-    (name, found.1)
+    &select.select_list[0].expr
+}
+
+/// The functions a statement calls, in order: each operator's implementing
+/// function and each cast's function (§5.1 reads them from the bound statement).
+fn functions(statement: &nucleus_sql::BoundStatement) -> Vec<(String, String)> {
+    let mut found = Vec::new();
+    statement.for_each_expr(&mut |expr| match &expr.head {
+        Head::Op(op) => found.push((op.operator.clone(), op.function.name.clone())),
+        Head::Cast(cast) => {
+            if let Some(function) = &cast.function {
+                found.push(("cast".to_owned(), function.name.clone()));
+            }
+        }
+        _ => {}
+    });
+    found
 }
 
 /// `t_bind_names`: every pair of §2.1 to §2.6 that is C-2a's.
@@ -106,6 +148,71 @@ fn t_bind_names() {
         ("postgres", DEFAULT_PATH, "VALUES (count(*))", Expect::Err("42803", "aggregate functions are not allowed in VALUES", "", "")),
         ("postgres", DEFAULT_PATH, "UPDATE t SET a = count(*)", Expect::Err("42803", "aggregate functions are not allowed in UPDATE", "", "")),
         ("postgres", DEFAULT_PATH, "SELECT * FROM t LIMIT count(*)", Expect::Err("42803", "aggregate functions are not allowed in LIMIT", "", "")),
+        // §2.4, draft 3: two relations of one name. Two unaliased relations of one name do
+        // not conflict, and a qualifier they share is ambiguous.
+        ("postgres", DEFAULT_PATH, "SELECT x, a FROM s2.t, t", Expect::Outputs(&[("x", "integer"), ("a", "integer")])),
+        ("postgres", DEFAULT_PATH, "SELECT 1 FROM s2.t JOIN t ON true", Expect::Outputs(&[("?column?", "integer")])),
+        ("postgres", DEFAULT_PATH, "SELECT 1 FROM t, public.t", Expect::Err("42712", "table name \"t\" specified more than once", "", "")),
+        ("postgres", DEFAULT_PATH, "SELECT 1 FROM s2.t, t AS t", Expect::Err("42712", "table name \"t\" specified more than once", "", "")),
+        ("postgres", DEFAULT_PATH, "SELECT t.x FROM s2.t, t", Expect::Err("42P09", "table reference \"t\" is ambiguous", "", "")),
+        // §2.4, draft 3: references of three and four parts. The database first, then the
+        // relation's match, then USAGE on a miss, then PG17's three 42P01 forms.
+        ("postgres", DEFAULT_PATH, "SELECT otherdb.public.t.a FROM t", Expect::Err("0A000", "cross-database references are not implemented: otherdb.public.t.a", "", "")),
+        ("postgres", DEFAULT_PATH, "SELECT a.b.c.d.e FROM t", Expect::Err("42601", "improper qualified name (too many dotted names): a.b.c.d.e", "", "")),
+        ("r2", DEFAULT_PATH, "SELECT s2.t.x FROM t", Expect::Err("42501", "permission denied for schema s2", "", "")),
+        ("r2", DEFAULT_PATH, "SELECT s2.zz.x FROM t", Expect::Err("42501", "permission denied for schema s2", "", "")),
+        ("r2", DEFAULT_PATH, "SELECT postgres.s2.t.x FROM t", Expect::Err("42501", "permission denied for schema s2", "", "")),
+        ("r2", DEFAULT_PATH, "SELECT otherdb.s2.t.x FROM t", Expect::Err("0A000", "cross-database references are not implemented: otherdb.s2.t.x", "", "")),
+        ("r2", DEFAULT_PATH, "SELECT s2.t.x FROM s2.t", Expect::Outputs(&[("x", "integer")])),
+        ("postgres", DEFAULT_PATH, "SELECT public.t.a FROM t x", Expect::Err("42P01", "invalid reference to FROM-clause entry for table \"t\"", "", "Perhaps you meant to reference the table alias \"x\".")),
+        ("postgres", DEFAULT_PATH, "SELECT s2.t.x FROM s2.t AS q", Expect::Err("42P01", "invalid reference to FROM-clause entry for table \"t\"", "", "Perhaps you meant to reference the table alias \"q\".")),
+        ("postgres", DEFAULT_PATH, "SELECT * FROM t WHERE s2.t.a = 1", Expect::Err("42P01", "invalid reference to FROM-clause entry for table \"t\"", "There is an entry for table \"t\", but it cannot be referenced from this part of the query.", "")),
+        ("postgres", DEFAULT_PATH, "SELECT nosuch.t.a FROM t", Expect::Err("42P01", "invalid reference to FROM-clause entry for table \"t\"", "There is an entry for table \"t\", but it cannot be referenced from this part of the query.", "")),
+        ("postgres", DEFAULT_PATH, "SELECT s2.t.x FROM t", Expect::Err("42P01", "invalid reference to FROM-clause entry for table \"t\"", "There is an entry for table \"t\", but it cannot be referenced from this part of the query.", "")),
+        ("postgres", DEFAULT_PATH, "SELECT s2.t.x FROM s2.t AS t", Expect::Err("42P01", "invalid reference to FROM-clause entry for table \"t\"", "There is an entry for table \"t\", but it cannot be referenced from this part of the query.", "")),
+        ("postgres", DEFAULT_PATH, "SELECT public.s.a FROM (SELECT 1 AS a) s", Expect::Err("42P01", "invalid reference to FROM-clause entry for table \"s\"", "There is an entry for table \"s\", but it cannot be referenced from this part of the query.", "")),
+        ("postgres", DEFAULT_PATH, "SELECT public.x.a FROM t x", Expect::Err("42P01", "invalid reference to FROM-clause entry for table \"x\"", "There is an entry for table \"x\", but it cannot be referenced from this part of the query.", "")),
+        ("postgres", DEFAULT_PATH, "SELECT public.zz.a FROM t", Expect::Err("42P01", "missing FROM-clause entry for table \"zz\"", "", "")),
+        ("postgres", DEFAULT_PATH, "SELECT public.t.zz FROM t", Expect::Err("42703", "column t.zz does not exist", "", "")),
+        ("postgres", DEFAULT_PATH, "SELECT public.t.a FROM t", Expect::Outputs(&[("a", "integer")])),
+        ("postgres", DEFAULT_PATH, "SELECT s2.t.x FROM s2.t", Expect::Outputs(&[("x", "integer")])),
+        ("postgres", DEFAULT_PATH, "SELECT s2.t.x, public.t.a FROM s2.t, t", Expect::Outputs(&[("x", "integer"), ("a", "integer")])),
+        ("postgres", DEFAULT_PATH, "SELECT postgres.public.t.a FROM t", Expect::Outputs(&[("a", "integer")])),
+        ("postgres", DEFAULT_PATH, "SELECT public.t.* FROM t", Expect::Outputs(&[("a", "integer"), ("b", "text"), ("c", "bigint")])),
+        ("postgres", DEFAULT_PATH, "SELECT (SELECT public.t.a FROM u LIMIT 1) FROM t", Expect::Outputs(&[("a", "integer")])),
+        // §2.4, draft 3: a USING or NATURAL join's equality, resolved by §3.5 before the common type.
+        ("postgres", DEFAULT_PATH, "SELECT * FROM t JOIN pt USING (b)", Expect::Err("42883", "operator does not exist: text = integer", "", "No operator matches the given name and argument types. You might need to add explicit type casts.")),
+        ("postgres", DEFAULT_PATH, "SELECT * FROM (SELECT '10:00'::time AS a) x JOIN (SELECT '1 hour'::interval AS a) y USING (a)", Expect::Err("42804", "JOIN/USING types time without time zone and interval cannot be matched", "", "")),
+        // §2.4, draft 3: the merged column, of the common type and typmod. What it reads is
+        // asserted below, statement by statement.
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t RIGHT JOIN u USING (a)", Expect::Outputs(&[("a", "integer")])),
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t NATURAL RIGHT JOIN u", Expect::Outputs(&[("a", "integer")])),
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t FULL JOIN u USING (a)", Expect::Outputs(&[("a", "integer")])),
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t NATURAL FULL JOIN u", Expect::Outputs(&[("a", "integer")])),
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t JOIN (SELECT a::int8 AS a FROM u) v USING (a)", Expect::Outputs(&[("a", "bigint")])),
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t LEFT JOIN (SELECT a::int8 AS a FROM u) v USING (a)", Expect::Outputs(&[("a", "bigint")])),
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t FULL JOIN (SELECT a::int8 AS a FROM u) v USING (a)", Expect::Outputs(&[("a", "bigint")])),
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t JOIN (SELECT n AS a FROM tv) v USING (a)", Expect::Outputs(&[("a", "numeric")])),
+        ("postgres", DEFAULT_PATH, "SELECT a FROM (SELECT n AS a FROM tv) v JOIN t USING (a)", Expect::Outputs(&[("a", "numeric")])),
+        ("postgres", DEFAULT_PATH, "SELECT a FROM (SELECT n AS a FROM tv) v LEFT JOIN t USING (a)", Expect::Outputs(&[("a", "numeric")])),
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t FULL JOIN (SELECT n AS a FROM tv) v USING (a)", Expect::Outputs(&[("a", "numeric")])),
+        ("postgres", DEFAULT_PATH, "SELECT v FROM tv JOIN (SELECT v FROM tv) w USING (v)", Expect::Outputs(&[("v", "character varying(3)")])),
+        ("postgres", DEFAULT_PATH, "SELECT v FROM tv JOIN (SELECT v::varchar(5) AS v FROM tv) w USING (v)", Expect::Outputs(&[("v", "character varying")])),
+        ("postgres", DEFAULT_PATH, "SELECT * FROM t FULL JOIN u USING (a)", Expect::Outputs(&[("a", "integer"), ("b", "text"), ("c", "bigint"), ("d", "text")])),
+        // §2.5, draft 3: strong, weak and absent names, observed.
+        ("postgres", DEFAULT_PATH, "SELECT '1'::text::int4, 1::int8::int4, a::text::int8, CAST(CAST(a AS text) AS int8), CASE WHEN true THEN 1 ELSE a END, CASE WHEN true THEN 1 END::text, CASE WHEN true THEN a END, (CASE WHEN true THEN 1 ELSE a END)::text, coalesce(a, 1)::text, ARRAY[1]::int8[], (SELECT 1 AS z), (SELECT a UNION SELECT a), int4 '5'::int8, EXISTS(SELECT 1)::int4 FROM (SELECT 1 AS a) s", Expect::Outputs(&[
+            ("int4", "integer"), ("int4", "integer"), ("a", "bigint"), ("a", "bigint"), ("a", "integer"), ("text", "text"),
+            ("case", "integer"), ("a", "text"), ("coalesce", "text"), ("array", "bigint[]"), ("z", "integer"),
+            ("a", "integer"), ("int8", "bigint"), ("exists", "integer"),
+        ])),
+        // A scalar subquery's `?column?` is a strong name, so a cast or CASE keeps it; and a cast
+        // takes its type's name in §3.1's first column, an array type its element type's.
+        ("postgres", DEFAULT_PATH, "SELECT (SELECT 1)::int8, CASE WHEN true THEN 1 ELSE (SELECT 1) END, CAST(1 AS double precision), 'a'::character varying(3), '{1}'::integer[], interval '1 day'::text", Expect::Outputs(&[
+            ("?column?", "bigint"), ("?column?", "integer"), ("float8", "double precision"), ("varchar", "character varying(3)"),
+            ("int4", "integer[]"), ("text", "text"),
+        ])),
+        // A quoted name is not the keyword: `"Coalesce"(1,2)` is a function so named.
+        ("postgres", DEFAULT_PATH, "SELECT \"Coalesce\"(1,2)", Expect::Err("42883", "function Coalesce(integer, integer) does not exist", "", "No function matches the given name and argument types. You might need to add explicit type casts.")),
     ]
     .into_iter()
     .map(|(r, p, s, e)| (r.to_string(), p.to_string(), s.to_string(), e))
@@ -242,5 +349,368 @@ fn t_bind_names() {
         "\"S2\", public",
         "SELECT * FROM only2",
         Expect::Err("42P01", "relation \"only2\" does not exist", "", ""),
+    );
+
+    // §2.4, draft 3: what the merged column of a USING or NATURAL join reads, as PG17's
+    // plans read them (the doc's pairs, observed on 17.11). By join kind: INNER the copy that
+    // needs no change (the left one when both or neither need a change), LEFT the left copy,
+    // RIGHT the right copy, FULL a COALESCE over both; of the common type and typmod; a copy of
+    // another type converted, a copy of the common type with another typmod relabelled.
+    let select_list = nucleus_sql::Clause::SelectList;
+    let join_on = nucleus_sql::Clause::JoinOn;
+    let cast = |sql: &str| -> (String, Vec<(String, u16)>, String) {
+        let s = bind(&c, "postgres", DEFAULT_PATH, sql).unwrap();
+        let item = first_item(&s);
+        let head = match &item.head {
+            Head::Column { .. } => "column".to_owned(),
+            Head::Coalesce => "coalesce".to_owned(),
+            Head::Cast(cast) => format!("cast {:?}", cast.method),
+            other => panic!("{sql}: {other:?}"),
+        };
+        (
+            head,
+            refs_in(&s, select_list),
+            nucleus_sql::types::format_type(item.ty),
+        )
+    };
+    // Same type: the copy the join kind gives, as it is.
+    for (sql, head, reads) in [
+        ("SELECT a FROM t JOIN u USING (a)", "column", vec![("t", 1)]),
+        (
+            "SELECT a FROM t LEFT JOIN u USING (a)",
+            "column",
+            vec![("t", 1)],
+        ),
+        (
+            "SELECT a FROM t RIGHT JOIN u USING (a)",
+            "column",
+            vec![("u", 1)],
+        ),
+        (
+            "SELECT a FROM t NATURAL RIGHT JOIN u",
+            "column",
+            vec![("u", 1)],
+        ),
+    ] {
+        let (found_head, found, ty) = cast(sql);
+        assert_eq!(
+            (found_head.as_str(), found, ty.as_str()),
+            (
+                head,
+                reads
+                    .into_iter()
+                    .map(|(n, a)| (n.to_owned(), a))
+                    .collect::<Vec<_>>(),
+                "integer"
+            ),
+            "{sql}"
+        );
+    }
+    // FULL: a COALESCE of the left and the right copy, null only where both are.
+    for sql in [
+        "SELECT a FROM t FULL JOIN u USING (a)",
+        "SELECT a FROM t NATURAL FULL JOIN u",
+    ] {
+        let (head, reads, ty) = cast(sql);
+        assert_eq!(
+            (head.as_str(), reads, ty.as_str()),
+            (
+                "coalesce",
+                vec![("t".to_owned(), 1), ("u".to_owned(), 1)],
+                "integer"
+            ),
+            "{sql}"
+        );
+    }
+    // With the subquery `(SELECT a::int8 AS a FROM u) v`: INNER reads v's copy, the one that
+    // needs no change; LEFT t's copy converted to bigint; RIGHT v's; FULL the COALESCE of t's
+    // copy converted and v's copy; each of type bigint.
+    let (head, reads, ty) = cast("SELECT a FROM t JOIN (SELECT a::int8 AS a FROM u) v USING (a)");
+    assert_eq!(
+        (head.as_str(), reads, ty.as_str()),
+        ("column", vec![("v".to_owned(), 1)], "bigint")
+    );
+    let (head, reads, ty) =
+        cast("SELECT a FROM t LEFT JOIN (SELECT a::int8 AS a FROM u) v USING (a)");
+    assert_eq!(
+        (head.as_str(), reads, ty.as_str()),
+        ("cast Function", vec![("t".to_owned(), 1)], "bigint")
+    );
+    let (head, reads, ty) =
+        cast("SELECT a FROM (SELECT a::int8 AS a FROM u) v RIGHT JOIN t USING (a)");
+    assert_eq!(
+        (head.as_str(), reads, ty.as_str()),
+        ("cast Function", vec![("t".to_owned(), 1)], "bigint")
+    );
+    let (head, reads, ty) =
+        cast("SELECT a FROM t FULL JOIN (SELECT a::int8 AS a FROM u) v USING (a)");
+    assert_eq!(
+        (head.as_str(), reads, ty.as_str()),
+        (
+            "coalesce",
+            vec![("t".to_owned(), 1), ("v".to_owned(), 1)],
+            "bigint"
+        )
+    );
+    // With `(SELECT n AS a FROM tv) v`, whose copy is numeric(5,2): the common type numeric and
+    // the typmod −1, so both copies change. INNER reads t's copy converted (both need a change:
+    // the left one); v's copy relabelled when it is the left one, or LEFT's.
+    let (head, reads, ty) = cast("SELECT a FROM t JOIN (SELECT n AS a FROM tv) v USING (a)");
+    assert_eq!(
+        (head.as_str(), reads, ty.as_str()),
+        ("cast Function", vec![("t".to_owned(), 1)], "numeric")
+    );
+    for sql in [
+        "SELECT a FROM (SELECT n AS a FROM tv) v JOIN t USING (a)",
+        "SELECT a FROM (SELECT n AS a FROM tv) v LEFT JOIN t USING (a)",
+    ] {
+        let (head, reads, ty) = cast(sql);
+        assert_eq!(
+            (head.as_str(), reads, ty.as_str()),
+            ("cast Relabel", vec![("v".to_owned(), 1)], "numeric"),
+            "{sql}"
+        );
+    }
+    let (head, reads, ty) = cast("SELECT a FROM t FULL JOIN (SELECT n AS a FROM tv) v USING (a)");
+    assert_eq!(
+        (head.as_str(), reads, ty.as_str()),
+        (
+            "coalesce",
+            vec![("t".to_owned(), 1), ("v".to_owned(), 1)],
+            "numeric"
+        )
+    );
+    // The typmod: the copies' when both are of the common type with the same typmod, else −1.
+    let (head, reads, ty) = cast("SELECT v FROM tv JOIN (SELECT v FROM tv) w USING (v)");
+    assert_eq!(
+        (head.as_str(), reads, ty.as_str()),
+        ("column", vec![("tv".to_owned(), 1)], "character varying(3)")
+    );
+    let (head, reads, ty) =
+        cast("SELECT v FROM tv JOIN (SELECT v::varchar(5) AS v FROM tv) w USING (v)");
+    assert_eq!(
+        (head.as_str(), reads, ty.as_str()),
+        (
+            "cast Relabel",
+            vec![("tv".to_owned(), 1)],
+            "character varying"
+        )
+    );
+    // A plain copy keeps its relation and attribute number in the output column; a converted,
+    // relabelled or COALESCE one has neither (RowDescription's table OID and column number).
+    let s = bind(
+        &c,
+        "postgres",
+        DEFAULT_PATH,
+        "SELECT a FROM t JOIN u USING (a)",
+    )
+    .unwrap();
+    assert!(s.outputs[0].relation.is_some() && s.outputs[0].attno == Some(1));
+    for sql in [
+        "SELECT a FROM t FULL JOIN u USING (a)",
+        "SELECT a FROM t LEFT JOIN (SELECT a::int8 AS a FROM u) v USING (a)",
+    ] {
+        let s = bind(&c, "postgres", DEFAULT_PATH, sql).unwrap();
+        assert!(
+            s.outputs[0].relation.is_none() && s.outputs[0].attno.is_none(),
+            "{sql}"
+        );
+    }
+    // The comparison of each common column, `l = r`, is an operator call resolved by §3.5 and
+    // recorded with its implementing function; so is each cast the merged column needs where
+    // it is read (C-2b's record reads these from the bound statement).
+    let s = bind(
+        &c,
+        "postgres",
+        DEFAULT_PATH,
+        "SELECT * FROM t JOIN u USING (a)",
+    )
+    .unwrap();
+    assert_eq!(
+        refs_in(&s, join_on),
+        vec![("t".to_owned(), 1), ("u".to_owned(), 1)]
+    );
+    assert_eq!(functions(&s), vec![("=".to_owned(), "int4eq".to_owned())]);
+    let s = bind(
+        &c,
+        "postgres",
+        DEFAULT_PATH,
+        "SELECT * FROM tv JOIN (SELECT v FROM tv) w USING (v)",
+    )
+    .unwrap();
+    assert_eq!(functions(&s), vec![("=".to_owned(), "texteq".to_owned())]);
+    let s = bind(
+        &c,
+        "postgres",
+        DEFAULT_PATH,
+        "SELECT 1 FROM t JOIN (SELECT n AS a FROM tv) v USING (a)",
+    )
+    .unwrap();
+    assert_eq!(
+        functions(&s),
+        vec![
+            ("=".to_owned(), "numeric_eq".to_owned()),
+            ("cast".to_owned(), "numeric".to_owned())
+        ]
+    );
+    let s = bind(
+        &c,
+        "postgres",
+        DEFAULT_PATH,
+        "SELECT 1 FROM u LEFT JOIN (SELECT c AS a FROM t) v USING (a)",
+    )
+    .unwrap();
+    assert_eq!(functions(&s), vec![("=".to_owned(), "int48eq".to_owned())]);
+    let s = bind(
+        &c,
+        "postgres",
+        DEFAULT_PATH,
+        "SELECT 1 FROM u LEFT JOIN (SELECT c AS a FROM t) v USING (a) JOIN t w USING (a)",
+    )
+    .unwrap();
+    assert_eq!(
+        functions(&s),
+        vec![
+            ("=".to_owned(), "int48eq".to_owned()),
+            ("=".to_owned(), "int84eq".to_owned()),
+            ("cast".to_owned(), "int8".to_owned()),
+        ]
+    );
+    // The join's entry names both inputs' copies of each common column (§1.1).
+    let s = bind(
+        &c,
+        "postgres",
+        DEFAULT_PATH,
+        "SELECT 1 FROM t JOIN u USING (a)",
+    )
+    .unwrap();
+    assert!(matches!(
+        &s.range_table[2].kind,
+        RteKind::Join { kind: nucleus_sql::JoinKind::Inner, left: 0, right: 1, using }
+            if using.len() == 1
+                && using[0].name == "a"
+                && using[0].left == (nucleus_sql::UsingCopy::Column { rte: 0, attno: 1 })
+                && using[0].right == (nucleus_sql::UsingCopy::Column { rte: 1, attno: 1 })
+    ));
+    // A join's ON condition sees the join's two inputs, never its FROM clause's other items
+    // (PG17 transforms it over the join's own namespace; observed on 17.11 by the rework).
+    run(
+        &c,
+        "postgres",
+        DEFAULT_PATH,
+        "SELECT * FROM u, t JOIN pt ON d = 'x'",
+        Expect::Err("42703", "column \"d\" does not exist", "", ""),
+    );
+    run(
+        &c,
+        "postgres",
+        DEFAULT_PATH,
+        "SELECT * FROM u, t JOIN pt ON u.d = 'x'",
+        Expect::Err(
+            "42P01",
+            "invalid reference to FROM-clause entry for table \"u\"",
+            "There is an entry for table \"u\", but it cannot be referenced from this part of the query.",
+            "",
+        ),
+    );
+    run(
+        &c,
+        "postgres",
+        DEFAULT_PATH,
+        "SELECT * FROM u CROSS JOIN t JOIN pt ON d = 'x'",
+        Expect::Outputs(&[
+            ("a", "integer"),
+            ("d", "text"),
+            ("a", "integer"),
+            ("b", "text"),
+            ("c", "bigint"),
+            ("a", "integer"),
+            ("b", "integer"),
+        ]),
+    );
+    run(
+        &c,
+        "postgres",
+        DEFAULT_PATH,
+        "SELECT * FROM s2.t, (t JOIN u ON t.a = u.a)",
+        Expect::Outputs(&[
+            ("x", "integer"),
+            ("a", "integer"),
+            ("b", "text"),
+            ("c", "bigint"),
+            ("a", "integer"),
+            ("d", "text"),
+        ]),
+    );
+    run(
+        &c,
+        "postgres",
+        DEFAULT_PATH,
+        "SELECT * FROM s2.t JOIN t ON true JOIN u ON t.a = u.a",
+        Expect::Err("42P09", "table reference \"t\" is ambiguous", "", ""),
+    );
+    // `q.*` is the item's own columns, a join's input included; through three parts too.
+    run(
+        &c,
+        "postgres",
+        DEFAULT_PATH,
+        "SELECT t.a, u.a, t.*, u.* FROM t JOIN u USING (a)",
+        Expect::Outputs(&[
+            ("a", "integer"),
+            ("a", "integer"),
+            ("a", "integer"),
+            ("b", "text"),
+            ("c", "bigint"),
+            ("a", "integer"),
+            ("d", "text"),
+        ]),
+    );
+    run(
+        &c,
+        "postgres",
+        DEFAULT_PATH,
+        "SELECT public.t.* FROM t x",
+        Expect::Err(
+            "42P01",
+            "invalid reference to FROM-clause entry for table \"t\"",
+            "",
+            "Perhaps you meant to reference the table alias \"x\".",
+        ),
+    );
+    run(
+        &c,
+        "postgres",
+        DEFAULT_PATH,
+        "SELECT t.* FROM s2.t, t",
+        Expect::Err("42P09", "table reference \"t\" is ambiguous", "", ""),
+    );
+    run(
+        &c,
+        "postgres",
+        DEFAULT_PATH,
+        "SELECT s2.t.* FROM s2.t, t",
+        Expect::Outputs(&[("x", "integer")]),
+    );
+    // A reference of three parts through a FROM subquery that cannot see its sibling.
+    run(
+        &c,
+        "postgres",
+        DEFAULT_PATH,
+        "SELECT * FROM t, (SELECT public.t.a) s",
+        Expect::Err(
+            "42P01",
+            "invalid reference to FROM-clause entry for table \"t\"",
+            "There is an entry for table \"t\", but it cannot be referenced from this part of the query.",
+            "To reference that table, you must mark this subquery with LATERAL.",
+        ),
+    );
+    // The common column is exposed once: an unqualified name is not ambiguous, and each
+    // input's copy stays reachable; `*` gives it first.
+    run(
+        &c,
+        "postgres",
+        DEFAULT_PATH,
+        "SELECT a FROM t JOIN (SELECT a::int8 AS a FROM u) v USING (a) JOIN (SELECT a AS a FROM pt) w USING (a)",
+        Expect::Outputs(&[("a", "bigint")]),
     );
 }

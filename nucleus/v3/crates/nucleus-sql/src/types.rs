@@ -1061,158 +1061,63 @@ fn precision_suffix(precision: &Option<u64>) -> String {
     precision.map(|p| format!("({p})")).unwrap_or_default()
 }
 
-/// The last word PG17's `FigureColname` reads in a written type: a cast's
-/// output column takes its operand's name, else this (`1::int4` gives
-/// `int4`, `1::double precision` gives `precision`). Exhaustive (D-7).
-pub(crate) fn written_word(dt: &DataType) -> String {
-    use DataType::*;
-    use sqlparser::ast::TimezoneInfo;
-    let s = |word: &str| word.to_owned();
-    match dt {
-        Table(..) => s("table"),
-        NamedTable { .. } => s("table"),
-        Character(..) => s("character"),
-        Char(..) => s("char"),
-        CharacterVarying(..) => s("varying"),
-        CharVarying(..) => s("varying"),
-        Varchar(..) => s("varchar"),
-        Nvarchar(..) => s("nvarchar"),
-        Uuid => s("uuid"),
-        CharacterLargeObject(..) => s("object"),
-        CharLargeObject(..) => s("object"),
-        Clob(..) => s("clob"),
-        Binary(..) => s("binary"),
-        Varbinary(..) => s("varbinary"),
-        Blob(..) => s("blob"),
-        TinyBlob => s("blob"),
-        MediumBlob => s("blob"),
-        LongBlob => s("blob"),
-        Bytes(..) => s("bytes"),
-        Numeric(..) => s("numeric"),
-        Decimal(..) => s("decimal"),
-        DecimalUnsigned(..) => s("unsigned"),
-        BigNumeric(..) => s("numeric"),
-        BigDecimal(..) => s("decimal"),
-        Dec(..) => s("dec"),
-        DecUnsigned(..) => s("unsigned"),
-        Float(..) => s("float"),
-        FloatUnsigned(..) => s("unsigned"),
-        TinyInt(..) => s("int"),
-        TinyIntUnsigned(..) => s("unsigned"),
-        UTinyInt => s("int"),
-        Int2(..) => s("int2"),
-        Int2Unsigned(..) => s("unsigned"),
-        SmallInt(..) => s("smallint"),
-        SmallIntUnsigned(..) => s("unsigned"),
-        USmallInt => s("int"),
-        MediumInt(..) => s("int"),
-        MediumIntUnsigned(..) => s("unsigned"),
-        Int(..) => s("int"),
-        Int4(..) => s("int4"),
-        Int8(..) => s("int8"),
-        Int16 => s("int16"),
-        Int32 => s("int32"),
-        Int64 => s("int64"),
-        Int128 => s("int128"),
-        Int256 => s("int256"),
-        Integer(..) => s("integer"),
-        IntUnsigned(..) => s("unsigned"),
-        Int4Unsigned(..) => s("unsigned"),
-        IntegerUnsigned(..) => s("unsigned"),
-        HugeInt => s("int"),
-        UHugeInt => s("int"),
-        UInt8 => s("int8"),
-        UInt16 => s("int16"),
-        UInt32 => s("int32"),
-        UInt64 => s("int64"),
-        UInt128 => s("int128"),
-        UInt256 => s("int256"),
-        BigInt(..) => s("bigint"),
-        BigIntUnsigned(..) => s("unsigned"),
-        UBigInt => s("int"),
-        Int8Unsigned(..) => s("unsigned"),
-        Signed => s("signed"),
-        SignedInteger => s("integer"),
-        Unsigned => s("unsigned"),
-        UnsignedInteger => s("integer"),
-        Float4 => s("float4"),
-        Float32 => s("float32"),
-        Float64 => s("float64"),
-        Real => s("real"),
-        RealUnsigned => s("unsigned"),
-        Float8 => s("float8"),
-        Double(..) => s("double"),
-        DoubleUnsigned(..) => s("unsigned"),
-        DoublePrecision => s("precision"),
-        DoublePrecisionUnsigned => s("unsigned"),
-        Zerofill(..) => s("zerofill"),
-        Bool => s("bool"),
-        Boolean => s("boolean"),
-        Date => s("date"),
-        Date32 => s("date32"),
-        Time(_f0, f1) => match f1 {
-            TimezoneInfo::Tz => s("timetz"),
-            TimezoneInfo::WithTimeZone => s("zone"),
-            TimezoneInfo::None | TimezoneInfo::WithoutTimeZone => s("time"),
-        },
-        Datetime(..) => s("datetime"),
-        Datetime64(..) => s("datetime64"),
-        Timestamp(_f0, f1) => match f1 {
-            TimezoneInfo::Tz => s("timestamptz"),
-            TimezoneInfo::WithTimeZone => s("zone"),
-            TimezoneInfo::None | TimezoneInfo::WithoutTimeZone => s("timestamp"),
-        },
-        TimestampNtz(..) => s("ntz"),
-        Interval { .. } => s("interval"),
-        JSON => s("json"),
-        JSONB => s("jsonb"),
-        Regclass => s("regclass"),
-        Text => s("text"),
-        TinyText => s("text"),
-        MediumText => s("text"),
-        LongText => s("text"),
-        String(..) => s("string"),
-        Collate(..) => s("collate"),
-        FixedString(..) => s("string"),
-        Bytea => s("bytea"),
-        Bit(..) => s("bit"),
-        BitVarying(..) => s("varying"),
-        VarBit(..) => s("bit"),
-        Custom(name, _) => match name.0.last() {
-            Some(sqlparser::ast::ObjectNamePart::Identifier(id)) => id.value.clone(),
-            Some(sqlparser::ast::ObjectNamePart::Function(part)) => part.name.value.clone(),
-            None => ::std::string::String::new(),
-        },
-        Array(f0) => format!("{}[]", written_word(array_element_word(f0))),
-        Map(..) => s("map"),
-        Tuple(..) => s("tuple"),
-        Nested(..) => s("nested"),
-        Object(..) => s("object"),
-        Enum(..) => s("enum"),
-        Set(..) => s("set"),
-        Struct(..) => s("struct"),
-        Union(..) => s("union"),
-        Nullable(..) => s("nullable"),
-        LowCardinality(..) => s("cardinality"),
-        Unspecified => s("unspecified"),
-        Trigger => s("trigger"),
-        AnyType => s("type"),
-        GeometricType(..) => s("type"),
-        TsVector => s("vector"),
-        TsQuery => s("query"),
-    }
+/// A type's name in §3.1's first column: `bool`, `int4`, `varchar`, `time`,
+/// ... as PG17's `pg_type.typname` spells it. The name a cast's output column
+/// takes when its argument has no strong name (§2.5), an array type's being
+/// its element type's. `None` for a type outside the set.
+pub fn slice_name(oid: u32) -> Option<&'static str> {
+    Some(match oid {
+        BOOL => "bool",
+        INT2 => "int2",
+        INT4 => "int4",
+        INT8 => "int8",
+        FLOAT4 => "float4",
+        FLOAT8 => "float8",
+        NUMERIC => "numeric",
+        TEXT => "text",
+        VARCHAR => "varchar",
+        BYTEA => "bytea",
+        DATE => "date",
+        TIME => "time",
+        TIMESTAMP => "timestamp",
+        TIMESTAMPTZ => "timestamptz",
+        INTERVAL => "interval",
+        UUID => "uuid",
+        JSONB => "jsonb",
+        _ => return None,
+    })
 }
 
-fn array_element_word(def: &sqlparser::ast::ArrayElemTypeDef) -> &DataType {
-    use sqlparser::ast::ArrayElemTypeDef::*;
-    match def {
-        None => unreachable!("the surface pass admits an array only with an element type"),
-        AngleBracket(elem)
-        | SquareBracket(elem, _)
-        | Parenthesis(elem)
-        | ParenthesisNotNull(elem)
-        | Qualified(elem, _) => elem,
-    }
+/// The §3.1 name of the type a cast or a typed literal is written to (§2.5):
+/// `slice_name` of the type it resolves to, by the spellings `written`
+/// classifies, an array type its element type's without `[]` (`'{1}'::integer[]`
+/// gives `int4`). `None` for a type outside §3.1, which never reaches an
+/// output column: binding refuses it first. Derived through `written`, whose
+/// match is exhaustive (D-7).
+pub(crate) fn slice_type_name(dt: &DataType) -> Option<&'static str> {
+    Some(match written(dt) {
+        Written::Scalar(oid) | Written::Integer(oid, _) => slice_name(oid)?,
+        Written::Float(info) => match info {
+            ExactNumberInfo::None => "float8",
+            // `float_type`'s rule: float4 to 24, float8 from 25.
+            ExactNumberInfo::Precision(p) if (1..=24).contains(p) => "float4",
+            ExactNumberInfo::Precision(_) => "float8",
+            ExactNumberInfo::PrecisionAndScale(_, _) => return None,
+        },
+        Written::Numeric(_) => "numeric",
+        Written::Varchar(_) => "varchar",
+        Written::Time(_, tz) => match tz {
+            TimezoneInfo::None | TimezoneInfo::WithoutTimeZone => "time",
+            TimezoneInfo::WithTimeZone | TimezoneInfo::Tz => return None,
+        },
+        Written::Timestamp(_, tz) => match tz {
+            TimezoneInfo::None | TimezoneInfo::WithoutTimeZone => "timestamp",
+            TimezoneInfo::WithTimeZone | TimezoneInfo::Tz => "timestamptz",
+        },
+        Written::Interval { .. } => "interval",
+        Written::Array(def) => slice_type_name(array_element_type(def).ok()?)?,
+        Written::Custom(..) | Written::Outside(_) => return None,
+    })
 }
 
 /// Whether a written type carries a collation (`int4 COLLATE "C"`): outside

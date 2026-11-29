@@ -10,7 +10,9 @@
 //! columns; the locking clauses with their modes and relations; ON
 //! CONFLICT's parts and `excluded`; AND and OR as n-ary nodes (§1.3); and
 //! each length coercion as its node, with its function, target typmod and
-//! explicit flag (§3.4). It holds no parse-tree value, so C-2b and C-3 read
+//! explicit flag (§3.4); and each USING or NATURAL join's comparison, `l = r`
+//! for each common column, an operator call recorded with its implementing
+//! function (§2.4, §5.1). It holds no parse-tree value, so C-2b and C-3 read
 //! it without the pin's AST (B7).
 //!
 //! Invariant owned too: **B3** — every [`Expr`] carries a type OID and a
@@ -89,12 +91,34 @@ pub struct RteColumn {
     pub name: String,
     /// The attribute number: the relation's for a relation, the output's
     /// position for a subquery or VALUES list, and for a join the number the
-    /// column has in `source`.
+    /// column has in `source`. A join's merged column has the number of the
+    /// copy it reads, or 0 for a COALESCE of both (§2.4).
     pub attno: u16,
-    /// The column's type and typmod.
+    /// The column's type and typmod. A merged column's is the common type
+    /// and typmod.
     pub r#type: PgType,
-    /// For a join's column, the input that holds it.
+    /// For a join's column, the input that holds it: the copy a merged column
+    /// reads, or `None` for a COALESCE of both.
     pub source: Option<usize>,
+}
+
+/// One input's copy of a USING or NATURAL join's common column (§2.4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UsingCopy {
+    /// A column of the range-table entry `rte`, attribute `attno`.
+    Column {
+        /// The entry.
+        rte: usize,
+        /// The attribute number.
+        attno: u16,
+    },
+    /// The input's own merged column of that name: the input is a join, and
+    /// this copy is what an enclosing join's comparison reads (§2.4, §5.1).
+    /// That join's `using` list names the column again.
+    Merged {
+        /// The input's range-table entry: a join.
+        join: usize,
+    },
 }
 
 /// A column of a USING or NATURAL join: its name and each input's copy.
@@ -102,10 +126,10 @@ pub struct RteColumn {
 pub struct UsingColumn {
     /// The column's name.
     pub name: String,
-    /// The left input's copy: its range-table entry and attribute number.
-    pub left: (usize, u16),
-    /// The right input's copy: its range-table entry and attribute number.
-    pub right: (usize, u16),
+    /// The left input's copy.
+    pub left: UsingCopy,
+    /// The right input's copy.
+    pub right: UsingCopy,
 }
 
 /// The kind of a join (docs/C-2-binder.md §4).
@@ -142,7 +166,10 @@ pub enum RteKind {
     Subquery,
     /// A VALUES list; its columns are the list's.
     Values,
-    /// A join of two inputs.
+    /// A join of two inputs. A USING or NATURAL join's common columns come
+    /// first, once: each is the merged column of §2.4, of the common type and
+    /// typmod, and the bound expressions read the copy the join kind gives
+    /// (`Join::using` holds the comparisons).
     Join {
         /// The join's kind.
         kind: JoinKind,
@@ -192,6 +219,11 @@ pub enum CastMethod {
     Function,
     /// A binary-coercible row: a relabel.
     Binary,
+    /// A relabel of a value to another typmod of the same type: the value as
+    /// it is. No `pg_cast` row and no function. A USING or NATURAL join's
+    /// copy of the common type with another typmod is relabelled to −1 this
+    /// way (§2.4); it is no length coercion (§3.4).
+    Relabel,
     /// An I/O conversion: a text output read back as the target.
     Io,
     /// An array to an array: each element by the inner method.
@@ -634,6 +666,12 @@ pub struct Join {
     pub rte: usize,
     /// The join's ON condition, coerced to boolean, when it has one.
     pub on: Option<Expr>,
+    /// A USING or NATURAL join's comparison of each common column, `l = r`
+    /// in the order the columns were given: operator calls resolved by §3.5
+    /// and recorded with their implementing function (§2.4, §5.1), so that
+    /// C-2b's record holds them. Empty for ON and for a join with no
+    /// condition.
+    pub using: Vec<Expr>,
 }
 
 /// A bound SELECT: one query level.
@@ -890,6 +928,7 @@ fn push_set_roots<'a>(body: &'a SetExpr, roots: &mut Vec<&'a Expr>) {
                     if let Some(on) = &join.on {
                         roots.push(on);
                     }
+                    roots.extend(join.using.iter());
                 }
             }
         }

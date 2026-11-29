@@ -6,7 +6,9 @@
 //! Every SQLSTATE and every text is the one `docs/C-2-binder.md` gives for
 //! its `statement` → outcome pair, byte for byte (B5); `%s` and `%d` are
 //! filled where the pair shows. A parser error carries the parser's own
-//! text. The privilege errors of §5 are card C-2b's and are not here.
+//! text. The privilege errors of §5 are card C-2b's and are not here; §2.4's
+//! own 42501, for a reference of three or four parts whose schema the role
+//! lacks USAGE on, is.
 
 use crate::catalog::InputError;
 
@@ -44,6 +46,10 @@ pub const UNDEFINED_FUNCTION: &str = "42883";
 pub const AMBIGUOUS_FUNCTION: &str = "42725";
 /// SQLSTATE 3F000: an undefined schema.
 pub const INVALID_SCHEMA_NAME: &str = "3F000";
+/// SQLSTATE 42P09: an ambiguous table reference (a qualifier two items share).
+pub const AMBIGUOUS_ALIAS: &str = "42P09";
+/// SQLSTATE 42501: an insufficient privilege (here a schema without USAGE, §2.4).
+pub const INSUFFICIENT_PRIVILEGE: &str = "42501";
 
 /// The SQLSTATE, message, DETAIL and HINT of one error, as a client reads
 /// them (docs/C-2-binder.md §1.3, §2, §3, §4).
@@ -108,6 +114,11 @@ pub enum BindError {
     /// 0A000: a name qualified by another database (§2.2).
     #[error("cross-database references are not implemented: \"{0}\"")]
     CrossDatabase(String),
+    /// 0A000: a column reference of four parts qualified by another database,
+    /// which PG17 names without quotes (§2.4:
+    /// `otherdb.public.t.a`).
+    #[error("cross-database references are not implemented: {0}")]
+    CrossDatabaseReference(String),
     /// 42P01 `relation "%s" does not exist` (§2.3).
     #[error("relation \"{0}\" does not exist")]
     RelationNotFound(String),
@@ -128,6 +139,22 @@ pub enum BindError {
     /// only a LATERAL subquery could see it (§2.4).
     #[error("invalid reference to FROM-clause entry for table \"{0}\"")]
     LateralFromEntry(String),
+    /// 42P01 `invalid reference to FROM-clause entry for table "%s"`, with
+    /// DETAIL `There is an entry for table "%s", but it cannot be referenced
+    /// from this part of the query.`, when an item named so is there but a
+    /// reference of three or four parts cannot reach it (§2.4).
+    #[error("invalid reference to FROM-clause entry for table \"{0}\"")]
+    UnreachableFromEntry(String),
+    /// 42P09 `table reference "%s" is ambiguous`: a qualifier two items share,
+    /// two unaliased relations of one name (§2.4).
+    #[error("table reference \"{0}\" is ambiguous")]
+    AmbiguousTable(String),
+    /// 42501 `permission denied for schema %s`: a reference of three or four
+    /// parts with no matching item, whose schema the role lacks USAGE on
+    /// (§2.4; checked before the 42P01 forms, as PG17's `errorMissingRTE`
+    /// looks the relation up first).
+    #[error("permission denied for schema {0}")]
+    SchemaDenied(String),
     /// 42P01 `relation "%s" in FOR UPDATE clause not found in FROM clause` (§4).
     #[error("relation \"{0}\" in FOR UPDATE clause not found in FROM clause")]
     LockRelationNotFound(String),
@@ -285,6 +312,17 @@ pub enum BindError {
     /// HINT `For example, ON CONFLICT (column_name).` (§3.8).
     #[error("ON CONFLICT DO UPDATE requires inference specification or constraint name")]
     ConflictUpdateNeedsTarget,
+    /// 0A000 `%s is not allowed with %s`: §4's restrictions on a row-locking
+    /// clause, each naming its own clause (`FOR UPDATE is not allowed with
+    /// aggregate functions`). `lock` is `FOR UPDATE` or `FOR SHARE`; `what`
+    /// is the rest of the message. No HINT.
+    #[error("{lock} is not allowed with {what}")]
+    LockNotAllowed {
+        /// The locking clause: `FOR UPDATE` or `FOR SHARE`.
+        lock: &'static str,
+        /// What it is not allowed with.
+        what: &'static str,
+    },
     /// 42601 `subquery must return only one column` (§3.7).
     #[error("subquery must return only one column")]
     SubqueryNotScalar,
@@ -336,6 +374,7 @@ impl BindError {
             | SubqueryNotScalar
             | SubqueryTooManyColumns
             | SetOperationColumnCount(_) => (SYNTAX_ERROR, self.to_string(), None, None),
+            LockNotAllowed { .. } => (FEATURE_NOT_SUPPORTED, self.to_string(), None, None),
             ConflictUpdateNeedsTarget => (
                 SYNTAX_ERROR,
                 self.to_string(),
@@ -357,12 +396,24 @@ impl BindError {
             NotSupported { hint, .. } => {
                 (FEATURE_NOT_SUPPORTED, self.to_string(), None, hint.clone())
             }
-            CrossDatabase(_) => (FEATURE_NOT_SUPPORTED, self.to_string(), None, None),
+            CrossDatabase(_) | CrossDatabaseReference(_) => {
+                (FEATURE_NOT_SUPPORTED, self.to_string(), None, None)
+            }
             // Returned above, before the match: an input error keeps its own code.
             Input(_) => (SYNTAX_ERROR, self.to_string(), None, None),
             RelationNotFound(_) | MissingFromEntry(_) | LockRelationNotFound(_) => {
                 (UNDEFINED_TABLE, self.to_string(), None, None)
             }
+            UnreachableFromEntry(name) => (
+                UNDEFINED_TABLE,
+                self.to_string(),
+                Some(format!(
+                    "There is an entry for table \"{name}\", but it cannot be referenced from this part of the query."
+                )),
+                None,
+            ),
+            AmbiguousTable(_) => (AMBIGUOUS_ALIAS, self.to_string(), None, None),
+            SchemaDenied(_) => (INSUFFICIENT_PRIVILEGE, self.to_string(), None, None),
             AliasedFromEntry { alias, .. } => (
                 UNDEFINED_TABLE,
                 self.to_string(),

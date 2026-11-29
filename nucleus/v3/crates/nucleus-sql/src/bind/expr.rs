@@ -12,7 +12,8 @@
 
 use sqlparser::ast::{
     BinaryOperator, DataType, Expr as AExpr, Function, FunctionArg, FunctionArgExpr,
-    FunctionArguments, Ident, InTarget, ObjectNamePart, UnaryOperator, Value,
+    FunctionArguments, Ident, InTarget, ObjectNamePart, Select, SelectItem, SetExpr as ASetExpr,
+    UnaryOperator, Value,
 };
 
 use crate::bind::coerce::{self, Context, Failure};
@@ -344,8 +345,9 @@ impl Binder<'_> {
     }
 
     /// An operator call on bound operands: resolved by §3.5, the operands
-    /// coerced to its parameter types.
-    fn operator(&mut self, name: &str, operands: Vec<Expr>) -> Result<Expr, BindError> {
+    /// coerced to its parameter types. A USING or NATURAL join's comparison
+    /// is one too (§2.4).
+    pub(crate) fn operator(&mut self, name: &str, operands: Vec<Expr>) -> Result<Expr, BindError> {
         let inputs: Vec<u32> = operands.iter().map(|o| o.ty.oid).collect();
         let resolved = resolve_operator(self, name, &inputs)?;
         let operands = self.coerce_operands(operands, &resolved)?;
@@ -894,9 +896,16 @@ impl Binder<'_> {
         let mut notices = Vec::new();
         let name = crate::bind::name::object_name(&function.name, &mut notices)?;
         self.notices.extend(notices);
-        // The special forms of §3.6 by their keyword, unqualified.
-        if name.parts.len() == 1 {
-            match name.parts[0].as_str() {
+        // The special forms of §3.6 by their keyword: unqualified and unquoted.
+        // A quoted `"coalesce"` is a function of that name (§2.1), as PG17 has it.
+        let mut keyword = None;
+        if let [ObjectNamePart::Identifier(id)] = function.name.0.as_slice()
+            && id.quote_style.is_none()
+        {
+            keyword = name.parts.first().map(String::as_str);
+        }
+        if let Some(keyword) = keyword {
+            match keyword {
                 "coalesce" | "greatest" | "least" => {
                     let mut bound = Vec::new();
                     for arg in &list.args {
@@ -1073,70 +1082,232 @@ impl Binder<'_> {
     }
 }
 
-/// The output column's name (§2.5, PG17 `FigureColname`): an alias wins; a
-/// column reference gives its column's name; a function its name; a cast
-/// gives its operand's name if it has one, else the type's; CASE gives
-/// `case`; COALESCE, NULLIF, GREATEST and LEAST their keyword; EXISTS
-/// `exists`; `ARRAY[…]` `array`; anything else `?column?`.
+/// An output column's name and how firmly it is the expression's (§2.5,
+/// PG17 `FigureColname`): strong, weak, or none (the expression has no name).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Colname {
+    /// A strong name: one the expression is called by, as a column reference
+    /// or a call is. A cast or CASE keeps a strong name.
+    Strong(String),
+    /// A weak name: one a cast or a typed literal takes from its type, or
+    /// `case`. A cast or CASE does not keep it.
+    Weak(String),
+}
+
+impl Colname {
+    fn name(self) -> String {
+        match self {
+            Colname::Strong(name) | Colname::Weak(name) => name,
+        }
+    }
+}
+
+/// The output column's name (§2.5, draft 3; PG17 `FigureColname`): an alias
+/// wins; otherwise the expression's name, strong or weak, and `?column?`
+/// when it has none. `bound` is the expression as bound, when it is at hand
+/// ([`figure_colname`]).
 pub(crate) fn output_name(
     alias: Option<&Ident>,
     expr: &AExpr,
+    bound: Option<&Expr>,
     notices: &mut Vec<crate::error::Notice>,
 ) -> String {
     if let Some(alias) = alias {
         return crate::bind::name::identifier(alias, notices);
     }
+    figure_colname(expr, bound, notices)
+        .map(Colname::name)
+        .unwrap_or_else(|| "?column?".to_owned())
+}
+
+/// Figure an expression's name (§2.5, PG17 `FigureColname`), parentheses
+/// aside. `bound` is the expression as bound, when it is at hand: a scalar
+/// subquery's first output column is named from it, since a wildcard's first
+/// column needs the scope and the parse tree cannot give it (GROUP BY names
+/// the select list before it is bound, and passes `None`). The match is
+/// exhaustive and has no `_` arm (D-7): what has no name is named here too.
+///
+/// - strong: a column reference, by the last part of the reference; a function
+///   call, by the last part of its name as written (COALESCE, NULLIF, GREATEST
+///   and LEAST are calls); `exists`; `array`, for `ARRAY[…]` and
+///   `ARRAY(subquery)`; a scalar subquery, by its query's first output
+///   column's name, `?column?` included;
+/// - weak: a cast or a typed literal, which keeps its argument's name only
+///   when that is strong and otherwise takes its type's name in §3.1's first
+///   column, an array type its element type's; CASE, which keeps its ELSE's
+///   name only when that is strong and otherwise takes `case`;
+/// - none: everything else, constants and parameters included.
+fn figure_colname(
+    expr: &AExpr,
+    bound: Option<&Expr>,
+    notices: &mut Vec<crate::error::Notice>,
+) -> Option<Colname> {
     let mut node = expr;
     while let AExpr::Nested(inner) = node {
         node = inner;
     }
-    let name = match node {
-        AExpr::Cast {
-            expr: inner,
-            data_type,
-            ..
-        } => {
-            // The operand's name if it has one, else the type's.
-            let inner_name = output_name(None, inner, notices);
-            return if inner_name == "?column?" {
-                type_word(data_type)
-            } else {
-                inner_name
-            };
-        }
-        AExpr::Identifier(id) => Some(crate::bind::name::identifier(id, notices)),
+    let strong = |name: String| Some(Colname::Strong(name));
+    match node {
+        AExpr::Identifier(id) => strong(crate::bind::name::identifier(id, notices)),
         AExpr::CompoundIdentifier(parts) => parts
             .last()
-            .map(|id| crate::bind::name::identifier(id, notices)),
+            .map(|id| Colname::Strong(crate::bind::name::identifier(id, notices))),
         AExpr::Function(function) => function.name.0.last().map(|part| match part {
-            ObjectNamePart::Identifier(id) => crate::bind::name::identifier(id, notices),
-            ObjectNamePart::Function(part) => crate::bind::name::identifier(&part.name, notices),
-        }),
-        AExpr::Case { .. } => Some("case".to_owned()),
-        AExpr::Exists { .. } => Some("exists".to_owned()),
-        AExpr::Array(_) => Some("array".to_owned()),
-        AExpr::TypedString(typed) => Some(type_word(&typed.data_type)),
-        AExpr::Interval(_) => Some("interval".to_owned()),
-        // A scalar subquery of one output column takes that column's name.
-        AExpr::Subquery(query) => match query.body.as_ref() {
-            sqlparser::ast::SetExpr::Select(inner) if inner.projection.len() == 1 => {
-                let (expr, alias) = crate::bind::query::ast_items_public(&inner.projection)[0];
-                expr.map(|expr| output_name(alias, expr, notices))
+            ObjectNamePart::Identifier(id) => {
+                Colname::Strong(crate::bind::name::identifier(id, notices))
             }
-            _ => None,
-        },
-        _ => None,
-    };
-    name.unwrap_or_else(|| "?column?".to_owned())
+            ObjectNamePart::Function(part) => {
+                Colname::Strong(crate::bind::name::identifier(&part.name, notices))
+            }
+        }),
+        AExpr::Exists { .. } => strong("exists".to_owned()),
+        AExpr::Array(_) => strong("array".to_owned()),
+        AExpr::Subquery(query) => strong(match bound {
+            Some(Expr {
+                head: Head::ScalarSubquery,
+                subqueries,
+                ..
+            }) => subqueries.first()?.outputs.first()?.name.clone(),
+            _ => first_output_name(query, notices),
+        }),
+        AExpr::Case { else_result, .. } => {
+            // The bound CASE's arguments: the operand when written, each
+            // WHEN's condition and result, then the ELSE result when written.
+            let bound_else = match bound {
+                Some(Expr {
+                    head: Head::Case { has_else: true, .. },
+                    args,
+                    ..
+                }) => args.last(),
+                _ => None,
+            };
+            match else_result
+                .as_deref()
+                .and_then(|expr| figure_colname(expr, bound_else, notices))
+            {
+                Some(Colname::Strong(name)) => strong(name),
+                Some(Colname::Weak(_)) | None => Some(Colname::Weak("case".to_owned())),
+            }
+        }
+        AExpr::Cast {
+            expr, data_type, ..
+        } => {
+            let bound_arg = match bound {
+                Some(Expr {
+                    head: Head::Cast(_) | Head::LengthCoercion { .. },
+                    args,
+                    ..
+                }) => args.first(),
+                // A cast that changed nothing (the same type, no typmod to
+                // coerce) leaves its argument's node as the bound expression.
+                other => other,
+            };
+            match figure_colname(expr, bound_arg, notices) {
+                Some(Colname::Strong(name)) => strong(name),
+                Some(Colname::Weak(_)) | None => {
+                    Some(Colname::Weak(types::slice_type_name(data_type)?.to_owned()))
+                }
+            }
+        }
+        AExpr::TypedString(typed) => Some(Colname::Weak(
+            types::slice_type_name(&typed.data_type)?.to_owned(),
+        )),
+        // `interval 'string'` is a typed literal the pin builds its own way.
+        AExpr::Interval(_) => Some(Colname::Weak("interval".to_owned())),
+        // No name: the rest.
+        AExpr::Value(_)
+        | AExpr::BinaryOp { .. }
+        | AExpr::UnaryOp { .. }
+        | AExpr::Nested(_)
+        | AExpr::IsNull(_)
+        | AExpr::IsNotNull(_)
+        | AExpr::IsTrue(_)
+        | AExpr::IsNotTrue(_)
+        | AExpr::IsFalse(_)
+        | AExpr::IsNotFalse(_)
+        | AExpr::IsDistinctFrom(_, _)
+        | AExpr::IsNotDistinctFrom(_, _)
+        | AExpr::Like { .. }
+        | AExpr::ILike { .. }
+        | AExpr::AnyOp { .. }
+        | AExpr::AllOp { .. }
+        | AExpr::CompoundFieldAccess { .. }
+        | AExpr::JsonAccess { .. }
+        | AExpr::IsUnknown(_)
+        | AExpr::IsNotUnknown(_)
+        | AExpr::IsJson { .. }
+        | AExpr::IsNormalized { .. }
+        | AExpr::In { .. }
+        | AExpr::Between { .. }
+        | AExpr::SimilarTo { .. }
+        | AExpr::RLike { .. }
+        | AExpr::Convert { .. }
+        | AExpr::AtTimeZone { .. }
+        | AExpr::Extract { .. }
+        | AExpr::Ceil { .. }
+        | AExpr::Floor { .. }
+        | AExpr::Position { .. }
+        | AExpr::Substring { .. }
+        | AExpr::Trim { .. }
+        | AExpr::Overlay { .. }
+        | AExpr::Collate { .. }
+        | AExpr::Prefixed { .. }
+        | AExpr::GroupingSets(_)
+        | AExpr::Cube(_)
+        | AExpr::Rollup(_)
+        | AExpr::Tuple(_)
+        | AExpr::Struct { .. }
+        | AExpr::Named { .. }
+        | AExpr::Dictionary(_)
+        | AExpr::Map(_)
+        | AExpr::MatchAgainst { .. }
+        | AExpr::Wildcard(_)
+        | AExpr::QualifiedWildcard(_, _)
+        | AExpr::OuterJoin(_)
+        | AExpr::Prior(_)
+        | AExpr::Lambda(_)
+        | AExpr::MemberOf(_) => None,
+    }
 }
 
-/// A cast's column name when its operand has none: the last word of the type
-/// as written (PG17's `FigureColname`).
-fn type_word(data_type: &DataType) -> String {
-    let word = types::written_word(data_type);
-    if word.is_empty() {
-        "?column?".to_owned()
-    } else {
-        word
+/// The name of a query's first output column (§2.5), as a scalar subquery
+/// takes it: its SELECT's first item's name, through nested parentheses and a
+/// set operation's leftmost operand; `column1` for a VALUES list. The match
+/// on the pin's body is exhaustive (D-7).
+fn first_output_name(
+    query: &sqlparser::ast::Query,
+    notices: &mut Vec<crate::error::Notice>,
+) -> String {
+    let mut body: &ASetExpr = &query.body;
+    loop {
+        match body {
+            ASetExpr::Select(select) => return first_select_name(select, notices),
+            ASetExpr::Query(inner) => body = &inner.body,
+            ASetExpr::SetOperation { left, .. } => body = left.as_ref(),
+            ASetExpr::Values(_) => return "column1".to_owned(),
+            ASetExpr::Table(_)
+            | ASetExpr::Insert(_)
+            | ASetExpr::Update(_)
+            | ASetExpr::Delete(_)
+            | ASetExpr::Merge(_) => return "?column?".to_owned(),
+        }
+    }
+}
+
+/// The name of a SELECT's first output column: its first item's alias, else
+/// the item's name. A wildcard's first column needs the scope, so it is
+/// `?column?` here.
+fn first_select_name(select: &Select, notices: &mut Vec<crate::error::Notice>) -> String {
+    match select.projection.first() {
+        Some(SelectItem::ExprWithAlias { alias, .. }) => {
+            crate::bind::name::identifier(alias, notices)
+        }
+        Some(SelectItem::UnnamedExpr(expr)) => figure_colname(expr, None, notices)
+            .map(Colname::name)
+            .unwrap_or_else(|| "?column?".to_owned()),
+        Some(SelectItem::ExprWithAliases { .. })
+        | Some(SelectItem::QualifiedWildcard(_, _))
+        | Some(SelectItem::Wildcard(_))
+        | None => "?column?".to_owned(),
     }
 }

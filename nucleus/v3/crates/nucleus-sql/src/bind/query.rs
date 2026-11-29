@@ -3,28 +3,39 @@
 //!
 //! Invariant owned: **I-BIND-NAMES** — a column reference resolves as §2.4
 //! says (the innermost level first, one match binds, two fail, none moves out;
-//! a subquery in FROM never sees its siblings); `*` expands in order with a
-//! USING or NATURAL join's common columns first; the output columns are named
-//! as §2.5 says; ORDER BY, GROUP BY and grouping follow §2.6 with its 42P10
-//! and 42803 errors; and a set operation takes each output column's type
-//! pairwise, left to right (§3.6). A set operation's chain is bound from its
-//! leftmost operand by iteration and kept flat (B6).
+//! a subquery in FROM never sees its siblings, nor does a join's ON condition
+//! see its FROM clause's other items; a qualifier two items share is
+//! ambiguous; a reference of three or four parts matches only the unaliased
+//! item of that relation, and with no match fails on the schema's USAGE
+//! before PG17's three 42P01 forms); a USING or NATURAL join compares each
+//! common column's copies with `l = r` resolved by §3.5 and recorded with its
+//! function, and its merged column is of the common type and typmod and reads
+//! the copy the join kind gives (a COALESCE of both for FULL), built where it
+//! is referenced; `*` expands in order with the common columns first; the
+//! output columns are named as §2.5 says; ORDER BY, GROUP BY and grouping
+//! follow §2.6 with its 42P10 and 42803 errors; and a set operation takes
+//! each output column's type pairwise, left to right (§3.6). A set
+//! operation's chain is bound from its leftmost operand by iteration and kept
+//! flat (B6), and so is the expression of a merged column.
 
 use sqlparser::ast::{
     Distinct, Expr as AExpr, GroupByExpr, Ident, JoinConstraint, LockClause, LockType, OrderByExpr,
     Query, Select, SelectItem, SetExpr as ASetExpr, SetOperator, SetQuantifier, TableFactor,
-    TableWithJoins,
+    TableWithJoins, Value,
 };
 
 use crate::bind::coerce::{self, Context, Failure};
 use crate::bind::common::common_type;
-use crate::bind::{Binder, Item, JoinColumn, Level, not_supported};
+use crate::bind::{
+    Barrier, Binder, ColumnSource, Item, JoinColumn, Level, MergedColumn, MergedRead, NamedInput,
+    not_supported,
+};
 use crate::catalog::{PgType, RelationKind};
 use crate::error::BindError;
 use crate::statement::{
-    BoundQuery, BoundSelect, BoundValues, Clause, Expr, FromItem, Head, Join, JoinKind, LockMode,
-    NonBlock, OutputColumn, RteColumn, RteKind, SelectItem as BoundItem, SetExpr, SetOp, SortKey,
-    UsingColumn,
+    BoundQuery, BoundSelect, BoundValues, CastHead, CastMethod, Clause, CoercionContext, Expr,
+    FromItem, Head, Join, JoinKind, LockMode, NonBlock, OutputColumn, RteColumn, RteKind,
+    SelectItem as BoundItem, SetExpr, SetOp, SortKey, UsingColumn, UsingCopy,
 };
 use crate::types;
 
@@ -69,6 +80,116 @@ pub(crate) fn ast_items_public(projection: &[SelectItem]) -> AstItems<'_> {
         .collect()
 }
 
+/// A parse-tree expression as a value, when it is one. The match is
+/// exhaustive and has no `_` arm: every other kind is named (D-7).
+fn as_value(expr: &AExpr) -> Option<&sqlparser::ast::ValueWithSpan> {
+    match expr {
+        AExpr::Value(value) => Some(value),
+        AExpr::Identifier(_)
+        | AExpr::CompoundIdentifier(_)
+        | AExpr::CompoundFieldAccess { .. }
+        | AExpr::JsonAccess { .. }
+        | AExpr::IsUnknown(_)
+        | AExpr::IsNotUnknown(_)
+        | AExpr::IsJson { .. }
+        | AExpr::IsNormalized { .. }
+        | AExpr::In { .. }
+        | AExpr::Between { .. }
+        | AExpr::SimilarTo { .. }
+        | AExpr::RLike { .. }
+        | AExpr::Convert { .. }
+        | AExpr::AtTimeZone { .. }
+        | AExpr::Extract { .. }
+        | AExpr::Ceil { .. }
+        | AExpr::Floor { .. }
+        | AExpr::Position { .. }
+        | AExpr::Substring { .. }
+        | AExpr::Trim { .. }
+        | AExpr::Overlay { .. }
+        | AExpr::Collate { .. }
+        | AExpr::Prefixed { .. }
+        | AExpr::TypedString(_)
+        | AExpr::Function(_)
+        | AExpr::Case { .. }
+        | AExpr::Exists { .. }
+        | AExpr::Subquery(_)
+        | AExpr::GroupingSets(_)
+        | AExpr::Cube(_)
+        | AExpr::Rollup(_)
+        | AExpr::Tuple(_)
+        | AExpr::Struct { .. }
+        | AExpr::Named { .. }
+        | AExpr::Dictionary(_)
+        | AExpr::Map(_)
+        | AExpr::Array(_)
+        | AExpr::Interval(_)
+        | AExpr::MatchAgainst { .. }
+        | AExpr::Wildcard(_)
+        | AExpr::QualifiedWildcard(_, _)
+        | AExpr::OuterJoin(_)
+        | AExpr::Prior(_)
+        | AExpr::Lambda(_)
+        | AExpr::MemberOf(_)
+        | AExpr::BinaryOp { .. }
+        | AExpr::Cast { .. }
+        | AExpr::IsNull(_)
+        | AExpr::IsNotNull(_)
+        | AExpr::IsTrue(_)
+        | AExpr::IsNotTrue(_)
+        | AExpr::IsFalse(_)
+        | AExpr::IsNotFalse(_)
+        | AExpr::IsDistinctFrom(_, _)
+        | AExpr::IsNotDistinctFrom(_, _)
+        | AExpr::Like { .. }
+        | AExpr::ILike { .. }
+        | AExpr::AnyOp { .. }
+        | AExpr::AllOp { .. }
+        | AExpr::UnaryOp { .. }
+        | AExpr::Nested(_) => None,
+    }
+}
+
+/// What a value is to the rules that read a bare one. The match is exhaustive
+/// and has no `_` arm (D-7).
+enum ValueKind<'a> {
+    /// A number: its text, and whether it was written `long`.
+    Number(&'a str, bool),
+    /// A single-quoted string constant.
+    String,
+    /// NULL.
+    Null,
+    /// Every other value.
+    Other,
+}
+
+fn value_kind(value: &Value) -> ValueKind<'_> {
+    match value {
+        Value::Number(text, long) => ValueKind::Number(text, *long),
+        Value::SingleQuotedString(_) => ValueKind::String,
+        Value::Null => ValueKind::Null,
+        Value::Boolean(_)
+        | Value::DoubleQuotedString(_)
+        | Value::TripleSingleQuotedString(_)
+        | Value::TripleDoubleQuotedString(_)
+        | Value::DollarQuotedString(_)
+        | Value::EscapedStringLiteral(_)
+        | Value::UnicodeStringLiteral(_)
+        | Value::NationalStringLiteral(_)
+        | Value::QuoteDelimitedStringLiteral(_)
+        | Value::NationalQuoteDelimitedStringLiteral(_)
+        | Value::HexStringLiteral(_)
+        | Value::SingleQuotedByteStringLiteral(_)
+        | Value::DoubleQuotedByteStringLiteral(_)
+        | Value::TripleSingleQuotedByteStringLiteral(_)
+        | Value::TripleDoubleQuotedByteStringLiteral(_)
+        | Value::SingleQuotedRawStringLiteral(_)
+        | Value::DoubleQuotedRawStringLiteral(_)
+        | Value::TripleSingleQuotedRawStringLiteral(_)
+        | Value::TripleDoubleQuotedRawStringLiteral(_)
+        | Value::Placeholder(_) => ValueKind::Other,
+    }
+}
+
 /// Whether a parse-tree expression is a bare literal of unknown type: a
 /// string constant or NULL, parentheses aside.
 fn is_bare_unknown_literal(expr: &AExpr) -> bool {
@@ -77,27 +198,24 @@ fn is_bare_unknown_literal(expr: &AExpr) -> bool {
         node = inner;
     }
     matches!(
-        node,
-        AExpr::Value(sqlparser::ast::ValueWithSpan {
-            value: sqlparser::ast::Value::SingleQuotedString(_) | sqlparser::ast::Value::Null,
-            ..
-        })
+        as_value(node).map(|value| value_kind(&value.value)),
+        Some(ValueKind::String | ValueKind::Null)
     )
 }
 
 /// Whether a parse-tree expression is a bare integer constant.
 fn integer_constant(expr: &AExpr) -> Option<usize> {
-    match expr {
-        AExpr::Value(value) => match &value.value {
-            sqlparser::ast::Value::Number(text, false) => {
-                if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
-                    return None;
-                }
-                text.parse::<usize>().ok()
+    match as_value(expr).map(|value| value_kind(&value.value)) {
+        Some(ValueKind::Number(text, false)) => {
+            if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
             }
-            _ => None,
-        },
-        _ => None,
+            text.parse::<usize>().ok()
+        }
+        Some(
+            ValueKind::Number(_, true) | ValueKind::String | ValueKind::Null | ValueKind::Other,
+        )
+        | None => None,
     }
 }
 
@@ -238,8 +356,8 @@ impl Binder<'_> {
         let outputs = set_outputs(body);
         let position = match integer_constant(&item.expr) {
             Some(position) => position,
-            None => match &item.expr {
-                AExpr::Identifier(id) => {
+            None => {
+                if let AExpr::Identifier(id) = &item.expr {
                     let name = crate::bind::name::identifier(id, &mut self.notices);
                     match outputs.iter().filter(|o| o.name == name).count() {
                         1 => outputs
@@ -249,8 +367,7 @@ impl Binder<'_> {
                             .unwrap_or(0),
                         _ => return Err(BindError::ColumnNotFound(name)),
                     }
-                }
-                _ => {
+                } else {
                     // An expression over nothing: its columns do not exist here.
                     let bound = self.bind_expr(&item.expr, Clause::OrderBy)?;
                     return Ok(SortKey {
@@ -259,7 +376,7 @@ impl Binder<'_> {
                         nulls_first: item.options.nulls_first,
                     });
                 }
-            },
+            }
         };
         let found = if position >= 1 {
             outputs.get(position - 1)
@@ -284,41 +401,36 @@ impl Binder<'_> {
         })
     }
 
-    /// §4's four restrictions, each naming its own clause.
-    fn check_lock(&mut self, body: &SetExpr, lock: &LockClause) -> Result<(), BindError> {
+    /// §4's four restrictions on a row-locking clause, each naming its own
+    /// clause (PG17 `CheckSelectLocking`: DISTINCT, then GROUP BY, then the
+    /// aggregates), on the one SELECT the body is through the parentheses of
+    /// nested queries; a set operation is refused at any such depth.
+    fn check_lock(&self, body: &SetExpr, lock: &LockClause) -> Result<(), BindError> {
         let word = match lock.lock_type {
             LockType::Update => "FOR UPDATE",
             LockType::Share => "FOR SHARE",
         };
-        let select = match body {
-            SetExpr::Select(select) => Some(select.as_ref()),
-            SetExpr::Query(query) => match &query.body {
-                SetExpr::Select(select) => Some(select.as_ref()),
-                SetExpr::SetOperation { .. } => None,
-                _ => None,
-            },
-            SetExpr::SetOperation { .. } => {
-                return Err(not_supported(format!(
-                    "{word} is not allowed with UNION/INTERSECT/EXCEPT"
-                )));
+        let denied = |what: &'static str| BindError::LockNotAllowed { lock: word, what };
+        let mut body = body;
+        let select = loop {
+            match body {
+                SetExpr::Select(select) => break Some(select.as_ref()),
+                SetExpr::Query(query) => body = &query.body,
+                SetExpr::SetOperation { .. } => {
+                    return Err(denied("UNION/INTERSECT/EXCEPT"));
+                }
+                SetExpr::Values(_) => break None,
             }
-            SetExpr::Values(_) => None,
         };
         if let Some(select) = select {
             if select.distinct {
-                return Err(not_supported(format!(
-                    "{word} is not allowed with DISTINCT clause"
-                )));
+                return Err(denied("DISTINCT clause"));
             }
             if !select.group_by.is_empty() {
-                return Err(not_supported(format!(
-                    "{word} is not allowed with GROUP BY clause"
-                )));
+                return Err(denied("GROUP BY clause"));
             }
             if select.has_aggregate {
-                return Err(not_supported(format!(
-                    "{word} is not allowed with aggregate functions"
-                )));
+                return Err(denied("aggregate functions"));
             }
         }
         Ok(())
@@ -569,27 +681,20 @@ impl Binder<'_> {
         // The select list (§2.5).
         let mut select_list = Vec::new();
         let mut outputs = Vec::new();
-        // The output items that are a bare unknown literal without an alias (§2.5's pair).
+        // How many output columns each select-list item gave (a wildcard gives
+        // several), and the output items that are a bare unknown literal
+        // without an alias (§2.5's pair).
+        let mut counts = Vec::with_capacity(select.projection.len());
         let mut bare_literals = Vec::new();
         for (item, (expr, alias)) in select.projection.iter().zip(&written) {
+            let before = outputs.len();
             self.bind_select_item(item, *expr, *alias, &mut select_list, &mut outputs)?;
+            counts.push(outputs.len() - before);
             if alias.is_none() && expr.is_some_and(is_bare_unknown_literal) {
                 bare_literals.push(outputs.len() - 1);
             }
         }
         let distinct = matches!(select.distinct, Some(Distinct::Distinct));
-        // ORDER BY (§2.6).
-        let mut order_by = Vec::new();
-        if let Some(items) = order_items {
-            for item in items {
-                let bound = self.bind_order_by(&written, &select_list, item, distinct)?;
-                order_by.push(SortKey {
-                    expr: bound,
-                    desc: is_desc(item),
-                    nulls_first: item.options.nulls_first,
-                });
-            }
-        }
         // §2.6: in a grouped level, a column of the level outside every aggregate is ungrouped.
         let grouped = !group_by.is_empty() || having.is_some() || self.levels[level].has_aggregate;
         if grouped {
@@ -599,6 +704,27 @@ impl Binder<'_> {
                 if outputs[index].name == "?column?" && outputs[index].r#type.oid == types::TEXT {
                     outputs[index].name = "text".to_owned();
                 }
+            }
+        }
+        // Each item's output name, as bound, when the item has exactly one
+        // output column: what ORDER BY's bare name matches first (§2.6).
+        let mut item_names = Vec::with_capacity(counts.len());
+        let mut start = 0;
+        for (count, (expr, _)) in counts.iter().zip(&written) {
+            item_names.push((*count == 1 && expr.is_some()).then(|| outputs[start].name.clone()));
+            start += count;
+        }
+        // ORDER BY (§2.6): a bare name an output column's name first.
+        let mut order_by = Vec::new();
+        if let Some(items) = order_items {
+            for item in items {
+                let bound =
+                    self.bind_order_by(&written, &item_names, &select_list, item, distinct)?;
+                order_by.push(SortKey {
+                    expr: bound,
+                    desc: is_desc(item),
+                    nulls_first: item.options.nulls_first,
+                });
             }
         }
         if grouped {
@@ -665,7 +791,9 @@ impl Binder<'_> {
                 let mut more = Vec::new();
                 let output = match alias {
                     Some(alias) => Some(crate::bind::name::identifier(alias, &mut more)),
-                    None => out_expr.map(|e| crate::bind::expr::output_name(None, e, &mut more)),
+                    None => {
+                        out_expr.map(|e| crate::bind::expr::output_name(None, e, None, &mut more))
+                    }
                 };
                 self.notices.extend(more);
                 if output.as_deref() == Some(name.as_str()) {
@@ -684,11 +812,13 @@ impl Binder<'_> {
     }
 
     /// One ORDER BY item of one SELECT (§2.6): an output column's position;
-    /// a bare name an output column's name first, then an input column;
-    /// anything else an expression over the input.
+    /// a bare name an output column's name first (the names the select list
+    /// was bound with, §2.5), then an input column; anything else an
+    /// expression over the input.
     fn bind_order_by(
         &mut self,
         written: &AstItems<'_>,
+        item_names: &[Option<String>],
         select_list: &[BoundItem],
         item: &OrderByExpr,
         distinct: bool,
@@ -707,15 +837,7 @@ impl Binder<'_> {
         if let AExpr::Identifier(id) = &item.expr {
             let name = crate::bind::name::identifier(id, &mut self.notices);
             let mut found = None;
-            for (index, (_, alias)) in written.iter().enumerate() {
-                let mut more = Vec::new();
-                let output = match alias {
-                    Some(alias) => Some(crate::bind::name::identifier(alias, &mut more)),
-                    None => written[index]
-                        .0
-                        .map(|e| crate::bind::expr::output_name(None, e, &mut more)),
-                };
-                self.notices.extend(more);
+            for (index, output) in item_names.iter().enumerate() {
                 if output.as_deref() == Some(name.as_str()) {
                     if found.is_some() {
                         return Err(BindError::AmbiguousOrderBy(name));
@@ -750,9 +872,12 @@ impl Binder<'_> {
                 // The alias is folded and cut once (one NOTICE), and names the column.
                 let mut notices = Vec::new();
                 let alias = alias.map(|alias| crate::bind::name::identifier(alias, &mut notices));
+                // The expression's name (§2.5). A scalar subquery's is its
+                // query's first output column's, which only binding knows
+                // when that column is a wildcard's first.
                 let name = match &alias {
                     Some(alias) => alias.clone(),
-                    None => crate::bind::expr::output_name(None, expr, &mut notices),
+                    None => crate::bind::expr::output_name(None, expr, Some(&bound), &mut notices),
                 };
                 self.notices.extend(notices);
                 let (relation, attno) = match &bound.head {
@@ -783,56 +908,38 @@ impl Binder<'_> {
                 let sqlparser::ast::SelectItemQualifiedWildcardKind::ObjectName(name) = kind else {
                     return Err(not_supported("wildcards over expressions"));
                 };
+                // `q.*`, `s.q.*` or `d.s.q.*`: the item a column reference of
+                // one part more would resolve to (§2.4).
                 let parts = crate::bind::name::object_name(name, &mut self.notices)?;
-                if parts.parts.len() != 1 {
-                    return Err(not_supported("qualified wildcards over several parts"));
-                }
-                let target = parts.parts[0].clone();
-                let level = self.level();
-                let cols = match self.levels[level]
-                    .items
-                    .iter()
-                    .find(|item| item.exposed.as_deref() == Some(target.as_str()))
-                {
-                    None => return Err(BindError::MissingFromEntry(target)),
-                    Some(item) => item.cols.clone(),
-                };
+                let cols = self.resolve_wildcard(&parts)?;
                 self.expand(&cols, select_list, outputs)?;
             }
         }
         Ok(())
     }
 
-    /// Expand `*` or `q.*` to columns in order.
+    /// Expand `*` or `q.*` to the item's columns in order (§2.4): each as the
+    /// expression a reference to it reads, so a USING or NATURAL join's
+    /// common column is its merged column, once.
     fn expand(
         &mut self,
         cols: &[JoinColumn],
         select_list: &mut Vec<BoundItem>,
         outputs: &mut Vec<OutputColumn>,
     ) -> Result<(), BindError> {
+        let clause = self.output_clause;
         for col in cols {
-            let Some(column) = self.rte[col.rte]
-                .columns
-                .iter()
-                .find(|c| c.attno == col.attno)
-            else {
-                return Err(BindError::ColumnNotFound(col.name.clone()));
+            let expr = self.column_expr(&col.source, clause)?;
+            let (relation, attno) = match &expr.head {
+                Head::Column { rte, attno, .. } => (relation_id(&self.rte[*rte]), Some(*attno)),
+                _ => (None, None),
             };
-            let (ty, name, level) = (column.r#type, column.name.clone(), self.rte[col.rte].level);
-            let expr = Expr::column(
-                ty,
-                col.rte,
-                col.attno,
-                name.clone(),
-                Clause::SelectList,
-                level,
-            );
-            let name = crate::bind::name::truncate_identifier(name, &mut self.notices);
+            let name = crate::bind::name::truncate_identifier(col.name.clone(), &mut self.notices);
             outputs.push(OutputColumn {
                 name,
-                r#type: ty,
-                relation: relation_id(&self.rte[col.rte]),
-                attno: Some(col.attno),
+                r#type: expr.ty,
+                relation,
+                attno,
             });
             select_list.push(BoundItem { expr, alias: None });
         }
@@ -906,21 +1013,31 @@ impl Binder<'_> {
             }
         };
         let right = self.bind_table_factor(&join.relation)?;
-        // The ON condition sees the two inputs (and the outer levels).
+        // The ON condition sees the join's two inputs, and the outer query
+        // levels, never the other items of its FROM clause: PG17 transforms
+        // it over the join's own namespace. So the inputs are a level of
+        // their own, and the FROM clause's level is closed to it.
         let on_bound = match on {
             None => None,
             Some(expr) => {
                 let level = Level {
                     items: vec![left.shallow(), right.shallow()],
-                    names: Vec::new(),
+                    names: left
+                        .names
+                        .iter()
+                        .chain(right.names.iter())
+                        .cloned()
+                        .collect(),
                     in_aggregate: 0,
                     has_aggregate: false,
                 };
+                self.barriers.push((self.level(), Barrier::JoinOn));
                 self.levels.push(level);
                 let bound = self
                     .bind_expr(expr, Clause::JoinOn)
                     .and_then(|bound| coerce::to_boolean(self, bound, "JOIN/ON"));
                 self.levels.pop();
+                self.barriers.pop();
                 Some(bound?)
             }
         };
@@ -950,7 +1067,8 @@ impl Binder<'_> {
             JoinConstraint::None | JoinConstraint::On(_) => Vec::new(),
             JoinConstraint::UsingAlias(_, _) => return Err(not_supported("USING aliases")),
         };
-        let mut using_cols = Vec::with_capacity(using.len());
+        // Each common column's two copies: an error for one missing on a side comes before any comparison.
+        let mut pairs = Vec::with_capacity(using.len());
         for name in &using {
             let l: Vec<&JoinColumn> = left.cols.iter().filter(|c| c.name == *name).collect();
             let r: Vec<&JoinColumn> = right.cols.iter().filter(|c| c.name == *name).collect();
@@ -970,32 +1088,76 @@ impl Binder<'_> {
                 (1, 1) => {}
                 _ => return Err(BindError::AmbiguousColumn(name.clone())),
             }
-            using_cols.push(UsingColumn {
+            pairs.push((name.clone(), l[0].source, r[0].source));
+        }
+        // The comparison of each common column, `l = r` on the copies as the
+        // inputs expose them: an operator call resolved by §3.5 and recorded
+        // with its implementing function (§2.4, §5.1). Every comparison is
+        // resolved before any merged column is built, as PG17 does.
+        let mut equalities = Vec::with_capacity(pairs.len());
+        for (_, l, r) in &pairs {
+            let left_copy = self.column_expr(l, Clause::JoinOn)?;
+            let right_copy = self.column_expr(r, Clause::JoinOn)?;
+            equalities.push(self.operator("=", vec![left_copy, right_copy])?);
+        }
+        // The merged column (§2.4, PG17 `buildMergedJoinVar`): of §3.6's
+        // common type, with `JOIN/USING` as the construct, and of the common
+        // typmod, the copies' when both are of the common type with the same
+        // typmod, else −1. By join kind it reads the copy that needs no change
+        // (INNER: neither a conversion nor a relabelling; the left one when
+        // both or neither need a change), the left copy (LEFT), the right copy
+        // (RIGHT), or a COALESCE of both (FULL). The copies are kept, and the
+        // expression is built where the column is read.
+        let mut cols: Vec<JoinColumn> =
+            Vec::with_capacity(using.len() + left.cols.len() + right.cols.len());
+        for (name, l, r) in &pairs {
+            let left_ty = self.column_source_type(l);
+            let right_ty = self.column_source_type(r);
+            let common = common_type(self, &[left_ty, right_ty], "JOIN/USING")?;
+            let typmod = if left_ty.oid == common.oid
+                && right_ty.oid == common.oid
+                && left_ty.typmod == right_ty.typmod
+            {
+                left_ty.typmod
+            } else {
+                -1
+            };
+            let ty = PgType {
+                oid: common.oid,
+                typmod,
+            };
+            let read = match kind {
+                JoinKind::Inner if left_ty == ty => MergedRead::Left,
+                JoinKind::Inner if right_ty == ty => MergedRead::Right,
+                JoinKind::Inner | JoinKind::Left => MergedRead::Left,
+                JoinKind::Right => MergedRead::Right,
+                JoinKind::Full => MergedRead::Coalesce,
+                // A CROSS join has no USING or NATURAL list: refused above.
+                JoinKind::Cross => return Err(BindError::NoStatement(usize::MAX)),
+            };
+            let merged = self.merges.len();
+            self.merges.push(MergedColumn {
+                join: 0,
+                left: *l,
+                right: *r,
+                ty,
+                read,
+            });
+            cols.push(JoinColumn {
                 name: name.clone(),
-                left: (l[0].rte, l[0].attno),
-                right: (r[0].rte, r[0].attno),
+                source: ColumnSource::Merged { merged },
             });
         }
-        let is_common = |name: &str| using_cols.iter().any(|u| u.name == name);
-        // The merged column is the left input's copy, the right one's for a RIGHT
-        // join (PG17 `buildMergedJoinVar`). A FULL join's is COALESCE of the two
-        // in PG17, which no bound node expresses yet: it takes the left copy
-        // (this card's RESULT, ESCALATE).
-        let mut cols: Vec<JoinColumn> = using_cols
+        let first_merge = self.merges.len() - pairs.len();
+        let using_cols: Vec<UsingColumn> = pairs
             .iter()
-            .map(|u| {
-                let (rte, attno) = if kind == JoinKind::Right {
-                    u.right
-                } else {
-                    u.left
-                };
-                JoinColumn {
-                    name: u.name.clone(),
-                    rte,
-                    attno,
-                }
+            .map(|(name, l, r)| UsingColumn {
+                name: name.clone(),
+                left: self.source_copy(l),
+                right: self.source_copy(r),
             })
             .collect();
+        let is_common = |name: &str| using_cols.iter().any(|u| u.name == name);
         cols.extend(left.cols.iter().filter(|c| !is_common(&c.name)).cloned());
         cols.extend(right.cols.iter().filter(|c| !is_common(&c.name)).cloned());
         let columns = self.join_columns(&cols);
@@ -1009,26 +1171,41 @@ impl Binder<'_> {
             None,
             columns,
         );
+        for merged in &mut self.merges[first_merge..] {
+            merged.join = rte;
+        }
+        let mut names = left.names;
+        names.extend(right.names);
         let mut item = Item {
             rte,
             exposed: None,
             rel_name: None,
+            relation: None,
             cols,
+            names,
             base: left.base,
             joins: left.joins,
         };
-        item.joins.push(Join { rte, on: on_bound });
+        item.joins.push(Join {
+            rte,
+            on: on_bound,
+            using: equalities,
+        });
         Ok(item)
     }
 
-    /// The range-table columns of an item's columns.
+    /// The range-table columns of an item's columns: a merged column of the
+    /// merged type, at the copy it reads.
     fn join_columns(&self, cols: &[JoinColumn]) -> Vec<RteColumn> {
         cols.iter()
-            .map(|c| RteColumn {
-                name: c.name.clone(),
-                attno: c.attno,
-                r#type: self.column_type(c.rte, c.attno),
-                source: Some(c.rte),
+            .map(|c| {
+                let location = self.source_location(c.source);
+                RteColumn {
+                    name: c.name.clone(),
+                    attno: location.map(|(_, attno)| attno).unwrap_or(0),
+                    r#type: self.column_source_type(&c.source),
+                    source: location.map(|(rte, _)| rte),
+                }
             })
             .collect()
     }
@@ -1041,6 +1218,137 @@ impl Binder<'_> {
             .find(|c| c.attno == attno)
             .map(|c| c.r#type)
             .unwrap_or_else(types::unknown)
+    }
+
+    /// The type of an item's column: its entry's, or a merged column's common type.
+    fn column_source_type(&self, source: &ColumnSource) -> PgType {
+        match *source {
+            ColumnSource::Plain { rte, attno } => self.column_type(rte, attno),
+            ColumnSource::Merged { merged } => self.merges[merged].ty,
+        }
+    }
+
+    /// Where an item's column lives when it is a column of one entry (§2.4):
+    /// a plain column's place, or that of the copy a merged column reads when
+    /// the copy is itself plain. A merged column that reads a COALESCE, or
+    /// whose copy is another merged column of that kind, lives in no one
+    /// place. By iteration: a chain of merged columns can be as long as its
+    /// chain of joins (B6).
+    pub(crate) fn source_location(&self, source: ColumnSource) -> Option<(usize, u16)> {
+        let mut source = source;
+        loop {
+            match source {
+                ColumnSource::Plain { rte, attno } => return Some((rte, attno)),
+                ColumnSource::Merged { merged } => {
+                    let merged = &self.merges[merged];
+                    source = match merged.read {
+                        MergedRead::Left => merged.left,
+                        MergedRead::Right => merged.right,
+                        MergedRead::Coalesce => return None,
+                    };
+                }
+            }
+        }
+    }
+
+    /// The copy of a common column that a USING or NATURAL join's comparison
+    /// reads (§2.4): the column itself, or the input's own merged column.
+    fn source_copy(&self, source: &ColumnSource) -> UsingCopy {
+        match *source {
+            ColumnSource::Plain { rte, attno } => UsingCopy::Column { rte, attno },
+            ColumnSource::Merged { merged } => UsingCopy::Merged {
+                join: self.merges[merged].join,
+            },
+        }
+    }
+
+    /// The expression a reference to an item's column reads (§2.4): a column
+    /// of an entry, or a USING or NATURAL join's merged column, which is the
+    /// copy its join kind gives, converted where its type differs from the
+    /// common type (§3.4, implicit) or relabelled to typmod −1 where only its
+    /// typmod does, or a COALESCE over both. Built by iteration over a stack
+    /// of tasks: a chain of joins each reading the merged column inside it
+    /// makes a chain of casts as long as the chain (B6).
+    pub(crate) fn column_expr(
+        &mut self,
+        source: &ColumnSource,
+        clause: Clause,
+    ) -> Result<Expr, BindError> {
+        // LIFO: what is pushed last runs first, so a source runs before the
+        // adjustment of its value, and both sides before their COALESCE.
+        enum Task {
+            Source(ColumnSource),
+            Adjust(PgType),
+            Coalesce(PgType),
+        }
+        let impossible = || BindError::NoStatement(usize::MAX);
+        let mut tasks = vec![Task::Source(*source)];
+        let mut values: Vec<Expr> = Vec::new();
+        while let Some(task) = tasks.pop() {
+            match task {
+                Task::Source(ColumnSource::Plain { rte, attno }) => {
+                    values.push(self.column_ref(rte, attno, clause)?);
+                }
+                Task::Source(ColumnSource::Merged { merged }) => {
+                    let merged = self.merges[merged].clone();
+                    match merged.read {
+                        MergedRead::Left => {
+                            tasks.push(Task::Adjust(merged.ty));
+                            tasks.push(Task::Source(merged.left));
+                        }
+                        MergedRead::Right => {
+                            tasks.push(Task::Adjust(merged.ty));
+                            tasks.push(Task::Source(merged.right));
+                        }
+                        MergedRead::Coalesce => {
+                            tasks.push(Task::Coalesce(merged.ty));
+                            tasks.push(Task::Adjust(merged.ty));
+                            tasks.push(Task::Source(merged.right));
+                            tasks.push(Task::Adjust(merged.ty));
+                            tasks.push(Task::Source(merged.left));
+                        }
+                    }
+                }
+                Task::Adjust(ty) => {
+                    let Some(value) = values.pop() else {
+                        return Err(impossible());
+                    };
+                    values.push(self.adjusted_copy(value, ty)?);
+                }
+                Task::Coalesce(ty) => {
+                    let (Some(right), Some(left)) = (values.pop(), values.pop()) else {
+                        return Err(impossible());
+                    };
+                    values.push(Expr::node(
+                        ty,
+                        Head::Coalesce,
+                        vec![left, right],
+                        Vec::new(),
+                    ));
+                }
+            }
+        }
+        values.pop().ok_or_else(impossible)
+    }
+
+    /// A copy of a merged column brought to the merged column's type (§2.4):
+    /// as it is when it already is of that type and typmod; converted to the
+    /// common type implicitly when its type differs (§3.4); relabelled to the
+    /// merged column's typmod when only its typmod does, a cast node with no
+    /// function that leaves the value as it is (no length coercion, §3.4).
+    fn adjusted_copy(&mut self, value: Expr, ty: PgType) -> Result<Expr, BindError> {
+        if value.ty == ty {
+            return Ok(value);
+        }
+        if value.ty.oid == ty.oid {
+            let head = Head::Cast(CastHead {
+                method: CastMethod::Relabel,
+                function: None,
+                context: CoercionContext::Implicit,
+            });
+            return Ok(Expr::node(ty, head, vec![value], Vec::new()));
+        }
+        coerce::coerce(self, value, ty, Context::Implicit, &Failure::Implicit)
     }
 
     /// One FROM factor (§2.2, §2.3, §2.4).
@@ -1061,7 +1369,7 @@ impl Binder<'_> {
                     return Err(not_supported("LATERAL"));
                 }
                 // A subquery in FROM never sees its siblings (§2.4).
-                self.barriers.push(self.level());
+                self.barriers.push((self.level(), Barrier::Subquery));
                 self.push_level();
                 let bound = self.bind_query(subquery);
                 self.pop_level();
@@ -1083,7 +1391,7 @@ impl Binder<'_> {
                     .map(|alias| crate::bind::name::identifier(&alias.name, &mut self.notices));
                 let count = columns.len();
                 let rte = self.add_rte(RteKind::Subquery, exposed.clone(), columns);
-                let item = self.simple_item(rte, exposed, None, count);
+                let item = self.simple_item(rte, exposed, None, None, count);
                 self.register_factor(&item)?;
                 Ok(item)
             }
@@ -1108,29 +1416,48 @@ impl Binder<'_> {
         }
     }
 
-    /// An item of one entry, its columns read from the entry.
-    fn simple_item(
+    /// An item of one entry, its columns read from the entry. `relation` is
+    /// the relation it is, by schema and name, when it is a catalog relation.
+    pub(crate) fn simple_item(
         &self,
         rte: usize,
         exposed: Option<String>,
         rel_name: Option<String>,
+        relation: Option<(crate::catalog::SchemaId, String)>,
         count: usize,
     ) -> Item {
-        let cols = self.rte[rte]
+        let cols: Vec<JoinColumn> = self.rte[rte]
             .columns
             .iter()
             .take(count)
             .map(|c| JoinColumn {
                 name: c.name.clone(),
-                rte,
-                attno: c.attno,
+                source: ColumnSource::Plain {
+                    rte,
+                    attno: c.attno,
+                },
             })
             .collect();
+        // The item is a named input when it has a name; an unaliased subquery has none.
+        let names = exposed
+            .as_ref()
+            .map(|exposed| {
+                vec![NamedInput {
+                    rte,
+                    exposed: exposed.clone(),
+                    rel_name: rel_name.clone(),
+                    relation: relation.clone(),
+                    cols: cols.clone(),
+                }]
+            })
+            .unwrap_or_default();
         Item {
             rte,
             exposed,
             rel_name,
+            relation,
             cols,
+            names,
             base: rte,
             joins: Vec::new(),
         }
@@ -1147,23 +1474,38 @@ impl Binder<'_> {
         let target = crate::bind::name::resolve_target(self, &parts, &mut |_| {
             BindError::RelationNotFound(written.clone())
         })?;
-        let mut found: Option<(crate::catalog::Relation, String, String)> = None;
+        let mut found: Option<(
+            crate::catalog::Relation,
+            String,
+            String,
+            crate::catalog::SchemaId,
+        )> = None;
         match &target {
             crate::bind::name::Target::Path(name) => {
                 for schema in self.path.clone() {
                     if let Some(relation) = self.cat.relation(schema, name) {
-                        found = Some((relation, (*name).to_owned(), schema_name(self, schema)));
+                        found = Some((
+                            relation,
+                            (*name).to_owned(),
+                            schema_name(self, schema),
+                            schema,
+                        ));
                         break;
                     }
                 }
             }
             crate::bind::name::Target::Schema(schema, name) => {
                 if let Some(relation) = self.cat.relation(*schema, name) {
-                    found = Some((relation, (*name).to_owned(), schema_name(self, *schema)));
+                    found = Some((
+                        relation,
+                        (*name).to_owned(),
+                        schema_name(self, *schema),
+                        *schema,
+                    ));
                 }
             }
         }
-        let Some((relation, relation_name, schema)) = found else {
+        let Some((relation, relation_name, schema, schema_id)) = found else {
             return Err(BindError::RelationNotFound(written));
         };
         match relation.kind {
@@ -1200,10 +1542,16 @@ impl Binder<'_> {
             id: relation.id,
             kind: relation.kind,
             schema,
-            name: relation_name,
+            name: relation_name.clone(),
         };
         let rte = self.add_rte(kind, Some(exposed.clone()), columns);
-        let item = self.simple_item(rte, Some(exposed), rel_name, count);
+        let item = self.simple_item(
+            rte,
+            Some(exposed),
+            rel_name,
+            Some((schema_id, relation_name)),
+            count,
+        );
         self.relations.push((rte, relation));
         Ok(item)
     }
@@ -1216,89 +1564,237 @@ impl Binder<'_> {
             .map(|(_, relation)| relation)
     }
 
-    /// A column reference (§2.4).
+    /// A column reference (§2.4): of one part, an unqualified name; of two,
+    /// `q.c`; of three, `s.q.c`; of four, `d.s.q.c`; five or more an improper
+    /// name (§2.2).
     pub(crate) fn resolve_column(
         &mut self,
         parts: &[Ident],
         clause: Clause,
     ) -> Result<Expr, BindError> {
-        let mut folded = Vec::with_capacity(parts.len());
-        for part in parts {
-            folded.push(crate::bind::name::identifier(part, &mut self.notices));
+        let folded = self.folded(parts);
+        let column = folded.parts.last().cloned().unwrap_or_default();
+        let cols = match folded.parts.as_slice() {
+            [name] => return self.find_bare(name, clause),
+            [qualifier, _] => self.find_named(qualifier)?,
+            [schema, relation, _] => self.find_relation(schema, relation)?,
+            [database, schema, relation, _] => {
+                if *database != self.input.database {
+                    return Err(BindError::CrossDatabaseReference(folded.written));
+                }
+                self.find_relation(schema, relation)?
+            }
+            _ => return Err(BindError::ImproperQualifiedName(folded.written)),
+        };
+        // The qualifier an error names: the item's exposed name, or a
+        // relation's own name (`column t.zz does not exist`, §2.4).
+        let qualifier = folded
+            .parts
+            .get(folded.parts.len().saturating_sub(2))
+            .cloned()
+            .unwrap_or_default();
+        self.item_column(&cols, &qualifier, &column, clause)
+    }
+
+    /// `q.*`, `s.q.*` or `d.s.q.*`: the columns of the item a column reference
+    /// of one part more would resolve to (§2.4).
+    fn resolve_wildcard(
+        &mut self,
+        parts: &crate::bind::name::NameParts,
+    ) -> Result<Vec<JoinColumn>, BindError> {
+        match parts.parts.as_slice() {
+            [qualifier] => self.find_named(qualifier),
+            [schema, relation] => self.find_relation(schema, relation),
+            [database, schema, relation] => {
+                if *database != self.input.database {
+                    return Err(BindError::CrossDatabaseReference(parts.written.clone()));
+                }
+                self.find_relation(schema, relation)
+            }
+            _ => Err(BindError::ImproperQualifiedName(parts.written.clone())),
         }
+    }
+
+    /// A reference's parts after §2.1, and as written.
+    fn folded(&mut self, parts: &[Ident]) -> crate::bind::name::NameParts {
+        let folded = parts
+            .iter()
+            .map(|part| crate::bind::name::identifier(part, &mut self.notices))
+            .collect();
         let written = parts
             .iter()
             .map(|p| p.value.as_str())
             .collect::<Vec<_>>()
             .join(".");
-        match folded.as_slice() {
-            [name] => {
-                let mut level = self.level();
-                loop {
-                    if !self.barriers.contains(&level) {
-                        let mut matches = Vec::new();
-                        for item in &self.levels[level].items {
-                            for col in &item.cols {
-                                if col.name == *name {
-                                    matches.push((col.rte, col.attno));
-                                }
-                            }
-                        }
-                        if matches.len() == 1 {
-                            return self.column_ref(matches[0].0, matches[0].1, clause);
-                        }
-                        if matches.len() > 1 {
-                            return Err(BindError::AmbiguousColumn(name.clone()));
+        crate::bind::name::NameParts {
+            parts: folded,
+            written,
+        }
+    }
+
+    /// The item's column of that name, as a reference reads it (§2.4).
+    fn item_column(
+        &mut self,
+        cols: &[JoinColumn],
+        qualifier: &str,
+        column: &str,
+        clause: Clause,
+    ) -> Result<Expr, BindError> {
+        match cols.iter().find(|c| c.name == column) {
+            Some(col) => self.column_expr(&col.source, clause),
+            None => Err(BindError::QualifiedColumnNotFound {
+                qualifier: qualifier.to_owned(),
+                column: column.to_owned(),
+            }),
+        }
+    }
+
+    /// An unqualified column (§2.4): looked up in every item of the innermost
+    /// level that is open to the reference. One match binds; two or more
+    /// fail; none moves to the next level out, under the same rules; none at
+    /// any level fails.
+    fn find_bare(&mut self, name: &str, clause: Clause) -> Result<Expr, BindError> {
+        let mut level = self.level();
+        loop {
+            if self.barrier(level).is_none() {
+                let mut found = None;
+                let mut twice = false;
+                for item in &self.levels[level].items {
+                    for col in &item.cols {
+                        if col.name == name {
+                            twice |= found.is_some();
+                            found = Some(col.source);
                         }
                     }
-                    if level == 0 {
-                        break;
-                    }
-                    level -= 1;
                 }
-                Err(BindError::ColumnNotFound(name.clone()))
+                if twice {
+                    return Err(BindError::AmbiguousColumn(name.to_owned()));
+                }
+                if let Some(source) = found {
+                    return self.column_expr(&source, clause);
+                }
             }
-            [qualifier, column] | [_, qualifier, column] => {
-                // `q` is matched against the inputs' exposed names, innermost level first.
-                let mut level = self.level();
-                loop {
-                    if let Some(input) = self.levels[level]
-                        .names
-                        .iter()
-                        .find(|input| input.exposed == *qualifier)
-                    {
-                        if self.barriers.contains(&level) {
-                            return Err(BindError::LateralFromEntry(qualifier.clone()));
-                        }
-                        return match input.cols.iter().find(|c| c.name == *column) {
-                            Some(col) => self.column_ref(col.rte, col.attno, clause),
-                            None => Err(BindError::QualifiedColumnNotFound {
-                                qualifier: qualifier.clone(),
-                                column: column.clone(),
-                            }),
-                        };
-                    }
-                    if level == 0 {
-                        break;
-                    }
-                    level -= 1;
-                }
-                // The relation is aliased: PG17's hint names the alias.
-                for level in (0..self.levels.len()).rev() {
-                    if let Some(input) = self.levels[level]
-                        .names
-                        .iter()
-                        .find(|input| input.rel_name.as_deref() == Some(qualifier.as_str()))
-                    {
-                        return Err(BindError::AliasedFromEntry {
-                            table: qualifier.clone(),
-                            alias: input.exposed.clone(),
-                        });
-                    }
-                }
-                Err(BindError::MissingFromEntry(qualifier.clone()))
+            if level == 0 {
+                break;
             }
-            _ => Err(BindError::ImproperQualifiedName(written)),
+            level -= 1;
+        }
+        Err(BindError::ColumnNotFound(name.to_owned()))
+    }
+
+    /// An input by its exposed name (§2.4, `q.c` and `q.*`): innermost level
+    /// first. An input the reference cannot reach is told so; two inputs of
+    /// one name make the qualifier ambiguous (two unaliased relations of one
+    /// name); with no input of that name, one whose relation it is the name
+    /// of gives PG17's hint, else the entry is missing.
+    fn find_named(&mut self, qualifier: &str) -> Result<Vec<JoinColumn>, BindError> {
+        let mut level = self.level();
+        loop {
+            let found: Vec<&NamedInput> = self.levels[level]
+                .names
+                .iter()
+                .filter(|input| input.exposed == qualifier)
+                .collect();
+            if !found.is_empty() {
+                return match self.barrier(level) {
+                    Some(Barrier::Subquery) => {
+                        Err(BindError::LateralFromEntry(qualifier.to_owned()))
+                    }
+                    Some(Barrier::JoinOn) => {
+                        Err(BindError::UnreachableFromEntry(qualifier.to_owned()))
+                    }
+                    None if found.len() > 1 => Err(BindError::AmbiguousTable(qualifier.to_owned())),
+                    None => Ok(found[0].cols.clone()),
+                };
+            }
+            if level == 0 {
+                break;
+            }
+            level -= 1;
+        }
+        // The relation is aliased: PG17's hint names the alias.
+        for level in (0..self.levels.len()).rev() {
+            if let Some(input) = self.levels[level]
+                .names
+                .iter()
+                .find(|input| input.rel_name.as_deref() == Some(qualifier))
+            {
+                return Err(BindError::AliasedFromEntry {
+                    table: qualifier.to_owned(),
+                    alias: input.exposed.clone(),
+                });
+            }
+        }
+        Err(BindError::MissingFromEntry(qualifier.to_owned()))
+    }
+
+    /// An unaliased item of the relation `schema.relation` (§2.4: a reference
+    /// of three or four parts, `s.q.c` and `d.s.q.c`): it matches only an item
+    /// that is that relation with no alias, innermost level first (PG17
+    /// `refnameNamespaceItem`). With no match, the schema's USAGE is checked
+    /// first, as §2.2 says of a relation (42501); then, in range-table order,
+    /// an item that is the relation under another alias gives PG17's hint,
+    /// an item that is the relation or is named `q` its DETAIL, and else the
+    /// entry is missing.
+    fn find_relation(
+        &mut self,
+        schema: &str,
+        relation: &str,
+    ) -> Result<Vec<JoinColumn>, BindError> {
+        let schema_id = self.cat.namespace(schema);
+        let wanted = schema_id.map(|id| (id, relation.to_owned()));
+        let mut level = self.level();
+        loop {
+            if let Some(wanted) = &wanted {
+                let found: Vec<&NamedInput> = self.levels[level]
+                    .names
+                    .iter()
+                    .filter(|input| {
+                        input.relation.as_ref() == Some(wanted) && input.rel_name.is_none()
+                    })
+                    .collect();
+                if let Some(input) = found.first() {
+                    return match self.barrier(level) {
+                        Some(Barrier::Subquery) => {
+                            Err(BindError::LateralFromEntry(relation.to_owned()))
+                        }
+                        Some(Barrier::JoinOn) => {
+                            Err(BindError::UnreachableFromEntry(relation.to_owned()))
+                        }
+                        None => Ok(input.cols.clone()),
+                    };
+                }
+            }
+            if level == 0 {
+                break;
+            }
+            level -= 1;
+        }
+        if let Some(id) = schema_id
+            && !self.cat.usage(self.input.role, id)
+        {
+            return Err(BindError::SchemaDenied(schema.to_owned()));
+        }
+        // The first candidate in range-table order, as PG17 names one entry.
+        let candidate = self
+            .levels
+            .iter()
+            .flat_map(|level| level.names.iter())
+            .filter(|input| input.relation == wanted || input.exposed == relation)
+            .min_by_key(|input| input.rte);
+        match candidate {
+            Some(input)
+                if input.relation == wanted
+                    && input.rel_name.as_deref() == Some(relation)
+                    && input.exposed != relation =>
+            {
+                Err(BindError::AliasedFromEntry {
+                    table: relation.to_owned(),
+                    alias: input.exposed.clone(),
+                })
+            }
+            Some(_) => Err(BindError::UnreachableFromEntry(relation.to_owned())),
+            None => Err(BindError::MissingFromEntry(relation.to_owned())),
         }
     }
 
@@ -1398,13 +1894,16 @@ fn schema_name(b: &Binder<'_>, schema: crate::catalog::SchemaId) -> String {
 }
 
 impl Item {
-    /// A copy of an item's name and columns, for a join's ON scope.
+    /// A copy of an item's names and columns, without its joins, for a join's
+    /// ON scope.
     fn shallow(&self) -> Item {
         Item {
             rte: self.rte,
             exposed: self.exposed.clone(),
             rel_name: self.rel_name.clone(),
+            relation: self.relation.clone(),
             cols: self.cols.clone(),
+            names: self.names.clone(),
             base: self.base,
             joins: Vec::new(),
         }
@@ -1505,18 +2004,23 @@ fn coerce_body_to_columns(
     Ok(())
 }
 
+/// The one SELECT a body is, through the parentheses of nested queries;
+/// `None` for a VALUES list and for a set operation.
+fn the_select(body: &SetExpr) -> Option<&BoundSelect> {
+    let mut body = body;
+    loop {
+        match body {
+            SetExpr::Select(select) => return Some(select),
+            SetExpr::Query(query) => body = &query.body,
+            SetExpr::Values(_) | SetExpr::SetOperation { .. } => return None,
+        }
+    }
+}
+
 /// The relations a lock of the query's own level can name: every catalog
 /// relation of the level's FROM items, a join's inputs included.
 fn locked_relations(b: &Binder<'_>, body: &SetExpr) -> Vec<(usize, String)> {
-    let select = match body {
-        SetExpr::Select(select) => Some(select.as_ref()),
-        SetExpr::Query(query) => match &query.body {
-            SetExpr::Select(select) => Some(select.as_ref()),
-            _ => None,
-        },
-        _ => None,
-    };
-    let Some(select) = select else {
+    let Some(select) = the_select(body) else {
         return Vec::new();
     };
     let mut found = Vec::new();

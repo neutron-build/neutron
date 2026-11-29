@@ -48,19 +48,30 @@ pub struct BindInput<'a> {
     pub param_types: &'a [u32],
 }
 
-/// One FROM item of a query level (§2.4): its exposed name and its columns.
+/// One FROM item of a query level (§2.4): its columns, and the inputs a
+/// qualified name reaches through it.
 pub(crate) struct Item {
-    /// The item's latest range-table entry: its relation, subquery, or the last join.
+    /// The item's latest range-table entry: its relation, subquery, or the
+    /// last join.
     pub rte: usize,
-    /// The alias, else the relation's name; `None` for an unaliased subquery or a join.
+    /// The item's own name as an input, when it has one: its alias, else its
+    /// relation's name; `None` for an unaliased subquery or a join.
     pub exposed: Option<String>,
     /// The relation's own name when `exposed` is an alias of it.
     pub rel_name: Option<String>,
+    /// The relation it is, by schema and name, when it is a catalog relation,
+    /// aliased or not: what a reference of three or four parts matches
+    /// (§2.4). `None` for a subquery, `excluded` or a join.
+    pub relation: Option<(SchemaId, String)>,
     /// The columns an unqualified name or `*` sees, in order.
     pub cols: Vec<JoinColumn>,
+    /// Every input a qualified name reaches through this item, in order: the
+    /// item itself, or both inputs of each of its joins (§2.4: a join's
+    /// inputs stay reachable by their names).
+    pub names: Vec<NamedInput>,
     /// The item's first relation's entry.
     pub base: usize,
-    /// The joins applied so far, each with its ON condition.
+    /// The joins applied so far, each with its ON condition or its comparison.
     pub joins: Vec<crate::statement::Join>,
 }
 
@@ -69,21 +80,72 @@ pub(crate) struct Item {
 pub(crate) struct JoinColumn {
     /// The column's name, after §2.1.
     pub name: String,
-    /// The range-table entry holding it.
-    pub rte: usize,
-    /// The attribute number there.
-    pub attno: u16,
+    /// Where the column lives.
+    pub source: ColumnSource,
 }
 
-/// One query level (§2.4).
-/// An input a qualified name can reach: a relation, or an aliased subquery.
-/// A join's inputs stay reachable by their names after they are joined.
+/// Where an item's column lives.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum ColumnSource {
+    /// A column of the range-table entry `rte`, attribute `attno`.
+    Plain { rte: usize, attno: u16 },
+    /// A USING or NATURAL join's merged column (§2.4): its entry in
+    /// [`Binder::merges`].
+    Merged { merged: usize },
+}
+
+/// A USING or NATURAL join's merged column (§2.4, draft 3): the column an
+/// unqualified name or `*` reaches. Plain data in the binder's flat list
+/// [`Binder::merges`], where a copy holds the index of the merged column it
+/// reads: a chain of joins each reading the one inside it stays flat here, and
+/// the expression it reads is built by iteration where the column is
+/// referenced (B6), so its conversion is in the bound statement exactly where
+/// the merged column is read (§5.1, §8 O-8).
+#[derive(Debug, Clone)]
+pub(crate) struct MergedColumn {
+    /// The join whose merged column it is: that join's range-table entry.
+    pub join: usize,
+    /// The left input's copy.
+    pub left: ColumnSource,
+    /// The right input's copy.
+    pub right: ColumnSource,
+    /// The merged column's type: §3.6's common type of the copies, and the
+    /// common typmod, the copies' when both are of the common type with the
+    /// same typmod, else −1.
+    pub ty: PgType,
+    /// Which copy it reads, by join kind.
+    pub read: MergedRead,
+}
+
+/// Which copy of a USING or NATURAL join's common column the merged column
+/// reads (§2.4). A copy that is not already of the merged column's type is
+/// converted to the common type, or relabelled to typmod −1 when only its
+/// typmod differs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MergedRead {
+    /// The left copy: INNER's when the right one needs a change or neither
+    /// does, and LEFT's.
+    Left,
+    /// The right copy: INNER's when only the left one needs a change, and
+    /// RIGHT's.
+    Right,
+    /// A COALESCE over both copies, null only where both are: FULL's.
+    Coalesce,
+}
+
+/// An input a qualified name can reach (§2.4): a relation, an aliased
+/// subquery, or `excluded`. A join's inputs stay reachable by their names
+/// after they are joined.
 #[derive(Clone)]
 pub(crate) struct NamedInput {
+    /// The input's first range-table entry: the order of §2.4's errors.
+    pub rte: usize,
     /// The alias, else the relation's name.
     pub exposed: String,
     /// The relation's own name when `exposed` is an alias of it.
     pub rel_name: Option<String>,
+    /// The relation it is, by schema and name, when it is a catalog relation.
+    pub relation: Option<(SchemaId, String)>,
     /// The input's own columns.
     pub cols: Vec<JoinColumn>,
 }
@@ -97,6 +159,18 @@ pub(crate) struct Level {
     pub in_aggregate: usize,
     /// Whether an aggregate belongs to this level (§2.6).
     pub has_aggregate: bool,
+}
+
+/// What keeps a level's items from being seen from the level above it
+/// (§2.4). The level is in [`Binder::barriers`] while the inner scope binds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Barrier {
+    /// A subquery in FROM never sees its siblings; a reference to one is
+    /// told of LATERAL.
+    Subquery,
+    /// A join's ON condition sees the join's two inputs, never the other
+    /// items of its FROM clause.
+    JoinOn,
 }
 
 /// The binder's state for one statement.
@@ -115,10 +189,13 @@ pub(crate) struct Binder<'a> {
     pub(crate) rte: Vec<Rte>,
     /// The stack of open query levels; the last is the innermost.
     pub(crate) levels: Vec<Level>,
-    /// The levels a subquery in FROM cannot see (§2.4: never its siblings).
-    pub(crate) barriers: Vec<usize>,
+    /// For each level whose items the scopes inside it cannot see, what
+    /// keeps them (§2.4).
+    pub(crate) barriers: Vec<(usize, Barrier)>,
     /// The catalog rows of the relation entries, by entry.
     pub(crate) relations: Vec<(usize, crate::catalog::Relation)>,
+    /// The USING or NATURAL joins' merged columns (§2.4), by [`ColumnSource::Merged`]'s index.
+    pub(crate) merges: Vec<MergedColumn>,
     /// The clause an output expression is bound in: a select list or RETURNING.
     pub(crate) output_clause: Clause,
     /// Whether an output expression left unknown becomes text (§3.3). It is
@@ -150,6 +227,7 @@ pub fn bind(statement: &Statement, input: &BindInput<'_>) -> Result<BoundStateme
         levels: Vec::new(),
         barriers: Vec::new(),
         relations: Vec::new(),
+        merges: Vec::new(),
         output_clause: Clause::SelectList,
         resolve_unknowns: true,
     };
@@ -238,31 +316,43 @@ impl<'a> Binder<'a> {
         Ok(())
     }
 
-    /// Register an input's name at the innermost level: two items of one level
-    /// with one exposed name fail (§2.4).
+    /// What keeps the items of `level` from being seen from the scopes inside
+    /// it, when something does (§2.4).
+    pub(crate) fn barrier(&self, level: usize) -> Option<Barrier> {
+        self.barriers
+            .iter()
+            .rev()
+            .find(|(l, _)| *l == level)
+            .map(|(_, barrier)| *barrier)
+    }
+
+    /// Register an input's name at the innermost level: two items of one
+    /// level with one exposed name fail (§2.4, PG17 `checkNameSpaceConflicts`),
+    /// unless both are relations with no alias and are different relations:
+    /// then a qualifier they share is ambiguous when it is used.
     pub(crate) fn register_name(&mut self, input: NamedInput) -> Result<(), BindError> {
         let level = self.level();
-        if self.levels[level]
-            .names
-            .iter()
-            .any(|other| other.exposed == input.exposed)
-        {
+        let unaliased_relation =
+            |input: &NamedInput| input.relation.is_some() && input.rel_name.is_none();
+        let repeated = self.levels[level].names.iter().any(|other| {
+            other.exposed == input.exposed
+                && !(unaliased_relation(other)
+                    && unaliased_relation(&input)
+                    && other.relation != input.relation)
+        });
+        if repeated {
             return Err(BindError::TableNameRepeated(input.exposed));
         }
         self.levels[level].names.push(input);
         Ok(())
     }
 
-    /// Register a FROM factor's name, when it has one.
+    /// Register every input a FROM factor reaches, each by its name.
     pub(crate) fn register_factor(&mut self, item: &Item) -> Result<(), BindError> {
-        match &item.exposed {
-            None => Ok(()),
-            Some(exposed) => self.register_name(NamedInput {
-                exposed: exposed.clone(),
-                rel_name: item.rel_name.clone(),
-                cols: item.cols.clone(),
-            }),
+        for input in &item.names {
+            self.register_name(input.clone())?;
         }
+        Ok(())
     }
 
     /// Give a parameter its type: the first type it is coerced to (§3.3).

@@ -11,12 +11,12 @@
 
 use sqlparser::ast::{
     AssignmentTarget, ConflictTarget, Insert, OnConflictAction, SelectItem, SetExpr as ASetExpr,
-    Statement, TableObject, Update,
+    TableObject, Update,
 };
 
 use crate::bind::coerce;
 use crate::bind::query::{coerce_query_to_columns, is_default};
-use crate::bind::{Binder, not_supported};
+use crate::bind::{Barrier, Binder, not_supported};
 use crate::catalog::PgType;
 use crate::error::BindError;
 use crate::statement::{
@@ -73,9 +73,21 @@ impl Binder<'_> {
 
         // The source, with the scope rule of §2.4: the target is an item of the
         // statement's level, which a source with a FROM of its own cannot see.
+        // What the source is: a VALUES list, which binds row by row against
+        // the target's columns (§3.8), or a query.
         let values_ast = match insert.source.as_ref().map(|source| source.body.as_ref()) {
             Some(ASetExpr::Values(values)) => Some(values),
-            _ => None,
+            Some(
+                ASetExpr::Select(_)
+                | ASetExpr::Query(_)
+                | ASetExpr::SetOperation { .. }
+                | ASetExpr::Table(_)
+                | ASetExpr::Insert(_)
+                | ASetExpr::Update(_)
+                | ASetExpr::Delete(_)
+                | ASetExpr::Merge(_),
+            )
+            | None => None,
         };
         let mut query = None;
         let mut default_values = false;
@@ -93,7 +105,7 @@ impl Binder<'_> {
                 .source
                 .as_ref()
                 .ok_or(BindError::NoStatement(usize::MAX))?;
-            self.barriers.push(self.level());
+            self.barriers.push((self.level(), Barrier::Subquery));
             let bound = self.bind_query(source);
             self.barriers.pop();
             let bound = bound?;
@@ -481,26 +493,9 @@ impl Binder<'_> {
         Ok((select_list, outputs))
     }
 
-    /// An item of one entry with its columns.
+    /// `excluded` as an item: one entry with its columns.
     fn simple_item_public(&self, rte: usize, count: usize) -> crate::bind::Item {
-        let cols = self.rte[rte]
-            .columns
-            .iter()
-            .take(count)
-            .map(|c| crate::bind::JoinColumn {
-                name: c.name.clone(),
-                rte,
-                attno: c.attno,
-            })
-            .collect();
-        crate::bind::Item {
-            rte,
-            exposed: self.rte[rte].exposed.clone(),
-            rel_name: None,
-            cols,
-            base: rte,
-            joins: Vec::new(),
-        }
+        self.simple_item(rte, self.rte[rte].exposed.clone(), None, None, count)
     }
 
     /// The statement: every parameter determined (§3.3), and what §1.1 lists.
@@ -541,6 +536,3 @@ struct StatementParts {
     update: Option<BoundUpdate>,
     delete: Option<Delete>,
 }
-
-/// Keep the module's imports to what it uses.
-const _: Option<Statement> = None;

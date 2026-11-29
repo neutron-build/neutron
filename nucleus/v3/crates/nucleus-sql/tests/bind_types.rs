@@ -19,18 +19,20 @@ const I: &str = "integer";
 fn t_bind_types() {
     let c = MemCatalog::new();
     let cases: Vec<(String, Expect)> = [
-        // §3.1: the type set and its spellings.
-        ("SELECT 1::boolean, 1::bool", Expect::Outputs(&[("boolean", "boolean"), ("bool", "boolean")])),
-        ("SELECT 1::smallint, 1::int2, 1::integer, 1::int, 1::int4, 1::bigint, 1::int8", Expect::Outputs(&[("smallint", "smallint"), ("int2", "smallint"), ("integer", "integer"), ("int", "integer"), ("int4", "integer"), ("bigint", "bigint"), ("int8", "bigint")])),
-        ("SELECT 1::real, 1::float4, 1::float(1), 1::float(24)", Expect::Outputs(&[("real", "real"), ("float4", "real"), ("float", "real"), ("float", "real")])),
-        ("SELECT 1::double precision, 1::float8, 1::float, 1::float(25), 1::float(53)", Expect::Outputs(&[("precision", "double precision"), ("float8", "double precision"), ("float", "double precision"), ("float", "double precision"), ("float", "double precision")])),
-        ("SELECT 1::numeric, 1::decimal, 1::numeric(5), 1::numeric(5,2), 1::varchar(3)", Expect::Outputs(&[("numeric", "numeric"), ("decimal", "numeric"), ("numeric", "numeric(5)"), ("numeric", "numeric(5,2)"), ("varchar", "character varying(3)")])),
-        ("SELECT 1::text, 1::character varying, 1::varchar", Expect::Outputs(&[("text", T), ("varying", "character varying"), ("varchar", "character varying")])),
+        // §3.1: the type set and its spellings. A cast's output column takes its
+        // type's name in §3.1's first column (§2.5, draft 3), an array type's its
+        // element type's: `1::boolean` is `bool` and `1::integer[]` is `int4`.
+        ("SELECT 1::boolean, 1::bool", Expect::Outputs(&[("bool", "boolean"), ("bool", "boolean")])),
+        ("SELECT 1::smallint, 1::int2, 1::integer, 1::int, 1::int4, 1::bigint, 1::int8", Expect::Outputs(&[("int2", "smallint"), ("int2", "smallint"), ("int4", "integer"), ("int4", "integer"), ("int4", "integer"), ("int8", "bigint"), ("int8", "bigint")])),
+        ("SELECT 1::real, 1::float4, 1::float(1), 1::float(24)", Expect::Outputs(&[("float4", "real"), ("float4", "real"), ("float4", "real"), ("float4", "real")])),
+        ("SELECT 1::double precision, 1::float8, 1::float, 1::float(25), 1::float(53)", Expect::Outputs(&[("float8", "double precision"), ("float8", "double precision"), ("float8", "double precision"), ("float8", "double precision"), ("float8", "double precision")])),
+        ("SELECT 1::numeric, 1::decimal, 1::numeric(5), 1::numeric(5,2), 1::varchar(3)", Expect::Outputs(&[("numeric", "numeric"), ("numeric", "numeric"), ("numeric", "numeric(5)"), ("numeric", "numeric(5,2)"), ("varchar", "character varying(3)")])),
+        ("SELECT 1::text, 1::character varying, 1::varchar", Expect::Outputs(&[("text", T), ("varchar", "character varying"), ("varchar", "character varying")])),
         ("SELECT 'x'::bytea, '2024-01-01'::date, '00:00:00'::time, '00:00:00'::time without time zone", Expect::Outputs(&[("bytea", "bytea"), ("date", "date"), ("time", "time without time zone"), ("time", "time without time zone")])),
-        ("SELECT '2024-01-01'::timestamp, '2024-01-01'::timestamp without time zone, '2024-01-01'::timestamptz, '2024-01-01'::timestamp with time zone", Expect::Outputs(&[("timestamp", "timestamp without time zone"), ("timestamp", "timestamp without time zone"), ("timestamptz", "timestamp with time zone"), ("zone", "timestamp with time zone")])),
-        ("SELECT '2024-01-01'::timestamp(3) without time zone, '2024-01-01'::timestamp(3) with time zone, '00:00:00'::time(3) without time zone", Expect::Outputs(&[("timestamp", "timestamp(3) without time zone"), ("zone", "timestamp(3) with time zone"), ("time", "time(3) without time zone")])),
+        ("SELECT '2024-01-01'::timestamp, '2024-01-01'::timestamp without time zone, '2024-01-01'::timestamptz, '2024-01-01'::timestamp with time zone", Expect::Outputs(&[("timestamp", "timestamp without time zone"), ("timestamp", "timestamp without time zone"), ("timestamptz", "timestamp with time zone"), ("timestamptz", "timestamp with time zone")])),
+        ("SELECT '2024-01-01'::timestamp(3) without time zone, '2024-01-01'::timestamp(3) with time zone, '00:00:00'::time(3) without time zone", Expect::Outputs(&[("timestamp", "timestamp(3) without time zone"), ("timestamptz", "timestamp(3) with time zone"), ("time", "time(3) without time zone")])),
         ("SELECT '1 day'::interval, '00000000-0000-0000-0000-000000000000'::uuid, '1'::jsonb", Expect::Outputs(&[("interval", "interval"), ("uuid", "uuid"), ("jsonb", "jsonb")])),
-        ("SELECT 1::integer[], 1::int4[], 1::integer ARRAY, 'ab'::varchar(3)[], 'ab'::text[]", Expect::Outputs(&[("integer[]", "integer[]"), ("int4[]", "integer[]"), ("integer[]", "integer[]"), ("varchar[]", "character varying[]"), ("text[]", "text[]")])),
+        ("SELECT 1::integer[], 1::int4[], 1::integer ARRAY, 'ab'::varchar(3)[], 'ab'::text[]", Expect::Outputs(&[("int4", "integer[]"), ("int4", "integer[]"), ("int4", "integer[]"), ("varchar", "character varying[]"), ("text", "text[]")])),
         ("SELECT 1::nosuchtype", Expect::Err("42704", "type \"nosuchtype\" does not exist", "", "")),
         ("SELECT 1::bpchar", Expect::Err("0A000", "not supported yet: type character", "", "")),
         ("SELECT 1::json", Expect::Err("0A000", "not supported yet: type json", "", "")),
@@ -72,7 +74,8 @@ fn t_bind_types() {
         // §3.4: casts and their contexts.
         ("INSERT INTO t(b) VALUES (1)", Expect::Outputs(&[])),
         ("INSERT INTO t(a) SELECT '1'::text", Expect::Err("42804", "column \"a\" is of type integer but expression is of type text", "", "You will need to rewrite or cast the expression.")),
-        ("SELECT 1::text, '1'::text::int4, 1::varchar, true::text", Expect::Outputs(&[("text", T), ("text", I), ("varchar", "character varying"), ("text", T)])),
+        // `'1'::text::int4` takes `int4`: a cast keeps only a strong name (§2.5, draft 3).
+        ("SELECT 1::text, '1'::text::int4, 1::varchar, true::text", Expect::Outputs(&[("text", T), ("int4", I), ("varchar", "character varying"), ("text", T)])),
         ("INSERT INTO t(a) VALUES (true)", Expect::Err("42804", "column \"a\" is of type integer but expression is of type boolean", "", "You will need to rewrite or cast the expression.")),
         ("SELECT 1::date", Expect::Err("42846", "cannot cast type integer to date", "", "")),
         // §3.4's own statement for the I/O rule's context: `SELECT length(1)` fails (§3.5).
