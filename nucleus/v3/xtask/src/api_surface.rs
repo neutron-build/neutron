@@ -1098,17 +1098,15 @@ fn bound_for(t: &[Token], k: usize) -> bool {
 /// The listed type a self type spanning `from..to` is, by name: a plain path
 /// (`nucleus_store::BTree`, `BTree<'a>`) by its last segment; a qualified path
 /// (`<BTree as Tr>::Out`) by the qualifying type too, since the associated
-/// type can be the listed type itself. A reference (`&BTree`) is not the type:
-/// `Self::item` there does not reach its inherent items.
+/// type can be the listed type itself. Anything else (`&BTree`, a tuple) is
+/// not a path here and names no type: `Self::item` on a reference does not
+/// reach the referent's inherent items anyway.
 fn self_type(
     t: &[Token],
     from: usize,
     to: usize,
     listed: &dyn Fn(&str) -> Option<usize>,
 ) -> Option<usize> {
-    if t.get(from).is_some_and(|x| x.tok.is_punct('&')) {
-        return None;
-    }
     if t.get(from).is_some_and(|x| x.tok.is_punct('<')) {
         let (_, qualifier) = path_end(t, from + 1)?;
         return listed(qualifier).or_else(|| {
