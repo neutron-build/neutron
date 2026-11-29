@@ -45,7 +45,7 @@
 //! (`prev_epoch_older`).
 //!
 //! The rework's single-threaded tests (card A-3c-C-B, verdict REWORK:
-//! A-3c-C-B-F1): the gaps the gate's sweep found in the
+//! A-3c-C-B-F1 and A-3c-C-B-F2). F1, the gaps the gate's sweep found in the
 //! reserve's index and list and in the data phase:
 //! `reserve_index_chain`, `reserve_index_claim_removes_tail` and
 //! `reserve_index_data_phase_removes_head` (five keys in one bucket of the
@@ -57,12 +57,21 @@
 //! `data_phase_rewrites_lagged_copy_header` (a page whose header epoch lags
 //! its content epoch: D1, K8 and D2 write the header at the content epoch);
 //! `data_phase_first_and_last_frame` (D1 passes frame 0 and frame `N − 1`).
+//! F2, three orders inside one latch hold that no hook separates, each read
+//! at a hook or after a refusal in one thread:
+//! `claim_register_held_through_append` and
+//! `prev_epoch_register_held_through_append` (a frame stays in the list's
+//! register until its record is appended) and
+//! `claim_refused_copy_stays_findable` (K10 makes a claimed copy unfindable
+//! only once its record is appended).
 //!
 //! Mutants (the rework; the gate's sweep ids): SR01, SR05
 //! (`reserve_index_chain`); SR62 (`reserve_index_claim_removes_tail`); SR24
 //! (`reserve_index_data_phase_removes_head`); SR08, SR23
 //! (`data_phase_unlinks_middle_copy`); SS21, SR57, SS37 (the header-lag
-//! tests, in the order above); SS04, SS03 (`data_phase_first_and_last_frame`).
+//! tests, in the order above); SS04, SS03 (`data_phase_first_and_last_frame`);
+//! OWN1 and OWN2 (the register's two tests); OWN3
+//! (`claim_refused_copy_stays_findable`).
 
 mod wb_support;
 
@@ -2688,4 +2697,231 @@ fn data_phase_first_and_last_frame() {
         }
     );
     assert_eq!(pool.poison().class(), None);
+}
+
+/// What the hook of `claim_register_held_through_append` records at one
+/// point (card A-3c-C-B's rework): whether page 1 has a record, the
+/// register's count, the frame the index holds for page 1, and what reserve
+/// frame 0 holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RegisterProbe {
+    /// `image_record(Lpid(1))` is set.
+    listed: bool,
+    /// The register's count.
+    in_flight: u32,
+    /// `reserve_find(Lpid(1))`.
+    found: Option<u32>,
+    /// `reserve_slot(0)`.
+    slot0: ReserveSlotInfo,
+}
+
+/// `claim_register_held_through_append` (card A-3c-C-B's rework; verdict
+/// A-3c-C-B-F2, the gate's OWN1; S-STORE §5.6 "Reserve", K7 and K10: the
+/// frame is registered before the write and "the register is left" only
+/// after the record is appended; R-1-memory §4.3: the register A-3c-C-C's
+/// drain waits on): the reserve full of copies of pages 1 to 5, a first
+/// touch of page 6 claims page 1's copy. At `ClaimWritten` no record is
+/// listed and the register holds the frame; at `ImageAppended`, after the
+/// append, the record is listed and the register still holds the frame,
+/// which leaves it only by `ClaimRecorded` (mutant OWN1: the claim drops
+/// its guard after the write, before the append, so the register is empty
+/// at `ImageAppended` while a concurrent drain could pass).
+#[test]
+fn claim_register_held_through_append() {
+    let (_file, pool) = ckpt_fixture::<StdPrimitives>(31, &[1, 2, 3, 4, 5, 6], &[], false).unwrap();
+    let pool: &'static Pool<WbFile, StdPrimitives> = Box::leak(Box::new(pool));
+    let f_n = FrameId(pool.reserve_frames().start);
+    for x in 1..=5u64 {
+        first_touch(pool, lpid(x), u8::try_from(0xA0 + x).unwrap()).unwrap();
+    }
+    assert_eq!(pool.reserve_find(ImageKey::Lpid(1)).unwrap(), Some(0));
+    let seen: Arc<Mutex<Vec<(HookPoint, RegisterProbe)>>> = Arc::new(Mutex::new(Vec::new()));
+    {
+        let seen = Arc::clone(&seen);
+        pool.set_hook(Some(Arc::new(move |point, _key, frame| {
+            // Hooks fire holding no pool mutex, so each report can be read.
+            if frame == f_n
+                && matches!(
+                    point,
+                    HookPoint::ClaimWritten | HookPoint::ImageAppended | HookPoint::ClaimRecorded
+                )
+            {
+                let probe = RegisterProbe {
+                    listed: pool.image_record(ImageKey::Lpid(1)).unwrap().is_some(),
+                    in_flight: pool.image_list_info().unwrap().in_flight,
+                    found: pool.reserve_find(ImageKey::Lpid(1)).unwrap(),
+                    slot0: pool.reserve_slot(0).unwrap(),
+                };
+                lock(&seen).push((point, probe));
+            }
+        })));
+    }
+    first_touch(pool, lpid(6), 0xA6).unwrap();
+    let seen = lock(&seen).clone();
+    let points: Vec<HookPoint> = seen.iter().map(|(point, _)| *point).collect();
+    assert_eq!(
+        points,
+        vec![
+            HookPoint::ClaimWritten,
+            HookPoint::ImageAppended,
+            HookPoint::ClaimRecorded
+        ]
+    );
+    let claiming = ReserveSlotInfo::Claiming {
+        key: ImageKey::Lpid(1),
+        content_epoch: 1,
+        seq: 0,
+    };
+    // At `ClaimWritten`: nothing listed, the register holds the frame, and
+    // the copy still findable.
+    assert_eq!(
+        seen[0].1,
+        RegisterProbe {
+            listed: false,
+            in_flight: 1,
+            found: Some(0),
+            slot0: claiming
+        }
+    );
+    // At `ImageAppended`: the record is in the list and the copy is no
+    // longer findable, and the register still holds the frame.
+    assert_eq!(
+        seen[1].1,
+        RegisterProbe {
+            listed: true,
+            in_flight: 1,
+            found: None,
+            slot0: ReserveSlotInfo::Taken
+        }
+    );
+    // At `ClaimRecorded`: the register is left.
+    assert_eq!(
+        seen[2].1,
+        RegisterProbe {
+            listed: true,
+            in_flight: 0,
+            found: None,
+            slot0: ReserveSlotInfo::Taken
+        }
+    );
+    assert_eq!(pool.poison().class(), None);
+}
+
+/// `prev_epoch_register_held_through_append` (card A-3c-C-B's rework;
+/// verdict A-3c-C-B-F2, the gate's OWN2; S-STORE §5.2: "the write's record
+/// is also appended to the image-record list (§13 step 2) before the
+/// victim's latch is released"; Work 5a: the victim's frame is registered
+/// before E3 and the guard is dropped after `ImageAppended`): page 1 dirty
+/// at content epoch 1 after the flip is evicted by the previous-epoch
+/// write. At `VictimWritten` no record is listed and the register holds the
+/// frame; at `ImageAppended`, after the append, the record is listed and
+/// the register still holds the frame, which it has left by `EvictEntrySet`
+/// (mutant OWN2: the write drops its guard after `VictimWritten`, before
+/// the append).
+#[test]
+fn prev_epoch_register_held_through_append() {
+    let (_file, pool, _f_x) = prev_epoch_fixture(1).unwrap();
+    let pool: &'static Pool<WbFile, StdPrimitives> = Box::leak(Box::new(pool));
+    let seen: Arc<Mutex<Vec<(HookPoint, bool, u32)>>> = Arc::new(Mutex::new(Vec::new()));
+    {
+        let seen = Arc::clone(&seen);
+        pool.set_hook(Some(Arc::new(move |point, key, _frame| {
+            // Hooks fire holding no pool mutex, so each report can be read.
+            if key == lpid(1)
+                && matches!(
+                    point,
+                    HookPoint::VictimWritten | HookPoint::ImageAppended | HookPoint::EvictEntrySet
+                )
+            {
+                let listed = pool.image_record(ImageKey::Lpid(1)).unwrap().is_some();
+                let in_flight = pool.image_list_info().unwrap().in_flight;
+                lock(&seen).push((point, listed, in_flight));
+            }
+        })));
+    }
+    assert!(matches!(
+        evict(pool, lpid(1)).unwrap(),
+        EvictOutcome::Obtained(_)
+    ));
+    let seen = lock(&seen).clone();
+    assert_eq!(
+        seen,
+        vec![
+            (HookPoint::VictimWritten, false, 1),
+            (HookPoint::ImageAppended, true, 1),
+            (HookPoint::EvictEntrySet, true, 0)
+        ]
+    );
+    assert_eq!(pool.image_list_info().unwrap().in_flight, 0);
+    assert_eq!(pool.poison().class(), None);
+}
+
+/// `claim_refused_copy_stays_findable` (card A-3c-C-B's rework; verdict
+/// A-3c-C-B-F2, the gate's OWN3; S-STORE §5.6 "Reserve": "the claim appends
+/// the record before it makes the copy unfindable, so that at every instant
+/// the page's epoch-`k` content is in a copy that a lookup finds or in a
+/// record"): the reserve holds page 1's copy and the list already records
+/// page 1, so the claim's append is refused, `Internal`, which marks the
+/// store. The claimed copy stays `Claiming` and findable at its frame: K10
+/// removes the index entry only after an append that succeeded (mutant
+/// OWN3: the entry is removed before the append, so the refused claim
+/// leaves the page's epoch-`k` content neither a findable copy nor this
+/// claim's record). The three diagnostics are reports, which a marked store
+/// answers.
+#[test]
+fn claim_refused_copy_stays_findable() {
+    let (_file, pool) = ckpt_fixture::<StdPrimitives>(31, &[1, 2], &[], false).unwrap();
+    first_touch(&pool, lpid(1), 0x81).unwrap();
+    assert_eq!(
+        pool.reserve_slot(0).unwrap(),
+        ReserveSlotInfo::Copy {
+            key: ImageKey::Lpid(1),
+            content_epoch: 1,
+            seq: 0
+        }
+    );
+    assert_eq!(pool.reserve_find(ImageKey::Lpid(1)).unwrap(), Some(0));
+    // The list records page 1: the claim's own append will be refused.
+    pool.image_list_probe()
+        .unwrap()
+        .append(ImageKey::Lpid(1), home(3))
+        .unwrap();
+    assert_eq!(pool.image_list_info().unwrap().records, 1);
+    let got = pool.reserve_claim().map(|_| ());
+    refused_internal("a claim of a copy whose page the list records", &got, &pool).unwrap();
+    // K6 made the copy `Claiming`; the refused append left it in the index.
+    assert_eq!(
+        pool.reserve_slot(0).unwrap(),
+        ReserveSlotInfo::Claiming {
+            key: ImageKey::Lpid(1),
+            content_epoch: 1,
+            seq: 0
+        },
+        "the refused claim's copy"
+    );
+    assert_eq!(
+        pool.reserve_find(ImageKey::Lpid(1)).unwrap(),
+        Some(0),
+        "the refused claim's copy is still findable"
+    );
+    assert_eq!(
+        pool.reserve_info().unwrap(),
+        ReserveInfo {
+            frames: 5,
+            free: 4,
+            copies: 0,
+            taken: 1,
+            detached: 0
+        }
+    );
+    // The list's own record stands, and the register was left.
+    assert_eq!(pool.image_record(ImageKey::Lpid(1)).unwrap(), Some(home(3)));
+    assert_eq!(
+        pool.image_list_info().unwrap(),
+        ImageListInfo {
+            image: Some(1),
+            records: 1,
+            in_flight: 0
+        }
+    );
 }
