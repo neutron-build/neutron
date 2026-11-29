@@ -6,8 +6,10 @@
 //! [`BoundStatement`]: plain data that names and types every node, resolved
 //! through the [`Catalog`] trait. Normative design: `docs/C-2-binder.md`,
 //! §1 to §4 (names and scopes, the type set, coercion and resolution, the
-//! slice surface). Privileges (§5) are card C-2b's and the RLS rewrite
-//! D-11's; the IR that C-3 builds from a bound statement is not here.
+//! slice surface), and §5 (the privilege record and its check, card C-2b:
+//! [`privileges`], with **P1** to **P4** in its module doc, and the reuse
+//! predicate [`reuse`]). The RLS rewrite is D-11's; the IR that C-3 builds
+//! from a bound statement is not here.
 //!
 //! # The contract
 //!
@@ -27,6 +29,11 @@
 //! - **B7** — a message never formats a parse-tree value: the pin's
 //!   `Display` recurses without a guard in this feature set, and a message
 //!   comes from the bound statement's data or the binder's own tables.
+//! - **P1** — the privilege record is built from the bound statement alone,
+//!   for no role (§5.1). **P2** — its check reads the role it is given and
+//!   nothing else (§5.2). **P3** — a privilege passes by §5.2's rule and by
+//!   nothing else. **P4** — binding consults privileges for schema USAGE
+//!   only (§5.3). Each is stated in full in `privileges`' module doc.
 //!
 //! # What the caller gives
 //!
@@ -43,6 +50,17 @@ mod statement;
 mod surface;
 
 pub mod bind;
+
+pub mod reuse;
+
+/// The privilege record and its check (card C-2b; docs/C-2-binder.md §5).
+/// The module's name is `priv`, a keyword of the language, so its file is
+/// `priv.rs`, and it is reached as [`privileges`] or by its raw identifier.
+pub mod r#priv;
+
+pub use r#priv as privileges;
+pub use r#priv::{PrivRecord, RelationPrivs};
+pub use reuse::still_valid;
 
 pub use bind::{BindInput, effective_path};
 pub use catalog::{
