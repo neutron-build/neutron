@@ -1789,10 +1789,13 @@ struct Drained {
 /// order (entry 0 and entry 1), each held at `VictimWritten` with its
 /// victim's latch. A is released and ends before C starts, so entry 0 is the
 /// hole before B's. C's first event after `MapPhaseStarted` must be
-/// `MapDrainWait` on B's frame; B is released there, its append is accepted,
-/// and the image is read back through S2. A drain that stops at the hole
-/// lets C end at once (DRAIN-STOPS-AT-HOLE); a phase started before the
-/// drain refuses B's append and poisons (STARTED-BEFORE-DRAIN).
+/// `MapDrainWait` on B's frame, and the next one its queueing on that
+/// frame's latch; only then is B released, its append is accepted, and the
+/// image is read back through S2. A drain that stops at the hole lets C
+/// end at once (DRAIN-STOPS-AT-HOLE); a drain that pins B's frame without
+/// latching it queues on nothing and goes on (the sweep's SM04); a phase
+/// started before the drain refuses B's append and poisons
+/// (STARTED-BEFORE-DRAIN).
 fn drain_victim_case() -> Result<(), String> {
     let (file, pool) = ckpt_fixture::<StdPrimitives>(31, &[2, 6], &[], false)?;
     s3_touch_leaves(&pool, &[0, 1]).map_err(said)?;
@@ -1804,6 +1807,7 @@ fn drain_victim_case() -> Result<(), String> {
     pz.pause_at(HookPoint::VictimWritten, lpid(6));
     pz.report(HookPoint::MapPhaseStarted, NO_KEY);
     pz.report(HookPoint::MapDrainWait, NO_KEY);
+    pz.report(HookPoint::LatchQueued, lpid(6));
     let run = thread::scope(|s| -> Result<Drained, String> {
         // Whatever comes, the parties are released and joined before the
         // controller answers.
@@ -1857,18 +1861,24 @@ fn drain_victim_case() -> Result<(), String> {
         }
         let in_flight = pool.image_list_info().map_err(said)?.in_flight;
         let c = spawn(s, &pz, "C", || s1_checkpoint(&pool));
-        // C's events until it ends: at its first drain wait B is released.
-        // Should C end without one, the wait for it would never be answered,
-        // so `Done("C")` ends the loop and fails the test after the joins.
+        // C's events until it ends. B is released only once C is queued on
+        // B's frame's latch: the drain "waits on each such write's latched
+        // frame", and the queueing is the wait. A drain that only pins the
+        // frame queues on nothing and goes on; released at the drain's
+        // report, B would race that drain's start, so the wait is made on
+        // the queueing. Should C end without queueing, `Done("C")` ends the
+        // loop (B is released after it) and the test fails after the joins.
         let mut events = Vec::new();
-        let mut released_b = false;
+        let mut queued_b = false;
         loop {
             let ev = pz.next_event();
             let end = matches!(ev, Event::Done("C") | Event::Disconnected);
-            let waiting = seen(&ev, HookPoint::MapDrainWait, NO_KEY);
+            queued_b |= matches!(
+                ev,
+                Event::Seen(HookPoint::LatchQueued, k, f) if k == lpid(6) && f == f_b
+            );
             events.push(ev);
-            if waiting && !released_b {
-                released_b = true;
+            if queued_b {
                 pz.release(HookPoint::VictimWritten, lpid(6));
             }
             if end {
@@ -1930,6 +1940,17 @@ fn drain_victim_case() -> Result<(), String> {
     if waits != 1 {
         return Err(format!(
             "MapDrainWait fired {waits} times, not once: {events:?}"
+        ));
+    }
+    // The wait itself: the event after the drain's report is C's queueing
+    // on B's frame's latch, which B held.
+    let queued = Event::Seen(HookPoint::LatchQueued, lpid(6), f_b);
+    if events.get(2) != Some(&queued) {
+        return Err(format!(
+            "C's event after its drain wait was {:?}, not a queueing on B's frame's latch {}: the \
+             drain pinned the frame and went on, waiting for no write",
+            events.get(2),
+            f_b.0
         ));
     }
     r_b.map_err(|e| format!("B's eviction, in flight at C's drain: {e}"))?;
