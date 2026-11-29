@@ -7,7 +7,9 @@
 //! default; UPDATE … FROM and DELETE … USING add their items to the
 //! statement's scope; RETURNING binds over the target and those items; and
 //! ON CONFLICT's target must equal a unique index's or constraint's column
-//! set, with `excluded` an item only inside DO UPDATE.
+//! set, with `excluded` an item, and the target itself a named input, only
+//! inside DO UPDATE's SET and WHERE (§3.8, §5.1); and each FROM or USING
+//! item keeps its joins, their ON conditions and USING comparisons (§5.1).
 
 use sqlparser::ast::{
     AssignmentTarget, ConflictTarget, Insert, OnConflictAction, SelectItem, SetExpr as ASetExpr,
@@ -16,11 +18,11 @@ use sqlparser::ast::{
 
 use crate::bind::coerce;
 use crate::bind::query::{coerce_query_to_columns, is_default};
-use crate::bind::{Barrier, Binder, not_supported};
+use crate::bind::{Barrier, Binder, NamedInput, not_supported};
 use crate::catalog::PgType;
 use crate::error::BindError;
 use crate::statement::{
-    Assignment, BoundStatement, Clause, Conflict, ConflictAction, Delete, Expr, Head,
+    Assignment, BoundStatement, Clause, Conflict, ConflictAction, Delete, Expr, FromItem, Head,
     Insert as BoundInsert, OutputColumn, RteColumn, RteKind, SelectItem as BoundItem,
     StatementKind, Update as BoundUpdate,
 };
@@ -57,6 +59,9 @@ impl Binder<'_> {
         let target_rte = target.rte;
         let exposed = target.exposed.clone().unwrap_or_default();
         let columns = self.rte[target_rte].columns.clone();
+        // The target's names: an input of this level only inside DO UPDATE's
+        // SET and WHERE (§3.8), where `bind_conflict` registers them.
+        let target_names = target.names.clone();
         self.add_item(target)?;
 
         // The target list.
@@ -181,7 +186,7 @@ impl Binder<'_> {
         } else if let Some(bound) = query.as_mut() {
             coerce_query_to_columns(&mut self, bound, &targets)?;
         }
-        let conflict = self.bind_conflict(insert, target_rte, &columns, &exposed)?;
+        let conflict = self.bind_conflict(insert, target_rte, &columns, &exposed, &target_names)?;
         let (returning, outputs) = self.bind_returning(insert.returning.as_deref())?;
         let insert = BoundInsert {
             target: target_rte,
@@ -218,13 +223,17 @@ impl Binder<'_> {
         coerce::to_column(self, bound, ty, column)
     }
 
-    /// ON CONFLICT (§3.8).
+    /// ON CONFLICT (§3.8). `target_names` are the target's named inputs
+    /// (§2.4): inside DO UPDATE's SET and WHERE the target is a named input
+    /// of the statement's level too, where a reference to it by its name is
+    /// a column of the target's entry (card C-2c, D-2).
     fn bind_conflict(
         &mut self,
         insert: &Insert,
         target_rte: usize,
         columns: &[RteColumn],
         exposed: &str,
+        target_names: &[NamedInput],
     ) -> Result<Option<Conflict>, BindError> {
         let Some(on) = &insert.on else {
             return Ok(None);
@@ -291,6 +300,15 @@ impl Binder<'_> {
                 let excluded = self.simple_item_public(rte, count);
                 self.register_factor(&excluded)?;
                 self.add_item(excluded)?;
+                // The target's name is an input here too, beside `excluded`
+                // (§3.8, §5.1; card C-2c, D-2): a reference to the target by
+                // its name inside DO UPDATE's SET and WHERE is a column of
+                // the target's entry, as PG 17.11 binds §5.2's `r7` pairs.
+                // The target's item is the level's already; only its name is
+                // registered.
+                for input in target_names {
+                    self.register_name(input.clone())?;
+                }
                 let mut assigned = Vec::new();
                 let mut assignments = Vec::new();
                 for assignment in &update.assignments {
@@ -316,8 +334,12 @@ impl Binder<'_> {
                         Some(coerce::to_boolean(self, bound, "WHERE")?)
                     }
                 };
-                // `excluded` is an item only inside DO UPDATE's SET and WHERE (§3.8).
+                // `excluded` is an item only inside DO UPDATE's SET and WHERE
+                // (§3.8), and the target's name an input only there.
                 let level = self.level();
+                for _ in 0..target_names.len() {
+                    self.levels[level].names.pop();
+                }
                 self.levels[level].names.pop();
                 self.levels[level].items.pop();
                 ConflictAction::DoUpdate {
@@ -363,8 +385,16 @@ impl Binder<'_> {
             None => {}
             Some(sqlparser::ast::UpdateTableFromKind::AfterSet(items)) => {
                 for item in items {
-                    let bound = self.bind_table_with_joins(item)?;
-                    from.push(bound.rte);
+                    let mut bound = self.bind_table_with_joins(item)?;
+                    // The item stays in the level with what binds the
+                    // statement's WHERE and RETURNING, its names and columns;
+                    // its joins stay in the bound statement, with their ON
+                    // conditions and USING comparisons (§5.1).
+                    let from_item = FromItem {
+                        base: bound.base,
+                        joins: std::mem::take(&mut bound.joins),
+                    };
+                    from.push(from_item);
                     self.add_item(bound)?;
                 }
             }
@@ -431,8 +461,14 @@ impl Binder<'_> {
         self.add_item(target)?;
         let mut using = Vec::new();
         for item in delete.using.iter().flatten() {
-            let bound = self.bind_table_with_joins(item)?;
-            using.push(bound.rte);
+            let mut bound = self.bind_table_with_joins(item)?;
+            // As an UPDATE's FROM item (`bind_update`): the item stays in the
+            // level for WHERE and RETURNING, and its joins stay bound (§5.1).
+            let using_item = FromItem {
+                base: bound.base,
+                joins: std::mem::take(&mut bound.joins),
+            };
+            using.push(using_item);
             self.add_item(bound)?;
         }
         let where_clause = self.bind_where(delete.selection.as_ref())?;

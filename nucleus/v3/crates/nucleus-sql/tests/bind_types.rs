@@ -76,6 +76,14 @@ fn t_bind_types() {
         ("SELECT 1::pg_catalog.numeric(5,2,3)", Expect::Err("22023", "invalid NUMERIC type modifier", "", "")),
         ("SELECT 1::pg_catalog.varchar(0)", Expect::Err("22023", "length for type varchar must be at least 1", "", "")),
         ("SELECT '1'::pg_catalog.varchar(10485761)", Expect::Err("22023", "length for type varchar cannot exceed 10485760", "", "")),
+        // A modifier past int4 is 22003, with the text as written, and a wrong
+        // count on a type that takes one modifier is 22023 `invalid type
+        // modifier` (PG 17.11, observed by card C-2a's gate; verdict C-2a,
+        // follow-up C-2a-F4; card C-2c).
+        ("SELECT 1::pg_catalog.numeric(5, 18446744073709551615)", Expect::Err("22003", "value \"18446744073709551615\" is out of range for type integer", "", "")),
+        ("SELECT 1::pg_catalog.numeric(5, 9223372036854775808)", Expect::Err("22003", "value \"9223372036854775808\" is out of range for type integer", "", "")),
+        ("SELECT 'x'::\"varchar\"(1,2)", Expect::Err("22023", "invalid type modifier", "", "")),
+        ("SELECT '1'::\"time\"(1,2)", Expect::Err("22023", "invalid type modifier", "", "")),
         // A type's name is named by a function's 42883 and a missing schema's 3F000 as PG 17.11
         // writes them: the schema alone, the function as written after §2.1.
         ("SELECT pg_catalog.coalesce(1,2)", Expect::Err("42883", "function pg_catalog.coalesce(integer, integer) does not exist", "", "No function matches the given name and argument types. You might need to add explicit type casts.")),
@@ -157,6 +165,10 @@ fn t_bind_types() {
         ("INSERT INTO t VALUES (1) ON CONFLICT (b) DO NOTHING", Expect::Err("42P10", "there is no unique or exclusion constraint matching the ON CONFLICT specification", "", "")),
         ("INSERT INTO t VALUES (1) ON CONFLICT DO UPDATE SET b = 'x'", Expect::Err("42601", "ON CONFLICT DO UPDATE requires inference specification or constraint name", "", "For example, ON CONFLICT (column_name).")),
         ("INSERT INTO t VALUES (1) ON CONFLICT (a) DO UPDATE SET b = excluded.b RETURNING a, b", Expect::Outputs(&[("a", I), ("b", T)])),
+        // The target by its name inside DO UPDATE's SET and WHERE (§3.8; §5.2's
+        // `r7` pairs; card C-2c, follow-up C-2a-F6).
+        ("INSERT INTO t VALUES (1, 'x') ON CONFLICT (a) DO UPDATE SET b = t.b || 'y'", Expect::Outputs(&[])),
+        ("INSERT INTO t VALUES (1, 'x') ON CONFLICT (a) DO UPDATE SET b = 'z' WHERE t.c > 0", Expect::Outputs(&[])),
         ("SELECT excluded.a FROM t", Expect::Err("42P01", "missing FROM-clause entry for table \"excluded\"", "", "")),
     ]
     .into_iter()

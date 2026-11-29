@@ -6,15 +6,14 @@
 //! binding made, read from the bound statement; no role is checked here
 //! (that is `t_priv_check`).
 //!
-//! Held back, as card C-2a-F6 (card C-2b's ESCALATE 2, ruled 2026-11-29): §5.2's
-//! two pairs that read the target by name inside ON CONFLICT DO UPDATE, `… SET
-//! b = t.b || 'y'` and `… SET b = 'z' WHERE t.c > 0`. The base binder (card
-//! C-2a) gives 42P01 `missing FROM-clause entry for table "t"` for a reference
-//! to an INSERT's target by its name (`bind/dml.rs`, `bind_insert`: the target
-//! is an item but not a named input), where PG 17.11 binds them. Their records
-//! by the doc's rules would be `t`: SELECT {a, b} / {a, c}, INSERT {a, b},
-//! UPDATE {b}, with the functions `textcat` / `int84gt`. C-2a-F6 fixes the
-//! binder; the records then join this table.
+//! Card C-2c (QUEUE rows C-2a-F4, C-2a-F6, C-2b-F1 and C-2b-F2) made the
+//! binder keep what these records read: §5.2's two pairs that read the
+//! target by name inside ON CONFLICT DO UPDATE, `… SET b = t.b || 'y'` and
+//! `… SET b = 'z' WHERE t.c > 0` (`t`: SELECT {a, b} / {a, c}, INSERT {a, b},
+//! UPDATE {b}, with the functions `textcat` / `int84gt`); an ANY/ALL array
+//! operand; and the joins of UPDATE … FROM and DELETE … USING items. A locking
+//! clause in an arm of a set operation fails at binding (§4), so no statement
+//! of that shape has a record (`tests/bind_surface.rs` holds those pairs).
 
 // Test code: its helpers may unwrap and panic (PLAN-v3 §6.1).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -53,6 +52,8 @@ const INT4GT: Fun = (147, "int4gt");
 const INT84GT: Fun = (477, "int84gt");
 const INT4: Fun = (480, "int4");
 const COUNT: Fun = (2803, "count");
+const MAX: Fun = (2116, "max");
+const TEXTCAT: Fun = (1258, "textcat");
 const F1: Fun = (61_000, "f1");
 
 /// The schema a relation of §6 lives in.
@@ -272,6 +273,18 @@ fn t_priv_record() {
             &[("t", Some(&[1, 2]), Some(&[1, 2]), Some(&[2]), false)],
             &[],
         ),
+        // As `r7`: the target by its name inside DO UPDATE's SET and WHERE
+        // (card C-2c, QUEUE row C-2a-F6).
+        (
+            "INSERT INTO t VALUES (1, 'x') ON CONFLICT (a) DO UPDATE SET b = t.b || 'y'",
+            &[("t", Some(&[1, 2]), Some(&[1, 2]), Some(&[2]), false)],
+            &[TEXTCAT],
+        ),
+        (
+            "INSERT INTO t VALUES (1, 'x') ON CONFLICT (a) DO UPDATE SET b = 'z' WHERE t.c > 0",
+            &[("t", Some(&[1, 3]), Some(&[1, 2]), Some(&[2]), false)],
+            &[INT84GT],
+        ),
         // As `r12` (and, the first, as `r8`).
         (
             "INSERT INTO t VALUES (1, 'x') ON CONFLICT (a) DO UPDATE SET b = excluded.c::text",
@@ -484,6 +497,146 @@ fn t_priv_record() {
             // `LIMIT 1` casts its count to bigint through `int8(integer)`.
             &[INT8],
         ),
+        // Verdict C-2b's R-1 (card C-2c, QUEUE row C-2b-F1): the array of an
+        // ANY or ALL operand stays in the statement, with its reads and calls.
+        (
+            "SELECT a FROM pt WHERE a = ANY (ARRAY[b])",
+            &[("pt", Some(&[1, 2]), None, None, false)],
+            &[INT4EQ],
+        ),
+        (
+            "SELECT a FROM pt WHERE a = ALL (ARRAY[b, 1])",
+            &[("pt", Some(&[1, 2]), None, None, false)],
+            &[INT4EQ],
+        ),
+        (
+            "SELECT a = ANY (ARRAY[b]) FROM pt",
+            &[("pt", Some(&[1, 2]), None, None, false)],
+            &[INT4EQ],
+        ),
+        (
+            "SELECT a FROM pt WHERE a = ANY (ARRAY[f1()])",
+            &[("pt", Some(&[1]), None, None, false)],
+            &[INT4EQ, F1],
+        ),
+        (
+            "SELECT a FROM pt WHERE a = ANY (ARRAY[1, 2])",
+            &[("pt", Some(&[1]), None, None, false)],
+            &[INT4EQ],
+        ),
+        // Verdict C-2b's R-2 (card C-2c): the joins of UPDATE … FROM and
+        // DELETE … USING items stay in the statement: their ON conditions'
+        // reads and calls, and their USING comparisons' function.
+        (
+            "UPDATE t SET b = 'x' FROM u JOIN pt ON u.a = pt.b WHERE t.a = u.a",
+            &[
+                ("t", Some(&[1]), None, Some(&[2]), false),
+                ("u", Some(&[1]), None, None, false),
+                ("pt", Some(&[2]), None, None, false),
+            ],
+            &[INT4EQ],
+        ),
+        (
+            "DELETE FROM t USING u JOIN pt ON u.a = pt.b WHERE t.a = u.a",
+            &[
+                ("t", Some(&[1]), None, None, true),
+                ("u", Some(&[1]), None, None, false),
+                ("pt", Some(&[2]), None, None, false),
+            ],
+            &[INT4EQ],
+        ),
+        (
+            "UPDATE t SET b = 'x' FROM u JOIN pt ON f1() = 1 WHERE t.a = u.a",
+            &[
+                ("t", Some(&[1]), None, Some(&[2]), false),
+                ("u", Some(&[1]), None, None, false),
+                ("pt", Some(&[]), None, None, false),
+            ],
+            &[INT4EQ, F1],
+        ),
+        (
+            "UPDATE t SET b = 'x' FROM u JOIN pt ON u.a = pt.a WHERE t.a = u.a",
+            &[
+                ("t", Some(&[1]), None, Some(&[2]), false),
+                ("u", Some(&[1]), None, None, false),
+                ("pt", Some(&[1]), None, None, false),
+            ],
+            &[INT4EQ],
+        ),
+        // The control: the same join in a SELECT.
+        (
+            "SELECT 1 FROM t, u JOIN pt ON u.a = pt.b WHERE t.a = u.a",
+            &[
+                ("t", Some(&[1]), None, None, false),
+                ("u", Some(&[1]), None, None, false),
+                ("pt", Some(&[2]), None, None, false),
+            ],
+            &[INT4EQ],
+        ),
+        (
+            "UPDATE t SET b = 'x' FROM u JOIN pt USING (a)",
+            &[
+                ("t", None, None, Some(&[2]), false),
+                ("u", Some(&[1]), None, None, false),
+                ("pt", Some(&[1]), None, None, false),
+            ],
+            &[INT4EQ],
+        ),
+        (
+            "DELETE FROM t USING u JOIN pt USING (a)",
+            &[
+                ("t", None, None, None, true),
+                ("u", Some(&[1]), None, None, false),
+                ("pt", Some(&[1]), None, None, false),
+            ],
+            &[INT4EQ],
+        ),
+        // Verdict C-2b's C-2b-F2 (card C-2c): a column read in a JOIN ON
+        // condition, in GROUP BY, in HAVING and in ORDER BY, which gate
+        // mutants G1 and G2 skip. The gate's probe gave the first, third,
+        // fourth and fifth records.
+        (
+            "SELECT d FROM t JOIN u ON t.a = u.a",
+            &[
+                ("t", Some(&[1]), None, None, false),
+                ("u", Some(&[1, 2]), None, None, false),
+            ],
+            &[INT4EQ],
+        ),
+        (
+            "SELECT d FROM t LEFT JOIN u ON u.a > 0",
+            &[
+                ("t", Some(&[]), None, None, false),
+                ("u", Some(&[1, 2]), None, None, false),
+            ],
+            &[INT4GT],
+        ),
+        (
+            "SELECT d FROM u ORDER BY a",
+            &[("u", Some(&[1, 2]), None, None, false)],
+            &[],
+        ),
+        (
+            "SELECT count(*) FROM u GROUP BY a",
+            &[("u", Some(&[1]), None, None, false)],
+            &[COUNT],
+        ),
+        (
+            "SELECT count(*) FROM u HAVING max(a) > 0",
+            &[("u", Some(&[1]), None, None, false)],
+            &[INT4GT, MAX, COUNT],
+        ),
+        // `count(*)` is bigint: `bigint > integer` is `int84gt` (§3.5, step 2).
+        (
+            "SELECT count(*) FROM u HAVING count(*) > 0",
+            &[("u", Some(&[]), None, None, false)],
+            &[INT84GT, COUNT],
+        ),
+        (
+            "SELECT d FROM u GROUP BY d ORDER BY d",
+            &[("u", Some(&[2]), None, None, false)],
+            &[],
+        ),
     ];
     // Every mismatch is reported, not the first alone.
     let mut failures = Vec::new();
@@ -511,59 +664,6 @@ fn t_priv_record() {
         failures.join("\n")
     );
     assert!(cases.len() >= 42, "{} cases", cases.len());
-
-    // Rule e holds for every query the binder bound. A locking clause
-    // written in a parenthesized arm of a set operation is that arm's query's
-    // lock. PG 17.11 refuses the shape, with 0A000 `FOR UPDATE is not
-    // allowed with UNION/INTERSECT/EXCEPT` (observed on 17.11 by card C-2b's
-    // finishing run, `x3`), where the binder binds it: card C-2a-F6's to
-    // refuse (card C-2b's ESCALATE 3). While the binder binds it, the record
-    // holds the lock like any other; these rows are read only for a statement
-    // that binds, so that refusing the shape, as PG 17.11 does, breaks nothing
-    // (the rows then read nothing).
-    let arms: &[(&str, &[Entry], &[Fun])] = &[
-        (
-            "(SELECT a FROM t FOR UPDATE) UNION SELECT a FROM u",
-            &[
-                ("t", Some(&[1]), None, Some(&[]), false),
-                ("u", Some(&[1]), None, None, false),
-            ],
-            &[],
-        ),
-        (
-            "SELECT a FROM t UNION (SELECT a FROM u FOR UPDATE)",
-            &[
-                ("t", Some(&[1]), None, None, false),
-                ("u", Some(&[1]), None, Some(&[]), false),
-            ],
-            &[],
-        ),
-        (
-            "SELECT a FROM t UNION ALL (SELECT a FROM u FOR SHARE) ORDER BY 1",
-            &[
-                ("t", Some(&[1]), None, None, false),
-                ("u", Some(&[1]), None, Some(&[]), false),
-            ],
-            &[],
-        ),
-        (
-            "SELECT * FROM ((SELECT a FROM t FOR UPDATE) UNION ALL SELECT a FROM u) s",
-            &[
-                ("t", Some(&[1]), None, Some(&[]), false),
-                ("u", Some(&[1]), None, None, false),
-            ],
-            &[],
-        ),
-    ];
-    for (sql, entries, functions) in arms {
-        if let Ok(statement) = bind(&c, "postgres", DEFAULT_PATH, sql) {
-            assert_eq!(
-                statement.privileges,
-                expected(&c, entries, functions),
-                "{sql}"
-            );
-        }
-    }
 
     // P1: the record is built for no role. A statement bound by other
     // roles, whose grants differ, has the same record.
