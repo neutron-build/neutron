@@ -288,46 +288,80 @@ fn leaf_free(pool: &Pool<TreeFile>, x: u64) -> Result<usize, StoreError> {
     page::free_bytes(&g)
 }
 
+/// A user key of `len` bytes numbered `n` among a leaf's `0x01` keys:
+/// `0x01` thrice, then `n`, then `0x01`s to the length. Such keys order by
+/// `n` whatever their lengths, so a short new cell lands between long
+/// fillers by its number (card A-4a-C's rework, R3).
+fn numbered_key(n: u8, len: usize) -> Vec<u8> {
+    let mut key = vec![0x01; len];
+    if let Some(at) = key.get_mut(3) {
+        *at = n;
+    }
+    key
+}
+
 /// `count` cells whose entry keys are `K_MAX` bytes (a user key of `K_MAX −
-/// 10` bytes starting with `0x01`, the last byte numbering the cell) and
-/// whose costs sum to `total`, as evenly as the bytes allow: they sort below
-/// every key starting with a larger byte.
-fn filler_cells(count: usize, total: usize, ps: u32) -> Result<Vec<Cell>, StoreError> {
+/// 10` bytes [`numbered_key`] `1 + its index` among the leaf's `0x01` keys,
+/// the index `skip` being the new cell's, which no filler takes) and whose
+/// costs sum to `total`, as evenly as the bytes allow: they sort below every
+/// key starting with a larger byte.
+fn filler_cells(count: usize, total: usize, ps: u32, skip: usize) -> Result<Vec<Cell>, StoreError> {
     let k_len = page::k_max(usize::try_from(ps).unwrap_or(0)).saturating_sub(10);
     let (q, r) = (total / count, total % count);
     let mut cells = Vec::with_capacity(count);
-    for i in 0..count {
-        let cost = q + usize::from(i < r);
-        let last = u8::try_from(1 + i).map_err(|_| invalid("too many filler cells"))?;
-        let key = user_key_ending(0x01, 0x01, last, k_len);
-        cells.push(cell_of_cost(&key, 5, cost)?);
+    let (mut made, mut at) = (0usize, 0usize);
+    while made < count {
+        if at != skip {
+            let cost = q + usize::from(made < r);
+            let n = u8::try_from(1 + at).map_err(|_| invalid("too many filler cells"))?;
+            cells.push(cell_of_cost(&numbered_key(n, k_len), 5, cost)?);
+            made += 1;
+        }
+        at += 1;
     }
     Ok(cells)
 }
 
+/// How many filler cells of at most `Q` bytes leave a leaf of `ps` bytes
+/// with exactly `free` bytes free past cells of cost `used`.
+fn leaf_fillers(ps: u32, free: usize, used: usize) -> Result<usize, StoreError> {
+    let fill = usable(ps)
+        .checked_sub(free)
+        .and_then(|f| f.checked_sub(used))
+        .ok_or_else(|| invalid("the fixture's cells do not leave that much free"))?;
+    Ok(if fill == 0 {
+        0
+    } else {
+        1 + (fill - 1) / quarter(ps)
+    })
+}
+
 /// A leaf root holding `cells` and exactly `free` bytes free: filler cells
-/// are built to what the others leave, none when that is nothing. Answers
-/// the root's LPID and every cell it holds, in key order.
+/// ([`filler_cells`]) are built to what the others leave, none when that is
+/// nothing; `skip` is the index, among the leaf's `0x01` keys, of the new
+/// cell the fixture inserts after, whose number a filler so leaves free.
+/// Answers the root's LPID and every cell it holds, in key order.
 fn leaf_root_with_free(
     pool: &Pool<TreeFile>,
     ps: u32,
     free: usize,
     cells: &[Cell],
+    skip: usize,
 ) -> Result<(u64, Vec<Cell>), StoreError> {
     let used: usize = cells.iter().map(|c| cell_cost(&c.key, &c.value)).sum();
-    let fill = usable(ps)
-        .checked_sub(free)
-        .and_then(|f| f.checked_sub(used))
-        .ok_or_else(|| invalid("the fixture's cells do not leave that much free"))?;
-    let count = if fill == 0 {
-        0
-    } else {
-        1 + (fill - 1) / quarter(ps)
-    };
+    let count = leaf_fillers(ps, free, used)?;
     let mut all = if count == 0 {
         Vec::new()
     } else {
-        filler_cells(count, fill, ps)?
+        filler_cells(
+            count,
+            usable(ps)
+                .checked_sub(free)
+                .and_then(|f| f.checked_sub(used))
+                .ok_or_else(|| invalid("the fixture's cells do not leave that much free"))?,
+            ps,
+            skip,
+        )?
     };
     all.extend_from_slice(cells);
     all.sort_by(|a, b| a.key.cmp(&b.key));
@@ -499,11 +533,128 @@ fn target_cells(ps: u32) -> Result<Vec<Cell>, StoreError> {
         .collect()
 }
 
-/// The cell a fixture inserts into its target leaf: the next key after
-/// [`target_cells`]' at ts 7, of cost `Q`.
+/// The cell a fixture inserts after [`target_cells`]: the next key, at ts 7,
+/// of cost `Q`.
 fn target_new_cell(ps: u32) -> Result<Cell, StoreError> {
     let k_len = page::k_max(usize::try_from(ps).unwrap_or(0)) - 10;
     cell_of_cost(&user_key_ending(0xFF, 0x01, 5, k_len), 7, quarter(ps))
+}
+
+/// Where a fixture's new cell lands among the cells of its leaf (card
+/// A-4a-C, Work 6: "the new cell at the first, middle and last position of
+/// its leaf").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Position {
+    /// Before every cell the leaf holds.
+    First,
+    /// Between the cells the leaf holds: after half of them.
+    Middle,
+    /// After every cell the leaf holds.
+    Last,
+}
+
+/// The three positions, in order.
+const POSITIONS: [Position; 3] = [Position::First, Position::Middle, Position::Last];
+
+impl Position {
+    /// The new cell's index, in key order, among the `n` cells the leaf
+    /// holds and itself.
+    fn at(self, n: usize) -> usize {
+        match self {
+            Position::First => 0,
+            Position::Middle => n / 2,
+            Position::Last => n,
+        }
+    }
+
+    /// The new cell a leaf-root fixture inserts, of cost `cost` and a user
+    /// key of `k_len_user` bytes (card A-4a-C's rework, R3): among the leaf's
+    /// `0x01` keys it is numbered `1 + at`, with `at` its index among them,
+    /// the number a filler left free; at the last position it is the largest
+    /// key of all instead, `0xFF` bytes. Answers the cell and the index its
+    /// number left free among the `0x01` keys, which is none's at the last
+    /// position.
+    fn new_cell_in_leaf_root(
+        self,
+        at: usize,
+        k_len_user: usize,
+        cost: usize,
+    ) -> Result<(Cell, usize), StoreError> {
+        match self {
+            Position::Last => Ok((new_cell(k_len_user, cost)?, usize::MAX)),
+            _ => {
+                let n = u8::try_from(1 + at).map_err(|_| invalid("a filler's number"))?;
+                Ok((cell_of_cost(&numbered_key(n, k_len_user), 7, cost)?, at))
+            }
+        }
+    }
+
+    /// Its name, for a fixture's messages.
+    fn named(self) -> &'static str {
+        match self {
+            Position::First => "first",
+            Position::Middle => "middle",
+            Position::Last => "last",
+        }
+    }
+}
+
+/// A target leaf's four maximum cells and the new cell, which lands at
+/// `position` among the five (card A-4a-C, Work 6; the rework's R3): user
+/// keys of `K_MAX − 10` bytes, `0xFF`, then `0x01`s ending in `0x02`s, a
+/// key's rank being its count of `0x02` bytes. Keys order by rank, and the
+/// shortest separator of two neighbours is the `0x01`s they share and one
+/// `0x02` byte more, so it is the shorter the higher the *right* key's rank:
+/// the oracle's separator depends on which cell is the right side of the
+/// split, then on the new cell's position. The four cells are ranks 1, 3, 5
+/// and 7; the new cell is rank 0, 4 or 9. Answers the four, in key order,
+/// and the new one.
+fn target(ps: u32, position: Position) -> Result<(Vec<Cell>, Cell), StoreError> {
+    let k_len = page::k_max(usize::try_from(ps).unwrap_or(0)) - 10;
+    let ranked = |rank: usize| -> Result<Vec<u8>, StoreError> {
+        if rank >= k_len {
+            return Err(invalid("a rank past the key's length"));
+        }
+        let mut key = vec![0xFF];
+        key.extend(vec![0x01; k_len - 1 - rank]);
+        key.extend(vec![0x02; rank]);
+        Ok(key)
+    };
+    let mut held: Vec<Cell> = [1usize, 3, 5, 7]
+        .iter()
+        .map(|&r| cell_of_cost(&ranked(r)?, 5, quarter(ps)))
+        .collect::<Result<_, _>>()?;
+    held.sort_by(|a, b| a.key.cmp(&b.key));
+    let rank = match position {
+        Position::First => 0,
+        Position::Middle => 4,
+        Position::Last => 9,
+    };
+    let new = cell_of_cost(&ranked(rank)?, 7, quarter(ps))?;
+    let mut at_split = held.clone();
+    at_split.push(new.clone());
+    at_split.sort_by(|a, b| a.key.cmp(&b.key));
+    assert_eq!(
+        at_split.iter().position(|c| c.key == new.key),
+        Some(position.at(held.len())),
+        "the new cell at the {} position",
+        position.named()
+    );
+    Ok((held, new))
+}
+
+/// The fixture's claim (the rework's R3): among the cells the leaf holds and
+/// the new one, in key order, the new one is at `position`'s index.
+fn lands_at(held: &[Cell], new: &Cell, position: Position, family: &str, ps: u32) {
+    let mut sorted = held.to_vec();
+    sorted.push(new.clone());
+    sorted.sort_by(|a, b| a.key.cmp(&b.key));
+    assert_eq!(
+        sorted.iter().position(|c| c.key == new.key),
+        Some(position.at(held.len())),
+        "{family} the new cell's position, {}, at {ps}",
+        position.named()
+    );
 }
 
 /// An empty leaf.
@@ -615,80 +766,110 @@ fn events_of_kind(steer: &Steer, kind: &str) -> Vec<TreeEvent> {
 
 /// The split's boundaries at the byte (card A-4a-C, Work 6; §6.4
 /// "Atomicity", §5.4's reservation term, §6.3; §10.3), at every page size,
-/// with fixtures built by hand and the new cell at the last position of its
-/// leaf. **(A)** A leaf root with `C − 1`, `C` and `C + 1` bytes free for a
-/// new cell of cost `C = Q`: the last two insert in place with no `PlanReady`;
-/// the first splits the root (two LPIDs, `PlanReady { new_pages: 2,
-/// root_split: true }`). **(B)** A leaf root holding prunable versions of
-/// cost `G` (`w` covering them) and `F0` bytes free: a cell of `F0 + G`
-/// prunes and inserts with nothing allocated; one of `F0 + G + 1` splits;
-/// no pruned version remains in either. **(C)** Height 2, a full target leaf
-/// and a root whose free space is the cost of the separator the split makes
-/// minus 1, exactly, and plus 1: the root absorbs (one LPID) or splits
-/// (three LPIDs, height 3). **(D)** Height 3: a non-root parent one byte
-/// short of the separator's cost under a root with room (two LPIDs, height
-/// 3), and the same with the root also one byte short (four LPIDs, height 4).
-/// In every case the walk equals the oracle, `check` and `leak_check` pass,
-/// and the root LPID is unchanged. Mutants RESERVE-OVER, ROOT-RESERVE-ONE
-/// ((A)), PRUNE-NOT-APPLIED ((B)).
+/// with fixtures built by hand and the new cell at the first, the middle
+/// and the last position of its leaf ([`Position`]; the rework's R3: every
+/// family runs at all three, its free spaces computed for the cell's
+/// position). **(A)** A leaf root with `C − 1`, `C` and `C + 1` bytes free
+/// for a new cell of cost `C = Q`: `C` and `C + 1` insert in place with no
+/// `PlanReady`; `C − 1` splits the root (two LPIDs, `PlanReady { new_pages:
+/// 2, root_split: true, .. }`). **(B)** A leaf root holding prunable
+/// versions of cost `G` (`w` covering them) and `F0` bytes free: `C ≤ F0 +
+/// G` prunes and inserts with nothing allocated, `C = F0 + G + 1` splits,
+/// and in both cases no pruned version remains. **(C)** Height 2, a full
+/// target leaf, and a root whose free space is the cost of the separator
+/// the split makes, minus 1, exactly, and plus 1: the root absorbs (height
+/// 2, one LPID) or splits (height 3, three LPIDs). **(D)** Height 3: a
+/// non-root parent one byte short of the separator's cost under a root with
+/// room (two LPIDs, height 3), and the same with the root also one byte
+/// short (four LPIDs, height 4). In every case `walk` equals the oracle,
+/// `check` and `leak_check` pass, and the root LPID is unchanged.
+///
+/// How a position is made: the leaf's cells and the new one are numbered in
+/// key order, the new one taking index 0, half or `n` of the `n` the leaf
+/// holds. In (A) and (B) the fillers' keys are numbered ([`numbered_key`])
+/// and the new cell takes the number a filler left free, in a key of its own
+/// length (at the last position it is the largest key instead, of `0xFF`
+/// bytes). In (C) and (D) the five cells are ranked ([`target`]). (C)'s and (D)'s separator is the test's oracle over the
+/// cells with the new one at its position, and the three positions give
+/// three lengths: the right side of the split is the leaf's second cell at
+/// the first position, the new cell at the middle and the leaf's third at
+/// the last, of ranks 3, 4 and 5.
+///
+/// Mutants RESERVE-OVER, ROOT-RESERVE-ONE ((A)), PRUNE-NOT-APPLIED ((B)),
+/// PLAN-NEW-CELL-LAST ((A) to (D) at the first and middle positions, where
+/// the plan may not put the new cell last; the rework's R3).
 #[test]
 fn split_boundaries_every_page_size() {
     for &ps in PS.iter() {
         let q = quarter(ps);
+        let k_len = page::k_max(usize::try_from(ps).unwrap_or(0)) - 10;
 
-        // (A) a leaf root with C − 1, C and C + 1 bytes free for a cell of Q.
-        let new = target_new_cell(ps).expect("the new cell");
-        for free in [q - 1, q, q + 1] {
-            let (_file, pool) = store(ps, 34, FANOUT, 1).expect("a store");
-            let steer = Steer::new();
-            let (root, held) = leaf_root_with_free(&pool, ps, free, &[]).expect("the leaf root");
-            let before = pool.lpid_stats().expect("stats").next_lpid;
-            let tree = BTree::at(&pool, root).with_hook(steer.hook());
-            let out = tree.insert(&new.key, &new.value, 0);
-            assert!(
-                matches!(out, Ok(Inserted::New)),
-                "(A) free {free} at {ps}: {:?}",
-                out.map_err(said)
-            );
-            let stats = tree.check().expect("(A) the tree checks");
-            let plans = last_of_kind(&steer, "plan");
-            let roots = events_of_kind(&steer, "root");
-            let after = pool.lpid_stats().expect("stats").next_lpid;
-            if free >= q {
-                assert_eq!(stats.height, 1, "(A) in place at {ps}");
-                assert!(plans.is_none() && roots.is_empty(), "(A) no plan at {ps}");
-                assert_eq!(after, before, "(A) nothing allocated at {ps}");
-            } else {
-                assert_eq!(stats.height, 2, "(A) the root splits at {ps}");
-                assert_eq!(
-                    plans,
-                    Some(TreeEvent::PlanReady {
-                        new_pages: 2,
-                        root_split: true,
-                        height: 1
-                    }),
-                    "(A) the plan at {ps}"
+        // (A) a leaf root with C − 1, C and C + 1 bytes free for a cell of
+        // Q, the new cell first, middle and last.
+        for position in POSITIONS {
+            let named = position.named();
+            for free in [q - 1, q, q + 1] {
+                let (_file, pool) = store(ps, 34, FANOUT, 1).expect("a store");
+                let steer = Steer::new();
+                let at = position.at(leaf_fillers(ps, free, 0).expect("the fillers' count"));
+                let (new, skip) = position
+                    .new_cell_in_leaf_root(at, k_len, q)
+                    .expect("the new cell");
+                let (root, held) =
+                    leaf_root_with_free(&pool, ps, free, &[], skip).expect("the leaf root");
+                lands_at(&held, &new, position, "(A)", ps);
+                let before = pool.lpid_stats().expect("stats").next_lpid;
+                let tree = BTree::at(&pool, root).with_hook(steer.hook());
+                let out = tree.insert(&new.key, &new.value, 0);
+                assert!(
+                    matches!(out, Ok(Inserted::New)),
+                    "(A) {named} free {free} at {ps}: {:?}",
+                    out.map_err(said)
                 );
-                assert_eq!(
-                    roots,
-                    vec![TreeEvent::RootSplit { height_after: 2 }],
-                    "(A) the root split at {ps}"
-                );
-                assert_eq!(after, before + 2, "(A) two LPIDs at {ps}");
+                let stats = tree.check().expect("(A) the tree checks");
+                let plans = last_of_kind(&steer, "plan");
+                let roots = events_of_kind(&steer, "root");
+                let after = pool.lpid_stats().expect("stats").next_lpid;
+                if free >= q {
+                    assert_eq!(stats.height, 1, "(A) in place, {named}, at {ps}");
+                    assert!(
+                        plans.is_none() && roots.is_empty(),
+                        "(A) no plan, {named}, at {ps}"
+                    );
+                    assert_eq!(after, before, "(A) nothing allocated, {named}, at {ps}");
+                } else {
+                    assert_eq!(stats.height, 2, "(A) the root splits, {named}, at {ps}");
+                    assert_eq!(
+                        plans,
+                        Some(TreeEvent::PlanReady {
+                            new_pages: 2,
+                            root_split: true,
+                            height: 1
+                        }),
+                        "(A) the plan, {named}, at {ps}"
+                    );
+                    assert_eq!(
+                        roots,
+                        vec![TreeEvent::RootSplit { height_after: 2 }],
+                        "(A) the root split, {named}, at {ps}"
+                    );
+                    assert_eq!(after, before + 2, "(A) two LPIDs, {named}, at {ps}");
+                }
+                assert_eq!(tree.root(), root, "(A) the root LPID, {named}, at {ps}");
+                let mut oracle: BTreeMap<Vec<u8>, Vec<u8>> = held
+                    .iter()
+                    .map(|c| (c.key.clone(), c.value.clone()))
+                    .collect();
+                oracle.insert(new.key.clone(), new.value.clone());
+                let got: BTreeMap<Vec<u8>, Vec<u8>> =
+                    walk(&tree, 64).expect("(A) the walk").into_iter().collect();
+                assert_eq!(got, oracle, "(A) the walk, {named}, at {ps}");
+                leak_check(&pool, &[tree]).expect("(A) no leak");
             }
-            assert_eq!(tree.root(), root, "(A) the root LPID at {ps}");
-            let mut oracle: BTreeMap<Vec<u8>, Vec<u8>> = held
-                .iter()
-                .map(|c| (c.key.clone(), c.value.clone()))
-                .collect();
-            oracle.insert(new.key.clone(), new.value.clone());
-            let got: BTreeMap<Vec<u8>, Vec<u8>> =
-                walk(&tree, 64).expect("(A) the walk").into_iter().collect();
-            assert_eq!(got, oracle, "(A) the walk at {ps}");
-            leak_check(&pool, &[tree]).expect("(A) no leak");
         }
 
-        // (B) a leaf root with prunable versions and F0 bytes free.
+        // (B) a leaf root with prunable versions and F0 bytes free, the new
+        // cell first, middle and last.
         let f0 = 100usize;
         let xk = user_key(0x02, 8);
         let mut kept: Vec<Cell> = Vec::new();
@@ -702,234 +883,285 @@ fn split_boundaries_every_page_size() {
             }
         }
         let g: usize = pruned.iter().map(|c| cell_cost(&c.key, &c.value)).sum();
-        for cost in [f0 + g, f0 + g + 1] {
-            let (_file, pool) = store(ps, 34, FANOUT, 1).expect("a store");
-            let steer = Steer::new();
-            let mut cells: Vec<Cell> = kept.clone();
-            cells.extend(pruned.iter().cloned());
-            let (root, held) = leaf_root_with_free(&pool, ps, f0, &cells).expect("the leaf root");
-            let before = pool.lpid_stats().expect("stats").next_lpid;
-            let tree = BTree::at(&pool, root).with_hook(steer.hook());
-            let new = new_cell(20, cost).expect("the new cell");
-            let out = tree.insert(&new.key, &new.value, 30);
-            assert!(
-                matches!(out, Ok(Inserted::New)),
-                "(B) cost {cost} at {ps}: {:?}",
-                out.map_err(said)
-            );
-            let stats = tree.check().expect("(B) the tree checks");
-            let after = pool.lpid_stats().expect("stats").next_lpid;
-            let got: BTreeMap<Vec<u8>, Vec<u8>> =
-                walk(&tree, 64).expect("(B) the walk").into_iter().collect();
-            // Every cell the root held but the two pruned versions, and the
-            // new one.
-            let pruned_keys: Vec<&Vec<u8>> = pruned.iter().map(|c| &c.key).collect();
-            let mut oracle: BTreeMap<Vec<u8>, Vec<u8>> = held
-                .iter()
-                .filter(|c| !pruned_keys.contains(&&c.key))
-                .map(|c| (c.key.clone(), c.value.clone()))
-                .collect();
-            oracle.insert(new.key.clone(), new.value.clone());
-            assert_eq!(
-                got, oracle,
-                "(B) the walk at {ps}: no pruned version remains"
-            );
-            assert_eq!(tree.root(), root, "(B) the root LPID at {ps}");
-            if cost <= f0 + g {
-                assert_eq!(stats.height, 1, "(B) pruned and inserted in place at {ps}");
-                assert_eq!(after, before, "(B) nothing allocated at {ps}");
-            } else {
-                assert_eq!(stats.height, 2, "(B) the root splits at {ps}");
-                assert_eq!(after, before + 2, "(B) two LPIDs at {ps}");
-            }
-            leak_check(&pool, &[tree]).expect("(B) no leak");
-        }
-
-        // (C) height 2: a full target leaf under a root with cost_s − 1,
-        // cost_s and cost_s + 1 bytes free.
-        let target = target_cells(ps).expect("the target's cells");
-        let new = target_new_cell(ps).expect("the new cell");
-        let mut at_split = target.clone();
-        at_split.push(new.clone());
-        at_split.sort_by(|a, b| a.key.cmp(&b.key));
-        let m = split_point(&at_split, ps);
-        let s = shortest(
-            &at_split.get(m - 1).expect("left's last").key,
-            &at_split.get(m).expect("right's first").key,
-        );
-        let cost_s = inner_cost(&s);
-        for free in [cost_s - 1, cost_s, cost_s + 1] {
-            let (_file, pool) = store(ps, 34, FANOUT, 1).expect("a store");
-            let steer = Steer::new();
-            let t = build(&pool, &leaf_shape(&target)).expect("the target leaf");
-            let children: Vec<u64> = (0..fillers_for(ps, free))
-                .map(|_| empty_leaf(&pool))
-                .collect::<Result<_, _>>()
-                .expect("the root's fillers");
-            let (p, got) = inner_with_free(&pool, ps, &children, t, free, 0x11).expect("the root");
-            assert_eq!(got, free);
-            let before = pool.lpid_stats().expect("stats").next_lpid;
-            let tree = BTree::at(&pool, p).with_hook(steer.hook());
-            let out = tree.insert(&new.key, &new.value, 0);
-            assert!(
-                matches!(out, Ok(Inserted::New)),
-                "(C) free {free} at {ps}: {:?}",
-                out.map_err(said)
-            );
-            let stats = tree.check().expect("(C) the tree checks");
-            let plans = last_of_kind(&steer, "plan");
-            let roots = events_of_kind(&steer, "root");
-            let after = pool.lpid_stats().expect("stats").next_lpid;
-            let got: BTreeMap<Vec<u8>, Vec<u8>> =
-                walk(&tree, 64).expect("(C) the walk").into_iter().collect();
-            let oracle: BTreeMap<Vec<u8>, Vec<u8>> = at_split
-                .iter()
-                .map(|c| (c.key.clone(), c.value.clone()))
-                .collect();
-            assert_eq!(got, oracle, "(C) the walk at {ps}");
-            assert_eq!(tree.root(), p, "(C) the root LPID at {ps}");
-            if free >= cost_s {
-                assert_eq!(stats.height, 2, "(C) the root absorbs at {ps}");
-                assert_eq!(after, before + 1, "(C) one LPID at {ps}");
-                assert_eq!(
-                    plans,
-                    Some(TreeEvent::PlanReady {
-                        new_pages: 1,
-                        root_split: false,
-                        height: 2
-                    }),
-                    "(C) at {ps}"
-                );
-                assert!(roots.is_empty(), "(C) no root split at {ps}");
-            } else {
-                assert_eq!(stats.height, 3, "(C) the root splits at {ps}");
-                assert_eq!(after, before + 3, "(C) three LPIDs at {ps}");
-                assert_eq!(
-                    plans,
-                    Some(TreeEvent::PlanReady {
-                        new_pages: 3,
-                        root_split: true,
-                        height: 2
-                    }),
-                    "(C) at {ps}"
-                );
-                assert_eq!(
-                    roots,
-                    vec![TreeEvent::RootSplit { height_after: 3 }],
-                    "(C) at {ps}"
-                );
-            }
-            leak_check(&pool, &[tree]).expect("(C) no leak");
-        }
-
-        // (D) height 3: the parent one byte short, under a root with room,
-        // and under a root also one byte short.
-        let n_p = fillers_for(ps, cost_s - 1);
-        for root_short in [false, true] {
-            let (_file, pool) = store(ps, 34, FANOUT, 1).expect("a store");
-            let steer = Steer::new();
-            let t = build(&pool, &leaf_shape(&target)).expect("the target leaf");
-            let children: Vec<u64> = (0..n_p)
-                .map(|_| empty_leaf(&pool))
-                .collect::<Result<_, _>>()
-                .expect("the parent's fillers");
-            let (p, _) =
-                inner_with_free(&pool, ps, &children, t, cost_s - 1, 0x11).expect("the parent");
-            // The separator that moves up when the parent splits, by the
-            // test's oracles: its cells, then the target's, split at card
-            // A-2's balance.
-            let (p_cells, _, _) = inner_cells(&pool, p).expect("the parent's cells");
-            let mut list: Vec<(u64, Vec<u8>)> = p_cells.clone();
-            list.push((t, s.clone()));
-            let up: Vec<u8> = {
-                let costs: Vec<usize> = list.iter().map(|(_, sep)| inner_cost(sep)).collect();
-                list.get(inner_point(&costs))
-                    .map(|(_, sep)| sep.clone())
-                    .expect("the up separator")
-            };
-            let cost_up = inner_cost(&up);
-            let r = if root_short {
-                // The root's fillers: each an inner page over two empty
-                // leaves, its own separator inside the bounds the root's
-                // separators give it (`sep_at(0x01, i − 1, ..)` up to
-                // `sep_at(0x01, i, ..)`), and every root separator below
-                // the parent's fillers (0x11 on), so below `up`.
-                let n_r = fillers_for(ps, cost_up - 1);
-                let lens = separator_lengths(ps, cost_up - 1, n_r).expect("the root's separators");
-                let mut x: Vec<u64> = Vec::with_capacity(n_r);
-                for i in 0..n_r {
-                    let own = if i == 0 {
-                        vec![0x00, 0x01]
-                    } else {
-                        let mut own = sep_at(0x01, i - 1, *lens.get(i - 1).expect("a length"));
-                        if let Some(last) = own.last_mut() {
-                            *last = 0x01;
-                        }
-                        own
-                    };
-                    x.push(small_inner(&pool, own).expect("a filler of the root"));
+        for position in POSITIONS {
+            let named = position.named();
+            for cost in [f0 + g, f0 + g + 1] {
+                let (_file, pool) = store(ps, 34, FANOUT, 1).expect("a store");
+                let steer = Steer::new();
+                let mut cells: Vec<Cell> = kept.clone();
+                cells.extend(pruned.iter().cloned());
+                let used: usize = cells.iter().map(|c| cell_cost(&c.key, &c.value)).sum();
+                let fillers = leaf_fillers(ps, f0, used).expect("the fillers' count");
+                let at = position.at(fillers + cells.len());
+                if position != Position::Last {
+                    assert!(
+                        at < fillers,
+                        "(B) {named} at {ps}: the new cell lands among the fillers, at {at} of {fillers}"
+                    );
                 }
-                inner_with_free(&pool, ps, &x, p, cost_up - 1, 0x01)
-                    .expect("the root")
-                    .0
-            } else {
-                let x = small_inner(&pool, vec![0x01]).expect("a child of the root");
-                // The child's bound sits above the separator its own page
-                // holds ([0x01]) and below the parent's fillers (0x11 on).
-                build_inner_over(&pool, &[(x, vec![0x02])], p).expect("the root")
-            };
-            let before = pool.lpid_stats().expect("stats").next_lpid;
-            let tree = BTree::at(&pool, r).with_hook(steer.hook());
-            let out = tree.insert(&new.key, &new.value, 0);
-            assert!(
-                matches!(out, Ok(Inserted::New)),
-                "(D) root short {root_short} at {ps}: {:?}",
-                out.map_err(said)
-            );
-            let stats = tree.check().expect("(D) the tree checks");
-            let plans = last_of_kind(&steer, "plan");
-            let roots = events_of_kind(&steer, "root");
-            let after = pool.lpid_stats().expect("stats").next_lpid;
-            let got: BTreeMap<Vec<u8>, Vec<u8>> =
-                walk(&tree, 64).expect("(D) the walk").into_iter().collect();
-            let oracle: BTreeMap<Vec<u8>, Vec<u8>> = at_split
-                .iter()
-                .map(|c| (c.key.clone(), c.value.clone()))
-                .collect();
-            assert_eq!(got, oracle, "(D) the walk at {ps}");
-            assert_eq!(tree.root(), r, "(D) the root LPID at {ps}");
-            if root_short {
-                assert_eq!(stats.height, 4, "(D) the root splits at {ps}");
-                assert_eq!(after, before + 4, "(D) four LPIDs at {ps}");
-                assert_eq!(
-                    plans,
-                    Some(TreeEvent::PlanReady {
-                        new_pages: 4,
-                        root_split: true,
-                        height: 3
-                    }),
-                    "(D) at {ps}"
+                let (new, skip) = position
+                    .new_cell_in_leaf_root(at, 20, cost)
+                    .expect("the new cell");
+                let (root, held) =
+                    leaf_root_with_free(&pool, ps, f0, &cells, skip).expect("the leaf root");
+                lands_at(&held, &new, position, "(B)", ps);
+                let before = pool.lpid_stats().expect("stats").next_lpid;
+                let tree = BTree::at(&pool, root).with_hook(steer.hook());
+                let out = tree.insert(&new.key, &new.value, 30);
+                assert!(
+                    matches!(out, Ok(Inserted::New)),
+                    "(B) {named} cost {cost} at {ps}: {:?}",
+                    out.map_err(said)
                 );
+                let stats = tree.check().expect("(B) the tree checks");
+                let after = pool.lpid_stats().expect("stats").next_lpid;
+                let got: BTreeMap<Vec<u8>, Vec<u8>> =
+                    walk(&tree, 64).expect("(B) the walk").into_iter().collect();
+                // Every cell the root held but the two pruned versions, and
+                // the new one.
+                let pruned_keys: Vec<&Vec<u8>> = pruned.iter().map(|c| &c.key).collect();
+                let mut oracle: BTreeMap<Vec<u8>, Vec<u8>> = held
+                    .iter()
+                    .filter(|c| !pruned_keys.contains(&&c.key))
+                    .map(|c| (c.key.clone(), c.value.clone()))
+                    .collect();
+                oracle.insert(new.key.clone(), new.value.clone());
                 assert_eq!(
-                    roots,
-                    vec![TreeEvent::RootSplit { height_after: 4 }],
-                    "(D) at {ps}"
+                    got, oracle,
+                    "(B) the walk, {named}, at {ps}: no pruned version remains"
                 );
-            } else {
-                assert_eq!(stats.height, 3, "(D) the root absorbs at {ps}");
-                assert_eq!(after, before + 2, "(D) two LPIDs at {ps}");
-                assert_eq!(
-                    plans,
-                    Some(TreeEvent::PlanReady {
-                        new_pages: 2,
-                        root_split: false,
-                        height: 3
-                    }),
-                    "(D) at {ps}"
-                );
-                assert!(roots.is_empty(), "(D) no root split at {ps}");
+                assert_eq!(tree.root(), root, "(B) the root LPID, {named}, at {ps}");
+                if cost <= f0 + g {
+                    assert_eq!(
+                        stats.height, 1,
+                        "(B) pruned and inserted in place, {named}, at {ps}"
+                    );
+                    assert_eq!(after, before, "(B) nothing allocated, {named}, at {ps}");
+                } else {
+                    assert_eq!(stats.height, 2, "(B) the root splits, {named}, at {ps}");
+                    assert_eq!(after, before + 2, "(B) two LPIDs, {named}, at {ps}");
+                }
+                leak_check(&pool, &[tree]).expect("(B) no leak");
             }
-            leak_check(&pool, &[tree]).expect("(D) no leak");
+        }
+
+        // (C) height 2 and (D) height 3, the new cell first, middle and
+        // last: the separator and its cost by the test's oracles, over the
+        // target's cells with the new one at its position.
+        for position in POSITIONS {
+            let named = position.named();
+            let (held, new) = target(ps, position).expect("the target's cells and the new cell");
+            let mut at_split = held.clone();
+            at_split.push(new.clone());
+            at_split.sort_by(|a, b| a.key.cmp(&b.key));
+            let m = split_point(&at_split, ps);
+            let s = shortest(
+                &at_split.get(m - 1).expect("left's last").key,
+                &at_split.get(m).expect("right's first").key,
+            );
+            // The split is at two cells, and the separator's right side is
+            // the leaf's second cell, the new cell or the leaf's third.
+            assert_eq!(m, 2, "(C) the split point, {named}, at {ps}");
+            let right_side = match position {
+                Position::First => held.get(1),
+                Position::Middle => Some(&new),
+                Position::Last => held.get(2),
+            }
+            .expect("the separator's right side");
+            assert_eq!(
+                at_split.get(m).map(|c| &c.key),
+                Some(&right_side.key),
+                "(C) the separator's right side, {named}, at {ps}"
+            );
+            let right_rank = match position {
+                Position::First => 3usize,
+                Position::Middle => 4,
+                Position::Last => 5,
+            };
+            assert_eq!(
+                s.len(),
+                k_len - right_rank + 1,
+                "(C) the separator's length, {named}, at {ps}"
+            );
+            let cost_s = inner_cost(&s);
+
+            // (C) a full target leaf under a root with cost_s − 1, cost_s
+            // and cost_s + 1 bytes free.
+            for free in [cost_s - 1, cost_s, cost_s + 1] {
+                let (_file, pool) = store(ps, 34, FANOUT, 1).expect("a store");
+                let steer = Steer::new();
+                let t = build(&pool, &leaf_shape(&held)).expect("the target leaf");
+                let children: Vec<u64> = (0..fillers_for(ps, free))
+                    .map(|_| empty_leaf(&pool))
+                    .collect::<Result<_, _>>()
+                    .expect("the root's fillers");
+                let (p, got) =
+                    inner_with_free(&pool, ps, &children, t, free, 0x11).expect("the root");
+                assert_eq!(got, free);
+                let before = pool.lpid_stats().expect("stats").next_lpid;
+                let tree = BTree::at(&pool, p).with_hook(steer.hook());
+                let out = tree.insert(&new.key, &new.value, 0);
+                assert!(
+                    matches!(out, Ok(Inserted::New)),
+                    "(C) {named} free {free} at {ps}: {:?}",
+                    out.map_err(said)
+                );
+                let stats = tree.check().expect("(C) the tree checks");
+                let plans = last_of_kind(&steer, "plan");
+                let roots = events_of_kind(&steer, "root");
+                let after = pool.lpid_stats().expect("stats").next_lpid;
+                let got: BTreeMap<Vec<u8>, Vec<u8>> =
+                    walk(&tree, 64).expect("(C) the walk").into_iter().collect();
+                let oracle: BTreeMap<Vec<u8>, Vec<u8>> = at_split
+                    .iter()
+                    .map(|c| (c.key.clone(), c.value.clone()))
+                    .collect();
+                assert_eq!(got, oracle, "(C) the walk, {named}, at {ps}");
+                assert_eq!(tree.root(), p, "(C) the root LPID, {named}, at {ps}");
+                if free >= cost_s {
+                    assert_eq!(stats.height, 2, "(C) the root absorbs, {named}, at {ps}");
+                    assert_eq!(after, before + 1, "(C) one LPID, {named}, at {ps}");
+                    assert_eq!(
+                        plans,
+                        Some(TreeEvent::PlanReady {
+                            new_pages: 1,
+                            root_split: false,
+                            height: 2
+                        }),
+                        "(C) the plan, {named}, at {ps}"
+                    );
+                    assert!(roots.is_empty(), "(C) no root split, {named}, at {ps}");
+                } else {
+                    assert_eq!(stats.height, 3, "(C) the root splits, {named}, at {ps}");
+                    assert_eq!(after, before + 3, "(C) three LPIDs, {named}, at {ps}");
+                    assert_eq!(
+                        plans,
+                        Some(TreeEvent::PlanReady {
+                            new_pages: 3,
+                            root_split: true,
+                            height: 2
+                        }),
+                        "(C) the plan, {named}, at {ps}"
+                    );
+                    assert_eq!(
+                        roots,
+                        vec![TreeEvent::RootSplit { height_after: 3 }],
+                        "(C) the root split, {named}, at {ps}"
+                    );
+                }
+                leak_check(&pool, &[tree]).expect("(C) no leak");
+            }
+
+            // (D) height 3: the parent one byte short, under a root with
+            // room, and under a root also one byte short.
+            let n_p = fillers_for(ps, cost_s - 1);
+            for root_short in [false, true] {
+                let (_file, pool) = store(ps, 34, FANOUT, 1).expect("a store");
+                let steer = Steer::new();
+                let t = build(&pool, &leaf_shape(&held)).expect("the target leaf");
+                let children: Vec<u64> = (0..n_p)
+                    .map(|_| empty_leaf(&pool))
+                    .collect::<Result<_, _>>()
+                    .expect("the parent's fillers");
+                let (p, _) =
+                    inner_with_free(&pool, ps, &children, t, cost_s - 1, 0x11).expect("the parent");
+                // The separator that moves up when the parent splits, by the
+                // test's oracles: its cells, then the target's, split at card
+                // A-2's balance.
+                let (p_cells, _, _) = inner_cells(&pool, p).expect("the parent's cells");
+                let mut list: Vec<(u64, Vec<u8>)> = p_cells.clone();
+                list.push((t, s.clone()));
+                let up: Vec<u8> = {
+                    let costs: Vec<usize> = list.iter().map(|(_, sep)| inner_cost(sep)).collect();
+                    list.get(inner_point(&costs))
+                        .map(|(_, sep)| sep.clone())
+                        .expect("the up separator")
+                };
+                let cost_up = inner_cost(&up);
+                let r = if root_short {
+                    // The root's fillers: each an inner page over two empty
+                    // leaves, its own separator inside the bounds the root's
+                    // separators give it (`sep_at(0x01, i − 1, ..)` up to
+                    // `sep_at(0x01, i, ..)`), and every root separator below
+                    // the parent's fillers (0x11 on), so below `up`.
+                    let n_r = fillers_for(ps, cost_up - 1);
+                    let lens =
+                        separator_lengths(ps, cost_up - 1, n_r).expect("the root's separators");
+                    let mut x: Vec<u64> = Vec::with_capacity(n_r);
+                    for i in 0..n_r {
+                        let own = if i == 0 {
+                            vec![0x00, 0x01]
+                        } else {
+                            let mut own = sep_at(0x01, i - 1, *lens.get(i - 1).expect("a length"));
+                            if let Some(last) = own.last_mut() {
+                                *last = 0x01;
+                            }
+                            own
+                        };
+                        x.push(small_inner(&pool, own).expect("a filler of the root"));
+                    }
+                    inner_with_free(&pool, ps, &x, p, cost_up - 1, 0x01)
+                        .expect("the root")
+                        .0
+                } else {
+                    let x = small_inner(&pool, vec![0x01]).expect("a child of the root");
+                    // The child's bound sits above the separator its own page
+                    // holds ([0x01]) and below the parent's fillers (0x11 on).
+                    build_inner_over(&pool, &[(x, vec![0x02])], p).expect("the root")
+                };
+                let before = pool.lpid_stats().expect("stats").next_lpid;
+                let tree = BTree::at(&pool, r).with_hook(steer.hook());
+                let out = tree.insert(&new.key, &new.value, 0);
+                assert!(
+                    matches!(out, Ok(Inserted::New)),
+                    "(D) {named} root short {root_short} at {ps}: {:?}",
+                    out.map_err(said)
+                );
+                let stats = tree.check().expect("(D) the tree checks");
+                let plans = last_of_kind(&steer, "plan");
+                let roots = events_of_kind(&steer, "root");
+                let after = pool.lpid_stats().expect("stats").next_lpid;
+                let got: BTreeMap<Vec<u8>, Vec<u8>> =
+                    walk(&tree, 64).expect("(D) the walk").into_iter().collect();
+                let oracle: BTreeMap<Vec<u8>, Vec<u8>> = at_split
+                    .iter()
+                    .map(|c| (c.key.clone(), c.value.clone()))
+                    .collect();
+                assert_eq!(got, oracle, "(D) the walk, {named}, at {ps}");
+                assert_eq!(tree.root(), r, "(D) the root LPID, {named}, at {ps}");
+                if root_short {
+                    assert_eq!(stats.height, 4, "(D) the root splits, {named}, at {ps}");
+                    assert_eq!(after, before + 4, "(D) four LPIDs, {named}, at {ps}");
+                    assert_eq!(
+                        plans,
+                        Some(TreeEvent::PlanReady {
+                            new_pages: 4,
+                            root_split: true,
+                            height: 3
+                        }),
+                        "(D) the plan, {named}, at {ps}"
+                    );
+                    assert_eq!(
+                        roots,
+                        vec![TreeEvent::RootSplit { height_after: 4 }],
+                        "(D) the root split, {named}, at {ps}"
+                    );
+                } else {
+                    assert_eq!(stats.height, 3, "(D) the root absorbs, {named}, at {ps}");
+                    assert_eq!(after, before + 2, "(D) two LPIDs, {named}, at {ps}");
+                    assert_eq!(
+                        plans,
+                        Some(TreeEvent::PlanReady {
+                            new_pages: 2,
+                            root_split: false,
+                            height: 3
+                        }),
+                        "(D) the plan, {named}, at {ps}"
+                    );
+                    assert!(roots.is_empty(), "(D) no root split, {named}, at {ps}");
+                }
+                leak_check(&pool, &[tree]).expect("(D) no leak");
+            }
         }
     }
 }
@@ -942,7 +1174,7 @@ fn directed_root(pool: &Pool<TreeFile>, cells: &[Cell]) -> Result<u64, StoreErro
     let free = usable(4096)
         .checked_sub(used)
         .ok_or_else(|| invalid("the cells overfill the leaf"))?;
-    leaf_root_with_free(pool, 4096, free, cells).map(|(root, _)| root)
+    leaf_root_with_free(pool, 4096, free, cells, usize::MAX).map(|(root, _)| root)
 }
 
 /// What a root split left: the separator in the root and the two leaves'
