@@ -1362,6 +1362,35 @@ pub fn k() -> usize {
 }'
   allow nucleus_store::BTree
   refused B6-HEAD-ALIAS-PLAIN 'crates/zz-std/src/lib.rs:3: `CAP` is withheld from the listed type `nucleus_store::BTree`, and the path to it is `Y::CAP`: its segment `Y` is not one the lint can vouch for'
+  # `use … as X` binds `X`, not the name it imports: `Arc` is still the
+  # toolchain's (the real v2 crate writes `use std::sync::Arc as StdArc;`),
+  # and `StdArc` is a name the crate binds, never proven.
+  fx
+  std 'use std::sync::Arc;
+mod m {
+    use std::sync::Arc as StdArc;
+    pub fn q() {}
+}
+pub fn k() -> usize {
+    let a = Arc::<u8>::new(5);
+    let b = StdArc::<u8>::new(5);
+    *a as usize + *b as usize
+}'
+  allow nucleus_store::BTree
+  refused B6-HEAD-USE-AS-NAME 'crates/zz-std/src/lib.rs:8: `new` follows `>::` and is withheld from the listed type `nucleus_store::BTree`' '`crates/zz-std/src/lib.rs:7:'
+  # The control: the same import, and `Arc` alone: its turbofish is free.
+  fx
+  std 'use std::sync::Arc;
+mod m {
+    use std::sync::Arc as StdArc;
+    pub fn q() {}
+}
+pub fn k() -> usize {
+    let a = Arc::<u8>::new(5);
+    *a as usize
+}'
+  allow nucleus_store::BTree
+  clean B6-CONTROL-FOREIGN-RENAMED-ELSEWHERE
   # The same by name, with a declared type of that name in another module:
   # the binding wins, the declaration does not vouch for the name.
   fx

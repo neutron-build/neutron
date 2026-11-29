@@ -1000,18 +1000,36 @@ impl Heads {
                         if name == "*" {
                             continue;
                         }
-                        let own = alias_at(t, end).is_none();
-                        if !own {
-                            h.others.insert(name.to_string()); // `use … as X`
-                        } else if matches!(h.root(root), Some(Root::Std) | Some(Root::External)) {
-                            h.foreign.insert(name.to_string());
-                        } else if h.root(root) == Some(Root::Sibling) {
-                            h.imported.insert(name.to_string());
-                        } else if root != "crate" && root != "self" && root != "super" {
-                            // From a core crate: a type or a module of it, and nothing else.
-                            if h.core_types.contains(name) && !h.core_values.contains(name) {
+                        match alias_at(t, end) {
+                            // `use … as X`: the crate binds the name it writes
+                            // (`use std::sync::Arc as StdArc;` binds `StdArc`,
+                            // not `Arc`), and a bound name is never proven.
+                            Some(Some(local)) => {
+                                h.others.insert(local.to_string());
+                            }
+                            // A name a macro passes: refused where it is written.
+                            Some(None) => {}
+                            None if matches!(
+                                h.root(root),
+                                Some(Root::Std) | Some(Root::External)
+                            ) =>
+                            {
+                                h.foreign.insert(name.to_string());
+                            }
+                            None if h.root(root) == Some(Root::Sibling) => {
                                 h.imported.insert(name.to_string());
                             }
+                            // From a core crate: a type or a module of it, and
+                            // nothing else.
+                            None if root != "crate"
+                                && root != "self"
+                                && root != "super"
+                                && h.core_types.contains(name)
+                                && !h.core_values.contains(name) =>
+                            {
+                                h.imported.insert(name.to_string());
+                            }
+                            None => {}
                         }
                     }
                 } else if t[i].tok.is_kw("extern")
@@ -5625,6 +5643,16 @@ mod tests {
                 "the path to it is `{path}`: its segment `{seg}` is not one the lint can vouch for"
             )
         };
+        // `use … as X` binds `X`, not the name it imports: with `use std::sync::Arc
+        // as StdArc;` in a module, `Arc` is still the toolchain's, and
+        // `StdArc` is a name the crate binds, never proven.
+        let m = msgs(
+            "use std::sync::Arc;\nmod m {\n    use std::sync::Arc as StdArc;\n    pub fn q() {}\n}\npub fn k() -> usize {\n    let a = Arc::<u8>::new(5);\n    let b = StdArc::<u8>::new(5);\n    *a as usize + *b as usize\n}",
+        );
+        assert!(
+            m.len() == 1 && m[0].0 == 8 && m[0].1.starts_with("`new` follows `>::`"),
+            "{m:?}"
+        );
         // A by-name alias whose name a declared type shares, in another module
         // (`s::Id`): the binding wins, the declaration does not vouch for it.
         let m = msgs(
