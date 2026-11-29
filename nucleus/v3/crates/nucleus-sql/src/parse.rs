@@ -472,14 +472,17 @@ enum Kind {
 }
 
 /// Whether an unquoted word is one of the words the pin can take as an infix
-/// or postfix operator or a set operation (§1.3). `ISNULL` is not a keyword
-/// of the pin and is compared by its text.
+/// or postfix operator or a set operation (§1.3): the doc's list, whole.
+/// `ISNULL` is not a keyword of the pin and is compared by its text; every
+/// other word of the list is one (`NOTNULL` included, the pin's PostgreSQL
+/// dialect taking it as a postfix operator), and one missing here would let a
+/// statement of any depth past the limit.
 fn is_operator_word(word: &sqlparser::tokenizer::Word) -> bool {
     use Keyword::*;
     match word.keyword {
-        AND | OR | XOR | NOT | IS | LIKE | ILIKE | SIMILAR | RLIKE | REGEXP | GLOB | MATCH
-        | MEMBER | IN | GLOBAL | BETWEEN | OVERLAPS | OPERATOR | DIV | COLLATE | AT | UNION
-        | INTERSECT | EXCEPT | MINUS => true,
+        AND | OR | XOR | NOT | IS | NOTNULL | LIKE | ILIKE | SIMILAR | RLIKE | REGEXP | GLOB
+        | MATCH | MEMBER | IN | GLOBAL | BETWEEN | OVERLAPS | OPERATOR | DIV | COLLATE | AT
+        | UNION | INTERSECT | EXCEPT | MINUS => true,
         NoKeyword => word.value.eq_ignore_ascii_case("ISNULL"),
         _ => false,
     }

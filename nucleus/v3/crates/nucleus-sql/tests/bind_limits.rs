@@ -11,8 +11,11 @@
 
 mod support;
 
+use nucleus_sql::parse::operator_depth;
 use nucleus_sql::{BindInput, Head, Parsed, PgDialect, parse};
+use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
+use sqlparser::tokenizer::Tokenizer;
 use support::{DEFAULT_PATH, MemCatalog, parts};
 
 const MIB: usize = 1024 * 1024;
@@ -118,6 +121,57 @@ fn t_bind_limits() {
         OPERATOR_DETAIL,
         "10,001 IS",
     );
+    // Derived from §1.3's list of operator words (the gate's R1): NOTNULL is
+    // one, so a statement of 10,000 binds and one of 10,001 is refused before
+    // the parser runs, instead of ending the process.
+    let not_null = |count: usize| format!("SELECT a{} FROM t", repeated(count, " NOTNULL"));
+    assert_eq!(bind_on(&c, 2 * MIB, &not_null(10_000)).unwrap(), 1);
+    assert_refused(
+        bind_on(&c, 2 * MIB, &not_null(10_001)),
+        OPERATOR_DETAIL,
+        "10,001 NOTNULL",
+    );
+    // Each word of §1.3's list is an operator token to the parse step: one
+    // between two names gives the statement operator depth 1, and a word of
+    // none (an alias) gives 0.
+    for word in [
+        "AND",
+        "OR",
+        "XOR",
+        "NOT",
+        "IS",
+        "ISNULL",
+        "NOTNULL",
+        "LIKE",
+        "ILIKE",
+        "SIMILAR",
+        "RLIKE",
+        "REGEXP",
+        "GLOB",
+        "MATCH",
+        "MEMBER",
+        "IN",
+        "GLOBAL",
+        "BETWEEN",
+        "OVERLAPS",
+        "OPERATOR",
+        "DIV",
+        "COLLATE",
+        "AT",
+        "UNION",
+        "INTERSECT",
+        "EXCEPT",
+        "MINUS",
+    ] {
+        let tokens = Tokenizer::new(&PostgreSqlDialect {}, &format!("SELECT a {word} a FROM t"))
+            .tokenize_with_location()
+            .unwrap();
+        assert_eq!(operator_depth(&tokens), 1, "{word}");
+    }
+    let tokens = Tokenizer::new(&PostgreSqlDialect {}, "SELECT a a, a b FROM t")
+        .tokenize_with_location()
+        .unwrap();
+    assert_eq!(operator_depth(&tokens), 0);
     let subscripts = |count: usize| format!("SELECT a{} FROM t", repeated(count, "[1]"));
     let (code, message, _, _) =
         bind_on(&c, 2 * MIB, &subscripts(5_000)).expect_err("5,000 subscripts");
@@ -169,6 +223,19 @@ fn t_bind_limits() {
         repeated(6_000, " + 1")
     );
     assert_eq!(bind_on(&c, 2 * MIB, &two_items).unwrap(), 2);
+    // Derived from §1.3 "Walks" and §2.4's merged column (draft 3): each FULL
+    // join of a chain over USING reads the merged column of the join inside it,
+    // so the merged column the select list reads is a COALESCE nested twice per
+    // join. It is built by iteration and dropped by iteration, as every walk is
+    // (B6), so a chain of 2,000 such joins binds within 512 KiB; a walk taking
+    // one call per join would overflow it and end the process.
+    let mut full_chain = String::from("SELECT a FROM t");
+    for i in 0..2_000 {
+        full_chain.push_str(&format!(
+            " FULL JOIN (SELECT a::int8 AS a FROM u) v{i} USING (a)"
+        ));
+    }
+    assert_eq!(bind_on(&c, 512 * 1024, &full_chain).unwrap(), 1);
     // A multi-statement query string: one statement's depth refuses none other.
     let parsed = parse(&format!("{}; {}", plus_chain(3), plus_chain(10_001))).unwrap_err();
     assert_eq!(parsed.parts().detail.as_deref(), Some(OPERATOR_DETAIL));
