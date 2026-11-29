@@ -6,8 +6,9 @@
 //! takes; the split's creation waiting for a load holding no map latch; and, from
 //! card A-4a-C's rework, the release order of a restart and the mark before
 //! a damaged child's release; a leaf that does not decode at the prune's
-//! decision; and, directly on a page, `leaf_split_at` at every point and
-//! `compact`'s one byte of overlap.
+//! decision; a cell naming LPID 0 and an unmapped cold child, the writer's
+//! damage branches; and, directly on a page, `leaf_split_at` at every point
+//! and `compact`'s one byte of overlap.
 //!
 //! Each store is at fanout 4. `split_waits_for_load_unlatched` runs on a
 //! 128-frame store for three callers (`2 × F_min(2)`, `F_min(2)` = 64), where
@@ -37,7 +38,9 @@
 //! PLAN-NEW-CELL-LAST (`split_boundaries_every_page_size`); for A-4a-F1:
 //! SP10 and SP11 (`insert_refuses_a_leaf_that_does_not_decode`), SG30 and
 //! SG31 (`leaf_split_at_every_point`), SG68
-//! (`compact_refuses_one_byte_of_overlap`).
+//! (`compact_refuses_one_byte_of_overlap`); the gate's sweep on the writer's
+//! damage branches, W4-LPID0-ACCEPTED (`insert_refuses_a_cell_naming_lpid_zero`)
+//! and COLD-UNMAPPED-NOT-DAMAGE (`insert_refuses_an_unmapped_cold_child`).
 
 mod btree_support;
 mod buf_support;
@@ -2336,4 +2339,120 @@ fn compact_refuses_one_byte_of_overlap() -> Result<(), StoreError> {
         }
     }
     Ok(())
+}
+
+/// The writer refuses a cell that names LPID 0, marking before its first
+/// release (card A-4a-C's rework, the optional A-4a-C-F2 (d); §1: LPID 0 is
+/// null; §9.2: the failing operation "makes [the mark] before it releases its
+/// first latch, the gate or a pin"; W4, on a guard the context holds since
+/// R2): a root whose cell names LPID 0. An insert routing to that cell
+/// answers `Corrupt`. A pool hook records the poison's class at the root's
+/// first `Unpinned` after its `Pinned`: `Some(DataCorrupted)`. Mutant (the
+/// gate's sweep): W4-LPID0-ACCEPTED (G31), under which the descent goes on
+/// to pin LPID 0 and the pool's own `Invalid` ends the insert, XX000.
+#[test]
+fn insert_refuses_a_cell_naming_lpid_zero() {
+    let (_file, pool) = store(4096, 34, FANOUT, 1).expect("a store");
+    let b = build(
+        &pool,
+        &leaf_shape(&[Cell {
+            key: ek(3, 5),
+            value: live(&[3]).expect("a value"),
+        }]),
+    )
+    .expect("leaf b");
+    let root = build_inner_over(&pool, &[(0, ek(3, 5))], b).expect("the root");
+    let steer = Steer::new();
+    let seen_pinned = Arc::new(AtomicBool::new(false));
+    let record: Arc<Mutex<Option<Option<Sqlstate>>>> = Arc::new(Mutex::new(None));
+    let poison: Arc<nucleus_store::poison::Poison> = Arc::clone(pool.poison());
+    let seen = Arc::clone(&seen_pinned);
+    let rec = Arc::clone(&record);
+    pool.set_hook(Some(Arc::new(move |point, at, _frame| {
+        if point == HookPoint::Pinned && at == lpid(root) {
+            seen.store(true, Ordering::SeqCst);
+        } else if point == HookPoint::Unpinned && at == lpid(root) && seen.load(Ordering::SeqCst) {
+            let mut record = lock(&rec);
+            if record.is_none() {
+                *record = Some(poison.class());
+            }
+        }
+    })));
+    let tree = BTree::at(&pool, root).with_hook(steer.hook());
+    let err = tree
+        .insert(&ek(2, 5), &live(&[2]).expect("a value"), 0)
+        .expect_err("an insert that routes to LPID 0");
+    assert!(matches!(err, StoreError::Corrupt(_)), "{err:?}");
+    assert_eq!(
+        *lock(&record),
+        Some(Some(Sqlstate::DataCorrupted)),
+        "the mark did not precede the root's release"
+    );
+    assert_eq!(pool.poison().class(), Some(Sqlstate::DataCorrupted));
+    assert!(
+        !steer
+            .log()
+            .iter()
+            .any(|e| matches!(e, TreeEvent::FirstMutation)),
+        "the failed insert mutated"
+    );
+    let later = tree.get(&ek(3, 5)).expect_err("get on a stopped store");
+    assert!(
+        matches!(later, StoreError::Stopped(Sqlstate::DataCorrupted)),
+        "{later:?}"
+    );
+}
+
+/// The writer refuses a cold child that no map entry holds (card A-4a-C's
+/// rework, the optional A-4a-C-F2 (d); §5.4 "What a pin finds": "a pin that
+/// finds a referenced LPID unmapped has found damage (XX001, §9.2)";
+/// §5.6 "Restart"): a root whose cell names an LPID that was never
+/// allocated. W4 finds the child not resident and restarts for it, as for
+/// any cold page; the restart's pin, made holding nothing, finds it
+/// unmapped. Pass: one restart, `ColdPage`, not mutated; `Corrupt`; the
+/// store poisoned with XX001. Mutant (the gate's sweep):
+/// COLD-UNMAPPED-NOT-DAMAGE (G30), which answers XX000.
+#[test]
+fn insert_refuses_an_unmapped_cold_child() {
+    let (_file, pool) = store(4096, 34, FANOUT, 1).expect("a store");
+    let unmapped = 50u64;
+    let b = build(
+        &pool,
+        &leaf_shape(&[Cell {
+            key: ek(3, 5),
+            value: live(&[3]).expect("a value"),
+        }]),
+    )
+    .expect("leaf b");
+    let root = build_inner_over(&pool, &[(unmapped, ek(3, 5))], b).expect("the root");
+    assert!(
+        pool.frame_of(lpid(unmapped)).expect("frame_of").is_none(),
+        "the named LPID is not resident"
+    );
+    let steer = Steer::new();
+    steer.restart_budget(4);
+    let tree = BTree::at(&pool, root).with_hook(steer.hook());
+    let err = tree
+        .insert(&ek(2, 5), &live(&[2]).expect("a value"), 0)
+        .expect_err("an insert that routes to an unmapped LPID");
+    assert!(matches!(err, StoreError::Corrupt(_)), "{err:?}");
+    let restarts: Vec<(RestartCause, bool)> = steer
+        .log()
+        .into_iter()
+        .filter_map(|e| match e {
+            TreeEvent::Restart { cause, mutated } => Some((cause, mutated)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        restarts,
+        vec![(RestartCause::ColdPage(lpid(unmapped)), false)],
+        "one restart, for the child the root names"
+    );
+    assert_eq!(pool.poison().class(), Some(Sqlstate::DataCorrupted));
+    let later = tree.get(&ek(3, 5)).expect_err("get on a stopped store");
+    assert!(
+        matches!(later, StoreError::Stopped(Sqlstate::DataCorrupted)),
+        "{later:?}"
+    );
 }

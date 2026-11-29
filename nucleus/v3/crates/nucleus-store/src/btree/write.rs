@@ -43,9 +43,11 @@
 //!   page being loaded waits with [`Pool::wait_settled`], holding the tree's
 //!   latches and no map latch. Tests `t_split_reserve_order`,
 //!   `t_alloc_restart_progress_no_free`, `split_waits_for_load_unlatched`
-//!   (card evidence for CREATE-WAIT-UNDER-MAPLEAF); mutants
-//!   ALLOC-READ-UNDER-P, ALLOC-NEW-MAPLEAF-IN-PLACE, DIRTY-MAPLEAF-UNDER-P,
-//!   CREATE-WAIT-UNDER-MAPLEAF.
+//!   (card evidence for CREATE-WAIT-UNDER-MAPLEAF),
+//!   `writer_restarts_on_cold_child` (card A-4a-C's rework: the cold child
+//!   is pinned holding nothing); mutants ALLOC-READ-UNDER-P,
+//!   ALLOC-NEW-MAPLEAF-IN-PLACE, DIRTY-MAPLEAF-UNDER-P,
+//!   CREATE-WAIT-UNDER-MAPLEAF, COLD-PAGE-PIN-UNDER-LATCH.
 //! - **The prune decides, the reservation precedes it** (§6.4 "Atomicity":
 //!   "The insert decides whether it splits from the prune's marks, before the
 //!   prune mutates"; "An insert that does not split reserves nothing"; §10.3:

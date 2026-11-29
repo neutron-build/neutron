@@ -16,8 +16,9 @@
 //!   first. Tests `create_exists_is_damage`, `create_restart_meets_poison`,
 //!   `restart_releases_its_latches_before_its_gate` (card A-4a-C's rework),
 //!   `insert_marks_before_releasing_a_damaged_child` (the same, with
-//!   `write.rs`'s W4); mutants POISON-AFTER-RELEASE,
-//!   RESTART-GATE-BEFORE-PATH, W4-SAFE-ON-A-LOCAL.
+//!   `write.rs`'s W4), `insert_refuses_a_cell_naming_lpid_zero` (the same);
+//!   mutants POISON-AFTER-RELEASE, RESTART-GATE-BEFORE-PATH,
+//!   W4-SAFE-ON-A-LOCAL.
 //! - **A restart only before the first mutation** (§5.6 "Restart": "An
 //!   operation restarts only before its first mutation; an LPID allocation
 //!   counts as one"; "After its first mutation an operation never restarts and
@@ -45,8 +46,10 @@
 //!   its retry's descent reaches or releases: at most `h + 2`"): the writer
 //!   drops the kept cold pin once its descent has latched a page at that depth
 //!   ([`Op::passed`]), and a restart for another cold page replaces it, so a
-//!   thread holds at most one. The reader's test is `reader_keeps_its_cold_pin`
-//!   (card A-4a-B's rework); the writer's is A-4a-C-F2 (a), not yet written.
+//!   thread holds at most one. Tests `reader_keeps_its_cold_pin` (card
+//!   A-4a-B's rework), `writer_restarts_on_cold_child` (card A-4a-C's
+//!   rework: at the cold child's first `Unpinned` it is latched); mutants
+//!   PASSED-NEVER, PASSED-DEPTH-LT, W4-PASSED-OFF.
 //! - **A restart for a frame reserves holding nothing** (§5.3: "with no
 //!   evictable frame it releases its latches and restarts"; §5.4: "A thread
 //!   that cannot pin a frame because every frame is pinned waits for an
@@ -61,11 +64,12 @@
 //!   referenced LPID unmapped has found damage (XX001, §9.2)"): the restart
 //!   releases the path's latches and the gate, then `pin_page`s the page with
 //!   [`Hold::nothing`], which may load or wait for a pending flip itself; an
-//!   unmapped LPID is `Corrupt`. The reader's test is
-//!   `reader_restarts_on_cold_child`; the writer's cold child is A-4a-C-F2
-//!   (a), which no test of this card drives (`t_alloc_restart_progress_no_free`
-//!   probes at its allocation's MapLeaf loads, its path being resident);
-//!   mutants COUPLING-EARLY-RELEASE's reads under a latch.
+//!   unmapped LPID is `Corrupt`. Tests `reader_restarts_on_cold_child` (the
+//!   reader's), `writer_restarts_on_cold_child` (card A-4a-C's rework: the
+//!   root is free at the load the restart publishes, and the kept pin holds
+//!   the page at `RestartPinned`), `insert_refuses_an_unmapped_cold_child`
+//!   (the same); mutants COLD-PAGE-PIN-UNDER-LATCH, COLDPAGE-NOT-KEPT,
+//!   COLD-UNMAPPED-NOT-DAMAGE, COUPLING-EARLY-RELEASE's reads under a latch.
 //! - **A cold MapLeaf of a page to dirty is pinned holding nothing** (§5.6
 //!   "Restart": "the operation pins it before its first mutation, reading a
 //!   cold one in place only where §5.3 lets it read, with no inner page's
