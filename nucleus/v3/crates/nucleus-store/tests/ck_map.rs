@@ -10,14 +10,17 @@
 //! pool) and compared field by field with an oracle written from S-STORE
 //! ([`EpochOracle`]).
 //!
-//! The race tests (9.4, 9.12 to 9.15) run on OS threads with A-3a's `Pauser`
-//! installed by `set_hook`, so every pause names what each party holds
-//! there. The controller records what it sees, releases every paused thread,
-//! joins, and only then asserts; while a thread is paused it calls the pool
-//! only in ways that cannot block on what that thread holds. When an event
-//! other than the expected one comes, it records it, releases all and joins.
-//! Every wait is on an event a hook or a thread sends; every bound is a
-//! count.
+//! The race tests (9.4, 9.12 to 9.15, 9.17, and the F1 races below) run on
+//! OS threads with A-3a's `Pauser` installed by `set_hook`, so every pause
+//! names what each party holds there. The controller records what it sees,
+//! releases every paused thread, joins, and only then asserts; while a
+//! thread is paused it calls the pool only in ways that cannot block on what
+//! that thread holds. When an event other than the expected one comes, it
+//! records it, releases all and joins. Every wait is on an event a hook or a
+//! thread sends; every bound is a count. Every hook this file installs is
+//! wrapped in `m4_budget`, the M4 step budget (A-3c-C-C-F2): once one
+//! MapLeaf's M4 has made more source looks than a correct one needs, the
+//! test fails, where a loop that restarts on nothing would else hang it.
 //!
 //! Mutants (the card's rows): TAKEN-NEVER, TOUCH-CHECK-DIRTY-ONLY,
 //! TAKEN-BEFORE-READ, SLOT-NO-RECHECK (`taken_rules`, `taken_after_read`);
@@ -31,7 +34,8 @@
 //! RECHECK-IGNORES-RECORD (`recheck_sees_record`); RECHECK-RECORD-FIRST
 //! (`recheck_order`); NULL-BASE-UNCHECKED (`null_base_rechecked`);
 //! PENDING-HOME-FREED (`pending_home_kept`); RECORD-AFTER-TAKE-ACCEPTED
-//! (`record_after_take_refused`).
+//! (`record_after_take_refused`); DRAIN-STOPS-AT-HOLE,
+//! STARTED-BEFORE-DRAIN (`drain_waits_for_inflight_victim`, amendment RW-1).
 //!
 //! Card evidence for the gate's sweep over the map phase (its category (8),
 //! a swapped `cr`/`ir` comparison in M4 (v), and its `≤ k`/`== k` tests):
@@ -40,19 +44,36 @@
 //! of `record_after_take_refused` (an LPID's record after the map phase
 //! began), and the image refs a MapInner or a MapLeaf keeps when the map
 //! phase does not write it (`map_phase_basic`, `map_inner_from_image_refs`).
+//! The drain's, from the sweep of the rework (M0): `drain_waits_for_inflight_victim`
+//! catches SM03 (the drain waits on nothing), SM04 (a drained frame pinned
+//! but never latched) and SI08 (the register not copied).
+//!
+//! A-3c-C-C-F1, the deterministic gaps of the gate's systematic sweep that
+//! the rework takes (verdict A-3c-C-C §11), each with the sweep mutants it
+//! kills: `record_at_leaf_edges` (a record for a MapLeaf's first and last
+//! LPID; SL05, SL06, SI17, SI18); `recheck_reserve_look` (the post-read
+//! re-check's reserve look alone; SS13); `e6_after_map_built` (an E6 after
+//! M5 frees a superseded record slot at once; SL09, SI09, SI10, SI12);
+//! `null_base_order` (the null base's re-check looks at the reserve before
+//! the list; SS18); `damaged_source_slot` (M4's `verify` on a damaged slot;
+//! SS26); `get_tail_after_sort` (`get`'s tail after the sort; SI19);
+//! `copy_predicate_two_images` (the predicate below `e − 1`; SP01);
+//! `full_level_two_root` (a level-2 MapInner with all its children walked;
+//! SW01). A-3c-C-C-F2 is the step budget, `m4_budget` (SS12, SS15 and SS25
+//! fail where they hung).
 
 mod buf_support;
 mod wb_support;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread;
 
 use buf_support::{Event, EventLog, NO_FRAME, NO_KEY, Pauser, SPOIL, spawn};
 use nucleus_store::StoreError;
 use nucleus_store::buf::{
-    EvictOutcome, FrameId, Hold, HookPoint, ImageKey, ImageMapRoot, PageKey, Pool, SlotHook,
+    EvictOutcome, FrameId, Hold, Hook, HookPoint, ImageKey, ImageMapRoot, PageKey, Pool, SlotHook,
     SlotUse,
 };
 use nucleus_store::map::MapGeometry;
@@ -238,6 +259,51 @@ fn home_intact(
     Ok(())
 }
 
+/// How many source looks one MapLeaf's M4 may make in one checkpoint
+/// (A-3c-C-C-F2; S-STORE §15 "The step budget"): a count, never a clock. A
+/// correct M4 leaves a MapLeaf after at most four (a frame at `k+1`, the
+/// copy looked for again, the frame again, a slot), and each further restart
+/// of its loop is an event another thread made, which a test places or does
+/// without. A build whose loop restarts on nothing looks for its source
+/// without end, and a controller that waits on an event would wait for none:
+/// past the budget the hook fails the test instead.
+const M4_BUDGET: usize = 8;
+
+/// The M4 step budget around `inner` (A-3c-C-C-F2; the model is A-3b-0's
+/// `hook_sweep_budget`): every firing reaches `inner`, and once one
+/// MapLeaf's M4 has fired `MapSourceFrame` or `MapSourceSlot` more than
+/// [`M4_BUDGET`] times, the hook panics, which fails the test. Both points
+/// fire holding nothing (no latch and no mutex of the pool), so the panic
+/// leaves nothing held; a checkpoint thread that panics there is joined by
+/// its controller. Every hook this file installs is wrapped in it.
+fn m4_budget(inner: Hook) -> Hook {
+    let looks: Arc<Mutex<HashMap<PageKey, usize>>> = Arc::default();
+    Arc::new(move |point, key, frame| {
+        if matches!(point, HookPoint::MapSourceFrame | HookPoint::MapSourceSlot) {
+            let mut looks = looks.lock().unwrap_or_else(PoisonError::into_inner);
+            let n = looks.entry(key).or_default();
+            *n += 1;
+            assert!(
+                *n <= M4_BUDGET,
+                "M4 of {key:?} made {n} source looks in one checkpoint, past the step budget of \
+                 {M4_BUDGET}: its loop restarts on nothing another thread did"
+            );
+        }
+        inner(point, key, frame);
+    })
+}
+
+/// S3's checkpoint ([`s1_checkpoint`]) under the M4 step budget, for a test
+/// whose checkpoint runs on the test's own thread (A-3c-C-C-F2). A test
+/// whose checkpoint runs on a thread of its own installs
+/// `m4_budget(pz.hook())` instead, so that the thread's pauses stay.
+fn checkpoint(pool: &Pool<WbFile, StdPrimitives>) -> Result<ImageMapRoot, StoreError> {
+    pool.set_hook(Some(m4_budget(Arc::new(|_, _, _| {}))));
+    let root = s1_checkpoint(pool);
+    pool.set_hook(None);
+    root
+}
+
 /// 9.1 `map_phase_basic` (card A-3c-C-C, Work 9; S-STORE §13 step 2: "each
 /// MapLeaf from its epoch-`k` content with the list's records for its
 /// entries applied, and each MapInner from its children's image refs"): two
@@ -252,7 +318,7 @@ fn map_phase_basic_case() -> Result<(), String> {
     let (file, pool) = ckpt_fixture::<StdPrimitives>(31, &[2, 6], &[1], false)?;
     s3_touch_leaves(&pool, &[0, 1]).map_err(said)?;
     let mut oracle = fixture_oracle(31, &[2, 6], &[1])?;
-    let root = s1_checkpoint(&pool).map_err(said)?;
+    let root = checkpoint(&pool).map_err(said)?;
     check_image(&file, root, &oracle, 1, &pool, 2)?;
     // Page 3 in epoch 2, under MapLeaf 0.
     touched_and_evicted(&pool, 3, 0xC3)?;
@@ -263,7 +329,7 @@ fn map_phase_basic_case() -> Result<(), String> {
     }
     oracle.flip();
     s3_touch_leaves(&pool, &[0]).map_err(said)?;
-    let root = s1_checkpoint(&pool).map_err(said)?;
+    let root = checkpoint(&pool).map_err(said)?;
     check_image(&file, root, &oracle, 2, &pool, 2)?;
     // MapLeafs 4..7 are unchanged since image 1, so the MapInner above them
     // is not written and "keeps its image ref, which image `k` names too".
@@ -290,7 +356,7 @@ fn image_refs_set() {
 fn image_refs_set_case() -> Result<(), String> {
     let (file, pool) = ckpt_fixture::<StdPrimitives>(31, &[2, 6], &[1], false)?;
     s3_touch_leaves(&pool, &[0, 1]).map_err(said)?;
-    let root = s1_checkpoint(&pool).map_err(said)?;
+    let root = checkpoint(&pool).map_err(said)?;
     // Every MapLeaf 0..7 has content epoch 1, so the map phase wrote each.
     for i in 0..8u64 {
         let (slot, epoch) =
@@ -387,7 +453,7 @@ fn taken_rules_case() -> Result<(), String> {
     // MapLeaf at content epoch 1 is `e − 2`: no copy either.
     {
         let (_file, pool) = ckpt_fixture::<StdPrimitives>(31, &[], &[], false)?;
-        s1_checkpoint(&pool).map_err(said)?;
+        checkpoint(&pool).map_err(said)?;
         if needs(&pool, mapleaf(0))? {
             return Err("MapLeaf 0 needs a copy after the map phase took it".into());
         }
@@ -416,7 +482,7 @@ fn taken_rules_case() -> Result<(), String> {
     // and no list open (E2′'s `taken` case).
     {
         let (_file, pool) = ckpt_fixture::<StdPrimitives>(31, &[], &[0], false)?;
-        s1_checkpoint(&pool).map_err(said)?;
+        checkpoint(&pool).map_err(said)?;
         let info = pool.image_map_info().map_err(said)?;
         if info.last_built != Some(1) {
             return Err(format!("last_built is {:?}, not image 1", info.last_built));
@@ -454,7 +520,7 @@ fn taken_after_read_case() -> Result<(), String> {
     let (file, pool) = ckpt_fixture::<StdPrimitives>(31, &[], &[], false)?;
     let oracle = fixture_oracle(31, &[], &[])?;
     let pz = Pauser::new();
-    pool.set_hook(Some(pz.hook()));
+    pool.set_hook(Some(m4_budget(pz.hook())));
     pz.pause_at(HookPoint::MapSourceSlot, mapleaf(3));
     let (first, freed, r_c) = thread::scope(|s| -> Result<_, String> {
         let c = spawn(s, &pz, "C", || s1_checkpoint(&pool).map_err(said));
@@ -542,7 +608,7 @@ fn map_dirty_mapleaf_home_case() -> Result<(), String> {
         return Err("the first flip gave an epoch other than 2".into());
     }
     oracle.flip();
-    let root = s1_checkpoint(&pool).map_err(said)?;
+    let root = checkpoint(&pool).map_err(said)?;
     check_image(&file, root, &oracle, 1, &pool, 1)?;
     // Epoch 2: page 2 pinned and touched, and left dirty in the pool. Its
     // adoption by checkpoint 2's data phase mutates MapLeaf 0 at content
@@ -556,7 +622,7 @@ fn map_dirty_mapleaf_home_case() -> Result<(), String> {
         return Err("the second flip gave an epoch other than 3".into());
     }
     oracle.flip();
-    let root = s1_checkpoint(&pool).map_err(said)?;
+    let root = checkpoint(&pool).map_err(said)?;
     let read = check_image(&file, root, &oracle, 2, &pool, 1)?;
     let want: BTreeMap<u64, u8> = [(1u64, 0x91u8), (2, 0x92)].into_iter().collect();
     if read.markers != want {
@@ -678,7 +744,7 @@ fn listed_home_kept_case() -> Result<(), String> {
     if pool.slot_use(s1).map_err(said)? != SlotUse::Used {
         return Err("the listed slot was freed before the map phase".into());
     }
-    s1_checkpoint(&pool).map_err(said)?;
+    checkpoint(&pool).map_err(said)?;
     if !released(&pool, &file, s1, 2)? {
         return Err("the map phase did not release the record's slot".into());
     }
@@ -731,7 +797,7 @@ fn one_record_case() -> Result<(), String> {
     if pool.latch_leaf_parent(2).map_err(said)?.leaf_ref().slot != s2 {
         return Err("MapLeaf 2's record does not name its current home".into());
     }
-    s1_checkpoint(&pool).map_err(said)?;
+    checkpoint(&pool).map_err(said)?;
     if !released(&pool, &file, s_m, 3)? {
         return Err("the record slot of the rewritten MapLeaf 3 was not released".into());
     }
@@ -795,7 +861,7 @@ fn two_record_case() -> Result<(), String> {
     if pool.latch_leaf_parent(2).map_err(said)?.leaf_ref().slot != s2 {
         return Err("MapLeaf 2's current home is not the §5.2 write's slot".into());
     }
-    s1_checkpoint(&pool).map_err(said)?;
+    checkpoint(&pool).map_err(said)?;
     if !released(&pool, &file, s_c, 2)? {
         return Err("the claimed copy's record slot was not released".into());
     }
@@ -857,7 +923,7 @@ fn two_releasable_case() -> Result<(), String> {
             "the claim's slot {s_c} is the §5.2 write's {s_a} or the home {s_b}"
         ));
     }
-    s1_checkpoint(&pool).map_err(said)?;
+    checkpoint(&pool).map_err(said)?;
     for slot in [s_c, s_a] {
         if !released(&pool, &file, slot, 2)? {
             return Err(format!("record slot {slot} of MapLeaf 2 was not released"));
@@ -896,7 +962,7 @@ fn root_image_moves_case() -> Result<(), String> {
             "the new root is not at level 3 with no image ref: {root_level_3:?}"
         ));
     }
-    let root = s1_checkpoint(&pool).map_err(said)?;
+    let root = checkpoint(&pool).map_err(said)?;
     let image_2_0 = pool.image_ref(2, 0).map_err(said)?;
     if root.level != 2 || root.root.is_null() || root.root != image_2_0 {
         return Err(format!(
@@ -910,14 +976,14 @@ fn root_image_moves_case() -> Result<(), String> {
     if s1_flip(&pool).map_err(said)? != 3 {
         return Err("the second flip gave an epoch other than 3".into());
     }
-    let root = s1_checkpoint(&pool).map_err(said)?;
+    let root = checkpoint(&pool).map_err(said)?;
     check_image(&file, root, &oracle, 2, &pool, 3)?;
     if pool.poison().class().is_some() {
         return Err("the store is poisoned (a)".into());
     }
     // (b) The level is added after checkpoint 1, in epoch 2.
     let (_file, pool) = ckpt_fixture::<StdPrimitives>(31, &[], &[], false)?;
-    let root = s1_checkpoint(&pool).map_err(said)?;
+    let root = checkpoint(&pool).map_err(said)?;
     let image1 = root.root;
     {
         let g = pool.gate_shared().map_err(said)?;
@@ -972,7 +1038,7 @@ fn map_inner_from_image_refs_case() -> Result<(), String> {
         return Err("the first flip gave an epoch other than 2".into());
     }
     oracle.flip();
-    let root = s1_checkpoint(&pool).map_err(said)?;
+    let root = checkpoint(&pool).map_err(said)?;
     check_image(&file, root, &oracle, 1, &pool, 1)?;
     // Epoch 2: M pinned and dropped, then evicted clean; X touched and
     // evicted, which loads M again and mutates it, taken by image 1, with no
@@ -985,7 +1051,7 @@ fn map_inner_from_image_refs_case() -> Result<(), String> {
         return Err("the second flip gave an epoch other than 3".into());
     }
     oracle.flip();
-    let root = s1_checkpoint(&pool).map_err(said)?;
+    let root = checkpoint(&pool).map_err(said)?;
     check_image(&file, root, &oracle, 2, &pool, 1)?;
     let m_image = pool.image_ref(0, 0).map_err(said)?;
     // Epoch 3: M stays resident and unchanged; Y touched and evicted.
@@ -995,7 +1061,7 @@ fn map_inner_from_image_refs_case() -> Result<(), String> {
         return Err("the third flip gave an epoch other than 4".into());
     }
     oracle.flip();
-    let root = s1_checkpoint(&pool).map_err(said)?;
+    let root = checkpoint(&pool).map_err(said)?;
     let read = check_image(&file, root, &oracle, 3, &pool, 1)?;
     // "image 3 writes N and P, not M": M's content epoch is below `k` and no
     // record names an entry of it, so it is not written and keeps its image
@@ -1039,7 +1105,7 @@ fn map_refuses_after_abandon() {
 /// from the refusal the clause makes.
 fn map_refuses_after_abandon_case() -> Result<(), String> {
     let (_file, pool) = ckpt_fixture::<StdPrimitives>(31, &[], &[], false)?;
-    let first = s1_checkpoint(&pool).map_err(said)?;
+    let first = checkpoint(&pool).map_err(said)?;
     if first.image != 1 || first.root.is_null() {
         return Err(format!("image 1 was not built: {first:?}"));
     }
@@ -1055,7 +1121,7 @@ fn map_refuses_after_abandon_case() -> Result<(), String> {
     if !pool.image_map_info().map_err(said)?.abandoned {
         return Err("the second flip over an open, empty list did not abandon image 2".into());
     }
-    let refused = s1_checkpoint(&pool);
+    let refused = checkpoint(&pool);
     if !matches!(refused, Err(StoreError::Internal(_)))
         || refused.as_ref().err().map(|e| e.sqlstate()) != Some(Sqlstate::InternalError)
     {
@@ -1099,7 +1165,7 @@ fn recheck_fixture() -> Result<RecheckFixture, String> {
         return Err("the first flip gave an epoch other than 2".into());
     }
     oracle.flip();
-    s1_checkpoint(&pool).map_err(said)?;
+    checkpoint(&pool).map_err(said)?;
     touched_and_evicted(&pool, 1, 0xB1)?;
     oracle.wrote(1, 0xB1);
     evict_out(&pool, mapleaf(0)).map_err(said)?;
@@ -1176,7 +1242,7 @@ fn recheck_order() {
 fn recheck_case(y_first: bool) -> Result<(), String> {
     let (file, pool, mut oracle) = recheck_fixture()?;
     let pz = Pauser::new();
-    pool.set_hook(Some(pz.hook()));
+    pool.set_hook(Some(m4_budget(pz.hook())));
     pz.pause_at(HookPoint::MapSourceFrame, mapleaf(0));
     let (first, note, r_c, r_y) = thread::scope(|s| -> Result<_, String> {
         let c = spawn(s, &pz, "C", || s1_checkpoint(&pool).map_err(said));
@@ -1335,7 +1401,7 @@ fn null_base_rechecked_case() -> Result<(), String> {
     let oracle = fixture_oracle(31, &[], &[])?;
     let (file, pool) = null_base_fixture()?;
     let pz = Pauser::new();
-    pool.set_hook(Some(pz.hook()));
+    pool.set_hook(Some(m4_budget(pz.hook())));
     pz.pause_at(HookPoint::MapSourceFrame, mapleaf(3));
     let (first, note, r_c, r_y) = thread::scope(|s| -> Result<_, String> {
         let c = spawn(s, &pz, "C", || s1_checkpoint(&pool).map_err(said));
@@ -1439,7 +1505,7 @@ fn pending_home_kept() {
 fn pending_home_kept_case() -> Result<(), String> {
     let (_file, pool) = ckpt_fixture::<StdPrimitives>(31, &[], &[2], false)?;
     let pz = Pauser::new();
-    pool.set_hook(Some(pz.hook()));
+    pool.set_hook(Some(m4_budget(pz.hook())));
     pz.pause_at(HookPoint::MapLeafRefSetting, mapleaf(2));
     let (first, r_e, r_c, s1) = thread::scope(|s| -> Result<_, String> {
         let e = spawn(s, &pz, "E", || {
@@ -1555,7 +1621,7 @@ struct Forged {
 fn record_after_take_refused_case(key: ImageKey) -> Result<(), String> {
     let (_file, pool) = ckpt_fixture::<StdPrimitives>(31, &[], &[], false)?;
     let pz = Pauser::new();
-    pool.set_hook(Some(pz.hook()));
+    pool.set_hook(Some(m4_budget(pz.hook())));
     let (go_tx, go_rx) = mpsc::channel::<()>();
     let go_rx = Mutex::new(go_rx);
     let armed = AtomicBool::new(true);
@@ -1672,7 +1738,7 @@ fn drain_hole_case() -> Result<(), String> {
         probe.deregister(FrameId(7)).map_err(said)?;
     }
     let log = EventLog::new();
-    pool.set_hook(Some(log.hook()));
+    pool.set_hook(Some(m4_budget(log.hook())));
     let r = s1_checkpoint(&pool);
     pool.set_hook(None);
     let waits: Vec<(PageKey, FrameId)> = log
@@ -1733,7 +1799,7 @@ fn drain_victim_case() -> Result<(), String> {
     let oracle = fixture_oracle(31, &[2, 6], &[])?;
     let f_b = frame_of(&pool, lpid(6)).map_err(said)?;
     let pz = Pauser::new();
-    pool.set_hook(Some(pz.hook()));
+    pool.set_hook(Some(m4_budget(pz.hook())));
     pz.pause_at(HookPoint::VictimWritten, lpid(2));
     pz.pause_at(HookPoint::VictimWritten, lpid(6));
     pz.report(HookPoint::MapPhaseStarted, NO_KEY);
@@ -1906,7 +1972,7 @@ fn newer_current_home() {
 fn newer_current_home_case() -> Result<(), String> {
     let (file, pool) = ckpt_fixture::<StdPrimitives>(31, &[], &[], false)?;
     let mut oracle = fixture_oracle(31, &[], &[])?;
-    let root = s1_checkpoint(&pool).map_err(said)?;
+    let root = checkpoint(&pool).map_err(said)?;
     check_image(&file, root, &oracle, 1, &pool, 2)?;
     let ir = pool.image_ref(0, 0).map_err(said)?;
     // Epoch 2: page 1 rewritten and evicted, which mutates MapLeaf 0 (taken
@@ -1928,7 +1994,7 @@ fn newer_current_home_case() -> Result<(), String> {
         return Err("the second flip gave an epoch other than 3".into());
     }
     oracle.flip();
-    let root = s1_checkpoint(&pool).map_err(said)?;
+    let root = checkpoint(&pool).map_err(said)?;
     let read = check_image(&file, root, &oracle, 2, &pool, 2)?;
     if read.markers.get(&1) != Some(&0xA1) {
         return Err(format!(
@@ -1961,7 +2027,7 @@ fn empty_image_root_case() -> Result<(), String> {
         return Err("the flip gave an epoch other than 2".into());
     }
     oracle.flip();
-    let root = s1_checkpoint(&pool).map_err(said)?;
+    let root = checkpoint(&pool).map_err(said)?;
     let read = check_image(&file, root, &oracle, 1, &pool, 1)?;
     if !read.mapped.is_empty() || read.map_pages != 1 {
         return Err(format!(
@@ -2016,9 +2082,11 @@ fn record_at_leaf_edges_case() -> Result<(), String> {
             "the list before the map phase is {list:?}, not image 1's with the two records"
         ));
     }
-    let root = pool
-        .step2_map()
-        .map_err(|e| format!("the map phase: {e}"))?;
+    // The map phase alone, under the M4 step budget.
+    pool.set_hook(Some(m4_budget(Arc::new(|_, _, _| {}))));
+    let root = pool.step2_map();
+    pool.set_hook(None);
+    let root = root.map_err(|e| format!("the map phase: {e}"))?;
     let read = check_image(&file, root, &oracle, 1, &pool, 2)?;
     let edges = [
         read.markers.get(&8).copied(),
@@ -2056,7 +2124,7 @@ fn recheck_reserve_look() {
 fn recheck_reserve_look_case() -> Result<(), String> {
     let (file, pool, mut oracle) = recheck_fixture()?;
     let pz = Pauser::new();
-    pool.set_hook(Some(pz.hook()));
+    pool.set_hook(Some(m4_budget(pz.hook())));
     pz.pause_at(HookPoint::MapSourceFrame, mapleaf(0));
     let (first, r_c) = thread::scope(|s| -> Result<_, String> {
         let c = spawn(s, &pz, "C", || s1_checkpoint(&pool).map_err(said));
@@ -2146,7 +2214,7 @@ fn e6_after_map_built_case() -> Result<(), String> {
     // from its frame.
     drop(pin(&pool, mapleaf(2), &Hold::nothing()).map_err(said)?);
     let pz = Pauser::new();
-    pool.set_hook(Some(pz.hook()));
+    pool.set_hook(Some(m4_budget(pz.hook())));
     pz.pause_at(HookPoint::MapBuilt, mapleaf(2));
     let (built, freed, out, r_c) = thread::scope(|s| -> Result<_, String> {
         let c = spawn(s, &pz, "C", || s1_checkpoint(&pool).map_err(said));
@@ -2229,7 +2297,7 @@ fn null_base_order_case() -> Result<(), String> {
     let oracle = fixture_oracle(31, &[], &[])?;
     let (file, pool) = null_base_fixture()?;
     let pz = Pauser::new();
-    pool.set_hook(Some(pz.hook()));
+    pool.set_hook(Some(m4_budget(pz.hook())));
     pz.pause_at(HookPoint::MapSourceFrame, mapleaf(3));
     let (first, looked, queued, r_c, r_y) = thread::scope(|s| -> Result<_, String> {
         let c = spawn(s, &pz, "C", || s1_checkpoint(&pool).map_err(said));
@@ -2346,7 +2414,7 @@ fn damaged_source_slot_case() -> Result<(), String> {
         return Err("byte SPOIL of MapLeaf 3's home is not zero".into());
     }
     file.poke(h3.slot * PS64 + spoil, &[0xFF]).map_err(said)?;
-    let refused = s1_checkpoint(&pool);
+    let refused = checkpoint(&pool);
     if !is_corrupt(&refused) {
         return Err(format!(
             "the checkpoint over a damaged source slot gave {refused:?}, not XX001"
@@ -2399,7 +2467,7 @@ fn recheck_fixture_dirty() -> Result<RecheckFixture, String> {
         return Err("the first flip gave an epoch other than 2".into());
     }
     oracle.flip();
-    s1_checkpoint(&pool).map_err(said)?;
+    checkpoint(&pool).map_err(said)?;
     touched_and_evicted(&pool, 1, 0xB1)?;
     oracle.wrote(1, 0xB1);
     evict_out(&pool, mapleaf(0)).map_err(said)?;
@@ -2433,7 +2501,7 @@ fn get_tail_after_sort_case() -> Result<(), String> {
         ));
     }
     let pz = Pauser::new();
-    pool.set_hook(Some(pz.hook()));
+    pool.set_hook(Some(m4_budget(pz.hook())));
     pz.pause_at(HookPoint::MapSourceFrame, mapleaf(0));
     let (first, note, sorted, r_c, r_y) = thread::scope(|s| -> Result<_, String> {
         let c = spawn(s, &pz, "C", || s1_checkpoint(&pool).map_err(said));
@@ -2540,7 +2608,7 @@ fn copy_predicate_two_images() {
 /// `copy_predicate_two_images`'s body.
 fn copy_predicate_two_images_case() -> Result<(), String> {
     let (_file, pool) = ckpt_fixture::<StdPrimitives>(31, &[], &[], false)?;
-    let root = s1_checkpoint(&pool).map_err(said)?;
+    let root = checkpoint(&pool).map_err(said)?;
     if root.image != 1 {
         return Err(format!("the first checkpoint built image {}", root.image));
     }
@@ -2549,7 +2617,7 @@ fn copy_predicate_two_images_case() -> Result<(), String> {
     if s1_flip(&pool).map_err(said)? != 3 {
         return Err("the second flip gave an epoch other than 3".into());
     }
-    let root = s1_checkpoint(&pool).map_err(said)?;
+    let root = checkpoint(&pool).map_err(said)?;
     if root.image != 2 {
         return Err(format!("the second checkpoint built image {}", root.image));
     }
@@ -2610,7 +2678,7 @@ fn full_level_two_root_case() -> Result<(), String> {
         return Err("the flip gave an epoch other than 2".into());
     }
     oracle.flip();
-    let root = s1_checkpoint(&pool).map_err(said)?;
+    let root = checkpoint(&pool).map_err(said)?;
     let read = check_image(&file, root, &oracle, 1, &pool, 2)?;
     if read.map_pages != 21 {
         return Err(format!(
