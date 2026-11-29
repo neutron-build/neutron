@@ -49,7 +49,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 
-use buf_support::{Event, EventLog, NO_FRAME, NO_KEY, Pauser, spawn};
+use buf_support::{Event, EventLog, NO_FRAME, NO_KEY, Pauser, SPOIL, spawn};
 use nucleus_store::StoreError;
 use nucleus_store::buf::{
     EvictOutcome, FrameId, Hold, HookPoint, ImageKey, ImageMapRoot, PageKey, Pool, SlotHook,
@@ -1968,6 +1968,663 @@ fn empty_image_root_case() -> Result<(), String> {
             "image 1 maps {:?} with {} map pages",
             read.mapped, read.map_pages
         ));
+    }
+    if pool.poison().class().is_some() {
+        return Err("the store is poisoned".into());
+    }
+    Ok(())
+}
+
+// ---- A-3c-C-C-F1: the deterministic gaps of the gate's systematic sweep,
+// taken by the rework (verdict A-3c-C-C §11). Each names the sweep mutants
+// it kills. ----
+
+/// Whether `r` is `StoreError::Corrupt`, XX001 (§3.3).
+fn is_corrupt<T>(r: &Result<T, StoreError>) -> bool {
+    matches!(r, Err(StoreError::Corrupt(_)))
+        && r.as_ref().err().map(|e| e.sqlstate()) == Some(Sqlstate::DataCorrupted)
+}
+
+/// F1 (a): a record for a MapLeaf's first and last LPID is applied and read
+/// back through S2 (§13 step 2: "each MapLeaf from its epoch-`k` content
+/// with the list's records for its entries applied"). MapLeaf 2 maps LPIDs
+/// 8..11; its first and last, 8 and 11, are dirty at the flip, so the data
+/// phase writes and lists both, and the map phase applies both records.
+/// Every other read-back record of this file's tests is an interior one, so
+/// a bound of `lpid_records` moved by one lost nothing. Sweep mutants SL05,
+/// SL06, SI17, SI18.
+#[test]
+fn record_at_leaf_edges() {
+    record_at_leaf_edges_case().unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// `record_at_leaf_edges`'s body.
+fn record_at_leaf_edges_case() -> Result<(), String> {
+    let (file, pool) = ckpt_fixture::<StdPrimitives>(31, &[8, 11], &[], false)?;
+    s3_touch_leaves(&pool, &[2]).map_err(said)?;
+    let oracle = fixture_oracle(31, &[8, 11], &[])?;
+    let phase = pool.step2_data().map_err(said)?;
+    if (phase.written, phase.adopted, phase.copies_written) != (2, 2, 0) {
+        return Err(format!(
+            "the data phase wrote, adopted and copied {:?}, not pages 8 and 11 and nothing else",
+            phase
+        ));
+    }
+    let list = pool.image_list_info().map_err(said)?;
+    if (list.image, list.records, list.in_flight) != (Some(1), 2, 0) {
+        return Err(format!(
+            "the list before the map phase is {list:?}, not image 1's with the two records"
+        ));
+    }
+    let root = pool
+        .step2_map()
+        .map_err(|e| format!("the map phase: {e}"))?;
+    let read = check_image(&file, root, &oracle, 1, &pool, 2)?;
+    let edges = [
+        read.markers.get(&8).copied(),
+        read.markers.get(&11).copied(),
+    ];
+    if edges != [Some(0x88), Some(0x8B)] {
+        return Err(format!(
+            "MapLeaf 2's first and last LPIDs read {edges:?}, not their records' markers 0x88 \
+             and 0x8B"
+        ));
+    }
+    if pool.poison().class().is_some() {
+        return Err("the store is poisoned".into());
+    }
+    Ok(())
+}
+
+/// F1 (b): the post-read re-check's reserve look alone finds a copy
+/// (S-STORE 7.26 §13 step 2: "the reserve before the list, since a claim
+/// appends its record before it leaves the index"; the re-check's first
+/// look). `recheck_sees_record`'s form with no claim: X copies MapLeaf 0
+/// after C's look for a copy, and the copy stays in the reserve, claimed by
+/// nobody; C chose MapLeaf 0's image ref, and the re-check's look at the
+/// reserve must send C back to (i), so X's copy is MapLeaf 0's source and
+/// page 1 reads its epoch-2 marker. A re-check that skips the reserve builds
+/// the MapLeaf from the image ref, leaves it unwritten, and leaves the copy
+/// in the reserve. Sweep mutant SS13.
+#[test]
+fn recheck_reserve_look() {
+    recheck_reserve_look_case().unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// `recheck_reserve_look`'s controller: C paused after its first look for a
+/// copy of MapLeaf 0; X's steps; then C runs to its end.
+fn recheck_reserve_look_case() -> Result<(), String> {
+    let (file, pool, mut oracle) = recheck_fixture()?;
+    let pz = Pauser::new();
+    pool.set_hook(Some(pz.hook()));
+    pz.pause_at(HookPoint::MapSourceFrame, mapleaf(0));
+    let (first, r_c) = thread::scope(|s| -> Result<_, String> {
+        let c = spawn(s, &pz, "C", || s1_checkpoint(&pool).map_err(said));
+        let first = pz.next_event();
+        if !arrived(&first, HookPoint::MapSourceFrame, mapleaf(0)) {
+            pz.release_all();
+            return Ok((first, c.join()));
+        }
+        // C has looked for a copy once and holds nothing: X's steps. The
+        // copy is claimed by no one.
+        if let Err(e) = recheck_x(&pool) {
+            pz.release_all();
+            return Err(format!("X's steps: {e:?}"));
+        }
+        oracle.wrote(2, 0xC2);
+        if pool
+            .reserve_find(ImageKey::map(0, 0))
+            .map_err(said)?
+            .is_none()
+        {
+            pz.release_all();
+            return Err("X's copy of MapLeaf 0 is not in the reserve".into());
+        }
+        // C's pause is released here; every pause it meets after is released
+        // as it arrives, until it ends.
+        pz.release(HookPoint::MapSourceFrame, mapleaf(0));
+        release_until_c_done(&pz);
+        Ok((first, c.join()))
+    })?;
+    if !arrived(&first, HookPoint::MapSourceFrame, mapleaf(0)) {
+        return Err(format!("C's first event was {first:?}"));
+    }
+    let root = joined(r_c)?.map_err(|e| format!("C's checkpoint: {e}"))?;
+    let read = check_image(&file, root, &oracle, 2, &pool, 2)?;
+    if read.markers.get(&1) != Some(&0xB1) {
+        return Err(format!(
+            "page 1's marker is {:?}, not 0xB1: C did not take the copy X made after its look",
+            read.markers.get(&1)
+        ));
+    }
+    if pool
+        .reserve_find(ImageKey::map(0, 0))
+        .map_err(said)?
+        .is_some()
+    {
+        return Err("a copy of MapLeaf 0 is left in the reserve after the map phase".into());
+    }
+    if pool.poison().class().is_some() {
+        return Err("the store is poisoned".into());
+    }
+    Ok(())
+}
+
+/// F1 (c): OP-C3's other order. An E6 that supersedes a record slot after
+/// M5 built the MapLeaf frees it at once (§4.4's last paragraph: "an
+/// eviction home of a MapLeaf that no image-record list names, whatever
+/// epoch its ref carries"; `names` answers "listed" only until the map
+/// phase built the MapLeaf). MapLeaf 2's home is the slot of its §5.2
+/// record, which E6 made its ref; C's M5 builds MapLeaf 2 and passes that
+/// record over, since it is the current home; C is paused at its `MapBuilt`,
+/// before the next page's mark, and X's eviction of MapLeaf 2 supersedes the
+/// home. The slot must be `Free` at once; a build that drops the mark, or
+/// reads it strictly, keeps it until a reopen (a leak). Sweep mutants SL09,
+/// SI09, SI10, SI12.
+#[test]
+fn e6_after_map_built() {
+    e6_after_map_built_case().unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// `e6_after_map_built`'s controller: E is the previous-epoch eviction of
+/// MapLeaf 2; C the checkpoint, paused at M5's `MapBuilt` for MapLeaf 2; X
+/// the eviction that supersedes the listed home.
+fn e6_after_map_built_case() -> Result<(), String> {
+    let mut oracle = fixture_oracle(31, &[], &[2])?;
+    let (file, pool) = ckpt_fixture::<StdPrimitives>(31, &[], &[2], false)?;
+    // The record, pending until E6 sets the ref: then the slot is MapLeaf
+    // 2's current home and the list's record both.
+    evict_out(&pool, mapleaf(2)).map_err(said)?;
+    let s1 = pool
+        .image_record(ImageKey::map(0, 2))
+        .map_err(said)?
+        .ok_or("the previous-epoch write left no record")?;
+    if pool.latch_leaf_parent(2).map_err(said)?.leaf_ref() != s1 {
+        return Err("E6 did not make the record's slot MapLeaf 2's home".into());
+    }
+    // MapLeaf 2 resident, clean at content epoch 1: C's M4 (ii) reads it
+    // from its frame.
+    drop(pin(&pool, mapleaf(2), &Hold::nothing()).map_err(said)?);
+    let pz = Pauser::new();
+    pool.set_hook(Some(pz.hook()));
+    pz.pause_at(HookPoint::MapBuilt, mapleaf(2));
+    let (built, freed, out, r_c) = thread::scope(|s| -> Result<_, String> {
+        let c = spawn(s, &pz, "C", || s1_checkpoint(&pool).map_err(said));
+        let built = pz.next_event();
+        if !arrived(&built, HookPoint::MapBuilt, mapleaf(2)) {
+            pz.release_all();
+            return Ok((built, false, Ok(()), c.join()));
+        }
+        // M5 wrote MapLeaf 2 and marked it built; the record's slot, the
+        // current home, was kept. C holds nothing: X mutates the MapLeaf
+        // (taken, so the touch check goes on) and evicts it.
+        let x = touched_and_evicted(&pool, 9, 0x99).and_then(|()| match evict(&pool, mapleaf(2)) {
+            Ok(EvictOutcome::Obtained(_)) => Ok(()),
+            Ok(other) => Err(format!("the eviction gave {other:?}")),
+            Err(e) => Err(said(e)),
+        });
+        if let Err(e) = x {
+            pz.release_all();
+            return Ok((built, false, Err(e), c.join()));
+        }
+        oracle.wrote(9, 0x99);
+        let freed = pool.slot_use(s1.slot).map_err(said)? == SlotUse::Free;
+        // C's pause is released here; every pause it meets after is released
+        // as it arrives, until it ends.
+        pz.release(HookPoint::MapBuilt, mapleaf(2));
+        release_until_c_done(&pz);
+        Ok((built, freed, Ok(()), c.join()))
+    })?;
+    if !arrived(&built, HookPoint::MapBuilt, mapleaf(2)) {
+        return Err(format!("C's first event was {built:?}"));
+    }
+    out?;
+    if !freed {
+        return Err(format!(
+            "slot {}, a record's slot the map phase built MapLeaf 2 over, was kept by the E6 \
+             after M5",
+            s1.slot
+        ));
+    }
+    let root = joined(r_c)?.map_err(|e| format!("C's checkpoint: {e}"))?;
+    if !released(&pool, &file, s1.slot, 2)? {
+        return Err("the record's slot is `Used` after the checkpoint".into());
+    }
+    // Image 1 is whole: page 9 at its epoch-1 marker, not X's epoch-2 one.
+    let read = check_image(&file, root, &oracle, 1, &pool, 2)?;
+    if read.markers.get(&9) != Some(&0x42) {
+        return Err(format!(
+            "page 9's marker is {:?}, not 0x42",
+            read.markers.get(&9)
+        ));
+    }
+    if pool.poison().class().is_some() {
+        return Err("the store is poisoned".into());
+    }
+    Ok(())
+}
+
+/// F1 (d): the null base's re-check order (S-STORE 7.26 §13 step 2's order,
+/// the reserve then the list, made "in the hold of the latch that chose").
+/// `recheck_order`'s form on `null_base_rechecked`'s fixture: C's null base
+/// for MapLeaf 3 is re-checked while Y's claim of its copy is paused before
+/// the append (the copy `Claiming`: in the index, in no record). C's first
+/// look must be the reserve's, which finds the copy and sends C to (i),
+/// where it queues on the copy's latch: Y is released there, at C's
+/// `LatchQueued`, and its record is the base C then reads. A re-check that
+/// looks at the list first meets neither, fires `MapRecheckLooked`, and Y,
+/// released there, leaves the index before the reserve is looked at: C then
+/// takes MapLeaf 3 as having no epoch-`k` content, and image 1 loses pages
+/// 12–15. Sweep mutant SS18.
+#[test]
+fn null_base_order() {
+    null_base_order_case().unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// `null_base_order`'s controller: Y is released at C's `MapRecheckLooked`
+/// or `LatchQueued` on the copy's frame, whichever comes first, or at C's
+/// having passed MapLeaf 3 (a pause at `MapBuilt` of MapLeaf 4), so that a
+/// build which reaches none fails instead of hanging.
+fn null_base_order_case() -> Result<(), String> {
+    let oracle = fixture_oracle(31, &[], &[])?;
+    let (file, pool) = null_base_fixture()?;
+    let pz = Pauser::new();
+    pool.set_hook(Some(pz.hook()));
+    pz.pause_at(HookPoint::MapSourceFrame, mapleaf(3));
+    let (first, looked, queued, r_c, r_y) = thread::scope(|s| -> Result<_, String> {
+        let c = spawn(s, &pz, "C", || s1_checkpoint(&pool).map_err(said));
+        let first = pz.next_event();
+        if !arrived(&first, HookPoint::MapSourceFrame, mapleaf(3)) {
+            pz.release_all();
+            return Ok((first, false, false, c.join(), Ok(Ok(()))));
+        }
+        // X loads MapLeaf 3, copies it and evicts it after touching page 13:
+        // its home moves to epoch 2, and the MapLeaf has no base.
+        let h3 = pool.latch_leaf_parent(3).map_err(said)?.leaf_ref().slot;
+        s3_touch_leaves(&pool, &[3]).map_err(said)?;
+        touched_and_evicted(&pool, 13, 0xCD)?;
+        evict_out(&pool, mapleaf(3)).map_err(said)?;
+        if pool.slot_use(h3).map_err(said)? != SlotUse::Free {
+            pz.release_all();
+            return Err("h3, unlisted, was not freed".into());
+        }
+        // Y: MapLeafs 4..7 copied, the reserve full; MapLeaf 8's first touch
+        // claims MapLeaf 3's copy, the oldest, paused before its append.
+        pz.pause_at(HookPoint::ClaimWritten, mapleaf(3));
+        let y = spawn(s, &pz, "Y", || {
+            for i in 4..=8u64 {
+                first_touch(&pool, mapleaf(i), 0).map_err(said)?;
+            }
+            Ok::<(), String>(())
+        });
+        let claimed = pz.next_event();
+        if !arrived(&claimed, HookPoint::ClaimWritten, mapleaf(3)) {
+            pz.release_all();
+            return Ok((first, false, false, c.join(), y.join()));
+        }
+        // Y holds the copy's latch and MapLeaf 8's, before its append.
+        pz.pause_at(HookPoint::MapRecheckLooked, mapleaf(3));
+        pz.pause_at(HookPoint::LatchQueued, mapleaf(3));
+        pz.pause_at(HookPoint::MapBuilt, mapleaf(4));
+        pz.release(HookPoint::MapSourceFrame, mapleaf(3));
+        let next = pz.next_event();
+        let looked = arrived(&next, HookPoint::MapRecheckLooked, mapleaf(3));
+        let queued = arrived(&next, HookPoint::LatchQueued, mapleaf(3));
+        let passed = arrived(&next, HookPoint::MapBuilt, mapleaf(4));
+        if !looked && !queued && !passed {
+            pz.release_all();
+            return Ok((first, false, false, c.join(), y.join()));
+        }
+        // Y is released at whichever came first, and ends before C goes on.
+        pz.release(HookPoint::ClaimWritten, mapleaf(3));
+        let r_y = y.join();
+        pz.release(HookPoint::MapRecheckLooked, mapleaf(3));
+        pz.release(HookPoint::LatchQueued, mapleaf(3));
+        pz.release(HookPoint::MapBuilt, mapleaf(4));
+        release_until_c_done(&pz);
+        Ok((first, looked, queued, c.join(), r_y))
+    })?;
+    if !arrived(&first, HookPoint::MapSourceFrame, mapleaf(3)) {
+        return Err(format!("C's first event was {first:?}"));
+    }
+    joined(r_y)??;
+    if !queued {
+        return Err(format!(
+            "C's null base's re-check queued on no copy{}: its reserve look was not first",
+            if looked {
+                " and fired MapRecheckLooked first"
+            } else {
+                ""
+            }
+        ));
+    }
+    let root = joined(r_c)?.map_err(|e| format!("C's checkpoint: {e}"))?;
+    let read = check_image(&file, root, &oracle, 1, &pool, 2)?;
+    for x in 12..=15u64 {
+        if !read.mapped.contains(&x) {
+            return Err(format!("image 1 does not map page {x}"));
+        }
+    }
+    if read.markers.get(&13) != Some(&0x1D) {
+        return Err(format!(
+            "page 13's marker is {:?}, not 0x1D",
+            read.markers.get(&13)
+        ));
+    }
+    if pool.poison().class().is_some() {
+        return Err("the store is poisoned".into());
+    }
+    Ok(())
+}
+
+/// F1 (e): a source slot damaged with `WbFile::poke` (§3.3, I-INTEGRITY:
+/// "the bytes are never served"). The map phase reads a MapLeaf's epoch-`k`
+/// home through the page file and `page::verify`s it with its position's id
+/// before M5 builds from it. MapLeaf 3's home, written by an eviction and
+/// named by no image, is the map phase's source; a byte of its body is
+/// spoiled, so its CRC no longer matches. `step2_map` answers XX001
+/// (`DataCorrupted`) and poisons: a checkpoint step's error. A map phase
+/// that drops the `verify` builds image 1 from the damaged bytes. Sweep
+/// mutant SS26.
+#[test]
+fn damaged_source_slot() {
+    damaged_source_slot_case().unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// `damaged_source_slot`'s body.
+fn damaged_source_slot_case() -> Result<(), String> {
+    let (file, pool) = ckpt_fixture::<StdPrimitives>(31, &[], &[], false)?;
+    let h3 = pool.latch_leaf_parent(3).map_err(said)?.leaf_ref();
+    if h3.epoch != 1 || h3.slot == 0 || !pool.image_ref(0, 3).map_err(said)?.is_null() {
+        return Err(format!(
+            "MapLeaf 3's home is {h3:?}: not an eviction home at epoch 1 with no image ref"
+        ));
+    }
+    let spoil = u64::try_from(SPOIL).map_err(|_| "SPOIL past u64")?;
+    let whole = slot_bytes(&file, h3.slot)?;
+    if whole.get(SPOIL) != Some(&0) {
+        return Err("byte SPOIL of MapLeaf 3's home is not zero".into());
+    }
+    file.poke(h3.slot * PS64 + spoil, &[0xFF]).map_err(said)?;
+    let refused = s1_checkpoint(&pool);
+    if !is_corrupt(&refused) {
+        return Err(format!(
+            "the checkpoint over a damaged source slot gave {refused:?}, not XX001"
+        ));
+    }
+    if pool.poison().class() != Some(Sqlstate::DataCorrupted) {
+        return Err(format!(
+            "the damage did not poison as data corruption: {:?}",
+            pool.poison().class()
+        ));
+    }
+    Ok(())
+}
+
+/// F1 (f): `get`'s tail after the sort (Work 2's M1: "`get` searches the
+/// sorted prefix by binary search and the tail by a scan"). In every other
+/// test that appends during the map phase the list is empty at M1, so the
+/// sorted prefix is empty too and `get` walks the index. Here a page is
+/// dirty at the flip, the data phase lists it, and Y's claim appends
+/// MapLeaf 0's record into the tail; C's choice finds no record and its
+/// re-check finds Y's, so the copy X made after C's look is not MapLeaf 0's
+/// source but Y's record is: page 1 reads its epoch-2 marker. A `get` that
+/// skips the tail misses Y's record, and C builds MapLeaf 0 from its image
+/// ref and writes it not. Sweep mutant SI19.
+#[test]
+fn get_tail_after_sort() {
+    get_tail_after_sort_case().unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// The fixture of `get_tail_after_sort`: `recheck_fixture`'s, with page 20
+/// dirty at the flip that opens image 2. It is under MapLeaf 5, which no
+/// step of that fixture mutates in epoch 2, so the MapLeaf is at content
+/// epoch 1, `e − 2` at the flip, and the data phase's adoption of the page
+/// needs no copy of it. The pool, its file and the oracle.
+fn recheck_fixture_dirty() -> Result<RecheckFixture, String> {
+    if min_f(2) != 32 {
+        return Err("F_min(2) is not 32".into());
+    }
+    let (file, pool) = wb_pool::<StdPrimitives>(32, 4, 600, 1, H_MIN_TEST)?;
+    let mut oracle = EpochOracle::new();
+    for x in 1..=20u64 {
+        let m = u8::try_from(0x10 + x).map_err(|_| "marker")?;
+        made_and_evicted(&pool, x, m)?;
+        oracle.wrote(x, m);
+    }
+    for i in 0..5u64 {
+        evict_out(&pool, mapleaf(i)).map_err(said)?;
+    }
+    if s1_flip(&pool).map_err(said)? != 2 {
+        return Err("the first flip gave an epoch other than 2".into());
+    }
+    oracle.flip();
+    s1_checkpoint(&pool).map_err(said)?;
+    touched_and_evicted(&pool, 1, 0xB1)?;
+    oracle.wrote(1, 0xB1);
+    evict_out(&pool, mapleaf(0)).map_err(said)?;
+    for (x, m) in [(5u64, 0xB5u8), (9, 0xB9), (13, 0xBD), (17, 0xC1)] {
+        touched_and_evicted(&pool, x, m)?;
+        oracle.wrote(x, m);
+        evict_out(&pool, mapleaf(x / 4)).map_err(said)?;
+    }
+    // Page 20 pinned and touched in epoch 2, and left dirty in the pool.
+    {
+        let p = pin(&pool, lpid(20), &Hold::nothing()).map_err(said)?;
+        s3_touch(&pool, &p, 0xC4).map_err(said)?;
+    }
+    oracle.wrote(20, 0xC4);
+    if s1_flip(&pool).map_err(said)? != 3 {
+        return Err("the second flip gave an epoch other than 3".into());
+    }
+    oracle.flip();
+    Ok((file, pool, oracle))
+}
+
+/// `get_tail_after_sort`'s controller: `recheck_sees_record`'s, on the
+/// fixture with a listed page. Y is released once C made its choice, and
+/// finishes before C reads.
+fn get_tail_after_sort_case() -> Result<(), String> {
+    let (file, pool, mut oracle) = recheck_fixture_dirty()?;
+    let sorted = pool.image_list_info().map_err(said)?.records;
+    if sorted != 0 {
+        return Err(format!(
+            "the list holds {sorted} records before the checkpoint"
+        ));
+    }
+    let pz = Pauser::new();
+    pool.set_hook(Some(pz.hook()));
+    pz.pause_at(HookPoint::MapSourceFrame, mapleaf(0));
+    let (first, note, sorted, r_c, r_y) = thread::scope(|s| -> Result<_, String> {
+        let c = spawn(s, &pz, "C", || s1_checkpoint(&pool).map_err(said));
+        let first = pz.next_event();
+        if !arrived(&first, HookPoint::MapSourceFrame, mapleaf(0)) {
+            pz.release_all();
+            return Ok((first, String::new(), 0, c.join(), Ok(Ok(()))));
+        }
+        // The data phase listed page 20: the sort's prefix holds its record.
+        let sorted = pool.image_map_info().map_err(said)?.sorted;
+        // C has looked for a copy once and holds nothing: X's steps.
+        if let Err(e) = recheck_x(&pool) {
+            pz.release_all();
+            return Err(format!("X's steps: {e:?}"));
+        }
+        oracle.wrote(2, 0xC2);
+        pz.pause_at(HookPoint::ClaimWritten, mapleaf(0));
+        let y = spawn(s, &pz, "Y", || recheck_y(&pool));
+        let claimed = pz.next_event();
+        if !arrived(&claimed, HookPoint::ClaimWritten, mapleaf(0)) {
+            pz.release_all();
+            return Ok((
+                first,
+                format!("Y's first event was {claimed:?}"),
+                sorted,
+                c.join(),
+                y.join(),
+            ));
+        }
+        // Y holds the copy's latch and MapLeaf 4's, before its append: its
+        // record is not in the list yet, and when it is, it lands in the
+        // sort's tail.
+        pz.report(HookPoint::LatchQueued, mapleaf(0));
+        pz.pause_at(HookPoint::MapSourceSlot, mapleaf(0));
+        pz.release(HookPoint::MapSourceFrame, mapleaf(0));
+        let chose = pz.next_event();
+        let queued = seen(&chose, HookPoint::LatchQueued, mapleaf(0));
+        if !arrived(&chose, HookPoint::MapSourceSlot, mapleaf(0)) && !queued {
+            pz.release_all();
+            return Ok((
+                first,
+                format!("C's event after its look was {chose:?}"),
+                sorted,
+                c.join(),
+                y.join(),
+            ));
+        }
+        // Y goes on and ends before C reads.
+        pz.release(HookPoint::ClaimWritten, mapleaf(0));
+        let r_y = y.join();
+        let note = if queued {
+            "C queued on the copy's latch after its look, choosing no slot"
+        } else {
+            ""
+        };
+        pz.release(HookPoint::MapSourceSlot, mapleaf(0));
+        release_until_c_done(&pz);
+        Ok((first, note.to_string(), sorted, c.join(), r_y))
+    })?;
+    if !note.is_empty() {
+        return Err(note);
+    }
+    if !arrived(&first, HookPoint::MapSourceFrame, mapleaf(0)) {
+        return Err(format!("C's first event was {first:?}"));
+    }
+    if sorted == 0 {
+        return Err(
+            "the sort's prefix was empty at C's first look: no record was in the tail".into(),
+        );
+    }
+    joined(r_y)??;
+    let root = joined(r_c)?.map_err(|e| format!("C's checkpoint: {e}"))?;
+    let read = check_image(&file, root, &oracle, 2, &pool, 2)?;
+    let got = [
+        read.markers.get(&1).copied(),
+        read.markers.get(&20).copied(),
+    ];
+    if got != [Some(0xB1), Some(0xC4)] {
+        return Err(format!(
+            "pages 1 and 20 read {got:?}, not 0xB1 (Y's record in the tail) and 0xC4 (the data \
+             phase's record)"
+        ));
+    }
+    if pool.poison().class().is_some() {
+        return Err("the store is poisoned".into());
+    }
+    Ok(())
+}
+
+/// F1 (g): the copy predicate below `e − 1` (§5.6 "When it copies": "A
+/// MapLeaf whose content epoch is `e − 1` is copied at its first mutation
+/// in epoch `e`, ... unless the map phase has taken that content for image
+/// `e − 1`"; below that epoch nothing is copied, whatever the list says of
+/// it). After two checkpoints a MapLeaf unchanged since image 1 is at
+/// content epoch `e − 2`, and the image of that content, image 1, is not
+/// the last built: `taken` answers `false` for it, and the predicate must
+/// still answer `false`, since `e − 1` is not its content epoch. Sweep
+/// mutant SP01 (the `e − 1` test dropped: the predicate then copies it).
+#[test]
+fn copy_predicate_two_images() {
+    copy_predicate_two_images_case().unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// `copy_predicate_two_images`'s body.
+fn copy_predicate_two_images_case() -> Result<(), String> {
+    let (_file, pool) = ckpt_fixture::<StdPrimitives>(31, &[], &[], false)?;
+    let root = s1_checkpoint(&pool).map_err(said)?;
+    if root.image != 1 {
+        return Err(format!("the first checkpoint built image {}", root.image));
+    }
+    // Nothing changes in epoch 2: image 2 writes no page and names
+    // MapLeaf 0 by its image ref, at content epoch 1 still.
+    if s1_flip(&pool).map_err(said)? != 3 {
+        return Err("the second flip gave an epoch other than 3".into());
+    }
+    let root = s1_checkpoint(&pool).map_err(said)?;
+    if root.image != 2 {
+        return Err(format!("the second checkpoint built image {}", root.image));
+    }
+    let info = pool.image_map_info().map_err(said)?;
+    if (info.last_built, info.map_started) != (Some(2), false) {
+        return Err(format!(
+            "after two checkpoints the list's state is {info:?}"
+        ));
+    }
+    {
+        let p = pin(&pool, mapleaf(0), &Hold::nothing()).map_err(said)?;
+        let g = p.latch_exclusive().map_err(said)?;
+        if (g.content_epoch(), pool.epoch().map_err(said)?) != (1, 3) {
+            return Err("MapLeaf 0 is not at content epoch 1 in epoch 3".into());
+        }
+        if pool.needs_epoch_copy(&g).map_err(said)? {
+            return Err(
+                "a MapLeaf at content epoch e − 2 after two checkpoints needs a copy".into(),
+            );
+        }
+    }
+    if pool.poison().class().is_some() {
+        return Err("the store is poisoned".into());
+    }
+    Ok(())
+}
+
+/// F1 (h): a level-2 MapInner with all its children walked (§13 step 2: "in
+/// post-order (children before their parent)"; the walk reads "each child
+/// `c` with `children[c]` set"). LPIDs 1..=63 lie under MapLeafs 0..=15,
+/// the four children of a root at level 2, every slot of the root naming a
+/// level-1 MapInner: a full level-2 node. Image 1 maps all 63 pages through
+/// 21 map pages, and each of the root's four children has an image ref. A
+/// walk that passes over a root's last child builds an image whose root
+/// names nothing in its last slot, and maps LPIDs 1..=47 only. Sweep mutant
+/// SW01.
+#[test]
+fn full_level_two_root() {
+    full_level_two_root_case().unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// `full_level_two_root`'s body.
+fn full_level_two_root_case() -> Result<(), String> {
+    let (file, pool) = wb_pool::<StdPrimitives>(46, 4, 600, 1, H_MIN_TEST)?;
+    let mut oracle = EpochOracle::new();
+    for x in 1..=63u64 {
+        let m = u8::try_from(0x10 + x % 0x30).map_err(|_| "marker")?;
+        made_and_evicted(&pool, x, m)?;
+        oracle.wrote(x, m);
+    }
+    for i in 0..=15u64 {
+        evict_out(&pool, mapleaf(i)).map_err(said)?;
+    }
+    if pool.map_shape().map_err(said)?.root_level != 2 {
+        return Err("the map's root is not at level 2 for 63 LPIDs".into());
+    }
+    if s1_flip(&pool).map_err(said)? != 2 {
+        return Err("the flip gave an epoch other than 2".into());
+    }
+    oracle.flip();
+    let root = s1_checkpoint(&pool).map_err(said)?;
+    let read = check_image(&file, root, &oracle, 1, &pool, 2)?;
+    if read.map_pages != 21 {
+        return Err(format!(
+            "image 1's map holds {} pages, not 21: 16 MapLeafs, 4 level-1 MapInners and the root",
+            read.map_pages
+        ));
+    }
+    for c in 0..4u64 {
+        let image = pool.image_ref(1, c).map_err(said)?;
+        if image.is_null() {
+            return Err(format!(
+                "the root's child {c}, the MapInner at (1, {c}), has no image ref"
+            ));
+        }
     }
     if pool.poison().class().is_some() {
         return Err("the store is poisoned".into());
