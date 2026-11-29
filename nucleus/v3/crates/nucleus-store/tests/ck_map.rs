@@ -49,10 +49,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 
-use buf_support::{Event, Pauser, spawn};
+use buf_support::{Event, EventLog, NO_FRAME, NO_KEY, Pauser, spawn};
 use nucleus_store::StoreError;
 use nucleus_store::buf::{
-    EvictOutcome, Hold, HookPoint, ImageKey, ImageMapRoot, PageKey, Pool, SlotHook, SlotUse,
+    EvictOutcome, FrameId, Hold, HookPoint, ImageKey, ImageMapRoot, PageKey, Pool, SlotHook,
+    SlotUse,
 };
 use nucleus_store::map::MapGeometry;
 use nucleus_store::meta::Ref;
@@ -67,7 +68,7 @@ use wb_support::drive::{
 };
 use wb_support::file::WbFile;
 use wb_support::oracle::{Use, WbOracle};
-use wb_support::{H_MIN_TEST, PS, min_f, pin, said, wb_pool};
+use wb_support::{H_MIN_TEST, PS, frame_of, min_f, pin, said, wb_pool};
 
 /// The key of an LPID.
 fn lpid(x: u64) -> PageKey {
@@ -1627,6 +1628,259 @@ fn record_after_take_refused_case(key: ImageKey) -> Result<(), String> {
     if pool.poison().class() != Some(Sqlstate::InternalError) {
         return Err(format!(
             "the forged append did not poison: {:?}",
+            pool.poison().class()
+        ));
+    }
+    Ok(())
+}
+
+/// 9.17 `drain_waits_for_inflight_victim` (card A-3c-C-C, Work 9; amendment
+/// RW-1; S-STORE §13 step 2: "then the **map phase**, once the data phase has
+/// ended and no write of epoch-`k` content is in flight, whether a claim
+/// (§5.6), a §5.2 previous-epoch victim or a data-phase write: it waits on
+/// each such write's latched frame, holding no latch, so the list is
+/// complete when it starts, and an append for a page other than a map page
+/// after it has started is an engine invariant violation"). The in-flight
+/// register is a line of entries that a leaving write empties in place and a
+/// registration fills at the first empty one, so of two writes in flight
+/// whose first-registered one ends first, the second sits past a hole.
+/// P1, the hole: two registrations, the first leaves, and the drain waits on
+/// the second alone, `MapDrainWait` firing once. P2, the victim: two §5.2
+/// previous-epoch evictions after the flip, A and B, both held at
+/// `VictimWritten`; A is released and ends, and the checkpoint C must wait
+/// on B's frame, B's append is accepted, and S2's read-back of image 1 gives
+/// page 6 its post-flip marker (`0x86`, not `0x16`, the pre-flip home D1
+/// passed over). Mutants DRAIN-STOPS-AT-HOLE (C never waits, and builds
+/// image 1 without B's write), STARTED-BEFORE-DRAIN (C waits, and B's append
+/// is then refused, XX000).
+#[test]
+fn drain_waits_for_inflight_victim() {
+    drain_hole_case().unwrap_or_else(|e| panic!("P1, the hole: {e}"));
+    drain_victim_case().unwrap_or_else(|e| panic!("P2, the victim: {e}"));
+}
+
+/// P1, the hole: two frames are registered and the first leaves before the
+/// checkpoint, so the register's copy reads `[None, Some(f), ..]`. A drain
+/// that ends at the first empty entry waits on nothing; it must reach the
+/// second entry and wait on that frame alone.
+fn drain_hole_case() -> Result<(), String> {
+    let (_file, pool) = ckpt_fixture::<StdPrimitives>(31, &[], &[], false)?;
+    {
+        let probe = pool.image_list_probe().map_err(said)?;
+        probe.register(FrameId(7)).map_err(said)?;
+        probe.register(FrameId(8)).map_err(said)?;
+        probe.deregister(FrameId(7)).map_err(said)?;
+    }
+    let log = EventLog::new();
+    pool.set_hook(Some(log.hook()));
+    let r = s1_checkpoint(&pool);
+    pool.set_hook(None);
+    let waits: Vec<(PageKey, FrameId)> = log
+        .all()
+        .into_iter()
+        .filter(|(p, _, _)| *p == HookPoint::MapDrainWait)
+        .map(|(_, k, f)| (k, f))
+        .collect();
+    let root = r.map_err(|e| format!("the checkpoint over the holed register: {e}"))?;
+    if (root.image, root.level) != (1, 2) || root.root.is_null() {
+        return Err(format!("image 1's root is {root:?}"));
+    }
+    if waits != [(NO_KEY, FrameId(8))] {
+        return Err(format!(
+            "the drain waited on {waits:?}: not once, on frame 8 past the hole"
+        ));
+    }
+    if pool.poison().class().is_some() {
+        return Err("the store is poisoned".into());
+    }
+    Ok(())
+}
+
+/// What `drain_victim_case`'s controller recorded: each party's first event,
+/// the register's count when C started, C's reported events until it ended,
+/// and the three calls' answers.
+struct Drained {
+    /// A's arrival at `VictimWritten`.
+    first: Event,
+    /// B's arrival at `VictimWritten`.
+    second: Event,
+    /// The event after A's release: A's end.
+    third: Event,
+    /// The writes in the register once A ended, before C started.
+    in_flight: u32,
+    /// C's reported events, in order, until it ended.
+    events: Vec<Event>,
+    /// A's eviction.
+    r_a: Result<(), StoreError>,
+    /// B's eviction.
+    r_b: Result<(), StoreError>,
+    /// C's checkpoint.
+    r_c: Result<ImageMapRoot, StoreError>,
+}
+
+/// P2, the victim: the gate's probe on the unmodified tip, as a test. A and
+/// B are the previous-epoch evictions of pages 2 and 6, registered in that
+/// order (entry 0 and entry 1), each held at `VictimWritten` with its
+/// victim's latch. A is released and ends before C starts, so entry 0 is the
+/// hole before B's. C's first event after `MapPhaseStarted` must be
+/// `MapDrainWait` on B's frame; B is released there, its append is accepted,
+/// and the image is read back through S2. A drain that stops at the hole
+/// lets C end at once (DRAIN-STOPS-AT-HOLE); a phase started before the
+/// drain refuses B's append and poisons (STARTED-BEFORE-DRAIN).
+fn drain_victim_case() -> Result<(), String> {
+    let (file, pool) = ckpt_fixture::<StdPrimitives>(31, &[2, 6], &[], false)?;
+    s3_touch_leaves(&pool, &[0, 1]).map_err(said)?;
+    let oracle = fixture_oracle(31, &[2, 6], &[])?;
+    let f_b = frame_of(&pool, lpid(6)).map_err(said)?;
+    let pz = Pauser::new();
+    pool.set_hook(Some(pz.hook()));
+    pz.pause_at(HookPoint::VictimWritten, lpid(2));
+    pz.pause_at(HookPoint::VictimWritten, lpid(6));
+    pz.report(HookPoint::MapPhaseStarted, NO_KEY);
+    pz.report(HookPoint::MapDrainWait, NO_KEY);
+    let run = thread::scope(|s| -> Result<Drained, String> {
+        // Whatever comes, the parties are released and joined before the
+        // controller answers.
+        let no_c = || Err(StoreError::Invalid("C did not run".into()));
+        let a = spawn(s, &pz, "A", || evict(&pool, lpid(2)).map(|_| ()));
+        let first = pz.next_event();
+        if !arrived(&first, HookPoint::VictimWritten, lpid(2)) {
+            pz.release_all();
+            return Ok(Drained {
+                first,
+                second: Event::Disconnected,
+                third: Event::Disconnected,
+                in_flight: 0,
+                events: Vec::new(),
+                r_a: joined(a.join())?,
+                r_b: Ok(()),
+                r_c: no_c(),
+            });
+        }
+        let b = spawn(s, &pz, "B", || evict(&pool, lpid(6)).map(|_| ()));
+        let second = pz.next_event();
+        if !arrived(&second, HookPoint::VictimWritten, lpid(6)) {
+            pz.release_all();
+            return Ok(Drained {
+                first,
+                second,
+                third: Event::Disconnected,
+                in_flight: 0,
+                events: Vec::new(),
+                r_a: joined(a.join())?,
+                r_b: joined(b.join())?,
+                r_c: no_c(),
+            });
+        }
+        // Both are registered and held. A is released and ends: its entry
+        // becomes the hole before B's.
+        pz.release(HookPoint::VictimWritten, lpid(2));
+        let third = pz.next_event();
+        if third != Event::Done("A") {
+            pz.release_all();
+            return Ok(Drained {
+                first,
+                second,
+                third,
+                in_flight: 0,
+                events: Vec::new(),
+                r_a: joined(a.join())?,
+                r_b: joined(b.join())?,
+                r_c: no_c(),
+            });
+        }
+        let in_flight = pool.image_list_info().map_err(said)?.in_flight;
+        let c = spawn(s, &pz, "C", || s1_checkpoint(&pool));
+        // C's events until it ends: at its first drain wait B is released.
+        // Should C end without one, the wait for it would never be answered,
+        // so `Done("C")` ends the loop and fails the test after the joins.
+        let mut events = Vec::new();
+        let mut released_b = false;
+        loop {
+            let ev = pz.next_event();
+            let end = matches!(ev, Event::Done("C") | Event::Disconnected);
+            let waiting = seen(&ev, HookPoint::MapDrainWait, NO_KEY);
+            events.push(ev);
+            if waiting && !released_b {
+                released_b = true;
+                pz.release(HookPoint::VictimWritten, lpid(6));
+            }
+            if end {
+                break;
+            }
+        }
+        pz.release_all();
+        Ok(Drained {
+            first,
+            second,
+            third,
+            in_flight,
+            events,
+            r_a: joined(a.join())?,
+            r_b: joined(b.join())?,
+            r_c: joined(c.join())?,
+        })
+    })?;
+    let Drained {
+        first,
+        second,
+        third,
+        in_flight,
+        events,
+        r_a,
+        r_b,
+        r_c,
+    } = run;
+    if !arrived(&first, HookPoint::VictimWritten, lpid(2)) {
+        return Err(format!("A's first event was {first:?}"));
+    }
+    if !arrived(&second, HookPoint::VictimWritten, lpid(6)) {
+        return Err(format!("B's first event was {second:?}"));
+    }
+    if third != Event::Done("A") {
+        return Err(format!(
+            "the event after A's release was {third:?}, not A's end"
+        ));
+    }
+    if in_flight != 1 {
+        return Err(format!(
+            "the register held {in_flight} writes when C started, not B's alone past A's hole"
+        ));
+    }
+    r_a.map_err(|e| format!("A's eviction: {e}"))?;
+    let started = Event::Seen(HookPoint::MapPhaseStarted, NO_KEY, NO_FRAME);
+    let waiting = Event::Seen(HookPoint::MapDrainWait, NO_KEY, f_b);
+    if events.first() != Some(&started) || events.get(1) != Some(&waiting) {
+        return Err(format!(
+            "C's events were {events:?}: the first after MapPhaseStarted is not MapDrainWait on \
+             B's frame {}; the drain did not wait for B's in-flight write",
+            f_b.0
+        ));
+    }
+    let waits = events
+        .iter()
+        .filter(|e| seen(e, HookPoint::MapDrainWait, NO_KEY))
+        .count();
+    if waits != 1 {
+        return Err(format!(
+            "MapDrainWait fired {waits} times, not once: {events:?}"
+        ));
+    }
+    r_b.map_err(|e| format!("B's eviction, in flight at C's drain: {e}"))?;
+    let root = r_c.map_err(|e| format!("C's checkpoint: {e}"))?;
+    if root.image != 1 {
+        return Err(format!("C built image {}, not 1", root.image));
+    }
+    let read = check_image(&file, root, &oracle, 1, &pool, 2)?;
+    if read.markers.get(&6) != Some(&0x86) {
+        return Err(format!(
+            "image 1 gives page 6 the marker {:?}, not 0x86: B's write is not in the image",
+            read.markers.get(&6)
+        ));
+    }
+    if pool.poison().class().is_some() {
+        return Err(format!(
+            "the store is poisoned: {:?}",
             pool.poison().class()
         ));
     }

@@ -91,9 +91,13 @@
 //!     map phase has taken is appended later, whether or not it has built the
 //!     page yet, and such an append is an engine invariant violation"; card
 //!     S-OMICRON's C9b): `append` refuses an `Lpid` key once the map phase
-//!     began, a `Map { 0, i }` key the walk took, and a `Map { level, index }`
-//!     key whose page it built ([`ImageList::is_built`]). Test
-//!     `record_after_take_refused`; mutant RECORD-AFTER-TAKE-ACCEPTED.
+//!     started, which is after its drain ([`ImageList::start_map`]; the
+//!     drain's waits make the list complete, and the append of a write in
+//!     flight at the drain is accepted), a `Map { 0, i }` key the walk took,
+//!     and a `Map { level, index }` key whose page it built
+//!     ([`ImageList::is_built`]). Tests `record_after_take_refused`,
+//!     `drain_waits_for_inflight_victim`; mutants RECORD-AFTER-TAKE-ACCEPTED,
+//!     STARTED-BEFORE-DRAIN.
 //!   - **The pending mark** (S-OMICRON-F1; S-STORE 7.26 §13 step 2: "the
 //!     home that a §5.2 write of the page's frame has made and whose parent
 //!     ref that write has yet to set (§4.1's two-step write), which §4.4 item
@@ -109,7 +113,7 @@
 //!     `image_record_bytes_bound`), which a 40-byte record would pass. Test
 //!     `pending_home_kept`; mutant PENDING-HOME-FREED.
 //!   - **M1, the sort** (§13 step 2: "each MapLeaf ... with the list's
-//!     records for its entries applied"): once the map phase began,
+//!     records for its entries applied"): once the map phase started,
 //!     [`ImageList::sort`] orders the records by key in place, a stable
 //!     order on the positions, and rebuilds the index in place; `get` then
 //!     searches the sorted prefix by binary search and the tail, what was
@@ -232,8 +236,8 @@ pub struct ImageListInfo {
 /// [`Pool::image_map_info`] answers and may be stale once returned).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ImageMapInfo {
-    /// Whether the map phase began: [`ImageList::begin_map_phase`] ran and
-    /// the list was not closed since.
+    /// Whether the map phase started: [`ImageList::start_map`] ran, once the
+    /// drain was done, and the list was not closed since.
     pub map_started: bool,
     /// Every MapLeaf with an index below this has had its epoch-`k` content
     /// taken (a prefix).
@@ -436,8 +440,8 @@ impl State {
 
     /// Whether the map phase took MapLeaf `i`'s content for image `k` (card
     /// A-3c-C-C, Work 2; the module doc's rule on `taken`): open for `k`,
-    /// begun, and `i < taken_to`; or `k` the image whose map phase closed
-    /// the list, which took every MapLeaf of it.
+    /// started (after its drain), and `i < taken_to`; or `k` the image whose
+    /// map phase closed the list, which took every MapLeaf of it.
     fn taken(&self, i: u64, k: u32) -> bool {
         (self.image == Some(k) && self.map_started && i < self.taken_to)
             || self.last_built == Some(k)
@@ -602,12 +606,13 @@ impl<P: Primitives> ImageList<P> {
     }
 
     /// The refusals `append` makes for a map page's record once the map
-    /// phase began (card A-3c-C-C, Work 2; §13 step 2: "an append for a page
-    /// other than a map page after it has started is an engine invariant
-    /// violation"; S-STORE 7.26 §13 step 2: "no record for a map page whose
-    /// content the map phase has taken is appended later, whether or not it
-    /// has built the page yet, and such an append is an engine invariant
-    /// violation"): under the mutex, which the caller holds.
+    /// phase started, after its drain (card A-3c-C-C, Work 2; §13 step 2:
+    /// "an append for a page other than a map page after it has started is
+    /// an engine invariant violation"; S-STORE 7.26 §13 step 2: "no record
+    /// for a map page whose content the map phase has taken is appended
+    /// later, whether or not it has built the page yet, and such an append
+    /// is an engine invariant violation"): under the mutex, which the caller
+    /// holds.
     fn refuse_taken(s: &State, key: ImageKey) -> Result<(), StoreError> {
         match key {
             ImageKey::Lpid(x) => {
@@ -647,8 +652,8 @@ impl<P: Primitives> ImageList<P> {
     /// # Errors
     ///
     /// [`StoreError::Internal`], raised, if the list is not open, if it
-    /// holds `F` records (§5.7: "≤ F records"), if the map phase began and
-    /// `key` is an `Lpid`'s or a map page's it took or built, if it holds a
+    /// holds `F` records (§5.7: "≤ F records"), if the map phase started
+    /// and `key` is an `Lpid`'s or a map page's it took or built, if it holds a
     /// record for an `Lpid` key (one record per page, §13 step 2), or if it
     /// holds two for a map key (the module doc's rule);
     /// [`StoreError::Stopped`] once a failure was marked.
@@ -1033,14 +1038,17 @@ impl<P: Primitives> ImageList<P> {
 
     // ---- The map phase's state (card A-3c-C-C, Work 2) ----
 
-    /// **M0**: the map phase begins (card A-3c-C-C, Work 6; §13 step 2:
-    /// "then the **map phase**, once the data phase has ended and no write of
-    /// epoch-`k` content is in flight ... it waits on each such write's
-    /// latched frame, holding no latch, so the list is complete when it
-    /// starts"): `map_started` is set and the register is copied into `buf`,
-    /// the map phase's own register buffer, which the drain then walks: the
-    /// frames whose writes are in flight, to wait on each. From here an
-    /// `Lpid` append is an engine invariant violation ([`Self::append`]).
+    /// **M0's first step**: the map phase's drain begins (card A-3c-C-C,
+    /// Work 6; §13 step 2: "then the **map phase**, once the data phase has
+    /// ended and no write of epoch-`k` content is in flight ... it waits on
+    /// each such write's latched frame, holding no latch, so the list is
+    /// complete when it starts"): the register is copied into `buf`, the map
+    /// phase's own register buffer, which the drain then walks, every entry
+    /// of it: a write that leaves empties its entry in place and a
+    /// registration takes the first empty one, so a write in flight can sit
+    /// past a hole. The copy changes nothing here (amendment RW-1): the
+    /// phase starts at [`Self::start_map`], once the drain is done, so an
+    /// `Lpid` append of a write in flight at the drain is still accepted.
     ///
     /// # Errors
     ///
@@ -1063,9 +1071,38 @@ impl<P: Primitives> ImageList<P> {
             if buf.len() < s.in_flight.len() {
                 return Err(State::broken("a register buffer shorter than the register"));
             }
-            s.map_started = true;
             let (dst, _) = buf.split_at_mut(s.in_flight.len());
             dst.copy_from_slice(&s.in_flight);
+            Ok(())
+        })
+    }
+
+    /// **M0's last step**: the map phase starts (card A-3c-C-C, Work 2 and
+    /// Work 6; amendment RW-1; §13 step 2: "it waits on each such write's
+    /// latched frame, holding no latch, so the list is complete when it
+    /// starts, and an append for a page other than a map page after it has
+    /// started is an engine invariant violation"): `map_started` is set,
+    /// called by the checkpointer once its drain waited on every frame the
+    /// register's copy held. Until here the append of a §5.2 previous-epoch
+    /// victim or of a claim in flight at the drain is accepted; from here an
+    /// `Lpid` append is an engine invariant violation ([`Self::append`]'s
+    /// refusal), and a MapLeaf counts as taken from `taken_to` on
+    /// ([`Self::taken`]).
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Internal`] if the list is open for no image, raised;
+    /// [`StoreError::Stopped`] once a failure was marked.
+    pub(crate) fn start_map(&self, poison: &Poison<P>) -> Result<(), StoreError> {
+        self.under(poison, Entry::Acquire, |s| {
+            if s.image.is_none() {
+                return Err(StoreError::Internal(
+                    "the map phase started while the image-record list is open for no image \
+                     (S-STORE §13 step 0 item 2 opens it)"
+                        .into(),
+                ));
+            }
+            s.map_started = true;
             Ok(())
         })
     }
@@ -1089,7 +1126,7 @@ impl<P: Primitives> ImageList<P> {
 
     /// Whether the map phase took MapLeaf `i`'s content for image `k` (card
     /// A-3c-C-C, Work 2; the module doc's rule on `taken`): the list is open
-    /// for `k`, the map phase began and `i < taken_to`; or `k` is the image
+    /// for `k`, the map phase started and `i < taken_to`; or `k` is the image
     /// whose map phase last closed the list, which took every MapLeaf of it.
     /// A report.
     ///

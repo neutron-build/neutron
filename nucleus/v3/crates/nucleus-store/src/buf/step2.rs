@@ -68,10 +68,17 @@
 //!   each such write's latched frame, holding no latch, so the list is
 //!   complete when it starts, and an append for a page other than a map page
 //!   after it has started is an engine invariant violation". The register is
-//!   copied into the map phase's buffer ([`ImageList::begin_map_phase`]); for
-//!   each frame in it, an ordinary frame is pinned and latched, blocking, and
+//!   copied into the map phase's buffer ([`ImageList::begin_map_phase`]);
+//!   each entry of the copy is visited, an empty one skipped, since a write
+//!   that leaves empties its entry in place and a registration takes the
+//!   first empty one; an ordinary frame is pinned and latched, blocking, and
 //!   both dropped, and a reserve frame is latched, blocking, and released.
-//!   The checkpointer holds nothing but, briefly, one pin.
+//!   Once every entry is drained the phase starts
+//!   ([`ImageList::start_map`]), and only from there is an `Lpid` append
+//!   refused: the append of a previous-epoch victim or a claim in flight at
+//!   the drain is accepted (amendment RW-1). The checkpointer holds nothing
+//!   but, briefly, one pin. Mutants DRAIN-STOPS-AT-HOLE,
+//!   STARTED-BEFORE-DRAIN.
 //! - **M1, the records.** [`ImageList::sort`].
 //! - **M2, the root.** "The built page is written to a fresh slot, and that
 //!   slot is recorded in its parent's buffer, up to the root that step 0
@@ -150,7 +157,8 @@
 //! `mapleaf_home_freed`, `listed_home_kept`, `map_frees_rewritten_list_slot`,
 //! `root_image_moves`, `map_inner_from_image_refs`, `map_refuses_after_abandon`,
 //! `recheck_sees_record`, `recheck_order`, `null_base_rechecked`,
-//! `pending_home_kept`, `record_after_take_refused`.
+//! `pending_home_kept`, `record_after_take_refused`,
+//! `drain_waits_for_inflight_victim`.
 
 use nucleus_env::File;
 
@@ -698,33 +706,41 @@ impl<H: File, P: Primitives> Pool<H, P> {
         // M0, the drain: the register is copied, then each frame whose
         // write of epoch-`k` content was in flight is latched, blocking, so
         // the write, whose record precedes its latch's release, is complete.
+        // Every entry of the copy is visited, an empty one skipped: a write
+        // that leaves empties its entry in place and a registration takes the
+        // first empty one, so an in-flight write can sit past a hole
+        // (amendment RW-1).
         wb.list
             .begin_map_phase(&self.poison, buffers.register())
             .map_err(raise)?;
         self.fire_wb(HookPoint::MapPhaseStarted, NO_KEY, NO_FRAME);
         let reserve = self.reserve_frames();
         // The register's copy is walked in place: the drain allocates nothing.
-        let register = buffers.register();
-        let mut at = 0usize;
-        while let Some(f) = register.get(at).copied().flatten() {
-            self.fire_wb(HookPoint::MapDrainWait, NO_KEY, f);
+        for f in buffers.register().iter().flatten() {
+            self.fire_wb(HookPoint::MapDrainWait, NO_KEY, *f);
             if reserve.contains(&f.0) {
                 // A reserve frame: a claim's, whose latch it holds until its
                 // record is appended and it answers the frame.
                 let index = f.0 - reserve.start;
                 let held = self
-                    .own(self.latch(f))?
-                    .exclusive(self, || self.fire_wb(HookPoint::LatchQueued, NO_KEY, f))
+                    .own(self.latch(*f))?
+                    .exclusive(self, || self.fire_wb(HookPoint::LatchQueued, NO_KEY, *f))
                     .map_err(raise)?;
-                self.fire_wb(HookPoint::ReserveLatched, NO_KEY, f);
+                self.fire_wb(HookPoint::ReserveLatched, NO_KEY, *f);
                 self.reserve_unlatch(index, held)?;
-            } else if let Some(p) = self.pin_frame(f).map_err(raise)? {
+            } else if let Some(p) = self.pin_frame(*f).map_err(raise)? {
                 let g = p.latch_exclusive().map_err(raise)?;
                 drop(g);
                 drop(p);
             }
-            at += 1;
         }
+        // Every entry is drained, so the list is complete: the map phase
+        // starts here (amendment RW-1). An append in flight at the drain was
+        // accepted; from here an `Lpid` append is an engine invariant
+        // violation, and after the data phase no epoch-`k` LPID write can
+        // begin: D1 left no dirty frame of content epoch `≤ k` not in
+        // flight, and D2 left no LPID copy.
+        wb.list.start_map(&self.poison).map_err(raise)?;
 
         // M1, the records.
         wb.list.sort(&self.poison).map_err(raise)?;
