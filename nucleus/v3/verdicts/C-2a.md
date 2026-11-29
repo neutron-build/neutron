@@ -3,280 +3,294 @@ Class: core
 Card-gate: P
 Verdict: REWORK
 Gate-tier: P
-Gate-model: claude-opus-5-5 (high)
-Gate-session: claude-code review subagent, T3 delegated task 47bcc467-82ba-49ae-9bb9-572960cc88dd ("Gate C-2a (tier F, Opus)"), parent thread 45584af2-e651-490e-862c-3402320cffa3
+Gate-model: claude-opus-5-5
+Gate-session: claude-code review subagent, T3 delegated task (C-2a confirming gate after rework 1), parent thread 45584af2-e651-490e-862c-3402320cffa3
 Date: 2026-11-29
 Gate-exit: GATE EXIT=0
-Commit: 7e67114c1c608b2fd999347a4dffac322d75efd0
-Mutants: FOLD-NON-ASCII -> t_bind_names, OUTER-LEVEL-FIRST -> t_bind_names, USING-AMBIGUOUS -> t_bind_names, ORDER-BY-INPUT-FIRST -> t_bind_names, GROUP-BY-OUTPUT-FIRST -> t_bind_names, PATH-KEEPS-NO-USAGE -> t_bind_names, AGG-LEVEL-WRITTEN -> t_bind_names, LITERAL-SKIPS-INT8 -> t_bind_types, UNKNOWN-AT-RUN -> t_bind_types, PARAM-DEFAULT-TEXT -> t_bind_types, IO-CAST-IMPLICIT -> t_bind_types, ASSIGN-AS-IMPLICIT -> t_bind_types, BOOL-CONTEXT-EXPLICIT -> t_bind_types, NO-UNKNOWN-EXACT -> t_bind_resolve, NO-PREFERRED-STEP -> t_bind_resolve, NO-STRING-BIAS -> t_bind_resolve, LOOSE-CAST-STEP -> t_bind_resolve, ANY-NOT-ADMITTED -> t_bind_resolve, POLY-NOT-DROPPED -> t_bind_resolve, COMMON-FIRST-WINS -> t_bind_common, CASE-ELSE-LAST -> t_bind_common, SILENT-ACCEPT -> t_bind_surface, INPUT-TYPMOD -> t_bind_types, LENGTH-NODE-DROPPED -> t_bind_types, LENGTH-EXPLICIT-LOST -> t_bind_types, STAGED-AS-SYNTAX -> t_bind_surface, OPERATOR-BOUND-OFF -> t_bind_limits, DEPTH-COUNTS-TOTAL (comma reset only) -> t_bind_limits (the derived two-item 6,000 `+` case), DEPTH-COUNTS-TOTAL (every token counted) -> t_bind_limits, DEPTH-ADDS-AT-ENTRY -> t_bind_limits, BRACKETS-UNCOUNTED -> t_bind_limits, WORDS-ANDOR-ONLY -> t_bind_limits, GROUPS-SUMMED -> t_bind_limits, CASE-NOT-SPLIT -> t_bind_limits, NEST-LIMIT-RAISED -> t_bind_limits, STRICT-DIALECT-OFF -> t_bind_limits, SPINE-RECURSIVE -> t_bind_limits (stack overflow), OR-NOT-FLATTENED -> t_bind_limits, PARSE-DIALECT-GENERIC -> t_parse_dialect_is_postgres, FIXTURE-POLY-ROWS-ABSENT -> t_bind_resolve, own RIGHT-MERGED-LEFT -> t_bind_names, own IO-FROM-STRING-ASSIGN -> t_bind_types, own AND-LEFT-UNCOERCED -> t_bind_types, own USING-COPY-INVERTED -> t_bind_names (all caught)
-Followups: C-2a-F1, C-2a-F2
+Commit: d43a2d457d3dd1b31f1035af538d0738dbf4ec31
+Mutants: MERGED-LEFT-ALWAYS -> t_bind_names, MERGED-INNER-CONVERTED -> t_bind_names, MERGED-UNCONVERTED -> t_bind_names, MERGED-NO-COMMON-TYPE -> t_bind_names, MERGED-FULL-ONE-COPY -> t_bind_names, MERGED-TYPMOD-BLIND -> t_bind_names, own QUOTED-KEYWORD (O6) -> t_bind_names, gate's own R3-DB-AFTER-RELATION -> t_bind_names, gate's own INNER-BOTH-CHANGE-RIGHT -> t_bind_names (all caught)
+Followups: C-2a-F3, C-2-SPEC-3-F2
 
 ## Gate run
-The scaffold's `fresh-gate.sh` and `git-env.sh` were extracted through the
-shallow `--no-local` clone of GATE-PROMPT step 1: scaffold id
-9471e3ec56ce9bc20f538868aafa29848a859d49, no EXTRACT FAILED. The run was
-`systemd-run --user --scope --quiet -p CPUWeight=10000 -- env
+The scaffold's `fresh-gate.sh` and `git-env.sh` were extracted through
+GATE-PROMPT step 1's shallow `--no-local` clone. The scaffold id was
+c4bc60139b91a30dc64b83e8952c8a6b78a3127a, with no EXTRACT FAILED. The run
+was `systemd-run --user --scope --quiet -p CPUWeight=10000 -- env
 PATH=$HOME/.cargo/bin:$PATH CARGO_TARGET_DIR=$HOME/.cache/nv3-target/gate-C-2a
-TMPDIR=/var/tmp bash $fg/fresh-gate.sh 7e67114c1c608b2fd999347a4dffac322d75efd0`,
-with stdout and stderr captured separately:
+bash $fg/fresh-gate.sh d43a2d457d3dd1b31f1035af538d0738dbf4ec31`, with
+stdout and stderr captured separately:
 
-    fresh-gate: commit 7e67114c1c608b2fd999347a4dffac322d75efd0
-    fresh-gate: base 9471e3ec56ce9bc20f538868aafa29848a859d49
-    fresh-gate: checks passed (5122 files hashed in 6.13 s)
+    fresh-gate: commit d43a2d457d3dd1b31f1035af538d0738dbf4ec31
+    fresh-gate: base c4bc60139b91a30dc64b83e8952c8a6b78a3127a
+    fresh-gate: checks passed (5134 files hashed in 2.61 s)
     fresh-gate: 2 file(s) matched through their eol conversion
     STEP test EXIT=0 / clippy EXIT=0 / fmt EXIT=0 / deny EXIT=0 / wasm32 EXIT=0 /
     core-paths-selftest EXIT=0 / enforcement-tests SKIPPED (no scripts/ or tools/ change) / api-surface EXIT=0
     GATE EXIT=0
 
-Every `test result:` line is ok: 1,085 passed, 0 failed. No known load row
-or zombie row appeared, so no re-run was needed. stderr held only the
-wrapper's `exit=0`. `$fg` was removed afterwards.
+Every `test result:` line is ok: 1,125 passed, 0 failed. No known load row,
+zombie row or SIGTERM appeared, so no re-run was needed. stderr was empty,
+and `$fg` was removed afterwards. The gate passing does not change the
+verdict: R6 to R8 are behaviours the tests do not pin (R6's test pins the
+wrong value).
 
 ## Scope
-`git diff nucleus/v3-scaffold...7e67114c --name-only` lists 27 files, all
-under `nucleus/v3/crates/nucleus-sql/`. The merge base is d44fdff1. No
-protected path is touched. I re-ran Acceptance lines 6, 7 and 8, as amended
-by A2 to A4, on a `git archive` extract of the tip: all PASS.
+`git diff nucleus/v3-scaffold...d43a2d45 --name-only` lists 28 files: 27
+under `nucleus/v3/crates/nucleus-sql/` and `nucleus/v3/verdicts/C-2a.md`
+(the previous verdict). The merge base is cd3bdfa6; the scaffold has since
+moved to c4bc6013 (A-3c-C-B only). No protected path is touched. The card
+has no `## Host smoke` section (no line starts a container), and no code
+calls `systemd-run` or a bus socket. I re-ran Acceptance lines 6, 7 and 8
+on a `git archive` extract of the tip: all PASS.
 
-## Fixture (step 2)
-I ran the committed `tests/support/pg17_catalog.sql` myself. Its sha256 is
-180469f1…5bad, the same as the review's record. The image was
-`docker.io/library/postgres@sha256:2d2b8998d31037bf721cfdf764d76ba74171b4fab3431b7f72c27c56ddbdf9e3`
-(`PostgreSQL 17.11 (Debian 17.11-1.pgdg13+2)`), run through
-`nucleus/v3/bench/nbench/bin/nb-podman run --rm --network=none` with the
-record mounted read-only and the review's `run.sh` (a throwaway initdb, then
-`psql -f`).
-- **The extract:** 926 lines, sha256
-  8ecc4fb2b3816d0e7ea2d96728db8678e18a3c977c6686b4326c5485d894cf6a,
-  byte-identical to the review's.
-- **After `filter.py`:** sha256
-  eb205dc67a9ee3fd17b678b4e028e8ec8b77ce81ae4fd68be1fa4338060f3eff, with
-  30 type, 59 cast, 215 oper and 330 func rows. It is byte-identical to the
-  committed `pg17_fixture.tsv`.
-- **Against the author's fixture (644e4a33…401a4):** `comm` finds 0 rows
-  removed or changed and 70 rows added: the 34 `<>` operators, their 34
-  `*ne` functions, `now()` 1299 and `count()` 2803. No existing row changed.
+## How I checked
+Every claim below was run twice: through the crate (a scratch test over the
+committed `MemCatalog`, on an extract that is not the worktree) and on
+PostgreSQL 17.11 (`docker.io/library/postgres@sha256:2d2b8998…9e3`, through
+`nb-podman run --rm --network=none`, §6's fixture DDL, `\gdesc` and
+`VERBOSITY verbose`). The scratch is in `~/.cache/nv3-review/gate-C-2a-c2/`
+(`p1`–`p8`, `*.crate.txt`, `*.pg.txt`).
 
-## PG 17.11 spot-checks (step 3)
-I ran 79 statements both on the pinned image (`\gdesc` for names and types,
-`VERBOSITY verbose` for SQLSTATE, message, DETAIL and HINT, and `EXPLAIN
-VERBOSE` for join bindings, over §6's fixture DDL) and through the binder
-on a scratch extract. The scratch is in `~/.cache/nv3-review/gate-C-2a/probe/`.
+## R1–R5 of verdict bdb71b6c: closed
+- **R1 closed.** `parse.rs:483` lists NOTNULL. ISNULL, which is not a pin
+  keyword, is matched by its text. Every other word of §1.3's list is a pin
+  keyword in the arm. `t_bind_limits` holds 10,000 NOTNULL (binds) and
+  10,001 (54001 with the operator DETAIL), plus a per-word depth check.
+- **R2 closed.** `LockNotAllowed` gives `FOR UPDATE|FOR SHARE is not allowed
+  with %s` with no prefix. All of §4's pairs are byte-exact in
+  `t_bind_surface` and agree with 17.11.
+- **R3 closed, in the doc's order.**
+  - The database is checked first (0A000, also as `r2` for
+    `otherdb.s2.t.x`).
+  - USAGE comes next (42501: as `r2`, `s2.t.x`, `s2.zz.x`,
+    `postgres.s2.t.x` and `s2.t.*`, and inside a scalar subquery).
+  - The three 42P01 forms follow: the HINT form, the DETAIL form and
+    `missing FROM-clause entry`.
+  - 42P09 applies to a shared qualifier (`t.x` and `t.*` over `s2.t, t`),
+    and 42712 to `t, public.t` and `s2.t, t AS t`.
+  - Every statement of §2.4's paragraph, plus 14 derived ones (nested
+    levels, joins, `postgres.public.zz.a`, `otherdb.nosuch.t.a`), gives
+    17.11's code, message, DETAIL and HINT. All of §2.4's 60 statements are
+    cases of `t_bind_names`; `PREPARE p(text) AS SELECT $1` is in
+    `t_bind_types`.
+- **R4 closed.** I checked the equality's 42883 in both orders (NATURAL and
+  USING), the `JOIN/USING` 42804, and each of draft 3's merged-column pairs
+  (INNER, LEFT, RIGHT and FULL; int8 and numeric(5,2) subqueries;
+  varchar(3) against varchar(5), RIGHT included; `numeric(5,2)` kept when
+  both copies agree). Type and typmod match 17.11 in every case. The
+  copy-read rule is pinned by mutants 46–51 and by my G2.
+- **R5 closed.** No `unreachable!`, `panic!`, `unwrap()` or `expect(` is
+  left in `src/`. Of the 20 `_ =>` arms in `src/`, none matches a
+  `sqlparser::ast` type. Their scrutinees are `Keyword` and `Token`
+  (tokenizer types), OID constants, strings, slices, tuples, and the
+  crate's own `Head` and `Written`. `figure_colname`'s `AExpr` match, the
+  lock walk's `SetExpr` match and `LockType` are exhaustive.
 
-**These agree with PG17 and the doc:**
-- `1 UNION 2.5`; varchar/text UNION in both orders; the CASE varchar/text
-  pair; `coalesce(1::int2, 1::int4, 1.5)`; `VALUES (1), (2.5), (NULL)`;
-  `greatest`/`least`; `ARRAY[1, 2.5]` and `ARRAY['a']`.
-- The CASE ELSE-first 42804; `1 UNION true`; `INSERT … SELECT '1'::text`
-  (42804 with its HINT); `1::date` 42846.
-- USING (d) and USING (b) 42703 left and right; `t NATURAL JOIN u` gives
-  `a, b, c, d`; NATURAL with no common column.
-- `round(1)`, `1 + '1'`, `'a' || 'b'`, `length(1)` 42883 with its HINT,
-  `int4($1)` 42725, the aggregates row.
-- `WHERE 1` and `ON 1` 42804; `1 = 'abc'`, `nullif(1, 'a')`,
-  `= ANY(ARRAY[1, 'x'])` and `UPDATE t SET a = 'x'` 22P02;
-  `UPDATE t SET zz` 42703.
-- The GROUP-BY pair (`"t.a"`), HAVING 42803, DISTINCT/ORDER BY 42P10,
-  ORDER BY 2 42P10, `FOR UPDATE OF u` 42P01.
-- `a, u` 42702, `t.a FROM t t1` with its HINT, the subquery's duplicate `x`
-  42702.
-- The literals (`- 2147483648` int4), `IS TRUE` 42804 and 22P02,
-  `'true' AND true`, `NULL OR false`, `$1 IS NULL` 42P18, `SELECT $1` →
-  `?column?` text, `INSERT INTO t(a) VALUES (1.5)` and `tv(v) VALUES (1)`.
-- The review's RIGHT JOIN fix: the binder binds `u.a`; PG's EXPLAIN shows
-  `u.a`.
+## The five changes beyond the verdict: all in scope
+Each one agrees with 17.11 (observed here) and with the doc. None is scope
+creep.
+- **(1) ON sees only the join's two inputs.** `t, u JOIN pt ON t.a = pt.a`
+  and `t JOIN (u JOIN pt ON t.a = pt.a) ON true` give 42P01 with DETAIL.
+  `t JOIN u ON true JOIN pt ON t.a = pt.a` binds, and so do correlated
+  subqueries in ON. This is §2.4's scope rule applied as PG17's
+  `transformFromClauseItem` applies it.
+- **(2) Quoted `"coalesce"` and `"nullif"` are functions** (42883, as on
+  17.11), by §2.1. Also `pg_catalog.coalesce` → 42883 (17.11 names it
+  `pg_catalog.coalesce`: see NIT).
+- **(3) `t.*` and `u.*` for a join input** give that input's columns
+  (§2.4's `q.*`), as 17.11 does.
+- **(4) The locking restrictions reach through parentheses.**
+  `(SELECT count(*) FROM t) FOR UPDATE`, `((… GROUP BY a)) FOR SHARE` and
+  `(… UNION …) FOR UPDATE` give 17.11's 0A000.
+- **(5) RETURNING `*` binds in `Clause::Returning`.** This is D-6's clause
+  per column reference, which §5.1's record needs. A scalar subquery inside
+  RETURNING is tagged `Returning` too, which is consistent.
 
-**These diverge:** findings R1 to R4 below, NITs N1 to N3, and the §2.5
-output names. The binder follows draft 2's §2.5 rule, which the review
-(E-d) showed to be wrong against PG17: of the review's 12-column statement,
-PG gives `int4, int4, a, a, a, text, case, coalesce, array, z, int8,
-exists`, and the binder gives `text, int8, a, a, case, case, case, coalesce,
-array, z, int4, exists`. This is a spec gap; the card is right to follow
-the doc (Limit 4). Follow-up C-2a-F1.
+## ESCALATE rulings
+- **(a) Not a doc/PG disagreement. The crate contradicts the doc: R6.**
+  Draft 3's observed pair (§2.5) gives `?column?`, `?column?` for `'y'` and
+  `NULL` (items 8 and 9; the doc's `text` is item 7, `'x'::text`). 17.11
+  gives `?column?` too. The crate names them `text`, and
+  `tests/bind_names.rs:121-126` asserts `text`.
+- **(b) No divergence found.** Twelve probes of a weak or `?column?` name in
+  a bare ORDER BY or GROUP BY agree with 17.11, outcome for outcome:
+  `ORDER BY int4`, `"case"`, `"varchar"`, `"?column?"` (42702 for two),
+  `GROUP BY int4`, `int8`, `text`, and others. §2.6's "an output column's
+  name" includes weak names, as PG17's `resname` does. No follow-up. If the
+  worker has a statement where they differ, it must be cited with its
+  17.11 output.
+- **(c) A defect in C-2a's scope: R8.** It is §2.2/§2.3's "a qualified …
+  type" and §3.1's set. Work 5's "`Custom` present → 0A000" covers a type
+  outside §3.1, and the doc wins (Limit 4). Alone it would be a follow-up,
+  since it refuses and never returns a wrong answer. It is in code this
+  rework edits and is cheap, so fix it now.
 
 ## Findings: REWORK
 
-**R1. NOTNULL is not an operator word, so §1.3's limit is bypassed and one
-statement aborts the process.**
-- `parse.rs` `is_operator_word` lists the doc's words except NOTNULL. Doc
-  §1.3 names "ISNULL, NOTNULL". `Keyword::NOTNULL` is a pin keyword, so
-  it reaches `_ => false` → `Kind::Word`.
-- The pin's PostgreSQL dialect parses it as a postfix operator
-  (`supports_notnull_operator` true; parser `Keyword::NOTNULL =>
-  Expr::IsNotNull`), which the wrapper delegates.
-- Observed on the tip (debug build, 2 MiB thread, as `t_bind_limits` runs):
-  - `SELECT a NOTNULL … NOTNULL FROM t` with 10,001 NOTNULL binds; §1.3
-    requires 54001.
-  - With 20,000 it still binds.
-  - With 30,000 (a 240 KB query) it ends in `thread '<unknown>' has
-    overflowed its stack` / `fatal runtime error: stack overflow, aborting`
-    (SIGABRT).
-- This is exactly the failure §1.3 exists to prevent (I-BIND-LIMITS).
-  WORDS-ANDOR-ONLY does not see it, because its pairs use IS.
-- **Fix:** count NOTNULL. Add `t_bind_limits` cases for 10,000 NOTNULL
-  (binds) and 10,001 (54001 with the DETAIL), as derived cases. Check the
-  rest of §1.3's word list against `is_operator_word` once more.
+**R6. Unknown literals in a grouped level are named `text`, against
+draft 3's §2.5 pair and PG 17.11, and the test was written to match.**
+- **Where:**
+  - `bind/query.rs:699-707` renames a bare unknown literal to `text` in a
+    grouped level. Its comment cites "§2.5's pair; PG17, observed", and
+    both say `?column?`.
+  - This is draft 2's behaviour, kept through the rework (it is in
+    7e67114c at `:600`).
+  - Work 7 and Work 10 require draft 3's names, and Limit 4 forbids
+    asserting otherwise.
+- **Observed on 17.11:** each of the following gives `?column?` of type
+  text. The crate gives `text` for all five:
+  - `SELECT 'y' FROM t GROUP BY 1`;
+  - `SELECT (SELECT 'y' FROM t GROUP BY 1)`;
+  - `SELECT 'y' FROM t HAVING true`;
+  - `SELECT 'y', count(*) FROM t`;
+  - `SELECT * FROM (SELECT 'y' FROM t GROUP BY 1) s`.
+- **Fix:**
+  - Delete the rename (and `is_bare_unknown_literal` if it is then unused).
+  - Assert the doc's 19 names at `bind_names.rs:121`.
+  - Add the five statements above as derived cases.
 
-**R2. §4's locking restrictions give the wrong message, and the tests were
-reworded to match.**
-- `bind/query.rs:301-321` wraps the four restrictions in `not_supported(…)`.
-  `SELECT count(*) FROM t FOR UPDATE` → `not supported yet: FOR UPDATE is
-  not allowed with aggregate functions`.
-- Doc §4, and PG 17.11 (observed), give 0A000 `FOR UPDATE is not allowed
-  with aggregate functions`, and likewise `… with GROUP BY clause`,
-  `… with DISTINCT clause` and `… with UNION/INTERSECT/EXCEPT`, with
-  FOR SHARE alike.
-- `tests/bind_surface.rs:110-130` expects the prefixed text through
-  `refused!`. That rewords six of the doc's pairs, which Limit 4 and
-  "Do not: reword … a pair, message" forbid.
-- **Fix:** use the doc's messages byte for byte, and check the six cases
-  with the doc's text.
+**R7. A locking clause over a FROM subquery is accepted and ignored (B4),
+and the HAVING restriction is missing.**
+- **Where:**
+  - `locked_relations` (`bind/query.rs:2021-2047`) skips
+    `RteKind::Subquery`. It is unchanged since 7e67114c, and the previous
+    gate missed it.
+  - §4 says a locking clause is "recorded on the relations they lock … with
+    PG17's restrictions". `check_lock`'s own doc cites PG17's
+    `CheckSelectLocking`.
+- **Observed:**
+  - `SELECT * FROM (SELECT a FROM t) s FOR UPDATE` binds with `locks: []`.
+    17.11 locks t's rows (the lock is pushed down into the subquery).
+  - `SELECT * FROM (SELECT count(*) FROM t) s FOR UPDATE` binds; 17.11 gives
+    0A000 `FOR UPDATE is not allowed with aggregate functions`.
+  - `… FROM (SELECT a FROM t) s FOR UPDATE OF s` → 42P01 here; 17.11 binds
+    it.
+  - `SELECT 1 FROM t HAVING true FOR UPDATE` binds; 17.11 gives 0A000
+    `FOR UPDATE is not allowed with HAVING clause` (`CheckSelectLocking`
+    checks it between GROUP BY and the aggregates).
+- **Effect:** a `SELECT … FOR UPDATE` whose plan would lock no row is the
+  wrong answer B4 exists to stop.
+- **Fix, one of these** (record which in RESULT for the doc's next draft,
+  T-5):
+  - (a) PG17's rule: push the lock into each FROM subquery, recursively,
+    and record its base relations. Apply the restrictions to that
+    subquery. Let OF name a subquery's alias.
+  - (b) Refuse a locking clause that reaches a FROM subquery with 0A000
+    `not supported yet: %s`, under a name of Work 6's kind.
+- **Either way:**
+  - Add the HAVING restriction (`FOR UPDATE|FOR SHARE is not allowed with
+    HAVING clause`, in PG17's order).
+  - Add the statements above as derived cases.
+  - `SELECT * FROM (VALUES (1)) v FOR UPDATE` must keep binding (17.11 binds
+    it and locks nothing).
 
-**R3. A three-part column reference drops its schema and binds to whatever
-item has that name.**
-- `bind/query.rs:1261` matches `[qualifier, column] | [_, qualifier,
-  column]`, so the first part is never looked at.
-- Observed:
-  - `SELECT * FROM t WHERE s2.t.a = 1` binds, filtering on `public.t.a`.
-    PG17 gives 42P01 `invalid reference to FROM-clause entry for table
-    "t"`, DETAIL `There is an entry for table "t", but it cannot be
-    referenced from this part of the query.`
-  - So do `SELECT nosuch.t.a FROM t`, `SELECT public.s.a FROM (SELECT 1 AS
-    a) s` and `SELECT public.x.a FROM t x`. PG17 refuses all three with that
-    error, because a schema-qualified reference matches only an unaliased
-    relation item of that relation.
-- That returns rows where PG17 fails, from a qualifier the binder accepted
-  and ignored (B4).
-- **Fix:** take PG17's rule. A schema-qualified `schema.rel.col` matches
-  only an unaliased relation item whose relation is `schema.rel`, and fails
-  otherwise with the 42P01 above. Each case is a derived case observed on
-  PG 17.11, as the review recorded its own. Or refuse the three-part form
-  with 0A000.
-- `SELECT public.t.a FROM t` and `SELECT s2.t.x FROM s2.t` must keep
-  binding.
+**R8. Quoted or schema-qualified spellings of §3.1 types fail with 42601
+(ESCALATE c).**
+- **Where:**
+  - `types.rs:1047-1052`: a `Custom` type with no modifiers that resolves
+    to a §3.1 type returns `TypmodNotAllowed`. The comment assumes
+    modifiers were written, but that branch runs only when none were.
+  - The modifiers case goes to the 0A000 branch above it, so it is
+    inverted.
+- **Observed (crate → 17.11):**
+  - `SELECT 1::pg_catalog.int4`, `1::"int4"`, `CAST(1 AS "numeric")`,
+    `'1'::"varchar"`, `pg_catalog.int4 '1'`, `"numeric" '1'`,
+    `"interval" '1 day'` and `'{1}'::"int4"[]` → 42601 `type modifier is
+    not allowed for type "…"` here. 17.11 binds each as the §3.1 type, with
+    the names `int4`, `numeric`, `varchar` and `interval`.
+  - `1::text(5)` → 0A000 `not supported yet: type TEXT with type modifiers`
+    here; 17.11 gives 42601 `type modifier is not allowed for type "text"`.
+- **Fix:**
+  - A `Custom` name that resolves (§2.3) to a §3.1 type, with no modifiers,
+    is that type, named by §2.5 as the keyword spelling is.
+  - With modifiers on a type that takes none, it is 42601 as PG17 has it.
+    `varchar`, `numeric` and the time types written as `Custom` with
+    modifiers take §3.1's typmod rules or stay 0A000, with the choice
+    recorded in RESULT.
+  - Add the cases above as derived cases.
+  - `SELECT '1'::"bpchar"` stays 0A000 `not supported yet: type character`
+    (outside §3.1), and `1::"nosuch"` stays 42704.
 
-**R4. The E-e ruling, extended to the same gap's type half: refuse what
-the spec does not yet define (below).**
-- `SELECT a FROM t FULL JOIN u USING (a)` binds the merged column to `t.a`;
-  PG17 binds `COALESCE(t.a, u.a)`.
-- A USING or NATURAL join whose common columns differ in type binds with no
-  check and no common type:
-  - `SELECT * FROM t NATURAL JOIN pt` and `SELECT 1 FROM t JOIN pt USING
-    (a, b)` bind. PG17 gives 42883 `operator does not exist: text =
-    integer`.
-  - `SELECT a + 2147483647 FROM t JOIN (SELECT 1::int8 AS a) s USING (a)`
-    binds as integer. PG17 gives bigint, so the binder's plan would
-    overflow where PG17 returns a value.
-  - `SELECT a FROM t LEFT JOIN (SELECT 1::int8 AS a) s USING (a)` is
-    integer here and bigint in PG17.
-- **Fix:** until C-2a-F1 lands, refuse with 0A000 `not supported yet: %s`
-  (Work 6's naming, listed in RESULT for the doc's next draft, T-5):
-  - (a) a FULL join with a non-empty USING or NATURAL column list;
-  - (b) a USING or NATURAL join any of whose common columns has two
-    different types.
-- Same-type INNER, LEFT and RIGHT joins and NATURAL with no common column
-  keep binding, so no pair of the doc changes; I checked every USING and
-  NATURAL pair of §2 to §5.
+## Anomalies (step 5)
+- **Bind time on USING chains is quadratic. No bound now; a spec
+  follow-up.**
+  - Measured on the tip (`SELECT a FROM t FULL JOIN u u0 USING (a) …`).
+    The parse step itself stays at 107 ms or less.
 
-**R5. Card rules.**
-- `types.rs:1209` has a non-test `unreachable!`, which Limit 2 forbids. I
-  could not reach it through the dialect, but it must go.
-- `match` on `sqlparser::ast` types with a `_` arm, against D-7:
-  - `bind/dml.rs:78` (`SetExpr`);
-  - `bind/expr.rs:1126,1128` (`Expr` in output naming);
-  - `bind/query.rs:98,100` (`Expr`, `Value`);
-  - `bind/query.rs:298` (`SetExpr` in the lock check).
-- Acceptance line 8 greps only `surface.rs`, so it misses these.
+    | FULL joins | Statement size | Debug build | Release build |
+    |---|---|---|---|
+    | 1,250 | 34 KB | 1.4 s | 0.72 s |
+    | 2,500 | 69 KB | 5.4 s | 2.6 s |
+    | 5,000 | 139 KB | 19.1 s | 8.9 s |
 
-## E-e ruling (step 4)
-**It is a spec gap, not a defect against draft 2.**
-- §2.4 says only that a USING or NATURAL join "exposes each common column
-  once" and that each copy stays reachable. It does not say which copy, of
-  what type, or through what comparison.
-- §1.1's bound statement has no node for a merged value, so the card could
-  not express PG17's `COALESCE(t.a, u.a)` without a spec change.
+  - The release 5,000-join statement also completes on a 2 MiB thread
+    (§1.3's floor).
+  - No §1.3 limit applies:
+    - JOIN and USING are not operator words, so the operator depth is 0;
+    - the pin parses a flat join chain into a list, so the nesting limit
+      never trips.
+  - Limit 5 forbids the card adding a bound.
+  - The cost comes from §1.1's merged column held by value: each FULL
+    join's COALESCE copies the previous one. A sharing node, or a §1.3
+    bound, is the doc's to choose (C-2-SPEC-3-F2 item 1). C-5's statement
+    timeout is no defence at bind time.
+- **Doc gaps against PG:**
+  - FOR UPDATE on the nullable side of an outer join: 17.11's `\gdesc`
+    binds `SELECT t.a FROM t LEFT JOIN u ON true FOR UPDATE [OF u]`, because
+    the error is raised by the planner. It is C-3's, and the doc should say
+    so.
+  - ARRAY(subquery): §2.5 names it, but §4 does not admit it. The crate
+    refuses it with 0A000 `not supported yet: subquery arguments` (17.11
+    binds it); the name is not in §4's list.
+  - The LATERAL hint matches §2.4's pair. I did not re-probe the NATURAL
+    message or the RowDescription base relation.
+  - All of these go to C-2-SPEC-3-F2.
 
-**C-2a may not merge with the divergence recorded.** It must refuse FULL
-JOIN … USING or NATURAL with 0A000 until the spec says otherwise (R4a).
-- The bound column reference names `t`'s entry and attribute directly
-  (`ColumnRef` → (rte, attno) of `t`, not of the join's entry).
-- So no later reader (C-3, C-4, C-2b's record) can tell it from a plain
-  `t.a` and recover the FULL semantics. Every right-only row would read
-  NULL, which is a wrong answer.
-- Refusing never returns a wrong answer, and it narrows the slice by one
-  combination for one follow-up's length.
-- The same reasoning covers the type half (R4b), which PG17 resolves
-  through the same `buildMergedJoinVar` / `transformJoinUsingClause` path.
+## Mutation evidence (step 6)
+- **How they ran:** each mutant got a fresh `git archive d43a2d45 nucleus/v3
+  nucleus/v2 | tar -x -m` extract and a copy of a pristine target with
+  nucleus-sql's artifacts deleted, 6 at a time. The baseline on a clean
+  extract passed (`bind_names`, `bind_limits` and `bind_surface`).
+- **Results:**
 
-## Mutation evidence (step 5)
-- **How they ran:** every mutant got a fresh `git archive 7e67114c
-  nucleus/v3 nucleus/v2 | tar -x -m` extract and a copy of one pristine
-  target with nucleus-sql's artifacts deleted, 6 at a time. The baseline
-  on a clean extract passed (10 binaries, all ok).
-- **The card's mutants:** rows 1-39 used the review's definitions, which I
-  re-read against each named site: 40 runs (row 28 twice), all caught by
-  the test the card names. FIXTURE-POLY-ROWS-ABSENT's first failure is the
-  pair, `array_length(ARRAY[1], 1)`.
-- **Gate's own, on the riskiest logic:** all caught.
-  - RIGHT-MERGED-LEFT (`kind == Right && false`) → t_bind_names.
-  - USING-COPY-INVERTED (the right copy for every kind but RIGHT) →
-    t_bind_names.
-  - IO-FROM-STRING-ASSIGN (I/O from text admitted in assignment) →
-    t_bind_types (`INSERT INTO t(a) SELECT '1'::text` binds).
-  - AND-LEFT-UNCOERCED (the left operand of AND/OR not coerced) →
-    t_bind_types (`WHERE 1 AND true` binds).
-- **R1 is in effect a live uncaught mutant:** "a §1.3 word missing from
-  the list". It went unseen because WORDS-ANDOR-ONLY strips every word but
-  AND and OR at once, so only an all-or-nothing edit is caught.
-- **Row 28's amended reading is acceptable.**
-  - The doc's definition is "commas do not divide segments, so a
-    statement's operator tokens count in total".
-  - Under §1.3's max-combining groups, removing the comma reset alone
-    leaves each `(-1)` row at depth 1, so the doc's INSERT pair cannot kill
-    that edit.
-  - The literal edit (28a) is killed by the derived two-item 6,000 `+`
-    case. The doc's intended semantics (28b) are killed by the doc's own
-    pair.
-  - The missing pair is the doc's gap (C-2a-F1, item 4), not the card's.
-- No mutant was committed. All extracts and targets are deleted, and
-  `git status` in the worktree is clean apart from this file.
+  | Mutant | Definition | Result |
+  |---|---|---|
+  | 46–51 | The worker's, re-read against the sites | caught by `t_bind_names` |
+  | O6 | The worker's | caught (`SELECT "coalesce"(1,2)` binds) |
+  | G1, gate's own, R3's order: R3-DB-AFTER-RELATION | The four-part branch calls `find_relation` before the database check | caught (`r2`'s `SELECT otherdb.s2.t.x FROM t` → 42501 instead of 0A000) |
+  | G2, gate's own: INNER-BOTH-CHANGE-RIGHT | An INNER join whose copies both change reads the right copy | caught (`SELECT a FROM t JOIN (SELECT n AS a FROM tv) v USING (a)` reads v's relabelled copy) |
+
+- No mutant was committed. Every extract and target is deleted.
 
 ## NITs
-- NIT: N1. `SELECT postgres.public.t.a FROM t` → 42601 `improper qualified
-  name`; PG17 binds it. Refusal is safe, but the code is 42601, not 0A000.
-  Fold it into R3's rule (database part checked, as §2.2 does for
-  relations).
-- NIT: N2. `SELECT j.a FROM (t JOIN u USING (a)) AS j` → 0A000 `aliased
-  joins`; PG17 binds it. The name is outside §4's list; list it in RESULT
-  (T-5).
-- NIT: N3. `SELECT a AS x, a AS x FROM t ORDER BY x` → 42702; PG17 binds it
-  (the review's anomaly). It is a refusal, not a wrong answer.
-- NIT: the length-coercion explicit flag is keyed on `target.oid ==
-  VARCHAR` rather than the function's arity. That is correct within §3.1,
-  and it says so.
-- NIT: the review's anomaly note says `pg17_catalog.sql` carries a
-  "Revised 2026-11-29" header. That is correct and matches A6 ("as the
-  review re-extracted them").
+- NIT: `SELECT pg_catalog.coalesce(1,2)` → 42883 naming `coalesce(…)`;
+  17.11 names `pg_catalog.coalesce(…)`.
+- NIT: `SELECT 1::public.int4` → 42704 `type "int4" does not exist`; 17.11
+  names it as written, `"public.int4"`.
+- NIT: `SELECT (SELECT t.a FROM s2.t) FROM t` → 42703 with no DETAIL; 17.11
+  adds `There is a column named "a" in table "t", but it cannot be
+  referenced from this part of the query.` No pair gives it.
 
 ## Follow-ups
-- **C-2a-F1 (spec card, C-2-binder draft 3; the review's C-2-SPEC-2-F2
-  folded in).** It does the following:
-  - (1) §2.4, a join's merged column: the left copy for INNER and LEFT,
-    the right for RIGHT, and COALESCE of both for FULL. It adds a §1.1 node
-    for the FULL case, and states the column's type through
-    `select_common_type`, with the construct `JOIN/USING`, each side
-    coerced. It states the implied `=` call per common column, resolved by
-    §3.5 with its 42883 and 42725 and recorded with its function for §5.1
-    (C-2b's record). Each point is observed on 17.11 (the pairs above).
-    When it lands, a card lifts R4's refusals.
-  - (2) §2.5's output-name rule, the review's strong/weak text.
-  - (3) §6's fixture sentence, "§1.3–§5 … zero-argument functions
-    included".
-  - (4) A DEPTH-COUNTS-TOTAL pair that kills the comma-only edit (two
-    select-list items of 6,000 `+`).
-  - (5) §2.4's schema-qualified column reference (`schema.rel.col`,
-    `db.schema.rel.col`), stating the rule R3 implements.
-- **C-2a-F2 (C-2b's card, before its gate).** C-2b's record must hold the
-  USING equality's function once C-2a-F1 defines it. Until then, C-2b's
-  PRIV-USING pairs cover columns only, which C-2b's card should state as a
-  known gap.
+- **C-2a-F3 (binder, after C-2-SPEC-3-F2 states the pairs).** Duplicates in
+  a USING list or input.
+  - `SELECT * FROM t JOIN u USING (a, a)` binds here with columns `a, a, b,
+    c, d`. That breaks §2.4's "exposes each common column once". 17.11 gives
+    42701 `column name "a" appears more than once in USING clause`.
+  - A common column that appears twice in one input
+    (`(SELECT 1 AS a, 2 AS a) x JOIN t USING (a)`, and NATURAL alike) gives
+    42702 `column reference "a" is ambiguous` here. 17.11 gives 42702
+    `common column name "a" appears more than once in left table` (or
+    `right table`).
+  - The three NITs above may ride along.
+- **C-2-SPEC-3-F2 (spec, C-2-binder draft 4).** It covers:
+  - (1) §1.1/§1.3: the cost of USING and NATURAL chains. Either a node that
+    shares a join's merged column, or a stated bound, with the measurement
+    above.
+  - (2) §4: a locking clause over FROM subqueries and the HAVING
+    restriction, stated with their pairs. If R7 takes option (b), add the
+    refusal's name.
+  - (3) §2.4: the USING-duplicate pairs of C-2a-F3.
+  - (4) §2.5 against §4: ARRAY(subquery), admitted or named as refused.
+  - (5) FOR UPDATE on the nullable side of an outer join, as C-3's.
+  - (6) §2.2/§2.3: quoted and schema-qualified type names (R8's pairs).
