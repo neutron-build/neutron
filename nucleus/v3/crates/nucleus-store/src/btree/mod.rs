@@ -53,7 +53,7 @@
 //!   the structure): a split never reaches past its retained path, and one
 //!   that would is an engine invariant violation, XX000. Tests
 //!   `tree_model_exact`, `split_without_retained_ancestor_refused` (through
-//!   [`BTree::insert_early_release`], the seed's X-0-F1-F1 hook); mutants
+//!   `BTree::insert_early_release`, the seed's X-0-F1-F1 hook); mutants
 //!   COUPLING-EARLY-RELEASE, G-ERR-AS-ROOT.
 //! - **Reader coupling and the cold-page restart** (§6.2: "Readers use shared
 //!   latches, top-down. They hold the parent while they latch the child"; §5.3:
@@ -594,7 +594,7 @@ impl<'p, H: File, P: Primitives> BTree<'p, H, P> {
     /// [`StoreError::HeightBound`] for a descent or a root split past the
     /// pool's height bound (§5.4); [`StoreError::Invalid`] for an entry key
     /// past `K_MAX`, an entry value past `V_INLINE` or an entry
-    /// [`entry::validate_entry`] refuses, each an engine invariant violation
+    /// `entry::validate_entry` refuses, each an engine invariant violation
     /// since "Apply never sees it" (§3.2), raised before the gate;
     /// [`StoreError::Stopped`] once a failure was marked.
     pub fn insert(&self, key: &[u8], value: &[u8], w: u64) -> Result<Inserted, StoreError> {
