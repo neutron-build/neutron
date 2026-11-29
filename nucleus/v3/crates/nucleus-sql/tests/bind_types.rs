@@ -74,6 +74,8 @@ fn t_bind_types() {
         ("SELECT 1::text, '1'::text::int4, 1::varchar, true::text", Expect::Outputs(&[("text", T), ("text", I), ("varchar", "character varying"), ("text", T)])),
         ("INSERT INTO t(a) VALUES (true)", Expect::Err("42804", "column \"a\" is of type integer but expression is of type boolean", "", "You will need to rewrite or cast the expression.")),
         ("SELECT 1::date", Expect::Err("42846", "cannot cast type integer to date", "", "")),
+        // §3.4's own statement for the I/O rule's context: `SELECT length(1)` fails (§3.5).
+        ("SELECT length(1)", Expect::Err("42883", "function length(integer) does not exist", "", "No function matches the given name and argument types. You might need to add explicit type casts.")),
         ("SELECT true::date", Expect::Err("42846", "cannot cast type boolean to date", "", "")),
         // §3.7: fixed-type contexts.
         ("SELECT * FROM t WHERE 'true'", Expect::Outputs(&[("a", I), ("b", T), ("c", "bigint")])),
@@ -88,6 +90,15 @@ fn t_bind_types() {
         ("SELECT 1 FROM t WHERE 1 AND true", Expect::Err("42804", "argument of AND must be type boolean, not type integer", "", "")),
         ("SELECT 1 FROM t WHERE true OR 1", Expect::Err("42804", "argument of OR must be type boolean, not type integer", "", "")),
         ("SELECT NOT 1", Expect::Err("42804", "argument of NOT must be type boolean, not type integer", "", "")),
+        // Derived from §3.3 and §3.7's rules, each observed on PG 17.11 by card C-2a's review:
+        // both operands of AND and OR coerce to boolean, an unknown one included; the IS TRUE
+        // tests coerce theirs; a parameter tested only by IS NULL stays undetermined.
+        ("SELECT 'true' AND true, NULL OR false, NOT 'false'", Expect::Outputs(&[("?column?", "boolean"), ("?column?", "boolean"), ("?column?", "boolean")])),
+        ("SELECT 1 IS TRUE", Expect::Err("42804", "argument of IS TRUE must be type boolean, not type integer", "", "")),
+        ("SELECT 'yes' IS NOT FALSE", Expect::Outputs(&[("?column?", "boolean")])),
+        ("SELECT 1 WHERE $1 IS NULL", Expect::Err("42P18", "could not determine data type of parameter $1", "", "")),
+        ("SELECT 1 FROM tv WHERE v", Expect::Err("42804", "argument of WHERE must be type boolean, not type character varying", "", "")),
+        ("INSERT INTO tv(i) SELECT v FROM tv", Expect::Err("42804", "column \"i\" is of type integer but expression is of type character varying", "", "You will need to rewrite or cast the expression.")),
         ("SELECT (SELECT a, d FROM u) FROM t", Expect::Err("42601", "subquery must return only one column", "", "")),
         ("SELECT * FROM t WHERE a IN (SELECT a, d FROM u)", Expect::Err("42601", "subquery has too many columns", "", "")),
         ("SELECT 1 FROM t WHERE a = ANY(SELECT a, d FROM u)", Expect::Err("42601", "subquery has too many columns", "", "")),

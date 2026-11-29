@@ -257,27 +257,14 @@ impl Binder<'_> {
             }
             Spine::Is(test) => {
                 let operand = match test {
-                    IsTest::Null | IsTest::NotNull => {
-                        // Any value can be tested for null-ness; an unresolved constant becomes text.
-                        if left.ty.is_unknown() {
-                            coerce::coerce(
-                                self,
-                                left,
-                                PgType::bare(types::TEXT),
-                                Context::Implicit,
-                                &Failure::Implicit,
-                            )?
-                        } else {
-                            left
-                        }
-                    }
-                    IsTest::True | IsTest::NotTrue | IsTest::False | IsTest::NotFalse => {
-                        if left.ty.is_unknown() {
-                            coerce::to_boolean(self, left, "IS TRUE")?
-                        } else {
-                            left
-                        }
-                    }
+                    // Any value can be tested for null-ness, an unknown one as it is (PG17's
+                    // NullTest coerces nothing), so a parameter tested alone stays undetermined.
+                    IsTest::Null | IsTest::NotNull => left,
+                    // PG17 `transformBooleanTest`: the operand is coerced to boolean, named by its test.
+                    IsTest::True => coerce::to_boolean(self, left, "IS TRUE")?,
+                    IsTest::NotTrue => coerce::to_boolean(self, left, "IS NOT TRUE")?,
+                    IsTest::False => coerce::to_boolean(self, left, "IS FALSE")?,
+                    IsTest::NotFalse => coerce::to_boolean(self, left, "IS NOT FALSE")?,
                 };
                 Ok(Expr::node(bool, Head::Is(test), vec![operand], Vec::new()))
             }
@@ -321,9 +308,11 @@ impl Binder<'_> {
         }
     }
 
-    /// AND or OR (§1.3, n-ary): the right operand is coerced to boolean in
-    /// assignment context; a left operand of the same kind takes it as its
-    /// last argument, as PG17's `makeAndExpr` and `makeOrExpr` build them.
+    /// AND or OR (§1.3, n-ary): each operand is coerced to boolean in
+    /// assignment context (§3.7), the left one first, as PG17's
+    /// `transformBoolExpr` does; a left operand of the same kind takes the
+    /// right one as its last argument, as `makeAndExpr` and `makeOrExpr`
+    /// build them.
     fn boolean_chain(
         &mut self,
         left: Expr,
@@ -334,14 +323,9 @@ impl Binder<'_> {
         let word = if is_and { "AND" } else { "OR" };
         let head_kind = if is_and { Head::And } else { Head::Or };
         let bool = PgType::bare(types::BOOL);
+        let left = coerce::to_boolean(self, left, word)?;
         let right = self.bind_expr(right, clause)?;
         let right = coerce::to_boolean(self, right, word)?;
-        if left.ty != bool {
-            return Err(BindError::BooleanArgument {
-                construct: word,
-                found: types::format_type(left.ty),
-            });
-        }
         let (left_ty, _, head, mut args, subqueries) = left.into_parts();
         Ok(match head {
             Head::And if is_and => {
@@ -691,6 +675,8 @@ impl Binder<'_> {
                     return Err(not_supported("$0"));
                 }
                 let given = self.input.param_types.get(index - 1).copied().unwrap_or(0);
+                // Every parameter written is counted, so one never coerced is 42P18 (§3.3).
+                self.note_param(index);
                 // Undetermined so far: unknown until the first type it is coerced to (§3.3).
                 let oid = match (given, self.param_type(index)) {
                     (given, _) if given != 0 => given,

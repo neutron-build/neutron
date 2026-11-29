@@ -28,12 +28,17 @@ pub(crate) enum Failure {
     Limit(&'static str),
     /// A common type: 42804 `%s types %s and %s cannot be matched`.
     Common(String),
+    /// A fixed-type context (§3.7): 42804 `argument of %s must be type boolean, not type %s`.
+    Boolean(&'static str),
     /// An implicit coercion inside a resolution, whose caller reports the error.
     Implicit,
 }
 
 impl Failure {
     fn error(&self, from: PgType, to: PgType) -> BindError {
+        // PG17 names both types with `format_type_be`, without a typmod.
+        let from = PgType::bare(from.oid);
+        let to = PgType::bare(to.oid);
         match self {
             Failure::Explicit | Failure::Implicit => {
                 BindError::CannotCast(types::format_type(from), types::format_type(to))
@@ -51,6 +56,10 @@ impl Failure {
                 construct: construct.clone(),
                 first: types::format_type(from),
                 second: types::format_type(to),
+            },
+            Failure::Boolean(construct) => BindError::BooleanArgument {
+                construct,
+                found: types::format_type(from),
             },
         }
     }
@@ -239,27 +248,40 @@ fn same_type(
 }
 
 /// Coerce to boolean in assignment context: §3.7's fixed-type contexts, with
-/// `construct` naming the place (`WHERE`, `AND`, ...).
+/// `construct` naming the place (`WHERE`, `AND`, ...). PG17's
+/// `coerce_to_boolean`: the coercion is tried in the assignment context, and
+/// a type with no path there is 42804.
 pub(crate) fn to_boolean(
     b: &mut Binder<'_>,
     expr: Expr,
     construct: &'static str,
 ) -> Result<Expr, BindError> {
-    let found = expr.ty;
-    let bool = PgType::bare(types::BOOL);
-    if found.oid == types::UNKNOWN || found.oid == types::BOOL {
-        return coerce(
-            b,
-            expr,
-            bool,
-            CoercionContext::Assignment,
-            &Failure::Implicit,
-        );
-    }
-    Err(BindError::BooleanArgument {
-        construct,
-        found: types::format_type(found),
-    })
+    coerce(
+        b,
+        expr,
+        PgType::bare(types::BOOL),
+        CoercionContext::Assignment,
+        &Failure::Boolean(construct),
+    )
+}
+
+/// Coerce a value to a target column's type and typmod in assignment
+/// context (§3.4, §3.8): INSERT's values and query, UPDATE's and ON
+/// CONFLICT's SET; 42804 `column "%s" is of type %s but expression is of
+/// type %s` when there is no path.
+pub(crate) fn to_column(
+    b: &mut Binder<'_>,
+    expr: Expr,
+    column_type: PgType,
+    column: &str,
+) -> Result<Expr, BindError> {
+    coerce(
+        b,
+        expr,
+        column_type,
+        CoercionContext::Assignment,
+        &Failure::Column(column.to_owned()),
+    )
 }
 
 /// Coerce LIMIT, OFFSET and FETCH's count to bigint in assignment context (§3.7).

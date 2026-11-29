@@ -131,8 +131,8 @@ fn t_bind_limits() {
         "5,001 subscripts",
     );
     let both = format!(
-        "SELECT ({}){}",
-        repeated(6_000, "1 + ").trim_end_matches(" + ").to_owned(),
+        "SELECT (1{}){}",
+        repeated(6_000, " + 1"),
         repeated(6_000, " + 1")
     );
     assert_refused(
@@ -142,17 +142,33 @@ fn t_bind_limits() {
     );
     // Lists are segments: their length does not raise the depth.
     let in_list = format!(
-        "SELECT count(*) FROM t WHERE a IN (0{}1)",
-        repeated(19_999, ", 1")
+        "SELECT count(*) FROM t WHERE a IN ({})",
+        (0..20_000)
+            .map(|i| i.to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
     );
     assert_eq!(bind_on(&c, 2 * MIB, &in_list).unwrap(), 1);
     let insert = format!("INSERT INTO u(a) VALUES (-1){}", repeated(19_999, ", (-1)"));
     assert_eq!(bind_on(&c, 2 * MIB, &insert).unwrap(), 0);
     let case = format!(
         "SELECT CASE{} END FROM t",
-        repeated(20_000, " WHEN a = 1 THEN 1")
+        (0..20_000)
+            .map(|i| format!(" WHEN a = {i} THEN {i}"))
+            .collect::<String>()
     );
     assert_eq!(bind_on(&c, 2 * MIB, &case).unwrap(), 1);
+    // Derived from §1.3's rule, for DEPTH-COUNTS-TOTAL read at its site (a
+    // comma's reset): commas divide the statement's top-level segments, so
+    // two select-list items of 6,000 `+` each have operator depth 6,000 and
+    // bind (the doc's 20,000-row INSERT does not tell the two apart, since
+    // each row's `-` sits in its own group).
+    let two_items = format!(
+        "SELECT 1{}, 1{}",
+        repeated(6_000, " + 1"),
+        repeated(6_000, " + 1")
+    );
+    assert_eq!(bind_on(&c, 2 * MIB, &two_items).unwrap(), 2);
     // A multi-statement query string: one statement's depth refuses none other.
     let parsed = parse(&format!("{}; {}", plus_chain(3), plus_chain(10_001))).unwrap_err();
     assert_eq!(parsed.parts().detail.as_deref(), Some(OPERATOR_DETAIL));
@@ -213,7 +229,7 @@ fn t_bind_limits() {
             format!(
                 "SELECT true = ANY (ARRAY[{}true{}])",
                 repeated(23, "true = ANY (ARRAY["),
-                repeated(23, "]))")
+                repeated(23, "])")
             ),
         ),
     ];

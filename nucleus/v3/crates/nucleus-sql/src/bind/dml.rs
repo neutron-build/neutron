@@ -14,7 +14,7 @@ use sqlparser::ast::{
     Statement, TableObject, Update,
 };
 
-use crate::bind::coerce::{self, Context, Failure};
+use crate::bind::coerce;
 use crate::bind::query::{coerce_query_to_columns, is_default};
 use crate::bind::{Binder, not_supported};
 use crate::catalog::PgType;
@@ -203,13 +203,7 @@ impl Binder<'_> {
             return Ok(Expr::leaf(ty, Head::Default));
         }
         let bound = self.bind_expr(expr, Clause::Values)?;
-        coerce::coerce(
-            self,
-            bound,
-            ty,
-            Context::Assignment,
-            &Failure::Column(column.to_owned()),
-        )
+        coerce::to_column(self, bound, ty, column)
     }
 
     /// ON CONFLICT (§3.8).
@@ -339,13 +333,7 @@ impl Binder<'_> {
             return Ok(Expr::leaf(ty, Head::Default));
         }
         let bound = self.bind_expr(expr, clause)?;
-        coerce::coerce(
-            self,
-            bound,
-            ty,
-            Context::Assignment,
-            &Failure::Column(column.to_owned()),
-        )
+        coerce::to_column(self, bound, ty, column)
     }
 
     /// An UPDATE (§3.8).

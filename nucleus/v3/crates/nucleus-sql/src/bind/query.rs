@@ -1465,13 +1465,7 @@ fn coerce_body_to_columns(
 ) -> Result<(), BindError> {
     let one = |b: &mut Binder<'_>, expr: &mut Expr, ty: PgType, name: &str| {
         let moved = std::mem::replace(expr, Expr::placeholder());
-        *expr = coerce::coerce(
-            b,
-            moved,
-            ty,
-            Context::Assignment,
-            &Failure::Column(name.to_owned()),
-        )?;
+        *expr = coerce::to_column(b, moved, ty, name)?;
         Ok::<(), BindError>(())
     };
     match body {

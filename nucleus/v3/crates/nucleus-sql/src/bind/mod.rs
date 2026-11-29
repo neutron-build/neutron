@@ -273,6 +273,14 @@ impl<'a> Binder<'a> {
         self.param_types[index - 1] = oid;
     }
 
+    /// Count parameter `$index` as written: the list of parameter types
+    /// reaches it, 0 while undetermined (§3.3).
+    pub(crate) fn note_param(&mut self, index: usize) {
+        if self.param_types.len() < index {
+            self.param_types.resize(index, 0);
+        }
+    }
+
     /// The type a parameter has so far: 0 while undetermined (§3.3).
     pub(crate) fn param_type(&self, index: usize) -> u32 {
         self.param_types.get(index - 1).copied().unwrap_or(0)

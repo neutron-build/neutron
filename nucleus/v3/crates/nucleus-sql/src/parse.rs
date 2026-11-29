@@ -559,11 +559,11 @@ pub fn operator_depth(tokens: &[TokenWithSpan]) -> usize {
                 brackets.push(bracket);
             }
             Kind::Close(bracket) => {
-                // An END of a bracket: the groups CASE opened inside it close first.
-                while stack.len() > 1 && stack[stack.len() - 1].is_case {
-                    close_group(&mut stack);
-                }
                 if brackets.last() == Some(&bracket) {
+                    // The groups CASE opened inside this bracket's group close first.
+                    while stack.len() > 1 && stack[stack.len() - 1].is_case {
+                        close_group(&mut stack);
+                    }
                     brackets.pop();
                     close_group(&mut stack);
                     if bracket == Bracket::Square
