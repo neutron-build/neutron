@@ -5,7 +5,8 @@
 // routes that verdict found, a directive reached under another name, a listed
 // type under a name the lint did not follow, and the method form's scope, and
 // the routes found while closing those: a directive assembled from a macro's
-// variables, and a listed type's name or `Self` handed to a macro.
+// variables, a listed type's name or `Self` handed to a macro, and an item's
+// name passed to a macro that steps into it.
 //! API-surface lint (PLAN-v3 §6.1): standard-tier code may use only allowlisted
 //! public items of the core crates nucleus-store, nucleus-env, nucleus-am and nucleus-txn.
 //!
@@ -69,6 +70,11 @@
 //!   an invocation inside an impl for the type is followed by name through
 //!   the crate's `macro_rules!`, to any depth, and refuses the invocation
 //!   when a rule reaches a withheld item through `Self` or hands `Self` on.
+//!   Nor is an item's name passed to a macro that steps into it: a listed
+//!   type's name followed by `::` and a macro variable (`BTree::$f`), the
+//!   same through `Self`, and a withheld name given as an argument to a
+//!   macro whose rules step from a macro variable into an item
+//!   (`$x.$m()`), through the macros they invoke.
 
 use std::collections::HashMap;
 use std::process::ExitCode;

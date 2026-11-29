@@ -5,8 +5,9 @@
 # verdict found: a directive under another name, a listed type under a name the
 # lint did not follow, the method form's scope, a proc-macro crate, a build
 # script, and this self-test's shell-error check; and, while closing those, a
-# directive assembled from a macro's variables, and a listed type's name or
-# `Self` handed to a macro.
+# directive assembled from a macro's variables, a listed type's name or
+# `Self` handed to a macro, and an item's name passed to a macro that steps
+# into it.
 # Standard-tier code may use only the allowlisted public API of the core crates
 # nucleus-store, nucleus-env, nucleus-am and nucleus-txn (PLAN-v3 §6.1). Allowlist: api-allowlist.txt.
 #
@@ -37,8 +38,9 @@
 #   allowlisted through an entry that names it and through a module or
 #   crate-root entry above it (the allowlist's header says more). Its name is
 #   not handed to a macro as an argument (a macro can step from it into an
-#   item), and a `Self` written in a macro's rules is followed to where an
-#   `impl` for the type invokes the macro;
+#   item), a `Self` written in a macro's rules is followed to where an
+#   `impl` for the type invokes the macro, and an item's name is not passed
+#   to a macro that steps into it (`BTree::$f`, `$x.$m()`);
 # - a renamed dependency on a core crate, because the lint matches crate names.
 #   The grep below reads the manifests as text (so it also sees the root
 #   manifest's [workspace.dependencies], which cargo lists only where a crate
