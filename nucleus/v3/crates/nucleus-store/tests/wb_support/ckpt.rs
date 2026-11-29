@@ -7,14 +7,24 @@
 //! [`ckpt_fixture_full`], whose last dirty page sits in the pool's last
 //! ordinary frame (verdict A-3c-C-B-F1 (d)).
 //!
+//! Card A-3c-C-C adds (Work 7 and Work 8): the stand-ins' pre-touch of
+//! MapLeafs ([`s3_touch_leaves`]), step 2 called whole after a flip
+//! ([`s1_checkpoint`]), and S2's read-back ([`EpochOracle`], written from
+//! S-STORE §1 and §13; [`s2_read_image`], through the file and A-2's codecs
+//! and never the pool; [`s2_check`]).
+//!
 //! Every wait is on an event a hook or a thread sends; every bound is a
 //! count. Nothing reads a clock. Outside `#[test]` functions the helpers
 //! return `Result` and never unwrap.
 
 use std::sync::Arc;
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use nucleus_store::StoreError;
-use nucleus_store::buf::{Hold, ImageKey, PageKey, Pin, Pool};
+use nucleus_store::buf::{Hold, ImageKey, ImageMapRoot, PageKey, Pin, Pool, SlotUse};
+use nucleus_store::map::{self, MapGeometry};
+use nucleus_store::meta::Ref;
 use nucleus_store::sync::Primitives;
 
 use super::drive::{evict_out, s1_flip, s3_new_page, s3_touch};
@@ -137,9 +147,9 @@ pub fn ckpt_fixture<P: Primitives>(
 /// `N − 1`, the last one D1 passes. Every page is dirty since its creation,
 /// at content epoch 1. Then `s1_flip` runs (image 1; `e` 2; the list open),
 /// and each MapLeaf, resident and dirty since its creation, is pre-touched
-/// through [`s3_first_touch`] (S1's A-3c clause: D1's adoptions set an entry
-/// in it, which the touch check refuses while it is dirty at an epoch below
-/// `e`; card A-3c-C-B, Work 5a's stand-in limit and Work 9.10's rule (ii)).
+/// through [`s3_first_touch`] (§5.6's MapLeaf sentence, card A-3c-C-C's Work
+/// 3: D1's adoptions set an entry in it, and the touch check refuses a
+/// mutation at content epoch `e − 1` until the map phase has taken it).
 /// The reserve's five frames take the first five copies, and the next four
 /// first touches claim the oldest ones, whose four records are listed. The
 /// pool and its file.
@@ -206,5 +216,235 @@ pub fn first_touch<P: Primitives>(
     let p = pin(pool, key, &Hold::nothing())?;
     s3_first_touch(pool, &p, marker)?;
     drop(p);
+    Ok(())
+}
+
+/// S3, the pre-touch of the S3 row PLAN-v3 names for A-3c (card A-3c-C-C,
+/// Work 7 and Work 8; S-STORE §5.6 "When it copies": "A MapLeaf whose content
+/// epoch is `e − 1` is copied at its first mutation in epoch `e`, whether or
+/// not its frame is dirty and whatever slot it was loaded from, unless the
+/// map phase has taken that content for image `e − 1`"): for each MapLeaf of
+/// `leaves`, ascending, pin it and give it [`s3_first_touch`]'s first touch,
+/// which makes the epoch copy where [`Pool::needs_epoch_copy`] says so. A
+/// test calls it right after its flip, before a mutation of those MapLeafs'
+/// entries in the new epoch (the data phase's adoption of a page it maps, an
+/// eviction's entry set), which the touch check refuses without the copy
+/// until A-7a's `write_guard` makes it. The copies stay in the reserve until
+/// a claim or the map phase takes them: at `F` 18 (`R` 3) at most three are
+/// made without a claim, at `F` 46 (`R` 5) at most five.
+pub fn s3_touch_leaves<P: Primitives>(
+    pool: &Pool<WbFile, P>,
+    leaves: &[u64],
+) -> Result<(), StoreError> {
+    let mut order = leaves.to_vec();
+    order.sort_unstable();
+    for &i in &order {
+        let p = pin(pool, PageKey::MapLeaf(i), &Hold::nothing())?;
+        s3_first_touch(pool, &p, 0)?;
+        drop(p);
+    }
+    Ok(())
+}
+
+/// S3, step 2 "called after an S1 flip as A-7c's checkpoint will call it"
+/// (card A-3c-C-C, Work 7; S-STORE §15 S3: "step 2 (§13 step 2), its data
+/// phase and then its map phase"): [`Pool::step2_data`], then
+/// [`Pool::step2_map`], whose image root this answers. Run it after a flip
+/// the test made.
+pub fn s1_checkpoint<P: Primitives>(
+    pool: &Pool<WbFile, P>,
+) -> Result<nucleus_store::buf::ImageMapRoot, StoreError> {
+    pool.step2_data()?;
+    pool.step2_map()
+}
+
+/// The oracle of the page map and every page at the end of each epoch (card
+/// A-3c-C-C, Work 7; S-STORE §1: an image is "the state of the page map and
+/// every page at the end of epoch `k`"; §13: "Pages created or mutated only
+/// after the flip are not part of the image"), written from those sentences
+/// and from nothing in `step2.rs`. A test keeps it in step with the pool: a
+/// page made or mutated in the current epoch is [`Self::wrote`], a freed one
+/// [`Self::freed`], and each flip is [`Self::flip`], which freezes the
+/// markers and the mapped set as the closing epoch's image.
+#[derive(Debug, Clone)]
+pub struct EpochOracle {
+    /// The current epoch `e` (§1: it starts at 1).
+    pub e: u32,
+    /// Each mapped LPID's marker in the current epoch, as of now.
+    now: BTreeMap<u64, u8>,
+    /// Each closed image `k`: its mapped LPIDs and their markers.
+    images: BTreeMap<u32, BTreeMap<u64, u8>>,
+}
+
+impl EpochOracle {
+    /// A fresh file's oracle at epoch 1 (§1): nothing mapped, no image.
+    pub fn new() -> EpochOracle {
+        EpochOracle {
+            e: 1,
+            now: BTreeMap::new(),
+            images: BTreeMap::new(),
+        }
+    }
+
+    /// Page `x` was made or mutated in the current epoch with `marker`.
+    pub fn wrote(&mut self, x: u64, marker: u8) {
+        self.now.insert(x, marker);
+    }
+
+    /// Page `x` was freed (§4.2): unmapped from now on.
+    pub fn freed(&mut self, x: u64) {
+        self.now.remove(&x);
+    }
+
+    /// The flip that closes epoch `k = e` and opens `e + 1` (§13 step 0):
+    /// the markers and the mapped set as they are now are image `k`'s.
+    pub fn flip(&mut self) {
+        let k = self.e;
+        self.images.insert(k, self.now.clone());
+        self.e += 1;
+    }
+
+    /// Image `k`'s page map and pages: each mapped LPID's marker, and the
+    /// mapped set. `None` if no flip closed image `k`.
+    pub fn image(&self, k: u32) -> Option<(BTreeMap<u64, u8>, BTreeSet<u64>)> {
+        self.images
+            .get(&k)
+            .map(|m| (m.clone(), m.keys().copied().collect()))
+    }
+}
+
+/// What [`s2_read_image`] read from an image (card A-3c-C-C, Work 7): the
+/// image's page map and pages, as the file holds them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageRead {
+    /// The LPIDs the image's map maps.
+    pub mapped: BTreeSet<u64>,
+    /// Each mapped LPID's marker, read from the slot the map names.
+    pub markers: BTreeMap<u64, u8>,
+    /// Every slot the image references: its map pages' and its pages'.
+    pub slots: BTreeSet<u64>,
+    /// How many map pages the image's map holds, root included.
+    pub map_pages: u32,
+}
+
+/// S2, the read-back (card A-3c-C-C, Work 7; S-STORE §15 S2: "image `k`'s
+/// map from the slot step 2 records for its root; each page from the slot
+/// that map names, with its CRC checked and its content compared with the
+/// oracle's epoch-`k` content"): through [`WbFile::peek`] and A-2's codecs
+/// (`page::verify`, `map::check_map_page`), never the pool. From the root
+/// [`nucleus_store::buf::ImageMapRoot`] names, at its level, each MapInner
+/// and MapLeaf is read and verified with its position's id and checked as a
+/// map page; each non-null MapLeaf entry `x` is read and verified with id
+/// `x`. The answer is the mapped set, each page's marker, every slot
+/// referenced and the map pages' count.
+pub fn s2_read_image(
+    file: &WbFile,
+    root: ImageMapRoot,
+    geom: &MapGeometry,
+) -> Result<ImageRead, String> {
+    let ps = u64::from(super::PS);
+    let mut read = ImageRead {
+        mapped: BTreeSet::new(),
+        markers: BTreeMap::new(),
+        slots: BTreeSet::new(),
+        map_pages: 0,
+    };
+    // The page at `slot`, verified against `r` and `id`.
+    let page_at = |slot: u64, r: &Ref, id: u64| -> Result<Vec<u8>, String> {
+        let bytes = file.peek(slot * ps, ps as usize).map_err(said)?;
+        nucleus_store::page::verify(&bytes, r, id).map_err(said)?;
+        Ok(bytes)
+    };
+    // The map page at `(level, index)` through `r`, walked.
+    fn walk(
+        file: &WbFile,
+        geom: &MapGeometry,
+        read: &mut ImageRead,
+        level: u8,
+        index: u64,
+        r: Ref,
+        page_at: &dyn Fn(u64, &Ref, u64) -> Result<Vec<u8>, String>,
+    ) -> Result<(), String> {
+        let bytes = page_at(
+            r.slot,
+            &r,
+            map::position_id(map::Radix::Map, level, index).map_err(said)?,
+        )?;
+        map::check_map_page(&bytes, geom, level, index).map_err(said)?;
+        read.slots.insert(r.slot);
+        read.map_pages += 1;
+        let f = geom.fanout();
+        for c in 0..f {
+            let cr = map::map_ref(&bytes, geom, c).map_err(said)?;
+            if cr.is_null() {
+                continue;
+            }
+            if level == 0 {
+                let x = index * f + c;
+                let page = page_at(cr.slot, &cr, x)?;
+                let marker = page
+                    .get(super::MARK)
+                    .copied()
+                    .ok_or("a page shorter than the marker")?;
+                read.mapped.insert(x);
+                read.markers.insert(x, marker);
+                read.slots.insert(cr.slot);
+            } else {
+                let (cl, ci) = geom.child(level, index, c).map_err(said)?;
+                walk(file, geom, read, cl, ci, cr, page_at)?;
+            }
+        }
+        Ok(())
+    }
+    if root.root.is_null() {
+        return Err("the image root is null".into());
+    }
+    walk(file, geom, &mut read, root.level, 0, root.root, &page_at)?;
+    Ok(read)
+}
+
+/// S2's comparison (card A-3c-C-C, Work 7): the mapped set equals the
+/// oracle's image-`k` set, field for field; each marker equals the oracle's;
+/// `root.level` is `level`; and every slot the image references is `Used` in
+/// the pool's slot allocator (§4.4 item 2: "the image being written").
+pub fn s2_check<P: Primitives>(
+    read: &ImageRead,
+    root: ImageMapRoot,
+    oracle: &EpochOracle,
+    k: u32,
+    pool: &Pool<WbFile, P>,
+    level: u8,
+) -> Result<(), String> {
+    let Some((markers, mapped)) = oracle.image(k) else {
+        return Err(format!("the oracle has no image {k}"));
+    };
+    if root.image != k {
+        return Err(format!(
+            "the root is image {}'s, not image {k}'s",
+            root.image
+        ));
+    }
+    if root.level != level {
+        return Err(format!("the root is at level {}, not {level}", root.level));
+    }
+    if read.mapped != mapped {
+        return Err(format!(
+            "the image maps {:?}, the oracle {:?}",
+            read.mapped, mapped
+        ));
+    }
+    if read.markers != markers {
+        return Err(format!(
+            "the image's markers are {:?}, the oracle's {:?}",
+            read.markers, markers
+        ));
+    }
+    for slot in &read.slots {
+        if pool.slot_use(*slot).map_err(said)? != SlotUse::Used {
+            return Err(format!(
+                "slot {slot}, which the image references, is not Used"
+            ));
+        }
+    }
     Ok(())
 }

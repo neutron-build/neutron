@@ -33,6 +33,7 @@ use nucleus_store::meta::Ref;
 use nucleus_store::page::Kind;
 use nucleus_store::poison::{Poison, Sqlstate};
 use nucleus_store::sync::StdPrimitives;
+use wb_support::ckpt::s3_touch_leaves;
 use wb_support::drive::{
     evict, evict_out, s1_flip, s3_free, s3_make_mapleaf, s3_new_page, s3_touch,
 };
@@ -1790,6 +1791,10 @@ fn evict_steps() {
     *lock(&prev) = Some(h2);
     evict_out(pool, mapleaf(0)).unwrap();
     assert_eq!(s1_flip(pool).unwrap(), 2);
+    // Card A-3c-C-C, Work 8: x's eviction sets its entry in MapLeaf 0, clean
+    // at content epoch `e − 1`, which the touch check refuses until the map
+    // phase has taken it (§5.6): the MapLeaf is pre-touched first.
+    s3_touch_leaves(pool, &[0]).unwrap();
     {
         let p = pin(pool, lpid(1), &Hold::nothing()).unwrap();
         s3_touch(pool, &p, 0xA3).unwrap();
@@ -2178,13 +2183,16 @@ fn touch_fixture() -> Result<(Pool<WbFile, StdPrimitives>, u64, u64), StoreError
 }
 
 /// `touch_check_table` (card A-3c, Work 6.4), each case after `s1_flip`:
-/// (a) a clean MapLeaf at the old epoch may be mutated; (b) a dirty one may
-/// not, and nothing changes; (c) once mutated, it goes on. Mutant
-/// WB-TOUCH-SKIP. Card A-3c-B (Work 14): (b) on its own fixture, since its
-/// refusal poisons the pool with XX000; its reads that need an acquisition
-/// are made before the refusal, and that y is still dirty is read from the
-/// table (`map_pin_info`), since a latch on it is an acquisition the mark
-/// refuses. (a) then (c) run on another fixture.
+/// (a) a clean MapLeaf at the old epoch, whose content the map phase has not
+/// taken, may not be mutated either (card A-3c-C-C, Work 3 and Work 8: §5.6
+/// copies a MapLeaf "whether or not its frame is dirty", which ended S1's
+/// A-3c clause); (a′) after `s3_touch_leaves(&[0])` made the copy, it goes
+/// on; (b) a dirty one may not, and nothing changes; (c) once mutated, it
+/// goes on. Mutant WB-TOUCH-SKIP. Card A-3c-B (Work 14): each refusal on its
+/// own fixture, since it poisons the pool with XX000; its reads that need an
+/// acquisition are made before the refusal, and that the page is still dirty
+/// is read from the table (`map_pin_info`), since a latch on it is an
+/// acquisition the mark refuses. (a′) then (c) run on another fixture.
 #[test]
 fn touch_check_table() {
     // (b) y touched under the dirty MapLeaf 1: the eviction is refused and
@@ -2217,12 +2225,40 @@ fn touch_check_table() {
         let later = pool.pin_page(lpid(y), &Hold::nothing()).map(|_| ());
         assert_stopped("pin_page after the refused eviction", &later, INVARIANT).unwrap();
     }
-    // (a) x touched and evicted under MapLeaf 0, clean at content epoch 1:
-    // the mutation goes on, and MapLeaf 0 is then dirty at content epoch 2.
-    // Then (c) z under MapLeaf 0 (the freed LPID 2, the lowest free):
+    // (a) x touched under MapLeaf 0, clean at content epoch 1: the eviction
+    // is refused, since the map phase has not taken that content.
+    {
+        let (pool, x, _y) = touch_fixture().unwrap();
+        let fx = {
+            let p = pin(&pool, lpid(x), &Hold::nothing()).unwrap();
+            s3_touch(&pool, &p, 0x24).unwrap();
+            p.frame()
+        };
+        let refused = evict(&pool, lpid(x));
+        assert!(
+            is_invalid(&refused),
+            "a clean MapLeaf from the old epoch whose content the map phase has not taken"
+        );
+        assert_eq!(
+            refused.as_ref().err().map(|e| e.sqlstate()),
+            Some(INVARIANT)
+        );
+        assert_eq!(pool.poison().class(), Some(INVARIANT));
+        assert!(
+            pool.map_pin_info(fx).unwrap().holds_dirty_pin,
+            "x is still dirty"
+        );
+        assert_eq!(pool.frame_of(lpid(x)).unwrap(), Some(fx));
+        let later = pool.pin_page(lpid(x), &Hold::nothing()).map(|_| ());
+        assert_stopped("pin_page after the refused eviction", &later, INVARIANT).unwrap();
+    }
+    // (a′) MapLeaf 0 pre-touched after the flip, its copy made: x touched and
+    // evicted under it goes on, and MapLeaf 0 is then dirty at content epoch
+    // 2. Then (c) z under MapLeaf 0 (the freed LPID 2, the lowest free):
     // touched and evicted.
     {
         let (pool, x, _y) = touch_fixture().unwrap();
+        s3_touch_leaves(&pool, &[0]).unwrap();
         {
             let p = pin(&pool, lpid(x), &Hold::nothing()).unwrap();
             s3_touch(&pool, &p, 0x24).unwrap();
@@ -2278,12 +2314,16 @@ fn map_mutation_after_flip() {
     evict_out(&pool, lpid(x)).unwrap();
     evict_out(&pool, mapleaf(0)).unwrap();
     assert_eq!(s1_flip(&pool).unwrap(), 2);
+    // Card A-3c-C-C, Work 8: x's entry is set in MapLeaf 0, which §5.6
+    // copies at content epoch `e − 1` "whether or not its frame is dirty
+    // and whatever slot it was loaded from", unless the map phase has taken
+    // it; the pre-touch makes the copy, and MapLeaf 0 is then dirty at
+    // content epoch 2.
+    s3_touch_leaves(&pool, &[0]).unwrap();
     {
         let p = pin(&pool, lpid(x), &Hold::nothing()).unwrap();
         s3_touch(&pool, &p, 0x32).unwrap();
     }
-    // x's entry is set in MapLeaf 0, clean at content epoch 1 (S1's
-    // clause): MapLeaf 0 is then dirty at content epoch 2.
     assert!(matches!(
         evict(&pool, lpid(x)).unwrap(),
         EvictOutcome::Obtained(_)
@@ -2331,6 +2371,11 @@ fn evict_prev_epoch() {
     let old = pool.entry_of(x).unwrap();
     assert_eq!(old.epoch, 1, "the old home's entry carries epoch 1");
     assert_eq!(s1_flip(pool).unwrap(), 2);
+    // Card A-3c-C-C, Work 8: the victim's entry set mutates MapLeaf 0 at
+    // content epoch `e − 1`, which needs the epoch copy until the map phase
+    // has taken it (§5.6). The copy is no page write, so the oracle, built
+    // from the write log below, is unchanged.
+    s3_touch_leaves(pool, &[0]).unwrap();
     // The slot the next write takes, as the oracle names it from the writes
     // the fixture made.
     let mut oracle = WbOracle::new(PS, 600, 1);
