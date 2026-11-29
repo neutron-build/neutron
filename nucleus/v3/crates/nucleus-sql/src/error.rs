@@ -6,9 +6,11 @@
 //! Every SQLSTATE and every text is the one `docs/C-2-binder.md` gives for
 //! its `statement` → outcome pair, byte for byte (B5); `%s` and `%d` are
 //! filled where the pair shows. A parser error carries the parser's own
-//! text. The privilege errors of §5 are card C-2b's and are not here; §2.4's
-//! own 42501, for a reference of three or four parts whose schema the role
-//! lacks USAGE on, is.
+//! text. The privilege errors of §5 (card C-2b) are here as three 42501s:
+//! §5.2's `permission denied for table %s` and `permission denied for
+//! function %s`, and `permission denied for schema %s`, which §2.4 raises
+//! for a reference of three or four parts whose schema the role lacks USAGE
+//! on and §5.3 for a named schema.
 
 use crate::catalog::InputError;
 
@@ -48,7 +50,8 @@ pub const AMBIGUOUS_FUNCTION: &str = "42725";
 pub const INVALID_SCHEMA_NAME: &str = "3F000";
 /// SQLSTATE 42P09: an ambiguous table reference (a qualifier two items share).
 pub const AMBIGUOUS_ALIAS: &str = "42P09";
-/// SQLSTATE 42501: an insufficient privilege (here a schema without USAGE, §2.4).
+/// SQLSTATE 42501: an insufficient privilege (a schema without USAGE, §2.4
+/// and §5.3; a table, a function, §5.2).
 pub const INSUFFICIENT_PRIVILEGE: &str = "42501";
 
 /// The SQLSTATE, message, DETAIL and HINT of one error, as a client reads
@@ -149,12 +152,24 @@ pub enum BindError {
     /// two unaliased relations of one name (§2.4).
     #[error("table reference \"{0}\" is ambiguous")]
     AmbiguousTable(String),
-    /// 42501 `permission denied for schema %s`: a reference of three or four
-    /// parts with no matching item, whose schema the role lacks USAGE on
-    /// (§2.4; checked before the 42P01 forms, as PG17's `errorMissingRTE`
-    /// looks the relation up first).
+    /// 42501 `permission denied for schema %s`: a schema the statement names,
+    /// which the role lacks USAGE on (§5.3, asked where a qualified name
+    /// resolves; card C-2b), or a reference of three or four parts with no
+    /// matching item, whose schema the role lacks USAGE on (§2.4; checked
+    /// before the 42P01 forms, as PG17's `errorMissingRTE` looks the relation
+    /// up first).
     #[error("permission denied for schema {0}")]
     SchemaDenied(String),
+    /// 42501 `permission denied for table %s` (§5.2): the check of a bound
+    /// statement's privilege record found a privilege the role lacks on a
+    /// relation (card C-2b).
+    #[error("permission denied for table {0}")]
+    PermissionDeniedTable(String),
+    /// 42501 `permission denied for function %s` (§5.2): the check of a bound
+    /// statement's privilege record found EXECUTE the role lacks on a
+    /// function the statement calls (card C-2b).
+    #[error("permission denied for function {0}")]
+    PermissionDeniedFunction(String),
     /// 42P01 `relation "%s" in FOR UPDATE clause not found in FROM clause` (§4).
     #[error("relation \"{0}\" in FOR UPDATE clause not found in FROM clause")]
     LockRelationNotFound(String),
@@ -436,7 +451,9 @@ impl BindError {
                 None,
             ),
             AmbiguousTable(_) => (AMBIGUOUS_ALIAS, self.to_string(), None, None),
-            SchemaDenied(_) => (INSUFFICIENT_PRIVILEGE, self.to_string(), None, None),
+            SchemaDenied(_) | PermissionDeniedTable(_) | PermissionDeniedFunction(_) => {
+                (INSUFFICIENT_PRIVILEGE, self.to_string(), None, None)
+            }
             AliasedFromEntry { alias, .. } => (
                 UNDEFINED_TABLE,
                 self.to_string(),

@@ -4,8 +4,9 @@
 //! §2.1 says, a qualified name resolves exactly as §2.2 says, and the
 //! effective path is computed by one function, [`effective_path`], which
 //! the bound statement records and C-2b's reuse check calls again. A
-//! qualified name whose schema fails `usage` still resolves here: its 42501
-//! is C-2b's (§5.3).
+//! qualified name whose schema fails `usage` is refused here with §5.3's
+//! 42501, where the name resolves its schema (card C-2b, P4: USAGE is the
+//! one privilege binding consults).
 
 use sqlparser::ast::{Ident, ObjectName, ObjectNamePart};
 
@@ -119,7 +120,11 @@ pub(crate) enum Target<'a> {
 }
 
 /// Read a name of one to three parts as §2.2 says. A schema the catalog
-/// lacks gives `missing`, called with the schema's name.
+/// lacks gives `missing`, called with the name as written. A schema a
+/// two- or three-part name resolves needs USAGE (§5.3, card C-2b): the
+/// question comes after the database check of a three-part name (§2.2) and
+/// before the lookup inside the schema, for a relation, a function, an
+/// operator or a type alike, since every one of them resolves here.
 pub(crate) fn resolve_target<'a>(
     binder: &Binder<'_>,
     parts: &'a NameParts,
@@ -127,21 +132,42 @@ pub(crate) fn resolve_target<'a>(
 ) -> Result<Target<'a>, BindError> {
     match parts.parts.as_slice() {
         [name] => Ok(Target::Path(name)),
-        [schema, name] => match binder.schema(schema) {
-            Some(id) => Ok(Target::Schema(id, name)),
-            None => Err(missing(&parts.written)),
-        },
+        [schema, name] => Ok(Target::Schema(
+            schema_with_usage(binder, parts, schema, missing)?,
+            name,
+        )),
         [database, schema, name] => {
             if database != binder.input.database {
                 return Err(BindError::CrossDatabase(parts.written.clone()));
             }
-            match binder.schema(schema) {
-                Some(id) => Ok(Target::Schema(id, name)),
-                None => Err(missing(&parts.written)),
-            }
+            Ok(Target::Schema(
+                schema_with_usage(binder, parts, schema, missing)?,
+                name,
+            ))
         }
         _ => Err(BindError::ImproperQualifiedName(parts.written.clone())),
     }
+}
+
+/// The schema a two- or three-part name names (§2.2, §5.3): its id, when
+/// the catalog has it and the current role holds USAGE on it. A schema the
+/// catalog lacks gives `missing`, called with the name as written; one the
+/// role may not use is 42501 `permission denied for schema %s`, asked
+/// before anything in the schema is looked up (PG17 `LookupExplicitNamespace`;
+/// card C-2b, T-5: USAGE before existence).
+fn schema_with_usage(
+    binder: &Binder<'_>,
+    parts: &NameParts,
+    schema: &str,
+    missing: &mut dyn FnMut(&str) -> BindError,
+) -> Result<SchemaId, BindError> {
+    let Some(id) = binder.schema(schema) else {
+        return Err(missing(&parts.written));
+    };
+    if !binder.cat.usage(binder.input.role, id) {
+        return Err(BindError::SchemaDenied(schema.to_owned()));
+    }
+    Ok(id)
 }
 
 /// The effective search path (§2.3): `pg_catalog`, unless the setting names

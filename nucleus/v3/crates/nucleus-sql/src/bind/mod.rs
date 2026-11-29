@@ -8,7 +8,9 @@
 //! worker reads it from the doc's sections (card C-2a T-8): FROM, WHERE,
 //! GROUP BY, HAVING, select list, ORDER BY, LIMIT, locks. Every walk of the
 //! parse tree follows an operator chain by iteration (B6), and no message
-//! formats a parse-tree value (B7).
+//! formats a parse-tree value (B7). Binding consults privileges for schema
+//! USAGE only, in [`name`] (§5.3), and ends with the statement's privilege
+//! record, a pure function of the bound statement (§5.1, P1, P4).
 //!
 //! The modules: [`name`] (§2.1 to §2.3), [`coerce`] (§3.3, §3.4), [`resolve`]
 //! (§3.5), [`common`] (§3.6), [`expr`] (§3.2, §3.3 and the spine walk),
@@ -231,7 +233,13 @@ pub fn bind(statement: &Statement, input: &BindInput<'_>) -> Result<BoundStateme
         output_clause: Clause::SelectList,
         resolve_unknowns: true,
     };
-    binder.bind_statement(statement)
+    let mut bound = binder.bind_statement(statement)?;
+    // §1.1 item 6, §5.1: the privilege record, a pure function of the bound
+    // statement, made once here, at the end of binding. Binding consults
+    // privileges for nothing but schema USAGE (§5.3, in `name`): the record
+    // is checked against the role current at each execution, by the caller.
+    bound.privileges = crate::privileges::record(&bound);
+    Ok(bound)
 }
 
 impl<'a> Binder<'a> {

@@ -521,6 +521,9 @@ impl Binder<'_> {
             catalog_version: self.input.catalog.version(),
             role: self.input.role.to_owned(),
             search_path: self.input.search_path.to_owned(),
+            // The privilege record is made from the whole statement at the
+            // end of `bind` (§5.1, card C-2b); it is empty here.
+            privileges: crate::privileges::PrivRecord::default(),
         })
     }
 }

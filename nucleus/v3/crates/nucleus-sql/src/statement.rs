@@ -13,7 +13,10 @@
 //! explicit flag (§3.4); and each USING or NATURAL join's comparison, `l = r`
 //! for each common column, an operator call recorded with its implementing
 //! function (§2.4, §5.1). It holds no parse-tree value, so C-2b and C-3 read
-//! it without the pin's AST (B7).
+//! it without the pin's AST (B7). It holds the privilege record of §5.1
+//! (card C-2b: a pure function of the statement, made once at the end of
+//! binding), the effective path it was bound with and the catalog version it
+//! read (§1.1 item 6), and no verdict of any role.
 //!
 //! Invariant owned too: **B3** — every [`Expr`] carries a type OID and a
 //! typmod, −1 when none, and every coercion is a cast node. And **B6** for
@@ -23,6 +26,7 @@
 
 use crate::catalog::{CatalogId, PgType, RelationKind, SchemaId};
 use crate::error::Notice;
+use crate::privileges::PrivRecord;
 
 /// The clause of the statement a node was bound in: §5.1's list of where a
 /// column is read, and the places an aggregate is forbidden (§2.6).
@@ -875,6 +879,12 @@ pub struct BoundStatement {
     pub effective_path: Vec<SchemaId>,
     /// The catalog version it read.
     pub catalog_version: u64,
+    /// The privilege record (§1.1 item 6, §5.1; card C-2b): what the
+    /// statement needs on each relation and of each function, for no role in
+    /// particular. Made by [`crate::privileges::record`] from the statement
+    /// alone, at the end of binding, and checked against the role current at
+    /// each execution by [`crate::privileges::check`].
+    pub privileges: PrivRecord,
     /// The role it was bound as.
     pub role: String,
     /// The `search_path` setting it was bound with.

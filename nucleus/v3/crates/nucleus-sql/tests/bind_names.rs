@@ -195,7 +195,7 @@ fn t_bind_names() {
         ("r2", DEFAULT_PATH, "SELECT s2.zz.x FROM t", Expect::Err("42501", "permission denied for schema s2", "", "")),
         ("r2", DEFAULT_PATH, "SELECT postgres.s2.t.x FROM t", Expect::Err("42501", "permission denied for schema s2", "", "")),
         ("r2", DEFAULT_PATH, "SELECT otherdb.s2.t.x FROM t", Expect::Err("0A000", "cross-database references are not implemented: otherdb.s2.t.x", "", "")),
-        ("r2", DEFAULT_PATH, "SELECT s2.t.x FROM s2.t", Expect::Outputs(&[("x", "integer")])),
+        ("r2", DEFAULT_PATH, "SELECT s2.t.x FROM s2.t", Expect::Err("42501", "permission denied for schema s2", "", "")),
         ("postgres", DEFAULT_PATH, "SELECT public.t.a FROM t x", Expect::Err("42P01", "invalid reference to FROM-clause entry for table \"t\"", "", "Perhaps you meant to reference the table alias \"x\".")),
         ("postgres", DEFAULT_PATH, "SELECT s2.t.x FROM s2.t AS q", Expect::Err("42P01", "invalid reference to FROM-clause entry for table \"t\"", "", "Perhaps you meant to reference the table alias \"q\".")),
         ("postgres", DEFAULT_PATH, "SELECT * FROM t WHERE s2.t.a = 1", Expect::Err("42P01", "invalid reference to FROM-clause entry for table \"t\"", "There is an entry for table \"t\", but it cannot be referenced from this part of the query.", "")),
