@@ -2039,6 +2039,16 @@ pub fn k() -> usize {
   allow nucleus_store::BTree
   clean B6-CONTROL-GENERIC-PARAM-UNUSED
   fx
+  std 'pub fn s() -> &'"'"'static str {
+    ""
+}
+pub fn k() -> std::sync::Once {
+    std::sync::Once::new()
+}
+'
+  allow nucleus_store::BTree
+  clean B6-CONTROL-STATIC-LIFETIME
+  fx
   std 'macro_rules! call {
     ($x:expr, $m:ident !) => {
         $x.$m()
