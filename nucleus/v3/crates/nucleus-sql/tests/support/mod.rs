@@ -19,14 +19,25 @@
 //!   the other literals of §2 to §4 as they are written.
 //! - **Grants** are stored per (role, object, privilege): on a table, or on
 //!   a set of attribute numbers; a role's own entry wins over `PUBLIC`'s.
-//!   `postgres` answers true to every `privilege` and `usage` call.
+//!   `postgres` answers true to every `privilege` and `usage` call, through
+//!   the same calls as any other role (card C-2b, Limit 5: nothing is
+//!   exempt). A relation's key is its name in `public`, else
+//!   `schema.name`, as §6 writes them (`ps.x`).
+//! - **EXECUTE** (card C-2b). `PUBLIC` holds it on every function; a role's
+//!   own entry says otherwise (`Some`, a grant of its own; `None`, revoked
+//!   for the role alone). [`MemCatalog::revoke_function_from_public`] takes
+//!   it from `PUBLIC`.
+//! - **Grant changes** (card C-2b, Work 5): [`MemCatalog::revoke_relation`],
+//!   [`MemCatalog::revoke_function_from_public`], [`MemCatalog::revoke_usage`]
+//!   and [`MemCatalog::grant_relation`] each advance the catalog version
+//!   by one, as D-11a will for every GRANT and REVOKE (§5.3).
 
 // Test code: the double may unwrap and panic on a malformed fixture, and a
 // test helper is used by some test files only (PLAN-v3 §6.1: "Tests may
 // unwrap/expect/panic; the engine may not").
 #![allow(dead_code, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use nucleus_sql::{
     CastContext, CastRow, Catalog, CatalogId, Column, Const, FuncRef, FunctionRow, InputError,
@@ -71,6 +82,8 @@ pub struct MemCatalog {
     casts: HashMap<(u32, u32), CastRow>,
     grants: HashMap<(String, String, Privilege), Option<Grant>>,
     usage: HashMap<(String, u64), bool>,
+    /// The functions EXECUTE was revoked from `PUBLIC` on (card C-2b).
+    revoked_public_execute: HashSet<CatalogId>,
     version: u64,
 }
 
@@ -223,6 +236,7 @@ impl MemCatalog {
             casts: HashMap::new(),
             grants: HashMap::new(),
             usage: HashMap::new(),
+            revoked_public_execute: HashSet::new(),
             version: 1,
         };
         for (name, id) in [
@@ -513,6 +527,7 @@ impl MemCatalog {
         }
         self.usage.insert(("r2".to_owned(), R2), true);
         self.usage.insert(("r9".to_owned(), PS), true);
+        self.grant("r9", "ps.x", Privilege::Select, Some(Grant::Table));
         self.grant("r1", "f1", Privilege::Execute, None);
         self.grant("r1", "pt", Privilege::Select, Some(Grant::Columns(vec![1])));
         self.grant("r1", "ps.x", Privilege::Select, Some(Grant::Table));
@@ -580,11 +595,107 @@ impl MemCatalog {
         self.version = version;
     }
 
-    fn relation_key(&self, id: CatalogId) -> Option<String> {
+    /// A GRANT or REVOKE changes the catalog: the version grows by one, as
+    /// D-11a will make every GRANT and REVOKE do (§5.3).
+    fn changed(&mut self) {
+        self.version += 1;
+    }
+
+    /// `REVOKE privilege (columns) ON relation FROM role` (card C-2b, Work
+    /// 5): each column leaves the role's grant, a table-level grant becoming
+    /// one on its other columns; a role that held nothing keeps nothing.
+    /// The version grows by one.
+    pub fn revoke_relation(
+        &mut self,
+        role: &str,
+        relation: &str,
+        privilege: Privilege,
+        columns: &[u16],
+    ) {
+        let key = (role.to_owned(), relation.to_owned(), privilege);
+        let left = match self.grants.get(&key).cloned().flatten() {
+            None => None,
+            Some(Grant::Table) => {
+                let kept: Vec<u16> = self
+                    .relation_columns(relation)
+                    .into_iter()
+                    .filter(|c| !columns.contains(c))
+                    .collect();
+                Some(Grant::Columns(kept))
+            }
+            Some(Grant::Columns(held)) => Some(Grant::Columns(
+                held.into_iter().filter(|c| !columns.contains(c)).collect(),
+            )),
+        };
+        self.grants.insert(key, left);
+        self.changed();
+    }
+
+    /// `GRANT privilege ON relation TO role` (card C-2b: the control of the
+    /// lock pair), on the whole relation (`None`) or on these columns. The
+    /// version grows by one.
+    pub fn grant_relation(
+        &mut self,
+        role: &str,
+        relation: &str,
+        privilege: Privilege,
+        columns: Option<&[u16]>,
+    ) {
+        let grant = Some(match columns {
+            None => Grant::Table,
+            Some(columns) => Grant::Columns(columns.to_vec()),
+        });
+        self.grant(role, relation, privilege, grant);
+        self.changed();
+    }
+
+    /// `REVOKE EXECUTE ON FUNCTION name(args) FROM PUBLIC` (card C-2b, Work
+    /// 5): a role without an entry of its own on the function no longer
+    /// holds EXECUTE on it. The version grows by one.
+    pub fn revoke_function_from_public(&mut self, name: &str, args: &[u32]) {
+        let Some(row) = self.function(name, args) else {
+            panic!("no function {name}({args:?})");
+        };
+        self.revoked_public_execute.insert(row.id);
+        self.changed();
+    }
+
+    /// `REVOKE USAGE ON SCHEMA schema FROM role` (card C-2b, Work 5). The
+    /// version grows by one.
+    pub fn revoke_usage(&mut self, role: &str, schema: SchemaId) {
+        self.usage.insert((role.to_owned(), schema.0), false);
+        self.changed();
+    }
+
+    /// The attribute numbers of a relation, by its grant key.
+    fn relation_columns(&self, key: &str) -> Vec<u16> {
         for relations in self.relations.values() {
             for (name, relation) in relations {
+                if name == key || key.ends_with(&format!(".{name}")) {
+                    return relation.columns.iter().map(|c| c.attno).collect();
+                }
+            }
+        }
+        Vec::new()
+    }
+
+    /// A relation's grant key (§6's spelling): its name in `public`, else
+    /// `schema.name`.
+    fn relation_key(&self, id: CatalogId) -> Option<String> {
+        for (schema, relations) in &self.relations {
+            for (name, relation) in relations {
                 if relation.id == id {
-                    return Some(name.to_owned());
+                    let schema_name = self
+                        .schemas
+                        .iter()
+                        .find(|(_, s)| s == schema)
+                        .map(|(n, _)| *n)
+                        .unwrap_or("");
+                    return Some(if schema.0 == PUBLIC {
+                        name.to_owned()
+                    } else {
+                        format!("{schema_name}.{name}")
+                    });
                 }
             }
         }
@@ -803,7 +914,9 @@ impl Catalog for MemCatalog {
             return true;
         }
         let Object::Relation(id) = object else {
-            // EXECUTE: PUBLIC holds it on every function; a role's own entry says otherwise.
+            // EXECUTE: the role's own entry says whether it holds it (`Some`
+            // by a grant of its own, `None` revoked for the role alone);
+            // with none, PUBLIC holds it unless it was revoked from PUBLIC.
             let Object::Function(function) = object else {
                 return false;
             };
@@ -814,10 +927,10 @@ impl Catalog for MemCatalog {
                 .find(|row| row.id == function)
                 .map(|row| row.name.clone())
                 .unwrap_or_default();
-            return self
-                .grants
-                .get(&(role.to_owned(), name, privilege))
-                .is_some_and(|g| g.is_some());
+            return match self.grants.get(&(role.to_owned(), name, privilege)) {
+                Some(grant) => grant.is_some(),
+                None => !self.revoked_public_execute.contains(&function),
+            };
         };
         let Some(name) = self.relation_key(id) else {
             return false;
@@ -827,8 +940,10 @@ impl Catalog for MemCatalog {
         match held {
             None => false,
             Some(Grant::Table) => true,
+            // With no columns asked, the question is the relation's alone
+            // (the trait's contract): a column-level grant answers no.
             Some(Grant::Columns(held)) => {
-                columns.is_empty() || columns.iter().all(|c| held.contains(c))
+                !columns.is_empty() && columns.iter().all(|c| held.contains(c))
             }
         }
     }
@@ -903,6 +1018,31 @@ pub fn bind(
 
 /// The default search path of §6.
 pub const DEFAULT_PATH: &str = "\"$user\", public";
+
+/// What a session gives the binder for a role and a search path over a
+/// catalog (card C-2b: the reuse predicate reads the role and the path, and
+/// the catalog's version).
+pub fn binder_input<'a>(
+    catalog: &'a MemCatalog,
+    role: &'a str,
+    search_path: &'a str,
+) -> nucleus_sql::BindInput<'a> {
+    nucleus_sql::BindInput {
+        role,
+        database: "postgres",
+        search_path,
+        catalog,
+        param_types: &[],
+    }
+}
+
+/// A relation's id in the catalog, by schema id and name.
+pub fn relation_id(catalog: &MemCatalog, schema: u64, name: &str) -> CatalogId {
+    catalog
+        .relation(SchemaId(schema), name)
+        .unwrap_or_else(|| panic!("no relation {name}"))
+        .id
+}
 
 /// An error's SQLSTATE, message, DETAIL and HINT as the tests compare them.
 pub fn parts(error: &nucleus_sql::BindError) -> (String, String, Option<String>, Option<String>) {
