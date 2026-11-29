@@ -6,13 +6,13 @@
 //! checked after the change. An `EXPLAIN` pair is the same check on the same
 //! bound statement.
 //!
-//! Held back, as card C-2a-F6 (card C-2b's ESCALATE 2, ruled 2026-11-29): §5.2's
-//! two pairs that read the target by name inside ON CONFLICT DO UPDATE, as
-//! `r7`: `… DO UPDATE SET b = t.b || 'y'` and `… DO UPDATE SET b = 'z' WHERE
-//! t.c > 0`, each `permission denied for table t` on PG 17.11. The base binder
-//! (card C-2a) gives 42P01 `missing FROM-clause entry for table "t"` for a
-//! reference to an INSERT's target by its name, so neither statement binds
-//! here. C-2a-F6 fixes the binder; the pairs then join this table.
+//! Card C-2c (QUEUE rows C-2a-F4, C-2a-F6, C-2b-F1 and C-2b-F2) made the
+//! binder keep what these pairs read: §5.2's two pairs that read the target
+//! by name inside ON CONFLICT DO UPDATE, as `r7`, are in the table; a locking
+//! clause in an arm of a set operation, which PG 17.11 refuses (observed by
+//! card C-2b, `x3`), fails at binding (§4), so it is checked as `r3`; and
+//! verdict C-2b's R-1 and R-2 pairs and its ON, GROUP BY, HAVING and ORDER BY
+//! reads are here, observed on PG 17.11 by that gate (`pg/g1.out`, `g3.out`).
 
 // Test code: its helpers may unwrap and panic (PLAN-v3 §6.1).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -158,6 +158,58 @@ const UPDATE_ON_T: &[Change] = &[Change::GrantRelation {
     relation: "t",
     privilege: Privilege::Update,
 }];
+/// Verdict C-2b's role `g1` on `r1` (card C-2c, T-10): the gate observed its
+/// R-2 pairs as `g1`, which the double lacks. `g1` holds SELECT on `pt (a)`,
+/// SELECT, UPDATE and DELETE on `t`, SELECT on `u`, and no EXECUTE on `f1`;
+/// `r1` holds the first and the last, so these four grants made before
+/// binding give it exactly `g1`'s grants.
+const G1_ON_R1: &[Change] = &[
+    Change::GrantRelation {
+        role: "r1",
+        relation: "t",
+        privilege: Privilege::Select,
+    },
+    Change::GrantRelation {
+        role: "r1",
+        relation: "t",
+        privilege: Privilege::Update,
+    },
+    Change::GrantRelation {
+        role: "r1",
+        relation: "t",
+        privilege: Privilege::Delete,
+    },
+    Change::GrantRelation {
+        role: "r1",
+        relation: "u",
+        privilege: Privilege::Select,
+    },
+];
+/// The same grants, with EXECUTE on `int4eq(integer, integer)` revoked from
+/// PUBLIC: the gate's B2 (card C-2c, T-11).
+const G1_ON_R1_INT4EQ_REVOKED: &[Change] = &[
+    Change::GrantRelation {
+        role: "r1",
+        relation: "t",
+        privilege: Privilege::Select,
+    },
+    Change::GrantRelation {
+        role: "r1",
+        relation: "t",
+        privilege: Privilege::Update,
+    },
+    Change::GrantRelation {
+        role: "r1",
+        relation: "t",
+        privilege: Privilege::Delete,
+    },
+    Change::GrantRelation {
+        role: "r1",
+        relation: "u",
+        privilege: Privilege::Select,
+    },
+    revoked("int4eq", &[INT4, INT4]),
+];
 
 /// Run one pair: `Err` says how its outcome differs from the pair's.
 fn run_case(case: &Case) -> Result<(), String> {
@@ -369,8 +421,7 @@ fn t_priv_check() {
             "INSERT INTO t VALUES (1) ON CONFLICT DO NOTHING",
             runs,
         ),
-        // As `r7`. (`… SET b = t.b || 'y'` and `… WHERE t.c > 0` are held
-        // back: card C-2a-F6, the file's header.)
+        // As `r7`.
         case(
             "INSERT INTO t VALUES (1, 'x') ON CONFLICT (a) DO UPDATE SET b = 'z'",
             "r7",
@@ -387,6 +438,20 @@ fn t_priv_check() {
             "INSERT INTO t VALUES (1, 'x') ON CONFLICT (a) DO UPDATE SET b = excluded.b",
             "r7",
             "INSERT INTO t VALUES (1, 'x') ON CONFLICT (a) DO UPDATE SET b = excluded.b",
+            Outcome::Denied("table", "t"),
+        ),
+        // As `r7`, the target by its name inside DO UPDATE's SET and WHERE
+        // (§5.2; card C-2c, QUEUE row C-2a-F6).
+        case(
+            "Insert: … DO UPDATE SET b = t.b || 'y'",
+            "r7",
+            "INSERT INTO t VALUES (1, 'x') ON CONFLICT (a) DO UPDATE SET b = t.b || 'y'",
+            Outcome::Denied("table", "t"),
+        ),
+        case(
+            "Insert: … DO UPDATE SET b = 'z' WHERE t.c > 0",
+            "r7",
+            "INSERT INTO t VALUES (1, 'x') ON CONFLICT (a) DO UPDATE SET b = 'z' WHERE t.c > 0",
             Outcome::Denied("table", "t"),
         ),
         // As `r12`.
@@ -662,6 +727,219 @@ fn t_priv_check() {
         case("SELECT f1() FROM t", "r1", "SELECT f1() FROM t", Outcome::Denied("table", "t")),
         case("SELECT * FROM t AS x", "r1", "SELECT * FROM t AS x", Outcome::Denied("table", "t")),
         case("SELECT * FROM public.t", "r1", "SELECT * FROM public.t", Outcome::Denied("table", "t")),
+        // Card C-2c (QUEUE row C-2a-F6): a locking clause in an arm of a set
+        // operation fails at binding, as PG 17.11 refuses it (observed by card
+        // C-2b, `x3`, as `postgres` and as `r3`).
+        Case {
+            expected: Outcome::BindError {
+                code: "0A000",
+                message: "FOR UPDATE is not allowed with UNION/INTERSECT/EXCEPT",
+            },
+            ..case(
+                "(SELECT a FROM t) UNION (SELECT a FROM u FOR UPDATE)",
+                "r3",
+                "(SELECT a FROM t) UNION (SELECT a FROM u FOR UPDATE)",
+                runs,
+            )
+        },
+        Case {
+            expected: Outcome::BindError {
+                code: "0A000",
+                message: "FOR UPDATE is not allowed with UNION/INTERSECT/EXCEPT",
+            },
+            ..case(
+                "(SELECT a FROM t FOR UPDATE) UNION (SELECT a FROM u)",
+                "r3",
+                "(SELECT a FROM t FOR UPDATE) UNION (SELECT a FROM u)",
+                runs,
+            )
+        },
+        Case {
+            expected: Outcome::BindError {
+                code: "0A000",
+                message: "FOR UPDATE is not allowed with UNION/INTERSECT/EXCEPT",
+            },
+            ..case(
+                "SELECT a FROM t UNION (SELECT a FROM u FOR UPDATE)",
+                "r3",
+                "SELECT a FROM t UNION (SELECT a FROM u FOR UPDATE)",
+                runs,
+            )
+        },
+        Case {
+            expected: Outcome::BindError {
+                code: "0A000",
+                message: "FOR UPDATE is not allowed with UNION/INTERSECT/EXCEPT",
+            },
+            ..case(
+                "SELECT a FROM t UNION ALL (SELECT a FROM u FOR UPDATE)",
+                "r3",
+                "SELECT a FROM t UNION ALL (SELECT a FROM u FOR UPDATE)",
+                runs,
+            )
+        },
+        Case {
+            expected: Outcome::BindError {
+                code: "0A000",
+                message: "FOR UPDATE is not allowed with UNION/INTERSECT/EXCEPT",
+            },
+            ..case(
+                "SELECT * FROM ((SELECT a FROM t FOR UPDATE) UNION ALL SELECT a FROM u) s",
+                "r3",
+                "SELECT * FROM ((SELECT a FROM t FOR UPDATE) UNION ALL SELECT a FROM u) s",
+                runs,
+            )
+        },
+        // Verdict C-2b's R-1 (card C-2c, QUEUE row C-2b-F1): the array of an
+        // ANY or ALL operand is read and called, and checked (PG 17.11, the
+        // gate's `pg/g1.out`, A, as `r1`).
+        case(
+            "SELECT a FROM pt WHERE a = ANY (ARRAY[b])",
+            "r1",
+            "SELECT a FROM pt WHERE a = ANY (ARRAY[b])",
+            Outcome::Denied("table", "pt"),
+        ),
+        case(
+            "SELECT a FROM pt WHERE a = ALL (ARRAY[b, 1])",
+            "r1",
+            "SELECT a FROM pt WHERE a = ALL (ARRAY[b, 1])",
+            Outcome::Denied("table", "pt"),
+        ),
+        case(
+            "SELECT a = ANY (ARRAY[b]) FROM pt",
+            "r1",
+            "SELECT a = ANY (ARRAY[b]) FROM pt",
+            Outcome::Denied("table", "pt"),
+        ),
+        case(
+            "SELECT a FROM pt WHERE a = ANY (ARRAY[f1()])",
+            "r1",
+            "SELECT a FROM pt WHERE a = ANY (ARRAY[f1()])",
+            Outcome::Denied("function", "f1"),
+        ),
+        case(
+            "SELECT a FROM pt WHERE a = ANY (ARRAY[1, 2])",
+            "r1",
+            "SELECT a FROM pt WHERE a = ANY (ARRAY[1, 2])",
+            runs,
+        ),
+        // Verdict C-2b's R-2 (card C-2c): the joins of UPDATE … FROM and
+        // DELETE … USING items are read and called, and checked (PG 17.11,
+        // the gate's `pg/g1.out`, B, as its role `g1`: here `r1` with `g1`'s
+        // grants, T-10).
+        Case {
+            before: G1_ON_R1,
+            ..case(
+                "UPDATE t SET b = 'x' FROM u JOIN pt ON u.a = pt.b WHERE t.a = u.a",
+                "r1",
+                "UPDATE t SET b = 'x' FROM u JOIN pt ON u.a = pt.b WHERE t.a = u.a",
+                Outcome::Denied("table", "pt"),
+            )
+        },
+        Case {
+            before: G1_ON_R1,
+            ..case(
+                "DELETE FROM t USING u JOIN pt ON u.a = pt.b WHERE t.a = u.a",
+                "r1",
+                "DELETE FROM t USING u JOIN pt ON u.a = pt.b WHERE t.a = u.a",
+                Outcome::Denied("table", "pt"),
+            )
+        },
+        Case {
+            before: G1_ON_R1,
+            ..case(
+                "UPDATE t SET b = 'x' FROM u JOIN pt ON f1() = 1 WHERE t.a = u.a",
+                "r1",
+                "UPDATE t SET b = 'x' FROM u JOIN pt ON f1() = 1 WHERE t.a = u.a",
+                Outcome::Denied("function", "f1"),
+            )
+        },
+        Case {
+            before: G1_ON_R1,
+            ..case(
+                "UPDATE t SET b = 'x' FROM u JOIN pt ON u.a = pt.a WHERE t.a = u.a",
+                "r1",
+                "UPDATE t SET b = 'x' FROM u JOIN pt ON u.a = pt.a WHERE t.a = u.a",
+                runs,
+            )
+        },
+        Case {
+            before: G1_ON_R1,
+            ..case(
+                "SELECT 1 FROM t, u JOIN pt ON u.a = pt.b WHERE t.a = u.a",
+                "r1",
+                "SELECT 1 FROM t, u JOIN pt ON u.a = pt.b WHERE t.a = u.a",
+                Outcome::Denied("table", "pt"),
+            )
+        },
+        // The USING comparison's function: the doc's rule (§5.1, §8 O-8),
+        // stricter than PG 17.11, which runs both by a merge join (T-11).
+        Case {
+            before: G1_ON_R1_INT4EQ_REVOKED,
+            ..case(
+                "UPDATE t SET b = 'x' FROM u JOIN pt USING (a)",
+                "r1",
+                "UPDATE t SET b = 'x' FROM u JOIN pt USING (a)",
+                Outcome::Denied("function", "int4eq"),
+            )
+        },
+        Case {
+            before: G1_ON_R1_INT4EQ_REVOKED,
+            ..case(
+                "DELETE FROM t USING u JOIN pt USING (a)",
+                "r1",
+                "DELETE FROM t USING u JOIN pt USING (a)",
+                Outcome::Denied("function", "int4eq"),
+            )
+        },
+        // Verdict C-2b's C-2b-F2 (card C-2c): a column read in a JOIN ON
+        // condition, in GROUP BY, in HAVING and in ORDER BY is checked (PG
+        // 17.11, the gate's `pg/g1.out`, C, and `g3.out`, as `r5`). Gate
+        // mutants G1 and G2 skip these reads.
+        case(
+            "SELECT d FROM t JOIN u ON t.a = u.a",
+            "r5",
+            "SELECT d FROM t JOIN u ON t.a = u.a",
+            Outcome::Denied("table", "u"),
+        ),
+        case(
+            "SELECT d FROM t LEFT JOIN u ON u.a > 0",
+            "r5",
+            "SELECT d FROM t LEFT JOIN u ON u.a > 0",
+            Outcome::Denied("table", "u"),
+        ),
+        case(
+            "SELECT d FROM u ORDER BY a",
+            "r5",
+            "SELECT d FROM u ORDER BY a",
+            Outcome::Denied("table", "u"),
+        ),
+        case(
+            "SELECT count(*) FROM u GROUP BY a",
+            "r5",
+            "SELECT count(*) FROM u GROUP BY a",
+            Outcome::Denied("table", "u"),
+        ),
+        case(
+            "SELECT count(*) FROM u HAVING max(a) > 0",
+            "r5",
+            "SELECT count(*) FROM u HAVING max(a) > 0",
+            Outcome::Denied("table", "u"),
+        ),
+        // The controls: no column of `u` is read (`SELECT d FROM t JOIN u ON
+        // true` is above).
+        case(
+            "SELECT count(*) FROM u HAVING count(*) > 0",
+            "r5",
+            "SELECT count(*) FROM u HAVING count(*) > 0",
+            runs,
+        ),
+        case(
+            "SELECT d FROM u GROUP BY d ORDER BY d",
+            "r5",
+            "SELECT d FROM u GROUP BY d ORDER BY d",
+            runs,
+        ),
     ]
     .into();
     // Every mismatch is reported, not the first alone.
@@ -676,52 +954,4 @@ fn t_priv_check() {
         failures.join("\n")
     );
     assert!(cases.len() >= 80, "{} pairs", cases.len());
-
-    // Rule e, for every query the binder bound (`priv_record.rs`, the arms'
-    // locking clauses): a locking clause in a parenthesized arm of a set
-    // operation, which PG 17.11 refuses and the binder binds (card C-2a-F6).
-    // While it binds, `r2`, which holds SELECT on every table of `public` and
-    // no UPDATE, is denied the locked relation, and passes with UPDATE granted
-    // on it. Read only for a statement that binds, so that refusing the shape
-    // breaks nothing.
-    let arms = [
-        (
-            "(SELECT a FROM t FOR UPDATE) UNION SELECT a FROM u",
-            "t",
-            &["t"][..],
-        ),
-        (
-            "SELECT a FROM t UNION (SELECT a FROM u FOR UPDATE)",
-            "u",
-            &["u"][..],
-        ),
-        (
-            "SELECT * FROM ((SELECT a FROM t FOR UPDATE) UNION ALL SELECT a FROM u) s",
-            "t",
-            &["t"][..],
-        ),
-    ];
-    for (sql, denied, granted) in arms {
-        let mut c = MemCatalog::new();
-        if let Ok(statement) = bind(&c, "r2", DEFAULT_PATH, sql) {
-            assert_eq!(
-                check(&statement.privileges, "r2", &c).map_err(|error| parts(&error)),
-                Err((
-                    "42501".to_owned(),
-                    format!("permission denied for table {denied}"),
-                    None,
-                    None,
-                )),
-                "{sql}"
-            );
-            for relation in granted {
-                c.grant_relation("r2", relation, Privilege::Update, None);
-            }
-            assert_eq!(
-                check(&statement.privileges, "r2", &c),
-                Ok(()),
-                "{sql}, with UPDATE on {granted:?}"
-            );
-        }
-    }
 }
