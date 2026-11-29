@@ -1,0 +1,1145 @@
+//! Expressions (card C-2a; docs/C-2-binder.md §3.2 to §3.7).
+//!
+//! Invariant owned: **the spine walk** (B6, §1.3 "Walks"). A parse-tree
+//! expression is bound along its operator chains by iteration: the chain's
+//! nodes are collected from the outside in and finished from the inside out,
+//! so the binder's stack grows with nesting, which the parser's limit bounds,
+//! and never with a chain's length. AND and OR bind as n-ary nodes, the left
+//! operand flattened (§1.3). A literal gets §3.2's type, a leading minus on a
+//! numeric literal folded in; BETWEEN is two comparisons and `IN` a list an OR
+//! of them, as PG17 builds them; a function call, CASE, COALESCE and its kind
+//! go through §3.5 and §3.6.
+
+use sqlparser::ast::{
+    BinaryOperator, DataType, Expr as AExpr, Function, FunctionArg, FunctionArgExpr,
+    FunctionArguments, Ident, InTarget, ObjectNamePart, UnaryOperator, Value,
+};
+
+use crate::bind::coerce::{self, Context, Failure};
+use crate::bind::common::common_type;
+use crate::bind::resolve::{Resolved, binary_name, resolve_function, resolve_operator, unary_name};
+use crate::bind::{Binder, not_supported};
+use crate::catalog::PgType;
+use crate::error::BindError;
+use crate::statement::{Clause, Expr, FuncHead, Head, IsTest, OpHead, Quantifier, Subquery};
+use crate::types;
+
+/// One node of an operator chain, with the parts that are not its tail child.
+pub(crate) enum Spine<'a> {
+    /// An infix operator; the tail child is its left operand.
+    Binary {
+        /// The operator.
+        op: &'a BinaryOperator,
+        /// The right operand.
+        right: &'a AExpr,
+    },
+    /// A cast; the tail child is what is cast.
+    Cast {
+        /// The target type as written.
+        data_type: &'a DataType,
+    },
+    /// An `IS` test; the tail child is its operand.
+    Is(IsTest),
+    /// `IS [NOT] DISTINCT FROM`; the tail child is its left operand.
+    IsDistinctFrom {
+        /// Whether `NOT` was written.
+        negated: bool,
+        /// The right operand.
+        right: &'a AExpr,
+    },
+    /// `[NOT] LIKE` or `[NOT] ILIKE`; the tail child is what is matched.
+    Like {
+        /// `ILIKE`.
+        ilike: bool,
+        /// Whether `NOT` was written.
+        negated: bool,
+        /// The pattern.
+        pattern: &'a AExpr,
+    },
+    /// `op ANY|ALL`; the tail child is the left operand.
+    Quantified {
+        /// The comparison operator.
+        op: &'a BinaryOperator,
+        /// The array or subquery.
+        right: &'a AExpr,
+        /// `ALL`; else `ANY` or `SOME`.
+        all: bool,
+    },
+    /// A prefix operator; the tail child is its operand.
+    Unary {
+        /// The operator.
+        op: &'a UnaryOperator,
+    },
+    /// Parentheses; the tail child is what they hold.
+    Nested,
+}
+
+/// Split an expression node into its chain node and its tail child, when it
+/// is one that continues a chain without parentheses or brackets.
+fn split(node: &AExpr) -> Option<(Spine<'_>, &AExpr)> {
+    match node {
+        AExpr::BinaryOp { left, op, right } => Some((Spine::Binary { op, right }, left)),
+        AExpr::Cast {
+            kind: _,
+            expr,
+            data_type,
+            format: _,
+        } => Some((Spine::Cast { data_type }, expr)),
+        AExpr::IsNull(expr) => Some((Spine::Is(IsTest::Null), expr)),
+        AExpr::IsNotNull(expr) => Some((Spine::Is(IsTest::NotNull), expr)),
+        AExpr::IsTrue(expr) => Some((Spine::Is(IsTest::True), expr)),
+        AExpr::IsNotTrue(expr) => Some((Spine::Is(IsTest::NotTrue), expr)),
+        AExpr::IsFalse(expr) => Some((Spine::Is(IsTest::False), expr)),
+        AExpr::IsNotFalse(expr) => Some((Spine::Is(IsTest::NotFalse), expr)),
+        AExpr::IsDistinctFrom(left, right) => Some((
+            Spine::IsDistinctFrom {
+                negated: false,
+                right,
+            },
+            left,
+        )),
+        AExpr::IsNotDistinctFrom(left, right) => Some((
+            Spine::IsDistinctFrom {
+                negated: true,
+                right,
+            },
+            left,
+        )),
+        AExpr::Like {
+            negated,
+            expr,
+            pattern,
+            ..
+        } => Some((
+            Spine::Like {
+                ilike: false,
+                negated: *negated,
+                pattern,
+            },
+            expr,
+        )),
+        AExpr::ILike {
+            negated,
+            expr,
+            pattern,
+            ..
+        } => Some((
+            Spine::Like {
+                ilike: true,
+                negated: *negated,
+                pattern,
+            },
+            expr,
+        )),
+        AExpr::AnyOp {
+            left,
+            compare_op,
+            right,
+            ..
+        } => Some((
+            Spine::Quantified {
+                op: compare_op,
+                right,
+                all: false,
+            },
+            left,
+        )),
+        AExpr::AllOp {
+            left,
+            compare_op,
+            right,
+        } => Some((
+            Spine::Quantified {
+                op: compare_op,
+                right,
+                all: true,
+            },
+            left,
+        )),
+        AExpr::UnaryOp { op, expr } => Some((Spine::Unary { op }, expr)),
+        AExpr::Nested(inner) => Some((Spine::Nested, inner)),
+        AExpr::Identifier(_)
+        | AExpr::CompoundIdentifier(_)
+        | AExpr::CompoundFieldAccess { .. }
+        | AExpr::JsonAccess { .. }
+        | AExpr::IsUnknown(_)
+        | AExpr::IsNotUnknown(_)
+        | AExpr::IsJson { .. }
+        | AExpr::IsNormalized { .. }
+        | AExpr::In { .. }
+        | AExpr::Between { .. }
+        | AExpr::SimilarTo { .. }
+        | AExpr::RLike { .. }
+        | AExpr::Convert { .. }
+        | AExpr::AtTimeZone { .. }
+        | AExpr::Extract { .. }
+        | AExpr::Ceil { .. }
+        | AExpr::Floor { .. }
+        | AExpr::Position { .. }
+        | AExpr::Substring { .. }
+        | AExpr::Trim { .. }
+        | AExpr::Overlay { .. }
+        | AExpr::Collate { .. }
+        | AExpr::Value(_)
+        | AExpr::Prefixed { .. }
+        | AExpr::TypedString(_)
+        | AExpr::Function(_)
+        | AExpr::Case { .. }
+        | AExpr::Exists { .. }
+        | AExpr::Subquery(_)
+        | AExpr::GroupingSets(_)
+        | AExpr::Cube(_)
+        | AExpr::Rollup(_)
+        | AExpr::Tuple(_)
+        | AExpr::Struct { .. }
+        | AExpr::Named { .. }
+        | AExpr::Dictionary(_)
+        | AExpr::Map(_)
+        | AExpr::Array(_)
+        | AExpr::Interval(_)
+        | AExpr::MatchAgainst { .. }
+        | AExpr::Wildcard(_)
+        | AExpr::QualifiedWildcard(_, _)
+        | AExpr::OuterJoin(_)
+        | AExpr::Prior(_)
+        | AExpr::Lambda(_)
+        | AExpr::MemberOf(_) => None,
+    }
+}
+
+impl Binder<'_> {
+    /// Bind a parse-tree expression in the clause `clause` (the spine walk).
+    pub(crate) fn bind_expr(&mut self, node: &AExpr, clause: Clause) -> Result<Expr, BindError> {
+        // A leading minus on a numeric literal is folded in (§3.2).
+        if let AExpr::UnaryOp {
+            op: UnaryOperator::Minus,
+            expr,
+        } = node
+        {
+            if let AExpr::Value(value) = expr.as_ref() {
+                if let Value::Number(text, false) = &value.value {
+                    let (ty, text) = types::number_literal(text, true);
+                    return Ok(Expr::leaf(ty, Head::Const { text: Some(text) }));
+                }
+            }
+        }
+        let mut chain = Vec::new();
+        let mut current = node;
+        while let Some((part, tail)) = split(current) {
+            chain.push(part);
+            current = tail;
+        }
+        let mut bound = self.bind_leaf(current, clause)?;
+        while let Some(part) = chain.pop() {
+            bound = self.finish(bound, part, clause)?;
+        }
+        Ok(bound)
+    }
+
+    /// Finish one node of a chain once its tail child is bound.
+    fn finish(&mut self, left: Expr, part: Spine<'_>, clause: Clause) -> Result<Expr, BindError> {
+        let bool = PgType::bare(types::BOOL);
+        match part {
+            Spine::Nested => Ok(left),
+            Spine::Binary {
+                op: BinaryOperator::And,
+                right,
+            } => self.boolean_chain(left, right, true, clause),
+            Spine::Binary {
+                op: BinaryOperator::Or,
+                right,
+            } => self.boolean_chain(left, right, false, clause),
+            Spine::Binary { op, right } => {
+                let right = self.bind_expr(right, clause)?;
+                self.operator(&binary_name(op), vec![left, right])
+            }
+            Spine::Cast { data_type } => {
+                let target = self.resolve_type(data_type)?;
+                coerce::coerce(self, left, target, Context::Explicit, &Failure::Explicit)
+            }
+            Spine::Is(test) => {
+                let operand = match test {
+                    IsTest::Null | IsTest::NotNull => {
+                        // Any value can be tested for null-ness; an unresolved constant becomes text.
+                        if left.ty.is_unknown() {
+                            coerce::coerce(
+                                self,
+                                left,
+                                PgType::bare(types::TEXT),
+                                Context::Implicit,
+                                &Failure::Implicit,
+                            )?
+                        } else {
+                            left
+                        }
+                    }
+                    IsTest::True | IsTest::NotTrue | IsTest::False | IsTest::NotFalse => {
+                        if left.ty.is_unknown() {
+                            coerce::to_boolean(self, left, "IS TRUE")?
+                        } else {
+                            left
+                        }
+                    }
+                };
+                Ok(Expr::node(bool, Head::Is(test), vec![operand], Vec::new()))
+            }
+            Spine::IsDistinctFrom { negated, right } => {
+                let right = self.bind_expr(right, clause)?;
+                let common = common_type(self, &[left.ty, right.ty], "IS DISTINCT FROM")?;
+                let left =
+                    coerce::coerce(self, left, common, Context::Implicit, &Failure::Implicit)?;
+                let right =
+                    coerce::coerce(self, right, common, Context::Implicit, &Failure::Implicit)?;
+                let resolved = resolve_operator(self, "=", &[left.ty.oid, right.ty.oid])?;
+                let operands = self.coerce_operands(vec![left, right], &resolved)?;
+                let head = Head::IsDistinctFrom {
+                    negated,
+                    operator: self.op_head(&resolved),
+                };
+                Ok(Expr::node(bool, head, operands, Vec::new()))
+            }
+            Spine::Like {
+                ilike,
+                negated,
+                pattern,
+            } => {
+                let pattern = self.bind_expr(pattern, clause)?;
+                let name = match (ilike, negated) {
+                    (false, false) => "LIKE",
+                    (false, true) => "NOT LIKE",
+                    (true, false) => "ILIKE",
+                    (true, true) => "NOT ILIKE",
+                };
+                self.operator(name, vec![left, pattern])
+            }
+            Spine::Quantified { op, right, all } => self.quantified(left, op, right, all, clause),
+            Spine::Unary {
+                op: UnaryOperator::Not,
+            } => {
+                let operand = coerce::to_boolean(self, left, "NOT")?;
+                Ok(Expr::node(bool, Head::Not, vec![operand], Vec::new()))
+            }
+            Spine::Unary { op } => self.operator(unary_name(op), vec![left]),
+        }
+    }
+
+    /// AND or OR (§1.3, n-ary): the right operand is coerced to boolean in
+    /// assignment context; a left operand of the same kind takes it as its
+    /// last argument, as PG17's `makeAndExpr` and `makeOrExpr` build them.
+    fn boolean_chain(
+        &mut self,
+        left: Expr,
+        right: &AExpr,
+        is_and: bool,
+        clause: Clause,
+    ) -> Result<Expr, BindError> {
+        let word = if is_and { "AND" } else { "OR" };
+        let head_kind = if is_and { Head::And } else { Head::Or };
+        let bool = PgType::bare(types::BOOL);
+        let right = self.bind_expr(right, clause)?;
+        let right = coerce::to_boolean(self, right, word)?;
+        if left.ty != bool {
+            return Err(BindError::BooleanArgument {
+                construct: word,
+                found: types::format_type(left.ty),
+            });
+        }
+        let (left_ty, _, head, mut args, subqueries) = left.into_parts();
+        Ok(match head {
+            Head::And if is_and => {
+                args.push(right);
+                Expr::node(bool, Head::And, args, Vec::new())
+            }
+            Head::Or if !is_and => {
+                args.push(right);
+                Expr::node(bool, Head::Or, args, Vec::new())
+            }
+            _ => {
+                let rebuilt = Expr::node(left_ty, head, args, subqueries);
+                Expr::node(bool, head_kind, vec![rebuilt, right], Vec::new())
+            }
+        })
+    }
+
+    /// An operator call on bound operands: resolved by §3.5, the operands
+    /// coerced to its parameter types.
+    fn operator(&mut self, name: &str, operands: Vec<Expr>) -> Result<Expr, BindError> {
+        let inputs: Vec<u32> = operands.iter().map(|o| o.ty.oid).collect();
+        let resolved = resolve_operator(self, name, &inputs)?;
+        let operands = self.coerce_operands(operands, &resolved)?;
+        let head = Head::Op(self.op_head(&resolved));
+        let ty = coerce::check_result_type(resolved.result, &resolved.function.name)?;
+        Ok(Expr::node(ty, head, operands, Vec::new()))
+    }
+
+    /// The operator part of a resolved call.
+    pub(crate) fn op_head(&self, resolved: &Resolved) -> OpHead {
+        OpHead {
+            operator: resolved.name.clone(),
+            id: resolved.id,
+            function: resolved.function.clone(),
+        }
+    }
+
+    /// Coerce bound operands to a resolved call's parameter types in the
+    /// implicit context (§3.4).
+    pub(crate) fn coerce_operands(
+        &mut self,
+        operands: Vec<Expr>,
+        resolved: &Resolved,
+    ) -> Result<Vec<Expr>, BindError> {
+        let mut out = Vec::with_capacity(operands.len());
+        for (operand, &param) in operands.into_iter().zip(&resolved.args) {
+            let operand = if param == types::ANY {
+                // `"any"` accepts every argument with no coercion; an unknown one stays unknown.
+                operand
+            } else {
+                coerce::coerce(
+                    self,
+                    operand,
+                    PgType::bare(param),
+                    Context::Implicit,
+                    &Failure::Implicit,
+                )?
+            };
+            out.push(operand);
+        }
+        Ok(out)
+    }
+
+    /// `x op ANY|ALL (array or subquery)`.
+    fn quantified(
+        &mut self,
+        left: Expr,
+        op: &BinaryOperator,
+        right: &AExpr,
+        all: bool,
+        clause: Clause,
+    ) -> Result<Expr, BindError> {
+        let name = binary_name(op);
+        let (rhs, subqueries) = match right {
+            AExpr::Subquery(query) => {
+                let bound = self.bind_subquery(query)?;
+                if bound.outputs.len() != 1 {
+                    return Err(BindError::SubqueryTooManyColumns);
+                }
+                let ty = bound.outputs[0].r#type;
+                (Expr::leaf(ty, Head::Const { text: None }), vec![bound])
+            }
+            array => {
+                let right = self.bind_expr(array, clause)?;
+                match types::array_element(right.ty.oid) {
+                    Some(elem) => (
+                        Expr::leaf(PgType::bare(elem), Head::Const { text: None }),
+                        Vec::new(),
+                    ),
+                    None => return Err(not_supported(format!("{name} ANY/ALL over a non-array"))),
+                }
+            }
+        };
+        let resolved = resolve_operator(self, &name, &[left.ty.oid, rhs.ty.oid])?;
+        let mut operands = self.coerce_operands(vec![left], &resolved)?;
+        let left = operands.pop().unwrap_or_else(Expr::placeholder);
+        let quantifier = if all {
+            Quantifier::All
+        } else {
+            Quantifier::Any
+        };
+        let head = Head::Quantified {
+            quantifier,
+            op: self.op_head(&resolved),
+        };
+        Ok(Expr::node(
+            PgType::bare(types::BOOL),
+            head,
+            vec![left],
+            subqueries,
+        ))
+    }
+
+    /// Bind a node that ends a chain.
+    fn bind_leaf(&mut self, node: &AExpr, clause: Clause) -> Result<Expr, BindError> {
+        match node {
+            AExpr::Identifier(id) => self.resolve_column(&[id.clone()], clause),
+            AExpr::CompoundIdentifier(parts) => self.resolve_column(parts, clause),
+            AExpr::Value(value) => self.bind_value(value),
+            AExpr::TypedString(typed) => {
+                let Value::SingleQuotedString(text) = &typed.value.value else {
+                    return Err(not_supported("typed literals of that kind"));
+                };
+                let target = self.resolve_type(&typed.data_type)?;
+                let constant = Expr::leaf(
+                    types::unknown(),
+                    Head::Const {
+                        text: Some(text.clone()),
+                    },
+                );
+                coerce::coerce(
+                    self,
+                    constant,
+                    target,
+                    Context::Explicit,
+                    &Failure::Explicit,
+                )
+            }
+            AExpr::Function(function) => self.bind_function(function, clause),
+            AExpr::Case {
+                operand,
+                conditions,
+                else_result,
+                ..
+            } => self.bind_case(operand, conditions, else_result, clause),
+            AExpr::Exists { subquery, negated } => {
+                let bound = self.bind_subquery(subquery)?;
+                let head = Head::Exists { negated: *negated };
+                Ok(Expr::node(
+                    PgType::bare(types::BOOL),
+                    head,
+                    Vec::new(),
+                    vec![bound],
+                ))
+            }
+            AExpr::Subquery(query) => {
+                let bound = self.bind_subquery(query)?;
+                if bound.outputs.len() != 1 {
+                    return Err(if bound.outputs.is_empty() {
+                        BindError::SubqueryNotScalar
+                    } else {
+                        BindError::SubqueryTooManyColumns
+                    });
+                }
+                let ty = bound.outputs[0].r#type;
+                Ok(Expr::node(
+                    ty,
+                    Head::ScalarSubquery,
+                    Vec::new(),
+                    vec![bound],
+                ))
+            }
+            AExpr::In {
+                expr,
+                target: InTarget::List(list),
+                negated,
+                global: _,
+            } => self.bind_in_list(expr, list, *negated, clause),
+            AExpr::In {
+                expr,
+                target: InTarget::Subquery(query),
+                negated,
+                global: _,
+            } => {
+                let left = self.bind_expr(expr, clause)?;
+                let bound = self.bind_subquery(query)?;
+                if bound.outputs.len() != 1 {
+                    return Err(BindError::SubqueryTooManyColumns);
+                }
+                let ty = bound.outputs[0].r#type;
+                let resolved = resolve_operator(self, "=", &[left.ty.oid, ty.oid])?;
+                let mut operands = self.coerce_operands(vec![left], &resolved)?;
+                let left = operands.pop().unwrap_or_else(Expr::placeholder);
+                let head = Head::InSubquery {
+                    negated: *negated,
+                    op: self.op_head(&resolved),
+                };
+                Ok(Expr::node(
+                    PgType::bare(types::BOOL),
+                    head,
+                    vec![left],
+                    vec![bound],
+                ))
+            }
+            AExpr::Between {
+                expr,
+                negated,
+                low,
+                high,
+            } => {
+                // BETWEEN is two comparisons (§4), as PG17's `transformAExprBetween` builds them.
+                let bool = PgType::bare(types::BOOL);
+                let comparison = |b: &mut Self, op: &str, bound: &AExpr| {
+                    let left = b.bind_expr(expr, clause)?;
+                    let bound = b.bind_expr(bound, clause)?;
+                    b.operator(op, vec![left, bound])
+                };
+                if !negated {
+                    // `x >= low AND x <= high`.
+                    let ge = comparison(self, ">=", low)?;
+                    let le = comparison(self, "<=", high)?;
+                    return Ok(Expr::node(bool, Head::And, vec![ge, le], Vec::new()));
+                }
+                // `x < low OR x > high`.
+                let lt = comparison(self, "<", low)?;
+                let gt = comparison(self, ">", high)?;
+                Ok(Expr::node(bool, Head::Or, vec![lt, gt], Vec::new()))
+            }
+            AExpr::Array(array) => self.bind_array(&array.elem),
+            AExpr::Interval(interval) => {
+                let AExpr::Value(value) = interval.value.as_ref() else {
+                    return Err(not_supported("INTERVAL over a non-string"));
+                };
+                let Value::SingleQuotedString(text) = &value.value else {
+                    return Err(not_supported("INTERVAL over a non-string"));
+                };
+                if interval.leading_field.is_some() || interval.last_field.is_some() {
+                    return Err(not_supported("INTERVAL with fields"));
+                }
+                let (precision, notice) = types::precision_typmod(
+                    interval.fractional_seconds_precision,
+                    "INTERVAL",
+                    false,
+                );
+                if let Some(notice) = notice {
+                    self.notice(notice);
+                }
+                let target =
+                    PgType::with_typmod(types::INTERVAL, types::interval_typmod(precision));
+                let constant = Expr::leaf(
+                    types::unknown(),
+                    Head::Const {
+                        text: Some(text.clone()),
+                    },
+                );
+                coerce::coerce(
+                    self,
+                    constant,
+                    target,
+                    Context::Explicit,
+                    &Failure::Explicit,
+                )
+            }
+            AExpr::UnaryOp { .. } | AExpr::BinaryOp { .. } => {
+                Err(BindError::NoStatement(usize::MAX))
+            }
+            AExpr::Nested(_) => Err(BindError::NoStatement(usize::MAX)),
+            AExpr::Cast { .. }
+            | AExpr::IsNull(_)
+            | AExpr::IsNotNull(_)
+            | AExpr::IsTrue(_)
+            | AExpr::IsNotTrue(_)
+            | AExpr::IsFalse(_)
+            | AExpr::IsNotFalse(_)
+            | AExpr::IsDistinctFrom(_, _)
+            | AExpr::IsNotDistinctFrom(_, _)
+            | AExpr::Like { .. }
+            | AExpr::ILike { .. }
+            | AExpr::AnyOp { .. }
+            | AExpr::AllOp { .. } => Err(BindError::NoStatement(usize::MAX)),
+            AExpr::CompoundFieldAccess { .. }
+            | AExpr::JsonAccess { .. }
+            | AExpr::IsUnknown(_)
+            | AExpr::IsNotUnknown(_)
+            | AExpr::IsJson { .. }
+            | AExpr::IsNormalized { .. }
+            | AExpr::In {
+                target: InTarget::Unnest(_) | InTarget::Table { .. },
+                ..
+            }
+            | AExpr::SimilarTo { .. }
+            | AExpr::RLike { .. }
+            | AExpr::Convert { .. }
+            | AExpr::AtTimeZone { .. }
+            | AExpr::Extract { .. }
+            | AExpr::Ceil { .. }
+            | AExpr::Floor { .. }
+            | AExpr::Position { .. }
+            | AExpr::Substring { .. }
+            | AExpr::Trim { .. }
+            | AExpr::Overlay { .. }
+            | AExpr::Collate { .. }
+            | AExpr::Prefixed { .. }
+            | AExpr::GroupingSets(_)
+            | AExpr::Cube(_)
+            | AExpr::Rollup(_)
+            | AExpr::Tuple(_)
+            | AExpr::Struct { .. }
+            | AExpr::Named { .. }
+            | AExpr::Dictionary(_)
+            | AExpr::Map(_)
+            | AExpr::MatchAgainst { .. }
+            | AExpr::Wildcard(_)
+            | AExpr::QualifiedWildcard(_, _)
+            | AExpr::OuterJoin(_)
+            | AExpr::Prior(_)
+            | AExpr::Lambda(_)
+            | AExpr::MemberOf(_) => {
+                // The surface pass refused these before the binder ran (B4).
+                Err(BindError::NoStatement(usize::MAX))
+            }
+        }
+    }
+
+    /// A literal (§3.2).
+    fn bind_value(&mut self, value: &Value) -> Result<Expr, BindError> {
+        match value {
+            Value::Number(text, false) => {
+                let (ty, text) = types::number_literal(text, false);
+                Ok(Expr::leaf(ty, Head::Const { text: Some(text) }))
+            }
+            Value::SingleQuotedString(text) => Ok(Expr::leaf(
+                types::unknown(),
+                Head::Const {
+                    text: Some(text.clone()),
+                },
+            )),
+            Value::Boolean(value) => Ok(Expr::leaf(
+                PgType::bare(types::BOOL),
+                Head::Const {
+                    text: Some(value.to_string()),
+                },
+            )),
+            Value::Null => Ok(Expr::leaf(types::unknown(), Head::Const { text: None })),
+            Value::Placeholder(text) => {
+                let index = text
+                    .strip_prefix('$')
+                    .and_then(|rest| rest.parse::<usize>().ok())
+                    .ok_or_else(|| not_supported("named placeholders"))?;
+                if index == 0 {
+                    return Err(not_supported("$0"));
+                }
+                let given = self.input.param_types.get(index - 1).copied().unwrap_or(0);
+                let oid = if given != 0 {
+                    given
+                } else {
+                    self.param_type(index)
+                };
+                let ty = PgType::bare(oid);
+                Ok(Expr::leaf(ty, Head::Param { index }))
+            }
+            Value::Number(_, true) => Err(not_supported("long integer literals")),
+            Value::DoubleQuotedString(_) => Err(not_supported("double-quoted string constants")),
+            Value::TripleSingleQuotedString(_) | Value::TripleDoubleQuotedString(_) => {
+                Err(not_supported("triple-quoted string constants"))
+            }
+            Value::DollarQuotedString(_) => Err(not_supported("dollar-quoted string constants")),
+            Value::EscapedStringLiteral(_) => Err(not_supported("escape string constants")),
+            Value::UnicodeStringLiteral(_) => {
+                Err(not_supported("unicode-escaped string constants"))
+            }
+            Value::NationalStringLiteral(_) => {
+                Err(not_supported("national character string constants"))
+            }
+            Value::QuoteDelimitedStringLiteral(_)
+            | Value::NationalQuoteDelimitedStringLiteral(_) => {
+                Err(not_supported("quote-delimited string constants"))
+            }
+            Value::HexStringLiteral(_) => Err(not_supported("hexadecimal string constants")),
+            Value::SingleQuotedByteStringLiteral(_)
+            | Value::DoubleQuotedByteStringLiteral(_)
+            | Value::TripleSingleQuotedByteStringLiteral(_)
+            | Value::TripleDoubleQuotedByteStringLiteral(_) => {
+                Err(not_supported("bit string constants"))
+            }
+            Value::SingleQuotedRawStringLiteral(_)
+            | Value::DoubleQuotedRawStringLiteral(_)
+            | Value::TripleSingleQuotedRawStringLiteral(_)
+            | Value::TripleDoubleQuotedRawStringLiteral(_) => {
+                Err(not_supported("raw string constants"))
+            }
+        }
+    }
+
+    /// `ARRAY[…]`: one type for its elements (§3.6), the array's.
+    fn bind_array(&mut self, elements: &[AExpr]) -> Result<Expr, BindError> {
+        if elements.is_empty() {
+            return Err(not_supported("ARRAY[]"));
+        }
+        let mut bound = Vec::with_capacity(elements.len());
+        for element in elements {
+            bound.push(self.bind_expr(element, Clause::SelectList)?);
+        }
+        let types_in: Vec<PgType> = bound.iter().map(|e| e.ty).collect();
+        let common = common_type(self, &types_in, "ARRAY")?;
+        let mut coerced = Vec::with_capacity(bound.len());
+        for element in bound {
+            coerced.push(coerce::coerce(
+                self,
+                element,
+                common,
+                Context::Implicit,
+                &Failure::Implicit,
+            )?);
+        }
+        let array = types::array_of(common.oid)
+            .ok_or_else(|| not_supported(format!("{}[]", types::format_type(common))))?;
+        Ok(Expr::node(
+            PgType::bare(array),
+            Head::Array,
+            coerced,
+            Vec::new(),
+        ))
+    }
+
+    /// `x [NOT] IN (a, b, ...)`: an OR of `=` comparisons (PG17's `transformAExprIn`).
+    fn bind_in_list(
+        &mut self,
+        expr: &AExpr,
+        list: &[AExpr],
+        negated: bool,
+        clause: Clause,
+    ) -> Result<Expr, BindError> {
+        let mut comparisons = Vec::with_capacity(list.len());
+        for element in list {
+            let left = self.bind_expr(expr, clause)?;
+            let right = self.bind_expr(element, clause)?;
+            comparisons.push(self.operator("=", vec![left, right])?);
+        }
+        let bool = PgType::bare(types::BOOL);
+        let or = Expr::node(bool, Head::Or, comparisons, Vec::new());
+        if negated {
+            Ok(Expr::node(bool, Head::Not, vec![or], Vec::new()))
+        } else {
+            Ok(or)
+        }
+    }
+
+    /// Bind a subquery of an expression: its own levels above the current ones.
+    pub(crate) fn bind_subquery(
+        &mut self,
+        query: &sqlparser::ast::Query,
+    ) -> Result<Subquery, BindError> {
+        let bound = self.bind_query(query)?;
+        Ok(Subquery {
+            outputs: bound.outputs.clone(),
+            query: Box::new(bound),
+        })
+    }
+
+    /// CASE (§3.6): the results take one type, ELSE first; a simple CASE's
+    /// operand and WHEN values take one type, and each WHEN is `operand = value`.
+    fn bind_case(
+        &mut self,
+        operand: &Option<Box<AExpr>>,
+        conditions: &[sqlparser::ast::CaseWhen],
+        else_result: &Option<Box<AExpr>>,
+        clause: Clause,
+    ) -> Result<Expr, BindError> {
+        let mut whens = Vec::with_capacity(conditions.len());
+        for when in conditions {
+            whens.push((
+                self.bind_expr(&when.condition, clause)?,
+                self.bind_expr(&when.result, clause)?,
+            ));
+        }
+        let else_bound = match else_result {
+            None => None,
+            Some(expr) => Some(self.bind_expr(expr, clause)?),
+        };
+        let mut args = Vec::with_capacity(2 * whens.len() + 2);
+        let mut pairs = Vec::with_capacity(whens.len());
+        if let Some(operand) = operand {
+            // The operand and the WHEN values take one type; the operand is bound
+            // once per comparison, as PG17 copies it before transforming.
+            let first = self.bind_expr(operand, clause)?;
+            let mut inputs = vec![first.ty];
+            for (condition, _) in &whens {
+                inputs.push(condition.ty);
+            }
+            let common = common_type(self, &inputs, "CASE")?;
+            let head_type =
+                coerce::coerce(self, first, common, Context::Implicit, &Failure::Implicit)?.ty;
+            for (condition, result) in whens {
+                let value = coerce::coerce(
+                    self,
+                    condition,
+                    common,
+                    Context::Implicit,
+                    &Failure::Implicit,
+                )?;
+                let left = self.bind_expr(operand, clause)?;
+                let left =
+                    coerce::coerce(self, left, head_type, Context::Implicit, &Failure::Implicit)?;
+                let comparison = self.operator("=", vec![left, value])?;
+                pairs.push((comparison, result));
+            }
+        } else {
+            for (condition, result) in whens {
+                let condition = coerce::to_boolean(self, condition, "CASE/WHEN")?;
+                pairs.push((condition, result));
+            }
+        }
+        // The results: ELSE first, then the THEN results (§3.6).
+        let mut result_types: Vec<PgType> = else_bound.iter().map(|e| e.ty).collect();
+        for (_, result) in &pairs {
+            result_types.push(result.ty);
+        }
+        let common = if result_types.is_empty() {
+            PgType::bare(types::TEXT)
+        } else {
+            common_type(self, &result_types, "CASE")?
+        };
+        if let Some(operand) = operand {
+            let head = self.bind_expr(operand, clause)?;
+            let common_in = common_type(self, &[head.ty], "CASE").unwrap_or(head.ty);
+            args.push(coerce::coerce(
+                self,
+                head,
+                common_in,
+                Context::Implicit,
+                &Failure::Implicit,
+            )?);
+        }
+        for (comparison, result) in pairs {
+            args.push(comparison);
+            args.push(coerce::coerce(
+                self,
+                result,
+                common,
+                Context::Implicit,
+                &Failure::Implicit,
+            )?);
+        }
+        if let Some(expr) = else_bound {
+            args.push(coerce::coerce(
+                self,
+                expr,
+                common,
+                Context::Implicit,
+                &Failure::Implicit,
+            )?);
+        }
+        let head = Head::Case {
+            has_operand: operand.is_some(),
+            whens: conditions.len(),
+            has_else: else_result.is_some(),
+        };
+        Ok(Expr::node(common, head, args, Vec::new()))
+    }
+
+    /// A function call (§3.5), or COALESCE, GREATEST, LEAST or NULLIF (§3.6).
+    fn bind_function(&mut self, function: &Function, clause: Clause) -> Result<Expr, BindError> {
+        let FunctionArguments::List(list) = &function.args else {
+            return Err(not_supported("subquery arguments"));
+        };
+        let mut notices = Vec::new();
+        let name = crate::bind::name::object_name(&function.name, &mut notices)?;
+        self.notices.extend(notices);
+        // The special forms of §3.6 by their keyword, unqualified.
+        if name.parts.len() == 1 {
+            match name.parts[0].as_str() {
+                "coalesce" | "greatest" | "least" => {
+                    let mut bound = Vec::new();
+                    for arg in &list.args {
+                        bound.push(self.bind_function_arg(arg, clause)?);
+                    }
+                    let types_in: Vec<PgType> = bound.iter().map(|e| e.ty).collect();
+                    let common = common_type(self, &types_in, &name.parts[0].to_uppercase())?;
+                    let mut coerced = Vec::with_capacity(bound.len());
+                    for element in bound {
+                        coerced.push(coerce::coerce(
+                            self,
+                            element,
+                            common,
+                            Context::Implicit,
+                            &Failure::Implicit,
+                        )?);
+                    }
+                    let head = match name.parts[0].as_str() {
+                        "coalesce" => Head::Coalesce,
+                        "greatest" => Head::Greatest,
+                        _ => Head::Least,
+                    };
+                    return Ok(Expr::node(common, head, coerced, Vec::new()));
+                }
+                "nullif" => {
+                    let mut bound = Vec::new();
+                    for arg in &list.args {
+                        bound.push(self.bind_function_arg(arg, clause)?);
+                    }
+                    if bound.len() != 2 {
+                        return Err(BindError::FunctionNotFound("nullif()".to_owned()));
+                    }
+                    let mut bound = bound.into_iter();
+                    let left = bound.next().unwrap_or_else(|| {
+                        Expr::leaf(types::unknown(), Head::Const { text: None })
+                    });
+                    let right = bound.next().unwrap_or_else(|| {
+                        Expr::leaf(types::unknown(), Head::Const { text: None })
+                    });
+                    let resolved = resolve_operator(self, "=", &[left.ty.oid, right.ty.oid])?;
+                    let operands = self.coerce_operands(vec![left, right], &resolved)?;
+                    let ty = operands
+                        .first()
+                        .map(|e| e.ty)
+                        .unwrap_or_else(types::unknown);
+                    let head = Head::Nullif {
+                        function: resolved.function.clone(),
+                    };
+                    return Ok(Expr::node(ty, head, operands, Vec::new()));
+                }
+                _ => {}
+            }
+        }
+        // Arguments.
+        let mut bound = Vec::new();
+        let mut star = false;
+        for arg in &list.args {
+            match arg {
+                FunctionArg::Unnamed(FunctionArgExpr::Wildcard) => star = true,
+                FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) => {
+                    bound.push(self.bind_expr(expr, clause)?)
+                }
+                FunctionArg::Unnamed(_) => return Err(not_supported("wildcard arguments")),
+                FunctionArg::Named { .. } | FunctionArg::ExprNamed { .. } => {
+                    return Err(not_supported("named arguments"));
+                }
+            }
+        }
+        match resolve_function(self, &function.name, &bound, star)? {
+            None => {
+                // A function-style cast (§3.5, step 3).
+                let target =
+                    self.resolve_type(&DataType::Custom(function.name.clone(), Vec::new()))?;
+                let operand = bound
+                    .into_iter()
+                    .next()
+                    .unwrap_or_else(|| Expr::leaf(types::unknown(), Head::Const { text: None }));
+                coerce::coerce(self, operand, target, Context::Explicit, &Failure::Explicit)
+            }
+            Some(resolved) => {
+                let head = FuncHead {
+                    function: resolved.function.clone(),
+                    aggregate: resolved.aggregate,
+                    distinct: matches!(
+                        list.duplicate_treatment,
+                        Some(sqlparser::ast::DuplicateTreatment::Distinct)
+                    ),
+                    star,
+                    level: self.level(),
+                };
+                let mut args = bound;
+                if resolved.aggregate {
+                    let place = Self::aggregate_place(clause).map(str::to_owned);
+                    if let Some(place) = place {
+                        return Err(BindError::AggregateNotAllowed(place));
+                    }
+                    // §2.6: the aggregate belongs to the innermost level of its arguments' variables.
+                    let level = args
+                        .iter()
+                        .map(|a| a.var_level)
+                        .min()
+                        .unwrap_or(Expr::NO_LEVEL);
+                    let level = if level == Expr::NO_LEVEL {
+                        self.level()
+                    } else {
+                        level
+                    };
+                    if self.levels.get(level).is_some_and(|l| l.in_aggregate > 0) {
+                        return Err(BindError::NestedAggregate);
+                    }
+                    // The arguments are bound again inside this aggregate, so an aggregate
+                    // in them is seen as nested.
+                    self.levels[level].in_aggregate += 1;
+                    let mut again = Vec::with_capacity(args.len());
+                    for arg in &list.args {
+                        if let FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) = arg {
+                            again.push(self.bind_expr(expr, clause)?);
+                        }
+                    }
+                    self.levels[level].in_aggregate -= 1;
+                    args = again;
+                    self.levels[level].has_aggregate = true;
+                    let head = FuncHead { level, ..head };
+                    return self.finish_call(resolved, head, args);
+                }
+                self.finish_call(resolved, head, args)
+            }
+        }
+    }
+
+    /// One argument of COALESCE, GREATEST, LEAST or NULLIF.
+    fn bind_function_arg(&mut self, arg: &FunctionArg, clause: Clause) -> Result<Expr, BindError> {
+        match arg {
+            FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) => self.bind_expr(expr, clause),
+            FunctionArg::Unnamed(_) => Err(not_supported("wildcard arguments")),
+            FunctionArg::Named { .. } | FunctionArg::ExprNamed { .. } => {
+                Err(not_supported("named arguments"))
+            }
+        }
+    }
+
+    /// Coerce a resolved call's arguments and build its node.
+    fn finish_call(
+        &mut self,
+        resolved: Resolved,
+        head: FuncHead,
+        args: Vec<Expr>,
+    ) -> Result<Expr, BindError> {
+        let mut coerced = Vec::with_capacity(args.len());
+        for (arg, &param) in args.into_iter().zip(&resolved.args) {
+            let arg = if param == types::ANY {
+                arg
+            } else {
+                coerce::coerce(
+                    self,
+                    arg,
+                    PgType::bare(param),
+                    Context::Implicit,
+                    &Failure::Implicit,
+                )?
+            };
+            coerced.push(arg);
+        }
+        let ty = coerce::check_result_type(resolved.result, &resolved.function.name)?;
+        Ok(Expr::node(ty, Head::Func(head), coerced, Vec::new()))
+    }
+}
+
+/// The output column's name (§2.5, PG17 `FigureColname`): an alias wins; a
+/// column reference gives its column's name; a function its name; a cast
+/// gives its operand's name if it has one, else the type's; CASE gives
+/// `case`; COALESCE, NULLIF, GREATEST and LEAST their keyword; EXISTS
+/// `exists`; `ARRAY[…]` `array`; anything else `?column?`.
+pub(crate) fn output_name(
+    alias: Option<&Ident>,
+    expr: &AExpr,
+    notices: &mut Vec<crate::error::Notice>,
+) -> String {
+    if let Some(alias) = alias {
+        return crate::bind::name::identifier(alias, notices);
+    }
+    let mut node = expr;
+    while let AExpr::Nested(inner) = node {
+        node = inner;
+    }
+    let name = match node {
+        AExpr::Cast {
+            expr: inner,
+            data_type,
+            ..
+        } => {
+            // The operand's name if it has one, else the type's.
+            let inner_name = output_name(None, inner, notices);
+            return if inner_name == "?column?" {
+                type_word(data_type)
+            } else {
+                inner_name
+            };
+        }
+        AExpr::Identifier(id) => Some(crate::bind::name::identifier(id, notices)),
+        AExpr::CompoundIdentifier(parts) => parts
+            .last()
+            .map(|id| crate::bind::name::identifier(id, notices)),
+        AExpr::Function(function) => function.name.0.last().map(|part| match part {
+            ObjectNamePart::Identifier(id) => crate::bind::name::identifier(id, notices),
+            ObjectNamePart::Function(part) => crate::bind::name::identifier(&part.name, notices),
+        }),
+        AExpr::Case { .. } => Some("case".to_owned()),
+        AExpr::Exists { .. } => Some("exists".to_owned()),
+        AExpr::Array(_) => Some("array".to_owned()),
+        AExpr::TypedString(typed) => Some(type_word(&typed.data_type)),
+        AExpr::Interval(_) => Some("interval".to_owned()),
+        _ => None,
+    };
+    name.unwrap_or_else(|| "?column?".to_owned())
+}
+
+/// The last word of a written type's spelling: PG17 names a cast's column by it.
+fn type_word(data_type: &DataType) -> String {
+    let spelled = types::spelled_type(data_type);
+    let base = spelled.split('(').next().unwrap_or(&spelled);
+    base.trim()
+        .split_whitespace()
+        .last()
+        .unwrap_or("?column?")
+        .to_owned()
+}

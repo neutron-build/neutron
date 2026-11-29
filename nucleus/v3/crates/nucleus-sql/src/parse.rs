@@ -1,0 +1,732 @@
+//! The parse step: the pinned `sqlparser` under the doc's limits (card C-2a, D-3).
+//!
+//! Invariant owned: **B6** — [`parse`] never hands the binder a statement
+//! past the limits of `docs/C-2-binder.md` §1.3, and every walk it makes of
+//! the tokens follows a chain by iteration. The step is one function over
+//! the pin (0.64.0): tokenize; compute each statement's operator depth and
+//! refuse one over 10,000 before the parser runs; parse under §1.3's
+//! dialect with the parser's nesting limit of 50; and, when the parser
+//! rejects the query string, look for §4's staged forms in the tokens.
+//!
+//! Why the limits (§1.3): the pin builds a chain of operators as deep as it
+//! is long without counting it toward its nesting limit, and dropping that
+//! tree recurses once per level, so a long enough chain ends the process.
+//! Why the dialect: without it the pin re-reads a reserved word as an
+//! identifier when the construct it begins fails, the nesting limit
+//! included, which hides the refusal or misparses.
+
+use std::any::TypeId;
+
+use sqlparser::dialect::{BindPlaceholderStyle, Dialect, PostgreSqlDialect, Precedence};
+use sqlparser::keywords::Keyword;
+use sqlparser::parser::{Parser, ParserError};
+use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer};
+
+use crate::bind::BindInput;
+use crate::error::BindError;
+use crate::statement::BoundStatement;
+
+/// The greatest operator depth a statement may have (§1.3).
+pub const MAX_OPERATOR_DEPTH: usize = 10_000;
+
+/// The parser's nesting limit: the crate's default, 50 (§1.3, card C-2a T-3).
+pub const PARSE_RECURSION_LIMIT: usize = 50;
+
+/// A parsed query string: its statements, each within §1.3's limits. Only
+/// [`parse`] builds one, so nothing the binder reads has skipped the limits.
+#[derive(Debug, Clone)]
+pub struct Parsed {
+    statements: Vec<sqlparser::ast::Statement>,
+}
+
+impl Parsed {
+    /// How many statements the query string held. The empty query parses to none.
+    pub fn len(&self) -> usize {
+        self.statements.len()
+    }
+
+    /// Whether the query string held no statement.
+    pub fn is_empty(&self) -> bool {
+        self.statements.is_empty()
+    }
+
+    /// The statements' parse trees, as the pin built them. They have passed
+    /// §1.3's limits; they are the pin's own trees and drop by the pin's own
+    /// recursion (§1.3 "The stack").
+    pub fn statements(&self) -> &[sqlparser::ast::Statement] {
+        &self.statements
+    }
+
+    /// Bind the statement at `index` (docs/C-2-binder.md §1.1). This is the
+    /// only way into the binder, so every statement it reads is within the limits.
+    pub fn bind(&self, index: usize, input: &BindInput<'_>) -> Result<BoundStatement, BindError> {
+        let statement = self
+            .statements
+            .get(index)
+            .ok_or(BindError::NoStatement(index))?;
+        crate::bind::bind(statement, input)
+    }
+}
+
+/// The 77 words PG17 reserves (`pg_get_keywords()` with catcode R, observed)
+/// that are keywords of the pin. `ANALYSE` is the 78th and is not one.
+const PG17_RESERVED: &[Keyword] = &[
+    Keyword::ALL,
+    Keyword::ANALYZE,
+    Keyword::AND,
+    Keyword::ANY,
+    Keyword::ARRAY,
+    Keyword::AS,
+    Keyword::ASC,
+    Keyword::ASYMMETRIC,
+    Keyword::BOTH,
+    Keyword::CASE,
+    Keyword::CAST,
+    Keyword::CHECK,
+    Keyword::COLLATE,
+    Keyword::COLUMN,
+    Keyword::CONSTRAINT,
+    Keyword::CREATE,
+    Keyword::CURRENT_CATALOG,
+    Keyword::CURRENT_DATE,
+    Keyword::CURRENT_ROLE,
+    Keyword::CURRENT_TIME,
+    Keyword::CURRENT_TIMESTAMP,
+    Keyword::CURRENT_USER,
+    Keyword::DEFAULT,
+    Keyword::DEFERRABLE,
+    Keyword::DESC,
+    Keyword::DISTINCT,
+    Keyword::DO,
+    Keyword::ELSE,
+    Keyword::END,
+    Keyword::EXCEPT,
+    Keyword::FALSE,
+    Keyword::FETCH,
+    Keyword::FOR,
+    Keyword::FOREIGN,
+    Keyword::FROM,
+    Keyword::GRANT,
+    Keyword::GROUP,
+    Keyword::HAVING,
+    Keyword::IN,
+    Keyword::INITIALLY,
+    Keyword::INTERSECT,
+    Keyword::INTO,
+    Keyword::LATERAL,
+    Keyword::LEADING,
+    Keyword::LIMIT,
+    Keyword::LOCALTIME,
+    Keyword::LOCALTIMESTAMP,
+    Keyword::NOT,
+    Keyword::NULL,
+    Keyword::OFFSET,
+    Keyword::ON,
+    Keyword::ONLY,
+    Keyword::OR,
+    Keyword::ORDER,
+    Keyword::PLACING,
+    Keyword::PRIMARY,
+    Keyword::REFERENCES,
+    Keyword::RETURNING,
+    Keyword::SELECT,
+    Keyword::SESSION_USER,
+    Keyword::SOME,
+    Keyword::SYMMETRIC,
+    Keyword::SYSTEM_USER,
+    Keyword::TABLE,
+    Keyword::THEN,
+    Keyword::TO,
+    Keyword::TRAILING,
+    Keyword::TRUE,
+    Keyword::UNION,
+    Keyword::UNIQUE,
+    Keyword::USER,
+    Keyword::USING,
+    Keyword::VARIADIC,
+    Keyword::WHEN,
+    Keyword::WHERE,
+    Keyword::WINDOW,
+    Keyword::WITH,
+];
+
+/// §1.3's dialect: the PostgreSQL dialect with the words PG17 reserves
+/// reserved for identifiers. It delegates every method the PostgreSQL
+/// dialect overrides and reports that dialect's type, so the parser's
+/// PostgreSQL paths apply; it changes only how a failed construct recovers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PgDialect {
+    /// The PostgreSQL dialect every other method goes to.
+    inner: PostgreSqlDialect,
+}
+
+impl Default for PgDialect {
+    fn default() -> Self {
+        PgDialect {
+            inner: PostgreSqlDialect {},
+        }
+    }
+}
+
+impl Dialect for PgDialect {
+    fn dialect(&self) -> TypeId {
+        // The parser's `dialect_of!` reads this: it must be the PostgreSQL dialect's.
+        self.inner.dialect()
+    }
+
+    fn is_reserved_for_identifier(&self, kw: Keyword) -> bool {
+        self.inner.is_reserved_for_identifier(kw) || PG17_RESERVED.contains(&kw)
+    }
+
+    fn supports_cte_materialization(&self) -> bool {
+        self.inner.supports_cte_materialization()
+    }
+    fn identifier_quote_style(&self, _identifier: &str) -> Option<char> {
+        self.inner.identifier_quote_style(_identifier)
+    }
+    fn ordered_bind_placeholder_style(&self) -> Option<BindPlaceholderStyle> {
+        self.inner.ordered_bind_placeholder_style()
+    }
+    fn is_delimited_identifier_start(&self, ch: char) -> bool {
+        self.inner.is_delimited_identifier_start(ch)
+    }
+    fn is_identifier_start(&self, ch: char) -> bool {
+        self.inner.is_identifier_start(ch)
+    }
+    fn is_identifier_part(&self, ch: char) -> bool {
+        self.inner.is_identifier_part(ch)
+    }
+    fn supports_unicode_string_literal(&self) -> bool {
+        self.inner.supports_unicode_string_literal()
+    }
+    fn is_table_alias(&self, kw: &Keyword, _parser: &mut Parser) -> bool {
+        self.inner.is_table_alias(kw, _parser)
+    }
+    fn supports_string_literal_column_alias(&self, _explicit: bool) -> bool {
+        self.inner.supports_string_literal_column_alias(_explicit)
+    }
+    fn supports_string_literal_table_alias(&self, _explicit: bool) -> bool {
+        self.inner.supports_string_literal_table_alias(_explicit)
+    }
+    fn is_custom_operator_part(&self, _ch: char) -> bool {
+        self.inner.is_custom_operator_part(_ch)
+    }
+    fn get_next_precedence(&self, _parser: &Parser) -> Option<Result<u8, ParserError>> {
+        self.inner.get_next_precedence(_parser)
+    }
+    fn supports_filter_during_aggregation(&self) -> bool {
+        self.inner.supports_filter_during_aggregation()
+    }
+    fn supports_group_by_expr(&self) -> bool {
+        self.inner.supports_group_by_expr()
+    }
+    fn supports_drop_group(&self) -> bool {
+        self.inner.supports_drop_group()
+    }
+    fn supports_alter_user_as_alter_role(&self) -> bool {
+        self.inner.supports_alter_user_as_alter_role()
+    }
+    fn supports_create_group(&self) -> bool {
+        self.inner.supports_create_group()
+    }
+    fn supports_create_role_if_not_exists(&self) -> bool {
+        self.inner.supports_create_role_if_not_exists()
+    }
+    fn prec_value(&self, prec: Precedence) -> u8 {
+        self.inner.prec_value(prec)
+    }
+    fn allow_extract_custom(&self) -> bool {
+        self.inner.allow_extract_custom()
+    }
+    fn allow_extract_single_quotes(&self) -> bool {
+        self.inner.allow_extract_single_quotes()
+    }
+    fn supports_create_index_with_clause(&self) -> bool {
+        self.inner.supports_create_index_with_clause()
+    }
+    fn supports_sql_option_without_value(&self) -> bool {
+        self.inner.supports_sql_option_without_value()
+    }
+    fn supports_explain_with_utility_options(&self) -> bool {
+        self.inner.supports_explain_with_utility_options()
+    }
+    fn supports_listen_notify(&self) -> bool {
+        self.inner.supports_listen_notify()
+    }
+    fn supports_exclude_constraint(&self) -> bool {
+        self.inner.supports_exclude_constraint()
+    }
+    fn supports_factorial_operator(&self) -> bool {
+        self.inner.supports_factorial_operator()
+    }
+    fn supports_bitwise_shift_operators(&self) -> bool {
+        self.inner.supports_bitwise_shift_operators()
+    }
+    fn supports_tilde_like_match_operator(&self) -> bool {
+        self.inner.supports_tilde_like_match_operator()
+    }
+    fn supports_comparison_in_between_low_bound(&self) -> bool {
+        self.inner.supports_comparison_in_between_low_bound()
+    }
+    fn supports_comment_on(&self) -> bool {
+        self.inner.supports_comment_on()
+    }
+    fn supports_load_extension(&self) -> bool {
+        self.inner.supports_load_extension()
+    }
+    fn supports_named_fn_args_with_colon_operator(&self) -> bool {
+        self.inner.supports_named_fn_args_with_colon_operator()
+    }
+    fn supports_named_fn_args_with_expr_name(&self) -> bool {
+        self.inner.supports_named_fn_args_with_expr_name()
+    }
+    fn supports_named_fn_args_with_assignment_operator(&self) -> bool {
+        self.inner.supports_named_fn_args_with_assignment_operator()
+    }
+    fn supports_empty_projections(&self) -> bool {
+        self.inner.supports_empty_projections()
+    }
+    fn supports_nested_comments(&self) -> bool {
+        self.inner.supports_nested_comments()
+    }
+    fn supports_copy_from_stdin_data(&self) -> bool {
+        self.inner.supports_copy_from_stdin_data()
+    }
+    fn supports_string_escape_constant(&self) -> bool {
+        self.inner.supports_string_escape_constant()
+    }
+    fn supports_numeric_literal_underscores(&self) -> bool {
+        self.inner.supports_numeric_literal_underscores()
+    }
+    fn supports_non_decimal_integer_literals(&self) -> bool {
+        self.inner.supports_non_decimal_integer_literals()
+    }
+    fn supports_array_typedef_with_brackets(&self) -> bool {
+        self.inner.supports_array_typedef_with_brackets()
+    }
+    fn supports_geometric_types(&self) -> bool {
+        self.inner.supports_geometric_types()
+    }
+    fn supports_order_by_using_operator(&self) -> bool {
+        self.inner.supports_order_by_using_operator()
+    }
+    fn supports_set_names(&self) -> bool {
+        self.inner.supports_set_names()
+    }
+    fn supports_alter_column_type_using(&self) -> bool {
+        self.inner.supports_alter_column_type_using()
+    }
+    fn supports_left_associative_joins_without_parens(&self) -> bool {
+        self.inner.supports_left_associative_joins_without_parens()
+    }
+    fn supports_notnull_operator(&self) -> bool {
+        self.inner.supports_notnull_operator()
+    }
+    fn supports_interval_options(&self) -> bool {
+        self.inner.supports_interval_options()
+    }
+    fn is_interval_qualifier(&self, kw: Keyword) -> bool {
+        self.inner.is_interval_qualifier(kw)
+    }
+    fn supports_insert_table_alias(&self) -> bool {
+        self.inner.supports_insert_table_alias()
+    }
+    fn supports_create_table_like_parenthesized(&self) -> bool {
+        self.inner.supports_create_table_like_parenthesized()
+    }
+    fn supports_select_wildcard_with_alias(&self) -> bool {
+        self.inner.supports_select_wildcard_with_alias()
+    }
+    fn supports_comma_separated_trim(&self) -> bool {
+        self.inner.supports_comma_separated_trim()
+    }
+    fn supports_xml_expressions(&self) -> bool {
+        self.inner.supports_xml_expressions()
+    }
+    fn is_custom_type_typed_string(&self, _first_keyword: Keyword, _qualified: bool) -> bool {
+        self.inner
+            .is_custom_type_typed_string(_first_keyword, _qualified)
+    }
+    fn supports_aliased_function_args(&self) -> bool {
+        self.inner.supports_aliased_function_args()
+    }
+    fn supports_comment_optimizer_hint(&self) -> bool {
+        self.inner.supports_comment_optimizer_hint()
+    }
+    fn supports_add_column_if_not_exists(&self) -> bool {
+        self.inner.supports_add_column_if_not_exists()
+    }
+    fn supports_attach_partition_of(&self) -> bool {
+        self.inner.supports_attach_partition_of()
+    }
+    fn supports_detach_partition_of(&self) -> bool {
+        self.inner.supports_detach_partition_of()
+    }
+    fn supports_table_inheritance_markers(&self) -> bool {
+        self.inner.supports_table_inheritance_markers()
+    }
+    fn supports_column_generic_options(&self) -> bool {
+        self.inner.supports_column_generic_options()
+    }
+}
+
+/// Parse a query string (card C-2a, D-3; docs/C-2-binder.md §1.3, §4).
+///
+/// The errors, in the order they can happen: a tokenizer error is 42601
+/// with its text; an operator depth over 10,000 is 54001 before the parser
+/// runs; the parser's nesting refusal is 54001; any other parser error is
+/// 0A000 when §4's staged forms are found in the tokens, else 42601 with
+/// the parser's text. A query string that parses is never searched.
+pub fn parse(sql: &str) -> Result<Parsed, BindError> {
+    let postgres = PostgreSqlDialect {};
+    let tokens = Tokenizer::new(&postgres, sql)
+        .tokenize_with_location()
+        .map_err(|e| BindError::Syntax(e.to_string()))?;
+    if operator_depth(&tokens) > MAX_OPERATOR_DEPTH {
+        return Err(BindError::OperatorDepth);
+    }
+    let for_detection = tokens.clone();
+    let dialect = PgDialect::default();
+    let mut parser = Parser::new(&dialect)
+        .with_recursion_limit(PARSE_RECURSION_LIMIT)
+        .with_tokens_with_locations(tokens);
+    match parser.parse_statements() {
+        Ok(statements) => Ok(Parsed { statements }),
+        Err(ParserError::RecursionLimitExceeded) => Err(BindError::NestingDepth),
+        Err(ParserError::TokenizerError(text)) => Err(BindError::Syntax(text)),
+        Err(ParserError::ParserError(text)) => Err(match detect_staged_form(&for_detection) {
+            Some(form) => form.error(),
+            None => BindError::Syntax(text),
+        }),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Operator depth (§1.3)
+// ---------------------------------------------------------------------------
+
+/// The kind of bracket a group was opened with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Bracket {
+    /// `(`.
+    Paren,
+    /// `[`: its two brackets are operator tokens of the segment opening it.
+    Square,
+    /// `{`.
+    Brace,
+}
+
+/// One open group: the statement, or a bracket or CASE group inside it.
+#[derive(Debug, Default)]
+struct Group {
+    /// Whether CASE opened this group.
+    is_case: bool,
+    /// The operator tokens of the segment still open.
+    segment_operators: usize,
+    /// The deepest group the open segment has closed.
+    segment_groups: usize,
+    /// The deepest segment this group has closed.
+    deepest_segment: usize,
+}
+
+impl Group {
+    fn open_segment(&self) -> usize {
+        self.segment_operators + self.segment_groups
+    }
+
+    fn close_segment(&mut self) {
+        let depth = self.open_segment();
+        self.deepest_segment = self.deepest_segment.max(depth);
+        self.segment_operators = 0;
+        self.segment_groups = 0;
+    }
+
+    fn depth(&self) -> usize {
+        self.deepest_segment.max(self.open_segment())
+    }
+}
+
+/// What a token is to the depth rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// An operator token: counts one in the open segment.
+    Operator,
+    /// A word that is not an operator.
+    Word,
+    /// A word that opens a CASE group.
+    Case,
+    /// A word that closes a CASE group.
+    End,
+    /// A word that divides a segment inside a CASE group.
+    Divider,
+    /// An opening bracket of the given kind.
+    Open(Bracket),
+    /// A closing bracket of the given kind.
+    Close(Bracket),
+    /// `,`: ends the open segment.
+    Comma,
+    /// `;`: ends the statement.
+    Semi,
+    /// A number, a string, a placeholder, whitespace, `.`, end of input.
+    Nothing,
+}
+
+/// Whether an unquoted word is one of the words the pin can take as an infix
+/// or postfix operator or a set operation (§1.3). `ISNULL` is not a keyword
+/// of the pin and is compared by its text.
+fn is_operator_word(word: &sqlparser::tokenizer::Word) -> bool {
+    use Keyword::*;
+    match word.keyword {
+        AND | OR | XOR | NOT | IS | LIKE | ILIKE | SIMILAR | RLIKE | REGEXP | GLOB | MATCH
+        | MEMBER | IN | GLOBAL | BETWEEN | OVERLAPS | OPERATOR | DIV | COLLATE | AT | UNION
+        | INTERSECT | EXCEPT | MINUS => true,
+        NoKeyword => word.value.eq_ignore_ascii_case("ISNULL"),
+        _ => false,
+    }
+}
+
+fn kind(token: &Token) -> Kind {
+    match token {
+        Token::Word(w) if w.quote_style.is_none() => match w.keyword {
+            Keyword::CASE => Kind::Case,
+            Keyword::END => Kind::End,
+            Keyword::WHEN | Keyword::THEN | Keyword::ELSE => Kind::Divider,
+            _ if is_operator_word(w) => Kind::Operator,
+            _ => Kind::Word,
+        },
+        Token::Word(_) => Kind::Word,
+        Token::Number(..)
+        | Token::SingleQuotedString(_)
+        | Token::DoubleQuotedString(_)
+        | Token::TripleSingleQuotedString(_)
+        | Token::TripleDoubleQuotedString(_)
+        | Token::DollarQuotedString(_)
+        | Token::SingleQuotedByteStringLiteral(_)
+        | Token::DoubleQuotedByteStringLiteral(_)
+        | Token::TripleSingleQuotedByteStringLiteral(_)
+        | Token::TripleDoubleQuotedByteStringLiteral(_)
+        | Token::SingleQuotedRawStringLiteral(_)
+        | Token::DoubleQuotedRawStringLiteral(_)
+        | Token::TripleSingleQuotedRawStringLiteral(_)
+        | Token::TripleDoubleQuotedRawStringLiteral(_)
+        | Token::NationalStringLiteral(_)
+        | Token::QuoteDelimitedStringLiteral(_)
+        | Token::NationalQuoteDelimitedStringLiteral(_)
+        | Token::EscapedStringLiteral(_)
+        | Token::UnicodeStringLiteral(_)
+        | Token::HexStringLiteral(_)
+        | Token::Placeholder(_)
+        | Token::Whitespace(_)
+        | Token::EOF
+        | Token::CopyData { .. }
+        | Token::Period => Kind::Nothing,
+        Token::LParen => Kind::Open(Bracket::Paren),
+        Token::RParen => Kind::Close(Bracket::Paren),
+        Token::LBracket => Kind::Open(Bracket::Square),
+        Token::RBracket => Kind::Close(Bracket::Square),
+        Token::LBrace => Kind::Open(Bracket::Brace),
+        Token::RBrace => Kind::Close(Bracket::Brace),
+        Token::Comma => Kind::Comma,
+        Token::SemiColon => Kind::Semi,
+        _ => Kind::Operator,
+    }
+}
+
+/// The greatest operator depth of the query string's statements, by §1.3's
+/// rule: a segment's depth is its operator tokens (the `[` and `]` of each
+/// group it opens counted among them) plus the greatest depth among the
+/// groups it opens; a group's is the greatest of its segments'; a
+/// statement's is the greatest of its top-level segments'. One pass, with
+/// a stack of open groups: no recursion, whatever the input.
+pub fn operator_depth(tokens: &[TokenWithSpan]) -> usize {
+    let mut stack: Vec<Group> = vec![Group::default()];
+    let mut brackets: Vec<Bracket> = Vec::new();
+    let mut deepest = 0;
+    for token in tokens {
+        match kind(&token.token) {
+            Kind::Operator => {
+                if let Some(top) = stack.last_mut() {
+                    top.segment_operators += 1;
+                }
+            }
+            Kind::Open(bracket) => {
+                if bracket == Bracket::Square {
+                    if let Some(top) = stack.last_mut() {
+                        top.segment_operators += 1;
+                    }
+                }
+                stack.push(Group::default());
+                brackets.push(bracket);
+            }
+            Kind::Close(bracket) => {
+                // An END of a bracket: the groups CASE opened inside it close first.
+                while stack.len() > 1 && stack[stack.len() - 1].is_case {
+                    close_group(&mut stack);
+                }
+                if brackets.last() == Some(&bracket) {
+                    brackets.pop();
+                    close_group(&mut stack);
+                    if bracket == Bracket::Square {
+                        if let Some(top) = stack.last_mut() {
+                            top.segment_operators += 1;
+                        }
+                    }
+                }
+                // A closing token that closes no group is skipped; the parser reports it.
+            }
+            Kind::Comma => {
+                if let Some(top) = stack.last_mut() {
+                    top.close_segment();
+                }
+            }
+            Kind::Case => {
+                let mut group = Group::default();
+                group.is_case = true;
+                stack.push(group);
+            }
+            Kind::End => {
+                if stack.len() > 1 && stack[stack.len() - 1].is_case {
+                    close_group(&mut stack);
+                }
+            }
+            Kind::Divider => {
+                let is_case = stack.last().is_some_and(|g| g.is_case);
+                if is_case {
+                    if let Some(top) = stack.last_mut() {
+                        top.close_segment();
+                    }
+                }
+            }
+            Kind::Semi => {
+                end_statement(&mut stack, &mut brackets, &mut deepest);
+            }
+            Kind::Word | Kind::Nothing => {}
+        }
+    }
+    end_statement(&mut stack, &mut brackets, &mut deepest);
+    deepest
+}
+
+/// Close the innermost group into the segment of the group around it.
+fn close_group(stack: &mut Vec<Group>) {
+    if stack.len() <= 1 {
+        return;
+    }
+    let group = stack.pop().unwrap_or_default();
+    if let Some(parent) = stack.last_mut() {
+        parent.segment_groups = parent.segment_groups.max(group.depth());
+    }
+}
+
+/// End the statement: close what is still open and keep its depth.
+fn end_statement(stack: &mut Vec<Group>, brackets: &mut Vec<Bracket>, deepest: &mut usize) {
+    while stack.len() > 1 {
+        close_group(stack);
+    }
+    brackets.clear();
+    if let Some(top) = stack.first_mut() {
+        let depth = top.depth();
+        *deepest = (*deepest).max(depth);
+        *top = Group::default();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// §4's staged forms, found in the tokens when the parser has rejected the query string
+// ---------------------------------------------------------------------------
+
+/// A form of PG17 syntax the pin cannot parse (docs/C-2-binder.md §4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StagedForm {
+    /// `FOR NO KEY UPDATE`.
+    ForNoKeyUpdate,
+    /// `FOR KEY SHARE`.
+    ForKeyShare,
+    /// An OF list of more than one relation.
+    OfList,
+    /// `WHERE CURRENT OF`.
+    WhereCurrentOf,
+}
+
+impl StagedForm {
+    /// The 0A000 the doc gives the form.
+    pub(crate) fn error(self) -> BindError {
+        match self {
+            StagedForm::ForNoKeyUpdate => BindError::NotSupported {
+                form: "FOR NO KEY UPDATE".to_owned(),
+                hint: None,
+            },
+            StagedForm::ForKeyShare => BindError::NotSupported {
+                form: "FOR KEY SHARE".to_owned(),
+                hint: None,
+            },
+            StagedForm::OfList => BindError::NotSupported {
+                form: "OF with more than one relation".to_owned(),
+                hint: Some(
+                    "Write one locking clause per relation, as in FOR UPDATE OF t FOR UPDATE OF u."
+                        .to_owned(),
+                ),
+            },
+            StagedForm::WhereCurrentOf => BindError::NotSupported {
+                form: "WHERE CURRENT OF".to_owned(),
+                hint: None,
+            },
+        }
+    }
+}
+
+fn is_word(token: Option<&Token>, keyword: Keyword) -> bool {
+    matches!(token, Some(Token::Word(w)) if w.quote_style.is_none() && w.keyword == keyword)
+}
+
+fn is_identifier(token: Option<&Token>) -> bool {
+    matches!(token, Some(Token::Word(_)))
+}
+
+/// Find the first of §4's staged forms in the tokens: unquoted words in any
+/// case, whitespace and comments skipped; the words `FOR NO KEY UPDATE`;
+/// `FOR KEY SHARE`; `FOR UPDATE OF` or `FOR SHARE OF`, then a name of
+/// identifiers joined by periods, then a comma; and `WHERE CURRENT OF`.
+pub(crate) fn detect_staged_form(tokens: &[TokenWithSpan]) -> Option<StagedForm> {
+    let words: Vec<&Token> = tokens
+        .iter()
+        .map(|t| &t.token)
+        .filter(|t| !matches!(t, Token::Whitespace(_)))
+        .collect();
+    for i in 0..words.len() {
+        let at = |n: usize| words.get(i + n).copied();
+        if is_word(at(0), Keyword::FOR) {
+            if is_word(at(1), Keyword::NO)
+                && is_word(at(2), Keyword::KEY)
+                && is_word(at(3), Keyword::UPDATE)
+            {
+                return Some(StagedForm::ForNoKeyUpdate);
+            }
+            if is_word(at(1), Keyword::KEY) && is_word(at(2), Keyword::SHARE) {
+                return Some(StagedForm::ForKeyShare);
+            }
+            if (is_word(at(1), Keyword::UPDATE) || is_word(at(1), Keyword::SHARE))
+                && is_word(at(2), Keyword::OF)
+            {
+                let mut n = 3;
+                if !is_identifier(at(n)) {
+                    continue;
+                }
+                n += 1;
+                while matches!(at(n), Some(Token::Period)) && is_identifier(at(n + 1)) {
+                    n += 2;
+                }
+                if matches!(at(n), Some(Token::Comma)) {
+                    return Some(StagedForm::OfList);
+                }
+            }
+        }
+        if is_word(at(0), Keyword::WHERE)
+            && is_word(at(1), Keyword::CURRENT)
+            && is_word(at(2), Keyword::OF)
+        {
+            return Some(StagedForm::WhereCurrentOf);
+        }
+    }
+    None
+}

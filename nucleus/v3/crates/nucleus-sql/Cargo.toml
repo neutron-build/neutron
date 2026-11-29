@@ -1,0 +1,22 @@
+[package]
+name = "nucleus-sql"
+description = "The parse step and the binder of Nucleus v3 (PLAN-v3 §3.6): scopes, types and coercion behind the catalog trait; specified by docs/C-2-binder.md"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+# Card C-2a, D-2: the pin and its features. `sqlparser` is the parser PLAN-v3 §3.6
+# names, at the one version the card measured (0.61.0 takes exponential time on
+# ordinary nesting and never returns from some shapes). `default-features` stays
+# off: the defaults add `recursive-protection`, a proc-macro and `stacker`/`psm`,
+# whose objects are built by `cc`, which PLAN-v3 §6.1 forbids ("no C/C++ build
+# deps in default features"). `std` is kept, so the parser's recursion counter
+# applies and the crate is a plain `std` crate.
+[dependencies]
+sqlparser = { version = "=0.64.0", default-features = false, features = ["std"] }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true

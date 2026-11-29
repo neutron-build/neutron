@@ -1,0 +1,570 @@
+# PG17 catalog rows for the fixture of docs/C-2-binder.md §6, extracted from PostgreSQL 17.11 on 2026-11-28
+# (image docker.io/library/postgres:17@sha256:2d2b8998d31037bf721cfdf764d76ba74171b4fab3431b7f72c27c56ddbdf9e3, through
+# bench/nbench/bin/nb-podman; a throwaway initdb; the query is pg17_catalog.sql beside this file). TAB-separated.
+# Rows kept per §6: argument types in §3.1 ("any" included), plus the polymorphic, VARIADIC or defaulted rows of
+# the same names. type: oid|name|array oid (0 none)|category|preferred|kind (b base, p pseudo). cast: source|target|context(i,a,e)|method(f,b)|function(- when none). oper: oid|schema|name|kind(b,l)|
+# left(- for prefix)|right|result|function. func: oid|schema|name|kind(a aggregate, f plain)|nargs|args(,)|result|variadic|has_defaults.
+type	1043	varchar	1015	S	false	b
+type	1082	date	1182	D	false	b
+type	1083	time	1183	D	false	b
+type	1114	timestamp	1115	D	false	b
+type	1184	timestamptz	1185	D	true	b
+type	1186	interval	1187	T	true	b
+type	16	bool	1000	B	true	b
+type	17	bytea	1001	U	false	b
+type	1700	numeric	1231	N	false	b
+type	20	int8	1016	N	false	b
+type	21	int2	1005	N	false	b
+type	2276	any	0	P	false	p
+type	2277	anyarray	0	P	false	p
+type	2283	anyelement	0	P	false	p
+type	23	int4	1007	N	false	b
+type	25	text	1009	S	true	b
+type	2776	anynonarray	0	P	false	p
+type	2950	uuid	2951	U	false	b
+type	3500	anyenum	0	P	false	p
+type	3802	jsonb	3807	U	false	b
+type	3831	anyrange	0	P	false	p
+type	4537	anymultirange	0	P	false	p
+type	4538	anycompatiblemultirange	0	P	false	p
+type	5077	anycompatible	0	P	false	p
+type	5078	anycompatiblearray	0	P	false	p
+type	5079	anycompatiblenonarray	0	P	false	p
+type	5080	anycompatiblerange	0	P	false	p
+type	700	float4	1021	N	false	b
+type	701	float8	1022	N	true	b
+type	705	unknown	0	X	false	p
+cast	bool	int4	e	f	int4(boolean)
+cast	bool	text	a	f	text(boolean)
+cast	bool	varchar	a	f	text(boolean)
+cast	date	timestamp	i	f	"timestamp"(date)
+cast	date	timestamptz	i	f	timestamptz(date)
+cast	float4	float8	i	f	float8(real)
+cast	float4	int2	a	f	int2(real)
+cast	float4	int4	a	f	int4(real)
+cast	float4	int8	a	f	int8(real)
+cast	float4	numeric	a	f	"numeric"(real)
+cast	float8	float4	a	f	float4(double precision)
+cast	float8	int2	a	f	int2(double precision)
+cast	float8	int4	a	f	int4(double precision)
+cast	float8	int8	a	f	int8(double precision)
+cast	float8	numeric	a	f	"numeric"(double precision)
+cast	int2	float4	i	f	float4(smallint)
+cast	int2	float8	i	f	float8(smallint)
+cast	int2	int4	i	f	int4(smallint)
+cast	int2	int8	i	f	int8(smallint)
+cast	int2	numeric	i	f	"numeric"(smallint)
+cast	int4	bool	e	f	bool(integer)
+cast	int4	float4	i	f	float4(integer)
+cast	int4	float8	i	f	float8(integer)
+cast	int4	int2	a	f	int2(integer)
+cast	int4	int8	i	f	int8(integer)
+cast	int4	numeric	i	f	"numeric"(integer)
+cast	int8	float4	i	f	float4(bigint)
+cast	int8	float8	i	f	float8(bigint)
+cast	int8	int2	a	f	int2(bigint)
+cast	int8	int4	a	f	int4(bigint)
+cast	int8	numeric	i	f	"numeric"(bigint)
+cast	interval	interval	i	f	"interval"(interval,integer)
+cast	interval	time	a	f	"time"(interval)
+cast	jsonb	bool	e	f	bool(jsonb)
+cast	jsonb	float4	e	f	float4(jsonb)
+cast	jsonb	float8	e	f	float8(jsonb)
+cast	jsonb	int2	e	f	int2(jsonb)
+cast	jsonb	int4	e	f	int4(jsonb)
+cast	jsonb	int8	e	f	int8(jsonb)
+cast	jsonb	numeric	e	f	"numeric"(jsonb)
+cast	numeric	float4	i	f	float4(numeric)
+cast	numeric	float8	i	f	float8(numeric)
+cast	numeric	int2	a	f	int2(numeric)
+cast	numeric	int4	a	f	int4(numeric)
+cast	numeric	int8	a	f	int8(numeric)
+cast	numeric	numeric	i	f	"numeric"(numeric,integer)
+cast	text	varchar	i	b	-
+cast	time	interval	i	f	"interval"(time without time zone)
+cast	time	time	i	f	"time"(time without time zone,integer)
+cast	timestamp	date	a	f	date(timestamp without time zone)
+cast	timestamp	time	a	f	"time"(timestamp without time zone)
+cast	timestamp	timestamp	i	f	"timestamp"(timestamp without time zone,integer)
+cast	timestamp	timestamptz	i	f	timestamptz(timestamp without time zone)
+cast	timestamptz	date	a	f	date(timestamp with time zone)
+cast	timestamptz	time	a	f	"time"(timestamp with time zone)
+cast	timestamptz	timestamp	a	f	"timestamp"(timestamp with time zone)
+cast	timestamptz	timestamptz	i	f	timestamptz(timestamp with time zone,integer)
+cast	varchar	text	i	b	-
+cast	varchar	varchar	i	f	"varchar"(character varying,integer,boolean)
+oper	1070	pg_catalog	=	b	anyarray	anyarray	boolean	array_eq(anyarray,anyarray)
+oper	1072	pg_catalog	<	b	anyarray	anyarray	boolean	array_lt(anyarray,anyarray)
+oper	1073	pg_catalog	>	b	anyarray	anyarray	boolean	array_gt(anyarray,anyarray)
+oper	1076	pg_catalog	+	b	date	interval	timestamp without time zone	date_pl_interval(date,interval)
+oper	1077	pg_catalog	-	b	date	interval	timestamp without time zone	date_mi_interval(date,interval)
+oper	1093	pg_catalog	=	b	date	date	boolean	date_eq(date,date)
+oper	1095	pg_catalog	<	b	date	date	boolean	date_lt(date,date)
+oper	1097	pg_catalog	>	b	date	date	boolean	date_gt(date,date)
+oper	1099	pg_catalog	-	b	date	date	integer	date_mi(date,date)
+oper	1100	pg_catalog	+	b	date	integer	date	date_pli(date,integer)
+oper	1101	pg_catalog	-	b	date	integer	date	date_mii(date,integer)
+oper	1108	pg_catalog	=	b	time without time zone	time without time zone	boolean	time_eq(time without time zone,time without time zone)
+oper	1110	pg_catalog	<	b	time without time zone	time without time zone	boolean	time_lt(time without time zone,time without time zone)
+oper	1112	pg_catalog	>	b	time without time zone	time without time zone	boolean	time_gt(time without time zone,time without time zone)
+oper	1116	pg_catalog	+	b	real	double precision	double precision	float48pl(real,double precision)
+oper	1117	pg_catalog	-	b	real	double precision	double precision	float48mi(real,double precision)
+oper	1120	pg_catalog	=	b	real	double precision	boolean	float48eq(real,double precision)
+oper	1122	pg_catalog	<	b	real	double precision	boolean	float48lt(real,double precision)
+oper	1123	pg_catalog	>	b	real	double precision	boolean	float48gt(real,double precision)
+oper	1126	pg_catalog	+	b	double precision	real	double precision	float84pl(double precision,real)
+oper	1127	pg_catalog	-	b	double precision	real	double precision	float84mi(double precision,real)
+oper	1130	pg_catalog	=	b	double precision	real	boolean	float84eq(double precision,real)
+oper	1132	pg_catalog	<	b	double precision	real	boolean	float84lt(double precision,real)
+oper	1133	pg_catalog	>	b	double precision	real	boolean	float84gt(double precision,real)
+oper	1320	pg_catalog	=	b	timestamp with time zone	timestamp with time zone	boolean	timestamptz_eq(timestamp with time zone,timestamp with time zone)
+oper	1322	pg_catalog	<	b	timestamp with time zone	timestamp with time zone	boolean	timestamptz_lt(timestamp with time zone,timestamp with time zone)
+oper	1324	pg_catalog	>	b	timestamp with time zone	timestamp with time zone	boolean	timestamptz_gt(timestamp with time zone,timestamp with time zone)
+oper	1327	pg_catalog	+	b	timestamp with time zone	interval	timestamp with time zone	timestamptz_pl_interval(timestamp with time zone,interval)
+oper	1328	pg_catalog	-	b	timestamp with time zone	timestamp with time zone	interval	timestamptz_mi(timestamp with time zone,timestamp with time zone)
+oper	1329	pg_catalog	-	b	timestamp with time zone	interval	timestamp with time zone	timestamptz_mi_interval(timestamp with time zone,interval)
+oper	1330	pg_catalog	=	b	interval	interval	boolean	interval_eq(interval,interval)
+oper	1332	pg_catalog	<	b	interval	interval	boolean	interval_lt(interval,interval)
+oper	1334	pg_catalog	>	b	interval	interval	boolean	interval_gt(interval,interval)
+oper	1336	pg_catalog	-	l	-	interval	interval	interval_um(interval)
+oper	1337	pg_catalog	+	b	interval	interval	interval	interval_pl(interval,interval)
+oper	1338	pg_catalog	-	b	interval	interval	interval	interval_mi(interval,interval)
+oper	1360	pg_catalog	+	b	date	time without time zone	timestamp without time zone	datetime_pl(date,time without time zone)
+oper	1363	pg_catalog	+	b	time without time zone	date	timestamp without time zone	timedate_pl(time without time zone,date)
+oper	1399	pg_catalog	-	b	time without time zone	time without time zone	interval	time_mi_time(time without time zone,time without time zone)
+oper	15	pg_catalog	=	b	integer	bigint	boolean	int48eq(integer,bigint)
+oper	1751	pg_catalog	-	l	-	numeric	numeric	numeric_uminus(numeric)
+oper	1752	pg_catalog	=	b	numeric	numeric	boolean	numeric_eq(numeric,numeric)
+oper	1754	pg_catalog	<	b	numeric	numeric	boolean	numeric_lt(numeric,numeric)
+oper	1756	pg_catalog	>	b	numeric	numeric	boolean	numeric_gt(numeric,numeric)
+oper	1758	pg_catalog	+	b	numeric	numeric	numeric	numeric_add(numeric,numeric)
+oper	1759	pg_catalog	-	b	numeric	numeric	numeric	numeric_sub(numeric,numeric)
+oper	1800	pg_catalog	+	b	time without time zone	interval	time without time zone	time_pl_interval(time without time zone,interval)
+oper	1801	pg_catalog	-	b	time without time zone	interval	time without time zone	time_mi_interval(time without time zone,interval)
+oper	1849	pg_catalog	+	b	interval	time without time zone	time without time zone	interval_pl_time(interval,time without time zone)
+oper	1862	pg_catalog	=	b	smallint	bigint	boolean	int28eq(smallint,bigint)
+oper	1864	pg_catalog	<	b	smallint	bigint	boolean	int28lt(smallint,bigint)
+oper	1865	pg_catalog	>	b	smallint	bigint	boolean	int28gt(smallint,bigint)
+oper	1868	pg_catalog	=	b	bigint	smallint	boolean	int82eq(bigint,smallint)
+oper	1870	pg_catalog	<	b	bigint	smallint	boolean	int82lt(bigint,smallint)
+oper	1871	pg_catalog	>	b	bigint	smallint	boolean	int82gt(bigint,smallint)
+oper	1916	pg_catalog	+	l	-	bigint	bigint	int8up(bigint)
+oper	1917	pg_catalog	+	l	-	smallint	smallint	int2up(smallint)
+oper	1918	pg_catalog	+	l	-	integer	integer	int4up(integer)
+oper	1919	pg_catalog	+	l	-	real	real	float4up(real)
+oper	1920	pg_catalog	+	l	-	double precision	double precision	float8up(double precision)
+oper	1921	pg_catalog	+	l	-	numeric	numeric	numeric_uplus(numeric)
+oper	1955	pg_catalog	=	b	bytea	bytea	boolean	byteaeq(bytea,bytea)
+oper	1957	pg_catalog	<	b	bytea	bytea	boolean	bytealt(bytea,bytea)
+oper	1959	pg_catalog	>	b	bytea	bytea	boolean	byteagt(bytea,bytea)
+oper	2018	pg_catalog	||	b	bytea	bytea	bytea	byteacat(bytea,bytea)
+oper	2060	pg_catalog	=	b	timestamp without time zone	timestamp without time zone	boolean	timestamp_eq(timestamp without time zone,timestamp without time zone)
+oper	2062	pg_catalog	<	b	timestamp without time zone	timestamp without time zone	boolean	timestamp_lt(timestamp without time zone,timestamp without time zone)
+oper	2064	pg_catalog	>	b	timestamp without time zone	timestamp without time zone	boolean	timestamp_gt(timestamp without time zone,timestamp without time zone)
+oper	2066	pg_catalog	+	b	timestamp without time zone	interval	timestamp without time zone	timestamp_pl_interval(timestamp without time zone,interval)
+oper	2067	pg_catalog	-	b	timestamp without time zone	timestamp without time zone	interval	timestamp_mi(timestamp without time zone,timestamp without time zone)
+oper	2068	pg_catalog	-	b	timestamp without time zone	interval	timestamp without time zone	timestamp_mi_interval(timestamp without time zone,interval)
+oper	2345	pg_catalog	<	b	date	timestamp without time zone	boolean	date_lt_timestamp(date,timestamp without time zone)
+oper	2347	pg_catalog	=	b	date	timestamp without time zone	boolean	date_eq_timestamp(date,timestamp without time zone)
+oper	2349	pg_catalog	>	b	date	timestamp without time zone	boolean	date_gt_timestamp(date,timestamp without time zone)
+oper	2358	pg_catalog	<	b	date	timestamp with time zone	boolean	date_lt_timestamptz(date,timestamp with time zone)
+oper	2360	pg_catalog	=	b	date	timestamp with time zone	boolean	date_eq_timestamptz(date,timestamp with time zone)
+oper	2362	pg_catalog	>	b	date	timestamp with time zone	boolean	date_gt_timestamptz(date,timestamp with time zone)
+oper	2371	pg_catalog	<	b	timestamp without time zone	date	boolean	timestamp_lt_date(timestamp without time zone,date)
+oper	2373	pg_catalog	=	b	timestamp without time zone	date	boolean	timestamp_eq_date(timestamp without time zone,date)
+oper	2375	pg_catalog	>	b	timestamp without time zone	date	boolean	timestamp_gt_date(timestamp without time zone,date)
+oper	2384	pg_catalog	<	b	timestamp with time zone	date	boolean	timestamptz_lt_date(timestamp with time zone,date)
+oper	2386	pg_catalog	=	b	timestamp with time zone	date	boolean	timestamptz_eq_date(timestamp with time zone,date)
+oper	2388	pg_catalog	>	b	timestamp with time zone	date	boolean	timestamptz_gt_date(timestamp with time zone,date)
+oper	2534	pg_catalog	<	b	timestamp without time zone	timestamp with time zone	boolean	timestamp_lt_timestamptz(timestamp without time zone,timestamp with time zone)
+oper	2536	pg_catalog	=	b	timestamp without time zone	timestamp with time zone	boolean	timestamp_eq_timestamptz(timestamp without time zone,timestamp with time zone)
+oper	2538	pg_catalog	>	b	timestamp without time zone	timestamp with time zone	boolean	timestamp_gt_timestamptz(timestamp without time zone,timestamp with time zone)
+oper	2540	pg_catalog	<	b	timestamp with time zone	timestamp without time zone	boolean	timestamptz_lt_timestamp(timestamp with time zone,timestamp without time zone)
+oper	2542	pg_catalog	=	b	timestamp with time zone	timestamp without time zone	boolean	timestamptz_eq_timestamp(timestamp with time zone,timestamp without time zone)
+oper	2544	pg_catalog	>	b	timestamp with time zone	timestamp without time zone	boolean	timestamptz_gt_timestamp(timestamp with time zone,timestamp without time zone)
+oper	2551	pg_catalog	+	b	interval	date	timestamp without time zone	interval_pl_date(interval,date)
+oper	2553	pg_catalog	+	b	interval	timestamp without time zone	timestamp without time zone	interval_pl_timestamp(interval,timestamp without time zone)
+oper	2554	pg_catalog	+	b	interval	timestamp with time zone	timestamp with time zone	interval_pl_timestamptz(interval,timestamp with time zone)
+oper	2555	pg_catalog	+	b	integer	date	date	integer_pl_date(integer,date)
+oper	2779	pg_catalog	||	b	text	anynonarray	text	textanycat(text,anynonarray)
+oper	2780	pg_catalog	||	b	anynonarray	text	text	anytextcat(anynonarray,text)
+oper	2860	pg_catalog	=	b	anymultirange	anymultirange	boolean	multirange_eq(anymultirange,anymultirange)
+oper	2862	pg_catalog	<	b	anymultirange	anymultirange	boolean	multirange_lt(anymultirange,anymultirange)
+oper	2865	pg_catalog	>	b	anymultirange	anymultirange	boolean	multirange_gt(anymultirange,anymultirange)
+oper	2972	pg_catalog	=	b	uuid	uuid	boolean	uuid_eq(uuid,uuid)
+oper	2974	pg_catalog	<	b	uuid	uuid	boolean	uuid_lt(uuid,uuid)
+oper	2975	pg_catalog	>	b	uuid	uuid	boolean	uuid_gt(uuid,uuid)
+oper	3240	pg_catalog	=	b	jsonb	jsonb	boolean	jsonb_eq(jsonb,jsonb)
+oper	3242	pg_catalog	<	b	jsonb	jsonb	boolean	jsonb_lt(jsonb,jsonb)
+oper	3243	pg_catalog	>	b	jsonb	jsonb	boolean	jsonb_gt(jsonb,jsonb)
+oper	3284	pg_catalog	||	b	jsonb	jsonb	jsonb	jsonb_concat(jsonb,jsonb)
+oper	3285	pg_catalog	-	b	jsonb	text	jsonb	jsonb_delete(jsonb,text)
+oper	3286	pg_catalog	-	b	jsonb	integer	jsonb	jsonb_delete(jsonb,integer)
+oper	3398	pg_catalog	-	b	jsonb	text[]	jsonb	jsonb_delete(jsonb,text[])
+oper	349	pg_catalog	||	b	anycompatiblearray	anycompatible	anycompatiblearray	array_append(anycompatiblearray,anycompatible)
+oper	3516	pg_catalog	=	b	anyenum	anyenum	boolean	enum_eq(anyenum,anyenum)
+oper	3518	pg_catalog	<	b	anyenum	anyenum	boolean	enum_lt(anyenum,anyenum)
+oper	3519	pg_catalog	>	b	anyenum	anyenum	boolean	enum_gt(anyenum,anyenum)
+oper	37	pg_catalog	<	b	integer	bigint	boolean	int48lt(integer,bigint)
+oper	374	pg_catalog	||	b	anycompatible	anycompatiblearray	anycompatiblearray	array_prepend(anycompatible,anycompatiblearray)
+oper	375	pg_catalog	||	b	anycompatiblearray	anycompatiblearray	anycompatiblearray	array_cat(anycompatiblearray,anycompatiblearray)
+oper	3882	pg_catalog	=	b	anyrange	anyrange	boolean	range_eq(anyrange,anyrange)
+oper	3884	pg_catalog	<	b	anyrange	anyrange	boolean	range_lt(anyrange,anyrange)
+oper	3887	pg_catalog	>	b	anyrange	anyrange	boolean	range_gt(anyrange,anyrange)
+oper	3898	pg_catalog	+	b	anyrange	anyrange	anyrange	range_union(anyrange,anyrange)
+oper	3899	pg_catalog	-	b	anyrange	anyrange	anyrange	range_minus(anyrange,anyrange)
+oper	410	pg_catalog	=	b	bigint	bigint	boolean	int8eq(bigint,bigint)
+oper	412	pg_catalog	<	b	bigint	bigint	boolean	int8lt(bigint,bigint)
+oper	413	pg_catalog	>	b	bigint	bigint	boolean	int8gt(bigint,bigint)
+oper	416	pg_catalog	=	b	bigint	integer	boolean	int84eq(bigint,integer)
+oper	418	pg_catalog	<	b	bigint	integer	boolean	int84lt(bigint,integer)
+oper	419	pg_catalog	>	b	bigint	integer	boolean	int84gt(bigint,integer)
+oper	4392	pg_catalog	+	b	anymultirange	anymultirange	anymultirange	multirange_union(anymultirange,anymultirange)
+oper	4393	pg_catalog	-	b	anymultirange	anymultirange	anymultirange	multirange_minus(anymultirange,anymultirange)
+oper	484	pg_catalog	-	l	-	bigint	bigint	int8um(bigint)
+oper	520	pg_catalog	>	b	smallint	smallint	boolean	int2gt(smallint,smallint)
+oper	521	pg_catalog	>	b	integer	integer	boolean	int4gt(integer,integer)
+oper	532	pg_catalog	=	b	smallint	integer	boolean	int24eq(smallint,integer)
+oper	533	pg_catalog	=	b	integer	smallint	boolean	int42eq(integer,smallint)
+oper	534	pg_catalog	<	b	smallint	integer	boolean	int24lt(smallint,integer)
+oper	535	pg_catalog	<	b	integer	smallint	boolean	int42lt(integer,smallint)
+oper	536	pg_catalog	>	b	smallint	integer	boolean	int24gt(smallint,integer)
+oper	537	pg_catalog	>	b	integer	smallint	boolean	int42gt(integer,smallint)
+oper	550	pg_catalog	+	b	smallint	smallint	smallint	int2pl(smallint,smallint)
+oper	551	pg_catalog	+	b	integer	integer	integer	int4pl(integer,integer)
+oper	552	pg_catalog	+	b	smallint	integer	integer	int24pl(smallint,integer)
+oper	553	pg_catalog	+	b	integer	smallint	integer	int42pl(integer,smallint)
+oper	554	pg_catalog	-	b	smallint	smallint	smallint	int2mi(smallint,smallint)
+oper	555	pg_catalog	-	b	integer	integer	integer	int4mi(integer,integer)
+oper	556	pg_catalog	-	b	smallint	integer	integer	int24mi(smallint,integer)
+oper	557	pg_catalog	-	b	integer	smallint	integer	int42mi(integer,smallint)
+oper	558	pg_catalog	-	l	-	integer	integer	int4um(integer)
+oper	559	pg_catalog	-	l	-	smallint	smallint	int2um(smallint)
+oper	58	pg_catalog	<	b	boolean	boolean	boolean	boollt(boolean,boolean)
+oper	584	pg_catalog	-	l	-	real	real	float4um(real)
+oper	585	pg_catalog	-	l	-	double precision	double precision	float8um(double precision)
+oper	586	pg_catalog	+	b	real	real	real	float4pl(real,real)
+oper	587	pg_catalog	-	b	real	real	real	float4mi(real,real)
+oper	59	pg_catalog	>	b	boolean	boolean	boolean	boolgt(boolean,boolean)
+oper	591	pg_catalog	+	b	double precision	double precision	double precision	float8pl(double precision,double precision)
+oper	592	pg_catalog	-	b	double precision	double precision	double precision	float8mi(double precision,double precision)
+oper	620	pg_catalog	=	b	real	real	boolean	float4eq(real,real)
+oper	622	pg_catalog	<	b	real	real	boolean	float4lt(real,real)
+oper	623	pg_catalog	>	b	real	real	boolean	float4gt(real,real)
+oper	654	pg_catalog	||	b	text	text	text	textcat(text,text)
+oper	664	pg_catalog	<	b	text	text	boolean	text_lt(text,text)
+oper	666	pg_catalog	>	b	text	text	boolean	text_gt(text,text)
+oper	670	pg_catalog	=	b	double precision	double precision	boolean	float8eq(double precision,double precision)
+oper	672	pg_catalog	<	b	double precision	double precision	boolean	float8lt(double precision,double precision)
+oper	674	pg_catalog	>	b	double precision	double precision	boolean	float8gt(double precision,double precision)
+oper	684	pg_catalog	+	b	bigint	bigint	bigint	int8pl(bigint,bigint)
+oper	685	pg_catalog	-	b	bigint	bigint	bigint	int8mi(bigint,bigint)
+oper	688	pg_catalog	+	b	bigint	integer	bigint	int84pl(bigint,integer)
+oper	689	pg_catalog	-	b	bigint	integer	bigint	int84mi(bigint,integer)
+oper	692	pg_catalog	+	b	integer	bigint	bigint	int48pl(integer,bigint)
+oper	693	pg_catalog	-	b	integer	bigint	bigint	int48mi(integer,bigint)
+oper	76	pg_catalog	>	b	integer	bigint	boolean	int48gt(integer,bigint)
+oper	818	pg_catalog	+	b	bigint	smallint	bigint	int82pl(bigint,smallint)
+oper	819	pg_catalog	-	b	bigint	smallint	bigint	int82mi(bigint,smallint)
+oper	822	pg_catalog	+	b	smallint	bigint	bigint	int28pl(smallint,bigint)
+oper	823	pg_catalog	-	b	smallint	bigint	bigint	int28mi(smallint,bigint)
+oper	91	pg_catalog	=	b	boolean	boolean	boolean	booleq(boolean,boolean)
+oper	94	pg_catalog	=	b	smallint	smallint	boolean	int2eq(smallint,smallint)
+oper	95	pg_catalog	<	b	smallint	smallint	boolean	int2lt(smallint,smallint)
+oper	96	pg_catalog	=	b	integer	integer	boolean	int4eq(integer,integer)
+oper	97	pg_catalog	<	b	integer	integer	boolean	int4lt(integer,integer)
+oper	98	pg_catalog	=	b	text	text	boolean	texteq(text,text)
+func	1079	pg_catalog	regclass	f	1	text	regclass	-	false
+func	1086	pg_catalog	date_eq	f	2	date,date	boolean	-	false
+func	1087	pg_catalog	date_lt	f	2	date,date	boolean	-	false
+func	1089	pg_catalog	date_gt	f	2	date,date	boolean	-	false
+func	1102	pg_catalog	time_lt	f	2	time without time zone,time without time zone	boolean	-	false
+func	1104	pg_catalog	time_gt	f	2	time without time zone,time without time zone	boolean	-	false
+func	1140	pg_catalog	date_mi	f	2	date,date	integer	-	false
+func	1141	pg_catalog	date_pli	f	2	date,integer	date	-	false
+func	1142	pg_catalog	date_mii	f	2	date,integer	date	-	false
+func	1145	pg_catalog	time_eq	f	2	time without time zone,time without time zone	boolean	-	false
+func	1152	pg_catalog	timestamptz_eq	f	2	timestamp with time zone,timestamp with time zone	boolean	-	false
+func	1154	pg_catalog	timestamptz_lt	f	2	timestamp with time zone,timestamp with time zone	boolean	-	false
+func	1157	pg_catalog	timestamptz_gt	f	2	timestamp with time zone,timestamp with time zone	boolean	-	false
+func	1162	pg_catalog	interval_eq	f	2	interval,interval	boolean	-	false
+func	1164	pg_catalog	interval_lt	f	2	interval,interval	boolean	-	false
+func	1167	pg_catalog	interval_gt	f	2	interval,interval	boolean	-	false
+func	1168	pg_catalog	interval_um	f	1	interval	interval	-	false
+func	1169	pg_catalog	interval_pl	f	2	interval,interval	interval	-	false
+func	1170	pg_catalog	interval_mi	f	2	interval,interval	interval	-	false
+func	1174	pg_catalog	timestamptz	f	1	date	timestamp with time zone	-	false
+func	1176	pg_catalog	timestamptz	f	2	date,time without time zone	timestamp with time zone	-	false
+func	1178	pg_catalog	date	f	1	timestamp with time zone	date	-	false
+func	1188	pg_catalog	timestamptz_mi	f	2	timestamp with time zone,timestamp with time zone	interval	-	false
+func	1189	pg_catalog	timestamptz_pl_interval	f	2	timestamp with time zone,interval	timestamp with time zone	-	false
+func	1190	pg_catalog	timestamptz_mi_interval	f	2	timestamp with time zone,interval	timestamp with time zone	-	false
+func	1200	pg_catalog	interval	f	2	interval,integer	interval	-	false
+func	1258	pg_catalog	textcat	f	2	text,text	text	-	false
+func	1272	pg_catalog	datetime_pl	f	2	date,time without time zone	timestamp without time zone	-	false
+func	1274	pg_catalog	int84pl	f	2	bigint,integer	bigint	-	false
+func	1275	pg_catalog	int84mi	f	2	bigint,integer	bigint	-	false
+func	1278	pg_catalog	int48pl	f	2	integer,bigint	bigint	-	false
+func	1279	pg_catalog	int48mi	f	2	integer,bigint	bigint	-	false
+func	1287	pg_catalog	oid	f	1	bigint	oid	-	false
+func	1296	pg_catalog	timedate_pl	f	2	time without time zone,date	timestamp without time zone	-	false
+func	1316	pg_catalog	time	f	1	timestamp without time zone	time without time zone	-	false
+func	1317	pg_catalog	length	f	1	text	integer	-	false
+func	1342	pg_catalog	round	f	1	double precision	double precision	-	false
+func	1370	pg_catalog	interval	f	1	time without time zone	interval	-	false
+func	1388	pg_catalog	timetz	f	1	timestamp with time zone	time with time zone	-	false
+func	1394	pg_catalog	abs	f	1	real	real	-	false
+func	1395	pg_catalog	abs	f	1	double precision	double precision	-	false
+func	1396	pg_catalog	abs	f	1	bigint	bigint	-	false
+func	1397	pg_catalog	abs	f	1	integer	integer	-	false
+func	1398	pg_catalog	abs	f	1	smallint	smallint	-	false
+func	1400	pg_catalog	name	f	1	character varying	name	-	false
+func	1419	pg_catalog	time	f	1	interval	time without time zone	-	false
+func	146	pg_catalog	int2gt	f	2	smallint,smallint	boolean	-	false
+func	147	pg_catalog	int4gt	f	2	integer,integer	boolean	-	false
+func	158	pg_catalog	int24eq	f	2	smallint,integer	boolean	-	false
+func	159	pg_catalog	int42eq	f	2	integer,smallint	boolean	-	false
+func	160	pg_catalog	int24lt	f	2	smallint,integer	boolean	-	false
+func	161	pg_catalog	int42lt	f	2	integer,smallint	boolean	-	false
+func	162	pg_catalog	int24gt	f	2	smallint,integer	boolean	-	false
+func	163	pg_catalog	int42gt	f	2	integer,smallint	boolean	-	false
+func	1683	pg_catalog	bit	f	2	integer,integer	bit	-	false
+func	1690	pg_catalog	time_mi_time	f	2	time without time zone,time without time zone	interval	-	false
+func	1703	pg_catalog	numeric	f	2	numeric,integer	numeric	-	false
+func	1705	pg_catalog	abs	f	1	numeric	numeric	-	false
+func	1707	pg_catalog	round	f	2	numeric,integer	numeric	-	false
+func	1708	pg_catalog	round	f	1	numeric	numeric	-	false
+func	1718	pg_catalog	numeric_eq	f	2	numeric,numeric	boolean	-	false
+func	1720	pg_catalog	numeric_gt	f	2	numeric,numeric	boolean	-	false
+func	1722	pg_catalog	numeric_lt	f	2	numeric,numeric	boolean	-	false
+func	1724	pg_catalog	numeric_add	f	2	numeric,numeric	numeric	-	false
+func	1725	pg_catalog	numeric_sub	f	2	numeric,numeric	numeric	-	false
+func	1740	pg_catalog	numeric	f	1	integer	numeric	-	false
+func	1742	pg_catalog	numeric	f	1	real	numeric	-	false
+func	1743	pg_catalog	numeric	f	1	double precision	numeric	-	false
+func	1744	pg_catalog	int4	f	1	numeric	integer	-	false
+func	1745	pg_catalog	float4	f	1	numeric	real	-	false
+func	1746	pg_catalog	float8	f	1	numeric	double precision	-	false
+func	1747	pg_catalog	time_pl_interval	f	2	time without time zone,interval	time without time zone	-	false
+func	1748	pg_catalog	time_mi_interval	f	2	time without time zone,interval	time without time zone	-	false
+func	176	pg_catalog	int2pl	f	2	smallint,smallint	smallint	-	false
+func	177	pg_catalog	int4pl	f	2	integer,integer	integer	-	false
+func	1771	pg_catalog	numeric_uminus	f	1	numeric	numeric	-	false
+func	1779	pg_catalog	int8	f	1	numeric	bigint	-	false
+func	178	pg_catalog	int24pl	f	2	smallint,integer	integer	-	false
+func	1781	pg_catalog	numeric	f	1	bigint	numeric	-	false
+func	1782	pg_catalog	numeric	f	1	smallint	numeric	-	false
+func	1783	pg_catalog	int2	f	1	numeric	smallint	-	false
+func	179	pg_catalog	int42pl	f	2	integer,smallint	integer	-	false
+func	180	pg_catalog	int2mi	f	2	smallint,smallint	smallint	-	false
+func	181	pg_catalog	int4mi	f	2	integer,integer	integer	-	false
+func	182	pg_catalog	int24mi	f	2	smallint,integer	integer	-	false
+func	183	pg_catalog	int42mi	f	2	integer,smallint	integer	-	false
+func	1848	pg_catalog	interval_pl_time	f	2	interval,time without time zone	time without time zone	-	false
+func	1850	pg_catalog	int28eq	f	2	smallint,bigint	boolean	-	false
+func	1852	pg_catalog	int28lt	f	2	smallint,bigint	boolean	-	false
+func	1853	pg_catalog	int28gt	f	2	smallint,bigint	boolean	-	false
+func	1856	pg_catalog	int82eq	f	2	bigint,smallint	boolean	-	false
+func	1858	pg_catalog	int82lt	f	2	bigint,smallint	boolean	-	false
+func	1859	pg_catalog	int82gt	f	2	bigint,smallint	boolean	-	false
+func	1910	pg_catalog	int8up	f	1	bigint	bigint	-	false
+func	1911	pg_catalog	int2up	f	1	smallint	smallint	-	false
+func	1912	pg_catalog	int4up	f	1	integer	integer	-	false
+func	1913	pg_catalog	float4up	f	1	real	real	-	false
+func	1914	pg_catalog	float8up	f	1	double precision	double precision	-	false
+func	1915	pg_catalog	numeric_uplus	f	1	numeric	numeric	-	false
+func	1948	pg_catalog	byteaeq	f	2	bytea,bytea	boolean	-	false
+func	1949	pg_catalog	bytealt	f	2	bytea,bytea	boolean	-	false
+func	1951	pg_catalog	byteagt	f	2	bytea,bytea	boolean	-	false
+func	1961	pg_catalog	timestamp	f	2	timestamp without time zone,integer	timestamp without time zone	-	false
+func	1967	pg_catalog	timestamptz	f	2	timestamp with time zone,integer	timestamp with time zone	-	false
+func	1968	pg_catalog	time	f	2	time without time zone,integer	time without time zone	-	false
+func	2003	pg_catalog	textanycat	f	2	text,anynonarray	text	-	false
+func	2004	pg_catalog	anytextcat	f	2	anynonarray,text	text	-	false
+func	2010	pg_catalog	length	f	1	bytea	integer	-	false
+func	2011	pg_catalog	byteacat	f	2	bytea,bytea	bytea	-	false
+func	2019	pg_catalog	time	f	1	timestamp with time zone	time without time zone	-	false
+func	2024	pg_catalog	timestamp	f	1	date	timestamp without time zone	-	false
+func	2025	pg_catalog	timestamp	f	2	date,time without time zone	timestamp without time zone	-	false
+func	2027	pg_catalog	timestamp	f	1	timestamp with time zone	timestamp without time zone	-	false
+func	2028	pg_catalog	timestamptz	f	1	timestamp without time zone	timestamp with time zone	-	false
+func	2029	pg_catalog	date	f	1	timestamp without time zone	date	-	false
+func	2031	pg_catalog	timestamp_mi	f	2	timestamp without time zone,timestamp without time zone	interval	-	false
+func	2032	pg_catalog	timestamp_pl_interval	f	2	timestamp without time zone,interval	timestamp without time zone	-	false
+func	2033	pg_catalog	timestamp_mi_interval	f	2	timestamp without time zone,interval	timestamp without time zone	-	false
+func	204	pg_catalog	float4pl	f	2	real,real	real	-	false
+func	2047	pg_catalog	timetz	f	1	time without time zone	time with time zone	-	false
+func	205	pg_catalog	float4mi	f	2	real,real	real	-	false
+func	2050	pg_catalog	max	a	1	anyarray	anyarray	-	false
+func	2052	pg_catalog	timestamp_eq	f	2	timestamp without time zone,timestamp without time zone	boolean	-	false
+func	2054	pg_catalog	timestamp_lt	f	2	timestamp without time zone,timestamp without time zone	boolean	-	false
+func	2057	pg_catalog	timestamp_gt	f	2	timestamp without time zone,timestamp without time zone	boolean	-	false
+func	206	pg_catalog	float4um	f	1	real	real	-	false
+func	2071	pg_catalog	date_pl_interval	f	2	date,interval	timestamp without time zone	-	false
+func	2072	pg_catalog	date_mi_interval	f	2	date,interval	timestamp without time zone	-	false
+func	2075	pg_catalog	bit	f	2	bigint,integer	bit	-	false
+func	2100	pg_catalog	avg	a	1	bigint	numeric	-	false
+func	2101	pg_catalog	avg	a	1	integer	numeric	-	false
+func	2102	pg_catalog	avg	a	1	smallint	numeric	-	false
+func	2103	pg_catalog	avg	a	1	numeric	numeric	-	false
+func	2104	pg_catalog	avg	a	1	real	double precision	-	false
+func	2105	pg_catalog	avg	a	1	double precision	double precision	-	false
+func	2106	pg_catalog	avg	a	1	interval	interval	-	false
+func	2107	pg_catalog	sum	a	1	bigint	numeric	-	false
+func	2108	pg_catalog	sum	a	1	integer	bigint	-	false
+func	2109	pg_catalog	sum	a	1	smallint	bigint	-	false
+func	2110	pg_catalog	sum	a	1	real	real	-	false
+func	2111	pg_catalog	sum	a	1	double precision	double precision	-	false
+func	2113	pg_catalog	sum	a	1	interval	interval	-	false
+func	2114	pg_catalog	sum	a	1	numeric	numeric	-	false
+func	2115	pg_catalog	max	a	1	bigint	bigint	-	false
+func	2116	pg_catalog	max	a	1	integer	integer	-	false
+func	2117	pg_catalog	max	a	1	smallint	smallint	-	false
+func	2119	pg_catalog	max	a	1	real	real	-	false
+func	212	pg_catalog	int4um	f	1	integer	integer	-	false
+func	2120	pg_catalog	max	a	1	double precision	double precision	-	false
+func	2122	pg_catalog	max	a	1	date	date	-	false
+func	2123	pg_catalog	max	a	1	time without time zone	time without time zone	-	false
+func	2126	pg_catalog	max	a	1	timestamp without time zone	timestamp without time zone	-	false
+func	2127	pg_catalog	max	a	1	timestamp with time zone	timestamp with time zone	-	false
+func	2128	pg_catalog	max	a	1	interval	interval	-	false
+func	2129	pg_catalog	max	a	1	text	text	-	false
+func	213	pg_catalog	int2um	f	1	smallint	smallint	-	false
+func	2130	pg_catalog	max	a	1	numeric	numeric	-	false
+func	2147	pg_catalog	count	a	1	"any"	bigint	-	false
+func	2176	pg_catalog	array_length	f	2	anyarray,integer	integer	-	false
+func	218	pg_catalog	float8pl	f	2	double precision,double precision	double precision	-	false
+func	219	pg_catalog	float8mi	f	2	double precision,double precision	double precision	-	false
+func	220	pg_catalog	float8um	f	1	double precision	double precision	-	false
+func	2338	pg_catalog	date_lt_timestamp	f	2	date,timestamp without time zone	boolean	-	false
+func	2340	pg_catalog	date_eq_timestamp	f	2	date,timestamp without time zone	boolean	-	false
+func	2341	pg_catalog	date_gt_timestamp	f	2	date,timestamp without time zone	boolean	-	false
+func	235	pg_catalog	float8	f	1	smallint	double precision	-	false
+func	2351	pg_catalog	date_lt_timestamptz	f	2	date,timestamp with time zone	boolean	-	false
+func	2353	pg_catalog	date_eq_timestamptz	f	2	date,timestamp with time zone	boolean	-	false
+func	2354	pg_catalog	date_gt_timestamptz	f	2	date,timestamp with time zone	boolean	-	false
+func	236	pg_catalog	float4	f	1	smallint	real	-	false
+func	2364	pg_catalog	timestamp_lt_date	f	2	timestamp without time zone,date	boolean	-	false
+func	2366	pg_catalog	timestamp_eq_date	f	2	timestamp without time zone,date	boolean	-	false
+func	2367	pg_catalog	timestamp_gt_date	f	2	timestamp without time zone,date	boolean	-	false
+func	237	pg_catalog	int2	f	1	double precision	smallint	-	false
+func	2377	pg_catalog	timestamptz_lt_date	f	2	timestamp with time zone,date	boolean	-	false
+func	2379	pg_catalog	timestamptz_eq_date	f	2	timestamp with time zone,date	boolean	-	false
+func	238	pg_catalog	int2	f	1	real	smallint	-	false
+func	2380	pg_catalog	timestamptz_gt_date	f	2	timestamp with time zone,date	boolean	-	false
+func	2520	pg_catalog	timestamp_lt_timestamptz	f	2	timestamp without time zone,timestamp with time zone	boolean	-	false
+func	2522	pg_catalog	timestamp_eq_timestamptz	f	2	timestamp without time zone,timestamp with time zone	boolean	-	false
+func	2523	pg_catalog	timestamp_gt_timestamptz	f	2	timestamp without time zone,timestamp with time zone	boolean	-	false
+func	2527	pg_catalog	timestamptz_lt_timestamp	f	2	timestamp with time zone,timestamp without time zone	boolean	-	false
+func	2529	pg_catalog	timestamptz_eq_timestamp	f	2	timestamp with time zone,timestamp without time zone	boolean	-	false
+func	2530	pg_catalog	timestamptz_gt_timestamp	f	2	timestamp with time zone,timestamp without time zone	boolean	-	false
+func	2546	pg_catalog	interval_pl_date	f	2	interval,date	timestamp without time zone	-	false
+func	2548	pg_catalog	interval_pl_timestamp	f	2	interval,timestamp without time zone	timestamp without time zone	-	false
+func	2549	pg_catalog	interval_pl_timestamptz	f	2	interval,timestamp with time zone	timestamp with time zone	-	false
+func	2550	pg_catalog	integer_pl_date	f	2	integer,date	date	-	false
+func	2557	pg_catalog	bool	f	1	integer	boolean	-	false
+func	2558	pg_catalog	int4	f	1	boolean	integer	-	false
+func	2580	pg_catalog	float8	f	1	jsonb	double precision	-	false
+func	281	pg_catalog	float48pl	f	2	real,double precision	double precision	-	false
+func	282	pg_catalog	float48mi	f	2	real,double precision	double precision	-	false
+func	285	pg_catalog	float84pl	f	2	double precision,real	double precision	-	false
+func	286	pg_catalog	float84mi	f	2	double precision,real	double precision	-	false
+func	287	pg_catalog	float4eq	f	2	real,real	boolean	-	false
+func	289	pg_catalog	float4lt	f	2	real,real	boolean	-	false
+func	2896	pg_catalog	xml	f	1	text	xml	-	false
+func	291	pg_catalog	float4gt	f	2	real,real	boolean	-	false
+func	293	pg_catalog	float8eq	f	2	double precision,double precision	boolean	-	false
+func	295	pg_catalog	float8lt	f	2	double precision,double precision	boolean	-	false
+func	2954	pg_catalog	uuid_lt	f	2	uuid,uuid	boolean	-	false
+func	2956	pg_catalog	uuid_eq	f	2	uuid,uuid	boolean	-	false
+func	2958	pg_catalog	uuid_gt	f	2	uuid,uuid	boolean	-	false
+func	297	pg_catalog	float8gt	f	2	double precision,double precision	boolean	-	false
+func	2971	pg_catalog	text	f	1	boolean	text	-	false
+func	299	pg_catalog	float48eq	f	2	real,double precision	boolean	-	false
+func	301	pg_catalog	float48lt	f	2	real,double precision	boolean	-	false
+func	303	pg_catalog	float48gt	f	2	real,double precision	boolean	-	false
+func	305	pg_catalog	float84eq	f	2	double precision,real	boolean	-	false
+func	307	pg_catalog	float84lt	f	2	double precision,real	boolean	-	false
+func	309	pg_catalog	float84gt	f	2	double precision,real	boolean	-	false
+func	311	pg_catalog	float8	f	1	real	double precision	-	false
+func	312	pg_catalog	float4	f	1	double precision	real	-	false
+func	313	pg_catalog	int4	f	1	smallint	integer	-	false
+func	314	pg_catalog	int2	f	1	integer	smallint	-	false
+func	316	pg_catalog	float8	f	1	integer	double precision	-	false
+func	317	pg_catalog	int4	f	1	double precision	integer	-	false
+func	318	pg_catalog	float4	f	1	integer	real	-	false
+func	319	pg_catalog	int4	f	1	real	integer	-	false
+func	3301	pg_catalog	jsonb_concat	f	2	jsonb,jsonb	jsonb	-	false
+func	3302	pg_catalog	jsonb_delete	f	2	jsonb,text	jsonb	-	false
+func	3303	pg_catalog	jsonb_delete	f	2	jsonb,integer	jsonb	-	false
+func	3343	pg_catalog	jsonb_delete	f	2	jsonb,text[]	jsonb	text	false
+func	3449	pg_catalog	numeric	f	1	jsonb	numeric	-	false
+func	3450	pg_catalog	int2	f	1	jsonb	smallint	-	false
+func	3451	pg_catalog	int4	f	1	jsonb	integer	-	false
+func	3452	pg_catalog	int8	f	1	jsonb	bigint	-	false
+func	3453	pg_catalog	float4	f	1	jsonb	real	-	false
+func	3508	pg_catalog	enum_eq	f	2	anyenum,anyenum	boolean	-	false
+func	3510	pg_catalog	enum_lt	f	2	anyenum,anyenum	boolean	-	false
+func	3511	pg_catalog	enum_gt	f	2	anyenum,anyenum	boolean	-	false
+func	3526	pg_catalog	max	a	1	anyenum	anyenum	-	false
+func	3556	pg_catalog	bool	f	1	jsonb	boolean	-	false
+func	378	pg_catalog	array_append	f	2	anycompatiblearray,anycompatible	anycompatiblearray	-	false
+func	379	pg_catalog	array_prepend	f	2	anycompatible,anycompatiblearray	anycompatiblearray	-	false
+func	3811	pg_catalog	money	f	1	integer	money	-	false
+func	3812	pg_catalog	money	f	1	bigint	money	-	false
+func	3824	pg_catalog	money	f	1	numeric	money	-	false
+func	383	pg_catalog	array_cat	f	2	anycompatiblearray,anycompatiblearray	anycompatiblearray	-	false
+func	3855	pg_catalog	range_eq	f	2	anyrange,anyrange	boolean	-	false
+func	3867	pg_catalog	range_union	f	2	anyrange,anyrange	anyrange	-	false
+func	3869	pg_catalog	range_minus	f	2	anyrange,anyrange	anyrange	-	false
+func	3871	pg_catalog	range_lt	f	2	anyrange,anyrange	boolean	-	false
+func	3874	pg_catalog	range_gt	f	2	anyrange,anyrange	boolean	-	false
+func	391	pg_catalog	array_lt	f	2	anyarray,anyarray	boolean	-	false
+func	392	pg_catalog	array_gt	f	2	anyarray,anyarray	boolean	-	false
+func	4039	pg_catalog	jsonb_lt	f	2	jsonb,jsonb	boolean	-	false
+func	4040	pg_catalog	jsonb_gt	f	2	jsonb,jsonb	boolean	-	false
+func	4043	pg_catalog	jsonb_eq	f	2	jsonb,jsonb	boolean	-	false
+func	407	pg_catalog	name	f	1	text	name	-	false
+func	4244	pg_catalog	multirange_eq	f	2	anymultirange,anymultirange	boolean	-	false
+func	4270	pg_catalog	multirange_union	f	2	anymultirange,anymultirange	anymultirange	-	false
+func	4271	pg_catalog	multirange_minus	f	2	anymultirange,anymultirange	anymultirange	-	false
+func	4274	pg_catalog	multirange_lt	f	2	anymultirange,anymultirange	boolean	-	false
+func	4277	pg_catalog	multirange_gt	f	2	anymultirange,anymultirange	boolean	-	false
+func	462	pg_catalog	int8um	f	1	bigint	bigint	-	false
+func	463	pg_catalog	int8pl	f	2	bigint,bigint	bigint	-	false
+func	464	pg_catalog	int8mi	f	2	bigint,bigint	bigint	-	false
+func	467	pg_catalog	int8eq	f	2	bigint,bigint	boolean	-	false
+func	469	pg_catalog	int8lt	f	2	bigint,bigint	boolean	-	false
+func	470	pg_catalog	int8gt	f	2	bigint,bigint	boolean	-	false
+func	474	pg_catalog	int84eq	f	2	bigint,integer	boolean	-	false
+func	476	pg_catalog	int84lt	f	2	bigint,integer	boolean	-	false
+func	477	pg_catalog	int84gt	f	2	bigint,integer	boolean	-	false
+func	480	pg_catalog	int4	f	1	bigint	integer	-	false
+func	481	pg_catalog	int8	f	1	integer	bigint	-	false
+func	482	pg_catalog	float8	f	1	bigint	double precision	-	false
+func	483	pg_catalog	int8	f	1	double precision	bigint	-	false
+func	56	pg_catalog	boollt	f	2	boolean,boolean	boolean	-	false
+func	57	pg_catalog	boolgt	f	2	boolean,boolean	boolean	-	false
+func	60	pg_catalog	booleq	f	2	boolean,boolean	boolean	-	false
+func	63	pg_catalog	int2eq	f	2	smallint,smallint	boolean	-	false
+func	64	pg_catalog	int2lt	f	2	smallint,smallint	boolean	-	false
+func	65	pg_catalog	int4eq	f	2	integer,integer	boolean	-	false
+func	652	pg_catalog	float4	f	1	bigint	real	-	false
+func	653	pg_catalog	int8	f	1	real	bigint	-	false
+func	66	pg_catalog	int4lt	f	2	integer,integer	boolean	-	false
+func	669	pg_catalog	varchar	f	3	character varying,integer,boolean	character varying	-	false
+func	67	pg_catalog	texteq	f	2	text,text	boolean	-	false
+func	714	pg_catalog	int2	f	1	bigint	smallint	-	false
+func	740	pg_catalog	text_lt	f	2	text,text	boolean	-	false
+func	742	pg_catalog	text_gt	f	2	text,text	boolean	-	false
+func	744	pg_catalog	array_eq	f	2	anyarray,anyarray	boolean	-	false
+func	754	pg_catalog	int8	f	1	smallint	bigint	-	false
+func	78	pg_catalog	char	f	1	integer	"char"	-	false
+func	837	pg_catalog	int82pl	f	2	bigint,smallint	bigint	-	false
+func	838	pg_catalog	int82mi	f	2	bigint,smallint	bigint	-	false
+func	841	pg_catalog	int28pl	f	2	smallint,bigint	bigint	-	false
+func	852	pg_catalog	int48eq	f	2	integer,bigint	boolean	-	false
+func	854	pg_catalog	int48lt	f	2	integer,bigint	boolean	-	false
+func	855	pg_catalog	int48gt	f	2	integer,bigint	boolean	-	false
+func	942	pg_catalog	int28mi	f	2	smallint,bigint	bigint	-	false
+func	944	pg_catalog	char	f	1	text	"char"	-	false

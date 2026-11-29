@@ -1,0 +1,479 @@
+//! The binder (card C-2a; docs/C-2-binder.md §1.1).
+//!
+//! Invariant owned: **the binding pass**. [`bind`] takes one statement as the
+//! parse step produced it and the session's input, and returns one error or
+//! a [`BoundStatement`]. The surface pass runs first and refuses every form
+//! outside §4 with no catalog call; the binder then walks the statement and
+//! resolves names, types and coercion in PG17's transform order as the
+//! worker reads it from the doc's sections (card C-2a T-8): FROM, WHERE,
+//! GROUP BY, HAVING, select list, ORDER BY, LIMIT, locks. Every walk of the
+//! parse tree follows an operator chain by iteration (B6), and no message
+//! formats a parse-tree value (B7).
+//!
+//! The modules: [`name`] (§2.1 to §2.3), [`coerce`] (§3.3, §3.4), [`resolve`]
+//! (§3.5), [`common`] (§3.6), [`expr`] (§3.2, §3.3 and the spine walk),
+//! [`query`] (§2.4 to §2.6, §4's queries) and [`dml`] (§3.8).
+
+pub mod coerce;
+pub mod common;
+pub mod dml;
+pub mod expr;
+pub mod name;
+pub mod query;
+pub mod resolve;
+
+use sqlparser::ast::Statement;
+
+use crate::catalog::{Catalog, PgType, SchemaId, TypeRow};
+use crate::error::{BindError, Notice};
+use crate::statement::{BoundStatement, Clause, Rte, RteColumn, RteKind};
+use crate::types;
+
+pub use name::effective_path;
+
+/// What a session gives the binder (docs/C-2-binder.md §1.1): its current
+/// role, current database, `search_path` setting and catalog snapshot, and,
+/// for a prepared statement, the parameter types the client gave.
+pub struct BindInput<'a> {
+    /// The current role.
+    pub role: &'a str,
+    /// The current database: a three-part name must name it (§2.2).
+    pub database: &'a str,
+    /// The `search_path` setting's text; the default is `"$user", public`.
+    pub search_path: &'a str,
+    /// The catalog snapshot, read only through [`Catalog`] (B1).
+    pub catalog: &'a dyn Catalog,
+    /// The types of `$1` … `$n` the client gave; 0 means unspecified, and
+    /// a parameter past the list's end is unspecified.
+    pub param_types: &'a [u32],
+}
+
+/// One FROM item of a query level (§2.4): its exposed name and its columns.
+pub(crate) struct Item {
+    /// The item's latest range-table entry: its relation, subquery, or the last join.
+    pub rte: usize,
+    /// The alias, else the relation's name; `None` for an unaliased subquery or a join.
+    pub exposed: Option<String>,
+    /// The relation's own name when `exposed` is an alias of it.
+    pub rel_name: Option<String>,
+    /// The columns an unqualified name or `*` sees, in order.
+    pub cols: Vec<JoinColumn>,
+    /// The item's first relation's entry.
+    pub base: usize,
+    /// The joins applied so far, each with its ON condition.
+    pub joins: Vec<crate::statement::Join>,
+}
+
+/// A column an item exposes: its name and where it lives.
+#[derive(Debug, Clone)]
+pub(crate) struct JoinColumn {
+    /// The column's name, after §2.1.
+    pub name: String,
+    /// The range-table entry holding it.
+    pub rte: usize,
+    /// The attribute number there.
+    pub attno: u16,
+}
+
+/// One query level (§2.4).
+pub(crate) struct Level {
+    /// The FROM items, in order.
+    pub items: Vec<Item>,
+    /// How many aggregates of this level have their arguments being bound.
+    pub in_aggregate: usize,
+    /// Whether an aggregate belongs to this level (§2.6).
+    pub has_aggregate: bool,
+}
+
+/// The binder's state for one statement.
+pub(crate) struct Binder<'a> {
+    /// The catalog snapshot.
+    pub(crate) cat: &'a dyn Catalog,
+    /// The session's input.
+    pub(crate) input: &'a BindInput<'a>,
+    /// The effective search path (§2.3).
+    pub(crate) path: Vec<SchemaId>,
+    /// The resolved types of `$1` … `$n`; 0 while undetermined.
+    pub(crate) param_types: Vec<u32>,
+    /// The NOTICEs and WARNINGs so far.
+    pub(crate) notices: Vec<Notice>,
+    /// The range table.
+    pub(crate) rte: Vec<Rte>,
+    /// The stack of open query levels; the last is the innermost.
+    pub(crate) levels: Vec<Level>,
+    /// The levels a subquery in FROM cannot see (§2.4: never its siblings).
+    pub(crate) barriers: Vec<usize>,
+    /// The catalog rows of the relation entries, by entry.
+    pub(crate) relations: Vec<(usize, crate::catalog::Relation)>,
+    /// The clause an output expression is bound in: a select list or RETURNING.
+    pub(crate) output_clause: Clause,
+}
+
+/// 0A000 `not supported yet: %s`.
+pub(crate) fn not_supported(form: impl Into<String>) -> BindError {
+    BindError::NotSupported {
+        form: form.into(),
+        hint: None,
+    }
+}
+
+/// Bind one statement (card C-2a, Work 1; docs/C-2-binder.md §1.1).
+pub fn bind(statement: &Statement, input: &BindInput<'_>) -> Result<BoundStatement, BindError> {
+    crate::surface::check(statement)?;
+    let path = effective_path(input);
+    let given: Vec<u32> = input.param_types.to_vec();
+    let binder = Binder {
+        cat: input.catalog,
+        input,
+        path,
+        param_types: given,
+        notices: Vec::new(),
+        rte: Vec::new(),
+        levels: Vec::new(),
+        barriers: Vec::new(),
+        relations: Vec::new(),
+        output_clause: Clause::SelectList,
+    };
+    binder.bind_statement(statement)
+}
+
+impl<'a> Binder<'a> {
+    /// The innermost level's index.
+    pub(crate) fn level(&self) -> usize {
+        self.levels.len().saturating_sub(1)
+    }
+
+    /// Push a new, empty query level.
+    pub(crate) fn push_level(&mut self) -> usize {
+        self.levels.push(Level {
+            items: Vec::new(),
+            in_aggregate: 0,
+            has_aggregate: false,
+        });
+        self.levels.len() - 1
+    }
+
+    /// Pop the innermost query level.
+    pub(crate) fn pop_level(&mut self) {
+        self.levels.pop();
+    }
+
+    /// A schema's id, or `None`.
+    pub(crate) fn schema(&self, name: &str) -> Option<SchemaId> {
+        self.cat.namespace(name)
+    }
+
+    /// The attribute number of a target relation's column, by name (§3.8).
+    pub(crate) fn target_column(
+        &self,
+        rte: usize,
+        name: &str,
+        exposed: &str,
+    ) -> Result<u16, BindError> {
+        match self.rte[rte].columns.iter().find(|c| c.name == name) {
+            Some(column) => Ok(column.attno),
+            None => Err(BindError::ColumnOfRelationNotFound {
+                column: name.to_owned(),
+                relation: exposed.to_owned(),
+            }),
+        }
+    }
+
+    /// A type's catalog row, else the doc's table (types.rs).
+    pub(crate) fn type_row(&self, oid: u32) -> Option<TypeRow> {
+        types::type_row(self.cat.type_of(oid), oid)
+    }
+
+    /// A type's category letter; `'X'` when nobody has a row for it.
+    pub(crate) fn category(&self, oid: u32) -> char {
+        self.type_row(oid).map(|r| r.category).unwrap_or('X')
+    }
+
+    /// Whether a type is preferred in its category.
+    pub(crate) fn preferred(&self, oid: u32) -> bool {
+        self.type_row(oid).is_some_and(|r| r.preferred)
+    }
+
+    /// Add a range-table entry at the innermost level and give its index.
+    pub(crate) fn add_rte(
+        &mut self,
+        kind: RteKind,
+        exposed: Option<String>,
+        columns: Vec<RteColumn>,
+    ) -> usize {
+        let level = self.level();
+        self.rte.push(Rte {
+            kind,
+            exposed,
+            columns,
+            level,
+        });
+        self.rte.len() - 1
+    }
+
+    /// Add a FROM item to the innermost level, after §2.4's duplicate rule.
+    pub(crate) fn add_item(&mut self, item: Item) -> Result<(), BindError> {
+        if let Some(name) = &item.exposed {
+            let repeated = self.levels[self.level()]
+                .items
+                .iter()
+                .any(|other| other.exposed.as_deref() == Some(name.as_str()));
+            if repeated {
+                return Err(BindError::TableNameRepeated(name.clone()));
+            }
+        }
+        let level = self.level();
+        self.levels[level].items.push(item);
+        Ok(())
+    }
+
+    /// Give a parameter its type: the first type it is coerced to (§3.3).
+    pub(crate) fn set_param_type(&mut self, index: usize, oid: u32) {
+        if self.param_types.len() < index {
+            self.param_types.resize(index, 0);
+        }
+        self.param_types[index - 1] = oid;
+    }
+
+    /// The type a parameter has so far: 0 while undetermined (§3.3).
+    pub(crate) fn param_type(&self, index: usize) -> u32 {
+        self.param_types.get(index - 1).copied().unwrap_or(0)
+    }
+
+    /// The OID of the type a single-part name has on the effective path, or `None`.
+    pub(crate) fn type_name_oid(&mut self, name: &str) -> Option<u32> {
+        let part = sqlparser::ast::Ident::new(name.to_owned());
+        self.type_named(&[part]).ok()
+    }
+
+    /// A NOTICE.
+    pub(crate) fn notice(&mut self, notice: Notice) {
+        self.notices.push(notice);
+    }
+
+    /// The type a written type resolves to (card C-2a, Work 5), a name the
+    /// pin does not know as a keyword included (§2.3).
+    pub(crate) fn resolve_type(
+        &mut self,
+        dt: &sqlparser::ast::DataType,
+    ) -> Result<PgType, BindError> {
+        let resolved = types::resolve_data_type(dt, &mut |parts| self.type_named(parts))?;
+        self.notices.extend(resolved.notices);
+        Ok(resolved.r#type)
+    }
+
+    /// Look a type name up through the catalog (§2.3): absent → 42704.
+    fn type_named(&mut self, parts: &[sqlparser::ast::Ident]) -> Result<u32, BindError> {
+        let mut folded = Vec::with_capacity(parts.len());
+        for part in parts {
+            folded.push(name::identifier(part, &mut self.notices));
+        }
+        let written = parts
+            .iter()
+            .map(|p| p.value.as_str())
+            .collect::<Vec<_>>()
+            .join(".");
+        let name_parts = name::NameParts {
+            parts: folded,
+            written: written.clone(),
+        };
+        let path = self.path.clone();
+        let target = name::resolve_target(self, &name_parts, &mut |_| {
+            BindError::SchemaNotFound(written.clone())
+        })?;
+        match target {
+            name::Target::Path(name) => {
+                for schema in &path {
+                    if let Some(row) = self.cat.type_named(*schema, name) {
+                        return Ok(row.oid);
+                    }
+                }
+                Err(BindError::TypeNotFound(name.to_owned()))
+            }
+            name::Target::Schema(schema, name) => match self.cat.type_named(schema, name) {
+                Some(row) => Ok(row.oid),
+                None => Err(BindError::TypeNotFound(name.to_owned())),
+            },
+        }
+    }
+
+    /// The clause of a `Clause` as §2.6 names the place an aggregate is forbidden.
+    pub(crate) fn aggregate_place(clause: Clause) -> Option<&'static str> {
+        match clause {
+            Clause::Where => Some("WHERE"),
+            Clause::JoinOn => Some("JOIN conditions"),
+            Clause::GroupBy => Some("GROUP BY"),
+            Clause::Values => Some("VALUES"),
+            Clause::Set | Clause::ConflictSet => Some("UPDATE"),
+            Clause::Limit => Some("LIMIT"),
+            Clause::ConflictWhere => Some("WHERE"),
+            Clause::SelectList
+            | Clause::Having
+            | Clause::OrderBy
+            | Clause::Returning
+            | Clause::ConflictTarget => None,
+        }
+    }
+
+    fn bind_statement(mut self, statement: &Statement) -> Result<BoundStatement, BindError> {
+        match statement {
+            Statement::Query(query) => self.bind_query_statement(query),
+            Statement::Insert(insert) => self.bind_insert(insert),
+            Statement::Update(update) => self.bind_update(update),
+            Statement::Delete(delete) => self.bind_delete(delete),
+            Statement::Analyze { .. } => Err(not_supported("ANALYZE")),
+            Statement::Set { .. } => Err(not_supported("SET")),
+            Statement::Truncate { .. } => Err(not_supported("TRUNCATE")),
+            Statement::Msck { .. } => Err(not_supported("MSCK")),
+            Statement::Install { .. } => Err(not_supported("INSTALL")),
+            Statement::Load { .. } => Err(not_supported("LOAD")),
+            Statement::Directory { .. } => Err(not_supported("COPY")),
+            Statement::CopyIntoSnowflake { .. } => Err(not_supported("COPY")),
+            Statement::Case { .. } => Err(not_supported("CASE")),
+            Statement::If { .. } => Err(not_supported("IF")),
+            Statement::While { .. } => Err(not_supported("WHILE")),
+            Statement::Raise { .. } => Err(not_supported("RAISE")),
+            Statement::Call { .. } => Err(not_supported("CALL")),
+            Statement::Copy { .. } => Err(not_supported("COPY")),
+            Statement::Open { .. } => Err(not_supported("OPEN")),
+            Statement::Close { .. } => Err(not_supported("CLOSE")),
+            Statement::CreateView { .. } => Err(not_supported("CREATE VIEW")),
+            Statement::CreateTable { .. } => Err(not_supported("CREATE TABLE")),
+            Statement::CreateVirtualTable { .. } => Err(not_supported("CREATE VIRTUAL TABLE")),
+            Statement::CreateIndex { .. } => Err(not_supported("CREATE INDEX")),
+            Statement::CreateRole { .. } => Err(not_supported("CREATE ROLE")),
+            Statement::CreateSecret { .. } => Err(not_supported("CREATE SECRET")),
+            Statement::CreateServer { .. } => Err(not_supported("CREATE SERVER")),
+            Statement::CreateForeignTable { .. } => Err(not_supported("CREATE FOREIGN TABLE")),
+            Statement::CreateForeignDataWrapper { .. } => {
+                Err(not_supported("CREATE FOREIGN DATA WRAPPER"))
+            }
+            Statement::CreateUserMapping { .. } => Err(not_supported("CREATE USER MAPPING")),
+            Statement::CreatePolicy { .. } => Err(not_supported("CREATE POLICY")),
+            Statement::CreateRule { .. } => Err(not_supported("CREATE RULE")),
+            Statement::CreateConnector { .. } => Err(not_supported("CREATE CONNECTOR")),
+            Statement::CreateOperator { .. } => Err(not_supported("CREATE OPERATOR")),
+            Statement::CreateOperatorFamily { .. } => Err(not_supported("CREATE OPERATOR FAMILY")),
+            Statement::CreateOperatorClass { .. } => Err(not_supported("CREATE OPERATOR CLASS")),
+            Statement::CreateTextSearch { .. } => Err(not_supported("CREATE TEXT SEARCH")),
+            Statement::CreateAggregate { .. } => Err(not_supported("CREATE AGGREGATE")),
+            Statement::AlterTable { .. } => Err(not_supported("ALTER TABLE")),
+            Statement::AlterSchema { .. } => Err(not_supported("ALTER SCHEMA")),
+            Statement::AlterIndex { .. } => Err(not_supported("ALTER INDEX")),
+            Statement::AlterView { .. } => Err(not_supported("ALTER VIEW")),
+            Statement::AlterFunction { .. } => Err(not_supported("ALTER FUNCTION")),
+            Statement::AlterType { .. } => Err(not_supported("ALTER TYPE")),
+            Statement::AlterCollation { .. } => Err(not_supported("ALTER COLLATION")),
+            Statement::AlterOperator { .. } => Err(not_supported("ALTER OPERATOR")),
+            Statement::AlterOperatorFamily { .. } => Err(not_supported("ALTER OPERATOR FAMILY")),
+            Statement::AlterOperatorClass { .. } => Err(not_supported("ALTER OPERATOR CLASS")),
+            Statement::AlterTextSearch { .. } => Err(not_supported("ALTER TEXT SEARCH")),
+            Statement::AlterRole { .. } => Err(not_supported("ALTER ROLE")),
+            Statement::AlterPolicy { .. } => Err(not_supported("ALTER POLICY")),
+            Statement::AlterTrigger { .. } => Err(not_supported("ALTER TRIGGER")),
+            Statement::AlterConnector { .. } => Err(not_supported("ALTER CONNECTOR")),
+            Statement::AlterSession { .. } => Err(not_supported("ALTER SESSION")),
+            Statement::AttachDatabase { .. } => Err(not_supported("ATTACH DATABASE")),
+            Statement::AttachDuckDBDatabase { .. } => Err(not_supported("ATTACH DATABASE")),
+            Statement::DetachDuckDBDatabase { .. } => Err(not_supported("DETACH DATABASE")),
+            Statement::Drop { .. } => Err(not_supported("DROP")),
+            Statement::DropFunction { .. } => Err(not_supported("DROP FUNCTION")),
+            Statement::DropDomain { .. } => Err(not_supported("DROP DOMAIN")),
+            Statement::DropProcedure { .. } => Err(not_supported("DROP PROCEDURE")),
+            Statement::DropSecret { .. } => Err(not_supported("DROP SECRET")),
+            Statement::DropPolicy { .. } => Err(not_supported("DROP POLICY")),
+            Statement::DropRule { .. } => Err(not_supported("DROP RULE")),
+            Statement::DropConnector { .. } => Err(not_supported("DROP CONNECTOR")),
+            Statement::Declare { .. } => Err(not_supported("DECLARE")),
+            Statement::CreateExtension { .. } => Err(not_supported("CREATE EXTENSION")),
+            Statement::CreateCollation { .. } => Err(not_supported("CREATE COLLATION")),
+            Statement::DropExtension { .. } => Err(not_supported("DROP EXTENSION")),
+            Statement::DropOperator { .. } => Err(not_supported("DROP OPERATOR")),
+            Statement::DropOperatorFamily { .. } => Err(not_supported("DROP OPERATOR FAMILY")),
+            Statement::DropOperatorClass { .. } => Err(not_supported("DROP OPERATOR CLASS")),
+            Statement::Fetch { .. } => Err(not_supported("FETCH")),
+            Statement::Flush { .. } => Err(not_supported("FLUSH")),
+            Statement::Discard { .. } => Err(not_supported("DISCARD")),
+            Statement::ShowFunctions { .. } => Err(not_supported("SHOW")),
+            Statement::ShowVariable { .. } => Err(not_supported("SHOW")),
+            Statement::ShowStatus { .. } => Err(not_supported("SHOW")),
+            Statement::ShowVariables { .. } => Err(not_supported("SHOW")),
+            Statement::ShowCreate { .. } => Err(not_supported("SHOW")),
+            Statement::ShowColumns { .. } => Err(not_supported("SHOW")),
+            Statement::ShowCatalogs { .. } => Err(not_supported("SHOW")),
+            Statement::ShowDatabases { .. } => Err(not_supported("SHOW")),
+            Statement::ShowProcessList { .. } => Err(not_supported("SHOW")),
+            Statement::ShowSchemas { .. } => Err(not_supported("SHOW")),
+            Statement::ShowCharset { .. } => Err(not_supported("SHOW")),
+            Statement::ShowObjects { .. } => Err(not_supported("SHOW")),
+            Statement::ShowTables { .. } => Err(not_supported("SHOW")),
+            Statement::ShowViews { .. } => Err(not_supported("SHOW")),
+            Statement::ShowCollation { .. } => Err(not_supported("SHOW")),
+            Statement::Use { .. } => Err(not_supported("USE")),
+            Statement::StartTransaction { .. } => Err(not_supported("START TRANSACTION")),
+            Statement::Comment { .. } => Err(not_supported("COMMENT")),
+            Statement::Commit { .. } => Err(not_supported("COMMIT")),
+            Statement::Rollback { .. } => Err(not_supported("ROLLBACK")),
+            Statement::CreateSchema { .. } => Err(not_supported("CREATE SCHEMA")),
+            Statement::CreateDatabase { .. } => Err(not_supported("CREATE DATABASE")),
+            Statement::CreateFunction { .. } => Err(not_supported("CREATE FUNCTION")),
+            Statement::CreateTrigger { .. } => Err(not_supported("CREATE TRIGGER")),
+            Statement::DropTrigger { .. } => Err(not_supported("DROP TRIGGER")),
+            Statement::CreateProcedure { .. } => Err(not_supported("CREATE PROCEDURE")),
+            Statement::CreateMacro { .. } => Err(not_supported("CREATE MACRO")),
+            Statement::CreateStage { .. } => Err(not_supported("CREATE STAGE")),
+            Statement::CreateFileFormat { .. } => Err(not_supported("CREATE FILE FORMAT")),
+            Statement::CreateWarehouse { .. } => Err(not_supported("CREATE WAREHOUSE")),
+            Statement::Assert { .. } => Err(not_supported("ASSERT")),
+            Statement::Grant { .. } => Err(not_supported("GRANT")),
+            Statement::GrantRole { .. } => Err(not_supported("GRANT")),
+            Statement::Deny { .. } => Err(not_supported("DENY")),
+            Statement::Revoke { .. } => Err(not_supported("REVOKE")),
+            Statement::RevokeRole { .. } => Err(not_supported("REVOKE")),
+            Statement::AlterDefaultPrivileges { .. } => {
+                Err(not_supported("ALTER DEFAULT PRIVILEGES"))
+            }
+            Statement::Deallocate { .. } => Err(not_supported("DEALLOCATE")),
+            Statement::Execute { .. } => Err(not_supported("EXECUTE")),
+            Statement::Prepare { .. } => Err(not_supported("PREPARE")),
+            Statement::Kill { .. } => Err(not_supported("KILL")),
+            Statement::ExplainTable { .. } => Err(not_supported("EXPLAIN")),
+            Statement::Explain { .. } => Err(not_supported("EXPLAIN")),
+            Statement::Savepoint { .. } => Err(not_supported("SAVEPOINT")),
+            Statement::ReleaseSavepoint { .. } => Err(not_supported("RELEASE")),
+            Statement::Merge { .. } => Err(not_supported("MERGE")),
+            Statement::Cache { .. } => Err(not_supported("CACHE")),
+            Statement::UNCache { .. } => Err(not_supported("UNCACHE")),
+            Statement::UnlockTables => Err(not_supported("UNLOCK")),
+            Statement::CreateSequence { .. } => Err(not_supported("CREATE SEQUENCE")),
+            Statement::CreateDomain { .. } => Err(not_supported("CREATE DOMAIN")),
+            Statement::CreateType { .. } => Err(not_supported("CREATE TYPE")),
+            Statement::Pragma { .. } => Err(not_supported("PRAGMA")),
+            Statement::Lock { .. } => Err(not_supported("LOCK")),
+            Statement::LockTables { .. } => Err(not_supported("LOCK")),
+            Statement::Unload { .. } => Err(not_supported("UNLOAD")),
+            Statement::OptimizeTable { .. } => Err(not_supported("OPTIMIZE TABLE")),
+            Statement::LISTEN { .. } => Err(not_supported("LISTEN")),
+            Statement::UNLISTEN { .. } => Err(not_supported("UNLISTEN")),
+            Statement::NOTIFY { .. } => Err(not_supported("NOTIFY")),
+            Statement::LoadData { .. } => Err(not_supported("LOAD")),
+            Statement::RenameTable { .. } => Err(not_supported("RENAME TABLE")),
+            Statement::List { .. } => Err(not_supported("LIST")),
+            Statement::Put { .. } => Err(not_supported("PUT")),
+            Statement::Remove { .. } => Err(not_supported("REMOVE")),
+            Statement::RaisError { .. } => Err(not_supported("RAISERROR")),
+            Statement::Throw { .. } => Err(not_supported("THROW")),
+            Statement::Print { .. } => Err(not_supported("PRINT")),
+            Statement::WaitFor { .. } => Err(not_supported("WAITFOR")),
+            Statement::Return { .. } => Err(not_supported("RETURN")),
+            Statement::ExportData { .. } => Err(not_supported("EXPORT DATA")),
+            Statement::CreateUser { .. } => Err(not_supported("CREATE USER")),
+            Statement::AlterUser { .. } => Err(not_supported("ALTER USER")),
+            Statement::Vacuum { .. } => Err(not_supported("VACUUM")),
+            Statement::Reset { .. } => Err(not_supported("RESET")),
+            Statement::RefreshMaterializedView { .. } => {
+                Err(not_supported("REFRESH MATERIALIZED VIEW"))
+            }
+        }
+    }
+}

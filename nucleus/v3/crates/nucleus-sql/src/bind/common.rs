@@ -1,0 +1,87 @@
+//! Common types (card C-2a; docs/C-2-binder.md §3.6).
+//!
+//! Invariant owned: **I-BIND-COMMON** — UNION, INTERSECT and EXCEPT, CASE
+//! (its ELSE first), COALESCE, GREATEST, LEAST, VALUES and `ARRAY[…]` take
+//! one type by PG17's `select_common_type`, the manual's five steps as the
+//! doc quotes them. A failure at step 3 or 5 is 42804 `%s types %s and %s
+//! cannot be matched`.
+
+use crate::bind::Binder;
+use crate::bind::coerce;
+use crate::catalog::PgType;
+use crate::error::BindError;
+use crate::types;
+
+/// `select_common_type` (§3.6): the one type of the inputs, with the
+/// construct's name for the failure.
+pub(crate) fn common_type(
+    b: &Binder<'_>,
+    inputs: &[PgType],
+    construct: &str,
+) -> Result<PgType, BindError> {
+    // 1. All of one type, not unknown.
+    let first = inputs.first().copied();
+    if let Some(first) = first {
+        if inputs.iter().all(|t| t.oid == first.oid) && first.oid != types::UNKNOWN {
+            return Ok(first);
+        }
+    }
+    // 2. All unknown: text. Else the unknown inputs are ignored below.
+    let known: Vec<PgType> = inputs
+        .iter()
+        .copied()
+        .filter(|t| t.oid != types::UNKNOWN)
+        .collect();
+    let Some(&candidate) = known.first() else {
+        return Ok(PgType::bare(types::TEXT));
+    };
+    // 3. One category.
+    let category = b.category(candidate.oid);
+    for input in &known {
+        if b.category(input.oid) != category {
+            return Err(BindError::TypesCannotBeMatched {
+                construct: construct.to_owned(),
+                first: types::format_type(candidate),
+                second: types::format_type(*input),
+            });
+        }
+    }
+    // 4. The candidate moves to a type it converts to and that does not
+    // convert back; a preferred candidate stops the search.
+    let mut candidate = candidate;
+    for input in known.iter().skip(1) {
+        if input.oid == candidate.oid {
+            continue;
+        }
+        let forward = coerce::can_coerce(b, candidate.oid, input.oid, coerce::Context::Implicit);
+        let backward = coerce::can_coerce(b, input.oid, candidate.oid, coerce::Context::Implicit);
+        if forward && !backward {
+            candidate = *input;
+            if b.preferred(candidate.oid) {
+                break;
+            }
+        }
+    }
+    // 5. Every input converts to the candidate.
+    for input in &known {
+        if input.oid != candidate.oid
+            && !coerce::can_coerce(b, input.oid, candidate.oid, coerce::Context::Implicit)
+        {
+            return Err(BindError::TypesCannotBeMatched {
+                construct: construct.to_owned(),
+                first: types::format_type(*input),
+                second: types::format_type(candidate),
+            });
+        }
+    }
+    // The typmod: one all the known inputs share, else none.
+    let typmod = if known.iter().all(|t| t.typmod == known[0].typmod) {
+        known[0].typmod
+    } else {
+        -1
+    };
+    Ok(PgType {
+        oid: candidate.oid,
+        typmod,
+    })
+}
