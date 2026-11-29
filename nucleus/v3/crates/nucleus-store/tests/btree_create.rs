@@ -252,11 +252,13 @@ struct Record {
 
 impl Record {
     /// Take the next event of the `Steer` and keep it. `false` once one says
-    /// T1 ended or no sender is left: nothing the script waits for can come
-    /// from T1 any more, so the script stops there.
-    fn next(&mut self, steer: &Steer) -> bool {
+    /// T1 ended or no sender is left (nothing the script waits for can come
+    /// from T1 any more), or once it is not an event `expected` names: a
+    /// pause that arrives out of order holds T1, so the wait for the awaited
+    /// event would never end (A-4a-B-F3). The record then fails the test.
+    fn next(&mut self, steer: &Steer, expected: impl Fn(&SteerEvent) -> bool) -> bool {
         let event = steer.next_event();
-        let going = !event.is_end();
+        let going = !event.is_end() && expected(&event);
         self.events.push(event);
         going
     }
@@ -279,16 +281,20 @@ impl Record {
 /// The controller's script for `restart_drops_emptied_mapleaf`: a record and
 /// nothing else, so the test asserts on it after T1 is released and joined
 /// (card A-4a-B's "For the gate": a changed event sequence fails the test
-/// instead of hanging it). It takes four events; at one that says T1 ended it
-/// stops, since the rest of the script waits for what T1 would have sent.
+/// instead of hanging it). It takes four events, each step the one it
+/// awaits; at one that says T1 ended, or that is another event, it stops,
+/// since the rest of the script waits for what T1, ended or held at a pause
+/// that came out of order, cannot send (A-4a-B-F3).
 fn script(steer: &Steer, pool: &Pool<TreeFile>, a: PageKey) -> Record {
     let mut record = Record::default();
+    let restart = |e: &SteerEvent| matches!(e, SteerEvent::Seen("restart", _));
+    let arrived = |tag: &'static str| move |e: &SteerEvent| matches!(e, SteerEvent::Arrived(at) if *at == tag);
     // 1. T1's first restart: for `A`, cold.
-    if !record.next(steer) {
+    if !record.next(steer, restart) {
         return record;
     }
     // 2. T1's retry, about to take its LPIDs under `A`, which it pins.
-    if !record.next(steer) {
+    if !record.next(steer, arrived("alloc")) {
         return record;
     }
     // The controller takes every LPID left under `A`, one at a time; T1
@@ -301,12 +307,12 @@ fn script(steer: &Steer, pool: &Pool<TreeFile>, a: PageKey) -> Record {
     }
     steer.release("alloc");
     // 3. T1's second restart: `A` is emptied.
-    if !record.next(steer) {
+    if !record.next(steer, restart) {
         return record;
     }
     // 4. T1 pinned the next MapLeaf and dropped `A`'s pin: it is paused
     // there, holding no latch and nothing of the table's.
-    if !record.next(steer) {
+    if !record.next(steer, arrived("pinned")) {
         return record;
     }
     record.read_a(pool, a);
