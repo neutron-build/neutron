@@ -1122,6 +1122,23 @@ pub fn k(root_page: u64) {
 }'
   allow nucleus_store::BTree
   refused B6-NAME-TO-CRATE-MACRO-IGNORING 'crates/zz-std/src/lib.rs:7: macro `ignore!` is given `root_page`, a name withheld from the listed type `nucleus_store::BTree`, and its rules are the crate'"'"'s own'
+  # A metavariable's own name (`$root_page`) is not an argument.
+  fx
+  std 'macro_rules! ignore {
+    ($x:ident) => {
+        ()
+    };
+}
+macro_rules! outer {
+    ($root_page:ident) => {
+        ignore!($root_page)
+    };
+}
+pub fn k() {
+    outer!(y);
+}'
+  allow nucleus_store::BTree
+  clean B6-CONTROL-METAVARIABLE-OWN-NAME
   # The gate's control crate: the toolchain's macros, given variables named
   # like withheld items.
   fx
@@ -1172,6 +1189,23 @@ pub fn k() -> usize {
 }'
   allow nucleus_store::BTree::open nucleus_store::BTree::CAP nucleus_store::proj
   clean B6-CONTROL-NAME-FROM-CORE-CRATE
+  fx
+  printf 'pub mod proj {
+    pub trait Env {
+        type File;
+    }
+    pub struct MemEnv;
+    impl Env for MemEnv {
+        type File = crate::BTree;
+    }
+}
+' >>"$st_case/crates/nucleus-store/src/lib.rs"
+  std 'use nucleus_store::proj::{Env, MemEnv};
+pub fn k() -> usize {
+    <MemEnv as Env>::File::CAP
+}'
+  allow nucleus_store::BTree nucleus_store::proj
+  refused B6-NAME-FROM-CORE-CRATE-BRACKETED 'crates/zz-std/src/lib.rs:3: `BTree::CAP` is `nucleus_store::BTree::CAP`' 'goes through'
 
   # A type reached through a type-level identity: a generic alias whose right
   # side never names it, an associated type that is the type itself. A
@@ -1232,6 +1266,7 @@ pub fn k(t: &BTree) -> u64 {
 }'
   allow nucleus_store::BTree
   refused B6-THROUGH-PROJECTION 'crates/zz-std/src/lib.rs:9: `root_page` is withheld from the listed type `nucleus_store::BTree`, and the path to it goes through `Me`'
+  refused B6-THROUGH-PROJECTION-ONCE 'crates/zz-std/src/lib.rs:9: `root_page` is withheld from the listed type `nucleus_store::BTree`, and the path to it goes through `Me`' 'api-surface: 2 violation(s)'
   fx
   std 'pub trait Same {
     type Me;
@@ -1271,6 +1306,28 @@ pub fn k(t: &BTree) -> u64 {
   allow nucleus_store::BTree nucleus_store::BTree::root_page
   clean B6-CONTROL-THROUGH-LISTED
 
+  # A macro of the crate reached by a path, under its own name, is judged by
+  # that name: only a rename hides it.
+  fx
+  std 'macro_rules! go {
+    () => {
+        Self::CAP
+    };
+}
+pub(crate) use go;
+mod n {
+    pub(crate) use crate::go;
+}
+pub trait Ext {
+    fn k() -> usize;
+}
+impl Ext for nucleus_store::BTree {
+    fn k() -> usize {
+        n::go!()
+    }
+}'
+  allow nucleus_store::BTree
+  refused B6-MACRO-BY-PATH 'crates/zz-std/src/lib.rs:15: macro `go!` is invoked inside an impl for the listed type `nucleus_store::BTree`, and its body reaches'
   # A macro of the crate is not renamed by `use`: the lint follows a macro's
   # rules by its name, and under another name it would read as one of the
   # toolchain's, with no rules to judge.

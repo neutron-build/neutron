@@ -4303,6 +4303,9 @@ mod tests {
                 m[0].1
             );
         }
+        // A return type written with leading colons is no bracket: `-> ::CAP`.
+        let arrow = "pub fn f() -> ::CAP { 1 }";
+        assert!(msgs(arrow, &a).is_empty(), "{:?}", msgs(arrow, &a));
         // Not withheld: free. The item listed: free.
         for (src, a) in [
             ("pub fn k() -> Vec<u8> { Vec::<u8>::with_capacity(4) }", &a),
