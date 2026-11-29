@@ -236,6 +236,16 @@ fn t_bind_surface() {
             "SELECT 1 FROM t ORDER BY count(*) FOR UPDATE",
             lock_restricted!("FOR UPDATE", "aggregate functions"),
         ),
+        // An aggregate written in a scalar subquery but of the outer level
+        // (§2.6) is the outer query's (PG 17.11, observed).
+        (
+            "SELECT (SELECT max(t.a) FROM u) FROM t FOR UPDATE",
+            lock_restricted!("FOR UPDATE", "aggregate functions"),
+        ),
+        (
+            "SELECT (SELECT max(t.a) FROM u) FROM t FOR SHARE",
+            lock_restricted!("FOR SHARE", "aggregate functions"),
+        ),
         (
             "SELECT * FROM (SELECT a FROM t) s, (SELECT count(*) FROM u) v FOR UPDATE OF v",
             lock_restricted!("FOR UPDATE", "aggregate functions"),
@@ -303,13 +313,21 @@ fn t_bind_surface() {
         "SELECT * FROM t FOR UPDATE NOWAIT",
         Expect::Outputs(&[("a", "integer"), ("b", "text"), ("c", "bigint")]),
     );
-    // The parenthesized forms: the derived cases above.
+    // The parenthesized forms: the derived cases above, and a scalar
+    // subquery's own aggregate is not the outer query's.
     run(
         &c,
         "postgres",
         DEFAULT_PATH,
         "(SELECT a FROM t ORDER BY a) FOR UPDATE",
         Expect::Outputs(&[("a", "integer")]),
+    );
+    run(
+        &c,
+        "postgres",
+        DEFAULT_PATH,
+        "SELECT (SELECT max(u.a) FROM u) FROM t FOR UPDATE",
+        Expect::Outputs(&[("max", "integer")]),
     );
     let s = support::bind(
         &c,
