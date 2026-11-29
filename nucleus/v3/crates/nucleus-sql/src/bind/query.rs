@@ -797,8 +797,8 @@ impl Binder<'_> {
             counts.push(outputs.len() - before);
         }
         let distinct = matches!(select.distinct, Some(Distinct::Distinct));
-        // An unknown literal of the select list is `?column?` in any level,
-        // grouped or not (§2.5's observed pair; PG 17.11, observed).
+        // An unknown literal of the select list keeps `?column?` in a grouped
+        // level too: nothing renames it (§2.5's observed pair; PG 17.11).
         // §2.6: in a grouped level, a column of the level outside every aggregate is ungrouped.
         let grouped = !group_by.is_empty() || having.is_some() || self.levels[level].has_aggregate;
         // Each item's output name, as bound, when the item has exactly one
@@ -1163,13 +1163,13 @@ impl Binder<'_> {
                 // The left input's columns the right input has too, in the
                 // left's order (PG17 `transformFromClauseItem`): a name the
                 // left repeats stays twice, to fail below as PG17 does,
-                // looked up on the left first.
+                // looked up on the left first. None makes a cross product,
+                // as in PG17 (§4 admits NATURAL).
                 left.cols
                     .iter()
                     .filter(|col| right.cols.iter().any(|c| c.name == col.name))
                     .map(|col| col.name.clone())
                     .collect()
-                // No common column: a cross product, as in PG17 (§4 admits NATURAL).
             }
             JoinConstraint::None | JoinConstraint::On(_) => Vec::new(),
             JoinConstraint::UsingAlias(_, _) => return Err(not_supported("USING aliases")),

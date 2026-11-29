@@ -485,14 +485,14 @@ pub(crate) fn resolve_function(
     let mut notices = Vec::new();
     let parts = name::object_name(name, &mut notices)?;
     let target = name::resolve_target(b, &parts, &mut |_| {
-        // A missing schema is named alone, as PG17 names it (3F000).
+        // A missing schema is named alone, as PG17 names it (3F000): the
+        // part before the name, for two or three parts.
         BindError::SchemaNotFound(
             parts
                 .parts
                 .get(parts.parts.len().saturating_sub(2))
-                .or(parts.parts.first())
                 .cloned()
-                .unwrap_or_default(),
+                .unwrap_or_else(|| parts.written.clone()),
         )
     })?;
     let last = parts.parts.last().cloned().unwrap_or_default();
