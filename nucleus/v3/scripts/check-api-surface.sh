@@ -797,6 +797,16 @@ pub fn k() -> u64 {
   refused B6-MODULE-ENTRY-LONG '`nucleus_store::tree::BTree::open` is not in the API allowlist (`open` is an associated item of the listed type `nucleus_store::tree::BTree`; each needs its own entry)'
   allow nucleus_store::tree::BTree::open
   clean B6-MODULE-ENTRY-ITEM-LISTED
+  # Under its own entry and a module's at once: an item listed under either
+  # path is admitted for the type; the others are not.
+  fx
+  std 'use nucleus_store::BTree;
+pub fn k() -> u64 {
+    let t = BTree::open(7);
+    t.root_page()
+}'
+  allow nucleus_store::tree nucleus_store::BTree nucleus_store::BTree::open
+  refused B6-TYPE-AND-MODULE-ENTRY 'crates/zz-std/src/lib.rs:4: method `root_page` of the listed type `nucleus_store::tree::BTree` is not in the API allowlist' 'api-surface: 2 violation(s)'
   fx
   std 'use nucleus_store::BTree;
 pub fn k() -> u64 {

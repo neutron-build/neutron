@@ -19,9 +19,10 @@
 //! type used to admit every method it has. A type is listed when an entry
 //! names it, and when a module or crate-root entry above it admits its path:
 //! the module each type is declared in is read from the core crate's file
-//! layout and its inline `mod` blocks. The items' names come from the core
-//! crates' own sources (`inherent_items`), which the script passes with
-//! `--core`; without them this rule is off.
+//! layout and its inline `mod` blocks. A type listed under several paths at
+//! once is held once, and an item is withheld when none of them admits it.
+//! The items' names come from the core crates' own sources (`inherent_in`),
+//! which the script passes with `--core`; without them this rule is off.
 //!
 //! Also refused (card A-1a-B-F2; each let compiling code use a core item the
 //! path rule never saw):
@@ -366,35 +367,39 @@ impl Inherent {
     }
 }
 
-/// Each listed type that has inherent items no entry admits: its path, and
-/// those items. A type is listed through an entry that names it, and through
-/// a module or crate-root entry above it, which admits its path. (Any other
-/// entry of a core crate is read as one of those two: a fn or a const has no
-/// type below it.) When the crate's layout does not say where a type is
-/// declared, every entry of that crate lists it.
+/// Each listed type that has inherent items no entry admits: a path that
+/// lists it, and those items. A type is listed through an entry that names
+/// it, and through a module or crate-root entry above it, which admits its
+/// path. (Any other entry of a core crate is read as one of those two: a fn
+/// or a const has no type below it.) When the crate's layout does not say
+/// where a type is declared, every entry of that crate lists it.
+///
+/// A type listed under several paths at once (its own entry, and a module's
+/// above it) is held once: an item is withheld when none of the paths that
+/// list the type admits it, so listing it under one of them is enough.
 fn withheld(allow: &[String], inherent: &Inherent) -> Vec<(String, Vec<String>)> {
-    let mut out: Vec<(String, Vec<String>)> = Vec::new();
-    let mut hold = |path: String, ty: &str| {
-        if out.iter().any(|(p, _)| *p == path) {
-            return;
+    // Each listed type once, by crate and name, with every path that lists
+    // it, in the order of the allowlist.
+    let mut listed: Vec<((String, String), Vec<String>)> = Vec::new();
+    let mut list = |krate: &str, ty: &str, path: String| match listed
+        .iter_mut()
+        .find(|((k, t), _)| k == krate && t == ty)
+    {
+        Some((_, paths)) => {
+            if !paths.contains(&path) {
+                paths.push(path);
+            }
         }
-        let items: Vec<String> = inherent
-            .of(ty)
-            .filter(|w| !admits(&format!("{path}::{w}"), allow, inherent))
-            .map(str::to_string)
-            .collect();
-        if !items.is_empty() {
-            out.push((path, items));
-        }
+        None => listed.push(((krate.to_string(), ty.to_string()), vec![path])),
     };
     let mut types: HashMap<&str, Vec<(Option<&str>, &str)>> = HashMap::new();
     for entry in allow {
         let ty = entry.rsplit("::").next().unwrap_or_default();
+        let (krate, below) = entry.split_once("::").unwrap_or((entry.as_str(), ""));
         if inherent.of(ty).next().is_some() {
-            hold(entry.clone(), ty);
+            list(krate, ty, entry.clone());
             continue;
         }
-        let (krate, below) = entry.split_once("::").unwrap_or((entry.as_str(), ""));
         for (module, ty) in types
             .entry(krate)
             .or_insert_with(|| inherent.types_in(krate))
@@ -418,10 +423,24 @@ fn withheld(allow: &[String], inherent: &Inherent) -> Vec<(String, Vec<String>)>
                     .join("::"),
                 None => format!("{entry}::{ty}"),
             };
-            hold(path, ty);
+            list(krate, ty, path);
         }
     }
-    out
+    listed
+        .into_iter()
+        .filter_map(|((_, ty), paths)| {
+            let items: Vec<String> = inherent
+                .of(&ty)
+                .filter(|w| {
+                    !paths
+                        .iter()
+                        .any(|p| admits(&format!("{p}::{w}"), allow, inherent))
+                })
+                .map(str::to_string)
+                .collect();
+            (!items.is_empty()).then(|| (paths[0].clone(), items))
+        })
+        .collect()
 }
 
 /// The names a standard-tier crate gives to a listed type that has withheld
@@ -2518,6 +2537,43 @@ mod tests {
         assert_eq!(
             unmapped.types_in("nucleus_store"),
             [(None, "BTree"), (None, "TreeStats")]
+        );
+        // Under its own entry and a module's at once: held once, and an item
+        // listed under either path is admitted for the type.
+        let both = list(&[
+            "nucleus_store::tree",
+            "nucleus_store::BTree",
+            "nucleus_store::BTree::open",
+        ]);
+        assert_eq!(
+            withheld(&both, &inherent),
+            [
+                (
+                    "nucleus_store::tree::BTree".to_string(),
+                    ["new", "CAP", "load", "raw", "cfn", "root_page"]
+                        .map(str::to_string)
+                        .to_vec()
+                ),
+                (
+                    "nucleus_store::tree::TreeStats".to_string(),
+                    ["height"].map(str::to_string).to_vec()
+                )
+            ]
+        );
+        let m = msgs(
+            "pub fn k(t: &crate::shim::BTree) -> u64 { let _ = BTree::open(7); t.root_page() }",
+            &both,
+        );
+        assert_eq!(m.len(), 1, "{m:?}");
+        assert!(m[0].starts_with("method `root_page`"), "{m:?}");
+        let m = msgs(
+            "pub fn k(t: &crate::shim::BTree) -> u64 { let _ = BTree::new(); t.root_page() }",
+            &both,
+        );
+        assert_eq!(m.len(), 2, "{m:?}");
+        assert!(
+            m[0].starts_with("`BTree::new` is `nucleus_store::tree::BTree::new`"),
+            "{m:?}"
         );
         // Each type once, in the order the sources were read.
         assert_eq!(
