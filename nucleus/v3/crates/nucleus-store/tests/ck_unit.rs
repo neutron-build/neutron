@@ -27,7 +27,11 @@
 //! and §5.2's previous-epoch write (`prev_epoch_mapleaf`,
 //! `prev_epoch_record_under_latch`, `prev_epoch_older`; and
 //! `evict_prev_epoch`, rewritten, in `wb_unit.rs`). Fixtures: `wb_support`'s
-//! `ckpt_fixture` (card A-3c-C-B, Work 8).
+//! `ckpt_fixture` (card A-3c-C-B, Work 8). The claim's, the data phase's and
+//! the previous-epoch write's tests also read back, frame by frame, the hooks
+//! each step fired (card A-3c-C-B, Work 7's table, in Work 3.2's, 5a's and
+//! 6's order), and `reserve_table` ends by Work 4's clause for a pool built
+//! with `Pool::new`.
 //!
 //! Mutants (card A-3c-C-B): DRAW-TAKES-COPY, CLAIM-NOT-OLDEST,
 //! INSTALL-OVER-COPY (`reserve_table`); CLAIM-RECORD-AFTER-RELEASE,
@@ -629,6 +633,38 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// The hooks that fired, frame by frame and in order, while a test ran the
+/// store (card A-3c-C-B, Work 7's table): installed after the fixture, read
+/// back once the run ended. Each frame's points are the order Work 6 and
+/// Work 3.2 state for it. Report only; nothing waits.
+#[derive(Clone)]
+struct Trace {
+    seen: Arc<Mutex<Vec<(FrameId, HookPoint)>>>,
+}
+
+impl Trace {
+    /// Install the recording hook on `pool`.
+    fn on(pool: &Pool<WbFile, StdPrimitives>) -> Trace {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        {
+            let seen = Arc::clone(&seen);
+            pool.set_hook(Some(Arc::new(move |point, _key, frame| {
+                lock(&seen).push((frame, point));
+            })));
+        }
+        Trace { seen }
+    }
+
+    /// The points that fired for `f`, in order.
+    fn of(&self, f: FrameId) -> Vec<HookPoint> {
+        lock(&self.seen)
+            .iter()
+            .filter(|(at, _)| *at == f)
+            .map(|(_, point)| *point)
+            .collect()
+    }
+}
+
 /// Run `body` on every sequence of `alphabet` symbols (each `0..alphabet`) of
 /// length 1 to `max_len`.
 fn every_sequence(alphabet: u64, max_len: usize, mut body: impl FnMut(&[u8])) {
@@ -1105,7 +1141,10 @@ fn reserve_table_sequence(file: &Arc<WbFile>, ops: &[u8]) -> Result<(), String> 
 /// slot the oracle names; an install is refused for a key that has a copy;
 /// after a refusal every later op is `Stopped`. The first copy's `seq` is 0,
 /// the reserve counting installs from zero. Mutants DRAW-TAKES-COPY (a draw
-/// tries a copy's frame), CLAIM-NOT-OLDEST, INSTALL-OVER-COPY.
+/// tries a copy's frame), CLAIM-NOT-OLDEST, INSTALL-OVER-COPY. Last, Work
+/// 4's clause: on a pool built with `Pool::new` `reserve_info` is all zeros
+/// and marks nothing, and `reserve_slot`, `reserve_find`, the two
+/// acquisitions, `reserve_acquire` and `step2_data` are `Invalid`.
 #[test]
 fn reserve_table() {
     assert_eq!(min_f(1), 18);
@@ -1119,6 +1158,66 @@ fn reserve_table() {
         reserve_table_sequence(&file, ops).unwrap_or_else(|e| panic!("{e}"));
     });
     assert_eq!(sequences, 6 + 36 + 216 + 1296 + 7776);
+    // Work 4's clause: a pool built with `Pool::new` has no reserve, so
+    // `reserve_info` answers all zeros and marks nothing (a report), and
+    // every other call of the reserve, and the data phase, refuses with
+    // `Invalid`, XX000, raised. Each refusal runs on a fresh pool, since it
+    // marks.
+    let fresh = || {
+        Pool::new_below_minimum_for_tests(
+            Arc::new(WbFile::new().unwrap()),
+            PoolConfig {
+                frames: 3,
+                page_size: PS,
+                callers: 2,
+            },
+        )
+        .unwrap()
+    };
+    let plain = fresh();
+    assert_eq!(
+        plain.reserve_info().unwrap(),
+        ReserveInfo {
+            frames: 0,
+            free: 0,
+            copies: 0,
+            taken: 0,
+            detached: 0
+        }
+    );
+    assert_eq!(plain.poison().class(), None, "a report marks nothing");
+    drop(plain);
+    let refused = |what: &str, r: Result<(), StoreError>| {
+        assert!(matches!(&r, Err(StoreError::Invalid(_))), "{what}: {r:?}");
+        assert_eq!(class_of::<()>(&r), Some(Sqlstate::InternalError), "{what}");
+    };
+    refused("reserve_slot", fresh().reserve_slot(0).map(|_| ()));
+    refused(
+        "reserve_find",
+        fresh().reserve_find(ImageKey::Lpid(1)).map(|_| ()),
+    );
+    refused("reserve_draw", fresh().reserve_draw().map(|_| ()));
+    refused("reserve_claim", fresh().reserve_claim().map(|_| ()));
+    refused("reserve_acquire", fresh().reserve_acquire().map(|_| ()));
+    refused("step2_data", fresh().step2_data().map(|_| ()));
+    // In a write-back pool every frame of the reserve has a slot to report,
+    // `Free` before any use, and one past the reserve is refused as
+    // `reserve_frame` refuses it (J1): the last refusal, since it marks.
+    let file = Arc::new(WbFile::new().unwrap());
+    file.set_len(600 * u64::from(PS)).unwrap();
+    let pool = wb_pool_on::<StdPrimitives>(Arc::clone(&file), 18, 4, 600, 1, H_MIN_TEST).unwrap();
+    let r = r_epoch(1, min_f(1), H_MIN_TEST);
+    for i in 0..r {
+        assert_eq!(
+            pool.reserve_slot(i).unwrap(),
+            ReserveSlotInfo::Free,
+            "slot {i}"
+        );
+    }
+    refused(
+        "reserve_slot one past the reserve",
+        pool.reserve_slot(r).map(|_| ()),
+    );
 }
 
 /// What the hook of `claim_record_under_latch` records at one point (card
@@ -1146,6 +1245,9 @@ struct Probes {
     /// Whether `ReserveUnlatched` fired for frame `N` after `ClaimWritten`
     /// and before `ClaimRecorded`.
     unlatched: bool,
+    /// Every point that fired for frame `N`, in order (Work 7's table, in
+    /// K3–K11's order).
+    trace: Vec<HookPoint>,
 }
 
 impl Probes {
@@ -1154,6 +1256,7 @@ impl Probes {
         Probes {
             at: [None, None],
             unlatched: false,
+            trace: Vec::new(),
         }
     }
 }
@@ -1216,6 +1319,7 @@ fn claim_record_under_latch() {
             if frame != f_n {
                 return;
             }
+            lock(&seen).trace.push(point);
             // Hooks fire holding no pool mutex, so each report can be read.
             let at = match point {
                 HookPoint::ClaimWritten => 0,
@@ -1252,7 +1356,24 @@ fn claim_record_under_latch() {
     let written: ClaimProbe = probes.at[0].expect("ClaimWritten fired for frame N");
     let recorded: ClaimProbe = probes.at[1].expect("ClaimRecorded fired for frame N");
     let unlatched = probes.unlatched;
+    let trace = probes.trace.clone();
     drop(probes);
+    // Work 7's table in K's order: the candidate, the latch, the re-check's
+    // point, the write, the written copy, the record, then the caller's
+    // install letting the frame go.
+    assert_eq!(
+        trace,
+        vec![
+            HookPoint::ClaimCandidate,
+            HookPoint::ReserveLatched,
+            HookPoint::ClaimLatched,
+            HookPoint::ClaimWrite,
+            HookPoint::ClaimWritten,
+            HookPoint::ImageAppended,
+            HookPoint::ClaimRecorded,
+            HookPoint::ReserveUnlatched,
+        ]
+    );
     // At `ClaimWritten`: no record yet, the register holds the frame, the
     // latch held, and the copy findable at frame `N` as `Claiming` (R-1's
     // probe).
@@ -1352,6 +1473,7 @@ fn data_phase_writes_and_adopts() {
         .iter()
         .map(|x| (*x, pool.entry_of(*x).unwrap()))
         .collect();
+    let trace = Trace::on(&pool);
     let phase = pool.step2_data().unwrap();
     assert_eq!(
         phase,
@@ -1362,6 +1484,37 @@ fn data_phase_writes_and_adopts() {
         }
     );
     assert_eq!(pool.image_record(ImageKey::Lpid(2)).unwrap(), None);
+    // Work 6's order on a frame, with Work 7's table, read back from the
+    // hooks: picked holding nothing, pinned, latched, written, listed
+    // (`ImageAppended` after the append) and only then adopted, the pin and
+    // the latch held through both; then let go. A clean one is picked,
+    // pinned, latched and let go.
+    let steps = [
+        HookPoint::Step2Picked,
+        HookPoint::Pinned,
+        HookPoint::LatchTaking,
+        HookPoint::Step2Write,
+        HookPoint::ImageAppended,
+        HookPoint::Adopting,
+        HookPoint::Unpinned,
+    ];
+    for x in [1u64, 5, 9] {
+        assert_eq!(
+            trace.of(frame_of(&pool, lpid(x)).unwrap()),
+            steps,
+            "page {x}'s frame"
+        );
+    }
+    assert_eq!(
+        trace.of(frame_of(&pool, lpid(2)).unwrap()),
+        [
+            HookPoint::Step2Picked,
+            HookPoint::Pinned,
+            HookPoint::LatchTaking,
+            HookPoint::Unpinned
+        ],
+        "page 2's frame: clean"
+    );
     for (x, old) in old {
         let r = pool
             .image_record(ImageKey::Lpid(x))
@@ -1441,6 +1594,7 @@ fn data_phase_copies() {
     let old1 = pool.entry_of(1).unwrap();
     let old2 = pool.entry_of(2).unwrap();
     assert_eq!((old1.epoch, old2.epoch), (1, 1));
+    let trace = Trace::on(&pool);
     let phase = pool.step2_data().unwrap();
     assert_eq!(
         phase,
@@ -1486,6 +1640,60 @@ fn data_phase_copies() {
         .unwrap()
         .expect("page 3 is listed");
     assert_eq!(pool.entry_of(3).unwrap(), r3);
+    // Work 7's table, frame by frame. D1: page 3, dirty at content epoch
+    // `k`, is picked, written, listed and adopted; pages 1 and 2, mutated in
+    // epoch `k+1` by their first touches, are picked and left. D2: a copy's
+    // frame is latched, written, listed and given back; the map copy's frame
+    // is latched and let go, as a free one is.
+    let d1 = [
+        HookPoint::Step2Picked,
+        HookPoint::Pinned,
+        HookPoint::LatchTaking,
+        HookPoint::Step2Write,
+        HookPoint::ImageAppended,
+        HookPoint::Adopting,
+        HookPoint::Unpinned,
+    ];
+    assert_eq!(
+        trace.of(frame_of(&pool, lpid(3)).unwrap()),
+        d1,
+        "page 3's frame"
+    );
+    let passed = [
+        HookPoint::Step2Picked,
+        HookPoint::Pinned,
+        HookPoint::LatchTaking,
+        HookPoint::Unpinned,
+    ];
+    for x in [1u64, 2] {
+        assert_eq!(
+            trace.of(frame_of(&pool, lpid(x)).unwrap()),
+            passed,
+            "page {x}'s frame"
+        );
+    }
+    let n = pool.reserve_frames().start;
+    let d2 = [
+        HookPoint::ReserveLatched,
+        HookPoint::Step2CopyWrite,
+        HookPoint::ImageAppended,
+        HookPoint::ReserveUnlatched,
+    ];
+    for index in 0u32..2 {
+        assert_eq!(
+            trace.of(FrameId(n + index)),
+            d2,
+            "the copy in reserve frame {index}"
+        );
+    }
+    let let_go = [HookPoint::ReserveLatched, HookPoint::ReserveUnlatched];
+    for index in 2u32..5 {
+        assert_eq!(
+            trace.of(FrameId(n + index)),
+            let_go,
+            "reserve frame {index}"
+        );
+    }
     assert_eq!(
         pool.reserve_info().unwrap(),
         ReserveInfo {
@@ -1656,8 +1864,9 @@ fn prev_epoch_mapleaf() {
 /// `prev_epoch_record_under_latch` (card A-3c-C-B, Work 9.9 (c); S-STORE
 /// §5.2: "the write's record is also appended to the image-record list (§13
 /// step 2) before the victim's latch is released"): at `VictimWritten` the
-/// record is not yet listed; at `EvictEntrySet`, which the victim's latch
-/// still guards, it is. Mutant PREV-EPOCH-RECORD-AFTER-RELEASE.
+/// record is not yet listed; at `ImageAppended`, Work 7's point after the
+/// append, it is; at `EvictEntrySet`, which the victim's latch still guards,
+/// it still is. Mutant PREV-EPOCH-RECORD-AFTER-RELEASE.
 #[test]
 fn prev_epoch_record_under_latch() {
     let (_file, pool, _f_x) = prev_epoch_fixture(1).unwrap();
@@ -1666,8 +1875,10 @@ fn prev_epoch_record_under_latch() {
     {
         let listed = Arc::clone(&listed);
         pool.set_hook(Some(Arc::new(move |point, key, _frame| {
-            if matches!(point, HookPoint::VictimWritten | HookPoint::EvictEntrySet)
-                && key == lpid(1)
+            if matches!(
+                point,
+                HookPoint::VictimWritten | HookPoint::ImageAppended | HookPoint::EvictEntrySet
+            ) && key == lpid(1)
             {
                 let set = pool.image_record(ImageKey::Lpid(1)).unwrap().is_some();
                 lock(&listed).push((point, set));
@@ -1683,6 +1894,7 @@ fn prev_epoch_record_under_latch() {
         listed,
         vec![
             (HookPoint::VictimWritten, false),
+            (HookPoint::ImageAppended, true),
             (HookPoint::EvictEntrySet, true)
         ]
     );
