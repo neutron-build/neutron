@@ -1515,6 +1515,22 @@ impl Ext for Id<nucleus_store::BTree> {
 }'
   allow nucleus_store::BTree
   refused B6-SELF-UNRESOLVED-MACRO 'crates/zz-std/src/lib.rs:12: macro `go!` is invoked inside an impl whose self type the lint cannot resolve to a type of its own, so `Self` there may be the listed type `nucleus_store::BTree`, and its body reaches an item of the type through `Self`'
+  # An alias under a crate root's own name (`std` here; a dependency's is
+  # the same to rustc): an impl whose self type is written with it is not
+  # resolved.
+  fx
+  std 'pub type std<A> = A;
+pub trait Ext {
+    fn c() -> usize;
+}
+impl Ext for std<nucleus_store::BTree> {
+    fn c() -> usize {
+        Self::CAP
+    }
+}
+'
+  allow nucleus_store::BTree
+  refused B6-SELF-RESOLVED-BY-ALIAS-NAMED-LIKE-A-ROOT 'crates/zz-std/src/lib.rs:7: `Self::CAP`: `Self` is the self type of an impl whose head the lint cannot vouch for'
   # Resolved: a reference's referent (rustc reaches no inherent item of it
   # through the reference), the prelude, a type the crate declares.
   fx

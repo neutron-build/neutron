@@ -1070,8 +1070,7 @@ impl Heads {
     /// Whether a path rooted at `name` is the toolchain's or a dependency's
     /// whole: the root itself, or a name imported from there.
     fn foreign_root(&self, name: &str) -> bool {
-        !self.others.contains(name)
-            && !self.by_macro
+        !self.by_macro
             && (matches!(self.root(name), Some(Root::Std) | Some(Root::External))
                 || self.foreign.contains(name))
     }
@@ -2690,6 +2689,14 @@ fn self_resolved(
             let name = |k: usize| t[k].tok.name().unwrap_or_default();
             if heads.by_macro {
                 return false; // as in `Judge::vouched`: nothing is proven
+            }
+            // A name the crate binds another way, somewhere (`type X`, `const
+            // X`, `use … as X`; by name, as everywhere): an alias may stand
+            // under it here, under a dependency's own name included (`pub
+            // type nucleus_env<A> = A;` compiles). In a type an alias stands
+            // without a turbofish, so a path rule cannot take this one.
+            if heads.others.contains(name(p.head)) {
+                return false;
             }
             if heads.foreign_root(name(p.head)) {
                 return true; // the toolchain's or a dependency's, whole
@@ -6133,6 +6140,19 @@ mod tests {
         );
         let both = list(&["nucleus_store::BTree", "nucleus_store::BTree::CAP"]);
         assert!(check_with(&own, &both, &inherent).is_empty());
+        // An alias under a crate root's own name (`std` here; a dependency's
+        // is the same to rustc), as an impl's self type: not resolved (in a
+        // path it is rule I's: a turbofish).
+        let m = check_with(
+            "pub type std<A> = A;\npub trait Ext { fn c() -> usize; }\nimpl Ext for std<nucleus_store::BTree> {\n    fn c() -> usize {\n        Self::CAP\n    }\n}",
+            &a,
+            &inherent,
+        );
+        assert!(
+            m.len() == 1
+                && m[0].msg.starts_with("`Self::CAP`: `Self` is the self type of an impl whose head the lint cannot vouch for"),
+            "{m:?}"
+        );
         // A macro that binds no name by a variable leaves every head proven.
         assert!(
             check_with(
