@@ -73,50 +73,33 @@
 //!   its allocation only before that mutation, and refuses a descent or a
 //!   root split past the height bound (§5.4); and the §15.1 forms that judge
 //!   these rules.
-//! - `page`'s slotted body, `pool`, `store` and `tree` (card A-0, re-based
-//!   on §3.1 by card A-2): the E0 spike's B+tree, copied with provenance
-//!   from `spikes/e0-btree`. They meet E0's invariants (T-ORDER, T-COUPLING,
-//!   T-ATOMIC, P-PARSE, P-LAYOUT, P-ORDER, P-SPLIT, each stated in its
-//!   module), not yet S-STORE's.
+//! - `page`'s slotted body and `store` (card A-0, re-based on §3.1 by card
+//!   A-2): the E0 spike's page format with its page id and error type,
+//!   copied with provenance from `spikes/e0-btree`. They meet E0's
+//!   invariants (P-PARSE, P-LAYOUT, P-ORDER, P-SPLIT, each stated in its
+//!   module), not yet S-STORE's. The seed's `pool` and `tree` were retired
+//!   by card A-4a-D, which re-exports `btree`'s handle here.
 //!
 //! # Seed status (card A-0; completed by card A-2)
 //!
 //! The known departures from S-STORE, each with the card that removes it:
 //!
-//! - the seed tree's pages are neither sealed nor checked: it writes every
-//!   page with `id` 0, `epoch` 0 and `crc` 0 through `pool`, which never
-//!   calls `page::seal` or `page::verify` (§3.1, §3.3): A-4a moves the tree
-//!   onto `buf`, whose every load is checked (card A-3a) and whose dirty
-//!   eviction seals what it writes (card A-3c); A-7b (the checkpoint's image
-//!   writes) seals its own;
-//! - ids: the seed tree's [`store::PageStore`] hands out dense page ids
-//!   that are addressed directly (§4.1–§4.5): A-4a moves the tree onto
-//!   `buf`, which names a page by LPID or map position and loads it through
-//!   its current reference (card A-3a); write-back pools hold the current
-//!   page map (§4.1), LPID allocation (§4.2), the free set in memory (§4.3)
-//!   and slot reuse (§4.4, §4.5) (card A-3c), persisted by A-7b; LPID
-//!   freeing: A-4b; `pool`'s recycle list of unpublished
-//!   reserved ids (card X-0-F2), which S-STORE does not have, goes with
-//!   `pool`: A-4a;
+//! - ids: write-back pools hold the current page map (§4.1), LPID allocation
+//!   (§4.2), the free set in memory (§4.3) and slot reuse (§4.4, §4.5) (card
+//!   A-3c), in memory only: persisted by A-7b; LPID freeing: A-4b;
 //! - the file header is encoded and selected (`meta`, `open`) but never
 //!   written or read: A-7c (step 4's meta write), A-7d (the open); map and
 //!   free-set persistence: A-7b;
-//! - pool: the seed tree runs on `pool`, whose victims are picked by pin
-//!   count and whose dirty victims are written back in place under the same
-//!   id (§5.2, I-NO-INPLACE): A-4a moves the tree onto `buf` and retires
-//!   `pool`. `buf` (card A-3c): in a pool built with `Pool::new`, dirty
-//!   victims are not evicted, so a pool whose unpinned frames are all dirty
-//!   answers `PoolStarved` (§5.2), for good: such a pool writes none (a
-//!   write-back pool writes a dirty victim from before the last flip, card
-//!   A-3c-C-B);
+//! - `buf` (card A-3c): in a pool built with `Pool::new`, dirty victims are
+//!   not evicted, so a pool whose unpinned frames are all dirty answers
+//!   `PoolStarved` (§5.2), for good: such a pool writes none (a write-back
+//!   pool writes a dirty victim from before the last flip, card A-3c-C-B);
 //!   no current page map behind its `CurrentRef` in a pool built with
 //!   `Pool::new` (card A-3c builds one for `Pool::with_writeback`); no
 //!   `write_guard` (§5.6): A-7a;
-//! - latch scope: `BufferPool`'s guards keep a latch past the call, and
-//!   `fetch_*` reads the store while ancestors are latched (§5.3 "No latch
-//!   escapes a call"; §5.6's restart rule): A-4a retires `pool`; `buf`
-//!   leaves both to its callers (its blocking `pin` may read a page, so a
-//!   caller under latches uses it only where §5.3 allows a read), which
+//! - latch scope (§5.3 "No latch escapes a call"; §5.6's restart rule):
+//!   `buf` leaves both to its callers (its blocking `pin` may read a page,
+//!   so a caller under latches uses it only where §5.3 allows a read), which
 //!   A-4c's tracker checks;
 //! - fail-stop (§9.2), beyond `buf` (card A-3c-B): the mark in a frame
 //!   latch's wait predicate: A-4c; the WAL writer's errors: A-7c; C-T0 v8's
@@ -126,20 +109,19 @@
 //!   truncation: A-4d; no overflow chains, so tags 4, 5 and 8 and values over
 //!   `V_INLINE` are refused at insert (§6.7): A-5; the prune's `w` is its
 //!   caller's argument (§10.1): B-1c; no latch-scope tracker (§5.3): A-4c;
-//!   the seed `tree` and `pool` remain until A-4a-D.
 //! - no tree directory or root table (§6.8): A-7b;
 //! - WAL: the record codec (§12.2, §12.3) is card A-6a's; segments, the
 //!   writer and the walk (§12.1, §12.4–§12.6): A-6b, A-6c, A-6d; the
 //!   checkpoint (§13): A-7a, A-7b, A-7c; recovery (§14): A-7d.
-//! - the tree: the B+tree on `buf` is `btree`; the seed `tree` and `pool`
-//!   stay until A-4a-D retires them.
 //!
 //! Every later A-card that removes a departure deletes or narrows its line.
 #![deny(clippy::indexing_slicing)]
 
-// Provenance (card A-0): the module list and re-exports are
+// Provenance (card A-0): the module list and the re-exports were
 // nucleus/v3/spikes/e0-btree/src/lib.rs at 7ccd1cff8ef926f95a240b15d4b9c6a346251efe
 // lines 27-34, without the spike's file-backed store, which is not copied.
+// Card A-4a-D removed the seed's `pool` and `tree` and their re-exports:
+// `BTree` and `TreeStats` are `btree`'s now.
 
 pub mod btree;
 pub mod buf;
@@ -151,15 +133,12 @@ pub mod meta;
 pub mod open;
 pub mod page;
 pub mod poison;
-pub mod pool;
 pub mod prune;
 pub mod store;
-pub mod tree;
 pub mod wal;
 
-pub use pool::BufferPool;
-pub use store::{MemStore, PageId, PageStore, StoreError};
-pub use tree::{BTree, TreeStats};
+pub use btree::{BTree, Inserted, TreeStats};
+pub use store::{PageId, StoreError};
 
 // Card A-4c0: the sync facade and the task-fair latch of S-STORE 5.3.
 pub mod latch;
