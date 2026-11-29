@@ -1,7 +1,7 @@
 //! I-PRIV-RECORD in double form (card C-2b; docs/C-2-binder.md §5.1, §5.2):
 //! the exact privilege record of every statement of §5.2 (the `…` pairs
-//! expanded), of §5.3 and of the lock pairs of card C-2a-F5, bound as
-//! `postgres`: each relation entry in range-table order, with its column
+//! expanded), of §5.3, of §8 O-8 and of the lock pairs of card C-2a-F5, bound
+//! as `postgres`: each relation entry in range-table order, with its column
 //! sets, and the functions in order of first use. The record is the one
 //! binding made, read from the bound statement; no role is checked here
 //! (that is `t_priv_check`).
@@ -423,6 +423,34 @@ fn t_priv_record() {
         (
             "SELECT * FROM ps.x",
             &[("x", Some(&[1]), None, None, false)],
+            &[],
+        ),
+        // §8 O-8: a function of a subquery output that nothing reads is
+        // recorded, where PG 17.11's plan drops it, and a column is recorded
+        // read or not.
+        (
+            "SELECT 1 FROM (SELECT a::int8 FROM u) s",
+            &[("u", Some(&[1]), None, None, false)],
+            &[INT8],
+        ),
+        (
+            "SELECT 1 FROM (SELECT a FROM u LEFT JOIN (SELECT c AS a FROM t) v USING (a)) s",
+            &[
+                ("u", Some(&[1]), None, None, false),
+                ("t", Some(&[3]), None, None, false),
+            ],
+            &[INT8, INT48EQ],
+        ),
+        // `OFFSET 0` casts its count to bigint through `int8(integer)`: the
+        // same function as the cast of `a`, once.
+        (
+            "SELECT 1 FROM (SELECT a::int8 FROM u OFFSET 0) s",
+            &[("u", Some(&[1]), None, None, false)],
+            &[INT8],
+        ),
+        (
+            "SELECT 1 FROM (SELECT a FROM u) s",
+            &[("u", Some(&[1]), None, None, false)],
             &[],
         ),
         (

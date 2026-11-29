@@ -1,9 +1,10 @@
 //! I-PRIV-CHECK in double form (card C-2b; docs/C-2-binder.md §5.2, §5.3):
-//! every pair of §5.2 and §5.3 as "bind as this role, check as that role,
-//! over these grants": a 42501 with its message, or a pass. A pair bound as
-//! one role and run as another binds as the first and is checked as the
-//! second. A pair that changes a grant binds first and is checked after the
-//! change. An `EXPLAIN` pair is the same check on the same bound statement.
+//! every pair of §5.2 and §5.3, and of §8 O-8, as "bind as this role, check
+//! as that role, over these grants": a 42501 with its message, or a pass. A
+//! pair bound as one role and run as another binds as the first and is
+//! checked as the second. A pair that changes a grant binds first and is
+//! checked after the change. An `EXPLAIN` pair is the same check on the same
+//! bound statement.
 //!
 //! Held back, as card C-2b's ESCALATE: §5.2's two pairs that read the target
 //! by name inside ON CONFLICT DO UPDATE, as `r7`: `… DO UPDATE SET b = t.b ||
@@ -577,6 +578,44 @@ fn t_priv_check() {
         },
         // `PREPARE q AS SELECT * FROM ps.x` as `r9`, `EXECUTE q`: it runs.
         case("EXECUTE q", "r9", "SELECT * FROM ps.x", runs),
+        // §8 O-8 (functions a plan drops are recorded, stricter than PG 17.11,
+        // which runs the first two): with EXECUTE on `int8(integer)` revoked
+        // from PUBLIC, as `r2`, each is `permission denied for function
+        // int8`. A column is recorded read or not: as `r5`, which holds
+        // SELECT on `u (d)` alone there, `permission denied for table u`.
+        Case {
+            before: INT8_REVOKED,
+            ..case(
+                "O-8: SELECT 1 FROM (SELECT a::int8 FROM u) s",
+                "r2",
+                "SELECT 1 FROM (SELECT a::int8 FROM u) s",
+                Outcome::Denied("function", "int8"),
+            )
+        },
+        Case {
+            before: INT8_REVOKED,
+            ..case(
+                "O-8: SELECT 1 FROM (SELECT a FROM u LEFT JOIN (SELECT c AS a FROM t) v USING (a)) s",
+                "r2",
+                "SELECT 1 FROM (SELECT a FROM u LEFT JOIN (SELECT c AS a FROM t) v USING (a)) s",
+                Outcome::Denied("function", "int8"),
+            )
+        },
+        Case {
+            before: INT8_REVOKED,
+            ..case(
+                "O-8: SELECT 1 FROM (SELECT a::int8 FROM u OFFSET 0) s",
+                "r2",
+                "SELECT 1 FROM (SELECT a::int8 FROM u OFFSET 0) s",
+                Outcome::Denied("function", "int8"),
+            )
+        },
+        case(
+            "O-8: SELECT 1 FROM (SELECT a FROM u) s",
+            "r5",
+            "SELECT 1 FROM (SELECT a FROM u) s",
+            Outcome::Denied("table", "u"),
+        ),
         // Card C-2a-F5 (mutant PRIV-LOCK-TOP-ONLY): as `r3`, which holds
         // SELECT on `t` alone, the clause pushed into the subquery locks `t`.
         case(
