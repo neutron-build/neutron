@@ -3,7 +3,8 @@
 //! size; the split's boundaries at the byte, at every page size; the shortest
 //! separator and the group-boundary preference; the sizes and validity a
 //! write checks; the re-insert of an existing key; the epoch a mutation
-//! takes; and the split's creation waiting for a load holding no map latch.
+//! takes; the split's creation waiting for a load holding no map latch; and,
+//! from card A-4a-C's rework, the release order of a restart.
 //!
 //! Each store is at fanout 4. `split_waits_for_load_unlatched` runs on a
 //! 128-frame store for three callers (`2 × F_min(2)`, `F_min(2)` = 64), where
@@ -27,7 +28,8 @@
 //! INSERT-ERR-NO-POISON and POISON-AFTER-RELEASE (`insert_existing_key`),
 //! VALIDATE-OFF (`insert_validates_entries`), MUTATE-OLD-EPOCH
 //! (`mutation_takes_current_epoch`), CREATE-WAIT-UNDER-MAPLEAF
-//! (`split_waits_for_load_unlatched`).
+//! (`split_waits_for_load_unlatched`); and, from card A-4a-C's rework,
+//! RESTART-GATE-BEFORE-PATH (`restart_releases_its_latches_before_its_gate`).
 
 mod btree_support;
 mod buf_support;
@@ -38,12 +40,12 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use btree_support::{
-    FANOUT, PS, Steer, TreeFile, build, build_inner_over, ek, invalid, leak_check, live, pin, said,
-    store, walk,
+    FANOUT, PS, Steer, TreeFile, build, build_inner_over, ek, evict_all, invalid, leak_check, live,
+    pin, probe, said, store, walk,
 };
 use buf_support::{Event, Pauser, spawn};
 use nucleus_store::StoreError;
-use nucleus_store::btree::{BTree, Inserted, TreeEvent};
+use nucleus_store::btree::{BTree, Inserted, RestartCause, TreeEvent, TreeHook};
 use nucleus_store::buf::{Hold, HookPoint, PageKey, PinOutcome, Pool};
 use nucleus_store::entry;
 use nucleus_store::page;
@@ -245,6 +247,10 @@ type LeafCells = Vec<(Vec<u8>, Vec<u8>)>;
 /// An inner page as a test reads it: its `(child, separator)` cells, its
 /// right-most child and its free bytes.
 type InnerCells = (Vec<(u64, Vec<u8>)>, u64, usize);
+
+/// What a `GateReleased` hook recorded: whether the operation had mutated,
+/// and whether a probe found the page free.
+type GateProbes = Vec<(bool, Result<bool, String>)>;
 
 /// A leaf page's cells, read through the pool under a shared latch.
 fn leaf_cells(pool: &Pool<TreeFile>, x: u64) -> Result<LeafCells, StoreError> {
@@ -1487,6 +1493,102 @@ fn insert_existing_key() {
         matches!(again, StoreError::Stopped(Sqlstate::DataCorrupted)),
         "{again:?}"
     );
+}
+
+/// A restart releases its latches before its gate (card A-4a-C's rework, R1;
+/// S-STORE §5.6 "Acquisition": an operation "releases it after its last
+/// latch"; `TreeEvent::GateReleased`: "The thread holds the gate and no
+/// latch"): a leaf root with four maximum cells and three pads, so that
+/// `next_lpid` 5 lies under MapLeaf 1; `evict_all`, then the root reloaded,
+/// which leaves its own MapLeaf resident and MapLeaf 1 cold. The insert of a
+/// fifth maximum cell splits the root, and its allocation restarts for
+/// MapLeaf 1. A tree hook pins the root, holding nothing, at every
+/// `GateReleased` and `probe`s it. Pass: one restart, `NeedMapLeaf(1)`, not
+/// mutated; two probes, at the restart and at the end, and the root is free
+/// at both: the path's latch went before the gate. The hook can name no gate
+/// hold, so its pin says it holds nothing; the root is resident then, so the
+/// pin takes neither path the gate's presence selects. Mutant
+/// RESTART-GATE-BEFORE-PATH.
+#[test]
+fn restart_releases_its_latches_before_its_gate() {
+    let pool = Arc::new(store(4096, 34, FANOUT, 1).expect("a store").1);
+    let first = BTree::create(&pool).expect("a tree");
+    let root = first.root();
+    for cell in target_cells(4096).expect("the root's cells") {
+        assert!(
+            matches!(first.insert(&cell.key, &cell.value, 0), Ok(Inserted::New)),
+            "a maximum cell into the root"
+        );
+    }
+    assert_eq!(first.check().expect("checks").height, 1);
+    // Three pads at LPIDs 2, 3 and 4: the last lies under MapLeaf 1, which
+    // its allocation's restart made, and `next_lpid` 5 lies there too.
+    for _ in 0..3 {
+        drop(BTree::create(&pool).expect("a pad"));
+    }
+    let next = pool.lpid_stats().expect("stats").next_lpid;
+    assert_eq!((next, next / FANOUT), (5, 1));
+    evict_all(&pool).expect("everything evicted");
+    drop(pin(&pool, lpid(root), &Hold::nothing()).expect("the root reloaded"));
+    assert!(
+        pool.frame_of(mapleaf(0)).expect("frame_of").is_some(),
+        "the root's MapLeaf is resident"
+    );
+    assert!(
+        pool.frame_of(mapleaf(1)).expect("frame_of").is_none(),
+        "MapLeaf 1 is cold"
+    );
+    let steer = Steer::new();
+    steer.restart_budget(4);
+    let probes: Arc<Mutex<GateProbes>> = Arc::new(Mutex::new(Vec::new()));
+    let inner = steer.hook();
+    let rec = Arc::clone(&probes);
+    let hook: TreeHook = {
+        let pool = Arc::clone(&pool);
+        Arc::new(move |event: &TreeEvent| {
+            if let TreeEvent::GateReleased { mutated } = event {
+                let probed = pin(&pool, lpid(root), &Hold::nothing()).and_then(|p| probe(&p));
+                lock(&rec).push((*mutated, probed.map_err(|e| format!("{e:?}"))));
+            }
+            inner(event);
+        })
+    };
+    let tree = BTree::at(&pool, root).with_hook(hook);
+    let new = target_new_cell(4096).expect("the new cell");
+    let out = tree.insert(&new.key, &new.value, 0);
+    assert!(
+        matches!(out, Ok(Inserted::New)),
+        "the insert: {:?}",
+        out.map_err(said)
+    );
+    assert_eq!(
+        lock(&probes).clone(),
+        vec![(false, Ok(true)), (true, Ok(true))],
+        "at a GateReleased the root is latched: the gate went before the path"
+    );
+    let causes: Vec<RestartCause> = steer
+        .log()
+        .into_iter()
+        .filter_map(|e| match e {
+            TreeEvent::Restart {
+                cause,
+                mutated: false,
+            } => Some(cause),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        causes,
+        vec![RestartCause::NeedMapLeaf(1)],
+        "one restart, for the allocation's MapLeaf"
+    );
+    assert!(!pool.poison().class().is_some(), "the store was poisoned");
+    assert_eq!(tree.root(), root, "the root LPID is unchanged");
+    assert_eq!(tree.check().expect("checks").height, 2);
+    // The pads are allocated and unreachable: counted as such.
+    let mut trees: Vec<BTree<'_, TreeFile>> = vec![tree];
+    trees.extend([2u64, 3, 4].iter().map(|x| BTree::at(&pool, *x)));
+    leak_check(&pool, &trees).expect("no leak");
 }
 
 /// A mutation takes the gate's epoch (card A-4a-C, Work 6; L10; §5.6, §3.1):

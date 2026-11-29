@@ -9,10 +9,15 @@
 //!   the order a release must take, every latch before its pin, every pin
 //!   before the reserved frames, and the gate last; so [`Pool::fail_stop`],
 //!   which marks before it drops the context it is given, and the context's
-//!   own drop release in that order. A guard the operation holds is never a
+//!   own drop release in that order, and so does a restart: the path's
+//!   latches go before the gate, and `GateReleased` fires holding the gate
+//!   and no latch, as the event says. A guard the operation holds is never a
 //!   local when an error can arise: it is in the context, so the mark comes
-//!   first. Tests `create_exists_is_damage`, `create_restart_meets_poison`;
-//!   mutants POISON-AFTER-RELEASE.
+//!   first. Tests `create_exists_is_damage`, `create_restart_meets_poison`,
+//!   `restart_releases_its_latches_before_its_gate` (card A-4a-C's rework),
+//!   `insert_marks_before_releasing_a_damaged_child` (the same, with
+//!   `write.rs`'s W4); mutants POISON-AFTER-RELEASE,
+//!   RESTART-GATE-BEFORE-PATH, W4-SAFE-ON-A-LOCAL.
 //! - **A restart only before the first mutation** (§5.6 "Restart": "An
 //!   operation restarts only before its first mutation; an LPID allocation
 //!   counts as one"; "After its first mutation an operation never restarts and
@@ -320,10 +325,12 @@ impl<'o, H: File, P: Primitives> Op<'o, H, P> {
     /// The restart (S-STORE §5.6 "Restart"; card A-4a-B, Work 4; card
     /// A-4a-C, Work 2). It is legal only while the operation has not mutated;
     /// otherwise it is an engine invariant violation, which ends the operation
-    /// through `run`. In order: `GateReleased` fires with the flag as it is,
-    /// the gate is released, the path's latches go, the reserved frames, the
-    /// held MapLeaf pins, the cold pin and the dirty-MapLeaf pins are kept,
-    /// `Restart` fires, and then, by cause:
+    /// through `run`. In order: the path's latches go, each its latch then its
+    /// pin (§5.6 "Acquisition": the gate is "release[d] ... after its last
+    /// latch"), `GateReleased` fires with the flag as it is, the thread then
+    /// holding the gate and no latch, the gate is released, the reserved
+    /// frames, the held MapLeaf pins, the cold pin and the dirty-MapLeaf pins
+    /// are kept, `Restart` fires, and then, by cause:
     /// - `NoFrame`: frames are reserved with [`Pool::reserve_with`] made
     ///   holding nothing, one at a time, until the context holds as many as
     ///   its attempt wanted; that call may wait for an unpin or a pending
@@ -354,6 +361,10 @@ impl<'o, H: File, P: Primitives> Op<'o, H, P> {
             )));
         }
         self.restarts = self.restarts.saturating_add(1);
+        // The path first, so the gate goes after the last latch (§5.6
+        // "Acquisition") and `GateReleased` finds the thread holding the
+        // gate and no latch, as its doc says (card A-4a-C's rework, R1).
+        self.path.clear();
         fire!(
             events,
             GateReleased {
@@ -361,7 +372,6 @@ impl<'o, H: File, P: Primitives> Op<'o, H, P> {
             }
         );
         self.gate = None;
-        self.path.clear();
         let cause = cause.into();
         #[cfg(feature = "test-hooks")]
         let reported = reported(&cause);
