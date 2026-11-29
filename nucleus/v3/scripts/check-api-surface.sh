@@ -1933,6 +1933,21 @@ pub fn k() -> usize {
   allow nucleus_store::BTree nucleus_store::BTree::new
   refused B6-HEAD-GENERIC-PARAM-IN-IMPL 'crates/zz-std/src/lib.rs:5: `CAP` is withheld from the listed type `nucleus_store::BTree`, and the path to it is `alloc::Item::CAP`: its segment `alloc`'
   fx
+  std 'pub trait Tr {
+    fn c() -> usize;
+}
+impl<alloc: IntoIterator<Item = nucleus_store::BTree>> Tr for alloc {
+    fn c() -> usize {
+        alloc::Item::CAP
+    }
+}
+pub fn k() -> usize {
+    <Option<nucleus_store::BTree> as Tr>::c()
+}
+'
+  allow nucleus_store::BTree
+  refused B6-HEAD-GENERIC-PARAM-IMPL-ONLY 'crates/zz-std/src/lib.rs:6: `CAP` is withheld from the listed type `nucleus_store::BTree`, and the path to it is `alloc::Item::CAP`: its segment `alloc`'
+  fx
   std 'pub trait Tr<Vec: IntoIterator<Item = nucleus_store::BTree>> {
     fn c() -> usize {
         Vec::Item::CAP
@@ -2039,7 +2054,7 @@ pub fn k() -> usize {
   allow nucleus_store::BTree
   clean B6-CONTROL-GENERIC-PARAM-UNUSED
   fx
-  std 'pub fn s() -> &'"'"'static str {
+  std 'pub fn s(x: &'"'"'static std::sync::Once) -> &'"'"'static str {
     ""
 }
 pub fn k() -> std::sync::Once {
@@ -2074,6 +2089,23 @@ pub fn k() -> u64 {
 '
   allow nucleus_store::BTree nucleus_store::BTree::new
   refused B6-DOLLAR-THEN-NAME-IN-MACRO 'crates/zz-std/src/lib.rs:8: macro `call!` is given `root_page`, a name withheld from the listed type `nucleus_store::BTree`, and its rules are the crate'"'"'s own'
+  fx
+  std 'macro_rules! mk {
+    ($n:ident) => {
+        pub type $n<A> = A;
+    };
+}
+mk!(Z);
+pub mod m {
+    pub const CAP: usize = 2;
+}
+pub use m::CAP;
+pub fn k() -> usize {
+    crate::CAP
+}
+'
+  allow nucleus_store::BTree
+  refused B6-NAME-BOUND-BY-MACRO-CRATE-ROOT 'crates/zz-std/src/lib.rs:12: `CAP` is withheld from the listed type `nucleus_store::BTree`, and the path to it is `crate::CAP`: its segment `crate` is not one the lint can vouch for, because a crate the lint reads binds a name to a type through a macro variable'
   fx
   std 'macro_rules! open { () => { 1 } }
 pub fn k() -> u64 {

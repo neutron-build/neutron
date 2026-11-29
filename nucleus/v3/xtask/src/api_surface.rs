@@ -6474,17 +6474,34 @@ mod tests {
                 .contains("binds a name to a type through a macro variable"),
             "{m:?}"
         );
-        // A `'static` lifetime is no `static` item: `&'static std::thread::…`
-        // binds nothing, and `std` stays the toolchain's (read as a static's
-        // name, it made 1,340 paths on the gate's cost file unproven).
+        // A `'static` lifetime is no `static` item: the misread name is the
+        // one right after the lifetime, as the real v2 crate writes it
+        // (`&'static std::thread::LocalKey<…>`, `&'static parking_lot::RwLock<…>`),
+        // and with `std` and `parking_lot` bound names, 1,340 paths on the
+        // gate's cost file were refused. The reader binds nothing there, and
+        // a static and a const are still read.
+        let (_, _, others) = declared(&[lex(
+            "pub fn k(x: &'static std::thread::LocalKey<u8>, y: &'static parking_lot::RwLock<u8>) {}",
+        )]);
+        assert!(others.is_empty(), "{others:?}");
+        let (_, _, others) = declared(&[lex(
+            "pub static S: u8 = 1;\npub const C: u8 = 2;\npub static mut M: u8 = 3;\ntype T = u8;",
+        )]);
+        assert_eq!(
+            others,
+            ["S", "C", "M", "T"]
+                .map(String::from)
+                .into_iter()
+                .collect::<HashSet<_>>(),
+            "{others:?}"
+        );
         let m = msgs(
-            "pub fn k() -> &'static str {
-    \"\"\n}\npub fn k2() -> usize {\n    std::sync::Once::new().into()\n}",
+            "pub fn s(x: &'static std::sync::Once) -> &'static str {\n    \"\"\n}\npub fn k() -> std::sync::Once {\n    std::sync::Once::new()\n}",
             &a,
         );
         assert!(m.is_empty(), "{m:?}");
         let tokens: Vec<Vec<Token>> = [lex(
-            "pub fn k(x: &'static parking_lot::RwLock<u8>) -> &'static str { \"\" }\npub fn k2() -> u64 { 1 }",
+            "pub fn s(x: &'static parking_lot::RwLock<u8>) -> &'static str { \"\" }\npub fn k() -> parking_lot::RwLock<u8> {\n    parking_lot::RwLock::new(1)\n}",
         )]
         .into_iter()
         .collect();
