@@ -2,8 +2,10 @@
 // Card A-1a-B-F2 hardened it after verdicts/A-1a-B.md (its bypass table): the
 // rules it added are the second list in the module docs. The eight original unit
 // tests are unchanged. The card's REWORK (verdicts/A-1a-B-F2.md) closed the
-// routes that verdict found: a directive reached under another name, a listed
-// type under a name the lint did not follow, and the method form's scope.
+// routes that verdict found, a directive reached under another name, a listed
+// type under a name the lint did not follow, and the method form's scope, and
+// the routes found while closing those: a directive assembled from a macro's
+// variables, and a listed type's name or `Self` handed to a macro.
 //! API-surface lint (PLAN-v3 §6.1): standard-tier code may use only allowlisted
 //! public items of the core crates nucleus-store, nucleus-env, nucleus-am and nucleus-txn.
 //!
@@ -58,7 +60,15 @@
 //!   is the remedy. The names a crate gives a listed type (`Aliases`) are read
 //!   from `use` and `type` items wherever they are written, a macro body
 //!   included; one whose name is a macro variable (`type $n = …;`) cannot be
-//!   followed, and is refused.
+//!   followed, and is refused. A type alias to `Self` inside an impl for the
+//!   type is one (`type X = Self;`). Nor is the type handed to a macro as a
+//!   name (`call!(BTree)`, `call!(Self)`): a macro can step from it into an
+//!   item (`$t::open`) that is then written nowhere. A name that continues
+//!   into a path, or is a generic argument, is ordinary use. And a `Self`
+//!   written in a macro's rules is followed to where the macro is invoked:
+//!   an invocation inside an impl for the type is followed by name through
+//!   the crate's `macro_rules!`, to any depth, and refuses the invocation
+//!   when a rule reaches a withheld item through `Self` or hands `Self` on.
 
 use std::collections::HashMap;
 use std::process::ExitCode;
