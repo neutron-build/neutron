@@ -6,12 +6,13 @@
 //! checked after the change. An `EXPLAIN` pair is the same check on the same
 //! bound statement.
 //!
-//! Held back, as card C-2b's ESCALATE: §5.2's two pairs that read the target
-//! by name inside ON CONFLICT DO UPDATE, as `r7`: `… DO UPDATE SET b = t.b ||
-//! 'y'` and `… DO UPDATE SET b = 'z' WHERE t.c > 0`, each
-//! `permission denied for table t` on PG 17.11. The base binder (card C-2a)
-//! gives 42P01 `missing FROM-clause entry for table "t"` for a reference to
-//! an INSERT's target by its name, so neither statement binds here.
+//! Held back, as card C-2a-F6 (card C-2b's ESCALATE 2, ruled 2026-11-29): §5.2's
+//! two pairs that read the target by name inside ON CONFLICT DO UPDATE, as
+//! `r7`: `… DO UPDATE SET b = t.b || 'y'` and `… DO UPDATE SET b = 'z' WHERE
+//! t.c > 0`, each `permission denied for table t` on PG 17.11. The base binder
+//! (card C-2a) gives 42P01 `missing FROM-clause entry for table "t"` for a
+//! reference to an INSERT's target by its name, so neither statement binds
+//! here. C-2a-F6 fixes the binder; the pairs then join this table.
 
 // Test code: its helpers may unwrap and panic (PLAN-v3 §6.1).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -369,7 +370,7 @@ fn t_priv_check() {
             runs,
         ),
         // As `r7`. (`… SET b = t.b || 'y'` and `… WHERE t.c > 0` are held
-        // back: the file's header.)
+        // back: card C-2a-F6, the file's header.)
         case(
             "INSERT INTO t VALUES (1, 'x') ON CONFLICT (a) DO UPDATE SET b = 'z'",
             "r7",
@@ -678,11 +679,11 @@ fn t_priv_check() {
 
     // Rule e, for every query the binder bound (`priv_record.rs`, the arms'
     // locking clauses): a locking clause in a parenthesized arm of a set
-    // operation, which PG 17.11 refuses and the binder binds (card C-2b's
-    // ESCALATE). While it binds, `r2`, which holds SELECT on every table of
-    // `public` and no UPDATE, is denied the locked relation, and passes with
-    // UPDATE granted on it. Read only for a statement that binds, so that
-    // refusing the shape breaks nothing.
+    // operation, which PG 17.11 refuses and the binder binds (card C-2a-F6).
+    // While it binds, `r2`, which holds SELECT on every table of `public` and
+    // no UPDATE, is denied the locked relation, and passes with UPDATE granted
+    // on it. Read only for a statement that binds, so that refusing the shape
+    // breaks nothing.
     let arms = [
         (
             "(SELECT a FROM t FOR UPDATE) UNION SELECT a FROM u",

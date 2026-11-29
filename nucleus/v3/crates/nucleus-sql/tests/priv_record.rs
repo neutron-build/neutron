@@ -6,14 +6,15 @@
 //! binding made, read from the bound statement; no role is checked here
 //! (that is `t_priv_check`).
 //!
-//! Held back, as card C-2b's ESCALATE: §5.2's two pairs that read the target
-//! by name inside ON CONFLICT DO UPDATE, `… SET b = t.b || 'y'` and `… SET b
-//! = 'z' WHERE t.c > 0`. The base binder (card C-2a) gives 42P01 `missing
-//! FROM-clause entry for table "t"` for a reference to an INSERT's target by
-//! its name (`bind/dml.rs`, `bind_insert`: the target is an item but not a
-//! named input), where PG 17.11 binds them. Their records by the doc's rules
-//! would be `t`: SELECT {a, b} / {a, c}, INSERT {a, b}, UPDATE {b}, with
-//! the functions `textcat` / `int84gt`.
+//! Held back, as card C-2a-F6 (card C-2b's ESCALATE 2, ruled 2026-11-29): §5.2's
+//! two pairs that read the target by name inside ON CONFLICT DO UPDATE, `… SET
+//! b = t.b || 'y'` and `… SET b = 'z' WHERE t.c > 0`. The base binder (card
+//! C-2a) gives 42P01 `missing FROM-clause entry for table "t"` for a reference
+//! to an INSERT's target by its name (`bind/dml.rs`, `bind_insert`: the target
+//! is an item but not a named input), where PG 17.11 binds them. Their records
+//! by the doc's rules would be `t`: SELECT {a, b} / {a, c}, INSERT {a, b},
+//! UPDATE {b}, with the functions `textcat` / `int84gt`. C-2a-F6 fixes the
+//! binder; the records then join this table.
 
 // Test code: its helpers may unwrap and panic (PLAN-v3 §6.1).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -515,10 +516,10 @@ fn t_priv_record() {
     // written in a parenthesized arm of a set operation is that arm's query's
     // lock. PG 17.11 refuses the shape, with 0A000 `FOR UPDATE is not
     // allowed with UNION/INTERSECT/EXCEPT` (observed on 17.11 by card C-2b's
-    // finishing run, `x3`), where the binder binds it: card C-2a's to refuse
-    // (card C-2b's ESCALATE). While the binder binds it, the record holds the
-    // lock like any other; these rows are read only for a statement that
-    // binds, so that refusing the shape, as PG 17.11 does, breaks nothing
+    // finishing run, `x3`), where the binder binds it: card C-2a-F6's to
+    // refuse (card C-2b's ESCALATE 3). While the binder binds it, the record
+    // holds the lock like any other; these rows are read only for a statement
+    // that binds, so that refusing the shape, as PG 17.11 does, breaks nothing
     // (the rows then read nothing).
     let arms: &[(&str, &[Entry], &[Fun])] = &[
         (
