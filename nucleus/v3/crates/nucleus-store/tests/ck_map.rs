@@ -491,9 +491,13 @@ fn map_dirty_mapleaf_home_case() -> Result<(), String> {
     oracle.flip();
     let root = s1_checkpoint(&pool).map_err(said)?;
     check_image(&file, root, &oracle, 1, &pool, 1)?;
-    // Epoch 2: page 2 touched; its adoption by checkpoint 2's data phase
-    // mutates MapLeaf 0 at content epoch 1, below `e − 1`, with no copy.
-    touched_and_evicted(&pool, 2, 0x92)?;
+    // Epoch 2: page 2 pinned and touched, and left dirty in the pool. Its
+    // adoption by checkpoint 2's data phase mutates MapLeaf 0 at content
+    // epoch 1, below `e − 1`, with no copy.
+    {
+        let p = pin(&pool, lpid(2), &Hold::nothing()).map_err(said)?;
+        s3_touch(&pool, &p, 0x92).map_err(said)?;
+    }
     oracle.wrote(2, 0x92);
     if s1_flip(&pool).map_err(said)? != 3 {
         return Err("the second flip gave an epoch other than 3".into());
