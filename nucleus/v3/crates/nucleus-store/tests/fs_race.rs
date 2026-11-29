@@ -620,9 +620,21 @@ fn flip_case_a() -> Result<(), String> {
         // takes C.
         let mut after = Event::Disconnected;
         if seen(&next, SweepStep, NO_KEY) {
-            for _ in 0..BOUND {
+            // Each of T's busy looks while C was latched reports its
+            // `SweepStep`s, and how many looks it made is set by how long the
+            // controller held the latch, not by any code: a controller
+            // descheduled before `drop(victim)` lets them pass `BOUND`. They
+            // are skipped without counting, so the bound stays on the events
+            // a correct build bounds. The stream is finite: the latch was let
+            // go above, and T's next look takes C, which ends T.
+            let mut others = 0;
+            while others < BOUND {
                 let ev = pz.next_event();
-                if seen(&ev, SweepStep, NO_KEY) || seen(&ev, SweepEnded, NO_KEY) {
+                if seen(&ev, SweepStep, NO_KEY) {
+                    continue;
+                }
+                others += 1;
+                if seen(&ev, SweepEnded, NO_KEY) {
                     continue;
                 }
                 after = ev;
