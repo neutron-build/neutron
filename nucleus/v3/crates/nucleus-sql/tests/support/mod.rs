@@ -504,9 +504,9 @@ fn input(r#type: PgType, text: &str) -> Result<Const, InputError> {
             let date = text.split_whitespace().next().unwrap_or("");
             let looks_like = date.len() == 10 && date.as_bytes().get(4) == Some(&b'-') && date.as_bytes().get(7) == Some(&b'-');
             if !looks_like {
-                return Err(invalid("timestamp with time zone"));
+                return Err(error("22007", format!("invalid input syntax for type timestamp with time zone: \"{text}\"")));
             }
-            let parts: Vec<i32> = date.split('-').map(|p| p.parse().map_err(|_| 0)).collect::<Result<_, _>>().map_err(|_| invalid("timestamp with time zone"))?;
+            let parts: Vec<i32> = date.split('-').map(|p| p.parse().map_err(|_| 0)).collect::<Result<_, _>>().map_err(|_| error("22007", format!("invalid input syntax for type timestamp with time zone: \"{text}\"")))?;
             let valid = parts[1] >= 1 && parts[1] <= 12 && parts[2] >= 1 && parts[2] <= 31;
             if !valid {
                 return Err(error("22008", format!("date/time field value out of range: \"{text}\"")));

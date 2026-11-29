@@ -53,5 +53,5 @@ pub use error::{BindError, ErrorParts, Notice, Severity};
 pub use parse::{Parsed, PgDialect, parse};
 pub use statement::{
     BoundQuery, BoundSelect, BoundStatement, Clause, Expr, Head, OutputColumn, Rte, RteKind,
-    SelectItem, SetExpr, StatementKind,
+    CastMethod, LockMode, SelectItem, SetExpr, StatementKind,
 };

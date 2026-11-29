@@ -983,9 +983,17 @@ impl Binder<'_> {
         }
         match resolve_function(self, &function.name, &bound, star)? {
             None => {
-                // A function-style cast (§3.5, step 3).
-                let target =
-                    self.resolve_type(&DataType::Custom(function.name.clone(), Vec::new()))?;
+                // A function-style cast (§3.5, step 3): the name is a type's.
+                let mut idents = Vec::new();
+                for part in &function.name.0 {
+                    match part {
+                        ObjectNamePart::Identifier(id) => idents.push(id.clone()),
+                        ObjectNamePart::Function(_) => {
+                            return Err(not_supported("function parts in qualified names"));
+                        }
+                    }
+                }
+                let target = PgType::bare(self.type_named(&idents)?);
                 let operand = bound
                     .into_iter()
                     .next()

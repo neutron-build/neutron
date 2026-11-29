@@ -121,6 +121,10 @@ pub(crate) struct Binder<'a> {
     pub(crate) relations: Vec<(usize, crate::catalog::Relation)>,
     /// The clause an output expression is bound in: a select list or RETURNING.
     pub(crate) output_clause: Clause,
+    /// Whether an output expression left unknown becomes text (§3.3). It is
+    /// false for a leaf of a set operation, whose unknowns the set
+    /// operation's common type resolves (§3.6).
+    pub(crate) resolve_unknowns: bool,
 }
 
 /// 0A000 `not supported yet: %s`.
@@ -147,6 +151,7 @@ pub fn bind(statement: &Statement, input: &BindInput<'_>) -> Result<BoundStateme
         barriers: Vec::new(),
         relations: Vec::new(),
         output_clause: Clause::SelectList,
+        resolve_unknowns: true,
     };
     binder.bind_statement(statement)
 }

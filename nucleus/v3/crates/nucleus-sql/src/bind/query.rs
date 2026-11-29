@@ -117,6 +117,15 @@ fn integer_constant(expr: &AExpr) -> Option<usize> {
 impl Binder<'_> {
     /// Bind a query (docs/C-2-binder.md §4's queries).
     pub(crate) fn bind_query(&mut self, query: &Query) -> Result<BoundQuery, BindError> {
+        // A query of its own resolves its outputs' unknowns, whatever its neighbour is.
+        let saved = self.resolve_unknowns;
+        self.resolve_unknowns = true;
+        let bound = self.bind_query_inner(query);
+        self.resolve_unknowns = saved;
+        bound
+    }
+
+    fn bind_query_inner(&mut self, query: &Query) -> Result<BoundQuery, BindError> {
         let order_items: Option<&[OrderByExpr]> = match &query.order_by {
             Some(order) => match &order.kind {
                 sqlparser::ast::OrderByKind::Expressions(items) => Some(items),
@@ -344,7 +353,14 @@ impl Binder<'_> {
                     steps.push((op, set_quantifier, right));
                     current = left;
                 }
-                other => break self.bind_set_leaf(other, order_items)?,
+                other => {
+                    // A leaf of a set operation keeps its unknowns for the common type (§3.6).
+                    let saved = self.resolve_unknowns;
+                    self.resolve_unknowns = steps.is_empty();
+                    let bound = self.bind_set_leaf(other, order_items);
+                    self.resolve_unknowns = saved;
+                    break bound?;
+                }
             }
         };
         if steps.is_empty() {
@@ -371,7 +387,13 @@ impl Binder<'_> {
                     return Err(not_supported("BY NAME"));
                 }
             };
-            let mut right = self.bind_set_leaf(right, None)?;
+            let mut right = {
+                let saved = self.resolve_unknowns;
+                self.resolve_unknowns = false;
+                let bound = self.bind_set_leaf(right, None);
+                self.resolve_unknowns = saved;
+                bound?
+            };
             let left_types: Vec<PgType> = set_outputs(&first).iter().map(|o| o.r#type).collect();
             let right_types: Vec<PgType> = set_outputs(&right).iter().map(|o| o.r#type).collect();
             if left_types.len() != right_types.len() {
@@ -469,13 +491,19 @@ impl Binder<'_> {
         let mut columns = Vec::with_capacity(width);
         for column in 0..width {
             let types_in: Vec<PgType> = bound_rows.iter().map(|row| row[column].ty).collect();
-            columns.push(common_type(self, &types_in, "VALUES")?);
+            let common = common_type(self, &types_in, "VALUES")?;
+            let all_unknown = types_in.iter().all(|t| t.oid == types::UNKNOWN);
+            columns.push(if all_unknown && !self.resolve_unknowns { types::unknown() } else { common });
         }
         for row in &mut bound_rows {
-            for (expr, common) in row.iter_mut().zip(&columns) {
+            for (expr, column) in row.iter_mut().zip(&mut columns) {
+                // A leaf of a set operation leaves an all-unknown column unknown.
+                if !self.resolve_unknowns && column.oid == types::UNKNOWN {
+                    continue;
+                }
                 let moved = std::mem::replace(expr, Expr::placeholder());
-                *expr =
-                    coerce::coerce(self, moved, *common, Context::Implicit, &Failure::Implicit)?;
+                *expr = coerce::coerce(self, moved, PgType::bare(column.oid), Context::Implicit, &Failure::Implicit)?;
+                column.oid = expr.ty.oid;
             }
         }
         Ok(bound_rows)
@@ -806,7 +834,7 @@ impl Binder<'_> {
     fn bind_output_expr(&mut self, expr: &AExpr) -> Result<Expr, BindError> {
         let clause = self.output_clause;
         let bound = self.bind_expr(expr, clause)?;
-        if bound.ty.is_unknown() {
+        if bound.ty.is_unknown() && self.resolve_unknowns {
             return coerce::coerce(
                 self,
                 bound,
