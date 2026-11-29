@@ -211,8 +211,12 @@ fn t_bind_names() {
             ("?column?", "bigint"), ("?column?", "integer"), ("float8", "double precision"), ("varchar", "character varying(3)"),
             ("int4", "integer[]"), ("text", "text"),
         ])),
-        // A quoted name is not the keyword: `"Coalesce"(1,2)` is a function so named.
+        // A quoted name is not the keyword: `"coalesce"(1,2)` is a call of a
+        // function so named, which PG17 has not (observed on 17.11). Lower
+        // case as well as mixed: the keyword is matched as written.
+        ("postgres", DEFAULT_PATH, "SELECT \"coalesce\"(1,2)", Expect::Err("42883", "function coalesce(integer, integer) does not exist", "", "No function matches the given name and argument types. You might need to add explicit type casts.")),
         ("postgres", DEFAULT_PATH, "SELECT \"Coalesce\"(1,2)", Expect::Err("42883", "function Coalesce(integer, integer) does not exist", "", "No function matches the given name and argument types. You might need to add explicit type casts.")),
+        ("postgres", DEFAULT_PATH, "SELECT \"nullif\"(1,1)", Expect::Err("42883", "function nullif(integer, integer) does not exist", "", "No function matches the given name and argument types. You might need to add explicit type casts.")),
     ]
     .into_iter()
     .map(|(r, p, s, e)| (r.to_string(), p.to_string(), s.to_string(), e))
