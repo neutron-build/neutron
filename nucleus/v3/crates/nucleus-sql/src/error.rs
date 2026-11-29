@@ -167,6 +167,10 @@ pub enum BindError {
     /// 42702 `ORDER BY "%s" is ambiguous` (§2.6).
     #[error("ORDER BY \"{0}\" is ambiguous")]
     AmbiguousOrderBy(String),
+    /// 42702 `GROUP BY "%s" is ambiguous`: a bare GROUP BY name that is no
+    /// input column and names two output columns (PG17 `findTargetlistEntrySQL92`).
+    #[error("GROUP BY \"{0}\" is ambiguous")]
+    AmbiguousGroupBy(String),
     /// 42701 `column "%s" specified more than once` (§3.8).
     #[error("column \"{0}\" specified more than once")]
     ColumnRepeated(String),
@@ -382,7 +386,7 @@ impl BindError {
             | QualifiedColumnNotFound { .. }
             | ColumnOfRelationNotFound { .. }
             | UsingColumnMissing { .. } => (UNDEFINED_COLUMN, self.to_string(), None, None),
-            AmbiguousColumn(_) | AmbiguousOrderBy(_) => {
+            AmbiguousColumn(_) | AmbiguousOrderBy(_) | AmbiguousGroupBy(_) => {
                 (AMBIGUOUS_COLUMN, self.to_string(), None, None)
             }
             ColumnRepeated(_) => (DUPLICATE_COLUMN, self.to_string(), None, None),

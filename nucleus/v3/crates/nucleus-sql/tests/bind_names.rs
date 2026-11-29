@@ -228,6 +228,14 @@ fn t_bind_names() {
             ("y", "integer"),
         ]),
     );
+    // A bare GROUP BY name that is no input column and names two outputs (PG 17.11's message).
+    run(
+        &c,
+        "postgres",
+        DEFAULT_PATH,
+        "SELECT a AS x, b AS x FROM t GROUP BY x",
+        Expect::Err("42702", "GROUP BY \"x\" is ambiguous", "", ""),
+    );
     run(
         &c,
         "postgres",

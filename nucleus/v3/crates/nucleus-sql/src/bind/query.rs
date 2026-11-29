@@ -670,7 +670,7 @@ impl Binder<'_> {
                 self.notices.extend(more);
                 if output.as_deref() == Some(name.as_str()) {
                     if found.is_some() {
-                        return Err(BindError::AmbiguousColumn(name));
+                        return Err(BindError::AmbiguousGroupBy(name));
                     }
                     found = Some(index);
                 }
