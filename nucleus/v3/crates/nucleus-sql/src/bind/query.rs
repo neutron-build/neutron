@@ -1160,41 +1160,54 @@ impl Binder<'_> {
                 wanted
             }
             JoinConstraint::Natural => {
-                let mut wanted = Vec::new();
-                for col in &left.cols {
-                    if left.cols.iter().filter(|c| c.name == col.name).count() > 1 {
-                        return Err(BindError::AmbiguousColumn(col.name.clone()));
-                    }
-                    if right.cols.iter().any(|c| c.name == col.name) {
-                        wanted.push(col.name.clone());
-                    }
-                }
+                // The left input's columns the right input has too, in the
+                // left's order (PG17 `transformFromClauseItem`): a name the
+                // left repeats stays twice, to fail below as PG17 does,
+                // looked up on the left first.
+                left.cols
+                    .iter()
+                    .filter(|col| right.cols.iter().any(|c| c.name == col.name))
+                    .map(|col| col.name.clone())
+                    .collect()
                 // No common column: a cross product, as in PG17 (§4 admits NATURAL).
-                wanted
             }
             JoinConstraint::None | JoinConstraint::On(_) => Vec::new(),
             JoinConstraint::UsingAlias(_, _) => return Err(not_supported("USING aliases")),
         };
-        // Each common column's two copies: an error for one missing on a side comes before any comparison.
+        // Each common column's two copies, in order: PG17
+        // `transformJoinUsingClause` looks each up on the left, then on the
+        // right (a name an input repeats is 42702, a missing one 42703), and
+        // only then refuses a column the list names again (42701).
         let mut pairs = Vec::with_capacity(using.len());
-        for name in &using {
+        for (index, name) in using.iter().enumerate() {
             let l: Vec<&JoinColumn> = left.cols.iter().filter(|c| c.name == *name).collect();
             let r: Vec<&JoinColumn> = right.cols.iter().filter(|c| c.name == *name).collect();
-            match (l.len(), r.len()) {
-                (0, _) => {
-                    return Err(BindError::UsingColumnMissing {
-                        column: name.clone(),
-                        side: "left",
-                    });
-                }
-                (_, 0) => {
-                    return Err(BindError::UsingColumnMissing {
-                        column: name.clone(),
-                        side: "right",
-                    });
-                }
-                (1, 1) => {}
-                _ => return Err(BindError::AmbiguousColumn(name.clone())),
+            if l.len() > 1 {
+                return Err(BindError::CommonColumnRepeated {
+                    column: name.clone(),
+                    side: "left",
+                });
+            }
+            if l.is_empty() {
+                return Err(BindError::UsingColumnMissing {
+                    column: name.clone(),
+                    side: "left",
+                });
+            }
+            if r.len() > 1 {
+                return Err(BindError::CommonColumnRepeated {
+                    column: name.clone(),
+                    side: "right",
+                });
+            }
+            if r.is_empty() {
+                return Err(BindError::UsingColumnMissing {
+                    column: name.clone(),
+                    side: "right",
+                });
+            }
+            if using[..index].iter().any(|seen| seen == name) {
+                return Err(BindError::UsingColumnRepeated(name.clone()));
             }
             pairs.push((name.clone(), l[0].source, r[0].source));
         }
@@ -1691,6 +1704,7 @@ impl Binder<'_> {
     ) -> Result<Expr, BindError> {
         let folded = self.folded(parts);
         let column = folded.parts.last().cloned().unwrap_or_default();
+        let two_parts = folded.parts.len() == 2;
         let cols = match folded.parts.as_slice() {
             [name] => return self.find_bare(name, clause),
             [qualifier, _] => self.find_named(qualifier)?,
@@ -1710,7 +1724,28 @@ impl Binder<'_> {
             .get(folded.parts.len().saturating_sub(2))
             .cloned()
             .unwrap_or_default();
-        self.item_column(&cols, &qualifier, &column, clause)
+        let found = self.item_column(&cols, &qualifier, &column, clause);
+        match found {
+            // PG17's DETAIL when another item of that name in the statement
+            // has the column (`errorMissingColumn` scans the range table).
+            Err(BindError::QualifiedColumnNotFound { .. })
+                if two_parts && self.column_elsewhere(&qualifier, &column) =>
+            {
+                Err(BindError::QualifiedColumnUnreachable { qualifier, column })
+            }
+            other => other,
+        }
+    }
+
+    /// Whether an item named `qualifier` has the column: for `q.c` that the
+    /// item `q` lacks, the item is another one of that name, which the
+    /// reference cannot reach (§2.4).
+    fn column_elsewhere(&self, qualifier: &str, column: &str) -> bool {
+        self.levels.iter().any(|level| {
+            level.names.iter().any(|input| {
+                input.exposed == qualifier && input.cols.iter().any(|col| col.name == column)
+            })
+        })
     }
 
     /// `q.*`, `s.q.*` or `d.s.q.*`: the columns of the item a column reference

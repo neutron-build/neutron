@@ -172,6 +172,17 @@ pub enum BindError {
         /// The column, as written after §2.1.
         column: String,
     },
+    /// 42703 `column %s.%s does not exist`, DETAIL `There is a column named
+    /// "%s" in table "%s", but it cannot be referenced from this part of the
+    /// query.` (§2.4: the item has no such column, and another item of that
+    /// name in the statement has it).
+    #[error("column {qualifier}.{column} does not exist")]
+    QualifiedColumnUnreachable {
+        /// The item's exposed name.
+        qualifier: String,
+        /// The column, as written after §2.1.
+        column: String,
+    },
     /// 42703 `column "%s" of relation "%s" does not exist` (§3.8).
     #[error("column \"{column}\" of relation \"{relation}\" does not exist")]
     ColumnOfRelationNotFound {
@@ -188,6 +199,18 @@ pub enum BindError {
         /// `left` or `right`.
         side: &'static str,
     },
+    /// 42702 `common column name "%s" appears more than once in %s table`
+    /// (§2.4: a USING or NATURAL join's common column that one input repeats).
+    #[error("common column name \"{column}\" appears more than once in {side} table")]
+    CommonColumnRepeated {
+        /// The column.
+        column: String,
+        /// `left` or `right`.
+        side: &'static str,
+    },
+    /// 42701 `column name "%s" appears more than once in USING clause` (§2.4).
+    #[error("column name \"{0}\" appears more than once in USING clause")]
+    UsingColumnRepeated(String),
     /// 42702 `column reference "%s" is ambiguous` (§2.4).
     #[error("column reference \"{0}\" is ambiguous")]
     AmbiguousColumn(String),
@@ -437,10 +460,21 @@ impl BindError {
             | QualifiedColumnNotFound { .. }
             | ColumnOfRelationNotFound { .. }
             | UsingColumnMissing { .. } => (UNDEFINED_COLUMN, self.to_string(), None, None),
-            AmbiguousColumn(_) | AmbiguousOrderBy(_) | AmbiguousGroupBy(_) => {
-                (AMBIGUOUS_COLUMN, self.to_string(), None, None)
+            QualifiedColumnUnreachable { qualifier, column } => (
+                UNDEFINED_COLUMN,
+                self.to_string(),
+                Some(format!(
+                    "There is a column named \"{column}\" in table \"{qualifier}\", but it cannot be referenced from this part of the query."
+                )),
+                None,
+            ),
+            AmbiguousColumn(_)
+            | CommonColumnRepeated { .. }
+            | AmbiguousOrderBy(_)
+            | AmbiguousGroupBy(_) => (AMBIGUOUS_COLUMN, self.to_string(), None, None),
+            ColumnRepeated(_) | UsingColumnRepeated(_) => {
+                (DUPLICATE_COLUMN, self.to_string(), None, None)
             }
-            ColumnRepeated(_) => (DUPLICATE_COLUMN, self.to_string(), None, None),
             OrderByPosition(_) | GroupByPosition(_) | DistinctOrderBy | NoUniqueConstraint => {
                 (INVALID_COLUMN_REFERENCE, self.to_string(), None, None)
             }

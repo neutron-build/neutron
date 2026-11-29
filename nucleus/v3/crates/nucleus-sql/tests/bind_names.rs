@@ -112,9 +112,24 @@ fn t_bind_names() {
         ("postgres", DEFAULT_PATH, "SELECT t.a, u.a FROM t JOIN u USING (a)", Expect::Outputs(&[("a", "integer"), ("a", "integer")])),
         ("postgres", DEFAULT_PATH, "SELECT * FROM t JOIN u USING (d)", Expect::Err("42703", "column \"d\" specified in USING clause does not exist in left table", "", "")),
         ("postgres", DEFAULT_PATH, "SELECT * FROM t JOIN u USING (b)", Expect::Err("42703", "column \"b\" specified in USING clause does not exist in right table", "", "")),
+        // A USING column named again, and a common column an input repeats (§2.4 is silent on them; PG 17.11, observed): each column is looked up on the left, then on the right, and only then refused a second time.
+        ("postgres", DEFAULT_PATH, "SELECT * FROM t JOIN u USING (a, a)", Expect::Err("42701", "column name \"a\" appears more than once in USING clause", "", "")),
+        ("postgres", DEFAULT_PATH, "SELECT * FROM t JOIN u USING (a, zz, a)", Expect::Err("42703", "column \"zz\" specified in USING clause does not exist in left table", "", "")),
+        ("postgres", DEFAULT_PATH, "SELECT * FROM (SELECT 1 AS a, 2 AS a) x JOIN t USING (a)", Expect::Err("42702", "common column name \"a\" appears more than once in left table", "", "")),
+        ("postgres", DEFAULT_PATH, "SELECT * FROM t JOIN (SELECT 1 AS a, 2 AS a) x USING (a)", Expect::Err("42702", "common column name \"a\" appears more than once in right table", "", "")),
+        ("postgres", DEFAULT_PATH, "SELECT * FROM (t JOIN u ON true) NATURAL JOIN pt", Expect::Err("42702", "common column name \"a\" appears more than once in left table", "", "")),
+        ("postgres", DEFAULT_PATH, "SELECT * FROM pt NATURAL JOIN (t JOIN u ON true)", Expect::Err("42702", "common column name \"a\" appears more than once in right table", "", "")),
+        ("postgres", DEFAULT_PATH, "SELECT * FROM (t JOIN u ON true) JOIN pt USING (a)", Expect::Err("42702", "common column name \"a\" appears more than once in left table", "", "")),
+        // A NATURAL join's common columns are the left input's that the right has too: a name the left repeats and the right lacks is none (PG 17.11, observed).
+        ("postgres", DEFAULT_PATH, "SELECT * FROM (SELECT 1 AS a, 2 AS a) x NATURAL JOIN (SELECT 1 AS d) y", Expect::Outputs(&[("a", "integer"), ("a", "integer"), ("d", "integer")])),
+        ("postgres", DEFAULT_PATH, "SELECT * FROM (SELECT 1 AS d, 2 AS d) x NATURAL JOIN (SELECT 1 AS a) y", Expect::Outputs(&[("d", "integer"), ("d", "integer"), ("a", "integer")])),
         ("postgres", DEFAULT_PATH, "SELECT q.a FROM t", Expect::Err("42P01", "missing FROM-clause entry for table \"q\"", "", "")),
         ("postgres", DEFAULT_PATH, "SELECT t.a FROM t AS x", Expect::Err("42P01", "invalid reference to FROM-clause entry for table \"t\"", "", "Perhaps you meant to reference the table alias \"x\".")),
         ("postgres", DEFAULT_PATH, "SELECT t.zz FROM t", Expect::Err("42703", "column t.zz does not exist", "", "")),
+        // A column the item lacks but another item of that name has (§2.4 is silent on it; PG 17.11, observed).
+        ("postgres", DEFAULT_PATH, "SELECT (SELECT t.a FROM s2.t) FROM t", Expect::Err("42703", "column t.a does not exist", "There is a column named \"a\" in table \"t\", but it cannot be referenced from this part of the query.", "")),
+        ("postgres", DEFAULT_PATH, "SELECT (SELECT t.b FROM s2.t) FROM t", Expect::Err("42703", "column t.b does not exist", "There is a column named \"b\" in table \"t\", but it cannot be referenced from this part of the query.", "")),
+        ("postgres", DEFAULT_PATH, "SELECT (SELECT t.zz FROM s2.t) FROM t", Expect::Err("42703", "column t.zz does not exist", "", "")),
         ("postgres", DEFAULT_PATH, "SELECT * FROM t, (SELECT t.a) s", Expect::Err("42P01", "invalid reference to FROM-clause entry for table \"t\"", "There is an entry for table \"t\", but it cannot be referenced from this part of the query.", "To reference that table, you must mark this subquery with LATERAL.")),
         ("postgres", DEFAULT_PATH, "SELECT * FROM t NATURAL JOIN u", Expect::Outputs(&[("a", "integer"), ("b", "text"), ("c", "bigint"), ("d", "text")])),
         // §2.5 output column names.
