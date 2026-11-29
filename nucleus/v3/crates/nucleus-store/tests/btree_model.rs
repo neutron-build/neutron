@@ -1,0 +1,497 @@
+//! `insert` against a `BTreeMap` and the stable root (card A-4a-C, Work 7;
+//! S-STORE §15.1's rows I-TREE and I-ROOT-STABLE at A-4a; §6.1, §6.2, §6.3,
+//! §6.4, §9.1; A-0-F4): a proptest of mixed operations whose oracle is a
+//! `BTreeMap` driven by §6.1 and §9.1 alone; the T-COUPLING refusal, asserted
+//! on the structure; and three root splits under one root LPID.
+//!
+//! Every store is at 4096 bytes and fanout 4. No test waits on time. The
+//! proptest's seed is fixed, so a failure replays.
+//!
+//! Mutants: SPLIT-OFF-BY-ONE, SEP-NOT-UPDATED, COUPLING-EARLY-RELEASE,
+//! LEAF-SAFE-INNER-COST, RESERVE-OVER and ROOT-RESERVE-ONE (`tree_model_exact`,
+//! the last two through `leak_check`); G-ERR-AS-ROOT
+//! (`split_without_retained_ancestor_refused`); ROOT-MOVES and
+//! SPLIT-OFF-BY-ONE (`row_i_root_stable`).
+
+mod btree_support;
+
+use std::collections::BTreeMap;
+
+use btree_support::tomb as tombstone;
+use btree_support::{FANOUT, Steer, TreeFile, invalid, leak_check, live, pin, said, store, walk};
+use nucleus_store::StoreError;
+use nucleus_store::btree::{BTree, Inserted, TreeEvent};
+use nucleus_store::buf::{Hold, PageKey, Pool};
+use nucleus_store::entry;
+use nucleus_store::page;
+use nucleus_store::poison::Sqlstate;
+use proptest::prelude::*;
+use proptest::test_runner::{RngSeed, TestCaseError};
+
+/// How many user keys the model's space has.
+const KEYS: usize = 48;
+
+/// The ts the model gives an entry no insert can have: `get`'s and `seek_ge`'s
+/// "never inserted".
+const NEVER: u64 = 1 << 40;
+
+/// The model's user keys: 24 eight-byte counters, 12 keys with embedded
+/// zeros, and 12 keys of `K_MAX − 10 − j` bytes sharing a 200-byte prefix.
+fn user_key(i: usize) -> Result<Vec<u8>, StoreError> {
+    match i {
+        0..24 => Ok((i as u64).to_be_bytes().to_vec()),
+        24..36 => {
+            let n = u8::try_from(i - 24).map_err(|_| invalid("a key index"))?;
+            Ok(vec![0x00, n, 0x00, 0x00, n.wrapping_add(1), 0x00, 0x7A])
+        }
+        _ => {
+            let j = i - 36;
+            let tail = page::k_max(4096)
+                .checked_sub(10 + j + 201)
+                .ok_or_else(|| invalid("a key index"))?;
+            let mut k = vec![0x7F; 200];
+            // `j + 1`, never a zero byte: a zero would be escaped to two
+            // (§7.2) and the key would not be `K_MAX − 10 − j` bytes once
+            // encoded.
+            k.push(u8::try_from(j + 1).map_err(|_| invalid("a key index"))?);
+            k.extend(vec![0x01; tail]);
+            Ok(k)
+        }
+    }
+}
+
+/// One generated operation; the test resolves its indexes against its state.
+#[derive(Debug, Clone)]
+enum Op {
+    /// An insert into user key `key`: a tag-0 value of `vlen` random bytes
+    /// (`bytes`), a tombstone, or a provisional entry when the key holds none.
+    Insert {
+        /// The user key's index.
+        key: usize,
+        /// The value's random bytes.
+        bytes: Vec<u8>,
+        /// Whether this is a tombstone.
+        tomb: bool,
+        /// Whether to make it a provisional entry when the key holds none.
+        provisional: Option<bool>,
+    },
+    /// A re-insert of the `at`-th entry the tree holds.
+    ReInsert {
+        /// Which inserted entry, by position among them.
+        at: usize,
+    },
+    /// A `get` of an inserted entry or of one never inserted.
+    Get {
+        /// The user key's index.
+        key: usize,
+        /// Which inserted entry, by position; `None` for one never inserted.
+        at: Option<usize>,
+    },
+    /// A `seek_ge` from a prefix, an upper bound, an entry key or random bytes.
+    SeekGe {
+        /// The user key's index.
+        key: usize,
+        /// Which of the four forms.
+        form: u8,
+        /// Which inserted entry, by position, for the entry-key form.
+        at: usize,
+        /// The random bytes' seed.
+        bytes: Vec<u8>,
+    },
+    /// A `check`.
+    Check,
+}
+
+fn op() -> impl Strategy<Value = Op> {
+    let key = 0..KEYS;
+    prop_oneof![
+        5 => (
+            key.clone(),
+            proptest::collection::vec(any::<u8>(), 0..page::v_inline(4096) - 1),
+            any::<bool>(),
+            any::<bool>(),
+        )
+            .prop_map(|(key, bytes, tomb, provisional)| Op::Insert {
+                key,
+                bytes,
+                tomb,
+                provisional: Some(provisional),
+            }),
+        1 => (0..600usize).prop_map(|at| Op::ReInsert { at }),
+        2 => (key.clone(), prop_oneof![1 => Just(None), 1 => (0..600usize).prop_map(Some)])
+            .prop_map(|(key, at)| Op::Get { key, at }),
+        2 => (
+            key,
+            0u8..4,
+            0..600usize,
+            proptest::collection::vec(any::<u8>(), 0..40),
+        )
+            .prop_map(|(key, form, at, bytes)| Op::SeekGe {
+                key,
+                form,
+                at,
+                bytes,
+            }),
+        1 => Just(Op::Check),
+    ]
+}
+
+/// The model's state: the oracle and what the operations resolve against.
+struct Model {
+    /// The oracle: every entry's key to its value.
+    oracle: BTreeMap<Vec<u8>, Vec<u8>>,
+    /// The entry keys in insertion order.
+    inserted: Vec<Vec<u8>>,
+    /// The next ts of a strictly increasing counter.
+    next_ts: u64,
+}
+
+impl Model {
+    /// An empty model.
+    fn new() -> Model {
+        Model {
+            oracle: BTreeMap::new(),
+            inserted: Vec::new(),
+            next_ts: 1,
+        }
+    }
+
+    /// The `at`-th inserted entry's key, if there is one.
+    fn inserted_at(&self, at: usize) -> Option<Vec<u8>> {
+        self.inserted.get(at % self.inserted.len().max(1)).cloned()
+    }
+}
+
+/// The tree's shape as the model expects it: `check` passes, the walk equals
+/// the oracle, nothing leaks and the root is the LPID `create` returned.
+fn shape_holds(
+    pool: &Pool<TreeFile>,
+    tree: &BTree<'_, TreeFile>,
+    model: &Model,
+    original: u64,
+    at: usize,
+) -> Result<(), TestCaseError> {
+    let stats = tree
+        .check()
+        .map_err(|e| TestCaseError::fail(format!("op {at}: check failed: {e}")))?;
+    prop_assert!(stats.height >= 1, "op {at}: height {}", stats.height);
+    let got = walk(tree, model.oracle.len() + 1)
+        .map_err(|e| TestCaseError::fail(format!("op {at}: walk: {e}")))?;
+    let want: Vec<(Vec<u8>, Vec<u8>)> = model
+        .oracle
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    prop_assert_eq!(got, want, "op {}: the walk", at);
+    leak_check(pool, std::slice::from_ref(tree))
+        .map_err(|e| TestCaseError::fail(format!("op {at}: {e}")))?;
+    prop_assert_eq!(tree.root(), original, "op {}: the root LPID", at);
+    Ok(())
+}
+
+// `tree_model_exact` is a `proptest!` function; its doc is on the function.
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: 64,
+        rng_seed: RngSeed::Fixed(0x0A4A_0005),
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })]
+
+    /// §15.1's row I-TREE at A-4a (card A-4a-C, Work 7; S-STORE §6.1, §9.1): a
+    /// proptest of 64 cases against a `BTreeMap` oracle driven by §6.1 and §9.1
+    /// alone, on a store at 4096 bytes with 34 frames and fanout 4 and one tree
+    /// from `create`, 1 to 600 operations weighted `Insert` 5, `ReInsert` 1,
+    /// `Get` 2, `SeekGe` 2 and `Check` 1, with `w = 0`. Every 50 operations
+    /// and at the end the tree's shape holds.
+    #[test]
+    fn tree_model_exact(ops in proptest::collection::vec(op(), 1..=600)) {
+        let (_file, pool) = store(4096, 34, FANOUT, 1).map_err(|e| TestCaseError::fail(e.to_string()))?;
+        let tree = BTree::create(&pool).map_err(|e| TestCaseError::fail(e.to_string()))?;
+        let original = tree.root();
+        prop_assert_eq!(original, 1, "the first tree's root is LPID 1");
+        let mut model = Model::new();
+        for (at, op) in ops.iter().enumerate() {
+            match op {
+                Op::Insert { key, bytes, tomb, provisional } => {
+                    let user = user_key(key % KEYS).map_err(|e| TestCaseError::fail(e.to_string()))?;
+                    let provisional_key = entry::entry_key(&user, u64::MAX);
+                    let make_provisional = *provisional == Some(true)
+                        && !model.oracle.contains_key(&provisional_key);
+                    let (key, value) = if make_provisional {
+                        // A provisional tag-6 or tag-7 entry at the suffix
+                        // u64::MAX: 21 bytes of header, then the value for 6.
+                        let tag = if bytes.first().copied().unwrap_or(0) % 2 == 0 {
+                            entry::Tag::ProvLive
+                        } else {
+                            entry::Tag::ProvTombstone
+                        };
+                        let body = if tag == entry::Tag::ProvLive {
+                            let mut body = vec![0u8; 21];
+                            body.extend(bytes.iter().take(8));
+                            body
+                        } else {
+                            vec![0u8; 21]
+                        };
+                        (
+                            provisional_key,
+                            entry::encode_value(tag, &body).map_err(|e| TestCaseError::fail(e.to_string()))?,
+                        )
+                    } else {
+                        let ts = model.next_ts;
+                        model.next_ts += 1;
+                        let value = if *tomb {
+                            tombstone().map_err(|e| TestCaseError::fail(e.to_string()))?
+                        } else {
+                            live(bytes).map_err(|e| TestCaseError::fail(e.to_string()))?
+                        };
+                        (entry::entry_key(&user, ts), value)
+                    };
+                    prop_assert!(
+                        !model.oracle.contains_key(&key),
+                        "op {at}: the entry is fresh"
+                    );
+                    let out = tree.insert(&key, &value, 0);
+                    prop_assert!(
+                        matches!(out, Ok(Inserted::New)),
+                        "op {at}: insert: {:?}",
+                        out.map_err(said)
+                    );
+                    model.oracle.insert(key.clone(), value);
+                    model.inserted.push(key);
+                }
+                Op::ReInsert { at: pick } => {
+                    let Some(key) = model.inserted_at(*pick) else {
+                        continue;
+                    };
+                    let value = model.oracle.get(&key).cloned();
+                    prop_assert!(value.is_some(), "op {at}: an inserted entry");
+                    let out = tree.insert(&key, &value.unwrap_or_default(), 0);
+                    prop_assert!(
+                        matches!(out, Ok(Inserted::Identical)),
+                        "op {at}: re-insert: {:?}",
+                        out.map_err(said)
+                    );
+                }
+                Op::Get { key: ki, at: pick } => {
+                    let key = match pick {
+                        Some(at) => match model.inserted_at(*at) {
+                            Some(key) => key,
+                            None => continue,
+                        },
+                        None => entry::entry_key(
+                            &user_key(ki % KEYS).map_err(|e| TestCaseError::fail(e.to_string()))?,
+                            NEVER,
+                        ),
+                    };
+                    let got = tree.get(&key).map_err(|e| TestCaseError::fail(format!("op {at}: {e}")))?;
+                    prop_assert_eq!(got, model.oracle.get(&key).cloned(), "op {}: get", at);
+                }
+                Op::SeekGe { key: ki, form, at: pick, bytes } => {
+                    let user = user_key(ki % KEYS).map_err(|e| TestCaseError::fail(e.to_string()))?;
+                    let from = match form % 4 {
+                        0 => entry::prefix(&user),
+                        1 => entry::upper(&user),
+                        2 => match model.inserted_at(*pick) {
+                            Some(key) => key,
+                            None => continue,
+                        },
+                        _ => bytes.clone(),
+                    };
+                    let got = tree.seek_ge(&from).map_err(|e| TestCaseError::fail(format!("op {at}: {e}")))?;
+                    let want = model
+                        .oracle
+                        .range(from.clone()..)
+                        .next()
+                        .map(|(k, v)| (k.clone(), v.clone()));
+                    prop_assert_eq!(got, want, "op {}: seek_ge from {:?}", at, from);
+                }
+                Op::Check => {
+                    tree.check().map_err(|e| TestCaseError::fail(format!("op {at}: check failed: {e}")))?;
+                }
+            }
+            if (at + 1) % 50 == 0 {
+                shape_holds(&pool, &tree, &model, original, at)?;
+            }
+        }
+        shape_holds(&pool, &tree, &model, original, ops.len())?;
+    }
+}
+
+/// A counter as `n` bytes that are never zero (a zero byte of a user key is
+/// escaped to two, §7.2, and the key would not be the length the fixture
+/// wants): its digits in base 255, each from 1, most significant first, so
+/// ascending in the counter.
+fn counter_bytes(i: u64, n: usize) -> Result<Vec<u8>, StoreError> {
+    let mut digits = Vec::with_capacity(n);
+    let mut rest = i;
+    for _ in 0..n {
+        digits.insert(
+            0,
+            u8::try_from(rest % 255 + 1).map_err(|_| invalid("a counter"))?,
+        );
+        rest /= 255;
+    }
+    if rest != 0 {
+        return Err(invalid("a counter past its bytes"));
+    }
+    Ok(digits)
+}
+
+/// A maximum cell at 8192 bytes for user key `prefix ‖ padding`: a
+/// `K_MAX`-byte entry key (a 2-byte counter padded with a constant byte) and
+/// a `V_INLINE`-byte value.
+fn max_cell_8k(counter: [u8; 2]) -> Result<(Vec<u8>, Vec<u8>), StoreError> {
+    let mut user = counter.to_vec();
+    user.resize(page::k_max(8192) - 10, 0xA5);
+    let value = live(&vec![0u8; page::v_inline(8192) - 1])?;
+    Ok((entry::entry_key(&user, 5), value))
+}
+
+/// The T-COUPLING pin (A-0-F4: the structure, not a message; card A-4a-C,
+/// Work 7; §6.2: a split never reaches past its retained path). Ascending
+/// inserts of maximum cells at 8192 bytes go on until the tree is two levels
+/// high and its right-most leaf, read through the pool, is not safe
+/// (`page::is_safe` false). Then `insert_early_release`, the seed's test hook
+/// that reports every child safe, inserts a key that routes to that leaf: the
+/// leaf splits and the plan finds no retained parent, an engine invariant
+/// violation (XX000) that poisons the store, with no `FirstMutation` for it.
+/// If that leaf had room the insert would succeed and this test fail. Mutants
+/// G-ERR-AS-ROOT, COUPLING-EARLY-RELEASE.
+#[test]
+fn split_without_retained_ancestor_refused() {
+    let (_file, pool) = store(8192, 34, FANOUT, 1).expect("a store");
+    let tree = BTree::create(&pool).expect("a tree");
+    let mut inserted = 0usize;
+    let mut ready = false;
+    for i in 0..64u16 {
+        let counter: [u8; 2] = counter_bytes(u64::from(i), 2)
+            .expect("a counter")
+            .try_into()
+            .expect("two bytes");
+        let (key, value) = max_cell_8k(counter).expect("a maximum cell");
+        assert!(
+            matches!(tree.insert(&key, &value, 0), Ok(Inserted::New)),
+            "the coupled insert {i}"
+        );
+        inserted += 1;
+        let stats = tree.check().expect("the tree checks");
+        if stats.height < 2 {
+            continue;
+        }
+        // The root's right child, read through the pool.
+        let p = pin(&pool, PageKey::Lpid(tree.root()), &Hold::nothing()).expect("the root pinned");
+        let g = p.latch_shared().expect("the root latched");
+        let right = page::right_child(&g).expect("the right child").0;
+        drop(g);
+        drop(p);
+        let p = pin(&pool, PageKey::Lpid(right), &Hold::nothing()).expect("the right leaf pinned");
+        let g = p.latch_shared().expect("the right leaf latched");
+        let safe = page::is_safe(&g).expect("is_safe");
+        drop(g);
+        drop(p);
+        if !safe {
+            ready = true;
+            break;
+        }
+    }
+    assert!(
+        ready,
+        "no two-level tree with an unsafe right-most leaf in 64 inserts"
+    );
+    assert!(inserted >= 6, "the fixture's shape: {inserted} inserts");
+    let steer = Steer::new();
+    steer.restart_budget(8);
+    let tree = tree.with_hook(steer.hook());
+    let before = steer.log().len();
+    let (key, value) = max_cell_8k([0xFF, 0xF0]).expect("the cell that routes right");
+    let err = tree
+        .insert_early_release(&key, &value, 0)
+        .expect_err("a split with no retained ancestor");
+    assert_eq!(err.sqlstate(), Sqlstate::InternalError, "{err:?}");
+    let later = steer.log()[before..].to_vec();
+    assert!(
+        !later.iter().any(|e| matches!(e, TreeEvent::FirstMutation)),
+        "the refused insert mutated: {later:?}"
+    );
+    assert_eq!(pool.poison().class(), Some(Sqlstate::InternalError));
+    let got = tree.get(&key).expect_err("get on a stopped store");
+    assert!(
+        matches!(got, StoreError::Stopped(Sqlstate::InternalError)),
+        "{got:?}"
+    );
+}
+
+/// §15.1's row I-ROOT-STABLE at A-4a (card A-4a-C, Work 7; S-STORE §6.3: "A
+/// tree's root LPID is fixed when the tree is created and never changes";
+/// "Root split: move the root's cells into two new pages and rewrite the root
+/// as an inner page with two children"). At 4096 bytes, maximum cells whose
+/// user keys share all but their last 4 bytes (a big-endian counter,
+/// ascending), so separators are long, are inserted until three root splits
+/// (height 4), at most 20,000 of them; after each insert that fired one the
+/// root is the original LPID, a descent from that LPID reads every inserted
+/// entry, and `check` passes. Mutant ROOT-MOVES.
+#[test]
+fn row_i_root_stable() {
+    let (_file, pool) = store(4096, 34, FANOUT, 1).expect("a store");
+    let steer = Steer::new();
+    steer.restart_budget(1_000_000);
+    let tree = BTree::create_with_hook(&pool, steer.hook()).expect("a tree");
+    let original = tree.root();
+    let k_len = page::k_max(4096) - 10;
+    let value = live(&vec![0u8; page::v_inline(4096) - 1]).expect("a maximum value");
+    let mut splits = 0usize;
+    let mut seen = 0usize;
+    let mut done = false;
+    for i in 0..20_000u64 {
+        if done {
+            break;
+        }
+        let mut user = vec![0x41; k_len - 4];
+        user.extend(counter_bytes(i, 4).expect("a counter"));
+        let key = entry::entry_key(&user, 5);
+        assert_eq!(key.len(), page::k_max(4096), "a maximum cell's key");
+        assert!(
+            matches!(tree.insert(&key, &value, 0), Ok(Inserted::New)),
+            "insert {i}"
+        );
+        let fired = steer
+            .log()
+            .iter()
+            .skip(seen)
+            .filter(|e| matches!(e, TreeEvent::RootSplit { .. }))
+            .count();
+        seen = steer.log().len();
+        if fired > 0 {
+            splits += fired;
+            assert_eq!(fired, 1, "one root split per insert, at {i}");
+            assert_eq!(tree.root(), original, "the root LPID after split {splits}");
+            let stats = tree.check().expect("the tree checks after a root split");
+            assert_eq!(stats.height, splits + 1, "the height after split {splits}");
+            // A descent from the original LPID reads every inserted entry.
+            let from_original = BTree::at(&pool, original);
+            for j in 0..=i {
+                let mut user = vec![0x41; k_len - 4];
+                user.extend(counter_bytes(j, 4).expect("a counter"));
+                let want = entry::entry_key(&user, 5);
+                assert_eq!(
+                    from_original
+                        .get(&want)
+                        .expect("a get from the original root"),
+                    Some(value.clone()),
+                    "entry {j} after split {splits}"
+                );
+            }
+            if splits == 3 {
+                leak_check(&pool, std::slice::from_ref(&tree)).expect("no leak");
+                done = true;
+            }
+        }
+    }
+    assert_eq!(splits, 3, "three root splits in 20,000 inserts");
+    assert_eq!(
+        tree.check().expect("the tree checks").height,
+        4,
+        "height 4 after three"
+    );
+}

@@ -261,11 +261,18 @@ pub(crate) fn make<H: File, P: Primitives>(
         root_split: false,
         height: leaf.depth,
     };
-    if path.len() == 1 {
+    if leaf.depth == 1 {
         // The leaf is the root: §6.3's root split, two new pages.
         plan.kinds.push(PageKind::Leaf);
         plan.kinds.push(PageKind::Leaf);
         plan.root_split = true;
+    } else if path.len() == 1 {
+        // 3. Past the retained path: the leaf's parent is not retained
+        // (the test hook's shape, or a coupling bug), and no page above
+        // the leaf can be changed.
+        return Err(internal(
+            "T-COUPLING: a split reached a page with no retained parent (S-STORE §6.2)",
+        ));
     } else {
         plan.kinds.push(PageKind::Leaf);
         // 2. Upward: each retained ancestor from the leaf's parent, with
