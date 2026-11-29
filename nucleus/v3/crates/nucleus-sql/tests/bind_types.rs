@@ -9,7 +9,7 @@
 mod support;
 
 use nucleus_sql::{Head, SetExpr};
-use support::{bind, bind_with, outputs, run, Expect, MemCatalog, DEFAULT_PATH};
+use support::{DEFAULT_PATH, Expect, MemCatalog, bind, bind_with, outputs, run};
 
 const T: &str = "text";
 const I: &str = "integer";
@@ -123,17 +123,36 @@ fn t_bind_types() {
 
     // §3.1: the WARNINGs of a precision past 6.
     for (sql, message, ty) in [
-        ("SELECT '00:00:00'::time(7)", "TIME(7) precision reduced to maximum allowed, 6", "time(6) without time zone"),
-        ("SELECT '2024-01-01'::timestamp(7)", "TIMESTAMP(7) precision reduced to maximum allowed, 6", "timestamp(6) without time zone"),
-        ("SELECT '2024-01-01'::timestamptz(7)", "TIMESTAMP(7) WITH TIME ZONE precision reduced to maximum allowed, 6", "timestamp(6) with time zone"),
-        ("SELECT '1 day'::interval(7)", "INTERVAL(7) precision reduced to maximum allowed, 6", "interval(6)"),
+        (
+            "SELECT '00:00:00'::time(7)",
+            "TIME(7) precision reduced to maximum allowed, 6",
+            "time(6) without time zone",
+        ),
+        (
+            "SELECT '2024-01-01'::timestamp(7)",
+            "TIMESTAMP(7) precision reduced to maximum allowed, 6",
+            "timestamp(6) without time zone",
+        ),
+        (
+            "SELECT '2024-01-01'::timestamptz(7)",
+            "TIMESTAMP(7) WITH TIME ZONE precision reduced to maximum allowed, 6",
+            "timestamp(6) with time zone",
+        ),
+        (
+            "SELECT '1 day'::interval(7)",
+            "INTERVAL(7) precision reduced to maximum allowed, 6",
+            "interval(6)",
+        ),
     ] {
         let s = bind(&c, "postgres", DEFAULT_PATH, sql).unwrap();
         assert_eq!(s.notices.len(), 1, "{sql}");
         assert_eq!(s.notices[0].sqlstate, "22023", "{sql}");
         assert_eq!(s.notices[0].message, message, "{sql}");
         assert_eq!(outputs(&s)[0].1, ty, "{sql}");
-        assert!(matches!(s.notices[0].severity, nucleus_sql::Severity::Warning));
+        assert!(matches!(
+            s.notices[0].severity,
+            nucleus_sql::Severity::Warning
+        ));
     }
 
     // §3.4: the length-coercion nodes.
@@ -144,9 +163,17 @@ fn t_bind_types() {
         let expr = &values.rows[0][0];
         (&expr.head, &expr.args[0])
     }
-    let s = bind(&c, "postgres", DEFAULT_PATH, "INSERT INTO tv(v) VALUES ('abcd')").unwrap();
+    let s = bind(
+        &c,
+        "postgres",
+        DEFAULT_PATH,
+        "INSERT INTO tv(v) VALUES ('abcd')",
+    )
+    .unwrap();
     let (head, arg) = node(&s);
-    let Head::LengthCoercion { function, explicit } = head else { panic!("{head:?}") };
+    let Head::LengthCoercion { function, explicit } = head else {
+        panic!("{head:?}")
+    };
     assert_eq!(function.name, "varchar");
     assert!(!*explicit);
     let values = match &s.query.as_ref().unwrap().body {
@@ -154,7 +181,9 @@ fn t_bind_types() {
         _ => panic!(),
     };
     assert_eq!(values.outputs[0].r#type.typmod, 7);
-    let Head::Const { text } = &arg.head else { panic!("{arg:?}") };
+    let Head::Const { text } = &arg.head else {
+        panic!("{arg:?}")
+    };
     assert_eq!(text.as_deref(), Some("abcd"));
     assert_eq!((arg.ty.oid, arg.ty.typmod), (1043, -1));
     let s = bind(&c, "postgres", DEFAULT_PATH, "SELECT 'abcdef'::varchar(3)").unwrap();
@@ -164,13 +193,23 @@ fn t_bind_types() {
         SetExpr::Select(select) => select,
         _ => panic!(),
     };
-    let Head::LengthCoercion { function, explicit } = &select.select_list[0].expr.head else { panic!() };
+    let Head::LengthCoercion { function, explicit } = &select.select_list[0].expr.head else {
+        panic!()
+    };
     assert_eq!(function.name, "varchar");
     assert!(explicit);
     assert_eq!(select.select_list[0].expr.args[0].ty.typmod, -1);
-    let s = bind(&c, "postgres", DEFAULT_PATH, "INSERT INTO tv(n) VALUES (1234.567)").unwrap();
+    let s = bind(
+        &c,
+        "postgres",
+        DEFAULT_PATH,
+        "INSERT INTO tv(n) VALUES (1234.567)",
+    )
+    .unwrap();
     let (head, arg) = node(&s);
-    let Head::LengthCoercion { function, explicit } = head else { panic!("{head:?}") };
+    let Head::LengthCoercion { function, explicit } = head else {
+        panic!("{head:?}")
+    };
     assert_eq!(function.name, "numeric");
     assert!(!*explicit);
     assert_eq!(s.insert.as_ref().unwrap().columns, vec![2]);
@@ -180,13 +219,25 @@ fn t_bind_types() {
     };
     assert_eq!(values.outputs[0].r#type.typmod, 327686);
     assert_eq!(arg.ty.typmod, -1);
-    let s = bind(&c, "postgres", DEFAULT_PATH, "SELECT '1 day 02:03:04.5678'::interval(1)").unwrap();
-    assert_eq!(s.query.as_ref().unwrap().outputs[0].r#type.typmod, 2147418113);
+    let s = bind(
+        &c,
+        "postgres",
+        DEFAULT_PATH,
+        "SELECT '1 day 02:03:04.5678'::interval(1)",
+    )
+    .unwrap();
+    assert_eq!(
+        s.query.as_ref().unwrap().outputs[0].r#type.typmod,
+        2147418113
+    );
     let select = match &s.query.as_ref().unwrap().body {
         SetExpr::Select(select) => select,
         _ => panic!(),
     };
-    assert!(matches!(select.select_list[0].expr.head, Head::Const { .. }));
+    assert!(matches!(
+        select.select_list[0].expr.head,
+        Head::Const { .. }
+    ));
 
     // The three PREPARE statements: the statement each prepares binds.
     for sql in [
@@ -199,6 +250,13 @@ fn t_bind_types() {
 
     // A parameter coerced to a column with a typmod takes the column's type
     // and the length-coercion node.
-    let s = bind_with(&c, "postgres", DEFAULT_PATH, "INSERT INTO tv(v) VALUES ($1)", &[]).unwrap();
+    let s = bind_with(
+        &c,
+        "postgres",
+        DEFAULT_PATH,
+        "INSERT INTO tv(v) VALUES ($1)",
+        &[],
+    )
+    .unwrap();
     assert_eq!(s.param_types, vec![1043]);
 }

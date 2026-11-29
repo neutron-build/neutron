@@ -83,9 +83,16 @@ impl Binder<'_> {
         if insert.source.is_none() {
             default_values = true;
         } else if let Some(values) = values_ast {
-            width = values.rows.first().map(|row| row.content.len()).unwrap_or(0);
+            width = values
+                .rows
+                .first()
+                .map(|row| row.content.len())
+                .unwrap_or(0);
         } else {
-            let source = insert.source.as_ref().ok_or(BindError::NoStatement(usize::MAX))?;
+            let source = insert
+                .source
+                .as_ref()
+                .ok_or(BindError::NoStatement(usize::MAX))?;
             self.barriers.push(self.level());
             let bound = self.bind_query(source);
             self.barriers.pop();
@@ -115,7 +122,10 @@ impl Binder<'_> {
             .iter()
             .map(|attno| {
                 let column = columns.iter().find(|c| c.attno == *attno);
-                (column.map(|c| c.r#type).unwrap_or_else(types::unknown), column.map(|c| c.name.clone()).unwrap_or_default())
+                (
+                    column.map(|c| c.r#type).unwrap_or_else(types::unknown),
+                    column.map(|c| c.name.clone()).unwrap_or_default(),
+                )
             })
             .collect();
         if let Some(values) = values_ast {
@@ -137,10 +147,18 @@ impl Binder<'_> {
             }
             let outputs: Vec<OutputColumn> = targets
                 .iter()
-                .map(|(ty, name)| OutputColumn { name: name.clone(), r#type: *ty, relation: None, attno: None })
+                .map(|(ty, name)| OutputColumn {
+                    name: name.clone(),
+                    r#type: *ty,
+                    relation: None,
+                    attno: None,
+                })
                 .collect();
             query = Some(crate::statement::BoundQuery {
-                body: crate::statement::SetExpr::Values(crate::statement::BoundValues { rows, outputs: outputs.clone() }),
+                body: crate::statement::SetExpr::Values(crate::statement::BoundValues {
+                    rows,
+                    outputs: outputs.clone(),
+                }),
                 outputs,
                 order_by: Vec::new(),
                 limit: None,
@@ -175,12 +193,23 @@ impl Binder<'_> {
     /// One value of a VALUES row (§3.8): `DEFAULT` is the column's default;
     /// anything else is bound and coerced to the column's type and typmod in
     /// assignment context.
-    fn bind_insert_value(&mut self, expr: &sqlparser::ast::Expr, ty: PgType, column: &str) -> Result<Expr, BindError> {
+    fn bind_insert_value(
+        &mut self,
+        expr: &sqlparser::ast::Expr,
+        ty: PgType,
+        column: &str,
+    ) -> Result<Expr, BindError> {
         if is_default(expr) {
             return Ok(Expr::leaf(ty, Head::Default));
         }
         let bound = self.bind_expr(expr, Clause::Values)?;
-        coerce::coerce(self, bound, ty, Context::Assignment, &Failure::Column(column.to_owned()))
+        coerce::coerce(
+            self,
+            bound,
+            ty,
+            Context::Assignment,
+            &Failure::Column(column.to_owned()),
+        )
     }
 
     /// ON CONFLICT (§3.8).

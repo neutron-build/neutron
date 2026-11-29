@@ -1134,9 +1134,10 @@ pub(crate) fn output_name(
         AExpr::TypedString(typed) => Some(type_word(&typed.data_type)),
         AExpr::Interval(_) => Some("interval".to_owned()),
         // A parameter gives its own text.
-        AExpr::Value(sqlparser::ast::ValueWithSpan { value: sqlparser::ast::Value::Placeholder(text), .. }) => {
-            Some(text.clone())
-        }
+        AExpr::Value(sqlparser::ast::ValueWithSpan {
+            value: sqlparser::ast::Value::Placeholder(text),
+            ..
+        }) => Some(text.clone()),
         // A scalar subquery of one output column takes that column's name.
         AExpr::Subquery(query) => match query.body.as_ref() {
             sqlparser::ast::SetExpr::Select(inner) if inner.projection.len() == 1 => {
@@ -1154,5 +1155,9 @@ pub(crate) fn output_name(
 /// as written (PG17's `FigureColname`).
 fn type_word(data_type: &DataType) -> String {
     let word = types::written_word(data_type);
-    if word.is_empty() { "?column?".to_owned() } else { word }
+    if word.is_empty() {
+        "?column?".to_owned()
+    } else {
+        word
+    }
 }

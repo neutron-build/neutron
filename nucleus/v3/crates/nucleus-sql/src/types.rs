@@ -369,16 +369,27 @@ pub fn format_type(ty: PgType) -> String {
     if let Some(elem) = array_element(ty.oid) {
         return format!("{}[]", scalar_row(elem).map(|t| t.name).unwrap_or(""));
     }
-    let Some(t) = TYPES.iter().chain(OUTSIDE_TYPES.iter()).find(|t| t.oid == ty.oid) else {
+    let Some(t) = TYPES
+        .iter()
+        .chain(OUTSIDE_TYPES.iter())
+        .find(|t| t.oid == ty.oid)
+    else {
         return format!("<{}>", ty.oid);
     };
     let has_zone = matches!(ty.oid, TIME | TIMESTAMP | TIMESTAMPTZ | 1266);
     let zone = if has_zone {
-        if t.name.ends_with(" with time zone") { " with time zone" } else { " without time zone" }
+        if t.name.ends_with(" with time zone") {
+            " with time zone"
+        } else {
+            " without time zone"
+        }
     } else {
         ""
     };
-    let name = t.name.trim_end_matches(" without time zone").trim_end_matches(" with time zone");
+    let name = t
+        .name
+        .trim_end_matches(" without time zone")
+        .trim_end_matches(" with time zone");
     // PG17 prints a written precision of time types between the keywords and the zone.
     let typmod = if ty.typmod >= 0 && matches!(ty.oid, TIME | TIMESTAMP | TIMESTAMPTZ | 1266) {
         format!("({})", ty.typmod)
@@ -1189,7 +1200,11 @@ fn array_element_word(def: &sqlparser::ast::ArrayElemTypeDef) -> &DataType {
     use sqlparser::ast::ArrayElemTypeDef::*;
     match def {
         None => unreachable!("the surface pass admits an array only with an element type"),
-        AngleBracket(elem) | SquareBracket(elem, _) | Parenthesis(elem) | ParenthesisNotNull(elem) | Qualified(elem, _) => elem,
+        AngleBracket(elem)
+        | SquareBracket(elem, _)
+        | Parenthesis(elem)
+        | ParenthesisNotNull(elem)
+        | Qualified(elem, _) => elem,
     }
 }
 

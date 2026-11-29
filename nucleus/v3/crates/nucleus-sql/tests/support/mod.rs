@@ -29,8 +29,8 @@
 use std::collections::HashMap;
 
 use nucleus_sql::{
-    CastContext, CastRow, Catalog, CatalogId, Column, Const, FuncRef, FunctionRow, InputError, Object, PgType,
-    Privilege, Relation, RelationKind, SchemaId, TypeRow,
+    CastContext, CastRow, Catalog, CatalogId, Column, Const, FuncRef, FunctionRow, InputError,
+    Object, PgType, Privilege, Relation, RelationKind, SchemaId, TypeRow,
 };
 
 /// The committed rows, as the author extracted them.
@@ -122,7 +122,13 @@ fn type_by_regtype(name: &str) -> Option<u32> {
             return other
                 .strip_suffix("[]")
                 .and_then(|elem| type_by_regtype(elem))
-                .map(|elem| TYPE_ARRAYS.iter().find(|(e, _)| *e == elem).map(|(_, a)| *a).unwrap_or(0));
+                .map(|elem| {
+                    TYPE_ARRAYS
+                        .iter()
+                        .find(|(e, _)| *e == elem)
+                        .map(|(_, a)| *a)
+                        .unwrap_or(0)
+                });
         }
     })
 }
@@ -163,14 +169,23 @@ fn type_rows() -> Vec<TypeRow> {
         }
     }
     for (oid, array_oid, category) in [(1042u32, 1014u32, 'S'), (19, 1003, 'S'), (26, 1028, 'N')] {
-        rows.push(TypeRow { oid, array_oid, category, preferred: false });
+        rows.push(TypeRow {
+            oid,
+            array_oid,
+            category,
+            preferred: false,
+        });
     }
     rows
 }
 
 /// A cast row names its types as `pg_type.typname` spells them.
 fn type_by_typname(name: &str) -> u32 {
-    TYPE_NAMES.iter().find(|(oid, n)| *n == name).map(|(oid, _)| *oid).unwrap_or_else(|| panic!("typname {name}"))
+    TYPE_NAMES
+        .iter()
+        .find(|(oid, n)| *n == name)
+        .map(|(oid, _)| *oid)
+        .unwrap_or_else(|| panic!("typname {name}"))
 }
 
 /// Split a function text such as `"numeric"(numeric,integer)` into its name
@@ -182,7 +197,10 @@ fn parse_function(text: &str) -> Option<(String, Vec<u32>)> {
     let args = if args_text.trim().is_empty() {
         Vec::new()
     } else {
-        args_text.split(',').map(|a| type_by_regtype(a)).collect::<Option<Vec<_>>>()?
+        args_text
+            .split(',')
+            .map(|a| type_by_regtype(a))
+            .collect::<Option<Vec<_>>>()?
     };
     Some((name, args))
 }
@@ -201,7 +219,13 @@ impl MemCatalog {
             usage: HashMap::new(),
             version: 1,
         };
-        for (name, id) in [("public", PUBLIC), ("s2", S2), ("ps", PS), ("r2", R2), ("pg_catalog", PG_CATALOG)] {
+        for (name, id) in [
+            ("public", PUBLIC),
+            ("s2", S2),
+            ("ps", PS),
+            ("r2", R2),
+            ("pg_catalog", PG_CATALOG),
+        ] {
             catalog.schemas.push((name, SchemaId(id)));
         }
         // The committed rows.
@@ -213,7 +237,10 @@ impl MemCatalog {
                 let args: Vec<u32> = if f[5].is_empty() {
                     Vec::new()
                 } else {
-                    f[5].split(',').map(|a| type_by_regtype(a)).collect::<Option<Vec<_>>>().unwrap()
+                    f[5].split(',')
+                        .map(|a| type_by_regtype(a))
+                        .collect::<Option<Vec<_>>>()
+                        .unwrap()
                 };
                 let polymorphic = args.iter().any(|a| nucleus_sql::types::is_polymorphic(*a));
                 functions.push((
@@ -225,17 +252,20 @@ impl MemCatalog {
                         result: type_by_regtype(f[6]).unwrap(),
                         aggregate: f[3] == "a",
                         polymorphic,
-                        variadic: if f[7] == "-" { None } else { type_by_regtype(f[7]) },
+                        variadic: if f[7] == "-" {
+                            None
+                        } else {
+                            type_by_regtype(f[7])
+                        },
                         has_defaults: f[8] == "true",
                     },
                 ));
             }
         }
         // The zero-argument rows the extraction lost (this module's doc).
-        for (oid, name, result, aggregate) in [
-            (1299u64, "now", 1184u32, false),
-            (2140, "count", 20, true),
-        ] {
+        for (oid, name, result, aggregate) in
+            [(1299u64, "now", 1184u32, false), (2140, "count", 20, true)]
+        {
             functions.push((
                 SchemaId(PG_CATALOG),
                 FunctionRow {
@@ -257,7 +287,10 @@ impl MemCatalog {
                 let f: Vec<&str> = rest.split('\t').collect();
                 let arity = if f[3] == "b" { 2 } else { 1 };
                 let (left, right) = if f[3] == "b" {
-                    (Some(type_by_regtype(f[4]).unwrap()), type_by_regtype(f[5]).unwrap())
+                    (
+                        Some(type_by_regtype(f[4]).unwrap()),
+                        type_by_regtype(f[5]).unwrap(),
+                    )
                 } else {
                     (None, type_by_regtype(f[5]).unwrap())
                 };
@@ -277,7 +310,11 @@ impl MemCatalog {
             } else if let Some(rest) = line.strip_prefix("cast\t") {
                 // cast: source, target, context, method, function.
                 let f: Vec<&str> = rest.split('\t').collect();
-                let function = if f[4] == "-" { None } else { Some(catalog.function_ref(f[4])) };
+                let function = if f[4] == "-" {
+                    None
+                } else {
+                    Some(catalog.function_ref(f[4]))
+                };
                 catalog.casts.insert(
                     (type_by_typname(f[0]), type_by_typname(f[1])),
                     CastRow {
@@ -305,17 +342,33 @@ impl MemCatalog {
         for (schema, row) in &self.functions {
             let _ = schema;
             if row.name == name && row.args == args {
-                return FuncRef { id: row.id, name: row.name.clone() };
+                return FuncRef {
+                    id: row.id,
+                    name: row.name.clone(),
+                };
             }
         }
         panic!("no function row for {text}");
     }
 
-    fn add_relation(&mut self, schema: u64, name: &str, kind: RelationKind, columns: Vec<Column>, unique_sets: Vec<Vec<u16>>) {
-        let id = CatalogId(70_000 + self.relations.values().map(|v| v.len() as u64).sum::<u64>() + 1);
+    fn add_relation(
+        &mut self,
+        schema: u64,
+        name: &str,
+        kind: RelationKind,
+        columns: Vec<Column>,
+        unique_sets: Vec<Vec<u16>>,
+    ) {
+        let id =
+            CatalogId(70_000 + self.relations.values().map(|v| v.len() as u64).sum::<u64>() + 1);
         self.relations.entry(SchemaId(schema)).or_default().push((
             name.to_owned(),
-            Relation { id, kind, columns, unique_sets },
+            Relation {
+                id,
+                kind,
+                columns,
+                unique_sets,
+            },
         ));
     }
 
@@ -324,9 +377,30 @@ impl MemCatalog {
         let int4 = || PgType::bare(23);
         let text = || PgType::bare(25);
         let int8 = || PgType::bare(20);
-        let col = |attno: u16, name: &str, ty: PgType| Column { attno, name: name.to_owned(), r#type: ty, has_default: false };
-        self.add_relation(PUBLIC, "t", RelationKind::Table, vec![col(1, "a", int4()), col(2, "b", text()), col(3, "c", int8())], vec![vec![1]]);
-        self.add_relation(PUBLIC, "u", RelationKind::Table, vec![col(1, "a", int4()), col(2, "d", text())], Vec::new());
+        let col = |attno: u16, name: &str, ty: PgType| Column {
+            attno,
+            name: name.to_owned(),
+            r#type: ty,
+            has_default: false,
+        };
+        self.add_relation(
+            PUBLIC,
+            "t",
+            RelationKind::Table,
+            vec![
+                col(1, "a", int4()),
+                col(2, "b", text()),
+                col(3, "c", int8()),
+            ],
+            vec![vec![1]],
+        );
+        self.add_relation(
+            PUBLIC,
+            "u",
+            RelationKind::Table,
+            vec![col(1, "a", int4()), col(2, "d", text())],
+            Vec::new(),
+        );
         self.add_relation(
             PUBLIC,
             "tv",
@@ -339,17 +413,77 @@ impl MemCatalog {
             ],
             Vec::new(),
         );
-        self.add_relation(PUBLIC, "pt", RelationKind::Table, vec![col(1, "a", int4()), col(2, "b", int4())], Vec::new());
-        self.add_relation(PUBLIC, "cp", RelationKind::Table, vec![col(1, "a", int4()), col(2, "b", int4())], Vec::new());
-        self.add_relation(PUBLIC, "np", RelationKind::Table, vec![col(1, "a", int4())], Vec::new());
-        self.add_relation(PUBLIC, "t2", RelationKind::Table, vec![col(1, "a", int4())], Vec::new());
-        self.add_relation(PUBLIC, "pv", RelationKind::View, vec![col(1, "a", int4())], Vec::new());
+        self.add_relation(
+            PUBLIC,
+            "pt",
+            RelationKind::Table,
+            vec![col(1, "a", int4()), col(2, "b", int4())],
+            Vec::new(),
+        );
+        self.add_relation(
+            PUBLIC,
+            "cp",
+            RelationKind::Table,
+            vec![col(1, "a", int4()), col(2, "b", int4())],
+            Vec::new(),
+        );
+        self.add_relation(
+            PUBLIC,
+            "np",
+            RelationKind::Table,
+            vec![col(1, "a", int4())],
+            Vec::new(),
+        );
+        self.add_relation(
+            PUBLIC,
+            "t2",
+            RelationKind::Table,
+            vec![col(1, "a", int4())],
+            Vec::new(),
+        );
+        self.add_relation(
+            PUBLIC,
+            "pv",
+            RelationKind::View,
+            vec![col(1, "a", int4())],
+            Vec::new(),
+        );
         self.add_relation(PUBLIC, "sq", RelationKind::Sequence, Vec::new(), Vec::new());
-        self.add_relation(S2, "t", RelationKind::Table, vec![col(1, "x", int4())], Vec::new());
-        self.add_relation(S2, "only2", RelationKind::Table, vec![col(1, "y", int4())], Vec::new());
-        self.add_relation(S2, "t2", RelationKind::Table, vec![col(1, "a", int4())], Vec::new());
-        self.add_relation(PS, "x", RelationKind::Table, vec![col(1, "a", int4())], Vec::new());
-        self.add_relation(R2, "t2", RelationKind::Table, vec![col(1, "a", int4())], Vec::new());
+        self.add_relation(
+            S2,
+            "t",
+            RelationKind::Table,
+            vec![col(1, "x", int4())],
+            Vec::new(),
+        );
+        self.add_relation(
+            S2,
+            "only2",
+            RelationKind::Table,
+            vec![col(1, "y", int4())],
+            Vec::new(),
+        );
+        self.add_relation(
+            S2,
+            "t2",
+            RelationKind::Table,
+            vec![col(1, "a", int4())],
+            Vec::new(),
+        );
+        self.add_relation(
+            PS,
+            "x",
+            RelationKind::Table,
+            vec![col(1, "a", int4())],
+            Vec::new(),
+        );
+        self.add_relation(
+            R2,
+            "t2",
+            RelationKind::Table,
+            vec![col(1, "a", int4())],
+            Vec::new(),
+        );
     }
 
     /// §6's five functions, each returning int4.
@@ -378,12 +512,15 @@ impl MemCatalog {
     }
 
     fn grant(&mut self, role: &str, relation: &str, privilege: Privilege, grant: Option<Grant>) {
-        self.grants.insert((role.to_owned(), relation.to_owned(), privilege), grant);
+        self.grants
+            .insert((role.to_owned(), relation.to_owned(), privilege), grant);
     }
 
     /// §6's roles and grants.
     fn fixture_grants(&mut self) {
-        for role in ["r1", "r2", "r3", "r4", "r5", "r5m", "r6", "r7", "r8", "r9", "r10", "r12", "r13", "r14"] {
+        for role in [
+            "r1", "r2", "r3", "r4", "r5", "r5m", "r6", "r7", "r8", "r9", "r10", "r12", "r13", "r14",
+        ] {
             self.usage.insert((role.to_owned(), PUBLIC), true);
         }
         self.usage.insert(("r2".to_owned(), R2), true);
@@ -418,7 +555,12 @@ impl MemCatalog {
         self.grant("r10", "t", Privilege::Update, Some(Grant::Columns(vec![1])));
         self.grant("r12", "t", Privilege::Insert, Some(Grant::Table));
         self.grant("r12", "t", Privilege::Update, Some(Grant::Columns(vec![2])));
-        self.grant("r12", "t", Privilege::Select, Some(Grant::Columns(vec![1, 2])));
+        self.grant(
+            "r12",
+            "t",
+            Privilege::Select,
+            Some(Grant::Columns(vec![1, 2])),
+        );
         self.grant("r13", "t", Privilege::Insert, Some(Grant::Table));
         self.grant("r13", "t", Privilege::Update, Some(Grant::Columns(vec![2])));
         self.grant("r14", "t", Privilege::Delete, Some(Grant::Table));
@@ -426,7 +568,10 @@ impl MemCatalog {
 
     /// The `FuncRef` of a function of that name and argument types.
     pub fn function(&self, name: &str, args: &[u32]) -> Option<&FunctionRow> {
-        self.functions.iter().map(|(_, row)| row).find(|row| row.name == name && row.args == args)
+        self.functions
+            .iter()
+            .map(|(_, row)| row)
+            .find(|row| row.name == name && row.args == args)
     }
 
     /// The `CastRow` of a pair.
@@ -436,7 +581,8 @@ impl MemCatalog {
 
     /// Every cast row the catalog has.
     pub fn all_casts(&self) -> Vec<((u32, u32), &CastRow)> {
-        let mut rows: Vec<((u32, u32), &CastRow)> = self.casts.iter().map(|(k, v)| (*k, v)).collect();
+        let mut rows: Vec<((u32, u32), &CastRow)> =
+            self.casts.iter().map(|(k, v)| (*k, v)).collect();
         rows.sort_by_key(|(k, _)| *k);
         rows
     }
@@ -468,19 +614,54 @@ impl Default for MemCatalog {
 /// date, timestamptz and uuid literals the doc's pairs reach, with the doc's
 /// messages, and accepts every other literal as written.
 fn input(r#type: PgType, text: &str) -> Result<Const, InputError> {
-    let error = |code: &str, message: String| InputError { code: code.to_owned(), message, detail: None };
-    let invalid = |spelling: &str| error("22P02", format!("invalid input syntax for type {spelling}: \"{text}\""));
-    let constant = |out: String| Ok(Const { r#type, text: Some(out) });
+    let error = |code: &str, message: String| InputError {
+        code: code.to_owned(),
+        message,
+        detail: None,
+    };
+    let invalid = |spelling: &str| {
+        error(
+            "22P02",
+            format!("invalid input syntax for type {spelling}: \"{text}\""),
+        )
+    };
+    let constant = |out: String| {
+        Ok(Const {
+            r#type,
+            text: Some(out),
+        })
+    };
     match r#type.oid {
         21 | 23 | 20 => {
-            let value: i128 = text.parse().map_err(|_| invalid(if r#type.oid == 21 { "smallint" } else if r#type.oid == 23 { "integer" } else { "bigint" }))?;
+            let value: i128 = text.parse().map_err(|_| {
+                invalid(if r#type.oid == 21 {
+                    "smallint"
+                } else if r#type.oid == 23 {
+                    "integer"
+                } else {
+                    "bigint"
+                })
+            })?;
             let fits = match r#type.oid {
                 21 => value >= i16::MIN as i128 && value <= i16::MAX as i128,
                 23 => value >= i32::MIN as i128 && value <= i32::MAX as i128,
                 _ => value >= i64::MIN as i128 && value <= i64::MAX as i128,
             };
             if !fits {
-                return Err(error("22003", format!("value \"{}\" is out of range for type {}", text, if r#type.oid == 21 { "smallint" } else if r#type.oid == 23 { "integer" } else { "bigint" })));
+                return Err(error(
+                    "22003",
+                    format!(
+                        "value \"{}\" is out of range for type {}",
+                        text,
+                        if r#type.oid == 21 {
+                            "smallint"
+                        } else if r#type.oid == 23 {
+                            "integer"
+                        } else {
+                            "bigint"
+                        }
+                    ),
+                ));
             }
             constant(value.to_string())
         }
@@ -490,40 +671,75 @@ fn input(r#type: PgType, text: &str) -> Result<Const, InputError> {
             _ => Err(invalid("boolean")),
         },
         1082 => {
-            let parts: Vec<i32> = text.split('-').map(|p| p.parse().map_err(|_| 0)).collect::<Result<_, _>>().map_err(|_| invalid("date"))?;
+            let parts: Vec<i32> = text
+                .split('-')
+                .map(|p| p.parse().map_err(|_| 0))
+                .collect::<Result<_, _>>()
+                .map_err(|_| invalid("date"))?;
             if parts.len() != 3 {
                 return Err(invalid("date"));
             }
             let valid = parts[1] >= 1 && parts[1] <= 12 && parts[2] >= 1 && parts[2] <= 31;
             if !valid {
-                return Err(error("22008", format!("date/time field value out of range: \"{text}\"")));
+                return Err(error(
+                    "22008",
+                    format!("date/time field value out of range: \"{text}\""),
+                ));
             }
             constant(text.to_owned())
         }
         1184 => {
             let date = text.split_whitespace().next().unwrap_or("");
-            let looks_like = date.len() == 10 && date.as_bytes().get(4) == Some(&b'-') && date.as_bytes().get(7) == Some(&b'-');
+            let looks_like = date.len() == 10
+                && date.as_bytes().get(4) == Some(&b'-')
+                && date.as_bytes().get(7) == Some(&b'-');
             if !looks_like {
-                return Err(error("22007", format!("invalid input syntax for type timestamp with time zone: \"{text}\"")));
+                return Err(error(
+                    "22007",
+                    format!("invalid input syntax for type timestamp with time zone: \"{text}\""),
+                ));
             }
-            let parts: Vec<i32> = date.split('-').map(|p| p.parse().map_err(|_| 0)).collect::<Result<_, _>>().map_err(|_| error("22007", format!("invalid input syntax for type timestamp with time zone: \"{text}\"")))?;
+            let parts: Vec<i32> = date
+                .split('-')
+                .map(|p| p.parse().map_err(|_| 0))
+                .collect::<Result<_, _>>()
+                .map_err(|_| {
+                    error(
+                        "22007",
+                        format!(
+                            "invalid input syntax for type timestamp with time zone: \"{text}\""
+                        ),
+                    )
+                })?;
             let valid = parts[1] >= 1 && parts[1] <= 12 && parts[2] >= 1 && parts[2] <= 31;
             if !valid {
-                return Err(error("22008", format!("date/time field value out of range: \"{text}\"")));
+                return Err(error(
+                    "22008",
+                    format!("date/time field value out of range: \"{text}\""),
+                ));
             }
             constant(text.to_owned())
         }
         2950 => {
             let groups: Vec<&str> = text.split('-').collect();
             let ok = groups.len() == 5
-                && [8usize, 4, 4, 4, 12].iter().zip(&groups).all(|(n, g)| g.len() == *n && g.bytes().all(|b| b.is_ascii_hexdigit()));
+                && [8usize, 4, 4, 4, 12]
+                    .iter()
+                    .zip(&groups)
+                    .all(|(n, g)| g.len() == *n && g.bytes().all(|b| b.is_ascii_hexdigit()));
             if !ok {
                 return Err(invalid("uuid"));
             }
             constant(text.to_ascii_lowercase())
         }
         700 | 701 | 1700 => {
-            let spelling = if r#type.oid == 700 { "real" } else if r#type.oid == 701 { "double precision" } else { "numeric" };
+            let spelling = if r#type.oid == 700 {
+                "real"
+            } else if r#type.oid == 701 {
+                "double precision"
+            } else {
+                "numeric"
+            };
             text.parse::<f64>().map_err(|_| invalid(spelling))?;
             constant(text.to_owned())
         }
@@ -533,16 +749,26 @@ fn input(r#type: PgType, text: &str) -> Result<Const, InputError> {
 
 impl Catalog for MemCatalog {
     fn namespace(&self, name: &str) -> Option<SchemaId> {
-        self.schemas.iter().find(|(n, _)| *n == name).map(|(_, id)| *id)
+        self.schemas
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, id)| *id)
     }
 
     fn relation(&self, schema: SchemaId, name: &str) -> Option<Relation> {
-        self.relations.get(&schema)?.iter().find(|(n, _)| n == name).map(|(_, r)| r.clone())
+        self.relations
+            .get(&schema)?
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, r)| r.clone())
     }
 
     fn type_named(&self, schema: SchemaId, name: &str) -> Option<TypeRow> {
         if schema.0 == PG_CATALOG {
-            self.types.iter().find(|t| t.oid == type_by_regtype(name).unwrap_or(0) || spelling(t.oid) == name).copied()
+            self.types
+                .iter()
+                .find(|t| t.oid == type_by_regtype(name).unwrap_or(0) || spelling(t.oid) == name)
+                .copied()
         } else {
             None
         }
@@ -553,7 +779,11 @@ impl Catalog for MemCatalog {
     }
 
     fn functions(&self, schema: SchemaId, name: &str) -> Vec<FunctionRow> {
-        self.functions.iter().filter(|(s, row)| *s == schema && row.name == name).map(|(_, row)| row.clone()).collect()
+        self.functions
+            .iter()
+            .filter(|(s, row)| *s == schema && row.name == name)
+            .map(|(_, row)| row.clone())
+            .collect()
     }
 
     fn operators(&self, schema: SchemaId, name: &str, arity: u8) -> Vec<OperatorTypeRow> {
@@ -562,7 +792,11 @@ impl Catalog for MemCatalog {
             .filter(|(s, row)| {
                 *s == schema
                     && row.name == name
-                    && if row.left.is_some() { arity == 2 } else { arity == 1 }
+                    && if row.left.is_some() {
+                        arity == 2
+                    } else {
+                        arity == 1
+                    }
             })
             .map(|(_, row)| row.clone())
             .collect()
@@ -582,9 +816,20 @@ impl Catalog for MemCatalog {
         }
         let Object::Relation(id) = object else {
             // EXECUTE: PUBLIC holds it on every function; a role's own entry says otherwise.
-            let Object::Function(function) = object else { return false; };
-            let name = self.functions.iter().map(|(_, row)| row).find(|row| row.id == function).map(|row| row.name.clone()).unwrap_or_default();
-            return self.grants.get(&(role.to_owned(), name, privilege)).is_some_and(|g| g.is_some());
+            let Object::Function(function) = object else {
+                return false;
+            };
+            let name = self
+                .functions
+                .iter()
+                .map(|(_, row)| row)
+                .find(|row| row.id == function)
+                .map(|row| row.name.clone())
+                .unwrap_or_default();
+            return self
+                .grants
+                .get(&(role.to_owned(), name, privilege))
+                .is_some_and(|g| g.is_some());
         };
         let Some(name) = self.relation_key(id) else {
             return false;
@@ -594,7 +839,9 @@ impl Catalog for MemCatalog {
         match held {
             None => false,
             Some(Grant::Table) => true,
-            Some(Grant::Columns(held)) => columns.is_empty() || columns.iter().all(|c| held.contains(c)),
+            Some(Grant::Columns(held)) => {
+                columns.is_empty() || columns.iter().all(|c| held.contains(c))
+            }
         }
     }
 
@@ -602,7 +849,10 @@ impl Catalog for MemCatalog {
         if role == "postgres" || schema.0 == PG_CATALOG {
             return true;
         }
-        self.usage.get(&(role.to_owned(), schema.0)).copied().unwrap_or(false)
+        self.usage
+            .get(&(role.to_owned(), schema.0))
+            .copied()
+            .unwrap_or(false)
     }
 
     fn version(&self) -> u64 {
@@ -612,7 +862,11 @@ impl Catalog for MemCatalog {
 
 /// How `pg_type.typname` spells an OID of the committed rows.
 fn spelling(oid: u32) -> &'static str {
-    TYPE_NAMES.iter().find(|(o, _)| *o == oid).map(|(_, n)| *n).unwrap_or("")
+    TYPE_NAMES
+        .iter()
+        .find(|(o, _)| *o == oid)
+        .map(|(_, n)| *n)
+        .unwrap_or("")
 }
 
 const TYPE_NAMES: &[(u32, &str)] = &[
@@ -641,9 +895,20 @@ const TYPE_NAMES: &[(u32, &str)] = &[
 ];
 
 /// Bind one statement as a role with a search path.
-pub fn bind(catalog: &MemCatalog, role: &str, search_path: &str, sql: &str) -> Result<nucleus_sql::BoundStatement, nucleus_sql::BindError> {
+pub fn bind(
+    catalog: &MemCatalog,
+    role: &str,
+    search_path: &str,
+    sql: &str,
+) -> Result<nucleus_sql::BoundStatement, nucleus_sql::BindError> {
     let parsed = nucleus_sql::parse(sql)?;
-    let input = nucleus_sql::BindInput { role, database: "postgres", search_path, catalog, param_types: &[] };
+    let input = nucleus_sql::BindInput {
+        role,
+        database: "postgres",
+        search_path,
+        catalog,
+        param_types: &[],
+    };
     parsed.bind(0, &input)
 }
 
@@ -691,7 +956,13 @@ pub fn bind_with(
     param_types: &[u32],
 ) -> Result<nucleus_sql::BoundStatement, nucleus_sql::BindError> {
     let parsed = nucleus_sql::parse(sql)?;
-    let input = nucleus_sql::BindInput { role, database: "postgres", search_path, catalog, param_types };
+    let input = nucleus_sql::BindInput {
+        role,
+        database: "postgres",
+        search_path,
+        catalog,
+        param_types,
+    };
     parsed.bind(0, &input)
 }
 
@@ -710,7 +981,9 @@ impl std::fmt::Display for Expect {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Expect::Outputs(columns) => write!(f, "outputs {columns:?}"),
-            Expect::Params(columns, params) => write!(f, "outputs {columns:?}, parameters {params:?}"),
+            Expect::Params(columns, params) => {
+                write!(f, "outputs {columns:?}, parameters {params:?}")
+            }
             Expect::Err(code, message, detail, hint) => {
                 write!(f, "error {code} {message:?} {detail:?} {hint:?}")
             }
@@ -719,7 +992,10 @@ impl std::fmt::Display for Expect {
 }
 
 fn as_outputs(wanted: &[(&str, &str)]) -> Vec<(String, String)> {
-    wanted.iter().map(|(n, t)| (n.to_string(), t.to_string())).collect()
+    wanted
+        .iter()
+        .map(|(n, t)| (n.to_string(), t.to_string()))
+        .collect()
 }
 
 /// Run one case of a table and check its outcome exactly.

@@ -8,13 +8,16 @@
 mod support;
 
 use nucleus_sql::{Head, RteKind};
-use support::{bind, rte_names, Expect, MemCatalog, DEFAULT_PATH};
+use support::{DEFAULT_PATH, Expect, MemCatalog, bind, rte_names};
 
 use support::run;
 
 /// The range-table entry and attribute number of the first column reference
 /// of a bound expression's kind, found through the statement's `ColumnRef` nodes.
-fn first_ref(statement: &nucleus_sql::BoundStatement, clause: nucleus_sql::Clause) -> (String, u16) {
+fn first_ref(
+    statement: &nucleus_sql::BoundStatement,
+    clause: nucleus_sql::Clause,
+) -> (String, u16) {
     let found = statement
         .column_refs()
         .into_iter()
@@ -22,7 +25,10 @@ fn first_ref(statement: &nucleus_sql::BoundStatement, clause: nucleus_sql::Claus
         .unwrap_or_else(|| panic!("no column reference in {clause:?}"));
     let name = match &statement.range_table[found.0].kind {
         RteKind::Relation { name, .. } => name.clone(),
-        _ => statement.range_table[found.0].exposed.clone().unwrap_or_default(),
+        _ => statement.range_table[found.0]
+            .exposed
+            .clone()
+            .unwrap_or_default(),
     };
     (name, found.1)
 }
@@ -103,8 +109,24 @@ fn t_bind_names() {
     .collect();
     let cases = {
         let mut all = cases;
-        all.push(("postgres".into(), DEFAULT_PATH.into(), long, Expect::Outputs(&[("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "integer")])));
-        all.push(("postgres".into(), DEFAULT_PATH.into(), cut.clone(), Expect::Outputs(&[("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "integer")])));
+        all.push((
+            "postgres".into(),
+            DEFAULT_PATH.into(),
+            long,
+            Expect::Outputs(&[(
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "integer",
+            )]),
+        ));
+        all.push((
+            "postgres".into(),
+            DEFAULT_PATH.into(),
+            cut.clone(),
+            Expect::Outputs(&[(
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "integer",
+            )]),
+        ));
         all
     };
     for (role, path, sql, expected) in &cases {
@@ -116,16 +138,52 @@ fn t_bind_names() {
     assert_eq!(cut.notices.len(), 1);
     assert_eq!(cut.notices[0].sqlstate, "42622");
     // The binding of the reference each pair names.
-    let s = bind(&c, "postgres", DEFAULT_PATH, "SELECT a AS b FROM t ORDER BY b").unwrap();
+    let s = bind(
+        &c,
+        "postgres",
+        DEFAULT_PATH,
+        "SELECT a AS b FROM t ORDER BY b",
+    )
+    .unwrap();
     let key = &s.query.as_ref().unwrap().order_by[0].expr;
-    assert!(matches!(&key.head, Head::Column { attno: 1, clause: nucleus_sql::Clause::OrderBy, .. }), "{key:?}");
-    let s = bind(&c, "postgres", DEFAULT_PATH, "SELECT (SELECT a FROM u LIMIT 1) FROM t").unwrap();
-    assert_eq!(first_ref(&s, nucleus_sql::Clause::SelectList), ("u".into(), 1));
-    let s = bind(&c, "postgres", DEFAULT_PATH, "SELECT (SELECT b FROM u LIMIT 1) FROM t").unwrap();
-    assert_eq!(first_ref(&s, nucleus_sql::Clause::SelectList), ("t".into(), 2));
+    assert!(
+        matches!(
+            &key.head,
+            Head::Column {
+                attno: 1,
+                clause: nucleus_sql::Clause::OrderBy,
+                ..
+            }
+        ),
+        "{key:?}"
+    );
+    let s = bind(
+        &c,
+        "postgres",
+        DEFAULT_PATH,
+        "SELECT (SELECT a FROM u LIMIT 1) FROM t",
+    )
+    .unwrap();
+    assert_eq!(
+        first_ref(&s, nucleus_sql::Clause::SelectList),
+        ("u".into(), 1)
+    );
+    let s = bind(
+        &c,
+        "postgres",
+        DEFAULT_PATH,
+        "SELECT (SELECT b FROM u LIMIT 1) FROM t",
+    )
+    .unwrap();
+    assert_eq!(
+        first_ref(&s, nucleus_sql::Clause::SelectList),
+        ("t".into(), 2)
+    );
     let s = bind(&c, "postgres", "s2, public", "SELECT * FROM t").unwrap();
     assert_eq!(rte_names(&s), vec!["t".to_owned()]);
     assert!(matches!(&s.range_table[0].kind, RteKind::Relation { schema, .. } if schema == "s2"));
     let s = bind(&c, "r2", "s2, public", "SELECT * FROM t").unwrap();
-    assert!(matches!(&s.range_table[0].kind, RteKind::Relation { schema, .. } if schema == "public"));
+    assert!(
+        matches!(&s.range_table[0].kind, RteKind::Relation { schema, .. } if schema == "public")
+    );
 }

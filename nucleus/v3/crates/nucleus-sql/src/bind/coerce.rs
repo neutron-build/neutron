@@ -180,7 +180,12 @@ pub(crate) fn coerce(
     if ctx == CoercionContext::Explicit && types::array_of(expr.ty.oid) == Some(target.oid) {
         let elem_type = PgType::bare(expr.ty.oid);
         let elem = same_type(b, expr, elem_type, ctx)?;
-        return Ok(Expr::node(PgType::bare(target.oid), Head::Array, vec![elem], Vec::new()));
+        return Ok(Expr::node(
+            PgType::bare(target.oid),
+            Head::Array,
+            vec![elem],
+            Vec::new(),
+        ));
     }
     let from = expr.ty.oid;
     match method(b, from, target.oid, ctx) {

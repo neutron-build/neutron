@@ -242,7 +242,11 @@ impl<'a> Binder<'a> {
     /// with one exposed name fail (§2.4).
     pub(crate) fn register_name(&mut self, input: NamedInput) -> Result<(), BindError> {
         let level = self.level();
-        if self.levels[level].names.iter().any(|other| other.exposed == input.exposed) {
+        if self.levels[level]
+            .names
+            .iter()
+            .any(|other| other.exposed == input.exposed)
+        {
             return Err(BindError::TableNameRepeated(input.exposed));
         }
         self.levels[level].names.push(input);

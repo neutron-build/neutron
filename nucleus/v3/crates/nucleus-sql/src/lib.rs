@@ -52,6 +52,6 @@ pub use catalog::{
 pub use error::{BindError, ErrorParts, Notice, Severity};
 pub use parse::{Parsed, PgDialect, parse};
 pub use statement::{
-    BoundQuery, BoundSelect, BoundStatement, Clause, Expr, Head, OutputColumn, Rte, RteKind,
-    CastMethod, LockMode, SelectItem, SetExpr, StatementKind,
+    BoundQuery, BoundSelect, BoundStatement, CastMethod, Clause, Expr, Head, LockMode,
+    OutputColumn, Rte, RteKind, SelectItem, SetExpr, StatementKind,
 };

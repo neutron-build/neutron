@@ -6,13 +6,14 @@
 
 mod support;
 
-use support::{run, Expect, MemCatalog, DEFAULT_PATH};
+use support::{DEFAULT_PATH, Expect, MemCatalog, run};
 
 const NO_OPERATOR: &str = "No operator matches the given name and argument types. You might need to add explicit type casts.";
 const NO_FUNCTION: &str = "No function matches the given name and argument types. You might need to add explicit type casts.";
 const AMBIGUOUS_OPERATOR: &str =
     "Could not choose a best candidate operator. You might need to add explicit type casts.";
-const AMBIGUOUS_FUNCTION: &str = "Could not choose a best candidate function. You might need to add explicit type casts.";
+const AMBIGUOUS_FUNCTION: &str =
+    "Could not choose a best candidate function. You might need to add explicit type casts.";
 
 /// `t_bind_resolve`: every pair of §3.5.
 #[test]
@@ -71,8 +72,14 @@ fn t_bind_resolve() {
     let mut casts = Vec::new();
     s.for_each_expr(&mut |e| {
         if let nucleus_sql::Head::Cast(cast) = &e.head {
-            casts.push((cast.method.clone(), cast.function.as_ref().map(|f| f.name.clone())));
+            casts.push((
+                cast.method.clone(),
+                cast.function.as_ref().map(|f| f.name.clone()),
+            ));
         }
     });
-    assert_eq!(casts, vec![(nucleus_sql::CastMethod::Function, Some("int8".to_owned()))]);
+    assert_eq!(
+        casts,
+        vec![(nucleus_sql::CastMethod::Function, Some("int8".to_owned()))]
+    );
 }

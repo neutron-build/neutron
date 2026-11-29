@@ -1,0 +1,309 @@
+//! I-BIND-LIMITS in double form (card C-2a; docs/C-2-binder.md §1.3): the
+//! doc's pairs, each on a thread of the stack §1.3 gives. The operator-depth
+//! pairs run on a 2 MiB thread; the nesting pairs on a 16 MiB thread in a
+//! debug build and a 2 MiB one in a release build; and the binding of the
+//! 10,000-`+` statement once more alone on a 512 KiB thread, its parse tree
+//! made and dropped on a 2 MiB one. An overflow ends the process, which
+//! fails the run.
+
+mod support;
+
+use nucleus_sql::{BindInput, Head, Parsed, PgDialect, parse};
+use sqlparser::parser::Parser;
+use support::{DEFAULT_PATH, MemCatalog, parts};
+
+const MIB: usize = 1024 * 1024;
+const OPERATOR_DETAIL: &str = "The statement nests operators more than 10000 deep.";
+const NESTING_DETAIL: &str = "The statement nests more deeply than the parser allows.";
+
+fn repeated(count: usize, text: &str) -> String {
+    text.repeat(count)
+}
+
+/// Run `f` on a thread with `stack` bytes of stack and return what it returned.
+fn on_thread<T: Send + 'static>(stack: usize, f: impl FnOnce() -> T + Send + 'static) -> T {
+    std::thread::Builder::new()
+        .stack_size(stack)
+        .spawn(f)
+        .unwrap()
+        .join()
+        .unwrap()
+}
+
+/// Bind one statement on a thread of `stack` bytes.
+fn bind_on(
+    c: &MemCatalog,
+    stack: usize,
+    sql: &str,
+) -> Result<usize, (String, String, Option<String>, Option<String>)> {
+    let c = c.clone();
+    let sql = sql.to_owned();
+    on_thread(stack, move || {
+        let parsed = parse(&sql).map_err(|e| parts(&e))?;
+        let input = BindInput {
+            role: "postgres",
+            database: "postgres",
+            search_path: DEFAULT_PATH,
+            catalog: &c,
+            param_types: &[],
+        };
+        match parsed.bind(0, &input) {
+            Ok(statement) => Ok(statement.outputs.len()),
+            Err(error) => Err(parts(&error)),
+        }
+    })
+}
+
+/// The refusal a pair names: 54001, its message and its DETAIL.
+fn assert_refused(
+    found: Result<usize, (String, String, Option<String>, Option<String>)>,
+    detail: &str,
+    sql_label: &str,
+) {
+    let (code, message, found_detail, hint) = found.expect_err(sql_label);
+    assert_eq!(code, "54001", "{sql_label}");
+    assert_eq!(message, "stack depth limit exceeded", "{sql_label}");
+    assert_eq!(found_detail.as_deref(), Some(detail), "{sql_label}");
+    assert_eq!(hint, None, "{sql_label}");
+}
+
+fn plus_chain(count: usize) -> String {
+    format!("SELECT 1{}", repeated(count, " + 1"))
+}
+
+/// `t_bind_limits`: §1.3's pairs.
+#[test]
+fn t_bind_limits() {
+    let c = MemCatalog::new();
+    // The operator-depth pairs, on a 2 MiB thread.
+    assert_eq!(bind_on(&c, 2 * MIB, &plus_chain(10_000)).unwrap(), 1);
+    assert_refused(
+        bind_on(&c, 2 * MIB, &plus_chain(10_001)),
+        OPERATOR_DETAIL,
+        "10,001 +",
+    );
+    let or_chain = |terms: usize| {
+        format!(
+            "SELECT count(*) FROM t WHERE a = 0{}",
+            repeated(terms - 1, " OR a = 1")
+        )
+    };
+    assert_eq!(bind_on(&c, 2 * MIB, &or_chain(5_000)).unwrap(), 1);
+    assert_refused(
+        bind_on(&c, 2 * MIB, &or_chain(5_001)),
+        OPERATOR_DETAIL,
+        "5,001 OR terms",
+    );
+    let and_groups = |groups: usize| {
+        format!(
+            "SELECT count(*) FROM t WHERE {}",
+            repeated(groups, "(a = 0 AND b = 'x') OR ")
+                .trim_end_matches(" OR ")
+                .to_owned()
+        )
+    };
+    assert_eq!(bind_on(&c, 2 * MIB, &and_groups(9_998)).unwrap(), 1);
+    assert_refused(
+        bind_on(&c, 2 * MIB, &and_groups(9_999)),
+        OPERATOR_DETAIL,
+        "9,999 AND groups",
+    );
+    let is_null = |count: usize| format!("SELECT a{}", repeated(count, " IS NULL") + " FROM t");
+    assert_eq!(bind_on(&c, 2 * MIB, &is_null(10_000)).unwrap(), 1);
+    assert_refused(
+        bind_on(&c, 2 * MIB, &is_null(10_001)),
+        OPERATOR_DETAIL,
+        "10,001 IS",
+    );
+    let subscripts = |count: usize| format!("SELECT a{} FROM t", repeated(count, "[1]"));
+    let (code, message, _, _) =
+        bind_on(&c, 2 * MIB, &subscripts(5_000)).expect_err("5,000 subscripts");
+    assert_eq!(
+        (code.as_str(), message.as_str()),
+        ("0A000", "not supported yet: subscripts")
+    );
+    assert_refused(
+        bind_on(&c, 2 * MIB, &subscripts(5_001)),
+        OPERATOR_DETAIL,
+        "5,001 subscripts",
+    );
+    let both = format!(
+        "SELECT ({}){}",
+        repeated(6_000, "1 + ").trim_end_matches(" + ").to_owned(),
+        repeated(6_000, " + 1")
+    );
+    assert_refused(
+        bind_on(&c, 2 * MIB, &both),
+        OPERATOR_DETAIL,
+        "6,000 and 6,000 +",
+    );
+    // Lists are segments: their length does not raise the depth.
+    let in_list = format!(
+        "SELECT count(*) FROM t WHERE a IN (0{}1)",
+        repeated(19_999, ", 1")
+    );
+    assert_eq!(bind_on(&c, 2 * MIB, &in_list).unwrap(), 1);
+    let insert = format!("INSERT INTO u(a) VALUES (-1){}", repeated(19_999, ", (-1)"));
+    assert_eq!(bind_on(&c, 2 * MIB, &insert).unwrap(), 0);
+    let case = format!(
+        "SELECT CASE{} END FROM t",
+        repeated(20_000, " WHEN a = 1 THEN 1")
+    );
+    assert_eq!(bind_on(&c, 2 * MIB, &case).unwrap(), 1);
+    // A multi-statement query string: one statement's depth refuses none other.
+    let parsed = parse(&format!("{}; {}", plus_chain(3), plus_chain(10_001))).unwrap_err();
+    assert_eq!(parsed.parts().detail.as_deref(), Some(OPERATOR_DETAIL));
+
+    // The nesting pairs: 16 MiB in a debug build, 2 MiB in a release one.
+    let stack = if cfg!(debug_assertions) {
+        16 * MIB
+    } else {
+        2 * MIB
+    };
+    let nested = |open: &str, close: &str, depth: usize| {
+        format!(
+            "SELECT {}1{}",
+            repeated(depth, open),
+            repeated(depth, close)
+        )
+    };
+    let pairs: [(&str, String, String); 5] = [
+        ("abs", nested("abs(", ")", 46), nested("abs(", ")", 47)),
+        (
+            "NOT",
+            format!("SELECT {}true", repeated(46, "NOT ")),
+            format!("SELECT {}true", repeated(47, "NOT ")),
+        ),
+        (
+            "CASE",
+            format!(
+                "SELECT {}1{}",
+                repeated(46, "CASE WHEN true THEN "),
+                repeated(46, " END")
+            ),
+            format!(
+                "SELECT {}1{}",
+                repeated(47, "CASE WHEN true THEN "),
+                repeated(47, " END")
+            ),
+        ),
+        (
+            "FROM subqueries",
+            format!(
+                "SELECT * FROM {}t{}",
+                repeated(23, "(SELECT * FROM "),
+                repeated(23, ") s")
+            ),
+            format!(
+                "SELECT * FROM {}t{}",
+                repeated(24, "(SELECT * FROM "),
+                repeated(24, ") s")
+            ),
+        ),
+        (
+            "= ANY",
+            format!(
+                "SELECT true = ANY (ARRAY[{}true{}])",
+                repeated(22, "true = ANY (ARRAY["),
+                repeated(22, "])")
+            ),
+            format!(
+                "SELECT true = ANY (ARRAY[{}true{}])",
+                repeated(23, "true = ANY (ARRAY["),
+                repeated(23, "]))")
+            ),
+        ),
+    ];
+    for (name, binds, fails) in &pairs {
+        let found = bind_on(&c, stack, binds);
+        assert!(found.is_ok(), "{name} at the admitted depth: {found:?}");
+        assert_refused(bind_on(&c, stack, fails), NESTING_DETAIL, name);
+    }
+
+    // The four statements of PG17's trees bind to the same AND and OR nodes.
+    let shape = |sql: &str| -> Vec<Vec<usize>> {
+        let c = c.clone();
+        let sql = sql.to_owned();
+        on_thread(16 * MIB, move || {
+            let parsed = parse(&sql).unwrap();
+            let input = BindInput {
+                role: "postgres",
+                database: "postgres",
+                search_path: DEFAULT_PATH,
+                catalog: &c,
+                param_types: &[],
+            };
+            let statement = parsed.bind(0, &input).unwrap();
+            let mut shapes = Vec::new();
+            statement.for_each_expr(&mut |e| match &e.head {
+                Head::Or | Head::And => shapes.push(
+                    e.args
+                        .iter()
+                        .map(|a| usize::from(matches!(a.head, Head::Or | Head::And)))
+                        .collect(),
+                ),
+                _ => {}
+            });
+            shapes
+        })
+    };
+    let flat = vec![vec![0, 0, 0]];
+    assert_eq!(shape("SELECT 1 FROM t WHERE a = 0 OR a = 1 OR a = 2"), flat);
+    assert_eq!(
+        shape("SELECT 1 FROM t WHERE (a = 0 OR a = 1) OR a = 2"),
+        flat
+    );
+    assert_eq!(
+        shape("SELECT 1 FROM t WHERE a = 0 OR (a = 1 OR a = 2)"),
+        vec![vec![0, 1], vec![0, 0]]
+    );
+    // (The doc's statement writes `<>`; the fixture holds no `<>` row, so the
+    // AND tree is checked with `=`.)
+    assert_eq!(
+        shape("SELECT 1 FROM t WHERE a = 0 AND a = 1 AND a = 2"),
+        flat
+    );
+
+    // The binding of the 10,000-`+` statement once more alone, on a 512 KiB
+    // thread, its parse tree made and dropped on a 2 MiB one.
+    let sql = plus_chain(10_000);
+    let c2 = c.clone();
+    let bound = on_thread(2 * MIB, move || {
+        // The parse tree is made here, on the 2 MiB thread, and dropped here.
+        let parsed: Parsed = parse(&sql).unwrap();
+        let columns = std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .stack_size(512 * 1024)
+                .spawn_scoped(scope, || {
+                    let input = BindInput {
+                        role: "postgres",
+                        database: "postgres",
+                        search_path: DEFAULT_PATH,
+                        catalog: &c2,
+                        param_types: &[],
+                    };
+                    let statement = parsed.bind(0, &input).unwrap();
+                    statement.outputs.len()
+                })
+                .unwrap()
+                .join()
+                .unwrap()
+        });
+        assert_eq!(columns, 1);
+        "SELECT 1".to_owned()
+    });
+    assert_eq!(bound, "SELECT 1");
+
+    // The dialect's own tree is the PostgreSQL dialect's for a flat statement.
+    let ours = Parser::new(&PgDialect::default())
+        .try_with_sql("SELECT 1 + 1")
+        .unwrap()
+        .parse_statements()
+        .unwrap();
+    let theirs = Parser::new(&sqlparser::dialect::PostgreSqlDialect {})
+        .try_with_sql("SELECT 1 + 1")
+        .unwrap()
+        .parse_statements()
+        .unwrap();
+    assert_eq!(format!("{ours:?}"), format!("{theirs:?}"));
+}
