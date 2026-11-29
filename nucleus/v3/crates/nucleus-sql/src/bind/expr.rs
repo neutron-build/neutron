@@ -1128,18 +1128,22 @@ pub(crate) fn output_name(
         AExpr::Array(_) => Some("array".to_owned()),
         AExpr::TypedString(typed) => Some(type_word(&typed.data_type)),
         AExpr::Interval(_) => Some("interval".to_owned()),
+        // A scalar subquery of one output column takes that column's name.
+        AExpr::Subquery(query) => match query.body.as_ref() {
+            sqlparser::ast::SetExpr::Select(inner) if inner.projection.len() == 1 => {
+                let (expr, alias) = crate::bind::query::ast_items_public(&inner.projection)[0];
+                expr.map(|expr| output_name(alias, expr, notices))
+            }
+            _ => None,
+        },
         _ => None,
     };
     name.unwrap_or_else(|| "?column?".to_owned())
 }
 
-/// The last word of a written type's spelling: PG17 names a cast's column by it.
+/// A cast's column name when its operand has none: the last word of the type
+/// as written (PG17's `FigureColname`).
 fn type_word(data_type: &DataType) -> String {
-    let spelled = types::spelled_type(data_type);
-    let base = spelled.split('(').next().unwrap_or(&spelled);
-    base.trim()
-        .split_whitespace()
-        .last()
-        .unwrap_or("?column?")
-        .to_owned()
+    let word = types::written_word(data_type);
+    if word.is_empty() { "?column?".to_owned() } else { word }
 }

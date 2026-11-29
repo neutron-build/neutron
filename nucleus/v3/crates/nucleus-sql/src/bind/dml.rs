@@ -220,6 +220,7 @@ impl Binder<'_> {
                     excluded_columns,
                 );
                 let excluded = self.simple_item_public(rte, count);
+                self.register_factor(&excluded)?;
                 self.add_item(excluded)?;
                 let mut assigned = Vec::new();
                 let mut assignments = Vec::new();

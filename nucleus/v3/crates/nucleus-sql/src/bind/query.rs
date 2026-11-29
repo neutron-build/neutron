@@ -85,6 +85,19 @@ pub(crate) fn ast_items_public(projection: &[SelectItem]) -> AstItems<'_> {
         .collect()
 }
 
+/// Whether a parse-tree expression is a bare literal of unknown type: a
+/// string constant or NULL, parentheses aside.
+fn is_bare_unknown_literal(expr: &AExpr) -> bool {
+    let mut node = expr;
+    while let AExpr::Nested(inner) = node {
+        node = inner;
+    }
+    matches!(
+        node,
+        AExpr::Value(sqlparser::ast::ValueWithSpan { value: sqlparser::ast::Value::SingleQuotedString(_) | sqlparser::ast::Value::Null, .. })
+    )
+}
+
 /// Whether a parse-tree expression is a bare integer constant.
 fn integer_constant(expr: &AExpr) -> Option<usize> {
     match expr {
@@ -93,7 +106,7 @@ fn integer_constant(expr: &AExpr) -> Option<usize> {
                 if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
                     return None;
                 }
-                text.parse::<usize>().ok().filter(|p| *p >= 1)
+                text.parse::<usize>().ok()
             }
             _ => None,
         },
@@ -114,6 +127,9 @@ impl Binder<'_> {
         let mut body = self.bind_set_expr(&query.body, order_items)?;
         // A body that is not one SELECT: ORDER BY sees only the output columns (§2.6).
         let mut order_by = Vec::new();
+        if let SetExpr::Select(select) = &mut body {
+            order_by = std::mem::take(&mut select.order_by);
+        }
         if let Some(items) = order_items {
             if !matches!(body, SetExpr::Select(_)) {
                 for item in items {
@@ -249,7 +265,8 @@ impl Binder<'_> {
                 }
             },
         };
-        let Some(column) = outputs.get(position - 1).filter(|_| position >= 1) else {
+        let found = if position >= 1 { outputs.get(position - 1) } else { None };
+        let Some(column) = found else {
             return Err(BindError::OrderByPosition(position));
         };
         let expr = Expr::column(
@@ -523,8 +540,13 @@ impl Binder<'_> {
         // The select list (§2.5).
         let mut select_list = Vec::new();
         let mut outputs = Vec::new();
+        // The output items that are a bare unknown literal without an alias (§2.5's pair).
+        let mut bare_literals = Vec::new();
         for (item, (expr, alias)) in select.projection.iter().zip(&written) {
             self.bind_select_item(item, *expr, *alias, &mut select_list, &mut outputs)?;
+            if alias.is_none() && expr.is_some_and(is_bare_unknown_literal) {
+                bare_literals.push(outputs.len() - 1);
+            }
         }
         let distinct = matches!(select.distinct, Some(Distinct::Distinct));
         // ORDER BY (§2.6).
@@ -541,6 +563,15 @@ impl Binder<'_> {
         }
         // §2.6: in a grouped level, a column of the level outside every aggregate is ungrouped.
         let grouped = !group_by.is_empty() || having.is_some() || self.levels[level].has_aggregate;
+        if grouped {
+            // In a grouped level an unresolved literal is named by the type it
+            // takes, text, as a cast is (§2.5's pair; PG17, observed).
+            for index in bare_literals {
+                if outputs[index].name == "?column?" && outputs[index].r#type.oid == types::TEXT {
+                    outputs[index].name = "text".to_owned();
+                }
+            }
+        }
         if grouped {
             for item in &select_list {
                 self.check_ungrouped(&item.expr, level, &group_by, &group_columns)?;
@@ -573,6 +604,7 @@ impl Binder<'_> {
             level,
             outputs,
             has_aggregate,
+            order_by,
         })
     }
 
@@ -580,7 +612,8 @@ impl Binder<'_> {
     /// output column's name; an integer an output column's position.
     fn bind_group_by(&mut self, expr: &AExpr, written: &AstItems<'_>) -> Result<Expr, BindError> {
         if let Some(position) = integer_constant(expr) {
-            return match written.get(position - 1).and_then(|ast| ast.0) {
+            let target = if position >= 1 { written.get(position - 1).and_then(|ast| ast.0) } else { None };
+            return match target {
                 Some(target) => self.bind_expr(target, Clause::GroupBy),
                 None => Err(BindError::GroupByPosition(position)),
             };
@@ -628,7 +661,8 @@ impl Binder<'_> {
         distinct: bool,
     ) -> Result<Expr, BindError> {
         if let Some(position) = integer_constant(&item.expr) {
-            return match written.get(position - 1).and_then(|ast| ast.0) {
+            let target = if position >= 1 { written.get(position - 1).and_then(|ast| ast.0) } else { None };
+            return match target {
                 Some(target) => self.bind_expr(target, Clause::OrderBy),
                 None => Err(BindError::OrderByPosition(position)),
             };
@@ -676,13 +710,14 @@ impl Binder<'_> {
             SelectItem::UnnamedExpr(_) | SelectItem::ExprWithAlias { .. } => {
                 let expr = expr.ok_or_else(|| not_supported("select items"))?;
                 let bound = self.bind_output_expr(expr)?;
+                // The alias is folded and cut once (one NOTICE), and names the column.
                 let mut notices = Vec::new();
-                let name = crate::bind::expr::output_name(alias, expr, &mut notices);
-                self.notices.extend(notices);
-                let alias = match alias {
-                    Some(alias) => Some(crate::bind::name::identifier(alias, &mut self.notices)),
-                    None => None,
+                let alias = alias.map(|alias| crate::bind::name::identifier(alias, &mut notices));
+                let name = match &alias {
+                    Some(alias) => alias.clone(),
+                    None => crate::bind::expr::output_name(None, expr, &mut notices),
                 };
+                self.notices.extend(notices);
                 let (relation, attno) = match &bound.head {
                     Head::Column { rte, attno, .. } => (relation_id(&self.rte[*rte]), Some(*attno)),
                     _ => (None, None),
@@ -840,6 +875,7 @@ impl Binder<'_> {
             Some(expr) => {
                 let level = Level {
                     items: vec![left.shallow(), right.shallow()],
+                    names: Vec::new(),
                     in_aggregate: 0,
                     has_aggregate: false,
                 };
@@ -964,7 +1000,11 @@ impl Binder<'_> {
     /// One FROM factor (§2.2, §2.3, §2.4).
     pub(crate) fn bind_table_factor(&mut self, factor: &TableFactor) -> Result<Item, BindError> {
         match factor {
-            TableFactor::Table { name, alias, .. } => self.bind_relation(name, alias.as_ref()),
+            TableFactor::Table { name, alias, .. } => {
+                let item = self.bind_relation(name, alias.as_ref())?;
+                self.register_factor(&item)?;
+                Ok(item)
+            }
             TableFactor::Derived {
                 subquery, alias, ..
             } => {
@@ -991,7 +1031,9 @@ impl Binder<'_> {
                     .map(|alias| crate::bind::name::identifier(&alias.name, &mut self.notices));
                 let count = columns.len();
                 let rte = self.add_rte(RteKind::Subquery, exposed.clone(), columns);
-                Ok(self.simple_item(rte, exposed, None, count))
+                let item = self.simple_item(rte, exposed, None, count);
+                self.register_factor(&item)?;
+                Ok(item)
             }
             TableFactor::NestedJoin {
                 table_with_joins,
@@ -1166,28 +1208,16 @@ impl Binder<'_> {
                 Err(BindError::ColumnNotFound(name.clone()))
             }
             [qualifier, column] | [_, qualifier, column] => {
+                // `q` is matched against the inputs' exposed names, innermost level first.
                 let mut level = self.level();
                 loop {
-                    let found = self.levels[level]
-                        .items
-                        .iter()
-                        .find(|item| item.exposed.as_deref() == Some(qualifier.as_str()));
-                    if let Some(item) = found {
+                    if let Some(input) = self.levels[level].names.iter().find(|input| input.exposed == *qualifier) {
                         if self.barriers.contains(&level) {
                             return Err(BindError::LateralFromEntry(qualifier.clone()));
                         }
-                        let index = self.levels[level]
-                            .items
-                            .iter()
-                            .position(|i| i.rte == item.rte)
-                            .unwrap_or(0);
-                        let item = &self.levels[level].items[index];
-                        return match item.cols.iter().find(|c| c.name == *column) {
+                        return match input.cols.iter().find(|c| c.name == *column) {
                             Some(col) => self.column_ref(col.rte, col.attno, clause),
-                            None => Err(BindError::QualifiedColumnNotFound {
-                                qualifier: qualifier.clone(),
-                                column: column.clone(),
-                            }),
+                            None => Err(BindError::QualifiedColumnNotFound { qualifier: qualifier.clone(), column: column.clone() }),
                         };
                     }
                     if level == 0 {
@@ -1197,15 +1227,8 @@ impl Binder<'_> {
                 }
                 // The relation is aliased: PG17's hint names the alias.
                 for level in (0..self.levels.len()).rev() {
-                    if let Some(item) = self.levels[level]
-                        .items
-                        .iter()
-                        .find(|item| item.rel_name.as_deref() == Some(qualifier.as_str()))
-                    {
-                        return Err(BindError::AliasedFromEntry {
-                            table: qualifier.clone(),
-                            alias: item.exposed.clone().unwrap_or_default(),
-                        });
+                    if let Some(input) = self.levels[level].names.iter().find(|input| input.rel_name.as_deref() == Some(qualifier.as_str())) {
+                        return Err(BindError::AliasedFromEntry { table: qualifier.clone(), alias: input.exposed.clone() });
                     }
                 }
                 Err(BindError::MissingFromEntry(qualifier.clone()))

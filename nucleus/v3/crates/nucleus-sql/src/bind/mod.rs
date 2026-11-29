@@ -76,9 +76,23 @@ pub(crate) struct JoinColumn {
 }
 
 /// One query level (§2.4).
+/// An input a qualified name can reach: a relation, or an aliased subquery.
+/// A join's inputs stay reachable by their names after they are joined.
+#[derive(Clone)]
+pub(crate) struct NamedInput {
+    /// The alias, else the relation's name.
+    pub exposed: String,
+    /// The relation's own name when `exposed` is an alias of it.
+    pub rel_name: Option<String>,
+    /// The input's own columns.
+    pub cols: Vec<JoinColumn>,
+}
+
 pub(crate) struct Level {
     /// The FROM items, in order.
     pub items: Vec<Item>,
+    /// The inputs a qualified name can reach, in order.
+    pub names: Vec<NamedInput>,
     /// How many aggregates of this level have their arguments being bound.
     pub in_aggregate: usize,
     /// Whether an aggregate belongs to this level (§2.6).
@@ -147,6 +161,7 @@ impl<'a> Binder<'a> {
     pub(crate) fn push_level(&mut self) -> usize {
         self.levels.push(Level {
             items: Vec::new(),
+            names: Vec::new(),
             in_aggregate: 0,
             has_aggregate: false,
         });
@@ -213,18 +228,32 @@ impl<'a> Binder<'a> {
 
     /// Add a FROM item to the innermost level, after §2.4's duplicate rule.
     pub(crate) fn add_item(&mut self, item: Item) -> Result<(), BindError> {
-        if let Some(name) = &item.exposed {
-            let repeated = self.levels[self.level()]
-                .items
-                .iter()
-                .any(|other| other.exposed.as_deref() == Some(name.as_str()));
-            if repeated {
-                return Err(BindError::TableNameRepeated(name.clone()));
-            }
-        }
         let level = self.level();
         self.levels[level].items.push(item);
         Ok(())
+    }
+
+    /// Register an input's name at the innermost level: two items of one level
+    /// with one exposed name fail (§2.4).
+    pub(crate) fn register_name(&mut self, input: NamedInput) -> Result<(), BindError> {
+        let level = self.level();
+        if self.levels[level].names.iter().any(|other| other.exposed == input.exposed) {
+            return Err(BindError::TableNameRepeated(input.exposed));
+        }
+        self.levels[level].names.push(input);
+        Ok(())
+    }
+
+    /// Register a FROM factor's name, when it has one.
+    pub(crate) fn register_factor(&mut self, item: &Item) -> Result<(), BindError> {
+        match &item.exposed {
+            None => Ok(()),
+            Some(exposed) => self.register_name(NamedInput {
+                exposed: exposed.clone(),
+                rel_name: item.rel_name.clone(),
+                cols: item.cols.clone(),
+            }),
+        }
     }
 
     /// Give a parameter its type: the first type it is coerced to (§3.3).

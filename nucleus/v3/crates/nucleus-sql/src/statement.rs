@@ -659,6 +659,8 @@ pub struct BoundSelect {
     pub outputs: Vec<OutputColumn>,
     /// Whether an aggregate belongs to this level (§2.6).
     pub has_aggregate: bool,
+    /// The ORDER BY items that belong to this level, moved to the query.
+    pub(crate) order_by: Vec<SortKey>,
 }
 
 /// A bound VALUES list.
@@ -882,6 +884,7 @@ fn push_set_roots<'a>(body: &'a SetExpr, roots: &mut Vec<&'a Expr>) {
                 roots.push(expr);
             }
             roots.extend(select.select_list.iter().map(|item| &item.expr));
+            roots.extend(select.order_by.iter().map(|key| &key.expr));
             for item in &select.from {
                 for join in &item.joins {
                     if let Some(on) = &join.on {
