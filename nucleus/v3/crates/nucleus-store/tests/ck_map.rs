@@ -1022,14 +1022,31 @@ fn map_refuses_after_abandon() {
     map_refuses_after_abandon_case().unwrap_or_else(|e| panic!("{e}"));
 }
 
-/// `map_refuses_after_abandon`'s body.
+/// `map_refuses_after_abandon`'s body. Image 1 is built first, so that every
+/// map page has an image ref: then two flips with nothing listed abandon
+/// image 2, and the refusal of checkpoint 2 is the abandonment's own. A map
+/// phase that ignored `abandoned` would find every page keeping its image
+/// ref and answer image 1's root as image 2's (mutant
+/// MAP-ABANDON-UNCHECKED); on a store whose first image was never built it
+/// would stop on a page with no image ref instead, which this cannot tell
+/// from the refusal the clause makes.
 fn map_refuses_after_abandon_case() -> Result<(), String> {
     let (_file, pool) = ckpt_fixture::<StdPrimitives>(31, &[], &[], false)?;
+    let first = s1_checkpoint(&pool).map_err(said)?;
+    if first.image != 1 || first.root.is_null() {
+        return Err(format!("image 1 was not built: {first:?}"));
+    }
     if s1_flip(&pool).map_err(said)? != 3 {
         return Err("the second flip gave an epoch other than 3".into());
     }
+    if pool.image_map_info().map_err(said)?.abandoned {
+        return Err("the first flip over a closed list abandoned an image".into());
+    }
+    if s1_flip(&pool).map_err(said)? != 4 {
+        return Err("the third flip gave an epoch other than 4".into());
+    }
     if !pool.image_map_info().map_err(said)?.abandoned {
-        return Err("the second flip did not abandon image 1".into());
+        return Err("the second flip over an open, empty list did not abandon image 2".into());
     }
     let refused = s1_checkpoint(&pool);
     if !matches!(refused, Err(StoreError::Internal(_)))
