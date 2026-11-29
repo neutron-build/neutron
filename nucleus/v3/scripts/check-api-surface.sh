@@ -716,6 +716,7 @@ pub fn g() -> BTree { shim::BTree::<u8>::open(1) }'
 pub fn f() -> BTree { <BTree>::open(1) }'
   allow nucleus_store::BTree
   refused B6-QUALIFIED '`BTree::open` is `nucleus_store::BTree::open`, which is not in the API allowlist'
+  refused B6-QUALIFIED-ONCE '`BTree::open` is `nucleus_store::BTree::open`, which is not in the API allowlist' 'api-surface: 2 violation(s)'
   # The path rule stops at the type before a `>` or a turbofish: the item is
   # not part of the path it read, so the short form must report it.
   fx
@@ -1376,6 +1377,22 @@ pub fn k() -> u64 {
 }'
   allow nucleus_store::BTree nucleus_store::BTree::new
   refused B6-MACRO-RENAMED-IN-MODULE 'crates/zz-std/src/lib.rs:7: `use call as cc;` renames a macro the crate defines'
+  # A rename of a rename: each `use` is refused, so the second name is
+  # never left reading as one of the toolchain's.
+  fx
+  std 'macro_rules! call {
+    ($x:expr, $m:ident) => {
+        $x.$m()
+    };
+}
+use call as cc;
+use cc as dd;
+pub fn k() -> u64 {
+    let t = nucleus_store::BTree::new();
+    dd!(t, root_page)
+}'
+  allow nucleus_store::BTree nucleus_store::BTree::new
+  refused B6-MACRO-RENAMED-AGAIN 'crates/zz-std/src/lib.rs:7: `use cc as dd;` renames a macro the crate defines'
   # A rename through a macro: a name a macro passes, or a path a macro passes.
   fx
   std 'macro_rules! go {
