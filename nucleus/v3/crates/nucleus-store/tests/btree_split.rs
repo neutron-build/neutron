@@ -5,7 +5,9 @@
 //! write checks; the re-insert of an existing key; the epoch a mutation
 //! takes; the split's creation waiting for a load holding no map latch; and, from
 //! card A-4a-C's rework, the release order of a restart and the mark before
-//! a damaged child's release.
+//! a damaged child's release; a leaf that does not decode at the prune's
+//! decision; and, directly on a page, `leaf_split_at` at every point and
+//! `compact`'s one byte of overlap.
 //!
 //! Each store is at fanout 4. `split_waits_for_load_unlatched` runs on a
 //! 128-frame store for three callers (`2 × F_min(2)`, `F_min(2)` = 64), where
@@ -31,7 +33,11 @@
 //! (`mutation_takes_current_epoch`), CREATE-WAIT-UNDER-MAPLEAF
 //! (`split_waits_for_load_unlatched`); and, from card A-4a-C's rework,
 //! RESTART-GATE-BEFORE-PATH (`restart_releases_its_latches_before_its_gate`),
-//! W4-SAFE-ON-A-LOCAL (`insert_marks_before_releasing_a_damaged_child`).
+//! W4-SAFE-ON-A-LOCAL (`insert_marks_before_releasing_a_damaged_child`),
+//! PLAN-NEW-CELL-LAST (`split_boundaries_every_page_size`); for A-4a-F1:
+//! SP10 and SP11 (`insert_refuses_a_leaf_that_does_not_decode`), SG30 and
+//! SG31 (`leaf_split_at_every_point`), SG68
+//! (`compact_refuses_one_byte_of_overlap`).
 
 mod btree_support;
 mod buf_support;
@@ -50,7 +56,7 @@ use nucleus_store::StoreError;
 use nucleus_store::btree::{BTree, Inserted, RestartCause, TreeEvent, TreeHook};
 use nucleus_store::buf::{Hold, HookPoint, PageKey, PinOutcome, Pool};
 use nucleus_store::entry;
-use nucleus_store::page;
+use nucleus_store::page::{self, PageKind};
 use nucleus_store::poison::Sqlstate;
 
 /// Lock a test mutex, recovering from poison: a panicking test thread must
@@ -2076,4 +2082,258 @@ fn split_waits_for_load_unlatched() {
     let got: BTreeMap<Vec<u8>, Vec<u8>> = walk(&tree, 16).expect("the walk").into_iter().collect();
     assert_eq!(got.len(), 5);
     leak_check(&pool, &[tree]).expect("no leak");
+}
+
+/// A leaf that does not decode is damage at the prune's decision (card
+/// A-4a-C's rework, for A-4a-F1 (a); L3, where `prune::marks` decodes every
+/// cell of the leaf; §9.2: "another check that damaged data from the device
+/// can fail"): a leaf root holding one cell whose entry key does not decode,
+/// then one whose value does not (a reserved tag), beside prunable versions
+/// and with `F0` bytes free, so that an insert of a cell of `F0 + G` bytes
+/// reaches L3 and would prune and fit. Pass: `Corrupt`, the store poisoned
+/// with XX001, no `FirstMutation` and nothing allocated. Mutants SP10 (the
+/// key's decode passes through) and SP11 (the value's), under which the
+/// insert prunes, fits and answers `New`.
+#[test]
+fn insert_refuses_a_leaf_that_does_not_decode() {
+    let (f0, xk) = (100usize, user_key(0x02, 8));
+    let cases: Vec<(&str, Cell)> = vec![
+        (
+            "a key past its terminator",
+            Cell {
+                key: vec![0x41, 0x00, 0x00, 0x01],
+                value: live(&[1]).expect("a value"),
+            },
+        ),
+        (
+            "a value of a reserved tag",
+            Cell {
+                key: entry::entry_key(&[0x41], 5),
+                value: vec![9],
+            },
+        ),
+    ];
+    for (named, damaged) in cases {
+        assert!(
+            entry::validate_entry(&damaged.key, &damaged.value).is_err(),
+            "{named}: the fixture's cell is one the entry layout refuses"
+        );
+        let (_file, pool) = store(4096, 34, FANOUT, 1).expect("a store");
+        let steer = Steer::new();
+        let mut cells: Vec<Cell> = vec![damaged];
+        let mut pruned = 0usize;
+        for ts in [30u64, 20, 10] {
+            let c = cell_of_cost(&xk, ts, 39).expect("a version of X");
+            if ts != 30 {
+                pruned += cell_cost(&c.key, &c.value);
+            }
+            cells.push(c);
+        }
+        let (root, _held) =
+            leaf_root_with_free(&pool, 4096, f0, &cells, usize::MAX).expect("the leaf root");
+        assert_eq!(leaf_free(&pool, root).expect("free"), f0);
+        let before = pool.lpid_stats().expect("stats").next_lpid;
+        let tree = BTree::at(&pool, root).with_hook(steer.hook());
+        // The new cell does not fit, and fits once the two versions are gone.
+        let new = new_cell(20, f0 + pruned).expect("the new cell");
+        let err = tree
+            .insert(&new.key, &new.value, 30)
+            .expect_err(&format!("{named}: the leaf does not decode"));
+        assert!(matches!(err, StoreError::Corrupt(_)), "{named}: {err:?}");
+        assert_eq!(
+            pool.poison().class(),
+            Some(Sqlstate::DataCorrupted),
+            "{named}: poisoned"
+        );
+        let log = steer.log();
+        assert!(
+            !log.iter().any(|e| matches!(e, TreeEvent::FirstMutation)),
+            "{named}: the failed insert mutated: {log:?}"
+        );
+        assert_eq!(
+            pool.lpid_stats().expect("stats").next_lpid,
+            before,
+            "{named}: nothing allocated"
+        );
+    }
+}
+
+/// The cells of a leaf page in a buffer of its own, each an entry key and
+/// its value, in slot order.
+fn buf_cells(buf: &[u8]) -> Result<LeafCells, StoreError> {
+    let h = page::header(buf)?;
+    let mut cells = Vec::with_capacity(h.nslots);
+    for i in 0..h.nslots {
+        let (k, v) = page::leaf_cell(buf, i)?;
+        cells.push((k.to_vec(), v.to_vec()));
+    }
+    Ok(cells)
+}
+
+/// `page::leaf_split_at` at every point of a leaf (card A-4a-C's rework, for
+/// A-4a-F1 (b); S-STORE §6.4's separator; a direct page test, placed here
+/// because this card's Touch has no `tests/page_format.rs`, and unreachable
+/// through the tree: a split runs only once the cells and the new one pass
+/// `U`, and each costs at most `Q`, so no point the plan chooses is 1 or
+/// `n − 1`): a 4096-byte leaf with four cells of different costs, each of
+/// the five cells in turn the pending one, is split at every `m` from 0 to
+/// `n`. Pass: `m` in `1..n` answers the shortest separator, by the test's
+/// oracle, and each page holds exactly its cells; `m = 0` and `m = n` are
+/// refused with `Invalid`, nothing written. Mutants SG30 (`m = n − 1`
+/// refused) and SG31 (`m = 1` refused).
+#[test]
+fn leaf_split_at_every_point() -> Result<(), StoreError> {
+    let ps = 4096usize;
+    let mut cells: Vec<Cell> = Vec::new();
+    for (i, vlen) in [300usize, 400, 500, 600, 200].into_iter().enumerate() {
+        let byte = u8::try_from(i).map_err(|_| invalid("a key's first byte"))?;
+        let key = entry::entry_key(&user_key(0x41 + byte, 8), 5);
+        cells.push(Cell {
+            key,
+            value: live(&vec![0x5A; vlen])?,
+        });
+    }
+    for pending_at in 0..cells.len() {
+        let mut held = cells.clone();
+        let pending = held.remove(pending_at);
+        for m in 0..=held.len() {
+            let mut left = vec![0u8; ps];
+            page::init(&mut left, PageKind::Leaf)?;
+            for c in &held {
+                let pos = match page::leaf_find(&left, &c.key)? {
+                    Ok(_) => return Err(invalid("a duplicate key in the fixture")),
+                    Err(p) => p,
+                };
+                if !page::leaf_insert(&mut left, pos, &c.key, &c.value)? {
+                    return Err(invalid("the fixture's leaf does not fit its page"));
+                }
+            }
+            let mut all = held.clone();
+            let pos = match page::leaf_find(&left, &pending.key)? {
+                Ok(_) => return Err(invalid("the pending cell is already there")),
+                Err(p) => p,
+            };
+            all.insert(pos, pending.clone());
+            let mut right = vec![0u8; ps];
+            let (before_left, before_right) = (left.clone(), right.clone());
+            let out = page::leaf_split_at(&mut left, &mut right, (&pending.key, &pending.value), m);
+            let n = all.len();
+            if m == 0 || m == n {
+                assert!(
+                    matches!(out, Err(StoreError::Invalid(_))),
+                    "the pending cell at {pending_at}, m = {m} of {n}: {out:?}"
+                );
+                assert_eq!(left, before_left, "m = {m}: the left page was written");
+                assert_eq!(right, before_right, "m = {m}: the right page was written");
+                continue;
+            }
+            let sep = out.map_err(|e| invalid(&format!("m = {m} of {n}: {e:?}")))?;
+            let (last_left, first_right) = (
+                all.get(m - 1)
+                    .ok_or_else(|| invalid("left's last"))?
+                    .key
+                    .clone(),
+                all.get(m)
+                    .ok_or_else(|| invalid("right's first"))?
+                    .key
+                    .clone(),
+            );
+            assert!(
+                separates(&last_left, &sep, &first_right),
+                "m = {m}: the oracle"
+            );
+            assert_eq!(
+                sep,
+                shortest(&last_left, &first_right),
+                "m = {m}: the shortest"
+            );
+            let pairs = |from: usize, to: usize| -> LeafCells {
+                all[from..to]
+                    .iter()
+                    .map(|c| (c.key.clone(), c.value.clone()))
+                    .collect()
+            };
+            assert_eq!(buf_cells(&left)?, pairs(0, m), "m = {m}: the left page");
+            assert_eq!(buf_cells(&right)?, pairs(m, n), "m = {m}: the right page");
+            page::header(&left)?;
+            page::header(&right)?;
+        }
+    }
+    Ok(())
+}
+
+/// `page::compact` refuses one byte of overlap (card A-4a-C's rework, for
+/// A-4a-F1 (d); a direct page test, as `leaf_split_at_every_point` is): a
+/// leaf page written by hand whose two cells lie inside the cell area, the
+/// second within the first, and whose lengths sum to the area's 100 bytes
+/// plus one. Pass: `Corrupt`, and the page byte-for-byte unchanged. With
+/// the second cell one byte shorter, so that the sum is the area exactly,
+/// the page compacts: the refusal sits on the one byte. Mutant SG68 (one
+/// byte of overlap admitted).
+#[test]
+fn compact_refuses_one_byte_of_overlap() -> Result<(), StoreError> {
+    let ps = 4096usize;
+    // (the second cell's length, whether `compact` admits the page).
+    for (len, admits) in [(11usize, false), (10, true)] {
+        let mut buf = vec![0u8; ps];
+        page::init(&mut buf, PageKind::Leaf).expect("a page");
+        let field = |buf: &mut [u8], at: usize, bytes: &[u8]| {
+            buf.get_mut(at..at + bytes.len())
+                .expect("the page's field")
+                .copy_from_slice(bytes);
+        };
+        // The B+tree header (§3.1's layout, little-endian): `nslots` 2 at
+        // 24, `free_start` 44 + 2 × 4 at 28, `free_end` `ps − 100` at 32.
+        field(&mut buf, 24, &2u16.to_le_bytes());
+        field(
+            &mut buf,
+            28,
+            &((page::HEADER + 2 * page::SLOT) as u32).to_le_bytes(),
+        );
+        field(&mut buf, 32, &((ps - 100) as u32).to_le_bytes());
+        // The slots, from 44: the first cell is the cell area's first 90
+        // bytes; the second lies inside it, `len` bytes ending 11 short of
+        // the page's end.
+        field(&mut buf, 44, &((ps - 90) as u16).to_le_bytes());
+        field(&mut buf, 46, &90u16.to_le_bytes());
+        field(&mut buf, 48, &((ps - 11) as u16).to_le_bytes());
+        field(
+            &mut buf,
+            50,
+            &(u16::try_from(len).unwrap_or(0)).to_le_bytes(),
+        );
+        // Both cells are inside the cell area, as `page::slot` requires.
+        assert_eq!(
+            page::slot(&buf, 0)?,
+            (ps - 90, 90),
+            "len {len}: the first cell"
+        );
+        assert_eq!(
+            page::slot(&buf, 1)?,
+            (ps - 11, len),
+            "len {len}: the second cell"
+        );
+        let before = buf.clone();
+        let out = page::compact(&mut buf);
+        if admits {
+            assert!(
+                out.is_ok(),
+                "len {len}: a page whose cells fill the area compacts: {out:?}"
+            );
+            assert_eq!(
+                page::header(&buf)
+                    .expect("the compacted page's header")
+                    .free_end,
+                ps - 100,
+                "len {len}: the compacted page's cell area"
+            );
+        } else {
+            assert!(
+                matches!(out, Err(StoreError::Corrupt(_))),
+                "len {len}: one byte of overlap: {out:?}"
+            );
+            assert_eq!(buf, before, "len {len}: a refused page is not written");
+        }
+    }
+    Ok(())
 }
