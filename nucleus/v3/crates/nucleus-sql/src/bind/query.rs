@@ -432,6 +432,47 @@ impl Binder<'_> {
         Ok(())
     }
 
+    /// An operand of a set operation holds no locking clause of its own (§4;
+    /// PG 17.11 `transformSetOperationTree` refuses a clause written in a
+    /// parenthesized arm as it refuses one written after the operation,
+    /// observed by card C-2b, `x3`; card C-2c, follow-up C-2a-F6): 0A000 `%s
+    /// is not allowed with UNION/INTERSECT/EXCEPT`, `%s` the clause's word.
+    /// Read on the parse tree, before the operand is bound, so that it comes
+    /// before a fault of the operand's binding; only the clause the operand
+    /// itself holds, through the parentheses of nested queries, by iteration
+    /// (B6). A clause a FROM subquery or an expression subquery inside the
+    /// operand holds is that query's own, and binds as any other (card C-2c,
+    /// Limit 7); a clause of a set operation inside the operand is refused
+    /// when that operation is bound.
+    fn refuse_operand_lock(operand: &ASetExpr) -> Result<(), BindError> {
+        let mut operand = operand;
+        loop {
+            match operand {
+                ASetExpr::Query(query) => {
+                    if let Some(lock) = query.locks.first() {
+                        let lock = match lock.lock_type {
+                            LockType::Update => "FOR UPDATE",
+                            LockType::Share => "FOR SHARE",
+                        };
+                        return Err(BindError::LockNotAllowed {
+                            lock,
+                            what: "UNION/INTERSECT/EXCEPT",
+                        });
+                    }
+                    operand = &query.body;
+                }
+                ASetExpr::Select(_)
+                | ASetExpr::Values(_)
+                | ASetExpr::SetOperation { .. }
+                | ASetExpr::Table(_)
+                | ASetExpr::Insert(_)
+                | ASetExpr::Update(_)
+                | ASetExpr::Delete(_)
+                | ASetExpr::Merge(_) => return Ok(()),
+            }
+        }
+    }
+
     /// The inputs of a query level's FROM items, in FROM order: each item's
     /// first relation and each join's right input, a parenthesized join's
     /// inputs in order. An input is a relation, a FROM subquery or a VALUES
@@ -565,6 +606,10 @@ impl Binder<'_> {
                     current = left;
                 }
                 other => {
+                    // The leftmost operand is one when the chain has a step.
+                    if !steps.is_empty() {
+                        Self::refuse_operand_lock(other)?;
+                    }
                     // A leaf of a set operation keeps its unknowns for the common type (§3.6).
                     let saved = self.resolve_unknowns;
                     self.resolve_unknowns = steps.is_empty();
@@ -580,6 +625,8 @@ impl Binder<'_> {
         steps.reverse();
         let mut rest: Vec<SetOp> = Vec::with_capacity(steps.len());
         for (op, quantifier, right) in steps {
+            // Each right operand is checked before it is bound, as the leftmost was.
+            Self::refuse_operand_lock(right)?;
             if matches!(op, SetOperator::Minus) {
                 return Err(not_supported("MINUS"));
             }

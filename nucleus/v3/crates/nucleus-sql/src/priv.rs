@@ -35,7 +35,7 @@ use std::collections::{BTreeSet, HashSet};
 use crate::catalog::{Catalog, CatalogId, FuncRef, Object, Privilege};
 use crate::error::BindError;
 use crate::statement::{
-    BoundQuery, BoundStatement, ConflictAction, Expr, Head, RteKind, SetExpr, StatementKind,
+    BoundQuery, BoundStatement, ConflictAction, Expr, Head, Join, RteKind, SetExpr, StatementKind,
     UsingCopy, push_query_roots,
 };
 
@@ -364,6 +364,12 @@ fn compared_columns(statement: &BoundStatement) -> HashSet<usize> {
     for_each_query(statement, &mut |query| {
         comparison_columns(&query.body, &mut compared)
     });
+    // The joins of an UPDATE's FROM items and of a DELETE's USING items are
+    // in no query of the statement: their comparisons are rule c's as a
+    // SELECT's are (card C-2c, D-6).
+    for join in statement.dml_joins() {
+        comparison_join_columns(join, &mut compared);
+    }
     compared
 }
 
@@ -374,13 +380,7 @@ fn comparison_columns(body: &SetExpr, compared: &mut HashSet<usize>) {
         SetExpr::Select(select) => {
             for item in &select.from {
                 for join in &item.joins {
-                    for comparison in &join.using {
-                        comparison.for_each(&mut |node| {
-                            if matches!(node.head, Head::Column { .. }) {
-                                compared.insert(node as *const Expr as usize);
-                            }
-                        });
-                    }
+                    comparison_join_columns(join, compared);
                 }
             }
         }
@@ -392,6 +392,17 @@ fn comparison_columns(body: &SetExpr, compared: &mut HashSet<usize>) {
             }
         }
         SetExpr::Values(_) => {}
+    }
+}
+
+/// The column references inside one join's USING or NATURAL comparisons.
+fn comparison_join_columns(join: &Join, compared: &mut HashSet<usize>) {
+    for comparison in &join.using {
+        comparison.for_each(&mut |node| {
+            if matches!(node.head, Head::Column { .. }) {
+                compared.insert(node as *const Expr as usize);
+            }
+        });
     }
 }
 
@@ -460,6 +471,14 @@ pub(crate) fn for_each_query(statement: &BoundStatement, f: &mut dyn FnMut(&Boun
     {
         roots.extend(assignments.iter().map(|a| &a.value));
         roots.extend(where_clause.iter());
+    }
+    // The joins of an UPDATE's FROM items and of a DELETE's USING items:
+    // their ON conditions and USING comparisons, as a SELECT's are among the
+    // roots of its query (`push_query_roots`), for the expression subqueries
+    // under them (card C-2c, D-6).
+    for join in statement.dml_joins() {
+        roots.extend(join.on.iter());
+        roots.extend(join.using.iter());
     }
     for root in roots {
         visit_subqueries(root, f);

@@ -396,7 +396,8 @@ pub enum Head {
         /// The comparison operator.
         op: OpHead,
     },
-    /// `expr op ANY|ALL (subquery)`. Arguments: the expression. Subqueries: one.
+    /// `expr op ANY|ALL (array or subquery)`. Arguments: the expression and,
+    /// for an array operand, the array. Subqueries: one for a subquery.
     Quantified {
         /// `ANY`/`SOME` or `ALL`.
         quantifier: Quantifier,
@@ -837,8 +838,9 @@ pub struct Update {
     pub target: usize,
     /// The SET assignments.
     pub assignments: Vec<Assignment>,
-    /// The FROM items' range-table entries.
-    pub from: Vec<usize>,
+    /// The FROM items, their joins included: each join's ON condition and
+    /// USING comparisons (§5.1).
+    pub from: Vec<FromItem>,
 }
 
 /// A DELETE's target and USING items.
@@ -846,8 +848,8 @@ pub struct Update {
 pub struct Delete {
     /// The target's range-table entry.
     pub target: usize,
-    /// The USING items' range-table entries.
-    pub using: Vec<usize>,
+    /// The USING items, their joins included, as [`Update::from`]'s.
+    pub using: Vec<FromItem>,
 }
 
 /// A bound statement (docs/C-2-binder.md §1.1).
@@ -981,9 +983,10 @@ fn visit_with_subqueries(expr: &Expr, f: &mut dyn FnMut(&Expr)) {
 impl BoundStatement {
     /// Visit every expression node of the statement, subqueries included,
     /// each once, parent before children, by iteration over the expression
-    /// chains (B6): the statement's query and clauses, then each FROM
-    /// subquery's query, by range-table order (§5.1: every column the
-    /// statement reads).
+    /// chains (B6): the statement's query and clauses, the joins of an
+    /// UPDATE's FROM items and a DELETE's USING items (their ON conditions
+    /// and USING comparisons), then each FROM subquery's query, by
+    /// range-table order (§5.1: every column the statement reads).
     pub fn for_each_expr(&self, f: &mut dyn FnMut(&Expr)) {
         if let Some(query) = &self.query {
             query.for_each_expr(f);
@@ -1015,6 +1018,17 @@ impl BoundStatement {
                 visit_with_subqueries(expr, f);
             }
         }
+        // The joins of an UPDATE's FROM items and of a DELETE's USING items:
+        // each join's ON condition and USING comparisons, with their
+        // subqueries, as a SELECT's (`push_set_roots`).
+        for join in self.dml_joins() {
+            if let Some(on) = &join.on {
+                visit_with_subqueries(on, f);
+            }
+            for comparison in &join.using {
+                visit_with_subqueries(comparison, f);
+            }
+        }
         // Each FROM subquery's query, once: it is an entry of the range
         // table, never a part of another query's expressions.
         for rte in &self.range_table {
@@ -1022,6 +1036,19 @@ impl BoundStatement {
                 query.for_each_expr(f);
             }
         }
+    }
+
+    /// The joins of an UPDATE's FROM items and of a DELETE's USING items, in
+    /// FROM order: the ON conditions and USING comparisons that no query of
+    /// the statement holds (§5.1; card C-2c, D-5). Empty for every other
+    /// statement, and for an UPDATE or a DELETE without such an item.
+    pub(crate) fn dml_joins(&self) -> impl Iterator<Item = &Join> {
+        let items: &[FromItem] = match (self.update.as_ref(), self.delete.as_ref()) {
+            (Some(update), None) => &update.from,
+            (None, Some(delete)) => &delete.using,
+            _ => &[],
+        };
+        items.iter().flat_map(|item| item.joins.iter())
     }
 
     /// Every column reference of the statement, in the order

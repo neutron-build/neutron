@@ -64,6 +64,8 @@ pub const CATEGORY_ARRAY: char = 'A';
 
 const VARHDRSZ: i32 = 4;
 const NUMERIC_MAX_PRECISION: u64 = 1000;
+/// The largest int32: what a written type modifier may be (card C-2c, D-1).
+const INT32_MAX: u64 = 2_147_483_647;
 const INTERVAL_FULL_RANGE: i32 = 0x7FFF;
 const INTERVAL_FULL_PRECISION: i32 = 0x7FFF;
 
@@ -1061,39 +1063,54 @@ pub(crate) fn resolve_data_type(
 /// `timestamptz(p)` and `interval(p)` take the rules of their keyword
 /// spellings; a modifier on a type that takes none is PG17's 42601, naming
 /// the type as written (`pg_catalog.int4(5)`); a modifier that is not a
-/// plain number is outside the slice.
+/// plain number is outside the slice. On a type that takes a modifier each
+/// plain number is read as an int32 first, as PG17 reads a typmod: one past
+/// it is 22003 `value "%s" is out of range for type integer`; then a wrong
+/// count is 22023 `invalid type modifier` (numeric's, `invalid NUMERIC type
+/// modifier`). Both are PG 17.11's by verdict C-2a (follow-up C-2a-F4),
+/// not yet pairs of the doc.
 fn custom_type(
     oid: u32,
     written: &str,
     modifiers: &[sqlparser::ast::TypeModifier],
 ) -> Result<ResolvedType, BindError> {
     use sqlparser::ast::TypeModifier;
-    let mut numbers = Vec::with_capacity(modifiers.len());
+    // Each modifier is a plain number, kept as written: its text is what
+    // the 22003 names. Nothing is read yet.
+    let mut texts: Vec<&str> = Vec::with_capacity(modifiers.len());
     for modifier in modifiers {
         match modifier {
-            TypeModifier::Number(text, false) => match text.parse::<u64>() {
-                Ok(n) => numbers.push(n),
-                Err(_) => {
-                    return Err(unsupported_type(format!("{written} with type modifiers")));
-                }
-            },
-            TypeModifier::Number(_, true)
-            | TypeModifier::Identifier(_)
-            | TypeModifier::String(_) => {
+            TypeModifier::Number(text, false) if is_digits(text) => texts.push(text),
+            TypeModifier::Number(..) | TypeModifier::Identifier(_) | TypeModifier::String(_) => {
                 return Err(unsupported_type(format!("{written} with type modifiers")));
             }
         }
     }
+    // No number is the bare type; a type that takes no modifier is refused
+    // whatever its numbers are.
+    if texts.is_empty() {
+        return Ok(ResolvedType::bare(oid));
+    }
+    if !matches!(
+        oid,
+        VARCHAR | NUMERIC | TIME | TIMESTAMP | TIMESTAMPTZ | INTERVAL
+    ) {
+        return Err(BindError::TypmodNotAllowed(written.to_owned()));
+    }
+    // Every number is read as an int32 before any typmod rule runs.
+    let mut numbers = Vec::with_capacity(texts.len());
+    for text in &texts {
+        numbers.push(typmod_int32(text)?);
+    }
     match (oid, numbers.as_slice()) {
-        (_, []) => Ok(ResolvedType::bare(oid)),
         (VARCHAR, [n]) => Ok(ResolvedType::with(VARCHAR, typmod_varchar(*n)?, None)),
         (NUMERIC, [p]) => Ok(ResolvedType::with(NUMERIC, typmod_numeric(*p, 0)?, None)),
         (NUMERIC, [p, s]) => Ok(ResolvedType::with(
             NUMERIC,
-            typmod_numeric(*p, *s as i64)?,
+            typmod_numeric(*p, typmod_scale(*s)?)?,
             None,
         )),
-        // PG17 refuses a third modifier before it reads the other two.
+        // PG17 refuses a third modifier before the typmod rules run.
         (NUMERIC, [_, _, ..]) => Err(BindError::InvalidTypmod(
             "invalid NUMERIC type modifier".to_owned(),
         )),
@@ -1113,8 +1130,54 @@ fn custom_type(
             let (p, notice) = precision_typmod(Some(*p), "INTERVAL", false);
             Ok(ResolvedType::with(INTERVAL, interval_typmod(p), notice))
         }
-        _ => Err(BindError::TypmodNotAllowed(written.to_owned())),
+        // A wrong count on a type that takes one modifier (PG 17.11's
+        // `anychar_typmodin` and `anytime_typmodin`).
+        (VARCHAR | TIME | TIMESTAMP | TIMESTAMPTZ | INTERVAL, _) => {
+            Err(BindError::InvalidTypmod("invalid type modifier".to_owned()))
+        }
+        // Every type that takes a modifier is matched above, with any count.
+        _ => Err(BindError::NoStatement(usize::MAX)),
     }
+}
+
+/// Whether `text` is a run of digits: what a written type modifier must be
+/// to be a plain number (`5`), as `5.0`, `0x1f` and `5_000` are not.
+fn is_digits(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// A written type modifier read as PG17 reads a typmod (card C-2c, D-1; PG
+/// 17.11 `pg_strtoint32_safe`): `text` is a run of digits, and its value
+/// must fit an int32, else 22003 `value "%s" is out of range for type
+/// integer`, `%s` the text as written. The value is non-negative, 0 to
+/// 2147483647, so that the typmod helpers take it without a cast that can
+/// lose a bit. By its digits: without its leading zeros a run longer than
+/// int32's ten digits is out of range whatever it is, and no wider integer
+/// is parsed.
+fn typmod_int32(text: &str) -> Result<u64, BindError> {
+    let digits = text.trim_start_matches('0');
+    if digits.len() > 10 {
+        return Err(BindError::TypmodOutOfRange(text.to_owned()));
+    }
+    // A run of at most ten digits is a u64, so the parse cannot fail; an
+    // empty run (`0`, `00`) is 0.
+    let value: u64 = if digits.is_empty() {
+        0
+    } else {
+        digits
+            .parse()
+            .map_err(|_| BindError::TypmodOutOfRange(text.to_owned()))?
+    };
+    if value > INT32_MAX {
+        return Err(BindError::TypmodOutOfRange(text.to_owned()));
+    }
+    Ok(value)
+}
+
+/// A written scale as the `i64` [`typmod_numeric`] takes: it was read by
+/// [`typmod_int32`], so 0 to 2147483647, and this cannot lose a bit.
+fn typmod_scale(scale: u64) -> Result<i64, BindError> {
+    i64::try_from(scale).map_err(|_| BindError::NoStatement(usize::MAX))
 }
 
 fn precision_suffix(precision: &Option<u64>) -> String {

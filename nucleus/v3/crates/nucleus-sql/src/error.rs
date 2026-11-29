@@ -281,9 +281,16 @@ pub enum BindError {
     /// 42P18 `could not determine data type of parameter $%d` (§3.3).
     #[error("could not determine data type of parameter ${0}")]
     UndeterminedParameter(usize),
-    /// 22023: a typmod the type does not take; the message is §3.1's (complete).
+    /// 22023: a typmod the type does not take; the message is §3.1's
+    /// (complete), or PG 17.11's `invalid type modifier` for a wrong count
+    /// (verdict C-2a, follow-up C-2a-F4; not yet a pair of the doc).
     #[error("{0}")]
     InvalidTypmod(String),
+    /// 22003 `value "%s" is out of range for type integer`: a written type
+    /// modifier past int4, read as PG17 reads a typmod. Not a pair of the
+    /// doc; PG 17.11's text for it (verdict C-2a, follow-up C-2a-F4).
+    #[error("value \"{0}\" is out of range for type integer")]
+    TypmodOutOfRange(String),
     /// 42804 `column "%s" is of type %s but expression is of type %s`, HINT
     /// `You will need to rewrite or cast the expression.` (§3.4, §3.8).
     #[error(
@@ -503,6 +510,7 @@ impl BindError {
             SchemaNotFound(_) => (INVALID_SCHEMA_NAME, self.to_string(), None, None),
             UndeterminedParameter(_) => (INDETERMINATE_DATATYPE, self.to_string(), None, None),
             InvalidTypmod(_) => ("22023", self.to_string(), None, None),
+            TypmodOutOfRange(_) => ("22003", self.to_string(), None, None),
             ColumnTypeMismatch { .. } => (
                 DATATYPE_MISMATCH,
                 self.to_string(),

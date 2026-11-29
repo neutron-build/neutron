@@ -391,7 +391,11 @@ impl Binder<'_> {
         Ok(out)
     }
 
-    /// `x op ANY|ALL (array or subquery)`.
+    /// `x op ANY|ALL (array or subquery)`. The array operand stays in the
+    /// node as its second argument, after the coerced expression, so that
+    /// §5.1's record holds every read and call inside it (card C-2c, D-4);
+    /// its element type resolves the operator, as at card C-2a. A subquery
+    /// operand is one subquery of the node.
     fn quantified(
         &mut self,
         left: Expr,
@@ -401,20 +405,25 @@ impl Binder<'_> {
         clause: Clause,
     ) -> Result<Expr, BindError> {
         let name = binary_name(op);
-        let (rhs, subqueries) = match right {
+        let (rhs, array, subqueries) = match right {
             AExpr::Subquery(query) => {
                 let bound = self.bind_subquery(query)?;
                 if bound.outputs.len() != 1 {
                     return Err(BindError::SubqueryTooManyColumns);
                 }
                 let ty = bound.outputs[0].r#type;
-                (Expr::leaf(ty, Head::Const { text: None }), vec![bound])
+                (
+                    Expr::leaf(ty, Head::Const { text: None }),
+                    None,
+                    vec![bound],
+                )
             }
             array => {
                 let right = self.bind_expr(array, clause)?;
                 match types::array_element(right.ty.oid) {
                     Some(elem) => (
                         Expr::leaf(PgType::bare(elem), Head::Const { text: None }),
+                        Some(right),
                         Vec::new(),
                     ),
                     None => return Err(not_supported(format!("{name} ANY/ALL over a non-array"))),
@@ -433,10 +442,14 @@ impl Binder<'_> {
             quantifier,
             op: self.op_head(&resolved),
         };
+        // Arguments: the expression, then the array when the operand is one.
+        let mut args = Vec::with_capacity(1 + array.iter().count());
+        args.push(left);
+        args.extend(array);
         Ok(Expr::node(
             PgType::bare(types::BOOL),
             head,
-            vec![left],
+            args,
             subqueries,
         ))
     }
