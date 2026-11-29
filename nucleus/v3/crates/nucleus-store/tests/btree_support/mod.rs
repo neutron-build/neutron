@@ -349,6 +349,29 @@ pub fn evict_out(pool: &Pool<TreeFile>, key: PageKey) -> Result<(), StoreError> 
     }
 }
 
+/// Whether the frame holding `key` can be evicted as [`evict_out`] evicts
+/// one (card A-4a-B's rework, for A-4a-B-F1 (h)): the same call, answering
+/// `true` when it gave `Obtained`, and the frame went back to the free list.
+/// `false` when the frame is pinned, latched or not resident, which answers
+/// `NotVictim` and leaves it where it is.
+pub fn evicted(pool: &Pool<TreeFile>, key: PageKey) -> Result<bool, StoreError> {
+    let f = frame_of(pool, key)?;
+    match pool.evict_frame(f, &Hold::nothing())? {
+        EvictOutcome::Obtained(res) => {
+            drop(res);
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+/// How many pins the frame holding `key` has ([`Pool::frame_info`]'s count,
+/// every holder's): what a hook reads of what an operation holds.
+pub fn pins_on(pool: &Pool<TreeFile>, key: PageKey) -> Result<u64, StoreError> {
+    let f = frame_of(pool, key)?;
+    Ok(pool.frame_info(f)?.pins)
+}
+
 /// Evict every resident LPID page, then every resident MapLeaf (Work 8), so
 /// nothing is dirty or resident: a dirty page is written to a fresh slot and
 /// its entry set first (§5.2), a MapLeaf after the pages whose §4.1 pins it
@@ -614,6 +637,54 @@ pub fn build(pool: &Pool<TreeFile>, shape: &Shape) -> Result<u64, StoreError> {
     }
 }
 
+/// A hand-built inner page over pages the caller names (card A-4a-B's
+/// rework, for A-4a-B-F1 (d) and (e)): unlike [`build`], which makes every
+/// child of a shape, this writes one Inner page whose cells are
+/// `(child LPID, separator)` in the order given, with no check of the
+/// separators' order or of the children's names, and `right` as its
+/// right-most child. A fixture can so name LPID 0, or one page twice.
+/// Answers the page's LPID.
+pub fn build_inner_over(
+    pool: &Pool<TreeFile>,
+    cells: &[(u64, Vec<u8>)],
+    right: u64,
+) -> Result<u64, StoreError> {
+    let x = fresh_page(pool)?;
+    rewrite(pool, x, |g| {
+        page::init_body(g, PageKind::Inner)?;
+        for (child, sep) in cells {
+            let pos = page::header(g)?.nslots;
+            if !page::inner_insert(g, pos, PageId(*child), sep)? {
+                return Err(invalid("the fixture's inner page does not fit its page"));
+            }
+        }
+        page::set_right_child(g, PageId(right))?;
+        Ok(())
+    })?;
+    Ok(x)
+}
+
+/// A hand-built leaf whose slots hold `cells` in the order given, whatever
+/// that order is (card A-4a-B's rework, for A-4a-B-F1 (e)): [`build`]
+/// inserts each cell at its sorted position and refuses a duplicate key,
+/// which a fixture of a damaged leaf must be allowed to hold. Answers the
+/// page's LPID.
+pub fn build_leaf_as_given(pool: &Pool<TreeFile>, cells: &[Cell]) -> Result<u64, StoreError> {
+    let x = fresh_page(pool)?;
+    rewrite(pool, x, |g| {
+        page::init_body(g, PageKind::Leaf)?;
+        // Each cell goes to slot 0, the last given first, so the page's slots
+        // end in the order given.
+        for c in cells.iter().rev() {
+            if !page::leaf_insert(g, 0, &c.key, &c.value)? {
+                return Err(invalid("the fixture's leaf does not fit its page"));
+            }
+        }
+        Ok(())
+    })?;
+    Ok(x)
+}
+
 /// A fresh page of the pool: `BTree::create`'s empty leaf, its handle dropped.
 fn fresh_page(pool: &Pool<TreeFile>) -> Result<u64, StoreError> {
     let tree = BTree::create(pool)?;
@@ -622,8 +693,9 @@ fn fresh_page(pool: &Pool<TreeFile>) -> Result<u64, StoreError> {
     Ok(x)
 }
 
-/// Rewrite page `x` under its exclusive latch as a first touch does.
-fn rewrite(
+/// Rewrite page `x` under its exclusive latch as a first touch does: for
+/// [`build`] and for a fixture's own damage to a page's bytes.
+pub fn rewrite(
     pool: &Pool<TreeFile>,
     x: u64,
     body: impl FnOnce(&mut [u8]) -> Result<(), StoreError>,

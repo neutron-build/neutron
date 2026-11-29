@@ -1,12 +1,16 @@
 //! S-STORE §6.1's I-TREE on `btree::BTree::check` (card A-4a-B, Work 10): the
 //! seed's five check tests (`tests/check.rs`, cards X-0-F3 and X-0-F3-F1),
-//! ported onto `build` and the new `check`, and this card's three.
+//! ported onto `build` and the new `check`, and this card's three; then, from
+//! its rework (A-4a-B-F1 (e)), one test for each of `check`'s other
+//! rejection rules.
 //!
 //! The trees are hand-built with `btree_support::build` over a write-back
 //! pool, so each test damages exactly one rule and nothing can be masked by
 //! an insert path. The seed's u16 keys become entry keys at one timestamp
 //! (`ek(n, TS)`), which order as the u16s did (I-ENC-ORDER), since the new
-//! `check` also decodes every entry.
+//! `check` also decodes every entry. A damaged leaf's or inner page's own
+//! cells are written with `btree_support::build_leaf_as_given` and
+//! `build_inner_over`, which check nothing.
 //!
 //! Mutants: CHILD0-LO-NONE (`check_rejects_key_below_leftmost_subtree_bound`),
 //! SEP-HI-UNCHECKED (`check_rejects_separator_outside_inherited_bounds`),
@@ -15,11 +19,23 @@
 //! (`check_rejects_key_below_previous_separator_in_inner_page`),
 //! CHECK-NO-DECODE (`check_rejects_undecodable_entry`,
 //! `check_rejects_reserved_tag`), CHECK-NO-HEADER
-//! (`check_rejects_wrong_kind_or_id`).
+//! (`check_rejects_wrong_kind_or_id`); and, each rule made a pass-through:
+//! keys out of order (`check_rejects_leaf_keys_out_of_order`), equal keys
+//! (`check_rejects_equal_leaf_keys`), separators out of order
+//! (`check_rejects_separators_out_of_order`), a page reached twice
+//! (`check_rejects_page_reached_twice`), leaves at two depths
+//! (`check_rejects_leaves_at_two_depths`), an empty inner page
+//! (`check_rejects_empty_inner_page`), overlapping cells
+//! (`check_rejects_overlapping_cells`), a leaf key at or above its `hi`
+//! (`check_rejects_key_at_or_above_leaf_bound`), and the right-most child's
+//! inherited `hi` (`check_rejects_key_above_rightmost_inherited_bound`).
 
 mod btree_support;
 
-use btree_support::{Cell, FANOUT, Shape, TS, build, ek, live, store};
+use btree_support::{
+    Cell, FANOUT, Shape, TS, build, build_inner_over, build_leaf_as_given, ek, invalid, live,
+    rewrite, store,
+};
 use nucleus_store::StoreError;
 use nucleus_store::btree::BTree;
 use nucleus_store::buf::{Hold, PageKey, PinOutcome, Pool};
@@ -383,4 +399,299 @@ fn check_rejects_wrong_kind_or_id() {
         err.contains("is not a tree page's"),
         "unexpected message: {err}"
     );
+}
+
+/// The cells of `keys`, each with the seed's value: the leaf fixtures'.
+fn cells_of(keys: &[u64]) -> Result<Vec<Cell>, StoreError> {
+    let value = v()?;
+    Ok(keys
+        .iter()
+        .map(|&n| Cell {
+            key: k(n),
+            value: value.clone(),
+        })
+        .collect())
+}
+
+/// The three-level tree's shape with two knobs (card A-4a-B's rework;
+/// A-4a-B-F1 (e)): `leaf0`'s keys, in the left-most leaf, which lies under no
+/// bound below and under separator 50 above, and `leaf2`'s keys, in inner
+/// page A's right-most leaf, whose bounds are A's own, `[75, 100)`.
+///
+/// ```text
+/// root (bounds open):        cell (A, 100), right = B
+/// A (bounds (-inf, 100)):    cell (leaf0, 50), cell (leaf1, 75), right = leaf2
+/// B (bounds [100, +inf)):    cell (leaf3, 200), right = leaf4
+/// leaf1: 55, 60, 70          window [50, 75)
+/// leaf3: 100, 120, 150, 180  window [100, 200)
+/// leaf4: 200, 250, 300, 400  window [200, +inf)
+/// ```
+fn three_level_knobs(leaf0: &[u64], leaf2: &[u64]) -> Result<Shape, StoreError> {
+    let leaf1 = build_leaf(&[55, 60, 70])?;
+    let leaf3 = build_leaf(&[100, 120, 150, 180])?;
+    let leaf4 = build_leaf(&[200, 250, 300, 400])?;
+    let a = build_inner(
+        vec![build_leaf(leaf0)?, leaf1],
+        &[50, 75],
+        build_leaf(leaf2)?,
+    )?;
+    let b = build_inner(vec![leaf3], &[200], leaf4)?;
+    build_inner(vec![a], &[100], b)
+}
+
+/// Keys out of order in a leaf (card A-4a-B's rework; A-4a-B-F1 (e); S-STORE
+/// §6.1: "Leaves hold entries with strictly ascending keys"): a leaf root
+/// whose slots hold 10, 30, 20.
+#[test]
+fn check_rejects_leaf_keys_out_of_order() {
+    let (_file, pool) = store(4096, 34, FANOUT, 1).expect("a store");
+    let cells = cells_of(&[10, 30, 20]).expect("the damaged leaf's cells");
+    let root = build_leaf_as_given(&pool, &cells).expect("damaged tree still builds");
+    let tree = BTree::at(&pool, root);
+    let err = tree
+        .check()
+        .expect_err("keys out of order in a leaf are damage");
+    assert!(
+        err.contains("keys out of order at slot 2"),
+        "unexpected message: {err}"
+    );
+    assert_eq!(
+        pool.poison().class(),
+        None,
+        "a client read's XX001 poisons nothing"
+    );
+}
+
+/// Two equal keys in a leaf (card A-4a-B's rework; A-4a-B-F1 (e); S-STORE
+/// §6.1: "strictly ascending"): the order rule refuses a key equal to the
+/// one before it, so a rule that refuses only a smaller one is not the rule.
+#[test]
+fn check_rejects_equal_leaf_keys() {
+    let (_file, pool) = store(4096, 34, FANOUT, 1).expect("a store");
+    let cells = cells_of(&[7, 7]).expect("the damaged leaf's cells");
+    let root = build_leaf_as_given(&pool, &cells).expect("damaged tree still builds");
+    let tree = BTree::at(&pool, root);
+    let err = tree
+        .check()
+        .expect_err("two equal keys in a leaf are damage");
+    assert!(
+        err.contains("keys out of order at slot 1"),
+        "unexpected message: {err}"
+    );
+    assert_eq!(
+        pool.poison().class(),
+        None,
+        "a client read's XX001 poisons nothing"
+    );
+}
+
+/// Separators out of order in an inner page (card A-4a-B's rework;
+/// A-4a-B-F1 (e); S-STORE §6.1): the root's cells are `(leaf_a, 200)` and
+/// `(leaf_b, 100)`. `leaf_b`'s window, `[200, 100)`, is inverted, so it is
+/// keyless: no child's rule can reject the tree, only the separators' order.
+#[test]
+fn check_rejects_separators_out_of_order() {
+    let (_file, pool) = store(4096, 34, FANOUT, 1).expect("a store");
+    let leaf_a =
+        build(&pool, &build_leaf(&[10, 20]).expect("a leaf's shape")).expect("leaf a built");
+    let leaf_b = build(&pool, &build_leaf(&[]).expect("a leaf's shape")).expect("leaf b built");
+    let leaf_c =
+        build(&pool, &build_leaf(&[150, 300]).expect("a leaf's shape")).expect("leaf c built");
+    let root = build_inner_over(&pool, &[(leaf_a, k(200)), (leaf_b, k(100))], leaf_c)
+        .expect("damaged tree still builds");
+    let tree = BTree::at(&pool, root);
+    let err = tree
+        .check()
+        .expect_err("separators out of order are damage");
+    assert!(
+        err.contains("separators out of order at cell 1"),
+        "unexpected message: {err}"
+    );
+    assert_eq!(
+        pool.poison().class(),
+        None,
+        "a client read's XX001 poisons nothing"
+    );
+}
+
+/// A page reached twice (card A-4a-B's rework; A-4a-B-F1 (e); S-STORE §6.1:
+/// every page reachable exactly once): the root's two cells name one keyless
+/// leaf, so no key rule can reject the tree. `pages()` is the same walk
+/// without the rules, and reaches no page twice either.
+#[test]
+fn check_rejects_page_reached_twice() {
+    let (_file, pool) = store(4096, 34, FANOUT, 1).expect("a store");
+    let twice = build(&pool, &build_leaf(&[]).expect("a leaf's shape")).expect("leaf built");
+    let right = build(&pool, &build_leaf(&[150]).expect("a leaf's shape")).expect("leaf built");
+    let root = build_inner_over(&pool, &[(twice, k(50)), (twice, k(100))], right)
+        .expect("damaged tree still builds");
+    let tree = BTree::at(&pool, root);
+    let err = tree.check().expect_err("a page reached twice is damage");
+    assert!(
+        err.contains("is reachable more than once"),
+        "unexpected message: {err}"
+    );
+    let said = tree
+        .pages()
+        .expect_err("pages() reaches no page twice either");
+    assert!(
+        format!("{said:?}").contains("is reachable more than once"),
+        "unexpected message: {said:?}"
+    );
+    assert_eq!(
+        pool.poison().class(),
+        None,
+        "a client read's XX001 poisons nothing"
+    );
+}
+
+/// Leaves at two depths (card A-4a-B's rework; A-4a-B-F1 (e); S-STORE §6.1:
+/// all leaves at one depth): the root's left child is a leaf and its
+/// right-most child an inner page over two leaves. Every key fits the window
+/// the separators around it describe.
+///
+/// ```text
+/// root (bounds open):        cell (leaf0, 50), right = inner
+/// inner (bounds [50, +inf)): cell (leaf1, 80), right = leaf2
+/// leaf0: 10, 20              depth 1
+/// leaf1: 60, 70              depth 3
+/// leaf2: 90                  depth 3
+/// ```
+#[test]
+fn check_rejects_leaves_at_two_depths() {
+    let (_file, pool) = store(4096, 34, FANOUT, 1).expect("a store");
+    let inner = build_inner(
+        vec![build_leaf(&[60, 70]).expect("a leaf's shape")],
+        &[80],
+        build_leaf(&[90]).expect("a leaf's shape"),
+    )
+    .expect("the inner page's shape");
+    let shape = build_inner(
+        vec![build_leaf(&[10, 20]).expect("a leaf's shape")],
+        &[50],
+        inner,
+    )
+    .expect("the damaged tree's shape");
+    let root = build(&pool, &shape).expect("damaged tree still builds");
+    let tree = BTree::at(&pool, root);
+    let err = tree.check().expect_err("leaves at two depths are damage");
+    assert!(
+        err.contains("leaves at different depths"),
+        "unexpected message: {err}"
+    );
+    assert_eq!(
+        pool.poison().class(),
+        None,
+        "a client read's XX001 poisons nothing"
+    );
+}
+
+/// An empty inner page (card A-4a-B's rework; A-4a-B-F1 (e); S-STORE §6.1):
+/// a root with no cell and one leaf as its right-most child.
+#[test]
+fn check_rejects_empty_inner_page() {
+    let (_file, pool) = store(4096, 34, FANOUT, 1).expect("a store");
+    let leaf = build(&pool, &build_leaf(&[10]).expect("a leaf's shape")).expect("leaf built");
+    let root = build_inner_over(&pool, &[], leaf).expect("damaged tree still builds");
+    let tree = BTree::at(&pool, root);
+    let err = tree.check().expect_err("an empty inner page is damage");
+    assert!(err.contains("has no cells"), "unexpected message: {err}");
+    assert_eq!(
+        pool.poison().class(),
+        None,
+        "a client read's XX001 poisons nothing"
+    );
+}
+
+/// Make slot 1 of leaf `x` name slot 0's bytes (card A-4a-B's rework): two
+/// slots over one span.
+fn alias_slot1_to_slot0(pool: &Pool<btree_support::TreeFile>, x: u64) -> Result<(), StoreError> {
+    rewrite(pool, x, |g| {
+        let (off, len) = page::slot(g, 0)?;
+        let off = u16::try_from(off).map_err(|_| invalid("a cell offset past u16"))?;
+        let len = u16::try_from(len).map_err(|_| invalid("a cell length past u16"))?;
+        // Slot `i` is `(offset u16, len u16)` after the header.
+        let at = page::HEADER + page::SLOT;
+        g.get_mut(at..at + 2)
+            .ok_or_else(|| invalid("slot 1's offset bytes"))?
+            .copy_from_slice(&off.to_le_bytes());
+        g.get_mut(at + 2..at + 4)
+            .ok_or_else(|| invalid("slot 1's length bytes"))?
+            .copy_from_slice(&len.to_le_bytes());
+        Ok(())
+    })
+}
+
+/// Overlapping cells (card A-4a-B's rework; A-4a-B-F1 (e); S-STORE §3.1's
+/// layout: cells never overlap): a leaf root of two cells whose second slot
+/// names the first cell's bytes.
+#[test]
+fn check_rejects_overlapping_cells() {
+    let (_file, pool) = store(4096, 34, FANOUT, 1).expect("a store");
+    let root =
+        build(&pool, &build_leaf(&[10, 20]).expect("a leaf's shape")).expect("the leaf built");
+    alias_slot1_to_slot0(&pool, root).expect("slot 1 names cell 0");
+    let tree = BTree::at(&pool, root);
+    let err = tree.check().expect_err("overlapping cells are damage");
+    assert!(err.contains("overlaps"), "unexpected message: {err}");
+    assert_eq!(
+        pool.poison().class(),
+        None,
+        "a client read's XX001 poisons nothing"
+    );
+}
+
+/// A leaf key at or above the leaf's `hi` (card A-4a-B's rework; A-4a-B-F1
+/// (e); S-STORE §6.1: "Every key below child `i` lies in `[sep(i−1), sep(i))`"):
+/// the left-most leaf, whose window is `(-inf, 50)`, holds 50, which is at
+/// the bound, and in a second tree 60, above it. Each is the tree's one
+/// damage.
+#[test]
+fn check_rejects_key_at_or_above_leaf_bound() {
+    for extra in [50u64, 60] {
+        let (_file, pool) = store(4096, 34, FANOUT, 1).expect("a store");
+        let shape =
+            three_level_knobs(&[10, 20, 30, 40, extra], &[]).expect("the damaged tree's shape");
+        let root = build(&pool, &shape).expect("damaged tree still builds");
+        let tree = BTree::at(&pool, root);
+        let err = tree
+            .check()
+            .expect_err("a leaf key at or above its bound is damage");
+        assert!(
+            err.contains("key above the subtree bound"),
+            "extra key {extra}: unexpected message: {err}"
+        );
+        assert_eq!(
+            pool.poison().class(),
+            None,
+            "a client read's XX001 poisons nothing"
+        );
+    }
+}
+
+/// A key at or above the right-most child's inherited `hi` (card A-4a-B's
+/// rework; A-4a-B-F1 (e); S-STORE §6.1: an inner page's right-most child
+/// keeps the page's own `hi`): inner page A's bounds are `(-inf, 100)`, so
+/// its right-most leaf's are `[75, 100)`; the leaf holds 100, at the bound,
+/// and in a second tree 150, above it. Each is the tree's one damage.
+#[test]
+fn check_rejects_key_above_rightmost_inherited_bound() {
+    for keys in [vec![100u64], vec![150]] {
+        let (_file, pool) = store(4096, 34, FANOUT, 1).expect("a store");
+        let shape = three_level_knobs(&[10, 20, 30, 40], &keys).expect("the damaged tree's shape");
+        let root = build(&pool, &shape).expect("damaged tree still builds");
+        let tree = BTree::at(&pool, root);
+        let err = tree
+            .check()
+            .expect_err("a key above the right-most child's bound is damage");
+        assert!(
+            err.contains("key above the subtree bound"),
+            "leaf2 holding {keys:?}: unexpected message: {err}"
+        );
+        assert_eq!(
+            pool.poison().class(),
+            None,
+            "a client read's XX001 poisons nothing"
+        );
+    }
 }

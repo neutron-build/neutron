@@ -13,9 +13,20 @@
 //!   `check_rejects_separator_below_inherited_bound` (G-SEP-LO-SKIPPED),
 //!   `check_rejects_key_below_previous_separator_in_inner_page`
 //!   (G-LO-PRECEDENCE).
+//! - **A leaf's keys lie inside its bounds** (§6.1: "Every key below child
+//!   `i` lies in `[sep(i−1), sep(i))`", the right-most child under the page's
+//!   own `hi`): a key below `lo` and a key at or above `hi` are each damage.
+//!   Tests `check_rejects_key_below_leftmost_subtree_bound` and
+//!   `check_rejects_key_below_previous_separator_in_inner_page` (below `lo`),
+//!   `check_rejects_key_at_or_above_leaf_bound`,
+//!   `check_rejects_key_above_rightmost_inherited_bound`.
 //! - **Shape**: keys strictly ascending in each leaf, separators strictly
 //!   ascending in each inner page, every page reachable exactly once, no cell
-//!   overlap, all leaves at one depth, no empty inner page. Test
+//!   overlap, all leaves at one depth, no empty inner page. One damage each:
+//!   tests `check_rejects_leaf_keys_out_of_order`, `check_rejects_equal_leaf_keys`,
+//!   `check_rejects_separators_out_of_order`, `check_rejects_page_reached_twice`,
+//!   `check_rejects_overlapping_cells`, `check_rejects_leaves_at_two_depths`,
+//!   `check_rejects_empty_inner_page`. No false positive: test
 //!   `check_accepts_a_valid_three_level_tree`.
 //! - **Every page is a tree page named by its LPID** (§3.1, §3.3; new): each
 //!   page is read through the pool, so a load is checked (I-INTEGRITY), and a
