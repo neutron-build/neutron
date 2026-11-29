@@ -1579,16 +1579,16 @@ fn copy_predicate_table() {
     );
 }
 
-/// The fixture of `prev_epoch_record_under_latch` and `prev_epoch_older`
-/// (card A-3c-C-B, Work 9.9), as `evict_prev_epoch`'s in `wb_unit.rs`: `n` 1,
-/// `F` 18, fanout 4, `slot_count` 600, epoch 1. Page
-/// `x` = LPID 1 made and evicted, MapLeaf 0 evicted, then `x` pinned and
-/// touched in epoch 1 (dirty at content epoch 1; MapLeaf 0 resident and
-/// clean); then `flips` stand-in flips. The file, the pool and `x`'s frame.
-///
-/// The type [`prev_epoch_fixture`] answers.
+/// What [`prev_epoch_fixture`] answers: the file, the pool and `x`'s frame.
 type PrevFixture = (Arc<WbFile>, Pool<WbFile, StdPrimitives>, FrameId);
 
+/// The fixture of `prev_epoch_record_under_latch` and `prev_epoch_older`
+/// (card A-3c-C-B, Work 9.9), as `evict_prev_epoch`'s in `wb_unit.rs`: `n` 1,
+/// `F` 18, fanout 4, `slot_count` 600, epoch 1. Page `x` = LPID 1 made and
+/// evicted, MapLeaf 0 evicted, then `x` pinned and touched in epoch 1 (dirty
+/// at content epoch 1; MapLeaf 0 resident and clean); then `flips` stand-in
+/// flips. Each flip opens the next image, so after two the list is open for
+/// image 2 and `x`'s content epoch 1 is below `k = 2`.
 fn prev_epoch_fixture(flips: u32) -> Result<PrevFixture, String> {
     assert_eq!(min_f(1), 18);
     let (file, pool) = wb_pool::<StdPrimitives>(18, 4, 600, 1, H_MIN_TEST)?;
