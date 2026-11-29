@@ -17,22 +17,54 @@
 //! ADVANCE-EPOCH-OVER-RECORDS (`flip_refuses_open_list`);
 //! RECORD-BYTES-STALE (`image_record_bytes_bound`); LIST-ALLOC-LAZY
 //! (`list_reserved_at_open`).
+//!
+//! Card A-3c-C-B's single-threaded tests (Work 9.1, 9.2, 9.5–9.9): the
+//! reserve's draw, claim, install and release against an independent model
+//! over every sequence of five ops (`reserve_table`), the claim's record
+//! appended under its latch (`claim_record_under_latch`), step 2's data phase
+//! (`data_phase_writes_and_adopts`, `data_phase_copies`,
+//! `data_phase_skips_listed`), the copy predicate (`copy_predicate_table`)
+//! and §5.2's previous-epoch write (`prev_epoch_mapleaf`,
+//! `prev_epoch_record_under_latch`, `prev_epoch_older`; and
+//! `evict_prev_epoch`, rewritten, in `wb_unit.rs`). Fixtures: `wb_support`'s
+//! `ckpt_fixture` (card A-3c-C-B, Work 8).
+//!
+//! Mutants (card A-3c-C-B): DRAW-TAKES-COPY, CLAIM-NOT-OLDEST,
+//! INSTALL-OVER-COPY (`reserve_table`); CLAIM-RECORD-AFTER-RELEASE,
+//! CLAIM-NOT-REGISTERED, CLAIM-UNLINK-BEFORE-RECORD
+//! (`claim_record_under_latch`); DATA-PHASE-NO-ADOPT, DATA-PHASE-PICKS-CLEAN
+//! (`data_phase_writes_and_adopts`); DATA-PHASE-ADOPTS-COPY,
+//! DATA-PHASE-SKIPS-COPIES, DATA-PHASE-WRITES-MAP-COPY (`data_phase_copies`);
+//! COPY-PREDICATE-CLEAN-LPID (`copy_predicate_table`); PREV-EPOCH-NO-RECORD
+//! (`evict_prev_epoch`, `prev_epoch_mapleaf`); PREV-EPOCH-RECORD-AFTER-RELEASE
+//! (`prev_epoch_record_under_latch`); PREV-EPOCH-OLDER-RECORDED
+//! (`prev_epoch_older`).
 
 mod wb_support;
 
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+
+use nucleus_env::File;
 use nucleus_store::StoreError;
 use nucleus_store::buf::{
-    FrameId, FrameState, H_MIN, IMAGE_RECORD_BYTES, ImageKey, ImageListInfo, Pool, PoolConfig,
-    PoolStats, Record,
+    DataPhase, EvictOutcome, FrameId, FrameState, H_MIN, Hold, HookPoint, IMAGE_RECORD_BYTES,
+    ImageKey, ImageListInfo, MapPinInfo, PageKey, Pool, PoolConfig, PoolStats, Record,
+    ReserveFrame, ReserveInfo, ReserveSlotInfo, SlotUse,
 };
+use nucleus_store::latch::Holders;
 use nucleus_store::meta::Ref;
+use nucleus_store::page::Kind;
 use nucleus_store::poison::Sqlstate;
 use nucleus_store::sync::StdPrimitives;
-use wb_support::drive::s1_flip;
-use wb_support::fail::{assert_class, class_of};
+use wb_support::ckpt::{ckpt_fixture, first_touch, pin_and_drop};
+use wb_support::drive::{
+    epoch_written_at, evict, evict_out, s1_flip, s3_new_page, s3_touch, slot_bytes,
+};
+use wb_support::fail::{assert_class, class_of, is_stopped};
 use wb_support::file::WbFile;
 use wb_support::oracle::WbOracle;
-use wb_support::{H_MIN_TEST, PS, f_min, min_f, wb_pool};
+use wb_support::{H_MIN_TEST, MARK, PS, f_min, frame_of, min_f, pin, said, wb_pool, wb_pool_on};
 
 /// The key of an LPID.
 fn lpid(x: u64) -> nucleus_store::buf::PageKey {
@@ -588,4 +620,1049 @@ fn image_list_seams() {
         matches!(&refused, Err(StoreError::Invalid(_))),
         "{refused:?}"
     );
+}
+
+// ------------------------------------------------------ card A-3c-C-B
+
+/// A test mutex guard, recovered from poison.
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Run `body` on every sequence of `alphabet` symbols (each `0..alphabet`) of
+/// length 1 to `max_len`.
+fn every_sequence(alphabet: u64, max_len: usize, mut body: impl FnMut(&[u8])) {
+    let mut digits = vec![0u8; max_len];
+    for len in 1..=max_len {
+        let total = alphabet.pow(len as u32);
+        for index in 0..total {
+            let mut rest = index;
+            for d in digits.iter_mut().take(len) {
+                *d = u8::try_from(rest % alphabet).unwrap_or(u8::MAX);
+                rest /= alphabet;
+            }
+            body(&digits[..len]);
+        }
+    }
+}
+
+/// The alphabet of `reserve_table` (card A-3c-C-B, Work 9.1): `Draw`,
+/// `Claim`, `Install(t)` for `t` in 1..=3, and `Release`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Op {
+    /// [`Pool::reserve_draw`].
+    Draw,
+    /// [`Pool::reserve_claim`].
+    Claim,
+    /// Install a copy of `Lpid(t)` into the newest held frame.
+    Install(u64),
+    /// Release the newest held frame.
+    Release,
+}
+
+impl Op {
+    /// The op of a digit: 0 draw, 1 claim, 2–4 install of pages 1–3, 5
+    /// release.
+    fn of(digit: u8) -> Op {
+        match digit {
+            0 => Op::Draw,
+            1 => Op::Claim,
+            2 => Op::Install(1),
+            3 => Op::Install(2),
+            4 => Op::Install(3),
+            _ => Op::Release,
+        }
+    }
+}
+
+/// One slot of `reserve_table`'s model (card A-3c-C-B, Work 9.1): `Free`,
+/// `Copy(key, seq)` or `Taken`; and the state a claim whose record the list
+/// refuses leaves, which is K6's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MS {
+    /// On no page's account.
+    Free,
+    /// A page's copy, by the page's LPID and the install's sequence number.
+    Copy(u64, u64),
+    /// Drawn or claimed, held.
+    Taken,
+    /// A copy a claim took and whose record the list refused.
+    Claiming(u64, u64),
+}
+
+/// `reserve_table`'s model, written from S-STORE §5.6 "Reserve" as Work 3
+/// restates it and from nothing in `reserve.rs`: a draw takes the lowest
+/// `Free` index; a claim takes the `Copy` with the least `seq`, writes it to
+/// the slot the oracle names and lists its record at epoch 1; an install
+/// makes the newest held frame the key's copy with the next `seq`, and is
+/// refused if the key has a copy; a claim of a key the list already records
+/// is refused; after a refusal every later op is stopped; a release frees.
+#[derive(Debug, Clone)]
+struct Model {
+    slots: Vec<MS>,
+    next_seq: u64,
+    /// The held frames, the newest last.
+    held: Vec<usize>,
+    /// The listed records: the page's LPID to its slot.
+    records: BTreeMap<u64, u64>,
+    stopped: bool,
+}
+
+impl Model {
+    /// A fresh reserve of `frames` frames.
+    fn new(frames: u32) -> Model {
+        Model {
+            slots: vec![MS::Free; frames as usize],
+            next_seq: 0,
+            held: Vec::new(),
+            records: BTreeMap::new(),
+            stopped: false,
+        }
+    }
+
+    /// The counters, as [`ReserveInfo`] reports them.
+    fn info(&self) -> (u32, u32, u32, u32, u32) {
+        let mut free = 0;
+        let mut copies = 0;
+        let mut taken = 0;
+        for s in &self.slots {
+            match s {
+                MS::Free => free += 1,
+                MS::Copy(..) => copies += 1,
+                MS::Taken | MS::Claiming(..) => taken += 1,
+            }
+        }
+        (self.slots.len() as u32, free, copies, taken, 0)
+    }
+
+    /// Slot `i`, as [`Pool::reserve_slot`] reports it.
+    fn slot(&self, i: u32) -> ReserveSlotInfo {
+        match self.slots[i as usize] {
+            MS::Free => ReserveSlotInfo::Free,
+            MS::Copy(key, seq) => ReserveSlotInfo::Copy {
+                key: ImageKey::Lpid(key),
+                content_epoch: 1,
+                seq,
+            },
+            MS::Taken => ReserveSlotInfo::Taken,
+            MS::Claiming(key, seq) => ReserveSlotInfo::Claiming {
+                key: ImageKey::Lpid(key),
+                content_epoch: 1,
+                seq,
+            },
+        }
+    }
+
+    /// The lowest `Free` index.
+    fn lowest_free(&self) -> Option<usize> {
+        self.slots.iter().position(|s| *s == MS::Free)
+    }
+
+    /// A draw: the lowest `Free` index, which becomes held, or `None`.
+    fn draw(&mut self) -> Option<usize> {
+        let i = self.lowest_free()?;
+        self.slots[i] = MS::Taken;
+        self.held.push(i);
+        Some(i)
+    }
+
+    /// The `Copy` with the least `seq`: its slot, key and `seq`.
+    fn oldest(&self) -> Option<(usize, u64, u64)> {
+        self.slots
+            .iter()
+            .enumerate()
+            .fold(None, |best, (i, s)| match s {
+                MS::Copy(key, seq) => match best {
+                    Some((_, _, b)) if b <= *seq => best,
+                    _ => Some((i, *key, *seq)),
+                },
+                _ => best,
+            })
+    }
+
+    /// A claim: `Ok(None)` with no copy to take; `Ok(Some(slot))` when it
+    /// took one and listed its record at the slot the oracle names; `Err`
+    /// where the list refuses a second record for the key, after which every
+    /// later op is stopped and the slot is left as K6 made it.
+    fn claim(&mut self, oracle: &mut WbOracle) -> Result<Option<usize>, &'static str> {
+        let Some((i, key, seq)) = self.oldest() else {
+            return Ok(None);
+        };
+        if self.records.contains_key(&key) {
+            self.slots[i] = MS::Claiming(key, seq);
+            self.stopped = true;
+            return Err("the list already records the key");
+        }
+        let slot = oracle.predict_alloc();
+        oracle.wrote(Kind::Leaf as u8, key, slot, 1);
+        self.records.insert(key, slot);
+        self.slots[i] = MS::Taken;
+        self.held.push(i);
+        Ok(Some(i))
+    }
+
+    /// An install into the newest held frame: `Ok(false)` when none is held
+    /// (the op is skipped), `Ok(true)` when the copy is installed with the
+    /// next `seq`, `Err` when the key has a copy, which is refused and stops
+    /// the sequence, the frame going back to the reserve as a dropped one
+    /// does.
+    fn install(&mut self, t: u64) -> Result<bool, &'static str> {
+        let Some(i) = self.held.pop() else {
+            return Ok(false);
+        };
+        if self
+            .slots
+            .iter()
+            .any(|s| matches!(s, MS::Copy(k, _) | MS::Claiming(k, _) if *k == t))
+        {
+            self.slots[i] = MS::Free;
+            self.stopped = true;
+            return Err("the key has a copy");
+        }
+        self.slots[i] = MS::Copy(t, self.next_seq);
+        self.next_seq += 1;
+        Ok(true)
+    }
+
+    /// A release of the newest held frame: whether one was held.
+    fn release(&mut self) -> bool {
+        let Some(i) = self.held.pop() else {
+            return false;
+        };
+        self.slots[i] = MS::Free;
+        true
+    }
+}
+
+/// What `reserve_table` compares after every op (card A-3c-C-B, Work 9.1):
+/// the reserve's counters, each slot, and the three pages' records.
+fn check_table(
+    pool: &Pool<WbFile, StdPrimitives>,
+    file: &WbFile,
+    model: &Model,
+    what: &str,
+) -> Result<(), String> {
+    // The whole struct, destructured with no `..`.
+    let ReserveInfo {
+        frames,
+        free,
+        copies,
+        taken,
+        detached,
+    } = pool.reserve_info().map_err(said)?;
+    let want = model.info();
+    if (frames, free, copies, taken, detached) != want {
+        return Err(format!(
+            "{what}: reserve_info is ({frames}, {free}, {copies}, {taken}, {detached}), not {want:?}"
+        ));
+    }
+    for i in 0..model.slots.len() {
+        let got = pool.reserve_slot(i as u32).map_err(said)?;
+        let want = model.slot(i as u32);
+        if got != want {
+            return Err(format!(
+                "{what}: reserve_slot({i}) is {got:?}, not {want:?}"
+            ));
+        }
+    }
+    for t in 1..=3u64 {
+        let got = pool.image_record(ImageKey::Lpid(t)).map_err(said)?;
+        match (got, model.records.get(&t).copied()) {
+            (None, None) => {}
+            (Some(r), Some(slot)) => {
+                if (r.slot, r.epoch) != (slot, 1) {
+                    return Err(format!(
+                        "{what}: the record of Lpid({t}) names slot {} at epoch {}, not slot \
+                         {slot} at epoch 1",
+                        r.slot, r.epoch
+                    ));
+                }
+                let bytes = slot_bytes(file, slot)?;
+                nucleus_store::page::verify(&bytes, &r, t).map_err(said)?;
+            }
+            (got, want) => {
+                return Err(format!(
+                    "{what}: the record of Lpid({t}) is {got:?}, not {want:?}"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// One sequence of `reserve_table` on a fresh fixture (card A-3c-C-B, Work
+/// 9.1): `n` 1, `F` 18 (`R` 3), fanout 4, `slot_count` 600; pages 1..6 dirty
+/// at the flip. Each op runs on the pool and on the model, an op with no
+/// held frame where it needs one is skipped by both, and after every op the
+/// reserve and the list are compared with the model.
+fn reserve_table_sequence(file: &Arc<WbFile>, ops: &[u8]) -> Result<(), String> {
+    // Below the minimum `R = R_EPOCH_min = n + s + 1` is 3 at `n` 1, `s` 1,
+    // so `N` is 15.
+    const R: u32 = 3;
+    const N: u32 = 15;
+    let pool = wb_pool_on::<StdPrimitives>(Arc::clone(file), 18, 4, 600, 1, H_MIN_TEST)?;
+    for x in 1..=6u64 {
+        let marker = u8::try_from(0x10 + x).map_err(|_| "no marker byte")?;
+        let (_, p) = s3_new_page(&pool, marker).map_err(said)?;
+        drop(p);
+    }
+    if s1_flip(&pool).map_err(said)? != 2 {
+        return Err("the fixture's flip gave another epoch than 2".to_string());
+    }
+    let fresh = ReserveInfo {
+        frames: R,
+        free: R,
+        copies: 0,
+        taken: 0,
+        detached: 0,
+    };
+    if pool.reserve_frames() != (N..18) || pool.reserve_info().map_err(said)? != fresh {
+        return Err("the fixture's reserve is not three free frames at 15..18".to_string());
+    }
+    // The hook log: which frames a draw tried.
+    let tried: Arc<Mutex<Vec<FrameId>>> = Arc::new(Mutex::new(Vec::new()));
+    {
+        let tried = Arc::clone(&tried);
+        pool.set_hook(Some(Arc::new(move |point, _key, frame| {
+            if point == HookPoint::DrawCandidate {
+                lock(&tried).push(frame);
+            }
+        })));
+    }
+    let mut model = Model::new(R);
+    let mut oracle = WbOracle::new(PS, 600, 1);
+    let mut held: Vec<ReserveFrame<'_, WbFile, StdPrimitives>> = Vec::new();
+    for (at, &digit) in ops.iter().enumerate() {
+        let what = format!("sequence {ops:?}, op {at}");
+        let tried_before = lock(&tried).len();
+        match Op::of(digit) {
+            Op::Draw => {
+                // A stopped model changes no more.
+                let free = if model.stopped {
+                    None
+                } else {
+                    model.lowest_free()
+                };
+                let want = if model.stopped { None } else { model.draw() };
+                let got = pool.reserve_draw();
+                match (model.stopped, got) {
+                    (true, got) => {
+                        if !is_stopped(&got, Sqlstate::InternalError) {
+                            return Err(format!(
+                                "{what}: a draw after the refusal answered {got:?}, not Stopped"
+                            ));
+                        }
+                    }
+                    (false, Ok(None)) => {
+                        if want.is_some() {
+                            return Err(format!(
+                                "{what}: the draw found nothing where the model has frame {free:?}"
+                            ));
+                        }
+                    }
+                    (false, Ok(Some(frame))) => {
+                        if Some(frame.index()) != want.map(|i| i as u32) {
+                            return Err(format!(
+                                "{what}: the draw took frame {}, not {want:?}",
+                                frame.index()
+                            ));
+                        }
+                        held.push(frame);
+                    }
+                    (false, Err(e)) => {
+                        return Err(format!("{what}: the draw answered {e:?}"));
+                    }
+                }
+                // DR2: a `Free` frame chosen, before its try. The draw tried
+                // the lowest free one, and no other.
+                let want_tried: Vec<FrameId> =
+                    free.map(|i| FrameId(N + i as u32)).into_iter().collect();
+                let got_tried: Vec<FrameId> =
+                    lock(&tried).iter().skip(tried_before).copied().collect();
+                if model.stopped {
+                    if !got_tried.is_empty() {
+                        return Err(format!(
+                            "{what}: a draw after the refusal tried {got_tried:?}"
+                        ));
+                    }
+                } else if got_tried != want_tried {
+                    return Err(format!(
+                        "{what}: the draw tried {got_tried:?}, not {want_tried:?}"
+                    ));
+                }
+            }
+            Op::Claim => {
+                let got = pool.reserve_claim();
+                if model.stopped {
+                    if !is_stopped(&got, Sqlstate::InternalError) {
+                        return Err(format!(
+                            "{what}: a claim after the refusal answered {got:?}, not Stopped"
+                        ));
+                    }
+                } else {
+                    let want = model.claim(&mut oracle);
+                    match (want, got) {
+                        (Ok(None), Ok(None)) => {}
+                        (Ok(Some(i)), Ok(Some(frame))) => {
+                            if usize::try_from(frame.index()).ok() != Some(i) {
+                                return Err(format!(
+                                    "{what}: the claim took frame {}, not {i}",
+                                    frame.index()
+                                ));
+                            }
+                            held.push(frame);
+                        }
+                        (Err(_), Err(StoreError::Internal(_))) => {
+                            if pool.poison().class() != Some(Sqlstate::InternalError) {
+                                return Err(format!("{what}: the refusal did not mark the store"));
+                            }
+                        }
+                        (want, got) => {
+                            return Err(format!(
+                                "{what}: the claim answered {got:?}, where the model says {want:?}"
+                            ));
+                        }
+                    }
+                }
+            }
+            Op::Install(t) => {
+                let frame = held.pop();
+                if model.stopped {
+                    if frame.is_some() {
+                        return Err(format!("{what}: a frame is held after the refusal"));
+                    }
+                    continue;
+                }
+                let Some(mut frame) = frame else {
+                    if model.held.is_empty() {
+                        continue;
+                    }
+                    return Err(format!(
+                        "{what}: no frame is held where the model holds one"
+                    ));
+                };
+                // The newest held frame, with page `t`'s bytes, read under its
+                // shared latch.
+                {
+                    let p = pin(&pool, PageKey::Lpid(t), &Hold::nothing()).map_err(said)?;
+                    let g = p.latch_shared().map_err(said)?;
+                    frame.bytes_mut().copy_from_slice(&g);
+                }
+                let got = frame.install(ImageKey::Lpid(t), 1);
+                match (model.install(t), got) {
+                    (Ok(true), Ok(())) => {}
+                    (Ok(false), got) => {
+                        return Err(format!(
+                            "{what}: an install with no held frame on the model's side answered \
+                             {got:?}"
+                        ));
+                    }
+                    (Err(_), Err(StoreError::Internal(_))) => {
+                        if pool.poison().class() != Some(Sqlstate::InternalError) {
+                            return Err(format!("{what}: the refusal did not mark the store"));
+                        }
+                    }
+                    (want, got) => {
+                        return Err(format!(
+                            "{what}: the install answered {got:?}, where the model says {want:?}"
+                        ));
+                    }
+                }
+            }
+            Op::Release => {
+                let frame = held.pop();
+                if model.stopped {
+                    if frame.is_some() {
+                        return Err(format!("{what}: a frame is held after the refusal"));
+                    }
+                    continue;
+                }
+                match (frame, model.release()) {
+                    (None, false) => {}
+                    (Some(frame), true) => frame.release_unused(),
+                    (frame, released) => {
+                        return Err(format!(
+                            "{what}: a frame is held on one side only (pool {}, model {released})",
+                            frame.is_some()
+                        ));
+                    }
+                }
+            }
+        }
+        check_table(&pool, file, &model, &what)?;
+    }
+    Ok(())
+}
+
+/// `reserve_table` (card A-3c-C-B, Work 9.1; S-STORE §5.6 "Reserve"; R-1-memory
+/// §4.3): the reserve's draw, claim, install and release against an
+/// independent model, over every sequence of 1 to 5 ops of the six-op
+/// alphabet (9,330 sequences), each on a fresh fixture, and after every op
+/// the counters, each slot and the pages' records compared with the model,
+/// each field-complete. The model is written from §5.6's sentences as Work 3
+/// restates them: a draw takes the lowest `Free` frame and tries no other; a
+/// claim takes the copy with the least `seq` and lists its record at the
+/// slot the oracle names; an install is refused for a key that has a copy;
+/// after a refusal every later op is `Stopped`. The first copy's `seq` is 0,
+/// the reserve counting installs from zero. Mutants DRAW-TAKES-COPY (a draw
+/// tries a copy's frame), CLAIM-NOT-OLDEST, INSTALL-OVER-COPY.
+#[test]
+fn reserve_table() {
+    assert_eq!(min_f(1), 18);
+    // Below the minimum `R = R_EPOCH_min = n + s + 1` is `n + 2` at `n` 1.
+    assert_eq!(r_epoch(1, min_f(1), H_MIN_TEST), 3);
+    let file = Arc::new(WbFile::new().unwrap());
+    file.set_len(600 * u64::from(PS)).unwrap();
+    let mut sequences = 0usize;
+    every_sequence(6, 5, |ops| {
+        sequences += 1;
+        reserve_table_sequence(&file, ops).unwrap_or_else(|e| panic!("{e}"));
+    });
+    assert_eq!(sequences, 6 + 36 + 216 + 1296 + 7776);
+}
+
+/// What the hook of `claim_record_under_latch` records at one point (card
+/// A-3c-C-B, Work 9.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ClaimProbe {
+    /// `image_record(Lpid(1))`.
+    record: Option<Ref>,
+    /// The register's count.
+    in_flight: u32,
+    /// `reserve_find(Lpid(1))`.
+    found: Option<u32>,
+    /// Who holds frame `N`'s latch; read at `ClaimWritten` only.
+    holders: Option<Holders>,
+    /// `reserve_slot(0)`; read at `ClaimWritten` only.
+    slot0: Option<ReserveSlotInfo>,
+}
+
+/// `claim_record_under_latch` (card A-3c-C-B, Work 9.2; S-STORE §5.6
+/// "Reserve": "The claim writes the copy to a fresh slot and appends its
+/// record to the image-record list (§13 step 2) before it releases the copy's
+/// latch. Until that record is in the list, the claimed copy stays findable as
+/// its page's epoch copy, latched by the claim"; R-1-memory §4.3): the
+/// reserve full of copies of pages 1..5, a first touch of page 6 claims page
+/// 1's copy. At `ClaimWritten` no record is listed, the register holds the
+/// frame, the latch is held and the copy is still findable at frame `N`, as
+/// `Claiming`; at `ClaimRecorded` the record is listed and the copy is no
+/// longer findable. The record names the slot the oracle named, whose bytes
+/// carry page 1's epoch-1 marker, written at epoch 1. Mutants
+/// CLAIM-RECORD-AFTER-RELEASE, CLAIM-NOT-REGISTERED,
+/// CLAIM-UNLINK-BEFORE-RECORD.
+#[test]
+fn claim_record_under_latch() {
+    let (file, pool) = ckpt_fixture::<StdPrimitives>(31, &[1, 2, 3, 4, 5, 6], &[], false).unwrap();
+    let pool: &'static Pool<WbFile, StdPrimitives> = Box::leak(Box::new(pool));
+    let n = pool.reserve_frames().start;
+    assert_eq!(n, 41, "N = F − R is 46 − 5 at n 3");
+    let f_n = FrameId(n);
+    for x in 1..=5u64 {
+        first_touch(&pool, lpid(x), u8::try_from(0xA0 + x).unwrap()).unwrap();
+    }
+    // The reserve is full; page 1's copy is the oldest, in frame `N`.
+    assert_eq!(
+        pool.reserve_info().unwrap(),
+        ReserveInfo {
+            frames: 5,
+            free: 0,
+            copies: 5,
+            taken: 0,
+            detached: 0
+        }
+    );
+    assert_eq!(pool.reserve_find(ImageKey::Lpid(1)).unwrap(), Some(0));
+    assert_eq!(
+        pool.reserve_slot(0).unwrap(),
+        ReserveSlotInfo::Copy {
+            key: ImageKey::Lpid(1),
+            content_epoch: 1,
+            seq: 0
+        }
+    );
+    assert_eq!(pool.image_list_info().unwrap().records, 0);
+    // The slot the claim's write takes, as the oracle names it from the
+    // writes the fixture made.
+    let mut oracle = WbOracle::new(PS, 600, 1);
+    for w in file.writes() {
+        oracle.wrote(w.kind, w.id, w.offset / u64::from(PS), w.epoch);
+    }
+    let want = oracle.predict_alloc();
+    let seen: Arc<Mutex<[Option<ClaimProbe>; 2]>> = Arc::new(Mutex::new([None, None]));
+    {
+        let seen = Arc::clone(&seen);
+        pool.set_hook(Some(Arc::new(move |point, _key, frame| {
+            let at = match point {
+                HookPoint::ClaimWritten => 0,
+                HookPoint::ClaimRecorded => 1,
+                _ => return,
+            };
+            if frame != f_n {
+                return;
+            }
+            // Hooks fire holding no pool mutex, so each report can be read.
+            let probe = ClaimProbe {
+                record: pool.image_record(ImageKey::Lpid(1)).unwrap(),
+                in_flight: pool.image_list_info().unwrap().in_flight,
+                found: pool.reserve_find(ImageKey::Lpid(1)).unwrap(),
+                holders: (at == 0).then(|| pool.latch_info(f_n).unwrap().holders),
+                slot0: (at == 0).then(|| pool.reserve_slot(0).unwrap()),
+            };
+            lock(&seen)[at] = Some(probe);
+        })));
+    }
+    let writes_before = file.writes().len();
+    first_touch(&pool, lpid(6), 0xA6).unwrap();
+    let written: ClaimProbe = lock(&seen)[0].expect("ClaimWritten fired for frame N");
+    let recorded: ClaimProbe = lock(&seen)[1].expect("ClaimRecorded fired for frame N");
+    // At `ClaimWritten`: no record yet, the register holds the frame, the
+    // latch held, and the copy findable at frame `N` as `Claiming` (R-1's
+    // probe).
+    assert_eq!(written.record, None);
+    assert_eq!(written.in_flight, 1);
+    assert_eq!(written.holders, Some(Holders::Exclusive));
+    assert_eq!(written.found, Some(0));
+    assert_eq!(
+        written.slot0,
+        Some(ReserveSlotInfo::Claiming {
+            key: ImageKey::Lpid(1),
+            content_epoch: 1,
+            seq: 0
+        })
+    );
+    // At `ClaimRecorded`: the record is in the list and the copy is no longer
+    // findable.
+    let record = recorded
+        .record
+        .expect("the record is listed at ClaimRecorded");
+    assert_eq!((record.slot, record.epoch), (want, 1));
+    assert_eq!(recorded.found, None);
+    assert_eq!(recorded.in_flight, 0);
+    // The record's slot carries page 1's epoch-1 marker, written at epoch 1.
+    let bytes = slot_bytes(&file, record.slot).unwrap();
+    assert_eq!(bytes.get(MARK).copied(), Some(0x81));
+    nucleus_store::page::verify(&bytes, &record, 1).unwrap();
+    assert_eq!(epoch_written_at(&file, record.slot), Some(1));
+    let writes = file.writes();
+    assert_eq!(writes.len(), writes_before + 1, "the claim's one write");
+    let last = writes.last().unwrap();
+    assert_eq!(
+        (last.epoch, last.offset / u64::from(PS)),
+        (1, want),
+        "header epoch 1 at the slot the oracle named"
+    );
+    // Page 6's copy is in frame `N`, the rest where they were.
+    assert_eq!(pool.image_record(ImageKey::Lpid(1)).unwrap(), Some(record));
+    assert_eq!(pool.reserve_find(ImageKey::Lpid(6)).unwrap(), Some(0));
+    assert_eq!(
+        pool.reserve_slot(0).unwrap(),
+        ReserveSlotInfo::Copy {
+            key: ImageKey::Lpid(6),
+            content_epoch: 1,
+            seq: 5
+        }
+    );
+    assert_eq!(
+        pool.reserve_slot(1).unwrap(),
+        ReserveSlotInfo::Copy {
+            key: ImageKey::Lpid(2),
+            content_epoch: 1,
+            seq: 1
+        }
+    );
+    assert_eq!(
+        pool.image_list_info().unwrap(),
+        ImageListInfo {
+            image: Some(1),
+            records: 1,
+            in_flight: 0
+        }
+    );
+    assert_eq!(pool.poison().class(), None);
+}
+
+/// `data_phase_writes_and_adopts` (card A-3c-C-B, Work 9.5; S-STORE §13 step
+/// 2: "every page other than a map page whose epoch-`k` content is not
+/// already at a slot the image map references: the dirty frames with content
+/// epoch `≤ k`" and "when a written frame was not mutated in epoch `k+1` and
+/// its page was not already written for image `k` ..., its new slot also
+/// becomes its current home"): three dirty pages of content epoch 1 are
+/// written, listed and adopted; a clean resident page is left alone. Mutants
+/// DATA-PHASE-NO-ADOPT, DATA-PHASE-PICKS-CLEAN (`written` 4).
+#[test]
+fn data_phase_writes_and_adopts() {
+    let (file, pool) = ckpt_fixture::<StdPrimitives>(31, &[1, 5, 9], &[], false).unwrap();
+    // Page 2: resident and clean, in content epoch 1.
+    pin_and_drop(&pool, 2).unwrap();
+    {
+        let p = pin(&pool, lpid(2), &Hold::nothing()).unwrap();
+        let g = p.latch_shared().unwrap();
+        assert!(!g.is_dirty());
+        assert_eq!(g.content_epoch(), 1);
+    }
+    let old: Vec<(u64, Ref)> = [1u64, 5, 9]
+        .iter()
+        .map(|x| (*x, pool.entry_of(*x).unwrap()))
+        .collect();
+    let phase = pool.step2_data().unwrap();
+    assert_eq!(
+        phase,
+        DataPhase {
+            written: 3,
+            adopted: 3,
+            copies_written: 0
+        }
+    );
+    assert_eq!(pool.image_record(ImageKey::Lpid(2)).unwrap(), None);
+    for (x, old) in old {
+        let r = pool
+            .image_record(ImageKey::Lpid(x))
+            .unwrap()
+            .expect("the page is listed");
+        // A fresh slot, at the content epoch.
+        assert_eq!((r.epoch, r.slot != old.slot), (1, true), "page {x}");
+        // Adopted: the entry is the record.
+        assert_eq!(pool.entry_of(x).unwrap(), r, "page {x}'s entry");
+        // The slot holds the page's `0x80 + x` marker, with header epoch 1.
+        let bytes = slot_bytes(&file, r.slot).unwrap();
+        assert_eq!(
+            bytes.get(MARK).copied(),
+            u8::try_from(0x80 + x).ok(),
+            "page {x}'s marker"
+        );
+        assert_eq!(epoch_written_at(&file, r.slot), Some(1));
+        nucleus_store::page::verify(&bytes, &r, x).unwrap();
+        assert_eq!(pool.slot_use(r.slot).unwrap(), SlotUse::Used);
+        // The frame is clean, in content epoch 1, and holds no §4.1 pin.
+        let f = frame_of(&pool, lpid(x)).unwrap();
+        {
+            let p = pin(&pool, lpid(x), &Hold::nothing()).unwrap();
+            let g = p.latch_shared().unwrap();
+            assert!(!g.is_dirty(), "page {x} is clean");
+            assert_eq!(g.content_epoch(), 1);
+            assert_eq!(p.frame(), f);
+        }
+        assert_eq!(
+            pool.map_pin_info(f).unwrap(),
+            MapPinInfo {
+                dirty_pins: 0,
+                holds_dirty_pin: false
+            },
+            "page {x}'s frame"
+        );
+        let leaf = frame_of(&pool, mapleaf(x / 4)).unwrap();
+        assert_eq!(
+            pool.map_pin_info(leaf).unwrap(),
+            MapPinInfo {
+                dirty_pins: 0,
+                holds_dirty_pin: false
+            },
+            "page {x}'s MapLeaf"
+        );
+        // The old home is kept: its epoch 1 is below `e` (S4).
+        assert_eq!(
+            pool.slot_use(old.slot).unwrap(),
+            SlotUse::Used,
+            "page {x}'s old home"
+        );
+    }
+    assert_eq!(
+        pool.image_list_info().unwrap(),
+        ImageListInfo {
+            image: Some(1),
+            records: 3,
+            in_flight: 0
+        }
+    );
+    assert_eq!(pool.poison().class(), None);
+}
+
+/// `data_phase_copies` (card A-3c-C-B, Work 9.6; S-STORE §13 step 2: "the
+/// dirty frames with content epoch `≤ k`, and the epoch copies (§5.6)"):
+/// after first touches of pages 1 and 2 and of MapLeaf 2, the data phase
+/// writes page 3 and the two pages' epoch copies, never adopting a copy, and
+/// leaves the map page's copy to the map phase. Mutants
+/// DATA-PHASE-ADOPTS-COPY, DATA-PHASE-SKIPS-COPIES,
+/// DATA-PHASE-WRITES-MAP-COPY.
+#[test]
+fn data_phase_copies() {
+    let (file, pool) = ckpt_fixture::<StdPrimitives>(31, &[1, 2, 3], &[2], false).unwrap();
+    first_touch(&pool, lpid(1), 0xA1).unwrap();
+    first_touch(&pool, lpid(2), 0xA2).unwrap();
+    first_touch(&pool, mapleaf(2), 0).unwrap();
+    let old1 = pool.entry_of(1).unwrap();
+    let old2 = pool.entry_of(2).unwrap();
+    assert_eq!((old1.epoch, old2.epoch), (1, 1));
+    let phase = pool.step2_data().unwrap();
+    assert_eq!(
+        phase,
+        DataPhase {
+            written: 1,
+            adopted: 1,
+            copies_written: 2
+        }
+    );
+    for (x, marker, old) in [(1u64, 0x81u8, old1), (2, 0x82, old2)] {
+        let r = pool
+            .image_record(ImageKey::Lpid(x))
+            .unwrap()
+            .expect("the copy is listed");
+        assert_eq!(r.epoch, 1, "page {x}'s record");
+        // The copy's slot holds the page's epoch-1 marker.
+        let bytes = slot_bytes(&file, r.slot).unwrap();
+        assert_eq!(bytes.get(MARK).copied(), Some(marker), "page {x}");
+        nucleus_store::page::verify(&bytes, &r, x).unwrap();
+        // Never adopted: the entry is the page's old home.
+        assert_eq!(pool.entry_of(x).unwrap(), old, "page {x}'s entry");
+        assert_eq!(pool.slot_use(r.slot).unwrap(), SlotUse::Used);
+    }
+    // The copies' frames went back to the reserve; the last two were never
+    // drawn.
+    assert_eq!(pool.reserve_slot(0).unwrap(), ReserveSlotInfo::Free);
+    assert_eq!(pool.reserve_slot(1).unwrap(), ReserveSlotInfo::Free);
+    assert_eq!(pool.reserve_slot(3).unwrap(), ReserveSlotInfo::Free);
+    assert_eq!(pool.reserve_slot(4).unwrap(), ReserveSlotInfo::Free);
+    // MapLeaf 2's copy is the map phase's.
+    assert_eq!(
+        pool.reserve_slot(2).unwrap(),
+        ReserveSlotInfo::Copy {
+            key: ImageKey::map(0, 2),
+            content_epoch: 1,
+            seq: 2
+        }
+    );
+    assert_eq!(pool.image_record(ImageKey::map(0, 2)).unwrap(), None);
+    // Page 3: written and adopted.
+    let r3 = pool
+        .image_record(ImageKey::Lpid(3))
+        .unwrap()
+        .expect("page 3 is listed");
+    assert_eq!(pool.entry_of(3).unwrap(), r3);
+    assert_eq!(
+        pool.reserve_info().unwrap(),
+        ReserveInfo {
+            frames: 5,
+            free: 4,
+            copies: 1,
+            taken: 0,
+            detached: 0
+        }
+    );
+    assert_eq!(
+        pool.image_list_info().unwrap(),
+        ImageListInfo {
+            image: Some(1),
+            records: 3,
+            in_flight: 0
+        }
+    );
+    assert_eq!(pool.poison().class(), None);
+}
+
+/// `data_phase_skips_listed` (card A-3c-C-B, Work 9.7; S-STORE §13 step 2:
+/// "it does not write a page whose epoch-`k` content the list already
+/// records"; §5.2): a page a previous-epoch eviction wrote is listed once,
+/// and the data phase, finding it reloaded and clean, writes nothing.
+#[test]
+fn data_phase_skips_listed() {
+    let (_file, pool) = ckpt_fixture::<StdPrimitives>(31, &[8], &[], false).unwrap();
+    assert!(matches!(
+        evict(&pool, lpid(8)).unwrap(),
+        EvictOutcome::Obtained(_)
+    ));
+    let listed = pool
+        .image_record(ImageKey::Lpid(8))
+        .unwrap()
+        .expect("the previous-epoch write's record");
+    assert_eq!(listed.epoch, 1);
+    assert_eq!(pool.image_list_info().unwrap().records, 1);
+    // Reloaded: clean, in content epoch 1.
+    pin_and_drop(&pool, 8).unwrap();
+    {
+        let p = pin(&pool, lpid(8), &Hold::nothing()).unwrap();
+        let g = p.latch_shared().unwrap();
+        assert!(!g.is_dirty());
+        assert_eq!(g.content_epoch(), 1);
+    }
+    let phase = pool.step2_data().unwrap();
+    assert_eq!(
+        phase,
+        DataPhase {
+            written: 0,
+            adopted: 0,
+            copies_written: 0
+        }
+    );
+    assert_eq!(pool.image_list_info().unwrap().records, 1);
+    assert_eq!(pool.image_record(ImageKey::Lpid(8)).unwrap(), Some(listed));
+    assert_eq!(pool.poison().class(), None);
+}
+
+/// `copy_predicate_table` (card A-3c-C-B, Work 9.8; S-STORE §5.6 "When it
+/// copies": "It copies only if the frame's content epoch `< e`, **and** that
+/// content is not yet at a slot the image map references (the page is dirty
+/// with respect to image `k`)"; §15 S1's A-3c clause): after the flip,
+/// `needs_epoch_copy` answers by the page's dirtiness at content epoch 1,
+/// for an LPID page and for a MapLeaf alike, and `false` at the current
+/// epoch. Mutant COPY-PREDICATE-CLEAN-LPID (the clean page's row).
+#[test]
+fn copy_predicate_table() {
+    let (_file, pool) = ckpt_fixture::<StdPrimitives>(31, &[1], &[2], false).unwrap();
+    assert_eq!(pool.epoch().unwrap(), 2);
+    let needs = |key: PageKey| -> bool {
+        let p = pin(&pool, key, &Hold::nothing()).unwrap();
+        let g = p.latch_exclusive().unwrap();
+        pool.needs_epoch_copy(&g).unwrap()
+    };
+    assert!(needs(lpid(1)), "page 1: dirty, content epoch 1");
+    assert!(!needs(lpid(3)), "page 3: clean, content epoch 1");
+    assert!(
+        needs(mapleaf(2)),
+        "MapLeaf 2: dirty at the flip, content epoch 1"
+    );
+    assert!(
+        !needs(mapleaf(0)),
+        "MapLeaf 0: clean, content epoch 1 (S1's A-3c clause; A-3c-C-C turns this row to true)"
+    );
+    first_touch(&pool, lpid(1), 0xA1).unwrap();
+    assert!(
+        !needs(lpid(1)),
+        "page 1 after its first touch: content epoch 2"
+    );
+}
+
+/// The fixture of `prev_epoch_record_under_latch` and `prev_epoch_older`
+/// (card A-3c-C-B, Work 9.9), as `evict_prev_epoch`'s in `wb_unit.rs`: `n` 1,
+/// `F` 18, fanout 4, `slot_count` 600, epoch 1. Page
+/// `x` = LPID 1 made and evicted, MapLeaf 0 evicted, then `x` pinned and
+/// touched in epoch 1 (dirty at content epoch 1; MapLeaf 0 resident and
+/// clean); then `flips` stand-in flips. The file, the pool and `x`'s frame.
+fn prev_epoch_fixture(
+    flips: u32,
+) -> Result<(Arc<WbFile>, Pool<WbFile, StdPrimitives>, FrameId), String> {
+    assert_eq!(min_f(1), 18);
+    let (file, pool) = wb_pool::<StdPrimitives>(18, 4, 600, 1, H_MIN_TEST)?;
+    let (x, p) = s3_new_page(&pool, 0x31).map_err(said)?;
+    if x != 1 {
+        return Err(format!("page x is LPID {x}, not 1"));
+    }
+    drop(p);
+    evict_out(&pool, lpid(x)).map_err(said)?;
+    evict_out(&pool, mapleaf(0)).map_err(said)?;
+    {
+        let p = pin(&pool, lpid(x), &Hold::nothing()).map_err(said)?;
+        s3_touch(&pool, &p, 0x32).map_err(said)?;
+    }
+    for _ in 0..flips {
+        s1_flip(&pool).map_err(said)?;
+    }
+    let f_x = frame_of(&pool, lpid(x)).map_err(said)?;
+    Ok((file, pool, f_x))
+}
+
+/// `prev_epoch_mapleaf` (card A-3c-C-B, Work 9.9 (b); S-STORE §5.2 "Dirty
+/// victims from the previous epoch", §4.1's two-step write): `n` 1, `F` 18,
+/// fanout 4, `slot_count` 600. Page 1 is made and evicted in epoch 1, which
+/// leaves MapLeaf 0 dirty at content epoch 1 and unpinned; after the flip the
+/// MapLeaf is evicted by the previous-epoch write: its record is keyed by its
+/// map position, keyed apart from LPIDs, names its new home at epoch 1, and
+/// that is the ref its parent holds. Mutant PREV-EPOCH-NO-RECORD.
+#[test]
+fn prev_epoch_mapleaf() {
+    assert_eq!(min_f(1), 18);
+    let (_file, pool) = wb_pool::<StdPrimitives>(18, 4, 600, 1, H_MIN_TEST).unwrap();
+    let (x, p) = s3_new_page(&pool, 0x31).unwrap();
+    assert_eq!(x, 1);
+    drop(p);
+    evict_out(&pool, lpid(x)).unwrap();
+    assert_eq!(s1_flip(&pool).unwrap(), 2);
+    // MapLeaf 0: dirty, unpinned, content epoch 1.
+    let f_m = frame_of(&pool, mapleaf(0)).unwrap();
+    assert_eq!(pool.frame_info(f_m).unwrap().pins, 0);
+    {
+        let p = pin(&pool, mapleaf(0), &Hold::nothing()).unwrap();
+        let g = p.latch_shared().unwrap();
+        assert!(g.is_dirty());
+        assert_eq!(g.content_epoch(), 1);
+    }
+    assert!(matches!(
+        evict(&pool, mapleaf(0)).unwrap(),
+        EvictOutcome::Obtained(_)
+    ));
+    assert_eq!(pool.frame_of(mapleaf(0)).unwrap(), None);
+    let r = pool
+        .image_record(ImageKey::map(0, 0))
+        .unwrap()
+        .expect("the MapLeaf's record");
+    assert_eq!(r.epoch, 1);
+    assert_eq!(pool.latch_leaf_parent(0).unwrap().leaf_ref(), r);
+    // Keyed apart: no LPID's record.
+    assert_eq!(pool.image_record(ImageKey::Lpid(0)).unwrap(), None);
+    assert_eq!(pool.image_list_info().unwrap().records, 1);
+    assert_eq!(pool.image_list_info().unwrap().in_flight, 0);
+    assert_eq!(pool.poison().class(), None);
+}
+
+/// `prev_epoch_record_under_latch` (card A-3c-C-B, Work 9.9 (c); S-STORE
+/// §5.2: "the write's record is also appended to the image-record list (§13
+/// step 2) before the victim's latch is released"): at `VictimWritten` the
+/// record is not yet listed; at `EvictEntrySet`, which the victim's latch
+/// still guards, it is. Mutant PREV-EPOCH-RECORD-AFTER-RELEASE.
+#[test]
+fn prev_epoch_record_under_latch() {
+    let (_file, pool, _f_x) = prev_epoch_fixture(1).unwrap();
+    let pool: &'static Pool<WbFile, StdPrimitives> = Box::leak(Box::new(pool));
+    let listed: Arc<Mutex<Vec<(HookPoint, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+    {
+        let listed = Arc::clone(&listed);
+        pool.set_hook(Some(Arc::new(move |point, key, _frame| {
+            if matches!(point, HookPoint::VictimWritten | HookPoint::EvictEntrySet)
+                && key == lpid(1)
+            {
+                let set = pool.image_record(ImageKey::Lpid(1)).unwrap().is_some();
+                lock(&listed).push((point, set));
+            }
+        })));
+    }
+    assert!(matches!(
+        evict(&pool, lpid(1)).unwrap(),
+        EvictOutcome::Obtained(_)
+    ));
+    let listed = lock(&listed).clone();
+    assert_eq!(
+        listed,
+        vec![
+            (HookPoint::VictimWritten, false),
+            (HookPoint::EvictEntrySet, true)
+        ]
+    );
+    assert_eq!(pool.poison().class(), None);
+}
+
+/// `prev_epoch_older` (card A-3c-C-B, Work 9.9 (d); S-STORE §5.2: "A dirty
+/// victim whose content epoch is below `k` is written with no record"): a
+/// page dirty at content epoch 1 after two flips (`e` 3) is evicted as an
+/// ordinary dirty victim, with no record and its entry at its content epoch.
+/// Mutant PREV-EPOCH-OLDER-RECORDED.
+#[test]
+fn prev_epoch_older() {
+    let (_file, pool, _f_x) = prev_epoch_fixture(2).unwrap();
+    assert_eq!(pool.epoch().unwrap(), 3);
+    assert!(matches!(
+        evict(&pool, lpid(1)).unwrap(),
+        EvictOutcome::Obtained(_)
+    ));
+    assert_eq!(
+        pool.image_list_info().unwrap(),
+        ImageListInfo {
+            image: Some(2),
+            records: 0,
+            in_flight: 0
+        }
+    );
+    let entry = pool.entry_of(1).unwrap();
+    assert_ne!(entry.slot, 0, "the page has a home");
+    assert_eq!(entry.epoch, 1, "its new entry's epoch is the content epoch");
+    assert_eq!(pool.frame_of(lpid(1)).unwrap(), None);
+    assert_eq!(pool.poison().class(), None);
 }

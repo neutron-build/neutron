@@ -32,10 +32,12 @@ use std::thread;
 use buf_support::{Event, Pauser, spawn};
 use nucleus_store::StoreError;
 use nucleus_store::buf::{
-    Fault, FaultPoint, FrameId, FrameReservation, Hold, Hook, HookPoint, PageKey, Pin, Pool,
+    Fault, FaultPoint, FrameId, FrameReservation, Hold, Hook, HookPoint, ImageKey, PageKey, Pin,
+    Pool,
 };
 use nucleus_store::poison::Sqlstate;
 use nucleus_store::sync::StdPrimitives;
+use wb_support::ckpt::s3_first_touch;
 use wb_support::drive::{evict, evict_out, s1_flip, s3_new_page, s3_touch};
 use wb_support::fail::{assert_class, assert_stopped, class_of, is_stopped};
 use wb_support::file::WbFile;
@@ -99,6 +101,14 @@ fn seen(e: &Event, point: HookPoint, key: PageKey) -> bool {
 /// Whether `e` is `Done(name)`.
 fn done(e: &Event, name: &str) -> bool {
     matches!(e, Event::Done(n) if *n == name)
+}
+
+/// The frame of an `Arrived` event.
+fn frame_of_event(e: &Event) -> FrameId {
+    match e {
+        Event::Arrived(_, _, f) => *f,
+        _ => FrameId(u32::MAX),
+    }
 }
 
 /// The fixture of the invariant, panic, mutex and pre-write tests: the
@@ -575,7 +585,7 @@ fn flip_case_a() -> Result<(), String> {
     pz.report(GateExclusiveWaiting, NO_KEY);
     pz.report(SweepStep, NO_KEY);
     pz.report(Restarting, NO_KEY);
-    let (seen_x, first_t, next, r_t, r_x) = thread::scope(|s| -> Result<_, String> {
+    let (seen_x, first_t, next, after, r_t, r_x) = thread::scope(|s| -> Result<_, String> {
         // X holds its registration: every gate try now fails.
         let x = spawn(s, &pz, "X", || s1_flip(&pool).map_err(said));
         let seen_x = seen(&pz.next_event(), GateExclusiveWaiting, NO_KEY);
@@ -598,15 +608,34 @@ fn flip_case_a() -> Result<(), String> {
                 }
             }
         }
-        // The controller lets go of what it holds, C's latch and the gate,
-        // before it joins T: a T that waits for the flip ends all the same,
-        // and the events already read judge it.
+        // The controller lets go of C's latch, so that T's next look can take
+        // it.
         drop(victim);
+        // Card A-3c-C-B (Work 9.10): the gate stays held until T is done or
+        // restarts. Before that card V, dirty from before the flip, was
+        // passed over once the flip had run too, so the flip's timing did not
+        // matter; the acquisition now writes it (§5.2's previous-epoch
+        // write), and V, not C, could be the frame T takes. With the flip
+        // still pending, T's second look passes V over as its first did and
+        // takes C.
+        let mut after = Event::Disconnected;
+        if seen(&next, SweepStep, NO_KEY) {
+            for _ in 0..BOUND {
+                let ev = pz.next_event();
+                if seen(&ev, SweepStep, NO_KEY) || seen(&ev, SweepEnded, NO_KEY) {
+                    continue;
+                }
+                after = ev;
+                break;
+            }
+        }
+        // A T that waits for the flip ends once the gate is let go.
         drop(hold);
+        pz.release_all();
         let r_t = t.join();
         let r_x = x.join();
         drop(reserved);
-        Ok((seen_x, first_t, next, r_t, r_x))
+        Ok((seen_x, first_t, next, after, r_t, r_x))
     })?;
     let _ = c;
     assert!(seen_x, "X did not report GateExclusiveWaiting");
@@ -614,6 +643,10 @@ fn flip_case_a() -> Result<(), String> {
     assert!(
         seen(&next, SweepStep, NO_KEY),
         "T's next event was {next:?}, not SweepStep"
+    );
+    assert!(
+        done(&after, "T"),
+        "T's event after its second look was {after:?}, not its end"
     );
     let got = joined(r_t)??;
     if got != f_c {
@@ -655,18 +688,27 @@ fn flip_case_b() -> Result<(), String> {
             // The unheld event that frees no frame, then T's release.
             drop(c_pin);
             pz.release_all();
-            // The controller lets go of the gate before it reads on, so a T
-            // that waits for the flip ends: the events judge it.
-            drop(hold.take());
+            // Card A-3c-C-B (Work 9.10): the gate stays held while the
+            // controller reads on, until T is done or restarts. Before that
+            // card V, dirty from before the flip, was passed over once the
+            // flip had run too; the acquisition now writes it (§5.2's
+            // previous-epoch write), and V, not C, could be the frame T
+            // takes. With the flip still pending, T's next look passes V
+            // over as its first did and takes C.
+            let mut restarted = false;
             for _ in 0..BOUND {
                 let ev = pz.next_event();
                 if seen(&ev, Restarting, NO_KEY) {
                     restarts += 1;
+                    restarted = true;
                 }
-                if done(&ev, "T") {
+                if done(&ev, "T") || restarted {
                     break;
                 }
             }
+            // A T that waits for the flip ends once the gate is let go.
+            drop(hold.take());
+            pz.release_all();
         }
         let r_t = t.join();
         let r_x = x.join();
@@ -687,42 +729,99 @@ fn flip_case_b() -> Result<(), String> {
 
 /// (c) No C: T's own pass passes V over for the flip and T waits for it
 /// holding nothing; the controller then lets the flip run, and T's
-/// acquisition answers `PoolStarved` (V is now a previous-epoch victim).
+/// acquisition takes V's frame: V is now written as a previous-epoch victim
+/// (S-STORE §5.2, card A-3c-C-B's Work 5a) where it was passed over before,
+/// which answered `PoolStarved`. T is paused before that write, and the
+/// controller pre-touches V's MapLeaf through S3's first touch, right after
+/// the flip: the victim's entry set would otherwise meet the touch check,
+/// which refuses a MapLeaf dirty in the pool at the flip.
 fn flip_case_c() -> Result<(), String> {
-    let (pool, _v) = flip_fixture()?;
+    let (pool, v) = flip_fixture()?;
+    let f_v = pool
+        .frame_of(lpid(v))
+        .map_err(said)?
+        .ok_or("V has no frame")?;
+    // The controller's pin on V's MapLeaf, for the pre-touch: a resident hit,
+    // which no gate hold stands in the way of.
+    let m0 = pin(&pool, mapleaf(0), &Hold::nothing()).map_err(said)?;
     let reserved = all_reserved(&pool)?;
     let hold = pool.gate_shared().map_err(said)?;
     let pz = Pauser::new();
     pool.set_hook(Some(pz.hook()));
+    pz.pause_at(EvictWrite, lpid(v));
     pz.report(GateExclusiveWaiting, NO_KEY);
     pz.report(SweepStep, NO_KEY);
     pz.report(SweepEnded, NO_KEY);
     pz.report(PassEnded, NO_KEY);
     pz.report(Restarting, NO_KEY);
-    let (seen_x, first_t, next, r_t, r_x) = thread::scope(|s| -> Result<_, String> {
-        let x = spawn(s, &pz, "X", || s1_flip(&pool).map_err(said));
-        let seen_x = seen(&pz.next_event(), GateExclusiveWaiting, NO_KEY);
-        let t = spawn(s, &pz, "T", || {
-            pool.reserve_with(&Hold::nothing()).map(|r| r.frame())
-        });
-        let first_t = next_past_sweeps(&pz)?;
-        let next = pz.next_event();
-        // The controller lets the flip run.
-        drop(hold);
-        let r_t = t.join();
-        let r_x = x.join();
-        drop(reserved);
-        Ok((seen_x, first_t, next, r_t, r_x))
-    })?;
+    let (seen_x, first_t, next, at_write, epochs, r_t, r_x) =
+        thread::scope(|s| -> Result<_, String> {
+            let x = spawn(s, &pz, "X", || s1_flip(&pool).map_err(said));
+            let seen_x = seen(&pz.next_event(), GateExclusiveWaiting, NO_KEY);
+            let t = spawn(s, &pz, "T", || {
+                pool.reserve_with(&Hold::nothing()).map(|r| r.frame())
+            });
+            let first_t = next_past_sweeps(&pz)?;
+            let next = pz.next_event();
+            // The controller lets the flip run.
+            drop(hold);
+            // Card A-3c-C-B (Work 9.10): after the flip T's acquisition writes
+            // V. It is paused before the write, holding V's latch and the gate:
+            // there the controller pre-touches V's MapLeaf, once the flip has
+            // run.
+            let mut at_write = Event::Disconnected;
+            let mut epochs = (0u32, false);
+            if seen(&next, Restarting, NO_KEY) {
+                for _ in 0..BOUND {
+                    let ev = pz.next_event();
+                    if arrived(&ev, EvictWrite, lpid(v)) || done(&ev, "T") {
+                        at_write = ev;
+                        break;
+                    }
+                }
+                if arrived(&at_write, EvictWrite, lpid(v)) {
+                    epochs.0 = pool.epoch().map_err(said)?;
+                    s3_first_touch(&pool, &m0, 0).map_err(said)?;
+                    epochs.1 = true;
+                }
+            }
+            pz.release_all();
+            let r_t = t.join();
+            let r_x = x.join();
+            drop(reserved);
+            Ok((seen_x, first_t, next, at_write, epochs, r_t, r_x))
+        })?;
+    drop(m0);
     assert!(seen_x, "X did not report GateExclusiveWaiting");
     assert!(seen(&first_t, PassEnded, NO_KEY), "{first_t:?}");
     assert!(seen(&next, Restarting, NO_KEY), "{next:?}");
-    let e = match joined(r_t)? {
-        Err(e) => e,
-        Ok(got) => return Err(format!("T obtained {got:?} where PoolStarved was expected")),
+    assert!(
+        arrived(&at_write, EvictWrite, lpid(v)),
+        "T's event after the flip was {at_write:?}, not its write of V"
+    );
+    assert_eq!(frame_of_event(&at_write), f_v, "the victim is V's frame");
+    // The flip had run when T reached its write, and the MapLeaf was
+    // pre-touched there.
+    assert_eq!(epochs, (2, true));
+    let got = match joined(r_t)? {
+        Ok(got) => got,
+        Err(e) => {
+            return Err(format!(
+                "T's acquisition answered {e:?} where V's frame {f_v:?} was expected"
+            ));
+        }
     };
-    assert!(matches!(e, StoreError::PoolStarved), "{e:?}");
+    if got != f_v {
+        return Err(format!("T took {got:?}, not V's frame {f_v:?}"));
+    }
     assert_eq!(joined(r_x)??, 2, "X's flip");
     assert_eq!(pool.epoch().map_err(said)?, 2);
+    // V's write is recorded for image 1 (§5.2), and nothing poisoned.
+    let listed = pool
+        .image_record(ImageKey::Lpid(v))
+        .map_err(said)?
+        .ok_or("V's previous-epoch write left no record")?;
+    assert_eq!(listed.epoch, 1);
+    assert_eq!(pool.poison().class(), None);
     Ok(())
 }
