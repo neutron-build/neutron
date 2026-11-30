@@ -345,6 +345,10 @@ pub(crate) fn type_row(catalog_row: Option<TypeRow>, oid: u32) -> Option<TypeRow
             array_oid: t.array_oid,
             category: t.category,
             preferred: t.preferred,
+            input: None,
+            output: None,
+            equality: None,
+            hash: None,
         });
     }
     if let Some(t) = OUTSIDE_TYPES.iter().find(|t| t.oid == oid) {
@@ -353,6 +357,10 @@ pub(crate) fn type_row(catalog_row: Option<TypeRow>, oid: u32) -> Option<TypeRow
             array_oid: t.array_oid,
             category: t.category,
             preferred: t.preferred,
+            input: None,
+            output: None,
+            equality: None,
+            hash: None,
         });
     }
     if array_element(oid).is_some() {
@@ -361,6 +369,10 @@ pub(crate) fn type_row(catalog_row: Option<TypeRow>, oid: u32) -> Option<TypeRow
             array_oid: 0,
             category: CATEGORY_ARRAY,
             preferred: false,
+            input: None,
+            output: None,
+            equality: None,
+            hash: None,
         });
     }
     None

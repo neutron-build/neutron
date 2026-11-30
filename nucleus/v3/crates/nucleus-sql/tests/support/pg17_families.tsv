@@ -1,0 +1,1680 @@
+# PG17 catalog rows for docs/C-2-binder.md §1.2 and §6 (card C-2h), extracted from PostgreSQL 17.11 on 2026-11-30
+# (image docker.io/library/postgres:17@sha256:2d2b8998d31037bf721cfdf764d76ba74171b4fab3431b7f72c27c56ddbdf9e3, through
+# `podman run --rm --network=none --user postgres`; a throwaway initdb; the query is pg17_families.sql beside this file). TAB-separated.
+# pg17_fixture.tsv stays as it is. A row here whose oid that file already holds repeats it, and the double keeps one.
+# type: as pg17_fixture.tsv. typefam: type oid|family oid|method(btree,hash)|the input types of the family's classes that serve the type(, by oid): the type itself, or the input type of its own default classes (- when the family touches the type by a member or procedure alone).
+# typefn: type oid|equality function oid(- none)|default hash function oid(- none). typeio: type oid|input function oid|output function oid.
+# oper and func: as pg17_fixture.tsv. neg: operator oid|negator operator oid|negator function oid(-). Every function oid is a func row of the two files.
+# amop: family oid|left|right|strategy|operator oid|function oid|negator function oid(-). amproc: family oid|left|right|number|function oid.
+# body: function oid|the body as one expression, its leading RETURN or SELECT dropped.
+type	2275	cstring	1263	P	false	p
+type	2278	void	0	P	false	p
+type	2281	internal	0	P	false	p
+typefam	16	424	btree	16
+typefam	16	2222	hash	16
+typefam	17	428	btree	17
+typefam	17	2223	hash	17
+typefam	19	1994	btree	19
+typefam	19	1995	hash	19
+typefam	20	1976	btree	20
+typefam	20	1977	hash	20
+typefam	21	1976	btree	21
+typefam	21	1977	hash	21
+typefam	23	1976	btree	23
+typefam	23	1977	hash	23
+typefam	25	1994	btree	25
+typefam	25	2095	btree	25
+typefam	25	1995	hash	25
+typefam	25	2229	hash	25
+typefam	26	1989	btree	26
+typefam	26	1990	hash	26
+typefam	199	397	btree	2277
+typefam	199	627	hash	2277
+typefam	700	1970	btree	700
+typefam	700	1971	hash	700
+typefam	701	1970	btree	701
+typefam	701	1971	hash	701
+typefam	1000	397	btree	2277
+typefam	1000	627	hash	2277
+typefam	1001	397	btree	2277
+typefam	1001	627	hash	2277
+typefam	1003	397	btree	2277
+typefam	1003	627	hash	2277
+typefam	1005	397	btree	2277
+typefam	1005	627	hash	2277
+typefam	1007	397	btree	2277
+typefam	1007	627	hash	2277
+typefam	1009	397	btree	2277
+typefam	1009	627	hash	2277
+typefam	1014	397	btree	2277
+typefam	1014	627	hash	2277
+typefam	1015	397	btree	2277
+typefam	1015	627	hash	2277
+typefam	1016	397	btree	2277
+typefam	1016	627	hash	2277
+typefam	1021	397	btree	2277
+typefam	1021	627	hash	2277
+typefam	1022	397	btree	2277
+typefam	1022	627	hash	2277
+typefam	1028	397	btree	2277
+typefam	1028	627	hash	2277
+typefam	1042	426	btree	1042
+typefam	1042	2097	btree	1042
+typefam	1042	427	hash	1042
+typefam	1042	2231	hash	1042
+typefam	1043	1994	btree	25
+typefam	1043	2095	btree	25
+typefam	1043	1995	hash	25
+typefam	1043	2229	hash	25
+typefam	1082	434	btree	1082
+typefam	1082	435	hash	1082
+typefam	1083	1996	btree	1083
+typefam	1083	1997	hash	1083
+typefam	1114	434	btree	1114
+typefam	1114	2040	hash	1114
+typefam	1115	397	btree	2277
+typefam	1115	627	hash	2277
+typefam	1182	397	btree	2277
+typefam	1182	627	hash	2277
+typefam	1183	397	btree	2277
+typefam	1183	627	hash	2277
+typefam	1184	434	btree	1184
+typefam	1184	1999	hash	1184
+typefam	1185	397	btree	2277
+typefam	1185	627	hash	2277
+typefam	1186	434	btree	-
+typefam	1186	1982	btree	1186
+typefam	1186	1996	btree	-
+typefam	1186	2000	btree	-
+typefam	1186	1983	hash	1186
+typefam	1187	397	btree	2277
+typefam	1187	627	hash	2277
+typefam	1231	397	btree	2277
+typefam	1231	627	hash	2277
+typefam	1700	1988	btree	1700
+typefam	1700	1998	hash	1700
+typefam	2950	2968	btree	2950
+typefam	2950	2969	hash	2950
+typefam	2951	397	btree	2277
+typefam	2951	627	hash	2277
+typefam	3802	4033	btree	3802
+typefam	3802	4034	hash	3802
+typefam	3807	397	btree	2277
+typefam	3807	627	hash	2277
+typefn	16	60	454
+typefn	17	1948	456
+typefn	19	62	455
+typefn	20	467	949
+typefn	21	63	449
+typefn	23	65	450
+typefn	25	67	400
+typefn	26	184	453
+typefn	114	-	-
+typefn	199	744	626
+typefn	700	287	451
+typefn	701	293	452
+typefn	1000	744	626
+typefn	1001	744	626
+typefn	1003	744	626
+typefn	1005	744	626
+typefn	1007	744	626
+typefn	1009	744	626
+typefn	1014	744	626
+typefn	1015	744	626
+typefn	1016	744	626
+typefn	1021	744	626
+typefn	1022	744	626
+typefn	1028	744	626
+typefn	1042	1048	1080
+typefn	1043	67	400
+typefn	1082	1086	450
+typefn	1083	1145	1688
+typefn	1114	2052	2039
+typefn	1115	744	626
+typefn	1182	744	626
+typefn	1183	744	626
+typefn	1184	1152	2039
+typefn	1185	744	626
+typefn	1186	1162	1697
+typefn	1187	744	626
+typefn	1231	744	626
+typefn	1700	1718	432
+typefn	2950	2956	2963
+typefn	2951	744	626
+typefn	3802	4043	4045
+typefn	3807	744	626
+typeio	16	1242	1243
+typeio	17	1244	31
+typeio	19	34	35
+typeio	20	460	461
+typeio	21	38	39
+typeio	23	42	43
+typeio	25	46	47
+typeio	26	1798	1799
+typeio	114	321	322
+typeio	700	200	201
+typeio	701	214	215
+typeio	1000	750	751
+typeio	1001	750	751
+typeio	1005	750	751
+typeio	1007	750	751
+typeio	1009	750	751
+typeio	1015	750	751
+typeio	1016	750	751
+typeio	1021	750	751
+typeio	1022	750	751
+typeio	1042	1044	1045
+typeio	1043	1046	1047
+typeio	1082	1084	1085
+typeio	1083	1143	1144
+typeio	1114	1312	1313
+typeio	1115	750	751
+typeio	1182	750	751
+typeio	1183	750	751
+typeio	1184	1150	1151
+typeio	1185	750	751
+typeio	1186	1160	1161
+typeio	1187	750	751
+typeio	1231	750	751
+typeio	1700	1701	1702
+typeio	2277	2296	2297
+typeio	2950	2952	2953
+typeio	2951	750	751
+typeio	3802	3806	3804
+typeio	3807	750	751
+oper	80	pg_catalog	<=	b	integer	bigint	boolean	int48le(integer,bigint)
+oper	82	pg_catalog	>=	b	integer	bigint	boolean	int48ge(integer,bigint)
+oper	256	pg_catalog	<=	b	name	text	boolean	nameletext(name,text)
+oper	257	pg_catalog	>=	b	name	text	boolean	namegetext(name,text)
+oper	262	pg_catalog	<=	b	text	name	boolean	textlename(text,name)
+oper	263	pg_catalog	>=	b	text	name	boolean	textgename(text,name)
+oper	414	pg_catalog	<=	b	bigint	bigint	boolean	int8le(bigint,bigint)
+oper	415	pg_catalog	>=	b	bigint	bigint	boolean	int8ge(bigint,bigint)
+oper	420	pg_catalog	<=	b	bigint	integer	boolean	int84le(bigint,integer)
+oper	430	pg_catalog	>=	b	bigint	integer	boolean	int84ge(bigint,integer)
+oper	439	pg_catalog	%	b	bigint	bigint	bigint	int8mod(bigint,bigint)
+oper	473	pg_catalog	@	l	-	bigint	bigint	int8abs(bigint)
+oper	514	pg_catalog	*	b	integer	integer	integer	int4mul(integer,integer)
+oper	522	pg_catalog	<=	b	smallint	smallint	boolean	int2le(smallint,smallint)
+oper	523	pg_catalog	<=	b	integer	integer	boolean	int4le(integer,integer)
+oper	524	pg_catalog	>=	b	smallint	smallint	boolean	int2ge(smallint,smallint)
+oper	525	pg_catalog	>=	b	integer	integer	boolean	int4ge(integer,integer)
+oper	526	pg_catalog	*	b	smallint	smallint	smallint	int2mul(smallint,smallint)
+oper	527	pg_catalog	/	b	smallint	smallint	smallint	int2div(smallint,smallint)
+oper	528	pg_catalog	/	b	integer	integer	integer	int4div(integer,integer)
+oper	529	pg_catalog	%	b	smallint	smallint	smallint	int2mod(smallint,smallint)
+oper	530	pg_catalog	%	b	integer	integer	integer	int4mod(integer,integer)
+oper	540	pg_catalog	<=	b	smallint	integer	boolean	int24le(smallint,integer)
+oper	541	pg_catalog	<=	b	integer	smallint	boolean	int42le(integer,smallint)
+oper	542	pg_catalog	>=	b	smallint	integer	boolean	int24ge(smallint,integer)
+oper	543	pg_catalog	>=	b	integer	smallint	boolean	int42ge(integer,smallint)
+oper	544	pg_catalog	*	b	smallint	integer	integer	int24mul(smallint,integer)
+oper	545	pg_catalog	*	b	integer	smallint	integer	int42mul(integer,smallint)
+oper	546	pg_catalog	/	b	smallint	integer	integer	int24div(smallint,integer)
+oper	547	pg_catalog	/	b	integer	smallint	integer	int42div(integer,smallint)
+oper	588	pg_catalog	/	b	real	real	real	float4div(real,real)
+oper	589	pg_catalog	*	b	real	real	real	float4mul(real,real)
+oper	590	pg_catalog	@	l	-	real	real	float4abs(real)
+oper	593	pg_catalog	/	b	double precision	double precision	double precision	float8div(double precision,double precision)
+oper	594	pg_catalog	*	b	double precision	double precision	double precision	float8mul(double precision,double precision)
+oper	595	pg_catalog	@	l	-	double precision	double precision	float8abs(double precision)
+oper	596	pg_catalog	|/	l	-	double precision	double precision	dsqrt(double precision)
+oper	597	pg_catalog	||/	l	-	double precision	double precision	dcbrt(double precision)
+oper	611	pg_catalog	<=	b	oid	oid	boolean	oidle(oid,oid)
+oper	612	pg_catalog	>=	b	oid	oid	boolean	oidge(oid,oid)
+oper	624	pg_catalog	<=	b	real	real	boolean	float4le(real,real)
+oper	625	pg_catalog	>=	b	real	real	boolean	float4ge(real,real)
+oper	639	pg_catalog	~	b	name	text	boolean	nameregexeq(name,text)
+oper	640	pg_catalog	!~	b	name	text	boolean	nameregexne(name,text)
+oper	641	pg_catalog	~	b	text	text	boolean	textregexeq(text,text)
+oper	642	pg_catalog	!~	b	text	text	boolean	textregexne(text,text)
+oper	661	pg_catalog	<=	b	name	name	boolean	namele(name,name)
+oper	663	pg_catalog	>=	b	name	name	boolean	namege(name,name)
+oper	665	pg_catalog	<=	b	text	text	boolean	text_le(text,text)
+oper	667	pg_catalog	>=	b	text	text	boolean	text_ge(text,text)
+oper	673	pg_catalog	<=	b	double precision	double precision	boolean	float8le(double precision,double precision)
+oper	675	pg_catalog	>=	b	double precision	double precision	boolean	float8ge(double precision,double precision)
+oper	682	pg_catalog	@	l	-	smallint	smallint	int2abs(smallint)
+oper	686	pg_catalog	*	b	bigint	bigint	bigint	int8mul(bigint,bigint)
+oper	687	pg_catalog	/	b	bigint	bigint	bigint	int8div(bigint,bigint)
+oper	690	pg_catalog	*	b	bigint	integer	bigint	int84mul(bigint,integer)
+oper	691	pg_catalog	/	b	bigint	integer	bigint	int84div(bigint,integer)
+oper	694	pg_catalog	*	b	integer	bigint	bigint	int48mul(integer,bigint)
+oper	695	pg_catalog	/	b	integer	bigint	bigint	int48div(integer,bigint)
+oper	773	pg_catalog	@	l	-	integer	integer	int4abs(integer)
+oper	820	pg_catalog	*	b	bigint	smallint	bigint	int82mul(bigint,smallint)
+oper	821	pg_catalog	/	b	bigint	smallint	bigint	int82div(bigint,smallint)
+oper	824	pg_catalog	*	b	smallint	bigint	bigint	int28mul(smallint,bigint)
+oper	825	pg_catalog	/	b	smallint	bigint	bigint	int28div(smallint,bigint)
+oper	965	pg_catalog	^	b	double precision	double precision	double precision	dpow(double precision,double precision)
+oper	1038	pg_catalog	^	b	numeric	numeric	numeric	numeric_power(numeric,numeric)
+oper	1055	pg_catalog	~	b	character	text	boolean	bpcharregexeq(character,text)
+oper	1056	pg_catalog	!~	b	character	text	boolean	bpcharregexne(character,text)
+oper	1059	pg_catalog	<=	b	character	character	boolean	bpcharle(character,character)
+oper	1061	pg_catalog	>=	b	character	character	boolean	bpcharge(character,character)
+oper	1074	pg_catalog	<=	b	anyarray	anyarray	boolean	array_le(anyarray,anyarray)
+oper	1075	pg_catalog	>=	b	anyarray	anyarray	boolean	array_ge(anyarray,anyarray)
+oper	1096	pg_catalog	<=	b	date	date	boolean	date_le(date,date)
+oper	1098	pg_catalog	>=	b	date	date	boolean	date_ge(date,date)
+oper	1111	pg_catalog	<=	b	time without time zone	time without time zone	boolean	time_le(time without time zone,time without time zone)
+oper	1113	pg_catalog	>=	b	time without time zone	time without time zone	boolean	time_ge(time without time zone,time without time zone)
+oper	1118	pg_catalog	/	b	real	double precision	double precision	float48div(real,double precision)
+oper	1119	pg_catalog	*	b	real	double precision	double precision	float48mul(real,double precision)
+oper	1124	pg_catalog	<=	b	real	double precision	boolean	float48le(real,double precision)
+oper	1125	pg_catalog	>=	b	real	double precision	boolean	float48ge(real,double precision)
+oper	1128	pg_catalog	/	b	double precision	real	double precision	float84div(double precision,real)
+oper	1129	pg_catalog	*	b	double precision	real	double precision	float84mul(double precision,real)
+oper	1134	pg_catalog	<=	b	double precision	real	boolean	float84le(double precision,real)
+oper	1135	pg_catalog	>=	b	double precision	real	boolean	float84ge(double precision,real)
+oper	1207	pg_catalog	~~	b	name	text	boolean	namelike(name,text)
+oper	1208	pg_catalog	!~~	b	name	text	boolean	namenlike(name,text)
+oper	1209	pg_catalog	~~	b	text	text	boolean	textlike(text,text)
+oper	1210	pg_catalog	!~~	b	text	text	boolean	textnlike(text,text)
+oper	1211	pg_catalog	~~	b	character	text	boolean	bpcharlike(character,text)
+oper	1212	pg_catalog	!~~	b	character	text	boolean	bpcharnlike(character,text)
+oper	1226	pg_catalog	~*	b	name	text	boolean	nameicregexeq(name,text)
+oper	1227	pg_catalog	!~*	b	name	text	boolean	nameicregexne(name,text)
+oper	1228	pg_catalog	~*	b	text	text	boolean	texticregexeq(text,text)
+oper	1229	pg_catalog	!~*	b	text	text	boolean	texticregexne(text,text)
+oper	1234	pg_catalog	~*	b	character	text	boolean	bpcharicregexeq(character,text)
+oper	1235	pg_catalog	!~*	b	character	text	boolean	bpcharicregexne(character,text)
+oper	1323	pg_catalog	<=	b	timestamp with time zone	timestamp with time zone	boolean	timestamptz_le(timestamp with time zone,timestamp with time zone)
+oper	1325	pg_catalog	>=	b	timestamp with time zone	timestamp with time zone	boolean	timestamptz_ge(timestamp with time zone,timestamp with time zone)
+oper	1333	pg_catalog	<=	b	interval	interval	boolean	interval_le(interval,interval)
+oper	1335	pg_catalog	>=	b	interval	interval	boolean	interval_ge(interval,interval)
+oper	1583	pg_catalog	*	b	interval	double precision	interval	interval_mul(interval,double precision)
+oper	1584	pg_catalog	*	b	double precision	interval	interval	mul_d_interval(double precision,interval)
+oper	1585	pg_catalog	/	b	interval	double precision	interval	interval_div(interval,double precision)
+oper	1625	pg_catalog	~~*	b	name	text	boolean	nameiclike(name,text)
+oper	1626	pg_catalog	!~~*	b	name	text	boolean	nameicnlike(name,text)
+oper	1627	pg_catalog	~~*	b	text	text	boolean	texticlike(text,text)
+oper	1628	pg_catalog	!~~*	b	text	text	boolean	texticnlike(text,text)
+oper	1629	pg_catalog	~~*	b	character	text	boolean	bpchariclike(character,text)
+oper	1630	pg_catalog	!~~*	b	character	text	boolean	bpcharicnlike(character,text)
+oper	1694	pg_catalog	<=	b	boolean	boolean	boolean	boolle(boolean,boolean)
+oper	1695	pg_catalog	>=	b	boolean	boolean	boolean	boolge(boolean,boolean)
+oper	1755	pg_catalog	<=	b	numeric	numeric	boolean	numeric_le(numeric,numeric)
+oper	1757	pg_catalog	>=	b	numeric	numeric	boolean	numeric_ge(numeric,numeric)
+oper	1760	pg_catalog	*	b	numeric	numeric	numeric	numeric_mul(numeric,numeric)
+oper	1761	pg_catalog	/	b	numeric	numeric	numeric	numeric_div(numeric,numeric)
+oper	1762	pg_catalog	%	b	numeric	numeric	numeric	numeric_mod(numeric,numeric)
+oper	1763	pg_catalog	@	l	-	numeric	numeric	numeric_abs(numeric)
+oper	1866	pg_catalog	<=	b	smallint	bigint	boolean	int28le(smallint,bigint)
+oper	1867	pg_catalog	>=	b	smallint	bigint	boolean	int28ge(smallint,bigint)
+oper	1872	pg_catalog	<=	b	bigint	smallint	boolean	int82le(bigint,smallint)
+oper	1873	pg_catalog	>=	b	bigint	smallint	boolean	int82ge(bigint,smallint)
+oper	1874	pg_catalog	&	b	smallint	smallint	smallint	int2and(smallint,smallint)
+oper	1875	pg_catalog	|	b	smallint	smallint	smallint	int2or(smallint,smallint)
+oper	1876	pg_catalog	#	b	smallint	smallint	smallint	int2xor(smallint,smallint)
+oper	1877	pg_catalog	~	l	-	smallint	smallint	int2not(smallint)
+oper	1878	pg_catalog	<<	b	smallint	integer	smallint	int2shl(smallint,integer)
+oper	1879	pg_catalog	>>	b	smallint	integer	smallint	int2shr(smallint,integer)
+oper	1880	pg_catalog	&	b	integer	integer	integer	int4and(integer,integer)
+oper	1881	pg_catalog	|	b	integer	integer	integer	int4or(integer,integer)
+oper	1882	pg_catalog	#	b	integer	integer	integer	int4xor(integer,integer)
+oper	1883	pg_catalog	~	l	-	integer	integer	int4not(integer)
+oper	1884	pg_catalog	<<	b	integer	integer	integer	int4shl(integer,integer)
+oper	1885	pg_catalog	>>	b	integer	integer	integer	int4shr(integer,integer)
+oper	1886	pg_catalog	&	b	bigint	bigint	bigint	int8and(bigint,bigint)
+oper	1887	pg_catalog	|	b	bigint	bigint	bigint	int8or(bigint,bigint)
+oper	1888	pg_catalog	#	b	bigint	bigint	bigint	int8xor(bigint,bigint)
+oper	1889	pg_catalog	~	l	-	bigint	bigint	int8not(bigint)
+oper	1890	pg_catalog	<<	b	bigint	integer	bigint	int8shl(bigint,integer)
+oper	1891	pg_catalog	>>	b	bigint	integer	bigint	int8shr(bigint,integer)
+oper	1958	pg_catalog	<=	b	bytea	bytea	boolean	byteale(bytea,bytea)
+oper	1960	pg_catalog	>=	b	bytea	bytea	boolean	byteage(bytea,bytea)
+oper	2016	pg_catalog	~~	b	bytea	bytea	boolean	bytealike(bytea,bytea)
+oper	2017	pg_catalog	!~~	b	bytea	bytea	boolean	byteanlike(bytea,bytea)
+oper	2063	pg_catalog	<=	b	timestamp without time zone	timestamp without time zone	boolean	timestamp_le(timestamp without time zone,timestamp without time zone)
+oper	2065	pg_catalog	>=	b	timestamp without time zone	timestamp without time zone	boolean	timestamp_ge(timestamp without time zone,timestamp without time zone)
+oper	2314	pg_catalog	~<~	b	text	text	boolean	text_pattern_lt(text,text)
+oper	2315	pg_catalog	~<=~	b	text	text	boolean	text_pattern_le(text,text)
+oper	2317	pg_catalog	~>=~	b	text	text	boolean	text_pattern_ge(text,text)
+oper	2318	pg_catalog	~>~	b	text	text	boolean	text_pattern_gt(text,text)
+oper	2326	pg_catalog	~<~	b	character	character	boolean	bpchar_pattern_lt(character,character)
+oper	2327	pg_catalog	~<=~	b	character	character	boolean	bpchar_pattern_le(character,character)
+oper	2329	pg_catalog	~>=~	b	character	character	boolean	bpchar_pattern_ge(character,character)
+oper	2330	pg_catalog	~>~	b	character	character	boolean	bpchar_pattern_gt(character,character)
+oper	2346	pg_catalog	<=	b	date	timestamp without time zone	boolean	date_le_timestamp(date,timestamp without time zone)
+oper	2348	pg_catalog	>=	b	date	timestamp without time zone	boolean	date_ge_timestamp(date,timestamp without time zone)
+oper	2359	pg_catalog	<=	b	date	timestamp with time zone	boolean	date_le_timestamptz(date,timestamp with time zone)
+oper	2361	pg_catalog	>=	b	date	timestamp with time zone	boolean	date_ge_timestamptz(date,timestamp with time zone)
+oper	2372	pg_catalog	<=	b	timestamp without time zone	date	boolean	timestamp_le_date(timestamp without time zone,date)
+oper	2374	pg_catalog	>=	b	timestamp without time zone	date	boolean	timestamp_ge_date(timestamp without time zone,date)
+oper	2385	pg_catalog	<=	b	timestamp with time zone	date	boolean	timestamptz_le_date(timestamp with time zone,date)
+oper	2387	pg_catalog	>=	b	timestamp with time zone	date	boolean	timestamptz_ge_date(timestamp with time zone,date)
+oper	2535	pg_catalog	<=	b	timestamp without time zone	timestamp with time zone	boolean	timestamp_le_timestamptz(timestamp without time zone,timestamp with time zone)
+oper	2537	pg_catalog	>=	b	timestamp without time zone	timestamp with time zone	boolean	timestamp_ge_timestamptz(timestamp without time zone,timestamp with time zone)
+oper	2541	pg_catalog	<=	b	timestamp with time zone	timestamp without time zone	boolean	timestamptz_le_timestamp(timestamp with time zone,timestamp without time zone)
+oper	2543	pg_catalog	>=	b	timestamp with time zone	timestamp without time zone	boolean	timestamptz_ge_timestamp(timestamp with time zone,timestamp without time zone)
+oper	2750	pg_catalog	&&	b	anyarray	anyarray	boolean	arrayoverlap(anyarray,anyarray)
+oper	2751	pg_catalog	@>	b	anyarray	anyarray	boolean	arraycontains(anyarray,anyarray)
+oper	2752	pg_catalog	<@	b	anyarray	anyarray	boolean	arraycontained(anyarray,anyarray)
+oper	2976	pg_catalog	<=	b	uuid	uuid	boolean	uuid_le(uuid,uuid)
+oper	2977	pg_catalog	>=	b	uuid	uuid	boolean	uuid_ge(uuid,uuid)
+oper	3206	pg_catalog	#>>	b	jsonb	text[]	text	jsonb_extract_path_text(jsonb,text[])
+oper	3211	pg_catalog	->	b	jsonb	text	jsonb	jsonb_object_field(jsonb,text)
+oper	3212	pg_catalog	->	b	jsonb	integer	jsonb	jsonb_array_element(jsonb,integer)
+oper	3213	pg_catalog	#>	b	jsonb	text[]	jsonb	jsonb_extract_path(jsonb,text[])
+oper	3244	pg_catalog	<=	b	jsonb	jsonb	boolean	jsonb_le(jsonb,jsonb)
+oper	3245	pg_catalog	>=	b	jsonb	jsonb	boolean	jsonb_ge(jsonb,jsonb)
+oper	3246	pg_catalog	@>	b	jsonb	jsonb	boolean	jsonb_contains(jsonb,jsonb)
+oper	3247	pg_catalog	?	b	jsonb	text	boolean	jsonb_exists(jsonb,text)
+oper	3248	pg_catalog	?|	b	jsonb	text[]	boolean	jsonb_exists_any(jsonb,text[])
+oper	3249	pg_catalog	?&	b	jsonb	text[]	boolean	jsonb_exists_all(jsonb,text[])
+oper	3250	pg_catalog	<@	b	jsonb	jsonb	boolean	jsonb_contained(jsonb,jsonb)
+oper	3287	pg_catalog	#-	b	jsonb	text[]	jsonb	jsonb_delete_path(jsonb,text[])
+oper	3477	pg_catalog	->>	b	jsonb	text	text	jsonb_object_field_text(jsonb,text)
+oper	3481	pg_catalog	->>	b	jsonb	integer	text	jsonb_array_element_text(jsonb,integer)
+oper	3762	pg_catalog	@@	b	text	text	boolean	ts_match_tt(text,text)
+oper	3877	pg_catalog	^@	b	text	text	boolean	starts_with(text,text)
+oper	3962	pg_catalog	->	b	json	text	json	json_object_field(json,text)
+oper	3963	pg_catalog	->>	b	json	text	text	json_object_field_text(json,text)
+oper	3964	pg_catalog	->	b	json	integer	json	json_array_element(json,integer)
+oper	3965	pg_catalog	->>	b	json	integer	text	json_array_element_text(json,integer)
+oper	3966	pg_catalog	#>	b	json	text[]	json	json_extract_path(json,text[])
+oper	3967	pg_catalog	#>>	b	json	text[]	text	json_extract_path_text(json,text[])
+neg	15	36	853
+neg	36	15	852
+neg	37	82	857
+neg	58	1695	1692
+neg	59	1694	1691
+neg	76	80	856
+neg	80	76	855
+neg	82	37	854
+neg	85	91	60
+neg	91	85	84
+neg	92	630	70
+neg	93	643	659
+neg	94	519	145
+neg	95	524	151
+neg	96	518	144
+neg	97	525	150
+neg	98	531	157
+neg	254	259	245
+neg	255	257	243
+neg	256	258	244
+neg	257	255	241
+neg	258	256	242
+neg	259	254	240
+neg	260	265	252
+neg	261	263	250
+neg	262	264	251
+neg	263	261	248
+neg	264	262	249
+neg	265	260	247
+neg	352	3315	3308
+neg	353	3316	3309
+neg	387	402	1265
+neg	402	387	1292
+neg	410	411	468
+neg	411	410	467
+neg	412	415	472
+neg	413	414	471
+neg	414	413	470
+neg	415	412	469
+neg	416	417	475
+neg	417	416	474
+neg	418	430	479
+neg	419	420	478
+neg	420	419	477
+neg	430	418	476
+neg	502	505	130
+neg	504	501	126
+neg	518	96	65
+neg	519	94	63
+neg	520	522	148
+neg	521	523	149
+neg	522	520	146
+neg	523	521	147
+neg	524	95	64
+neg	525	97	66
+neg	531	98	67
+neg	532	538	164
+neg	533	539	165
+neg	534	542	168
+neg	535	543	169
+neg	536	540	166
+neg	537	541	167
+neg	538	532	158
+neg	539	533	159
+neg	540	536	162
+neg	541	537	163
+neg	542	534	160
+neg	543	535	161
+neg	607	608	185
+neg	608	607	184
+neg	609	612	1639
+neg	610	611	717
+neg	611	610	1638
+neg	612	609	716
+neg	620	621	288
+neg	621	620	287
+neg	622	625	292
+neg	623	624	290
+neg	624	623	291
+neg	625	622	289
+neg	630	92	61
+neg	631	634	74
+neg	633	632	72
+neg	639	640	1252
+neg	640	639	79
+neg	641	642	1256
+neg	642	641	1254
+neg	643	93	62
+neg	644	649	679
+neg	645	648	680
+neg	646	647	678
+neg	649	644	619
+neg	660	663	658
+neg	661	662	657
+neg	662	661	656
+neg	663	660	655
+neg	664	667	743
+neg	665	666	742
+neg	666	665	741
+neg	667	664	740
+neg	670	671	294
+neg	671	670	293
+neg	672	675	298
+neg	673	674	297
+neg	674	673	296
+neg	675	672	295
+neg	713	510	135
+neg	900	901	889
+neg	901	900	888
+neg	902	905	893
+neg	903	904	891
+neg	1054	1057	1053
+neg	1055	1056	1659
+neg	1056	1055	1658
+neg	1057	1054	1048
+neg	1058	1061	1052
+neg	1059	1060	1051
+neg	1060	1059	1050
+neg	1061	1058	1049
+neg	1070	1071	390
+neg	1071	1070	744
+neg	1072	1075	396
+neg	1073	1074	393
+neg	1074	1073	392
+neg	1075	1072	391
+neg	1093	1094	1091
+neg	1094	1093	1086
+neg	1095	1098	1090
+neg	1096	1097	1089
+neg	1097	1096	1088
+neg	1098	1095	1087
+neg	1108	1109	1106
+neg	1109	1108	1145
+neg	1110	1113	1105
+neg	1111	1112	1104
+neg	1112	1111	1103
+neg	1113	1110	1102
+neg	1120	1121	300
+neg	1121	1120	299
+neg	1122	1125	304
+neg	1123	1124	302
+neg	1124	1123	303
+neg	1125	1122	301
+neg	1130	1131	306
+neg	1131	1130	305
+neg	1132	1135	310
+neg	1133	1134	308
+neg	1134	1133	309
+neg	1135	1132	307
+neg	1201	1202	925
+neg	1202	1201	920
+neg	1203	1206	924
+neg	1205	1204	922
+neg	1207	1208	859
+neg	1208	1207	858
+neg	1209	1210	851
+neg	1210	1209	850
+neg	1211	1212	1632
+neg	1212	1211	1631
+neg	1220	1221	835
+neg	1221	1220	830
+neg	1222	1225	834
+neg	1224	1223	832
+neg	1226	1227	1241
+neg	1227	1226	1240
+neg	1228	1229	1239
+neg	1229	1228	1238
+neg	1234	1235	1657
+neg	1235	1234	1656
+neg	1320	1321	1153
+neg	1321	1320	1152
+neg	1322	1325	1156
+neg	1323	1324	1157
+neg	1324	1323	1155
+neg	1325	1322	1154
+neg	1330	1331	1163
+neg	1331	1330	1162
+neg	1332	1335	1166
+neg	1333	1334	1167
+neg	1334	1333	1165
+neg	1335	1332	1164
+neg	1500	1501	1463
+neg	1501	1500	1462
+neg	1502	1505	1467
+neg	1503	1504	1466
+neg	1535	1586	1482
+neg	1550	1551	1353
+neg	1551	1550	1352
+neg	1552	1555	1356
+neg	1553	1554	1357
+neg	1554	1553	1355
+neg	1555	1552	1354
+neg	1586	1535	999
+neg	1587	1590	1486
+neg	1589	1588	1484
+neg	1625	1626	1636
+neg	1626	1625	1635
+neg	1627	1628	1634
+neg	1628	1627	1633
+neg	1629	1630	1661
+neg	1630	1629	1660
+neg	1694	59	57
+neg	1695	58	56
+neg	1752	1753	1719
+neg	1753	1752	1718
+neg	1754	1757	1721
+neg	1755	1756	1720
+neg	1756	1755	1723
+neg	1757	1754	1722
+neg	1784	1785	1582
+neg	1785	1784	1581
+neg	1786	1789	1592
+neg	1787	1788	1594
+neg	1804	1805	1667
+neg	1805	1804	1666
+neg	1806	1809	1668
+neg	1807	1808	1670
+neg	1862	1863	1851
+neg	1863	1862	1850
+neg	1864	1867	1855
+neg	1865	1866	1854
+neg	1866	1865	1853
+neg	1867	1864	1852
+neg	1868	1869	1857
+neg	1869	1868	1856
+neg	1870	1873	1861
+neg	1871	1872	1860
+neg	1872	1871	1859
+neg	1873	1870	1858
+neg	1955	1956	1953
+neg	1956	1955	1948
+neg	1957	1960	1952
+neg	1958	1959	1951
+neg	1959	1958	1950
+neg	1960	1957	1949
+neg	2016	2017	2006
+neg	2017	2016	2005
+neg	2060	2061	2053
+neg	2061	2060	2052
+neg	2062	2065	2056
+neg	2063	2064	2057
+neg	2064	2063	2055
+neg	2065	2062	2054
+neg	2314	2317	2163
+neg	2315	2318	2164
+neg	2317	2314	2160
+neg	2318	2315	2161
+neg	2326	2329	2177
+neg	2327	2330	2178
+neg	2329	2326	2174
+neg	2330	2327	2175
+neg	2345	2348	2342
+neg	2346	2349	2341
+neg	2347	2350	2343
+neg	2348	2345	2338
+neg	2349	2346	2339
+neg	2350	2347	2340
+neg	2358	2361	2355
+neg	2359	2362	2354
+neg	2360	2363	2356
+neg	2361	2358	2351
+neg	2362	2359	2352
+neg	2363	2360	2353
+neg	2371	2374	2368
+neg	2372	2375	2367
+neg	2373	2376	2369
+neg	2374	2371	2364
+neg	2375	2372	2365
+neg	2376	2373	2366
+neg	2384	2387	2381
+neg	2385	2388	2380
+neg	2386	2389	2382
+neg	2387	2384	2377
+neg	2388	2385	2378
+neg	2389	2386	2379
+neg	2534	2537	2524
+neg	2535	2538	2523
+neg	2536	2539	2525
+neg	2537	2534	2520
+neg	2538	2535	2521
+neg	2539	2536	2522
+neg	2540	2543	2531
+neg	2541	2544	2530
+neg	2542	2545	2532
+neg	2543	2540	2527
+neg	2544	2541	2528
+neg	2545	2542	2529
+neg	2799	2802	2792
+neg	2800	2801	2793
+neg	2860	2861	4245
+neg	2861	2860	4244
+neg	2862	2864	4276
+neg	2865	2863	4275
+neg	2972	2973	2959
+neg	2973	2972	2956
+neg	2974	2977	2957
+neg	2975	2976	2955
+neg	2976	2975	2958
+neg	2977	2974	2954
+neg	2988	2989	2982
+neg	2989	2988	2981
+neg	2990	2993	2986
+neg	2991	2992	2985
+neg	3222	3223	3236
+neg	3223	3222	3233
+neg	3224	3227	3234
+neg	3225	3226	3232
+neg	3240	3241	4038
+neg	3241	3240	4043
+neg	3242	3245	4042
+neg	3243	3244	4041
+neg	3244	3243	4040
+neg	3245	3242	4039
+neg	3315	352	68
+neg	3316	353	1319
+neg	3362	3363	4118
+neg	3363	3362	4113
+neg	3364	3367	4117
+neg	3366	3365	4115
+neg	3516	3517	3509
+neg	3517	3516	3508
+neg	3518	3521	3513
+neg	3519	3520	3512
+neg	3627	3631	3620
+neg	3629	3630	3619
+neg	3630	3629	3618
+neg	3632	3628	3617
+neg	3674	3678	3666
+neg	3676	3677	3665
+neg	3677	3676	3664
+neg	3679	3675	3663
+neg	3882	3883	3856
+neg	3883	3882	3855
+neg	3884	3886	3873
+neg	3887	3885	3872
+neg	5068	5072	5085
+neg	5072	5068	5084
+neg	5073	5076	5037
+neg	5074	5075	5036
+amop	397	2277	2277	1	1072	391	396
+amop	397	2277	2277	2	1074	393	392
+amop	397	2277	2277	3	1070	744	390
+amop	397	2277	2277	4	1075	396	391
+amop	397	2277	2277	5	1073	392	393
+amop	424	16	16	1	58	56	1692
+amop	424	16	16	2	1694	1691	57
+amop	424	16	16	3	91	60	84
+amop	424	16	16	4	1695	1692	56
+amop	424	16	16	5	59	57	1691
+amop	426	1042	1042	1	1058	1049	1052
+amop	426	1042	1042	2	1059	1050	1051
+amop	426	1042	1042	3	1054	1048	1053
+amop	426	1042	1042	4	1061	1052	1049
+amop	426	1042	1042	5	1060	1051	1050
+amop	427	1042	1042	1	1054	1048	1053
+amop	428	17	17	1	1957	1949	1952
+amop	428	17	17	2	1958	1950	1951
+amop	428	17	17	3	1955	1948	1953
+amop	428	17	17	4	1960	1952	1949
+amop	428	17	17	5	1959	1951	1950
+amop	434	1082	1082	1	1095	1087	1090
+amop	434	1082	1082	2	1096	1088	1089
+amop	434	1082	1082	3	1093	1086	1091
+amop	434	1082	1082	4	1098	1090	1087
+amop	434	1082	1082	5	1097	1089	1088
+amop	434	1082	1114	1	2345	2338	2342
+amop	434	1082	1114	2	2346	2339	2341
+amop	434	1082	1114	3	2347	2340	2343
+amop	434	1082	1114	4	2348	2342	2338
+amop	434	1082	1114	5	2349	2341	2339
+amop	434	1082	1184	1	2358	2351	2355
+amop	434	1082	1184	2	2359	2352	2354
+amop	434	1082	1184	3	2360	2353	2356
+amop	434	1082	1184	4	2361	2355	2351
+amop	434	1082	1184	5	2362	2354	2352
+amop	434	1114	1082	1	2371	2364	2368
+amop	434	1114	1082	2	2372	2365	2367
+amop	434	1114	1082	3	2373	2366	2369
+amop	434	1114	1082	4	2374	2368	2364
+amop	434	1114	1082	5	2375	2367	2365
+amop	434	1114	1114	1	2062	2054	2056
+amop	434	1114	1114	2	2063	2055	2057
+amop	434	1114	1114	3	2060	2052	2053
+amop	434	1114	1114	4	2065	2056	2054
+amop	434	1114	1114	5	2064	2057	2055
+amop	434	1114	1184	1	2534	2520	2524
+amop	434	1114	1184	2	2535	2521	2523
+amop	434	1114	1184	3	2536	2522	2525
+amop	434	1114	1184	4	2537	2524	2520
+amop	434	1114	1184	5	2538	2523	2521
+amop	434	1184	1082	1	2384	2377	2381
+amop	434	1184	1082	2	2385	2378	2380
+amop	434	1184	1082	3	2386	2379	2382
+amop	434	1184	1082	4	2387	2381	2377
+amop	434	1184	1082	5	2388	2380	2378
+amop	434	1184	1114	1	2540	2527	2531
+amop	434	1184	1114	2	2541	2528	2530
+amop	434	1184	1114	3	2542	2529	2532
+amop	434	1184	1114	4	2543	2531	2527
+amop	434	1184	1114	5	2544	2530	2528
+amop	434	1184	1184	1	1322	1154	1156
+amop	434	1184	1184	2	1323	1155	1157
+amop	434	1184	1184	3	1320	1152	1153
+amop	434	1184	1184	4	1325	1156	1154
+amop	434	1184	1184	5	1324	1157	1155
+amop	435	1082	1082	1	1093	1086	1091
+amop	627	2277	2277	1	1070	744	390
+amop	1970	700	700	1	622	289	292
+amop	1970	700	700	2	624	290	291
+amop	1970	700	700	3	620	287	288
+amop	1970	700	700	4	625	292	289
+amop	1970	700	700	5	623	291	290
+amop	1970	700	701	1	1122	301	304
+amop	1970	700	701	2	1124	302	303
+amop	1970	700	701	3	1120	299	300
+amop	1970	700	701	4	1125	304	301
+amop	1970	700	701	5	1123	303	302
+amop	1970	701	700	1	1132	307	310
+amop	1970	701	700	2	1134	308	309
+amop	1970	701	700	3	1130	305	306
+amop	1970	701	700	4	1135	310	307
+amop	1970	701	700	5	1133	309	308
+amop	1970	701	701	1	672	295	298
+amop	1970	701	701	2	673	296	297
+amop	1970	701	701	3	670	293	294
+amop	1970	701	701	4	675	298	295
+amop	1970	701	701	5	674	297	296
+amop	1971	700	700	1	620	287	288
+amop	1971	700	701	1	1120	299	300
+amop	1971	701	700	1	1130	305	306
+amop	1971	701	701	1	670	293	294
+amop	1976	20	20	1	412	469	472
+amop	1976	20	20	2	414	471	470
+amop	1976	20	20	3	410	467	468
+amop	1976	20	20	4	415	472	469
+amop	1976	20	20	5	413	470	471
+amop	1976	20	21	1	1870	1858	1861
+amop	1976	20	21	2	1872	1860	1859
+amop	1976	20	21	3	1868	1856	1857
+amop	1976	20	21	4	1873	1861	1858
+amop	1976	20	21	5	1871	1859	1860
+amop	1976	20	23	1	418	476	479
+amop	1976	20	23	2	420	478	477
+amop	1976	20	23	3	416	474	475
+amop	1976	20	23	4	430	479	476
+amop	1976	20	23	5	419	477	478
+amop	1976	21	20	1	1864	1852	1855
+amop	1976	21	20	2	1866	1854	1853
+amop	1976	21	20	3	1862	1850	1851
+amop	1976	21	20	4	1867	1855	1852
+amop	1976	21	20	5	1865	1853	1854
+amop	1976	21	21	1	95	64	151
+amop	1976	21	21	2	522	148	146
+amop	1976	21	21	3	94	63	145
+amop	1976	21	21	4	524	151	64
+amop	1976	21	21	5	520	146	148
+amop	1976	21	23	1	534	160	168
+amop	1976	21	23	2	540	166	162
+amop	1976	21	23	3	532	158	164
+amop	1976	21	23	4	542	168	160
+amop	1976	21	23	5	536	162	166
+amop	1976	23	20	1	37	854	857
+amop	1976	23	20	2	80	856	855
+amop	1976	23	20	3	15	852	853
+amop	1976	23	20	4	82	857	854
+amop	1976	23	20	5	76	855	856
+amop	1976	23	21	1	535	161	169
+amop	1976	23	21	2	541	167	163
+amop	1976	23	21	3	533	159	165
+amop	1976	23	21	4	543	169	161
+amop	1976	23	21	5	537	163	167
+amop	1976	23	23	1	97	66	150
+amop	1976	23	23	2	523	149	147
+amop	1976	23	23	3	96	65	144
+amop	1976	23	23	4	525	150	66
+amop	1976	23	23	5	521	147	149
+amop	1977	20	20	1	410	467	468
+amop	1977	20	21	1	1868	1856	1857
+amop	1977	20	23	1	416	474	475
+amop	1977	21	20	1	1862	1850	1851
+amop	1977	21	21	1	94	63	145
+amop	1977	21	23	1	532	158	164
+amop	1977	23	20	1	15	852	853
+amop	1977	23	21	1	533	159	165
+amop	1977	23	23	1	96	65	144
+amop	1982	1186	1186	1	1332	1164	1166
+amop	1982	1186	1186	2	1333	1165	1167
+amop	1982	1186	1186	3	1330	1162	1163
+amop	1982	1186	1186	4	1335	1166	1164
+amop	1982	1186	1186	5	1334	1167	1165
+amop	1983	1186	1186	1	1330	1162	1163
+amop	1988	1700	1700	1	1754	1722	1721
+amop	1988	1700	1700	2	1755	1723	1720
+amop	1988	1700	1700	3	1752	1718	1719
+amop	1988	1700	1700	4	1757	1721	1722
+amop	1988	1700	1700	5	1756	1720	1723
+amop	1989	26	26	1	609	716	1639
+amop	1989	26	26	2	611	717	1638
+amop	1989	26	26	3	607	184	185
+amop	1989	26	26	4	612	1639	716
+amop	1989	26	26	5	610	1638	717
+amop	1990	26	26	1	607	184	185
+amop	1994	19	19	1	660	655	658
+amop	1994	19	19	2	661	656	657
+amop	1994	19	19	3	93	62	659
+amop	1994	19	19	4	663	658	655
+amop	1994	19	19	5	662	657	656
+amop	1994	19	25	1	255	241	243
+amop	1994	19	25	2	256	242	244
+amop	1994	19	25	3	254	240	245
+amop	1994	19	25	4	257	243	241
+amop	1994	19	25	5	258	244	242
+amop	1994	25	19	1	261	248	250
+amop	1994	25	19	2	262	249	251
+amop	1994	25	19	3	260	247	252
+amop	1994	25	19	4	263	250	248
+amop	1994	25	19	5	264	251	249
+amop	1994	25	25	1	664	740	743
+amop	1994	25	25	2	665	741	742
+amop	1994	25	25	3	98	67	157
+amop	1994	25	25	4	667	743	740
+amop	1994	25	25	5	666	742	741
+amop	1995	19	19	1	93	62	659
+amop	1995	19	25	1	254	240	245
+amop	1995	25	19	1	260	247	252
+amop	1995	25	25	1	98	67	157
+amop	1996	1083	1083	1	1110	1102	1105
+amop	1996	1083	1083	2	1111	1103	1104
+amop	1996	1083	1083	3	1108	1145	1106
+amop	1996	1083	1083	4	1113	1105	1102
+amop	1996	1083	1083	5	1112	1104	1103
+amop	1997	1083	1083	1	1108	1145	1106
+amop	1998	1700	1700	1	1752	1718	1719
+amop	1999	1184	1184	1	1320	1152	1153
+amop	2000	1266	1266	1	1552	1354	1356
+amop	2000	1266	1266	2	1553	1355	1357
+amop	2000	1266	1266	3	1550	1352	1353
+amop	2000	1266	1266	4	1555	1356	1354
+amop	2000	1266	1266	5	1554	1357	1355
+amop	2040	1114	1114	1	2060	2052	2053
+amop	2095	25	25	1	2314	2160	2163
+amop	2095	25	25	2	2315	2161	2164
+amop	2095	25	25	3	98	67	157
+amop	2095	25	25	4	2317	2163	2160
+amop	2095	25	25	5	2318	2164	2161
+amop	2097	1042	1042	1	2326	2174	2177
+amop	2097	1042	1042	2	2327	2175	2178
+amop	2097	1042	1042	3	1054	1048	1053
+amop	2097	1042	1042	4	2329	2177	2174
+amop	2097	1042	1042	5	2330	2178	2175
+amop	2222	16	16	1	91	60	84
+amop	2223	17	17	1	1955	1948	1953
+amop	2229	25	25	1	98	67	157
+amop	2231	1042	1042	1	1054	1048	1053
+amop	2968	2950	2950	1	2974	2954	2957
+amop	2968	2950	2950	2	2976	2955	2958
+amop	2968	2950	2950	3	2972	2956	2959
+amop	2968	2950	2950	4	2977	2957	2954
+amop	2968	2950	2950	5	2975	2958	2955
+amop	2969	2950	2950	1	2972	2956	2959
+amop	4033	3802	3802	1	3242	4039	4042
+amop	4033	3802	3802	2	3244	4041	4040
+amop	4033	3802	3802	3	3240	4043	4038
+amop	4033	3802	3802	4	3245	4042	4039
+amop	4033	3802	3802	5	3243	4040	4041
+amop	4034	3802	3802	1	3240	4043	4038
+amproc	397	2277	2277	1	382
+amproc	424	16	16	1	1693
+amproc	424	16	16	4	5051
+amproc	426	1042	1042	1	1078
+amproc	426	1042	1042	2	3328
+amproc	426	1042	1042	4	5050
+amproc	427	1042	1042	1	1080
+amproc	427	1042	1042	2	972
+amproc	428	17	17	1	1954
+amproc	428	17	17	2	3331
+amproc	428	17	17	4	5051
+amproc	434	1082	1082	1	1092
+amproc	434	1082	1082	2	3136
+amproc	434	1082	1082	4	5051
+amproc	434	1082	1114	1	2344
+amproc	434	1082	1184	1	2357
+amproc	434	1082	1186	3	4133
+amproc	434	1114	1082	1	2370
+amproc	434	1114	1114	1	2045
+amproc	434	1114	1114	2	3137
+amproc	434	1114	1114	4	5051
+amproc	434	1114	1184	1	2526
+amproc	434	1114	1186	3	4134
+amproc	434	1184	1082	1	2383
+amproc	434	1184	1114	1	2533
+amproc	434	1184	1184	1	1314
+amproc	434	1184	1184	2	3137
+amproc	434	1184	1184	4	5051
+amproc	434	1184	1186	3	4135
+amproc	435	1082	1082	1	450
+amproc	435	1082	1082	2	425
+amproc	627	2277	2277	1	626
+amproc	627	2277	2277	2	782
+amproc	1970	700	700	1	354
+amproc	1970	700	700	2	3132
+amproc	1970	700	701	1	2194
+amproc	1970	700	701	3	4140
+amproc	1970	701	700	1	2195
+amproc	1970	701	701	1	355
+amproc	1970	701	701	2	3133
+amproc	1970	701	701	3	4139
+amproc	1971	700	700	1	451
+amproc	1971	700	700	2	443
+amproc	1971	701	701	1	452
+amproc	1971	701	701	2	444
+amproc	1976	20	20	1	842
+amproc	1976	20	20	2	3131
+amproc	1976	20	20	3	4126
+amproc	1976	20	20	4	5051
+amproc	1976	20	21	1	2193
+amproc	1976	20	23	1	2189
+amproc	1976	21	20	1	2192
+amproc	1976	21	20	3	4130
+amproc	1976	21	21	1	350
+amproc	1976	21	21	2	3129
+amproc	1976	21	21	3	4132
+amproc	1976	21	21	4	5051
+amproc	1976	21	23	1	2190
+amproc	1976	21	23	3	4131
+amproc	1976	23	20	1	2188
+amproc	1976	23	20	3	4127
+amproc	1976	23	21	1	2191
+amproc	1976	23	21	3	4129
+amproc	1976	23	23	1	351
+amproc	1976	23	23	2	3130
+amproc	1976	23	23	3	4128
+amproc	1976	23	23	4	5051
+amproc	1977	20	20	1	949
+amproc	1977	20	20	2	442
+amproc	1977	21	21	1	449
+amproc	1977	21	21	2	441
+amproc	1977	23	23	1	450
+amproc	1977	23	23	2	425
+amproc	1982	1186	1186	1	1315
+amproc	1982	1186	1186	3	4136
+amproc	1983	1186	1186	1	1697
+amproc	1983	1186	1186	2	3418
+amproc	1988	1700	1700	1	1769
+amproc	1988	1700	1700	2	3283
+amproc	1988	1700	1700	3	4141
+amproc	1989	26	26	1	356
+amproc	1989	26	26	2	3134
+amproc	1989	26	26	4	5051
+amproc	1990	26	26	1	453
+amproc	1990	26	26	2	445
+amproc	1994	19	19	1	359
+amproc	1994	19	19	2	3135
+amproc	1994	19	19	4	5050
+amproc	1994	19	25	1	246
+amproc	1994	25	19	1	253
+amproc	1994	25	25	1	360
+amproc	1994	25	25	2	3255
+amproc	1994	25	25	4	5050
+amproc	1995	19	19	1	455
+amproc	1995	19	19	2	447
+amproc	1995	25	25	1	400
+amproc	1995	25	25	2	448
+amproc	1996	1083	1083	1	1107
+amproc	1996	1083	1083	4	5051
+amproc	1996	1083	1186	3	4137
+amproc	1997	1083	1083	1	1688
+amproc	1997	1083	1083	2	3409
+amproc	1998	1700	1700	1	432
+amproc	1998	1700	1700	2	780
+amproc	1999	1184	1184	1	2039
+amproc	1999	1184	1184	2	3411
+amproc	2000	1266	1186	3	4138
+amproc	2000	1266	1266	1	1358
+amproc	2000	1266	1266	4	5051
+amproc	2040	1114	1114	1	2039
+amproc	2040	1114	1114	2	3411
+amproc	2095	25	25	1	2166
+amproc	2095	25	25	2	3332
+amproc	2095	25	25	4	5051
+amproc	2097	1042	1042	1	2180
+amproc	2097	1042	1042	2	3333
+amproc	2097	1042	1042	4	5051
+amproc	2222	16	16	1	454
+amproc	2222	16	16	2	446
+amproc	2223	17	17	1	456
+amproc	2223	17	17	2	772
+amproc	2229	25	25	1	400
+amproc	2229	25	25	2	448
+amproc	2231	1042	1042	1	1080
+amproc	2231	1042	1042	2	972
+amproc	2968	2950	2950	1	2960
+amproc	2968	2950	2950	2	3300
+amproc	2968	2950	2950	4	5051
+amproc	2969	2950	2950	1	2963
+amproc	2969	2950	2950	2	3412
+amproc	4033	3802	3802	1	4044
+amproc	4034	3802	3802	1	4045
+amproc	4034	3802	3802	2	3416
+func	31	pg_catalog	byteaout	f	1	bytea	cstring	-	false
+func	34	pg_catalog	namein	f	1	cstring	name	-	false
+func	35	pg_catalog	nameout	f	1	name	cstring	-	false
+func	38	pg_catalog	int2in	f	1	cstring	smallint	-	false
+func	39	pg_catalog	int2out	f	1	smallint	cstring	-	false
+func	42	pg_catalog	int4in	f	1	cstring	integer	-	false
+func	43	pg_catalog	int4out	f	1	integer	cstring	-	false
+func	46	pg_catalog	textin	f	1	cstring	text	-	false
+func	47	pg_catalog	textout	f	1	text	cstring	-	false
+func	56	pg_catalog	boollt	f	2	boolean,boolean	boolean	-	false
+func	57	pg_catalog	boolgt	f	2	boolean,boolean	boolean	-	false
+func	60	pg_catalog	booleq	f	2	boolean,boolean	boolean	-	false
+func	61	pg_catalog	chareq	f	2	"char","char"	boolean	-	false
+func	62	pg_catalog	nameeq	f	2	name,name	boolean	-	false
+func	63	pg_catalog	int2eq	f	2	smallint,smallint	boolean	-	false
+func	64	pg_catalog	int2lt	f	2	smallint,smallint	boolean	-	false
+func	65	pg_catalog	int4eq	f	2	integer,integer	boolean	-	false
+func	66	pg_catalog	int4lt	f	2	integer,integer	boolean	-	false
+func	67	pg_catalog	texteq	f	2	text,text	boolean	-	false
+func	68	pg_catalog	xideq	f	2	xid,xid	boolean	-	false
+func	70	pg_catalog	charne	f	2	"char","char"	boolean	-	false
+func	72	pg_catalog	charle	f	2	"char","char"	boolean	-	false
+func	74	pg_catalog	charge	f	2	"char","char"	boolean	-	false
+func	79	pg_catalog	nameregexeq	f	2	name,text	boolean	-	false
+func	84	pg_catalog	boolne	f	2	boolean,boolean	boolean	-	false
+func	126	pg_catalog	box_ge	f	2	box,box	boolean	-	false
+func	130	pg_catalog	box_le	f	2	box,box	boolean	-	false
+func	135	pg_catalog	point_eq	f	2	point,point	boolean	-	false
+func	141	pg_catalog	int4mul	f	2	integer,integer	integer	-	false
+func	144	pg_catalog	int4ne	f	2	integer,integer	boolean	-	false
+func	145	pg_catalog	int2ne	f	2	smallint,smallint	boolean	-	false
+func	146	pg_catalog	int2gt	f	2	smallint,smallint	boolean	-	false
+func	147	pg_catalog	int4gt	f	2	integer,integer	boolean	-	false
+func	148	pg_catalog	int2le	f	2	smallint,smallint	boolean	-	false
+func	149	pg_catalog	int4le	f	2	integer,integer	boolean	-	false
+func	150	pg_catalog	int4ge	f	2	integer,integer	boolean	-	false
+func	151	pg_catalog	int2ge	f	2	smallint,smallint	boolean	-	false
+func	152	pg_catalog	int2mul	f	2	smallint,smallint	smallint	-	false
+func	153	pg_catalog	int2div	f	2	smallint,smallint	smallint	-	false
+func	154	pg_catalog	int4div	f	2	integer,integer	integer	-	false
+func	155	pg_catalog	int2mod	f	2	smallint,smallint	smallint	-	false
+func	156	pg_catalog	int4mod	f	2	integer,integer	integer	-	false
+func	157	pg_catalog	textne	f	2	text,text	boolean	-	false
+func	158	pg_catalog	int24eq	f	2	smallint,integer	boolean	-	false
+func	159	pg_catalog	int42eq	f	2	integer,smallint	boolean	-	false
+func	160	pg_catalog	int24lt	f	2	smallint,integer	boolean	-	false
+func	161	pg_catalog	int42lt	f	2	integer,smallint	boolean	-	false
+func	162	pg_catalog	int24gt	f	2	smallint,integer	boolean	-	false
+func	163	pg_catalog	int42gt	f	2	integer,smallint	boolean	-	false
+func	164	pg_catalog	int24ne	f	2	smallint,integer	boolean	-	false
+func	165	pg_catalog	int42ne	f	2	integer,smallint	boolean	-	false
+func	166	pg_catalog	int24le	f	2	smallint,integer	boolean	-	false
+func	167	pg_catalog	int42le	f	2	integer,smallint	boolean	-	false
+func	168	pg_catalog	int24ge	f	2	smallint,integer	boolean	-	false
+func	169	pg_catalog	int42ge	f	2	integer,smallint	boolean	-	false
+func	170	pg_catalog	int24mul	f	2	smallint,integer	integer	-	false
+func	171	pg_catalog	int42mul	f	2	integer,smallint	integer	-	false
+func	172	pg_catalog	int24div	f	2	smallint,integer	integer	-	false
+func	173	pg_catalog	int42div	f	2	integer,smallint	integer	-	false
+func	184	pg_catalog	oideq	f	2	oid,oid	boolean	-	false
+func	185	pg_catalog	oidne	f	2	oid,oid	boolean	-	false
+func	200	pg_catalog	float4in	f	1	cstring	real	-	false
+func	201	pg_catalog	float4out	f	1	real	cstring	-	false
+func	202	pg_catalog	float4mul	f	2	real,real	real	-	false
+func	203	pg_catalog	float4div	f	2	real,real	real	-	false
+func	207	pg_catalog	float4abs	f	1	real	real	-	false
+func	214	pg_catalog	float8in	f	1	cstring	double precision	-	false
+func	215	pg_catalog	float8out	f	1	double precision	cstring	-	false
+func	216	pg_catalog	float8mul	f	2	double precision,double precision	double precision	-	false
+func	217	pg_catalog	float8div	f	2	double precision,double precision	double precision	-	false
+func	221	pg_catalog	float8abs	f	1	double precision	double precision	-	false
+func	230	pg_catalog	dsqrt	f	1	double precision	double precision	-	false
+func	231	pg_catalog	dcbrt	f	1	double precision	double precision	-	false
+func	232	pg_catalog	dpow	f	2	double precision,double precision	double precision	-	false
+func	240	pg_catalog	nameeqtext	f	2	name,text	boolean	-	false
+func	241	pg_catalog	namelttext	f	2	name,text	boolean	-	false
+func	242	pg_catalog	nameletext	f	2	name,text	boolean	-	false
+func	243	pg_catalog	namegetext	f	2	name,text	boolean	-	false
+func	244	pg_catalog	namegttext	f	2	name,text	boolean	-	false
+func	245	pg_catalog	namenetext	f	2	name,text	boolean	-	false
+func	246	pg_catalog	btnametextcmp	f	2	name,text	integer	-	false
+func	247	pg_catalog	texteqname	f	2	text,name	boolean	-	false
+func	248	pg_catalog	textltname	f	2	text,name	boolean	-	false
+func	249	pg_catalog	textlename	f	2	text,name	boolean	-	false
+func	250	pg_catalog	textgename	f	2	text,name	boolean	-	false
+func	251	pg_catalog	textgtname	f	2	text,name	boolean	-	false
+func	252	pg_catalog	textnename	f	2	text,name	boolean	-	false
+func	253	pg_catalog	bttextnamecmp	f	2	text,name	integer	-	false
+func	279	pg_catalog	float48mul	f	2	real,double precision	double precision	-	false
+func	280	pg_catalog	float48div	f	2	real,double precision	double precision	-	false
+func	283	pg_catalog	float84mul	f	2	double precision,real	double precision	-	false
+func	284	pg_catalog	float84div	f	2	double precision,real	double precision	-	false
+func	287	pg_catalog	float4eq	f	2	real,real	boolean	-	false
+func	288	pg_catalog	float4ne	f	2	real,real	boolean	-	false
+func	289	pg_catalog	float4lt	f	2	real,real	boolean	-	false
+func	290	pg_catalog	float4le	f	2	real,real	boolean	-	false
+func	291	pg_catalog	float4gt	f	2	real,real	boolean	-	false
+func	292	pg_catalog	float4ge	f	2	real,real	boolean	-	false
+func	293	pg_catalog	float8eq	f	2	double precision,double precision	boolean	-	false
+func	294	pg_catalog	float8ne	f	2	double precision,double precision	boolean	-	false
+func	295	pg_catalog	float8lt	f	2	double precision,double precision	boolean	-	false
+func	296	pg_catalog	float8le	f	2	double precision,double precision	boolean	-	false
+func	297	pg_catalog	float8gt	f	2	double precision,double precision	boolean	-	false
+func	298	pg_catalog	float8ge	f	2	double precision,double precision	boolean	-	false
+func	299	pg_catalog	float48eq	f	2	real,double precision	boolean	-	false
+func	300	pg_catalog	float48ne	f	2	real,double precision	boolean	-	false
+func	301	pg_catalog	float48lt	f	2	real,double precision	boolean	-	false
+func	302	pg_catalog	float48le	f	2	real,double precision	boolean	-	false
+func	303	pg_catalog	float48gt	f	2	real,double precision	boolean	-	false
+func	304	pg_catalog	float48ge	f	2	real,double precision	boolean	-	false
+func	305	pg_catalog	float84eq	f	2	double precision,real	boolean	-	false
+func	306	pg_catalog	float84ne	f	2	double precision,real	boolean	-	false
+func	307	pg_catalog	float84lt	f	2	double precision,real	boolean	-	false
+func	308	pg_catalog	float84le	f	2	double precision,real	boolean	-	false
+func	309	pg_catalog	float84gt	f	2	double precision,real	boolean	-	false
+func	310	pg_catalog	float84ge	f	2	double precision,real	boolean	-	false
+func	321	pg_catalog	json_in	f	1	cstring	json	-	false
+func	322	pg_catalog	json_out	f	1	json	cstring	-	false
+func	350	pg_catalog	btint2cmp	f	2	smallint,smallint	integer	-	false
+func	351	pg_catalog	btint4cmp	f	2	integer,integer	integer	-	false
+func	354	pg_catalog	btfloat4cmp	f	2	real,real	integer	-	false
+func	355	pg_catalog	btfloat8cmp	f	2	double precision,double precision	integer	-	false
+func	356	pg_catalog	btoidcmp	f	2	oid,oid	integer	-	false
+func	359	pg_catalog	btnamecmp	f	2	name,name	integer	-	false
+func	360	pg_catalog	bttextcmp	f	2	text,text	integer	-	false
+func	382	pg_catalog	btarraycmp	f	2	anyarray,anyarray	integer	-	false
+func	390	pg_catalog	array_ne	f	2	anyarray,anyarray	boolean	-	false
+func	391	pg_catalog	array_lt	f	2	anyarray,anyarray	boolean	-	false
+func	392	pg_catalog	array_gt	f	2	anyarray,anyarray	boolean	-	false
+func	393	pg_catalog	array_le	f	2	anyarray,anyarray	boolean	-	false
+func	396	pg_catalog	array_ge	f	2	anyarray,anyarray	boolean	-	false
+func	400	pg_catalog	hashtext	f	1	text	integer	-	false
+func	425	pg_catalog	hashint4extended	f	2	integer,bigint	bigint	-	false
+func	432	pg_catalog	hash_numeric	f	1	numeric	integer	-	false
+func	441	pg_catalog	hashint2extended	f	2	smallint,bigint	bigint	-	false
+func	442	pg_catalog	hashint8extended	f	2	bigint,bigint	bigint	-	false
+func	443	pg_catalog	hashfloat4extended	f	2	real,bigint	bigint	-	false
+func	444	pg_catalog	hashfloat8extended	f	2	double precision,bigint	bigint	-	false
+func	445	pg_catalog	hashoidextended	f	2	oid,bigint	bigint	-	false
+func	446	pg_catalog	hashcharextended	f	2	"char",bigint	bigint	-	false
+func	447	pg_catalog	hashnameextended	f	2	name,bigint	bigint	-	false
+func	448	pg_catalog	hashtextextended	f	2	text,bigint	bigint	-	false
+func	449	pg_catalog	hashint2	f	1	smallint	integer	-	false
+func	450	pg_catalog	hashint4	f	1	integer	integer	-	false
+func	451	pg_catalog	hashfloat4	f	1	real	integer	-	false
+func	452	pg_catalog	hashfloat8	f	1	double precision	integer	-	false
+func	453	pg_catalog	hashoid	f	1	oid	integer	-	false
+func	454	pg_catalog	hashchar	f	1	"char"	integer	-	false
+func	455	pg_catalog	hashname	f	1	name	integer	-	false
+func	456	pg_catalog	hashvarlena	f	1	internal	integer	-	false
+func	460	pg_catalog	int8in	f	1	cstring	bigint	-	false
+func	461	pg_catalog	int8out	f	1	bigint	cstring	-	false
+func	465	pg_catalog	int8mul	f	2	bigint,bigint	bigint	-	false
+func	466	pg_catalog	int8div	f	2	bigint,bigint	bigint	-	false
+func	467	pg_catalog	int8eq	f	2	bigint,bigint	boolean	-	false
+func	468	pg_catalog	int8ne	f	2	bigint,bigint	boolean	-	false
+func	469	pg_catalog	int8lt	f	2	bigint,bigint	boolean	-	false
+func	470	pg_catalog	int8gt	f	2	bigint,bigint	boolean	-	false
+func	471	pg_catalog	int8le	f	2	bigint,bigint	boolean	-	false
+func	472	pg_catalog	int8ge	f	2	bigint,bigint	boolean	-	false
+func	474	pg_catalog	int84eq	f	2	bigint,integer	boolean	-	false
+func	475	pg_catalog	int84ne	f	2	bigint,integer	boolean	-	false
+func	476	pg_catalog	int84lt	f	2	bigint,integer	boolean	-	false
+func	477	pg_catalog	int84gt	f	2	bigint,integer	boolean	-	false
+func	478	pg_catalog	int84le	f	2	bigint,integer	boolean	-	false
+func	479	pg_catalog	int84ge	f	2	bigint,integer	boolean	-	false
+func	619	pg_catalog	oidvectorne	f	2	oidvector,oidvector	boolean	-	false
+func	626	pg_catalog	hash_array	f	1	anyarray	integer	-	false
+func	655	pg_catalog	namelt	f	2	name,name	boolean	-	false
+func	656	pg_catalog	namele	f	2	name,name	boolean	-	false
+func	657	pg_catalog	namegt	f	2	name,name	boolean	-	false
+func	658	pg_catalog	namege	f	2	name,name	boolean	-	false
+func	659	pg_catalog	namene	f	2	name,name	boolean	-	false
+func	678	pg_catalog	oidvectorle	f	2	oidvector,oidvector	boolean	-	false
+func	679	pg_catalog	oidvectoreq	f	2	oidvector,oidvector	boolean	-	false
+func	680	pg_catalog	oidvectorge	f	2	oidvector,oidvector	boolean	-	false
+func	716	pg_catalog	oidlt	f	2	oid,oid	boolean	-	false
+func	717	pg_catalog	oidle	f	2	oid,oid	boolean	-	false
+func	740	pg_catalog	text_lt	f	2	text,text	boolean	-	false
+func	741	pg_catalog	text_le	f	2	text,text	boolean	-	false
+func	742	pg_catalog	text_gt	f	2	text,text	boolean	-	false
+func	743	pg_catalog	text_ge	f	2	text,text	boolean	-	false
+func	744	pg_catalog	array_eq	f	2	anyarray,anyarray	boolean	-	false
+func	750	pg_catalog	array_in	f	3	cstring,oid,integer	anyarray	-	false
+func	751	pg_catalog	array_out	f	1	anyarray	cstring	-	false
+func	772	pg_catalog	hashvarlenaextended	f	2	internal,bigint	bigint	-	false
+func	780	pg_catalog	hash_numeric_extended	f	2	numeric,bigint	bigint	-	false
+func	782	pg_catalog	hash_array_extended	f	2	anyarray,bigint	bigint	-	false
+func	830	pg_catalog	macaddr_eq	f	2	macaddr,macaddr	boolean	-	false
+func	832	pg_catalog	macaddr_le	f	2	macaddr,macaddr	boolean	-	false
+func	834	pg_catalog	macaddr_ge	f	2	macaddr,macaddr	boolean	-	false
+func	835	pg_catalog	macaddr_ne	f	2	macaddr,macaddr	boolean	-	false
+func	839	pg_catalog	int82mul	f	2	bigint,smallint	bigint	-	false
+func	840	pg_catalog	int82div	f	2	bigint,smallint	bigint	-	false
+func	842	pg_catalog	btint8cmp	f	2	bigint,bigint	integer	-	false
+func	850	pg_catalog	textlike	f	2	text,text	boolean	-	false
+func	851	pg_catalog	textnlike	f	2	text,text	boolean	-	false
+func	852	pg_catalog	int48eq	f	2	integer,bigint	boolean	-	false
+func	853	pg_catalog	int48ne	f	2	integer,bigint	boolean	-	false
+func	854	pg_catalog	int48lt	f	2	integer,bigint	boolean	-	false
+func	855	pg_catalog	int48gt	f	2	integer,bigint	boolean	-	false
+func	856	pg_catalog	int48le	f	2	integer,bigint	boolean	-	false
+func	857	pg_catalog	int48ge	f	2	integer,bigint	boolean	-	false
+func	858	pg_catalog	namelike	f	2	name,text	boolean	-	false
+func	859	pg_catalog	namenlike	f	2	name,text	boolean	-	false
+func	873	pg_catalog	lpad	f	3	text,integer,text	text	-	false
+func	879	pg_catalog	lpad	f	2	text,integer	text	-	false
+func	888	pg_catalog	cash_eq	f	2	money,money	boolean	-	false
+func	889	pg_catalog	cash_ne	f	2	money,money	boolean	-	false
+func	891	pg_catalog	cash_le	f	2	money,money	boolean	-	false
+func	893	pg_catalog	cash_ge	f	2	money,money	boolean	-	false
+func	920	pg_catalog	network_eq	f	2	inet,inet	boolean	-	false
+func	922	pg_catalog	network_le	f	2	inet,inet	boolean	-	false
+func	924	pg_catalog	network_ge	f	2	inet,inet	boolean	-	false
+func	925	pg_catalog	network_ne	f	2	inet,inet	boolean	-	false
+func	943	pg_catalog	int28mul	f	2	smallint,bigint	bigint	-	false
+func	945	pg_catalog	int8mod	f	2	bigint,bigint	bigint	-	false
+func	948	pg_catalog	int28div	f	2	smallint,bigint	bigint	-	false
+func	949	pg_catalog	hashint8	f	1	bigint	integer	-	false
+func	972	pg_catalog	hashbpcharextended	f	2	character,bigint	bigint	-	false
+func	999	pg_catalog	lseg_eq	f	2	lseg,lseg	boolean	-	false
+func	1044	pg_catalog	bpcharin	f	3	cstring,oid,integer	character	-	false
+func	1045	pg_catalog	bpcharout	f	1	character	cstring	-	false
+func	1046	pg_catalog	varcharin	f	3	cstring,oid,integer	character varying	-	false
+func	1047	pg_catalog	varcharout	f	1	character varying	cstring	-	false
+func	1048	pg_catalog	bpchareq	f	2	character,character	boolean	-	false
+func	1049	pg_catalog	bpcharlt	f	2	character,character	boolean	-	false
+func	1050	pg_catalog	bpcharle	f	2	character,character	boolean	-	false
+func	1051	pg_catalog	bpchargt	f	2	character,character	boolean	-	false
+func	1052	pg_catalog	bpcharge	f	2	character,character	boolean	-	false
+func	1053	pg_catalog	bpcharne	f	2	character,character	boolean	-	false
+func	1078	pg_catalog	bpcharcmp	f	2	character,character	integer	-	false
+func	1080	pg_catalog	hashbpchar	f	1	character	integer	-	false
+func	1084	pg_catalog	date_in	f	1	cstring	date	-	false
+func	1085	pg_catalog	date_out	f	1	date	cstring	-	false
+func	1086	pg_catalog	date_eq	f	2	date,date	boolean	-	false
+func	1087	pg_catalog	date_lt	f	2	date,date	boolean	-	false
+func	1088	pg_catalog	date_le	f	2	date,date	boolean	-	false
+func	1089	pg_catalog	date_gt	f	2	date,date	boolean	-	false
+func	1090	pg_catalog	date_ge	f	2	date,date	boolean	-	false
+func	1091	pg_catalog	date_ne	f	2	date,date	boolean	-	false
+func	1092	pg_catalog	date_cmp	f	2	date,date	integer	-	false
+func	1102	pg_catalog	time_lt	f	2	time without time zone,time without time zone	boolean	-	false
+func	1103	pg_catalog	time_le	f	2	time without time zone,time without time zone	boolean	-	false
+func	1104	pg_catalog	time_gt	f	2	time without time zone,time without time zone	boolean	-	false
+func	1105	pg_catalog	time_ge	f	2	time without time zone,time without time zone	boolean	-	false
+func	1106	pg_catalog	time_ne	f	2	time without time zone,time without time zone	boolean	-	false
+func	1107	pg_catalog	time_cmp	f	2	time without time zone,time without time zone	integer	-	false
+func	1143	pg_catalog	time_in	f	3	cstring,oid,integer	time without time zone	-	false
+func	1144	pg_catalog	time_out	f	1	time without time zone	cstring	-	false
+func	1145	pg_catalog	time_eq	f	2	time without time zone,time without time zone	boolean	-	false
+func	1150	pg_catalog	timestamptz_in	f	3	cstring,oid,integer	timestamp with time zone	-	false
+func	1151	pg_catalog	timestamptz_out	f	1	timestamp with time zone	cstring	-	false
+func	1152	pg_catalog	timestamptz_eq	f	2	timestamp with time zone,timestamp with time zone	boolean	-	false
+func	1153	pg_catalog	timestamptz_ne	f	2	timestamp with time zone,timestamp with time zone	boolean	-	false
+func	1154	pg_catalog	timestamptz_lt	f	2	timestamp with time zone,timestamp with time zone	boolean	-	false
+func	1155	pg_catalog	timestamptz_le	f	2	timestamp with time zone,timestamp with time zone	boolean	-	false
+func	1156	pg_catalog	timestamptz_ge	f	2	timestamp with time zone,timestamp with time zone	boolean	-	false
+func	1157	pg_catalog	timestamptz_gt	f	2	timestamp with time zone,timestamp with time zone	boolean	-	false
+func	1160	pg_catalog	interval_in	f	3	cstring,oid,integer	interval	-	false
+func	1161	pg_catalog	interval_out	f	1	interval	cstring	-	false
+func	1162	pg_catalog	interval_eq	f	2	interval,interval	boolean	-	false
+func	1163	pg_catalog	interval_ne	f	2	interval,interval	boolean	-	false
+func	1164	pg_catalog	interval_lt	f	2	interval,interval	boolean	-	false
+func	1165	pg_catalog	interval_le	f	2	interval,interval	boolean	-	false
+func	1166	pg_catalog	interval_ge	f	2	interval,interval	boolean	-	false
+func	1167	pg_catalog	interval_gt	f	2	interval,interval	boolean	-	false
+func	1230	pg_catalog	int8abs	f	1	bigint	bigint	-	false
+func	1238	pg_catalog	texticregexeq	f	2	text,text	boolean	-	false
+func	1239	pg_catalog	texticregexne	f	2	text,text	boolean	-	false
+func	1240	pg_catalog	nameicregexeq	f	2	name,text	boolean	-	false
+func	1241	pg_catalog	nameicregexne	f	2	name,text	boolean	-	false
+func	1242	pg_catalog	boolin	f	1	cstring	boolean	-	false
+func	1243	pg_catalog	boolout	f	1	boolean	cstring	-	false
+func	1244	pg_catalog	byteain	f	1	cstring	bytea	-	false
+func	1251	pg_catalog	int4abs	f	1	integer	integer	-	false
+func	1252	pg_catalog	nameregexne	f	2	name,text	boolean	-	false
+func	1253	pg_catalog	int2abs	f	1	smallint	smallint	-	false
+func	1254	pg_catalog	textregexeq	f	2	text,text	boolean	-	false
+func	1256	pg_catalog	textregexne	f	2	text,text	boolean	-	false
+func	1265	pg_catalog	tidne	f	2	tid,tid	boolean	-	false
+func	1276	pg_catalog	int84mul	f	2	bigint,integer	bigint	-	false
+func	1277	pg_catalog	int84div	f	2	bigint,integer	bigint	-	false
+func	1280	pg_catalog	int48mul	f	2	integer,bigint	bigint	-	false
+func	1281	pg_catalog	int48div	f	2	integer,bigint	bigint	-	false
+func	1292	pg_catalog	tideq	f	2	tid,tid	boolean	-	false
+func	1312	pg_catalog	timestamp_in	f	3	cstring,oid,integer	timestamp without time zone	-	false
+func	1313	pg_catalog	timestamp_out	f	1	timestamp without time zone	cstring	-	false
+func	1314	pg_catalog	timestamptz_cmp	f	2	timestamp with time zone,timestamp with time zone	integer	-	false
+func	1315	pg_catalog	interval_cmp	f	2	interval,interval	integer	-	false
+func	1319	pg_catalog	xideqint4	f	2	xid,integer	boolean	-	false
+func	1326	pg_catalog	interval_div	f	2	interval,double precision	interval	-	false
+func	1352	pg_catalog	timetz_eq	f	2	time with time zone,time with time zone	boolean	-	false
+func	1353	pg_catalog	timetz_ne	f	2	time with time zone,time with time zone	boolean	-	false
+func	1354	pg_catalog	timetz_lt	f	2	time with time zone,time with time zone	boolean	-	false
+func	1355	pg_catalog	timetz_le	f	2	time with time zone,time with time zone	boolean	-	false
+func	1356	pg_catalog	timetz_ge	f	2	time with time zone,time with time zone	boolean	-	false
+func	1357	pg_catalog	timetz_gt	f	2	time with time zone,time with time zone	boolean	-	false
+func	1358	pg_catalog	timetz_cmp	f	2	time with time zone,time with time zone	integer	-	false
+func	1462	pg_catalog	circle_eq	f	2	circle,circle	boolean	-	false
+func	1463	pg_catalog	circle_ne	f	2	circle,circle	boolean	-	false
+func	1466	pg_catalog	circle_le	f	2	circle,circle	boolean	-	false
+func	1467	pg_catalog	circle_ge	f	2	circle,circle	boolean	-	false
+func	1482	pg_catalog	lseg_ne	f	2	lseg,lseg	boolean	-	false
+func	1484	pg_catalog	lseg_le	f	2	lseg,lseg	boolean	-	false
+func	1486	pg_catalog	lseg_ge	f	2	lseg,lseg	boolean	-	false
+func	1581	pg_catalog	biteq	f	2	bit,bit	boolean	-	false
+func	1582	pg_catalog	bitne	f	2	bit,bit	boolean	-	false
+func	1592	pg_catalog	bitge	f	2	bit,bit	boolean	-	false
+func	1594	pg_catalog	bitle	f	2	bit,bit	boolean	-	false
+func	1618	pg_catalog	interval_mul	f	2	interval,double precision	interval	-	false
+func	1624	pg_catalog	mul_d_interval	f	2	double precision,interval	interval	-	false
+func	1631	pg_catalog	bpcharlike	f	2	character,text	boolean	-	false
+func	1632	pg_catalog	bpcharnlike	f	2	character,text	boolean	-	false
+func	1633	pg_catalog	texticlike	f	2	text,text	boolean	-	false
+func	1634	pg_catalog	texticnlike	f	2	text,text	boolean	-	false
+func	1635	pg_catalog	nameiclike	f	2	name,text	boolean	-	false
+func	1636	pg_catalog	nameicnlike	f	2	name,text	boolean	-	false
+func	1638	pg_catalog	oidgt	f	2	oid,oid	boolean	-	false
+func	1639	pg_catalog	oidge	f	2	oid,oid	boolean	-	false
+func	1656	pg_catalog	bpcharicregexeq	f	2	character,text	boolean	-	false
+func	1657	pg_catalog	bpcharicregexne	f	2	character,text	boolean	-	false
+func	1658	pg_catalog	bpcharregexeq	f	2	character,text	boolean	-	false
+func	1659	pg_catalog	bpcharregexne	f	2	character,text	boolean	-	false
+func	1660	pg_catalog	bpchariclike	f	2	character,text	boolean	-	false
+func	1661	pg_catalog	bpcharicnlike	f	2	character,text	boolean	-	false
+func	1666	pg_catalog	varbiteq	f	2	bit varying,bit varying	boolean	-	false
+func	1667	pg_catalog	varbitne	f	2	bit varying,bit varying	boolean	-	false
+func	1668	pg_catalog	varbitge	f	2	bit varying,bit varying	boolean	-	false
+func	1670	pg_catalog	varbitle	f	2	bit varying,bit varying	boolean	-	false
+func	1688	pg_catalog	time_hash	f	1	time without time zone	integer	-	false
+func	1691	pg_catalog	boolle	f	2	boolean,boolean	boolean	-	false
+func	1692	pg_catalog	boolge	f	2	boolean,boolean	boolean	-	false
+func	1693	pg_catalog	btboolcmp	f	2	boolean,boolean	integer	-	false
+func	1697	pg_catalog	interval_hash	f	1	interval	integer	-	false
+func	1701	pg_catalog	numeric_in	f	3	cstring,oid,integer	numeric	-	false
+func	1702	pg_catalog	numeric_out	f	1	numeric	cstring	-	false
+func	1704	pg_catalog	numeric_abs	f	1	numeric	numeric	-	false
+func	1718	pg_catalog	numeric_eq	f	2	numeric,numeric	boolean	-	false
+func	1719	pg_catalog	numeric_ne	f	2	numeric,numeric	boolean	-	false
+func	1720	pg_catalog	numeric_gt	f	2	numeric,numeric	boolean	-	false
+func	1721	pg_catalog	numeric_ge	f	2	numeric,numeric	boolean	-	false
+func	1722	pg_catalog	numeric_lt	f	2	numeric,numeric	boolean	-	false
+func	1723	pg_catalog	numeric_le	f	2	numeric,numeric	boolean	-	false
+func	1726	pg_catalog	numeric_mul	f	2	numeric,numeric	numeric	-	false
+func	1727	pg_catalog	numeric_div	f	2	numeric,numeric	numeric	-	false
+func	1729	pg_catalog	numeric_mod	f	2	numeric,numeric	numeric	-	false
+func	1739	pg_catalog	numeric_power	f	2	numeric,numeric	numeric	-	false
+func	1769	pg_catalog	numeric_cmp	f	2	numeric,numeric	integer	-	false
+func	1798	pg_catalog	oidin	f	1	cstring	oid	-	false
+func	1799	pg_catalog	oidout	f	1	oid	cstring	-	false
+func	1850	pg_catalog	int28eq	f	2	smallint,bigint	boolean	-	false
+func	1851	pg_catalog	int28ne	f	2	smallint,bigint	boolean	-	false
+func	1852	pg_catalog	int28lt	f	2	smallint,bigint	boolean	-	false
+func	1853	pg_catalog	int28gt	f	2	smallint,bigint	boolean	-	false
+func	1854	pg_catalog	int28le	f	2	smallint,bigint	boolean	-	false
+func	1855	pg_catalog	int28ge	f	2	smallint,bigint	boolean	-	false
+func	1856	pg_catalog	int82eq	f	2	bigint,smallint	boolean	-	false
+func	1857	pg_catalog	int82ne	f	2	bigint,smallint	boolean	-	false
+func	1858	pg_catalog	int82lt	f	2	bigint,smallint	boolean	-	false
+func	1859	pg_catalog	int82gt	f	2	bigint,smallint	boolean	-	false
+func	1860	pg_catalog	int82le	f	2	bigint,smallint	boolean	-	false
+func	1861	pg_catalog	int82ge	f	2	bigint,smallint	boolean	-	false
+func	1892	pg_catalog	int2and	f	2	smallint,smallint	smallint	-	false
+func	1893	pg_catalog	int2or	f	2	smallint,smallint	smallint	-	false
+func	1894	pg_catalog	int2xor	f	2	smallint,smallint	smallint	-	false
+func	1895	pg_catalog	int2not	f	1	smallint	smallint	-	false
+func	1896	pg_catalog	int2shl	f	2	smallint,integer	smallint	-	false
+func	1897	pg_catalog	int2shr	f	2	smallint,integer	smallint	-	false
+func	1898	pg_catalog	int4and	f	2	integer,integer	integer	-	false
+func	1899	pg_catalog	int4or	f	2	integer,integer	integer	-	false
+func	1900	pg_catalog	int4xor	f	2	integer,integer	integer	-	false
+func	1901	pg_catalog	int4not	f	1	integer	integer	-	false
+func	1902	pg_catalog	int4shl	f	2	integer,integer	integer	-	false
+func	1903	pg_catalog	int4shr	f	2	integer,integer	integer	-	false
+func	1904	pg_catalog	int8and	f	2	bigint,bigint	bigint	-	false
+func	1905	pg_catalog	int8or	f	2	bigint,bigint	bigint	-	false
+func	1906	pg_catalog	int8xor	f	2	bigint,bigint	bigint	-	false
+func	1907	pg_catalog	int8not	f	1	bigint	bigint	-	false
+func	1908	pg_catalog	int8shl	f	2	bigint,integer	bigint	-	false
+func	1909	pg_catalog	int8shr	f	2	bigint,integer	bigint	-	false
+func	1948	pg_catalog	byteaeq	f	2	bytea,bytea	boolean	-	false
+func	1949	pg_catalog	bytealt	f	2	bytea,bytea	boolean	-	false
+func	1950	pg_catalog	byteale	f	2	bytea,bytea	boolean	-	false
+func	1951	pg_catalog	byteagt	f	2	bytea,bytea	boolean	-	false
+func	1952	pg_catalog	byteage	f	2	bytea,bytea	boolean	-	false
+func	1953	pg_catalog	byteane	f	2	bytea,bytea	boolean	-	false
+func	1954	pg_catalog	byteacmp	f	2	bytea,bytea	integer	-	false
+func	2005	pg_catalog	bytealike	f	2	bytea,bytea	boolean	-	false
+func	2006	pg_catalog	byteanlike	f	2	bytea,bytea	boolean	-	false
+func	2039	pg_catalog	timestamp_hash	f	1	timestamp without time zone	integer	-	false
+func	2045	pg_catalog	timestamp_cmp	f	2	timestamp without time zone,timestamp without time zone	integer	-	false
+func	2052	pg_catalog	timestamp_eq	f	2	timestamp without time zone,timestamp without time zone	boolean	-	false
+func	2053	pg_catalog	timestamp_ne	f	2	timestamp without time zone,timestamp without time zone	boolean	-	false
+func	2054	pg_catalog	timestamp_lt	f	2	timestamp without time zone,timestamp without time zone	boolean	-	false
+func	2055	pg_catalog	timestamp_le	f	2	timestamp without time zone,timestamp without time zone	boolean	-	false
+func	2056	pg_catalog	timestamp_ge	f	2	timestamp without time zone,timestamp without time zone	boolean	-	false
+func	2057	pg_catalog	timestamp_gt	f	2	timestamp without time zone,timestamp without time zone	boolean	-	false
+func	2160	pg_catalog	text_pattern_lt	f	2	text,text	boolean	-	false
+func	2161	pg_catalog	text_pattern_le	f	2	text,text	boolean	-	false
+func	2163	pg_catalog	text_pattern_ge	f	2	text,text	boolean	-	false
+func	2164	pg_catalog	text_pattern_gt	f	2	text,text	boolean	-	false
+func	2166	pg_catalog	bttext_pattern_cmp	f	2	text,text	integer	-	false
+func	2174	pg_catalog	bpchar_pattern_lt	f	2	character,character	boolean	-	false
+func	2175	pg_catalog	bpchar_pattern_le	f	2	character,character	boolean	-	false
+func	2177	pg_catalog	bpchar_pattern_ge	f	2	character,character	boolean	-	false
+func	2178	pg_catalog	bpchar_pattern_gt	f	2	character,character	boolean	-	false
+func	2180	pg_catalog	btbpchar_pattern_cmp	f	2	character,character	integer	-	false
+func	2188	pg_catalog	btint48cmp	f	2	integer,bigint	integer	-	false
+func	2189	pg_catalog	btint84cmp	f	2	bigint,integer	integer	-	false
+func	2190	pg_catalog	btint24cmp	f	2	smallint,integer	integer	-	false
+func	2191	pg_catalog	btint42cmp	f	2	integer,smallint	integer	-	false
+func	2192	pg_catalog	btint28cmp	f	2	smallint,bigint	integer	-	false
+func	2193	pg_catalog	btint82cmp	f	2	bigint,smallint	integer	-	false
+func	2194	pg_catalog	btfloat48cmp	f	2	real,double precision	integer	-	false
+func	2195	pg_catalog	btfloat84cmp	f	2	double precision,real	integer	-	false
+func	2296	pg_catalog	anyarray_in	f	1	cstring	anyarray	-	false
+func	2297	pg_catalog	anyarray_out	f	1	anyarray	cstring	-	false
+func	2338	pg_catalog	date_lt_timestamp	f	2	date,timestamp without time zone	boolean	-	false
+func	2339	pg_catalog	date_le_timestamp	f	2	date,timestamp without time zone	boolean	-	false
+func	2340	pg_catalog	date_eq_timestamp	f	2	date,timestamp without time zone	boolean	-	false
+func	2341	pg_catalog	date_gt_timestamp	f	2	date,timestamp without time zone	boolean	-	false
+func	2342	pg_catalog	date_ge_timestamp	f	2	date,timestamp without time zone	boolean	-	false
+func	2343	pg_catalog	date_ne_timestamp	f	2	date,timestamp without time zone	boolean	-	false
+func	2344	pg_catalog	date_cmp_timestamp	f	2	date,timestamp without time zone	integer	-	false
+func	2351	pg_catalog	date_lt_timestamptz	f	2	date,timestamp with time zone	boolean	-	false
+func	2352	pg_catalog	date_le_timestamptz	f	2	date,timestamp with time zone	boolean	-	false
+func	2353	pg_catalog	date_eq_timestamptz	f	2	date,timestamp with time zone	boolean	-	false
+func	2354	pg_catalog	date_gt_timestamptz	f	2	date,timestamp with time zone	boolean	-	false
+func	2355	pg_catalog	date_ge_timestamptz	f	2	date,timestamp with time zone	boolean	-	false
+func	2356	pg_catalog	date_ne_timestamptz	f	2	date,timestamp with time zone	boolean	-	false
+func	2357	pg_catalog	date_cmp_timestamptz	f	2	date,timestamp with time zone	integer	-	false
+func	2364	pg_catalog	timestamp_lt_date	f	2	timestamp without time zone,date	boolean	-	false
+func	2365	pg_catalog	timestamp_le_date	f	2	timestamp without time zone,date	boolean	-	false
+func	2366	pg_catalog	timestamp_eq_date	f	2	timestamp without time zone,date	boolean	-	false
+func	2367	pg_catalog	timestamp_gt_date	f	2	timestamp without time zone,date	boolean	-	false
+func	2368	pg_catalog	timestamp_ge_date	f	2	timestamp without time zone,date	boolean	-	false
+func	2369	pg_catalog	timestamp_ne_date	f	2	timestamp without time zone,date	boolean	-	false
+func	2370	pg_catalog	timestamp_cmp_date	f	2	timestamp without time zone,date	integer	-	false
+func	2377	pg_catalog	timestamptz_lt_date	f	2	timestamp with time zone,date	boolean	-	false
+func	2378	pg_catalog	timestamptz_le_date	f	2	timestamp with time zone,date	boolean	-	false
+func	2379	pg_catalog	timestamptz_eq_date	f	2	timestamp with time zone,date	boolean	-	false
+func	2380	pg_catalog	timestamptz_gt_date	f	2	timestamp with time zone,date	boolean	-	false
+func	2381	pg_catalog	timestamptz_ge_date	f	2	timestamp with time zone,date	boolean	-	false
+func	2382	pg_catalog	timestamptz_ne_date	f	2	timestamp with time zone,date	boolean	-	false
+func	2383	pg_catalog	timestamptz_cmp_date	f	2	timestamp with time zone,date	integer	-	false
+func	2520	pg_catalog	timestamp_lt_timestamptz	f	2	timestamp without time zone,timestamp with time zone	boolean	-	false
+func	2521	pg_catalog	timestamp_le_timestamptz	f	2	timestamp without time zone,timestamp with time zone	boolean	-	false
+func	2522	pg_catalog	timestamp_eq_timestamptz	f	2	timestamp without time zone,timestamp with time zone	boolean	-	false
+func	2523	pg_catalog	timestamp_gt_timestamptz	f	2	timestamp without time zone,timestamp with time zone	boolean	-	false
+func	2524	pg_catalog	timestamp_ge_timestamptz	f	2	timestamp without time zone,timestamp with time zone	boolean	-	false
+func	2525	pg_catalog	timestamp_ne_timestamptz	f	2	timestamp without time zone,timestamp with time zone	boolean	-	false
+func	2526	pg_catalog	timestamp_cmp_timestamptz	f	2	timestamp without time zone,timestamp with time zone	integer	-	false
+func	2527	pg_catalog	timestamptz_lt_timestamp	f	2	timestamp with time zone,timestamp without time zone	boolean	-	false
+func	2528	pg_catalog	timestamptz_le_timestamp	f	2	timestamp with time zone,timestamp without time zone	boolean	-	false
+func	2529	pg_catalog	timestamptz_eq_timestamp	f	2	timestamp with time zone,timestamp without time zone	boolean	-	false
+func	2530	pg_catalog	timestamptz_gt_timestamp	f	2	timestamp with time zone,timestamp without time zone	boolean	-	false
+func	2531	pg_catalog	timestamptz_ge_timestamp	f	2	timestamp with time zone,timestamp without time zone	boolean	-	false
+func	2532	pg_catalog	timestamptz_ne_timestamp	f	2	timestamp with time zone,timestamp without time zone	boolean	-	false
+func	2533	pg_catalog	timestamptz_cmp_timestamp	f	2	timestamp with time zone,timestamp without time zone	integer	-	false
+func	2747	pg_catalog	arrayoverlap	f	2	anyarray,anyarray	boolean	-	false
+func	2748	pg_catalog	arraycontains	f	2	anyarray,anyarray	boolean	-	false
+func	2749	pg_catalog	arraycontained	f	2	anyarray,anyarray	boolean	-	false
+func	2792	pg_catalog	tidge	f	2	tid,tid	boolean	-	false
+func	2793	pg_catalog	tidle	f	2	tid,tid	boolean	-	false
+func	2818	pg_catalog	regr_count	a	2	double precision,double precision	bigint	-	false
+func	2819	pg_catalog	regr_sxx	a	2	double precision,double precision	double precision	-	false
+func	2820	pg_catalog	regr_syy	a	2	double precision,double precision	double precision	-	false
+func	2821	pg_catalog	regr_sxy	a	2	double precision,double precision	double precision	-	false
+func	2822	pg_catalog	regr_avgx	a	2	double precision,double precision	double precision	-	false
+func	2823	pg_catalog	regr_avgy	a	2	double precision,double precision	double precision	-	false
+func	2824	pg_catalog	regr_r2	a	2	double precision,double precision	double precision	-	false
+func	2825	pg_catalog	regr_slope	a	2	double precision,double precision	double precision	-	false
+func	2826	pg_catalog	regr_intercept	a	2	double precision,double precision	double precision	-	false
+func	2827	pg_catalog	covar_pop	a	2	double precision,double precision	double precision	-	false
+func	2828	pg_catalog	covar_samp	a	2	double precision,double precision	double precision	-	false
+func	2829	pg_catalog	corr	a	2	double precision,double precision	double precision	-	false
+func	2952	pg_catalog	uuid_in	f	1	cstring	uuid	-	false
+func	2953	pg_catalog	uuid_out	f	1	uuid	cstring	-	false
+func	2954	pg_catalog	uuid_lt	f	2	uuid,uuid	boolean	-	false
+func	2955	pg_catalog	uuid_le	f	2	uuid,uuid	boolean	-	false
+func	2956	pg_catalog	uuid_eq	f	2	uuid,uuid	boolean	-	false
+func	2957	pg_catalog	uuid_ge	f	2	uuid,uuid	boolean	-	false
+func	2958	pg_catalog	uuid_gt	f	2	uuid,uuid	boolean	-	false
+func	2959	pg_catalog	uuid_ne	f	2	uuid,uuid	boolean	-	false
+func	2960	pg_catalog	uuid_cmp	f	2	uuid,uuid	integer	-	false
+func	2963	pg_catalog	uuid_hash	f	1	uuid	integer	-	false
+func	2981	pg_catalog	record_eq	f	2	record,record	boolean	-	false
+func	2982	pg_catalog	record_ne	f	2	record,record	boolean	-	false
+func	2985	pg_catalog	record_le	f	2	record,record	boolean	-	false
+func	2986	pg_catalog	record_ge	f	2	record,record	boolean	-	false
+func	3129	pg_catalog	btint2sortsupport	f	1	internal	void	-	false
+func	3130	pg_catalog	btint4sortsupport	f	1	internal	void	-	false
+func	3131	pg_catalog	btint8sortsupport	f	1	internal	void	-	false
+func	3132	pg_catalog	btfloat4sortsupport	f	1	internal	void	-	false
+func	3133	pg_catalog	btfloat8sortsupport	f	1	internal	void	-	false
+func	3134	pg_catalog	btoidsortsupport	f	1	internal	void	-	false
+func	3135	pg_catalog	btnamesortsupport	f	1	internal	void	-	false
+func	3136	pg_catalog	date_sortsupport	f	1	internal	void	-	false
+func	3137	pg_catalog	timestamp_sortsupport	f	1	internal	void	-	false
+func	3214	pg_catalog	jsonb_object_field_text	f	2	jsonb,text	text	-	false
+func	3215	pg_catalog	jsonb_array_element	f	2	jsonb,integer	jsonb	-	false
+func	3216	pg_catalog	jsonb_array_element_text	f	2	jsonb,integer	text	-	false
+func	3217	pg_catalog	jsonb_extract_path	f	2	jsonb,text[]	jsonb	text	false
+func	3232	pg_catalog	pg_lsn_le	f	2	pg_lsn,pg_lsn	boolean	-	false
+func	3233	pg_catalog	pg_lsn_eq	f	2	pg_lsn,pg_lsn	boolean	-	false
+func	3234	pg_catalog	pg_lsn_ge	f	2	pg_lsn,pg_lsn	boolean	-	false
+func	3236	pg_catalog	pg_lsn_ne	f	2	pg_lsn,pg_lsn	boolean	-	false
+func	3255	pg_catalog	bttextsortsupport	f	1	internal	void	-	false
+func	3283	pg_catalog	numeric_sortsupport	f	1	internal	void	-	false
+func	3300	pg_catalog	uuid_sortsupport	f	1	internal	void	-	false
+func	3304	pg_catalog	jsonb_delete_path	f	2	jsonb,text[]	jsonb	-	false
+func	3308	pg_catalog	xidneq	f	2	xid,xid	boolean	-	false
+func	3309	pg_catalog	xidneqint4	f	2	xid,integer	boolean	-	false
+func	3328	pg_catalog	bpchar_sortsupport	f	1	internal	void	-	false
+func	3331	pg_catalog	bytea_sortsupport	f	1	internal	void	-	false
+func	3332	pg_catalog	bttext_pattern_sortsupport	f	1	internal	void	-	false
+func	3333	pg_catalog	btbpchar_pattern_sortsupport	f	1	internal	void	-	false
+func	3409	pg_catalog	time_hash_extended	f	2	time without time zone,bigint	bigint	-	false
+func	3411	pg_catalog	timestamp_hash_extended	f	2	timestamp without time zone,bigint	bigint	-	false
+func	3412	pg_catalog	uuid_hash_extended	f	2	uuid,bigint	bigint	-	false
+func	3416	pg_catalog	jsonb_hash_extended	f	2	jsonb,bigint	bigint	-	false
+func	3418	pg_catalog	interval_hash_extended	f	2	interval,bigint	bigint	-	false
+func	3478	pg_catalog	jsonb_object_field	f	2	jsonb,text	jsonb	-	false
+func	3508	pg_catalog	enum_eq	f	2	anyenum,anyenum	boolean	-	false
+func	3509	pg_catalog	enum_ne	f	2	anyenum,anyenum	boolean	-	false
+func	3512	pg_catalog	enum_le	f	2	anyenum,anyenum	boolean	-	false
+func	3513	pg_catalog	enum_ge	f	2	anyenum,anyenum	boolean	-	false
+func	3538	pg_catalog	string_agg	a	2	text,text	text	-	false
+func	3545	pg_catalog	string_agg	a	2	bytea,bytea	bytea	-	false
+func	3617	pg_catalog	tsvector_le	f	2	tsvector,tsvector	boolean	-	false
+func	3618	pg_catalog	tsvector_eq	f	2	tsvector,tsvector	boolean	-	false
+func	3619	pg_catalog	tsvector_ne	f	2	tsvector,tsvector	boolean	-	false
+func	3620	pg_catalog	tsvector_ge	f	2	tsvector,tsvector	boolean	-	false
+func	3663	pg_catalog	tsquery_le	f	2	tsquery,tsquery	boolean	-	false
+func	3664	pg_catalog	tsquery_eq	f	2	tsquery,tsquery	boolean	-	false
+func	3665	pg_catalog	tsquery_ne	f	2	tsquery,tsquery	boolean	-	false
+func	3666	pg_catalog	tsquery_ge	f	2	tsquery,tsquery	boolean	-	false
+func	3696	pg_catalog	starts_with	f	2	text,text	boolean	-	false
+func	3760	pg_catalog	ts_match_tt	f	2	text,text	boolean	-	false
+func	3804	pg_catalog	jsonb_out	f	1	jsonb	cstring	-	false
+func	3806	pg_catalog	jsonb_in	f	1	cstring	jsonb	-	false
+func	3855	pg_catalog	range_eq	f	2	anyrange,anyrange	boolean	-	false
+func	3856	pg_catalog	range_ne	f	2	anyrange,anyrange	boolean	-	false
+func	3872	pg_catalog	range_le	f	2	anyrange,anyrange	boolean	-	false
+func	3873	pg_catalog	range_ge	f	2	anyrange,anyrange	boolean	-	false
+func	3940	pg_catalog	jsonb_extract_path_text	f	2	jsonb,text[]	text	text	false
+func	3947	pg_catalog	json_object_field	f	2	json,text	json	-	false
+func	3948	pg_catalog	json_object_field_text	f	2	json,text	text	-	false
+func	3949	pg_catalog	json_array_element	f	2	json,integer	json	-	false
+func	3950	pg_catalog	json_array_element_text	f	2	json,integer	text	-	false
+func	3951	pg_catalog	json_extract_path	f	2	json,text[]	json	text	false
+func	3953	pg_catalog	json_extract_path_text	f	2	json,text[]	text	text	false
+func	4038	pg_catalog	jsonb_ne	f	2	jsonb,jsonb	boolean	-	false
+func	4039	pg_catalog	jsonb_lt	f	2	jsonb,jsonb	boolean	-	false
+func	4040	pg_catalog	jsonb_gt	f	2	jsonb,jsonb	boolean	-	false
+func	4041	pg_catalog	jsonb_le	f	2	jsonb,jsonb	boolean	-	false
+func	4042	pg_catalog	jsonb_ge	f	2	jsonb,jsonb	boolean	-	false
+func	4043	pg_catalog	jsonb_eq	f	2	jsonb,jsonb	boolean	-	false
+func	4044	pg_catalog	jsonb_cmp	f	2	jsonb,jsonb	integer	-	false
+func	4045	pg_catalog	jsonb_hash	f	1	jsonb	integer	-	false
+func	4046	pg_catalog	jsonb_contains	f	2	jsonb,jsonb	boolean	-	false
+func	4047	pg_catalog	jsonb_exists	f	2	jsonb,text	boolean	-	false
+func	4048	pg_catalog	jsonb_exists_any	f	2	jsonb,text[]	boolean	-	false
+func	4049	pg_catalog	jsonb_exists_all	f	2	jsonb,text[]	boolean	-	false
+func	4050	pg_catalog	jsonb_contained	f	2	jsonb,jsonb	boolean	-	false
+func	4113	pg_catalog	macaddr8_eq	f	2	macaddr8,macaddr8	boolean	-	false
+func	4115	pg_catalog	macaddr8_le	f	2	macaddr8,macaddr8	boolean	-	false
+func	4117	pg_catalog	macaddr8_ge	f	2	macaddr8,macaddr8	boolean	-	false
+func	4118	pg_catalog	macaddr8_ne	f	2	macaddr8,macaddr8	boolean	-	false
+func	4126	pg_catalog	in_range	f	5	bigint,bigint,bigint,boolean,boolean	boolean	-	false
+func	4127	pg_catalog	in_range	f	5	integer,integer,bigint,boolean,boolean	boolean	-	false
+func	4128	pg_catalog	in_range	f	5	integer,integer,integer,boolean,boolean	boolean	-	false
+func	4129	pg_catalog	in_range	f	5	integer,integer,smallint,boolean,boolean	boolean	-	false
+func	4130	pg_catalog	in_range	f	5	smallint,smallint,bigint,boolean,boolean	boolean	-	false
+func	4131	pg_catalog	in_range	f	5	smallint,smallint,integer,boolean,boolean	boolean	-	false
+func	4132	pg_catalog	in_range	f	5	smallint,smallint,smallint,boolean,boolean	boolean	-	false
+func	4133	pg_catalog	in_range	f	5	date,date,interval,boolean,boolean	boolean	-	false
+func	4134	pg_catalog	in_range	f	5	timestamp without time zone,timestamp without time zone,interval,boolean,boolean	boolean	-	false
+func	4135	pg_catalog	in_range	f	5	timestamp with time zone,timestamp with time zone,interval,boolean,boolean	boolean	-	false
+func	4136	pg_catalog	in_range	f	5	interval,interval,interval,boolean,boolean	boolean	-	false
+func	4137	pg_catalog	in_range	f	5	time without time zone,time without time zone,interval,boolean,boolean	boolean	-	false
+func	4138	pg_catalog	in_range	f	5	time with time zone,time with time zone,interval,boolean,boolean	boolean	-	false
+func	4139	pg_catalog	in_range	f	5	double precision,double precision,double precision,boolean,boolean	boolean	-	false
+func	4140	pg_catalog	in_range	f	5	real,real,double precision,boolean,boolean	boolean	-	false
+func	4141	pg_catalog	in_range	f	5	numeric,numeric,numeric,boolean,boolean	boolean	-	false
+func	4244	pg_catalog	multirange_eq	f	2	anymultirange,anymultirange	boolean	-	false
+func	4245	pg_catalog	multirange_ne	f	2	anymultirange,anymultirange	boolean	-	false
+func	4275	pg_catalog	multirange_le	f	2	anymultirange,anymultirange	boolean	-	false
+func	4276	pg_catalog	multirange_ge	f	2	anymultirange,anymultirange	boolean	-	false
+func	5036	pg_catalog	xid8le	f	2	xid8,xid8	boolean	-	false
+func	5037	pg_catalog	xid8ge	f	2	xid8,xid8	boolean	-	false
+func	5050	pg_catalog	btvarstrequalimage	f	1	oid	boolean	-	false
+func	5051	pg_catalog	btequalimage	f	1	oid	boolean	-	false
+func	5084	pg_catalog	xid8eq	f	2	xid8,xid8	boolean	-	false
+func	5085	pg_catalog	xid8ne	f	2	xid8,xid8	boolean	-	false
+body	879	lpad($1, $2, ' '::text)
+body	1176	(($1 + $2))::timestamp with time zone
+body	1296	($2 + $1)
+body	1708	round($1, 0)
+body	1848	($2 + $1)
+body	2546	($2 + $1)
+body	2548	($2 + $1)
+body	2549	($2 + $1)
+body	2550	($2 + $1)

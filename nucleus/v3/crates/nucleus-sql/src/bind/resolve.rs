@@ -32,6 +32,9 @@ pub(crate) struct Resolved {
     pub result: u32,
     /// The implementing function, by id and name.
     pub function: FuncRef,
+    /// The implementing function of the operator's negator, by id and name;
+    /// `None` for a function, and for an operator that has none (§1.2).
+    pub negator: Option<FuncRef>,
     /// Whether the function is an aggregate.
     pub aggregate: bool,
 }
@@ -303,6 +306,7 @@ pub(crate) fn resolve_operator(
                         args: arg_types.clone(),
                         result: r.result,
                         function: r.function,
+                        negator: r.negator,
                         aggregate: false,
                     };
                     (arg_types, false, false, false, false, resolved)
@@ -516,6 +520,7 @@ pub(crate) fn resolve_function(
                             id: r.id,
                             name: r.name.clone(),
                         },
+                        negator: None,
                         aggregate: r.aggregate,
                     };
                     (

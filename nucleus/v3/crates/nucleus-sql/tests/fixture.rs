@@ -3,7 +3,7 @@
 
 mod support;
 
-use nucleus_sql::{CastContext, Catalog};
+use nucleus_sql::{AccessMethod, CastContext, CastMethod, Catalog, CatalogId, Head};
 use support::MemCatalog;
 
 /// `t_fixture_pg17_rows`: the committed files are the author's, with their
@@ -181,6 +181,450 @@ fn t_fixture_pg17_rows() {
             .as_deref(),
         Some("numeric")
     );
+}
+
+/// `t_fixture_pg17_families` (card C-2h, Work 5): the second file is the
+/// drafter's, with its counts; for every type of §3.1 and every array type
+/// the type row's input, output, equality and hash functions are §1.2's
+/// lists, and its families, by method and id, §1.2's; the counts of §1.2 hold
+/// over the types the families cover; every function the rows name has a
+/// `func` row; the nine bodies bind; and §6's `ca`, `dd`, `gc` and `t` carry
+/// their CHECK, defaults, generated column and access method as bound.
+#[test]
+fn t_fixture_pg17_families() {
+    let sql = include_bytes!("support/pg17_families.sql");
+    let tsv = include_bytes!("support/pg17_families.tsv");
+    assert_eq!(
+        hex(&sha256(sql)),
+        "f22c72f00dbfce085719723f689cc4145329c039bce8a334631e473417e55df1"
+    );
+    assert_eq!(
+        hex(&sha256(tsv)),
+        "647cc396a9e9fc5c14f56d828101fc3188c3ca3308949fe322b26f8ff8626c22"
+    );
+    let text = std::str::from_utf8(tsv).unwrap();
+    let families: Vec<&str> = text.lines().collect();
+    assert_eq!(families.len(), 1680);
+    assert_eq!(families.iter().filter(|l| l.starts_with('#')).count(), 9);
+    let rows = |kind: &str| {
+        families
+            .iter()
+            .filter(|l| l.starts_with(&format!("{kind}\t")))
+            .count()
+    };
+    // The row kinds of the file's header (card C-2h, D-14).
+    assert_eq!(rows("type"), 3);
+    assert_eq!(rows("typefam"), 91);
+    assert_eq!(rows("typefn"), 42);
+    assert_eq!(rows("typeio"), 39);
+    assert_eq!(rows("oper"), 192);
+    assert_eq!(rows("neg"), 339);
+    assert_eq!(rows("amop"), 227);
+    assert_eq!(rows("amproc"), 133);
+    assert_eq!(rows("func"), 596);
+    assert_eq!(rows("body"), 9);
+    assert_eq!(
+        families.len(),
+        9 + 3 + 91 + 42 + 39 + 192 + 339 + 227 + 133 + 596 + 9
+    );
+    // Of the file's `func` rows, 130 repeat the first file's rows by oid, and
+    // 466 are new.
+    let first = include_str!("support/pg17_fixture.tsv");
+    let first_oids: std::collections::HashSet<&str> = first
+        .lines()
+        .filter_map(|l| l.strip_prefix("func\t"))
+        .map(|rest| rest.split('\t').next().unwrap_or(""))
+        .collect();
+    let repeated = families
+        .iter()
+        .filter(|l| l.starts_with("func\t"))
+        .filter(|l| {
+            l.split('\t')
+                .nth(1)
+                .is_some_and(|oid| first_oids.contains(oid))
+        })
+        .count();
+    assert_eq!(repeated, 130);
+    assert_eq!(rows("func") - repeated, 466);
+    // Every function the type, negator, member, procedure and body rows name
+    // has a `func` row of the two files.
+    let mut function_oids: std::collections::HashSet<&str> = first_oids.clone();
+    for line in families.iter().filter(|l| l.starts_with("func\t")) {
+        function_oids.insert(line.split('\t').nth(1).unwrap_or(""));
+    }
+    let mut named = 0;
+    for line in families {
+        let fields: Vec<&str> = line.split('\t').collect();
+        let oids: &[&str] = match fields[0] {
+            "typefn" => &fields[2..4],
+            "typeio" => &fields[2..4],
+            "neg" => &fields[3..4],
+            "amop" => &fields[6..8],
+            "amproc" => &fields[5..6],
+            "body" => &fields[1..2],
+            _ => continue,
+        };
+        for oid in oids.iter().filter(|oid| **oid != "-") {
+            assert!(
+                function_oids.contains(oid),
+                "{line:?} names function {oid} without a func row"
+            );
+            named += 1;
+        }
+    }
+    assert!(named >= 1_090, "{named} function references checked");
+
+    let c = MemCatalog::new();
+    let pg = c.namespace("pg_catalog").unwrap();
+    // §3.1's scalar types and their array types, with the type row's four
+    // functions as §1.2 lists them: input, output, equality and hash.
+    let scalars: &[(u32, &str, &str, &str, &str)] = &[
+        (16, "boolin", "boolout", "booleq", "hashchar"),
+        (21, "int2in", "int2out", "int2eq", "hashint2"),
+        (23, "int4in", "int4out", "int4eq", "hashint4"),
+        (20, "int8in", "int8out", "int8eq", "hashint8"),
+        (700, "float4in", "float4out", "float4eq", "hashfloat4"),
+        (701, "float8in", "float8out", "float8eq", "hashfloat8"),
+        (
+            1700,
+            "numeric_in",
+            "numeric_out",
+            "numeric_eq",
+            "hash_numeric",
+        ),
+        (25, "textin", "textout", "texteq", "hashtext"),
+        (1043, "varcharin", "varcharout", "texteq", "hashtext"),
+        (17, "byteain", "byteaout", "byteaeq", "hashvarlena"),
+        (1082, "date_in", "date_out", "date_eq", "hashint4"),
+        (1083, "time_in", "time_out", "time_eq", "time_hash"),
+        (
+            1114,
+            "timestamp_in",
+            "timestamp_out",
+            "timestamp_eq",
+            "timestamp_hash",
+        ),
+        (
+            1184,
+            "timestamptz_in",
+            "timestamptz_out",
+            "timestamptz_eq",
+            "timestamp_hash",
+        ),
+        (
+            1186,
+            "interval_in",
+            "interval_out",
+            "interval_eq",
+            "interval_hash",
+        ),
+        (2950, "uuid_in", "uuid_out", "uuid_eq", "uuid_hash"),
+        (3802, "jsonb_in", "jsonb_out", "jsonb_eq", "jsonb_hash"),
+    ];
+    assert_eq!(scalars.len(), 17);
+    let arrays: [u32; 17] = [
+        1000, 1005, 1007, 1016, 1021, 1022, 1231, 1009, 1015, 1001, 1182, 1183, 1115, 1185, 1187,
+        2951, 3807,
+    ];
+    let functions = |oid: u32| {
+        let row = c.type_of(oid).unwrap_or_else(|| panic!("type {oid}"));
+        [
+            row.input.map(|f| f.name),
+            row.output.map(|f| f.name),
+            row.equality.map(|f| f.name),
+            row.hash.map(|f| f.name),
+        ]
+    };
+    let names = |wanted: [&str; 4]| wanted.map(|name| Some(name.to_owned()));
+    for (oid, input, output, equality, hash) in scalars {
+        let row = c.type_of(*oid).unwrap();
+        assert_eq!(
+            row.array_oid,
+            arrays[scalars.iter().position(|s| s.0 == *oid).unwrap()]
+        );
+        assert_eq!(functions(*oid), names([*input, *output, *equality, *hash]));
+        // For every type of §3.1, the equality function is also the function
+        // of the negator `=` of the type's `<>` (§1.2); varchar has no
+        // operator row of its own, and takes text's.
+        let own = if *oid == 1043 { 25 } else { *oid };
+        let ne = c
+            .operators(pg, "<>", 2)
+            .into_iter()
+            .find(|o| o.left == Some(own) && o.right == own)
+            .unwrap_or_else(|| panic!("no <> over type {oid}"));
+        assert_eq!(
+            ne.negator.map(|f| f.name).as_deref(),
+            Some(*equality),
+            "the negator of <> over {oid}"
+        );
+    }
+    for array in arrays {
+        assert_eq!(
+            functions(array),
+            names(["array_in", "array_out", "array_eq", "hash_array"])
+        );
+    }
+    // The families touching each type of §3.1 (§1.2, observed), by method and
+    // id, with the input types of the classes that serve the type.
+    let families_of = |oid: u32| -> Vec<(AccessMethod, u64, Vec<u32>)> {
+        c.type_families(oid)
+            .into_iter()
+            .map(|f| (f.method, f.id.0, f.class_inputs.clone()))
+            .collect()
+    };
+    let b = AccessMethod::Btree;
+    let h = AccessMethod::Hash;
+    let own = |t: u32| vec![t];
+    let integer = |t: u32| vec![(b, 1976, own(t)), (h, 1977, own(t))];
+    let floating = |t: u32| vec![(b, 1970, own(t)), (h, 1971, own(t))];
+    assert_eq!(families_of(16), vec![(b, 424, own(16)), (h, 2222, own(16))]);
+    assert_eq!(families_of(21), integer(21));
+    assert_eq!(families_of(23), integer(23));
+    assert_eq!(families_of(20), integer(20));
+    assert_eq!(families_of(700), floating(700));
+    assert_eq!(families_of(701), floating(701));
+    assert_eq!(
+        families_of(1700),
+        vec![(b, 1988, own(1700)), (h, 1998, own(1700))]
+    );
+    // Text and varchar: over text, both (the narrow reading of card C-2h, D-10).
+    for t in [25u32, 1043] {
+        assert_eq!(
+            families_of(t),
+            vec![
+                (b, 1994, vec![25]),
+                (b, 2095, vec![25]),
+                (h, 1995, vec![25]),
+                (h, 2229, vec![25]),
+            ]
+        );
+    }
+    assert_eq!(families_of(17), vec![(b, 428, own(17)), (h, 2223, own(17))]);
+    assert_eq!(
+        families_of(1082),
+        vec![(b, 434, own(1082)), (h, 435, own(1082))]
+    );
+    assert_eq!(
+        families_of(1083),
+        vec![(b, 1996, own(1083)), (h, 1997, own(1083))]
+    );
+    assert_eq!(
+        families_of(1114),
+        vec![(b, 434, own(1114)), (h, 2040, own(1114))]
+    );
+    assert_eq!(
+        families_of(1184),
+        vec![(b, 434, own(1184)), (h, 1999, own(1184))]
+    );
+    // Interval: `interval_ops`, and `datetime_ops`, `time_ops` and `timetz_ops`
+    // by their `in_range` procedures alone (card C-2h, open point T-9).
+    assert_eq!(
+        families_of(1186),
+        vec![
+            (b, 434, vec![]),
+            (b, 1982, own(1186)),
+            (b, 1996, vec![]),
+            (b, 2000, vec![]),
+            (h, 1983, own(1186)),
+        ]
+    );
+    assert_eq!(
+        families_of(2950),
+        vec![(b, 2968, own(2950)), (h, 2969, own(2950))]
+    );
+    assert_eq!(
+        families_of(3802),
+        vec![(b, 4033, own(3802)), (h, 4034, own(3802))]
+    );
+    // Every array type: `array_ops` over anyarray; anyarray itself has no row.
+    for array in arrays {
+        assert_eq!(
+            families_of(array),
+            vec![(b, 397, vec![2277]), (h, 627, vec![2277])]
+        );
+    }
+    assert!(c.type_families(2277).is_empty());
+
+    // The counts of §1.2, over the families of the types named: members by
+    // method, `=` members with a negator by method, and procedures.
+    let counts = |types: &[u32]| {
+        let mut families: Vec<(u64, AccessMethod)> = Vec::new();
+        for t in types {
+            for f in c.type_families(*t) {
+                if !families.iter().any(|(id, _)| *id == f.id.0) {
+                    families.push((f.id.0, f.method));
+                }
+            }
+        }
+        let (mut members, mut btree, mut eq_neg, mut eq_neg_btree, mut procs) = (0, 0, 0, 0, 0);
+        for (family, method) in &families {
+            for left in types {
+                for right in types {
+                    let family = CatalogId(*family);
+                    for operator in c.family_operators(family, *left, *right) {
+                        members += 1;
+                        if *method == AccessMethod::Btree {
+                            btree += 1;
+                        }
+                        let equality =
+                            operator.strategy == if *method == AccessMethod::Btree { 3 } else { 1 };
+                        if equality && operator.negator.is_some() {
+                            eq_neg += 1;
+                            if *method == AccessMethod::Btree {
+                                eq_neg_btree += 1;
+                            }
+                        }
+                    }
+                    procs += c.family_procs(family, *left, *right).len();
+                }
+            }
+        }
+        (families.len(), members, btree, eq_neg, eq_neg_btree, procs)
+    };
+    let mut every: Vec<u32> = scalars.iter().map(|s| s.0).collect();
+    every.extend(arrays);
+    every.push(2277);
+    assert_eq!(
+        counts(&every),
+        (29, 186, 160, 58, 32, 108),
+        "over §3.1's 17 scalars, their arrays and anyarray"
+    );
+    let mut scalars_anyarray: Vec<u32> = scalars.iter().map(|s| s.0).collect();
+    scalars_anyarray.push(2277);
+    assert_eq!(
+        counts(&scalars_anyarray),
+        (27, 180, 155, 56, 31, 105),
+        "over §3.1's 17 scalars and anyarray"
+    );
+
+    // The nine bodies bind (the double built without a panic), and the double
+    // keeps their call nodes (card C-2h, D-12).
+    let function = |name: &str, args: &[u32]| {
+        c.function(name, args)
+            .unwrap_or_else(|| panic!("no function {name}({args:?})"))
+            .id
+    };
+    let lpad_2 = function("lpad", &[25, 23]);
+    assert_eq!(lpad_2.0, 879);
+    let body = c.function_body(lpad_2);
+    assert_eq!(body.len(), 1);
+    assert!(matches!(&body[0].head, Head::Func(call) if call.function.id.0 == 873));
+    assert_eq!(body[0].args.len(), 3);
+    let integer_pl_date = function("integer_pl_date", &[23, 1082]);
+    assert_eq!(integer_pl_date.0, 2550);
+    let body = c.function_body(integer_pl_date);
+    assert_eq!(body.len(), 1);
+    assert!(
+        matches!(&body[0].head, Head::Op(op) if op.function.id.0 == 1141 && op.function.name == "date_pli")
+    );
+    let round_numeric = function("round", &[1700]);
+    assert_eq!(round_numeric.0, 1708);
+    let body = c.function_body(round_numeric);
+    assert_eq!(body.len(), 1);
+    assert!(matches!(&body[0].head, Head::Func(call) if call.function.id.0 == 1707));
+    // `now()` is internal: no body.
+    assert!(c.function_body(function("now", &[])).is_empty());
+    // A function of another language than SQL has no body.
+    assert!(c.function_body(function("lpad", &[25, 23, 25])).is_empty());
+
+    // §6's relations, as the second phase bound them (card C-2h, D-14).
+    let public = c.namespace("public").unwrap();
+    let relation = |name: &str| {
+        c.relation(public, name)
+            .unwrap_or_else(|| panic!("no relation {name}"))
+    };
+    let ca = relation("ca");
+    assert_eq!(ca.columns.len(), 1);
+    assert_eq!(ca.index_methods, Vec::<AccessMethod>::new());
+    assert_eq!(ca.checks.len(), 1);
+    let mut calls = Vec::new();
+    ca.checks[0].for_each(&mut |node| {
+        let called = match &node.head {
+            Head::Func(call) => Some(call.function.id.0),
+            Head::Op(op)
+            | Head::IsDistinctFrom { operator: op, .. }
+            | Head::InSubquery { op, .. }
+            | Head::Quantified { op, .. } => Some(op.function.id.0),
+            Head::Nullif { function } | Head::LengthCoercion { function, .. } => {
+                Some(function.id.0)
+            }
+            Head::Cast(cast) => cast.function.as_ref().map(|f| f.id.0),
+            _ => None,
+        };
+        if let Some(id) = called {
+            calls.push(id);
+        }
+    });
+    // `int48lt(int4, int8)`, then the function cast `int8(int4)` of `10::int8`
+    // over the constant, as `SELECT 10::int8` binds.
+    assert_eq!(calls, vec![854, 481]);
+    assert!(matches!(&ca.checks[0].head, Head::Op(op) if op.function.id.0 == 854));
+    assert!(matches!(
+        &ca.checks[0].args[1].head,
+        Head::Cast(cast) if cast.method == CastMethod::Function && cast.function.as_ref().is_some_and(|f| f.id.0 == 481)
+    ));
+    let dd = relation("dd");
+    assert_eq!(dd.columns.len(), 3);
+    assert_eq!(
+        dd.columns
+            .iter()
+            .map(|column| (column.attno, column.has_default))
+            .collect::<Vec<_>>(),
+        vec![(1, false), (2, true), (3, true)]
+    );
+    for (attno, oid) in [(2u16, 1299u64), (3, 1317)] {
+        let default = dd
+            .columns
+            .iter()
+            .find(|column| column.attno == attno)
+            .unwrap()
+            .default
+            .as_ref()
+            .unwrap_or_else(|| panic!("dd.{attno} has no default"));
+        assert!(matches!(&default.head, Head::Func(call) if call.function.id.0 == oid));
+        assert!(dd.columns.iter().all(|column| column.generated.is_none()));
+    }
+    let gc = relation("gc");
+    let generated = gc
+        .columns
+        .iter()
+        .find(|column| column.attno == 3)
+        .unwrap()
+        .generated
+        .as_ref()
+        .expect("gc.g is not a stored generated column");
+    assert!(matches!(&generated.head, Head::Op(op) if op.function.id.0 == 141));
+    assert!(gc.checks.is_empty());
+    let t = relation("t");
+    assert_eq!(t.index_methods, vec![AccessMethod::Btree]);
+    assert!(t.checks.is_empty());
+    // The double keeps one row of the two files' by oid: `int4eq` is loaded once.
+    assert_eq!(
+        c.functions(pg, "int4eq").len(),
+        1,
+        "a func row of the second file whose oid the first holds is skipped"
+    );
+    // The operator rows: the seven names' rows of the first file, and the rest.
+    let eq = c.operators(pg, "=", 2);
+    assert!(
+        eq.iter()
+            .any(|o| o.left == Some(23) && o.right == 23 && o.function.name == "int4eq")
+    );
+    // The LIKE operator, by PG17's name (card C-2h, D-4), with its negator.
+    let like: Vec<_> = c.operators(pg, "~~", 2);
+    assert!(
+        like.iter()
+            .any(|o| o.left == Some(25) && o.right == 25 && o.function.name == "textlike")
+    );
+    for operator in &like {
+        if operator.left == Some(25) && operator.right == 25 {
+            assert_eq!(
+                operator.negator.as_ref().map(|f| f.name.as_str()),
+                Some("textnlike")
+            );
+        }
+    }
+    assert!(c.operators(pg, "LIKE", 2).is_empty());
 }
 
 /// A small SHA-256 for the fixture's digests (FIPS 180-4), so the test needs

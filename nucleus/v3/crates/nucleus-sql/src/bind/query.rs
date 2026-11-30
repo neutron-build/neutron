@@ -871,6 +871,10 @@ impl Binder<'_> {
                 operator,
                 all,
                 right: Box::new(right),
+                // The step's common type of each output column, which every
+                // operand so far now has (§5.1's equality of a step that is
+                // not UNION ALL; card C-2h, D-3).
+                common_types: common.clone(),
             });
         }
         Ok(SetExpr::SetOperation {

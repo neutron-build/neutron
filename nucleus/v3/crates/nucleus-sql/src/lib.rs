@@ -14,7 +14,7 @@
 //! # The contract
 //!
 //! - **B1** — the binder reads the catalog only through [`Catalog`], in one
-//!   snapshot. The eleven calls are the doc's §1.2, and there is no other.
+//!   snapshot. The fifteen calls are the doc's §1.2, and there is no other.
 //! - **B2** — binding reads no row and writes nothing (§1.1). A NOTICE or
 //!   WARNING is returned on the bound statement, never printed.
 //! - **B3** — every node of a bound statement has a type OID and a typmod,
@@ -29,8 +29,8 @@
 //! - **B7** — a message never formats a parse-tree value: the pin's
 //!   `Display` recurses without a guard in this feature set, and a message
 //!   comes from the bound statement's data or the binder's own tables.
-//! - **P1** — the privilege record is built from the bound statement alone,
-//!   for no role (§5.1). **P2** — its check reads the role it is given and
+//! - **P1** — the privilege record is built from the bound statement and the
+//!   catalog's rows, for no role (§5.1). **P2** — its check reads the role it is given and
 //!   nothing else (§5.2). **P3** — a privilege passes by §5.2's rule and by
 //!   nothing else. **P4** — binding consults privileges for schema USAGE
 //!   only (§5.3). Each is stated in full in `privileges`' module doc.
@@ -64,8 +64,9 @@ pub use reuse::still_valid;
 
 pub use bind::{BindInput, effective_path};
 pub use catalog::{
-    CastContext, CastRow, Catalog, CatalogId, Column, Const, FuncRef, FunctionRow, InputError,
-    Object, OperatorRow, PgType, Privilege, Relation, RelationKind, SchemaId, TypeRow,
+    AccessMethod, CastContext, CastRow, Catalog, CatalogId, Column, Const, FamilyOperator,
+    FamilyProc, FamilyRow, FuncRef, FunctionRow, InputError, Object, OperatorRow, PgType,
+    Privilege, Relation, RelationKind, SchemaId, TypeRow,
 };
 pub use error::{BindError, ErrorParts, Notice, Severity};
 pub use parse::{Parsed, PgDialect, parse};
