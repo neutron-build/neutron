@@ -4876,12 +4876,19 @@ fn t_step2_starts_again_case() -> Result<(), String> {
                 Event::Arrived(..) | Event::Seen(..) => {}
             }
         };
+        // Every `Done` counts where it comes: W3, spinning on the only copy,
+        // may end between W1's release of frame `N` and W1's own end.
+        let mut w3_done =
+            matches!(deciding, Event::Done("W3")) || matches!(queued, Event::Done("W3"));
+        let mut c_done = matches!(queued, Event::Done("C"));
         // W1 is released: its claim records page 1 and frame `N` is `Free`
         // again.
         pz.release(HookPoint::ClaimLatched, lpid(1));
         loop {
             match pz.next_event() {
                 Event::Done("W1") | Event::Disconnected => break,
+                Event::Done("W3") => w3_done = true,
+                Event::Done("C") => c_done = true,
                 Event::Arrived(..) | Event::Seen(..) | Event::Done(_) => {}
             }
         }
@@ -4892,9 +4899,6 @@ fn t_step2_starts_again_case() -> Result<(), String> {
         for rf in held.drain(..) {
             rf.release_unused();
         }
-        let mut w3_done =
-            matches!(deciding, Event::Done("W3")) || matches!(queued, Event::Done("W3"));
-        let mut c_done = matches!(queued, Event::Done("C"));
         while !(w3_done && c_done) {
             match pz.next_event() {
                 Event::Done("W3") => w3_done = true,
