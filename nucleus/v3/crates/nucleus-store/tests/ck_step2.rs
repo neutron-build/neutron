@@ -2988,6 +2988,13 @@ fn drain_lpid_case() -> Result<(), String> {
     pool.set_hook(Some(m4_budget(pz.hook())));
     pz.pause_at(HookPoint::ClaimWritten, lpid(1));
     pz.report(HookPoint::LatchQueued, NO_KEY);
+    // A-3c-C-D-F1 (a), Limit 3 (i): W holds MapLeaf 2's exclusive latch at
+    // its pause, so C's queueing on that frame is reported too, as variant 1
+    // reports it. A C that does not wait in D2 (STEP2-NO-WAIT), or that finds
+    // frame `N`'s latch free (IMAGE-RECORD-AFTER-RELEASE), queues there, and
+    // the wait below ends on it rather than on C's end, which never comes
+    // while W is held.
+    pz.report(HookPoint::LatchQueued, mapleaf(2));
     pz.report(HookPoint::MapPhaseStarted, NO_KEY);
     pz.report(HookPoint::MapDrainWait, NO_KEY);
     let (events, r_w, r_c) = thread::scope(|s| -> Result<_, String> {
@@ -3001,14 +3008,16 @@ fn drain_lpid_case() -> Result<(), String> {
             return Ok((vec![first], joined(w.join())?, Err("C did not run".into())));
         }
         let c = spawn(s, &pz, "C", || s1_checkpoint(&pool).map_err(said));
-        // W is released at D2's wait on frame `N`, if C comes to it; else at
-        // C's end. Every event until C's end is kept.
+        // W is released at D2's wait on frame `N`, if C comes to it, or at
+        // C's first queueing on MapLeaf 2's frame, the other latch W holds;
+        // else at C's end. Every event until C's end is kept.
         let mut events = Vec::new();
         let mut released = false;
         loop {
             let ev = pz.next_event();
             let stop = matches!(ev, Event::Done("C") | Event::Disconnected);
-            let queued = matches!(ev, Event::Seen(HookPoint::LatchQueued, NO_KEY, f) if f == f_n);
+            let queued = matches!(ev, Event::Seen(HookPoint::LatchQueued, NO_KEY, f) if f == f_n)
+                || seen(&ev, HookPoint::LatchQueued, mapleaf(2));
             events.push(ev);
             if queued && !released {
                 pz.release(HookPoint::ClaimWritten, lpid(1));
