@@ -13,6 +13,11 @@
 //! S-STORE §1 and §13; [`s2_read_image`], through the file and A-2's codecs
 //! and never the pool; [`s2_check`]).
 //!
+//! Card A-3c-C-D adds (Work 12, and the slot oracles of Work 4, 14 and the
+//! reload run): the two-checkpoint fixture ([`two_ckpt_fixture`]), kept in
+//! step with both oracles, and [`slot_taken`], a map phase's or a copy's
+//! write in the slot oracle.
+//!
 //! Every wait is on an event a hook or a thread sends; every bound is a
 //! count. Nothing reads a clock. Outside `#[test]` functions the helpers
 //! return `Result` and never unwrap.
@@ -25,10 +30,11 @@ use nucleus_store::StoreError;
 use nucleus_store::buf::{Hold, ImageKey, ImageMapRoot, PageKey, Pin, Pool, SlotUse};
 use nucleus_store::map::{self, MapGeometry};
 use nucleus_store::meta::Ref;
-use nucleus_store::sync::Primitives;
+use nucleus_store::sync::{Primitives, StdPrimitives};
 
-use super::drive::{evict_out, s1_flip, s3_new_page, s3_touch};
+use super::drive::{evict_if_resident, evict_out, s1_flip, s3_new_page, s3_touch};
 use super::file::WbFile;
+use super::oracle::WbOracle;
 use super::{H_MIN_TEST, MARK, min_f, pin, said, wb_pool};
 
 /// An `Invalid` error with `what`: the form a driver's own refusals take.
@@ -447,4 +453,115 @@ pub fn s2_check<P: Primitives>(
         }
     }
     Ok(())
+}
+
+/// A fresh slot `alloc` took for a write that moves no home (card A-3c-C-D;
+/// S-STORE §4.4 "Every page write ... goes to a fresh slot", §4.5): the map
+/// phase's write of a map page, which never makes a slot a current home, or
+/// a copy's write, whose record names no home. Written into the oracle as a
+/// page of no page's kind, so that only the slot's use changes: `Used`.
+pub fn slot_taken(oracle: &mut WbOracle, slot: u64) {
+    /// A kind no page has: the page kinds are below it.
+    const NO_PAGE_KIND: u8 = 200;
+    let e = oracle.e;
+    // The slot is its own id, so no two such writes share a "home".
+    oracle.wrote(NO_PAGE_KIND, slot, slot, e);
+}
+
+/// What [`two_ckpt_fixture`] answers: the pool, its file, and the two
+/// oracles the fixture kept in step with every write it made.
+pub struct TwoCkptFixture<P: Primitives = StdPrimitives> {
+    /// The file.
+    pub file: Arc<WbFile>,
+    /// The pool, at epoch 2 with image 1 built and nothing resident.
+    pub pool: Pool<WbFile, P>,
+    /// The oracle of the page map at the end of each epoch (S-STORE §1),
+    /// with image 1 closed.
+    pub oracle: EpochOracle,
+    /// The oracle of slots and homes (§4.3–§4.5), at epoch 2.
+    pub slots: WbOracle,
+}
+
+/// The two-checkpoint fixture (card A-3c-C-D, Work 12; S-STORE §15
+/// I-CKPT-AT-T's two-checkpoint variant: "MapLeafs M and N under one
+/// level-1 MapInner P, the map's root, with page X under M and page Y under
+/// N, all written by a checkpoint `k − 1`"): `n` 1, `F` 18 (`R` 3, `N` 15),
+/// fanout 4, `slot_count` 600, epoch 1. LPIDs 1..=15 are made by
+/// [`s3_new_page`] (marker `0x10 + x % 0x30`), each pin dropped and each
+/// page evicted as it is made, so MapLeafs 0..3 lie under P = MapInner
+/// `(1, 0)`, the root; then every MapLeaf still resident is evicted. Then
+/// `s1_flip` (image 1; `e` = 2) and [`s1_checkpoint`]: image 1 writes the
+/// four MapLeafs and P, so every map page has an image ref. The slot oracle
+/// is kept in step: every eviction of epoch 1 wrote a page whose superseded
+/// home carried the same epoch (freed, §4.4), and the map phase's writes
+/// took fresh slots and moved no home. The pool, its file and the two
+/// oracles.
+pub fn two_ckpt_fixture<P: Primitives>() -> Result<TwoCkptFixture<P>, String> {
+    if min_f(1) != 18 {
+        return Err(format!("F_min(1) is {}, not 18", min_f(1)));
+    }
+    let (file, pool) = wb_pool::<P>(18, 4, 600, 1, H_MIN_TEST)?;
+    if pool.reserve_frames().len() != 3 {
+        return Err("the reserve is not three frames at F 18 and n 1".to_string());
+    }
+    let ps64 = u64::from(super::PS);
+    let mut oracle = EpochOracle::new();
+    for x in 1..=15u64 {
+        let m = made_marker(x)?;
+        let (got, p) = s3_new_page(&pool, m).map_err(said)?;
+        drop(p);
+        if got != x {
+            return Err(format!("the page made is LPID {got}, not {x}"));
+        }
+        evict_out(&pool, PageKey::Lpid(x)).map_err(said)?;
+        oracle.wrote(x, m);
+    }
+    for i in 0..4u64 {
+        if !evict_if_resident(&pool, PageKey::MapLeaf(i)).map_err(said)?
+            && pool.frame_of(PageKey::MapLeaf(i)).map_err(said)?.is_some()
+        {
+            return Err(format!("MapLeaf {i} did not leave the page table"));
+        }
+    }
+    if pool.map_shape().map_err(said)?.root_level != 1 {
+        return Err("the map's root is not the level-1 MapInner P".to_string());
+    }
+    let e = s1_flip(&pool).map_err(said)?;
+    if e != 2 {
+        return Err(format!("the fixture's flip gave epoch {e}, not 2"));
+    }
+    oracle.flip();
+    // Every write so far is an eviction in epoch 1 of a page made in epoch 1:
+    // its superseded home carried epoch 1, the current one, so §4.4 frees it
+    // (`wrote`'s and `wrote_mapleaf`'s rule), and a MapLeaf's is unlisted.
+    let mut slots = WbOracle::new(super::PS, 600, 1);
+    for w in file.writes() {
+        let slot = w.offset / ps64;
+        match (w.kind, w.epoch) {
+            (3, 1) => slots.wrote(3, w.id, slot, 1),
+            (6, 1) => slots.wrote_mapleaf(w.id, slot, 1, false),
+            (kind, epoch) => {
+                return Err(format!(
+                    "a write of kind {kind} at epoch {epoch} in the fixture's log, which only \
+                     epoch-1 evictions make"
+                ));
+            }
+        }
+    }
+    slots.flip();
+    let before = file.writes().len();
+    let root = s1_checkpoint(&pool).map_err(said)?;
+    if (root.image, root.level) != (1, 1) || root.root.is_null() {
+        return Err(format!("image 1's root is {root:?}, not a level-1 root"));
+    }
+    // The map phase's writes: fresh slots, no home moved.
+    for w in &file.writes()[before..] {
+        slot_taken(&mut slots, w.offset / ps64);
+    }
+    Ok(TwoCkptFixture {
+        file,
+        pool,
+        oracle,
+        slots,
+    })
 }
