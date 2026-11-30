@@ -58,8 +58,8 @@ use std::thread;
 use buf_support::{Event, NO_FRAME, NO_KEY, Pauser, spawn};
 use nucleus_store::StoreError;
 use nucleus_store::buf::{
-    EvictOutcome, FrameId, Hold, Hook, HookPoint, ImageKey, ImageMapRoot, PageKey, PinOutcome,
-    Pool, ReserveFrame, ReserveInfo, ReserveSlotInfo, SlotUse,
+    EvictOutcome, FrameId, Hold, Hook, HookPoint, ImageKey, ImageListInfo, ImageMapRoot, PageKey,
+    PinOutcome, Pool, ReserveFrame, ReserveInfo, ReserveSlotInfo, SlotUse,
 };
 use nucleus_store::latch::Holders;
 use nucleus_store::map::MapGeometry;
@@ -534,9 +534,9 @@ fn claim_pause(
     key: PageKey,
     image: ImageKey,
     f: FrameId,
-) -> Result<Option<ClaimPause>, String> {
+) -> Result<ClaimPause, String> {
     let page = frame_of(pool, key).map_err(said);
-    Ok(Some(ClaimPause {
+    Ok(ClaimPause {
         found: pool.reserve_find(image).map_err(said),
         slot: pool.reserve_slot(0).map_err(said),
         record: pool.image_record(image).map_err(said),
@@ -546,7 +546,7 @@ fn claim_pause(
             Ok(page) => pool.latch_info(page).map(|i| i.holders).map_err(said),
             Err(e) => Err(e),
         },
-    }))
+    })
 }
 
 /// 1 `t_step2_waits_for_claimed_copy` (card A-3c-C-D, Work 1; S-STORE §15
@@ -600,7 +600,7 @@ fn t_step2_waits_case() -> Result<(), String> {
         // W holds frame `N`'s latch and MapLeaf 2's exclusive latch, before
         // its append: the copy is `Claiming`, in the index, in no record, and
         // its frame is registered.
-        let at_pause = claim_pause(&pool, mapleaf(2), ImageKey::Lpid(1), f_n)?;
+        let at_pause = claim_pause(&pool, mapleaf(2), ImageKey::Lpid(1), f_n).ok();
         let c = spawn(s, &pz, "C", || s1_checkpoint(&pool).map_err(said));
         // The first of C's queueing on a latch, its map phase's start, and
         // its end.
@@ -2372,6 +2372,1568 @@ fn t_step2_reload_case() -> Result<(), String> {
         return Err(format!(
             "image 2 gives X the marker {:?}, not 0xA1 (the page written at s2 by LPID {x})",
             read.markers.get(&1)
+        ));
+    }
+    no_poison(&pool)
+}
+
+// ---- 13. t_step2_two_checkpoint_adoption ----
+
+/// What the adoption run's recording hook saw: every adoption's page, and
+/// at the map phase's choice of M's slot, the list's record for M and the
+/// reserve's copy of M.
+#[derive(Debug, Default)]
+struct AdoptionRun {
+    /// The pages the data phase adopted.
+    adoptions: Vec<PageKey>,
+    /// At each `MapSourceSlot` of M: `(image_record(M), reserve_find(M))`.
+    source_slots: Vec<(Result<Option<Ref>, String>, Result<Option<u32>, String>)>,
+}
+
+/// The pool shared with a recording hook that reads it: the hook holds a
+/// weak reference, so nothing leaks.
+fn shared(
+    pool: Pool<WbFile, StdPrimitives>,
+) -> (
+    Arc<Pool<WbFile, StdPrimitives>>,
+    std::sync::Weak<Pool<WbFile, StdPrimitives>>,
+) {
+    let pool = Arc::new(pool);
+    let weak = Arc::downgrade(&pool);
+    (pool, weak)
+}
+
+/// 13 `t_step2_two_checkpoint_adoption` (Work 13; S-STORE §15 I-CKPT-AT-T:
+/// "Its adoption run (card S-OMICRON): the same as far as checkpoint `k`; in
+/// epoch `k+1` a page Z that M maps is mutated and stays dirty to flip `k+1`,
+/// so that checkpoint `k+1`'s data phase writes Z and adopts its new home,
+/// which mutates M, whose content epoch `k` is below `k+1`, with no epoch
+/// copy (§5.6); its map phase writes M, for one of whose entries the list
+/// holds Z's record, finding M's frame at content epoch `k+2`, no epoch copy
+/// and no record for M, and builds M from its image ref's page, of image
+/// `k`, M's current home being no newer"; §13 step 2: "its current home, if
+/// that home's ref carries an epoch at most `k` and the MapLeaf either has no
+/// image ref or has one whose epoch is lower than that home's ref's;
+/// otherwise its image ref's slot"): M is built from its image ref, the
+/// newer of the two. Mutant EPOCH-K-HOME-CURRENT.
+#[test]
+fn t_step2_two_checkpoint_adoption() {
+    t_step2_two_checkpoint_adoption_case().unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// `t_step2_two_checkpoint_adoption`'s body: Z = page 2 under M.
+fn t_step2_two_checkpoint_adoption_case() -> Result<(), String> {
+    let TwoCkpt {
+        file,
+        pool,
+        mut oracle,
+        mut slots,
+    } = two_ckpt()?;
+    two_ckpt_epoch2(&pool, &file, &mut oracle, &mut slots)?;
+    flip_to(&pool, &mut oracle, 3)?;
+    slots.0.flip();
+    let root = slotted_checkpoint(&pool, &file, &mut slots)?;
+    check_image(&file, root, &oracle, 2, &pool, 1)?;
+    // After checkpoint 2: M stays dirty at content epoch 2 with current home
+    // `h_M`, the epoch-1 eviction home; `image_ref(0, 0)` is image 2's page.
+    let m_image = pool.image_ref(0, 0).map_err(said)?;
+    let h_m = pool.latch_leaf_parent(0).map_err(said)?.leaf_ref();
+    let m_frame = pool.pin_resident(mapleaf(0)).map_err(said).and_then(|p| {
+        p.ok_or_else(|| "M has no frame after checkpoint 2".to_string())?
+            .try_latch_shared()
+            .map_err(said)
+            .map(|g| g.map(|g| (g.is_dirty(), g.content_epoch())))
+    });
+    // Epoch 3: Z = page 2 pinned, touched, dropped, left dirty; nothing else.
+    {
+        let p = pin(&pool, lpid(2), &Hold::nothing()).map_err(said)?;
+        s3_touch(&pool, &p, 0xC2).map_err(said)?;
+    }
+    oracle.wrote(2, 0xC2);
+    flip_to(&pool, &mut oracle, 4)?;
+    slots.0.flip();
+    let (pool, weak) = shared(pool);
+    let log: Arc<Mutex<AdoptionRun>> = Arc::default();
+    let into = Arc::clone(&log);
+    let hook: Hook = Arc::new(move |point, key, _frame| {
+        let Some(pool) = weak.upgrade() else {
+            return;
+        };
+        let mut log = lock(&into);
+        match point {
+            HookPoint::Adopting => log.adoptions.push(key),
+            HookPoint::MapSourceSlot if key == mapleaf(0) => {
+                let image = ImageKey::map(0, 0);
+                log.source_slots.push((
+                    pool.image_record(image).map_err(said),
+                    pool.reserve_find(image).map_err(said),
+                ));
+            }
+            _ => {}
+        }
+    });
+    pool.set_hook(Some(m4_budget(hook)));
+    let before = file.writes().len();
+    let root = s1_checkpoint(&pool);
+    pool.set_hook(None);
+    let root = step(&pool, root)?;
+    slots.phase_taken(&file, before);
+    let log = lock(&log);
+    let adoptions = log.adoptions.clone();
+    let source_slots = log.source_slots.clone();
+    drop(log);
+    if m_image.is_null() || m_image.epoch != 2 {
+        return Err(format!(
+            "M's image ref after checkpoint 2 is {m_image:?}, not image 2's page"
+        ));
+    }
+    if h_m.epoch != 1 || h_m.slot == m_image.slot {
+        return Err(format!(
+            "M's current home after checkpoint 2 is {h_m:?}, not the epoch-1 eviction home"
+        ));
+    }
+    if m_frame != Ok(Some((true, 2))) {
+        return Err(format!(
+            "M's frame after checkpoint 2 is {m_frame:?}, not dirty at content epoch 2"
+        ));
+    }
+    if adoptions != vec![lpid(2)] {
+        return Err(format!("the data phase adopted {adoptions:?}, not Z alone"));
+    }
+    if source_slots != vec![(Ok(None), Ok(None))] {
+        return Err(format!(
+            "at the map phase's choice of M's slot the list and the reserve held \
+             {source_slots:?}, not once neither a record nor a copy"
+        ));
+    }
+    let read = check_image(&file, root, &oracle, 3, &pool, 1)?;
+    let got = [read.markers.get(&1).copied(), read.markers.get(&2).copied()];
+    if got != [Some(0xA1), Some(0xC2)] {
+        return Err(format!(
+            "image 3 gives X and Z the markers {got:?}, not 0xA1 and 0xC2"
+        ));
+    }
+    slots.agree(&pool)?;
+    no_poison(&pool)
+}
+
+// ---- 14. t_step2_take ----
+
+/// What `t_step2_take`'s controller recorded.
+#[derive(Debug)]
+struct Took {
+    /// C's first event.
+    first: Event,
+    /// Whether X's pre-touch left a copy of M.
+    copy: Result<Option<u32>, String>,
+    /// `h3`'s use once M's home moved.
+    h3_freed: Result<SlotUse, String>,
+    /// The page written at `h3`, if one was.
+    landed: Option<(u64, u64)>,
+    /// C's checkpoint.
+    r_c: Result<ImageMapRoot, String>,
+}
+
+/// 14 `t_step2_take` (Work 14; S-STORE §15 I-CKPT-AT-T: "A take variant
+/// (card S-OMICRON): MapLeaf M is mutated and evicted in epoch `k`, so that at
+/// the map phase it has no frame and its current home holds its epoch-`k`
+/// content; a hook pauses the map phase after it has chosen that home as M's
+/// source and before it reads it, while a writer first-touches and mutates M,
+/// which loads it and makes its epoch copy (§5.6), M is evicted, so that its
+/// current home moves and the old one, an eviction home that no list names,
+/// is free (§4.4), and slot allocations from a pool at its minimum reach that
+/// slot and write it; the map phase's re-check then finds the move and builds
+/// M from its epoch copy"): C's re-check finds the copy. Mutants
+/// TAKEN-BEFORE-READ, SLOT-NO-RECHECK.
+#[test]
+fn t_step2_take() {
+    t_step2_take_case().unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// `t_step2_take`'s controller: C the map phase, paused at its choice of
+/// MapLeaf 3's home; X's steps run on the controller.
+fn t_step2_take_case() -> Result<(), String> {
+    let (file, pool) = ckpt_fixture::<StdPrimitives>(31, &[], &[], false)?;
+    let mut oracle = fixture_oracle(31, &[], &[])?;
+    let mut slots = Slots::of_ckpt_fixture(&file)?;
+    // M = MapLeaf 3: made and evicted in epoch 1 (home `h3`, epoch 1), no
+    // image ref, no frame.
+    let h3 = pool.latch_leaf_parent(3).map_err(said)?.leaf_ref();
+    if h3.epoch != 1
+        || h3.slot == 0
+        || !pool.image_ref(0, 3).map_err(said)?.is_null()
+        || pool.frame_of(mapleaf(3)).map_err(said)?.is_some()
+    {
+        return Err(format!(
+            "MapLeaf 3's home is {h3:?}: not an eviction home at epoch 1 with no image ref and \\
+             no frame"
+        ));
+    }
+    let pz = Pauser::new();
+    pool.set_hook(Some(m4_budget(pz.hook())));
+    pz.pause_at(HookPoint::MapSourceSlot, mapleaf(3));
+    let run = thread::scope(|s| -> Result<Took, String> {
+        // C's writes, from its first: the map phase's of MapLeafs 0–2 come
+        // before its pause.
+        let before = file.writes().len();
+        let c = spawn(s, &pz, "C", || s1_checkpoint(&pool).map_err(said));
+        let first = pz.next_event();
+        if !arrived(&first, HookPoint::MapSourceSlot, mapleaf(3)) {
+            pz.release_all();
+            return Ok(Took {
+                first,
+                copy: Err("X did not run".into()),
+                h3_freed: Err("X did not run".into()),
+                landed: None,
+                r_c: joined(c.join())?,
+            });
+        }
+        // C chose `h3` under its MapInner's latch and holds nothing: X's
+        // steps. M is not yet taken, so its pre-touch copies it.
+        let x = (|| -> Result<(), String> {
+            s3_touch_leaves(&pool, &[3]).map_err(said)?;
+            touched_and_evicted(&pool, 13, 0xCD)?;
+            oracle.wrote(13, 0xCD);
+            slots.page_evicted(&file, 13)?;
+            evicted(&pool, mapleaf(3))?;
+            slots.mapleaf_evicted(&file, 3, false)?;
+            Ok(())
+        })();
+        if let Err(e) = x {
+            pz.release_all();
+            return Err(format!("X's steps: {e}; C: {:?}", joined(c.join())?));
+        }
+        let copy = pool.reserve_find(ImageKey::map(0, 3)).map_err(said);
+        let h3_freed = pool.slot_use(h3.slot).map_err(said);
+        // Pages under MapLeafs 0–2, taken, evicted in turn, the oracle
+        // predicting each slot, until one is written at `h3`.
+        let mut landed = None;
+        for x in 1..=11u64 {
+            let want = slots.predict();
+            let marker = u8::try_from(0xE0 + x).map_err(|_| "no marker byte")?;
+            touched_and_evicted(&pool, x, marker)?;
+            oracle.wrote(x, marker);
+            let (slot, _) =
+                last_write(&file, KIND_LEAF, x).ok_or_else(|| format!("page {x} unwritten"))?;
+            if slot != want {
+                pz.release_all();
+                return Err(format!(
+                    "page {x}'s eviction wrote slot {slot}, where the oracle predicted {want}; \
+                     C: {:?}",
+                    joined(c.join())?
+                ));
+            }
+            slots.page_evicted(&file, x)?;
+            if slot == h3.slot {
+                landed = Some((x, slot));
+                break;
+            }
+        }
+        pz.release(HookPoint::MapSourceSlot, mapleaf(3));
+        release_until_c_done(&pz);
+        let r_c = joined(c.join())?;
+        // Every write of C's took a fresh slot (X's, accounted above, are
+        // taken again, which changes nothing).
+        slots.phase_taken(&file, before);
+        Ok(Took {
+            first,
+            copy,
+            h3_freed,
+            landed,
+            r_c,
+        })
+    })?;
+    let Took {
+        first,
+        copy,
+        h3_freed,
+        landed,
+        r_c,
+    } = run;
+    if !arrived(&first, HookPoint::MapSourceSlot, mapleaf(3)) {
+        return Err(format!("C's first event was {first:?}"));
+    }
+    if copy != Ok(Some(0)) {
+        return Err(format!(
+            "X's pre-touch left M's copy at reserve slot {copy:?}, not slot 0"
+        ));
+    }
+    if h3_freed != Ok(SlotUse::Free) {
+        return Err(format!(
+            "h3 (slot {}), an eviction home no list names, is {h3_freed:?} once M's home moved",
+            h3.slot
+        ));
+    }
+    let (x, slot) = landed.ok_or("no page was written at h3 in 11 evictions")?;
+    if slot != h3.slot {
+        return Err(format!("page {x} was written at {slot}, not at h3"));
+    }
+    let root = r_c.map_err(|e| format!("C's checkpoint: {e}"))?;
+    let read = check_image(&file, root, &oracle, 1, &pool, 2)?;
+    if read.markers.get(&13) != Some(&0x1D) {
+        return Err(format!(
+            "image 1 gives page 13 the marker {:?}, not 0x1D",
+            read.markers.get(&13)
+        ));
+    }
+    slots.agree(&pool)?;
+    no_poison(&pool)
+}
+
+// ---- 15. t_step2_claim ----
+
+/// What `t_step2_claim`'s controller recorded.
+#[derive(Debug)]
+struct ClaimRun {
+    /// C's first event.
+    first: Event,
+    /// The list at C's pause.
+    list_at_start: Result<ImageListInfo, String>,
+    /// Y's arrival at its claim's write, and the frame.
+    second: Event,
+    /// The reserve and the list at Y's pause.
+    at_pause: Option<ClaimPause>,
+    /// C's first queueing, build report or end.
+    deciding: Event,
+    /// Y's first touch.
+    r_y: Result<(), String>,
+    /// The list's record for M, read where C built M.
+    record_at_build: Option<Result<Option<Ref>, String>>,
+    /// C's checkpoint.
+    r_c: Result<ImageMapRoot, String>,
+}
+
+/// 15 `t_step2_claim` (Work 15; S-STORE §15 I-CKPT-AT-T: "A claim variant
+/// (card S-OMICRON): M is evicted and reloaded in epoch `k` and then mutated,
+/// so that at flip `k` it is dirty at content epoch `k` with a current home
+/// older than its content; in epoch `k+1` a writer first-touches M, which
+/// makes its epoch copy, and a second writer's claim takes that copy; a hook
+/// holds the claim after its write and before its append until the map phase
+/// is waiting on the copy's latch or has taken M's content. Image `k` must
+/// hold M's epoch-`k` content"; §5.6 "Reserve": "the claimed copy stays
+/// findable as its page's epoch copy, latched by the claim ... the map phase,
+/// looking for that page's epoch copy, finds a copy being claimed, waits on
+/// its latch, which the claim holds waiting on nothing, and then finds the
+/// record"): M4 (i) waits on the claim's latch, then builds M from its record.
+/// Mutant CLAIM-UNLINK-BEFORE-RECORD.
+#[test]
+fn t_step2_claim() {
+    t_step2_claim_case().unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// `t_step2_claim`'s controller: C the checkpoint, paused at its map phase's
+/// start; W's copies made on the controller; Y the claim, paused at its
+/// write.
+fn t_step2_claim_case() -> Result<(), String> {
+    let (file, pool) = ckpt_fixture::<StdPrimitives>(31, &[], &[2], false)?;
+    let oracle = fixture_oracle(31, &[], &[2])?;
+    let f_n = reserve_frame(&pool, 0)?;
+    let (pool, weak) = shared(pool);
+    let record: Arc<Mutex<Option<Result<Option<Ref>, String>>>> = Arc::default();
+    let into = Arc::clone(&record);
+    let recorder: Hook = Arc::new(move |point, key, _frame| {
+        if point == HookPoint::MapBuilt
+            && key == mapleaf(2)
+            && let Some(pool) = weak.upgrade()
+        {
+            *lock(&into) = Some(pool.image_record(ImageKey::map(0, 2)).map_err(said));
+        }
+    });
+    let pz = Pauser::new();
+    pool.set_hook(Some(both(pz.hook(), m4_budget(recorder))));
+    pz.pause_at(HookPoint::MapPhaseStarted, NO_KEY);
+    pz.pause_at(HookPoint::ClaimWritten, mapleaf(2));
+    pz.report(HookPoint::LatchQueued, mapleaf(2));
+    pz.report(HookPoint::MapBuilt, mapleaf(2));
+    let run = thread::scope(|s| -> Result<ClaimRun, String> {
+        let c = spawn(s, &pz, "C", || s1_checkpoint(&pool).map_err(said));
+        let first = pz.next_event();
+        if !arrived(&first, HookPoint::MapPhaseStarted, NO_KEY) {
+            pz.release_all();
+            return Ok(ClaimRun {
+                first,
+                list_at_start: Err("W did not run".into()),
+                second: Event::Disconnected,
+                at_pause: None,
+                deciding: Event::Disconnected,
+                r_y: Err("Y did not run".into()),
+                record_at_build: None,
+                r_c: joined(c.join())?,
+            });
+        }
+        // The data phase wrote nothing; the drain's register copy is made and
+        // empty; C holds nothing.
+        let list_at_start = pool.image_list_info().map_err(said);
+        // W: copies of MapLeafs 2, 4, 5, 6 and 7; MapLeaf 2's in frame `N`,
+        // the oldest; the reserve full.
+        let w = s3_touch_leaves(&pool, &[2, 4, 5, 6, 7]).map_err(said);
+        if let Err(e) = w {
+            pz.release_all();
+            return Err(format!("W's copies: {e}; C: {:?}", joined(c.join())?));
+        }
+        // Y: its first touch of MapLeaf 3 claims MapLeaf 2's copy.
+        let y = spawn(s, &pz, "Y", || {
+            first_touch(&pool, mapleaf(3), 0).map_err(said)
+        });
+        let second = pz.next_event();
+        if !arrived(&second, HookPoint::ClaimWritten, mapleaf(2)) {
+            pz.release_all();
+            let r_y = joined(y.join())?;
+            let r_c = joined(c.join())?;
+            return Ok(ClaimRun {
+                first,
+                list_at_start,
+                second,
+                at_pause: None,
+                deciding: Event::Disconnected,
+                r_y,
+                record_at_build: None,
+                r_c,
+            });
+        }
+        let at_pause = claim_pause(&pool, mapleaf(3), ImageKey::map(0, 2), f_n).ok();
+        pz.release(HookPoint::MapPhaseStarted, NO_KEY);
+        let deciding = loop {
+            let ev = pz.next_event();
+            match ev {
+                Event::Seen(HookPoint::LatchQueued, k, _)
+                | Event::Seen(HookPoint::MapBuilt, k, _)
+                    if k == mapleaf(2) =>
+                {
+                    break ev;
+                }
+                Event::Done("C") | Event::Done("Y") | Event::Disconnected => break ev,
+                Event::Arrived(..) | Event::Seen(..) | Event::Done(_) => {}
+            }
+        };
+        pz.release(HookPoint::ClaimWritten, mapleaf(2));
+        let r_y = joined(y.join())?;
+        release_until_c_done(&pz);
+        let r_c = joined(c.join())?;
+        Ok(ClaimRun {
+            first,
+            list_at_start,
+            second,
+            at_pause,
+            deciding,
+            r_y,
+            record_at_build: (*lock(&record)).take(),
+            r_c,
+        })
+    })?;
+    pool.set_hook(None);
+    let ClaimRun {
+        first,
+        list_at_start,
+        second,
+        at_pause,
+        deciding,
+        r_y,
+        record_at_build,
+        r_c,
+    } = run;
+    if !arrived(&first, HookPoint::MapPhaseStarted, NO_KEY) {
+        return Err(format!("C's first event was {first:?}"));
+    }
+    if list_at_start
+        != Ok(ImageListInfo {
+            image: Some(1),
+            records: 0,
+            in_flight: 0,
+        })
+    {
+        return Err(format!(
+            "the list at C's map phase's start is {list_at_start:?}, not image 1's with no \
+             record and nothing in flight"
+        ));
+    }
+    if !arrived(&second, HookPoint::ClaimWritten, mapleaf(2)) || arrived_frame(&second) != Some(f_n)
+    {
+        return Err(format!(
+            "Y's first event was {second:?}, not its claim's write in frame N"
+        ));
+    }
+    let Some(at_pause) = at_pause else {
+        return Err("no state was recorded at Y's pause".into());
+    };
+    if at_pause.found != Ok(Some(0))
+        || at_pause.slot
+            != Ok(ReserveSlotInfo::Claiming {
+                key: ImageKey::map(0, 2),
+                content_epoch: 1,
+                seq: 0,
+            })
+        || at_pause.record != Ok(None)
+        || at_pause.in_flight != Ok(1)
+        || at_pause.reserve_holders != Ok(Holders::Exclusive)
+        || at_pause.page_holders != Ok(Holders::Exclusive)
+    {
+        return Err(format!(
+            "at Y's pause the reserve, the list and the latches are {at_pause:?}"
+        ));
+    }
+    let want = Event::Seen(HookPoint::LatchQueued, mapleaf(2), f_n);
+    if deciding != want {
+        return Err(format!(
+            "C's first event after its start was {deciding:?}, not its queueing on the claimed \
+             copy's latch in frame N"
+        ));
+    }
+    r_y.map_err(|e| format!("Y's first touch: {e}"))?;
+    let Some(record_at_build) = record_at_build else {
+        return Err("C built M without the hook reading the list".into());
+    };
+    if record_at_build?.is_none() {
+        return Err("where C built M the list held no record for M".into());
+    }
+    let root = r_c.map_err(|e| format!("C's checkpoint: {e}"))?;
+    let read = check_image(&file, root, &oracle, 1, &pool, 2)?;
+    if read.markers.get(&9) != Some(&0x42) {
+        return Err(format!(
+            "image 1 gives page 9 the marker {:?}, not 0x42",
+            read.markers.get(&9)
+        ));
+    }
+    no_poison(&pool)
+}
+
+// ---- 15b. t_step2_drain_reserve ----
+
+/// 15b `t_step2_drain_reserve` (A-3c-C-C-F4; verdict A-3c-C-C c1e97631,
+/// amendment by the orchestrator 2026-11-29; §13 step 2: the map phase starts
+/// "once the data phase has ended and no write of epoch-`k` content is in
+/// flight, whether a claim (§5.6), a §5.2 previous-epoch victim or a
+/// data-phase write: it waits on each such write's latched frame"): two
+/// cases. (a) The card's form, a claim of an LPID copy paused at
+/// `ClaimWritten` across the data phase's end: on this build it cannot be
+/// placed, and the case asserts the state that prevents it: D2 latches every
+/// reserve frame blocking, so the data phase itself waits on the `Claiming`
+/// copy's latch before the map phase starts, and the drain then reports no
+/// wait. (b) The form the drain meets (A-3c-C-C 9.17's): a claim of a map
+/// copy in a frame D2 has passed, registered after D2 passed it, paused at
+/// `ClaimWritten` while D2 ends: the drain reports `MapDrainWait` on that
+/// frame and queues on its latch; released there, the claim's append is
+/// accepted. Mutant DRAIN-SKIPS-RESERVE.
+#[test]
+fn t_step2_drain_reserve() {
+    drain_lpid_case().unwrap_or_else(|e| panic!("(a) the LPID copy: {e}"));
+    drain_map_copy_case().unwrap_or_else(|e| panic!("(b) the map copy: {e}"));
+}
+
+/// (a): W's first touch of MapLeaf 2 claims page 1's copy, paused at
+/// `ClaimWritten` before C runs. D2 must queue on frame `N` before the map
+/// phase starts; released there, W's append is accepted and the drain, its
+/// register copy empty, waits on nothing.
+fn drain_lpid_case() -> Result<(), String> {
+    let (file, pool) = ckpt_fixture::<StdPrimitives>(31, &[1, 2, 3, 4, 5], &[2], false)?;
+    let oracle = fixture_oracle(31, &[1, 2, 3, 4, 5], &[2])?;
+    copies(&pool, 1..=5)?;
+    let f_n = reserve_frame(&pool, 0)?;
+    let pz = Pauser::new();
+    pool.set_hook(Some(m4_budget(pz.hook())));
+    pz.pause_at(HookPoint::ClaimWritten, lpid(1));
+    pz.report(HookPoint::LatchQueued, NO_KEY);
+    pz.report(HookPoint::MapPhaseStarted, NO_KEY);
+    pz.report(HookPoint::MapDrainWait, NO_KEY);
+    let (events, r_w, r_c) = thread::scope(|s| -> Result<_, String> {
+        let w = spawn(s, &pz, "W", || {
+            first_touch(&pool, mapleaf(2), 0).map_err(said)
+        });
+        let first = pz.next_event();
+        if !arrived(&first, HookPoint::ClaimWritten, lpid(1)) {
+            pz.release_all();
+            return Ok((vec![first], joined(w.join())?, Err("C did not run".into())));
+        }
+        let c = spawn(s, &pz, "C", || s1_checkpoint(&pool).map_err(said));
+        // W is released at D2's wait on frame `N`, if C comes to it; else at
+        // C's end. Every event until C's end is kept.
+        let mut events = Vec::new();
+        let mut released = false;
+        loop {
+            let ev = pz.next_event();
+            let stop = matches!(ev, Event::Done("C") | Event::Disconnected);
+            let queued = matches!(ev, Event::Seen(HookPoint::LatchQueued, NO_KEY, f) if f == f_n);
+            events.push(ev);
+            if queued && !released {
+                pz.release(HookPoint::ClaimWritten, lpid(1));
+                released = true;
+            }
+            if stop {
+                break;
+            }
+        }
+        pz.release(HookPoint::ClaimWritten, lpid(1));
+        let r_w = joined(w.join())?;
+        let r_c = joined(c.join())?;
+        Ok((events, r_w, r_c))
+    })?;
+    let queued = events
+        .iter()
+        .position(|e| *e == Event::Seen(HookPoint::LatchQueued, NO_KEY, f_n));
+    let started = events
+        .iter()
+        .position(|e| seen(e, HookPoint::MapPhaseStarted, NO_KEY));
+    let drains = events
+        .iter()
+        .filter(|e| seen(e, HookPoint::MapDrainWait, NO_KEY))
+        .count();
+    let Some(queued) = queued else {
+        return Err(format!(
+            "C never queued on frame N before it ended: {events:?}"
+        ));
+    };
+    if started.is_none_or(|at| at < queued) {
+        return Err(format!(
+            "C's map phase started before its queueing on frame N, or never: {events:?}"
+        ));
+    }
+    if drains != 0 {
+        return Err(format!(
+            "the drain waited {drains} time(s) on a register copy that holds nothing: {events:?}"
+        ));
+    }
+    r_w.map_err(|e| format!("W's first touch: {e}"))?;
+    let root = r_c.map_err(|e| format!("C's checkpoint: {e}"))?;
+    let read = check_image(&file, root, &oracle, 1, &pool, 2)?;
+    if read.markers.get(&1) != Some(&0x81) {
+        return Err(format!(
+            "image 1 gives page 1 the marker {:?}, not 0x81",
+            read.markers.get(&1)
+        ));
+    }
+    no_poison(&pool)
+}
+
+/// What (b)'s controller recorded.
+#[derive(Debug)]
+struct Drained {
+    /// C's first event.
+    first: Event,
+    /// Y's arrival at its claim's write.
+    second: Event,
+    /// The reserve, the list and the register at Y's pause.
+    at_pause: Option<ClaimPause>,
+    /// C's events after D2's release until its first queueing: its map
+    /// phase's start and its drain's wait.
+    events: Vec<Event>,
+    /// C's first queueing or its end.
+    deciding: Event,
+    /// Y's first touch and C's checkpoint.
+    r_y: Result<(), String>,
+    r_c: Result<ImageMapRoot, String>,
+}
+
+/// (b): the reserve holds MapLeaf 1's copy in frame `N` (seq 0), page 2's in
+/// `N + 1`, and MapLeafs 4, 5 and 6's; D2 passes `N` (a map copy is let go)
+/// and is paused at `Step2CopyWrite` of page 2's copy in `N + 1`; Y's first
+/// touch of MapLeaf 3 claims the oldest copy, MapLeaf 1's in `N`, and is
+/// paused at `ClaimWritten`, registered after D2 passed `N`. D2 released
+/// ends; the drain reports `MapDrainWait` on `N` and queues on its latch;
+/// released there, Y's append is accepted.
+fn drain_map_copy_case() -> Result<(), String> {
+    let (file, pool) = ckpt_fixture::<StdPrimitives>(31, &[2], &[], false)?;
+    let oracle = fixture_oracle(31, &[2], &[])?;
+    // Copies, oldest first: MapLeaf 1 (frame N), page 2 (N + 1), MapLeafs 4,
+    // 5 and 6.
+    first_touch(&pool, mapleaf(1), 0).map_err(said)?;
+    first_touch(&pool, lpid(2), 0xA2).map_err(said)?;
+    for i in [4u64, 5, 6] {
+        first_touch(&pool, mapleaf(i), 0).map_err(said)?;
+    }
+    let f_n = reserve_frame(&pool, 0)?;
+    let full = ReserveInfo {
+        frames: 5,
+        free: 0,
+        copies: 5,
+        taken: 0,
+        detached: 0,
+    };
+    if pool.reserve_info().map_err(said)? != full {
+        return Err("the reserve is not five copies".into());
+    }
+    let pz = Pauser::new();
+    pool.set_hook(Some(m4_budget(pz.hook())));
+    pz.pause_at(HookPoint::Step2CopyWrite, lpid(2));
+    pz.pause_at(HookPoint::ClaimWritten, mapleaf(1));
+    pz.report(HookPoint::MapPhaseStarted, NO_KEY);
+    pz.report(HookPoint::MapDrainWait, NO_KEY);
+    pz.report(HookPoint::LatchQueued, NO_KEY);
+    let run = thread::scope(|s| -> Result<Drained, String> {
+        let c = spawn(s, &pz, "C", || s1_checkpoint(&pool).map_err(said));
+        let first = pz.next_event();
+        if !arrived(&first, HookPoint::Step2CopyWrite, lpid(2)) {
+            pz.release_all();
+            return Ok(Drained {
+                first,
+                second: Event::Disconnected,
+                at_pause: None,
+                events: Vec::new(),
+                deciding: Event::Disconnected,
+                r_y: Err("Y did not run".into()),
+                r_c: joined(c.join())?,
+            });
+        }
+        // D2 passed frame `N` and holds frame `N + 1`'s latch, before its
+        // write of page 2's copy. Y's claim registers after that pass.
+        let y = spawn(s, &pz, "Y", || {
+            first_touch(&pool, mapleaf(3), 0).map_err(said)
+        });
+        let second = pz.next_event();
+        if !arrived(&second, HookPoint::ClaimWritten, mapleaf(1)) {
+            pz.release_all();
+            let r_y = joined(y.join())?;
+            release_until_c_done(&pz);
+            let r_c = joined(c.join())?;
+            return Ok(Drained {
+                first,
+                second,
+                at_pause: None,
+                events: Vec::new(),
+                deciding: Event::Disconnected,
+                r_y,
+                r_c,
+            });
+        }
+        let at_pause = claim_pause(&pool, mapleaf(3), ImageKey::map(0, 1), f_n).ok();
+        pz.release(HookPoint::Step2CopyWrite, lpid(2));
+        // The drain's wait on frame `N`, then its queueing on that frame's
+        // latch.
+        let mut events = Vec::new();
+        let deciding = loop {
+            let ev = pz.next_event();
+            match ev {
+                Event::Seen(HookPoint::LatchQueued, _, _) => break ev,
+                Event::Done("C") | Event::Done("Y") | Event::Disconnected => break ev,
+                other => events.push(other),
+            }
+        };
+        pz.release(HookPoint::ClaimWritten, mapleaf(1));
+        let r_y = joined(y.join())?;
+        release_until_c_done(&pz);
+        let r_c = joined(c.join())?;
+        Ok(Drained {
+            first,
+            second,
+            at_pause,
+            events,
+            deciding,
+            r_y,
+            r_c,
+        })
+    })?;
+    let Drained {
+        first,
+        second,
+        at_pause,
+        events,
+        deciding,
+        r_y,
+        r_c,
+    } = run;
+    if !arrived(&first, HookPoint::Step2CopyWrite, lpid(2)) {
+        return Err(format!("C's first event was {first:?}"));
+    }
+    if !arrived(&second, HookPoint::ClaimWritten, mapleaf(1)) || arrived_frame(&second) != Some(f_n)
+    {
+        return Err(format!(
+            "Y's first event was {second:?}, not its claim's write in frame N"
+        ));
+    }
+    let Some(at_pause) = at_pause else {
+        return Err("no state was recorded at Y's pause".into());
+    };
+    if at_pause.found != Ok(Some(0))
+        || at_pause.slot
+            != Ok(ReserveSlotInfo::Claiming {
+                key: ImageKey::map(0, 1),
+                content_epoch: 1,
+                seq: 0,
+            })
+        || at_pause.record != Ok(None)
+        || at_pause.in_flight != Ok(1)
+    {
+        return Err(format!(
+            "at Y's pause the reserve, the list and the register are {at_pause:?}"
+        ));
+    }
+    let started = events
+        .iter()
+        .position(|e| seen(e, HookPoint::MapPhaseStarted, NO_KEY));
+    let waited = events
+        .iter()
+        .position(|e| *e == Event::Seen(HookPoint::MapDrainWait, NO_KEY, f_n));
+    if started.is_none_or(|at| waited.is_none_or(|w| w < at)) {
+        return Err(format!(
+            "C's drain did not report its wait on frame N after its map phase started: \\
+             {events:?}"
+        ));
+    }
+    let want = Event::Seen(HookPoint::LatchQueued, NO_KEY, f_n);
+    if deciding != want {
+        return Err(format!(
+            "C's first queueing was {deciding:?}, not on frame N's latch after its drain's wait"
+        ));
+    }
+    r_y.map_err(|e| format!("Y's first touch: {e}"))?;
+    let root = r_c.map_err(|e| format!("C's checkpoint: {e}"))?;
+    let read = check_image(&file, root, &oracle, 1, &pool, 2)?;
+    if read.markers.get(&2) != Some(&0x82) {
+        return Err(format!(
+            "image 1 gives page 2 the marker {:?}, not 0x82",
+            read.markers.get(&2)
+        ));
+    }
+    no_poison(&pool)
+}
+
+// ---- 16, 17. t_step2_record and t_step2_record_order ----
+
+/// What the record variant's controller recorded.
+#[derive(Debug)]
+struct RecordRun {
+    /// C's first event.
+    first: Event,
+    /// The reserve once W's copies are made: full, three copies.
+    reserve: Result<ReserveInfo, String>,
+    /// Y's arrival at its claim's write.
+    second: Event,
+    /// The reserve and the list at Y's pause.
+    at_pause: Option<ClaimPause>,
+    /// M's home once W evicted it.
+    home: Result<Ref, String>,
+    /// C's first event after its release: its choice, its re-check's first
+    /// look, its queueing on the copy, or its end.
+    first_after: Event,
+    /// The reserve and the list once Y ended.
+    after_y: (Result<Option<u32>, String>, Result<Option<Ref>, String>),
+    /// In the order run, the event after the queueing: C's first look of the
+    /// re-check of the record base, or its end.
+    then: Option<Event>,
+    /// Y's first touch and C's checkpoint.
+    r_y: Result<(), String>,
+    r_c: Result<ImageMapRoot, String>,
+}
+
+/// 16 `t_step2_record` (Work 16; S-STORE §15 I-CKPT-AT-T: "A record variant
+/// (card S-OMICRON): M has no frame at the flip and its current home holds its
+/// epoch-`k` content; hooks hold the map phase after it has looked for M's
+/// epoch copy ... and before its choice, while a writer loads M and
+/// first-touches it ..., M is evicted, so that its current home moves, and a
+/// claim takes the copy and is held before its append; then hold the map
+/// phase after its choice, M's image ref, and before its read until the claim
+/// has appended its record"; §13 step 2: the re-check looks "at the reserve
+/// ..., and then ... that the list holds no record for the MapLeaf, since a
+/// claim appends its record before it makes its copy unfindable"): C chose
+/// M's image ref, and its re-check finds the claim's record. Mutant
+/// RECHECK-IGNORES-RECORD.
+#[test]
+fn t_step2_record() {
+    record_case(false).unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// 17 `t_step2_record_order` (Work 17; S-STORE §15 I-CKPT-AT-T: "Its order
+/// run: the same, except that the claim is released only once the map phase
+/// has made the first look of its re-check or is waiting on the copy's
+/// latch"): C's re-check finds the claimed copy in the reserve before it
+/// looks at the list. Mutant RECHECK-RECORD-FIRST.
+#[test]
+fn t_step2_record_order() {
+    record_case(true).unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// The record variant's controller (`order_run` false: Work 16, C paused at
+/// its choice of M's slot; `order_run` true: Work 17, C paused at the first
+/// look of its re-check): C the checkpoint, paused after its look for a copy
+/// of M; W's steps on the controller; Y the claim of M's copy, paused at its
+/// write.
+fn record_case(order_run: bool) -> Result<(), String> {
+    let TwoCkpt {
+        file,
+        pool,
+        mut oracle,
+        mut slots,
+    } = two_ckpt()?;
+    // Epoch 2 of the record variant: X touched and evicted (M at content
+    // epoch 2); pages 5, 9 and 13 touched and evicted (MapLeafs 1–3 dirty at
+    // content epoch 2, resident); M evicted (home `h0`, epoch 2).
+    touched_and_evicted(&pool, 1, 0xA1)?;
+    slots.page_evicted(&file, 1)?;
+    oracle.wrote(1, 0xA1);
+    for (x, m) in [(5u64, 0xB5u8), (9, 0xB9), (13, 0xBD)] {
+        touched_and_evicted(&pool, x, m)?;
+        slots.page_evicted(&file, x)?;
+        oracle.wrote(x, m);
+    }
+    evicted(&pool, mapleaf(0))?;
+    let (h0, epoch) = last_write(&file, KIND_MAPLEAF, 0).ok_or("M was never written")?;
+    if epoch != 2 {
+        return Err(format!("M's eviction wrote epoch {epoch}, not 2"));
+    }
+    slots.mapleaf_evicted(&file, 0, false)?;
+    if pool.frame_of(mapleaf(0)).map_err(said)?.is_some() {
+        return Err("M is resident at the flip".into());
+    }
+    flip_to(&pool, &mut oracle, 3)?;
+    slots.0.flip();
+    let frames = pool.reserve_frames();
+    if frames.start != 15 || frames.len() != 3 {
+        return Err(format!("the reserve is {frames:?}, not 15..18"));
+    }
+    let f_n = FrameId(frames.start);
+    let pz = Pauser::new();
+    pool.set_hook(Some(m4_budget(pz.hook())));
+    pz.pause_at(HookPoint::MapSourceFrame, mapleaf(0));
+    if order_run {
+        pz.pause_at(HookPoint::MapRecheckLooked, mapleaf(0));
+    } else {
+        pz.pause_at(HookPoint::MapSourceSlot, mapleaf(0));
+    }
+    pz.pause_at(HookPoint::ClaimWritten, mapleaf(0));
+    pz.report(HookPoint::LatchQueued, mapleaf(0));
+    let run = thread::scope(|s| -> Result<RecordRun, String> {
+        let c = spawn(s, &pz, "C", || s1_checkpoint(&pool).map_err(said));
+        let first = pz.next_event();
+        if !arrived(&first, HookPoint::MapSourceFrame, mapleaf(0)) {
+            pz.release_all();
+            let none = || Err("W did not run".to_string());
+            return Ok(RecordRun {
+                first,
+                reserve: none(),
+                second: Event::Disconnected,
+                at_pause: None,
+                home: Err("W did not run".into()),
+                first_after: Event::Disconnected,
+                after_y: (Err("W did not run".into()), Err("W did not run".into())),
+                then: None,
+                r_y: Err("W did not run".into()),
+                r_c: joined(c.join())?,
+            });
+        }
+        // The data phase wrote nothing; C found no copy of M and holds
+        // nothing: W's steps.
+        let w = (|| -> Result<Ref, String> {
+            s3_touch_leaves(&pool, &[0, 1, 2]).map_err(said)?;
+            touched_and_evicted(&pool, 2, 0xC2)?;
+            oracle.wrote(2, 0xC2);
+            slots.page_evicted(&file, 2)?;
+            evicted(&pool, mapleaf(0))?;
+            slots.mapleaf_evicted(&file, 0, false)?;
+            Ok(pool.latch_leaf_parent(0).map_err(said)?.leaf_ref())
+        })();
+        let home = match w {
+            Ok(home) => home,
+            Err(e) => {
+                pz.release_all();
+                return Err(format!("W's steps: {e}; C: {:?}", joined(c.join())?));
+            }
+        };
+        let reserve = pool.reserve_info().map_err(said);
+        // Y: its first touch of MapLeaf 3 claims M's copy, the oldest.
+        let y = spawn(s, &pz, "Y", || {
+            first_touch(&pool, mapleaf(3), 0).map_err(said)
+        });
+        let second = pz.next_event();
+        if !arrived(&second, HookPoint::ClaimWritten, mapleaf(0)) {
+            pz.release_all();
+            let none = || Err("Y was not paused".to_string());
+            let r_y = joined(y.join())?;
+            release_until_c_done(&pz);
+            let r_c = joined(c.join())?;
+            return Ok(RecordRun {
+                first,
+                reserve,
+                second,
+                at_pause: None,
+                home: Ok(home),
+                first_after: Event::Disconnected,
+                after_y: (none(), Err("Y was not paused".into())),
+                then: None,
+                r_y,
+                r_c,
+            });
+        }
+        let at_pause = claim_pause(&pool, mapleaf(3), ImageKey::map(0, 0), f_n)?;
+        pz.release(HookPoint::MapSourceFrame, mapleaf(0));
+        let first_after = loop {
+            let ev = pz.next_event();
+            match ev {
+                Event::Arrived(p, k, _)
+                    if k == mapleaf(0)
+                        && matches!(p, HookPoint::MapSourceSlot | HookPoint::MapRecheckLooked) =>
+                {
+                    break ev;
+                }
+                Event::Seen(HookPoint::LatchQueued, k, _) if k == mapleaf(0) => break ev,
+                Event::Done("C") | Event::Done("Y") | Event::Disconnected => break ev,
+                Event::Arrived(..) | Event::Seen(..) | Event::Done(_) => {}
+            }
+        };
+        pz.release(HookPoint::ClaimWritten, mapleaf(0));
+        let r_y = joined(y.join())?;
+        let after_y = (
+            pool.reserve_find(ImageKey::map(0, 0)).map_err(said),
+            pool.image_record(ImageKey::map(0, 0)).map_err(said),
+        );
+        // After a queueing on the copy (the order run), C's next event is the
+        // first look of its re-check of the record base, or its end.
+        let mut then = None;
+        if seen(&first_after, HookPoint::LatchQueued, mapleaf(0)) {
+            then = Some(loop {
+                let ev = pz.next_event();
+                match ev {
+                    Event::Arrived(p, k, _)
+                        if k == mapleaf(0) && p == HookPoint::MapRecheckLooked =>
+                    {
+                        break ev;
+                    }
+                    Event::Done("C") | Event::Disconnected => break ev,
+                    Event::Arrived(p, k, _) => pz.release(p, k),
+                    Event::Seen(..) | Event::Done(_) => {}
+                }
+            });
+        }
+        let before = file.writes().len();
+        pz.release_all();
+        release_until_c_done(&pz);
+        let r_c = joined(c.join())?;
+        slots.phase_taken(&file, before);
+        Ok(RecordRun {
+            first,
+            reserve,
+            second,
+            at_pause: Some(at_pause),
+            home: Ok(home),
+            first_after,
+            after_y,
+            then,
+            r_y,
+            r_c,
+        })
+    })?;
+    let RecordRun {
+        first,
+        reserve,
+        second,
+        at_pause,
+        home,
+        first_after,
+        after_y,
+        then,
+        r_y,
+        r_c,
+    } = run;
+    if !arrived(&first, HookPoint::MapSourceFrame, mapleaf(0)) {
+        return Err(format!("C's first event was {first:?}"));
+    }
+    let full = ReserveInfo {
+        frames: 3,
+        free: 0,
+        copies: 3,
+        taken: 0,
+        detached: 0,
+    };
+    if reserve != Ok(full) {
+        return Err(format!(
+            "after W's copies the reserve is {reserve:?}, not three copies and no free frame"
+        ));
+    }
+    if !arrived(&second, HookPoint::ClaimWritten, mapleaf(0)) || arrived_frame(&second) != Some(f_n)
+    {
+        return Err(format!(
+            "Y's first event was {second:?}, not its claim's write in frame N"
+        ));
+    }
+    let Some(at_pause) = at_pause else {
+        return Err("no state was recorded at Y's pause".into());
+    };
+    if at_pause.found != Ok(Some(0))
+        || at_pause.slot
+            != Ok(ReserveSlotInfo::Claiming {
+                key: ImageKey::map(0, 0),
+                content_epoch: 2,
+                seq: 0,
+            })
+        || at_pause.record != Ok(None)
+        || at_pause.reserve_holders != Ok(Holders::Exclusive)
+    {
+        return Err(format!(
+            "at Y's pause the reserve, the list and the latch are {at_pause:?}"
+        ));
+    }
+    let home = home?;
+    if home.epoch != 3 || home.slot == h0 {
+        return Err(format!(
+            "M's home once W evicted it is {home:?}, not a home of epoch 3 above k"
+        ));
+    }
+    // The first event after C's release.
+    let expected: &[Event] = if order_run {
+        &[
+            Event::Arrived(HookPoint::MapRecheckLooked, mapleaf(0), NO_FRAME),
+            Event::Seen(HookPoint::LatchQueued, mapleaf(0), f_n),
+        ]
+    } else {
+        &[Event::Arrived(
+            HookPoint::MapSourceSlot,
+            mapleaf(0),
+            NO_FRAME,
+        )]
+    };
+    if !expected.contains(&first_after) {
+        return Err(format!(
+            "C's first event after its release was {first_after:?}, not one of {expected:?}"
+        ));
+    }
+    r_y.map_err(|e| format!("Y's first touch: {e}"))?;
+    if !order_run && (after_y.0 != Ok(None) || after_y.1.as_ref().ok().is_none_or(|r| r.is_none()))
+    {
+        return Err(format!(
+            "once Y ended the reserve and the list are {after_y:?}, not no copy and the claim's \
+             record"
+        ));
+    }
+    if order_run
+        && seen(&first_after, HookPoint::LatchQueued, mapleaf(0))
+        && then
+            != Some(Event::Arrived(
+                HookPoint::MapRecheckLooked,
+                mapleaf(0),
+                NO_FRAME,
+            ))
+    {
+        return Err(format!(
+            "after C's queueing on the copy its next event was {then:?}, not the first look of \\
+             its re-check"
+        ));
+    }
+    let root = r_c.map_err(|e| format!("C's checkpoint: {e}"))?;
+    let read = check_image(&file, root, &oracle, 2, &pool, 1)?;
+    let got = [
+        read.markers.get(&1).copied(),
+        read.markers.get(&2).copied(),
+        read.markers.get(&5).copied(),
+        read.markers.get(&9).copied(),
+        read.markers.get(&13).copied(),
+    ];
+    if got != [Some(0xA1), Some(0x12), Some(0xB5), Some(0xB9), Some(0xBD)] {
+        return Err(format!(
+            "image 2 gives pages 1, 2, 5, 9 and 13 the markers {got:?}, not 0xA1, 0x12, 0xB5, \\
+             0xB9 and 0xBD"
+        ));
+    }
+    slots.agree(&pool)?;
+    no_poison(&pool)
+}
+
+// ---- 18. t_step2_record_null ----
+
+/// What the null run's controller recorded.
+#[derive(Debug)]
+struct NullRun {
+    /// C's first event.
+    first: Event,
+    /// Y's arrival at its claim's write.
+    second: Event,
+    /// The reserve, the list and M's home at Y's pause.
+    at_pause: Option<(ClaimPause, Result<Ref, String>)>,
+    /// C's first queueing on the copy, its pass to MapLeaf 4, or its end.
+    deciding: Event,
+    /// Y's first touch and C's checkpoint.
+    r_y: Result<(), String>,
+    r_c: Result<ImageMapRoot, String>,
+}
+
+/// 18 `t_step2_record_null` (Work 18; S-STORE §15 I-CKPT-AT-T: "Its null run:
+/// the same, with M made and evicted in epoch `k`, so that it has no image
+/// ref and, once its home has moved, no base; the claim is released only once
+/// the map phase is waiting on the copy's latch or has taken M"; §13 step 2:
+/// "A MapLeaf with no base ... has nothing to read: the map phase makes that
+/// re-check in the hold of the latch that chose, and takes the MapLeaf as
+/// having no epoch-`k` content only once it passes"): the null base's
+/// re-check finds the claimed copy. Mutant NULL-BASE-UNCHECKED.
+#[test]
+fn t_step2_record_null() {
+    t_step2_record_null_case().unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// `t_step2_record_null`'s controller: C the map phase, paused after its
+/// look for a copy of M = MapLeaf 3; W's steps on the controller; Y the
+/// claim of M's copy, paused at its write.
+fn t_step2_record_null_case() -> Result<(), String> {
+    let (file, pool) = wide_fixture(39, &[], &[])?;
+    let mut oracle = fixture_oracle(39, &[], &[])?;
+    let h3 = pool.latch_leaf_parent(3).map_err(said)?.leaf_ref();
+    if h3.epoch != 1
+        || h3.slot == 0
+        || !pool.image_ref(0, 3).map_err(said)?.is_null()
+        || pool.frame_of(mapleaf(3)).map_err(said)?.is_some()
+    {
+        return Err(format!(
+            "MapLeaf 3's home is {h3:?}: not an eviction home at epoch 1 with no image ref and \\
+             no frame"
+        ));
+    }
+    let f_n = reserve_frame(&pool, 0)?;
+    let pz = Pauser::new();
+    pool.set_hook(Some(m4_budget(pz.hook())));
+    pz.pause_at(HookPoint::MapSourceFrame, mapleaf(3));
+    pz.pause_at(HookPoint::ClaimWritten, mapleaf(3));
+    pz.report(HookPoint::LatchQueued, mapleaf(3));
+    pz.report(HookPoint::MapSourceFrame, mapleaf(4));
+    let run = thread::scope(|s| -> Result<NullRun, String> {
+        let c = spawn(s, &pz, "C", || s1_checkpoint(&pool).map_err(said));
+        let first = pz.next_event();
+        if !arrived(&first, HookPoint::MapSourceFrame, mapleaf(3)) {
+            pz.release_all();
+            let none = || Err("W did not run".to_string());
+            return Ok(NullRun {
+                first,
+                second: Event::Disconnected,
+                at_pause: None,
+                deciding: Event::Disconnected,
+                r_y: none(),
+                r_c: joined(c.join())?,
+            });
+        }
+        // C took MapLeafs 0–2 and found no copy of M; it holds nothing: W's
+        // steps. M's copy is the oldest, in frame `N`; the reserve full;
+        // MapLeaf 4 gets none.
+        let w = (|| -> Result<(), String> {
+            s3_touch_leaves(&pool, &[3, 5, 6, 7, 8]).map_err(said)?;
+            if pool.reserve_info().map_err(said)?.free != 0
+                || pool
+                    .reserve_find(ImageKey::map(0, 4))
+                    .map_err(said)?
+                    .is_some()
+            {
+                return Err("the reserve is not full with no copy of MapLeaf 4".into());
+            }
+            touched_and_evicted(&pool, 13, 0xCD)?;
+            oracle.wrote(13, 0xCD);
+            evicted(&pool, mapleaf(3))?;
+            Ok(())
+        })();
+        if let Err(e) = w {
+            pz.release_all();
+            return Err(format!("W's steps: {e}; C: {:?}", joined(c.join())?));
+        }
+        // Y: its first touch of MapLeaf 9 claims M's copy.
+        let y = spawn(s, &pz, "Y", || {
+            first_touch(&pool, mapleaf(9), 0).map_err(said)
+        });
+        let second = pz.next_event();
+        if !arrived(&second, HookPoint::ClaimWritten, mapleaf(3)) {
+            pz.release_all();
+            let r_y = joined(y.join())?;
+            release_until_c_done(&pz);
+            let r_c = joined(c.join())?;
+            return Ok(NullRun {
+                first,
+                second,
+                at_pause: None,
+                deciding: Event::Disconnected,
+                r_y,
+                r_c,
+            });
+        }
+        let at_pause = claim_pause(&pool, mapleaf(9), ImageKey::map(0, 3), f_n).ok();
+        let home = pool.latch_leaf_parent(3).map_err(said)?.leaf_ref();
+        pz.release(HookPoint::MapSourceFrame, mapleaf(3));
+        let deciding = loop {
+            let ev = pz.next_event();
+            match ev {
+                Event::Seen(HookPoint::LatchQueued, k, _) if k == mapleaf(3) => break ev,
+                Event::Seen(HookPoint::MapSourceFrame, k, _) if k == mapleaf(4) => break ev,
+                Event::Done("C") | Event::Done("Y") | Event::Disconnected => break ev,
+                Event::Arrived(..) | Event::Seen(..) | Event::Done(_) => {}
+            }
+        };
+        pz.release(HookPoint::ClaimWritten, mapleaf(3));
+        let r_y = joined(y.join())?;
+        release_until_c_done(&pz);
+        let r_c = joined(c.join())?;
+        Ok(NullRun {
+            first,
+            second,
+            at_pause: at_pause.map(|at_pause| (at_pause, Ok(home))),
+            deciding,
+            r_y,
+            r_c,
+        })
+    })?;
+    let NullRun {
+        first,
+        second,
+        at_pause,
+        deciding,
+        r_y,
+        r_c,
+    } = run;
+    if !arrived(&first, HookPoint::MapSourceFrame, mapleaf(3)) {
+        return Err(format!("C's first event was {first:?}"));
+    }
+    if !arrived(&second, HookPoint::ClaimWritten, mapleaf(3)) || arrived_frame(&second) != Some(f_n)
+    {
+        return Err(format!(
+            "Y's first event was {second:?}, not its claim's write in frame N"
+        ));
+    }
+    let Some((at_pause, home)) = at_pause else {
+        return Err("no state was recorded at Y's pause".into());
+    };
+    if at_pause.found != Ok(Some(0))
+        || at_pause.slot
+            != Ok(ReserveSlotInfo::Claiming {
+                key: ImageKey::map(0, 3),
+                content_epoch: 1,
+                seq: 0,
+            })
+        || at_pause.record != Ok(None)
+        || at_pause.reserve_holders != Ok(Holders::Exclusive)
+    {
+        return Err(format!(
+            "at Y's pause the reserve, the list and the latch are {at_pause:?}"
+        ));
+    }
+    let home = home?;
+    if home.epoch != 2 || home.slot == h3.slot {
+        return Err(format!(
+            "M's home once W evicted it is {home:?}, not a home of epoch 2, above k, elsewhere \\
+             than h3"
+        ));
+    }
+    let want = Event::Seen(HookPoint::LatchQueued, mapleaf(3), f_n);
+    if deciding != want {
+        return Err(format!(
+            "C's first event after its release was {deciding:?}, not its queueing on the claimed \\
+             copy's latch: the null base was taken without its re-check finding the copy"
+        ));
+    }
+    r_y.map_err(|e| format!("Y's first touch: {e}"))?;
+    let root = r_c.map_err(|e| format!("C's checkpoint: {e}"))?;
+    let read = check_image(&file, root, &oracle, 1, &pool, 2)?;
+    if read.markers.get(&13) != Some(&0x1D) {
+        return Err(format!(
+            "image 1 gives page 13 the marker {:?}, not 0x1D",
+            read.markers.get(&13)
+        ));
+    }
+    no_poison(&pool)
+}
+
+// ---- 19. t_step2_current_home_pending ----
+
+/// What the pending-home run's controller recorded.
+#[derive(Debug)]
+struct Pending {
+    /// X's first event.
+    first: Event,
+    /// At X's pause: the list's record for M, M's ref, and the register.
+    at_pause: Option<(
+        Result<Option<Ref>, String>,
+        Result<Ref, String>,
+        Result<u32, String>,
+    )>,
+    /// `s1`'s use once C ended.
+    use_after_c: Result<SlotUse, String>,
+    /// X's eviction and C's checkpoint.
+    r_x: Result<(), String>,
+    r_c: Result<ImageMapRoot, String>,
+}
+
+/// 19 `t_step2_current_home_pending` (Work 19; S-STORE §15 I-CKPT-AT-T: "Its
+/// pending-home run (card S-OMICRON; S-OMICRON-F1): a hook holds the
+/// previous-epoch eviction after it has written M to `s1`, appended its
+/// record and released M's latch, keeping its pin, and before it latches M's
+/// MapInner to set the ref, while the map phase takes M from its frame,
+/// rewrites M and releases the list's slots; then the eviction sets the ref,
+/// slot allocations from a pool at its minimum reach every free slot, and M
+/// is dropped and reloaded through the current map, which must pass §3.3";
+/// §13 step 2: "the map phase decides this under the MapInner's latch, which
+/// that write takes to set the ref, and frees no such home (mutant
+/// PENDING-HOME-FREED)"): `s1`, a pending home, stays `Used`. Mutant
+/// PENDING-HOME-FREED.
+#[test]
+fn t_step2_current_home_pending() {
+    t_step2_current_home_pending_case().unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// `t_step2_current_home_pending`'s controller: X the previous-epoch
+/// eviction of MapLeaf 2, held at `MapLeafRefSetting`; C the checkpoint.
+fn t_step2_current_home_pending_case() -> Result<(), String> {
+    let (file, pool) = ckpt_fixture::<StdPrimitives>(31, &[], &[2], false)?;
+    let mut oracle = fixture_oracle(31, &[], &[2])?;
+    let mut slots = Slots::of_ckpt_fixture(&file)?;
+    let pz = Pauser::new();
+    pool.set_hook(Some(m4_budget(pz.hook())));
+    pz.pause_at(HookPoint::MapLeafRefSetting, mapleaf(2));
+    pz.report(HookPoint::MapBuilt, mapleaf(2));
+    let run = thread::scope(|s| -> Result<Pending, String> {
+        let x = spawn(s, &pz, "X", || {
+            evict(&pool, mapleaf(2)).map(|_| ()).map_err(said)
+        });
+        let first = pz.next_event();
+        if !arrived(&first, HookPoint::MapLeafRefSetting, mapleaf(2)) {
+            pz.release_all();
+            return Ok(Pending {
+                first,
+                at_pause: None,
+                use_after_c: Err("C did not run".into()),
+                r_x: joined(x.join())?,
+                r_c: Err("C did not run".into()),
+            });
+        }
+        // E2′ wrote M to `s1`, `append_pending` recorded it, the frame is
+        // deregistered and its latch dropped; X holds a pin and the gate.
+        let record = pool.image_record(ImageKey::map(0, 2)).map_err(said);
+        let at_pause = Some((
+            record.clone(),
+            pool.latch_leaf_parent(2)
+                .map(|l| l.leaf_ref())
+                .map_err(said),
+            pool.image_list_info().map(|i| i.in_flight).map_err(said),
+        ));
+        let s1 = match record.and_then(|r| r.ok_or_else(|| "no record".to_string())) {
+            Ok(s1) => s1,
+            Err(e) => {
+                pz.release_all();
+                return Err(format!("at X's pause the list holds no record for M: {e}"));
+            }
+        };
+        let c = spawn(s, &pz, "C", || s1_checkpoint(&pool).map_err(said));
+        let mut wrote_m = false;
+        loop {
+            match pz.next_event() {
+                Event::Done("C") | Event::Disconnected => break,
+                Event::Seen(HookPoint::MapBuilt, k, _) if k == mapleaf(2) => wrote_m = true,
+                Event::Seen(..) => {}
+                Event::Arrived(p, k, _) => pz.release(p, k),
+                Event::Done(_) => {}
+            }
+        }
+        let use_after_c = pool.slot_use(s1.slot).map_err(said);
+        pz.release(HookPoint::MapLeafRefSetting, mapleaf(2));
+        let r_x = joined(x.join())?;
+        let r_c = joined(c.join())?;
+        if !wrote_m {
+            return Err("C's map phase did not report building M".into());
+        }
+        Ok(Pending {
+            first,
+            at_pause,
+            use_after_c,
+            r_x,
+            r_c,
+        })
+    })?;
+    let Pending {
+        first,
+        at_pause,
+        use_after_c,
+        r_x,
+        r_c,
+    } = run;
+    if !arrived(&first, HookPoint::MapLeafRefSetting, mapleaf(2)) {
+        return Err(format!("X's first event was {first:?}"));
+    }
+    let Some((record, home, in_flight)) = at_pause else {
+        return Err("no state was recorded at X's pause".into());
+    };
+    let s1 = record?.ok_or("at X's pause the list held no record for M")?;
+    let home = home?;
+    if s1.epoch != 1 || home.epoch != 1 {
+        return Err(format!(
+            "at X's pause the list's record for M is {s1:?} and M's ref {home:?}"
+        ));
+    }
+    if in_flight != Ok(0) {
+        return Err(format!(
+            "at X's pause the register holds {in_flight:?}, not nothing"
+        ));
+    }
+    if use_after_c != Ok(SlotUse::Used) {
+        return Err(format!(
+            "slot {}, the pending home, is {use_after_c:?} once C ended",
+            s1.slot
+        ));
+    }
+    r_x.map_err(|e| format!("X's eviction: {e}"))?;
+    let root = r_c.map_err(|e| format!("C's checkpoint: {e}"))?;
+    let current = pool.latch_leaf_parent(2).map_err(said)?.leaf_ref();
+    if current != s1 {
+        return Err(format!(
+            "M's ref once X ended is {current:?}, not the record's {s1:?}"
+        ));
+    }
+    // The slot oracle follows: X's write made `s1` M's home and freed the
+    // old one, unlisted; every later write, the map phase's, took a fresh
+    // slot.
+    slots.0.wrote_mapleaf(2, s1.slot, 1, false);
+    let x_write = file
+        .writes()
+        .iter()
+        .position(|w| w.offset == s1.slot * PS64)
+        .ok_or("X's write of M is not in the log")?;
+    slots.phase_taken(&file, x_write + 1);
+    // `n`: the free slots below `s1`.
+    let mut n = 0usize;
+    for slot in 3..s1.slot {
+        if pool.slot_use(slot).map_err(said)? == SlotUse::Free {
+            n += 1;
+        }
+    }
+    // Pages in LPID order, skipping 8–11, `n + 1` of them, each touched once
+    // and evicted.
+    let mut touched = Vec::new();
+    let mut x = 1u64;
+    while touched.len() < n + 1 {
+        if !(8..=11).contains(&x) {
+            let marker = u8::try_from(0xE0 + x).map_err(|_| "no marker byte")?;
+            touched_and_evicted(&pool, x, marker)?;
+            oracle.wrote(x, marker);
+            let (slot, _) =
+                last_write(&file, KIND_LEAF, x).ok_or_else(|| format!("page {x} unwritten"))?;
+            slots.page_evicted(&file, x)?;
+            touched.push((x, slot));
+        }
+        x += 1;
+    }
+    // If MapLeaf 2 is resident, it is dropped clean.
+    if pool.frame_of(mapleaf(2)).map_err(said)?.is_some() {
+        evicted(&pool, mapleaf(2))?;
+    }
+    // The reload through the current map.
+    let reload = pin(&pool, mapleaf(2), &Hold::nothing())
+        .map_err(said)
+        .and_then(|p| {
+            let out = p
+                .latch_shared()
+                .map_err(said)
+                .and_then(|g| nucleus_store::map::map_ref(&g, &geom()?, 1).map_err(said));
+            out
+        });
+    let read = check_image(&file, root, &oracle, 1, &pool, 2)?;
+    slots.agree(&pool)?;
+    if touched.iter().any(|(_, slot)| *slot == s1.slot) {
+        let (x, _) = touched
+            .iter()
+            .find(|(_, slot)| *slot == s1.slot)
+            .ok_or("none")?;
+        return Err(format!(
+            "page {x}'s eviction wrote the pending home {s1:?}: {touched:?}"
+        ));
+    }
+    let entry = reload.map_err(|e| format!("the reload of M: {e}"))?;
+    if marker_at(&file, entry.slot)? != 0x42 {
+        return Err(format!(
+            "the reloaded M's entry for page 9 names a slot holding {:#x}, not 0x42",
+            marker_at(&file, entry.slot)?
+        ));
+    }
+    if read.markers.get(&9) != Some(&0x42) {
+        return Err(format!(
+            "image 1 gives page 9 the marker {:?}, not 0x42",
+            read.markers.get(&9)
         ));
     }
     no_poison(&pool)
