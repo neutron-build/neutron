@@ -1617,7 +1617,9 @@ fn rule_bindings(t: &[Token]) -> Vec<(usize, usize, HashSet<String>)> {
                 && t.get(m_end + 2).is_some_and(|x| x.tok.is_punct('>'))
                 && let Some((t_start, t_end)) = group_after(t, m_end + 3)
             {
-                let bound: HashSet<String> = t[rules_start.min(m)..m_end]
+                // The matcher of this rule alone: a later rule's set is its
+                // own, not the macro's from its first rule.
+                let bound: HashSet<String> = t[m..m_end]
                     .iter()
                     .enumerate()
                     .filter(|(k, x)| {
@@ -6798,6 +6800,14 @@ mod tests {
                 "call",
                 "root_page",
             ),
+            // The sixth gate's P5: the same route in the second rule of a
+            // macro whose first rule is a padding of literal identifiers.
+            (
+                "macro_rules! call { ($x:expr, $d:tt $m:ident) => { $x.$m() } }\nmacro_rules! outer { (a b c d e) => { () }; ($e:expr) => { call!($e, $root_page) } }\npub fn k() -> u64 {\n    let t = nucleus_store::BTree::new();\n    outer!(t)\n}",
+                "call!($e, $root_page)",
+                "call",
+                "root_page",
+            ),
         ] {
             let line = src[..src.find(call).unwrap()].matches('\n').count() + 1;
             let m = msgs(src);
@@ -6822,12 +6832,49 @@ mod tests {
             "{bindings:?}"
         );
         assert!(bound("e", 1) && !bound("root_page", 1), "{bindings:?}");
+        // The sixth gate's finding: each rule's set is its own matcher's. One
+        // macro of four rules, an empty one first, then a padding rule of
+        // literal identifiers, a binding in a later rule, and a repetition.
+        let t = lex(
+            "macro_rules! m { () => { 0 }; (a b c d e) => { () }; ($root_page:ident) => { ignore!($root_page) }; ($($d:tt)+ $x:expr, $m:ident) => { call!($x, $m) } }",
+        );
+        let bindings = rule_bindings(&t);
+        let sets: Vec<Vec<String>> = bindings
+            .iter()
+            .map(|(_, _, b)| {
+                let mut v: Vec<String> = b.iter().cloned().collect();
+                v.sort();
+                v
+            })
+            .collect();
+        assert_eq!(
+            sets,
+            vec![
+                vec![],
+                vec![],
+                vec!["root_page".to_string()],
+                vec!["d".to_string(), "m".to_string(), "x".to_string()],
+            ],
+            "{bindings:?}"
+        );
+        // The macro the sixth gate's P4 ends a file with: read whole, and no
+        // index past the tokens.
+        let t = lex(
+            "pub fn k() {}\nmacro_rules! z { (aaaaa bbbbb ccccc ddddd eeeee fffff ggggg hhhhh) => { ignore!(a) }; ($q:ident) => { ignore!($q) } }",
+        );
+        let bindings = rule_bindings(&t);
+        assert_eq!(bindings.len(), 2, "{bindings:?}");
+        assert!(
+            bindings[0].2.is_empty() && bindings[1].2.contains("q"),
+            "{bindings:?}"
+        );
         // Still not names given: a metavariable's own name where the rule's
         // matcher binds it (also through a repetition, and in a nested rule),
         // and a crate macro that carries a withheld item's name, called
         // outside any crate macro's invocation.
         for src in [
             "macro_rules! ignore { ($x:ident) => { () } }\nmacro_rules! outer { ($root_page:ident) => { ignore!($root_page) } }\npub fn k() { outer!(y) }",
+            "macro_rules! ignore { ($x:ident) => { () } }\nmacro_rules! outer { () => { () }; ($root_page:ident) => { ignore!($root_page) } }\npub fn k() { outer!(y) }",
             "macro_rules! ignore { ($($x:ident),*) => { () } }\nmacro_rules! outer { ($($root_page:ident),*) => { ignore!($($root_page),*) } }\npub fn k() { outer!(y) }",
             "macro_rules! outer { ($d:tt) => { macro_rules! inner { ($d m:ident) => { ignore!($d m) } } } }\nmacro_rules! ignore { ($x:ident) => { () } }\npub fn k() { outer!() }",
             "macro_rules! open { () => { 1 } }\npub fn k() -> u64 {\n    let _t = nucleus_store::BTree::new();\n    open!()\n}",
