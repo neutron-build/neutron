@@ -2966,26 +2966,18 @@ fn null_base_list_look_case() -> Result<(), String> {
     // The re-check found the reserve empty (MapRecheckLooked fired), looked
     // at the list, found Y's record and chose again; the next choice read
     // that record (MapSourceSlot fired) before the slot.
-    let want = [
-        (
-            HookPoint::MapRecheckLooked,
-            "Seen(MapRecheckLooked, MapLeaf(3), _)",
-        ),
-        (
-            HookPoint::MapSourceSlot,
-            "Seen(MapSourceSlot, MapLeaf(3), _)",
-        ),
-    ];
-    for (n, (point, name)) in want.iter().enumerate() {
-        match got.after.get(n) {
-            Some(ev) if seen(ev, *point, mapleaf(3)) => {}
-            _ => {
-                return Err(format!(
-                    "C's reported events after its release start {:?}, not [{name}, ...]",
-                    got.after
-                ));
-            }
-        }
+    let prefix = [HookPoint::MapRecheckLooked, HookPoint::MapSourceSlot];
+    let starts = prefix.iter().enumerate().all(|(n, point)| {
+        got.after
+            .get(n)
+            .is_some_and(|ev| seen(ev, *point, mapleaf(3)))
+    });
+    if !starts {
+        return Err(format!(
+            "C's reported events after its release are {:?}, not starting [Seen(MapRecheckLooked, \
+             MapLeaf(3), _), Seen(MapSourceSlot, MapLeaf(3), _)]",
+            got.after
+        ));
     }
     let root = got.r_c?.map_err(|e| format!("C's checkpoint: {e}"))?;
     let read = check_image(&file, root, &oracle, 1, &pool, 2)?;
@@ -3187,14 +3179,17 @@ fn e6_listed_under_latch_case() -> Result<(), String> {
     if !got.used_at_pause? {
         return Err("s1 was not Used at E's pause".into());
     }
-    match &got.decided {
-        Some(ev) if arrived(ev, HookPoint::MapBuilt, mapleaf(2)) => {}
-        _ => {
-            return Err(format!(
-                "C's first event was {:?}, not Arrived(MapBuilt, MapLeaf(2), _)",
-                got.decided
-            ));
-        }
+    if !got
+        .decided
+        .is_some_and(|ev| arrived(&ev, HookPoint::MapBuilt, mapleaf(2)))
+    {
+        return Err(format!(
+            "C's first event was {}, not Arrived(MapBuilt, MapLeaf(2), _)",
+            match got.decided {
+                Some(ev) => format!("{ev:?}"),
+                None => "none".to_string(),
+            }
+        ));
     }
     got.r_e?.map_err(|e| format!("E's eviction: {e}"))?;
     if !got.freed? {
@@ -3332,8 +3327,11 @@ fn root_image_ref_moved_case() -> Result<(), String> {
     }
     if got.decided != Some(Event::Done("G")) {
         return Err(format!(
-            "the event after G was spawned was {:?}, not Done(\"G\")",
-            got.decided
+            "the event after G was spawned was {}, not Done(\"G\")",
+            match got.decided {
+                Some(ev) => format!("{ev:?}"),
+                None => "none".to_string(),
+            }
         ));
     }
     got.r_g
@@ -3516,8 +3514,11 @@ fn frame_take_before_unpin_case() -> Result<(), String> {
     }
     if got.decided != Some(Event::Done("W")) {
         return Err(format!(
-            "the event after W was spawned was {:?}, not Done(\"W\")",
-            got.decided
+            "the event after W was spawned was {}, not Done(\"W\")",
+            match got.decided {
+                Some(ev) => format!("{ev:?}"),
+                None => "none".to_string(),
+            }
         ));
     }
     if let Some(index) = got.found? {
