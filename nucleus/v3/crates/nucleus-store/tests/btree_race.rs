@@ -49,9 +49,9 @@ use std::thread;
 
 use btree_support::f_min;
 use btree_wb_support::{
-    Cell, Ctl, Msg, PROBE_WAITING, Seen, Tag, Tall, arm_probe, cells_in, cells_of, clean_unpinned,
-    evict_everything, evict_out, frame_state, fresh_page, geometry, invalid, mapleaf_ref, new_cell,
-    pages_of, pin, said, small_cell, spawn, spawn_probe, store_at_floor, tree_of_height_2,
+    Cell, Ctl, Msg, PROBE_WAITING, Seen, Tag, Tall, arm_probe, cells_in, cells_of,
+    evict_everything, evict_out, fill, frame_state, fresh_page, geometry, invalid, mapleaf_ref,
+    new_cell, pages_of, pin, said, spawn, spawn_probe, store_at_floor, tree_of_height_2,
 };
 use nucleus_store::StoreError;
 use nucleus_store::btree::{BTree, Inserted, RestartCause, TreeEvent};
@@ -237,64 +237,6 @@ fn pin_paths<'p>(
         paths.push(p);
     }
     Ok(paths)
-}
-
-/// Dirty one spare: a pin (a load) and an insert that fits, the pin dropped.
-fn dirty_spare(pool: &Pool<WbFile, StdPrimitives>, spare: u64) -> Result<(), StoreError> {
-    let p = pin(pool, lpid(spare), &nucleus_store::buf::Hold::nothing())?;
-    let prefix = [0x02, u8::try_from(spare % 251).unwrap_or(0)];
-    let cell = small_cell(&prefix, 1, 5, &[0x5A; 8])?;
-    let out = BTree::at(pool, spare).insert(&cell.key, &cell.value, 0);
-    drop(p);
-    match out {
-        Ok(Inserted::New) => Ok(()),
-        other => Err(invalid(&format!(
-            "the spare {spare}'s insert that fits gave {other:?}"
-        ))),
-    }
-}
-
-/// The fill (card A-4a-E-B, Work 2): evict every clean page no thread pins
-/// and dirty spares until no frame is free and every resident frame no
-/// thread pins is dirty; what is still free is then taken by the
-/// controller's own reservations (the I-MAP-GROW variants have fewer spares
-/// than free frames). Answers how many spares were dirtied and how many
-/// frames were reserved.
-fn fill<'p>(
-    pool: &'p Pool<WbFile, StdPrimitives>,
-    spares: &[u64],
-    reservations: &mut Vec<FrameReservation<'p, WbFile, StdPrimitives>>,
-) -> Result<(usize, usize), StoreError> {
-    let mut dirtied = 0;
-    for &spare in spares {
-        for f in clean_unpinned(pool)? {
-            let key = pool
-                .frame_info(f)?
-                .key
-                .ok_or_else(|| invalid("a resident frame has no key"))?;
-            evict_out(pool, key)?;
-        }
-        if pool.stats()?.free == 0 {
-            break;
-        }
-        dirty_spare(pool, spare)?;
-        dirtied += 1;
-    }
-    let mut reserved = 0;
-    while pool.stats()?.free > 0 {
-        reservations.push(pool.reserve_with(&nucleus_store::buf::Hold::nothing())?);
-        reserved += 1;
-        if reserved > usize::try_from(pool.frames()).unwrap_or(usize::MAX) {
-            return Err(invalid("the fill's reservations did not end"));
-        }
-    }
-    let clean = clean_unpinned(pool)?;
-    if !clean.is_empty() {
-        return Err(invalid(&format!(
-            "the fill left these thread-unpinned frames clean: {clean:?}"
-        )));
-    }
-    Ok((dirtied, reserved))
 }
 
 /// The shape of the map and `M`'s level-1 parent, as the I-MAP-GROW

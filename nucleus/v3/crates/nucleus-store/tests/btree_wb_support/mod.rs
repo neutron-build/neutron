@@ -29,11 +29,13 @@
 //! assert `sizing().minimum` against their own `F_min` either way.
 
 use std::cell::Cell as ThreadCell;
+use std::collections::VecDeque;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Debug;
 use std::hash::Hash;
 use std::sync::Arc;
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Mutex as StdMutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{Scope, ScopedJoinHandle};
 
 use nucleus_env::File;
@@ -939,6 +941,73 @@ pub fn arm_probe<P: Primitives>(ctl: &Ctl<Tag, P>, m: u64) -> Result<(), String>
     })
 }
 
+/// Dirty one spare (card A-4a-E-B, Work 2's "a pin and an insert that
+/// fits"): a pin on the spare's page (a load), an insert that fits its
+/// empty leaf root, the pin dropped.
+///
+/// # Errors
+///
+/// As the pool, and when the insert did not answer `New`.
+pub fn dirty_spare<P: Primitives>(pool: &Pool<WbFile, P>, spare: u64) -> Result<(), StoreError> {
+    let p = pin(pool, PageKey::Lpid(spare), &Hold::nothing())?;
+    let prefix = [0x02, u8::try_from(spare % 251).unwrap_or(0)];
+    let cell = small_cell(&prefix, 1, 5, &[0x5A; 8])?;
+    let out = BTree::at(pool, spare).insert(&cell.key, &cell.value, 0);
+    drop(p);
+    match out {
+        Ok(nucleus_store::btree::Inserted::New) => Ok(()),
+        other => Err(invalid(&format!(
+            "the spare {spare}'s insert that fits gave {other:?}"
+        ))),
+    }
+}
+
+/// The fill (card A-4a-E-B, Work 2): evict every clean page no thread pins
+/// and dirty spares until no frame is free and every resident frame no
+/// thread pins is dirty; what is still free is then taken by the caller's
+/// own reservations. Answers how many spares were dirtied and how many
+/// frames were reserved.
+///
+/// # Errors
+///
+/// As the pool, and when a thread-unpinned frame stays clean.
+pub fn fill<'p, P: Primitives>(
+    pool: &'p Pool<WbFile, P>,
+    spares: &[u64],
+    reservations: &mut Vec<nucleus_store::buf::FrameReservation<'p, WbFile, P>>,
+) -> Result<(usize, usize), StoreError> {
+    let mut dirtied = 0;
+    for &spare in spares {
+        for f in clean_unpinned(pool)? {
+            let key = pool
+                .frame_info(f)?
+                .key
+                .ok_or_else(|| invalid("a resident frame has no key"))?;
+            evict_out(pool, key)?;
+        }
+        if pool.stats()?.free == 0 {
+            break;
+        }
+        dirty_spare(pool, spare)?;
+        dirtied += 1;
+    }
+    let mut reserved = 0;
+    while pool.stats()?.free > 0 {
+        reservations.push(pool.reserve_with(&Hold::nothing())?);
+        reserved += 1;
+        if reserved > usize::try_from(pool.frames()).unwrap_or(usize::MAX) {
+            return Err(invalid("the fill's reservations did not end"));
+        }
+    }
+    let clean = clean_unpinned(pool)?;
+    if !clean.is_empty() {
+        return Err(invalid(&format!(
+            "the fill left these thread-unpinned frames clean: {clean:?}"
+        )));
+    }
+    Ok((dirtied, reserved))
+}
+
 /// The map-latch probe (card A-4a-E-B, Work 4): on scope `s`, a probe thread
 /// named [`Tag::Probe`] calls `latch_leaf_parent(M)`, which takes no gate
 /// (cmap.rs: it reads the map's node list and takes the MapInner's cell),
@@ -972,9 +1041,10 @@ pub fn spawn_probe<'scope, 'env, P: Primitives>(
 /// own, A's and B's (the race variants), the two inserts I1 and I2, the
 /// hook's thread Z and S1's flip thread (the pool-floor variant), and the
 /// map-latch probe's.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum Tag {
-    /// The controller (the test's own thread).
+    /// The controller's tag, a thread's before it is named.
+    #[default]
     Ctl,
     /// A, the insert into `X`.
     A,
@@ -1090,6 +1160,11 @@ impl<T: ThreadTag> Msg<T> {
         matches!(self, Msg::Pool { tag, point: p, .. } if *tag == t && *p == point)
     }
 
+    /// Whether this is a pool firing of `point` for `key`, on any thread.
+    pub fn is_pool_at(&self, point: HookPoint, key: PageKey) -> bool {
+        matches!(self, Msg::Pool { point: p, key: k, .. } if *p == point && *k == key)
+    }
+
     /// Whether this is the tree event `event` on `t`'s thread.
     pub fn is_tree(&self, t: T, event: &TreeEvent) -> bool
     where
@@ -1151,14 +1226,16 @@ pub struct Thread {
 }
 
 /// The controller's rules, each off until a test sets it.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Rules {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rules<T: ThreadTag> {
     /// No thread may hold more MapLeaf pins, or tree-page pins, than this:
     /// card A-4a-E-B, Work 3's `h + 2` and `2 × (h + 2)`.
     pub pin_limits: Option<(usize, usize)>,
     /// The reader's rule (§15 I-LATCH's cold variant): a violation at any
     /// `LoadPublished`, `LoadRead` or `LoadWaiting` on a marked thread.
     pub reader_rule: bool,
+    /// The thread the reader's rule watches; `None` for every thread.
+    pub reader_tag: Option<T>,
     /// A violation at any `UnpinWait` (§5.4: a pool at its minimum completes
     /// every operation).
     pub no_unpin_wait: bool,
@@ -1180,6 +1257,20 @@ pub trait ThreadTag: Copy + Debug + Eq + Hash + Send + 'static {}
 
 impl<T: Copy + Debug + Eq + Hash + Send + 'static> ThreadTag for T {}
 
+impl<T: ThreadTag> Default for Rules<T> {
+    fn default() -> Self {
+        Rules {
+            pin_limits: None,
+            reader_rule: false,
+            reader_tag: None,
+            no_unpin_wait: false,
+            restart_budget: 0,
+            restarts: 0,
+            uncounted: Default::default(),
+        }
+    }
+}
+
 /// A predicate on a message.
 pub type Pred<T> = Arc<dyn Fn(&Msg<T>) -> bool + Send + Sync>;
 
@@ -1192,22 +1283,34 @@ struct Pause<T: ThreadTag> {
 }
 
 struct Shared<T: ThreadTag, P: Primitives> {
+    /// The armed pauses, on the facade: a paused thread waits on `wake`.
     pauses: Mutex<P, Vec<Pause<T>>>,
-    reports: Mutex<P, Vec<(&'static str, Pred<T>)>>,
     wake: Condvar<P>,
-    tx: Mutex<P, Sender<Seen<T>>>,
-    log: Mutex<P, Vec<Msg<T>>>,
-    rules: Mutex<P, Rules>,
-    threads: Mutex<P, HashMap<T, Thread>>,
-    violations: Mutex<P, Vec<String>>,
+    /// Whether any pause was ever armed: nothing takes `pauses` before one
+    /// is.
+    armed: AtomicBool,
+    /// The controller's queue, on the facade, so that its wait is a step
+    /// the model checker schedules (a task blocked in a `std` wait never
+    /// yields, and starves every other).
+    events: Mutex<P, VecDeque<Seen<T>>>,
+    woke: Condvar<P>,
+    /// The tracker, the log and the reports: test code under `std` mutexes,
+    /// as `track::Tracker`'s state is (card A-4c0's rule F2 does not apply
+    /// to it), so that a firing costs the model checker one step at most.
+    reports: StdMutex<Vec<(&'static str, Pred<T>)>>,
+    log: StdMutex<Vec<Msg<T>>>,
+    rules: StdMutex<Rules<T>>,
+    threads: StdMutex<HashMap<T, Thread>>,
+    violations: StdMutex<Vec<String>>,
 }
 
 impl<T: ThreadTag, P: Primitives> Shared<T, P> {
     /// Send `e` to the controller (it keeps the receiver for the whole
     /// test, so a closed channel is nothing).
     fn send(&self, e: Seen<T>) -> Result<(), StoreError> {
-        let tx = self.tx.lock()?;
-        let _ = tx.send(e);
+        let mut events = self.events.lock()?;
+        events.push_back(e);
+        self.woke.notify_all();
         Ok(())
     }
 
@@ -1216,9 +1319,12 @@ impl<T: ThreadTag, P: Primitives> Shared<T, P> {
     /// holding no pool mutex, and this holds no controller mutex when it
     /// returns. `Ok(true)` when the restart budget was passed, so that the
     /// caller skips the pauses.
-    fn track(&self, msg: &Msg<T>) -> Result<bool, StoreError> {
+    fn track(&self, msg: &Msg<T>) -> bool {
         let over = {
-            let mut rules = self.rules.lock()?;
+            let mut rules = self
+                .rules
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if matches!(
                 msg,
                 Msg::Tree {
@@ -1233,22 +1339,36 @@ impl<T: ThreadTag, P: Primitives> Shared<T, P> {
             }
         };
         if over {
-            let seen = self.rules.lock()?.restarts;
-            self.violations.lock()?.push(format!(
-                "restart budget exceeded: this is Restart number {seen}"
-            ));
+            let seen = self.rules.lock().map(|r| r.restarts).unwrap_or(0);
+            self.violations
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(format!(
+                    "restart budget exceeded: this is Restart number {seen}"
+                ));
             // Every pause is disarmed, so that the looping thread ends.
-            let mut pauses = self.pauses.lock()?;
-            for p in pauses.iter_mut() {
-                p.spent = true;
-                p.go = true;
+            if let Ok(mut pauses) = self.pauses.lock() {
+                for p in pauses.iter_mut() {
+                    p.spent = true;
+                    p.go = true;
+                }
             }
-            drop(pauses);
             self.wake.notify_all();
-            return Ok(true);
+            return true;
         }
-        let rules = self.rules.lock()?.clone();
-        let mut threads = self.threads.lock()?;
+        let rules = self
+            .rules
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let quiet = rules.pin_limits.is_none() && !rules.reader_rule && !rules.no_unpin_wait;
+        if quiet {
+            return false;
+        }
+        let mut threads = self
+            .threads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let tag = msg.tag();
         let thread = threads.entry(tag).or_default();
         let mut violation: Option<String> = None;
@@ -1290,7 +1410,10 @@ impl<T: ThreadTag, P: Primitives> Shared<T, P> {
                 }
                 HookPoint::LatchTaking => thread.marked = true,
                 HookPoint::LoadPublished | HookPoint::LoadRead | HookPoint::LoadWaiting => {
-                    if rules.reader_rule && thread.marked {
+                    if rules.reader_rule
+                        && thread.marked
+                        && rules.reader_tag.is_none_or(|t| t == tag)
+                    {
                         violation = Some(format!(
                             "a marked thread reached {point:?} for {key:?}: {msg:?}"
                         ));
@@ -1308,9 +1431,13 @@ impl<T: ThreadTag, P: Primitives> Shared<T, P> {
             Msg::Tree { .. } => {}
         }
         if let Some(text) = violation {
-            self.violations.lock()?.push(text);
+            self.violations
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(text);
+            return true;
         }
-        Ok(false)
+        false
     }
 
     /// The hooks' body: the tracker, the log, then one armed pause whose
@@ -1320,36 +1447,40 @@ impl<T: ThreadTag, P: Primitives> Shared<T, P> {
     /// thread's hook call is held by it. `Ok(true)` when this firing
     /// recorded a violation (the restart budget's included).
     fn fire(&self, msg: Msg<T>) -> Result<bool, StoreError> {
-        let before = self.violations.lock()?.len();
-        if self.track(&msg)? {
+        let violated = self.track(&msg);
+        if violated {
             return Ok(true);
         }
-        let violated = self.violations.lock()?.len() > before;
-        self.log.lock()?.push(msg.clone());
-        let mut pauses = self.pauses.lock()?;
-        let armed = pauses.iter().position(|p| !p.spent && (p.pred)(&msg));
-        if let Some(at) = armed {
-            let tag = pauses.get(at).map_or("", |p| p.tag);
-            if let Some(p) = pauses.get_mut(at)
-                && p.once
-            {
-                p.spent = true;
-            }
-            drop(pauses);
-            self.send(Seen::Arrived(tag, msg))?;
+        self.log
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(msg.clone());
+        if self.armed.load(Ordering::SeqCst) {
             let mut pauses = self.pauses.lock()?;
-            while pauses.get(at).is_some_and(|p| !p.go) {
-                pauses = self.wake.wait(pauses)?;
+            let armed = pauses.iter().position(|p| !p.spent && (p.pred)(&msg));
+            if let Some(at) = armed {
+                let tag = pauses.get(at).map_or("", |p| p.tag);
+                if let Some(p) = pauses.get_mut(at)
+                    && p.once
+                {
+                    p.spent = true;
+                }
+                drop(pauses);
+                self.send(Seen::Arrived(tag, msg))?;
+                let mut pauses = self.pauses.lock()?;
+                while pauses.get(at).is_some_and(|p| !p.go) {
+                    pauses = self.wake.wait(pauses)?;
+                }
+                if let Some(p) = pauses.get_mut(at) {
+                    p.go = false;
+                }
+                return Ok(false);
             }
-            if let Some(p) = pauses.get_mut(at) {
-                p.go = false;
-            }
-            return Ok(violated);
         }
-        drop(pauses);
         let tags: Vec<&'static str> = self
             .reports
-            .lock()?
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .iter()
             .filter(|(_, pred)| pred(&msg))
             .map(|(tag, _)| *tag)
@@ -1357,7 +1488,7 @@ impl<T: ThreadTag, P: Primitives> Shared<T, P> {
         for tag in tags {
             self.send(Seen::Reported(tag, msg.clone()))?;
         }
-        Ok(violated)
+        Ok(false)
     }
 }
 
@@ -1375,7 +1506,6 @@ impl<T: ThreadTag, P: Primitives> Shared<T, P> {
 pub struct Ctl<T: ThreadTag, P: Primitives = StdPrimitives> {
     tag: fn() -> T,
     shared: Arc<Shared<T, P>>,
-    rx: Arc<Mutex<P, Receiver<Seen<T>>>>,
 }
 
 impl<T: ThreadTag, P: Primitives> Clone for Ctl<T, P> {
@@ -1383,7 +1513,6 @@ impl<T: ThreadTag, P: Primitives> Clone for Ctl<T, P> {
         Ctl {
             tag: self.tag,
             shared: Arc::clone(&self.shared),
-            rx: Arc::clone(&self.rx),
         }
     }
 }
@@ -1393,22 +1522,22 @@ impl<T: ThreadTag, P: Primitives> Ctl<T, P> {
     ///
     /// # Errors
     ///
-    /// Never (the channel's ends are made here).
+    /// Never (nothing here can fail).
     pub fn new(tag: fn() -> T) -> Result<Ctl<T, P>, String> {
-        let (tx, rx) = mpsc::channel();
         Ok(Ctl {
             tag,
             shared: Arc::new(Shared {
                 pauses: Mutex::new(Vec::new()),
-                reports: Mutex::new(Vec::new()),
                 wake: Condvar::new(),
-                tx: Mutex::new(tx),
-                log: Mutex::new(Vec::new()),
-                rules: Mutex::new(Rules::default()),
-                threads: Mutex::new(HashMap::new()),
-                violations: Mutex::new(Vec::new()),
+                armed: AtomicBool::new(false),
+                events: Mutex::new(VecDeque::new()),
+                woke: Condvar::new(),
+                reports: StdMutex::new(Vec::new()),
+                log: StdMutex::new(Vec::new()),
+                rules: StdMutex::new(Rules::<T>::default()),
+                threads: StdMutex::new(HashMap::new()),
+                violations: StdMutex::new(Vec::new()),
             }),
-            rx: Arc::new(Mutex::new(rx)),
         })
     }
 
@@ -1416,9 +1545,13 @@ impl<T: ThreadTag, P: Primitives> Ctl<T, P> {
     ///
     /// # Errors
     ///
-    /// The facade's, as text.
-    pub fn rules(&self, f: impl FnOnce(&mut Rules)) -> Result<(), String> {
-        let mut rules = self.shared.rules.lock().map_err(said)?;
+    /// A `std` mutex a panic poisoned, as text.
+    pub fn rules(&self, f: impl FnOnce(&mut Rules<T>)) -> Result<(), String> {
+        let mut rules = self
+            .shared
+            .rules
+            .lock()
+            .map_err(|_| said("the rules' mutex was poisoned"))?;
         f(&mut rules);
         Ok(())
     }
@@ -1427,9 +1560,13 @@ impl<T: ThreadTag, P: Primitives> Ctl<T, P> {
     ///
     /// # Errors
     ///
-    /// The facade's, as text.
-    pub fn rules_now(&self) -> Result<Rules, String> {
-        self.shared.rules.lock().map(|r| r.clone()).map_err(said)
+    /// A `std` mutex a panic poisoned, as text.
+    pub fn rules_now(&self) -> Result<Rules<T>, String> {
+        self.shared
+            .rules
+            .lock()
+            .map(|r| r.clone())
+            .map_err(|_| said("the rules' mutex was poisoned"))
     }
 
     /// Arm a one-shot pause: the first message for which `pred` answers
@@ -1466,19 +1603,15 @@ impl<T: ThreadTag, P: Primitives> Ctl<T, P> {
         pred: impl Fn(&Msg<T>) -> bool + Send + Sync + 'static,
         once: bool,
     ) -> Result<(), String> {
-        self.shared
-            .pauses
-            .lock()
-            .map(|mut pauses| {
-                pauses.push(Pause {
-                    tag,
-                    pred: Arc::new(pred),
-                    once,
-                    spent: false,
-                    go: false,
-                })
-            })
-            .map_err(said)
+        self.shared.pauses.lock().map_err(said)?.push(Pause {
+            tag,
+            pred: Arc::new(pred),
+            once,
+            spent: false,
+            go: false,
+        });
+        self.shared.armed.store(true, Ordering::SeqCst);
+        Ok(())
     }
 
     /// Make every message for which `pred` answers true send
@@ -1486,7 +1619,7 @@ impl<T: ThreadTag, P: Primitives> Ctl<T, P> {
     ///
     /// # Errors
     ///
-    /// The facade's, as text.
+    /// A `std` mutex a panic poisoned, as text.
     pub fn report(
         &self,
         tag: &'static str,
@@ -1495,8 +1628,9 @@ impl<T: ThreadTag, P: Primitives> Ctl<T, P> {
         self.shared
             .reports
             .lock()
-            .map(|mut reports| reports.push((tag, Arc::new(pred))))
-            .map_err(said)
+            .map_err(|_| said("the reports' mutex was poisoned"))?
+            .push((tag, Arc::new(pred)));
+        Ok(())
     }
 
     /// Disarm every pause named `tag`, releasing any thread held at one.
@@ -1591,11 +1725,11 @@ impl<T: ThreadTag, P: Primitives> Ctl<T, P> {
     ///
     /// The facade's, as text.
     pub fn next_event(&self) -> Result<Seen<T>, String> {
-        let rx = self.rx.lock().map_err(said)?;
-        match rx.recv() {
-            Ok(seen) => Ok(seen),
-            Err(_) => Ok(Seen::Disconnected),
+        let mut events = self.shared.events.lock().map_err(said)?;
+        while events.is_empty() {
+            events = self.shared.woke.wait(events).map_err(said)?;
         }
+        Ok(events.pop_front().unwrap_or(Seen::Disconnected))
     }
 
     /// Every event sent and not yet taken, without blocking.
@@ -1604,8 +1738,8 @@ impl<T: ThreadTag, P: Primitives> Ctl<T, P> {
     ///
     /// The facade's, as text.
     pub fn drain(&self) -> Result<Vec<Seen<T>>, String> {
-        let rx = self.rx.lock().map_err(said)?;
-        Ok(std::iter::from_fn(|| rx.try_recv().ok()).collect())
+        let mut events = self.shared.events.lock().map_err(said)?;
+        Ok(std::mem::take(&mut *events).into_iter().collect())
     }
 
     /// Unblock the thread paused at `tag`; a thread that reaches such a
@@ -1638,7 +1772,11 @@ impl<T: ThreadTag, P: Primitives> Ctl<T, P> {
             p.go = true;
         }
         drop(pauses);
-        self.shared.reports.lock().map_err(said)?.clear();
+        self.shared
+            .reports
+            .lock()
+            .map_err(|_| said("the reports' mutex was poisoned"))?
+            .clear();
         self.shared.wake.notify_all();
         Ok(())
     }
@@ -1647,35 +1785,39 @@ impl<T: ThreadTag, P: Primitives> Ctl<T, P> {
     ///
     /// # Errors
     ///
-    /// The facade's, as text.
+    /// A `std` mutex a panic poisoned, as text.
     pub fn log(&self) -> Result<Vec<Msg<T>>, String> {
-        self.shared.log.lock().map(|log| log.clone()).map_err(said)
+        self.shared
+            .log
+            .lock()
+            .map(|log| log.clone())
+            .map_err(|_| said("the log's mutex was poisoned"))
     }
 
     /// The violations recorded, in order.
     ///
     /// # Errors
     ///
-    /// The facade's, as text.
+    /// A `std` mutex a panic poisoned, as text.
     pub fn violations(&self) -> Result<Vec<String>, String> {
         self.shared
             .violations
             .lock()
             .map(|v| v.clone())
-            .map_err(said)
+            .map_err(|_| said("the violations' mutex was poisoned"))
     }
 
     /// The tracker's view of the thread tagged `t`.
     ///
     /// # Errors
     ///
-    /// The facade's, as text.
+    /// A `std` mutex a panic poisoned, as text.
     pub fn thread(&self, t: T) -> Result<Thread, String> {
         self.shared
             .threads
             .lock()
             .map(|threads| threads.get(&t).cloned().unwrap_or_default())
-            .map_err(said)
+            .map_err(|_| said("the threads' mutex was poisoned"))
     }
 }
 
