@@ -593,9 +593,10 @@ fn latched_candidate<H: Harness>() -> Result<(), String> {
     // Both claimed copies reached the list, each with its epoch-1 content.
     recorded(&file, &pool, 1, 0x81)?;
     recorded(&file, &pool, 2, 0x82)?;
-    // Frame `N` holds page 6's copy, the next frame page 7's.
-    copy_at(&pool, 0, ImageKey::Lpid(6), 5)?;
-    copy_at(&pool, 1, ImageKey::Lpid(7), 6)?;
+    // Frame `N` holds page 6's copy, the next frame page 7's. B ended
+    // before A was released, so page 7's copy is the older install.
+    copy_at(&pool, 1, ImageKey::Lpid(7), 5)?;
+    copy_at(&pool, 0, ImageKey::Lpid(6), 6)?;
     full(&pool, 5)?;
     let root = s1_checkpoint(&pool).map_err(said)?;
     image_as_oracle(&file, &pool, &oracle, root)
