@@ -379,6 +379,15 @@ pub enum BindError {
     /// 42601 `each %s query must have the same number of columns` (§3.6).
     #[error("each {0} query must have the same number of columns")]
     SetOperationColumnCount(String),
+    /// 0A000 `invalid UNION/INTERSECT/EXCEPT ORDER BY clause`, DETAIL
+    /// `Only result column names can be used, not expressions or functions.`,
+    /// HINT `Add the expression/function to every SELECT, or move the UNION
+    /// into a FROM clause.`: an ORDER BY item of a set operation that is
+    /// neither an output column's position nor its name (§2.6; PG 17.11
+    /// `transformSetOperationStmt`, observed by the C-2d gate, `pg/g2d2.out`
+    /// L3 and L15; card C-2e, follow-up C-2d-F3). Not yet a pair of the doc.
+    #[error("invalid UNION/INTERSECT/EXCEPT ORDER BY clause")]
+    SetOperationOrderBy,
     /// An input function's own error, through `Catalog::input` (§3.3).
     #[error("{0}")]
     Input(#[from] InputError),
@@ -390,6 +399,10 @@ const HINT_AMBIGUOUS_OPERATOR: &str =
     "Could not choose a best candidate operator. You might need to add explicit type casts.";
 const HINT_AMBIGUOUS_FUNCTION: &str =
     "Could not choose a best candidate function. You might need to add explicit type casts.";
+const DETAIL_SET_OPERATION_ORDER: &str =
+    "Only result column names can be used, not expressions or functions.";
+const HINT_SET_OPERATION_ORDER: &str =
+    "Add the expression/function to every SELECT, or move the UNION into a FROM clause.";
 
 impl BindError {
     /// The error's SQLSTATE, message, DETAIL and HINT, each the text of the
@@ -422,6 +435,12 @@ impl BindError {
             | SubqueryTooManyColumns
             | SetOperationColumnCount(_) => (SYNTAX_ERROR, self.to_string(), None, None),
             LockNotAllowed { .. } => (FEATURE_NOT_SUPPORTED, self.to_string(), None, None),
+            SetOperationOrderBy => (
+                FEATURE_NOT_SUPPORTED,
+                self.to_string(),
+                Some(DETAIL_SET_OPERATION_ORDER.to_owned()),
+                Some(HINT_SET_OPERATION_ORDER.to_owned()),
+            ),
             ConflictUpdateNeedsTarget => (
                 SYNTAX_ERROR,
                 self.to_string(),

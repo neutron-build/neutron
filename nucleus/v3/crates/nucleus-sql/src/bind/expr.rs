@@ -515,7 +515,11 @@ impl Binder<'_> {
             &[target],
             resolved.name.as_str(),
         )?;
-        subquery.outputs = set_outputs(&subquery.query.body).to_vec();
+        let outputs = set_outputs(&subquery.query.body).to_vec();
+        // The three lists are one: the body's, the query's and the subquery's
+        // (card C-2e, follow-up C-2d-F2).
+        subquery.query.outputs = outputs.clone();
+        subquery.outputs = outputs;
         Ok(())
     }
 
@@ -802,9 +806,12 @@ impl Binder<'_> {
         }
     }
 
-    /// `ARRAY[…]`: one type for its elements (§3.6), the array's. Each element
-    /// is bound in the clause the `ARRAY[…]` is written in, so that an aggregate
-    /// inside one is placed as §2.6 says (card C-2d, follow-up C-2c-F4).
+    /// `ARRAY[…]`: one type for its elements (§3.6), the array's, with the
+    /// typmod its elements share when every element is of one type and one
+    /// typmod, else none (PG17 `exprTypmod`, the `ArrayExpr` case; card C-2e,
+    /// follow-up C-2d-F1). Each element is bound in the clause the `ARRAY[…]`
+    /// is written in, so that an aggregate inside one is placed as §2.6 says
+    /// (card C-2d, follow-up C-2c-F4).
     fn bind_array(&mut self, elements: &[AExpr], clause: Clause) -> Result<Expr, BindError> {
         if elements.is_empty() {
             return Err(not_supported("ARRAY[]"));
@@ -827,8 +834,17 @@ impl Binder<'_> {
         }
         let array = types::array_of(common.oid)
             .ok_or_else(|| not_supported(format!("{}[]", types::format_type(common))))?;
+        // The typmod is read off the elements as coerced: PG17's `exprTypmod` reads
+        // the `ArrayExpr`'s elements, which are the coerced ones (card C-2e, D-2).
+        let typmod = coerced.first().map_or(-1, |first| {
+            if coerced.iter().all(|e| e.ty == first.ty) {
+                first.ty.typmod
+            } else {
+                -1
+            }
+        });
         Ok(Expr::node(
-            PgType::bare(array),
+            PgType::with_typmod(array, typmod),
             Head::Array,
             coerced,
             Vec::new(),
@@ -1097,6 +1113,18 @@ impl Binder<'_> {
                 };
                 let mut args = bound;
                 if resolved.aggregate {
+                    // An aggregate in the ORDER BY expression of a body that is not one
+                    // SELECT (card C-2e, follow-up C-2d-F3) is bound without being placed
+                    // in a level, before §2.6's placement and wherever in the expression
+                    // it is written, and is remembered: the expression is bound to its
+                    // end, so that a fault of its own is reported first, and
+                    // `bind_output_order` then fails the item with the body's refusal.
+                    // A subquery of the expression binds without the refusal (`bind_query`
+                    // clears it), so its aggregate is its own.
+                    if let Some(refusal) = self.order_refusal.as_mut() {
+                        refusal.met = true;
+                        return self.finish_call(resolved, head, args);
+                    }
                     let place = Self::aggregate_place(clause).map(str::to_owned);
                     if let Some(place) = place {
                         return Err(BindError::AggregateNotAllowed(place));
@@ -1112,21 +1140,32 @@ impl Binder<'_> {
                     } else {
                         level
                     };
-                    if self.levels.get(level).is_some_and(|l| l.in_aggregate > 0) {
+                    // With no query level open there is no level to place the aggregate
+                    // in: the unreachable form, never an index. After the refusal above
+                    // and `find_bare`'s, `find_named`'s and `find_relation`'s no-level
+                    // paths, no statement of the slice reaches it (card C-2e, D-8).
+                    let Some(state) = self.levels.get_mut(level) else {
+                        return Err(BindError::NoStatement(usize::MAX));
+                    };
+                    if state.in_aggregate > 0 {
                         return Err(BindError::NestedAggregate);
                     }
                     // The arguments are bound again inside this aggregate, so an aggregate
-                    // in them is seen as nested.
-                    self.levels[level].in_aggregate += 1;
+                    // in them is seen as nested. The level is open still when they are
+                    // bound: a subquery of theirs opens and closes its own levels alike.
+                    state.in_aggregate += 1;
                     let mut again = Vec::with_capacity(args.len());
                     for arg in &list.args {
                         if let FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) = arg {
                             again.push(self.bind_expr(expr, clause)?);
                         }
                     }
-                    self.levels[level].in_aggregate -= 1;
+                    let Some(state) = self.levels.get_mut(level) else {
+                        return Err(BindError::NoStatement(usize::MAX));
+                    };
+                    state.in_aggregate -= 1;
                     args = again;
-                    self.levels[level].has_aggregate = true;
+                    state.has_aggregate = true;
                     let head = FuncHead { level, ..head };
                     return self.finish_call(resolved, head, args);
                 }
