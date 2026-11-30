@@ -9,8 +9,7 @@
 //! invariants they own: the clock's second chance, the wait for an unpin and
 //! the minimum pool size.
 //!
-//! No tree uses this module yet: card A-4a moves the tree onto it and
-//! retires the seed's `pool` (lib.rs, "Seed status").
+//! The B+tree (`btree`, cards A-4a-B and A-4a-C) runs on this module.
 //!
 //! Card A-3c: the write-back, in pools built with `Pool::with_writeback`, each
 //! part in its own module with the invariants it owns: the epoch gate
