@@ -2657,11 +2657,6 @@ fn t_step2_take_case() -> Result<(), String> {
     if !arrived(&first, HookPoint::MapSourceSlot, mapleaf(3)) {
         return Err(format!("C's first event was {first:?}"));
     }
-    if copy != Ok(Some(0)) {
-        return Err(format!(
-            "X's pre-touch left M's copy at reserve slot {copy:?}, not slot 0"
-        ));
-    }
     if h3_freed != Ok(SlotUse::Free) {
         return Err(format!(
             "h3 (slot {}), an eviction home no list names, is {h3_freed:?} once M's home moved",
@@ -2673,6 +2668,12 @@ fn t_step2_take_case() -> Result<(), String> {
         return Err(format!("page {x} was written at {slot}, not at h3"));
     }
     let root = r_c.map_err(|e| format!("C's checkpoint: {e}"))?;
+    if copy != Ok(Some(0)) {
+        return Err(format!(
+            "X's pre-touch left M's copy at reserve slot {copy:?}, not slot 0: M was taken before \
+             its content was read, so the writer made no copy"
+        ));
+    }
     let read = check_image(&file, root, &oracle, 1, &pool, 2)?;
     if read.markers.get(&13) != Some(&0x1D) {
         return Err(format!(
