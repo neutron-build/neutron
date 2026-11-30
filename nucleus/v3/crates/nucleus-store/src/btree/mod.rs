@@ -16,8 +16,9 @@
 //! Each names the tests that pin it and the mutants they kill. Tests are in
 //! `tests/btree_read.rs`, `tests/btree_check.rs`, `tests/btree_create.rs`,
 //! `tests/btree_split.rs`, `tests/btree_model.rs`, `tests/btree_spec.rs`,
-//! `tests/btree_prune.rs` (card A-4a-D), `tests/btree_restart.rs` and
-//! `tests/btree_edges.rs`.
+//! `tests/btree_prune.rs` (card A-4a-D), `tests/btree_restart.rs`,
+//! `tests/btree_edges.rs`, `tests/btree_race.rs`, `tests/btree_floor.rs`
+//! and `tests/btree_harness.rs`.
 //!
 //! - **I-TREE's read side** (§6.1: "Every key below child `i` lies in
 //!   `[sep(i−1), sep(i))`"; "Leaves hold entries with strictly ascending
