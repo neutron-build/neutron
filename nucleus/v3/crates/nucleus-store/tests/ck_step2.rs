@@ -4400,15 +4400,21 @@ fn t_step2_phase_order_case() -> Result<(), String> {
         pz.release(HookPoint::DrawCandidate, NO_KEY);
         let mut copy_written = false;
         let mut w_done = false;
-        loop {
-            match pz.next_event() {
-                Event::Done("C") | Event::Disconnected => break,
-                Event::Seen(HookPoint::Step2CopyWrite, k, _) if k == lpid(5) => {
-                    copy_written = true;
+        // A-3c-C-D-F1 (c), Limit 3 (ii): C's end, once taken by the wait
+        // above, is not waited for again. A D1 that does not wait for the
+        // frame's latch (D1-TRY-LATCH) ends C there, and no copy's write came
+        // before its end: the check of `copy_written` fails.
+        if !matches!(deciding, Event::Done("C") | Event::Disconnected) {
+            loop {
+                match pz.next_event() {
+                    Event::Done("C") | Event::Disconnected => break,
+                    Event::Seen(HookPoint::Step2CopyWrite, k, _) if k == lpid(5) => {
+                        copy_written = true;
+                    }
+                    Event::Done("W") => w_done = true,
+                    Event::Seen(..) | Event::Done(_) => {}
+                    Event::Arrived(p, k, _) => pz.release(p, k),
                 }
-                Event::Done("W") => w_done = true,
-                Event::Seen(..) | Event::Done(_) => {}
-                Event::Arrived(p, k, _) => pz.release(p, k),
             }
         }
         let r_holder = joined(w.join())?;
