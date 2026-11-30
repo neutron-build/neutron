@@ -21,7 +21,7 @@
 use sqlparser::ast::{
     Distinct, Expr as AExpr, GroupByExpr, Ident, JoinConstraint, LockClause, LockType, OrderByExpr,
     Query, Select, SelectItem, SetExpr as ASetExpr, SetOperator, SetQuantifier, TableFactor,
-    TableWithJoins, Value,
+    TableWithJoins, UnaryOperator, Value,
 };
 
 use crate::bind::coerce::{self, Context, Failure};
@@ -220,9 +220,50 @@ fn integer_constant(expr: &AExpr) -> Option<usize> {
     }
 }
 
+/// A number item of the ORDER BY over a body that is not one SELECT (card
+/// C-2f, D-9 (e); PG17's lexer and grammar, `findTargetlistEntrySQL92`):
+/// `Some(Ok(position))` for an int4, the leading minus folded in as PG17's
+/// grammar folds it; `Some(Err(..))` for a number that is not an int4, 42601
+/// `non-integer constant in ORDER BY`, since PG17's lexer reads an integer
+/// past int4 as a float constant and the minus keeps it one; `None` for every
+/// other item. A lone SELECT's ORDER BY and GROUP BY keep `integer_constant`.
+fn number_position(expr: &AExpr) -> Option<Result<i64, BindError>> {
+    let (value, negated) = match expr {
+        AExpr::UnaryOp {
+            op: UnaryOperator::Minus,
+            expr,
+        } => (expr.as_ref(), true),
+        _ => (expr, false),
+    };
+    let number = match as_value(value).map(|value| value_kind(&value.value)) {
+        Some(ValueKind::Number(text, false)) => text,
+        _ => return None,
+    };
+    // Before the minus: PG17's lexer reads the magnitude alone.
+    Some(match number.parse::<i32>() {
+        Ok(magnitude) => Ok(if negated {
+            -i64::from(magnitude)
+        } else {
+            i64::from(magnitude)
+        }),
+        Err(_) => Err(BindError::NonIntegerOrderBy),
+    })
+}
+
 impl Binder<'_> {
     /// Bind a query (docs/C-2-binder.md §4's queries).
     pub(crate) fn bind_query(&mut self, query: &Query) -> Result<BoundQuery, BindError> {
+        self.bind_query_with(query, None)
+    }
+
+    /// [`Binder::bind_query`], with `pushed`, an ORDER BY written over the
+    /// parentheses `query` is written in, which the query binds as its own
+    /// (card C-2f, D-9 (a); `None` for a query with no such clause over it).
+    fn bind_query_with(
+        &mut self,
+        query: &Query,
+        pushed: Option<&[OrderByExpr]>,
+    ) -> Result<BoundQuery, BindError> {
         // A query of its own resolves its outputs' unknowns, whatever its neighbour is.
         // It binds without the refusal an enclosing ORDER BY expression carries: a
         // subquery of that expression is any other query, and its aggregates are its own
@@ -230,32 +271,52 @@ impl Binder<'_> {
         let saved = self.resolve_unknowns;
         let saved_refusal = self.order_refusal.take();
         self.resolve_unknowns = true;
-        let bound = self.bind_query_inner(query);
+        let bound = self.bind_query_inner(query, pushed);
         self.order_refusal = saved_refusal;
         self.resolve_unknowns = saved;
         bound
     }
 
-    fn bind_query_inner(&mut self, query: &Query) -> Result<BoundQuery, BindError> {
-        let order_items: Option<&[OrderByExpr]> = match &query.order_by {
-            Some(order) => match &order.kind {
-                sqlparser::ast::OrderByKind::Expressions(items) => Some(items),
-                sqlparser::ast::OrderByKind::All(_) => return Err(not_supported("ORDER BY ALL")),
+    fn bind_query_inner(
+        &mut self,
+        query: &Query,
+        pushed: Option<&[OrderByExpr]>,
+    ) -> Result<BoundQuery, BindError> {
+        // The ORDER BY items the body is bound with (§2.6): one written over
+        // the parentheses this query is in goes to the innermost query of
+        // them, so a query of its own under it is a second clause, 42601 (PG17
+        // `insertSelectOptions`; card C-2f, D-9 (a)). Else it is the query's own.
+        let given: Option<&[OrderByExpr]> = match pushed {
+            Some(items) => {
+                if query.order_by.is_some() {
+                    return Err(BindError::MultipleOrderBy);
+                }
+                Some(items)
+            }
+            None => match &query.order_by {
+                Some(order) => match &order.kind {
+                    sqlparser::ast::OrderByKind::Expressions(items) => Some(items),
+                    sqlparser::ast::OrderByKind::All(_) => {
+                        return Err(not_supported("ORDER BY ALL"));
+                    }
+                },
+                None => None,
             },
-            None => None,
         };
+        // A parenthesized body: its own queries bind the items, moved in above.
+        let parenthesized = matches!(query.body.as_ref(), ASetExpr::Query(_));
         // A clause this query holds over a body that is a set operation, through
         // parentheses, is refused before the body is bound (§4; card C-2d,
         // follow-up C-2c-F3): PG17's `transformSetOperationStmt` checks it
         // before `transformSetOperationTree` transforms an operand.
         Self::refuse_set_operation_lock(query)?;
-        let mut body = self.bind_set_expr(&query.body, order_items)?;
+        let mut body = self.bind_set_expr(&query.body, given)?;
         // A body that is not one SELECT: ORDER BY sees only the output columns (§2.6).
         let mut order_by = Vec::new();
         if let SetExpr::Select(select) = &mut body {
             order_by = std::mem::take(&mut select.order_by);
         }
-        if let Some(items) = order_items
+        if let Some(items) = given.filter(|_| !parenthesized)
             && !matches!(body, SetExpr::Select(_))
         {
             for item in items {
@@ -281,7 +342,7 @@ impl Binder<'_> {
                     limit = Some(coerce::to_limit(self, bound, "LIMIT")?);
                 }
                 if let Some(offset_expr) = o {
-                    let bound = self.bind_expr(&offset_expr.value, Clause::Limit)?;
+                    let bound = self.bind_expr(&offset_expr.value, Clause::Offset)?;
                     offset = Some(coerce::to_limit(self, bound, "OFFSET")?);
                 }
             }
@@ -319,7 +380,7 @@ impl Binder<'_> {
         // `transformLockingClause` and the planner's push-down).
         let mut locks = Vec::new();
         for lock in &query.locks {
-            Self::check_lock(&body, lock)?;
+            Self::check_lock(&body, lock, true)?;
             let mode = match lock.lock_type {
                 LockType::Update => LockMode::Update,
                 LockType::Share => LockMode::Share,
@@ -363,20 +424,21 @@ impl Binder<'_> {
         })
     }
 
-    /// ORDER BY over a body that is not one SELECT (§2.6): an output column's
-    /// name or position; anything else is an expression with no FROM item of
-    /// its own, bound for its own faults and then refused as the body's rule
-    /// says: over a set operation with PG 17.11's 0A000, an aggregate over a
-    /// VALUES list or a parenthesized query with §4's 0A000 (card C-2e,
-    /// follow-up C-2d-F3).
+    /// ORDER BY over a VALUES list or a set operation (§2.6): an output
+    /// column's name or position; a number that is not an int4 is 42601;
+    /// anything else is an expression over the body's output columns, bound
+    /// for its own faults first and then: over a set operation, PG 17.11's
+    /// 0A000 unless it is one output column; over a VALUES list, the sort
+    /// key, an aggregate in it refused with §4's 0A000 (cards C-2e and
+    /// C-2f, follow-ups C-2d-F3 and C-2e-F3).
     fn bind_output_order(
         &mut self,
         body: &SetExpr,
         item: &OrderByExpr,
     ) -> Result<SortKey, BindError> {
         let outputs = set_outputs(body);
-        let position = match integer_constant(&item.expr) {
-            Some(position) => position,
+        let position: i64 = match number_position(&item.expr) {
+            Some(found) => found?,
             None => {
                 if let AExpr::Identifier(id) = &item.expr {
                     let name = crate::bind::name::identifier(id, &mut self.notices);
@@ -386,7 +448,7 @@ impl Binder<'_> {
                         (Some(_), None) => outputs
                             .iter()
                             .position(|o| o.name == name)
-                            .map(|p| p + 1)
+                            .map(|p| p as i64 + 1)
                             .unwrap_or(0),
                         // Two output columns of that name: 42702, as PG17's
                         // `findTargetlistEntrySQL92` refuses them before the input is
@@ -395,36 +457,46 @@ impl Binder<'_> {
                         (None, _) => return Err(BindError::ColumnNotFound(name)),
                     }
                 } else {
-                    // An expression over nothing: its columns do not exist here, and an
-                    // aggregate meets the body's refusal (card C-2e, follow-up C-2d-F3).
-                    // The body is read through the parentheses of nested queries, as
-                    // `check_lock` reads the one SELECT.
-                    let mut inner = body;
-                    while let SetExpr::Query(query) = inner {
-                        inner = &query.body;
-                    }
-                    let set_operation = matches!(inner, SetExpr::SetOperation { .. });
-                    let refusal = match inner {
-                        SetExpr::SetOperation { .. } => BindError::SetOperationOrderBy,
-                        SetExpr::Values(_) => not_supported("aggregates in the ORDER BY of VALUES"),
-                        _ => not_supported("aggregates in the ORDER BY of a parenthesized query"),
+                    // An expression over the body's output columns, in a level of its own whose one input they are (PG17's namespace for a set operation's and a VALUES list's ORDER BY; card C-2f, follow-up C-2e-F3).
+                    let set_operation = matches!(body, SetExpr::SetOperation { .. });
+                    let refusal = if set_operation {
+                        BindError::SetOperationOrderBy
+                    } else {
+                        // A VALUES list, the one other body bound here: a parenthesized
+                        // query's ORDER BY is its own (card C-2f, D-9 (a)).
+                        not_supported("aggregates in the ORDER BY of VALUES")
                     };
+                    self.levels.push(Level {
+                        items: Vec::new(),
+                        names: Vec::new(),
+                        in_aggregate: 0,
+                        has_aggregate: false,
+                        outputs: outputs.to_vec(),
+                    });
                     let saved = self.order_refusal.replace(OrderRefusal {
                         error: refusal,
                         met: false,
+                        in_aggregate: 0,
                     });
                     let bound = self.bind_expr(&item.expr, Clause::OrderBy);
                     // The expression's binding leaves the refusal in place: a
                     // subquery of it saves it, clears it and restores it.
-                    let Some(refusal) = self.order_refusal.take() else {
+                    let refusal = self.order_refusal.take();
+                    self.order_refusal = saved;
+                    // The level is closed on every path out, the error paths too.
+                    self.pop_level();
+                    let bound = bound?;
+                    let Some(refusal) = refusal else {
                         return Err(BindError::NoStatement(usize::MAX));
                     };
-                    self.order_refusal = saved;
+                    // One bare output column: a reference that is no relation's (rte
+                    // `usize::MAX`), as a position's key is.
+                    let bare_output_column =
+                        matches!(bound.head, Head::Column { rte, .. } if rte == usize::MAX);
                     // A fault of the expression's own comes first, wherever in it an
                     // aggregate is written; then the body's refusal. Else the bound
                     // expression is the sort key.
-                    let bound = bound?;
-                    if let Some(refusal) = refusal.failure(set_operation) {
+                    if let Some(refusal) = refusal.failure(set_operation, bare_output_column) {
                         return Err(refusal);
                     }
                     return Ok(SortKey {
@@ -435,8 +507,11 @@ impl Binder<'_> {
                 }
             }
         };
+        // A position less than 1 or past the outputs is 42P10 (card C-2f, D-9 (e)).
         let found = if position >= 1 {
-            outputs.get(position - 1)
+            usize::try_from(position - 1)
+                .ok()
+                .and_then(|index| outputs.get(index))
         } else {
             None
         };
@@ -466,8 +541,9 @@ impl Binder<'_> {
     /// reported first (T-8), for every restriction but the set operation's:
     /// a query's own clause over a set operation is refused before the body
     /// is bound (card C-2d, follow-up C-2c-F3), and a FROM subquery's pushed
-    /// clause is checked here alike.
-    fn check_lock(body: &SetExpr, lock: &LockClause) -> Result<(), BindError> {
+    /// clause is checked here alike. A VALUES body is refused for a query's own
+    /// clause only (PG17 `transformValuesClause`; card C-2f, D-6).
+    fn check_lock(body: &SetExpr, lock: &LockClause, own: bool) -> Result<(), BindError> {
         let word = match lock.lock_type {
             LockType::Update => "FOR UPDATE",
             LockType::Share => "FOR SHARE",
@@ -481,6 +557,7 @@ impl Binder<'_> {
                 SetExpr::SetOperation { .. } => {
                     return Err(denied("UNION/INTERSECT/EXCEPT"));
                 }
+                SetExpr::Values(_) if own => return Err(BindError::LockOnValues { lock: word }),
                 SetExpr::Values(_) => break None,
             }
         };
@@ -683,7 +760,7 @@ impl Binder<'_> {
         nonblock: Option<NonBlock>,
         lock: &LockClause,
     ) -> Result<(), BindError> {
-        Self::check_lock(&subquery.body, lock)?;
+        Self::check_lock(&subquery.body, lock, false)?;
         for input in self.level_inputs(&subquery.body) {
             self.lock_input(input, &mut subquery.locks, mode, nonblock, lock)?;
         }
@@ -816,19 +893,38 @@ impl Binder<'_> {
                 let rows = self.bind_values(&values.rows)?;
                 let width = rows.first().map(|row| row.len()).unwrap_or(0);
                 let outputs: Vec<OutputColumn> = (0..width)
-                    .map(|i| OutputColumn {
-                        name: format!("column{}", i + 1),
-                        r#type: rows
+                    .map(|i| {
+                        // The column's type: its OID, and the one typmod every row's
+                        // coerced expression shares, else none: an unknown row's is of
+                        // none, and so is a converted row's (PG17 `select_common_typmod`
+                        // over the coerced rows; card C-2f, D-4).
+                        let first = rows
                             .first()
                             .map(|row| row[i].ty)
-                            .unwrap_or_else(types::unknown),
-                        relation: None,
-                        attno: None,
+                            .unwrap_or_else(types::unknown);
+                        let typmod = if rows.iter().all(|row| row[i].ty.typmod == first.typmod) {
+                            first.typmod
+                        } else {
+                            -1
+                        };
+                        OutputColumn {
+                            name: format!("column{}", i + 1),
+                            r#type: PgType {
+                                oid: first.oid,
+                                typmod,
+                            },
+                            relation: None,
+                            attno: None,
+                        }
                     })
                     .collect();
                 Ok(SetExpr::Values(BoundValues { rows, outputs }))
             }
-            ASetExpr::Query(query) => Ok(SetExpr::Query(Box::new(self.bind_query(query)?))),
+            // A parenthesized query: an ORDER BY written over the parentheses is
+            // bound as its own, moved in (card C-2f, D-9 (a)).
+            ASetExpr::Query(query) => Ok(SetExpr::Query(Box::new(
+                self.bind_query_with(query, order_items)?,
+            ))),
             // A set operation never reaches this function: `bind_set_expr` walks its chain.
             ASetExpr::SetOperation { .. } => Err(BindError::NoStatement(usize::MAX)),
             ASetExpr::Table(_) => Err(not_supported("TABLE")),
@@ -855,6 +951,12 @@ impl Binder<'_> {
             }
             let mut bound = Vec::with_capacity(width);
             for expr in &row.content {
+                // A DEFAULT item is INSERT's row path's alone: a VALUES list bound as
+                // a query refuses it, wherever it is written (PG17
+                // `transformExprRecurse` on a `SetToDefault`; card C-2f, D-7).
+                if is_default(expr) {
+                    return Err(BindError::DefaultNotAllowed);
+                }
                 bound.push(self.bind_expr(expr, Clause::Values)?);
             }
             bound_rows.push(bound);
@@ -1095,7 +1197,9 @@ impl Binder<'_> {
             };
             return match target {
                 Some(target) => self.bind_expr(target, Clause::OrderBy),
-                None => Err(BindError::OrderByPosition(position)),
+                None => Err(BindError::OrderByPosition(
+                    i64::try_from(position).unwrap_or(i64::MAX),
+                )),
             };
         }
         if let AExpr::Identifier(id) = &item.expr {
@@ -1151,8 +1255,12 @@ impl Binder<'_> {
                     ),
                 };
                 self.notices.extend(notices);
+                // An output column of a body an ORDER BY expression reads is no
+                // relation's (card C-2f, D-9 (b)): it has no relation id.
                 let (relation, attno) = match &bound.head {
-                    Head::Column { rte, attno, .. } => (relation_id(&self.rte[*rte]), Some(*attno)),
+                    Head::Column { rte, attno, .. } => {
+                        (self.rte.get(*rte).and_then(relation_id), Some(*attno))
+                    }
                     _ => (None, None),
                 };
                 outputs.push(OutputColumn {
@@ -1301,6 +1409,7 @@ impl Binder<'_> {
                         .collect(),
                     in_aggregate: 0,
                     has_aggregate: false,
+                    outputs: Vec::new(),
                 };
                 self.barriers.push((self.level(), Barrier::JoinOn));
                 self.levels.push(level);
@@ -1983,6 +2092,30 @@ impl Binder<'_> {
         // follow-up C-2d-F3).
         while let Some(open) = self.levels.get(level) {
             if self.barrier(level).is_none() {
+                // The level's output columns: one input, whose column is read as a
+                // position's key reads an output column, a reference that is no
+                // relation's and records nothing (card C-2f, D-9 (b)).
+                let mut found = open
+                    .outputs
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, output)| output.name == name);
+                match (found.next(), found.next()) {
+                    (Some((position, output)), None) => {
+                        return Ok(Expr::column(
+                            output.r#type,
+                            usize::MAX,
+                            (position + 1) as u16,
+                            output.name.clone(),
+                            clause,
+                            Expr::NO_LEVEL,
+                        ));
+                    }
+                    (Some(_), Some(_)) => {
+                        return Err(BindError::AmbiguousColumn(name.to_owned()));
+                    }
+                    (None, _) => {}
+                }
                 let mut found = None;
                 let mut twice = false;
                 for item in &open.items {
@@ -2054,7 +2187,24 @@ impl Binder<'_> {
                 });
             }
         }
+        // The INSERT target, from the statement's source (§3.8; card C-2f,
+        // NIT-7): PG17's `errorMissingRTE` finds its entry in the range table
+        // and refuses the reference, a reference of three or four parts alike.
+        if self.target_unreachable(qualifier) {
+            return Err(BindError::UnreachableFromEntry(qualifier.to_owned()));
+        }
         Err(BindError::MissingFromEntry(qualifier.to_owned()))
+    }
+
+    /// Whether `name` is the exposed name of an INSERT's target while the
+    /// statement's source is bound (§3.8; card C-2f, NIT-7): the target is an
+    /// item of the statement's level but no named input of it there, so a
+    /// reference to it by its name, from a VALUES row or a query, cannot
+    /// reach it.
+    fn target_unreachable(&self, name: &str) -> bool {
+        self.insert_target.is_some_and(|rte| {
+            self.rte.get(rte).and_then(|entry| entry.exposed.as_deref()) == Some(name)
+        })
     }
 
     /// An unaliased item of the relation `schema.relation` (§2.4: a reference
@@ -2127,6 +2277,12 @@ impl Binder<'_> {
                 })
             }
             Some(_) => Err(BindError::UnreachableFromEntry(relation.to_owned())),
+            // The INSERT target, from the statement's source (§3.8; card C-2f,
+            // NIT-7), told of as an entry of that name is, after the schema's
+            // USAGE was found in hand above.
+            None if self.target_unreachable(relation) => {
+                Err(BindError::UnreachableFromEntry(relation.to_owned()))
+            }
             None => Err(BindError::MissingFromEntry(relation.to_owned())),
         }
     }
@@ -2168,7 +2324,9 @@ impl Binder<'_> {
                 Head::Func(head) if head.aggregate && head.level == level => continue,
                 Head::Column {
                     rte, attno, name, ..
-                } if self.rte[*rte].level == level && !group_columns.contains(&(*rte, *attno)) => {
+                } if self.rte.get(*rte).is_some_and(|entry| entry.level == level)
+                    && !group_columns.contains(&(*rte, *attno)) =>
+                {
                     let relation = self.rte[*rte].exposed.clone().unwrap_or_default();
                     return Err(BindError::Ungrouped(format!("{relation}.{name}")));
                 }

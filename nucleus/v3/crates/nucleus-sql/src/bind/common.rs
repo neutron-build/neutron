@@ -88,11 +88,16 @@ pub(crate) fn common_type(
             });
         }
     }
-    // The typmod: one all the known inputs share, else none.
-    let typmod = if known.iter().all(|t| t.typmod == known[0].typmod) {
-        known[0].typmod
-    } else {
-        -1
+    // The typmod: one every input shares as coerced, an unknown input or one of another type counting as none (PG17 `select_common_typmod` over the coerced inputs; card C-2f, follow-up C-2e-F1).
+    let typmod = match inputs.first() {
+        Some(first)
+            if inputs
+                .iter()
+                .all(|t| t.oid == candidate.oid && t.typmod == first.typmod) =>
+        {
+            first.typmod
+        }
+        _ => -1,
     };
     Ok(PgType {
         oid: candidate.oid,

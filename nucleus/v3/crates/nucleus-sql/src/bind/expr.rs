@@ -939,8 +939,16 @@ impl Binder<'_> {
                 pairs.push((condition, result));
             }
         }
-        // The results: ELSE first, then the THEN results (§3.6).
-        let mut result_types: Vec<PgType> = else_bound.iter().map(|e| e.ty).collect();
+        // The results: ELSE first, then the THEN results (§3.6). A CASE with
+        // no ELSE has PG17's implicit `ELSE NULL`, an unknown input first
+        // (`transformCaseExpr`), which counts for the type and the typmod
+        // only: the node keeps `has_else: false` and gains no argument (card
+        // C-2f, D-3).
+        let mut result_types: Vec<PgType> = Vec::with_capacity(conditions.len() + 1);
+        match else_bound.as_ref() {
+            Some(else_expr) => result_types.push(else_expr.ty),
+            None => result_types.push(types::unknown()),
+        }
         for (_, result) in &pairs {
             result_types.push(result.ty);
         }
@@ -1058,7 +1066,16 @@ impl Binder<'_> {
                 _ => {}
             }
         }
-        // Arguments.
+        // Arguments. The pin builds a parenthesized one-row VALUES list in an
+        // expression, `(VALUES (x))`, as a call named `VALUES`: its values are
+        // bound as a VALUES row's are, so that an aggregate in one is refused
+        // naming VALUES, as PG17's `transformValuesClause` refuses it (card
+        // C-2f, NIT-7).
+        let clause = if keyword == Some("values") {
+            Clause::Values
+        } else {
+            clause
+        };
         let mut bound = Vec::new();
         let mut star = false;
         for arg in &list.args {
@@ -1120,26 +1137,45 @@ impl Binder<'_> {
                     // end, so that a fault of its own is reported first, and
                     // `bind_output_order` then fails the item with the body's refusal.
                     // A subquery of the expression binds without the refusal (`bind_query`
-                    // clears it), so its aggregate is its own.
-                    if let Some(refusal) = self.order_refusal.as_mut() {
-                        refusal.met = true;
+                    // clears it), so its aggregate is its own. The arguments are bound
+                    // again inside it as the nesting check below binds them, so an
+                    // aggregate met in them under the refusal is nested, 42803, before
+                    // the body's refusal (card C-2f, D-9 (d)).
+                    if self.order_refusal.is_some() {
+                        let nested = self
+                            .order_refusal
+                            .as_mut()
+                            .is_some_and(|refusal| refusal.in_aggregate > 0);
+                        if nested {
+                            return Err(BindError::NestedAggregate);
+                        }
+                        if let Some(refusal) = self.order_refusal.as_mut() {
+                            refusal.met = true;
+                            refusal.in_aggregate += 1;
+                        }
+                        let again = self.bind_call_args(&list.args, clause);
+                        if let Some(refusal) = self.order_refusal.as_mut() {
+                            refusal.in_aggregate -= 1;
+                        }
+                        let args = again?;
                         return self.finish_call(resolved, head, args);
                     }
                     let place = Self::aggregate_place(clause).map(str::to_owned);
                     if let Some(place) = place {
                         return Err(BindError::AggregateNotAllowed(place));
                     }
-                    // §2.6: the aggregate belongs to the innermost level of its arguments' variables.
+                    // §2.6: the aggregate belongs to the innermost level among those of
+                    // the variables in its arguments, counting a level at or outside the
+                    // one it is written in only: a subquery of the arguments opens deeper
+                    // levels, whose variables are its own and place nothing here (PG17
+                    // `find_minimum_var_level`; card C-2f, D-11).
+                    let written = self.level();
                     let level = args
                         .iter()
                         .map(|a| a.var_level)
+                        .filter(|level| *level <= written)
                         .min()
-                        .unwrap_or(Expr::NO_LEVEL);
-                    let level = if level == Expr::NO_LEVEL {
-                        self.level()
-                    } else {
-                        level
-                    };
+                        .unwrap_or(written);
                     // With no query level open there is no level to place the aggregate
                     // in: the unreachable form, never an index. After the refusal above
                     // and `find_bare`'s, `find_named`'s and `find_relation`'s no-level
@@ -1155,17 +1191,12 @@ impl Binder<'_> {
                     // The level is open still when they are bound: a subquery of theirs
                     // opens and closes its own levels alike.
                     state.in_aggregate += 1;
-                    let mut again = Vec::with_capacity(args.len());
-                    for arg in &list.args {
-                        if let FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) = arg {
-                            again.push(self.bind_expr(expr, clause)?);
-                        }
-                    }
+                    let again = self.bind_call_args(&list.args, clause);
                     let Some(state) = self.levels.get_mut(level) else {
                         return Err(BindError::NoStatement(usize::MAX));
                     };
                     state.in_aggregate -= 1;
-                    args = again;
+                    args = again?;
                     state.has_aggregate = true;
                     let head = FuncHead { level, ..head };
                     return self.finish_call(resolved, head, args);
@@ -1173,6 +1204,23 @@ impl Binder<'_> {
                 self.finish_call(resolved, head, args)
             }
         }
+    }
+
+    /// The expressions of a call's positional arguments, bound in `clause`:
+    /// the call's arguments as [`Binder::bind_function`] binds them, once
+    /// more when an aggregate's are bound again inside it.
+    fn bind_call_args(
+        &mut self,
+        args: &[FunctionArg],
+        clause: Clause,
+    ) -> Result<Vec<Expr>, BindError> {
+        let mut bound = Vec::with_capacity(args.len());
+        for arg in args {
+            if let FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) = arg {
+                bound.push(self.bind_expr(expr, clause)?);
+            }
+        }
+        Ok(bound)
     }
 
     /// One argument of COALESCE, GREATEST, LEAST or NULLIF.

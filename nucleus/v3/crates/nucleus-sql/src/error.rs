@@ -239,9 +239,11 @@ pub enum BindError {
     /// 42701 `column "%s" specified more than once` (§3.8).
     #[error("column \"{0}\" specified more than once")]
     ColumnRepeated(String),
-    /// 42P10 `ORDER BY position %d is not in select list` (§2.6).
+    /// 42P10 `ORDER BY position %d is not in select list` (§2.6). The
+    /// position is signed: a negative one prints as PG 17.11 prints it
+    /// (`ORDER BY position -1 is not in select list`).
     #[error("ORDER BY position {0} is not in select list")]
-    OrderByPosition(usize),
+    OrderByPosition(i64),
     /// 42P10 `GROUP BY position %d is not in select list` (§2.6).
     #[error("GROUP BY position {0} is not in select list")]
     GroupByPosition(usize),
@@ -388,6 +390,35 @@ pub enum BindError {
     /// L3 and L15; card C-2e, follow-up C-2d-F3). Not yet a pair of the doc.
     #[error("invalid UNION/INTERSECT/EXCEPT ORDER BY clause")]
     SetOperationOrderBy,
+    /// 42601 `multiple ORDER BY clauses not allowed`: an ORDER BY written
+    /// over a parenthesized query whose innermost query has one of its own
+    /// (PG17 `insertSelectOptions`; card C-2f, D-9 (a)). Not a pair of the
+    /// doc; PG 17.11's text for it, with no DETAIL and no HINT.
+    #[error("multiple ORDER BY clauses not allowed")]
+    MultipleOrderBy,
+    /// 42601 `non-integer constant in ORDER BY`: a number of the ORDER BY
+    /// over a body that is not one SELECT which is not an int4, a leading
+    /// minus folded in (PG17 `findTargetlistEntrySQL92`, its lexer reading an
+    /// integer past int4 as a float constant; card C-2f, D-9 (e)). Not a
+    /// pair of the doc; PG 17.11's text for it, with no DETAIL and no HINT.
+    #[error("non-integer constant in ORDER BY")]
+    NonIntegerOrderBy,
+    /// 0A000 `%s cannot be applied to VALUES`: a query's own locking clause
+    /// over a VALUES body, through the parentheses of nested queries (PG17
+    /// `transformValuesClause`, `CheckSelectLocking`; card C-2f, D-6).
+    /// `lock` is `FOR UPDATE` or `FOR SHARE`. Not a pair of the doc; PG
+    /// 17.11's text for it, with no DETAIL and no HINT.
+    #[error("{lock} cannot be applied to VALUES")]
+    LockOnValues {
+        /// The locking clause: `FOR UPDATE` or `FOR SHARE`.
+        lock: &'static str,
+    },
+    /// 42601 `DEFAULT is not allowed in this context`: a DEFAULT item of a
+    /// general VALUES list, one bound as a query (PG17 `transformExprRecurse`
+    /// on a `SetToDefault`; card C-2f, D-7). Not a pair of the doc; PG
+    /// 17.11's text for it, with no DETAIL and no HINT.
+    #[error("DEFAULT is not allowed in this context")]
+    DefaultNotAllowed,
     /// An input function's own error, through `Catalog::input` (§3.3).
     #[error("{0}")]
     Input(#[from] InputError),
@@ -433,8 +464,13 @@ impl BindError {
             | InsertMoreTargets
             | SubqueryNotScalar
             | SubqueryTooManyColumns
-            | SetOperationColumnCount(_) => (SYNTAX_ERROR, self.to_string(), None, None),
-            LockNotAllowed { .. } => (FEATURE_NOT_SUPPORTED, self.to_string(), None, None),
+            | SetOperationColumnCount(_)
+            | MultipleOrderBy
+            | NonIntegerOrderBy
+            | DefaultNotAllowed => (SYNTAX_ERROR, self.to_string(), None, None),
+            LockNotAllowed { .. } | LockOnValues { .. } => {
+                (FEATURE_NOT_SUPPORTED, self.to_string(), None, None)
+            }
             SetOperationOrderBy => (
                 FEATURE_NOT_SUPPORTED,
                 self.to_string(),

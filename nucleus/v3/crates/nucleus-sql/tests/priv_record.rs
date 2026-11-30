@@ -29,6 +29,12 @@
 //! element cast to its array or an ANY operand's array (verdict C-2d's
 //! finding, the C-2d gate's A13 to A16 and the drafter's rows, observed on
 //! PG 17.11). The scalar forms and the §8 O-8 rows are here with them.
+//!
+//! Card C-2f (QUEUE rows C-2e-F1 and C-2e-F2; verdict C-2e's S1 to S3): the
+//! length node of a typed NULL cast to a typmod'd array, and of an outer cast
+//! over a common type with an unknown input; the clause of an INSERT's
+//! general VALUES source, read and called; and the record of an aggregate
+//! over a subquery with columns of its own.
 
 // Test code: its helpers may unwrap and panic (PLAN-v3 §6.1).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -81,6 +87,11 @@ const VARCHAR: Fun = (669, "varchar");
 const NUMERIC_LENGTH: Fun = (1703, "numeric");
 const INTERVAL: Fun = (1200, "interval");
 const TIMESTAMP: Fun = (1961, "timestamp");
+// `count("any")`, the count of an argument, where `COUNT` above is the
+// zero-argument `count()` that `count(*)` calls, and `max(text)`, the max of
+// a varchar argument converted to text (card C-2f).
+const COUNT_ANY: Fun = (2147, "count");
+const MAX_TEXT: Fun = (2129, "max");
 
 /// The schema a relation of §6 lives in.
 fn schema_of(name: &str) -> u64 {
@@ -1134,9 +1145,10 @@ fn t_priv_record() {
             &[("tv", Some(&[1]), None, None, false)],
             &[],
         ),
-        // A constant element's own coercion to the common typmod, inside the
-        // constructor: recorded, where the array's cast builds nothing, its
-        // typmod being the elements' (T-4's class: a control).
+        // An unknown element is coerced with no typmod, so the array is of
+        // none and its cast builds the length node: recorded (card C-2f,
+        // follow-up C-2e-F1; PG 17.11 casts the element inside the
+        // constructor, the same function).
         (
             "SELECT ARRAY[v, 'x']::varchar(3)[] FROM tv",
             &[("tv", Some(&[1]), None, None, false)],
@@ -1164,6 +1176,127 @@ fn t_priv_record() {
             "SELECT COALESCE(ARRAY[v], ARRAY['x'::varchar]) FROM tv",
             &[("tv", Some(&[1]), None, None, false)],
             &[],
+        ),
+        // Card C-2f, follow-up C-2e-F1 (verdict C-2e's S1 and S2; PG 17.11,
+        // the C-2e gate's `g2e.out` H23 to H28, N2, H01 to H08, H20, H21,
+        // and `g2e4.out` Q3 to Q5): a typed NULL cast to an array type with
+        // a typmod gets the element's length node, of the element type's
+        // row, which rule g records; the scalar typed NULL keeps none (H27).
+        // A common type with an unknown input has no typmod, so the outer
+        // cast builds the node, where the base gave the common type the known
+        // inputs' typmod and built none; and an unknown literal input is
+        // coerced with no typmod, so no length function is recorded for it
+        // (T-4: `SELECT COALESCE(v, 'abcdef') FROM tv` recorded `varchar` at
+        // the base). The functions are in order of first use, the outer
+        // cast's node before the comparison inside the construct.
+        ("SELECT NULL::varchar(2)[]", &[], &[VARCHAR]),
+        ("SELECT CAST(NULL AS varchar(3)[])", &[], &[VARCHAR]),
+        ("SELECT NULL::varchar[]::varchar(2)[]", &[], &[VARCHAR]),
+        (
+            "SELECT 1 FROM tv WHERE NULL::varchar(2)[] IS NULL",
+            &[("tv", Some(&[]), None, None, false)],
+            &[VARCHAR],
+        ),
+        ("SELECT NULL::numeric(3,1)[]", &[], &[NUMERIC_LENGTH]),
+        ("SELECT NULL::varchar(2)", &[], &[]),
+        (
+            "SELECT (CASE WHEN v = 'a' THEN v END)::varchar(3) FROM tv",
+            &[("tv", Some(&[1]), None, None, false)],
+            &[VARCHAR, TEXTEQ],
+        ),
+        (
+            "SELECT (CASE WHEN v = 'a' THEN v ELSE NULL END)::varchar(3) FROM tv",
+            &[("tv", Some(&[1]), None, None, false)],
+            &[VARCHAR, TEXTEQ],
+        ),
+        (
+            "SELECT x::varchar(3) FROM (SELECT v AS x FROM tv UNION SELECT NULL) s",
+            &[("tv", Some(&[1]), None, None, false)],
+            &[VARCHAR],
+        ),
+        (
+            "SELECT x::varchar(3)[] FROM (SELECT ARRAY[v, NULL] AS x FROM tv) s",
+            &[("tv", Some(&[1]), None, None, false)],
+            &[VARCHAR],
+        ),
+        (
+            "SELECT column1::varchar(3) FROM (VALUES ((SELECT v FROM tv LIMIT 1)), (NULL)) s",
+            &[("tv", Some(&[1]), None, None, false)],
+            &[VARCHAR, INT8],
+        ),
+        (
+            "SELECT GREATEST(v, NULL)::varchar(3) FROM tv",
+            &[("tv", Some(&[1]), None, None, false)],
+            &[VARCHAR],
+        ),
+        (
+            "SELECT COALESCE(v, 'abcdef') FROM tv",
+            &[("tv", Some(&[1]), None, None, false)],
+            &[],
+        ),
+        // Card C-2f, follow-up C-2e-F2 (verdict C-2e's S3; PG 17.11, the
+        // C-2e gate's `g2e.out` I01 to I03, I09 to I11): an INSERT's VALUES
+        // source with an ORDER BY, a LIMIT or an OFFSET is a general query,
+        // and what its clauses read and call is recorded: the target's entry
+        // first, in range-table order, then the clause's.
+        (
+            "INSERT INTO t(a) VALUES (21) ORDER BY (SELECT count(c) FROM t)",
+            &[
+                ("t", None, Some(&[1]), None, false),
+                ("t", Some(&[3]), None, None, false),
+            ],
+            &[COUNT_ANY],
+        ),
+        (
+            "INSERT INTO t(a) VALUES (3) LIMIT (SELECT count(c) FROM t)",
+            &[
+                ("t", None, Some(&[1]), None, false),
+                ("t", Some(&[3]), None, None, false),
+            ],
+            &[COUNT_ANY],
+        ),
+        (
+            "INSERT INTO t(a) VALUES (4) OFFSET (SELECT count(c) FROM t)",
+            &[
+                ("t", None, Some(&[1]), None, false),
+                ("t", Some(&[3]), None, None, false),
+            ],
+            &[COUNT_ANY],
+        ),
+        (
+            "INSERT INTO t(a) VALUES (9) ORDER BY (SELECT count(*) FROM u)",
+            &[
+                ("t", None, Some(&[1]), None, false),
+                ("u", Some(&[]), None, None, false),
+            ],
+            &[COUNT],
+        ),
+        (
+            "INSERT INTO t(a) VALUES (10) ORDER BY 1 + 1",
+            &[("t", None, Some(&[1]), None, false)],
+            &[INT4PL],
+        ),
+        (
+            "INSERT INTO t(a) VALUES (11) LIMIT 1 + 1",
+            &[("t", None, Some(&[1]), None, false)],
+            // `LIMIT 1 + 1` casts its int4 count to bigint through `int8(integer)`.
+            &[INT8, INT4PL],
+        ),
+        // Card C-2f, the sweep pilot's N-1 (D-11; PG 17.11,
+        // `C-2f-card/pg/c2f3.out` G01): the outer `count`'s level reads no
+        // column, the inner `max` reads `tv (v)`. XX000 at the base. The
+        // middle entry is the first binding's: §2.6's nesting check binds an
+        // aggregate's arguments twice (card C-2a), and the first binding's
+        // entry stays in the range table, read by nothing (ESCALATE, card
+        // C-2f: the card's row names two entries).
+        (
+            "SELECT count((SELECT max(v) FROM tv)) FROM tv",
+            &[
+                ("tv", Some(&[]), None, None, false),
+                ("tv", Some(&[]), None, None, false),
+                ("tv", Some(&[1]), None, None, false),
+            ],
+            &[COUNT_ANY, MAX_TEXT],
         ),
     ];
     // Every mismatch is reported, not the first alone.

@@ -1,6 +1,12 @@
 //! I-BIND-COMMON in double form (card C-2a; docs/C-2-binder.md §3.6): the
 //! doc's `statement` → outcome pairs for UNION, INTERSECT and EXCEPT, CASE,
 //! COALESCE, GREATEST, LEAST, VALUES and `ARRAY[…]`.
+//!
+//! Card C-2f (QUEUE row C-2e-F1; verdict C-2e's T-4): a common type's typmod
+//! is the one every input shares as coerced, an unknown input counting as
+//! none, and a VALUES column's is read over every row; the output types of
+//! 17.11's `C-2f-card/pg/c2f2.out` (y04 to y16) and T-4's literal forms
+//! (`g2e4.out` Q3 to Q5).
 
 mod support;
 
@@ -210,6 +216,79 @@ fn t_bind_common() {
         (
             "SELECT nullif(1, 2.5)",
             Expect::Outputs(&[("nullif", "numeric")]),
+        ),
+        // Card C-2f, follow-up C-2e-F1 (b) and T-4 (17.11, the output typmods
+        // y04 to y17 of `C-2f-card/pg/c2f2.out`): a common type's typmod is
+        // the one every input shares as coerced, an unknown input or one of
+        // another type counting as none (D-2), a CASE's implicit `ELSE NULL`
+        // being an unknown input (D-3), and a VALUES column's typmod is read
+        // over every row (D-4). At the base each of y04 to y08, y10 and y16
+        // was `character varying(3)` or `numeric(5,2)`, and y13 kept the
+        // timestamp's typmod.
+        (
+            "SELECT CASE WHEN i > 0 THEN v END AS x FROM tv",
+            Expect::Outputs(&[("x", "character varying")]),
+        ),
+        (
+            "SELECT CASE WHEN i > 0 THEN v ELSE 'abcdef' END AS x FROM tv",
+            Expect::Outputs(&[("x", "character varying")]),
+        ),
+        (
+            "SELECT COALESCE(v, 'abcdef') AS x FROM tv",
+            Expect::Outputs(&[("x", "character varying")]),
+        ),
+        (
+            "SELECT GREATEST(v, NULL) AS x FROM tv",
+            Expect::Outputs(&[("x", "character varying")]),
+        ),
+        (
+            "SELECT v AS x FROM tv UNION SELECT NULL",
+            Expect::Outputs(&[("x", "character varying")]),
+        ),
+        (
+            "SELECT v AS x FROM tv UNION SELECT v FROM tv",
+            Expect::Outputs(&[("x", "character varying(3)")]),
+        ),
+        (
+            "SELECT column1 AS x FROM (VALUES ((SELECT v FROM tv LIMIT 1)), (NULL)) s",
+            Expect::Outputs(&[("x", "character varying")]),
+        ),
+        (
+            "SELECT column1 AS x FROM (VALUES (NULL), ((SELECT v FROM tv LIMIT 1))) s",
+            Expect::Outputs(&[("x", "character varying")]),
+        ),
+        (
+            "SELECT column1 AS x FROM (VALUES ((SELECT v FROM tv LIMIT 1)), ((SELECT v FROM tv LIMIT 1))) s",
+            Expect::Outputs(&[("x", "character varying(3)")]),
+        ),
+        (
+            "SELECT CASE WHEN i > 0 THEN '2020-01-01'::timestamp(3) ELSE '2020-01-01'::timestamptz(3) END AS x FROM tv",
+            Expect::Outputs(&[("x", "timestamp with time zone")]),
+        ),
+        (
+            "SELECT CASE WHEN i > 0 THEN n ELSE i END AS x FROM tv",
+            Expect::Outputs(&[("x", "numeric")]),
+        ),
+        (
+            "SELECT n AS x FROM tv UNION SELECT NULL",
+            Expect::Outputs(&[("x", "numeric")]),
+        ),
+        // T-4's literal forms (verdict C-2e's T-4; 17.11 returns `abcdef`,
+        // the C-2e gate's `g2e4.out` Q3 to Q5): the unknown literal is
+        // coerced with no typmod, so no length node is built and the output
+        // is `character varying`. At the base each was `character varying(3)`
+        // with a node that fails at evaluation.
+        (
+            "SELECT COALESCE(NULL::varchar(3), 'abcdef')",
+            Expect::Outputs(&[("coalesce", "character varying")]),
+        ),
+        (
+            "SELECT CASE WHEN false THEN 'a'::varchar(3) ELSE 'abcdef' END",
+            Expect::Outputs(&[("case", "character varying")]),
+        ),
+        (
+            "SELECT 'a'::varchar(3) UNION ALL SELECT 'abcdef'",
+            Expect::Outputs(&[("varchar", "character varying")]),
         ),
     ]
     .into_iter()
