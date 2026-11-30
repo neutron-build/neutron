@@ -28,6 +28,14 @@
 //! gate's A13 to A16 and the drafter's rows, observed on PG 17.11), and a
 //! common type that coerces no typmod (the drafter's rows). e8's, A13e's and
 //! f8's 42501s are the doc's rule (§8 O-8), as P3g's is.
+//!
+//! Card C-2f (QUEUE rows C-2e-F1 to C-2e-F3; verdict C-2e's S1 to S3): a
+//! typed NULL cast to a typmod'd array, and a common type with an unknown
+//! input whose outer cast or assignment keeps its length node, denied under
+//! the element type's revoke; an INSERT's VALUES source with a clause, its
+//! reads and calls recorded; and the ORDER BY of a parenthesized SELECT,
+//! which reads the SELECT's input. H07's and H09's 42501s are §8 O-8's rule
+//! (card C-2f, T-2).
 
 // Test code: its helpers may unwrap and panic (PLAN-v3 §6.1).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -172,6 +180,34 @@ const INTERVAL_REVOKED: &[Change] = &[revoked("interval", &[1186, 23])];
 /// EXECUTE on `timestamp(timestamp without time zone, integer)` revoked from
 /// PUBLIC.
 const TIMESTAMP_REVOKED: &[Change] = &[revoked("timestamp", &[1114, 23])];
+/// EXECUTE on `int4pl(integer, integer)` revoked from PUBLIC (card C-2f,
+/// I10 and I11).
+const INT4PL_REVOKED: &[Change] = &[revoked("int4pl", &[INT4, INT4])];
+/// INSERT on `tv` granted to `r2`, with EXECUTE on `varchar(…)` revoked from
+/// PUBLIC: verdict C-2e's role `r2i` (card C-2f, HI1 and HI2; `r2` holds
+/// SELECT on every table of `public` and nothing else on `tv`).
+const R2_INSERT_ON_TV: &[Change] = &[
+    Change::GrantRelation {
+        role: "r2",
+        relation: "tv",
+        privilege: Privilege::Insert,
+    },
+    revoked("varchar", &[1043, 23, 16]),
+];
+/// The same with UPDATE on `tv` too (card C-2f, HI3).
+const R2_INSERT_UPDATE_ON_TV: &[Change] = &[
+    Change::GrantRelation {
+        role: "r2",
+        relation: "tv",
+        privilege: Privilege::Insert,
+    },
+    Change::GrantRelation {
+        role: "r2",
+        relation: "tv",
+        privilege: Privilege::Update,
+    },
+    revoked("varchar", &[1043, 23, 16]),
+];
 /// `REVOKE SELECT (a) ON pt FROM r1`.
 const REVOKE_SELECT_A: &[Change] = &[Change::RevokeRelation {
     role: "r1",
@@ -1723,6 +1759,368 @@ fn t_priv_check() {
                 Outcome::Denied("function", "timestamp"),
             )
         },
+        // Card C-2f, follow-up C-2e-F1 (a) (verdict C-2e's S1; PG 17.11, the
+        // C-2e gate's `g2e.out` H23 to H25, H27, H28): a typed NULL cast to an
+        // array type with a typmod gets the element's length node, and is
+        // denied under its function's revoke, where the base passed with no
+        // node; `numeric(numeric, integer)` likewise (N2). The scalar typed
+        // NULL keeps no node and runs (H27).
+        Case {
+            before: VARCHAR_REVOKED,
+            ..case(
+                "SELECT NULL::varchar(2)[]",
+                "r2",
+                "SELECT NULL::varchar(2)[]",
+                Outcome::Denied("function", "varchar"),
+            )
+        },
+        Case {
+            before: VARCHAR_REVOKED,
+            ..case(
+                "SELECT CAST(NULL AS varchar(3)[])",
+                "r2",
+                "SELECT CAST(NULL AS varchar(3)[])",
+                Outcome::Denied("function", "varchar"),
+            )
+        },
+        Case {
+            before: VARCHAR_REVOKED,
+            ..case(
+                "SELECT 1 FROM tv WHERE NULL::varchar(2)[] IS NULL",
+                "r2",
+                "SELECT 1 FROM tv WHERE NULL::varchar(2)[] IS NULL",
+                Outcome::Denied("function", "varchar"),
+            )
+        },
+        Case {
+            before: VARCHAR_REVOKED,
+            ..case(
+                "SELECT NULL::varchar[]::varchar(2)[]",
+                "r2",
+                "SELECT NULL::varchar[]::varchar(2)[]",
+                Outcome::Denied("function", "varchar"),
+            )
+        },
+        Case {
+            before: NUMERIC_LENGTH_REVOKED,
+            ..case(
+                "SELECT NULL::numeric(3,1)[]",
+                "r2",
+                "SELECT NULL::numeric(3,1)[]",
+                Outcome::Denied("function", "numeric"),
+            )
+        },
+        Case {
+            before: VARCHAR_REVOKED,
+            ..case("SELECT NULL::varchar(2)", "r2", "SELECT NULL::varchar(2)", runs)
+        },
+        // Card C-2f, follow-up C-2e-F1 (b) (verdict C-2e's S2; PG 17.11, the
+        // C-2e gate's `g2e.out` H01 to H13, H20, H21 and N3, `g2e2.out` A1
+        // and A2): a common type with an unknown input has no typmod, so the
+        // outer cast or assignment keeps its length node and is denied. Each
+        // of H01 to H21, HI1 to HI3 and N3 passed the base's check.
+        Case {
+            before: VARCHAR_REVOKED,
+            ..case(
+                "SELECT (CASE WHEN v = 'a' THEN v END)::varchar(3) FROM tv",
+                "r2",
+                "SELECT (CASE WHEN v = 'a' THEN v END)::varchar(3) FROM tv",
+                Outcome::Denied("function", "varchar"),
+            )
+        },
+        Case {
+            before: VARCHAR_REVOKED,
+            ..case(
+                "SELECT (CASE WHEN v = 'a' THEN v ELSE NULL END)::varchar(3) FROM tv",
+                "r2",
+                "SELECT (CASE WHEN v = 'a' THEN v ELSE NULL END)::varchar(3) FROM tv",
+                Outcome::Denied("function", "varchar"),
+            )
+        },
+        Case {
+            before: VARCHAR_REVOKED,
+            ..case(
+                "SELECT x::varchar(3) FROM (SELECT v AS x FROM tv UNION SELECT NULL) s",
+                "r2",
+                "SELECT x::varchar(3) FROM (SELECT v AS x FROM tv UNION SELECT NULL) s",
+                Outcome::Denied("function", "varchar"),
+            )
+        },
+        Case {
+            before: VARCHAR_REVOKED,
+            ..case(
+                "SELECT x::varchar(3)[] FROM (SELECT ARRAY[v, NULL] AS x FROM tv) s",
+                "r2",
+                "SELECT x::varchar(3)[] FROM (SELECT ARRAY[v, NULL] AS x FROM tv) s",
+                Outcome::Denied("function", "varchar"),
+            )
+        },
+        Case {
+            before: VARCHAR_REVOKED,
+            ..case(
+                "SELECT column1::varchar(3) FROM (VALUES ((SELECT v FROM tv LIMIT 1)), (NULL)) s",
+                "r2",
+                "SELECT column1::varchar(3) FROM (VALUES ((SELECT v FROM tv LIMIT 1)), (NULL)) s",
+                Outcome::Denied("function", "varchar"),
+            )
+        },
+        Case {
+            before: VARCHAR_REVOKED,
+            ..case(
+                "SELECT GREATEST(v, NULL)::varchar(3) FROM tv",
+                "r2",
+                "SELECT GREATEST(v, NULL)::varchar(3) FROM tv",
+                Outcome::Denied("function", "varchar"),
+            )
+        },
+        Case {
+            before: VARCHAR_REVOKED,
+            ..case(
+                "SELECT (SELECT ARRAY[v, NULL] FROM tv LIMIT 1)::varchar(3)[]",
+                "r2",
+                "SELECT (SELECT ARRAY[v, NULL] FROM tv LIMIT 1)::varchar(3)[]",
+                Outcome::Denied("function", "varchar"),
+            )
+        },
+        Case {
+            before: VARCHAR_REVOKED,
+            ..case(
+                "SELECT x::varchar(3) FROM (SELECT v AS x FROM tv UNION ALL SELECT NULL) s",
+                "r2",
+                "SELECT x::varchar(3) FROM (SELECT v AS x FROM tv UNION ALL SELECT NULL) s",
+                Outcome::Denied("function", "varchar"),
+            )
+        },
+        Case {
+            before: VARCHAR_REVOKED,
+            ..case(
+                "SELECT x::varchar(3)[] FROM (SELECT ARRAY[v] AS x FROM tv UNION SELECT NULL) s",
+                "r2",
+                "SELECT x::varchar(3)[] FROM (SELECT ARRAY[v] AS x FROM tv UNION SELECT NULL) s",
+                Outcome::Denied("function", "varchar"),
+            )
+        },
+        Case {
+            before: VARCHAR_REVOKED,
+            ..case(
+                "SELECT (CASE WHEN v = 'a' THEN ARRAY[v] END)::varchar(3)[] FROM tv",
+                "r2",
+                "SELECT (CASE WHEN v = 'a' THEN ARRAY[v] END)::varchar(3)[] FROM tv",
+                Outcome::Denied("function", "varchar"),
+            )
+        },
+        Case {
+            before: VARCHAR_REVOKED,
+            ..case(
+                "SELECT 1 FROM tv WHERE (CASE WHEN v = 'a' THEN v END)::varchar(3) IS NOT NULL",
+                "r2",
+                "SELECT 1 FROM tv WHERE (CASE WHEN v = 'a' THEN v END)::varchar(3) IS NOT NULL",
+                Outcome::Denied("function", "varchar"),
+            )
+        },
+        Case {
+            before: VARCHAR_REVOKED,
+            ..case(
+                "SELECT x::varchar(3) FROM (SELECT v AS x FROM tv INTERSECT SELECT NULL) s",
+                "r2",
+                "SELECT x::varchar(3) FROM (SELECT v AS x FROM tv INTERSECT SELECT NULL) s",
+                Outcome::Denied("function", "varchar"),
+            )
+        },
+        // The same as INSERT's and UPDATE's assignments to `tv.v`, as `r2`
+        // with INSERT on `tv` (verdict C-2e's `r2i`), and with UPDATE too.
+        Case {
+            before: R2_INSERT_ON_TV,
+            ..case(
+                "INSERT INTO tv(v) SELECT x FROM (SELECT v AS x FROM tv UNION SELECT NULL) s",
+                "r2",
+                "INSERT INTO tv(v) SELECT x FROM (SELECT v AS x FROM tv UNION SELECT NULL) s",
+                Outcome::Denied("function", "varchar"),
+            )
+        },
+        Case {
+            before: R2_INSERT_ON_TV,
+            ..case(
+                "INSERT INTO tv(v) SELECT CASE WHEN v = 'a' THEN v END FROM tv",
+                "r2",
+                "INSERT INTO tv(v) SELECT CASE WHEN v = 'a' THEN v END FROM tv",
+                Outcome::Denied("function", "varchar"),
+            )
+        },
+        Case {
+            before: R2_INSERT_UPDATE_ON_TV,
+            ..case(
+                "UPDATE tv SET v = CASE WHEN v = 'a' THEN v END",
+                "r2",
+                "UPDATE tv SET v = CASE WHEN v = 'a' THEN v END",
+                Outcome::Denied("function", "varchar"),
+            )
+        },
+        Case {
+            before: NUMERIC_LENGTH_REVOKED,
+            ..case(
+                "SELECT x::numeric(5,2) FROM (SELECT n AS x FROM tv UNION SELECT NULL) s",
+                "r2",
+                "SELECT x::numeric(5,2) FROM (SELECT n AS x FROM tv UNION SELECT NULL) s",
+                Outcome::Denied("function", "numeric"),
+            )
+        },
+        // C-2e-F1 (c): the "else −1" of an ARRAY's typmod, an element of
+        // another typmod making it none (17.11, `g2e2.out` A1, A2; the
+        // C-2e gate's mutant O5 passed both). Denied at the base too.
+        Case {
+            before: VARCHAR_REVOKED,
+            ..case(
+                "SELECT ARRAY[v, tx::varchar]::varchar(3)[] FROM tv",
+                "r2",
+                "SELECT ARRAY[v, tx::varchar]::varchar(3)[] FROM tv",
+                Outcome::Denied("function", "varchar"),
+            )
+        },
+        Case {
+            before: VARCHAR_REVOKED,
+            ..case(
+                "SELECT x::varchar(3)[] FROM (SELECT ARRAY[v, tx::varchar] AS x FROM tv) s",
+                "r2",
+                "SELECT x::varchar(3)[] FROM (SELECT ARRAY[v, tx::varchar] AS x FROM tv) s",
+                Outcome::Denied("function", "varchar"),
+            )
+        },
+        // The controls (17.11, `g2e.out` H14, H16, H22): every input is of
+        // one typmod, so no node and no function. T-4's literal forms, whose
+        // unknown input now coerces with no typmod, are `t_bind_common`'s
+        // rows, by their output type (17.11 returns `abcdef`, `g2e4.out` Q3
+        // to Q5).
+        Case {
+            before: VARCHAR_REVOKED,
+            ..case(
+                "SELECT x::varchar(3) FROM (SELECT v AS x FROM tv UNION SELECT v FROM tv) s",
+                "r2",
+                "SELECT x::varchar(3) FROM (SELECT v AS x FROM tv UNION SELECT v FROM tv) s",
+                runs,
+            )
+        },
+        Case {
+            before: VARCHAR_REVOKED,
+            ..case(
+                "SELECT x::varchar(3) FROM (SELECT v AS x FROM tv UNION SELECT NULL::varchar(3)) s",
+                "r2",
+                "SELECT x::varchar(3) FROM (SELECT v AS x FROM tv UNION SELECT NULL::varchar(3)) s",
+                runs,
+            )
+        },
+        Case {
+            before: VARCHAR_REVOKED,
+            ..case(
+                "SELECT GREATEST(v, v)::varchar(3) FROM tv",
+                "r2",
+                "SELECT GREATEST(v, v)::varchar(3) FROM tv",
+                runs,
+            )
+        },
+        // §8 O-8's kind, new with C-2e-F1 (b) (card C-2f, T-2): PG 17.11 runs
+        // both (`g2e.out` H07, which its planner folds, and H09, whose cast
+        // it applies to the elements inside the constructor, the NULL
+        // folded); here the common type has no typmod, the node is built, and
+        // §5.1's record holds its function, which denies the pair.
+        Case {
+            before: VARCHAR_REVOKED,
+            ..case(
+                "O-8: SELECT COALESCE(v, NULL)::varchar(3) FROM tv",
+                "r2",
+                "SELECT COALESCE(v, NULL)::varchar(3) FROM tv",
+                Outcome::Denied("function", "varchar"),
+            )
+        },
+        Case {
+            before: VARCHAR_REVOKED,
+            ..case(
+                "O-8: SELECT ARRAY[v, NULL]::varchar(3)[] FROM tv",
+                "r2",
+                "SELECT ARRAY[v, NULL]::varchar(3)[] FROM tv",
+                Outcome::Denied("function", "varchar"),
+            )
+        },
+        // Card C-2f, follow-up C-2e-F2 (verdict C-2e's S3; PG 17.11, the C-2e
+        // gate's `g2e.out` I01 to I03, I05, I06, I09 to I11): an INSERT's
+        // VALUES source with an ORDER BY, a LIMIT or an OFFSET is a general
+        // query, its clauses bound and recorded, so what they read and call
+        // is checked. Each of I01 to I03, I09 to I11 passed the base's check,
+        // which held no clause. I04 (`… VALUES (5) FETCH FIRST (SELECT
+        // count(c) FROM t) ROWS ONLY`) is not a row: the pin's parser takes a
+        // literal only as FETCH's count and refuses the statement with 42601
+        // before the binder, at the base and here (card C-2f, Work 0).
+        Case {
+            ..case(
+                "INSERT INTO t(a) VALUES (21) ORDER BY (SELECT count(c) FROM t)",
+                "r6",
+                "INSERT INTO t(a) VALUES (21) ORDER BY (SELECT count(c) FROM t)",
+                Outcome::Denied("table", "t"),
+            )
+        },
+        Case {
+            ..case(
+                "INSERT INTO t(a) VALUES (3) LIMIT (SELECT count(c) FROM t)",
+                "r6",
+                "INSERT INTO t(a) VALUES (3) LIMIT (SELECT count(c) FROM t)",
+                Outcome::Denied("table", "t"),
+            )
+        },
+        Case {
+            ..case(
+                "INSERT INTO t(a) VALUES (4) OFFSET (SELECT count(c) FROM t)",
+                "r6",
+                "INSERT INTO t(a) VALUES (4) OFFSET (SELECT count(c) FROM t)",
+                Outcome::Denied("table", "t"),
+            )
+        },
+        Case {
+            ..case(
+                "INSERT INTO t(a) VALUES (9) ORDER BY (SELECT count(*) FROM u)",
+                "r6",
+                "INSERT INTO t(a) VALUES (9) ORDER BY (SELECT count(*) FROM u)",
+                Outcome::Denied("table", "u"),
+            )
+        },
+        Case {
+            before: INT4PL_REVOKED,
+            ..case(
+                "INSERT INTO t(a) VALUES (10) ORDER BY 1 + 1",
+                "r6",
+                "INSERT INTO t(a) VALUES (10) ORDER BY 1 + 1",
+                Outcome::Denied("function", "int4pl"),
+            )
+        },
+        Case {
+            before: INT4PL_REVOKED,
+            ..case(
+                "INSERT INTO t(a) VALUES (11) LIMIT 1 + 1",
+                "r6",
+                "INSERT INTO t(a) VALUES (11) LIMIT 1 + 1",
+                Outcome::Denied("function", "int4pl"),
+            )
+        },
+        // The controls: a VALUES source with no clause, and one with a sort
+        // key that reads nothing (I05, I06).
+        case("INSERT INTO t(a) VALUES (6)", "r6", "INSERT INTO t(a) VALUES (6)", runs),
+        case(
+            "INSERT INTO t(a) VALUES (7) ORDER BY 1",
+            "r6",
+            "INSERT INTO t(a) VALUES (7) ORDER BY 1",
+            runs,
+        ),
+        // Card C-2f, follow-up C-2e-F3 (D-9 (a); the C-2f gate's `gate2.out`
+        // Y01, Y02): an ORDER BY over a parenthesized SELECT is the SELECT's
+        // own and reads its input, which is recorded. As `r1`, which holds
+        // SELECT on `pt (a)` alone, `ORDER BY b` over `(SELECT a FROM pt)` is
+        // denied for the table (42703 at the base), and `ORDER BY a` runs.
+        case(
+            "(SELECT a FROM pt) ORDER BY b",
+            "r1",
+            "(SELECT a FROM pt) ORDER BY b",
+            Outcome::Denied("table", "pt"),
+        ),
+        case("(SELECT a FROM pt) ORDER BY a", "r1", "(SELECT a FROM pt) ORDER BY a", runs),
     ]
     .into();
     // Every mismatch is reported, not the first alone.
