@@ -7,7 +7,9 @@
 //! takes the type (§3.3); a cast is allowed exactly as the `pg_cast` rows
 //! and the I/O rule of §3.4 say in its context; and a value of the target
 //! type with another typmod gets a length-coercion node, built and never
-//! evaluated (§3.4, card C-2-SPEC-2's ruling E-4).
+//! evaluated (§3.4, card C-2-SPEC-2's ruling E-4): of an array type, the
+//! element type's length coercion over each element (card C-2e, follow-up
+//! C-2d-F1).
 
 use crate::bind::{Binder, not_supported};
 use crate::catalog::{CastContext, PgType};
@@ -194,12 +196,16 @@ pub(crate) fn coerce(
     if ctx == CoercionContext::Explicit && types::array_of(expr.ty.oid) == Some(target.oid) {
         let elem_type = PgType::bare(expr.ty.oid);
         let elem = same_type(b, expr, elem_type, ctx)?;
-        return Ok(Expr::node(
+        // The array is built of no typmod, whatever its element's (PG17's path
+        // is an I/O conversion, `CoerceViaIO`, of none), and takes the typmod
+        // step like any value of the target type (card C-2e, follow-up C-2d-F1).
+        let array = Expr::node(
             PgType::bare(target.oid),
             Head::Array,
             vec![elem],
             Vec::new(),
-        ));
+        );
+        return same_type(b, array, target, ctx);
     }
     let from = expr.ty.oid;
     match method(b, from, target.oid, ctx) {
@@ -219,7 +225,10 @@ pub(crate) fn coerce(
 /// §3.4's typmod step for a value already of the target type: another typmod
 /// than the target's gets a length-coercion node, the row's function applied
 /// to the value, the target typmod and, when the function takes a third,
-/// the explicit flag.
+/// the explicit flag. Of an array target the row is the element type's
+/// same-type row, and the function is applied to each element (PG17
+/// `coerce_type_typmod` through `find_typmod_coercion_function`, which turns
+/// to the element type for a true array type; card C-2e, follow-up C-2d-F1).
 fn same_type(
     b: &Binder<'_>,
     mut expr: Expr,
@@ -233,15 +242,18 @@ fn same_type(
         expr.ty = target;
         return Ok(expr);
     }
-    match b.cat.cast(target.oid, target.oid) {
+    // An array type has no same-type row of its own: the row is its element's.
+    let row_oid = types::array_element(target.oid).unwrap_or(target.oid);
+    match b.cat.cast(row_oid, row_oid) {
         Some(row) => {
             let Some(function) = row.function else {
                 // No length function: the typmod is the type's alone.
                 expr.ty = target;
                 return Ok(expr);
             };
-            // Among §3.1's same-type rows only varchar's function takes a third argument.
-            let explicit = ctx == CoercionContext::Explicit && target.oid == types::VARCHAR;
+            // Among §3.1's same-type rows only varchar's function takes a third argument;
+            // of an array target the row and the flag are the element type's.
+            let explicit = ctx == CoercionContext::Explicit && row_oid == types::VARCHAR;
             let head = Head::LengthCoercion { function, explicit };
             Ok(Expr::node(target, head, vec![expr], Vec::new()))
         }

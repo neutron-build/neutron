@@ -2,9 +2,12 @@
 //! §3.7 and §3.8): a table of the doc's `statement` → outcome pairs, each
 //! run as `postgres` with the default path. §3.4's length coercions are
 //! checked as their node (function, target typmod as PG17 encodes it,
-//! explicit flag); the three `PREPARE` statements are checked by binding the
-//! statement each prepares, since preparing is binding. Their values are not
-//! this card's (doc §7).
+//! explicit flag), an array type's per element as one node over the array
+//! (card C-2e, follow-up C-2d-F1); the three `PREPARE` statements are
+//! checked by binding the statement each prepares, since preparing is
+//! binding. Their values are not this card's (doc §7). A coerced ANY/ALL or
+//! `IN` subquery operand's three output lists are asserted to be one (card
+//! C-2e, follow-up C-2d-F2).
 
 mod support;
 
@@ -261,6 +264,13 @@ fn t_bind_types() {
             "INTERVAL(7) precision reduced to maximum allowed, 6",
             "interval year to month(6)",
         ),
+        // An array type takes its element's WARNING, as its `typmodin` is the
+        // element type's (card C-2e, D-1; 17.11, `C-2e-card/pg/c2e3.out`, g13).
+        (
+            "SELECT '{2020-01-01 00:00:00}'::timestamp(9)[]",
+            "TIMESTAMP(9) precision reduced to maximum allowed, 6",
+            "timestamp without time zone[]",
+        ),
     ] {
         let s = bind(&c, "postgres", DEFAULT_PATH, sql).unwrap();
         assert_eq!(s.notices.len(), 1, "{sql}");
@@ -272,6 +282,16 @@ fn t_bind_types() {
             nucleus_sql::Severity::Warning
         ));
     }
+    // The array type's typmod is its element's, 6 here; `format_type` prints
+    // no array typmod (card C-2e, D-1 and T-9).
+    let s = bind(
+        &c,
+        "postgres",
+        DEFAULT_PATH,
+        "SELECT '{2020-01-01 00:00:00}'::timestamp(9)[]",
+    )
+    .unwrap();
+    assert_eq!(s.query.as_ref().unwrap().outputs[0].r#type.typmod, 6);
 
     // §3.4: the length-coercion nodes.
     fn node(s: &nucleus_sql::BoundStatement) -> (&Head, &nucleus_sql::Expr) {
@@ -391,6 +411,259 @@ fn t_bind_types() {
     .unwrap();
     assert!(s.notices.is_empty(), "{:?}", s.notices);
     assert_eq!(s.query.as_ref().unwrap().outputs[0].r#type.typmod, -1);
+
+    // §3.4's length coercion of an array type (card C-2e, follow-up C-2d-F1;
+    // 17.11, `C-2e-card/pg/c2e.out`, e6 to e14 and e29 to e36): one node
+    // over the array value stands for the per-element call, with the element
+    // type's same-type row's function and `explicit` as the scalar rule gives
+    // it for the element type (PG17 `coerce_type_typmod` through
+    // `find_typmod_coercion_function`, which turns to the element type for a
+    // true array type, and `build_coercion_expression`). The node's type is
+    // the target array type, whose typmod is its element's
+    // (`typenameTypeIdAndMod`). An `ARRAY[…]` carries the typmod its
+    // elements share (PG17 `exprTypmod`), so a cast to its own typmod builds
+    // nothing; an array made of one element by `x::T[]` carries none (PG17's
+    // `CoerceViaIO`), so it takes the node although its element is of the
+    // target's typmod.
+    #[derive(Debug, Clone, Copy)]
+    enum First {
+        /// A length coercion: its function's name and its `explicit` flag.
+        Length {
+            /// The function's name.
+            function: &'static str,
+            /// The `explicit` flag.
+            explicit: bool,
+        },
+        /// An array constructor.
+        Array,
+    }
+    // A row is the statement, what the first expression is (the select
+    // list's, or the VALUES row's), the node's typmod and its argument's
+    // (OID, typmod), `None` where the row does not read the argument.
+    for (sql, first, typmod, argument) in [
+        (
+            "SELECT ARRAY[v]::varchar(2)[] FROM tv",
+            First::Length {
+                function: "varchar",
+                explicit: true,
+            },
+            6,
+            Some((1015, 7)),
+        ),
+        (
+            "SELECT '{abc}'::varchar(2)[]",
+            First::Length {
+                function: "varchar",
+                explicit: true,
+            },
+            6,
+            Some((1015, -1)),
+        ),
+        (
+            "SELECT ARRAY['abc']::varchar(2)[]",
+            First::Length {
+                function: "varchar",
+                explicit: true,
+            },
+            6,
+            Some((1015, -1)),
+        ),
+        (
+            "SELECT v::varchar(2)[] FROM tv",
+            First::Length {
+                function: "varchar",
+                explicit: true,
+            },
+            6,
+            Some((1015, -1)),
+        ),
+        (
+            "SELECT v::varchar(3)[] FROM tv",
+            First::Length {
+                function: "varchar",
+                explicit: true,
+            },
+            7,
+            Some((1015, -1)),
+        ),
+        (
+            "SELECT ARRAY[i]::varchar(2)[] FROM tv",
+            First::Length {
+                function: "varchar",
+                explicit: true,
+            },
+            6,
+            Some((1015, -1)),
+        ),
+        (
+            "SELECT ARRAY[n]::numeric(3,1)[] FROM tv",
+            First::Length {
+                function: "numeric",
+                explicit: false,
+            },
+            196613,
+            Some((1231, 327686)),
+        ),
+        (
+            "SELECT '{1.0}'::numeric(3,1)[]",
+            First::Length {
+                function: "numeric",
+                explicit: false,
+            },
+            196613,
+            Some((1231, -1)),
+        ),
+        (
+            "SELECT ARRAY['1 day 01:02:03.456'::interval]::interval(1)[]",
+            First::Length {
+                function: "interval",
+                explicit: false,
+            },
+            2147418113,
+            Some((1187, -1)),
+        ),
+        (
+            "SELECT ARRAY['2020-01-01 01:02:03.456'::timestamp]::timestamp(0)[]",
+            First::Length {
+                function: "timestamp",
+                explicit: false,
+            },
+            0,
+            Some((1115, -1)),
+        ),
+        (
+            "SELECT ARRAY[v]::varchar(3)[] FROM tv",
+            First::Array,
+            7,
+            Some((1043, 7)),
+        ),
+        (
+            "SELECT ARRAY[n]::numeric(5,2)[] FROM tv",
+            First::Array,
+            327686,
+            Some((1700, 327686)),
+        ),
+        (
+            "SELECT ARRAY['1 day'::interval(1)]::interval(1)[]",
+            First::Array,
+            2147418113,
+            Some((1186, 2147418113)),
+        ),
+        ("SELECT ARRAY[v] FROM tv", First::Array, 7, None),
+        ("SELECT ARRAY[i] FROM tv", First::Array, -1, None),
+        ("SELECT ARRAY['x']", First::Array, -1, None),
+        ("SELECT v::varchar[] FROM tv", First::Array, -1, None),
+    ] {
+        let s = bind(&c, "postgres", DEFAULT_PATH, sql).unwrap();
+        // The select list's first expression, or the VALUES row's first.
+        let expr = match &s.query.as_ref().unwrap().body {
+            SetExpr::Select(select) => &select.select_list[0].expr,
+            SetExpr::Values(values) => &values.rows[0][0],
+            body => panic!("{sql}: {body:?}"),
+        };
+        let Some(argument_expr) = expr.args.first() else {
+            panic!("{sql}: no argument")
+        };
+        let found_argument = Some((argument_expr.ty.oid, argument_expr.ty.typmod));
+        match (first, &expr.head) {
+            (
+                First::Length { function, explicit },
+                Head::LengthCoercion {
+                    function: found,
+                    explicit: found_explicit,
+                },
+            ) => {
+                assert_eq!(found.name, function, "{sql}: the function");
+                assert_eq!(*found_explicit, explicit, "{sql}: the explicit flag");
+            }
+            (First::Array, Head::Array) => {}
+            (first, head) => panic!("{sql}: expected {first:?}, found {head:?}"),
+        }
+        assert_eq!(expr.ty.typmod, typmod, "{sql}: the node's typmod");
+        if let Some(argument) = argument {
+            assert_eq!(
+                found_argument,
+                Some(argument),
+                "{sql}: the argument's (OID, typmod)"
+            );
+        }
+    }
+
+    // A coerced ANY/ALL or `IN` subquery operand (card C-2e, follow-up
+    // C-2d-F2; the C-2d gate's `probe/tip.out`, P3e and A19): the output
+    // takes the operator's type inside the subquery's query, and the three
+    // output lists are one: the subquery's, its query's, and the body's own
+    // (a SELECT's or a VALUES list's, or through parentheses and a set
+    // operation's first operand). The body's rule names the bare type, as
+    // `numeric` and not `numeric(5,2)`, where no cast is needed.
+    let body_types = |query: &nucleus_sql::BoundQuery| -> Vec<nucleus_sql::PgType> {
+        let mut body = &query.body;
+        loop {
+            match body {
+                SetExpr::Select(select) => {
+                    return select.outputs.iter().map(|o| o.r#type).collect();
+                }
+                SetExpr::Values(values) => {
+                    return values.outputs.iter().map(|o| o.r#type).collect();
+                }
+                SetExpr::Query(inner) => body = &inner.body,
+                SetExpr::SetOperation { first, .. } => body = first,
+            }
+        }
+    };
+    for sql in [
+        "SELECT 1 FROM tv WHERE n = ANY (SELECT i FROM tv)",
+        "SELECT 1 FROM tv WHERE n IN (SELECT i FROM tv)",
+        "SELECT 1 FROM tv WHERE n NOT IN (SELECT i FROM tv)",
+        "SELECT 1 FROM tv WHERE n = ANY (SELECT i FROM tv ORDER BY 1 LIMIT 1)",
+        "SELECT 1 FROM tv WHERE n IN ((SELECT i FROM tv))",
+        "SELECT 1 FROM tv WHERE n IN (SELECT i FROM tv UNION SELECT i FROM tv)",
+        "SELECT 1 FROM tv WHERE n IN (VALUES (1), (2))",
+        "SELECT 1 FROM tv WHERE n > ANY (SELECT i FROM tv GROUP BY i)",
+        "SELECT 1 FROM tv WHERE i = ANY (SELECT n FROM tv)",
+        "SELECT 1 FROM tv WHERE n = ANY (SELECT n FROM tv)",
+    ] {
+        let s = bind(&c, "postgres", DEFAULT_PATH, sql).unwrap();
+        let SetExpr::Select(select) = &s.query.as_ref().unwrap().body else {
+            panic!("{sql}")
+        };
+        let Some(where_clause) = &select.where_clause else {
+            panic!("{sql}: no WHERE clause")
+        };
+        // The WHERE clause's expression subquery, the innermost node first.
+        let mut found = None;
+        let mut stack = vec![where_clause];
+        while found.is_none()
+            && let Some(expr) = stack.pop()
+        {
+            found = expr.subqueries().first();
+            if found.is_none() {
+                stack.extend(&expr.args);
+            }
+        }
+        let Some(subquery) = found else {
+            panic!("{sql}: no expression subquery")
+        };
+        let types = |outputs: &[nucleus_sql::OutputColumn]| {
+            outputs
+                .iter()
+                .map(|o| (o.r#type.oid, o.r#type.typmod))
+                .collect::<Vec<_>>()
+        };
+        let lists = vec![
+            types(&subquery.outputs),
+            types(&subquery.query.outputs),
+            body_types(&subquery.query)
+                .into_iter()
+                .map(|t| (t.oid, t.typmod))
+                .collect(),
+        ];
+        assert_eq!(
+            lists,
+            vec![vec![(1700, -1)]; 3],
+            "{sql}: the three output lists"
+        );
+    }
 
     // The three PREPARE statements: the statement each prepares binds.
     for sql in [

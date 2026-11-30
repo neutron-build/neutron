@@ -23,6 +23,12 @@
 //! R6, P3e, R1, P3f and P3g, observed on PG 17.11). The lock under a DML
 //! join's ON and the lone parenthesized locking shapes have their records
 //! here too, for the gate's mutants Y4 and Y1.
+//!
+//! Card C-2e (QUEUE row C-2d-F1) made the binder keep one more: the length
+//! coercion of an array type's elements, in a cast, a typed constant, an
+//! element cast to its array or an ANY operand's array (verdict C-2d's
+//! finding, the C-2d gate's A13 to A16 and the drafter's rows, observed on
+//! PG 17.11). The scalar forms and the §8 O-8 rows are here with them.
 
 // Test code: its helpers may unwrap and panic (PLAN-v3 §6.1).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -65,6 +71,16 @@ const MAX: Fun = (2116, "max");
 const TEXTCAT: Fun = (1258, "textcat");
 const F1: Fun = (61_000, "f1");
 const TEXTEQ: Fun = (67, "texteq");
+// The length functions of §3.1's same-type rows, as a 42501 names them
+// (card C-2e, QUEUE row C-2d-F1): `varchar(character varying, integer,
+// boolean)`, `numeric(numeric, integer)`, `interval(interval, integer)` and
+// `timestamp(timestamp without time zone, integer)`. The second is not
+// `NUMERIC` above, `numeric(integer)`, the cast of an integer, which shares
+// its name.
+const VARCHAR: Fun = (669, "varchar");
+const NUMERIC_LENGTH: Fun = (1703, "numeric");
+const INTERVAL: Fun = (1200, "interval");
+const TIMESTAMP: Fun = (1961, "timestamp");
 
 /// The schema a relation of §6 lives in.
 fn schema_of(name: &str) -> u64 {
@@ -966,6 +982,188 @@ fn t_priv_record() {
             "SELECT 1 FROM t WHERE c = ANY (ARRAY[a])",
             &[("t", Some(&[1, 3]), None, None, false)],
             &[INT84EQ],
+        ),
+        // Card C-2e, follow-up C-2d-F1 (verdict C-2d's finding; the C-2d
+        // gate's A13 to A16, `pg/g2d.out` and `g2d2.out`, and the drafter's
+        // `C-2e-card/pg/c2e.out` to `c2e6.out`, observed on PG 17.11): a
+        // cast, a typed constant, an element cast to its array or an ANY
+        // operand's array, to an array type with another typmod, keeps the
+        // length coercion of the element type: §3.4's node over the array
+        // value, with the element type's same-type row's function, which
+        // §5.1's rule g records. The record is the same for every role; the
+        // check of each is in `t_priv_check`.
+        (
+            "SELECT ARRAY[v]::varchar(2)[] FROM tv",
+            &[("tv", Some(&[1]), None, None, false)],
+            &[VARCHAR],
+        ),
+        (
+            "SELECT CAST(ARRAY[v] AS varchar(2)[]) FROM tv",
+            &[("tv", Some(&[1]), None, None, false)],
+            &[VARCHAR],
+        ),
+        (
+            "SELECT 1 FROM tv WHERE ARRAY[v]::varchar(2)[] IS NOT NULL",
+            &[("tv", Some(&[1]), None, None, false)],
+            &[VARCHAR],
+        ),
+        ("SELECT ARRAY['abc']::varchar(2)[]", &[], &[VARCHAR]),
+        ("SELECT '{abc}'::varchar(2)[]", &[], &[VARCHAR]),
+        ("SELECT ARRAY['abc']::varchar(3)[]", &[], &[VARCHAR]),
+        ("SELECT '{abc}'::varchar(3)[]", &[], &[VARCHAR]),
+        (
+            "SELECT v::varchar(2)[] FROM tv",
+            &[("tv", Some(&[1]), None, None, false)],
+            &[VARCHAR],
+        ),
+        (
+            "SELECT v::varchar(3)[] FROM tv",
+            &[("tv", Some(&[1]), None, None, false)],
+            &[VARCHAR],
+        ),
+        (
+            "SELECT ARRAY[i]::varchar(2)[] FROM tv",
+            &[("tv", Some(&[3]), None, None, false)],
+            &[VARCHAR],
+        ),
+        (
+            "SELECT 1 FROM tv ORDER BY ARRAY[v]::varchar(2)[]",
+            &[("tv", Some(&[1]), None, None, false)],
+            &[VARCHAR],
+        ),
+        // The array's own cast, written in an ANY operand: beside the
+        // operator's function.
+        (
+            "SELECT 1 FROM tv WHERE v = ANY (ARRAY[v]::varchar(2)[])",
+            &[("tv", Some(&[1]), None, None, false)],
+            &[TEXTEQ, VARCHAR],
+        ),
+        ("VALUES ('{abc}'::varchar(2)[])", &[], &[VARCHAR]),
+        (
+            "SELECT ARRAY[n]::numeric(3,1)[] FROM tv",
+            &[("tv", Some(&[2]), None, None, false)],
+            &[NUMERIC_LENGTH],
+        ),
+        ("SELECT '{1.0}'::numeric(3,1)[]", &[], &[NUMERIC_LENGTH]),
+        (
+            "SELECT ARRAY['1 day 01:02:03.456'::interval]::interval(1)[]",
+            &[],
+            &[INTERVAL],
+        ),
+        ("SELECT '{1 day}'::interval(1)[]", &[], &[INTERVAL]),
+        (
+            "SELECT ARRAY['2020-01-01 01:02:03.456'::timestamp]::timestamp(0)[]",
+            &[],
+            &[TIMESTAMP],
+        ),
+        (
+            "SELECT '{2020-01-01 00:00:00}'::timestamp(0)[]",
+            &[],
+            &[TIMESTAMP],
+        ),
+        // The controls: the target's typmod is the array's own, as PG17
+        // `exprTypmod` reads an `ARRAY[…]`, or there is none, so
+        // `coerce_type_typmod` builds nothing: no node and no function.
+        (
+            "SELECT ARRAY[v]::varchar(3)[] FROM tv",
+            &[("tv", Some(&[1]), None, None, false)],
+            &[],
+        ),
+        (
+            "SELECT ARRAY[v]::varchar[] FROM tv",
+            &[("tv", Some(&[1]), None, None, false)],
+            &[],
+        ),
+        (
+            "SELECT COALESCE(ARRAY[v], ARRAY[v])::varchar(3)[] FROM tv",
+            &[("tv", Some(&[1]), None, None, false)],
+            &[],
+        ),
+        (
+            "SELECT ARRAY[n]::numeric(5,2)[] FROM tv",
+            &[("tv", Some(&[2]), None, None, false)],
+            &[],
+        ),
+        (
+            "SELECT ARRAY['1 day'::interval(1)]::interval(1)[]",
+            &[],
+            &[],
+        ),
+        // An element cast to an array of no typmod (PG17's I/O conversion).
+        (
+            "SELECT v::varchar[] FROM tv",
+            &[("tv", Some(&[1]), None, None, false)],
+            &[],
+        ),
+        // §8 O-8's kind, as P3g's: PG 17.11 leaves no call in its plan of
+        // either, the first a coercion to a looser typmod, the second an
+        // output its plan drops. §5.1's record holds the call.
+        (
+            "SELECT ARRAY[v]::varchar(5)[] FROM tv",
+            &[("tv", Some(&[1]), None, None, false)],
+            &[VARCHAR],
+        ),
+        (
+            "SELECT 1 FROM (SELECT ARRAY[v]::varchar(2)[] FROM tv) s",
+            &[("tv", Some(&[1]), None, None, false)],
+            &[VARCHAR],
+        ),
+        // The scalar forms: the controls, as at the base.
+        (
+            "SELECT v::varchar(2) FROM tv",
+            &[("tv", Some(&[1]), None, None, false)],
+            &[VARCHAR],
+        ),
+        (
+            "SELECT n::numeric(3,1) FROM tv",
+            &[("tv", Some(&[2]), None, None, false)],
+            &[NUMERIC_LENGTH],
+        ),
+        (
+            "SELECT ('1 day 01:02:03.456'::interval)::interval(1)",
+            &[],
+            &[INTERVAL],
+        ),
+        (
+            "SELECT v::varchar(5) FROM tv",
+            &[("tv", Some(&[1]), None, None, false)],
+            &[VARCHAR],
+        ),
+        (
+            "SELECT v::varchar(3) FROM tv",
+            &[("tv", Some(&[1]), None, None, false)],
+            &[],
+        ),
+        // A constant element's own coercion to the common typmod, inside the
+        // constructor: recorded, where the array's cast builds nothing, its
+        // typmod being the elements' (T-4's class: a control).
+        (
+            "SELECT ARRAY[v, 'x']::varchar(3)[] FROM tv",
+            &[("tv", Some(&[1]), None, None, false)],
+            &[VARCHAR],
+        ),
+        // A common type whose inputs differ in typmod only is of no typmod
+        // (PG17 `select_common_typmod`), so no input is coerced and no length
+        // function is recorded (the drafter's j1, j3, h1 and h2).
+        (
+            "SELECT COALESCE(v, 'q'::varchar) FROM tv",
+            &[("tv", Some(&[1]), None, None, false)],
+            &[],
+        ),
+        (
+            "SELECT v FROM tv UNION SELECT 'q'::varchar",
+            &[("tv", Some(&[1]), None, None, false)],
+            &[],
+        ),
+        (
+            "SELECT ARRAY[v] FROM tv UNION SELECT ARRAY['x'::varchar]",
+            &[("tv", Some(&[1]), None, None, false)],
+            &[],
+        ),
+        (
+            "SELECT COALESCE(ARRAY[v], ARRAY['x'::varchar]) FROM tv",
+            &[("tv", Some(&[1]), None, None, false)],
+            &[],
         ),
     ];
     // Every mismatch is reported, not the first alone.

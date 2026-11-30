@@ -355,7 +355,9 @@ pub enum Head {
     /// A length coercion of its argument (§3.4): the target type's
     /// same-type `pg_cast` row's function, applied to the value, the target
     /// typmod (the node's type's) and, when the function takes a third,
-    /// `explicit`. Never evaluated at binding.
+    /// `explicit`. Never evaluated at binding. Of an array type the row is
+    /// the element type's and the function is applied to each element of the
+    /// argument (card C-2e, follow-up C-2d-F1).
     LengthCoercion {
         /// The function, by id and name.
         function: crate::catalog::FuncRef,
@@ -412,7 +414,10 @@ pub enum Head {
     },
     /// A scalar subquery. Subqueries: one.
     ScalarSubquery,
-    /// An array constructor; the node's type is the array type.
+    /// An array constructor; the node's type is the array type. A constructor's
+    /// carries the typmod its elements share when they all do (PG17
+    /// `exprTypmod`); an array made of one element by `x::T[]` carries none
+    /// (card C-2e, follow-up C-2d-F1).
     Array,
 }
 

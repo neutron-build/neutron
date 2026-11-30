@@ -28,7 +28,7 @@ use crate::bind::coerce::{self, Context, Failure};
 use crate::bind::common::common_type;
 use crate::bind::{
     Barrier, Binder, ColumnSource, Item, JoinColumn, Level, MergedColumn, MergedRead, NamedInput,
-    not_supported,
+    OrderRefusal, not_supported,
 };
 use crate::catalog::{PgType, RelationKind};
 use crate::error::BindError;
@@ -224,9 +224,14 @@ impl Binder<'_> {
     /// Bind a query (docs/C-2-binder.md §4's queries).
     pub(crate) fn bind_query(&mut self, query: &Query) -> Result<BoundQuery, BindError> {
         // A query of its own resolves its outputs' unknowns, whatever its neighbour is.
+        // It binds without the refusal an enclosing ORDER BY expression carries: a
+        // subquery of that expression is any other query, and its aggregates are its own
+        // (card C-2e, follow-up C-2d-F3).
         let saved = self.resolve_unknowns;
+        let saved_refusal = self.order_refusal.take();
         self.resolve_unknowns = true;
         let bound = self.bind_query_inner(query);
+        self.order_refusal = saved_refusal;
         self.resolve_unknowns = saved;
         bound
     }
@@ -358,8 +363,12 @@ impl Binder<'_> {
         })
     }
 
-    /// ORDER BY over a body that is not one SELECT: an output column's name
-    /// or position, and nothing else (§2.6).
+    /// ORDER BY over a body that is not one SELECT (§2.6): an output column's
+    /// name or position; anything else is an expression with no FROM item of
+    /// its own, bound for its own faults and then refused as the body's rule
+    /// says: over a set operation with PG 17.11's 0A000, an aggregate over a
+    /// VALUES list or a parenthesized query with §4's 0A000 (card C-2e,
+    /// follow-up C-2d-F3).
     fn bind_output_order(
         &mut self,
         body: &SetExpr,
@@ -371,17 +380,53 @@ impl Binder<'_> {
             None => {
                 if let AExpr::Identifier(id) = &item.expr {
                     let name = crate::bind::name::identifier(id, &mut self.notices);
-                    match outputs.iter().filter(|o| o.name == name).count() {
-                        1 => outputs
+                    let mut found = outputs.iter().filter(|o| o.name == name);
+                    match (found.next(), found.next()) {
+                        // One output column of that name: its position.
+                        (Some(_), None) => outputs
                             .iter()
                             .position(|o| o.name == name)
                             .map(|p| p + 1)
                             .unwrap_or(0),
-                        _ => return Err(BindError::ColumnNotFound(name)),
+                        // Two output columns of that name: 42702, as PG17's
+                        // `findTargetlistEntrySQL92` refuses them before the input is
+                        // looked at; none: 42703 (card C-2e, follow-up C-2d-F3).
+                        (Some(_), Some(_)) => return Err(BindError::AmbiguousOrderBy(name)),
+                        (None, _) => return Err(BindError::ColumnNotFound(name)),
                     }
                 } else {
-                    // An expression over nothing: its columns do not exist here.
-                    let bound = self.bind_expr(&item.expr, Clause::OrderBy)?;
+                    // An expression over nothing: its columns do not exist here, and an
+                    // aggregate meets the body's refusal (card C-2e, follow-up C-2d-F3).
+                    // The body is read through the parentheses of nested queries, as
+                    // `check_lock` reads the one SELECT.
+                    let mut inner = body;
+                    while let SetExpr::Query(query) = inner {
+                        inner = &query.body;
+                    }
+                    let set_operation = matches!(inner, SetExpr::SetOperation { .. });
+                    let refusal = match inner {
+                        SetExpr::SetOperation { .. } => BindError::SetOperationOrderBy,
+                        SetExpr::Values(_) => not_supported("aggregates in the ORDER BY of VALUES"),
+                        _ => not_supported("aggregates in the ORDER BY of a parenthesized query"),
+                    };
+                    let saved = self.order_refusal.replace(OrderRefusal {
+                        error: refusal,
+                        met: false,
+                    });
+                    let bound = self.bind_expr(&item.expr, Clause::OrderBy);
+                    // The expression's binding leaves the refusal in place: a
+                    // subquery of it saves it, clears it and restores it.
+                    let Some(refusal) = self.order_refusal.take() else {
+                        return Err(BindError::NoStatement(usize::MAX));
+                    };
+                    self.order_refusal = saved;
+                    // A fault of the expression's own comes first, wherever in it an
+                    // aggregate is written; then the body's refusal. Else the bound
+                    // expression is the sort key.
+                    let bound = bound?;
+                    if let Some(refusal) = refusal.failure(set_operation) {
+                        return Err(refusal);
+                    }
                     return Ok(SortKey {
                         expr: bound,
                         desc: is_desc(item),
@@ -645,7 +690,11 @@ impl Binder<'_> {
         Ok(())
     }
 
-    /// Bind a query body, a chain of set operations included (§3.6).
+    /// Bind a query body, a chain of set operations included (§3.6). The
+    /// query's ORDER BY items are the leftmost operand's only when that
+    /// operand is the whole body: a set operation's operands are bound without
+    /// them, and `bind_output_order` binds them once (card C-2e, follow-up
+    /// C-2d-F3).
     pub(crate) fn bind_set_expr(
         &mut self,
         node: &ASetExpr,
@@ -673,7 +722,11 @@ impl Binder<'_> {
                     // A leaf of a set operation keeps its unknowns for the common type (§3.6).
                     let saved = self.resolve_unknowns;
                     self.resolve_unknowns = steps.is_empty();
-                    let bound = self.bind_set_leaf(other, order_items);
+                    // The leftmost operand takes the query's ORDER BY items only when it
+                    // is the whole body: bound in an arm's level they were bound twice,
+                    // and `bind_output_order` binds them once (card C-2e, follow-up C-2d-F3).
+                    let own_items = steps.is_empty().then_some(order_items).flatten();
+                    let bound = self.bind_set_leaf(other, own_items);
                     self.resolve_unknowns = saved;
                     break bound?;
                 }
@@ -1921,14 +1974,18 @@ impl Binder<'_> {
     /// An unqualified column (§2.4): looked up in every item of the innermost
     /// level that is open to the reference. One match binds; two or more
     /// fail; none moves to the next level out, under the same rules; none at
-    /// any level fails.
+    /// any level fails. With no query level open, it is not found (card C-2e,
+    /// follow-up C-2d-F3).
     fn find_bare(&mut self, name: &str, clause: Clause) -> Result<Expr, BindError> {
         let mut level = self.level();
-        loop {
+        // Each open level from the innermost out: where none is open the loop does not
+        // run, so nothing is looked up and `levels` is never indexed (card C-2e,
+        // follow-up C-2d-F3).
+        while let Some(open) = self.levels.get(level) {
             if self.barrier(level).is_none() {
                 let mut found = None;
                 let mut twice = false;
-                for item in &self.levels[level].items {
+                for item in &open.items {
                     for col in &item.cols {
                         if col.name == name {
                             twice |= found.is_some();
@@ -1955,11 +2012,14 @@ impl Binder<'_> {
     /// first. An input the reference cannot reach is told so; two inputs of
     /// one name make the qualifier ambiguous (two unaliased relations of one
     /// name); with no input of that name, one whose relation it is the name
-    /// of gives PG17's hint, else the entry is missing.
+    /// of gives PG17's hint, else the entry is missing. With no query level
+    /// open, the entry is missing (card C-2e, follow-up C-2d-F3).
     fn find_named(&mut self, qualifier: &str) -> Result<Vec<JoinColumn>, BindError> {
         let mut level = self.level();
-        loop {
-            let found: Vec<&NamedInput> = self.levels[level]
+        // Each open level from the innermost out; with none open, the loop does not
+        // run and `levels` is never indexed (card C-2e, follow-up C-2d-F3).
+        while let Some(open) = self.levels.get(level) {
+            let found: Vec<&NamedInput> = open
                 .names
                 .iter()
                 .filter(|input| input.exposed == qualifier)
@@ -2004,7 +2064,8 @@ impl Binder<'_> {
     /// first, as §2.2 says of a relation (42501); then, in range-table order,
     /// an item that is the relation under another alias gives PG17's hint,
     /// an item that is the relation or is named `q` its DETAIL, and else the
-    /// entry is missing.
+    /// entry is missing. With no query level open, there is no match (card
+    /// C-2e, follow-up C-2d-F3).
     fn find_relation(
         &mut self,
         schema: &str,
@@ -2013,9 +2074,12 @@ impl Binder<'_> {
         let schema_id = self.cat.namespace(schema);
         let wanted = schema_id.map(|id| (id, relation.to_owned()));
         let mut level = self.level();
-        loop {
+        // Each open level from the innermost out; with none open, the loop does not
+        // run and `levels` is never indexed: the schema's USAGE is checked and the
+        // entry is missing, below (card C-2e, follow-up C-2d-F3).
+        while let Some(open) = self.levels.get(level) {
             if let Some(wanted) = &wanted {
-                let found: Vec<&NamedInput> = self.levels[level]
+                let found: Vec<&NamedInput> = open
                     .names
                     .iter()
                     .filter(|input| {

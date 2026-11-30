@@ -206,6 +206,35 @@ pub(crate) struct Binder<'a> {
     /// false for a leaf of a set operation, whose unknowns the set
     /// operation's common type resolves (§3.6).
     pub(crate) resolve_unknowns: bool,
+    /// The ORDER BY expression of a body that is not one SELECT, while that
+    /// expression is being bound, and `None` everywhere else (card C-2e,
+    /// follow-up C-2d-F3; D-7, D-8): `bind_output_order` sets it for the
+    /// item's binding and restores it after, and `bind_query` clears it for a
+    /// subquery of the expression, whose aggregates are its own. Under it an
+    /// aggregate is bound without being placed in a level, and `met` records
+    /// that one was. So the expression is bound to its end, a fault of its
+    /// own is reported first, and `bind_output_order` then fails the item
+    /// with `error`, the body's refusal.
+    pub(crate) order_refusal: Option<OrderRefusal>,
+}
+
+/// What the binder carries while the ORDER BY expression of a body that is
+/// not one SELECT is bound (card C-2e, follow-up C-2d-F3).
+pub(crate) struct OrderRefusal {
+    /// The body's refusal: the set operation's 0A000, or §4's 0A000 for an
+    /// aggregate over a VALUES list or a parenthesized query.
+    pub(crate) error: BindError,
+    /// Whether an aggregate was met in the expression.
+    pub(crate) met: bool,
+}
+
+impl OrderRefusal {
+    /// The item's refusal, when it fails: a set operation refuses every
+    /// expression, and a VALUES list or a parenthesized query refuses the
+    /// item when it holds an aggregate.
+    fn failure(self, set_operation: bool) -> Option<BindError> {
+        (set_operation || self.met).then_some(self.error)
+    }
 }
 
 /// 0A000 `not supported yet: %s`.
@@ -234,6 +263,7 @@ pub fn bind(statement: &Statement, input: &BindInput<'_>) -> Result<BoundStateme
         merges: Vec::new(),
         output_clause: Clause::SelectList,
         resolve_unknowns: true,
+        order_refusal: None,
     };
     let mut bound = binder.bind_statement(statement)?;
     // §1.1 item 6, §5.1: the privilege record, a pure function of the bound

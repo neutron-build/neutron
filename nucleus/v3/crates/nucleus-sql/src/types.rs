@@ -959,7 +959,10 @@ pub(crate) fn name_parts(name: &ObjectName) -> Result<Vec<sqlparser::ast::Ident>
 
 /// Resolve a written type to a type of §3.1, or the error for one outside
 /// it. `lookup` resolves a name the pin does not know as a type keyword
-/// (§2.3): `Ok(None)` when the catalog has no type of that name.
+/// (§2.3): `Ok(None)` when the catalog has no type of that name. An array
+/// type is resolved with its element's typmod and the element's WARNINGs,
+/// as PG17's `typenameTypeIdAndMod` gives it (card C-2e, follow-up
+/// C-2d-F1).
 pub(crate) fn resolve_data_type(
     dt: &DataType,
     lookup: &mut dyn FnMut(&[sqlparser::ast::Ident]) -> Result<u32, BindError>,
@@ -1032,7 +1035,13 @@ pub(crate) fn resolve_data_type(
             let elem = array_element_type(def)?;
             let elem = resolve_data_type(elem, lookup)?;
             match array_of(elem.r#type.oid) {
-                Some(array_oid) => Ok(ResolvedType::bare(array_oid)),
+                // An array type's typmod is its element's, and the element's WARNINGs are
+                // the array type's (PG17 `typenameTypeIdAndMod`: `_varchar`'s `typmodin` is
+                // `varchartypmodin`; card C-2e, D-1).
+                Some(array_oid) => Ok(ResolvedType {
+                    r#type: PgType::with_typmod(array_oid, elem.r#type.typmod),
+                    notices: elem.notices,
+                }),
                 None => Err(unsupported_type(format!("{}[]", format_type(elem.r#type)))),
             }
         }

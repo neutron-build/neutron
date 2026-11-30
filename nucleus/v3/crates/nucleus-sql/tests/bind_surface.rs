@@ -3,6 +3,15 @@
 //! none is accepted and ignored. One statement per name of §4's last list but
 //! the parameters and the types, one per staged form, and §4's own
 //! restriction pairs. No statement of the table binds.
+//!
+//! Card C-2e (QUEUE row C-2d-F3): the ORDER BY of a body that is not one
+//! SELECT, which panicked the binder on an aggregate or a column reference,
+//! and a column reference in a top-level VALUES row. A set operation's ORDER BY
+//! takes an output column's position or name only, as PG 17.11 refuses every
+//! expression there (the C-2d gate's `pg/g2d2.out`, and the drafter's rows);
+//! an aggregate in the ORDER BY of a VALUES list or of a parenthesized query
+//! is refused by §4's 0A000, where 17.11 fails at execution or binds it. The
+//! shapes that bind are rows of the `run` calls after the table.
 
 mod support;
 
@@ -431,6 +440,380 @@ fn t_bind_surface() {
                 "",
             ),
         ),
+        // Card C-2e, follow-up C-2d-F3 (verdict C-2d's finding; the C-2d
+        // gate's `pg/g2d2.out`, L1 to L15, and the drafter's
+        // `C-2e-card/pg/c2e.out`, `c2e3.out` and `c2e5.out`): the ORDER BY of
+        // a body that is not one SELECT, each of which panicked the binder at
+        // the base. The six routes of the verdict first, one row each.
+        (
+            "VALUES (1) ORDER BY count(*)",
+            Expect::Err(
+                "0A000",
+                "not supported yet: aggregates in the ORDER BY of VALUES",
+                "",
+                "",
+            ),
+        ),
+        (
+            "SELECT 1 UNION SELECT 2 ORDER BY count(*)",
+            Expect::Err(
+                "0A000",
+                "invalid UNION/INTERSECT/EXCEPT ORDER BY clause",
+                "Only result column names can be used, not expressions or functions.",
+                "Add the expression/function to every SELECT, or move the UNION into a FROM clause.",
+            ),
+        ),
+        (
+            "(VALUES (1)) ORDER BY count(*)",
+            Expect::Err(
+                "0A000",
+                "not supported yet: aggregates in the ORDER BY of VALUES",
+                "",
+                "",
+            ),
+        ),
+        (
+            "VALUES (1) ORDER BY ARRAY[count(*)]",
+            Expect::Err(
+                "0A000",
+                "not supported yet: aggregates in the ORDER BY of VALUES",
+                "",
+                "",
+            ),
+        ),
+        (
+            "VALUES (1) ORDER BY 1 + count(*)",
+            Expect::Err(
+                "0A000",
+                "not supported yet: aggregates in the ORDER BY of VALUES",
+                "",
+                "",
+            ),
+        ),
+        (
+            "VALUES (1) UNION VALUES (2) ORDER BY count(*)",
+            Expect::Err(
+                "0A000",
+                "invalid UNION/INTERSECT/EXCEPT ORDER BY clause",
+                "Only result column names can be used, not expressions or functions.",
+                "Add the expression/function to every SELECT, or move the UNION into a FROM clause.",
+            ),
+        ),
+        // The other VALUES forms: PG 17.11 fails each only at execution, with
+        // XX000 `Aggref found in non-Agg plan node`; here §4's 0A000, at
+        // binding, inside a FROM subquery and an expression subquery alike.
+        (
+            "((VALUES (1))) ORDER BY count(*)",
+            refused!("aggregates in the ORDER BY of VALUES"),
+        ),
+        (
+            "(VALUES (1) LIMIT 1) ORDER BY count(*)",
+            refused!("aggregates in the ORDER BY of VALUES"),
+        ),
+        // 17.11 refuses the second clause, 42601 `multiple ORDER BY clauses
+        // not allowed` (`insertSelectOptions`): here the aggregate's refusal.
+        (
+            "(VALUES (1) ORDER BY 1) ORDER BY count(*)",
+            refused!("aggregates in the ORDER BY of VALUES"),
+        ),
+        (
+            "VALUES (1) ORDER BY sum(1)",
+            refused!("aggregates in the ORDER BY of VALUES"),
+        ),
+        (
+            "VALUES (1) ORDER BY count(DISTINCT 1)",
+            refused!("aggregates in the ORDER BY of VALUES"),
+        ),
+        (
+            "VALUES (1) ORDER BY abs(count(*))",
+            refused!("aggregates in the ORDER BY of VALUES"),
+        ),
+        (
+            "SELECT * FROM (VALUES (1) ORDER BY count(*)) s",
+            refused!("aggregates in the ORDER BY of VALUES"),
+        ),
+        (
+            "SELECT 1 WHERE 1 IN (VALUES (1) ORDER BY count(*))",
+            refused!("aggregates in the ORDER BY of VALUES"),
+        ),
+        // The set operation's forms: an ORDER BY item that is neither an
+        // output column's position nor its name is PG 17.11's 0A000 with its
+        // DETAIL and HINT (`transformSetOperationStmt`), an aggregate or not,
+        // through parentheses, in an INSERT's source and at any depth.
+        (
+            "(SELECT 1 UNION SELECT 2) ORDER BY count(*)",
+            Expect::Err(
+                "0A000",
+                "invalid UNION/INTERSECT/EXCEPT ORDER BY clause",
+                "Only result column names can be used, not expressions or functions.",
+                "Add the expression/function to every SELECT, or move the UNION into a FROM clause.",
+            ),
+        ),
+        (
+            "((SELECT 1 UNION SELECT 2)) ORDER BY count(*)",
+            Expect::Err(
+                "0A000",
+                "invalid UNION/INTERSECT/EXCEPT ORDER BY clause",
+                "Only result column names can be used, not expressions or functions.",
+                "Add the expression/function to every SELECT, or move the UNION into a FROM clause.",
+            ),
+        ),
+        (
+            "(VALUES (1) UNION VALUES (2)) ORDER BY count(*)",
+            Expect::Err(
+                "0A000",
+                "invalid UNION/INTERSECT/EXCEPT ORDER BY clause",
+                "Only result column names can be used, not expressions or functions.",
+                "Add the expression/function to every SELECT, or move the UNION into a FROM clause.",
+            ),
+        ),
+        (
+            "SELECT 1 UNION SELECT 2 ORDER BY ARRAY[count(*)]",
+            Expect::Err(
+                "0A000",
+                "invalid UNION/INTERSECT/EXCEPT ORDER BY clause",
+                "Only result column names can be used, not expressions or functions.",
+                "Add the expression/function to every SELECT, or move the UNION into a FROM clause.",
+            ),
+        ),
+        (
+            "SELECT 1 UNION SELECT 2 ORDER BY 1 + count(*)",
+            Expect::Err(
+                "0A000",
+                "invalid UNION/INTERSECT/EXCEPT ORDER BY clause",
+                "Only result column names can be used, not expressions or functions.",
+                "Add the expression/function to every SELECT, or move the UNION into a FROM clause.",
+            ),
+        ),
+        (
+            "SELECT 1 INTERSECT SELECT 2 ORDER BY count(*)",
+            Expect::Err(
+                "0A000",
+                "invalid UNION/INTERSECT/EXCEPT ORDER BY clause",
+                "Only result column names can be used, not expressions or functions.",
+                "Add the expression/function to every SELECT, or move the UNION into a FROM clause.",
+            ),
+        ),
+        (
+            "SELECT 1 EXCEPT SELECT 2 ORDER BY count(*)",
+            Expect::Err(
+                "0A000",
+                "invalid UNION/INTERSECT/EXCEPT ORDER BY clause",
+                "Only result column names can be used, not expressions or functions.",
+                "Add the expression/function to every SELECT, or move the UNION into a FROM clause.",
+            ),
+        ),
+        (
+            "SELECT 1 UNION ALL SELECT 2 ORDER BY count(*)",
+            Expect::Err(
+                "0A000",
+                "invalid UNION/INTERSECT/EXCEPT ORDER BY clause",
+                "Only result column names can be used, not expressions or functions.",
+                "Add the expression/function to every SELECT, or move the UNION into a FROM clause.",
+            ),
+        ),
+        (
+            "SELECT 1 AS a UNION SELECT 2 ORDER BY abs(1)",
+            Expect::Err(
+                "0A000",
+                "invalid UNION/INTERSECT/EXCEPT ORDER BY clause",
+                "Only result column names can be used, not expressions or functions.",
+                "Add the expression/function to every SELECT, or move the UNION into a FROM clause.",
+            ),
+        ),
+        (
+            "SELECT 1 AS a UNION SELECT 2 ORDER BY 1 + 1",
+            Expect::Err(
+                "0A000",
+                "invalid UNION/INTERSECT/EXCEPT ORDER BY clause",
+                "Only result column names can be used, not expressions or functions.",
+                "Add the expression/function to every SELECT, or move the UNION into a FROM clause.",
+            ),
+        ),
+        (
+            "INSERT INTO t (a) SELECT a FROM t UNION SELECT a FROM u ORDER BY count(*)",
+            Expect::Err(
+                "0A000",
+                "invalid UNION/INTERSECT/EXCEPT ORDER BY clause",
+                "Only result column names can be used, not expressions or functions.",
+                "Add the expression/function to every SELECT, or move the UNION into a FROM clause.",
+            ),
+        ),
+        (
+            "SELECT * FROM (SELECT 1 UNION SELECT 2 ORDER BY count(*)) s",
+            Expect::Err(
+                "0A000",
+                "invalid UNION/INTERSECT/EXCEPT ORDER BY clause",
+                "Only result column names can be used, not expressions or functions.",
+                "Add the expression/function to every SELECT, or move the UNION into a FROM clause.",
+            ),
+        ),
+        (
+            "SELECT 1 WHERE 1 IN (SELECT 1 UNION SELECT 2 ORDER BY count(*))",
+            Expect::Err(
+                "0A000",
+                "invalid UNION/INTERSECT/EXCEPT ORDER BY clause",
+                "Only result column names can be used, not expressions or functions.",
+                "Add the expression/function to every SELECT, or move the UNION into a FROM clause.",
+            ),
+        ),
+        // The ORDER BY of a parenthesized SELECT: PG 17.11 gives the clause
+        // to the SELECT (`insertSelectOptions`), which runs three of these,
+        // refuses one with 42803 and the fifth as a second clause, 42601.
+        // Here an aggregate in it is refused by §4's 0A000.
+        (
+            "(SELECT 1) ORDER BY count(*)",
+            refused!("aggregates in the ORDER BY of a parenthesized query"),
+        ),
+        (
+            "((SELECT 1)) ORDER BY count(*)",
+            refused!("aggregates in the ORDER BY of a parenthesized query"),
+        ),
+        (
+            "(SELECT a FROM t) ORDER BY count(*)",
+            refused!("aggregates in the ORDER BY of a parenthesized query"),
+        ),
+        (
+            "(SELECT a FROM t GROUP BY a) ORDER BY count(*)",
+            refused!("aggregates in the ORDER BY of a parenthesized query"),
+        ),
+        (
+            "(SELECT 1 ORDER BY 1) ORDER BY count(*)",
+            refused!("aggregates in the ORDER BY of a parenthesized query"),
+        ),
+        // An ORDER BY expression of such a body is bound with no FROM item of
+        // its own, and a fault of its own comes first (17.11, the same): a
+        // column is not found, a qualified one's entry is missing, a function
+        // is not resolved. With no query level open, the binder panicked at
+        // the base.
+        (
+            "VALUES (1) ORDER BY zz + 1",
+            Expect::Err("42703", "column \"zz\" does not exist", "", ""),
+        ),
+        (
+            "VALUES (1) ORDER BY t.a + 1",
+            Expect::Err(
+                "42P01",
+                "missing FROM-clause entry for table \"t\"",
+                "",
+                "",
+            ),
+        ),
+        (
+            "(SELECT 1) ORDER BY a + 1",
+            Expect::Err("42703", "column \"a\" does not exist", "", ""),
+        ),
+        (
+            "(SELECT a FROM t) ORDER BY zz + 1",
+            Expect::Err("42703", "column \"zz\" does not exist", "", ""),
+        ),
+        (
+            "SELECT a FROM t UNION SELECT a FROM u ORDER BY zz + 1",
+            Expect::Err("42703", "column \"zz\" does not exist", "", ""),
+        ),
+        (
+            "SELECT a FROM t UNION SELECT a FROM u ORDER BY nosuch(1)",
+            Expect::Err(
+                "42883",
+                "function nosuch(integer) does not exist",
+                "",
+                "No function matches the given name and argument types. You might need to add explicit type casts.",
+            ),
+        ),
+        (
+            "SELECT 1 AS a UNION SELECT 2 ORDER BY t.a",
+            Expect::Err(
+                "42P01",
+                "missing FROM-clause entry for table \"t\"",
+                "",
+                "",
+            ),
+        ),
+        (
+            "SELECT a FROM t UNION SELECT a FROM u ORDER BY t.a",
+            Expect::Err(
+                "42P01",
+                "missing FROM-clause entry for table \"t\"",
+                "",
+                "",
+            ),
+        ),
+        (
+            "VALUES (1) ORDER BY zz",
+            Expect::Err("42703", "column \"zz\" does not exist", "", ""),
+        ),
+        // The expression's own fault comes first wherever the aggregate is
+        // written in it (card C-2e, Work 4, step 2): PG17 transforms the
+        // whole item (`transformSortClause`, `transformExpr`) before the
+        // set operation's refusal, so `zz` fails first there too. Read from
+        // the sources, not observed on 17.11.
+        (
+            "SELECT 1 UNION SELECT 2 ORDER BY count(*) + zz",
+            Expect::Err("42703", "column \"zz\" does not exist", "", ""),
+        ),
+        (
+            "VALUES (1) ORDER BY count(*) + zz",
+            Expect::Err("42703", "column \"zz\" does not exist", "", ""),
+        ),
+        (
+            "(SELECT 1) ORDER BY count(*) + zz",
+            Expect::Err("42703", "column \"zz\" does not exist", "", ""),
+        ),
+        // An output column's position and name over a set operation, as PG
+        // 17.11 refuses them (`findTargetlistEntrySQL92`); two output columns
+        // of one name are 42702 before the inputs are looked at.
+        (
+            "SELECT 1 AS a UNION SELECT 2 ORDER BY 2",
+            Expect::Err(
+                "42P10",
+                "ORDER BY position 2 is not in select list",
+                "",
+                "",
+            ),
+        ),
+        (
+            "SELECT 1 AS x, 2 AS x UNION SELECT 3, 4 ORDER BY x",
+            Expect::Err("42702", "ORDER BY \"x\" is ambiguous", "", ""),
+        ),
+        // LIMIT over a VALUES list, as at the base.
+        (
+            "VALUES (1) LIMIT count(*)",
+            Expect::Err(
+                "42803",
+                "aggregate functions are not allowed in LIMIT",
+                "",
+                "",
+            ),
+        ),
+        // A column reference in a top-level VALUES row, where no query level
+        // is open: not found, by one part, by two and by three or four
+        // (17.11, `c2e3.out`, g2, g3 and g21, and `c2e5.out`, m8).
+        (
+            "VALUES (zz)",
+            Expect::Err("42703", "column \"zz\" does not exist", "", ""),
+        ),
+        (
+            "VALUES (t.a)",
+            Expect::Err(
+                "42P01",
+                "missing FROM-clause entry for table \"t\"",
+                "",
+                "",
+            ),
+        ),
+        (
+            "VALUES (ARRAY[zz])",
+            Expect::Err("42703", "column \"zz\" does not exist", "", ""),
+        ),
+        (
+            "VALUES (public.t.a)",
+            Expect::Err(
+                "42P01",
+                "missing FROM-clause entry for table \"t\"",
+                "",
+                "",
+            ),
+        ),
         // A type outside §3.1 by §3.1's own message.
         (
             "SELECT 1::char(3)",
@@ -514,6 +897,60 @@ fn t_bind_surface() {
             Expect::Outputs(&[("a", "integer")]),
         );
     }
+    // Card C-2e, follow-up C-2d-F3 (17.11, the drafter's `C-2e-card/pg/`):
+    // the ORDER BY of a body that is not one SELECT binds where it holds no
+    // aggregate and, over a set operation, is an output column's position or
+    // name (e58, g18); over a VALUES list or a parenthesized SELECT an
+    // expression with no column is the sort key (e69 to e71, e85, g11, g12,
+    // m1, m2), an expression subquery's aggregate is its own (e75), and a
+    // bare name or a position is the output column's (e69, e70, m3, m4, g15).
+    for sql in [
+        "SELECT 1 AS a UNION SELECT 2 ORDER BY a DESC",
+        "SELECT a FROM t UNION SELECT a FROM u ORDER BY 1 DESC NULLS LAST",
+        "(SELECT a FROM t) ORDER BY a",
+        "(SELECT a FROM t) ORDER BY 1",
+    ] {
+        run(
+            &c,
+            "postgres",
+            DEFAULT_PATH,
+            sql,
+            Expect::Outputs(&[("a", "integer")]),
+        );
+    }
+    for sql in [
+        "VALUES (1),(0) ORDER BY column1 DESC",
+        "VALUES (1),(0) ORDER BY 1",
+        "VALUES (1) ORDER BY column1 DESC NULLS LAST",
+        "VALUES (1) ORDER BY 1 + 1",
+        "VALUES (1) ORDER BY (SELECT count(*) FROM t)",
+        "VALUES (1) ORDER BY EXISTS (SELECT 1 FROM t)",
+        "VALUES (1) ORDER BY (SELECT 1)",
+    ] {
+        run(
+            &c,
+            "postgres",
+            DEFAULT_PATH,
+            sql,
+            Expect::Outputs(&[("column1", "integer")]),
+        );
+    }
+    for sql in ["(SELECT 1) ORDER BY 1 + 1", "(SELECT 1) ORDER BY abs(1)"] {
+        run(
+            &c,
+            "postgres",
+            DEFAULT_PATH,
+            sql,
+            Expect::Outputs(&[("?column?", "integer")]),
+        );
+    }
+    run(
+        &c,
+        "postgres",
+        DEFAULT_PATH,
+        "SELECT 1 WHERE 1 IN (VALUES (1) ORDER BY column1)",
+        Expect::Outputs(&[("?column?", "integer")]),
+    );
     let s = support::bind(
         &c,
         "postgres",

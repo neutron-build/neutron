@@ -13,7 +13,9 @@ use crate::error::BindError;
 use crate::types;
 
 /// `select_common_type` (§3.6): the one type of the inputs, with the
-/// construct's name for the failure.
+/// construct's name for the failure, and the typmod of the inputs (PG17
+/// `select_common_typmod`): one all of them share, else none, at the first
+/// step as at the last (card C-2e, follow-up C-2d-F1).
 pub(crate) fn common_type(
     b: &Binder<'_>,
     inputs: &[PgType],
@@ -25,7 +27,18 @@ pub(crate) fn common_type(
         && inputs.iter().all(|t| t.oid == first.oid)
         && first.oid != types::UNKNOWN
     {
-        return Ok(first);
+        // The typmod all of them share, else none: so a common type never
+        // builds a length coercion where the inputs differ in typmod only
+        // (PG17 `coerce_to_common_type` casts no input already of the type).
+        let typmod = if inputs.iter().all(|t| t.typmod == first.typmod) {
+            first.typmod
+        } else {
+            -1
+        };
+        return Ok(PgType {
+            oid: first.oid,
+            typmod,
+        });
     }
     // 2. All unknown: text. Else the unknown inputs are ignored below.
     let known: Vec<PgType> = inputs
