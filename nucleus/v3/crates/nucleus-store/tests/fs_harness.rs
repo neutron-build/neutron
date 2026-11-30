@@ -29,6 +29,16 @@
 //! `Harness` implementation is in this file, the one test binary that
 //! includes the harness.
 //!
+//! Card A-3c-C-E adds (Work 6, Work 7 and Work 9; verdict A-3c-B's follow-up
+//! A-3c-B-F2, items 1, 2 and 4): `poison_wait_map_latch_deep`, a map-latch
+//! waiter on a MapInner past the node list's index 0; the six `panic_guard_*`
+//! tests, the panic protocol one guard at a time, through the `test-hooks`
+//! probe of `poison.rs` that stands in for a panic (no test panics: a task
+//! sets its own flag immediately before one guard drops and clears it after,
+//! and `poison::thread_panicking` answers `true` on that task only); and an
+//! assertion in `poison_wait_load` that the load wait's exit on the mark
+//! lowers its count.
+//!
 //! Mutants: POISON-AFTER-UNLATCH (`t_poison_before_unlatch`); POISON-LOST-
 //! WAKEUP in its five wait forms, BROADCAST-SKIPS-TABLE / -UNHELD / -GATE /
 //! -MAPLATCH, FLIP-WAITER-UNWOKEN and FLIP-WAIT-NO-MARK (`poison_wait_*`);
@@ -37,11 +47,21 @@
 //! GATE-SHARED-NO-RETEST, GATE-EXCL-NO-RETEST, GATEHOLD-NO-NOTIFY and
 //! FLIPGUARD-NO-NOTIFY (`gate_wait_wakeups`); MAPLATCH-NO-RETEST,
 //! MAPLATCH-UNCOUNTED, MAPLATCH-NO-NOTIFY and MAPLATCH-NOTIFY-PAST-ONE
-//! (`map_latch_wakeups`).
+//! (`map_latch_wakeups`). Card A-3c-C-E's: BROADCAST-FIRST-CELL-ONLY
+//! (`poison_wait_map_latch_deep`); PANIC-NO-MARK-latch and
+//! PANIC-NO-BROADCAST-latch (`panic_guard_exclusive_latch`); PANIC-GATEHOLD
+//! and its halves (`panic_guard_gate_hold`); PANIC-FLIPGUARD and its halves
+//! (`panic_guard_flip`); PANIC-LEAFPARENT (`panic_guard_map_latch`);
+//! PANIC-PIN-WITH-TABLE (`panic_guard_pin`) and
+//! PANIC-RESERVATION-WITH-TABLE (`panic_guard_reservation`), the joint forms
+//! of the rows that `Pin::drop`'s and `FrameReservation::drop`'s own lines
+//! are masked by `TableGuard`'s protocol; LOAD-WAIT-STOP-NO-LOWER
+//! (`poison_wait_load`).
 
 mod harness;
 mod wb_support;
 
+use std::cell::Cell;
 use std::sync::Arc;
 
 use harness::{Bounds, Explore, Harness, Shuttle, check};
@@ -401,6 +421,12 @@ fn wait_load<H: Harness>() -> Result<(), String> {
             "T1's first event was {ev:?}, not Arrived(LoadPublished)"
         ));
     }
+    // Card A-3c-C-E, Work 9: L's `Loading` frame, whose count is read after
+    // the joins.
+    let f = match ev {
+        Event::Arrived(_, _, f) => f,
+        _ => FrameId(u32::MAX),
+    };
     // W: its count on L's Loading frame, parked in the load wait.
     let w = spawn_as(&pz, "W", {
         let pool = Arc::clone(&pool);
@@ -432,6 +458,17 @@ fn wait_load<H: Harness>() -> Result<(), String> {
     assert_stopped("T1", &r_t1, DataCorrupted)?;
     if pool.frame_of(l).map_err(said)?.is_some() {
         return Err("L's frame is still in the page table".to_string());
+    }
+    // Card A-3c-C-E, Work 9 (verdict A-3c-B's OWN-8): the load wait's exit
+    // on the mark lowered W's count, and T1's cleanup its own, so L's old
+    // frame counts none. Mutant LOAD-WAIT-STOP-NO-LOWER.
+    let info = pool.frame_info(f).map_err(said)?;
+    if info.pins != 0 {
+        return Err(format!(
+            "L's old frame {f:?} counts {} pin(s) after the joins, where the load wait's exit \
+             lowers its own",
+            info.pins
+        ));
     }
     Ok(())
 }
@@ -1451,4 +1488,384 @@ fn map_latch_wake<H: Harness>() -> Result<(), String> {
     H::join(wa).map_err(said)?.map_err(said)?;
     H::join(wb).map_err(said)?.map_err(said)?;
     Ok(())
+}
+
+// ------------------------------------------- A-3c-B-F2 item 1: the walk past index 0
+
+/// `poison_wait_map_latch_deep` (seed `0xA3CB_0108`; card A-3c-C-E, Work 6;
+/// verdict A-3c-B's OWN-3, its follow-up A-3c-B-F2 item 1): a map-latch
+/// waiter parked on a MapInner whose index in the node list is at least 1,
+/// after a growth gave the map two levels, ends on the mark. Mutant
+/// BROADCAST-FIRST-CELL-ONLY (`broadcast_cells` returns after index 0):
+/// `Deadlock` in every execution.
+#[test]
+fn poison_wait_map_latch_deep() {
+    let report = check(bounds(0xA3CB_0108), wait_map_latch_deep::<Shuttle>)
+        .map_err(|f| format!("poison_wait_map_latch_deep: {f}"))
+        .unwrap();
+    assert_eq!(report.executions, EXECUTIONS, "PCT's executions");
+}
+
+/// The scenario of [`poison_wait_map_latch_deep`]: `n` 1, `F` 18.
+fn wait_map_latch_deep<H: Harness>() -> Result<(), String> {
+    let pool = open_pool::<H>(18)?;
+    // A growth gives the map two levels: MapLeaf 4 is past the cover of the
+    // level-1 MapInner `(1, 0)`, the root from the open and node index 0, so
+    // the map gains a level-2 root and `(1, 1)`, pushed to the node list at
+    // indices 1 and 2 (`cmap.rs`'s `grow_map` pushes the root first).
+    {
+        let g = pool.gate_shared().map_err(said)?;
+        pool.grow_map(4, &g).map_err(said)?;
+    }
+    let shape = pool.map_shape().map_err(said)?;
+    if (shape.root_level, shape.inners) != (2, 3) {
+        return Err(format!(
+            "after the growth the map is {shape:?}, not a level-2 root over three nodes"
+        ));
+    }
+    // The controller holds the body of `(1, 1)`, MapLeaf 4's parent.
+    let lp = pool.latch_leaf_parent(4).map_err(said)?;
+    if (lp.level(), lp.index()) != (1, 1) {
+        return Err(format!(
+            "MapLeaf 4's parent is ({}, {}), not (1, 1)",
+            lp.level(),
+            lp.index()
+        ));
+    }
+    let pz = Arc::new(ModelPauser::<H>::new());
+    pool.set_hook(Some(pz.hook()));
+    pz.report(MapLatchParked, mapleaf(4)).map_err(said)?;
+    // W: its request counted, parked in the map latch's wait on `(1, 1)`.
+    let w = {
+        let pool = Arc::clone(&pool);
+        let pz = Arc::clone(&pz);
+        H::spawn(move || -> Result<(), StoreError> {
+            let _done = DoneOnDrop { pz, name: "W" };
+            let lp = pool.latch_leaf_parent(4)?;
+            drop(lp);
+            Ok(())
+        })
+    };
+    let ev = pz.next_event()?;
+    if !seen(&ev, MapLatchParked, mapleaf(4)) {
+        return Err(format!(
+            "W's first event was {ev:?}, not its park report MapLatchParked"
+        ));
+    }
+    poison(&pool);
+    let ev = pz.next_event()?;
+    if ev != Event::Done("W") {
+        return Err(format!(
+            "after the mark the next event was {ev:?}, not Done(\"W\")"
+        ));
+    }
+    let r_w = H::join(w).map_err(said)?;
+    assert_stopped("W", &r_w, DataCorrupted)?;
+    drop(lp);
+    Ok(())
+}
+
+// ------------------------------------------- A-3c-B-F2 item 2: the panic protocol
+
+shuttle::thread_local! {
+    /// Whether the controller's next guard drop stands in for a panic (card
+    /// A-3c-C-E, Work 7): the flag the panic probe reads, one per task of the
+    /// model checker's, so that the probe answers `true` on one task only and
+    /// no thread identity reaches an outcome.
+    static PANICKING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// The panic probe of this file's panic tests (card A-3c-C-E, Work 7), given
+/// to `poison::set_panic_probe_for_tests`: the task's own flag.
+fn panic_probe() -> bool {
+    PANICKING.with(Cell::get)
+}
+
+/// Run `drop`, which drops one guard, as a panicking thread would (card
+/// A-3c-C-E, Work 7): the task's flag is set immediately before it and
+/// cleared after. While it is set `poison::thread_panicking` answers `true`
+/// on this task, so the guard's two lines run as a panic's would, and no hook
+/// fires on it (`Pool::fire` returns at once).
+fn drop_as_panicking(drop: impl FnOnce()) {
+    PANICKING.with(|on| on.set(true));
+    drop();
+    PANICKING.with(|on| on.set(false));
+}
+
+/// Which guard a panic test takes and drops (card A-3c-C-E, Work 7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Guard {
+    /// An `ExclusiveGuard` on a page the test made resident beforehand: its
+    /// `LatchExclusive` carries `MarkOnDrop` and `BroadcastOnDrop`.
+    ExclusiveLatch,
+    /// A `Pin` on such a page.
+    Pin,
+    /// A `FrameReservation` from `reserve()`.
+    Reservation,
+    /// A `GateHold` from `gate_shared()`.
+    GateHold,
+    /// A `FlipGuard` from `gate_exclusive()`.
+    Flip,
+    /// A `LeafParent` from `latch_leaf_parent(0)`, whose drop marks and
+    /// leaves the broadcast to the operation that holds it.
+    MapLatch,
+}
+
+/// The marker of the page a panic test's guard is taken on.
+const M_P: u8 = 0x42;
+
+/// Take one of the five guards that need no map-latch waiter and drop it as
+/// a panicking thread would (card A-3c-C-E, Work 7). Where the guard is on a
+/// page, the page is one the test made resident beforehand, other than `L`.
+fn take_and_drop<H: Harness>(pool: &Shared<H>, guard: Guard) -> Result<(), StoreError> {
+    match guard {
+        Guard::ExclusiveLatch => {
+            let p = pin(pool, lpid(2), &Hold::nothing())?;
+            let g = p.latch_exclusive()?;
+            drop_as_panicking(|| drop(g));
+            drop(p);
+        }
+        Guard::Pin => {
+            let p = pin(pool, lpid(2), &Hold::nothing())?;
+            drop_as_panicking(|| drop(p));
+        }
+        Guard::Reservation => {
+            let held = pool.reserve()?;
+            drop_as_panicking(|| drop(held));
+        }
+        Guard::GateHold => {
+            let g = pool.gate_shared()?;
+            drop_as_panicking(|| drop(g));
+        }
+        Guard::Flip => {
+            let flip = pool.gate_exclusive()?;
+            drop_as_panicking(|| drop(flip));
+        }
+        Guard::MapLatch => return Err(invalid("the map latch's form has no load waiter")),
+    }
+    Ok(())
+}
+
+/// The scenario of the five panic tests on the load wait (card A-3c-C-E,
+/// Work 7; verdict A-3c-B's A-3c-B-F2 item 2; S-STORE §9.2 items 1 and 4:
+/// "the panicking thread makes the mark before it releases any latch, pin or
+/// the gate it holds", and "broadcasts after each latch, pin or the gate it
+/// releases"), on `load_fixture` and a page `P` = LPID 2 made resident
+/// beforehand: L pins page `L`, paused at `LoadPublished` (its count on the
+/// `Loading` frame); W pins `L` and parks in the load wait (`Seen(LoadParked,
+/// L, _)`), a queue that only the broadcast (`settled`) or the load's end
+/// wakes; then the controller takes one guard, drops it as a panicking thread
+/// would, and reads the next event. A guard's release never wakes `settled`
+/// (a latch's queue, the gate's condition variable, or `unheld`), so a mark
+/// without a broadcast, or a broadcast without a mark, leaves W parked:
+/// `Deadlock`.
+fn panic_load_guard<H: Harness>(guard: Guard) -> Result<(), String> {
+    let pool = load_fixture::<H>()?;
+    let (x, p) = s3_new_page(&*pool, M_P).map_err(said)?;
+    if x != 2 {
+        return Err(format!("the guard's page got LPID {x}, not 2"));
+    }
+    drop(p);
+    let l = lpid(1);
+    let pz = Arc::new(ModelPauser::<H>::new());
+    pool.set_hook(Some(pz.hook()));
+    pz.pause_at(LoadPublished, l).map_err(said)?;
+    pz.report(LoadParked, l).map_err(said)?;
+    // L: holds its count on L's Loading frame; no latch, no gate, no mutex.
+    let t1 = spawn_as(&pz, "L", {
+        let pool = Arc::clone(&pool);
+        move || pool.pin_page(l, &Hold::nothing()).map(|_| ())
+    });
+    let mut problem = match pz.next_event() {
+        Ok(ev) if arrived(&ev, LoadPublished, l) => None,
+        Ok(ev) => Some(format!(
+            "L's first event was {ev:?}, not Arrived(LoadPublished)"
+        )),
+        Err(e) => Some(e),
+    };
+    let mut w = None;
+    if problem.is_none() {
+        // W: its count on L's Loading frame, parked in the load wait.
+        w = Some(spawn_as(&pz, "W", {
+            let pool = Arc::clone(&pool);
+            move || pool.pin_page(l, &Hold::nothing()).map(|_| ())
+        }));
+        match pz.next_event() {
+            Ok(ev) if seen(&ev, LoadParked, l) => {}
+            Ok(ev) => {
+                problem = Some(format!(
+                    "W's first event was {ev:?}, not its park report LoadParked"
+                ));
+            }
+            Err(e) => problem = Some(e),
+        }
+    }
+    if problem.is_none()
+        && let Err(e) = take_and_drop(&pool, guard)
+    {
+        problem = Some(format!("the guard could not be taken: {e:?}"));
+    }
+    if problem.is_none() {
+        match pz.next_event() {
+            Ok(Event::Done("W")) => {}
+            Ok(ev) => {
+                problem = Some(format!(
+                    "after the guard's drop the next event was {ev:?}, not Done(\"W\")"
+                ));
+            }
+            Err(e) => problem = Some(e),
+        }
+    }
+    // L is released; both are joined; only then is the scenario judged.
+    pz.release(LoadPublished, l).map_err(said)?;
+    let r_w = w.map(H::join);
+    let r_l = H::join(t1).map_err(said)?;
+    if let Some(problem) = problem {
+        return Err(problem);
+    }
+    let r_w = r_w
+        .ok_or("W was not started")?
+        .map_err(|e| format!("W's thread ended in a panic: {e}"))?;
+    // W returned on the broadcast that followed the release, with the class
+    // the mark made before it.
+    assert_stopped("W", &r_w, InternalError)?;
+    let class = pool.poison().class();
+    if class != Some(InternalError) {
+        return Err(format!("the class is {class:?}, not InternalError"));
+    }
+    // L: its load stops at its next check with the same class.
+    assert_stopped("L", &r_l, InternalError)?;
+    Ok(())
+}
+
+/// The scenario of [`panic_guard_map_latch`] (card A-3c-C-E, Work 7): a
+/// `LeafParent`'s drop marks and leaves the broadcast to the operation that
+/// holds it (`cmap.rs`: "which took the gate before its first latch, so its
+/// `GateHold` drops after this"), so here W is a map-latch waiter on the same
+/// cell, as in `poison_wait_map_latch`, woken by the give-back and turned
+/// away by the mark in its wait's predicate; no L.
+fn panic_map_latch<H: Harness>() -> Result<(), String> {
+    let pool = open_pool::<H>(18)?;
+    // The controller holds the body of MapLeaf 0's parent.
+    let mut lp = Some(pool.latch_leaf_parent(0).map_err(said)?);
+    let pz = Arc::new(ModelPauser::<H>::new());
+    pool.set_hook(Some(pz.hook()));
+    pz.report(MapLatchParked, mapleaf(0)).map_err(said)?;
+    // W: its request counted, parked in the map latch's wait.
+    let w = spawn_as(&pz, "W", {
+        let pool = Arc::clone(&pool);
+        move || {
+            let lp = pool.latch_leaf_parent(0)?;
+            drop(lp);
+            Ok(())
+        }
+    });
+    let mut problem = match pz.next_event() {
+        Ok(ev) if seen(&ev, MapLatchParked, mapleaf(0)) => None,
+        Ok(ev) => Some(format!(
+            "W's first event was {ev:?}, not its park report MapLatchParked"
+        )),
+        Err(e) => Some(e),
+    };
+    if problem.is_none() {
+        drop_as_panicking(|| drop(lp.take()));
+    }
+    if problem.is_none() {
+        match pz.next_event() {
+            Ok(Event::Done("W")) => {}
+            Ok(ev) => {
+                problem = Some(format!(
+                    "after the guard's drop the next event was {ev:?}, not Done(\"W\")"
+                ));
+            }
+            Err(e) => problem = Some(e),
+        }
+    }
+    let r_w = H::join(w).map_err(said)?;
+    if let Some(problem) = problem {
+        return Err(problem);
+    }
+    assert_stopped("W", &r_w, InternalError)?;
+    let class = pool.poison().class();
+    if class != Some(InternalError) {
+        return Err(format!("the class is {class:?}, not InternalError"));
+    }
+    Ok(())
+}
+
+/// One panic test (card A-3c-C-E, Work 7): the probe is set, the same one
+/// every panic test sets and none clears, and the scenario runs under its own
+/// seed at the file's bounds.
+fn panic_test(seed: u64, name: &str, guard: Guard) {
+    nucleus_store::poison::set_panic_probe_for_tests(Some(panic_probe));
+    let report = check(bounds(seed), move || match guard {
+        Guard::MapLatch => panic_map_latch::<Shuttle>(),
+        _ => panic_load_guard::<Shuttle>(guard),
+    })
+    .map_err(|f| format!("{name}: {f}"))
+    .unwrap();
+    assert_eq!(report.executions, EXECUTIONS, "PCT's executions");
+}
+
+/// `panic_guard_exclusive_latch` (seed `0xA3CB_0211`; card A-3c-C-E, Work 7;
+/// the A-3c-B sweep's T001, T002 and B001): an `ExclusiveGuard`'s
+/// `LatchExclusive` marks before its release and broadcasts after it.
+/// Mutants PANIC-NO-MARK-latch and PANIC-NO-BROADCAST-latch: `Deadlock` in
+/// every execution.
+#[test]
+fn panic_guard_exclusive_latch() {
+    panic_test(
+        0xA3CB_0211,
+        "panic_guard_exclusive_latch",
+        Guard::ExclusiveLatch,
+    );
+}
+
+/// `panic_guard_pin` (seed `0xA3CB_0212`; the sweep's T006 and B014): a
+/// `Pin` marks before it lowers its count and broadcasts after. Rows
+/// PANIC-PIN-OWN (T006) and PANIC-PIN-NO-BROADCAST (B014) alone are expected
+/// to survive it, masked by the protocol of the `TableGuard` of the table
+/// mutex `Pin::drop` takes, which marks before the mutex is released and
+/// broadcasts after; row PANIC-PIN-WITH-TABLE, the two together with
+/// `MarkOnDrop`'s mark removed, fails it in every execution (`Deadlock`).
+#[test]
+fn panic_guard_pin() {
+    panic_test(0xA3CB_0212, "panic_guard_pin", Guard::Pin);
+}
+
+/// `panic_guard_reservation` (seed `0xA3CB_0213`; the sweep's T007 and B015):
+/// a `FrameReservation` marks before it returns its frame and broadcasts
+/// after. Rows PANIC-RESERVATION-OWN and PANIC-RESERVATION-NO-BROADCAST
+/// alone are masked as `panic_guard_pin`'s are; row
+/// PANIC-RESERVATION-WITH-TABLE fails it in every execution (`Deadlock`).
+#[test]
+fn panic_guard_reservation() {
+    panic_test(0xA3CB_0213, "panic_guard_reservation", Guard::Reservation);
+}
+
+/// `panic_guard_gate_hold` (seed `0xA3CB_0214`; the sweep's T004): a
+/// `GateHold` marks before it lowers the shared count and broadcasts after.
+/// Mutant PANIC-GATEHOLD, and each of its halves alone (the mark removed;
+/// the closing broadcast removed): `Deadlock` in every execution.
+#[test]
+fn panic_guard_gate_hold() {
+    panic_test(0xA3CB_0214, "panic_guard_gate_hold", Guard::GateHold);
+}
+
+/// `panic_guard_flip` (seed `0xA3CB_0215`; the sweep's T005): a `FlipGuard`
+/// marks before it clears `exclusive` and broadcasts after. Mutant
+/// PANIC-FLIPGUARD, and each of its halves alone: `Deadlock` in every
+/// execution.
+#[test]
+fn panic_guard_flip() {
+    panic_test(0xA3CB_0215, "panic_guard_flip", Guard::Flip);
+}
+
+/// `panic_guard_map_latch` (seed `0xA3CB_0216`; the sweep's T008): a
+/// `LeafParent`'s drop marks before it gives the body back; the give-back
+/// wakes the waiter, whom the mark turns away. Mutant PANIC-LEAFPARENT: W
+/// takes the latch and returns `Ok` in every execution.
+#[test]
+fn panic_guard_map_latch() {
+    panic_test(0xA3CB_0216, "panic_guard_map_latch", Guard::MapLatch);
 }

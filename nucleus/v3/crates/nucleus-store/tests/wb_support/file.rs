@@ -4,6 +4,11 @@
 //! made (I-NO-INPLACE's write hook), and can fail one write or every
 //! `set_len`.
 //!
+//! Card A-3c-C-E (Work 8; A-3c-B-F2 item 3) adds the read-fault switches
+//! [`WbFile::fail_read_at`] and [`WbFile::short_read_at`], in the shape of
+//! its `fail_write_at`: a load's P8 read error (58030) and its short read
+//! (XX001), which a gated pin must mark and a client read must not.
+//!
 //! Its own locks are std's, held only inside one call and with no facade
 //! operation inside, so a model execution sees each call as one step. The
 //! on-write check never panics and never fails the write: its `Err` is
@@ -46,6 +51,10 @@ pub struct WbFile {
     violations: Mutex<Vec<String>>,
     fail_write_at: Mutex<Option<u64>>,
     fail_set_len: Mutex<bool>,
+    /// The offset whose reads fail (card A-3c-C-E, Work 8).
+    fail_read_at: Mutex<Option<u64>>,
+    /// The offset whose reads return half a page (card A-3c-C-E, Work 8).
+    short_read_at: Mutex<Option<u64>>,
 }
 
 /// Lock a test mutex, recovering from poison: a panicking test thread must
@@ -94,6 +103,8 @@ impl WbFile {
             violations: Mutex::new(Vec::new()),
             fail_write_at: Mutex::new(None),
             fail_set_len: Mutex::new(false),
+            fail_read_at: Mutex::new(None),
+            short_read_at: Mutex::new(None),
         })
     }
 
@@ -111,6 +122,22 @@ impl WbFile {
     /// Make every later `set_len` fail with the injected error.
     pub fn fail_set_len(&self, yes: bool) {
         *lock(&self.fail_set_len) = yes;
+    }
+
+    /// Make the read at byte offset `off` fail with the injected error
+    /// (card A-3c-C-E, Work 8; `Pool::load`'s P8 read error, 58030);
+    /// `None` stops it. In the shape of [`WbFile::fail_write_at`]: the read
+    /// is logged, as every read is, and nothing is read of the file.
+    pub fn fail_read_at(&self, off: Option<u64>) {
+        *lock(&self.fail_read_at) = off;
+    }
+
+    /// Make the read at byte offset `off` return half of the buffer's
+    /// length (card A-3c-C-E, Work 8; `Pool::load`'s P8 short read, XX001:
+    /// "the reference names a page past the end of the file"); `None` stops
+    /// it. The read is logged with the length asked for.
+    pub fn short_read_at(&self, off: Option<u64>) {
+        *lock(&self.short_read_at) = off;
     }
 
     /// Every page write made, in order.
@@ -145,6 +172,15 @@ impl WbFile {
 impl File for WbFile {
     fn read_at(&self, off: u64, buf: &mut [u8]) -> Result<usize, EnvError> {
         lock(&self.reads).push((off, buf.len()));
+        // Card A-3c-C-E, Work 8: the read faults, each checked after the
+        // log entry, as a failed write is.
+        if *lock(&self.fail_read_at) == Some(off) {
+            return Err(injected("read_at"));
+        }
+        if *lock(&self.short_read_at) == Some(off) {
+            let half = buf.len() / 2;
+            return self.inner.read_at(off, &mut buf[..half]);
+        }
         self.inner.read_at(off, buf)
     }
 
