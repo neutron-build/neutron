@@ -101,6 +101,10 @@ cp "$src/docs/README.md" "$r/nucleus/v3/docs/README.md"
 echo "ci" >"$r/.forgejo/workflows/nucleus-v3.yml"
 # The copied gate must not recurse into these tests.
 printf '#!/usr/bin/env bash\nexit 0\n' >"$r/nucleus/v3/scripts/test-enforcement.sh"
+# … nor run the API-surface lint's self-test (card A-1a-B-F2): it builds xtask
+# and reads manifests with a real cargo, and the fake cargo below runs nothing.
+# The row AS1 (below, after GS30) runs the real script for that very reason.
+printf '#!/usr/bin/env bash\nexit 0\n' >"$r/nucleus/v3/scripts/check-api-surface.sh"
 echo base >"$r/nucleus/v3/spikes/base.txt"
 git -C "$r" add -A && git -C "$r" commit -qm "nucleus v3: BOOT work"
 printf 'Card: BOOT\nClass: core\nCard-gate: P\nVerdict: MERGE\nGate-tier: P\nGate-model: test-model\nGate-session: t\nDate: 2026-10-17\nGate-exit: GATE EXIT=0\nCommit: %s\nMutants: n/a\nFollowups: none\n' "$(git -C "$r" rev-parse HEAD)" >"$r/nucleus/v3/verdicts/BOOT.md"
@@ -562,7 +566,9 @@ git init -q -b nucleus/v3-scaffold "$gs"
 mkdir -p "$gs/nucleus/v3/scripts" "$gs/nucleus/v3/tools" "$gs/nucleus/v3/docs" "$gs/nucleus/v3/verdicts" "$gs/nucleus/v3/spikes"
 cp "$src/scripts/gate.sh" "$src/scripts/git-env.sh" "$gs/nucleus/v3/scripts/"
 printf '#!/usr/bin/env bash\nexit 0\n' >"$gs/nucleus/v3/scripts/check-core-paths.sh"
-printf '#!/usr/bin/env bash\nexit 0\n' >"$gs/nucleus/v3/scripts/check-api-surface.sh"
+# The API-surface stub answers 0 unless a row sets GS_API_RC (the lint) or
+# GS_SELF_RC (its --self-test): rows GS29 and GS30 fail one step at a time.
+printf '#!/usr/bin/env bash\n[ "${1:-}" = --self-test ] && exit "${GS_SELF_RC:-0}"\nexit "${GS_API_RC:-0}"\n' >"$gs/nucleus/v3/scripts/check-api-surface.sh"
 printf '#!/usr/bin/env bash\necho ENF-RAN\nexit "${GS_ENF_RC:-0}"\n' >"$gs/nucleus/v3/scripts/test-enforcement.sh"
 for f in tools/run_card.py CORE_PATHS docs/README.md verdicts/README.md spikes/base.txt; do echo base >"$gs/nucleus/v3/$f"; done
 git -C "$gs" add -A && git -C "$gs" commit -qm "gs base"
@@ -585,7 +591,7 @@ gs_skipped() {
   local n=${1:-0} s; cat "$t/gs.out"
   [ "$(cat "$t/gs.rc")" = "$n" ] && [ "$(tail -n 1 "$t/gs.out")" = "GATE EXIT=$n" ] && grep -qxF "$GS_SKIP" "$t/gs.out" &&
     ! grep -qx 'ENF-RAN' "$t/gs.out" && ! grep -q '^STEP enforcement-tests EXIT=' "$t/gs.out" || return 1
-  for s in test clippy fmt deny wasm32 core-paths-selftest api-surface; do grep -q "^STEP $s EXIT=[0-9]*$" "$t/gs.out" || { echo "no STEP $s line"; return 1; }; done
+  for s in test clippy fmt deny wasm32 core-paths-selftest api-surface-selftest api-surface; do grep -q "^STEP $s EXIT=[0-9]*$" "$t/gs.out" || { echo "no STEP $s line"; return 1; }; done
 }
 # gs_ran WHY [ENF_RC [N]]: the suite ran (ENF-RAN, `STEP enforcement-tests
 # EXIT=ENF_RC`, default 0), no SKIPPED line, the reason line names WHY, exit N
@@ -718,6 +724,24 @@ gsrun
 expect_ok "gate: GS28: a gitlink under tools/ runs the suite though diff.ignoreSubmodules=all is configured" gs_ran "the change touches the tooling: nucleus/v3/tools/sub"
 git -C "$gs" config --unset diff.ignoreSubmodules
 git -C "$gs" checkout -q -f nucleus/v3-scaffold
+# GS29-GS30 (card A-1a-B-F2): the status of each api-surface step reaches the
+# gate. The stub refuses one invocation at a time; the other step and every
+# other step still pass, and the gate is red.
+gs_api() {
+  local step=$1 other=$2
+  gs_skipped 1 &&
+    grep -qx "STEP $step EXIT=1" "$t/gs.out" && grep -qx "STEP $other EXIT=0" "$t/gs.out"
+}
+gsrun GS_API_RC=1
+expect_ok "gate: GS29: a failing api-surface step gives STEP api-surface EXIT=1, GATE EXIT=1, exit 1" gs_api api-surface api-surface-selftest
+gsrun GS_SELF_RC=1
+expect_ok "gate: GS30: a failing api-surface-selftest step gives STEP api-surface-selftest EXIT=1, GATE EXIT=1, exit 1" gs_api api-surface-selftest api-surface
+# AS1 (card A-1a-B-F2): the lint's self-test cannot pass without a real cargo.
+# Under this suite's fake cargo nothing is built and nothing is refused, so
+# every refusal case fails and the self-test exits 1. (The gate's own
+# api-surface-selftest step is the passing run, with the real cargo.)
+as_vacuous() { (cd "$src" && bash scripts/check-api-surface.sh --self-test); }
+expect_no "api-surface self-test: under a cargo that runs nothing the self-test fails; it never passes vacuously" as_vacuous
 
 # --- queue-check ------------------------------------------------------------
 git -C "$r" checkout -q nucleus/v3-scaffold

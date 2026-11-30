@@ -1,8 +1,30 @@
 # Public items of the core crates (nucleus-store, nucleus-env, nucleus-am,
 # nucleus-txn) that standard-tier (non-core) code may use. Checked by
 # scripts/check-api-surface.sh. One crate-qualified path per line (underscored
-# crate names); an entry allows itself and everything below it (variants,
-# associated items). Widening this is a premium decision.
+# crate names); an entry allows itself and everything below it (modules,
+# variants), with one exception (card A-1a-B-F2): the associated fns and consts
+# of a listed type each need an entry of their own. A type is listed through
+# an entry that names it and through a module or crate-root entry above it.
+# So an entry `nucleus_store::BTree` allows the type and admits neither
+# `BTree::open` nor `t.root_page()`; list `nucleus_store::BTree::open` to
+# allow the first. The type is followed under every name a crate gives it
+# (`use … as T`, a `type` alias, a re-export, `Self` in an `impl` for it) and
+# under every name a core crate gives it. A withheld name after `::` is
+# refused unless the head of its path is proved to be something other than a
+# listed type: a type or a module the crate declares, a name of the prelude,
+# the standard library or a dependency, and each segment between. A type
+# alias, a generic parameter, an associated type and a projection are never
+# proved (`T::Item::CAP`, `Id::<BTree>::CAP`, `<Id<BTree>>::CAP`,
+# `<BTree as Same>::Me::open`): the type can be reached that way. Nor is a
+# name proved in a crate that binds a name to a type through a macro
+# variable (`type $x`, `use … as $x` in a rule). A turbofish on a proven
+# head is free (`Vec::<u32>::new()`). A
+# name withheld that way is also refused as a method call after a dot, on
+# every receiver in all standard-tier code, because the lint cannot see a
+# receiver's type: a value of the type reaches a file that never names it by
+# inference. So a same-named method of another type is refused too: list the
+# item. A trailing `::*` is the same
+# as the bare path. Widening this is a premium decision.
 # Provenance (card A-1a): the header of nucleus/v2/api-allowlist.txt at
-# 187cb226a9bf57ab2a7ba6b2b90fb28cdaf27c6b. No entries yet: no standard-tier
-# crate uses a core crate (PLAN-v3 §6.1).
+# 187cb226a9bf57ab2a7ba6b2b90fb28cdaf27c6b; the exception is card A-1a-B-F2's.
+# No entries yet: no standard-tier crate uses a core crate (PLAN-v3 §6.1).
