@@ -55,7 +55,7 @@ use btree_wb_support::{
 };
 use nucleus_store::StoreError;
 use nucleus_store::btree::{BTree, Inserted, RestartCause, TreeEvent};
-use nucleus_store::buf::{FrameReservation, HookPoint, MapShape, PageKey, Pin, Pool};
+use nucleus_store::buf::{HookPoint, MapShape, PageKey, Pin, Pool};
 use nucleus_store::sync::StdPrimitives;
 use wb_support::ckpt::s1_checkpoint;
 use wb_support::drive::s1_flip;
@@ -153,9 +153,9 @@ struct Outcome {
     after_b: Option<(MapShape, Option<u32>)>,
     /// The root's level at B's growth pause (the I-MAP-GROW variants).
     level_at_pause: Option<u8>,
-    /// The fill: how many spares were dirtied, and how many frames the
-    /// controller reserved (0: spares alone fill the pool, asserted).
-    fill: (usize, usize),
+    /// The fill: how many spares were dirtied (spares alone fill the pool:
+    /// [`fill`] refuses a fixture whose spares run out).
+    dirtied: usize,
     /// What did not hold, each with what was seen.
     problems: Vec<String>,
 }
@@ -479,10 +479,8 @@ impl Script<'_> {
                 }
             }
             // The fill: spares alone (Work 2's "a pin and an insert that
-            // fits, each"); the reservations it answers are held until both
-            // inserts ended, and asserted 0.
-            let mut reservations: Vec<FrameReservation<'_, WbFile, StdPrimitives>> = Vec::new();
-            out.fill = fill(pool, &fx.spares, &mut reservations).map_err(said)?;
+            // fits, each"), each dirtied in a frame of its own.
+            out.dirtied = fill(pool, &fx.spares).map_err(said)?;
             // The probe, then B.
             arm_probe(ctl, m)?;
             ctl.pause_each(B_PROBE, |msg| {
@@ -571,7 +569,6 @@ impl Script<'_> {
                     "the controller recorded violations: {violations:?}"
                 ));
             }
-            drop(reservations);
             drop(m_pin);
             Ok(())
         })();
@@ -755,11 +752,8 @@ fn race(fanout: u64, a: u64, place: Place, state: State) -> Result<(), String> {
             out.b_log
         ));
     }
-    if out.fill.1 != 0 {
-        problems.push(format!(
-            "the fill reserved {} frames of the controller's own: spares alone fill the pool",
-            out.fill.1
-        ));
+    if out.dirtied == 0 {
+        problems.push("the fill dirtied no spare: the pool was full before it".to_string());
     }
     if !out
         .b_log
@@ -837,16 +831,14 @@ fn race(fanout: u64, a: u64, place: Place, state: State) -> Result<(), String> {
     }
     println!(
         "race variant {:?}/{:?}: F {}, fanout {fanout}, a {}, M {}, the root at level {} before, \
-         the fill dirtied {} spares and reserved {} frames, {} probes ({:?}), B's EvictWrites in \
-         its window {}",
+         the fill dirtied {} spares, {} probes ({:?}), B's EvictWrites in its window {}",
         place,
         state,
         fx.pool.frames(),
         fx.a,
         fx.m,
         shape_before.root_level,
-        out.fill.0,
-        out.fill.1,
+        out.dirtied,
         out.probes.len(),
         out.probes,
         out.b_evict_writes,

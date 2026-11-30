@@ -965,21 +965,16 @@ pub fn dirty_spare<P: Primitives>(pool: &Pool<WbFile, P>, spare: u64) -> Result<
 /// The fill (card A-4a-E-B, Work 2): evict every clean page no thread pins
 /// and dirty spares, each by a pin and an insert that fits, until no frame
 /// is free and every resident frame no thread pins is dirty, so that the
-/// next frame acquisition must evict a dirty page. When the spares run out
-/// first, the frames still free are taken by the caller's own reservations,
-/// held until the caller drops them (the harness's run (3), whose budget
-/// admits one spare: Limit 6); a test that needs the fill made by spares
-/// alone asserts the second count is 0. Answers how many spares were
-/// dirtied and how many frames were reserved.
+/// next frame acquisition must evict a dirty page. Spares alone fill the
+/// pool: a fixture whose spares run out first is refused, since a frame the
+/// controller reserved itself is not the dirty page the card names. Answers
+/// how many spares were dirtied.
 ///
 /// # Errors
 ///
-/// As the pool, and when a thread-unpinned frame stays clean.
-pub fn fill<'p, P: Primitives>(
-    pool: &'p Pool<WbFile, P>,
-    spares: &[u64],
-    reservations: &mut Vec<nucleus_store::buf::FrameReservation<'p, WbFile, P>>,
-) -> Result<(usize, usize), StoreError> {
+/// As the pool, [`invalid`] when the spares run out with a frame still
+/// free, and when a thread-unpinned frame stays clean.
+pub fn fill<P: Primitives>(pool: &Pool<WbFile, P>, spares: &[u64]) -> Result<usize, StoreError> {
     let mut dirtied = 0;
     for &spare in spares {
         if pool.stats()?.free == 0 {
@@ -998,13 +993,12 @@ pub fn fill<'p, P: Primitives>(
         dirty_spare(pool, spare)?;
         dirtied += 1;
     }
-    let mut reserved = 0;
-    while pool.stats()?.free > 0 {
-        reservations.push(pool.reserve_with(&Hold::nothing())?);
-        reserved += 1;
-        if reserved > usize::try_from(pool.frames()).unwrap_or(usize::MAX) {
-            return Err(invalid("the fill's reservations did not end"));
-        }
+    let free = pool.stats()?.free;
+    if free != 0 {
+        return Err(invalid(&format!(
+            "the fill's {} spares ran out with {free} frames still free",
+            spares.len()
+        )));
     }
     let clean = clean_unpinned(pool)?;
     if !clean.is_empty() {
@@ -1012,7 +1006,7 @@ pub fn fill<'p, P: Primitives>(
             "the fill left these thread-unpinned frames clean: {clean:?}"
         )));
     }
-    Ok((dirtied, reserved))
+    Ok(dirtied)
 }
 
 /// The map-latch probe (card A-4a-E-B, Work 4): on scope `s`, a probe thread

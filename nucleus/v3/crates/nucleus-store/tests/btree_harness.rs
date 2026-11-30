@@ -36,7 +36,6 @@ use harness::{Bounds, Explore, Harness, Shuttle, check};
 use nucleus_store::StoreError;
 use nucleus_store::btree::{BTree, Inserted, RestartCause, TreeEvent};
 use nucleus_store::buf::{Hold, HookPoint, PageKey, PinOutcome};
-use wb_support::WbFile;
 use wb_support::drive::s1_flip;
 use wb_support::wb_pool;
 
@@ -309,16 +308,13 @@ fn t_alloc_restart_race_loading() {
 }
 
 /// The scenario of run (3), built inside the execution: Work 2's fixture at
-/// fanout 2 and `a` = 8, with one spare. The fill dirties that spare by a pin
-/// and an insert that fits, then takes the frames still free by the
-/// controller's own reservations, held until both inserts ended: at
-/// `F_min(4, 3)` = 92 frames (86 ordinary) spares alone would need 54 of
-/// them, and with them this test takes 491 s per 1000 executions, past
-/// Limit 6's 120 s (a judgment call of the RESULT). The state is Work 2's:
-/// `free` 0, every resident frame no thread pins dirty, so B's frame
-/// acquisition evicts a dirty page.
+/// fanout 2 and `a` = 60 (`M` = 30, under a level-1 MapInner that does not
+/// exist), whose 54 spares alone fill the pool: `F_min(4, 3)` = 92 frames
+/// leave 48 of the 86 ordinary frames free at the fill, for the 6 pages the
+/// controller pins, Ld's frame for `M`, the 30 MapLeafs and B's reserved
+/// frame.
 fn race_loading<H: Harness>() -> Result<(), String> {
-    let (fanout, a) = (2u64, 8u64);
+    let (fanout, a) = (2u64, 60u64);
     let m = a / fanout;
     let frames = f_min(4, 3);
     let (_file, pool) = store_at_floor::<H>(frames, fanout, 4, 3).map_err(said)?;
@@ -372,8 +368,6 @@ fn race_loading<H: Harness>() -> Result<(), String> {
             .insert(&new_b.key, &new_b.value, 0)
     });
     let mut ld: Option<Answer<H, Result<(), StoreError>>> = None;
-    // The fill's reservations, held until both inserts ended.
-    let mut reservations: Vec<nucleus_store::buf::FrameReservation<'_, WbFile, H>> = Vec::new();
     let run = (|| -> Result<(), String> {
         next_matching(
             &ctl,
@@ -422,12 +416,11 @@ fn race_loading<H: Harness>() -> Result<(), String> {
             is_stop,
             "Ld's LoadPublished",
         )?;
-        // The fill: the spare by a pin and an insert that fits, then the
-        // frames still free by the controller's own reservations, held
-        // until both inserts ended; then no frame is free and every
-        // resident frame no thread pins is dirty.
-        let (dirtied, _reserved) = fill(&pool, &spares, &mut reservations).map_err(said)?;
-        if dirtied != 1
+        // The fill: spares alone (Work 2's "a pin and an insert that fits,
+        // each"), until no frame is free and every resident frame no thread
+        // pins is dirty.
+        let dirtied = fill(&pool, &spares).map_err(said)?;
+        if dirtied == 0
             || pool.stats().map_err(said)?.free != 0
             || !clean_unpinned(&pool).map_err(said)?.is_empty()
         {
@@ -449,7 +442,6 @@ fn race_loading<H: Harness>() -> Result<(), String> {
     let b_out = H::join(b).map_err(said)?.map_err(said)?;
     let ld_out = ld.map(H::join).ok_or("Ld was not started")?.map_err(said)?;
     run?;
-    drop(reservations);
     if b_out != Inserted::New {
         return Err(format!("B's insert gave {}", said(b_out)));
     }
