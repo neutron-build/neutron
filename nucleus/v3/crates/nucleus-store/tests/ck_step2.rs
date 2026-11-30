@@ -59,12 +59,11 @@ use buf_support::{Event, NO_FRAME, NO_KEY, Pauser, spawn};
 use nucleus_store::StoreError;
 use nucleus_store::buf::{
     EvictOutcome, FrameId, Hold, Hook, HookPoint, ImageKey, ImageListInfo, ImageMapRoot, PageKey,
-    PinOutcome, Pool, ReserveFrame, ReserveInfo, ReserveSlotInfo, SlotUse,
+    Pool, ReserveFrame, ReserveInfo, ReserveSlotInfo, SlotUse,
 };
 use nucleus_store::latch::Holders;
 use nucleus_store::map::MapGeometry;
 use nucleus_store::meta::Ref;
-use nucleus_store::poison::Sqlstate;
 use nucleus_store::sync::StdPrimitives;
 use wb_support::ckpt::{
     EpochOracle, ImageRead, TwoCkptFixture, ckpt_fixture, first_touch, pin_and_drop, s1_checkpoint,
@@ -87,6 +86,31 @@ fn mapleaf(i: u64) -> PageKey {
 
 /// The page size of every fixture, as a `u64`.
 const PS64: u64 = PS as u64;
+
+/// A finding a controller recorded as text: what a pool call answered, or
+/// its error.
+type Found<T> = Result<T, String>;
+
+/// A reserve index the reserve's index holds, or none.
+type Slot = Found<Option<u32>>;
+
+/// A record the image-record list holds, or none.
+type Record = Found<Option<Ref>>;
+
+/// What a reserve slot holds.
+type SlotState = Found<ReserveSlotInfo>;
+
+/// Who holds a latch.
+type Held = Found<Holders>;
+
+/// The pool shared with a recording hook that reads it.
+type SharedPool = Arc<Pool<WbFile, StdPrimitives>>;
+
+/// The hook's weak reference to the shared pool.
+type WeakPool = std::sync::Weak<Pool<WbFile, StdPrimitives>>;
+
+/// A record where the list took it, with the marker at its slot.
+type Appended = Found<(Option<Ref>, u8)>;
 
 /// The page kind of an LPID's page, as the write log names it.
 const KIND_LEAF: u8 = 3;
@@ -241,16 +265,6 @@ fn evicted(pool: &Pool<WbFile, StdPrimitives>, key: PageKey) -> Result<(), Strin
             "evicting {key:?} gave {other:?} where Obtained was expected"
         )),
     }
-}
-
-/// Whether `r` is a refusal of class `InternalError` (XX000).
-fn is_internal<T>(r: &Result<T, StoreError>) -> bool {
-    r.as_ref().err().map(|e| e.sqlstate()) == Some(Sqlstate::InternalError)
-}
-
-/// Whether `r` is a damage refusal of class `DataCorrupted` (XX001).
-fn is_corrupt<T>(r: &Result<T, StoreError>) -> bool {
-    r.as_ref().err().map(|e| e.sqlstate()) == Some(Sqlstate::DataCorrupted)
 }
 
 /// Release every pause C meets on its way to its end, and join nothing: the
@@ -502,8 +516,6 @@ struct Claimed {
     at_pause: Option<ClaimPause>,
     /// C's first queueing or phase report.
     deciding: Event,
-    /// The events until it.
-    events: Vec<Event>,
     /// W's first touch.
     r_w: Result<(), String>,
     /// C's checkpoint.
@@ -591,7 +603,6 @@ fn t_step2_waits_case() -> Result<(), String> {
                 candidate: None,
                 at_pause: None,
                 deciding: Event::Disconnected,
-                events: Vec::new(),
                 r_w: joined(w.join())?,
                 r_c: Err("C did not run".into()),
             });
@@ -604,13 +615,11 @@ fn t_step2_waits_case() -> Result<(), String> {
         let c = spawn(s, &pz, "C", || s1_checkpoint(&pool).map_err(said));
         // The first of C's queueing on a latch, its map phase's start, and
         // its end.
-        let mut events = Vec::new();
         let deciding = loop {
             let ev = pz.next_event();
             let end = matches!(ev, Event::Done("C") | Event::Disconnected);
             let hit = matches!(ev, Event::Seen(HookPoint::LatchQueued, _, _))
                 || seen(&ev, HookPoint::MapPhaseStarted, NO_KEY);
-            events.push(ev);
             if hit || end {
                 break ev;
             }
@@ -624,7 +633,6 @@ fn t_step2_waits_case() -> Result<(), String> {
             candidate,
             at_pause,
             deciding,
-            events,
             r_w,
             r_c,
         })
@@ -634,7 +642,6 @@ fn t_step2_waits_case() -> Result<(), String> {
         candidate,
         at_pause,
         deciding,
-        events: _,
         r_w,
         r_c,
     } = run;
@@ -711,7 +718,7 @@ fn t_step2_waits_case() -> Result<(), String> {
         ));
     }
     let read = check_image(&file, root, &oracle, 1, &pool, 2)?;
-    if read.markers.get(&1) != Some(&0x81) || read.slots.contains(&s_c) != true {
+    if read.markers.get(&1) != Some(&0x81) || !read.slots.contains(&s_c) {
         return Err(format!(
             "image 1 gives page 1 the marker {:?} and names the claim's slot {}: {:?}",
             read.markers.get(&1),
@@ -1028,11 +1035,7 @@ struct Victimized {
     /// X's first event.
     first: Event,
     /// The register, the list and the victim's latch at X's pause.
-    at_pause: Option<(
-        Result<u32, String>,
-        Result<Option<Ref>, String>,
-        Result<Holders, String>,
-    )>,
+    at_pause: Option<(Found<u32>, Record, Held)>,
     /// Whether C's map phase started before its first queueing.
     started: bool,
     /// The drain's waits: each the frame it named.
@@ -2393,17 +2396,12 @@ struct AdoptionRun {
     /// The pages the data phase adopted.
     adoptions: Vec<PageKey>,
     /// At each `MapSourceSlot` of M: `(image_record(M), reserve_find(M))`.
-    source_slots: Vec<(Result<Option<Ref>, String>, Result<Option<u32>, String>)>,
+    source_slots: Vec<(Record, Slot)>,
 }
 
 /// The pool shared with a recording hook that reads it: the hook holds a
 /// weak reference, so nothing leaks.
-fn shared(
-    pool: Pool<WbFile, StdPrimitives>,
-) -> (
-    Arc<Pool<WbFile, StdPrimitives>>,
-    std::sync::Weak<Pool<WbFile, StdPrimitives>>,
-) {
+fn shared(pool: Pool<WbFile, StdPrimitives>) -> (SharedPool, WeakPool) {
     let pool = Arc::new(pool);
     let weak = Arc::downgrade(&pool);
     (pool, weak)
@@ -2571,7 +2569,7 @@ fn t_step2_take_case() -> Result<(), String> {
         || pool.frame_of(mapleaf(3)).map_err(said)?.is_some()
     {
         return Err(format!(
-            "MapLeaf 3's home is {h3:?}: not an eviction home at epoch 1 with no image ref and \\
+            "MapLeaf 3's home is {h3:?}: not an eviction home at epoch 1 with no image ref and \
              no frame"
         ));
     }
@@ -2704,7 +2702,7 @@ struct ClaimRun {
     /// Y's first touch.
     r_y: Result<(), String>,
     /// The list's record for M, read where C built M.
-    record_at_build: Option<Result<Option<Ref>, String>>,
+    record_at_build: Option<Record>,
     /// C's checkpoint.
     r_c: Result<ImageMapRoot, String>,
 }
@@ -2735,7 +2733,7 @@ fn t_step2_claim_case() -> Result<(), String> {
     let oracle = fixture_oracle(31, &[], &[2])?;
     let f_n = reserve_frame(&pool, 0)?;
     let (pool, weak) = shared(pool);
-    let record: Arc<Mutex<Option<Result<Option<Ref>, String>>>> = Arc::default();
+    let record: Arc<Mutex<Option<Record>>> = Arc::default();
     let into = Arc::clone(&record);
     let recorder: Hook = Arc::new(move |point, key, _frame| {
         if point == HookPoint::MapBuilt
@@ -3170,7 +3168,7 @@ fn drain_map_copy_case() -> Result<(), String> {
         .position(|e| *e == Event::Seen(HookPoint::MapDrainWait, NO_KEY, f_n));
     if started.is_none_or(|at| waited.is_none_or(|w| w < at)) {
         return Err(format!(
-            "C's drain did not report its wait on frame N after its map phase started: \\
+            "C's drain did not report its wait on frame N after its map phase started: \
              {events:?}"
         ));
     }
@@ -3211,7 +3209,7 @@ struct RecordRun {
     /// look, its queueing on the copy, or its end.
     first_after: Event,
     /// The reserve and the list once Y ended.
-    after_y: (Result<Option<u32>, String>, Result<Option<Ref>, String>),
+    after_y: (Slot, Record),
     /// In the order run, the event after the queueing: C's first look of the
     /// re-check of the record base, or its end.
     then: Option<Event>,
@@ -3509,7 +3507,7 @@ fn record_case(order_run: bool) -> Result<(), String> {
             ))
     {
         return Err(format!(
-            "after C's queueing on the copy its next event was {then:?}, not the first look of \\
+            "after C's queueing on the copy its next event was {then:?}, not the first look of \
              its re-check"
         ));
     }
@@ -3524,7 +3522,7 @@ fn record_case(order_run: bool) -> Result<(), String> {
     ];
     if got != [Some(0xA1), Some(0x12), Some(0xB5), Some(0xB9), Some(0xBD)] {
         return Err(format!(
-            "image 2 gives pages 1, 2, 5, 9 and 13 the markers {got:?}, not 0xA1, 0x12, 0xB5, \\
+            "image 2 gives pages 1, 2, 5, 9 and 13 the markers {got:?}, not 0xA1, 0x12, 0xB5, \
              0xB9 and 0xBD"
         ));
     }
@@ -3576,7 +3574,7 @@ fn t_step2_record_null_case() -> Result<(), String> {
         || pool.frame_of(mapleaf(3)).map_err(said)?.is_some()
     {
         return Err(format!(
-            "MapLeaf 3's home is {h3:?}: not an eviction home at epoch 1 with no image ref and \\
+            "MapLeaf 3's home is {h3:?}: not an eviction home at epoch 1 with no image ref and \
              no frame"
         ));
     }
@@ -3704,14 +3702,14 @@ fn t_step2_record_null_case() -> Result<(), String> {
     let home = home?;
     if home.epoch != 2 || home.slot == h3.slot {
         return Err(format!(
-            "M's home once W evicted it is {home:?}, not a home of epoch 2, above k, elsewhere \\
+            "M's home once W evicted it is {home:?}, not a home of epoch 2, above k, elsewhere \
              than h3"
         ));
     }
     let want = Event::Seen(HookPoint::LatchQueued, mapleaf(3), f_n);
     if deciding != want {
         return Err(format!(
-            "C's first event after its release was {deciding:?}, not its queueing on the claimed \\
+            "C's first event after its release was {deciding:?}, not its queueing on the claimed \
              copy's latch: the null base was taken without its re-check finding the copy"
         ));
     }
@@ -3735,11 +3733,7 @@ struct Pending {
     /// X's first event.
     first: Event,
     /// At X's pause: the list's record for M, M's ref, and the register.
-    at_pause: Option<(
-        Result<Option<Ref>, String>,
-        Result<Ref, String>,
-        Result<u32, String>,
-    )>,
+    at_pause: Option<(Record, Found<Ref>, Found<u32>)>,
     /// `s1`'s use once C ended.
     use_after_c: Result<SlotUse, String>,
     /// X's eviction and C's checkpoint.
@@ -3912,11 +3906,9 @@ fn t_step2_current_home_pending_case() -> Result<(), String> {
     let reload = pin(&pool, mapleaf(2), &Hold::nothing())
         .map_err(said)
         .and_then(|p| {
-            let out = p
-                .latch_shared()
+            p.latch_shared()
                 .map_err(said)
-                .and_then(|g| nucleus_store::map::map_ref(&g, &geom()?, 1).map_err(said));
-            out
+                .and_then(|g| nucleus_store::map::map_ref(&g, &geom()?, 1).map_err(said))
         });
     let read = check_image(&file, root, &oracle, 1, &pool, 2)?;
     slots.agree(&pool)?;
@@ -3953,11 +3945,11 @@ fn t_step2_current_home_pending_case() -> Result<(), String> {
 /// releases the written frame's latch"): the hook reads the pool through a
 /// weak reference.
 fn record_at_append(
-    weak: &std::sync::Weak<Pool<WbFile, StdPrimitives>>,
+    weak: &WeakPool,
     key: PageKey,
     file: &Arc<WbFile>,
-) -> (Arc<Mutex<Vec<Result<(Option<Ref>, u8), String>>>>, Hook) {
-    let seen: Arc<Mutex<Vec<Result<(Option<Ref>, u8), String>>>> = Arc::default();
+) -> (Arc<Mutex<Vec<Appended>>>, Hook) {
+    let seen: Arc<Mutex<Vec<Appended>>> = Arc::default();
     let into = Arc::clone(&seen);
     let file = Arc::clone(file);
     let weak = weak.clone();
@@ -4000,7 +3992,7 @@ struct D1Wait {
     r_c: Result<ImageMapRoot, String>,
     /// Page 5's record where the list took it: the record and the marker at
     /// its slot; empty if the list never took one.
-    record: Vec<Result<(Option<Ref>, u8), String>>,
+    record: Vec<Appended>,
 }
 
 /// The pass checks of `t_step2_d1_wait`'s two forms and of
@@ -4026,7 +4018,7 @@ fn d1_pass(
     let want = Event::Seen(HookPoint::LatchQueued, lpid(5), f5);
     if deciding != want {
         return Err(format!(
-            "C's first event was {deciding:?}, not its queueing on page 5's frame: D1 did not \\
+            "C's first event was {deciding:?}, not its queueing on page 5's frame: D1 did not \
              wait for the frame's latch"
         ));
     }
@@ -4296,6 +4288,11 @@ fn t_step2_phase_order_case() -> Result<(), String> {
                 false,
             ));
         }
+        let candidate = arrived_frame(&holding);
+        if candidate != Some(f_n) {
+            pz.release_all();
+            return Err(format!("W's candidate is frame {candidate:?}, not frame N"));
+        }
         let c = spawn(s, &pz, "C", || s1_checkpoint(&pool).map_err(said));
         let deciding = loop {
             let ev = pz.next_event();
@@ -4342,10 +4339,11 @@ fn t_step2_phase_order_case() -> Result<(), String> {
         return Err(format!("W's first event was {:?}", run.holding));
     }
     if !copy_written {
-        return Err(format!(
-            "no Step2CopyWrite of page 5's copy came before C's end: D2 ran before the first \\
+        return Err(
+            "no Step2CopyWrite of page 5's copy came before C's end: D2 ran before the first \
              touch installed the copy"
-        ));
+                .to_string(),
+        );
     }
     d1_pass(&file, &pool, &oracle, f5, run)
 }
@@ -4357,13 +4355,7 @@ struct AdoptOrder {
     first: Event,
     /// At the pause: page 5's latch and pin count, the reserve's copy of
     /// MapLeaf 1, page 5's entry, and the list's record for page 5.
-    at_pause: (
-        Result<Holders, String>,
-        Result<u64, String>,
-        Result<Option<u32>, String>,
-        Result<Ref, String>,
-        Result<Option<Ref>, String>,
-    ),
+    at_pause: (Held, Found<u64>, Slot, Found<Ref>, Record),
     /// X's eviction of MapLeaf 1.
     r_x: Result<(), String>,
     /// C's checkpoint.
@@ -4387,7 +4379,6 @@ fn t_step2_adopt_order_case() -> Result<(), String> {
     let (file, pool) = ckpt_fixture::<StdPrimitives>(31, &[5], &[], false)?;
     let oracle = fixture_oracle(31, &[5], &[])?;
     s3_touch_leaves(&pool, &[1]).map_err(said)?;
-    let f_n = reserve_frame(&pool, 0)?;
     let f5 = frame_of(&pool, lpid(5)).map_err(said)?;
     let pz = Pauser::new();
     pool.set_hook(Some(m4_budget(pz.hook())));
@@ -4453,7 +4444,7 @@ fn t_step2_adopt_order_case() -> Result<(), String> {
     }
     if holders != Ok(Holders::Exclusive) || pins != Ok(1) || copy != Ok(Some(0)) {
         return Err(format!(
-            "at the pause page 5's latch is held by {holders:?} with {pins:?} pin(s), and \\
+            "at the pause page 5's latch is held by {holders:?} with {pins:?} pin(s), and \
              MapLeaf 1's copy is at reserve slot {copy:?}"
         ));
     }
@@ -4463,7 +4454,7 @@ fn t_step2_adopt_order_case() -> Result<(), String> {
     );
     if !set_first {
         return Err(format!(
-            "at the pause page 5's entry is {entry:?} and the list's record for it {record:?}: \\
+            "at the pause page 5's entry is {entry:?} and the list's record for it {record:?}: \
              the entry is not set before the pin that keeps the MapLeaf resident ends"
         ));
     }
@@ -4485,26 +4476,18 @@ struct CopyRelease {
     /// C's arrival at its append of page 1's record.
     first: Event,
     /// At it: the list's record, slot 0, and frame `N`'s latch.
-    at_append: (
-        Result<Option<Ref>, String>,
-        Result<ReserveSlotInfo, String>,
-        Result<Holders, String>,
-    ),
+    at_append: (Record, SlotState, Held),
     /// W's arrival at its candidate.
     second: Event,
     /// C's arrival at its release of frame `N`'s latch.
     third: Event,
     /// At it: slot 0 and the reserve's index.
-    at_release: (Result<ReserveSlotInfo, String>, Result<Option<u32>, String>),
+    at_release: (SlotState, Slot),
     /// W's first touch and C's checkpoint.
     r_w: Result<(), String>,
     r_c: Result<ImageMapRoot, String>,
     /// Once W ended: the list's records for pages 1 and 2, and W's copy.
-    after_w: (
-        Result<Option<Ref>, String>,
-        Result<Option<Ref>, String>,
-        Result<Option<u32>, String>,
-    ),
+    after_w: (Record, Record, Slot),
 }
 
 /// 23 `t_step2_copy_release` (A-3c-C-B-F2 (b); SS42; §5.6 "Reserve": "No
@@ -4700,7 +4683,7 @@ fn t_step2_copy_release_case() -> Result<(), String> {
     }
     if at_release != (Ok(ReserveSlotInfo::Detached), Ok(None)) {
         return Err(format!(
-            "at C's release of frame N's latch slot 0 is {:?} and the index holds {:?}, not \\
+            "at C's release of frame N's latch slot 0 is {:?} and the index holds {:?}, not \
              Detached and nothing: the copy was still findable under a released latch",
             at_release.0, at_release.1
         ));
@@ -4711,7 +4694,7 @@ fn t_step2_copy_release_case() -> Result<(), String> {
         || after_w.2 != Ok(Some(1))
     {
         return Err(format!(
-            "once W ended the list holds {:?} for page 1 and {:?} for page 2, and W's copy of \\
+            "once W ended the list holds {:?} for page 1 and {:?} for page 2, and W's copy of \
              MapLeaf 2 is at {:?}",
             after_w.0, after_w.1, after_w.2
         ));
@@ -4733,11 +4716,7 @@ struct StartsAgain {
     /// W1's arrival at its latched candidate.
     first: Event,
     /// At it: slot 0, the index, and the list's record for page 1.
-    at_pause: (
-        Result<ReserveSlotInfo, String>,
-        Result<Option<u32>, String>,
-        Result<Option<Ref>, String>,
-    ),
+    at_pause: (SlotState, Slot, Record),
     /// The reserve once the controller held its four frames.
     held: Result<ReserveInfo, String>,
     /// How many `ClaimCandidate` reports on page 1's copy W3 made before its
@@ -4963,7 +4942,7 @@ fn t_step2_starts_again_case() -> Result<(), String> {
     let second = Event::Seen(HookPoint::ClaimCandidate, lpid(1), f_n);
     if deciding != second || candidates != 2 {
         return Err(format!(
-            "W3's first event was {deciding:?} after {candidates} candidate report(s), not its \\
+            "W3's first event was {deciding:?} after {candidates} candidate report(s), not its \
              second pass's candidate: the writer did not start again"
         ));
     }
@@ -5003,19 +4982,11 @@ struct Overlap {
     /// W's arrival at its claim's write.
     first: Event,
     /// At it: the index, slot 0 and the list.
-    at_written: (
-        Result<Option<u32>, String>,
-        Result<ReserveSlotInfo, String>,
-        Result<Option<Ref>, String>,
-    ),
+    at_written: (Slot, SlotState, Record),
     /// W's arrival at its append.
     second: Event,
     /// At it: the list, the index and slot 0: the overlap.
-    at_appended: (
-        Result<Option<Ref>, String>,
-        Result<Option<u32>, String>,
-        Result<ReserveSlotInfo, String>,
-    ),
+    at_appended: (Record, Slot, SlotState),
     /// W's first touch, and the index once W ended.
     r_w: Result<(), String>,
     found_after: Result<Option<u32>, String>,
@@ -5156,7 +5127,7 @@ fn t_step2_claim_overlap_case() -> Result<(), String> {
         || at_appended.2 != claiming
     {
         return Err(format!(
-            "at W's append the list, the index and slot 0 are {at_appended:?}: the record and \\
+            "at W's append the list, the index and slot 0 are {at_appended:?}: the record and \
              the findable copy do not overlap"
         ));
     }
