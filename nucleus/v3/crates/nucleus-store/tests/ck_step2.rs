@@ -1341,6 +1341,12 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// An error for a state the controller never reached, of whatever type the
+/// field wants.
+fn unreached<T>(what: &str) -> Result<T, String> {
+    Err(what.to_string())
+}
+
 /// What `t_step2_adoption`'s controller recorded.
 #[derive(Debug)]
 struct Adopted {
@@ -3295,10 +3301,9 @@ fn record_case(order_run: bool) -> Result<(), String> {
         let first = pz.next_event();
         if !arrived(&first, HookPoint::MapSourceFrame, mapleaf(0)) {
             pz.release_all();
-            let none = || Err("W did not run".to_string());
             return Ok(RecordRun {
                 first,
-                reserve: none(),
+                reserve: unreached("W did not run"),
                 second: Event::Disconnected,
                 at_pause: None,
                 home: Err("W did not run".into()),
@@ -3335,7 +3340,6 @@ fn record_case(order_run: bool) -> Result<(), String> {
         let second = pz.next_event();
         if !arrived(&second, HookPoint::ClaimWritten, mapleaf(0)) {
             pz.release_all();
-            let none = || Err("Y was not paused".to_string());
             let r_y = joined(y.join())?;
             release_until_c_done(&pz);
             let r_c = joined(c.join())?;
@@ -3346,7 +3350,10 @@ fn record_case(order_run: bool) -> Result<(), String> {
                 at_pause: None,
                 home: Ok(home),
                 first_after: Event::Disconnected,
-                after_y: (none(), Err("Y was not paused".into())),
+                after_y: (
+                    unreached("Y was not paused"),
+                    Err("Y was not paused".into()),
+                ),
                 then: None,
                 r_y,
                 r_c,
@@ -3585,13 +3592,12 @@ fn t_step2_record_null_case() -> Result<(), String> {
         let first = pz.next_event();
         if !arrived(&first, HookPoint::MapSourceFrame, mapleaf(3)) {
             pz.release_all();
-            let none = || Err("W did not run".to_string());
             return Ok(NullRun {
                 first,
                 second: Event::Disconnected,
                 at_pause: None,
                 deciding: Event::Disconnected,
-                r_y: none(),
+                r_y: unreached("W did not run"),
                 r_c: joined(c.join())?,
             });
         }
@@ -3934,6 +3940,1238 @@ fn t_step2_current_home_pending_case() -> Result<(), String> {
         return Err(format!(
             "image 1 gives page 9 the marker {:?}, not 0x42",
             read.markers.get(&9)
+        ));
+    }
+    no_poison(&pool)
+}
+
+// ---- A-3c-C-B-F2 (b): the contention variants (20–24), and 20b ----
+
+/// A hook that, where the list takes `key`'s record, records that record and
+/// the marker at its slot (S-STORE §13 step 2: every write of epoch-`k`
+/// content "appends `(page, slot, crc)` to the image-record list before it
+/// releases the written frame's latch"): the hook reads the pool through a
+/// weak reference.
+fn record_at_append(
+    weak: &std::sync::Weak<Pool<WbFile, StdPrimitives>>,
+    key: PageKey,
+    file: &Arc<WbFile>,
+) -> (Arc<Mutex<Vec<Result<(Option<Ref>, u8), String>>>>, Hook) {
+    let seen: Arc<Mutex<Vec<Result<(Option<Ref>, u8), String>>>> = Arc::default();
+    let into = Arc::clone(&seen);
+    let file = Arc::clone(file);
+    let weak = weak.clone();
+    let hook: Hook = Arc::new(move |point, at, _frame| {
+        if point != HookPoint::ImageAppended || at != key {
+            return;
+        }
+        let image = match key {
+            PageKey::Lpid(x) => ImageKey::Lpid(x),
+            PageKey::MapLeaf(i) => ImageKey::map(0, i),
+        };
+        let out = weak
+            .upgrade()
+            .ok_or_else(|| "the pool is gone".to_string())
+            .and_then(|pool| {
+                let record = pool.image_record(image).map_err(said)?;
+                let marker = match record {
+                    Some(r) => marker_at(&file, r.slot)?,
+                    None => 0,
+                };
+                Ok((record, marker))
+            });
+        lock(&into).push(out);
+    });
+    (seen, hook)
+}
+
+/// What the reader's and the first touch's form of `t_step2_d1_wait`
+/// recorded.
+#[derive(Debug)]
+struct D1Wait {
+    /// The holder's arrival: the reader's `Holding`, or W's `DrawCandidate`.
+    holding: Event,
+    /// The holder's latch on page 5 at its arrival, and the reserve's copies.
+    at_pause: (Result<Holders, String>, Result<ReserveInfo, String>),
+    /// C's first queueing on page 5's frame, or its end.
+    deciding: Event,
+    /// The holder's call and C's checkpoint.
+    r_holder: Result<(), String>,
+    r_c: Result<ImageMapRoot, String>,
+    /// Page 5's record where the list took it: the record and the marker at
+    /// its slot; empty if the list never took one.
+    record: Vec<Result<(Option<Ref>, u8), String>>,
+}
+
+/// The pass checks of `t_step2_d1_wait`'s two forms and of
+/// `t_step2_phase_order` (Work 20 and 21; §5.3: "The checkpointer's step 2
+/// waits on a latched frame holding no latch"): C queued on page 5's frame,
+/// C's root is `Ok`, page 5's record at its append names a slot holding
+/// `0x85`, and image 1 gives page 5 `0x85`.
+fn d1_pass(
+    file: &WbFile,
+    pool: &Pool<WbFile, StdPrimitives>,
+    oracle: &EpochOracle,
+    f5: FrameId,
+    run: D1Wait,
+) -> Result<(), String> {
+    let D1Wait {
+        holding: _,
+        at_pause: _,
+        deciding,
+        r_holder,
+        r_c,
+        record,
+    } = run;
+    let want = Event::Seen(HookPoint::LatchQueued, lpid(5), f5);
+    if deciding != want {
+        return Err(format!(
+            "C's first event was {deciding:?}, not its queueing on page 5's frame: D1 did not \\
+             wait for the frame's latch"
+        ));
+    }
+    r_holder.map_err(|e| format!("the holder's call: {e}"))?;
+    let root = r_c.map_err(|e| format!("C's checkpoint: {e}"))?;
+    if record.len() != 1 {
+        return Err(format!(
+            "the list took {:?} records for page 5, not one",
+            record.len()
+        ));
+    }
+    let (record, marker) = record[0].clone()?;
+    let Some(record) = record else {
+        return Err("the list took no record for page 5".into());
+    };
+    if marker != 0x85 {
+        return Err(format!(
+            "page 5's record names a slot holding the marker {marker:#x}, not 0x85"
+        ));
+    }
+    let read = check_image(file, root, oracle, 1, pool, 2)?;
+    if read.markers.get(&5) != Some(&0x85) || !read.slots.contains(&record.slot) {
+        return Err(format!(
+            "image 1 gives page 5 the marker {:?} and names the record's slot {}: {:?}",
+            read.markers.get(&5),
+            record.slot,
+            read.slots.contains(&record.slot)
+        ));
+    }
+    no_poison(pool)
+}
+
+/// 20 `t_step2_d1_wait` (A-3c-C-B-F2 (b); SS14; §5.3: "The checkpointer's
+/// step 2 waits on a latched frame holding no latch"; §13 step 2's data
+/// phase: "the dirty frames with content epoch `≤ k`"): two forms, each on a
+/// fresh fixture, where C's D1 meets page 5's frame, dirty at content epoch 1
+/// with no copy, while another thread holds its latch. Mutant D1-TRY-LATCH.
+#[test]
+fn t_step2_d1_wait() {
+    d1_wait_reader_case().unwrap_or_else(|e| panic!("(a) a reader's shared latch: {e}"));
+    d1_wait_touch_case().unwrap_or_else(|e| panic!("(b) a first touch: {e}"));
+}
+
+/// (a) A reader's shared latch: R pins page 5, latches it shared and waits
+/// on a channel the test owns for `Go`.
+fn d1_wait_reader_case() -> Result<(), String> {
+    let (file, pool) = ckpt_fixture::<StdPrimitives>(31, &[5], &[], false)?;
+    let oracle = fixture_oracle(31, &[5], &[])?;
+    s3_touch_leaves(&pool, &[1]).map_err(said)?;
+    let (pool, weak) = shared(pool);
+    let f5 = frame_of(&pool, lpid(5)).map_err(said)?;
+    let (record, recorder) = record_at_append(&weak, lpid(5), &file);
+    let pz = Pauser::new();
+    pool.set_hook(Some(both(pz.hook(), m4_budget(recorder))));
+    pz.report(HookPoint::LatchQueued, lpid(5));
+    let (go_tx, go_rx) = mpsc::channel::<()>();
+    let run = thread::scope(|s| -> Result<D1Wait, String> {
+        let at = pz.clone();
+        let pool_r = Arc::clone(&pool);
+        let r = spawn(s, &pz, "R", move || {
+            let p = pin(&pool_r, lpid(5), &Hold::nothing()).map_err(said)?;
+            let shared = p.latch_shared().map_err(said)?;
+            at.done("Holding");
+            let _ = go_rx.recv();
+            drop(shared);
+            Ok(())
+        });
+        let holding = pz.next_event();
+        if holding != Event::Done("Holding") {
+            let _ = go_tx.send(());
+            pz.release_all();
+            return Ok(D1Wait {
+                holding,
+                at_pause: (Err("R did not hold".into()), Err("R did not hold".into())),
+                deciding: Event::Disconnected,
+                r_holder: joined(r.join())?,
+                r_c: Err("C did not run".into()),
+                record: Vec::new(),
+            });
+        }
+        // R holds page 5's pin and shared latch.
+        let at_pause = (
+            pool.latch_info(f5).map(|i| i.holders).map_err(said),
+            pool.reserve_info().map_err(said),
+        );
+        let c = spawn(s, &pz, "C", || s1_checkpoint(&pool).map_err(said));
+        let deciding = loop {
+            let ev = pz.next_event();
+            match ev {
+                Event::Seen(HookPoint::LatchQueued, _, _) => break ev,
+                Event::Done("C") | Event::Done("R") | Event::Disconnected => break ev,
+                Event::Arrived(..) | Event::Seen(..) | Event::Done(_) => {}
+            }
+        };
+        let _ = go_tx.send(());
+        let r_holder = joined(r.join())?;
+        release_until_c_done(&pz);
+        let r_c = joined(c.join())?;
+        Ok(D1Wait {
+            holding,
+            at_pause,
+            deciding,
+            r_holder,
+            r_c,
+            record: lock(&record).clone(),
+        })
+    })?;
+    pool.set_hook(None);
+    let D1Wait {
+        holding,
+        at_pause,
+        deciding,
+        r_holder,
+        r_c,
+        record,
+    } = run;
+    if holding != Event::Done("Holding") {
+        return Err(format!("R's first event was {holding:?}"));
+    }
+    if at_pause.0 != Ok(Holders::Shared(1))
+        || at_pause.1.as_ref().ok().is_none_or(|i| i.copies != 1)
+    {
+        return Err(format!(
+            "at R's hold page 5's latch is held by {:?} and the reserve is {:?}",
+            at_pause.0, at_pause.1
+        ));
+    }
+    d1_pass(
+        &file,
+        &pool,
+        &oracle,
+        f5,
+        D1Wait {
+            holding,
+            at_pause,
+            deciding,
+            r_holder,
+            r_c,
+            record,
+        },
+    )
+}
+
+/// (b) A first touch: W's first touch of page 5 is paused at `DrawCandidate`
+/// on frame `N`, holding page 5's exclusive latch, before any copy exists.
+fn d1_wait_touch_case() -> Result<(), String> {
+    let (file, pool) = ckpt_fixture::<StdPrimitives>(31, &[5], &[], false)?;
+    let oracle = fixture_oracle(31, &[5], &[])?;
+    let f_n = reserve_frame(&pool, 0)?;
+    let f5 = frame_of(&pool, lpid(5)).map_err(said)?;
+    let (pool, weak) = shared(pool);
+    let (record, recorder) = record_at_append(&weak, lpid(5), &file);
+    let pz = Pauser::new();
+    pool.set_hook(Some(both(pz.hook(), m4_budget(recorder))));
+    pz.pause_at(HookPoint::DrawCandidate, NO_KEY);
+    pz.report(HookPoint::LatchQueued, lpid(5));
+    let run = thread::scope(|s| -> Result<(D1Wait, Option<FrameId>), String> {
+        let w = spawn(s, &pz, "W", || {
+            first_touch(&pool, lpid(5), 0xB5).map_err(said)
+        });
+        let holding = pz.next_event();
+        if !arrived(&holding, HookPoint::DrawCandidate, NO_KEY) {
+            pz.release_all();
+            return Ok((
+                D1Wait {
+                    holding,
+                    at_pause: (Err("W did not hold".into()), Err("W did not hold".into())),
+                    deciding: Event::Disconnected,
+                    r_holder: joined(w.join())?,
+                    r_c: Err("C did not run".into()),
+                    record: Vec::new(),
+                },
+                None,
+            ));
+        }
+        let candidate = arrived_frame(&holding);
+        // W holds page 5's exclusive latch; page 5 is still dirty at content
+        // epoch 1 and has no copy; nothing of the reserve.
+        let at_pause = (
+            pool.latch_info(f5).map(|i| i.holders).map_err(said),
+            pool.reserve_info().map_err(said),
+        );
+        let c = spawn(s, &pz, "C", || s1_checkpoint(&pool).map_err(said));
+        let deciding = loop {
+            let ev = pz.next_event();
+            match ev {
+                Event::Seen(HookPoint::LatchQueued, _, _) => break ev,
+                Event::Done("C") | Event::Done("W") | Event::Disconnected => break ev,
+                Event::Arrived(..) | Event::Seen(..) | Event::Done(_) => {}
+            }
+        };
+        pz.release(HookPoint::DrawCandidate, NO_KEY);
+        let r_holder = joined(w.join())?;
+        release_until_c_done(&pz);
+        let r_c = joined(c.join())?;
+        Ok((
+            D1Wait {
+                holding,
+                at_pause,
+                deciding,
+                r_holder,
+                r_c,
+                record: lock(&record).clone(),
+            },
+            candidate,
+        ))
+    })?;
+    pool.set_hook(None);
+    let (run, candidate) = run;
+    if !arrived(&run.holding, HookPoint::DrawCandidate, NO_KEY) || candidate != Some(f_n) {
+        return Err(format!(
+            "W's first event was {:?} in frame {candidate:?}, not its candidate in frame N",
+            run.holding
+        ));
+    }
+    if run.at_pause.0 != Ok(Holders::Exclusive)
+        || run.at_pause.1.as_ref().ok().is_none_or(|i| i.copies != 0)
+    {
+        return Err(format!(
+            "at W's pause page 5's latch is held by {:?} and the reserve is {:?}",
+            run.at_pause.0, run.at_pause.1
+        ));
+    }
+    d1_pass(&file, &pool, &oracle, f5, run)
+}
+
+/// 21 `t_step2_phase_order` (A-3c-C-B-F2 (b); SS08; §13 step 2's data phase
+/// lists "the dirty frames with content epoch `≤ k`, and the epoch copies
+/// (§5.6)", the frames first: every copy of a page with content epoch `≤ k`
+/// exists before D2 starts): variant 20 (b)'s schedule, with D2's write of
+/// page 5's copy seen before C's end. Mutant D2-BEFORE-D1.
+#[test]
+fn t_step2_phase_order() {
+    t_step2_phase_order_case().unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// `t_step2_phase_order`'s controller.
+fn t_step2_phase_order_case() -> Result<(), String> {
+    let (file, pool) = ckpt_fixture::<StdPrimitives>(31, &[5], &[], false)?;
+    let oracle = fixture_oracle(31, &[5], &[])?;
+    let f_n = reserve_frame(&pool, 0)?;
+    let f5 = frame_of(&pool, lpid(5)).map_err(said)?;
+    let (pool, weak) = shared(pool);
+    let (record, recorder) = record_at_append(&weak, lpid(5), &file);
+    let pz = Pauser::new();
+    pool.set_hook(Some(both(pz.hook(), m4_budget(recorder))));
+    pz.pause_at(HookPoint::DrawCandidate, NO_KEY);
+    pz.report(HookPoint::LatchQueued, lpid(5));
+    pz.report(HookPoint::Step2CopyWrite, lpid(5));
+    let run = thread::scope(|s| -> Result<(D1Wait, bool, bool), String> {
+        let w = spawn(s, &pz, "W", || {
+            first_touch(&pool, lpid(5), 0xB5).map_err(said)
+        });
+        let holding = pz.next_event();
+        if !arrived(&holding, HookPoint::DrawCandidate, NO_KEY) {
+            pz.release_all();
+            return Ok((
+                D1Wait {
+                    holding,
+                    at_pause: (Err("W did not hold".into()), Err("W did not hold".into())),
+                    deciding: Event::Disconnected,
+                    r_holder: joined(w.join())?,
+                    r_c: Err("C did not run".into()),
+                    record: Vec::new(),
+                },
+                false,
+                false,
+            ));
+        }
+        let c = spawn(s, &pz, "C", || s1_checkpoint(&pool).map_err(said));
+        let deciding = loop {
+            let ev = pz.next_event();
+            match ev {
+                Event::Seen(HookPoint::LatchQueued, _, _) => break ev,
+                Event::Done("C") | Event::Done("W") | Event::Disconnected => break ev,
+                Event::Arrived(..) | Event::Seen(..) | Event::Done(_) => {}
+            }
+        };
+        // W goes on to its end; C's events until its end: D2's write of
+        // page 5's copy must come before it.
+        pz.release(HookPoint::DrawCandidate, NO_KEY);
+        let mut copy_written = false;
+        let mut w_done = false;
+        loop {
+            match pz.next_event() {
+                Event::Done("C") | Event::Disconnected => break,
+                Event::Seen(HookPoint::Step2CopyWrite, k, _) if k == lpid(5) => {
+                    copy_written = true;
+                }
+                Event::Done("W") => w_done = true,
+                Event::Seen(..) | Event::Done(_) => {}
+                Event::Arrived(p, k, _) => pz.release(p, k),
+            }
+        }
+        let r_holder = joined(w.join())?;
+        let r_c = joined(c.join())?;
+        Ok((
+            D1Wait {
+                holding,
+                at_pause: (Err("not read".into()), Err("not read".into())),
+                deciding,
+                r_holder,
+                r_c,
+                record: lock(&record).clone(),
+            },
+            copy_written,
+            w_done,
+        ))
+    })?;
+    pool.set_hook(None);
+    let (run, copy_written, _w_done) = run;
+    if !arrived(&run.holding, HookPoint::DrawCandidate, NO_KEY) {
+        return Err(format!("W's first event was {:?}", run.holding));
+    }
+    if !copy_written {
+        return Err(format!(
+            "no Step2CopyWrite of page 5's copy came before C's end: D2 ran before the first \\
+             touch installed the copy"
+        ));
+    }
+    d1_pass(&file, &pool, &oracle, f5, run)
+}
+
+/// What `t_step2_adopt_order`'s controller recorded.
+#[derive(Debug)]
+struct AdoptOrder {
+    /// C's arrival at the end of page 5's pin.
+    first: Event,
+    /// At the pause: page 5's latch and pin count, the reserve's copy of
+    /// MapLeaf 1, page 5's entry, and the list's record for page 5.
+    at_pause: (
+        Result<Holders, String>,
+        Result<u64, String>,
+        Result<Option<u32>, String>,
+        Result<Ref, String>,
+        Result<Option<Ref>, String>,
+    ),
+    /// X's eviction of MapLeaf 1.
+    r_x: Result<(), String>,
+    /// C's checkpoint.
+    r_c: Result<ImageMapRoot, String>,
+}
+
+/// 22 `t_step2_adopt_order` (A-3c-C-B-F2 (b); SS28; §13 step 2's data phase:
+/// "when a written frame was not mutated in epoch `k+1` ... its new slot also
+/// becomes its current home"; §4.1: the pin a dirty page holds on its MapLeaf
+/// ends when the page is written; `set_entry_locked`: "The MapLeaf must be
+/// resident"): the entry is set before the pin ends. Mutant
+/// ADOPT-UNPIN-BEFORE-ENTRY.
+#[test]
+fn t_step2_adopt_order() {
+    t_step2_adopt_order_case().unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// `t_step2_adopt_order`'s controller: C the data phase, paused at the end of
+/// page 5's pin on MapLeaf 1; the controller evicts MapLeaf 1.
+fn t_step2_adopt_order_case() -> Result<(), String> {
+    let (file, pool) = ckpt_fixture::<StdPrimitives>(31, &[5], &[], false)?;
+    let oracle = fixture_oracle(31, &[5], &[])?;
+    s3_touch_leaves(&pool, &[1]).map_err(said)?;
+    let f_n = reserve_frame(&pool, 0)?;
+    let f5 = frame_of(&pool, lpid(5)).map_err(said)?;
+    let pz = Pauser::new();
+    pool.set_hook(Some(m4_budget(pz.hook())));
+    pz.pause_at(HookPoint::DirtyUnpinned, mapleaf(1));
+    let run = thread::scope(|s| -> Result<AdoptOrder, String> {
+        let c = spawn(s, &pz, "C", || s1_checkpoint(&pool).map_err(said));
+        let first = pz.next_event();
+        if !arrived(&first, HookPoint::DirtyUnpinned, mapleaf(1)) {
+            pz.release_all();
+            return Ok(AdoptOrder {
+                first,
+                at_pause: (
+                    unreached("C was not paused"),
+                    unreached("C was not paused"),
+                    unreached("C was not paused"),
+                    unreached("C was not paused"),
+                    unreached("C was not paused"),
+                ),
+                r_x: Err("X did not run".into()),
+                r_c: joined(c.join())?,
+            });
+        }
+        // C wrote page 5 and appended its record; it holds page 5's
+        // exclusive latch and pin; page 5 is clean, so its §4.1 pin on
+        // MapLeaf 1 has ended; MapLeaf 1 is dirty at content epoch 2 since
+        // the pre-touch, with its copy in frame `N`.
+        let at_pause = (
+            pool.latch_info(f5).map(|i| i.holders).map_err(said),
+            pool.frame_info(f5).map(|i| i.pins).map_err(said),
+            pool.reserve_find(ImageKey::map(0, 1)).map_err(said),
+            pool.entry_of(5).map_err(said),
+            pool.image_record(ImageKey::Lpid(5)).map_err(said),
+        );
+        // X: MapLeaf 1 evicted, a dirty eviction at content epoch `e`.
+        let x = evicted(&pool, mapleaf(1));
+        if let Err(e) = x {
+            pz.release_all();
+            return Err(format!("X's eviction: {e}; C: {:?}", joined(c.join())?));
+        }
+        let resident = pool.frame_of(mapleaf(1)).map_err(said)?;
+        pz.release(HookPoint::DirtyUnpinned, mapleaf(1));
+        release_until_c_done(&pz);
+        let r_c = joined(c.join())?;
+        if resident.is_some() {
+            return Err("MapLeaf 1 is still in the page table after its eviction".into());
+        }
+        Ok(AdoptOrder {
+            first,
+            at_pause,
+            r_x: x,
+            r_c,
+        })
+    })?;
+    let AdoptOrder {
+        first,
+        at_pause,
+        r_x,
+        r_c,
+    } = run;
+    let (holders, pins, copy, entry, record) = at_pause;
+    if !arrived(&first, HookPoint::DirtyUnpinned, mapleaf(1)) {
+        return Err(format!("C's first event was {first:?}"));
+    }
+    if holders != Ok(Holders::Exclusive) || pins != Ok(1) || copy != Ok(Some(0)) {
+        return Err(format!(
+            "at the pause page 5's latch is held by {holders:?} with {pins:?} pin(s), and \\
+             MapLeaf 1's copy is at reserve slot {copy:?}"
+        ));
+    }
+    let set_first = matches!(
+        (&entry, &record),
+        (Ok(entry), Ok(Some(record))) if entry == record
+    );
+    if !set_first {
+        return Err(format!(
+            "at the pause page 5's entry is {entry:?} and the list's record for it {record:?}: \\
+             the entry is not set before the pin that keeps the MapLeaf resident ends"
+        ));
+    }
+    r_x?;
+    let root = r_c.map_err(|e| format!("C's checkpoint: {e}"))?;
+    let read = check_image(&file, root, &oracle, 1, &pool, 2)?;
+    if read.markers.get(&5) != Some(&0x85) {
+        return Err(format!(
+            "image 1 gives page 5 the marker {:?}, not 0x85",
+            read.markers.get(&5)
+        ));
+    }
+    no_poison(&pool)
+}
+
+/// What `t_step2_copy_release`'s controller recorded.
+#[derive(Debug)]
+struct CopyRelease {
+    /// C's arrival at its append of page 1's record.
+    first: Event,
+    /// At it: the list's record, slot 0, and frame `N`'s latch.
+    at_append: (
+        Result<Option<Ref>, String>,
+        Result<ReserveSlotInfo, String>,
+        Result<Holders, String>,
+    ),
+    /// W's arrival at its candidate.
+    second: Event,
+    /// C's arrival at its release of frame `N`'s latch.
+    third: Event,
+    /// At it: slot 0 and the reserve's index.
+    at_release: (Result<ReserveSlotInfo, String>, Result<Option<u32>, String>),
+    /// W's first touch and C's checkpoint.
+    r_w: Result<(), String>,
+    r_c: Result<ImageMapRoot, String>,
+    /// Once W ended: the list's records for pages 1 and 2, and W's copy.
+    after_w: (
+        Result<Option<Ref>, String>,
+        Result<Option<Ref>, String>,
+        Result<Option<u32>, String>,
+    ),
+}
+
+/// 23 `t_step2_copy_release` (A-3c-C-B-F2 (b); SS42; §5.6 "Reserve": "No
+/// thread returns a frame to the reserve while it holds the frame's latch",
+/// and a claim "re-checks under it that the frame is still the epoch copy it
+/// chose ... since its candidate may be stale: another claim may have reused
+/// the frame, or step 2's map phase may have detached the copy and returned
+/// the frame to the reserve"; D2 returns a copy it wrote the same way:
+/// `Detached` under its latch, then the latch, then `Free`): W's re-check
+/// finds the frame no copy and moves on. Mutant
+/// COPY-RELEASED-BEFORE-DETACH.
+#[test]
+fn t_step2_copy_release() {
+    t_step2_copy_release_case().unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// `t_step2_copy_release`'s controller: C the data phase, paused at its
+/// append of page 1's copy and then at its release of frame `N`'s latch; W
+/// the claimant, paused at its candidate.
+fn t_step2_copy_release_case() -> Result<(), String> {
+    let (file, pool) = ckpt_fixture::<StdPrimitives>(31, &[1, 2, 3, 4, 5], &[2], false)?;
+    let oracle = fixture_oracle(31, &[1, 2, 3, 4, 5], &[2])?;
+    copies(&pool, 1..=5)?;
+    let f_n = reserve_frame(&pool, 0)?;
+    let pz = Pauser::new();
+    pool.set_hook(Some(m4_budget(pz.hook())));
+    pz.pause_at(HookPoint::ImageAppended, lpid(1));
+    pz.pause_at(HookPoint::ClaimCandidate, lpid(1));
+    let run = thread::scope(|s| -> Result<CopyRelease, String> {
+        let c = spawn(s, &pz, "C", || s1_checkpoint(&pool).map_err(said));
+        let first = pz.next_event();
+        if !arrived(&first, HookPoint::ImageAppended, lpid(1)) {
+            pz.release_all();
+            return Ok(CopyRelease {
+                first,
+                at_append: (
+                    unreached("C was not paused at its append"),
+                    unreached("C was not paused at its append"),
+                    unreached("C was not paused at its append"),
+                ),
+                second: Event::Disconnected,
+                third: Event::Disconnected,
+                at_release: (
+                    unreached("C was not paused at its append"),
+                    unreached("C was not paused at its append"),
+                ),
+                r_w: Err("W did not run".into()),
+                r_c: joined(c.join())?,
+                after_w: (
+                    unreached("C was not paused at its append"),
+                    unreached("C was not paused at its append"),
+                    unreached("C was not paused at its append"),
+                ),
+            });
+        }
+        // D2 holds frame `N`'s latch; page 1's record is in the list; slot 0
+        // is still page 1's copy.
+        let at_append = (
+            pool.image_record(ImageKey::Lpid(1)).map_err(said),
+            pool.reserve_slot(0).map_err(said),
+            pool.latch_info(f_n).map(|i| i.holders).map_err(said),
+        );
+        // W: its first touch of MapLeaf 2 needs a copy; the draw finds no
+        // free frame; its candidate is page 1's copy.
+        let w = spawn(s, &pz, "W", || {
+            first_touch(&pool, mapleaf(2), 0).map_err(said)
+        });
+        let second = pz.next_event();
+        if !arrived(&second, HookPoint::ClaimCandidate, lpid(1)) {
+            pz.release_all();
+            let r_w = joined(w.join())?;
+            release_until_c_done(&pz);
+            let r_c = joined(c.join())?;
+            return Ok(CopyRelease {
+                first,
+                at_append,
+                second,
+                third: Event::Disconnected,
+                at_release: (
+                    unreached("W was not paused at its candidate"),
+                    unreached("W was not paused at its candidate"),
+                ),
+                r_w,
+                r_c,
+                after_w: (
+                    unreached("W was not paused at its candidate"),
+                    unreached("W was not paused at its candidate"),
+                    unreached("W was not paused at its candidate"),
+                ),
+            });
+        }
+        // Armed before C goes on: the next release of a reserve frame's
+        // latch is C's, of frame `N`.
+        pz.pause_at(HookPoint::ReserveUnlatched, NO_KEY);
+        pz.release(HookPoint::ImageAppended, lpid(1));
+        let third = pz.next_event();
+        if !arrived(&third, HookPoint::ReserveUnlatched, NO_KEY)
+            || arrived_frame(&third) != Some(f_n)
+        {
+            pz.release_all();
+            let r_w = joined(w.join())?;
+            release_until_c_done(&pz);
+            let r_c = joined(c.join())?;
+            return Ok(CopyRelease {
+                first,
+                at_append,
+                second,
+                third,
+                at_release: (
+                    unreached("C was not paused at its release"),
+                    unreached("C was not paused at its release"),
+                ),
+                r_w,
+                r_c,
+                after_w: (
+                    unreached("C was not paused at its release"),
+                    unreached("C was not paused at its release"),
+                    unreached("C was not paused at its release"),
+                ),
+            });
+        }
+        // C released frame `N`'s latch and holds nothing of the reserve.
+        let at_release = (
+            pool.reserve_slot(0).map_err(said),
+            pool.reserve_find(ImageKey::Lpid(1)).map_err(said),
+        );
+        pz.release(HookPoint::ClaimCandidate, lpid(1));
+        loop {
+            match pz.next_event() {
+                Event::Done("W") | Event::Disconnected => break,
+                Event::Done("C") => break,
+                Event::Arrived(..) | Event::Seen(..) | Event::Done(_) => {}
+            }
+        }
+        let r_w = joined(w.join())?;
+        let after_w = (
+            pool.image_record(ImageKey::Lpid(1)).map_err(said),
+            pool.image_record(ImageKey::Lpid(2)).map_err(said),
+            pool.reserve_find(ImageKey::map(0, 2)).map_err(said),
+        );
+        pz.release(HookPoint::ReserveUnlatched, NO_KEY);
+        release_until_c_done(&pz);
+        let r_c = joined(c.join())?;
+        Ok(CopyRelease {
+            first,
+            at_append,
+            second,
+            third,
+            at_release,
+            r_w,
+            r_c,
+            after_w,
+        })
+    })?;
+    let CopyRelease {
+        first,
+        at_append,
+        second,
+        third,
+        at_release,
+        r_w,
+        r_c,
+        after_w,
+    } = run;
+    if !arrived(&first, HookPoint::ImageAppended, lpid(1)) || arrived_frame(&first) != Some(f_n) {
+        return Err(format!(
+            "C's first event was {first:?}, not its append of page 1's record in frame N"
+        ));
+    }
+    if at_append.0.as_ref().ok().is_none_or(|r| r.is_none())
+        || at_append.1
+            != Ok(ReserveSlotInfo::Copy {
+                key: ImageKey::Lpid(1),
+                content_epoch: 1,
+                seq: 0,
+            })
+        || at_append.2 != Ok(Holders::Exclusive)
+    {
+        return Err(format!(
+            "at C's append the list, slot 0 and frame N's latch are {at_append:?}"
+        ));
+    }
+    if !arrived(&second, HookPoint::ClaimCandidate, lpid(1)) || arrived_frame(&second) != Some(f_n)
+    {
+        return Err(format!(
+            "W's first event was {second:?}, not its candidate in frame N"
+        ));
+    }
+    if !arrived(&third, HookPoint::ReserveUnlatched, NO_KEY) {
+        return Err(format!(
+            "C's event after its append was {third:?}, not its release of frame N's latch"
+        ));
+    }
+    if at_release != (Ok(ReserveSlotInfo::Detached), Ok(None)) {
+        return Err(format!(
+            "at C's release of frame N's latch slot 0 is {:?} and the index holds {:?}, not \\
+             Detached and nothing: the copy was still findable under a released latch",
+            at_release.0, at_release.1
+        ));
+    }
+    r_w.map_err(|e| format!("W's first touch: {e}"))?;
+    if after_w.0.as_ref().ok().is_none_or(|r| r.is_none())
+        || after_w.1.as_ref().ok().is_none_or(|r| r.is_none())
+        || after_w.2 != Ok(Some(1))
+    {
+        return Err(format!(
+            "once W ended the list holds {:?} for page 1 and {:?} for page 2, and W's copy of \\
+             MapLeaf 2 is at {:?}",
+            after_w.0, after_w.1, after_w.2
+        ));
+    }
+    let root = r_c.map_err(|e| format!("C's checkpoint: {e}"))?;
+    let read = check_image(&file, root, &oracle, 1, &pool, 2)?;
+    let got = [read.markers.get(&1).copied(), read.markers.get(&2).copied()];
+    if got != [Some(0x81), Some(0x82)] {
+        return Err(format!(
+            "image 1 gives pages 1 and 2 the markers {got:?}, not 0x81 and 0x82"
+        ));
+    }
+    no_poison(&pool)
+}
+
+/// What `t_step2_starts_again`'s controller recorded.
+#[derive(Debug)]
+struct StartsAgain {
+    /// W1's arrival at its latched candidate.
+    first: Event,
+    /// At it: slot 0, the index, and the list's record for page 1.
+    at_pause: (
+        Result<ReserveSlotInfo, String>,
+        Result<Option<u32>, String>,
+        Result<Option<Ref>, String>,
+    ),
+    /// The reserve once the controller held its four frames.
+    held: Result<ReserveInfo, String>,
+    /// How many `ClaimCandidate` reports on page 1's copy W3 made before its
+    /// end or its second one, and the event that ended the wait.
+    candidates: usize,
+    deciding: Event,
+    /// C's queueing on page 6's frame, or the event that came instead.
+    queued: Event,
+    /// W1's, W3's and C's calls.
+    r_w1: Result<(), String>,
+    r_w3: Result<(), String>,
+    r_c: Result<ImageMapRoot, String>,
+    /// Page 1's and page 6's records where the list took them.
+    records: Vec<PageKey>,
+    /// The reserve's index for page 1 once W1 ended.
+    found_after_w1: Result<Option<u32>, String>,
+}
+
+/// 24 `t_step2_starts_again` (A-3c-C-B-F2 (b); SR73; §5.6 "Reserve": "A draw
+/// and a claim each try every candidate once, and a candidate latched when
+/// tried may be free a moment later, so a pass of both may find no frame: the
+/// writer then starts again from the draw, and neither ever blocks"): W3's
+/// first touch spins between its passes while W1 holds the only claimable
+/// copy, and ends once W1's frame is free. Mutant ACQUIRE-NO-START-AGAIN.
+#[test]
+fn t_step2_starts_again() {
+    t_step2_starts_again_case().unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// `t_step2_starts_again`'s controller: W1 a test-only caller of the
+/// reserve, paused at its latched candidate; W3 a first touch needing a copy;
+/// C the checkpoint. W1 and the controller are test-only callers of the
+/// reserve (Notes OP-D7). The controller is bounded by its releases, never by
+/// a count of W3's reports (A-3c-C-B's RW-1).
+fn t_step2_starts_again_case() -> Result<(), String> {
+    let (file, pool) = ckpt_fixture::<StdPrimitives>(31, &[1, 6], &[], false)?;
+    let oracle = fixture_oracle(31, &[1, 6], &[])?;
+    let f_n = reserve_frame(&pool, 0)?;
+    let (pool, weak) = shared(pool);
+    // A copy of page 1 by `s3_first_touch`: the only copy, in frame `N`.
+    first_touch(&pool, lpid(1), 0xB1).map_err(said)?;
+    // The controller draws the other four frames and holds them.
+    let mut held: Vec<ReserveFrame<'_, WbFile, StdPrimitives>> = Vec::new();
+    for _ in 0..4 {
+        held.push(
+            pool.reserve_draw()
+                .map_err(said)?
+                .ok_or("the controller drew no free frame")?,
+        );
+    }
+    let info = pool.reserve_info().map_err(said)?;
+    let (record1, recorder1) = record_at_append(&weak, lpid(1), &file);
+    let (record6, recorder6) = record_at_append(&weak, lpid(6), &file);
+    let pz = Pauser::new();
+    pool.set_hook(Some(both(pz.hook(), m4_budget(both(recorder1, recorder6)))));
+    pz.pause_at(HookPoint::ClaimLatched, lpid(1));
+    let run = thread::scope(|s| -> Result<StartsAgain, String> {
+        // W1, holding no page: a claim of the only copy, released unused.
+        let w1 = spawn(s, &pz, "W1", || {
+            let rf = pool.reserve_acquire().map_err(said)?;
+            rf.release_unused();
+            Ok(())
+        });
+        let first = pz.next_event();
+        if !arrived(&first, HookPoint::ClaimLatched, lpid(1)) {
+            pz.release_all();
+            return Ok(StartsAgain {
+                first,
+                at_pause: (
+                    Err("W1 was not paused".into()),
+                    Err(String::new()),
+                    Err(String::new()),
+                ),
+                held: Ok(info),
+                candidates: 0,
+                deciding: Event::Disconnected,
+                queued: Event::Disconnected,
+                r_w1: joined(w1.join())?,
+                r_w3: Err("W3 did not run".into()),
+                r_c: Err("C did not run".into()),
+                records: Vec::new(),
+                found_after_w1: Err("W1 was not paused".into()),
+            });
+        }
+        // W1 holds frame `N`'s latch; slot 0 is still page 1's copy, in the
+        // list and the index.
+        let at_pause = (
+            pool.reserve_slot(0).map_err(said),
+            pool.reserve_find(ImageKey::Lpid(1)).map_err(said),
+            pool.image_record(ImageKey::Lpid(1)).map_err(said),
+        );
+        pz.report(HookPoint::ClaimCandidate, lpid(1));
+        // W3: a first touch of page 6, dirty at content epoch 1, so it needs
+        // a copy; it holds page 6's exclusive latch.
+        let w3 = spawn(s, &pz, "W3", || {
+            first_touch(&pool, lpid(6), 0xB6).map_err(said)
+        });
+        // The first of W3's second `ClaimCandidate` on page 1's copy and its
+        // end: one report per pass of `reserve_acquire`.
+        let mut candidates = 0usize;
+        let deciding = loop {
+            let ev = pz.next_event();
+            match ev {
+                Event::Seen(HookPoint::ClaimCandidate, k, _) if k == lpid(1) => {
+                    candidates += 1;
+                    if candidates == 2 {
+                        break ev;
+                    }
+                }
+                Event::Done("W3") | Event::Done("W1") | Event::Disconnected => break ev,
+                Event::Arrived(..) | Event::Seen(..) | Event::Done(_) => {}
+            }
+        };
+        pz.report(HookPoint::LatchQueued, lpid(6));
+        let c = spawn(s, &pz, "C", || s1_checkpoint(&pool).map_err(said));
+        // C's queueing on page 6's frame (D1 waits for the first touch),
+        // passing over W3's further reports; a `Done` before it is
+        // unexpected.
+        let queued = loop {
+            let ev = pz.next_event();
+            match ev {
+                Event::Seen(HookPoint::LatchQueued, k, _) if k == lpid(6) => break ev,
+                Event::Done(_) | Event::Disconnected => break ev,
+                Event::Arrived(..) | Event::Seen(..) => {}
+            }
+        };
+        // W1 is released: its claim records page 1 and frame `N` is `Free`
+        // again.
+        pz.release(HookPoint::ClaimLatched, lpid(1));
+        loop {
+            match pz.next_event() {
+                Event::Done("W1") | Event::Disconnected => break,
+                Event::Arrived(..) | Event::Seen(..) | Event::Done(_) => {}
+            }
+        }
+        let r_w1 = joined(w1.join())?;
+        let found_after_w1 = pool.reserve_find(ImageKey::Lpid(1)).map_err(said);
+        // The controller returns its four frames before it waits for C: D2
+        // latches every reserve frame blocking, so C would wait on them.
+        for rf in held.drain(..) {
+            rf.release_unused();
+        }
+        let mut w3_done = false;
+        let mut c_done = false;
+        loop {
+            match pz.next_event() {
+                Event::Done("W3") => w3_done = true,
+                Event::Done("C") => c_done = true,
+                Event::Disconnected => break,
+                Event::Arrived(..) | Event::Seen(..) | Event::Done(_) => {}
+            }
+            if w3_done && c_done {
+                break;
+            }
+        }
+        let r_w3 = joined(w3.join())?;
+        let r_c = joined(c.join())?;
+        let mut records = Vec::new();
+        if lock(&record1).len() == 1 {
+            records.push(lpid(1));
+        }
+        if lock(&record6).len() == 1 {
+            records.push(lpid(6));
+        }
+        Ok(StartsAgain {
+            first,
+            at_pause,
+            held: Ok(info),
+            candidates,
+            deciding,
+            queued,
+            r_w1,
+            r_w3,
+            r_c,
+            records,
+            found_after_w1,
+        })
+    })?;
+    pool.set_hook(None);
+    let StartsAgain {
+        first,
+        at_pause,
+        held: held_info,
+        candidates,
+        deciding,
+        queued,
+        r_w1,
+        r_w3,
+        r_c,
+        records,
+        found_after_w1,
+    } = run;
+    if !arrived(&first, HookPoint::ClaimLatched, lpid(1)) || arrived_frame(&first) != Some(f_n) {
+        return Err(format!(
+            "W1's first event was {first:?}, not its latched candidate in frame N"
+        ));
+    }
+    let full = ReserveInfo {
+        frames: 5,
+        free: 0,
+        copies: 1,
+        taken: 4,
+        detached: 0,
+    };
+    if held_info != Ok(full) {
+        return Err(format!(
+            "with the controller's four frames held the reserve is {held_info:?}"
+        ));
+    }
+    if at_pause.0
+        != Ok(ReserveSlotInfo::Copy {
+            key: ImageKey::Lpid(1),
+            content_epoch: 1,
+            seq: 0,
+        })
+        || at_pause.1 != Ok(Some(0))
+        || at_pause.2 != Ok(None)
+    {
+        return Err(format!(
+            "at W1's pause slot 0, the index and the list are {at_pause:?}"
+        ));
+    }
+    let second = Event::Seen(HookPoint::ClaimCandidate, lpid(1), f_n);
+    if deciding != second || candidates != 2 {
+        return Err(format!(
+            "W3's first event was {deciding:?} after {candidates} candidate report(s), not its \\
+             second pass's candidate: the writer did not start again"
+        ));
+    }
+    let f6 = frame_of(&pool, lpid(6)).map_err(said)?;
+    let want = Event::Seen(HookPoint::LatchQueued, lpid(6), f6);
+    if queued != want {
+        return Err(format!(
+            "C's first event was {queued:?}, not its queueing on page 6's frame"
+        ));
+    }
+    r_w1.map_err(|e| format!("W1's acquisition: {e}"))?;
+    r_w3.map_err(|e| format!("W3's first touch: {e}"))?;
+    if found_after_w1 != Ok(None) {
+        return Err(format!(
+            "once W1 ended the index holds {found_after_w1:?} for page 1"
+        ));
+    }
+    if records.len() != 2 || !records.contains(&lpid(1)) || !records.contains(&lpid(6)) {
+        return Err(format!(
+            "the list took records for {records:?}, not page 1's and page 6's"
+        ));
+    }
+    let root = r_c.map_err(|e| format!("C's checkpoint: {e}"))?;
+    let read = check_image(&file, root, &oracle, 1, &pool, 2)?;
+    let got = [read.markers.get(&1).copied(), read.markers.get(&6).copied()];
+    if got != [Some(0x81), Some(0x86)] {
+        return Err(format!(
+            "image 1 gives pages 1 and 6 the markers {got:?}, not 0x81 and 0x86"
+        ));
+    }
+    no_poison(&pool)
+}
+
+/// What `t_step2_claim_overlap`'s controller recorded.
+#[derive(Debug)]
+struct Overlap {
+    /// W's arrival at its claim's write.
+    first: Event,
+    /// At it: the index, slot 0 and the list.
+    at_written: (
+        Result<Option<u32>, String>,
+        Result<ReserveSlotInfo, String>,
+        Result<Option<Ref>, String>,
+    ),
+    /// W's arrival at its append.
+    second: Event,
+    /// At it: the list, the index and slot 0: the overlap.
+    at_appended: (
+        Result<Option<Ref>, String>,
+        Result<Option<u32>, String>,
+        Result<ReserveSlotInfo, String>,
+    ),
+    /// W's first touch, and the index once W ended.
+    r_w: Result<(), String>,
+    found_after: Result<Option<u32>, String>,
+}
+
+/// 20b `t_step2_claim_overlap` (ESCALATE E3, ruled 2026-11-29; A-3c-C-B-F2
+/// (a′), the gate's OWN3; §5.6 "Reserve": "Until that record is in the list,
+/// the claimed copy stays findable as its page's epoch copy ... the claim
+/// appends the record before it makes the copy unfindable, so that at every
+/// instant the page's epoch-`k` content is in a copy that a lookup finds or
+/// in a record"): at K10's hook the record is in the list and the copy still
+/// in the index. Mutant CLAIM-UNINDEXED-BEFORE-APPEND.
+#[test]
+fn t_step2_claim_overlap() {
+    t_step2_claim_overlap_case().unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// `t_step2_claim_overlap`'s controller: W the claim of page 1's copy,
+/// paused at its write and then at its append.
+fn t_step2_claim_overlap_case() -> Result<(), String> {
+    let (file, pool) = ckpt_fixture::<StdPrimitives>(31, &[1, 2, 3, 4, 5], &[2], false)?;
+    let oracle = fixture_oracle(31, &[1, 2, 3, 4, 5], &[2])?;
+    copies(&pool, 1..=5)?;
+    let f_n = reserve_frame(&pool, 0)?;
+    let pz = Pauser::new();
+    pool.set_hook(Some(m4_budget(pz.hook())));
+    pz.pause_at(HookPoint::ClaimWritten, lpid(1));
+    pz.pause_at(HookPoint::ClaimAppended, lpid(1));
+    let run = thread::scope(|s| -> Result<Overlap, String> {
+        let w = spawn(s, &pz, "W", || {
+            first_touch(&pool, mapleaf(2), 0).map_err(said)
+        });
+        let first = pz.next_event();
+        if !arrived(&first, HookPoint::ClaimWritten, lpid(1)) {
+            pz.release_all();
+            return Ok(Overlap {
+                first,
+                at_written: (
+                    unreached("W was not paused at its write"),
+                    unreached("W was not paused at its write"),
+                    unreached("W was not paused at its write"),
+                ),
+                second: Event::Disconnected,
+                at_appended: (
+                    unreached("W was not paused at its write"),
+                    unreached("W was not paused at its write"),
+                    unreached("W was not paused at its write"),
+                ),
+                r_w: joined(w.join())?,
+                found_after: Err("W did not go on".into()),
+            });
+        }
+        let at_written = (
+            pool.reserve_find(ImageKey::Lpid(1)).map_err(said),
+            pool.reserve_slot(0).map_err(said),
+            pool.image_record(ImageKey::Lpid(1)).map_err(said),
+        );
+        pz.release(HookPoint::ClaimWritten, lpid(1));
+        let second = pz.next_event();
+        if !arrived(&second, HookPoint::ClaimAppended, lpid(1)) {
+            pz.release_all();
+            let r_w = joined(w.join())?;
+            return Ok(Overlap {
+                first,
+                at_written,
+                second,
+                at_appended: (
+                    unreached("W was not paused at its append"),
+                    unreached("W was not paused at its append"),
+                    unreached("W was not paused at its append"),
+                ),
+                r_w,
+                found_after: pool.reserve_find(ImageKey::Lpid(1)).map_err(said),
+            });
+        }
+        // The record is in the list and the copy still in the index.
+        let at_appended = (
+            pool.image_record(ImageKey::Lpid(1)).map_err(said),
+            pool.reserve_find(ImageKey::Lpid(1)).map_err(said),
+            pool.reserve_slot(0).map_err(said),
+        );
+        pz.release(HookPoint::ClaimAppended, lpid(1));
+        loop {
+            match pz.next_event() {
+                Event::Done("W") | Event::Disconnected => break,
+                Event::Arrived(..) | Event::Seen(..) | Event::Done(_) => {}
+            }
+        }
+        let r_w = joined(w.join())?;
+        let found_after = pool.reserve_find(ImageKey::Lpid(1)).map_err(said);
+        Ok(Overlap {
+            first,
+            at_written,
+            second,
+            at_appended,
+            r_w,
+            found_after,
+        })
+    })?;
+    let Overlap {
+        first,
+        at_written,
+        second,
+        at_appended,
+        r_w,
+        found_after,
+    } = run;
+    if !arrived(&first, HookPoint::ClaimWritten, lpid(1)) || arrived_frame(&first) != Some(f_n) {
+        return Err(format!(
+            "W's first event was {first:?}, not its claim's write in frame N"
+        ));
+    }
+    if at_written.0 != Ok(Some(0))
+        || at_written.1
+            != Ok(ReserveSlotInfo::Claiming {
+                key: ImageKey::Lpid(1),
+                content_epoch: 1,
+                seq: 0,
+            })
+        || at_written.2 != Ok(None)
+    {
+        return Err(format!(
+            "at W's write the index, slot 0 and the list are {at_written:?}"
+        ));
+    }
+    if !arrived(&second, HookPoint::ClaimAppended, lpid(1)) || arrived_frame(&second) != Some(f_n) {
+        return Err(format!(
+            "W's event after its write was {second:?}, not its append in frame N"
+        ));
+    }
+    let claiming = Ok(ReserveSlotInfo::Claiming {
+        key: ImageKey::Lpid(1),
+        content_epoch: 1,
+        seq: 0,
+    });
+    if at_appended.0.as_ref().ok().is_none_or(|r| r.is_none())
+        || at_appended.1 != Ok(Some(0))
+        || at_appended.2 != claiming
+    {
+        return Err(format!(
+            "at W's append the list, the index and slot 0 are {at_appended:?}: the record and \\
+             the findable copy do not overlap"
+        ));
+    }
+    r_w.map_err(|e| format!("W's first touch: {e}"))?;
+    if found_after != Ok(None) {
+        return Err(format!(
+            "once W ended the index holds {found_after:?} for page 1"
+        ));
+    }
+    let root = checkpoint(&pool)?;
+    let read = check_image(&file, root, &oracle, 1, &pool, 2)?;
+    if read.markers.get(&1) != Some(&0x81) {
+        return Err(format!(
+            "image 1 gives page 1 the marker {:?}, not 0x81",
+            read.markers.get(&1)
         ));
     }
     no_poison(&pool)
