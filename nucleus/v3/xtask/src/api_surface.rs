@@ -82,14 +82,16 @@
 //!   macro the crate defines (`x::root_page`, `< root_page`, `root_page::x`,
 //!   and inside a macro of the toolchain that the crate macro takes whole):
 //!   a rule can match a literal prefix or suffix, or take the tokens whole.
-//!   Two things alone are not names given: a metavariable's own name inside a
-//!   rule (`$root_page` in a transcriber, for a metavariable exists only
-//!   there; a `$` in an invocation at the crate's level is a token given:
-//!   `call!(t, $ root_page)` for `$d:tt $m:ident`), and the name of a nested
-//!   invocation, which a delimiter follows (`name!(…)`: that invocation is
-//!   judged itself; a `!` that a rule matches is given: `call!(t, root_page!)`
-//!   for `$m:ident !`). A macro with no rules in the crate is the
-//!   toolchain's, and is free.
+//!   One thing alone is not a name given: a metavariable's own name inside a
+//!   rule whose matcher binds it (`$root_page` in a transcriber, for a
+//!   metavariable exists only where a matcher binds it; a `$` in an
+//!   invocation at the crate's level is a token given: `call!(t, $
+//!   root_page)` for `$d:tt $m:ident`, and so is `$root_page` in a rule
+//!   whose matcher binds no `root_page`: rustc transcribes the two tokens).
+//!   The name of a nested invocation is given like any other (`call!(t,
+//!   root_page!())`: a crate macro's matcher sees `root_page ! ( )` as
+//!   tokens, and a rule can match `$m:ident !()`). A macro with no rules in
+//!   the crate is the toolchain's, and is free.
 //!   The same holds by construction in the rules of a macro of the crate: an
 //!   identifier an expansion holds is a literal of the rule or a token of
 //!   the invocation, and every withheld token of an invocation is refused
@@ -993,12 +995,19 @@ fn names_by_macro(tokens: &[Vec<Token>]) -> bool {
 /// name as everywhere. The lists are those that follow `fn` (after its name,
 /// or the keyword alone: a function pointer's), `impl`, the name of a
 /// `struct`, `enum`, `union`, `trait` or `type` (an associated type's
-/// included), and `for`. With them the lint reads every binder of the type
-/// namespace: items (proven by their declaration, or bound by `type`), `use`
-/// and `extern crate` (by what they import), generic parameters (here, never
-/// proven) and associated types (bound by `type`); a name made by macro
-/// proves nothing. The lexer skips a lifetime's quote, so `'a` reads as a
-/// name and is taken for a parameter too: that only refuses more.
+/// included), a name a macro passes to one of those (`fn $n<`, `trait $n<`:
+/// the item is made in a rule), and `for`. Each entry's name is the first
+/// token of the entry, after any attribute on the parameter (`#[cfg(all())]
+/// T`: the attribute's group is skipped). The list ends at the `>` that
+/// closes it, counted outside every bracket: a const parameter's default
+/// may hold one (`const N: bool = { 1 > 2 }`), and outside a bracket no
+/// other `>` compiles there (rustc reads it as the list's own, or wants the
+/// expression in braces).
+/// With them the lint reads every binder of the type namespace: items
+/// (proven by their declaration, or bound by `type`), `use` and `extern
+/// crate` (by what they import), generic parameters and associated types
+/// (never proven); a name made by macro proves nothing. A lifetime is no
+/// name: its quote is a token of its own, and so the entry's first token.
 fn generic_params(tokens: &[Vec<Token>]) -> (HashSet<String>, bool) {
     let mut names = HashSet::new();
     let mut by_macro = false;
@@ -1019,37 +1028,72 @@ fn generic_params(tokens: &[Vec<Token>]) -> (HashSet<String>, bool) {
                     || x.is_kw("type")
                     || x.is_kw("fn")
             };
-            let opens_a_list = match before(1) {
-                Some(x) if x.is_kw("impl") || x.is_kw("for") || x.is_kw("fn") => true,
-                // `fn name<`, `struct Name<`, …: the keyword, the name, the `<`.
-                Some(x) if x.name().is_some() => before(2).is_some_and(item_kw),
-                None => true,
-                _ => false,
+            // Which token before the `<` is the keyword that opens the list:
+            // the one just before (`impl<`, `fn<`, `for<`), the one before the
+            // item's name (`fn name<`, `struct Name<`), or the one before a
+            // `$name` (`fn $n<`: the name is two tokens, `$` and `n`).
+            let keyword_at = |k: usize| before(k).is_some_and(item_kw);
+            let (opens_a_list, list_in_a_rule) = match before(1) {
+                Some(x) if x.is_kw("impl") || x.is_kw("for") || x.is_kw("fn") => (true, false),
+                Some(x) if x.name().is_some() => match before(2) {
+                    Some(Tok::Punct('$')) => (keyword_at(3), true),
+                    _ => (keyword_at(2), false),
+                },
+                None => (true, false),
+                _ => (false, false),
             };
             if !opens_a_list {
                 continue;
             }
-            let close = skip_angles(t, i + 1).saturating_sub(1); // the `>` that closes the list
-            let mut nest = 0usize;
+            if list_in_a_rule {
+                // The item's parameters are written in a rule: the lint cannot
+                // know which names they take.
+                by_macro = true;
+            }
+            let close = close_of_list(t, i);
+            let mut angles = 0usize; // `<…>` below the list's own, outside brackets
+            let mut brackets = 0usize; // `(…)`, `[…]`, `{…}`
             let mut start_of_entry = true;
-            for k in i + 1..close {
+            let mut k = i + 1;
+            while k < close {
                 let x = &t[k].tok;
                 let prev = &t[k - 1].tok;
                 match x {
-                    Tok::Punct('<') => nest += 1,
-                    Tok::Punct('>') if !prev.is_punct('-') && !prev.is_punct('=') => {
-                        nest = nest.saturating_sub(1);
+                    Tok::Punct('(') | Tok::Punct('[') | Tok::Open => brackets += 1,
+                    Tok::Punct(')') | Tok::Punct(']') | Tok::Close => {
+                        brackets = brackets.saturating_sub(1)
                     }
-                    Tok::Open => nest += 1,
-                    Tok::Close => nest = nest.saturating_sub(1),
+                    Tok::Punct('<') if brackets == 0 => angles += 1,
+                    Tok::Punct('>')
+                        if brackets == 0 && !prev.is_punct('-') && !prev.is_punct('=') =>
+                    {
+                        angles = angles.saturating_sub(1)
+                    }
                     _ => {}
                 }
-                if *x == Tok::Punct(',') && nest == 0 {
+                if *x == Tok::Punct(',') && brackets == 0 && angles == 0 {
                     start_of_entry = true;
+                    k += 1;
                     continue;
                 }
                 if !start_of_entry {
+                    k += 1;
                     continue;
+                }
+                // An attribute on the parameter (`#[cfg(all())] T`): its group
+                // is not the name; the name follows it.
+                if *x == Tok::Punct('#')
+                    && matches!(
+                        t.get(k + 1).map(|y| &y.tok),
+                        Some(Tok::Punct('[')) | Some(Tok::Punct('!'))
+                    )
+                {
+                    let open = k + usize::from(t[k + 1].tok == Tok::Punct('!')) + 1;
+                    if let Some((_, end)) = group_after(t, open) {
+                        k = end + 1;
+                        continue;
+                    }
+                    break;
                 }
                 start_of_entry = false;
                 if *x == Tok::Punct('$') {
@@ -1059,10 +1103,39 @@ fn generic_params(tokens: &[Vec<Token>]) -> (HashSet<String>, bool) {
                 {
                     names.insert(n.to_string());
                 }
+                k += 1;
             }
         }
     }
     (names, by_macro)
+}
+
+/// The `>` that closes the generic-parameter list that opens at `i`, with
+/// `<` and `>` counted only outside `(…)`, `[…]` and `{…}`: a const
+/// parameter's default may hold either (`const N: bool = { 1 > 2 }`, `const
+/// N: [u8; (1 > 2) as usize]`). `->` and `=>` close nothing. The end of the
+/// tokens when nothing closes it.
+fn close_of_list(t: &[Token], i: usize) -> usize {
+    let mut angles = 1usize;
+    let mut brackets = 0usize;
+    let mut k = i + 1;
+    while k < t.len() {
+        let prev = &t[k - 1].tok;
+        match &t[k].tok {
+            Tok::Punct('(') | Tok::Punct('[') | Tok::Open => brackets += 1,
+            Tok::Punct(')') | Tok::Punct(']') | Tok::Close => brackets = brackets.saturating_sub(1),
+            Tok::Punct('<') if brackets == 0 => angles += 1,
+            Tok::Punct('>') if brackets == 0 && !prev.is_punct('-') && !prev.is_punct('=') => {
+                angles -= 1;
+                if angles == 0 {
+                    return k;
+                }
+            }
+            _ => {}
+        }
+        k += 1;
+    }
+    t.len()
 }
 
 impl Heads {
@@ -1511,6 +1584,54 @@ fn transcribers(t: &[Token]) -> Vec<bool> {
             && let Some(k) = open.iter().rposition(|s| s.0 == d)
         {
             open.truncate(k);
+        }
+    }
+    out
+}
+
+/// Every rule of every `macro_rules!` in the file: the range inside its
+/// transcriber, and the names its matcher binds (`$x` in the matcher, as a
+/// parameter or in a repetition). A metavariable exists only where a matcher
+/// binds it: `$root_page` written in a rule whose matcher binds no
+/// `root_page` is transcribed as the two tokens `$` `root_page`, which the
+/// macro's own invocation then hands on as tokens.
+fn rule_bindings(t: &[Token]) -> Vec<(usize, usize, HashSet<String>)> {
+    let mut out = Vec::new();
+    for i in 0..t.len() {
+        if !t[i].tok.is_kw("macro_rules")
+            || !t.get(i + 1).is_some_and(|x| x.tok.is_punct('!'))
+            || !t
+                .get(i + 3)
+                .is_some_and(|x| x.tok.delim().is_some_and(|(_, open)| open))
+        {
+            continue;
+        }
+        let Some((rules_start, rules_end)) = group_after(t, i + 3) else {
+            continue;
+        };
+        let mut m = rules_start;
+        while m < rules_end {
+            // A rule: a matcher group, `=>`, a transcriber group.
+            if let Some((_, m_end)) = group_after(t, m)
+                && t.get(m_end + 1).is_some_and(|x| x.tok.is_punct('='))
+                && t.get(m_end + 2).is_some_and(|x| x.tok.is_punct('>'))
+                && let Some((t_start, t_end)) = group_after(t, m_end + 3)
+            {
+                let bound: HashSet<String> = t[rules_start.min(m)..m_end]
+                    .iter()
+                    .enumerate()
+                    .filter(|(k, x)| {
+                        x.tok.is_punct('$')
+                            && !t[k + m + 1].tok.is_kw("crate")
+                            && t[k + m + 1].tok.name().is_some()
+                    })
+                    .filter_map(|(k, _)| t[k + m + 1].tok.name().map(str::to_string))
+                    .collect();
+                out.push((t_start, t_end, bound));
+                m = t_end + 1;
+            } else {
+                m += 1;
+            }
         }
     }
     out
@@ -2074,17 +2195,20 @@ fn scan(
     // Every withheld name inside the invocation of a macro the crate defines,
     // wherever it stands: a rule can match a literal prefix or suffix
     // (`x::$m:ident`, `< $m:ident`) or take the tokens whole, so no position
-    // is free. Two things are not names given, and only these two: a
-    // metavariable's own name, which exists only inside a rule (`$root_page`
-    // in a transcriber: an invocation written there hands a variable on), and
-    // the name of a nested invocation, which a delimiter follows (`name!(…)`:
-    // rule M judges that invocation itself). A `$` in an invocation at the
-    // crate's level is a token given (`call!(t, $ root_page)` for `$d:tt
-    // $m:ident`), and so is a `!` a rule matches (`$m:ident !`, called
-    // `call!(t, root_page!)`).
+    // is free. One thing alone is not a name given: a metavariable's own
+    // name, written in a rule whose matcher binds it (`$root_page` in a
+    // transcriber where `$root_page` is a parameter: the invocation hands a
+    // variable on). A `$` anywhere else is a token given: in an invocation at
+    // the crate's level (`call!(t, $ root_page)` for `$d:tt $m:ident`), and in
+    // a rule whose matcher binds no such name (`call!($e, $root_page)` in a
+    // rule whose matcher binds only `e`: rustc transcribes the two tokens).
+    // The name of a nested invocation is given too: a crate macro's matcher
+    // sees its argument tokens as they are, and a rule can match `name !()`
+    // (`call!(t, root_page!())` for `$m:ident !()`), whatever macros exist.
     let macro_given: Vec<Option<(String, usize)>> = {
         let mut given = vec![None; t.len()];
         let in_rule = transcribers(t);
+        let bindings = rule_bindings(t);
         for (n, line, start, end) in invocations(t) {
             if !macros.contains_key(&n) {
                 continue;
@@ -2092,11 +2216,13 @@ fn scan(
             for j in start..end {
                 let own_name = in_rule[j]
                     && t.get(j.wrapping_sub(1))
-                        .is_some_and(|x| x.tok.is_punct('$'));
-                let nested_call = t.get(j + 1).is_some_and(|x| x.tok.is_punct('!'))
-                    && t.get(j + 2)
-                        .is_some_and(|x| x.tok.delim().is_some_and(|(_, open)| open));
-                if own_name || nested_call {
+                        .is_some_and(|x| x.tok.is_punct('$'))
+                    && t[j].tok.name().is_some_and(|name| {
+                        bindings
+                            .iter()
+                            .any(|(from, to, bound)| *from <= j && j < *to && bound.contains(name))
+                    });
+                if own_name {
                     continue;
                 }
                 if let Some(w) = t[j].tok.name()
@@ -2548,8 +2674,8 @@ fn scan(
         // `m!(::)`): what the macro is given can join the path, and the lint
         // cannot read it. An identifier an expansion holds is a literal of the
         // rule or a token of the invocation, and rule M refuses every withheld
-        // token of an invocation. A metavariable's own name (`$root_page`) is
-        // not a name given.
+        // token of an invocation. A metavariable's own name (`$root_page`,
+        // bound by the rule's matcher) is not a name given.
         if ctx[i] == Ctx::Tree
             && transcriber[i]
             && macro_given[i].is_none()
@@ -6393,6 +6519,43 @@ mod tests {
         )]);
         assert_eq!(names, set(&["T", "U"]), "{names:?}");
         assert!(!by_macro);
+        // The fifth gate's forms (H1, H5, H2, H4b, H3b): an attribute on a
+        // parameter, an item whose name is a macro variable (its list is then
+        // written in a rule, and the flag is set), and a `>` inside a bracket
+        // of a const parameter's default, which must not close the list.
+        let (names, by_macro) = generic_params(&[lex(
+            "#![allow(non_camel_case_types)]\nfn g<#[cfg(all())] std: IntoIterator<Item = u8>, 'a, #[cfg(any())] T>(x: &'a T) {}\n",
+        )]);
+        assert_eq!(names, set(&["std", "T"]), "{names:?}");
+        assert!(!by_macro);
+        let (names, by_macro) = generic_params(&[lex(
+            "macro_rules! mk { ($n:ident) => { fn $n<std: u8>(x: u8) -> u8 { 0 } } }\nmacro_rules! mk2 { ($n:ident) => { pub trait $n<Vec: u8> {} } }\nmacro_rules! mk3 { ($n:ident) => { pub struct $n<Item>(pub Item); } }\n",
+        )]);
+        assert_eq!(names, set(&["std", "Vec", "Item"]), "{names:?}");
+        assert!(by_macro, "a list written in a rule sets the flag");
+        let (names, by_macro) = generic_params(&[lex(
+            "pub trait Tr<const N: bool = { 1 > 2 }, Vec: IntoIterator<Item = u8> = Option<u8>, const M: usize = [1; (2 > 1) as usize], X> {}\nfn f<A: Tr<(u8, u8)>, B, C: Fn(u8) -> u8>(a: A, b: B, c: C) {}\nstruct S<T = (u8, u8), U>(T, U);\n",
+        )]);
+        assert_eq!(
+            names,
+            set(&["Vec", "X", "A", "B", "C", "T", "U"]),
+            "{names:?}"
+        );
+        assert!(!by_macro);
+        let t = lex("fn f<const N: bool = { 1 > 2 }, T>() {}");
+        let lt = (0..t.len()).find(|&i| t[i].tok == Tok::Punct('<')).unwrap();
+        assert_eq!(
+            t[close_of_list(&t, lt)].tok,
+            Tok::Punct('>'),
+            "the list's own `>`"
+        );
+        let t = lex("fn f<T: Tr<(u8, u8)>>()");
+        let lt = (0..t.len()).find(|&i| t[i].tok == Tok::Punct('<')).unwrap();
+        assert_eq!(
+            t[close_of_list(&t, lt) + 1].tok,
+            Tok::Punct('('),
+            "a comma inside brackets is no entry boundary, and the list ends at its own `>`"
+        );
         // The fourth gate's routes: a generic parameter binds its name in the
         // type namespace, and inherits the proof of the name it shadows, be it
         // a crate root, a foreign name, the prelude or a declared type.
@@ -6444,6 +6607,50 @@ mod tests {
             assert_eq!(m.len(), 1, "{src}: {m:?}");
             assert!(m[0].1.contains(&not_vouched(path, seg)), "{src}: {m:?}");
         }
+        // The fifth gate's routes through those forms, each compiling and
+        // clean before the fix.
+        for (src, path, seg, list) in [
+            (
+                "#![allow(non_camel_case_types)]\nfn g<#[cfg(all())] std: IntoIterator<Item = nucleus_store::BTree>>() -> usize { std::Item::CAP }\npub fn k() -> usize { g::<Option<nucleus_store::BTree>>() }",
+                "std::Item::CAP",
+                "std",
+                &a,
+            ),
+            (
+                "#![allow(non_camel_case_types)]\npub struct W<T>(pub T);\nimpl<#[cfg(all())] alloc: IntoIterator<Item = nucleus_store::BTree>> W<alloc> { pub fn c(&self) -> usize { alloc::Item::CAP } }\npub fn k() -> usize { W(Some(nucleus_store::BTree::new())).c() }",
+                "alloc::Item::CAP",
+                "alloc",
+                &b,
+            ),
+            (
+                "pub struct Item;\n#![allow(non_camel_case_types)]\nmacro_rules! mk { ($n:ident) => { pub trait $n<Vec: IntoIterator<Item = nucleus_store::BTree>> { fn c() -> usize { Vec::Item::CAP } } } }\nmk!(Tr);\nimpl<X: IntoIterator<Item = nucleus_store::BTree>> Tr<X> for X {}\npub fn k() -> usize { <Option<nucleus_store::BTree> as Tr<Option<nucleus_store::BTree>>>::c() }",
+                "Vec::Item::CAP",
+                "Vec",
+                &a,
+            ),
+            (
+                "#![allow(non_camel_case_types)]\npub struct Item;\npub trait Tr<const N: bool = { 1 > 2 }, Vec: IntoIterator<Item = nucleus_store::BTree> = Option<nucleus_store::BTree>> { fn c() -> usize { Vec::Item::CAP } }\nimpl Tr for u8 {}\npub fn k() -> usize { <u8 as Tr>::c() }",
+                "Vec::Item::CAP",
+                "Vec",
+                &a,
+            ),
+        ] {
+            let m = msgs(src, list);
+            assert_eq!(m.len(), 1, "{src}: {m:?}");
+            assert!(m[0].1.contains(&not_vouched(path, seg)), "{src}: {m:?}");
+        }
+        // A function made by macro with its parameter (H2): refused with the
+        // flag's message, since the list is written in a rule.
+        let m = msgs(
+            "#![allow(non_camel_case_types)]\nmacro_rules! mk { ($n:ident) => { fn $n<std: IntoIterator<Item = nucleus_store::BTree>>() -> usize { std::Item::CAP } } }\nmk!(g);\npub fn k() -> usize { g::<Option<nucleus_store::BTree>>() }",
+            &a,
+        );
+        assert_eq!(m.len(), 1, "{m:?}");
+        assert!(
+            m[0].1
+                .contains("binds a name to a type through a macro variable"),
+            "{m:?}"
+        );
         // The binders the routes do not reach: a type that shares a parameter's
         // name is not proven anywhere in the crate.
         for binder in [
@@ -6575,12 +6782,54 @@ mod tests {
                 "{src}: {m:?}"
             );
         }
-        // Still not names given: a metavariable's own name inside a rule, a
-        // nested invocation's name (a delimiter follows its `!`), and a crate
-        // macro that carries a withheld item's name.
+        // The fifth gate's M7 and M8. A crate macro's matcher sees its
+        // argument tokens as they are: a rule may match a nested call's `!`
+        // itself, and a `$name` no matcher binds is transcribed as two tokens.
+        for (src, call, name, w) in [
+            (
+                "macro_rules! call { ($x:expr, $m:ident !()) => { $x.$m() } }\npub fn k() -> u64 {\n    let t = nucleus_store::BTree::new();\n    call!(t, root_page!())\n}",
+                "call!(t, root_page!())",
+                "call",
+                "root_page",
+            ),
+            (
+                "macro_rules! call { ($x:expr, $d:tt $m:ident) => { $x.$m() } }\nmacro_rules! outer { ($e:expr) => { call!($e, $root_page) } }\npub fn k() -> u64 {\n    let t = nucleus_store::BTree::new();\n    outer!(t)\n}",
+                "call!($e, $root_page)",
+                "call",
+                "root_page",
+            ),
+        ] {
+            let line = src[..src.find(call).unwrap()].matches('\n').count() + 1;
+            let m = msgs(src);
+            assert!(
+                m.iter()
+                    .any(|(l, x)| *l == line && x.starts_with(&given(name, w))),
+                "{src}: {m:?}"
+            );
+        }
+        let (names, _) = generic_params(&[lex("fn f() {}")]);
+        assert!(names.is_empty());
+        // Which names a rule's matcher binds: `$root_page` is a metavariable
+        // in the first rule and two tokens in the second.
+        let t = lex(
+            "macro_rules! outer { ($root_page:ident, $e:expr) => { call!($e, $root_page) } }\nmacro_rules! outer2 { ($e:expr) => { call!($e, $root_page) } }",
+        );
+        let bindings = rule_bindings(&t);
+        assert_eq!(bindings.len(), 2, "{bindings:?}");
+        let bound = |name: &str, which: usize| bindings[which].2.contains(name);
+        assert!(
+            bound("root_page", 0) && bound("e", 0) && !bound("call", 0),
+            "{bindings:?}"
+        );
+        assert!(bound("e", 1) && !bound("root_page", 1), "{bindings:?}");
+        // Still not names given: a metavariable's own name where the rule's
+        // matcher binds it (also through a repetition, and in a nested rule),
+        // and a crate macro that carries a withheld item's name, called
+        // outside any crate macro's invocation.
         for src in [
             "macro_rules! ignore { ($x:ident) => { () } }\nmacro_rules! outer { ($root_page:ident) => { ignore!($root_page) } }\npub fn k() { outer!(y) }",
-            "macro_rules! call { ($x:expr, $m:ident) => { $x.$m() } }\nmacro_rules! wrap { ($($t:tt)*) => { $($t)* } }\npub fn k() -> u64 { wrap!(format!(\"{}\", 1)) }",
+            "macro_rules! ignore { ($($x:ident),*) => { () } }\nmacro_rules! outer { ($($root_page:ident),*) => { ignore!($($root_page),*) } }\npub fn k() { outer!(y) }",
+            "macro_rules! outer { ($d:tt) => { macro_rules! inner { ($d m:ident) => { ignore!($d m) } } } }\nmacro_rules! ignore { ($x:ident) => { () } }\npub fn k() { outer!() }",
             "macro_rules! open { () => { 1 } }\npub fn k() -> u64 {\n    let _t = nucleus_store::BTree::new();\n    open!()\n}",
         ] {
             assert!(msgs(src).is_empty(), "{src}: {:?}", msgs(src));
