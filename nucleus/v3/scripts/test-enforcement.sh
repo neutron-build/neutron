@@ -125,6 +125,10 @@ mkdir -p "$t/bin"
 cat >"$t/bin/cargo" <<'F'
 #!/usr/bin/env bash
 [ "${1:-}" = "${FAKE_FAIL:-none}" ] && { echo "fake cargo $1 failed" >&2; exit 1; }
+# TOOL-LISTLINE-1: a `cargo test` that prints a scripted libtest output (a summary, or
+# the names of `-- --list`) and exits FAKE_CARGO_RC. Inert unless FAKE_CARGO_OUT is set,
+# which only the LL rows do.
+[ "${1:-}" = test ] && [ -n "${FAKE_CARGO_OUT:-}" ] && { cat "$FAKE_CARGO_OUT"; exit "${FAKE_CARGO_RC:-0}"; }
 if [ "${1:-}" = fmt ] && [ -f .cargo/config.toml ] && grep -qE '^[[:space:]]*fmt[[:space:]]*=' .cargo/config.toml; then
   echo "warning: user-defined alias \`fmt\` is shadowing an external subcommand" >&2
   [ -n "${FMT_NS_MARK:-}" ] && readlink /proc/self/ns/pid >"$FMT_NS_MARK"
@@ -784,6 +788,213 @@ P
 expect_ok "runner: STEP-EARLY a failing STEP line outside the tail is listed, in order, EXIT=0 not" ft STEP-EARLY
 expect_ok "runner: STEP-NONE with no failing STEP line the retry text is the old cmd plus tail" ft STEP-NONE
 expect_ok "runner: STEP-INDENTED an indented (nested) STEP line is not listed" ft STEP-INDENTED
+# --- the no-tests-ran rule (TOOL-LISTLINE-1) ------------------------------------
+# zr CASE: the no-tests-ran rule (TOOL-LISTLINE-1) on one Acceptance line, a
+# (command, rc, output) from the table: NO_TESTS_NOTE when the line must fail,
+# None when it stands. The rule's evidence is libtest's summary, so the outputs
+# are libtest's own lines, as cargo prints them on this toolchain (measured on
+# nucleus-env: a filter that matches nothing gives `0 passed; ...; N filtered
+# out` for every binary, and an empty binary `0 passed; ...; 0 filtered out`).
+zr() { PYTHONDONTWRITEBYTECODE=1 python3 - "$v3/tools/run_card.py" "$@" <<'P'
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("rc", sys.argv[1]); rc = importlib.util.module_from_spec(spec); spec.loader.exec_module(rc)
+ZERO = "running 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 21 filtered out; finished in 0.00s\n"
+EMPTY = "running 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n"
+THREE = "running 3 tests\n...\ntest result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n"
+IGNORED = "running 1 test\ntest x ... ignored\n\ntest result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s\n"
+# C-2c's line 3 and C-2d's line 3 as the cards hold them: each prints nothing by design.
+C2C = r"""cd nucleus/v3 && l=$(cargo test -q -p nucleus-sql -- --list 2>/dev/null) && for t in t_priv_record t_priv_check t_bind_reuse t_bind_names t_bind_types t_bind_resolve t_bind_common t_bind_surface t_fixture_pg17_rows t_parse_dialect_is_postgres t_parse_nested_shapes_terminate t_bind_limits; do printf '%s\n' "$l" | grep -qx "$t: test" || { echo "missing test $t"; exit 1; }; done"""
+C2D = r"""cd nucleus/v3 && for p in priv_record:t_priv_record priv_check:t_priv_check bind_reuse:t_bind_reuse bind_names:t_bind_names bind_types:t_bind_types bind_resolve:t_bind_resolve bind_common:t_bind_common bind_surface:t_bind_surface fixture:t_fixture_pg17_rows parse:t_parse_dialect_is_postgres parse:t_parse_nested_shapes_terminate bind_limits:t_bind_limits; do b=${p%%:*}; t=${p##*:}; o=$(cargo test -q -p nucleus-sql --test "$b" "$t" 2>&1) || { echo "failed $t"; exit 1; }; printf '%s\n' "$o" | grep -q '^test result: ok\. 1 passed' || { echo "missing $t"; exit 1; }; done"""
+# case: (command, rc, output, must the note fire?)
+cases = {
+  "ZR-LIST":          (C2C, 0, "", False),
+  "ZR-EXISTS":        (C2D, 0, "", False),
+  "ZR-PIPE":          ("cargo test -q -p x -- --list | grep -qx 't_a: test'", 0, "", False),
+  "ZR-FILE":          ("cargo test -q -p x t_a > ll.out 2>&1; grep -q '^test result: ok\\. 1 passed' ll.out", 0, "", False),
+  "ZR-BACKTICK":      ('l=`cargo test -q -p x -- --list` && [ -n "$l" ]', 0, "", False),
+  "ZR-FILTER":        ("cargo test -q -p x t_no_such_test_anywhere", 0, ZERO, True),
+  "ZR-IGNORED":       ("cargo test -q -p x", 0, IGNORED, True),
+  "ZR-PASSING":       ("cargo test -q -p x", 0, THREE, False),
+  "ZR-EMPTY-BESIDE":  ("cargo test -q -p x", 0, THREE + "\n" + EMPTY, False),
+  "ZR-DIRECT-SILENT": ("cargo test -q -p x --no-run", 0, "", True),
+  "ZR-REPRINTED":     ('o=$(cargo test -q -p x t_no_such_test_anywhere 2>&1); printf \'%s\\n\' "$o"', 0, ZERO, True),
+  "ZR-MIXED":         ('cargo test -q -p x --no-run; l=$(cargo test -q -p x -- --list) && [ -n "$l" ]', 0, "", True),
+  "ZR-STDERR-REDIR":  ("cargo test -q -p x t_no_such_test_anywhere 2>/dev/null", 0, ZERO, True),
+  "ZR-RC":            ("cargo test -q -p x", 101, "", False),
+  "ZR-NO-CARGO":      ("echo done", 0, "", False),
+  "ZR-UNCLOSED":      ("l=$(cargo test -q -p x -- --list", 0, "", True),
+  "ZR-NESTED-SHELL":  ("bash -c 'l=$(cargo test -q -p x -- --list) && echo ok'", 0, "", True),
+  "ZR-GROUP-REDIR":   ("while :; do cargo test -q -p x -- --list; break; done > ll.out 2>&1", 0, "", True),
+}
+cmd, code, out, want = cases[sys.argv[2]]
+got = rc.no_tests_ran(cmd, code, out)
+print("the note" if got else "stands", "| expected:", "the note" if want else "stands")
+sys.exit(0 if bool(got) == want and got in (None, rc.NO_TESTS_NOTE) else 1)
+P
+}
+# The changed behaviour: a line that takes cargo's stdout itself is not failed.
+expect_ok "runner: ZR-LIST the --list line of C-2b and C-2c (cargo test in a command substitution) stands" zr ZR-LIST
+expect_ok "runner: ZR-EXISTS the test-exists loop of C-2d (cargo test in a command substitution) stands" zr ZR-EXISTS
+expect_ok "runner: ZR-PIPE a cargo test piped on stands when no summary shows" zr ZR-PIPE
+expect_ok "runner: ZR-FILE a cargo test whose stdout goes to a file stands when no summary shows" zr ZR-FILE
+expect_ok "runner: ZR-BACKTICK cargo test inside backticks stands" zr ZR-BACKTICK
+# The rule's purpose, and the fail-closed readings, unchanged.
+expect_ok "runner: ZR-FILTER a cargo test whose filter matches nothing (0 passed, N filtered out) is failed: the rule's purpose" zr ZR-FILTER
+expect_ok "runner: ZR-IGNORED a cargo test whose only match is ignored (0 passed, 1 ignored) is failed" zr ZR-IGNORED
+expect_ok "runner: ZR-PASSING a cargo test with a passing summary stands" zr ZR-PASSING
+expect_ok "runner: ZR-EMPTY-BESIDE an empty test binary beside a passing one stands: the sum decides" zr ZR-EMPTY-BESIDE
+expect_ok "runner: ZR-DIRECT-SILENT a direct cargo test that prints no summary is failed, as before" zr ZR-DIRECT-SILENT
+expect_ok "runner: ZR-REPRINTED a captured run whose zero summary the line prints again is failed: evidence outranks the exemption" zr ZR-REPRINTED
+expect_ok "runner: ZR-MIXED one direct cargo test beside a captured one is failed: every occurrence must be taken" zr ZR-MIXED
+expect_ok "runner: ZR-STDERR-REDIR a stderr redirect (2>/dev/null) is no capture: the summary on stdout decides" zr ZR-STDERR-REDIR
+expect_ok "runner: ZR-RC a line that failed on its own is not this rule's" zr ZR-RC
+expect_ok "runner: ZR-NO-CARGO a line without cargo test is not this rule's" zr ZR-NO-CARGO
+expect_ok "runner: ZR-UNCLOSED a scan that does not close reads as direct, and fails closed" zr ZR-UNCLOSED
+expect_ok "runner: ZR-NESTED-SHELL cargo test inside a nested interpreter's text is not parsed, and fails as before" zr ZR-NESTED-SHELL
+expect_ok "runner: ZR-GROUP-REDIR a redirection written outside the command (done > f) is not seen, and fails as before" zr ZR-GROUP-REDIR
+# zt CASE WANT: cargo_stdout_taken on one command text; WANT is `taken` or `direct`.
+# The scanner's own pins: where a stream goes, read as /bin/sh (dash) puts it.
+zt() { PYTHONDONTWRITEBYTECODE=1 python3 - "$v3/tools/run_card.py" "$@" <<'P'
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("rc", sys.argv[1]); rc = importlib.util.module_from_spec(spec); spec.loader.exec_module(rc)
+cases = {
+  "ZT-SUB":            ('l=$(cargo test -q -p x -- --list)', "taken"),
+  "ZT-QUOTED":         ('echo "cargo test" && l=$(echo hi)', "direct"),
+  "ZT-COMMENT":        ('cargo test -q -p x -- --list | grep -c test # cargo test > f', "taken"),
+  "ZT-STDERR-DUP":     ('l=$(cargo test -q -p x >&2) && echo ${#l}', "direct"),
+  "ZT-PIPE-AFTER-MOVE": ('cargo test -q -p x >&2 | cat', "direct"),
+  "ZT-FILE-THEN-STDERR": ('cargo test -q -p x >f >&2', "direct"),
+  "ZT-STDERR-THEN-FILE": ('cargo test -q -p x >&2 >f', "taken"),
+  "ZT-STDERR-FILE-DUP": ('cargo test -q -p x 2>err >&2', "taken"),
+  "ZT-FD10":           ('cargo test -q -p x 12>out.log', "direct"),
+  "ZT-UNCLOSED":       ('l=$(cargo test -q -p x', "direct"),
+}
+cmd, want = cases[sys.argv[2]]
+got = "taken" if rc.cargo_stdout_taken(cmd) else "direct"
+print(got, "| expected:", want)
+sys.exit(0 if got == want else 1)
+P
+}
+for c in ZT-SUB ZT-QUOTED ZT-COMMENT ZT-STDERR-DUP ZT-PIPE-AFTER-MOVE ZT-FILE-THEN-STDERR ZT-STDERR-THEN-FILE ZT-STDERR-FILE-DUP ZT-FD10 ZT-UNCLOSED; do expect_ok "runner: $c the scan of a command text" zt "$c"; done
+# zro: the scan against /bin/sh itself. A stub cargo answers `-- --list` with
+# two names, `--no-run` with nothing and anything else with the zero summary,
+# every answer starting with a marker; each line runs under /bin/sh as an
+# Acceptance line does (stdout and stderr captured), and the scan's reading
+# must match where the shell put the marker: HIDDEN (taken, and the marker is
+# not in the output), PASSTHROUGH (taken, but a pipe or a re-print shows the
+# summary again: the rule then decides on it, as before), DIRECT (not taken,
+# the marker in the output), CONSERVATIVE (not taken, though the marker is
+# hidden: a disclosed limit, and the rule reads the line as before).
+zro() { PYTHONDONTWRITEBYTECODE=1 python3 - "$v3/tools/run_card.py" "$1" <<'P'
+import importlib.util, os, pathlib, re, subprocess, sys, tempfile
+spec = importlib.util.spec_from_file_location("rc", sys.argv[1]); rc = importlib.util.module_from_spec(spec); spec.loader.exec_module(rc)
+ZERO = "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s"
+STUB = "#!/bin/sh\nprintf 'LL-STUB\\n'\nlist=0\nfor a in \"$@\"; do\n  [ \"$a\" = --no-run ] && exit 0\n  [ \"$a\" = -- ] && list=1\n  if [ \"$list\" = 1 ] && [ \"$a\" = --list ]; then printf 'a: test\\nb: test\\n'; exit 0; fi\ndone\nprintf 'running 0 tests\\n\\n%s\\n' '" + ZERO + "'\n"
+CASES = [
+  ("HIDDEN", 'l=$(cargo test -q -p x -- --list 2>/dev/null) && for t in a b; do printf \'%s\\n\' "$l" | grep -qx "$t: test" || exit 1; done'),
+  ("HIDDEN", 'l="$(cargo test -q -p x -- --list)" && [ -n "$l" ]'),
+  ("HIDDEN", 'l=`cargo test -q -p x -- --list` && [ -n "$l" ]'),
+  ("HIDDEN", 'l="`cargo test -q -p x -- --list`" && echo ${#l}'),
+  ("HIDDEN", 'cargo test -q -p x no_such 2>&1 | grep -q "filtered out"'),
+  ("HIDDEN", 'cargo test -q -p x no_such >out.log 2>&1; grep -q "filtered out" out.log'),
+  ("HIDDEN", 'cargo test -q -p x no_such >/dev/null'),
+  ("HIDDEN", 'cargo test -q -p x no_such 1>out.log'),
+  ("HIDDEN", 'cargo test -q -p x no_such >>out.log'),
+  ("HIDDEN", 'cd y && cargo test -q -p x no_such > out.log 2>&1 && echo done'),
+  ("HIDDEN", '(cargo test -q -p x no_such > out.log 2>&1) && echo done'),
+  ("HIDDEN", 'for i in 1 2; do cargo test -q -p x no_such | grep -q x || exit 1; done'),
+  ("HIDDEN", 'x=$(cargo test -q -p x no_such 2>&1 || true); echo "${#x}"'),
+  ("HIDDEN", 'cargo test -q -p x -- --list | grep -qx "a: test" # cargo test'),
+  ("HIDDEN", 'CARGO_TARGET_DIR=t cargo test -q -p x -- --list | wc -l'),
+  ("HIDDEN", 'case $x in a) cargo test -q -p x -- --list > out.log;; esac'),
+  ("HIDDEN", 'case $x in (a|b) cargo test -q -p x -- --list > out.log;; esac'),
+  ("HIDDEN", 'if true; then cargo test -q -p x -- --list | grep -q a; fi'),
+  ("HIDDEN", '{ cargo test -q -p x -- --list | grep -q a; }'),
+  ("HIDDEN", 'l=${x:-$(cargo test -q -p x -- --list)} && echo "$l" | wc -l'),
+  ("HIDDEN", 'l=$( (cargo test -q -p x -- --list) | grep -c test) && echo "$l"'),
+  ("HIDDEN", 'cargo test -q -p x no_such 2>err.log >out.log; echo done'),
+  ("HIDDEN", 'cargo test -q -p x no_such 2>/dev/null 1>&2'),
+  ("HIDDEN", 'l=$(cargo test -q -p x no_such >out.log) && echo ${#l}'),
+  ("HIDDEN", 'cargo test -q -p x no_such >&2 >out.log'),
+  ("HIDDEN", 'cargo test -q -p x no_such 2>err.log >&2'),
+  ("HIDDEN", 'cargo test -q -p x no_such 2>&1 >/dev/null'),
+  ("HIDDEN", 'l=$(cargo test -- --list) >out.log'),
+  ("HIDDEN", 'cargo test -q -p x -- --list| grep -c test'),
+  ("HIDDEN", 'cargo test -q -p x no_such 2>&1 | grep -c . >/dev/null'),
+  ("PASSTHROUGH", 'cargo test -q -p x no_such | cat'),
+  ("PASSTHROUGH", 'cargo test -q -p x no_such | tee out.log'),
+  ("PASSTHROUGH", 'cargo test -q -p x no_such 2>&1 | cat'),
+  ("PASSTHROUGH", 'l=$( (cargo test -q -p x no_such) ) && printf \'%s\\n\' "$l"'),
+  ("PASSTHROUGH", 'o=$(cargo test -q -p x no_such 2>&1); s=$?; printf \'%s\\n\' "$o"; test "$s" -eq 0'),
+  ("PASSTHROUGH", 'cargo test -q -p x no_such > out.log 2>&1; tail -n 40 out.log; true'),
+  ("HIDDEN", 'cargo test -q -p x -- --list | grep -c test'),
+  ("DIRECT", 'cargo test -q -p x no_such'),
+  ("DIRECT", 'cd y && cargo test -q -p x no_such'),
+  ("DIRECT", 'cargo test -q -p x no_such 2>/dev/null'),
+  ("DIRECT", 'cargo test -q -p x no_such 2>&1'),
+  ("DIRECT", 'cargo test -q -p x no_such 2>err.log'),
+  ("DIRECT", 'cargo test -q -p x no_such >&2'),
+  ("DIRECT", 'cargo test -q -p x no_such 1>&2'),
+  ("DIRECT", 'cargo test -q -p x no_such >&2 2>&1'),
+  ("DIRECT", '(cargo test -q -p x no_such)'),
+  ("DIRECT", 'for i in 1 2; do cargo test -q -p x no_such; done'),
+  ("DIRECT", 'cargo test -q -p x no_such & wait'),
+  ("DIRECT", 'cargo test -q -p x no_such || true'),
+  ("DIRECT", 'cargo test -q -p x no_such && echo ok'),
+  ("DIRECT", 'cargo test -q -p x no_such # not a redirect: > out.log'),
+  ("DIRECT", 'cargo test -q -p x no_such 3>out.log'),
+  ("DIRECT", 'cargo test -q -p x no_such; l=$(cargo test -q -p x -- --list) && [ -n "$l" ]'),
+  ("DIRECT", 'l=$(cargo test -q -p x -- --list); cargo test -q -p x no_such'),
+  ("DIRECT", 'if cargo test -q -p x no_such; then echo ok; fi'),
+  ("DIRECT", 'while :; do cargo test -q -p x no_such; break; done'),
+  ("DIRECT", 'X=1 cargo test -q -p x no_such'),
+  ("DIRECT", 'cargo test -q -p x no_such ${undefined:-}'),
+  ("DIRECT", "cargo test -q -p x no_such 'quoted arg'"),
+  ("DIRECT", 'l=$(cargo test -q -p x no_such >&2) && echo ${#l}'),
+  ("DIRECT", 'cargo test -q -p x no_such >out.log >&2'),
+  ("DIRECT", 'cargo test -q -p x no_such 2>&1 >/dev/null >&2'),
+  ("DIRECT", 'l=`cargo test -q -p x no_such >&2`; echo ${#l}'),
+  ("DIRECT", 'cargo test -q -p x -- --list'),
+  ("DIRECT", 'cargo test -q -p x --no-run -q'),
+  ("CONSERVATIVE", 'l=$(cargo test -q -p x -- --list'),
+  ("CONSERVATIVE", 'bash -c \'l=$(cargo test -q -p x -- --list)\''),
+  ("CONSERVATIVE", 'while :; do cargo test -q -p x -- --list; break; done >out.log 2>&1'),
+  ("CONSERVATIVE", '{ cargo test -q -p x no_such; } >out.log 2>&1'),
+  ("CONSERVATIVE", 'exec >out.log; cargo test -q -p x no_such'),
+  ("DIRECT", 'l=$(cargo test -q -p x -- --list); l=${l:-"cargo test"}; echo "$l" | grep -v result'),
+  ("CONSERVATIVE", 'echo "cargo test"'),
+  ("CONSERVATIVE", 'true # cargo test'),
+  ("CONSERVATIVE", 'cargo test -q -p x no_such 12>out.log'),
+  ("DIRECT", 'f() { cargo test -q -p x -- --list; }; f'),
+]
+d = pathlib.Path(tempfile.mkdtemp(dir=sys.argv[2]))
+(d / "y").mkdir()
+(d / "bin").mkdir()
+(d / "bin" / "cargo").write_text(STUB)
+(d / "bin" / "cargo").chmod(0o755)
+bad = 0
+for want, line in CASES:
+    got = rc.cargo_stdout_taken(line)
+    p = subprocess.run(["/bin/sh", "-c", line], cwd=d, env=dict(os.environ, PATH=f"{d}/bin:{os.environ['PATH']}"), capture_output=True, text=True, timeout=20)
+    out = p.stdout + p.stderr
+    cat = "HIDDEN" if got and "LL-STUB" not in out else "PASSTHROUGH" if got else "DIRECT" if "LL-STUB" in out else "CONSERVATIVE"
+    # The rule as it was before TOOL-LISTLINE-1, on the same (line, rc, output).
+    old = rc.NO_TESTS_NOTE if p.returncode == 0 and "cargo test" in line and not re.search(r"test result: ok\. [1-9]", out) else None
+    new = rc.no_tests_ran(line, p.returncode, out)
+    if p.returncode != 0:
+        fine = new is None
+    elif cat == "HIDDEN":
+        fine = new is None and old == rc.NO_TESTS_NOTE  # the change: the line stands where the old rule failed it
+    else:
+        fine = new == old  # a summary shown, or a direct line: the rule as before
+    if cat != want or not fine:
+        bad += 1
+        print(f"BAD {cat} (want {want}) rc={p.returncode} new={new!r} old={old!r} :: {line}")
+print(f"{len(CASES)} lines, {bad} wrong")
+sys.exit(1 if bad else 0)
+P
+}
+expect_ok "runner: ZR-ORACLE the scan agrees with /bin/sh on where a stub cargo's stdout lands, on every listed line" zro "$t"
 # bp WANT CMD: bash_permission on the copied runner's real bash map gives WANT.
 # The deny list is a guard-rail (the scope check is the enforcement), but a
 # worker should not spend attempts on a rewrite that fails its card anyway.
@@ -3851,6 +4062,42 @@ expect_ok "runner e2e: CT: the refusal started no opencode, worktree or branch" 
 E2E_NS=lie e2e XCQ work --attempts 1
 expect_ok "runner e2e: CT: an unshare that exits 0 with no namespace is refused too" res XCQ "rc == 1 and 'cannot contain opencode' in out and \"want '1 \" in out and 'attempt 1:' not in out and L == []"
 expect_ok "runner e2e: CT: that refusal started no opencode, worktree or branch" ct_untouched XCQ
+# LL (TOOL-LISTLINE-1): the no-tests-ran rule end to end. The fake cargo answers
+# `cargo test` from FAKE_CARGO_OUT, so a line meets what libtest prints. The
+# first two lines are C-2c's and C-2d's line 3 with four of their twelve tests
+# (printf's format in double quotes, for this file's own quoting): each prints
+# nothing by design, and the old rule failed both on every attempt (three each,
+# RUNLOG 2026-11-29).
+printf 't_priv_record: test\nt_priv_check: test\nt_bind_reuse: test\nt_bind_types: test\n' >"$t/ll-list.out"
+printf '\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 96 filtered out; finished in 0.00s\n' >"$t/ll-zero.out"
+printf '\nrunning 1 test\n.\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n' >"$t/ll-one.out"
+printf '\nrunning 3 tests\n...\ntest result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n' >"$t/ll-three.out"
+ll_list='cd nucleus/v3 && l=$(cargo test -q -p nucleus-sql -- --list 2>/dev/null) && for t in t_priv_record t_priv_check t_bind_reuse t_bind_types; do printf "%s\n" "$l" | grep -qx "$t: test" || { echo "missing test $t"; exit 1; }; done'
+ll_exists='cd nucleus/v3 && for p in priv_record:t_priv_record priv_check:t_priv_check bind_reuse:t_bind_reuse bind_types:t_bind_types; do b=${p%%:*}; t=${p##*:}; o=$(cargo test -q -p nucleus-sql --test "$b" "$t" 2>&1) || { echo "failed $t"; exit 1; }; printf "%s\n" "$o" | grep -q "^test result: ok\. 1 passed" || { echo "missing $t"; exit 1; }; done'
+ll_filter='cd nucleus/v3 && cargo test -q -p nucleus-sql t_no_such_test_anywhere'
+# ll_fake FILE: the hook answers `cargo test` from FILE and changes no other subcommand.
+ll_fake() { [ "$(FAKE_CARGO_OUT=$1 cargo test -q -p x)" = "$(cat "$1")" ] && [ -z "$(FAKE_CARGO_OUT=$1 cargo fmt --all 2>&1)" ] && [ -z "$(cargo test -q -p x 2>&1)" ]; }
+expect_ok "runner e2e: LL: premise: the fake cargo answers cargo test from FAKE_CARGO_OUT, and nothing else" ll_fake "$t/ll-zero.out"
+FAKE_CARGO_OUT=$t/ll-list.out e2ea XLL1 "$ll_list" work --attempts 1
+rm -f "$e/XLL1.n.pid"
+expect_ok "runner e2e: LL: a --list line (C-2b and C-2c line 3) passes: the cargo test output is the line's own to check" \
+  res XLL1 "rc == 0 and r['pass'] and '[XLL1] PASS: cd nucleus/v3 && l=\$(cargo test' in out and $closed"
+FAKE_CARGO_OUT=$t/ll-one.out e2ea XLL2 "$ll_exists" work --attempts 1
+rm -f "$e/XLL2.n.pid"
+expect_ok "runner e2e: LL: a test-exists loop (C-2d line 3) passes" \
+  res XLL2 "rc == 0 and r['pass'] and '[XLL2] PASS: cd nucleus/v3 && for p in priv_record:t_priv_record' in out and $closed"
+# The rule's purpose, end to end: the zero summary is on the line, so the line
+# fails, and the note is what attempt 2 is told (the fake records its message).
+FAKE_CARGO_OUT=$t/ll-zero.out e2ea XLL3 "$ll_filter" "work msg" --attempts 2
+rm -f "$e/XLL3.n.pid"
+expect_ok "runner e2e: LL: a cargo test whose filter matches nothing still fails the run" \
+  res XLL3 "rc == 1 and not r['pass'] and r['attempts'] == 2 and '[XLL3] FAIL: cd nucleus/v3 && cargo test -q -p nucleus-sql t_no_such_test_anywhere' in out and $closed"
+expect_ok "runner e2e: LL: the no-tests note is what the next attempt is told" \
+  bash -c 'grep -qF "no tests ran: a cargo test acceptance command must run at least one test" "$1" && grep -qF "0 passed; 0 failed; 0 ignored; 0 measured; 96 filtered out" "$1"' _ "$e/XLL3.n.msg2"
+FAKE_CARGO_OUT=$t/ll-three.out e2ea XLL4 'cd nucleus/v3 && cargo test -q -p nucleus-sql' work --attempts 1
+rm -f "$e/XLL4.n.pid"
+expect_ok "runner e2e: LL: a passing cargo test line passes" \
+  res XLL4 "rc == 0 and r['pass'] and '[XLL4] PASS: cd nucleus/v3 && cargo test -q -p nucleus-sql' in out and $closed"
 # --- Acceptance through the container (X-6-F1-F1-F2-F1-F1) ---------------------
 # Measured with real opencode before this card: a committed script ran a setsid forge
 # from an Acceptance line, the run passed, and the forge landed 7.6 s after the end
