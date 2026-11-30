@@ -1236,6 +1236,10 @@ pub struct Rules<T: ThreadTag> {
     pub reader_rule: bool,
     /// The thread the reader's rule watches; `None` for every thread.
     pub reader_tag: Option<T>,
+    /// The page whose latch marks the reader: the parent it holds while it
+    /// meets the cold child. Its own load of the child takes that child's
+    /// frame latch (§5.4 "The load", P8), which must not mark it.
+    pub reader_latch_key: Option<PageKey>,
     /// A violation at any `UnpinWait` (§5.4: a pool at its minimum completes
     /// every operation).
     pub no_unpin_wait: bool,
@@ -1263,6 +1267,7 @@ impl<T: ThreadTag> Default for Rules<T> {
             pin_limits: None,
             reader_rule: false,
             reader_tag: None,
+            reader_latch_key: None,
             no_unpin_wait: false,
             restart_budget: 0,
             restarts: 0,
@@ -1408,7 +1413,11 @@ impl<T: ThreadTag, P: Primitives> Shared<T, P> {
                         thread.page_pins.remove(at);
                     }
                 }
-                HookPoint::LatchTaking => thread.marked = true,
+                HookPoint::LatchTaking => {
+                    if rules.reader_latch_key.is_none_or(|k| k == *key) {
+                        thread.marked = true;
+                    }
+                }
                 HookPoint::LoadPublished | HookPoint::LoadRead | HookPoint::LoadWaiting => {
                     if rules.reader_rule
                         && thread.marked

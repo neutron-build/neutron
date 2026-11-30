@@ -57,12 +57,18 @@ fn mapleaf(i: u64) -> PageKey {
     PageKey::MapLeaf(i)
 }
 
+/// A harness thread's handle to what it answers.
+type Answer<H, T> = <H as Harness>::Handle<T>;
+
+/// A read's answer, as a harness thread returns it.
+type Read<H> = Answer<H, Result<Option<Vec<u8>>, StoreError>>;
+
 /// Run `f` as a harness thread the controller steers: it sends
 /// `Done(tag)`, the running task's tag, when its closure ends.
 fn spawn_task<H: Harness, T: Send + 'static>(
     ctl: &Ctl<usize, H>,
     f: impl FnOnce() -> T + Send + 'static,
-) -> <H as Harness>::Handle<T> {
+) -> Answer<H, T> {
     let ctl = ctl.clone();
     H::spawn(move || {
         let tag = shuttle_tag();
@@ -123,7 +129,7 @@ fn t_pin_load_race_l() {
         },
         max_steps: 400_000,
     };
-    let report = check(BOUNDS, move || pin_load_race_l::<Shuttle>())
+    let report = check(BOUNDS, pin_load_race_l::<Shuttle>)
         .map_err(|f| format!("t_pin_load_race_l: {f}"))
         .unwrap();
     assert_eq!(report.executions, 1000, "PCT's executions");
@@ -268,7 +274,7 @@ fn t_alloc_restart_race_loading() {
         },
         max_steps: 400_000,
     };
-    let report = check(BOUNDS, move || race_loading::<Shuttle>())
+    let report = check(BOUNDS, race_loading::<Shuttle>)
         .map_err(|f| format!("t_alloc_restart_race_loading: {f}"))
         .unwrap();
     assert_eq!(report.executions, 1000, "PCT's executions");
@@ -319,7 +325,7 @@ fn race_loading<H: Harness>() -> Result<(), String> {
             .with_hook(b_hook)
             .insert(&new_b.key, &new_b.value, 0)
     });
-    let mut ld: Option<<H as Harness>::Handle<Result<(), StoreError>>> = None;
+    let mut ld: Option<Answer<H, Result<(), StoreError>>> = None;
     let run = (|| -> Result<(), String> {
         next_matching(
             &ctl,
@@ -383,7 +389,7 @@ fn race_loading<H: Harness>() -> Result<(), String> {
             is_stop,
             "B's LoadWaiting for M",
         );
-        let _ = ctl.release("Ld published")?;
+        ctl.release("Ld published")?;
         seen?;
         Ok(())
     })();
@@ -547,6 +553,7 @@ fn latch_fair_cold<H: Harness>(loading: bool) -> Result<(), String> {
     pool.set_hook(Some(ctl.marking_hook(&pool, READER_MARK)));
     ctl.rules(|rules| {
         rules.reader_rule = true;
+        rules.reader_latch_key = Some(lpid(root));
     })?;
     ctl.pause_when("Ld published", move |msg| {
         msg.is_pool_at(LoadPublished, lpid(c))
@@ -572,10 +579,10 @@ fn latch_fair_cold<H: Harness>(loading: bool) -> Result<(), String> {
             }
         )
     })?;
-    let mut ld: Option<<H as Harness>::Handle<Result<(), StoreError>>> = None;
-    let mut rd: Option<<H as Harness>::Handle<Result<Option<Vec<u8>>, StoreError>>> = None;
-    let mut w: Option<<H as Harness>::Handle<Result<Inserted, StoreError>>> = None;
-    let mut s1: Option<<H as Harness>::Handle<Result<u32, StoreError>>> = None;
+    let mut ld: Option<Answer<H, Result<(), StoreError>>> = None;
+    let mut rd: Option<Read<H>> = None;
+    let mut w: Option<Answer<H, Result<Inserted, StoreError>>> = None;
+    let mut s1: Option<Answer<H, Result<u32, StoreError>>> = None;
     let run = (|| -> Result<(), String> {
         if loading {
             let l_pool = Arc::clone(&pool);
