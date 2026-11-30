@@ -23,6 +23,11 @@
 //!   [`Poison::raise`]: an error of the class XX000 marks in every context;
 //!   one of the four physical classes marks inside an operation and never in
 //!   a client read (test `raise_contexts`).
+//! - **The panic probe is a test seam** (card A-3c-C-E, Work 7; A-3c-B-F2
+//!   item 2): under `test-hooks` only, [`set_panic_probe_for_tests`] lets a
+//!   harness test make [`thread_panicking`] answer `true` on one task while
+//!   one guard drops, in place of a panic, which no test makes under the
+//!   harness (S-STORE §15, SF-B9). The production answer is unchanged.
 //!
 //! The mark is read at every acquisition and in every wait of `buf`
 //! (S-STORE §9.2 items 2–3; card A-3c-B, Work 5–6).
@@ -287,6 +292,52 @@ impl<P: Primitives> fmt::Debug for Poison<P> {
     }
 }
 
+/// The panic probe of a `test-hooks` build (card A-3c-C-E, Work 7; verdict
+/// A-3c-B's follow-up A-3c-B-F2, item 2): the answer of the probe a test
+/// installed with [`set_panic_probe_for_tests`], or `None`.
+///
+/// **A test seam, absent from production builds**: nothing outside the
+/// `test-hooks` feature reads it, and a build without that feature has no
+/// such static. It stands in for a panic: S-STORE §15 says no test panics
+/// under the interleaving harness (SF-B9), so a harness test makes
+/// [`thread_panicking`] answer `true` on one task, through this, while one
+/// guard drops, and judges that guard's two lines of the panic protocol
+/// alone (§9.2: "the panicking thread makes the mark before it releases any
+/// latch, pin or the gate it holds", and broadcasts after).
+///
+/// It is a `std::sync::Mutex` and not one of the sync layer's (rule F1)
+/// because nothing of the store waits on it or orders anything by it: it is
+/// read as a mark is read, once per guard drop and once at every hook firing
+/// of a `test-hooks` build (`Pool::fire`, which lets no hook through on a
+/// task the probe calls panicking; `None` in every binary that installs no
+/// probe), and never held across a facade operation. A facade mutex would
+/// add a scheduling point to every guard drop of every harness test, for a
+/// value no schedule depends on.
+#[cfg(feature = "test-hooks")]
+static PANIC_PROBE: std::sync::Mutex<Option<fn() -> bool>> = std::sync::Mutex::new(None);
+
+/// Install, or remove with `None`, the panic probe of a `test-hooks` build
+/// (card A-3c-C-E, Work 7; A-3c-B-F2 item 2; `test-hooks` only).
+///
+/// The probe answers for the calling thread whether it is "panicking" when
+/// it is not unwinding ([`thread_panicking`]). A harness test installs one
+/// that reads a task-local flag of the model checker's, so that it answers
+/// `true` on one task only and reaches no schedule by thread identity; the
+/// probe's rules are the test's to keep (card A-3c-C-E, Work 7): it is read
+/// only inside a model execution, set by every test that uses it and
+/// cleared by none.
+///
+/// A probe the mutex's poison would hide is still installed: the mutex is
+/// held only across one store, so nothing under it can panic, and a poisoned
+/// one is read through its guard ([`std::sync::PoisonError::into_inner`]),
+/// never unwrapped.
+#[cfg(feature = "test-hooks")]
+pub fn set_panic_probe_for_tests(probe: Option<fn() -> bool>) {
+    *PANIC_PROBE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = probe;
+}
+
 /// Whether the calling thread is panicking (S-STORE §9.2: "the panicking
 /// thread makes the mark before it releases any latch, pin or the gate it
 /// holds"; card A-3c-B, Work 2.5).
@@ -295,6 +346,32 @@ impl<P: Primitives> fmt::Debug for Poison<P> {
 /// OS threads it is the standard library's own per-thread answer, and no
 /// test panics under the interleaving harness (every such variant runs on OS
 /// threads), so there it answers `false` and reaches no schedule.
+///
+/// In a `test-hooks` build the probe a test installed answers too, in that
+/// order: `std::thread::panicking() || probe()` (card A-3c-C-E, Work 7). A
+/// thread that is unwinding never calls the probe, since the probe reads
+/// the model checker's task state, which exists only inside an execution,
+/// and a panic inside a `Drop` during an unwind would abort the binary.
+/// Without the feature this is the standard library's answer alone, as it
+/// was (the production path is unchanged).
 pub(crate) fn thread_panicking() -> bool {
-    std::thread::panicking()
+    let panicking = std::thread::panicking();
+    #[cfg(feature = "test-hooks")]
+    let answered = {
+        if panicking {
+            return true;
+        }
+        // The pointer is copied out and the guard dropped before the probe
+        // is called, so the mutex is held across one read, as its setter
+        // holds it across one store, and no call into test code runs under
+        // it (verdict A-3c-C-E, NIT-1): a probe with a scheduling point
+        // could then never hold a std mutex across a model switch.
+        let probe = *PANIC_PROBE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        probe.is_some_and(|probe| probe())
+    };
+    #[cfg(not(feature = "test-hooks"))]
+    let answered = panicking;
+    answered
 }

@@ -17,6 +17,14 @@
 //! (`fail_stop_maps_other_classes`), EVICT-WRITE-ERR-UNMARKED,
 //! GROWTH-ERR-UNMARKED (`evict_error_poisons`), REFUSAL-ACCEPTED in four
 //! forms (`refusals_poison`).
+//!
+//! Card A-3c-C-E adds (Work 8; verdict A-3c-B's follow-up A-3c-B-F2 item 3;
+//! the sweep's R019, R021, R022, X014 and R224): the context rule where
+//! `raise_contexts` does not reach, a gated pin's load failing at P7, at the
+//! short read or with P8's read error (`raise_contexts_load`; mutants
+//! GATED-LOAD-UNMARKED and CLIENT-LOAD-MARKS), and a gated reservation that
+//! ends in `PoolStarved` (`gated_pool_starved_marks`; mutants
+//! STARVED-UNMARKED and STARVED-UNRAISED).
 
 mod wb_support;
 
@@ -978,4 +986,183 @@ fn refused_xx000(
         &later,
         S::InternalError,
     )
+}
+
+/// The marker of page `L` in `raise_contexts_load`.
+const M_L: u8 = 0x41;
+
+/// What damages page `L`'s load in [`raise_contexts_load`] (card A-3c-C-E,
+/// Work 8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Damage {
+    /// P7: the reference names a slot that is never a page home (`Pool::load`'s
+    /// `home_offset` refusal): no read, XX001.
+    NoHome,
+    /// P8: the read returns half a page: XX001.
+    ShortRead,
+    /// P8: the read fails: 58030.
+    ReadError,
+}
+
+/// Who pins the damaged page in [`raise_contexts_load`]: a gated operation
+/// (`Hold::gated` of `gate_try_shared`) or a client read (`Hold::nothing`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Who {
+    /// A gated operation.
+    Gated,
+    /// A client read.
+    Client,
+}
+
+/// One case of [`raise_contexts_load`] (card A-3c-C-E, Work 8) on a fresh
+/// fixture: page `L` (LPID 1) made, written and evicted, then damaged; the
+/// pin's class and what the store is marked with. `Err` when the pin
+/// succeeded, which no damage lets it.
+fn load_case(damage: Damage, who: Who) -> Result<(Sqlstate, Option<Sqlstate>), String> {
+    let (file, pool) = wb_pool::<StdPrimitives>(18, 4, 600, 1, H_MIN_TEST).map_err(said)?;
+    let (x, p) = s3_new_page(&pool, M_L).map_err(said)?;
+    if x != 1 {
+        return Err(format!("page L got LPID {x}"));
+    }
+    drop(p);
+    // `L` is written to its home and leaves the page table: a pin of it
+    // loads it.
+    evict_out(&pool, lpid(1)).map_err(said)?;
+    let home = pool.entry_of(1).map_err(said)?.slot;
+    match damage {
+        Damage::NoHome => {
+            // A reference to a reserved slot (§2.4: at 4 KiB, 256), set as
+            // `buf_pin.rs`'s case (f) sets one with its own map: `set_entry`
+            // under a gate hold, in the fixture's epoch.
+            let g = pool
+                .gate_try_shared()
+                .map_err(said)?
+                .ok_or("the gate is held in a fresh fixture")?;
+            pool.set_entry(
+                1,
+                Ref {
+                    slot: 256,
+                    epoch: 1,
+                    crc: 0,
+                },
+                &g,
+            )
+            .map_err(said)?;
+            drop(g);
+        }
+        Damage::ShortRead => file.short_read_at(Some(home * u64::from(PS))),
+        Damage::ReadError => file.fail_read_at(Some(home * u64::from(PS))),
+    }
+    let refused = match who {
+        Who::Gated => {
+            let g = pool
+                .gate_try_shared()
+                .map_err(said)?
+                .ok_or("the gate is held in a fresh fixture")?;
+            let refused = pool.pin_page(lpid(1), &Hold::gated(&g)).map(|_| ());
+            drop(g);
+            refused
+        }
+        Who::Client => pool.pin_page(lpid(1), &Hold::nothing()).map(|_| ()),
+    };
+    let class = class_of(&refused).ok_or_else(|| format!("the pin succeeded: {refused:?}"))?;
+    Ok((class, pool.poison().class()))
+}
+
+/// A-3c-B-F2 item 3 (card A-3c-C-E, Work 8; S-STORE §9.2 "Physical failures
+/// poison the store": "a gated operation" and "Client reads never poison on
+/// damage they meet in what the device returned"; the sweep's R019, R021,
+/// R022): a pin whose load fails at P7, at the short read or with P8's read
+/// error marks the store inside a gated operation and marks nothing in a
+/// client read. Mutants GATED-LOAD-UNMARKED and CLIENT-LOAD-MARKS.
+#[test]
+fn raise_contexts_load() {
+    load_contexts().unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// The body of [`raise_contexts_load`]: six fresh fixtures.
+fn load_contexts() -> Result<(), String> {
+    for (damage, want) in [
+        (Damage::NoHome, S::DataCorrupted),
+        (Damage::ShortRead, S::DataCorrupted),
+        (Damage::ReadError, S::IoError),
+    ] {
+        // Gated: the error keeps its class, and the store is marked with it.
+        let (class, marked) = load_case(damage, Who::Gated)?;
+        if class != want || marked != Some(want) {
+            return Err(format!(
+                "a gated pin of a page damaged by {damage:?} answered class {class:?} and marked \
+                 {marked:?}, where {want:?} and {want:?} were expected"
+            ));
+        }
+        // A client read: the same error, and nothing marked.
+        let (class, marked) = load_case(damage, Who::Client)?;
+        if class != want || marked.is_some() {
+            return Err(format!(
+                "a client read's pin of a page damaged by {damage:?} answered class {class:?} \
+                 and marked {marked:?}, where {want:?} and nothing were expected"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// A-3c-B-F2 item 3 (card A-3c-C-E, Work 8; S-STORE §9.2: a 53200 "poisons
+/// the store when it is raised inside ... a gated operation"; the sweep's
+/// X014 and R224): a reservation that ends in `PoolStarved` marks 53200 under
+/// a gated hold and marks nothing holding nothing. The pool is one built
+/// with `Pool::new_below_minimum_for_tests` (3 frames, no write-back) whose
+/// every frame holds a dirty, unpinned page, as `buf_evict.rs`'s
+/// `pool_starved_all_dirty`. Mutants STARVED-UNMARKED and STARVED-UNRAISED.
+#[test]
+fn gated_pool_starved_marks() {
+    starved_contexts().unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// The body of [`gated_pool_starved_marks`]: one fresh pool per hold.
+fn starved_contexts() -> Result<(), String> {
+    for (gated, want_mark) in [(true, Some(S::OutOfMemory)), (false, None)] {
+        let file = Arc::new(WbFile::new().map_err(said)?);
+        file.set_len(600 * u64::from(PS)).map_err(said)?;
+        let pool = Pool::<WbFile, StdPrimitives>::new_below_minimum_for_tests(
+            Arc::clone(&file),
+            PoolConfig {
+                frames: 3,
+                page_size: PS,
+                callers: 1,
+            },
+        )
+        .map_err(said)?;
+        for n in 1..=3u64 {
+            let made = match pool.create(pool.reserve().map_err(said)?, lpid(n), Kind::Leaf, 1) {
+                Ok(CreateOutcome::Created(c)) => c.release(),
+                Ok(other) => return Err(format!("create answered {other:?}")),
+                Err(e) => return Err(said(e)),
+            };
+            drop(made);
+        }
+        if pool.stats().map_err(said)?.free != 0 {
+            return Err("a frame is free after three pages were made".to_string());
+        }
+        let starved = if gated {
+            let g = pool
+                .gate_try_shared()
+                .map_err(said)?
+                .ok_or("the gate is held on a fresh pool")?;
+            let starved = pool.reserve_with(&Hold::gated(&g)).map(|_| ());
+            drop(g);
+            starved
+        } else {
+            pool.reserve_with(&Hold::nothing()).map(|_| ())
+        };
+        let class = class_of(&starved).ok_or("the reservation succeeded")?;
+        let marked = pool.poison().class();
+        if class != S::OutOfMemory || marked != want_mark {
+            return Err(format!(
+                "a reservation holding the gate {gated} answered class {class:?} and marked \
+                 {marked:?}, where OutOfMemory and {want_mark:?} were expected"
+            ));
+        }
+    }
+    Ok(())
 }

@@ -18,6 +18,13 @@
 //! step with both oracles, and [`slot_taken`], a map phase's or a copy's
 //! write in the slot oracle.
 //!
+//! Card A-3c-C-E adds (Work 4 and Work 5; Limit 2) the three helpers its two
+//! harness files share, each written where `tests/ck_map.rs` and
+//! `tests/ck_step2.rs` keep their own copies: [`fixture_oracle`], the oracle
+//! of a `ckpt_fixture` state at its flip; [`geom`], the fixtures' geometry;
+//! and [`check_image`], S2's read-back and comparison on any backend, so a
+//! scenario under the interleaving harness runs it on the model checker's.
+//!
 //! Every wait is on an event a hook or a thread sends; every bound is a
 //! count. Nothing reads a clock. Outside `#[test]` functions the helpers
 //! return `Result` and never unwrap.
@@ -453,6 +460,57 @@ pub fn s2_check<P: Primitives>(
         }
     }
     Ok(())
+}
+
+/// The oracle of a `ckpt_fixture(lpids, dirty_pages, dirty_mapleafs, false)`
+/// state at its flip (image 1), written from the fixture's card (A-3c-C-B,
+/// Work 8): pages `1..=lpids` carry `0x10 + x % 0x30`, each dirty page
+/// `0x80 + x % 0x40`, and the page `4i + 1` of each dirty MapLeaf `0x40 + i`
+/// (card A-3c-C-E, Work 4: the copy `tests/ck_map.rs` and `tests/ck_step2.rs`
+/// each keep, shared here; their copies stay).
+pub fn fixture_oracle(
+    lpids: u64,
+    dirty_pages: &[u64],
+    dirty_mapleafs: &[u64],
+) -> Result<EpochOracle, String> {
+    let byte = |v: u64| u8::try_from(v).map_err(|_| format!("no marker byte for {v}"));
+    let mut oracle = EpochOracle::new();
+    for x in 1..=lpids {
+        oracle.wrote(x, byte(0x10 + x % 0x30)?);
+    }
+    for &x in dirty_pages {
+        oracle.wrote(x, byte(0x80 + x % 0x40)?);
+    }
+    for &i in dirty_mapleafs {
+        oracle.wrote(4 * i + 1, byte(0x40 + i)?);
+    }
+    oracle.flip();
+    Ok(oracle)
+}
+
+/// The map's geometry as every fixture builds it (card A-3c-C-E, Work 4):
+/// fanout 4 at [`super::PS`].
+pub fn geom() -> Result<MapGeometry, String> {
+    MapGeometry::with_fanout(usize::try_from(super::PS).map_err(|_| "PS past usize")?, 4)
+        .map_err(|e| format!("the geometry: {e}"))
+}
+
+/// Read image `k` back through S2 and compare it with the oracle (card
+/// A-3c-C-E, Work 4; S-STORE §15 S2): the mapped set, every marker, the
+/// root's level `level`, and every slot referenced `Used`. The same check
+/// `tests/ck_map.rs` and `tests/ck_step2.rs` make on the platform's
+/// backend, on any backend `P`, so a scenario under the interleaving
+/// harness makes it on the model checker's.
+pub fn check_image<P: Primitives>(
+    file: &WbFile,
+    root: ImageMapRoot,
+    oracle: &EpochOracle,
+    k: u32,
+    pool: &Pool<WbFile, P>,
+    level: u8,
+) -> Result<(), String> {
+    let read = s2_read_image(file, root, &geom()?)?;
+    s2_check(&read, root, oracle, k, pool, level)
 }
 
 /// A fresh slot `alloc` took for a write that moves no home (card A-3c-C-D;
