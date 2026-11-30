@@ -350,6 +350,8 @@ struct Clean {
     run: Run,
     /// The tree's height after W.
     height: usize,
+    /// The tree's pages after W.
+    pages: usize,
 }
 
 /// The clean run of W.
@@ -370,11 +372,14 @@ fn clean(ops: &[Op], model: &BTreeMap<Vec<u8>, Vec<u8>>) -> Result<Clean, String
         return Err("the clean run marked the store".to_string());
     }
     intact(&run, model).map_err(|e| format!("the clean run: {e}"))?;
-    let height = BTree::at(&run.pool, run.root)
+    let stats = BTree::at(&run.pool, run.root)
         .check()
-        .map_err(|e| format!("check() after W: {e}"))?
-        .height;
-    Ok(Clean { run, height })
+        .map_err(|e| format!("check() after W: {e}"))?;
+    Ok(Clean {
+        run,
+        height: stats.height,
+        pages: stats.pages,
+    })
 }
 
 /// The shape the sweeps need of the clean run: the tree is three levels high,
@@ -399,6 +404,11 @@ fn clean_shape(clean: &Clean, ops: &[Op]) -> Result<(u64, u64), String> {
             "W's reads: {in_inserts} in inserts and {in_gets} in gets, and the sweeps need both"
         ));
     }
+    eprintln!(
+        "W ({INSERTS} inserts): height {}, {} pages, R = {reads} ({in_inserts} in inserts, \
+         {in_gets} in gets), Wc = {writes}",
+        clean.height, clean.pages
+    );
     Ok((reads, writes))
 }
 
@@ -515,6 +525,11 @@ fn card_workload() -> Result<(), String> {
             clean.height
         ));
     }
+    let (reads, writes) = clean.run.record.totals();
+    eprintln!(
+        "the card's W ({CARD_INSERTS} inserts): height {}, {} pages, R = {reads}, Wc = {writes}",
+        clean.height, clean.pages
+    );
     Ok(())
 }
 
