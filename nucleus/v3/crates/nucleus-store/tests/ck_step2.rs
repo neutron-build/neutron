@@ -4924,13 +4924,22 @@ fn t_step2_starts_again_case() -> Result<(), String> {
             pool.image_record(ImageKey::Lpid(1)).map_err(said),
         );
         pz.report(HookPoint::ClaimCandidate, lpid(1));
+        // A queueing on a reserve frame's latch is reported from before W3's
+        // spawn (A-3c-C-F, Work 5; F1 (e), Limit 3 (i)): a claim that blocks
+        // on the frame W1 holds reports its queueing, and the deciding wait
+        // below must end there, since "neither ever blocks" is the sentence
+        // the test pins; and a C that passed page 6 waits in D2 on a frame
+        // another holds, which the controller must see rather than wait for
+        // an event that never comes.
+        pz.report(HookPoint::LatchQueued, NO_KEY);
         // W3: a first touch of page 6, dirty at content epoch 1, so it needs
         // a copy; it holds page 6's exclusive latch.
         let w3 = spawn(s, &pz, "W3", || {
             first_touch(&pool, lpid(6), 0xB6).map_err(said)
         });
         // The first of W3's second `ClaimCandidate` on page 1's copy and its
-        // end: one report per pass of `reserve_acquire`.
+        // end: one report per pass of `reserve_acquire`; or W3's queueing on
+        // a reserve frame's latch, which no pass makes on a correct build.
         let mut candidates = 0usize;
         let deciding = loop {
             let ev = pz.next_event();
@@ -4941,15 +4950,12 @@ fn t_step2_starts_again_case() -> Result<(), String> {
                         break ev;
                     }
                 }
+                Event::Seen(HookPoint::LatchQueued, NO_KEY, _) => break ev,
                 Event::Done("W3") | Event::Done("W1") | Event::Disconnected => break ev,
                 Event::Arrived(..) | Event::Seen(..) | Event::Done(_) => {}
             }
         };
         pz.report(HookPoint::LatchQueued, lpid(6));
-        // A queueing on a reserve frame's latch is reported too: a C that
-        // passed page 6 waits in D2 on the frame W1 holds, which the
-        // controller must see rather than wait for an event that never comes.
-        pz.report(HookPoint::LatchQueued, NO_KEY);
         let c = spawn(s, &pz, "C", || s1_checkpoint(&pool).map_err(said));
         // C's queueing on page 6's frame (D1 waits for the first touch),
         // passing over W3's further reports; a `Done` before it is
