@@ -52,11 +52,14 @@ fn t_bind_types() {
         ("SELECT 1::float(54)", Expect::Err("22023", "precision for type float must be less than 54 bits", "", "")),
         // §2.2 and §2.3 for types (the second gate's R8, observed on PG 17.11): a type of
         // §3.1 under another spelling, quoted or schema-qualified, is that type, named by
-        // §2.5 as the keyword spelling is; such a spelling takes §3.1's typmod rules.
+        // §2.5 as the keyword spelling is; such a spelling takes §3.1's typmod rules, but a
+        // quoted or schema-qualified interval's modifiers are PG 17.11's
+        // `intervaltypmodin`'s, a range mask and an optional precision (card C-2d,
+        // follow-up C-2c-F2): `pg_catalog.interval(2)` is `interval month` there.
         ("SELECT 1::pg_catalog.int4, 1::\"int4\", CAST(1 AS \"numeric\"), '1'::\"varchar\", pg_catalog.int4 '1', \"numeric\" '1', \"interval\" '1 day', '{1}'::\"int4\"[]", Expect::Outputs(&[("int4", I), ("int4", I), ("numeric", "numeric"), ("varchar", "character varying"), ("int4", I), ("numeric", "numeric"), ("interval", "interval"), ("int4", "integer[]")])),
         ("SELECT 1::pg_catalog.\"double precision\", 1::pg_catalog.numeric(5,2), 1::\"numeric\"(5,2), 'x'::pg_catalog.varchar(2), 1::\"varchar\"(2), '1'::pg_catalog.interval(2), '2024-01-01'::pg_catalog.timestamp(3), '2024-01-01 00:00:00+00'::pg_catalog.timestamptz(3), '00:00:00'::pg_catalog.time(3), pg_catalog.int4 '1'::pg_catalog.int8", Expect::Outputs(&[
             ("float8", "double precision"), ("numeric", "numeric(5,2)"), ("numeric", "numeric(5,2)"), ("varchar", "character varying(2)"), ("varchar", "character varying(2)"),
-            ("interval", "interval(2)"), ("timestamp", "timestamp(3) without time zone"), ("timestamptz", "timestamp(3) with time zone"), ("time", "time(3) without time zone"), ("int8", "bigint"),
+            ("interval", "interval month"), ("timestamp", "timestamp(3) without time zone"), ("timestamptz", "timestamp(3) with time zone"), ("time", "time(3) without time zone"), ("int8", "bigint"),
         ])),
         ("SELECT 1::\"INT4\"", Expect::Err("42704", "type \"INT4\" does not exist", "", "")),
         ("SELECT 1::public.int4", Expect::Err("42704", "type \"public.int4\" does not exist", "", "")),
@@ -84,6 +87,51 @@ fn t_bind_types() {
         ("SELECT 1::pg_catalog.numeric(5, 9223372036854775808)", Expect::Err("22003", "value \"9223372036854775808\" is out of range for type integer", "", "")),
         ("SELECT 'x'::\"varchar\"(1,2)", Expect::Err("22023", "invalid type modifier", "", "")),
         ("SELECT '1'::\"time\"(1,2)", Expect::Err("22023", "invalid type modifier", "", "")),
+        // A quoted `"interval"`'s modifiers are PG 17.11's `intervaltypmodin`'s (card
+        // C-2d, follow-up C-2c-F2; the gate's `pg/c2c.out`, T3a5, T3b3 and I1 to I6, and
+        // the drafter's `C-2d-card/pg/c2d.out`, I7 to I29, and `c2d3.out`, T4b, T4b2):
+        // the first modifier is a range bitmask (32767 the full range) and the optional
+        // second the precision; any other first value, or more than two modifiers, is
+        // 22023 `invalid INTERVAL type modifier`, the mask checked before the precision.
+        ("SELECT '1 day'::\"interval\"(3)", Expect::Err("22023", "invalid INTERVAL type modifier", "", "")),
+        ("SELECT '1 year 2 days'::\"interval\"(6)", Expect::Outputs(&[("interval", "interval year to month")])),
+        ("SELECT '1 day 01:02:03.456789'::\"interval\"(32767, 3)", Expect::Outputs(&[("interval", "interval(3)")])),
+        ("SELECT '1 day'::\"interval\"(1,2,3)", Expect::Err("22023", "invalid INTERVAL type modifier", "", "")),
+        ("SELECT '1 day'::\"interval\"(32767)", Expect::Outputs(&[("interval", "interval")])),
+        ("SELECT '1 year 2 mons 3 days 04:05:06.7'::\"interval\"(6, 3)", Expect::Outputs(&[("interval", "interval year to month(3)")])),
+        ("SELECT '1 day'::\"interval\"(6, 0)", Expect::Outputs(&[("interval", "interval year to month(0)")])),
+        ("SELECT '1 day'::\"interval\"(0, 3)", Expect::Err("22023", "invalid INTERVAL type modifier", "", "")),
+        ("SELECT '1 day'::\"interval\"(3, 3)", Expect::Err("22023", "invalid INTERVAL type modifier", "", "")),
+        ("SELECT '1 day'::\"interval\"(6, 3, 1)", Expect::Err("22023", "invalid INTERVAL type modifier", "", "")),
+        // Every number is read as an int32 first, as for every other type.
+        ("SELECT '1 day'::\"interval\"(6, 2147483648)", Expect::Err("22003", "value \"2147483648\" is out of range for type integer", "", "")),
+        ("SELECT '1 day'::\"interval\"(3, 2147483648)", Expect::Err("22003", "value \"2147483648\" is out of range for type integer", "", "")),
+        ("SELECT '1 day'::\"interval\"(2147483648, 3)", Expect::Err("22003", "value \"2147483648\" is out of range for type integer", "", "")),
+        ("SELECT '1 day'::\"interval\"(2147483648)", Expect::Err("22003", "value \"2147483648\" is out of range for type integer", "", "")),
+        ("SELECT '1 day'::\"interval\"(2)", Expect::Outputs(&[("interval", "interval month")])),
+        ("SELECT '1 day'::\"interval\"(0)", Expect::Err("22023", "invalid INTERVAL type modifier", "", "")),
+        ("SELECT '1 day'::\"interval\"(1024)", Expect::Outputs(&[("interval", "interval hour")])),
+        ("SELECT '1 day'::\"interval\"(32768)", Expect::Err("22023", "invalid INTERVAL type modifier", "", "")),
+        // The mask before the precision, so no WARNING (17.11, `c2d3.out`).
+        ("SELECT '1 day'::\"interval\"(3, 7)", Expect::Err("22023", "invalid INTERVAL type modifier", "", "")),
+        ("SELECT '1 day'::\"interval\"(0, 7)", Expect::Err("22023", "invalid INTERVAL type modifier", "", "")),
+        // The other masks, each its range (17.11, `c2d.out`, the `m=` lines).
+        ("SELECT '1 year 2 mons 3 days 04:05:06.7'::\"interval\"(4)", Expect::Outputs(&[("interval", "interval year")])),
+        ("SELECT '1 year 2 mons 3 days 04:05:06.7'::\"interval\"(8)", Expect::Outputs(&[("interval", "interval day")])),
+        ("SELECT '1 year 2 mons 3 days 04:05:06.7'::\"interval\"(2048)", Expect::Outputs(&[("interval", "interval minute")])),
+        ("SELECT '1 year 2 mons 3 days 04:05:06.7'::\"interval\"(4096)", Expect::Outputs(&[("interval", "interval second")])),
+        ("SELECT '1 year 2 mons 3 days 04:05:06.7'::\"interval\"(1032)", Expect::Outputs(&[("interval", "interval day to hour")])),
+        ("SELECT '1 year 2 mons 3 days 04:05:06.7'::\"interval\"(3080)", Expect::Outputs(&[("interval", "interval day to minute")])),
+        ("SELECT '1 year 2 mons 3 days 04:05:06.7'::\"interval\"(7176)", Expect::Outputs(&[("interval", "interval day to second")])),
+        ("SELECT '1 year 2 mons 3 days 04:05:06.7'::\"interval\"(3072)", Expect::Outputs(&[("interval", "interval hour to minute")])),
+        ("SELECT '1 year 2 mons 3 days 04:05:06.7'::\"interval\"(7168)", Expect::Outputs(&[("interval", "interval hour to second")])),
+        ("SELECT '1 year 2 mons 3 days 04:05:06.7'::\"interval\"(6144)", Expect::Outputs(&[("interval", "interval minute to second")])),
+        // The gate's mutants Y3 and Y6 (card C-2d, follow-up C-2c-F5): a modifier past
+        // int4 is 22003 before any count rule, on a quoted type (17.11, `pg/c2c.out`,
+        // T3a1, T3c and E3a).
+        ("SELECT 'x'::\"varchar\"(2147483648)", Expect::Err("22003", "value \"2147483648\" is out of range for type integer", "", "")),
+        ("SELECT 'x'::\"varchar\"(1, 2147483648)", Expect::Err("22003", "value \"2147483648\" is out of range for type integer", "", "")),
+        ("SELECT 1::pg_catalog.numeric(2147483648, 2, 3)", Expect::Err("22003", "value \"2147483648\" is out of range for type integer", "", "")),
         // A type's name is named by a function's 42883 and a missing schema's 3F000 as PG 17.11
         // writes them: the schema alone, the function as written after §2.1.
         ("SELECT pg_catalog.coalesce(1,2)", Expect::Err("42883", "function pg_catalog.coalesce(integer, integer) does not exist", "", "No function matches the given name and argument types. You might need to add explicit type casts.")),
@@ -201,6 +249,18 @@ fn t_bind_types() {
             "INTERVAL(7) precision reduced to maximum allowed, 6",
             "interval(6)",
         ),
+        // A quoted interval's second modifier takes the same rule (card C-2d;
+        // 17.11, `C-2d-card/pg/c2d.out`, I6 and I8).
+        (
+            "SELECT '1 day'::\"interval\"(32767, 7)",
+            "INTERVAL(7) precision reduced to maximum allowed, 6",
+            "interval(6)",
+        ),
+        (
+            "SELECT '1 day'::\"interval\"(6, 7)",
+            "INTERVAL(7) precision reduced to maximum allowed, 6",
+            "interval year to month(6)",
+        ),
     ] {
         let s = bind(&c, "postgres", DEFAULT_PATH, sql).unwrap();
         assert_eq!(s.notices.len(), 1, "{sql}");
@@ -296,6 +356,41 @@ fn t_bind_types() {
         select.select_list[0].expr.head,
         Head::Const { .. }
     ));
+    // A quoted interval's typmod is PG17's encoding, the range in the high
+    // bits and the precision in the low ones, the full precision 0xFFFF when
+    // none was written (card C-2d; 17.11, `C-2d-card/pg/c2d3.out`, the
+    // `atttypmod` column: 458751, 2147418115, 196607, 2147418113 and
+    // 393216). The keyword spelling's `(full range << 16) | p` is the one above.
+    let typmod_of = |sql: &str| {
+        bind(&c, "postgres", DEFAULT_PATH, sql)
+            .unwrap()
+            .query
+            .as_ref()
+            .unwrap()
+            .outputs[0]
+            .r#type
+            .typmod
+    };
+    assert_eq!(typmod_of("SELECT '1 year 2 days'::\"interval\"(6)"), 458751);
+    assert_eq!(typmod_of("SELECT '1 day'::\"interval\"(2)"), 196607);
+    assert_eq!(
+        typmod_of("SELECT '1 day 01:02:03.456789'::\"interval\"(32767, 3)"),
+        2147418115
+    );
+    assert_eq!(
+        typmod_of("SELECT '1 year 2 mons 3 days 04:05:06.7'::\"interval\"(6, 0)"),
+        393216
+    );
+    // The full range alone is the bare type, with no WARNING.
+    let s = bind(
+        &c,
+        "postgres",
+        DEFAULT_PATH,
+        "SELECT '1 day'::\"interval\"(32767)",
+    )
+    .unwrap();
+    assert!(s.notices.is_empty(), "{:?}", s.notices);
+    assert_eq!(s.query.as_ref().unwrap().outputs[0].r#type.typmod, -1);
 
     // The three PREPARE statements: the statement each prepares binds.
     for sql in [

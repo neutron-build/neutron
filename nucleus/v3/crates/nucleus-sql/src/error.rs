@@ -283,7 +283,9 @@ pub enum BindError {
     UndeterminedParameter(usize),
     /// 22023: a typmod the type does not take; the message is §3.1's
     /// (complete), or PG 17.11's `invalid type modifier` for a wrong count
-    /// (verdict C-2a, follow-up C-2a-F4; not yet a pair of the doc).
+    /// (verdict C-2a, follow-up C-2a-F4; not yet a pair of the doc), or its
+    /// `invalid INTERVAL type modifier` for a quoted interval's modifiers
+    /// (verdict C-2c, follow-up C-2c-F2; card C-2d).
     #[error("{0}")]
     InvalidTypmod(String),
     /// 22003 `value "%s" is out of range for type integer`: a written type

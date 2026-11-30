@@ -18,6 +18,7 @@ use sqlparser::ast::{
 
 use crate::bind::coerce::{self, Context, Failure};
 use crate::bind::common::common_type;
+use crate::bind::query::{coerce_set_outputs, set_outputs};
 use crate::bind::resolve::{Resolved, binary_name, resolve_function, resolve_operator, unary_name};
 use crate::bind::{Binder, not_supported};
 use crate::catalog::PgType;
@@ -394,8 +395,11 @@ impl Binder<'_> {
     /// `x op ANY|ALL (array or subquery)`. The array operand stays in the
     /// node as its second argument, after the coerced expression, so that
     /// §5.1's record holds every read and call inside it (card C-2c, D-4);
-    /// its element type resolves the operator, as at card C-2a. A subquery
-    /// operand is one subquery of the node.
+    /// its element type resolves the operator, as at card C-2a. The operand
+    /// then takes the operator's right input type, as PG17 casts it
+    /// (`make_scalar_array_op`; `make_fn_arguments` for a subquery's output,
+    /// coerced inside its query): the cast's function is recorded (card C-2d,
+    /// follow-up C-2c-F1). A subquery operand is one subquery of the node.
     fn quantified(
         &mut self,
         left: Expr,
@@ -405,7 +409,7 @@ impl Binder<'_> {
         clause: Clause,
     ) -> Result<Expr, BindError> {
         let name = binary_name(op);
-        let (rhs, array, subqueries) = match right {
+        let (rhs, array, subquery) = match right {
             AExpr::Subquery(query) => {
                 let bound = self.bind_subquery(query)?;
                 if bound.outputs.len() != 1 {
@@ -415,7 +419,7 @@ impl Binder<'_> {
                 (
                     Expr::leaf(ty, Head::Const { text: None }),
                     None,
-                    vec![bound],
+                    Some(bound),
                 )
             }
             array => {
@@ -424,7 +428,7 @@ impl Binder<'_> {
                     Some(elem) => (
                         Expr::leaf(PgType::bare(elem), Head::Const { text: None }),
                         Some(right),
-                        Vec::new(),
+                        None,
                     ),
                     None => return Err(not_supported(format!("{name} ANY/ALL over a non-array"))),
                 }
@@ -433,6 +437,20 @@ impl Binder<'_> {
         let resolved = resolve_operator(self, &name, &[left.ty.oid, rhs.ty.oid])?;
         let mut operands = self.coerce_operands(vec![left], &resolved)?;
         let left = operands.pop().unwrap_or_else(Expr::placeholder);
+        // The operand takes the operator's right input type, as PG17 casts it
+        // (card C-2d, follow-up C-2c-F1): the array to the array of that
+        // type, a subquery's one output to that type inside its own query.
+        let array = match array {
+            Some(array) => Some(self.coerce_array_operand(array, &resolved, &name)?),
+            None => None,
+        };
+        let subqueries = match subquery {
+            Some(mut bound) => {
+                self.coerce_subquery_output(&mut bound, &resolved)?;
+                vec![bound]
+            }
+            None => Vec::new(),
+        };
         let quantifier = if all {
             Quantifier::All
         } else {
@@ -452,6 +470,53 @@ impl Binder<'_> {
             args,
             subqueries,
         ))
+    }
+
+    /// An ANY/ALL array operand coerced, in the implicit context, to the array
+    /// type of the resolved operator's right input: the cast node's method is
+    /// the element cast's and its function the element cast's (PG17
+    /// `make_scalar_array_op` casts the array to the array of the operator's
+    /// right input, through `build_coercion_expression`). No cast is built,
+    /// and none recorded, when the element already is of that type (card
+    /// C-2d, D-3, D-4). The operator was resolved over the element type, so
+    /// the conversion exists; `Failure::Implicit` is unreachable here.
+    fn coerce_array_operand(
+        &mut self,
+        array: Expr,
+        resolved: &Resolved,
+        name: &str,
+    ) -> Result<Expr, BindError> {
+        // Every type of §3.1 that an operator of the slice takes has an array
+        // type: a right input without one is outside the slice.
+        let target = types::array_of(resolved.args[1])
+            .map(PgType::bare)
+            .ok_or_else(|| not_supported(format!("{name} ANY/ALL over a type without an array")))?;
+        coerce::coerce(self, array, target, Context::Implicit, &Failure::Implicit)
+    }
+
+    /// A subquery operand's one output (of `op ANY|ALL (subquery)` and of `IN
+    /// (subquery)`) coerced, in the implicit context, to the resolved
+    /// operator's right input type, by a cast node over the output expression
+    /// inside the subquery's own query, wherever that one output is written;
+    /// the output's type follows, in the query's outputs and in the subquery's
+    /// (card C-2d, D-3). PG17 `transformSubLink` and `make_row_comparison_op`
+    /// cast the operand the sublink's output type stands for. The operator was
+    /// resolved over the output's type, so the conversion exists: the
+    /// construct's failure is unreachable here.
+    fn coerce_subquery_output(
+        &mut self,
+        subquery: &mut Subquery,
+        resolved: &Resolved,
+    ) -> Result<(), BindError> {
+        let target = PgType::bare(resolved.args[1]);
+        coerce_set_outputs(
+            self,
+            &mut subquery.query.body,
+            &[target],
+            resolved.name.as_str(),
+        )?;
+        subquery.outputs = set_outputs(&subquery.query.body).to_vec();
+        Ok(())
     }
 
     /// Bind a node that ends a chain.
@@ -522,7 +587,7 @@ impl Binder<'_> {
                 global: _,
             } => {
                 let left = self.bind_expr(expr, clause)?;
-                let bound = self.bind_subquery(query)?;
+                let mut bound = self.bind_subquery(query)?;
                 if bound.outputs.len() != 1 {
                     return Err(BindError::SubqueryTooManyColumns);
                 }
@@ -530,6 +595,9 @@ impl Binder<'_> {
                 let resolved = resolve_operator(self, "=", &[left.ty.oid, ty.oid])?;
                 let mut operands = self.coerce_operands(vec![left], &resolved)?;
                 let left = operands.pop().unwrap_or_else(Expr::placeholder);
+                // The subquery's output takes the operator's right input type
+                // (card C-2d, follow-up C-2c-F1), as an ANY/ALL subquery's does.
+                self.coerce_subquery_output(&mut bound, &resolved)?;
                 let head = Head::InSubquery {
                     negated: *negated,
                     op: self.op_head(&resolved),
@@ -565,7 +633,7 @@ impl Binder<'_> {
                 let gt = comparison(self, ">", high)?;
                 Ok(Expr::node(bool, Head::Or, vec![lt, gt], Vec::new()))
             }
-            AExpr::Array(array) => self.bind_array(&array.elem),
+            AExpr::Array(array) => self.bind_array(&array.elem, clause),
             AExpr::Interval(interval) => {
                 let AExpr::Value(value) = interval.value.as_ref() else {
                     return Err(not_supported("INTERVAL over a non-string"));
@@ -734,14 +802,16 @@ impl Binder<'_> {
         }
     }
 
-    /// `ARRAY[…]`: one type for its elements (§3.6), the array's.
-    fn bind_array(&mut self, elements: &[AExpr]) -> Result<Expr, BindError> {
+    /// `ARRAY[…]`: one type for its elements (§3.6), the array's. Each element
+    /// is bound in the clause the `ARRAY[…]` is written in, so that an aggregate
+    /// inside one is placed as §2.6 says (card C-2d, follow-up C-2c-F4).
+    fn bind_array(&mut self, elements: &[AExpr], clause: Clause) -> Result<Expr, BindError> {
         if elements.is_empty() {
             return Err(not_supported("ARRAY[]"));
         }
         let mut bound = Vec::with_capacity(elements.len());
         for element in elements {
-            bound.push(self.bind_expr(element, Clause::SelectList)?);
+            bound.push(self.bind_expr(element, clause)?);
         }
         let types_in: Vec<PgType> = bound.iter().map(|e| e.ty).collect();
         let common = common_type(self, &types_in, "ARRAY")?;

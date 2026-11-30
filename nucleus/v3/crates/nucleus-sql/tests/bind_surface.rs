@@ -70,6 +70,33 @@ fn t_bind_surface() {
             refused!("MERGE"),
         ),
         ("SELECT (1, 2) FROM t", refused!("row constructors")),
+        // `ROW(…)` is PG17's row constructor by its keyword, refused as the
+        // parenthesized form is (§4; card C-2d, follow-up C-2c-F4). 17.11
+        // runs ROW1 and ROW4; the doc refuses the form. A quoted `"row"` and
+        // a qualified name are a function's, with PG 17.11's 42883 and HINT.
+        (
+            "SELECT a FROM pt WHERE ROW(a, b) = ROW(1, 2)",
+            refused!("row constructors"),
+        ),
+        ("SELECT row(a) FROM pt", refused!("row constructors")),
+        (
+            "SELECT \"row\"(1)",
+            Expect::Err(
+                "42883",
+                "function row(integer) does not exist",
+                "",
+                "No function matches the given name and argument types. You might need to add explicit type casts.",
+            ),
+        ),
+        (
+            "SELECT pg_catalog.row(1, 2)",
+            Expect::Err(
+                "42883",
+                "function pg_catalog.row(integer, integer) does not exist",
+                "",
+                "No function matches the given name and argument types. You might need to add explicit type casts.",
+            ),
+        ),
         ("SELECT a[1] FROM t", refused!("subscripts")),
         ("SELECT (t.a).b FROM t", refused!("field selection")),
         (
@@ -187,6 +214,87 @@ fn t_bind_surface() {
         (
             "SELECT * FROM ((SELECT a FROM t FOR UPDATE) UNION ALL SELECT a FROM u) s",
             lock_restricted!("FOR UPDATE", "UNION/INTERSECT/EXCEPT"),
+        ),
+        // A set operation's own clause is refused before any operand is
+        // bound, as PG 17.11 `transformSetOperationStmt` does (card C-2d,
+        // follow-up C-2c-F3; the gate's `pg/c2c.out`, TOP1, TOP2, and the
+        // drafter's `C-2d-card/pg/c2d.out`, TOP3 to TOP14, `c2d3.out`, T4a,
+        // T4a2): a clause written after the operation, or over it through
+        // parentheses, names its own word, before a fault of an operand's
+        // binding. The clause nearest the set operation comes first.
+        (
+            "(SELECT a FROM t FOR SHARE) UNION SELECT a FROM u FOR UPDATE",
+            lock_restricted!("FOR UPDATE", "UNION/INTERSECT/EXCEPT"),
+        ),
+        (
+            "(SELECT zz FROM t) UNION SELECT a FROM u FOR UPDATE",
+            lock_restricted!("FOR UPDATE", "UNION/INTERSECT/EXCEPT"),
+        ),
+        (
+            "(SELECT a FROM t FOR UPDATE) UNION SELECT a FROM u FOR SHARE",
+            lock_restricted!("FOR SHARE", "UNION/INTERSECT/EXCEPT"),
+        ),
+        (
+            "(SELECT zz FROM t) UNION SELECT a FROM u FOR SHARE",
+            lock_restricted!("FOR SHARE", "UNION/INTERSECT/EXCEPT"),
+        ),
+        (
+            "((SELECT zz FROM t) UNION SELECT a FROM u) FOR UPDATE",
+            lock_restricted!("FOR UPDATE", "UNION/INTERSECT/EXCEPT"),
+        ),
+        (
+            "((SELECT a FROM t FOR SHARE) UNION SELECT a FROM u) FOR UPDATE",
+            lock_restricted!("FOR UPDATE", "UNION/INTERSECT/EXCEPT"),
+        ),
+        // With no clause of its own over the set operation, the leftmost
+        // arm's word is named (17.11, the gate's T6a, T6b).
+        (
+            "(SELECT a FROM t FOR SHARE) UNION (SELECT a FROM u FOR UPDATE)",
+            lock_restricted!("FOR SHARE", "UNION/INTERSECT/EXCEPT"),
+        ),
+        (
+            "(SELECT a FROM t) UNION (SELECT a FROM u FOR SHARE)",
+            lock_restricted!("FOR SHARE", "UNION/INTERSECT/EXCEPT"),
+        ),
+        // The first clause's word; a parenthesized arm with LIMIT; and the
+        // innermost query's clause before an outer one's (17.11, the
+        // drafter's TOP7, TOP12, TOP15 and TOP16).
+        (
+            "(SELECT a FROM t) UNION SELECT a FROM u FOR SHARE FOR UPDATE",
+            lock_restricted!("FOR SHARE", "UNION/INTERSECT/EXCEPT"),
+        ),
+        (
+            "SELECT a FROM t UNION (SELECT a FROM u LIMIT 1) FOR UPDATE",
+            lock_restricted!("FOR UPDATE", "UNION/INTERSECT/EXCEPT"),
+        ),
+        (
+            "((SELECT 1 AS a UNION SELECT 2) FOR SHARE) FOR UPDATE",
+            lock_restricted!("FOR SHARE", "UNION/INTERSECT/EXCEPT"),
+        ),
+        (
+            "((SELECT 1 AS a UNION SELECT 2) FOR UPDATE) FOR SHARE",
+            lock_restricted!("FOR UPDATE", "UNION/INTERSECT/EXCEPT"),
+        ),
+        // An aggregate inside `ARRAY[…]` is placed by the clause the array is
+        // written in (§2.6; card C-2d, follow-up C-2c-F4; 17.11, the gate's
+        // AG1, AG2, and the drafter's AG3). A select list's and an ORDER
+        // BY's are in the `run` list below.
+        (
+            "SELECT 1 FROM t WHERE 1 = ANY (ARRAY[count(*)])",
+            Expect::Err("42803", "aggregate functions are not allowed in WHERE", "", ""),
+        ),
+        (
+            "SELECT 1 FROM t JOIN u ON 1 = ANY (ARRAY[count(*)])",
+            Expect::Err(
+                "42803",
+                "aggregate functions are not allowed in JOIN conditions",
+                "",
+                "",
+            ),
+        ),
+        (
+            "SELECT a FROM t WHERE a = ANY (ARRAY[max(a)])",
+            Expect::Err("42803", "aggregate functions are not allowed in WHERE", "", ""),
         ),
         // The same restrictions one parenthesis deep: the lock on a
         // parenthesized query reaches the SELECT or the set operation it
@@ -373,6 +481,39 @@ fn t_bind_surface() {
         "SELECT (SELECT max(u.a) FROM u) FROM t FOR UPDATE",
         Expect::Outputs(&[("max", "integer")]),
     );
+    // An aggregate of a select list's or an ORDER BY's `ARRAY[…]` is allowed
+    // (§2.6; 17.11, the drafter's S2 and S1).
+    run(
+        &c,
+        "postgres",
+        DEFAULT_PATH,
+        "SELECT ARRAY[count(*)] FROM t",
+        Expect::Outputs(&[("array", "bigint[]")]),
+    );
+    run(
+        &c,
+        "postgres",
+        DEFAULT_PATH,
+        "SELECT 1 FROM t ORDER BY ARRAY[count(*)]",
+        Expect::Outputs(&[("?column?", "integer")]),
+    );
+    // The gate's mutant Y1 (card C-2d, follow-up C-2c-F5): a locking clause
+    // in a lone parenthesized query binds, through two parentheses and in an
+    // operand of a set operation that holds no clause of its own (17.11, the
+    // gate's `pg/c2c.out`, T9a, T9b, T9d).
+    for sql in [
+        "(SELECT a FROM t FOR UPDATE)",
+        "SELECT * FROM ((SELECT a FROM t FOR UPDATE)) s",
+        "(SELECT * FROM (SELECT a FROM t FOR UPDATE) x) UNION SELECT a FROM u",
+    ] {
+        run(
+            &c,
+            "postgres",
+            DEFAULT_PATH,
+            sql,
+            Expect::Outputs(&[("a", "integer")]),
+        );
+    }
     let s = support::bind(
         &c,
         "postgres",
@@ -510,6 +651,23 @@ fn t_bind_surface() {
         "SELECT * FROM t JOIN (SELECT a FROM u) s ON true FOR UPDATE",
         &[("Update", "t", false)],
         &[("s", &[("Update", "u", false)])],
+    );
+    // A parenthesized join on the right of a join: its inputs are the
+    // level's own, each once, in FROM order, and OF names one of them (card
+    // C-2d, D-2; 17.11, the drafter's NL1 to NL4).
+    placed(
+        "SELECT 1 FROM t JOIN (u JOIN pt ON u.a = pt.b) ON t.a = u.a FOR UPDATE",
+        &[
+            ("Update", "t", false),
+            ("Update", "u", false),
+            ("Update", "pt", false),
+        ],
+        &[],
+    );
+    placed(
+        "SELECT 1 FROM t JOIN (u JOIN pt ON u.a = pt.b) ON t.a = u.a FOR UPDATE OF pt",
+        &[("Update", "pt", false)],
+        &[],
     );
     placed(
         "SELECT * FROM (SELECT a FROM t) s, (SELECT count(*) FROM u) v FOR UPDATE OF s",

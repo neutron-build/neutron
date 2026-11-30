@@ -119,7 +119,12 @@ fn method(
     ctx: CoercionContext,
 ) -> Option<(CastMethod, Option<crate::catalog::FuncRef>)> {
     if let (Some(fe), Some(te)) = (types::array_element(from), types::array_element(to)) {
-        return method(b, fe, te, ctx).map(|(m, _)| (CastMethod::ArrayElement(Box::new(m)), None));
+        // An array to an array: the element cast's path, under `ArrayElement`,
+        // and the element cast's function, which the node then holds as a
+        // scalar cast's does, so that §5.1's record keeps it (PG17
+        // `build_coercion_expression` makes an `ArrayCoerceExpr` whose element
+        // expression is the element's cast; card C-2d, D-4).
+        return method(b, fe, te, ctx).map(|(m, f)| (CastMethod::ArrayElement(Box::new(m)), f));
     }
     match b.cat.cast(from, to) {
         Some(row) if allowed(row.context, ctx) => {

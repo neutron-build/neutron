@@ -66,8 +66,10 @@ const VARHDRSZ: i32 = 4;
 const NUMERIC_MAX_PRECISION: u64 = 1000;
 /// The largest int32: what a written type modifier may be (card C-2c, D-1).
 const INT32_MAX: u64 = 2_147_483_647;
+/// PG17's range mask of an interval typmod (`INTERVAL_RANGE_MASK`).
 const INTERVAL_FULL_RANGE: i32 = 0x7FFF;
-const INTERVAL_FULL_PRECISION: i32 = 0x7FFF;
+/// PG17's full precision of an interval typmod (`INTERVAL_FULL_PRECISION`).
+const INTERVAL_FULL_PRECISION: i32 = 0xFFFF;
 
 /// One row of §3.1's table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -440,14 +442,16 @@ fn typmod_suffix(oid: u32, typmod: i32) -> String {
     }
 }
 
-/// The fields an interval typmod's range names, `None` for every field.
+/// The fields an interval typmod's range names, `None` for every field and
+/// for a range PG17 has no name for. The bits are PG17's (`datetime.h`,
+/// `INTERVAL_MASK(b)` is `1 << b`; `intervaltypmodout`).
 fn interval_fields(range: i32) -> Option<&'static str> {
-    const YEAR: i32 = 1;
-    const MONTH: i32 = 2;
-    const DAY: i32 = 4;
-    const HOUR: i32 = 8;
-    const MINUTE: i32 = 16;
-    const SECOND: i32 = 32;
+    const YEAR: i32 = 1 << 2;
+    const MONTH: i32 = 1 << 1;
+    const DAY: i32 = 1 << 3;
+    const HOUR: i32 = 1 << 10;
+    const MINUTE: i32 = 1 << 11;
+    const SECOND: i32 = 1 << 12;
     const YEAR_TO_MONTH: i32 = YEAR | MONTH;
     const DAY_TO_HOUR: i32 = DAY | HOUR;
     const DAY_TO_MINUTE: i32 = DAY | HOUR | MINUTE;
@@ -1059,16 +1063,18 @@ pub(crate) fn resolve_data_type(
 
 /// A `Custom` spelling of a type of §3.1 with what was written after it
 /// (§3.1's typmod rules; PG 17.11, observed): nothing is the bare type;
-/// `varchar(n)`, `numeric(p[, s])`, `time(p)`, `timestamp(p)`,
-/// `timestamptz(p)` and `interval(p)` take the rules of their keyword
-/// spellings; a modifier on a type that takes none is PG17's 42601, naming
-/// the type as written (`pg_catalog.int4(5)`); a modifier that is not a
-/// plain number is outside the slice. On a type that takes a modifier each
-/// plain number is read as an int32 first, as PG17 reads a typmod: one past
-/// it is 22003 `value "%s" is out of range for type integer`; then a wrong
-/// count is 22023 `invalid type modifier` (numeric's, `invalid NUMERIC type
-/// modifier`). Both are PG 17.11's by verdict C-2a (follow-up C-2a-F4),
-/// not yet pairs of the doc.
+/// `varchar(n)`, `numeric(p[, s])`, `time(p)`, `timestamp(p)` and
+/// `timestamptz(p)` take the rules of their keyword spellings; a modifier on
+/// a type that takes none is PG17's 42601, naming the type as written
+/// (`pg_catalog.int4(5)`); a modifier that is not a plain number is outside
+/// the slice. On a type that takes a modifier each plain number is read as
+/// an int32 first, as PG17 reads a typmod: one past it is 22003 `value "%s"
+/// is out of range for type integer`; then a wrong count is 22023 `invalid
+/// type modifier` (numeric's, `invalid NUMERIC type modifier`). Both are PG
+/// 17.11's by verdict C-2a (follow-up C-2a-F4), not yet pairs of the doc. A
+/// quoted or schema-qualified `interval`'s modifiers are PG17's
+/// `intervaltypmodin`'s, not the keyword spelling's precision: a range mask
+/// and an optional precision (card C-2d, follow-up C-2c-F2).
 fn custom_type(
     oid: u32,
     written: &str,
@@ -1126,18 +1132,57 @@ fn custom_type(
             let (typmod, notice) = precision_typmod(Some(*p), "TIMESTAMP", true);
             Ok(ResolvedType::with(TIMESTAMPTZ, typmod, notice))
         }
-        (INTERVAL, [p]) => {
-            let (p, notice) = precision_typmod(Some(*p), "INTERVAL", false);
-            Ok(ResolvedType::with(INTERVAL, interval_typmod(p), notice))
+        // A quoted or schema-qualified interval's modifiers are a range mask
+        // and an optional precision, PG 17.11's `intervaltypmodin` (card
+        // C-2d, follow-up C-2c-F2), never the keyword spelling's precision.
+        (INTERVAL, [range]) => {
+            let (typmod, notice) = typmod_interval(*range, None)?;
+            Ok(ResolvedType::with(INTERVAL, typmod, notice))
         }
+        (INTERVAL, [range, p]) => {
+            let (typmod, notice) = typmod_interval(*range, Some(*p))?;
+            Ok(ResolvedType::with(INTERVAL, typmod, notice))
+        }
+        (INTERVAL, [_, _, ..]) => Err(BindError::InvalidTypmod(
+            "invalid INTERVAL type modifier".to_owned(),
+        )),
         // A wrong count on a type that takes one modifier (PG 17.11's
         // `anychar_typmodin` and `anytime_typmodin`).
-        (VARCHAR | TIME | TIMESTAMP | TIMESTAMPTZ | INTERVAL, _) => {
+        (VARCHAR | TIME | TIMESTAMP | TIMESTAMPTZ, _) => {
             Err(BindError::InvalidTypmod("invalid type modifier".to_owned()))
         }
         // Every type that takes a modifier is matched above, with any count.
         _ => Err(BindError::NoStatement(usize::MAX)),
     }
+}
+
+/// A quoted or schema-qualified `interval`'s modifiers as PG 17.11's
+/// `intervaltypmodin` reads them (card C-2d, follow-up C-2c-F2): `range` is
+/// one of the fourteen range masks, else 22023 `invalid INTERVAL type
+/// modifier`, checked before the precision so that a wrong mask gives no
+/// WARNING. The full range alone is the bare type, typmod −1. Otherwise the
+/// typmod is PG17's `(range << 16) | precision`, the full precision when none
+/// was written; a precision written follows the keyword spelling's rule: 0 to
+/// 6, reduced to 6 with §3.1's WARNING. Both numbers were read as int32s.
+fn typmod_interval(range: u64, precision: Option<u64>) -> Result<(i32, Option<Notice>), BindError> {
+    let range = i32::try_from(range)
+        .ok()
+        .filter(|range| is_interval_range(*range))
+        .ok_or_else(|| BindError::InvalidTypmod("invalid INTERVAL type modifier".to_owned()))?;
+    if precision.is_none() && range == INTERVAL_FULL_RANGE {
+        return Ok((-1, None));
+    }
+    let (precision, notice) = match precision {
+        None => (INTERVAL_FULL_PRECISION, None),
+        Some(written) => precision_typmod(Some(written), "INTERVAL", false),
+    };
+    Ok(((range << 16) | precision, notice))
+}
+
+/// Whether `range` is one of PG17's fourteen interval range masks
+/// (`intervaltypmodin`): every field, or a range `intervaltypmodout` names.
+fn is_interval_range(range: i32) -> bool {
+    range == INTERVAL_FULL_RANGE || interval_fields(range).is_some()
 }
 
 /// Whether `text` is a run of digits: what a written type modifier must be

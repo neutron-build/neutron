@@ -49,6 +49,20 @@ fn operator_name(op: &SetOperator) -> &'static str {
     }
 }
 
+/// §4's refusal of a locking clause written over a set operation: 0A000 `%s
+/// is not allowed with UNION/INTERSECT/EXCEPT`, `%s` the clause's own word
+/// (PG17 `CheckSelectLocking`), with no DETAIL and no HINT.
+fn lock_not_allowed(lock: &LockClause) -> BindError {
+    let lock = match lock.lock_type {
+        LockType::Update => "FOR UPDATE",
+        LockType::Share => "FOR SHARE",
+    };
+    BindError::LockNotAllowed {
+        lock,
+        what: "UNION/INTERSECT/EXCEPT",
+    }
+}
+
 /// Whether `expr` is the bare word `DEFAULT`, as the pin builds it in a VALUES
 /// row or an UPDATE's SET.
 pub(crate) fn is_default(expr: &AExpr) -> bool {
@@ -225,6 +239,11 @@ impl Binder<'_> {
             },
             None => None,
         };
+        // A clause this query holds over a body that is a set operation, through
+        // parentheses, is refused before the body is bound (§4; card C-2d,
+        // follow-up C-2c-F3): PG17's `transformSetOperationStmt` checks it
+        // before `transformSetOperationTree` transforms an operand.
+        Self::refuse_set_operation_lock(query)?;
         let mut body = self.bind_set_expr(&query.body, order_items)?;
         // A body that is not one SELECT: ORDER BY sees only the output columns (§2.6).
         let mut order_by = Vec::new();
@@ -285,10 +304,13 @@ impl Binder<'_> {
                 }
             }
         }
-        // The row-locking clauses (§4). Each is checked against this level's
-        // body, then locks every input of the level's FROM items, or the one
-        // OF names; a FROM subquery has it pushed down the same way, so that
-        // a relation is locked in the query that owns it (PG17
+        // The row-locking clauses (§4). Over a body that is a set operation, through
+        // parentheses, the first clause written over it, the innermost parenthesized
+        // query's first, is refused before the body is bound (PG17
+        // `transformSetOperationStmt`; card C-2d, follow-up C-2c-F3). Each other is
+        // checked against this level's body, then locks every input of the level's
+        // FROM items, or the one OF names; a FROM subquery has it pushed down the
+        // same way, so that a relation is locked in the query that owns it (PG17
         // `transformLockingClause` and the planner's push-down).
         let mut locks = Vec::new();
         for lock in &query.locks {
@@ -396,8 +418,10 @@ impl Binder<'_> {
     /// HAVING, then the aggregates), on the one SELECT the body is through
     /// the parentheses of nested queries; a set operation is refused at any
     /// such depth. It reads the body as bound, so a fault of binding is
-    /// reported first (T-8), and it serves a level's own body and a FROM
-    /// subquery a clause is pushed into alike.
+    /// reported first (T-8), for every restriction but the set operation's:
+    /// a query's own clause over a set operation is refused before the body
+    /// is bound (card C-2d, follow-up C-2c-F3), and a FROM subquery's pushed
+    /// clause is checked here alike.
     fn check_lock(body: &SetExpr, lock: &LockClause) -> Result<(), BindError> {
         let word = match lock.lock_type {
             LockType::Update => "FOR UPDATE",
@@ -473,9 +497,44 @@ impl Binder<'_> {
         }
     }
 
-    /// The inputs of a query level's FROM items, in FROM order: each item's
-    /// first relation and each join's right input, a parenthesized join's
-    /// inputs in order. An input is a relation, a FROM subquery or a VALUES
+    /// A set operation's own locking clause is refused before any operand is
+    /// bound (§4; PG 17.11 `transformSetOperationStmt` checks the clause
+    /// written over a set operation before `transformSetOperationTree`
+    /// transforms an arm: card C-2d, follow-up C-2c-F3): 0A000 `%s is not
+    /// allowed with UNION/INTERSECT/EXCEPT`, `%s` the clause's own word. Read
+    /// on the parse tree: when the body, through the parentheses of nested
+    /// queries, is a set operation, the clauses written over it are read from
+    /// the innermost parenthesized query outward, each list in order (the
+    /// grammar's `insertSelectOptions` appends a clause written after a
+    /// parenthesized query to that query's own list), and the first one fails.
+    /// A clause over a body that is not a set operation, a FROM subquery's and
+    /// an operand's own are not read here: the first two are `check_lock`'s,
+    /// on the body as bound, and the third `refuse_operand_lock`'s. By
+    /// iteration over the nested queries (B6).
+    fn refuse_set_operation_lock(query: &Query) -> Result<(), BindError> {
+        // The queries from the outermost to the innermost parenthesized one.
+        let mut queries: Vec<&Query> = vec![query];
+        let mut body: &ASetExpr = &query.body;
+        while let ASetExpr::Query(inner) = body {
+            queries.push(inner);
+            body = inner.body.as_ref();
+        }
+        if !matches!(body, ASetExpr::SetOperation { .. }) {
+            return Ok(());
+        }
+        for query in queries.iter().rev() {
+            if let Some(lock) = query.locks.first() {
+                return Err(lock_not_allowed(lock));
+            }
+        }
+        Ok(())
+    }
+
+    /// The inputs of a query level's FROM items, in FROM order, each once: an
+    /// item's are its first relation's and those of each of its joins, a
+    /// parenthesized join's on the right of a join included, read from the
+    /// entry of the item's last join, which covers them all (card C-2d,
+    /// follow-up C-2c-F1). An input is a relation, a FROM subquery or a VALUES
     /// list, never a join (§4: PG17 locks the relations of the level and
     /// pushes the clause into its subqueries).
     fn level_inputs(&self, body: &SetExpr) -> Vec<usize> {
@@ -484,11 +543,12 @@ impl Binder<'_> {
         };
         let mut inputs = Vec::new();
         for item in &select.from {
-            self.push_inputs(item.base, true, &mut inputs);
-            for join in &item.joins {
-                // A join's left input is the item so far: its right one is new.
-                self.push_inputs(join.rte, false, &mut inputs);
-            }
+            // The item's last join takes the item so far as its left input,
+            // so its entry's tree holds every input of the item, the base
+            // first; an item with no join is its base. Walking each join of
+            // the list would give a spliced join's inputs twice.
+            let entry = item.joins.last().map_or(item.base, |join| join.rte);
+            self.push_inputs(entry, true, &mut inputs);
         }
         inputs
     }
@@ -1347,7 +1407,19 @@ impl Binder<'_> {
         }
         let mut names = left.names;
         names.extend(right.names);
-        let mut item = Item {
+        // The item's joins in the order they were bound: the left input's,
+        // then a parenthesized right input's own (each with its ON condition
+        // and USING comparisons, so that §5.1's record holds them: card C-2d,
+        // follow-up C-2c-F1), then the join of the two. PG17 transforms a
+        // join in that order (`transformFromClauseItem`).
+        let mut joins = left.joins;
+        joins.extend(right.joins);
+        joins.push(Join {
+            rte,
+            on: on_bound,
+            using: equalities,
+        });
+        let item = Item {
             rte,
             exposed: None,
             rel_name: None,
@@ -1355,13 +1427,8 @@ impl Binder<'_> {
             cols,
             names,
             base: left.base,
-            joins: left.joins,
+            joins,
         };
-        item.joins.push(Join {
-            rte,
-            on: on_bound,
-            using: equalities,
-        });
         Ok(item)
     }
 

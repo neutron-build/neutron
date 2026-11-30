@@ -13,6 +13,14 @@
 //! card C-2b, `x3`), fails at binding (§4), so it is checked as `r3`; and
 //! verdict C-2b's R-1 and R-2 pairs and its ON, GROUP BY, HAVING and ORDER BY
 //! reads are here, observed on PG 17.11 by that gate (`pg/g1.out`, `g3.out`).
+//!
+//! Card C-2d (QUEUE rows C-2c-F1 to C-2c-F5): verdict C-2c's N pairs, the
+//! joins of a parenthesized join on the right of a join, as its role `g1n`
+//! (`r1` with five GRANTs) and as `r3`; the coercion of an ANY/ALL operand,
+//! of `IN (subquery)` and of an array cast, as `r2` with EXECUTE on
+//! `numeric(int4)` revoked (the gate's P2 and the drafter's, observed on PG
+//! 17.11); and the pairs of the gate's mutants Y4 and Y1. N5's and P3g's 42501s
+//! are the doc's rule (§5.1, §8 O-8), stricter than PG 17.11, as J6's is.
 
 // Test code: its helpers may unwrap and panic (PLAN-v3 §6.1).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -206,6 +214,65 @@ const G1_ON_R1_INT4EQ_REVOKED: &[Change] = &[
     Change::GrantRelation {
         role: "r1",
         relation: "u",
+        privilege: Privilege::Select,
+    },
+    revoked("int4eq", &[INT4, INT4]),
+];
+/// Verdict C-2c's role `g1n` on `r1` (card C-2d, Work 3): `g1`'s grants plus
+/// SELECT on `np`, the role the gate observed its N pairs as.
+const G1N_ON_R1: &[Change] = &[
+    Change::GrantRelation {
+        role: "r1",
+        relation: "t",
+        privilege: Privilege::Select,
+    },
+    Change::GrantRelation {
+        role: "r1",
+        relation: "t",
+        privilege: Privilege::Update,
+    },
+    Change::GrantRelation {
+        role: "r1",
+        relation: "t",
+        privilege: Privilege::Delete,
+    },
+    Change::GrantRelation {
+        role: "r1",
+        relation: "u",
+        privilege: Privilege::Select,
+    },
+    Change::GrantRelation {
+        role: "r1",
+        relation: "np",
+        privilege: Privilege::Select,
+    },
+];
+/// The same five grants, with EXECUTE on `int4eq(integer, integer)` revoked
+/// from PUBLIC: the nested join's USING comparison (card C-2d, N5).
+const G1N_ON_R1_INT4EQ_REVOKED: &[Change] = &[
+    Change::GrantRelation {
+        role: "r1",
+        relation: "t",
+        privilege: Privilege::Select,
+    },
+    Change::GrantRelation {
+        role: "r1",
+        relation: "t",
+        privilege: Privilege::Update,
+    },
+    Change::GrantRelation {
+        role: "r1",
+        relation: "t",
+        privilege: Privilege::Delete,
+    },
+    Change::GrantRelation {
+        role: "r1",
+        relation: "u",
+        privilege: Privilege::Select,
+    },
+    Change::GrantRelation {
+        role: "r1",
+        relation: "np",
         privilege: Privilege::Select,
     },
     revoked("int4eq", &[INT4, INT4]),
@@ -940,6 +1007,352 @@ fn t_priv_check() {
             "SELECT d FROM u GROUP BY d ORDER BY d",
             runs,
         ),
+        // Card C-2d, follow-up C-2c-F1 (verdict C-2c's N pairs; PG 17.11,
+        // the gate's `pg/c2c.out` and the drafter's `C-2d-card/pg/c2d.out`):
+        // the ON condition and the USING comparisons of a parenthesized join
+        // on the right of a join are read and called, and checked, as the
+        // gate's role `g1n`: here `r1` with five GRANTs.
+        Case {
+            before: G1N_ON_R1,
+            ..case(
+                "SELECT 1 FROM t JOIN (u JOIN pt ON u.a = pt.b) ON t.a = u.a",
+                "r1",
+                "SELECT 1 FROM t JOIN (u JOIN pt ON u.a = pt.b) ON t.a = u.a",
+                Outcome::Denied("table", "pt"),
+            )
+        },
+        Case {
+            before: G1N_ON_R1,
+            ..case(
+                "UPDATE t SET b = 'x' FROM u JOIN (np JOIN pt ON np.a = pt.b) ON u.a = np.a WHERE t.a = u.a",
+                "r1",
+                "UPDATE t SET b = 'x' FROM u JOIN (np JOIN pt ON np.a = pt.b) ON u.a = np.a WHERE t.a = u.a",
+                Outcome::Denied("table", "pt"),
+            )
+        },
+        Case {
+            before: G1N_ON_R1,
+            ..case(
+                "DELETE FROM t USING u JOIN (np JOIN pt ON np.a = pt.b) ON u.a = np.a WHERE t.a = u.a",
+                "r1",
+                "DELETE FROM t USING u JOIN (np JOIN pt ON np.a = pt.b) ON u.a = np.a WHERE t.a = u.a",
+                Outcome::Denied("table", "pt"),
+            )
+        },
+        Case {
+            before: G1N_ON_R1,
+            ..case(
+                "SELECT 1 FROM t JOIN (u JOIN (np JOIN pt ON np.a = pt.b) ON u.a = np.a) ON t.a = u.a",
+                "r1",
+                "SELECT 1 FROM t JOIN (u JOIN (np JOIN pt ON np.a = pt.b) ON u.a = np.a) ON t.a = u.a",
+                Outcome::Denied("table", "pt"),
+            )
+        },
+        Case {
+            before: G1N_ON_R1,
+            ..case(
+                "SELECT 1 FROM t JOIN (u JOIN pt ON u.a = (SELECT b FROM pt LIMIT 1)) ON t.a = u.a",
+                "r1",
+                "SELECT 1 FROM t JOIN (u JOIN pt ON u.a = (SELECT b FROM pt LIMIT 1)) ON t.a = u.a",
+                Outcome::Denied("table", "pt"),
+            )
+        },
+        Case {
+            before: G1N_ON_R1,
+            ..case(
+                "SELECT 1 FROM t JOIN (u JOIN pt ON f1() = 1) ON t.a = u.a",
+                "r1",
+                "SELECT 1 FROM t JOIN (u JOIN pt ON f1() = 1) ON t.a = u.a",
+                Outcome::Denied("function", "f1"),
+            )
+        },
+        // The controls: the column `r1`'s grant of `pt (a)` covers.
+        Case {
+            before: G1N_ON_R1,
+            ..case(
+                "SELECT 1 FROM t JOIN (u JOIN pt ON u.a = pt.a) ON t.a = u.a",
+                "r1",
+                "SELECT 1 FROM t JOIN (u JOIN pt ON u.a = pt.a) ON t.a = u.a",
+                runs,
+            )
+        },
+        Case {
+            before: G1N_ON_R1,
+            ..case(
+                "UPDATE t SET b = 'x' FROM u JOIN (np JOIN pt ON np.a = pt.a) ON u.a = np.a WHERE t.a = u.a",
+                "r1",
+                "UPDATE t SET b = 'x' FROM u JOIN (np JOIN pt ON np.a = pt.a) ON u.a = np.a WHERE t.a = u.a",
+                runs,
+            )
+        },
+        Case {
+            before: G1N_ON_R1,
+            ..case(
+                "DELETE FROM t USING u JOIN (np JOIN pt ON np.a = pt.a) ON u.a = np.a WHERE t.a = u.a",
+                "r1",
+                "DELETE FROM t USING u JOIN (np JOIN pt ON np.a = pt.a) ON u.a = np.a WHERE t.a = u.a",
+                runs,
+            )
+        },
+        // The nested join's USING comparison: the doc's rule (§5.1, §8 O-8),
+        // stricter than PG 17.11, which runs it by a merge join.
+        Case {
+            before: G1N_ON_R1_INT4EQ_REVOKED,
+            ..case(
+                "SELECT 1 FROM t JOIN (u JOIN pt USING (a)) ON true",
+                "r1",
+                "SELECT 1 FROM t JOIN (u JOIN pt USING (a)) ON true",
+                Outcome::Denied("function", "int4eq"),
+            )
+        },
+        // A left-nested join was kept and checked at the base too: a control.
+        Case {
+            before: G1_ON_R1,
+            ..case(
+                "SELECT 1 FROM (u JOIN pt ON u.a = pt.b) JOIN t ON t.a = u.a",
+                "r1",
+                "SELECT 1 FROM (u JOIN pt ON u.a = pt.b) JOIN t ON t.a = u.a",
+                Outcome::Denied("table", "pt"),
+            )
+        },
+        // A right-nested join whose ON holds a locking clause: `r3` holds
+        // SELECT on `t` and no UPDATE on it, so the lock is denied (PG 17.11).
+        case(
+            "SELECT 1 FROM cp JOIN (t JOIN t t2 ON t.a = (SELECT a FROM t LIMIT 1 FOR UPDATE)) ON true",
+            "r3",
+            "SELECT 1 FROM cp JOIN (t JOIN t t2 ON t.a = (SELECT a FROM t LIMIT 1 FOR UPDATE)) ON true",
+            Outcome::Denied("table", "t"),
+        ),
+        case(
+            "SELECT 1 FROM cp JOIN (t JOIN t t2 ON t.a = (SELECT a FROM t LIMIT 1)) ON true",
+            "r3",
+            "SELECT 1 FROM cp JOIN (t JOIN t t2 ON t.a = (SELECT a FROM t LIMIT 1)) ON true",
+            runs,
+        ),
+        // The gate's mutant Y4: the lock in a subquery under a DML join's ON
+        // (PG 17.11, `pg/c2c.out` J9lock, as `g1`; here `r1` with its grants),
+        // and its controls, the UPDATE form included (the drafter's J9lockU).
+        Case {
+            before: G1_ON_R1,
+            ..case(
+                "DELETE FROM t USING u JOIN pt ON u.a = (SELECT a FROM pt LIMIT 1 FOR UPDATE) WHERE t.a = u.a",
+                "r1",
+                "DELETE FROM t USING u JOIN pt ON u.a = (SELECT a FROM pt LIMIT 1 FOR UPDATE) WHERE t.a = u.a",
+                Outcome::Denied("table", "pt"),
+            )
+        },
+        Case {
+            before: G1_ON_R1,
+            ..case(
+                "UPDATE t SET b = 'x' FROM u JOIN pt ON u.a = (SELECT a FROM pt LIMIT 1 FOR UPDATE) WHERE t.a = u.a",
+                "r1",
+                "UPDATE t SET b = 'x' FROM u JOIN pt ON u.a = (SELECT a FROM pt LIMIT 1 FOR UPDATE) WHERE t.a = u.a",
+                Outcome::Denied("table", "pt"),
+            )
+        },
+        Case {
+            before: G1_ON_R1,
+            ..case(
+                "DELETE FROM t USING u JOIN pt ON u.a = (SELECT a FROM pt LIMIT 1) WHERE t.a = u.a",
+                "r1",
+                "DELETE FROM t USING u JOIN pt ON u.a = (SELECT a FROM pt LIMIT 1) WHERE t.a = u.a",
+                runs,
+            )
+        },
+        Case {
+            before: G1_ON_R1,
+            ..case(
+                "UPDATE t SET b = 'x' FROM u JOIN pt ON u.a = (SELECT a FROM pt LIMIT 1) WHERE t.a = u.a",
+                "r1",
+                "UPDATE t SET b = 'x' FROM u JOIN pt ON u.a = (SELECT a FROM pt LIMIT 1) WHERE t.a = u.a",
+                runs,
+            )
+        },
+        // The gate's mutant Y1: the lone parenthesized locking shapes bind
+        // (PG 17.11, `pg/c2c.out` T9a, T9b and T9d, as `r3`, which holds no
+        // UPDATE on `t`), and the control without a clause.
+        case(
+            "(SELECT a FROM t FOR UPDATE)",
+            "r3",
+            "(SELECT a FROM t FOR UPDATE)",
+            Outcome::Denied("table", "t"),
+        ),
+        case(
+            "SELECT * FROM ((SELECT a FROM t FOR UPDATE)) s",
+            "r3",
+            "SELECT * FROM ((SELECT a FROM t FOR UPDATE)) s",
+            Outcome::Denied("table", "t"),
+        ),
+        case("(SELECT a FROM t)", "r3", "(SELECT a FROM t)", runs),
+        // Card C-2d, follow-up C-2c-F1 (the gate's P2a and P2d, `pg/c2c2.out`;
+        // the drafter's P3c, R3, P3h, R5 and R6): with EXECUTE on
+        // `numeric(integer)` revoked from PUBLIC, an ANY/ALL array operand's
+        // element cast is checked (PG 17.11's `make_scalar_array_op`).
+        Case {
+            before: NUMERIC_REVOKED,
+            ..case(
+                "SELECT 1 FROM tv WHERE n = ANY (ARRAY[i])",
+                "r2",
+                "SELECT 1 FROM tv WHERE n = ANY (ARRAY[i])",
+                Outcome::Denied("function", "numeric"),
+            )
+        },
+        Case {
+            before: NUMERIC_REVOKED,
+            ..case(
+                "SELECT 1 FROM tv WHERE n = ANY (ARRAY[1, 2])",
+                "r2",
+                "SELECT 1 FROM tv WHERE n = ANY (ARRAY[1, 2])",
+                Outcome::Denied("function", "numeric"),
+            )
+        },
+        Case {
+            before: NUMERIC_REVOKED,
+            ..case(
+                "SELECT 1 FROM tv WHERE n = ALL (ARRAY[i])",
+                "r2",
+                "SELECT 1 FROM tv WHERE n = ALL (ARRAY[i])",
+                Outcome::Denied("function", "numeric"),
+            )
+        },
+        Case {
+            before: NUMERIC_REVOKED,
+            ..case(
+                "SELECT 1 FROM tv WHERE n = SOME (ARRAY[i])",
+                "r2",
+                "SELECT 1 FROM tv WHERE n = SOME (ARRAY[i])",
+                Outcome::Denied("function", "numeric"),
+            )
+        },
+        Case {
+            before: NUMERIC_REVOKED,
+            ..case(
+                "SELECT 1 FROM tv WHERE n = ANY (ARRAY[i + 1])",
+                "r2",
+                "SELECT 1 FROM tv WHERE n = ANY (ARRAY[i + 1])",
+                Outcome::Denied("function", "numeric"),
+            )
+        },
+        Case {
+            before: NUMERIC_REVOKED,
+            ..case(
+                "SELECT 1 FROM tv WHERE n = ANY (ARRAY[(SELECT i FROM tv LIMIT 1)])",
+                "r2",
+                "SELECT 1 FROM tv WHERE n = ANY (ARRAY[(SELECT i FROM tv LIMIT 1)])",
+                Outcome::Denied("function", "numeric"),
+            )
+        },
+        Case {
+            before: NUMERIC_REVOKED,
+            ..case(
+                "SELECT 1 FROM t JOIN tv ON t.b = ANY (ARRAY[tv.tx]) WHERE tv.n = ANY (ARRAY[tv.i])",
+                "r2",
+                "SELECT 1 FROM t JOIN tv ON t.b = ANY (ARRAY[tv.tx]) WHERE tv.n = ANY (ARRAY[tv.i])",
+                Outcome::Denied("function", "numeric"),
+            )
+        },
+        // The same rule in PG17's second place: a subquery operand's one
+        // output (the drafter's P3e and R1).
+        Case {
+            before: NUMERIC_REVOKED,
+            ..case(
+                "SELECT 1 FROM tv WHERE n = ANY (SELECT i FROM tv)",
+                "r2",
+                "SELECT 1 FROM tv WHERE n = ANY (SELECT i FROM tv)",
+                Outcome::Denied("function", "numeric"),
+            )
+        },
+        Case {
+            before: NUMERIC_REVOKED,
+            ..case(
+                "SELECT 1 FROM tv WHERE n IN (SELECT i FROM tv)",
+                "r2",
+                "SELECT 1 FROM tv WHERE n IN (SELECT i FROM tv)",
+                Outcome::Denied("function", "numeric"),
+            )
+        },
+        // An array cast's element function (the drafter's P3f and P3g; P3g is
+        // §8 O-8's kind, which PG 17.11 runs).
+        Case {
+            before: NUMERIC_REVOKED,
+            ..case(
+                "SELECT ARRAY[i]::numeric[] FROM tv",
+                "r2",
+                "SELECT ARRAY[i]::numeric[] FROM tv",
+                Outcome::Denied("function", "numeric"),
+            )
+        },
+        Case {
+            before: NUMERIC_REVOKED,
+            ..case(
+                "SELECT 1 FROM (SELECT ARRAY[i]::numeric[] FROM tv) s",
+                "r2",
+                "SELECT 1 FROM (SELECT ARRAY[i]::numeric[] FROM tv) s",
+                Outcome::Denied("function", "numeric"),
+            )
+        },
+        // The controls: an IN list, the left operand's cast, the array's own
+        // element cast and a scalar subquery's were denied at the base too.
+        Case {
+            before: NUMERIC_REVOKED,
+            ..case(
+                "SELECT 1 FROM tv WHERE n IN (i)",
+                "r2",
+                "SELECT 1 FROM tv WHERE n IN (i)",
+                Outcome::Denied("function", "numeric"),
+            )
+        },
+        Case {
+            before: NUMERIC_REVOKED,
+            ..case(
+                "SELECT 1 FROM tv WHERE i = ANY (ARRAY[n])",
+                "r2",
+                "SELECT 1 FROM tv WHERE i = ANY (ARRAY[n])",
+                Outcome::Denied("function", "numeric"),
+            )
+        },
+        Case {
+            before: NUMERIC_REVOKED,
+            ..case(
+                "SELECT 1 FROM tv WHERE n = ANY (ARRAY[i, n])",
+                "r2",
+                "SELECT 1 FROM tv WHERE n = ANY (ARRAY[i, n])",
+                Outcome::Denied("function", "numeric"),
+            )
+        },
+        Case {
+            before: NUMERIC_REVOKED,
+            ..case(
+                "SELECT 1 FROM tv WHERE n = (SELECT i FROM tv LIMIT 1)",
+                "r2",
+                "SELECT 1 FROM tv WHERE n = (SELECT i FROM tv LIMIT 1)",
+                Outcome::Denied("function", "numeric"),
+            )
+        },
+        // No cast, so nothing denied, where the element already is the
+        // operator's right input: the gate's control P2e, observed on PG 17.11
+        // under the same revoke as P2a to P2d (`pg/c2c2.out`), and the
+        // drafter's P4a, observed with EXECUTE on `int8(integer)` revoked
+        // instead (`C-2d-card/pg/c2d.out`). Under each revoke the pair shows
+        // that no such cast is recorded.
+        Case {
+            before: NUMERIC_REVOKED,
+            ..case(
+                "SELECT 1 FROM t JOIN (u JOIN tv ON u.a = tv.i) ON true",
+                "r2",
+                "SELECT 1 FROM t JOIN (u JOIN tv ON u.a = tv.i) ON true",
+                runs,
+            )
+        },
+        Case {
+            before: INT8_REVOKED,
+            ..case(
+                "SELECT 1 FROM t WHERE c = ANY (ARRAY[a])",
+                "r2",
+                "SELECT 1 FROM t WHERE c = ANY (ARRAY[a])",
+                runs,
+            )
+        },
     ]
     .into();
     // Every mismatch is reported, not the first alone.

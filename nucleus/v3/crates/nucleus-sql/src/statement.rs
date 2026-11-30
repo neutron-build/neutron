@@ -271,7 +271,8 @@ pub struct OpHead {
 pub struct CastHead {
     /// How the cast reaches its type.
     pub method: CastMethod,
-    /// The cast's function, when the row has one.
+    /// The cast's function, when the row has one; of an array-to-array cast,
+    /// the element cast's (§5.1: a cast's function included; card C-2d).
     pub function: Option<crate::catalog::FuncRef>,
     /// The context the cast was made in.
     pub context: CoercionContext,
@@ -661,12 +662,17 @@ pub enum NonBlock {
     SkipLocked,
 }
 
-/// A FROM item: its first relation and the joins applied to it, left to right.
+/// A FROM item: its first relation and the joins applied to it, left to right;
+/// a parenthesized join on the right of a join keeps its own joins in the item,
+/// before the join that takes it as its right input (card C-2d, follow-up
+/// C-2c-F1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FromItem {
     /// The first relation's range-table entry.
     pub base: usize,
-    /// The joins, each joining the item so far to its right input.
+    /// The joins, in the order the binder bound them: the left input's, the
+    /// right input's own, then the join of the two. Each join's entry is the
+    /// join it made, and the range table holds which inputs it joins (§1.1).
     pub joins: Vec<Join>,
 }
 
