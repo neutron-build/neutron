@@ -1330,19 +1330,29 @@ fn t_priv_check() {
             )
         },
         // No cast, so nothing denied, where the element already is the
-        // operator's right input (the gate's P2e; the drafter's P4a).
-        case(
-            "SELECT 1 FROM t JOIN (u JOIN tv ON u.a = tv.i) ON true",
-            "r2",
-            "SELECT 1 FROM t JOIN (u JOIN tv ON u.a = tv.i) ON true",
-            runs,
-        ),
-        case(
-            "SELECT 1 FROM t WHERE c = ANY (ARRAY[a])",
-            "r2",
-            "SELECT 1 FROM t WHERE c = ANY (ARRAY[a])",
-            runs,
-        ),
+        // operator's right input: the gate's control P2e, observed on PG 17.11
+        // under the same revoke as P2a to P2d (`pg/c2c2.out`), and the
+        // drafter's P4a, observed with EXECUTE on `int8(integer)` revoked
+        // instead (`C-2d-card/pg/c2d.out`). Under each revoke the pair shows
+        // that no such cast is recorded.
+        Case {
+            before: NUMERIC_REVOKED,
+            ..case(
+                "SELECT 1 FROM t JOIN (u JOIN tv ON u.a = tv.i) ON true",
+                "r2",
+                "SELECT 1 FROM t JOIN (u JOIN tv ON u.a = tv.i) ON true",
+                runs,
+            )
+        },
+        Case {
+            before: INT8_REVOKED,
+            ..case(
+                "SELECT 1 FROM t WHERE c = ANY (ARRAY[a])",
+                "r2",
+                "SELECT 1 FROM t WHERE c = ANY (ARRAY[a])",
+                runs,
+            )
+        },
     ]
     .into();
     // Every mismatch is reported, not the first alone.
