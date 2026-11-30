@@ -102,12 +102,13 @@
 
 use nucleus_env::File;
 
+use super::frame::FrameId;
 use super::gate::GateHold;
 use super::imagelist::ImageList;
 use super::key::PageKey;
 use super::pool::{CurrentRef, HookPoint, PinOutcome, Pool};
 use super::sync::{Arc, Condvar, Mutex, Primitives, StdPrimitives};
-use super::wb::{Hold, NO_FRAME};
+use super::wb::{Hold, NO_FRAME, NO_KEY};
 use crate::map::{self, MapGeometry};
 use crate::meta::Ref;
 use crate::poison::{self, Context, ENGINE_INVARIANT, Poison};
@@ -329,8 +330,8 @@ impl<P: Primitives> BodyCell<P> {
     /// [`BodyCell::take_unchecked`] (card A-3c-B, Work 5). The map phase
     /// (card A-3c-C-C) holds a MapInner's latch through this: one latch at
     /// a time, and under it the page table's, the reserve's and the list's
-    /// mutexes, each a leaf, and the [`HookPoint::MapRecheckLooked`] report,
-    /// under none of them.
+    /// mutexes, each a leaf, and the [`HookPoint::MapNullBase`] and
+    /// [`HookPoint::MapRecheckLooked`] reports, under none of them.
     pub(crate) fn with<R>(
         &self,
         leaf: PageKey,
@@ -735,12 +736,15 @@ impl<P: Primitives> CurrentMap<P> {
     /// MapLeaf ([`ImageList::clear_pending`]: the home a §5.2 write made and
     /// whose ref it had yet to set is now the current home, which §4.4 item
     /// 3 counts with the current map). The caller frees the old home by
-    /// [`SlotAlloc::supersede_mapleaf`]`(old, e, listed)`.
+    /// [`SlotAlloc::supersede_mapleaf`]`(old, e, listed)`. `latching` is
+    /// called once, after the MapInner is found and before its latch is
+    /// taken (card A-3c-C-G: E6's `MapLeafRefLatching`).
     pub(crate) fn set_mapleaf_ref(
         &self,
         i: u64,
         r: Ref,
         parked: Parked<'_>,
+        latching: &dyn Fn(),
         list: &ImageList<P>,
         poison: &Poison<P>,
     ) -> Result<(Ref, bool), StoreError> {
@@ -752,6 +756,7 @@ impl<P: Primitives> CurrentMap<P> {
         })?;
         let j = usize::try_from(i % self.fanout())
             .map_err(|_| self.raise(StoreError::Invalid("a map slot past usize".into())))?;
+        latching();
         // No touch check: a MapInner is never copied (§5.6 "When it
         // copies"). So nothing here can refuse once E6 has marked the
         // MapLeaf written, except engine damage (a missing path or ref) or
@@ -1284,6 +1289,11 @@ impl<H: File, P: Primitives> Pool<H, P> {
                 }
                 let node = cmap.inner(rid).map_err(raise)?;
                 let mut set = false;
+                self.fire_wb(
+                    HookPoint::MapRootLatching,
+                    NO_KEY,
+                    FrameId(u32::from(level)),
+                );
                 node.cell
                     .with(PageKey::MapLeaf(0), &parked, true, |_body| {
                         // The root again, under its latch.

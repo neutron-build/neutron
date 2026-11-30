@@ -525,6 +525,40 @@ pub enum HookPoint {
     /// the frame the reserve's. The firing thread holds the claimed frame's
     /// latch and its caller's holds.
     ClaimAppended,
+    /// Card A-3c-C-G (follow-up A-3c-C-E-F1; sweep order SS17): M4's choice,
+    /// under MapLeaf `i`'s MapInner's latch, found no base (no record, no
+    /// current home of epoch at most `k` newer than its image ref, no image
+    /// ref), and the null base's re-check is about to look at the reserve.
+    /// With the MapLeaf's key and no frame. The firing thread holds that
+    /// MapInner's latch, which no claim takes, and no mutex: the one point
+    /// between the choice's look at the list and the re-check's look at the
+    /// reserve, where a claim of the MapLeaf's copy can append its record
+    /// and leave the index.
+    MapNullBase,
+    /// Card A-3c-C-G (follow-up A-3c-C-E-F1; sweep order SE01): E6's
+    /// `set_mapleaf_ref` found MapLeaf `i`'s MapInner and is about to take
+    /// its latch, under which it sets the ref and reads whether the list
+    /// still names the superseded home (§4.1's second step). With the
+    /// MapLeaf's key and the victim's frame. The firing thread holds that
+    /// frame's pin and the gate, no latch and no mutex. It fires after
+    /// `MapLeafRefSetting` and after anything E6 reads before its call.
+    MapLeafRefLatching,
+    /// Card A-3c-C-G (follow-up A-3c-C-E-F1; sweep order SG02):
+    /// `set_image_ref` read the root tuple and found the MapInner it sets to
+    /// be the root, and is about to take the root's latch, under which it
+    /// reads the root again. Key `PageKey::Lpid(0)`; the frame is
+    /// `FrameId(level)`, the level being set, which is the root's level as
+    /// read (no frame is involved; `GateSharedBlocking` and `GateParked`
+    /// carry a flag in the frame the same way). The firing thread holds
+    /// nothing: no map latch, no mutex. The one point between that read and
+    /// the latch, where a growth can move the root.
+    MapRootLatching,
+    /// Card A-3c-C-G (follow-up A-3c-C-E-F1; the A-3c-C-E gate's SS07b): M4
+    /// (ii) read MapLeaf `i` from its frame at content epoch at most `k`,
+    /// made the take under the frame's latch and released the latch, and is
+    /// about to drop its pin. With the MapLeaf's key and the frame. The
+    /// firing thread holds the frame's pin, no latch and no mutex.
+    MapFrameUnlatched,
 }
 
 /// A test hook (card A-3a; S-STORE §15's hook-placed interleavings): called
