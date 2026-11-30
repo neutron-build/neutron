@@ -261,7 +261,12 @@ fn fixture<H: Harness>(
     dirty_pages: &[u64],
     dirty_mapleafs: &[u64],
 ) -> Result<(Arc<WbFile>, Shared<H>, EpochOracle, FrameId), String> {
-    assert_eq!(min_f(3), 46);
+    // `F` is 46, so `N` is 41 and `R` 5. A refusal and never a panic, since
+    // this runs inside a model execution (S-STORE §15 SF-B9; verdict
+    // A-3c-C-E, NIT-3).
+    if min_f(3) != 46 {
+        return Err(format!("F_min(3) is {}, not 46", min_f(3)));
+    }
     let (file, pool) = ckpt_fixture::<H>(LPIDS, dirty_pages, dirty_mapleafs, false)?;
     let pool: Shared<H> = Arc::new(pool);
     let oracle = fixture_oracle(LPIDS, dirty_pages, dirty_mapleafs)?;
@@ -1025,7 +1030,12 @@ struct Floor {
 fn floor<H: Harness>() -> Result<(), String> {
     const PAGES: [u64; 3] = [1, 2, 3];
     const LEAVES: [u64; 5] = [2, 3, 4, 5, 6];
-    assert_eq!(min_f(3), 46);
+    // `F` is 46, so `N` is 41 and `R` 5. A refusal and never a panic, since
+    // this runs inside a model execution (S-STORE §15 SF-B9; verdict
+    // A-3c-C-E, NIT-3).
+    if min_f(3) != 46 {
+        return Err(format!("F_min(3) is {}, not 46", min_f(3)));
+    }
     let (file, pool) = ckpt_fixture::<H>(LPIDS, &PAGES, &LEAVES, false)?;
     let pool: Shared<H> = Arc::new(pool);
     let oracle = fixture_oracle(LPIDS, &PAGES, &LEAVES)?;

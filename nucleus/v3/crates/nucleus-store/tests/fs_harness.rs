@@ -1656,9 +1656,12 @@ fn take_and_drop<H: Harness>(pool: &Shared<H>, guard: Guard) -> Result<(), Store
 /// L, _)`), a queue that only the broadcast (`settled`) or the load's end
 /// wakes; then the controller takes one guard, drops it as a panicking thread
 /// would, and reads the next event. A guard's release never wakes `settled`
-/// (a latch's queue, the gate's condition variable, or `unheld`), so a mark
-/// without a broadcast, or a broadcast without a mark, leaves W parked:
-/// `Deadlock`.
+/// (a latch's queue, the gate's condition variable, or `unheld`). So a mark
+/// without a broadcast leaves W parked, its wait's predicate now true with
+/// no wake-up to re-test it: `Deadlock`. A broadcast without a mark wakes
+/// W, which re-tests, finds the store unmarked, parks again and reports a
+/// second `LoadParked` where `Done("W")` was owed: a `Violation` the
+/// controller records (verdict A-3c-C-E, NIT-4).
 fn panic_load_guard<H: Harness>(guard: Guard) -> Result<(), String> {
     let pool = load_fixture::<H>()?;
     let (x, p) = s3_new_page(&*pool, M_P).map_err(said)?;
@@ -1810,8 +1813,9 @@ fn panic_test(seed: u64, name: &str, guard: Guard) -> Result<(), String> {
 /// `panic_guard_exclusive_latch` (seed `0xA3CB_0211`; card A-3c-C-E, Work 7;
 /// the A-3c-B sweep's T001, T002 and B001): an `ExclusiveGuard`'s
 /// `LatchExclusive` marks before its release and broadcasts after it.
-/// Mutants PANIC-NO-MARK-latch and PANIC-NO-BROADCAST-latch: `Deadlock` in
-/// every execution.
+/// Mutant PANIC-NO-MARK-latch: a second `LoadParked`, a `Violation`, in
+/// every execution; PANIC-NO-BROADCAST-latch: `Deadlock` in every
+/// execution.
 #[test]
 fn panic_guard_exclusive_latch() {
     panic_test(
@@ -1828,7 +1832,8 @@ fn panic_guard_exclusive_latch() {
 /// to survive it, masked by the protocol of the `TableGuard` of the table
 /// mutex `Pin::drop` takes, which marks before the mutex is released and
 /// broadcasts after; row PANIC-PIN-WITH-TABLE, the two together with
-/// `MarkOnDrop`'s mark removed, fails it in every execution (`Deadlock`).
+/// `MarkOnDrop`'s mark removed, fails it in every execution (a second
+/// `LoadParked`, a `Violation`: the broadcast wakes W and nothing marks).
 #[test]
 fn panic_guard_pin() {
     panic_test(0xA3CB_0212, "panic_guard_pin", Guard::Pin).unwrap();
@@ -1838,7 +1843,8 @@ fn panic_guard_pin() {
 /// a `FrameReservation` marks before it returns its frame and broadcasts
 /// after. Rows PANIC-RESERVATION-OWN and PANIC-RESERVATION-NO-BROADCAST
 /// alone are masked as `panic_guard_pin`'s are; row
-/// PANIC-RESERVATION-WITH-TABLE fails it in every execution (`Deadlock`).
+/// PANIC-RESERVATION-WITH-TABLE fails it in every execution (a second
+/// `LoadParked`, a `Violation`, as that row does).
 #[test]
 fn panic_guard_reservation() {
     panic_test(0xA3CB_0213, "panic_guard_reservation", Guard::Reservation).unwrap();
@@ -1846,8 +1852,10 @@ fn panic_guard_reservation() {
 
 /// `panic_guard_gate_hold` (seed `0xA3CB_0214`; the sweep's T004): a
 /// `GateHold` marks before it lowers the shared count and broadcasts after.
-/// Mutant PANIC-GATEHOLD, and each of its halves alone (the mark removed;
-/// the closing broadcast removed): `Deadlock` in every execution.
+/// Mutant PANIC-GATEHOLD (neither line runs): `Deadlock` in every
+/// execution. Its halves alone: the mark removed, a second `LoadParked` (a
+/// `Violation`) in every execution; the closing broadcast removed,
+/// `Deadlock` in every execution.
 #[test]
 fn panic_guard_gate_hold() {
     panic_test(0xA3CB_0214, "panic_guard_gate_hold", Guard::GateHold).unwrap();
@@ -1855,7 +1863,9 @@ fn panic_guard_gate_hold() {
 
 /// `panic_guard_flip` (seed `0xA3CB_0215`; the sweep's T005): a `FlipGuard`
 /// marks before it clears `exclusive` and broadcasts after. Mutant
-/// PANIC-FLIPGUARD, and each of its halves alone: `Deadlock` in every
+/// PANIC-FLIPGUARD (neither line runs): `Deadlock` in every execution. Its
+/// halves alone: the mark removed, a second `LoadParked` (a `Violation`) in
+/// every execution; the closing broadcast removed, `Deadlock` in every
 /// execution.
 #[test]
 fn panic_guard_flip() {

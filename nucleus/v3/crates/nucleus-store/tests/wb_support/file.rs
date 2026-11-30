@@ -63,7 +63,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The injected error of a failed write or `set_len`.
+/// The injected error of a failed write, `set_len` or read.
 fn injected(op: &'static str) -> EnvError {
     EnvError::Io {
         op,

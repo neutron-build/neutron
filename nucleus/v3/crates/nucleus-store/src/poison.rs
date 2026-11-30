@@ -307,9 +307,12 @@ impl<P: Primitives> fmt::Debug for Poison<P> {
 ///
 /// It is a `std::sync::Mutex` and not one of the sync layer's (rule F1)
 /// because nothing of the store waits on it or orders anything by it: it is
-/// read once per guard drop, as a mark is read, and never held across a
-/// facade operation. A facade mutex would add a scheduling point to every
-/// guard drop of every harness test, for a value no schedule depends on.
+/// read as a mark is read, once per guard drop and once at every hook firing
+/// of a `test-hooks` build (`Pool::fire`, which lets no hook through on a
+/// task the probe calls panicking; `None` in every binary that installs no
+/// probe), and never held across a facade operation. A facade mutex would
+/// add a scheduling point to every guard drop of every harness test, for a
+/// value no schedule depends on.
 #[cfg(feature = "test-hooks")]
 static PANIC_PROBE: std::sync::Mutex<Option<fn() -> bool>> = std::sync::Mutex::new(None);
 
@@ -358,7 +361,12 @@ pub(crate) fn thread_panicking() -> bool {
         if panicking {
             return true;
         }
-        let probe = PANIC_PROBE
+        // The pointer is copied out and the guard dropped before the probe
+        // is called, so the mutex is held across one read, as its setter
+        // holds it across one store, and no call into test code runs under
+        // it (verdict A-3c-C-E, NIT-1): a probe with a scheduling point
+        // could then never hold a std mutex across a model switch.
+        let probe = *PANIC_PROBE
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         probe.is_some_and(|probe| probe())
