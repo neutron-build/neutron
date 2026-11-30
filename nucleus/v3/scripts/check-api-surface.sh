@@ -2182,6 +2182,32 @@ pub fn k() -> nucleus_store::BTree {
   allow nucleus_store::BTree nucleus_store::BTree::new
   clean B6-CONTROL-GENERIC-OK
 
+  # The sixth gate's finding in fix 5's reader, each compiling: the names a
+  # rule's matcher binds were read from the macro's first rule for every rule.
+  # Its P5 (M8 behind a padding rule: refused), its P3 (a second rule whose
+  # matcher binds the name: clean) and its P4 (a two-rule macro that ends the
+  # file: clean, and no panic).
+  fx
+  std 'macro_rules! call { ($x:expr, $d:tt $m:ident) => { $x.$m() } }
+macro_rules! outer { (a b c d e) => { () }; ($e:expr) => { call!($e, $root_page) } }
+pub fn k() -> u64 { let t = nucleus_store::BTree::new(); outer!(t) }
+'
+  allow nucleus_store::BTree nucleus_store::BTree::new
+  refused B6-UNBOUND-VARIABLE-BEHIND-PADDING-RULE 'crates/zz-std/src/lib.rs:2: macro `call!` is given `root_page`, a name withheld from the listed type `nucleus_store::BTree`'
+  fx
+  std 'macro_rules! ignore { ($x:ident) => { () } }
+macro_rules! outer { () => { () }; ($root_page:ident) => { ignore!($root_page) } }
+pub fn k() { outer!(y) }
+'
+  allow nucleus_store::BTree nucleus_store::BTree::new
+  clean B6-CONTROL-BOUND-IN-SECOND-RULE
+  fx
+  std 'pub fn k() {}
+macro_rules! ignore { ($x:ident) => { () } }
+macro_rules! z { (aaaaa bbbbb ccccc ddddd eeeee fffff ggggg hhhhh) => { ignore!(a) }; ($q:ident) => { ignore!($q) } }
+'
+  clean B6-CONTROL-MACRO-RULES-AT-END-OF-FILE
+
   fx
   std 'macro_rules! call {
     ($x:expr, $m:ident !) => {
