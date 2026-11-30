@@ -2,9 +2,9 @@
 //! second and third cards): the handle over a write-back pool, the operation
 //! context of a gated operation and its restarts, the reader's descent, §5.6's
 //! allocation arm with the `create` that uses it, the writer's descent and
-//! leaf step with its split plan and `insert`, and `check`. The seed's `tree`
-//! and `pool` stay until card A-4a-D retires them and re-exports this
-//! module's handle at the crate root.
+//! leaf step with its split plan and `insert`, and `check`. Card A-4a-D
+//! retired the seed's `tree` and `pool`; the crate root re-exports this
+//! module's `BTree`, `Inserted` and `TreeStats`.
 //!
 //! The tree adds no synchronisation of its own (Limit 1): every latch, pin,
 //! gate hold and wait it reaches is one of `buf`'s, each with the poison mark
@@ -15,7 +15,9 @@
 //!
 //! Each names the tests that pin it and the mutants they kill. Tests are in
 //! `tests/btree_read.rs`, `tests/btree_check.rs`, `tests/btree_create.rs`,
-//! `tests/btree_split.rs`, `tests/btree_model.rs` and `tests/btree_spec.rs`.
+//! `tests/btree_split.rs`, `tests/btree_model.rs`, `tests/btree_spec.rs`,
+//! `tests/btree_prune.rs` (card A-4a-D), `tests/btree_restart.rs` and
+//! `tests/btree_edges.rs`.
 //!
 //! - **I-TREE's read side** (§6.1: "Every key below child `i` lies in
 //!   `[sep(i−1), sep(i))`"; "Leaves hold entries with strictly ascending

@@ -27,7 +27,7 @@
 //! - `buf` (card A-3a): the buffer manager's frames, page table and pins
 //!   (S-STORE §5.1, §5.4): a fixed pool, a page table that never grows,
 //!   and loads through a page's current reference, checked by
-//!   `page::verify` (§3.3). No tree uses it yet.
+//!   `page::verify` (§3.3). The B+tree (`btree`, cards A-4a-B and A-4a-C) runs on it.
 //! - `buf`'s write-back (card A-3c): the epoch gate (S-STORE §5.6), the
 //!   current page map with its growth (§4.1), §4.1's MapLeaf pins, slot and
 //!   LPID allocation with the two-generation pending frees (§4.2–§4.5,

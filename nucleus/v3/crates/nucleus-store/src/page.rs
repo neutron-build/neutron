@@ -106,9 +106,8 @@
 //!   the page untouched, when the list does not fit; [`inner_split_list`]
 //!   is [`inner_split`] over a list, with A-2's balance.
 //!
-//! The seed writes its pages with `id` 0, `epoch` 0 and `crc` 0 and never
-//! seals or verifies them; A-3a and A-3c call [`seal`] and [`verify`]
-//! (lib.rs, "Seed status").
+//! `buf` seals every page it writes and verifies every page it loads: A-3a
+//! and A-3c call [`seal`] and [`verify`].
 
 use crate::codec::{get_u8, get_u16, get_u32, get_u64, put_u8, put_u16, put_u32, put_u64};
 use crate::crc::crc32c;
@@ -561,9 +560,8 @@ pub fn header(buf: &[u8]) -> Result<Header, StoreError> {
 }
 
 /// Initialize an empty page of the given kind: the page header with kind 3
-/// or 4, `id` 0, `epoch` 0 and `crc` 0 (the seed's pages are never sealed;
-/// lib.rs, "Seed status"), and an empty B+tree header (`free_start` 44,
-/// `free_end` the page size, right-most child 0).
+/// or 4, `id` 0, `epoch` 0 and `crc` 0, and an empty B+tree header
+/// (`free_start` 44, `free_end` the page size, right-most child 0).
 ///
 /// # Errors
 /// [`StoreError::Invalid`] if the page's length is not one of
