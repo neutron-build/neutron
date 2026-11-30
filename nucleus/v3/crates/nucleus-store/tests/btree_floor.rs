@@ -1280,6 +1280,17 @@ impl PoolFloor<'_> {
                                 || BLOCKED.contains(&tag) => {}
                         Seen::Done(Tag::I1) => ended[0] = true,
                         Seen::Done(Tag::I2) => ended[1] = true,
+                        // Z ended inside a round: the tracker's mark (or
+                        // another error) ended its insert before the note.
+                        // No wait can end it now, so the rounds end here;
+                        // the record is judged after the joins.
+                        Seen::Done(Tag::Z) if serving.is_some() => {
+                            report.problems.push(format!(
+                                "Z ended before the note of the round it served: {:?}",
+                                serving
+                            ));
+                            break;
+                        }
                         Seen::Done(Tag::Flip) | Seen::Done(Tag::Z) | Seen::Note(_) => {}
                         other => {
                             others += 1;
