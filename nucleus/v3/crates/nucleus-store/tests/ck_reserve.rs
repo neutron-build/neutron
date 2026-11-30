@@ -28,7 +28,17 @@
 //! | `t_epoch_reserve_cross` | `0xA3CE_0003` | 100,000 | CLAIM-LATCHES-MAP |
 //! | `t_epoch_reserve_floor` | `0xA3CE_0004` | 100,000 | RESERVE-PER-THREAD-ONLY |
 //!
-//! CLAIM-DEPTH-TWO is A-7a's (the row below this one in §15.1).
+//! CLAIM-DEPTH-TWO is A-7a's (the row below this one in §15.1). Every hook
+//! of this file also carries the floor variant's per-task count of the
+//! reserve frames' latches held (Work 3; verdict A-3c-C-E's follow-up
+//! A-3c-C-E-F2): no task holds two of them at once in any of the four
+//! scenarios (S-STORE §5.6: "a reserve frame's latch is held only by such a
+//! re-check or by a draw"). In form (i) and the cross variant a released
+//! writer's claim meets a stale candidate, by the pause's order, so a claim
+//! that keeps that candidate's latch while it takes the next copy (the
+//! A-3c-C-E gate's OWN-B; A-7a's CLAIM-DEPTH-TWO is `write_guard`'s form of
+//! it) holds two reserve latches there, and the count reaches 2 in every
+//! execution.
 //!
 //! Each scenario is a controller: it records what each thread reports, lets
 //! every thread end, and only then judges. A report is an event of A-3c's
@@ -41,6 +51,15 @@
 //! sends; every bound is a count. No thread identity reaches an outcome: a
 //! check that needs "which thread" reads a per-task counter of the model
 //! checker's, written by the hook on the firing task.
+//!
+//! The state a hook keeps outside the model checker (the cross variant's
+//! latch counts, the held-latch count) is under std mutexes that no facade
+//! operation runs inside, and that a hook never holds when it calls the
+//! pauser. No controller holds one across a model operation either: each is
+//! read in a statement of its own, after the joins. Every model task shares
+//! one OS thread, so a guard held across a join is locked again by the hook
+//! of a writer that join runs, and the run hangs where neither `Deadlock`
+//! nor `StepLimit` can end it (verdict A-3c-C-E, RW-1).
 //!
 //! Mutants, each failing in every execution because a pause forces the order:
 //! - **EXHAUST-DOUBLE-EVICT** (form (i)): the claim's re-check (K5) removed.
@@ -322,6 +341,61 @@ fn copy_at<H: Primitives>(
     Ok(())
 }
 
+/// No task held two reserve frames' latches at once: `highest`, the hook's
+/// highest per-task count as the caller read it in a statement of its own,
+/// is exactly 1 (card A-3c-C-E, Work 3; verdict A-3c-C-E's follow-up
+/// A-3c-C-E-F2; S-STORE §5.6 "Reserve": "a reserve frame's latch is held
+/// only by such a re-check or by a draw"). Exactly 1, since 0 would say the
+/// hook saw no reserve latch at all.
+fn held_one(highest: usize, when: &str) -> Result<(), String> {
+    if highest != 1 {
+        return Err(format!(
+            "the highest count of reserve latches one task held {when} was {highest}, not 1"
+        ));
+    }
+    Ok(())
+}
+
+shuttle::thread_local! {
+    /// How many of the reserve's frames' latches the running task holds, as
+    /// the hook of every scenario of this file counted them (card A-3c-C-E,
+    /// Work 3; verdict A-3c-C-E's follow-up A-3c-C-E-F2): a counter of the
+    /// model checker's, one per task, so that no thread identity reaches the
+    /// outcome.
+    static HELD_RESERVE: Cell<usize> = const { Cell::new(0) };
+}
+
+/// The hook of every scenario of this file (card A-3c-C-E, Work 3; verdict
+/// A-3c-C-E's follow-up A-3c-C-E-F2): the hook it wraps, the pauser's,
+/// wrapped in a per-task count of the reserve latches held (`ReserveLatched`
+/// +1, `ReserveUnlatched` −1) that records the highest count any task
+/// reached. The highest is under a std mutex that no facade operation runs
+/// inside: test code, so A-4c0's rule F2 does not apply to it. The hook
+/// holds that mutex for its one update and drops it before it calls the hook
+/// it wraps, and a controller reads the highest in a statement of its own
+/// after the joins (RW-1).
+fn reserve_counter(inner: Hook, highest: &Arc<StdMutex<usize>>) -> Hook {
+    let highest = Arc::clone(highest);
+    Arc::new(move |point, key, frame| {
+        if matches!(point, ReserveLatched | ReserveUnlatched) {
+            let now = HELD_RESERVE.with(|held| {
+                let n = if point == ReserveLatched {
+                    held.get() + 1
+                } else {
+                    held.get().saturating_sub(1)
+                };
+                held.set(n);
+                n
+            });
+            let mut max = lock(&highest);
+            if now > *max {
+                *max = now;
+            }
+        }
+        inner(point, key, frame);
+    })
+}
+
 /// The store is unmarked, and the checkpoint's image `k` reads back through
 /// S2 as the oracle has it: S1's checkpoint ([`s1_checkpoint`]) and S2's
 /// check ([`check_image`]) on the backend `H`.
@@ -349,6 +423,9 @@ struct Stale {
     first: Option<Event>,
     /// A's first event after B's arrival.
     after: Option<Event>,
+    /// The highest count of reserve latches one task held once both calls
+    /// had ended.
+    held: usize,
     /// A's and B's calls.
     r_a: Result<Result<(), StoreError>, String>,
     r_b: Result<Result<(), StoreError>, String>,
@@ -368,6 +445,13 @@ struct Stale {
 /// copy, and it claims page 2's. Mutant EXHAUST-DOUBLE-EVICT: B takes page
 /// 6's copy as page 1's, K8's header check is `Internal`, and B's call fails
 /// in every execution.
+///
+/// The hook is also the floor variant's count of the reserve latches each
+/// task holds (follow-up A-3c-C-E-F2): B's claim latches frame `N`, finds
+/// it stale and releases it before it latches frame `N + 1`, so no task
+/// holds two at once. A claim that keeps the stale candidate's latch while
+/// it takes the next copy holds two, and the count reaches 2 in every
+/// execution, since the pause makes B's candidate stale.
 fn stale_candidate<H: Harness>() -> Result<(), String> {
     const DIRTY: [u64; 7] = [1, 2, 3, 4, 5, 6, 7];
     let (file, pool, oracle, f_n) = fixture::<H>(&DIRTY, &[])?;
@@ -379,8 +463,11 @@ fn stale_candidate<H: Harness>() -> Result<(), String> {
     }
     full(&pool, 5)?;
     copy_at(&pool, 0, ImageKey::Lpid(1), 0)?;
+    // The hook, after the five first touches, whose latches it does not
+    // count.
+    let highest: Arc<StdMutex<usize>> = Arc::new(StdMutex::new(0));
     let pz = Arc::new(ModelPauser::<H>::new());
-    pool.set_hook(Some(pz.hook()));
+    pool.set_hook(Some(reserve_counter(pz.hook(), &highest)));
     pz.pause_at(ClaimCandidate, lpid(1)).map_err(said)?;
     let mut problem = None;
     // B: its first touch of page 7 claims the oldest copy, page 1's.
@@ -415,11 +502,18 @@ fn stale_candidate<H: Harness>() -> Result<(), String> {
     }
     // Release everything, join, and only then judge.
     pz.release_all().map_err(said)?;
+    let r_a = joined::<H, _>(a, "A");
+    let r_b = joined::<H, _>(Some(b), "B");
+    // Read after both joins, in a statement of its own: a guard held across
+    // a join is locked again by the hook of a writer that join runs, on the
+    // one OS thread every model task shares (RW-1).
+    let held = *lock(&highest);
     let seen = Stale {
         first,
         after,
-        r_a: joined::<H, _>(a, "A"),
-        r_b: joined::<H, _>(Some(b), "B"),
+        held,
+        r_a,
+        r_b,
     };
     // B arrived at page 1's copy in frame `N`, then A ended.
     let want = [
@@ -437,6 +531,9 @@ fn stale_candidate<H: Harness>() -> Result<(), String> {
     }
     was_ok("A's first touch", seen.r_a?)?;
     was_ok("B's first touch", seen.r_b?)?;
+    // B's claim latched frame `N`, found it stale and released it before it
+    // latched frame `N + 1`: no task held two reserve latches at once.
+    held_one(seen.held, "once both calls had ended")?;
     // Both claimed copies reached the list, each with its epoch-1 content.
     recorded(&file, &pool, 1, 0x81)?;
     recorded(&file, &pool, 2, 0x82)?;
@@ -445,6 +542,8 @@ fn stale_candidate<H: Harness>() -> Result<(), String> {
     copy_at(&pool, 1, ImageKey::Lpid(7), 6)?;
     full(&pool, 5)?;
     let root = s1_checkpoint(&pool).map_err(said)?;
+    let through = *lock(&highest);
+    held_one(through, "through the checkpoint")?;
     image_as_oracle(&file, &pool, &oracle, root)
 }
 
@@ -470,6 +569,9 @@ struct Latched {
     candidate: bool,
     /// The event that ended the deciding wait.
     decided: Option<Event>,
+    /// The highest count of reserve latches one task held once both calls
+    /// had ended.
+    held: usize,
     /// A's and B's calls.
     r_a: Result<Result<(), StoreError>, String>,
     r_b: Result<Result<(), StoreError>, String>,
@@ -485,6 +587,11 @@ struct Latched {
 /// N)`), and claims page 2's copy without blocking: `Done("B")`. Mutant
 /// EXHAUST-BLOCKING-CLAIM: B queues on frame `N`, which A holds paused, and
 /// the deciding event is `Seen(LatchQueued, Lpid(0), N)` in every execution.
+///
+/// The hook is also the floor variant's count of the reserve latches each
+/// task holds (follow-up A-3c-C-E-F2): A holds frame `N`'s latch and B
+/// holds frame `N + 1`'s, one each, and B's failed try on frame `N` takes
+/// no latch, so no task holds two at once.
 fn latched_candidate<H: Harness>() -> Result<(), String> {
     const DIRTY: [u64; 7] = [1, 2, 3, 4, 5, 6, 7];
     let (file, pool, oracle, f_n) = fixture::<H>(&DIRTY, &[])?;
@@ -493,8 +600,11 @@ fn latched_candidate<H: Harness>() -> Result<(), String> {
         first_touch(&pool, lpid(x), marker).map_err(said)?;
     }
     full(&pool, 5)?;
+    // The hook, after the five first touches, whose latches it does not
+    // count.
+    let highest: Arc<StdMutex<usize>> = Arc::new(StdMutex::new(0));
     let pz = Arc::new(ModelPauser::<H>::new());
-    pool.set_hook(Some(pz.hook()));
+    pool.set_hook(Some(reserve_counter(pz.hook(), &highest)));
     pz.pause_at(ClaimLatched, lpid(1)).map_err(said)?;
     let mut problem = None;
     // A: holds page 6's latch and frame `N`'s, before its re-check.
@@ -546,13 +656,18 @@ fn latched_candidate<H: Harness>() -> Result<(), String> {
     }
     // Release A; join.
     pz.release_all().map_err(said)?;
+    let r_a = joined::<H, _>(Some(a), "A");
+    let r_b = joined::<H, _>(b, "B");
+    // Read after both joins, in a statement of its own (RW-1).
+    let held = *lock(&highest);
     let seen = Latched {
         first,
         at_pause,
         candidate,
         decided,
-        r_a: joined::<H, _>(Some(a), "A"),
-        r_b: joined::<H, _>(b, "B"),
+        held,
+        r_a,
+        r_b,
     };
     // A arrived at its latched candidate, which was still page 1's copy.
     if seen.first != Some(Event::Arrived(ClaimLatched, lpid(1), f_n)) {
@@ -590,6 +705,9 @@ fn latched_candidate<H: Harness>() -> Result<(), String> {
     }
     was_ok("A's first touch", seen.r_a?)?;
     was_ok("B's first touch", seen.r_b?)?;
+    // A held frame `N`'s latch and B frame `N + 1`'s, one each: no task held
+    // two reserve latches at once.
+    held_one(seen.held, "once both calls had ended")?;
     // Both claimed copies reached the list, each with its epoch-1 content.
     recorded(&file, &pool, 1, 0x81)?;
     recorded(&file, &pool, 2, 0x82)?;
@@ -599,6 +717,8 @@ fn latched_candidate<H: Harness>() -> Result<(), String> {
     copy_at(&pool, 0, ImageKey::Lpid(6), 6)?;
     full(&pool, 5)?;
     let root = s1_checkpoint(&pool).map_err(said)?;
+    let through = *lock(&highest);
+    held_one(through, "through the checkpoint")?;
     image_as_oracle(&file, &pool, &oracle, root)
 }
 
@@ -622,11 +742,17 @@ fn t_epoch_reserve_two_exhausters() {
 
 // ------------------------------------------------------------ t_epoch_reserve_cross
 
-/// The hook of the cross variant (card A-3c-C-E, Work 2): the pauser's,
-/// wrapped in a count of `LatchTaking` firings per page key. A count, so no
-/// thread identity reaches the outcome; the state is under a std mutex that no
-/// facade operation runs inside (test code, so A-4c0's rule F2 does not
-/// apply to it), as `wb_support::track`'s is.
+/// The outer hook of the cross variant (card A-3c-C-E, Work 2): the hook it
+/// wraps, the pauser's inside the floor variant's held-latch count
+/// ([`reserve_counter`]), wrapped in a count of `LatchTaking` firings per
+/// page key. A count, so no thread identity reaches the outcome; the state
+/// is under a std mutex that no facade operation runs inside (test code, so
+/// A-4c0's rule F2 does not apply to it), as `wb_support::track`'s is. The
+/// hook holds that mutex for the count alone, never across its call of the
+/// hook it wraps, and the controller reads the count in a statement of its
+/// own after both joins: every model task shares one OS thread, so a guard
+/// kept across a join would be locked again by the hook of a released
+/// writer, and the run would hang (verdict A-3c-C-E, RW-1).
 fn latch_counts(inner: Hook, counts: &Arc<StdMutex<HashMap<PageKey, usize>>>) -> Hook {
     let counts = Arc::clone(counts);
     Arc::new(move |point, key, frame| {
@@ -646,6 +772,9 @@ struct Cross {
     decided: Option<Event>,
     /// The `LatchTaking` firings per key once both writers had ended.
     counts: HashMap<PageKey, usize>,
+    /// The highest count of reserve latches one task held once both writers
+    /// had ended.
+    held: usize,
     /// A's and B's calls.
     r_a: Result<Result<(), StoreError>, String>,
     r_b: Result<Result<(), StoreError>, String>,
@@ -668,6 +797,13 @@ struct Cross {
 /// claim latches MapLeaf 2, which B holds paused (the deciding event is that
 /// queueing), and once B is released its claim latches MapLeaf 1, which A
 /// holds: `Deadlock`.
+///
+/// The hook is also the floor variant's count of the reserve latches each
+/// task holds (follow-up A-3c-C-E-F2): B's claim latches frame `N`, finds
+/// it stale and releases it before it latches frame `N + 1`, so no task
+/// holds two at once. A claim that keeps the stale candidate's latch while
+/// it takes the next copy holds two, and the count reaches 2 in every
+/// execution, since the pause makes B's candidate stale.
 fn cross<H: Harness>() -> Result<(), String> {
     const PAGES: [u64; 5] = [6, 7, 8, 10, 11];
     const LEAVES: [u64; 2] = [1, 2];
@@ -679,10 +815,14 @@ fn cross<H: Harness>() -> Result<(), String> {
     copy_at(&pool, 0, ImageKey::Lpid(10), 0)?;
     copy_at(&pool, 1, ImageKey::Lpid(6), 1)?;
     // The hook is installed after the five first touches, whose latch
-    // takings it does not count.
+    // takings and reserve latches it does not count.
     let counts: Arc<StdMutex<HashMap<PageKey, usize>>> = Arc::default();
+    let highest: Arc<StdMutex<usize>> = Arc::new(StdMutex::new(0));
     let pz = Arc::new(ModelPauser::<H>::new());
-    pool.set_hook(Some(latch_counts(pz.hook(), &counts)));
+    pool.set_hook(Some(latch_counts(
+        reserve_counter(pz.hook(), &highest),
+        &counts,
+    )));
     pz.pause_at(ClaimCandidate, lpid(10)).map_err(said)?;
     let mut problem = None;
     // B: holds MapLeaf 2's exclusive latch, inside its claim, before its try.
@@ -728,17 +868,19 @@ fn cross<H: Harness>() -> Result<(), String> {
     pz.release_all().map_err(said)?;
     let r_a = joined::<H, _>(a, "A");
     let r_b = joined::<H, _>(Some(b), "B");
-    // The count is read after both joins, as Work 2 says ("when both writers
-    // have ended"), in a statement of its own: a guard held across a join is
-    // locked again by the hook of a writer that join runs, on the one OS
+    // Both counts are read after both joins, each in a statement of its own
+    // (Work 2: "when both writers have ended"). A guard held across a join
+    // is locked again by the hook of a writer that join runs, on the one OS
     // thread every model task shares, and the run hangs where no step count
-    // can end it (verdict A-3c-C-E, RW-1). Read before B's join, it would
-    // also miss B's claim, which runs only once B is released.
+    // can end it (verdict A-3c-C-E, RW-1); and read before B's join, the
+    // latch counts miss B's claim, which runs only once B is released.
     let counts = lock(&counts).clone();
+    let held = *lock(&highest);
     let seen = Cross {
         first,
         decided,
         counts,
+        held,
         r_a,
         r_b,
     };
@@ -775,6 +917,9 @@ fn cross<H: Harness>() -> Result<(), String> {
             seen.counts
         ));
     }
+    // B's claim latched frame `N`, found it stale and released it before it
+    // latched frame `N + 1`: no task held two reserve latches at once.
+    held_one(seen.held, "once both writers had ended")?;
     // Both claimed copies reached the list, each with its epoch-1 content.
     recorded(&file, &pool, 10, 0x8A)?;
     recorded(&file, &pool, 6, 0x86)?;
@@ -783,6 +928,8 @@ fn cross<H: Harness>() -> Result<(), String> {
     copy_at(&pool, 1, ImageKey::map(0, 2), 6)?;
     full(&pool, 5)?;
     let root = s1_checkpoint(&pool).map_err(said)?;
+    let through = *lock(&highest);
+    held_one(through, "through the checkpoint")?;
     image_as_oracle(&file, &pool, &oracle, root)
 }
 
@@ -801,41 +948,6 @@ fn t_epoch_reserve_cross() {
 }
 
 // ------------------------------------------------------------ t_epoch_reserve_floor
-
-shuttle::thread_local! {
-    /// How many of the reserve's frames' latches the running task holds, as
-    /// the hook of `t_epoch_reserve_floor` counted them (card A-3c-C-E, Work
-    /// 3): a counter of the model checker's, one per task, so that no thread
-    /// identity reaches the outcome.
-    static HELD_RESERVE: Cell<usize> = const { Cell::new(0) };
-}
-
-/// The hook of the floor variant (card A-3c-C-E, Work 3): the pauser's,
-/// wrapped in a per-task count of the reserve latches held (`ReserveLatched`
-/// +1, `ReserveUnlatched` −1) that records the highest count any task
-/// reached. The highest is under a std mutex that no facade operation runs
-/// inside: test code, so A-4c0's rule F2 does not apply to it.
-fn reserve_counter(inner: Hook, highest: &Arc<StdMutex<usize>>) -> Hook {
-    let highest = Arc::clone(highest);
-    Arc::new(move |point, key, frame| {
-        if matches!(point, ReserveLatched | ReserveUnlatched) {
-            let now = HELD_RESERVE.with(|held| {
-                let n = if point == ReserveLatched {
-                    held.get() + 1
-                } else {
-                    held.get().saturating_sub(1)
-                };
-                held.set(n);
-                n
-            });
-            let mut max = lock(&highest);
-            if now > *max {
-                *max = now;
-            }
-        }
-        inner(point, key, frame);
-    })
-}
 
 /// `s3_first_touch`'s first touch with a frame the caller holds in place of
 /// `reserve_acquire`'s (card A-3c-C-E, Work 3: the floor variant's setup):
