@@ -3062,6 +3062,10 @@ fn drain_map_copy_case() -> Result<(), String> {
     pz.report(HookPoint::MapPhaseStarted, NO_KEY);
     pz.report(HookPoint::MapDrainWait, NO_KEY);
     pz.report(HookPoint::LatchQueued, NO_KEY);
+    // M4 (i)'s own wait on the copy is reported too: a drain that passes the
+    // reserve frame lets the map phase queue there instead, which the
+    // controller must see rather than wait for an event that never comes.
+    pz.report(HookPoint::LatchQueued, mapleaf(1));
     let run = thread::scope(|s| -> Result<Drained, String> {
         let c = spawn(s, &pz, "C", || s1_checkpoint(&pool).map_err(said));
         let first = pz.next_event();
@@ -4831,6 +4835,10 @@ fn t_step2_starts_again_case() -> Result<(), String> {
             }
         };
         pz.report(HookPoint::LatchQueued, lpid(6));
+        // A queueing on a reserve frame's latch is reported too: a C that
+        // passed page 6 waits in D2 on the frame W1 holds, which the
+        // controller must see rather than wait for an event that never comes.
+        pz.report(HookPoint::LatchQueued, NO_KEY);
         let c = spawn(s, &pz, "C", || s1_checkpoint(&pool).map_err(said));
         // C's queueing on page 6's frame (D1 waits for the first touch),
         // passing over W3's further reports; a `Done` before it is
@@ -4838,7 +4846,7 @@ fn t_step2_starts_again_case() -> Result<(), String> {
         let queued = loop {
             let ev = pz.next_event();
             match ev {
-                Event::Seen(HookPoint::LatchQueued, k, _) if k == lpid(6) => break ev,
+                Event::Seen(HookPoint::LatchQueued, _, _) => break ev,
                 Event::Done(_) | Event::Disconnected => break ev,
                 Event::Arrived(..) | Event::Seen(..) => {}
             }
@@ -4859,8 +4867,9 @@ fn t_step2_starts_again_case() -> Result<(), String> {
         for rf in held.drain(..) {
             rf.release_unused();
         }
-        let mut w3_done = false;
-        let mut c_done = false;
+        let mut w3_done =
+            matches!(deciding, Event::Done("W3")) || matches!(queued, Event::Done("W3"));
+        let mut c_done = matches!(queued, Event::Done("C"));
         loop {
             match pz.next_event() {
                 Event::Done("W3") => w3_done = true,
