@@ -50,9 +50,9 @@
 #   `impl` for the type invokes the macro, and an item's name is not passed
 #   to a macro that steps into it (`BTree::$f`). A withheld name is not given
 #   to a macro of the crate at all, wherever it stands in the invocation
-#   (`$x.$m()`, `join!($x, ., $m)`, `x::root_page`; two tokens alone are not
-#   names given, a metavariable's own name inside a rule and the name of a
-#   nested invocation `name!(…)`, so `call!(t, root_page!)` and
+#   (`$x.$m()`, `join!($x, ., $m)`, `x::root_page`; one token alone is not a
+#   name given, a metavariable's own name inside a rule whose matcher binds
+#   it, so `call!(t, root_page!)`, `call!(t, root_page!())` and
 #   `call!(t, $ root_page)` are refused); a withheld literal of a rule is
 #   refused next to a macro variable (`BTree $a CAP`, called `m!(::)`). A withheld name after `::` is refused unless the head of its
 #   path is proved to be something other than a listed type: a type or a
@@ -1854,8 +1854,9 @@ impl Other {
   # type (`for<…>` binds lifetimes only on stable, and a function pointer
   # has no generic parameters: neither is a binder of the type namespace).
   # A parameter written as a macro variable proves the crate's
-  # names none. Rule M: in an invocation a `$` exempts nothing, and a `!`
-  # exempts a name only before a delimiter. Then the gate's other fixtures
+  # names none. Rule M: in an invocation at the crate's level a `$` exempts
+  # nothing (a `!` exempts no name either: the fifth gate's routes below).
+  # Then the gate's other fixtures
   # that compile and were refused already (its G3 and G6, M1, M2 and M5, T1
   # and T2), kept so that each stays refused.
   fx
@@ -2063,6 +2064,124 @@ pub fn k() -> std::sync::Once {
 '
   allow nucleus_store::BTree
   clean B6-CONTROL-STATIC-LIFETIME
+
+  # The fifth gate's routes, each compiling and clean before its fix (its
+  # H1, H5, H2, H4b, H3b, M7 and M8; its H3, H4 and M9 were refused already
+  # and stay so). Rule H: an attribute on a parameter, an item whose name
+  # is a macro variable (its list is then written in a rule, and the flag
+  # is set), and a `>` inside a bracket of a const parameter's default.
+  # Rule M: the `!` exemption is dropped (a crate macro's matcher sees a
+  # nested call as tokens), and `$name` is exempt only where the rule's
+  # matcher binds it.
+  fx
+  std '#![allow(non_camel_case_types)]
+fn g<#[cfg(all())] std: IntoIterator<Item = nucleus_store::BTree>>() -> usize {
+    std::Item::CAP
+}
+pub fn k() -> usize {
+    g::<Option<nucleus_store::BTree>>()
+}
+'
+  allow nucleus_store::BTree
+  refused B6-HEAD-GENERIC-PARAM-ATTRIBUTE 'crates/zz-std/src/lib.rs:3: `CAP` is withheld from the listed type `nucleus_store::BTree`, and the path to it is `std::Item::CAP`: its segment `std` is not one the lint can vouch for'
+  fx
+  std '#![allow(non_camel_case_types)]
+pub struct W<T>(pub T);
+impl<#[cfg(all())] alloc: IntoIterator<Item = nucleus_store::BTree>> W<alloc> {
+    pub fn c(&self) -> usize {
+        alloc::Item::CAP
+    }
+}
+pub fn k() -> usize {
+    W(Some(nucleus_store::BTree::new())).c()
+}
+'
+  allow nucleus_store::BTree nucleus_store::BTree::new
+  refused B6-HEAD-GENERIC-PARAM-ATTRIBUTE-IN-IMPL 'crates/zz-std/src/lib.rs:5: `CAP` is withheld from the listed type `nucleus_store::BTree`, and the path to it is `alloc::Item::CAP`: its segment `alloc` is not one the lint can vouch for'
+  fx
+  std '#![allow(non_camel_case_types)]
+macro_rules! mk { ($n:ident) => { fn $n<std: IntoIterator<Item = nucleus_store::BTree>>() -> usize { std::Item::CAP } } }
+mk!(g);
+pub fn k() -> usize {
+    g::<Option<nucleus_store::BTree>>()
+}
+'
+  allow nucleus_store::BTree
+  refused B6-HEAD-GENERIC-PARAM-ITEM-BY-MACRO 'crates/zz-std/src/lib.rs:2: `CAP` is withheld from the listed type `nucleus_store::BTree`, and the path to it is `std::Item::CAP`: its segment `std` is not one the lint can vouch for, because a crate the lint reads binds a name to a type through a macro variable'
+  fx
+  std 'pub struct Item;
+macro_rules! mk { ($n:ident) => { pub trait $n<Vec: IntoIterator<Item = nucleus_store::BTree>> { fn c() -> usize { Vec::Item::CAP } } } }
+mk!(Tr);
+impl<X: IntoIterator<Item = nucleus_store::BTree>> Tr<X> for X {}
+pub fn k() -> usize {
+    <Option<nucleus_store::BTree> as Tr<Option<nucleus_store::BTree>>>::c()
+}
+'
+  allow nucleus_store::BTree
+  refused B6-HEAD-GENERIC-PARAM-TRAIT-BY-MACRO 'crates/zz-std/src/lib.rs:2: `CAP` is withheld from the listed type `nucleus_store::BTree`, and the path to it is `Vec::Item::CAP`: its segment `Vec` is not one the lint can vouch for, because a crate the lint reads binds a name to a type through a macro variable'
+  fx
+  std 'macro_rules! mk { ($n:ident) => { pub trait $n<Vec: IntoIterator<Item = nucleus_store::BTree>> { fn c() -> usize { Vec::Item::CAP } } } }
+mk!(Tr);
+impl<X: IntoIterator<Item = nucleus_store::BTree>> Tr<X> for X {}
+pub fn k() -> usize {
+    <Option<nucleus_store::BTree> as Tr<Option<nucleus_store::BTree>>>::c()
+}
+'
+  allow nucleus_store::BTree
+  refused B6-HEAD-GENERIC-PARAM-TRAIT-BY-MACRO-UNDECLARED 'crates/zz-std/src/lib.rs:1: `CAP` is withheld from the listed type `nucleus_store::BTree`, and the path to it is `Vec::Item::CAP`: its segment `Vec` is not one the lint can vouch for, because a crate the lint reads binds a name to a type through a macro variable'
+  fx
+  std '#![allow(non_camel_case_types)]
+pub struct Item;
+pub trait Tr<const N: bool = { 1 > 2 }, Vec: IntoIterator<Item = nucleus_store::BTree> = Option<nucleus_store::BTree>> { fn c() -> usize { Vec::Item::CAP } }
+impl Tr for u8 {}
+pub fn k() -> usize {
+    <u8 as Tr>::c()
+}
+'
+  allow nucleus_store::BTree
+  refused B6-HEAD-GENERIC-PARAM-BRACKETED-DEFAULT 'crates/zz-std/src/lib.rs:3: `CAP` is withheld from the listed type `nucleus_store::BTree`, and the path to it is `Vec::Item::CAP`: its segment `Vec` is not one the lint can vouch for'
+  fx
+  std '#![allow(non_camel_case_types)]
+pub trait Tr<const N: bool = { 1 > 2 }, Vec: IntoIterator<Item = nucleus_store::BTree> = Option<nucleus_store::BTree>> { fn c() -> usize { Vec::Item::CAP } }
+impl Tr for u8 {}
+pub fn k() -> usize {
+    <u8 as Tr>::c()
+}
+'
+  allow nucleus_store::BTree
+  refused B6-HEAD-GENERIC-PARAM-BRACKETED-DEFAULT-UNDECLARED 'crates/zz-std/src/lib.rs:2: `CAP` is withheld from the listed type `nucleus_store::BTree`, and the path to it is `Vec::Item::CAP`: its segment `Vec` is not one the lint can vouch for'
+  fx
+  std 'macro_rules! call { ($x:expr, $m:ident !()) => { $x.$m() } }
+pub fn k() -> u64 { let t = nucleus_store::BTree::new(); call!(t, root_page!()) }
+'
+  allow nucleus_store::BTree nucleus_store::BTree::new
+  refused B6-NESTED-CALL-NAME-GIVEN 'crates/zz-std/src/lib.rs:2: macro `call!` is given `root_page`, a name withheld from the listed type `nucleus_store::BTree`'
+  fx
+  std 'macro_rules! call { ($x:expr, $d:tt $m:ident) => { $x.$m() } }
+macro_rules! outer { ($e:expr) => { call!($e, $root_page) } }
+pub fn k() -> u64 { let t = nucleus_store::BTree::new(); outer!(t) }
+'
+  allow nucleus_store::BTree nucleus_store::BTree::new
+  refused B6-UNBOUND-VARIABLE-IN-RULE 'crates/zz-std/src/lib.rs:2: macro `call!` is given `root_page`, a name withheld from the listed type `nucleus_store::BTree`'
+  fx
+  std 'macro_rules! cap { ($m:ident ! []) => { nucleus_store::BTree::$m } }
+pub fn k() -> usize {
+    cap!(CAP![])
+}
+'
+  allow nucleus_store::BTree
+  refused B6-NESTED-CALL-NAME-LISTED-ROOT 'crates/zz-std/src/lib.rs:3: macro `cap!` is given `CAP`, a name withheld from the listed type `nucleus_store::BTree`'
+  fx
+  std 'pub fn g<T: Clone>(x: &T) -> T {
+    x.clone()
+}
+pub fn k() -> nucleus_store::BTree {
+    nucleus_store::BTree::new()
+}
+'
+  allow nucleus_store::BTree nucleus_store::BTree::new
+  clean B6-CONTROL-GENERIC-OK
+
   fx
   std 'macro_rules! call {
     ($x:expr, $m:ident !) => {
