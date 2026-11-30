@@ -4882,6 +4882,13 @@ fn t_step2_starts_again_case() -> Result<(), String> {
     pz.pause_at(HookPoint::ClaimLatched, lpid(1));
     let run = thread::scope(|s| -> Result<StartsAgain, String> {
         let _release = ReleaseAllOnDrop(&pz);
+        // A-3c-C-D-F1 (d), Limit 3 (iii): the controller's four frames are
+        // the closure's second local, so a return before their release drops
+        // them (a local declared after the guard drops first) before the
+        // scope joins C and W3, which would otherwise wait on them: C's D2
+        // latches every reserve frame blocking, and W3 spins until a frame
+        // is free.
+        let mut held = std::mem::take(&mut held);
         // W1, holding no page: a claim of the only copy, released unused.
         let w1 = spawn(s, &pz, "W1", || {
             let rf = pool.reserve_acquire().map_err(said)?;
