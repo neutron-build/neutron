@@ -792,16 +792,18 @@ expect_ok "runner: STEP-INDENTED an indented (nested) STEP line is not listed" f
 # zr CASE: the no-tests-ran rule (TOOL-LISTLINE-1) on one Acceptance line, a
 # (command, rc, output) from the table: NO_TESTS_NOTE when the line must fail,
 # None when it stands. The rule's evidence is libtest's summary, so the outputs
-# are libtest's own lines, as cargo prints them on this toolchain (measured on
-# nucleus-env: a filter that matches nothing gives `0 passed; ...; N filtered
-# out` for every binary, and an empty binary `0 passed; ...; 0 filtered out`).
+# are libtest's own lines, as cargo prints them on this toolchain (1.99.0;
+# measured on nucleus-env: a filter that matches nothing gives `0 passed; ...;
+# N filtered out` for every binary, and an empty binary `0 passed; ...; 0
+# filtered out`; on a scratch crate: an ignored-only filter `0 passed; ...; 1
+# ignored`, and the terse `.` and `i` lines).
 zr() { PYTHONDONTWRITEBYTECODE=1 python3 - "$v3/tools/run_card.py" "$@" <<'P'
 import importlib.util, sys
 spec = importlib.util.spec_from_file_location("rc", sys.argv[1]); rc = importlib.util.module_from_spec(spec); spec.loader.exec_module(rc)
 ZERO = "running 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 21 filtered out; finished in 0.00s\n"
 EMPTY = "running 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n"
 THREE = "running 3 tests\n...\ntest result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n"
-IGNORED = "running 1 test\ntest x ... ignored\n\ntest result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s\n"
+IGNORED = "running 1 test\ni\n\ntest result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 3 filtered out; finished in 0.00s\n"
 # C-2c's line 3 and C-2d's line 3 as the cards hold them: each prints nothing by design.
 C2C = r"""cd nucleus/v3 && l=$(cargo test -q -p nucleus-sql -- --list 2>/dev/null) && for t in t_priv_record t_priv_check t_bind_reuse t_bind_names t_bind_types t_bind_resolve t_bind_common t_bind_surface t_fixture_pg17_rows t_parse_dialect_is_postgres t_parse_nested_shapes_terminate t_bind_limits; do printf '%s\n' "$l" | grep -qx "$t: test" || { echo "missing test $t"; exit 1; }; done"""
 C2D = r"""cd nucleus/v3 && for p in priv_record:t_priv_record priv_check:t_priv_check bind_reuse:t_bind_reuse bind_names:t_bind_names bind_types:t_bind_types bind_resolve:t_bind_resolve bind_common:t_bind_common bind_surface:t_bind_surface fixture:t_fixture_pg17_rows parse:t_parse_dialect_is_postgres parse:t_parse_nested_shapes_terminate bind_limits:t_bind_limits; do b=${p%%:*}; t=${p##*:}; o=$(cargo test -q -p nucleus-sql --test "$b" "$t" 2>&1) || { echo "failed $t"; exit 1; }; printf '%s\n' "$o" | grep -q '^test result: ok\. 1 passed' || { echo "missing $t"; exit 1; }; done"""
