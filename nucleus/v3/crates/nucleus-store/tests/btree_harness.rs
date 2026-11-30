@@ -95,13 +95,13 @@ fn next_matching<H: Harness>(
     }
 }
 
-/// Whether an event ends a script early: a pause reached, a thread's end, or
-/// the queue's.
+/// Whether an event ends a script early: a pause reached that the script
+/// did not expect, a note, or the queue's. A thread's `Done` is passed
+/// over: it follows the join that took the thread's answer, and a thread
+/// that ends early leaves the controller's wait a `Deadlock` the checker
+/// reports, never a pass.
 fn is_stop(seen: &Seen<usize>) -> bool {
-    matches!(
-        seen,
-        Seen::Arrived(..) | Seen::Done(_) | Seen::Disconnected | Seen::Note(_)
-    )
+    matches!(seen, Seen::Arrived(..) | Seen::Disconnected | Seen::Note(_))
 }
 
 // --------------------------------------------------------------- case (l)
@@ -396,10 +396,19 @@ fn race_loading<H: Harness>() -> Result<(), String> {
     }
     ld_out.map_err(said)?;
     drop(paths);
-    // Both LPIDs are mapped.
+    // Both LPIDs are mapped: `entry_of` resolves for each, `a`'s entry is
+    // set (its page was written by the eviction, and a pin would load it
+    // through that entry), and `a + 1`'s page, made
+    // and never written, is held by a frame (§4.1: "a page that has been
+    // allocated and not yet written also has slot 0, and a frame holds it"),
+    // so a pin finds it.
     for lpid in [a, a + 1] {
-        if pool.entry_of(lpid).map_err(said)?.is_null() {
-            return Err(format!("LPID {lpid} is unmapped"));
+        let entry = pool.entry_of(lpid).map_err(said)?;
+        if lpid == a && entry.is_null() {
+            return Err(format!("LPID {lpid}'s entry is not set"));
+        }
+        if lpid == a + 1 && pool.frame_of(PageKey::Lpid(lpid)).map_err(said)?.is_none() {
+            return Err(format!("no frame holds LPID {lpid}"));
         }
     }
     for (name, tree) in [("X", &x), ("Y", &y)] {
