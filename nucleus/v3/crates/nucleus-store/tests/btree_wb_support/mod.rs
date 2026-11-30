@@ -963,10 +963,14 @@ pub fn dirty_spare<P: Primitives>(pool: &Pool<WbFile, P>, spare: u64) -> Result<
 }
 
 /// The fill (card A-4a-E-B, Work 2): evict every clean page no thread pins
-/// and dirty spares until no frame is free and every resident frame no
-/// thread pins is dirty; what is still free is then taken by the caller's
-/// own reservations. Answers how many spares were dirtied and how many
-/// frames were reserved.
+/// and dirty spares, each by a pin and an insert that fits, until no frame
+/// is free and every resident frame no thread pins is dirty, so that the
+/// next frame acquisition must evict a dirty page. When the spares run out
+/// first, the frames still free are taken by the caller's own reservations,
+/// held until the caller drops them (the harness's run (3), whose budget
+/// admits one spare: Limit 6); a test that needs the fill made by spares
+/// alone asserts the second count is 0. Answers how many spares were
+/// dirtied and how many frames were reserved.
 ///
 /// # Errors
 ///
@@ -978,6 +982,9 @@ pub fn fill<'p, P: Primitives>(
 ) -> Result<(usize, usize), StoreError> {
     let mut dirtied = 0;
     for &spare in spares {
+        if pool.stats()?.free == 0 {
+            break;
+        }
         for f in clean_unpinned(pool)? {
             let key = pool
                 .frame_info(f)?

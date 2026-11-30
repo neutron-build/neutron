@@ -154,7 +154,7 @@ struct Outcome {
     /// The root's level at B's growth pause (the I-MAP-GROW variants).
     level_at_pause: Option<u8>,
     /// The fill: how many spares were dirtied, and how many frames the
-    /// controller reserved.
+    /// controller reserved (0: spares alone fill the pool, asserted).
     fill: (usize, usize),
     /// What did not hold, each with what was seen.
     problems: Vec<String>,
@@ -478,7 +478,9 @@ impl Script<'_> {
                     }
                 }
             }
-            // The fill.
+            // The fill: spares alone (Work 2's "a pin and an insert that
+            // fits, each"); the reservations it answers are held until both
+            // inserts ended, and asserted 0.
             let mut reservations: Vec<FrameReservation<'_, WbFile, StdPrimitives>> = Vec::new();
             out.fill = fill(pool, &fx.spares, &mut reservations).map_err(said)?;
             // The probe, then B.
@@ -678,6 +680,38 @@ fn image_check(fx: &Race, out: &mut Outcome) -> Result<(), StoreError> {
 /// fails, with what was seen.
 fn race(fanout: u64, a: u64, place: Place, state: State) -> Result<(), String> {
     let fx = race_fixture(fanout, a).map_err(said)?;
+    // The I-MAP-GROW variants' geometry (Work 2), asserted before any thread
+    // runs: the MapInner race's `M` is the first MapLeaf of a level-1
+    // MapInner that does not exist, under a root of level 2 or more; the
+    // level race's is the first MapLeaf beyond the root's cover, so both
+    // restarts need the new level.
+    let shape_before = fx.pool.map_shape().map_err(said)?;
+    match place {
+        Place::MapInner => {
+            if shape_before.root_level < 2 || fx.m % fanout != 0 {
+                return Err(format!(
+                    "the map's root is at level {} and M is {} under fanout {fanout}, where the \
+                     MapInner race needs a root of level 2 or more and the first MapLeaf of a \
+                     level-1 MapInner",
+                    shape_before.root_level, fx.m
+                ));
+            }
+        }
+        Place::Level => {
+            let cover = u64::checked_shl(1, u32::from(shape_before.root_level));
+            if fanout != 2 || cover != Some(fx.m) {
+                return Err(format!(
+                    "the map's root is at level {} under fanout {fanout}, where the level race \
+                     needs M {} to be the first MapLeaf beyond its cover",
+                    shape_before.root_level, fx.m
+                ));
+            }
+        }
+        Place::Restart => {}
+    }
+    if place != Place::Restart && fx.pool.leaf_parent_id(fx.m).map_err(said)?.is_some() {
+        return Err(format!("M {}'s level-1 MapInner exists", fx.m));
+    }
     let paths = pin_paths(&fx.pool, &fx.x, &fx.y).map_err(said)?;
     let mut out = scenario(&fx, place, state)?;
     // Both inserts ended: the controller's pins on the paths go before
@@ -715,19 +749,17 @@ fn race(fanout: u64, a: u64, place: Place, state: State) -> Result<(), String> {
             out.b_log
         ));
     }
-    if place == Place::Restart {
-        if out.b_evict_writes == 0 {
-            problems.push(format!(
-                "B's thread fired no EvictWrite between its Restart and its RestartPinned: {:?}",
-                out.b_log
-            ));
-        }
-        if out.fill.1 != 0 {
-            problems.push(format!(
-                "runs (1) and (2) fill the pool with spares alone; the controller reserved {}",
-                out.fill.1
-            ));
-        }
+    if place == Place::Restart && out.b_evict_writes == 0 {
+        problems.push(format!(
+            "B's thread fired no EvictWrite between its Restart and its RestartPinned: {:?}",
+            out.b_log
+        ));
+    }
+    if out.fill.1 != 0 {
+        problems.push(format!(
+            "the fill reserved {} frames of the controller's own: spares alone fill the pool",
+            out.fill.1
+        ));
     }
     if !out
         .b_log
@@ -744,6 +776,49 @@ fn race(fanout: u64, a: u64, place: Place, state: State) -> Result<(), String> {
         let (shape_a, parent_a) = out.after_a.ok_or("the shape after A")?;
         let (shape_b, parent_b) = out.after_b.ok_or("the shape after B")?;
         let level_at_pause = out.level_at_pause.ok_or("the level at B's pause")?;
+        let added = (u32::from(shape_a.root_level), u32::from(level_at_pause));
+        match place {
+            // A's restart made the one MapInner that was missing, and no
+            // level: its index is `M / f`, and the map holds one inner more.
+            Place::MapInner => {
+                if parent_a != u32::try_from(fx.m / fanout).ok() {
+                    problems.push(format!(
+                        "M's parent after A is {parent_a:?}, not the MapInner {}",
+                        fx.m / fanout
+                    ));
+                }
+                if shape_a.root_level != level_at_pause {
+                    problems.push(format!(
+                        "the MapInner race added a level before B's pause: the root is at {} \
+                         after A and was {} at the pause",
+                        shape_a.root_level, level_at_pause
+                    ));
+                }
+                if shape_a.inners != shape_before.inners.saturating_add(1) {
+                    problems.push(format!(
+                        "A's growth made the wrong number of MapInners: {} before, {} after",
+                        shape_before.inners, shape_a.inners
+                    ));
+                }
+            }
+            // A's restart added the level: the root is one level higher than
+            // the `(R, l)` B read at its pause.
+            Place::Level => {
+                if added.1.checked_add(1) != Some(added.0) {
+                    problems.push(format!(
+                        "A added no level: the root is at {} after A and was {} at B's pause",
+                        shape_a.root_level, level_at_pause
+                    ));
+                }
+                if shape_a.inners <= shape_before.inners {
+                    problems.push(format!(
+                        "A's growth made no MapInner: {} before, {} after",
+                        shape_before.inners, shape_a.inners
+                    ));
+                }
+            }
+            Place::Restart => {}
+        }
         if parent_b != parent_a {
             problems.push("M's parent after B is not the one A made".to_string());
         }
@@ -753,19 +828,6 @@ fn race(fanout: u64, a: u64, place: Place, state: State) -> Result<(), String> {
                 shape_a.inners, shape_b.inners
             ));
         }
-        if place == Place::Level {
-            if u32::from(shape_a.root_level) != u32::from(level_at_pause) + 1 {
-                problems.push(format!(
-                    "A added no level: the root is at {} after A and was {} at B's pause",
-                    shape_a.root_level, level_at_pause
-                ));
-            }
-        } else if shape_a.root_level != level_at_pause {
-            problems.push(format!(
-                "the MapInner race added a level before B's pause: the root is at {} after A and was {} at the pause",
-                shape_a.root_level, level_at_pause
-            ));
-        }
         if shape_b.root_level != shape_a.root_level {
             problems.push(format!(
                 "B changed the root's level: {} after A, {} after B",
@@ -773,6 +835,22 @@ fn race(fanout: u64, a: u64, place: Place, state: State) -> Result<(), String> {
             ));
         }
     }
+    println!(
+        "race variant {:?}/{:?}: F {}, fanout {fanout}, a {}, M {}, the root at level {} before, \
+         the fill dirtied {} spares and reserved {} frames, {} probes ({:?}), B's EvictWrites in \
+         its window {}",
+        place,
+        state,
+        fx.pool.frames(),
+        fx.a,
+        fx.m,
+        shape_before.root_level,
+        out.fill.0,
+        out.fill.1,
+        out.probes.len(),
+        out.probes,
+        out.b_evict_writes,
+    );
     problems.extend(out.problems.iter().cloned());
     if problems.is_empty() {
         Ok(())
@@ -806,28 +884,29 @@ fn t_alloc_restart_race_written() {
 }
 
 /// `t_alloc_restart_race_mapinner` (card A-4a-E-B, Work 2; §15 I-MAP-GROW,
-/// the MapInner race; §4.1 "Growth"): fanout 2, `M` = 14 the first MapLeaf
-/// under a level-1 MapInner that does not exist (the root at level 4), so
-/// A's restart makes that MapInner and `M`; B is released from its
-/// `Restart` at once and paused at its third `GrowLocking` for `M`, before
-/// its latch of the level-2 MapInner `(2, 3)`, where it holds its gate and
-/// its frame and has read nothing of that MapInner; A then runs to its end;
-/// run (2)'s state; the fill; B finds the MapInner A made and makes no
-/// other. Mutant MAPINNER-CREATE-UNCONDITIONAL fails it: `a` is unmapped.
+/// the MapInner race; §4.1 "Growth"): fanout 2, `M` = 22 the first MapLeaf
+/// under a level-1 MapInner (index 11) that does not exist, under the level-2
+/// MapInner `(2, 5)` that does and a root at level 5, so A's restart makes
+/// that one MapInner and `M`; B is released from its `Restart` at once and
+/// paused at its fourth `GrowLocking` for `M`, before its latch of the
+/// level-2 MapInner, where it holds its gate and its frame and has read
+/// nothing of that MapInner; A then runs to its end; run (2)'s state; the
+/// fill, by the 38 spares; B finds the MapInner A made and makes no other.
+/// Mutant MAPINNER-CREATE-UNCONDITIONAL fails it: `a` is unmapped.
 #[test]
 fn t_alloc_restart_race_mapinner() {
-    race(2, 28, Place::MapInner, State::Written).unwrap();
+    race(2, 44, Place::MapInner, State::Written).unwrap();
 }
 
 /// `t_alloc_restart_race_level` (card A-4a-E-B, Work 2; §15 I-MAP-GROW, the
-/// level race): fanout 2, `M` = 8 the first MapLeaf beyond the root's cover
-/// (the root `(R, 3)`), so both restarts need a new level; B is released
+/// level race): fanout 2, `M` = 32 the first MapLeaf beyond the root's cover
+/// (the root `(R, 5)`), so both restarts need a new level; B is released
 /// from its `Restart` at once and paused at its first `GrowLocking` for
-/// `M`, where it has read the root as `(R, 3)` and latched nothing; A then
-/// runs to its end, adding the level; run (2)'s state; the fill; B latches
-/// `R`, finds the root changed and continues from the new one. Mutant
-/// LEVEL-GROW-UNCONDITIONAL fails it: `a` is unmapped.
+/// `M`, where it has read the root as `(R, 5)` and latched nothing; A then
+/// runs to its end, adding the level; run (2)'s state; the fill, by the 58
+/// spares; B latches `R`, finds the root changed and continues from the new
+/// one. Mutant LEVEL-GROW-UNCONDITIONAL fails it: `a` is unmapped.
 #[test]
 fn t_alloc_restart_race_level() {
-    race(2, 16, Place::Level, State::Written).unwrap();
+    race(2, 64, Place::Level, State::Written).unwrap();
 }

@@ -29,13 +29,14 @@ use std::sync::Arc;
 use btree_support::f_min;
 use btree_wb_support::{
     Ctl, DoneOnDrop, Msg, Seen, cell_of_cost, cells_in, clean_unpinned, evict_everything,
-    evict_out, fill, frame_state, fresh_page, new_cell, pages_of, pin, quarter, said, shuttle_tag,
-    small_cell, store_at_floor, tree_of_height_2, user_key_ending,
+    evict_out, fill, frame_state, fresh_page, mapleaf_ref, new_cell, pages_of, pin, quarter, said,
+    shuttle_tag, small_cell, store_at_floor, tree_of_height_2, user_key_ending,
 };
 use harness::{Bounds, Explore, Harness, Shuttle, check};
 use nucleus_store::StoreError;
 use nucleus_store::btree::{BTree, Inserted, RestartCause, TreeEvent};
 use nucleus_store::buf::{Hold, HookPoint, PageKey, PinOutcome};
+use wb_support::WbFile;
 use wb_support::drive::s1_flip;
 use wb_support::wb_pool;
 
@@ -215,13 +216,14 @@ fn pin_load_race_l<H: Harness>() -> Result<(), String> {
             "T3's LoadWaiting for K",
         )
     });
-    // The probe of the record: whether T3 waited for the load with the
-    // MapLeaf's latch free, read before T1 is released.
-    let probed = waiting.map(|_| ());
+    // T3 waited before T1 was released (S-STORE §15 I-PIN-CURRENT (f): "T3
+    // must wait first"): the wait above took T3's `LoadWaiting` for `K` or
+    // ended the execution, and a T3 that ended without waiting left it a
+    // `Deadlock` the checker reports.
+    waiting?;
     let _ = ctl.release_all();
     let r1 = H::join(t1);
     let r3 = H::join(t3);
-    probed?;
     let unmapped = r1.map_err(said)?.map_err(said)?;
     if !unmapped {
         return Err("T1's pin of K was not Unmapped".to_string());
@@ -230,30 +232,56 @@ fn pin_load_race_l<H: Harness>() -> Result<(), String> {
     if inserted != Inserted::New {
         return Err(format!("T3's insert gave {}", said(inserted)));
     }
-    // One frame holds `K`, with T3's page.
-    let frames_with_k = pool.stats().map_err(said)?.resident;
-    if pool.frame_of(lpid(k)).map_err(said)?.is_none() {
-        return Err("no frame holds K after the insert".to_string());
+    // One frame holds `K`, with T3's leaf: exactly one frame in the pool is
+    // keyed `K` (T1's load left no second one), the pool names it for `K`,
+    // a pin of `K` gets it, and its page is a Leaf whose id is `K`.
+    let mut keyed = 0usize;
+    for f in 0..pool.frames() {
+        let info = pool
+            .frame_info(nucleus_store::buf::FrameId(f))
+            .map_err(said)?;
+        if info.key == Some(lpid(k)) {
+            keyed += 1;
+        }
     }
+    if keyed != 1 {
+        return Err(format!("{keyed} frames hold K, where one does"));
+    }
+    let named = pool.frame_of(lpid(k)).map_err(said)?;
     let page = pin(&pool, lpid(k), &Hold::nothing()).map_err(said)?;
-    let cells = cells_in(&page.latch_shared().map_err(said)?).map_err(said)?;
+    let in_frame = (page.frame(), named);
+    let header = {
+        let g = page.latch_shared().map_err(said)?;
+        let h = nucleus_store::page::read_header(&g).map_err(said);
+        drop(g);
+        h?
+    };
     drop(page);
-    if !matches!(cells, btree_wb_support::Cells::Leaf(_)) {
-        return Err(format!("K holds {:?}, not T3's leaf", cells_kind(&cells)));
+    if in_frame.1 != Some(in_frame.0) {
+        return Err(format!(
+            "a pin of K gets frame {:?}, where the pool names {:?}",
+            in_frame.0, in_frame.1
+        ));
     }
-    if frames_with_k == 0 {
-        return Err("no frame is resident".to_string());
+    if (header.kind, header.id) != (nucleus_store::page::Kind::Leaf, k) {
+        return Err(format!(
+            "K's frame holds a {:?} page with id {}, not T3's leaf",
+            header.kind, header.id
+        ));
     }
-    BTree::at(&*pool, root).check().map_err(said)?;
+    // The tree: the root LPID unchanged, of height 2 after the split, and
+    // it checks.
+    let tree = BTree::at(&*pool, root);
+    if tree.root() != root {
+        return Err("the root LPID changed".to_string());
+    }
+    let stats = tree.check().map_err(said)?;
+    if stats.height != 2 || stats.pages != 3 {
+        return Err(format!(
+            "the tree is {stats:?}, not three pages of height 2"
+        ));
+    }
     Ok(())
-}
-
-/// A cell list's kind, as text.
-fn cells_kind(cells: &btree_wb_support::Cells) -> &'static str {
-    match cells {
-        btree_wb_support::Cells::Leaf(_) => "a leaf",
-        btree_wb_support::Cells::Inner(..) => "an inner page",
-    }
 }
 
 // ------------------------------------------------------------- run (3)
@@ -280,7 +308,15 @@ fn t_alloc_restart_race_loading() {
     assert_eq!(report.executions, 1000, "PCT's executions");
 }
 
-/// The scenario of run (3), built inside the execution.
+/// The scenario of run (3), built inside the execution: Work 2's fixture at
+/// fanout 2 and `a` = 8, with one spare. The fill dirties that spare by a pin
+/// and an insert that fits, then takes the frames still free by the
+/// controller's own reservations, held until both inserts ended: at
+/// `F_min(4, 3)` = 92 frames (86 ordinary) spares alone would need 54 of
+/// them, and with them this test takes 491 s per 1000 executions, past
+/// Limit 6's 120 s (a judgment call of the RESULT). The state is Work 2's:
+/// `free` 0, every resident frame no thread pins dirty, so B's frame
+/// acquisition evicts a dirty page.
 fn race_loading<H: Harness>() -> Result<(), String> {
     let (fanout, a) = (2u64, 8u64);
     let m = a / fanout;
@@ -293,11 +329,21 @@ fn race_loading<H: Harness>() -> Result<(), String> {
     let x = tree_of_height_2(&pool).map_err(said)?;
     let y = tree_of_height_2(&pool).map_err(said)?;
     let new = new_cell(5, 7).map_err(said)?;
-    let spares = vec![fresh_page(&pool).map_err(said)?];
-    evict_out(&pool, lpid(spares[0])).map_err(said)?;
+    // The spares: every LPID below `a`, each made and written.
+    let mut spares = Vec::new();
+    while pool.lpid_stats().map_err(said)?.next_lpid < a {
+        let spare = fresh_page(&pool).map_err(said)?;
+        evict_out(&pool, lpid(spare)).map_err(said)?;
+        spares.push(spare);
+    }
     let next = pool.lpid_stats().map_err(said)?.next_lpid;
     if next != a || pool.frame_of(mapleaf(m)).map_err(said)?.is_some() {
         return Err(format!("the layout gave next_lpid {next}"));
+    }
+    if pool.leaf_parent_id(m).map_err(said)?.is_some()
+        && !mapleaf_ref(&pool, m).map_err(said)?.is_null()
+    {
+        return Err(format!("MapLeaf {m}'s ref is set"));
     }
     // Both paths dirty and pinned by the controller until both inserts end.
     let mut paths = Vec::with_capacity(4);
@@ -326,6 +372,8 @@ fn race_loading<H: Harness>() -> Result<(), String> {
             .insert(&new_b.key, &new_b.value, 0)
     });
     let mut ld: Option<Answer<H, Result<(), StoreError>>> = None;
+    // The fill's reservations, held until both inserts ended.
+    let mut reservations: Vec<nucleus_store::buf::FrameReservation<'_, WbFile, H>> = Vec::new();
     let run = (|| -> Result<(), String> {
         next_matching(
             &ctl,
@@ -374,10 +422,14 @@ fn race_loading<H: Harness>() -> Result<(), String> {
             is_stop,
             "Ld's LoadPublished",
         )?;
-        // The fill.
-        let mut reservations = Vec::new();
-        fill(&pool, &spares, &mut reservations).map_err(said)?;
-        if pool.stats().map_err(said)?.free != 0 || !clean_unpinned(&pool).map_err(said)?.is_empty()
+        // The fill: the spare by a pin and an insert that fits, then the
+        // frames still free by the controller's own reservations, held
+        // until both inserts ended; then no frame is free and every
+        // resident frame no thread pins is dirty.
+        let (dirtied, _reserved) = fill(&pool, &spares, &mut reservations).map_err(said)?;
+        if dirtied != 1
+            || pool.stats().map_err(said)?.free != 0
+            || !clean_unpinned(&pool).map_err(said)?.is_empty()
         {
             return Err("the pool is not full of dirty pages".to_string());
         }
@@ -397,6 +449,7 @@ fn race_loading<H: Harness>() -> Result<(), String> {
     let b_out = H::join(b).map_err(said)?.map_err(said)?;
     let ld_out = ld.map(H::join).ok_or("Ld was not started")?.map_err(said)?;
     run?;
+    drop(reservations);
     if b_out != Inserted::New {
         return Err(format!("B's insert gave {}", said(b_out)));
     }
@@ -413,9 +466,15 @@ fn race_loading<H: Harness>() -> Result<(), String> {
         if lpid == a && entry.is_null() {
             return Err(format!("LPID {lpid}'s entry is not set"));
         }
-        if lpid == a + 1 && pool.frame_of(PageKey::Lpid(lpid)).map_err(said)?.is_none() {
-            return Err(format!("no frame holds LPID {lpid}"));
+        if lpid == a + 1 && entry != nucleus_store::meta::Ref::NULL {
+            return Err(format!(
+                "LPID {lpid}'s page, never written, has the entry {entry:?}"
+            ));
         }
+        // A pin of each finds its page: `a`'s through its entry, `a + 1`'s in
+        // the frame that holds it.
+        let p = pin(&pool, PageKey::Lpid(lpid), &Hold::nothing()).map_err(said)?;
+        drop(p);
     }
     for (name, tree) in [("X", &x), ("Y", &y)] {
         let tree = BTree::at(&*pool, tree.root);
@@ -524,30 +583,37 @@ fn latch_fair_cold<H: Harness>(loading: bool) -> Result<(), String> {
     for page in pages_of(&pool, root).map_err(said)? {
         drop(pin(&pool, lpid(page), &Hold::nothing()).map_err(said)?);
     }
-    // C is the left leaf: the first page of `pages()` that is a Leaf.
-    let c = {
-        let mut found = None;
-        for page in pages_of(&pool, root).map_err(said)? {
-            let p = pin(&pool, lpid(page), &Hold::nothing()).map_err(said)?;
-            let leaf = matches!(
-                cells_in(&p.latch_shared().map_err(said)?).map_err(said)?,
-                btree_wb_support::Cells::Leaf(_)
-            );
-            drop(p);
-            if leaf {
-                found = Some(page);
-                break;
-            }
-        }
-        found.ok_or("X has no leaf")?
-    };
-    evict_out(&pool, lpid(c)).map_err(said)?;
-    // The writer's cell: into another leaf, fitting.
-    let w_cell = small_cell(&[0x02], 1, 5, &[0x5A; 8]).map_err(said)?;
+    // C is the left leaf: the first page of `pages()` that is a Leaf. The
+    // reader's key, the first cell inserted, lies in it (the fixture's
+    // assertion: a reader whose leaf stayed resident would never go cold).
     let read_key = cells_made
         .first()
         .map(|c| c.key.clone())
         .ok_or("no key to read")?;
+    let c = {
+        let mut found = None;
+        for page in pages_of(&pool, root).map_err(said)? {
+            let p = pin(&pool, lpid(page), &Hold::nothing()).map_err(said)?;
+            let cells = cells_in(&p.latch_shared().map_err(said)?).map_err(said)?;
+            drop(p);
+            if let btree_wb_support::Cells::Leaf(list) = &cells
+                && list.iter().any(|(key, _)| *key == read_key)
+            {
+                if found.is_some() {
+                    return Err("the reader's key lies in two leaves".to_string());
+                }
+                found = Some(page);
+            }
+        }
+        found.ok_or("X has no leaf holding the reader's key")?
+    };
+    // The other leaf is resident: the writer's cell fits it.
+    if pages_of(&pool, root).map_err(said)?.len() != 3 {
+        return Err("X is not three pages".to_string());
+    }
+    evict_out(&pool, lpid(c)).map_err(said)?;
+    // The writer's cell: into another leaf, fitting.
+    let w_cell = small_cell(&[0x02], 1, 5, &[0x5A; 8]).map_err(said)?;
     // The controller.
     let ctl = Ctl::<usize, H>::new(shuttle_tag)?;
     pool.set_hook(Some(ctl.marking_hook(&pool, READER_MARK)));
