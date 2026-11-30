@@ -7,11 +7,15 @@
 //! checked by binding the statement each prepares, since preparing is
 //! binding. Their values are not this card's (doc §7). A coerced ANY/ALL or
 //! `IN` subquery operand's three output lists are asserted to be one (card
-//! C-2e, follow-up C-2d-F2).
+//! C-2e, follow-up C-2d-F2). Card C-2f (QUEUE rows C-2e-F1 and C-2e-F4;
+//! verdict C-2e's S1, T-4 and T-9 (a)): the length node of a typed NULL cast
+//! to a typmod'd array, the typmod of an `ARRAY[…]` with an unknown element,
+//! and `x::T[]`, which is an I/O cast and no array of one element (`First`'s
+//! `Io`).
 
 mod support;
 
-use nucleus_sql::{Head, SetExpr};
+use nucleus_sql::{CastMethod, Head, SetExpr};
 use support::{DEFAULT_PATH, Expect, MemCatalog, bind, bind_with, outputs, run};
 
 const T: &str = "text";
@@ -24,7 +28,8 @@ fn t_bind_types() {
     let cases: Vec<(String, Expect)> = [
         // §3.1: the type set and its spellings. A cast's output column takes its
         // type's name in §3.1's first column (§2.5, draft 3), an array type's its
-        // element type's: `1::boolean` is `bool` and `1::integer[]` is `int4`.
+        // element type's: `1::boolean` is `bool` and `'{1}'::integer[]` is `int4`
+        // (`1::integer[]` is 42846: card C-2f, follow-up C-2e-F4).
         ("SELECT 1::boolean, 1::bool", Expect::Outputs(&[("bool", "boolean"), ("bool", "boolean")])),
         ("SELECT 1::smallint, 1::int2, 1::integer, 1::int, 1::int4, 1::bigint, 1::int8", Expect::Outputs(&[("int2", "smallint"), ("int2", "smallint"), ("int4", "integer"), ("int4", "integer"), ("int4", "integer"), ("int8", "bigint"), ("int8", "bigint")])),
         ("SELECT 1::real, 1::float4, 1::float(1), 1::float(24)", Expect::Outputs(&[("float4", "real"), ("float4", "real"), ("float4", "real"), ("float4", "real")])),
@@ -35,7 +40,11 @@ fn t_bind_types() {
         ("SELECT '2024-01-01'::timestamp, '2024-01-01'::timestamp without time zone, '2024-01-01'::timestamptz, '2024-01-01'::timestamp with time zone", Expect::Outputs(&[("timestamp", "timestamp without time zone"), ("timestamp", "timestamp without time zone"), ("timestamptz", "timestamp with time zone"), ("timestamptz", "timestamp with time zone")])),
         ("SELECT '2024-01-01'::timestamp(3) without time zone, '2024-01-01'::timestamp(3) with time zone, '00:00:00'::time(3) without time zone", Expect::Outputs(&[("timestamp", "timestamp(3) without time zone"), ("timestamptz", "timestamp(3) with time zone"), ("time", "time(3) without time zone")])),
         ("SELECT '1 day'::interval, '00000000-0000-0000-0000-000000000000'::uuid, '1'::jsonb", Expect::Outputs(&[("interval", "interval"), ("uuid", "uuid"), ("jsonb", "jsonb")])),
-        ("SELECT 1::integer[], 1::int4[], 1::integer ARRAY, 'ab'::varchar(3)[], 'ab'::text[]", Expect::Outputs(&[("int4", "integer[]"), ("int4", "integer[]"), ("int4", "integer[]"), ("varchar", "character varying[]"), ("text", "text[]")])),
+        // Card C-2f, follow-up C-2e-F4 (verdict C-2e's T-9 (a); 17.11, the C-2e gate's `g2e5.out` R3 and `c2e3.out` g1): a cast of an element to its own array type is no array of one element. `1::integer[]` is a cast of an int4 to a type no `pg_cast` row and no I/O path reaches (§3.4): 42846.
+        ("SELECT 1::integer[]", Expect::Err("42846", "cannot cast type integer to integer[]", "", "")),
+        // The row as it was, with an unknown literal for the int4 one: the §2.5 names of a cast to an array type, which an unknown constant never took the one-element branch for.
+        ("SELECT '{1}'::integer[], '{1}'::int4[], '{1}'::integer ARRAY, 'ab'::varchar(3)[], 'ab'::text[]", Expect::Outputs(&[("int4", "integer[]"), ("int4", "integer[]"), ("int4", "integer[]"), ("varchar", "character varying[]"), ("text", "text[]")])),
+        // The same follow-up, R1 and R2 (17.11, `g2e5.out` R1 and R2): a string converts by I/O to its own array type, so a text holding `{a,b}` is the array `{a,b}` and no array of one element. Their nodes are rows of the `First` table below.
         ("SELECT 1::nosuchtype", Expect::Err("42704", "type \"nosuchtype\" does not exist", "", "")),
         ("SELECT 1::bpchar", Expect::Err("0A000", "not supported yet: type character", "", "")),
         ("SELECT 1::json", Expect::Err("0A000", "not supported yet: type json", "", "")),
@@ -422,9 +431,10 @@ fn t_bind_types() {
     // the target array type, whose typmod is its element's
     // (`typenameTypeIdAndMod`). An `ARRAY[…]` carries the typmod its
     // elements share (PG17 `exprTypmod`), so a cast to its own typmod builds
-    // nothing; an array made of one element by `x::T[]` carries none (PG17's
-    // `CoerceViaIO`), so it takes the node although its element is of the
-    // target's typmod.
+    // nothing; an element's cast to its array, `x::T[]`, is an I/O node of no
+    // typmod (PG17's `CoerceViaIO`; it makes no array of one element, card
+    // C-2f, follow-up C-2e-F4), so it takes the node although its element is
+    // of the target's typmod.
     #[derive(Debug, Clone, Copy)]
     enum First {
         /// A length coercion: its function's name and its `explicit` flag.
@@ -436,6 +446,9 @@ fn t_bind_types() {
         },
         /// An array constructor.
         Array,
+        /// An I/O cast, with no function (card C-2f: `x::T[]`, follow-up
+        /// C-2e-F4).
+        Io,
     }
     // A row is the statement, what the first expression is (the select
     // list's, or the VALUES row's), the node's typmod and its argument's
@@ -552,7 +565,66 @@ fn t_bind_types() {
         ("SELECT ARRAY[v] FROM tv", First::Array, 7, None),
         ("SELECT ARRAY[i] FROM tv", First::Array, -1, None),
         ("SELECT ARRAY['x']", First::Array, -1, None),
-        ("SELECT v::varchar[] FROM tv", First::Array, -1, None),
+        // Card C-2f, follow-up C-2e-F1 (a) (17.11, the C-2e gate's
+        // `g2e.out` H23): a typed NULL cast to a typmod'd array gets the
+        // element's length node over the typed NULL of no typmod. A typed
+        // NULL of a scalar target keeps none (H27 runs).
+        (
+            "SELECT NULL::varchar(2)[]",
+            First::Length {
+                function: "varchar",
+                explicit: true,
+            },
+            6,
+            Some((1015, -1)),
+        ),
+        // Card C-2f, follow-up C-2e-F1 (b) and (c) (17.11, the output typmods
+        // y01, y02, y03 and y17 of `C-2f-card/pg/c2f2.out`): an ARRAY's
+        // typmod is read off its elements as coerced, an unknown element
+        // being of none (y01, y17: 7 and 327686 at the base), and so is one
+        // of another typmod (y03, A3).
+        ("SELECT ARRAY[v, NULL] FROM tv", First::Array, -1, None),
+        ("SELECT ARRAY[v, v] FROM tv", First::Array, 7, None),
+        (
+            "SELECT ARRAY[v, tx::varchar] FROM tv",
+            First::Array,
+            -1,
+            None,
+        ),
+        ("SELECT ARRAY[n, NULL] FROM tv", First::Array, -1, None),
+        // Card C-2f, follow-up C-2e-F4 (17.11, the C-2e gate's `g2e5.out` R1
+        // and R2, `c2e3.out` g1, `c2e.out` e14): `x::T[]` is an I/O cast of
+        // no typmod from text or varchar, with no function; its typmod step
+        // stays, so `v::varchar(3)[]` is the node over the I/O node of
+        // `(1015, -1)`. k1 and e14 were an `Array` of one element at the
+        // base.
+        (
+            "SELECT tx::text[] FROM (SELECT '{a,b}'::text AS tx) s",
+            First::Io,
+            -1,
+            Some((25, -1)),
+        ),
+        (
+            "SELECT v::varchar[] FROM (SELECT '{a,b}'::varchar AS v) s",
+            First::Io,
+            -1,
+            Some((1043, -1)),
+        ),
+        (
+            "SELECT v::varchar[] FROM tv",
+            First::Io,
+            -1,
+            Some((1043, 7)),
+        ),
+        (
+            "SELECT v::varchar(3)[] FROM tv",
+            First::Length {
+                function: "varchar",
+                explicit: true,
+            },
+            7,
+            Some((1015, -1)),
+        ),
     ] {
         let s = bind(&c, "postgres", DEFAULT_PATH, sql).unwrap();
         // The select list's first expression, or the VALUES row's first.
@@ -577,6 +649,8 @@ fn t_bind_types() {
                 assert_eq!(*found_explicit, explicit, "{sql}: the explicit flag");
             }
             (First::Array, Head::Array) => {}
+            (First::Io, Head::Cast(head))
+                if head.method == CastMethod::Io && head.function.is_none() => {}
             (first, head) => panic!("{sql}: expected {first:?}, found {head:?}"),
         }
         assert_eq!(expr.ty.typmod, typmod, "{sql}: the node's typmod");
