@@ -74,9 +74,6 @@ const EXECUTIONS: usize = 1000;
 // The two counts above are the harness's floor, as its card states them.
 const _: () = assert!(DEPTH == FLOOR_PCT_DEPTH && EXECUTIONS == FLOOR_EXECUTIONS);
 
-/// How many events a deciding wait reads past the one that ends it: a count.
-const BOUND: usize = 16;
-
 /// The LPIDs every fixture of this file makes (`ckpt_fixture`'s `lpids`).
 const LPIDS: u64 = 31;
 
@@ -410,27 +407,21 @@ fn map_recheck<H: Harness>() -> Result<(), String> {
         problem = Some(format!("the controller's pauser failed: {e}"));
     }
     if problem.is_none() {
-        // The deciding wait: the first of C's two reports and C's end.
-        for _ in 0..BOUND {
-            let Some(ev) = next(&pz, &mut problem) else {
-                break;
-            };
+        // The deciding wait: the first of C's two reports and C's end. Every
+        // other event is an unexpected one, so one read decides.
+        if let Some(ev) = next(&pz, &mut problem) {
             match ev {
                 ev if seen(&ev, MapRecheckLooked, mapleaf(1))
                     || seen(&ev, LatchQueued, mapleaf(1))
                     || ended(&ev, "C") =>
                 {
                     decided = Some(ev);
-                    break;
                 }
-                ev => {
-                    problem = Some(format!("before the deciding event came {ev:?}"));
-                    break;
-                }
+                ev => problem = Some(format!("before the deciding event came {ev:?}")),
             }
         }
         if problem.is_none() && decided.is_none() {
-            problem = Some(format!("{BOUND} events came and none of them decided"));
+            problem = Some("the controller's wait ended without an event".to_string());
         }
     }
     // Release W; join.

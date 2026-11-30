@@ -1796,15 +1796,15 @@ fn panic_map_latch<H: Harness>() -> Result<(), String> {
 /// One panic test (card A-3c-C-E, Work 7): the probe is set, the same one
 /// every panic test sets and none clears, and the scenario runs under its own
 /// seed at the file's bounds.
-fn panic_test(seed: u64, name: &str, guard: Guard) {
+fn panic_test(seed: u64, name: &str, guard: Guard) -> Result<(), String> {
     nucleus_store::poison::set_panic_probe_for_tests(Some(panic_probe));
     let report = check(bounds(seed), move || match guard {
         Guard::MapLatch => panic_map_latch::<Shuttle>(),
         _ => panic_load_guard::<Shuttle>(guard),
     })
-    .map_err(|f| format!("{name}: {f}"))
-    .unwrap();
+    .map_err(|f| format!("{name}: {f}"))?;
     assert_eq!(report.executions, EXECUTIONS, "PCT's executions");
+    Ok(())
 }
 
 /// `panic_guard_exclusive_latch` (seed `0xA3CB_0211`; card A-3c-C-E, Work 7;
@@ -1818,7 +1818,8 @@ fn panic_guard_exclusive_latch() {
         0xA3CB_0211,
         "panic_guard_exclusive_latch",
         Guard::ExclusiveLatch,
-    );
+    )
+    .unwrap();
 }
 
 /// `panic_guard_pin` (seed `0xA3CB_0212`; the sweep's T006 and B014): a
@@ -1830,7 +1831,7 @@ fn panic_guard_exclusive_latch() {
 /// `MarkOnDrop`'s mark removed, fails it in every execution (`Deadlock`).
 #[test]
 fn panic_guard_pin() {
-    panic_test(0xA3CB_0212, "panic_guard_pin", Guard::Pin);
+    panic_test(0xA3CB_0212, "panic_guard_pin", Guard::Pin).unwrap();
 }
 
 /// `panic_guard_reservation` (seed `0xA3CB_0213`; the sweep's T007 and B015):
@@ -1840,7 +1841,7 @@ fn panic_guard_pin() {
 /// PANIC-RESERVATION-WITH-TABLE fails it in every execution (`Deadlock`).
 #[test]
 fn panic_guard_reservation() {
-    panic_test(0xA3CB_0213, "panic_guard_reservation", Guard::Reservation);
+    panic_test(0xA3CB_0213, "panic_guard_reservation", Guard::Reservation).unwrap();
 }
 
 /// `panic_guard_gate_hold` (seed `0xA3CB_0214`; the sweep's T004): a
@@ -1849,7 +1850,7 @@ fn panic_guard_reservation() {
 /// the closing broadcast removed): `Deadlock` in every execution.
 #[test]
 fn panic_guard_gate_hold() {
-    panic_test(0xA3CB_0214, "panic_guard_gate_hold", Guard::GateHold);
+    panic_test(0xA3CB_0214, "panic_guard_gate_hold", Guard::GateHold).unwrap();
 }
 
 /// `panic_guard_flip` (seed `0xA3CB_0215`; the sweep's T005): a `FlipGuard`
@@ -1858,7 +1859,7 @@ fn panic_guard_gate_hold() {
 /// execution.
 #[test]
 fn panic_guard_flip() {
-    panic_test(0xA3CB_0215, "panic_guard_flip", Guard::Flip);
+    panic_test(0xA3CB_0215, "panic_guard_flip", Guard::Flip).unwrap();
 }
 
 /// `panic_guard_map_latch` (seed `0xA3CB_0216`; the sweep's T008): a
@@ -1867,5 +1868,5 @@ fn panic_guard_flip() {
 /// takes the latch and returns `Ok` in every execution.
 #[test]
 fn panic_guard_map_latch() {
-    panic_test(0xA3CB_0216, "panic_guard_map_latch", Guard::MapLatch);
+    panic_test(0xA3CB_0216, "panic_guard_map_latch", Guard::MapLatch).unwrap();
 }

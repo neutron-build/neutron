@@ -707,24 +707,18 @@ fn cross<H: Harness>() -> Result<(), String> {
             move || first_touch(&pool, mapleaf(1), 0)
         }));
         // The deciding wait: the first of `Done("A")` and A's queueing on
-        // MapLeaf 2's latch.
-        for _ in 0..BOUND {
-            let Some(ev) = next(&pz, &mut problem) else {
-                break;
-            };
+        // MapLeaf 2's latch. Every other event is an unexpected one, so one
+        // read decides.
+        if let Some(ev) = next(&pz, &mut problem) {
             match ev {
                 ev if ended(&ev, "A") || seen(&ev, LatchQueued, mapleaf(2)) => {
                     decided = Some(ev);
-                    break;
                 }
-                ev => {
-                    problem = Some(format!("before the deciding event came {ev:?}"));
-                    break;
-                }
+                ev => problem = Some(format!("before the deciding event came {ev:?}")),
             }
         }
         if problem.is_none() && decided.is_none() {
-            problem = Some(format!("{BOUND} events came and none of them decided"));
+            problem = Some("the controller's wait ended without an event".to_string());
         }
     }
     if problem.is_none() {
