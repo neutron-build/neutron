@@ -73,7 +73,9 @@ pub(crate) struct Item {
     pub names: Vec<NamedInput>,
     /// The item's first relation's entry.
     pub base: usize,
-    /// The joins applied so far, each with its ON condition or its comparison.
+    /// The joins applied so far, each with its ON condition or its comparison:
+    /// the left input's, then a parenthesized right input's own, then the join
+    /// of the two (§5.1; card C-2d, follow-up C-2c-F1).
     pub joins: Vec<crate::statement::Join>,
 }
 

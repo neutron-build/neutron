@@ -14,6 +14,15 @@
 //! operand; and the joins of UPDATE … FROM and DELETE … USING items. A locking
 //! clause in an arm of a set operation fails at binding (§4), so no statement
 //! of that shape has a record (`tests/bind_surface.rs` holds those pairs).
+//!
+//! Card C-2d (QUEUE rows C-2c-F1 to C-2c-F5) made the binder keep two more:
+//! the joins of a parenthesized join on the right of a join (verdict C-2c's
+//! N1 to N9, observed on PG 17.11 by that gate), and the coercion of an
+//! ANY/ALL operand, of `IN (subquery)` and of an array cast, with its
+//! function (the gate's P2a and P2d, and the drafter's P3c, R3, P3h, R5,
+//! R6, P3e, R1, P3f and P3g, observed on PG 17.11). The lock under a DML
+//! join's ON and the lone parenthesized locking shapes have their records
+//! here too, for the gate's mutants Y4 and Y1.
 
 // Test code: its helpers may unwrap and panic (PLAN-v3 §6.1).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -55,6 +64,7 @@ const COUNT: Fun = (2803, "count");
 const MAX: Fun = (2116, "max");
 const TEXTCAT: Fun = (1258, "textcat");
 const F1: Fun = (61_000, "f1");
+const TEXTEQ: Fun = (67, "texteq");
 
 /// The schema a relation of §6 lives in.
 fn schema_of(name: &str) -> u64 {
@@ -636,6 +646,326 @@ fn t_priv_record() {
             "SELECT d FROM u GROUP BY d ORDER BY d",
             &[("u", Some(&[2]), None, None, false)],
             &[],
+        ),
+        // Card C-2d, follow-up C-2c-F1 (verdict C-2c's N pairs; PG 17.11,
+        // the gate's `pg/c2c.out`): the ON condition and the USING
+        // comparisons of a parenthesized join on the right of a join stay in
+        // the FROM item, in a SELECT and in an UPDATE … FROM or DELETE …
+        // USING item, with every read, call and lock under them. The
+        // controls read the column `r1`'s grant of `pt (a)` covers.
+        (
+            "SELECT 1 FROM t JOIN (u JOIN pt ON u.a = pt.b) ON t.a = u.a",
+            &[
+                ("t", Some(&[1]), None, None, false),
+                ("u", Some(&[1]), None, None, false),
+                ("pt", Some(&[2]), None, None, false),
+            ],
+            &[INT4EQ],
+        ),
+        (
+            "SELECT 1 FROM t JOIN (u JOIN pt ON u.a = pt.a) ON t.a = u.a",
+            &[
+                ("t", Some(&[1]), None, None, false),
+                ("u", Some(&[1]), None, None, false),
+                ("pt", Some(&[1]), None, None, false),
+            ],
+            &[INT4EQ],
+        ),
+        (
+            "SELECT 1 FROM t JOIN (u JOIN pt ON f1() = 1) ON t.a = u.a",
+            &[
+                ("t", Some(&[1]), None, None, false),
+                ("u", Some(&[1]), None, None, false),
+                ("pt", Some(&[]), None, None, false),
+            ],
+            &[INT4EQ, F1],
+        ),
+        (
+            "UPDATE t SET b = 'x' FROM u JOIN (np JOIN pt ON np.a = pt.b) ON u.a = np.a WHERE t.a = u.a",
+            &[
+                ("t", Some(&[1]), None, Some(&[2]), false),
+                ("u", Some(&[1]), None, None, false),
+                ("np", Some(&[1]), None, None, false),
+                ("pt", Some(&[2]), None, None, false),
+            ],
+            &[INT4EQ],
+        ),
+        (
+            "UPDATE t SET b = 'x' FROM u JOIN (np JOIN pt ON np.a = pt.a) ON u.a = np.a WHERE t.a = u.a",
+            &[
+                ("t", Some(&[1]), None, Some(&[2]), false),
+                ("u", Some(&[1]), None, None, false),
+                ("np", Some(&[1]), None, None, false),
+                ("pt", Some(&[1]), None, None, false),
+            ],
+            &[INT4EQ],
+        ),
+        (
+            "DELETE FROM t USING u JOIN (np JOIN pt ON np.a = pt.b) ON u.a = np.a WHERE t.a = u.a",
+            &[
+                ("t", Some(&[1]), None, None, true),
+                ("u", Some(&[1]), None, None, false),
+                ("np", Some(&[1]), None, None, false),
+                ("pt", Some(&[2]), None, None, false),
+            ],
+            &[INT4EQ],
+        ),
+        (
+            "DELETE FROM t USING u JOIN (np JOIN pt ON np.a = pt.a) ON u.a = np.a WHERE t.a = u.a",
+            &[
+                ("t", Some(&[1]), None, None, true),
+                ("u", Some(&[1]), None, None, false),
+                ("np", Some(&[1]), None, None, false),
+                ("pt", Some(&[1]), None, None, false),
+            ],
+            &[INT4EQ],
+        ),
+        // The nested join's USING comparison is recorded: the doc's rule
+        // (§5.1, §8 O-8), where PG 17.11 runs the statement by a merge join.
+        (
+            "SELECT 1 FROM t JOIN (u JOIN pt USING (a)) ON true",
+            &[
+                ("t", Some(&[]), None, None, false),
+                ("u", Some(&[1]), None, None, false),
+                ("pt", Some(&[1]), None, None, false),
+            ],
+            &[INT4EQ],
+        ),
+        // A left-nested join was kept at the base too: a control.
+        (
+            "SELECT 1 FROM (u JOIN pt ON u.a = pt.b) JOIN t ON t.a = u.a",
+            &[
+                ("u", Some(&[1]), None, None, false),
+                ("pt", Some(&[2]), None, None, false),
+                ("t", Some(&[1]), None, None, false),
+            ],
+            &[INT4EQ],
+        ),
+        // Nested two deep, and a subquery in the nested join's ON.
+        (
+            "SELECT 1 FROM t JOIN (u JOIN (np JOIN pt ON np.a = pt.b) ON u.a = np.a) ON t.a = u.a",
+            &[
+                ("t", Some(&[1]), None, None, false),
+                ("u", Some(&[1]), None, None, false),
+                ("np", Some(&[1]), None, None, false),
+                ("pt", Some(&[2]), None, None, false),
+            ],
+            &[INT4EQ],
+        ),
+        (
+            "SELECT 1 FROM t JOIN (u JOIN pt ON u.a = (SELECT b FROM pt LIMIT 1)) ON t.a = u.a",
+            &[
+                ("t", Some(&[1]), None, None, false),
+                ("u", Some(&[1]), None, None, false),
+                ("pt", Some(&[]), None, None, false),
+                ("pt", Some(&[2]), None, None, false),
+            ],
+            &[INT4EQ, INT8],
+        ),
+        // A right-nested join whose ON holds a locking clause: the lock
+        // stays in the subquery's query, as rule e reads it (the range
+        // table's third `t` is the subquery's).
+        (
+            "SELECT 1 FROM cp JOIN (t JOIN t t2 ON t.a = (SELECT a FROM t LIMIT 1 FOR UPDATE)) ON true",
+            &[
+                ("cp", Some(&[]), None, None, false),
+                ("t", Some(&[1]), None, None, false),
+                ("t", Some(&[]), None, None, false),
+                ("t", Some(&[1]), None, Some(&[]), false),
+            ],
+            &[INT4EQ, INT8],
+        ),
+        (
+            "SELECT 1 FROM cp JOIN (t JOIN t t2 ON t.a = (SELECT a FROM t LIMIT 1)) ON true",
+            &[
+                ("cp", Some(&[]), None, None, false),
+                ("t", Some(&[1]), None, None, false),
+                ("t", Some(&[]), None, None, false),
+                ("t", Some(&[1]), None, None, false),
+            ],
+            &[INT4EQ, INT8],
+        ),
+        // The gate's mutant Y4: the lock in a subquery under a DML join's
+        // ON (PG 17.11, `pg/c2c.out` J9lock and the drafter's J9lockU), and
+        // its controls.
+        (
+            "DELETE FROM t USING u JOIN pt ON u.a = (SELECT a FROM pt LIMIT 1 FOR UPDATE) WHERE t.a = u.a",
+            &[
+                ("t", Some(&[1]), None, None, true),
+                ("u", Some(&[1]), None, None, false),
+                ("pt", Some(&[]), None, None, false),
+                ("pt", Some(&[1]), None, Some(&[]), false),
+            ],
+            &[INT4EQ, INT8],
+        ),
+        (
+            "UPDATE t SET b = 'x' FROM u JOIN pt ON u.a = (SELECT a FROM pt LIMIT 1 FOR UPDATE) WHERE t.a = u.a",
+            &[
+                ("t", Some(&[1]), None, Some(&[2]), false),
+                ("u", Some(&[1]), None, None, false),
+                ("pt", Some(&[]), None, None, false),
+                ("pt", Some(&[1]), None, Some(&[]), false),
+            ],
+            &[INT4EQ, INT8],
+        ),
+        (
+            "DELETE FROM t USING u JOIN pt ON u.a = (SELECT a FROM pt LIMIT 1) WHERE t.a = u.a",
+            &[
+                ("t", Some(&[1]), None, None, true),
+                ("u", Some(&[1]), None, None, false),
+                ("pt", Some(&[]), None, None, false),
+                ("pt", Some(&[1]), None, None, false),
+            ],
+            &[INT4EQ, INT8],
+        ),
+        (
+            "UPDATE t SET b = 'x' FROM u JOIN pt ON u.a = (SELECT a FROM pt LIMIT 1) WHERE t.a = u.a",
+            &[
+                ("t", Some(&[1]), None, Some(&[2]), false),
+                ("u", Some(&[1]), None, None, false),
+                ("pt", Some(&[]), None, None, false),
+                ("pt", Some(&[1]), None, None, false),
+            ],
+            &[INT4EQ, INT8],
+        ),
+        // The gate's mutant Y1: the lone parenthesized locking shapes bind
+        // (PG 17.11, `pg/c2c.out` T9a, T9b, T9d), and their lock is recorded.
+        (
+            "(SELECT a FROM t FOR UPDATE)",
+            &[("t", Some(&[1]), None, Some(&[]), false)],
+            &[],
+        ),
+        (
+            "SELECT * FROM ((SELECT a FROM t FOR UPDATE)) s",
+            &[("t", Some(&[1]), None, Some(&[]), false)],
+            &[],
+        ),
+        (
+            "(SELECT * FROM (SELECT a FROM t FOR UPDATE) x) UNION SELECT a FROM u",
+            &[
+                ("t", Some(&[1]), None, Some(&[]), false),
+                ("u", Some(&[1]), None, None, false),
+            ],
+            &[],
+        ),
+        // Card C-2d, follow-up C-2c-F1 (the gate's P2a and P2d, `pg/c2c2.out`;
+        // PG 17.11's `make_scalar_array_op`): an ANY/ALL array operand takes
+        // the operator's right input type, and the element cast's function is
+        // recorded, with every read and call inside the array.
+        (
+            "SELECT 1 FROM tv WHERE n = ANY (ARRAY[i])",
+            &[("tv", Some(&[2, 3]), None, None, false)],
+            &[NUMERIC_EQ, NUMERIC],
+        ),
+        (
+            "SELECT 1 FROM tv WHERE n = ANY (ARRAY[1, 2])",
+            &[("tv", Some(&[2]), None, None, false)],
+            &[NUMERIC_EQ, NUMERIC],
+        ),
+        (
+            "SELECT 1 FROM tv WHERE n = ALL (ARRAY[i])",
+            &[("tv", Some(&[2, 3]), None, None, false)],
+            &[NUMERIC_EQ, NUMERIC],
+        ),
+        (
+            "SELECT 1 FROM tv WHERE n = SOME (ARRAY[i])",
+            &[("tv", Some(&[2, 3]), None, None, false)],
+            &[NUMERIC_EQ, NUMERIC],
+        ),
+        (
+            "SELECT 1 FROM tv WHERE n = ANY (ARRAY[i + 1])",
+            &[("tv", Some(&[2, 3]), None, None, false)],
+            &[NUMERIC_EQ, NUMERIC, INT4PL],
+        ),
+        (
+            "SELECT 1 FROM tv WHERE n = ANY (ARRAY[(SELECT i FROM tv LIMIT 1)])",
+            &[
+                ("tv", Some(&[2]), None, None, false),
+                ("tv", Some(&[3]), None, None, false),
+            ],
+            &[NUMERIC_EQ, NUMERIC, INT8],
+        ),
+        // A WHERE clause before the FROM items' joins: the functions are in
+        // order of first use, as `for_each_expr` visits them.
+        (
+            "SELECT 1 FROM t JOIN tv ON t.b = ANY (ARRAY[tv.tx]) WHERE tv.n = ANY (ARRAY[tv.i])",
+            &[
+                ("t", Some(&[2]), None, None, false),
+                ("tv", Some(&[2, 3, 4]), None, None, false),
+            ],
+            &[NUMERIC_EQ, NUMERIC, TEXTEQ],
+        ),
+        // The same rule in PG17's second place: a subquery operand's one
+        // output is coerced inside its query (the drafter's P3e and R1).
+        (
+            "SELECT 1 FROM tv WHERE n = ANY (SELECT i FROM tv)",
+            &[
+                ("tv", Some(&[2]), None, None, false),
+                ("tv", Some(&[3]), None, None, false),
+            ],
+            &[NUMERIC_EQ, NUMERIC],
+        ),
+        (
+            "SELECT 1 FROM tv WHERE n IN (SELECT i FROM tv)",
+            &[
+                ("tv", Some(&[2]), None, None, false),
+                ("tv", Some(&[3]), None, None, false),
+            ],
+            &[NUMERIC_EQ, NUMERIC],
+        ),
+        // An array cast keeps its element cast's function (the drafter's
+        // P3f and P3g; P3g is §8 O-8's kind, dropped by PG17's plan).
+        (
+            "SELECT ARRAY[i]::numeric[] FROM tv",
+            &[("tv", Some(&[3]), None, None, false)],
+            &[NUMERIC],
+        ),
+        (
+            "SELECT 1 FROM (SELECT ARRAY[i]::numeric[] FROM tv) s",
+            &[("tv", Some(&[3]), None, None, false)],
+            &[NUMERIC],
+        ),
+        // The controls: an IN list, the left operand's cast, the array's own
+        // element cast and a scalar subquery's were recorded at the base too.
+        (
+            "SELECT 1 FROM tv WHERE n IN (i)",
+            &[("tv", Some(&[2, 3]), None, None, false)],
+            &[NUMERIC_EQ, NUMERIC],
+        ),
+        (
+            "SELECT 1 FROM tv WHERE i = ANY (ARRAY[n])",
+            &[("tv", Some(&[2, 3]), None, None, false)],
+            &[NUMERIC_EQ, NUMERIC],
+        ),
+        (
+            "SELECT 1 FROM tv WHERE n = ANY (ARRAY[i, n])",
+            &[("tv", Some(&[2, 3]), None, None, false)],
+            &[NUMERIC_EQ, NUMERIC],
+        ),
+        (
+            "SELECT 1 FROM tv WHERE n = (SELECT i FROM tv LIMIT 1)",
+            &[
+                ("tv", Some(&[2]), None, None, false),
+                ("tv", Some(&[3]), None, None, false),
+            ],
+            &[NUMERIC_EQ, NUMERIC, INT8],
+        ),
+        // No cast where the element already is the operator's right input:
+        // `int84eq(bigint, integer)` takes `int4` as it is (the drafter's
+        // P4a), and the join of P2e needs none.
+        (
+            "SELECT 1 FROM t JOIN (u JOIN tv ON u.a = tv.i) ON true",
+            &[
+                ("t", Some(&[]), None, None, false),
+                ("u", Some(&[1]), None, None, false),
+                ("tv", Some(&[3]), None, None, false),
+            ],
+            &[INT4EQ],
+        ),
+        (
+            "SELECT 1 FROM t WHERE c = ANY (ARRAY[a])",
+            &[("t", Some(&[1, 3]), None, None, false)],
+            &[INT84EQ],
         ),
     ];
     // Every mismatch is reported, not the first alone.

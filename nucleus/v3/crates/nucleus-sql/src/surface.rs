@@ -892,6 +892,16 @@ fn check_function(function: &sqlparser::ast::Function) -> Result<(), BindError> 
     if function.uses_odbc_syntax {
         return Err(refuse("ODBC escapes"));
     }
+    // `ROW(…)` is PG17's row constructor, refused as the parenthesized form
+    // is (§4 `row constructors`), by its keyword: one unquoted, unqualified
+    // name spelling `row` in any case. A quoted `"row"` or a qualified name
+    // is a function's, and binds as one (card C-2d, follow-up C-2c-F4).
+    if let [ObjectNamePart::Identifier(id)] = function.name.0.as_slice()
+        && id.quote_style.is_none()
+        && id.value.eq_ignore_ascii_case("row")
+    {
+        return Err(refuse("row constructors"));
+    }
     check_object_name(&function.name)?;
     match &function.parameters {
         FunctionArguments::None => {}
