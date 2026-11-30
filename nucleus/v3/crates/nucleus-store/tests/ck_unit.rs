@@ -1403,6 +1403,7 @@ fn claim_record_under_latch() {
             HookPoint::ClaimLatched,
             HookPoint::ClaimWrite,
             HookPoint::ClaimWritten,
+            HookPoint::ClaimAppended,
             HookPoint::ImageAppended,
             HookPoint::ClaimRecorded,
             HookPoint::ReserveUnlatched,
