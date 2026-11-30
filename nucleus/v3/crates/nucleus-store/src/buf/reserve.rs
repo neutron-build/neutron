@@ -953,9 +953,10 @@ impl<H: File, P: Primitives> Pool<H, P> {
     ///   with the copy's content epoch, sealed; a fresh slot; the mark checked
     ///   immediately before the write; the write.
     /// - **K9.** [`HookPoint::ClaimWritten`] fires.
-    /// - **K10.** The record is appended; then, under the reserve's mutex, the
-    ///   slot is `Taken` and its index entry gone; [`HookPoint::ImageAppended`]
-    ///   fires; the register is left; [`HookPoint::ClaimRecorded`] fires.
+    /// - **K10.** The record is appended; [`HookPoint::ClaimAppended`] fires;
+    ///   then, under the reserve's mutex, the slot is `Taken` and its index
+    ///   entry gone; [`HookPoint::ImageAppended`] fires; the register is left;
+    ///   [`HookPoint::ClaimRecorded`] fires.
     /// - **K11.** The frame is answered, `Taken` and still latched.
     ///
     /// Every error is raised with [`Context::Operation`] before the latch is
@@ -1014,6 +1015,10 @@ impl<H: File, P: Primitives> Pool<H, P> {
                 crc,
             },
         )?;
+        // Card A-3c-C-D, Limit 1 (ESCALATE E3, ruled 2026-11-29): K10's one
+        // hook, where the record is in the list and the copy is still in the
+        // index, so a concurrent observer finds both.
+        self.fire_wb(HookPoint::ClaimAppended, page, f);
         {
             let mut st = self.reserve_lock()?;
             match st.slot(chosen.index).map_err(raise)?.state {

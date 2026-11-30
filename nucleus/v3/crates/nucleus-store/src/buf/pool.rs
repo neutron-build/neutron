@@ -518,6 +518,13 @@ pub enum HookPoint {
     /// `PageKey::Lpid(0)` for a MapInner, and no frame. The firing thread
     /// holds nothing.
     MapBuilt,
+    /// Card A-3c-C-D, Limit 1 (the hook of ESCALATE E3, ruled 2026-11-29;
+    /// K10's success-path window): after the claim's append returns and
+    /// before the reserve's mutex is taken, so there the record is in the
+    /// list and the copy is still in the index. The key is the copy's page's,
+    /// the frame the reserve's. The firing thread holds the claimed frame's
+    /// latch and its caller's holds.
+    ClaimAppended,
 }
 
 /// A test hook (card A-3a; S-STORE §15's hook-placed interleavings): called
