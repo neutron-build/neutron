@@ -116,7 +116,9 @@ QUEUE lists as live, X-6-F1-F1-F2-F1-F1 Work 4; every card that does is merged).
 must ask: there is no exemption here.
 
 v3 rules on top of v2: the last Acceptance command must be the full gate (`scripts/gate.sh`),
-whose pass requires a literal `GATE EXIT=0` line, not just exit code 0 (§7.6.4); workers may
+whose pass requires a literal `GATE EXIT=0` line, not just exit code 0 (§7.6.4); a passing
+line that says `cargo test` fails unless a test passed in its output or the line takes cargo's
+stdout itself (no_tests_ran, TOOL-LISTLINE-1); workers may
 not touch docs/, cards/, tools/, scripts/, verdicts/, CORE_PATHS, or anything in nucleus/v2.
 This runner does not run that last line (ENF-FASTGATE-1): the result records `"gate": "deferred"`,
 and `pass` means scope, ledger and every other Acceptance line. The gate session's fresh-gate.sh
@@ -599,6 +601,184 @@ def failure_text(cmd, out):
     if steps:
         head += "Failing steps (from the full output):\n" + "\n".join(steps) + "\n"
     return head + "\n".join(lines[-60:])
+
+
+NO_TESTS_NOTE = "no tests ran: a cargo test acceptance command must run at least one test"
+
+
+def cargo_stdout_taken(cmd):
+    """True when every `cargo test` in an Acceptance command runs with its stdout
+    taken by the line itself, so libtest's `test result:` summary cannot be in
+    what the runner captures of the line (TOOL-LISTLINE-1). False when one runs
+    with its stdout as the line's own, and when the scan does not close.
+
+    Taken is: inside a command substitution, `$(...)` or backticks, unless a
+    redirection inside it moves stdout again (`$(cargo test >&2)` prints on the
+    line's stderr, which the runner captures too); or the command goes on to a
+    pipe; or its last stdout redirection is a file (`>`, `>>`, `1>`). Not taken:
+    `2>` and `2>&1` (stderr), `>&2` (stdout onto stderr), a duplication to any
+    other descriptor, and a descriptor from 10 up (dash maps those to stdout).
+
+    Why: a line that lists tests (`l=$(cargo test -- --list) && ... grep ...`),
+    or runs one to check that it exists, takes cargo's output and prints nothing
+    by design. The rule used to read that silence as zero tests, and failed
+    C-2b, C-2c and C-2d on that line after all three attempts each (verdict C-2c).
+
+    A quote-aware scan, as bash_permission's: single and double quotes,
+    backslashes, and a stack of `$(...)`, backticks, bare parentheses and
+    `${...}`, each with the command it interrupts suspended under it. Every
+    occurrence of the text counts, quoted or not, as the rule's own
+    `"cargo test" in cmd` does, and a `#` word ends the line (a comment). Each
+    limit keeps the old rule, since the line then reads as direct: the text of
+    a nested interpreter (`bash -c '...'`, eval) is not parsed; a redirection
+    written outside the command (`done > f`, `{ ...; } > f`, `exec > f`) is not
+    seen; a `case` pattern's `)` can close a `$(...)` early; `&>` is not POSIX
+    (dash backgrounds the command, its stdout on the line) and ends the
+    command; `|&` (bash only; dash refuses the line) reads as a pipe."""
+    LINE, CAP, FILE, PIPE, OTHER = "line", "cap", "file", "pipe", "other"  # where a stream goes
+    open_ = []  # [kind, the quote open outside it, its closer, the command it interrupts]
+    taken = []
+    quote, word, i = None, 0, 0
+
+    def command():
+        # A new simple command. Inside a substitution its stdout is the substitution's.
+        return {"d": len(open_), "has": False, "so": CAP if any(f[0] == "S" for f in open_) else LINE, "se": LINE, "moved": False}
+
+    def end(cur):
+        # A simple command is over: its cargo test, if any, is judged by where its stdout went.
+        if cur["has"]:
+            taken.append(cur["so"] in (CAP, FILE, PIPE))
+
+    cur = command()
+    n = len(cmd)
+    while i < n:
+        c = cmd[i]
+        if cmd.startswith("cargo test", i):
+            cur["has"] = True
+            i = word = i + len("cargo test")
+            continue
+        if quote == "'":
+            if c == "'":
+                quote = None
+            i += 1
+            continue
+        if c == "\\":
+            i += 2
+            continue
+        if c == "'" and quote != '"':
+            quote = "'"
+            i += 1
+            continue
+        if c == '"':
+            quote = None if quote == '"' else '"'
+            i += 1
+            continue
+        top = open_[-1] if open_ else None
+        if top is not None and top[2] == c and c in ")`":
+            # The bracket's last command ends; the one it interrupted resumes.
+            end(cur)
+            open_.pop()
+            quote, cur = top[1], top[3]
+            i = word = i + 1
+            continue
+        if c == "`" or cmd.startswith("$(", i):
+            open_.append(["S", quote, "`" if c == "`" else ")", cur])
+            quote, cur = None, command()
+            i = word = i + (2 if c == "$" else 1)
+            continue
+        if quote == '"':
+            i += 1
+            continue
+        if cmd.startswith("${", i):
+            open_.append(["B", None, "}", None])
+            i += 2
+            continue
+        if c == "(" and (top is None or top[0] != "B"):
+            open_.append(["P", None, ")", cur])
+            cur = command()
+            i = word = i + 1
+            continue
+        if c == "}" and top is not None and top[0] == "B":
+            open_.pop()
+            i += 1
+            continue
+        if len(open_) == cur["d"]:
+            if c == "|":
+                if cmd[i + 1 : i + 2] != "|" and not cur["moved"]:
+                    cur["so"] = PIPE  # the pipe is set up first; a stdout redirection undoes it
+                end(cur)
+                cur = command()
+                i = word = i + 1
+                continue
+            if c in "&;\n":
+                end(cur)
+                cur = command()
+                i = word = i + 1
+                continue
+            if c == "#" and i == word:
+                break
+            if c in "<>":
+                fd, op = cmd[word:i], c
+                num = fd or ("0" if op == "<" else "1")  # no number: stdin for <, stdout for >
+                i += 1
+                if cmd[i : i + 1] == "&":  # <& or >&: a duplication, or a closing (&-)
+                    i += 1
+                    tgt = ""
+                    while i < n and cmd[i] not in " \t\n;&|<>()":
+                        tgt += cmd[i]
+                        i += 1
+                    if num == "1":
+                        cur["so"], cur["moved"] = (cur["se"] if tgt == "2" else cur["so"] if tgt == "1" else OTHER), True
+                    elif num == "2":
+                        cur["se"] = cur["so"] if tgt == "1" else cur["se"] if tgt == "2" else OTHER
+                else:
+                    if cmd[i : i + 1] in "<>|":  # >> or >|
+                        i += 1
+                    if num == "1" and op == ">":
+                        cur["so"], cur["moved"] = FILE, True
+                    elif num == "2" and op == ">":
+                        cur["se"] = FILE
+                word = i
+                continue
+        if c in " \t":
+            i += 1
+            word = i
+            continue
+        i += 1
+    end(cur)
+    if open_ or quote or not taken:
+        return False
+    return all(taken)
+
+
+def no_tests_ran(cmd, rc, out):
+    """The no-tests-ran rule on one Acceptance command: NO_TESTS_NOTE when the
+    line passed (rc 0), says `cargo test`, and no test passed in what the runner
+    captured of it; None when the line stands.
+
+    The rule's evidence is libtest's own summary, `test result: ok. N passed`,
+    and cargo prints one per test binary it runs. A filter that matches nothing
+    exits 0 with `0 passed; ...; N filtered out` for every binary, which let a
+    no-op attempt pass acceptance before f3dec510 (v2) and S-0 (v3) added the
+    rule. So:
+
+    - a summary in the output decides, exactly as before: none with a test
+      passed is the note (the filter case; a binary with no tests beside
+      passing ones does not count, the sum does);
+    - no summary at all: the note too, unless the line takes cargo's stdout
+      itself (cargo_stdout_taken). A direct `cargo test` that prints no summary
+      ran no binary (`--no-run`, a target with nothing to run), so it fails
+      closed as before; a line that captures, pipes or redirects the output
+      hides the summary by construction, and its own checks are the line's
+      (TOOL-LISTLINE-1, verdict C-2c).
+
+    A line that shows the summary again (a pass-through pipe, a re-printed
+    variable) is judged on it like any other: evidence outranks the exemption."""
+    if rc or "cargo test" not in cmd:
+        return None
+    if "test result: " not in out and cargo_stdout_taken(cmd):
+        return None
+    return None if sum(int(n) for n in re.findall(r"test result: ok\. (\d+) passed", out)) else NO_TESTS_NOTE
 
 
 def in_scope(path, touch):
@@ -2096,8 +2276,10 @@ def main():
                 # keep_runtime carries the card's podman opt-in (Work 5).
                 child = spawn_contained(["/bin/sh", "-c", c], wt, git_env(env), keep_runtime=bus, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
                 rc, out = finish_contained(child, ACCEPT_S)
-                if rc == 0 and "cargo test" in c and sum(int(n) for n in re.findall(r"test result: ok\. (\d+) passed", out)) == 0:
-                    rc, out = 1, out + "\nno tests ran: a cargo test acceptance command must run at least one test"
+                # A line that passed while its `cargo test` ran no test fails here (no_tests_ran).
+                note = no_tests_ran(c, rc, out)
+                if note:
+                    rc, out = 1, out + "\n" + note
                 print(f"[{card_id}] {'PASS' if rc == 0 else 'FAIL'}: {c}", flush=True)
                 if rc:
                     failures.append(failure_text(c, out))
