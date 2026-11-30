@@ -24,6 +24,17 @@
 //! Every wait is on an event a hook or a thread sends; every bound is a
 //! count.
 //!
+//! A-3c-C-D-F1 (verdict A-3c-C-D §8 and §12; card A-3c-C-F, Limit 3): a
+//! controller fails rather than hangs under a card mutant or a refused pool
+//! call. Every wait taken while a thread is paused ends on an event every
+//! fault reaches: the one it expects, any `Done` or `Disconnected`, and the
+//! waiting thread's queueing on a latch a paused thread holds, which the
+//! controller reports before that thread can queue. No event is waited for
+//! twice. And every `thread::scope` closure declares [`ReleaseAllOnDrop`] as
+//! its first local, so that a return taken while a thread is paused, by a `?`
+//! or by a joined thread's panic, releases every pause before the scope joins.
+//! The bounds stay counts: no test here reads a clock.
+//!
 //! Mutants (the card's rows): STEP2-NO-WAIT, IMAGE-RECORD-AFTER-RELEASE
 //! (`t_step2_waits_for_claimed_copy`); IMAGE-SLOT-REUSED (`t_step2_slot`);
 //! MAP-PHASE-DROPS-CLAIMED-COPY, MAP-SOURCE-UNCHECKED (`t_step2_map_copy`,
@@ -288,6 +299,26 @@ fn release_c_unless_ended(pz: &Pauser, last: &Event) {
         return;
     }
     release_until_c_done(pz);
+}
+
+/// A-3c-C-D-F1 (verdict A-3c-C-D §8 and §12; card A-3c-C-F, Limit 3 (iii),
+/// release before return): every pause is released when this drops. Declared
+/// as the first local of a `thread::scope` closure, the guard covers each
+/// return path the compiler builds from there: an `Err` or `?` taken while a
+/// thread is paused, and the `?` of a joined thread's panic, so the scope's
+/// joins end and the test fails instead of hanging in them. It frees pauses
+/// only: a resource the controller would hold outside the closure, and that
+/// another thread waits on, is moved inside it after the guard
+/// (`t_step2_starts_again`'s frames), since a local declared later drops
+/// first. On the normal path it releases nothing that is still armed, as
+/// every controller has released or joined everything before its last line;
+/// the explicit `release_all` calls stay where they are.
+struct ReleaseAllOnDrop<'a>(&'a Pauser);
+
+impl Drop for ReleaseAllOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.release_all();
+    }
 }
 
 /// How many source looks one MapLeaf's M4 may make in one checkpoint
@@ -602,6 +633,7 @@ fn t_step2_waits_case() -> Result<(), String> {
     pz.report(HookPoint::LatchQueued, mapleaf(2));
     pz.report(HookPoint::MapPhaseStarted, NO_KEY);
     let run = thread::scope(|s| -> Result<Claimed, String> {
+        let _release = ReleaseAllOnDrop(&pz);
         // W: its first touch of MapLeaf 2 claims the oldest copy, page 1's.
         let w = spawn(s, &pz, "W", || {
             first_touch(&pool, mapleaf(2), 0).map_err(said)
@@ -1085,6 +1117,7 @@ fn t_step2_victim_case() -> Result<(), String> {
     pz.report(HookPoint::MapPhaseStarted, NO_KEY);
     pz.report(HookPoint::MapDrainWait, NO_KEY);
     let run = thread::scope(|s| -> Result<Victimized, String> {
+        let _release = ReleaseAllOnDrop(&pz);
         let x = spawn(s, &pz, "X", || {
             evict(&pool, lpid(7)).map(|_| ()).map_err(said)
         });
@@ -1203,6 +1236,7 @@ fn t_step2_source_case() -> Result<(), String> {
     pool.set_hook(Some(m4_budget(pz.hook())));
     pz.pause_at(HookPoint::MapSourceFrame, mapleaf(3));
     let r_c = thread::scope(|s| -> Result<Result<ImageMapRoot, String>, String> {
+        let _release = ReleaseAllOnDrop(&pz);
         let c = spawn(s, &pz, "C", || s1_checkpoint(&pool).map_err(said));
         let first = pz.next_event();
         if !arrived(&first, HookPoint::MapSourceFrame, mapleaf(3)) {
@@ -1430,6 +1464,7 @@ fn t_step2_adoption_case() -> Result<(), String> {
     pool.set_hook(Some(both(pz.hook(), hook)));
     pz.pause_at(HookPoint::Step2Picked, lpid(8));
     let run = thread::scope(|s| -> Result<Adopted, String> {
+        let _release = ReleaseAllOnDrop(&pz);
         let c = spawn(s, &pz, "C", || s1_checkpoint(&pool).map_err(said));
         let first = pz.next_event();
         if !arrived(&first, HookPoint::Step2Picked, lpid(8)) {
@@ -1658,6 +1693,7 @@ fn t_step2_stale_detach_case() -> Result<(), String> {
     pz.pause_at(HookPoint::ClaimCandidate, mapleaf(1));
     pz.pause_at(HookPoint::MapDetached, mapleaf(1));
     let run = thread::scope(|s| -> Result<StaleDetach, String> {
+        let _release = ReleaseAllOnDrop(&pz);
         // W: its first touch of MapLeaf 7 claims the oldest copy, MapLeaf
         // 1's, in frame `N`.
         let w = spawn(s, &pz, "W", || {
@@ -1859,6 +1895,7 @@ fn t_step2_stale_draw_case() -> Result<(), String> {
     pz.pause_at(HookPoint::ClaimLatched, mapleaf(1));
     pz.report(HookPoint::LatchQueued, NO_KEY);
     let run = thread::scope(|s| -> Result<StaleDraw, String> {
+        let _release = ReleaseAllOnDrop(&pz);
         // W: its first touch of MapLeaf 7 claims the oldest copy, MapLeaf
         // 1's, in frame `N`.
         let w = spawn(s, &pz, "W", || {
@@ -2588,6 +2625,7 @@ fn t_step2_take_case() -> Result<(), String> {
     pool.set_hook(Some(m4_budget(pz.hook())));
     pz.pause_at(HookPoint::MapSourceSlot, mapleaf(3));
     let run = thread::scope(|s| -> Result<Took, String> {
+        let _release = ReleaseAllOnDrop(&pz);
         // C's writes, from its first: the map phase's of MapLeafs 0–2 come
         // before its pause.
         let before = file.writes().len();
@@ -2762,6 +2800,7 @@ fn t_step2_claim_case() -> Result<(), String> {
     pz.report(HookPoint::LatchQueued, mapleaf(2));
     pz.report(HookPoint::MapBuilt, mapleaf(2));
     let run = thread::scope(|s| -> Result<ClaimRun, String> {
+        let _release = ReleaseAllOnDrop(&pz);
         let c = spawn(s, &pz, "C", || s1_checkpoint(&pool).map_err(said));
         let first = pz.next_event();
         if !arrived(&first, HookPoint::MapPhaseStarted, NO_KEY) {
@@ -2952,6 +2991,7 @@ fn drain_lpid_case() -> Result<(), String> {
     pz.report(HookPoint::MapPhaseStarted, NO_KEY);
     pz.report(HookPoint::MapDrainWait, NO_KEY);
     let (events, r_w, r_c) = thread::scope(|s| -> Result<_, String> {
+        let _release = ReleaseAllOnDrop(&pz);
         let w = spawn(s, &pz, "W", || {
             first_touch(&pool, mapleaf(2), 0).map_err(said)
         });
@@ -3079,6 +3119,7 @@ fn drain_map_copy_case() -> Result<(), String> {
     // controller must see rather than wait for an event that never comes.
     pz.report(HookPoint::LatchQueued, mapleaf(1));
     let run = thread::scope(|s| -> Result<Drained, String> {
+        let _release = ReleaseAllOnDrop(&pz);
         let c = spawn(s, &pz, "C", || s1_checkpoint(&pool).map_err(said));
         let first = pz.next_event();
         if !arrived(&first, HookPoint::Step2CopyWrite, lpid(2)) {
@@ -3311,6 +3352,7 @@ fn record_case(order_run: bool) -> Result<(), String> {
     pz.pause_at(HookPoint::ClaimWritten, mapleaf(0));
     pz.report(HookPoint::LatchQueued, mapleaf(0));
     let run = thread::scope(|s| -> Result<RecordRun, String> {
+        let _release = ReleaseAllOnDrop(&pz);
         let c = spawn(s, &pz, "C", || s1_checkpoint(&pool).map_err(said));
         let first = pz.next_event();
         if !arrived(&first, HookPoint::MapSourceFrame, mapleaf(0)) {
@@ -3609,6 +3651,7 @@ fn t_step2_record_null_case() -> Result<(), String> {
     pz.report(HookPoint::LatchQueued, mapleaf(3));
     pz.report(HookPoint::MapSourceFrame, mapleaf(4));
     let run = thread::scope(|s| -> Result<NullRun, String> {
+        let _release = ReleaseAllOnDrop(&pz);
         let c = spawn(s, &pz, "C", || s1_checkpoint(&pool).map_err(said));
         let first = pz.next_event();
         if !arrived(&first, HookPoint::MapSourceFrame, mapleaf(3)) {
@@ -3792,6 +3835,7 @@ fn t_step2_current_home_pending_case() -> Result<(), String> {
     pz.pause_at(HookPoint::MapLeafRefSetting, mapleaf(2));
     pz.report(HookPoint::MapBuilt, mapleaf(2));
     let run = thread::scope(|s| -> Result<Pending, String> {
+        let _release = ReleaseAllOnDrop(&pz);
         let x = spawn(s, &pz, "X", || {
             evict(&pool, mapleaf(2)).map(|_| ()).map_err(said)
         });
@@ -4099,6 +4143,7 @@ fn d1_wait_reader_case() -> Result<(), String> {
     pz.report(HookPoint::LatchQueued, lpid(5));
     let (go_tx, go_rx) = mpsc::channel::<()>();
     let run = thread::scope(|s| -> Result<D1Wait, String> {
+        let _release = ReleaseAllOnDrop(&pz);
         let at = pz.clone();
         let pool_r = Arc::clone(&pool);
         let r = spawn(s, &pz, "R", move || {
@@ -4199,6 +4244,7 @@ fn d1_wait_touch_case() -> Result<(), String> {
     pz.pause_at(HookPoint::DrawCandidate, NO_KEY);
     pz.report(HookPoint::LatchQueued, lpid(5));
     let run = thread::scope(|s| -> Result<(D1Wait, Option<FrameId>), String> {
+        let _release = ReleaseAllOnDrop(&pz);
         let w = spawn(s, &pz, "W", || {
             first_touch(&pool, lpid(5), 0xB5).map_err(said)
         });
@@ -4292,6 +4338,7 @@ fn t_step2_phase_order_case() -> Result<(), String> {
     pz.report(HookPoint::LatchQueued, lpid(5));
     pz.report(HookPoint::Step2CopyWrite, lpid(5));
     let run = thread::scope(|s| -> Result<(D1Wait, bool, bool), String> {
+        let _release = ReleaseAllOnDrop(&pz);
         let w = spawn(s, &pz, "W", || {
             first_touch(&pool, lpid(5), 0xB5).map_err(said)
         });
@@ -4407,6 +4454,7 @@ fn t_step2_adopt_order_case() -> Result<(), String> {
     pool.set_hook(Some(m4_budget(pz.hook())));
     pz.pause_at(HookPoint::DirtyUnpinned, mapleaf(1));
     let run = thread::scope(|s| -> Result<AdoptOrder, String> {
+        let _release = ReleaseAllOnDrop(&pz);
         let c = spawn(s, &pz, "C", || s1_checkpoint(&pool).map_err(said));
         let first = pz.next_event();
         if !arrived(&first, HookPoint::DirtyUnpinned, mapleaf(1)) {
@@ -4540,6 +4588,7 @@ fn t_step2_copy_release_case() -> Result<(), String> {
     pz.pause_at(HookPoint::ImageAppended, lpid(1));
     pz.pause_at(HookPoint::ClaimCandidate, lpid(1));
     let run = thread::scope(|s| -> Result<CopyRelease, String> {
+        let _release = ReleaseAllOnDrop(&pz);
         let c = spawn(s, &pz, "C", || s1_checkpoint(&pool).map_err(said));
         let first = pz.next_event();
         if !arrived(&first, HookPoint::ImageAppended, lpid(1)) {
@@ -4803,6 +4852,7 @@ fn t_step2_starts_again_case() -> Result<(), String> {
     pool.set_hook(Some(both(pz.hook(), m4_budget(both(recorder1, recorder6)))));
     pz.pause_at(HookPoint::ClaimLatched, lpid(1));
     let run = thread::scope(|s| -> Result<StartsAgain, String> {
+        let _release = ReleaseAllOnDrop(&pz);
         // W1, holding no page: a claim of the only copy, released unused.
         let w1 = spawn(s, &pz, "W1", || {
             let rf = pool.reserve_acquire().map_err(said)?;
@@ -5051,6 +5101,7 @@ fn t_step2_claim_overlap_case() -> Result<(), String> {
     pz.pause_at(HookPoint::ClaimWritten, lpid(1));
     pz.pause_at(HookPoint::ClaimAppended, lpid(1));
     let run = thread::scope(|s| -> Result<Overlap, String> {
+        let _release = ReleaseAllOnDrop(&pz);
         let w = spawn(s, &pz, "W", || {
             first_touch(&pool, mapleaf(2), 0).map_err(said)
         });
