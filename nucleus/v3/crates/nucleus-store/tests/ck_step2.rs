@@ -4903,8 +4903,6 @@ fn t_step2_starts_again_case() -> Result<(), String> {
                 Event::Arrived(..) | Event::Seen(..) | Event::Done(_) => {}
             }
         }
-            }
-        }
         let r_w3 = joined(w3.join())?;
         let r_c = joined(c.join())?;
         let mut records = Vec::new();
