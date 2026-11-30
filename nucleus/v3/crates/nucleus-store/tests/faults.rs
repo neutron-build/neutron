@@ -10,8 +10,12 @@
 //! 300–600-byte values, and a `get` of an earlier entry after every second
 //! insert. The tree outgrows the pool in the second half of W, where the
 //! pool is full and most operations read a cold page or write a dirty victim.
-//! (Card A-4a-D Work 3 names 48 inserts; they make no device call in this
-//! build, since 17 pages and 5 MapLeafs all stay resident in 34 frames.)
+//! W is card A-4a-D Work 3's workload with four times its inserts. The
+//! card's own W (48 inserts; `card_workload`) reaches height 3 there too, but
+//! makes no device call in this build: its 17 pages and 5 MapLeafs all stay
+//! resident in 34 frames, so `R = Wc = 0` and a sweep over it would be
+//! empty. Every sweep first runs the card's W and asserts the height the
+//! card asserts; this is reported to the card's author, who re-pins W.
 //! A clean run counts W's `read_at` calls `R` and `write_at` calls `Wc`. Then:
 //!
 //! - `fault_sweep_read_error`: a run of W for every `N` in `1..=R` whose
@@ -61,11 +65,16 @@ const PS: u32 = 4096;
 /// The frames of every store: `F_min(1)` at the build's height floor.
 const FRAMES: u32 = 34;
 
-/// W's inserts: card A-4a-D Work 3 names 48, which in this build make no
-/// device call at all (17 pages and 5 MapLeafs, all resident in 34 frames),
-/// so W has four times as many, the count at which the pool is full from the
-/// second half of W on and most operations there read or write.
+/// The inserts of W, the workload the sweeps run: card A-4a-D Work 3's 48
+/// make no device call at all in this build (17 pages and 5 MapLeafs, all
+/// resident in 34 frames), so W has four times as many, the count at which
+/// the pool is full from the second half of W on and most operations there
+/// read or write.
 const INSERTS: u64 = 192;
+
+/// The inserts of the card's W (card A-4a-D Work 3), whose height the card
+/// asserts and whose device calls it expects and this build does not make.
+const CARD_INSERTS: u64 = 48;
 
 /// The prefix every user key of W shares.
 const PREFIX: usize = 300;
@@ -176,14 +185,14 @@ fn answered(result: Result<Answer, StoreError>) -> Answer {
     }
 }
 
-/// W: the inserts in the generator's order, and a `get` of an entry
+/// W: `inserts` inserts in the generator's order, and a `get` of an entry
 /// inserted before it after every second insert.
-fn workload() -> Result<Vec<Op>, StoreError> {
+fn workload(inserts: u64) -> Result<Vec<Op>, StoreError> {
     let mut rng = Sm::new(SEED);
-    let mut order: Vec<u64> = (0..INSERTS).collect();
+    let mut order: Vec<u64> = (0..inserts).collect();
     shuffle(&mut order, &mut rng);
-    let mut ops: Vec<Op> = Vec::with_capacity(INSERTS as usize * 3 / 2);
-    let mut entries: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(INSERTS as usize);
+    let mut ops: Vec<Op> = Vec::with_capacity(inserts as usize * 3 / 2);
+    let mut entries: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(inserts as usize);
     for (i, n) in order.into_iter().enumerate() {
         let mut user = vec![0x41; PREFIX];
         user.extend_from_slice(&n.to_be_bytes());
@@ -490,6 +499,25 @@ fn read_fault_in_get(
     intact(run, model)
 }
 
+/// The card's W (card A-4a-D Work 3: 48 inserts) on a clean run: every op
+/// answered as the model says, the end-of-run oracle holds, and the tree is
+/// three levels high, the height the card asserts (a build that gives
+/// another height is the card's ESCALATE). The card also expects this W to
+/// evict on most ops; in this build it makes no device call, which is
+/// reported to the card's author, and is why the sweeps run on their own W.
+fn card_workload() -> Result<(), String> {
+    let ops = workload(CARD_INSERTS).map_err(said)?;
+    let model = model_of(&ops);
+    let clean = clean(&ops, &model).map_err(|e| format!("the card's W: {e}"))?;
+    if clean.height != 3 {
+        return Err(format!(
+            "the card's W grows a tree {} levels high, where the card asserts 3",
+            clean.height
+        ));
+    }
+    Ok(())
+}
+
 /// The sweep of a fault on W's `n`-th `read_at` for every `n` in `1..=R`: a
 /// failed read (58030), or a read whose byte 100 is flipped (XX001).
 fn sweep_reads(
@@ -497,6 +525,7 @@ fn sweep_reads(
     model: &BTreeMap<Vec<u8>, Vec<u8>>,
     corrupt: bool,
 ) -> Result<(), String> {
+    card_workload()?;
     let clean = clean(ops, model)?;
     let (reads, _) = clean_shape(&clean, ops)?;
     let (class, text, what) = if corrupt {
@@ -529,6 +558,7 @@ fn sweep_reads(
 /// The sweep of a fault on W's `n`-th `write_at` for every `n` in `1..=Wc`:
 /// a failed write, wherever it lands.
 fn sweep_writes(ops: &[Op], model: &BTreeMap<Vec<u8>, Vec<u8>>) -> Result<(), String> {
+    card_workload()?;
     let clean = clean(ops, model)?;
     let (_, writes) = clean_shape(&clean, ops)?;
     for n in 1..=writes {
@@ -548,7 +578,7 @@ fn sweep_writes(ops: &[Op], model: &BTreeMap<Vec<u8>, Vec<u8>>) -> Result<(), St
 /// RESTART-ERR-NO-POISON and READ-POISONS.
 #[test]
 fn fault_sweep_read_error() {
-    let ops = workload().expect("W");
+    let ops = workload(INSERTS).expect("W");
     let model = model_of(&ops);
     sweep_reads(&ops, &model, false).expect("the read-error sweep");
 }
@@ -558,7 +588,7 @@ fn fault_sweep_read_error() {
 /// XX001. Mutant READ-POISONS.
 #[test]
 fn fault_sweep_read_corrupt() {
-    let ops = workload().expect("W");
+    let ops = workload(INSERTS).expect("W");
     let model = model_of(&ops);
     sweep_reads(&ops, &model, true).expect("the read-corrupt sweep");
 }
@@ -567,7 +597,7 @@ fn fault_sweep_read_corrupt() {
 /// run whose `N`-th `write_at` fails. Mutant EVICT-WRITE-ERR-UNMARKED.
 #[test]
 fn fault_sweep_write_error() {
-    let ops = workload().expect("W");
+    let ops = workload(INSERTS).expect("W");
     let model = model_of(&ops);
     sweep_writes(&ops, &model).expect("the write-error sweep");
 }

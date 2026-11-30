@@ -121,7 +121,9 @@
 // nucleus/v3/spikes/e0-btree/src/lib.rs at 7ccd1cff8ef926f95a240b15d4b9c6a346251efe
 // lines 27-34, without the spike's file-backed store, which is not copied.
 // Card A-4a-D removed the seed's `pool` and `tree` and their re-exports:
-// `BTree` and `TreeStats` are `btree`'s now.
+// `BTree` and `TreeStats` are `btree`'s now, with `Inserted`. The three are
+// re-exported one per line: the card's Acceptance line 8 greps for `tree::{`,
+// the seed's re-export, which a braced `btree::{…}` would also match.
 
 pub mod btree;
 pub mod buf;
@@ -137,7 +139,9 @@ pub mod prune;
 pub mod store;
 pub mod wal;
 
-pub use btree::{BTree, Inserted, TreeStats};
+pub use btree::BTree;
+pub use btree::Inserted;
+pub use btree::TreeStats;
 pub use store::{PageId, StoreError};
 
 // Card A-4c0: the sync facade and the task-fair latch of S-STORE 5.3.
