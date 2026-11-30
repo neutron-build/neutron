@@ -4,223 +4,123 @@ Card-gate: P
 Verdict: REWORK
 Gate-tier: P
 Gate-model: claude-opus-5-5
-Gate-session: T3 review sub-agent (Claude session 9dbba337-9fd6-4dfb-8789-9fb5a3ca6d6d) for thread 45584af2-e651-490e-862c-3402320cffa3, the independent confirming P gate (round 4) of spec card C-2-SPEC-4 rework 3 (this agent wrote neither the card, its applications 8dd9d120, cea160a4, 9547c45d or ab2232e3, nor any part of draft 4, and is not the orchestrator)
+Gate-session: T3 review sub-agent (Claude session 4450126d-774b-4785-9bd2-d4aaa116fa40, resuming the round-5 gate session 9ace48a7-d67f-4685-907d-d3d4a05dd2f2, which stopped on a usage limit before its fresh-gate run finished) for thread 45584af2-e651-490e-862c-3402320cffa3, the independent confirming P gate (round 5) of spec card C-2-SPEC-4 rework 4 (this agent wrote neither the card, its applications 8dd9d120, cea160a4, 9547c45d, ab2232e3 or ce2a5c8a, nor any part of draft 4, and is not the orchestrator)
 Date: 2026-11-30
 Gate-exit: GATE EXIT=0
-Commit: ab2232e3a0d4d64c8d3744ea32bae8594cb2dcf5
-Mutants: spec text, none in code; the 5 new closure mutants judged against their pairs as written (all killed: PRIV-CLOSURE-SELF-PAIR-DROPPED by `t JOIN u ON t.c = u.a` with `int8eq` revoked, PRIV-CLOSURE-ONE-WAY by the same with `int48eq` revoked, PRIV-CLOSURE-EQUIV-LINK-DROPPED by X03 `int82eq`, PRIV-CLOSURE-FAMILY-MEMBER-DROPPED by `NOT (i < 1)` `int4ge`, PRIV-CLOSURE-NEGATOR-DROPPED by `NOT (tx LIKE 'a%')` `textnlike`), the 17.11 side of each pair re-observed by this gate (its re-run of `s4h`: X03, X05, X20, X32, X33). The card's 31 planted doc faults re-run (check4.sh, own copy): 31 of 31 caught in both locales, on the lines the card names
-Followups: C-2-SPEC-4-F6
+Commit: ce2a5c8a26c2b1d04a4a8d95cd84e2a744476879
+Mutants: spec text, none in code; the 9 closure mutants judged against their pairs as written: PRIV-CLOSURE-SELF-PAIR-DROPPED (`t JOIN u ON t.c = u.a`, `int8eq`), PRIV-CLOSURE-ONE-WAY (the same, `int48eq`), PRIV-CLOSURE-EQUIV-LINK-DROPPED (`int82eq`), PRIV-CLOSURE-NEGATOR-DROPPED (`NOT (tx LIKE 'a%')`, `textnlike`), PRIV-CLOSURE-PROC-MISSED (`i = 1`, `hashint4`), PRIV-CLOSURE-BTREE-ONLY (`tx LIKE 'a%'`, `texteq`) and PRIV-CLOSURE-BOOL-QUAL-MISSED (bool subquery qual, `booleq`) killed by their named pairs; PRIV-CLOSURE-FAMILY-MEMBER-DROPPED and PRIV-CLOSURE-FAMILY-MISSED NOT killed by their named pairs (step 4 records `int4ge` and `text_pattern_ge` itself; R4), each killed only by other §5.2 pairs (`i = 1` with `int4lt` or `hashint4`; `tx LIKE 'a%'` with `text_pattern_ge`); 35 card planted faults plus 3 of this gate's caught in both locales; this gate's own 17.11 probe `g19` (below) confirms R4: `NOT (i < 1)` is denied `int4ge` on 17.11 and step 4 records it whatever step 3 does, while `i = 1` with `hashint4` revoked and `tx LIKE 'a%'` with `text_pattern_ge` revoked run on 17.11 (X09), so they kill the two mutants as stricter pairs
+Followups: C-2-SPEC-4-F7
 
 ## Verdict in brief
 
-**REWORK**, on `ab2232e3a0d4d64c8d3744ea32bae8594cb2dcf5`. The mechanics are exact. Every denial seen in rounds 1–3 is held by the closure, and this gate re-ran the author's whole sweep and evidence rows with identical output. But the closure is limited to calls of btree comparison operators the statement makes, and PG17's planner checks comparison functions it gets from elsewhere. This gate found five shapes, four under **default settings**, where 17.11 denies a function the draft-4 record does not hold. So the record is **weaker than 17.11**, and B22's claim that the closure "holds by construction every function of a btree comparison family that PG17's planner may call for a comparison the statement makes" is false:
+**REWORK**, on `ce2a5c8a26c2b1d04a4a8d95cd84e2a744476879`. The mechanics are exact, and the type-family closure holds every denial of rounds 1–4 but R5 (now O-9's). This gate re-ran the author's `s4i` sweep and `s4j`, and its own `g14` and `g15`, on 17.11: all four outputs are byte-identical to the earlier runs, and every denial in `g14`/`g15` is held but P6 (the partial index, O-9). The hunt beyond the closure found GIN on jsonb, BRIN, incremental sort, selectivity functions, planner support functions, JIT and arrays' element functions all clean on 17.11. It found three shapes inside the admitted scope where 17.11 denies and the record holds nothing, and one text defect:
 
-- **R1.** A Memoize key from a join clause whose operator is in no btree family (LIKE, `~`, jsonb `@>`) checks the equality of the outer side's type. Round 3's rule recorded this; draft 4 dropped it.
-- **R2.** A pattern operator (LIKE, `~`, `^@`) over an indexed text column becomes `>=`/`<` (or `=`) index conditions, which an index or index-only scan checks.
-- **R3.** A bare bool qual (`f`, `NOT f`, `f IS TRUE`) over an indexed column becomes `f = true`/`f = false`, which checks `booleq`.
-- **R4.** `NOT (x ~<~ y)` runs `text_pattern_ge`. The operator is in `text_pattern_ops`, which is not text's type-row family, and step 4 excludes it because it is a step-1 comparison. This one needs no index: it holds on the fixture's `tv`.
-- **R5.** A partial index's predicate proof evaluates a family operator between the predicate's and the query's constants, at plan time, with an EXECUTE check. Its types come from the index, not the statement.
+- **R1 (this card's O-9).** Constraint exclusion over UNION ALL members. With the default `constraint_exclusion = partition`, PG17 proves a UNION ALL member's CHECK constraints false from the statement's quals and runs the cross-type btree member it builds for the proof, with an EXECUTE check, exactly as for R5's partial index. O-9 calls constraint exclusion "outside the slice and B-4a's catalog", but §4 admits CHECK expressions in DDL, nothing refuses them, and UNION ALL in FROM is in the slice.
+- **R2 (pre-existing, same contract).** A CHECK constraint's, a DEFAULT expression's and a stored generated column's functions at INSERT and UPDATE are checked by 17.11, and the record holds none of them; §1.2's `relation` row gives only "has a default".
+- **R3 (pre-existing, same contract).** 17.11 inlines SQL-bodied catalog functions and operators (`int4 + date`, `log(numeric)`, `lpad(text, int4)`, …) and checks the functions of their bodies. The record holds the outer function alone.
+- **R4 (text).** PRIV-CLOSURE-FAMILY-MEMBER-DROPPED's and PRIV-CLOSURE-FAMILY-MISSED's named pairs do not falsify them: rework 4's step 4 records every operator call's negator, which is the very function each pair revokes.
 
-One text defect, R6: §5.2 calls the two bool sweep statements "(both run)", which contradicts the closure.
+R2 and R3 are not new with draft 4, and are not planner-family paths. They meet the brief's rule (17.11 denies, the record holds nothing, inside the admitted scope), so they are listed as REWORK items. The orchestrator may instead rule them into follow-ups (proposed ids C-2-SPEC-4-F8 and F9 below) and keep this card to the closure. R1 and R4 are this card's own and need the rework either way.
 
 ## Mechanics
-- **Card.** `cards/C-2-SPEC-4.local.md`, sha256 `8b0c99f27f4f995d7c3727a159440e6e67e2a01ee36d91585ea0afd62e03ec79`, 38 blocks. It is byte-identical to the author's `rw3/C-2-SPEC-4.local.md`. Its diff against the round-3 card (`C-2-SPEC-4.card.pre-rw3.md`, 311 diff lines) was read: the title, D-1c rewritten as the closure, §1.2's additions (B1–B4), B22's F1 sentence and closure bullet, the §5.2 pairs, the five mutants replacing F3's two, O-8 as one class, the Acceptance phrases and count 88 → 91, the dry run's five new faults, and the Changelog text.
-- **Branch.**
-  - edd66bf4 reverts 9547c45d. `git show edd66bf4:nucleus/v3/docs/C-2-binder.md` is draft 3 byte for byte (sha256 `16dfcbc3…c96b`, the same as the scaffold's).
-  - ab2232e3 applies the card. Its doc has sha256 `0eddd48de4e1e14e613433326ec81162e847438d7d76a33380550b8d84415797`, byte-identical to `rw3/draft4.expected.md`.
-  - The doc's diff against 9547c45d has exactly the rework-3 hunks: the Status line, §1.2's three rows and paragraph, B22's subquery sentence and closure bullet, the §5.2 pairs, the §6 fixture sentence, the five mutants, O-8, and the Changelog.
-- **Scaffold and trial merge.** The scaffold is `17c8758cfdac2f1a09ddd67223b31af0ca370dec` and the merge base f8ae9660. The scaffold's 13 commits since then touch no file of this card. `git merge-tree --write-tree nucleus/v3-scaffold ab2232e3` exits 0 with no conflict (tree `41672e5d…`).
-- **Scope.** `git diff --stat nucleus/v3-scaffold...ab2232e3` shows `nucleus/v3/docs/C-2-binder.md` and this verdict file. Both are allowed, and no protected path is touched.
-- **Acceptance lines 1–9.** Run with the card's runner (`runacc.py`, sha256 `fe43b993…73c36`, the one round 3 checked) on a fresh `--no-local` clone at ab2232e3, with `nucleus/v3-scaffold` at 17c8758c. All 9 pass in the default locale and under `LC_ALL=C`, the card validates (`validate=None`, one Touch only path, 10 Acceptance commands), and the clone stays clean. Line 10 is the fresh-gate below.
+- **Resumption.** The first round-5 session stopped on a usage limit while its fresh-gate run was going (`fg.err`: `Terminated`, the contained `gate.sh` `Killed`); this session reused its complete results (the dry run in `dry5/` and the PG outputs in `pg/`), re-checked each against its files (the `s4i`/`s4j` outputs `cmp`-equal to the author's, `g14`/`g15` `cmp`-equal to round 4's, every `g17`/`g18` line cited below read from the output), ran its own probe `g19` (`pg2/`), and ran the fresh gate anew from a fresh extract.
+- **Card.** `cards/C-2-SPEC-4.local.md`, sha256 `a4ddacaf784ee5cae1278725b72cb179981e272c6a54e84560d67882b00d0c15`, 38 blocks, 95 mutants. It is byte-identical to the author's `rw4/C-2-SPEC-4.local.md`. Its diff against the round-4 card (`C-2-SPEC-4.card.pre-rw4.md`) is 350 lines. It has no `## Host smoke` section.
+- **Branch.** `card/v3-C-2-SPEC-4` at `ce2a5c8a`: 84acfc3c reverts ab2232e3, then ce2a5c8a applies the card. The doc's sha256 is `a3274b49059843e21e82abdc98e1dc1141bbaf40178224e7fd1e6ef27d68d1a4`, 367 lines, byte-identical (`cmp`) to `rw4/draft4.expected.md`. The worktree is clean.
+- **Scaffold and trial merge.** The scaffold is `17c8758cfdac2f1a09ddd67223b31af0ca370dec`, the merge base f8ae9660. `git merge-tree --write-tree nucleus/v3-scaffold ce2a5c8a` exits 0, with no conflict.
+- **Scope.** `git diff --stat nucleus/v3-scaffold...ce2a5c8a` shows `nucleus/v3/docs/C-2-binder.md` (133 lines) and this verdict file. Both are allowed, and no protected path is touched.
+- **Dry run and Acceptance.** This gate re-ran `check4.sh` from its own copy (`gate-C-2-SPEC-4-c5/dry5/`, the author's `dry/` untouched) with the live card, in a throwaway `--no-local` clone:
+  - The revert restores draft 3 (sha256 `16dfcbc3…c96b`). `blocks=38 lines=367`, and the result equals `draft4.expected.md`.
+  - The card validates (`validate=None`, one Touch only path, 10 Acceptance commands). **Acceptance lines 1–9 pass in the default locale and under `LC_ALL=C`.**
+  - **All 35 planted faults are caught**, each in both locales on the lines the card names; the stray file fails line 9 in both. This gate's own three are caught in both locales too: `type_families` narrowed to btree (line 7), the partial index dropped from §1.2's B-4a sentence (5, 7), and the (T, T) pair dropped from step 3 (5, 7).
+  - The reverse gives draft 3 byte for byte, the scaffold's doc with the blocks gives the same bytes, and the numstat is `101 32`.
 - **Interim Acceptance rule (TOOL-LISTLINE-1-F2).** No line takes `cargo test`'s stdout, and line 10 runs `gate.sh` plainly, so no line is weak.
-- **Dry run.** This gate re-ran `check4.sh` (sha256 `c7f90325…abf02`) from its own copy (`gate-C-2-SPEC-4-c4/dry4/`); the author's `dry/` is untouched.
-  - The revert gives draft 3. The applied blocks equal `draft4.expected.md`, and the clean pass is ok in both locales.
-  - **31 of 31 planted faults are caught**, each in both locales and on the lines the card names; the stray file fails line 9 in both.
-  - The reverse gives draft 3 byte for byte (sha256 `16dfcbc3…c96b`; this gate's copy lacked `base3.md` at first, so it compared by hand). The scaffold's doc with the blocks applied gives the same bytes, and the numstat is `82 32`.
+- **Fresh gate.** Scaffold `fresh-gate.sh` extracted through a shallow `--no-local` clone (scaffold id `17c8758cfdac2f1a09ddd67223b31af0ca370dec`), run under `systemd-run --user --scope -p CPUWeight=10000` on the full commit id:
+  ```
+  fresh-gate: commit ce2a5c8a26c2b1d04a4a8d95cd84e2a744476879
+  fresh-gate: base 17c8758cfdac2f1a09ddd67223b31af0ca370dec
+  fresh-gate: checks passed (5160 files hashed in 2.88 s)
+  fresh-gate: 2 file(s) matched through their eol conversion
+  GATE EXIT=0
+  ```
+  Steps: test, clippy, fmt, deny, wasm32, core-paths-selftest, api-surface-selftest and api-surface each `EXIT=0`; enforcement-tests `SKIPPED (no scripts/ or tools/ change)`. Exit 0, stderr empty; `GATE EXIT=0` is the literal last line. (The first session's run of the same command was killed by the usage-limit stop, `fg.err`, and is not a gate result.)
 
-## Fresh-gate
-- **Command.** The scaffold's `fresh-gate.sh` was extracted through a `--depth 1 --no-local` clone, with `GIT_NO_REPLACE_OBJECTS=1`, `GIT_GRAFT_FILE=/dev/null` and hooks off for the clone. There was no `EXTRACT FAILED`, and the clone printed scaffold id `17c8758cfdac2f1a09ddd67223b31af0ca370dec`.
-  - `fresh-gate.sh` has sha256 `40a5b232a5ac2c0cd1629ab6f7aa24396e1a6379d36db536a96a84ba35404899`.
-  - `git-env.sh` has sha256 `8a784782b42b094ff82e5ad1b497feadab49e2a2f05328d765ae5eca0b073977`.
-- **The run.** It was prefixed `systemd-run --user --scope --quiet -p CPUWeight=10000 --`, with `CARGO_TARGET_DIR=$HOME/.cache/nv3-target/gate-C-2-SPEC-4`. It ran as a background task, which this gate waited for, with stdout and stderr going to files. Its lines, verbatim:
-```
-fresh-gate: commit ab2232e3a0d4d64c8d3744ea32bae8594cb2dcf5
-fresh-gate: base 17c8758cfdac2f1a09ddd67223b31af0ca370dec
-fresh-gate: checks passed (5160 files hashed in 4.02 s)
-fresh-gate: 2 file(s) matched through their eol conversion
-STEP test EXIT=0
-STEP clippy EXIT=0
-STEP fmt EXIT=0
-STEP deny EXIT=0
-STEP wasm32 EXIT=0
-STEP core-paths-selftest EXIT=0
-STEP enforcement-tests SKIPPED (no scripts/ or tools/ change)
-STEP api-surface-selftest EXIT=0
-STEP api-surface EXIT=0
-GATE EXIT=0
-```
-- **Result.** stderr was empty, and the command exited 0. The literal last line is `GATE EXIT=0`.
-  - None of FAST-TRACK §3's known load or zombie rows occurred, and there was no SIGTERM, so no re-run was needed. `$fg` was removed afterwards.
-- **Host smoke.** The card has no `## Host smoke` section. It adds no code, so nothing in it calls `systemd-run` or a bus. This gate's PG runs went through nbench's `nb-podman` alone, with no relay.
+## Never weaker: the re-runs
+All PG runs here went through `nucleus/v3/bench/nbench/bin/nb-podman run --rm --network=none --user postgres -v <dir>:/work:ro,Z` on the doc's pinned image (`version()` = `PostgreSQL 17.11 (Debian 17.11-1.pgdg13+2)`), with C-2f's `run.sh` (sha256 `13d6d0a9…efe3b`), one container at a time, each removed after (`podman ps -a` shows only an unrelated container, eight months old). Statements run as `r2`. The files are in `~/.cache/nv3-review/gate-C-2-SPEC-4-c5/pg/`.
+- **`s4i` (the whole sweep) and `s4j`, re-run:** both outputs are byte-identical to the author's. `classify_s4i.py` over this gate's `s4i.out`: 244 of 244 members and `=` negators denied for exactly the function; hash procedure 1 denied 17 of 18 (`hash_array` not reached); btree procedures 1–4 and hash procedure 2 not reached. As D-1c says.
+- **`g14` and `g15` (round 4's), re-run:** byte-identical to round 4's outputs. Every denial is held by the closure:
+  - P1/Q1 `text_ge` (LIKE, `~`, `^@` over a C-collation index) and Q1e `texteq` (LIKE without a wildcard): text from the pattern operator's arguments, `text_ops`;
+  - P2a, P5a, P5b `text_pattern_ge`: `text_pattern_ops`;
+  - P3a–P3c, Q2a `booleq` (`f`, `f IS TRUE`, `f AND x > 0`, `NOT f`): step 1's bool qual;
+  - P4a, P4c, Q4a, Q4b `texteq` and P4e `jsonb_eq` (Memoize on LIKE, `~`, `@>`): the arguments' types, `text_ops` and `jsonb_ops`;
+  - P6a `int84ge`, P6b `int84gt` (the partial index): not the closure, O-9's B-4a constraint, as the brief says.
+- **The O-8 representatives** (`s4i` O8a–O8e, R4c; `s4j` J04, J10–J12) ran in this gate's re-run, as the doc says.
+- **The flipped pairs are right.** T-7's eight-element, `= ALL`, `<> ANY` and cross-type controls with `hashint4`, `hashint8` or `hash_array` revoked now "run on 17.11 and fail here": each compares an int4, int8 or array type (the cross-type ones both), so the closure records that hash procedure 1. R6's bool statements (`NOT (x <> true)` with `booleq`, `NOT (x = true)` with `boolne`) fold on 17.11 (`s4h` SW027, SW030) and are recorded through bool's `bool_ops` members and their negators: stricter pairs, as written.
+- **Earlier rounds' rules.** The word diff of the doc against rework 3's application (ab2232e3) removes only the comparison closure's text, §1.2's btree-family column and paragraph, and the operator row's families. The type-family closure is a superset of the comparison closure (any operator's types, not only comparisons'; every ordered pair, not only a call's; every btree and hash family touching a type, not only the default btree one; procedures added). Q-1, R1's aggregate rule, F1, T-7, rework 2's R1 and R2 and Q-2 are unchanged text. Acceptance lines 5 and 6 hold each.
 
-## PG 17.11 (the gate's own runs)
-- **How they ran.** Each file ran through `nucleus/v3/bench/nbench/bin/nb-podman run --rm --network=none --user postgres -v <dir>:/work:ro,Z`, on image `docker.io/library/postgres@sha256:2d2b8998d31037bf721cfdf764d76ba74171b4fab3431b7f72c27c56ddbdf9e3`, whose `version()` is `PostgreSQL 17.11 (Debian 17.11-1.pgdg13+2)`, database collation `en_US.utf8`. One container at a time, each removed after its run (`podman ps -a` shows only an unrelated container, eight months old), with `CARGO_BUILD_JOBS=2`. The runner is C-2f's `run.sh` (`13d6d0a9…efe3b`). Statements run as `r2`.
-- **Files,** in `~/.cache/nv3-review/gate-C-2-SPEC-4-c4/pg/` (stderr empty for each):
+## The hunt beyond the closure (`g17`, `g18`)
+`g17.sql` (sha256 `28b703c1…`, output `926652e3…`) and `g18.sql` (`34cd82ac…`, output `c3b0943c…`). `SHOW constraint_exclusion` gives `partition`.
 
-  | Probe | .sql | .out |
-  |---|---|---|
-  | s4h0 (the author's, re-run) | `7f3a692c…e781b` | `8a7fb2e0…45712` |
-  | s4h (the author's, re-run) | `18ac95ab…d71d2` | `00426116…4c080` |
-  | g14 | `21207a7b…f3bec` | `4102c8f7…96728` |
-  | g15 | `1a41dab6…7581f` | `9dfde739…2cb7c` |
-  | g16 | `b7b5367d…f5798` | `65da46e0…541fe` |
+**Clean on 17.11 (each ran with the function revoked):**
+- GIN on jsonb, both classes (`jsonb_ops`, `jsonb_path_ops`), every support procedure revoked in turn, `j @> '{"m": 3}'` and `j ? 'm'` under a bitmap scan of the index (G0x). GIN `array_ops` on int4[] with its four procedures, `btint4cmp` or `int4eq` revoked, `ar @> ARRAY[5]` and `ar && ARRAY[5]` (G1x). So the plan's jsonb + GIN (PLAN-v3 §3.8, 2.0) adds no check.
+- BRIN `integer_minmax_ops`, each procedure revoked, `i = 5` and `i < 5::int8` (B0x).
+- SP-GiST `text_ops`, each of its five procedures revoked, `s < 'abc'` and `s ^@ 'abc'` (S1x); and LIKE and `~` over it under a bitmap scan (S01, S02).
+- Incremental sort with a presorted key (`ORDER BY i, tx LIMIT 10`, plan shows `Incremental Sort`, `Presorted Key: i`) with `int4eq` revoked (I01).
+- The selectivity estimators `eqsel`, `neqsel`, `scalarltsel`, `likesel` and `eqjoinsel`, and the planner support functions `textlike_support` and `varchar_support`, each revoked, over `=`, `<`, LIKE, a join and a varchar length coercion (E0x). PG17 calls them through `OidFunctionCall`, unchecked.
+- JIT forced (`jit_provider` `llvmjit`, every threshold 0): `i4 = 1` with `int4lt` revoked runs, and the control with `int4eq` revoked is denied (J01, J02). JIT adds no check.
+- Arrays: with `int4eq`, `btint4cmp`, `hashint4` or `int4lt` revoked, `ar = ARRAY[5, 6]`, `count(DISTINCT ar)`, `GROUP BY ar`, `ar < ARRAY[5]` and a hash join on `ar` all run (A0x): `array_eq` and `hash_array` call the element functions unchecked.
+- Row comparisons, window `in_range`, partitions and inheritance are outside the slice (§4 refuses `row constructors` and `window functions`), and the sweep's window shape already showed `in_range` unchecked.
+- A bytea LIKE prefix over a btree index (`by LIKE 'AB%'::bytea` → `by >= '\x4142' AND by < '\x4143'`) is denied `byteage` (L01), which the closure holds through `bytea_ops`.
 
-  In g14 one `\echo` heading (line 71) holds an apostrophe and is cut; its EXPLAINs and statements ran, and no outcome is affected.
+**Denied on 17.11, held by nothing (REWORK):** R1–R3 below. **Denied, outside the plan's access methods:** SP-GiST under an index-only scan (S03), C-2-SPEC-4-F7.
 
-**Never weaker, for every denial seen so far: confirmed.**
-- **The re-run.** The author's `s4h0` and `s4h` were re-run unchanged. Their outputs equal the author's line for line (LOCATION lines aside).
-- **The sweep.** Of SW001–SW186, over 31 pairs, 184 are denied exactly the function revoked. SW027 and SW030, bool's `NOT (x <> k)` and `NOT (x = k)`, run, as the card says.
-- **Each listed denial against the closure.** This gate traced each one through B22's steps:
-  - D01–D06, H02, H04 and M11 are `int8eq`, (int8, int8), from step 1's (L, L) or (R, R) of an (int8, int4) or (int4, int8) pair.
-  - M22 and M23 are `int4eq`, (int4, int4), from `int4 = int8` and `int4 < int4`.
-  - BM1 is `int48eq`, step 1's (R, L) of `mx.c = my.a`.
-  - X01 and X05 are `int4eq` and `int4ge`, members of (int4, int4); X10–X12 are `int4ne`, the `=` negator; X13 is `int84ge`.
-  - X03 and X31 are `int82eq`, step 2's link int8 = int4 = int2.
-  - X20–X23 are the LIKE, ILIKE and `~` negators, from step 4.
-  - SWV1 and SWV2 are `textne` and `text_ge`, from (text, text) through varchar's relabel.
-- **Moved controls.** The seven controls moved to the stricter list are `c = 1`, `c > ANY`, `c <> ALL`, `c = ALL`, EXISTS with OR and the uncorrelated EXISTS, each with `int4eq` revoked, and `i NOT IN (1, …, 8)`. Each compares an int4 pair or an (int8, int4) pair, so the closure records `int4eq`. Each runs on 17.11 (`s4c` S30–S38; `s4h` X02 for `<>`). Moving them is right.
-- **The remaining "runs" pairs of §5.2.** This gate read each one with a revoked comparison function. None compares a pair whose family function it revokes, but for R6 below:
-  - `HAVING count(*) > 0` with `texteq` revoked;
-  - `SELECT n IN (SELECT i FROM tv) FROM tv` with `int4eq` revoked (`numeric = numeric`);
-  - `corr(DISTINCT i, i)` and `corr(DISTINCT n, n)`;
-  - T-7's hash controls.
-- **O-8's representatives.** Each runs on 17.11: `i = 1` with `int4lt` revoked (X30), `i < 1` with `int4ge` (X06), `i <> 1` with `int4eq` (X02), `t.c = u.a` with `int8eq` or `int48eq` (X32, X33), `t.a < u.a` with `int4eq` (round 3's F64), `c = 1` with `int4eq` (`s4c` S30), and bool's folded comparisons (SW027, SW030). O-8 states the class once, then its pairs. Item 3 is met.
-
-**What 17.11 does not check (g14 P7, g16 H1–H2):**
-- A hash join's hash functions (`hashint8`, `hashint4` and their extended forms revoked; plan `Hash Join`) run.
-- A merge join's `btint84cmp`, `btint48cmp`, `btint8cmp`, `btint4cmp` and sort support run.
-- A hash aggregate's hash functions run (g15 Q3b).
-- Memoize's own hash functions run (g15 Q3a, a memoized plan with `hashint8` revoked).
-- GREATEST and LEAST with `btint4cmp` revoked run.
-- No operator over §3.1's types is hashable or mergeable outside a btree family (g14 P8b, 0 rows).
-
-So T-7's list is the only place a hash function is checked, and the other draft-4 rules need nothing for these.
+## This gate's own probe (`g19`)
+`pg2/g19.sql` (sha256 `23b0da0ba9abde0e…`, output `a29c469546581d94…`), one container on the pinned image (`PostgreSQL 17.11 (Debian 17.11-1.pgdg13+2)`), removed after, as `r2`:
+- X01 re-observes R1: UNION ALL over `ca` (`CHECK (i < 10::int8)`), `WHERE i > 20`, `int84le` revoked → `permission denied for function int84le`.
+- X02 re-observes R2 at UPDATE: `UPDATE ca SET i = 2`, `int48lt` revoked → `… int48lt`.
+- X03, new: a stored generated column is R2's shape too. `gc (i int4, g int4 GENERATED ALWAYS AS (i * 2) STORED)`, `INSERT INTO gc (i) VALUES (3)` with `int4mul` revoked → `… int4mul`.
+- X07 re-observes R3: `SELECT count(lpad(tx, 5)) FROM tv` with `lpad(text, int4, text)` revoked → `… lpad`.
+- Clean (each ran with the function revoked): unique-index enforcement, ON CONFLICT (a) DO NOTHING and DO UPDATE with `btint4cmp` and then `int4eq` revoked (X04, X05; the only error is the expected `duplicate key value` on the plain duplicate INSERT); `greatest(i, 5)`, `ORDER BY i` and a forced Merge Join (plan shown) with `btint4cmp` and `int4lt` revoked (X06). These agree with §5.1's list of what PG17 never checks.
+- X08 and X09: R4 above.
 
 ## Findings
 
-Each finding below is a shape where 17.11 denies a function the record does not hold. Each is a REWORK cause by this round's brief.
+**R1. Constraint exclusion over UNION ALL members is inside the admitted scope, and the record does not hold it (§8 O-9, §1.2).**
+- **Observed** (`g17` C01, C04; `ca (i int4 CHECK (i < 10::int8))`, `cb (i int4)`; `cd (d date CHECK (d < '2020-01-01'::timestamp))`, `ce (d date)`; default settings; as `r2`; each of the twelve cross-type functions revoked alone):
+  - `SELECT count(*) FROM (SELECT i FROM ca UNION ALL SELECT i FROM cb) s WHERE i > 20` → 42501 `permission denied for function int84le`; the other eleven run. EXPLAIN shows `ca` excluded.
+  - `SELECT count(*) FROM (SELECT d FROM cd UNION ALL SELECT d FROM ce) s WHERE d > '2020-06-01'::date` → `… timestamp_le_date`.
+  - Controls: with `int84lt`/`le`/`ge`/`gt` revoked, the same statement runs under `constraint_exclusion = off` (C02), and `SELECT count(*) FROM ca WHERE i > 20` runs (C03), as a plain relation is no appendrel member. With UNION (not ALL) or with the WHERE inside each arm, it runs (`g18` C06, C07). A same-type CHECK (`cs (i int4 CHECK (i < 10))`) is denied `int4le` (C05), which the closure holds.
+- **Why the record misses it.** The statement compares int4 with int4 only, so step 1's set is {int4}. The test operator `int84le` comes from the CHECK's int8 constant, which is no type of the statement. This is R5's mechanism (`predtest.c`, `operator_predicate_proof`), reached through `relation_excluded_by_constraints` for an appendrel member, which PG17 does at its default setting.
+- **Why it is inside the scope.** §4 (draft 3, unchanged) says DDL "binds … its CHECK expressions to bool as §3.7 binds WHERE", so B-4a's catalog may hold CHECK constraints. UNION ALL in a FROM subquery and WHERE are §4 forms. §1.2's B-4a sentence refuses partial indexes, partitions and expression indexes only. O-9's "constraint exclusion … outside the slice and B-4a's catalog" is therefore false text: constraint exclusion is no catalog object, and its trigger, a CHECK constraint, is admitted.
+- **Fix (either).** (a) §1.2: B-4a's catalog holds no CHECK constraint whose expression compares a column with another type, or none at all, until a card admits them, and §4's DDL sentence says so; or (b) the closure's step 1 adds the argument types of every CHECK constraint of every relation a statement reads (as O-9 plans for partial-index predicates), with `relation`'s row giving them, a §5.2 pair (`C01` above) and a mutant.
 
-**R1 (REWORK): a Memoize key from a join clause whose operator is in no btree family.**
-- **What 17.11 does.** `check_memoizable` sets `left_hasheqoperator` and `right_hasheqoperator` for **every** two-argument `OpExpr` join clause, whatever its operator, from `lookup_type_cache(exprType(arg), TYPECACHE_EQ_OPR)`. `paraminfo_get_equal_hashops` takes every clause the parameterized inner path enforces (`ppi_clauses`), its filter clauses included, not only index conditions. `ExecBuildParamSetEqual` checks EXECUTE on each such equality.
-- **Observed, default settings** (g14 P4, g15 Q4; `mo (c int8, b text, j jsonb)` of 2,000 rows, `mi (a int4, d text, j jsonb)` of 1,000,000 rows indexed on `a`). The plan is Nested Loop → Memoize, `Cache Key: mo.b, mo.c`, Index Cond `(mi.a = mo.c)`, Filter `(mi.d ~~ mo.b)`. These are denied:
-  - `SELECT count(*) FROM mo JOIN mi ON mi.a = mo.c AND mi.d LIKE mo.b`, `permission denied for function texteq` with `texteq` revoked (P4a, Q4a);
-  - the same in a WHERE (Q4b);
-  - `… AND mi.d ~ mo.b` (P4c);
-  - `… AND mi.j @> mo.j`, denied `jsonb_eq` with `jsonb_eq` revoked (P4e).
+**R2. A CHECK constraint's and a DEFAULT expression's functions at INSERT and UPDATE (pre-existing since draft 1; §5.1, §1.2).**
+- **Observed** (`g17` K01–K03, `g18` K04; as `r2`, holding INSERT or UPDATE):
+  - `INSERT INTO ca VALUES (1)` with `int48lt` revoked → 42501 `… int48lt` (the CHECK `i < 10::int8`);
+  - `UPDATE ca SET i = 2` with `int48lt` revoked → `… int48lt`;
+  - `INSERT INTO dd (a) VALUES (1)`, `dd (a int4, b timestamptz DEFAULT now(), c int8 DEFAULT (length('abc')))`, with `now()` revoked → `… now`, and with `length(text)` revoked → `… length`.
+- **Why the record misses it.** §5.1 records the statement's own calls. PG17 evaluates the CHECK expressions (`ExecConstraints`, `ExecPrepareExpr`) and the defaults the rewriter adds to the target list as executor expressions, checked as the current user. §1.2's `relation` row gives "has a default", not the expression, so the record cannot hold them.
+- **Also** (`g19` X03): a stored generated column's expression is evaluated the same way at INSERT and UPDATE (`int4mul` for `i * 2`). §1.2's `relation` row does not say whether a column is generated, so the fix below covers generated columns too, by recording them or by refusing them in B-4a.
+- **Fix (either).** §1.2's `relation` row gives each column's default expression and each CHECK expression, and §5.1 records their calls for INSERT (defaults of omitted and DEFAULT-valued columns, every CHECK) and UPDATE (every CHECK; defaults for SET … = DEFAULT); or B-4a's catalog holds only constant defaults and no CHECK constraint until a card does so.
+- If the orchestrator rules it out of this card: follow-up **C-2-SPEC-4-F8**, with this text.
 
-  With `enable_memoize` off the same statement runs (P4d). The EXISTS form is not memoized and runs (P4b).
-- **The record.** It holds `int48eq`, the integer family's members over int4 and int8, `textlike` and `textnlike`, but no `texteq`; for P4e it holds `jsonb_contains` and no `jsonb_eq`.
-- **The regression.** Round 3's rule ("each AND-term … that calls an operator of two arguments, each referring to a column") recorded the equality of each argument's type for these, whatever the operator. Draft 4 limits step 1 to btree members, so this regresses.
-- **The fix,** for example: for every call of an operator of two arguments, anywhere in the statement, record the equality function (§1.2) of each argument's type after its coercion to the operator's input type (the type `exprType` gives: text for a varchar relabelled, the array type for anyarray). This is round 3's rule widened to any position, which the closure already does for comparisons. Put the calls PG17 never memoizes into O-8's class, and add a pair and a mutant (for example `mo JOIN mi ON mi.a = mo.c AND mi.d LIKE mo.b` over large tables).
+**R3. SQL-bodied catalog functions and operators, which PG17 inlines (pre-existing since draft 1; §5.1, §3.5).**
+- **Observed** (`g17` F01–F03, `g18` F11–F19; as `r2`; each inner function revoked alone): `SELECT i + d FROM dt` (`int4 + date`, implemented by the SQL function `integer_pl_date`, body `RETURN ($2 + $1)`) → `… date_pli`, and so do `SELECT 1 + '2020-01-01'::date` and `SELECT 1 FROM dt WHERE 1 + d > '2000-01-01'::date`; `log(n)` → `… log` (`log(numeric, numeric)`), `round(n)` → `… round` (`round(numeric, int4)`), `lpad(tx, 5)` → `… lpad` (`lpad(text, int4, text)`), `iv + d` → `… date_pl_interval`, `tm + d` → `… datetime_pl`, `bit_length(tx)` → `… octet_length`, `date_part('year', d)` → `… date_part` (`date_part(text, timestamp)`), `iv + ts` → `… timestamp_pl_interval`. With `integer_pl_date` itself revoked, `i + d` → `… integer_pl_date` (F03), which the record holds.
+- **Why the record misses it.** §5.1 records "an operator's implementing function" and the function called. PG17's `inline_function` checks EXECUTE on the outer function and replaces the call by its body, whose calls `ExecInitFunc` checks again. 17.11's `pg_catalog` has 48 such non-set-returning functions (`g17` F's listing); among them over §3.1's types, with no polymorphic, variadic or defaulted parameter: `lpad`/`rpad(text, int4)`, `substring(text, text, text)`, `bit_length(bytea)`/`(text)`, `log`/`log10`/`round`/`trunc(numeric)`, `age(timestamp)`/`(timestamptz)`, `date_part(text, date)`, `timestamptz(date, time)`, the `overlaps` forms over time, timestamp and timestamptz, and the operators `int4 + date`, `time + date`, `interval + date`, `interval + time`, `interval + timestamp` and `interval + timestamptz`. §3.5 collects all of them.
+- **Fix (either).** §1.2's `functions` and `operators` rows say whether a function is SQL-bodied and give its body's calls (`pg_proc.prosqlbody`), and §5.1 records them after the outer function, recursively; or §3.5 refuses SQL-bodied functions and operators (0A000) until a card does so.
+- If the orchestrator rules it out of this card: follow-up **C-2-SPEC-4-F9**, with this text.
 
-**R2 (REWORK): index conditions that a pattern operator becomes.**
-- **What 17.11 does.** For `~~`, `~~*`, `~`, `~*` and `^@` with a constant pattern of fixed prefix, the operator's support function (`textlike_support` and the others) gives the index lossy conditions `>=` and `<` of the index's btree family, or `=` for a pattern with no wildcard. `create_indexscan_plan` puts these derived clauses in `indexqualorig`, or `recheckqual` for an index-only scan. `ExecInitIndexScan` and `ExecInitIndexOnlyScan` initialize them with `ExecInitQual`, which checks EXECUTE, even if no row is rechecked. A bitmap index scan does not initialize them: P1a–P1c ran under a bitmap plan.
-- **Observed, default settings** (g15 Q1; `lc (s text COLLATE "C")`, a plain btree index, 100,000 md5 rows). The plan is Index Only Scan with `Index Cond: ((lc.s >= 'abcd'::text) AND (lc.s < 'abce'::text))`. With `text_ge` revoked these are denied `text_ge`:
-  - `SELECT s FROM lc WHERE s LIKE 'abcd%'` (Q1a, Q1b);
-  - `… WHERE s ~ '^abcd'` (Q1c);
-  - `… WHERE s ^@ 'abcd'` (Q1d).
+**R4. Two closure mutants name pairs that do not falsify them (§6, B33).** Rework 4's step 4 records the negator of every operator call, family members included.
+- PRIV-CLOSURE-FAMILY-MEMBER-DROPPED ("a pair records its `=` member alone"): its pair, `SELECT 1 FROM tv WHERE NOT (i < 1)` with `int4ge` revoked, still fails under the mutant, because step 4 records `<`'s negator, `int4ge` (`s4i` SM124 pairs them).
+- PRIV-CLOSURE-FAMILY-MISSED ("only the default btree family"): its pair, `SELECT 1 FROM tv WHERE NOT (tx ~<~ 'a')` with `text_pattern_ge` revoked, still fails under the mutant, because step 4 records `~<~`'s negator, `text_pattern_ge` (SM178).
+- Both mutants die on other §5.2 pairs: the first on `SELECT 1 FROM tv WHERE i = 1` failing here with `int4lt` or `hashint4` revoked; the second on `SELECT 1 FROM tv WHERE tx LIKE 'a%'` failing here with `text_pattern_ge` revoked, or `i = 1` with `hashint4`. So the definitions should name those pairs. Rework 3's definitions predate step 4's widening (D-1c: "Rework 3's five stay").
 
-  With `texteq` revoked, `… WHERE s LIKE 'abcd'` is denied `texteq` (Q1e). Under the default collation, an index `(s text_pattern_ops)` gives `~>=~` and `~<~`: `SELECT count(*) FROM lp WHERE s LIKE 'abc%'` (an index-only scan) is denied `text_pattern_ge` (g14 P2a). With index and bitmap scans off, the LIKE runs (P1f).
-- **The record.** It holds `textlike` (or `textregexeq`, `starts_with`) and step 4's negator. It holds no `text_ge`, `text_lt`, `texteq` or pattern-family member.
-- **Why it matters here.** C-Q3s defines only C collation (§8 O-2), so the C case (Q1) is the one Nucleus's catalog will present.
-- **The fix,** for example: a call of a pattern operator gives the pair (L, L) of its left input type (text, or bytea for bytea's LIKE) to step 1, with the members of every btree family over that pair (text_ops and text_pattern_ops). Add a pair and a mutant.
-
-**R3 (REWORK): a boolean qual over an indexed column becomes `= true` or `= false`.**
-- **What 17.11 does.** `match_boolean_index_clause` turns a qual that is a bool index key, its NOT, or `IS TRUE`/`IS FALSE` over it into the index condition `key = true` or `key = false`. That condition is initialized as above and checks `booleq`. From the sources, not probed: an index on a bool expression (`CREATE INDEX ON t ((i > 5))`) matches a qual written as that expression too.
-- **Observed, default settings** (g14 P3, g15 Q2; `fb (f bool, x int4)`, 100,000 rows, btree on `f`, the matched value rare). With `booleq` revoked these are denied `booleq`:
-  - `SELECT count(*) FROM fb WHERE f` (Index Only Scan, `Index Cond: (fb.f = true)`);
-  - `… WHERE f IS TRUE`;
-  - `… WHERE f AND x > 0`;
-  - `… WHERE NOT f` (`Index Cond: (f = false)`).
-
-  With index and bitmap scans off, `WHERE f` runs (P3d).
-- **The record.** These statements call no operator, so the closure is empty and `booleq` is not held.
-- **The fix,** for example: a bool-valued expression standing as a qual, or under NOT or a BooleanTest, gives the pair (bool, bool). Or, more simply and more strictly, any bool expression in a WHERE, ON or HAVING does. Add a pair and a mutant.
-
-**R4 (REWORK): NOT over a member of a btree family that is not the type row's (text_pattern_ops).**
-- **What 17.11 does.** `negate_clause` replaces `NOT (x ~<~ y)` with `x ~>=~ y` and checks `text_pattern_ge`.
-- **Observed, default settings, the fixture's `tv`, no index** (g14 P5). With `text_pattern_ge` revoked these are denied `text_pattern_ge`, and the EXPLAIN is denied too:
-  - `SELECT 1 FROM tv WHERE NOT (tx ~<~ 'a')` (P5a);
-  - `SELECT 1 FROM tv WHERE NOT (v ~<~ tx)` (P5b).
-
-  `tx ~<~ 'a'` runs (P5c).
-- **The record.** Step 1 takes `~<~`, a member of `text_pattern_ops` of strategy 1, as a comparison giving (text, text). Step 3 records the members of the family "that X's and Y's type rows share", which is `text_ops`. Step 4 covers only "every **other** operator call with a negator", and `~<~` is a step-1 comparison. So `text_pattern_ge` is not recorded.
-- **The card's claims.** The catalog (g14 P8) shows `text_pattern_ops` is the only btree family over §3.1's types besides the twelve default ones; its members are `~<~`, `~<=~`, `=`, `~>=~` and `~>~`, with negators `text_pattern_ge`, `text_pattern_gt`, `textne`, `text_pattern_lt` and `text_pattern_le`. So D-1c's "Reach … No family member falls outside it" and the sweep's scope (the twelve families only) miss it.
-- **The fix,** for example: step 3 also records, for each comparison, the members over (X, Y) of every btree family its operator is a member of (the operator row gives them). Or step 4 drops "other" and covers every operator call with a negator. Add a pair (P5a) and a mutant.
-
-**R5 (REWORK, or a ruling): a partial index's predicate proof.**
-- **What 17.11 does.** For each partial index of a relation, `check_index_predicates` tries to prove the predicate from the query's restrictions (`predicate_implied_by`). `operator_predicate_proof` builds a test of a btree family member between the predicate's constant and the clause's constant (`get_btree_test_op`) and runs it through `ExecInitExpr`, which checks EXECUTE, at plan time, whether or not the index is chosen.
-- **Observed, default settings** (g14 P6; `pi (i int4)` with `CREATE INDEX … ON pi (i) WHERE i < 10::int8`, 100,000 rows). With every int8 and int4/int8 comparison function revoked:
-  - `SELECT count(*) FROM pi WHERE i < 5` is denied `int84ge`;
-  - `… WHERE i = 5` is denied `int84gt`;
-  - `… WHERE i > 50000` runs, as there is no proof to try.
-- **The record.** It holds (int4, int4)'s members. The (int8, int4) pair comes from the index, which the statement does not name, so no closure over the statement's comparisons can reach it.
-- **The fix** needs a ruling, for example:
-  - record, for each relation the statement reads, the comparison closure of its partial indexes' predicates together with the statement's comparisons on the same columns (the catalog trait would need the predicates);
-  - or state that the catalog C-2 targets has no partial indexes (if B-4a never has them) and make B-4a's card refuse them, so the shape cannot arise.
-
-  Whichever is chosen, D-1c's text should name the case.
-
-**R6 (REWORK, text): §5.2's bool exception is written as "runs".**
-- §5.2's closure line ends "but for bool's `=` and `<>`, whose comparison with a constant PG17 folds to the column or its NOT (both run)".
-- By §6, a pair whose outcome is "runs" is checked as binding then §5.2's check. The closure records `booleq` and `boolne` for these two statements, so those checks would fail.
-- O-8 rightly lists the same two as stricter. §5.2 should say they run on 17.11 and fail here, in the "stricter than PG17, by §8 O-8" bullet, as it does for every other such pair.
-
-**Checked and sound:**
-- **§1.2's additions,** item 2:
-  - The type row's btree family (`opcfamily` with `opcintype`) matches `s4h0` FAM for all 19 types, varchar through text and the arrays through anyarray.
-  - `family_operators` and the operator row's negator and families match `s4h0` MEM. Each is needed: step 1 needs the families, step 3 `family_operators`, and step 4 the negator.
-  - The §1.2 paragraph lists the default families and the cross-type groups (integer, float, datetime) correctly.
-  - The fix for R4 needs nothing new: the operator row already gives every family.
-  - The fix for R1 and R3 needs only §1.2's equality function.
-  - The fix for R2 needs the families over text (`text_ops`, `text_pattern_ops`), which `family_operators` already serves if the type row can name more than one, or a pattern operator's row can name them.
-- **The five new mutants** are each killed by their pair as written.
-- **Earlier rounds,** item 5, are not regressed:
-  - Q-1, R1-agg, T-7 (with round 2's R1 and R2) and Q-2 are unchanged in the doc's diff.
-  - F1's bullet now defers to the closure, which holds the subquery side's (R, R) `=` for every comparison. Its observations, O-8 entry and mutant stay.
-  - The round-2 and round-3 NITs stand.
-  - The dry run's 25 older faults and the stray file are still caught.
-- **Steps 1–4 as written** hold every shape of rounds 1–3: F3's, R1's rewritten clauses, F4's and F5's.
-
-**NIT:** D-1c's sentence on the sweep's reach should say "the twelve default families" until R4 is fixed.
-
-## Implementation consequences (cards A, B and C-2g, updated for the closure)
-- **(A) The implementing C-2 card (tier R, privilege part).**
-  - It takes D-1's and D-2's type rows (`input`, `output`, `equality`, `hash`, `btree`), D-1a's subquery rule, D-1b's list rule (T-7) and D-1c's closure as this rework fixes it. Concretely:
-    - steps 1–4;
-    - R1's per-argument equality for every two-argument operator call;
-    - R2's pattern-operator pairs;
-    - R3's bool-qual pair;
-    - R4's every-family members;
-    - R5 as ruled.
-  - It needs `OperatorRow.negator`, `OperatorRow.families`, `TypeRow.btree` and `family_operators`.
-  - The record's order: the closure's functions after every other, then the grouping equalities, as B22 states.
-  - Tests are `t_priv_record` and `t_priv_check`, with the five closure mutants and the new ones for R1–R4.
-- **(B) B-4a's adapter card.**
-  - It reads `pg_opclass` (the default btree class and its input type), every `pg_amop` btree row over §3.1's types (`text_pattern_ops` included), `pg_operator.oprnegate`, and `pg_amproc` for T-7's hash functions.
-  - It records the query it ran.
-  - If R5 is ruled by refusal, it refuses partial indexes, or serves their predicates to the trait.
-- **(C-2g) The corpus (iii)** gains:
-  - joins and correlated subqueries over cross-type, `<`, NOT and rewritten comparisons;
-  - joins whose memoized clause is LIKE, `~` or jsonb `@>`;
-  - pattern operators and bare bool quals over indexed columns, under C collation, with large analyzed tables so that 17.11 picks Memoize and index or index-only scans;
-  - a partial index with a cross-type predicate, if R5 keeps them.
-
-  Its `known.tsv` gains `O8` kinds for the closure's members that a plan does not call, and for the bool fold.
-- **The block on `privileges::check` (C-5, C-6)** should wait for this rework, as the record is weaker than 17.11 under default settings in R1–R4.
+**NIT-1.** §5.1's subquery bullet still says "The comparison closure below holds it" (doc line 238). The closure is now the type-family closure.
 
 ## Follow-ups
-- **C-2-SPEC-4-F6: other plan-time proofs and catalog-made comparisons (spec, security).**
-  - R5's mechanism, `predicate_implied_by` → `operator_predicate_proof` → `ExecInitExpr`, is also how PG17 excludes relations by CHECK constraint (`relation_excluded_by_constraints`: under `constraint_exclusion = on` for plain tables, and by default for inheritance children and partitions, all outside §4 today). An expression index can likewise turn a qual that matches its expression into an index condition through the index's opfamily.
-  - This gate did not probe these, and none is reachable in §4's slice under default settings beyond R2, R3 and R5.
-  - The card that admits partitioning, constraint exclusion or expression indexes should re-run R2's, R3's and R5's probes (g14, g15) against its shapes, and extend the closure or O-8 as needed.
+- **C-2-SPEC-4-F7 (spec, with B-4a's QUEUE follow-up).** §8 O-9 and §1.2's B-4a sentence name what B-4a's catalog holds none of: partial indexes, partitions, expression indexes. They do not name index access methods. PG17's SP-GiST `text_ops` turns `s LIKE 'abc%'` into the index condition `s ^@ 'abc'`, which an index-only scan checks: with `starts_with(text, text)` revoked, `SELECT count(*) FROM ls WHERE s LIKE 'abc%'` → 42501 `… starts_with` (`g18` S03; plan `Index Only Scan using ls_s`, `Index Cond: (ls.s ^@ 'abc'::text)`). `starts_with` is in no btree or hash family, so the closure misses it. PLAN-v3 §3.8 admits only B+tree, HNSW, KV and jsonb + GIN, so this is outside today's scope; GIN on jsonb was clean here (G0x). O-9 should say that B-4a's catalog holds no index of an access method other than btree and GIN on jsonb, and that the card admitting one re-runs `s4i` and this gate's `g17` S and G sections over it. Fold into this card's rework if convenient.
+- **C-2-SPEC-4-F8, C-2-SPEC-4-F9:** R2 and R3 above, only if the orchestrator rules them out of this card.
+
+## Implementation plan (after the rework)
+- **A (the implementing C-2 card, privilege part, tier R).** §1.2's type rows (`input`, `output`, `equality`, `hash`), `OperatorRow.negator`, `type_families`, `family_operators`, `family_procs`, and the double's rows from `s4i0` TF/TP; §5.1's Q-1, R1 aggregate, F1, T-7 and closure rules with their order; whatever R1–R3 add (CHECK and default expressions in `relation`, SQL bodies in `functions`/`operators`, or the refusals); the 95 mutants, R4's corrected pairs among them, each run on the crate.
+- **B (B-4a's adapter card).** Reads `pg_type`, `pg_opclass`, `pg_amop`, `pg_amproc` and `oprnegate`; refuses partial indexes (O-9), and whatever R1–R3 and F7 decide B-4a holds none of (CHECK constraints, non-constant defaults, SQL-bodied functions, other access methods).
+- **C-2g.** Its corpus gains cross-type IN/ANY/EXISTS subqueries, two-argument DISTINCT aggregates, a UNION ALL over a CHECK-constrained table and an SQL-bodied operator, and its sweep covers Q-1, Q-2 and the closure once the rows exist; the block on `privileges::check` (C-5, C-6) waits for card A.
