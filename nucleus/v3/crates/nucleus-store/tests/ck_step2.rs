@@ -3360,6 +3360,14 @@ fn record_case(order_run: bool) -> Result<(), String> {
     }
     pz.pause_at(HookPoint::ClaimWritten, mapleaf(0));
     pz.report(HookPoint::LatchQueued, mapleaf(0));
+    // A-3c-C-D-F1 (b), Limit 3 (i): made before C is released from its first
+    // pause. Y's first touch is of MapLeaf 3, so Y holds MapLeaf 3's
+    // exclusive latch at its own: a C that takes M with no re-check
+    // (SLOT-NO-RECHECK) builds M and walks on to MapLeaf 3, where it queues
+    // on that frame. The first wait after the release ends on that queueing,
+    // or on M's build, rather than on an event that never comes.
+    pz.report(HookPoint::LatchQueued, mapleaf(3));
+    pz.report(HookPoint::MapBuilt, mapleaf(0));
     let run = thread::scope(|s| -> Result<RecordRun, String> {
         let _release = ReleaseAllOnDrop(&pz);
         let c = spawn(s, &pz, "C", || s1_checkpoint(&pool).map_err(said));
@@ -3426,6 +3434,9 @@ fn record_case(order_run: bool) -> Result<(), String> {
         }
         let at_pause = claim_pause(&pool, mapleaf(3), ImageKey::map(0, 0), f_n)?;
         pz.release(HookPoint::MapSourceFrame, mapleaf(0));
+        // A-3c-C-D-F1 (b): the wait also ends on C's queueing on MapLeaf 3's
+        // latch, which the paused Y holds, and on M's build (C took M with no
+        // re-check); each fails the check of this event below.
         let first_after = loop {
             let ev = pz.next_event();
             match ev {
@@ -3435,7 +3446,10 @@ fn record_case(order_run: bool) -> Result<(), String> {
                 {
                     break ev;
                 }
-                Event::Seen(HookPoint::LatchQueued, k, _) if k == mapleaf(0) => break ev,
+                Event::Seen(HookPoint::LatchQueued, k, _) if k == mapleaf(0) || k == mapleaf(3) => {
+                    break ev;
+                }
+                Event::Seen(HookPoint::MapBuilt, k, _) if k == mapleaf(0) => break ev,
                 Event::Done("C") | Event::Done("Y") | Event::Disconnected => break ev,
                 Event::Arrived(..) | Event::Seen(..) | Event::Done(_) => {}
             }
