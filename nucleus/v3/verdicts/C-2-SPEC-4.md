@@ -3,43 +3,54 @@ Class: spec
 Card-gate: P
 Verdict: REWORK
 Gate-tier: P
-Gate-model: claude-opus-5-5 (high)
-Gate-session: T3 review sub-agent (Claude session ec958a58-3a6a-447b-a5c4-0fd62d5a1606) for thread 45584af2-e651-490e-862c-3402320cffa3, the independent P gate of spec card C-2-SPEC-4 (this agent wrote neither the card, its application 8dd9d120, nor any part of draft 4, and is not the orchestrator)
+Gate-model: claude-opus-5-5
+Gate-session: T3 review sub-agent (Claude session 9f5d0ebc-f2f2-4972-accb-cf00417e1e5a) for thread 45584af2-e651-490e-862c-3402320cffa3, the independent confirming P gate of spec card C-2-SPEC-4 rework 1 (this agent wrote neither the card, its applications 8dd9d120 or cea160a4, nor any part of draft 4, and is not the orchestrator)
 Date: 2026-11-30
 Gate-exit: GATE EXIT=0
-Commit: 8dd9d120fa6812403339ccaf09915824ff8e69e5
-Mutants: spec text, none in code; each of the 12 new mutants judged against its pair as written (all killed: PRIV-GROUP-EQ-UNRECORDED by `GROUP BY v` denied texteq; PRIV-UNION-ALL-EQ by UNION ALL running; PRIV-SETOP-EQ-OPERAND-TYPE by `i UNION n` denied numeric_eq; PRIV-IO-UNRECORDED by `1::text` denied int4out; PRIV-IO-OUTPUT-ONLY by `1::text` denied textin; PRIV-IO-CONST-ONLY by the stricter pair `i::text`; ARRAY-LENGTH-COERCION-DROPPED and TYPED-NULL-ARRAY-NO-NODE by their varchar pairs; the three COMMON-TYPMOD ones by their typmod pairs; MERGED-COPIED by the 5,000-join node count), each pair re-observed on PG 17.11 by this gate where it is a PG fact. The card's 12 planted doc faults re-run (check4.sh, own copy): 12 of 12 caught on the lines the card names. The gate's own 4 planted faults (varchar's equality renamed; I/O order swapped; the GROUP BY/DISTINCT order swapped; "and §3.6" dropped from the equality's type): 4 of 4 caught (lines 5 and 7, or 7)
-Followups: C-2-SPEC-4-F1, C-2-SPEC-4-F2
+Commit: cea160a4c9e049ab77fb7a9dff35e2dc33c6ccbc
+Mutants: spec text, none in code; each of the 5 new mutants judged against its pair as written (all killed: PRIV-AGG-DISTINCT-EQ-UNRECORDED by `string_agg(DISTINCT v, ',')` denied texteq; PRIV-AGG-DISTINCT-ONE-ARG by `count(DISTINCT v)` running; PRIV-SUBQUERY-EQ-UNRECORDED by `SELECT c IN (SELECT a FROM u) FROM t` denied int4eq; PRIV-SAOP-HASH-UNRECORDED by `i IN (1, …, 9)` denied hashint4; PRIV-SAOP-NOT-IN-EQ-UNRECORDED by `i NOT IN (1, …, 9)` denied int4eq), each pair re-observed on PG 17.11 by this gate (g9). The card's 25 planted doc faults re-run (check4.sh, own copy): 25 of 25 caught in both locales, on the lines the card names. The gate's own 4 planted faults (T-7's threshold 9 → 8; date's hash function renamed; `= SOME` dropped from F1's rule; R1's place in the order dropped): 4 of 4 caught (lines 5 and 7, or 7), in both locales
+Followups: C-2-SPEC-4-F3
 
 ## Verdict in brief
 
-**REWORK**, on `8dd9d120fa6812403339ccaf09915824ff8e69e5`. The mechanics are exact, Q-2 is written soundly and is never weaker than 17.11, and every other outcome this gate re-ran holds. Two statements in the new text contradict PG 17.11, as this gate observed it:
-- **R1.** §5.1 says the record does not hold "an aggregate's DISTINCT". 17.11 checks the equality of an aggregate's DISTINCT when the aggregate has two or more arguments, so draft 4 is **weaker than 17.11** there.
-- **R2.** §2.6, as B10 words it, fails an ORDER BY item over a set operation or VALUES with 0A000 before the item's own faults. 17.11 gives the item's own 42703 or 42803 first, and so do merged card C-2e's rows W1–W3.
+**REWORK**, on `cea160a4c9e049ab77fb7a9dff35e2dc33c6ccbc`. The mechanics are exact. R1, R2, F1 and F2 are written soundly and match 17.11, every outcome this gate re-ran holds, and the previous verdict's findings are closed. Two defects remain, both in T-7's new text, and both are small:
+- **R1.** B22 does not record a list's hash function when the array of `= ANY`, `= SOME` or `<> ALL` is "a column reference". When that column belongs to a FROM subquery or a one-row VALUES whose output is a constant array, 17.11 pulls it up, folds it, hashes it, and checks the hash function. For `<> ALL` it also checks the negator's equality. So draft 4's record is **weaker than 17.11** there.
+- **R2.** The NOT IN and `<> ALL` rule records "the operator's negator `=`". §1.2's `operators` row gives no negator, and no sentence says which function it is. As written, the rule cannot be implemented through the catalog trait.
 
-Both fixes are small text changes, with pairs. Two pre-existing spec gaps are follow-ups.
+One spec gap predates this draft and goes to a follow-up: C-2-SPEC-4-F3, the equality of a Memoize cache key.
 
 ## Mechanics
-- **Card:** `cards/C-2-SPEC-4.local.md`, sha256 `dedb36938b4fa046f0ae4a1b31f8c3578aa8fcbcc488983179fe42b888fcf4a1`, 38 blocks.
-- **Base:** `git show nucleus/v3-scaffold:nucleus/v3/docs/C-2-binder.md` has sha256 `16dfcbc3…c96b`, the Base line's value. Scaffold `f8ae96608244f1147778f5edb6435e1d107247b5` is the merge base of the tip.
-- **Own parser:** `myapply.py`, in `~/.cache/nv3-review/gate-C-2-SPEC-4/`, written fresh and independent of `apply_blocks.py`. It checks that each Old occurs once in the base and once at its turn, in file order, with no overlap. Result: `blocks 38`, 327 lines, sha256 `743dea3a…f18e` (date 2026-11-30), **byte-identical** to the tip's doc and to the author's `draft4.expected.md`.
-- **Scope:** `git diff --stat nucleus/v3-scaffold...8dd9d120` shows only `nucleus/v3/docs/C-2-binder.md` (+60 −31), which is in Touch only. No protected path is touched, and the worktree is clean.
-- **Acceptance lines 1–9:** extracted from the card by script and run on a fresh `--no-local` clone at 8dd9d120. They pass 9 of 9 in the default locale (en_CA.UTF-8) and 9 of 9 under `LC_ALL=C`. Line 10 is the fresh-gate below.
-- **Interim Acceptance rule (TOOL-LISTLINE-1-F2):** no Acceptance line takes `cargo test`'s stdout, and line 10 runs `gate.sh` plainly. No line is weak.
-- **Dry run:** `check4.sh`, re-run from a copy (sha256 `87a6a862…4edd`) so the author's `dry/` is untouched. The clean pass is ok. All 12 faults are caught by the lines the card names: q1-dropped 5 7; q2-output-only 5 7; typmod-gone 5 7 8; mutant-row 4 7; mutant-def 4 7 8; word-change 7; no-draft4 2 7 8; date-left 1 2; old-kept 6 7; o8-merge 5 7 8; locks-gone 5 7; stray 9. The reverse gives draft 3 byte for byte.
-  - Note: the card's list calls `locks-gone` "the HAVING order's source dropped". It is the `CheckSelectLocking` order phrase.
-- **Own faults:** each committed on the clone, run through the card's `runacc.py` in both locales, then reset. The clone is clean at 8dd9d120.
+- **Card.** `cards/C-2-SPEC-4.local.md`, sha256 `8302efa869bc34ec62ea8457930872253f9ceaa4ec3fd30b05ae75a6d429c668`, 38 blocks. It is byte-identical to the author's `rw1/C-2-SPEC-4.local.md`.
+- **Branch.**
+  - 467a8701 reverts 8dd9d120. `git show 467a8701:nucleus/v3/docs/C-2-binder.md` is draft 3 byte for byte (sha256 `16dfcbc3…c96b`, the Base line's value).
+  - cea160a4 applies the card. Its doc has sha256 `79ff68c6d873b9e9f0aa15baa5b0a153629e5802e909ac0d789616205c84ef59` and 338 lines. That is byte-identical to the author's `rw1/draft4.expected.md`.
+- **Own application.** `myapply.py`, the previous gate's independent parser, copied into this gate's scratch. It checks that each Old occurs once in the base and once at its turn, in file order, with no overlap. On scaffold 17c8758c's doc, with date 2026-11-30, it gives `blocks 38` and 338 lines, **byte-identical** to the tip's doc. `apply_blocks.py --reverse` on the tip's doc gives draft 3 byte for byte.
+- **Scaffold and trial merge.**
+  - The scaffold is `17c8758cfdac2f1a09ddd67223b31af0ca370dec`, and its doc is still draft 3 (sha256 `16dfcbc3…`). The merge base with the tip is f8ae9660. The scaffold's 13 commits since then touch only `nucleus-store` and two other cards' verdicts, nothing in `nucleus-sql`, `docs/` or this verdict file.
+  - `git merge-tree --write-tree nucleus/v3-scaffold cea160a4` exits 0 with no conflict (tree `17b78b31…`).
+- **Scope.** `git diff --stat nucleus/v3-scaffold...cea160a4` shows `nucleus/v3/docs/C-2-binder.md` (+71 −31) and this verdict file. The doc is in Touch only, and no protected path is touched. The worktree is clean.
+- **Against the first application.** The doc changed in 13 hunks relative to 8dd9d120, and every one is a rework item (R1, R2, F1, F2, T-7, NIT-1, NIT-2) or its Status/Changelog line. Nothing the previous verdict confirmed was removed or narrowed: Q-1, Q-2, D-3, D-4, D-5, §3.6's typmod, §3.4's arrays, §4's locking text, the §5.2 pairs and B37's earlier items are all unchanged.
+- **Acceptance lines 1–9.** Extracted from the card by this gate's own script (`acc_lines.txt`, sha256 `23c5f31a…95dd`, 10 lines). They were run on a fresh `--no-local` clone at cea160a4, with `nucleus/v3-scaffold` at 17c8758c, and pass 9 of 9 both in the default locale (en_CA.UTF-8) and under `LC_ALL=C`. Line 10 is the fresh-gate below.
+- **Interim Acceptance rule (TOOL-LISTLINE-1-F2).** No Acceptance line takes `cargo test`'s stdout, and line 10 runs `gate.sh` plainly, so no line is weak.
+- **Dry run.** The gate re-ran `check4.sh` (sha256 `28ea56a6…bf506`) from a copy, so the author's `dry/` is untouched, with the copy's `runacc.py` (`fe43b993…`) and `apply_blocks.py` (`72b6a913…`).
+  - The revert gives draft 3, and the applied blocks equal `draft4.expected.md`. The clean pass is ok in both locales.
+  - **25 of 25 planted faults are caught,** each on the lines the card names and in both locales: the 11 from the first version, rework 1's 11, T-7's 2, and the stray file (line 9).
+  - The fresh-from-scaffold application gives the same bytes, and the numstat is `71 31`.
+- **Own faults.** Each was committed on the dry repo, run through `runacc.py` in both locales, then reset, and each was caught:
+  - T-7's "number 9 or more" made 8 (lines 5, 7);
+  - date's hash function renamed `date_hash` (line 7);
+  - `= SOME` dropped from F1's rule (lines 5, 7);
+  - R1's place in the order dropped (lines 5, 7).
 
 ## Fresh-gate
-- **Command.** Prefixed `systemd-run --user --scope --quiet -p CPUWeight=10000 --`. It ran from a `--depth 1 --no-local` scaffold extract, which printed scaffold id `f8ae96608244f1147778f5edb6435e1d107247b5` with no `EXTRACT FAILED`.
-  - `fresh-gate.sh` sha256 `40a5b232a5ac2c0cd1629ab6f7aa24396e1a6379d36db536a96a84ba35404899`.
-  - `git-env.sh` sha256 `8a784782b42b094ff82e5ad1b497feadab49e2a2f05328d765ae5eca0b073977`.
-
-  It ran as a background task, which the gate waited for. stdout and stderr were captured to files. Its lines, verbatim:
+- **Command.** The scaffold's `fresh-gate.sh` was extracted through a `--depth 1 --no-local` clone with no `EXTRACT FAILED`, and the clone printed scaffold id `17c8758cfdac2f1a09ddd67223b31af0ca370dec`.
+  - `fresh-gate.sh` has sha256 `40a5b232a5ac2c0cd1629ab6f7aa24396e1a6379d36db536a96a84ba35404899`.
+  - `git-env.sh` has sha256 `8a784782b42b094ff82e5ad1b497feadab49e2a2f05328d765ae5eca0b073977`.
+- **The run.** It was prefixed `systemd-run --user --scope --quiet -p CPUWeight=10000 --`, with `CARGO_TARGET_DIR=$HOME/.cache/nv3-target/gate-C-2-SPEC-4`, and ran as a background task, which the gate waited for. stdout and stderr went to files. Its lines, verbatim:
 ```
-fresh-gate: commit 8dd9d120fa6812403339ccaf09915824ff8e69e5
-fresh-gate: base f8ae96608244f1147778f5edb6435e1d107247b5
-fresh-gate: checks passed (5159 files hashed in 3.36 s)
+fresh-gate: commit cea160a4c9e049ab77fb7a9dff35e2dc33c6ccbc
+fresh-gate: base 17c8758cfdac2f1a09ddd67223b31af0ca370dec
+fresh-gate: checks passed (5160 files hashed in 3.29 s)
 fresh-gate: 2 file(s) matched through their eol conversion
 STEP test EXIT=0
 STEP clippy EXIT=0
@@ -52,139 +63,190 @@ STEP api-surface-selftest EXIT=0
 STEP api-surface EXIT=0
 GATE EXIT=0
 ```
-- **Result.** stderr was empty and the command exited 0. None of FAST-TRACK §3's known load or zombie rows occurred, and there was no SIGTERM, so no re-run was needed. `$fg` was removed afterwards.
-- **Host smoke.** The card has no `## Host smoke` section. This gate's PG 17.11 runs went through nbench's `nb-podman` alone, with no relay. The card adds no code.
+- **Result.** stderr was empty, and the command exited 0.
+  - None of FAST-TRACK §3's known load or zombie rows occurred, and there was no SIGTERM, so no re-run was needed. `$fg` was removed afterwards.
+- **Host smoke.** The card has no `## Host smoke` section. It adds no code, so nothing in it calls `systemd-run` or a bus. This gate's PG runs went through nbench's `nb-podman` alone, with no relay.
 
 ## PG 17.11 (the gate's own runs)
-- **How they ran:** through `nucleus/v3/bench/nbench/bin/nb-podman run --rm --network=none --user postgres`, image `docker.io/library/postgres@sha256:2d2b8998…f9e3`, with `version()` = `PostgreSQL 17.11 (Debian 17.11-1.pgdg13+2)`. One container at a time, each removed after (`--rm`), with `CARGO_BUILD_JOBS=2` set. The runner is card C-2f's `run.sh` (13d6d0a9…).
-- **Files,** in `~/.cache/nv3-review/gate-C-2-SPEC-4/pg/`: `g4.sql`/`g4.out` (d18d9055…/30214f06…), `g5` (6725030c…/6db66d64…), `g6` (07288137…/235bf5ea…; the varchar revoke written `pg_catalog."varchar"(varchar, int4, bool)`) and `g7` (4d3866fd…/91e54a10…).
-- **The fixture:** the card's `s4a` tables and roles (t, u, tv, pt; r2, r8). Revokes are from PUBLIC, and statements run as `r2` unless named.
+- **How they ran.** Each file ran through `nucleus/v3/bench/nbench/bin/nb-podman run --rm --network=none --user postgres -v <dir>:/work:ro,Z`, image `docker.io/library/postgres@sha256:2d2b8998d31037bf721cfdf764d76ba74171b4fab3431b7f72c27c56ddbdf9e3`, with `version()` = `PostgreSQL 17.11 (Debian 17.11-1.pgdg13+2)`.
+  - One container at a time, each removed after its run (`podman ps -a` shows only an unrelated container, eight months old). `CARGO_BUILD_JOBS=2` was set.
+  - The runner is card C-2f's `run.sh` (`13d6d0a9…efe3b`).
+- **Files,** in `~/.cache/nv3-review/gate-C-2-SPEC-4-c2/pg/`:
 
-**Re-observed as the card says:**
-- **Q-1, with texteq revoked.** These are denied `texteq`:
-  - `SELECT 1 WHERE EXISTS (SELECT v FROM tv UNION SELECT v FROM tv)`;
-  - `SELECT (SELECT max(i) FROM tv GROUP BY tx LIMIT 1)`;
-  - `SELECT DISTINCT i, tx FROM tv`, `GROUP BY v || 'x'` and `SELECT 'a'::text UNION SELECT 'b'::text`;
-  - GROUP BY v and `v UNION v` under a forced HashAggregate (`enable_sort = off`, plan shown) and a forced sort.
+  | Probe | .sql | .out |
+  |---|---|---|
+  | g9 | `c3ffce0e…` | `0dd5c025…` |
+  | g10 | `d3a1bdd3…` | `4ef8da6c…` |
+  | g11 | `b2ed1f1f…` | `75015e40…` |
 
-  These run: `count(DISTINCT v)`, `SELECT DISTINCT 'x'::text FROM tv` and `GROUP BY i, 'x'::text` (the O-8 constants).
-- **Q-1, other functions.**
-  - With numeric_eq revoked, `i UNION n` and `i UNION (i UNION ALL n)` are denied.
-  - With int4eq revoked, as r8, the ON CONFLICT arbiter runs.
-- **Q-2, with int4out revoked.** `1::varchar` and `ARRAY[1]::text[]` are denied. `i::varchar`, `i::int8` and `ARRAY[1]::text` run.
-- **Q-2, with int4in revoked.** `'5'::text::int4` is denied. `'5'::int4`, `tx::int4` and `'{1}'::text::int4[]` run.
-- **§5.2's stricter list, with `varchar(varchar, int4, bool)` revoked.**
-  - S01–S08 run on 17.11, each a stricter pair of B25: `v::varchar(5)`, `ARRAY[v]::varchar(5)[]`, the unread subquery, the EXISTS select list, `ARRAY[NULL]::varchar(2)[]`, `ARRAY[v, NULL::varchar]::varchar(3)[]`, `COALESCE(v, NULL)::varchar(3)` and `ARRAY[v, NULL]::varchar(3)[]`.
-  - These are denied: `NULL::varchar[]::varchar(2)[]`, `CAST(NULL AS varchar(3)[])` and `GREATEST(v, NULL)::varchar(3)`.
-  - These run: `GREATEST(v, v)::varchar(3)` and `NULL::varchar(2)`.
-- **Merge join.** With int4eq revoked, `SELECT 1 FROM t JOIN (u JOIN pt USING (a)) ON true` plans a Merge Join and runs (T-5).
-- **§3.6's typmods, as view columns.** `v UNION NULL` and the VALUES/NULL form give `character varying`; `ARRAY[v, v]` gives `character varying(3)[]`; the timestamp(3)/timestamptz(3) CASE gives `timestamp with time zone`.
-- **Names and clauses:**
-  - `USING (a, zz, a)` → 42703 `… does not exist in left table`;
-  - the NATURAL repeat gives columns `a|b|b|d`;
-  - the right-side repeat → 42702 `… in right table`;
-  - the set operation's `ORDER BY -1` → 42P10;
-  - `(… OFFSET 1) OFFSET 1` → 42601;
-  - `SELECT varchar(1)` → 42601;
-  - `"varchar"('x')` gives column `varchar`;
-  - `'1 year 2 days'::"interval"(6)` gives `1 year`;
-  - `HAVING true FOR UPDATE` → the HAVING 0A000;
-  - `FOR UPDATE OF v` on VALUES runs;
-  - `1::integer[]` and `1::varchar(2)[]` → 42846, named as B13 names them.
-- **The card's own record.** The `s4a.out` EQT block (18 types, each function named by the catalog query and denied for all three statement forms), H01–H11, I01–I20 and IOFN are as the card quotes them.
+  Two `\echo` headings in g9 (F08, R04) hold an apostrophe and are cut in the output. Their statements ran, and no outcome is affected.
+- **The fixture** is the card's: tables t, u, tv; role r2 with SELECT on every table. Revokes are from PUBLIC, and statements run as `r2`.
+
+**The author's record, spot-checked.** Every labelled row was parsed out of `s4c.out`, `s4d.out`, `s4e.out`, `s4f.out` and `s4f0.out`. Each outcome matches what the card quotes for it:
+- CAT1–CAT3;
+- A01–A25, B, F01–F14, O01–O16 and W6–W23;
+- S01–S75, T01–T05, H1–H6 and E01–E03;
+- P01–P19, T01–T33, N01–N06, O01–O03 and X01–X07.
+
+`s4a.out` differs from the first version's only in the two NIT-3 headings (6 diff lines), and its `unterminated` count is now 0. `crate/f2.out`'s six messages are B21's.
+
+**Re-observed as the card says (g9, g11):**
+- **T-7, with `hashint4` revoked.**
+  - Denied: 9 elements (H01), 9 constants and a column (H04), and NOT IN of 9 (H10).
+  - Run: 8 elements (H02), 8 constants and a column (H03), `= ALL` and `<> ANY` of 9 (H06, H07), the cross-type `i IN (1::int8, …)` and `i = ANY ('{…9}'::int8[])` (H08, H09), and an outer column with 8 constants (H05). Of those, H05 is recorded, and is stricter.
+  - Run, recorded: `= ANY (NULL::int4[])` (H11), which is stricter.
+  - With `int4eq` revoked: NOT IN of 9 and `<> ALL` of 9 are denied `int4eq` (N01, N03), and NOT IN of 8 runs (N02).
+- **T-7's O-8 entries all run:**
+  - the array constant of 8, `(SELECT 9)`, `extract(…)`, `ARRAY[i ×9]`, `1 IN (…9)` and `false AND …` (K01–K06);
+  - NOT IN of 9 with `int4ne` revoked (K07).
+- **F1, with `int4eq` revoked.**
+  - Denied: the hashed `c IN (SELECT a FROM u)`, the correlated IN in WHERE, and EXISTS in a select list (F01, F03, F04).
+  - Run: `= ALL` and `<> ALL` (F02, F05).
+  - Run, as B22's WHERE-only scope says: EXISTS whose correlation is in an inner ON, in a select list and in WHERE, and EXISTS whose correlation is in a FROM subquery's WHERE (F06–F08). Neither path takes these, since `convert_EXISTS_sublink_to_join` and `convert_EXISTS_to_ANY` refuse a subquery that references the parent outside its WHERE.
+  - O-8's entries run: the correlated IN in a select list, the correlated NOT IN, WHERE NOT EXISTS, the hashed subquery never started, and EXISTS with HAVING (K10–K14).
+- **R1.**
+  - With `texteq` revoked: `string_agg(DISTINCT v, ',')`, the same over no rows, and the same over a FROM subquery's constant are denied (R01, R03, R04). `count(DISTINCT v)` runs (R02).
+  - `corr(DISTINCT i, i)` runs with `int4eq` revoked (R05), and `corr(DISTINCT i, n)` is denied `float8eq` (R06).
+  - O-8's unread-output entry runs (K20).
+- **R2, as rewritten.** B10 matches the previous gate's `g7` and the author's `s4c` W1–W23, and C-2e's merged W1–W3 rows. Nothing was re-run here; the sources were compared line by line.
 
 ## Findings
 
-**R1 (REWORK): an aggregate's DISTINCT is checked by 17.11 when the aggregate has two or more arguments.**
-- **What draft 4 says.** B22, in §5.1: "It does not hold what PG17 never checks (observed, §5.2): an aggregate's DISTINCT, …". The card's D-1 says the same ("Not recorded … an aggregate's DISTINCT (`count(DISTINCT v)`)").
-- **What 17.11 does,** with texteq revoked, as r2 (`g4.out` G1i, G1j; `g5.out` Z1, Z2, Z5):
-  - `SELECT string_agg(DISTINCT v, ',') FROM tv`, `SELECT string_agg(DISTINCT tx, tx) FROM tv`, `SELECT string_agg(DISTINCT v, v) FROM tv` and `SELECT string_agg(DISTINCT i::text, ',') FROM tv` → 42501 `permission denied for function texteq`.
-  - The same holds over no rows (`… WHERE false`, Z5). With `float8eq(float8, float8)` revoked, `SELECT corr(DISTINCT x, y) FROM f` → `permission denied for function float8eq`, while `corr(x, y)` and `sum(DISTINCT x)` run (`g8.out`; `g8.sql`/`g8.out` 579b9372…/d17ea5ff…).
-  - The single-argument forms run: `count(DISTINCT v)` (G1e), `array_agg(DISTINCT v)` (Z3) and `i, count(DISTINCT v) … GROUP BY i` (G1k).
-- **Why.** The rule is PG17's `ExecInitAgg`/`build_pertrans_for_aggref`, read from the sources and matching every row above. One DISTINCT column takes `fmgr_info` of the equality, with no ACL check. Two or more take `execTuplesMatchPrepare` → `ExecBuildGroupingEqual`, the same checked path §5.1 cites for GROUP BY.
-- **Why it matters.** §4 admits "DISTINCT inside an aggregate", and `string_agg(text, text)`, `string_agg(bytea, bytea)`, `corr`, `covar_pop` and `regr_slope` (float8, float8) are PG17 catalog aggregates (`g8.out`). So draft 4's record is weaker than 17.11 for a slice statement, and the exclusion is written as if observed. That contradicts §5.1's premise and the orchestrator's "never weaker". Acceptance line 5 pins the wrong phrase.
-- **The fix,** for the rework and the orchestrator to pick:
-  - (a) Record, for an aggregate call with DISTINCT and two or more arguments, the equality function (§1.2) of each argument's type after its coercion to the aggregate's input type, in argument order, once by id, as 17.11 does. Keep "an aggregate's DISTINCT of one argument" in the not-held list. This gate recommends (a), as Q-1 is written "as 17.11 checks them".
-  - (b) Record it for every DISTINCT aggregate, as an O-8 kind.
+**R1 (REWORK): T-7's "column reference" exception is weaker than 17.11.**
+- **What draft 4 says.** In B22, an `= ANY`, `= SOME` or `<> ALL` qualifies "over an array that is neither a column reference nor an `ARRAY[…]` of fewer than 9 elements …". D-1b says the same.
+- **What 17.11 does.** Take a column of a FROM subquery, or of a one-row VALUES, whose output is a constant array. 17.11 pulls the subquery up and replaces the column by the constant (`pull_up_subqueries` runs before `preprocess_expression`). It then folds the comparison and hashes it, exactly as for a literal. Observed with `hashint4` revoked, as `r2` (`g9`, `g10`):
+  - **Denied `permission denied for function hashint4`:**
+    - `SELECT 1 FROM tv, (SELECT '{1,2,3,4,5,6,7,8,9}'::int4[] AS arr) s WHERE i = ANY (s.arr)` (E01);
+    - the same with `ARRAY[1, …, 9] AS arr` (E02), and with `<> ALL` (E03);
+    - `SELECT i = ANY (s.arr) FROM tv JOIN (SELECT ARRAY[1, …, 9] AS arr) s ON true` (E04);
+    - the column read as an outer reference in a scalar subquery (E05);
+    - `(VALUES (ARRAY[1, …, 9])) s(arr)` (E06);
+    - a USING merged column of two such subqueries (E09);
+    - `(SELECT ARRAY[1, …, 9] AS arr FROM u) s` (E10).
+  - **The plan.** `EXPLAIN (VERBOSE)` of E02 shows `Filter: (tv.i = ANY ('{1,2,3,4,5,6,7,8,9}'::integer[]))` (P01).
+  - **The negator.** With `int4eq` revoked, `SELECT 1 FROM tv, (SELECT ARRAY[1, …, 9] AS arr) s WHERE i <> ALL (s.arr)` is denied `int4eq` (N04).
+  - **Run (controls):**
+    - the subquery kept by `OFFSET 0` (E07);
+    - 8 elements, as `ARRAY` or as a typed literal (E08, E14);
+    - the column on a LEFT JOIN's nullable side (E12), which keeps a placeholder;
+    - an IN list of 8 constants and a pulled-up constant column (E11), which the parser splits off before folding. So IN lists are exact, as D-1b says.
+- **The record** holds `int4eq` alone for E01 and `int4ne` alone for N04. `check` passes them, which is weaker than 17.11 for slice statements: FROM subqueries, VALUES and USING are all §4 forms. D-1b's "never weaker on any shape observed" does not hold for this shape, which the card did not probe.
+- **The fix,** a text change with pairs:
+  - **Narrow the exception** to a column that names a table's column, directly or through FROM subqueries whose output is that column. Every other array then qualifies:
+    - a column of a FROM subquery or VALUES whose output is an expression;
+    - a merged column;
+    - an outer reference to either.
+  - **Add O-8 entries** for the ones 17.11 does not fold. E07 (`OFFSET 0`) and E12 (a nullable side) run there and are recorded here.
+  - **Add §5.2 pairs:** E01, E02 and E06 denied `hashint4`; N04 denied `int4eq`; E07 and E12 among the stricter.
+  - **Add Acceptance phrases** for the new wording.
 
-  Either way: add a §5.2 pair (the four statements above, denied; `count(DISTINCT v)` and `array_agg(DISTINCT v)` running), a mutant (for example PRIV-AGG-DISTINCT-EQ-UNRECORDED: the equality of a multi-argument DISTINCT aggregate is left out; with (a), also one that records a single-argument one), a place in D-1's order, and Acceptance lines 4 and 5 updated.
+  An alternative is to drop the exception for every column, which is stricter for array columns of tables (O-8). This gate recommends the narrow form, as T-7 is written "as 17.11 checks it".
 
-**R2 (REWORK; card T-3 ruled): §2.6 must say an ORDER BY item's own faults come first, over a set operation, VALUES and parentheses.**
-- **What B10 says.** "An item that is not an output column's name or position fails, an aggregate included: … → 0A000 `invalid UNION/INTERSECT/EXCEPT ORDER BY clause` …", and for VALUES "an aggregate in it fails with 0A000 `not supported yet: aggregates in the ORDER BY of VALUES`".
-- **What 17.11 does** (`g7.out`; verdict C-2e's `g2e.out` W1–W4):
-  - `SELECT 1 UNION SELECT 2 ORDER BY count(*) + zz`, `VALUES (1) ORDER BY count(*) + zz`, `(SELECT 1) ORDER BY count(*) + zz`, `VALUES (1) ORDER BY zz + count(*)` and `SELECT a FROM t UNION SELECT a FROM u ORDER BY zz + 1` → 42703 `column "zz" does not exist`.
-  - `SELECT 1 UNION SELECT 2 ORDER BY count(count(*))` and `VALUES (1) ORDER BY count(count(*))` → 42803 `aggregate function calls cannot be nested`.
-- **Why it is a contradiction.** Read as written, B10 gives these 0A000. The merged crate already gives 42703 for W1–W3: verdict C-2e upheld the deferred refusal, and its rows are in `t_bind_surface`. Card C-2f is bringing G1–G3 to 42803. So draft 4 contradicts 17.11 and merged tests.
-- **The fix.** One sentence in B10: the item is bound first, and its own faults are raised as PG17 raises them (an unknown column 42703, a nested aggregate 42803). Only then is it checked to be an output column, or refused as an aggregate in VALUES's ORDER BY. Add W1–W5 and the two nested forms as pairs. The rest of T-3, the rows g8 … P9 of C-2e-F3, agrees with B9–B11 as written, and stays in C-2f's tests.
+**R2 (REWORK): the NOT IN / `<> ALL` negator has no source in §1.2.**
+- **What draft 4 says.** B22 records "the operator's negator's function, for NOT IN and `<> ALL`", and decides hashing on "its operator (for NOT IN and `<> ALL`, the operator's negator `=`)".
+- **What §1.2 gives.** The `operators(schema, name, arity)` row gives "id, argument types, result type, implementing function". There is no negator, and the crate's `OperatorRow` has none either (`src/catalog.rs:126`). No sentence names the negator's function in another way.
+- **Why it matters.** Brief point 3 asks that §1.2's fields cover every rule that uses them, and this rule cannot be implemented through the trait as written.
+- **The fix,** either of:
+  - (a) Say that the negator's function is the equality function (§1.2) of the operator's input type. For every §3.1 type, `<>`(T, T)'s negator is `=`(T, T) (`s4f0` CAT3), whose function is §1.2's equality: varchar through text's `<>`, `texteq`. This needs no trait change, and this gate recommends it.
+  - (b) Add the negator (`pg_operator.oprnegate`) to the `operators` row, with B-4a reading it.
+
+  Either way, add one Acceptance phrase.
 
 **Checked and sound:**
-- **Q-1's clauses** are right. Its function resolution (`lookup_type_cache`/`GetDefaultOpClass`; varchar → `texteq`; arrays → `array_eq`) matches EQT for all 18 types. The set operation's column type after §3.6 matches E31 and G6a/G6b.
-- **D-1's order** is stated and total.
-- **Q-2 as written is sound and never weaker than 17.11.** It records the source output function, then the target input function, for every conversion by I/O, constant or not, and the element types' functions for array-to-array. 17.11 checks a subset (constants it folds, never `array_out`/`array_in`), and never the excluded unknown-constant input (I17, P02) or a `pg_cast` function's (I20). Every O-8 entry of B37 is a superset of a 17.11 check, observed to run there.
-- **The catalog trait change is sound and minimal.** The type row gives input, output and equality by id and name, the equality optional. It is what Q-1 and Q-2 need and no more, and B-4a's reads (`pg_type`, `pg_opclass`, `pg_amop`) are the right sources.
-- **D-3 matches `buildMergedJoinVar`.** PG17's `l_colvar`/`r_colvar` come from `buildVarFromNSColumn`, so an input join's merged column is a Var of that join's RTE. The §1.3 pair kills MERGED-COPIED.
-- **§4's locking text** matches `CheckSelectLocking`'s order and `transformSetOperationStmt` (G7i re-observed).
-- **The folded follow-ups are written faithfully to their sources,** and none of the QUEUE items is dropped:
-  - C-2-SPEC-3-F1;
-  - F2 items 1–9 with C-2c's, C-2d's and C-2e's additions;
-  - F3 with C-2b's R-1/R-2/F2, C-2c-F1's pairs, C-2d-F1, C-2e's S52/H26/A4/e8/A13e/f8, and T-9 (c)/(d).
+- **R1's rule** (option (a)) matches `build_pertrans_for_aggref` and every A, B, F and O row, and the type is taken after coercion (F10, F11). Its place in D-1's order is stated, and O-8's dropped-output entry runs (K20).
+- **R2's rule:** B10 binds the item first, then fails it as an output column or for an aggregate in VALUES, as 17.11 and C-2e's rows do.
+- **F1's rule** records every denied shape in S, T and E, leaves every control unrecorded, and puts every recorded shape that runs into O-8 (S33, S14, S17, S23, S55, T04, E03). Recording correlated IN is needed (T02, F03). The btree-only date/timestamp operator is never weaker (S55 is in O-8, S56 is denied).
+- **F2:** §4's two names match `crate/f2.out`.
+- **T-7's IN-list rule** is exact for column elements (T15, T16, H03, E11) and conservative for elements that may not fold (O-8). Cross-type operators and array types are excluded correctly (X01, X02, X04, P18, P19, H08, H09). The negator is checked in place of `<>`, with O-8's `int4ne` entry (N01–N06, K07). §1.2's hash list matches CAT3 for all 19 rows.
+- **§1.2's TypeRow fields:**
+  - equality is used by Q-1, R1, F1 and T-7's negator once R2 is fixed;
+  - input and output by Q-2;
+  - hash by T-7.
 
-  Item 7 is closed with a sound reason. T-1, T-2 and W1–W4 are open; W1–W4 is R2.
+  Each is listed per §3.1 type, read from `pg_type`, `pg_opclass`, `pg_amop` and `pg_amproc`, and held in the fixture (B26). With R2 fixed, the set is complete for every rule.
+- **O-8's new entries are each strictly stricter.** Every statement they list runs on 17.11 (author's record; K01–K20 here), and is recorded here.
+- **The previous verdict's findings are closed:**
+  - R1 and R2 as above;
+  - NIT-1: B37 cites `textcat` and `texteq` examples with no `=` of their own (O10–O15);
+  - NIT-2: B22 says array-to-string is one conversion;
+  - NIT-3: the `s4a` headings are fixed;
+  - C-2-SPEC-4-F1 is folded as ruled;
+  - C-2-SPEC-4-F2 is folded.
 
-**NITs:**
-- **NIT-1 (D-1, and B37's last paragraph).** H06's `texteq` is HAVING's own `=`, checked before its argument `textcat`, not the grouping equality. With HAVING's `=` removed, 17.11 names `textcat` first (`g4.out` G2a: `HAVING (max(v) || 'x') IS NOT NULL`). G2c–G2e also name `textcat` first. So H03–H06 do not show that "17.11 has no single order" or that the name "depends on its plan". The outcomes quoted are right and "the record's order decides" stands. Reword, or cite H06 as the outer function named first.
-- **NIT-2 (B22).** "Element types' for an array's elements" means array-to-array only, as B15 says. An array to or from a string records `array_out`/`array_in`, not the element's functions (I13–I16). One clause would say so.
-- **NIT-3 (`pg/s4a.sql`).** Two `\echo` headings hold an apostrophe, and psql reports `unterminated quoted string` (`s4a.out` lines 21, 413). Only the headings are cut; no outcome is affected.
+**NITs** (card text, not the doc):
+- **NIT-1.** D-2's code guidance and "For the orchestrator" item 2 have `TypeRow` gaining `input`, `output` and `equality`, but not `hash`, which §1.2 now gives. Item 2 also omits D-1b from the implementing card's list, and "Draft 4's Q-1, Q-2, R1 and F1 widen `check`'s denials" omits T-7.
+- **NIT-2.** B22's "when its operator … has one input type" reads more plainly as "whose two input types are the same type".
 
-**Rulings on T-1 to T-6:**
-- **T-1:** as recommended; the card that admits aliased joins adds L07's pair.
-- **T-2:** a spec gap, not a correctness fault; C-2-SPEC-4-F2.
-- **T-3:** R2 above.
-- **T-4:** as written. The quoted rows hold under §3.4 and §5.1, and the remaining ones stay in C-2d's and C-2e's tests.
-- **T-5:** as written; re-observed here (M01).
-- **T-6:** not this card's.
+## Implementation consequences (draft 4 as reworked)
+These are the previous verdict's consequences, updated for R1, F1 and T-7, and for this verdict's R1 and R2.
 
-## Implementation consequences
-These hold once the rework lands; R1 adds one rule and one mutant to the implementing card.
+- **(A) A tier-R privilege card, based on C-2f's merge.** It edits the same `statement.rs`, `bind/query.rs`, `bind/expr.rs`, `priv.rs`, `priv_record.rs` and `priv_check.rs` that C-2f does. It does:
+  - **The catalog.**
+    - `src/catalog.rs` `TypeRow` gains `input: FuncRef`, `output: FuncRef`, `equality: Option<FuncRef>` and `hash: Option<FuncRef>`.
+    - `src/types.rs` `type_row`'s three fallback arms gain the four fields.
+    - The double (`tests/support/mod.rs`, `TypeRow` at :177 and :191, `impl Catalog for MemCatalog` at :849) gains §6's rows, including the `pg_amproc` hash functions.
+    - With R2's fix (a), `OperatorRow` is unchanged; with (b), it gains `negator`.
+  - **Q-1, R1, F1 and T-7's record** (D-1, D-1a, D-1b), each as rule g in §5.1's order:
+    - GROUP BY, DISTINCT and set-operation equalities, from the type row, not from `operators(pg_catalog, "=")`;
+    - the arguments of a DISTINCT aggregate with two or more arguments, after their coercion;
+    - the subquery side's equality of an IN, NOT IN, `= ANY` or `= SOME` subquery, and of each correlated `=` AND-term in such a subquery's or an EXISTS's WHERE;
+    - for a list that qualifies, the negator's equality (NOT IN, `<> ALL`) and then the hash function. The list needs counting of IN elements that refer to no column of their query, and the array-shape test of this verdict's R1 fix.
+  - **Q-2 (D-2):** the output, then the input function, at every cast by I/O, the element types' functions for array-to-array, and `array_out`/`array_in` for array-to-string.
+  - **The rows.**
+    - §5.2's new pairs as `t_priv_check` rows: the aggregate bullet, the subquery bullet, the list bullet and its per-type family, the I/O bullets, and the stricter list.
+    - The 11 I-PRIV-RECORD mutants.
+  - **The `t_priv_record` rows that change:**
+    - :316 gains `int8out` and `textin`;
+    - :646 gains `int4eq`;
+    - :662 gains `texteq`;
+    - :860 gains `int4eq`;
+    - :1154 gains `texteq`;
+    - :1159 gains `array_eq`;
+    - C-2f's UNION and INTERSECT rows (Table 2a's H03, H12, H21 and HI1, and N3) gain their equality.
 
-- **Merged code and tests that draft 4 invalidates:**
-  - **The catalog trait (C-2a).**
-    - `src/catalog.rs` `TypeRow` gains `input`, `output` and `equality: Option<…>`.
-    - `src/types.rs` `type_row` builds `TypeRow` in three fallback arms, which need the three fields from the doc's constants.
-    - `tests/support/mod.rs` (the double, `TypeRow` at :177 and :191, `impl Catalog for MemCatalog` at :849) needs §6's new fixture rows.
-    - The change breaks compilation of every caller until all three are done.
-  - **The merged column (C-2a, D-3).** `src/bind/query.rs` `column_expr` expands an input join's merged column into a new subtree at every read. Draft 4 needs a reference to it: a new `Head` (or equivalent) in `src/statement.rs`, an api-surface change. Every walk that reads it must follow it, `src/priv.rs` included, so the conversion is still recorded where the chained merged column is read. The existing pair `SELECT 1 FROM u LEFT JOIN (SELECT c AS a FROM t) v USING (a) JOIN t w USING (a)`, denied `int8` (`priv_check.rs:668`, `priv_record.rs:445`), guards that. `tests/bind_limits.rs:226-231` describes the draft-3 nested COALESCE; its row still binds, but the comment becomes wrong.
-  - **`ARRAY(subquery)` (C-2a, D-5).** `src/bind/expr.rs:993` `not_supported("subquery arguments")` must say `ARRAY subqueries` for `ARRAY(…)`. No test row asserts the old name.
-  - **Type keywords in function position (C-2a, D-4).** `SELECT varchar('x')` and the rest bind as casts today and must give 42601. No existing row asserts the cast.
-  - **`t_priv_record` rows (C-2b to C-2e)** that compare exact records and change under Q-1 and Q-2:
-    - `priv_record.rs:316`, `… SET b = excluded.c::text` (int8 to text by I/O), gains `int8out` and `textin`;
-    - :646, `SELECT count(*) FROM u GROUP BY a`, gains `int4eq` after `count`;
-    - :662, `SELECT d FROM u GROUP BY d ORDER BY d`, gains `texteq`;
-    - :860, `(SELECT * FROM (SELECT a FROM t FOR UPDATE) x) UNION SELECT a FROM u`, gains `int4eq`;
-    - :1154, `SELECT v FROM tv UNION SELECT 'q'::varchar`, gains `texteq`;
-    - :1159, `SELECT ARRAY[v] FROM tv UNION SELECT ARRAY['x'::varchar]`, gains `array_eq`.
+    The tier-R gate checks that no other row changes.
+- **(B) A tier-F card, which may ride with (A):**
+  - D-3: the merged column as a reference, with a new `Head` in `statement.rs` (an api-surface change), every walk following it (`priv.rs` included), MERGED-COPIED, and the chained-merged-cast pair as its privilege guard. The `tests/bind_limits.rs:226-231` comment changes.
+  - D-4: type keywords in function position → 42601.
+  - D-5: `ARRAY subqueries` renamed from `subquery arguments` (`bind/expr.rs:993`).
+  - D-8: the W rows C-2e and C-2f do not hold (W4, W5, W8–W12 and the VALUES forms).
+  - D-9's two forms as `t_bind_surface` rows.
+  - The §2.4, §2.6, §3.1, §3.8 and §4 pairs not yet rows.
+- **C-2f (running against draft 3)** needs no amendment, and nothing it asserts conflicts with draft 4. The equalities its UNION and INTERSECT `t_priv_record` rows lack, and the I/O functions its `t_bind_types` row R1 says the cast does not carry, are (A)'s to add.
+- **C-2g (held; `~/.cache/nv3-review/C-2f-card/C-2g.local.md`) must change before launch:**
+  - **(i) D-7 and Work 3.**
+    - Take the equality from §1.2's type row, not `operators(pg_catalog, "=", 2)`.
+    - Order the equalities by D-1: after every expression function of the statement, query by query, with each query's GROUP BY, then DISTINCT aggregates, then DISTINCT, then set operations.
+    - Replace "an aggregate's DISTINCT is not recorded" by R1's rule.
+    - Better, move Work 3 into (A) and base C-2g on (A), so that C-2g only sweeps.
+  - **(ii) `known.tsv`.**
+    - Drop `pending Q-2`, since Q-2 is ruled.
+    - Add `O8` over-fn kinds for draft 4's stricter calls:
+      - the I/O functions of a column, a typed NULL, or an unread or array conversion;
+      - a constant GROUP BY or DISTINCT item;
+      - a DISTINCT aggregate in a dropped output;
+      - the subquery side's equality where 17.11 runs the subquery row by row, or does not start it;
+      - a list's hash function where the array does not fold, and `int4ne` under a hashed NOT IN.
+    - An under-record of a hash function, a subquery-side equality or a DISTINCT aggregate is never `O8`.
+  - **(iii) The corpus**, which must be re-generated and re-recorded, with new sha256 values in Work 1. Add:
+    - cross-type IN, `= ANY`, NOT IN and EXISTS subqueries, correlated and not (F1);
+    - two-argument DISTINCT aggregates: `string_agg`, `corr` (R1);
+    - IN and NOT IN lists of 8 and 9 constants, and `= ANY` and `<> ALL` over arrays of 8 and 9 elements, as typed literals, `ARRAY[…]`, a FROM-subquery column and a VALUES column (T-7 and this verdict's R1);
+    - cross-type joins under hash and merge joins off, if C-2-SPEC-4-F3 is ruled in.
 
-    No `t_priv_check` row revokes an equality or I/O function, so no existing pair flips.
-- **Card C-2f (running against draft 3)** does not conflict in rules. Draft 4's §3.6, §3.4 (array length per element, strings to arrays by I/O), §2.6 and §3.8 are what C-2f implements. Two things carry over:
-  - Its `t_priv_record` rows over UNION or INTERSECT will lack the equality that draft 4 adds, and the implementing card adds it. These are Table 2a's H03, H12, H21 and HI1 (`varchar`-only records), and N3 (`numeric`).
-  - Its `t_bind_types` row R1 says the I/O cast carries "no function". If the implementing card puts the I/O functions on the cast node, that row changes too. R2's sentence is what C-2f's G1–G3 and the existing W1–W3 rows already do.
-- **Card C-2g (held)** must change:
-  - **(i) D-7 and Work 3.** Take the equality from the type row of §1.2, not from `operators(pg_catalog, "=")`. Order it as D-1 says: after every expression function of the statement, query by query, not after each query's own functions. Apply R1's rule for DISTINCT aggregates in place of "an aggregate's DISTINCT is not recorded".
-  - **(ii) `known.tsv`.** Drop the `pending Q-2` class. Add `O8` lines for the over-fn kinds draft 4 makes stricter: the I/O functions of a column, a typed NULL or an unread or array conversion; a constant GROUP BY or DISTINCT item.
-  - **(iii) The corpus.** Add cross-type IN, ANY and EXISTS subqueries (C-2-SPEC-4-F1) and two-argument DISTINCT aggregates (R1), so the sweep can see both classes.
-  - **(iv)** If Q-1 moves to the implementing card below, Work 3 shrinks to its rows.
-- **The implementing card plan.** No merged C-2 card implements draft 4's new rules.
-  - **(A) The privilege part, a new C-2 card, tier R.** Base it on C-2f's merge: it edits the same `statement.rs`, `bind/query.rs`, `priv_record.rs` and `priv_check.rs`. It does D-1 with R1, D-2, the `TypeRow` fields and the double's rows, §5.2's new pairs, and the 6+1 I-PRIV-RECORD mutants, and updates the six rows above and C-2f's five.
-  - **(B) The rest, a C-2 card, tier F**, which may ride with (A): D-3 (MERGED-COPIED, with PRIV-MERGED-CAST-UNRECORDED's chained pair as its privilege guard), D-4, D-5, R2's rows, and the §2.4/§2.6/§3.1/§3.8/§4 pairs not yet rows.
-  - **Then C-2g**, rebased on (A).
-  - The block on `privileges::check` (C-5, C-6) waits on (A), C-2f, C-2g, and C-2-SPEC-4-F1's ruling.
+    Its scenarios need revokes of `hashint4`, `hashtext`, `int4ne` and the other hash functions, and of the subquery side's equalities.
+  - **(iv)** `Blocks:` the block on `privileges::check` (C-5, C-6) lifts only after (A), C-2f, C-2g, and C-2-SPEC-4-F3's ruling.
+- **Order:** this card's rework 2, then (A) on C-2f's merge (with (B) alongside or after it), then C-2g rebased on (A).
 
 ## Follow-ups
-- **C-2-SPEC-4-F1: a hashed subquery's equality (spec, security; pre-existing since draft 1; needs an orchestrator ruling like Q-1).**
-  - **The gap.** 17.11 builds the hash table of an IN, `= ANY` or NOT IN subquery with the equality of the subquery output's own type. It finds it through `get_compatible_hash_operators`, and `ExecInitSubPlan` checks EXECUTE on it through `ExecBuildGroupingEqual`. That is a different function from the operator's when the operator is cross-type. A correlated EXISTS that the planner turns into a hashed ANY, and a semi-join whose inner side it makes unique, do the same.
-  - **Observed,** with int4eq revoked, as r2, with `t.c` int8, `u.a` int4 and the operator `int84eq` (`g4.out` G3a–G3d, `g5.out` X3–X5, X8):
-    - `SELECT c IN (SELECT a FROM u) FROM t`, `… IN (SELECT a FROM u WHERE false)`, `SELECT c = ANY (SELECT a FROM u) FROM t`, `SELECT c IN (SELECT 1) FROM t`, `SELECT 1 FROM t WHERE c IN (SELECT a FROM u)`, `… OR b = 'q'`, `… WHERE c NOT IN (SELECT a FROM u)` and `SELECT EXISTS (SELECT 1 FROM u WHERE u.a = t.c) FROM t` → 42501 `permission denied for function int4eq`.
-    - Controls: `c = 1`, `t JOIN u ON t.c = u.a`, `c > ANY (SELECT a FROM u)` and `n IN (SELECT i FROM tv)` (no cross-type operator) run, and so does the IN form when the outer scan is never started.
-  - **The record holds only `int84eq`,** so drafts 1–4 are weaker than 17.11 here. Draft 4 did not introduce this.
-  - **The fix.** A spec card rules it: record the right-hand type's equality for a hashable cross-type IN, ANY or NOT IN subquery operator, and for an equality in a correlated EXISTS, either as 17.11 does where its plan is fixed or always, as O-8. It adds pairs, a mutant and C-2g corpus rows. The block on `privileges::check` should wait for the ruling.
-- **C-2-SPEC-4-F2: T-8's reach in §4 (spec, small).** The keyword interval with fields (`INTERVAL YEAR TO MONTH` and the like) is refused by the crate with 0A000, but §4's "Outside, by name" list does not name it. The next binder spec card names it as the crate words it, after observing that message, or the implementing card makes the crate use a listed name.
+- **C-2-SPEC-4-F3: a Memoize cache key's equality (spec, security; pre-existing since draft 1; needs an orchestrator ruling like F1).**
+  - **The gap.** On a parameterized nested loop, 17.11 may put a Memoize node over the inner side, keyed by the outer side's join expressions. `ExecInitMemoize` builds the key comparison with `ExecBuildParamSetEqual`, which checks EXECUTE on each key's equality: the type's own equality (`check_memoizable`'s `lookup_type_cache(…, TYPECACHE_EQ_OPR)`, read from the sources), not the join operator's function. For a cross-type join clause, that is a function the record does not hold.
+  - **Observed** (`g9` M00–M04, `g10` M10–M12), with `mx(c int8)` of 20,000 rows and `my(a int4)` of 100,000 rows indexed on `a`, analyzed, as `r2`, with `int8eq` revoked:
+    - `SELECT count(*) FROM mx JOIN my ON mx.c = my.a` runs under default settings (a Merge Join, M00/M01).
+    - With `enable_hashjoin` and `enable_mergejoin` off, its plan is Nested Loop → Memoize (Cache Key: mx.c) → Index Only Scan (M10, plan shown with nothing revoked). It is denied `permission denied for function int8eq` (M03, M12), and so is its EXPLAIN (M02).
+    - With `enable_memoize` off too, it runs (M11).
+    - With `int4eq` revoked instead, it runs (M04): the key is the outer side's.
+  - **The record** holds `int84eq` alone, so drafts 1–4 are weaker than 17.11 on any plan that memoizes. The planner settings are a session's own (`SET enable_hashjoin = off` needs no privilege), and Memoize is a default-on plan whose choice rests on statistics. This gate did not get it chosen under default settings: its one attempt (M20/M21) chose a merge join.
+  - **The fix.** A spec card rules on it. For example: record, for a join clause or WHERE term that calls an `=` operator with one side over one relation and the other over another, and whose two input types differ, the equality (§1.2) of each input type, either side being a possible outer. Or put it in O-8 as a stricter record. Add pairs, a mutant and C-2g corpus rows.
+  - **Not yet observed,** and the spec card should probe it: whether a memoized parameterized semi join (an IN or EXISTS subquery) checks the outer side's equality too.
+  - **The block** on `privileges::check` should wait for the ruling.
