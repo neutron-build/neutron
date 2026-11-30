@@ -279,6 +279,17 @@ fn release_until_c_done(pz: &Pauser) {
     }
 }
 
+/// [`release_until_c_done`] unless C's end was already taken: `last` is the
+/// event a controller's wait ended on, and when that was C's `Done` (a
+/// mutant's build may end C where the correct one waits), nothing is left to
+/// wait for.
+fn release_c_unless_ended(pz: &Pauser, last: &Event) {
+    if matches!(last, Event::Done("C") | Event::Disconnected) {
+        return;
+    }
+    release_until_c_done(pz);
+}
+
 /// How many source looks one MapLeaf's M4 may make in one checkpoint
 /// (A-3c-C-C-F2; S-STORE §15 "The step budget"): a count, never a clock. A
 /// correct M4 leaves a MapLeaf after at most four (a frame at `k+1`, the
@@ -2813,7 +2824,7 @@ fn t_step2_claim_case() -> Result<(), String> {
         };
         pz.release(HookPoint::ClaimWritten, mapleaf(2));
         let r_y = joined(y.join())?;
-        release_until_c_done(&pz);
+        release_c_unless_ended(&pz, &deciding);
         let r_c = joined(c.join())?;
         Ok(ClaimRun {
             first,
@@ -3118,7 +3129,7 @@ fn drain_map_copy_case() -> Result<(), String> {
         };
         pz.release(HookPoint::ClaimWritten, mapleaf(1));
         let r_y = joined(y.join())?;
-        release_until_c_done(&pz);
+        release_c_unless_ended(&pz, &deciding);
         let r_c = joined(c.join())?;
         Ok(Drained {
             first,
@@ -3404,7 +3415,14 @@ fn record_case(order_run: bool) -> Result<(), String> {
         }
         let before = file.writes().len();
         pz.release_all();
-        release_until_c_done(&pz);
+        if then
+            .as_ref()
+            .is_some_and(|ev| matches!(ev, Event::Done("C") | Event::Disconnected))
+        {
+            // C's end came at the order run's second wait: nothing is left.
+        } else {
+            release_c_unless_ended(&pz, &first_after);
+        }
         let r_c = joined(c.join())?;
         slots.phase_taken(&file, before);
         Ok(RecordRun {
@@ -3659,7 +3677,7 @@ fn t_step2_record_null_case() -> Result<(), String> {
         };
         pz.release(HookPoint::ClaimWritten, mapleaf(3));
         let r_y = joined(y.join())?;
-        release_until_c_done(&pz);
+        release_c_unless_ended(&pz, &deciding);
         let r_c = joined(c.join())?;
         Ok(NullRun {
             first,
@@ -4120,7 +4138,7 @@ fn d1_wait_reader_case() -> Result<(), String> {
         };
         let _ = go_tx.send(());
         let r_holder = joined(r.join())?;
-        release_until_c_done(&pz);
+        release_c_unless_ended(&pz, &deciding);
         let r_c = joined(c.join())?;
         Ok(D1Wait {
             holding,
@@ -4217,7 +4235,7 @@ fn d1_wait_touch_case() -> Result<(), String> {
         };
         pz.release(HookPoint::DrawCandidate, NO_KEY);
         let r_holder = joined(w.join())?;
-        release_until_c_done(&pz);
+        release_c_unless_ended(&pz, &deciding);
         let r_c = joined(c.join())?;
         Ok((
             D1Wait {
@@ -4620,10 +4638,14 @@ fn t_step2_copy_release_case() -> Result<(), String> {
             pool.reserve_find(ImageKey::Lpid(1)).map_err(said),
         );
         pz.release(HookPoint::ClaimCandidate, lpid(1));
+        let mut c_ended = false;
         loop {
             match pz.next_event() {
                 Event::Done("W") | Event::Disconnected => break,
-                Event::Done("C") => break,
+                Event::Done("C") => {
+                    c_ended = true;
+                    break;
+                }
                 Event::Arrived(..) | Event::Seen(..) | Event::Done(_) => {}
             }
         }
@@ -4634,7 +4656,9 @@ fn t_step2_copy_release_case() -> Result<(), String> {
             pool.reserve_find(ImageKey::map(0, 2)).map_err(said),
         );
         pz.release(HookPoint::ReserveUnlatched, NO_KEY);
-        release_until_c_done(&pz);
+        if !c_ended {
+            release_until_c_done(&pz);
+        }
         let r_c = joined(c.join())?;
         Ok(CopyRelease {
             first,
