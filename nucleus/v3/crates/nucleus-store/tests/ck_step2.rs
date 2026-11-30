@@ -4895,15 +4895,14 @@ fn t_step2_starts_again_case() -> Result<(), String> {
         let mut w3_done =
             matches!(deciding, Event::Done("W3")) || matches!(queued, Event::Done("W3"));
         let mut c_done = matches!(queued, Event::Done("C"));
-        loop {
+        while !(w3_done && c_done) {
             match pz.next_event() {
                 Event::Done("W3") => w3_done = true,
                 Event::Done("C") => c_done = true,
                 Event::Disconnected => break,
                 Event::Arrived(..) | Event::Seen(..) | Event::Done(_) => {}
             }
-            if w3_done && c_done {
-                break;
+        }
             }
         }
         let r_w3 = joined(w3.join())?;
