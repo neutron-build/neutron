@@ -21,6 +21,13 @@
 //! `numeric(int4)` revoked (the gate's P2 and the drafter's, observed on PG
 //! 17.11); and the pairs of the gate's mutants Y4 and Y1. N5's and P3g's 42501s
 //! are the doc's rule (§5.1, §8 O-8), stricter than PG 17.11, as J6's is.
+//!
+//! Card C-2e (QUEUE row C-2d-F1): an array type's element length coercion,
+//! as `r2` with EXECUTE on the element type's length function revoked, for
+//! varchar, numeric, interval and timestamp (verdict C-2d's finding, the C-2d
+//! gate's A13 to A16 and the drafter's rows, observed on PG 17.11), and a
+//! common type that coerces no typmod (the drafter's rows). e8's, A13e's and
+//! f8's 42501s are the doc's rule (§8 O-8), as P3g's is.
 
 // Test code: its helpers may unwrap and panic (PLAN-v3 §6.1).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -153,6 +160,18 @@ const INT4EQ_REVOKED: &[Change] = &[revoked("int4eq", &[INT4, INT4])];
 const INT8_REVOKED: &[Change] = &[revoked("int8", &[INT4])];
 /// EXECUTE on `numeric(integer)` revoked from PUBLIC.
 const NUMERIC_REVOKED: &[Change] = &[revoked("numeric", &[INT4])];
+/// EXECUTE on `varchar(character varying, integer, boolean)` revoked from
+/// PUBLIC: the length function of the slice's only same-type row whose
+/// function takes a third argument (card C-2e, QUEUE row C-2d-F1).
+const VARCHAR_REVOKED: &[Change] = &[revoked("varchar", &[1043, 23, 16])];
+/// EXECUTE on `numeric(numeric, integer)` revoked from PUBLIC: the length
+/// function, not `numeric(integer)` above.
+const NUMERIC_LENGTH_REVOKED: &[Change] = &[revoked("numeric", &[1700, 23])];
+/// EXECUTE on `interval(interval, integer)` revoked from PUBLIC.
+const INTERVAL_REVOKED: &[Change] = &[revoked("interval", &[1186, 23])];
+/// EXECUTE on `timestamp(timestamp without time zone, integer)` revoked from
+/// PUBLIC.
+const TIMESTAMP_REVOKED: &[Change] = &[revoked("timestamp", &[1114, 23])];
 /// `REVOKE SELECT (a) ON pt FROM r1`.
 const REVOKE_SELECT_A: &[Change] = &[Change::RevokeRelation {
     role: "r1",
@@ -1351,6 +1370,357 @@ fn t_priv_check() {
                 "r2",
                 "SELECT 1 FROM t WHERE c = ANY (ARRAY[a])",
                 runs,
+            )
+        },
+        // Card C-2e, follow-up C-2d-F1 (verdict C-2d's finding; the C-2d
+        // gate's A13 to A16, `pg/g2d.out` and `g2d2.out`, and the drafter's
+        // `C-2e-card/pg/c2e.out` to `c2e6.out`): with EXECUTE on
+        // `varchar(character varying, integer, boolean)` revoked from PUBLIC,
+        // an array type's element length coercion is checked, in a cast, a
+        // typed constant, an element cast to its array, an ANY operand's
+        // array and a VALUES row (PG 17.11's `ArrayCoerceExpr`, denied there
+        // for a column and a folded constant alike), as `r2`.
+        Case {
+            before: VARCHAR_REVOKED,
+            ..case(
+                "SELECT ARRAY[v]::varchar(2)[] FROM tv",
+                "r2",
+                "SELECT ARRAY[v]::varchar(2)[] FROM tv",
+                Outcome::Denied("function", "varchar"),
+            )
+        },
+        Case {
+            before: VARCHAR_REVOKED,
+            ..case(
+                "SELECT CAST(ARRAY[v] AS varchar(2)[]) FROM tv",
+                "r2",
+                "SELECT CAST(ARRAY[v] AS varchar(2)[]) FROM tv",
+                Outcome::Denied("function", "varchar"),
+            )
+        },
+        Case {
+            before: VARCHAR_REVOKED,
+            ..case(
+                "SELECT 1 FROM tv WHERE ARRAY[v]::varchar(2)[] IS NOT NULL",
+                "r2",
+                "SELECT 1 FROM tv WHERE ARRAY[v]::varchar(2)[] IS NOT NULL",
+                Outcome::Denied("function", "varchar"),
+            )
+        },
+        Case {
+            before: VARCHAR_REVOKED,
+            ..case(
+                "SELECT ARRAY['abc']::varchar(2)[]",
+                "r2",
+                "SELECT ARRAY['abc']::varchar(2)[]",
+                Outcome::Denied("function", "varchar"),
+            )
+        },
+        Case {
+            before: VARCHAR_REVOKED,
+            ..case(
+                "SELECT '{abc}'::varchar(2)[]",
+                "r2",
+                "SELECT '{abc}'::varchar(2)[]",
+                Outcome::Denied("function", "varchar"),
+            )
+        },
+        Case {
+            before: VARCHAR_REVOKED,
+            ..case(
+                "SELECT ARRAY['abc']::varchar(3)[]",
+                "r2",
+                "SELECT ARRAY['abc']::varchar(3)[]",
+                Outcome::Denied("function", "varchar"),
+            )
+        },
+        Case {
+            before: VARCHAR_REVOKED,
+            ..case(
+                "SELECT '{abc}'::varchar(3)[]",
+                "r2",
+                "SELECT '{abc}'::varchar(3)[]",
+                Outcome::Denied("function", "varchar"),
+            )
+        },
+        Case {
+            before: VARCHAR_REVOKED,
+            ..case(
+                "SELECT v::varchar(2)[] FROM tv",
+                "r2",
+                "SELECT v::varchar(2)[] FROM tv",
+                Outcome::Denied("function", "varchar"),
+            )
+        },
+        Case {
+            before: VARCHAR_REVOKED,
+            ..case(
+                "SELECT v::varchar(3)[] FROM tv",
+                "r2",
+                "SELECT v::varchar(3)[] FROM tv",
+                Outcome::Denied("function", "varchar"),
+            )
+        },
+        Case {
+            before: VARCHAR_REVOKED,
+            ..case(
+                "SELECT ARRAY[i]::varchar(2)[] FROM tv",
+                "r2",
+                "SELECT ARRAY[i]::varchar(2)[] FROM tv",
+                Outcome::Denied("function", "varchar"),
+            )
+        },
+        Case {
+            before: VARCHAR_REVOKED,
+            ..case(
+                "SELECT 1 FROM tv ORDER BY ARRAY[v]::varchar(2)[]",
+                "r2",
+                "SELECT 1 FROM tv ORDER BY ARRAY[v]::varchar(2)[]",
+                Outcome::Denied("function", "varchar"),
+            )
+        },
+        Case {
+            before: VARCHAR_REVOKED,
+            ..case(
+                "SELECT (SELECT ARRAY[v] FROM tv LIMIT 1)::varchar(2)[]",
+                "r2",
+                "SELECT (SELECT ARRAY[v] FROM tv LIMIT 1)::varchar(2)[]",
+                Outcome::Denied("function", "varchar"),
+            )
+        },
+        Case {
+            before: VARCHAR_REVOKED,
+            ..case(
+                "SELECT 1 FROM tv WHERE v = ANY (ARRAY[v]::varchar(2)[])",
+                "r2",
+                "SELECT 1 FROM tv WHERE v = ANY (ARRAY[v]::varchar(2)[])",
+                Outcome::Denied("function", "varchar"),
+            )
+        },
+        Case {
+            before: VARCHAR_REVOKED,
+            ..case(
+                "VALUES ('{abc}'::varchar(2)[])",
+                "r2",
+                "VALUES ('{abc}'::varchar(2)[])",
+                Outcome::Denied("function", "varchar"),
+            )
+        },
+        // §8 O-8's kind, as P3g's: PG 17.11 runs both, a coercion to a
+        // looser typmod that leaves no call in its plan, and an output its
+        // plan drops. §5.1's rule denies them here.
+        Case {
+            before: VARCHAR_REVOKED,
+            ..case(
+                "O-8: SELECT ARRAY[v]::varchar(5)[] FROM tv",
+                "r2",
+                "SELECT ARRAY[v]::varchar(5)[] FROM tv",
+                Outcome::Denied("function", "varchar"),
+            )
+        },
+        Case {
+            before: VARCHAR_REVOKED,
+            ..case(
+                "O-8: SELECT 1 FROM (SELECT ARRAY[v]::varchar(2)[] FROM tv) s",
+                "r2",
+                "SELECT 1 FROM (SELECT ARRAY[v]::varchar(2)[] FROM tv) s",
+                Outcome::Denied("function", "varchar"),
+            )
+        },
+        // The scalar form: the control, denied at the base too.
+        Case {
+            before: VARCHAR_REVOKED,
+            ..case(
+                "SELECT v::varchar(2) FROM tv",
+                "r2",
+                "SELECT v::varchar(2) FROM tv",
+                Outcome::Denied("function", "varchar"),
+            )
+        },
+        // The controls that run: the typmod is the array's own, so there is
+        // no node, and an element cast to an array of no typmod. PG 17.11
+        // denies none of them for the function: the first three it runs
+        // (`c2e.out`, e9 and e16; `g2d2.out`, V10ctl), and the fourth it
+        // binds, its I/O conversion failing only at execution (`c2e.out`, k1).
+        Case {
+            before: VARCHAR_REVOKED,
+            ..case(
+                "SELECT ARRAY[v]::varchar(3)[] FROM tv",
+                "r2",
+                "SELECT ARRAY[v]::varchar(3)[] FROM tv",
+                runs,
+            )
+        },
+        Case {
+            before: VARCHAR_REVOKED,
+            ..case(
+                "SELECT ARRAY[v]::varchar[] FROM tv",
+                "r2",
+                "SELECT ARRAY[v]::varchar[] FROM tv",
+                runs,
+            )
+        },
+        Case {
+            before: VARCHAR_REVOKED,
+            ..case(
+                "SELECT COALESCE(ARRAY[v], ARRAY[v])::varchar(3)[] FROM tv",
+                "r2",
+                "SELECT COALESCE(ARRAY[v], ARRAY[v])::varchar(3)[] FROM tv",
+                runs,
+            )
+        },
+        Case {
+            before: VARCHAR_REVOKED,
+            ..case("SELECT v::varchar[] FROM tv", "r2", "SELECT v::varchar[] FROM tv", runs)
+        },
+        Case {
+            before: VARCHAR_REVOKED,
+            ..case("SELECT v::varchar(3) FROM tv", "r2", "SELECT v::varchar(3) FROM tv", runs)
+        },
+        // A common type whose inputs differ in typmod only is of no typmod,
+        // so no length function is called (PG17 `select_common_typmod` and
+        // `coerce_to_common_type`; 17.11 runs each under the same revoke,
+        // where the base denied the first two).
+        Case {
+            before: VARCHAR_REVOKED,
+            ..case(
+                "SELECT COALESCE(v, 'q'::varchar) FROM tv",
+                "r2",
+                "SELECT COALESCE(v, 'q'::varchar) FROM tv",
+                runs,
+            )
+        },
+        Case {
+            before: VARCHAR_REVOKED,
+            ..case(
+                "SELECT GREATEST(v, 'q'::varchar) FROM tv",
+                "r2",
+                "SELECT GREATEST(v, 'q'::varchar) FROM tv",
+                runs,
+            )
+        },
+        Case {
+            before: VARCHAR_REVOKED,
+            ..case(
+                "SELECT v FROM tv UNION SELECT 'q'::varchar",
+                "r2",
+                "SELECT v FROM tv UNION SELECT 'q'::varchar",
+                runs,
+            )
+        },
+        Case {
+            before: VARCHAR_REVOKED,
+            ..case(
+                "SELECT ARRAY[v] FROM tv UNION SELECT ARRAY['x'::varchar]",
+                "r2",
+                "SELECT ARRAY[v] FROM tv UNION SELECT ARRAY['x'::varchar]",
+                runs,
+            )
+        },
+        Case {
+            before: VARCHAR_REVOKED,
+            ..case(
+                "SELECT COALESCE(ARRAY[v], ARRAY['x'::varchar]) FROM tv",
+                "r2",
+                "SELECT COALESCE(ARRAY[v], ARRAY['x'::varchar]) FROM tv",
+                runs,
+            )
+        },
+        Case {
+            before: VARCHAR_REVOKED,
+            ..case("SELECT COALESCE(v, v) FROM tv", "r2", "SELECT COALESCE(v, v) FROM tv", runs)
+        },
+        // The other length functions: `numeric(numeric, integer)`, not
+        // `numeric(integer)`, with the scalar control; the array of the
+        // column's own typmod runs.
+        Case {
+            before: NUMERIC_LENGTH_REVOKED,
+            ..case(
+                "SELECT ARRAY[n]::numeric(3,1)[] FROM tv",
+                "r2",
+                "SELECT ARRAY[n]::numeric(3,1)[] FROM tv",
+                Outcome::Denied("function", "numeric"),
+            )
+        },
+        Case {
+            before: NUMERIC_LENGTH_REVOKED,
+            ..case(
+                "SELECT '{1.0}'::numeric(3,1)[]",
+                "r2",
+                "SELECT '{1.0}'::numeric(3,1)[]",
+                Outcome::Denied("function", "numeric"),
+            )
+        },
+        Case {
+            before: NUMERIC_LENGTH_REVOKED,
+            ..case(
+                "SELECT n::numeric(3,1) FROM tv",
+                "r2",
+                "SELECT n::numeric(3,1) FROM tv",
+                Outcome::Denied("function", "numeric"),
+            )
+        },
+        Case {
+            before: NUMERIC_LENGTH_REVOKED,
+            ..case(
+                "SELECT ARRAY[n]::numeric(5,2)[] FROM tv",
+                "r2",
+                "SELECT ARRAY[n]::numeric(5,2)[] FROM tv",
+                runs,
+            )
+        },
+        Case {
+            before: INTERVAL_REVOKED,
+            ..case(
+                "SELECT ARRAY['1 day 01:02:03.456'::interval]::interval(1)[]",
+                "r2",
+                "SELECT ARRAY['1 day 01:02:03.456'::interval]::interval(1)[]",
+                Outcome::Denied("function", "interval"),
+            )
+        },
+        Case {
+            before: INTERVAL_REVOKED,
+            ..case(
+                "SELECT '{1 day}'::interval(1)[]",
+                "r2",
+                "SELECT '{1 day}'::interval(1)[]",
+                Outcome::Denied("function", "interval"),
+            )
+        },
+        Case {
+            before: INTERVAL_REVOKED,
+            ..case(
+                "SELECT ('1 day 01:02:03.456'::interval)::interval(1)",
+                "r2",
+                "SELECT ('1 day 01:02:03.456'::interval)::interval(1)",
+                Outcome::Denied("function", "interval"),
+            )
+        },
+        Case {
+            before: INTERVAL_REVOKED,
+            ..case(
+                "SELECT ARRAY['1 day'::interval(1)]::interval(1)[]",
+                "r2",
+                "SELECT ARRAY['1 day'::interval(1)]::interval(1)[]",
+                runs,
+            )
+        },
+        Case {
+            before: TIMESTAMP_REVOKED,
+            ..case(
+                "SELECT ARRAY['2020-01-01 01:02:03.456'::timestamp]::timestamp(0)[]",
+                "r2",
+                "SELECT ARRAY['2020-01-01 01:02:03.456'::timestamp]::timestamp(0)[]",
+                Outcome::Denied("function", "timestamp"),
+            )
+        },
+        Case {
+            before: TIMESTAMP_REVOKED,
+            ..case(
+                "SELECT '{2020-01-01 00:00:00}'::timestamp(0)[]",
+                "r2",
+                "SELECT '{2020-01-01 00:00:00}'::timestamp(0)[]",
+                Outcome::Denied("function", "timestamp"),
             )
         },
     ]
