@@ -1151,8 +1151,9 @@ impl Binder<'_> {
                         return Err(BindError::NestedAggregate);
                     }
                     // The arguments are bound again inside this aggregate, so an aggregate
-                    // in them is seen as nested. The level is open still when they are
-                    // bound: a subquery of theirs opens and closes its own levels alike.
+                    // in them is seen as nested.
+                    // The level is open still when they are bound: a subquery of theirs
+                    // opens and closes its own levels alike.
                     state.in_aggregate += 1;
                     let mut again = Vec::with_capacity(args.len());
                     for arg in &list.args {

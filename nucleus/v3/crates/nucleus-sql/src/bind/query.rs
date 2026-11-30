@@ -223,8 +223,8 @@ fn integer_constant(expr: &AExpr) -> Option<usize> {
 impl Binder<'_> {
     /// Bind a query (docs/C-2-binder.md §4's queries).
     pub(crate) fn bind_query(&mut self, query: &Query) -> Result<BoundQuery, BindError> {
-        // A query of its own resolves its outputs' unknowns, whatever its neighbour is,
-        // and binds without the refusal an enclosing ORDER BY expression carries: a
+        // A query of its own resolves its outputs' unknowns, whatever its neighbour is.
+        // It binds without the refusal an enclosing ORDER BY expression carries: a
         // subquery of that expression is any other query, and its aggregates are its own
         // (card C-2e, follow-up C-2d-F3).
         let saved = self.resolve_unknowns;
