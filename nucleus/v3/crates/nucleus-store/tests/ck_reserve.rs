@@ -726,12 +726,21 @@ fn cross<H: Harness>() -> Result<(), String> {
     }
     // Release everything, join, and only then judge.
     pz.release_all().map_err(said)?;
+    let r_a = joined::<H, _>(a, "A");
+    let r_b = joined::<H, _>(Some(b), "B");
+    // The count is read after both joins, as Work 2 says ("when both writers
+    // have ended"), in a statement of its own: a guard held across a join is
+    // locked again by the hook of a writer that join runs, on the one OS
+    // thread every model task shares, and the run hangs where no step count
+    // can end it (verdict A-3c-C-E, RW-1). Read before B's join, it would
+    // also miss B's claim, which runs only once B is released.
+    let counts = lock(&counts).clone();
     let seen = Cross {
         first,
         decided,
-        counts: lock(&counts).clone(),
-        r_a: joined::<H, _>(a, "A"),
-        r_b: joined::<H, _>(Some(b), "B"),
+        counts,
+        r_a,
+        r_b,
     };
     // B arrived inside its claim, at page 10's copy in frame `N`.
     if seen.first != Some(Event::Arrived(ClaimCandidate, lpid(10), f_n)) {
