@@ -216,6 +216,37 @@ pub fn evict_everything<P: Primitives>(pool: &Pool<WbFile, P>) -> Result<(), Sto
     )))
 }
 
+/// The free (card A-4a-B, Work 8; S3, "as A-4b's free will make them";
+/// `btree_support::free_lpid` on `WbFile`): `wb_support::drive::s3_free`'s
+/// composition, in one gated operation. `g = gate_shared()`; pin
+/// `MapLeaf(x / fanout)` and `Lpid(x)` under the gate; latch the page
+/// exclusively; `old = set_entry(x, Ref::NULL, &g)`; `mark_freed()`; drop
+/// the latch; `supersede(old, &g)`; `release_lpid(x)`; drop the pins and
+/// `g`. Answers the entry the free replaced.
+///
+/// # Errors
+///
+/// As the pool.
+pub fn free_lpid<P: Primitives>(
+    pool: &Pool<WbFile, P>,
+    x: u64,
+    fanout: u64,
+) -> Result<Ref, StoreError> {
+    let g = pool.gate_shared()?;
+    let leaf = pin(pool, PageKey::MapLeaf(x / fanout), &Hold::gated(&g))?;
+    let page = pin(pool, PageKey::Lpid(x), &Hold::gated(&g))?;
+    let mut guard = page.latch_exclusive()?;
+    let old = pool.set_entry(x, Ref::NULL, &g)?;
+    guard.mark_freed()?;
+    drop(guard);
+    pool.supersede(old, &g)?;
+    pool.release_lpid(x)?;
+    drop(page);
+    drop(leaf);
+    drop(g);
+    Ok(old)
+}
+
 /// MapLeaf `m`'s current ref (§4.1): its home, or null while no write of its
 /// frame has given it one. Read under its MapInner's latch, as
 /// `latch_leaf_parent` takes it: a call that may wait for that latch, so
@@ -578,9 +609,12 @@ pub fn build<P: Primitives>(pool: &Pool<WbFile, P>, shape: &Shape) -> Result<u64
 
 /// An inner page over `children` and `right`, its separators sized so that
 /// the page has exactly `free` bytes free (`btree_spec`'s
-/// `inner_with_free`): each separator `0x00`, then `i + 1`, then zeros, so
-/// that the separators ascend and each lies below every key of a leaf whose
-/// cells start with `0x01`. Answers the page's LPID.
+/// `inner_with_free`): each separator is `sep_prefix`, then `i + 1`, then
+/// zeros, so that the separators ascend, each lies below every key of a
+/// leaf whose cells start with `0x01`, and a page's separators all lie
+/// above those of the page above it when `sep_prefix` is longer by one
+/// byte per level (`[0x00]` at the root, `[0x00, 0xFF]` below, ...) and
+/// that byte is above the index byte. Answers the page's LPID.
 ///
 /// # Errors
 ///
@@ -590,29 +624,43 @@ pub fn inner_with_free<P: Primitives>(
     children: &[u64],
     right: u64,
     free: usize,
+    sep_prefix: &[u8],
 ) -> Result<u64, StoreError> {
     let n = children.len();
+    let overhead = 14 * n;
     let seps = usable()
         .checked_sub(free)
-        .and_then(|u| u.checked_sub(14 * n))
+        .and_then(|u| u.checked_sub(overhead))
+        .and_then(|u| u.checked_sub(n.saturating_mul(sep_prefix.len().saturating_add(1))))
         .ok_or_else(|| invalid("the fixture's inner page cannot leave that much free"))?;
-    if n == 0 || seps < 2 * n || seps > n * k_max() {
+    if n == 0 || seps < n || seps > n * k_max() {
         return Err(invalid(&format!(
-            "the fixture's inner page needs {seps} separator bytes over {n} cells"
+            "the fixture's inner page needs {seps} zero bytes over {n} cells"
         )));
     }
     let (q, r) = (seps / n, seps % n);
     let mut cells: Vec<(u64, Vec<u8>)> = Vec::with_capacity(n);
     for (i, c) in children.iter().enumerate() {
         let len = q + usize::from(i < r);
-        let second = u8::try_from(i + 1).map_err(|_| invalid("too many children"))?;
-        let mut sep = vec![0x00; len];
-        if let Some(at) = sep.get_mut(1) {
-            *at = second;
-        }
+        let mut sep = sep_prefix.to_vec();
+        sep.push(u8::try_from(i + 1).map_err(|_| invalid("too many children"))?);
+        sep.resize(sep.len() + len, 0x00);
         cells.push((*c, sep));
     }
     build_inner_over(pool, &cells, right)
+}
+
+/// The separator prefix of the inner page `levels` above the leaf, for
+/// [`inner_with_free`]: `[0x00]` at the page above the leaf, then one more
+/// `0xFF` byte per level, so that each page's separators lie above those
+/// of the page above it.
+pub fn sep_prefix(levels_above_leaf: u64) -> Vec<u8> {
+    let mut out = vec![0x00];
+    out.extend(std::iter::repeat_n(
+        0xFF,
+        usize::try_from(levels_above_leaf).unwrap_or(0),
+    ));
+    out
 }
 
 /// A leaf of [`filler_cells`] leaving `free` bytes free: the page's LPID.
@@ -697,12 +745,12 @@ pub fn tree_of_height_3<P: Primitives>(
         below.push(fresh_page(pool)?);
     }
     let target = full_leaf(pool, &[0x01], 30)?;
-    let parent = inner_with_free(pool, &below, target, 0)?;
+    let parent = inner_with_free(pool, &below, target, 0, &[0x00, 0xFF])?;
     let mut above = Vec::with_capacity(fillers);
     for _ in 0..fillers {
         above.push(fresh_page(pool)?);
     }
-    let root = inner_with_free(pool, &above, parent, 0)?;
+    let root = inner_with_free(pool, &above, parent, 0, &[0x00])?;
     below.extend(above);
     Ok(Tall {
         root,
@@ -1096,6 +1144,10 @@ pub struct Thread {
     pub leaf_pins: Vec<PageKey>,
     /// The tree-page pins it holds.
     pub page_pins: Vec<PageKey>,
+    /// The most MapLeaf pins it held at once.
+    pub max_leaf_pins: usize,
+    /// The most tree-page pins it held at once.
+    pub max_page_pins: usize,
 }
 
 /// The controller's rules, each off until a test sets it.
@@ -1210,8 +1262,10 @@ impl<T: ThreadTag, P: Primitives> Shared<T, P> {
                     if counted {
                         if matches!(key, PageKey::MapLeaf(_)) {
                             thread.leaf_pins.push(*key);
+                            thread.max_leaf_pins = thread.max_leaf_pins.max(thread.leaf_pins.len());
                         } else {
                             thread.page_pins.push(*key);
+                            thread.max_page_pins = thread.max_page_pins.max(thread.page_pins.len());
                         }
                         if let Some((leaves, pages)) = rules.pin_limits
                             && (thread.leaf_pins.len() > leaves || thread.page_pins.len() > pages)
