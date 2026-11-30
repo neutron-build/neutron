@@ -28,7 +28,7 @@ use sqlparser::ast::{ObjectName, Statement};
 
 use crate::catalog::{Catalog, PgType, SchemaId, TypeRow};
 use crate::error::{BindError, Notice};
-use crate::statement::{BoundStatement, Clause, Rte, RteColumn, RteKind};
+use crate::statement::{BoundStatement, Clause, OutputColumn, Rte, RteColumn, RteKind};
 use crate::types;
 
 pub use name::effective_path;
@@ -163,6 +163,11 @@ pub(crate) struct Level {
     pub in_aggregate: usize,
     /// Whether an aggregate belongs to this level (§2.6).
     pub has_aggregate: bool,
+    /// The output columns of the body whose ORDER BY expression this level
+    /// is the namespace of, as the level's one input (card C-2f, D-9 (b),
+    /// (c)): a bare name of them binds here, as a reference that is no
+    /// relation's. Empty for every other level.
+    pub outputs: Vec<OutputColumn>,
 }
 
 /// What keeps a level's items from being seen from the level above it
@@ -216,24 +221,35 @@ pub(crate) struct Binder<'a> {
     /// own is reported first, and `bind_output_order` then fails the item
     /// with `error`, the body's refusal.
     pub(crate) order_refusal: Option<OrderRefusal>,
+    /// The range-table entry of an INSERT's target, while the statement's
+    /// source is bound (§3.8; card C-2f, NIT-7): an item of the statement's
+    /// level there, but no named input of it. A reference to the target by
+    /// its name from the source is refused as PG17's `errorMissingRTE`
+    /// refuses it. `None` everywhere else.
+    pub(crate) insert_target: Option<usize>,
 }
 
 /// What the binder carries while the ORDER BY expression of a body that is
 /// not one SELECT is bound (card C-2e, follow-up C-2d-F3).
 pub(crate) struct OrderRefusal {
     /// The body's refusal: the set operation's 0A000, or §4's 0A000 for an
-    /// aggregate over a VALUES list or a parenthesized query.
+    /// aggregate over a VALUES list; a parenthesized query's clause is its
+    /// own (card C-2f, D-9 (a)).
     pub(crate) error: BindError,
     /// Whether an aggregate was met in the expression.
     pub(crate) met: bool,
+    /// How many aggregates of the expression have their arguments being
+    /// bound again: an aggregate met under this count is nested (card C-2f,
+    /// D-9 (d)), as `Level::in_aggregate` makes one under a level.
+    pub(crate) in_aggregate: usize,
 }
 
 impl OrderRefusal {
-    /// The item's refusal, when it fails: a set operation refuses every
-    /// expression, and a VALUES list or a parenthesized query refuses the
-    /// item when it holds an aggregate.
-    fn failure(self, set_operation: bool) -> Option<BindError> {
-        (set_operation || self.met).then_some(self.error)
+    /// The item's refusal, when it fails: a set operation refuses every key
+    /// that is not one bare output column, and a VALUES list refuses the item
+    /// when it holds an aggregate (card C-2f, D-9 (c)).
+    fn failure(self, set_operation: bool, bare_output_column: bool) -> Option<BindError> {
+        (self.met || (set_operation && !bare_output_column)).then_some(self.error)
     }
 }
 
@@ -264,6 +280,7 @@ pub fn bind(statement: &Statement, input: &BindInput<'_>) -> Result<BoundStateme
         output_clause: Clause::SelectList,
         resolve_unknowns: true,
         order_refusal: None,
+        insert_target: None,
     };
     let mut bound = binder.bind_statement(statement)?;
     // §1.1 item 6, §5.1: the privilege record, a pure function of the bound
@@ -287,6 +304,7 @@ impl<'a> Binder<'a> {
             names: Vec::new(),
             in_aggregate: 0,
             has_aggregate: false,
+            outputs: Vec::new(),
         });
         self.levels.len() - 1
     }
@@ -522,6 +540,8 @@ impl<'a> Binder<'a> {
             Clause::Values => Some("VALUES"),
             Clause::Set | Clause::ConflictSet => Some("UPDATE"),
             Clause::Limit => Some("LIMIT"),
+            // OFFSET names itself, as PG17's `transformLimitClause` does (card C-2f, D-10).
+            Clause::Offset => Some("OFFSET"),
             Clause::ConflictWhere => Some("WHERE"),
             Clause::SelectList
             | Clause::Having

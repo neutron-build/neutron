@@ -63,6 +63,10 @@ impl Binder<'_> {
         // SET and WHERE (§3.8), where `bind_conflict` registers them.
         let target_names = target.names.clone();
         self.add_item(target)?;
+        // From the source, a reference to the target by its name cannot reach
+        // it (§3.8; card C-2f, NIT-7): so the name paths are told of it until
+        // the source is bound.
+        self.insert_target = Some(target_rte);
 
         // The target list.
         let mut target_columns: Vec<u16> = Vec::new();
@@ -80,8 +84,22 @@ impl Binder<'_> {
         // statement's level, which a source with a FROM of its own cannot see.
         // What the source is: a VALUES list, which binds row by row against
         // the target's columns (§3.8), or a query.
+        // The row path is for a VALUES list that is the whole source, with no
+        // clause written on it (PG17 `transformInsertStmt`'s `isGeneralSelect`);
+        // a VALUES source with an ORDER BY, a LIMIT, an OFFSET, a FETCH or a
+        // locking clause is a general query, bound as INSERT … SELECT's is,
+        // its clauses bound into the statement and recorded (card C-2f, D-5).
         let values_ast = match insert.source.as_ref().map(|source| source.body.as_ref()) {
-            Some(ASetExpr::Values(values)) => Some(values),
+            Some(ASetExpr::Values(values))
+                if insert
+                    .source
+                    .as_ref()
+                    .is_some_and(|source| plain_values(source)) =>
+            {
+                Some(values)
+            }
+            // A VALUES list with a clause on the source: a general query.
+            Some(ASetExpr::Values(_)) => None,
             Some(
                 ASetExpr::Select(_)
                 | ASetExpr::Query(_)
@@ -186,6 +204,8 @@ impl Binder<'_> {
         } else if let Some(bound) = query.as_mut() {
             coerce_query_to_columns(&mut self, bound, &targets)?;
         }
+        // The source is bound: the target's name is DO UPDATE's and RETURNING's to reach (§3.8).
+        self.insert_target = None;
         let conflict = self.bind_conflict(insert, target_rte, &columns, &exposed, &target_names)?;
         let (returning, outputs) = self.bind_returning(insert.returning.as_deref())?;
         let insert = BoundInsert {
@@ -574,4 +594,16 @@ struct StatementParts {
     insert: Option<BoundInsert>,
     update: Option<BoundUpdate>,
     delete: Option<Delete>,
+}
+
+/// Whether an INSERT's VALUES source is bound row by row (card C-2f, D-5):
+/// when the source query holds no WITH, no ORDER BY, no LIMIT or OFFSET, no
+/// FETCH and no locking clause. Each of them makes it a general query, as
+/// PG17's `transformInsertStmt` reads `isGeneralSelect`.
+fn plain_values(source: &sqlparser::ast::Query) -> bool {
+    source.with.is_none()
+        && source.order_by.is_none()
+        && source.limit_clause.is_none()
+        && source.fetch.is_none()
+        && source.locks.is_empty()
 }

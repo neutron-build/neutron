@@ -100,10 +100,6 @@ pub(crate) fn can_coerce(b: &Binder<'_>, from: u32, to: u32, ctx: CoercionContex
     if from == types::UNKNOWN || from == to {
         return true;
     }
-    if ctx == CoercionContext::Explicit && types::array_of(from) == Some(to) {
-        // `x::int4[]`: an explicit cast of an element to its array makes a one-element array (PG17).
-        return true;
-    }
     if let (Some(fe), Some(te)) = (types::array_element(from), types::array_element(to)) {
         return can_coerce(b, fe, te, ctx);
     }
@@ -170,8 +166,9 @@ pub(crate) fn coerce(
                 return same_type(b, typed, target, ctx);
             }
             Head::Const { text: None } => {
-                // A typed NULL: it has no length, so it takes the target's typmod.
-                return Ok(Expr::leaf(target, Head::Const { text: None }));
+                // A NULL takes the target type with no typmod, then the typmod step: of a scalar target it only takes the typmod, of an array target it gets the element's length node (PG 17.11 checks it there; card C-2f, follow-up C-2e-F1).
+                let typed = Expr::leaf(PgType::bare(target.oid), Head::Const { text: None });
+                return same_type(b, typed, target, ctx);
             }
             Head::Param { index } => {
                 let index = *index;
@@ -192,20 +189,6 @@ pub(crate) fn coerce(
     }
     if expr.ty.oid == target.oid {
         return same_type(b, expr, target, ctx);
-    }
-    if ctx == CoercionContext::Explicit && types::array_of(expr.ty.oid) == Some(target.oid) {
-        let elem_type = PgType::bare(expr.ty.oid);
-        let elem = same_type(b, expr, elem_type, ctx)?;
-        // The array is built of no typmod, whatever its element's (PG17's path
-        // is an I/O conversion, `CoerceViaIO`, of none), and takes the typmod
-        // step like any value of the target type (card C-2e, follow-up C-2d-F1).
-        let array = Expr::node(
-            PgType::bare(target.oid),
-            Head::Array,
-            vec![elem],
-            Vec::new(),
-        );
-        return same_type(b, array, target, ctx);
     }
     let from = expr.ty.oid;
     match method(b, from, target.oid, ctx) {
@@ -238,7 +221,13 @@ fn same_type(
     if target.typmod < 0 || expr.ty.typmod == target.typmod {
         return Ok(expr);
     }
-    if let Head::Const { text: None } = expr.head {
+    // A scalar target's typed NULL: it has no length, so it takes the target's
+    // typmod and no node (PG17 folds a strict call over a NULL before any
+    // check). An array target's falls through to the element's node, as any
+    // other value of the array type (card C-2f, D-1).
+    if let Head::Const { text: None } = expr.head
+        && types::array_element(target.oid).is_none()
+    {
         expr.ty = target;
         return Ok(expr);
     }

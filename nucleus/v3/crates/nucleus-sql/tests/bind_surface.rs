@@ -9,9 +9,25 @@
 //! and a column reference in a top-level VALUES row. A set operation's ORDER BY
 //! takes an output column's position or name only, as PG 17.11 refuses every
 //! expression there (the C-2d gate's `pg/g2d2.out`, and the drafter's rows);
-//! an aggregate in the ORDER BY of a VALUES list or of a parenthesized query
-//! is refused by §4's 0A000, where 17.11 fails at execution or binds it. The
-//! shapes that bind are rows of the `run` calls after the table.
+//! an aggregate in the ORDER BY of a VALUES list is refused by §4's 0A000,
+//! where 17.11 fails at execution; the ORDER BY of a parenthesized query goes
+//! to that query, as 17.11's does (card C-2f). The shapes that bind are rows
+//! of the `run` calls after the table.
+//!
+//! Card C-2f (QUEUE rows C-2e-F2 and C-2e-F3; verdict C-2e, follow-ups F2 and
+//! F3; 17.11 in `C-2f-card/pg/c2f.out` to `c2f5.out` and the C-2e gate's
+//! `g2e.out`, `g2e2.out`): a VALUES source of INSERT with an ORDER BY, a
+//! LIMIT, an OFFSET, a FETCH or a locking clause is a general query, its
+//! clauses bound and recorded, and a DEFAULT in it is 42601; a query's own
+//! locking clause over a VALUES body is 0A000 `%s cannot be applied to
+//! VALUES`; an ORDER BY over a parenthesized query goes to the innermost
+//! query of the parentheses, a second one being 42601; the ORDER BY
+//! expression of a VALUES list or of a set operation sees the output columns
+//! in a level of its own, a fault of its own coming first, a nested aggregate
+//! 42803; a number that is not an int4 is 42601, a negative position 42P10;
+//! an aggregate in OFFSET names OFFSET; the INSERT target is unreachable by
+//! name from the source; and an aggregate whose argument holds a subquery
+//! with columns of its own binds. The rows that bind are in the `run` calls.
 
 mod support;
 
@@ -511,10 +527,11 @@ fn t_bind_surface() {
             refused!("aggregates in the ORDER BY of VALUES"),
         ),
         // 17.11 refuses the second clause, 42601 `multiple ORDER BY clauses
-        // not allowed` (`insertSelectOptions`): here the aggregate's refusal.
+        // not allowed` (`insertSelectOptions`): here the same, the clause
+        // going to the inner query (card C-2f, follow-up C-2e-F3; e50).
         (
             "(VALUES (1) ORDER BY 1) ORDER BY count(*)",
-            refused!("aggregates in the ORDER BY of VALUES"),
+            Expect::Err("42601", "multiple ORDER BY clauses not allowed", "", ""),
         ),
         (
             "VALUES (1) ORDER BY sum(1)",
@@ -660,32 +677,26 @@ fn t_bind_surface() {
         // The ORDER BY of a parenthesized SELECT: PG 17.11 gives the clause
         // to the SELECT (`insertSelectOptions`), which runs three of these,
         // refuses one with 42803 and the fifth as a second clause, 42601.
-        // Here an aggregate in it is refused by §4's 0A000.
-        (
-            "(SELECT 1) ORDER BY count(*)",
-            refused!("aggregates in the ORDER BY of a parenthesized query"),
-        ),
-        (
-            "((SELECT 1)) ORDER BY count(*)",
-            refused!("aggregates in the ORDER BY of a parenthesized query"),
-        ),
+        // Here, as on 17.11, the clause goes to the SELECT (card C-2f, follow-up C-2e-F3).
+        // The three that run are among the `run` calls after the table.
         (
             "(SELECT a FROM t) ORDER BY count(*)",
-            refused!("aggregates in the ORDER BY of a parenthesized query"),
-        ),
-        (
-            "(SELECT a FROM t GROUP BY a) ORDER BY count(*)",
-            refused!("aggregates in the ORDER BY of a parenthesized query"),
+            Expect::Err(
+                "42803",
+                "column \"t.a\" must appear in the GROUP BY clause or be used in an aggregate function",
+                "",
+                "",
+            ),
         ),
         (
             "(SELECT 1 ORDER BY 1) ORDER BY count(*)",
-            refused!("aggregates in the ORDER BY of a parenthesized query"),
+            Expect::Err("42601", "multiple ORDER BY clauses not allowed", "", ""),
         ),
-        // An ORDER BY expression of such a body is bound with no FROM item of
-        // its own, and a fault of its own comes first (17.11, the same): a
-        // column is not found, a qualified one's entry is missing, a function
-        // is not resolved. With no query level open, the binder panicked at
-        // the base.
+        // An ORDER BY expression of such a body is bound in a level of its own
+        // over the body's output columns (card C-2f, follow-up C-2e-F3), and a
+        // fault of its own comes first (17.11, the same): a column is not
+        // found, a qualified one's entry is missing, a function is not
+        // resolved. With no query level open, the binder panicked at the base.
         (
             "VALUES (1) ORDER BY zz + 1",
             Expect::Err("42703", "column \"zz\" does not exist", "", ""),
@@ -819,6 +830,187 @@ fn t_bind_surface() {
             "SELECT 1::char(3)",
             Expect::Err("0A000", "not supported yet: type character(3)", "", ""),
         ),
+        // Card C-2f, follow-up C-2e-F2 (verdict C-2e's S3; 17.11,
+        // `C-2f-card/pg/c2f.out` L01, L04, L05 and L07, `c2f4.out` F01, F05
+        // and F06, `c2f5.out` K01): a query's own locking clause over a
+        // VALUES body is 0A000 `%s cannot be applied to VALUES`, at the top
+        // and in INSERT's source alike (D-6); INSERT's VALUES source with a
+        // clause on it is a general query (D-5), so its ORDER BY names the
+        // output columns, a DEFAULT in it is 42601 (D-7), and the list's
+        // unknowns resolve as a query's do.
+        (
+            "VALUES (1) FOR UPDATE",
+            Expect::Err("0A000", "FOR UPDATE cannot be applied to VALUES", "", ""),
+        ),
+        (
+            "INSERT INTO t(a) VALUES (8) FOR UPDATE",
+            Expect::Err("0A000", "FOR UPDATE cannot be applied to VALUES", "", ""),
+        ),
+        (
+            "INSERT INTO u(a) VALUES (1) FOR SHARE",
+            Expect::Err("0A000", "FOR SHARE cannot be applied to VALUES", "", ""),
+        ),
+        (
+            "INSERT INTO u(a) VALUES (1) ORDER BY a",
+            Expect::Err("42703", "column \"a\" does not exist", "", ""),
+        ),
+        (
+            "INSERT INTO u(a, d) VALUES (1, DEFAULT) ORDER BY 1",
+            Expect::Err("42601", "DEFAULT is not allowed in this context", "", ""),
+        ),
+        (
+            "INSERT INTO u(a) VALUES (1) ORDER BY count(*)",
+            refused!("aggregates in the ORDER BY of VALUES"),
+        ),
+        (
+            "INSERT INTO u(a) VALUES (1, 2) LIMIT 1",
+            Expect::Err("42601", "INSERT has more expressions than target columns", "", ""),
+        ),
+        (
+            "INSERT INTO t(a) VALUES ('1') LIMIT 1",
+            Expect::Err(
+                "42804",
+                "column \"a\" is of type integer but expression is of type text",
+                "",
+                "You will need to rewrite or cast the expression.",
+            ),
+        ),
+        // Card C-2f, follow-up C-2e-F3 (verdict C-2e's T-6, T-7 and NIT-5,
+        // NIT-7; 17.11, the C-2e drafter's `C-2e-card/pg/c2e.out` e42 and
+        // `c2e3.out` g8, g10, the C-2e gate's `g2e.out` G1 to G3, G5, G6, G9
+        // and G10, `g2e2.out` P2 to P4, P7, P8, P15, P17, P19 and U1, and
+        // `C-2f-card/pg/c2f4.out` P42, P43 and F06; the C-2f gate's
+        // `gate2.out` Y04): the ORDER BY of a body that is not one SELECT
+        // ends as 17.11 ends it. An ORDER BY over a parenthesized query goes
+        // to the innermost query of the parentheses, a second one being 42601
+        // (D-9 (a)); the ORDER BY expression of a VALUES list or of a set
+        // operation sees the output columns in a level of its own, and a fault
+        // of its own comes first (D-9 (b) to (d)); a number that is not an
+        // int4 is 42601 and a negative position is 42P10 (D-9 (e)); an
+        // aggregate in OFFSET names OFFSET (D-10); the INSERT target cannot
+        // be reached by name from a VALUES row (NIT-7); and an aggregate whose
+        // argument holds a subquery with columns or an aggregate of its own
+        // binds, one nested in another's arguments being 42803 (D-11).
+        (
+            "SELECT a FROM t UNION SELECT a FROM u ORDER BY a + 1",
+            Expect::Err(
+                "0A000",
+                "invalid UNION/INTERSECT/EXCEPT ORDER BY clause",
+                "Only result column names can be used, not expressions or functions.",
+                "Add the expression/function to every SELECT, or move the UNION into a FROM clause.",
+            ),
+        ),
+        (
+            "SELECT 1 AS a UNION SELECT 2 ORDER BY sum(a)",
+            Expect::Err(
+                "0A000",
+                "invalid UNION/INTERSECT/EXCEPT ORDER BY clause",
+                "Only result column names can be used, not expressions or functions.",
+                "Add the expression/function to every SELECT, or move the UNION into a FROM clause.",
+            ),
+        ),
+        (
+            "VALUES (1) ORDER BY column1 + count(*)",
+            refused!("aggregates in the ORDER BY of VALUES"),
+        ),
+        (
+            "(SELECT a FROM t) ORDER BY a + count(*)",
+            Expect::Err(
+                "42803",
+                "column \"t.a\" must appear in the GROUP BY clause or be used in an aggregate function",
+                "",
+                "",
+            ),
+        ),
+        (
+            "(SELECT a FROM t ORDER BY 1) ORDER BY 1",
+            Expect::Err("42601", "multiple ORDER BY clauses not allowed", "", ""),
+        ),
+        (
+            "(((VALUES (1) ORDER BY 1)) ORDER BY 1)",
+            Expect::Err("42601", "multiple ORDER BY clauses not allowed", "", ""),
+        ),
+        (
+            "VALUES (1) ORDER BY count(count(*))",
+            Expect::Err("42803", "aggregate function calls cannot be nested", "", ""),
+        ),
+        (
+            "SELECT 1 UNION SELECT 2 ORDER BY count(count(*))",
+            Expect::Err("42803", "aggregate function calls cannot be nested", "", ""),
+        ),
+        (
+            "(SELECT 1) ORDER BY count(count(*))",
+            Expect::Err("42803", "aggregate function calls cannot be nested", "", ""),
+        ),
+        (
+            "VALUES (1) ORDER BY 99999999999999999999",
+            Expect::Err("42601", "non-integer constant in ORDER BY", "", ""),
+        ),
+        (
+            "SELECT 1 UNION SELECT 2 ORDER BY 18446744073709551616",
+            Expect::Err("42601", "non-integer constant in ORDER BY", "", ""),
+        ),
+        (
+            "VALUES (1) ORDER BY -1",
+            Expect::Err("42P10", "ORDER BY position -1 is not in select list", "", ""),
+        ),
+        (
+            "VALUES (1) ORDER BY -2147483648",
+            Expect::Err("42601", "non-integer constant in ORDER BY", "", ""),
+        ),
+        (
+            "VALUES (1) OFFSET count(*)",
+            Expect::Err("42803", "aggregate functions are not allowed in OFFSET", "", ""),
+        ),
+        (
+            "SELECT 1 OFFSET count(*)",
+            Expect::Err("42803", "aggregate functions are not allowed in OFFSET", "", ""),
+        ),
+        (
+            "INSERT INTO t(a) VALUES (t.a)",
+            Expect::Err(
+                "42P01",
+                "invalid reference to FROM-clause entry for table \"t\"",
+                "There is an entry for table \"t\", but it cannot be referenced from this part of the query.",
+                "",
+            ),
+        ),
+        (
+            "INSERT INTO t(a) VALUES (public.t.a)",
+            Expect::Err(
+                "42P01",
+                "invalid reference to FROM-clause entry for table \"t\"",
+                "There is an entry for table \"t\", but it cannot be referenced from this part of the query.",
+                "",
+            ),
+        ),
+        (
+            "INSERT INTO t(a) VALUES ((SELECT count(*) FROM u WHERE u.a = t.a))",
+            Expect::Err(
+                "42P01",
+                "invalid reference to FROM-clause entry for table \"t\"",
+                "There is an entry for table \"t\", but it cannot be referenced from this part of the query.",
+                "",
+            ),
+        ),
+        (
+            "INSERT INTO t(a) VALUES (9) ORDER BY t.a",
+            Expect::Err(
+                "42P01",
+                "invalid reference to FROM-clause entry for table \"t\"",
+                "There is an entry for table \"t\", but it cannot be referenced from this part of the query.",
+                "",
+            ),
+        ),
+        (
+            "INSERT INTO t(a) VALUES (1) ON CONFLICT (a) DO UPDATE SET b = (VALUES (count(*)::text))",
+            Expect::Err("42803", "aggregate functions are not allowed in VALUES", "", ""),
+        ),
+        // Card C-2f, the sweep pilot's N-1 (D-11; 17.11, `C-2f-card/pg/c2f3.out` G01 to G05): the four that bind are among the `run` calls.
+        (
+            "SELECT (SELECT count((SELECT max(tv.i) FROM u))) FROM tv",
+            Expect::Err("42803", "aggregate function calls cannot be nested", "", ""),
+        ),
     ]
     .into_iter()
     .map(|(s, e)| (s.to_string(), e))
@@ -951,6 +1143,203 @@ fn t_bind_surface() {
         "SELECT 1 WHERE 1 IN (VALUES (1) ORDER BY column1)",
         Expect::Outputs(&[("?column?", "integer")]),
     );
+    // Card C-2f, follow-up C-2e-F3, the rows that bind: the ORDER BY over
+    // parentheses goes to the SELECT, which binds it as its own (e38, e44,
+    // e40; 17.11 runs each), the SELECT's input names included (e42, G9, G10;
+    // `c2e.out` e42, `g2e.out` G9 and G10), and the ORDER BY expression of a
+    // VALUES list sees the list's output columns, as the sort key (e72,
+    // `c2e.out`) or as an outer reference of its subquery (P17, `g2e2.out`).
+    for (sql, expected) in [
+        (
+            "(SELECT 1) ORDER BY count(*)",
+            Expect::Outputs(&[("?column?", "integer")]),
+        ),
+        (
+            "((SELECT 1)) ORDER BY count(*)",
+            Expect::Outputs(&[("?column?", "integer")]),
+        ),
+        (
+            "(SELECT a FROM t GROUP BY a) ORDER BY count(*)",
+            Expect::Outputs(&[("a", "integer")]),
+        ),
+        (
+            "(SELECT a FROM t) ORDER BY a + 1",
+            Expect::Outputs(&[("a", "integer")]),
+        ),
+        (
+            "(SELECT a FROM t) ORDER BY t.a",
+            Expect::Outputs(&[("a", "integer")]),
+        ),
+        (
+            "(SELECT a FROM t) ORDER BY b",
+            Expect::Outputs(&[("a", "integer")]),
+        ),
+        (
+            "VALUES (1) ORDER BY (SELECT column1)",
+            Expect::Outputs(&[("column1", "integer")]),
+        ),
+        (
+            "VALUES (1),(0) ORDER BY column1 + 1",
+            Expect::Outputs(&[("column1", "integer")]),
+        ),
+    ] {
+        run(&c, "postgres", DEFAULT_PATH, sql, expected);
+    }
+    // e72: one sort key, an expression.
+    {
+        let s = support::bind(
+            &c,
+            "postgres",
+            DEFAULT_PATH,
+            "VALUES (1),(0) ORDER BY column1 + 1",
+        )
+        .unwrap();
+        let query = s.query.as_ref().unwrap();
+        assert_eq!(query.order_by.len(), 1, "e72: one sort key");
+        assert!(
+            !matches!(
+                query.order_by[0].expr.head,
+                nucleus_sql::Head::Column { .. }
+            ),
+            "e72: the key is an expression, found {:?}",
+            query.order_by[0].expr.head
+        );
+    }
+    // NIT-5's USAGE pair (17.11, `g2e2.out` U1): as `r1`, which holds no USAGE
+    // on `ps`, a reference of three parts with no query level open is denied
+    // for the schema, the USAGE asked before the entry is missed.
+    run(
+        &c,
+        "r1",
+        DEFAULT_PATH,
+        "VALUES (ps.x.a)",
+        Expect::Err("42501", "permission denied for schema ps", "", ""),
+    );
+    // Card C-2f, follow-up C-2e-F2, the rows that bind: the general VALUES
+    // source with its clauses in the bound statement (17.11, `g2e4.out` Q1 and
+    // Q2, `C-2f-card/pg/c2f4.out` F02, F03, F08, `c2f5.out` K03), and a
+    // locking clause pushed into a FROM subquery over a VALUES list, which
+    // is not the query's own clause (`c2f.out` L02; the C-2f gate's
+    // `gate.out` Z04, Z05).
+    run(
+        &c,
+        "postgres",
+        DEFAULT_PATH,
+        "SELECT * FROM (VALUES (1)) s FOR UPDATE",
+        Expect::Outputs(&[("column1", "integer")]),
+    );
+    run(
+        &c,
+        "postgres",
+        DEFAULT_PATH,
+        "INSERT INTO t(a) VALUES ('3'), (4) LIMIT 2",
+        Expect::Outputs(&[]),
+    );
+    {
+        let is_values = |s: &nucleus_sql::BoundStatement| -> usize {
+            let nucleus_sql::SetExpr::Values(values) = &s.query.as_ref().unwrap().body else {
+                panic!(
+                    "{}: the source is not a VALUES list",
+                    "general VALUES source"
+                );
+            };
+            values.rows.len()
+        };
+        // Q1: two rows, the LIMIT bound.
+        let s = support::bind(
+            &c,
+            "postgres",
+            DEFAULT_PATH,
+            "INSERT INTO u(a) VALUES (1), (2) LIMIT 1",
+        )
+        .unwrap();
+        assert_eq!(is_values(&s), 2, "Q1: two rows");
+        assert!(s.query.as_ref().unwrap().limit.is_some(), "Q1: the limit");
+        assert!(
+            s.query.as_ref().unwrap().order_by.is_empty(),
+            "Q1: no sort key"
+        );
+        // Q2: one sort key, descending, and the limit.
+        let s = support::bind(
+            &c,
+            "postgres",
+            DEFAULT_PATH,
+            "INSERT INTO u(a) VALUES (5), (6) ORDER BY 1 DESC LIMIT 1 RETURNING a",
+        )
+        .unwrap();
+        let query = s.query.as_ref().unwrap();
+        assert_eq!(query.order_by.len(), 1, "Q2: one sort key");
+        assert!(query.order_by[0].desc, "Q2: descending");
+        assert!(query.limit.is_some(), "Q2: the limit");
+        assert_eq!(
+            support::outputs(&s),
+            vec![("a".to_owned(), "integer".to_owned())]
+        );
+        // F03: the key is an expression over the output columns.
+        let s = support::bind(
+            &c,
+            "postgres",
+            DEFAULT_PATH,
+            "INSERT INTO u(a) VALUES (3), (4) ORDER BY column1 + 1 DESC LIMIT 1 RETURNING a",
+        )
+        .unwrap();
+        let query = s.query.as_ref().unwrap();
+        assert_eq!(query.order_by.len(), 1, "F03: one sort key");
+        assert!(query.order_by[0].desc, "F03: descending");
+        assert!(
+            !matches!(
+                query.order_by[0].expr.head,
+                nucleus_sql::Head::Column { .. }
+            ),
+            "F03: the key is an expression, found {:?}",
+            query.order_by[0].expr.head
+        );
+        assert!(query.limit.is_some(), "F03: the limit");
+        // F08: the OFFSET bound.
+        let s = support::bind(
+            &c,
+            "postgres",
+            DEFAULT_PATH,
+            "INSERT INTO u(a) VALUES (8) OFFSET 1 RETURNING a",
+        )
+        .unwrap();
+        assert!(
+            s.query.as_ref().unwrap().offset.is_some(),
+            "F08: the offset"
+        );
+        // F02: FETCH's count bound as the limit.
+        let s = support::bind(
+            &c,
+            "postgres",
+            DEFAULT_PATH,
+            "INSERT INTO u(a) VALUES (1), (2) FETCH FIRST 1 ROWS ONLY RETURNING a",
+        )
+        .unwrap();
+        assert!(s.query.as_ref().unwrap().limit.is_some(), "F02: the limit");
+    }
+    // Card C-2f, the sweep pilot's N-1 (D-11; 17.11, `C-2f-card/pg/c2f3.out`
+    // G01 to G04): an aggregate whose argument holds a subquery with columns
+    // or an aggregate of its own binds. Each gave XX000 at the base.
+    for (sql, expected) in [
+        (
+            "SELECT count((SELECT max(v) FROM tv)) FROM tv",
+            Expect::Outputs(&[("count", "bigint")]),
+        ),
+        (
+            "SELECT count((SELECT v FROM tv LIMIT 1)) FROM tv",
+            Expect::Outputs(&[("count", "bigint")]),
+        ),
+        (
+            "SELECT max((SELECT max(i) FROM tv))",
+            Expect::Outputs(&[("max", "integer")]),
+        ),
+        (
+            "SELECT count((SELECT t2.v FROM tv t2 WHERE t2.i = tv.i LIMIT 1)) FROM tv",
+            Expect::Outputs(&[("count", "bigint")]),
+        ),
+    ] {
+        run(&c, "postgres", DEFAULT_PATH, sql, expected);
+    }
     let s = support::bind(
         &c,
         "postgres",

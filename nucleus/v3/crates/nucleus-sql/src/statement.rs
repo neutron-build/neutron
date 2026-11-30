@@ -44,8 +44,10 @@ pub enum Clause {
     Having,
     /// An ORDER BY item that is an expression over the input.
     OrderBy,
-    /// A LIMIT, OFFSET or FETCH count.
+    /// A LIMIT or FETCH count.
     Limit,
+    /// An OFFSET count (card C-2f, D-10: an aggregate names OFFSET its own).
+    Offset,
     /// A RETURNING list.
     Returning,
     /// A VALUES row.
@@ -416,8 +418,8 @@ pub enum Head {
     ScalarSubquery,
     /// An array constructor; the node's type is the array type. A constructor's
     /// carries the typmod its elements share when they all do (PG17
-    /// `exprTypmod`); an array made of one element by `x::T[]` carries none
-    /// (card C-2e, follow-up C-2d-F1).
+    /// `exprTypmod`); no array is made of one element by `x::T[]`, which is
+    /// an I/O cast node (card C-2f, follow-up C-2e-F4).
     Array,
 }
 
