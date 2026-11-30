@@ -413,13 +413,14 @@ impl<H: File, P: Primitives> Pool<H, P> {
                 drop(v);
                 self.fire_wb(HookPoint::MapLeafRefSetting, key, f);
                 let parked = |at: PageKey| self.fire_wb(HookPoint::MapLatchParked, at, NO_FRAME);
+                let latching = || self.fire_wb(HookPoint::MapLeafRefLatching, key, f);
                 let wb = self.writeback()?;
                 // The ref is set, and in the same hold of the MapInner's
                 // latch the list says whether it still names the superseded
                 // home and the pending mark is cleared (Work 5).
                 let (old, listed) =
                     wb.cmap
-                        .set_mapleaf_ref(i, home, &parked, &wb.list, &self.poison)?;
+                        .set_mapleaf_ref(i, home, &parked, &latching, &wb.list, &self.poison)?;
                 self.own(self.slots())?.supersede_mapleaf(old, e, listed)?;
                 self.fire(HookPoint::EvictEntrySet, key, f);
                 drop(p);

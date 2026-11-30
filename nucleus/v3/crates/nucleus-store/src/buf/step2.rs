@@ -1087,6 +1087,7 @@ impl<H: File, P: Primitives> Pool<H, P> {
                         // The take from a frame is made under its latch.
                         list.take(&self.poison, i)?;
                         drop(g);
+                        self.fire_wb(HookPoint::MapFrameUnlatched, key, p.frame());
                         drop(p);
                         frame = Some(Source::Frame { ce });
                         break;
@@ -1143,6 +1144,7 @@ impl<H: File, P: Primitives> Pool<H, P> {
                         None => {
                             // A null base: the re-check's looks, in their
                             // order, in the hold of the latch that chose.
+                            self.fire_wb(HookPoint::MapNullBase, key, NO_FRAME);
                             if self.reserve_find(ikey)?.is_some() {
                                 return Ok(Choice::Again);
                             }
