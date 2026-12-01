@@ -41,6 +41,11 @@
 //! one of a NULL assigned to the double's typmod'd array column, an
 //! aggregate's arguments bound once (G01's orphan entry gone), and the
 //! record of the mixed-level aggregate, which does not depend on its level.
+//!
+//! Card C-2i's rework (verdict C-2i): the record of N1, an outer level's
+//! aggregate inside an inner one's arguments, not nested (follow-up C-2i-F1),
+//! and of a GROUP BY item by position bound once, with the equality of an
+//! unknown select item resolved to text (follow-up C-2i-F2).
 
 // Test code: its helpers may unwrap and panic (PLAN-v3 §6.1).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]

@@ -42,6 +42,17 @@
 //! belongs to the subquery's level (Z01 binds, Z02 keeps 42803); and
 //! `t_bind_cost_counts` bounds the range table and the record of the
 //! aggregate towers by counts, never by a duration.
+//!
+//! Card C-2i's rework (verdict C-2i; PG 17.11, the C-2i gate's
+//! `~/.cache/nv3-review/gate-C-2i/pg/g2i.out`): an aggregate's level counts
+//! every column its arguments reference, a subquery's outer reads, a FROM
+//! subquery's and a nested aggregate's arguments included (P1 to P7), so an
+//! aggregate that reads an outer column through a subquery of its arguments
+//! is that outer level's; an aggregate in the arguments is nested only when
+//! it is of a level at or outside the written one and no column of the
+//! arguments is of a level inside its own (N1 to N6); and a GROUP BY item by
+//! position or by an output column's name is the select item's expression,
+//! bound once, its towers bounded in `t_bind_cost_counts`.
 
 // Test code: its helpers may unwrap and panic (PLAN-v3 §6.1).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]

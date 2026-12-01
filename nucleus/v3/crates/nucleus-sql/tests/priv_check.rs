@@ -46,6 +46,14 @@
 //! C-2i, T-1). The assignment half of S1 has its rows on the double's
 //! typmod'd array column `ta`, as the role `rw` (the C-2e gate's
 //! `pg/g2e3.out` Z1 to Z4).
+//!
+//! Card C-2i's rework (verdict C-2i): two denials stricter than 17.11, of §8
+//! O-8's kind, that the verdict's F3 named (follow-up C-2i-F3: an unknown NULL
+//! in an INSERT … SELECT source with LIMIT, and a typed NULL of a FROM
+//! subquery of an UPDATE … FROM, which run on 17.11, the C-2i gate's
+//! `pg/g2i.out` H15 and H06); and the equality of a GROUP BY item by position
+//! over an unknown literal, text after §3.3's resolution (follow-up C-2i-F2;
+//! PG17 `addTargetToGroupList`, code reading, not run).
 
 // Test code: its helpers may unwrap and panic (PLAN-v3 §6.1).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -3438,6 +3446,34 @@ fn t_priv_check() {
                 "rw",
                 "SELECT a::varchar(2)[] FROM ta",
                 runs,
+            )
+        },
+        // Card C-2i, follow-up C-2i-F3 (verdict C-2i's F3: two denials
+        // stricter than 17.11, which the spec allows, §8 O-8; PG 17.11, the
+        // C-2i gate's `pg/g2i.out` H15 and H06, which run there). An unknown
+        // NULL in an INSERT … SELECT source with LIMIT takes the length node
+        // at the source's output (card C-2i, D-1), where 17.11 coerces the
+        // unknown constant itself and calls no length function (H15); a typed
+        // NULL of a FROM subquery of an UPDATE … FROM has its node here,
+        // where 17.11's planner pulls the subquery up and folds the strict
+        // call over the constant (H06). Both are denied under the length
+        // function's revoke.
+        Case {
+            before: R2_INSERT_ON_TV,
+            ..case(
+                "C-2i-F3 H15 INSERT SELECT of an unknown NULL, LIMIT, stricter",
+                "r2",
+                "INSERT INTO tv(v) SELECT NULL FROM tv LIMIT 1",
+                denied("function", "varchar"),
+            )
+        },
+        Case {
+            before: R2_INSERT_UPDATE_ON_TV,
+            ..case(
+                "C-2i-F3 H06 UPDATE from a subquery holding a typed NULL, stricter",
+                "r2",
+                "UPDATE tv SET v = s.x FROM (SELECT NULL::varchar AS x) s",
+                denied("function", "varchar"),
             )
         },
     ]

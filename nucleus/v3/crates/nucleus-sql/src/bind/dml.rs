@@ -217,8 +217,14 @@ impl Binder<'_> {
             self.register_name(input.clone())?;
         }
         let returning = self.bind_returning(insert.returning.as_deref());
-        for _ in 0..target_names.len() {
-            self.levels[level].names.pop();
+        // The names are no input after RETURNING, whichever way it ended
+        // (the error is returned below). The level is read as one that may be
+        // absent, as every index into `levels` is (card C-2i, rework: the
+        // gate's NIT).
+        if let Some(open) = self.levels.get_mut(level) {
+            for _ in 0..target_names.len() {
+                open.names.pop();
+            }
         }
         let (returning, outputs) = returning?;
         let insert = BoundInsert {
