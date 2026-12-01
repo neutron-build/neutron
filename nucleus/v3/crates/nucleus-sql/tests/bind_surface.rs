@@ -1984,6 +1984,15 @@ fn t_bind_surface() {
 /// card's tip a GROUP BY item by position or by an output column's name bound
 /// the select item again, and the range table and the record doubled at each
 /// level: 4, 8, 32, 128 and 512 entries at depth 1, 2, 4, 6 and 8.
+///
+/// What this bounds is the count. The binding time of the GROUP BY towers is
+/// not linear yet, and no test here reads it: a grouped query holds the next
+/// level's query twice, as the group key and as the select list's item, so
+/// each whole-statement walk over them (`privileges::record`, `Expr::node`'s
+/// `subquery_level`, `Expr::same_as`) visits twice as much per level. In a
+/// debug build the tower of depth 16 binds in 1.7 s and the one of depth 22,
+/// 809 bytes, in 202 s, with 18 and 24 entries (this rework's ESCALATE: the
+/// statement's shape, `src/statement.rs`, is outside the rework's Work).
 #[test]
 fn t_bind_cost_counts() {
     // The crate's contract (lib.rs): 16 MiB of stack in a debug build.
