@@ -431,6 +431,9 @@ const C_BOOL_INT4_INT8: &[&[Fun]] = &[
 // `integer_pl_date(int4, date)`'s body `($2 + $1)` calls `date_pli(date, int4)`.
 const INTEGER_PL_DATE: Fun = (2550, "integer_pl_date");
 const DATE_PLI: Fun = (1141, "date_pli");
+// The functions of a conversion by I/O from int8 to text (Q-2).
+const INT8OUT: Fun = (461, "int8out");
+const TEXTIN: Fun = (46, "textin");
 // `lpad(text, int4)`, SQL, and `lpad(text, int4, text)`, its body's call.
 const LPAD_2: Fun = (879, "lpad");
 const LPAD_3: Fun = (873, "lpad");
@@ -680,27 +683,31 @@ fn t_priv_record() {
             rec(&[], &[], &[]),
         ),
         // As `r7`: the target by its name inside DO UPDATE's SET and WHERE
-        // (card C-2c, QUEUE row C-2a-F6).
+        // (card C-2c, QUEUE row C-2a-F6). Card C-2h: DO UPDATE's SET and WHERE
+        // are in the walk (D-5), so their calls close and convert by I/O as any
+        // other's: four rows Work 7's table left out (the drafter's probe printed
+        // no DO UPDATE expression), changed on the runner's instruction.
         (
             "INSERT INTO t VALUES (1, 'x') ON CONFLICT (a) DO UPDATE SET b = t.b || 'y'",
             &[("t", Some(&[1, 2]), Some(&[1, 2]), Some(&[2]), false)],
-            rec(&[TEXTCAT], &[], &[]),
+            rec(&[TEXTCAT], &[], C_TEXT),
         ),
         (
             "INSERT INTO t VALUES (1, 'x') ON CONFLICT (a) DO UPDATE SET b = 'z' WHERE t.c > 0",
             &[("t", Some(&[1, 3]), Some(&[1, 2]), Some(&[2]), false)],
-            rec(&[INT84GT], &[], &[]),
+            rec(&[INT84GT], &[], C_INT8_INT4),
         ),
-        // As `r12` (and, the first, as `r8`).
+        // As `r12` (and, the first, as `r8`): `excluded.c::text` is one conversion
+        // by I/O, `int8out` then `textin` (Q-2).
         (
             "INSERT INTO t VALUES (1, 'x') ON CONFLICT (a) DO UPDATE SET b = excluded.c::text",
             &[("t", Some(&[1, 3]), Some(&[1, 2]), Some(&[2]), false)],
-            rec(&[], &[], &[]),
+            rec(&[INT8OUT, TEXTIN], &[], &[]),
         ),
         (
             "INSERT INTO t VALUES (1, 'x') ON CONFLICT (a) DO UPDATE SET b = 'q' WHERE excluded.c > 0",
             &[("t", Some(&[1, 3]), Some(&[1, 2]), Some(&[2]), false)],
-            rec(&[INT84GT], &[], &[]),
+            rec(&[INT84GT], &[], C_INT8_INT4),
         ),
         // §5.2, as `r10` (`UPDATE t SET a = 1` is as `r13`'s DO UPDATE too).
         (
