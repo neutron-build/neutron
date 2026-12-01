@@ -1258,3 +1258,140 @@ fn alloc_drops_held_pins_it_took_nothing_under() {
     trees.extend([2u64, 3, 4, 7, 8, 10].iter().map(|x| BTree::at(&pool, *x)));
     leak_check(&pool, &trees).expect("no leak");
 }
+
+/// What the hook of `alloc_straddle_restarts_once` recorded: at each
+/// `RestartPinned`, T1's own pins on MapLeaf 2 and on MapLeaf 3.
+type StraddlePins = Arc<Mutex<Vec<(Result<u64, String>, Result<u64, String>)>>>;
+
+/// The straddle: one restart pins every MapLeaf a multi-LPID allocation
+/// needs (card A-4a-F; A-4a-E-B-F2, a reproduced livelock; A-4a-C-F1; S-STORE
+/// 7.28 §5.6 "Restart": "The restart pins every MapLeaf under which its retry
+/// will take an LPID and whose pin it does not hold, resident or not"; "with
+/// no concurrent allocation and no change to its path, an allocation restarts
+/// at most once in all, however many MapLeafs its LPIDs lie under, since its
+/// one restart pins them all"). The fixture is
+/// `alloc_drops_held_pins_it_took_nothing_under`'s with no LPID freed: a leaf
+/// root full of four maximum cells; nine spares at LPIDs 2 to 10, their
+/// handles dropped, so `next_lpid` is 11, MapLeaf 2's last LPID, with no free
+/// LPID; `evict_all`, then the root reloaded. So MapLeaf 2 is evicted and
+/// MapLeaf 3 was never made. The insert plans a root split of two LPIDs, 11
+/// and 12, which lie under MapLeafs 2 and 3. A tree hook records, at each
+/// `RestartPinned`, T1's own pins on MapLeafs 2 and 3; a `Steer` bounds the
+/// restarts.
+///
+/// On the Base this livelocked (verdict A-4a-E-B §3 F2): the first attempt
+/// restarted for MapLeaf 2, the retry for MapLeaf 3, and every attempt after
+/// that found MapLeaf 3 left with no candidate (L1 counted the LPIDs from
+/// `next_lpid` on under the MapLeaf covering `next_lpid` only), dropped its
+/// pin and pinned it again, for ever.
+///
+/// Pass: one restart, `NeedMapLeaf(2)`, and one `RestartPinned`, where T1
+/// holds one pin of its own on MapLeaf 2 and one on MapLeaf 3; `Allocated`
+/// names `[11, 12]`; `New`; height 2; the root LPID unchanged; MapLeaf 3
+/// resident; `leak_check` with the nine spares counted; the store not
+/// poisoned. Mutant FRESH-ONE-LEAF brings the livelock back (the `restart
+/// budget` panic); RESTART-PINS-FIRST-ONLY makes two restarts, `NeedMapLeaf(2)`
+/// then `(3)`.
+#[test]
+fn alloc_straddle_restarts_once() {
+    let ps = 4096u32;
+    let pool = Arc::new(store(ps, 34, FANOUT, 1).expect("a store").1);
+    let first = BTree::create(&pool).expect("the tree");
+    let root = first.root();
+    for cell in max_cells(ps).expect("the root's cells") {
+        assert!(
+            matches!(first.insert(&cell.key, &cell.value, 0), Ok(Inserted::New)),
+            "a maximum cell into the leaf root"
+        );
+    }
+    drop(first);
+    assert_eq!(root, 1, "the leaf root is LPID 1");
+    // Nine spares at LPIDs 2 to 10, their handles dropped: MapLeaf 0 holds 1
+    // to 3, MapLeaf 1 holds 4 to 7, MapLeaf 2 holds 8 to 11, and `next_lpid`
+    // 11 is MapLeaf 2's last LPID. No LPID is freed.
+    for _ in 0..9 {
+        drop(BTree::create(&pool).expect("a spare"));
+    }
+    evict_all(&pool).expect("everything evicted");
+    reload(&pool, root).expect("the root reloaded");
+    let (m2, m3) = (2u64, 3u64);
+    {
+        let stats = pool.lpid_stats().expect("stats");
+        assert_eq!(
+            (stats.next_lpid, stats.free),
+            (11, 0),
+            "next_lpid is 11 and no LPID is free"
+        );
+    }
+    assert!(
+        pool.frame_of(mapleaf(m2)).expect("frame_of").is_none(),
+        "MapLeaf 2, evicted, maps no LPID of the root"
+    );
+    assert!(
+        pool.frame_of(mapleaf(m3)).expect("frame_of").is_none(),
+        "MapLeaf 3 was never made"
+    );
+    assert!(
+        pool.frame_of(mapleaf(0)).expect("frame_of").is_some(),
+        "the root's MapLeaf is resident"
+    );
+    assert!(
+        pool.frame_of(lpid(root)).expect("frame_of").is_some(),
+        "the leaf root is resident"
+    );
+    let new = max_new(ps).expect("the new cell");
+    let steer = Steer::new();
+    steer.restart_budget(4);
+    let inner = steer.hook();
+    let pins: StraddlePins = Arc::new(Mutex::new(Vec::new()));
+    let hook: TreeHook = {
+        let pool = Arc::clone(&pool);
+        let pins = Arc::clone(&pins);
+        Arc::new(move |event: &TreeEvent| {
+            inner(event);
+            if let TreeEvent::RestartPinned = event {
+                let on2 = own_pins(&pool, mapleaf(m2)).map_err(said);
+                let on3 = own_pins(&pool, mapleaf(m3)).map_err(said);
+                lock(&pins).push((on2, on3));
+            }
+        })
+    };
+    let out = BTree::at(&pool, root)
+        .with_hook(hook)
+        .insert(&new.key, &new.value, 0);
+    assert_eq!(
+        restarts(&steer),
+        vec![(RestartCause::NeedMapLeaf(m2), false)],
+        "one restart, for MapLeaf 2: it pins MapLeafs 2 and 3, both the retry needs"
+    );
+    assert_eq!(
+        *lock(&pins),
+        vec![(Ok(1), Ok(1))],
+        "one RestartPinned, where T1 holds one pin of its own on MapLeaf 2 and one on MapLeaf 3"
+    );
+    assert_eq!(
+        events_of_kind(&steer, "alloc"),
+        vec![TreeEvent::Allocated {
+            lpids: vec![11, 12]
+        }],
+        "the allocation takes LPIDs 11 and 12, under MapLeafs 2 and 3"
+    );
+    assert!(
+        matches!(out, Ok(Inserted::New)),
+        "the insert: {:?}",
+        out.map_err(said)
+    );
+    assert!(!pool.poison().class().is_some(), "the store was poisoned");
+    let tree = BTree::at(&pool, root);
+    assert_eq!(tree.check().expect("the tree checks").height, 2);
+    assert_eq!(tree.root(), root, "the root LPID is unchanged");
+    assert!(
+        pool.frame_of(mapleaf(m3)).expect("frame_of").is_some(),
+        "MapLeaf 3, made by the restart, is resident"
+    );
+    // The spares 2 to 10 are allocated and unreachable: counted as such; 11
+    // and 12 are the split's pages, reached from the root.
+    let mut trees: Vec<BTree<'_, TreeFile>> = vec![BTree::at(&pool, root)];
+    trees.extend((2..=10u64).map(|x| BTree::at(&pool, x)));
+    leak_check(&pool, &trees).expect("no leak");
+}
