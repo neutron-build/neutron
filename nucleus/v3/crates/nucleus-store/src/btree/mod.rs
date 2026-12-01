@@ -381,12 +381,14 @@ pub enum RestartCause {
     /// No frame could be taken without blocking where the caller may not
     /// block (§5.2, §5.3): the restart reserves one holding nothing.
     NoFrame,
-    /// The MapLeaf at this index is not resident, or not made: the restart
-    /// makes it resident (§5.6 "Restart").
+    /// The MapLeaf at this index was not resident, or not made; the restart
+    /// makes it and every other MapLeaf its retry needs resident (§5.6
+    /// "Restart", S-STORE 7.28).
     NeedMapLeaf(u64),
     /// The held MapLeaf at this index, the first of those the allocator found
     /// left with no free LPID, is not pinned through the retry: the restart
-    /// drops its pin before it pins another (§5.6 "Restart").
+    /// drops its pin before it pins another, then pins every MapLeaf its
+    /// retry's plan needs (§5.6 "Restart").
     EmptiedMapLeaf(u64),
     /// The page, a child the latched path referenced, was not resident
     /// (§5.3: no I/O under an inner page's exclusive latch): the restart

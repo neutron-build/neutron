@@ -25,24 +25,30 @@
 //!   resident ... Otherwise it restarts, which is legal only before the first
 //!   mutation"). Tests `create_makes_empty_leaf_root`,
 //!   `restart_drops_emptied_mapleaf`.
-//! - **A4, the restart's MapLeaf step** (§5.6 "Restart": "The restart creates
-//!   and pins its empty MapLeaf in a gated operation of its own, with no other
-//!   latch held, before it re-acquires the gate for the retry. It obtains the
-//!   MapLeaf's frame first, holding no latch ... Only then ... does it latch
-//!   exclusively the MapInner that holds the MapLeaf's ref, and it creates the
-//!   MapLeaf in that frame only if no frame for the MapLeaf is in the page
-//!   table and the ref is still null ... Otherwise another restart created it
-//!   first ... this restart releases the unused frame and pins the MapLeaf ...
-//!   releasing the MapInner's latch first if pinning must load the MapLeaf or
-//!   wait for another thread's load of it (§5.3, §5.4)"), as
-//!   `wb_support::drive::s3_mapleaf_pin` stood in for. Tests
-//!   `restart_finds_mapleaf_made`, `create_grows_map`; mutants
-//!   MAPLEAF-CREATE-AGAIN (S-STORE's
+//! - **A4, the restart's MapLeaf step** (§5.6 "Restart", S-STORE 7.28: "The
+//!   restart pins every MapLeaf under which its retry will take an LPID and
+//!   whose pin it does not hold, resident or not, one at a time, each in a
+//!   gated operation of its own, with no other latch held, before it
+//!   re-acquires the gate for the retry; it creates and pins each such MapLeaf
+//!   that does not exist yet as follows. It obtains the MapLeaf's frame first,
+//!   holding no latch ... Only then ... does it latch exclusively the MapInner
+//!   that holds the MapLeaf's ref, and it creates the MapLeaf in that frame
+//!   only if no frame for the MapLeaf is in the page table and the ref is
+//!   still null ... Otherwise another restart created it first ... this
+//!   restart releases the unused frame and pins the MapLeaf ... releasing the
+//!   MapInner's latch first if pinning must load the MapLeaf or wait for
+//!   another thread's load of it (§5.3, §5.4)"), as
+//!   `wb_support::drive::s3_mapleaf_pin` stood in for. A restart for an
+//!   allocation runs this step once for each MapLeaf of
+//!   `AllocRestart::leaves` (card A-4a-F). Tests `restart_finds_mapleaf_made`,
+//!   `create_grows_map`; mutants MAPLEAF-CREATE-AGAIN (S-STORE's
 //!   MAPLEAF-CREATE-UNCONDITIONAL in this form), A4-NO-GROWTH.
-//! - **A5, the bound** (§5.6: "an allocation restarts at most once in all;
-//!   each further restart is charged to LPIDs another operation took or to a
-//!   change another operation made to its path"). The arm holds no bound of
-//!   its own; tests count restarts. Test `create_restart_bound`.
+//! - **A5, the bound** (§5.6, S-STORE 7.28: "with no concurrent allocation
+//!   and no change to its path, an allocation restarts at most once in all,
+//!   however many MapLeafs its LPIDs lie under, since its one restart pins
+//!   them all; each further restart is charged to LPIDs another operation took
+//!   or to a change another operation made to its path"). The arm holds no
+//!   bound of its own; tests count restarts. Test `create_restart_bound`.
 //! - **`create`'s creation** (§5.4 "The load": "A creation of a page ... that
 //!   finds a frame for its page in the page table makes no second one. If the
 //!   page is being loaded, the creation waits for that load to end and looks

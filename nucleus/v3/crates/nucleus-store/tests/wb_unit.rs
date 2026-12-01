@@ -15,6 +15,12 @@
 //! keeps every assertion: the slot and LPID models gain a poisoned flag, the
 //! refused calls are `Invalid` with class `InternalError` and the next call
 //! `Stopped(InternalError)`. `SlotAlloc::new` takes the pool's poison mark.
+//!
+//! Card A-4a-F (S-STORE 7.28 §5.6 "Restart"): the LPID model is rewritten
+//! from the run rule (the LPIDs from `next_lpid` on count as free as far as
+//! they run unbroken under held MapLeafs) and the restart that pins every
+//! MapLeaf its plan needs (`leaves`); `lpid_fresh_run` pins both on a
+//! five-MapLeaf fixture, and `lpid_table`'s driver restarts as the arm does.
 
 mod wb_support;
 
@@ -711,11 +717,21 @@ const LP_OPS: [LpOp; 19] = [
 /// The fanout of `lpid_table`.
 const LF: u64 = 2;
 
-/// What the model says an allocation answers.
+/// What the model says an allocation answers. Card A-4a-F (S-STORE 7.28
+/// §5.6 "Restart"): a restart names `leaves`, every MapLeaf the retry's plan
+/// needs that the caller, less `emptied`, does not hold, and `leaf`, the one
+/// the event reports.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum LpAnswer {
-    Taken { lpids: Vec<u64>, pinned: Vec<u64> },
-    Restart { leaf: u64, emptied: Vec<u64> },
+    Taken {
+        lpids: Vec<u64>,
+        pinned: Vec<u64>,
+    },
+    Restart {
+        leaf: u64,
+        leaves: Vec<u64>,
+        emptied: Vec<u64>,
+    },
 }
 
 /// What one op does: whether it is driven, and what the test does.
@@ -776,17 +792,25 @@ impl LpModel {
             .find(|x| !held.contains(&(x / LF)))
     }
 
-    /// L1–L3.
+    /// L1–L3, from S-STORE 7.28 §5.6 as card A-4a-F's Work 1 restates them.
     fn alloc(&mut self, n: usize, use_held: bool) -> LpAnswer {
         let held: BTreeSet<u64> = if use_held {
             self.held.clone()
         } else {
             BTreeSet::new()
         };
+        // The run: the LPIDs from `next_lpid` on, as far as they lie unbroken
+        // under held MapLeafs, from `next_lpid` across each held MapLeaf that
+        // follows. `run_end` is the first LPID past it.
+        let mut run_end = self.next;
+        while held.contains(&(run_end / LF)) {
+            run_end = (run_end / LF + 1) * LF;
+        }
         let mut cands = Vec::new();
         let mut emptied = Vec::new();
         for &i in &held {
             let mut any = false;
+            // Below `next_lpid`: the free LPIDs under the MapLeaf.
             for x in self
                 .free
                 .range((i * LF).max(1)..((i + 1) * LF).min(self.next))
@@ -794,24 +818,18 @@ impl LpModel {
                 cands.push(*x);
                 any = true;
             }
-            if i * LF <= self.next && self.next < (i + 1) * LF {
-                cands.extend(self.next..(i + 1) * LF);
+            // From `next_lpid` on: the run's LPIDs under it.
+            for x in (i * LF).max(self.next)..((i + 1) * LF).min(run_end) {
+                cands.push(x);
                 any = true;
             }
             if !any {
+                // Neither a free LPID below `next_lpid` nor an LPID of the
+                // run.
                 emptied.push(i);
             }
         }
         cands.sort_unstable();
-        // §5.6: under a pinned new MapLeaf the LPIDs from `next_lpid` on
-        // count as free, so they are candidates above; what `next_lpid++`
-        // hands out next starts past them, since no LPID is taken twice.
-        let fresh = cands
-            .iter()
-            .copied()
-            .filter(|&x| x >= self.next)
-            .max()
-            .map_or(self.next, |m| m + 1);
         if cands.len() >= n {
             let lpids: Vec<u64> = cands.into_iter().take(n).collect();
             self.commit(&lpids);
@@ -820,15 +838,21 @@ impl LpModel {
                 pinned: Vec::new(),
             };
         }
-        if !emptied.is_empty() {
-            let leaf = self.first_outside_held(&held, 1).unwrap_or(fresh) / LF;
-            return LpAnswer::Restart { leaf, emptied };
+        // L2: a held MapLeaf is emptied, so the retry holds `held` less
+        // `emptied`, and the plan is made for that set.
+        let mut retry_held = held;
+        for i in &emptied {
+            retry_held.remove(i);
         }
+        // L3: every held candidate, then the lowest free LPIDs under MapLeafs
+        // the retry will not hold, then from the run's end, or from
+        // `next_lpid` when the run is empty. `pinned` names each LPID's
+        // MapLeaf the first time it is needed.
         let mut lpids = cands;
         let mut pinned = Vec::new();
         let mut cursor = 1;
         while lpids.len() < n {
-            match self.first_outside_held(&held, cursor) {
+            match self.first_outside_held(&retry_held, cursor) {
                 Some(x) => {
                     lpids.push(x);
                     cursor = x + 1;
@@ -839,7 +863,11 @@ impl LpModel {
                 None => break,
             }
         }
-        let mut x = fresh;
+        let mut x = if run_end > self.next {
+            run_end
+        } else {
+            self.next
+        };
         while lpids.len() < n {
             lpids.push(x);
             if !pinned.contains(&(x / LF)) {
@@ -847,10 +875,24 @@ impl LpModel {
             }
             x += 1;
         }
+        if !emptied.is_empty() {
+            // L2: nothing is taken, and the restart pins every MapLeaf of the
+            // plan.
+            return LpAnswer::Restart {
+                leaf: pinned[0],
+                leaves: pinned,
+                emptied,
+            };
+        }
+        // L3's residency pins, in the order first needed: at the first
+        // MapLeaf that is not resident the pins go back and nothing is taken,
+        // and the restart names every MapLeaf of the plan, the resident ones
+        // among them.
         for &l in &pinned {
             if !self.resident.contains(&l) {
                 return LpAnswer::Restart {
                     leaf: l,
+                    leaves: pinned,
                     emptied: Vec::new(),
                 };
             }
@@ -936,16 +978,19 @@ impl LpModel {
         }
     }
 
-    /// The fixture's state after a restart at `leaf`: the pin of each
-    /// `emptied` MapLeaf is dropped, and MapLeaf `leaf` is pinned if it was
-    /// made.
-    fn restart(&mut self, leaf: u64, emptied: &[u64]) {
+    /// The fixture's state after a restart for `leaves` with `emptied`
+    /// (S-STORE 7.28 §5.6 "Restart"): the pin of each `emptied` MapLeaf is
+    /// dropped, then each made MapLeaf of `leaves` is pinned and, if cold,
+    /// loaded.
+    fn restart(&mut self, leaves: &[u64], emptied: &[u64]) {
         for i in emptied {
             self.held.remove(i);
         }
-        if self.made.contains(&leaf) {
-            self.held.insert(leaf);
-            self.resident.insert(leaf);
+        for &leaf in leaves {
+            if self.made.contains(&leaf) {
+                self.held.insert(leaf);
+                self.resident.insert(leaf);
+            }
         }
     }
 }
@@ -1034,18 +1079,27 @@ fn lpid_table() {
                                 })
                                 .collect(),
                         },
-                        LpidAlloc::Restart(AllocRestart { leaf, emptied }) => LpAnswer::Restart {
+                        LpidAlloc::Restart(AllocRestart {
+                            leaf,
+                            leaves,
+                            emptied,
+                        }) => LpAnswer::Restart {
                             leaf: *leaf,
+                            leaves: leaves.clone(),
                             emptied: emptied.clone(),
                         },
                     };
                     assert_eq!(got, answer, "alloc in {seq:?}");
                     match got {
                         LpAnswer::Taken { .. } => {}
-                        LpAnswer::Restart { leaf, emptied } => {
-                            // The pins of `emptied` go; MapLeaf `leaf` is
-                            // pinned by `pin_page` and kept, as §5.6's
-                            // restart does.
+                        LpAnswer::Restart {
+                            leaves, emptied, ..
+                        } => {
+                            // The pins of `emptied` go; each MapLeaf of
+                            // `leaves` is pinned by `pin_page` and kept, the
+                            // made ones, as §5.6's restart does (S-STORE
+                            // 7.28: one restart pins every MapLeaf the retry
+                            // needs).
                             let mut kept = Vec::new();
                             for p in held {
                                 match p.key() {
@@ -1054,12 +1108,14 @@ fn lpid_table() {
                                 }
                             }
                             held = kept;
-                            if let Ok(PinOutcome::Pinned(p)) =
-                                pool.pin_page(mapleaf(leaf), &Hold::nothing())
-                            {
-                                held.push(p);
+                            for &m in &leaves {
+                                if let Ok(PinOutcome::Pinned(p)) =
+                                    pool.pin_page(mapleaf(m), &Hold::nothing())
+                                {
+                                    held.push(p);
+                                }
                             }
-                            model.restart(leaf, &emptied);
+                            model.restart(&leaves, &emptied);
                         }
                     }
                     drop(g);
@@ -1152,7 +1208,15 @@ fn lp_alloc(
             }
             LpAnswer::Taken { lpids, pinned }
         }
-        LpidAlloc::Restart(AllocRestart { leaf, emptied }) => LpAnswer::Restart { leaf, emptied },
+        LpidAlloc::Restart(AllocRestart {
+            leaf,
+            leaves,
+            emptied,
+        }) => LpAnswer::Restart {
+            leaf,
+            leaves,
+            emptied,
+        },
     };
     drop(g);
     Ok(answer)
@@ -1181,8 +1245,9 @@ fn lpid_held_scripts() {
         lpids: lpids.to_vec(),
         pinned: pinned.to_vec(),
     };
-    let restart = |leaf: u64, emptied: &[u64]| LpAnswer::Restart {
+    let restart = |leaf: u64, leaves: &[u64], emptied: &[u64]| LpAnswer::Restart {
         leaf,
+        leaves: leaves.to_vec(),
         emptied: emptied.to_vec(),
     };
     let stats = |next_lpid: u64, free: u64| LpidStats { next_lpid, free };
@@ -1205,7 +1270,11 @@ fn lpid_held_scripts() {
         let (_file, pool) = lp_fixture().unwrap();
         pool.release_lpid(1).unwrap();
         let _held = pin(&pool, mapleaf(2), &Hold::nothing()).unwrap();
-        assert_eq!(lp_alloc(&pool, 1, &[2]).unwrap(), restart(0, &[2]), "(b)");
+        assert_eq!(
+            lp_alloc(&pool, 1, &[2]).unwrap(),
+            restart(0, &[0], &[2]),
+            "(b)"
+        );
         assert_eq!(pool.lpid_stats().unwrap(), stats(6, 1), "(b)");
         assert!(pool.lpid_is_free(1).unwrap(), "(b)");
     }
@@ -1220,7 +1289,7 @@ fn lpid_held_scripts() {
         let _h2 = pin(&pool, mapleaf(2), &Hold::nothing()).unwrap();
         assert_eq!(
             lp_alloc(&pool, 2, &[0, 2]).unwrap(),
-            restart(3, &[2]),
+            restart(3, &[3], &[2]),
             "(c)"
         );
         assert_eq!(pool.lpid_stats().unwrap(), stats(6, 1), "(c)");
@@ -1236,7 +1305,7 @@ fn lpid_held_scripts() {
         let _h3 = pin(&pool, mapleaf(3), &Hold::nothing()).unwrap();
         assert_eq!(
             lp_alloc(&pool, 3, &[2, 3]).unwrap(),
-            restart(4, &[2]),
+            restart(4, &[4], &[2]),
             "(d)"
         );
         assert_eq!(pool.lpid_stats().unwrap(), stats(6, 0), "(d)");
@@ -1272,7 +1341,11 @@ fn lpid_held_scripts() {
         );
         assert_eq!(pool.lpid_stats().unwrap(), stats(8, 0), "(f)");
         assert!(!pool.lpid_is_free(1).unwrap(), "(f)");
-        assert_eq!(lp_alloc(&pool, 1, &[]).unwrap(), restart(4, &[]), "(f)");
+        assert_eq!(
+            lp_alloc(&pool, 1, &[]).unwrap(),
+            restart(4, &[4], &[]),
+            "(f)"
+        );
     }
     // (h) The LPID bitmap grows for a released LPID past its length and
     // keeps every bit it had: LPID 2 released (the bitmap now covers 1..6),
@@ -1321,7 +1394,11 @@ fn lpid_held_scripts() {
     }
     {
         let (_file, pool) = lp_fixture().unwrap();
-        assert_eq!(lp_alloc(&pool, 64, &[]).unwrap(), restart(3, &[]), "(g) 64");
+        assert_eq!(
+            lp_alloc(&pool, 64, &[]).unwrap(),
+            restart(3, &(3..=34).collect::<Vec<u64>>(), &[]),
+            "(g) 64"
+        );
         assert_eq!(pool.lpid_stats().unwrap(), stats(6, 0), "(g)");
     }
     // (i) SW-L02 (card A-4a; A-3c-F6): MapLeafs 3 and 4 made, `next_lpid` 6
@@ -1376,7 +1453,11 @@ fn lpid_held_scripts() {
         let (_file, pool) = lp_fixture().unwrap();
         pool.release_lpid(5).unwrap();
         let _h1 = pin(&pool, mapleaf(1), &Hold::nothing()).unwrap();
-        assert_eq!(lp_alloc(&pool, 1, &[1]).unwrap(), restart(2, &[1]), "(k)");
+        assert_eq!(
+            lp_alloc(&pool, 1, &[1]).unwrap(),
+            restart(2, &[2], &[1]),
+            "(k)"
+        );
         assert_eq!(pool.lpid_stats().unwrap(), stats(6, 1), "(k)");
         assert!(pool.lpid_is_free(5).unwrap(), "(k): LPID 5 still free");
         assert!(
@@ -1384,6 +1465,178 @@ fn lpid_held_scripts() {
             "(k)"
         );
         assert_eq!(pool.poison().class(), None, "(k)");
+    }
+}
+
+/// The fixture of `lpid_fresh_run` (card A-4a-F) on `file`: `n` 1, `F` 18,
+/// fanout 2, `slot_count` 600, epoch 1. MapLeafs 0..=4 made by S3, then six
+/// single LPIDs, 1..=6, each taken alone with no held MapLeaf, which leaves
+/// `next_lpid` 7, MapLeaf 3's last LPID, and no LPID free.
+fn run_fixture(file: Arc<WbFile>) -> Result<Pool<WbFile, StdPrimitives>, StoreError> {
+    let pool = wb_pool_on(file, 18, LF, 600, 1, H_MIN_TEST).map_err(StoreError::Invalid)?;
+    for i in 0..=4 {
+        s3_make_mapleaf(&pool, i)?;
+    }
+    let g = pool.gate_shared()?;
+    for k in 1..=6u64 {
+        match pool.alloc_lpids(1, &[], &g)? {
+            LpidAlloc::Taken { lpids, .. } if lpids == [k] => {}
+            LpidAlloc::Taken { lpids, .. } => {
+                return Err(StoreError::Invalid(format!(
+                    "the fixture's allocation for {k} took {lpids:?}"
+                )));
+            }
+            LpidAlloc::Restart(r) => {
+                return Err(StoreError::Invalid(format!(
+                    "the fixture's allocation restarted at {}",
+                    r.leaf
+                )));
+            }
+        }
+    }
+    drop(g);
+    Ok(pool)
+}
+
+/// `lpid_fresh_run` (card A-4a-F; A-4a-E-B-F2's rules, A-4a-C-F1; S-STORE 7.28
+/// §5.6 "Restart": "the LPIDs from `next_lpid` on count as free as far as
+/// they run unbroken under MapLeafs it holds pinned, from `next_lpid` across
+/// each pinned MapLeaf that follows"; "A pinned MapLeaf is left with no free
+/// LPID only when it has neither a free LPID below `next_lpid` nor an LPID of
+/// that run"; "The restart pins every MapLeaf under which its retry will take
+/// an LPID and whose pin it does not hold, resident or not"). `n` 1, `F` 18,
+/// fanout 2 (MapLeaf `i` maps LPIDs `2i` and `2i + 1`), `slot_count` 600,
+/// epoch 1, on [`run_fixture`]: `next_lpid` 7, MapLeaf 3's last LPID, and no
+/// LPID free; each case on a fresh fixture. To hold `i` is to keep a pin on
+/// `MapLeaf(i)`, taken with `pin_page`, across the call and to pass `i` in
+/// `held`. Each case asserts the answer exactly, then `lpid_stats()`.
+/// - (a) The run crosses a MapLeaf: hold 3 and 4, ask two. Taken `[7, 8]`
+///   with no new pin; `next_lpid` 9.
+/// - (b) The run stops at a MapLeaf that is not held: hold 4 only, ask two.
+///   The run is empty and MapLeaf 4 has no candidate, so it is emptied:
+///   nothing is taken, and the restart names MapLeafs 3 and 4, dropping 4
+///   (which it pins again at once).
+/// - (c) A resident MapLeaf past the run is pinned under the lock: hold 3,
+///   with MapLeaf 4 resident and not held. Taken `[7, 8]`, pinning MapLeaf 4.
+/// - (d) A cold MapLeaf past the run: hold 3, MapLeaf 4 evicted. The restart
+///   names MapLeaf 4 alone, the MapLeaf whose pin failed.
+/// - (e) A resident MapLeaf the plan needed is named too: hold nothing,
+///   MapLeaf 4 evicted and MapLeaf 3 resident. The pin taken under the lock
+///   is given back, and the restart names MapLeafs 3 and 4: the resident 3,
+///   which the first pin took, and the cold 4, at which the second failed.
+///   MapLeaf 3 stays resident, with no pin left on it.
+///
+/// Mutants FRESH-ONE-LEAF ((a): a `Restart` where `Taken` is expected),
+/// FRESH-SKIPS ((b): `Taken [8, 9]`, which leaves LPID 7 neither free nor
+/// allocated), L2-REPLAN-OFF ((b): `leaves [3]`), RESTART-PINS-COLD-ONLY
+/// ((e): `leaves [4]`).
+#[test]
+fn lpid_fresh_run() {
+    let taken = |lpids: &[u64], pinned: &[u64]| LpAnswer::Taken {
+        lpids: lpids.to_vec(),
+        pinned: pinned.to_vec(),
+    };
+    let restart = |leaf: u64, leaves: &[u64], emptied: &[u64]| LpAnswer::Restart {
+        leaf,
+        leaves: leaves.to_vec(),
+        emptied: emptied.to_vec(),
+    };
+    let stats = |next_lpid: u64, free: u64| LpidStats { next_lpid, free };
+    let file = Arc::new(WbFile::new().unwrap());
+    file.set_len(600 * u64::from(PS)).unwrap();
+
+    // (a) The run crosses MapLeaf 3 into MapLeaf 4: both held, the LPIDs 7
+    // and 8 count as free, and the two lowest are taken with no new pin.
+    {
+        let pool = run_fixture(Arc::clone(&file)).unwrap();
+        assert_eq!(pool.lpid_stats().unwrap(), stats(7, 0), "(a): the fixture");
+        let _h3 = pin(&pool, mapleaf(3), &Hold::nothing()).unwrap();
+        let _h4 = pin(&pool, mapleaf(4), &Hold::nothing()).unwrap();
+        assert_eq!(
+            lp_alloc(&pool, 2, &[3, 4]).unwrap(),
+            taken(&[7, 8], &[]),
+            "(a)"
+        );
+        assert_eq!(pool.lpid_stats().unwrap(), stats(9, 0), "(a)");
+    }
+    // (b) The run is empty, since MapLeaf 3 is not held, so MapLeaf 4, held,
+    // has no candidate and is emptied. The replan takes 7 under MapLeaf 3
+    // before 8 under MapLeaf 4, and the restart names both.
+    {
+        let pool = run_fixture(Arc::clone(&file)).unwrap();
+        let _h4 = pin(&pool, mapleaf(4), &Hold::nothing()).unwrap();
+        assert_eq!(
+            lp_alloc(&pool, 2, &[4]).unwrap(),
+            restart(3, &[3, 4], &[4]),
+            "(b)"
+        );
+        assert_eq!(pool.lpid_stats().unwrap(), stats(7, 0), "(b)");
+    }
+    // (c) MapLeaf 4 is resident and not held: the plan's LPID 8 lies under
+    // it, so L3 pins it under the lock, and the allocation is taken.
+    {
+        let pool = run_fixture(Arc::clone(&file)).unwrap();
+        let _h3 = pin(&pool, mapleaf(3), &Hold::nothing()).unwrap();
+        assert!(
+            pool.frame_of(mapleaf(4)).unwrap().is_some(),
+            "(c): MapLeaf 4 resident"
+        );
+        assert_eq!(
+            lp_alloc(&pool, 2, &[3]).unwrap(),
+            taken(&[7, 8], &[4]),
+            "(c)"
+        );
+        assert_eq!(pool.lpid_stats().unwrap(), stats(9, 0), "(c)");
+    }
+    // (d) MapLeaf 4 evicted: its pin fails, the pin on nothing else was
+    // taken, and the restart names MapLeaf 4 alone.
+    {
+        let pool = run_fixture(Arc::clone(&file)).unwrap();
+        let _h3 = pin(&pool, mapleaf(3), &Hold::nothing()).unwrap();
+        evict_out(&pool, mapleaf(4)).unwrap();
+        assert!(
+            pool.frame_of(mapleaf(4)).unwrap().is_none(),
+            "(d): MapLeaf 4 evicted"
+        );
+        assert_eq!(
+            lp_alloc(&pool, 2, &[3]).unwrap(),
+            restart(4, &[4], &[]),
+            "(d)"
+        );
+        assert_eq!(pool.lpid_stats().unwrap(), stats(7, 0), "(d)");
+    }
+    // (e) Nothing held, MapLeaf 4 evicted and MapLeaf 3 resident: the plan
+    // is [7, 8] under MapLeafs 3 and 4. The pin on 3 is taken under the lock
+    // and given back at 4's failure, and the restart names both, 3 first.
+    {
+        let pool = run_fixture(Arc::clone(&file)).unwrap();
+        evict_out(&pool, mapleaf(4)).unwrap();
+        assert!(
+            pool.frame_of(mapleaf(3)).unwrap().is_some(),
+            "(e): MapLeaf 3 resident"
+        );
+        assert!(
+            pool.frame_of(mapleaf(4)).unwrap().is_none(),
+            "(e): MapLeaf 4 evicted"
+        );
+        assert_eq!(
+            lp_alloc(&pool, 2, &[]).unwrap(),
+            restart(4, &[3, 4], &[]),
+            "(e)"
+        );
+        assert_eq!(pool.lpid_stats().unwrap(), stats(7, 0), "(e)");
+        assert!(
+            pool.frame_of(mapleaf(3)).unwrap().is_some(),
+            "(e): MapLeaf 3 stays resident"
+        );
+        let frame = frame_of(&pool, mapleaf(3)).unwrap();
+        assert_eq!(
+            pool.frame_info(frame).unwrap().pins,
+            0,
+            "(e): the pin taken under the lock was given back"
+        );
+        drop(pin(&pool, mapleaf(3), &Hold::nothing()).unwrap());
+        assert_eq!(pool.poison().class(), None, "(e)");
     }
 }
 

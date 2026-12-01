@@ -24,6 +24,11 @@
 //! KEEP-UNNEEDED-DIRTY-PIN (`retry_releases_an_unneeded_dirty_mapleaf_pin`),
 //! G29 EXISTS-ACCEPTED (`split_creation_finds_a_live_page`), G28
 //! A2-KEEPS-ALL-HELD (`alloc_drops_held_pins_it_took_nothing_under`).
+//! Card A-4a-F (S-STORE 7.28: one restart pins every MapLeaf an allocation's
+//! retry needs): `alloc_straddle_restarts_once`, the regression of the
+//! livelock A-4a-E-B-F2, kills FRESH-ONE-LEAF, RESTART-PINS-FIRST-ONLY and
+//! the Base's behaviour through the `restart budget`; and
+//! `alloc_drops_held_pins_it_took_nothing_under` runs with one restart.
 
 mod btree_support;
 mod buf_support;
@@ -1056,8 +1061,8 @@ struct Taken {
     /// At each `RestartPinned`, T1's own pins on `H2` and on `H1`: each an
     /// answer, or the error as text when the MapLeaf has no frame.
     held: Vec<(Result<u64, String>, Result<u64, String>)>,
-    /// At the second `RestartPinned`: whether the free succeeded and `H2`
-    /// stayed resident.
+    /// At the `RestartPinned`, the only one: whether the free succeeded and
+    /// `H2` stayed resident.
     freed: Option<Result<bool, String>>,
     /// At `Allocated`: the LPIDs, and T1's own pins on `H1`.
     at_alloc: Option<Result<(Vec<u64>, u64), String>>,
@@ -1074,21 +1079,22 @@ struct Taken {
 /// above, so that the insert plans a root split of two LPIDs; the only free
 /// LPIDs below `next_lpid` are `c2 < c1`, each the only free LPID under its
 /// MapLeaf, `H2 < H1`, both MapLeafs evicted; a spare `s` (allocated, its
-/// handle dropped) lies under `H2`. On this code T1's first attempt restarts
-/// for `H2` (L3's lowest LPID is `c2`) and its retry for `H1` (L1 finds only
-/// `c2` under `H2`; A-4a-C-F1's reading, open for a spec ruling), keeping
-/// `H2`'s pin. At the `RestartPinned` after which T1 holds pins on both
-/// (`own_pins` 1 on each, read there), a tree hook on T1's thread (it holds no
-/// latch and no gate) frees `s` with `free_lpid`; `H2` stays resident under
-/// T1's pin. The retry's L1 then has `s` and `c2` under `H2` and `c1` under
-/// `H1`, and takes the two lowest, `s` and `c2`, both under `H2`. At
-/// `Allocated` the hook reads `own_pins(MapLeaf(H1))`.
+/// handle dropped) lies under `H2`. Under S-STORE 7.28 (card A-4a-F) T1's
+/// first attempt restarts once, for `H2`, L3's lowest LPID being `c2`: the
+/// restart's `leaves` are `[H2, H1]`, every MapLeaf its plan needs, so that
+/// the one restart pins both. At that `RestartPinned` T1 holds one pin of its
+/// own on each (`own_pins` 1, read there), and a tree hook on T1's thread (it
+/// holds no latch and no gate) frees `s` with `free_lpid`; `H2` stays resident
+/// under T1's pin. The retry's L1 then has `s` and `c2` under `H2` and `c1`
+/// and the run LPID 11 under `H1` (`next_lpid` 11 is `H1`'s last LPID), and
+/// takes the two lowest, `s` and `c2`, both under `H2`. At `Allocated` the
+/// hook reads `own_pins(MapLeaf(H1))`.
 ///
-/// Pass: `Allocated` names `s` and `c2`; the reading is 0 (A2 keeps only the
-/// held pins under which an LPID was taken); `New`; `check()`; `leak_check`
-/// with the spares counted. The restarts and their causes are asserted as this
-/// code makes them, two, for `H2` then `H1`; a ruling on A-4a-C-F1 may change
-/// their count, not the kill. Mutant G28 A2-KEEPS-ALL-HELD (the reading is 1).
+/// Pass: one restart, `NeedMapLeaf(H2)`, with its one `RestartPinned`; the
+/// free succeeded and `H2` stayed resident; `Allocated` names `s` and `c2`;
+/// the reading is 0 (A2 keeps only the held pins under which an LPID was
+/// taken); `New`; `check()`; `leak_check` with the spares counted. Mutant G28
+/// A2-KEEPS-ALL-HELD (the reading is 1).
 #[test]
 fn alloc_drops_held_pins_it_took_nothing_under() {
     let ps = 4096u32;
@@ -1161,7 +1167,7 @@ fn alloc_drops_held_pins_it_took_nothing_under() {
                     let first = own_pins(&pool, mapleaf(h2)).map_err(said);
                     let second = own_pins(&pool, mapleaf(h1)).map_err(said);
                     lock(&taken).held.push((first, second));
-                    if pinned.fetch_add(1, Ordering::SeqCst) == 1 {
+                    if pinned.fetch_add(1, Ordering::SeqCst) == 0 {
                         // The same thread, holding no latch and no gate.
                         let freed = free_lpid(&pool, s, FANOUT)
                             .and_then(|_old| pool.frame_of(mapleaf(h2)))
@@ -1186,23 +1192,19 @@ fn alloc_drops_held_pins_it_took_nothing_under() {
     let taken = lock(&taken);
     assert_eq!(
         taken.held.len(),
-        2,
-        "two restarts, each with its RestartPinned"
-    );
-    assert!(
-        matches!(taken.held.first(), Some((Ok(1), Err(_)))),
-        "at the first RestartPinned T1 holds one pin of its own on H2, and H1 has no frame: {:?}",
-        taken.held
+        1,
+        "one restart, with its one RestartPinned"
     );
     assert_eq!(
-        taken.held.get(1),
+        taken.held.first(),
         Some(&(Ok(1), Ok(1))),
-        "at the second RestartPinned T1 holds one pin of its own on each held MapLeaf"
+        "at the RestartPinned T1 holds one pin of its own on each held MapLeaf: the one restart \
+         pinned both"
     );
     assert_eq!(
         taken.freed,
         Some(Ok(true)),
-        "at the second RestartPinned the spare is freed and H2 stays resident under T1's pin"
+        "at the RestartPinned the spare is freed and H2 stays resident under T1's pin"
     );
     assert_eq!(
         taken.at_alloc,
@@ -1212,11 +1214,8 @@ fn alloc_drops_held_pins_it_took_nothing_under() {
     drop(taken);
     assert_eq!(
         restarts(&steer),
-        vec![
-            (RestartCause::NeedMapLeaf(h2), false),
-            (RestartCause::NeedMapLeaf(h1), false)
-        ],
-        "on this code two restarts, for H2 then H1 (A-4a-C-F1's reading)"
+        vec![(RestartCause::NeedMapLeaf(h2), false)],
+        "one restart, for H2: its leaves, [H2, H1], make the restart pin both (S-STORE 7.28)"
     );
     assert_eq!(
         events_of_kind(&steer, "plan"),
@@ -1231,13 +1230,8 @@ fn alloc_drops_held_pins_it_took_nothing_under() {
                 root_split: true,
                 height: 1
             },
-            TreeEvent::PlanReady {
-                new_pages: 2,
-                root_split: true,
-                height: 1
-            },
         ],
-        "the plan is a root split of two pages on every attempt"
+        "the plan is a root split of two pages on both attempts"
     );
     assert!(
         matches!(out, Ok(Inserted::New)),
@@ -1256,5 +1250,142 @@ fn alloc_drops_held_pins_it_took_nothing_under() {
     // as such; s and c2 are the split's pages, reached from the root.
     let mut trees: Vec<BTree<'_, TreeFile>> = vec![BTree::at(&pool, root)];
     trees.extend([2u64, 3, 4, 7, 8, 10].iter().map(|x| BTree::at(&pool, *x)));
+    leak_check(&pool, &trees).expect("no leak");
+}
+
+/// What the hook of `alloc_straddle_restarts_once` recorded: at each
+/// `RestartPinned`, T1's own pins on MapLeaf 2 and on MapLeaf 3.
+type StraddlePins = Arc<Mutex<Vec<(Result<u64, String>, Result<u64, String>)>>>;
+
+/// The straddle: one restart pins every MapLeaf a multi-LPID allocation
+/// needs (card A-4a-F; A-4a-E-B-F2, a reproduced livelock; A-4a-C-F1; S-STORE
+/// 7.28 §5.6 "Restart": "The restart pins every MapLeaf under which its retry
+/// will take an LPID and whose pin it does not hold, resident or not"; "with
+/// no concurrent allocation and no change to its path, an allocation restarts
+/// at most once in all, however many MapLeafs its LPIDs lie under, since its
+/// one restart pins them all"). The fixture is
+/// `alloc_drops_held_pins_it_took_nothing_under`'s with no LPID freed: a leaf
+/// root full of four maximum cells; nine spares at LPIDs 2 to 10, their
+/// handles dropped, so `next_lpid` is 11, MapLeaf 2's last LPID, with no free
+/// LPID; `evict_all`, then the root reloaded. So MapLeaf 2 is evicted and
+/// MapLeaf 3 was never made. The insert plans a root split of two LPIDs, 11
+/// and 12, which lie under MapLeafs 2 and 3. A tree hook records, at each
+/// `RestartPinned`, T1's own pins on MapLeafs 2 and 3; a `Steer` bounds the
+/// restarts.
+///
+/// On the Base this livelocked (verdict A-4a-E-B §3 F2): the first attempt
+/// restarted for MapLeaf 2, the retry for MapLeaf 3, and every attempt after
+/// that found MapLeaf 3 left with no candidate (L1 counted the LPIDs from
+/// `next_lpid` on under the MapLeaf covering `next_lpid` only), dropped its
+/// pin and pinned it again, for ever.
+///
+/// Pass: one restart, `NeedMapLeaf(2)`, and one `RestartPinned`, where T1
+/// holds one pin of its own on MapLeaf 2 and one on MapLeaf 3; `Allocated`
+/// names `[11, 12]`; `New`; height 2; the root LPID unchanged; MapLeaf 3
+/// resident; `leak_check` with the nine spares counted; the store not
+/// poisoned. Mutant FRESH-ONE-LEAF brings the livelock back (the `restart
+/// budget` panic); RESTART-PINS-FIRST-ONLY makes two restarts, `NeedMapLeaf(2)`
+/// then `(3)`.
+#[test]
+fn alloc_straddle_restarts_once() {
+    let ps = 4096u32;
+    let pool = Arc::new(store(ps, 34, FANOUT, 1).expect("a store").1);
+    let first = BTree::create(&pool).expect("the tree");
+    let root = first.root();
+    for cell in max_cells(ps).expect("the root's cells") {
+        assert!(
+            matches!(first.insert(&cell.key, &cell.value, 0), Ok(Inserted::New)),
+            "a maximum cell into the leaf root"
+        );
+    }
+    drop(first);
+    assert_eq!(root, 1, "the leaf root is LPID 1");
+    // Nine spares at LPIDs 2 to 10, their handles dropped: MapLeaf 0 holds 1
+    // to 3, MapLeaf 1 holds 4 to 7, MapLeaf 2 holds 8 to 11, and `next_lpid`
+    // 11 is MapLeaf 2's last LPID. No LPID is freed.
+    for _ in 0..9 {
+        drop(BTree::create(&pool).expect("a spare"));
+    }
+    evict_all(&pool).expect("everything evicted");
+    reload(&pool, root).expect("the root reloaded");
+    let (m2, m3) = (2u64, 3u64);
+    {
+        let stats = pool.lpid_stats().expect("stats");
+        assert_eq!(
+            (stats.next_lpid, stats.free),
+            (11, 0),
+            "next_lpid is 11 and no LPID is free"
+        );
+    }
+    assert!(
+        pool.frame_of(mapleaf(m2)).expect("frame_of").is_none(),
+        "MapLeaf 2, evicted, maps no LPID of the root"
+    );
+    assert!(
+        pool.frame_of(mapleaf(m3)).expect("frame_of").is_none(),
+        "MapLeaf 3 was never made"
+    );
+    assert!(
+        pool.frame_of(mapleaf(0)).expect("frame_of").is_some(),
+        "the root's MapLeaf is resident"
+    );
+    assert!(
+        pool.frame_of(lpid(root)).expect("frame_of").is_some(),
+        "the leaf root is resident"
+    );
+    let new = max_new(ps).expect("the new cell");
+    let steer = Steer::new();
+    steer.restart_budget(4);
+    let inner = steer.hook();
+    let pins: StraddlePins = Arc::new(Mutex::new(Vec::new()));
+    let hook: TreeHook = {
+        let pool = Arc::clone(&pool);
+        let pins = Arc::clone(&pins);
+        Arc::new(move |event: &TreeEvent| {
+            inner(event);
+            if let TreeEvent::RestartPinned = event {
+                let on2 = own_pins(&pool, mapleaf(m2)).map_err(said);
+                let on3 = own_pins(&pool, mapleaf(m3)).map_err(said);
+                lock(&pins).push((on2, on3));
+            }
+        })
+    };
+    let out = BTree::at(&pool, root)
+        .with_hook(hook)
+        .insert(&new.key, &new.value, 0);
+    assert_eq!(
+        restarts(&steer),
+        vec![(RestartCause::NeedMapLeaf(m2), false)],
+        "one restart, for MapLeaf 2: it pins MapLeafs 2 and 3, both the retry needs"
+    );
+    assert_eq!(
+        *lock(&pins),
+        vec![(Ok(1), Ok(1))],
+        "one RestartPinned, where T1 holds one pin of its own on MapLeaf 2 and one on MapLeaf 3"
+    );
+    assert_eq!(
+        events_of_kind(&steer, "alloc"),
+        vec![TreeEvent::Allocated {
+            lpids: vec![11, 12]
+        }],
+        "the allocation takes LPIDs 11 and 12, under MapLeafs 2 and 3"
+    );
+    assert!(
+        matches!(out, Ok(Inserted::New)),
+        "the insert: {:?}",
+        out.map_err(said)
+    );
+    assert!(!pool.poison().class().is_some(), "the store was poisoned");
+    let tree = BTree::at(&pool, root);
+    assert_eq!(tree.check().expect("the tree checks").height, 2);
+    assert_eq!(tree.root(), root, "the root LPID is unchanged");
+    assert!(
+        pool.frame_of(mapleaf(m3)).expect("frame_of").is_some(),
+        "MapLeaf 3, made by the restart, is resident"
+    );
+    // The spares 2 to 10 are allocated and unreachable: counted as such; 11
+    // and 12 are the split's pages, reached from the root.
+    let mut trees: Vec<BTree<'_, TreeFile>> = vec![BTree::at(&pool, root)];
+    trees.extend((2..=10u64).map(|x| BTree::at(&pool, x)));
     leak_check(&pool, &trees).expect("no leak");
 }

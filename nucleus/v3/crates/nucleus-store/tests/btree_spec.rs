@@ -594,7 +594,8 @@ fn fixture(pool: &Pool<TreeFile>, variant: Variant) -> Result<Fixture, StoreErro
             // Twelve empty leaves (2–13) under `P` with it, 14; the target
             // is 1. `P` has no room. The next free LPIDs are 15, under
             // MapLeaf 3, then 16 and 17 under MapLeaf 4, which S3 makes
-            // empty and the eviction leaves cold.
+            // empty and the eviction leaves cold. One restart pins MapLeafs 3
+            // and 4 (S-STORE 7.28).
             let leaf = build(pool, &leaf_shape(target_cells(30, &prunable)?))?;
             let children: Vec<u64> = (0..12)
                 .map(|_| empty_leaf(pool))
@@ -605,10 +606,7 @@ fn fixture(pool: &Pool<TreeFile>, variant: Variant) -> Result<Fixture, StoreErro
             (
                 p,
                 leaf,
-                vec![
-                    RestartCause::NeedMapLeaf(4),
-                    RestartCause::EmptiedMapLeaf(4),
-                ],
+                vec![RestartCause::NeedMapLeaf(4)],
                 (3, 1, 3),
                 Vec::new(),
             )
@@ -873,6 +871,152 @@ fn t_split_reserve_order() {
         trees.extend(fx.spares.iter().map(|x| BTree::at(&pool, *x)));
         leak_check(&pool, &trees).expect("no leak");
     }
+}
+
+/// What the hook of `alloc_restarts_once_for_k_mapleafs` recorded: at each
+/// `RestartPinned`, the pins on MapLeafs 4, 5 and 6, each an answer or the
+/// error as text.
+type KPins = Arc<Mutex<Vec<[Result<u64, String>; 3]>>>;
+
+/// One restart for `k` = 3 MapLeafs (card A-4a-F; A-4a-C-F1; S-STORE 7.28
+/// §5.6 "Restart": "with no concurrent allocation and no change to its path,
+/// an allocation restarts at most once in all, however many MapLeafs its LPIDs
+/// lie under, since its one restart pins them all"). The fixture is
+/// `t_split_reserve_order`'s ParentSplit: a height-2 tree whose target leaf 1
+/// is full under a full root `P` (LPID 14), so the insert prunes, splits the
+/// leaf and cascades to the root: three LPIDs, to height 3. Twelve spares at
+/// LPIDs 15 to 26, their handles dropped; 16, 20 and 24 are freed, one under
+/// each of MapLeafs 4, 5 and 6; `evict_all`, then the leaf and `P` reloaded,
+/// so MapLeafs 0 and 3 are resident and MapLeafs 4, 5 and 6 are not. The
+/// allocation's three LPIDs lie under three MapLeafs. A `Steer` bounds the
+/// restarts, and a tree hook records, at each `RestartPinned`, the pins on
+/// MapLeafs 4, 5 and 6.
+///
+/// On the Base this restarted three times, `NeedMapLeaf(4)`, `(5)` and `(6)`:
+/// an L3 pin failure named one MapLeaf, and the restart pinned that one.
+///
+/// Pass: one restart, `NeedMapLeaf(4)`, and one `RestartPinned`, where
+/// MapLeafs 4, 5 and 6 each hold one pin, the restart's (each maps no dirty
+/// page); `Allocated` names `[16, 20, 24]`; `New`; height 3; the root LPID
+/// unchanged; the walk equals the fixture's oracle; `check()`; `leak_check`
+/// with the nine other spares counted. Mutant RESTART-PINS-FIRST-ONLY makes
+/// the three restarts again.
+#[test]
+fn alloc_restarts_once_for_k_mapleafs() {
+    let pool = Arc::new(store(4096, 136, FANOUT, 3).expect("a store").1);
+    let fx = fixture(&pool, Variant::ParentSplit).expect("the fixture");
+    assert_eq!(
+        (fx.p, fx.height, fx.lpids),
+        (14, 3, 3),
+        "the parent-split layout: P at 14, and a root split of three LPIDs to height 3"
+    );
+    assert_eq!(
+        pool.lpid_stats().expect("stats").next_lpid,
+        15,
+        "before the spares"
+    );
+    // Twelve spares at LPIDs 15 to 26, their handles dropped; then 16, 20 and
+    // 24 freed, one under each of MapLeafs 4, 5 and 6.
+    let (a, b, c) = (16u64, 20, 24);
+    assert_eq!((a / FANOUT, b / FANOUT, c / FANOUT), (4, 5, 6));
+    for _ in 0..12 {
+        drop(BTree::create(&pool).expect("a spare"));
+    }
+    for x in [a, b, c] {
+        free_lpid(&pool, x, FANOUT).expect("a spare freed");
+    }
+    evict_all(&pool).expect("everything evicted");
+    reload(&pool, 1).expect("the leaf reloaded");
+    reload(&pool, fx.p).expect("P reloaded");
+    {
+        let stats = pool.lpid_stats().expect("stats");
+        assert_eq!(
+            (stats.next_lpid, stats.free),
+            (27, 3),
+            "next_lpid 27 and three free LPIDs"
+        );
+    }
+    for x in 1..27 {
+        let free = pool.lpid_is_free(x).expect("lpid_is_free");
+        assert_eq!(free, [a, b, c].contains(&x), "LPID {x}'s bit");
+    }
+    let leaves = [4u64, 5, 6];
+    for &i in &leaves {
+        assert!(
+            pool.frame_of(mapleaf(i)).expect("frame_of").is_none(),
+            "MapLeaf {i} is evicted"
+        );
+    }
+    let steer = Steer::new();
+    steer.restart_budget(4);
+    let inner = steer.hook();
+    let pins: KPins = Arc::new(Mutex::new(Vec::new()));
+    let hook: TreeHook = {
+        let pool = Arc::clone(&pool);
+        let pins = Arc::clone(&pins);
+        Arc::new(move |event: &TreeEvent| {
+            inner(event);
+            if let TreeEvent::RestartPinned = event {
+                let row = leaves.map(|i| pins_on(&pool, mapleaf(i)).map_err(said));
+                lock(&pins).push(row);
+            }
+        })
+    };
+    let (key, value) = fx.new.clone();
+    let tree = BTree::at(&pool, fx.p).with_hook(hook);
+    let out = tree.insert(&key, &value, 30);
+    let restarts: Vec<(RestartCause, bool)> = steer
+        .log()
+        .into_iter()
+        .filter_map(|e| match e {
+            TreeEvent::Restart { cause, mutated } => Some((cause, mutated)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        restarts,
+        vec![(RestartCause::NeedMapLeaf(4), false)],
+        "one restart, for MapLeaf 4: it pins MapLeafs 4, 5 and 6, all three the retry needs"
+    );
+    assert_eq!(
+        *lock(&pins),
+        vec![[Ok(1), Ok(1), Ok(1)]],
+        "one RestartPinned, where each of MapLeafs 4, 5 and 6 holds the restart's one pin"
+    );
+    let allocs: Vec<Vec<u64>> = steer
+        .log()
+        .into_iter()
+        .filter_map(|e| match e {
+            TreeEvent::Allocated { lpids } => Some(lpids),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        allocs,
+        vec![vec![a, b, c]],
+        "the allocation takes the three freed LPIDs"
+    );
+    assert!(
+        matches!(out, Ok(Inserted::New)),
+        "the insert: {:?}",
+        out.map_err(said)
+    );
+    assert!(!pool.poison().class().is_some(), "the store was poisoned");
+    let stats = tree.check().expect("the tree checks");
+    assert_eq!(stats.height, 3, "the height");
+    assert_eq!(tree.root(), fx.p, "the root LPID is unchanged");
+    let got: BTreeMap<Vec<u8>, Vec<u8>> = walk(&tree, 64).expect("the walk").into_iter().collect();
+    let oracle: BTreeMap<Vec<u8>, Vec<u8>> = fx.oracle.iter().cloned().collect();
+    assert_eq!(got, oracle, "the walk");
+    // The spares 15, 17, 18, 19, 21, 22, 23, 25 and 26 are allocated and
+    // unreachable: counted as such; 16, 20 and 24 are the split's pages.
+    let mut trees: Vec<BTree<'_, TreeFile>> = vec![BTree::at(&pool, fx.p)];
+    trees.extend(
+        [15u64, 17, 18, 19, 21, 22, 23, 25, 26]
+            .iter()
+            .map(|x| BTree::at(&pool, *x)),
+    );
+    leak_check(&pool, &trees).expect("no leak");
 }
 
 /// Its second variant (card A-4a-C, Work 8; §6.4 "Atomicity": "An insert
