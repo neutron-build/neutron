@@ -15,6 +15,12 @@
 //! keeps every assertion: the slot and LPID models gain a poisoned flag, the
 //! refused calls are `Invalid` with class `InternalError` and the next call
 //! `Stopped(InternalError)`. `SlotAlloc::new` takes the pool's poison mark.
+//!
+//! Card A-4a-F (S-STORE 7.28 §5.6 "Restart"): the LPID model is rewritten
+//! from the run rule (the LPIDs from `next_lpid` on count as free as far as
+//! they run unbroken under held MapLeafs) and the restart that pins every
+//! MapLeaf its plan needs (`leaves`); `lpid_fresh_run` pins both on a
+//! five-MapLeaf fixture, and `lpid_table`'s driver restarts as the arm does.
 
 mod wb_support;
 

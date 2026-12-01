@@ -1058,11 +1058,12 @@ fn pool_floor() -> Result<(), String> {
     );
     println!(
         "t_alloc_restart_pool_floor: rounds (thread, MapLeafs, splits) {:?}; the most MapLeafs \
-         §4.1's pins held at a round's end {} of R_MAP {}; the tracker's highest counts: I1 {} \
-         MapLeaf / {} tree pins, I2 {} / {}, Z {} / {}",
+         §4.1's pins held at a round's end {} of R_MAP {}, and once both inserts ended {}; the \
+         tracker's highest counts: I1 {} MapLeaf / {} tree pins, I2 {} / {}, Z {} / {}",
         report.round_log,
         report.most_dirty_pins,
         r_map,
+        dirty_pin_holders(pool).map_err(said)?.len(),
         most[0].max_leaf_pins,
         most[0].max_page_pins,
         most[1].max_leaf_pins,
