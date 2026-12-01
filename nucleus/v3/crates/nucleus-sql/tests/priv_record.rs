@@ -1755,6 +1755,17 @@ fn t_priv_record() {
             ],
             rec(&[INT84EQ, INT4EQ], &[], C_INT8_INT4),
         ),
+        // The closure's pairs: every ordered pair of int8 and int4, the self
+        // pairs and the commuted one included (the mutants
+        // PRIV-CLOSURE-SELF-PAIR-DROPPED and PRIV-CLOSURE-ONE-WAY).
+        (
+            "SELECT 1 FROM t JOIN u ON t.c = u.a",
+            &[
+                ("t", Some(&[3]), None, None, false),
+                ("u", Some(&[1]), None, None, false),
+            ],
+            rec(&[INT84EQ], &[], C_INT8_INT4),
+        ),
         // T-7 (rule h; `s4f` P, T, N, O; `s4g` G, Q): a list PG17 may hash
         // records the equality and the hash of its type, after the operator's
         // own function; a NOT IN list the negator's function first.

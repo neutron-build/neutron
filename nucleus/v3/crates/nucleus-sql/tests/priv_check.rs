@@ -2372,7 +2372,10 @@ fn t_priv_check() {
         },
         // Run on 17.11 and here: UNION ALL, a one-argument DISTINCT, ORDER BY,
         // HAVING, and an int4's equality where `texteq` is revoked.
-        case("Q-1 UNION ALL runs", "r2", "SELECT v FROM tv UNION ALL SELECT v FROM tv", runs),
+        Case {
+            before: TEXTEQ_REVOKED,
+            ..case("Q-1 UNION ALL runs", "r2", "SELECT v FROM tv UNION ALL SELECT v FROM tv", runs)
+        },
         Case {
             before: TEXTEQ_REVOKED,
             ..case("Q-1 count(DISTINCT v) runs", "r2", "SELECT count(DISTINCT v) FROM tv", runs)

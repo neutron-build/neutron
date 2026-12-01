@@ -497,6 +497,57 @@ fn t_fixture_pg17_families() {
         "over §3.1's 17 scalars and anyarray"
     );
 
+    // §5.1's worked example, read from the trait: int4's members of btree
+    // `integer_ops` by strategy, its procedures by number, the `=` member's
+    // negator, and hash `integer_ops`' member and procedures.
+    let names = |functions: Vec<String>| functions;
+    let btree = CatalogId(1976);
+    let members: Vec<String> = c
+        .family_operators(btree, 23, 23)
+        .into_iter()
+        .map(|member| member.function.name)
+        .collect();
+    assert_eq!(
+        names(members),
+        ["int4lt", "int4le", "int4eq", "int4ge", "int4gt"]
+    );
+    let procs: Vec<String> = c
+        .family_procs(btree, 23, 23)
+        .into_iter()
+        .map(|proc| proc.function.name)
+        .collect();
+    assert_eq!(
+        names(procs),
+        ["btint4cmp", "btint4sortsupport", "in_range", "btequalimage"]
+    );
+    let equality = c
+        .family_operators(btree, 23, 23)
+        .into_iter()
+        .find(|member| member.strategy == 3)
+        .unwrap();
+    assert_eq!(equality.operator.0, 96);
+    assert_eq!(equality.function.name, "int4eq");
+    assert_eq!(
+        equality.negator.map(|negator| negator.name).as_deref(),
+        Some("int4ne")
+    );
+    let hash = CatalogId(1977);
+    let members: Vec<(u8, String)> = c
+        .family_operators(hash, 23, 23)
+        .into_iter()
+        .map(|member| (member.strategy, member.function.name))
+        .collect();
+    assert_eq!(members, vec![(1, "int4eq".to_owned())]);
+    let procs: Vec<String> = c
+        .family_procs(hash, 23, 23)
+        .into_iter()
+        .map(|proc| proc.function.name)
+        .collect();
+    assert_eq!(names(procs), ["hashint4", "hashint4extended"]);
+    // A pair the family has nothing for.
+    assert!(c.family_operators(btree, 23, 25).is_empty());
+    assert!(c.family_procs(btree, 23, 25).is_empty());
+
     // The nine bodies bind (the double built without a panic), and the double
     // keeps their call nodes (card C-2h, D-12).
     let function = |name: &str, args: &[u32]| {

@@ -165,7 +165,9 @@ pub struct FuncRef {
 pub struct OperatorRow {
     /// The operator's id.
     pub id: CatalogId,
-    /// The operator's name, the statement's own text.
+    /// The operator's name, as PG17's `pg_operator` has it: the statement's
+    /// own text, as the binder's `binary_name` gives it (LIKE is `~~`, card
+    /// C-2h, D-4, as `!=` is `<>`).
     pub name: String,
     /// The left argument's type; `None` for a prefix operator.
     pub left: Option<u32>,
