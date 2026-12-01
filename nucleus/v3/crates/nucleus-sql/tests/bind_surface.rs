@@ -1157,6 +1157,101 @@ fn t_bind_surface() {
                 "",
             ),
         ),
+        // Card C-2i, rework R1 (verdict C-2i; PG 17.11, the C-2i gate's
+        // `pg/g2i.out` P1 to P4): an aggregate's level is the innermost level
+        // of any column its arguments reference, a subquery's reading of an
+        // outer column included, as PG17's `check_agg_arguments_walker` reads
+        // a Var by its `varlevelsup` less the subquery levels it is under. So
+        // an aggregate that reads `t` only through a subquery of its arguments
+        // is the outer level's, and `t.b` beside it is ungrouped. At the
+        // card's tip the walk read the arguments' own nodes only, and P1 to
+        // P3 bound, the aggregate one level too deep (the base refused them).
+        (
+            "SELECT t.b, (SELECT count((SELECT t.a)) FROM u) FROM t",
+            Expect::Err(
+                "42803",
+                "column \"t.b\" must appear in the GROUP BY clause or be used in an aggregate function",
+                "",
+                "",
+            ),
+        ),
+        (
+            "SELECT t.b, (SELECT count((SELECT t.a FROM u u2 LIMIT 1)) FROM u) FROM t",
+            Expect::Err(
+                "42803",
+                "column \"t.b\" must appear in the GROUP BY clause or be used in an aggregate function",
+                "",
+                "",
+            ),
+        ),
+        (
+            "SELECT t.b, (SELECT count(EXISTS (SELECT 1 WHERE t.a = 1)) FROM u) FROM t",
+            Expect::Err(
+                "42803",
+                "column \"t.b\" must appear in the GROUP BY clause or be used in an aggregate function",
+                "",
+                "",
+            ),
+        ),
+        // The same rule where only the code gives the outcome (PG 17.11,
+        // `check_agg_arguments_walker`: code reading, not run): the walker
+        // enters a subquery's range table (`query_tree_walker` with
+        // `range_table_walker`), so a column a FROM subquery of the
+        // arguments' subquery reads places the aggregate; and it descends into
+        // a nested aggregate's arguments ("Continue and descend into
+        // subtree"), so one of a deeper level, which nests nothing, still
+        // places this aggregate by the outer column its own argument reads.
+        (
+            "SELECT t.b, (SELECT count((SELECT x FROM (SELECT t.a AS x) s)) FROM u) FROM t",
+            Expect::Err(
+                "42803",
+                "column \"t.b\" must appear in the GROUP BY clause or be used in an aggregate function",
+                "",
+                "",
+            ),
+        ),
+        (
+            "SELECT t.b, (SELECT count((SELECT (SELECT max(u2.a + t.a)) FROM u u2 LIMIT 1)) FROM u) FROM t",
+            Expect::Err(
+                "42803",
+                "column \"t.b\" must appear in the GROUP BY clause or be used in an aggregate function",
+                "",
+                "",
+            ),
+        ),
+        // Card C-2i, follow-up C-2i-F1 (verdict C-2i; PG 17.11, the C-2i
+        // gate's `pg/g2i.out` N2, N3, N5 and N6, each 42803 there and here):
+        // an aggregate in the arguments is nested when it is of a level at or
+        // outside the written one and no column of the arguments is of a level
+        // inside its own. N1, where `u.a` is, binds: among the `run` calls
+        // below. The last is N1's shape with `t.b` beside it: the inner
+        // aggregate is the outer level's, so the outer level is grouped (code
+        // reading, not run).
+        (
+            "SELECT (SELECT count(t.a + max(u.a)) FROM u) FROM t",
+            Expect::Err("42803", "aggregate function calls cannot be nested", "", ""),
+        ),
+        (
+            "SELECT count((SELECT max(t.a) FROM u)) FROM t",
+            Expect::Err("42803", "aggregate function calls cannot be nested", "", ""),
+        ),
+        (
+            "SELECT (SELECT count((SELECT max(t.a) FROM u u2)) FROM u) FROM t",
+            Expect::Err("42803", "aggregate function calls cannot be nested", "", ""),
+        ),
+        (
+            "SELECT (SELECT sum((SELECT count(u.a + t.a) FROM u u2)) FROM u) FROM t",
+            Expect::Err("42803", "aggregate function calls cannot be nested", "", ""),
+        ),
+        (
+            "SELECT t.b, (SELECT count(u.a + (SELECT max(t.a))) FROM u) FROM t",
+            Expect::Err(
+                "42803",
+                "column \"t.b\" must appear in the GROUP BY clause or be used in an aggregate function",
+                "",
+                "",
+            ),
+        ),
     ]
     .into_iter()
     .map(|(s, e)| (s.to_string(), e))
@@ -1525,6 +1620,32 @@ fn t_bind_surface() {
         (
             "SELECT t.b, (SELECT count(t.a + u.a) FROM u) FROM t ORDER BY 1",
             Expect::Outputs(&[("b", "text"), ("count", "bigint")]),
+        ),
+        // Card C-2i, rework R1 and follow-up C-2i-F1 (verdict C-2i; PG
+        // 17.11, the C-2i gate's `pg/g2i.out` P4 and P7, which run there, and
+        // N1, which runs there with sum 2): an aggregate whose argument reads
+        // a column of its own level beside a subquery's outer column stays in
+        // its own level (P4), one that reads an outer column only through a
+        // subquery of its arguments is that outer level's, grouping no column
+        // beside it (P7), and an outer level's aggregate inside an inner
+        // one's arguments, over a column of the inner level, is not nested
+        // (N1: 42803 at the base and at the card's tip). The last is N1's
+        // shape without the `+` (code reading, not run).
+        (
+            "SELECT t.b, (SELECT count(u.a + (SELECT t.a)) FROM u) FROM t",
+            Expect::Outputs(&[("b", "text"), ("count", "bigint")]),
+        ),
+        (
+            "SELECT (SELECT count((SELECT t.a)) FROM u) FROM t",
+            Expect::Outputs(&[("count", "bigint")]),
+        ),
+        (
+            "SELECT (SELECT sum(u.a + count(t.a)) FROM u) FROM t",
+            Expect::Outputs(&[("sum", "numeric")]),
+        ),
+        (
+            "SELECT (SELECT count(u.a + (SELECT max(t.a))) FROM u) FROM t",
+            Expect::Outputs(&[("count", "bigint")]),
         ),
     ] {
         run(&c, "postgres", DEFAULT_PATH, sql, expected);

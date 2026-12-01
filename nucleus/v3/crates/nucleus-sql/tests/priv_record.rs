@@ -98,6 +98,11 @@ const TIMESTAMP: Fun = (1961, "timestamp");
 // a varchar argument converted to text (card C-2f).
 const COUNT_ANY: Fun = (2147, "count");
 const MAX_TEXT: Fun = (2129, "max");
+// `sum(bigint)`, of result numeric: the argument of N1's `sum` is `u.a +
+// count(t.a)`, an int4 beside a count, whose `+` is `int48pl(integer,
+// bigint)` (card C-2i's rework, N1's row).
+const SUM_INT8: Fun = (2107, "sum");
+const INT48PL: Fun = (1278, "int48pl");
 
 // Card C-2h (draft 4 of §5.1): the functions of the type-family closure's
 // slices, by PG17's oid and name, as the second fixture file's rows give them.
@@ -1813,6 +1818,21 @@ fn t_priv_record() {
                 ("u", Some(&[1]), None, None, false),
             ],
             rec(&[COUNT_ANY, INT4PL], &[], C_INT4),
+        ),
+        // Card C-2i's rework (verdict C-2i; PG 17.11, the C-2i gate's
+        // `pg/g2i.out` N1, which runs there with sum 2): an outer level's
+        // aggregate inside an inner one's arguments, over a column of the
+        // inner level, is not nested (follow-up C-2i-F1), and the record is
+        // the same wherever each is placed: `sum`, then its argument's `+`,
+        // an int4 beside an int8 through `int48pl`, then `count`, then the
+        // closure of int4 and int8, in that order.
+        (
+            "SELECT (SELECT sum(u.a + count(t.a)) FROM u) FROM t",
+            &[
+                ("t", Some(&[1]), None, None, false),
+                ("u", Some(&[1]), None, None, false),
+            ],
+            rec(&[SUM_INT8, INT48PL, COUNT_ANY], &[], C_INT4_INT8),
         ),
         // Card C-2h (draft 4 of §5.1): the worked examples of §5.1, the
         // order-pinning rows of its mutants, and the rows of the calls the
