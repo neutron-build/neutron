@@ -793,23 +793,53 @@ fn next_event(ctl: &Ctl<Tag, StdPrimitives>, what: &str) -> Result<Seen<Tag>, St
     Ok(seen)
 }
 
+/// What a wait of `t_alloc_restart_pool_floor`'s script does with an event
+/// it was not waiting for (card A-4a-F-F1; verdict A-4a-F, F1: the Base's
+/// waits before the rounds passed over an insert's `BeforeAlloc` arrival,
+/// and nothing then released that insert). Nothing is dropped. An insert's
+/// `BeforeAlloc` arrival, in whichever wait it comes and before or inside
+/// the rounds, goes to `waiting`, where the rounds take it; any other pause
+/// reached is an error, since the script releases no such pause.
+fn take_arrival(seen: Seen<Tag>, waiting: &mut Vec<usize>) -> Result<(), String> {
+    match seen {
+        Seen::Arrived(tag, _) if BEFORE_ALLOC.contains(&tag) => {
+            let i = usize::from(tag == BEFORE_ALLOC[1]);
+            if waiting.contains(&i) {
+                return Err(format!("{:?} arrived twice at its BeforeAlloc", INSERTS[i]));
+            }
+            waiting.push(i);
+            Ok(())
+        }
+        other @ Seen::Arrived(..) => Err(format!(
+            "a pause the script does not release was reached: {other:?}"
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// What each wait of the script does with an event it was not waiting for:
+/// [`take_arrival`] over the script's `waiting`.
+type Others<'a> = &'a mut dyn FnMut(Seen<Tag>) -> Result<(), String>;
+
 /// The next event for which `want` answers true, passing over every other;
 /// `Err` when `stop` answers true first, or after [`EVENT_BOUND`] events.
 fn next_matching(
     ctl: &Ctl<Tag, StdPrimitives>,
     want: impl Fn(&Seen<Tag>) -> bool,
     stop: impl Fn(&Seen<Tag>) -> bool,
+    others: Others<'_>,
     what: &str,
 ) -> Result<Seen<Tag>, String> {
     let mut passed = 0;
     loop {
-        let seen = ctl.next_event()?;
+        let seen = next_event(ctl, what)?;
         if want(&seen) {
             return Ok(seen);
         }
         if stop(&seen) {
             return Err(format!("{what}: got {seen:?}"));
         }
+        others(seen)?;
         passed += 1;
         if passed > EVENT_BOUND {
             return Err(format!("{what}: {EVENT_BOUND} events passed without it"));
@@ -827,15 +857,18 @@ fn wait_both(
     ctl: &Ctl<Tag, StdPrimitives>,
     wants: [Want<'_>; 2],
     stop: impl Fn(&Seen<Tag>) -> bool,
+    others: Others<'_>,
     what: &str,
 ) -> Result<(), String> {
     let mut got = [false; 2];
     let mut passed = 0;
     while !(got[0] && got[1]) {
-        let seen = ctl.next_event()?;
+        let seen = next_event(ctl, what)?;
+        let mut wanted = false;
         for i in 0..2 {
             if wants[i](&seen) {
                 got[i] = true;
+                wanted = true;
             }
         }
         if got[0] && got[1] {
@@ -843,6 +876,10 @@ fn wait_both(
         }
         if stop(&seen) {
             return Err(format!("{what}: got {seen:?}"));
+        }
+        // An event a want took is not one the wait passed over.
+        if !wanted {
+            others(seen)?;
         }
         passed += 1;
         if passed > EVENT_BOUND {
@@ -1166,6 +1203,12 @@ impl PoolFloor<'_> {
         let mut hold: Option<nucleus_store::buf::GateHold<'_, WbFile, StdPrimitives>> = None;
         let mut flip: Option<std::thread::ScopedJoinHandle<'s, Result<(), String>>> = None;
         let script = (|| -> Result<(), String> {
+            // The inserts whose `BeforeAlloc` arrived and whose round is not
+            // served yet, from the first wait on (card A-4a-F-F1): an insert
+            // that takes the gate as the flip ends reaches its `BeforeAlloc`
+            // before the flip's `FLIP_DONE`, and that arrival is queued here,
+            // where the Base's waits dropped it and nothing released it.
+            let mut waiting: Vec<usize> = Vec::new();
             wait_both(
                 ctl,
                 [
@@ -1178,6 +1221,7 @@ impl PoolFloor<'_> {
                         Seen::Done(Tag::I1) | Seen::Done(Tag::I2) | Seen::Disconnected
                     )
                 },
+                &mut |seen| take_arrival(seen, &mut waiting),
                 "both inserts' first RestartPinned",
             )?;
             // The flip: the controller holds the gate shared, so that S1's
@@ -1206,6 +1250,7 @@ impl PoolFloor<'_> {
                         seen.reported_pool(S1_WAITING, Tag::Flip, HookPoint::GateExclusiveWaiting)
                     },
                     is_stop,
+                    &mut |seen| take_arrival(seen, &mut waiting),
                     "S1's GateExclusiveWaiting",
                 )?;
                 drop(hold.take());
@@ -1213,6 +1258,7 @@ impl PoolFloor<'_> {
                     ctl,
                     |seen| matches!(seen, Seen::Note(FLIP_HAS_GATE)),
                     |seen| matches!(seen, Seen::Done(Tag::Flip) | Seen::Disconnected),
+                    &mut |seen| take_arrival(seen, &mut waiting),
                     "the flip's hold on the gate",
                 )?;
                 // The hook lets both go on: both wait on the gate behind
@@ -1243,6 +1289,7 @@ impl PoolFloor<'_> {
                             Seen::Done(Tag::I1) | Seen::Done(Tag::I2) | Seen::Disconnected
                         )
                     },
+                    &mut |seen| take_arrival(seen, &mut waiting),
                     "both inserts' GateSharedBlocking",
                 )?;
                 flip_gate.release();
@@ -1250,6 +1297,7 @@ impl PoolFloor<'_> {
                     ctl,
                     |seen| matches!(seen, Seen::Note(FLIP_DONE)),
                     |seen| matches!(seen, Seen::Done(Tag::Flip) | Seen::Disconnected),
+                    &mut |seen| take_arrival(seen, &mut waiting),
                     "the flip's end",
                 )?;
                 report.flip_level = pool.map_shape().map_err(said)?.root_level;
@@ -1264,7 +1312,6 @@ impl PoolFloor<'_> {
                 // allocation needs, is its allocation's round; a later one
                 // is let go.
                 let mut ended = [false; 2];
-                let mut waiting: Vec<usize> = Vec::new();
                 // The round being served: the insert, the MapLeafs of its
                 // one round, and the LPIDs taken so far.
                 let mut serving: Option<(usize, Vec<u64>, usize)> = None;
@@ -1295,7 +1342,7 @@ impl PoolFloor<'_> {
                             ctl.release(BEFORE_ALLOC[i])?;
                         }
                     }
-                    let seen = ctl.next_event()?;
+                    let seen = next_event(ctl, "the rounds")?;
                     match seen {
                         Seen::Note(Z_ROUND_DONE) if serving.is_some() => {
                             let (i, held, free) = serving.clone().ok_or("serving")?;
@@ -1319,18 +1366,7 @@ impl PoolFloor<'_> {
                             serving = None;
                             ctl.release(BEFORE_ALLOC[i])?;
                         }
-                        Seen::Arrived(tag, _)
-                            if tag == BEFORE_ALLOC[0] || tag == BEFORE_ALLOC[1] =>
-                        {
-                            let i = usize::from(tag == BEFORE_ALLOC[1]);
-                            if waiting.contains(&i) {
-                                return Err(format!(
-                                    "{:?} arrived twice at its BeforeAlloc",
-                                    INSERTS[i]
-                                ));
-                            }
-                            waiting.push(i);
-                        }
+                        seen @ Seen::Arrived(..) => take_arrival(seen, &mut waiting)?,
                         Seen::Reported(tag, _)
                             if tag == EVENTS[0]
                                 || tag == EVENTS[1]
