@@ -9,8 +9,17 @@
 //! the controller opens; every bound is a count. Every threaded test records,
 //! releases every paused thread, joins, then asserts.
 //!
+//! `t_alloc_restart_pool_floor` has one bound on a clock besides (card
+//! A-4a-F-F1; verdict A-4a-F, F1): its waits are each ended by a deadline,
+//! so a thread left paused fails that test instead of hanging the gate. Its
+//! controller takes every event through one door ([`next_event`]), and no
+//! pause arrival is ever passed over: one it was not waiting for is queued
+//! or is an error ([`take_arrival`]). No other test here reads a clock.
+//!
 //! Mutants: RESTART-KEEPS-EMPTY-MAPLEAF (`t_alloc_restart_pool_floor`),
-//! MAPPIN-KEPT (`t_pool_floor_scattered_full`).
+//! MAPPIN-KEPT (`t_pool_floor_scattered_full`); PASS-OVER-BACK, STRAY-PAUSE,
+//! DEADLINE-ZERO and JOIN-HANG (`t_alloc_restart_pool_floor`, card
+//! A-4a-F-F1).
 
 mod btree_support;
 mod btree_wb_support;
@@ -821,8 +830,9 @@ fn take_arrival(seen: Seen<Tag>, waiting: &mut Vec<usize>) -> Result<(), String>
 /// [`take_arrival`] over the script's `waiting`.
 type Others<'a> = &'a mut dyn FnMut(Seen<Tag>) -> Result<(), String>;
 
-/// The next event for which `want` answers true, passing over every other;
-/// `Err` when `stop` answers true first, or after [`EVENT_BOUND`] events.
+/// The next event for which `want` answers true, passing every other to
+/// `others`; `Err` when `stop` answers true first, at the deadline, or after
+/// [`EVENT_BOUND`] passed events.
 fn next_matching(
     ctl: &Ctl<Tag, StdPrimitives>,
     want: impl Fn(&Seen<Tag>) -> bool,
@@ -851,8 +861,8 @@ fn next_matching(
 type Want<'a> = &'a dyn Fn(&Seen<Tag>) -> bool;
 
 /// The next events until both `want`s have each answered true once, passing
-/// every other over; `Err` when `stop` answers true first, or after
-/// [`EVENT_BOUND`] events.
+/// every other to `others`; `Err` when `stop` answers true first, at the
+/// deadline, or after [`EVENT_BOUND`] passed events.
 fn wait_both(
     ctl: &Ctl<Tag, StdPrimitives>,
     wants: [Want<'_>; 2],
@@ -1261,7 +1271,10 @@ impl PoolFloor<'_> {
     /// The script, on scope `s`: the inserts and `Z` are spawned; both
     /// inserts reach their first `RestartPinned`; the flip; then the rounds
     /// until both inserts end. Every thread is joined before it returns,
-    /// and every pause is released first on every path out.
+    /// and every pause is released first on every path out. Every wait takes
+    /// its events through [`next_event`], so each ends at the test's
+    /// deadline, and hands what it was not waiting for to [`take_arrival`],
+    /// so no pause arrival is dropped (card A-4a-F-F1).
     fn run<'s, 'e>(&'s mut self, s: &'s Scope<'s, 'e>) -> Result<(), String> {
         let Self {
             fx,
@@ -1394,15 +1407,16 @@ impl PoolFloor<'_> {
                 )?;
                 report.flip_level = pool.map_shape().map_err(said)?.root_level;
                 // The rounds: an insert whose `BeforeAlloc` arrived waits in
-                // a queue while the controller serves one round at a time,
-                // so that no arrival is passed over while a round runs. A
-                // round is hooked only by a restart that pinned a MapLeaf
-                // for the allocation (the tracker's counted pins), and it is
-                // keyed on the insert's allocation (card A-4a-F's re-cut for
-                // S-STORE 7.28): the first such arrival of an insert, the
-                // retry of the restart that pinned every MapLeaf the
-                // allocation needs, is its allocation's round; a later one
-                // is let go.
+                // `waiting` while the controller serves one round at a time,
+                // so that no arrival is passed over while a round runs; the
+                // arrivals the waits before the rounds queued are there too
+                // (card A-4a-F-F1). A round is hooked only by a restart that
+                // pinned a MapLeaf for the allocation (the tracker's counted
+                // pins), and it is keyed on the insert's allocation (card
+                // A-4a-F's re-cut for S-STORE 7.28): the first such arrival
+                // of an insert, the retry of the restart that pinned every
+                // MapLeaf the allocation needs, is its allocation's round; a
+                // later one is let go.
                 let mut ended = [false; 2];
                 // The round being served: the insert, the MapLeafs of its
                 // one round, and the LPIDs taken so far.
