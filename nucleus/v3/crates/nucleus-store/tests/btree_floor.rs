@@ -895,6 +895,89 @@ fn is_stop(seen: &Seen<Tag>) -> bool {
     matches!(seen, Seen::Arrived(..) | Seen::Done(_) | Seen::Disconnected)
 }
 
+/// The deadline of `t_alloc_restart_pool_floor` (card A-4a-F-F1): what ends
+/// its waits when no event does. One thread runs [`Deadline::watch`] beside
+/// the script; the script marks the deadline finished when its last thread
+/// is joined.
+#[derive(Default)]
+struct Deadline {
+    /// Whether the script ended.
+    done: StdMutex<bool>,
+    wake: StdCondvar,
+}
+
+impl Deadline {
+    /// The script ended: every pause released, every thread joined.
+    fn finish(&self) {
+        *lock(&self.done) = true;
+        self.wake.notify_all();
+    }
+
+    /// Wait for the script's end until [`WAIT_DEADLINE`] passes; then send
+    /// the controller [`DEADLINE`], which ends whatever wait it is in, and
+    /// the script then releases, closes and opens everything on its way out.
+    /// A script that has not ended [`JOIN_GRACE`] later is blocked where no
+    /// note reaches it, in the store or on a thread the store does not end:
+    /// say so and abort the test binary, so `cargo test` fails instead of
+    /// hanging (gate.sh has no limit of its own). Nothing here panics.
+    fn watch(&self, ctl: &Ctl<Tag, StdPrimitives>) {
+        let start = Instant::now();
+        if self.until(start, WAIT_DEADLINE) {
+            return;
+        }
+        let _ = ctl.note(DEADLINE);
+        if self.until(start, WAIT_DEADLINE + JOIN_GRACE) {
+            return;
+        }
+        // The handle itself, not `eprintln!`: libtest captures what the
+        // threads a test spawned print, and an abort discards the capture.
+        let _ = std::io::Write::write_all(
+            &mut std::io::stderr(),
+            format!(
+                "t_alloc_restart_pool_floor: the test's deadline of {} s passed, and the test \
+                 had not ended {} s more. Its script releases every pause, closes Z's rounds and \
+                 opens the gate on its way out, and its controller is past its waits, so a thread \
+                 is blocked in the store. Aborting the test binary so the run fails instead of \
+                 hanging (card A-4a-F-F1).\n",
+                WAIT_DEADLINE.as_secs(),
+                JOIN_GRACE.as_secs()
+            )
+            .as_bytes(),
+        );
+        std::process::abort();
+    }
+
+    /// Wait until the script ended, or `until` after `start` passes:
+    /// whether it ended.
+    fn until(&self, start: Instant, until: Duration) -> bool {
+        let mut done = lock(&self.done);
+        while !*done {
+            let left = until.saturating_sub(start.elapsed());
+            if left.is_zero() {
+                break;
+            }
+            done = self
+                .wake
+                .wait_timeout(done, left)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        *done
+    }
+}
+
+/// Marks the [`Deadline`] finished when dropped: declared inside the scope's
+/// closure, it runs on every way out, a panic's included (card A-3c-C-F's
+/// release guard's rule), but not while a join blocks, which is what the
+/// deadline's abort is for.
+struct FinishOnDrop<'a>(&'a Deadline);
+
+impl Drop for FinishOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.finish();
+    }
+}
+
 /// `t_alloc_restart_pool_floor` (card A-4a-E-B, Work 3, its rounds re-cut by
 /// card A-4a-F; S-STORE §5.4's pool-floor variant, RESTART-KEEPS-EMPTY-
 /// MAPLEAF; §15 I-POOL-BOUND; S1 for the flips, S5 for the trees): two
@@ -969,7 +1052,16 @@ fn pool_floor() -> Result<(), String> {
         flip_gate: &flip_gate,
         report: &mut report,
     };
+    let deadline = Deadline::default();
+    let deadline = &deadline;
     let run = thread::scope(|s| {
+        // The watchdog goes first, before any thread of the script (card
+        // A-4a-F-F1), and is joined here: the guard below marks the deadline
+        // finished once the script's own joins returned, and the watchdog
+        // then ends at once.
+        let watching = ctl.clone();
+        s.spawn(move || deadline.watch(&watching));
+        let _finish = FinishOnDrop(deadline);
         let run = script.run(s);
         // Every path out released every pause, closed Z's rounds and opened
         // the flip's gate before the joins, which `run` made.
