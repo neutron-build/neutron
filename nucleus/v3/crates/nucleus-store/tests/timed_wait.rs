@@ -32,6 +32,9 @@
 //!   both). The rework's exact checks also make every return say the same
 //!   through `WaitEnd::timed_out()` as through its `WaitEnd`, and end with
 //!   a step that finds nothing waiting.
+//! - **A-4c0-T-F1's remainder** (the confirming verdict's OWN-3): T6's order
+//!   inside T5, `t_timed_wait_harness_lock_order`: two timed waiters on one
+//!   mutex, one registering while the other returns.
 //! - **The OS-thread form**, on `StdPrimitives` with `StdEnv` (unix only):
 //!   `t_timed_wait_os_timeout` and `t_timed_wait_os_notify`.
 //! - **F8 and F5**: `sync_condvar_timed_poison_std` and
@@ -48,7 +51,9 @@
 //! TIMED-EARLY (a wait returns timed-out before its deadline), TIMED-NEVER
 //! (a wait never times out) and TIMED-NOTIFY-LOST (a notify during a timed
 //! wait is not seen until the deadline) fail these tests (card A-4c0-T,
-//! Mutation evidence).
+//! Mutation evidence); OWN-3 (T5 takes `m` back before releasing the clock's
+//! mutex: T6 inverted) fails `t_timed_wait_harness_lock_order` by a deadlock
+//! (card A-4c0-T-F1; verdict A-4c0-T).
 //!
 //! Every helper returns `Result`: the workspace lints deny `unwrap`, `expect`
 //! and `panic!` outside `#[test]` functions.
@@ -916,6 +921,87 @@ fn t_timed_wait_harness_notify_all_timed() {
     let random = check(RANDOM, || notify_timed(true)).unwrap();
     println!(
         "t_timed_wait_harness_notify_all_timed: {:?}, {} executions",
+        RANDOM.explore, random.executions
+    );
+}
+
+// ------------------------------ A-4c0-T-F1 (verdict A-4c0-T's OWN-3: T6 inside T5)
+
+/// A-4c0-T-F1's scenario, T6's order inside T5 (verdict A-4c0-T's OWN-3): `A`
+/// waits 4 ms on `ca` and `B` waits 10 ms on `cb`, on one mutex. Main waits
+/// until `A` is parked, spawns `B`, steps the clock to `A`'s deadline, joins
+/// `A`, waits until `B` is parked and steps once more. In some schedules `B`
+/// holds `m` for its registration, which takes the clock's mutex under `m`
+/// (T2), while `A`, woken by the step, returns: `A` takes `m` back only once
+/// the clock's mutex is released (T6), so `B`'s registration goes on, `B`
+/// sleeps and `A` returns. A build that takes `m` back under the clock's
+/// mutex has `A` wait for `m` and `B` wait for the clock, a deadlock the
+/// harness reports.
+fn lock_order() -> Result<(), String> {
+    let env = ModelEnv::new();
+    let shared: Arc<Pair> = Arc::new((Mutex::new(()), Condvar::new(), Condvar::new()));
+    let a = Shuttle::spawn({
+        let env = Arc::clone(&env);
+        let shared = Arc::clone(&shared);
+        move || waiter(&env, &shared.0, &shared.1, B_LEFT)
+    });
+    env.await_waiting(1)?;
+    let b = Shuttle::spawn({
+        let env = Arc::clone(&env);
+        let shared = Arc::clone(&shared);
+        move || waiter(&env, &shared.0, &shared.2, A_LEFT)
+    });
+    let s1 = env.step()?;
+    let a = Shuttle::join(a)??;
+    env.await_waiting(1)?;
+    let s2 = env.step()?;
+    let b = Shuttle::join(b)??;
+    let end = env.now();
+    require(
+        s1 == Some(B_LEFT),
+        format!("the first step answered {s1:?}, where Some({B_LEFT:?}) is required"),
+    )?;
+    ended(&a, WaitEnd::TimedOut, Duration::ZERO, B_LEFT, "A")?;
+    // `B` registers before the first step or after it, and its read of the
+    // clock and its registration, which reads the clock again, may have the
+    // step between them: so `B` reads zero or 4 ms before, and returns at
+    // 10 ms or at 14 ms, its deadline counted from where it registered.
+    let again = B_LEFT + A_LEFT;
+    let (end_b, before_b, after_b) = b;
+    require(
+        end_b == WaitEnd::TimedOut
+            && end_b.timed_out()
+            && (before_b == Duration::ZERO || before_b == B_LEFT)
+            && (after_b == A_LEFT || after_b == again)
+            && after_b >= before_b + A_LEFT,
+        format!(
+            "B ended {end_b:?} with the clock at {before_b:?} before and {after_b:?} after, where \
+             TimedOut, zero or {B_LEFT:?} before, {A_LEFT:?} or {again:?} after, and at least \
+             {A_LEFT:?} between them are required"
+        ),
+    )?;
+    require(
+        s2 == Some(after_b) && end == after_b,
+        format!(
+            "the second step answered {s2:?} and the clock reads {end:?} at the end, where \
+             Some({after_b:?}) is required"
+        ),
+    )
+}
+
+/// A-4c0-T-F1: `check(PCT, ..)` and `check(RANDOM, ..)`. The exhaustive search
+/// of this fixture reached the harness's cap in the card author's probe, so it
+/// is sampled.
+#[test]
+fn t_timed_wait_harness_lock_order() {
+    let pct = check(PCT, lock_order).unwrap();
+    println!(
+        "t_timed_wait_harness_lock_order: {:?}, {} executions",
+        PCT.explore, pct.executions
+    );
+    let random = check(RANDOM, lock_order).unwrap();
+    println!(
+        "t_timed_wait_harness_lock_order: {:?}, {} executions",
         RANDOM.explore, random.executions
     );
 }
