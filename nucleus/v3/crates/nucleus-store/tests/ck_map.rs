@@ -2760,6 +2760,11 @@ struct NullBaseLook {
     claimed: Event,
     /// The event that ended the deciding wait.
     decided: Event,
+    /// The event that ended the wait for Y's end, when it was not
+    /// `Done("Y")`: a park on a map latch, or any other. `None` when Y ended
+    /// as the script expects, and on every path that stopped before the
+    /// wait.
+    parked: Option<Event>,
     /// The list's record for MapLeaf 3, read once Y ended.
     record: Result<Option<Ref>, String>,
     /// The reserve's index for a copy of MapLeaf 3, read once Y ended.
@@ -2788,8 +2793,34 @@ impl NullBaseLook {
             first,
             claimed,
             decided,
+            parked: None,
             record: Err("Y was not released by the controller".into()),
             found: Err("Y was not released by the controller".into()),
+            after: Vec::new(),
+            ended: None,
+            r_y,
+            r_c,
+        }
+    }
+
+    /// The record of a controller that stopped at its wait for Y's end, on
+    /// `y_end`: nothing was read of the list or the reserve, and C's
+    /// reported events after its release are not kept.
+    fn parked(
+        first: Event,
+        claimed: Event,
+        decided: Event,
+        y_end: Event,
+        r_y: Result<Result<(), String>, String>,
+        r_c: Result<Result<ImageMapRoot, String>, String>,
+    ) -> NullBaseLook {
+        NullBaseLook {
+            first,
+            claimed,
+            decided,
+            parked: Some(y_end),
+            record: Err("Y did not end where the script waits for it".into()),
+            found: Err("Y did not end where the script waits for it".into()),
             after: Vec::new(),
             ended: None,
             r_y,
@@ -2817,7 +2848,11 @@ impl NullBaseLook {
 /// choice must read that record. Mutant SS17 (the null base's list look
 /// dropped) fails it in every run: C takes MapLeaf 3 as having no epoch-1
 /// content and image 1 does not map pages 12–15; so do the placement rows
-/// H-NULL-EARLY, H-NULL-LATE and H-NONE.
+/// H-NULL-EARLY, H-NULL-LATE and H-NONE. Card A-4a-G: its controller waits
+/// for Y's end as an event, every map-latch park reported (verdict
+/// A-3c-C-G's NIT); CLAIM-UNDER-MAP-LATCH, a claim that takes the MapLeaf's
+/// MapInner latch around its append, parks Y on the latch C holds and fails
+/// it, where a bare join hung.
 #[test]
 fn null_base_list_look() {
     null_base_list_look_case().unwrap_or_else(|e| panic!("{e}"));
@@ -2827,7 +2862,8 @@ fn null_base_list_look() {
 /// a copy of MapLeaf 3 (`null_base_rechecked`'s fixture and X's steps: the
 /// MapLeaf's home moves to epoch 2 and it has no base); Y's claim of the
 /// copy is paused before its append; C's null base's pause is the deciding
-/// one; then Y ends before C goes on, and C's reported events are kept.
+/// one; then Y ends, as an event the controller waits for, before C goes on,
+/// and C's reported events are kept.
 fn null_base_list_look_case() -> Result<(), String> {
     let oracle = fixture_oracle(31, &[], &[])?;
     let (file, pool) = null_base_fixture()?;
@@ -2901,10 +2937,29 @@ fn null_base_list_look_case() -> Result<(), String> {
         // C holds (1, 0)'s latch, under which it found no base. Y goes on
         // and ends before C does: K10 appends the record and leaves the
         // index, MapLeaf 8's copy is installed and touched, and none of it
-        // takes a map latch.
+        // takes a map latch. Y's end is an event, never a bare join (verdict
+        // A-3c-C-G, NIT; card A-4a-G): every map-latch park of the fixture's
+        // MapLeafs is reported, so a first touch that took a map latch parks
+        // Y on the latch C holds, the controller sees it, releases C and
+        // joins both, and the test fails on the record.
+        for i in 0..=8 {
+            pz.report(HookPoint::MapLatchParked, mapleaf(i));
+        }
         pz.report(HookPoint::MapRecheckLooked, mapleaf(3));
         pz.report(HookPoint::MapSourceSlot, mapleaf(3));
         pz.release(HookPoint::ClaimWritten, mapleaf(3));
+        let y_end = pz.next_event();
+        if y_end != Event::Done("Y") {
+            pz.release_all();
+            return Ok(NullBaseLook::parked(
+                first,
+                claimed,
+                decided,
+                y_end,
+                joined(y.join()),
+                joined(c.join()),
+            ));
+        }
         let r_y = joined(y.join());
         let record = pool.image_record(ImageKey::map(0, 3)).map_err(said);
         let found = pool.reserve_find(ImageKey::map(0, 3)).map_err(said);
@@ -2933,6 +2988,7 @@ fn null_base_list_look_case() -> Result<(), String> {
             first,
             claimed,
             decided,
+            parked: None,
             record,
             found,
             after,
@@ -2952,6 +3008,9 @@ fn null_base_list_look_case() -> Result<(), String> {
             "C's event after its look was {:?}, not Arrived(MapNullBase, MapLeaf(3), _)",
             got.decided
         ));
+    }
+    if let Some(ev) = got.parked {
+        return Err(format!("the wait for Y's end took {ev:?}, not Done(\"Y\")"));
     }
     got.r_y?.map_err(|e| format!("Y's touches: {e}"))?;
     if got.record?.is_none() {
