@@ -81,9 +81,10 @@ impl Binder<'_> {
         let listed = !target_columns.is_empty();
 
         // The source, with the scope rule of §2.4: the target is an item of the
-        // statement's level, which a source with a FROM of its own cannot see.
-        // What the source is: a VALUES list, which binds row by row against
-        // the target's columns (§3.8), or a query.
+        // statement's level, which the source cannot read: by its name, nor,
+        // from a row bound in that level, by a bare column of it (§3.8; card
+        // C-2i, D-7 (a)). What the source is: a VALUES list, which binds row
+        // by row against the target's columns (§3.8), or a query.
         // The row path is for a VALUES list that is the whole source, with no
         // clause written on it (PG17 `transformInsertStmt`'s `isGeneralSelect`);
         // a VALUES source with an ORDER BY, a LIMIT, an OFFSET, a FETCH or a
@@ -207,7 +208,19 @@ impl Binder<'_> {
         // The source is bound: the target's name is DO UPDATE's and RETURNING's to reach (§3.8).
         self.insert_target = None;
         let conflict = self.bind_conflict(insert, target_rte, &columns, &exposed, &target_names)?;
-        let (returning, outputs) = self.bind_returning(insert.returning.as_deref())?;
+        // RETURNING reaches the target by its name too (§3.8; card C-2i, D-7
+        // (b); PG 17.11 runs `INSERT INTO t VALUES (2) RETURNING t.a`): its
+        // name is an input of the statement's level while RETURNING binds,
+        // as it is inside DO UPDATE's SET and WHERE, and no longer after.
+        let level = self.level();
+        for input in &target_names {
+            self.register_name(input.clone())?;
+        }
+        let returning = self.bind_returning(insert.returning.as_deref());
+        for _ in 0..target_names.len() {
+            self.levels[level].names.pop();
+        }
+        let (returning, outputs) = returning?;
         let insert = BoundInsert {
             target: target_rte,
             columns: target_columns,

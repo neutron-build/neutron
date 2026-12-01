@@ -160,8 +160,6 @@ pub(crate) struct Level {
     pub items: Vec<Item>,
     /// The inputs a qualified name can reach, in order.
     pub names: Vec<NamedInput>,
-    /// How many aggregates of this level have their arguments being bound.
-    pub in_aggregate: usize,
     /// Whether an aggregate belongs to this level (§2.6).
     pub has_aggregate: bool,
     /// The output columns of the body whose ORDER BY expression this level
@@ -226,7 +224,11 @@ pub(crate) struct Binder<'a> {
     /// source is bound (§3.8; card C-2f, NIT-7): an item of the statement's
     /// level there, but no named input of it. A reference to the target by
     /// its name from the source is refused as PG17's `errorMissingRTE`
-    /// refuses it. `None` everywhere else.
+    /// refuses it, and a bare name that is a column of its item as PG17's
+    /// `errorMissingColumn` does, with the DETAIL (card C-2i, D-7 (a)).
+    /// Where this is `None`, the target's name reaches it instead: inside
+    /// DO UPDATE's SET and WHERE (`bind_conflict`) and in RETURNING (card
+    /// C-2i, D-7 (b)). `None` everywhere else.
     pub(crate) insert_target: Option<usize>,
 }
 
@@ -239,16 +241,14 @@ pub(crate) struct OrderRefusal {
     pub(crate) error: BindError,
     /// Whether an aggregate was met in the expression.
     pub(crate) met: bool,
-    /// How many aggregates of the expression have their arguments being
-    /// bound again: an aggregate met under this count is nested (card C-2f,
-    /// D-9 (d)), as `Level::in_aggregate` makes one under a level.
-    pub(crate) in_aggregate: usize,
 }
 
 impl OrderRefusal {
     /// The item's refusal, when it fails: a set operation refuses every key
     /// that is not one bare output column, and a VALUES list refuses the item
-    /// when it holds an aggregate (card C-2f, D-9 (c)).
+    /// when it holds an aggregate of its level, one written in it or one its
+    /// subquery placed there over an output column (card C-2f, D-9 (c); card
+    /// C-2i, D-4).
     fn failure(self, set_operation: bool, bare_output_column: bool) -> Option<BindError> {
         (self.met || (set_operation && !bare_output_column)).then_some(self.error)
     }
@@ -305,7 +305,6 @@ impl<'a> Binder<'a> {
         self.levels.push(Level {
             items: Vec::new(),
             names: Vec::new(),
-            in_aggregate: 0,
             has_aggregate: false,
             outputs: Vec::new(),
         });

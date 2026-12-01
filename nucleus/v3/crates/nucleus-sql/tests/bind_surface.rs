@@ -28,6 +28,23 @@
 //! an aggregate in OFFSET names OFFSET; the INSERT target is unreachable by
 //! name from the source; and an aggregate whose argument holds a subquery
 //! with columns of its own binds. The rows that bind are in the `run` calls.
+//!
+//! Card C-2i (verdict C-2f's follow-ups F2, F3, F5 and T-7; 17.11 in
+//! `~/.cache/nv3-review/gate-C-2f/pg/gf.out` and `gate3.out`): rows for the
+//! five gate mutants that survived (G2, G7, H1, J1, J3); an aggregate over an
+//! output column, in a subquery of the ORDER BY of a VALUES list, is the
+//! VALUES refusal, since the reference is of the ORDER BY's own level (X07,
+//! K08, K27); a parenthesized number in the ORDER BY of a VALUES list or of a
+//! set operation is a position (X04, X05 and the code-reading rows); the
+//! INSERT target is unreachable by a bare column from a VALUES row, with
+//! 17.11's DETAIL (X01, Z4, L04), and reachable by its name in RETURNING
+//! (X02); an aggregate whose argument reads a column beside a subquery's own
+//! belongs to the subquery's level (Z01 binds, Z02 keeps 42803); and
+//! `t_bind_cost_counts` bounds the range table and the record of the
+//! aggregate towers by counts, never by a duration.
+
+// Test code: its helpers may unwrap and panic (PLAN-v3 §6.1).
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod support;
 
@@ -837,7 +854,9 @@ fn t_bind_surface() {
         // and in INSERT's source alike (D-6); INSERT's VALUES source with a
         // clause on it is a general query (D-5), so its ORDER BY names the
         // output columns, a DEFAULT in it is 42601 (D-7), and the list's
-        // unknowns resolve as a query's do.
+        // unknowns resolve as a query's do. Card C-2i (D-8; draft 4 §3.8;
+        // 17.11, `c2f.out` L04 and the C-2f gate's `gate3.out` Z4): L04's
+        // 42703 carries 17.11's DETAIL, which the row left out at the base.
         (
             "VALUES (1) FOR UPDATE",
             Expect::Err("0A000", "FOR UPDATE cannot be applied to VALUES", "", ""),
@@ -852,7 +871,12 @@ fn t_bind_surface() {
         ),
         (
             "INSERT INTO u(a) VALUES (1) ORDER BY a",
-            Expect::Err("42703", "column \"a\" does not exist", "", ""),
+            Expect::Err(
+                "42703",
+                "column \"a\" does not exist",
+                "There is a column named \"a\" in table \"u\", but it cannot be referenced from this part of the query.",
+                "",
+            ),
         ),
         (
             "INSERT INTO u(a, d) VALUES (1, DEFAULT) ORDER BY 1",
@@ -1010,6 +1034,128 @@ fn t_bind_surface() {
         (
             "SELECT (SELECT count((SELECT max(tv.i) FROM u))) FROM tv",
             Expect::Err("42803", "aggregate function calls cannot be nested", "", ""),
+        ),
+        // Card C-2i, follow-up C-2f-F2 (verdict C-2f's Mutation evidence, the
+        // gate's six survivors; PG 17.11, the C-2f gate's `pg/gate3.out`):
+        // the rows of the five that no row pinned, each observed there.
+        // Z1 is G2: the outputs of the level the ORDER BY expression binds
+        // in do not shadow a subquery's own column of the same name.
+        (
+            "VALUES (1) ORDER BY (SELECT column1 FROM (SELECT 'x'::text AS column1) s) + 1",
+            Expect::Err(
+                "42883",
+                "operator does not exist: text + integer",
+                "",
+                "No operator matches the given name and argument types. You might need to add explicit type casts.",
+            ),
+        ),
+        // Z5 and Z7 are G7: two sibling aggregates in the item are not one
+        // nested in the other, so each item ends as its body's rule says (17.11
+        // gives XX000 at execution for Z5, P42's class; Z7's 0A000 as here).
+        (
+            "VALUES (1) ORDER BY count(*) + count(*)",
+            refused!("aggregates in the ORDER BY of VALUES"),
+        ),
+        (
+            "SELECT 1 UNION SELECT 2 ORDER BY count(*) + count(*)",
+            Expect::Err(
+                "0A000",
+                "invalid UNION/INTERSECT/EXCEPT ORDER BY clause",
+                "Only result column names can be used, not expressions or functions.",
+                "Add the expression/function to every SELECT, or move the UNION into a FROM clause.",
+            ),
+        ),
+        // Z8 is H1: a query's own locking clause refuses a VALUES body through
+        // parentheses, as 17.11's `transformValuesClause` does.
+        (
+            "(VALUES (1)) FOR UPDATE",
+            Expect::Err("0A000", "FOR UPDATE cannot be applied to VALUES", "", ""),
+        ),
+        // Card C-2i, follow-up C-2f-F5 (verdict C-2f's ESCALATE 3; PG 17.11,
+        // the C-2f gate's `pg/gf.out` X01, X02, X04 and X05, and `pg/gate3.out`
+        // Z4; draft 4 §3.8). (a) The INSERT target is unreachable by a bare
+        // column of it from a VALUES row on the row path too (X01), as a
+        // general VALUES source's was (Z4, J3), each with 17.11's DETAIL: the
+        // binder gave 42703 without it, and bound X01 to the target's column
+        // at the base.
+        (
+            "INSERT INTO t(a) VALUES (a)",
+            Expect::Err(
+                "42703",
+                "column \"a\" does not exist",
+                "There is a column named \"a\" in table \"t\", but it cannot be referenced from this part of the query.",
+                "",
+            ),
+        ),
+        (
+            "INSERT INTO t(a) VALUES (a) LIMIT 1",
+            Expect::Err(
+                "42703",
+                "column \"a\" does not exist",
+                "There is a column named \"a\" in table \"t\", but it cannot be referenced from this part of the query.",
+                "",
+            ),
+        ),
+        // (c) A parenthesized number in the ORDER BY of a VALUES list or of a
+        // set operation is a position, as PG17's grammar keeps no node for
+        // parentheses (X04, X05: observed). By the same rule, from observed
+        // pairs of the unparenthesized forms (P9's 42P10, P7's 42601; code
+        // reading on both sides, not run): `-(1)` is `-1`, `- -1` is `1`, and
+        // a number past int4 in parentheses is 42601.
+        (
+            "VALUES (1) ORDER BY (2)",
+            Expect::Err(
+                "42P10",
+                "ORDER BY position 2 is not in select list",
+                "",
+                "",
+            ),
+        ),
+        (
+            "VALUES (1) ORDER BY -(1)",
+            Expect::Err(
+                "42P10",
+                "ORDER BY position -1 is not in select list",
+                "",
+                "",
+            ),
+        ),
+        (
+            "VALUES (1) ORDER BY (99999999999999999999)",
+            Expect::Err("42601", "non-integer constant in ORDER BY", "", ""),
+        ),
+        // Card C-2i, follow-up C-2f-F3 (verdict C-2f's follow-up; PG 17.11,
+        // the C-2f gate's `pg/gf.out` X07: XX000 `Aggref found in non-Agg plan
+        // node` at execution, P42's class; `probe-src/zz_gate2_probe.rs` K08
+        // and K27, not observed on 17.11, which bound at the base): an output
+        // column's reference is of the ORDER BY's own level, so an aggregate
+        // over it in a subquery of the item belongs to that level, and the
+        // VALUES refusal applies (D-4).
+        (
+            "VALUES (1) ORDER BY (SELECT max(column1))",
+            refused!("aggregates in the ORDER BY of VALUES"),
+        ),
+        (
+            "VALUES (1) ORDER BY (SELECT max(column1) FROM t GROUP BY a HAVING max(column1) > 0 LIMIT 1)",
+            refused!("aggregates in the ORDER BY of VALUES"),
+        ),
+        (
+            "VALUES (1) ORDER BY (SELECT (SELECT max(column1) FROM t) FROM u LIMIT 1)",
+            refused!("aggregates in the ORDER BY of VALUES"),
+        ),
+        // Card C-2i, follow-up C-2f-T7 (verdict C-2f's T-7; PG 17.11,
+        // `C-2f-card/gate/pg/gate.out` Z02): an aggregate whose only column
+        // is an outer one belongs to that outer level, which groups it, so
+        // `t.b` is ungrouped, as at the base. Z01, the mixed-level pair, binds:
+        // among the `run` calls.
+        (
+            "SELECT t.b, (SELECT count(t.a) FROM u) FROM t",
+            Expect::Err(
+                "42803",
+                "column \"t.b\" must appear in the GROUP BY clause or be used in an aggregate function",
+                "",
+                "",
+            ),
         ),
     ]
     .into_iter()
@@ -1340,6 +1486,93 @@ fn t_bind_surface() {
     ] {
         run(&c, "postgres", DEFAULT_PATH, sql, expected);
     }
+    // Card C-2i (17.11, the C-2f gate's `pg/gate3.out` Z2 and Z3, `pg/gf.out`
+    // X02, X05 and X07): the rows that bind. C-2f-F2: the mutant J1's pair, a
+    // set operation's ORDER BY key that is one output column through
+    // parentheses, and G2's control, an int4 `column1` of the subquery's own.
+    // C-2f-F5: a parenthesized number in range is a position (X05, observed;
+    // `- -1` and the set operation's `(1)`: code reading, not run), and
+    // RETURNING reaches the target by its name (X02), which was 42P01
+    // `missing FROM-clause entry for table "t"` at the base. C-2f-T7 (PG
+    // 17.11, `C-2f-card/gate/pg/gate.out` Z01): the aggregate is the
+    // subquery's own level's, so the outer level is not grouped and `t.b`
+    // binds beside it; 42803 at the base.
+    for (sql, expected) in [
+        (
+            "VALUES (1) ORDER BY (SELECT column1 FROM (SELECT 5 AS column1) s) + 1",
+            Expect::Outputs(&[("column1", "integer")]),
+        ),
+        (
+            "SELECT 1 AS a UNION SELECT 2 ORDER BY (a)",
+            Expect::Outputs(&[("a", "integer")]),
+        ),
+        (
+            "VALUES (1) ORDER BY (1)",
+            Expect::Outputs(&[("column1", "integer")]),
+        ),
+        (
+            "VALUES (1) ORDER BY - -1",
+            Expect::Outputs(&[("column1", "integer")]),
+        ),
+        (
+            "SELECT 1 AS a UNION SELECT 2 ORDER BY (1)",
+            Expect::Outputs(&[("a", "integer")]),
+        ),
+        (
+            "INSERT INTO t(a) VALUES (2) RETURNING t.a",
+            Expect::Outputs(&[("a", "integer")]),
+        ),
+        (
+            "SELECT t.b, (SELECT count(t.a + u.a) FROM u) FROM t ORDER BY 1",
+            Expect::Outputs(&[("b", "text"), ("count", "bigint")]),
+        ),
+    ] {
+        run(&c, "postgres", DEFAULT_PATH, sql, expected);
+    }
+    // The three positions read through parentheses and minuses are the output
+    // column's key, as `ORDER BY 1`'s is: a reference that is no relation's.
+    // Over a VALUES list no function is called, where `- -1` called `int4um`
+    // as an expression at the base (the set operation's own equality, the
+    // UNION's `int4eq`, is not the key's).
+    for sql in [
+        "VALUES (1) ORDER BY (1)",
+        "VALUES (1) ORDER BY - -1",
+        "SELECT 1 AS a UNION SELECT 2 ORDER BY (1)",
+    ] {
+        let s = support::bind(&c, "postgres", DEFAULT_PATH, sql).unwrap();
+        let keys = &s.query.as_ref().unwrap().order_by;
+        assert_eq!(keys.len(), 1, "{sql}: one sort key");
+        assert!(
+            matches!(
+                &keys[0].expr.head,
+                nucleus_sql::Head::Column { rte, .. } if *rte == usize::MAX
+            ),
+            "{sql}: the key is the output column's, found {:?}",
+            keys[0].expr.head
+        );
+        if sql.starts_with("VALUES") {
+            assert!(
+                s.privileges.functions.is_empty(),
+                "{sql}: no function, found {:?}",
+                s.privileges.functions
+            );
+        }
+    }
+    // X02: the output column is the target's own, with its relation and
+    // attribute number (§1.1 item 4).
+    {
+        let s = support::bind(
+            &c,
+            "postgres",
+            DEFAULT_PATH,
+            "INSERT INTO t(a) VALUES (2) RETURNING t.a",
+        )
+        .unwrap();
+        let t = support::relation_id(&c, support::PUBLIC, "t");
+        assert_eq!(s.outputs.len(), 1, "X02: one output column");
+        assert_eq!(s.outputs[0].relation, Some(t), "X02: the column is t.a");
+        assert_eq!(s.outputs[0].attno, Some(1), "X02: the column is t.a");
+    }
     let s = support::bind(
         &c,
         "postgres",
@@ -1537,4 +1770,106 @@ fn t_bind_surface() {
         &[],
         &[("s", &[("Update", "t", false), ("Share", "t", false)])],
     );
+}
+
+/// `t_bind_cost_counts` (card C-2i, D-5, follow-up C-2f-F4; verdict C-2f's
+/// measurement, `~/.cache/nv3-review/gate-C-2f/probe3-tip.tsv`): an
+/// aggregate's arguments are bound once, so a tower of aggregates, each over
+/// the next level's subquery, binds in work linear in its size. At the base
+/// each level bound its argument twice, so the range table and the record
+/// doubled at each level: 16,383 entries at depth 12, 65,535 at depth 14.
+/// The bound is a count, never a duration: for each tower the range table
+/// holds at most `2 * depth + 2` entries, and the record one entry per
+/// relation entry of it, so no orphan entry. The towers are the gate's probe
+/// built (`probe-src/zz_gate3_probe.rs`), with the lengths it measured.
+#[test]
+fn t_bind_cost_counts() {
+    // The crate's contract (lib.rs): 16 MiB of stack in a debug build.
+    support::on_stack(16 << 20, cost_towers);
+}
+
+/// A tower of the C-2f gate's probe: `inner` is `(SELECT a + a + … FROM u
+/// LIMIT 1)` with `k` terms, wrapped `depth` times in `(SELECT count(inner)
+/// FROM u)`, and the statement is `SELECT count(inner) FROM t`. Its range
+/// table is `t`'s entry and one `u` entry per `count`, `depth + 2` in all.
+fn tower(depth: usize, k: usize) -> String {
+    let terms: Vec<&str> = std::iter::repeat_n("a", k).collect();
+    let mut inner = format!("(SELECT {} FROM u LIMIT 1)", terms.join(" + "));
+    for _ in 0..depth {
+        inner = format!("(SELECT count({inner}) FROM u)");
+    }
+    format!("SELECT count({inner}) FROM t")
+}
+
+/// The counts of each tower: `(depth, k)`, the length of its statement as the
+/// gate's probe measured it, and what is asserted of it.
+fn cost_towers() {
+    let c = MemCatalog::new();
+    let mut failures = Vec::new();
+    for (depth, k, len) in [
+        (8usize, 1usize, 230usize),
+        (8, 64, 482),
+        (10, 64, 528),
+        (12, 64, 574),
+        (14, 1, 368),
+        (14, 16, 428),
+    ] {
+        let sql = tower(depth, k);
+        let statement = support::bind(&c, "postgres", DEFAULT_PATH, &sql)
+            .unwrap_or_else(|error| panic!("depth {depth}, k {k}: {error:?}"));
+        let relations = statement
+            .range_table
+            .iter()
+            .filter(|rte| matches!(rte.kind, nucleus_sql::RteKind::Relation { .. }))
+            .count();
+        if statement.range_table.len() > 2 * depth + 2 {
+            failures.push(format!(
+                "depth {depth}, k {k}: the range table has {} entries, more than {}",
+                statement.range_table.len(),
+                2 * depth + 2
+            ));
+        }
+        if statement.privileges.relations.len() != relations {
+            failures.push(format!(
+                "depth {depth}, k {k}: the record has {} entries for {} relation entries",
+                statement.privileges.relations.len(),
+                relations
+            ));
+        }
+        if sql.len() != len {
+            failures.push(format!(
+                "depth {depth}, k {k}: the statement is {} bytes, the probe's {}",
+                sql.len(),
+                len
+            ));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} tower(s) differ:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+    // The tower of depth 16 (666 bytes) is past the parse step's nesting
+    // limit (§1.3), as the gate's depth probe found (`depth16-base.txt`:
+    // depth 15 is 54001): it is refused before the binder, by the nesting
+    // DETAIL, not by the operator one.
+    let sql = tower(16, 64);
+    assert_eq!(sql.len(), 666, "the statement of depth 16");
+    match support::bind(&c, "postgres", DEFAULT_PATH, &sql) {
+        Ok(statement) => panic!(
+            "depth 16, k 64 bound: {} range-table entries",
+            statement.range_table.len()
+        ),
+        Err(error) => assert_eq!(
+            support::parts(&error),
+            (
+                "54001".to_owned(),
+                "stack depth limit exceeded".to_owned(),
+                Some("The statement nests more deeply than the parser allows.".to_owned()),
+                None,
+            ),
+            "depth 16, k 64"
+        ),
+    }
 }

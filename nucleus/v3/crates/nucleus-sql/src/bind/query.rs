@@ -221,21 +221,33 @@ fn integer_constant(expr: &AExpr) -> Option<usize> {
 }
 
 /// A number item of the ORDER BY over a body that is not one SELECT (card
-/// C-2f, D-9 (e); PG17's lexer and grammar, `findTargetlistEntrySQL92`):
-/// `Some(Ok(position))` for an int4, the leading minus folded in as PG17's
-/// grammar folds it; `Some(Err(..))` for a number that is not an int4, 42601
-/// `non-integer constant in ORDER BY`, since PG17's lexer reads an integer
-/// past int4 as a float constant and the minus keeps it one; `None` for every
-/// other item. A lone SELECT's ORDER BY and GROUP BY keep `integer_constant`.
+/// C-2f, D-9 (e); card C-2i, follow-up C-2f-F5; PG17's lexer and grammar,
+/// `findTargetlistEntrySQL92`): the number is read through parentheses and
+/// through each leading minus, as PG17's grammar keeps no node for
+/// parentheses and folds each minus into an integer constant
+/// (`doNegate`), so `(1)` is position 1 and `-(1)` position −1.
+/// `Some(Ok(position))` for an int4, the minuses folded in; `Some(Err(..))`
+/// for a number that is not an int4, 42601 `non-integer constant in ORDER
+/// BY`, since PG17's lexer reads an integer past int4 as a float constant
+/// and the minus keeps it one; `None` for every other item. A lone SELECT's
+/// ORDER BY and GROUP BY keep `integer_constant`.
 fn number_position(expr: &AExpr) -> Option<Result<i64, BindError>> {
-    let (value, negated) = match expr {
-        AExpr::UnaryOp {
-            op: UnaryOperator::Minus,
-            expr,
-        } => (expr.as_ref(), true),
-        _ => (expr, false),
-    };
-    let number = match as_value(value).map(|value| value_kind(&value.value)) {
+    let mut node = expr;
+    let mut negated = false;
+    loop {
+        match node {
+            AExpr::Nested(inner) => node = inner,
+            AExpr::UnaryOp {
+                op: UnaryOperator::Minus,
+                expr,
+            } => {
+                negated = !negated;
+                node = expr;
+            }
+            _ => break,
+        }
+    }
+    let number = match as_value(node).map(|value| value_kind(&value.value)) {
         Some(ValueKind::Number(text, false)) => text,
         _ => return None,
     };
@@ -454,7 +466,7 @@ impl Binder<'_> {
                         // `findTargetlistEntrySQL92` refuses them before the input is
                         // looked at; none: 42703 (card C-2e, follow-up C-2d-F3).
                         (Some(_), Some(_)) => return Err(BindError::AmbiguousOrderBy(name)),
-                        (None, _) => return Err(BindError::ColumnNotFound(name)),
+                        (None, _) => return Err(self.column_not_found(&name)),
                     }
                 } else {
                     // An expression over the body's output columns, in a level of its own whose one input they are (PG17's namespace for a set operation's and a VALUES list's ORDER BY; card C-2f, follow-up C-2e-F3).
@@ -469,26 +481,35 @@ impl Binder<'_> {
                     self.levels.push(Level {
                         items: Vec::new(),
                         names: Vec::new(),
-                        in_aggregate: 0,
                         has_aggregate: false,
                         outputs: outputs.to_vec(),
                     });
+                    // The outputs level's index: the one an output column's reference
+                    // carries as its level (`find_bare`; card C-2i, D-4).
+                    let outputs_level = self.level();
                     let saved = self.order_refusal.replace(OrderRefusal {
                         error: refusal,
                         met: false,
-                        in_aggregate: 0,
                     });
                     let bound = self.bind_expr(&item.expr, Clause::OrderBy);
                     // The expression's binding leaves the refusal in place: a
                     // subquery of it saves it, clears it and restores it.
                     let refusal = self.order_refusal.take();
                     self.order_refusal = saved;
+                    // An aggregate that a subquery of the expression placed in this
+                    // level, over an output column of the body, belongs to the ORDER
+                    // BY's own level (§2.6): the body's refusal is met (card C-2i, D-4).
+                    let placed_here = self
+                        .levels
+                        .get(outputs_level)
+                        .is_some_and(|level| level.has_aggregate);
                     // The level is closed on every path out, the error paths too.
                     self.pop_level();
                     let bound = bound?;
-                    let Some(refusal) = refusal else {
+                    let Some(mut refusal) = refusal else {
                         return Err(BindError::NoStatement(usize::MAX));
                     };
+                    refusal.met |= placed_here;
                     // One bare output column: a reference that is no relation's (rte
                     // `usize::MAX`), as a position's key is.
                     let bare_output_column =
@@ -1145,7 +1166,7 @@ impl Binder<'_> {
             // The input column first.
             match self.resolve_column(std::slice::from_ref(id), Clause::GroupBy) {
                 Ok(found) => return Ok(found),
-                Err(BindError::ColumnNotFound(_)) => {}
+                Err(BindError::ColumnNotFound { .. }) => {}
                 Err(other) => return Err(other),
             }
             // Then an output column's name.
@@ -1175,7 +1196,10 @@ impl Binder<'_> {
             }
             return match found.and_then(|index| written[index].0) {
                 Some(target) => self.bind_expr(target, Clause::GroupBy),
-                None => Err(BindError::ColumnNotFound(name)),
+                None => Err(BindError::ColumnNotFound {
+                    column: name,
+                    unreachable: None,
+                }),
             };
         }
         self.bind_expr(expr, Clause::GroupBy)
@@ -1411,7 +1435,6 @@ impl Binder<'_> {
                         .chain(right.names.iter())
                         .cloned()
                         .collect(),
-                    in_aggregate: 0,
                     has_aggregate: false,
                     outputs: Vec::new(),
                 };
@@ -2088,7 +2111,12 @@ impl Binder<'_> {
     /// level that is open to the reference. One match binds; two or more
     /// fail; none moves to the next level out, under the same rules; none at
     /// any level fails. With no query level open, it is not found (card C-2e,
-    /// follow-up C-2d-F3).
+    /// follow-up C-2d-F3). An INSERT's target is an item of the statement's
+    /// level while its source binds: on the row path the source binds in that
+    /// level, so a bare name that is a column of the target's item is found
+    /// there and refused with the DETAIL, as a source behind the Subquery
+    /// barrier is told of it when nothing is found (§3.8; card C-2i, D-7 (a),
+    /// D-8).
     fn find_bare(&mut self, name: &str, clause: Clause) -> Result<Expr, BindError> {
         let mut level = self.level();
         // Each open level from the innermost out: where none is open the loop does not
@@ -2098,7 +2126,10 @@ impl Binder<'_> {
             if self.barrier(level).is_none() {
                 // The level's output columns: one input, whose column is read as a
                 // position's key reads an output column, a reference that is no
-                // relation's and records nothing (card C-2f, D-9 (b)).
+                // relation's and records nothing (card C-2f, D-9 (b)). The reference
+                // is of this level, the outputs level's index being its `var_level`:
+                // an aggregate over it belongs to the level the ORDER BY is written
+                // for (§2.6; card C-2i, D-4).
                 let mut found = open
                     .outputs
                     .iter()
@@ -2112,7 +2143,7 @@ impl Binder<'_> {
                             (position + 1) as u16,
                             output.name.clone(),
                             clause,
-                            Expr::NO_LEVEL,
+                            level,
                         ));
                     }
                     (Some(_), Some(_)) => {
@@ -2134,6 +2165,14 @@ impl Binder<'_> {
                     return Err(BindError::AmbiguousColumn(name.to_owned()));
                 }
                 if let Some(source) = found {
+                    // The column is the INSERT target's, which its source cannot
+                    // read (§3.8; card C-2i, D-7 (a)): the entry found is the one
+                    // `insert_target` names while the source binds.
+                    if let ColumnSource::Plain { rte, .. } = source
+                        && self.insert_target == Some(rte)
+                    {
+                        return Err(self.column_not_found(name));
+                    }
                     return self.column_expr(&source, clause);
                 }
             }
@@ -2142,7 +2181,30 @@ impl Binder<'_> {
             }
             level -= 1;
         }
-        Err(BindError::ColumnNotFound(name.to_owned()))
+        Err(self.column_not_found(name))
+    }
+
+    /// 42703 `column "%s" does not exist` for a bare name that no item open
+    /// to the reference has (§2.4): with DETAIL `There is a column named
+    /// "%s" in table "%s", but it cannot be referenced from this part of the
+    /// query.` when the name is a column of an INSERT's target while the
+    /// statement's source binds, as PG17's `errorMissingColumn` scans the
+    /// range table for an entry that has it (§3.8; card C-2i, D-8). No other
+    /// 42703 gains the DETAIL.
+    pub(crate) fn column_not_found(&self, name: &str) -> BindError {
+        let unreachable = self.insert_target.and_then(|rte| {
+            let entry = self.rte.get(rte)?;
+            entry
+                .columns
+                .iter()
+                .any(|column| column.name == name)
+                .then(|| entry.exposed.clone())
+                .flatten()
+        });
+        BindError::ColumnNotFound {
+            column: name.to_owned(),
+            unreachable,
+        }
     }
 
     /// An input by its exposed name (§2.4, `q.c` and `q.*`): innermost level
@@ -2162,6 +2224,17 @@ impl Binder<'_> {
                 .filter(|input| input.exposed == qualifier)
                 .collect();
             if !found.is_empty() {
+                // A named input that is an INSERT's target cannot be reached while
+                // the statement's source binds (§3.8; card C-2i, D-7 (b)): the
+                // target's name is registered where the target is to be reached,
+                // DO UPDATE's SET and WHERE and RETURNING, and `insert_target`
+                // is `None` there.
+                if self
+                    .insert_target
+                    .is_some_and(|rte| found.iter().any(|input| input.rte == rte))
+                {
+                    return Err(BindError::UnreachableFromEntry(qualifier.to_owned()));
+                }
                 return match self.barrier(level) {
                     Some(Barrier::Subquery) => {
                         Err(BindError::LateralFromEntry(qualifier.to_owned()))
@@ -2241,6 +2314,11 @@ impl Binder<'_> {
                     })
                     .collect();
                 if let Some(input) = found.first() {
+                    // As `find_named`: the INSERT's target, a named input where it is
+                    // to be reached, is not while its source binds (card C-2i, D-7 (b)).
+                    if self.insert_target == Some(input.rte) {
+                        return Err(BindError::UnreachableFromEntry(relation.to_owned()));
+                    }
                     return match self.barrier(level) {
                         Some(Barrier::Subquery) => {
                             Err(BindError::LateralFromEntry(relation.to_owned()))
@@ -2294,10 +2372,16 @@ impl Binder<'_> {
     /// A bound column reference to an entry and attribute.
     fn column_ref(&self, rte: usize, attno: u16, clause: Clause) -> Result<Expr, BindError> {
         let Some(entry) = self.rte.get(rte) else {
-            return Err(BindError::ColumnNotFound(String::new()));
+            return Err(BindError::ColumnNotFound {
+                column: String::new(),
+                unreachable: None,
+            });
         };
         let Some(column) = entry.columns.iter().find(|c| c.attno == attno) else {
-            return Err(BindError::ColumnNotFound(String::new()));
+            return Err(BindError::ColumnNotFound {
+                column: String::new(),
+                unreachable: None,
+            });
         };
         Ok(Expr::column(
             column.r#type,
@@ -2462,11 +2546,26 @@ pub(crate) fn coerce_query_to_columns(
     coerce_body_to_columns(b, &mut query.body, targets)
 }
 
+/// An INSERT's source coerced into the target columns (§3.8; card C-2i, D-1,
+/// follow-up C-2f-F1): (1) the source's output types are read before any
+/// leaf is coerced; (2) each leaf is coerced into its column in assignment
+/// context, as at the base, where a typed or unknown NULL takes the column's
+/// typmod with no node (§3.4's shortcut for a scalar NULL, card C-2e's D-1);
+/// (3) a column whose source typmod differs from its target's, the target
+/// having one, gets §3.4's length-coercion node over every leaf of it that
+/// is such a NULL: PG 17.11 coerces the source's output column and checks
+/// EXECUTE on the length function unless its planner pulls the source up and
+/// folds the strict call (§8 O-8). The row path, a plain VALUES source, keeps
+/// the shortcut. A leaf that already has its node keeps it, and a leaf
+/// already of the target's typmod is left as it is.
 fn coerce_body_to_columns(
     b: &mut Binder<'_>,
     body: &mut SetExpr,
     targets: &[(PgType, String)],
 ) -> Result<(), BindError> {
+    // (1) The source's types: a SELECT item's own, a VALUES column's common
+    // typmod (card C-2f, D-4), a set operation's (card C-2f, D-2).
+    let source: Vec<PgType> = set_outputs(body).iter().map(|o| o.r#type).collect();
     let one = |b: &mut Binder<'_>, expr: &mut Expr, ty: PgType, name: &str| {
         let moved = std::mem::replace(expr, Expr::placeholder());
         *expr = coerce::to_column(b, moved, ty, name)?;
@@ -2491,13 +2590,79 @@ fn coerce_body_to_columns(
                 output.r#type = *ty;
             }
         }
-        SetExpr::Query(query) => coerce_body_to_columns(b, &mut query.body, targets)?,
+        SetExpr::Query(query) => {
+            // A parenthesized query is its body: the recursive call makes the
+            // three steps there.
+            coerce_body_to_columns(b, &mut query.body, targets)?;
+            return Ok(());
+        }
         SetExpr::SetOperation { .. } => {
             let types: Vec<PgType> = targets.iter().map(|(ty, _)| *ty).collect();
             coerce_set_outputs(b, body, &types, "INSERT")?;
         }
     }
+    // (3) A column of another source typmod than its target's: each typed NULL
+    // of the target's type in it takes the length node.
+    for (k, (ty, _)) in targets.iter().enumerate() {
+        if ty.typmod == -1 || source.get(k).is_none_or(|s| s.typmod == ty.typmod) {
+            continue;
+        }
+        coerce_null_leaves(b, body, k, *ty);
+    }
     Ok(())
+}
+
+/// Give every leaf of column `k` that is a typed NULL of the target's type
+/// the length-coercion node (card C-2i, D-1, step 3): each select item, each
+/// VALUES row's cell, each arm's item, through a set operation's operands.
+/// The node is the one `coerce::same_type` builds for a value of the target
+/// type with another typmod, the typed-NULL shortcut aside: the function of
+/// the target type's same-type `pg_cast` row (the element type's, for an
+/// array), the target typmod, not explicit, over the NULL as it was before
+/// the shortcut gave it the target's typmod, a constant of the type without
+/// one. A type whose row has no function only takes the typmod, as the
+/// shortcut did.
+fn coerce_null_leaves(b: &Binder<'_>, body: &mut SetExpr, k: usize, target: PgType) {
+    let leaf = |b: &Binder<'_>, expr: &mut Expr| {
+        if !matches!(expr.head, Head::Const { text: None }) || expr.ty.oid != target.oid {
+            return;
+        }
+        let null = Expr::leaf(PgType::bare(target.oid), Head::Const { text: None });
+        let row_oid = types::array_element(target.oid).unwrap_or(target.oid);
+        *expr = match b.cat.cast(row_oid, row_oid).and_then(|row| row.function) {
+            Some(function) => Expr::node(
+                target,
+                Head::LengthCoercion {
+                    function,
+                    explicit: false,
+                },
+                vec![null],
+                Vec::new(),
+            ),
+            None => Expr::leaf(target, Head::Const { text: None }),
+        };
+    };
+    match body {
+        SetExpr::Select(select) => {
+            if let Some(item) = select.select_list.get_mut(k) {
+                leaf(b, &mut item.expr);
+            }
+        }
+        SetExpr::Values(values) => {
+            for row in &mut values.rows {
+                if let Some(expr) = row.get_mut(k) {
+                    leaf(b, expr);
+                }
+            }
+        }
+        SetExpr::Query(query) => coerce_null_leaves(b, &mut query.body, k, target),
+        SetExpr::SetOperation { first, rest } => {
+            coerce_null_leaves(b, first, k, target);
+            for step in rest {
+                coerce_null_leaves(b, &mut step.right, k, target);
+            }
+        }
+    }
 }
 
 /// The one SELECT a body is, through the parentheses of nested queries;

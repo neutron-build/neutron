@@ -52,6 +52,11 @@
 //!   seeds `INSERT INTO ca VALUES (1)`, `INSERT INTO cb VALUES (30)` and
 //!   `INSERT INTO gc (i, j) VALUES (1, 1)`, so that §5.2's DML pairs'
 //!   "17.11 denies" holds for the stated fixture.
+//! - **The typmod'd array column** (card C-2i, D-2; verdict C-2f's mutant J2):
+//!   `ta (a varchar(2)[])` joins `public`'s relations after `gc`, and the role
+//!   `rw` holds USAGE on `public` and SELECT, INSERT and UPDATE on `ta`, the
+//!   grants of the C-2e gate's `g2e3.sql` on PG 17.11 (`CREATE TABLE ta (a
+//!   varchar(2)[]); CREATE ROLE rw; GRANT SELECT, INSERT, UPDATE ON ta TO rw;`).
 
 // Test code: the double may unwrap and panic on a malformed fixture, and a
 // test helper is used by some test files only (PLAN-v3 §6.1: "Tests may
@@ -911,6 +916,16 @@ impl MemCatalog {
             ],
             Vec::new(),
         );
+        // `ta (a varchar(2)[])` (card C-2i, D-2): the double's one column of
+        // a typmod'd array type, after `gc`. The array's typmod is its
+        // element's, as PG17 encodes it: varchar(n) is n + 4.
+        self.add_relation(
+            PUBLIC,
+            "ta",
+            RelationKind::Table,
+            vec![col(1, "a", PgType::with_typmod(1015, 6))],
+            Vec::new(),
+        );
         self.add_relation(
             PUBLIC,
             "pv",
@@ -1011,6 +1026,12 @@ impl MemCatalog {
         for rel in ["ca", "dd", "gc"] {
             self.grant("r2", rel, Privilege::Insert, Some(Grant::Table));
             self.grant("r2", rel, Privilege::Update, Some(Grant::Table));
+        }
+        // The role `rw` of `g2e3.sql` (card C-2i, D-2): USAGE on `public`, as
+        // PUBLIC holds it there, and SELECT, INSERT and UPDATE on `ta`.
+        self.usage.insert(("rw".to_owned(), PUBLIC), true);
+        for privilege in [Privilege::Select, Privilege::Insert, Privilege::Update] {
+            self.grant("rw", "ta", privilege, Some(Grant::Table));
         }
         self.grant("r2", "s2.t", Privilege::Select, Some(Grant::Table));
         self.grant("r2", "s2.only2", Privilege::Select, Some(Grant::Table));
@@ -1545,6 +1566,21 @@ pub fn bind(
 
 /// The default search path of §6.
 pub const DEFAULT_PATH: &str = "\"$user\", public";
+
+/// Run `f` on a thread with `stack` bytes of stack, and return what it
+/// returned (card C-2i): the stack §1.3 and `lib.rs`'s contract give a
+/// caller in a debug build, 16 MiB, which the test harness's own threads
+/// lack (2 MiB). A test whose statements nest as deeply as the binder's
+/// contract allows binds them here; `tests/bind_limits.rs` has the same
+/// helper of its own.
+pub fn on_stack<T: Send + 'static>(stack: usize, f: impl FnOnce() -> T + Send + 'static) -> T {
+    std::thread::Builder::new()
+        .stack_size(stack)
+        .spawn(f)
+        .unwrap()
+        .join()
+        .unwrap()
+}
 
 /// What a session gives the binder for a role and a search path over a
 /// catalog (card C-2b: the reuse predicate reads the role and the path, and
