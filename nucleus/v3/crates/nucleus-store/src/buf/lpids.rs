@@ -1,5 +1,5 @@
-//! LPID allocation under the free-set lock (card A-3c, Work 5; S-STORE §4.2,
-//! §5.6 "Restart").
+//! LPID allocation under the free-set lock (card A-3c, Work 5; card A-4a-F;
+//! S-STORE §4.2, §5.6 "Restart", draft 7.28).
 //!
 //! Invariants owned here, each rule quoting S-STORE:
 //! - **The free-set lock** (§4.2): "It guards the LPID bitmap's in-memory
@@ -13,17 +13,36 @@
 //!   fires `FreesetLocking` before it locks, and whose guard fires
 //!   `FreesetUnlocked` after it unlocks (Work 10): the seam of
 //!   `t_freeset_lock_order`. Nothing allocates under it: `alloc_lpids`
-//!   reserves its buffers before it locks, and `release_lpid`, which may
-//!   need a longer bitmap, reserves one with the lock released and adopts
-//!   it under the lock by copying words.
-//! - **L1, held MapLeafs first** (§5.6 "Restart"): "A restarted allocation
-//!   keeps the MapLeaf pins its restart took and, on its retry, takes the
-//!   lowest free LPIDs that lie under MapLeafs it holds pinned, before any
-//!   other; under a pinned new MapLeaf, the LPIDs from `next_lpid` on count
-//!   as free. That is the only exception to §4.2's lowest-first order."
-//! - **L2, an emptied held MapLeaf restarts** (§5.6): "A retry that holds
-//!   the pin of a MapLeaf left with no free LPID takes no LPID under a
-//!   MapLeaf it does not hold pinned: it restarts instead."
+//!   reserves its buffers before it locks, `Restart`'s `leaves` is one of
+//!   them moved out, and `release_lpid`, which may need a longer bitmap,
+//!   reserves one with the lock released and adopts it under the lock by
+//!   copying words.
+//! - **L1, held MapLeafs first, and the run** (§5.6 "Restart", draft 7.28):
+//!   "A restarted allocation keeps the MapLeaf pins its restart took and, on
+//!   its retry, takes the lowest free LPIDs that lie under MapLeafs it holds
+//!   pinned, before any other; the LPIDs from `next_lpid` on count as free as
+//!   far as they run unbroken under MapLeafs it holds pinned, from
+//!   `next_lpid` across each pinned MapLeaf that follows, because
+//!   `next_lpid++` hands them out in order (§4.2): no LPID from `next_lpid`
+//!   on is taken while a lower one from `next_lpid` on is left untaken. That
+//!   is the only exception to §4.2's lowest-first order." The run is
+//!   `next_lpid..run_end` ([`plan`]), and every plan takes it whole (L3) or
+//!   its lowest LPIDs (L1).
+//! - **L2, an emptied held MapLeaf restarts** (§5.6, draft 7.28): "A pinned
+//!   MapLeaf is left with no free LPID only when it has neither a free LPID
+//!   below `next_lpid` nor an LPID of that run, so one past `next_lpid` that
+//!   the run reaches is not." "A retry that holds the pin of a MapLeaf left
+//!   with no free LPID takes no LPID under a MapLeaf it does not hold pinned:
+//!   it restarts instead." Nothing is taken; the plan is then made for `held`
+//!   less `emptied`, as L3 makes it, so that the restart names every MapLeaf
+//!   the retry needs.
+//! - **One restart pins every MapLeaf the retry needs** (§5.6 "Restart",
+//!   draft 7.28): "The restart pins every MapLeaf under which its retry will
+//!   take an LPID and whose pin it does not hold, resident or not", so "with
+//!   no concurrent allocation and no change to its path, an allocation
+//!   restarts at most once in all, however many MapLeafs its LPIDs lie under":
+//!   both of [`AllocRestart`]'s answers carry them in `leaves`, after L2 and
+//!   after a failed residency pin alike (F3 of card A-4a-F).
 //! - **L3, lowest free, then `next_lpid`** (§4.2: "Take the lowest free
 //!   LPID; if none is free, take `next_lpid++`"), and (§5.6) "An operation
 //!   that allocates several LPIDs ... takes them in one hold of the free-set
@@ -37,9 +56,11 @@
 //!   since no MapInner mutex is taken under the free-set lock.
 //! - **LPID 0 is never allocated** (§1: "0 = null").
 //!
-//! Tests `lpid_table`, `t_freeset_lock_order`, `t_freeset_lock_order_boundary`;
-//! mutants ALLOC-RETRY-LOWEST, WB-LPID-SPLIT-HOLD, WB-LPID-EMPTIED-TAKES,
-//! FREESET-LOCK-IO, FREESET-LOCK-INVERT.
+//! Tests `lpid_table`, `lpid_fresh_run`, `t_freeset_lock_order`,
+//! `t_freeset_lock_order_boundary`; mutants ALLOC-RETRY-LOWEST,
+//! WB-LPID-SPLIT-HOLD, WB-LPID-EMPTIED-TAKES, FREESET-LOCK-IO,
+//! FREESET-LOCK-INVERT; the run's and the restart's (card A-4a-F):
+//! FRESH-ONE-LEAF, FRESH-SKIPS, L2-REPLAN-OFF, RESTART-PINS-COLD-ONLY.
 //!
 //! Card A-3c-B (fail-stop, S-STORE §9.2: "an LPID free" and a tree mutation
 //! are gated operations): an allocation and a free check the mark before
@@ -94,12 +115,22 @@ pub struct LpidStats {
 }
 
 /// Why an allocation took nothing (S-STORE §5.6 "Restart"): the caller
-/// makes MapLeaf `leaf` resident as the restart does and retries, holding
-/// `held` minus `emptied` and the pins it kept.
+/// makes every MapLeaf of `leaves` resident as the restart does and retries,
+/// holding `held` less `emptied` plus `leaves`, and the pins it kept.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AllocRestart {
-    /// The MapLeaf of the lowest LPID the retry will take.
+    /// The MapLeaf of the lowest LPID the retry will take: always one of
+    /// `leaves`. After a failed residency pin (L3) it is the MapLeaf whose
+    /// pin failed; after an emptied held MapLeaf (L2) it is `leaves[0]`.
     pub leaf: u64,
+    /// Every MapLeaf under which the retry's plan takes an LPID and whose
+    /// pin the caller, less `emptied`, does not hold, ascending and each
+    /// once; the restart pins each (S-STORE §5.6 "Restart": "The restart
+    /// pins every MapLeaf under which its retry will take an LPID and whose
+    /// pin it does not hold, resident or not"). After a failed residency pin
+    /// it is the whole plan's: the MapLeafs already pinned under the lock,
+    /// the one that failed and any after it.
+    pub leaves: Vec<u64>,
     /// The held MapLeafs left with no free LPID (L2), which the restart
     /// stops pinning before it pins another; empty after a failed residency
     /// pin (L3).
@@ -118,7 +149,8 @@ pub enum LpidAlloc<'p, H: File, P: Primitives = StdPrimitives> {
         /// The new MapLeaf pins; none when every MapLeaf was held.
         pins: Vec<Pin<'p, H, P>>,
     },
-    /// Nothing was taken: the caller restarts (S-STORE §5.6).
+    /// Nothing was taken: the caller restarts (S-STORE §5.6), making every
+    /// MapLeaf of the restart's `leaves` resident before its retry.
     Restart(AllocRestart),
 }
 
@@ -167,19 +199,23 @@ impl<H: File, P: Primitives> DerefMut for FreesetGuard<'_, H, P> {
 enum Verdict {
     /// The LPIDs are chosen in `lpids`; the MapLeafs to pin are in `need`.
     Taken,
-    /// Nothing is taken (L2).
+    /// Nothing is taken (L2): a held MapLeaf is `emptied`. `lpids` and `need`
+    /// still hold the plan, made for `held` less `emptied`, whose MapLeafs
+    /// the restart pins.
     Restart,
 }
 
 /// The buffers one call reserves before the free-set lock, so that nothing
 /// allocates under it.
 struct Scratch {
-    /// The candidates under the held MapLeafs (L1), ascending.
+    /// The candidates under the held MapLeafs (L1), ascending: the free LPIDs
+    /// below `next_lpid` and the run's, which lie under held MapLeafs too
+    /// and are disjoint, so `held × f` LPIDs bound them.
     cands: Vec<u64>,
-    /// `held`, ascending and without a repeat.
+    /// `held`, ascending and without a repeat; after L2, less `emptied`.
     held_sorted: Vec<u64>,
-    /// The MapLeafs of the chosen LPIDs that are not held, in the order
-    /// first needed (L3).
+    /// The MapLeafs of the plan's LPIDs that the retry will not hold (`held`
+    /// less `emptied`), in the order first needed (L2's plan and L3).
     need: Vec<u64>,
     /// The held MapLeafs left with no candidate (L2).
     emptied: Vec<u64>,
@@ -241,11 +277,13 @@ fn first_outside_held<P: Primitives>(
     None
 }
 
-/// The first LPID that L3 may take from `next_lpid` on: `next_lpid` itself,
-/// or, when L1 already counted the LPIDs from `next_lpid` to the end of a
-/// held MapLeaf as free (S-STORE §5.6: "under a pinned new MapLeaf, the
-/// LPIDs from `next_lpid` on count as free"), the first LPID past them, so
-/// that no LPID is chosen twice in one call. `cands` are L1's candidates.
+/// The first LPID that L3 may take from `next_lpid` on, so that no LPID is
+/// chosen twice in one call: the end of the run when the run is not empty,
+/// else `next_lpid` itself. L1 counts the run, `next_lpid..run_end`, as free
+/// (S-STORE §5.6 "Restart", draft 7.28: the LPIDs from `next_lpid` on "count
+/// as free as far as they run unbroken under MapLeafs it holds pinned"), and
+/// the run's LPIDs are the only candidates at or past `next_lpid`, so the
+/// highest of `cands` there is `run_end − 1`. `cands` are L1's candidates.
 fn fresh_start(next: u64, cands: &[u64]) -> Result<u64, StoreError> {
     match cands.iter().copied().filter(|&x| x >= next).max() {
         Some(last) => last
@@ -267,6 +305,15 @@ fn need_leaf(need: &mut Vec<u64>, leaf: u64) {
 /// state is not changed until [`commit`]. One function on `LpidState` and
 /// the caller's residency answer, so that `wb_unit.rs`'s exhaustive table
 /// drives the same code through the pool (Work 14.1).
+///
+/// L1 counts, under each held MapLeaf, the free LPIDs below `next_lpid` and
+/// the run's LPIDs: those from `next_lpid` on as far as they lie under held
+/// MapLeafs without a break (S-STORE §5.6 "Restart", draft 7.28). A held
+/// MapLeaf with neither is `emptied`. With `n` candidates L1 answers `Taken`
+/// at once. Otherwise, with `emptied` out of `held` (L2), the plan is L3's:
+/// every candidate, then the lowest free LPIDs under MapLeafs the retry will
+/// not hold, then from the run's end on. L2 answers `Restart` and L3
+/// `Taken`; [`alloc_lpids`](Pool::alloc_lpids) then tries `need`'s pins.
 fn plan<P: Primitives>(
     st: &LpidState<P>,
     f: u64,
@@ -286,6 +333,19 @@ fn plan<P: Primitives>(
     scr.need.clear();
     lpids.clear();
 
+    // The run (§5.6, draft 7.28): from `next_lpid`, across each held MapLeaf
+    // that follows the one covering it, as far as they run unbroken. It is
+    // `next..run_end`: every LPID in it lies under a held MapLeaf, and
+    // `run_end`'s own MapLeaf is not held.
+    let mut x = next;
+    while scr.held_sorted.binary_search(&(x / f)).is_ok() {
+        x = (x / f)
+            .checked_add(1)
+            .and_then(|i| i.checked_mul(f))
+            .ok_or_else(past)?;
+    }
+    let run_end = x;
+
     // L1: the candidates under the held MapLeafs, and which of them is left
     // with none.
     for &i in &scr.held_sorted {
@@ -295,14 +355,20 @@ fn plan<P: Primitives>(
             .and_then(|j| j.checked_mul(f))
             .ok_or_else(past)?;
         let mut any = false;
+        // Below `next_lpid`: the free LPIDs of the bitmap.
         let mut at = st.free.first_set_in(base.max(1), end.min(next));
         while let Some(x) = at {
             scr.cands.push(x);
             any = true;
             at = st.free.first_set_in(x.saturating_add(1), end.min(next));
         }
-        if base <= next && next < end {
-            scr.cands.extend(next..end);
+        // From `next_lpid` on: the run's LPIDs under this MapLeaf. A held
+        // MapLeaf at or past `run_end` has none here, so one with no free
+        // LPID below `next_lpid` either is `emptied` (§5.6, draft 7.28).
+        let lo = base.max(next);
+        let hi = end.min(run_end);
+        if lo < hi {
+            scr.cands.extend(lo..hi);
             any = true;
         }
         if !any {
@@ -321,10 +387,13 @@ fn plan<P: Primitives>(
     }
 
     // L2: a held MapLeaf is emptied, so nothing is taken under one the
-    // caller does not hold; the caller restarts at the MapLeaf of the lowest
-    // LPID L3 would choose.
+    // caller does not hold. The retry will hold `held` less `emptied`, and
+    // the plan is made for that set, as L3 makes it, so that the restart
+    // names every MapLeaf the retry needs (§5.6 "Restart", draft 7.28).
+    let mut restart = false;
     if !scr.emptied.is_empty() {
-        return Ok(Verdict::Restart);
+        scr.held_sorted.retain(|i| !scr.emptied.contains(i));
+        restart = true;
     }
 
     // L3: every held candidate, then the lowest free LPIDs under MapLeafs
@@ -339,16 +408,23 @@ fn plan<P: Primitives>(
         need_leaf(&mut scr.need, x / f);
         at = first_outside_held(st, &scr.held_sorted, f, x.saturating_add(1));
     }
-    // From `next_lpid` on, past any LPID L1 already counted there. None of
-    // these lies under a held MapLeaf: a held MapLeaf that starts past
-    // `next_lpid` has no candidate, so L2 has already answered.
+    // From `next_lpid` on, past the run, so none of these is chosen twice.
+    // None of these lies under a held MapLeaf that the retry keeps: past the
+    // run the next LPID's MapLeaf is not held, and a held MapLeaf further on
+    // would have no candidate, so it is `emptied` and gone from
+    // `held_sorted`. (One such is in `emptied` and in `need`, and the
+    // restart drops its pin before it pins it again.)
     let mut x = fresh_start(next, &scr.cands)?;
     while lpids.len() < n {
         lpids.push(x);
         need_leaf(&mut scr.need, x / f);
         x = x.checked_add(1).ok_or_else(past)?;
     }
-    Ok(Verdict::Taken)
+    Ok(if restart {
+        Verdict::Restart
+    } else {
+        Verdict::Taken
+    })
 }
 
 /// Take the chosen LPIDs: clear their bits and advance `next_lpid` past
@@ -397,24 +473,29 @@ impl<H: File, P: Primitives> Pool<H, P> {
     /// caller holds from its restart; `g` the caller's gate hold, which the
     /// lock ranks after.
     ///
-    /// L1: the lowest free LPIDs under the held MapLeafs come first, and
-    /// under a held MapLeaf that covers `next_lpid` the LPIDs from it on
-    /// count as free. L2: if a held MapLeaf is left with no candidate and
-    /// they are fewer than `n`, nothing is taken and the caller restarts at
-    /// `leaf`, dropping the pins of `emptied`. L3: otherwise every MapLeaf
-    /// of the chosen LPIDs that is not held is pinned, under the lock and
-    /// with no load; if one is not resident the pins taken are given back,
-    /// nothing is taken, and the caller restarts at that MapLeaf.
+    /// L1: the lowest free LPIDs under the held MapLeafs come first, and the
+    /// LPIDs from `next_lpid` on count as free under them as far as they run
+    /// unbroken across the held MapLeafs from `next_lpid`. L2: if a held
+    /// MapLeaf is left with no candidate and they are fewer than `n`, nothing
+    /// is taken: the plan is made for `held` less `emptied`, and the caller
+    /// restarts, dropping the pins of `emptied` and making every MapLeaf of
+    /// the plan's `leaves` resident. L3: otherwise every MapLeaf of the
+    /// chosen LPIDs that is not held is pinned, under the lock and with no
+    /// load; if one is not resident the pins taken are given back, nothing is
+    /// taken, and the caller restarts, making every MapLeaf of the plan
+    /// resident, the ones pinned under the lock among them (`leaves`).
     ///
     /// # Errors
     /// [`StoreError::Invalid`] on a pool without write-back, or for `n`
     /// outside `1..=64`; [`StoreError::OutOfMemory`] if a result buffer
     /// cannot be reserved before the lock (nothing is taken);
-    /// [`StoreError::Poisoned`] if a mutex was poisoned. Card A-3c-B: each
-    /// is raised as a gated operation's before the lock is released, so it
-    /// poisons; [`StoreError::Stopped`] once a failure was marked, before
-    /// anything is reserved, under the lock, or after the pins are taken and
-    /// before the LPIDs are committed (Work 5).
+    /// [`StoreError::Internal`] for an L2 answer whose plan names no MapLeaf
+    /// to pin, an engine invariant violation; [`StoreError::Poisoned`] if a
+    /// mutex was poisoned. Card A-3c-B: each is raised as a gated
+    /// operation's before the lock is released, so it poisons;
+    /// [`StoreError::Stopped`] once a failure was marked, before anything is
+    /// reserved, under the lock, or after the pins are taken and before the
+    /// LPIDs are committed (Work 5).
     pub fn alloc_lpids(
         &self,
         n: usize,
@@ -452,13 +533,24 @@ impl<H: File, P: Primitives> Pool<H, P> {
         st.poison.check()?;
         match plan(&st, f, n, held, &mut scr, &mut lpids).map_err(raise)? {
             Verdict::Restart => {
-                // `leaf` is the MapLeaf of the lowest LPID L3 would choose
-                // under a MapLeaf the caller does not hold: the lowest free
-                // one, else the first from `next_lpid` on past L1's.
-                let fresh = fresh_start(st.next_lpid, &scr.cands).map_err(raise)?;
-                let leaf = first_outside_held(&st, &scr.held_sorted, f, 1).unwrap_or(fresh) / f;
+                // L2: the plan was made for `held` less `emptied`, and
+                // `need` names each MapLeaf of it the retry will not hold,
+                // the MapLeaf of the lowest such LPID first (§5.6 "Restart",
+                // draft 7.28: the restart pins every one of them). The
+                // buffers are moved out of the scratch, reserved before the
+                // lock: nothing allocates under it (§4.2).
+                let leaves = core::mem::take(&mut scr.need);
+                let leaf = match leaves.first() {
+                    Some(&leaf) => leaf,
+                    None => {
+                        return Err(raise(StoreError::Internal(
+                            "an L2 restart with no MapLeaf to pin (S-STORE §5.6)".into(),
+                        )));
+                    }
+                };
                 Ok(LpidAlloc::Restart(AllocRestart {
                     leaf,
+                    leaves,
                     emptied: core::mem::take(&mut scr.emptied),
                 }))
             }
@@ -481,8 +573,13 @@ impl<H: File, P: Primitives> Pool<H, P> {
                     // Under the lock: a `Pin`'s drop takes the page table,
                     // the one order §4.2 allows inside the free-set lock.
                     drop(pins);
+                    // `need` is the whole plan's: the MapLeafs already
+                    // pinned under the lock, the one that failed and any
+                    // after it. The restart pins them all, the resident ones
+                    // among them (§5.6 "Restart", draft 7.28).
                     return Ok(LpidAlloc::Restart(AllocRestart {
                         leaf,
+                        leaves: core::mem::take(&mut scr.need),
                         emptied: Vec::new(),
                     }));
                 }

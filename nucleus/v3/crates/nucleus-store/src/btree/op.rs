@@ -82,12 +82,17 @@
 //!   load); mutants DIRTY-MAPLEAF-UNDER-P, DIRTY-MAPLEAF-PIN-DROPPED,
 //!   DIRTY-MAPLEAF-UNPINNED (with L5, in `write.rs`).
 //! - **The bound** (§5.6 "Restart": "with no concurrent allocation and no
-//!   change to its path, an allocation restarts at most once in all; each
-//!   further restart is charged to LPIDs another operation took or to a change
-//!   another operation made to its path"): the engine counts restarts and
-//!   enforces no bound, since only the caller knows what changed; the tests
-//!   count them through `Restart` events and bound them with a `Steer`
-//!   budget. Test `create_restart_bound`.
+//!   change to its path, an allocation restarts at most once in all, however
+//!   many MapLeafs its LPIDs lie under, since its one restart pins them all;
+//!   each further restart is charged to LPIDs another operation took or to a
+//!   change another operation made to its path"): the engine counts restarts
+//!   and enforces no bound, since only the caller knows what changed; the
+//!   tests count them through `Restart` events and bound them with a `Steer`
+//!   budget. Test `create_restart_bound`; and, for an allocation whose LPIDs
+//!   lie under several MapLeafs, whose one restart pins them all because the
+//!   `Cause::Alloc` arm pins every MapLeaf of `AllocRestart::leaves` (card
+//!   A-4a-F), `alloc_straddle_restarts_once` and
+//!   `alloc_restarts_once_for_k_mapleafs`; mutant RESTART-PINS-FIRST-ONLY.
 //! - **A `Stopped` is an end, not a restart** (§9.2 item 2: "every call into
 //!   the store returns the error"; a restart made on it would loop). Test
 //!   `create_restart_meets_poison`; mutant RESTART-ON-STOPPED.
@@ -150,7 +155,8 @@ pub(crate) enum Cause<'a> {
     /// No frame could be taken where the caller may not block (§5.3).
     NoFrame,
     /// A-4a-B's allocation arm: nothing was taken, and the restart makes
-    /// MapLeaf `leaf` resident (§5.6 "Restart").
+    /// every MapLeaf of the restart's `leaves` resident (§5.6 "Restart",
+    /// S-STORE 7.28).
     Alloc(&'a AllocRestart),
     /// The page `key`, a child the latched path referenced at `depth`, is not
     /// resident (§5.3: no I/O under an inner page's exclusive latch).
@@ -344,7 +350,9 @@ impl<'o, H: File, P: Primitives> Op<'o, H, P> {
     ///   its attempt wanted; that call may wait for an unpin or a pending
     ///   flip, holding nothing (§5.4, §5.2);
     /// - `Alloc(r)`: the pin of every MapLeaf in `r.emptied` is dropped, then
-    ///   the arm's A4 makes `r.leaf` resident and its pin is kept;
+    ///   the arm's A4 makes each MapLeaf of `r.leaves` resident, one at a
+    ///   time, each in its own gated operation, and keeps its pin (S-STORE
+    ///   7.28: one restart pins every MapLeaf its retry needs);
     /// - `ColdPage`: the page is pinned with [`Pool::pin_page`] made holding
     ///   nothing, which may load it or wait for a pending flip itself, and
     ///   the pin is kept as the cold pin, replacing any it kept; an unmapped
@@ -404,8 +412,17 @@ impl<'o, H: File, P: Primitives> Op<'o, H, P> {
                 // "Each such restart drops the pin of every MapLeaf left with
                 // no free LPID before it pins another" (§5.6).
                 self.held.retain(|(leaf, _)| !r.emptied.contains(leaf));
-                let pin = alloc::pin_mapleaf(self.pool, r.leaf)?;
-                self.held.push((r.leaf, pin));
+                // "The restart pins every MapLeaf under which its retry will
+                // take an LPID and whose pin it does not hold, resident or
+                // not, one at a time, each in a gated operation of its own"
+                // (§5.6 "Restart", S-STORE 7.28; card A-4a-F): in `leaves`
+                // order, and each pin goes into the context before the next
+                // step, so a failure finds the ones already taken in
+                // `self.held` and `fail_stop` releases them.
+                for &leaf in &r.leaves {
+                    let pin = alloc::pin_mapleaf(self.pool, leaf)?;
+                    self.held.push((leaf, pin));
+                }
             }
             Cause::ColdPage { key, depth } => {
                 // Holding nothing: the pin may load the page, and waits for a
