@@ -14,8 +14,9 @@
 //! thread tag being the running task's; every wait is on an event a hook or
 //! a thread sends; every bound is a count.
 //!
-//! Mutants: MAPLEAF-WAIT-UNDER-INNER (`t_alloc_restart_race_loading`),
-//! READER-IO-UNDER-LATCH (`t_root_latch_fair_cold`),
+//! Mutants: MAPLEAF-WAIT-UNDER-INNER and WALK-LAST-SLOT-SKIPPED
+//! (`t_alloc_restart_race_loading`; the second through S2's image check, card
+//! A-4a-G), READER-IO-UNDER-LATCH (`t_root_latch_fair_cold`),
 //! READER-WAIT-UNDER-LATCH (`t_root_latch_fair_cold_loading`),
 //! CREATE-WAIT-UNDER-MAPLEAF (`t_pin_load_race_l`).
 
@@ -291,7 +292,9 @@ fn pin_load_race_l<H: Harness>() -> Result<(), String> {
 /// run (2)'s state, a loader Ld holding `M` at `LoadPublished` before the
 /// pool is filled, so that B's A4 finds `M` being loaded and waits with the
 /// MapInner's latch released. Mutant MAPLEAF-WAIT-UNDER-INNER fails it: a
-/// `Deadlock` in every execution.
+/// `Deadlock` in every execution. WALK-LAST-SLOT-SKIPPED (card A-4a-G) fails
+/// it through the image check: the map phase's level-1 walk skips its last
+/// slot, so the image maps fewer LPIDs than the trees reach.
 #[test]
 fn t_alloc_restart_race_loading() {
     const BOUNDS: Bounds = Bounds {
@@ -316,12 +319,16 @@ fn t_alloc_restart_race_loading() {
 /// them, and their creates cost the execution more than thrice its steps,
 /// past Limit 6's 120 s (RESULT, judgment calls). The state is Work 2's:
 /// `free` 0, every resident frame no thread pins dirty, so B's frame
-/// acquisition evicts a dirty page.
+/// acquisition evicts a dirty page. Then S2's image check (card A-4a-G,
+/// A-4a-E-D1; `btree_wb_support::image_check`, as `btree_race.rs`'s variants
+/// make it): everything evicted in epoch 1, one flip, step 2 whole, and the
+/// image read back through the file; its mapped set is every LPID allocated
+/// and holds `a` and `a + 1`.
 fn race_loading<H: Harness>() -> Result<(), String> {
     let (fanout, a) = (2u64, 8u64);
     let m = a / fanout;
     let frames = f_min(4, 3);
-    let (_file, pool) = store_at_floor::<H>(frames, fanout, 4, 3).map_err(said)?;
+    let (file, pool) = store_at_floor::<H>(frames, fanout, 4, 3).map_err(said)?;
     let pool = Arc::new(pool);
     if pool.sizing().minimum != u64::from(frames) || pool.height_bound() != 3 {
         return Err(format!("the pool's sizing is {:?}", pool.sizing()));
@@ -475,18 +482,22 @@ fn race_loading<H: Harness>() -> Result<(), String> {
         let p = pin(&pool, PageKey::Lpid(lpid), &Hold::nothing()).map_err(said)?;
         drop(p);
     }
-    for (name, tree) in [("X", &x), ("Y", &y)] {
-        let tree = BTree::at(&*pool, tree.root);
-        tree.check().map_err(said)?;
-        match tree.get(&new.key) {
-            Ok(Some(v)) if v == new.value => {}
-            other => {
-                return Err(format!(
-                    "{name}'s get of its new entry gave {}",
-                    said(other)
-                ));
-            }
-        }
+    let mut problems = Vec::new();
+    btree_wb_support::image_check(
+        &pool,
+        &file,
+        btree_wb_support::ImageOf {
+            trees: &[(x.root, "X"), (y.root, "Y")],
+            spares: &spares,
+            new: &new,
+            a,
+            fanout,
+        },
+        &mut problems,
+    )
+    .map_err(said)?;
+    if !problems.is_empty() {
+        return Err(problems.join("\n"));
     }
     Ok(())
 }

@@ -915,6 +915,111 @@ pub fn s2_tree_pages(
     Ok(out)
 }
 
+/// What [`image_check`] judges an image against (card A-4a-G).
+pub struct ImageOf<'a> {
+    /// The trees, each with its root LPID and its name.
+    pub trees: &'a [(u64, &'static str)],
+    /// The spares' roots: every LPID allocated, and mapped.
+    pub spares: &'a [u64],
+    /// The cell each insert added: `get` of its key answers its value.
+    pub new: &'a Cell,
+    /// The first LPID under `M`: it and `a + 1` are mapped.
+    pub a: u64,
+    /// The map's fanout, for the geometry the image's map pages are checked
+    /// with.
+    pub fanout: u64,
+}
+
+/// S2's image check (card A-4a-E-B, Work 2; card A-4a-G moves it here from
+/// `btree_race.rs` so that the harness's run (3) makes it too): both trees'
+/// `check()` and `get` of the new entries; every LPID allocated, as both
+/// trees' `pages()` and the spares' roots give it; each mapped tree page's
+/// cells as the controller reads them through the pool; then everything
+/// evicted, one flip, step 2 whole, and the image read back through the file.
+/// After the flip the controller loads nothing through the pool (Limit 5;
+/// what does not hold is pushed on `problems`).
+///
+/// # Errors
+///
+/// As the pool, the file and step 2 give them: a fixture's refusal ends the
+/// check; what was recorded on `problems` stays.
+pub fn image_check<P: Primitives>(
+    pool: &Pool<WbFile, P>,
+    file: &WbFile,
+    of: ImageOf<'_>,
+    problems: &mut Vec<String>,
+) -> Result<(), StoreError> {
+    for (root, name) in of.trees {
+        let tree = BTree::at(pool, *root);
+        if let Err(e) = tree.check() {
+            problems.push(format!("{name}.check(): {e}"));
+        }
+        match tree.get(&of.new.key) {
+            Ok(Some(v)) if v == of.new.value => {}
+            other => problems.push(format!(
+                "{name}'s get of its new entry gave {}",
+                said(other)
+            )),
+        }
+    }
+    let mut expected: BTreeSet<u64> = BTreeSet::new();
+    for (root, _) in of.trees {
+        match pages_of(pool, *root) {
+            Ok(pages) => expected.extend(pages),
+            Err(e) => problems.push(format!("the pages of {root}: {e:?}")),
+        }
+    }
+    expected.extend(of.spares.iter().copied());
+    let mut before: BTreeMap<u64, Cells> = BTreeMap::new();
+    for &page in &expected {
+        match cells_of(pool, page) {
+            Ok(cells) => {
+                before.insert(page, cells);
+            }
+            Err(e) => problems.push(format!("the cells of {page} through the pool: {e:?}")),
+        }
+    }
+    // Nothing is mutated between: every dirty page is written in epoch 1, so
+    // that no MapLeaf is dirty at the flip and step 2 adopts no entry.
+    evict_everything(pool)?;
+    let e = super::wb_support::drive::s1_flip(pool)?;
+    if e != 2 {
+        return Err(invalid(&format!("the flip gave epoch {e}, not 2")));
+    }
+    let root = super::wb_support::ckpt::s1_checkpoint(pool)?;
+    if root.image != 1 {
+        return Err(invalid(&format!(
+            "step 2 built image {}, not 1",
+            root.image
+        )));
+    }
+    let pages = s2_tree_pages(file, root, &geometry(of.fanout)?).map_err(|e| invalid(&e))?;
+    let mapped: BTreeSet<u64> = pages.keys().copied().collect();
+    if mapped != expected {
+        problems.push(format!(
+            "the image maps {mapped:?}, where every LPID allocated is {expected:?}"
+        ));
+    }
+    for page in [of.a, of.a + 1] {
+        if !mapped.contains(&page) {
+            problems.push(format!("the image does not map {page}"));
+        }
+    }
+    for (page, bytes) in &pages {
+        match (before.get(page), cells_in(bytes)) {
+            (Some(cells), Ok(read)) if &read == cells => {}
+            (Some(cells), Ok(read)) => problems.push(format!(
+                "the image's page {page} holds {read:?}, where the pool held {cells:?}"
+            )),
+            (None, Ok(_)) => problems.push(format!(
+                "the image maps {page}, which no tree's pages() reached"
+            )),
+            (_, Err(e)) => problems.push(format!("the image's page {page} does not decode: {e:?}")),
+        }
+    }
+    Ok(())
+}
+
 // --------------------------------------------------------- the map-latch probe
 
 /// The controller's report tag for the probe thread's `MapLatchWaiting`
