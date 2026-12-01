@@ -42,23 +42,20 @@ mod btree_support;
 mod btree_wb_support;
 mod wb_support;
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
 use btree_support::f_min;
 use btree_wb_support::{
-    Cell, Ctl, Msg, PROBE_WAITING, Seen, Tag, Tall, arm_probe, cells_in, cells_of,
-    evict_everything, evict_out, fill, frame_state, fresh_page, geometry, invalid, mapleaf_ref,
-    new_cell, pages_of, pin, said, spawn, spawn_probe, store_at_floor, tree_of_height_2,
+    Cell, Ctl, Msg, PROBE_WAITING, Seen, Tag, Tall, arm_probe, evict_out, fill, frame_state,
+    fresh_page, invalid, mapleaf_ref, new_cell, pin, said, spawn, spawn_probe, store_at_floor,
+    tree_of_height_2,
 };
 use nucleus_store::StoreError;
 use nucleus_store::btree::{BTree, Inserted, RestartCause, TreeEvent};
 use nucleus_store::buf::{FrameReservation, HookPoint, MapShape, PageKey, Pin, Pool};
 use nucleus_store::sync::StdPrimitives;
-use wb_support::ckpt::s1_checkpoint;
-use wb_support::drive::s1_flip;
 use wb_support::file::WbFile;
 
 use HookPoint::{EvictWrite, GrowLocking, LoadPublished};
@@ -590,91 +587,6 @@ impl Script<'_> {
     }
 }
 
-/// S2's image check (card A-4a-E-B, Work 2): both trees' `check()` and `get`
-/// of the new entries; every LPID allocated, as both trees' `pages()` and
-/// the spares' roots give it; each mapped tree page's cells as the
-/// controller reads them through the pool; then everything evicted, one
-/// flip, step 2 whole, and the image read back through the file. After the
-/// flip the controller loads nothing through the pool (Limit 5).
-fn image_check(fx: &Race, out: &mut Outcome) -> Result<(), StoreError> {
-    let pool = &fx.pool;
-    let x = BTree::at(pool, fx.x.root);
-    let y = BTree::at(pool, fx.y.root);
-    for (name, tree) in [("X", &x), ("Y", &y)] {
-        if let Err(e) = tree.check() {
-            out.problems.push(format!("{name}.check(): {e}"));
-        }
-        match tree.get(&fx.new.key) {
-            Ok(Some(v)) if v == fx.new.value => {}
-            other => out.problems.push(format!(
-                "{name}'s get of its new entry gave {}",
-                said(other)
-            )),
-        }
-    }
-    let mut expected: BTreeSet<u64> = BTreeSet::new();
-    for root in [fx.x.root, fx.y.root] {
-        match pages_of(pool, root) {
-            Ok(pages) => expected.extend(pages),
-            Err(e) => out.problems.push(format!("the pages of {root}: {e:?}")),
-        }
-    }
-    expected.extend(fx.spares.iter().copied());
-    let mut before: BTreeMap<u64, btree_wb_support::Cells> = BTreeMap::new();
-    for &page in &expected {
-        match cells_of(pool, page) {
-            Ok(cells) => {
-                before.insert(page, cells);
-            }
-            Err(e) => out
-                .problems
-                .push(format!("the cells of {page} through the pool: {e:?}")),
-        }
-    }
-    // Nothing is mutated between: every dirty page is written in epoch 1, so
-    // that no MapLeaf is dirty at the flip and step 2 adopts no entry.
-    evict_everything(pool)?;
-    let e = s1_flip(pool)?;
-    if e != 2 {
-        return Err(invalid(&format!("the flip gave epoch {e}, not 2")));
-    }
-    let root = s1_checkpoint(pool)?;
-    if root.image != 1 {
-        return Err(invalid(&format!(
-            "step 2 built image {}, not 1",
-            root.image
-        )));
-    }
-    let pages = btree_wb_support::s2_tree_pages(&fx.file, root, &geometry(fx.fanout)?)
-        .map_err(|e| invalid(&e))?;
-    let mapped: BTreeSet<u64> = pages.keys().copied().collect();
-    if mapped != expected {
-        out.problems.push(format!(
-            "the image maps {mapped:?}, where every LPID allocated is {expected:?}"
-        ));
-    }
-    for page in [fx.a, fx.a + 1] {
-        if !mapped.contains(&page) {
-            out.problems.push(format!("the image does not map {page}"));
-        }
-    }
-    for (page, bytes) in &pages {
-        match (before.get(page), cells_in(bytes)) {
-            (Some(cells), Ok(read)) if &read == cells => {}
-            (Some(cells), Ok(read)) => out.problems.push(format!(
-                "the image's page {page} holds {read:?}, where the pool held {cells:?}"
-            )),
-            (None, Ok(_)) => out.problems.push(format!(
-                "the image maps {page}, which no tree's pages() reached"
-            )),
-            (_, Err(e)) => out
-                .problems
-                .push(format!("the image's page {page} does not decode: {e:?}")),
-        }
-    }
-    Ok(())
-}
-
 /// One race variant: the fixture, the scenario, the image check, and the
 /// assertions, after every thread was joined. `Err` for the first that
 /// fails, with what was seen.
@@ -717,14 +629,33 @@ fn race(fanout: u64, a: u64, place: Place, state: State) -> Result<(), String> {
     // Both inserts ended: the controller's pins on the paths go before
     // anything is evicted.
     drop(paths);
-    image_check(&fx, &mut out).map_err(said)?;
-    let mut problems = Vec::new();
+    // The probe record first (verdict A-4a-E-B, NIT-2): a probe's mark stops
+    // the store, and the log checks below return on what the mark left before
+    // `problems` is reported.
     if out.probes.iter().any(|p| !*p) {
-        problems.push(format!(
+        return Err(format!(
             "a probe found the MapInner's latch held: {:?}",
             out.probes
         ));
     }
+    // The image check's own error joins the problems (verdict A-4a-E-B,
+    // NIT-2): a fixture's refusal ends the check early, and what it found
+    // must not be lost with it.
+    if let Err(e) = btree_wb_support::image_check(
+        &fx.pool,
+        &fx.file,
+        btree_wb_support::ImageOf {
+            trees: &[(fx.x.root, "X"), (fx.y.root, "Y")],
+            spares: &fx.spares,
+            new: &fx.new,
+            a: fx.a,
+            fanout: fx.fanout,
+        },
+        &mut out.problems,
+    ) {
+        out.problems.push(format!("the image check: {}", said(e)));
+    }
+    let mut problems = Vec::new();
     let restart_at = out
         .b_log
         .iter()

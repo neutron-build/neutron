@@ -553,11 +553,14 @@ pub enum HookPoint {
     /// nothing: no map latch, no mutex. The one point between that read and
     /// the latch, where a growth can move the root.
     MapRootLatching,
-    /// Card A-3c-C-G (follow-up A-3c-C-E-F1; the A-3c-C-E gate's SS07b): M4
-    /// (ii) read MapLeaf `i` from its frame at content epoch at most `k`,
-    /// made the take under the frame's latch and released the latch, and is
-    /// about to drop its pin. With the MapLeaf's key and the frame. The
-    /// firing thread holds the frame's pin, no latch and no mutex.
+    /// Card A-3c-C-G (follow-up A-3c-C-E-F1; the A-3c-C-E gate's SS07b), its
+    /// fire moved under the latch by card A-4a-G (follow-up A-3c-C-G-F1,
+    /// SS07b′): M4 (ii) read MapLeaf `i` from its frame at content epoch at
+    /// most `k` and made the take under the frame's latch, which it still
+    /// holds and is about to release. With the MapLeaf's key and the frame.
+    /// The firing thread holds the frame's exclusive latch and its pin, and
+    /// no mutex: the one point at which the take is made and the latch is
+    /// still held.
     MapFrameUnlatched,
 }
 

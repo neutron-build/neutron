@@ -70,10 +70,20 @@
 //! `listed` read before the MapInner's latch; `MapLeafRefLatching`),
 //! `root_image_ref_moved` (SG02: `set_image_ref`'s root re-read under its
 //! latch dropped; `MapRootLatching`) and `frame_take_before_unpin` (SS07b:
-//! M4 (ii)'s take moved between `drop(g)` and `drop(p)`; `MapFrameUnlatched`).
+//! M4 (ii)'s take moved out from under the frame's latch, to after `drop(g)`
+//! or after `drop(p)`, or dropped; `MapFrameUnlatched`).
 //! Each kill is forced by its pause, as A-3c-C-D's variants 20–24 are. Their
 //! controllers declare `ReleaseAllOnDrop` first (A-3c-C-D-F1's rule, local to
 //! these four tests): every pause is released when the scope closure returns.
+//!
+//! Card A-4a-G (follow-up A-3c-C-G-F1; verdict A-3c-C-G's NIT):
+//! `MapFrameUnlatched` fires under MapLeaf `i`'s frame's exclusive latch,
+//! after M4 (ii)'s take, and `frame_take_before_unpin` reads the list's
+//! `taken_to` there, so a take moved past the latch's release (SS07b′) fails
+//! it with SS06, SS07 and SS07b. `null_base_list_look` waits for Y's end as
+//! an event, with every map-latch park of its fixture's MapLeafs reported, so
+//! a first touch that took a map latch fails the test instead of hanging its
+//! join.
 
 mod buf_support;
 mod wb_support;
@@ -2760,6 +2770,11 @@ struct NullBaseLook {
     claimed: Event,
     /// The event that ended the deciding wait.
     decided: Event,
+    /// The event that ended the wait for Y's end, when it was not
+    /// `Done("Y")`: a park on a map latch, or any other. `None` when Y ended
+    /// as the script expects, and on every path that stopped before the
+    /// wait.
+    parked: Option<Event>,
     /// The list's record for MapLeaf 3, read once Y ended.
     record: Result<Option<Ref>, String>,
     /// The reserve's index for a copy of MapLeaf 3, read once Y ended.
@@ -2788,8 +2803,34 @@ impl NullBaseLook {
             first,
             claimed,
             decided,
+            parked: None,
             record: Err("Y was not released by the controller".into()),
             found: Err("Y was not released by the controller".into()),
+            after: Vec::new(),
+            ended: None,
+            r_y,
+            r_c,
+        }
+    }
+
+    /// The record of a controller that stopped at its wait for Y's end, on
+    /// `y_end`: nothing was read of the list or the reserve, and C's
+    /// reported events after its release are not kept.
+    fn parked(
+        first: Event,
+        claimed: Event,
+        decided: Event,
+        y_end: Event,
+        r_y: Result<Result<(), String>, String>,
+        r_c: Result<Result<ImageMapRoot, String>, String>,
+    ) -> NullBaseLook {
+        NullBaseLook {
+            first,
+            claimed,
+            decided,
+            parked: Some(y_end),
+            record: Err("Y did not end where the script waits for it".into()),
+            found: Err("Y did not end where the script waits for it".into()),
             after: Vec::new(),
             ended: None,
             r_y,
@@ -2817,7 +2858,11 @@ impl NullBaseLook {
 /// choice must read that record. Mutant SS17 (the null base's list look
 /// dropped) fails it in every run: C takes MapLeaf 3 as having no epoch-1
 /// content and image 1 does not map pages 12–15; so do the placement rows
-/// H-NULL-EARLY, H-NULL-LATE and H-NONE.
+/// H-NULL-EARLY, H-NULL-LATE and H-NONE. Card A-4a-G: its controller waits
+/// for Y's end as an event, every map-latch park reported (verdict
+/// A-3c-C-G's NIT); CLAIM-UNDER-MAP-LATCH, a claim that takes the MapLeaf's
+/// MapInner latch around its append, parks Y on the latch C holds and fails
+/// it, where a bare join hung.
 #[test]
 fn null_base_list_look() {
     null_base_list_look_case().unwrap_or_else(|e| panic!("{e}"));
@@ -2827,7 +2872,8 @@ fn null_base_list_look() {
 /// a copy of MapLeaf 3 (`null_base_rechecked`'s fixture and X's steps: the
 /// MapLeaf's home moves to epoch 2 and it has no base); Y's claim of the
 /// copy is paused before its append; C's null base's pause is the deciding
-/// one; then Y ends before C goes on, and C's reported events are kept.
+/// one; then Y ends, as an event the controller waits for, before C goes on,
+/// and C's reported events are kept.
 fn null_base_list_look_case() -> Result<(), String> {
     let oracle = fixture_oracle(31, &[], &[])?;
     let (file, pool) = null_base_fixture()?;
@@ -2901,10 +2947,29 @@ fn null_base_list_look_case() -> Result<(), String> {
         // C holds (1, 0)'s latch, under which it found no base. Y goes on
         // and ends before C does: K10 appends the record and leaves the
         // index, MapLeaf 8's copy is installed and touched, and none of it
-        // takes a map latch.
+        // takes a map latch. Y's end is an event, never a bare join (verdict
+        // A-3c-C-G, NIT; card A-4a-G): every map-latch park of the fixture's
+        // MapLeafs is reported, so a first touch that took a map latch parks
+        // Y on the latch C holds, the controller sees it, releases C and
+        // joins both, and the test fails on the record.
+        for i in 0..=8 {
+            pz.report(HookPoint::MapLatchParked, mapleaf(i));
+        }
         pz.report(HookPoint::MapRecheckLooked, mapleaf(3));
         pz.report(HookPoint::MapSourceSlot, mapleaf(3));
         pz.release(HookPoint::ClaimWritten, mapleaf(3));
+        let y_end = pz.next_event();
+        if y_end != Event::Done("Y") {
+            pz.release_all();
+            return Ok(NullBaseLook::parked(
+                first,
+                claimed,
+                decided,
+                y_end,
+                joined(y.join()),
+                joined(c.join()),
+            ));
+        }
         let r_y = joined(y.join());
         let record = pool.image_record(ImageKey::map(0, 3)).map_err(said);
         let found = pool.reserve_find(ImageKey::map(0, 3)).map_err(said);
@@ -2933,6 +2998,7 @@ fn null_base_list_look_case() -> Result<(), String> {
             first,
             claimed,
             decided,
+            parked: None,
             record,
             found,
             after,
@@ -2952,6 +3018,9 @@ fn null_base_list_look_case() -> Result<(), String> {
             "C's event after its look was {:?}, not Arrived(MapNullBase, MapLeaf(3), _)",
             got.decided
         ));
+    }
+    if let Some(ev) = got.parked {
+        return Err(format!("the wait for Y's end took {ev:?}, not Done(\"Y\")"));
     }
     got.r_y?.map_err(|e| format!("Y's touches: {e}"))?;
     if got.record?.is_none() {
@@ -3377,64 +3446,41 @@ fn root_image_ref_moved_case() -> Result<(), String> {
 struct FrameTake {
     /// C's first event.
     first: Event,
-    /// The frame's pin count and its latch's holders at C's pause.
-    at_pause: Result<(u64, Holders), String>,
-    /// The event that ended the deciding wait.
-    decided: Option<Event>,
-    /// The reserve's index for a copy of MapLeaf 1 once W ended.
-    found: Result<Option<u32>, String>,
-    /// W's and C's calls.
-    r_w: Option<Result<Result<(), String>, String>>,
+    /// The frame's pin count, its latch's holders and the list's `taken_to`,
+    /// read at C's pause.
+    at_pause: Result<(u64, Holders, u64), String>,
+    /// C's call.
     r_c: Result<Result<ImageMapRoot, String>, String>,
 }
 
-impl FrameTake {
-    /// The record of a controller that stopped before W ended: nothing was
-    /// read of the reserve, and W ran only if `r_w` is `Some`.
-    fn stopped(
-        first: Event,
-        at_pause: Result<(u64, Holders), String>,
-        decided: Option<Event>,
-        r_w: Option<Result<Result<(), String>, String>>,
-        r_c: Result<Result<ImageMapRoot, String>, String>,
-    ) -> FrameTake {
-        FrameTake {
-            first,
-            at_pause,
-            decided,
-            found: Err("W did not end at the pause".into()),
-            r_w,
-            r_c,
-        }
-    }
-}
-
-/// The A-3c-C-E gate's SS07b, with SS07 and SS06 (card A-3c-C-G;
-/// A-3c-C-C-F3's remainder; S-STORE §13 step 2: "It takes a MapLeaf's
-/// content from its frame under the frame's latch ... So once the map phase
-/// has taken a MapLeaf's content, no writer copies the MapLeaf ... each
-/// deciding under the latch of the MapLeaf's frame"; `step2.rs`'s M4 (ii):
-/// "The take from a frame is made under its latch"). `map_take_under_latch`
-/// (A-3c-C-E) pauses C at `Unpinned`, which fires after `drop(p)`, so it
-/// kills SS06 (the take dropped) and SS07 (the take after `drop(p)`) but not
-/// a take between `drop(g)` and `drop(p)`: no existing hook lies there, so
-/// `MapFrameUnlatched` does. MapLeaf 1 is resident, dirty at content epoch 1,
-/// with no copy. C's M4 (ii) is paused after it released the frame's latch
-/// and before it drops its pin: one pin, the latch free. W's first touch of
-/// MapLeaf 1 then finds it taken and makes no copy. SS07b, SS07 and SS06
-/// each fail it in every run: MapLeaf 1 is not yet taken at the pause
-/// (`taken_to` is a watermark at 1, from MapLeaf 0's take), so W copies it
-/// and the reserve holds the copy; so do the placement rows H-FRAME-EARLY,
-/// H-FRAME-LATE and H-NONE.
+/// The A-3c-C-E gate's SS07b and verdict A-3c-C-G's SS07b′, with SS07 and
+/// SS06 (card A-4a-G, follow-up A-3c-C-G-F1; card A-3c-C-G; A-3c-C-C-F3's
+/// remainder; S-STORE §13 step 2: "It takes a MapLeaf's content from its
+/// frame under the frame's latch ... So once the map phase has taken a
+/// MapLeaf's content, no writer copies the MapLeaf ... each deciding under
+/// the latch of the MapLeaf's frame"; `step2.rs`'s M4 (ii): "The take from
+/// a frame is made under its latch"). MapLeaf 1 is resident, dirty at
+/// content epoch 1, with no copy. C's M4 (ii) is paused under MapLeaf 1's
+/// frame's exclusive latch, after the take: `MapFrameUnlatched`, fired there
+/// since card A-4a-G. The pause reads the list's `taken_to`, the prefix of
+/// the MapLeafs whose epoch-`k` content the map phase took: 2, MapLeaf 0's
+/// take and MapLeaf 1's. SS06 (the take dropped), SS07 (the take after the
+/// pin is dropped), SS07b (the take between the fire and the latch's
+/// release) and SS07b′ (the take after the latch's release and before the
+/// pin's) each fail it in every run: the take is not made at the fire, so
+/// `taken_to` is 1, the watermark MapLeaf 0's take left. So do the placement
+/// rows H-FRAME-EARLY, H-FRAME-LATE and H-NONE. One thread decides it; the
+/// W-thread observation of card A-3c-C-G, which SS07b′ passed, is not made
+/// here.
 #[test]
 fn frame_take_before_unpin() {
     frame_take_before_unpin_case().unwrap_or_else(|e| panic!("{e}"));
 }
 
-/// `frame_take_before_unpin`'s controller: C the checkpoint, paused between
-/// `drop(g)` and `drop(p)` of M4 (ii) on MapLeaf 1's frame; the pause's
-/// record is taken there; W a first touch of MapLeaf 1, which must end
-/// without queueing on the frame's latch.
+/// `frame_take_before_unpin`'s controller: C the checkpoint, paused under
+/// MapLeaf 1's frame's exclusive latch after M4 (ii)'s take; the pause's
+/// record is taken there through calls that wait for nothing C holds, and C
+/// is released and joined before the record is judged.
 fn frame_take_before_unpin_case() -> Result<(), String> {
     let oracle = fixture_oracle(31, &[], &[1])?;
     let (file, pool) = ckpt_fixture::<StdPrimitives>(31, &[], &[1], false)?;
@@ -3445,58 +3491,27 @@ fn frame_take_before_unpin_case() -> Result<(), String> {
         let _release = ReleaseAllOnDrop(&pz);
         let c = spawn(s, &pz, "C", || s1_checkpoint(&pool).map_err(said));
         let first = pz.next_event();
-        // At the pause: C's pin is the frame's only one, and the latch is
-        // free. Anything else is recorded, and W is not spawned.
+        // At the pause: C's pin is the frame's only one, the latch is
+        // C's exclusive one, and the list's `taken_to` is past MapLeaf 1.
+        // Each is read by a call that waits for nothing C holds; anything
+        // else is recorded.
         let at_pause = match first {
             Event::Arrived(p, k, f) if p == HookPoint::MapFrameUnlatched && k == mapleaf(1) => {
                 let pins = pool.frame_info(f).map_err(said).map(|i| i.pins);
                 let holders = pool.latch_info(f).map_err(said).map(|i| i.holders);
-                match (pins, holders) {
-                    (Ok(pins), Ok(holders)) => Ok((pins, holders)),
-                    (Err(e), _) | (_, Err(e)) => Err(e),
+                let taken_to = pool.image_map_info().map_err(said).map(|i| i.taken_to);
+                match (pins, holders, taken_to) {
+                    (Ok(pins), Ok(holders), Ok(taken_to)) => Ok((pins, holders, taken_to)),
+                    (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => Err(e),
                 }
             }
             _ => Err("C's first event was not its pause".into()),
         };
-        if !matches!(at_pause, Ok((1, Holders::Free))) {
-            pz.release_all();
-            return Ok(FrameTake::stopped(
-                first,
-                at_pause,
-                None,
-                None,
-                joined(c.join()),
-            ));
-        }
-        // W's queueing on the frame's latch is reported: should C still
-        // hold the latch, W would wait there, and the controller must see
-        // it rather than wait for W's end.
-        pz.report(HookPoint::LatchQueued, mapleaf(1));
-        let w = spawn(s, &pz, "W", || {
-            first_touch(&pool, mapleaf(1), 0).map_err(said)
-        });
-        let decided = pz.next_event();
-        if decided != Event::Done("W") {
-            pz.release_all();
-            return Ok(FrameTake::stopped(
-                first,
-                at_pause,
-                Some(decided),
-                Some(joined(w.join())),
-                joined(c.join()),
-            ));
-        }
-        // W holds nothing of C's and has ended; C still holds its pin.
-        let found = pool.reserve_find(ImageKey::map(0, 1)).map_err(said);
         pz.release(HookPoint::MapFrameUnlatched, mapleaf(1));
-        let r_w = joined(w.join());
         let r_c = joined(c.join());
         Ok(FrameTake {
             first,
             at_pause,
-            decided: Some(decided),
-            found,
-            r_w: Some(r_w),
             r_c,
         })
     })?;
@@ -3504,31 +3519,15 @@ fn frame_take_before_unpin_case() -> Result<(), String> {
         return Err(format!("C's first event was {:?}", got.first));
     }
     match &got.at_pause {
-        Ok((1, Holders::Free)) => {}
+        Ok((1, Holders::Exclusive, 2)) => {}
         Ok(other) => {
             return Err(format!(
-                "at C's pause MapLeaf 1's frame has {other:?}, not (1, Free)"
+                "at C's pause MapLeaf 1's frame has {other:?}, not (1, Exclusive, 2): the take \
+                 was not made under the frame's latch"
             ));
         }
         Err(e) => return Err(format!("the pause's record: {e}")),
     }
-    if got.decided != Some(Event::Done("W")) {
-        return Err(format!(
-            "the event after W was spawned was {}, not Done(\"W\")",
-            match got.decided {
-                Some(ev) => format!("{ev:?}"),
-                None => "none".to_string(),
-            }
-        ));
-    }
-    if let Some(index) = got.found? {
-        return Err(format!(
-            "the reserve holds a copy of MapLeaf 1 at index {index}, where W made none"
-        ));
-    }
-    got.r_w
-        .ok_or("W did not run")??
-        .map_err(|e| format!("W's first touch: {e}"))?;
     let root = got.r_c?.map_err(|e| format!("C's checkpoint: {e}"))?;
     check_image(&file, root, &oracle, 1, &pool, 2)?;
     if pool.poison().class().is_some() {
