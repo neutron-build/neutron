@@ -2,9 +2,10 @@
 //! docs/C-2-binder.md §5.1, §5.2; risk tier R, PLAN-v3 §7.7.2).
 //!
 //! Invariants owned:
-//! - **P1** — the record is built from the bound statement alone, for no
-//!   role in particular (§5.1, PG17 `RTEPermissionInfo`):
-//!   [`crate::privileges::record`] makes no catalog call and consults no
+//! - **P1** — the record is built from the bound statement and the
+//!   catalog's rows, for no role in particular (§5.1, PG17 `RTEPermissionInfo`):
+//!   [`crate::privileges::record`] makes no `privilege` or `usage` call and
+//!   consults no
 //!   role, so the record holds no role's verdict (§5.3).
 //! - **P2** — the check reads the role it is given and nothing else:
 //!   [`crate::privileges::check`] asks the catalog's `privilege` for that
@@ -26,18 +27,21 @@
 //! The record holds every function the statement calls, where PG17 checks
 //! EXECUTE only on the calls left in its plan (§8 O-8): stricter than PG17,
 //! as the doc says, since the record is made at binding, before any plan.
-//! Operators the engine uses without writing them (ORDER BY's, GROUP BY's,
-//! DISTINCT's, the arbiter index's) are not recorded: PG17 does not check
-//! them (verdict C-2-SPEC, NIT-1).
+//! It does not hold what PG17 never checks (§5.1, §8 O-8): ORDER BY's
+//! ordering, UNION ALL, the ON CONFLICT arbiter's equality, the hash functions
+//! of a hashed grouping or subquery, the input of an unknown constant, or the
+//! output of a value to the client (card C-2h, draft 4).
 
 use std::collections::{BTreeSet, HashSet};
 
-use crate::catalog::{Catalog, CatalogId, FuncRef, Object, Privilege};
+use crate::catalog::{AccessMethod, Catalog, CatalogId, FuncRef, Object, Privilege};
 use crate::error::BindError;
 use crate::statement::{
-    BoundQuery, BoundStatement, ConflictAction, Expr, Head, Join, RteKind, SetExpr, StatementKind,
-    UsingCopy, push_query_roots,
+    Assignment, BoundQuery, BoundSelect, BoundStatement, CastMethod, ConflictAction, Expr, Head,
+    Join, OpHead, Quantifier, RteKind, SetExpr, SetOperator, StatementKind, UsingCopy,
+    push_query_roots,
 };
+use crate::types;
 
 /// One relation's privileges with their column sets (§5.1): what a bound
 /// statement needs on the relation, for no role in particular.
@@ -49,8 +53,9 @@ pub struct RelationPrivs {
     /// what a 42501 names (`permission denied for table %s`, §5.2).
     pub name: String,
     /// The attribute number of every column of the relation, in order, as
-    /// the range table holds them: the record reads no catalog. An empty set
-    /// of a privilege is checked against these (§5.2).
+    /// the range table holds them: the record reads the catalog and no role
+    /// (card C-2h, D-1). An empty set of a privilege is checked against
+    /// these (§5.2).
     pub columns: Vec<u16>,
     /// SELECT: `None` when the statement needs none, `Some(set)` when it
     /// needs it on these columns. The set is empty for a relation the
@@ -77,13 +82,22 @@ pub struct PrivRecord {
     /// Each function the statement calls, once each by id: a function call's
     /// function, an operator call's implementing function (a USING or
     /// NATURAL join's equality included), and a cast's function when its
-    /// `pg_cast` row has one, a length coercion's included. In order of
-    /// first use, as [`BoundStatement::for_each_expr`] visits the statement.
+    /// `pg_cast` row has one, a length coercion's included; the functions of
+    /// a conversion by I/O and of an SQL body's calls (rule h); the equality
+    /// functions of GROUP BY, of an aggregate's DISTINCT, of DISTINCT and of
+    /// the set operations, and of a subquery's side, and the hash function of
+    /// a list PG17 may hash (rules h and i); the calls of the CHECK
+    /// constraints, defaults and generated columns the statement reaches
+    /// (rule j); and the members, procedures and `=` negators of the type
+    /// families touching the compared types, with every operator call's
+    /// negator (rule k; card C-2h). In order of first use, as
+    /// [`BoundStatement::for_each_expr`] visits the statement, then in the
+    /// order §5.1 gives the rest.
     pub functions: Vec<FuncRef>,
 }
 
-/// The record of a bound statement (§5.1; P1): a pure function of the
-/// statement, with no catalog call and no role.
+/// The record of a bound statement (§5.1; P1): a function of the statement and
+/// of the catalog's rows, with no `privilege` or `usage` call and no role.
 ///
 /// The rules of §5.1, in the card's order:
 /// - **a.** every relation the statement scans (a FROM item, a join input, a
@@ -106,7 +120,23 @@ pub struct PrivRecord {
 ///   as for DO UPDATE, and DO UPDATE's SET adds to UPDATE (its reads are
 ///   rule b's);
 /// - **g.** every function the statement calls, once, in order of first use.
-pub fn record(statement: &BoundStatement) -> PrivRecord {
+/// - **h.** the walk: in [`BoundStatement::for_each_expr`]'s order, at each
+///   node the functions of its conversion by I/O, its called function, the
+///   equality and hash of a list PG17 may hash, the equality of a subquery's
+///   side, and its function's body's calls, whose operator and bool-function
+///   argument types, with the node's, are the closure's types (card C-2h).
+/// - **i.** the equalities, query by query after the walk: of each GROUP BY
+///   item, of each argument of an aggregate's DISTINCT over two or more
+///   arguments, of each output column of a SELECT DISTINCT and of each
+///   output column of a set operation step that is not UNION ALL.
+/// - **j.** the calls of each relation's CHECK constraints, of the defaults
+///   a written row takes and of its stored generated columns, for each
+///   relation entry in range-table order, read from the catalog.
+/// - **k.** the type-family closure over the types the walk and rule j
+///   gathered: each type's families' class input types, then every member,
+///   procedure and `=` negator of each family over every ordered pair of the
+///   set, then each operator call's negator.
+pub fn record(statement: &BoundStatement, catalog: &dyn Catalog) -> PrivRecord {
     let mut record = PrivRecord::default();
     // Where each range-table entry's record is, when the entry is a relation.
     let mut by_rte: Vec<Option<usize>> = vec![None; statement.range_table.len()];
@@ -218,19 +248,1160 @@ pub fn record(statement: &BoundStatement) -> PrivRecord {
             }
         }
     });
-    // Rule g: every function the statement calls, once each, in order of
-    // first use. A USING or NATURAL join's equalities are the joins'
-    // expressions, with their arguments' casts, and a merged column's
-    // conversion is a cast node where the column is read (§2.4).
-    statement.for_each_expr(&mut |expr| {
-        let Some(function) = called_function(&expr.head) else {
+    // Rules g to k (card C-2h, D-5): one walk, in `for_each_expr`'s order,
+    // records every function the statement calls and gathers what the other
+    // rules read; then the equalities (rule i), the catalog's expressions
+    // (rule j) and the type-family closure (rule k), each in §5.1's order.
+    // A USING or NATURAL join's equalities are the joins' expressions, with
+    // their arguments' casts, and a merged column's conversion is a cast
+    // node where the column is read (§2.4).
+    Walk {
+        statement,
+        catalog,
+        functions: &mut record.functions,
+        types: Vec::new(),
+        negators: Vec::new(),
+        expanded: Vec::new(),
+    }
+    .run();
+    record
+}
+
+/// What a node's place in the statement is, for rule h (card C-2h, D-8 to D-10).
+#[derive(Debug, Clone, Copy, Default)]
+struct Place {
+    /// The written level of the clause the node is in: the level of the
+    /// SELECT whose clause holds it (D-9), when it has one.
+    level: Option<usize>,
+    /// Whether the node stands in a qual: below a WHERE, ON or HAVING root
+    /// through AND, OR, NOT and the four boolean IS tests alone (D-10).
+    in_qual: bool,
+    /// The level of the SELECT whose WHERE holds the node as a top-level
+    /// AND-term, inside an IN, `= ANY` or EXISTS subquery (D-8's second half).
+    side: Option<usize>,
+    /// Whether the node is among a body's calls: no list and no subquery
+    /// side is judged there (D-12).
+    in_body: bool,
+    /// Whether the node is the OR of a NOT IN list, judged already at its NOT.
+    judged: bool,
+    /// Whether the node is in one of the catalog's expressions (rule j): the
+    /// closure's step 4 reads the statement's operator calls alone.
+    cataloged: bool,
+}
+
+/// The state rules g to k share: the statement, the catalog it reads, the
+/// record's functions, and what the walk gathers for rule k.
+struct Walk<'a> {
+    statement: &'a BoundStatement,
+    catalog: &'a dyn Catalog,
+    /// The record's functions, each once by id.
+    functions: &'a mut Vec<FuncRef>,
+    /// The closure's step 1: the types compared, called or standing as a
+    /// bool qual, in first-met order.
+    types: Vec<u32>,
+    /// The closure's step 4: each operator call's negator, in the walk's order.
+    negators: Vec<FuncRef>,
+    /// The functions whose body the record expanded, once each (D-12).
+    expanded: Vec<CatalogId>,
+}
+
+impl Walk<'_> {
+    /// Rules g to k, in §5.1's order (card C-2h, D-5): the statement's walk,
+    /// the equalities, the three bullets' calls, then the closure.
+    fn run(&mut self) {
+        self.walk_statement();
+        self.equalities();
+        self.catalog_expressions();
+        self.closure();
+    }
+
+    /// Rule h over the statement, as [`BoundStatement::for_each_expr`] visits
+    /// it: the query, then `where_clause`, `returning`, an UPDATE's
+    /// assignments, DO UPDATE's assignments and `where_clause`, the DML joins'
+    /// ON and USING comparisons, then each FROM subquery by range-table order.
+    fn walk_statement(&mut self) {
+        let statement = self.statement;
+        // An UPDATE's or DELETE's own clauses and a DML join's ON or USING
+        // are written in the target entry's level (D-9).
+        let target = Place {
+            level: dml_target(statement)
+                .and_then(|rte| statement.range_table.get(rte))
+                .map(|entry| entry.level),
+            ..Place::default()
+        };
+        if let Some(query) = &statement.query {
+            self.query(query, false, false);
+        }
+        if let Some(expr) = &statement.where_clause {
+            self.tree(
+                expr,
+                Place {
+                    in_qual: true,
+                    ..target
+                },
+            );
+        }
+        for item in &statement.returning {
+            self.tree(&item.expr, target);
+        }
+        if let Some(update) = &statement.update {
+            for assignment in &update.assignments {
+                self.tree(&assignment.value, target);
+            }
+        }
+        if let Some(conflict) = statement
+            .insert
+            .as_ref()
+            .and_then(|insert| insert.conflict.as_ref())
+            && let ConflictAction::DoUpdate {
+                assignments,
+                where_clause,
+            } = &conflict.action
+        {
+            for assignment in assignments {
+                self.tree(&assignment.value, target);
+            }
+            if let Some(expr) = where_clause {
+                self.tree(
+                    expr,
+                    Place {
+                        in_qual: true,
+                        ..target
+                    },
+                );
+            }
+        }
+        for join in statement.dml_joins() {
+            if let Some(on) = &join.on {
+                self.tree(
+                    on,
+                    Place {
+                        in_qual: true,
+                        ..target
+                    },
+                );
+            }
+            for comparison in &join.using {
+                self.tree(comparison, target);
+            }
+        }
+        for entry in &statement.range_table {
+            if let RteKind::Subquery { query } = &entry.kind {
+                self.query(query, false, false);
+            }
+        }
+    }
+
+    /// A query's expressions, as [`push_query_roots`] orders them: the body's,
+    /// then ORDER BY, LIMIT and OFFSET. `side` says the query is the subquery
+    /// of an IN, `= ANY` or EXISTS node, whose top-level SELECTs' WHEREs
+    /// judge a comparison with the enclosing query (D-8); `in_body`, that the
+    /// query is written in a body's calls (D-12).
+    fn query(&mut self, query: &BoundQuery, side: bool, in_body: bool) {
+        let mut roots: Vec<(&Expr, Place)> = Vec::new();
+        collect_body_roots(&query.body, side, in_body, &mut roots);
+        // The query's own clauses, over its body: of the SELECT's level when
+        // the body is that SELECT, else (a set operation, a VALUES list or a
+        // parenthesized query) of the output references when it has one (D-9).
+        let select = the_select(&query.body).map(|select| select.level);
+        let over = Place {
+            level: select,
+            in_body,
+            ..Place::default()
+        };
+        for key in &query.order_by {
+            let level = select.or_else(|| output_ref_level(&key.expr));
+            roots.push((&key.expr, Place { level, ..over }));
+        }
+        for expr in query.limit.iter().chain(query.offset.iter()) {
+            let level = select.or_else(|| output_ref_level(expr));
+            roots.push((expr, Place { level, ..over }));
+        }
+        for (root, place) in roots {
+            self.tree(root, place);
+        }
+    }
+
+    /// An expression and every node below it, each once, parent before
+    /// children, a node's additions before its subqueries', which are before
+    /// its children's (D-5). By iteration over the chain (B6); the recursion
+    /// follows a query's nesting alone.
+    fn tree(&mut self, root: &Expr, place: Place) {
+        let mut stack = vec![(root, place)];
+        while let Some((node, place)) = stack.pop() {
+            let children = self.node(node, place);
+            // The node's subqueries, right after it.
+            for subquery in &node.subqueries {
+                self.query(&subquery.query, subquery_side(node), place.in_body);
+            }
+            for arg in node.args.iter().rev() {
+                stack.push((arg, children));
+            }
+        }
+    }
+
+    /// One node (rule h, D-5): its conversion by I/O's functions (Q-2), its
+    /// called function (rule g), the equality and hash of a list PG17 may
+    /// hash (T-7), the equality of a subquery's side (F1), its function's
+    /// body's calls (D-12), and its types for the closure's step 1 (D-10).
+    /// Returns the place of its children.
+    fn node(&mut self, node: &Expr, place: Place) -> Place {
+        // Q-2 (D-13): a conversion by I/O records the source type's output
+        // function, then the target type's input function; between two array
+        // types, the element types' functions.
+        if let Head::Cast(cast) = &node.head {
+            let pair = match &cast.method {
+                CastMethod::Io => Some((node.args[0].ty.oid, node.ty.oid)),
+                CastMethod::ArrayElement(inner) if **inner == CastMethod::Io => Some((
+                    types::array_element(node.args[0].ty.oid).unwrap_or_default(),
+                    types::array_element(node.ty.oid).unwrap_or_default(),
+                )),
+                _ => None,
+            };
+            if let Some((source, target)) = pair {
+                if let Some(output) = self.catalog.type_of(source).and_then(|t| t.output) {
+                    self.push(output);
+                }
+                if let Some(input) = self.catalog.type_of(target).and_then(|t| t.input) {
+                    self.push(input);
+                }
+            }
+        }
+        // Rule g: the function the node calls.
+        let called = called_function(&node.head).cloned();
+        if let Some(function) = &called {
+            self.push(function.clone());
+        }
+        // T-7 (D-9) and F1 (D-8) are not judged inside a body's calls (D-12).
+        let judged = !place.in_body && self.hashed_list(node, place);
+        if !place.in_body {
+            self.subquery_side_equality(node, place);
+        }
+        // Step 4's negator, in the walk's order: the statement's calls alone.
+        if !place.in_body
+            && !place.cataloged
+            && let Some(negator) = op_head(&node.head).and_then(|op| op.negator.clone())
+        {
+            self.negators.push(negator);
+        }
+        // Step 1's types (D-10): the node's own before its body's calls'.
+        self.node_types(node, place);
+        // The node's function's body's calls (D-12), depth first: each call
+        // node as a node of the statement, after the node's own additions.
+        if let Some(function) = &called {
+            self.body_calls(function.id);
+        }
+        // The children's place: a qual through AND, OR, NOT and the four
+        // boolean IS tests alone; a subquery's side through AND alone; the
+        // OR of a NOT IN list, judged at its NOT, is not judged again.
+        Place {
+            in_qual: place.in_qual && carries_qual(&node.head),
+            side: if matches!(node.head, Head::And) {
+                place.side
+            } else {
+                None
+            },
+            in_body: place.in_body,
+            level: place.level,
+            judged,
+            cataloged: place.cataloged,
+        }
+    }
+
+    /// T-7 (card C-2h, D-9): the equality and hash functions of a list PG17
+    /// may compare through a hash table, after the node's own function. An IN
+    /// list is the OR of its comparisons, a NOT IN list that OR under a NOT
+    /// (judged at the NOT, which adds the negator's function first); an `= ANY`
+    /// or `= SOME` over an array, and a `<> ALL` over one, qualify when the
+    /// operator's two input types are one type that is not an array type and
+    /// the array is neither a table's own column nor a short `ARRAY[…]`.
+    /// Returns whether the node is the NOT of a list judged here.
+    fn hashed_list(&mut self, node: &Expr, place: Place) -> bool {
+        if place.judged {
+            return false;
+        }
+        match &node.head {
+            Head::Not if matches!(node.args.as_slice(), [arg] if matches!(arg.head, Head::Or)) => {
+                let Some((r#type, negator)) = self.in_list(&node.args[0], place.level) else {
+                    return false;
+                };
+                if let Some(negator) = negator.cloned() {
+                    self.push(negator);
+                }
+                self.push_equality(r#type);
+                self.push_hash(r#type);
+                true
+            }
+            Head::Or => {
+                if let Some((r#type, _)) = self.in_list(node, place.level) {
+                    self.push_equality(r#type);
+                    self.push_hash(r#type);
+                }
+                false
+            }
+            Head::Quantified { quantifier, op }
+                if node.args.len() == 2 && node.subqueries.is_empty() =>
+            {
+                let hashed = matches!(
+                    (quantifier, op.operator.as_str()),
+                    (Quantifier::Any, "=") | (Quantifier::All, "<>")
+                );
+                let element = types::array_element(node.args[1].ty.oid);
+                if hashed
+                    && let Some(element) = element
+                    && element == node.args[0].ty.oid
+                    && types::array_element(element).is_none()
+                    && !self.exempt_array(&node.args[1])
+                {
+                    self.push_equality(element);
+                    self.push_hash(element);
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    /// An IN list's type and its comparisons' negator's function (D-9), when
+    /// the list qualifies: every comparison resolved to the one `=` operator,
+    /// its two input types are one type that is not an array type, and 9 or
+    /// more elements refer to no column of the list's own query, NULLs and
+    /// repeats counted. The elements are each comparison's right operand.
+    fn in_list<'a>(
+        &self,
+        or: &'a Expr,
+        level: Option<usize>,
+    ) -> Option<(u32, Option<&'a FuncRef>)> {
+        if !matches!(or.head, Head::Or) {
+            return None;
+        }
+        let mut first: Option<(&OpHead, u32, u32)> = None;
+        let mut free = 0usize;
+        for comparison in &or.args {
+            let Head::Op(op) = &comparison.head else {
+                return None;
+            };
+            if op.operator != "=" || comparison.args.len() != 2 {
+                return None;
+            }
+            let types = (comparison.args[0].ty.oid, comparison.args[1].ty.oid);
+            match first {
+                None => first = Some((op, types.0, types.1)),
+                Some((head, left, right)) => {
+                    if head.id != op.id || (left, right) != types {
+                        return None;
+                    }
+                }
+            }
+            if !refers_to_level(&comparison.args[1], level) {
+                free += 1;
+            }
+        }
+        let (_, left, right) = first?;
+        if left != right || types::array_element(left).is_some() || free < 9 {
+            return None;
+        }
+        first.map(|(op, _, _)| (left, op.negator.as_ref()))
+    }
+
+    /// Whether an `= ANY`, `= SOME` or `<> ALL` operand's array is exempt
+    /// from the hash function (D-9): a table's own column, read directly,
+    /// through FROM-subquery output columns that are that column, or through
+    /// a join's column read from a copy that is; or an `ARRAY[…]` of fewer
+    /// than 9 elements of a type that is not an array type. The cast nodes
+    /// over the array are skipped, a length coercion's among them.
+    fn exempt_array(&self, array: &Expr) -> bool {
+        let mut node = array;
+        while matches!(node.head, Head::Cast(_) | Head::LengthCoercion { .. })
+            && let [arg] = node.args.as_slice()
+        {
+            node = arg;
+        }
+        match &node.head {
+            Head::Array => {
+                node.args.len() < 9
+                    && node
+                        .args
+                        .first()
+                        .is_none_or(|first| types::array_element(first.ty.oid).is_none())
+            }
+            Head::Column {
+                rte, attno, name, ..
+            } => self.own_column(*rte, *attno, name),
+            _ => false,
+        }
+    }
+
+    /// Whether the column `attno` (named `name`) of the entry `rte` is a
+    /// table's own column (D-9): the entry is a relation; or a FROM subquery
+    /// whose output column there is that column; or a join whose column, at
+    /// that attribute number, is read from a copy that is.
+    fn own_column(&self, rte: usize, attno: u16, name: &str) -> bool {
+        match self.statement.range_table.get(rte).map(|entry| &entry.kind) {
+            Some(RteKind::Relation { .. }) => true,
+            Some(RteKind::Subquery { query }) => match select_item_at(&query.body, attno) {
+                Some(Expr {
+                    head:
+                        Head::Column {
+                            rte,
+                            attno: inner,
+                            name: inner_name,
+                            ..
+                        },
+                    ..
+                }) => self.own_column(*rte, *inner, inner_name),
+                _ => false,
+            },
+            Some(RteKind::Join { .. }) => self.statement.range_table[rte]
+                .columns
+                .iter()
+                .find(|column| column.attno == attno && column.name == name)
+                .and_then(|column| column.source)
+                .is_some_and(|source| self.own_column(source, attno, name)),
+            _ => false,
+        }
+    }
+
+    /// F1 (card C-2h, D-8): the equality of the subquery's side of an IN,
+    /// NOT IN, `= ANY` or `= SOME` subquery, after the node's own function;
+    /// and, inside such a subquery and inside an EXISTS subquery, the
+    /// equality of the own side of a top-level AND-term of the top-level
+    /// SELECT's WHERE that compares the subquery's own columns with the
+    /// enclosing query's, after that comparison's own function.
+    fn subquery_side_equality(&mut self, node: &Expr, place: Place) {
+        match &node.head {
+            Head::InSubquery { op, .. } | Head::Quantified { op, .. } if op.operator == "=" => {
+                if let Some(output) = node
+                    .subqueries
+                    .first()
+                    .and_then(|subquery| subquery.outputs.first())
+                {
+                    self.push_equality(output.r#type.oid);
+                }
+            }
+            _ => {}
+        }
+        let Some(level) = place.side else {
             return;
         };
-        if !record.functions.iter().any(|f| f.id == function.id) {
-            record.functions.push(function.clone());
+        let Head::Op(op) = &node.head else {
+            return;
+        };
+        if op.operator != "=" || node.args.len() != 2 {
+            return;
+        }
+        let own = |arg: &Expr| {
+            let mut own = 0usize;
+            let mut other = 0usize;
+            for_each_column(arg, &mut |column| {
+                if column.var_level == level {
+                    own += 1;
+                } else {
+                    other += 1;
+                }
+            });
+            match (own, other) {
+                (0, _) => 0,
+                (_, 0) => 1,
+                _ => 2,
+            }
+        };
+        let (left, right) = (own(&node.args[0]), own(&node.args[1]));
+        let side = match (left, right) {
+            (1, 2) => Some(&node.args[0]),
+            (2, 1) => Some(&node.args[1]),
+            _ => None,
+        };
+        if let Some(side) = side {
+            self.push_equality(side.ty.oid);
+        }
+    }
+
+    /// The calls of the body of the function `id` (card C-2h, D-12), once per
+    /// record whatever times its function is called: each call node as a node
+    /// of the statement at the function's place, among a body's calls, where
+    /// no list and no subquery side is judged; their own bodies follow them,
+    /// depth first.
+    fn body_calls(&mut self, id: CatalogId) {
+        if self.expanded.contains(&id) {
+            return;
+        }
+        let body = self.catalog.function_body(id);
+        if body.is_empty() {
+            return;
+        }
+        self.expanded.push(id);
+        for call in &body {
+            self.tree(
+                call,
+                Place {
+                    in_body: true,
+                    ..Place::default()
+                },
+            );
+        }
+    }
+
+    /// The node's types for the closure's step 1 (card C-2h, D-10): the
+    /// argument types, as bound, of an operator call (an ANY or ALL over an
+    /// array adding its element type, over a subquery its output type, as an
+    /// IN subquery does); the argument types of a function call that returns
+    /// bool; and bool where a bool expression that is no call stands as a qual.
+    fn node_types(&mut self, node: &Expr, place: Place) {
+        let types_in: Vec<u32> = match &node.head {
+            Head::Op(_) | Head::IsDistinctFrom { .. } | Head::Nullif { .. } => {
+                node.args.iter().map(|arg| arg.ty.oid).collect()
+            }
+            Head::Func(_) if node.ty.oid == types::BOOL => {
+                node.args.iter().map(|arg| arg.ty.oid).collect()
+            }
+            Head::Quantified { .. } => {
+                let mut types_in = vec![node.args[0].ty.oid];
+                match (node.subqueries.first(), node.args.get(1)) {
+                    (Some(subquery), _) => {
+                        if let Some(output) = subquery.outputs.first() {
+                            types_in.push(output.r#type.oid);
+                        }
+                    }
+                    (None, Some(array)) => types_in.extend(types::array_element(array.ty.oid)),
+                    (None, None) => {}
+                }
+                types_in
+            }
+            Head::InSubquery { .. } => {
+                let mut types_in = vec![node.args[0].ty.oid];
+                if let Some(output) = node
+                    .subqueries
+                    .first()
+                    .and_then(|subquery| subquery.outputs.first())
+                {
+                    types_in.push(output.r#type.oid);
+                }
+                types_in
+            }
+            _ if node.ty.oid == types::BOOL && place.in_qual && stands_as_qual(&node.head) => {
+                vec![types::BOOL]
+            }
+            _ => Vec::new(),
+        };
+        for r#type in types_in {
+            if !self.types.contains(&r#type) {
+                self.types.push(r#type);
+            }
+        }
+    }
+
+    /// Rule i (card C-2h, D-6, D-7): the equalities, query by query in
+    /// `for_each_expr`'s order, after the walk: the statement's query with
+    /// the queries inside it, then the DML clauses' subqueries, then each FROM
+    /// subquery by range-table order.
+    fn equalities(&mut self) {
+        let statement = self.statement;
+        if let Some(query) = &statement.query {
+            self.query_equalities(query);
+        }
+        let mut roots: Vec<&Expr> = Vec::new();
+        if let Some(expr) = &statement.where_clause {
+            roots.push(expr);
+        }
+        roots.extend(statement.returning.iter().map(|item| &item.expr));
+        if let Some(update) = &statement.update {
+            roots.extend(update.assignments.iter().map(|a| &a.value));
+        }
+        if let Some(conflict) = statement
+            .insert
+            .as_ref()
+            .and_then(|insert| insert.conflict.as_ref())
+            && let ConflictAction::DoUpdate {
+                assignments,
+                where_clause,
+            } = &conflict.action
+        {
+            roots.extend(assignments.iter().map(|a| &a.value));
+            roots.extend(where_clause.iter());
+        }
+        for join in statement.dml_joins() {
+            roots.extend(join.on.iter());
+            roots.extend(join.using.iter());
+        }
+        for root in roots {
+            let mut subqueries: Vec<&BoundQuery> = Vec::new();
+            for_each_node(root, &mut |node| {
+                subqueries.extend(
+                    node.subqueries
+                        .iter()
+                        .map(|subquery| subquery.query.as_ref()),
+                );
+            });
+            for subquery in subqueries {
+                self.query_equalities(subquery);
+            }
+        }
+        for entry in &statement.range_table {
+            if let RteKind::Subquery { query } = &entry.kind {
+                self.query_equalities(query);
+            }
+        }
+    }
+
+    /// One query's equalities: its body's, then the expression subqueries of
+    /// its roots, in `push_query_roots`' order.
+    fn query_equalities(&mut self, query: &BoundQuery) {
+        self.body_equalities(&query.body, Some(query));
+        let mut roots = Vec::new();
+        push_query_roots(query, &mut roots);
+        for root in roots {
+            let mut subqueries: Vec<&BoundQuery> = Vec::new();
+            for_each_node(root, &mut |node| {
+                subqueries.extend(
+                    node.subqueries
+                        .iter()
+                        .map(|subquery| subquery.query.as_ref()),
+                );
+            });
+            for subquery in subqueries {
+                self.query_equalities(subquery);
+            }
+        }
+    }
+
+    /// A body's equalities: a SELECT's (its GROUP BY items, its DISTINCT
+    /// aggregates' arguments, its DISTINCT's output columns); a parenthesized
+    /// query's own; a set operation's operands' from left to right, each step
+    /// then the equality of its common types unless it is UNION ALL alone;
+    /// nothing
+    /// of a VALUES list, whose rows' subqueries are the holding query's roots'.
+    fn body_equalities(&mut self, body: &SetExpr, query: Option<&BoundQuery>) {
+        match body {
+            SetExpr::Select(select) => self.select_equalities(select, query),
+            SetExpr::Values(_) => {}
+            SetExpr::Query(query) => self.query_equalities(query),
+            SetExpr::SetOperation { first, rest } => {
+                self.body_equalities(first, None);
+                for step in rest {
+                    self.body_equalities(&step.right, None);
+                    // UNION ALL alone is excepted: INTERSECT ALL and EXCEPT ALL
+                    // are not (§5.1: "with ALL or without, UNION ALL excepted").
+                    let union_all = matches!(step.operator, SetOperator::Union) && step.all;
+                    if !union_all {
+                        for r#type in &step.common_types {
+                            self.push_equality(r#type.oid);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A SELECT's equalities (D-6, D-7): each GROUP BY item's type; then each
+    /// argument's type of the SELECT's aggregates written with DISTINCT over
+    /// two or more arguments, in the walk's order over the SELECT's roots and
+    /// their subqueries; then each output column's type, when DISTINCT.
+    fn select_equalities(&mut self, select: &BoundSelect, query: Option<&BoundQuery>) {
+        for item in &select.group_by {
+            self.push_equality(item.ty.oid);
+        }
+        let mut roots = Vec::new();
+        match query {
+            Some(query) => push_query_roots(query, &mut roots),
+            None => push_select_roots(select, &mut roots),
+        }
+        for root in roots {
+            // The walk's order over the SELECT's roots and their subqueries.
+            for_each_with_subqueries(root, &mut |node| {
+                if let Head::Func(call) = &node.head
+                    && call.aggregate
+                    && call.distinct
+                    && node.args.len() >= 2
+                    && call.level == select.level
+                {
+                    for arg in &node.args {
+                        self.push_equality(arg.ty.oid);
+                    }
+                }
+            });
+        }
+        if select.distinct {
+            for output in &select.outputs {
+                self.push_equality(output.r#type.oid);
+            }
+        }
+    }
+
+    /// Rule j (card C-2h, D-11, D-15): for each relation entry in range-table
+    /// order, read from the catalog, its CHECK constraints, then the defaults
+    /// the statement makes the row take, then its stored generated columns,
+    /// each in catalog order; each expression is walked by rule h, a CHECK
+    /// standing as a qual, and none of their columns is a read (rule b does
+    /// not run on them).
+    fn catalog_expressions(&mut self) {
+        let statement = self.statement;
+        let target = dml_target(statement);
+        for (rte, entry) in statement.range_table.iter().enumerate() {
+            let RteKind::Relation {
+                id, schema, name, ..
+            } = &entry.kind
+            else {
+                continue;
+            };
+            let Some(relation) = self
+                .catalog
+                .namespace(schema)
+                .and_then(|schema| self.catalog.relation(schema, name))
+            else {
+                continue;
+            };
+            if relation.id != *id {
+                continue;
+            }
+            let cataloged = Place {
+                cataloged: true,
+                ..Place::default()
+            };
+            for check in &relation.checks {
+                self.tree(
+                    check,
+                    Place {
+                        in_qual: true,
+                        ..cataloged
+                    },
+                );
+            }
+            // Only the DML target's row is written (D-11): DELETE writes none.
+            if Some(rte) == target {
+                for column in &relation.columns {
+                    if self.takes_default(column.attno)
+                        && let Some(default) = &column.default
+                    {
+                        self.tree(default, cataloged);
+                    }
+                }
+                if !matches!(statement.kind, StatementKind::Delete) {
+                    for column in &relation.columns {
+                        if let Some(generated) = &column.generated {
+                            self.tree(generated, cataloged);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Whether the statement makes the target's column `attno` take its
+    /// default (D-11): an INSERT's columns omitted from its column list, and
+    /// every column with DEFAULT VALUES; a column whose VALUES row item is
+    /// DEFAULT; an UPDATE's or DO UPDATE's assignment written DEFAULT.
+    fn takes_default(&self, attno: u16) -> bool {
+        let statement = self.statement;
+        if let Some(insert) = &statement.insert {
+            if insert.default_values {
+                return true;
+            }
+            if !insert.columns.contains(&attno) {
+                return true;
+            }
+            if let Some(query) = &statement.query
+                && let SetExpr::Values(values) = &query.body
+            {
+                for row in &values.rows {
+                    if let Some(expr) = row
+                        .iter()
+                        .zip(&insert.columns)
+                        .find(|(_, column)| **column == attno)
+                        .map(|(expr, _)| expr)
+                        && matches!(expr.head, Head::Default)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        let mut assignments: Vec<&Assignment> = Vec::new();
+        if let Some(update) = &statement.update {
+            assignments.extend(update.assignments.iter());
+        }
+        if let Some(conflict) = statement
+            .insert
+            .as_ref()
+            .and_then(|insert| insert.conflict.as_ref())
+            && let ConflictAction::DoUpdate {
+                assignments: conflict_assignments,
+                ..
+            } = &conflict.action
+        {
+            assignments.extend(conflict_assignments.iter());
+        }
+        assignments.into_iter().any(|assignment| {
+            assignment.attno == attno && matches!(assignment.value.head, Head::Default)
+        })
+    }
+
+    /// Rule k (card C-2h, D-10): the type-family closure over the types the
+    /// walk and rule j gathered, in first-met order. Step 2 adds each type's
+    /// families' class input types, once, after every first-met type; step 3
+    /// takes each type's families in `type_families`' order, btree before
+    /// hash, each family once, and over every ordered pair of the final set
+    /// its members by strategy, its procedures by number, and the negator of
+    /// its `=` member; step 4 takes each operator call's negator in the
+    /// walk's order. Each function once by id.
+    fn closure(&mut self) {
+        let mut set = self.types.clone();
+        for r#type in self.types.clone() {
+            for family in self.catalog.type_families(r#type) {
+                for input in family.class_inputs {
+                    if !set.contains(&input) {
+                        set.push(input);
+                    }
+                }
+            }
+        }
+        let mut families_done: Vec<u64> = Vec::new();
+        for r#type in &set {
+            let mut families = self.catalog.type_families(*r#type);
+            families.sort_by_key(|family| family.method == AccessMethod::Hash);
+            for family in families {
+                if families_done.contains(&family.id.0) {
+                    continue;
+                }
+                families_done.push(family.id.0);
+                let equality = match family.method {
+                    AccessMethod::Btree => 3,
+                    AccessMethod::Hash => 1,
+                };
+                for left in &set {
+                    for right in &set {
+                        let members = self.catalog.family_operators(family.id, *left, *right);
+                        for member in &members {
+                            self.push(member.function.clone());
+                        }
+                        for proc in self.catalog.family_procs(family.id, *left, *right) {
+                            self.push(proc.function);
+                        }
+                        for member in members.iter().filter(|member| member.strategy == equality) {
+                            if let Some(negator) = &member.negator {
+                                self.push(negator.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for negator in std::mem::take(&mut self.negators) {
+            self.push(negator);
+        }
+    }
+
+    /// Add a function to the record, once by id: the first place wins.
+    fn push(&mut self, function: FuncRef) {
+        if !self.functions.iter().any(|f| f.id == function.id) {
+            self.functions.push(function);
+        }
+    }
+
+    /// The equality function (§1.2) of the type, when the catalog's row has one.
+    fn push_equality(&mut self, r#type: u32) {
+        if let Some(equality) = self.catalog.type_of(r#type).and_then(|t| t.equality) {
+            self.push(equality);
+        }
+    }
+
+    /// The default hash function (§1.2) of the type, when the catalog's row has one.
+    fn push_hash(&mut self, r#type: u32) {
+        if let Some(hash) = self.catalog.type_of(r#type).and_then(|t| t.hash) {
+            self.push(hash);
+        }
+    }
+}
+
+/// The operator of a node that goes through one: an operator call, IS
+/// DISTINCT FROM, IN a subquery and ANY or ALL; `None` for every other node.
+fn op_head(head: &Head) -> Option<&OpHead> {
+    match head {
+        Head::Op(op)
+        | Head::IsDistinctFrom { operator: op, .. }
+        | Head::InSubquery { op, .. }
+        | Head::Quantified { op, .. } => Some(op),
+        _ => None,
+    }
+}
+
+/// Whether a node carries a qual down to its children: AND, OR, NOT and the
+/// four boolean IS tests (§5.1's step 1).
+fn carries_qual(head: &Head) -> bool {
+    match head {
+        Head::And | Head::Or | Head::Not => true,
+        Head::Is(test) => matches!(
+            test,
+            crate::statement::IsTest::True
+                | crate::statement::IsTest::NotTrue
+                | crate::statement::IsTest::False
+                | crate::statement::IsTest::NotFalse
+        ),
+        _ => false,
+    }
+}
+
+/// Whether a bool node of this kind stands as a qual (§5.1's step 1): a
+/// column or another bool expression that is no operator call and no function
+/// call, the connectives aside.
+fn stands_as_qual(head: &Head) -> bool {
+    matches!(
+        head,
+        Head::Column { .. }
+            | Head::Const { .. }
+            | Head::Param { .. }
+            | Head::Case { .. }
+            | Head::Coalesce
+            | Head::Greatest
+            | Head::Least
+            | Head::Cast(_)
+            | Head::Exists { .. }
+            | Head::ScalarSubquery
+    )
+}
+
+/// Whether the node is one whose subquery's top-level WHEREs judge a
+/// comparison with the enclosing query (D-8): IN, `= ANY` and `= SOME` over
+/// a subquery, and EXISTS.
+fn subquery_side(node: &Expr) -> bool {
+    match &node.head {
+        Head::Exists { .. } => true,
+        Head::InSubquery { op, .. } | Head::Quantified { op, .. } => op.operator == "=",
+        _ => false,
+    }
+}
+
+/// The one SELECT a body is, through the parentheses of nested queries;
+/// `None` for a VALUES list and for a set operation.
+fn the_select(body: &SetExpr) -> Option<&BoundSelect> {
+    let mut body = body;
+    loop {
+        match body {
+            SetExpr::Select(select) => return Some(select),
+            SetExpr::Query(query) => body = &query.body,
+            SetExpr::Values(_) | SetExpr::SetOperation { .. } => return None,
+        }
+    }
+}
+
+/// The SELECT's select item at position `attno` (from 1), through parentheses
+/// to the leftmost operand of a set operation; `None` for a VALUES list.
+fn select_item_at(body: &SetExpr, attno: u16) -> Option<&Expr> {
+    let mut body = body;
+    loop {
+        match body {
+            SetExpr::Select(select) => {
+                let index = usize::from(attno.checked_sub(1)?);
+                return select.select_list.get(index).map(|item| &item.expr);
+            }
+            SetExpr::Query(query) => body = &query.body,
+            SetExpr::SetOperation { first, .. } => body = first,
+            SetExpr::Values(_) => return None,
+        }
+    }
+}
+
+/// The level of the output references (`rte == usize::MAX`) in a root, when
+/// it has one (D-9).
+fn output_ref_level(root: &Expr) -> Option<usize> {
+    let mut level = None;
+    root.for_each(&mut |node| {
+        if level.is_none()
+            && let Head::Column { rte, .. } = &node.head
+            && *rte == usize::MAX
+            && node.var_level != Expr::NO_LEVEL
+        {
+            level = Some(node.var_level);
         }
     });
-    record
+    level
+}
+
+/// The roots of a SELECT's own clauses, in [`push_query_roots`]' order inside
+/// the body: WHERE, GROUP BY, HAVING, the select list, its ORDER BY, and each
+/// join's ON and USING comparisons.
+fn push_select_roots<'a>(select: &'a BoundSelect, roots: &mut Vec<&'a Expr>) {
+    if let Some(expr) = &select.where_clause {
+        roots.push(expr);
+    }
+    roots.extend(select.group_by.iter());
+    if let Some(expr) = &select.having {
+        roots.push(expr);
+    }
+    roots.extend(select.select_list.iter().map(|item| &item.expr));
+    roots.extend(select.order_by.iter().map(|key| &key.expr));
+    for item in &select.from {
+        for join in &item.joins {
+            if let Some(on) = &join.on {
+                roots.push(on);
+            }
+            roots.extend(join.using.iter());
+        }
+    }
+}
+
+/// A body's expression roots, as [`BoundStatement::for_each_expr`] visits
+/// them, each with its place (rule h). A SELECT's roots are of its level; its
+/// WHERE stands as a qual, and as the top-level WHERE of a side subquery when
+/// `side` is set, as is each arm's of a set operation.
+fn collect_body_roots<'a>(
+    body: &'a SetExpr,
+    side: bool,
+    in_body: bool,
+    roots: &mut Vec<(&'a Expr, Place)>,
+) {
+    match body {
+        SetExpr::Select(select) => {
+            let place = Place {
+                level: Some(select.level),
+                in_body,
+                ..Place::default()
+            };
+            if let Some(expr) = &select.where_clause {
+                roots.push((
+                    expr,
+                    Place {
+                        in_qual: true,
+                        side: side.then_some(select.level),
+                        ..place
+                    },
+                ));
+            }
+            for item in &select.group_by {
+                roots.push((item, place));
+            }
+            if let Some(expr) = &select.having {
+                roots.push((
+                    expr,
+                    Place {
+                        in_qual: true,
+                        ..place
+                    },
+                ));
+            }
+            roots.extend(select.select_list.iter().map(|item| (&item.expr, place)));
+            for key in &select.order_by {
+                roots.push((&key.expr, place));
+            }
+            for item in &select.from {
+                for join in &item.joins {
+                    if let Some(on) = &join.on {
+                        roots.push((
+                            on,
+                            Place {
+                                in_qual: true,
+                                ..place
+                            },
+                        ));
+                    }
+                    roots.extend(join.using.iter().map(|comparison| (comparison, place)));
+                }
+            }
+        }
+        SetExpr::Values(values) => {
+            for row in &values.rows {
+                for expr in row {
+                    roots.push((
+                        expr,
+                        Place {
+                            level: output_ref_level(expr),
+                            in_body,
+                            ..Place::default()
+                        },
+                    ));
+                }
+            }
+        }
+        SetExpr::Query(query) => collect_query_roots(query, side, in_body, roots),
+        SetExpr::SetOperation { first, rest } => {
+            collect_body_roots(first, side, in_body, roots);
+            for step in rest {
+                collect_body_roots(&step.right, side, in_body, roots);
+            }
+        }
+    }
+}
+
+/// A query's expression roots: its body's, then its ORDER BY, LIMIT and OFFSET
+/// expressions, which are of the SELECT's level when the body is that SELECT,
+/// else of the output references when it has one (D-9).
+fn collect_query_roots<'a>(
+    query: &'a BoundQuery,
+    side: bool,
+    in_body: bool,
+    roots: &mut Vec<(&'a Expr, Place)>,
+) {
+    collect_body_roots(&query.body, side, in_body, roots);
+    let over = Place {
+        level: the_select(&query.body).map(|select| select.level),
+        in_body,
+        ..Place::default()
+    };
+    for key in &query.order_by {
+        roots.push((
+            &key.expr,
+            Place {
+                level: over.level.or_else(|| output_ref_level(&key.expr)),
+                ..over
+            },
+        ));
+    }
+    for expr in query.limit.iter().chain(query.offset.iter()) {
+        roots.push((
+            expr,
+            Place {
+                level: over.level.or_else(|| output_ref_level(expr)),
+                ..over
+            },
+        ));
+    }
+}
+
+/// Visit every node at or below the expression, each once, parent before
+/// children, by iteration (B6). The subqueries' own expressions are not
+/// visited here: [`for_each_with_subqueries`] descends into them.
+fn for_each_node<'a>(expr: &'a Expr, f: &mut dyn FnMut(&'a Expr)) {
+    let mut stack = vec![expr];
+    while let Some(node) = stack.pop() {
+        f(node);
+        stack.extend(node.args.iter().rev());
+    }
+}
+
+/// Visit every node of a query's expressions, as [`BoundQuery::for_each_expr`]
+/// does: the roots in [`push_query_roots`]' order, each node once, a node's
+/// subqueries' own nodes right after it, then its children's.
+fn for_each_with_subqueries<'a>(expr: &'a Expr, f: &mut dyn FnMut(&'a Expr)) {
+    for_each_node(expr, &mut |node| {
+        f(node);
+        for subquery in &node.subqueries {
+            let mut roots = Vec::new();
+            push_query_roots(&subquery.query, &mut roots);
+            for root in roots {
+                for_each_with_subqueries(root, f);
+            }
+        }
+    });
+}
+
+/// Visit every column reference at or below the expression, those of its
+/// subqueries' queries included.
+fn for_each_column<'a>(expr: &'a Expr, f: &mut dyn FnMut(&'a Expr)) {
+    for_each_with_subqueries(expr, &mut |node| {
+        if matches!(node.head, Head::Column { .. }) {
+            f(node);
+        }
+    });
+}
+
+/// Whether a column of the level is at or below the expression, its subqueries
+/// included; no level refers to nothing.
+fn refers_to_level(expr: &Expr, level: Option<usize>) -> bool {
+    let mut found = false;
+    if let Some(level) = level {
+        for_each_column(expr, &mut |column| found |= column.var_level == level);
+    }
+    found
 }
 
 /// Check a bound statement's record against `role`, through the catalog

@@ -3,7 +3,10 @@
 //! Invariant owned: **the shape of a bound statement**. It holds what §1.1
 //! lists and every fact §5.1 will name, as fields: for each column
 //! reference its range-table entry, attribute number and clause; for each
-//! operator call its implementing function, by id and name; for each cast
+//! operator call its implementing function, by id and name, and the
+//! implementing function of its negator when it has one (card C-2h, D-3);
+//! for each set operation step the common type of each output column after
+//! it (card C-2h, D-3); for each cast
 //! its function when the `pg_cast` row has one; each range-table relation's
 //! catalog name and its columns' attribute numbers; each join's kind, USING
 //! columns and both inputs; INSERT's target columns and UPDATE's SET
@@ -14,7 +17,8 @@
 //! for each common column, an operator call recorded with its implementing
 //! function (§2.4, §5.1). It holds no parse-tree value, so C-2b and C-3 read
 //! it without the pin's AST (B7). It holds the privilege record of §5.1
-//! (card C-2b: a pure function of the statement, made once at the end of
+//! (card C-2b and C-2h: a function of the statement and the catalog's rows,
+//! made once at the end of
 //! binding), the effective path it was bound with and the catalog version it
 //! read (§1.1 item 6), and no verdict of any role.
 //!
@@ -260,12 +264,17 @@ pub struct FuncHead {
 /// A call of an operator (docs/C-2-binder.md §3.5).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct OpHead {
-    /// The operator's name, the statement's own text.
+    /// The operator's name, as PG17's `pg_operator` has it: the statement's
+    /// own text, as `binary_name` gives it (LIKE is `~~`, card C-2h, D-4, as
+    /// `!=` is `<>`).
     pub operator: String,
     /// The operator's id in the catalog.
     pub id: CatalogId,
     /// The function that implements it, by id and name.
     pub function: crate::catalog::FuncRef,
+    /// The implementing function of the negator operator, when it has one
+    /// (§1.2's operators row; §5.1's step 4 and a NOT IN list).
+    pub negator: Option<crate::catalog::FuncRef>,
 }
 
 /// A cast node (§3.4). The node's type is the target.
@@ -754,6 +763,10 @@ pub struct SetOp {
     pub all: bool,
     /// The step's right operand.
     pub right: Box<SetExpr>,
+    /// The common type of each output column after this step (§3.6), which
+    /// every operand so far was coerced to; the equality of a step that is
+    /// not UNION ALL is that of these (§5.1).
+    pub common_types: Vec<PgType>,
 }
 
 /// The body of a query.
@@ -896,8 +909,9 @@ pub struct BoundStatement {
     pub catalog_version: u64,
     /// The privilege record (§1.1 item 6, §5.1; card C-2b): what the
     /// statement needs on each relation and of each function, for no role in
-    /// particular. Made by [`crate::privileges::record`] from the statement
-    /// alone, at the end of binding, and checked against the role current at
+    /// particular. Made by [`crate::privileges::record`] from the statement and
+    /// the catalog's rows, at the end of binding, and checked against the role
+    /// current at
     /// each execution by [`crate::privileges::check`].
     pub privileges: PrivRecord,
     /// The role it was bound as.

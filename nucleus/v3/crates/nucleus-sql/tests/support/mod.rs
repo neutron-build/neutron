@@ -31,6 +31,27 @@
 //!   [`MemCatalog::revoke_function_from_public`], [`MemCatalog::revoke_usage`]
 //!   and [`MemCatalog::grant_relation`] each advance the catalog version
 //!   by one, as D-11a will for every GRANT and REVOKE (§5.3).
+//! - **The second file** (card C-2h; draft 4 of §1.2 and §5.1):
+//!   `pg17_families.sql` and `pg17_families.tsv` sit beside the first pair and
+//!   give the btree and hash operator families touching §3.1's types with
+//!   their members and support procedures, every operator over those types
+//!   with its negator, the types' input, output, equality and hash functions,
+//!   and the bodies of the SQL functions. The double loads both files and
+//!   keeps one row of two whose oid the first file already holds; it answers
+//!   `type_families`, `family_operators`, `family_procs` and `function_body`
+//!   from them. A `func` row naming a type the double has no OID for (the
+//!   functions of the seven operators' negators over types outside the
+//!   fixture's, which no row the record reads names) is not loaded. §6's
+//!   `ca`, `cb`, `dd` and `gc` join its relations, their CHECK constraints,
+//!   defaults and generated columns bound as the binder binds them, and `r2`
+//!   holds INSERT and UPDATE on them.
+//! - **Seed rows** (follow-up C-2-SPEC-4-F10; card C-2h, D-15): PG17 checks a
+//!   written row's CHECK, default and generated expressions only when a row
+//!   is written; the record holds them always. The double holds no row, so
+//!   "seed rows" is a fact the fixture states, not data it keeps: `s4k.sql`
+//!   seeds `INSERT INTO ca VALUES (1)`, `INSERT INTO cb VALUES (30)` and
+//!   `INSERT INTO gc (i, j) VALUES (1, 1)`, so that §5.2's DML pairs'
+//!   "17.11 denies" holds for the stated fixture.
 
 // Test code: the double may unwrap and panic on a malformed fixture, and a
 // test helper is used by some test files only (PLAN-v3 §6.1: "Tests may
@@ -40,8 +61,9 @@
 use std::collections::{HashMap, HashSet};
 
 use nucleus_sql::{
-    CastContext, CastRow, Catalog, CatalogId, Column, Const, FuncRef, FunctionRow, InputError,
-    Object, PgType, Privilege, Relation, RelationKind, SchemaId, TypeRow,
+    AccessMethod, BindInput, CastContext, CastRow, Catalog, CatalogId, Column, Const, Expr,
+    FamilyOperator, FamilyProc, FamilyRow, FuncRef, FunctionRow, Head, InputError, Object, PgType,
+    Privilege, Relation, RelationKind, SchemaId, SetExpr, TypeRow,
 };
 
 /// The committed rows, as the author extracted them.
@@ -50,6 +72,13 @@ const FIXTURE: &str = include_str!("pg17_fixture.tsv");
 /// The committed query.
 #[allow(dead_code)]
 const QUERY: &str = include_str!("pg17_catalog.sql");
+
+/// The second file's committed rows (card C-2h), as the drafter extracted them.
+const FAMILIES: &str = include_str!("pg17_families.tsv");
+
+/// The second file's committed query.
+#[allow(dead_code)]
+const FAMILIES_QUERY: &str = include_str!("pg17_families.sql");
 
 /// `pg_catalog`.
 pub const PG_CATALOG: u64 = 60_005;
@@ -76,6 +105,8 @@ pub enum Grant {
 pub struct MemCatalog {
     schemas: Vec<(&'static str, SchemaId)>,
     types: Vec<TypeRow>,
+    /// §3.1's array types' rows, for `type_of` alone ([`array_type_rows`]).
+    array_types: Vec<TypeRow>,
     relations: HashMap<SchemaId, Vec<(String, Relation)>>,
     functions: Vec<(SchemaId, FunctionRow)>,
     operators: Vec<(SchemaId, OperatorTypeRow)>,
@@ -85,6 +116,25 @@ pub struct MemCatalog {
     /// The functions EXECUTE was revoked from `PUBLIC` on (card C-2b).
     revoked_public_execute: HashSet<CatalogId>,
     version: u64,
+    /// The families touching a type, by type oid, in the file's order (btree
+    /// before hash, by family id; card C-2h).
+    typefam: Vec<(u32, Vec<FamilyRow>)>,
+    /// A family's members for a pair of input types, by strategy (card C-2h).
+    amop: HashMap<(u64, u32, u32), Vec<FamilyOperator>>,
+    /// A family's support procedures for a pair of input types, by number.
+    amproc: HashMap<(u64, u32, u32), Vec<FamilyProc>>,
+    /// A type's equality and default hash function, by type oid.
+    typefn: HashMap<u32, (Option<FuncRef>, Option<FuncRef>)>,
+    /// A type's input and output function, by type oid.
+    typeio: HashMap<u32, (FuncRef, FuncRef)>,
+    /// A relation's CHECK constraint expressions, by relation id (§6).
+    checks: HashMap<CatalogId, Vec<Expr>>,
+    /// A column's default expression, by relation id and attribute number.
+    defaults: HashMap<(CatalogId, u16), Expr>,
+    /// A stored generated column's expression, by relation id and attribute number.
+    generated: HashMap<(CatalogId, u16), Expr>,
+    /// An SQL function's body's calls, by function id: each a call node with its children.
+    bodies: HashMap<CatalogId, Vec<Expr>>,
 }
 
 /// Keep the operator rows as the trait gives them.
@@ -111,6 +161,10 @@ fn type_by_regtype(name: &str) -> Option<u32> {
         "interval" => 1186,
         "uuid" => 2950,
         "jsonb" => 3802,
+        "character" => 1042,
+        "cstring" => 2275,
+        "internal" => 2281,
+        "void" => 2278,
         "\"any\"" => 2276,
         "anyarray" => 2277,
         "anyelement" => 2283,
@@ -167,7 +221,8 @@ const TYPE_ARRAYS: &[(u32, u32)] = &[
     (3802, 3807),
 ];
 
-/// The committed type rows plus the double's.
+/// The committed type rows plus the double's, each with no function: the
+/// second file's `typeio` and `typefn` rows give them (card C-2h).
 fn type_rows() -> Vec<TypeRow> {
     let mut rows = Vec::new();
     for line in FIXTURE.lines() {
@@ -179,6 +234,26 @@ fn type_rows() -> Vec<TypeRow> {
                 array_oid: fields[2].parse().unwrap(),
                 category: fields[3].chars().next().unwrap(),
                 preferred: fields[4] == "true",
+                input: None,
+                output: None,
+                equality: None,
+                hash: None,
+            });
+        }
+    }
+    // The second file's three pseudo-types (card C-2h, D-14), as its rows give them.
+    for line in FAMILIES.lines() {
+        if let Some(rest) = line.strip_prefix("type\t") {
+            let fields: Vec<&str> = rest.split('\t').collect();
+            rows.push(TypeRow {
+                oid: fields[0].parse().unwrap(),
+                array_oid: fields[2].parse().unwrap(),
+                category: fields[3].chars().next().unwrap(),
+                preferred: fields[4] == "true",
+                input: None,
+                output: None,
+                equality: None,
+                hash: None,
             });
         }
     }
@@ -193,9 +268,33 @@ fn type_rows() -> Vec<TypeRow> {
             array_oid,
             category,
             preferred: false,
+            input: None,
+            output: None,
+            equality: None,
+            hash: None,
         });
     }
     rows
+}
+
+/// §3.1's seventeen array types, each a row with no array of its own (as the
+/// binder's own fallback gives it), which `type_of` answers and `type_named`
+/// does not: their input, output, equality and hash functions come from the
+/// second file's rows (card C-2h, D-14).
+fn array_type_rows() -> Vec<TypeRow> {
+    TYPE_ARRAYS
+        .iter()
+        .map(|(_, array_oid)| TypeRow {
+            oid: *array_oid,
+            array_oid: 0,
+            category: nucleus_sql::types::CATEGORY_ARRAY,
+            preferred: false,
+            input: None,
+            output: None,
+            equality: None,
+            hash: None,
+        })
+        .collect()
 }
 
 /// A cast row names its types as `pg_type.typname` spells them.
@@ -224,12 +323,74 @@ fn parse_function(text: &str) -> Option<(String, Vec<u32>)> {
     Some((name, args))
 }
 
+/// A `func` row (oid, schema, name, kind, nargs, args, result, variadic,
+/// has_defaults) as the double keeps it; `None` when a type it names is one
+/// the double has no OID for.
+fn function_row(f: &[&str]) -> Option<FunctionRow> {
+    let args: Vec<u32> = if f[5].is_empty() {
+        Vec::new()
+    } else {
+        f[5].split(',')
+            .map(type_by_regtype)
+            .collect::<Option<Vec<_>>>()?
+    };
+    let polymorphic = args.iter().any(|a| nucleus_sql::types::is_polymorphic(*a));
+    let variadic = if f[7] == "-" {
+        None
+    } else {
+        Some(type_by_regtype(f[7])?)
+    };
+    Some(FunctionRow {
+        id: CatalogId(f[0].parse().unwrap()),
+        name: f[2].to_owned(),
+        args,
+        result: type_by_regtype(f[6])?,
+        aggregate: f[3] == "a",
+        polymorphic,
+        variadic,
+        has_defaults: f[8] == "true",
+    })
+}
+
+/// Whether a node is a call whose node a body keeps (card C-2h, D-12): a
+/// function or operator call, a cast or a length coercion.
+fn is_call(head: &Head) -> bool {
+    matches!(
+        head,
+        Head::Func(_)
+            | Head::Op(_)
+            | Head::IsDistinctFrom { .. }
+            | Head::Nullif { .. }
+            | Head::InSubquery { .. }
+            | Head::Quantified { .. }
+            | Head::Cast(_)
+            | Head::LengthCoercion { .. }
+    )
+}
+
+/// The call nodes of an expression, parent before children, each with the
+/// nodes below it: a node below a call is reached through that call (card
+/// C-2h, D-12).
+fn call_nodes(expression: &Expr) -> Vec<Expr> {
+    let mut calls = Vec::new();
+    let mut stack = vec![expression];
+    while let Some(node) = stack.pop() {
+        if is_call(&node.head) {
+            calls.push(node.clone());
+            continue;
+        }
+        stack.extend(node.args.iter().rev());
+    }
+    calls
+}
+
 impl MemCatalog {
-    /// Build the catalog: the committed rows and §6's fixture.
+    /// Build the catalog: the committed rows of both files and §6's fixture.
     pub fn new() -> MemCatalog {
         let mut catalog = MemCatalog {
             schemas: Vec::new(),
             types: type_rows(),
+            array_types: array_type_rows(),
             relations: HashMap::new(),
             functions: Vec::new(),
             operators: Vec::new(),
@@ -238,6 +399,15 @@ impl MemCatalog {
             usage: HashMap::new(),
             revoked_public_execute: HashSet::new(),
             version: 1,
+            typefam: Vec::new(),
+            amop: HashMap::new(),
+            amproc: HashMap::new(),
+            typefn: HashMap::new(),
+            typeio: HashMap::new(),
+            checks: HashMap::new(),
+            defaults: HashMap::new(),
+            generated: HashMap::new(),
+            bodies: HashMap::new(),
         };
         for (name, id) in [
             ("public", PUBLIC),
@@ -254,32 +424,25 @@ impl MemCatalog {
             if let Some(rest) = line.strip_prefix("func\t") {
                 let f: Vec<&str> = rest.split('\t').collect();
                 // func: oid, schema, name, kind, nargs, args, result, variadic, has_defaults.
-                let args: Vec<u32> = if f[5].is_empty() {
-                    Vec::new()
-                } else {
-                    f[5].split(',')
-                        .map(type_by_regtype)
-                        .collect::<Option<Vec<_>>>()
-                        .unwrap()
+                functions.push((SchemaId(PG_CATALOG), function_row(&f).unwrap()));
+            }
+        }
+        // The second file (card C-2h): a `func` row whose oid the first file
+        // already holds repeats it, and the double keeps one; a row naming a
+        // type the double has no OID for is not loaded (the module doc says which).
+        let mut loaded: HashSet<u64> = functions.iter().map(|(_, row)| row.id.0).collect();
+        for line in FAMILIES.lines() {
+            if let Some(rest) = line.strip_prefix("func\t") {
+                let f: Vec<&str> = rest.split('\t').collect();
+                let oid: u64 = f[0].parse().unwrap();
+                if loaded.contains(&oid) {
+                    continue;
+                }
+                let Some(row) = function_row(&f) else {
+                    continue;
                 };
-                let polymorphic = args.iter().any(|a| nucleus_sql::types::is_polymorphic(*a));
-                functions.push((
-                    SchemaId(PG_CATALOG),
-                    FunctionRow {
-                        id: CatalogId(f[0].parse().unwrap()),
-                        name: f[2].to_owned(),
-                        args,
-                        result: type_by_regtype(f[6]).unwrap(),
-                        aggregate: f[3] == "a",
-                        polymorphic,
-                        variadic: if f[7] == "-" {
-                            None
-                        } else {
-                            type_by_regtype(f[7])
-                        },
-                        has_defaults: f[8] == "true",
-                    },
-                ));
+                loaded.insert(oid);
+                functions.push((SchemaId(PG_CATALOG), row));
             }
         }
         catalog.functions = functions;
@@ -306,6 +469,7 @@ impl MemCatalog {
                         right,
                         result: type_by_regtype(f[6]).unwrap(),
                         function,
+                        negator: None,
                     },
                 ));
                 let _ = arity;
@@ -332,10 +496,252 @@ impl MemCatalog {
                 );
             }
         }
+        catalog.load_families();
         catalog.fixture_relations();
         catalog.fixture_functions();
         catalog.fixture_grants();
+        // The second phase (card C-2h, D-14): the CHECK, default and generated
+        // expressions and the SQL bodies bind on the catalog as it stands.
+        catalog.fixture_expressions();
         catalog
+    }
+
+    /// The second file's rows (card C-2h, D-14): its `oper` rows, a row whose
+    /// oid the first file already holds skipped; then every operator's
+    /// negator (`neg`), by the function's row; the types' input, output,
+    /// equality and hash functions (`typeio`, `typefn`); the families
+    /// touching a type (`typefam`), in the file's order; and the families'
+    /// members and procedures (`amop`, `amproc`), already by strategy and by
+    /// number. The `body` rows bind in the second phase
+    /// ([`MemCatalog::fixture_expressions`]).
+    fn load_families(&mut self) {
+        let mut loaded: HashSet<u64> = self.operators.iter().map(|(_, row)| row.id.0).collect();
+        for line in FAMILIES.lines() {
+            if let Some(rest) = line.strip_prefix("oper\t") {
+                // oper: oid, schema, name, kind, left, right, result, function.
+                let f: Vec<&str> = rest.split('\t').collect();
+                let oid: u64 = f[0].parse().unwrap();
+                if loaded.contains(&oid) {
+                    continue;
+                }
+                let (left, right) = if f[3] == "b" {
+                    (
+                        Some(type_by_regtype(f[4]).unwrap()),
+                        type_by_regtype(f[5]).unwrap(),
+                    )
+                } else {
+                    (None, type_by_regtype(f[5]).unwrap())
+                };
+                let function = self.function_ref(f[7]);
+                self.operators.push((
+                    SchemaId(PG_CATALOG),
+                    OperatorTypeRow {
+                        id: CatalogId(oid),
+                        name: f[2].to_owned(),
+                        left,
+                        right,
+                        result: type_by_regtype(f[6]).unwrap(),
+                        function,
+                        negator: None,
+                    },
+                ));
+                loaded.insert(oid);
+            }
+        }
+        for line in FAMILIES.lines() {
+            let Some(rest) = line.strip_prefix("neg\t") else {
+                continue;
+            };
+            // neg: operator oid, negator operator oid, negator function oid (- none).
+            let f: Vec<&str> = rest.split('\t').collect();
+            let oid: u64 = f[0].parse().unwrap();
+            // A row of an operator the double does not hold (the seven names
+            // over a type outside the fixture's) names nothing it keeps.
+            if self.operators.iter().any(|(_, row)| row.id.0 == oid) {
+                let negator = (f[2] != "-")
+                    .then(|| self.function_by_oid(f[2]).expect("a negator function row"));
+                if let Some((_, row)) = self.operators.iter_mut().find(|(_, row)| row.id.0 == oid) {
+                    row.negator = negator;
+                }
+            }
+        }
+        for line in FAMILIES.lines() {
+            if let Some(rest) = line.strip_prefix("typeio\t") {
+                // typeio: type oid, input function oid, output function oid.
+                let f: Vec<&str> = rest.split('\t').collect();
+                let oid: u32 = f[0].parse().unwrap();
+                let input = self.function_by_oid(f[1]).expect("an input function row");
+                let output = self.function_by_oid(f[2]).expect("an output function row");
+                if let Some(row) = self
+                    .types
+                    .iter_mut()
+                    .chain(self.array_types.iter_mut())
+                    .find(|t| t.oid == oid)
+                {
+                    row.input = Some(input);
+                    row.output = Some(output);
+                }
+            } else if let Some(rest) = line.strip_prefix("typefn\t") {
+                // typefn: type oid, equality function oid (- none), default hash function oid (- none).
+                let f: Vec<&str> = rest.split('\t').collect();
+                let oid: u32 = f[0].parse().unwrap();
+                let function = |text: &str| {
+                    (text != "-").then(|| self.function_by_oid(text).expect("a type function row"))
+                };
+                let equality = function(f[1]);
+                let hash = function(f[2]);
+                if let Some(row) = self
+                    .types
+                    .iter_mut()
+                    .chain(self.array_types.iter_mut())
+                    .find(|t| t.oid == oid)
+                {
+                    row.equality = equality;
+                    row.hash = hash;
+                }
+            }
+        }
+        for line in FAMILIES.lines() {
+            if let Some(rest) = line.strip_prefix("typefam\t") {
+                // typefam: type oid, family oid, method, the input types of the family's classes that serve the type (, or -).
+                let f: Vec<&str> = rest.split('\t').collect();
+                let oid: u32 = f[0].parse().unwrap();
+                let class_inputs = if f[3] == "-" {
+                    Vec::new()
+                } else {
+                    f[3].split(',').map(|c| c.parse().unwrap()).collect()
+                };
+                let row = FamilyRow {
+                    id: CatalogId(f[1].parse().unwrap()),
+                    method: if f[2] == "btree" {
+                        AccessMethod::Btree
+                    } else {
+                        AccessMethod::Hash
+                    },
+                    class_inputs,
+                };
+                match self.typefam.iter_mut().find(|(t, _)| *t == oid) {
+                    Some((_, rows)) => rows.push(row),
+                    None => self.typefam.push((oid, vec![row])),
+                }
+            } else if let Some(rest) = line.strip_prefix("amop\t") {
+                // amop: family oid, left, right, strategy, operator oid, function oid, negator function oid (-).
+                let f: Vec<&str> = rest.split('\t').collect();
+                let key = (
+                    f[0].parse().unwrap(),
+                    f[1].parse().unwrap(),
+                    f[2].parse().unwrap(),
+                );
+                let function = self.function_by_oid(f[5]).expect("a member function row");
+                let negator = (f[6] != "-").then(|| {
+                    self.function_by_oid(f[6])
+                        .expect("a member negator function row")
+                });
+                self.amop.entry(key).or_default().push(FamilyOperator {
+                    strategy: f[3].parse().unwrap(),
+                    operator: CatalogId(f[4].parse().unwrap()),
+                    function,
+                    negator,
+                });
+            } else if let Some(rest) = line.strip_prefix("amproc\t") {
+                // amproc: family oid, left, right, number, function oid.
+                let f: Vec<&str> = rest.split('\t').collect();
+                let key = (
+                    f[0].parse().unwrap(),
+                    f[1].parse().unwrap(),
+                    f[2].parse().unwrap(),
+                );
+                let function = self
+                    .function_by_oid(f[4])
+                    .expect("a procedure function row");
+                self.amproc.entry(key).or_default().push(FamilyProc {
+                    number: f[3].parse().unwrap(),
+                    function,
+                });
+            }
+        }
+    }
+
+    /// The function of that oid, when the double holds its row: its `FuncRef`.
+    fn function_by_oid(&self, oid: &str) -> Option<FuncRef> {
+        let oid: u64 = oid.parse().unwrap();
+        self.functions
+            .iter()
+            .map(|(_, row)| row)
+            .find(|row| row.id.0 == oid)
+            .map(|row| FuncRef {
+                id: row.id,
+                name: row.name.clone(),
+            })
+    }
+
+    /// §6's CHECK, default and generated expressions and the SQL bodies, bound
+    /// once, on the catalog as it stands without them (card C-2h, D-12, D-14):
+    /// each through `nucleus_sql::parse` and `Parsed::bind`, as `postgres`, a
+    /// body with its function's argument types as the parameters' types. Each
+    /// expression is the one select item's; a body keeps the call nodes of
+    /// its expression, parent before children, each with the nodes below it.
+    /// A body that does not bind is a panic of the double.
+    fn fixture_expressions(&mut self) {
+        let one = |sql: &str, param_types: &[u32]| -> Expr {
+            let parsed = nucleus_sql::parse(sql).unwrap();
+            let input = BindInput {
+                role: "postgres",
+                database: "postgres",
+                search_path: DEFAULT_PATH,
+                catalog: self,
+                param_types,
+            };
+            let bound = parsed
+                .bind(0, &input)
+                .unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+            let Some(query) = &bound.query else {
+                panic!("{sql}: no query");
+            };
+            let SetExpr::Select(select) = &query.body else {
+                panic!("{sql}: not one SELECT");
+            };
+            select.select_list[0].expr.clone()
+        };
+        let check_ca = one("SELECT i < 10::int8 FROM ca", &[]);
+        let default_dd_b = one("SELECT now() FROM dd", &[]);
+        let default_dd_c = one("SELECT length('abc') FROM dd", &[]);
+        let generated_gc_g = one("SELECT i * 2 FROM gc", &[]);
+        // Every SQL body: `SELECT <body>`, its parameters of its function's argument types.
+        let mut bodies: Vec<(CatalogId, Vec<Expr>)> = Vec::new();
+        for line in FAMILIES.lines() {
+            let Some(rest) = line.strip_prefix("body\t") else {
+                continue;
+            };
+            // body: function oid, the body as one expression.
+            let (oid, body) = rest.split_once('\t').unwrap();
+            let id = CatalogId(oid.parse().unwrap());
+            let args: Vec<u32> = self
+                .functions
+                .iter()
+                .map(|(_, row)| row)
+                .find(|row| row.id == id)
+                .map(|row| row.args.clone())
+                .unwrap_or_else(|| panic!("no function row for body {oid}"));
+            let sql = format!("SELECT {body}");
+            let expression = one(&sql, &args);
+            bodies.push((id, call_nodes(&expression)));
+        }
+        let id_of = |relations: &HashMap<SchemaId, Vec<(String, Relation)>>, name: &str| {
+            relations
+                .get(&SchemaId(PUBLIC))
+                .and_then(|rows| rows.iter().find(|(n, _)| n == name))
+                .map(|(_, relation)| relation.id)
+                .unwrap_or_else(|| panic!("no relation {name}"))
+        };
+        let ca = id_of(&self.relations, "ca");
+        let dd = id_of(&self.relations, "dd");
+        let gc = id_of(&self.relations, "gc");
+        self.checks.insert(ca, vec![check_ca]);
+        self.defaults.insert((dd, 2), default_dd_b);
+        self.defaults.insert((dd, 3), default_dd_c);
+        self.generated.insert((gc, 3), generated_gc_g);
+        self.bodies.extend(bodies);
     }
 
     /// The function a cast or operator row names: its `FuncRef`.
@@ -370,6 +776,8 @@ impl MemCatalog {
                 kind,
                 columns,
                 unique_sets,
+                checks: Vec::new(),
+                index_methods: Vec::new(),
             },
         ));
     }
@@ -384,6 +792,8 @@ impl MemCatalog {
             name: name.to_owned(),
             r#type: ty,
             has_default: false,
+            default: None,
+            generated: None,
         };
         self.add_relation(
             PUBLIC,
@@ -396,6 +806,12 @@ impl MemCatalog {
             ],
             vec![vec![1]],
         );
+        // `t`'s unique index is a btree one (§6; card C-2h, D-14).
+        for relation in self.relations.values_mut().flat_map(|rows| rows.iter_mut()) {
+            if relation.0 == "t" {
+                relation.1.index_methods = vec![AccessMethod::Btree];
+            }
+        }
         self.add_relation(
             PUBLIC,
             "u",
@@ -441,6 +857,58 @@ impl MemCatalog {
             "t2",
             RelationKind::Table,
             vec![col(1, "a", int4())],
+            Vec::new(),
+        );
+        // §6's `ca`, `cb`, `dd` and `gc` (card C-2h, D-14), after `t2`: their
+        // CHECK, default and generated expressions bind in the second phase.
+        self.add_relation(
+            PUBLIC,
+            "ca",
+            RelationKind::Table,
+            vec![col(1, "i", int4())],
+            Vec::new(),
+        );
+        self.add_relation(
+            PUBLIC,
+            "cb",
+            RelationKind::Table,
+            vec![col(1, "i", int4())],
+            Vec::new(),
+        );
+        self.add_relation(
+            PUBLIC,
+            "dd",
+            RelationKind::Table,
+            vec![
+                col(1, "a", int4()),
+                Column {
+                    attno: 2,
+                    name: "b".to_owned(),
+                    r#type: PgType::bare(1184),
+                    has_default: true,
+                    default: None,
+                    generated: None,
+                },
+                Column {
+                    attno: 3,
+                    name: "c".to_owned(),
+                    r#type: int8(),
+                    has_default: true,
+                    default: None,
+                    generated: None,
+                },
+            ],
+            Vec::new(),
+        );
+        self.add_relation(
+            PUBLIC,
+            "gc",
+            RelationKind::Table,
+            vec![
+                col(1, "i", int4()),
+                col(2, "j", int4()),
+                col(3, "g", int4()),
+            ],
             Vec::new(),
         );
         self.add_relation(
@@ -532,8 +1000,17 @@ impl MemCatalog {
         self.grant("r1", "pt", Privilege::Select, Some(Grant::Columns(vec![1])));
         self.grant("r1", "ps.x", Privilege::Select, Some(Grant::Table));
         self.grant("r2", "t", Privilege::Select, Some(Grant::Table));
-        for rel in ["u", "tv", "pt", "cp", "np", "t2"] {
+        // §6: "`r2` … holds SELECT on every table of `public`", the four of
+        // card C-2h among them.
+        for rel in ["u", "tv", "pt", "cp", "np", "t2", "ca", "cb", "dd", "gc"] {
             self.grant("r2", rel, Privilege::Select, Some(Grant::Table));
+        }
+        // §6: "… and holds INSERT and UPDATE on `ca`, `dd` and `gc`" (card C-2h,
+        // D-14). That a CHECK's column references add no SELECT set,
+        // `t_priv_check` reads as `r2` with SELECT on `ca` revoked (K03).
+        for rel in ["ca", "dd", "gc"] {
+            self.grant("r2", rel, Privilege::Insert, Some(Grant::Table));
+            self.grant("r2", rel, Privilege::Update, Some(Grant::Table));
         }
         self.grant("r2", "s2.t", Privilege::Select, Some(Grant::Table));
         self.grant("r2", "s2.only2", Privilege::Select, Some(Grant::Table));
@@ -575,6 +1052,15 @@ impl MemCatalog {
             .iter()
             .map(|(_, row)| row)
             .find(|row| row.name == name && row.args == args)
+    }
+
+    /// The `FunctionRow` of the function of that id, when the double holds it
+    /// (card C-2h: the tests name a function by oid where a name is ambiguous).
+    pub fn function_by_id(&self, id: u64) -> Option<&FunctionRow> {
+        self.functions
+            .iter()
+            .map(|(_, row)| row)
+            .find(|row| row.id.0 == id)
     }
 
     /// The `CastRow` of a pair.
@@ -855,11 +1341,22 @@ impl Catalog for MemCatalog {
     }
 
     fn relation(&self, schema: SchemaId, name: &str) -> Option<Relation> {
-        self.relations
+        let (_, mut relation) = self
+            .relations
             .get(&schema)?
             .iter()
             .find(|(n, _)| n == name)
-            .map(|(_, r)| r.clone())
+            .cloned()?;
+        // The CHECK, default and generated expressions of the second phase
+        // join the row here (card C-2h, D-14).
+        if let Some(checks) = self.checks.get(&relation.id) {
+            relation.checks = checks.clone();
+        }
+        for column in &mut relation.columns {
+            column.default = self.defaults.get(&(relation.id, column.attno)).cloned();
+            column.generated = self.generated.get(&(relation.id, column.attno)).cloned();
+        }
+        Some(relation)
     }
 
     fn type_named(&self, schema: SchemaId, name: &str) -> Option<TypeRow> {
@@ -867,14 +1364,18 @@ impl Catalog for MemCatalog {
             self.types
                 .iter()
                 .find(|t| t.oid == type_by_regtype(name).unwrap_or(0) || spelling(t.oid) == name)
-                .copied()
+                .cloned()
         } else {
             None
         }
     }
 
     fn type_of(&self, oid: u32) -> Option<TypeRow> {
-        self.types.iter().find(|t| t.oid == oid).copied()
+        self.types
+            .iter()
+            .chain(self.array_types.iter())
+            .find(|t| t.oid == oid)
+            .cloned()
     }
 
     fn functions(&self, schema: SchemaId, name: &str) -> Vec<FunctionRow> {
@@ -899,6 +1400,32 @@ impl Catalog for MemCatalog {
             })
             .map(|(_, row)| row.clone())
             .collect()
+    }
+
+    fn type_families(&self, r#type: u32) -> Vec<FamilyRow> {
+        self.typefam
+            .iter()
+            .find(|(t, _)| *t == r#type)
+            .map(|(_, rows)| rows.clone())
+            .unwrap_or_default()
+    }
+
+    fn family_operators(&self, family: CatalogId, left: u32, right: u32) -> Vec<FamilyOperator> {
+        self.amop
+            .get(&(family.0, left, right))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn family_procs(&self, family: CatalogId, left: u32, right: u32) -> Vec<FamilyProc> {
+        self.amproc
+            .get(&(family.0, left, right))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn function_body(&self, function: CatalogId) -> Vec<Expr> {
+        self.bodies.get(&function).cloned().unwrap_or_default()
     }
 
     fn cast(&self, source: u32, target: u32) -> Option<CastRow> {

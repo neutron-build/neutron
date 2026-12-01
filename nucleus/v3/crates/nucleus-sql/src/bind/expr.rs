@@ -291,11 +291,13 @@ impl Binder<'_> {
                 pattern,
             } => {
                 let pattern = self.bind_expr(pattern, clause)?;
+                // PG17 names the operator by its symbol (`transformAExprLike`): the
+                // catalog has no operator called LIKE (card C-2h, D-4).
                 let name = match (ilike, negated) {
-                    (false, false) => "LIKE",
-                    (false, true) => "NOT LIKE",
-                    (true, false) => "ILIKE",
-                    (true, true) => "NOT ILIKE",
+                    (false, false) => "~~",
+                    (false, true) => "!~~",
+                    (true, false) => "~~*",
+                    (true, true) => "!~~*",
                 };
                 self.operator(name, vec![left, pattern])
             }
@@ -357,12 +359,15 @@ impl Binder<'_> {
         Ok(Expr::node(ty, head, operands, Vec::new()))
     }
 
-    /// The operator part of a resolved call.
+    /// The operator part of a resolved call, with its negator's implementing
+    /// function when the operator has one (§5.1's step 4 and a NOT IN list;
+    /// card C-2h, D-3).
     pub(crate) fn op_head(&self, resolved: &Resolved) -> OpHead {
         OpHead {
             operator: resolved.name.clone(),
             id: resolved.id,
             function: resolved.function.clone(),
+            negator: resolved.negator.clone(),
         }
     }
 
