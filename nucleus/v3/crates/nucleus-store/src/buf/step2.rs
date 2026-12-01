@@ -1086,8 +1086,8 @@ impl<H: File, P: Primitives> Pool<H, P> {
                         page0.copy_from_slice(&g);
                         // The take from a frame is made under its latch.
                         list.take(&self.poison, i)?;
-                        drop(g);
                         self.fire_wb(HookPoint::MapFrameUnlatched, key, p.frame());
+                        drop(g);
                         drop(p);
                         frame = Some(Source::Frame { ce });
                         break;
