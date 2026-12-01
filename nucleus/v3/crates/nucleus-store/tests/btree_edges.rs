@@ -23,8 +23,9 @@
 //! Mutants (the A-4a-C gate's sweep): G12 LEAF-POINT-BALANCED-LE, G13
 //! GROUP-NEAREST-LE, G14 WINDOW-LO-OPEN, G15 WINDOW-HI-OPEN, G16
 //! WINDOW-ROOM-LEFT-OFF, G18 THIRD-LO-FLOOR and G19 THIRD-HI-CEIL
-//! (`split_point_edges`, each at the case that names it); G59
-//! TAKEN-NOT-ADVANCED and G60 CASCADE-PROPAGATES-LEAF-SEP
+//! (`split_point_edges`, each at the case that names it); the A-4a-E gate's
+//! OWN6 WINDOW-FIRST-NOT-NEAREST (`split_point_edges`, NEAREST; card
+//! A-4a-E-F1); G59 TAKEN-NOT-ADVANCED and G60 CASCADE-PROPAGATES-LEAF-SEP
 //! (`split_cascades_two_nonroot_levels`); G01 RAW-FREE-ABSORB
 //! (`split_absorbs_into_a_parent_with_a_hole`).
 
@@ -423,7 +424,8 @@ fn small_inner(pool: &Pool<TreeFile>, own: Vec<u8>) -> Result<u64, StoreError> {
 }
 
 /// One of Work 5.1's pinned edges (A-4a-C-F3 (b)): the side each rule's tie,
-/// bound or room term decides.
+/// bound or room term decides; `Nearest` (card A-4a-E-F1) pins which of two
+/// boundaries in the window the rule takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Edge {
     /// The byte-balanced point's tie to the left (G12): one group, two
@@ -447,10 +449,14 @@ enum Edge {
     /// The left half's room (G16): one boundary in the middle third whose
     /// left share `l` has `l + max_leaf_cost > U`, the right half with room.
     LeftRoom,
+    /// The boundary nearest the byte midpoint (the A-4a-E gate's OWN6): two
+    /// boundaries in the window at different distances from `T/2`, the
+    /// farther one first, and the byte-balanced point at neither.
+    Nearest,
 }
 
-/// The seven edges, in order.
-const EDGES: [Edge; 7] = [
+/// The eight edges, in order.
+const EDGES: [Edge; 8] = [
     Edge::BalTie,
     Edge::GroupTie,
     Edge::WinLo,
@@ -458,6 +464,7 @@ const EDGES: [Edge; 7] = [
     Edge::ThirdLo,
     Edge::ThirdHi,
     Edge::LeftRoom,
+    Edge::Nearest,
 ];
 
 impl Edge {
@@ -471,6 +478,7 @@ impl Edge {
             Edge::ThirdLo => "THIRD-LO",
             Edge::ThirdHi => "THIRD-HI",
             Edge::LeftRoom => "LEFT-ROOM",
+            Edge::Nearest => "NEAREST",
         }
     }
 
@@ -491,6 +499,16 @@ impl Edge {
                         && o.chosen == *first
                         && o.chosen_right == *second
                         && o.balanced != *first
+                }
+                _ => false,
+            },
+            Edge::Nearest => match o.in_window.as_slice() {
+                [(far, d_far), (near, d_near)] => {
+                    d_far > d_near
+                        && o.chosen == *near
+                        && o.chosen_right == *near
+                        && o.balanced != *far
+                        && o.balanced != *near
                 }
                 _ => false,
             },
@@ -537,7 +555,7 @@ impl Edge {
                             && o.chosen == o.balanced
                             && o.balanced != b
                     }
-                    Edge::BalTie | Edge::GroupTie => false,
+                    Edge::BalTie | Edge::GroupTie | Edge::Nearest => false,
                 }
             }
         })
@@ -647,7 +665,7 @@ fn solve_two_groups(n: &Numbers, edge: Edge) -> Option<Vec<Cell>> {
     let (x_lo, x_hi) = match edge {
         Edge::WinLo | Edge::ThirdLo => (4 * n.q / 9, n.q / 2 + 2),
         Edge::WinHi | Edge::ThirdHi => (8 * n.q / 9, n.q),
-        Edge::BalTie | Edge::GroupTie | Edge::LeftRoom => return None,
+        Edge::BalTie | Edge::GroupTie | Edge::LeftRoom | Edge::Nearest => return None,
     };
     let groups = [0, 0, 0, 1, 1, 1];
     for x in x_lo.max(21)..=x_hi {
@@ -664,7 +682,7 @@ fn solve_two_groups(n: &Numbers, edge: Edge) -> Option<Vec<Cell>> {
             Edge::ThirdLo => vec![6 * x + 1, 6 * x + 2],
             // `⌈2T/3⌉ = 3x` and `2T mod 3 ≠ 0`: `2T` is `9x − 1` or `9x − 2`.
             Edge::ThirdHi => vec![(3 * x - 1) / 2, (3 * x - 2) / 2],
-            Edge::BalTie | Edge::GroupTie | Edge::LeftRoom => Vec::new(),
+            Edge::BalTie | Edge::GroupTie | Edge::LeftRoom | Edge::Nearest => Vec::new(),
         };
         for w in ws {
             // `y` and `z` share B's key, so their values differ by at most
@@ -725,6 +743,48 @@ fn solve_left_room(n: &Numbers) -> Option<Vec<Cell>> {
     None
 }
 
+/// The cells of NEAREST at `ps`: two versions of each of user keys A and B,
+/// one of C, and the new one, of D at cost `Q`; with the cells' costs `p, Q,
+/// b, b', c, Q`, the left shares `p + Q` (A's boundary), `p + Q + b` (inside
+/// B) and `p + Q + b + b'` (B's boundary). The solver walks the total `T`
+/// upward from `U + 1`: A's boundary takes the least left share the window
+/// admits, and at least `Q + 21`, so that `p` is a cell; the byte midpoint
+/// `T / 2` is inside B; and B's boundary takes the least share past the
+/// midpoint that leaves `c` at most `Q`, so that it is nearer the midpoint
+/// than A's. `Edge::Nearest`'s predicate judges the cells the key lengths
+/// admit (card A-4a-E-F1).
+fn solve_nearest(n: &Numbers) -> Option<Vec<Cell>> {
+    for t in (n.u + 1)..=(n.u + n.q) {
+        let Some(cells) = nearest_cells(t, n) else {
+            continue;
+        };
+        if solved(&cells, Edge::Nearest, n) {
+            return Some(cells);
+        }
+    }
+    None
+}
+
+/// NEAREST's cells at the total `t` (card A-4a-E-F1): `None` where a share
+/// below names no cell.
+fn nearest_cells(t: usize, n: &Numbers) -> Option<Vec<Cell>> {
+    let l2 = t.saturating_sub(n.u - n.q).max(t.div_ceil(3)).max(n.q + 21);
+    let half = t / 2;
+    let l4 = (half + 21).max(t.saturating_sub(2 * n.q));
+    realize(
+        &[
+            l2.checked_sub(n.q)?,
+            n.q,
+            half.checked_sub(l2)?,
+            l4.checked_sub(half)?,
+            t.checked_sub(l4 + n.q)?,
+            n.q,
+        ],
+        &[0, 0, 1, 1, 2, 3],
+        n,
+    )
+}
+
 /// The cells that make `edge` at `ps`, or `None` where its constraints have
 /// no solution.
 fn solve_edge(edge: Edge, n: &Numbers) -> Option<Vec<Cell>> {
@@ -733,6 +793,7 @@ fn solve_edge(edge: Edge, n: &Numbers) -> Option<Vec<Cell>> {
         Edge::GroupTie => solve_group_tie(n),
         Edge::WinLo | Edge::WinHi | Edge::ThirdLo | Edge::ThirdHi => solve_two_groups(n, edge),
         Edge::LeftRoom => solve_left_room(n),
+        Edge::Nearest => solve_nearest(n),
     }
 }
 
@@ -770,7 +831,7 @@ fn split_shape(pool: &Pool<TreeFile>, root: u64) -> Result<SplitShape, StoreErro
 /// left), the window `[⌈T/3⌉, ⌊2T/3⌋]` with each half's room for one more
 /// maximum leaf cell (`page::max_leaf_cost`), and the split point (the
 /// in-window group boundary nearest `T/2`, ties to the left; else the
-/// byte-balanced point). Seven cases, each asserted by the solver before the
+/// byte-balanced point). Eight cases, each asserted by the solver before the
 /// insert, each with the byte-balanced point different from the boundary
 /// under test: (a) BAL-TIE, one group, two adjacent points tied for the least
 /// difference; (b) GROUP-TIE, two boundaries in the window equidistant from
@@ -778,8 +839,10 @@ fn split_shape(pool: &Pool<TreeFile>, root: u64) -> Result<SplitShape, StoreErro
 /// room both sides; (d) WIN-HI, one boundary at exactly `⌊2T/3⌋`, with room;
 /// (e) THIRD-LO, `T mod 3 ≠ 0`, one boundary at `⌊T/3⌋`; (f) THIRD-HI,
 /// `2T mod 3 ≠ 0`, one boundary at `⌈2T/3⌉`; (g) LEFT-ROOM, one boundary in
-/// the middle third whose left share `l` has `l + max_leaf_cost > U`. Each
-/// runs at every page size where its solver finds cells.
+/// the middle third whose left share `l` has `l + max_leaf_cost > U`; (h)
+/// NEAREST (card A-4a-E-F1), two boundaries in the window at different
+/// distances from `T/2`, the farther one first, so that the nearest is the
+/// one taken. Each runs at every page size where its solver finds cells.
 ///
 /// Pass, each case at each size: the left page (the root's first child) holds
 /// exactly the oracle's first `m` cells and the right page the rest; the
@@ -788,7 +851,7 @@ fn split_shape(pool: &Pool<TreeFile>, root: u64) -> Result<SplitShape, StoreErro
 /// root LPID unchanged; `leak_check`. Mutants G12 LEAF-POINT-BALANCED-LE (a),
 /// G13 GROUP-NEAREST-LE (b), G14 WINDOW-LO-OPEN (c), G15 WINDOW-HI-OPEN (d),
 /// G18 THIRD-LO-FLOOR (e), G19 THIRD-HI-CEIL (f), G16 WINDOW-ROOM-LEFT-OFF
-/// (g).
+/// (g), and the A-4a-E gate's OWN6 WINDOW-FIRST-NOT-NEAREST (h).
 #[test]
 fn split_point_edges() {
     for edge in EDGES {
