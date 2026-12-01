@@ -74,7 +74,8 @@
 //! or after `drop(p)`, or dropped; `MapFrameUnlatched`).
 //! Each kill is forced by its pause, as A-3c-C-D's variants 20–24 are. Their
 //! controllers declare `ReleaseAllOnDrop` first (A-3c-C-D-F1's rule, local to
-//! these four tests): every pause is released when the scope closure returns.
+//! these four tests and to `frame_take_after_latch`): every pause is released
+//! when the scope closure returns.
 //!
 //! Card A-4a-G (follow-up A-3c-C-G-F1; verdict A-3c-C-G's NIT):
 //! `MapFrameUnlatched` fires under MapLeaf `i`'s frame's exclusive latch,
@@ -84,6 +85,12 @@
 //! an event, with every map-latch park of its fixture's MapLeafs reported, so
 //! a first touch that took a map latch fails the test instead of hanging its
 //! join.
+//!
+//! Card A-4a-G-F1 (verdict A-4a-G's F1, the gate's OWN1): the early side of
+//! that take. `frame_take_after_latch` holds MapLeaf 1's frame's latch with a
+//! first touch paused at its draw, and reads `taken_to` at the checkpoint's
+//! queueing on that latch (`LatchQueued`), where M4 (ii) has pinned the frame
+//! and holds no latch of it: 1, so a take made before the latch fails it.
 
 mod buf_support;
 mod wb_support;
@@ -2745,15 +2752,16 @@ fn full_level_two_root_case() -> Result<(), String> {
     Ok(())
 }
 
-/// A-3c-C-D-F1's rule, local to the four A-3c-C-G tests below (card
-/// A-3c-C-G, Limit 3; the form of `tests/ck_step2.rs`'s guard): every pause
-/// is released when this drops. Declared as the first local of a
-/// `thread::scope` closure, the guard covers each return path the compiler
-/// builds from there: an `Err` or `?` taken while a thread is paused, and
-/// the `?` of a joined thread's panic, so the scope's joins end and the test
-/// fails instead of hanging in them. It frees pauses only; on the normal
-/// path it releases nothing that is still armed, since every controller has
-/// released or joined everything before its last line.
+/// A-3c-C-D-F1's rule, local to the four A-3c-C-G tests below and to
+/// `frame_take_after_latch` (card A-3c-C-G, Limit 3, card A-4a-G-F1; the form
+/// of `tests/ck_step2.rs`'s guard): every pause is released when this drops.
+/// Declared as the first local of a `thread::scope` closure, the guard covers
+/// each return path the compiler builds from there: an `Err` or `?` taken
+/// while a thread is paused, and the `?` of a joined thread's panic, so the
+/// scope's joins end and the test fails instead of hanging in them. It frees
+/// pauses only; on the normal path it releases nothing that is still armed,
+/// since every controller has released or joined everything before its last
+/// line.
 struct ReleaseAllOnDrop<'a>(&'a Pauser);
 
 impl Drop for ReleaseAllOnDrop<'_> {
@@ -3529,6 +3537,165 @@ fn frame_take_before_unpin_case() -> Result<(), String> {
         Err(e) => return Err(format!("the pause's record: {e}")),
     }
     let root = got.r_c?.map_err(|e| format!("C's checkpoint: {e}"))?;
+    check_image(&file, root, &oracle, 1, &pool, 2)?;
+    if pool.poison().class().is_some() {
+        return Err("the store is poisoned".into());
+    }
+    Ok(())
+}
+
+/// What `frame_take_after_latch`'s controller recorded before it judged.
+struct QueuedTake {
+    /// W's first event.
+    first: Event,
+    /// The event that ended the wait for C's queueing on MapLeaf 1's frame's
+    /// latch: that queueing, C's end, or any other.
+    queued: Event,
+    /// MapLeaf 1's frame's pin count, its latch's holders and waiting
+    /// requests, and the list's `taken_to`, read at C's queueing.
+    at_queue: Result<((u64, Holders, u32), u64), String>,
+    /// The reserve's index for a copy of MapLeaf 1, read once both threads
+    /// ended.
+    found: Result<Option<u32>, String>,
+    /// W's and C's calls.
+    r_w: Result<Result<(), String>, String>,
+    r_c: Result<Result<ImageMapRoot, String>, String>,
+}
+
+/// The A-4a-G gate's OWN1, TAKE-BEFORE-LATCH (card A-4a-G-F1, the follow-up
+/// of verdict A-4a-G; S-STORE §13 step 2: "It takes a MapLeaf's content from
+/// its frame under the frame's latch ... So once the map phase has taken a
+/// MapLeaf's content, no writer copies the MapLeaf and no evictor records it,
+/// each deciding under the latch of the MapLeaf's frame ... since a take from
+/// a frame is made under that latch"; §5.6 "When it copies": a MapLeaf whose
+/// content epoch is `e − 1` is copied at its first mutation in epoch `e`
+/// "... unless the map phase has taken that content for image `e − 1`";
+/// `step2.rs`'s M4 (ii): "The take from a frame is made under its latch").
+/// `frame_take_before_unpin` reads the list's `taken_to` where the take must
+/// already be made, so it kills a take that is late or missing, never one
+/// that is early: a take made after M4 (ii) pinned the frame and before it
+/// held the latch excludes no writer, since each reads `taken` under that
+/// latch. Here MapLeaf 1 is resident, dirty at content epoch 1, with no copy,
+/// and W holds its frame's exclusive latch: W's first touch of MapLeaf 1 found
+/// it untaken under that latch and is paused at its draw, its copy not yet
+/// installed. C's checkpoint reaches M4 (ii) for MapLeaf 1 with `taken_to`
+/// at 1, MapLeaf 0's take: it pins the frame, and its exclusive request
+/// queues on the latch W holds, which `LatchQueued` reports. There the
+/// controller reads the frame (W's pin and C's, W's exclusive hold, C's one
+/// request waiting) and the list's `taken_to`: 1. A build that takes MapLeaf
+/// 1 between its pin and its latch has 2 there and fails in every run. W is
+/// then released: its copy is installed and MapLeaf 1 moves to content epoch
+/// 2; C, granted the latch, finds it at `k+1` and takes MapLeaf 1 from the
+/// copy (M4 (iii)), so once both ended the reserve holds no copy of MapLeaf
+/// 1, and image 1 reads back through S2 as the oracle has it, page 5 at its
+/// epoch-1 marker.
+#[test]
+fn frame_take_after_latch() {
+    frame_take_after_latch_case().unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// `frame_take_after_latch`'s controller: W a first touch of MapLeaf 1,
+/// paused at its draw under the frame's exclusive latch; C the checkpoint,
+/// read at its queueing on that latch through calls that wait for nothing W
+/// or C holds; W is released, and both threads are joined before the record
+/// is judged.
+fn frame_take_after_latch_case() -> Result<(), String> {
+    let oracle = fixture_oracle(31, &[], &[1])?;
+    let (file, pool) = ckpt_fixture::<StdPrimitives>(31, &[], &[1], false)?;
+    let f1 = frame_of(&pool, mapleaf(1)).map_err(said)?;
+    let pz = Pauser::new();
+    pool.set_hook(Some(m4_budget(pz.hook())));
+    pz.pause_at(HookPoint::DrawCandidate, NO_KEY);
+    pz.report(HookPoint::LatchQueued, mapleaf(1));
+    let got = thread::scope(|s| -> Result<QueuedTake, String> {
+        let _release = ReleaseAllOnDrop(&pz);
+        // W: the frame is resident, so the touch pins and latches it at
+        // once; MapLeaf 1 is untaken, so the touch needs its copy and draws
+        // for a frame to put it in.
+        let w = spawn(s, &pz, "W", || {
+            first_touch(&pool, mapleaf(1), 0).map_err(said)
+        });
+        let first = pz.next_event();
+        if !arrived(&first, HookPoint::DrawCandidate, NO_KEY) {
+            pz.release_all();
+            return Ok(QueuedTake {
+                first,
+                queued: Event::Disconnected,
+                at_queue: Err("C did not run".into()),
+                found: Err("C did not run".into()),
+                r_w: joined(w.join()),
+                r_c: Ok(Err("C did not run".into())),
+            });
+        }
+        let c = spawn(s, &pz, "C", || s1_checkpoint(&pool).map_err(said));
+        // The one event waited for: C's queueing on MapLeaf 1's frame's
+        // latch, W's. Each read is made by a call that waits for nothing W
+        // or C holds; anything else is recorded.
+        let queued = pz.next_event();
+        let at_queue = match queued {
+            Event::Seen(HookPoint::LatchQueued, k, f) if k == mapleaf(1) && f == f1 => {
+                let pins = pool.frame_info(f1).map_err(said).map(|i| i.pins);
+                let latch = pool
+                    .latch_info(f1)
+                    .map_err(said)
+                    .map(|i| (i.holders, i.waiting));
+                let taken_to = pool.image_map_info().map_err(said).map(|i| i.taken_to);
+                match (pins, latch, taken_to) {
+                    (Ok(pins), Ok((holders, waiting)), Ok(taken_to)) => {
+                        Ok(((pins, holders, waiting), taken_to))
+                    }
+                    (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => Err(e),
+                }
+            }
+            _ => Err("C's first event was not its queueing on MapLeaf 1's frame's latch".into()),
+        };
+        pz.release(HookPoint::DrawCandidate, NO_KEY);
+        let r_w = joined(w.join());
+        let r_c = joined(c.join());
+        let found = pool.reserve_find(ImageKey::map(0, 1)).map_err(said);
+        Ok(QueuedTake {
+            first,
+            queued,
+            at_queue,
+            found,
+            r_w,
+            r_c,
+        })
+    })?;
+    if !arrived(&got.first, HookPoint::DrawCandidate, NO_KEY) {
+        return Err(format!(
+            "W's first event was {:?}; W's call: {:?}",
+            got.first, got.r_w
+        ));
+    }
+    if got.queued != Event::Seen(HookPoint::LatchQueued, mapleaf(1), f1) {
+        return Err(format!(
+            "C's first event was {:?}, not Seen(LatchQueued, MapLeaf(1), {f1:?}); C's call: {:?}",
+            got.queued, got.r_c
+        ));
+    }
+    let (frame, taken_to) = got
+        .at_queue
+        .map_err(|e| format!("the record at C's queueing: {e}"))?;
+    if frame != (2, Holders::Exclusive, 1) {
+        return Err(format!(
+            "at C's queueing MapLeaf 1's frame has {frame:?}, not (2, Exclusive, 1): its pin \
+             count, its latch's holders and its waiting requests"
+        ));
+    }
+    if taken_to != 1 {
+        return Err(format!(
+            "at C's queueing on MapLeaf 1's frame's latch the list's `taken_to` is {taken_to}, \
+             not 1: M4 (ii) took MapLeaf 1 before it held the frame's latch"
+        ));
+    }
+    got.r_w?.map_err(|e| format!("W's first touch: {e}"))?;
+    let root = got.r_c?.map_err(|e| format!("C's checkpoint: {e}"))?;
+    if let Some(index) = got.found? {
+        return Err(format!(
+            "the reserve holds a copy of MapLeaf 1 at index {index} after the checkpoint"
+        ));
+    }
     check_image(&file, root, &oracle, 1, &pool, 2)?;
     if pool.poison().class().is_some() {
         return Err("the store is poisoned".into());
