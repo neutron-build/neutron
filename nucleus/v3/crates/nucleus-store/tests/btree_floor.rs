@@ -22,6 +22,7 @@ use std::sync::Condvar as StdCondvar;
 use std::sync::Mutex as StdMutex;
 use std::sync::PoisonError;
 use std::thread;
+use std::time::{Duration, Instant};
 
 use btree_support::f_min;
 use btree_wb_support::{
@@ -347,6 +348,24 @@ const ROUND_BOUND: usize = 64;
 
 /// How many events a wait may pass before it is an error: a count.
 const EVENT_BOUND: usize = 4096;
+
+/// The note the watchdog sends the controller once [`WAIT_DEADLINE`] passed
+/// (card A-4a-F-F1).
+const DEADLINE: &str = "the test's deadline";
+
+/// How long all of `t_alloc_restart_pool_floor`'s waits together may last,
+/// on the clock: the test takes a tenth of a second, so a wait still open
+/// this long is a thread nothing will release or an event nothing will send.
+/// Its count bounds stay (the restart budget, [`EVENT_BOUND`],
+/// [`ROUND_BOUND`]): this ends the waits no count sees, where nothing at all
+/// happens (card A-4a-F-F1; verdict A-4a-F, F1: 1 hang in 9 gate runs).
+const WAIT_DEADLINE: Duration = Duration::from_secs(60);
+
+/// How long after [`WAIT_DEADLINE`] the script's threads have to end, once
+/// every pause is released, Z's rounds are closed and the gate is opened: a
+/// thread still running then is blocked in the store, and only ending the
+/// test binary ends the wait on it.
+const JOIN_GRACE: Duration = Duration::from_secs(30);
 
 /// The restart budget of both inserts together: a count.
 const RESTART_BUDGET: usize = 96;
@@ -755,6 +774,23 @@ struct Report {
     flip_level: u8,
     /// What did not hold.
     problems: Vec<String>,
+}
+
+/// The next event of `t_alloc_restart_pool_floor`'s controller: the one door
+/// every wait of its script takes its events through (card A-4a-F-F1). The
+/// watchdog's [`DEADLINE`] note is an error that names the wait `what`, so
+/// no wait outlives [`WAIT_DEADLINE`]; every other event is the controller's.
+fn next_event(ctl: &Ctl<Tag, StdPrimitives>, what: &str) -> Result<Seen<Tag>, String> {
+    let seen = ctl.next_event()?;
+    if seen == Seen::Note(DEADLINE) {
+        return Err(format!(
+            "{what}: the test's deadline of {} s passed while the controller waited, so a thread \
+             is paused or blocked that nothing will release, or an event was never sent (card \
+             A-4a-F-F1)",
+            WAIT_DEADLINE.as_secs()
+        ));
+    }
+    Ok(seen)
 }
 
 /// The next event for which `want` answers true, passing over every other;
