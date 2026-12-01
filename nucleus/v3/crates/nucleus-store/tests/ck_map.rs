@@ -70,10 +70,20 @@
 //! `listed` read before the MapInner's latch; `MapLeafRefLatching`),
 //! `root_image_ref_moved` (SG02: `set_image_ref`'s root re-read under its
 //! latch dropped; `MapRootLatching`) and `frame_take_before_unpin` (SS07b:
-//! M4 (ii)'s take moved between `drop(g)` and `drop(p)`; `MapFrameUnlatched`).
+//! M4 (ii)'s take moved out from under the frame's latch, to after `drop(g)`
+//! or after `drop(p)`, or dropped; `MapFrameUnlatched`).
 //! Each kill is forced by its pause, as A-3c-C-D's variants 20–24 are. Their
 //! controllers declare `ReleaseAllOnDrop` first (A-3c-C-D-F1's rule, local to
 //! these four tests): every pause is released when the scope closure returns.
+//!
+//! Card A-4a-G (follow-up A-3c-C-G-F1; verdict A-3c-C-G's NIT):
+//! `MapFrameUnlatched` fires under MapLeaf `i`'s frame's exclusive latch,
+//! after M4 (ii)'s take, and `frame_take_before_unpin` reads the list's
+//! `taken_to` there, so a take moved past the latch's release (SS07b′) fails
+//! it with SS06, SS07 and SS07b. `null_base_list_look` waits for Y's end as
+//! an event, with every map-latch park of its fixture's MapLeafs reported, so
+//! a first touch that took a map latch fails the test instead of hanging its
+//! join.
 
 mod buf_support;
 mod wb_support;
