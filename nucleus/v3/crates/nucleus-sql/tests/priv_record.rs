@@ -1065,6 +1065,27 @@ fn t_priv_record() {
             &[("u", Some(&[2]), None, None, false)],
             rec(&[], &[TEXTEQ], &[]),
         ),
+        // Card C-2i, follow-up C-2i-F2 (verdict C-2i's F2; PG17
+        // `transformGroupClauseExpr`, `findTargetlistEntrySQL92`): a GROUP BY
+        // item by position or by an output column's name is the select item's
+        // expression, bound once. At the base and the card's tip the record
+        // held `u` twice, the second entry read by nothing; and the group key
+        // of an unknown select item was unknown, so no equality was recorded
+        // where §5.1 gives the item's, text after §3.3's resolution (PG17
+        // `addTargetToGroupList`, code reading, not run).
+        (
+            "SELECT (SELECT a FROM u LIMIT 1) FROM t GROUP BY 1",
+            &[
+                ("t", Some(&[]), None, None, false),
+                ("u", Some(&[1]), None, None, false),
+            ],
+            rec(&[INT8], &[INT4EQ], &[]),
+        ),
+        (
+            "SELECT 'y' FROM t GROUP BY 1",
+            &[("t", Some(&[]), None, None, false)],
+            rec(&[], &[TEXTEQ], &[]),
+        ),
         // Card C-2d, follow-up C-2c-F1 (verdict C-2c's N pairs; PG 17.11,
         // the gate's `pg/c2c.out`): the ON condition and the USING
         // comparisons of a parenthesized join on the right of a join stay in

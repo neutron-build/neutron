@@ -1694,6 +1694,69 @@ fn t_bind_surface() {
         assert_eq!(s.outputs[0].relation, Some(t), "X02: the column is t.a");
         assert_eq!(s.outputs[0].attno, Some(1), "X02: the column is t.a");
     }
+
+    // Card C-2i, follow-up C-2i-F2 (verdict C-2i; PG17
+    // `transformGroupClauseExpr`, whose `findTargetlistEntrySQL92` gives the
+    // targetlist entry and transforms nothing again): a GROUP BY item by
+    // position or by an output column's name is the select item's expression,
+    // bound once, and the select list takes that binding. The range table
+    // holds one entry per FROM item (at the card's tip: `t`, `u`, `u`, the
+    // second `u` read by nothing), the group expression and the select list's
+    // item are the same expression, and the copy's column references of the
+    // item's own expression are the select list's, as they were when the
+    // select list bound the item itself. The tower counts are in
+    // `t_bind_cost_counts`.
+    {
+        let s = support::bind(
+            &c,
+            "postgres",
+            DEFAULT_PATH,
+            "SELECT (SELECT a FROM u LIMIT 1) FROM t GROUP BY 1",
+        )
+        .unwrap();
+        assert_eq!(support::rte_names(&s), vec!["t".to_owned(), "u".to_owned()]);
+        let nucleus_sql::SetExpr::Select(select) = &s.query.as_ref().unwrap().body else {
+            panic!("not one SELECT");
+        };
+        assert!(
+            select.group_by[0].same_as(&select.select_list[0].expr),
+            "the group expression is the select list's item"
+        );
+        assert_eq!(
+            support::outputs(&s),
+            vec![("a".to_owned(), "integer".to_owned())],
+            "the output column is the select list's"
+        );
+        // Both read the one `u` entry: the group expression's reference and
+        // the select list's copy, each the subquery's own select list, whose
+        // clause is the select list's in both (GROUP BY's binding first, as
+        // the statement is walked).
+        let select_list = nucleus_sql::Clause::SelectList;
+        assert_eq!(
+            s.column_refs(),
+            vec![
+                (1, 1, "a".to_owned(), select_list),
+                (1, 1, "a".to_owned(), select_list)
+            ],
+            "one entry, read twice"
+        );
+    }
+    for sql in [
+        "SELECT a + 1 AS x FROM t GROUP BY x",
+        "SELECT v FROM tv GROUP BY 1",
+    ] {
+        let s = support::bind(&c, "postgres", DEFAULT_PATH, sql).unwrap();
+        let refs = s.column_refs();
+        for clause in [
+            nucleus_sql::Clause::GroupBy,
+            nucleus_sql::Clause::SelectList,
+        ] {
+            assert!(
+                refs.iter().any(|(_, _, _, bound_in)| *bound_in == clause),
+                "{sql}: no reference bound in {clause:?}, found {refs:?}"
+            );
+        }
+    }
     let s = support::bind(
         &c,
         "postgres",
@@ -1903,6 +1966,13 @@ fn t_bind_surface() {
 /// holds at most `2 * depth + 2` entries, and the record one entry per
 /// relation entry of it, so no orphan entry. The towers are the gate's probe
 /// built (`probe-src/zz_gate3_probe.rs`), with the lengths it measured.
+///
+/// Card C-2i's rework, follow-up C-2i-F2 (verdict C-2i's F4, the C-2i gate's
+/// `probe-ptip.tsv` T-group): the towers of GROUP BYs, built as
+/// [`group_tower`] says, with the bound `depth + 2`. At the base and at the
+/// card's tip a GROUP BY item by position or by an output column's name bound
+/// the select item again, and the range table and the record doubled at each
+/// level: 4, 8, 32, 128 and 512 entries at depth 1, 2, 4, 6 and 8.
 #[test]
 fn t_bind_cost_counts() {
     // The crate's contract (lib.rs): 16 MiB of stack in a debug build.
@@ -1920,6 +1990,34 @@ fn tower(depth: usize, k: usize) -> String {
         inner = format!("(SELECT count({inner}) FROM u)");
     }
     format!("SELECT count({inner}) FROM t")
+}
+
+/// A tower of GROUP BYs (card C-2i, follow-up C-2i-F2): `inner` as
+/// [`tower`]'s, wrapped `depth` times in `(SELECT inner FROM u GROUP BY 1
+/// LIMIT 1)`, or by an output column's name, `(SELECT inner AS x FROM u
+/// GROUP BY x LIMIT 1)` when `by_name`, and the statement is `SELECT inner
+/// FROM t GROUP BY 1`, or `SELECT inner AS x FROM t GROUP BY x`. A GROUP BY
+/// item by position or by an output column's name is the select item's
+/// expression, bound once, so the range table is `t`'s entry and one `u`
+/// entry per wrapper, `depth + 2` in all.
+fn group_tower(depth: usize, k: usize, by_name: bool) -> String {
+    let terms: Vec<&str> = std::iter::repeat_n("a", k).collect();
+    let mut inner = format!("(SELECT {} FROM u LIMIT 1)", terms.join(" + "));
+    let (wrap, alias) = if by_name {
+        (
+            "(SELECT {} AS x FROM u GROUP BY x LIMIT 1)",
+            " AS x FROM t GROUP BY x",
+        )
+    } else {
+        (
+            "(SELECT {} FROM u GROUP BY 1 LIMIT 1)",
+            " FROM t GROUP BY 1",
+        )
+    };
+    for _ in 0..depth {
+        inner = wrap.replace("{}", &inner);
+    }
+    format!("SELECT {inner}{alias}")
 }
 
 /// The counts of each tower: `(depth, k)`, the length of its statement as the
@@ -1962,6 +2060,48 @@ fn cost_towers() {
                 "depth {depth}, k {k}: the statement is {} bytes, the probe's {}",
                 sql.len(),
                 len
+            ));
+        }
+    }
+    // The towers of GROUP BYs (card C-2i, follow-up C-2i-F2): by position and
+    // by an output column's name, with the lengths of the statements as this
+    // rework's probe measured them (`impl-C-2i-rw1/probe-*.tsv`). The bound
+    // is the count: `depth + 2` entries, `t`'s and one `u` per wrapper, and
+    // the record one entry per relation entry of it.
+    for (depth, k, by_name, len) in [
+        (8usize, 1usize, false, 330usize),
+        (8, 64, false, 582),
+        (12, 64, false, 722),
+        (14, 1, false, 540),
+        (8, 64, true, 627),
+        (12, 64, true, 787),
+    ] {
+        let sql = group_tower(depth, k, by_name);
+        let tower = format!("depth {depth}, k {k}, by name: {by_name}");
+        if sql.len() != len {
+            failures.push(format!(
+                "{tower}: the statement is {} bytes, the probe's {len}",
+                sql.len()
+            ));
+        }
+        let statement = support::bind(&c, "postgres", DEFAULT_PATH, &sql)
+            .unwrap_or_else(|error| panic!("{tower}: {error:?}"));
+        let relations = statement
+            .range_table
+            .iter()
+            .filter(|rte| matches!(rte.kind, nucleus_sql::RteKind::Relation { .. }))
+            .count();
+        if statement.range_table.len() > depth + 2 {
+            failures.push(format!(
+                "{tower}: the range table has {} entries, more than {}",
+                statement.range_table.len(),
+                depth + 2
+            ));
+        }
+        if statement.privileges.relations.len() != relations {
+            failures.push(format!(
+                "{tower}: the record has {} entries for {relations} relation entries",
+                statement.privileges.relations.len()
             ));
         }
     }

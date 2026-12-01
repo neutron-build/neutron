@@ -2320,6 +2320,22 @@ fn t_priv_check() {
             before: TEXTEQ_REVOKED,
             ..case("Q-1 GROUP BY 1", "r2", "SELECT v FROM tv GROUP BY 1", denied("function", "texteq"))
         },
+        // Card C-2i, follow-up C-2i-F2 (verdict C-2i's F2): a GROUP BY item by
+        // position is the select item's expression, bound once, and an
+        // unknown one is resolved to text (§3.3), so the group key's equality
+        // is text's (§5.1), as 17.11's is (PG17 `addTargetToGroupList` makes
+        // an UNKNOWN targetlist entry TEXT: code reading, not run). At the
+        // base and the card's tip the group key stayed unknown here, nothing
+        // was recorded and the check passed.
+        Case {
+            before: TEXTEQ_REVOKED,
+            ..case(
+                "C-2i-F2 GROUP BY 1 over an unknown literal, texteq",
+                "r2",
+                "SELECT 'y' FROM t GROUP BY 1",
+                denied("function", "texteq"),
+            )
+        },
         // The closure holds `texteq` as well: `||` compares text (§8 O-8 names
         // the one 17.11 named first).
         Case {
