@@ -646,15 +646,6 @@ fn latch_fair_cold<H: Harness>(loading: bool) -> Result<(), String> {
     ctl.report("S1 waiting", move |msg| {
         msg.is_pool_at(GateExclusiveWaiting, PageKey::Lpid(0))
     })?;
-    ctl.report("evict write", |msg| {
-        matches!(
-            msg,
-            Msg::Pool {
-                point: EvictWrite,
-                ..
-            }
-        )
-    })?;
     let mut ld: Option<Answer<H, Result<(), StoreError>>> = None;
     let mut rd: Option<Read<H>> = None;
     let mut w: Option<Answer<H, Result<Inserted, StoreError>>> = None;
@@ -748,17 +739,26 @@ fn latch_fair_cold<H: Harness>(loading: bool) -> Result<(), String> {
     if !violations.is_empty() {
         return Err(format!("the hook recorded violations: {violations:?}"));
     }
-    // No `EvictWrite` after `GateExclusiveWaiting`.
+    // No `EvictWrite` after `GateExclusiveWaiting` (verdict A-4a-E-B, F1):
+    // the point fires with the victim's key (`evict.rs` E4), never with
+    // `NO_KEY`, so the check matches every firing, whatever its key.
     let log = ctl.log()?;
     let s1_at = log
         .iter()
         .position(|msg| msg.is_pool_at(GateExclusiveWaiting, PageKey::Lpid(0)))
         .ok_or("S1 never waited")?;
-    if log[s1_at..]
-        .iter()
-        .any(|msg| msg.is_pool_at(EvictWrite, PageKey::Lpid(0)))
-    {
-        return Err("an EvictWrite followed S1's GateExclusiveWaiting".to_string());
+    if let Some(evict) = log[s1_at..].iter().find(|msg| {
+        matches!(
+            msg,
+            Msg::Pool {
+                point: EvictWrite,
+                ..
+            }
+        )
+    }) {
+        return Err(format!(
+            "an EvictWrite followed S1's GateExclusiveWaiting: {evict:?}"
+        ));
     }
     let read = rd_out
         .ok_or("Rd was not started")?
