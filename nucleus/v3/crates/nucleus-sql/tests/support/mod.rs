@@ -1000,12 +1000,14 @@ impl MemCatalog {
         self.grant("r1", "pt", Privilege::Select, Some(Grant::Columns(vec![1])));
         self.grant("r1", "ps.x", Privilege::Select, Some(Grant::Table));
         self.grant("r2", "t", Privilege::Select, Some(Grant::Table));
-        for rel in ["u", "tv", "pt", "cp", "np", "t2"] {
+        // §6: "`r2` … holds SELECT on every table of `public`", the four of
+        // card C-2h among them.
+        for rel in ["u", "tv", "pt", "cp", "np", "t2", "ca", "cb", "dd", "gc"] {
             self.grant("r2", rel, Privilege::Select, Some(Grant::Table));
         }
-        // §6: "`r2` … holds INSERT and UPDATE on `ca`, `dd` and `gc`" (card C-2h,
-        // D-14), and no SELECT on them: a CHECK's column references add no
-        // SELECT set, which `t_priv_check` reads as `r2` (K03).
+        // §6: "… and holds INSERT and UPDATE on `ca`, `dd` and `gc`" (card C-2h,
+        // D-14). That a CHECK's column references add no SELECT set,
+        // `t_priv_check` reads as `r2` with SELECT on `ca` revoked (K03).
         for rel in ["ca", "dd", "gc"] {
             self.grant("r2", rel, Privilege::Insert, Some(Grant::Table));
             self.grant("r2", rel, Privilege::Update, Some(Grant::Table));

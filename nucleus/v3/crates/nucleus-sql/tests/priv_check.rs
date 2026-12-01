@@ -333,6 +333,166 @@ const G1N_ON_R1_INT4EQ_REVOKED: &[Change] = &[
     revoked("int4eq", &[INT4, INT4]),
 ];
 
+// Card C-2h (draft 4 of §5.1): the types the pairs' revoked functions name,
+// beyond `INT4` above.
+const INT2: u32 = 21;
+const INT8: u32 = 20;
+const BOOL: u32 = 16;
+const FLOAT4: u32 = 700;
+const FLOAT8: u32 = 701;
+const NUMERIC: u32 = 1700;
+const TEXT: u32 = 25;
+const BYTEA: u32 = 17;
+const TIME: u32 = 1083;
+const TIMESTAMP: u32 = 1114;
+const INTERVAL: u32 = 1186;
+const UUID: u32 = 2950;
+const JSONB: u32 = 3802;
+const ANYARRAY: u32 = 2277;
+const CSTRING: u32 = 2275;
+const OID: u32 = 26;
+const CHAR: u32 = 18;
+const INTERNAL: u32 = 2281;
+
+/// EXECUTE on `texteq(text, text)` revoked from PUBLIC.
+const TEXTEQ_REVOKED: &[Change] = &[revoked("texteq", &[TEXT, TEXT])];
+/// EXECUTE on `numeric_eq(numeric, numeric)` revoked from PUBLIC.
+const NUMERIC_EQ_REVOKED: &[Change] = &[revoked("numeric_eq", &[NUMERIC, NUMERIC])];
+/// EXECUTE on `array_eq(anyarray, anyarray)` revoked from PUBLIC.
+const ARRAY_EQ_REVOKED: &[Change] = &[revoked("array_eq", &[ANYARRAY, ANYARRAY])];
+/// EXECUTE on `int8eq(int8, int8)` revoked from PUBLIC.
+const INT8EQ_REVOKED: &[Change] = &[revoked("int8eq", &[INT8, INT8])];
+/// EXECUTE on `byteaeq(bytea, bytea)` revoked from PUBLIC.
+const BYTEAEQ_REVOKED: &[Change] = &[revoked("byteaeq", &[BYTEA, BYTEA])];
+/// EXECUTE on `float8eq(float8, float8)` revoked from PUBLIC.
+const FLOAT8EQ_REVOKED: &[Change] = &[revoked("float8eq", &[FLOAT8, FLOAT8])];
+/// EXECUTE on `hashint4(int4)` revoked from PUBLIC.
+const HASHINT4_REVOKED: &[Change] = &[revoked("hashint4", &[INT4])];
+/// EXECUTE on `hashint4(int4)` and on `hashint8(int8)` revoked from PUBLIC.
+const HASHINT4_INT8_REVOKED: &[Change] =
+    &[revoked("hashint4", &[INT4]), revoked("hashint8", &[INT8])];
+/// EXECUTE on `hash_numeric(numeric)` revoked from PUBLIC.
+const HASH_NUMERIC_REVOKED: &[Change] = &[revoked("hash_numeric", &[NUMERIC])];
+/// EXECUTE on `hashtext(text)` revoked from PUBLIC.
+const HASHTEXT_REVOKED: &[Change] = &[revoked("hashtext", &[TEXT])];
+/// EXECUTE on `int4ne(int4, int4)` revoked from PUBLIC.
+const INT4NE_REVOKED: &[Change] = &[revoked("int4ne", &[INT4, INT4])];
+/// EXECUTE on `int4ge(int4, int4)` revoked from PUBLIC.
+const INT4GE_REVOKED: &[Change] = &[revoked("int4ge", &[INT4, INT4])];
+/// EXECUTE on `int4lt(int4, int4)` revoked from PUBLIC.
+const INT4LT_REVOKED: &[Change] = &[revoked("int4lt", &[INT4, INT4])];
+/// EXECUTE on `int84ge(int8, int4)` revoked from PUBLIC.
+const INT84GE_REVOKED: &[Change] = &[revoked("int84ge", &[INT8, INT4])];
+/// EXECUTE on `int82eq(int8, int2)` revoked from PUBLIC.
+const INT82EQ_REVOKED: &[Change] = &[revoked("int82eq", &[INT8, INT2])];
+/// EXECUTE on `int48eq(int4, int8)` revoked from PUBLIC.
+const INT48EQ_REVOKED: &[Change] = &[revoked("int48eq", &[INT4, INT8])];
+/// EXECUTE on `int48lt(int4, int8)` revoked from PUBLIC.
+const INT48LT_REVOKED: &[Change] = &[revoked("int48lt", &[INT4, INT8])];
+/// EXECUTE on `int84le(int8, int4)` revoked from PUBLIC.
+const INT84LE_REVOKED: &[Change] = &[revoked("int84le", &[INT8, INT4])];
+/// EXECUTE on `btint4cmp(int4, int4)` revoked from PUBLIC.
+const BTINT4CMP_REVOKED: &[Change] = &[revoked("btint4cmp", &[INT4, INT4])];
+/// EXECUTE on `booleq(bool, bool)` revoked from PUBLIC.
+const BOOLEQ_REVOKED: &[Change] = &[revoked("booleq", &[BOOL, BOOL])];
+/// EXECUTE on `boolne(bool, bool)` revoked from PUBLIC.
+const BOOLNE_REVOKED: &[Change] = &[revoked("boolne", &[BOOL, BOOL])];
+/// EXECUTE on `textne(text, text)` revoked from PUBLIC.
+const TEXTNE_REVOKED: &[Change] = &[revoked("textne", &[TEXT, TEXT])];
+/// EXECUTE on `text_ge(text, text)` revoked from PUBLIC.
+const TEXT_GE_REVOKED: &[Change] = &[revoked("text_ge", &[TEXT, TEXT])];
+/// EXECUTE on `text_pattern_ge(text, text)` revoked from PUBLIC.
+const TEXT_PATTERN_GE_REVOKED: &[Change] = &[revoked("text_pattern_ge", &[TEXT, TEXT])];
+/// EXECUTE on `text_pattern_lt(text, text)` revoked from PUBLIC.
+const TEXT_PATTERN_LT_REVOKED: &[Change] = &[revoked("text_pattern_lt", &[TEXT, TEXT])];
+/// EXECUTE on `textnlike(text, text)` revoked from PUBLIC.
+const TEXTNLIKE_REVOKED: &[Change] = &[revoked("textnlike", &[TEXT, TEXT])];
+/// EXECUTE on `texticnlike(text, text)` revoked from PUBLIC.
+const TEXTICNLIKE_REVOKED: &[Change] = &[revoked("texticnlike", &[TEXT, TEXT])];
+/// EXECUTE on `textregexne(text, text)` revoked from PUBLIC.
+const TEXTREGEXNE_REVOKED: &[Change] = &[revoked("textregexne", &[TEXT, TEXT])];
+/// EXECUTE on `int4mul(int4, int4)` revoked from PUBLIC.
+const INT4MUL_REVOKED: &[Change] = &[revoked("int4mul", &[INT4, INT4])];
+/// EXECUTE on `now()` revoked from PUBLIC.
+const NOW_REVOKED: &[Change] = &[revoked("now", &[])];
+/// EXECUTE on `length(text)` revoked from PUBLIC.
+const LENGTH_REVOKED: &[Change] = &[revoked("length", &[TEXT])];
+/// EXECUTE on `lpad(text, int4, text)` revoked from PUBLIC.
+const LPAD_3_REVOKED: &[Change] = &[revoked("lpad", &[TEXT, INT4, TEXT])];
+/// EXECUTE on `date_pli(date, int4)` revoked from PUBLIC.
+const DATE_PLI_REVOKED: &[Change] = &[revoked("date_pli", &[1082, INT4])];
+/// EXECUTE on `int4out(int4)` revoked from PUBLIC.
+const INT4OUT_REVOKED: &[Change] = &[revoked("int4out", &[INT4])];
+/// EXECUTE on `textin(cstring)` revoked from PUBLIC.
+const TEXTIN_REVOKED: &[Change] = &[revoked("textin", &[CSTRING])];
+/// EXECUTE on `int4out(int4)` and on `textin(cstring)` revoked from PUBLIC.
+const INT4OUT_TEXTIN_REVOKED: &[Change] =
+    &[revoked("int4out", &[INT4]), revoked("textin", &[CSTRING])];
+/// EXECUTE on `varcharin(cstring, oid, int4)` revoked from PUBLIC.
+const VARCHARIN_REVOKED: &[Change] = &[revoked("varcharin", &[CSTRING, OID, INT4])];
+/// EXECUTE on `textout(text)` revoked from PUBLIC.
+const TEXTOUT_REVOKED: &[Change] = &[revoked("textout", &[TEXT])];
+/// EXECUTE on `int4in(cstring)` revoked from PUBLIC.
+const INT4IN_REVOKED: &[Change] = &[revoked("int4in", &[CSTRING])];
+/// EXECUTE on `boolout(bool)` revoked from PUBLIC.
+const BOOLOUT_REVOKED: &[Change] = &[revoked("boolout", &[BOOL])];
+/// EXECUTE on `array_out(anyarray)` revoked from PUBLIC.
+const ARRAY_OUT_REVOKED: &[Change] = &[revoked("array_out", &[ANYARRAY])];
+/// EXECUTE on `array_in(cstring, oid, int4)` revoked from PUBLIC.
+const ARRAY_IN_REVOKED: &[Change] = &[revoked("array_in", &[CSTRING, OID, INT4])];
+/// EXECUTE on `hashchar("char")`, on `hashint2(int2)`, on `hashfloat4(float4)`,
+/// on `hashfloat8(float8)`, on `hashvarlena(internal)`, on `time_hash(time)`,
+/// on `timestamp_hash(timestamp)`, on `interval_hash(interval)`, on
+/// `uuid_hash(uuid)` and on `jsonb_hash(jsonb)` revoked from PUBLIC, each alone.
+/// (`hash_array`: an IN list over arrays is 42883 here, `array_eq` being
+/// polymorphic and dropped (§8 O-3): card C-2j's bind-error row.)
+/// `hashchar("char")`: bool's default hash class is `"char"`'s, a type it is
+/// binary-coercible to (§1.2).
+const HASHCHAR_REVOKED: &[Change] = &[revoked("hashchar", &[CHAR])];
+const HASHINT2_REVOKED: &[Change] = &[revoked("hashint2", &[INT2])];
+const HASHFLOAT4_REVOKED: &[Change] = &[revoked("hashfloat4", &[FLOAT4])];
+const HASHFLOAT8_REVOKED: &[Change] = &[revoked("hashfloat8", &[FLOAT8])];
+/// `hashvarlena(internal)`: the row PG17's `pg_proc` gives it (bytea's hash).
+const HASHVARLENA_REVOKED: &[Change] = &[revoked("hashvarlena", &[INTERNAL])];
+const TIME_HASH_REVOKED: &[Change] = &[revoked("time_hash", &[TIME])];
+const TIMESTAMP_HASH_REVOKED: &[Change] = &[revoked("timestamp_hash", &[TIMESTAMP])];
+const INTERVAL_HASH_REVOKED: &[Change] = &[revoked("interval_hash", &[INTERVAL])];
+const UUID_HASH_REVOKED: &[Change] = &[revoked("uuid_hash", &[UUID])];
+const JSONB_HASH_REVOKED: &[Change] = &[revoked("jsonb_hash", &[JSONB])];
+
+/// K03: EXECUTE on `int48lt(int4, int8)` revoked from PUBLIC, and SELECT on
+/// `ca (i)` revoked from `r2`.
+const K03_NO_SELECT_ON_CA: &[Change] = &[
+    revoked("int48lt", &[INT4, INT8]),
+    Change::RevokeRelation {
+        role: "r2",
+        relation: "ca",
+        privilege: Privilege::Select,
+        columns: &[1],
+    },
+];
+/// SELECT on `ca (i)` revoked from `r2` alone: the control of K03.
+const K03_NO_SELECT_ONLY: &[Change] = &[Change::RevokeRelation {
+    role: "r2",
+    relation: "ca",
+    privilege: Privilege::Select,
+    columns: &[1],
+}];
+
+/// A 42501 `permission denied for %s %s`.
+const fn denied(kind: &'static str, name: &'static str) -> Outcome {
+    Outcome::Denied(kind, name)
+}
+
+/// A constant `k` nine times, comma-separated, as a string literal.
+macro_rules! nine {
+    ($k:literal) => {
+        concat!(
+            $k, ", ", $k, ", ", $k, ", ", $k, ", ", $k, ", ", $k, ", ", $k, ", ", $k, ", ", $k
+        )
+    };
+}
+
 /// Run one pair: `Err` says how its outcome differs from the pair's.
 fn run_case(case: &Case) -> Result<(), String> {
     let mut c = MemCatalog::new();
@@ -2121,6 +2281,891 @@ fn t_priv_check() {
             Outcome::Denied("table", "pt"),
         ),
         case("(SELECT a FROM pt) ORDER BY a", "r1", "(SELECT a FROM pt) ORDER BY a", runs),
+        // Card C-2h (draft 4 of §5.1): the pairs of the equalities, of a list's
+        // hash function, of the CHECK constraints, defaults, generated columns
+        // and SQL bodies, of the conversions by I/O and of the type-family
+        // closure. The roles are §6's: `r2` holds SELECT on every table the
+        // pairs read and INSERT and UPDATE on `ca`, `dd` and `gc`, and no
+        // SELECT on those three.
+        //
+        // §5.1's equalities of GROUP BY, DISTINCT and the set operations
+        // (`s4a` EQT, EQ; `C-2f-card/pg/c2f.out` U; `c2f2.out` E): with EXECUTE
+        // on `texteq(text, text)` revoked from PUBLIC, denied `texteq`.
+        Case {
+            before: TEXTEQ_REVOKED,
+            ..case("Q-1 GROUP BY v", "r2", "SELECT 1 FROM tv GROUP BY v", denied("function", "texteq"))
+        },
+        Case {
+            before: TEXTEQ_REVOKED,
+            ..case("Q-1 GROUP BY 1", "r2", "SELECT v FROM tv GROUP BY 1", denied("function", "texteq"))
+        },
+        // The closure holds `texteq` as well: `||` compares text (§8 O-8 names
+        // the one 17.11 named first).
+        Case {
+            before: TEXTEQ_REVOKED,
+            ..case("Q-1 GROUP BY v || 'x'", "r2", "SELECT 1 FROM tv GROUP BY v || 'x'", denied("function", "texteq"))
+        },
+        Case {
+            before: TEXTEQ_REVOKED,
+            ..case("Q-1 USING (a) GROUP BY d", "r2", "SELECT 1 FROM t JOIN u USING (a) GROUP BY d", denied("function", "texteq"))
+        },
+        Case {
+            before: TEXTEQ_REVOKED,
+            ..case("Q-1 DISTINCT v", "r2", "SELECT DISTINCT v FROM tv", denied("function", "texteq"))
+        },
+        Case {
+            before: TEXTEQ_REVOKED,
+            ..case("Q-1 DISTINCT i, tx", "r2", "SELECT DISTINCT i, tx FROM tv", denied("function", "texteq"))
+        },
+        Case {
+            before: TEXTEQ_REVOKED,
+            ..case("Q-1 UNION", "r2", "SELECT v FROM tv UNION SELECT v FROM tv", denied("function", "texteq"))
+        },
+        Case {
+            before: TEXTEQ_REVOKED,
+            ..case("Q-1 INTERSECT", "r2", "SELECT v FROM tv INTERSECT SELECT v FROM tv", denied("function", "texteq"))
+        },
+        Case {
+            before: TEXTEQ_REVOKED,
+            ..case("Q-1 EXCEPT", "r2", "SELECT v FROM tv EXCEPT SELECT v FROM tv", denied("function", "texteq"))
+        },
+        Case {
+            before: TEXTEQ_REVOKED,
+            ..case("Q-1 INTERSECT ALL", "r2", "SELECT v FROM tv INTERSECT ALL SELECT v FROM tv", denied("function", "texteq"))
+        },
+        Case {
+            before: TEXTEQ_REVOKED,
+            ..case("Q-1 EXCEPT ALL", "r2", "SELECT v FROM tv EXCEPT ALL SELECT v FROM tv", denied("function", "texteq"))
+        },
+        // UNION ALL excepted, the INTERSECT inside it not.
+        Case {
+            before: TEXTEQ_REVOKED,
+            ..case("Q-1 UNION ALL (INTERSECT)", "r2", "SELECT v FROM tv UNION ALL (SELECT v FROM tv INTERSECT SELECT v FROM tv)", denied("function", "texteq"))
+        },
+        Case {
+            before: TEXTEQ_REVOKED,
+            ..case("Q-1 constants UNION", "r2", "SELECT 'a'::text UNION SELECT 'b'::text", denied("function", "texteq"))
+        },
+        Case {
+            before: TEXTEQ_REVOKED,
+            ..case("Q-1 FROM subquery UNION", "r2", "SELECT 1 FROM (SELECT v FROM tv UNION SELECT v FROM tv) s", denied("function", "texteq"))
+        },
+        Case {
+            before: TEXTEQ_REVOKED,
+            ..case("Q-1 EXISTS UNION", "r2", "SELECT 1 WHERE EXISTS (SELECT v FROM tv UNION SELECT v FROM tv)", denied("function", "texteq"))
+        },
+        // The DISTINCT's equality (text) is recorded before the UNION ALL's
+        // column's (int4, which the revoke does not touch).
+        Case {
+            before: TEXTEQ_REVOKED,
+            ..case("Q-1 DISTINCT over UNION ALL", "r2", "SELECT DISTINCT x FROM (SELECT v AS x FROM tv UNION ALL SELECT v FROM tv) s", denied("function", "texteq"))
+        },
+        Case {
+            before: TEXTEQ_REVOKED,
+            ..case("Q-1 DISTINCT, UNION ALL", "r2", "SELECT i FROM (SELECT DISTINCT v, i FROM tv) s UNION ALL SELECT i FROM tv", denied("function", "texteq"))
+        },
+        // The scalar subquery's GROUP BY tx, its output dropped by 17.11's
+        // plan (§8 O-8): the equality of the common type of the step, text.
+        Case {
+            before: TEXTEQ_REVOKED,
+            ..case("Q-1 scalar subquery GROUP BY tx", "r2", "SELECT (SELECT max(i) FROM tv GROUP BY tx LIMIT 1)", denied("function", "texteq"))
+        },
+        // Run on 17.11 and here: UNION ALL, a one-argument DISTINCT, ORDER BY,
+        // HAVING, and an int4's equality where `texteq` is revoked.
+        case("Q-1 UNION ALL runs", "r2", "SELECT v FROM tv UNION ALL SELECT v FROM tv", runs),
+        Case {
+            before: TEXTEQ_REVOKED,
+            ..case("Q-1 count(DISTINCT v) runs", "r2", "SELECT count(DISTINCT v) FROM tv", runs)
+        },
+        Case {
+            before: TEXTEQ_REVOKED,
+            ..case("Q-1 ORDER BY v runs", "r2", "SELECT v FROM tv ORDER BY v", runs)
+        },
+        Case {
+            before: TEXTEQ_REVOKED,
+            ..case("Q-1 HAVING count(*) runs", "r2", "SELECT 1 FROM tv HAVING count(*) > 0", runs)
+        },
+        Case {
+            before: TEXTEQ_REVOKED,
+            ..case("Q-1 UNION of int4 runs", "r2", "SELECT i FROM tv UNION SELECT i FROM tv", runs)
+        },
+        Case {
+            before: INT4EQ_REVOKED,
+            ..case("Q-1 GROUP BY i", "r2", "SELECT 1 FROM tv GROUP BY i", denied("function", "int4eq"))
+        },
+        Case {
+            before: INT4EQ_REVOKED,
+            ..case("Q-1 UNION of int4", "r2", "SELECT i FROM tv UNION SELECT i FROM tv", denied("function", "int4eq"))
+        },
+        Case {
+            before: NUMERIC_EQ_REVOKED,
+            ..case("Q-1 GROUP BY n", "r2", "SELECT 1 FROM tv GROUP BY n", denied("function", "numeric_eq"))
+        },
+        // The step's common type after §3.6, numeric, not the left operand's.
+        Case {
+            before: NUMERIC_EQ_REVOKED,
+            ..case("Q-1 UNION int4, numeric", "r2", "SELECT i FROM tv UNION SELECT n FROM tv", denied("function", "numeric_eq"))
+        },
+        Case {
+            before: ARRAY_EQ_REVOKED,
+            ..case("Q-1 GROUP BY ARRAY[v]", "r2", "SELECT 1 FROM tv GROUP BY ARRAY[v]", denied("function", "array_eq"))
+        },
+        Case {
+            before: ARRAY_EQ_REVOKED,
+            ..case("Q-1 DISTINCT ARRAY[i]", "r2", "SELECT DISTINCT ARRAY[i] FROM tv", denied("function", "array_eq"))
+        },
+        Case {
+            before: ARRAY_EQ_REVOKED,
+            ..case("Q-1 UNION ARRAY[i]", "r2", "SELECT ARRAY[i] FROM tv UNION SELECT ARRAY[i] FROM tv", denied("function", "array_eq"))
+        },
+        // The ON CONFLICT arbiter's equality is not recorded (§8 O-8).
+        Case {
+            before: INT4EQ_REVOKED,
+            ..case("Q-1 ON CONFLICT DO NOTHING runs", "r8", "INSERT INTO t VALUES (5) ON CONFLICT (a) DO NOTHING", runs)
+        },
+        // §5.1's equality of an aggregate's DISTINCT (`s4c` A, B, F): with
+        // `texteq` revoked, denied `texteq`; the one-argument forms run.
+        Case {
+            before: TEXTEQ_REVOKED,
+            ..case("aggregate DISTINCT string_agg(v, ',')", "r2", "SELECT string_agg(DISTINCT v, ',') FROM tv", denied("function", "texteq"))
+        },
+        Case {
+            before: TEXTEQ_REVOKED,
+            ..case("aggregate DISTINCT string_agg(tx, tx)", "r2", "SELECT string_agg(DISTINCT tx, tx) FROM tv", denied("function", "texteq"))
+        },
+        Case {
+            before: TEXTEQ_REVOKED,
+            ..case("aggregate DISTINCT string_agg(v, v)", "r2", "SELECT string_agg(DISTINCT v, v) FROM tv", denied("function", "texteq"))
+        },
+        Case {
+            before: TEXTEQ_REVOKED,
+            ..case("aggregate DISTINCT string_agg(i::text, ',')", "r2", "SELECT string_agg(DISTINCT i::text, ',') FROM tv", denied("function", "texteq"))
+        },
+        Case {
+            before: TEXTEQ_REVOKED,
+            ..case("aggregate DISTINCT WHERE false", "r2", "SELECT string_agg(DISTINCT v, ',') FROM tv WHERE false", denied("function", "texteq"))
+        },
+        Case {
+            before: TEXTEQ_REVOKED,
+            ..case("aggregate DISTINCT constant", "r2", "SELECT string_agg(DISTINCT 'x', ',') FROM tv", denied("function", "texteq"))
+        },
+        Case {
+            before: TEXTEQ_REVOKED,
+            ..case("aggregate DISTINCT HAVING", "r2", "SELECT 1 FROM tv HAVING string_agg(DISTINCT v, ',') IS NOT NULL", denied("function", "texteq"))
+        },
+        Case {
+            before: TEXTEQ_REVOKED,
+            ..case("aggregate DISTINCT scalar subquery", "r2", "SELECT (SELECT string_agg(DISTINCT v, ',') FROM tv)", denied("function", "texteq"))
+        },
+        Case {
+            before: TEXTEQ_REVOKED,
+            ..case("aggregate DISTINCT EXISTS", "r2", "SELECT 1 WHERE EXISTS (SELECT string_agg(DISTINCT v, ',') FROM tv)", denied("function", "texteq"))
+        },
+        Case {
+            before: TEXTEQ_REVOKED,
+            ..case("count(DISTINCT v) runs", "r2", "SELECT count(DISTINCT v) FROM tv", runs)
+        },
+        Case {
+            before: TEXTEQ_REVOKED,
+            ..case("max(DISTINCT tx) runs", "r2", "SELECT max(DISTINCT tx) FROM tv", runs)
+        },
+        Case {
+            before: TEXTEQ_REVOKED,
+            ..case("string_agg(v, ',') runs", "r2", "SELECT string_agg(v, ',') FROM tv", runs)
+        },
+        Case {
+            before: TEXTEQ_REVOKED,
+            ..case("count(DISTINCT v) GROUP BY i runs", "r2", "SELECT i, count(DISTINCT v) FROM tv GROUP BY i", runs)
+        },
+        Case {
+            before: BYTEAEQ_REVOKED,
+            ..case("aggregate DISTINCT bytea", "r2", "SELECT string_agg(DISTINCT '\\x01'::bytea, '\\x02'::bytea) FROM tv", denied("function", "byteaeq"))
+        },
+        Case {
+            before: BYTEAEQ_REVOKED,
+            ..case("string_agg(bytea, bytea) runs", "r2", "SELECT string_agg('\\x01'::bytea, '\\x02'::bytea) FROM tv", runs)
+        },
+        // The arguments are float8 after their coercion to `corr`'s input type.
+        Case {
+            before: FLOAT8EQ_REVOKED,
+            ..case("aggregate DISTINCT corr(i, n)", "r2", "SELECT corr(DISTINCT i, n) FROM tv", denied("function", "float8eq"))
+        },
+        Case {
+            before: INT4EQ_REVOKED,
+            ..case("aggregate DISTINCT corr(i, i), int4eq runs", "r2", "SELECT corr(DISTINCT i, i) FROM tv", runs)
+        },
+        Case {
+            before: NUMERIC_EQ_REVOKED,
+            ..case("aggregate DISTINCT corr(n, n), numeric_eq runs", "r2", "SELECT corr(DISTINCT n, n) FROM tv", runs)
+        },
+        // §5.1's equality of the subquery's side (`s4c` S; `s4d` T; `s4e` E):
+        // `t.c` int8 and `u.a` int4; with `int4eq` revoked, denied `int4eq`.
+        Case {
+            before: INT4EQ_REVOKED,
+            ..case("F1 c IN (SELECT a FROM u)", "r2", "SELECT c IN (SELECT a FROM u) FROM t", denied("function", "int4eq"))
+        },
+        Case {
+            before: INT4EQ_REVOKED,
+            ..case("F1 c = ANY (SELECT a FROM u)", "r2", "SELECT c = ANY (SELECT a FROM u) FROM t", denied("function", "int4eq"))
+        },
+        Case {
+            before: INT4EQ_REVOKED,
+            ..case("F1 c = SOME (SELECT a FROM u)", "r2", "SELECT c = SOME (SELECT a FROM u) FROM t", denied("function", "int4eq"))
+        },
+        Case {
+            before: INT4EQ_REVOKED,
+            ..case("F1 c NOT IN (SELECT a FROM u)", "r2", "SELECT c NOT IN (SELECT a FROM u) FROM t", denied("function", "int4eq"))
+        },
+        Case {
+            before: INT4EQ_REVOKED,
+            ..case("F1 c IN (SELECT a FROM u WHERE false)", "r2", "SELECT c IN (SELECT a FROM u WHERE false) FROM t", denied("function", "int4eq"))
+        },
+        Case {
+            before: INT4EQ_REVOKED,
+            ..case("F1 c IN (SELECT 1)", "r2", "SELECT c IN (SELECT 1) FROM t", denied("function", "int4eq"))
+        },
+        Case {
+            before: INT4EQ_REVOKED,
+            ..case("F1 8::int8 IN (SELECT a FROM u)", "r2", "SELECT 8::int8 IN (SELECT a FROM u)", denied("function", "int4eq"))
+        },
+        Case {
+            before: INT4EQ_REVOKED,
+            ..case("F1 WHERE c IN (SELECT a FROM u)", "r2", "SELECT 1 FROM t WHERE c IN (SELECT a FROM u)", denied("function", "int4eq"))
+        },
+        Case {
+            before: INT4EQ_REVOKED,
+            ..case("F1 WHERE c NOT IN (SELECT a FROM u)", "r2", "SELECT 1 FROM t WHERE c NOT IN (SELECT a FROM u)", denied("function", "int4eq"))
+        },
+        Case {
+            before: INT4EQ_REVOKED,
+            ..case("F1 WHERE c IN (...) OR b = 'q'", "r2", "SELECT 1 FROM t WHERE c IN (SELECT a FROM u) OR b = 'q'", denied("function", "int4eq"))
+        },
+        // The comparison in the subquery's WHERE between `u.d` and the
+        // enclosing `t.b` is text's; the subquery's side is int4's.
+        Case {
+            before: INT4EQ_REVOKED,
+            ..case("F1 WHERE c IN (SELECT a FROM u WHERE u.d = t.b)", "r2", "SELECT 1 FROM t WHERE c IN (SELECT a FROM u WHERE u.d = t.b)", denied("function", "int4eq"))
+        },
+        // The IN's side is text's; the WHERE's comparison `u.a = t.c` has
+        // `u.a` over the subquery's own columns, int4.
+        Case {
+            before: INT4EQ_REVOKED,
+            ..case("F1 WHERE b IN (SELECT d FROM u WHERE u.a = t.c)", "r2", "SELECT 1 FROM t WHERE b IN (SELECT d FROM u WHERE u.a = t.c)", denied("function", "int4eq"))
+        },
+        Case {
+            before: INT4EQ_REVOKED,
+            ..case("F1 EXISTS (u.a = t.c)", "r2", "SELECT EXISTS (SELECT 1 FROM u WHERE u.a = t.c) FROM t", denied("function", "int4eq"))
+        },
+        Case {
+            before: INT4EQ_REVOKED,
+            ..case("F1 EXISTS (t.c = u.a)", "r2", "SELECT EXISTS (SELECT 1 FROM u WHERE t.c = u.a) FROM t", denied("function", "int4eq"))
+        },
+        Case {
+            before: INT4EQ_REVOKED,
+            ..case("F1 EXISTS (u.a + 0 = t.c)", "r2", "SELECT EXISTS (SELECT 1 FROM u WHERE u.a + 0 = t.c) FROM t", denied("function", "int4eq"))
+        },
+        Case {
+            before: INT4EQ_REVOKED,
+            ..case("F1 EXISTS (u.a = t.c + 0)", "r2", "SELECT EXISTS (SELECT 1 FROM u WHERE u.a = t.c + 0) FROM t", denied("function", "int4eq"))
+        },
+        Case {
+            before: INT4EQ_REVOKED,
+            ..case("F1 EXISTS (... AND u.d = 'y')", "r2", "SELECT EXISTS (SELECT 1 FROM u WHERE u.a = t.c AND u.d = 'y') FROM t", denied("function", "int4eq"))
+        },
+        Case {
+            before: INT4EQ_REVOKED,
+            ..case("F1 EXISTS (... LIMIT 1)", "r2", "SELECT EXISTS (SELECT 1 FROM u WHERE u.a = t.c LIMIT 1) FROM t", denied("function", "int4eq"))
+        },
+        Case {
+            before: INT4EQ_REVOKED,
+            ..case("F1 NOT EXISTS (u.a = t.c)", "r2", "SELECT NOT EXISTS (SELECT 1 FROM u WHERE u.a = t.c) FROM t", denied("function", "int4eq"))
+        },
+        Case {
+            before: INT4EQ_REVOKED,
+            ..case("F1 WHERE EXISTS (u.a = t.c)", "r2", "SELECT 1 FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.a = t.c)", denied("function", "int4eq"))
+        },
+        Case {
+            before: INT4EQ_REVOKED,
+            ..case("F1 WHERE EXISTS (...) OR b = 'q'", "r2", "SELECT 1 FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.a = t.c) OR b = 'q'", denied("function", "int4eq"))
+        },
+        Case {
+            before: INT4EQ_REVOKED,
+            ..case("F1 WHERE NOT EXISTS (...) OR b = 'q'", "r2", "SELECT 1 FROM t WHERE NOT EXISTS (SELECT 1 FROM u WHERE u.a = t.c) OR b = 'q'", denied("function", "int4eq"))
+        },
+        // The side's equality is numeric's: the statement runs with `int4eq`
+        // revoked, as on 17.11.
+        Case {
+            before: INT4EQ_REVOKED,
+            ..case("F1 n IN (SELECT i FROM tv) runs", "r2", "SELECT n IN (SELECT i FROM tv) FROM tv", runs)
+        },
+        Case {
+            before: INT8EQ_REVOKED,
+            ..case("F1 a IN (SELECT c FROM t)", "r2", "SELECT a IN (SELECT c FROM t) FROM u", denied("function", "int8eq"))
+        },
+        Case {
+            before: INT8EQ_REVOKED,
+            ..case("F1 EXISTS (t.c = u.a)", "r2", "SELECT EXISTS (SELECT 1 FROM t WHERE t.c = u.a) FROM u", denied("function", "int8eq"))
+        },
+        // §5.1's hash function of a list (`s4f` P, T, N, O; `s4g` G, Q): with
+        // `hashint4(int4)` revoked from PUBLIC, denied `hashint4`.
+        Case {
+            before: HASHINT4_REVOKED,
+            ..case("T-7 i IN (1, …, 9)", "r2", "SELECT 1 FROM tv WHERE i IN (1, 2, 3, 4, 5, 6, 7, 8, 9)", denied("function", "hashint4"))
+        },
+        Case {
+            before: HASHINT4_REVOKED,
+            ..case("T-7 i NOT IN (1, …, 9)", "r2", "SELECT 1 FROM tv WHERE i NOT IN (1, 2, 3, 4, 5, 6, 7, 8, 9)", denied("function", "hashint4"))
+        },
+        Case {
+            before: HASHINT4_REVOKED,
+            ..case("T-7 i = ANY (ARRAY[1, …, 9])", "r2", "SELECT 1 FROM tv WHERE i = ANY (ARRAY[1, 2, 3, 4, 5, 6, 7, 8, 9])", denied("function", "hashint4"))
+        },
+        Case {
+            before: HASHINT4_REVOKED,
+            ..case("T-7 i = SOME (ARRAY[1, …, 9])", "r2", "SELECT 1 FROM tv WHERE i = SOME (ARRAY[1, 2, 3, 4, 5, 6, 7, 8, 9])", denied("function", "hashint4"))
+        },
+        Case {
+            before: HASHINT4_REVOKED,
+            ..case("T-7 i <> ALL (ARRAY[1, …, 9])", "r2", "SELECT 1 FROM tv WHERE i <> ALL (ARRAY[1, 2, 3, 4, 5, 6, 7, 8, 9])", denied("function", "hashint4"))
+        },
+        Case {
+            before: HASHINT4_REVOKED,
+            ..case("T-7 i = ANY ('{1,…,9}'::int4[])", "r2", "SELECT 1 FROM tv WHERE i = ANY ('{1,2,3,4,5,6,7,8,9}'::int4[])", denied("function", "hashint4"))
+        },
+        Case {
+            before: HASHINT4_REVOKED,
+            ..case("T-7 i <> ALL ('{1,…,9}'::int4[])", "r2", "SELECT 1 FROM tv WHERE i <> ALL ('{1,2,3,4,5,6,7,8,9}'::int4[])", denied("function", "hashint4"))
+        },
+        Case {
+            before: HASHINT4_REVOKED,
+            ..case("T-7 i IN (1, …, 8, NULL)", "r2", "SELECT 1 FROM tv WHERE i IN (1, 2, 3, 4, 5, 6, 7, 8, NULL)", denied("function", "hashint4"))
+        },
+        Case {
+            before: HASHINT4_REVOKED,
+            ..case("T-7 i IN (NULL × 9)", "r2", "SELECT 1 FROM tv WHERE i IN (NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)", denied("function", "hashint4"))
+        },
+        Case {
+            before: HASHINT4_REVOKED,
+            ..case("T-7 i NOT IN (1, …, 8, NULL)", "r2", "SELECT 1 FROM tv WHERE i NOT IN (1, 2, 3, 4, 5, 6, 7, 8, NULL)", denied("function", "hashint4"))
+        },
+        Case {
+            before: HASHINT4_REVOKED,
+            ..case("T-7 i IN (1 + 0, 2, …, 9)", "r2", "SELECT 1 FROM tv WHERE i IN (1 + 0, 2, 3, 4, 5, 6, 7, 8, 9)", denied("function", "hashint4"))
+        },
+        Case {
+            before: HASHINT4_REVOKED,
+            ..case("T-7 i IN (1, 1, …, 1)", "r2", "SELECT 1 FROM tv WHERE i IN (1, 1, 1, 1, 1, 1, 1, 1, 1)", denied("function", "hashint4"))
+        },
+        Case {
+            before: HASHINT4_REVOKED,
+            ..case("T-7 select list", "r2", "SELECT i IN (1, 2, 3, 4, 5, 6, 7, 8, 9) FROM tv", denied("function", "hashint4"))
+        },
+        // `i = ANY (ARRAY[ARRAY[1, 2, 3], …])` is 0A000 here (an array of arrays
+        // is outside the slice), and `ARRAY[1, 2, 3, 4] || ARRAY[5, 6, 7, 8, 9]`
+        // 42883 (`||` of arrays is polymorphic, §8 O-3): card C-2j's rows.
+        Case {
+            before: HASHINT4_REVOKED,
+            ..case("T-7 ON u.a IN (1, …, 9)", "r2", "SELECT 1 FROM t JOIN u ON u.a IN (1, 2, 3, 4, 5, 6, 7, 8, 9)", denied("function", "hashint4"))
+        },
+        Case {
+            before: HASHINT4_REVOKED,
+            ..case("T-7 HAVING i IN (1, …, 9)", "r2", "SELECT 1 FROM tv GROUP BY i HAVING i IN (1, 2, 3, 4, 5, 6, 7, 8, 9)", denied("function", "hashint4"))
+        },
+        Case {
+            before: HASHINT4_REVOKED,
+            ..case("T-7 CASE WHEN i IN (1, …, 9)", "r2", "SELECT CASE WHEN i IN (1, 2, 3, 4, 5, 6, 7, 8, 9) THEN 1 END FROM tv", denied("function", "hashint4"))
+        },
+        Case {
+            before: HASHINT4_REVOKED,
+            ..case("T-7 s.arr, a literal array", "r2", "SELECT 1 FROM tv, (SELECT '{1,2,3,4,5,6,7,8,9}'::int4[] AS arr) s WHERE i = ANY (s.arr)", denied("function", "hashint4"))
+        },
+        Case {
+            before: HASHINT4_REVOKED,
+            ..case("T-7 s.arr, ARRAY[…]", "r2", "SELECT 1 FROM tv, (SELECT ARRAY[1, 2, 3, 4, 5, 6, 7, 8, 9] AS arr) s WHERE i = ANY (s.arr)", denied("function", "hashint4"))
+        },
+        Case {
+            before: HASHINT4_REVOKED,
+            ..case("T-7 (SELECT ARRAY[…] AS arr FROM u) s", "r2", "SELECT 1 FROM tv, (SELECT ARRAY[1, 2, 3, 4, 5, 6, 7, 8, 9] AS arr FROM u) s WHERE i = ANY (s.arr)", denied("function", "hashint4"))
+        },
+        Case {
+            before: HASHINT4_REVOKED,
+            ..case("T-7 (SELECT arr FROM (…) s1) s", "r2", "SELECT 1 FROM tv, (SELECT arr FROM (SELECT ARRAY[1, 2, 3, 4, 5, 6, 7, 8, 9] AS arr) s1) s WHERE i = ANY (s.arr)", denied("function", "hashint4"))
+        },
+        Case {
+            before: HASHINT4_REVOKED,
+            ..case("T-7 a correlated scalar subquery", "r2", "SELECT (SELECT 1 FROM tv WHERE i = ANY (s.arr) LIMIT 1) FROM (SELECT ARRAY[1, 2, 3, 4, 5, 6, 7, 8, 9] AS arr) s", denied("function", "hashint4"))
+        },
+        Case {
+            before: HASHINT4_REVOKED,
+            ..case("T-7 i = ANY (s.arr), select list", "r2", "SELECT i = ANY (s.arr) FROM tv, (SELECT ARRAY[1, 2, 3, 4, 5, 6, 7, 8, 9] AS arr) s", denied("function", "hashint4"))
+        },
+        Case {
+            before: HASHINT4_REVOKED,
+            ..case("T-7 i = ANY (CASE … ARRAY[…] …)", "r2", "SELECT 1 FROM tv WHERE i = ANY (CASE WHEN true THEN ARRAY[1, 2, 3, 4, 5, 6, 7, 8, 9] ELSE ARRAY[i] END)", denied("function", "hashint4"))
+        },
+        // Run on 17.11 with `hashint4` revoked; here the closure holds
+        // `hashint4` for the compared type (stricter, §8 O-8).
+        Case {
+            before: HASHINT4_REVOKED,
+            ..case("T-7 i IN (1, …, 8), stricter", "r2", "SELECT 1 FROM tv WHERE i IN (1, 2, 3, 4, 5, 6, 7, 8)", denied("function", "hashint4"))
+        },
+        Case {
+            before: HASHINT4_REVOKED,
+            ..case("T-7 i NOT IN (1, …, 8), stricter", "r2", "SELECT 1 FROM tv WHERE i NOT IN (1, 2, 3, 4, 5, 6, 7, 8)", denied("function", "hashint4"))
+        },
+        Case {
+            before: HASHINT4_REVOKED,
+            ..case("T-7 i IN (1, …, 8, i), stricter", "r2", "SELECT 1 FROM tv WHERE i IN (1, 2, 3, 4, 5, 6, 7, 8, i)", denied("function", "hashint4"))
+        },
+        Case {
+            before: HASHINT4_REVOKED,
+            ..case("T-7 i IN (1, …, 8, CASE …), stricter", "r2", "SELECT 1 FROM tv WHERE i IN (1, 2, 3, 4, 5, 6, 7, 8, CASE WHEN true THEN 9 ELSE i END)", denied("function", "hashint4"))
+        },
+        Case {
+            before: HASHINT4_REVOKED,
+            ..case("T-7 SELECT i IN (1, …, 8), stricter", "r2", "SELECT i IN (1, 2, 3, 4, 5, 6, 7, 8) FROM tv", denied("function", "hashint4"))
+        },
+        Case {
+            before: HASHINT4_REVOKED,
+            ..case("T-7 i = ALL (ARRAY[1, …, 9]), stricter", "r2", "SELECT 1 FROM tv WHERE i = ALL (ARRAY[1, 2, 3, 4, 5, 6, 7, 8, 9])", denied("function", "hashint4"))
+        },
+        Case {
+            before: HASHINT4_REVOKED,
+            ..case("T-7 i <> ANY (ARRAY[1, …, 9]), stricter", "r2", "SELECT 1 FROM tv WHERE i <> ANY (ARRAY[1, 2, 3, 4, 5, 6, 7, 8, 9])", denied("function", "hashint4"))
+        },
+        // A cross-type list: `hashint8` is in the slice of (int8, int4) before
+        // `hashint4` (D-9: T-7 adds nothing; the closure holds both).
+        Case {
+            before: HASHINT4_INT8_REVOKED,
+            ..case("T-7 c IN (1, …, 9)", "r2", "SELECT 1 FROM t WHERE c IN (1, 2, 3, 4, 5, 6, 7, 8, 9)", denied("function", "hashint8"))
+        },
+        // Run on 17.11 with both revoked; here the closure holds `hashint8`
+        // for `c = ANY (int4[])` (int8 first met) and `hashint4` for the two
+        // over `i` (int4 first met): stricter, §8 O-8.
+        Case {
+            before: HASHINT4_INT8_REVOKED,
+            ..case("T-7 c = ANY ('{1,…,9}'::int4[]), stricter", "r2", "SELECT 1 FROM t WHERE c = ANY ('{1,2,3,4,5,6,7,8,9}'::int4[])", denied("function", "hashint8"))
+        },
+        Case {
+            before: HASHINT4_INT8_REVOKED,
+            ..case("T-7 i = ANY ('{1,…,9}'::int8[]), stricter", "r2", "SELECT 1 FROM tv WHERE i = ANY ('{1,2,3,4,5,6,7,8,9}'::int8[])", denied("function", "hashint4"))
+        },
+        Case {
+            before: HASHINT4_INT8_REVOKED,
+            ..case("T-7 i IN (1::int8, 2, …, 9), stricter", "r2", "SELECT 1 FROM tv WHERE i IN (1::int8, 2, 3, 4, 5, 6, 7, 8, 9)", denied("function", "hashint4"))
+        },
+        Case {
+            before: HASH_NUMERIC_REVOKED,
+            ..case("T-7 i IN (1.5, 2, …, 9)", "r2", "SELECT 1 FROM tv WHERE i IN (1.5, 2, 3, 4, 5, 6, 7, 8, 9)", denied("function", "hash_numeric"))
+        },
+        Case {
+            before: HASHTEXT_REVOKED,
+            ..case("T-7 v IN ('a', …, 'i')", "r2", "SELECT 1 FROM tv WHERE v IN ('a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i')", denied("function", "hashtext"))
+        },
+        Case {
+            before: HASHTEXT_REVOKED,
+            ..case("T-7 v = ANY ('{a,…,i}'::text[])", "r2", "SELECT 1 FROM tv WHERE v = ANY ('{a,b,c,d,e,f,g,h,i}'::text[])", denied("function", "hashtext"))
+        },
+        // With `int4eq` revoked, the negator's equality of a hashed NOT IN and
+        // `<> ALL`, recorded after the `<>`'s own function.
+        Case {
+            before: INT4EQ_REVOKED,
+            ..case("T-7 NOT IN, int4eq", "r2", "SELECT 1 FROM tv WHERE i NOT IN (1, 2, 3, 4, 5, 6, 7, 8, 9)", denied("function", "int4eq"))
+        },
+        Case {
+            before: INT4EQ_REVOKED,
+            ..case("T-7 <> ALL (ARRAY[1, …, 9]), int4eq", "r2", "SELECT 1 FROM tv WHERE i <> ALL (ARRAY[1, 2, 3, 4, 5, 6, 7, 8, 9])", denied("function", "int4eq"))
+        },
+        Case {
+            before: INT4EQ_REVOKED,
+            ..case("T-7 <> ALL ('{1,…,9}'::int4[]), int4eq", "r2", "SELECT 1 FROM tv WHERE i <> ALL ('{1,2,3,4,5,6,7,8,9}'::int4[])", denied("function", "int4eq"))
+        },
+        Case {
+            before: INT4EQ_REVOKED,
+            ..case("T-7 <> ALL (s.arr), int4eq", "r2", "SELECT 1 FROM tv, (SELECT ARRAY[1, 2, 3, 4, 5, 6, 7, 8, 9] AS arr) s WHERE i <> ALL (s.arr)", denied("function", "int4eq"))
+        },
+        // With each hash function of §1.2's list but `hash_array` revoked in
+        // turn, for its type T and a constant `k` of T: an IN list of nine
+        // constants of T is denied that function (the equality of T first met,
+        // not revoked).
+        Case {
+            before: HASHCHAR_REVOKED,
+            ..case("T-7 hashchar", "r2", concat!("SELECT 1 FROM (SELECT 'true'::boolean AS x FROM tv OFFSET 0) s WHERE x IN (", nine!("'true'::boolean"), ")"), denied("function", "hashchar"))
+        },
+        Case {
+            before: HASHINT2_REVOKED,
+            ..case("T-7 hashint2", "r2", concat!("SELECT 1 FROM (SELECT 1::int2 AS x FROM tv OFFSET 0) s WHERE x IN (", nine!("1::int2"), ")"), denied("function", "hashint2"))
+        },
+        Case {
+            before: HASHFLOAT4_REVOKED,
+            ..case("T-7 hashfloat4", "r2", concat!("SELECT 1 FROM (SELECT 1::float4 AS x FROM tv OFFSET 0) s WHERE x IN (", nine!("1::float4"), ")"), denied("function", "hashfloat4"))
+        },
+        Case {
+            before: HASHFLOAT8_REVOKED,
+            ..case("T-7 hashfloat8", "r2", concat!("SELECT 1 FROM (SELECT 1::float8 AS x FROM tv OFFSET 0) s WHERE x IN (", nine!("1::float8"), ")"), denied("function", "hashfloat8"))
+        },
+        Case {
+            before: HASH_NUMERIC_REVOKED,
+            ..case("T-7 hash_numeric", "r2", concat!("SELECT 1 FROM (SELECT 1.5 AS x FROM tv OFFSET 0) s WHERE x IN (", nine!("1.5"), ")"), denied("function", "hash_numeric"))
+        },
+        Case {
+            before: HASHTEXT_REVOKED,
+            ..case("T-7 hashtext", "r2", concat!("SELECT 1 FROM (SELECT 'x'::text AS x FROM tv OFFSET 0) s WHERE x IN (", nine!("'x'::text"), ")"), denied("function", "hashtext"))
+        },
+        Case {
+            before: HASHVARLENA_REVOKED,
+            ..case("T-7 hashvarlena", "r2", concat!("SELECT 1 FROM (SELECT '\\x01'::bytea AS x FROM tv OFFSET 0) s WHERE x IN (", nine!("'\\x01'::bytea"), ")"), denied("function", "hashvarlena"))
+        },
+        Case {
+            before: TIME_HASH_REVOKED,
+            ..case("T-7 time_hash", "r2", concat!("SELECT 1 FROM (SELECT '10:00'::time AS x FROM tv OFFSET 0) s WHERE x IN (", nine!("'10:00'::time"), ")"), denied("function", "time_hash"))
+        },
+        Case {
+            before: TIMESTAMP_HASH_REVOKED,
+            ..case("T-7 timestamp_hash", "r2", concat!("SELECT 1 FROM (SELECT '2020-01-01'::timestamp AS x FROM tv OFFSET 0) s WHERE x IN (", nine!("'2020-01-01'::timestamp"), ")"), denied("function", "timestamp_hash"))
+        },
+        Case {
+            before: INTERVAL_HASH_REVOKED,
+            ..case("T-7 interval_hash", "r2", concat!("SELECT 1 FROM (SELECT '1 day'::interval AS x FROM tv OFFSET 0) s WHERE x IN (", nine!("'1 day'::interval"), ")"), denied("function", "interval_hash"))
+        },
+        Case {
+            before: UUID_HASH_REVOKED,
+            ..case("T-7 uuid_hash", "r2", concat!("SELECT 1 FROM (SELECT '00000000-0000-0000-0000-000000000000'::uuid AS x FROM tv OFFSET 0) s WHERE x IN (", nine!("'00000000-0000-0000-0000-000000000000'::uuid"), ")"), denied("function", "uuid_hash"))
+        },
+        Case {
+            before: JSONB_HASH_REVOKED,
+            ..case("T-7 jsonb_hash", "r2", concat!("SELECT 1 FROM (SELECT '1'::jsonb AS x FROM tv OFFSET 0) s WHERE x IN (", nine!("'1'::jsonb"), ")"), denied("function", "jsonb_hash"))
+        },
+        // §5.1's CHECK constraints, defaults, generated columns and SQL bodies
+        // (`s4k` K01–K10; `gate-C-2-SPEC-4-c5/pg/g17.out` C and F; `pg2/g19.out`
+        // X; `g20`), as `r2` with INSERT and UPDATE on `ca`, `dd` and `gc`.
+        Case {
+            before: INT84LE_REVOKED,
+            ..case("CHECK of a UNION ALL arm", "r2", "SELECT count(*) FROM (SELECT i FROM ca UNION ALL SELECT i FROM cb) s WHERE i > 20", denied("function", "int84le"))
+        },
+        Case {
+            before: INT48LT_REVOKED,
+            ..case("CHECK, INSERT INTO ca", "r2", "INSERT INTO ca VALUES (1)", denied("function", "int48lt"))
+        },
+        Case {
+            before: INT48LT_REVOKED,
+            ..case("CHECK, UPDATE ca", "r2", "UPDATE ca SET i = 2", denied("function", "int48lt"))
+        },
+        // K03: a CHECK's column references add no SELECT set. As `r2` with
+        // SELECT on `ca (i)` revoked, `INSERT INTO ca VALUES (1)` is denied
+        // `int48lt`, not `ca`; with EXECUTE on `int48lt` kept, it runs.
+        Case {
+            before: K03_NO_SELECT_ON_CA,
+            ..case("CHECK, INSERT INTO ca, no SELECT on ca (i)", "r2", "INSERT INTO ca VALUES (1)", denied("function", "int48lt"))
+        },
+        Case {
+            before: K03_NO_SELECT_ONLY,
+            ..case("CHECK, INSERT INTO ca, no SELECT on ca (i), runs", "r2", "INSERT INTO ca VALUES (1)", runs)
+        },
+        Case {
+            before: NOW_REVOKED,
+            ..case("default now()", "r2", "INSERT INTO dd (a) VALUES (1)", denied("function", "now"))
+        },
+        // K05: `b` is given, and takes no default.
+        Case {
+            before: NOW_REVOKED,
+            ..case("default now(), b given", "r2", "INSERT INTO dd (a, b) VALUES (1, NULL)", runs)
+        },
+        Case {
+            before: LENGTH_REVOKED,
+            ..case("default length(text)", "r2", "INSERT INTO dd (a) VALUES (1)", denied("function", "length"))
+        },
+        Case {
+            before: INT4MUL_REVOKED,
+            ..case("generated column, INSERT", "r2", "INSERT INTO gc (i) VALUES (3)", denied("function", "int4mul"))
+        },
+        Case {
+            before: LPAD_3_REVOKED,
+            ..case("SQL body lpad", "r2", "SELECT lpad(tx, 5) FROM tv", denied("function", "lpad"))
+        },
+        Case {
+            before: DATE_PLI_REVOKED,
+            ..case("SQL body integer_pl_date", "r2", "SELECT 1 + '2020-01-01'::date", denied("function", "date_pli"))
+        },
+        // Stricter than 17.11, by §8 O-8: these run there (follow-up
+        // C-2-SPEC-4-F10's `g20` E01, E02 and E05 among them) and fail here,
+        // the record holding the calls always.
+        Case {
+            before: INT48LT_REVOKED,
+            ..case("CHECK, SELECT count(*) FROM ca, stricter", "r2", "SELECT count(*) FROM ca", denied("function", "int48lt"))
+        },
+        Case {
+            before: INT48LT_REVOKED,
+            ..case("CHECK, UPDATE ca WHERE false, stricter", "r2", "UPDATE ca SET i = 2 WHERE false", denied("function", "int48lt"))
+        },
+        Case {
+            before: INT84LE_REVOKED,
+            ..case("CHECK, SELECT count(*) FROM ca WHERE i > 20, stricter", "r2", "SELECT count(*) FROM ca WHERE i > 20", denied("function", "int84le"))
+        },
+        Case {
+            before: INT4MUL_REVOKED,
+            ..case("generated column, UPDATE gc, stricter", "r2", "UPDATE gc SET j = 2", denied("function", "int4mul"))
+        },
+        Case {
+            before: INT4MUL_REVOKED,
+            ..case("generated column, INSERT … SELECT 1 WHERE false, stricter", "r2", "INSERT INTO gc (i) SELECT 1 WHERE false", denied("function", "int4mul"))
+        },
+        Case {
+            before: LPAD_3_REVOKED,
+            ..case("SQL body lpad under WHERE false, stricter", "r2", "SELECT 1 FROM tv WHERE false AND lpad(tx, 5) = 'x'", denied("function", "lpad"))
+        },
+        // §3.4's conversions by I/O (`s4a` I; `C-2f-card/pg/c2f3.out` O, P).
+        Case {
+            before: INT4OUT_REVOKED,
+            ..case("Q-2 1::text", "r2", "SELECT 1::text", denied("function", "int4out"))
+        },
+        Case {
+            before: INT4OUT_REVOKED,
+            ..case("Q-2 1::varchar", "r2", "SELECT 1::varchar", denied("function", "int4out"))
+        },
+        Case {
+            before: INT4OUT_REVOKED,
+            ..case("Q-2 ARRAY[1]::text[]", "r2", "SELECT ARRAY[1]::text[]", denied("function", "int4out"))
+        },
+        Case {
+            before: INT4OUT_REVOKED,
+            ..case("Q-2 SELECT i FROM tv runs", "r2", "SELECT i FROM tv", runs)
+        },
+        Case {
+            before: INT4OUT_REVOKED,
+            ..case("Q-2 SELECT i::int8 FROM tv runs", "r2", "SELECT i::int8 FROM tv", runs)
+        },
+        Case {
+            before: TEXTIN_REVOKED,
+            ..case("Q-2 1::text, textin", "r2", "SELECT 1::text", denied("function", "textin"))
+        },
+        // With both revoked, 17.11 named `int4out` first: the record's order.
+        Case {
+            before: INT4OUT_TEXTIN_REVOKED,
+            ..case("Q-2 1::text, both", "r2", "SELECT 1::text", denied("function", "int4out"))
+        },
+        Case {
+            before: VARCHARIN_REVOKED,
+            ..case("Q-2 1::varchar, varcharin", "r2", "SELECT 1::varchar", denied("function", "varcharin"))
+        },
+        Case {
+            before: TEXTOUT_REVOKED,
+            ..case("Q-2 '5'::text::int4, textout", "r2", "SELECT '5'::text::int4", denied("function", "textout"))
+        },
+        Case {
+            before: INT4IN_REVOKED,
+            ..case("Q-2 '5'::text::int4, int4in", "r2", "SELECT '5'::text::int4", denied("function", "int4in"))
+        },
+        Case {
+            before: INT4IN_REVOKED,
+            ..case("Q-2 '5'::int4 runs", "r2", "SELECT '5'::int4", runs)
+        },
+        // `bool → text` has a cast function: no conversion by I/O.
+        Case {
+            before: BOOLOUT_REVOKED,
+            ..case("Q-2 true::text runs", "r2", "SELECT true::text", runs)
+        },
+        // Stricter than PG17, by §8 O-8: these run on 17.11 and fail here.
+        Case {
+            before: INT4OUT_REVOKED,
+            ..case("Q-2 i::text, stricter", "r2", "SELECT i::text FROM tv", denied("function", "int4out"))
+        },
+        Case {
+            before: INT4OUT_REVOKED,
+            ..case("Q-2 i::varchar, stricter", "r2", "SELECT i::varchar FROM tv", denied("function", "int4out"))
+        },
+        Case {
+            before: INT4OUT_REVOKED,
+            ..case("Q-2 ARRAY[i]::text[], stricter", "r2", "SELECT ARRAY[i]::text[] FROM tv", denied("function", "int4out"))
+        },
+        Case {
+            before: INT4OUT_REVOKED,
+            ..case("Q-2 NULL::int4::text, stricter", "r2", "SELECT NULL::int4::text", denied("function", "int4out"))
+        },
+        Case {
+            before: INT4OUT_REVOKED,
+            ..case("Q-2 (SELECT 1::text), stricter", "r2", "SELECT 1 FROM (SELECT 1::text) s", denied("function", "int4out"))
+        },
+        Case {
+            before: TEXTOUT_REVOKED,
+            ..case("Q-2 tx::int4, textout, stricter", "r2", "SELECT tx::int4 FROM tv", denied("function", "textout"))
+        },
+        Case {
+            before: INT4IN_REVOKED,
+            ..case("Q-2 tx::int4, int4in, stricter", "r2", "SELECT tx::int4 FROM tv", denied("function", "int4in"))
+        },
+        Case {
+            before: ARRAY_OUT_REVOKED,
+            ..case("Q-2 ARRAY[1]::text, stricter", "r2", "SELECT ARRAY[1]::text", denied("function", "array_out"))
+        },
+        Case {
+            before: ARRAY_OUT_REVOKED,
+            ..case("Q-2 ARRAY[i]::text, stricter", "r2", "SELECT ARRAY[i]::text FROM tv", denied("function", "array_out"))
+        },
+        Case {
+            before: ARRAY_IN_REVOKED,
+            ..case("Q-2 '{1}'::text::int4[], stricter", "r2", "SELECT '{1}'::text::int4[]", denied("function", "array_in"))
+        },
+        // §5.1's type-family closure (`s4h` X, SWV; `s4i` R1–R4, O8; `s4j` J;
+        // the gates' `g12`–`g15`): the negator of a negated operator.
+        Case {
+            before: INT4EQ_REVOKED,
+            ..case("closure NOT (i <> 1)", "r2", "SELECT 1 FROM tv WHERE NOT (i <> 1)", denied("function", "int4eq"))
+        },
+        Case {
+            before: INT4GE_REVOKED,
+            ..case("closure NOT (i < 1)", "r2", "SELECT 1 FROM tv WHERE NOT (i < 1)", denied("function", "int4ge"))
+        },
+        Case {
+            before: INT4GE_REVOKED,
+            ..case("closure NOT (i < 1), select list", "r2", "SELECT NOT (i < 1) FROM tv", denied("function", "int4ge"))
+        },
+        Case {
+            before: INT4GE_REVOKED,
+            ..case("closure NOT (i < 1), CASE", "r2", "SELECT CASE WHEN NOT (i < 1) THEN 1 END FROM tv", denied("function", "int4ge"))
+        },
+        Case {
+            before: INT4GE_REVOKED,
+            ..case("closure NOT (i < 1 AND i > 5)", "r2", "SELECT 1 FROM tv WHERE NOT (i < 1 AND i > 5)", denied("function", "int4ge"))
+        },
+        Case {
+            before: INT4NE_REVOKED,
+            ..case("closure NOT (i = 1)", "r2", "SELECT 1 FROM tv WHERE NOT (i = 1)", denied("function", "int4ne"))
+        },
+        Case {
+            before: INT4NE_REVOKED,
+            ..case("closure NOT (i = ANY (ARRAY[1, 2]))", "r2", "SELECT 1 FROM tv WHERE NOT (i = ANY (ARRAY[1, 2]))", denied("function", "int4ne"))
+        },
+        Case {
+            before: INT4NE_REVOKED,
+            ..case("closure NOT (i IN (1, 2))", "r2", "SELECT 1 FROM tv WHERE NOT (i IN (1, 2))", denied("function", "int4ne"))
+        },
+        Case {
+            before: INT84GE_REVOKED,
+            ..case("closure NOT (c < a)", "r2", "SELECT 1 FROM t WHERE NOT (c < a)", denied("function", "int84ge"))
+        },
+        Case {
+            before: TEXTNE_REVOKED,
+            ..case("closure NOT (v = tx)", "r2", "SELECT 1 FROM tv WHERE NOT (v = tx)", denied("function", "textne"))
+        },
+        Case {
+            before: TEXT_GE_REVOKED,
+            ..case("closure NOT (v < tx)", "r2", "SELECT 1 FROM tv WHERE NOT (v < tx)", denied("function", "text_ge"))
+        },
+        Case {
+            before: TEXT_PATTERN_GE_REVOKED,
+            ..case("closure NOT (tx ~<~ 'a')", "r2", "SELECT 1 FROM tv WHERE NOT (tx ~<~ 'a')", denied("function", "text_pattern_ge"))
+        },
+        Case {
+            before: TEXT_PATTERN_GE_REVOKED,
+            ..case("closure NOT (v ~<~ tx)", "r2", "SELECT 1 FROM tv WHERE NOT (v ~<~ tx)", denied("function", "text_pattern_ge"))
+        },
+        // The equivalence link: every ordered pair of int8, int4 and int2.
+        Case {
+            before: INT82EQ_REVOKED,
+            ..case("closure ON t.c = u.a WHERE u.a = 1::int2", "r2", "SELECT 1 FROM t JOIN u ON t.c = u.a WHERE u.a = 1::int2", denied("function", "int82eq"))
+        },
+        Case {
+            before: INT82EQ_REVOKED,
+            ..case("closure t, u WHERE t.c = u.a AND u.a = 1::int2", "r2", "SELECT 1 FROM t, u WHERE t.c = u.a AND u.a = 1::int2", denied("function", "int82eq"))
+        },
+        // LIKE binds to PG17's `~~`, whose negator is `textnlike` (D-4).
+        Case {
+            before: TEXTNLIKE_REVOKED,
+            ..case("closure NOT (tx LIKE 'a%')", "r2", "SELECT 1 FROM tv WHERE NOT (tx LIKE 'a%')", denied("function", "textnlike"))
+        },
+        Case {
+            before: TEXTICNLIKE_REVOKED,
+            ..case("closure NOT (tx ILIKE 'a%')", "r2", "SELECT 1 FROM tv WHERE NOT (tx ILIKE 'a%')", denied("function", "texticnlike"))
+        },
+        Case {
+            before: TEXTREGEXNE_REVOKED,
+            ..case("closure NOT (tx ~ 'a')", "r2", "SELECT 1 FROM tv WHERE NOT (tx ~ 'a')", denied("function", "textregexne"))
+        },
+        // A function that returns bool gives its arguments' types (`s4i` R2).
+        Case {
+            before: TEXT_GE_REVOKED,
+            ..case("closure starts_with(tx, 'abcd')", "r2", "SELECT 1 FROM tv WHERE starts_with(tx, 'abcd')", denied("function", "text_ge"))
+        },
+        Case {
+            before: TEXT_GE_REVOKED,
+            ..case("closure textlike(tx, 'abcd%')", "r2", "SELECT 1 FROM tv WHERE textlike(tx, 'abcd%')", denied("function", "text_ge"))
+        },
+        // Stricter than PG17, by §8 O-8: these run on 17.11 and fail here, the
+        // closure holding every member and procedure of the families.
+        Case {
+            before: INT4LT_REVOKED,
+            ..case("closure i = 1, int4lt, stricter", "r2", "SELECT 1 FROM tv WHERE i = 1", denied("function", "int4lt"))
+        },
+        Case {
+            before: INT4GE_REVOKED,
+            ..case("closure i < 1, int4ge, stricter", "r2", "SELECT 1 FROM tv WHERE i < 1", denied("function", "int4ge"))
+        },
+        Case {
+            before: INT4EQ_REVOKED,
+            ..case("closure i <> 1, int4eq, stricter", "r2", "SELECT 1 FROM tv WHERE i <> 1", denied("function", "int4eq"))
+        },
+        Case {
+            before: INT4EQ_REVOKED,
+            ..case("closure ON t.a < u.a, int4eq, stricter", "r2", "SELECT 1 FROM t JOIN u ON t.a < u.a", denied("function", "int4eq"))
+        },
+        Case {
+            before: INT8EQ_REVOKED,
+            ..case("closure ON t.c = u.a, int8eq, stricter", "r2", "SELECT 1 FROM t JOIN u ON t.c = u.a", denied("function", "int8eq"))
+        },
+        Case {
+            before: INT48EQ_REVOKED,
+            ..case("closure ON t.c = u.a, int48eq, stricter", "r2", "SELECT 1 FROM t JOIN u ON t.c = u.a", denied("function", "int48eq"))
+        },
+        Case {
+            before: HASHINT4_REVOKED,
+            ..case("closure i = 1, hashint4, stricter", "r2", "SELECT 1 FROM tv WHERE i = 1", denied("function", "hashint4"))
+        },
+        Case {
+            before: BTINT4CMP_REVOKED,
+            ..case("closure i < 1 ORDER BY i, stricter", "r2", "SELECT 1 FROM tv WHERE i < 1 ORDER BY i", denied("function", "btint4cmp"))
+        },
+        Case {
+            before: TEXTEQ_REVOKED,
+            ..case("closure tx LIKE 'a%', texteq, stricter", "r2", "SELECT 1 FROM tv WHERE tx LIKE 'a%'", denied("function", "texteq"))
+        },
+        Case {
+            before: TEXTEQ_REVOKED,
+            ..case("closure starts_with(tx, 'a'), texteq, stricter", "r2", "SELECT 1 FROM tv WHERE starts_with(tx, 'a')", denied("function", "texteq"))
+        },
+        Case {
+            before: TEXT_PATTERN_GE_REVOKED,
+            ..case("closure tx ~<~ 'a', text_pattern_ge, stricter", "r2", "SELECT 1 FROM tv WHERE tx ~<~ 'a'", denied("function", "text_pattern_ge"))
+        },
+        Case {
+            before: TEXT_PATTERN_GE_REVOKED,
+            ..case("closure tx LIKE 'a%', text_pattern_ge, stricter", "r2", "SELECT 1 FROM tv WHERE tx LIKE 'a%'", denied("function", "text_pattern_ge"))
+        },
+        Case {
+            before: TEXT_PATTERN_LT_REVOKED,
+            ..case("closure tx = 'x', text_pattern_lt, stricter", "r2", "SELECT 1 FROM tv WHERE tx = 'x'", denied("function", "text_pattern_lt"))
+        },
+        // A bool column standing as a qual, which 17.11 folds to the column
+        // or its NOT: bool's families by the letter (card C-2h, T-4).
+        Case {
+            before: BOOLEQ_REVOKED,
+            ..case("closure NOT (x <> true), stricter", "r2", "SELECT 1 FROM (SELECT true AS x FROM tv OFFSET 0) s WHERE NOT (x <> true)", denied("function", "booleq"))
+        },
+        Case {
+            before: BOOLEQ_REVOKED,
+            ..case("closure WHERE f, stricter", "r2", "SELECT 1 FROM (SELECT true AS f FROM tv OFFSET 0) s WHERE f", denied("function", "booleq"))
+        },
+        Case {
+            before: BOOLNE_REVOKED,
+            ..case("closure NOT (x = true), stricter", "r2", "SELECT 1 FROM (SELECT true AS x FROM tv OFFSET 0) s WHERE NOT (x = true)", denied("function", "boolne"))
+        },
+        // `UPDATE t SET b = 'x' FROM u JOIN pt USING (a)`, as `r1` with the
+        // grants above and `int4eq` revoked (§8 O-8's last item): the USING
+        // equality that 17.11's merge join leaves unchecked.
+        Case {
+            before: G1_ON_R1_INT4EQ_REVOKED,
+            ..case("closure UPDATE … FROM u JOIN pt USING (a), stricter", "r1", "UPDATE t SET b = 'x' FROM u JOIN pt USING (a)", denied("function", "int4eq"))
+        },
     ]
     .into();
     // Every mismatch is reported, not the first alone.
