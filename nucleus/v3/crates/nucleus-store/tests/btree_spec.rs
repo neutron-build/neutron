@@ -873,6 +873,11 @@ fn t_split_reserve_order() {
     }
 }
 
+/// What the hook of `alloc_restarts_once_for_k_mapleafs` recorded: at each
+/// `RestartPinned`, the pins on MapLeafs 4, 5 and 6, each an answer or the
+/// error as text.
+type KPins = Arc<Mutex<Vec<[Result<u64, String>; 3]>>>;
+
 /// One restart for `k` = 3 MapLeafs (card A-4a-F; A-4a-C-F1; S-STORE 7.28
 /// §5.6 "Restart": "with no concurrent allocation and no change to its path,
 /// an allocation restarts at most once in all, however many MapLeafs its LPIDs
@@ -945,7 +950,7 @@ fn alloc_restarts_once_for_k_mapleafs() {
     let steer = Steer::new();
     steer.restart_budget(4);
     let inner = steer.hook();
-    let pins: Arc<Mutex<Vec<[Result<u64, String>; 3]>>> = Arc::new(Mutex::new(Vec::new()));
+    let pins: KPins = Arc::new(Mutex::new(Vec::new()));
     let hook: TreeHook = {
         let pool = Arc::clone(&pool);
         let pins = Arc::clone(&pins);

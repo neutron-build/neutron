@@ -351,6 +351,16 @@ const EVENT_BOUND: usize = 4096;
 /// The restart budget of both inserts together: a count.
 const RESTART_BUDGET: usize = 96;
 
+/// How many rounds one insert's allocation is hooked (card A-4a-F's re-cut
+/// for S-STORE 7.28): one, the round of the restart that pinned every MapLeaf
+/// the allocation needs, since "its one restart pins them all" (§5.6). The
+/// Base hooked each of an insert's first `h + 2` restarts, each of which
+/// pinned one MapLeaf and cost Z one split. A round now empties the `h + 1`
+/// MapLeafs the restart pinned, at `h + 1` of Z's splits, so a round for
+/// each of five restarts of each insert held, by §4.1's pins, more MapLeafs
+/// than `R_MAP` covers (32 past 30, measured before the re-cut).
+const ALLOCATION_ROUNDS: usize = 1;
+
 /// The body of every cell `Z` inserts.
 const Z_BODY: &[u8] = &[0x5A; 8];
 
@@ -624,11 +634,16 @@ fn free_under(pool: &Pool<WbFile, StdPrimitives>, m: u64) -> Result<bool, StoreE
 
 /// The rounds the controller asks of Z (Work 3: "the hook's thread takes
 /// every free LPID under the MapLeafs that restart pinned, by inserts into
-/// full leaves of `Z`, one split at a time"): a queue of MapLeafs, closed
-/// when both inserts ended.
+/// full leaves of `Z`, one split at a time"), re-cut by card A-4a-F for
+/// S-STORE 7.28: a round is keyed on one insert's allocation, and all the
+/// MapLeafs its one restart pins form that one round (§5.6 "Restart": "The
+/// restart pins every MapLeaf under which its retry will take an LPID and
+/// whose pin it does not hold"). A queue of rounds, each a list of MapLeafs,
+/// closed when both inserts ended.
 struct Rounds {
-    /// The MapLeafs asked and not yet served; `None` once closed.
-    asked: StdMutex<Option<Vec<u64>>>,
+    /// The rounds asked and not yet served, each its MapLeafs; `None` once
+    /// closed.
+    asked: StdMutex<Option<Vec<Vec<u64>>>>,
     wake: StdCondvar,
 }
 
@@ -641,16 +656,16 @@ impl Rounds {
         }
     }
 
-    /// Ask a round for MapLeaf `m`.
-    fn ask(&self, m: u64) {
+    /// Ask a round for the MapLeafs `ms`, all of one restart's.
+    fn ask(&self, ms: Vec<u64>) {
         if let Some(asked) = lock(&self.asked).as_mut() {
-            asked.push(m);
+            asked.push(ms);
         }
         self.wake.notify_all();
     }
 
-    /// Take the next MapLeaf asked; `None` when closed and nothing is left.
-    fn take(&self) -> Option<u64> {
+    /// Take the next round's MapLeafs; `None` when closed and nothing is left.
+    fn take(&self) -> Option<Vec<u64>> {
         let mut asked = lock(&self.asked);
         loop {
             match asked.as_mut() {
@@ -673,7 +688,7 @@ impl Rounds {
 }
 
 /// `Z`, the hook's thread: serve rounds until closed. A round takes every
-/// free LPID under the MapLeaf asked, by inserts into `Z`'s full leaves,
+/// free LPID under each of its MapLeafs, by inserts into `Z`'s full leaves,
 /// one split at a time, and ends with the note [`Z_ROUND_DONE`].
 fn z_worker(
     pool: &Pool<WbFile, StdPrimitives>,
@@ -684,36 +699,38 @@ fn z_worker(
 ) -> Result<(), String> {
     let tree = BTree::at(pool, z_root).with_hook(ctl.tree_hook());
     let mut next_leaf = 0usize;
-    while let Some(m) = rounds.take() {
+    while let Some(mapleafs) = rounds.take() {
         let mut splits = 0usize;
-        while free_under(pool, m).map_err(said)? {
-            if splits >= ROUND_BOUND {
-                return Err(format!(
-                    "the round for MapLeaf {m} made {ROUND_BOUND} splits"
-                ));
-            }
-            let at = next_leaf;
-            next_leaf += 1;
-            let leaf = z_leaves
-                .get(at)
-                .ok_or_else(|| "Z ran out of full leaves".to_string())?;
-            let prefix = [
-                0x01,
-                byte(u64::try_from(at).map_err(|_| said("a leaf index"))? + 1).map_err(said)?,
-            ];
-            let cell = small_cell(&prefix, 5, 7, Z_BODY).map_err(said)?;
-            let before = pool.lpid_stats().map_err(said)?.free;
-            match tree.insert(&cell.key, &cell.value, 0) {
-                Ok(Inserted::New) => {}
-                other => return Err(format!("Z's split of leaf {leaf} gave {}", said(other))),
-            }
-            splits += 1;
-            if pool.lpid_stats().map_err(said)?.free >= before {
-                return Err(format!(
-                    "Z's split of leaf {leaf} took no LPID: {} free before, {} after",
-                    before,
-                    pool.lpid_stats().map_err(said)?.free
-                ));
+        for m in mapleafs {
+            while free_under(pool, m).map_err(said)? {
+                if splits >= ROUND_BOUND {
+                    return Err(format!(
+                        "the round made {ROUND_BOUND} splits at MapLeaf {m}"
+                    ));
+                }
+                let at = next_leaf;
+                next_leaf += 1;
+                let leaf = z_leaves
+                    .get(at)
+                    .ok_or_else(|| "Z ran out of full leaves".to_string())?;
+                let prefix = [
+                    0x01,
+                    byte(u64::try_from(at).map_err(|_| said("a leaf index"))? + 1).map_err(said)?,
+                ];
+                let cell = small_cell(&prefix, 5, 7, Z_BODY).map_err(said)?;
+                let before = pool.lpid_stats().map_err(said)?.free;
+                match tree.insert(&cell.key, &cell.value, 0) {
+                    Ok(Inserted::New) => {}
+                    other => return Err(format!("Z's split of leaf {leaf} gave {}", said(other))),
+                }
+                splits += 1;
+                if pool.lpid_stats().map_err(said)?.free >= before {
+                    return Err(format!(
+                        "Z's split of leaf {leaf} took no LPID: {} free before, {} after",
+                        before,
+                        pool.lpid_stats().map_err(said)?.free
+                    ));
+                }
             }
         }
         ctl.note(Z_ROUND_DONE)?;
@@ -805,20 +822,24 @@ fn is_stop(seen: &Seen<Tag>) -> bool {
     matches!(seen, Seen::Arrived(..) | Seen::Done(_) | Seen::Disconnected)
 }
 
-/// `t_alloc_restart_pool_floor` (card A-4a-E-B, Work 3; S-STORE §5.4's
-/// pool-floor variant, RESTART-KEEPS-EMPTY-MAPLEAF; §15 I-POOL-BOUND; S1 for
-/// the flips, S5 for the trees): two inserts, one into each of `X` and `Y`,
-/// restart in a pool of exactly the minimum. At each insert's first
-/// `RestartPinned` a tree hook holds it until both are there; S1's flip
-/// takes the gate exclusively, and releases it once each insert waits on
-/// the gate (`GateSharedBlocking`). After each of an insert's first `h + 2`
-/// restarts, at its retry's `BeforeAlloc`, the hook holds it while `Z`
-/// takes every free LPID under the MapLeafs that restart pinned. A pin
-/// tracker bounds each thread's own pins at `h + 2` MapLeafs and `2 × (h +
-/// 2)` tree pages, marking the store on a violation. Pass: no violation;
-/// both inserts `New`; every `Restart` charged to a cause; the three trees
-/// `check()`; no leak. Mutant RESTART-KEEPS-EMPTY-MAPLEAF fails it through
-/// the tracker: by its sixth restart a thread holds six MapLeaf pins.
+/// `t_alloc_restart_pool_floor` (card A-4a-E-B, Work 3, its rounds re-cut by
+/// card A-4a-F; S-STORE §5.4's pool-floor variant, RESTART-KEEPS-EMPTY-
+/// MAPLEAF; §15 I-POOL-BOUND; S1 for the flips, S5 for the trees): two
+/// inserts, one into each of `X` and `Y`, restart in a pool of exactly the
+/// minimum. At each insert's first `RestartPinned` a tree hook holds it until
+/// both are there; S1's flip takes the gate exclusively, and releases it once
+/// each insert waits on the gate (`GateSharedBlocking`). Then each insert's
+/// allocation has its one round (S-STORE 7.28, §5.6: one restart pins every
+/// MapLeaf the retry needs): at the `BeforeAlloc` of the retry of the restart
+/// that pinned them, the hook holds it while `Z` takes every free LPID under
+/// all the MapLeafs that restart pinned, which form the round. A pin tracker
+/// bounds each thread's own pins at `h + 2` MapLeafs and `2 × (h + 2)` tree
+/// pages, marking the store on a violation. Pass: no violation; both inserts
+/// `New`; every `Restart` charged to a cause; the three trees `check()`; no
+/// leak; at each round's end no more MapLeafs held by §4.1's pins than
+/// `R_MAP`. Mutant RESTART-KEEPS-EMPTY-MAPLEAF fails it through the tracker:
+/// at its second restart a thread keeps the `h + 1` emptied pins and pins `h
+/// + 1` more, `2h + 2` MapLeaf pins (§5.4).
 #[test]
 fn t_alloc_restart_pool_floor() {
     pool_floor().unwrap();
@@ -1199,20 +1220,26 @@ impl PoolFloor<'_> {
                 // a queue while the controller serves one round at a time,
                 // so that no arrival is passed over while a round runs. A
                 // round is hooked only by a restart that pinned a MapLeaf
-                // for the allocation (the tracker's counted pins), and only
-                // for each of an insert's first `h + 2` such restarts.
+                // for the allocation (the tracker's counted pins), and it is
+                // keyed on the insert's allocation (card A-4a-F's re-cut for
+                // S-STORE 7.28): the first such arrival of an insert, the
+                // retry of the restart that pinned every MapLeaf the
+                // allocation needs, is its allocation's round; a later one
+                // is let go.
                 let mut ended = [false; 2];
                 let mut waiting: Vec<usize> = Vec::new();
-                // The round being served: the insert, the MapLeafs still to
-                // serve, and the LPIDs taken so far.
-                let mut serving: Option<(usize, Vec<u64>, usize, usize)> = None;
+                // The round being served: the insert, the MapLeafs of its
+                // one round, and the LPIDs taken so far.
+                let mut serving: Option<(usize, Vec<u64>, usize)> = None;
                 let mut others = 0usize;
                 while !(ended[0] && ended[1]) || !waiting.is_empty() || serving.is_some() {
                     if serving.is_none()
                         && let Some(i) = waiting.pop()
                     {
                         // The MapLeafs that restart pinned: the tracker's
-                        // view of the thread, which is paused.
+                        // view of the thread, which is paused. Under S-STORE
+                        // 7.28 one restart pins every MapLeaf the allocation
+                        // needs, so all of them form the allocation's round.
                         let held: Vec<u64> = ctl
                             .thread(INSERTS[i])?
                             .leaf_pins
@@ -1222,11 +1249,11 @@ impl PoolFloor<'_> {
                                 PageKey::Lpid(_) => 0,
                             })
                             .collect();
-                        if !held.is_empty() && report.rounds[i] < (H + 2) as usize {
+                        if !held.is_empty() && report.rounds[i] < ALLOCATION_ROUNDS {
                             let free = usize::try_from(pool.lpid_stats().map_err(said)?.free)
                                 .map_err(|_| said("a free count past usize"))?;
-                            rounds.ask(held[0]);
-                            serving = Some((i, held, 0, free));
+                            rounds.ask(held.clone());
+                            serving = Some((i, held, free));
                         } else {
                             ctl.release(BEFORE_ALLOC[i])?;
                         }
@@ -1234,31 +1261,26 @@ impl PoolFloor<'_> {
                     let seen = ctl.next_event()?;
                     match seen {
                         Seen::Note(Z_ROUND_DONE) if serving.is_some() => {
-                            let (i, held, served, free) = serving.clone().ok_or("serving")?;
-                            if served + 1 < held.len() {
-                                rounds.ask(held[served + 1]);
-                                serving = Some((i, held, served + 1, free));
-                            } else {
-                                let taken = free.saturating_sub(
-                                    usize::try_from(pool.lpid_stats().map_err(said)?.free)
-                                        .map_err(|_| said("a free count past usize"))?,
-                                );
-                                report.round_log.push((INSERTS[i], held.clone(), taken));
-                                report.rounds[i] += 1;
-                                let holders = dirty_pin_holders(pool).map_err(said)?.len();
-                                if holders > report.most_dirty_pins {
-                                    report.most_dirty_pins = holders;
-                                }
-                                if holders as u64 > report.r_map {
-                                    report.problems.push(format!(
-                                        "after {:?}'s round {} the MapLeafs §4.1's pins hold \
-                                         number {holders}, past R_MAP {}",
-                                        INSERTS[i], report.rounds[i], report.r_map
-                                    ));
-                                }
-                                serving = None;
-                                ctl.release(BEFORE_ALLOC[i])?;
+                            let (i, held, free) = serving.clone().ok_or("serving")?;
+                            let taken = free.saturating_sub(
+                                usize::try_from(pool.lpid_stats().map_err(said)?.free)
+                                    .map_err(|_| said("a free count past usize"))?,
+                            );
+                            report.round_log.push((INSERTS[i], held, taken));
+                            report.rounds[i] += 1;
+                            let holders = dirty_pin_holders(pool).map_err(said)?.len();
+                            if holders > report.most_dirty_pins {
+                                report.most_dirty_pins = holders;
                             }
+                            if holders as u64 > report.r_map {
+                                report.problems.push(format!(
+                                    "after {:?}'s round {} the MapLeafs §4.1's pins hold \
+                                     number {holders}, past R_MAP {}",
+                                    INSERTS[i], report.rounds[i], report.r_map
+                                ));
+                            }
+                            serving = None;
+                            ctl.release(BEFORE_ALLOC[i])?;
                         }
                         Seen::Arrived(tag, _)
                             if tag == BEFORE_ALLOC[0] || tag == BEFORE_ALLOC[1] =>
