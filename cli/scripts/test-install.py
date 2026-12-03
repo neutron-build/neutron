@@ -188,7 +188,12 @@ class InstallerTests(unittest.TestCase):
             (commands / "uname").chmod(0o755)
             dest = tmp / "install with spaces"
             dest.mkdir()
-            (dest / "neutron").write_bytes(b"old")
+            symlink_target = tmp / "symlink-target"
+            if problem == "symlink dest":
+                symlink_target.write_bytes(b"real-target")
+                os.symlink(symlink_target, dest / "neutron")
+            else:
+                (dest / "neutron").write_bytes(b"old")
             env.update(PATH=str(commands), NEUTRON_INSTALL_DIR=str(dest), NEUTRON_VERSION=pin if pin is not None else (version if pinned else ""))
             # The installed script receives no runtime trust override, even
             # when a different key is present in the environment.
@@ -202,13 +207,25 @@ class InstallerTests(unittest.TestCase):
                     f'--cacert "{self.root / "tls.crt"}" {mappings} "$@"\n')
                 (commands / "curl").chmod(0o755)
                 if hold_lock:
-                    lock_path = Path(os.path.realpath(dest / "neutron") + ".update.lock")
+                    lock_path = Path(os.path.realpath(dest)) / "neutron.update.lock"
                     lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
                     fcntl.flock(lock_fd, fcntl.LOCK_EX)
                     try:
                         proc = subprocess.Popen(["/bin/sh", script], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-                        # Give the installer time to verify, extract, and block on the shared OS lock.
-                        time.sleep(0.6)
+                        # Wait until install.sh has verified, extracted, and staged
+                        # its temp file in dest before asserting lock contention.
+                        deadline = time.monotonic() + 10.0
+                        staged_seen = False
+                        while time.monotonic() < deadline:
+                            if any(p.name.startswith(".neutron-install.") for p in dest.iterdir()):
+                                staged_seen = True
+                                break
+                            if proc.poll() is not None:
+                                break
+                            time.sleep(0.02)
+                        self.assertTrue(staged_seen, "installer never reached staged lock step")
+                        # Confirm it stays blocked at flock while the lock is held.
+                        time.sleep(0.25)
                         self.assertIsNone(proc.poll(), "installer bypassed neutron.update.lock")
                         self.assertEqual((dest / "neutron").read_bytes(), b"old")
                     finally:
@@ -224,6 +241,11 @@ class InstallerTests(unittest.TestCase):
                 self.assertTrue((dest / "neutron").stat().st_mode & 0o111)
                 self.assertEqual(set(dest.iterdir()), {dest / "neutron", dest / "neutron.update.lock"})
                 self.assertEqual((dest / "neutron.update.lock").stat().st_mode & 0o777, 0o600)
+            elif problem == "symlink dest":
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertTrue((dest / "neutron").is_symlink())
+                self.assertEqual(symlink_target.read_bytes(), b"real-target")
+                self.assertEqual(set(dest.iterdir()), {dest / "neutron", dest / "neutron.update.lock"})
             else:
                 self.assertNotEqual(result.returncode, 0, result.stdout)
                 self.assertEqual((dest / "neutron").read_bytes(), b"old")
@@ -322,6 +344,9 @@ class InstallerTests(unittest.TestCase):
 
     def test_installer_serializes_on_updater_lock(self):
         self.run_case(hold_lock=True)
+
+    def test_symlink_destination_rejected(self):
+        self.assertIn("cannot install neutron executable", self.run_case("symlink dest"))
 
 
 if __name__ == "__main__":
