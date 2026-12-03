@@ -13,6 +13,29 @@ NU-01's bounded compaction subset. The ORM program's N1–N16 findings are
 tracked below as verified bounded contracts and remaining unsupported
 behavior; their original blanket open status no longer describes the source.
 
+## Go CLI release trust (A1, C1–C6)
+
+**Owner** — Neutron CLI release maintainers. **Status** — remediation staged on
+`staging/cli-signed-selfupdate`, pending production key provisioning and release.
+
+The shipped `cli/internal/selfupdate/update.go` and `scripts/install.sh` used an
+unsigned `checksums.txt` fetched beside the archive. Replacing both could make
+substituted bytes pass verification. The staged updater and installer require an
+Ed25519-signed manifest that binds the version, OS, architecture, filename, size,
+and SHA-256. The manifest also covers the release copies of the installer and
+checksum list. The updater validates HTTPS destinations on every redirect,
+selects releases by SemVer, caps compressed and expanded input, enforces a
+single regular executable entry, and preserves the previous executable through
+the atomic swap and verification. The installer verifies the same signed
+metadata and caps the archive before installation.
+
+**Bootstrap** — existing v0.5.0 binaries cannot establish release trust using
+`neutron upgrade`. Obtain the first signed installer or binary through an
+independently authenticated installation path, such as an authenticated package
+manager or verification against a release public key obtained independently.
+Verify a downloaded installer before executing it. See
+[CLI release signing](cli/README.md#release-signing) for provisioning.
+
 ## 2026-11-03 security sweep
 
 Framework-code findings from the 2026-11-03 review (branch

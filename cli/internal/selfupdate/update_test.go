@@ -3,12 +3,19 @@ package selfupdate
 import (
 	"archive/tar"
 	"archive/zip"
+	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/ed25519"
+	"crypto/sha256"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -215,271 +222,323 @@ func TestReleaseStruct(t *testing.T) {
 	}
 }
 
-func TestCopyFile(t *testing.T) {
-	dir := t.TempDir()
-	src := filepath.Join(dir, "src")
-	dst := filepath.Join(dir, "dst")
-
-	content := []byte("hello world")
-	os.WriteFile(src, content, 0644)
-
-	err := copyFile(src, dst)
-	if err != nil {
-		t.Fatalf("copyFile() error: %v", err)
-	}
-
-	data, err := os.ReadFile(dst)
-	if err != nil {
-		t.Fatalf("ReadFile(dst) error: %v", err)
-	}
-	if string(data) != string(content) {
-		t.Errorf("dst content = %q, want %q", string(data), string(content))
-	}
+func localReleaseClient(server *httptest.Server) releaseClient {
+	return newReleaseClient(server.Client().Transport, func(u *url.URL) bool {
+		return "https://"+u.Host == server.URL
+	})
 }
 
-func TestCopyFileSrcNotFound(t *testing.T) {
-	dir := t.TempDir()
-	err := copyFile(filepath.Join(dir, "nonexistent"), filepath.Join(dir, "dst"))
-	if err == nil {
-		t.Fatal("expected error for nonexistent source")
+func tarFixture(t *testing.T, name string, kind byte, payload []byte) []byte {
+	t.Helper()
+	var archive bytes.Buffer
+	gz := gzip.NewWriter(&archive)
+	tw := tar.NewWriter(gz)
+	header := tar.Header{Name: name, Typeflag: kind, Mode: 0755, Size: int64(len(payload))}
+	if kind == tar.TypeSymlink || kind == tar.TypeLink {
+		header.Linkname = "target"
 	}
+	must(t, tw.WriteHeader(&header))
+	_, err := tw.Write(payload)
+	must(t, err)
+	must(t, tw.Close())
+	must(t, gz.Close())
+	return archive.Bytes()
 }
 
-func TestSwapBinaryReplacesExecutable(t *testing.T) {
-	dir := t.TempDir()
-	execPath := filepath.Join(dir, "neutron")
-	newPath := filepath.Join(dir, "neutron.new")
-
-	os.WriteFile(execPath, []byte("old binary"), 0755)
-	os.WriteFile(newPath, []byte("new binary"), 0644)
-
-	if err := swapBinary(execPath, newPath); err != nil {
-		t.Fatalf("swapBinary() error: %v", err)
-	}
-
-	data, err := os.ReadFile(execPath)
-	if err != nil {
-		t.Fatalf("ReadFile(execPath) error: %v", err)
-	}
-	if string(data) != "new binary" {
-		t.Errorf("execPath content = %q, want %q", data, "new binary")
-	}
-
-	info, err := os.Stat(execPath)
-	if err != nil {
-		t.Fatalf("Stat(execPath) error: %v", err)
-	}
-	if info.Mode().Perm() != 0755 {
-		t.Errorf("execPath perms = %v, want 0755", info.Mode().Perm())
-	}
-
-	// The staged file must be gone — it became the executable.
-	if _, err := os.Stat(newPath); !os.IsNotExist(err) {
-		t.Errorf("staged file still present after swap: %v", err)
-	}
+func zipFixture(t *testing.T, name string, mode os.FileMode, payload []byte) []byte {
+	t.Helper()
+	var archive bytes.Buffer
+	writer := zip.NewWriter(&archive)
+	header := &zip.FileHeader{Name: name, Method: zip.Deflate}
+	header.SetMode(mode)
+	entry, err := writer.CreateHeader(header)
+	must(t, err)
+	_, err = entry.Write(payload)
+	must(t, err)
+	must(t, writer.Close())
+	return archive.Bytes()
 }
 
-// The crash-window guarantee: any failure before the rename must leave the
-// original executable untouched.
-func TestSwapBinaryFailureLeavesOriginalUntouched(t *testing.T) {
-	dir := t.TempDir()
-	execPath := filepath.Join(dir, "neutron")
-
-	os.WriteFile(execPath, []byte("old binary"), 0755)
-
-	err := swapBinary(execPath, filepath.Join(dir, "missing.new"))
-	if err == nil {
-		t.Fatal("expected error when staged binary does not exist")
-	}
-
-	data, readErr := os.ReadFile(execPath)
-	if readErr != nil {
-		t.Fatalf("ReadFile(execPath) error: %v", readErr)
-	}
-	if string(data) != "old binary" {
-		t.Errorf("execPath content = %q after failed swap, want %q", data, "old binary")
-	}
-}
-
-// Windows releases select ZIP assets, so extraction must handle a real
-// ZIP, not only gzip/tar (audit neutron-08).
-func TestExtractBinaryFromZip(t *testing.T) {
-	dir := t.TempDir()
-	zipPath := filepath.Join(dir, "neutron_1.0.0_windows_amd64.zip")
-
-	f, err := os.Create(zipPath)
+func must(t *testing.T, err error) {
+	t.Helper()
 	if err != nil {
 		t.Fatal(err)
 	}
-	zw := zip.NewWriter(f)
-	files := map[string]string{
-		"dist/neutron.exe": "windows binary bytes",
-		"dist/README.txt":  "readme",
+}
+
+func TestSignedUpgrade(t *testing.T) {
+	pub, key, err := ed25519.GenerateKey(nil)
+	must(t, err)
+	_, wrongKey, err := ed25519.GenerateKey(nil)
+	must(t, err)
+	for _, problem := range []string{"valid", "unsigned", "missing signature response", "bad signature",
+		"wrong key", "tampered manifest", "noncanonical", "tampered archive", "wrong version",
+		"wrong platform", "wrong filename", "wrong size", "downgrade", "stable to prerelease"} {
+		t.Run(problem, func(t *testing.T) {
+			version, current, platform := "1.2.3", "1.2.2", "linux"
+			if problem == "downgrade" {
+				current = "1.2.4"
+			}
+			if problem == "stable to prerelease" {
+				version = "1.2.3-rc.1"
+			}
+			archive := tarFixture(t, "neutron", tar.TypeReg, []byte("new binary"))
+			hash := sha256.Sum256(archive)
+			size := len(archive)
+			if problem == "wrong size" {
+				size++
+			}
+			if problem == "wrong platform" {
+				platform = "darwin"
+			}
+			name, _ := archiveName(version, platform, "amd64")
+			if problem == "wrong filename" {
+				name += ".other"
+			}
+			signedVersion := version
+			if problem == "wrong version" {
+				signedVersion = "1.2.1"
+			}
+			manifest := []byte(fmt.Sprintf("%s\n%s %s amd64 %s %d %x\n", manifestHeader, signedVersion, platform, name, size, hash))
+			if problem == "noncanonical" {
+				manifest = append(manifest, '\n')
+			}
+			signature := ed25519.Sign(key, manifest)
+			switch problem {
+			case "wrong key":
+				signature = ed25519.Sign(wrongKey, manifest)
+			case "bad signature":
+				signature[0] ^= 1
+			case "tampered manifest":
+				manifest[0] ^= 1
+			case "tampered archive":
+				archive[len(archive)/2] ^= 1
+			}
+
+			asset, _ := archiveName(version, "linux", "amd64")
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/" + manifestName:
+					w.Write(manifest)
+				case "/" + signatureName:
+					if problem == "missing signature response" {
+						http.NotFound(w, r)
+						return
+					}
+					w.Write(signature)
+				case "/" + asset:
+					switch problem {
+					case "valid", "wrong size", "tampered archive":
+						w.Write(archive)
+					default:
+						t.Error("archive was requested before release metadata was accepted")
+						http.Error(w, "unexpected archive request", http.StatusBadRequest)
+					}
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+			release := Release{TagName: "cli/v" + version, Assets: []Asset{
+				{asset, srv.URL + "/" + asset},
+				{manifestName, srv.URL + "/" + manifestName},
+			}}
+			if problem != "unsigned" {
+				release.Assets = append(release.Assets, Asset{signatureName, srv.URL + "/" + signatureName})
+			}
+			execPath := filepath.Join(t.TempDir(), "neutron")
+			must(t, os.WriteFile(execPath, []byte("old binary"), 0755))
+			err := localReleaseClient(srv).downloadAndReplace(context.Background(), &release, current, pub, "linux", "amd64", execPath)
+			want := "old binary"
+			if problem == "valid" {
+				must(t, err)
+				want = "new binary"
+			} else if err == nil {
+				t.Fatal("ineligible release was installed")
+			}
+			got, err := os.ReadFile(execPath)
+			must(t, err)
+			if string(got) != want {
+				t.Fatalf("installed executable = %q, want %q", got, want)
+			}
+		})
 	}
-	for name, content := range files {
-		w, err := zw.Create(name)
-		if err != nil {
-			t.Fatal(err)
+}
+
+func TestCheckForUpdateUnsorted(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, `[{"tag_name":"cli/v2.0.0"},{"tag_name":"cli/v3.0.0-rc.1"},
+          {"tag_name":"cli/v2.10.0"},{"tag_name":"cli/v999.0.0","draft":true},{"tag_name":"cli/v2.1.0"}]`)
+	}))
+	defer srv.Close()
+	for _, test := range []struct {
+		current, latest string
+		update          bool
+	}{
+		{"1.0.0", "cli/v2.10.0", true},
+		{"3.0.0", "cli/v2.10.0", false},
+		{"2.0.0-rc.1", "cli/v3.0.0-rc.1", true},
+	} {
+		release, update, err := localReleaseClient(srv).checkForUpdate(context.Background(), srv.URL, test.current)
+		must(t, err)
+		if release.TagName != test.latest || update != test.update {
+			t.Errorf("for %s: got %s, update=%t", test.current, release.TagName, update)
 		}
-		if _, err := w.Write([]byte(content)); err != nil {
-			t.Fatal(err)
+	}
+}
+
+func TestFetchTransportAndBounds(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/cross-host":
+			http.Redirect(w, r, "https://untrusted.invalid/archive", http.StatusFound)
+		case "/insecure":
+			http.Redirect(w, r, "http://"+r.Host+"/archive", http.StatusFound)
+		case "/allowed":
+			http.Redirect(w, r, "/ok", http.StatusFound)
+		case "/ok":
+			io.WriteString(w, "ok")
+		case "/chunked":
+			w.(http.Flusher).Flush()
+			io.WriteString(w, strings.Repeat("x", 33))
+		case "/known-length":
+			io.WriteString(w, strings.Repeat("x", 33))
+		case "/stall":
+			w.(http.Flusher).Flush()
+			<-r.Context().Done()
+		default:
+			http.NotFound(w, r)
 		}
-	}
-	if err := zw.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if err := f.Close(); err != nil {
-		t.Fatal(err)
-	}
-
-	binPath, err := extractBinary(zipPath, "zip")
-	if err != nil {
-		t.Fatalf("extractBinary(zip) error: %v", err)
-	}
-	defer os.Remove(binPath)
-
-	data, err := os.ReadFile(binPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(data) != "windows binary bytes" {
-		t.Errorf("extracted content = %q, want the neutron.exe entry", data)
-	}
-}
-
-func TestExtractBinaryFromTarGz(t *testing.T) {
-	dir := t.TempDir()
-	archivePath := filepath.Join(dir, "neutron_1.0.0_darwin_arm64.tar.gz")
-
-	f, err := os.Create(archivePath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	gzw := gzip.NewWriter(f)
-	tw := tar.NewWriter(gzw)
-	content := []byte("unix binary bytes")
-	if err := tw.WriteHeader(&tar.Header{Name: "neutron", Mode: 0755, Size: int64(len(content))}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := tw.Write(content); err != nil {
-		t.Fatal(err)
-	}
-	if err := tw.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if err := gzw.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if err := f.Close(); err != nil {
-		t.Fatal(err)
-	}
-
-	binPath, err := extractBinary(archivePath, "tar.gz")
-	if err != nil {
-		t.Fatalf("extractBinary(tar.gz) error: %v", err)
-	}
-	defer os.Remove(binPath)
-
-	data, err := os.ReadFile(binPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(data) != "unix binary bytes" {
-		t.Errorf("extracted content = %q, want the neutron entry", data)
-	}
-}
-
-func TestExtractBinaryErrors(t *testing.T) {
-	dir := t.TempDir()
-
-	emptyZip := filepath.Join(dir, "empty.zip")
-	zf, _ := os.Create(emptyZip)
-	zw := zip.NewWriter(zf)
-	zw.Close()
-	zf.Close()
-	if _, err := extractBinary(emptyZip, "zip"); err == nil {
-		t.Error("a ZIP without the neutron binary was accepted")
-	}
-
-	notAZip := filepath.Join(dir, "not-a.zip")
-	os.WriteFile(notAZip, []byte("definitely not zip"), 0644)
-	if _, err := extractBinary(notAZip, "zip"); err == nil {
-		t.Error("a non-ZIP archive was accepted by the ZIP extractor")
-	}
-
-	emptyTar := filepath.Join(dir, "empty.tar.gz")
-	tf, _ := os.Create(emptyTar)
-	gzw := gzip.NewWriter(tf)
-	gzw.Close()
-	tf.Close()
-	if _, err := extractBinary(emptyTar, "tar.gz"); err == nil {
-		t.Error("a tar.gz without the neutron binary was accepted")
-	}
-}
-
-// Archive and checksum downloads carry explicit byte caps and stage
-// deadlines; an abnormal upstream response must fail bounded, not stall or
-// consume unbounded disk (audit neutron-11).
-func TestDownloadToTempEnforcesByteCap(t *testing.T) {
-	const cap = int64(16)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Write(make([]byte, cap*4))
 	}))
 	defer srv.Close()
-
-	if _, err := downloadToTemp(context.Background(), srv.URL, cap, time.Minute); err == nil {
-		t.Error("an oversized body was downloaded despite the cap")
+	client := localReleaseClient(srv)
+	for _, test := range []struct{ address, want string }{
+		{strings.Replace(srv.URL, "https:", "http:", 1), "untrusted"},
+		{srv.URL + "/cross-host", "untrusted"}, {srv.URL + "/insecure", "untrusted"},
+		{srv.URL + "/chunked", "exceeds"}, {srv.URL + "/known-length", "exceeds"},
+		{srv.URL + "/missing", "404"}, {srv.URL + "/stall", "deadline"},
+		{srv.URL + "/allowed", ""},
+	} {
+		t.Run(test.address, func(t *testing.T) {
+			_, err := client.fetch(context.Background(), test.address, io.Discard, 32, 250*time.Millisecond)
+			if test.want == "" {
+				must(t, err)
+			} else if err == nil || !strings.Contains(err.Error(), test.want) {
+				t.Fatalf("expected %q error, got %v", test.want, err)
+			}
+		})
 	}
 }
 
-func TestDownloadToTempChecksStatus(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.Error(w, "gone", http.StatusNotFound)
-	}))
-	defer srv.Close()
-
-	if _, err := downloadToTemp(context.Background(), srv.URL, 1024, time.Minute); err == nil {
-		t.Error("a non-200 response was accepted")
+func TestStrictArchiveExtraction(t *testing.T) {
+	payload := []byte("new binary")
+	for _, test := range []struct {
+		name, format string
+		archive      []byte
+		valid        bool
+	}{
+		{"tar valid", "tar.gz", tarFixture(t, "neutron", tar.TypeReg, payload), true},
+		{"tar traversal", "tar.gz", tarFixture(t, "../neutron", tar.TypeReg, payload), false},
+		{"tar link", "tar.gz", tarFixture(t, "neutron", tar.TypeSymlink, nil), false},
+		{"tar hard link", "tar.gz", tarFixture(t, "neutron", tar.TypeLink, nil), false},
+		{"tar unexpected", "tar.gz", tarFixture(t, "README.md", tar.TypeReg, payload), false},
+		{"tar bomb", "tar.gz", tarFixture(t, "neutron", tar.TypeReg, make([]byte, 1<<20)), false},
+		{"zip valid", "zip", zipFixture(t, "neutron.exe", 0755, payload), true},
+		{"zip traversal", "zip", zipFixture(t, "../neutron.exe", 0755, payload), false},
+		{"zip symlink", "zip", zipFixture(t, "neutron.exe", os.ModeSymlink, payload), false},
+		{"zip unexpected", "zip", zipFixture(t, "README.md", 0644, payload), false},
+		{"zip bomb", "zip", zipFixture(t, "neutron.exe", 0755, make([]byte, 1<<20)), false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			file := filepath.Join(t.TempDir(), "archive")
+			must(t, os.WriteFile(file, test.archive, 0600))
+			var extracted bytes.Buffer
+			err := extractBinary(file, test.format, &extracted, 1024)
+			if test.valid {
+				must(t, err)
+				if !bytes.Equal(extracted.Bytes(), payload) {
+					t.Fatalf("extracted %q, want %q", extracted.Bytes(), payload)
+				}
+			} else if err == nil || extracted.Len() != 0 {
+				t.Fatalf("rejected archive wrote %d bytes, error %v", extracted.Len(), err)
+			}
+		})
 	}
 }
 
-func TestDownloadToTempHonorsContextDeadline(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Headers sent, body never arrives: the stage deadline must fire
-		// rather than the copy blocking forever.
-		w.Header().Set("Content-Length", "1024")
-		w.WriteHeader(http.StatusOK)
-		<-r.Context().Done()
-	}))
-	defer srv.Close()
-
-	start := time.Now()
-	if _, err := downloadToTemp(context.Background(), srv.URL, 4096, 50*time.Millisecond); err == nil {
-		t.Fatal("a stalled body did not fail the download")
-	}
-	if elapsed := time.Since(start); elapsed > 5*time.Second {
-		t.Errorf("download took %v to fail; the stage deadline did not bound it", elapsed)
+func TestTarRejectsTrailingData(t *testing.T) {
+	archive := tarFixture(t, "neutron", tar.TypeReg, []byte("binary"))
+	for _, test := range []struct {
+		name string
+		data []byte
+		want string
+	}{
+		{"extra gzip member", []byte("unexpected"), "nonzero padding"},
+		{"zero padding bomb", make([]byte, 2<<20), "extraction limit"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var trailing bytes.Buffer
+			gz := gzip.NewWriter(&trailing)
+			_, err := gz.Write(test.data)
+			must(t, err)
+			must(t, gz.Close())
+			file := filepath.Join(t.TempDir(), "archive")
+			must(t, os.WriteFile(file, append(bytes.Clone(archive), trailing.Bytes()...), 0600))
+			err = extractBinary(file, "tar.gz", io.Discard, 1024)
+			if err == nil || !strings.Contains(err.Error(), test.want) {
+				t.Fatalf("expected %q error, got %v", test.want, err)
+			}
+		})
 	}
 }
 
-func TestVerifyChecksumRejectsNon200AndOversized(t *testing.T) {
-	dir := t.TempDir()
-	archive := filepath.Join(dir, "archive")
-	os.WriteFile(archive, []byte("bytes"), 0644)
-
-	notFound := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.Error(w, "missing", http.StatusNotFound)
-	}))
-	defer notFound.Close()
-	if err := verifyChecksum(context.Background(), archive, "archive", notFound.URL); err == nil {
-		t.Error("a non-200 checksum response was accepted")
-	}
-
-	huge := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Write(make([]byte, 4*maxChecksumBytes))
-	}))
-	defer huge.Close()
-	if err := verifyChecksum(context.Background(), archive, "archive", huge.URL); err == nil {
-		t.Error("an oversized checksum body was accepted")
+func TestSwapBinary(t *testing.T) {
+	for _, problem := range []string{"success", "rename fails", "verification fails", "rollback fails"} {
+		t.Run(problem, func(t *testing.T) {
+			dir := t.TempDir()
+			original, staged, backup := filepath.Join(dir, "neutron"), filepath.Join(dir, "new"), filepath.Join(dir, "original")
+			must(t, os.WriteFile(original, []byte("old binary"), 0750))
+			must(t, os.WriteFile(staged, []byte("new binary"), 0600))
+			rename := func(src, dst string) error {
+				if problem == "rename fails" || (src == backup && problem == "rollback fails") {
+					return fmt.Errorf("simulated rename failure")
+				}
+				return os.Rename(src, dst)
+			}
+			verify := func(path string, info os.FileInfo) error {
+				must(t, verifySwap(path, info))
+				saved, err := os.ReadFile(backup)
+				must(t, err)
+				if string(saved) != "old binary" {
+					t.Fatalf("backup was not preserved: %q", saved)
+				}
+				if problem == "verification fails" || problem == "rollback fails" {
+					return fmt.Errorf("simulated verification failure")
+				}
+				return nil
+			}
+			err := swapBinary(original, staged, backup, rename, verify)
+			if (err == nil) != (problem == "success") {
+				t.Fatalf("unexpected swap error: %v", err)
+			}
+			want := "old binary"
+			if problem == "success" || problem == "rollback fails" {
+				want = "new binary"
+			}
+			got, err := os.ReadFile(original)
+			must(t, err)
+			if string(got) != want {
+				t.Fatalf("installed executable = %q, want %q", got, want)
+			}
+			if problem == "rollback fails" {
+				got, err := os.ReadFile(backup)
+				must(t, err)
+				if string(got) != "old binary" {
+					t.Fatalf("rollback backup = %q", got)
+				}
+			} else if _, err := os.Stat(backup); !os.IsNotExist(err) {
+				t.Fatalf("backup left by completed transaction: %v", err)
+			}
+		})
 	}
 }
