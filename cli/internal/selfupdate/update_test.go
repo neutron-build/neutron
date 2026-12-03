@@ -350,11 +350,15 @@ func TestSignedUpgrade(t *testing.T) {
 				release.Assets = append(release.Assets, Asset{signatureName, srv.URL + "/" + signatureName})
 			}
 			execPath := filepath.Join(t.TempDir(), "neutron")
-			must(t, os.WriteFile(execPath, []byte("old binary"), 0755))
-			expected, err := snapshotExecutable(execPath)
+			oldBin := fmt.Sprintf("#!/bin/sh\necho \"neutron version %s\"\n", current)
+			if problem == "non-semver current" {
+				oldBin = "#!/bin/sh\necho \"neutron version 1.0.0\"\n"
+			}
+			must(t, os.WriteFile(execPath, []byte(oldBin), 0755))
+			expected, err := snapshotExecutable(context.Background(), execPath)
 			must(t, err)
 			err = localReleaseClient(srv).downloadAndReplace(context.Background(), &release, current, pub, "linux", "amd64", expected)
-			want := "old binary"
+			want := oldBin
 			if problem == "valid" {
 				must(t, err)
 				want = "new binary"
@@ -620,10 +624,13 @@ func TestDelayedUpgradeCannotDowngrade(t *testing.T) {
 	v2, v3 := "2.0.0", "3.0.0"
 	files := make(map[string][]byte)
 	releases := make(map[string]*Release)
+	v2Bin := []byte("#!/bin/sh\necho \"neutron version 2.0.0\"\n")
+	v3Bin := []byte("#!/bin/sh\necho \"neutron version 3.0.0\"\n")
+	bins := map[string][]byte{v2: v2Bin, v3: v3Bin}
 	for _, version := range []string{v2, v3} {
 		prefix := "/" + version + "/"
 		asset, _ := archiveName(version, "linux", "amd64")
-		archive := tarFixture(t, "neutron", tar.TypeReg, []byte(version))
+		archive := tarFixture(t, "neutron", tar.TypeReg, bins[version])
 		manifest := []byte(fmt.Sprintf("%s\n%s linux amd64 %s %d %x\n",
 			manifestHeader, version, asset, len(archive), sha256.Sum256(archive)))
 		files[prefix+manifestName] = manifest
@@ -651,7 +658,8 @@ func TestDelayedUpgradeCannotDowngrade(t *testing.T) {
 	}
 
 	path := filepath.Join(t.TempDir(), "neutron")
-	must(t, os.WriteFile(path, []byte("1.0.0"), 0755))
+	v1Bin := []byte("#!/bin/sh\necho \"neutron version 1.0.0\"\n")
+	must(t, os.WriteFile(path, v1Bin, 0755))
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	client := localReleaseClient(srv)
@@ -678,7 +686,7 @@ func TestDelayedUpgradeCannotDowngrade(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("v2 download did not start")
 	}
-	originalV3, err := snapshotExecutable(path)
+	originalV3, err := snapshotExecutable(ctx, path)
 	must(t, err)
 	err = client.downloadAndReplace(ctx, releases[v3], "1.0.0", pub, "linux", "amd64", originalV3)
 	close(finishV2)
@@ -688,8 +696,8 @@ func TestDelayedUpgradeCannotDowngrade(t *testing.T) {
 	}
 	installed, err := os.ReadFile(path)
 	must(t, err)
-	if string(installed) != v3 {
-		t.Fatalf("installed executable = %q, want %q", installed, v3)
+	if !bytes.Equal(installed, v3Bin) {
+		t.Fatalf("installed executable = %q, want %q", installed, v3Bin)
 	}
 }
 
@@ -711,11 +719,105 @@ func TestDelayedUpgradeProcess(t *testing.T) {
 	})
 	pub, err := hex.DecodeString(os.Getenv("NEUTRON_TEST_UPDATE_KEY"))
 	must(t, err)
-	expected, err := snapshotExecutable(os.Getenv("NEUTRON_TEST_UPDATE_PATH"))
+	expected, err := snapshotExecutable(context.Background(), os.Getenv("NEUTRON_TEST_UPDATE_PATH"))
 	must(t, err)
 	err = client.downloadAndReplace(context.Background(), &release, "1.0.0", pub, "linux", "amd64", expected)
 	if err == nil || !strings.Contains(err.Error(), "installed executable changed") {
 		t.Fatalf("expected superseded v2 upgrade to abort, got %v", err)
+	}
+}
+
+func TestDelayedUpgradeSupersededBeforeSnapshot(t *testing.T) {
+	pub, key, err := ed25519.GenerateKey(nil)
+	must(t, err)
+	v2 := "2.0.0"
+	asset, _ := archiveName(v2, "linux", "amd64")
+	v2Bin := []byte("#!/bin/sh\necho \"neutron version 2.0.0\"\n")
+	v3Bin := []byte("#!/bin/sh\necho \"neutron version 3.0.0\"\n")
+	archive := tarFixture(t, "neutron", tar.TypeReg, v2Bin)
+	manifest := []byte(fmt.Sprintf("%s\n%s linux amd64 %s %d %x\n",
+		manifestHeader, v2, asset, len(archive), sha256.Sum256(archive)))
+	sig := ed25519.Sign(key, manifest)
+	archiveFetched := false
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/" + manifestName:
+			w.Write(manifest)
+		case "/" + signatureName:
+			w.Write(sig)
+		case "/" + asset:
+			archiveFetched = true
+			w.Write(archive)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	release := &Release{
+		TagName: "cli/v" + v2,
+		Assets: []Asset{
+			{manifestName, srv.URL + "/" + manifestName},
+			{signatureName, srv.URL + "/" + signatureName},
+			{asset, srv.URL + "/" + asset},
+		},
+	}
+
+	// Simulate v3 already replacing v1 on disk BEFORE the running v1 process
+	// takes its snapshot.
+	path := filepath.Join(t.TempDir(), "neutron")
+	must(t, os.WriteFile(path, v3Bin, 0755))
+	expected, err := snapshotExecutable(context.Background(), path)
+	must(t, err)
+	if expected.Version() != "3.0.0" {
+		t.Fatalf("snapshot version = %q, want 3.0.0", expected.Version())
+	}
+
+	// 1. downloadAndReplace must reject v2 against the installed v3 binary
+	// even though the caller reports running version 1.0.0.
+	err = localReleaseClient(srv).downloadAndReplace(context.Background(), release, "1.0.0", pub, "linux", "amd64", expected)
+	if err == nil || !strings.Contains(err.Error(), "supersedes candidate") {
+		t.Fatalf("expected pre-snapshot v3 to reject v2, got %v", err)
+	}
+	if archiveFetched {
+		t.Fatal("archive was fetched even though installed executable already superseded candidate")
+	}
+
+	// 2. Even if installArchive is invoked directly with a stale/omitted
+	// snapshot version matching v3's digest, the under-lock version check
+	// must still read v3 from disk and refuse to downgrade to v2.
+	archivePath := filepath.Join(t.TempDir(), "release.tar.gz")
+	must(t, os.WriteFile(archivePath, archive, 0600))
+	staleExpected := InstalledExecutable{path: expected.path, digest: expected.digest}
+	err = installArchive(context.Background(), staleExpected, release, archivePath, "tar.gz")
+	if err == nil || !strings.Contains(err.Error(), "supersedes candidate") {
+		t.Fatalf("expected under-lock version check to reject v2, got %v", err)
+	}
+	installed, err := os.ReadFile(path)
+	must(t, err)
+	if !bytes.Equal(installed, v3Bin) {
+		t.Fatalf("installed executable = %q, want %q", installed, v3Bin)
+	}
+}
+
+func TestSharedMalformedReleaseListings(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("testdata", "malformed-releases.json"))
+	must(t, err)
+	var cases []struct {
+		Name string `json:"name"`
+		Body string `json:"body"`
+	}
+	must(t, json.Unmarshal(raw, &cases))
+	for _, tc := range cases {
+		t.Run(tc.Name, func(t *testing.T) {
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				io.WriteString(w, tc.Body)
+			}))
+			defer srv.Close()
+			release, update, err := localReleaseClient(srv).checkForUpdate(context.Background(), srv.URL, "1.0.0")
+			if err == nil || release != nil || update {
+				t.Fatalf("malformed listing %q accepted: release=%v update=%t err=%v", tc.Name, release, update, err)
+			}
+		})
 	}
 }
 
@@ -724,15 +826,18 @@ func TestInterruptedUpgradeRecovery(t *testing.T) {
 		t.Run(state, func(t *testing.T) {
 			root := t.TempDir()
 			path := filepath.Join(root, "neutron")
-			must(t, os.WriteFile(path, []byte("original"), 0755))
-			expected, err := snapshotExecutable(path)
+			origBin := []byte("#!/bin/sh\necho \"neutron version 1.0.0\"\n")
+			staleBin := []byte("#!/bin/sh\necho \"neutron version 1.5.0\"\n")
+			upgradeBin := []byte("#!/bin/sh\necho \"neutron version 2.0.0\"\n")
+			must(t, os.WriteFile(path, origBin, 0755))
+			expected, err := snapshotExecutable(context.Background(), path)
 			must(t, err)
 			transaction := path + ".update"
 			must(t, os.Mkdir(transaction, 0700))
 			newFile := filepath.Join(transaction, "new")
 			candidate := filepath.Join(transaction, "candidate")
 			backup := filepath.Join(transaction, "original")
-			must(t, os.WriteFile(newFile, []byte("stale candidate"), 0755))
+			must(t, os.WriteFile(newFile, staleBin, 0755))
 			lock, err := os.OpenFile(path+".update.lock", os.O_CREATE|os.O_RDWR, 0600)
 			must(t, err)
 			must(t, lockFile(lock))
@@ -750,31 +855,32 @@ func TestInterruptedUpgradeRecovery(t *testing.T) {
 				must(t, os.Rename(newFile, path))
 			}
 			archive := filepath.Join(root, "release.tar.gz")
-			must(t, os.WriteFile(archive, tarFixture(t, "neutron", tar.TypeReg, []byte("upgrade")), 0600))
-			err = installArchive(expected, archive, "tar.gz")
-			want := "upgrade"
+			must(t, os.WriteFile(archive, tarFixture(t, "neutron", tar.TypeReg, upgradeBin), 0600))
+			release := &Release{TagName: "cli/v2.0.0"}
+			err = installArchive(context.Background(), expected, release, archive, "tar.gz")
+			want := upgradeBin
 			switch state {
 			case "replacement installed":
-				want = "stale candidate"
+				want = staleBin
 				if err == nil || !strings.Contains(err.Error(), "installed executable changed") {
 					t.Fatalf("expected existing replacement to survive, got %v", err)
 				}
 			case "unknown installed":
-				want = "stale candidate"
+				want = staleBin
 				if err == nil || !strings.Contains(err.Error(), "backup preserved") {
 					t.Fatalf("expected backup preservation error, got %v", err)
 				}
 				saved, err := os.ReadFile(backup)
 				must(t, err)
-				if string(saved) != "original" {
-					t.Fatalf("backup = %q, want original", saved)
+				if !bytes.Equal(saved, origBin) {
+					t.Fatalf("backup = %q, want %q", saved, origBin)
 				}
 			default:
 				must(t, err)
 			}
 			installed, err := os.ReadFile(path)
 			must(t, err)
-			if string(installed) != want {
+			if !bytes.Equal(installed, want) {
 				t.Fatalf("installed = %q, want %q", installed, want)
 			}
 			if state != "unknown installed" {

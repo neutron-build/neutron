@@ -1,0 +1,14 @@
+[
+  {"name": "non-array object", "body": "{}"},
+  {"name": "null root", "body": "null"},
+  {"name": "null release entry", "body": "[null]"},
+  {"name": "non-object release entry", "body": "[\"cli/v1.0.0\"]"},
+  {"name": "null tag_name", "body": "[{\"tag_name\": null}]"},
+  {"name": "numeric tag_name", "body": "[{\"tag_name\": 123}]"},
+  {"name": "null draft", "body": "[{\"tag_name\": \"cli/v1.0.0\", \"draft\": null}]"},
+  {"name": "string draft", "body": "[{\"tag_name\": \"cli/v1.0.0\", \"draft\": \"false\"}]"},
+  {"name": "integer draft", "body": "[{\"tag_name\": \"cli/v1.0.0\", \"draft\": 0}]"},
+  {"name": "null prerelease", "body": "[{\"tag_name\": \"cli/v1.0.0\", \"prerelease\": null}]"},
+  {"name": "string prerelease", "body": "[{\"tag_name\": \"cli/v1.0.0\", \"prerelease\": \"false\"}]"},
+  {"name": "integer prerelease", "body": "[{\"tag_name\": \"cli/v1.0.0\", \"prerelease\": 0}]"}
+]

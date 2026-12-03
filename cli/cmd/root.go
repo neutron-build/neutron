@@ -66,6 +66,7 @@ func failSpinner(s *ui.Spinner, message string, err error) error {
 }
 
 func init() {
+	rootCmd.Version = version
 	cobra.OnInitialize(initConfig)
 
 	rootCmd.PersistentFlags().StringVar(&cfgFile, "config", "", "config file (default: neutron.toml)")
