@@ -5,11 +5,13 @@ import (
 	"archive/zip"
 	"bytes"
 	"compress/gzip"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 )
 
 const maxBinaryBytes = int64(128 << 20)
@@ -110,20 +112,90 @@ func extractFile(dst io.Writer, src io.Reader, size, limit int64) error {
 	return nil
 }
 
-func installArchive(execPath, archivePath, format string) error {
-	execPath, err := filepath.EvalSymlinks(execPath)
+// InstalledExecutable records the binary on disk when an upgrade starts.
+type InstalledExecutable struct {
+	path   string
+	digest [sha256.Size]byte
+}
+
+func SnapshotInstalledExecutable() (InstalledExecutable, error) {
+	path, err := os.Executable()
 	if err != nil {
-		return fmt.Errorf("resolve installed executable: %w", err)
+		return InstalledExecutable{}, err
 	}
-	// The transaction directory is beside the executable so both renames
-	// stay on the same filesystem. mkdir also serializes concurrent upgrades.
+	return snapshotExecutable(path)
+}
+
+func snapshotExecutable(path string) (InstalledExecutable, error) {
+	path, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return InstalledExecutable{}, fmt.Errorf("resolve installed executable: %w", err)
+	}
+	digest, err := executableDigest(path)
+	return InstalledExecutable{path, digest}, err
+}
+
+func executableDigest(path string) ([sha256.Size]byte, error) {
+	var digest [sha256.Size]byte
+	info, err := os.Lstat(path)
+	if err != nil {
+		return digest, err
+	}
+	if !info.Mode().IsRegular() || info.Size() > maxBinaryBytes {
+		return digest, fmt.Errorf("invalid executable at %s", path)
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return digest, err
+	}
+	defer file.Close()
+	h := sha256.New()
+	n, err := io.Copy(h, io.LimitReader(file, maxBinaryBytes+1))
+	if err != nil {
+		return digest, err
+	}
+	if n != info.Size() {
+		return digest, fmt.Errorf("executable changed while hashing: %s", path)
+	}
+	copy(digest[:], h.Sum(nil))
+	return digest, nil
+}
+
+func installArchive(expected InstalledExecutable, archivePath, format string) error {
+	execPath := expected.path
+	// Keep the lock file in place so every process locks the same inode.
+	lock, err := os.OpenFile(execPath+".update.lock", os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return fmt.Errorf("open upgrade lock: %w", err)
+	}
+	defer lock.Close()
+	if err := lockFile(lock); err != nil {
+		return fmt.Errorf("acquire upgrade lock: %w", err)
+	}
 	transaction := execPath + ".update"
+	if err := recoverTransaction(execPath, transaction); err != nil {
+		return fmt.Errorf("recover upgrade transaction: %w", err)
+	}
+	actual, err := executableDigest(execPath)
+	if err != nil {
+		return fmt.Errorf("verify installed executable: %w", err)
+	}
+	if actual != expected.digest {
+		return fmt.Errorf("installed executable changed during upgrade")
+	}
 	if err := os.Mkdir(transaction, 0700); err != nil {
 		return fmt.Errorf("open upgrade transaction: %w", err)
 	}
-	defer os.Remove(transaction) // Preserve the directory if rollback leaves a backup.
 	staged := filepath.Join(transaction, "new")
-	defer os.Remove(staged)
+	backup := filepath.Join(transaction, "original")
+	candidate := filepath.Join(transaction, "candidate")
+	defer func() {
+		os.Remove(staged)
+		if _, err := os.Lstat(backup); errors.Is(err, os.ErrNotExist) {
+			os.Remove(candidate)
+			os.Remove(transaction)
+		}
+	}()
 	f, err := os.OpenFile(staged, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
 		return err
@@ -133,7 +205,60 @@ func installArchive(execPath, archivePath, format string) error {
 	if err := errors.Join(extractErr, closeErr); err != nil {
 		return fmt.Errorf("extract release executable: %w", err)
 	}
-	return swapBinary(execPath, staged, filepath.Join(transaction, "original"), os.Rename, verifySwap)
+	// This link identifies a completed replacement if the process exits
+	// between the rename and verification.
+	if err := os.Link(staged, candidate); err != nil {
+		return fmt.Errorf("record staged executable: %w", err)
+	}
+	return swapBinary(execPath, staged, backup, os.Rename, verifySwap)
+}
+
+func recoverTransaction(execPath, transaction string) error {
+	info, err := os.Lstat(transaction)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("invalid transaction directory at %s", transaction)
+	}
+	backup := filepath.Join(transaction, "original")
+	candidate := filepath.Join(transaction, "candidate")
+	original, err := os.Lstat(backup)
+	switch {
+	case err == nil:
+		if !original.Mode().IsRegular() {
+			return fmt.Errorf("invalid executable backup at %s", backup)
+		}
+		installed, err := os.Lstat(execPath)
+		switch {
+		case errors.Is(err, os.ErrNotExist):
+			if err := os.Rename(backup, execPath); err != nil {
+				return err
+			}
+		case err != nil:
+			return err
+		default:
+			staged, candidateErr := os.Lstat(candidate)
+			if !os.SameFile(original, installed) &&
+				(candidateErr != nil || verifySwap(execPath, staged) != nil) {
+				return fmt.Errorf("cannot verify installed executable; backup preserved at %s", backup)
+			}
+			if err := os.Remove(backup); err != nil {
+				return err
+			}
+		}
+	case !errors.Is(err, os.ErrNotExist):
+		return err
+	}
+	for _, path := range []string{filepath.Join(transaction, "new"), candidate} {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	return os.Remove(transaction)
 }
 
 func verifySwap(path string, staged os.FileInfo) error {
@@ -142,7 +267,8 @@ func verifySwap(path string, staged os.FileInfo) error {
 		return err
 	}
 	if !os.SameFile(staged, installed) || !installed.Mode().IsRegular() ||
-		installed.Mode().Perm()&0111 == 0 || installed.Size() != staged.Size() {
+		installed.Size() != staged.Size() ||
+		(runtime.GOOS != "windows" && installed.Mode().Perm()&0111 == 0) {
 		return fmt.Errorf("installed executable does not match the staged file")
 	}
 	return nil

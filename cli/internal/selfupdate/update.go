@@ -2,6 +2,7 @@
 package selfupdate
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -19,6 +21,7 @@ const (
 	tagPrefix           = "cli/"
 	maxArchiveBytes     = int64(256 << 20)
 	maxMetadataBytes    = int64(1 << 20)
+	maxReleasePages     = 20
 	maxReleaseListBytes = int64(16 << 20)
 )
 
@@ -96,32 +99,37 @@ func newReleaseClient(transport http.RoundTripper, allowed func(*url.URL) bool) 
 var githubClient = newReleaseClient(nil, githubDestination)
 
 func (c releaseClient) fetch(ctx context.Context, address string, dst io.Writer, limit int64, timeout time.Duration) (int64, error) {
+	_, n, err := c.fetchWithHeaders(ctx, address, dst, limit, timeout)
+	return n, err
+}
+
+func (c releaseClient) fetchWithHeaders(ctx context.Context, address string, dst io.Writer, limit int64, timeout time.Duration) (http.Header, int64, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, address, nil)
 	if err != nil {
-		return 0, err
+		return nil, 0, err
 	}
 	if err := c.validate(req.URL); err != nil {
-		return 0, err
+		return nil, 0, err
 	}
 	req.Header.Set("Accept-Encoding", "identity")
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return 0, err
+		return nil, 0, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return 0, fmt.Errorf("HTTP %d fetching release data", resp.StatusCode)
+		return nil, 0, fmt.Errorf("HTTP %d fetching release data", resp.StatusCode)
 	}
 	if resp.ContentLength > limit {
-		return 0, fmt.Errorf("release download exceeds %d bytes", limit)
+		return nil, 0, fmt.Errorf("release download exceeds %d bytes", limit)
 	}
 	n, err := io.Copy(dst, io.LimitReader(resp.Body, limit+1))
 	if n > limit {
-		return n, fmt.Errorf("release download exceeds %d bytes", limit)
+		return nil, n, fmt.Errorf("release download exceeds %d bytes", limit)
 	}
-	return n, err
+	return resp.Header, n, err
 }
 
 // CheckForUpdate discovers the highest eligible SemVer in the release listing.
@@ -137,35 +145,85 @@ func (c releaseClient) checkForUpdate(ctx context.Context, endpoint, currentVers
 	if !ok {
 		return nil, false, fmt.Errorf("current version %q is not valid semver", currentVersion)
 	}
-	var body strings.Builder
-	if _, err := c.fetch(ctx, endpoint, &body, maxReleaseListBytes, 10*time.Second); err != nil {
-		return nil, false, err
-	}
-	var releases []Release
-	if err := json.Unmarshal([]byte(body.String()), &releases); err != nil {
-		return nil, false, err
-	}
-
 	var latest *Release
 	var highest semver
-	for i := range releases {
-		release := &releases[i]
-		version := extractVersion(release.TagName)
-		candidate, ok := parseReleaseVersion(version)
-		if !ok || release.Draft || release.TagName != "cli/v"+version {
-			continue
+	remaining := maxReleaseListBytes
+	for page := 0; endpoint != ""; page++ {
+		if page >= maxReleasePages || remaining == 0 {
+			return nil, false, fmt.Errorf("incomplete release discovery: pagination limit exceeded")
 		}
-		if len(current.prerelease) == 0 && (release.Prerelease || len(candidate.prerelease) > 0) {
-			continue
+		var body bytes.Buffer
+		headers, n, err := c.fetchWithHeaders(ctx, endpoint, &body, remaining, 10*time.Second)
+		if err != nil {
+			return nil, false, fmt.Errorf("incomplete release discovery: %w", err)
 		}
-		if latest == nil || compareParsedSemver(candidate, highest) > 0 {
-			latest, highest = release, candidate
+		remaining -= n
+		var releases []*Release
+		if err := json.Unmarshal(body.Bytes(), &releases); err != nil {
+			return nil, false, fmt.Errorf("invalid release listing: %w", err)
+		}
+		if releases == nil {
+			return nil, false, fmt.Errorf("invalid release listing: expected a JSON array")
+		}
+		for _, release := range releases {
+			if release == nil {
+				return nil, false, fmt.Errorf("invalid release listing: expected a JSON release object")
+			}
+			candidate, ok := eligibleRelease(release, len(current.prerelease) > 0)
+			if ok && (latest == nil || compareParsedSemver(candidate, highest) > 0) {
+				latest, highest = release, candidate
+			}
+		}
+		endpoint, err = nextReleasePage(headers.Values("Link"))
+		if err != nil {
+			return nil, false, fmt.Errorf("incomplete release discovery: %w", err)
+		}
+		if endpoint != "" {
+			next, err := url.Parse(endpoint)
+			if err == nil {
+				err = c.validate(next)
+			}
+			if err != nil {
+				return nil, false, fmt.Errorf("incomplete release discovery: %w", err)
+			}
 		}
 	}
 	if latest == nil {
 		return nil, false, fmt.Errorf("no eligible CLI releases found")
 	}
 	return latest, compareParsedSemver(highest, current) > 0, nil
+}
+
+// GitHub uses absolute URI targets followed by a quoted relation name.
+var releaseLink = regexp.MustCompile(`^<([^<>[:space:]]+)>[ 	]*;[ 	]*rel="([a-z]+)"[ 	]*(,|$)`)
+
+func nextReleasePage(headers []string) (string, error) {
+	var next string
+	for _, header := range headers {
+		for header = strings.TrimSpace(header); header != ""; {
+			match := releaseLink.FindStringSubmatch(header)
+			if match == nil {
+				return "", fmt.Errorf("invalid release pagination Link")
+			}
+			if match[2] == "next" {
+				if next != "" {
+					return "", fmt.Errorf("multiple next release pages")
+				}
+				next = match[1]
+			}
+			header = strings.TrimSpace(header[len(match[0]):])
+		}
+	}
+	return next, nil
+}
+
+func eligibleRelease(release *Release, allowPrerelease bool) (semver, bool) {
+	version, ok := strings.CutPrefix(release.TagName, "cli/v")
+	if !ok || release.Draft {
+		return semver{}, false
+	}
+	candidate, ok := parseReleaseVersion(version)
+	return candidate, ok && (allowPrerelease || (!release.Prerelease && len(candidate.prerelease) == 0))
 }
 
 // --- Semver helpers (no external dependency) ---
@@ -190,13 +248,11 @@ type semver struct {
 	prerelease []string
 }
 
-// parseSemverVersion parses X.Y.Z with optional -prerelease and +build
-// parts. Missing minor/patch default to 0 (historical leniency). Every
-// present component must be valid: numeric identifiers are digits without
-// leading zeros, prerelease identifiers are non-empty alphanumeric-plus
-// runs. Malformed input returns ok=false instead of being mangled into a
-// plausible number (audit neutron-10).
+// parseSemverVersion parses SemVer with uint64 numeric identifiers.
 func parseSemverVersion(v string) (semver, bool) {
+	if !versionPattern.MatchString(v) {
+		return semver{}, false
+	}
 	if i := strings.IndexByte(v, '+'); i >= 0 {
 		v = v[:i]
 	}
@@ -207,9 +263,6 @@ func parseSemverVersion(v string) (semver, bool) {
 
 	var s semver
 	parts := strings.Split(core, ".")
-	if len(parts) > 3 {
-		return semver{}, false
-	}
 	dst := []*uint64{&s.major, &s.minor, &s.patch}
 	for i, p := range parts {
 		n, ok := parseUint64(p)
@@ -302,7 +355,7 @@ func cmpUint64(a, b uint64) int {
 
 // comparePrerelease follows spec section 11: a release outranks any
 // prerelease of the same core; identifiers compare numerically when both
-// are numeric, lexically otherwise, and numeric identifiers outrank
+// are numeric, lexically otherwise, and numeric identifiers sort before
 // lexical ones; a longer identifier list outranks a prefix of itself.
 func comparePrerelease(a, b []string) int {
 	if len(a) == 0 && len(b) == 0 {

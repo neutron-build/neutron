@@ -3,7 +3,7 @@
 import base64
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-import io
+import gzip
 import json
 import os
 from pathlib import Path
@@ -34,7 +34,7 @@ def generate_key(path):
 
 
 @contextmanager
-def fixture_server(root, files, redirects):
+def fixture_server(root, files, redirects, links):
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
             if self.path in redirects:
@@ -45,6 +45,8 @@ def fixture_server(root, files, redirects):
                 data = files[self.path]
                 self.send_response(200)
                 self.send_header("Content-Length", str(len(data)))
+                if self.path in links:
+                    self.send_header("Link", links[self.path])
                 self.end_headers()
                 self.wfile.write(data)
             else:
@@ -81,37 +83,65 @@ class InstallerTests(unittest.TestCase):
                 "subjectAltName=DNS:github.com,DNS:api.github.com,DNS:release-assets.githubusercontent.com",
                 "-out", cls.root / "tls.crt", "-keyout", cls.root / "tls.key")
 
-    def run_case(self, problem=None, system="Linux", machine="x86_64", pinned=True, hash_tool="sha256sum"):
+    def run_case(self, problem=None, system="Linux", machine="x86_64", pinned=True, hash_tool="sha256sum", version=VERSION, pin=None):
         with tempfile.TemporaryDirectory(dir=self.root) as temp:
             tmp = Path(temp)
             env = dict(os.environ, NEUTRON_RELEASE_PUBLIC_KEY=self.public)
             script = tmp / "install.sh"
             script.write_bytes(subprocess.check_output(
                 ["sh", ROOT / "cli/scripts/render-installer.sh"], env=env))
-            archive = f"neutron_{VERSION}_{system.lower()}_{'arm64' if machine in ('arm64', 'aarch64') else 'amd64'}.tar.gz"
+            archive = f"neutron_{version}_{system.lower()}_{'arm64' if machine in ('arm64', 'aarch64') else 'amd64'}.tar.gz"
             artifacts = tmp / "assets"
             artifacts.mkdir()
-            with tarfile.open(artifacts / archive, "w:gz") as tar:
-                item = tarfile.TarInfo("../neutron" if problem == "traversal" else "neutron")
-                item.mode = 0o755
-                if problem in ("symlink", "hardlink"):
-                    item.type = tarfile.SYMTYPE if problem == "symlink" else tarfile.LNKTYPE
-                    item.linkname = "somewhere"
-                    tar.addfile(item)
-                else:
-                    item.size = len(PAYLOAD)
-                    tar.addfile(item, io.BytesIO(PAYLOAD))
+            item = tarfile.TarInfo("../neutron" if problem == "traversal" else "neutron")
+            item.mode = 0o755
+            item.size = len(PAYLOAD)
+            data = PAYLOAD
+            if problem in ("symlink", "hardlink"):
+                item.type = tarfile.SYMTYPE if problem == "symlink" else tarfile.LNKTYPE
+                item.linkname = "somewhere"
+                item.size, data = 0, b""
+            if problem == "oversized":
+                item.size = (128 << 20) + 1
+            header = bytearray(item.tobuf(tarfile.USTAR_FORMAT))
+            if problem == "malformed":
+                header[148] ^= 1
+            if problem in ("sparse", "pax", "global pax", "longname", "longlink", "directory", "nul type"):
+                header[156] = {"sparse": ord("S"), "pax": ord("x"), "global pax": ord("g"),
+                               "longname": ord("L"), "longlink": ord("K"), "directory": ord("5"),
+                               "nul type": 0}[problem]
+                header[148:156] = b" " * 8
+                header[148:156] = f"{sum(header):06o}\0 ".encode()
+            raw = bytes(header) + data.ljust(512 if data else 0, b"\0")
+            if problem == "multiple entries":
+                raw += raw
+            if problem != "truncated tar":
+                raw += bytes(1024)
+            (artifacts / archive).write_bytes(gzip.compress(raw))
             signer = self.other if problem == "wrong key" else self.key
             public = self.other_public if signer == self.other else self.public
             subprocess.run([sys.executable, ROOT / "cli/scripts/sign-release.py",
-                            VERSION, artifacts, signer],
+                            version, artifacts, signer],
                            env=dict(env, NEUTRON_RELEASE_PUBLIC_KEY=public), check=True)
-            path = f"/neutron-build/neutron/releases/download/cli/v{VERSION}/"
+            path = f"/neutron-build/neutron/releases/download/cli/v{version}/"
             files = {path + entry.name: entry.read_bytes() for entry in artifacts.iterdir()}
-            files["/repos/neutron-build/neutron/releases"] = json.dumps([
+            listing = "/repos/neutron-build/neutron/releases"
+            first = listing + "?per_page=30"
+            second = listing + "?page=2&per_page=30"
+            files[first] = json.dumps([
                 {"tag_name": "nucleus/v2.0.0"}, {"tag_name": "cli/v0.8.99"},
-                {"tag_name": "cli/v9.0.0-rc.1"}, {"tag_name": f"cli/v{VERSION}"}
+                {"tag_name": "cli/v9.0.0-rc.1"}, {"tag_name": "cli/v90.0.0", "prerelease": True},
+                {"tag_name": "cli/v99.0.0", "draft": True}
             ]).encode()
+            files[second] = json.dumps([{"tag_name": f"cli/v{version}"}]).encode()
+            links = {first: f'<https://api.github.com{second}>; rel="next"'}
+            if problem == "pagination host":
+                links[first] = '<https://untrusted.invalid/releases>; rel="next"'
+            if problem == "pagination pages":
+                links[second] = f'<https://api.github.com{first}>; rel="next"'
+            if problem == "pagination bytes":
+                files[first] = b"[]" + b" " * ((16 << 20) - 16)
+                files[second] = b"[]" + b" " * 16
             redirects = {path + archive: "https://release-assets.githubusercontent.com/binary"}
             files["/binary"] = files.pop(path + archive)
             if problem == "missing sig":
@@ -139,12 +169,13 @@ class InstallerTests(unittest.TestCase):
 
             commands = tmp / "bin"
             commands.mkdir()
-            tools = ["awk", "grep", "sort", "sed", "mktemp", "rm", "tar", "gzip",
+            tools = ["awk", "cat", "mktemp", "rm",
                      "mkdir", "chmod", "mv", "wc", "cmp"]
             if problem != "missing openssl":
                 tools.append("openssl")
             if hash_tool:
                 tools.append(hash_tool)
+            os.symlink(sys.executable, commands / "python3")
             for name in tools:
                 os.symlink(shutil.which(name), commands / name)
             (commands / "uname").write_text(
@@ -153,11 +184,11 @@ class InstallerTests(unittest.TestCase):
             dest = tmp / "install with spaces"
             dest.mkdir()
             (dest / "neutron").write_bytes(b"old")
-            env.update(PATH=str(commands), NEUTRON_INSTALL_DIR=str(dest), NEUTRON_VERSION=VERSION if pinned else "")
+            env.update(PATH=str(commands), NEUTRON_INSTALL_DIR=str(dest), NEUTRON_VERSION=pin if pin is not None else (version if pinned else ""))
             # The installed script receives no runtime trust override, even
             # when a different key is present in the environment.
             env["NEUTRON_RELEASE_PUBLIC_KEY"] = self.other_public
-            with fixture_server(self.root, files, redirects) as port:
+            with fixture_server(self.root, files, redirects, links) as port:
                 mappings = " ".join(
                     f"--connect-to {host}:443:127.0.0.1:{port}" for host in
                     ("github.com", "api.github.com", "release-assets.githubusercontent.com"))
@@ -166,13 +197,14 @@ class InstallerTests(unittest.TestCase):
                     f'--cacert "{self.root / "tls.crt"}" {mappings} "$@"\n')
                 (commands / "curl").chmod(0o755)
                 result = subprocess.run(["/bin/sh", script], env=env, capture_output=True, text=True, timeout=15)
-            if problem is None and hash_tool:
+            if problem in (None, "nul type") and hash_tool:
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual((dest / "neutron").read_bytes(), PAYLOAD)
                 self.assertTrue((dest / "neutron").stat().st_mode & 0o111)
             else:
                 self.assertNotEqual(result.returncode, 0, result.stdout)
                 self.assertEqual((dest / "neutron").read_bytes(), b"old")
+            self.assertEqual(list(dest.iterdir()), [dest / "neutron"])
             return result.stderr
 
     def test_shell_syntax(self):
@@ -217,9 +249,41 @@ class InstallerTests(unittest.TestCase):
                 self.assertIn("untrusted release download destination", self.run_case(problem))
 
     def test_archive_refusals(self):
-        for problem in ("symlink", "hardlink", "traversal"):
+        for problem in ("symlink", "hardlink", "traversal", "malformed", "sparse", "pax",
+                        "global pax", "longname", "longlink", "directory", "oversized",
+                        "multiple entries", "truncated tar"):
             with self.subTest(problem=problem):
                 self.assertIn("archive", self.run_case(problem))
+
+    def test_nul_tar_type(self):
+        self.run_case("nul type")
+
+    def test_pagination_failures(self):
+        for problem, diagnostic in (
+            ("pagination host", "untrusted release download destination"),
+            ("pagination pages", "pagination limit exceeded"),
+            ("pagination bytes", "release download failed"),
+        ):
+            with self.subTest(problem=problem):
+                error = self.run_case(problem, pinned=False)
+                self.assertIn("incomplete release discovery", error)
+                self.assertIn(diagnostic, error)
+
+    def test_shared_version_vectors(self):
+        vectors = json.loads((ROOT / "cli/internal/selfupdate/testdata/release-versions.json").read_text())
+        for version in vectors["accepted"]:
+            with self.subTest(accepted=version):
+                self.run_case(version=version)
+        for version in vectors["rejected"]:
+            with self.subTest(rejected=version):
+                result = subprocess.run(
+                    [sys.executable, ROOT / "cli/scripts/sign-release.py", version, self.root, self.key],
+                    env=dict(os.environ, NEUTRON_RELEASE_PUBLIC_KEY=self.public),
+                    capture_output=True, text=True,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("invalid release version", result.stderr)
+                self.assertIn("no valid CLI release version", self.run_case("bad pin", pin=version))
 
     def test_unprovisioned_installer(self):
         result = subprocess.run(["sh", INSTALLER], capture_output=True, text=True)

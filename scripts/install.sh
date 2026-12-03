@@ -6,7 +6,7 @@ export LC_ALL=C
 # render-installer.sh provisions this pin at build time.
 release_public_key=''
 
-fail() { echo "neutron: $*" >&2; exit 1; }
+fail() { echo "neutron: ${phase:-}$*" >&2; exit 1; }
 REPO=neutron-build/neutron
 INSTALL_DIR=${NEUTRON_INSTALL_DIR:-"$HOME/.local/bin"}
 case "$(uname -s)" in
@@ -29,27 +29,40 @@ else
 fi
 command -v openssl >/dev/null 2>&1 || fail "Ed25519 verification requires OpenSSL with pkeyutl Ed25519 support"
 [ -n "$release_public_key" ] || fail "installer release verification key is not provisioned"
+command -v python3 >/dev/null 2>&1 || fail "release validation requires Python 3"
 task_tmp=$(mktemp -d)
 staged=
 trap 'rm -rf "$task_tmp"; if [ -n "$staged" ]; then rm -f "$staged"; fi' EXIT
 trap 'exit 1' HUP INT TERM
 
+validate_url() {
+    case "$1" in
+        https://api.github.com/*|https://api.github.com:443/*|https://github.com/*|https://github.com:443/*|https://objects.githubusercontent.com/*|https://objects.githubusercontent.com:443/*|https://release-assets.githubusercontent.com/*|https://release-assets.githubusercontent.com:443/*) ;;
+        *) fail "untrusted release download destination" ;;
+    esac
+}
+
 download() {
     url=$1
     output=$2
     limit=$3
+    file_limit=$limit
+    if [ "$#" -eq 4 ]; then
+        set -- --dump-header "$4"
+        # Give the header file room even when the remaining body budget is small.
+        if [ "$file_limit" -lt 131072 ]; then file_limit=131072; fi
+    else
+        set --
+    fi
     hops=0
     while [ "$hops" -lt 10 ]; do
-        case "$url" in
-            https://api.github.com/*|https://github.com/*|https://objects.githubusercontent.com/*|https://release-assets.githubusercontent.com/*) ;;
-            *) fail "untrusted release download destination" ;;
-        esac
+        validate_url "$url"
         # Curl's file limit handles modern versions. The file-size resource
         # limit also bounds writes when older curl receives a chunked body.
         response=$(
-            ulimit -f "$(( (limit + 511) / 512 ))" || exit 1
-            curl -q --proto '=https' --tlsv1.2 -fsS --max-time 180 \
-                --max-filesize "$limit" -w '%{http_code} %{redirect_url}' -o "$output" "$url"
+            ulimit -f "$(( (file_limit + 511) / 512 ))" || exit 1
+            curl -q --globoff "$@" --proto '=https' --tlsv1.2 -fsS --max-time 180 \
+                --max-filesize "$limit" -w '%{http_code} %{redirect_url}' -o "$output" -- "$url"
         ) || fail "release download failed"
         case "$response" in
             '200 ') break ;;
@@ -63,24 +76,160 @@ download() {
     [ "$bytes" -le "$limit" ] || fail "release download exceeds its size limit"
 }
 
+cat > "$task_tmp/validate.py" <<'PYTHON'
+import gzip
+import json
+from pathlib import Path
+import re
+import sys
+
+
+VERSION = re.compile(
+    r"([0-9]+)\.([0-9]+)\.([0-9]+)"
+    r"(?:-([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*))?"
+    r"(?:\+[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*)?"
+)
+LINK = re.compile(r'^<([^<>\s]+)>[ \t]*;[ \t]*rel="([a-z]+)"[ \t]*(,|$)', re.ASCII)
+MAX_BINARY = 128 << 20
+
+
+def parse_version(version):
+    match = VERSION.fullmatch(version)
+    if not match:
+        return None
+    core = match.group(1, 2, 3)
+    prerelease = match[4]
+    for identifier in (*core, *(prerelease or "").split(".")):
+        if identifier.isdigit() and (
+            (len(identifier) > 1 and identifier.startswith("0"))
+            or len(identifier) > 20
+            or int(identifier) > (1 << 64) - 1
+        ):
+            return None
+    return tuple(map(int, core)), prerelease
+
+
+def next_page(headers):
+    # Curl can include a proxy CONNECT or informational response before the
+    # final HTTP response. Only use Link fields from the final response.
+    final = headers.rstrip().split("\n\n")[-1]
+    next_url = ""
+    for line in final.splitlines():
+        name, _, value = line.partition(":")
+        if name.lower() != "link":
+            continue
+        while value.strip():
+            value = value.strip()
+            match = LINK.match(value)
+            if not match:
+                raise ValueError("invalid release pagination Link")
+            if match[2] == "next":
+                if next_url:
+                    raise ValueError("multiple next release pages")
+                next_url = match[1]
+            value = value[match.end():]
+    return next_url
+
+
+def discover(releases_path, headers_path, best):
+    releases = json.loads(Path(releases_path).read_bytes())
+    if not isinstance(releases, list):
+        raise ValueError("expected a JSON array of releases")
+    highest = parse_version(best)[0] if best else None
+    for release in releases:
+        if not isinstance(release, dict):
+            raise ValueError("expected a JSON release object")
+        tag = release.get("tag_name", "")
+        draft = release.get("draft", False)
+        prerelease = release.get("prerelease", False)
+        if not isinstance(tag, str) or type(draft) is not bool or type(prerelease) is not bool:
+            raise ValueError("invalid release fields")
+        if draft or prerelease or not tag.startswith("cli/v"):
+            continue
+        candidate = parse_version(tag[5:])
+        if candidate and candidate[1] is None and (highest is None or candidate[0] > highest):
+            highest, best = candidate[0], tag[5:]
+    print(best)
+    print(next_page(Path(headers_path).read_text(encoding="latin-1")))
+
+
+def octal(field):
+    if not re.fullmatch(rb" *[0-7]+[\x00 ]*", field):
+        raise ValueError("invalid tar numeric field")
+    return int(field.rstrip(b"\0 "), 8)
+
+
+def extract(archive, staged):
+    with gzip.open(archive, "rb") as source:
+        header = source.read(512)
+        if len(header) != 512 or header[:100] != b"neutron".ljust(100, b"\0"):
+            raise ValueError("expected a single neutron tar entry")
+        if header[156:157] not in (b"0", b"\0") or any(header[157:257]):
+            raise ValueError("tar entry must be a regular file")
+        if header[257:265] not in (b"ustar\x0000", bytes(8)) or any(header[345:]):
+            raise ValueError("invalid POSIX tar header")
+        checksum = sum(header[:148]) + 8 * 32 + sum(header[156:])
+        if octal(header[148:156]) != checksum:
+            raise ValueError("invalid tar header checksum")
+        for start, end in ((100, 108), (108, 116), (116, 124), (136, 148)):
+            octal(header[start:end])
+        size = octal(header[124:136])
+        if not 0 < size <= MAX_BINARY:
+            raise ValueError("executable exceeds the extraction limit or is empty")
+        with open(staged, "wb") as output:
+            remaining = size
+            while remaining:
+                chunk = source.read(min(remaining, 1 << 16))
+                if not chunk:
+                    raise ValueError("truncated executable")
+                output.write(chunk)
+                remaining -= len(chunk)
+        # Require the end marker and consume the gzip trailer. Any extra
+        # entries, nonzero padding or excessive zero padding fail validation.
+        padding = 0
+        minimum = (-size % 512) + 1024
+        while True:
+            chunk = source.read(1 << 16)
+            if not chunk:
+                break
+            padding += len(chunk)
+            if chunk.strip(b"\0") or 512 + size + padding > MAX_BINARY + (1 << 20):
+                raise ValueError("unexpected data after tar executable")
+        if padding < minimum or (padding - minimum) % 512:
+            raise ValueError("truncated tar end marker or padding")
+
+
+try:
+    command, *args = sys.argv[1:]
+    if command == "discover":
+        discover(*args)
+    elif command == "extract":
+        extract(*args)
+    elif parse_version(args[0]) is None:
+        raise ValueError("no valid CLI release version")
+except (OSError, ValueError, EOFError) as error:
+    sys.exit(str(error))
+PYTHON
+
 version=${NEUTRON_VERSION:-}
-core_pattern='(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)'
-build_pattern='(\+[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*)?'
 if [ -z "$version" ]; then
-    download "https://api.github.com/repos/$REPO/releases" "$task_tmp/releases" 16777216
-    # The installer defaults to the highest stable candidate. Build metadata
-    # has no effect on precedence. Explicit pins may select prereleases.
-    version=$(grep -oE '"tag_name"[[:space:]]*:[[:space:]]*"cli/v[^"]+"' "$task_tmp/releases" |
-        sed -E 's/.*"cli\/v([^"]+)"/\1/' |
-        grep -E "^$core_pattern$build_pattern$" |
-        awk -F '+' '{print $1 " " $0}' |
-        sort -t . -k1,1nr -k2,2nr -k3,3nr |
-        awk 'NR == 1 {print $2}')
+    phase='incomplete release discovery: '
+    next="https://api.github.com/repos/$REPO/releases?per_page=30"
+    pages=0
+    remaining=16777216
+    while [ -n "$next" ]; do
+        validate_url "$next"
+        [ "$pages" -lt 20 ] && [ "$remaining" -gt 0 ] || fail "pagination limit exceeded"
+        download "$next" "$task_tmp/releases" "$remaining" "$task_tmp/headers"
+        python3 -I "$task_tmp/validate.py" discover "$task_tmp/releases" "$task_tmp/headers" "$version" \
+            > "$task_tmp/discovery" || fail "invalid release listing or pagination Link"
+        { IFS= read -r version; IFS= read -r next; } < "$task_tmp/discovery"
+        pages=$((pages + 1))
+        remaining=$((remaining - bytes))
+    done
+    phase=
 fi
-version_pattern="$core_pattern"'(-[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*)?'"$build_pattern"
-printf '%s\n' "$version" | grep -Eq "^$version_pattern$" || fail "no valid CLI release version"
-# Reject embedded newlines even if one line matched the expression.
-case "$version" in *[!0-9A-Za-z.+-]*) fail "no valid CLI release version" ;; esac
+python3 -I "$task_tmp/validate.py" version "$version" || fail "no valid CLI release version"
 archive=neutron_${version}_${os}_${arch}.tar.gz
 base=https://github.com/$REPO/releases/download/cli/v$version
 manifest=neutron-manifest-v1.txt
@@ -133,20 +282,9 @@ else
 fi
 [ "$actual" = "$expected" ] || fail "archive SHA-256 does not match signed manifest"
 
-# Bound the whole decompressed tar before inspecting entries. POSIX
-# ulimit uses 512-byte blocks (some shells use 1024), so check both limits.
-(ulimit -f 264192 && gzip -dc "$task_tmp/archive" > "$task_tmp/archive.tar") ||
-    fail "invalid or oversized decompressed archive"
-[ "$(wc -c < "$task_tmp/archive.tar")" -le 135266304 ] || fail "decompressed archive exceeds size limit"
-entries=$(tar -tf "$task_tmp/archive.tar") || fail "invalid archive"
-[ "$entries" = neutron ] || fail "archive must contain only neutron"
-details=$(tar -tvf "$task_tmp/archive.tar") || fail "invalid archive entry"
-case "$details" in -*) ;; *) fail "archive binary is not a regular file" ;; esac
 mkdir -p "$INSTALL_DIR"
 staged=$(mktemp "$INSTALL_DIR/.neutron-install.XXXXXX")
-tar -xOf "$task_tmp/archive.tar" neutron > "$staged" || fail "archive extraction failed"
-bytes=$(wc -c < "$staged")
-[ "$bytes" -gt 0 ] && [ "$bytes" -le 134217728 ] || fail "invalid executable size"
+python3 -I "$task_tmp/validate.py" extract "$task_tmp/archive" "$staged" || fail "invalid release archive"
 [ ! -d "$INSTALL_DIR/neutron" ] || fail "install destination is a directory"
 chmod 755 "$staged"
 mv -f "$staged" "$INSTALL_DIR/neutron"

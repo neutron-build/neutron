@@ -27,7 +27,8 @@ build compiles in CI but is not released.
 
 The signed release process publishes platform archives under `cli/v*` tags
 alongside `neutron-manifest-v1.txt` and its detached Ed25519 signature. The
-installer needs OpenSSL with Ed25519 support and either `sha256sum` or `shasum`.
+installer needs Python 3, OpenSSL with Ed25519 support, and either `sha256sum`
+or `shasum`.
 Once a signed CLI is installed, use `neutron upgrade`. Homebrew installations
 continue to delegate to `brew upgrade neutron`.
 

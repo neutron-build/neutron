@@ -29,6 +29,21 @@ single regular executable entry, and preserves the previous executable through
 the atomic swap and verification. The installer verifies the same signed
 metadata and caps the archive before installation.
 
+The follow-up review of `4f69b707` closed five source findings:
+
+- An upgrade snapshots the installed executable before discovery and checks
+  its SHA-256 under the replacement lock. A delayed v2 upgrade fails if v3
+  has already replaced v1.
+- The installer validates the raw POSIX tar header and streams up to 128 MiB
+  into the staged executable. It rejects extensions, links, and extra entries.
+- Both discovery paths parse release objects and follow allowlisted pagination
+  within 20 pages and 16 MiB of release data. Incomplete discovery fails.
+- The signer, installer, and updater share SemVer test vectors and enforce
+  unsigned 64-bit bounds on numeric core and prerelease identifiers.
+- OS file locks release when the process exits. A later upgrade cleans stale
+  staging files, restores a missing executable from backup, and preserves the
+  backup when it cannot verify the installed executable.
+
 **Bootstrap** — existing v0.5.0 binaries cannot establish release trust using
 `neutron upgrade`. Obtain the first signed installer or binary through an
 independently authenticated installation path, such as an authenticated package
