@@ -202,9 +202,10 @@ def extract(archive, staged):
 
 
 def install(staged, dest):
-    # Resolve only the parent directory so locking and replacement always use
-    # one stable path, and reject symlink or directory destinations under lock.
-    dest_dir = os.path.realpath(os.path.dirname(os.path.abspath(dest)))
+    # Resolve only the parent directory via realpath (without abspath collapsing
+    # symlink/.. components first) so locking and replacement use one stable path,
+    # and reject symlink or directory destinations under lock.
+    dest_dir = os.path.realpath(os.path.dirname(dest) or ".")
     target = os.path.join(dest_dir, os.path.basename(dest))
     lock_path = target + ".update.lock"
     fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)

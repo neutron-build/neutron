@@ -189,12 +189,22 @@ class InstallerTests(unittest.TestCase):
             dest = tmp / "install with spaces"
             dest.mkdir()
             symlink_target = tmp / "symlink-target"
+            install_dir_env = str(dest)
             if problem == "symlink dest":
                 symlink_target.write_bytes(b"real-target")
                 os.symlink(symlink_target, dest / "neutron")
+            elif problem == "symlink parent dotdot":
+                real_root = tmp / "real-root"
+                real_sub = real_root / "sub"
+                real_sub.mkdir(parents=True)
+                (real_root / "neutron").write_bytes(b"old")
+                link_sub = tmp / "link-sub"
+                os.symlink(real_sub, link_sub)
+                dest = real_root
+                install_dir_env = f"{link_sub}/.."
             else:
                 (dest / "neutron").write_bytes(b"old")
-            env.update(PATH=str(commands), NEUTRON_INSTALL_DIR=str(dest), NEUTRON_VERSION=pin if pin is not None else (version if pinned else ""))
+            env.update(PATH=str(commands), NEUTRON_INSTALL_DIR=install_dir_env, NEUTRON_VERSION=pin if pin is not None else (version if pinned else ""))
             # The installed script receives no runtime trust override, even
             # when a different key is present in the environment.
             env["NEUTRON_RELEASE_PUBLIC_KEY"] = self.other_public
@@ -235,11 +245,16 @@ class InstallerTests(unittest.TestCase):
                     result = subprocess.CompletedProcess(proc.args, proc.returncode, stdout, stderr)
                 else:
                     result = subprocess.run(["/bin/sh", script], env=env, capture_output=True, text=True, timeout=15)
-            if problem in (None, "nul type") and hash_tool and listing_body is None:
+            if problem in (None, "nul type", "symlink parent dotdot") and hash_tool and listing_body is None:
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual((dest / "neutron").read_bytes(), PAYLOAD)
                 self.assertTrue((dest / "neutron").stat().st_mode & 0o111)
-                self.assertEqual(set(dest.iterdir()), {dest / "neutron", dest / "neutron.update.lock"})
+                expected_entries = {dest / "neutron", dest / "neutron.update.lock"}
+                if problem == "symlink parent dotdot":
+                    expected_entries.add(dest / "sub")
+                    self.assertFalse((tmp / "neutron").exists())
+                    self.assertFalse((tmp / "neutron.update.lock").exists())
+                self.assertEqual(set(dest.iterdir()), expected_entries)
                 self.assertEqual((dest / "neutron.update.lock").stat().st_mode & 0o777, 0o600)
             elif problem == "symlink dest":
                 self.assertNotEqual(result.returncode, 0, result.stdout)
@@ -347,6 +362,9 @@ class InstallerTests(unittest.TestCase):
 
     def test_symlink_destination_rejected(self):
         self.assertIn("cannot install neutron executable", self.run_case("symlink dest"))
+
+    def test_symlink_parent_dotdot_resolves_consistently(self):
+        self.run_case("symlink parent dotdot")
 
 
 if __name__ == "__main__":
