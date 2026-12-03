@@ -33,9 +33,6 @@ var (
 )
 
 func parseReleaseVersion(version string) (semver, bool) {
-	if !versionPattern.MatchString(version) {
-		return semver{}, false
-	}
 	return parseSemverVersion(version)
 }
 
@@ -98,24 +95,19 @@ func verifyManifest(body, signature []byte, key ed25519.PublicKey, version, targ
 }
 
 // DownloadAndReplace authenticates the selected release and installs its binary.
-func DownloadAndReplace(ctx context.Context, release *Release, currentVersion string) error {
+func DownloadAndReplace(ctx context.Context, release *Release, currentVersion string, expected InstalledExecutable) error {
 	key, err := base64.StdEncoding.Strict().DecodeString(releasePublicKey)
 	if err != nil || len(key) != ed25519.PublicKeySize {
 		return fmt.Errorf("CLI release verification key is not provisioned")
 	}
-	execPath, err := os.Executable()
-	if err != nil {
-		return err
-	}
-	return githubClient.downloadAndReplace(ctx, release, currentVersion, key, runtime.GOOS, runtime.GOARCH, execPath)
+	return githubClient.downloadAndReplace(ctx, release, currentVersion, key, runtime.GOOS, runtime.GOARCH, expected)
 }
 
-func (c releaseClient) downloadAndReplace(ctx context.Context, release *Release, currentVersion string, key ed25519.PublicKey, goos, arch, execPath string) error {
+func (c releaseClient) downloadAndReplace(ctx context.Context, release *Release, currentVersion string, key ed25519.PublicKey, goos, arch string, expected InstalledExecutable) error {
 	version := extractVersion(release.TagName)
-	candidate, valid := parseReleaseVersion(version)
 	current, currentValid := parseSemverVersion(normalizeVersion(currentVersion))
-	if !valid || release.TagName != "cli/v"+version || !currentValid || compareParsedSemver(candidate, current) <= 0 ||
-		release.Draft || (len(current.prerelease) == 0 && (release.Prerelease || len(candidate.prerelease) > 0)) {
+	candidate, valid := eligibleRelease(release, len(current.prerelease) > 0)
+	if !currentValid || !valid || compareParsedSemver(candidate, current) <= 0 {
 		return fmt.Errorf("ineligible CLI upgrade from %q to %q", currentVersion, release.TagName)
 	}
 	name, format := archiveName(version, goos, arch)
@@ -163,5 +155,5 @@ func (c releaseClient) downloadAndReplace(ctx context.Context, release *Release,
 	if size != metadata.size || hex.EncodeToString(h.Sum(nil)) != metadata.hash {
 		return fmt.Errorf("release archive does not match signed size and SHA-256")
 	}
-	return installArchive(execPath, tmp.Name(), format)
+	return installArchive(expected, tmp.Name(), format)
 }

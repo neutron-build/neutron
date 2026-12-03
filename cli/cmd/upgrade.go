@@ -35,6 +35,7 @@ func runUpgrade(cmd *cobra.Command, args []string) error {
 		return brewCmd.Run()
 	}
 
+	expected, snapshotErr := selfupdate.SnapshotInstalledExecutable()
 	spinner := ui.NewSpinner("Checking for updates...")
 
 	release, hasUpdate, err := checkForUpdate(version)
@@ -51,6 +52,10 @@ func runUpgrade(cmd *cobra.Command, args []string) error {
 		return nil
 	}
 
+	if snapshotErr != nil {
+		return failSpinner(spinner, "Could not inspect installed executable", fmt.Errorf("inspect installed executable: %w", snapshotErr))
+	}
+
 	spinner.StopWithMessage(ui.CheckMark, fmt.Sprintf("New version available: %s (current: %s)", release.TagName, version))
 
 	if !ui.Confirm("Upgrade now?") {
@@ -59,7 +64,7 @@ func runUpgrade(cmd *cobra.Command, args []string) error {
 	}
 
 	spinner = ui.NewSpinner("Downloading...")
-	if err := selfupdate.DownloadAndReplace(cmd.Context(), release, version); err != nil {
+	if err := selfupdate.DownloadAndReplace(cmd.Context(), release, version, expected); err != nil {
 		return failSpinner(spinner, fmt.Sprintf("Upgrade failed: %v", err), err)
 	}
 

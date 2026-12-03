@@ -8,12 +8,17 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -123,8 +128,6 @@ func TestParseSemverVersion(t *testing.T) {
 		{"1.2.3", semver{1, 2, 3, nil}},
 		{"0.1.0", semver{0, 1, 0, nil}},
 		{"10.20.30", semver{10, 20, 30, nil}},
-		{"1.0", semver{1, 0, 0, nil}},
-		{"1", semver{1, 0, 0, nil}},
 		{"1.2.3-beta", semver{1, 2, 3, []string{"beta"}}},
 		{"0.1.0-rc1", semver{0, 1, 0, []string{"rc1"}}},
 		{"1.2.3-rc.1", semver{1, 2, 3, []string{"rc", "1"}}},
@@ -348,7 +351,9 @@ func TestSignedUpgrade(t *testing.T) {
 			}
 			execPath := filepath.Join(t.TempDir(), "neutron")
 			must(t, os.WriteFile(execPath, []byte("old binary"), 0755))
-			err := localReleaseClient(srv).downloadAndReplace(context.Background(), &release, current, pub, "linux", "amd64", execPath)
+			expected, err := snapshotExecutable(execPath)
+			must(t, err)
+			err = localReleaseClient(srv).downloadAndReplace(context.Background(), &release, current, pub, "linux", "amd64", expected)
 			want := "old binary"
 			if problem == "valid" {
 				must(t, err)
@@ -538,6 +543,244 @@ func TestSwapBinary(t *testing.T) {
 				}
 			} else if _, err := os.Stat(backup); !os.IsNotExist(err) {
 				t.Fatalf("backup left by completed transaction: %v", err)
+			}
+		})
+	}
+}
+
+func TestSharedReleaseVersionVectors(t *testing.T) {
+	data, err := os.ReadFile("testdata/release-versions.json")
+	must(t, err)
+	var vectors struct{ Accepted, Rejected []string }
+	must(t, json.Unmarshal(data, &vectors))
+	for _, cases := range []struct {
+		versions []string
+		valid    bool
+	}{{vectors.Accepted, true}, {vectors.Rejected, false}} {
+		for _, version := range cases.versions {
+			t.Run(version, func(t *testing.T) {
+				if _, valid := parseReleaseVersion(version); valid != cases.valid {
+					t.Fatalf("valid = %t, want %t", valid, cases.valid)
+				}
+			})
+		}
+	}
+}
+
+func TestReleaseDiscoveryPagination(t *testing.T) {
+	for _, test := range []struct{ name, wantError string }{
+		{"multi-page", ""},
+		{"disallowed host", "untrusted release destination"},
+		{"page bound", "pagination limit exceeded"},
+		{"byte bound", "release download exceeds"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				next := "https://" + r.Host + "/second"
+				if test.name == "disallowed host" {
+					next = "https://untrusted.invalid/releases"
+				}
+				if r.URL.Path == "/" || test.name == "page bound" {
+					w.Header().Add("Link", fmt.Sprintf(`<%s>; rel="next", <%s>; rel="last"`, next, next))
+				}
+				if test.name == "byte bound" {
+					size := 16
+					if r.URL.Path == "/" {
+						size = int(maxReleaseListBytes) - 8
+					}
+					w.Header().Set("Content-Length", fmt.Sprint(size))
+					io.WriteString(w, "[]"+strings.Repeat(" ", size-2))
+				} else if r.URL.Path == "/" {
+					io.WriteString(w, `[{"tag_name":"cli/v1.0.0"},{"tag_name":"cli/v99.0.0","prerelease":true}]`)
+				} else {
+					io.WriteString(w, `[{"tag_name":"cli/v2.0.0"}]`)
+				}
+			}))
+			defer srv.Close()
+			release, update, err := localReleaseClient(srv).checkForUpdate(context.Background(), srv.URL, "1.0.0")
+			if test.wantError != "" {
+				if err == nil || !strings.Contains(err.Error(), "incomplete release discovery") ||
+					!strings.Contains(err.Error(), test.wantError) || release != nil || update {
+					t.Fatalf("release=%v, update=%t, error=%v", release, update, err)
+				}
+				return
+			}
+			must(t, err)
+			if !update || release.TagName != "cli/v2.0.0" {
+				t.Fatalf("release=%v, update=%t", release, update)
+			}
+		})
+	}
+}
+
+func TestDelayedUpgradeCannotDowngrade(t *testing.T) {
+	pub, key, err := ed25519.GenerateKey(nil)
+	must(t, err)
+	v2Downloading, finishV2 := make(chan struct{}), make(chan struct{})
+	v2, v3 := "2.0.0", "3.0.0"
+	files := make(map[string][]byte)
+	releases := make(map[string]*Release)
+	for _, version := range []string{v2, v3} {
+		prefix := "/" + version + "/"
+		asset, _ := archiveName(version, "linux", "amd64")
+		archive := tarFixture(t, "neutron", tar.TypeReg, []byte(version))
+		manifest := []byte(fmt.Sprintf("%s\n%s linux amd64 %s %d %x\n",
+			manifestHeader, version, asset, len(archive), sha256.Sum256(archive)))
+		files[prefix+manifestName] = manifest
+		files[prefix+signatureName] = ed25519.Sign(key, manifest)
+		files[prefix+asset] = archive
+		releases[version] = &Release{TagName: "cli/v" + version}
+	}
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/"+v2+"/neutron_") {
+			close(v2Downloading)
+			select {
+			case <-finishV2:
+			case <-r.Context().Done():
+				return
+			}
+		}
+		w.Write(files[r.URL.Path])
+	}))
+	defer srv.Close()
+	for version, release := range releases {
+		asset, _ := archiveName(version, "linux", "amd64")
+		for _, name := range []string{manifestName, signatureName, asset} {
+			release.Assets = append(release.Assets, Asset{name, srv.URL + "/" + version + "/" + name})
+		}
+	}
+
+	path := filepath.Join(t.TempDir(), "neutron")
+	must(t, os.WriteFile(path, []byte("1.0.0"), 0755))
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	client := localReleaseClient(srv)
+	config, err := json.Marshal(releases[v2])
+	must(t, err)
+	child := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestDelayedUpgradeProcess$")
+	child.Env = append(os.Environ(),
+		"NEUTRON_TEST_DELAYED_UPDATE=1",
+		"NEUTRON_TEST_UPDATE_PATH="+path,
+		"NEUTRON_TEST_UPDATE_RELEASE="+string(config),
+		"NEUTRON_TEST_UPDATE_HOST="+srv.URL,
+		"NEUTRON_TEST_UPDATE_CERT="+hex.EncodeToString(srv.Certificate().Raw),
+		"NEUTRON_TEST_UPDATE_KEY="+hex.EncodeToString(pub),
+	)
+	var output bytes.Buffer
+	child.Stdout, child.Stderr = &output, &output
+	must(t, child.Start())
+	v2Result := make(chan error, 1)
+	go func() { v2Result <- child.Wait() }()
+	select {
+	case <-v2Downloading:
+	case err := <-v2Result:
+		t.Fatalf("v2 exited before downloading: %v\n%s", err, &output)
+	case <-ctx.Done():
+		t.Fatal("v2 download did not start")
+	}
+	originalV3, err := snapshotExecutable(path)
+	must(t, err)
+	err = client.downloadAndReplace(ctx, releases[v3], "1.0.0", pub, "linux", "amd64", originalV3)
+	close(finishV2)
+	must(t, err)
+	if err := <-v2Result; err != nil {
+		t.Fatalf("v2 process: %v\n%s", err, &output)
+	}
+	installed, err := os.ReadFile(path)
+	must(t, err)
+	if string(installed) != v3 {
+		t.Fatalf("installed executable = %q, want %q", installed, v3)
+	}
+}
+
+func TestDelayedUpgradeProcess(t *testing.T) {
+	if os.Getenv("NEUTRON_TEST_DELAYED_UPDATE") != "1" {
+		t.Skip("subprocess test entry point")
+	}
+	var release Release
+	must(t, json.Unmarshal([]byte(os.Getenv("NEUTRON_TEST_UPDATE_RELEASE")), &release))
+	rawCert, err := hex.DecodeString(os.Getenv("NEUTRON_TEST_UPDATE_CERT"))
+	must(t, err)
+	cert, err := x509.ParseCertificate(rawCert)
+	must(t, err)
+	roots := x509.NewCertPool()
+	roots.AddCert(cert)
+	transport := &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots}}
+	client := newReleaseClient(transport, func(u *url.URL) bool {
+		return "https://"+u.Host == os.Getenv("NEUTRON_TEST_UPDATE_HOST")
+	})
+	pub, err := hex.DecodeString(os.Getenv("NEUTRON_TEST_UPDATE_KEY"))
+	must(t, err)
+	expected, err := snapshotExecutable(os.Getenv("NEUTRON_TEST_UPDATE_PATH"))
+	must(t, err)
+	err = client.downloadAndReplace(context.Background(), &release, "1.0.0", pub, "linux", "amd64", expected)
+	if err == nil || !strings.Contains(err.Error(), "installed executable changed") {
+		t.Fatalf("expected superseded v2 upgrade to abort, got %v", err)
+	}
+}
+
+func TestInterruptedUpgradeRecovery(t *testing.T) {
+	for _, state := range []string{"staging only", "original still installed", "replacement installed", "installed missing", "unknown installed"} {
+		t.Run(state, func(t *testing.T) {
+			root := t.TempDir()
+			path := filepath.Join(root, "neutron")
+			must(t, os.WriteFile(path, []byte("original"), 0755))
+			expected, err := snapshotExecutable(path)
+			must(t, err)
+			transaction := path + ".update"
+			must(t, os.Mkdir(transaction, 0700))
+			newFile := filepath.Join(transaction, "new")
+			candidate := filepath.Join(transaction, "candidate")
+			backup := filepath.Join(transaction, "original")
+			must(t, os.WriteFile(newFile, []byte("stale candidate"), 0755))
+			lock, err := os.OpenFile(path+".update.lock", os.O_CREATE|os.O_RDWR, 0600)
+			must(t, err)
+			must(t, lockFile(lock))
+			must(t, lock.Close())
+			if state != "staging only" {
+				must(t, os.Link(path, backup))
+			}
+			switch state {
+			case "replacement installed":
+				must(t, os.Link(newFile, candidate))
+				must(t, os.Rename(newFile, path))
+			case "installed missing":
+				must(t, os.Remove(path))
+			case "unknown installed":
+				must(t, os.Rename(newFile, path))
+			}
+			archive := filepath.Join(root, "release.tar.gz")
+			must(t, os.WriteFile(archive, tarFixture(t, "neutron", tar.TypeReg, []byte("upgrade")), 0600))
+			err = installArchive(expected, archive, "tar.gz")
+			want := "upgrade"
+			switch state {
+			case "replacement installed":
+				want = "stale candidate"
+				if err == nil || !strings.Contains(err.Error(), "installed executable changed") {
+					t.Fatalf("expected existing replacement to survive, got %v", err)
+				}
+			case "unknown installed":
+				want = "stale candidate"
+				if err == nil || !strings.Contains(err.Error(), "backup preserved") {
+					t.Fatalf("expected backup preservation error, got %v", err)
+				}
+				saved, err := os.ReadFile(backup)
+				must(t, err)
+				if string(saved) != "original" {
+					t.Fatalf("backup = %q, want original", saved)
+				}
+			default:
+				must(t, err)
+			}
+			installed, err := os.ReadFile(path)
+			must(t, err)
+			if string(installed) != want {
+				t.Fatalf("installed = %q, want %q", installed, want)
+			}
+			if state != "unknown installed" {
+				if _, err := os.Stat(transaction); !os.IsNotExist(err) {
+					t.Fatalf("transaction remains after recovery: %v", err)
+				}
 			}
 		})
 	}

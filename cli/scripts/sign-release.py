@@ -14,10 +14,27 @@ PLATFORMS = {(system, arch) for system in ("linux", "darwin", "windows")
              for arch in ("amd64", "arm64")}
 
 
+def valid_version(version):
+    match = re.fullmatch(
+        r"([0-9]+)\.([0-9]+)\.([0-9]+)"
+        r"(?:-([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*))?"
+        r"(?:\+[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*)?", version
+    )
+    if not match:
+        return False
+    identifiers = (*match.group(1, 2, 3), *(match[4] or "").split("."))
+    return all(
+        not identifier.isdigit() or (
+            (len(identifier) == 1 or not identifier.startswith("0"))
+            and len(identifier) <= 20
+            and int(identifier) <= (1 << 64) - 1
+        )
+        for identifier in identifiers
+    )
+
+
 def sign(directory, version, private_key, public_key):
-    if not re.fullmatch(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
-                        r"(?:-[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*)?"
-                        r"(?:\+[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*)?", version):
+    if not valid_version(version):
         raise ValueError("invalid release version")
     key = subprocess.check_output(["openssl", "pkey", "-in", str(private_key),
                                    "-pubout", "-outform", "DER"])
