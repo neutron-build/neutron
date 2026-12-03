@@ -20,6 +20,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -269,7 +270,33 @@ func must(t *testing.T, err error) {
 	}
 }
 
+// useFixtureVersionReader installs a cross-platform version reader for tests
+// that write plain text fixture binaries (working identically on Windows and
+// Unix), while TestReadInstalledVersionRealBinary exercises the real subprocess
+// probe against a compiled Go executable.
+func useFixtureVersionReader(t *testing.T) {
+	t.Helper()
+	orig := installedVersionReader
+	installedVersionReader = func(_ context.Context, path string) (string, error) {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return "", err
+		}
+		line := strings.TrimSpace(string(data))
+		if !strings.HasPrefix(line, "neutron version ") {
+			return "", fmt.Errorf("unexpected fixture version %q", line)
+		}
+		ver := normalizeVersion(strings.TrimSpace(strings.TrimPrefix(line, "neutron version ")))
+		if _, ok := parseSemverVersion(ver); !ok {
+			return "", fmt.Errorf("invalid fixture semver %q", ver)
+		}
+		return ver, nil
+	}
+	t.Cleanup(func() { installedVersionReader = orig })
+}
+
 func TestSignedUpgrade(t *testing.T) {
+	useFixtureVersionReader(t)
 	pub, key, err := ed25519.GenerateKey(nil)
 	must(t, err)
 	_, wrongKey, err := ed25519.GenerateKey(nil)
@@ -350,9 +377,9 @@ func TestSignedUpgrade(t *testing.T) {
 				release.Assets = append(release.Assets, Asset{signatureName, srv.URL + "/" + signatureName})
 			}
 			execPath := filepath.Join(t.TempDir(), "neutron")
-			oldBin := fmt.Sprintf("#!/bin/sh\necho \"neutron version %s\"\n", current)
+			oldBin := fmt.Sprintf("neutron version %s\n", current)
 			if problem == "non-semver current" {
-				oldBin = "#!/bin/sh\necho \"neutron version 1.0.0\"\n"
+				oldBin = "neutron version 1.0.0\n"
 			}
 			must(t, os.WriteFile(execPath, []byte(oldBin), 0755))
 			expected, err := snapshotExecutable(context.Background(), execPath)
@@ -618,14 +645,15 @@ func TestReleaseDiscoveryPagination(t *testing.T) {
 }
 
 func TestDelayedUpgradeCannotDowngrade(t *testing.T) {
+	useFixtureVersionReader(t)
 	pub, key, err := ed25519.GenerateKey(nil)
 	must(t, err)
 	v2Downloading, finishV2 := make(chan struct{}), make(chan struct{})
 	v2, v3 := "2.0.0", "3.0.0"
 	files := make(map[string][]byte)
 	releases := make(map[string]*Release)
-	v2Bin := []byte("#!/bin/sh\necho \"neutron version 2.0.0\"\n")
-	v3Bin := []byte("#!/bin/sh\necho \"neutron version 3.0.0\"\n")
+	v2Bin := []byte("neutron version 2.0.0\n")
+	v3Bin := []byte("neutron version 3.0.0\n")
 	bins := map[string][]byte{v2: v2Bin, v3: v3Bin}
 	for _, version := range []string{v2, v3} {
 		prefix := "/" + version + "/"
@@ -658,7 +686,7 @@ func TestDelayedUpgradeCannotDowngrade(t *testing.T) {
 	}
 
 	path := filepath.Join(t.TempDir(), "neutron")
-	v1Bin := []byte("#!/bin/sh\necho \"neutron version 1.0.0\"\n")
+	v1Bin := []byte("neutron version 1.0.0\n")
 	must(t, os.WriteFile(path, v1Bin, 0755))
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
@@ -705,6 +733,7 @@ func TestDelayedUpgradeProcess(t *testing.T) {
 	if os.Getenv("NEUTRON_TEST_DELAYED_UPDATE") != "1" {
 		t.Skip("subprocess test entry point")
 	}
+	useFixtureVersionReader(t)
 	var release Release
 	must(t, json.Unmarshal([]byte(os.Getenv("NEUTRON_TEST_UPDATE_RELEASE")), &release))
 	rawCert, err := hex.DecodeString(os.Getenv("NEUTRON_TEST_UPDATE_CERT"))
@@ -728,12 +757,13 @@ func TestDelayedUpgradeProcess(t *testing.T) {
 }
 
 func TestDelayedUpgradeSupersededBeforeSnapshot(t *testing.T) {
+	useFixtureVersionReader(t)
 	pub, key, err := ed25519.GenerateKey(nil)
 	must(t, err)
 	v2 := "2.0.0"
 	asset, _ := archiveName(v2, "linux", "amd64")
-	v2Bin := []byte("#!/bin/sh\necho \"neutron version 2.0.0\"\n")
-	v3Bin := []byte("#!/bin/sh\necho \"neutron version 3.0.0\"\n")
+	v2Bin := []byte("neutron version 2.0.0\n")
+	v3Bin := []byte("neutron version 3.0.0\n")
 	archive := tarFixture(t, "neutron", tar.TypeReg, v2Bin)
 	manifest := []byte(fmt.Sprintf("%s\n%s linux amd64 %s %d %x\n",
 		manifestHeader, v2, asset, len(archive), sha256.Sum256(archive)))
@@ -821,14 +851,33 @@ func TestSharedMalformedReleaseListings(t *testing.T) {
 	}
 }
 
+func TestReadInstalledVersionRealBinary(t *testing.T) {
+	bin := filepath.Join(t.TempDir(), "neutron")
+	if runtime.GOOS == "windows" {
+		bin += ".exe"
+	}
+	build := exec.Command("go", "build", "-trimpath",
+		"-ldflags", "-s -w -X github.com/neutron-build/neutron/cli/cmd.version=2.3.4",
+		"-o", bin, "../..")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build CLI binary: %v\n%s", err, out)
+	}
+	got, err := readInstalledVersion(context.Background(), bin)
+	must(t, err)
+	if got != "2.3.4" {
+		t.Fatalf("readInstalledVersion = %q, want 2.3.4", got)
+	}
+}
+
 func TestInterruptedUpgradeRecovery(t *testing.T) {
+	useFixtureVersionReader(t)
 	for _, state := range []string{"staging only", "original still installed", "replacement installed", "installed missing", "unknown installed"} {
 		t.Run(state, func(t *testing.T) {
 			root := t.TempDir()
 			path := filepath.Join(root, "neutron")
-			origBin := []byte("#!/bin/sh\necho \"neutron version 1.0.0\"\n")
-			staleBin := []byte("#!/bin/sh\necho \"neutron version 1.5.0\"\n")
-			upgradeBin := []byte("#!/bin/sh\necho \"neutron version 2.0.0\"\n")
+			origBin := []byte("neutron version 1.0.0\n")
+			staleBin := []byte("neutron version 1.5.0\n")
+			upgradeBin := []byte("neutron version 2.0.0\n")
 			must(t, os.WriteFile(path, origBin, 0755))
 			expected, err := snapshotExecutable(context.Background(), path)
 			must(t, err)

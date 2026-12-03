@@ -202,21 +202,22 @@ def extract(archive, staged):
 
 
 def install(staged, dest):
-    # Share the exact same per-executable OS lock inode as the Go self-updater
-    # so concurrent installer and `neutron upgrade` runs serialize cleanly.
-    target = os.path.realpath(dest) if os.path.exists(dest) else os.path.join(
-        os.path.realpath(os.path.dirname(dest)), os.path.basename(dest)
-    )
+    # Resolve only the parent directory so locking and replacement always use
+    # one stable path, and reject symlink or directory destinations under lock.
+    dest_dir = os.path.realpath(os.path.dirname(os.path.abspath(dest)))
+    target = os.path.join(dest_dir, os.path.basename(dest))
     lock_path = target + ".update.lock"
     fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
-        if os.path.isdir(dest):
+        if os.path.islink(target):
+            raise ValueError("install destination must not be a symlink")
+        if os.path.isdir(target):
             raise ValueError("install destination is a directory")
         os.chmod(staged, 0o755)
         with open(staged, "rb") as handle:
             os.fsync(handle.fileno())
-        os.replace(staged, dest)
+        os.replace(staged, target)
     finally:
         os.close(fd)
 
