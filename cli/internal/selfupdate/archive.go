@@ -5,13 +5,17 @@ import (
 	"archive/zip"
 	"bytes"
 	"compress/gzip"
+	"context"
 	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
+	"time"
 )
 
 const maxBinaryBytes = int64(128 << 20)
@@ -112,27 +116,75 @@ func extractFile(dst io.Writer, src io.Reader, size, limit int64) error {
 	return nil
 }
 
-// InstalledExecutable records the binary on disk when an upgrade starts.
+// InstalledExecutable records the binary on disk and its verified version
+// when an upgrade starts.
 type InstalledExecutable struct {
-	path   string
-	digest [sha256.Size]byte
+	path    string
+	digest  [sha256.Size]byte
+	version string
 }
 
-func SnapshotInstalledExecutable() (InstalledExecutable, error) {
+// Version returns the verified SemVer reported by the installed executable.
+func (e InstalledExecutable) Version() string {
+	return e.version
+}
+
+var installedVersionReader = readInstalledVersion
+
+func readInstalledVersion(ctx context.Context, path string) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(probeCtx, path, "--version")
+	cmd.Env = []string{"LC_ALL=C"}
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	if err := cmd.Run(); err != nil {
+		return "", fmt.Errorf("read installed executable version: %w", err)
+	}
+	line := strings.TrimSpace(out.String())
+	if !strings.HasPrefix(line, "neutron version ") {
+		return "", fmt.Errorf("unexpected installed executable version output %q", line)
+	}
+	ver := normalizeVersion(strings.TrimSpace(strings.TrimPrefix(line, "neutron version ")))
+	if _, ok := parseSemverVersion(ver); !ok {
+		return "", fmt.Errorf("installed executable reported invalid semver %q", ver)
+	}
+	return ver, nil
+}
+
+func SnapshotInstalledExecutable(ctx context.Context) (InstalledExecutable, error) {
 	path, err := os.Executable()
 	if err != nil {
 		return InstalledExecutable{}, err
 	}
-	return snapshotExecutable(path)
+	return snapshotExecutable(ctx, path)
 }
 
-func snapshotExecutable(path string) (InstalledExecutable, error) {
+func snapshotExecutable(ctx context.Context, path string) (InstalledExecutable, error) {
 	path, err := filepath.EvalSymlinks(path)
 	if err != nil {
 		return InstalledExecutable{}, fmt.Errorf("resolve installed executable: %w", err)
 	}
+	lock, err := os.OpenFile(path+".update.lock", os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return InstalledExecutable{}, fmt.Errorf("open upgrade lock: %w", err)
+	}
+	defer lock.Close()
+	if err := lockFile(lock); err != nil {
+		return InstalledExecutable{}, fmt.Errorf("acquire upgrade lock: %w", err)
+	}
 	digest, err := executableDigest(path)
-	return InstalledExecutable{path, digest}, err
+	if err != nil {
+		return InstalledExecutable{}, err
+	}
+	ver, err := installedVersionReader(ctx, path)
+	if err != nil {
+		return InstalledExecutable{}, err
+	}
+	return InstalledExecutable{path: path, digest: digest, version: ver}, nil
 }
 
 func executableDigest(path string) ([sha256.Size]byte, error) {
@@ -161,7 +213,7 @@ func executableDigest(path string) ([sha256.Size]byte, error) {
 	return digest, nil
 }
 
-func installArchive(expected InstalledExecutable, archivePath, format string) error {
+func installArchive(ctx context.Context, expected InstalledExecutable, release *Release, archivePath, format string) error {
 	execPath := expected.path
 	// Keep the lock file in place so every process locks the same inode.
 	lock, err := os.OpenFile(execPath+".update.lock", os.O_CREATE|os.O_RDWR, 0600)
@@ -182,6 +234,23 @@ func installArchive(expected InstalledExecutable, archivePath, format string) er
 	}
 	if actual != expected.digest {
 		return fmt.Errorf("installed executable changed during upgrade")
+	}
+	installedVersion, err := installedVersionReader(ctx, execPath)
+	if err != nil {
+		return fmt.Errorf("verify installed executable version: %w", err)
+	}
+	installedSemver, ok := parseSemverVersion(normalizeVersion(installedVersion))
+	if !ok {
+		return fmt.Errorf("installed executable version %q is not valid semver", installedVersion)
+	}
+	if expected.version != "" && installedVersion != expected.version {
+		return fmt.Errorf("installed executable changed during upgrade")
+	}
+	if release != nil {
+		candidate, valid := eligibleRelease(release, len(installedSemver.prerelease) > 0)
+		if !valid || compareParsedSemver(candidate, installedSemver) <= 0 {
+			return fmt.Errorf("installed executable version %s supersedes candidate %s", installedVersion, release.TagName)
+		}
 	}
 	if err := os.Mkdir(transaction, 0700); err != nil {
 		return fmt.Errorf("open upgrade transaction: %w", err)

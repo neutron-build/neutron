@@ -77,8 +77,10 @@ download() {
 }
 
 cat > "$task_tmp/validate.py" <<'PYTHON'
+import fcntl
 import gzip
 import json
+import os
 from pathlib import Path
 import re
 import sys
@@ -199,12 +201,34 @@ def extract(archive, staged):
             raise ValueError("truncated tar end marker or padding")
 
 
+def install(staged, dest):
+    # Share the exact same per-executable OS lock inode as the Go self-updater
+    # so concurrent installer and `neutron upgrade` runs serialize cleanly.
+    target = os.path.realpath(dest) if os.path.exists(dest) else os.path.join(
+        os.path.realpath(os.path.dirname(dest)), os.path.basename(dest)
+    )
+    lock_path = target + ".update.lock"
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        if os.path.isdir(dest):
+            raise ValueError("install destination is a directory")
+        os.chmod(staged, 0o755)
+        with open(staged, "rb") as handle:
+            os.fsync(handle.fileno())
+        os.replace(staged, dest)
+    finally:
+        os.close(fd)
+
+
 try:
     command, *args = sys.argv[1:]
     if command == "discover":
         discover(*args)
     elif command == "extract":
         extract(*args)
+    elif command == "install":
+        install(*args)
     elif parse_version(args[0]) is None:
         raise ValueError("no valid CLI release version")
 except (OSError, ValueError, EOFError) as error:
@@ -286,6 +310,6 @@ mkdir -p "$INSTALL_DIR"
 staged=$(mktemp "$INSTALL_DIR/.neutron-install.XXXXXX")
 python3 -I "$task_tmp/validate.py" extract "$task_tmp/archive" "$staged" || fail "invalid release archive"
 [ ! -d "$INSTALL_DIR/neutron" ] || fail "install destination is a directory"
-chmod 755 "$staged"
-mv -f "$staged" "$INSTALL_DIR/neutron"
+python3 -I "$task_tmp/validate.py" install "$staged" "$INSTALL_DIR/neutron" || fail "cannot install neutron executable"
+staged=
 printf 'Installed neutron CLI %s to %s/neutron\nRun: neutron version\n' "$version" "$INSTALL_DIR"

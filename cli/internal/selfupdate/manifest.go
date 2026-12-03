@@ -110,6 +110,14 @@ func (c releaseClient) downloadAndReplace(ctx context.Context, release *Release,
 	if !currentValid || !valid || compareParsedSemver(candidate, current) <= 0 {
 		return fmt.Errorf("ineligible CLI upgrade from %q to %q", currentVersion, release.TagName)
 	}
+	installed, installedValid := parseSemverVersion(normalizeVersion(expected.version))
+	if !installedValid {
+		return fmt.Errorf("installed executable version %q is not valid semver", expected.version)
+	}
+	installedCandidate, installedEligible := eligibleRelease(release, len(installed.prerelease) > 0)
+	if !installedEligible || compareParsedSemver(installedCandidate, installed) <= 0 {
+		return fmt.Errorf("installed executable version %s supersedes candidate %s", expected.version, release.TagName)
+	}
 	name, format := archiveName(version, goos, arch)
 	assets := make(map[string]string)
 	for _, asset := range release.Assets {
@@ -155,5 +163,5 @@ func (c releaseClient) downloadAndReplace(ctx context.Context, release *Release,
 	if size != metadata.size || hex.EncodeToString(h.Sum(nil)) != metadata.hash {
 		return fmt.Errorf("release archive does not match signed size and SHA-256")
 	}
-	return installArchive(expected, tmp.Name(), format)
+	return installArchive(ctx, expected, release, tmp.Name(), format)
 }

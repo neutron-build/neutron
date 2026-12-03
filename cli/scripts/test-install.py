@@ -2,6 +2,7 @@
 """Run the POSIX installer against real HTTPS fixtures and Ed25519 signatures."""
 import base64
 from contextlib import contextmanager
+import fcntl
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import gzip
 import json
@@ -14,6 +15,7 @@ import sys
 import tarfile
 import tempfile
 from threading import Thread
+import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -83,7 +85,7 @@ class InstallerTests(unittest.TestCase):
                 "subjectAltName=DNS:github.com,DNS:api.github.com,DNS:release-assets.githubusercontent.com",
                 "-out", cls.root / "tls.crt", "-keyout", cls.root / "tls.key")
 
-    def run_case(self, problem=None, system="Linux", machine="x86_64", pinned=True, hash_tool="sha256sum", version=VERSION, pin=None):
+    def run_case(self, problem=None, system="Linux", machine="x86_64", pinned=True, hash_tool="sha256sum", version=VERSION, pin=None, listing_body=None, hold_lock=False):
         with tempfile.TemporaryDirectory(dir=self.root) as temp:
             tmp = Path(temp)
             env = dict(os.environ, NEUTRON_RELEASE_PUBLIC_KEY=self.public)
@@ -142,6 +144,9 @@ class InstallerTests(unittest.TestCase):
             if problem == "pagination bytes":
                 files[first] = b"[]" + b" " * ((16 << 20) - 16)
                 files[second] = b"[]" + b" " * 16
+            if listing_body is not None:
+                files[first] = listing_body.encode()
+                links.pop(first, None)
             redirects = {path + archive: "https://release-assets.githubusercontent.com/binary"}
             files["/binary"] = files.pop(path + archive)
             if problem == "missing sig":
@@ -196,15 +201,33 @@ class InstallerTests(unittest.TestCase):
                     f'#!/bin/sh\nshift\nexec "{shutil.which("curl")}" -q --noproxy "*" '
                     f'--cacert "{self.root / "tls.crt"}" {mappings} "$@"\n')
                 (commands / "curl").chmod(0o755)
-                result = subprocess.run(["/bin/sh", script], env=env, capture_output=True, text=True, timeout=15)
-            if problem in (None, "nul type") and hash_tool:
+                if hold_lock:
+                    lock_path = Path(os.path.realpath(dest / "neutron") + ".update.lock")
+                    lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+                    fcntl.flock(lock_fd, fcntl.LOCK_EX)
+                    try:
+                        proc = subprocess.Popen(["/bin/sh", script], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                        # Give the installer time to verify, extract, and block on the shared OS lock.
+                        time.sleep(0.6)
+                        self.assertIsNone(proc.poll(), "installer bypassed neutron.update.lock")
+                        self.assertEqual((dest / "neutron").read_bytes(), b"old")
+                    finally:
+                        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                        os.close(lock_fd)
+                    stdout, stderr = proc.communicate(timeout=15)
+                    result = subprocess.CompletedProcess(proc.args, proc.returncode, stdout, stderr)
+                else:
+                    result = subprocess.run(["/bin/sh", script], env=env, capture_output=True, text=True, timeout=15)
+            if problem in (None, "nul type") and hash_tool and listing_body is None:
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual((dest / "neutron").read_bytes(), PAYLOAD)
                 self.assertTrue((dest / "neutron").stat().st_mode & 0o111)
+                self.assertEqual(set(dest.iterdir()), {dest / "neutron", dest / "neutron.update.lock"})
+                self.assertEqual((dest / "neutron.update.lock").stat().st_mode & 0o777, 0o600)
             else:
                 self.assertNotEqual(result.returncode, 0, result.stdout)
                 self.assertEqual((dest / "neutron").read_bytes(), b"old")
-            self.assertEqual(list(dest.iterdir()), [dest / "neutron"])
+                self.assertEqual(list(dest.iterdir()), [dest / "neutron"])
             return result.stderr
 
     def test_shell_syntax(self):
@@ -289,6 +312,16 @@ class InstallerTests(unittest.TestCase):
         result = subprocess.run(["sh", INSTALLER], capture_output=True, text=True)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("key is not provisioned", result.stderr)
+
+    def test_shared_malformed_release_listings(self):
+        cases = json.loads((ROOT / "cli/internal/selfupdate/testdata/malformed-releases.json").read_text())
+        for case in cases:
+            with self.subTest(case=case["name"]):
+                error = self.run_case(problem="malformed listing", pinned=False, listing_body=case["body"])
+                self.assertIn("incomplete release discovery", error)
+
+    def test_installer_serializes_on_updater_lock(self):
+        self.run_case(hold_lock=True)
 
 
 if __name__ == "__main__":

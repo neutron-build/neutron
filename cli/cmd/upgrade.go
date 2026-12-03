@@ -35,10 +35,14 @@ func runUpgrade(cmd *cobra.Command, args []string) error {
 		return brewCmd.Run()
 	}
 
-	expected, snapshotErr := selfupdate.SnapshotInstalledExecutable()
+	expected, snapshotErr := selfupdate.SnapshotInstalledExecutable(cmd.Context())
 	spinner := ui.NewSpinner("Checking for updates...")
 
-	release, hasUpdate, err := checkForUpdate(version)
+	checkVersion := version
+	if snapshotErr == nil && expected.Version() != "" {
+		checkVersion = expected.Version()
+	}
+	release, hasUpdate, err := checkForUpdate(checkVersion)
 	if err != nil {
 		// An explicitly requested upgrade must fail loudly: scripts cannot
 		// distinguish "already latest" from a network or release-metadata
@@ -48,7 +52,7 @@ func runUpgrade(cmd *cobra.Command, args []string) error {
 	}
 
 	if !hasUpdate {
-		spinner.StopWithMessage(ui.CheckMark, fmt.Sprintf("Already at latest version (%s)", version))
+		spinner.StopWithMessage(ui.CheckMark, fmt.Sprintf("Already at latest version (%s)", checkVersion))
 		return nil
 	}
 
@@ -56,7 +60,7 @@ func runUpgrade(cmd *cobra.Command, args []string) error {
 		return failSpinner(spinner, "Could not inspect installed executable", fmt.Errorf("inspect installed executable: %w", snapshotErr))
 	}
 
-	spinner.StopWithMessage(ui.CheckMark, fmt.Sprintf("New version available: %s (current: %s)", release.TagName, version))
+	spinner.StopWithMessage(ui.CheckMark, fmt.Sprintf("New version available: %s (current: %s)", release.TagName, checkVersion))
 
 	if !ui.Confirm("Upgrade now?") {
 		fmt.Println("Cancelled.")

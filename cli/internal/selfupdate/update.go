@@ -33,6 +33,60 @@ type Release struct {
 	Prerelease bool    `json:"prerelease"`
 }
 
+func isJSONNull(raw json.RawMessage) bool {
+	return bytes.Equal(bytes.TrimSpace(raw), []byte("null"))
+}
+
+// UnmarshalJSON enforces strict field types matching scripts/install.sh so
+// explicit JSON null values for eligibility fields are rejected rather than
+// decoded as zero values.
+func (r *Release) UnmarshalJSON(data []byte) error {
+	if isJSONNull(data) {
+		return fmt.Errorf("expected a JSON release object")
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	var parsed Release
+	if raw, ok := fields["tag_name"]; ok {
+		if isJSONNull(raw) {
+			return fmt.Errorf("invalid release field tag_name")
+		}
+		if err := json.Unmarshal(raw, &parsed.TagName); err != nil {
+			return fmt.Errorf("invalid release field tag_name: %w", err)
+		}
+	}
+	if raw, ok := fields["draft"]; ok {
+		if isJSONNull(raw) {
+			return fmt.Errorf("invalid release field draft")
+		}
+		if err := json.Unmarshal(raw, &parsed.Draft); err != nil {
+			return fmt.Errorf("invalid release field draft: %w", err)
+		}
+	}
+	if raw, ok := fields["prerelease"]; ok {
+		if isJSONNull(raw) {
+			return fmt.Errorf("invalid release field prerelease")
+		}
+		if err := json.Unmarshal(raw, &parsed.Prerelease); err != nil {
+			return fmt.Errorf("invalid release field prerelease: %w", err)
+		}
+	}
+	if raw, ok := fields["body"]; ok && !isJSONNull(raw) {
+		if err := json.Unmarshal(raw, &parsed.Body); err != nil {
+			return fmt.Errorf("invalid release field body: %w", err)
+		}
+	}
+	if raw, ok := fields["assets"]; ok && !isJSONNull(raw) {
+		if err := json.Unmarshal(raw, &parsed.Assets); err != nil {
+			return fmt.Errorf("invalid release field assets: %w", err)
+		}
+	}
+	*r = parsed
+	return nil
+}
+
 type Asset struct {
 	Name               string `json:"name"`
 	BrowserDownloadURL string `json:"browser_download_url"`
