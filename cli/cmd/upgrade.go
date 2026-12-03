@@ -59,7 +59,7 @@ func runUpgrade(cmd *cobra.Command, args []string) error {
 	}
 
 	spinner = ui.NewSpinner("Downloading...")
-	if err := selfupdate.DownloadAndReplace(cmd.Context(), release); err != nil {
+	if err := selfupdate.DownloadAndReplace(cmd.Context(), release, version); err != nil {
 		return failSpinner(spinner, fmt.Sprintf("Upgrade failed: %v", err), err)
 	}
 

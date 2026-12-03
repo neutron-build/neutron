@@ -396,12 +396,16 @@ jobs:
 
       - name: Build and package
         id: package
+        env:
+          NEUTRON_RELEASE_PUBLIC_KEY: ${{ vars.NEUTRON_RELEASE_PUBLIC_KEY }}
+          CLI_VERSION: ${{ steps.version.outputs.version }}
         run: |
+          sh cli/scripts/render-installer.sh >/dev/null
           # Versioned asset name; install.sh resolves
           # neutron_<version>_<os>_<arch>.tar.gz under the cli/v<version> release.
           # The same script packages the CLI the ORM artifact gate exercises
           # on every PR (orm-artifacts.yml).
-          ARCHIVE=$(sh cli/scripts/package.sh "${{ steps.version.outputs.version }}" "${{ matrix.os }}" "${{ matrix.arch }}" .)
+          ARCHIVE=$(sh cli/scripts/package.sh "$CLI_VERSION" "${{ matrix.os }}" "${{ matrix.arch }}" .)
           echo "archive=$(basename "$ARCHIVE")" >> "$GITHUB_OUTPUT"
 
       - name: Upload artifact
@@ -425,8 +429,10 @@ jobs:
           pattern: neutron-*
           merge-multiple: true
 
-      - name: Include the canonical installer
-        run: cp scripts/install.sh artifacts/install.sh
+      - name: Include the pinned installer
+        env:
+          NEUTRON_RELEASE_PUBLIC_KEY: ${{ vars.NEUTRON_RELEASE_PUBLIC_KEY }}
+        run: sh cli/scripts/render-installer.sh > artifacts/install.sh
 
       - name: Generate checksums
         working-directory: artifacts
@@ -438,6 +444,20 @@ jobs:
         id: version
         run: echo "version=${GITHUB_REF#refs/tags/cli/v}" >> "$GITHUB_OUTPUT"
 
+      - name: Sign the release manifest
+        env:
+          NEUTRON_RELEASE_PUBLIC_KEY: ${{ vars.NEUTRON_RELEASE_PUBLIC_KEY }}
+          NEUTRON_RELEASE_PRIVATE_KEY: ${{ secrets.NEUTRON_RELEASE_PRIVATE_KEY }}
+          CLI_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          test -n "$NEUTRON_RELEASE_PRIVATE_KEY"
+          umask 077
+          key=$(mktemp)
+          trap 'rm -f "$key"' EXIT
+          printf '%s\n' "$NEUTRON_RELEASE_PRIVATE_KEY" > "$key"
+          unset NEUTRON_RELEASE_PRIVATE_KEY
+          python3 cli/scripts/sign-release.py "$CLI_VERSION" artifacts "$key"
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
@@ -447,6 +467,9 @@ jobs:
             artifacts/neutron_*.tar.gz
             artifacts/checksums.txt
             artifacts/install.sh
+            artifacts/neutron-manifest-v1.txt
+            artifacts/neutron-manifest-v1.txt.sig
+          fail_on_unmatched_files: true
           body: |
             ## Neutron CLI v${{ steps.version.outputs.version }}
 
@@ -454,18 +477,12 @@ jobs:
 
             ### Install
 
-            ```bash
-            curl -fsSL https://get.neutron.build | sh
-            ```
+            Obtain the pinned installer through an independently authenticated
+            channel. It requires OpenSSL with Ed25519 support. Existing v0.5.0
+            installs must use that bootstrap path to establish release trust.
 
-            Or download the archive for your platform below, extract, and put the
-            `neutron` binary on your `PATH`.
-
-            ### Verify checksums
-
-            ```bash
-            sha256sum -c checksums.txt
-            ```
+            The Ed25519 signature covers `neutron-manifest-v1.txt`, which binds
+            each archive, the installer, and the checksum list to this version.
 
             ### Platforms
 

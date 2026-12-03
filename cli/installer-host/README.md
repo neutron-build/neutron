@@ -1,10 +1,13 @@
 # CLI installer endpoint
 
-`scripts/install.sh` at the repository root is the canonical installer.
-`cli/scripts/install.sh` delegates to it for repository callers. Both macOS
-and Linux releases support amd64 and arm64; Windows uses the Linux installer
-inside WSL. Downloads require the release's exact SHA-256 checksum before
-extraction or installation. No checksum tool or entry means failure.
+`scripts/install.sh` at the repository root is the installer source.
+`prepare.sh` renders it with the release's pinned Ed25519 public key. Both
+macOS and Linux releases support amd64 and arm64. Windows uses the Linux
+installer inside WSL. The rendered installer verifies the signed release
+manifest and the archive size and SHA-256 before extraction.
+
+Set `NEUTRON_RELEASE_PUBLIC_KEY` to the public pin configured for the
+release workflow. See [CLI release signing](../README.md#release-signing).
 
 From a clean checkout of the verified release source:
 
@@ -26,7 +29,7 @@ the public host uses it. Verify after deployment:
 
 ```sh
 curl -fsSL https://get.neutron.build -o /tmp/neutron-install.sh
-cmp scripts/install.sh /tmp/neutron-install.sh
+cmp cli/installer-host/dist/install.sh /tmp/neutron-install.sh
 NEUTRON_VERSION=<released-cli-version> sh /tmp/neutron-install.sh
 neutron version
 ```
@@ -34,5 +37,7 @@ neutron version
 Use a clean consumer install directory for release verification. Deploying
 this endpoint is separate from deploying the docs site and publishing CLI
 archives; publish and verify the archives first. CLI releases also attach
-the canonical `install.sh` and include its hash in `checksums.txt`, so the
-hosted endpoint can be compared with the installer from the tagged release.
+the rendered `install.sh` and bind its size and SHA-256 in the signed
+manifest, so the hosted endpoint can be checked against the tagged release.
+Distribute the first signed installer through an independently authenticated
+channel for users migrating from v0.5.0.

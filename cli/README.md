@@ -25,14 +25,66 @@ Platforms: Linux and macOS, amd64 and arm64, natively. Windows is supported
 through WSL (install and run the Linux build inside it); a native Windows
 build compiles in CI but is not released.
 
-Release binaries are published on GitHub under `cli/v*` tags as
-`neutron_<version>_<os>_<arch>` archives with a `checksums.txt`. Once installed,
-the CLI updates itself:
+The signed release process publishes platform archives under `cli/v*` tags
+alongside `neutron-manifest-v1.txt` and its detached Ed25519 signature. The
+installer needs OpenSSL with Ed25519 support and either `sha256sum` or `shasum`.
+Once a signed CLI is installed, use `neutron upgrade`. Homebrew installations
+continue to delegate to `brew upgrade neutron`.
 
-```bash
-neutron upgrade        # self-update from the latest cli/ release
-brew upgrade neutron   # delegated automatically for Homebrew installs
+For v0.5.0, use an independently authenticated installation path to bootstrap
+the first signed CLI. For example, use an authenticated package manager or obtain
+the release public key through an independent trusted channel and verify the
+manifest and the installer before running it. The v0.5.0 updater cannot verify
+the identity of its own replacement. With an independently obtained Ed25519
+public key in PEM format, verify the downloaded manifest with:
+
+```sh
+openssl pkeyutl -verify -pubin -inkey neutron-release-public.pem -rawin \
+  -in neutron-manifest-v1.txt -sigfile neutron-manifest-v1.txt.sig
 ```
+
+Confirm the intended version and compare the byte count and SHA-256 of the
+downloaded `install.sh` with its row in the verified manifest before running it.
+
+### Release signing
+
+Use a dedicated Ed25519 key for each release environment. The public pin is
+standard Base64 of the raw 32-byte key. Configure `NEUTRON_RELEASE_PUBLIC_KEY`
+as a release repository variable and `NEUTRON_RELEASE_PRIVATE_KEY` as a
+restricted release secret containing the private PEM. Use a separate key for
+staging. The package script embeds the public pin in the Go executable, and
+`cli/scripts/render-installer.sh` bakes the same pin into the hosted installer.
+Both require a provisioned pin to verify releases. Rotating the pin requires
+another independently authenticated installation.
+
+For a local signing rehearsal, keep the private key outside the checkout. With
+OpenSSL and a private temporary directory in the working shell:
+
+```sh
+key_dir=$(mktemp -d)
+openssl genpkey -algorithm Ed25519 -out "$key_dir/release.pem"
+NEUTRON_RELEASE_PUBLIC_KEY=$(
+  openssl pkey -in "$key_dir/release.pem" -pubout -outform DER |
+    tail -c 32 | openssl base64 -A
+)
+export NEUTRON_RELEASE_PUBLIC_KEY
+version=0.9.1
+mkdir "$key_dir/artifacts"
+sh cli/scripts/package.sh "$version" "$(go env GOOS)" "$(go env GOARCH)" "$key_dir/artifacts"
+sh cli/scripts/render-installer.sh > "$key_dir/artifacts/install.sh"
+python3 cli/scripts/sign-release.py "$version" "$key_dir/artifacts" "$key_dir/release.pem"
+```
+
+The manifest is ASCII with a final LF. After `neutron-cli-release-v1`, each
+line contains six single-space-separated fields in this order. Version, OS,
+architecture, filename, exact bytes, and lowercase SHA-256. Lines are ordered by filename.
+The installer and checksum list use `- -` for OS and architecture. The
+`.sig` file holds the raw 64-byte Ed25519 signature over the complete manifest.
+
+Before publishing, verify that the release signing key matches the embedded
+pin and test the signed upgrade and the independently authenticated installer
+against the staged artifacts. The release workflow refuses to publish if the
+signing key and pin differ.
 
 ## Commands
 

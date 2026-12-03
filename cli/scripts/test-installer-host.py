@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """Build and verify the real Caddy installer image locally, without deployment."""
 import argparse
+import base64
+import os
 from pathlib import Path
 import subprocess
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -17,7 +20,13 @@ name = "neutron-installer-test-" + uuid.uuid4().hex[:10]
 image = "localhost/" + name + ":test"
 engine = args.engine
 try:
-    subprocess.run(["sh", str(host / "prepare.sh")], check=True)
+    with tempfile.TemporaryDirectory() as temp:
+        key = Path(temp) / "release.pem"
+        subprocess.run(["openssl", "genpkey", "-algorithm", "Ed25519", "-out", key], check=True)
+        spki = subprocess.check_output(["openssl", "pkey", "-in", key, "-pubout", "-outform", "DER"])
+    pin = base64.b64encode(spki[-32:]).decode()
+    env = dict(os.environ, NEUTRON_RELEASE_PUBLIC_KEY=pin)
+    subprocess.run(["sh", str(host / "prepare.sh")], check=True, env=env)
     subprocess.run([engine, "build", "-t", image, str(host)], check=True)
     subprocess.run([engine, "run", "-d", "--name", name, "-p", "127.0.0.1::80", image], check=True)
     address = subprocess.check_output([engine, "port", name, "80/tcp"], text=True).strip().splitlines()[0]
@@ -31,7 +40,8 @@ try:
             time.sleep(0.2)
     else:
         raise RuntimeError("installer container did not become reachable")
-    expected = (root / "scripts/install.sh").read_bytes()
+    expected = (root / "scripts/install.sh").read_bytes().replace(
+        b"release_public_key=''", f"release_public_key='{pin}'".encode(), 1)
     assert body == expected, "root response differs from canonical installer"
     with urllib.request.urlopen(base + "/install.sh", timeout=2) as response:
         assert response.read() == expected, "install.sh response differs"
