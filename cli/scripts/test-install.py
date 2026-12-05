@@ -37,11 +37,20 @@ def generate_key(path):
 
 @contextmanager
 def fixture_server(root, files, redirects, links):
+    class TLSServer(ThreadingHTTPServer):
+        def shutdown_request(self, request):
+            try:
+                request.unwrap()
+            except OSError:
+                pass
+            super().shutdown_request(request)
+
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
             if self.path in redirects:
                 self.send_response(302)
                 self.send_header("Location", redirects[self.path])
+                self.send_header("Content-Length", "0")
                 self.end_headers()
             elif self.path in files:
                 data = files[self.path]
@@ -57,7 +66,7 @@ def fixture_server(root, files, redirects, links):
         def log_message(self, *args):
             pass
 
-    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+    with TLSServer(("127.0.0.1", 0), Handler) as server:
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.load_cert_chain(root / "tls.crt", root / "tls.key")
         server.socket = context.wrap_socket(server.socket, server_side=True)
