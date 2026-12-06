@@ -125,7 +125,24 @@ function bindField(el, field, write) {
     changed();
   });
   el.addEventListener("keydown", (event) => {
-    if (event.key === "Enter" && field.type !== "textarea") event.preventDefault();
+    shortcuts(event);
+    if (!event.isComposing) {
+      if (event.key === "Enter" && field.type !== "textarea") event.preventDefault();
+      // A button or summary consumes Space to activate itself instead of inserting a space.
+      if (event.key === " " && !event.ctrlKey && !event.metaKey && !event.altKey && el.closest("summary, button")) {
+        event.preventDefault();
+        page.execCommand("insertText", false, " ");
+      }
+    }
+    // Keep typing from reaching the site's own keyboard handlers (games, carousels, etc.).
+    event.stopPropagation();
+  });
+  el.addEventListener("keyup", (event) => {
+    if (event.key === " " && el.closest("summary, button")) event.preventDefault();
+    event.stopPropagation();
+  });
+  el.addEventListener("keypress", (event) => {
+    event.stopPropagation();
   });
 }
 
@@ -381,6 +398,12 @@ function bindPage() {
     const itemEl = target.closest("[data-cms-item]");
     select(itemEl && itemOf.has(itemEl) ? itemEl : null);
     if (notice && !bad) say("");
+
+    // Clicking an editable field inside a summary or button must focus it, not toggle or activate it.
+    if (target.closest("[data-cms-field]")?.closest("summary, button")) {
+      event.preventDefault();
+      return;
+    }
 
     const link = target.closest("a[href]");
     if (!link) return;

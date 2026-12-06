@@ -56,6 +56,20 @@ function sitePage(request) {
       <div class="shots" data-cms-list="shots">${cms.list("shots").map((shot, index) => `<figure data-cms-item="shots.${index}"><img data-cms="image" src="${escape(shot.image)}" alt="" width="120"></figure>`).join("")}</div>
       <p><a href="/portfolio">Portfolio</a> <a href="https://example.com/">Elsewhere</a></p>`);
   }
+  if (path === "/controls") {
+    const texts = cms.texts();
+    const team = cms.list("team");
+    return site("Controls", `
+      <button type="button" data-cms-text="tagline">${escape(texts.tagline)}</button>
+      <details id="copy"><summary><span data-cms-text="intro">${escape(texts.intro)}</span></summary><p>Copied</p></details>
+      <div data-cms-item="team.0"><h3 data-cms="name">${escape(team[0]?.name)}</h3></div>
+      <script>
+        window.__spaceBlocked = 0;
+        window.addEventListener("keydown", (event) => {
+          if (event.code === "Space") { event.preventDefault(); window.__spaceBlocked += 1; }
+        });
+      </script>`);
+  }
   if (path === "/portfolio") {
     const page = cms.page("portfolio", request);
     if (!page || page.layout !== "portfolio") return new Response("Not found", { status: 404 });

@@ -162,3 +162,33 @@ scenario("edit site: an empty list marked on the page offers Add, and the first 
   await saveEdits(t, page);
   t.check(listItems("shots")[0]?.image.startsWith("/n-admin/media/"), "the first photo is saved");
 });
+
+scenario("edit site: Spacebar inserts spaces inside button, summary, and pages with Space keydown handlers", async (t) => {
+  const page = await t.page();
+  await t.go(page, "/n-admin/edit");
+  await ready(t, page);
+
+  await mark(page);
+  const frame = page.frames().find((one) => one !== page.mainFrame());
+  await frame.goto(`${t.origin}/controls`);
+  await ready(t, page);
+
+  // Editable <button>: Spacebar must insert a space rather than activating the button.
+  await typeInto(page, site(page).locator("button[data-cms-text=tagline]"), "A Space");
+  t.equal(await site(page).locator("button[data-cms-text=tagline]").textContent(), "A Space", "Spacebar inserts a space in an editable button");
+
+  // Editable field inside <summary>: clicking and pressing Spacebar must edit text without toggling <details>.
+  await typeInto(page, site(page).locator("summary [data-cms-text=intro]"), "A Space");
+  t.equal(await site(page).locator("summary [data-cms-text=intro]").textContent(), "A Space", "Spacebar inserts a space inside a summary");
+  t.equal(await site(page).locator("#copy").evaluate((el) => el.open), false, "editing inside summary does not toggle details");
+
+  // Site-level window keydown listener calling preventDefault() on Space must not block inline typing.
+  await typeInto(page, site(page).locator("[data-cms-item='team.0'] [data-cms=name]"), "A Space");
+  t.equal(await site(page).locator("[data-cms-item='team.0'] [data-cms=name]").textContent(), "A Space", "Spacebar inserts a space despite a site keydown handler");
+  t.equal(await frame.evaluate(() => window.__spaceBlocked), 0, "typing in an editable field does not bubble to site keydown handlers");
+
+  await saveEdits(t, page);
+  t.equal(allTexts().tagline, "A Space", "edited button text is saved");
+  t.equal(allTexts().intro, "A Space", "edited summary text is saved");
+  t.equal(listItems("team")[0].name, "A Space", "edited item text is saved");
+});
