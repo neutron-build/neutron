@@ -38,7 +38,8 @@ def openssl_has_mldsa():
         return False
 
 
-OPENSSL_MLDSA = openssl_has_mldsa()
+if not openssl_has_mldsa():
+    sys.exit("these tests need OpenSSL 3.5+ with ML-DSA-65")
 
 
 def generate_key(path):
@@ -112,7 +113,7 @@ class InstallerTests(unittest.TestCase):
                 "subjectAltName=DNS:github.com,DNS:api.github.com,DNS:release-assets.githubusercontent.com",
                 "-out", cls.root / "tls.crt", "-keyout", cls.root / "tls.key")
 
-    def run_case(self, problem=None, system="Linux", machine="x86_64", pinned=True, hash_tool="sha256sum", version=VERSION, pin=None, listing_body=None, hold_lock=False, require_mldsa=False, expect_ok=None):
+    def run_case(self, problem=None, system="Linux", machine="x86_64", pinned=True, hash_tool="sha256sum", version=VERSION, pin=None, listing_body=None, hold_lock=False, require_mldsa=False, expect_ok=None, no_mldsa=False):
         with tempfile.TemporaryDirectory(dir=self.root) as temp:
             tmp = Path(temp)
             env = dict(os.environ, NEUTRON_RELEASE_PUBLIC_KEY=self.public,
@@ -224,6 +225,14 @@ class InstallerTests(unittest.TestCase):
                 tools.append(hash_tool)
             os.symlink(sys.executable, commands / "python3")
             for name in tools:
+                if name == "openssl" and no_mldsa:
+                    # An OpenSSL without ML-DSA-65 (pre-3.5) cannot load the
+                    # pinned ML-DSA key; everything else is the real binary.
+                    (commands / name).write_text(
+                        '#!/bin/sh\nfor a in "$@"; do [ "$a" = -noout ] && exit 1; done\n'
+                        f'exec "{shutil.which(name)}" "$@"\n')
+                    (commands / name).chmod(0o755)
+                    continue
                 os.symlink(shutil.which(name), commands / name)
             (commands / "uname").write_text(
                 f'#!/bin/sh\ncase "$1" in -s) echo {system};; -m) echo {machine};; esac\n')
@@ -336,20 +345,17 @@ class InstallerTests(unittest.TestCase):
     def test_invalid_mldsa_signature(self):
         for problem in ("bad mldsa sig", "wrong mldsa key"):
             with self.subTest(problem=problem):
-                if OPENSSL_MLDSA:
-                    self.assertIn("invalid release manifest ML-DSA-65 signature", self.run_case(problem))
-                else:
-                    # Without ML-DSA support the installer relies on Ed25519,
-                    # says so, and refuses only when ML-DSA is required.
-                    self.assertIn("cannot verify ML-DSA-65", self.run_case(problem, expect_ok=True))
-                    self.assertIn("NEUTRON_REQUIRE_MLDSA=1 needs OpenSSL",
-                                  self.run_case(problem, require_mldsa=True))
+                self.assertIn("invalid release manifest ML-DSA-65 signature", self.run_case(problem))
+                # Without ML-DSA support the installer relies on Ed25519,
+                # says so, and refuses only when ML-DSA is required.
+                self.assertIn("cannot verify ML-DSA-65", self.run_case(problem, expect_ok=True, no_mldsa=True))
+                self.assertIn("NEUTRON_REQUIRE_MLDSA=1 needs OpenSSL",
+                              self.run_case(problem, require_mldsa=True, no_mldsa=True))
 
     def test_required_mldsa(self):
-        if OPENSSL_MLDSA:
-            self.assertNotIn("cannot verify ML-DSA-65", self.run_case(require_mldsa=True))
-        else:
-            self.assertIn("NEUTRON_REQUIRE_MLDSA=1 needs OpenSSL", self.run_case(require_mldsa=True, expect_ok=False))
+        self.assertNotIn("cannot verify ML-DSA-65", self.run_case(require_mldsa=True))
+        self.assertIn("NEUTRON_REQUIRE_MLDSA=1 needs OpenSSL",
+                      self.run_case(require_mldsa=True, expect_ok=False, no_mldsa=True))
 
     def test_legacy_ed25519_only_release(self):
         # 0.5.1 and older were Ed25519-only; pinning one still installs.
