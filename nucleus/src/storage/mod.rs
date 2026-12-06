@@ -37,6 +37,8 @@ pub mod granule_stats;
 pub mod io_uring;
 #[cfg(feature = "server")]
 pub mod kv_wal;
+#[cfg(feature = "server")]
+pub(crate) mod legacy_directory;
 pub mod lock_manager;
 pub mod lsm;
 #[cfg(feature = "server")]

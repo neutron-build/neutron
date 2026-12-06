@@ -29,7 +29,7 @@ use crate::types::{DataType, Row, Value};
 // DataType compact serialization for table directory persistence
 // ============================================================================
 
-fn serialize_data_type(ty: &DataType, buf: &mut Vec<u8>) {
+pub(super) fn serialize_data_type(ty: &DataType, buf: &mut Vec<u8>) {
     match ty {
         DataType::Bool => buf.push(0),
         DataType::Int32 => buf.push(1),
@@ -61,7 +61,7 @@ fn serialize_data_type(ty: &DataType, buf: &mut Vec<u8>) {
     }
 }
 
-fn deserialize_data_type(data: &[u8], offset: &mut usize) -> Option<DataType> {
+pub(super) fn deserialize_data_type(data: &[u8], offset: &mut usize) -> Option<DataType> {
     if *offset >= data.len() {
         return None;
     }
@@ -240,6 +240,12 @@ pub struct DiskEngine {
     /// two used to share one slot, and whichever released first erased the
     /// other's floor).
     backup_retention_token: parking_lot::Mutex<u64>,
+    /// False until the table directory has loaded. `Drop` flushes, and the
+    /// flush saves the in-memory directory over the on-disk one, so an open
+    /// that fails while loading must not flush: it would replace a directory
+    /// it refused to read with an empty one (NE-31's refusal did exactly
+    /// that on the way out).
+    flush_on_drop: bool,
 }
 
 /// The storage session id of the current execution context (0 = default /
@@ -253,6 +259,17 @@ fn session_id_for_enlistment() -> u64 {
     {
         super::get_storage_session_id()
     }
+}
+
+/// `NUCLEUS_DIRECTORY_REPAIR_ACCEPT_LOSS=1`: let an NE-31 repair reopen a
+/// table whose damaged first page cannot be pinned down as EMPTY (its pages
+/// leak) instead of refusing to open the whole database.
+fn repair_accept_loss_requested() -> bool {
+    #[cfg(test)]
+    if tests::REPAIR_ACCEPT_LOSS.with(|f| f.get()) {
+        return true;
+    }
+    std::env::var("NUCLEUS_DIRECTORY_REPAIR_ACCEPT_LOSS").as_deref() == Ok("1")
 }
 
 /// Linked-list pointers stored in the data page's reserved area.
@@ -364,6 +381,9 @@ impl Drop for DiskEngine {
         // Roll back any transaction left open (abandoned without COMMIT/ROLLBACK)
         // BEFORE flushing, so its uncommitted directory changes are not persisted
         // — otherwise its rows would incorrectly survive a reopen (atomicity).
+        if !self.flush_on_drop {
+            return;
+        }
         self.rollback_open_txn_in_memory();
         let _ = self.flush();
     }
@@ -849,12 +869,16 @@ impl DiskEngine {
             committed_xacts: std::sync::Arc::new(committed_xacts),
             projected_scans: AtomicU64::new(0),
             backup_retention_token: parking_lot::Mutex::new(0),
+            flush_on_drop: false,
         };
 
         // For existing databases, load the table directory from the (potentially recovered) meta page
-        if !is_new {
-            engine.load_table_directory(stored_format_version)?;
+        if !is_new && engine.load_table_directory(stored_format_version)? {
+            // NE-31 repair succeeded: persist the rebuilt directory in the v3
+            // layout now, so the damaged legacy bytes are never read again.
+            engine.flush()?;
         }
+        engine.flush_on_drop = true;
 
         Ok(engine)
     }
@@ -1315,7 +1339,9 @@ impl DiskEngine {
 
     /// Load the table directory from the meta page (and overflow pages if present),
     /// restoring the tables HashMap.
-    fn load_table_directory(&mut self, format_version: u32) -> Result<(), StorageError> {
+    /// Returns `true` when a damaged pre-v3 directory was rebuilt; the caller
+    /// must then persist it in the current format.
+    fn load_table_directory(&mut self, format_version: u32) -> Result<bool, StorageError> {
         // `format_version` is the meta page's stored `META_DB_VERSION`. v2+
         // directory entries carry a per-table epoch after `first_page`; v1
         // entries do not (parsed as epoch 0). See `DB_FORMAT_VERSION`.
@@ -1335,7 +1361,7 @@ impl DiskEngine {
 
             let dir_area = &pg[META_TABLE_DIR_START..];
             if dir_area.len() < 4 {
-                return Ok(());
+                return Ok(false);
             }
             let first_chunk_len = meta_dir_capacity.min(dir_area.len() - 4);
             dir_data.extend_from_slice(&dir_area[..first_chunk_len]);
@@ -1343,18 +1369,14 @@ impl DiskEngine {
             // Read overflow page pointer (last 4 bytes of meta page)
             let ov = page::read_u32(&pg, PAGE_SIZE - 4);
             // NE-31: a pre-v3 database with an overflow chain used the
-            // header-overlapping payload layout — its overflow bytes may
-            // already be corrupted by the flusher's checksum/LSN stamping.
-            // Refuse rather than trust (or "migrate") potentially damaged
-            // bytes into live state; a database this large should be
-            // restored from a snapshot or have its directory rebuilt.
+            // header-overlapping payload layout — every flush stamped the
+            // page checksum and LSN over the first 12 payload bytes of each
+            // overflow page. Those bytes are never trusted: the directory is
+            // rebuilt around them (see `legacy_directory`), or refused.
             if ov != INVALID_PAGE_ID && ov != 0 && format_version < 3 {
-                return Err(StorageError::Io(format!(
-                    "table-directory overflow pages in format v{format_version} predate the \
-                     v3 overflow layout (payload overlapped the page checksum/LSN header, so \
-                     flushes could corrupt it). Refusing to trust the stored directory; \
-                     restore from a snapshot or recreate the database"
-                )));
+                let first_chunk = dir_data.clone();
+                drop(pg);
+                return self.repair_legacy_directory(first_chunk, ov, has_epoch);
             }
             ov
         };
@@ -1381,14 +1403,14 @@ impl DiskEngine {
         }
 
         if dir_data.len() < 4 {
-            return Ok(());
+            return Ok(false);
         }
 
         let entry_count = u32::from_le_bytes([dir_data[0], dir_data[1], dir_data[2], dir_data[3]]);
 
         // If no entries (fresh DB or empty directory), nothing to restore
         if entry_count == 0 {
-            return Ok(());
+            return Ok(false);
         }
 
         let mut offset = 4usize;
@@ -1476,36 +1498,7 @@ impl DiskEngine {
                 offset += nlen;
             }
 
-            // Walk chain to find last page for fast appends. Same shape as
-            // `table_pages`: read errors propagate instead of unwrapping (a
-            // checksum failure here used to panic the boot path for every
-            // restored table), and a corrupted next-pointer that cycles is
-            // an error, not a hang.
-            let mut last = first_page;
-            let mut seen: HashSet<u32> = HashSet::new();
-            while last != INVALID_PAGE_ID {
-                if !seen.insert(last) {
-                    tracing::error!(
-                        table = name,
-                        page_id = last,
-                        "load_table_directory: cyclic page chain detected"
-                    );
-                    return Err(StorageError::Io(format!(
-                        "load_table_directory({name}): cyclic page chain detected at page {last}"
-                    )));
-                }
-                let next = {
-                    let pg = self
-                        .pool
-                        .read_guard(last)
-                        .map_err(|e| StorageError::Io(e.to_string()))?;
-                    get_next_page(&pg)
-                };
-                if next == INVALID_PAGE_ID {
-                    break;
-                }
-                last = next;
-            }
+            let last = self.last_page_of(&name, first_page)?;
             restored.insert(
                 name,
                 TableMeta {
@@ -1524,7 +1517,245 @@ impl DiskEngine {
             tracing::info!("Restored {restored_count} table(s) from table directory");
         }
 
-        Ok(())
+        Ok(false)
+    }
+
+    /// Walk `name`'s page chain from `first_page` to its last page, for fast
+    /// appends. Read errors propagate instead of unwrapping (a checksum
+    /// failure here used to panic the boot path for every restored table),
+    /// and a corrupted next-pointer that cycles is an error, not a hang.
+    fn last_page_of(&self, name: &str, first_page: u32) -> Result<u32, StorageError> {
+        let mut last = first_page;
+        let mut seen: HashSet<u32> = HashSet::new();
+        while last != INVALID_PAGE_ID {
+            if !seen.insert(last) {
+                tracing::error!(
+                    table = name,
+                    page_id = last,
+                    "load_table_directory: cyclic page chain detected"
+                );
+                return Err(StorageError::Io(format!(
+                    "load_table_directory({name}): cyclic page chain detected at page {last}"
+                )));
+            }
+            let next = {
+                let pg = self
+                    .pool
+                    .read_guard(last)
+                    .map_err(|e| StorageError::Io(e.to_string()))?;
+                get_next_page(&pg)
+            };
+            if next == INVALID_PAGE_ID {
+                break;
+            }
+            last = next;
+        }
+        Ok(last)
+    }
+
+    /// NE-31 repair: rebuild a pre-v3 directory whose overflow chain was
+    /// written in the header-overlapping layout, without trusting any byte
+    /// the flusher may have stamped. `meta_chunk` is the meta page's
+    /// directory area and `first_overflow` the head of the overflow chain.
+    ///
+    /// Needs the catalog loaded (the server loads `catalog.json` before it
+    /// opens storage). Refuses — leaving the files untouched — whenever the
+    /// rebuild is not unambiguous; see `legacy_directory` for the rules.
+    fn repair_legacy_directory(
+        &mut self,
+        meta_chunk: Vec<u8>,
+        first_overflow: u32,
+        has_epoch: bool,
+    ) -> Result<bool, StorageError> {
+        use super::legacy_directory::{self as legacy, KnownTable};
+        let refuse = |why: String| {
+            StorageError::Io(format!(
+                "{}: the table directory predates the v3 overflow layout (NE-31: the \
+                 overflow payload overlapped the page checksum/LSN header, so flushes \
+                 corrupted it) and could not be rebuilt safely: {why}. Nothing was \
+                 changed. Restore from a snapshot, or see the 1.4.0 changelog",
+                self.path.display()
+            ))
+        };
+
+        // Legacy layout: next pointer at 0..4, payload from byte 4.
+        let legacy_overflow_capacity = PAGE_SIZE - 4;
+        let meta_chunk_len = meta_chunk.len();
+        let mut dir = meta_chunk;
+        let mut overflow_pages = 0usize;
+        let mut seen: HashSet<u32> = HashSet::new();
+        let mut ov = first_overflow;
+        while ov != INVALID_PAGE_ID && ov != 0 {
+            if !seen.insert(ov) {
+                return Err(refuse(format!("cyclic overflow chain at page {ov}")));
+            }
+            let opg = self
+                .pool
+                .read_guard(ov)
+                .map_err(|e| refuse(format!("overflow page {ov} unreadable: {e}")))?;
+            dir.extend_from_slice(&opg[4..]);
+            overflow_pages += 1;
+            ov = page::read_u32(&opg, 0);
+        }
+        let damaged = legacy::damaged_ranges(
+            meta_chunk_len,
+            legacy_overflow_capacity,
+            overflow_pages,
+            dir.len(),
+        );
+
+        let known: Vec<KnownTable> = self
+            .catalog
+            .list_tables_sync()
+            .unwrap_or_default()
+            .iter()
+            .map(|t| KnownTable {
+                name: t.name.clone(),
+                epoch: t.epoch,
+                col_types: t.columns.iter().map(|c| c.data_type.clone()).collect(),
+                col_names: t.columns.iter().map(|c| c.name.clone()).collect(),
+            })
+            .collect();
+
+        let entries = legacy::recover(&dir, &damaged, has_epoch, &known).map_err(refuse)?;
+
+        // First pages the damage reached: resolve against the heads of the
+        // heap chains on disk that no other entry claims.
+        let claimed: HashSet<u32> = entries
+            .iter()
+            .filter_map(|e| e.first_page.ok())
+            .filter(|&p| p != INVALID_PAGE_ID)
+            .collect();
+        let mut heads: Option<Vec<u32>> = None;
+        let accept_loss = repair_accept_loss_requested();
+
+        let mut restored = HashMap::new();
+        let mut rebuilt = Vec::new();
+        for entry in entries {
+            let first_page = match entry.first_page {
+                Ok(p) => p,
+                Err(partial) => {
+                    if heads.is_none() {
+                        heads = Some(self.unclaimed_heap_chain_heads(&claimed)?);
+                    }
+                    let candidates = heads.as_deref().unwrap_or_default().iter().copied();
+                    match legacy::resolve_first_page(partial, candidates) {
+                        Ok(p) => p,
+                        Err(c) if accept_loss => {
+                            tracing::error!(
+                                "NE-31 repair: first page of '{}' is ambiguous ({} candidates); \
+                                 NUCLEUS_DIRECTORY_REPAIR_ACCEPT_LOSS=1, so it reopens EMPTY",
+                                entry.name,
+                                c.len()
+                            );
+                            INVALID_PAGE_ID
+                        }
+                        Err(c) => {
+                            return Err(refuse(format!(
+                                "the first page of table '{}' was damaged and {} heap chains \
+                                 fit what survived (set NUCLEUS_DIRECTORY_REPAIR_ACCEPT_LOSS=1 \
+                                 to reopen that one table empty)",
+                                entry.name,
+                                c.len()
+                            )));
+                        }
+                    }
+                }
+            };
+            if entry.rebuilt {
+                rebuilt.push(format!("{} (first page {first_page})", entry.name));
+            }
+            let last = self.last_page_of(&entry.name, first_page)?;
+            restored.insert(
+                entry.name,
+                TableMeta {
+                    first_page,
+                    last_page: last,
+                    col_types: entry.col_types,
+                    col_names: entry.col_names,
+                    epoch: entry.epoch,
+                },
+            );
+        }
+        tracing::warn!(
+            "NE-31 repair: rebuilt the format-v{} table directory ({} entries, {} overflow \
+             page(s)); entries rebuilt from the catalog: [{}]. It is rewritten in format v{} now.",
+            if has_epoch { 2 } else { 1 },
+            restored.len(),
+            overflow_pages,
+            rebuilt.join(", "),
+            page::DB_FORMAT_VERSION
+        );
+        *self.tables.write() = restored;
+        self.sanitize_free_list_after_repair();
+        Ok(true)
+    }
+
+    /// Heads of heap page chains on disk — data pages no other data page
+    /// points to — excluding the first pages in `claimed`.
+    fn unclaimed_heap_chain_heads(&self, claimed: &HashSet<u32>) -> Result<Vec<u32>, StorageError> {
+        let total = self.pool.next_page_id();
+        let mut data_pages = Vec::new();
+        let mut pointed: HashSet<u32> = HashSet::new();
+        for pid in 1..total {
+            let pg = self
+                .pool
+                .read_guard(pid)
+                .map_err(|e| StorageError::Io(e.to_string()))?;
+            if page::read_u16(&pg, page::HEADER_PAGE_TYPE) == page::PAGE_TYPE_DATA {
+                data_pages.push(pid);
+                pointed.insert(get_next_page(&pg));
+            }
+        }
+        Ok(data_pages
+            .into_iter()
+            .filter(|p| !pointed.contains(p) && !claimed.contains(p))
+            .collect())
+    }
+
+    /// After an NE-31 repair, drop a free list that could hand out a live
+    /// page. Pre-fix binaries that misread the directory could reclaim a
+    /// garbage entry whose "chain" started at the meta page or ran through
+    /// live tables, putting those pages on the free list. Leaking the free
+    /// pages is safe; reusing a live one is not.
+    fn sanitize_free_list_after_repair(&self) {
+        let mut live: HashSet<u32> = HashSet::from([0u32]);
+        for meta in self.tables.read().values() {
+            let mut p = meta.first_page;
+            while p != INVALID_PAGE_ID && live.insert(p) {
+                match self.pool.read_guard(p) {
+                    Ok(pg) => p = get_next_page(&pg),
+                    Err(_) => break,
+                }
+            }
+        }
+        let total = self.pool.next_page_id();
+        let mut head = self.free_list_head.lock();
+        let mut seen: HashSet<u32> = HashSet::new();
+        let mut p = *head;
+        let mut bad = None;
+        while p != INVALID_PAGE_ID {
+            if live.contains(&p) || p >= total || !seen.insert(p) {
+                bad = Some(p);
+                break;
+            }
+            match self.pool.read_guard(p) {
+                Ok(pg) => p = page::read_u32(&pg, page::FREE_NEXT_PAGE),
+                Err(_) => {
+                    bad = Some(p);
+                    break;
+                }
+            }
+        }
+        if let Some(p) = bad {
+            tracing::warn!(
+                "NE-31 repair: the free list reaches page {p}, which is live, out of range or \
+                 cyclic; discarding the free list ({} page(s) leak until a vacuum)",
+                seen.len()
+            );
+            *head = INVALID_PAGE_ID;
+            *self.free_page_count.lock() = 0;
+        }
     }
 
     /// Get a reference to the buffer pool.
@@ -4362,12 +4593,12 @@ mod tests {
         }
     }
 
-    /// NE-31: a pre-v3 database WITH an overflow chain is refused rather
-    /// than trusted — its overflow payload may already be corrupted by the
-    /// old header-overlapping layout, and "migrating" it would launder
-    /// damaged bytes into live state.
+    /// NE-31: a pre-v3 directory WITH an overflow chain is only rebuilt when
+    /// the catalog can account for every damaged entry. Here the bytes are
+    /// not even in the legacy layout and the catalog is empty, so the open
+    /// is refused rather than trusting (or "migrating") damaged bytes.
     #[tokio::test]
-    async fn pre_v3_overflow_directory_is_refused() {
+    async fn pre_v3_overflow_directory_without_a_matching_catalog_is_refused() {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("legacy.db");
 
@@ -4414,9 +4645,294 @@ mod tests {
         let catalog = Arc::new(Catalog::new());
         let err = DiskEngine::open(&db_path, catalog).expect_err("must refuse");
         assert!(
-            err.to_string().contains("predate the v3 overflow layout"),
+            err.to_string().contains("predates the v3 overflow layout"),
             "refusal must name the legacy overflow defect: {err}"
         );
+    }
+
+    thread_local! {
+        /// Test stand-in for `NUCLEUS_DIRECTORY_REPAIR_ACCEPT_LOSS=1` (the
+        /// environment is process-wide and tests run in parallel).
+        pub(super) static REPAIR_ACCEPT_LOSS: std::cell::Cell<bool> =
+            const { std::cell::Cell::new(false) };
+    }
+
+    /// Serialize directory entries exactly as `save_table_directory` does.
+    fn serialize_dir_entries(entries: &[(String, TableMeta)]) -> Vec<u8> {
+        let mut buf = (entries.len() as u32).to_le_bytes().to_vec();
+        for (name, meta) in entries {
+            buf.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            buf.extend_from_slice(name.as_bytes());
+            buf.extend_from_slice(&meta.first_page.to_le_bytes());
+            buf.extend_from_slice(&meta.epoch.to_le_bytes());
+            buf.extend_from_slice(&(meta.col_types.len() as u16).to_le_bytes());
+            for ct in &meta.col_types {
+                serialize_data_type(ct, &mut buf);
+            }
+            for n in &meta.col_names {
+                buf.extend_from_slice(&(n.len() as u16).to_le_bytes());
+                buf.extend_from_slice(n.as_bytes());
+            }
+        }
+        buf
+    }
+
+    /// Register `(id Int32, name Text)` with an explicit table epoch.
+    async fn register_table_with_epoch(catalog: &Catalog, name: &str, epoch: u64) {
+        register_simple_table(catalog, name).await;
+        let mut def = (*catalog.get_table(name).await.unwrap()).clone();
+        def.epoch = epoch;
+        catalog.update_table(def).await.unwrap();
+    }
+
+    /// Put `engine`'s directory back into the format-2 layout that Nucleus
+    /// <= 1.3.x wrote — overflow payload from byte 4 — and flush it through
+    /// the REAL buffer-pool flush, which stamps the checksum and LSN over
+    /// bytes 4..16 of each overflow page exactly as those releases did.
+    /// `order` fixes the entry order (the engine's is hash order). Returns
+    /// the directory bytes as intended, before the flush damaged them. The
+    /// engine is leaked, not dropped: its drop would save a v3 directory.
+    fn write_legacy_damaged_directory(engine: DiskEngine, order: &[String]) -> Vec<u8> {
+        let entries: Vec<(String, TableMeta)> = {
+            let tables = engine.tables.read();
+            order
+                .iter()
+                .map(|n| (n.clone(), tables.get(n).unwrap().clone()))
+                .collect()
+        };
+        assert_eq!(entries.len(), engine.tables.read().len());
+        let dir = serialize_dir_entries(&entries);
+        let meta_cap = PAGE_SIZE - META_TABLE_DIR_START - 4;
+        assert!(dir.len() > meta_cap, "fixture must overflow the meta page");
+        let chunks: Vec<&[u8]> = dir[meta_cap..].chunks(PAGE_SIZE - 4).collect();
+        let ids: Vec<u32> = chunks
+            .iter()
+            .map(|_| engine.pool.new_page_id().unwrap())
+            .collect();
+        for (i, chunk) in chunks.iter().enumerate() {
+            let mut pg = engine.pool.write_guard(ids[i]).unwrap();
+            pg.fill(0);
+            page::write_u32(
+                &mut pg,
+                0,
+                ids.get(i + 1).copied().unwrap_or(INVALID_PAGE_ID),
+            );
+            pg[4..4 + chunk.len()].copy_from_slice(chunk);
+            pg.set_dirty();
+        }
+        {
+            let mut pg = engine.pool.write_guard(0).unwrap();
+            page::write_u32(&mut pg, page::META_DB_VERSION, 2);
+            pg[META_TABLE_DIR_START..].fill(0);
+            pg[META_TABLE_DIR_START..META_TABLE_DIR_START + meta_cap]
+                .copy_from_slice(&dir[..meta_cap]);
+            page::write_u32(&mut pg, PAGE_SIZE - 4, ids[0]);
+            pg.set_dirty();
+        }
+        engine.pool.flush_all().unwrap();
+
+        // The flush really did damage the payload: bytes 4..16 of the first
+        // overflow page on disk are the stamp, not the directory.
+        let mut on_disk = [0u8; PAGE_SIZE];
+        {
+            use std::io::{Read as _, Seek as _, SeekFrom};
+            let mut f = std::fs::File::open(&engine.path).unwrap();
+            f.seek(SeekFrom::Start(ids[0] as u64 * PAGE_SIZE as u64))
+                .unwrap();
+            f.read_exact(&mut on_disk).unwrap();
+        }
+        assert_ne!(
+            &on_disk[4..16],
+            &dir[meta_cap..meta_cap + 12],
+            "the legacy layout's payload must be overwritten by the flush stamp"
+        );
+        assert_eq!(&on_disk[16..64], &dir[meta_cap + 12..meta_cap + 60]);
+        std::mem::forget(engine);
+        dir
+    }
+
+    /// Build the reproduction: `n` tables (enough for the directory to spill
+    /// onto overflow pages), every 5th one with rows, flushed in the legacy
+    /// layout so the stamp lands on the directory. `place` may reorder the
+    /// entry list (e.g. to put a chosen field under the damage). Returns the
+    /// catalog (standing in for `catalog.json`) and `name -> rows`.
+    async fn legacy_damaged_store(
+        db_path: &std::path::Path,
+        n: usize,
+        place: impl FnOnce(&mut Vec<String>) -> Option<(String, u64)>,
+    ) -> (Arc<Catalog>, BTreeMap<String, usize>) {
+        let catalog = Arc::new(Catalog::new());
+        let engine = DiskEngine::open(db_path, catalog.clone()).unwrap();
+        let mut rows = BTreeMap::new();
+        let mut order = Vec::new();
+        for i in 0..n {
+            let name = format!("observe_like_table_{i:03}_with_a_realistically_long_name");
+            register_table_with_epoch(&catalog, &name, 100 + i as u64).await;
+            engine.create_table(&name).await.unwrap();
+            let count = if i % 5 == 0 { 1 + i % 17 } else { 0 };
+            for r in 0..count {
+                engine
+                    .insert(&name, simple_row(r as i32, &format!("{name}-{r}")))
+                    .await
+                    .unwrap();
+            }
+            rows.insert(name.clone(), count);
+            order.push(name);
+        }
+        engine.flush().unwrap();
+        if let Some((filler, epoch)) = place(&mut order) {
+            register_table_with_epoch(&catalog, &filler, epoch).await;
+            engine.create_table(&filler).await.unwrap();
+        }
+        // `place` may have created tables; they are part of the fixture.
+        for name in engine.table_names() {
+            rows.entry(name.clone()).or_insert(0);
+            if !order.contains(&name) {
+                order.push(name);
+            }
+        }
+        write_legacy_damaged_directory(engine, &order);
+        (catalog, rows)
+    }
+
+    /// Boot the way the server does: open with the loaded catalog, then
+    /// re-register every catalog table. Returns the row count per table.
+    async fn boot_and_count(
+        db_path: &std::path::Path,
+        catalog: &Arc<Catalog>,
+    ) -> Result<BTreeMap<String, usize>, StorageError> {
+        let engine = DiskEngine::open(db_path, catalog.clone())?;
+        for name in catalog.table_names().await {
+            engine.create_table(&name).await?;
+        }
+        let mut counts = BTreeMap::new();
+        for name in catalog.table_names().await {
+            counts.insert(name.clone(), engine.scan(&name).await?.len());
+        }
+        Ok(counts)
+    }
+
+    fn stored_format_version(db_path: &std::path::Path) -> u32 {
+        let bytes = std::fs::read(db_path).unwrap();
+        page::read_u32(
+            bytes[..PAGE_SIZE].try_into().unwrap(),
+            page::META_DB_VERSION,
+        )
+    }
+
+    /// NE-31 end to end: a store written by Nucleus <= 1.3.x whose directory
+    /// spilled onto overflow pages and was damaged by the flush stamp. 1.3.x
+    /// misread it on the next start and the tables came back empty. Now the
+    /// first open rebuilds it from the intact bytes plus the catalog,
+    /// rewrites it as format 3, and every table keeps its rows across three
+    /// more restarts.
+    #[tokio::test]
+    async fn legacy_damaged_overflow_directory_is_repaired_and_survives_restarts() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("nucleus.db");
+        let (catalog, want) = legacy_damaged_store(&db_path, 320, |_| None).await;
+        assert_eq!(stored_format_version(&db_path), 2);
+        assert!(want.values().any(|&c| c > 0));
+
+        for boot in 1..=4 {
+            let got = boot_and_count(&db_path, &catalog)
+                .await
+                .unwrap_or_else(|e| panic!("boot {boot}: {e}"));
+            assert_eq!(got, want, "boot {boot}: row counts changed");
+            assert_eq!(
+                stored_format_version(&db_path),
+                page::DB_FORMAT_VERSION,
+                "boot {boot}: the repaired directory must be persisted as v3"
+            );
+        }
+    }
+
+    /// The damage lands on a table's first page. Two of its four bytes
+    /// survive and the heap chain heads on disk leave exactly one candidate,
+    /// so the table is reattached to its own rows.
+    #[tokio::test]
+    async fn a_partly_damaged_first_page_is_resolved_from_the_heap() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("nucleus.db");
+        let target = "observe_like_table_000_with_a_realistically_long_name".to_string();
+        let (catalog, want) = legacy_damaged_store(&db_path, 320, |order| {
+            // Put `target`'s first page at meta_cap + 10: the stamp covers
+            // its two low bytes. A filler table sized to land it there.
+            order.retain(|n| *n != target);
+            let meta_cap = PAGE_SIZE - META_TABLE_DIR_START - 4;
+            let entry_len = |n: &str| 2 + n.len() + 4 + 8 + 2 + 2 + (2 + 2) + (2 + 4);
+            let mut off = 4;
+            let mut k = 0;
+            while off + entry_len(&order[k]) + 200 < meta_cap {
+                off += entry_len(&order[k]);
+                k += 1;
+            }
+            let filler_name_len = meta_cap + 10 - off - (2 + target.len()) - entry_len("");
+            let filler = "f".repeat(filler_name_len);
+            order.insert(k, filler.clone());
+            order.insert(k + 1, target.clone());
+            Some((filler, 7))
+        })
+        .await;
+        assert!(want[&target] > 0, "the target must have rows to lose");
+
+        for boot in 1..=3 {
+            let got = boot_and_count(&db_path, &catalog).await.unwrap();
+            assert_eq!(got, want, "boot {boot}");
+        }
+    }
+
+    /// The damage covers a first page completely: an empty table and any
+    /// unclaimed heap chain fit equally well. The open is refused and the
+    /// file is untouched — unless the operator accepts reopening that one
+    /// table empty, in which case every other table keeps its rows.
+    #[tokio::test]
+    async fn a_wholly_damaged_first_page_refuses_unless_loss_is_accepted() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("nucleus.db");
+        let target = "observe_like_table_005_with_a_realistically_long_name".to_string();
+        let (catalog, want) = legacy_damaged_store(&db_path, 320, |order| {
+            order.retain(|n| *n != target);
+            let meta_cap = PAGE_SIZE - META_TABLE_DIR_START - 4;
+            let entry_len = |n: &str| 2 + n.len() + 4 + 8 + 2 + 2 + (2 + 2) + (2 + 4);
+            let mut off = 4;
+            let mut k = 0;
+            while off + entry_len(&order[k]) + 200 < meta_cap {
+                off += entry_len(&order[k]);
+                k += 1;
+            }
+            // First page at exactly meta_cap: all four bytes stamped.
+            let filler_name_len = meta_cap - off - (2 + target.len()) - entry_len("");
+            let filler = "g".repeat(filler_name_len);
+            order.insert(k, filler.clone());
+            order.insert(k + 1, target.clone());
+            Some((filler, 8))
+        })
+        .await;
+        assert!(want[&target] > 0);
+
+        let before = std::fs::read(&db_path).unwrap();
+        let err = boot_and_count(&db_path, &catalog).await.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("NUCLEUS_DIRECTORY_REPAIR_ACCEPT_LOSS"),
+            "{err}"
+        );
+        assert_eq!(stored_format_version(&db_path), 2);
+        assert!(
+            std::fs::read(&db_path).unwrap()[..PAGE_SIZE] == before[..PAGE_SIZE],
+            "a refused repair must not rewrite the meta page"
+        );
+
+        REPAIR_ACCEPT_LOSS.with(|f| f.set(true));
+        let got = boot_and_count(&db_path, &catalog).await;
+        REPAIR_ACCEPT_LOSS.with(|f| f.set(false));
+        let got = got.unwrap();
+        let mut expect = want.clone();
+        expect.insert(target.clone(), 0);
+        assert_eq!(got, expect);
+        // And from here on it is an ordinary v3 store.
+        assert_eq!(boot_and_count(&db_path, &catalog).await.unwrap(), expect);
     }
 
     /// Create a DiskEngine backed by a temp directory with an empty catalog.
