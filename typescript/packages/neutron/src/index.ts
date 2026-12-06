@@ -72,7 +72,9 @@ export {
   resolveRouteRuleRedirect,
   resolveRouteRuleRewrite,
   resolveRouteRuleHeaders,
+  mergeRouteRuleHeaders,
   type CompiledRouteRules,
+  type MergedRouteRuleHeaders,
   type RouteRuleRedirectResult,
   type RouteRuleRewriteResult,
   type RouteRuleHeadersResult,
@@ -221,6 +223,8 @@ export {
 } from "./server/cache-store.js";
 export {
   type CorsOptions,
+  type SecurityHeadersConfig,
+  resolveSecurityHeadersConfig,
 } from "./server/http-headers.js";
 export {
   ServerIsland,

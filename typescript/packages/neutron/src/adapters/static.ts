@@ -73,20 +73,23 @@ export function adapterStatic(options: StaticAdapterOptions = {}): NeutronAdapte
       );
       context.log(`Static policy written: ${path.relative(context.rootDir, policyPath)}`);
 
-      const compressionSummary =
-        options.precompress === false
-          ? { enabled: false, files: 0, gzipBytesSaved: 0, brotliBytesSaved: 0 }
-          : precompressFiles(context.outDir, context);
+      // Validation above throws synchronously; only the file work is async.
+      return (async () => {
+        const compressionSummary =
+          options.precompress === false
+            ? { enabled: false, files: 0, gzipBytesSaved: 0, brotliBytesSaved: 0 }
+            : await precompressFiles(context.outDir, context);
 
-      const metadata = {
-        adapter: "static",
-        routes: context.routes,
-        compression: compressionSummary,
-        generatedAt: new Date().toISOString(),
-      };
-      const metadataPath = path.join(context.outDir, ".neutron-adapter-static.json");
-      fs.writeFileSync(metadataPath, JSON.stringify(metadata, null, 2), "utf-8");
-      context.log(`Static adapter metadata written: ${path.relative(context.rootDir, metadataPath)}`);
+        const metadata = {
+          adapter: "static",
+          routes: context.routes,
+          compression: compressionSummary,
+          generatedAt: new Date().toISOString(),
+        };
+        const metadataPath = path.join(context.outDir, ".neutron-adapter-static.json");
+        fs.writeFileSync(metadataPath, JSON.stringify(metadata, null, 2), "utf-8");
+        context.log(`Static adapter metadata written: ${path.relative(context.rootDir, metadataPath)}`);
+      })();
     },
   };
 }
@@ -162,16 +165,18 @@ function collectFilesByExtension(dir: string, extension: string): string[] {
   return output;
 }
 
-function precompressFiles(
+async function precompressFiles(
   outDir: string,
   context: AdapterBuildContext
-): { enabled: boolean; files: number; gzipBytesSaved: number; brotliBytesSaved: number } {
-  const { files, gzipBytesSaved, brotliBytesSaved } = precompressDirectory(outDir, { minBytes: 128 });
+): Promise<{ enabled: boolean; files: number; gzipBytesSaved: number; brotliBytesSaved: number }> {
+  const { files, gzipBytesSaved, brotliBytesSaved, durationMs } = await precompressDirectory(outDir, {
+    minBytes: 128,
+  });
 
   context.log(
     `Static precompression complete: ${files} files (${formatBytes(
       gzipBytesSaved
-    )} gzip saved, ${formatBytes(brotliBytesSaved)} brotli saved)`
+    )} gzip saved, ${formatBytes(brotliBytesSaved)} brotli saved) in ${(durationMs / 1000).toFixed(1)}s`
   );
 
   return {

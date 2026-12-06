@@ -104,6 +104,53 @@ async function chooseFor(write, el) {
   changed();
 }
 
+/**
+ * The words a field holds, as typed. `innerText` would hand back what CSS draws instead, such as
+ * "START HERE" for "Start Here" under `text-transform: uppercase`, and save that. Line breaks come
+ * from `<br>`, block elements and preserved newlines; a one-line field gets none.
+ */
+function readText(el, multiline) {
+  const view = el.ownerDocument.defaultView;
+  let out = "";
+  const lineBreak = () => {
+    out = out.replace(/[ \t]+$/, "");
+    if (out && !out.endsWith("\n")) out += "\n";
+  };
+  const walk = (node) => {
+    for (const child of node.childNodes) {
+      if (child.nodeType === Node.TEXT_NODE) {
+        const style = view.getComputedStyle(child.parentElement);
+        const space = style.whiteSpaceCollapse ?? style.whiteSpace;
+        let text = child.nodeValue;
+        if (/^(normal|nowrap|collapse)$/.test(space)) {
+          text = text.replace(/[ \t\n\r\f]+/g, " ");
+          if (!out || /[ \n]$/.test(out)) text = text.replace(/^ /, "");
+        } else if (/pre-line|preserve-breaks/.test(space)) {
+          text = text.replace(/[ \t]*\r?\n[ \t]*/g, "\n").replace(/[ \t]+/g, " ");
+        } else {
+          text = text.replace(/\r\n?/g, "\n");
+        }
+        out += text;
+      } else if (child.nodeType === Node.ELEMENT_NODE) {
+        if (child.tagName === "BR") {
+          out += "\n";
+          continue;
+        }
+        const display = view.getComputedStyle(child).display;
+        if (display === "none") continue;
+        const block = !/^(inline|contents)/.test(display);
+        if (block) lineBreak();
+        walk(child);
+        if (block) lineBreak();
+      }
+    }
+  };
+  walk(el);
+  // The browser can leave one trailing <br> as a placeholder at the end of an edited field.
+  const text = out.replace(/[ \t]+\n/g, "\n").trim();
+  return multiline ? text : text.replace(/\s*[\r\n]+\s*/g, " ");
+}
+
 /** A field on the page: words are typed in place, an image is clicked. */
 function bindField(el, field, write) {
   el.setAttribute("data-cms-field", "");
@@ -118,18 +165,34 @@ function bindField(el, field, write) {
   el.setAttribute("contenteditable", "plaintext-only");
   el.setAttribute("data-cms-placeholder", field.label);
   el.spellcheck = false;
+  const multiline = field.type === "textarea";
   el.addEventListener("input", () => {
     // The browser leaves a stray line break in an emptied field, which would hide the placeholder.
     if (!el.textContent.trim()) el.textContent = "";
-    write(el.innerText.trim());
+    write(readText(el, multiline));
     changed();
   });
+  if (!multiline) {
+    // A one-line field takes no new lines, from Enter, a paste or a drop; pasted lines join with spaces.
+    el.addEventListener("beforeinput", (event) => {
+      if (event.inputType === "insertParagraph" || event.inputType === "insertLineBreak") {
+        event.preventDefault();
+        return;
+      }
+      if (!/^(insertText|insertReplacementText|insertFromPaste|insertFromDrop|insertFromYank)$/.test(event.inputType)) return;
+      const text = event.dataTransfer?.getData("text/plain") || event.data || "";
+      if (!/[\r\n]/.test(text)) return;
+      event.preventDefault();
+      page.execCommand("insertText", false, text.replace(/\s*[\r\n]+\s*/g, " "));
+    });
+  }
   el.addEventListener("keydown", (event) => {
     shortcuts(event);
     if (!event.isComposing) {
-      if (event.key === "Enter" && field.type !== "textarea") event.preventDefault();
-      // A button or summary consumes Space to activate itself instead of inserting a space.
-      if (event.key === " " && !event.ctrlKey && !event.metaKey && !event.altKey && el.closest("summary, button")) {
+      if (event.key === "Enter" && !multiline) event.preventDefault();
+      // A button or summary consumes Space to activate itself instead of inserting a space, and a site's
+      // own capture-phase key handler (a game, a carousel) may have cancelled it before it got here.
+      if (event.key === " " && !event.ctrlKey && !event.metaKey && !event.altKey && (event.defaultPrevented || el.closest("summary, button"))) {
         event.preventDefault();
         page.execCommand("insertText", false, " ");
       }
@@ -399,9 +462,12 @@ function bindPage() {
     select(itemEl && itemOf.has(itemEl) ? itemEl : null);
     if (notice && !bad) say("");
 
-    // Clicking an editable field inside a summary or button must focus it, not toggle or activate it.
-    if (target.closest("[data-cms-field]")?.closest("summary, button")) {
+    // Clicking an editable field inside a summary, button or link must focus it, not toggle, activate or follow
+    // it, and the site's own click handlers on that control must not run. An image keeps its own click.
+    const field = target.closest("[data-cms-field]");
+    if (field?.closest("summary, button, a[href]")) {
       event.preventDefault();
+      if (field.isContentEditable) event.stopPropagation();
       return;
     }
 

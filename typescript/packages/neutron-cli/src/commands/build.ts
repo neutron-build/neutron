@@ -1186,8 +1186,10 @@ export async function build(): Promise<void> {
   // Platform presets compress at their edge and count deployed files, and
   // the static adapter writes its own.
   if (!selectedAdapter || selectedAdapter.name === "node" || selectedAdapter.name === "docker") {
-    const precompressed = precompressBuildOutput(outputDir);
-    console.log(`\nPrecompressed ${precompressed.files} files (brotli + gzip)`);
+    const precompressed = await precompressBuildOutput(outputDir);
+    console.log(
+      `\nPrecompressed ${precompressed.files} files (brotli + gzip) in ${(precompressed.durationMs / 1000).toFixed(1)}s`
+    );
   }
 
   if (selectedAdapter) {
@@ -1869,6 +1871,9 @@ async function bundleServerEntry(
         ssr: entryPath,
         outDir: bundleOutDir,
         emptyOutDir: true,
+        // public/ is served from the dist root (client build); a copy in a
+        // server bundle dir is never read and can be 100+ MB.
+        copyPublicDir: false,
         ...(build.sourcemap ? { sourcemap: true } : {}),
         rolldownOptions: {
           output: {
@@ -2557,6 +2562,22 @@ export function handlesPath(pathname) {
   const effective = resolveRouteRuleRewrite(ROUTE_RULES, normalized)?.pathname || normalized;
   const match = router.match(effective);
   return Boolean(match && APP_ROUTE_IDS.has(match.route.id));
+}
+
+// Whether a redirect rule answers \`pathname\`: it wins over any dist file,
+// public directory indexes included.
+export function redirectsPath(pathname) {
+  const normalized = normalizePathname(pathname);
+  return Boolean(normalized && resolveRouteRuleRedirect(ROUTE_RULES, normalized, ""));
+}
+
+// The path a rewrite rule maps \`pathname\` onto (normalized), or null: a host
+// serves a public file there, as start does, before the app answers.
+export function rewritePath(pathname) {
+  const normalized = normalizePathname(pathname);
+  if (!normalized) return null;
+  const rewritten = resolveRouteRuleRewrite(ROUTE_RULES, normalized);
+  return rewritten ? normalizePathname(rewritten.pathname) : null;
 }
 
 // The headers a file served for \`pathname\` gets: what handleNeutronRequest

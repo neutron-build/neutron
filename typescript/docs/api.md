@@ -19,7 +19,34 @@ Global route rules (`defineConfig({ routes })` / `createServer({ routes })`):
 
 - `routes.redirects`: source -> destination redirects (`307` default, `308` when `permanent: true`).
 - `routes.rewrites`: source -> destination internal rewrites.
-- `routes.headers`: path-based response headers applied when absent, on every response for the path (pages, static and resource routes, mounts, dev). They override the `securityHeaders` defaults per path; a `null` value suppresses that header there. `:name*` in a source matches zero or more segments.
+- `routes.headers`: path-based response headers applied when absent, on every response for the path (pages, static and resource routes, mounts, dev). They override the `securityHeaders` defaults per path; a `null` value suppresses that header there. `:name*` in a source matches zero or more segments. When several rules match a path, they merge in config order: the last matching rule wins per header (names compare case-insensitively), so list a broad `/:path*` rule first and path-specific overrides after it; a later `null` clears an earlier value and a later string re-enables it. A header the handler set itself always wins.
+- `routes.redirects` skips a relative destination that normalizes back to the matched path (e.g. `/room` -> `/room/`, or `/room` -> `/room?x=1`): rules match on the pathname alone, so it would redirect to itself forever.
+
+### Recipe: cross-origin isolation on a subpath (WASM threads / COOP & COEP)
+
+`SharedArrayBuffer` (WASM threads, WebContainers) needs a cross-origin-isolated page: `Cross-Origin-Opener-Policy: same-origin` plus `Cross-Origin-Embedder-Policy: credentialless` (or `require-corp`, which also requires every cross-origin subresource to send CORP/CORS). Scope it to the paths that need it rather than the whole site, since it breaks OAuth/payment popups and third-party embeds:
+
+```ts
+export default defineConfig({
+  routes: {
+    headers: [
+      // Site-wide policy first...
+      { source: "/:path*", headers: { "Content-Security-Policy": "default-src 'self'" } },
+      // ...then the override for the isolated app (also matches `/room` itself).
+      {
+        source: "/room/:path*",
+        headers: {
+          "Content-Security-Policy": "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'",
+          "Cross-Origin-Opener-Policy": "same-origin",
+          "Cross-Origin-Embedder-Policy": "credentialless",
+        },
+      },
+    ],
+  },
+});
+```
+
+`/room/**` gets the override CSP and COOP/COEP; every other path keeps the broad CSP and the default `Cross-Origin-Opener-Policy: same-origin-allow-popups` with no COEP. `start`, `dev`, `preview` and preset builds apply the same rules. Check `self.crossOriginIsolated === true` in the page.
 
 Route config cache fields:
 

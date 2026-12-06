@@ -31,10 +31,37 @@ const marked = new Marked({ gfm: true, breaks: true, renderer });
 const escapeHtml = (text: string) => text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 const untrusted = new Marked({ gfm: true, breaks: true, renderer: { ...renderer, html: ({ text }: Tokens.HTML | Tokens.Tag) => escapeHtml(text) } });
 
-/** Markdown to HTML, as the site shows it. Pass `html: false` for text you don't control: its raw HTML shows as text. */
-export const renderMarkdown = (source: string, options: { breaks?: boolean; html?: boolean } = {}) => {
-  const { html = true, ...rest } = options;
-  return (html ? marked : untrusted).parse(source, { async: false, ...rest });
+export interface RenderMarkdownOptions {
+  breaks?: boolean;
+  /** `false` shows raw HTML as text, for Markdown you don't control. */
+  html?: boolean;
+  /** Prefixes root-relative URLs (`/media/a.webp`, not `//cdn…`) in `src`, `href` and `srcset`, for feeds and email. */
+  baseUrl?: string;
+}
+
+const rootRelative = (url: string, base: string) => (url.startsWith("/") && !url.startsWith("//") ? base + url : url);
+
+/** Every root-relative `src`, `href` and `srcset` candidate inside a tag, made absolute. Text between tags is left alone. */
+function absolutize(html: string, base: string) {
+  return html.replace(/<[a-z][^>]*>/gi, (tag) =>
+    tag
+      .replace(/(\s(?:src|href)\s*=\s*)(["'])(.*?)\2/gi, (_, name, quote, url) => `${name}${quote}${rootRelative(url, base)}${quote}`)
+      .replace(/(\ssrcset\s*=\s*)(["'])(.*?)\2/gi, (_, name, quote, list: string) => {
+        const candidates = list.split(",").map((candidate) => candidate.replace(/^(\s*)(\S+)/, (__, space, url) => space + rootRelative(url, base)));
+        return `${name}${quote}${candidates.join(",")}${quote}`;
+      }),
+  );
+}
+
+/**
+ * Markdown to HTML, as the site shows it. Pass `html: false` for text you don't control: its raw HTML shows as text.
+ * Pass `baseUrl` (such as `https://example.com`) where the HTML leaves the site, as in a feed: root-relative links and images get it in front.
+ */
+export const renderMarkdown = (source: string, options: RenderMarkdownOptions = {}) => {
+  const { html = true, baseUrl, ...rest } = options;
+  const out = (html ? marked : untrusted).parse(source, { async: false, ...rest });
+  const base = baseUrl?.trim().replace(/\/+$/, "");
+  return base ? absolutize(out, base) : out;
 };
 
 /** The description if there is one, otherwise the opening of the post. */

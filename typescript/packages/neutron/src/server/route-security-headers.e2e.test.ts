@@ -197,4 +197,62 @@ describe("security headers scoped per route through routes.headers", () => {
     const base = await bootDev(await writeFixture(".tmp-neutron-dev-route-security-"));
     await expectScoped(base, ["/builder", "/builder/p1", "/builder/docs", "/builder/status"]);
   });
+
+  it("production: a specific /room/:path* rule overrides a broad /:path* rule", { timeout: 30_000 }, async () => {
+    const root = await fs.mkdtemp(path.join(process.cwd(), ".tmp-neutron-route-override-"));
+    roots.push(root);
+    const pages: Record<string, string> = {
+      "src/routes/index.tsx": "home",
+      "src/routes/room/index.tsx": "room",
+      "src/routes/room/[id].tsx": "game",
+    };
+    for (const [file, text] of Object.entries(pages)) {
+      await fs.mkdir(path.dirname(path.join(root, file)), { recursive: true });
+      await fs.writeFile(
+        path.join(root, file),
+        `import { h } from "preact";
+export const config = { mode: "app" };
+export async function loader() { return { ok: true }; }
+export default function Page() { return h("p", null, ${JSON.stringify(text)}); }
+`,
+        "utf-8"
+      );
+    }
+    const port = await getFreePort();
+    const running = await createServer({
+      host: "127.0.0.1",
+      port,
+      rootDir: root,
+      compress: false,
+      serverBundle: false,
+      routes: {
+        headers: [
+          { source: "/:path*", headers: { "Content-Security-Policy": "default-src 'self'" } },
+          {
+            source: "/room/:path*",
+            headers: {
+              "Content-Security-Policy": "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'",
+              ...ISOLATION,
+            },
+          },
+        ],
+      },
+    });
+    closers.push(running.close);
+    const base = `http://127.0.0.1:${port}`;
+
+    for (const pathname of ["/room", "/room/42"]) {
+      const headers = await headersOf(base, pathname);
+      expect(headers.get("content-security-policy"), pathname).toBe(
+        "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'"
+      );
+      expect(headers.get("cross-origin-opener-policy"), pathname).toBe("same-origin");
+      expect(headers.get("cross-origin-embedder-policy"), pathname).toBe("credentialless");
+    }
+
+    const home = await headersOf(base, "/");
+    expect(home.get("content-security-policy")).toBe("default-src 'self'");
+    expect(home.get("cross-origin-opener-policy")).toBe("same-origin-allow-popups");
+    expect(home.get("cross-origin-embedder-policy")).toBeNull();
+  });
 });

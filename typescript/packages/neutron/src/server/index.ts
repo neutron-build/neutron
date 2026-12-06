@@ -24,7 +24,14 @@ import { serve, type ServerType } from "@hono/node-server";
 import { serveStatic } from "@hono/node-server/serve-static";
 import { RESPONSE_ALREADY_SENT } from "@hono/node-server/utils/response";
 import { rememberBody, sendKnownBody } from "./direct-body.js";
-import { createStaticFileHandler } from "./static-files.js";
+import {
+  createStaticFileHandler,
+  hasLiteralRouteAt,
+  PUBLIC_DIRECTORY_INDEX_CACHE_CONTROL,
+  publicDirectoryIndexCandidate,
+  publicDirectoryIndexLocation,
+  requestPathHasTrailingSlash,
+} from "./static-files.js";
 import { negotiateContentEncoding, type ContentCoding } from "./content-encoding.js";
 import type { WebSocketServer } from "ws";
 import { compression } from "./compression.js";
@@ -1093,6 +1100,7 @@ export async function createServer(
     root: resolvedDistDir,
     precompressed: enableCompress,
     rangeFallback: serveStatic({ root: resolvedDistDir, rewriteRequestPath: (p) => p }),
+    rangeFallbackFor: (filename) => serveStatic({ root: resolvedDistDir, path: filename }),
   });
   // Vite's hashed client assets: a URL's content never changes.
   app.use("/assets/*", (c, next) => distFiles(c, next, "public, max-age=31536000, immutable"));
@@ -1108,18 +1116,70 @@ export async function createServer(
   // win, and anything else falls through to the route pipeline below, which
   // owns loaders, route rules, gating and the app cache.
   const isRootPublicAsset = createRootPublicAssetFilter(resolvedDistDir);
+  // Public directory indexes (static-files.ts): `public/room/index.html`
+  // answers `/room/` (and `/room` redirects there) ahead of parameter and
+  // catch-all routes, unless a literal route owns `/room`. Allowlist only: a
+  // dist without `.neutron-public-files.json` has none.
+  const publicFileAllowlist = loadPublicFilesAllowlist(resolvedDistDir);
+  const publicDirectoryIndexes = new Set<string>();
+  for (const file of publicFileAllowlist ?? []) {
+    const dir = file.endsWith("/index.html")
+      ? publicDirectoryIndexCandidate(file.slice(0, -"/index.html".length))
+      : null;
+    if (!dir) continue;
+    if (hasLiteralRouteAt(routes, dir)) {
+      console.warn(
+        `[neutron] public${file} is shadowed by the route at ${dir}; the route answers ${dir} and ${dir}/.`
+      );
+      continue;
+    }
+    publicDirectoryIndexes.add(dir);
+  }
+  const publicDirectoryIndexFor = (pathname: string | null): string | null => {
+    const dir = publicDirectoryIndexCandidate(pathname);
+    return dir && publicDirectoryIndexes.has(dir) ? dir : null;
+  };
   app.use("*", async (c, next) => {
     const pathname = normalizePathname(c.req.path);
-    if (pathname === null || !isRootPublicAsset(pathname)) {
+    if (pathname === null) {
       return next();
     }
     // Redirect rules own the URL space even over physical files.
-    if (
-      resolveRouteRuleRedirect(compiledRouteRules, pathname, new URL(c.req.url).search)
-    ) {
+    const search = new URL(c.req.url).search;
+    if (resolveRouteRuleRedirect(compiledRouteRules, pathname, search)) {
       return next();
     }
-    return distFiles(c, next);
+    if (isRootPublicAsset(pathname)) {
+      return distFiles(c, next);
+    }
+    if (c.req.method !== "GET" && c.req.method !== "HEAD") {
+      return next();
+    }
+    const dir = publicDirectoryIndexFor(pathname);
+    if (dir) {
+      if (!requestPathHasTrailingSlash(c.req.path)) {
+        return new Response(null, {
+          status: 308,
+          headers: { Location: publicDirectoryIndexLocation(dir, search) },
+        });
+      }
+      return distFiles(c, next, PUBLIC_DIRECTORY_INDEX_CACHE_CONTROL, `${dir}/index.html`);
+    }
+    // A rewrite onto a public file or directory index serves that file (no
+    // trailing-slash redirect for a rewritten target); anything else falls
+    // through to the route pipeline, which applies the rewrite itself.
+    const rewritten = resolveRouteRuleRewrite(compiledRouteRules, pathname);
+    const target = rewritten ? normalizePathname(rewritten.pathname) : null;
+    if (target) {
+      if (isRootPublicAsset(target)) {
+        return distFiles(c, next, undefined, target);
+      }
+      const targetDir = publicDirectoryIndexFor(target);
+      if (targetDir) {
+        return distFiles(c, next, PUBLIC_DIRECTORY_INDEX_CACHE_CONTROL, `${targetDir}/index.html`);
+      }
+    }
+    return next();
   });
 
   app.get("/_neutron/image", async (c) => {
@@ -2141,7 +2201,16 @@ function buildStaticHtmlCache(distDir: string): Map<string, StaticHtmlEntry> {
     for (const entry of entries) {
       const absolutePath = path.join(currentDir, entry.name);
       if (entry.isDirectory()) {
-        pending.push(absolutePath);
+        // Never pages: preset server bundles (dist/server/**), shipped
+        // dependencies, and dot-directories (.neutron-public, caches). HTML
+        // inside them is internal and must not become a route.
+        const internal =
+          entry.name.startsWith(".") ||
+          entry.name === "node_modules" ||
+          (currentDir === distDir && entry.name === "server");
+        if (!internal) {
+          pending.push(absolutePath);
+        }
         continue;
       }
 
@@ -2587,17 +2656,8 @@ async function maybeStoreAppResponse(
  * bundles).
  */
 function createRootPublicAssetFilter(distDir: string): (pathname: string) => boolean {
-  const metadataPath = path.join(distDir, PUBLIC_FILES_METADATA);
-  if (fs.existsSync(metadataPath)) {
-    let files: unknown = [];
-    try {
-      files = (JSON.parse(fs.readFileSync(metadataPath, "utf-8")) as { files?: unknown }).files;
-    } catch {
-      // Malformed metadata serves nothing rather than everything.
-    }
-    const allowed = new Set(
-      Array.isArray(files) ? files.filter((f): f is string => typeof f === "string") : []
-    );
+  const allowed = loadPublicFilesAllowlist(distDir);
+  if (allowed) {
     return (pathname) => allowed.has(pathname);
   }
   return (pathname) => {
@@ -2612,10 +2672,32 @@ function createRootPublicAssetFilter(distDir: string): (pathname: string) => boo
   };
 }
 
+/** The URLs `.neutron-public-files.json` lists, or null when the dist has none. */
+function loadPublicFilesAllowlist(distDir: string): Set<string> | null {
+  const metadataPath = path.join(distDir, PUBLIC_FILES_METADATA);
+  if (!fs.existsSync(metadataPath)) {
+    return null;
+  }
+  let files: unknown = [];
+  try {
+    files = (JSON.parse(fs.readFileSync(metadataPath, "utf-8")) as { files?: unknown }).files;
+  } catch {
+    // Malformed metadata serves nothing rather than everything.
+  }
+  return new Set(
+    Array.isArray(files) ? files.filter((f): f is string => typeof f === "string") : []
+  );
+}
+
 const PUBLIC_FILES_METADATA = ".neutron-public-files.json";
 
 function tryReadStaticHtml(distDir: string, pathname: string): StaticHtmlEntry | null {
   if (!normalizePathname(pathname)) return null;
+  // The walk's exclusions (buildStaticHtmlCache): internal HTML is no page.
+  const segments = pathname.split("/").filter(Boolean);
+  if (segments[0] === "server" || segments.some((s) => s === "node_modules" || s.startsWith("."))) {
+    return null;
+  }
   const candidate = path.join(distDir, pathname.slice(1), "index.html");
   try {
     const root = fs.realpathSync(distDir);

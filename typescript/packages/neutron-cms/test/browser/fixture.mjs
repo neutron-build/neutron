@@ -70,6 +70,23 @@ function sitePage(request) {
         });
       </script>`);
   }
+  if (path === "/quirks") {
+    // A site that styles and scripts its controls: uppercase CSS, its own click handler, and a
+    // capture-phase key handler that cancels Space before anything on the page sees it.
+    const texts = cms.texts();
+    const team = cms.list("team");
+    return site("Quirks", `
+      <button type="button" class="p2-btn" style="text-transform: uppercase" onclick="window.__clicked += 1" data-cms-text="tagline">${escape(texts.tagline)}</button>
+      <p data-cms-text="intro">${escape(texts.intro)}</p>
+      <div data-cms-item="team.0"><h3 data-cms="name">${escape(team[0]?.name)}</h3></div>
+      <script>
+        window.__clicked = 0;
+        window.__spaceCaptured = 0;
+        window.addEventListener("keydown", (event) => {
+          if (event.key === " ") { event.preventDefault(); window.__spaceCaptured += 1; }
+        }, true);
+      </script>`);
+  }
   if (path === "/portfolio") {
     const page = cms.page("portfolio", request);
     if (!page || page.layout !== "portfolio") return new Response("Not found", { status: 404 });

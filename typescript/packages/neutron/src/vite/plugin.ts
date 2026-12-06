@@ -51,6 +51,13 @@ import type { SeoMetaInput } from "../core/seo.js";
 import type { NeutronClientConfig, NeutronImageConfig, NeutronRoutesConfig } from "../config.js";
 import type { Route, RouteModule, AppContext, LoaderArgs, ActionArgs, HeadArgs, MiddlewareFn, ErrorBoundaryProps } from "../core/types.js";
 import { handleImageRequest } from "../server/image-optimizer.js";
+import {
+  encodeNormalizedPathname,
+  hasLiteralRouteAt,
+  publicDirectoryIndexCandidate,
+  publicDirectoryIndexLocation,
+  requestPathHasTrailingSlash,
+} from "../server/static-files.js";
 import { configureImageWidths, IMAGE_WIDTHS_GLOBAL, normalizeImageWidths } from "../core/image-widths.js";
 import { appDefinesHealthRoute, DEFAULT_HEALTH_VERSION, healthBody } from "../server/health.js";
 import {
@@ -438,6 +445,39 @@ export function neutronPlugin(options: NeutronPluginOptions = {}): Plugin {
         serverEntryReload = setTimeout(loadServerEntry, 50);
       });
 
+      // public/ files and directory indexes, resolved as `neutron start`
+      // resolves them from `.neutron-public-files.json` (server/index.ts):
+      // only real files under Vite's publicDir, never through a symlink out.
+      const publicDir = server.config.publicDir ? path.resolve(server.config.publicDir) : null;
+      const isDevPublicFile = (pathname: string | null): boolean => {
+        if (!publicDir || !pathname || pathname === "/" || pathname.includes("//") || pathname.includes("%2F")) {
+          return false;
+        }
+        const file = path.join(publicDir, pathname.slice(1));
+        try {
+          const root = fs.realpathSync(publicDir);
+          const real = fs.realpathSync(file);
+          return real.startsWith(root + path.sep) && fs.statSync(real).isFile();
+        } catch {
+          return false;
+        }
+      };
+      const shadowedPublicIndexes = new Set<string>();
+      const devPublicDirectoryIndex = (pathname: string | null): string | null => {
+        const dir = publicDirectoryIndexCandidate(pathname);
+        if (!dir || !isDevPublicFile(`${dir}/index.html`)) return null;
+        if (hasLiteralRouteAt(state.routes, dir)) {
+          if (!shadowedPublicIndexes.has(dir)) {
+            shadowedPublicIndexes.add(dir);
+            console.warn(
+              `[neutron] public${dir}/index.html is shadowed by the route at ${dir}; the route answers ${dir} and ${dir}/.`
+            );
+          }
+          return null;
+        }
+        return dir;
+      };
+
       server.middlewares.use(async (req, res, next) => {
         const requestStartMs = performance.now();
         let matchedRouteId: string | undefined;
@@ -448,6 +488,18 @@ export function neutronPlugin(options: NeutronPluginOptions = {}): Plugin {
         try {
           const url = new URL(req.url || "/", `http://${sanitizeHost(req.headers.host)}`);
           const originalPathname = url.pathname;
+          // Whatever Vite serves past this middleware (public/ files, modules)
+          // gets the route-rule headers and security defaults `neutron start`
+          // puts on its static files: set on `res` before handing it on, so
+          // COOP/COEP/CSP rules for a public sub-app hold in dev too.
+          const passToVite = () => {
+            const carrier = new Response(null);
+            applyResponseHeaders(carrier, originalPathname);
+            carrier.headers.forEach((value, name) => {
+              if (!res.hasHeader(name)) res.setHeader(name, value);
+            });
+            return next();
+          };
 
           // Vite-internal and dev-machinery paths always bypass the router.
           if (
@@ -457,7 +509,7 @@ export function neutronPlugin(options: NeutronPluginOptions = {}): Plugin {
             originalPathname === "/__open-in-editor" ||
             originalPathname === "/favicon.ico"
           ) {
-            return next();
+            return passToVite();
           }
 
           // GET /health (FRAMEWORK_CONTRACT.md §7): same body and override rule
@@ -613,11 +665,47 @@ export function neutronPlugin(options: NeutronPluginOptions = {}): Plugin {
             return;
           }
 
+          const isRead = req.method === "GET" || req.method === "HEAD";
+          // A public directory index (server/static-files.ts): `/room`
+          // redirects to `/room/`, which serves public/room/index.html ahead
+          // of parameter and catch-all routes. A literal route wins.
+          const publicIndex = isRead ? devPublicDirectoryIndex(normalizePathname(originalPathname)) : null;
+          if (publicIndex) {
+            if (!requestPathHasTrailingSlash(originalPathname)) {
+              const answer = new Response(null, {
+                status: 308,
+                headers: { Location: publicDirectoryIndexLocation(publicIndex, url.search) },
+              });
+              applyResponseHeaders(answer, originalPathname);
+              res.statusCode = answer.status;
+              copyWebResponseHeaders(res, answer.headers);
+              res.end();
+              return;
+            }
+            req.url = `${encodeNormalizedPathname(publicIndex)}/index.html${url.search}`;
+            return passToVite();
+          }
+
           const rewrite = resolveRouteRuleRewrite(
             compiledRouteRules,
             normalizePathname(originalPathname)
           );
           const pathname = rewrite?.pathname || normalizePathname(originalPathname);
+
+          // A rewrite onto a public file or directory index serves that file
+          // (Vite's public/ handler, under the rewritten URL).
+          if (rewrite && isRead) {
+            const target = normalizePathname(rewrite.pathname);
+            if (isDevPublicFile(target)) {
+              req.url = `${encodeNormalizedPathname(target!)}${url.search}`;
+              return passToVite();
+            }
+            const targetIndex = devPublicDirectoryIndex(target);
+            if (targetIndex) {
+              req.url = `${encodeNormalizedPathname(targetIndex)}/index.html${url.search}`;
+              return passToVite();
+            }
+          }
 
           // Static-asset bypass: only short-circuit if the LAST path segment
           // looks like a real file extension (a single trailing `.ext` with
@@ -637,7 +725,7 @@ export function neutronPlugin(options: NeutronPluginOptions = {}): Plugin {
           if (looksLikeStaticAsset(pathname)) {
             const assetMatch = state.router.match(pathname);
             if (!assetMatch || !isResourceRoute(assetMatch.route)) {
-              return next();
+              return passToVite();
             }
           }
 
@@ -651,7 +739,7 @@ export function neutronPlugin(options: NeutronPluginOptions = {}): Plugin {
           const match = state.router.match(pathname);
           if (!match) {
             if (globalMiddleware.length === 0) {
-              return next();
+              return passToVite();
             }
             // Unmatched: production answers through the global chain too. Here
             // Vite answers instead (SPA fallback, proxy, 404), so the chain runs
@@ -677,7 +765,7 @@ export function neutronPlugin(options: NeutronPluginOptions = {}): Plugin {
               gateResponse === passThrough ||
               gateResponse.headers.get(DEV_PASS_THROUGH_HEADER) === devPassThroughToken
             ) {
-              return next();
+              return passToVite();
             }
             const denied = mutableResponse(
               toDataRedirectResponse(

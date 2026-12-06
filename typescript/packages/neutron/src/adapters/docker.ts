@@ -1,6 +1,8 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { assertServerFeaturesServable, type AdapterBuildContext, type NeutronAdapter } from "./adapter.js";
+import { ROUTE_TABLE_FILE } from "../core/route-table.js";
+import { hasLiteralRouteAt, publicDirectoryIndexCandidate } from "../server/static-files.js";
 
 export interface DockerAdapterOptions {
   nodeVersion?: string;
@@ -44,6 +46,7 @@ export function adapterDocker(options: DockerAdapterOptions = {}): NeutronAdapte
         }
         publicFiles.push(artifact);
       }
+      const publicDirIndexes = resolvePublicDirectoryIndexes(context, publicFiles);
       const hasAppRoutes = context.routes.app > 0;
       let runtimeEntryImport: string | null = null;
 
@@ -60,7 +63,7 @@ export function adapterDocker(options: DockerAdapterOptions = {}): NeutronAdapte
       }
 
       const serverPath = path.join(context.outDir, "server.mjs");
-      fs.writeFileSync(serverPath, buildDockerServerSource(runtimeEntryImport, publicFiles), "utf-8");
+      fs.writeFileSync(serverPath, buildDockerServerSource(runtimeEntryImport, publicFiles, publicDirIndexes), "utf-8");
       context.log(`Docker server entry written: ${path.relative(context.rootDir, serverPath)}`);
 
       const dockerfilePath = path.join(context.outDir, "Dockerfile");
@@ -107,6 +110,43 @@ export function adapterDocker(options: DockerAdapterOptions = {}): NeutronAdapte
   };
 }
 
+/**
+ * The public directory indexes the server answers (server/static-files.ts):
+ * a directory whose index.html `neutron build` recorded as copied from
+ * public/ (`.neutron-public-files.json`, never a prerendered page's), not "/",
+ * and not claimed by a literal route in the build's route table. Returned as
+ * paths relative to the public root ("room", "games/room").
+ */
+function resolvePublicDirectoryIndexes(context: AdapterBuildContext, publicFiles: string[]): string[] {
+  let listed: unknown;
+  try {
+    listed = (JSON.parse(fs.readFileSync(path.join(context.outDir, ".neutron-public-files.json"), "utf-8")) as { files?: unknown }).files;
+  } catch {
+    return [];
+  }
+  if (!Array.isArray(listed)) return [];
+  let routes: Array<{ path: string; isLayout?: boolean; isNotFound?: boolean; file?: string }> = [];
+  try {
+    const table = JSON.parse(fs.readFileSync(path.join(context.outDir, ROUTE_TABLE_FILE), "utf-8")) as { routes?: unknown };
+    if (Array.isArray(table.routes)) routes = table.routes as typeof routes;
+  } catch {
+    // No route table: no literal route is known to shadow an index.
+  }
+  const copied = new Set(publicFiles);
+  const indexes: string[] = [];
+  for (const file of listed) {
+    if (typeof file !== "string" || !file.endsWith("/index.html")) continue;
+    const dir = publicDirectoryIndexCandidate(file.slice(0, -"/index.html".length));
+    if (!dir || !copied.has(`${dir.slice(1)}/index.html`)) continue;
+    if (hasLiteralRouteAt(routes, dir)) {
+      context.log(`public${file} is shadowed by the route at ${dir}; the route answers ${dir} and ${dir}/.`);
+      continue;
+    }
+    indexes.push(dir.slice(1));
+  }
+  return indexes.sort();
+}
+
 function buildDockerfile(options: { nodeVersion: string; port: number }): string {
   return `FROM node:${options.nodeVersion}-alpine
 
@@ -123,16 +163,20 @@ CMD ["node", "server.mjs"]
 `;
 }
 
-function buildDockerServerSource(runtimeEntryImport: string | null, publicFiles: string[]): string {
+function buildDockerServerSource(runtimeEntryImport: string | null, publicFiles: string[], publicDirIndexes: string[] = []): string {
   const runtimeImport = runtimeEntryImport
     ? `import * as __runtime from "${runtimeEntryImport}";
 const { handleNeutronRequest } = __runtime;
 // Generated runtimes export both; a runtime bundle from a custom
 // ensureRuntimeBundle may not, and then files are served as before.
 const handlesPath = __runtime.handlesPath ?? (() => false);
-const staticHeaders = __runtime.staticHeaders ?? (() => ({ "X-Content-Type-Options": "nosniff" }));`
+const staticHeaders = __runtime.staticHeaders ?? (() => ({ "X-Content-Type-Options": "nosniff" }));
+const redirectsPath = __runtime.redirectsPath ?? (() => false);
+const rewritePath = __runtime.rewritePath ?? (() => null);`
     : `const handlesPath = () => false;
-const staticHeaders = () => ({ "X-Content-Type-Options": "nosniff" });`;
+const staticHeaders = () => ({ "X-Content-Type-Options": "nosniff" });
+const redirectsPath = () => false;
+const rewritePath = () => null;`;
   const runtimeFallback = runtimeEntryImport
     ? `  const response = await handleNeutronRequest(webRequest, { remoteAddress: req.socket?.remoteAddress });
   await writeWebResponse(res, response);`
@@ -151,6 +195,10 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const DIST_DIR = path.join(__dirname, ".neutron-public");
 const PUBLIC_FILES = new Set(${JSON.stringify(publicFiles)});
+// Directories whose public/ index.html answers "/<dir>/" (and redirects
+// "/<dir>" there) ahead of parameter and catch-all routes.
+const PUBLIC_DIR_INDEXES = new Set(${JSON.stringify(publicDirIndexes)});
+const PUBLIC_DIR_INDEX_CACHE_CONTROL = "public, max-age=0, must-revalidate";
 const PORT = Number(process.env.PORT || 3000);
 
 const MIME_TYPES = {
@@ -164,8 +212,27 @@ const MIME_TYPES = {
   ".jpg": "image/jpeg",
   ".jpeg": "image/jpeg",
   ".webp": "image/webp",
+  ".avif": "image/avif",
+  ".gif": "image/gif",
   ".ico": "image/x-icon",
   ".txt": "text/plain; charset=utf-8",
+  ".xml": "application/xml; charset=utf-8",
+  ".webmanifest": "application/manifest+json",
+  ".map": "application/json; charset=utf-8",
+  ".wasm": "application/wasm",
+  ".woff": "font/woff",
+  ".woff2": "font/woff2",
+  ".ttf": "font/ttf",
+  ".otf": "font/otf",
+  ".glb": "model/gltf-binary",
+  ".gltf": "model/gltf+json",
+  ".bin": "application/octet-stream",
+  ".mp3": "audio/mpeg",
+  ".ogg": "audio/ogg",
+  ".wav": "audio/wav",
+  ".mp4": "video/mp4",
+  ".webm": "video/webm",
+  ".pdf": "application/pdf",
 };
 
 // The server's default (ServerOptions.maxRequestBodyBytes). 0 turns it off.
@@ -194,6 +261,21 @@ const server = createServer(async (req, res) => {
       return;
     }
     const pathname = decodeURIComponent(url.pathname);
+    const isRead = req.method === "GET" || req.method === "HEAD";
+
+    // A public directory index, as start resolves it: "/room" redirects to
+    // "/room/", which serves public/room/index.html. Redirect rules win.
+    const publicIndex = isRead ? publicDirIndexFor(pathname) : null;
+    if (publicIndex !== null && !redirectsPath(pathname)) {
+      if (!(url.pathname.length > 1 && url.pathname.endsWith("/"))) {
+        res.statusCode = 308;
+        for (const [name, value] of Object.entries(staticHeaders(pathname))) res.setHeader(name, value);
+        res.setHeader("Location", encodeDir(publicIndex) + url.search);
+        res.end();
+        return;
+      }
+      return streamFile(req, res, path.join(DIST_DIR, publicIndex, "index.html"), pathname, PUBLIC_DIR_INDEX_CACHE_CONTROL);
+    }
 
     // A prebuilt HTML file answers only where no app route claims the path
     // (start's rule): dist/index.html is the client build's shell, and an
@@ -201,6 +283,19 @@ const server = createServer(async (req, res) => {
     const staticPath = resolveStaticPath(pathname);
     if (staticPath && !(staticPath.endsWith(".html") && handlesPath(pathname))) {
       return streamFile(req, res, staticPath, pathname);
+    }
+
+    // A rewrite onto a public file or directory index serves that file.
+    const rewritten = isRead && !redirectsPath(pathname) ? rewritePath(pathname) : null;
+    if (rewritten) {
+      const rewrittenIndex = publicDirIndexFor(rewritten);
+      if (rewrittenIndex !== null) {
+        return streamFile(req, res, path.join(DIST_DIR, rewrittenIndex, "index.html"), pathname, PUBLIC_DIR_INDEX_CACHE_CONTROL);
+      }
+      const rewrittenFile = resolveStaticPath(rewritten);
+      if (rewrittenFile) {
+        return streamFile(req, res, rewrittenFile, pathname);
+      }
     }
 
     const webRequest = toWebRequest(req);
@@ -242,6 +337,17 @@ function shutdown(signal) {
 process.on("SIGTERM", () => shutdown("SIGTERM"));
 process.on("SIGINT", () => shutdown("SIGINT"));
 
+// The public directory index a decoded path names, as its key, else null.
+function publicDirIndexFor(pathname) {
+  if (pathname.includes("//")) return null;
+  const key = pathname.replace(/^\\/+/, "").replace(/\\/$/, "");
+  return key && PUBLIC_DIR_INDEXES.has(key) ? key : null;
+}
+
+function encodeDir(key) {
+  return "/" + key.split("/").map(encodeURIComponent).join("/") + "/";
+}
+
 function resolveStaticPath(pathname) {
   if (pathname.includes(String.fromCharCode(0)) || pathname.includes(String.fromCharCode(92)) || pathname.split("/").some(segment => segment.startsWith("."))) {
     return null;
@@ -258,6 +364,11 @@ function resolveStaticPath(pathname) {
     return resolved;
   }
 
+  // A public directory index answers only through publicDirIndexFor (GET/HEAD,
+  // with its trailing-slash redirect), never as a nested index here.
+  if (PUBLIC_DIR_INDEXES.has(path.relative(DIST_DIR, resolved).split(path.sep).join("/"))) {
+    return null;
+  }
   const nestedIndex = path.join(resolved, "index.html");
   if ((nestedIndex === DIST_DIR || nestedIndex.startsWith(DIST_DIR + path.sep)) && PUBLIC_FILES.has(path.relative(DIST_DIR, nestedIndex).split(path.sep).join("/")) && existsSync(nestedIndex) && realpathSync(nestedIndex).startsWith(realpathSync(DIST_DIR) + path.sep) && statSync(nestedIndex).isFile()) {
     return nestedIndex;
@@ -293,19 +404,21 @@ function precompressedSibling(acceptEncoding, filePath) {
   return null;
 }
 
-function streamFile(req, res, filePath, pathname) {
+function streamFile(req, res, filePath, pathname, cacheControl) {
   const ext = path.extname(filePath).toLowerCase();
   res.statusCode = 200;
-  // routes.headers and the security defaults, as start sends on files.
+  // routes.headers and the security defaults, as start sends on files. They
+  // carry X-Content-Type-Options: nosniff unless a rule nulled it on purpose,
+  // so it is not set again here.
   for (const [name, value] of Object.entries(staticHeaders(pathname))) {
     res.setHeader(name, value);
   }
   res.setHeader("Content-Type", MIME_TYPES[ext] || "application/octet-stream");
-  // Prevent MIME sniffing of static assets (e.g. a .txt/.json that contains
-  // HTML being interpreted as HTML).
-  res.setHeader("X-Content-Type-Options", "nosniff");
   if (pathname.startsWith("/assets/") && !res.hasHeader("Cache-Control")) {
     res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+  }
+  if (cacheControl && !res.hasHeader("Cache-Control")) {
+    res.setHeader("Cache-Control", cacheControl);
   }
   let source = filePath;
   if (!req.headers.range) {
