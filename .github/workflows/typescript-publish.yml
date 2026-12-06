@@ -82,7 +82,14 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p .pack
-          for dir in packages/*/; do
+          # Dependencies first (pnpm's topological order), so a dependent is
+          # never live on the registry before what it requires. One package
+          # failing (for example, no trusted publisher configured yet) does not
+          # stop the rest; the step still fails and lists what did not publish.
+          # A package is skipped when anything it depends on failed.
+          failed=()
+          while IFS= read -r abs; do
+            dir="${abs#"$PWD"/}/"
             name=$(node -p "require('./${dir}package.json').name")
             version=$(node -p "require('./${dir}package.json').version")
             private=$(node -p "Boolean(require('./${dir}package.json').private)")
@@ -91,6 +98,25 @@ jobs:
               echo "skip ${name}@${version} (already published)"
               continue
             fi
+            blocked=""
+            for f in "${failed[@]:-}"; do
+              [ -n "$f" ] || continue
+              if node -e "const p=require('./${dir}package.json');const d={...p.dependencies,...p.peerDependencies};process.exit(d[process.argv[1]]?0:1)" "${f%@*}"; then
+                blocked="$f"
+              fi
+            done
+            if [ -n "$blocked" ]; then
+              echo "::error::not publishing ${name}@${version}: its dependency ${blocked} failed"
+              failed+=("${name}@${version}")
+              continue
+            fi
             tarball=$(cd "$dir" && pnpm pack --pack-destination "$GITHUB_WORKSPACE/typescript/.pack" | tail -1)
-            npm publish "$tarball" --provenance --access public
-          done
+            if ! npm publish "$tarball" --provenance --access public; then
+              echo "::error::failed to publish ${name}@${version}"
+              failed+=("${name}@${version}")
+            fi
+          done < <(pnpm -r --workspace-concurrency=1 --filter "./packages/*" exec pwd)
+          if [ "${#failed[@]}" -gt 0 ]; then
+            echo "::error::not published: ${failed[*]}"
+            exit 1
+          fi
