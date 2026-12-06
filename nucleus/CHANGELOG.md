@@ -5,6 +5,49 @@ Notable changes to the Nucleus engine. Format follows
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-06
+
+**On-disk format 3.** The first start rewrites the table directory in format 3,
+and 1.3.x and older cannot open the directory afterwards. Take a snapshot first
+(`docs/runbooks/UPGRADE.md`). The specialty-model files are unchanged. This
+release also includes everything on 1.3.1's branch (that patch was never
+published) and the audit-pack fixes on main since 1.3.0.
+
+### Fixed
+
+- **Large catalogs lost their plain tables on every restart (NE-31).** Formats
+  1 and 2 stored the table directory's overflow pages with the payload from
+  byte 4, where the page flusher stamps its checksum and LSN. Once the
+  directory outgrew the meta page (roughly 100 tables, depending on name and
+  column lengths), every flush overwrote 12 directory bytes. The next start
+  misread the directory: one entry swallowed the entries after it, the start
+  could panic with `failed to open database file: ... failed to fill whole
+  buffer`, and the retry came up with heap (default-engine) tables empty.
+  Mergetree tables keep their rows in `columnar_engines/` and were not
+  affected. Format 3 puts the payload after the page header.
+- **An affected store is repaired in place on the first start.** Instead of
+  refusing to open, 1.4.0 rebuilds the format-1/2 directory without trusting
+  any stamped byte. Entries the damage did not reach are read as written. An
+  entry it did reach is matched against `catalog.json`: exactly one table's
+  name, columns and epoch must agree with every surviving byte. A damaged first
+  page is resolved from the heap chains on disk. The directory is then
+  rewritten in format 3 and flushed before the server listens, and a free list
+  that would hand out a live page is discarded (those pages leak). The start
+  logs `NE-31 repair: rebuilt the format-v2 table directory ...` and lists the
+  rebuilt entries.
+  - If the rebuild is ambiguous, the start is refused and nothing is written.
+    This happens when a damaged entry matches no catalog table, or when all
+    four first-page bytes were stamped and both "empty" and an unclaimed heap
+    chain fit. In the second case `NUCLEUS_DIRECTORY_REPAIR_ACCEPT_LOSS=1`
+    reopens that one table empty and keeps everything else.
+  - Rows that 1.3.x already dropped on an earlier restart are not brought
+    back. Their old pages may still be in `nucleus.db` as unreferenced heap
+    pages, and the repair leaves them alone.
+
+### Changed
+
+- `nucleus version` reports 1.4.0. The 1.3.0 binary reported 1.2.2.
+
 ## [1.2.2] - 2026-10-04
 
 ### Fixed
