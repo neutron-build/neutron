@@ -1139,23 +1139,30 @@ export async function createServer(
     const dir = publicDirectoryIndexCandidate(pathname);
     return dir && publicDirectoryIndexes.has(dir) ? dir : null;
   };
+  const hasPublicRewrites = compiledRouteRules.rewrites.length > 0;
   app.use("*", async (c, next) => {
     const pathname = normalizePathname(c.req.path);
     if (pathname === null) {
       return next();
     }
+    // Hot path: decide cheaply whether this middleware can serve anything
+    // before parsing the URL or running the rule matchers.
+    const isAsset = isRootPublicAsset(pathname);
+    const readMethod = c.req.method === "GET" || c.req.method === "HEAD";
+    const dir = !isAsset && readMethod ? publicDirectoryIndexFor(pathname) : null;
+    if (!isAsset && !dir && !(readMethod && hasPublicRewrites)) {
+      return next();
+    }
     // Redirect rules own the URL space even over physical files.
-    const search = new URL(c.req.url).search;
+    const url = c.req.url;
+    const queryAt = url.indexOf("?");
+    const search = queryAt === -1 ? "" : url.slice(queryAt).split("#")[0]!;
     if (resolveRouteRuleRedirect(compiledRouteRules, pathname, search)) {
       return next();
     }
-    if (isRootPublicAsset(pathname)) {
+    if (isAsset) {
       return distFiles(c, next);
     }
-    if (c.req.method !== "GET" && c.req.method !== "HEAD") {
-      return next();
-    }
-    const dir = publicDirectoryIndexFor(pathname);
     if (dir) {
       if (!requestPathHasTrailingSlash(c.req.path)) {
         return new Response(null, {

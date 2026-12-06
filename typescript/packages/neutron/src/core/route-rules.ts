@@ -211,6 +211,9 @@ export interface MergedRouteRuleHeaders {
 export function mergeRouteRuleHeaders(
   matches: Array<{ headers: Record<string, string | null> }>
 ): MergedRouteRuleHeaders {
+  if (matches.length === 0) {
+    return { set: [], suppressed: new Set() };
+  }
   const merged = new Map<string, { name: string; value: string | null }>();
   for (const rule of matches) {
     for (const [name, value] of Object.entries(rule.headers || {})) {
