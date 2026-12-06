@@ -166,9 +166,9 @@ type MeasuredBuild struct {
 // A version match over pgwire cannot prove a source tree match.
 var Measured = MeasuredBuild{
 	Report:         SrcCapabilityReport,
-	NucleusVersion: "1.2.2",
-	NucleusTree:    "cba383fd7db094b6d741fee4bcc8f75a28f1ae0f",
-	Recorded:       "2026-10-05",
+	NucleusVersion: "1.4.0",
+	NucleusTree:    "015dac69c722a921a8f45d96e34dc03cf1e0f574",
+	Recorded:       "2026-12-06",
 }
 
 // LiveSettings are PostgreSQL settings read from the connection itself: the
