@@ -33,9 +33,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # ubuntu-latest ships OpenSSL 3.0 (no ML-DSA): exercises the
-        # Ed25519-only fallback and NEUTRON_REQUIRE_MLDSA=1 refusal. macOS
-        # uses Homebrew OpenSSL 3.5+ to exercise ML-DSA-65 verification.
+        # Both need OpenSSL 3.5+ (ML-DSA-65); macOS uses Homebrew's. The
+        # tests simulate an older OpenSSL to cover the Ed25519-only fallback
+        # and the NEUTRON_REQUIRE_MLDSA=1 refusal.
         os: [ubuntu-latest, macos-latest]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
