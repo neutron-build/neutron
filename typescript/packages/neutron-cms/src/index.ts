@@ -7,6 +7,7 @@ export type { CmsConfig, Design, Field, FieldType, ListDefinition } from "./conf
 export type { Item, Post, Tag } from "./store.js";
 export { tagsOf } from "./store.js";
 export { firstImage, renderMarkdown, summarize } from "./markdown.js";
+export type { RenderMarkdownOptions } from "./markdown.js";
 
 /**
  * Everything a site needs from the CMS. Declare what can be edited, hand `GET` and `POST`

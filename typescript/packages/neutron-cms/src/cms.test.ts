@@ -235,6 +235,27 @@ test("photo attributes offer both sizes, and older images pass through", () => {
   assert.deepEqual(photoAttributes("/media/a-400x300.webp"), { src: "/media/a-400x300.webp", width: 400, height: 300 });
 });
 
+test("renderMarkdown with baseUrl makes root-relative src, href and every srcset candidate absolute", () => {
+  const md = '![A](/media/a-2000x1000.webp)\n\n[post](/blog/one) [cdn](//cdn.example.com/x.js) [ext](https://other.test/y) [frag](#top)\n\n<img src="/raw.png" srcset="/raw-1x.png 1x, //cdn.example.com/raw-2x.png 2x, https://x.test/raw-3x.png 3x">\n\n`<a href="/in-code">`';
+  const html = renderMarkdown(md, { baseUrl: "https://site.test/" });
+  assert.match(html, /src="https:\/\/site\.test\/media\/a-2000x1000-t\.webp"/);
+  assert.match(html, /srcset="https:\/\/site\.test\/media\/a-2000x1000-t\.webp 800w, https:\/\/site\.test\/media\/a-2000x1000\.webp 2000w"/);
+  assert.match(html, /href="https:\/\/site\.test\/blog\/one"/);
+  assert.match(html, /href="\/\/cdn\.example\.com\/x\.js"/);
+  assert.match(html, /href="https:\/\/other\.test\/y"/);
+  assert.match(html, /href="#top"/);
+  assert.match(html, /<img src="https:\/\/site\.test\/raw\.png" srcset="https:\/\/site\.test\/raw-1x\.png 1x, \/\/cdn\.example\.com\/raw-2x\.png 2x, https:\/\/x\.test\/raw-3x\.png 3x">/);
+  // Text that only looks like a tag is not a link.
+  assert.match(html, /&lt;a href=&quot;\/in-code&quot;&gt;|&lt;a href="\/in-code"&gt;/);
+  // Without a baseUrl, or with a blank one, nothing changes.
+  assert.equal(renderMarkdown(md), renderMarkdown(md, {}));
+  assert.equal(renderMarkdown(md, { baseUrl: "  " }), renderMarkdown(md));
+  assert.match(renderMarkdown(md), /src="\/media\/a-2000x1000-t\.webp"/);
+  assert.match(renderMarkdown("[a](/x)", { baseUrl: "https://site.test///" }), /href="https:\/\/site\.test\/x"/);
+  // Untrusted Markdown's raw HTML stays text, untouched.
+  assert.match(renderMarkdown('<img src="/x.png">', { html: false, baseUrl: "https://site.test" }), /&lt;img src="\/x\.png"&gt;/);
+});
+
 test("events sort by date and stay up through their own day", () => {
   const items = [{ title: "c", date: "2026-12-01" }, { title: "none", date: "" }, { title: "a", date: "2026-01-01" }, { title: "b", date: "2026-06-15" }];
   assert.deepEqual(sortByDate(items, "date").map((item) => item.title), ["a", "b", "c", "none"]);

@@ -69,6 +69,12 @@ export function resolveRouteRuleRedirect(
     }
 
     const destination = substituteDestination(rule.meta.destination, params);
+    if (isSelfRedirect(destination, pathname)) {
+      // `/room` -> `/room/` (or `/room?x=1`) lands on a path that normalizes
+      // back to the one just matched, so the next request would hit this
+      // rule again: an endless redirect loop. Skip the rule instead.
+      continue;
+    }
     return {
       location: sanitizeRedirectLocation(mergeRedirectQuery(destination, search)),
       status: rule.meta.status,
@@ -76,6 +82,26 @@ export function resolveRouteRuleRedirect(
   }
 
   return null;
+}
+
+/**
+ * Whether a relative redirect destination resolves to the same normalized
+ * path as the request it answers. Route rules match on the pathname alone
+ * (trailing slash and query ignored), so such a redirect would match its own
+ * target and loop forever. Absolute (`https://...`) destinations are never
+ * treated as self-redirects.
+ */
+function isSelfRedirect(destination: string, pathname: string): boolean {
+  // Compare what the browser will actually follow: the sanitized location.
+  const cleaned = sanitizeRedirectLocation(destination);
+  if (!cleaned.startsWith("/")) {
+    return false;
+  }
+  return destinationToPathname(cleaned) === trimTrailingSlash(pathname || "/");
+}
+
+function trimTrailingSlash(pathname: string): string {
+  return pathname.length > 1 && pathname.endsWith("/") ? pathname.replace(/\/+$/, "") || "/" : pathname;
 }
 
 /**
@@ -168,30 +194,66 @@ export function resolveRouteRuleHeaders(
   return matches;
 }
 
+export interface MergedRouteRuleHeaders {
+  /** Winning `[name, value]` pairs, in first-seen order, with the winning rule's casing. */
+  set: Array<[string, string]>;
+  /** Lower-cased names whose winning value is `null` (send no such header). */
+  suppressed: Set<string>;
+}
+
 /**
- * Apply matched header rules to a response: each string value is set unless
- * the response already carries the header (the response's own headers win);
- * `null` values set nothing. Returns the lower-cased names a rule nulled, for
- * the security-header pass to leave out.
+ * Fold every matching header rule, in config order, into one value per
+ * header (case-insensitive): a later matching rule replaces an earlier one,
+ * so a specific `/room/:path*` rule listed after a broad `/:path*` rule
+ * overrides it. A `null` clears an earlier value and marks the header
+ * suppressed; a later string re-enables it.
+ */
+export function mergeRouteRuleHeaders(
+  matches: Array<{ headers: Record<string, string | null> }>
+): MergedRouteRuleHeaders {
+  if (matches.length === 0) {
+    return { set: [], suppressed: new Set() };
+  }
+  const merged = new Map<string, { name: string; value: string | null }>();
+  for (const rule of matches) {
+    for (const [name, value] of Object.entries(rule.headers || {})) {
+      merged.set(name.toLowerCase(), { name, value: value === null ? null : String(value) });
+    }
+  }
+  const set: Array<[string, string]> = [];
+  const suppressed = new Set<string>();
+  for (const [key, { name, value }] of merged) {
+    if (value === null) {
+      suppressed.add(key);
+    } else {
+      set.push([name, value]);
+    }
+  }
+  return { set, suppressed };
+}
+
+/**
+ * Apply matched header rules to a response, after merging them with
+ * `mergeRouteRuleHeaders` (the last matching rule wins per header). Each
+ * winning value is set unless the response already carries the header — the
+ * response's own headers win, and applying twice (the server does, once in
+ * the route pipeline and once in the outer middleware) changes nothing. A
+ * header already on the response is never removed. Returns the lower-cased
+ * names whose winning value is `null`, for the security-header pass to leave
+ * out.
  */
 export function applyRouteRuleHeaders(
   response: Response,
   matches: Array<{ headers: Record<string, string | null> }>
 ): Set<string> {
-  const suppressed = new Set<string>();
-  for (const rule of matches) {
-    for (const [name, value] of Object.entries(rule.headers)) {
-      if (value === null) {
-        suppressed.add(name.toLowerCase());
-        continue;
+  const { set, suppressed } = mergeRouteRuleHeaders(matches);
+  for (const [name, value] of set) {
+    try {
+      if (!response.headers.has(name)) {
+        response.headers.set(name, value);
       }
-      try {
-        if (!response.headers.has(name)) {
-          response.headers.set(name, value);
-        }
-      } catch {
-        // Some Response instances can expose immutable headers (e.g. redirects).
-      }
+    } catch {
+      // Some Response instances can expose immutable headers (e.g. redirects).
     }
   }
   return suppressed;

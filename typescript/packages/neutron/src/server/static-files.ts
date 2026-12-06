@@ -6,6 +6,7 @@ import type { Context, MiddlewareHandler, Next } from "hono";
 import { getMimeType } from "hono/utils/mime";
 import { negotiateContentEncoding, type ContentCoding } from "./content-encoding.js";
 import { requestHasMatchingEtag } from "./cache-utils.js";
+import { normalizePathname, parsePath } from "../core/route-path.js";
 
 /**
  * Files under the build output (client assets, public files). Serves the
@@ -44,6 +45,11 @@ export interface StaticFileHandlerOptions {
   precompressed: boolean;
   /** Answers Range requests (identity bytes only). */
   rangeFallback: MiddlewareHandler;
+  /**
+   * Answers Range requests for a file the caller named explicitly (a public
+   * directory index, a rewrite target) rather than the request path.
+   */
+  rangeFallbackFor?: (filename: string) => MiddlewareHandler;
 }
 
 const MAX_CACHED_FILE_BYTES = 512 * 1024;
@@ -51,8 +57,8 @@ const MAX_CACHED_TOTAL_BYTES = 64 * 1024 * 1024;
 
 export function createStaticFileHandler(
   options: StaticFileHandlerOptions
-): (c: Context, next: Next, cacheControl?: string) => Promise<Response | void> {
-  const { root, precompressed, rangeFallback } = options;
+): (c: Context, next: Next, cacheControl?: string, filenameOverride?: string) => Promise<Response | void> {
+  const { root, precompressed, rangeFallback, rangeFallbackFor } = options;
   const files = new Map<string, StaticFile>();
   let cachedBytes = 0;
 
@@ -116,25 +122,39 @@ export function createStaticFileHandler(
     return body;
   };
 
-  return async (c, next, cacheControl) => {
+  // `filenameOverride` serves that file (a decoded URL path under root)
+  // instead of the one the request path names: a public directory index
+  // (`/room/` -> `/room/index.html`) or a rewrite's target.
+  return async (c, next, cacheControl, filenameOverride) => {
     if (c.finalized) return next();
     const method = c.req.method;
     if (method !== "GET" && method !== "HEAD") return next();
     let filename: string;
-    try {
-      filename = decodeURI(c.req.path);
-    } catch {
-      return next();
+    if (filenameOverride !== undefined) {
+      filename = filenameOverride;
+    } else {
+      try {
+        filename = decodeURI(c.req.path);
+      } catch {
+        return next();
+      }
     }
     const entry = await lookup(filename);
     if (!entry) return next();
     if (method === "GET" && c.req.raw.headers.has("range")) {
-      const partial = await rangeFallback(c, next);
-      const response = partial ?? c.res;
-      if (cacheControl && response && !response.headers.has("Cache-Control")) {
-        response.headers.set("Cache-Control", cacheControl);
+      const fallback =
+        filenameOverride !== undefined
+          ? rangeFallbackFor?.(filename)
+          : rangeFallback;
+      // No way to answer a Range for an overridden file: send it whole.
+      if (fallback) {
+        const partial = await fallback(c, next);
+        const response = partial ?? c.res;
+        if (cacheControl && response && !response.headers.has("Cache-Control")) {
+          response.headers.set("Cache-Control", cacheControl);
+        }
+        return partial;
       }
-      return partial;
     }
 
     const encoding = precompressed
@@ -188,4 +208,69 @@ async function representation(
   } catch {
     return null;
   }
+}
+
+/**
+ * Public directory indexes (`public/room/index.html` answering `/room/`), the
+ * rule `neutron start`, `neutron dev` and the Docker server share:
+ *
+ * - only a directory whose `index.html` came from public/ (an allowlist,
+ *   never directory discovery), never "/";
+ * - only where no fully literal route claims the directory's path: a literal
+ *   page or endpoint at `/room` wins, while a parameter or catch-all route
+ *   (`/:slug`, `/*rest`) loses, as a static segment beats a dynamic one in the
+ *   router;
+ * - `/room` answers a 308 to `/room/` (relative URLs inside the sub-app
+ *   resolve against the directory), `/room/` serves the file.
+ */
+export const PUBLIC_DIRECTORY_INDEX_CACHE_CONTROL = "public, max-age=0, must-revalidate";
+
+/** Whether a route table has a route at `pathname` (normalized) made only of literal segments. */
+export function hasLiteralRouteAt(
+  routes: ReadonlyArray<{ path: string; isLayout?: boolean; isNotFound?: boolean; file?: string }>,
+  pathname: string
+): boolean {
+  return routes.some(
+    (route) =>
+      !route.isLayout &&
+      !route.isNotFound &&
+      !route.file?.includes("_layout") &&
+      normalizePathname(route.path) === pathname &&
+      parsePath(route.path).every((segment) => segment.type === "static")
+  );
+}
+
+/**
+ * The directory a normalized pathname names when it may be a public directory
+ * index candidate, else null: never "/", never an empty segment (`//host`).
+ */
+export function publicDirectoryIndexCandidate(pathname: string | null): string | null {
+  if (!pathname || pathname === "/" || !pathname.startsWith("/") || pathname.includes("//")) return null;
+  return pathname.endsWith("/") ? pathname.slice(0, -1) : pathname;
+}
+
+/**
+ * `Location` of the trailing-slash redirect for directory `dir` (a normalized
+ * pathname): rebuilt from its segments, each re-encoded, so it is always a
+ * same-origin path and never `//host`.
+ */
+export function publicDirectoryIndexLocation(dir: string, search: string): string {
+  return `${encodeNormalizedPathname(dir)}/${search}`;
+}
+
+/** Whether the raw (undecoded) request path ends in "/". */
+export function requestPathHasTrailingSlash(rawPathname: string): boolean {
+  return rawPathname.length > 1 && rawPathname.endsWith("/");
+}
+
+/** A normalized pathname (decoded segments, `%2F` kept) as a URL path again. */
+export function encodeNormalizedPathname(pathname: string): string {
+  return (
+    "/" +
+    pathname
+      .split("/")
+      .filter(Boolean)
+      .map((segment) => segment.split("%2F").map(encodeURIComponent).join("%2F"))
+      .join("/")
+  );
 }

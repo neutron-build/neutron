@@ -162,3 +162,90 @@ scenario("edit site: an empty list marked on the page offers Add, and the first 
   await saveEdits(t, page);
   t.check(listItems("shots")[0]?.image.startsWith("/n-admin/media/"), "the first photo is saved");
 });
+
+scenario("edit site: Spacebar inserts spaces inside button, summary, and pages with Space keydown handlers", async (t) => {
+  const page = await t.page();
+  await t.go(page, "/n-admin/edit");
+  await ready(t, page);
+
+  await mark(page);
+  const frame = page.frames().find((one) => one !== page.mainFrame());
+  await frame.goto(`${t.origin}/controls`);
+  await ready(t, page);
+
+  // Editable <button>: Spacebar must insert a space rather than activating the button.
+  await typeInto(page, site(page).locator("button[data-cms-text=tagline]"), "A Space");
+  t.equal(await site(page).locator("button[data-cms-text=tagline]").textContent(), "A Space", "Spacebar inserts a space in an editable button");
+
+  // Editable field inside <summary>: clicking and pressing Spacebar must edit text without toggling <details>.
+  await typeInto(page, site(page).locator("summary [data-cms-text=intro]"), "A Space");
+  t.equal(await site(page).locator("summary [data-cms-text=intro]").textContent(), "A Space", "Spacebar inserts a space inside a summary");
+  t.equal(await site(page).locator("#copy").evaluate((el) => el.open), false, "editing inside summary does not toggle details");
+
+  // Site-level window keydown listener calling preventDefault() on Space must not block inline typing.
+  await typeInto(page, site(page).locator("[data-cms-item='team.0'] [data-cms=name]"), "A Space");
+  t.equal(await site(page).locator("[data-cms-item='team.0'] [data-cms=name]").textContent(), "A Space", "Spacebar inserts a space despite a site keydown handler");
+  t.equal(await frame.evaluate(() => window.__spaceBlocked), 0, "typing in an editable field does not bubble to site keydown handlers");
+
+  await saveEdits(t, page);
+  t.equal(allTexts().tagline, "A Space", "edited button text is saved");
+  t.equal(allTexts().intro, "A Space", "edited summary text is saved");
+  t.equal(listItems("team")[0].name, "A Space", "edited item text is saved");
+});
+
+scenario("edit site: uppercase CSS, the site's click and capture key handlers, and one-line fields", async (t) => {
+  const page = await t.page();
+  await t.go(page, "/n-admin/edit");
+  await ready(t, page);
+
+  await mark(page);
+  const frame = page.frames().find((one) => one !== page.mainFrame());
+  await frame.goto(`${t.origin}/quirks`);
+  await ready(t, page);
+
+  // Clicking an editable <button> focuses its words; the site's own onclick never runs.
+  const button = site(page).locator("button[data-cms-text=tagline]");
+  await button.click({ force: true });
+  t.equal(await frame.evaluate(() => window.__clicked), 0, "clicking an editable button does not run its onclick");
+  t.check(await button.evaluate((el) => el.ownerDocument.activeElement === el), "the click focuses the button's words");
+
+  // A capture-phase window handler cancels Space first, and the space still goes in.
+  await typeInto(page, button, "Start Here");
+  t.equal(await button.textContent(), "Start Here", "Spacebar inserts a space despite a capture-phase handler");
+  t.check(await frame.evaluate(() => window.__spaceCaptured) > 0, "the site's capture handler did see and cancel Space");
+  t.equal(await button.evaluate((el) => el.innerText), "START HERE", "the page draws it uppercase");
+  t.equal(await frame.evaluate(() => window.__clicked), 0, "typing in an editable button does not run its onclick");
+
+  // A one-line field takes no new lines: not from Enter, a line-break command or a pasted block.
+  const name = site(page).locator("[data-cms-item='team.0'] [data-cms=name]");
+  await typeInto(page, name, "One");
+  await page.keyboard.press("Enter");
+  await page.keyboard.press("Shift+Enter");
+  const refused = await name.evaluate((el) => {
+    const breaks = ["insertLineBreak", "insertParagraph"].map((inputType) => {
+      const event = new InputEvent("beforeinput", { inputType, bubbles: true, cancelable: true });
+      el.dispatchEvent(event);
+      return event.defaultPrevented;
+    });
+    const selection = el.ownerDocument.getSelection();
+    selection.selectAllChildren(el);
+    selection.collapseToEnd();
+    const paste = new InputEvent("beforeinput", { inputType: "insertText", data: "\nTwo\r\n  Three", bubbles: true, cancelable: true });
+    el.dispatchEvent(paste);
+    return [...breaks, paste.defaultPrevented];
+  });
+  t.equal(refused.join(","), "true,true,true", "line-break input and multi-line text are refused");
+  t.equal(await name.textContent(), "One Two Three", "pasted lines join with spaces");
+  t.equal(await name.evaluate((el) => el.querySelectorAll("br, div, p").length), 0, "Enter adds no line to a one-line field");
+
+  // A multi-line field keeps its lines.
+  const intro = site(page).locator("p[data-cms-text=intro]");
+  await typeInto(page, intro, "Line one");
+  await page.keyboard.press("Enter");
+  await page.keyboard.type("Line two");
+
+  await saveEdits(t, page);
+  t.equal(allTexts().tagline, "Start Here", "the saved text keeps its own casing, not the CSS uppercase");
+  t.equal(listItems("team")[0].name, "One Two Three", "a one-line field saves one line");
+  t.equal(allTexts().intro, "Line one\nLine two", "a multi-line field saves its lines");
+});

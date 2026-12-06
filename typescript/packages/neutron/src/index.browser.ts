@@ -66,7 +66,9 @@ export {
   resolveRouteRuleRedirect,
   resolveRouteRuleRewrite,
   resolveRouteRuleHeaders,
+  mergeRouteRuleHeaders,
 } from "./core/route-rules.js";
+export { resolveSecurityHeadersConfig } from "./server/http-headers.js";
 export {
   defineConfig,
   resolveRuntime,

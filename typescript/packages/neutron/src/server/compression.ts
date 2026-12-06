@@ -22,6 +22,16 @@ const NO_TRANSFORM = /(?:^|,)\s*no-transform\s*(?:,|$)/i;
 const COMPRESSIBLE =
   /^\s*(?:text\/(?!event-stream(?:[;\s]|$))[^;\s]+|application\/(?:javascript|json|xml|xml-dtd|ecmascript|dart|postscript|rtf|tar|toml|vnd\.dart|vnd\.ms-fontobject|vnd\.ms-opentype|wasm|x-httpd-php|x-javascript|x-ns-proxy-autoconfig|x-sh|x-tar|x-virtualbox-hdd|x-virtualbox-ova|x-virtualbox-ovf|x-virtualbox-vbox|x-virtualbox-vdi|x-virtualbox-vhd|x-virtualbox-vmdk|x-www-form-urlencoded)|font\/(?:otf|ttf)|image\/(?:bmp|vnd\.adobe\.photoshop|vnd\.microsoft\.icon|vnd\.ms-dds|x-icon|x-ms-bmp)|message\/rfc822|model\/gltf-binary|x-shader\/x-fragment|x-shader\/x-vertex|[^;\s]+?\+(?:json|text|xml|yaml))(?:[;\s]|$)/i;
 
+/**
+ * Whether a response of this Content-Type is worth compressing. Build-time
+ * precompression (core/precompress.ts) uses the same rule on each file's
+ * MIME type, so what the server would compress per request is what the
+ * build writes `.br` / `.gz` siblings for.
+ */
+export function isCompressibleContentType(type: string): boolean {
+  return COMPRESSIBLE.test(type);
+}
+
 const BROTLI_OPTIONS: zlib.BrotliOptions = {
   params: {
     [zlib.constants.BROTLI_PARAM_QUALITY]: 4,
@@ -69,7 +79,7 @@ export function compression(): MiddlewareHandler {
     const declaredLength = headers.get("Content-Length");
     if (declaredLength !== null && Number(declaredLength) < THRESHOLD) return;
     const type = headers.get("Content-Type");
-    if (!type || !COMPRESSIBLE.test(type)) return;
+    if (!type || !isCompressibleContentType(type)) return;
     const cacheControl = headers.get("Cache-Control");
     if (cacheControl && NO_TRANSFORM.test(cacheControl)) return;
     const encoding = negotiateContentEncoding(c.req.raw.headers.get("accept-encoding"), CODINGS);

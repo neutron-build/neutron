@@ -2,6 +2,61 @@
 
 All notable changes to this project are documented in this file.
 
+## 2026-12-06 (core 0.5.6, cli 0.5.6, cms 0.1.4)
+
+### Added
+
+- **core: a `public/` directory with an `index.html` is served as a page.**
+  `/room/` serves `public/room/index.html` with
+  `Cache-Control: public, max-age=0, must-revalidate`, and `/room` answers
+  `308` to `/room/` with the query kept. This applies to GET and HEAD only,
+  never to `/`, and a literal route at the same path wins (with a warning).
+  `neutron start`, `neutron dev` and the Docker adapter behave the same.
+- **core: `routes.rewrites` can target a public file or directory index.**
+  The file is served at the rewritten path, without the trailing-slash
+  redirect.
+- **core: `mergeRouteRuleHeaders`.** When several `routes.headers` rules
+  match a path, they merge in order: the last rule to set a header wins, and
+  `null` removes a header an earlier rule or a security default set. Headers
+  set by a handler still win over route rules. `resolveSecurityHeadersConfig`
+  is exported too.
+- **cms: `renderMarkdown(source, { baseUrl })`.** Root-relative URLs in
+  `src`, `href` and `srcset` become absolute; `//` and full URLs are left
+  alone.
+
+### Changed
+
+- **core/cli: build-time precompression is parallel and size-tiered.** Files
+  compress four at a time, largest first. Brotli uses quality 11 up to 1 MiB
+  and quality 9 above. Which files are compressed now comes from the same
+  check the server uses at runtime, so `.glb` and `.wasm` get `.br`/`.gz`
+  siblings (and `.ico`, `.ttf`, `.otf` now do too), while images, video and
+  `woff2` are skipped. The build log reports the time taken.
+- **cli: server bundles no longer copy `public/`.** `dist/server/*` holds only
+  the bundle; public files are served from the `dist/` root as before.
+- **core: the Vite dev server sends route-rule headers and security defaults
+  on files it serves itself**, matching `neutron start`.
+
+### Fixed
+
+- **core: a redirect rule that points at its own path is ignored** instead of
+  looping.
+- **core: `neutron preview` sends route-rule headers and correct MIME types.**
+- **core: the Docker adapter knows more MIME types** (`.glb`, `.wasm`,
+  `.woff`, `.webm`, `.gif`, `.wav`, `.pdf` and others) and no longer re-adds
+  `X-Content-Type-Options` after a rule cleared it.
+- **core: the static HTML cache skips `server/`, `node_modules/` and
+  dot-directories.**
+- **cms: inline editing inside interactive markup.**
+  - Text is saved in its source casing when CSS `text-transform` changes how
+    it looks.
+  - Space types a space even when the site handles Space itself (including a
+    capture-phase key handler), and inside `button` and `summary`.
+  - Clicking an editable text field inside a `button`, `summary` or link no
+    longer runs the site's click handler.
+  - Single-line fields refuse line breaks; pasted or dropped text has its
+    newlines turned into spaces.
+
 ## 2026-11-15 (core 0.5.5, cli 0.5.5, ai 0.1.4, cms 0.1.3)
 
 ### Changed

@@ -4,11 +4,14 @@ import * as path from "node:path";
 import {
   compileRouteRules,
   discoverRoutes,
+  mergeRouteRuleHeaders,
   prepareContentCollections,
   resolveRouteRuleHeaders,
   resolveRouteRuleRedirect,
   resolveRouteRuleRewrite,
   resolveRuntime,
+  resolveSecurityHeadersConfig,
+  type SecurityHeadersConfig,
 } from "@neutron-build/core";
 import { startServer } from "@neutron-build/core/server";
 import { loadEnv } from "vite";
@@ -35,6 +38,9 @@ export async function preview(): Promise<void> {
   const { host: cliHost } = parsePreviewArgs(process.argv.slice(3));
   const host = resolvePreviewHost(cliHost, neutronConfig.server?.host);
   const compiledRouteRules = compileRouteRules(neutronConfig.routes);
+  // Same security defaults as `neutron start`, so a static preview answers
+  // with the headers a deployment will send.
+  const securityHeadersConfig = resolveSecurityHeadersConfig(neutronConfig.server?.securityHeaders);
 
   if (!fs.existsSync(distDir)) {
     console.error(`Build output not found: ${distDir}`);
@@ -131,27 +137,14 @@ export async function preview(): Promise<void> {
     }
 
     if (fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {
-      const ext = path.extname(filePath);
-      const types: Record<string, string> = {
-        ".html": "text/html",
-        ".css": "text/css",
-        ".js": "application/javascript",
-        ".mjs": "application/javascript",
-        ".json": "application/json",
-        ".png": "image/png",
-        ".jpg": "image/jpeg",
-        ".svg": "image/svg+xml",
-        ".ico": "image/x-icon",
-        ".woff": "font/woff",
-        ".woff2": "font/woff2",
-      };
-
-      res.setHeader("Content-Type", types[ext] || "application/octet-stream");
-      applyRouteRuleHeaders(
+      const ext = path.extname(filePath).toLowerCase();
+      res.setHeader("Content-Type", STATIC_MIME_TYPES[ext] || "application/octet-stream");
+      applyPreviewHeaders(
         res,
-        resolveRouteRuleHeaders(compiledRouteRules, pathname)
+        resolveRouteRuleHeaders(compiledRouteRules, pathname),
+        securityHeadersConfig
       );
-      
+
       const stream = fs.createReadStream(filePath);
       stream.pipe(res);
       stream.on("error", () => {
@@ -160,9 +153,10 @@ export async function preview(): Promise<void> {
       });
     } else {
       res.statusCode = 404;
-      applyRouteRuleHeaders(
+      applyPreviewHeaders(
         res,
-        resolveRouteRuleHeaders(compiledRouteRules, pathname)
+        resolveRouteRuleHeaders(compiledRouteRules, pathname),
+        securityHeadersConfig
       );
       // The nearest prerendered not-found page (`<dir>/404.html`, written
       // from not-found.tsx), as static hosts answer an unknown path.
@@ -245,16 +239,57 @@ function normalizePathname(pathname: string): string {
   return decoded;
 }
 
-function applyRouteRuleHeaders(
+const STATIC_MIME_TYPES: Record<string, string> = {
+  ".html": "text/html; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".mjs": "text/javascript; charset=utf-8",
+  ".json": "application/json",
+  ".map": "application/json",
+  ".txt": "text/plain; charset=utf-8",
+  ".xml": "application/xml",
+  ".webmanifest": "application/manifest+json",
+  ".wasm": "application/wasm",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".gif": "image/gif",
+  ".webp": "image/webp",
+  ".avif": "image/avif",
+  ".svg": "image/svg+xml",
+  ".ico": "image/x-icon",
+  ".woff": "font/woff",
+  ".woff2": "font/woff2",
+  ".glb": "model/gltf-binary",
+  ".gltf": "model/gltf+json",
+  ".mp3": "audio/mpeg",
+  ".ogg": "audio/ogg",
+  ".mp4": "video/mp4",
+};
+
+/**
+ * The header pass `neutron start` runs: matched `routes.headers` rules are
+ * merged (the last matching rule wins per header) and set where the response
+ * has no such header yet, then the security defaults fill what is left,
+ * except headers a rule nulled for this path.
+ */
+function applyPreviewHeaders(
   response: http.ServerResponse,
-  matches: Array<{ headers: Record<string, string | null> }>
+  matches: Array<{ headers: Record<string, string | null> }>,
+  securityHeadersConfig: SecurityHeadersConfig | null
 ): void {
-  for (const match of matches) {
-    for (const [name, value] of Object.entries(match.headers || {})) {
-      // null = no such header on this path.
-      if (value !== null && !response.hasHeader(name)) {
-        response.setHeader(name, String(value));
-      }
+  const { set, suppressed } = mergeRouteRuleHeaders(matches);
+  for (const [name, value] of set) {
+    if (!response.hasHeader(name)) {
+      response.setHeader(name, value);
+    }
+  }
+  if (!securityHeadersConfig) {
+    return;
+  }
+  for (const [name, value] of Object.entries(securityHeadersConfig.defaults)) {
+    if (!suppressed.has(name.toLowerCase()) && !response.hasHeader(name)) {
+      response.setHeader(name, value);
     }
   }
 }

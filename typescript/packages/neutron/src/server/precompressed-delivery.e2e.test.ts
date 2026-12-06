@@ -40,7 +40,7 @@ async function makeApp(options: { middleware?: string; precompress?: boolean } =
   await write("dist/assets/app-abc123.js", ASSET);
   await write("dist/assets/legacy-abc123.js", ASSET.replace("data", "legacy"));
   if (options.middleware) await write("src/middleware.ts", options.middleware);
-  if (options.precompress !== false) precompressBuildOutput(path.join(root, "dist"));
+  if (options.precompress !== false) await precompressBuildOutput(path.join(root, "dist"));
   // An output from before build-time precompression: no siblings.
   await fs.rm(path.join(root, "dist/assets/legacy-abc123.js.br"), { force: true });
   await fs.rm(path.join(root, "dist/assets/legacy-abc123.js.gz"), { force: true });

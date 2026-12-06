@@ -29,7 +29,7 @@ export { handleServerActionRequest, serverActionReferrerPath } from "../core/ser
 export { SERVER_ACTION_PATH } from "../core/server-action-protocol.js";
 export { compileMounts, dispatchMounts } from "../core/mount-dispatch.js";
 export { applySecurityHeaders, resolveSecurityHeadersConfig } from "../server/http-headers.js";
-export { applyRouteRuleHeaders } from "../core/route-rules.js";
+export { applyRouteRuleHeaders, mergeRouteRuleHeaders } from "../core/route-rules.js";
 export { mutableResponse } from "../core/response.js";
 export { beginCacheMutation, encodeCacheInvalidationPath } from "../server/cache-mutation.js";
 export { installTransportPeer } from "../server/peer.js";
