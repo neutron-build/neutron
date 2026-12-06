@@ -1,10 +1,16 @@
 #!/bin/sh
 # Neutron CLI installer. Usage: curl -fsSL https://get.neutron.build | sh
 # NEUTRON_VERSION pins a release; NEUTRON_INSTALL_DIR defaults to ~/.local/bin.
+# Releases from 0.5.2 on are dual-signed (Ed25519 + ML-DSA-65). The Ed25519
+# signature is always verified. The ML-DSA-65 signature is verified whenever
+# OpenSSL supports ML-DSA-65 (OpenSSL 3.5+); with an older OpenSSL the
+# installer says so and relies on Ed25519, unless NEUTRON_REQUIRE_MLDSA=1,
+# which makes the ML-DSA-65 check mandatory.
 set -eu
 export LC_ALL=C
-# render-installer.sh provisions this pin at build time.
+# render-installer.sh provisions these pins at build time.
 release_public_key=''
+release_mldsa_public_key=''
 
 fail() { echo "neutron: ${phase:-}$*" >&2; exit 1; }
 REPO=neutron-build/neutron
@@ -29,6 +35,7 @@ else
 fi
 command -v openssl >/dev/null 2>&1 || fail "Ed25519 verification requires OpenSSL with pkeyutl Ed25519 support"
 [ -n "$release_public_key" ] || fail "installer release verification key is not provisioned"
+[ -n "$release_mldsa_public_key" ] || fail "installer ML-DSA-65 release verification key is not provisioned"
 command -v python3 >/dev/null 2>&1 || fail "release validation requires Python 3"
 task_tmp=$(mktemp -d)
 staged=
@@ -231,6 +238,10 @@ try:
         extract(*args)
     elif command == "install":
         install(*args)
+    elif command == "dual":
+        # Releases from 0.5.2 on (including their prereleases) are dual-signed.
+        parsed = parse_version(args[0])
+        sys.exit(0 if parsed is None or parsed[0] >= (0, 5, 2) else 1)
     elif parse_version(args[0]) is None:
         raise ValueError("no valid CLI release version")
 except (OSError, ValueError, EOFError) as error:
@@ -270,6 +281,25 @@ download "$base/$manifest.sig" "$task_tmp/signature" 64
 openssl pkeyutl -verify -pubin -keyform DER -inkey "$task_tmp/key.der" -rawin \
     -in "$task_tmp/manifest" -sigfile "$task_tmp/signature" >/dev/null 2>&1 ||
     fail "invalid release manifest signature or OpenSSL lacks Ed25519 verification support"
+if python3 -I "$task_tmp/validate.py" dual "$version"; then
+    download "$base/$manifest.mldsa65.sig" "$task_tmp/mldsa-signature" 3309
+    [ "$(wc -c < "$task_tmp/mldsa-signature" | awk '{print $1}')" = 3309 ] ||
+        fail "invalid release ML-DSA-65 signature size"
+    # DER SubjectPublicKeyInfo prefix for a raw 1952-byte ML-DSA-65 key.
+    {
+        printf '\060\202\007\262\060\013\006\011\140\206\110\001\145\003\004\003\022\003\202\007\241\000'
+        printf '%s' "$release_mldsa_public_key" | openssl base64 -d -A
+    } > "$task_tmp/mldsa-key.der" || fail "cannot decode the pinned ML-DSA-65 key"
+    if openssl pkey -pubin -inform DER -in "$task_tmp/mldsa-key.der" -noout >/dev/null 2>&1; then
+        openssl pkeyutl -verify -pubin -keyform DER -inkey "$task_tmp/mldsa-key.der" -rawin \
+            -in "$task_tmp/manifest" -sigfile "$task_tmp/mldsa-signature" >/dev/null 2>&1 ||
+            fail "invalid release manifest ML-DSA-65 signature"
+    elif [ "${NEUTRON_REQUIRE_MLDSA:-}" = 1 ]; then
+        fail "NEUTRON_REQUIRE_MLDSA=1 needs OpenSSL 3.5 or newer with ML-DSA-65; nothing was installed"
+    else
+        echo "neutron: note: this OpenSSL cannot verify ML-DSA-65; installing on the verified Ed25519 signature (set NEUTRON_REQUIRE_MLDSA=1 to refuse)" >&2
+    fi
+fi
 
 # Reconstruct canonical bytes, including the mandatory final LF. Validate
 # every row and select exactly the current platform and artifact name.

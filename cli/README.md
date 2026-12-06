@@ -26,9 +26,23 @@ through WSL (install and run the Linux build inside it); a native Windows
 build compiles in CI but is not released.
 
 The signed release process publishes platform archives under `cli/v*` tags
-alongside `neutron-manifest-v1.txt` and its detached Ed25519 signature. The
+alongside `neutron-manifest-v1.txt` and two detached signatures over its exact
+bytes: Ed25519 (`neutron-manifest-v1.txt.sig`) and, from v0.5.2 on, ML-DSA-65
+(`neutron-manifest-v1.txt.mldsa65.sig`, FIPS 204, pure, empty context). The
 installer needs Python 3, OpenSSL with Ed25519 support, and either `sha256sum`
 or `shasum`.
+
+Dual-signature rollout: v0.5.2 is the first dual-signed release and the first
+whose updater pins both keys. `neutron upgrade` from v0.5.2 on requires both
+signatures for any release at or above 0.5.2, rejects a present but invalid
+ML-DSA-65 signature on any release, and still accepts Ed25519-only releases
+before 0.5.2. The v0.5.1 updater checks only the Ed25519 signature and ignores
+the extra asset, so it upgrades to v0.5.2 unchanged. The installer always
+verifies Ed25519. For releases at or above 0.5.2 it downloads the ML-DSA-65
+signature and verifies it when OpenSSL supports ML-DSA-65 (3.5 or newer);
+with an older OpenSSL it prints a note and relies on Ed25519, unless
+`NEUTRON_REQUIRE_MLDSA=1` is set, which refuses to install without the
+ML-DSA-65 check.
 Once a signed CLI is installed, use `neutron upgrade`. Homebrew installations
 continue to delegate to `brew upgrade neutron`.
 
@@ -44,6 +58,13 @@ openssl pkeyutl -verify -pubin -inkey neutron-release-public.pem -rawin \
   -in neutron-manifest-v1.txt -sigfile neutron-manifest-v1.txt.sig
 ```
 
+With OpenSSL 3.5+ and the ML-DSA-65 public key in PEM format, also verify:
+
+```sh
+openssl pkeyutl -verify -pubin -inkey neutron-release-mldsa65.pem -rawin \
+  -in neutron-manifest-v1.txt -sigfile neutron-manifest-v1.txt.mldsa65.sig
+```
+
 Confirm the intended version and compare the byte count and SHA-256 of the
 downloaded `install.sh` with its row in the verified manifest before running it.
 
@@ -52,10 +73,15 @@ downloaded `install.sh` with its row in the verified manifest before running it.
 Use a dedicated Ed25519 key for each release environment. The public pin is
 standard Base64 of the raw 32-byte key. Configure `NEUTRON_RELEASE_PUBLIC_KEY`
 as a release repository variable and `NEUTRON_RELEASE_PRIVATE_KEY` as a
-restricted release secret containing the private PEM. Use a separate key for
-staging. The package script embeds the public pin in the Go executable, and
-`cli/scripts/render-installer.sh` bakes the same pin into the hosted installer.
-Both require a provisioned pin to verify releases. Rotating the pin requires
+restricted release secret containing the private PEM. The ML-DSA-65 key uses
+`NEUTRON_RELEASE_MLDSA_PUBLIC_KEY` (repository variable, standard Base64 of the
+raw 1952-byte key) and `NEUTRON_RELEASE_MLDSA_PRIVATE_KEY` (secret in the
+`cli-release` environment, limited to `cli/v*` tags, holding the Base64 of the
+32-byte FIPS 204 seed; create one with `go run ./scripts/mldsa65 keygen <file>`
+from `cli/`). Use separate keys for
+staging. The package script embeds both public pins in the Go executable, and
+`cli/scripts/render-installer.sh` bakes the same pins into the hosted installer.
+Both require provisioned pins to verify releases. Rotating the pin requires
 another independently authenticated installation.
 
 For a local signing rehearsal, keep the private key outside the checkout. With
@@ -69,18 +95,23 @@ NEUTRON_RELEASE_PUBLIC_KEY=$(
     tail -c 32 | openssl base64 -A
 )
 export NEUTRON_RELEASE_PUBLIC_KEY
+NEUTRON_RELEASE_MLDSA_PUBLIC_KEY=$(cd cli && go run ./scripts/mldsa65 keygen "$key_dir/mldsa.seed")
+export NEUTRON_RELEASE_MLDSA_PUBLIC_KEY
 version=0.9.1
 mkdir "$key_dir/artifacts"
 sh cli/scripts/package.sh "$version" "$(go env GOOS)" "$(go env GOARCH)" "$key_dir/artifacts"
 sh cli/scripts/render-installer.sh > "$key_dir/artifacts/install.sh"
-python3 cli/scripts/sign-release.py "$version" "$key_dir/artifacts" "$key_dir/release.pem"
+python3 cli/scripts/sign-release.py "$version" "$key_dir/artifacts" "$key_dir/release.pem" \
+  --mldsa-key "$key_dir/mldsa.seed"
 ```
 
 The manifest is ASCII with a final LF. After `neutron-cli-release-v1`, each
 line contains six single-space-separated fields in this order. Version, OS,
 architecture, filename, exact bytes, and lowercase SHA-256. Lines are ordered by filename.
 The installer and checksum list use `- -` for OS and architecture. The
-`.sig` file holds the raw 64-byte Ed25519 signature over the complete manifest.
+`.sig` file holds the raw 64-byte Ed25519 signature over the complete manifest,
+and the `.mldsa65.sig` file the raw 3309-byte ML-DSA-65 signature over the same
+bytes.
 
 Before publishing, verify that the release signing key matches the embedded
 pin and test the signed upgrade and the independently authenticated installer

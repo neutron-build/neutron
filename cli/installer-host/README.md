@@ -1,12 +1,12 @@
 # CLI installer endpoint
 
 `scripts/install.sh` at the repository root is the installer source.
-`prepare.sh` renders it with the release's pinned Ed25519 public key. Both
+`prepare.sh` renders it with the release's pinned Ed25519 and ML-DSA-65 public keys. Both
 macOS and Linux releases support amd64 and arm64. Windows uses the Linux
 installer inside WSL. The rendered installer verifies the signed release
 manifest and the archive size and SHA-256 before extraction.
 
-Set `NEUTRON_RELEASE_PUBLIC_KEY` to the public pin configured for the
+Set `NEUTRON_RELEASE_PUBLIC_KEY` and `NEUTRON_RELEASE_MLDSA_PUBLIC_KEY` to the public pins configured for the
 release workflow. See [CLI release signing](../README.md#release-signing).
 
 From a clean checkout of the verified release source:

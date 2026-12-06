@@ -24,14 +24,15 @@ cd "$(dirname "$0")/.."
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
-# Untagged artifact builds may leave the pin empty. The release workflow
+# Untagged artifact builds may leave the pins empty. The release workflow
 # requires it and verifies that the signing key matches before publishing.
 key=${NEUTRON_RELEASE_PUBLIC_KEY:-}
-if [ -n "$key" ]; then
+pq_key=${NEUTRON_RELEASE_MLDSA_PUBLIC_KEY:-}
+if [ -n "$key" ] || [ -n "$pq_key" ]; then
     sh scripts/render-installer.sh >/dev/null
 fi
 GOOS=$goos GOARCH=$goarch CGO_ENABLED=0 go build -trimpath \
-    -ldflags "-s -w -X github.com/neutron-build/neutron/cli/internal/selfupdate.releasePublicKey=$key -X github.com/neutron-build/neutron/cli/cmd.version=${version}" \
+    -ldflags "-s -w -X github.com/neutron-build/neutron/cli/internal/selfupdate.releasePublicKey=$key -X github.com/neutron-build/neutron/cli/internal/selfupdate.releaseMLDSAPublicKey=$pq_key -X github.com/neutron-build/neutron/cli/cmd.version=${version}" \
     -o "$tmp/neutron" .
 
 archive="neutron_${version}_${goos}_${goarch}.tar.gz"

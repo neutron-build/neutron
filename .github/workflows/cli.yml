@@ -28,12 +28,33 @@ permissions:
 
 jobs:
   installer:
-    name: Verified installer
-    runs-on: ubuntu-latest
+    name: Verified installer (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # ubuntu-latest ships OpenSSL 3.0 (no ML-DSA): exercises the
+        # Ed25519-only fallback and NEUTRON_REQUIRE_MLDSA=1 refusal. macOS
+        # uses Homebrew OpenSSL 3.5+ to exercise ML-DSA-65 verification.
+        os: [ubuntu-latest, macos-latest]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - run: python3 cli/scripts/test-install.py
-      - run: python3 cli/scripts/test-installer-host.py
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: "1.26"
+          cache-dependency-path: cli/go.sum
+      - name: Use Homebrew OpenSSL with ML-DSA
+        if: runner.os == 'macOS'
+        run: |
+          brew list openssl@3 >/dev/null 2>&1 || brew install openssl@3
+          echo "$(brew --prefix openssl@3)/bin" >> "$GITHUB_PATH"
+      - name: Installer tests
+        run: |
+          openssl version
+          python3 cli/scripts/test-install.py
+      - name: Installer host container
+        if: runner.os == 'Linux'
+        run: python3 cli/scripts/test-installer-host.py
 
   # The CLI embeds the compiled Studio frontend (//go:embed all:dist in
   # cli/internal/studio/embed.go). studio/dist is a build artifact, not
@@ -398,6 +419,7 @@ jobs:
         id: package
         env:
           NEUTRON_RELEASE_PUBLIC_KEY: ${{ vars.NEUTRON_RELEASE_PUBLIC_KEY }}
+          NEUTRON_RELEASE_MLDSA_PUBLIC_KEY: ${{ vars.NEUTRON_RELEASE_MLDSA_PUBLIC_KEY }}
           CLI_VERSION: ${{ steps.version.outputs.version }}
         run: |
           sh cli/scripts/render-installer.sh >/dev/null
@@ -420,8 +442,15 @@ jobs:
     needs: build
     if: startsWith(github.ref, 'refs/tags/cli/v')
     runs-on: ubuntu-latest
+    # The ML-DSA-65 signing seed lives in this environment, restricted to
+    # cli/v* tags.
+    environment: cli-release
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: "1.26"
+          cache-dependency-path: cli/go.sum
       - name: Download all artifacts
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
@@ -432,6 +461,7 @@ jobs:
       - name: Include the pinned installer
         env:
           NEUTRON_RELEASE_PUBLIC_KEY: ${{ vars.NEUTRON_RELEASE_PUBLIC_KEY }}
+          NEUTRON_RELEASE_MLDSA_PUBLIC_KEY: ${{ vars.NEUTRON_RELEASE_MLDSA_PUBLIC_KEY }}
         run: sh cli/scripts/render-installer.sh > artifacts/install.sh
 
       - name: Generate checksums
@@ -448,15 +478,20 @@ jobs:
         env:
           NEUTRON_RELEASE_PUBLIC_KEY: ${{ vars.NEUTRON_RELEASE_PUBLIC_KEY }}
           NEUTRON_RELEASE_PRIVATE_KEY: ${{ secrets.NEUTRON_RELEASE_PRIVATE_KEY }}
+          NEUTRON_RELEASE_MLDSA_PUBLIC_KEY: ${{ vars.NEUTRON_RELEASE_MLDSA_PUBLIC_KEY }}
+          NEUTRON_RELEASE_MLDSA_PRIVATE_KEY: ${{ secrets.NEUTRON_RELEASE_MLDSA_PRIVATE_KEY }}
           CLI_VERSION: ${{ steps.version.outputs.version }}
         run: |
           test -n "$NEUTRON_RELEASE_PRIVATE_KEY"
+          test -n "$NEUTRON_RELEASE_MLDSA_PRIVATE_KEY"
           umask 077
           key=$(mktemp)
-          trap 'rm -f "$key"' EXIT
+          pq_key=$(mktemp)
+          trap 'rm -f "$key" "$pq_key"' EXIT
           printf '%s\n' "$NEUTRON_RELEASE_PRIVATE_KEY" > "$key"
-          unset NEUTRON_RELEASE_PRIVATE_KEY
-          python3 cli/scripts/sign-release.py "$CLI_VERSION" artifacts "$key"
+          printf '%s\n' "$NEUTRON_RELEASE_MLDSA_PRIVATE_KEY" > "$pq_key"
+          unset NEUTRON_RELEASE_PRIVATE_KEY NEUTRON_RELEASE_MLDSA_PRIVATE_KEY
+          python3 cli/scripts/sign-release.py "$CLI_VERSION" artifacts "$key" --mldsa-key "$pq_key"
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
@@ -469,6 +504,7 @@ jobs:
             artifacts/install.sh
             artifacts/neutron-manifest-v1.txt
             artifacts/neutron-manifest-v1.txt.sig
+            artifacts/neutron-manifest-v1.txt.mldsa65.sig
           fail_on_unmatched_files: true
           body: |
             ## Neutron CLI v${{ steps.version.outputs.version }}
@@ -478,11 +514,15 @@ jobs:
             ### Install
 
             Obtain the pinned installer through an independently authenticated
-            channel. It requires OpenSSL with Ed25519 support. Existing v0.5.0
+            channel. It requires OpenSSL with Ed25519 support and verifies the
+            ML-DSA-65 signature too when OpenSSL supports it (3.5+; set
+            `NEUTRON_REQUIRE_MLDSA=1` to make that mandatory). Existing v0.5.0
             installs must use that bootstrap path to establish release trust.
 
-            The Ed25519 signature covers `neutron-manifest-v1.txt`, which binds
-            each archive, the installer, and the checksum list to this version.
+            `neutron-manifest-v1.txt` binds each archive, the installer, and the
+            checksum list to this version. It is dual-signed: Ed25519
+            (`.sig`) and ML-DSA-65 (`.mldsa65.sig`, FIPS 204, empty context).
+            `neutron upgrade` from v0.5.2 on requires both.
 
             ### Platforms
 
