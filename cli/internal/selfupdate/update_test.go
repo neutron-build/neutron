@@ -6,10 +6,10 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
-	"crypto/ed25519"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -297,13 +297,12 @@ func useFixtureVersionReader(t *testing.T) {
 
 func TestSignedUpgrade(t *testing.T) {
 	useFixtureVersionReader(t)
-	pub, key, err := ed25519.GenerateKey(nil)
-	must(t, err)
-	_, wrongKey, err := ed25519.GenerateKey(nil)
-	must(t, err)
+	signer := newTestSigner(t)
+	wrong := newTestSigner(t)
 	for _, problem := range []string{"valid", "unsigned", "missing signature response", "bad signature",
 		"wrong key", "tampered manifest", "noncanonical", "tampered archive", "wrong version",
-		"wrong platform", "wrong filename", "wrong size", "downgrade", "stable to prerelease"} {
+		"wrong platform", "wrong filename", "wrong size", "downgrade", "stable to prerelease",
+		"missing mldsa", "missing mldsa response", "bad mldsa", "wrong mldsa key", "short mldsa"} {
 		t.Run(problem, func(t *testing.T) {
 			version, current, platform := "1.2.3", "1.2.2", "linux"
 			if problem == "downgrade" {
@@ -333,12 +332,18 @@ func TestSignedUpgrade(t *testing.T) {
 			if problem == "noncanonical" {
 				manifest = append(manifest, '\n')
 			}
-			signature := ed25519.Sign(key, manifest)
+			signature, pqSignature := signer.sign(manifest)
 			switch problem {
 			case "wrong key":
-				signature = ed25519.Sign(wrongKey, manifest)
+				signature, _ = wrong.sign(manifest)
+			case "wrong mldsa key":
+				_, pqSignature = wrong.sign(manifest)
 			case "bad signature":
 				signature[0] ^= 1
+			case "bad mldsa":
+				pqSignature[len(pqSignature)/2] ^= 1
+			case "short mldsa":
+				pqSignature = pqSignature[:len(pqSignature)-1]
 			case "tampered manifest":
 				manifest[0] ^= 1
 			case "tampered archive":
@@ -356,6 +361,12 @@ func TestSignedUpgrade(t *testing.T) {
 						return
 					}
 					w.Write(signature)
+				case "/" + mldsaSignatureName:
+					if problem == "missing mldsa response" {
+						http.NotFound(w, r)
+						return
+					}
+					w.Write(pqSignature)
 				case "/" + asset:
 					switch problem {
 					case "valid", "wrong size", "tampered archive":
@@ -376,6 +387,9 @@ func TestSignedUpgrade(t *testing.T) {
 			if problem != "unsigned" {
 				release.Assets = append(release.Assets, Asset{signatureName, srv.URL + "/" + signatureName})
 			}
+			if problem != "missing mldsa" {
+				release.Assets = append(release.Assets, Asset{mldsaSignatureName, srv.URL + "/" + mldsaSignatureName})
+			}
 			execPath := filepath.Join(t.TempDir(), "neutron")
 			oldBin := fmt.Sprintf("neutron version %s\n", current)
 			if problem == "non-semver current" {
@@ -384,7 +398,7 @@ func TestSignedUpgrade(t *testing.T) {
 			must(t, os.WriteFile(execPath, []byte(oldBin), 0755))
 			expected, err := snapshotExecutable(context.Background(), execPath)
 			must(t, err)
-			err = localReleaseClient(srv).downloadAndReplace(context.Background(), &release, current, pub, "linux", "amd64", expected)
+			err = localReleaseClient(srv).downloadAndReplace(context.Background(), &release, current, signer.keys(), "linux", "amd64", expected)
 			want := oldBin
 			if problem == "valid" {
 				must(t, err)
@@ -646,8 +660,7 @@ func TestReleaseDiscoveryPagination(t *testing.T) {
 
 func TestDelayedUpgradeCannotDowngrade(t *testing.T) {
 	useFixtureVersionReader(t)
-	pub, key, err := ed25519.GenerateKey(nil)
-	must(t, err)
+	signer := newTestSigner(t)
 	v2Downloading, finishV2 := make(chan struct{}), make(chan struct{})
 	v2, v3 := "2.0.0", "3.0.0"
 	files := make(map[string][]byte)
@@ -662,7 +675,7 @@ func TestDelayedUpgradeCannotDowngrade(t *testing.T) {
 		manifest := []byte(fmt.Sprintf("%s\n%s linux amd64 %s %d %x\n",
 			manifestHeader, version, asset, len(archive), sha256.Sum256(archive)))
 		files[prefix+manifestName] = manifest
-		files[prefix+signatureName] = ed25519.Sign(key, manifest)
+		files[prefix+signatureName], files[prefix+mldsaSignatureName] = signer.sign(manifest)
 		files[prefix+asset] = archive
 		releases[version] = &Release{TagName: "cli/v" + version}
 	}
@@ -680,7 +693,7 @@ func TestDelayedUpgradeCannotDowngrade(t *testing.T) {
 	defer srv.Close()
 	for version, release := range releases {
 		asset, _ := archiveName(version, "linux", "amd64")
-		for _, name := range []string{manifestName, signatureName, asset} {
+		for _, name := range []string{manifestName, signatureName, mldsaSignatureName, asset} {
 			release.Assets = append(release.Assets, Asset{name, srv.URL + "/" + version + "/" + name})
 		}
 	}
@@ -700,7 +713,8 @@ func TestDelayedUpgradeCannotDowngrade(t *testing.T) {
 		"NEUTRON_TEST_UPDATE_RELEASE="+string(config),
 		"NEUTRON_TEST_UPDATE_HOST="+srv.URL,
 		"NEUTRON_TEST_UPDATE_CERT="+hex.EncodeToString(srv.Certificate().Raw),
-		"NEUTRON_TEST_UPDATE_KEY="+hex.EncodeToString(pub),
+		"NEUTRON_TEST_UPDATE_KEY="+hex.EncodeToString(signer.edPub),
+		"NEUTRON_TEST_UPDATE_MLDSA_KEY="+hex.EncodeToString(signer.pqPubBytes()),
 	)
 	var output bytes.Buffer
 	child.Stdout, child.Stderr = &output, &output
@@ -716,7 +730,7 @@ func TestDelayedUpgradeCannotDowngrade(t *testing.T) {
 	}
 	originalV3, err := snapshotExecutable(ctx, path)
 	must(t, err)
-	err = client.downloadAndReplace(ctx, releases[v3], "1.0.0", pub, "linux", "amd64", originalV3)
+	err = client.downloadAndReplace(ctx, releases[v3], "1.0.0", signer.keys(), "linux", "amd64", originalV3)
 	close(finishV2)
 	must(t, err)
 	if err := <-v2Result; err != nil {
@@ -748,9 +762,13 @@ func TestDelayedUpgradeProcess(t *testing.T) {
 	})
 	pub, err := hex.DecodeString(os.Getenv("NEUTRON_TEST_UPDATE_KEY"))
 	must(t, err)
+	pqRaw, err := hex.DecodeString(os.Getenv("NEUTRON_TEST_UPDATE_MLDSA_KEY"))
+	must(t, err)
+	keys, err := parseReleaseKeys(base64.StdEncoding.EncodeToString(pub), base64.StdEncoding.EncodeToString(pqRaw))
+	must(t, err)
 	expected, err := snapshotExecutable(context.Background(), os.Getenv("NEUTRON_TEST_UPDATE_PATH"))
 	must(t, err)
-	err = client.downloadAndReplace(context.Background(), &release, "1.0.0", pub, "linux", "amd64", expected)
+	err = client.downloadAndReplace(context.Background(), &release, "1.0.0", keys, "linux", "amd64", expected)
 	if err == nil || !strings.Contains(err.Error(), "installed executable changed") {
 		t.Fatalf("expected superseded v2 upgrade to abort, got %v", err)
 	}
@@ -758,8 +776,7 @@ func TestDelayedUpgradeProcess(t *testing.T) {
 
 func TestDelayedUpgradeSupersededBeforeSnapshot(t *testing.T) {
 	useFixtureVersionReader(t)
-	pub, key, err := ed25519.GenerateKey(nil)
-	must(t, err)
+	signer := newTestSigner(t)
 	v2 := "2.0.0"
 	asset, _ := archiveName(v2, "linux", "amd64")
 	v2Bin := []byte("neutron version 2.0.0\n")
@@ -767,7 +784,7 @@ func TestDelayedUpgradeSupersededBeforeSnapshot(t *testing.T) {
 	archive := tarFixture(t, "neutron", tar.TypeReg, v2Bin)
 	manifest := []byte(fmt.Sprintf("%s\n%s linux amd64 %s %d %x\n",
 		manifestHeader, v2, asset, len(archive), sha256.Sum256(archive)))
-	sig := ed25519.Sign(key, manifest)
+	sig, pqSig := signer.sign(manifest)
 	archiveFetched := false
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -775,6 +792,8 @@ func TestDelayedUpgradeSupersededBeforeSnapshot(t *testing.T) {
 			w.Write(manifest)
 		case "/" + signatureName:
 			w.Write(sig)
+		case "/" + mldsaSignatureName:
+			w.Write(pqSig)
 		case "/" + asset:
 			archiveFetched = true
 			w.Write(archive)
@@ -788,6 +807,7 @@ func TestDelayedUpgradeSupersededBeforeSnapshot(t *testing.T) {
 		Assets: []Asset{
 			{manifestName, srv.URL + "/" + manifestName},
 			{signatureName, srv.URL + "/" + signatureName},
+			{mldsaSignatureName, srv.URL + "/" + mldsaSignatureName},
 			{asset, srv.URL + "/" + asset},
 		},
 	}
@@ -804,7 +824,7 @@ func TestDelayedUpgradeSupersededBeforeSnapshot(t *testing.T) {
 
 	// 1. downloadAndReplace must reject v2 against the installed v3 binary
 	// even though the caller reports running version 1.0.0.
-	err = localReleaseClient(srv).downloadAndReplace(context.Background(), release, "1.0.0", pub, "linux", "amd64", expected)
+	err = localReleaseClient(srv).downloadAndReplace(context.Background(), release, "1.0.0", signer.keys(), "linux", "amd64", expected)
 	if err == nil || !strings.Contains(err.Error(), "supersedes candidate") {
 		t.Fatalf("expected pre-snapshot v3 to reject v2, got %v", err)
 	}

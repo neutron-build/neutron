@@ -8,4 +8,4 @@ trap 'rm -f "$tmp"' EXIT
 sh "$host_dir/../scripts/render-installer.sh" > "$tmp"
 chmod 644 "$tmp"
 mv -f "$tmp" "$host_dir/dist/install.sh"
-echo "Prepared get.neutron.build/install.sh with the pinned Ed25519 release key"
+echo "Prepared get.neutron.build/install.sh with the pinned Ed25519 and ML-DSA-65 release keys"

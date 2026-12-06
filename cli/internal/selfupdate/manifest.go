@@ -15,17 +15,90 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
 )
 
 // Supplied at build time by package.sh. The installed executable pins this
-// raw Ed25519 public key. Local builds without a provisioned pin fail closed.
-var releasePublicKey string
+// raw Ed25519 public key and this raw ML-DSA-65 (FIPS 204) public key, both
+// standard Base64. Local builds without provisioned pins fail closed.
+var (
+	releasePublicKey      string
+	releaseMLDSAPublicKey string
+)
 
 const (
 	manifestName   = "neutron-manifest-v1.txt"
 	signatureName  = manifestName + ".sig"
 	manifestHeader = "neutron-cli-release-v1"
+	// The ML-DSA-65 co-signature is a separate asset over the same manifest
+	// bytes (pure ML-DSA, empty context), so v0.5.1 verifiers, which only
+	// fetch the Ed25519 signature and reject unknown manifest rows, still
+	// accept dual-signed releases.
+	mldsaSignatureName = manifestName + ".mldsa65.sig"
 )
+
+// dualSignatureFloor is the first release that is dual-signed. Releases at or
+// above it (including its prereleases) must carry a valid ML-DSA-65 signature
+// in addition to the Ed25519 one. Older releases were Ed25519-only and are
+// still accepted with Ed25519 alone.
+var dualSignatureFloor = [3]uint64{0, 5, 2}
+
+// releaseKeys are the pinned release verification keys.
+type releaseKeys struct {
+	ed25519 ed25519.PublicKey
+	mldsa   *mldsa65.PublicKey
+}
+
+func parseReleaseKeys(edKey, pqKey string) (releaseKeys, error) {
+	ed, err := base64.StdEncoding.Strict().DecodeString(edKey)
+	if err != nil || len(ed) != ed25519.PublicKeySize {
+		return releaseKeys{}, fmt.Errorf("CLI release verification key is not provisioned")
+	}
+	raw, err := base64.StdEncoding.Strict().DecodeString(pqKey)
+	if err != nil || len(raw) != mldsa65.PublicKeySize {
+		return releaseKeys{}, fmt.Errorf("CLI ML-DSA-65 release verification key is not provisioned")
+	}
+	var pk mldsa65.PublicKey
+	if err := pk.UnmarshalBinary(raw); err != nil {
+		return releaseKeys{}, fmt.Errorf("CLI ML-DSA-65 release verification key is invalid")
+	}
+	return releaseKeys{ed25519: ed, mldsa: &pk}, nil
+}
+
+// requiresDualSignature reports whether a release version must be dual-signed.
+func requiresDualSignature(version string) bool {
+	v, ok := parseReleaseVersion(version)
+	if !ok {
+		return true
+	}
+	core := [3]uint64{v.major, v.minor, v.patch}
+	for i := range core {
+		if core[i] != dualSignatureFloor[i] {
+			return core[i] > dualSignatureFloor[i]
+		}
+	}
+	return true
+}
+
+// verifySignatures authenticates the manifest bytes. The Ed25519 signature is
+// always required. The ML-DSA-65 signature is required for dual-signed
+// releases and, whenever it is present, must also be valid: both must verify.
+func verifySignatures(body, edSig, pqSig []byte, keys releaseKeys, version string) error {
+	if len(keys.ed25519) != ed25519.PublicKeySize || !ed25519.Verify(keys.ed25519, body, edSig) {
+		return fmt.Errorf("invalid release manifest signature")
+	}
+	if pqSig == nil {
+		if requiresDualSignature(version) {
+			return fmt.Errorf("release %s is missing its ML-DSA-65 manifest signature", version)
+		}
+		return nil
+	}
+	if keys.mldsa == nil || len(pqSig) != mldsa65.SignatureSize || !mldsa65.Verify(keys.mldsa, body, nil, pqSig) {
+		return fmt.Errorf("invalid release manifest ML-DSA-65 signature")
+	}
+	return nil
+}
 
 var (
 	versionPattern = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*)?(\+[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*)?$`)
@@ -49,9 +122,9 @@ type manifestAsset struct {
 	hash string
 }
 
-func verifyManifest(body, signature []byte, key ed25519.PublicKey, version, targetOS, targetArch string) (manifestAsset, error) {
-	if len(key) != ed25519.PublicKeySize || !ed25519.Verify(key, body, signature) {
-		return manifestAsset{}, fmt.Errorf("invalid release manifest signature")
+func verifyManifest(body, signature, pqSignature []byte, keys releaseKeys, version, targetOS, targetArch string) (manifestAsset, error) {
+	if err := verifySignatures(body, signature, pqSignature, keys, version); err != nil {
+		return manifestAsset{}, err
 	}
 
 	// Each row is six single-space-separated ASCII fields. Rows are
@@ -96,14 +169,14 @@ func verifyManifest(body, signature []byte, key ed25519.PublicKey, version, targ
 
 // DownloadAndReplace authenticates the selected release and installs its binary.
 func DownloadAndReplace(ctx context.Context, release *Release, currentVersion string, expected InstalledExecutable) error {
-	key, err := base64.StdEncoding.Strict().DecodeString(releasePublicKey)
-	if err != nil || len(key) != ed25519.PublicKeySize {
-		return fmt.Errorf("CLI release verification key is not provisioned")
+	keys, err := parseReleaseKeys(releasePublicKey, releaseMLDSAPublicKey)
+	if err != nil {
+		return err
 	}
-	return githubClient.downloadAndReplace(ctx, release, currentVersion, key, runtime.GOOS, runtime.GOARCH, expected)
+	return githubClient.downloadAndReplace(ctx, release, currentVersion, keys, runtime.GOOS, runtime.GOARCH, expected)
 }
 
-func (c releaseClient) downloadAndReplace(ctx context.Context, release *Release, currentVersion string, key ed25519.PublicKey, goos, arch string, expected InstalledExecutable) error {
+func (c releaseClient) downloadAndReplace(ctx context.Context, release *Release, currentVersion string, keys releaseKeys, goos, arch string, expected InstalledExecutable) error {
 	version := extractVersion(release.TagName)
 	current, currentValid := parseSemverVersion(normalizeVersion(currentVersion))
 	candidate, valid := eligibleRelease(release, len(current.prerelease) > 0)
@@ -122,7 +195,7 @@ func (c releaseClient) downloadAndReplace(ctx context.Context, release *Release,
 	assets := make(map[string]string)
 	for _, asset := range release.Assets {
 		switch asset.Name {
-		case name, manifestName, signatureName:
+		case name, manifestName, signatureName, mldsaSignatureName:
 			if _, exists := assets[asset.Name]; exists {
 				return fmt.Errorf("duplicate release asset %q", asset.Name)
 			}
@@ -141,7 +214,23 @@ func (c releaseClient) downloadAndReplace(ctx context.Context, release *Release,
 	if _, err := c.fetch(ctx, assets[signatureName], &sig, ed25519.SignatureSize, 30*time.Second); err != nil {
 		return fmt.Errorf("download release signature: %w", err)
 	}
-	metadata, err := verifyManifest(body.Bytes(), sig.Bytes(), key, version, goos, arch)
+	// A dual-signed release must publish the ML-DSA-65 signature. An older
+	// Ed25519-only release has none; one that does publish it must verify.
+	var pqSig []byte
+	if assets[mldsaSignatureName] != "" || requiresDualSignature(version) {
+		if assets[mldsaSignatureName] == "" {
+			return fmt.Errorf("release is missing %s", mldsaSignatureName)
+		}
+		var pq bytes.Buffer
+		if _, err := c.fetch(ctx, assets[mldsaSignatureName], &pq, mldsa65.SignatureSize, 30*time.Second); err != nil {
+			return fmt.Errorf("download release ML-DSA-65 signature: %w", err)
+		}
+		pqSig = pq.Bytes()
+		if pqSig == nil {
+			pqSig = []byte{}
+		}
+	}
+	metadata, err := verifyManifest(body.Bytes(), sig.Bytes(), pqSig, keys, version, goos, arch)
 	if err != nil {
 		return err
 	}

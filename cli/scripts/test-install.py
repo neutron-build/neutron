@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the POSIX installer against real HTTPS fixtures and Ed25519 signatures."""
+"""Run the POSIX installer against real HTTPS fixtures and Ed25519 + ML-DSA-65 signatures."""
 import base64
 from contextlib import contextmanager
 import fcntl
@@ -27,6 +27,18 @@ PAYLOAD = b"#!/bin/sh\necho neutron cli 0.9.1\n"
 
 def openssl(*args):
     return subprocess.check_output(["openssl", *map(str, args)], stderr=subprocess.DEVNULL)
+
+
+def openssl_has_mldsa():
+    try:
+        with tempfile.TemporaryDirectory() as temp:
+            openssl("genpkey", "-algorithm", "ML-DSA-65", "-out", Path(temp) / "k.pem")
+        return True
+    except subprocess.CalledProcessError:
+        return False
+
+
+OPENSSL_MLDSA = openssl_has_mldsa()
 
 
 def generate_key(path):
@@ -89,15 +101,22 @@ class InstallerTests(unittest.TestCase):
         cls.other = cls.root / "other.pem"
         cls.public = generate_key(cls.key)
         cls.other_public = generate_key(cls.other)
+        cls.tool = cls.root / "mldsa65"
+        subprocess.run(["go", "build", "-o", cls.tool, "./scripts/mldsa65"], cwd=ROOT / "cli", check=True)
+        os.environ["NEUTRON_MLDSA65_TOOL"] = str(cls.tool)
+        cls.pq_key, cls.pq_other = cls.root / "mldsa.seed", cls.root / "mldsa-other.seed"
+        cls.pq_public = subprocess.check_output([cls.tool, "keygen", cls.pq_key], text=True).strip()
+        cls.pq_other_public = subprocess.check_output([cls.tool, "keygen", cls.pq_other], text=True).strip()
         openssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
                 "-subj", "/CN=github.com", "-addext",
                 "subjectAltName=DNS:github.com,DNS:api.github.com,DNS:release-assets.githubusercontent.com",
                 "-out", cls.root / "tls.crt", "-keyout", cls.root / "tls.key")
 
-    def run_case(self, problem=None, system="Linux", machine="x86_64", pinned=True, hash_tool="sha256sum", version=VERSION, pin=None, listing_body=None, hold_lock=False):
+    def run_case(self, problem=None, system="Linux", machine="x86_64", pinned=True, hash_tool="sha256sum", version=VERSION, pin=None, listing_body=None, hold_lock=False, require_mldsa=False, expect_ok=None):
         with tempfile.TemporaryDirectory(dir=self.root) as temp:
             tmp = Path(temp)
-            env = dict(os.environ, NEUTRON_RELEASE_PUBLIC_KEY=self.public)
+            env = dict(os.environ, NEUTRON_RELEASE_PUBLIC_KEY=self.public,
+                       NEUTRON_RELEASE_MLDSA_PUBLIC_KEY=self.pq_public)
             script = tmp / "install.sh"
             script.write_bytes(subprocess.check_output(
                 ["sh", ROOT / "cli/scripts/render-installer.sh"], env=env))
@@ -131,9 +150,12 @@ class InstallerTests(unittest.TestCase):
             (artifacts / archive).write_bytes(gzip.compress(raw))
             signer = self.other if problem == "wrong key" else self.key
             public = self.other_public if signer == self.other else self.public
+            pq_signer = self.pq_other if problem == "wrong mldsa key" else self.pq_key
+            pq_public = self.pq_other_public if pq_signer == self.pq_other else self.pq_public
             subprocess.run([sys.executable, ROOT / "cli/scripts/sign-release.py",
-                            version, artifacts, signer],
-                           env=dict(env, NEUTRON_RELEASE_PUBLIC_KEY=public), check=True)
+                            version, artifacts, signer, "--mldsa-key", pq_signer],
+                           env=dict(env, NEUTRON_RELEASE_PUBLIC_KEY=public,
+                                    NEUTRON_RELEASE_MLDSA_PUBLIC_KEY=pq_public), check=True)
             path = f"/neutron-build/neutron/releases/download/cli/v{version}/"
             files = {path + entry.name: entry.read_bytes() for entry in artifacts.iterdir()}
             listing = "/repos/neutron-build/neutron/releases"
@@ -160,6 +182,14 @@ class InstallerTests(unittest.TestCase):
             files["/binary"] = files.pop(path + archive)
             if problem == "missing sig":
                 del files[path + MANIFEST + ".sig"]
+            if problem == "missing mldsa sig":
+                del files[path + MANIFEST + ".mldsa65.sig"]
+            if problem == "bad mldsa sig":
+                sig = bytearray(files[path + MANIFEST + ".mldsa65.sig"])
+                sig[100] ^= 1
+                files[path + MANIFEST + ".mldsa65.sig"] = bytes(sig)
+            if problem == "short mldsa sig":
+                files[path + MANIFEST + ".mldsa65.sig"] = files[path + MANIFEST + ".mldsa65.sig"][:-1]
             if problem == "bad sig":
                 files[path + MANIFEST + ".sig"] = b"x" * 64
             if problem == "tampered manifest":
@@ -172,6 +202,9 @@ class InstallerTests(unittest.TestCase):
                 openssl("pkeyutl", "-sign", "-rawin", "-inkey", self.key,
                         "-in", manifest, "-out", sig)
                 files[path + MANIFEST + ".sig"] = sig.read_bytes()
+                pq_sig = artifacts / (MANIFEST + ".mldsa65.sig")
+                subprocess.run([self.tool, "sign", self.pq_key, manifest, pq_sig], check=True)
+                files[path + MANIFEST + ".mldsa65.sig"] = pq_sig.read_bytes()
             if problem == "tampered archive":
                 files["/binary"] = b"x" + files["/binary"][1:]
             if problem == "wrong size":
@@ -213,10 +246,13 @@ class InstallerTests(unittest.TestCase):
                 install_dir_env = f"{link_sub}/.."
             else:
                 (dest / "neutron").write_bytes(b"old")
+            if require_mldsa:
+                env["NEUTRON_REQUIRE_MLDSA"] = "1"
             env.update(PATH=str(commands), NEUTRON_INSTALL_DIR=install_dir_env, NEUTRON_VERSION=pin if pin is not None else (version if pinned else ""))
             # The installed script receives no runtime trust override, even
             # when a different key is present in the environment.
             env["NEUTRON_RELEASE_PUBLIC_KEY"] = self.other_public
+            env["NEUTRON_RELEASE_MLDSA_PUBLIC_KEY"] = self.pq_other_public
             with fixture_server(self.root, files, redirects, links) as port:
                 mappings = " ".join(
                     f"--connect-to {host}:443:127.0.0.1:{port}" for host in
@@ -254,7 +290,10 @@ class InstallerTests(unittest.TestCase):
                     result = subprocess.CompletedProcess(proc.args, proc.returncode, stdout, stderr)
                 else:
                     result = subprocess.run(["/bin/sh", script], env=env, capture_output=True, text=True, timeout=15)
-            if problem in (None, "nul type", "symlink parent dotdot") and hash_tool and listing_body is None:
+            success = problem in (None, "nul type", "symlink parent dotdot") and hash_tool and listing_body is None
+            if expect_ok is not None:
+                success = expect_ok
+            if success:
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual((dest / "neutron").read_bytes(), PAYLOAD)
                 self.assertTrue((dest / "neutron").stat().st_mode & 0o111)
@@ -287,6 +326,37 @@ class InstallerTests(unittest.TestCase):
 
     def test_missing_signature(self):
         self.assertIn("release download failed", self.run_case("missing sig"))
+
+    def test_missing_mldsa_signature(self):
+        self.assertIn("release download failed", self.run_case("missing mldsa sig"))
+
+    def test_short_mldsa_signature(self):
+        self.assertIn("invalid release ML-DSA-65 signature size", self.run_case("short mldsa sig"))
+
+    def test_invalid_mldsa_signature(self):
+        for problem in ("bad mldsa sig", "wrong mldsa key"):
+            with self.subTest(problem=problem):
+                if OPENSSL_MLDSA:
+                    self.assertIn("invalid release manifest ML-DSA-65 signature", self.run_case(problem))
+                else:
+                    # Without ML-DSA support the installer relies on Ed25519,
+                    # says so, and refuses only when ML-DSA is required.
+                    self.assertIn("cannot verify ML-DSA-65", self.run_case(problem, expect_ok=True))
+                    self.assertIn("NEUTRON_REQUIRE_MLDSA=1 needs OpenSSL",
+                                  self.run_case(problem, require_mldsa=True))
+
+    def test_required_mldsa(self):
+        if OPENSSL_MLDSA:
+            self.assertNotIn("cannot verify ML-DSA-65", self.run_case(require_mldsa=True))
+        else:
+            self.assertIn("NEUTRON_REQUIRE_MLDSA=1 needs OpenSSL", self.run_case(require_mldsa=True, expect_ok=False))
+
+    def test_legacy_ed25519_only_release(self):
+        # 0.5.1 and older were Ed25519-only; pinning one still installs.
+        self.run_case("missing mldsa sig", version="0.5.1", expect_ok=True)
+
+    def test_dual_prerelease_needs_mldsa(self):
+        self.assertIn("release download failed", self.run_case("missing mldsa sig", version="0.5.2-rc.1"))
 
     def test_bad_signature(self):
         self.assertIn("invalid release manifest signature", self.run_case("bad sig"))
