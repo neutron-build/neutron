@@ -109,34 +109,61 @@ stale entry (T0.3) in exactly that spot would be trusted.
   - all 107 tables had identical counts across four boots;
   - the counts matched live production except for rows ingested in the
     meantime.
-- Not done: the scratch-copy restart test on infra-home with a published image.
+- Infra-home scratch-copy restart test: done 2026-12-07 with a local build
+  (see Production state).
 
-## Production state (unchanged by this work)
+## Production state (switched to this branch, 2026-12-07)
 
-- `observe-nucleus` on infra-home runs `ghcr.io/neutron-build/nucleus:v1.3.0`.
-  The data is a bind mount at
-  `/deployments/observe/accessories/nucleus/nucleus-data`.
-- `nucleus.db` is format 2 with one overflow page (page 607) and the damage in
-  place.
-- The daily restart (cron 11:17 UTC) runs `/usr/local/bin/observe-nucleus-restart`.
-  - It snapshots `_neutron_migrations` and re-seeds it after the restart.
-  - The plain cron line it replaced is in
-    `/root/crontab.before-observe-ledger-20261206T034820Z`.
-  - The restart exists as a stopgap for RSS growth (Teploy
-    `_internal/UPSTREAM_BUGS.md`). On 2026-12-06 RSS was about 1.1 GB, flat
-    after 12 h of uptime, with a 3.3 GB high-water mark. One window is too
-    little to call the growth gone.
-- Heap-stored tables, which lose their rows on every restart:
-  - `events_pre028`, `events_recent_pre028`: 0 rows now.
-  - `_neutron_migrations` (re-seeded by the wrapper), `_neutron_migration_lock`.
-  - **Also `events` and `events_recent`.** Both are declared mergetree but
-    have no `columnar_engines/` directory, so their rows live in the heap.
-    Live data is lost daily (8-9 rows at the time of writing).
-- Rows dropped by earlier restarts were not freed. They sit in about 50
-  unreferenced heap chains in `nucleus.db`, in pairs of the same size per day,
-  which matches `events` and `events_recent`. They are probably recoverable
-  with an offline reader. Nobody has tried yet.
-- A PQ-encrypted R2 backup exists (teploy accessory backup, 2026-12-06 02:37Z).
+Observe's Nucleus runs a one-off build of this branch. It is not a release.
+
+- Image: `100.108.123.49:49152/tyler/nucleus-local:1.3.0-ne31-5664de84`
+  (digest `sha256:5f079807...7250a51`, `nucleus/Dockerfile` at `5664de84`,
+  reports 1.4.0). It was built on infra-home and pushed only to the private
+  Forgejo registry. Nothing went to ghcr.io and no release tag exists.
+- Switched 2026-12-07 01:26Z with
+  `teploy accessory upgrade nucleus <image> -d home --no-backup`. Downtime was
+  about 25 s. The image is pinned in teploy-observe's gitignored
+  `teploy.home.yml` overlay, so a later `teploy deploy -d home` keeps it. The
+  public `teploy.yml` still names v1.3.0, but its `server:` is a placeholder.
+- The first start logged `NE-31 repair: rebuilt the format-v2 table directory
+  (107 entries, 1 overflow page(s)); entries rebuilt from the catalog:
+  [audit_events (first page 4294967295)]`. `audit_events` is mergetree, so an
+  empty heap entry is correct. `nucleus.db` is now format 3.
+  **v1.3.0 must never open this store again.**
+- Rehearsal first ran offline on a crash-consistent copy (`--network none`).
+  All 107 tables had identical counts across 4 boots, and a row written after
+  the repair survived a restart.
+- Production after the switch: 3 boots, all 107 tables identical apart from
+  ingest. `_neutron_migrations` has 67 rows, max version 70. Observe
+  `/healthz` returns 200 with `status: ok`, and logs keep ingesting.
+- Backups taken before the switch:
+  - R2 `infra-home/observe/accessories/nucleus/20261207-012511-7cee931729795d54`;
+  - a crash-consistent copy (under 1 s `docker pause`) in
+    `/var/backups/observe-nucleus/pre-ne31-20261207T012622Z/` (mode 700,
+    format 2, for v1.3.0).
+  - Rollback means restoring that copy and v1.3.0 together.
+- Recovery of rows lost by earlier restarts:
+  - An offline reader walked every unreferenced heap chain in the pre-switch
+    copy. 27 chain pairs decoded strictly (exact byte length, valid UTF-8 and
+    JSON, plausible timestamps) against the catalog schemas:
+    - `events`: 1197 rows (2026-10-08 to 12-06);
+    - `events_recent`: 730 rows.
+  - `event_id` was unique across all chains, with no conflicting duplicates.
+  - Re-inserted after deduping against live rows, limited to rows inside
+    Observe's retention: 687 `events` (30 d) and 246 `events_recent` (7 d).
+    Each row read back field-identical, first on a scratch copy and then in
+    production, and survived a restart. Totals are now 694 and 253.
+  - The remaining 503/477 older rows are past retention and were not inserted.
+    They are kept as JSONL, with the reader (`tools/salvage.py`), in the
+    backup directory above.
+  - Hourly rollups for windows that a restart emptied were not rebuilt.
+    Daily rollups recompute the last 2-3 days on their own.
+- The daily restart wrapper `/usr/local/bin/observe-nucleus-restart` (cron
+  11:17 UTC) stays in place. Its ledger re-seed only fires on an empty ledger,
+  so it is now a no-op. The restart itself remains the RSS-growth stopgap
+  (Teploy `_internal/UPSTREAM_BUGS.md`).
+- When a published release carries NE-31, repoint the overlay at it. A v3
+  build must still open format-3 stores.
 
 ## PR #114 and main (needs an owner decision)
 
