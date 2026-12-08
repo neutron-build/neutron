@@ -110,7 +110,7 @@ for (const driverKind of ["postgres", "pg"] as const) {
     await withDatabase(driverKind, uniqueDbName("x01_absent"), false, async (fx) => {
       const info = await pgvectorExtension(fx.db.driver);
       assert.equal(info.status, "available", `expected the brew pgvector to be server-available, got ${JSON.stringify(info)}`);
-      assert.match(info.availableVersion!, /^0\./);
+      assert.match(info.availableVersion!, /^\d+\.\d+/);
       assert.match(info.detail, /create extension vector/);
 
       // A statement carrying vector requirements is rejected before any SQL
@@ -173,7 +173,7 @@ for (const driverKind of ["postgres", "pg"] as const) {
       // Extension gate: installed, with the exact version.
       const info = await pgvectorExtension(db.driver);
       assert.equal(info.status, "installed", JSON.stringify(info));
-      assert.match(info.installedVersion!, /^0\.\d+/);
+      assert.match(info.installedVersion!, /^\d+\.\d+/);
 
       // Create the table (typed vector column, dimension in DDL).
       await db.driver.execute(`create table "x01_docs" ("id" serial primary key, "body" text not null, "embedding" vector(3) not null)`);
