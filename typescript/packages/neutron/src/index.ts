@@ -9,6 +9,7 @@ export {
 export {
   renderSpeculationRules,
   renderStaticLinkSpeculationRules,
+  type SpeculationRulesOptions,
 } from "./core/speculation-rules.js";
 // renderStatic is a minimal standalone SSG (for tests); the production build is
 // neutron-cli/src/commands/build.ts. See the doc comment in render-static.ts.
@@ -113,6 +114,7 @@ export {
   RUNTIME_RUNNER_CJS_EXTERNALS,
   type NeutronConfig,
   type NeutronClientConfig,
+  type NeutronPwaConfig,
   type NeutronEnvConfig,
   type NeutronImageConfig,
   type NeutronRedirectRule,
@@ -130,7 +132,16 @@ export {
   type PreactSsrResolution,
   type ViteAliasEntry,
 } from "./core/preact-ssr.js";
-export { cspPlugin, defaultCspConfig, type CspConfig, type CspDirectives } from "./vite/csp-plugin.js";
+export {
+  cspPlugin,
+  defaultCspConfig,
+  computeHtmlCspHeader,
+  extractScriptHashes,
+  extractStyleHashes,
+  buildCspHeader,
+  type CspConfig,
+  type CspDirectives,
+} from "./vite/csp-plugin.js";
 export {
   adapterNode,
   type NodeAdapterOptions,

@@ -6,10 +6,16 @@ import { InsideIsland } from "./island-context.js";
 type ClientDirective = "load" | "visible" | "idle" | "media" | "only";
 
 interface IslandProps {
-  component: preact.FunctionComponent<any>;
+  component: preact.FunctionComponent<any> | null;
   client: ClientDirective;
   id?: string;
   media?: string;
+  /**
+   * Optional server-rendered placeholder for `client="only"` islands while the
+   * client bundle loads. Stripped from serialized `data-props` and replaced on
+   * mount when the island renders in the browser.
+   */
+  fallback?: any;
   /**
    * Resolved root-relative module id of the island component, injected by the
    * neutron Vite plugin (e.g. "/src/components/Counter.tsx"). Used by the
@@ -18,6 +24,12 @@ interface IslandProps {
    * attribute under its prop name.
    */
   __src?: string;
+  /**
+   * Original local component name preserved by the SSR transform when a
+   * `client="only"` island's component import is stripped on the server.
+   * Never rendered as a DOM attribute under its prop name.
+   */
+  __componentName?: string;
   [key: string]: unknown;
 }
 
@@ -31,20 +43,26 @@ function IslandComponent({
   client,
   id,
   media,
+  fallback,
   __src,
+  __componentName,
   ...props
 }: IslandProps) {
   // Nested island: render the component inline as part of the outer island.
   // Emitting another marker would let the runtime hydrate it a second time.
+  // A `client="only"` nested island still skips SSR execution on the server.
   if (useContext(InsideIsland)) {
-    return h(Component, props);
+    if (isServer && client === "only") {
+      return fallback ?? (props as { children?: unknown }).children ?? null;
+    }
+    return Component ? h(Component, props) : null;
   }
 
   const islandId = `island-${islandCounter++}`;
-  const componentId = resolveComponentId(Component, id);
-  
+  const componentId = resolveComponentId(Component, id ?? __componentName);
+
   // Client: register component for hydration
-  if (!isServer) {
+  if (!isServer && Component) {
     window.__ISLAND_COMPONENTS__ = window.__ISLAND_COMPONENTS__ || {};
     const existing = window.__ISLAND_COMPONENTS__[componentId];
     if (existing && existing !== Component) {
@@ -54,7 +72,22 @@ function IslandComponent({
     }
     window.__ISLAND_COMPONENTS__[componentId] = Component;
   }
-  
+
+  const serializableProps =
+    client === "only"
+      ? omitNonSerializableFallbackChildren(props)
+      : props;
+
+  // `client="only"` never executes the component during SSR — browser-only
+  // components (WebGL/MapLibre, IndexedDB, window/document APIs) stay off the
+  // server render path and mount fresh in the browser.
+  const markerChildren =
+    isServer && client === "only"
+      ? (fallback ?? (props as { children?: unknown }).children ?? null)
+      : Component
+        ? h(InsideIsland.Provider, { value: true }, h(Component, props))
+        : (fallback ?? null);
+
   // Render island marker + content
   return h(
     "neutron-island",
@@ -62,20 +95,32 @@ function IslandComponent({
       "data-island-id": islandId,
       "data-component": componentId,
       "data-client": client,
-      "data-props": safeSerializeProps(props),
+      "data-props": safeSerializeProps(serializableProps),
       ...(media ? { "data-media": media } : {}),
       ...(__src ? { "data-src": __src } : {}),
     },
-    h(InsideIsland.Provider, { value: true }, h(Component, props))
+    markerChildren as preact.ComponentChildren
   );
 }
 
+function omitNonSerializableFallbackChildren(
+  props: Record<string, unknown>
+): Record<string, unknown> {
+  if (!("children" in props)) return props;
+  const { children: _children, ...rest } = props;
+  return rest;
+}
+
 function resolveComponentId(
-  component: preact.FunctionComponent<any>,
+  component: preact.FunctionComponent<any> | null | undefined,
   explicitId?: string
 ): string {
   if (explicitId) {
     return explicitId;
+  }
+
+  if (!component) {
+    return "Component";
   }
 
   const existing = componentIdMap.get(component);

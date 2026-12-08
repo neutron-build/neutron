@@ -57,13 +57,18 @@ async function hydrateIsland(island: IslandElement) {
     // Inside the provider <Island> renders on the server, so a nested <Island>
     // renders inline here too instead of emitting a marker SSR never did.
     const element = h(InsideIsland.Provider, { value: true }, h(Component, props));
+    const clientDirective = island.getAttribute("data-client") as ClientDirective | null;
     // Preact's hydrate() walks the existing DOM and attaches event handlers
     // in place — it crashes with "Cannot read properties of null (reading
     // 'length')" if you call it against an empty container, because its diff
-    // walker tries to iterate children that don't exist. So:
-    //   - If the island already has SSR-rendered children, hydrate over them.
-    //   - Otherwise (e.g. client="only" with no SSR), render a fresh tree.
-    if (island.firstChild) {
+    // walker tries to iterate children that don't exist. And `client="only"`
+    // islands never SSR-rendered the component (any children are a server
+    // fallback), so replace them with a fresh client render instead of trying
+    // to hydrate over fallback markup.
+    if (clientDirective === "only") {
+      island.textContent = "";
+      render(element, island);
+    } else if (island.firstChild) {
       hydrate(element, island);
     } else {
       render(element, island);

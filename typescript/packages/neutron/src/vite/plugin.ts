@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
 import MagicString from "magic-string";
+import { parse as parseBabelAst } from "@babel/parser";
 import type { Plugin, ViteDevServer } from "vite";
 import { escapeHtml } from "../core/escape.js";
 import { assertRenderedFragment } from "../core/fragment-guard.js";
@@ -1102,7 +1103,7 @@ export function neutronPlugin(options: NeutronPluginOptions = {}): Plugin {
       // It must run before the JSX is lowered by preset-vite.
       let result: { code: string; map: ReturnType<MagicString["generateMap"]> } | null = null;
       if (!isPathOutsideSrc(cleanId, srcDir) && code.includes("<Island")) {
-        const injected = injectIslandSources(code, cleanId, rootDir);
+        const injected = injectIslandSources(code, cleanId, rootDir, { ssr: Boolean(options?.ssr) });
         for (const islandId of injected.ids) state.islandIds.add(islandId);
         if (injected.result) {
           result = injected.result;
@@ -2203,61 +2204,288 @@ function isPathOutsideSrc(cleanId: string, srcDir: string): boolean {
   return !(cleanId === normalizedSrc || cleanId.startsWith(normalizedSrc + "/"));
 }
 
-const ISLAND_TAG_RE = /<Island\b([^>]*?)\bcomponent=\{\s*([A-Za-z_$][\w$]*)\s*\}/g;
+const ISLAND_OPEN_RE = /<Island(?=[\s/>])/g;
+const ISLAND_COMPONENT_PROP_RE = /\bcomponent=\{\s*([A-Za-z_$][\w$]*)\s*\}/;
+const ISLAND_CLIENT_ONLY_RE = /\bclient=(?:"only"|'only'|\{\s*["']only["']\s*\})/;
+
+/**
+ * Find the index of the closing `>` of a JSX opening tag starting at
+ * `tagStart`, ignoring `>` inside quoted strings or `{ ... }` expressions
+ * (such as `fallback={<div>...</div>}` or arrow functions).
+ */
+function findJsxOpeningTagEnd(code: string, tagStart: number): number {
+  let i = tagStart + 1;
+  let braceDepth = 0;
+  let quote: string | null = null;
+
+  while (i < code.length) {
+    const ch = code[i];
+    if (quote) {
+      if (ch === "\\" && i + 1 < code.length) {
+        i += 2;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      i++;
+      continue;
+    }
+
+    if (ch === '"' || ch === "'" || ch === "`") {
+      quote = ch;
+      i++;
+      continue;
+    }
+    if (ch === "{") {
+      braceDepth++;
+      i++;
+      continue;
+    }
+    if (ch === "}") {
+      if (braceDepth > 0) braceDepth--;
+      i++;
+      continue;
+    }
+    if (ch === ">" && braceDepth === 0) {
+      return i;
+    }
+    i++;
+  }
+  return -1;
+}
 
 /**
  * Find every `<Island ... component={X}>` tag, resolve X's import source to a
- * root-relative module id, and inject `__src="<id>"` into the tag. Returns the
- * magic-string result plus the set of resolved island ids (for the manifest).
+ * root-relative module id, and inject `__src="<id>"` into the tag.
+ *
+ * In SSR transforms (`options.ssr === true`), a `client="only"` island whose
+ * component resolved to a project module also has `component={X}` replaced
+ * with `component={null}` (preserving `__componentName="X"`) and its now-unused
+ * SSR import stripped, so browser-only modules (MapLibre/WebGL, IndexedDB,
+ * window/document code) are never evaluated during server rendering or SSG.
  */
-function injectIslandSources(
+export function injectIslandSources(
   code: string,
   cleanId: string,
-  rootDir: string
+  rootDir: string,
+  options: { ssr?: boolean } = {}
 ): {
   result: { code: string; map: ReturnType<MagicString["generateMap"]> } | null;
   ids: string[];
   unresolved: string[];
 } {
-  ISLAND_TAG_RE.lastIndex = 0;
+  ISLAND_OPEN_RE.lastIndex = 0;
   const s = new MagicString(code);
   const ids: string[] = [];
   const unresolved: string[] = [];
+  const strippedClientOnlyNames = new Set<string>();
   let changed = false;
   let match: RegExpExecArray | null;
 
-  while ((match = ISLAND_TAG_RE.exec(code)) !== null) {
-    const componentName = match[2];
-    // Skip if this tag already has an __src (idempotent re-transform).
+  while ((match = ISLAND_OPEN_RE.exec(code)) !== null) {
     const tagStart = match.index;
-    const tagSlice = code.slice(tagStart, tagStart + match[0].length + 1);
-    if (/\b__src=/.test(tagSlice)) continue;
+    const tagEnd = findJsxOpeningTagEnd(code, tagStart);
+    if (tagEnd === -1) continue;
+
+    const tagSlice = code.slice(tagStart, tagEnd + 1);
+    const compMatch = ISLAND_COMPONENT_PROP_RE.exec(tagSlice);
+    if (!compMatch) continue;
+
+    const componentName = compMatch[1];
+    const hasSrc = /\b__src=/.test(tagSlice);
+    const isClientOnly = ISLAND_CLIENT_ONLY_RE.test(tagSlice);
 
     const id = resolveImportSourceId(code, componentName, cleanId, rootDir);
     if (!id) {
-      // Package imports are legitimately path-less; anything else is a local
-      // component whose marker would ship without data-src (inert on static
-      // pages).
-      const specifier = findImportSpecifier(code, componentName);
-      if (!specifier || specifier.startsWith(".") || specifier.startsWith("/")) {
-        unresolved.push(componentName);
+      if (!hasSrc) {
+        // Package imports are legitimately path-less; anything else is a local
+        // component whose marker would ship without data-src (inert on static
+        // pages).
+        const specifier = findImportSpecifier(code, componentName);
+        if (!specifier || specifier.startsWith(".") || specifier.startsWith("/")) {
+          unresolved.push(componentName);
+        }
       }
       continue;
     }
 
-    // Insert the prop immediately after `<Island` so it survives whatever
-    // attribute layout follows.
     const insertAt = tagStart + "<Island".length;
-    s.appendLeft(insertAt, ` __src=${JSON.stringify(id)}`);
+    if (!hasSrc) {
+      s.appendLeft(insertAt, ` __src=${JSON.stringify(id)}`);
+      changed = true;
+    }
     ids.push(id);
-    changed = true;
+
+    if (options.ssr && isClientOnly) {
+      if (!/\b__componentName=/.test(tagSlice)) {
+        s.appendLeft(insertAt, ` __componentName=${JSON.stringify(componentName)}`);
+      }
+      const compAbsStart = tagStart + compMatch.index;
+      const compAbsEnd = compAbsStart + compMatch[0].length;
+      s.overwrite(compAbsStart, compAbsEnd, "component={null}");
+      strippedClientOnlyNames.add(componentName);
+      changed = true;
+    }
+  }
+
+  if (!changed) {
+    return { result: null, ids, unresolved };
+  }
+
+  if (options.ssr && strippedClientOnlyNames.size > 0) {
+    const afterTagRewrite = s.toString();
+    const pruned = stripUnusedClientOnlyImports(afterTagRewrite, strippedClientOnlyNames);
+    if (pruned !== afterTagRewrite) {
+      return {
+        result: { code: pruned, map: new MagicString(pruned).generateMap({ hires: true }) },
+        ids,
+        unresolved,
+      };
+    }
   }
 
   return {
-    result: changed ? { code: s.toString(), map: s.generateMap({ hires: true }) } : null,
+    result: { code: s.toString(), map: s.generateMap({ hires: true }) },
     ids,
     unresolved,
   };
+}
+
+/**
+ * Remove value import specifiers for `client="only"` island components that
+ * have no remaining runtime references after their `<Island component={X}>`
+ * reference was replaced with `component={null}` on SSR.
+ */
+function stripUnusedClientOnlyImports(code: string, candidateNames: Set<string>): string {
+  let ast: any;
+  try {
+    ast = parseBabelAst(code, {
+      sourceType: "module",
+      plugins: ["typescript", "jsx"],
+      errorRecovery: true,
+    });
+  } catch {
+    return code;
+  }
+
+  const body: any[] = ast?.program?.body ?? [];
+  const referenced = new Set<string>();
+
+  function collectRefs(node: any, parent: any, parentKey: string | null): void {
+    if (!node || typeof node !== "object") return;
+    if (Array.isArray(node)) {
+      for (const item of node) collectRefs(item, parent, parentKey);
+      return;
+    }
+
+    const type = node.type as string | undefined;
+    if (!type) return;
+
+    // Skip import declarations and pure TypeScript type syntax.
+    if (
+      type === "ImportDeclaration" ||
+      type === "TSTypeAnnotation" ||
+      type === "TSTypeAliasDeclaration" ||
+      type === "TSInterfaceDeclaration" ||
+      type === "TSTypeParameterInstantiation" ||
+      type === "TSTypeParameterDeclaration"
+    ) {
+      return;
+    }
+
+    if (type === "Identifier" && typeof node.name === "string" && candidateNames.has(node.name)) {
+      const isNonValueKey =
+        ((parent?.type === "MemberExpression" || parent?.type === "OptionalMemberExpression") &&
+          parentKey === "property" &&
+          !parent.computed) ||
+        (parent?.type === "ObjectProperty" && parentKey === "key" && !parent.computed && !parent.shorthand) ||
+        ((parent?.type === "ObjectMethod" || parent?.type === "ClassMethod" || parent?.type === "ClassProperty") &&
+          parentKey === "key" &&
+          !parent.computed) ||
+        ((parent?.type === "LabeledStatement" || parent?.type === "BreakStatement" || parent?.type === "ContinueStatement") &&
+          parentKey === "label");
+      if (!isNonValueKey) {
+        referenced.add(node.name);
+      }
+      return;
+    }
+
+    if (type === "JSXIdentifier" && typeof node.name === "string" && candidateNames.has(node.name)) {
+      const isTagRef =
+        (parent?.type === "JSXOpeningElement" && parentKey === "name") ||
+        (parent?.type === "JSXMemberExpression" && parentKey === "object");
+      if (isTagRef) {
+        referenced.add(node.name);
+      }
+      return;
+    }
+
+    for (const [key, value] of Object.entries(node)) {
+      if (key === "loc" || key === "start" || key === "end" || key === "leadingComments" || key === "trailingComments" || key === "innerComments") {
+        continue;
+      }
+      collectRefs(value, node, key);
+    }
+  }
+
+  for (const stmt of body) {
+    collectRefs(stmt, ast.program, "body");
+  }
+
+  const unused = new Set([...candidateNames].filter((name) => !referenced.has(name)));
+  if (unused.size === 0) return code;
+
+  const s = new MagicString(code);
+  let mutated = false;
+
+  for (const stmt of body) {
+    if (stmt?.type !== "ImportDeclaration") continue;
+    if (stmt.importKind === "type") continue;
+    const specifiers: any[] = stmt.specifiers ?? [];
+    if (specifiers.length === 0) continue;
+
+    const kept: any[] = [];
+    let droppedAny = false;
+    for (const spec of specifiers) {
+      const localName = spec?.local?.name;
+      if (spec?.importKind !== "type" && typeof localName === "string" && unused.has(localName)) {
+        droppedAny = true;
+      } else {
+        kept.push(spec);
+      }
+    }
+
+    if (!droppedAny) continue;
+    mutated = true;
+
+    if (kept.length === 0) {
+      s.remove(stmt.start, stmt.end);
+      continue;
+    }
+
+    const sourceRaw = stmt.source?.extra?.raw ?? JSON.stringify(stmt.source?.value ?? "");
+    const defaultSpec = kept.find((sp) => sp.type === "ImportDefaultSpecifier");
+    const namespaceSpec = kept.find((sp) => sp.type === "ImportNamespaceSpecifier");
+    const namedSpecs = kept.filter((sp) => sp.type === "ImportSpecifier");
+
+    const parts: string[] = [];
+    if (defaultSpec) parts.push(defaultSpec.local.name);
+    if (namespaceSpec) parts.push(`* as ${namespaceSpec.local.name}`);
+    if (namedSpecs.length > 0) {
+      const formatted = namedSpecs.map((sp) => {
+        const prefix = sp.importKind === "type" ? "type " : "";
+        const imported = sp.imported?.type === "StringLiteral"
+          ? JSON.stringify(sp.imported.value)
+          : sp.imported?.name;
+        const local = sp.local.name;
+        return imported === local ? `${prefix}${local}` : `${prefix}${imported} as ${local}`;
+      });
+      parts.push(`{ ${formatted.join(", ")} }`);
+    }
+
+    s.overwrite(stmt.start, stmt.end, `import ${parts.join(", ")} from ${sourceRaw};`);
+  }
+
+  return mutated ? s.toString() : code;
 }
 
 /**
@@ -2394,10 +2622,14 @@ function scanIslandIds(srcDir: string, rootDir: string): Set<string> {
         }
         if (!src.includes("<Island")) continue;
         const cleanId = normalizePathForComparison(full);
-        ISLAND_TAG_RE.lastIndex = 0;
+        ISLAND_OPEN_RE.lastIndex = 0;
         let match: RegExpExecArray | null;
-        while ((match = ISLAND_TAG_RE.exec(src)) !== null) {
-          const id = resolveImportSourceId(src, match[2], cleanId, rootDir);
+        while ((match = ISLAND_OPEN_RE.exec(src)) !== null) {
+          const tagEnd = findJsxOpeningTagEnd(src, match.index);
+          if (tagEnd === -1) continue;
+          const compMatch = ISLAND_COMPONENT_PROP_RE.exec(src.slice(match.index, tagEnd + 1));
+          if (!compMatch) continue;
+          const id = resolveImportSourceId(src, compMatch[1], cleanId, rootDir);
           if (id) ids.add(id);
         }
       }

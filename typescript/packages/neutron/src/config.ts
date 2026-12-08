@@ -1,5 +1,7 @@
 import type { NeutronAdapter } from "./adapters/adapter.js";
 import type { NeutronServerOptions } from "./server/index.js";
+import type { SpeculationRulesOptions } from "./core/speculation-rules.js";
+import type { CspConfig } from "./vite/csp-plugin.js";
 
 export type NeutronRuntime = "preact" | "react-compat";
 
@@ -158,6 +160,31 @@ export interface NeutronClientConfig {
    * touched.
    */
   unloadRouteStylesheets?: boolean;
+  /**
+   * Emit browser-native `<script type="speculationrules">` tags for instant
+   * prerendered navigation. Defaults to `true`. Set `false` on single-page
+   * static apps or strict-CSP deployments that disallow inline scripts.
+   */
+  speculationRules?: boolean | SpeculationRulesOptions;
+}
+
+/** Opt-in Progressive Web App build outputs (`pwa` in neutron.config.ts). */
+export interface NeutronPwaConfig {
+  /**
+   * Emit a precache manifest JSON listing immutable hashed assets, public
+   * static files, and prerendered static HTML routes for service-worker
+   * offline caching. App routes (`mode: "app"`) and service worker scripts
+   * (`sw.js`) are never included.
+   *
+   * Pass `true` to write `dist/neutron-precache.json`, or a relative filename
+   * inside `dist/` (e.g. `"precache.json"`).
+   * @default false
+   */
+  precacheManifest?: boolean | string;
+  /** Additional root-relative URLs to include in the precache manifest. */
+  include?: string[];
+  /** Root-relative paths or trailing-slash prefixes to exclude from precaching. */
+  exclude?: string[];
 }
 
 export interface NeutronConfig {
@@ -178,6 +205,14 @@ export interface NeutronConfig {
   env?: NeutronEnvConfig;
   /** Client router behaviour. */
   client?: NeutronClientConfig;
+  /**
+   * Build-time hash-based Content-Security-Policy generation for prerendered
+   * static routes. Computed over the actual emitted HTML and written into
+   * static adapter headers (`_headers` / `.neutron-static-policy.json`).
+   */
+  csp?: CspConfig;
+  /** Opt-in PWA build outputs (offline precache manifest). */
+  pwa?: NeutronPwaConfig;
 }
 
 export function defineConfig(config: NeutronConfig): NeutronConfig {

@@ -3192,3 +3192,179 @@ export default function About() { return h("p", null, "about-page"); }
     }
   });
 });
+
+import { writePrecacheManifest } from "./commands/precache.js";
+
+describe("writePrecacheManifest (PWA precache manifest)", () => {
+  it("lists canonical static routes and public assets while excluding sw.js, dot-files, compressed siblings, and 404.html", () => {
+    const outDir = fs.mkdtempSync(path.join(os.tmpdir(), "neutron-precache-"));
+    try {
+      fs.mkdirSync(path.join(outDir, "assets"), { recursive: true });
+      fs.mkdirSync(path.join(outDir, "assets", "social"), { recursive: true });
+      fs.writeFileSync(path.join(outDir, "index.html"), "<html>home</html>");
+      fs.writeFileSync(path.join(outDir, "assets", "islands-abc.js"), "console.log(1)");
+      fs.writeFileSync(path.join(outDir, "manifest.webmanifest"), '{"name":"App"}');
+      fs.writeFileSync(path.join(outDir, "sw.js"), "self.addEventListener('fetch',()=>{})");
+
+      const res = writePrecacheManifest({
+        outputDir: outDir,
+        staticRoutes: ["/", "/about"],
+        publicArtifacts: [
+          "index.html",
+          "about/index.html",
+          "404.html",
+          "assets/islands-abc.js",
+          "assets/islands-abc.js.br",
+          "assets/islands-abc.js.gz",
+          "assets/islands-abc.js.map",
+          "assets/social/og.png",
+          ".vite/manifest.json",
+          "manifest.webmanifest",
+          "sw.js",
+        ],
+        pwa: {
+          precacheManifest: true,
+          exclude: ["/assets/social/"],
+          include: ["/offline-badge.svg"],
+        },
+      });
+
+      assert.equal(res.relativePath, "neutron-precache.json");
+      assert.match(res.version, /^[0-9a-f]{12}$/);
+      assert.deepEqual(res.assets, [
+        "/",
+        "/about",
+        "/assets/islands-abc.js",
+        "/manifest.webmanifest",
+        "/offline-badge.svg",
+      ]);
+
+      const onDisk = JSON.parse(fs.readFileSync(res.filePath, "utf-8")) as {
+        version: string;
+        assets: string[];
+      };
+      assert.equal(onDisk.version, res.version);
+      assert.deepEqual(onDisk.assets, res.assets);
+    } finally {
+      fs.rmSync(outDir, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses precacheManifest paths that escape outputDir", () => {
+    const outDir = fs.mkdtempSync(path.join(os.tmpdir(), "neutron-precache-escape-"));
+    try {
+      assert.throws(
+        () =>
+          writePrecacheManifest({
+            outputDir: outDir,
+            staticRoutes: ["/"],
+            publicArtifacts: [],
+            pwa: { precacheManifest: "../outside.json" },
+          }),
+        /must stay inside/
+      );
+    } finally {
+      fs.rmSync(outDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('neutron-ts build (process): static PWA with client="only" island, strict CSP, and precache manifest', () => {
+  it('builds a zero-server static PWA without evaluating browser-only client="only" modules on SSR', { timeout: 240_000 }, async () => {
+    const dir = makeBuildFixture({
+      "package.json": JSON.stringify({ name: "static-pwa-fixture", type: "module" }),
+      "neutron.config.ts": `
+import { defineConfig, adapterStatic } from "@neutron-build/core";
+export default defineConfig({
+  adapter: adapterStatic({
+    headers: {
+      "/*": { "Permissions-Policy": "camera=(self), geolocation=(self)" },
+      "/sw.js": { "Cache-Control": "no-cache" },
+    },
+  }),
+  client: {
+    speculationRules: false,
+  },
+  csp: {
+    enabled: true,
+    directives: {
+      "default-src": ["'self'"],
+      "script-src": ["'self'"],
+      "style-src": ["'self'"],
+      "worker-src": ["'self'"],
+    },
+  },
+  pwa: {
+    precacheManifest: true,
+  },
+});
+`,
+      "public/manifest.webmanifest": JSON.stringify({ name: "Quest", display: "standalone" }),
+      "public/sw.js": "self.addEventListener('install', () => {});\n",
+      "src/components/BrowserCanvas.tsx": `
+// Touching window/document at module evaluation proves the SSR transform
+// stripped this import instead of loading it during static prerendering.
+const _probe = window.document.createElement("canvas");
+export default function BrowserCanvas({ label }: { label: string }) {
+  return <section data-canvas={_probe.tagName}>{label}</section>;
+}
+`,
+      "src/routes/index.tsx": `
+import { Island } from "@neutron-build/core/client";
+import BrowserCanvas from "../components/BrowserCanvas.tsx";
+
+export const config = { mode: "static" as const };
+export function head() { return { title: "Quest" }; }
+
+export default function Home() {
+  return (
+    <main>
+      <Island
+        component={BrowserCanvas}
+        client="only"
+        fallback={<div class="map-loading">Loading map…</div>}
+        label="Vice City"
+      />
+    </main>
+  );
+}
+`,
+    });
+
+    try {
+      await runBuild(dir);
+
+      const indexHtml = fs.readFileSync(path.join(dir, "dist", "index.html"), "utf-8");
+      // Fallback rendered, browser-only component not SSR-executed, speculation rules omitted.
+      assert.ok(indexHtml.includes('<div class="map-loading">Loading map…</div>'), indexHtml);
+      assert.ok(indexHtml.includes('data-client="only"'), indexHtml);
+      assert.ok(indexHtml.includes('data-component="BrowserCanvas"'), indexHtml);
+      assert.ok(indexHtml.includes('data-src="/src/components/BrowserCanvas.tsx"'), indexHtml);
+      assert.ok(!indexHtml.includes("speculationrules"), indexHtml);
+      // Standalone islands entry loaded (no SPA runtime).
+      assert.match(indexHtml, /<script type="module" src="\/assets\/neutron-islands-[^"]+\.js"><\/script>/);
+
+      // Static headers include hash-based CSP covering inline head <style> tags + Permissions-Policy.
+      const headersFile = fs.readFileSync(path.join(dir, "dist", "_headers"), "utf-8");
+      assert.ok(headersFile.includes("Permissions-Policy: camera=(self), geolocation=(self)"), headersFile);
+      assert.ok(headersFile.includes("/sw.js\n  Cache-Control: no-cache"), headersFile);
+      assert.match(headersFile, /Content-Security-Policy: .*script-src 'self'.*style-src 'self' 'sha256-/);
+      assert.ok(!headersFile.includes("'unsafe-inline'"), headersFile);
+
+      // Precache manifest includes canonical route, manifest, and hashed island assets, but excludes sw.js.
+      const precache = JSON.parse(
+        fs.readFileSync(path.join(dir, "dist", "neutron-precache.json"), "utf-8")
+      ) as { version: string; assets: string[] };
+      assert.match(precache.version, /^[0-9a-f]{12}$/);
+      assert.ok(precache.assets.includes("/"), JSON.stringify(precache.assets));
+      assert.ok(precache.assets.includes("/manifest.webmanifest"), JSON.stringify(precache.assets));
+      assert.ok(
+        precache.assets.some((a) => a.startsWith("/assets/neutron-islands-") && a.endsWith(".js")),
+        JSON.stringify(precache.assets)
+      );
+      assert.ok(!precache.assets.includes("/sw.js"), JSON.stringify(precache.assets));
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

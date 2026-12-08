@@ -32,6 +32,7 @@ import {
   setActiveMarkdownConfig,
   assertRenderedFragment,
   renderSpeculationRules,
+  computeHtmlCspHeader,
   isResponse,
   isProblemError,
   isResourceRoute,
@@ -53,6 +54,7 @@ import type {
   SeoMetaInput,
   DocumentHeadTag,
   GetStaticPathsResult,
+  SpeculationRulesOptions,
 } from "@neutron-build/core";
 import { renderToString } from "preact-render-to-string";
 import { h } from "preact";
@@ -62,6 +64,7 @@ import { extractClientEntryScriptSrc } from "../client-entry.js";
 import { loadNeutronConfig } from "../lib/config.js";
 import { isUnsafeResolvedPath, resolvePath } from "./static-paths.js";
 import { writePublicFilesMetadata } from "./public-files.js";
+import { writePrecacheManifest } from "./precache.js";
 import {
   bareSpecifierPackage,
   resolvePackageDir,
@@ -827,6 +830,17 @@ export async function build(): Promise<void> {
 
   let renderedCount = 0;
   let skippedCount = 0;
+  const renderedStaticRoutes: string[] = [];
+  const speculationRulesConfig = neutronConfig.client?.speculationRules;
+  const staticCspConfig = neutronConfig.csp?.enabled ? neutronConfig.csp : null;
+  const applyStaticCsp = (routeHeaders: Record<string, string>, html: string): Record<string, string> => {
+    if (!staticCspConfig) return routeHeaders;
+    const { headerName, value } = computeHtmlCspHeader(html, staticCspConfig);
+    const hasExisting = Object.keys(routeHeaders).some(
+      (k) => k.toLowerCase() === headerName.toLowerCase()
+    );
+    return hasExisting ? routeHeaders : { ...routeHeaders, [headerName]: value };
+  };
   // Routes that threw while rendering. Distinct from skips (no component, no
   // getStaticPaths): a skip is a choice, a render error is a broken page, and
   // a build that shipped one must not report success.
@@ -1030,21 +1044,27 @@ export async function build(): Promise<void> {
             headHtml,
             stylesheetsFor(route),
             islandsEntryScriptSrc,
-            seo
+            seo,
+            undefined,
+            speculationRulesConfig
           );
 
           const outPath = getOutputPath(outputDir, resolvedPath);
           fs.mkdirSync(path.dirname(outPath), { recursive: true });
           fs.writeFileSync(outPath, fullHtml);
           publicArtifacts.add(path.relative(outputDir, outPath).split(path.sep).join("/"));
+          renderedStaticRoutes.push(resolvedPath);
 
-          const routeHeaders = await resolveRouteHeaders(
-            route,
-            layoutChain,
-            request,
-            context,
-            params,
-            loaderData
+          const routeHeaders = applyStaticCsp(
+            await resolveRouteHeaders(
+              route,
+              layoutChain,
+              request,
+              context,
+              params,
+              loaderData
+            ),
+            fullHtml
           );
           if (Object.keys(routeHeaders).length > 0) {
             staticHeadersByRoute[resolvedPath] = routeHeaders;
@@ -1127,7 +1147,8 @@ export async function build(): Promise<void> {
         stylesheetsFor(route),
         islandsEntryScriptSrc,
         seo,
-        route.isNotFound ? route.id : undefined
+        route.isNotFound ? route.id : undefined,
+        speculationRulesConfig
       );
 
       const outPath = route.isNotFound
@@ -1136,11 +1157,17 @@ export async function build(): Promise<void> {
       fs.mkdirSync(path.dirname(outPath), { recursive: true });
       fs.writeFileSync(outPath, fullHtml);
       publicArtifacts.add(path.relative(outputDir, outPath).split(path.sep).join("/"));
+      if (!route.isNotFound) {
+        renderedStaticRoutes.push(route.path);
+      }
 
       // Headers are recorded per served path; a not-found page has none.
       const routeHeaders = route.isNotFound
         ? {}
-        : await resolveRouteHeaders(route, layoutChain, request, context, {}, loaderData);
+        : applyStaticCsp(
+            await resolveRouteHeaders(route, layoutChain, request, context, {}, loaderData),
+            fullHtml
+          );
       if (Object.keys(routeHeaders).length > 0) {
         staticHeadersByRoute[route.path] = routeHeaders;
       }
@@ -1180,6 +1207,22 @@ export async function build(): Promise<void> {
   // The production server boots from this table instead of parsing every
   // route source; it falls back to discovery once src/routes changes.
   writeRouteTable(cwd, routesDir, outputDir, routes);
+
+  // Opt-in PWA precache manifest: written before precompression & adapter
+  // execution so static hosts also receive precompressed siblings and track it
+  // in publicArtifacts.
+  if (neutronConfig.pwa?.precacheManifest) {
+    const precache = writePrecacheManifest({
+      outputDir,
+      publicArtifacts,
+      staticRoutes: renderedStaticRoutes,
+      pwa: neutronConfig.pwa,
+    });
+    publicArtifacts.add(precache.relativePath);
+    console.log(
+      `\nPWA precache manifest written: ${precache.relativePath} (${precache.assets.length} assets, v${precache.version})`
+    );
+  }
 
   // The production server (`neutron-ts start`, the node and docker
   // presets) sends these siblings instead of compressing every request.
@@ -1260,7 +1303,8 @@ function wrapHtml(
   cssFiles: string[] = [],
   islandsEntryScriptSrc: string | null = null,
   seo: SeoMetaInput | null = null,
-  notFoundRouteId?: string
+  notFoundRouteId?: string,
+  speculationRules: boolean | SpeculationRulesOptions = true
 ): string {
   // Detect islands in content — only load client runtime if interactive islands exist
   const hasIslands = content.includes("<neutron-island");
@@ -1280,6 +1324,11 @@ function wrapHtml(
     .map((href) => `<link rel="stylesheet" href="${escapeHtml(href)}" data-neutron-css>`)
     .join("\n");
 
+  const speculationTag =
+    speculationRules === false
+      ? ""
+      : renderSpeculationRules(typeof speculationRules === "object" ? speculationRules : {});
+
   return `<!DOCTYPE html>
 ${buildHtmlOpenTag(seo?.htmlAttrs)}
 <head>
@@ -1289,7 +1338,7 @@ ${cssLinks}
 ${buildBodyOpenTag(seo?.bodyAttrs)}
 <div id="app">${content}</div>
 ${clientScript}
-${renderSpeculationRules()}
+${speculationTag}
 </body>
 </html>`;
 }

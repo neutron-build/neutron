@@ -125,6 +125,31 @@ describe("initIslands — standalone manifest hydration", () => {
     };
     expect(island.__neutronHydrated).toBe(true);
   });
+
+  it('replaces server fallback markup cleanly for client="only" islands', async () => {
+    document.body.innerHTML =
+      '<neutron-island data-component="Counter" data-client="only" ' +
+      'data-props=\'{"start":9}\' data-src="/src/components/Counter.tsx">' +
+      '<div class="fallback">Loading…</div></neutron-island>';
+
+    const importer = vi.fn(async () => ({ default: Counter }));
+    initIslands({ "/src/components/Counter.tsx": importer });
+
+    await flush();
+
+    expect(importer).toHaveBeenCalledTimes(1);
+    const island = document.querySelector("neutron-island") as HTMLElement & {
+      __neutronHydrated?: boolean;
+    };
+    expect(island.__neutronHydrated).toBe(true);
+    expect(island.querySelector(".fallback")).toBeNull();
+
+    const button = island.querySelector("button")!;
+    expect(button.textContent).toBe("count:9");
+    button.click();
+    await flush();
+    expect(button.textContent).toBe("count:10");
+  });
 });
 
 describe("router-owned islands", () => {

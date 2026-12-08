@@ -641,8 +641,9 @@ export function renderDocumentHead(
   // canvas white anyway (the flash this style exists to prevent). Defaults to a
   // dark canvas to match the default dark background; light-mode apps override
   // both via --neutron-bg and --neutron-color-scheme on :root.
+  const styleNonce = nonceAttr(nonce);
   const antiFlashStyle =
-    '<style>html{background:var(--neutron-bg,#0A0A0A);color-scheme:var(--neutron-color-scheme,dark)}</style>';
+    `<style${styleNonce}>html{background:var(--neutron-bg,#0A0A0A);color-scheme:var(--neutron-color-scheme,dark)}</style>`;
 
   // <neutron-island> (the hydration wrapper <Island> renders) is a custom
   // element with no built-in styling, so browsers treat it as inline: inside
@@ -655,7 +656,7 @@ export function renderDocumentHead(
   // `client="visible"` (island-runtime.ts). Author CSS that follows can still
   // give the marker a box.
   const islandBaseStyle =
-    '<style>neutron-island{display:contents}</style>';
+    `<style${styleNonce}>neutron-island{display:contents}</style>`;
 
   return [
     '<meta charset="UTF-8">',
