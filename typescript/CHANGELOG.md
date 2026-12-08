@@ -2,6 +2,50 @@
 
 All notable changes to this project are documented in this file.
 
+## 2026-12-08 (core 0.5.7, cli 0.5.7)
+
+### Added
+
+- **core/cli: build-time hash-based CSP for static routes (`csp` in `neutron.config.ts`).**
+  `computeHtmlCspHeader`, `extractScriptHashes`, `extractStyleHashes`, and
+  `buildCspHeader` are exported from `@neutron-build/core`. When `csp.enabled`
+  is set, `neutron-ts build` hashes the actual prerendered HTML for each static
+  route (using exact CSP3 UTF-8 bytes, skipping `application/ld+json`,
+  preserving explicit `'unsafe-inline'`, and adding `'unsafe-hashes'` when
+  inline `style="..."` attributes are hashed) and merges the resulting
+  `Content-Security-Policy` (or `Content-Security-Policy-Report-Only`) header
+  into `_headers` and `.neutron-static-policy.json`.
+- **core/cli: configurable speculation rules (`client.speculationRules`).**
+  Defaults to `true`. Set `false` to omit `<script type="speculationrules">` on
+  single-page static apps or strict-CSP deploys that disallow inline scripts,
+  or pass `SpeculationRulesOptions`.
+- **core/cli: opt-in PWA precache manifest (`pwa.precacheManifest`).**
+  `neutron-ts build` emits `dist/neutron-precache.json` (or a custom relative
+  path) with a content-derived `version` hash and sorted `assets` covering
+  canonical static routes, `public/` files, and hashed `/assets/*` chunks,
+  while excluding `mode: "app"` routes, `sw.js`/`service-worker.js`, `404.html`,
+  dot-files, source maps, and `.br`/`.gz` siblings.
+- **core: `adapterStatic({ headers })`.** Merges custom per-path headers (such
+  as `Permissions-Policy` and `/sw.js` `Cache-Control`) into `_headers` and
+  `.neutron-static-policy.json`, supports `null` to suppress a default header,
+  and rejects newline header injection.
+- **core: `<Island client="only" fallback={...}>`.** Optional server fallback
+  rendered inside `<neutron-island>` without serializing it into `data-props`,
+  and replaced via `render()` on mount.
+
+### Fixed
+
+- **core: `<Island client="only">` no longer executes or imports browser-only
+  modules during SSR.** The SSR Vite transform rewrites `component={X}` to
+  `component={null}` (preserving `__src` and `__componentName`) and strips the
+  unused SSR import when `X` has no other runtime references in the module, so
+  browser-only code (WebGL/MapLibre, IndexedDB, top-level `window`/`document`)
+  builds cleanly in static prerendering and SSR.
+- **core: framework head `<style>` tags now carry the CSP `nonce`.** Both the
+  anti-flash style and `<neutron-island>` base style emitted by
+  `renderDocumentHead()` thread `nonceAttr(nonce)` so nonce-based `style-src`
+  policies accept them.
+
 ## 2026-12-06 (core 0.5.6, cli 0.5.6, cms 0.1.4)
 
 ### Added
