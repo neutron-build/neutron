@@ -1,5 +1,8 @@
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
 import { describe, it, expect } from "vitest";
-import { findImportSpecifier, generateRoutesModule, neutronPlugin } from "./plugin.js";
+import { findImportSpecifier, generateRoutesModule, injectIslandSources, neutronPlugin } from "./plugin.js";
 import type { Route } from "../core/types.js";
 
 describe("content module client stub", () => {
@@ -221,5 +224,78 @@ describe("findImportSpecifier (Island __src resolution)", () => {
   it("picks the import that binds the name, not the first one", () => {
     const code = 'import A from "./a.js";\nimport B, { type T } from "./b.js";';
     expect(findImportSpecifier(code, "B")).toBe("./b.js");
+  });
+});
+
+describe('injectIslandSources (client="only" SSR import stripping)', () => {
+  function withFixture(fn: (rootDir: string, routeFile: string) => void): void {
+    const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), "neutron-island-src-"));
+    try {
+      fs.mkdirSync(path.join(rootDir, "src", "components"), { recursive: true });
+      fs.mkdirSync(path.join(rootDir, "src", "routes"), { recursive: true });
+      fs.writeFileSync(path.join(rootDir, "src", "components", "MapShell.tsx"), "export default function MapShell() { return null; }\n");
+      fs.writeFileSync(path.join(rootDir, "src", "components", "Counter.tsx"), "export default function Counter() { return null; }\n");
+      fn(rootDir, path.join(rootDir, "src", "routes", "index.tsx"));
+    } finally {
+      fs.rmSync(rootDir, { recursive: true, force: true });
+    }
+  }
+
+  it('strips component and unused import on SSR for client="only", preserving __src and __componentName', () => {
+    withFixture((rootDir, routeFile) => {
+      const code = [
+        'import { Island } from "@neutron-build/core/client";',
+        'import MapShell from "../components/MapShell.tsx";',
+        'export default function Page() {',
+        '  return <Island component={MapShell} client="only" fallback={<div>Loading…</div>} zoom={10} />;',
+        '}',
+      ].join("\n");
+
+      const ssr = injectIslandSources(code, routeFile, rootDir, { ssr: true });
+      expect(ssr.ids).toEqual(["/src/components/MapShell.tsx"]);
+      expect(ssr.result?.code).toContain('__src="/src/components/MapShell.tsx"');
+      expect(ssr.result?.code).toContain('__componentName="MapShell"');
+      expect(ssr.result?.code).toContain("component={null}");
+      expect(ssr.result?.code).not.toContain("../components/MapShell.tsx");
+
+      // Client builds keep the real component + import intact.
+      const client = injectIslandSources(code, routeFile, rootDir, { ssr: false });
+      expect(client.result?.code).toContain('import MapShell from "../components/MapShell.tsx"');
+      expect(client.result?.code).toContain("component={MapShell}");
+    });
+  });
+
+  it("keeps other specifiers from the same import declaration when still referenced on SSR", () => {
+    withFixture((rootDir, routeFile) => {
+      const code = [
+        'import { Island } from "@neutron-build/core/client";',
+        'import MapShell, { DEFAULT_ZOOM } from "../components/MapShell.tsx";',
+        'export default function Page() {',
+        '  return <Island client="only" component={MapShell} zoom={DEFAULT_ZOOM} />;',
+        '}',
+      ].join("\n");
+
+      const ssr = injectIslandSources(code, routeFile, rootDir, { ssr: true });
+      expect(ssr.result?.code).toContain('import { DEFAULT_ZOOM } from "../components/MapShell.tsx";');
+      expect(ssr.result?.code).not.toMatch(/import\s+MapShell/);
+      expect(ssr.result?.code).toContain("component={null}");
+    });
+  });
+
+  it('leaves non-"only" islands untouched on SSR so they still SSR-render', () => {
+    withFixture((rootDir, routeFile) => {
+      const code = [
+        'import { Island } from "@neutron-build/core/client";',
+        'import Counter from "../components/Counter.tsx";',
+        'export default function Page() {',
+        '  return <Island component={Counter} client="load" />;',
+        '}',
+      ].join("\n");
+
+      const ssr = injectIslandSources(code, routeFile, rootDir, { ssr: true });
+      expect(ssr.result?.code).toContain('import Counter from "../components/Counter.tsx";');
+      expect(ssr.result?.code).toContain("component={Counter}");
+      expect(ssr.result?.code).toContain('__src="/src/components/Counter.tsx"');
+    });
   });
 });

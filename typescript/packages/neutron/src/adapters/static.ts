@@ -8,6 +8,13 @@ export interface StaticAdapterOptions {
   allowAppRoutes?: boolean;
   precompress?: boolean;
   writeHeadersFile?: boolean;
+  /**
+   * Additional or overridden per-path HTTP headers merged into `_headers` and
+   * `.neutron-static-policy.json` (e.g. `Permissions-Policy`, `Cache-Control`
+   * for `/sw.js`, or `Content-Security-Policy`). Set a header value to `null`
+   * to suppress an inherited default header on that path.
+   */
+  headers?: Record<string, Record<string, string | null>>;
 }
 
 export function adapterStatic(options: StaticAdapterOptions = {}): NeutronAdapter {
@@ -45,7 +52,8 @@ export function adapterStatic(options: StaticAdapterOptions = {}): NeutronAdapte
       const staticRouteHeaders = readStaticHeadersMap(context.outDir);
       const mergedHeaders = mergeHeaderRules(
         [...defaultHeaders, ...htmlRouteHeaders],
-        staticRouteHeaders
+        staticRouteHeaders,
+        options.headers
       );
 
       if (options.writeHeadersFile !== false) {
@@ -96,7 +104,8 @@ export function adapterStatic(options: StaticAdapterOptions = {}): NeutronAdapte
 
 function mergeHeaderRules(
   defaultRules: Array<{ source: string; headers: Record<string, string> }>,
-  routeHeaders: Record<string, Record<string, string>>
+  routeHeaders: Record<string, Record<string, string>>,
+  customHeaders?: Record<string, Record<string, string | null>>
 ): Record<string, Record<string, string>> {
   const merged: Record<string, Record<string, string>> = {};
 
@@ -109,6 +118,33 @@ function mergeHeaderRules(
       ...(merged[route] || {}),
       ...headers,
     };
+  }
+
+  if (customHeaders) {
+    for (const [route, headers] of Object.entries(customHeaders)) {
+      if (/[\r\n]/.test(route)) {
+        throw new Error(`Invalid static header path pattern (contains newline): ${JSON.stringify(route)}`);
+      }
+      const next: Record<string, string> = { ...(merged[route] || {}) };
+      for (const [name, value] of Object.entries(headers)) {
+        if (/[\r\n]/.test(name)) {
+          throw new Error(`Invalid static header name (contains newline): ${JSON.stringify(name)}`);
+        }
+        if (value === null) {
+          delete next[name];
+          continue;
+        }
+        if (/[\r\n]/.test(value)) {
+          throw new Error(`Invalid static header value for ${name} (contains newline)`);
+        }
+        next[name] = value;
+      }
+      if (Object.keys(next).length > 0) {
+        merged[route] = next;
+      } else {
+        delete merged[route];
+      }
+    }
   }
 
   return merged;

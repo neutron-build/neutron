@@ -115,7 +115,7 @@ Types:
 - `resolveRuntimeAliases(runtime)`
 - `resolveRuntimeNoExternal(runtime)`
 - `adapterNode(options?)`
-- `adapterStatic(options?)`
+- `adapterStatic(options?)` — supports `{ allowAppRoutes, precompress, writeHeadersFile, headers }`, where `headers` merges per-path static headers (or suppresses defaults with `null`) into `_headers` and `.neutron-static-policy.json`.
 - `adapterCloudflare(options?)`
 - `adapterVercel(options?)`
 - `adapterDocker(options?)`
@@ -153,7 +153,7 @@ Components:
 - `Form`
 - `Link`
 - `NavLink`
-- `Island`
+- `Island` — progressive hydration wrapper (`client="load" | "visible" | "idle" | "media" | "only"`). `client="only"` skips SSR execution, strips unused SSR imports of the island module, and renders an optional `fallback` until mounted.
 - `Image`
 - `ViewTransitions`
 
@@ -184,6 +184,12 @@ page has rendered, the route stylesheets it does not list; the client entry's
 and layouts' stylesheets (in every route's list) and links a `head()` adds stay.
 The cost: navigating back re-requests the sheet (normally an HTTP-cache hit)
 before the page renders.
+
+Static builds & PWAs (`neutron.config.ts`):
+
+- `client.speculationRules`: defaults to `true`; set `false` to omit `<script type="speculationrules">` (e.g. single-page static apps or strict `script-src 'self'` CSP), or pass `SpeculationRulesOptions`.
+- `csp`: `{ enabled, directives, reportOnly?, reportUri? }` computes exact SHA-256 hashes over each prerendered static route's HTML and merges the resulting CSP header into static adapter headers (`computeHtmlCspHeader`, `extractScriptHashes`, `extractStyleHashes`, `buildCspHeader` are also exported).
+- `pwa`: `{ precacheManifest: true | "<file>", include?, exclude? }` emits a content-hashed precache manifest JSON of canonical static routes, public files, and hashed `/assets/*` bundles (excluding `mode: "app"` routes and service worker scripts).
 
 Server Actions: `"use server"` modules, `getActionContext()`,
 `ServerActionError` — see [server-actions.md](./server-actions.md).

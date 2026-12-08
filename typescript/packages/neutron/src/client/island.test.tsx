@@ -24,4 +24,63 @@ describe("<Island>", () => {
     expect(html.match(/<neutron-island/g)?.length).toBe(1);
     expect(html).toContain("<div><span>inner</span></div>");
   });
+
+  it('skips executing the component during SSR for client="only"', () => {
+    let called = false;
+    function BrowserOnlyMap(): preact.VNode | null {
+      called = true;
+      throw new Error("should not execute on SSR");
+    }
+
+    const html = renderToString(
+      h(Island, {
+        component: BrowserOnlyMap,
+        client: "only",
+        __src: "/src/components/Map.tsx",
+        zoom: 12,
+      })
+    );
+
+    expect(called).toBe(false);
+    expect(html).toMatch(
+      /^<neutron-island [^>]*data-component="BrowserOnlyMap"[^>]*data-client="only"[^>]*data-props="\{&quot;zoom&quot;:12\}"[^>]*data-src="\/src\/components\/Map\.tsx"><\/neutron-island>$/
+    );
+  });
+
+  it('renders fallback without serializing it into data-props for client="only"', () => {
+    function BrowserOnly(): preact.VNode | null {
+      throw new Error("should not run on server");
+    }
+
+    const html = renderToString(
+      h(Island, {
+        component: BrowserOnly,
+        client: "only",
+        __src: "/src/components/BrowserOnly.tsx",
+        fallback: h("div", { class: "skeleton" }, "Loading map…"),
+        city: "Austin",
+      })
+    );
+
+    expect(html).toContain('<div class="skeleton">Loading map…</div>');
+    expect(html).toContain('data-props="{&quot;city&quot;:&quot;Austin&quot;}"');
+    expect(html).not.toContain("skeleton&quot;");
+  });
+
+  it('uses __componentName when SSR stripped component={null} for client="only"', () => {
+    const html = renderToString(
+      h(Island, {
+        component: null,
+        client: "only",
+        __src: "/src/components/MapShell.tsx",
+        __componentName: "MapShell",
+        fallback: h("span", null, "booting"),
+      })
+    );
+
+    expect(html).toContain('data-component="MapShell"');
+    expect(html).toContain('data-src="/src/components/MapShell.tsx"');
+    expect(html).toContain("<span>booting</span>");
+    expect(html).not.toContain("__componentName");
+  });
 });

@@ -68,38 +68,39 @@ export interface CspConfig {
 }
 
 /**
- * Extracts inline scripts from HTML and calculates SHA-256 hashes
- * SECURITY: Uses string splitting instead of complex regex to avoid ReDoS
+ * Extracts inline scripts from HTML and calculates SHA-256 hashes.
+ *
+ * Per CSP3, hashes are computed over the exact UTF-8 bytes between `>` and
+ * `</script>` (no trimming). Non-executable JSON data blocks (like
+ * `application/ld+json`) are skipped; `<script type="speculationrules">` IS
+ * hashed because browsers enforce `script-src` on it.
+ *
+ * SECURITY: Uses string scanning instead of backtracking regexes to avoid ReDoS.
  */
-function extractScriptHashes(html: string): Set<string> {
+export function extractScriptHashes(html: string): Set<string> {
   const hashes = new Set<string>();
 
-  // Find all script tags using safe string operations
   let pos = 0;
   while (pos < html.length) {
-    // Find opening tag
     const openStart = html.indexOf('<script', pos);
     if (openStart === -1) break;
 
     const openEnd = html.indexOf('>', openStart);
     if (openEnd === -1) break;
 
-    // Check if it has src attribute (skip external scripts)
     const tagContent = html.substring(openStart, openEnd + 1);
-    if (tagContent.includes(' src=') || tagContent.includes(' src ')) {
-      pos = openEnd + 1;
-      continue;
-    }
-
-    // Find closing tag
     const closeStart = html.indexOf('</script>', openEnd);
     if (closeStart === -1) break;
 
-    // Extract content between tags
-    const content = html.substring(openEnd + 1, closeStart).trim();
-    if (content) {
-      const hash = crypto.createHash('sha256').update(content, 'utf8').digest('base64');
-      hashes.add(`'sha256-${hash}'`);
+    // External scripts and JSON-only data scripts don't need inline hashes.
+    const isExternal = /\ssrc(?:\s*=|\s|>)/i.test(tagContent);
+    const isJsonData = /\stype\s*=\s*["']application\/(?:ld\+)?json["']/i.test(tagContent);
+    if (!isExternal && !isJsonData) {
+      const raw = html.substring(openEnd + 1, closeStart);
+      if (raw.trim()) {
+        const hash = crypto.createHash('sha256').update(raw, 'utf8').digest('base64');
+        hashes.add(`'sha256-${hash}'`);
+      }
     }
 
     pos = closeStart + 9; // '</script>'.length
@@ -109,89 +110,103 @@ function extractScriptHashes(html: string): Set<string> {
 }
 
 /**
- * Extracts inline styles from HTML and calculates SHA-256 hashes
- * SECURITY: Uses string splitting instead of complex regex to avoid ReDoS
+ * Extracts inline `<style>` elements and `style="..."` attributes from HTML
+ * and calculates their SHA-256 hashes.
+ *
+ * SECURITY: Uses string scanning instead of complex regexes to avoid ReDoS.
  */
-function extractStyleHashes(html: string): Set<string> {
-  const hashes = new Set<string>();
+export function extractStyleHashes(html: string): Set<string> {
+  const { elementHashes, attributeHashes } = extractStyleHashesDetailed(html);
+  return new Set([...elementHashes, ...attributeHashes]);
+}
 
-  // Find all style tags using safe string operations
+function extractStyleHashesDetailed(html: string): {
+  elementHashes: Set<string>;
+  attributeHashes: Set<string>;
+} {
+  const elementHashes = new Set<string>();
+  const attributeHashes = new Set<string>();
+
+  // Find all <style> elements using safe string operations
   let pos = 0;
   while (pos < html.length) {
-    // Find opening tag
     const openStart = html.indexOf('<style', pos);
     if (openStart === -1) break;
 
     const openEnd = html.indexOf('>', openStart);
     if (openEnd === -1) break;
 
-    // Find closing tag
     const closeStart = html.indexOf('</style>', openEnd);
     if (closeStart === -1) break;
 
-    // Extract content between tags
-    const content = html.substring(openEnd + 1, closeStart).trim();
-    if (content) {
-      const hash = crypto.createHash('sha256').update(content, 'utf8').digest('base64');
-      hashes.add(`'sha256-${hash}'`);
+    const raw = html.substring(openEnd + 1, closeStart);
+    if (raw.trim()) {
+      const hash = crypto.createHash('sha256').update(raw, 'utf8').digest('base64');
+      elementHashes.add(`'sha256-${hash}'`);
     }
 
     pos = closeStart + 8; // '</style>'.length
   }
 
-  // Also handle style attributes using a simple, safe regex
-  const styleAttrRegex = /style="([^"]*)"/gi;
+  // Also handle inline style attributes (CSP3 requires 'unsafe-hashes' for these)
+  const styleAttrRegex = /\sstyle="([^"]*)"/gi;
   let match;
   while ((match = styleAttrRegex.exec(html)) !== null) {
-    const content = match[1].trim();
-    if (content) {
-      const hash = crypto.createHash('sha256').update(content, 'utf8').digest('base64');
-      hashes.add(`'sha256-${hash}'`);
+    const raw = match[1];
+    if (raw.trim()) {
+      const hash = crypto.createHash('sha256').update(raw, 'utf8').digest('base64');
+      attributeHashes.add(`'sha256-${hash}'`);
     }
   }
 
-  return hashes;
+  return { elementHashes, attributeHashes };
 }
 
 /**
- * Builds CSP header string from directives and hashes
+ * Builds a CSP header string from directives and extracted hashes (or nonce).
+ *
+ * CSP3 note: adding a hash or nonce to a directive causes browsers to ignore
+ * `'unsafe-inline'` in that directive. When a directive explicitly includes
+ * `'unsafe-inline'` (e.g. for dynamic runtime `el.style` mutations), hashes
+ * are not appended to that directive so the caller's policy isn't silently
+ * broken.
  */
-function buildCspHeader(
+export function buildCspHeader(
   directives: CspDirectives,
   scriptHashes: Set<string>,
   styleHashes: Set<string>,
   reportUri?: string,
-  nonce?: string
+  nonce?: string,
+  hasStyleAttributeHashes: boolean = false
 ): string {
-  const finalDirectives = { ...directives };
+  const finalDirectives: CspDirectives = { ...directives };
 
   if (nonce) {
-    // Add nonce to script-src
-    finalDirectives['script-src'] = [
+    finalDirectives['script-src'] = dedupeTokens([
       ...(finalDirectives['script-src'] || ["'self'"]),
       `'nonce-${nonce}'`,
-    ];
+    ]);
 
-    // Add nonce to style-src
-    finalDirectives['style-src'] = [
+    finalDirectives['style-src'] = dedupeTokens([
       ...(finalDirectives['style-src'] || ["'self'"]),
       `'nonce-${nonce}'`,
-    ];
+    ]);
   } else {
-    // Add script hashes (hash-based CSP)
-    if (scriptHashes.size > 0) {
-      finalDirectives['script-src'] = [
-        ...(finalDirectives['script-src'] || ["'self'"]),
+    const baseScriptSrc = finalDirectives['script-src'] || ["'self'"];
+    if (scriptHashes.size > 0 && !baseScriptSrc.includes("'unsafe-inline'")) {
+      finalDirectives['script-src'] = dedupeTokens([
+        ...baseScriptSrc,
         ...Array.from(scriptHashes),
-      ];
+      ]);
     }
 
-    // Add style hashes
-    if (styleHashes.size > 0) {
-      finalDirectives['style-src'] = [
-        ...(finalDirectives['style-src'] || ["'self'"]),
+    const baseStyleSrc = finalDirectives['style-src'] || ["'self'"];
+    if (styleHashes.size > 0 && !baseStyleSrc.includes("'unsafe-inline'")) {
+      finalDirectives['style-src'] = dedupeTokens([
+        ...baseStyleSrc,
+        ...(hasStyleAttributeHashes ? ["'unsafe-hashes'"] : []),
         ...Array.from(styleHashes),
-      ];
+      ]);
     }
   }
 
@@ -211,6 +226,37 @@ function buildCspHeader(
   }
 
   return parts.join('; ');
+}
+
+function dedupeTokens(tokens: string[]): string[] {
+  return [...new Set(tokens)];
+}
+
+/**
+ * Compute the hash-based CSP header name and value for a prerendered HTML
+ * document. Intended for static builds (`neutron-ts build` / `adapterStatic`)
+ * where per-request nonces are impossible and hashes must cover the actual
+ * rendered HTML (including framework `<style>` and speculation-rules tags).
+ */
+export function computeHtmlCspHeader(
+  html: string,
+  config: CspConfig
+): { headerName: string; value: string } {
+  const scriptHashes = extractScriptHashes(html);
+  const { elementHashes, attributeHashes } = extractStyleHashesDetailed(html);
+  const styleHashes = new Set([...elementHashes, ...attributeHashes]);
+  const value = buildCspHeader(
+    config.directives,
+    scriptHashes,
+    styleHashes,
+    config.reportUri,
+    undefined,
+    attributeHashes.size > 0
+  );
+  const headerName = config.reportOnly
+    ? 'Content-Security-Policy-Report-Only'
+    : 'Content-Security-Policy';
+  return { headerName, value };
 }
 
 /**
@@ -305,7 +351,10 @@ export function cspPlugin(config: CspConfig): Plugin {
 
         // Extract hashes from inline scripts and styles (for hash-based CSP)
         const scriptHashes = useNonce ? new Set<string>() : extractScriptHashes(html);
-        const styleHashes = useNonce ? new Set<string>() : extractStyleHashes(html);
+        const styleDetail = useNonce
+          ? { elementHashes: new Set<string>(), attributeHashes: new Set<string>() }
+          : extractStyleHashesDetailed(html);
+        const styleHashes = new Set([...styleDetail.elementHashes, ...styleDetail.attributeHashes]);
 
         // Build CSP header
         const cspHeader = buildCspHeader(
@@ -313,7 +362,8 @@ export function cspPlugin(config: CspConfig): Plugin {
           scriptHashes,
           styleHashes,
           config.reportUri,
-          nonce
+          nonce,
+          styleDetail.attributeHashes.size > 0
         );
 
         // Inject as meta tag

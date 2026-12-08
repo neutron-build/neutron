@@ -286,6 +286,49 @@ describe("platform adapters", () => {
     expect(fs.existsSync(path.join(outDir, ".neutron-static-policy.json"))).toBe(true);
     expect(fs.existsSync(path.join(outDir, ".neutron-adapter-static.json"))).toBe(true);
   });
+
+  it("static adapter merges custom headers, supports null suppression, and rejects header injection", async () => {
+    const outDir = createTempOutDir();
+    fs.writeFileSync(path.join(outDir, "index.html"), "<html><body>home</body></html>", "utf-8");
+
+    const adapter = adapterStatic({
+      precompress: false,
+      headers: {
+        "/*": {
+          "Permissions-Policy": "camera=(self), geolocation=(self)",
+          "X-Frame-Options": null,
+        },
+        "/sw.js": {
+          "Cache-Control": "no-cache",
+        },
+      },
+    });
+    await adapter.adapt({
+      rootDir: outDir,
+      outDir,
+      routes: { total: 1, static: 1, app: 0 },
+      log: () => {},
+    });
+
+    const headersText = fs.readFileSync(path.join(outDir, "_headers"), "utf-8");
+    expect(headersText).toContain("Permissions-Policy: camera=(self), geolocation=(self)");
+    expect(headersText).toContain("X-Content-Type-Options: nosniff");
+    expect(headersText).not.toContain("X-Frame-Options: DENY");
+    expect(headersText).toContain("/sw.js\n  Cache-Control: no-cache");
+
+    expect(() =>
+      adapterStatic({
+        headers: {
+          "/*": { "X-Bad": "ok\r\nX-Injected: evil" },
+        },
+      }).adapt({
+        rootDir: outDir,
+        outDir,
+        routes: { total: 1, static: 1, app: 0 },
+        log: () => {},
+      })
+    ).toThrow(/contains newline/);
+  });
 });
 
 describe("server features an adapter cannot serve", () => {

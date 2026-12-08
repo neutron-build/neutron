@@ -159,6 +159,18 @@ describe("island marker base style", () => {
     expect(head).toContain("<style>neutron-island{display:contents}</style>");
     expect(head).not.toContain("width:100%");
   });
+
+  it("threads the CSP nonce onto both framework inline <style> tags when present", () => {
+    const head = renderDocumentHead("/", null, [], "abc123-_=");
+    expect(head).toContain('<style nonce="abc123-_=">html{background:var(--neutron-bg,#0A0A0A);color-scheme:var(--neutron-color-scheme,dark)}</style>');
+    expect(head).toContain('<style nonce="abc123-_=">neutron-island{display:contents}</style>');
+  });
+
+  it("rejects hostile nonce values on inline <style> tags", () => {
+    const head = renderDocumentHead("/", null, [], 'bad" onload="alert(1)');
+    expect(head).toContain("<style>neutron-island{display:contents}</style>");
+    expect(head).not.toContain("onload");
+  });
 });
 
 describe("defaultTitle", () => {
