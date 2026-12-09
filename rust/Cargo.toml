@@ -25,7 +25,7 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-license = "BSL-1.1"
+license = "MIT"
 authors = ["Tyler"]
 repository = "https://github.com/neutron-build/neutron"
 homepage = "https://github.com/neutron-build/neutron"
