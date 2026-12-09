@@ -42,11 +42,23 @@ func captureMigrationNamespace(ctx context.Context, q migrationQuerier) (*migrat
 	if err := n.validate(ctx, q); err != nil {
 		return nil, err
 	}
-	var visible *uint32
-	if err := q.QueryRow(ctx, "SELECT pg_catalog.to_regclass('_neutron_migrations')::oid").Scan(&visible); err != nil {
+	// Resolve the visible relation's schema from one catalog snapshot. A
+	// concurrent runner may create history in our schema after validate.
+	var visibleSchemaOID *uint32
+	if err := q.QueryRow(ctx, `
+		SELECT (
+			SELECT ns.oid
+			FROM pg_catalog.unnest(pg_catalog.current_schemas(true)) WITH ORDINALITY AS path(name, position)
+			JOIN pg_catalog.pg_namespace ns ON ns.nspname = path.name
+			JOIN pg_catalog.pg_class c ON c.relnamespace = ns.oid
+			WHERE c.relname = '_neutron_migrations'
+			ORDER BY path.position
+			LIMIT 1
+		)
+	`).Scan(&visibleSchemaOID); err != nil {
 		return nil, err
 	}
-	if visible != nil && *visible != n.historyOID {
+	if visibleSchemaOID != nil && *visibleSchemaOID != n.schemaOID {
 		return nil, fmt.Errorf("migration history is shadowed by a temporary or later search_path relation")
 	}
 	if n.historyOID != 0 {

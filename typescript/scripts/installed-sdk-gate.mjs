@@ -64,9 +64,10 @@ function packSql(){
  run('pnpm',['pack','--pack-destination',work],pkg);
  tarballs.sql={file:path.join(work,'neutron-build-sql-'+meta.version+'.tgz')};
 }
-function consumer(label,deps){
+function consumer(label,deps,peerOverrides={}){
  const dir=path.join(work,label);mkdirSync(dir);
- const overrides=tarballs.sql?{'@neutron-build/sql':'file:'+tarballs.sql.file}:undefined;
+ const overrides={...peerOverrides};
+ if(tarballs.sql)overrides['@neutron-build/sql']='file:'+tarballs.sql.file;
  writeFileSync(path.join(dir,'package.json'),JSON.stringify({name:'installed-'+label,private:true,type:'module',dependencies:deps,overrides},null,2));
  run('npm',['install','--engine-strict','--omit=optional','--no-audit','--no-fund'],dir,300000);
  return dir;
@@ -114,7 +115,10 @@ try{
   check('nucleus all-export strict declarations',()=>types(dir,fixture(dir,'nucleus-consumer.ts')));
   check('nucleus installed imports/live families/control refusals',()=>runtime(dir,fixture(dir,'nucleus-live.mjs')));
  }else{
-  const base=check('clean data optional peers absent install',()=>consumer('data-base',{'@neutron-build/data':'file:'+tarballs.data.file,'@types/node':'22.10.7'}));
+  // npm resolves Drizzle's optional postgres >=3 peer even for this
+  // profile. Align that range with the SDK's supported major so npm can
+  // resolve the tree. The runtime check still requires every peer to be absent.
+  const base=check('clean data optional peers absent install',()=>consumer('data-base',{'@neutron-build/data':'file:'+tarballs.data.file,'@types/node':'22.10.7'},{'drizzle-orm':{postgres:'^3.4.7'}}));
   check('data root strict declarations without optional peers',()=>types(base,fixture(base,'data-root-consumer.ts')));
   check('data optional peer absence/runtime refusals',()=>runtime(base,fixture(base,'data-optional.mjs')));
   const deps={'@neutron-build/data':'file:'+tarballs.data.file,postgres:'3.4.8','drizzle-orm':'0.45.2','@libsql/client':'0.17.0','@types/node':'22.10.7'};
