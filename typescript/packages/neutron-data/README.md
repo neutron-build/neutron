@@ -143,6 +143,24 @@ against a real server (disposable `i03_`-prefixed databases); the SQLite leg
 runs the same against real database files in temp directories. Version
 claims outside this table are not made.
 
+For a clean npm install without optional drivers, npm may select Postgres.js
+4 through Drizzle's `>=3` peer range and report `ERESOLVE` against this
+package's `^3.4.7` range. If that happens, add this override to the root
+`package.json`:
+
+```json
+{
+  "overrides": {
+    "drizzle-orm": {
+      "postgres": "^3.4.7"
+    }
+  }
+}
+```
+
+The override aligns the peer ranges without adding Postgres.js as a direct
+dependency.
+
 ## Other drivers
 
 Cache (memory/Redis/Nucleus), sessions (memory/Redis), queues
