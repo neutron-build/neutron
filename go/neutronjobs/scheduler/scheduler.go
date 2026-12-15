@@ -15,9 +15,13 @@
 //
 //   - Cron schedules follow Vixie cron DST rules; see Cron. Every is pure
 //     elapsed time.
-//   - Waits are capped at MaxWait (default 30s), and the next occurrence is
-//     recomputed from the wall clock after every wake, so a host suspend or a
-//     clock step cannot strand a long timer.
+//   - Waits are capped at MaxWait (default 30s), and due occurrences are
+//     checked against the wall clock after every wake, so a host suspend or
+//     a clock step cannot strand a long timer.
+//   - A wall clock stepped back (by NTP, after running ahead) is noticed when
+//     the next occurrence computed before the step is more than a period
+//     ahead of the clock, and the entry is reloaded from the Store. See
+//     "Clock steps" below for a claim that the step left in the future.
 //   - Missed occurrences (process down, host asleep) coalesce to the latest
 //     one that is due. CatchUpOnce, the default, runs it once, subject to
 //     WithMaxLateness; CatchUpNone claims it without running it. An entry with
@@ -25,6 +29,40 @@
 //     one after it is loaded.
 //   - A Func that panics is recovered and logged with the entry id. The
 //     context passed to a Func is cancelled by Stop.
+//
+// # Clock steps
+//
+// A Store keeps one value per entry, the latest occurrence claimed, and a
+// claim must be later than it. A process whose wall clock runs ahead (a
+// forward step later corrected, or a replica whose clock is wrong) can
+// therefore claim an occurrence that is in the future for everyone else,
+// and nothing earlier could be claimed until real time reached it.
+//
+// The scheduler cannot tell a forward step from a host waking from sleep,
+// so while its own clock is ahead it claims and runs what that clock says
+// is due. Two rules bound the damage:
+//
+//   - A Store with a clock of its own refuses a claim later than its clock
+//     plus ClockTolerance, returning ErrClockAhead (neutronjobs's SQL store
+//     uses the database's clock). The scheduler logs the occurrence as an
+//     error and skips it, so one replica with a fast clock cannot claim
+//     occurrences ahead of the others; the replicas with a correct clock run
+//     them on time.
+//   - When the latest claim in the Store is more than ClockTolerance ahead of
+//     the clock (found when an entry is loaded, after a backward step, or
+//     after a lost claim), the scheduler logs it as an error and does not
+//     wait for it. It carries on from the current time, without back-filling,
+//     claiming the occurrences before that future claim under a second key,
+//     the entry's id followed by ClockStepSuffix, so that schedulers sharing
+//     the Store still run each of them once. It never lowers the entry's own
+//     value: the occurrence claimed in the future still runs at most once,
+//     and from it onwards claims go back to the entry's own key.
+//
+// The price of not stalling is that, of the occurrences claimed while the
+// clock was ahead, only the latest is remembered: an earlier one can run
+// again when real time reaches it. The same holds for a clock stepped back
+// more than ClockTolerance below occurrences it had correctly claimed. A
+// step back within ClockTolerance is simply waited out.
 //
 // Start and Stop have the shape of a neutron.LifecycleHook's OnStart and
 // OnStop:
@@ -44,6 +82,24 @@ import (
 	"sync"
 	"time"
 )
+
+// ClockTolerance is how far ahead of a clock a claimed occurrence may lie
+// before it is treated as the product of a clock that was ahead: a Store with
+// its own clock refuses such a claim (ErrClockAhead), and a scheduler that
+// finds one in its Store carries on past it (see "Clock steps" in the
+// package documentation). Clocks kept by NTP differ by far less.
+const ClockTolerance = time.Minute
+
+// ClockStepSuffix is appended to an entry's id to form the second Store key
+// the scheduler claims under while the entry's latest claim lies in the
+// future (see "Clock steps"). A Store that dispatches on the id must treat
+// id+ClockStepSuffix as belonging to id.
+const ClockStepSuffix = "#clock-step"
+
+// ErrClockAhead is returned, wrapped, by a Store's Claim when the occurrence
+// is later than the store's own clock plus ClockTolerance: the claiming
+// process's clock is ahead. The scheduler logs the occurrence and skips it.
+var ErrClockAhead = errors.New("scheduler: occurrence is ahead of the store's clock")
 
 // Func is the work run for one occurrence. occurrence is the scheduled
 // instant, not the time the run started, so a catch-up run knows which slot
@@ -179,6 +235,10 @@ type entry struct {
 	retryAt     time.Time
 	running     int
 	removed     bool
+	// fence, when set, is a claim in the Store that was in the future when
+	// the entry was loaded: occurrences before it are claimed under
+	// id+ClockStepSuffix (see "Clock steps").
+	fence time.Time
 }
 
 // New returns a stopped Scheduler.
@@ -380,30 +440,38 @@ func (s *Scheduler) handle(ctx context.Context, e *entry) {
 		return
 	}
 	e.retryAt = time.Time{}
-	loaded, next := e.loaded, e.next
+	if e.loaded && !e.next.IsZero() {
+		// The wall clock stepped back: the occurrence computed before the
+		// step is more than a period ahead of it. Reload from the Store
+		// rather than wait for it.
+		if n := e.sched.Next(now); !n.IsZero() && n.Before(e.next) {
+			e.loaded = false
+		}
+	}
+	loaded, next, fence := e.loaded, e.next, e.fence
 	s.mu.Unlock()
 
 	if !loaded {
-		last, err := s.storeLast(ctx, e.id)
-		if err != nil {
-			s.retryLater(e, now, "read schedule history", err)
+		var ok bool
+		if next, fence, ok = s.load(ctx, e, now); !ok {
 			return
 		}
-		if last.IsZero() {
-			next = e.sched.Next(now) // no history: never back-fill
-		} else {
-			next = e.sched.Next(last)
-		}
-		s.mu.Lock()
-		e.loaded, e.lastClaimed, e.next = true, last, next
-		s.mu.Unlock()
 	}
 	if next.IsZero() || now.Before(next) {
 		return
 	}
 
 	due := latestDue(e.sched, next, now)
-	claimed, err := s.storeClaim(ctx, e.id, due)
+	key := e.id
+	if !fence.IsZero() && due.Before(fence) {
+		key = e.id + ClockStepSuffix
+	}
+	claimed, err := s.storeClaim(ctx, key, due)
+	if errors.Is(err, ErrClockAhead) {
+		s.logger.Error("occurrence not claimed: this process's clock is ahead of the schedule store's; check its time synchronisation",
+			"schedule_id", e.id, "occurrence", due, "error", err)
+		claimed, err = false, nil
+	}
 	if err != nil {
 		s.retryLater(e, now, "claim occurrence", err)
 		return
@@ -417,9 +485,15 @@ func (s *Scheduler) handle(ctx context.Context, e *entry) {
 
 	s.mu.Lock()
 	e.next = following
+	if !fence.IsZero() && !due.Before(fence) {
+		e.fence = time.Time{} // past the future claim: back on the entry's own key
+	}
 	if !claimed {
 		s.mu.Unlock()
 		s.logger.Debug("occurrence already claimed elsewhere", "schedule_id", e.id, "occurrence", due)
+		if fence.IsZero() {
+			s.checkFutureClaim(ctx, e, now)
+		}
 		return
 	}
 	e.lastClaimed = due
@@ -449,6 +523,60 @@ func (s *Scheduler) handle(ctx context.Context, e *entry) {
 		s.logger.Info("running missed occurrence once (catch-up)", "schedule_id", e.id, "occurrence", due, "late", late)
 	}
 	go s.run(ctx, e, due)
+}
+
+// load reads e's history from the Store and computes its next occurrence. It
+// reports false, having scheduled a retry, if the Store failed.
+func (s *Scheduler) load(ctx context.Context, e *entry, now time.Time) (next, fence time.Time, ok bool) {
+	last, err := s.storeLast(ctx, e.id)
+	if err != nil {
+		s.retryLater(e, now, "read schedule history", err)
+		return time.Time{}, time.Time{}, false
+	}
+	switch {
+	case last.After(now.Add(ClockTolerance)):
+		// Claimed by a clock that was ahead (see "Clock steps"). Carry on
+		// from now under the second key, without back-filling.
+		stepped, err := s.storeLast(ctx, e.id+ClockStepSuffix)
+		if err != nil {
+			s.retryLater(e, now, "read schedule history", err)
+			return time.Time{}, time.Time{}, false
+		}
+		fence = last
+		next = e.sched.Next(maxTime(now, stepped))
+		s.logger.Error("schedule store holds an occurrence claimed ahead of this clock: a clock was stepped or is wrong; "+
+			"carrying on from now, and the future occurrence will not run again",
+			"schedule_id", e.id, "claimed", last, "now", now)
+	case last.IsZero():
+		next = e.sched.Next(now) // no history: never back-fill
+	default:
+		next = e.sched.Next(last)
+	}
+	s.mu.Lock()
+	e.loaded, e.lastClaimed, e.next, e.fence = true, last, next, fence
+	s.mu.Unlock()
+	return next, fence, true
+}
+
+// checkFutureClaim runs after a lost claim on e's own key: if another
+// process's clock put the latest claim in the future, reload e so that it
+// carries on past it instead of losing every claim until then.
+func (s *Scheduler) checkFutureClaim(ctx context.Context, e *entry, now time.Time) {
+	last, err := s.storeLast(ctx, e.id)
+	if err != nil || !last.After(now.Add(ClockTolerance)) {
+		return
+	}
+	s.mu.Lock()
+	e.loaded = false
+	s.mu.Unlock()
+	s.poke()
+}
+
+func maxTime(a, b time.Time) time.Time {
+	if a.After(b) {
+		return a
+	}
+	return b
 }
 
 func (s *Scheduler) run(ctx context.Context, e *entry, occurrence time.Time) {

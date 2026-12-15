@@ -379,6 +379,14 @@ err := q.Schedule(ctx, "CRON_TZ=Europe/London 30 1 * * *", "nightly-report", nil
   each occurrence is still enqueued once, and a restart catches up once on
   the latest missed occurrence. The default store is per-queue memory, which
   forgets everything on restart.
+- Claims assume clocks within a minute of each other
+  (`scheduler.ClockTolerance`). The SQL store refuses a claim more than that
+  ahead of the database's clock, so a replica with a fast clock cannot claim
+  occurrences in the future; it logs and skips them. A claim that is already
+  in the future (a forward clock step, later corrected) does not stall the
+  schedule: it carries on from the current time, and the future occurrence
+  does not run again. See "Clock steps" in the `scheduler` package docs for
+  what this costs.
 - The schedule id defaults to `jobType + " " + spec`. A second `Schedule`
   with the same id is an error; set one with `WithScheduleID`.
 

@@ -46,7 +46,13 @@ fixes below; v0.5.0 includes it. See the [Go README](go/README.md) and
 - `neutronjobs.NewSQLScheduleStore`, a schedule store shared through the
   `_neutron_schedules` table (created by `Queue.EnsureSchema`), so replicas
   enqueue each occurrence once. `WithScheduleID` and `WithScheduleStore`
-  configure `Queue.Schedule`.
+  configure `Queue.Schedule`. It refuses a claim more than
+  `scheduler.ClockTolerance` (1 minute) ahead of the database's clock with
+  `scheduler.ErrClockAhead`, so a replica with a fast clock cannot claim
+  occurrences ahead of the others. A claim already in the future (a clock
+  stepped forward and corrected) does not stall a schedule: the scheduler
+  carries on from the current time under a second key
+  (`scheduler.ClockStepSuffix`) and does not run the future occurrence again.
 - `neutronrealtime.NewWebSocketHandler(WebSocketOptions)`: routes client
   messages to `OnMessage` instead of relaying them, with a per-request room,
   an Origin check (`TrustedOrigins`), pings, per-write deadlines, close with

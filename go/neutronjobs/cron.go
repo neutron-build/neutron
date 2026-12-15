@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 	"time"
 
@@ -168,6 +169,13 @@ func (r *routedStore) del(id string) {
 func (r *routedStore) get(id string) (scheduler.Store, error) {
 	r.mu.RLock()
 	st, ok := r.by[id]
+	if !ok {
+		// The scheduler's second key for an entry (see "Clock steps" in
+		// package scheduler) lives in the entry's store.
+		if base, cut := strings.CutSuffix(id, scheduler.ClockStepSuffix); cut {
+			st, ok = r.by[base]
+		}
+	}
 	r.mu.RUnlock()
 	if !ok {
 		return nil, fmt.Errorf("neutronjobs: schedule %q has no store", id)

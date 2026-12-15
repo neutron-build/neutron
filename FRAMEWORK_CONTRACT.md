@@ -714,6 +714,18 @@ repeat a claimed occurrence, and processes sharing a store run each occurrence
 once between them. Work that must happen at least once is enqueued as a
 durable job from the scheduled run.
 
+**Clock steps.** These guarantees assume clocks that agree to within a small
+tolerance (Go: one minute). A process whose clock runs ahead could otherwise
+claim an occurrence in the future, after which nothing earlier can be
+claimed: the schedule stalls until real time reaches it, for every process
+sharing the store. A store with a clock of its own (a database) SHOULD refuse
+a claim later than its clock plus the tolerance. A scheduler that finds the
+latest claim further ahead of its clock than the tolerance MUST NOT stall: it
+carries on from the current time without back-filling, and MUST NOT claim the
+future occurrence again. Of the occurrences a fast clock claimed, an SDK that
+stores only the latest claim can remember only that one, so an earlier one
+may run again when real time reaches it; the SDK documents this.
+
 Go: `neutronjobs/scheduler` (`Cron`, `InLocation`, `Every`, `Store`,
 `NewMemoryStore`, `NewFileStore`) and `neutronjobs.Queue.Schedule`, which runs
 on it, with `neutronjobs.NewSQLScheduleStore` as the store shared across
