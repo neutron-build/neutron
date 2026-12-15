@@ -109,6 +109,17 @@ errors render as RFC 7807 `application/problem+json`; middleware
 (`Logger`, `Recover`, rate limiting, and the rest of the contract stack) is
 composed with `app.Router().Group(prefix, mw...)` or `WithMiddleware`.
 
+### Building without the validator
+
+Typed inputs are checked against their `validate:` struct tags by
+`go-playground/validator`, which adds roughly 2.8 MB to a small binary. A
+service that validates its own input can drop it with
+`go build -tags neutron_novalidate`. That build fails closed: registering a
+typed route whose input type (or any struct inside it) declares a `validate`
+tag panics at startup, and so does `neutron.Validate` on such a value, so
+input the types say to reject is never silently accepted. Measure the saving
+for your Go version with `sh go/benchmarks/binary-size/size.sh`.
+
 ## Testing
 
 ```bash

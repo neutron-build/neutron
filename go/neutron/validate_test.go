@@ -4,7 +4,18 @@ import (
 	"testing"
 )
 
+// requireValidator skips a test that exercises go-playground/validator when
+// the package is built with -tags neutron_novalidate. Those tests declare
+// validate tags, which that build refuses by design (validate_off_test.go).
+func requireValidator(t *testing.T) {
+	t.Helper()
+	if !validatorCompiledIn {
+		t.Skip("validator compiled out (-tags neutron_novalidate)")
+	}
+}
+
 func TestValidateRequired(t *testing.T) {
+	requireValidator(t)
 	type Input struct {
 		Name string `json:"name" validate:"required"`
 	}
@@ -21,6 +32,7 @@ func TestValidateRequired(t *testing.T) {
 }
 
 func TestValidateRequiredPasses(t *testing.T) {
+	requireValidator(t)
 	type Input struct {
 		Name string `json:"name" validate:"required"`
 	}
@@ -31,6 +43,7 @@ func TestValidateRequiredPasses(t *testing.T) {
 }
 
 func TestValidateMinMax(t *testing.T) {
+	requireValidator(t)
 	type Input struct {
 		Name string `json:"name" validate:"min=3,max=10"`
 	}
@@ -44,6 +57,7 @@ func TestValidateMinMax(t *testing.T) {
 }
 
 func TestValidateMinMaxPass(t *testing.T) {
+	requireValidator(t)
 	type Input struct {
 		Name string `json:"name" validate:"min=3,max=10"`
 	}
@@ -54,6 +68,7 @@ func TestValidateMinMaxPass(t *testing.T) {
 }
 
 func TestValidateEmail(t *testing.T) {
+	requireValidator(t)
 	type Input struct {
 		Email string `json:"email" validate:"email"`
 	}
@@ -70,6 +85,7 @@ func TestValidateEmail(t *testing.T) {
 }
 
 func TestValidateOneof(t *testing.T) {
+	requireValidator(t)
 	type Input struct {
 		Role string `json:"role" validate:"oneof=admin user moderator"`
 	}
@@ -86,6 +102,7 @@ func TestValidateOneof(t *testing.T) {
 }
 
 func TestValidateOmitempty(t *testing.T) {
+	requireValidator(t)
 	type Input struct {
 		Age int `json:"age" validate:"omitempty,gte=0,lte=150"`
 	}
@@ -103,6 +120,7 @@ func TestValidateOmitempty(t *testing.T) {
 }
 
 func TestValidateGteLte(t *testing.T) {
+	requireValidator(t)
 	type Input struct {
 		Score int `json:"score" validate:"gte=1,lte=100"`
 	}
@@ -119,6 +137,7 @@ func TestValidateGteLte(t *testing.T) {
 }
 
 func TestValidateMultipleErrors(t *testing.T) {
+	requireValidator(t)
 	type Input struct {
 		Name  string `json:"name" validate:"required"`
 		Email string `json:"email" validate:"required,email"`
