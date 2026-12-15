@@ -94,3 +94,79 @@ func TestScanRowArrayCodecSyntax(t *testing.T) {
 		t.Fatalf("array decoded incorrectly: %+v", got)
 	}
 }
+
+// db:"-" opts a field out of scanning, and an explicit db tag keeps its column
+// even when a later untagged field infers the same name from json or its Go
+// name. Previously db:"-" fell back to the json tag and the last declared
+// field silently took the column.
+func TestScanRowTagPrecedence(t *testing.T) {
+	type row struct {
+		ID       string `db:"id"`
+		Secret   string `db:"-" json:"secret"`
+		Name     string `db:"display_name"`
+		Shadow   string `json:"display_name"`
+		Email    string
+		EmailDup string `json:"email"`
+	}
+	rows := &mockScanRows{
+		cols: []string{"id", "secret", "display_name", "email"},
+		oids: []uint32{pgtype.TextOID, pgtype.TextOID, pgtype.TextOID, pgtype.TextOID},
+		vals: []*string{strPtr("1"), strPtr("leaked"), strPtr("Ada"), strPtr("a@example.com")},
+	}
+	var got row
+	if err := scanRow(rows, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Secret != "" {
+		t.Errorf(`db:"-" field was written: %q`, got.Secret)
+	}
+	if got.Name != "Ada" || got.Shadow != "" {
+		t.Errorf("explicit db tag lost its column: Name=%q Shadow=%q", got.Name, got.Shadow)
+	}
+	if got.Email != "a@example.com" || got.EmailDup != "" {
+		t.Errorf("first inferred field should win: Email=%q EmailDup=%q", got.Email, got.EmailDup)
+	}
+	if got.ID != "1" {
+		t.Errorf("ID = %q", got.ID)
+	}
+}
+
+// PostgreSQL's text rendering of timestamps parses even when the column does
+// not carry a timestamp OID (NI-004: "2026-08-13 02:56:38.833736+00" was
+// rejected as an unrecognized time format).
+func TestParseTimeValuePostgresText(t *testing.T) {
+	cases := map[string]time.Time{
+		"2026-08-13 02:56:38.833736+00": time.Date(2026, 8, 13, 2, 56, 38, 833736000, time.UTC),
+		"2026-08-13 02:56:38+00":        time.Date(2026, 8, 13, 2, 56, 38, 0, time.UTC),
+		"2026-08-13 08:26:38.5+05:30":   time.Date(2026, 8, 13, 2, 56, 38, 500000000, time.UTC),
+		"1890-01-01 00:00:00-00:01:15":  time.Date(1890, 1, 1, 0, 1, 15, 0, time.UTC),
+		"2026-08-13 02:56:38.833736":    time.Date(2026, 8, 13, 2, 56, 38, 833736000, time.UTC),
+		"2026-08-13":                    time.Date(2026, 8, 13, 0, 0, 0, 0, time.UTC),
+		"2026-08-13T02:56:38Z":          time.Date(2026, 8, 13, 2, 56, 38, 0, time.UTC),
+		"1786589798000":                 time.UnixMilli(1786589798000).UTC(),
+	}
+	for in, want := range cases {
+		got, err := parseTimeValue(in)
+		if err != nil {
+			t.Errorf("parseTimeValue(%q): %v", in, err)
+			continue
+		}
+		if !got.Equal(want) {
+			t.Errorf("parseTimeValue(%q) = %v, want %v", in, got, want)
+		}
+	}
+	type row struct {
+		TS time.Time `db:"ts"`
+	}
+	var got row
+	rows := &mockScanRows{cols: []string{"ts"}, oids: []uint32{pgtype.TextOID}, vals: []*string{strPtr("2026-08-13 02:56:38.833736+00")}}
+	if err := scanRow(rows, &got); err != nil {
+		t.Fatal(err)
+	}
+	if !got.TS.Equal(cases["2026-08-13 02:56:38.833736+00"]) {
+		t.Fatalf("scanned %v", got.TS)
+	}
+	if _, err := parseTimeValue("13/08/2026"); err == nil {
+		t.Error("expected an error for an unrecognized layout")
+	}
+}

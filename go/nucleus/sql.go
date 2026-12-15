@@ -120,6 +120,50 @@ func (s *SQLModel) Exec(ctx context.Context, query string, args ...any) (int64, 
 	return tag.RowsAffected(), nil
 }
 
+// columnFieldMap maps result column names to struct field indices.
+//
+// A field's column is its `db` tag; without one, the name part of its `json`
+// tag; without either (or with `json:"-"`), its lower-cased Go name.
+// `db:"-"` excludes the field: it is never written by a scan, even when a
+// column happens to share its json or Go name.
+//
+// When two fields claim the same column, an explicit `db` tag wins over a
+// name inferred from `json` or the Go name, and otherwise the first declared
+// field wins. Before this, the last declared field silently took the column,
+// so an untagged field could steal the value meant for an explicitly tagged
+// one.
+func columnFieldMap(rt reflect.Type) map[string]int {
+	const (
+		inferred = iota
+		explicit
+	)
+	tagMap := make(map[string]int, rt.NumField())
+	rank := make(map[string]int, rt.NumField())
+	for i := 0; i < rt.NumField(); i++ {
+		f := rt.Field(i)
+		name, level := f.Tag.Get("db"), explicit
+		if name == "-" {
+			continue
+		}
+		if name == "" {
+			level = inferred
+			name = f.Tag.Get("json")
+			if idx := strings.Index(name, ","); idx != -1 {
+				name = name[:idx]
+			}
+			if name == "" || name == "-" {
+				name = strings.ToLower(f.Name)
+			}
+		}
+		if prev, taken := rank[name]; taken && prev >= level {
+			continue
+		}
+		tagMap[name] = i
+		rank[name] = level
+	}
+	return tagMap
+}
+
 // scanRow scans a pgx row into a struct using `db` tags.
 func scanRow(rows pgx.Rows, dest any) error {
 	rv := reflect.ValueOf(dest)
@@ -141,25 +185,7 @@ func scanRow(rows pgx.Rows, dest any) error {
 		colNames[i] = fd.Name
 	}
 
-	// Map db tags to field indices
-	tagMap := make(map[string]int, rt.NumField())
-	for i := 0; i < rt.NumField(); i++ {
-		f := rt.Field(i)
-		tag := f.Tag.Get("db")
-		if tag == "" || tag == "-" {
-			// Fall back to json tag
-			tag = f.Tag.Get("json")
-			if tag != "" {
-				if idx := strings.Index(tag, ","); idx != -1 {
-					tag = tag[:idx]
-				}
-			}
-		}
-		if tag == "" || tag == "-" {
-			tag = strings.ToLower(f.Name)
-		}
-		tagMap[tag] = i
-	}
+	tagMap := columnFieldMap(rt)
 
 	// Scan all columns as nullable strings, then convert to target types.
 	// The string intermediary handles NULL columns uniformly and sidesteps
@@ -203,10 +229,22 @@ func scanRow(rows pgx.Rows, dest any) error {
 	return nil
 }
 
+// pgTextTimeLayouts are PostgreSQL's text renderings of timestamptz,
+// timestamp and date values. Fractional seconds are optional in each.
+var pgTextTimeLayouts = []string{
+	"2006-01-02 15:04:05.999999999Z07:00:00",
+	"2006-01-02 15:04:05.999999999Z07:00",
+	"2006-01-02 15:04:05.999999999Z07",
+	"2006-01-02 15:04:05.999999999",
+	"2006-01-02",
+}
+
 // parseTimeValue parses a time value from a string. Supports:
 //   - Unix milliseconds: "1712000000000"
 //   - RFC3339: "2024-04-01T12:00:00Z"
 //   - RFC3339Nano: "2024-04-01T12:00:00.000000Z"
+//   - PostgreSQL text: "2024-04-01 12:00:00.123456+00", without a zone
+//     (read as UTC), or a bare date
 //   - Empty or "0": zero time
 func parseTimeValue(s string) (time.Time, error) {
 	if s == "" || s == "0" {
@@ -223,6 +261,17 @@ func parseTimeValue(s string) (time.Time, error) {
 	// Try RFC3339Nano
 	if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
 		return t.UTC(), nil
+	}
+	// PostgreSQL's own text rendering ("2026-08-13 02:56:38.833736+00"): a
+	// space separator and an hour-only or hour:minute offset. Columns with a
+	// timestamp OID are decoded by pgtype before reaching here; this covers
+	// the same rendering arriving under a text OID (an expression, a view, or
+	// a server that reports TEXT for it). A value with no offset is a
+	// TIMESTAMP WITHOUT TIME ZONE and is read as UTC, matching pgtype.
+	for _, layout := range pgTextTimeLayouts {
+		if t, err := time.Parse(layout, s); err == nil {
+			return t.UTC(), nil
+		}
 	}
 	return time.Time{}, fmt.Errorf("unrecognized time format: %s", s)
 }
