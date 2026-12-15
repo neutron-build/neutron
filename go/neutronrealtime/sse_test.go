@@ -2,10 +2,12 @@ package neutronrealtime
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestSSEHandler(t *testing.T) {
@@ -60,4 +62,40 @@ func TestSSEWithoutFlusherIsProblem(t *testing.T) {
 	handler.ServeHTTP(&noFlushWriter{w: w}, httptest.NewRequest("GET", "/events", nil))
 
 	assertProblem(t, w, http.StatusInternalServerError, "internal", "Internal Server Error")
+}
+
+// A stream outlives the server's WriteTimeout: each write gets a rolling
+// deadline instead. Before this, every SSE stream served by App.Run ended
+// after the 10s default WriteTimeout with an unexpected EOF.
+func TestSSEOutlivesServerWriteTimeout(t *testing.T) {
+	handler := SSEHandler(func(ctx interface{ Done() <-chan struct{} }, send func(string, []byte) error) error {
+		for i := 0; i < 8; i++ {
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-time.After(100 * time.Millisecond):
+			}
+			if err := send("tick", []byte("x")); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	srv := httptest.NewUnstartedServer(handler)
+	srv.Config.WriteTimeout = 300 * time.Millisecond
+	srv.Start()
+	defer srv.Close()
+
+	resp, err := http.Get(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("stream cut short after %d events: %v", strings.Count(string(body), "event: tick"), err)
+	}
+	if n := strings.Count(string(body), "event: tick"); n != 8 {
+		t.Fatalf("got %d events, want 8", n)
+	}
 }
