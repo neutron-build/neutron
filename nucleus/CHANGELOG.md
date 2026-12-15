@@ -5,6 +5,38 @@ Notable changes to the Nucleus engine. Format follows
 
 ## [Unreleased]
 
+### Added
+
+- **TCP keepalive on every client connection.** A client that vanished
+  without closing its socket (crashed host, dropped NAT mapping) kept its
+  pgwire connection and its `max_connections` slot until the OS noticed:
+  about two hours with default settings. Accepted client sockets now get
+  `SO_KEEPALIVE` with knobs named after PostgreSQL's, so a dead peer is found
+  in about two minutes by default:
+
+  | Key | Default | Environment |
+  |---|---|---|
+  | `server.tcp_keepalives_idle_secs` | 60 | `NUCLEUS_SERVER_TCP_KEEPALIVES_IDLE_SECS` |
+  | `server.tcp_keepalives_interval_secs` | 10 | `NUCLEUS_SERVER_TCP_KEEPALIVES_INTERVAL_SECS` |
+  | `server.tcp_keepalives_count` | 6 | `NUCLEUS_SERVER_TCP_KEEPALIVES_COUNT` |
+  | `server.tcp_user_timeout_ms` | 0 | `NUCLEUS_SERVER_TCP_USER_TIMEOUT_MS` |
+
+  0 keeps the OS default for each. `tcp_user_timeout_ms` sets
+  `TCP_USER_TIMEOUT` and applies on Linux only. Values Linux would reject are
+  refused at startup.
+
+### Changed
+
+- **`server.idle_timeout_secs` is honoured, and its default is now 0
+  (off).** It was parsed and documented with a default of 300 but never
+  applied. It is now an idle-session timeout: a session that sends no message
+  for that long gets `FATAL 57P05` and is closed. Time spent running a
+  statement does not count. Unlike PostgreSQL's `idle_session_timeout`, it
+  also ends a session that is idle inside a transaction, and that
+  transaction is rolled back. The default is 0 because enforcing the old 300
+  would start closing the healthy idle connections client pools keep. A
+  config that sets the key explicitly now takes effect.
+
 ## [1.4.0] - 2026-12-06
 
 **On-disk format 3.** The first start rewrites the table directory in format 3,

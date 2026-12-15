@@ -4,6 +4,133 @@ All notable changes to the Neutron ecosystem will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+Go SDK `go/v0.4.2` and `go/v0.5.0`, not yet tagged. v0.4.2 holds only the
+fixes below; v0.5.0 includes it. See the [Go README](go/README.md) and
+`FRAMEWORK_CONTRACT.md` §5, §8, §10–§12.
+
+### Go v0.5.0
+
+#### Added
+
+- `neutron.ShutdownSignal(ctx)`: a channel `App.Run` closes when the graceful
+  drain starts, so streaming handlers can end instead of holding the drain
+  until `ShutdownTimeout`. `neutron.ContextWithShutdownSignal` wires it for
+  apps that run their own `http.Server` around `App.Handler()`.
+- `neutron.LongLived()` route middleware clears the server's read and write
+  deadlines for one route and stops any enclosing `Timeout`.
+  `neutron.StopTimeout(ctx)` does the same from a handler. The opt-out is
+  chosen by routing, never by request headers.
+- `ServerConfig.ReadHeaderTimeout` (default 5s, `READ_HEADER_TIMEOUT`) and
+  `ServerConfig.IdleTimeout` (default 120s, `IDLE_TIMEOUT`), passed to
+  `http.Server`.
+- `neutron.CrossOrigin(CrossOriginOptions)`: request-forgery protection with
+  Go's `http.CrossOriginProtection`, refusing cross-origin browser requests
+  with unsafe methods as 403 problem+json. `DefaultStackConfig.CrossOrigin`
+  places it after RateLimit and before Auth.
+- The `neutron_novalidate` build tag compiles out go-playground/validator
+  (about 2.8 MB). It fails closed: a typed route whose input declares
+  `validate` tags panics at registration.
+- `neutronjobs/scheduler`: a recurring scheduler with no database. Cron
+  schedules follow Vixie DST rules with a per-schedule zone (`CRON_TZ=` or
+  `InLocation`), `Every` is aligned to the Unix epoch, and every occurrence
+  is claimed in a `Store` (memory or file) before it runs, so it runs at most
+  once. Missed occurrences catch up once. The package imports no database
+  driver.
+- `neutronjobs.NewSQLScheduleStore`, a schedule store shared through the
+  `_neutron_schedules` table (created by `Queue.EnsureSchema`), so replicas
+  enqueue each occurrence once. `WithScheduleID` and `WithScheduleStore`
+  configure `Queue.Schedule`.
+- `neutronrealtime.NewWebSocketHandler(WebSocketOptions)`: routes client
+  messages to `OnMessage` instead of relaying them, with a per-request room,
+  an Origin check (`TrustedOrigins`), pings, per-write deadlines, close with
+  1001 on drain and 1008 on a rejected client. `Pinger` and `StatusCloser` are
+  optional interfaces for `WebSocketConn`.
+- `Conn.TrySend` replies to one client without blocking, counting a full
+  buffer in `Dropped`.
+- `neutronrealtime/coderws`, an `Upgrader` built on `github.com/coder/websocket`
+  (new module dependency, linked only by programs that import `coderws`).
+- Hub history: `NewHub(WithHistory(n))`, `Hub.Publish` (per-room sequence
+  numbers through an encode callback), `History`, `SubscribeFrom` (replay and
+  subscribe with no gap and no duplicate), `DropRoom`. `NewHub` gains a
+  variadic options parameter (source-compatible).
+- `neutronrealtime.NewSSEHandler(SSEOptions, fn)` with a goroutine-safe
+  `SSEStream`: event IDs, `LastEventID` for resume, a `: ping` heartbeat
+  (default 15s), a rolling per-write deadline (default 30s), and a context
+  cancelled on disconnect, failed write or drain.
+- `neutronrealtime/nucleusbridge`: `SSE(client, channel)` for
+  `NewSSEHandler` and `ToHub`, the LISTEN/NOTIFY bridges outside
+  `neutronrealtime`.
+- Golden fixtures `contracts/schedule/golden.json` and
+  `contracts/streaming/sse-framing.json`, read by the Go tests.
+
+#### Changed
+
+- **`Queue.Schedule` runs on `neutronjobs/scheduler`.** A spec naming hours
+  now runs once on a fall-back night (it ran twice) and once at the jump on a
+  spring-forward night (it was skipped). Each occurrence is claimed before it
+  is enqueued, and an occurrence missed while the process was down catches up
+  once when the store remembers an earlier claim. **A second `Schedule` with
+  the same id, by default the same job type and spec, now returns an error**;
+  use `WithScheduleID`. A spec that can never fire (30 February) is an error.
+- `neutron.New()` without `WithConfig`, and `LoadConfig`, now set
+  `ReadHeaderTimeout` 5s and `IdleTimeout` 120s, so the keep-alive idle limit
+  goes from 5s (the `ReadTimeout` fallback) to 120s. A `Config` built by hand
+  that leaves them zero behaves as before.
+- `Timeout` uses a stoppable timer instead of `context.WithTimeout`. Its
+  context reports the same deadline and error until stopped.
+- `WebSocketHandler` and `WebSocketHandlerWithRoom` keep their signatures and
+  echo behaviour but run on `NewWebSocketHandler`: they now refuse a browser
+  request whose `Origin` host differs from `Host` (403), ping connections
+  that support it, stop any enclosing `Timeout`, and close with 1001 when the
+  drain starts.
+- `SSEHandler` runs on `NewSSEHandler` with the heartbeat off, so it writes
+  the same bytes; its context is now also cancelled when the drain starts.
+- `App.Run` binds with `net.Listen` before serving and releases its signal
+  registration when it returns.
+
+#### Deprecated
+
+- `neutronrealtime.SSEHandler`: use `NewSSEHandler`. Not removed before 1.0.
+- `neutronrealtime.NucleusStream` and `NucleusHubBridge`: use
+  `nucleusbridge.SSE` and `nucleusbridge.ToHub`.
+
+#### Planned for v0.6.0
+
+- Remove `NucleusStream` and `NucleusHubBridge`. `neutronrealtime` then no
+  longer imports `nucleus` or pgx, and `TestCorePackagesStayDriverFree`
+  checks the whole package.
+
+### Go v0.4.2
+
+#### Fixed
+
+- `WebSocketHandler` and `WebSocketHandlerWithRoom` return when the client
+  disconnects. The writer goroutine, the socket and the hub entry leaked
+  until a later broadcast failed, which in a quiet room never happened. Each
+  write now has a 10s deadline.
+- `SSEHandler` streams no longer end at the server's `WriteTimeout` (10s
+  under `App.Run`): a rolling 30s per-write deadline replaces it.
+- `SSEHandler` writes each line of multi-line data as its own `data:` field
+  (CR, LF and CRLF all end a line), so a payload cannot end its event early or
+  inject fields; an event name with a line break is refused.
+- `SSEHandler` flushes through `http.ResponseController`, so a middleware
+  wrapper needs only `Unwrap`, and `send` returns a failed flush instead of
+  reporting success.
+- `nucleus` scanning honours `db:"-"`, prefers an explicit `db` tag over a
+  name inferred from `json` or the field name, ignores `db` tag options
+  (`db:"name,nullable"`), and parses PostgreSQL's text timestamps.
+
+#### Added
+
+- `Conn.Dropped()` counts messages a full `Send` buffer discarded.
+
+#### Changed
+
+- When two untagged fields infer the same column, `nucleus` scanning fills
+  the first declared one (previously the last).
+
 ## [2026-10-30]
 
 ### Fixed
