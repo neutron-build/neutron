@@ -182,3 +182,41 @@ func TestConnStruct(t *testing.T) {
 		t.Errorf("ID = %q", c.ID)
 	}
 }
+
+// A full Send buffer drops broadcasts without blocking, and the connection
+// counts each one so a consumer can report backpressure (NI-008). Delivered
+// messages and messages offered after Unregister are not counted.
+func TestConnDroppedCountsBufferOverflow(t *testing.T) {
+	h := NewHub()
+	slow := NewConn("slow", 2)
+	fast := NewConn("fast", 16)
+	h.Register(slow)
+	h.Register(fast)
+	h.Subscribe("room", slow)
+	h.Subscribe("room", fast)
+
+	for i := 0; i < 5; i++ {
+		h.Broadcast("room", []byte(fmt.Sprintf("m%d", i)))
+	}
+	if got := slow.Dropped(); got != 3 {
+		t.Fatalf("slow.Dropped() = %d, want 3", got)
+	}
+	if got := fast.Dropped(); got != 0 {
+		t.Fatalf("fast.Dropped() = %d, want 0", got)
+	}
+	if got := string(<-slow.Send); got != "m0" {
+		t.Fatalf("first delivered message = %q, want m0 (drops are the newest)", got)
+	}
+
+	h.BroadcastAll([]byte("m5")) // one slot free again: delivered
+	h.BroadcastAll([]byte("m6")) // full: dropped
+	if got := slow.Dropped(); got != 4 {
+		t.Fatalf("after BroadcastAll slow.Dropped() = %d, want 4", got)
+	}
+
+	h.Unregister(slow)
+	slow.trySend([]byte("late"))
+	if got := slow.Dropped(); got != 4 {
+		t.Fatalf("send after Unregister counted as a drop: %d", got)
+	}
+}

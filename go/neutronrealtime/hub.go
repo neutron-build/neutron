@@ -2,6 +2,7 @@ package neutronrealtime
 
 import (
 	"sync"
+	"sync/atomic"
 )
 
 // Conn represents a client connection (WebSocket or other transport).
@@ -11,6 +12,8 @@ type Conn struct {
 	rooms  map[string]bool
 	mu     sync.Mutex
 	closed bool
+
+	dropped atomic.Uint64
 }
 
 // trySend delivers msg without blocking. It is safe against a concurrent
@@ -26,7 +29,18 @@ func (c *Conn) trySend(msg []byte) {
 	select {
 	case c.Send <- msg:
 	default:
+		c.dropped.Add(1)
 	}
+}
+
+// Dropped reports how many messages a broadcast has discarded for this
+// connection because its Send buffer was full. The count is monotonic for
+// the life of the Conn; a consumer that wants to tell the client "N messages
+// were skipped" can diff successive reads. Messages offered after the
+// connection was unregistered are not counted: there is no client left to
+// tell.
+func (c *Conn) Dropped() uint64 {
+	return c.dropped.Load()
 }
 
 // NewConn creates a new connection.
