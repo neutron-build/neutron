@@ -3,7 +3,6 @@ package neutron
 import (
 	"bufio"
 	"compress/gzip"
-	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
@@ -460,11 +459,23 @@ func RateLimit(rps float64, burst int, opts ...RateLimitOption) Middleware {
 // on the handler honoring it. It does not terminate a non-cooperative
 // handler or prevent response writes after the deadline — bound the server's
 // ReadTimeout/WriteTimeout and use http.ResponseController for anything more.
+//
+// The context behaves like context.WithTimeout's (Deadline reports the planned
+// deadline, Err is context.DeadlineExceeded once it passes), except that the
+// timer can be stopped for this request: LongLived does so for a route, and a
+// streaming handler can call StopTimeout itself. Whether a request is exempt
+// is decided by routing, never by request headers: an Accept or Upgrade
+// heuristic would let any client evade the timeout. Inside LongLived, Timeout
+// does not arm at all.
 func Timeout(d time.Duration) Middleware {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			ctx, cancel := context.WithTimeout(r.Context(), d)
-			defer cancel()
+			if r.Context().Value(ctxKeyLongLived{}) != nil {
+				next.ServeHTTP(w, r)
+				return
+			}
+			ctx := newTimeoutContext(r.Context(), d)
+			defer ctx.release()
 			next.ServeHTTP(w, r.WithContext(ctx))
 		})
 	}

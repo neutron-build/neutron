@@ -109,6 +109,47 @@ errors render as RFC 7807 `application/problem+json`; middleware
 (`Logger`, `Recover`, rate limiting, and the rest of the contract stack) is
 composed with `app.Router().Group(prefix, mw...)` or `WithMiddleware`.
 
+### Timeouts and long-lived routes
+
+`Run` builds its `http.Server` from `Config.Server`:
+
+| Field | Env (`LoadConfig`) | Default | Bounds |
+|---|---|---|---|
+| `ReadTimeout` | `READ_TIMEOUT` | 5s | the whole request, body included |
+| `ReadHeaderTimeout` | `READ_HEADER_TIMEOUT` | 5s | the request headers |
+| `WriteTimeout` | `WRITE_TIMEOUT` | 10s | the whole response |
+| `IdleTimeout` | `IDLE_TIMEOUT` | 120s | a keep-alive connection between requests |
+| `ShutdownTimeout` | `SHUTDOWN_TIMEOUT` | 30s | the graceful drain |
+
+A `ReadHeaderTimeout` or `IdleTimeout` left at zero (a `WithConfig` written
+before they existed) falls back to `ReadTimeout`, as in `net/http`.
+
+The whole-request deadlines stay on for every route. A route whose response may
+outlive them (a download, an upload, an SSE stream) opts out with
+`neutron.LongLived()` as route or group middleware. It clears the server's read
+and write deadlines for that request and stops any enclosing `Timeout`:
+
+```go
+r.Group("/live", neutron.LongLived()).HandleFunc("GET /events", events)
+```
+
+The opt-out is chosen by routing, never by request headers, so a client cannot
+escape `Timeout` by sending `Accept: text/event-stream`. A handler that decides
+for itself calls `neutron.StopTimeout(ctx)`. A `LongLived` handler should still
+set its own rolling write deadline with `http.ResponseController`.
+
+### Graceful shutdown
+
+On SIGTERM or SIGINT, `Run` stops accepting connections, drains in-flight
+requests for up to `ShutdownTimeout`, then runs the `OnStop` hooks in reverse
+order. `net/http` does not cancel request contexts during the drain, so a
+response that ends only when its client leaves would hold the drain open. When
+the drain starts, `Run` closes the channel returned by
+`neutron.ShutdownSignal(r.Context())`. A streaming handler selects on that
+channel and returns. Ordinary requests ignore it and finish normally. If you
+run your own `http.Server` around `app.Handler()`, set it up with
+`neutron.ContextWithShutdownSignal` (see its doc comment).
+
 ## Testing
 
 ```bash

@@ -121,8 +121,15 @@ func New(opts ...Option) *App {
 		router:    newRouter(),
 		lifecycle: newLifecycle(logger),
 		logger:    logger,
-		config:    &Config{Server: ServerConfig{Addr: ":8080", ReadTimeout: 5 * time.Second, WriteTimeout: 10 * time.Second, ShutdownTimeout: 30 * time.Second}},
-		oaInfo:    OpenAPIInfo{Title: "Neutron API", Version: "1.0.0"},
+		config: &Config{Server: ServerConfig{
+			Addr:              ":8080",
+			ReadTimeout:       5 * time.Second,
+			ReadHeaderTimeout: 5 * time.Second,
+			WriteTimeout:      10 * time.Second,
+			IdleTimeout:       120 * time.Second,
+			ShutdownTimeout:   30 * time.Second,
+		}},
+		oaInfo: OpenAPIInfo{Title: "Neutron API", Version: "1.0.0"},
 	}
 	for _, o := range opts {
 		o(a)
@@ -346,12 +353,16 @@ func (a *App) run(addr string, hooks runHooks) error {
 }
 
 // newServer builds the http.Server Run serves with, from the configuration.
+// A zero ReadHeaderTimeout or IdleTimeout is passed through, so net/http
+// falls back to ReadTimeout exactly as before those fields existed.
 func (a *App) newServer(addr string) *http.Server {
 	return &http.Server{
-		Addr:         addr,
-		Handler:      a.Handler(),
-		ReadTimeout:  a.config.Server.ReadTimeout,
-		WriteTimeout: a.config.Server.WriteTimeout,
+		Addr:              addr,
+		Handler:           a.Handler(),
+		ReadTimeout:       a.config.Server.ReadTimeout,
+		ReadHeaderTimeout: a.config.Server.ReadHeaderTimeout,
+		WriteTimeout:      a.config.Server.WriteTimeout,
+		IdleTimeout:       a.config.Server.IdleTimeout,
 	}
 }
 
