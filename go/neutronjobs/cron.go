@@ -16,6 +16,25 @@ import (
 //	"@every 5m"    - interval-based
 //	"@daily", "@hourly", "@weekly", "@monthly" - descriptors
 //
+// Activation times are computed in the process's local time zone (time.Local,
+// which honours $TZ) unless the spec starts with a CRON_TZ= (or TZ=) prefix
+// naming an IANA zone:
+//
+//	"CRON_TZ=Europe/London 0 3 * * 0" - 03:00 London time every Sunday
+//
+// An unknown zone is a parse error. The zone database must be available at
+// run time: minimal images need tzdata installed or a blank import of
+// time/tzdata. Across a DST change robfig/cron follows the zone's wall clock:
+// an occurrence inside a spring-forward gap is skipped for that day, and one
+// inside a fall-back overlap fires twice (once per instant that shows that
+// wall-clock time). Jobs that must not repeat, such as backups, should be
+// idempotent or be scheduled outside the 01:00-03:00 local window.
+//
+// Each call starts its own in-process timer. Schedule does not deduplicate
+// across processes: two replicas that both call it enqueue the job twice per
+// activation, and an activation that falls while no process is running is
+// not replayed.
+//
 // Unlike the previous implementation (which mapped every expression to a fixed
 // interval and could only handle a few patterns), this fires at the correct
 // next activation time computed from the schedule.
