@@ -56,10 +56,15 @@ fixes below; v0.5.0 includes it. See the [Go README](go/README.md) and
   buffer in `Dropped`.
 - `neutronrealtime/coderws`, an `Upgrader` built on `github.com/coder/websocket`
   (new module dependency, linked only by programs that import `coderws`).
-- Hub history: `NewHub(WithHistory(n))`, `Hub.Publish` (per-room sequence
-  numbers through an encode callback), `History`, `SubscribeFrom` (replay and
-  subscribe with no gap and no duplicate), `DropRoom`. `NewHub` gains a
-  variadic options parameter (source-compatible).
+- Hub history: `NewHub(WithHistory(n))`, `Hub.Publish` (each message's
+  position, a `Cursor` of a random per-incarnation `Epoch` and a sequence
+  number, through an encode callback), `History` and `SubscribeFrom` (replay
+  and subscribe with no gap and no duplicate, from a `Cursor`), `Latest`,
+  `DropRoom`, `Message.Cursor`, `Cursor.String` and `ParseCursor`
+  (`"epoch:seq"`, for SSE event IDs). A cursor from another incarnation of a
+  room (a restart, another replica, a dropped room) is reported incomplete,
+  never resumed. `NewHub` gains a variadic options parameter
+  (source-compatible).
 - `neutronrealtime.NewSSEHandler(SSEOptions, fn)` with a goroutine-safe
   `SSEStream`: event IDs, `LastEventID` for resume, a `: ping` heartbeat
   (default 15s), a rolling per-write deadline (default 30s), and a context

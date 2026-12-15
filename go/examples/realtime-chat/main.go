@@ -1,7 +1,8 @@
 // Example: Real-time Chat with Neutron
 //
 // Demonstrates:
-//   - A Hub with history: every message gets a per-room sequence number
+//   - A Hub with history: every message gets a per-room position (a
+//     Cursor: the room's epoch and a sequence number)
 //   - A WebSocket endpoint (NewWebSocketHandler + coderws) that joins the
 //     room named in the path
 //   - A resumable Server-Sent Events stream (NewSSEHandler): a browser that
@@ -17,15 +18,11 @@ package main
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
-	"strconv"
-	"strings"
 	"sync/atomic"
 
 	"github.com/neutron-build/neutron/go/neutron"
@@ -43,9 +40,9 @@ type Message struct {
 }
 
 // chatEvent is the wire format sent to WebSocket and SSE clients: the
-// message plus the sequence number the Hub gave it in its room.
+// message plus the position the Hub gave it in its room, "epoch:seq".
 type chatEvent struct {
-	Seq uint64 `json:"seq"`
+	Cursor string `json:"cursor"`
 	Message
 }
 
@@ -97,8 +94,8 @@ func main() {
 						logger.Warn("ignoring malformed chat notification", "error", err)
 						return
 					}
-					hub.Publish(m.Room, func(seq uint64) []byte {
-						b, _ := json.Marshal(chatEvent{Seq: seq, Message: m})
+					hub.Publish(m.Room, func(pos neutronrealtime.Cursor) []byte {
+						b, _ := json.Marshal(chatEvent{Cursor: pos.String(), Message: m})
 						return b
 					})
 				})
@@ -138,10 +135,9 @@ func main() {
 	}))
 
 	// Server-Sent Events: the same room as a resumable stream.
-	instance := newInstanceID()
 	app.Router().HandleFunc("GET /rooms/{room}/events", func(w http.ResponseWriter, r *http.Request) {
 		neutronrealtime.NewSSEHandler(neutronrealtime.SSEOptions{},
-			roomEvents(hub, instance, r.PathValue("room"))).ServeHTTP(w, r)
+			roomEvents(hub, r.PathValue("room"))).ServeHTTP(w, r)
 	})
 
 	// Protected API routes
@@ -198,39 +194,34 @@ func main() {
 // roomEvents streams a room as Server-Sent Events that resume where the
 // client left off.
 //
-// Sequence numbers belong to one process's Hub, so each event ID is
-// "<instance>-<seq>". A client that reconnects to the same instance resumes
-// from its seq with no gap and no duplicate (SubscribeFrom). A client whose ID
-// came from another instance, or whose messages have left the history ring,
-// gets "event: reset" and reloads the room with GET /api/rooms/{room}/messages.
-func roomEvents(hub *neutronrealtime.Hub, instance, room string) func(ctx context.Context, s *neutronrealtime.SSEStream) error {
+// Each event ID is the message's Hub Cursor, "epoch:seq". The epoch is
+// random for each incarnation of a room in each process, so a client that
+// reconnects to the same instance resumes with no gap and no duplicate
+// (SubscribeFrom), while one whose ID came from another instance, from
+// before a restart, or whose messages have left the history ring gets
+// "event: reset" and reloads the room with GET /api/rooms/{room}/messages.
+func roomEvents(hub *neutronrealtime.Hub, room string) func(ctx context.Context, s *neutronrealtime.SSEStream) error {
 	return func(ctx context.Context, s *neutronrealtime.SSEStream) error {
-		after, sameInstance := parseEventID(s.LastEventID(), instance)
-		if !sameInstance {
-			// The number means nothing here. A value beyond any seq makes
-			// SubscribeFrom report an incomplete replay without replaying.
-			after = ^uint64(0)
-		}
+		// A missing ID is a first connection; a malformed one cannot be
+		// placed in this room's history, so the client resets.
+		after, err := neutronrealtime.ParseCursor(s.LastEventID())
+		malformed := err != nil
 
 		c := neutronrealtime.NewConn(fmt.Sprintf("sse-%d", sseConns.Add(1)), 64)
 		hub.Register(c)
 		defer hub.Unregister(c)
 
 		replay, complete := hub.SubscribeFrom(room, c, after)
-		if !complete {
+		if !complete || malformed {
 			if err := s.Send(neutronrealtime.Event{Name: "reset"}); err != nil {
 				return err
 			}
 		}
-		send := func(seq uint64, data []byte) error {
-			return s.Send(neutronrealtime.Event{
-				ID:   instance + "-" + strconv.FormatUint(seq, 10),
-				Name: "message",
-				Data: data,
-			})
+		send := func(id string, data []byte) error {
+			return s.Send(neutronrealtime.Event{ID: id, Name: "message", Data: data})
 		}
 		for _, m := range replay {
-			if err := send(m.Seq, m.Data); err != nil {
+			if err := send(m.Cursor().String(), m.Data); err != nil {
 				return err
 			}
 		}
@@ -249,12 +240,12 @@ func roomEvents(hub *neutronrealtime.Hub, instance, room string) func(ctx contex
 					return nil
 				}
 				var ev struct {
-					Seq uint64 `json:"seq"`
+					Cursor string `json:"cursor"`
 				}
 				if err := json.Unmarshal(data, &ev); err != nil {
 					return err
 				}
-				if err := send(ev.Seq, data); err != nil {
+				if err := send(ev.Cursor, data); err != nil {
 					return err
 				}
 			}
@@ -263,27 +254,3 @@ func roomEvents(hub *neutronrealtime.Hub, instance, room string) func(ctx contex
 }
 
 var sseConns atomic.Uint64
-
-// parseEventID splits "<instance>-<seq>". A missing ID is a first connection
-// (seq 0 on this instance). An ID from another instance, or one that does not
-// parse, reports sameInstance false and is not trusted.
-func parseEventID(id, instance string) (seq uint64, sameInstance bool) {
-	if id == "" {
-		return 0, true
-	}
-	prefix, num, ok := strings.Cut(id, "-")
-	if !ok || prefix != instance {
-		return 0, false
-	}
-	seq, err := strconv.ParseUint(num, 10, 64)
-	if err != nil {
-		return 0, false
-	}
-	return seq, true
-}
-
-func newInstanceID() string {
-	b := make([]byte, 6)
-	_, _ = rand.Read(b)
-	return hex.EncodeToString(b)
-}

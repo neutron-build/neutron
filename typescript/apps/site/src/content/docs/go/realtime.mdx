@@ -70,23 +70,25 @@ hub.Broadcast("chatroom", []byte("hello")) // to one room
 hub.BroadcastAll([]byte("announcement"))   // to every connection
 ```
 
-### History and sequence numbers
+### History and cursors
 
-With `WithHistory(n)` the hub keeps the last `n` messages of every room. `Publish` gives each message the room's next sequence number and calls your encode function to build its bytes, so the wire format stays yours. Every subscriber receives a room's messages in sequence order, however many goroutines publish.
+With `WithHistory(n)` the hub keeps the last `n` messages of every room. `Publish` gives each message the room's next position, a `Cursor` with an `Epoch` and a sequence number `Seq`, and calls your encode function to build its bytes, so the wire format stays yours. Every subscriber receives a room's messages in sequence order, however many goroutines publish.
 
 ```go
 hub := neutronrealtime.NewHub(neutronrealtime.WithHistory(256))
 
-seq := hub.Publish("lobby", func(seq uint64) []byte {
-    b, _ := json.Marshal(ChatMessage{Seq: seq, Text: text})
+pos := hub.Publish("lobby", func(pos neutronrealtime.Cursor) []byte {
+    b, _ := json.Marshal(ChatMessage{ID: pos.String(), Text: text}) // "epoch:seq"
     return b
 })
 
-// A reconnecting client that last saw `after`:
+// A reconnecting client whose last message was at the cursor `after`:
 replay, complete := hub.SubscribeFrom("lobby", conn, after)
 ```
 
-`SubscribeFrom` subscribes and returns what the client missed, atomically, so replay followed by live delivery has no gap and no duplicate. `complete` is false when that cannot be proven: the messages have left the ring, or `after` comes from before a restart or a `DropRoom`. Tell the client to reload its state in that case. A room with history outlives its last member until `DropRoom`. `Broadcast` and `BroadcastAll` stay unsequenced and are not recorded.
+`SubscribeFrom` subscribes and returns what the client missed, atomically, so replay followed by live delivery has no gap and no duplicate. `complete` is false when that cannot be proven: the messages have left the ring, or `after` belongs to another incarnation of the room. Tell the client to reload its state in that case.
+
+Sequence numbers restart at 1 after a restart and after `DropRoom`, and each replica numbers its own rooms, so a bare number could name different messages. The epoch is random for each incarnation of a room, and a cursor with another epoch is never resumed from. `hub.Latest(room)` returns the current cursor, for a client that loads the room's state from your database and resumes from there. A room with history outlives its last member until `DropRoom`. `Broadcast` and `BroadcastAll` stay unsequenced and are not recorded.
 
 ## Server-Sent Events
 
@@ -122,35 +124,38 @@ app.Router().Handle("GET /events", neutronrealtime.NewSSEHandler(
 
 ### Resumable streams
 
-Use the hub's sequence number as the event ID. The browser sends the last one back in the `Last-Event-ID` header when it reconnects, and `SSEStream.LastEventID()` returns it:
+Use the hub's cursor, `"epoch:seq"`, as the event ID. The browser sends the last one back in the `Last-Event-ID` header when it reconnects, and `SSEStream.LastEventID()` returns it:
 
 ```go
 func roomEvents(hub *neutronrealtime.Hub, room string) func(context.Context, *neutronrealtime.SSEStream) error {
     return func(ctx context.Context, s *neutronrealtime.SSEStream) error {
-        after, _ := strconv.ParseUint(s.LastEventID(), 10, 64) // malformed reads as 0
+        // Empty is a first connection. Anything that does not parse cannot
+        // be placed in the room's history, so the client resets.
+        after, err := neutronrealtime.ParseCursor(s.LastEventID())
+        malformed := err != nil
 
         c := neutronrealtime.NewConn(newID(), 64)
         hub.Register(c)
         defer hub.Unregister(c)
 
         replay, complete := hub.SubscribeFrom(room, c, after)
-        if !complete {
+        if !complete || malformed {
             if err := s.Send(neutronrealtime.Event{Name: "reset"}); err != nil {
                 return err
             }
         }
         for _, m := range replay {
-            if err := s.Send(neutronrealtime.Event{ID: strconv.FormatUint(m.Seq, 10), Data: m.Data}); err != nil {
+            if err := s.Send(neutronrealtime.Event{ID: m.Cursor().String(), Data: m.Data}); err != nil {
                 return err
             }
         }
-        // ...then forward c.Send until ctx is done, with each message's seq as its ID.
+        // ...then forward c.Send until ctx is done, with each message's cursor as its ID.
         return nil
     }
 }
 ```
 
-The complete version is `Example_resumableSSE` in `go/neutronrealtime/example_sse_test.go`. Sequence numbers belong to one process: behind a load balancer, make the event ID name the instance as well, and send `event: reset` for an ID from another instance. `go/examples/realtime-chat` does this.
+The complete version is `Example_resumableSSE` in `go/neutronrealtime/example_sse_test.go`. Behind a load balancer each instance's hub gives its rooms their own epochs, so an ID from another instance, or from before a restart, gets `event: reset` rather than a replay of unrelated messages. `go/examples/realtime-chat` runs this across several instances.
 
 ## Nucleus Notifications
 

@@ -646,15 +646,20 @@ and a vanished client is noticed at the next write. Clients ignore comments.
 the SSE mechanism: each event carries an `id:`, the browser sends the last one
 back in the `Last-Event-ID` request header when it reconnects, and the server
 replays what came after it. When the server cannot prove the replay is
-complete (the events have left its history, or the ID predates a restart), it
+complete (the events have left its history, or the ID predates a restart, was
+issued by another replica, or names an earlier incarnation of the stream), it
 MUST say so explicitly instead of replaying a partial history as if it were
-whole. Go's documented signal is an `event: reset` event, after which the
-client reloads its state. `Last-Event-ID` is client input and is parsed before
-it is trusted.
+whole. A bare sequence number cannot prove this, because counters restart and
+replicas number independently: an ID MUST also identify the history it
+belongs to (Go uses a random per-incarnation epoch, `epoch:seq`), and an ID
+from another history MUST get the reset signal. Go's documented signal is an
+`event: reset` event, after which the client reloads its state.
+`Last-Event-ID` is client input and is parsed before it is trusted.
 
 Go: `neutronrealtime.NewSSEHandler` (heartbeat every 15 s by default, a rolling
 30 s per-write deadline, `SSEStream.Send` safe for concurrent use,
-`SSEStream.LastEventID`), and the resumable pattern over `Hub.SubscribeFrom` in
+`SSEStream.LastEventID`), and the resumable pattern over `Hub.SubscribeFrom`
+and `neutronrealtime.Cursor` in
 `Example_resumableSSE`. `TestSSEFramingGolden` reads the golden file.
 
 ## 11. Recurring Schedules

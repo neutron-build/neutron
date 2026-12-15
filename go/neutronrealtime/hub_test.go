@@ -224,7 +224,12 @@ func TestConnDroppedCountsBufferOverflow(t *testing.T) {
 
 // pub publishes "<room>:<seq>" and returns the assigned number.
 func pub(h *Hub, room string) uint64 {
-	return h.Publish(room, func(seq uint64) []byte { return []byte(fmt.Sprintf("%s:%d", room, seq)) })
+	return h.Publish(room, func(pos Cursor) []byte { return []byte(fmt.Sprintf("%s:%d", room, pos.Seq)) }).Seq
+}
+
+// at is the position seq in room's current incarnation.
+func at(h *Hub, room string, seq uint64) Cursor {
+	return Cursor{Epoch: h.Latest(room).Epoch, Seq: seq}
 }
 
 func seqs(msgs []Message) []uint64 {
@@ -278,13 +283,13 @@ func TestHubHistoryOffByDefault(t *testing.T) {
 	pub(h, "r")
 	pub(h, "r")
 
-	if msgs, complete := h.History("r", 0); len(msgs) != 0 || complete {
+	if msgs, complete := h.History("r", at(h, "r", 0)); len(msgs) != 0 || complete {
 		t.Fatalf("History(0) = %v, %v; want nothing, incomplete", seqs(msgs), complete)
 	}
-	if msgs, complete := h.History("r", 2); len(msgs) != 0 || !complete {
+	if msgs, complete := h.History("r", at(h, "r", 2)); len(msgs) != 0 || !complete {
 		t.Fatalf("History(latest) = %v, %v; want nothing, complete", seqs(msgs), complete)
 	}
-	if msgs, complete := h.History("missing", 0); len(msgs) != 0 || !complete {
+	if msgs, complete := h.History("missing", Cursor{}); len(msgs) != 0 || !complete {
 		t.Fatalf("History of an unknown room from 0 = %v, %v; want nothing, complete", seqs(msgs), complete)
 	}
 }
@@ -313,12 +318,12 @@ func TestHubHistoryRingOverflowReportsGap(t *testing.T) {
 		{900, nil, false},
 	}
 	for _, tc := range cases {
-		msgs, complete := h.History("r", tc.after)
+		msgs, complete := h.History("r", at(h, "r", tc.after))
 		if !equalSeqs(seqs(msgs), tc.want...) || complete != tc.complete {
 			t.Errorf("History(%d) = %v, %v; want %v, %v", tc.after, seqs(msgs), complete, tc.want, tc.complete)
 		}
 	}
-	msgs, _ := h.History("r", 3)
+	msgs, _ := h.History("r", at(h, "r", 3))
 	if string(msgs[0].Data) != "r:4" || string(msgs[1].Data) != "r:5" {
 		t.Errorf("history data = %q, %q", msgs[0].Data, msgs[1].Data)
 	}
@@ -329,7 +334,7 @@ func TestHubHistoryCompleteBeforeOverflow(t *testing.T) {
 	h := NewHub(WithHistory(4))
 	pub(h, "r")
 	pub(h, "r")
-	if msgs, complete := h.History("r", 0); !equalSeqs(seqs(msgs), 1, 2) || !complete {
+	if msgs, complete := h.History("r", at(h, "r", 0)); !equalSeqs(seqs(msgs), 1, 2) || !complete {
 		t.Fatalf("History(0) = %v, %v; want [1 2], true", seqs(msgs), complete)
 	}
 }
@@ -345,11 +350,12 @@ func TestHubDropRoomFreesHistory(t *testing.T) {
 	pub(h, "r")
 	h.Unsubscribe("r", c)
 
-	if msgs, _ := h.History("r", 0); len(msgs) != 2 {
+	if msgs, _ := h.History("r", at(h, "r", 0)); len(msgs) != 2 {
 		t.Fatalf("history lost when the last member left: %v", seqs(msgs))
 	}
 
 	h.Subscribe("r", c)
+	old := h.Latest("r")
 	h.DropRoom("r")
 	if n := h.RoomCount("r"); n != 0 {
 		t.Fatalf("RoomCount after DropRoom = %d", n)
@@ -373,8 +379,8 @@ func TestHubDropRoomFreesHistory(t *testing.T) {
 	if got := pub(h, "r"); got != 1 {
 		t.Fatalf("first Publish after DropRoom = %d, want 1", got)
 	}
-	if _, complete := h.History("r", 2); complete {
-		t.Fatal("a number from before DropRoom must report a gap")
+	if _, complete := h.History("r", old); complete {
+		t.Fatal("a cursor from before DropRoom must report a gap")
 	}
 	<-c.Send // r:1 and r:2 from before the drop
 	<-c.Send
@@ -413,7 +419,7 @@ func TestHubBroadcastIsNotRecorded(t *testing.T) {
 	if got := pub(h, "r"); got != 2 {
 		t.Fatalf("Publish after Broadcast = %d, want 2", got)
 	}
-	if msgs, _ := h.History("r", 0); !equalSeqs(seqs(msgs), 1, 2) {
+	if msgs, _ := h.History("r", at(h, "r", 0)); !equalSeqs(seqs(msgs), 1, 2) {
 		t.Fatalf("history = %v, want [1 2]", seqs(msgs))
 	}
 }
@@ -511,7 +517,7 @@ func TestHubSubscribeFromRacingPublishHasNoGapOrDuplicate(t *testing.T) {
 			defer wg.Done()
 			c := NewConn(fmt.Sprintf("s%d", i), total)
 			h.Register(c)
-			replay, ok := h.SubscribeFrom("r", c, 0)
+			replay, ok := h.SubscribeFrom("r", c, Cursor{})
 			results <- result{c, replay, ok}
 		}(i)
 	}
@@ -543,6 +549,97 @@ func TestHubSubscribeFromRacingPublishHasNoGapOrDuplicate(t *testing.T) {
 		}
 		if next != total+1 {
 			t.Fatalf("%s: saw up to %d, want %d", r.c.ID, next-1, total)
+		}
+	}
+}
+
+// A cursor from another incarnation of a room never resumes, even when its
+// sequence number is within the current incarnation's range: the numbers
+// name different messages. This covers DropRoom, a process restart and a
+// reconnect to another replica (each a different epoch).
+func TestHubCursorFromAnotherIncarnationIsIncomplete(t *testing.T) {
+	t.Run("DropRoom", func(t *testing.T) {
+		h := NewHub(WithHistory(16))
+		for i := 0; i < 3; i++ {
+			pub(h, "r")
+		}
+		seen := h.Latest("r") // the client saw 1..3
+		h.DropRoom("r")
+		for i := 0; i < 5; i++ { // the new incarnation passes the client's number
+			pub(h, "r")
+		}
+		if msgs, complete := h.History("r", seen); complete || len(msgs) != 0 {
+			t.Fatalf("History(old cursor) = %v, %v; want nothing, incomplete", seqs(msgs), complete)
+		}
+		c := NewConn("c", 8)
+		h.Register(c)
+		if msgs, complete := h.SubscribeFrom("r", c, seen); complete || len(msgs) != 0 {
+			t.Fatalf("SubscribeFrom(old cursor) = %v, %v; want nothing, incomplete", seqs(msgs), complete)
+		}
+	})
+	t.Run("restart or another replica", func(t *testing.T) {
+		before, after := NewHub(WithHistory(16)), NewHub(WithHistory(16))
+		for i := 0; i < 3; i++ {
+			pub(before, "r")
+		}
+		seen := before.Latest("r")
+		for i := 0; i < 5; i++ {
+			pub(after, "r")
+		}
+		if seen.Epoch == after.Latest("r").Epoch {
+			t.Fatal("two hubs gave a room the same epoch")
+		}
+		if msgs, complete := after.History("r", seen); complete || len(msgs) != 0 {
+			t.Fatalf("History(cursor from another hub) = %v, %v; want nothing, incomplete", seqs(msgs), complete)
+		}
+	})
+	t.Run("number without epoch", func(t *testing.T) {
+		h := NewHub(WithHistory(16))
+		for i := 0; i < 5; i++ {
+			pub(h, "r")
+		}
+		if msgs, complete := h.History("r", Cursor{Seq: 3}); complete || len(msgs) != 0 {
+			t.Fatalf("History({Seq: 3}) = %v, %v; want nothing, incomplete", seqs(msgs), complete)
+		}
+	})
+}
+
+// Messages and Publish carry the room's epoch, and Latest reports it; with
+// history on, Latest creates the room, so a snapshot taken before the first
+// message is still tied to this incarnation.
+func TestHubLatestAndMessageCursor(t *testing.T) {
+	h := NewHub(WithHistory(4))
+	start := h.Latest("r")
+	if start.Epoch == "" || start.Seq != 0 {
+		t.Fatalf("Latest of a new room = %+v, want an epoch and seq 0", start)
+	}
+	pos := h.Publish("r", func(Cursor) []byte { return []byte("x") })
+	if pos != (Cursor{Epoch: start.Epoch, Seq: 1}) {
+		t.Fatalf("Publish = %+v, want %s:1", pos, start.Epoch)
+	}
+	msgs, complete := h.History("r", start)
+	if !complete || len(msgs) != 1 || msgs[0].Cursor() != pos {
+		t.Fatalf("History(start) = %+v, %v", msgs, complete)
+	}
+	h.DropRoom("r")
+	if _, complete := h.History("r", start); complete {
+		t.Fatal("a snapshot cursor from before DropRoom resumed")
+	}
+	if got := NewHub().Latest("none"); got != (Cursor{}) {
+		t.Fatalf("Latest without history of a missing room = %+v, want zero", got)
+	}
+}
+
+func TestCursorStringRoundTrip(t *testing.T) {
+	for _, c := range []Cursor{{}, {Epoch: "0123abcd", Seq: 0}, {Epoch: "e", Seq: 42}} {
+		got, err := ParseCursor(c.String())
+		if err != nil || got != c {
+			t.Errorf("ParseCursor(%q) = %+v, %v; want %+v", c.String(), got, err, c)
+		}
+	}
+	for _, bad := range []string{"42", ":42", "e:", "e:x", "e:-1", "e:1:2"} {
+		if _, err := ParseCursor(bad); err == nil {
+			t.Errorf("ParseCursor(%q) accepted", bad)
 		}
 	}
 }

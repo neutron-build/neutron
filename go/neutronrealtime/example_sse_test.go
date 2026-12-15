@@ -6,56 +6,59 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"strconv"
 	"sync/atomic"
 
 	"github.com/neutron-build/neutron/go/neutronrealtime"
 )
 
 // chatMessage is this application's wire format. The hub never looks inside
-// it: Publish hands the sequence number to the encode callback, and the
+// it: Publish hands the message's position to the encode callback, and the
 // application decides where it goes.
 type chatMessage struct {
-	Seq  uint64 `json:"seq"`
+	ID   string `json:"id"` // the hub Cursor, "epoch:seq"
 	Text string `json:"text"`
 }
 
-// postMessage publishes text to room under the room's next sequence number.
-func postMessage(hub *neutronrealtime.Hub, room, text string) uint64 {
-	return hub.Publish(room, func(seq uint64) []byte {
-		b, _ := json.Marshal(chatMessage{Seq: seq, Text: text})
+// postMessage publishes text to room at the room's next position.
+func postMessage(hub *neutronrealtime.Hub, room, text string) neutronrealtime.Cursor {
+	return hub.Publish(room, func(pos neutronrealtime.Cursor) []byte {
+		b, _ := json.Marshal(chatMessage{ID: pos.String(), Text: text})
 		return b
 	})
 }
 
 // roomEvents streams a hub room as Server-Sent Events that resume where the
-// client left off. Each event's ID is its sequence number, so a reconnecting
-// browser sends the last one back as Last-Event-ID, and SubscribeFrom replays
-// what it missed with no gap and no duplicate. When the hub cannot prove the
-// replay is complete (the messages left the history ring, or the number is
-// from before a restart), the client gets an "event: reset" and should
-// reload its state.
+// client left off. Each event's ID is its hub Cursor, "epoch:seq", so a
+// reconnecting browser sends the last one back as Last-Event-ID, and
+// SubscribeFrom replays what it missed with no gap and no duplicate. When the
+// hub cannot prove the replay is complete (the messages left the history
+// ring, or the ID comes from before a restart, from another replica or from
+// before the room was dropped, so its epoch differs), the client gets an
+// "event: reset" and should reload its state.
 func roomEvents(hub *neutronrealtime.Hub, room string) func(ctx context.Context, s *neutronrealtime.SSEStream) error {
 	var conns atomic.Uint64
 	return func(ctx context.Context, s *neutronrealtime.SSEStream) error {
-		// A missing or malformed header reads as 0: "has seen nothing".
-		after, _ := strconv.ParseUint(s.LastEventID(), 10, 64)
+		// A missing header is a first connection: the zero Cursor. A
+		// malformed one cannot be placed in the room's history, so the
+		// client is told to reset.
+		after, err := neutronrealtime.ParseCursor(s.LastEventID())
+		malformed := err != nil
 
 		c := neutronrealtime.NewConn(fmt.Sprintf("sse-%d", conns.Add(1)), 64)
 		hub.Register(c)
 		defer hub.Unregister(c)
 
 		replay, complete := hub.SubscribeFrom(room, c, after)
-		if !complete {
+		if !complete || malformed {
 			if err := s.Send(neutronrealtime.Event{Name: "reset"}); err != nil {
 				return err
 			}
 		}
-		send := func(seq uint64, data []byte) error {
-			return s.Send(neutronrealtime.Event{ID: strconv.FormatUint(seq, 10), Name: "message", Data: data})
+		send := func(id string, data []byte) error {
+			return s.Send(neutronrealtime.Event{ID: id, Name: "message", Data: data})
 		}
 		for _, m := range replay {
-			if err := send(m.Seq, m.Data); err != nil {
+			if err := send(m.Cursor().String(), m.Data); err != nil {
 				return err
 			}
 		}
@@ -77,7 +80,7 @@ func roomEvents(hub *neutronrealtime.Hub, room string) func(ctx context.Context,
 				if err := json.Unmarshal(data, &m); err != nil {
 					return err
 				}
-				if err := send(m.Seq, data); err != nil {
+				if err := send(m.ID, data); err != nil {
 					return err
 				}
 			}

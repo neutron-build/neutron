@@ -1,6 +1,11 @@
 package neutronrealtime
 
 import (
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 )
@@ -74,11 +79,72 @@ func NewConn(id string, bufSize int) *Conn {
 	}
 }
 
-// Message is one entry of a room's history: the bytes Publish recorded for
-// sequence number Seq.
+// Message is one entry of a room's history: the bytes Publish recorded at
+// position (Epoch, Seq).
 type Message struct {
-	Seq  uint64
-	Data []byte
+	Epoch string
+	Seq   uint64
+	Data  []byte
+}
+
+// Cursor returns the message's position, the value a client that has seen it
+// resumes from.
+func (m Message) Cursor() Cursor { return Cursor{Epoch: m.Epoch, Seq: m.Seq} }
+
+// Cursor is a position in a room's sequence: the last message a client has
+// seen, which it hands back to resume (History, SubscribeFrom).
+//
+// Sequence numbers alone are not enough to resume from. They restart at 1
+// when the process restarts and after DropRoom, and each replica behind a
+// load balancer numbers its own rooms, so a number from an earlier or
+// another incarnation of a room can be within the current one's range and
+// name different messages. Epoch identifies the incarnation: a random value
+// chosen when the hub creates the room's state. A cursor whose epoch differs
+// from the room's current one is never resumed from; the hub reports the
+// replay incomplete and the client reloads its state.
+//
+// The zero Cursor means "has seen nothing" and resumes from the start of the
+// current incarnation. A client that loads the room's state from elsewhere
+// (a database) takes Hub.Latest at the same time and resumes from that.
+type Cursor struct {
+	Epoch string
+	Seq   uint64
+}
+
+// String encodes c as "epoch:seq", for example as an SSE event ID; the zero
+// Cursor encodes as "". ParseCursor reverses it.
+func (c Cursor) String() string {
+	if c == (Cursor{}) {
+		return ""
+	}
+	return c.Epoch + ":" + strconv.FormatUint(c.Seq, 10)
+}
+
+// ParseCursor parses a Cursor written by Cursor.String. The empty string is
+// the zero Cursor. The input usually comes from a client (Last-Event-ID), so
+// anything else that does not parse is an error; treat it as a cursor that
+// cannot be resumed from.
+func ParseCursor(s string) (Cursor, error) {
+	if s == "" {
+		return Cursor{}, nil
+	}
+	epoch, num, ok := strings.Cut(s, ":")
+	if !ok || epoch == "" {
+		return Cursor{}, errors.New("neutronrealtime: cursor is not epoch:seq")
+	}
+	seq, err := strconv.ParseUint(num, 10, 64)
+	if err != nil {
+		return Cursor{}, errors.New("neutronrealtime: cursor sequence is not a number")
+	}
+	return Cursor{Epoch: epoch, Seq: seq}, nil
+}
+
+// newEpoch returns a random room incarnation identifier: 16 hex digits, so
+// it never contains the ':' that Cursor.String uses as a separator.
+func newEpoch() string {
+	var b [8]byte
+	_, _ = rand.Read(b[:]) // crypto/rand.Read does not fail (Go 1.24+)
+	return hex.EncodeToString(b[:])
 }
 
 // HubOption configures a Hub.
@@ -100,9 +166,9 @@ func WithHistory(n int) HubOption {
 
 // Hub manages WebSocket/realtime connections with room-based broadcasting.
 //
-// A room carries a sequence counter. Publish numbers each message it sends,
-// and, with WithHistory, records it so a reconnecting client can resume from
-// the last number it saw. Broadcast and BroadcastAll stay unsequenced and
+// A room carries a sequence counter and an epoch (see Cursor). Publish
+// numbers each message it sends, and, with WithHistory, records it so a
+// reconnecting client can resume from the last position it saw. Broadcast and BroadcastAll stay unsequenced and
 // unrecorded. The hub never chooses the wire format: Publish hands the number
 // to an encode callback and sends the bytes it returns.
 type Hub struct {
@@ -121,6 +187,7 @@ type Hub struct {
 type hubRoom struct {
 	mu      sync.Mutex
 	members map[string]*Conn
+	epoch   string    // this incarnation of the room (Cursor.Epoch)
 	seq     uint64    // last assigned sequence number
 	ring    []Message // the newest len(ring) messages, oldest at head once full
 	head    int
@@ -194,9 +261,9 @@ func (h *Hub) Subscribe(room string, conn *Conn) {
 // for History; when it is false the client should be told to resynchronise
 // (reload its state) rather than trust the replay.
 //
-// after is the last sequence number the client saw, or 0 for a client that
-// has seen nothing.
-func (h *Hub) SubscribeFrom(room string, conn *Conn, after uint64) (replay []Message, complete bool) {
+// after is the position of the last message the client saw, or the zero
+// Cursor for a client that has seen nothing.
+func (h *Hub) SubscribeFrom(room string, conn *Conn, after Cursor) (replay []Message, complete bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
@@ -224,7 +291,7 @@ func (h *Hub) Unsubscribe(room string, conn *Conn) {
 func (h *Hub) roomLocked(room string) *hubRoom {
 	r, ok := h.rooms[room]
 	if !ok {
-		r = &hubRoom{members: make(map[string]*Conn)}
+		r = &hubRoom{members: make(map[string]*Conn), epoch: newEpoch()}
 		h.rooms[room] = r
 	}
 	return r
@@ -249,8 +316,9 @@ func (h *Hub) leaveLocked(room string, conn *Conn) {
 
 // DropRoom forgets a room: its history and sequence counter are discarded and
 // its members are unsubscribed (they stay registered with the hub). A later
-// Publish to the same name starts again from sequence number 1, so a client
-// resuming from an older number is told its replay is incomplete.
+// Publish to the same name starts a new incarnation with a new epoch, from
+// sequence number 1, so a client resuming from a cursor of the old one is
+// told its replay is incomplete.
 func (h *Hub) DropRoom(room string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -297,10 +365,12 @@ func (h *Hub) lockRoom(room string, create bool) *hubRoom {
 }
 
 // Publish sends one sequenced message to every member of room. It assigns
-// the room's next sequence number, calls encode(seq) to build the bytes,
-// records them in the room's history (WithHistory) and delivers them to each
+// the room's next position, calls encode(pos) to build the bytes, records
+// them in the room's history (WithHistory) and delivers them to each
 // member's Send buffer without blocking (a full buffer drops the message and
-// counts it in Conn.Dropped). It returns the assigned number.
+// counts it in Conn.Dropped). It returns the assigned position. Put
+// pos.String() (or both its fields) in the bytes, so the client can hand the
+// position back to resume.
 //
 // encode runs under the room's lock, so the numbers a room assigns are
 // consecutive and every member receives the room's messages in seq order,
@@ -308,20 +378,22 @@ func (h *Hub) lockRoom(room string, create bool) *hubRoom {
 // must not call back into the hub. The returned bytes are shared by every
 // recipient and the history; do not modify them afterwards.
 //
-// Sequence numbers start at 1. A room's counter lasts as long as the room:
-// with history enabled that is until DropRoom; without history, a room is
-// forgotten when its last member leaves. Publishing to a room that does not
-// exist without history has no one to deliver to and nothing to record, so it
-// returns 0 without calling encode.
-func (h *Hub) Publish(room string, encode func(seq uint64) []byte) uint64 {
+// Sequence numbers start at 1 in each incarnation of a room. An incarnation
+// lasts as long as the room's state: with history enabled that is until
+// DropRoom; without history, a room is forgotten when its last member
+// leaves. Publishing to a room that does not exist without history has no
+// one to deliver to and nothing to record, so it returns the zero Cursor
+// without calling encode.
+func (h *Hub) Publish(room string, encode func(pos Cursor) []byte) Cursor {
 	r := h.lockRoom(room, h.history > 0)
 	if r == nil {
-		return 0
+		return Cursor{}
 	}
 	defer r.mu.Unlock()
 
 	r.seq++
-	msg := Message{Seq: r.seq, Data: encode(r.seq)}
+	pos := Cursor{Epoch: r.epoch, Seq: r.seq}
+	msg := Message{Epoch: r.epoch, Seq: r.seq, Data: encode(pos)}
 	if h.history > 0 {
 		if len(r.ring) < h.history {
 			r.ring = append(r.ring, msg)
@@ -333,26 +405,53 @@ func (h *Hub) Publish(room string, encode func(seq uint64) []byte) uint64 {
 	for _, c := range r.members {
 		c.trySend(msg.Data)
 	}
-	return msg.Seq
+	return pos
 }
 
-// History returns the room's recorded messages with Seq greater than after,
+// Latest returns the position of the room's latest message: where a client
+// that loads the room's state now, from wherever the application keeps it,
+// resumes from. With history enabled it creates the room's state if there is
+// none, so the cursor carries the epoch that a later DropRoom or restart
+// will invalidate. Without history, a room that does not exist has the zero
+// Cursor.
+func (h *Hub) Latest(room string) Cursor {
+	r := h.lockRoom(room, h.history > 0)
+	if r == nil {
+		return Cursor{}
+	}
+	defer r.mu.Unlock()
+	return Cursor{Epoch: r.epoch, Seq: r.seq}
+}
+
+// History returns the room's recorded messages after the position after,
 // oldest first. complete reports whether they are provably everything the
-// room published after that number. It is false when messages after it have
-// already left the ring (or history is off), and when after is beyond the
-// room's latest number, which happens when the client's number came from
-// before a process restart or a DropRoom. A room that does not exist has
-// latest number 0.
-func (h *Hub) History(room string, after uint64) (msgs []Message, complete bool) {
+// room published after it. It is false when:
+//
+//   - after belongs to another incarnation of the room (its Epoch differs):
+//     the process restarted, the client was served by another replica, or
+//     the room was dropped. No messages are returned.
+//   - after has a sequence number but no epoch, or one beyond the room's
+//     latest: it cannot be placed in this incarnation. No messages are
+//     returned.
+//   - messages after it have already left the ring, or history is off. What
+//     is left is returned.
+//
+// The zero Cursor reads from the start of the current incarnation. A room
+// that does not exist has had nothing published.
+func (h *Hub) History(room string, after Cursor) (msgs []Message, complete bool) {
 	r := h.lockRoom(room, false)
 	if r == nil {
-		return nil, after == 0
+		return nil, after == (Cursor{})
 	}
 	defer r.mu.Unlock()
 	return r.historyLocked(after)
 }
 
-func (r *hubRoom) historyLocked(after uint64) ([]Message, bool) {
+func (r *hubRoom) historyLocked(pos Cursor) ([]Message, bool) {
+	if pos.Epoch != r.epoch && pos != (Cursor{}) {
+		return nil, false
+	}
+	after := pos.Seq
 	if after > r.seq {
 		return nil, false
 	}

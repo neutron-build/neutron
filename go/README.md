@@ -314,21 +314,29 @@ app.Router().Handle("GET /events", neutronrealtime.NewSSEHandler(
 
 `neutronrealtime.NewHub(neutronrealtime.WithHistory(n))` keeps the last `n`
 messages of every room. `hub.Publish(room, encode)` gives each message the
-room's next sequence number and calls `encode(seq)` to build its bytes, so
-your wire format stays yours. Every subscriber receives a room's messages in
-sequence order. `hub.SubscribeFrom(room, conn, after)` subscribes and returns
-what the client missed since `after`, with no gap and no duplicate.
-`complete` is false when that cannot be proven: the messages have left the
-ring, or `after` comes from before a restart or `DropRoom`. `Broadcast` and
-`BroadcastAll` stay unsequenced and unrecorded.
+room's next position, a `neutronrealtime.Cursor` (`Epoch`, `Seq`), and calls
+`encode(pos)` to build its bytes, so your wire format stays yours. Every
+subscriber receives a room's messages in sequence order.
+`hub.SubscribeFrom(room, conn, after)` subscribes and returns what the client
+missed since the cursor `after`, with no gap and no duplicate. `complete` is
+false when that cannot be proven: the messages have left the ring, or `after`
+belongs to another incarnation of the room. `Broadcast` and `BroadcastAll`
+stay unsequenced and unrecorded.
 
-Use the sequence number as the SSE event ID and a reconnecting browser sends
-it back as `Last-Event-ID` (`SSEStream.LastEventID()`). When `complete` is
-false, send an `event: reset` so the client reloads its state.
+Sequence numbers restart at 1 after a process restart and after `DropRoom`,
+and each replica numbers its own rooms, so a bare number from elsewhere can
+name different messages. The epoch is random for each incarnation of a room,
+and a cursor whose epoch differs is never resumed from. `hub.Latest(room)`
+returns the current cursor, for a client that loads the room's state from
+your database and resumes from there.
+
+Use `pos.String()` (`"epoch:seq"`) as the SSE event ID and a reconnecting
+browser sends it back as `Last-Event-ID` (`SSEStream.LastEventID()`); parse
+it with `neutronrealtime.ParseCursor`. When `complete` is false, or the ID
+does not parse, send an `event: reset` so the client reloads its state.
 `Example_resumableSSE` in `neutronrealtime/example_sse_test.go` is the full
 pattern, and `examples/realtime-chat` runs it across several instances.
-Sequence numbers belong to one process, so rooms with history live until
-`DropRoom`.
+Rooms with history live until `DropRoom`.
 
 ### Nucleus notifications
 
