@@ -24,3 +24,13 @@ npx @neutron-build/cli build --preset vercel
 -   `--preset vercel`: Vercel Serverless / Edge Functions.
 -   `--preset netlify`: Netlify Functions v2 + static publish.
 -   `--preset static`: pure static-site output (SSG).
+
+## Reproducible Builds
+
+Each adapter writes a `.neutron-adapter-<name>.json` metadata file with a `generatedAt` timestamp (the static adapter also stamps `.neutron-static-policy.json`, and content collections stamp `.neutron-content.json`). Set [`SOURCE_DATE_EPOCH`](https://reproducible-builds.org/specs/source-date-epoch/) to a Unix time in whole seconds and every one of them uses that time instead of the clock, so building the same sources twice gives a byte-identical output directory:
+
+```bash
+SOURCE_DATE_EPOCH=$(git log -1 --format=%ct) npx @neutron-build/cli build --preset static
+```
+
+A value that is not a non-negative integer fails the build. Unset, the timestamps are the build's current time.

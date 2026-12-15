@@ -17,6 +17,7 @@ import type * as preact from "preact";
 import * as preactJsxRuntime from "preact/jsx-runtime";
 import { renderToString } from "preact-render-to-string";
 import { z } from "zod";
+import { buildTimestamp } from "../core/build-timestamp.js";
 
 export { z };
 
@@ -384,7 +385,7 @@ export async function prepareContentCollections(
       manifestPath,
       JSON.stringify({
         collections: serializableCollections,
-        generatedAt: new Date().toISOString(),
+        generatedAt: buildTimestamp(),
       }),
       "utf-8"
     );

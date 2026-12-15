@@ -5,6 +5,7 @@ import {
   readStaticHeadersMap,
   toVercelHeaders,
 } from "./headers.js";
+import { buildTimestamp } from "../core/build-timestamp.js";
 
 export interface VercelAdapterOptions {
   allowAppRoutes?: boolean;
@@ -80,7 +81,7 @@ export function adapterVercel(
       const metadata = {
         adapter: "vercel",
         routes: context.routes,
-        generatedAt: new Date().toISOString(),
+        generatedAt: buildTimestamp(),
       };
       const metadataPath = path.join(context.outDir, ".neutron-adapter-vercel.json");
       fs.writeFileSync(metadataPath, JSON.stringify(metadata, null, 2), "utf-8");

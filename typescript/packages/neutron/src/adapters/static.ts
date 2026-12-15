@@ -3,6 +3,7 @@ import * as path from "node:path";
 import { assertServerFeaturesServable, type AdapterBuildContext, type NeutronAdapter } from "./adapter.js";
 import { readStaticHeadersMap, toCloudflareHeadersFile } from "./headers.js";
 import { precompressDirectory } from "../core/precompress.js";
+import { buildTimestamp } from "../core/build-timestamp.js";
 
 export interface StaticAdapterOptions {
   allowAppRoutes?: boolean;
@@ -22,6 +23,9 @@ export function adapterStatic(options: StaticAdapterOptions = {}): NeutronAdapte
     name: "static",
     adapt(context: AdapterBuildContext) {
       assertServerFeaturesServable("static", context, false);
+      // Resolved before any file is written: an invalid SOURCE_DATE_EPOCH
+      // fails the build without leaving half its output behind.
+      const generatedAt = buildTimestamp();
       if (context.routes.app > 0 && !options.allowAppRoutes) {
         throw new Error(
           `Static adapter cannot package app routes (${context.routes.app} found). ` +
@@ -71,7 +75,7 @@ export function adapterStatic(options: StaticAdapterOptions = {}): NeutronAdapte
         policyPath,
         JSON.stringify(
           {
-            generatedAt: new Date().toISOString(),
+            generatedAt,
             headers: mergedHeaders,
           },
           null,
@@ -92,7 +96,7 @@ export function adapterStatic(options: StaticAdapterOptions = {}): NeutronAdapte
           adapter: "static",
           routes: context.routes,
           compression: compressionSummary,
-          generatedAt: new Date().toISOString(),
+          generatedAt,
         };
         const metadataPath = path.join(context.outDir, ".neutron-adapter-static.json");
         fs.writeFileSync(metadataPath, JSON.stringify(metadata, null, 2), "utf-8");

@@ -5,6 +5,7 @@ import {
   readStaticHeadersMap,
   toCloudflareHeadersFile,
 } from "./headers.js";
+import { buildTimestamp } from "../core/build-timestamp.js";
 
 export interface NetlifyAdapterOptions {
   allowAppRoutes?: boolean;
@@ -89,7 +90,7 @@ export function adapterNetlify(
       const metadata = {
         adapter: "netlify",
         routes: context.routes,
-        generatedAt: new Date().toISOString(),
+        generatedAt: buildTimestamp(),
       };
       const metadataPath = path.join(context.outDir, ".neutron-adapter-netlify.json");
       fs.writeFileSync(metadataPath, JSON.stringify(metadata, null, 2), "utf-8");

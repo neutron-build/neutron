@@ -3,6 +3,7 @@ import * as path from "node:path";
 import { assertServerFeaturesServable, type AdapterBuildContext, type NeutronAdapter } from "./adapter.js";
 import { ROUTE_TABLE_FILE } from "../core/route-table.js";
 import { hasLiteralRouteAt, publicDirectoryIndexCandidate } from "../server/static-files.js";
+import { buildTimestamp } from "../core/build-timestamp.js";
 
 export interface DockerAdapterOptions {
   nodeVersion?: string;
@@ -101,7 +102,7 @@ export function adapterDocker(options: DockerAdapterOptions = {}): NeutronAdapte
         adapter: "docker",
         imageName: options.imageName || path.basename(context.rootDir).toLowerCase(),
         routes: context.routes,
-        generatedAt: new Date().toISOString(),
+        generatedAt: buildTimestamp(),
       };
       const metadataPath = path.join(context.outDir, ".neutron-adapter-docker.json");
       fs.writeFileSync(metadataPath, JSON.stringify(metadata, null, 2), "utf-8");
