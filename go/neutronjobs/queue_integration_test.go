@@ -878,13 +878,13 @@ func TestIntegrationScheduleTwoReplicasEnqueueOncePerOccurrence(t *testing.T) {
 	defer cancel()
 	for _, q := range []*Queue{a, b} {
 		st := recordingStore{Store: NewSQLScheduleStore(q.client), mu: &mu, wins: wins}
-		if err := q.Schedule(schedCtx, "@every 100ms", jobType, map[string]int{"n": 1},
+		if err := q.Schedule(schedCtx, "@every 1s", jobType, map[string]int{"n": 1},
 			WithScheduleID(id), WithScheduleStore(st)); err != nil {
 			t.Fatalf("schedule: %v", err)
 		}
 	}
 
-	const occurrences = 50
+	const occurrences = 8 // "@every" is at least 1s
 	deadline := time.Now().Add(30 * time.Second)
 	for {
 		mu.Lock()

@@ -42,9 +42,10 @@ func WithScheduleStore(st scheduler.Store) ScheduleOption {
 // until ctx is cancelled.
 //
 // spec is parsed by scheduler.Cron: five-field cron ("30 9 * * 1"), the
-// descriptors (@hourly, @daily, @weekly, @monthly, @yearly) or
-// "@every 5m". Times are evaluated in the process's local zone (time.Local,
-// which honours $TZ) unless the spec starts with CRON_TZ=<IANA zone>:
+// descriptors (@hourly, @daily, @weekly, @monthly, @yearly) or "@every 5m"
+// (at least 1s, aligned to the Unix epoch). Times are evaluated in the
+// process's local zone (time.Local, which honours $TZ) unless the spec
+// starts with CRON_TZ=<IANA zone>:
 //
 //	"CRON_TZ=America/Los_Angeles 0 6 * * 0" - 06:00 Los Angeles time every Sunday
 //

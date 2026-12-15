@@ -48,7 +48,7 @@ err := q.Schedule(ctx, "CRON_TZ=Europe/London 30 1 * * *", "nightly-report", nil
     neutronjobs.WithScheduleStore(neutronjobs.NewSQLScheduleStore(client)))
 ```
 
-**Specs.** Five-field cron (`30 9 * * 1`), the descriptors (`@yearly`, `@monthly`, `@weekly`, `@daily`, `@hourly`), or `@every 5m`. When both day of month and day of week are restricted, a day matching either fires.
+**Specs.** Five-field cron (`30 9 * * 1`), the descriptors (`@yearly`, `@monthly`, `@weekly`, `@daily`, `@hourly`), or `@every 5m` (at least `1s`, aligned to the Unix epoch). When both day of month and day of week are restricted, a day matching either fires; a field that covers its whole range (`*`, or `1-31` for the day of month) is not restricted.
 
 **Time zone.** Times are evaluated in the process's local zone (`time.Local`, which honours `$TZ`) unless the spec starts with `CRON_TZ=<IANA zone>`. An unknown zone is an error. The zone database must be available at run time: install `tzdata` in minimal images, or blank-import `time/tzdata`.
 

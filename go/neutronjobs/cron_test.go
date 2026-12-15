@@ -37,6 +37,10 @@ func TestScheduleAcceptsStandardCron(t *testing.T) {
 	if err := q.Schedule(ctx, "not a cron", "job", nil); err == nil {
 		t.Error("expected an error for an invalid cron expression")
 	}
+	// robfig/cron ran "@every 1ms" once a second; it is refused now.
+	if err := q.Schedule(ctx, "@every 1ms", "job", nil); err == nil || !strings.Contains(err.Error(), "at least 1s") {
+		t.Errorf("Schedule(@every 1ms) = %v; want an error naming the 1s minimum", err)
+	}
 }
 
 // The standard 5-field semantics fire at the correct wall-clock time, not on a

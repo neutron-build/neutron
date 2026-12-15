@@ -42,6 +42,9 @@ func InLocation(loc *time.Location) CronOption {
 // never fires.
 const searchYears = 8
 
+// minCronEvery is the shortest "@every" a spec string may ask for.
+const minCronEvery = time.Second
+
 // Cron parses a five-field cron spec (minute, hour, day of month, month, day
 // of week), a descriptor (@yearly, @annually, @monthly, @weekly, @daily,
 // @midnight, @hourly) or "@every <duration>". Field parsing is robfig/cron's;
@@ -66,8 +69,10 @@ const searchYears = 8
 // zone is an error. The zone database must be available at run time: minimal
 // images need tzdata installed, or a blank import of time/tzdata.
 //
-// "@every d" is Every(d) and ignores the zone. A spec that can never fire
-// (for example 30 February) is an error.
+// "@every d" is Every(d) and ignores the zone; d must be at least one second
+// (robfig/cron's own parser silently raised anything shorter to one second).
+// For a shorter period in process, call Every directly. A spec that can
+// never fire (for example 30 February) is an error.
 func Cron(spec string, opts ...CronOption) (Schedule, error) {
 	var cfg cronConfig
 	for _, o := range opts {
@@ -102,8 +107,8 @@ func Cron(spec string, opts ...CronOption) (Schedule, error) {
 		if err != nil {
 			return nil, fmt.Errorf("scheduler: cron %q: %w", spec, err)
 		}
-		if d <= 0 {
-			return nil, fmt.Errorf("scheduler: cron %q: @every needs a positive duration", spec)
+		if d < minCronEvery {
+			return nil, fmt.Errorf("scheduler: cron %q: @every needs a duration of at least %v", spec, minCronEvery)
 		}
 		return Every(d), nil
 	}

@@ -90,6 +90,15 @@ fixes below; v0.5.0 includes it. See the [Go README](go/README.md) and
   once when the store remembers an earlier claim. **A second `Schedule` with
   the same id, by default the same job type and spec, now returns an error**;
   use `WithScheduleID`. A spec that can never fire (30 February) is an error.
+  Spec semantics that differ from robfig/cron, which parsed specs before:
+  - `@every d` fires at multiples of `d` since the Unix epoch (`@every 1h` on
+    the hour in UTC), not `d` after the schedule started or last ran, and a
+    sub-second remainder is kept instead of being rounded down.
+  - `@every` shorter than 1s is an error. robfig/cron silently ran it once a
+    second; for a shorter period in process, use `scheduler.Every`.
+  - A day-of-month or day-of-week field that covers its whole range without
+    `*` (`1-31`, `0-6`) counts as unrestricted, as in Vixie cron: `0 0 1-31 *
+    1` now fires on Mondays only, where robfig/cron fired every day.
 - `neutron.New()` without `WithConfig`, and `LoadConfig`, now set
   `ReadHeaderTimeout` 5s and `IdleTimeout` 120s, so the keep-alive idle limit
   goes from 5s (the `ReadTimeout` fallback) to 120s. A `Config` built by hand

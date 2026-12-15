@@ -275,6 +275,20 @@ func TestCronParsing(t *testing.T) {
 	if _, err := Cron("@every soon"); err == nil {
 		t.Error("@every soon: want an error")
 	}
+	// robfig/cron raised anything shorter to one second; a spec string
+	// that asks for less is refused rather than silently changed.
+	for _, spec := range []string{"@every 1ms", "@every 999ms", "@every 1ns"} {
+		if _, err := Cron(spec); err == nil || !strings.Contains(err.Error(), "at least 1s") {
+			t.Errorf("Cron(%q) = %v; want an error naming the 1s minimum", spec, err)
+		}
+	}
+	if _, err := Cron("@every 1s"); err != nil {
+		t.Errorf("@every 1s: %v", err)
+	}
+	// A day-of-month range covering the whole field is unrestricted, so
+	// "1-31" with a weekday fires on that weekday only (robfig/cron, which
+	// treated only "*" as unrestricted, fired every day).
+	assertNext(t, MustCron("0 0 1-31 * 1", InLocation(time.UTC)), "2026-06-03T12:00:00Z", "2026-06-08T00:00:00Z")
 	for _, spec := range []string{"*/5 * * * *", "30 9 * * 1-5", "@daily", "@yearly", "TZ=UTC @hourly", "@every 1h30m"} {
 		if _, err := Cron(spec); err != nil {
 			t.Errorf("Cron(%q): %v", spec, err)
