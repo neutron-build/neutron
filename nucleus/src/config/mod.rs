@@ -2,6 +2,10 @@ use serde::{Deserialize, Serialize};
 use std::env;
 use std::path::Path;
 
+/// Applying `[server]` TCP options to accepted client sockets.
+#[cfg(feature = "server")]
+pub mod tcp;
+
 // ---------------------------------------------------------------------------
 // ConfigError
 // ---------------------------------------------------------------------------
@@ -28,8 +32,38 @@ pub struct ServerConfig {
     pub port: u16,
     #[serde(default = "default_max_connections")]
     pub max_connections: usize,
+    /// Seconds a client session may wait without sending any message before
+    /// the server ends it with `FATAL 57P05`, like PostgreSQL's
+    /// `idle_session_timeout`. Counted from the end of the previous message's
+    /// processing, so a long-running query is not idle; an idle session inside
+    /// a transaction is ended too and its transaction rolled back. 0 disables
+    /// it (the default): client pools keep healthy idle connections open, and
+    /// closing them would only make the pool reconnect.
     #[serde(default = "default_idle_timeout_secs")]
     pub idle_timeout_secs: u64,
+    /// Seconds a client connection may be silent before the kernel sends the
+    /// first TCP keepalive probe (`TCP_KEEPIDLE`, PostgreSQL's
+    /// `tcp_keepalives_idle`). `SO_KEEPALIVE` is always on for client
+    /// connections; 0 keeps the OS default (about 2 hours on Linux).
+    /// With the defaults a dead peer is detected in about 2 minutes, which
+    /// releases its connection slot.
+    #[serde(default = "default_tcp_keepalives_idle_secs")]
+    pub tcp_keepalives_idle_secs: u64,
+    /// Seconds between unanswered TCP keepalive probes (`TCP_KEEPINTVL`,
+    /// PostgreSQL's `tcp_keepalives_interval`). 0 keeps the OS default.
+    #[serde(default = "default_tcp_keepalives_interval_secs")]
+    pub tcp_keepalives_interval_secs: u64,
+    /// Unanswered TCP keepalive probes before the connection is considered
+    /// dead (`TCP_KEEPCNT`, PostgreSQL's `tcp_keepalives_count`). 0 keeps the
+    /// OS default.
+    #[serde(default = "default_tcp_keepalives_count")]
+    pub tcp_keepalives_count: u32,
+    /// Milliseconds transmitted data may stay unacknowledged before the
+    /// connection is closed (`TCP_USER_TIMEOUT`, PostgreSQL's
+    /// `tcp_user_timeout`). Linux only; ignored elsewhere. 0 keeps the OS
+    /// default.
+    #[serde(default = "default_tcp_user_timeout_ms")]
+    pub tcp_user_timeout_ms: u64,
     /// Global memory limit in MB. All subsystems (buffer pool, cache, KV, FTS,
     /// columnar) share this budget. 0 means no limit.
     #[serde(default = "default_max_memory_mb")]
@@ -85,7 +119,19 @@ fn default_max_connections() -> usize {
     100
 }
 fn default_idle_timeout_secs() -> u64 {
-    300
+    0
+}
+fn default_tcp_keepalives_idle_secs() -> u64 {
+    60
+}
+fn default_tcp_keepalives_interval_secs() -> u64 {
+    10
+}
+fn default_tcp_keepalives_count() -> u32 {
+    6
+}
+fn default_tcp_user_timeout_ms() -> u64 {
+    0
 }
 fn default_max_memory_mb() -> usize {
     512
@@ -110,6 +156,10 @@ impl Default for ServerConfig {
             port: default_port(),
             max_connections: default_max_connections(),
             idle_timeout_secs: default_idle_timeout_secs(),
+            tcp_keepalives_idle_secs: default_tcp_keepalives_idle_secs(),
+            tcp_keepalives_interval_secs: default_tcp_keepalives_interval_secs(),
+            tcp_keepalives_count: default_tcp_keepalives_count(),
+            tcp_user_timeout_ms: default_tcp_user_timeout_ms(),
             max_memory_mb: default_max_memory_mb(),
             idle_in_transaction_timeout_secs: default_idle_in_transaction_timeout_secs(),
             query_memory_percent: default_query_memory_percent(),
@@ -980,6 +1030,33 @@ impl NucleusConfig {
         {
             self.server.idle_timeout_secs = n;
         }
+        if let Ok(v) = env::var("NUCLEUS_SERVER_TCP_KEEPALIVES_IDLE_SECS")
+            && let Some(n) =
+                parsed_env::<u64>(&mut warnings, "NUCLEUS_SERVER_TCP_KEEPALIVES_IDLE_SECS", &v)
+        {
+            self.server.tcp_keepalives_idle_secs = n;
+        }
+        if let Ok(v) = env::var("NUCLEUS_SERVER_TCP_KEEPALIVES_INTERVAL_SECS")
+            && let Some(n) = parsed_env::<u64>(
+                &mut warnings,
+                "NUCLEUS_SERVER_TCP_KEEPALIVES_INTERVAL_SECS",
+                &v,
+            )
+        {
+            self.server.tcp_keepalives_interval_secs = n;
+        }
+        if let Ok(v) = env::var("NUCLEUS_SERVER_TCP_KEEPALIVES_COUNT")
+            && let Some(n) =
+                parsed_env::<u32>(&mut warnings, "NUCLEUS_SERVER_TCP_KEEPALIVES_COUNT", &v)
+        {
+            self.server.tcp_keepalives_count = n;
+        }
+        if let Ok(v) = env::var("NUCLEUS_SERVER_TCP_USER_TIMEOUT_MS")
+            && let Some(n) =
+                parsed_env::<u64>(&mut warnings, "NUCLEUS_SERVER_TCP_USER_TIMEOUT_MS", &v)
+        {
+            self.server.tcp_user_timeout_ms = n;
+        }
         if let Ok(v) = env::var("NUCLEUS_MAX_MEMORY_MB")
             && let Some(n) = parsed_env::<usize>(&mut warnings, "NUCLEUS_MAX_MEMORY_MB", &v)
         {
@@ -1022,6 +1099,38 @@ impl NucleusConfig {
                 "server.max_connections must be at least 1 (got 0): the server would refuse every connection"
                     .to_string(),
             );
+        }
+        // TCP keepalive knobs: Linux rejects TCP_KEEPIDLE / TCP_KEEPINTVL
+        // above 32767 s, TCP_KEEPCNT above 127 and a TCP_USER_TIMEOUT above
+        // i32::MAX ms. Refuse them here rather than warn on every accepted
+        // connection.
+        for (name, value, max) in [
+            (
+                "server.tcp_keepalives_idle_secs",
+                self.server.tcp_keepalives_idle_secs,
+                32_767,
+            ),
+            (
+                "server.tcp_keepalives_interval_secs",
+                self.server.tcp_keepalives_interval_secs,
+                32_767,
+            ),
+            (
+                "server.tcp_keepalives_count",
+                u64::from(self.server.tcp_keepalives_count),
+                127,
+            ),
+            (
+                "server.tcp_user_timeout_ms",
+                self.server.tcp_user_timeout_ms,
+                i32::MAX as u64,
+            ),
+        ] {
+            if value > max {
+                errors.push(format!(
+                    "{name} must be at most {max} (got {value}); 0 keeps the OS default"
+                ));
+            }
         }
         // Resource limits must be positive; zero is not an unlimited sentinel.
         for (name, value) in [
@@ -1293,7 +1402,7 @@ mod tests {
         assert_eq!(cfg.server.host, "127.0.0.1");
         assert_eq!(cfg.server.port, 5432);
         assert_eq!(cfg.server.max_connections, 100);
-        assert_eq!(cfg.server.idle_timeout_secs, 300);
+        assert_eq!(cfg.server.idle_timeout_secs, 0);
         assert_eq!(cfg.storage.data_dir, "nucleus_data");
         assert_eq!(cfg.storage.buffer_pool_size_mb, 32);
         assert_eq!(cfg.storage.page_size, 16384);
@@ -1325,7 +1434,11 @@ mod tests {
         assert_eq!(sc.host, "127.0.0.1");
         assert_eq!(sc.port, 5432);
         assert_eq!(sc.max_connections, 100);
-        assert_eq!(sc.idle_timeout_secs, 300);
+        assert_eq!(sc.idle_timeout_secs, 0);
+        assert_eq!(sc.tcp_keepalives_idle_secs, 60);
+        assert_eq!(sc.tcp_keepalives_interval_secs, 10);
+        assert_eq!(sc.tcp_keepalives_count, 6);
+        assert_eq!(sc.tcp_user_timeout_ms, 0);
     }
 
     #[test]
@@ -1597,6 +1710,65 @@ port = 5555
     }
 
     #[test]
+    fn test_env_override_server_tcp_and_idle() {
+        let mut cfg = NucleusConfig::default();
+        // SAFETY: test-only. edition-2024 marks process-env mutation unsafe (not thread-safe); each test sets and removes its own NUCLEUS_* keys.
+        unsafe {
+            env::set_var("NUCLEUS_SERVER_TCP_KEEPALIVES_IDLE_SECS", "20");
+            env::set_var("NUCLEUS_SERVER_TCP_KEEPALIVES_INTERVAL_SECS", "4");
+            env::set_var("NUCLEUS_SERVER_TCP_KEEPALIVES_COUNT", "2");
+            env::set_var("NUCLEUS_SERVER_TCP_USER_TIMEOUT_MS", "15000");
+            env::set_var("NUCLEUS_SERVER_IDLE_TIMEOUT_SECS", "900");
+        }
+        let warnings = cfg.apply_env_overrides();
+        // SAFETY: test-only. edition-2024 marks process-env mutation unsafe (not thread-safe); each test sets and removes its own NUCLEUS_* keys.
+        unsafe {
+            env::remove_var("NUCLEUS_SERVER_TCP_KEEPALIVES_IDLE_SECS");
+            env::remove_var("NUCLEUS_SERVER_TCP_KEEPALIVES_INTERVAL_SECS");
+            env::remove_var("NUCLEUS_SERVER_TCP_KEEPALIVES_COUNT");
+            env::remove_var("NUCLEUS_SERVER_TCP_USER_TIMEOUT_MS");
+            env::remove_var("NUCLEUS_SERVER_IDLE_TIMEOUT_SECS");
+        }
+        assert!(
+            !warnings
+                .iter()
+                .any(|w| w.contains("TCP_") || w.contains("IDLE_TIMEOUT")),
+            "{warnings:?}"
+        );
+        assert_eq!(cfg.server.tcp_keepalives_idle_secs, 20);
+        assert_eq!(cfg.server.tcp_keepalives_interval_secs, 4);
+        assert_eq!(cfg.server.tcp_keepalives_count, 2);
+        assert_eq!(cfg.server.tcp_user_timeout_ms, 15_000);
+        assert_eq!(cfg.server.idle_timeout_secs, 900);
+    }
+
+    #[test]
+    fn server_tcp_and_idle_keys_parse_from_toml() {
+        let cfg = NucleusConfig::from_toml(
+            "[server]\n\
+             idle_timeout_secs = 600\n\
+             tcp_keepalives_idle_secs = 30\n\
+             tcp_keepalives_interval_secs = 5\n\
+             tcp_keepalives_count = 3\n\
+             tcp_user_timeout_ms = 45000\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.server.idle_timeout_secs, 600);
+        assert_eq!(cfg.server.tcp_keepalives_idle_secs, 30);
+        assert_eq!(cfg.server.tcp_keepalives_interval_secs, 5);
+        assert_eq!(cfg.server.tcp_keepalives_count, 3);
+        assert_eq!(cfg.server.tcp_user_timeout_ms, 45_000);
+
+        // Omitted keys keep their defaults: keepalive on, idle timeout off.
+        let cfg = NucleusConfig::from_toml("[server]\nport = 5433\n").unwrap();
+        assert_eq!(cfg.server.idle_timeout_secs, 0);
+        assert_eq!(cfg.server.tcp_keepalives_idle_secs, 60);
+        assert_eq!(cfg.server.tcp_keepalives_interval_secs, 10);
+        assert_eq!(cfg.server.tcp_keepalives_count, 6);
+        assert_eq!(cfg.server.tcp_user_timeout_ms, 0);
+    }
+
+    #[test]
     fn test_env_override_storage() {
         let mut cfg = NucleusConfig::default();
         // SAFETY: test-only. edition-2024 marks process-env mutation unsafe (not thread-safe); each test sets and removes its own NUCLEUS_* keys.
@@ -1719,6 +1891,10 @@ port = 5555
                 port: 7777,
                 max_connections: 42,
                 idle_timeout_secs: 99,
+                tcp_keepalives_idle_secs: 30,
+                tcp_keepalives_interval_secs: 5,
+                tcp_keepalives_count: 3,
+                tcp_user_timeout_ms: 45_000,
                 max_memory_mb: 512,
                 idle_in_transaction_timeout_secs: 0,
                 query_memory_percent: default_query_memory_percent(),
@@ -2150,6 +2326,30 @@ port = 5555
         cfg.storage.disk_resume_free_pct = 1.0;
         cfg.storage.disk_readonly_free_pct = 5.0;
         assert_flags(&cfg, "flap");
+    }
+
+    #[test]
+    fn tcp_keepalive_limits_are_validated() {
+        let mut cfg = NucleusConfig::default();
+        cfg.server.tcp_keepalives_idle_secs = 32_767;
+        cfg.server.tcp_keepalives_interval_secs = 32_767;
+        cfg.server.tcp_keepalives_count = 127;
+        cfg.server.tcp_user_timeout_ms = i32::MAX as u64;
+        assert_eq!(cfg.validate(), Ok(()));
+        cfg.server.tcp_keepalives_idle_secs = 32_768;
+        assert_flags(&cfg, "server.tcp_keepalives_idle_secs");
+        cfg.server.tcp_keepalives_idle_secs = 0;
+        cfg.server.tcp_keepalives_interval_secs = 40_000;
+        assert_flags(&cfg, "server.tcp_keepalives_interval_secs");
+        cfg.server.tcp_keepalives_interval_secs = 0;
+        cfg.server.tcp_keepalives_count = 128;
+        assert_flags(&cfg, "server.tcp_keepalives_count");
+        cfg.server.tcp_keepalives_count = 0;
+        cfg.server.tcp_user_timeout_ms = i32::MAX as u64 + 1;
+        assert_flags(&cfg, "server.tcp_user_timeout_ms");
+        cfg.server.tcp_user_timeout_ms = 0;
+        // 0 means "OS default" for every one of them.
+        assert_eq!(cfg.validate(), Ok(()));
     }
 
     #[test]

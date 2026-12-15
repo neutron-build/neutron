@@ -2584,6 +2584,10 @@ async fn cmd_start(cfg: StartConfig) {
     tracing::info!("Listening on {addr}");
 
     let mut connection_tasks = tokio::task::JoinSet::new();
+    let idle_session_timeout = nucleus::config::tcp::idle_session_timeout(&config.server);
+    if let Some(idle) = idle_session_timeout {
+        tracing::info!("Idle-session timeout: {}s", idle.as_secs());
+    }
 
     loop {
         let (socket, peer_addr) = tokio::select! {
@@ -2654,6 +2658,12 @@ async fn cmd_start(cfg: StartConfig) {
             continue;
         };
 
+        // Keepalive probes (and TCP_USER_TIMEOUT on Linux) so a peer that
+        // vanished without a FIN releases its slot in minutes, not hours.
+        if let Err(e) = nucleus::config::tcp::configure_client_socket(&socket, &config.server) {
+            tracing::warn!("Could not set TCP keepalive options for {peer_addr}: {e}");
+        }
+
         let core = router.route();
         router.connection_started(core);
         tracing::debug!(
@@ -2680,9 +2690,13 @@ async fn cmd_start(cfg: StartConfig) {
             // forever and this task's cleanup below never runs. See
             // `wire::process_socket_closing_on_terminate` — it goes away when
             // pgwire reaches 0.40.1.
-            if let Err(e) =
-                nucleus::wire::process_socket_closing_on_terminate(socket, tls_ref, server_ref)
-                    .await
+            if let Err(e) = nucleus::wire::process_socket_with_idle_timeout(
+                socket,
+                tls_ref,
+                server_ref,
+                idle_session_timeout,
+            )
+            .await
             {
                 tracing::error!("Connection error from {peer_addr}: {e}");
             }
