@@ -211,6 +211,7 @@ the drain starts, `Run` closes the channel returned by
 channel and returns. Ordinary requests ignore it and finish normally. If you
 run your own `http.Server` around `app.Handler()`, set it up with
 `neutron.ContextWithShutdownSignal` (see its doc comment).
+
 ### Building without the validator
 
 Typed inputs are checked against their `validate:` struct tags by
