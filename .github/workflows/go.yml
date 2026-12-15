@@ -13,10 +13,16 @@ on:
     branches: [main]
     paths:
       - "go/**"
+      # Golden fixtures the Go tests read (TestCronGolden, TestSSEFramingGolden).
+      - "contracts/schedule/**"
+      - "contracts/streaming/**"
       - ".github/workflows/go.yml"
   pull_request:
     paths:
       - "go/**"
+      # Golden fixtures the Go tests read (TestCronGolden, TestSSEFramingGolden).
+      - "contracts/schedule/**"
+      - "contracts/streaming/**"
       - ".github/workflows/go.yml"
   workflow_dispatch:
 
