@@ -13,6 +13,7 @@ go get github.com/neutron-build/neutron/go
 | Package | What it is |
 |---|---|
 | `nucleus` | Nucleus client — feature detection, transactions, all 14 data models |
+| `orm` | Typed PostgreSQL query core over a caller-owned pgx executor, independent of `nucleus` ([README](orm/README.md)); `orm/http` and `orm/otel` add request sessions and tracing |
 | `neutron` | HTTP app: router, composable middleware, OpenAPI 3.1, RFC 7807 errors |
 | `neutronauth` | JWT, OAuth, WebAuthn, sessions, RBAC, API keys ([session and WebAuthn migration](neutronauth/README.md)) |
 | `neutroncache` | Tiered / LRU / HTTP-response caching |
@@ -21,6 +22,15 @@ go get github.com/neutron-build/neutron/go
 | `neutronmcp` | MCP client/server building blocks |
 | `neutrontest` | Test helpers |
 | `neutroncli` | The `neutron-go` entrypoint (scaffolding) |
+
+Commands: `cmd/neutron-go` (scaffolding) and `cmd/neutron-ormgen` (generates
+typed `orm` column bundles from struct tags; needs no database).
+
+Every package is imported separately; a binary links only what it imports.
+The `nucleus` SQL path runs every query over pgx's simple protocol and decodes
+through text, so it behaves the same on Nucleus and PostgreSQL; an application
+that targets PostgreSQL only and wants prepared statements and native decoding
+can use `orm` with its own pgx pool instead.
 
 ## Nucleus client
 
@@ -105,8 +115,10 @@ composed with `app.Router().Group(prefix, mw...)` or `WithMiddleware`.
 go test ./...
 ```
 
-447 test functions across 9 packages. CI: `.github/workflows/go.yml` builds,
-vets, and tests the whole module on every change to `go/**`.
+Tests live beside each package (`grep -r '^func Test' --include='*_test.go' .`
+counts them; the `orm` `*_live_test.go` files need `NEUTRON_ORM_TEST_DATABASE_URL` and skip
+without one). CI: `.github/workflows/go.yml` builds, vets, and tests the whole
+module on every change to `go/**`.
 
 ---
 
@@ -114,7 +126,7 @@ vets, and tests the whole module on every change to `go/**`.
 document described a multi-module layout (`nucleus-go/kv`, `nucleus-go/vector`,
 ...), an API that was never built (`ParseConfig`, `kv.New`, `CollectRows`), "9
 data models", and ended with "Status: Planned — not yet implemented" — for an
-SDK that now ships 447 tests and a CI workflow. Found by the S97 claims audit.
+SDK that already shipped tests and a CI workflow. Found by the S97 claims audit.
 The module path is `github.com/neutron-build/neutron/go` (the `neutron-dev`
 path never existed as a GitHub org; the design doc used
 `github.com/neutron-build/nucleus-go`).*

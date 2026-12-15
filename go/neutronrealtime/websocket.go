@@ -87,7 +87,10 @@ func (t *responseTracker) Unwrap() http.ResponseWriter { return t.ResponseWriter
 
 // WebSocketHandler returns an http.Handler that upgrades HTTP connections to
 // WebSocket using the provided Upgrader, and registers them with the Hub.
-// Messages received from the client are broadcast to all hub connections.
+// Messages received from the client are broadcast to all hub connections,
+// including the sender: this is a chat-style relay. For control traffic
+// (commands, signalling) that must reach application code and not other
+// clients, build the handler on Hub, NewConn and your Upgrader directly.
 //
 // The handler validates the Origin header against the request Host to prevent
 // cross-origin WebSocket hijacking.
@@ -149,7 +152,8 @@ func WebSocketHandler(hub *Hub, upgrader Upgrader) http.Handler {
 
 // WebSocketHandlerWithRoom returns an http.Handler that upgrades HTTP connections
 // to WebSocket and auto-subscribes them to the given room. Messages received
-// from the client are broadcast to that room.
+// from the client are broadcast to that room, including the sender; see
+// WebSocketHandler for control traffic.
 //
 // The handler validates the Origin header against the request Host to prevent
 // cross-origin WebSocket hijacking.
