@@ -23,6 +23,12 @@ func TestLoadConfigDefaults(t *testing.T) {
 	if cfg.Server.ShutdownTimeout != 30*time.Second {
 		t.Errorf("ShutdownTimeout = %v, want 30s", cfg.Server.ShutdownTimeout)
 	}
+	if cfg.Server.ReadHeaderTimeout != 5*time.Second {
+		t.Errorf("ReadHeaderTimeout = %v, want 5s", cfg.Server.ReadHeaderTimeout)
+	}
+	if cfg.Server.IdleTimeout != 120*time.Second {
+		t.Errorf("IdleTimeout = %v, want 120s", cfg.Server.IdleTimeout)
+	}
 	if cfg.Database.MaxConns != 25 {
 		t.Errorf("MaxConns = %d, want 25", cfg.Database.MaxConns)
 	}

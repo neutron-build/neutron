@@ -3,7 +3,6 @@ package neutron
 import (
 	"bufio"
 	"compress/gzip"
-	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
@@ -33,19 +32,24 @@ type RateLimitConfig struct {
 // fixed (see DefaultStack); these fields only toggle/configure layers. Nil/zero
 // optional fields skip that layer.
 type DefaultStackConfig struct {
-	Logger    *slog.Logger     // nil → slog.Default()
-	CORS      *CORSOptions     // nil → no CORS layer
-	Compress  bool             // true → gzip at default level
-	RateLimit *RateLimitConfig // nil → no rate limit
-	Auth      Middleware       // nil → no auth layer (app-specific)
-	Timeout   time.Duration    // 0 → no timeout layer
-	OTel      *OTelOptions     // nil → no OpenTelemetry layer
+	Logger      *slog.Logger        // nil → slog.Default()
+	CORS        *CORSOptions        // nil → no CORS layer
+	Compress    bool                // true → gzip at default level
+	RateLimit   *RateLimitConfig    // nil → no rate limit
+	CrossOrigin *CrossOriginOptions // nil → no cross-origin (forgery) protection
+	Auth        Middleware          // nil → no auth layer (app-specific)
+	Timeout     time.Duration       // 0 → no timeout layer
+	OTel        *OTelOptions        // nil → no OpenTelemetry layer
 }
 
 // DefaultStack returns the standard middleware in the exact order mandated by
 // FRAMEWORK_CONTRACT.md:
 //
-//	RequestID → Logging → Recovery → CORS → Compression → RateLimit → Auth → Timeout → OpenTelemetry
+//	RequestID → Logging → Recovery → CORS → Compression → RateLimit → [CrossOrigin] → Auth → Timeout → OpenTelemetry
+//
+// CrossOrigin is an optional forgery-protection slot between RateLimit and
+// Auth: a forged request is refused before it reaches authentication, and a
+// CORS preflight (OPTIONS) is still answered by CORS.
 //
 // The order is hard-coded and cannot be reordered — callers configure layers,
 // they do not arrange them. RequestID strictly precedes Logging so every log
@@ -72,6 +76,9 @@ func DefaultStack(cfg DefaultStackConfig) []Middleware {
 	}
 	if cfg.RateLimit != nil {
 		mw = append(mw, RateLimit(cfg.RateLimit.RPS, cfg.RateLimit.Burst))
+	}
+	if cfg.CrossOrigin != nil {
+		mw = append(mw, CrossOrigin(*cfg.CrossOrigin))
 	}
 	if cfg.Auth != nil {
 		mw = append(mw, cfg.Auth)
@@ -460,11 +467,23 @@ func RateLimit(rps float64, burst int, opts ...RateLimitOption) Middleware {
 // on the handler honoring it. It does not terminate a non-cooperative
 // handler or prevent response writes after the deadline — bound the server's
 // ReadTimeout/WriteTimeout and use http.ResponseController for anything more.
+//
+// The context behaves like context.WithTimeout's (Deadline reports the planned
+// deadline, Err is context.DeadlineExceeded once it passes), except that the
+// timer can be stopped for this request: LongLived does so for a route, and a
+// streaming handler can call StopTimeout itself. Whether a request is exempt
+// is decided by routing, never by request headers: an Accept or Upgrade
+// heuristic would let any client evade the timeout. Inside LongLived, Timeout
+// does not arm at all.
 func Timeout(d time.Duration) Middleware {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			ctx, cancel := context.WithTimeout(r.Context(), d)
-			defer cancel()
+			if r.Context().Value(ctxKeyLongLived{}) != nil {
+				next.ServeHTTP(w, r)
+				return
+			}
+			ctx := newTimeoutContext(r.Context(), d)
+			defer ctx.release()
 			next.ServeHTTP(w, r.WithContext(ctx))
 		})
 	}

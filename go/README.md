@@ -109,6 +109,109 @@ errors render as RFC 7807 `application/problem+json`; middleware
 (`Logger`, `Recover`, rate limiting, and the rest of the contract stack) is
 composed with `app.Router().Group(prefix, mw...)` or `WithMiddleware`.
 
+### Composing your own stack
+
+`neutron.New()` applies no middleware. Nothing wraps your routes, not even
+`Recover`, until you add it with `WithMiddleware`. Each `WithMiddleware` call
+appends, and the first layer added is the outermost.
+
+`neutron.DefaultStack(cfg)` returns the contract order (`FRAMEWORK_CONTRACT.md`
+§5) as a plain `[]neutron.Middleware`:
+
+```
+RequestID → Logging → Recovery → CORS → Compression → RateLimit → [CrossOrigin] → Auth → Timeout → OpenTelemetry
+```
+
+You configure its layers, not their order. Because the result is just a slice,
+an app-specific layer can sit outside it, and your own auth gate goes in the
+`Auth` slot:
+
+```go
+stack := neutron.DefaultStack(neutron.DefaultStackConfig{
+    CORS:        &neutron.CORSOptions{AllowOrigins: []string{"https://app.example.com"}},
+    Compress:    true,
+    RateLimit:   &neutron.RateLimitConfig{RPS: 20, Burst: 40},
+    CrossOrigin: &neutron.CrossOriginOptions{},
+    Auth:        requireSession, // func(http.Handler) http.Handler
+    Timeout:     15 * time.Second,
+})
+app := neutron.New(
+    neutron.WithMiddleware(maintenanceMode), // outermost, before RequestID
+    neutron.WithMiddleware(stack...),
+)
+```
+
+A layer outside the stack runs before RequestID, Logging and Recovery. Its
+requests carry no request ID, Recover does not catch its panics, and requests it
+answers are not logged, so keep it to simple gates. In the `Auth` slot, the
+gate runs after CORS has answered preflights and after RateLimit and
+CrossOrigin have refused what they refuse. Route-specific layers such as
+`LongLived` or a per-area auth check go on a group,
+`app.Router().Group(prefix, mw...)`, and run inside the whole stack.
+`ExampleDefaultStack` in `neutron/stack_example_test.go` runs this
+composition.
+
+### Request-forgery protection
+
+`neutron.CrossOrigin(neutron.CrossOriginOptions{...})` wraps Go's
+`http.CrossOriginProtection`. It refuses cross-origin browser requests with
+unsafe methods (`POST`, `PUT`, `PATCH`, `DELETE`) with a 403 problem+json. It
+detects them from `Sec-Fetch-Site`, or else by comparing the `Origin` host with
+`Host`. It needs no token, so it is the recommended defence for JSON APIs.
+Token-based `neutron.CSRF` remains for apps that must also protect old browsers
+that send neither header.
+
+- `TrustedOrigins` admits other origins, such as a separate front end.
+- `InsecureBypassPatterns` exempts `ServeMux` patterns, such as a webhook.
+- An invalid origin or pattern panics at construction.
+- `GET`, `HEAD` and `OPTIONS` always pass, so a WebSocket upgrade (a `GET`)
+  needs its own `Origin` check.
+- Requests with neither header (curl, server-to-server) pass.
+
+In `DefaultStack` it is the `CrossOrigin` field, placed after RateLimit and
+before Auth.
+
+### Timeouts and long-lived routes
+
+`Run` builds its `http.Server` from `Config.Server`:
+
+| Field | Env (`LoadConfig`) | Default | Bounds |
+|---|---|---|---|
+| `ReadTimeout` | `READ_TIMEOUT` | 5s | the whole request, body included |
+| `ReadHeaderTimeout` | `READ_HEADER_TIMEOUT` | 5s | the request headers |
+| `WriteTimeout` | `WRITE_TIMEOUT` | 10s | the whole response |
+| `IdleTimeout` | `IDLE_TIMEOUT` | 120s | a keep-alive connection between requests |
+| `ShutdownTimeout` | `SHUTDOWN_TIMEOUT` | 30s | the graceful drain |
+
+A `ReadHeaderTimeout` or `IdleTimeout` left at zero (a `WithConfig` written
+before they existed) falls back to `ReadTimeout`, as in `net/http`.
+
+The whole-request deadlines stay on for every route. A route whose response may
+outlive them (a download, an upload, an SSE stream) opts out with
+`neutron.LongLived()` as route or group middleware. It clears the server's read
+and write deadlines for that request and stops any enclosing `Timeout`:
+
+```go
+r.Group("/live", neutron.LongLived()).HandleFunc("GET /events", events)
+```
+
+The opt-out is chosen by routing, never by request headers, so a client cannot
+escape `Timeout` by sending `Accept: text/event-stream`. A handler that decides
+for itself calls `neutron.StopTimeout(ctx)`. A `LongLived` handler should still
+set its own rolling write deadline with `http.ResponseController`.
+
+### Graceful shutdown
+
+On SIGTERM or SIGINT, `Run` stops accepting connections, drains in-flight
+requests for up to `ShutdownTimeout`, then runs the `OnStop` hooks in reverse
+order. `net/http` does not cancel request contexts during the drain, so a
+response that ends only when its client leaves would hold the drain open. When
+the drain starts, `Run` closes the channel returned by
+`neutron.ShutdownSignal(r.Context())`. A streaming handler selects on that
+channel and returns. Ordinary requests ignore it and finish normally. If you
+run your own `http.Server` around `app.Handler()`, set it up with
+`neutron.ContextWithShutdownSignal` (see its doc comment).
+
 ## Testing
 
 ```bash
