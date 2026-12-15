@@ -223,6 +223,41 @@ tag panics at startup, and so does `neutron.Validate` on such a value, so
 input the types say to reject is never silently accepted. Measure the saving
 for your Go version with `sh go/benchmarks/binary-size/size.sh`.
 
+## WebSockets
+
+`neutronrealtime.NewWebSocketHandler` upgrades a request and sends each client
+message to `OnMessage`; nothing is relayed to other clients unless your code
+does it. The `neutronrealtime/coderws` package supplies the `Upgrader`, built
+on `github.com/coder/websocket`. It is a separate import, so `neutronrealtime`
+alone links no WebSocket library.
+
+```go
+hub := neutronrealtime.NewHub()
+ws := neutronrealtime.NewWebSocketHandler(neutronrealtime.WebSocketOptions{
+    Upgrader: coderws.Upgrader(coderws.Options{}), // 64 KiB read limit by default
+    Hub:      hub,
+    Room:     func(r *http.Request) (string, error) { return r.PathValue("room"), nil },
+    OnMessage: func(r *http.Request, c *neutronrealtime.Conn, msg []byte) error {
+        c.TrySend([]byte("ack")) // reply to this client only
+        return nil               // an error closes with 1008
+    },
+})
+app.Router().Handle("GET /ws/{room}", ws)
+```
+
+- The handler checks `Origin` before upgrading: the Origin's host must equal
+  the request's `Host`, or the origin must be listed in `TrustedOrigins`.
+  Requests without `Origin` (non-browser clients) pass. `CrossOrigin` does not
+  cover upgrades, because they are `GET` requests.
+- It stops any enclosing `Timeout`. When the graceful drain starts it closes
+  connections with status 1001, so clients reconnect to a live instance.
+- Each connection has a `SendBuffer` (default 256). When the buffer is full,
+  broadcasts and `Conn.TrySend` drop the message for that client and count
+  it in `Conn.Dropped`, so a slow client never blocks the sender.
+- `WebSocketHandler` and `WebSocketHandlerWithRoom` are the chat-style
+  relays: they rebroadcast every client message to the hub or room, sender
+  included.
+
 ## Testing
 
 ```bash
