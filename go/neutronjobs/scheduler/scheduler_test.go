@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log/slog"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -682,4 +683,41 @@ func TestLifecycleHookShape(t *testing.T) {
 	s := New()
 	var onStart, onStop func(context.Context) error = s.Start, s.Stop
 	_, _ = onStart, onStop
+}
+
+// blockingStore holds Claim until released, then fails it, as a store whose
+// route disappeared with the entry does.
+type blockingStore struct {
+	Store
+	claiming chan struct{}
+	release  chan struct{}
+}
+
+func (b *blockingStore) Claim(ctx context.Context, id string, at time.Time) (bool, error) {
+	close(b.claiming)
+	<-b.release
+	return false, errors.New("schedule has no store")
+}
+
+// Removing an entry while a tick is in a store call for it does not log the
+// store's failure: the entry is gone, and there is nothing to retry.
+func TestSchedulerRemoveDuringStoreCallIsQuiet(t *testing.T) {
+	var logs bytes.Buffer
+	c := newFakeClock("2026-02-01T00:59:00Z")
+	st := &blockingStore{Store: NewMemoryStore(), claiming: make(chan struct{}), release: make(chan struct{})}
+	s := startScheduler(t, c, WithStore(st), WithLogger(slog.New(slog.NewTextHandler(&logs, nil))))
+	mustAdd(t, s, "hourly", Every(time.Hour), newRecorder().fn)
+	c.settle(t)
+	c.Advance(time.Minute)
+	select {
+	case <-st.claiming:
+	case <-time.After(5 * time.Second):
+		t.Fatal("claim never started")
+	}
+	s.Remove("hourly")
+	close(st.release)
+	c.settle(t)
+	if strings.Contains(logs.String(), "level=ERROR") {
+		t.Fatalf("removal during a store call logged an error:\n%s", logs.String())
+	}
 }

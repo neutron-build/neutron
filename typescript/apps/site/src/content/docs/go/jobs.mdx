@@ -61,7 +61,7 @@ err := q.Schedule(ctx, "CRON_TZ=Europe/London 30 1 * * *", "nightly-report", nil
 
 | Store | Restart | Several replicas |
 |-------|---------|------------------|
-| Default (memory, per queue) | Forgets history; nothing is caught up | Every replica enqueues every occurrence |
+| Default (memory, per schedule) | Forgets history; nothing is caught up | Every replica enqueues every occurrence |
 | `NewSQLScheduleStore(client)` | Catches up once on the latest missed occurrence | Each occurrence is enqueued once between them |
 | `scheduler.NewFileStore(path)` | Catches up once | One process only |
 
@@ -69,7 +69,7 @@ err := q.Schedule(ctx, "CRON_TZ=Europe/London 30 1 * * *", "nightly-report", nil
 
 **Clock steps.** Claims assume clocks within a minute of each other (`scheduler.ClockTolerance`). The SQL store refuses a claim more than that ahead of the database's clock (`scheduler.ErrClockAhead`), so a replica whose clock runs fast logs and skips the occurrence instead of claiming it ahead of the others. If a claim in the store is already in the future, because a clock jumped ahead and was later corrected, the schedule does not wait for it: it carries on from the current time without back-filling, claiming under a second key (the id followed by `scheduler.ClockStepSuffix`), and the future occurrence does not run again. Of several occurrences claimed while a clock was ahead, only the latest is remembered, so an earlier one can run again when real time reaches it.
 
-**Ids.** A schedule's id is its key in the store. It defaults to the job type and the spec joined by a space. Scheduling the same id twice on one queue is an error; set a different one with `WithScheduleID`. Set an explicit id, too, to keep a schedule's history when you change its spec.
+**Ids.** A schedule's id is its key in the store. It defaults to the job type and the spec joined by a space. Scheduling the same id twice on one queue is an error; set a different one with `WithScheduleID`. Once a schedule's `ctx` is cancelled its id can be used again at once, and with the default store it starts with no history. Set an explicit id, too, to keep a schedule's history when you change its spec.
 
 ## Scheduler Without a Database
 

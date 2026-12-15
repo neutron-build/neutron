@@ -377,8 +377,9 @@ err := q.Schedule(ctx, "CRON_TZ=Europe/London 30 1 * * *", "nightly-report", nil
 - Each occurrence is claimed in the schedule's store before the job is
   enqueued. With `NewSQLScheduleStore`, every replica can call `Schedule` and
   each occurrence is still enqueued once, and a restart catches up once on
-  the latest missed occurrence. The default store is per-queue memory, which
-  forgets everything on restart.
+  the latest missed occurrence. The default store is memory private to the
+  schedule, which forgets everything on restart or when the schedule is
+  cancelled.
 - Claims assume clocks within a minute of each other
   (`scheduler.ClockTolerance`). The SQL store refuses a claim more than that
   ahead of the database's clock, so a replica with a fast clock cannot claim

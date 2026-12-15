@@ -598,6 +598,12 @@ func (s *Scheduler) run(ctx context.Context, e *entry, occurrence time.Time) {
 
 func (s *Scheduler) retryLater(e *entry, now time.Time, what string, err error) {
 	s.mu.Lock()
+	if e.removed {
+		// Removed while the store call was in flight (a router may already
+		// have dropped its store): nothing to retry or report.
+		s.mu.Unlock()
+		return
+	}
 	e.retryAt = now.Add(min(storeRetry, s.maxWait))
 	s.mu.Unlock()
 	s.logger.Error("schedule store call failed; will retry", "schedule_id", e.id, "op", what, "error", err)

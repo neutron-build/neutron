@@ -89,7 +89,8 @@ fixes below; v0.5.0 includes it. See the [Go README](go/README.md) and
   is enqueued, and an occurrence missed while the process was down catches up
   once when the store remembers an earlier claim. **A second `Schedule` with
   the same id, by default the same job type and spec, now returns an error**;
-  use `WithScheduleID`. A spec that can never fire (30 February) is an error.
+  use `WithScheduleID`. The id is free again as soon as the first schedule's
+  `ctx` is cancelled. A spec that can never fire (30 February) is an error.
   Spec semantics that differ from robfig/cron, which parsed specs before:
   - `@every d` fires at multiples of `d` since the Unix epoch (`@every 1h` on
     the hour in UTC), not `d` after the schedule started or last ran, and a

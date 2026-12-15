@@ -233,3 +233,69 @@ func waitFor(t *testing.T, cond func() bool) {
 		time.Sleep(5 * time.Millisecond)
 	}
 }
+
+// Cancelling a schedule and adding the same id straight away works: the
+// cancelled schedule is removed before the new one is added, not whenever
+// its cleanup goroutine gets to run.
+func TestScheduleReAddRightAfterCancel(t *testing.T) {
+	q := &Queue{logger: slog.Default()}
+	keep, stop := context.WithCancel(context.Background())
+	defer stop()
+	// Another schedule keeps the shared scheduler running throughout.
+	if err := q.Schedule(keep, "@daily", "other", nil); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 50; i++ {
+		ctx, cancel := context.WithCancel(context.Background())
+		if err := q.Schedule(ctx, "@hourly", "report", nil); err != nil {
+			t.Fatalf("round %d: %v", i, err)
+		}
+		cancel()
+	}
+	stop()
+	waitFor(t, func() bool { return len(ids(q)) == 0 })
+}
+
+// The default store forgets a schedule when it is removed: adding the id
+// again later starts with no history, so the occurrences in between are not
+// caught up as if the process had been down.
+func TestScheduleRemovalClearsDefaultStoreHistory(t *testing.T) {
+	q := &Queue{logger: slog.Default()}
+	keep, stop := context.WithCancel(context.Background())
+	defer stop()
+	if err := q.Schedule(keep, "@daily", "other", nil); err != nil {
+		t.Fatal(err)
+	}
+	const id = "report @hourly"
+	ctx, cancel := context.WithCancel(context.Background())
+	if err := q.Schedule(ctx, "@hourly", "report", nil); err != nil {
+		t.Fatal(err)
+	}
+	q.schedules.mu.Lock()
+	st, err := q.schedules.routes.get(id)
+	q.schedules.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	claimed := time.Now().Add(-3 * time.Hour).Truncate(time.Hour)
+	if ok, err := st.Claim(context.Background(), id, claimed); !ok || err != nil {
+		t.Fatalf("claim = %v, %v", ok, err)
+	}
+	cancel()
+	waitFor(t, func() bool { return strings.Join(ids(q), ",") == "other @daily" })
+
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+	if err := q.Schedule(ctx2, "@hourly", "report", nil); err != nil {
+		t.Fatal(err)
+	}
+	q.schedules.mu.Lock()
+	st, err = q.schedules.routes.get(id)
+	q.schedules.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if last, err := st.Last(context.Background(), id); err != nil || !last.IsZero() {
+		t.Fatalf("history after removal and re-add = %v, %v; want none", last, err)
+	}
+}

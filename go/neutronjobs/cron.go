@@ -29,8 +29,9 @@ func WithScheduleID(id string) ScheduleOption {
 }
 
 // WithScheduleStore sets where the schedule records claimed occurrences. The
-// default is in process memory, private to the Queue: nothing is caught up
-// after a restart, and every replica enqueues every occurrence. Pass
+// default is in process memory, private to the schedule: nothing is caught up
+// after a restart or after the schedule is cancelled and added again, and
+// every replica enqueues every occurrence. Pass
 // NewSQLScheduleStore to share claims through the database, so replicas
 // enqueue each occurrence once and a restart catches up once; or a
 // scheduler.NewFileStore for a single process with a disk.
@@ -68,7 +69,8 @@ func WithScheduleStore(st scheduler.Store) ScheduleOption {
 //
 // All schedules of a Queue share one in-process scheduler, which stops when
 // the last schedule's ctx is cancelled. Two calls with the same id (by
-// default, the same job type and spec) are an error; use WithScheduleID.
+// default, the same job type and spec) are an error; use WithScheduleID. An
+// id is free again as soon as its schedule's ctx is cancelled.
 func (q *Queue) Schedule(ctx context.Context, spec string, jobType string, payload any, opts ...ScheduleOption) error {
 	o := scheduleOpts{id: jobType + " " + spec}
 	for _, fn := range opts {
@@ -95,7 +97,14 @@ type queueSchedules struct {
 	mu     sync.Mutex
 	s      *scheduler.Scheduler
 	routes *routedStore
-	memory scheduler.Store // default store; outlives scheduler restarts
+	regs   map[string]*scheduleReg // live schedules by id
+}
+
+// scheduleReg is one Schedule call's registration.
+type scheduleReg struct {
+	ctx    context.Context
+	s      *scheduler.Scheduler
+	routes *routedStore
 }
 
 func (qs *queueSchedules) add(ctx context.Context, q *Queue, id string, st scheduler.Store, sched scheduler.Schedule, fn scheduler.Func) error {
@@ -103,12 +112,20 @@ func (qs *queueSchedules) add(ctx context.Context, q *Queue, id string, st sched
 	if logger == nil {
 		logger = slog.Default()
 	}
-	qs.mu.Lock()
-	if qs.memory == nil {
-		qs.memory = scheduler.NewMemoryStore()
-	}
 	if st == nil {
-		st = qs.memory
+		// Private to this schedule, so its history goes with it: adding the
+		// id again later starts afresh rather than catching up the gap.
+		st = scheduler.NewMemoryStore()
+	}
+	qs.mu.Lock()
+	if qs.regs == nil {
+		qs.regs = make(map[string]*scheduleReg)
+	}
+	// A schedule with this id whose context has ended is removed now, not
+	// when its cleanup goroutine gets to run, so the id can be reused at
+	// once.
+	if prev, ok := qs.regs[id]; ok && prev.ctx.Err() != nil {
+		qs.removeLocked(id, prev)
 	}
 	if qs.s == nil {
 		qs.routes = &routedStore{by: make(map[string]scheduler.Store)}
@@ -126,13 +143,18 @@ func (qs *queueSchedules) add(ctx context.Context, q *Queue, id string, st sched
 		qs.mu.Unlock()
 		return fmt.Errorf("neutronjobs: schedule %q: %w (use WithScheduleID to schedule it twice)", id, err)
 	}
+	reg := &scheduleReg{ctx: ctx, s: s, routes: routes}
+	qs.regs[id] = reg
 	qs.mu.Unlock()
 
 	go func() {
 		<-ctx.Done()
 		qs.mu.Lock()
-		s.Remove(id)
-		routes.del(id)
+		if qs.regs[id] != reg {
+			qs.mu.Unlock() // already removed by a later Schedule with this id
+			return
+		}
+		qs.removeLocked(id, reg)
 		last := qs.s == s && len(s.Entries()) == 0
 		if last {
 			qs.s, qs.routes = nil, nil
@@ -147,6 +169,15 @@ func (qs *queueSchedules) add(ctx context.Context, q *Queue, id string, st sched
 		}
 	}()
 	return nil
+}
+
+// removeLocked removes a schedule's entry and route. qs.mu must be held. The
+// entry goes first: a tick already in a store call for it then sees it
+// removed and does not report the missing route.
+func (qs *queueSchedules) removeLocked(id string, reg *scheduleReg) {
+	reg.s.Remove(id)
+	reg.routes.del(id)
+	delete(qs.regs, id)
 }
 
 // routedStore lets one scheduler use a different store per entry.
