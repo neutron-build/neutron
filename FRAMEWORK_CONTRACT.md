@@ -460,6 +460,28 @@ All frameworks SHOULD apply middleware in this default order (outermost first):
 9. OpenTelemetry tracing
 10. **Route handler**
 
+### Request-forgery protection
+
+Request-forgery protection is optional. When an SDK's default stack offers
+it, as a cross-origin check on Fetch metadata (`Sec-Fetch-Site`, else
+`Origin` against `Host`) or as token CSRF, it MUST sit **after rate limiting
+and before authentication**. A forged request is then refused before it
+reaches authentication, a CORS preflight is still answered by the CORS layer,
+and rate limiting counts forged requests like any other. A refusal is a `403`
+with the `forbidden` problem type from §2.
+
+These checks cover unsafe methods only. A WebSocket upgrade is a `GET`, so no
+forgery middleware sees it. A WebSocket handler MUST therefore check the
+`Origin` header itself before it upgrades: by default it accepts a request
+whose `Origin` host equals the request's `Host`, plus an explicit list of
+trusted origins, and it refuses any other origin with `403`. A request
+without `Origin` comes from a non-browser client and MAY be accepted. Without
+this check, any web page can open a socket that carries the user's cookies
+(cross-site WebSocket hijacking).
+
+Go: `neutron.CrossOrigin` (`DefaultStackConfig.CrossOrigin`) and the `Origin`
+check in `neutronrealtime.NewWebSocketHandler` (`TrustedOrigins`).
+
 ## 6. Configuration Environment Variables
 
 All frameworks MUST support these environment variables. `{PREFIX}` is `NEUTRON` in every SDK (`NEUTRON_HOST`, `NEUTRON_PORT`, …), and the variables MUST take effect without adapter- or application-specific configuration: an app started without an explicit listen address listens on `NEUTRON_HOST`:`NEUTRON_PORT`.
@@ -498,6 +520,25 @@ All frameworks MUST:
 4. Run OnStop lifecycle hooks in reverse registration order
 5. Close database connections
 6. Exit cleanly, with status 0 after a completed drain
+
+### Long-lived responses
+
+A response that ends only when its client leaves (an SSE stream, a WebSocket,
+a long poll) would otherwise hold the drain open for its whole timeout and
+then be cut. When the drain starts (step 2), the framework MUST signal such
+responses to end:
+
+- An SSE stream ends its response, so the client reconnects to a live
+  instance (§10).
+- A WebSocket closes with status `1001` (going away).
+
+They MUST NOT hold the drain for its full timeout. Ordinary in-flight requests
+are not signalled and drain as in step 3.
+
+Go: `App.Run` closes `neutron.ShutdownSignal(ctx)` when the drain starts, and
+`NewSSEHandler` and the `neutronrealtime` WebSocket handlers watch it. An app
+that runs its own `http.Server` wires the signal with
+`neutron.ContextWithShutdownSignal`. The other SDKs do not conform yet (§12).
 
 ## 9. Workflow Event-Log Wire Format (v1)
 
@@ -558,3 +599,141 @@ be deterministic; all I/O inside steps; step results and event payloads
 are observed post-JSON on first execution (never hand code a value JSON
 cannot round-trip); v1 workflows are sequential — no concurrent context
 operations within one run.
+
+## 10. Streaming Responses (Server-Sent Events)
+
+Applies to every SDK that streams `text/event-stream` responses. The golden
+file `contracts/streaming/sse-framing.json` gives the exact bytes for each
+case and the inputs that must be refused; its README states the rules in
+prose.
+
+**Framing — REQUIRED:**
+
+1. Each line of an event's data is written as its own `data:` field. CRLF, a
+   lone CR and a lone LF each end a line, as the SSE parser treats them, so a
+   payload cannot end its event early or inject `event:`, `id:` or `retry:`
+   fields. Empty data, and the empty line after a trailing line break, are
+   still written as a `data:` field.
+2. An event name or ID containing CR or LF, an ID containing NUL (the parser
+   ignores such an ID), and a negative retry MUST be refused with an error,
+   and nothing of that event is written.
+3. Each event is written whole. Events sent from several threads or tasks at
+   once MUST NOT interleave.
+
+An SDK SHOULD reproduce the golden bytes exactly: `id:`, `event:`, `retry:`,
+then the data lines, each `name: value` with one space after the colon. Field
+order and that space do not change what a client receives, so an SDK that
+differs only there is a fixture gap, not a wire bug.
+
+**Lifetime — REQUIRED.** A stream's lifetime MUST NOT be capped by a
+whole-response server timeout (Go's `Server.WriteTimeout`) or by the timeout
+middleware of §5. A stream SHOULD still bound each write, so a client that
+stops reading frees the handler. A stream ends when its client disconnects,
+when a write fails, and when the graceful drain starts (§8, long-lived
+responses).
+
+**Heartbeat — SHOULD.** While a stream is otherwise idle, it SHOULD write the
+comment frame `: ping` followed by a blank line at least every 30 seconds.
+Proxies and load balancers that close quiet connections then keep it open,
+and a vanished client is noticed at the next write. Clients ignore comments.
+
+**Resume — SHOULD, when offered.** An SDK that offers resumable streams uses
+the SSE mechanism: each event carries an `id:`, the browser sends the last one
+back in the `Last-Event-ID` request header when it reconnects, and the server
+replays what came after it. When the server cannot prove the replay is
+complete (the events have left its history, or the ID predates a restart), it
+MUST say so explicitly instead of replaying a partial history as if it were
+whole. Go's documented signal is an `event: reset` event, after which the
+client reloads its state. `Last-Event-ID` is client input and is parsed before
+it is trusted.
+
+Go: `neutronrealtime.NewSSEHandler` (heartbeat every 15 s by default, a rolling
+30 s per-write deadline, `SSEStream.Send` safe for concurrent use,
+`SSEStream.LastEventID`), and the resumable pattern over `Hub.SubscribeFrom` in
+`Example_resumableSSE`. `TestSSEFramingGolden` reads the golden file.
+
+## 11. Recurring Schedules
+
+Applies to every SDK that offers recurring (cron) jobs. These rules are SHOULD
+for such an SDK, so that a schedule fires at the same instants whichever SDK
+runs it. The golden file `contracts/schedule/golden.json` lists, for each case,
+a spec, an IANA zone, a start instant and the next occurrences; its README
+states the rules in prose. Today only Go consumes it (§12).
+
+**Spec syntax.**
+
+- Five fields: minute, hour, day of month, month, day of week, with `*`,
+  lists, ranges, steps, and month and weekday names. A leading seconds field
+  is not part of the contract.
+- When both day of month and day of week are restricted, a day matching
+  **either** fires (Vixie cron). When either one allows every value, both must
+  match. A field allows every value when it lists all of them (`*`, or a range
+  or list covering the field).
+- The descriptors `@yearly`, `@annually`, `@monthly`, `@weekly`, `@daily`,
+  `@midnight` and `@hourly`.
+- `@every <duration>` is elapsed time aligned to the Unix epoch: it fires at
+  every multiple of the duration since `1970-01-01T00:00:00Z`, ignoring the
+  zone. Independent processes therefore compute the same instants, and a
+  shared store can deduplicate them.
+
+**Zone.** Each schedule is evaluated in its own IANA zone, given with the spec
+(`CRON_TZ=<zone>`) or from data. An unknown zone is an error, never a silent
+fallback to UTC or local time. Without a zone, the process's local zone
+applies.
+
+**Daylight saving, Vixie cron rules.**
+
+- A pattern whose hour field names specific hours is matched on the zone's
+  wall clock. A wall time that a fall-back repeats fires once, at its first
+  instant. A wall time that a spring-forward skips fires once, at the first
+  instant after the jump, and several skipped times coalesce into that one
+  run.
+- A pattern whose hour field allows every hour steps through elapsed time:
+  the repeated hour fires again and the skipped hour produces nothing.
+
+**Missed occurrences.** Occurrences missed while the process was down or the
+host was asleep coalesce into one catch-up run of the latest one that is due,
+not one run each. A schedule with no stored history never back-fills: its
+first occurrence is the first one after it is loaded. An SDK MAY let a
+schedule skip the catch-up, or skip one that is too late to be useful.
+
+**At most once per occurrence.** Each occurrence is claimed in a store before
+its work runs, as a compare-and-set on the latest claimed instant that is
+durable once it succeeds. A crash mid-run is not replayed, a restart does not
+repeat a claimed occurrence, and processes sharing a store run each occurrence
+once between them. Work that must happen at least once is enqueued as a
+durable job from the scheduled run.
+
+Go: `neutronjobs/scheduler` (`Cron`, `InLocation`, `Every`, `Store`,
+`NewMemoryStore`, `NewFileStore`) and `neutronjobs.Queue.Schedule`, which runs
+on it, with `neutronjobs.NewSQLScheduleStore` as the store shared across
+replicas. `TestCronGolden` reads the golden file.
+
+## 12. Conformance Status
+
+What each SDK does today against the sections above, so that nothing claims
+more than the code does. "Not assessed" means nobody has checked; it is not a
+pass. Open items are tracked in `AUDIT_OPEN.md` (cross-language follow-ups
+F1–F10).
+
+### Streaming (§10) and long-lived responses (§8)
+
+| SDK | Framing | Heartbeat | Resume | Ends on drain |
+|---|---|---|---|---|
+| Go | Conforms; consumes the golden file | 15 s default | `Last-Event-ID` and an `event: reset` example over `Hub` history | Conforms (SSE and WebSocket) |
+| TypeScript | No general SSE helper; `neutron-ai` writes single-line JSON data | Not assessed | None | No (F8) |
+| Rust | Does not conform: `event`, `id` and comment are written without refusing CR/LF, and a lone CR in data is not a line break (F5) | Opt-in `keep_alive`, off by default | None | No (F8) |
+| Python | Does not conform: `event` and `id` are not checked, and data is split on LF only (F6) | None | None | No (F8) |
+| Zig | Does not conform: data is split on LF only, `event` and `id` are not checked, and empty data writes no `data:` field (F10) | Not assessed | None | Not assessed |
+| Elixir | Not assessed | Not assessed | Not assessed | Not assessed |
+
+### Recurring schedules (§11)
+
+| SDK | DOM/DOW | Zone | `@every` | DST | Catch-up | Claim before run |
+|---|---|---|---|---|---|---|
+| Go | OR | Per schedule (`CRON_TZ=`, `InLocation`) | Epoch-aligned | Vixie rules; consumes the golden file | Once | Yes (memory, file and SQL stores) |
+| TypeScript | OR | Process local time only (F1) | None (F1) | Vixie rules, except that a skipped wall time fires one gap length later (02:30 in a one-hour gap fires at 03:30), so `0,30 2 * * *` fires twice on a spring-forward day (F1) | Once (Postgres driver) | Not assessed |
+| Rust | AND (F2) | UTC only (F2) | None | Not applicable (UTC) | None | None |
+| Python | AND (F3) | Process local time only (F3) | None | Not assessed | None | Single advisory-lock leader that is never replaced (F3) |
+
+Zig and Elixir have no recurring-job API, so §11 does not apply to them.
