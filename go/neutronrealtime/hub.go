@@ -33,6 +33,28 @@ func (c *Conn) trySend(msg []byte) {
 	}
 }
 
+// TrySend queues msg for this connection without blocking. It returns false
+// when msg was not queued: the Send buffer was full (the drop is counted in
+// Dropped) or the connection has been unregistered (not counted).
+//
+// Use it, rather than writing to Send directly, to reply to one client from
+// application code: a direct send blocks when the buffer is full and panics
+// once the connection is closed.
+func (c *Conn) TrySend(msg []byte) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return false
+	}
+	select {
+	case c.Send <- msg:
+		return true
+	default:
+		c.dropped.Add(1)
+		return false
+	}
+}
+
 // Dropped reports how many messages a broadcast has discarded for this
 // connection because its Send buffer was full. The count is monotonic for
 // the life of the Conn; a consumer that wants to tell the client "N messages

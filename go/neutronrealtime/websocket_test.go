@@ -330,3 +330,32 @@ func TestWebSocketHandlerReturnsWhenWriteStalls(t *testing.T) {
 		})
 	}
 }
+
+// TrySend queues without blocking, reports a full buffer as a counted drop,
+// and reports a closed connection as false instead of panicking.
+func TestConnTrySend(t *testing.T) {
+	hub := NewHub()
+	c := NewConn("c1", 1)
+	hub.Register(c)
+
+	if !c.TrySend([]byte("a")) {
+		t.Fatal("TrySend into an empty buffer = false, want true")
+	}
+	if c.TrySend([]byte("b")) {
+		t.Fatal("TrySend into a full buffer = true, want false")
+	}
+	if got := c.Dropped(); got != 1 {
+		t.Errorf("Dropped() = %d after one overflow, want 1", got)
+	}
+	if got := string(<-c.Send); got != "a" {
+		t.Errorf("queued message = %q, want %q", got, "a")
+	}
+
+	hub.Unregister(c)
+	if c.TrySend([]byte("c")) {
+		t.Error("TrySend after Unregister = true, want false")
+	}
+	if got := c.Dropped(); got != 1 {
+		t.Errorf("Dropped() = %d after a send to a closed conn, want 1 (not counted)", got)
+	}
+}
