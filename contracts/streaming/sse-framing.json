@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "heartbeat": ": ping\n\n",
+  "cases": [
+    { "name": "data-only", "event": { "data": "hello" }, "bytes": "data: hello\n\n" },
+    { "name": "empty-data", "event": { "data": "" }, "bytes": "data: \n\n" },
+    { "name": "named", "event": { "event": "message", "data": "{\"hello\":\"world\"}" }, "bytes": "event: message\ndata: {\"hello\":\"world\"}\n\n" },
+    { "name": "id-named-retry", "event": { "id": "42", "event": "tick", "retry_ms": 3000, "data": "x" }, "bytes": "id: 42\nevent: tick\nretry: 3000\ndata: x\n\n" },
+    { "name": "id-only", "event": { "id": "7", "data": "x" }, "bytes": "id: 7\ndata: x\n\n" },
+    { "name": "lf-lines", "event": { "data": "a\nb" }, "bytes": "data: a\ndata: b\n\n" },
+    { "name": "crlf-and-cr-lines", "event": { "data": "a\r\nb\rc" }, "bytes": "data: a\ndata: b\ndata: c\n\n" },
+    { "name": "trailing-newline", "event": { "data": "trailing\n" }, "bytes": "data: trailing\ndata: \n\n" },
+    { "name": "blank-line-in-data", "event": { "data": "a\n\nb" }, "bytes": "data: a\ndata: \ndata: b\n\n" },
+    { "name": "field-injection-in-data", "event": { "data": "x\n\nevent: admin\nid: 9\ndata: y" }, "bytes": "data: x\ndata: \ndata: event: admin\ndata: id: 9\ndata: data: y\n\n" },
+    { "name": "cr-cr-is-two-breaks", "event": { "data": "a\r\rb" }, "bytes": "data: a\ndata: \ndata: b\n\n" },
+    { "name": "lf-cr-is-two-breaks", "event": { "data": "a\n\rb" }, "bytes": "data: a\ndata: \ndata: b\n\n" },
+    { "name": "colon-and-space-kept", "event": { "event": "e:1", "data": " lead: x " }, "bytes": "event: e:1\ndata:  lead: x \n\n" },
+    { "name": "lf-in-event-refused", "event": { "event": "evil\ndata: x", "data": "y" }, "error": true },
+    { "name": "cr-in-event-refused", "event": { "event": "evil\r", "data": "y" }, "error": true },
+    { "name": "lf-in-id-refused", "event": { "id": "1\nevent: admin", "data": "y" }, "error": true },
+    { "name": "cr-in-id-refused", "event": { "id": "1\r", "data": "y" }, "error": true },
+    { "name": "nul-in-id-refused", "event": { "id": "1\u00002", "data": "y" }, "error": true },
+    { "name": "negative-retry-refused", "event": { "retry_ms": -1, "data": "y" }, "error": true }
+  ]
+}
