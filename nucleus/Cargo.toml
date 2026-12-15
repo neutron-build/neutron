@@ -99,6 +99,11 @@ js-sys = { version = "0.3", optional = true }
 serde-wasm-bindgen = { version = "0.6", optional = true }
 getrandom = { version = "0.2", optional = true }
 
+# Keepalive and TCP_USER_TIMEOUT on accepted client sockets
+# (`src/config/tcp.rs`). Already in the lock through tokio; `all` exposes the
+# keepalive interval/count and TCP_USER_TIMEOUT setters.
+socket2 = { version = "0.6", features = ["all"], optional = true }
+
 # Free-space probing for the disk watermark guard (`src/ops/disk.rs`) needs
 # `statvfs`; on non-Unix targets the probe reports Unsupported instead.
 [target.'cfg(unix)'.dependencies]
@@ -110,7 +115,7 @@ server = [
     "dep:pgwire", "dep:rayon", "dep:core_affinity", "dep:rustyline",
     "dep:clap", "dep:rcgen", "dep:rustls-pemfile", "dep:tokio-postgres",
     "dep:tracing-subscriber", "dep:zstd", "dep:sha2", "dep:hmac", "mimalloc-allocator",
-    "tokio/full", "tokio/rt-multi-thread",
+    "tokio/full", "tokio/rt-multi-thread", "dep:socket2",
 ]
 wasm = ["dep:wasm-bindgen", "dep:wasm-bindgen-futures", "dep:js-sys", "dep:serde-wasm-bindgen", "getrandom/js"]
 bench-tools = ["server", "comfy-table", "dep:redis", "dep:reqwest", "rusqlite", "mongodb", "dep:mysql_async", "clickhouse", "dep:tantivy", "dep:neo4rs"]

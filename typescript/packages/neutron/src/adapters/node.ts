@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { AdapterBuildContext, NeutronAdapter } from "./adapter.js";
+import { buildTimestamp } from "../core/build-timestamp.js";
 
 export interface NodeAdapterOptions {
   entry?: string;
@@ -14,7 +15,7 @@ export function adapterNode(options: NodeAdapterOptions = {}): NeutronAdapter {
         adapter: "node",
         entry: options.entry || "neutron/server",
         routes: context.routes,
-        generatedAt: new Date().toISOString(),
+        generatedAt: buildTimestamp(),
       };
 
       const metadataPath = path.join(context.outDir, ".neutron-adapter-node.json");

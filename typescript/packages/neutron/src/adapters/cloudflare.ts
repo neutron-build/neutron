@@ -6,6 +6,7 @@ import {
   readStaticHeadersMap,
   toCloudflareHeadersFile,
 } from "./headers.js";
+import { buildTimestamp } from "../core/build-timestamp.js";
 
 export interface CloudflareAdapterOptions {
   mode?: "pages" | "workers";
@@ -99,7 +100,7 @@ export function adapterCloudflare(
         adapter: "cloudflare",
         mode,
         routes: context.routes,
-        generatedAt: new Date().toISOString(),
+        generatedAt: buildTimestamp(),
       };
       const metadataPath = path.join(context.outDir, ".neutron-adapter-cloudflare.json");
       fs.writeFileSync(metadataPath, JSON.stringify(metadata, null, 2), "utf-8");

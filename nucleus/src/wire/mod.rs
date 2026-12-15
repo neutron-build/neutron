@@ -6163,13 +6163,33 @@ fn unescape_copy_text(s: &str) -> String {
 ///
 /// This is otherwise a faithful copy of the upstream loop (0.36.3,
 /// `src/tokio/server.rs:522-596`). Keep it that way: the only intended
-/// differences are the `Terminate` arm and containing a decoder panic (see
-/// the loop).
+/// differences are the `Terminate` arm, containing a decoder panic (see
+/// the loop), and the optional idle-session timeout of
+/// [`process_socket_with_idle_timeout`].
 #[cfg(feature = "server")]
 pub async fn process_socket_closing_on_terminate<H>(
     tcp_socket: tokio::net::TcpStream,
     tls_acceptor: Option<pgwire::tokio::TlsAcceptor>,
     handlers: H,
+) -> Result<(), std::io::Error>
+where
+    H: pgwire::api::PgWireServerHandlers,
+{
+    process_socket_with_idle_timeout(tcp_socket, tls_acceptor, handlers, None).await
+}
+
+/// [`process_socket_closing_on_terminate`] with an idle-session timeout
+/// (`server.idle_timeout_secs`): once startup is done, a client that sends no
+/// message for `idle_timeout` gets `FATAL 57P05` and the socket is closed,
+/// as PostgreSQL does for `idle_session_timeout`. The clock runs only while
+/// the loop waits for the next message, so a long-running statement is never
+/// idle. `None` disables it.
+#[cfg(feature = "server")]
+pub async fn process_socket_with_idle_timeout<H>(
+    tcp_socket: tokio::net::TcpStream,
+    tls_acceptor: Option<pgwire::tokio::TlsAcceptor>,
+    handlers: H,
+    idle_timeout: Option<std::time::Duration>,
 ) -> Result<(), std::io::Error>
 where
     H: pgwire::api::PgWireServerHandlers,
@@ -6223,6 +6243,24 @@ where
             tokio::select! {
                 _ = &mut startup_timeout => Ok(None),
                 msg = next => msg,
+            }
+        } else if let Some(idle) = idle_timeout {
+            match tokio::time::timeout(idle, next).await {
+                Ok(msg) => msg,
+                Err(_) => {
+                    let err = ErrorInfo::new(
+                        "FATAL".to_owned(),
+                        "57P05".to_owned(),
+                        "terminating connection due to idle-session timeout".to_owned(),
+                    );
+                    let _ = socket
+                        .send(pgwire::messages::PgWireBackendMessage::ErrorResponse(
+                            err.into(),
+                        ))
+                        .await;
+                    let _ = socket.close().await;
+                    return Ok(());
+                }
             }
         } else {
             next.await

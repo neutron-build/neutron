@@ -1,3 +1,5 @@
+//go:build !neutron_novalidate
+
 package neutron
 
 import (
@@ -38,6 +40,15 @@ func Validate(v any) []ValidationError {
 	errs, _ := validateInput(v)
 	return errs
 }
+
+// validatorCompiledIn reports whether go-playground/validator is linked in.
+const validatorCompiledIn = true
+
+// checkValidateTags is the registration hook for typed routes. The default
+// build validates every input, so there is nothing to check; the
+// neutron_novalidate build (validate_off.go) refuses input types that declare
+// validate tags.
+func checkValidateTags(reflect.Type) {}
 
 // validateInput separates field violations from validator configuration
 // errors (GO-05). An *validator.InvalidValidationError — an unsupported

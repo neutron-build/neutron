@@ -147,6 +147,18 @@ export async function precompressDirectory(
   return summary;
 }
 
+/**
+ * zlib stamps the gzip header's OS byte (RFC 1952 offset 9) with the build
+ * host's platform: 3 on Linux, 19 on macOS, so the same input gave different
+ * `.gz` bytes on different machines. Pin it to 3 (Unix) so a reproducible
+ * build is reproducible across hosts. The header's MTIME is already 0 and the
+ * byte is informational only; no decoder reads it.
+ */
+function withUnixGzipOs(gz: Buffer): Buffer {
+  if (gz.length > 9) gz[9] = 3;
+  return gz;
+}
+
 async function writeSibling(job: Job): Promise<number> {
   const { target, source } = job;
   try {
@@ -163,7 +175,7 @@ async function writeSibling(job: Job): Promise<number> {
             [zlib.constants.BROTLI_PARAM_SIZE_HINT]: source.length,
           },
         })
-      : await gzip(source, { level: 9 });
+      : withUnixGzipOs(await gzip(source, { level: 9 }));
   if (compressed.length >= source.length) {
     // A stale sibling from an earlier build must not outlive its source.
     await fs.promises.rm(target, { force: true });

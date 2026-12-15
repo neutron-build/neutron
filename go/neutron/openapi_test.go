@@ -7,6 +7,7 @@ import (
 )
 
 func TestOpenAPIGeneration(t *testing.T) {
+	requireValidator(t)
 	r := newRouter()
 
 	type CreateUserInput struct {
@@ -123,6 +124,7 @@ func TestOpenAPIPathParams(t *testing.T) {
 }
 
 func TestOpenAPIValidationConstraints(t *testing.T) {
+	requireValidator(t)
 	r := newRouter()
 
 	type Input struct {
