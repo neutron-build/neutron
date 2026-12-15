@@ -156,3 +156,62 @@ async fn an_idle_session_stays_open_when_the_timeout_is_off() {
     // And it still works.
     simple_query(&mut sock, "SELECT 1").await;
 }
+
+/// Send one frontend message: a type byte and a body.
+async fn send_msg(sock: &mut TcpStream, kind: u8, body: &[u8]) {
+    let mut msg = vec![kind];
+    msg.extend_from_slice(&((body.len() + 4) as i32).to_be_bytes());
+    msg.extend_from_slice(body);
+    sock.write_all(&msg).await.unwrap();
+}
+
+/// Read until the server has sent a message of type `kind`.
+async fn read_until_kind(sock: &mut TcpStream, kind: u8) -> Vec<u8> {
+    let mut seen = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        let n = tokio::time::timeout(Duration::from_secs(10), sock.read(&mut buf))
+            .await
+            .expect("timed out waiting for the server")
+            .unwrap();
+        assert!(n > 0, "server closed the connection: {seen:?}");
+        seen.extend_from_slice(&buf[..n]);
+        // Walk the complete messages received so far.
+        let mut i = 0;
+        while i + 5 <= seen.len() {
+            let len = i32::from_be_bytes(seen[i + 1..i + 5].try_into().unwrap()) as usize;
+            if i + 1 + len > seen.len() {
+                break;
+            }
+            if seen[i] == kind {
+                return seen;
+            }
+            i += 1 + len;
+        }
+    }
+}
+
+/// A COPY FROM STDIN waiting for the client's data is not idle: PostgreSQL
+/// does not time it out, and a client streaming a large file in slow chunks
+/// must not be cut off between them.
+#[tokio::test]
+async fn copy_from_stdin_is_not_idle() {
+    let port = start(Some(Duration::from_millis(400))).await;
+    let mut sock = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    startup(&mut sock).await;
+    simple_query(&mut sock, "CREATE TABLE copy_idle (a INT)").await;
+
+    send_msg(&mut sock, b'Q', b"COPY copy_idle FROM STDIN\0").await;
+    read_until_kind(&mut sock, b'G').await; // CopyInResponse
+
+    // Two pauses, each longer than the idle timeout, between chunks.
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    send_msg(&mut sock, b'd', b"1\n").await;
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    send_msg(&mut sock, b'd', b"2\n").await;
+    send_msg(&mut sock, b'c', b"").await; // CopyDone
+    let reply = read_until_kind(&mut sock, b'Z').await;
+    let text = String::from_utf8_lossy(&reply);
+    assert!(!text.contains("57P05"), "COPY was timed out: {text}");
+    assert!(text.contains("COPY 2"), "COPY did not complete: {text}");
+}

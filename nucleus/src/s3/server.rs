@@ -21,6 +21,10 @@ pub struct S3ServerConfig {
     pub max_connections: usize,
     /// Idle timeout in seconds (default 300).
     pub idle_timeout_secs: u64,
+    /// TCP options for each accepted socket (keepalive), so a client that
+    /// vanished without a FIN releases its slot. The server sets them from
+    /// `[server]`; the default applies none.
+    pub socket_options: crate::config::tcp::ClientSocketOptions,
 }
 
 impl Default for S3ServerConfig {
@@ -28,6 +32,7 @@ impl Default for S3ServerConfig {
         Self {
             max_connections: 256,
             idle_timeout_secs: 300,
+            socket_options: Default::default(),
         }
     }
 }
@@ -87,6 +92,9 @@ pub async fn serve(
         if connections.load(Ordering::Relaxed) >= server_config.max_connections {
             drop(stream);
             continue;
+        }
+        if let Err(e) = server_config.socket_options.apply(&stream) {
+            tracing::warn!("Could not set TCP keepalive options for S3 client {peer}: {e}");
         }
         connections.fetch_add(1, Ordering::Relaxed);
         // RAII slot lease (NE-15): a panic anywhere in the connection task

@@ -2415,6 +2415,10 @@ async fn cmd_start(cfg: StartConfig) {
             let resp_tls_config = tls_acceptor.clone();
             let resp_config = nucleus::resp::server::RespServerConfig {
                 tls_config: resp_tls_config,
+                // Keepalive as for SQL clients, so a vanished peer frees its slot.
+                socket_options: nucleus::config::tcp::ClientSocketOptions::from_server(
+                    &config.server,
+                ),
                 ..Default::default()
             };
             tokio::spawn(async move {
@@ -2460,9 +2464,22 @@ async fn cmd_start(cfg: StartConfig) {
                 max_object_bytes,
             });
             let s3_shutdown = shutdown_notify.clone();
+            let s3_server_config = nucleus::s3::S3ServerConfig {
+                // Keepalive as for SQL clients, so a vanished peer frees its slot.
+                socket_options: nucleus::config::tcp::ClientSocketOptions::from_server(
+                    &config.server,
+                ),
+                ..Default::default()
+            };
             tokio::spawn(async move {
-                if let Err(e) =
-                    nucleus::s3::start_s3_server(s3_addr, s3_exec, s3_config, s3_shutdown).await
+                if let Err(e) = nucleus::s3::start_s3_server_with_config(
+                    s3_addr,
+                    s3_exec,
+                    s3_config,
+                    s3_shutdown,
+                    s3_server_config,
+                )
+                .await
                 {
                     tracing::error!("S3 gateway error: {e}");
                 }

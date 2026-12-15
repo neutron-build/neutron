@@ -10,9 +10,9 @@ Notable changes to the Nucleus engine. Format follows
 - **TCP keepalive on every client connection.** A client that vanished
   without closing its socket (crashed host, dropped NAT mapping) kept its
   pgwire connection and its `max_connections` slot until the OS noticed:
-  about two hours with default settings. Accepted client sockets now get
-  `SO_KEEPALIVE` with knobs named after PostgreSQL's, so a dead peer is found
-  in about two minutes by default:
+  about two hours with default settings. Accepted client sockets on the SQL,
+  RESP and S3 listeners now get `SO_KEEPALIVE` with knobs named after
+  PostgreSQL's, so a dead peer is found in about two minutes by default:
 
   | Key | Default | Environment |
   |---|---|---|
@@ -31,9 +31,12 @@ Notable changes to the Nucleus engine. Format follows
   (off).** It was parsed and documented with a default of 300 but never
   applied. It is now an idle-session timeout: a session that sends no message
   for that long gets `FATAL 57P05` and is closed. Time spent running a
-  statement does not count. Unlike PostgreSQL's `idle_session_timeout`, it
-  also ends a session that is idle inside a transaction, and that
-  transaction is rolled back. The default is 0 because enforcing the old 300
+  statement does not count, and neither does a `COPY FROM STDIN` waiting for
+  the client's data, as in PostgreSQL. Delivering the FATAL message is
+  bounded at 5 seconds, so a client that has stopped reading cannot hold its
+  slot. Unlike PostgreSQL's `idle_session_timeout`, it also ends a session
+  that is idle inside a transaction, and that transaction is rolled back. It
+  applies to SQL connections; RESP and S3 keep their own idle timeouts. The default is 0 because enforcing the old 300
   would start closing the healthy idle connections client pools keep. A
   config that sets the key explicitly now takes effect.
 

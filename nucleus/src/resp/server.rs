@@ -25,6 +25,10 @@ pub struct RespServerConfig {
     /// (NE-10: the SQL TLS acceptor is routed here so RESP AUTH never rides
     /// plaintext on a TLS-enabled deployment).
     pub tls_config: Option<pgwire::tokio::TlsAcceptor>,
+    /// TCP options for each accepted socket (keepalive), so a client that
+    /// vanished without a FIN releases its slot. The server sets them from
+    /// `[server]`; the default applies none.
+    pub socket_options: crate::config::tcp::ClientSocketOptions,
 }
 
 impl Default for RespServerConfig {
@@ -33,6 +37,7 @@ impl Default for RespServerConfig {
             max_connections: 1024,
             idle_timeout_secs: 300,
             tls_config: None,
+            socket_options: Default::default(),
         }
     }
 }
@@ -100,6 +105,7 @@ pub async fn serve_resp_connections(
     let pubsub = Arc::new(PubSubRegistry::new());
 
     let tls_acceptor = config.tls_config;
+    let socket_options = config.socket_options;
 
     if tls_acceptor.is_some() {
         tracing::info!(
@@ -132,6 +138,9 @@ pub async fn serve_resp_connections(
                     continue;
                 }
 
+                if let Err(e) = socket_options.apply(&stream) {
+                    tracing::warn!("Could not set TCP keepalive options for RESP client {addr}: {e}");
+                }
                 active_connections.fetch_add(1, Ordering::Relaxed);
                 let slot = ConnectionSlotGuard(Arc::clone(&active_connections));
                 let kv = Arc::clone(&kv);
@@ -360,6 +369,7 @@ mod tests {
             max_connections: 2,
             idle_timeout_secs: 5,
             tls_config: None,
+            socket_options: Default::default(),
         };
         let server = tokio::spawn(serve_resp_connections(
             listener,

@@ -62,13 +62,44 @@ pub fn configure_client_socket(
     stream: &tokio::net::TcpStream,
     server: &ServerConfig,
 ) -> std::io::Result<()> {
-    let sock = SockRef::from(stream);
-    sock.set_tcp_keepalive(&keepalive_for(server))?;
-    #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
-    if server.tcp_user_timeout_ms > 0 {
-        sock.set_tcp_user_timeout(Some(Duration::from_millis(server.tcp_user_timeout_ms)))?;
+    ClientSocketOptions::from_server(server).apply(stream)
+}
+
+/// `[server]`'s TCP options, detached from the config so that the listeners
+/// that take their own config struct (RESP, S3) can carry them. The default
+/// applies nothing, which keeps the OS defaults.
+#[derive(Clone, Debug, Default)]
+pub struct ClientSocketOptions {
+    keepalive: Option<TcpKeepalive>,
+    user_timeout: Option<Duration>,
+}
+
+impl ClientSocketOptions {
+    /// The options `[server]` asks for: keepalive always on, with its
+    /// timings, and `TCP_USER_TIMEOUT` when set.
+    pub fn from_server(server: &ServerConfig) -> Self {
+        Self {
+            keepalive: Some(keepalive_for(server)),
+            user_timeout: (server.tcp_user_timeout_ms > 0)
+                .then(|| Duration::from_millis(server.tcp_user_timeout_ms)),
+        }
     }
-    Ok(())
+
+    /// Apply the options to an accepted socket. `TCP_USER_TIMEOUT` applies
+    /// on Linux only and is ignored elsewhere.
+    pub fn apply(&self, stream: &tokio::net::TcpStream) -> std::io::Result<()> {
+        let sock = SockRef::from(stream);
+        if let Some(ka) = &self.keepalive {
+            sock.set_tcp_keepalive(ka)?;
+        }
+        #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
+        if let Some(t) = self.user_timeout {
+            sock.set_tcp_user_timeout(Some(t))?;
+        }
+        #[cfg(not(any(target_os = "android", target_os = "fuchsia", target_os = "linux")))]
+        let _ = self.user_timeout;
+        Ok(())
+    }
 }
 
 /// `server.idle_timeout_secs` as the idle-session timeout to hand the

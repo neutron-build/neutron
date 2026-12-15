@@ -35,16 +35,18 @@ pub struct ServerConfig {
     /// Seconds a client session may wait without sending any message before
     /// the server ends it with `FATAL 57P05`, like PostgreSQL's
     /// `idle_session_timeout`. Counted from the end of the previous message's
-    /// processing, so a long-running query is not idle; an idle session inside
-    /// a transaction is ended too and its transaction rolled back. 0 disables
-    /// it (the default): client pools keep healthy idle connections open, and
-    /// closing them would only make the pool reconnect.
+    /// processing, so a long-running query is not idle, nor is a `COPY FROM
+    /// STDIN` waiting for its data; an idle session inside a transaction is
+    /// ended too and its transaction rolled back. 0 disables it (the
+    /// default): client pools keep healthy idle connections open, and
+    /// closing them would only make the pool reconnect. SQL connections only.
     #[serde(default = "default_idle_timeout_secs")]
     pub idle_timeout_secs: u64,
     /// Seconds a client connection may be silent before the kernel sends the
     /// first TCP keepalive probe (`TCP_KEEPIDLE`, PostgreSQL's
     /// `tcp_keepalives_idle`). `SO_KEEPALIVE` is always on for client
-    /// connections; 0 keeps the OS default (about 2 hours on Linux).
+    /// connections (SQL, RESP and S3); 0 keeps the OS default (about 2 hours
+    /// on Linux).
     /// With the defaults a dead peer is detected in about 2 minutes, which
     /// releases its connection slot.
     #[serde(default = "default_tcp_keepalives_idle_secs")]
