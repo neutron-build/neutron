@@ -114,7 +114,10 @@ fixes below; v0.5.0 includes it. See the [Go README](go/README.md) and
 - `WebSocketHandler` and `WebSocketHandlerWithRoom` return when the client
   disconnects. The writer goroutine, the socket and the hub entry leaked
   until a later broadcast failed, which in a quiet room never happened. Each
-  write now has a 10s deadline.
+  write now has a 10s deadline. When the writer stops (a failed write or
+  ping, or the request ending) it closes the socket, so an adapter whose
+  `ReadMessage` ignores its context, such as one over gorilla/websocket,
+  also returns.
 - `SSEHandler` streams no longer end at the server's `WriteTimeout` (10s
   under `App.Run`): a rolling 30s per-write deadline replaces it.
 - `SSEHandler` writes each line of multi-line data as its own `data:` field

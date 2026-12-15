@@ -23,13 +23,17 @@ import (
 // may also implement Pinger and StatusCloser.
 type WebSocketConn interface {
 	// ReadMessage blocks until a message is received or the connection closes.
-	// Returns the message bytes and any error (io.EOF on close).
+	// Returns the message bytes and any error (io.EOF on close). It should
+	// return when ctx is done; an adapter that cannot (gorilla/websocket's
+	// ReadMessage takes no context) must return once Close is called, which
+	// the handler does whenever it ends the connection.
 	ReadMessage(ctx context.Context) ([]byte, error)
 
 	// WriteMessage sends a message on the WebSocket.
 	WriteMessage(ctx context.Context, msg []byte) error
 
-	// Close closes the WebSocket connection.
+	// Close closes the WebSocket connection. It may be called more than
+	// once, and while ReadMessage is running on another goroutine.
 	Close() error
 }
 
@@ -445,11 +449,17 @@ func (h *wsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 // writeLoop is the connection's only writer: queued messages, pings, and the
-// close frame. It ends the connection (cancel) when it returns.
+// close frame. It ends the connection when it returns, for whatever reason:
+// it cancels ctx, which unblocks a context-aware ReadMessage, and closes the
+// socket, which unblocks one that ignores ctx (a gorilla-style adapter).
+// Without the close, a failed write or ping, or a request context that ends
+// first, left such a reader blocked for good, and with it the handler, the
+// socket and the hub entry.
 func (h *wsHandler) writeLoop(ctx context.Context, cancel context.CancelFunc, ws WebSocketConn, conn *Conn,
 	shutdown <-chan struct{}, closeReq <-chan wsClose, done chan<- struct{}) {
 	defer close(done)
 	defer cancel()
+	defer ws.Close() // after a close handshake, a no-op for coderws
 
 	var ping <-chan time.Time
 	pinger, canPing := ws.(Pinger)

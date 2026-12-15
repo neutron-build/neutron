@@ -942,3 +942,67 @@ func TestCorePackageDoesNotImportWebSocketLibrary(t *testing.T) {
 		}
 	}
 }
+
+// blockingReadWS is an adapter whose ReadMessage ignores its context and
+// returns only once Close is called, as gorilla/websocket's ReadMessage
+// does. Every write and ping fails, like a peer that has gone away.
+type blockingReadWS struct {
+	closed chan struct{}
+	once   sync.Once
+}
+
+func newBlockingReadWS() *blockingReadWS { return &blockingReadWS{closed: make(chan struct{})} }
+
+func (b *blockingReadWS) ReadMessage(context.Context) ([]byte, error) {
+	<-b.closed
+	return nil, io.EOF
+}
+
+func (b *blockingReadWS) WriteMessage(context.Context, []byte) error {
+	return errors.New("write timeout: peer gone")
+}
+
+func (b *blockingReadWS) Ping(context.Context) error { return errors.New("no pong") }
+
+func (b *blockingReadWS) Close() error {
+	b.once.Do(func() { close(b.closed) })
+	return nil
+}
+
+// When the writer stops (a failed write, a failed ping, or the request's
+// context ending), it must close the socket: an adapter whose ReadMessage
+// ignores ctx is otherwise blocked for good, leaking the handler goroutine,
+// the socket and the hub entry.
+func TestWebSocketWriterExitClosesSocketForCtxIgnoringReader(t *testing.T) {
+	cases := []struct {
+		name    string
+		trigger func(hub *Hub, cancel context.CancelFunc)
+		opts    func(*WebSocketOptions)
+	}{
+		{"write error", func(hub *Hub, _ context.CancelFunc) { hub.BroadcastAll([]byte("hi")) }, nil},
+		{"ping error", func(*Hub, context.CancelFunc) {}, func(o *WebSocketOptions) { o.PingInterval = 5 * time.Millisecond }},
+		{"request context done", func(_ *Hub, cancel context.CancelFunc) { cancel() }, nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			hub, ws := NewHub(), newBlockingReadWS()
+			opts := WebSocketOptions{Upgrader: upgradeTo(ws), Hub: hub}
+			if tc.opts != nil {
+				tc.opts(&opts)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			_, done := serve(NewWebSocketHandler(opts), httptest.NewRequest("GET", "/ws", nil).WithContext(ctx))
+			waitFor(t, "the connection to register", func() bool { return hub.ConnectionCount() == 1 })
+			tc.trigger(hub, cancel)
+			select {
+			case <-done:
+			case <-time.After(2 * time.Second):
+				t.Fatalf("handler still running 2s after the writer stopped (connections=%d)", hub.ConnectionCount())
+			}
+			if n := hub.ConnectionCount(); n != 0 {
+				t.Errorf("ConnectionCount() = %d after return, want 0", n)
+			}
+		})
+	}
+}
