@@ -142,6 +142,9 @@ type Queue struct {
 	reapGrace      time.Duration
 	disableReaper  bool
 	workerID       string
+
+	// schedules backs Queue.Schedule; its zero value is ready to use.
+	schedules queueSchedules
 }
 
 // NewQueue creates a new job queue.
@@ -249,7 +252,8 @@ const (
 )
 
 // EnsureSchema creates the jobs table if it doesn't exist, and brings an
-// existing table up to the current shape.
+// existing table up to the current shape. It also creates the
+// _neutron_schedules table used by NewSQLScheduleStore.
 //
 // The ALTERs are what make this safe to deploy over a queue that predates
 // leases. `CREATE TABLE IF NOT EXISTS` alone silently does nothing when the
@@ -284,6 +288,13 @@ func (q *Queue) EnsureSchema(ctx context.Context) error {
 		if _, err := q.client.SQL().Exec(ctx, alter); err != nil {
 			return fmt.Errorf("neutronjobs: migrate schema: %w", err)
 		}
+	}
+
+	// The shared schedule store's table (NewSQLScheduleStore). It is created
+	// here even when no schedule uses it, so choosing the store later needs no
+	// separate migration step.
+	if _, err := q.client.SQL().Exec(ctx, createSchedulesSQL); err != nil {
+		return fmt.Errorf("neutronjobs: create schedules table: %w", err)
 	}
 	return nil
 }
