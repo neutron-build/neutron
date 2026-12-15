@@ -154,6 +154,7 @@ func (s *SSEStream) close() {
 // A stream is long-lived by nature: the handler stops any enclosing
 // neutron.Timeout (neutron.StopTimeout) and replaces the server's
 // WriteTimeout with a rolling per-write deadline (SSEOptions.WriteTimeout).
+// The handler holds the server's drain (neutron.HoldDrain) until it returns.
 // Deadlines and flushing both go through http.ResponseController, so a
 // middleware that wraps the ResponseWriter must implement Unwrap (all of
 // Neutron's do); if the chain cannot flush, the handler answers 500 instead
@@ -181,6 +182,8 @@ func NewSSEHandler(opts SSEOptions, fn func(ctx context.Context, s *SSEStream) e
 			return
 		}
 		neutron.StopTimeout(r.Context())
+		// The server's drain waits for the stream to end (neutron.HoldDrain).
+		defer neutron.HoldDrain(r.Context())()
 
 		ctx, cancel := context.WithCancel(r.Context())
 		defer cancel()

@@ -211,9 +211,15 @@ order. `net/http` does not cancel request contexts during the drain, so a
 response that ends only when its client leaves would hold the drain open. When
 the drain starts, `Run` closes the channel returned by
 `neutron.ShutdownSignal(r.Context())`. A streaming handler selects on that
-channel and returns. Ordinary requests ignore it and finish normally. If you
-run your own `http.Server` around `app.Handler()`, set it up with
-`neutron.ContextWithShutdownSignal` (see its doc comment).
+channel and returns. Ordinary requests ignore it and finish normally.
+`http.Server.Shutdown` does not wait for hijacked connections, so a WebSocket
+handler calls `defer neutron.HoldDrain(r.Context())()` before upgrading, and
+`Run` waits for every such handler, within the same `ShutdownTimeout`, before
+it returns. The `neutronrealtime` WebSocket and SSE handlers do both. If you
+run your own `http.Server` around `app.Handler()`, wire it with a
+`neutron.Drain` (see its doc comment): `BaseContext` returns
+`drain.Context(...)`, `RegisterOnShutdown(drain.Start)`, and after
+`srv.Shutdown` call `drain.Wait(ctx)`.
 
 ### Building without the validator
 

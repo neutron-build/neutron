@@ -187,3 +187,69 @@ func TestRunBindFailureStopsHooks(t *testing.T) {
 		t.Fatal("bind failure did not stop the started hooks")
 	}
 }
+
+func TestHoldDrainOutsideDrainIsNoOp(t *testing.T) {
+	release := HoldDrain(context.Background())
+	release()
+	release()
+}
+
+// Wait returns once every holder has released, and reports the context's
+// error while one is still held.
+func TestDrainWaitsForHolders(t *testing.T) {
+	d := NewDrain()
+	ctx := d.Context(context.Background())
+	if ShutdownSignal(ctx) == nil {
+		t.Fatal("Drain.Context carries no ShutdownSignal")
+	}
+	if err := d.Wait(context.Background()); err != nil {
+		t.Fatalf("Wait with nothing held = %v", err)
+	}
+	r1, r2 := HoldDrain(ctx), HoldDrain(ctx)
+	short, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if err := d.Wait(short); err != context.DeadlineExceeded {
+		t.Fatalf("Wait while held = %v, want DeadlineExceeded", err)
+	}
+	r1()
+	r1() // idempotent: must not release r2's hold
+	if got := d.Held(); got != 1 {
+		t.Fatalf("Held after one release = %d, want 1", got)
+	}
+	waited := make(chan error, 1)
+	go func() { waited <- d.Wait(context.Background()) }()
+	time.Sleep(10 * time.Millisecond)
+	r2()
+	select {
+	case err := <-waited:
+		if err != nil {
+			t.Fatalf("Wait = %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Wait did not return after the last release")
+	}
+}
+
+// Drain.Start is what RegisterOnShutdown gets, and http.Server runs those
+// hooks on every Shutdown call: a second Shutdown must not panic.
+func TestDrainStartSurvivesRepeatedShutdown(t *testing.T) {
+	d := NewDrain()
+	srv := &http.Server{
+		Handler:     http.NotFoundHandler(),
+		BaseContext: func(net.Listener) context.Context { return d.Context(context.Background()) },
+	}
+	srv.RegisterOnShutdown(d.Start)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = srv.Serve(ln) }()
+	_ = srv.Shutdown(context.Background())
+	_ = srv.Shutdown(context.Background())
+	time.Sleep(20 * time.Millisecond) // the hooks run on their own goroutines
+	select {
+	case <-ShutdownSignal(d.Context(context.Background())):
+	default:
+		t.Fatal("Start did not close the ShutdownSignal")
+	}
+}

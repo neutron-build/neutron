@@ -16,8 +16,13 @@ fixes below; v0.5.0 includes it. See the [Go README](go/README.md) and
 
 - `neutron.ShutdownSignal(ctx)`: a channel `App.Run` closes when the graceful
   drain starts, so streaming handlers can end instead of holding the drain
-  until `ShutdownTimeout`. `neutron.ContextWithShutdownSignal` wires it for
-  apps that run their own `http.Server` around `App.Handler()`.
+  until `ShutdownTimeout`. `neutron.HoldDrain(ctx)` registers a handler that
+  hijacks its connection, and `App.Run` waits for those handlers after
+  `http.Server.Shutdown` (which does not track hijacked connections), within
+  the same `ShutdownTimeout`. `neutron.Drain` (`NewDrain`, `Context`,
+  `Start`, `Wait`) wires both for apps that run their own `http.Server`
+  around `App.Handler()`; `neutron.ContextWithShutdownSignal` sets the signal
+  alone.
 - `neutron.LongLived()` route middleware clears the server's read and write
   deadlines for one route and stops any enclosing `Timeout`.
   `neutron.StopTimeout(ctx)` does the same from a handler. The opt-out is

@@ -209,7 +209,9 @@ type WebSocketOptions struct {
 //   - reads messages into OnMessage and writes Send to the client, each
 //     write bounded by WriteTimeout, with pings every PingInterval;
 //   - closes with CloseGoingAway when the server starts its graceful drain
-//     (neutron.ShutdownSignal), so clients reconnect to a live instance.
+//     (neutron.ShutdownSignal), so clients reconnect to a live instance,
+//     and holds the drain (neutron.HoldDrain) until it has finished, so
+//     App.Run does not return while it is still closing.
 //
 // It returns, unregistering the connection, running OnClose and closing the
 // socket, as soon as the client disconnects or any of the above ends the
@@ -372,6 +374,10 @@ func (h *wsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	// The connection is meant to outlive any request Timeout.
 	neutron.StopTimeout(r.Context())
+	// http.Server.Shutdown stops tracking the request once it is hijacked:
+	// hold the drain until the close frame is sent and OnClose has run.
+	// Registered first, so it is released last.
+	defer neutron.HoldDrain(r.Context())()
 
 	tw := &responseTracker{ResponseWriter: w}
 	ws, err := h.opts.Upgrader(tw, r)

@@ -81,7 +81,28 @@ case msg := <-updates:
 }
 ```
 
-Ordinary requests ignore it and finish normally. If you run your own `http.Server` around `app.Handler()`, wire the signal with `neutron.ContextWithShutdownSignal` from `BaseContext` and close it from `RegisterOnShutdown`.
+Ordinary requests ignore it and finish normally.
+
+`http.Server.Shutdown` does not wait for hijacked connections, so `app.Run` would otherwise return, and the process exit, while WebSocket handlers are still sending their close frames. A handler that hijacks its connection calls `defer neutron.HoldDrain(r.Context())()` before upgrading, and `app.Run` waits for every such handler, within the same `ShutdownTimeout`, before it returns. The `neutronrealtime` WebSocket and SSE handlers do this themselves.
+
+If you run your own `http.Server` around `app.Handler()`, wire both with a `neutron.Drain`:
+
+```go
+drain := neutron.NewDrain()
+srv := &http.Server{
+    Handler: app.Handler(),
+    BaseContext: func(net.Listener) context.Context {
+        return drain.Context(context.Background())
+    },
+}
+srv.RegisterOnShutdown(drain.Start) // safe if Shutdown is called twice
+
+// on SIGTERM:
+ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+defer cancel()
+_ = srv.Shutdown(ctx)
+_ = drain.Wait(ctx) // WebSocket handlers finish closing
+```
 
 ### Lifecycle Hooks
 

@@ -533,12 +533,17 @@ responses to end:
 - A WebSocket closes with status `1001` (going away).
 
 They MUST NOT hold the drain for its full timeout. Ordinary in-flight requests
-are not signalled and drain as in step 3.
+are not signalled and drain as in step 3. The process MUST NOT exit (step 6)
+until these responses have finished ending, so a WebSocket client receives
+its `1001` close frame rather than a dropped connection; this wait is bounded
+by the same drain timeout.
 
 Go: `App.Run` closes `neutron.ShutdownSignal(ctx)` when the drain starts, and
-`NewSSEHandler` and the `neutronrealtime` WebSocket handlers watch it. An app
-that runs its own `http.Server` wires the signal with
-`neutron.ContextWithShutdownSignal`. The other SDKs do not conform yet (§12).
+`NewSSEHandler` and the `neutronrealtime` WebSocket handlers watch it. They
+also call `neutron.HoldDrain`, and `App.Run` waits for them after
+`http.Server.Shutdown`, which does not track hijacked connections. An app
+that runs its own `http.Server` wires both with `neutron.Drain`. The other
+SDKs do not conform yet (§12).
 
 ## 9. Workflow Event-Log Wire Format (v1)
 

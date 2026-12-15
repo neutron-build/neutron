@@ -243,7 +243,10 @@ func (a *App) Handler() http.Handler {
 //
 // When the drain starts, every request context's ShutdownSignal fires, so
 // streaming responses end promptly instead of holding the drain for the whole
-// ShutdownTimeout; ordinary in-flight requests still finish normally.
+// ShutdownTimeout; ordinary in-flight requests still finish normally. Run
+// then waits, within the same ShutdownTimeout, for handlers that called
+// HoldDrain (the neutronrealtime WebSocket and SSE handlers do), which
+// http.Server.Shutdown does not track once they hijack the connection.
 func (a *App) Run(addr string) error {
 	return a.run(addr, runHooks{})
 }
@@ -274,13 +277,15 @@ func (a *App) run(addr string, hooks runHooks) error {
 	srv := a.newServer(addr)
 
 	// H1: Server.Shutdown neither cancels request contexts nor tracks hijacked
-	// connections, so streams would hold the drain for the full timeout.
-	// Every request context carries a channel closed when the drain starts.
-	draining := make(chan struct{})
+	// connections, so streams would hold the drain for the full timeout and
+	// WebSocket handlers would still be closing when Run returned. Every
+	// request context carries the drain: its ShutdownSignal closes when the
+	// drain starts, and HoldDrain registers the handlers Run waits for.
+	drain := NewDrain()
 	srv.BaseContext = func(net.Listener) context.Context {
-		return ContextWithShutdownSignal(context.Background(), draining)
+		return drain.Context(context.Background())
 	}
-	srv.RegisterOnShutdown(sync.OnceFunc(func() { close(draining) }))
+	srv.RegisterOnShutdown(drain.Start)
 
 	a.logger.Info("server starting", "addr", addr)
 	ln, err := net.Listen("tcp", addr)
@@ -340,6 +345,12 @@ func (a *App) run(addr string, hooks runHooks) error {
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		a.logger.Error("server shutdown error", "error", err)
 		srv.Close()
+	}
+	// Shutdown does not wait for hijacked connections: wait for the
+	// WebSocket handlers to send their close frames and run OnClose.
+	if err := drain.Wait(shutdownCtx); err != nil {
+		a.logger.Error("long-lived handlers still running at shutdown timeout",
+			"handlers", drain.Held(), "error", err)
 	}
 
 	// Stop lifecycle hooks in reverse order
