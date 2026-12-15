@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/neutron-build/neutron/go/neutronjobs/scheduler"
 	"github.com/neutron-build/neutron/go/nucleus"
 )
 
@@ -825,5 +826,132 @@ func TestIntegrationLegacyNullLeaseRecovery(t *testing.T) {
 	}
 	if got := statusOf(t, q, ctx, liveID); got != string(JobRunning) {
 		t.Errorf("live claim status = %q after recovery, want running (untouched)", got)
+	}
+}
+
+// recordingStore wraps a schedule store and records which occurrences each
+// caller won, so a test can check one winner per occurrence across replicas.
+type recordingStore struct {
+	scheduler.Store
+	mu   *sync.Mutex
+	wins map[time.Time]int
+}
+
+func (r recordingStore) Claim(ctx context.Context, id string, at time.Time) (bool, error) {
+	ok, err := r.Store.Claim(ctx, id, at)
+	if ok && err == nil {
+		r.mu.Lock()
+		r.wins[at.UTC()]++
+		r.mu.Unlock()
+	}
+	return ok, err
+}
+
+func countJobs(t *testing.T, q *Queue, ctx context.Context, jobType string) int {
+	t.Helper()
+	rows, err := q.client.Pool().Query(ctx, "SELECT id FROM _neutron_jobs WHERE job_type = $1", jobType)
+	if err != nil {
+		t.Fatalf("count jobs: %v", err)
+	}
+	defer rows.Close()
+	n := 0
+	for rows.Next() {
+		n++
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("count jobs: %v", err)
+	}
+	return n
+}
+
+// Two replicas (two queues with their own connection pools) scheduling the
+// same job against one database enqueue it exactly once per occurrence.
+func TestIntegrationScheduleTwoReplicasEnqueueOncePerOccurrence(t *testing.T) {
+	a, ctx := testQueue(t)
+	b, _ := testQueue(t)
+	jobType := uniqueType(t)
+	id := "replicated " + jobType
+
+	var mu sync.Mutex
+	wins := map[time.Time]int{}
+	schedCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	for _, q := range []*Queue{a, b} {
+		st := recordingStore{Store: NewSQLScheduleStore(q.client), mu: &mu, wins: wins}
+		if err := q.Schedule(schedCtx, "@every 100ms", jobType, map[string]int{"n": 1},
+			WithScheduleID(id), WithScheduleStore(st)); err != nil {
+			t.Fatalf("schedule: %v", err)
+		}
+	}
+
+	const occurrences = 50
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		mu.Lock()
+		n := len(wins)
+		mu.Unlock()
+		if n >= occurrences {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("only %d occurrences claimed in 30s", n)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	cancel()
+	// Let in-flight enqueues finish before counting.
+	waitFor(t, func() bool { return len(ids(a)) == 0 && len(ids(b)) == 0 })
+	time.Sleep(200 * time.Millisecond)
+
+	mu.Lock()
+	defer mu.Unlock()
+	total := 0
+	for at, n := range wins {
+		if n != 1 {
+			t.Errorf("occurrence %v won %d times", at, n)
+		}
+		total += n
+	}
+	if got := countJobs(t, a, ctx, jobType); got != total {
+		t.Errorf("enqueued %d jobs for %d claimed occurrences", got, total)
+	}
+	t.Logf("%d occurrences, %d jobs, nucleus=%v", len(wins), total, a.client.IsNucleus())
+}
+
+// A restarted process neither repeats a claimed occurrence nor replays every
+// occurrence it missed: downtime produces one catch-up job.
+func TestIntegrationScheduleRestartCatchesUpOnce(t *testing.T) {
+	q, ctx := testQueue(t)
+	jobType := uniqueType(t)
+	id := "restart " + jobType
+	st := NewSQLScheduleStore(q.client)
+
+	// History says the last claimed occurrence was five hours ago.
+	hour := time.Now().UTC().Truncate(time.Hour)
+	if ok, err := st.Claim(ctx, id, hour.Add(-5*time.Hour)); !ok || err != nil {
+		t.Fatalf("seed claim = %v, %v", ok, err)
+	}
+
+	start := func(q *Queue) context.CancelFunc {
+		schedCtx, cancel := context.WithCancel(ctx)
+		if err := q.Schedule(schedCtx, "@every 1h", jobType, nil, WithScheduleID(id), WithScheduleStore(NewSQLScheduleStore(q.client))); err != nil {
+			t.Fatalf("schedule: %v", err)
+		}
+		return cancel
+	}
+	stop := start(q)
+	waitFor(t, func() bool { return countJobs(t, q, ctx, jobType) >= 1 })
+	stop()
+	if last, err := st.Last(ctx, id); err != nil || !last.Equal(hour) {
+		t.Fatalf("last = %v, %v; want the latest due occurrence %v", last, err, hour)
+	}
+
+	// "Restart" on another connection pool: the occurrence is already claimed.
+	q2, _ := testQueue(t)
+	stop2 := start(q2)
+	time.Sleep(500 * time.Millisecond)
+	stop2()
+	if got := countJobs(t, q, ctx, jobType); got != 1 {
+		t.Fatalf("jobs after restart = %d, want exactly 1 catch-up", got)
 	}
 }

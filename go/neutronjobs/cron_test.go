@@ -3,9 +3,14 @@ package neutronjobs
 import (
 	"context"
 	"log/slog"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/neutron-build/neutron/go/neutronjobs/scheduler"
 	cron "github.com/robfig/cron/v3"
 )
 
@@ -52,19 +57,19 @@ func TestCronStandardFieldSemantics(t *testing.T) {
 	}
 }
 
-// A CRON_TZ prefix evaluates the schedule in that IANA zone, following its
-// wall clock across a DST change, and Schedule rejects an unknown zone.
+// A CRON_TZ prefix evaluates the schedule in that IANA zone, and Schedule
+// rejects an unknown zone.
 func TestCronTimeZonePrefix(t *testing.T) {
 	london, err := time.LoadLocation("Europe/London")
 	if err != nil {
 		t.Skipf("tzdata unavailable: %v", err)
 	}
-	schedule, err := cron.ParseStandard("CRON_TZ=Europe/London 0 3 * * 0") // 03:00 London, Sundays
+	schedule, err := scheduler.Cron("CRON_TZ=Europe/London 0 3 * * 0") // 03:00 London, Sundays
 	if err != nil {
-		t.Fatalf("ParseStandard: %v", err)
+		t.Fatalf("Cron: %v", err)
 	}
-	// Saturday 2026-03-28 is the last Sunday-eve on GMT; Sunday 2026-03-29 is
-	// the BST change (01:00 GMT -> 02:00 BST), so 03:00 London is 02:00 UTC.
+	// Sunday 2026-03-29 is the BST change (01:00 GMT -> 02:00 BST), so 03:00
+	// London is 02:00 UTC.
 	from := time.Date(2026, time.March, 28, 12, 0, 0, 0, time.UTC)
 	next := schedule.Next(from)
 	if want := time.Date(2026, time.March, 29, 3, 0, 0, 0, london); !next.Equal(want) {
@@ -86,5 +91,141 @@ func TestCronTimeZonePrefix(t *testing.T) {
 	}
 	if err := q.Schedule(ctx, "CRON_TZ=Not/AZone 0 3 * * *", "job", nil); err == nil {
 		t.Error("expected an error for an unknown time zone")
+	}
+}
+
+// Schedule follows Vixie DST rules. robfig/cron's own evaluation, which it
+// used before, fired a named-hour job twice in a fall-back overlap and skipped
+// it on a spring-forward day.
+func TestScheduleUsesVixieDSTRules(t *testing.T) {
+	london, err := time.LoadLocation("Europe/London")
+	if err != nil {
+		t.Skipf("tzdata unavailable: %v", err)
+	}
+	const spec = "CRON_TZ=Europe/London 30 1 * * *"
+	s, err := scheduler.Cron(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Fall-back, 2026-10-25: 01:30 London happens at 00:30Z and 01:30Z.
+	first := s.Next(time.Date(2026, 10, 24, 12, 0, 0, 0, time.UTC))
+	if want := time.Date(2026, 10, 25, 0, 30, 0, 0, time.UTC); !first.Equal(want) {
+		t.Fatalf("fall-back: first = %v, want %v", first.UTC(), want)
+	}
+	if second := s.Next(first); second.In(london).Day() != 26 {
+		t.Fatalf("fall-back: ran twice on the 25th (second at %v)", second.UTC())
+	}
+	// Spring-forward, 2026-03-29: 01:30 London does not exist; run at the jump.
+	if got, want := s.Next(time.Date(2026, 3, 28, 12, 0, 0, 0, time.UTC)), time.Date(2026, 3, 29, 1, 0, 0, 0, time.UTC); !got.Equal(want) {
+		t.Fatalf("spring-forward: got %v, want %v", got.UTC(), want)
+	}
+}
+
+// The default id is jobType + spec, so scheduling the same job twice needs an
+// explicit id; the id is released when the schedule's context ends.
+func TestScheduleIDs(t *testing.T) {
+	q := &Queue{logger: slog.Default()}
+	ctx, cancel := context.WithCancel(context.Background())
+	if err := q.Schedule(ctx, "@hourly", "report", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.Schedule(ctx, "@hourly", "report", nil); err == nil {
+		t.Fatal("same job type and spec twice: want an error")
+	}
+	if err := q.Schedule(ctx, "@hourly", "report", nil, WithScheduleID("report-2")); err != nil {
+		t.Fatalf("explicit id: %v", err)
+	}
+	if got := ids(q); strings.Join(got, ",") != "report @hourly,report-2" {
+		t.Fatalf("entries = %v", got)
+	}
+	cancel()
+	waitFor(t, func() bool { return len(ids(q)) == 0 })
+
+	// The scheduler stopped with its last schedule; a new one starts afresh.
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+	if err := q.Schedule(ctx2, "@hourly", "report", nil); err != nil {
+		t.Fatalf("reschedule after cancel: %v", err)
+	}
+}
+
+func TestScheduleRejectsUnmarshalablePayload(t *testing.T) {
+	q := &Queue{logger: slog.Default()}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := q.Schedule(ctx, "@hourly", "job", make(chan int)); err == nil {
+		t.Fatal("a payload that cannot be marshalled must be refused up front")
+	}
+}
+
+// Each schedule's store is used for that schedule only.
+func TestScheduleStoreIsPerSchedule(t *testing.T) {
+	q := &Queue{logger: slog.Default()}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	a, b := &countingStore{Store: scheduler.NewMemoryStore()}, &countingStore{Store: scheduler.NewMemoryStore()}
+	if err := q.Schedule(ctx, "@hourly", "a", nil, WithScheduleStore(a)); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.Schedule(ctx, "@hourly", "b", nil, WithScheduleStore(b)); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool { return a.lasts.Load() > 0 && b.lasts.Load() > 0 })
+	if a.ids() != "a @hourly" || b.ids() != "b @hourly" {
+		t.Fatalf("store a saw %q, store b saw %q", a.ids(), b.ids())
+	}
+}
+
+type countingStore struct {
+	scheduler.Store
+	lasts atomic.Int32
+	mu    sync.Mutex
+	seen  map[string]bool
+}
+
+func (c *countingStore) Last(ctx context.Context, id string) (time.Time, error) {
+	c.mu.Lock()
+	if c.seen == nil {
+		c.seen = map[string]bool{}
+	}
+	c.seen[id] = true
+	c.mu.Unlock()
+	c.lasts.Add(1)
+	return c.Store.Last(ctx, id)
+}
+
+func (c *countingStore) ids() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var out []string
+	for id := range c.seen {
+		out = append(out, id)
+	}
+	sort.Strings(out)
+	return strings.Join(out, ",")
+}
+
+func ids(q *Queue) []string {
+	q.schedules.mu.Lock()
+	s := q.schedules.s
+	q.schedules.mu.Unlock()
+	if s == nil {
+		return nil
+	}
+	var out []string
+	for _, e := range s.Entries() {
+		out = append(out, e.ID)
+	}
+	return out
+}
+
+func waitFor(t *testing.T, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatal("condition not met within 5s")
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }
