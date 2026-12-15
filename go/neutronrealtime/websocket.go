@@ -9,7 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"sync"
+	"time"
 
 	"github.com/neutron-build/neutron/go/neutron"
 )
@@ -85,6 +85,10 @@ func (t *responseTracker) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 // interface probes that walk Unwrap chains.
 func (t *responseTracker) Unwrap() http.ResponseWriter { return t.ResponseWriter }
 
+// wsWriteTimeout bounds each write to a WebSocket client, so a client that
+// stops reading cannot hold the writer goroutine (and its socket) forever.
+const wsWriteTimeout = 10 * time.Second
+
 // WebSocketHandler returns an http.Handler that upgrades HTTP connections to
 // WebSocket using the provided Upgrader, and registers them with the Hub.
 // Messages received from the client are broadcast to all hub connections,
@@ -93,60 +97,13 @@ func (t *responseTracker) Unwrap() http.ResponseWriter { return t.ResponseWriter
 // clients, build the handler on Hub, NewConn and your Upgrader directly.
 //
 // The handler validates the Origin header against the request Host to prevent
-// cross-origin WebSocket hijacking.
+// cross-origin WebSocket hijacking. It returns, unregistering the connection
+// and closing the socket, as soon as reading from the client fails (the
+// client closed or went away), and each write to the client is bounded by a
+// 10s deadline.
 func WebSocketHandler(hub *Hub, upgrader Upgrader) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Validate Origin header to prevent cross-origin WebSocket hijacking
-		if origin := r.Header.Get("Origin"); origin != "" {
-			originURL, err := url.Parse(origin)
-			if err != nil || originURL.Host != r.Host {
-				neutron.WriteError(w, r, neutron.ErrForbidden("Origin not allowed"))
-				return
-			}
-		}
-
-		tw := &responseTracker{ResponseWriter: w}
-		ws, err := upgrader(tw, r)
-		if err != nil {
-			// The upgrader owns the failure response (see the Upgrader
-			// contract). Writing here too would emit a second response over
-			// one already sent; only answer if nothing was written.
-			if !tw.wrote {
-				neutron.WriteError(w, r, neutron.ErrBadRequest(fmt.Sprintf("WebSocket upgrade failed: %v", err)))
-			}
-			return
-		}
-		defer ws.Close()
-
-		connID := generateConnID()
-		conn := NewConn(connID, 256)
-		hub.Register(conn)
-		defer hub.Unregister(conn)
-
-		ctx := r.Context()
-
-		// Writer goroutine: send messages from hub to websocket
-		var wg sync.WaitGroup
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for msg := range conn.Send {
-				if err := ws.WriteMessage(ctx, msg); err != nil {
-					return
-				}
-			}
-		}()
-
-		// Reader loop: read messages from websocket and broadcast
-		for {
-			msg, err := ws.ReadMessage(ctx)
-			if err != nil {
-				break
-			}
-			hub.BroadcastAll(msg)
-		}
-
-		wg.Wait()
+		serveWebSocket(w, r, hub, upgrader, func(*Conn) {}, hub.BroadcastAll)
 	})
 }
 
@@ -156,65 +113,85 @@ func WebSocketHandler(hub *Hub, upgrader Upgrader) http.Handler {
 // WebSocketHandler for control traffic.
 //
 // The handler validates the Origin header against the request Host to prevent
-// cross-origin WebSocket hijacking.
+// cross-origin WebSocket hijacking. Connection lifetime and write deadlines
+// are as for WebSocketHandler.
 func WebSocketHandlerWithRoom(hub *Hub, room string, upgrader Upgrader) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Validate Origin header to prevent cross-origin WebSocket hijacking
-		if origin := r.Header.Get("Origin"); origin != "" {
-			originURL, err := url.Parse(origin)
-			if err != nil || originURL.Host != r.Host {
-				neutron.WriteError(w, r, neutron.ErrForbidden("Origin not allowed"))
-				return
-			}
-		}
+		serveWebSocket(w, r, hub, upgrader,
+			func(c *Conn) { hub.Subscribe(room, c) },
+			func(msg []byte) { hub.Broadcast(room, msg) })
+	})
+}
 
-		tw := &responseTracker{ResponseWriter: w}
-		ws, err := upgrader(tw, r)
-		if err != nil {
-			// The upgrader owns the failure response (see the Upgrader
-			// contract). Writing here too would emit a second response over
-			// one already sent; only answer if nothing was written.
-			if !tw.wrote {
-				neutron.WriteError(w, r, neutron.ErrBadRequest(fmt.Sprintf("WebSocket upgrade failed: %v", err)))
-			}
+// serveWebSocket checks Origin, upgrades, registers the connection with hub
+// (join adds any room subscriptions), relays each inbound message, and tears
+// everything down once the client's read side ends.
+func serveWebSocket(w http.ResponseWriter, r *http.Request, hub *Hub, upgrader Upgrader, join func(*Conn), relay func([]byte)) {
+	// Validate Origin header to prevent cross-origin WebSocket hijacking
+	if origin := r.Header.Get("Origin"); origin != "" {
+		originURL, err := url.Parse(origin)
+		if err != nil || originURL.Host != r.Host {
+			neutron.WriteError(w, r, neutron.ErrForbidden("Origin not allowed"))
 			return
 		}
-		defer ws.Close()
+	}
 
-		connID := generateConnID()
-		conn := NewConn(connID, 256)
-		hub.Register(conn)
-		hub.Subscribe(room, conn)
-		defer func() {
-			hub.Unsubscribe(room, conn)
-			hub.Unregister(conn)
-		}()
+	tw := &responseTracker{ResponseWriter: w}
+	ws, err := upgrader(tw, r)
+	if err != nil {
+		// The upgrader owns the failure response (see the Upgrader
+		// contract). Writing here too would emit a second response over
+		// one already sent; only answer if nothing was written.
+		if !tw.wrote {
+			neutron.WriteError(w, r, neutron.ErrBadRequest(fmt.Sprintf("WebSocket upgrade failed: %v", err)))
+		}
+		return
+	}
+	defer ws.Close()
 
-		ctx := r.Context()
+	conn := NewConn(generateConnID(), 256)
+	hub.Register(conn)
+	join(conn)
 
-		// Writer goroutine
-		var wg sync.WaitGroup
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for msg := range conn.Send {
-				if err := ws.WriteMessage(ctx, msg); err != nil {
+	// The connection's lifetime: cancelled when the read loop ends, which
+	// stops the writer even if no message ever arrives on conn.Send, and
+	// when a write fails, which unblocks a context-aware ReadMessage.
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+
+	writerDone := make(chan struct{})
+	go func() {
+		defer close(writerDone)
+		defer cancel()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case msg, ok := <-conn.Send:
+				if !ok {
+					return
+				}
+				wctx, wcancel := context.WithTimeout(ctx, wsWriteTimeout)
+				err := ws.WriteMessage(wctx, msg)
+				wcancel()
+				if err != nil {
 					return
 				}
 			}
-		}()
-
-		// Reader loop
-		for {
-			msg, err := ws.ReadMessage(ctx)
-			if err != nil {
-				break
-			}
-			hub.Broadcast(room, msg)
 		}
+	}()
 
-		wg.Wait()
-	})
+	for {
+		msg, err := ws.ReadMessage(ctx)
+		if err != nil {
+			break
+		}
+		relay(msg)
+	}
+
+	cancel()
+	hub.Unregister(conn) // also leaves every room
+	<-writerDone
 }
 
 func generateConnID() string {

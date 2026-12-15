@@ -1,12 +1,16 @@
 package neutronrealtime
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 // problemJSON is the wire shape FRAMEWORK_CONTRACT.md §2 requires of every
@@ -169,5 +173,160 @@ func TestWebSocketHandlerWithRoomNotNil(t *testing.T) {
 	handler := WebSocketHandlerWithRoom(hub, "test-room", nil)
 	if handler == nil {
 		t.Error("handler should not be nil")
+	}
+}
+
+// fakeWS is a WebSocketConn driven by the test. ReadMessage blocks until the
+// client "disconnects" (closeRead) and then returns io.EOF, as the real
+// libraries do. With stallWrites, WriteMessage blocks until its context ends,
+// like a write to a client that has stopped reading.
+type fakeWS struct {
+	clientGone  chan struct{}
+	stallWrites bool
+	writing     chan struct{} // closed when a stalled write has started
+
+	mu          sync.Mutex
+	writeBounds []bool // per write: did its context carry a deadline?
+	closed      bool
+	once        sync.Once
+	writeOnce   sync.Once
+}
+
+func newFakeWS(stallWrites bool) *fakeWS {
+	return &fakeWS{clientGone: make(chan struct{}), stallWrites: stallWrites, writing: make(chan struct{})}
+}
+
+func (f *fakeWS) closeRead() { f.once.Do(func() { close(f.clientGone) }) }
+
+func (f *fakeWS) ReadMessage(ctx context.Context) ([]byte, error) {
+	select {
+	case <-f.clientGone:
+		return nil, io.EOF
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (f *fakeWS) WriteMessage(ctx context.Context, _ []byte) error {
+	_, bounded := ctx.Deadline()
+	f.mu.Lock()
+	f.writeBounds = append(f.writeBounds, bounded)
+	f.mu.Unlock()
+	if !f.stallWrites {
+		return nil
+	}
+	f.writeOnce.Do(func() { close(f.writing) })
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func (f *fakeWS) Close() error {
+	f.mu.Lock()
+	f.closed = true
+	f.mu.Unlock()
+	return nil
+}
+
+func (f *fakeWS) isClosed() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.closed
+}
+
+// wsConstructors lists every WebSocket handler constructor, so the leak tests
+// cover each of them.
+var wsConstructors = []struct {
+	name  string
+	build func(*Hub, Upgrader) http.Handler
+}{
+	{"WebSocketHandler", WebSocketHandler},
+	{"WebSocketHandlerWithRoom", func(h *Hub, up Upgrader) http.Handler { return WebSocketHandlerWithRoom(h, "room", up) }},
+}
+
+func upgradeTo(ws WebSocketConn) Upgrader {
+	return func(http.ResponseWriter, *http.Request) (WebSocketConn, error) { return ws, nil }
+}
+
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// serveUntilClientCloses runs the handler, has the client disconnect once the
+// connection is registered (after an optional step), and requires the handler
+// to return within 1s with the hub and the socket cleaned up.
+func serveUntilClientCloses(t *testing.T, ws *fakeWS, hub *Hub, h http.Handler, whileOpen func()) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/ws", nil))
+	}()
+	waitFor(t, "the connection to register", func() bool { return hub.ConnectionCount() == 1 })
+	if whileOpen != nil {
+		whileOpen()
+	}
+	ws.closeRead()
+
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatalf("handler still running 1s after the client closed (connections=%d, room members=%d)",
+			hub.ConnectionCount(), hub.RoomCount("room"))
+	}
+	if n := hub.ConnectionCount(); n != 0 {
+		t.Errorf("ConnectionCount() = %d after return, want 0", n)
+	}
+	if n := hub.RoomCount("room"); n != 0 {
+		t.Errorf("RoomCount() = %d after return, want 0", n)
+	}
+	if !ws.isClosed() {
+		t.Error("socket was not closed")
+	}
+}
+
+// A client that disconnects from a quiet hub ends the handler. The writer
+// goroutine used to range over conn.Send, which only Unregister closes, and
+// Unregister was deferred until after the writer finished: with no later
+// broadcast to make a write fail, the goroutine, the socket and the hub entry
+// leaked for the life of the process.
+func TestWebSocketHandlerReturnsWhenClientCloses(t *testing.T) {
+	for _, tc := range wsConstructors {
+		t.Run(tc.name, func(t *testing.T) {
+			ws, hub := newFakeWS(false), NewHub()
+			serveUntilClientCloses(t, ws, hub, tc.build(hub, upgradeTo(ws)), nil)
+		})
+	}
+}
+
+// A write to a client that has stopped reading is bounded by a deadline, and
+// is abandoned when the client's read side closes, so a stalled peer cannot
+// pin the writer goroutine.
+func TestWebSocketHandlerReturnsWhenWriteStalls(t *testing.T) {
+	for _, tc := range wsConstructors {
+		t.Run(tc.name, func(t *testing.T) {
+			ws, hub := newFakeWS(true), NewHub()
+			serveUntilClientCloses(t, ws, hub, tc.build(hub, upgradeTo(ws)), func() {
+				hub.BroadcastAll([]byte("hello"))
+				select {
+				case <-ws.writing:
+				case <-time.After(time.Second):
+					t.Fatal("writer never picked up the broadcast")
+				}
+			})
+			ws.mu.Lock()
+			defer ws.mu.Unlock()
+			for i, bounded := range ws.writeBounds {
+				if !bounded {
+					t.Errorf("write %d had no deadline", i)
+				}
+			}
+		})
 	}
 }
