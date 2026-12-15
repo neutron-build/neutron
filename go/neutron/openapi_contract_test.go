@@ -157,6 +157,7 @@ func TestOpenAPIResponseRequiredAndNullable(t *testing.T) {
 // Request bodies keep validate-derived required; a type used in both
 // directions gets a separate request component.
 func TestOpenAPIDirectionSpecificComponents(t *testing.T) {
+	requireValidator(t)
 	r := newRouter()
 	Post[oaUser, oaUser](r, "/user", func(_ context.Context, u oaUser) (oaUser, error) { return u, nil })
 	spec := oaSpecJSON(t, *r.routes)
@@ -185,6 +186,7 @@ func TestOpenAPIDirectionSpecificComponents(t *testing.T) {
 
 // A type used only as a request keeps its plain name and old semantics.
 func TestOpenAPIRequestOnlyComponentName(t *testing.T) {
+	requireValidator(t)
 	r := newRouter()
 	Post[oaUser, Empty](r, "/user", func(context.Context, oaUser) (Empty, error) { return Empty{}, nil })
 	spec := oaSpecJSON(t, *r.routes)
@@ -239,6 +241,7 @@ func TestOpenAPINullableEnumAdmitsNull(t *testing.T) {
 // 404 on every typed operation, 422 only where validation can fail, and a
 // ProblemDetail schema that matches the wire (errors[] of {field, message}).
 func TestOpenAPIErrorResponses(t *testing.T) {
+	requireValidator(t)
 	type Create struct {
 		Name string `json:"name" validate:"required"`
 	}
@@ -294,6 +297,7 @@ func TestOpenAPIErrorResponses(t *testing.T) {
 
 // The documented ProblemDetail must describe what a real 422 sends.
 func TestValidationWireMatchesProblemSchema(t *testing.T) {
+	requireValidator(t)
 	type Create struct {
 		Name string `json:"name" validate:"required"`
 	}

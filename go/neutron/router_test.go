@@ -42,6 +42,7 @@ func TestRouterBasicRoute(t *testing.T) {
 }
 
 func TestRouterPostWithBody(t *testing.T) {
+	requireValidator(t)
 	r := newRouter()
 
 	type Input struct {
@@ -76,6 +77,7 @@ func TestRouterPostWithBody(t *testing.T) {
 }
 
 func TestRouterValidationError(t *testing.T) {
+	requireValidator(t)
 	r := newRouter()
 
 	type Input struct {

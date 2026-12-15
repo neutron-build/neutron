@@ -16,7 +16,13 @@ type Notification struct {
 
 // Listen subscribes to a PostgreSQL channel and delivers notifications to the
 // callback. It acquires a dedicated connection from the pool and blocks until
-// the context is cancelled.
+// the context is cancelled, returning nil then.
+//
+// It returns an error if the connection fails, and does not reconnect. That
+// includes the server ending the session: Nucleus's idle_session_timeout (like
+// PostgreSQL's) counts a connection waiting on LISTEN as idle. Callers that
+// must keep listening should loop with a backoff, as nucleusbridge.ToHub does,
+// or set the timeout above their longest quiet period (or to 0).
 func (c *Client) Listen(ctx context.Context, channel string, handler func(Notification)) error {
 	conn, err := c.pool.Acquire(ctx)
 	if err != nil {

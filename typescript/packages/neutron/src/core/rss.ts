@@ -3,6 +3,7 @@
  * Use in an API route to return an RSS feed response.
  */
 
+import { buildTimestamp } from "./build-timestamp.js";
 import { escapeXml } from "./escape.js";
 
 export interface RssItem {
@@ -57,7 +58,9 @@ export function buildRssFeed(options: RssOptions): string {
   }
 
   channelParts.push(
-    `    <lastBuildDate>${new Date().toUTCString()}</lastBuildDate>`,
+    // SOURCE_DATE_EPOCH, when set, pins it, so a feed prerendered at build
+    // time is byte-identical across builds of the same sources.
+    `    <lastBuildDate>${new Date(buildTimestamp()).toUTCString()}</lastBuildDate>`,
     `    <generator>Neutron</generator>`
   );
 

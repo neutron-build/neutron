@@ -1,0 +1,115 @@
+---
+title: Jobs & Schedules
+description: A durable job queue, recurring jobs, and a database-free scheduler.
+---
+
+Two packages cover background work:
+
+| Package | What it is |
+|---------|------------|
+| `neutronjobs` | A durable job queue in Nucleus or PostgreSQL, with recurring jobs through `Queue.Schedule` |
+| `neutronjobs/scheduler` | A recurring scheduler with no database, for work inside one process |
+
+`neutronjobs/scheduler` imports only the standard library and `robfig/cron`, so a binary that only needs a timer does not link the database driver.
+
+## Job Queue
+
+```go
+import "github.com/neutron-build/neutron/go/neutronjobs"
+
+q := neutronjobs.NewQueue(client)
+if err := q.EnsureSchema(ctx); err != nil { // creates or upgrades _neutron_jobs
+    return err
+}
+
+// Enqueue returns the job's id.
+id, err := neutronjobs.Enqueue(ctx, q, "send-email", Email{To: "a@example.com"},
+    neutronjobs.WithDelay(time.Minute),
+    neutronjobs.WithRetry(5, 10*time.Second))
+
+// Process blocks until ctx is cancelled, then waits for running jobs.
+err = q.Process(ctx, "send-email", func(ctx context.Context, payload []byte) error {
+    var e Email
+    if err := json.Unmarshal(payload, &e); err != nil {
+        return err
+    }
+    return send(ctx, e)
+}, 4) // concurrency
+```
+
+A worker holds a lease on each job it runs and renews it while the job runs. If the worker dies, the reaper returns the job to the queue once the lease expires (`WithLease`, `WithReaperInterval`), and a job that has used up its retries is dead-lettered.
+
+## Recurring Jobs
+
+`Queue.Schedule` enqueues a job at every occurrence of a cron spec, until `ctx` is cancelled. It returns at once.
+
+```go
+err := q.Schedule(ctx, "CRON_TZ=Europe/London 30 1 * * *", "nightly-report", nil,
+    neutronjobs.WithScheduleStore(neutronjobs.NewSQLScheduleStore(client)))
+```
+
+**Specs.** Five-field cron (`30 9 * * 1`), the descriptors (`@yearly`, `@monthly`, `@weekly`, `@daily`, `@hourly`), or `@every 5m` (at least `1s`, aligned to the Unix epoch). When both day of month and day of week are restricted, a day matching either fires; a field that covers its whole range (`*`, or `1-31` for the day of month) is not restricted.
+
+**Time zone.** Times are evaluated in the process's local zone (`time.Local`, which honours `$TZ`) unless the spec starts with `CRON_TZ=<IANA zone>`. An unknown zone is an error. The zone database must be available at run time: install `tzdata` in minimal images, or blank-import `time/tzdata`.
+
+**Daylight saving** follows Vixie cron rules:
+
+- A spec that names specific hours (`30 1 * * *`) follows the wall clock. On a fall-back night it runs once, at the first of the two instants that show its time. On a spring-forward night a skipped time runs once, at the jump.
+- A spec with a wildcard hour (`*/15 * * * *`) follows elapsed time: the repeated hour runs again and the skipped hour produces nothing.
+
+**At most once per occurrence.** Each occurrence is claimed in the schedule's store before the job is enqueued. The store decides what that covers:
+
+| Store | Restart | Several replicas |
+|-------|---------|------------------|
+| Default (memory, per schedule) | Forgets history; nothing is caught up | Every replica enqueues every occurrence |
+| `NewSQLScheduleStore(client)` | Catches up once on the latest missed occurrence | Each occurrence is enqueued once between them |
+| `scheduler.NewFileStore(path)` | Catches up once | One process only |
+
+`NewSQLScheduleStore` keeps its claims in the `_neutron_schedules` table, which `EnsureSchema` creates. Once enqueued, the job is as durable as any other; an occurrence whose enqueue fails is logged and not retried.
+
+**Clock steps.** Claims assume clocks within a minute of each other (`scheduler.ClockTolerance`). The SQL store refuses a claim more than that ahead of the database's clock (`scheduler.ErrClockAhead`), so a replica whose clock runs fast logs and skips the occurrence instead of claiming it ahead of the others. If a claim in the store is already in the future, because a clock jumped ahead and was later corrected, the schedule does not wait for it: it carries on from the current time without back-filling, claiming under a second key (the id followed by `scheduler.ClockStepSuffix`), and the future occurrence does not run again. Of several occurrences claimed while a clock was ahead, only the latest is remembered, so an earlier one can run again when real time reaches it.
+
+**Ids.** A schedule's id is its key in the store. It defaults to the job type and the spec joined by a space. Scheduling the same id twice on one queue is an error; set a different one with `WithScheduleID`. Once a schedule's `ctx` is cancelled its id can be used again at once, and with the default store it starts with no history. Set an explicit id, too, to keep a schedule's history when you change its spec.
+
+## Scheduler Without a Database
+
+`neutronjobs/scheduler` runs recurring functions in the process, with the same cron rules:
+
+```go
+import "github.com/neutron-build/neutron/go/neutronjobs/scheduler"
+
+s := scheduler.New() // memory store; scheduler.WithStore(...) to choose another
+
+loc, _ := time.LoadLocation(user.TimeZone)
+err := s.Add("digest", scheduler.MustCron("0 8 * * MON-FRI", scheduler.InLocation(loc)),
+    func(ctx context.Context, occurrence time.Time) error {
+        return sendDigest(ctx, occurrence)
+    })
+
+err = s.Add("poll", scheduler.Every(5*time.Minute), poll)
+
+app := neutron.New(neutron.WithLifecycle(neutron.LifecycleHook{
+    Name: "scheduler", OnStart: s.Start, OnStop: s.Stop,
+}))
+```
+
+- `Cron(spec, opts...)` parses a spec as above. `InLocation(loc)` sets the zone from data (a user setting); a spec that also names a zone with `CRON_TZ=` is refused.
+- `Every(d)` is elapsed time aligned to the Unix epoch, so `Every(time.Hour)` fires on the hour in UTC and every process computes the same instants.
+- A `Schedule` is any type with `Next(time.Time) time.Time`. Rules cron cannot express, such as the last day of the month, plug in directly.
+- A function receives the scheduled instant, not the time it started, so a catch-up run knows which slot it fills.
+
+Entry options:
+
+| Option | Default | Meaning |
+|--------|---------|---------|
+| `WithCatchUp(scheduler.CatchUpNone)` | `CatchUpOnce` | Missed occurrences coalesce to the latest one; `CatchUpOnce` runs it once, `CatchUpNone` claims it without running it |
+| `WithMaxLateness(d)` | no limit | An occurrence more than `d` late is claimed but not run |
+| `AllowOverlap()` | skip | By default an occurrence that comes while the previous run is still going is skipped and logged |
+
+An entry with no stored history never back-fills: its first occurrence is the first one after it is loaded. The scheduler re-reads the wall clock at least every 30 seconds (`WithMaxWait`), so a host that sleeps or a clock that jumps cannot strand a timer, and a claim left in the future by a clock that ran ahead is handled as described under Clock steps above. A function that panics is recovered and logged with the entry's id, and `Stop` cancels the context of every running function.
+
+For work that must happen at least once, have the function enqueue a durable job; that is what `Queue.Schedule` does.
+
+## Shared Semantics
+
+The cron rules are part of the framework contract (§11 Recurring Schedules), and `contracts/schedule/golden.json` in the repository lists occurrences across daylight saving changes in several zones. The Go tests check every case. The TypeScript, Rust and Python schedulers do not match these rules everywhere yet; the contract's conformance table lists where they differ.

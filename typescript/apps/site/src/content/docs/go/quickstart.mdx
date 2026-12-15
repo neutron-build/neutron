@@ -60,12 +60,10 @@ func main() {
         neutron.WithLogger(logger),
         neutron.WithLifecycle(db.LifecycleHook()),
         neutron.WithOpenAPIInfo("My API", "1.0.0"),
-        neutron.WithMiddleware(
-            neutron.Logger(logger),
-            neutron.Recover(),
-            neutron.RequestID(),
-            neutron.Timeout(30 * time.Second),
-        ),
+        neutron.WithMiddleware(neutron.DefaultStack(neutron.DefaultStackConfig{
+            Logger:  logger,
+            Timeout: 30 * time.Second,
+        })...),
     )
 
     // Routes

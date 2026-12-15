@@ -99,12 +99,42 @@ Framework-code findings from the 2026-11-03 review (branch
   opt-in `allowedOrigins` (403 before `authorize`); README documents
   bearer-only behaviour when unset.
 
+## Cross-language follow-ups from Go streaming and scheduling (2026-12-14)
+
+**Owner** — each SDK's maintainers. **Status** — open; none started.
+
+The Go SDK gained Vixie-DST cron with claim-before-run stores
+(`go/neutronjobs/scheduler`), SSE framing, heartbeat and resume
+(`neutronrealtime.NewSSEHandler`), and streams that end when the graceful
+drain starts. `FRAMEWORK_CONTRACT.md` §5, §8, §10 and §11 now specify those
+behaviours, and §12 lists where each SDK stands. These are the gaps found by
+reading the other SDKs' source. File and line references are as of this
+entry; items marked *inferred* were read, not run.
+
+| ID | SDK | Gap | Evidence |
+|---|---|---|---|
+| F1 | TypeScript | Cron has no per-schedule time zone (`ScheduleOptions` has only `queue`) and no `@every`; schedules use process local time. A wall time skipped by a spring-forward fires one gap length later (02:30 in a one-hour gap fires at 03:30) instead of at the jump, so `0,30 2 * * *` fires twice that day. Should consume `contracts/schedule/golden.json`. | `typescript/packages/neutron-data/src/queue/index.ts` (`ScheduleOptions`), `queue/cron.ts`; `contracts/schedule/README.md` |
+| F2 | Rust | Cron is UTC-only, and day of month and day of week are ANDed where the contract ORs them when both are restricted. Missed minutes are lost, with no catch-up and no claim. `tokio::time::interval` keeps the default `MissedTickBehavior::Burst`, so after a stall several ticks can land in one minute and enqueue it twice (*inferred*). | `rust/crates/neutron-jobs/src/cron.rs` (`matches_epoch`, the `run` loop) |
+| F3 | Python | Cron matches `time.localtime()` with no zone and ANDs day of month and day of week. The scheduler is a single `pg_try_advisory_lock` leader: a replica that loses the election leaves `_scheduler_loop` and never retries, so the schedule stops for good if the leader dies. Missed minutes are lost. | `python/neutron/jobs/queue.py` (`_acquire_scheduler_lock`, `_scheduler_loop`, `_ScheduledJob.matches`) |
+| F4 | Python | `WebSocketHub` relays a client `message` action to the rest of the room, and joins any room the client names. There is no hook for routing inbound messages to app code, no per-room or per-message authorisation, and no Origin check (§5). | `python/neutron/realtime/websocket.py` (`_handle_connection`) |
+| F5 | Rust | SSE `event`, `id` and comment are written without refusing or stripping CR/LF, the field-injection class fixed in Go by `16a0e76b`. Data is split with `str::lines`, so a lone CR is not a line break. Field order (`event`, `data`, `id`, `retry`) and `name:value` without a space differ from the golden bytes (harmless to clients). The keep-alive comment is opt-in. | `rust/crates/neutron/src/sse.rs` (`to_sse_string`, `keep_alive`) |
+| F6 | Python | SSE `event` and `id` are written without checking for CR/LF, and data is split on LF only, so a CR in data is not handled. No heartbeat. | `python/neutron/realtime/sse.py` (`_format_sse_event`) |
+| F7 | Rust | The default server builder sets no HTTP/1 header-read timeout, so a client can hold a connection by sending headers slowly. | `rust/crates/neutron/src/app.rs` (server builder setup) |
+| F8 | TypeScript, Rust, Python | No signal to long-lived responses when the graceful drain starts (contract §8, long-lived responses): SSE streams and WebSockets hold the drain until its timeout. | — |
+| F9 | All | Job and schedule tables are in no contract. Go uses `_neutron_jobs` and `_neutron_schedules`; TypeScript uses `neutron_jobs` and `neutron_schedules`. Decide whether a job written by one SDK must be readable by another, as §9 decides for workflows. | `go/neutronjobs/queue.go`, `go/neutronjobs/schedule_store.go`, `typescript/packages/neutron-data/src/queue/postgres.ts` |
+| F10 | Zig | SSE data is split on LF only, `event` and `id` are not checked for CR/LF, and empty data writes no `data:` field, so an event with empty data is not dispatched. Found while writing §12; not in the original list. | `zig/src/layer2/sse.zig` (`formatEvent`) |
+
+Closing an item means the SDK passes the relevant golden file
+(`contracts/schedule/golden.json` or `contracts/streaming/sse-framing.json`)
+in its own test suite, or for F7–F9 a test of the behaviour, and its row in
+`FRAMEWORK_CONTRACT.md` §12 is updated.
+
 ## Resolved 2026-09-18 (round 5 — lease-scope closure + NU-01 compaction subset)
 
 Two work items from the observe backup session's upstream reports and the
 round-4 NU-01 note, closed the same day.
 
-### Lease-scope defects (the three 2026-09-18 teploy-observe reports, `Teploy/_internal/UPSTREAM_BUGS.md` newest entries)
+### Lease-scope defects (the three 2026-09-18 teploy-observe reports)
 
 All three root-caused on the exact stacks the live probes hit, each with a
 fail-before/pass-after regression test in
@@ -399,8 +429,8 @@ against a recorded decision.
 ## Reported by consumers, resolved (2026-09-18 — engine defects from the teploy-observe trust-close session)
 
 Two Nucleus engine defects filed 2026-09-18 from teploy-observe's F12/F19
-close-out (its private ledger is `Teploy/_internal/UPSTREAM_BUGS.md`, newest
-entries). Both root-caused by direct builds of named revisions; both now
+close-out (recorded in the consumer's own private upstream ledger). Both
+root-caused by direct builds of named revisions; both now
 carry lib-suite regression tests
 (`nucleus/src/executor/tests/test_upstream_teploy_2026_09_18.rs`).
 
@@ -469,9 +499,8 @@ carry lib-suite regression tests
 ## Reported by consumers (2026-09-17), both resolved
 
 Found by teploy-observe's live-engine verification during its 2026-09-17 audit
-close-out (its detailed upstream ledger is local to the Teploy umbrella,
-`Teploy/_internal/UPSTREAM_BUGS.md`); recorded here so Neutron sessions see
-them without that folder:
+close-out (its detailed upstream ledger is private to that project); recorded
+here so Neutron sessions see them without it:
 
 - **Migration-ledger TOCTOU** — concurrent `Migrate` callers race the
   `appliedVersions`→INSERT sequence and lose with `duplicate key ... (version)`

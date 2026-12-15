@@ -1,99 +1,220 @@
 ---
 title: Real-Time
-description: WebSocket hub and Server-Sent Events.
+description: WebSockets, Server-Sent Events, a hub with history, and Nucleus notifications.
 ---
 
-The `neutronrealtime` package provides room-based WebSocket broadcasting and SSE streaming.
+The `neutronrealtime` package provides a room-based hub, a WebSocket handler and a Server-Sent Events handler. Two subpackages are separate imports, so an app links their dependencies only if it uses them:
 
-## WebSocket Hub
+| Package | What it adds |
+|---------|--------------|
+| `neutronrealtime/coderws` | The WebSocket `Upgrader`, built on `github.com/coder/websocket` |
+| `neutronrealtime/nucleusbridge` | Nucleus LISTEN/NOTIFY into an SSE stream or a hub room |
 
-Room-based message broadcasting:
+## WebSockets
+
+`NewWebSocketHandler` upgrades a request and sends each client message to `OnMessage`. Nothing is relayed to other clients unless your code does it.
 
 ```go
-import "github.com/neutron-build/neutron/go/neutronrealtime"
+import (
+    "github.com/neutron-build/neutron/go/neutronrealtime"
+    "github.com/neutron-build/neutron/go/neutronrealtime/coderws"
+)
 
 hub := neutronrealtime.NewHub()
 
-// Mount WebSocket handler
-router.Handle("GET /ws/{room}",
-    neutronrealtime.WebSocketHandlerWithRoom(hub, "default", upgrader))
+ws := neutronrealtime.NewWebSocketHandler(neutronrealtime.WebSocketOptions{
+    Upgrader: coderws.Upgrader(coderws.Options{}), // 64 KiB read limit by default
+    Hub:      hub,
+    // Runs before the upgrade; return neutron.ErrForbidden(...) to refuse.
+    Room: func(r *http.Request) (string, error) { return r.PathValue("room"), nil },
+    OnMessage: func(r *http.Request, c *neutronrealtime.Conn, msg []byte) error {
+        // r is the upgrade request, so you can re-check authorisation here.
+        c.TrySend([]byte("ack")) // reply to this client only
+        return nil               // an error closes the connection with 1008
+    },
+})
+
+app.Router().Handle("GET /ws/{room}", ws)
 ```
 
-### Hub API
+| Option | Default | Meaning |
+|--------|---------|---------|
+| `Upgrader` | required | Performs the handshake (`coderws.Upgrader`, or your own) |
+| `Hub` | none | Registers each connection so `Broadcast` reaches it |
+| `Room` | none | Chooses the room per request; requires `Hub` |
+| `TrustedOrigins` | none | Browser origins allowed besides the request's own host |
+| `SendBuffer` | 256 | Per-connection queue; a full queue drops the message |
+| `WriteTimeout` | 10s | Bounds each write and each ping |
+| `PingInterval` | 30s | Pings for connections that support them; negative disables |
+| `OnConnect`, `OnMessage`, `OnClose` | none | Lifecycle callbacks; an error from the first two closes with 1008 |
+
+What the handler does for you:
+
+- **Origin check.** It refuses a cross-origin request with 403 problem+json before upgrading: the `Origin` host must equal the request's `Host`, or the origin must be in `TrustedOrigins`. Requests without `Origin` (non-browser clients) pass. `neutron.CrossOrigin` cannot do this, because an upgrade is a `GET`, so this check is the defence against cross-site WebSocket hijacking.
+- **Timeouts.** It stops any enclosing `neutron.Timeout`, because the connection is meant to outlive it.
+- **Graceful shutdown.** When the server starts its drain, it closes connections with status 1001 (going away), so clients reconnect to a live instance.
+- **Slow clients.** A full `SendBuffer` drops the message for that client and counts it in `Conn.Dropped()`, so a slow client never blocks a broadcast. Reply to one client with `Conn.TrySend`, which never blocks; writing to `Conn.Send` directly blocks when the buffer is full and panics once the connection has closed.
+- **Replies that must arrive.** `Conn.SendControl(ctx, msg)` queues on a separate control lane that the writer sends ahead of the `Send` backlog and never drops: use it for acknowledgements, refusals and "you missed N messages" notices. When its few slots are full it waits for `ctx`, or returns `ErrConnClosed` once the connection ends.
+- **Closing with a code.** `Conn.CloseWith(code, reason)` closes from any goroutine with a chosen status code, such as 1008 when a session is revoked, or 4000–4999 for your own codes. Before a close requested this way or by an `OnMessage` error, the writer sends what is already queued (control lane, then `Send`, within `WriteTimeout`), so a reply queued just before the close arrives ahead of the close frame.
+
+`WebSocketHandler(hub, upgrader)` and `WebSocketHandlerWithRoom(hub, room, upgrader)` are chat-style relays built on the same handler: every client message is rebroadcast to the hub or room, sender included.
+
+### Behind a proxy
+
+The Origin check compares the browser's `Origin` with the `Host` the server receives. A reverse proxy that rewrites `Host` to the upstream's address (nginx's default `proxy_pass` behaviour, for example) makes every browser request look cross-origin, and it is refused with 403. Either have the proxy pass the original host through (`proxy_set_header Host $host;`) or list the public origin in `TrustedOrigins`.
+
+`WebSocketHandler` and `WebSocketHandlerWithRoom` make the same check since Go v0.5.0 and take no options. To list a trusted origin, move to `NewWebSocketHandler` and keep the relay in `OnMessage`:
 
 ```go
-// Connection management
+ws := neutronrealtime.NewWebSocketHandler(neutronrealtime.WebSocketOptions{
+    Upgrader:       coderws.Upgrader(coderws.Options{}),
+    Hub:            hub,
+    Room:           func(*http.Request) (string, error) { return "lobby", nil }, // WebSocketHandlerWithRoom
+    TrustedOrigins: []string{"https://app.example.com"},
+    OnMessage: func(_ *http.Request, _ *neutronrealtime.Conn, msg []byte) error {
+        hub.Broadcast("lobby", msg) // hub.BroadcastAll(msg) for WebSocketHandler
+        return nil
+    },
+})
+```
+
+## Hub
+
+```go
 hub.Register(conn)
 hub.Unregister(conn)
 
-// Room operations
 hub.Subscribe("chatroom", conn)
 hub.Unsubscribe("chatroom", conn)
 
-// Broadcasting
-hub.Broadcast("chatroom", []byte("hello"))   // To room
-hub.BroadcastAll([]byte("announcement"))     // To all
+hub.Broadcast("chatroom", []byte("hello")) // to one room
+hub.BroadcastAll([]byte("announcement"))   // to every connection
 ```
 
-### Connection
+### History and cursors
 
-Each connection has a buffered send channel:
+With `WithHistory(n)` the hub keeps the last `n` messages of every room. `Publish` gives each message the room's next position, a `Cursor` with an `Epoch` and a sequence number `Seq`, and calls your encode function to build its bytes, so the wire format stays yours. Every subscriber receives a room's messages in sequence order, however many goroutines publish.
 
 ```go
-type Conn struct {
-    ID   string          // Unique connection ID
-    Send chan []byte      // Buffered (256)
-}
+hub := neutronrealtime.NewHub(neutronrealtime.WithHistory(256))
+
+pos := hub.Publish("lobby", func(pos neutronrealtime.Cursor) []byte {
+    b, _ := json.Marshal(ChatMessage{ID: pos.String(), Text: text}) // "epoch:seq"
+    return b
+})
+
+// A reconnecting client whose last message was at the cursor `after`:
+replay, complete := hub.SubscribeFrom("lobby", conn, after)
 ```
+
+`SubscribeFrom` subscribes and returns what the client missed, atomically, so replay followed by live delivery has no gap and no duplicate. `complete` is false when that cannot be proven: the messages have left the ring, or `after` belongs to another incarnation of the room. Tell the client to reload its state in that case.
+
+Sequence numbers restart at 1 after a restart and after `DropRoom`, and each replica numbers its own rooms, so a bare number could name different messages. The epoch is random for each incarnation of a room, and a cursor with another epoch is never resumed from. `hub.Latest(room)` returns the current cursor, for a client that loads the room's state from your database and resumes from there. A room with history outlives its last member until `DropRoom`. `Broadcast` and `BroadcastAll` stay unsequenced and are not recorded.
 
 ## Server-Sent Events
 
+`NewSSEHandler` writes the stream headers and calls your function with an `SSEStream`:
+
 ```go
-router.Handle("GET /events", neutronrealtime.SSEHandler(
-    func(ctx interface{ Done() <-chan struct{} }, send func(string, []byte) error) error {
+app.Router().Handle("GET /events", neutronrealtime.NewSSEHandler(
+    neutronrealtime.SSEOptions{},
+    func(ctx context.Context, s *neutronrealtime.SSEStream) error {
         ticker := time.NewTicker(time.Second)
         defer ticker.Stop()
-
         for {
             select {
-            case <-ctx.Done():
+            case <-ctx.Done(): // client gone, a write failed, or the drain started
                 return nil
             case t := <-ticker.C:
-                send("tick", []byte(t.Format(time.RFC3339)))
+                err := s.Send(neutronrealtime.Event{Name: "tick", Data: []byte(t.Format(time.RFC3339))})
+                if err != nil {
+                    return err
+                }
             }
         }
     },
 ))
 ```
 
-## Chat Example
+- `Send(Event{ID, Name, Data, Retry})` is safe from several goroutines and writes and flushes each event whole. Each line of `Data` becomes its own `data:` field, and a line break in `ID` or `Name` is refused, so a payload cannot inject fields.
+- `SSEOptions.Heartbeat` (default 15s) writes a `: ping` comment on an idle stream, so proxies keep it open.
+- The stream is not cut by the server's `WriteTimeout` and stops any enclosing `Timeout`. Each write has its own rolling deadline, `SSEOptions.WriteTimeout` (default 30s), so a client that stops reading still frees the handler.
+- `ctx` is cancelled when the graceful drain starts, so the browser reconnects to a live instance.
+
+`SSEHandler`, the older callback form, still works and writes the same bytes, but it is deprecated in favour of `NewSSEHandler`.
+
+### Resumable streams
+
+Use the hub's cursor, `"epoch:seq"`, as the event ID. The browser sends the last one back in the `Last-Event-ID` header when it reconnects, and `SSEStream.LastEventID()` returns it:
 
 ```go
-// POST /messages — send and broadcast
-neutron.Post(api, "/messages", func(ctx context.Context, input SendInput) (Message, error) {
-    msg, err := nucleus.QueryOne[Message](ctx, db.SQL(),
-        "INSERT INTO messages (room, user_id, body) VALUES ($1, $2, $3) RETURNING *",
-        input.Room, userID, input.Body)
+func roomEvents(hub *neutronrealtime.Hub, room string) func(context.Context, *neutronrealtime.SSEStream) error {
+    return func(ctx context.Context, s *neutronrealtime.SSEStream) error {
+        // Empty is a first connection. Anything that does not parse cannot
+        // be placed in the room's history, so the client resets.
+        after, err := neutronrealtime.ParseCursor(s.LastEventID())
+        malformed := err != nil
 
-    // Broadcast to WebSocket clients
-    data, _ := json.Marshal(msg)
-    hub.Broadcast(input.Room, data)
+        c := neutronrealtime.NewConn(newID(), 64)
+        hub.Register(c)
+        defer hub.Unregister(c)
 
-    return msg, nil
-})
+        replay, complete := hub.SubscribeFrom(room, c, after)
+        if !complete || malformed {
+            if err := s.Send(neutronrealtime.Event{Name: "reset"}); err != nil {
+                return err
+            }
+        }
+        for _, m := range replay {
+            if err := s.Send(neutronrealtime.Event{ID: m.Cursor().String(), Data: m.Data}); err != nil {
+                return err
+            }
+        }
+        // ...then forward c.Send until ctx is done, with each message's cursor as its ID.
+        return nil
+    }
+}
 ```
+
+The complete version is `Example_resumableSSE` in `go/neutronrealtime/example_sse_test.go`. Behind a load balancer each instance's hub gives its rooms their own epochs, so an ID from another instance, or from before a restart, gets `event: reset` rather than a replay of unrelated messages. `go/examples/realtime-chat` runs this across several instances.
+
+## Nucleus Notifications
+
+`nucleusbridge` forwards LISTEN/NOTIFY to the realtime types:
+
+```go
+import "github.com/neutron-build/neutron/go/neutronrealtime/nucleusbridge"
+
+// Each notification on "orders" becomes one SSE event named "orders"
+// with data {"channel": ..., "payload": ...}.
+app.Router().Handle("GET /orders/events", neutronrealtime.NewSSEHandler(
+    neutronrealtime.SSEOptions{}, nucleusbridge.SSE(db, "orders")))
+
+// Broadcast each notification's payload to a hub room until ctx ends.
+go nucleusbridge.ToHub(ctx, db, "orders", hub, "orders")
+```
+
+`nucleusbridge.SSE` holds one pooled connection per open stream. `ToHub` uses `Broadcast`, so its messages are not sequenced; for history, call `hub.Publish` from your own `Listen` callback. They replace `neutronrealtime.NucleusStream` and `NucleusHubBridge`, which are deprecated and planned for removal in v0.6.0.
+
+If the listening connection fails, `ToHub` listens again on a fresh one, backing off from 100ms to 30s (`nucleusbridge.WithBackoff`, `nucleusbridge.WithOnError`); notifications sent in the gap are lost, as LISTEN/NOTIFY does not buffer. `SSE` and `Listen` do not reconnect: they return. A server `idle_session_timeout` counts a connection waiting on LISTEN as idle, so it ends those streams on quiet channels; set it above your longest quiet period, or to 0.
 
 ## Multi-Instance Sync
 
-Use Nucleus LISTEN/NOTIFY to sync across multiple server instances:
+Send every message through NOTIFY and let each instance, the sender included, deliver it to its own hub. LISTEN takes one exact channel name (no wildcards), so put the room in the payload:
 
 ```go
-// Instance A: broadcast via NOTIFY
-db.Notify(ctx, "chat:general", messageJSON)
-
-// Instance B: listen and forward to local hub
-db.Listen(ctx, "chat:*", func(channel, payload string) {
-    room := strings.TrimPrefix(channel, "chat:")
-    hub.Broadcast(room, []byte(payload))
+// Every instance: forward the "chat" channel to the local hub.
+go db.Listen(ctx, "chat", func(n nucleus.Notification) {
+    var m ChatMessage
+    if err := json.Unmarshal([]byte(n.Payload), &m); err != nil {
+        return
+    }
+    hub.Broadcast(m.Room, []byte(n.Payload))
 })
+
+// Sending a message: persist it, then notify all instances.
+data, _ := json.Marshal(msg)
+err := db.Notify(ctx, "chat", string(data))
 ```
+
+`Listen` holds a dedicated connection and blocks until `ctx` is cancelled.

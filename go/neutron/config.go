@@ -17,11 +17,20 @@ type Config struct {
 }
 
 // ServerConfig holds HTTP server settings.
+//
+// ReadTimeout and WriteTimeout bound the whole request and the whole response.
+// A route whose response may legitimately outlive them (a download, an upload,
+// an SSE stream) opts out with the LongLived middleware rather than raising
+// them for every route. ReadHeaderTimeout and IdleTimeout map to the
+// http.Server fields of the same name; zero falls back to ReadTimeout, as in
+// net/http, so a config written before they existed behaves as it did.
 type ServerConfig struct {
-	Addr            string        `env:"ADDR" default:":8080"`
-	ReadTimeout     time.Duration `env:"READ_TIMEOUT" default:"5s"`
-	WriteTimeout    time.Duration `env:"WRITE_TIMEOUT" default:"10s"`
-	ShutdownTimeout time.Duration `env:"SHUTDOWN_TIMEOUT" default:"30s"`
+	Addr              string        `env:"ADDR" default:":8080"`
+	ReadTimeout       time.Duration `env:"READ_TIMEOUT" default:"5s"`
+	ReadHeaderTimeout time.Duration `env:"READ_HEADER_TIMEOUT" default:"5s"`
+	WriteTimeout      time.Duration `env:"WRITE_TIMEOUT" default:"10s"`
+	IdleTimeout       time.Duration `env:"IDLE_TIMEOUT" default:"120s"`
+	ShutdownTimeout   time.Duration `env:"SHUTDOWN_TIMEOUT" default:"30s"`
 }
 
 // DatabaseConfig holds database connection settings.

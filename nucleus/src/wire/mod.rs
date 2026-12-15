@@ -6163,13 +6163,34 @@ fn unescape_copy_text(s: &str) -> String {
 ///
 /// This is otherwise a faithful copy of the upstream loop (0.36.3,
 /// `src/tokio/server.rs:522-596`). Keep it that way: the only intended
-/// differences are the `Terminate` arm and containing a decoder panic (see
-/// the loop).
+/// differences are the `Terminate` arm, containing a decoder panic (see
+/// the loop), and the optional idle-session timeout of
+/// [`process_socket_with_idle_timeout`].
 #[cfg(feature = "server")]
 pub async fn process_socket_closing_on_terminate<H>(
     tcp_socket: tokio::net::TcpStream,
     tls_acceptor: Option<pgwire::tokio::TlsAcceptor>,
     handlers: H,
+) -> Result<(), std::io::Error>
+where
+    H: pgwire::api::PgWireServerHandlers,
+{
+    process_socket_with_idle_timeout(tcp_socket, tls_acceptor, handlers, None).await
+}
+
+/// [`process_socket_closing_on_terminate`] with an idle-session timeout
+/// (`server.idle_timeout_secs`): once startup is done, a client that sends no
+/// message for `idle_timeout` gets `FATAL 57P05` and the socket is closed,
+/// as PostgreSQL does for `idle_session_timeout`. The clock runs only while
+/// the loop waits for the next message, so a long-running statement is never
+/// idle, and not while a `COPY FROM STDIN` waits for its `CopyData`, which
+/// PostgreSQL does not time out either. `None` disables it.
+#[cfg(feature = "server")]
+pub async fn process_socket_with_idle_timeout<H>(
+    tcp_socket: tokio::net::TcpStream,
+    tls_acceptor: Option<pgwire::tokio::TlsAcceptor>,
+    handlers: H,
+    idle_timeout: Option<std::time::Duration>,
 ) -> Result<(), std::io::Error>
 where
     H: pgwire::api::PgWireServerHandlers,
@@ -6218,11 +6239,27 @@ where
             PgWireConnectionState::AwaitingStartup
                 | PgWireConnectionState::AuthenticationInProgress
         );
+        // A COPY FROM STDIN waiting for the client's data is not idle.
+        let in_copy_in = matches!(socket.state(), PgWireConnectionState::CopyInProgress(_));
         let next = std::panic::AssertUnwindSafe(socket.next()).catch_unwind();
         let next = if in_startup {
             tokio::select! {
                 _ = &mut startup_timeout => Ok(None),
                 msg = next => msg,
+            }
+        } else if let Some(idle) = idle_timeout.filter(|_| !in_copy_in) {
+            match tokio::time::timeout(idle, next).await {
+                Ok(msg) => msg,
+                Err(_) => {
+                    send_fatal_and_close(
+                        socket,
+                        "57P05",
+                        "terminating connection due to idle-session timeout",
+                        FATAL_SEND_TIMEOUT,
+                    )
+                    .await;
+                    return Ok(());
+                }
             }
         } else {
             next.await
@@ -6230,17 +6267,13 @@ where
         let msg = match next {
             Ok(msg) => msg,
             Err(_) => {
-                let err = ErrorInfo::new(
-                    "FATAL".to_owned(),
-                    "08P01".to_owned(),
-                    "invalid frontend message format".to_owned(),
-                );
-                let _ = socket
-                    .send(pgwire::messages::PgWireBackendMessage::ErrorResponse(
-                        err.into(),
-                    ))
-                    .await;
-                let _ = socket.close().await;
+                send_fatal_and_close(
+                    socket,
+                    "08P01",
+                    "invalid frontend message format",
+                    FATAL_SEND_TIMEOUT,
+                )
+                .await;
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     "malformed frontend message (pgwire decoder panicked)",
@@ -6281,6 +6314,37 @@ where
         }
     }
     Ok(())
+}
+
+/// How long the connection loop waits to deliver a FATAL error and close the
+/// socket before it drops the connection anyway. A client that has stopped
+/// reading (a full send buffer) would otherwise hold the task, and its
+/// connection slot, for as long as the idle-session timeout meant to free it.
+#[cfg(feature = "server")]
+const FATAL_SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Send `FATAL <code> <message>` and close, giving up after `limit`. The
+/// caller drops the socket either way.
+#[cfg(feature = "server")]
+async fn send_fatal_and_close<S>(
+    socket: &mut S,
+    code: &str,
+    message: &str,
+    limit: std::time::Duration,
+) where
+    S: futures::Sink<pgwire::messages::PgWireBackendMessage> + Unpin,
+{
+    use futures::SinkExt;
+    let err = ErrorInfo::new("FATAL".to_owned(), code.to_owned(), message.to_owned());
+    let _ = tokio::time::timeout(limit, async {
+        let _ = socket
+            .send(pgwire::messages::PgWireBackendMessage::ErrorResponse(
+                err.into(),
+            ))
+            .await;
+        let _ = socket.close().await;
+    })
+    .await;
 }
 
 /// Entry points for the cargo-fuzz crate (`fuzz/`): Nucleus's own handling of
@@ -6381,6 +6445,60 @@ mod tests {
     // 3.14/3.14159 here are arbitrary test fixtures, not PI approximations.
     #![allow(clippy::approx_constant)]
     use super::*;
+
+    /// A client that never reads: the sink is never ready to take a message.
+    #[cfg(feature = "server")]
+    struct StalledSink;
+
+    #[cfg(feature = "server")]
+    impl futures::Sink<pgwire::messages::PgWireBackendMessage> for StalledSink {
+        type Error = std::io::Error;
+        fn poll_ready(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Pending
+        }
+        fn start_send(
+            self: std::pin::Pin<&mut Self>,
+            _: pgwire::messages::PgWireBackendMessage,
+        ) -> Result<(), Self::Error> {
+            Ok(())
+        }
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Pending
+        }
+        fn poll_close(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Pending
+        }
+    }
+
+    /// Sending the idle-session FATAL to a client that has stopped reading
+    /// gives up after the limit, so the connection task ends and frees its
+    /// slot. The send used to be awaited without a bound.
+    #[cfg(feature = "server")]
+    #[tokio::test]
+    async fn fatal_send_to_a_stalled_client_is_bounded() {
+        let start = std::time::Instant::now();
+        let done = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            send_fatal_and_close(
+                &mut StalledSink,
+                "57P05",
+                "terminating connection due to idle-session timeout",
+                std::time::Duration::from_millis(100),
+            ),
+        )
+        .await;
+        assert!(done.is_ok(), "send_fatal_and_close did not give up");
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
+    }
 
     #[test]
     fn large_object_detector_is_byte_safe_for_unicode() {

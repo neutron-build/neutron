@@ -42,6 +42,13 @@ func Register[In, Out any](r *Router, method, pattern string, h HandlerFunc[In, 
 
 	emptyType := reflect.TypeOf(Empty{})
 
+	// In a neutron_novalidate build this panics if the input type declares
+	// validate tags, so the route is refused at registration instead of
+	// silently accepting input it would otherwise reject. No-op by default.
+	if inType != nil && inType != emptyType {
+		checkValidateTags(inType)
+	}
+
 	handler := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		// File headers are valid for the handler's lifetime. Clean up on every
 		// exit, including refusal of a form already parsed by middleware.

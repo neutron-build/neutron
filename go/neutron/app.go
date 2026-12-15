@@ -121,8 +121,15 @@ func New(opts ...Option) *App {
 		router:    newRouter(),
 		lifecycle: newLifecycle(logger),
 		logger:    logger,
-		config:    &Config{Server: ServerConfig{Addr: ":8080", ReadTimeout: 5 * time.Second, WriteTimeout: 10 * time.Second, ShutdownTimeout: 30 * time.Second}},
-		oaInfo:    OpenAPIInfo{Title: "Neutron API", Version: "1.0.0"},
+		config: &Config{Server: ServerConfig{
+			Addr:              ":8080",
+			ReadTimeout:       5 * time.Second,
+			ReadHeaderTimeout: 5 * time.Second,
+			WriteTimeout:      10 * time.Second,
+			IdleTimeout:       120 * time.Second,
+			ShutdownTimeout:   30 * time.Second,
+		}},
+		oaInfo: OpenAPIInfo{Title: "Neutron API", Version: "1.0.0"},
 	}
 	for _, o := range opts {
 		o(a)
@@ -233,7 +240,27 @@ func (a *App) Handler() http.Handler {
 // from NEUTRON_HOST and NEUTRON_PORT (contract §6), each falling back to the
 // corresponding part of the configured Server.Addr (default ":8080" — all
 // interfaces, port 8080). An invalid NEUTRON_PORT is an error.
+//
+// When the drain starts, every request context's ShutdownSignal fires, so
+// streaming responses end promptly instead of holding the drain for the whole
+// ShutdownTimeout; ordinary in-flight requests still finish normally. Run
+// then waits, within the same ShutdownTimeout, for handlers that called
+// HoldDrain (the neutronrealtime WebSocket and SSE handlers do), which
+// http.Server.Shutdown does not track once they hijack the connection.
 func (a *App) Run(addr string) error {
+	return a.run(addr, runHooks{})
+}
+
+// runHooks lets tests drive run without real OS signals or a fixed port.
+type runHooks struct {
+	// signals replaces signal.Notify: it returns the channel that starts the
+	// drain and a function that releases it.
+	signals func() (<-chan os.Signal, func())
+	// listening is called with the bound address once the server accepts.
+	listening func(net.Addr)
+}
+
+func (a *App) run(addr string, hooks runHooks) error {
 	addr, err := a.listenAddr(addr)
 	if err != nil {
 		return err
@@ -247,30 +274,58 @@ func (a *App) Run(addr string) error {
 		return err
 	}
 
-	srv := &http.Server{
-		Addr:         addr,
-		Handler:      a.Handler(),
-		ReadTimeout:  a.config.Server.ReadTimeout,
-		WriteTimeout: a.config.Server.WriteTimeout,
+	srv := a.newServer(addr)
+
+	// H1: Server.Shutdown neither cancels request contexts nor tracks hijacked
+	// connections, so streams would hold the drain for the full timeout and
+	// WebSocket handlers would still be closing when Run returned. Every
+	// request context carries the drain: its ShutdownSignal closes when the
+	// drain starts, and HoldDrain registers the handlers Run waits for.
+	drain := NewDrain()
+	srv.BaseContext = func(net.Listener) context.Context {
+		return drain.Context(context.Background())
+	}
+	srv.RegisterOnShutdown(drain.Start)
+
+	a.logger.Info("server starting", "addr", addr)
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		// GO-11: a bind/listen failure must still stop the hooks that
+		// started successfully, or their resources leak on startup exit.
+		if stopErr := a.lifecycle.stopWithBudget(ctx); stopErr != nil {
+			a.logger.Error("lifecycle shutdown error", "error", stopErr)
+			return errors.Join(err, stopErr)
+		}
+		return err
+	}
+	if hooks.listening != nil {
+		hooks.listening(ln.Addr())
 	}
 
 	// Graceful shutdown
 	errCh := make(chan error, 1)
 	go func() {
-		a.logger.Info("server starting", "addr", addr)
-		errCh <- srv.ListenAndServe()
+		errCh <- srv.Serve(ln)
 	}()
 
-	quit := make(chan os.Signal, 1)
-	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
+	var quit <-chan os.Signal
+	if hooks.signals != nil {
+		var release func()
+		quit, release = hooks.signals()
+		defer release()
+	} else {
+		ch := make(chan os.Signal, 1)
+		signal.Notify(ch, syscall.SIGINT, syscall.SIGTERM)
+		defer signal.Stop(ch)
+		quit = ch
+	}
 
 	select {
 	case sig := <-quit:
 		a.logger.Info("shutdown signal received", "signal", sig.String())
 	case err := <-errCh:
 		if err != http.ErrServerClosed {
-			// GO-11: a bind/listen failure must still stop the hooks that
-			// started successfully, or their resources leak on startup exit.
+			// GO-11: a serve failure must still stop the hooks that started.
 			if stopErr := a.lifecycle.stopWithBudget(ctx); stopErr != nil {
 				a.logger.Error("lifecycle shutdown error", "error", stopErr)
 				return errors.Join(err, stopErr)
@@ -291,6 +346,12 @@ func (a *App) Run(addr string) error {
 		a.logger.Error("server shutdown error", "error", err)
 		srv.Close()
 	}
+	// Shutdown does not wait for hijacked connections: wait for the
+	// WebSocket handlers to send their close frames and run OnClose.
+	if err := drain.Wait(shutdownCtx); err != nil {
+		a.logger.Error("long-lived handlers still running at shutdown timeout",
+			"handlers", drain.Held(), "error", err)
+	}
 
 	// Stop lifecycle hooks in reverse order
 	if err := a.lifecycle.stopWithBudget(shutdownCtx); err != nil {
@@ -300,6 +361,20 @@ func (a *App) Run(addr string) error {
 
 	a.logger.Info("server stopped")
 	return nil
+}
+
+// newServer builds the http.Server Run serves with, from the configuration.
+// A zero ReadHeaderTimeout or IdleTimeout is passed through, so net/http
+// falls back to ReadTimeout exactly as before those fields existed.
+func (a *App) newServer(addr string) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           a.Handler(),
+		ReadTimeout:       a.config.Server.ReadTimeout,
+		ReadHeaderTimeout: a.config.Server.ReadHeaderTimeout,
+		WriteTimeout:      a.config.Server.WriteTimeout,
+		IdleTimeout:       a.config.Server.IdleTimeout,
+	}
 }
 
 // listenAddr resolves the address Run listens on. An explicit addr always

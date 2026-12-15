@@ -13,10 +13,16 @@ on:
     branches: [main]
     paths:
       - "go/**"
+      # Golden fixtures the Go tests read (TestCronGolden, TestSSEFramingGolden).
+      - "contracts/schedule/**"
+      - "contracts/streaming/**"
       - ".github/workflows/go.yml"
   pull_request:
     paths:
       - "go/**"
+      # Golden fixtures the Go tests read (TestCronGolden, TestSSEFramingGolden).
+      - "contracts/schedule/**"
+      - "contracts/streaming/**"
       - ".github/workflows/go.yml"
   workflow_dispatch:
 
@@ -65,6 +71,21 @@ jobs:
       # that a serial test run cannot see.
       - name: Test
         run: go test -race ./...
+        working-directory: go
+
+      # The neutron_novalidate build tag compiles go-playground/validator out
+      # of the `neutron` package and refuses typed routes that still declare
+      # validate tags. Test that build too, and that the validator really is
+      # gone from its dependency graph.
+      - name: Test without the validator (-tags neutron_novalidate)
+        run: |
+          set -euo pipefail
+          go vet -tags neutron_novalidate ./neutron/...
+          go test -race -tags neutron_novalidate ./neutron/...
+          if go list -deps -tags neutron_novalidate ./neutron | grep -q go-playground/validator; then
+            echo "neutron_novalidate build still links go-playground/validator"
+            exit 1
+          fi
         working-directory: go
 
       # A `go test ./...` that matches no packages exits 0. Assert the suite

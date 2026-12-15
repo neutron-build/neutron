@@ -2,6 +2,26 @@
 
 All notable changes to this project are documented in this file.
 
+## [Unreleased]
+
+core 0.5.8 (not yet published).
+
+### Fixed
+
+- **core: builds are reproducible with `SOURCE_DATE_EPOCH`.** Every
+  adapter's `.neutron-adapter-<name>.json`, the static adapter's
+  `.neutron-static-policy.json` and the content manifest stamped
+  `generatedAt` with the build clock, so no two builds of the same sources
+  were byte-identical. When `SOURCE_DATE_EPOCH` is set they use that time
+  instead. A value that is not a non-negative integer number of seconds fails
+  the build. Unset or empty, the clock is used as before. `buildRssFeed`'s
+  `<lastBuildDate>` follows the same rule, so a feed prerendered at build time
+  is reproducible too.
+- **core: precompressed `.gz` files are the same on every build host.** zlib
+  writes the host's OS byte into the gzip header (3 on Linux, 19 on macOS).
+  It is now always 3, so the same input gives the same `.gz` bytes on any
+  machine.
+
 ## 2026-12-08 (core 0.5.7, cli 0.5.7)
 
 ### Added

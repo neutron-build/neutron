@@ -235,6 +235,7 @@ export const docsNavigation = [
       { label: "Middleware", link: "/docs/go/middleware" },
       { label: "Database", link: "/docs/go/database" },
       { label: "Real-Time", link: "/docs/go/realtime" },
+      { label: "Jobs & Schedules", link: "/docs/go/jobs" },
       { label: "Authentication", link: "/docs/go/authentication" },
       { label: "Deployment", link: "/docs/go/deployment" },
     ],

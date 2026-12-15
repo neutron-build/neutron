@@ -15,7 +15,11 @@ falls back to its default.
 | `host` | `String` | `"127.0.0.1"` | `NUCLEUS_SERVER_HOST` | - |
 | `port` | `u16` | `5432` | `NUCLEUS_SERVER_PORT` | - |
 | `max_connections` | `usize` | `100` | `NUCLEUS_SERVER_MAX_CONNECTIONS` | - |
-| `idle_timeout_secs` | `u64` | `300` | `NUCLEUS_SERVER_IDLE_TIMEOUT_SECS` | - |
+| `idle_timeout_secs` | `u64` | `0` | `NUCLEUS_SERVER_IDLE_TIMEOUT_SECS` | Seconds a client session may wait without sending any message before the server ends it with `FATAL 57P05`, like PostgreSQL's `idle_session_timeout`. Counted from the end of the previous message's processing, so a long-running query is not idle, nor is a `COPY FROM STDIN` waiting for its data; an idle session inside a transaction is ended too and its transaction rolled back. 0 disables it (the default): client pools keep healthy idle connections open, and closing them would only make the pool reconnect. SQL connections only. |
+| `tcp_keepalives_idle_secs` | `u64` | `60` | `NUCLEUS_SERVER_TCP_KEEPALIVES_IDLE_SECS` | Seconds a client connection may be silent before the kernel sends the first TCP keepalive probe (`TCP_KEEPIDLE`, PostgreSQL's `tcp_keepalives_idle`). `SO_KEEPALIVE` is always on for client connections (SQL, RESP and S3); 0 keeps the OS default (about 2 hours on Linux). With the defaults a dead peer is detected in about 2 minutes, which releases its connection slot. |
+| `tcp_keepalives_interval_secs` | `u64` | `10` | `NUCLEUS_SERVER_TCP_KEEPALIVES_INTERVAL_SECS` | Seconds between unanswered TCP keepalive probes (`TCP_KEEPINTVL`, PostgreSQL's `tcp_keepalives_interval`). 0 keeps the OS default. |
+| `tcp_keepalives_count` | `u32` | `6` | `NUCLEUS_SERVER_TCP_KEEPALIVES_COUNT` | Unanswered TCP keepalive probes before the connection is considered dead (`TCP_KEEPCNT`, PostgreSQL's `tcp_keepalives_count`). 0 keeps the OS default. |
+| `tcp_user_timeout_ms` | `u64` | `0` | `NUCLEUS_SERVER_TCP_USER_TIMEOUT_MS` | Milliseconds transmitted data may stay unacknowledged before the connection is closed (`TCP_USER_TIMEOUT`, PostgreSQL's `tcp_user_timeout`). Linux only; ignored elsewhere. 0 keeps the OS default. |
 | `max_memory_mb` | `usize` | `512` | `NUCLEUS_MAX_MEMORY_MB` | Global memory limit in MB. All subsystems (buffer pool, cache, KV, FTS, columnar) share this budget. 0 means no limit. |
 | `idle_in_transaction_timeout_secs` | `u64` | `0` | `-` | Seconds a transaction may sit open with no activity before the server rolls it back, releasing its MVCC snapshot so GC can advance (T1.3). Mirrors Postgres `idle_in_transaction_session_timeout`. 0 disables it (the default) — an abandoned `BEGIN` otherwise pins the GC watermark forever and grows the database without bound. |
 | `query_memory_percent` | `usize` | `75` | `-` | Percent of `max_memory_mb` a single query's working set may reserve.  These were the same number, which made the query budget useless as a guard: one query could reserve the entire RSS cap, so the working-set limit could never fire BEFORE the RSS watchdog did. Keeping it below 100 means an oversized query gets a clean 53200 naming the query, while the rest of the server keeps serving. |
@@ -147,10 +151,11 @@ probe hooks, not supported configuration.
 | `NUCLEUS_CACHE_ORACLE_ITERS` | `src/executor/tests/test_cache_coherence.rs` |
 | `NUCLEUS_CLUSTER_LISTEN` | `src/main.rs` |
 | `NUCLEUS_CLUSTER_TOKEN` | `src/main.rs` |
-| `NUCLEUS_CRASHPOINT` | `src/storage/crashpoint.rs` |
-| `NUCLEUS_CRASHPOINT_HIT` | `src/bin/probe_crossmodel_atomicity.rs` |
-| `NUCLEUS_CRASHPOINT_SKIP` | `src/storage/crashpoint.rs` |
-| `NUCLEUS_DISABLE_QUERY_CACHE` | `src/executor/mod.rs` |
+| `NUCLEUS_CRASHPOINT` | `src/bin/probe_crash_points.rs` |
+| `NUCLEUS_CRASHPOINT_HIT` | `src/bin/probe_crash_points.rs` |
+| `NUCLEUS_CRASHPOINT_SKIP` | `src/bin/probe_crash_points.rs` |
+| `NUCLEUS_DIRECTORY_REPAIR_ACCEPT_LOSS` | `src/storage/disk_engine.rs` |
+| `NUCLEUS_DISABLE_QUERY_CACHE` | `src/bin/compete.rs` |
 | `NUCLEUS_DISK_CHECK_INTERVAL_SECS` | `src/config/mod.rs` |
 | `NUCLEUS_DISK_MIN_FREE_MB` | `src/config/mod.rs` |
 | `NUCLEUS_DISK_READONLY_FREE_PCT` | `src/config/mod.rs` |
@@ -165,14 +170,14 @@ probe hooks, not supported configuration.
 | `NUCLEUS_INTERNAL_TLS_CERT` | `src/main.rs` |
 | `NUCLEUS_INTERNAL_TLS_KEY` | `src/main.rs` |
 | `NUCLEUS_INTERNAL_TLS_SERVER_NAME` | `src/main.rs` |
-| `NUCLEUS_IOFAULT` | `src/storage/crashpoint.rs` |
-| `NUCLEUS_IOFAULT_KIND` | `src/storage/crashpoint.rs` |
-| `NUCLEUS_IOFAULT_SKIP` | `src/storage/crashpoint.rs` |
+| `NUCLEUS_IOFAULT` | `src/wire/mod.rs` |
+| `NUCLEUS_IOFAULT_KIND` | `src/wire/mod.rs` |
+| `NUCLEUS_IOFAULT_SKIP` | `src/wire/mod.rs` |
 | `NUCLEUS_KV_MAX_HOT_MB` | `src/kv/mod.rs` |
 | `NUCLEUS_LIMITS_MAX_AUTH_FAILURE_ENTRIES` | `src/config/mod.rs` |
+| `NUCLEUS_LIMITS_MAX_CURSORS_PER_SESSION` | `src/config/mod.rs` |
 | `NUCLEUS_LIMITS_MAX_CURSOR_BYTES` | `src/config/mod.rs` |
 | `NUCLEUS_LIMITS_MAX_CURSOR_ROWS` | `src/config/mod.rs` |
-| `NUCLEUS_LIMITS_MAX_CURSORS_PER_SESSION` | `src/config/mod.rs` |
 | `NUCLEUS_LIMITS_MAX_LARGE_OBJECTS_PER_SESSION` | `src/config/mod.rs` |
 | `NUCLEUS_LIMITS_MAX_LISTEN_CHANNELS_PER_SESSION` | `src/config/mod.rs` |
 | `NUCLEUS_LIMITS_MAX_PORTALS_PER_SESSION` | `src/config/mod.rs` |
@@ -199,6 +204,7 @@ probe hooks, not supported configuration.
 | `NUCLEUS_REPLICATION_PRIMARY_PORT` | `src/config/mod.rs` |
 | `NUCLEUS_REPLICATION_SYNC_MODE` | `src/config/mod.rs` |
 | `NUCLEUS_REPLICATION_TOKEN` | `src/main.rs` |
+| `NUCLEUS_RESP_INSECURE_AUTH` | `src/main.rs` |
 | `NUCLEUS_S3_ACCESS_KEY` | `src/main.rs` |
 | `NUCLEUS_S3_MAX_OBJECT_BYTES` | `src/main.rs` |
 | `NUCLEUS_S3_SECRET_KEY` | `src/main.rs` |
@@ -206,6 +212,10 @@ probe hooks, not supported configuration.
 | `NUCLEUS_SERVER_IDLE_TIMEOUT_SECS` | `src/config/mod.rs` |
 | `NUCLEUS_SERVER_MAX_CONNECTIONS` | `src/config/mod.rs` |
 | `NUCLEUS_SERVER_PORT` | `src/config/mod.rs` |
+| `NUCLEUS_SERVER_TCP_KEEPALIVES_COUNT` | `src/config/mod.rs` |
+| `NUCLEUS_SERVER_TCP_KEEPALIVES_IDLE_SECS` | `src/config/mod.rs` |
+| `NUCLEUS_SERVER_TCP_KEEPALIVES_INTERVAL_SECS` | `src/config/mod.rs` |
+| `NUCLEUS_SERVER_TCP_USER_TIMEOUT_MS` | `src/config/mod.rs` |
 | `NUCLEUS_STORAGE_BUFFER_POOL_SIZE_MB` | `src/config/mod.rs` |
 | `NUCLEUS_STORAGE_DATA_DIR` | `src/config/mod.rs` |
 | `NUCLEUS_STORAGE_MEMORY_MODE` | `src/config/mod.rs` |
