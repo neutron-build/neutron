@@ -99,3 +99,39 @@ func TestSSEOutlivesServerWriteTimeout(t *testing.T) {
 		t.Fatalf("got %d events, want 8", n)
 	}
 }
+
+// Line breaks inside data are framed as separate data fields, so a payload
+// can neither end its event early nor inject fields; a line break in the
+// event name is refused.
+func TestSSEFramesMultilineData(t *testing.T) {
+	cases := map[string]string{
+		"one":                        "data: one\n\n",
+		"":                           "data: \n\n",
+		"a\nb":                       "data: a\ndata: b\n\n",
+		"a\r\nb\rc":                  "data: a\ndata: b\ndata: c\n\n",
+		"x\n\nevent: admin\ndata: y": "data: x\ndata: \ndata: event: admin\ndata: data: y\n\n",
+		"trailing\n":                 "data: trailing\ndata: \n\n",
+	}
+	for in, want := range cases {
+		if got := string(encodeSSE("", []byte(in))); got != want {
+			t.Errorf("encodeSSE(%q) = %q, want %q", in, got, want)
+		}
+	}
+	if got := string(encodeSSE("msg", []byte("a\nb"))); got != "event: msg\ndata: a\ndata: b\n\n" {
+		t.Errorf("with event: %q", got)
+	}
+
+	var sendErr error
+	handler := SSEHandler(func(ctx interface{ Done() <-chan struct{} }, send func(string, []byte) error) error {
+		sendErr = send("evil\ndata: x", []byte("y"))
+		return nil
+	})
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, httptest.NewRequest("GET", "/events", nil))
+	if sendErr == nil {
+		t.Fatal("expected an error for an event name with a line break")
+	}
+	if strings.Contains(w.Body.String(), "evil") {
+		t.Fatalf("refused event leaked into the stream: %q", w.Body.String())
+	}
+}

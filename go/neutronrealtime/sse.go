@@ -1,8 +1,10 @@
 package neutronrealtime
 
 import (
+	"bytes"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/neutron-build/neutron/go/neutron"
@@ -46,13 +48,11 @@ func SSEHandler(stream func(ctx interface{ Done() <-chan struct{} }, send func(e
 		flusher.Flush()
 
 		send := func(event string, data []byte) error {
-			extend()
-			if event != "" {
-				if _, err := fmt.Fprintf(w, "event: %s\n", event); err != nil {
-					return err
-				}
+			if strings.ContainsAny(event, "\r\n") {
+				return fmt.Errorf("neutronrealtime: SSE event name contains a line break")
 			}
-			if _, err := fmt.Fprintf(w, "data: %s\n\n", data); err != nil {
+			extend()
+			if _, err := w.Write(encodeSSE(event, data)); err != nil {
 				return err
 			}
 			flusher.Flush()
@@ -61,4 +61,34 @@ func SSEHandler(stream func(ctx interface{ Done() <-chan struct{} }, send func(e
 
 		_ = stream(r.Context(), send)
 	})
+}
+
+// encodeSSE frames one event. Each line of data becomes its own "data:" field
+// (CRLF, CR and LF all end a line, as the SSE parser treats them), so the
+// client reassembles the payload with "\n" and a line break inside data can
+// neither end the event early nor smuggle in event:, id: or retry: fields.
+func encodeSSE(event string, data []byte) []byte {
+	var b bytes.Buffer
+	if event != "" {
+		b.WriteString("event: ")
+		b.WriteString(event)
+		b.WriteByte('\n')
+	}
+	for {
+		i := bytes.IndexAny(data, "\r\n")
+		if i < 0 {
+			break
+		}
+		b.WriteString("data: ")
+		b.Write(data[:i])
+		b.WriteByte('\n')
+		if data[i] == '\r' && i+1 < len(data) && data[i+1] == '\n' {
+			i++
+		}
+		data = data[i+1:]
+	}
+	b.WriteString("data: ")
+	b.Write(data)
+	b.WriteString("\n\n")
+	return b.Bytes()
 }
