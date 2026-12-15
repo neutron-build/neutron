@@ -3,11 +3,14 @@ package neutronrealtime
 import (
 	"context"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/neutron-build/neutron/go/neutron"
 )
 
 func TestSSEHandler(t *testing.T) {
@@ -97,6 +100,77 @@ func TestSSEOutlivesServerWriteTimeout(t *testing.T) {
 	}
 	if n := strings.Count(string(body), "event: tick"); n != 8 {
 		t.Fatalf("got %d events, want 8", n)
+	}
+}
+
+// tickStream sends n "tick" events 100ms apart, so with n=8 it lasts about
+// 800ms.
+func tickStream(n int) func(ctx interface{ Done() <-chan struct{} }, send func(string, []byte) error) error {
+	return func(ctx interface{ Done() <-chan struct{} }, send func(string, []byte) error) error {
+		for i := 0; i < n; i++ {
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-time.After(100 * time.Millisecond):
+			}
+			if err := send("tick", []byte("x")); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+}
+
+// The rolling deadline reaches the connection through every writer the
+// default middleware stack wraps around the handler (they expose Unwrap), and
+// flushing goes through them too, so events arrive as they are sent even with
+// gzip in the chain. Timeout is left out: it caps the request on purpose.
+func TestSSEOutlivesWriteTimeoutBehindDefaultStack(t *testing.T) {
+	stack := neutron.Chain(neutron.DefaultStack(neutron.DefaultStackConfig{
+		Logger:    slog.New(slog.NewTextHandler(io.Discard, nil)),
+		CORS:      &neutron.CORSOptions{AllowOrigins: []string{"*"}},
+		Compress:  true,
+		RateLimit: &neutron.RateLimitConfig{RPS: 100, Burst: 100},
+		OTel:      &neutron.OTelOptions{ServiceName: "sse-test"},
+	})...)
+
+	srv := httptest.NewUnstartedServer(stack(SSEHandler(tickStream(8))))
+	srv.Config.WriteTimeout = 300 * time.Millisecond
+	srv.Start()
+	defer srv.Close()
+
+	// The client's transport asks for gzip and decompresses transparently.
+	start := time.Now()
+	resp, err := srv.Client().Get(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if !resp.Uncompressed {
+		t.Fatal("response was not gzip-encoded; the test no longer exercises Compress")
+	}
+
+	var body strings.Builder
+	var firstEvent time.Duration
+	buf := make([]byte, 4096)
+	for {
+		n, err := resp.Body.Read(buf)
+		body.Write(buf[:n])
+		if firstEvent == 0 && strings.Contains(body.String(), "event: tick") {
+			firstEvent = time.Since(start)
+		}
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatalf("stream cut short after %d events: %v", strings.Count(body.String(), "event: tick"), err)
+		}
+	}
+	if n := strings.Count(body.String(), "event: tick"); n != 8 {
+		t.Fatalf("got %d events, want 8", n)
+	}
+	if firstEvent > 600*time.Millisecond {
+		t.Errorf("first event arrived after %v; the stack buffered it instead of flushing", firstEvent)
 	}
 }
 
