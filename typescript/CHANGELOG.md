@@ -14,7 +14,9 @@ core 0.5.8 (not yet published).
   `generatedAt` with the build clock, so no two builds of the same sources
   were byte-identical. When `SOURCE_DATE_EPOCH` is set they use that time
   instead. A value that is not a non-negative integer number of seconds fails
-  the build. Unset or empty, the clock is used as before.
+  the build. Unset or empty, the clock is used as before. `buildRssFeed`'s
+  `<lastBuildDate>` follows the same rule, so a feed prerendered at build time
+  is reproducible too.
 - **core: precompressed `.gz` files are the same on every build host.** zlib
   writes the host's OS byte into the gzip header (3 on Linux, 19 on macOS).
   It is now always 3, so the same input gives the same `.gz` bytes on any
