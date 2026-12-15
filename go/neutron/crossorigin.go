@@ -3,6 +3,8 @@ package neutron
 import (
 	"fmt"
 	"net/http"
+	"net/url"
+	"strings"
 )
 
 // CrossOriginOptions configures CrossOrigin.
@@ -16,12 +18,23 @@ type CrossOriginOptions struct {
 	// "/oauth/callback") exempt from the check. The name keeps the standard
 	// library's warning: every pattern listed is open to cross-site requests.
 	InsecureBypassPatterns []string
+	// SiteScheme is the scheme browsers use to reach this site: "https" or
+	// "http". It matters only for a request without Sec-Fetch-Site (older
+	// browsers), where the Origin is compared with the request: an Origin
+	// whose host matches Host is accepted only if its scheme is the site's
+	// too, so a page on http://example.com cannot post to
+	// https://example.com. Empty means "https" for a request received over
+	// TLS and unknown otherwise, in which case the host alone is compared.
+	// Set "https" when TLS ends at a proxy in front of the app. Any other
+	// value panics at construction.
+	SiteScheme string
 }
 
 // CrossOrigin returns middleware that rejects cross-origin browser requests
 // with unsafe methods, using http.CrossOriginProtection: the Sec-Fetch-Site
 // header (all major browsers since 2023), or else a comparison of the Origin
-// header's host with the request's Host. A rejected request gets a 403
+// header with the request: its host with Host, and its scheme with the
+// site's (see CrossOriginOptions.SiteScheme). A rejected request gets a 403
 // problem+json response.
 //
 // It is the recommended request-forgery defence for JSON APIs and for forms
@@ -47,8 +60,81 @@ func CrossOrigin(opts CrossOriginOptions) Middleware {
 	for _, pattern := range opts.InsecureBypassPatterns {
 		p.AddInsecureBypassPattern(pattern) // panics on an invalid pattern
 	}
-	p.SetDenyHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	deny := func(w http.ResponseWriter, r *http.Request) {
 		WriteError(w, r, ErrForbidden("Cross-origin request rejected"))
-	}))
-	return p.Handler
+	}
+	p.SetDenyHandler(http.HandlerFunc(deny))
+
+	switch opts.SiteScheme {
+	case "", "http", "https":
+	default:
+		panic(fmt.Errorf("neutron: CrossOriginOptions.SiteScheme %q is not \"http\" or \"https\"", opts.SiteScheme))
+	}
+	s := &schemeCheck{site: opts.SiteScheme, trusted: make(map[string]bool), bypass: http.NewServeMux()}
+	for _, origin := range opts.TrustedOrigins {
+		s.trusted[origin] = true
+	}
+	for _, pattern := range opts.InsecureBypassPatterns {
+		s.bypass.Handle(pattern, bypassMatch{})
+	}
+	return func(next http.Handler) http.Handler {
+		protected := p.Handler(next)
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if s.schemeMismatch(r) {
+				deny(w, r)
+				return
+			}
+			protected.ServeHTTP(w, r)
+		})
+	}
+}
+
+// schemeCheck closes the gap http.CrossOriginProtection leaves open when
+// Sec-Fetch-Site is absent: it compares the Origin's host with Host but not
+// its scheme, so it treats http://example.com as the same origin as
+// https://example.com.
+type schemeCheck struct {
+	site    string // "", "http" or "https"
+	trusted map[string]bool
+	bypass  *http.ServeMux
+}
+
+// bypassMatch marks a bypass pattern in schemeCheck.bypass; it never serves.
+type bypassMatch struct{}
+
+func (bypassMatch) ServeHTTP(http.ResponseWriter, *http.Request) {}
+
+// schemeMismatch reports a request that http.CrossOriginProtection would
+// accept as same-origin by host but whose Origin scheme is not the site's.
+// Trusted origins and bypass patterns are exempt, as they are there.
+func (s *schemeCheck) schemeMismatch(r *http.Request) bool {
+	switch r.Method {
+	case "GET", "HEAD", "OPTIONS":
+		return false
+	}
+	if r.Header.Get("Sec-Fetch-Site") != "" {
+		return false
+	}
+	origin := r.Header.Get("Origin")
+	if origin == "" {
+		return false
+	}
+	o, err := url.Parse(origin)
+	if err != nil || o.Host != r.Host {
+		return false // not same-host: http.CrossOriginProtection decides
+	}
+	site := s.site
+	if site == "" {
+		if r.TLS == nil {
+			return false // the site's scheme is unknown
+		}
+		site = "https"
+	}
+	if strings.EqualFold(o.Scheme, site) || s.trusted[origin] {
+		return false
+	}
+	if h, _ := s.bypass.Handler(r); h == (bypassMatch{}) {
+		return false
+	}
+	return true
 }

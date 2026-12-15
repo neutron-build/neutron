@@ -1,6 +1,7 @@
 package neutron
 
 import (
+	"crypto/tls"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -145,4 +146,66 @@ func TestDefaultStackCrossOriginSlot(t *testing.T) {
 	if rec := do("POST", forged); rec.Code != http.StatusTooManyRequests {
 		t.Fatalf("forged POST with an empty bucket = %d, want 429 (RateLimit runs before CrossOrigin)", rec.Code)
 	}
+}
+
+// W12: without Sec-Fetch-Site, an Origin on the same host but another scheme
+// is cross-origin. http.CrossOriginProtection compares the host only, so it
+// let a page on http://example.com post to https://example.com.
+func TestCrossOriginSchemeWithoutSecFetchSite(t *testing.T) {
+	ok := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) })
+	tlsState := &tls.ConnectionState{}
+	cases := []struct {
+		name   string
+		opts   CrossOriginOptions
+		tls    bool
+		origin string
+		path   string
+		want   int
+	}{
+		{"http origin to TLS site", CrossOriginOptions{}, true, "http://example.com", "/api", 403},
+		{"https origin to TLS site", CrossOriginOptions{}, true, "https://example.com", "/api", 200},
+		{"http origin, scheme unknown", CrossOriginOptions{}, false, "http://example.com", "/api", 200},
+		{"https origin, scheme unknown", CrossOriginOptions{}, false, "https://example.com", "/api", 200},
+		{"http origin behind TLS proxy", CrossOriginOptions{SiteScheme: "https"}, false, "http://example.com", "/api", 403},
+		{"https origin behind TLS proxy", CrossOriginOptions{SiteScheme: "https"}, false, "https://example.com", "/api", 200},
+		{"https origin to http site", CrossOriginOptions{SiteScheme: "http"}, false, "https://example.com", "/api", 403},
+		{"trusted http origin", CrossOriginOptions{TrustedOrigins: []string{"http://example.com"}}, true, "http://example.com", "/api", 200},
+		{"bypass pattern", CrossOriginOptions{InsecureBypassPatterns: []string{"POST /hooks/"}}, true, "http://example.com", "/hooks/x", 200},
+		{"other host still refused", CrossOriginOptions{SiteScheme: "https"}, false, "https://evil.example", "/api", 403},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := httptest.NewRequest("POST", "http://example.com"+tc.path, nil)
+			r.Header.Set("Origin", tc.origin)
+			if tc.tls {
+				r.TLS = tlsState
+			}
+			w := httptest.NewRecorder()
+			CrossOrigin(tc.opts)(ok).ServeHTTP(w, r)
+			if w.Code != tc.want {
+				t.Errorf("status = %d, want %d", w.Code, tc.want)
+			}
+			if w.Code == 403 && !strings.Contains(w.Header().Get("Content-Type"), "problem+json") {
+				t.Errorf("Content-Type = %q, want problem+json", w.Header().Get("Content-Type"))
+			}
+		})
+	}
+
+	// With Sec-Fetch-Site present the browser has already decided.
+	r := httptest.NewRequest("POST", "http://example.com/api", nil)
+	r.TLS = tlsState
+	r.Header.Set("Origin", "http://example.com")
+	r.Header.Set("Sec-Fetch-Site", "same-origin")
+	w := httptest.NewRecorder()
+	CrossOrigin(CrossOriginOptions{})(ok).ServeHTTP(w, r)
+	if w.Code != 200 {
+		t.Errorf("same-origin by Sec-Fetch-Site: status = %d, want 200", w.Code)
+	}
+
+	defer func() {
+		if recover() == nil {
+			t.Error("SiteScheme \"ftp\" did not panic")
+		}
+	}()
+	CrossOrigin(CrossOriginOptions{SiteScheme: "ftp"})
 }
