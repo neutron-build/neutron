@@ -272,7 +272,25 @@ app.Router().Handle("GET /ws/{room}", ws)
   it in `Conn.Dropped`, so a slow client never blocks the sender.
 - `WebSocketHandler` and `WebSocketHandlerWithRoom` are the chat-style
   relays: they rebroadcast every client message to the hub or room, sender
-  included.
+  included. Since v0.5.0 they make the same `Origin` check and take no
+  options, so behind a proxy that rewrites `Host` (to the upstream's address)
+  browsers get 403. Move to `NewWebSocketHandler` and list the public origin
+  in `TrustedOrigins`; to keep the relay, broadcast from `OnMessage`:
+
+  ```go
+  neutronrealtime.NewWebSocketHandler(neutronrealtime.WebSocketOptions{
+      Upgrader:       up,
+      Hub:            hub,
+      TrustedOrigins: []string{"https://app.example.com"},
+      OnMessage: func(_ *http.Request, _ *neutronrealtime.Conn, msg []byte) error {
+          hub.BroadcastAll(msg) // or hub.Broadcast(room, msg) with Room set
+          return nil
+      },
+  })
+  ```
+
+  Or have the proxy pass the original `Host` through (nginx:
+  `proxy_set_header Host $host;`).
 
 ### Server-Sent Events
 

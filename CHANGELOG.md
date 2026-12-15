@@ -110,7 +110,13 @@ fixes below; v0.5.0 includes it. See the [Go README](go/README.md) and
   echo behaviour but run on `NewWebSocketHandler`: they now refuse a browser
   request whose `Origin` host differs from `Host` (403), ping connections
   that support it, stop any enclosing `Timeout`, and close with 1001 when the
-  drain starts.
+  drain starts. **Behind a reverse proxy that rewrites `Host` to the
+  upstream's address, every browser connection is now refused with 403**, and
+  these constructors take no options. Migrate to `NewWebSocketHandler` with
+  the public origin in `TrustedOrigins` and the relay in `OnMessage`
+  (`hub.BroadcastAll(msg)`, or `hub.Broadcast(room, msg)` with `Room` set);
+  see "Behind a proxy" in the Go realtime docs. Passing the original host
+  through the proxy (nginx: `proxy_set_header Host $host;`) also works.
 - `SSEHandler` runs on `NewSSEHandler` with the heartbeat off, so it writes
   the same bytes; its context is now also cancelled when the drain starts.
 - `App.Run` binds with `net.Listen` before serving and releases its signal

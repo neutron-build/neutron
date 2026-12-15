@@ -57,6 +57,25 @@ What the handler does for you:
 
 `WebSocketHandler(hub, upgrader)` and `WebSocketHandlerWithRoom(hub, room, upgrader)` are chat-style relays built on the same handler: every client message is rebroadcast to the hub or room, sender included.
 
+### Behind a proxy
+
+The Origin check compares the browser's `Origin` with the `Host` the server receives. A reverse proxy that rewrites `Host` to the upstream's address (nginx's default `proxy_pass` behaviour, for example) makes every browser request look cross-origin, and it is refused with 403. Either have the proxy pass the original host through (`proxy_set_header Host $host;`) or list the public origin in `TrustedOrigins`.
+
+`WebSocketHandler` and `WebSocketHandlerWithRoom` make the same check since Go v0.5.0 and take no options. To list a trusted origin, move to `NewWebSocketHandler` and keep the relay in `OnMessage`:
+
+```go
+ws := neutronrealtime.NewWebSocketHandler(neutronrealtime.WebSocketOptions{
+    Upgrader:       coderws.Upgrader(coderws.Options{}),
+    Hub:            hub,
+    Room:           func(*http.Request) (string, error) { return "lobby", nil }, // WebSocketHandlerWithRoom
+    TrustedOrigins: []string{"https://app.example.com"},
+    OnMessage: func(_ *http.Request, _ *neutronrealtime.Conn, msg []byte) error {
+        hub.Broadcast("lobby", msg) // hub.BroadcastAll(msg) for WebSocketHandler
+        return nil
+    },
+})
+```
+
 ## Hub
 
 ```go
