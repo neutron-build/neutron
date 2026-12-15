@@ -17,8 +17,11 @@ go get github.com/neutron-build/neutron/go
 | `neutron` | HTTP app: router, composable middleware, OpenAPI 3.1, RFC 7807 errors |
 | `neutronauth` | JWT, OAuth, WebAuthn, sessions, RBAC, API keys ([session and WebAuthn migration](neutronauth/README.md)) |
 | `neutroncache` | Tiered / LRU / HTTP-response caching |
-| `neutronjobs` | Background job queue and cron |
-| `neutronrealtime` | WebSocket hub, SSE, Nucleus stream subscriptions |
+| `neutronjobs` | Durable background job queue, and recurring jobs with `Queue.Schedule` |
+| `neutronjobs/scheduler` | Database-free recurring scheduler: Vixie-DST cron, per-schedule zones, `@every`, claim-before-run stores |
+| `neutronrealtime` | WebSocket hub with optional history, WebSocket and SSE handlers |
+| `neutronrealtime/coderws` | The WebSocket `Upgrader`, built on `github.com/coder/websocket` |
+| `neutronrealtime/nucleusbridge` | Nucleus LISTEN/NOTIFY into an SSE stream or a hub room |
 | `neutronmcp` | MCP client/server building blocks |
 | `neutrontest` | Test helpers |
 | `neutroncli` | The `neutron-go` entrypoint (scaffolding) |
@@ -223,13 +226,20 @@ tag panics at startup, and so does `neutron.Validate` on such a value, so
 input the types say to reject is never silently accepted. Measure the saving
 for your Go version with `sh go/benchmarks/binary-size/size.sh`.
 
-## WebSockets
+## Realtime
+
+The WebSocket upgrader (`coderws`) and the Nucleus bridges (`nucleusbridge`)
+are separate imports, so an app links `github.com/coder/websocket` or the
+database driver only if it uses them. Until the deprecated `NucleusStream` and
+`NucleusHubBridge` are removed, importing `neutronrealtime` itself still links
+`nucleus` and pgx.
+
+### WebSockets
 
 `neutronrealtime.NewWebSocketHandler` upgrades a request and sends each client
 message to `OnMessage`; nothing is relayed to other clients unless your code
 does it. The `neutronrealtime/coderws` package supplies the `Upgrader`, built
-on `github.com/coder/websocket`. It is a separate import, so `neutronrealtime`
-alone links no WebSocket library.
+on `github.com/coder/websocket`.
 
 ```go
 hub := neutronrealtime.NewHub()
@@ -258,6 +268,129 @@ app.Router().Handle("GET /ws/{room}", ws)
   relays: they rebroadcast every client message to the hub or room, sender
   included.
 
+### Server-Sent Events
+
+`neutronrealtime.NewSSEHandler(opts, fn)` writes the stream headers and calls
+`fn` with an `SSEStream`. `Send(Event{ID, Name, Data, Retry})` is safe from
+several goroutines, writes each event whole and flushes it. Each line of
+`Data` becomes its own `data:` field, and a line break in `ID` or `Name` is
+refused, so a payload cannot inject fields. The framing is pinned by
+`contracts/streaming/sse-framing.json`.
+
+```go
+app.Router().Handle("GET /events", neutronrealtime.NewSSEHandler(
+    neutronrealtime.SSEOptions{}, // 15s heartbeat, 30s per-write deadline
+    func(ctx context.Context, s *neutronrealtime.SSEStream) error {
+        for {
+            select {
+            case <-ctx.Done(): // client gone, write failed, or the drain started
+                return nil
+            case t := <-ticks:
+                if err := s.Send(neutronrealtime.Event{Name: "tick", Data: []byte(t)}); err != nil {
+                    return err
+                }
+            }
+        }
+    }))
+```
+
+- An idle stream gets a `: ping` comment every `Heartbeat` (default 15s), so
+  proxies keep it open.
+- The stream outlives the server's `WriteTimeout` and stops any enclosing
+  `Timeout`. Each write has its own rolling deadline, `SSEOptions.WriteTimeout`
+  (default 30s).
+- `ctx` is cancelled when the graceful drain starts, so the browser
+  reconnects to a live instance.
+- `SSEHandler` still works, with the same bytes as before, but is deprecated
+  in favour of `NewSSEHandler`.
+
+### Hub history and resume
+
+`neutronrealtime.NewHub(neutronrealtime.WithHistory(n))` keeps the last `n`
+messages of every room. `hub.Publish(room, encode)` gives each message the
+room's next sequence number and calls `encode(seq)` to build its bytes, so
+your wire format stays yours. Every subscriber receives a room's messages in
+sequence order. `hub.SubscribeFrom(room, conn, after)` subscribes and returns
+what the client missed since `after`, with no gap and no duplicate.
+`complete` is false when that cannot be proven: the messages have left the
+ring, or `after` comes from before a restart or `DropRoom`. `Broadcast` and
+`BroadcastAll` stay unsequenced and unrecorded.
+
+Use the sequence number as the SSE event ID and a reconnecting browser sends
+it back as `Last-Event-ID` (`SSEStream.LastEventID()`). When `complete` is
+false, send an `event: reset` so the client reloads its state.
+`Example_resumableSSE` in `neutronrealtime/example_sse_test.go` is the full
+pattern, and `examples/realtime-chat` runs it across several instances.
+Sequence numbers belong to one process, so rooms with history live until
+`DropRoom`.
+
+### Nucleus notifications
+
+`neutronrealtime/nucleusbridge` connects LISTEN/NOTIFY to the realtime
+types:
+
+```go
+// Each notification on "orders" becomes one SSE event.
+app.Router().Handle("GET /orders/events", neutronrealtime.NewSSEHandler(
+    neutronrealtime.SSEOptions{}, nucleusbridge.SSE(client, "orders")))
+
+// Forward a channel to a hub room until ctx ends.
+go nucleusbridge.ToHub(ctx, client, "orders", hub, "orders")
+```
+
+`ToHub` uses `Broadcast`, so its messages are not sequenced. Call
+`hub.Publish` from your own `client.Listen` callback if you want history.
+`nucleusbridge.SSE` and `ToHub` replace the deprecated
+`neutronrealtime.NucleusStream` and `NucleusHubBridge`, which are planned for
+removal in v0.6.0.
+
+## Jobs and schedules
+
+`neutronjobs.Queue` is a durable job queue in the database (`_neutron_jobs`).
+`Queue.Schedule` enqueues a job at every occurrence of a cron spec:
+
+```go
+q := neutronjobs.NewQueue(client)
+_ = q.EnsureSchema(ctx) // also creates _neutron_schedules for the SQL store
+err := q.Schedule(ctx, "CRON_TZ=Europe/London 30 1 * * *", "nightly-report", nil,
+    neutronjobs.WithScheduleStore(neutronjobs.NewSQLScheduleStore(client)))
+```
+
+- Daylight saving follows Vixie cron rules. A spec that names hours runs once
+  when a fall-back repeats its time, and once, at the jump, when a
+  spring-forward skips it. A wildcard-hour spec such as `*/15 * * * *`
+  follows elapsed time.
+- Each occurrence is claimed in the schedule's store before the job is
+  enqueued. With `NewSQLScheduleStore`, every replica can call `Schedule` and
+  each occurrence is still enqueued once, and a restart catches up once on
+  the latest missed occurrence. The default store is per-queue memory, which
+  forgets everything on restart.
+- The schedule id defaults to `jobType + " " + spec`. A second `Schedule`
+  with the same id is an error; set one with `WithScheduleID`.
+
+`neutronjobs/scheduler` is the same engine without a database, for recurring
+work in one process. It imports only the standard library and
+`robfig/cron`:
+
+```go
+s := scheduler.New(scheduler.WithStore(store)) // NewMemoryStore() by default
+_ = s.Add("cleanup", scheduler.MustCron("0 3 * * *", scheduler.InLocation(loc)),
+    func(ctx context.Context, at time.Time) error { return cleanup(ctx) })
+_ = s.Add("poll", scheduler.Every(5*time.Minute), poll) // aligned to the Unix epoch
+
+app := neutron.New(neutron.WithLifecycle(neutron.LifecycleHook{
+    Name: "scheduler", OnStart: s.Start, OnStop: s.Stop,
+}))
+```
+
+`scheduler.NewFileStore(path)` keeps claims in one JSON file for a single
+process with a disk. Missed occurrences run once (`WithCatchUp`,
+`WithMaxLateness`), and an overlapping run is skipped unless the entry is
+added with `AllowOverlap()`. A `Schedule` is any type with
+`Next(time.Time) time.Time`, so calendar rules cron cannot express ("last
+day of the month") plug in directly. The cron semantics are pinned by
+`contracts/schedule/golden.json` and `FRAMEWORK_CONTRACT.md` §11.
+
 ## Testing
 
 ```bash
@@ -267,7 +400,8 @@ go test ./...
 Tests live beside each package (`grep -r '^func Test' --include='*_test.go' .`
 counts them; the `orm` `*_live_test.go` files need `NEUTRON_ORM_TEST_DATABASE_URL` and skip
 without one). CI: `.github/workflows/go.yml` builds, vets, and tests the whole
-module on every change to `go/**`.
+module on every change to `go/**` and to the `contracts/schedule` and
+`contracts/streaming` fixtures the tests read.
 
 ---
 
