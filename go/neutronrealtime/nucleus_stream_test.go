@@ -106,9 +106,10 @@ func TestDeprecatedNucleusHubBridgeStillWorks(t *testing.T) {
 }
 
 // NucleusStream needs a context.Context; given anything else it returns at
-// once, as it always has.
+// once, as it always has. (A *nucleus.Client argument still infers the type
+// parameters; only an untyped nil needs the conversion.)
 func TestDeprecatedNucleusStreamWithoutContext(t *testing.T) {
-	if err := NucleusStream(nil, "x")(doneOnly{}, func(string, []byte) error { return nil }); err != nil {
+	if err := NucleusStream((*nucleus.Client)(nil), "x")(doneOnly{}, func(string, []byte) error { return nil }); err != nil {
 		t.Fatalf("err = %v", err)
 	}
 }
@@ -116,3 +117,36 @@ func TestDeprecatedNucleusStreamWithoutContext(t *testing.T) {
 type doneOnly struct{ ch chan struct{} }
 
 func (d doneOnly) Done() <-chan struct{} { return d.ch }
+
+// fakeListener has *nucleus.Client's Listen signature, so the deprecated
+// bridges' type inference and field mapping are checked without a database.
+type fakeListener struct{ n nucleus.Notification }
+
+func (f fakeListener) Listen(_ context.Context, _ string, handler func(nucleus.Notification)) error {
+	handler(f.n)
+	return nil
+}
+
+func TestDeprecatedBridgesForwardNotificationFields(t *testing.T) {
+	client := fakeListener{nucleus.Notification{Channel: "orders", Payload: "42"}}
+
+	var gotEvent, gotData string
+	err := NucleusStream(client, "orders")(context.Background(), func(event string, data []byte) error {
+		gotEvent, gotData = event, string(data)
+		return nil
+	})
+	if err != nil || gotEvent != "orders" || gotData != `{"channel":"orders","payload":"42"}` {
+		t.Errorf("NucleusStream sent (%q, %q, %v)", gotEvent, gotData, err)
+	}
+
+	hub := NewHub()
+	c := NewConn("c", 1)
+	hub.Register(c)
+	hub.Subscribe("room", c)
+	if err := NucleusHubBridge(context.Background(), client, "orders", hub, "room"); err != nil {
+		t.Fatal(err)
+	}
+	if msg := <-c.Send; string(msg) != "42" {
+		t.Errorf("NucleusHubBridge broadcast %q, want the payload", msg)
+	}
+}

@@ -3,8 +3,7 @@
 //
 // It lives apart from neutronrealtime so that the realtime package does not
 // pull in the database driver: importing neutronrealtime alone does not
-// require nucleus or pgx once the deprecated NucleusStream and
-// NucleusHubBridge are removed. Import this package only if you bridge
+// require nucleus or pgx. Import this package only if you bridge
 // notifications.
 package nucleusbridge
 

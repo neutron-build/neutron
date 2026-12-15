@@ -2,16 +2,9 @@ package neutronrealtime
 
 import (
 	"os/exec"
-	"path/filepath"
 	"strings"
 	"testing"
 )
-
-// deprecatedDriverFiles are the only files in this package allowed to import
-// the database driver, because they hold the deprecated NucleusStream and
-// NucleusHubBridge. When they are removed, delete this list, and the test
-// below checks the whole package with a plain `go list -deps`.
-var deprecatedDriverFiles = map[string]bool{"nucleus_stream.go": true}
 
 // driverImport reports whether an import path belongs to the database
 // driver: pgx and its helpers, or the nucleus client that wraps them.
@@ -43,28 +36,13 @@ func goListDeps(t *testing.T, dir string, args ...string) []string {
 // features, so importing them must not link pgx (AGENTS.md: other models are
 // opt-in imports). The Nucleus bridges live in nucleusbridge for that reason.
 //
-// neutronrealtime itself is checked file by file until the deprecated
-// bridges are removed: every non-test file except deprecatedDriverFiles,
-// listed together as one package, must be driver-free.
+// neutronrealtime is checked as a whole: the deprecated NucleusStream and
+// NucleusHubBridge take a *nucleus.Client through type parameters, without
+// importing the package.
 func TestCorePackagesStayDriverFree(t *testing.T) {
-	files, err := filepath.Glob("*.go")
-	if err != nil {
-		t.Fatal(err)
-	}
-	var core []string
-	for _, f := range files {
-		if strings.HasSuffix(f, "_test.go") || deprecatedDriverFiles[f] {
-			continue
-		}
-		core = append(core, f)
-	}
-	if len(core) == 0 {
-		t.Fatal("no source files found")
-	}
-
 	checks := map[string][]string{
-		"neutronrealtime (without the deprecated bridges)": goListDeps(t, ".", core...),
-		"neutronjobs/scheduler":                            goListDeps(t, ".", "../neutronjobs/scheduler"),
+		"neutronrealtime":       goListDeps(t, ".", "."),
+		"neutronjobs/scheduler": goListDeps(t, ".", "../neutronjobs/scheduler"),
 	}
 	for name, deps := range checks {
 		for _, dep := range deps {
