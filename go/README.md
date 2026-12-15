@@ -109,6 +109,26 @@ errors render as RFC 7807 `application/problem+json`; middleware
 (`Logger`, `Recover`, rate limiting, and the rest of the contract stack) is
 composed with `app.Router().Group(prefix, mw...)` or `WithMiddleware`.
 
+### Request-forgery protection
+
+`neutron.CrossOrigin(neutron.CrossOriginOptions{...})` wraps Go's
+`http.CrossOriginProtection`. It refuses cross-origin browser requests with
+unsafe methods (`POST`, `PUT`, `PATCH`, `DELETE`) with a 403 problem+json. It
+detects them from `Sec-Fetch-Site`, or else by comparing the `Origin` host with
+`Host`. It needs no token, so it is the recommended defence for JSON APIs.
+Token-based `neutron.CSRF` remains for apps that must also protect old browsers
+that send neither header.
+
+- `TrustedOrigins` admits other origins, such as a separate front end.
+- `InsecureBypassPatterns` exempts `ServeMux` patterns, such as a webhook.
+- An invalid origin or pattern panics at construction.
+- `GET`, `HEAD` and `OPTIONS` always pass, so a WebSocket upgrade (a `GET`)
+  needs its own `Origin` check.
+- Requests with neither header (curl, server-to-server) pass.
+
+In `DefaultStack` it is the `CrossOrigin` field, placed after RateLimit and
+before Auth.
+
 ### Timeouts and long-lived routes
 
 `Run` builds its `http.Server` from `Config.Server`:

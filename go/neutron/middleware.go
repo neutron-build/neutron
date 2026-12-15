@@ -32,19 +32,24 @@ type RateLimitConfig struct {
 // fixed (see DefaultStack); these fields only toggle/configure layers. Nil/zero
 // optional fields skip that layer.
 type DefaultStackConfig struct {
-	Logger    *slog.Logger     // nil → slog.Default()
-	CORS      *CORSOptions     // nil → no CORS layer
-	Compress  bool             // true → gzip at default level
-	RateLimit *RateLimitConfig // nil → no rate limit
-	Auth      Middleware       // nil → no auth layer (app-specific)
-	Timeout   time.Duration    // 0 → no timeout layer
-	OTel      *OTelOptions     // nil → no OpenTelemetry layer
+	Logger      *slog.Logger        // nil → slog.Default()
+	CORS        *CORSOptions        // nil → no CORS layer
+	Compress    bool                // true → gzip at default level
+	RateLimit   *RateLimitConfig    // nil → no rate limit
+	CrossOrigin *CrossOriginOptions // nil → no cross-origin (forgery) protection
+	Auth        Middleware          // nil → no auth layer (app-specific)
+	Timeout     time.Duration       // 0 → no timeout layer
+	OTel        *OTelOptions        // nil → no OpenTelemetry layer
 }
 
 // DefaultStack returns the standard middleware in the exact order mandated by
 // FRAMEWORK_CONTRACT.md:
 //
-//	RequestID → Logging → Recovery → CORS → Compression → RateLimit → Auth → Timeout → OpenTelemetry
+//	RequestID → Logging → Recovery → CORS → Compression → RateLimit → [CrossOrigin] → Auth → Timeout → OpenTelemetry
+//
+// CrossOrigin is an optional forgery-protection slot between RateLimit and
+// Auth: a forged request is refused before it reaches authentication, and a
+// CORS preflight (OPTIONS) is still answered by CORS.
 //
 // The order is hard-coded and cannot be reordered — callers configure layers,
 // they do not arrange them. RequestID strictly precedes Logging so every log
@@ -71,6 +76,9 @@ func DefaultStack(cfg DefaultStackConfig) []Middleware {
 	}
 	if cfg.RateLimit != nil {
 		mw = append(mw, RateLimit(cfg.RateLimit.RPS, cfg.RateLimit.Burst))
+	}
+	if cfg.CrossOrigin != nil {
+		mw = append(mw, CrossOrigin(*cfg.CrossOrigin))
 	}
 	if cfg.Auth != nil {
 		mw = append(mw, cfg.Auth)

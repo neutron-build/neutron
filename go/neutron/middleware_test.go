@@ -324,16 +324,19 @@ func TestDefaultStackAllLayersInContractOrder(t *testing.T) {
 	}
 
 	stack := DefaultStack(DefaultStackConfig{
-		Logger:    logger,
-		CORS:      &CORSOptions{AllowOrigins: []string{"https://example.com"}},
-		Compress:  true,
-		RateLimit: &RateLimitConfig{RPS: 0.000001, Burst: 1},
-		Auth:      auth,
-		Timeout:   time.Second,
-		OTel:      &OTelOptions{ServiceName: "test"},
+		Logger:      logger,
+		CORS:        &CORSOptions{AllowOrigins: []string{"https://example.com"}},
+		Compress:    true,
+		RateLimit:   &RateLimitConfig{RPS: 0.000001, Burst: 1},
+		CrossOrigin: &CrossOriginOptions{},
+		Auth:        auth,
+		Timeout:     time.Second,
+		OTel:        &OTelOptions{ServiceName: "test"},
 	})
-	if len(stack) != 9 {
-		t.Fatalf("stack has %d layers, want 9 (all configured)", len(stack))
+	// CrossOrigin's slot relative to RateLimit and Auth is pinned by
+	// TestDefaultStackCrossOriginSlot.
+	if len(stack) != 10 {
+		t.Fatalf("stack has %d layers, want 10 (all configured)", len(stack))
 	}
 
 	var handlerSawTrace, handlerSawDeadline bool
