@@ -1,9 +1,11 @@
 package neutronrealtime
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 	"sync"
@@ -19,6 +21,12 @@ type Conn struct {
 	closed bool
 
 	dropped atomic.Uint64
+
+	// Created on first use (see lanesLocked), so a Conn not built by
+	// NewConn still works.
+	control  chan []byte   // SendControl's lane; never closed
+	closeReq chan wsClose  // CloseWith's request; never closed
+	gone     chan struct{} // closed by Unregister
 }
 
 // trySend delivers msg without blocking. It is safe against a concurrent
@@ -68,6 +76,109 @@ func (c *Conn) TrySend(msg []byte) bool {
 // tell.
 func (c *Conn) Dropped() uint64 {
 	return c.dropped.Load()
+}
+
+// controlBuffer is the capacity of a connection's SendControl lane.
+const controlBuffer = 16
+
+// ErrConnClosed is returned by SendControl and CloseWith once the connection
+// has been unregistered.
+var ErrConnClosed = errors.New("neutronrealtime: connection is closed")
+
+// lanesLocked returns the control lane, the close request and the gone
+// signal, creating them on first use. c.mu must be held.
+func (c *Conn) lanesLocked() (chan []byte, chan wsClose, chan struct{}) {
+	if c.gone == nil {
+		c.control = make(chan []byte, controlBuffer)
+		c.closeReq = make(chan wsClose, 1)
+		c.gone = make(chan struct{})
+		if c.closed {
+			close(c.gone)
+		}
+	}
+	return c.control, c.closeReq, c.gone
+}
+
+func (c *Conn) lanes() (chan []byte, chan wsClose, chan struct{}) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.lanesLocked()
+}
+
+// SendControl queues msg on the connection's control lane: a reply that must
+// reach this client even while its Send buffer is full, such as an
+// acknowledgement, an error or a "messages were dropped" notice. It is never
+// dropped and never counted in Dropped. The WebSocket handlers in this
+// package write the control lane before anything waiting in Send, and flush
+// it, then Send, before a close requested by OnMessage or CloseWith.
+//
+// The lane holds a few messages. When it is full, SendControl waits for room
+// until ctx is done (returning ctx.Err()) or the connection is unregistered
+// (returning ErrConnClosed); a client that stops reading is disconnected
+// after WebSocketOptions.WriteTimeout, so the wait is bounded. A nil error
+// means msg was queued, not that the client has read it.
+//
+// The control lane is drained only by this package's WebSocket handlers,
+// once OnConnect has returned: in OnConnect, more than a few SendControl
+// calls wait for ctx. On a Conn served by another transport, use TrySend.
+func (c *Conn) SendControl(ctx context.Context, msg []byte) error {
+	control, _, gone := c.lanes()
+	select {
+	case <-gone:
+		return ErrConnClosed
+	default:
+	}
+	select {
+	case control <- msg:
+		return nil
+	case <-gone:
+		return ErrConnClosed
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// CloseWith asks the WebSocket handler serving this connection to close it
+// with a status code and reason (RFC 6455 §7.4), for example
+// ClosePolicyViolation when a session is revoked. It may be called from any
+// goroutine and does not wait: the handler first writes what is already
+// queued (control lane, then Send, bounded by WriteTimeout), then sends the
+// close frame and ends the connection, running OnClose as usual. A reason
+// longer than a close frame allows is truncated.
+//
+// code must be one an endpoint may send: 1000–1003, 1007–1014 or
+// 3000–4999. CloseWith returns ErrConnClosed once the connection has been
+// unregistered; a second request while one is pending is ignored. A
+// connection whose WebSocketConn is not a StatusCloser is closed without a
+// code. Only this package's WebSocket handlers act on the request.
+func (c *Conn) CloseWith(code int, reason string) error {
+	if !validCloseCode(code) {
+		return fmt.Errorf("neutronrealtime: %d is not a close code an endpoint may send", code)
+	}
+	_, closeReq, gone := c.lanes()
+	select {
+	case <-gone:
+		return ErrConnClosed
+	default:
+	}
+	select {
+	case closeReq <- wsClose{code, reason}:
+	default: // a close is already pending
+	}
+	return nil
+}
+
+// validCloseCode reports whether an endpoint may send code in a close frame
+// (RFC 6455 §7.4.1 and the IANA registry): 1004, 1005, 1006 and 1015 are
+// reserved, and 1016–2999 are not assigned.
+func validCloseCode(code int) bool {
+	switch {
+	case code >= 1000 && code <= 1003, code >= 1007 && code <= 1014:
+		return true
+	case code >= 3000 && code <= 4999:
+		return true
+	}
+	return false
 }
 
 // NewConn creates a new connection.
@@ -233,6 +344,9 @@ func (h *Hub) Unregister(conn *Conn) {
 	if !conn.closed {
 		conn.closed = true
 		close(conn.Send)
+		if conn.gone != nil {
+			close(conn.gone)
+		}
 	}
 	conn.mu.Unlock()
 

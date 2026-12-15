@@ -136,6 +136,55 @@ func TestOnMessageErrorClosesWith1008(t *testing.T) {
 	}
 }
 
+// Over a real socket: a reply queued before OnMessage refuses the client
+// arrives ahead of the 1008 close frame, and CloseWith closes from outside
+// the handler with the chosen code after flushing SendControl.
+func TestRoundTripReplyBeforeCloseAndCloseWith(t *testing.T) {
+	conns := make(chan *neutronrealtime.Conn, 1)
+	url, _ := server(t, neutronrealtime.NewWebSocketHandler(neutronrealtime.WebSocketOptions{
+		Upgrader: coderws.Upgrader(coderws.Options{}),
+		OnConnect: func(_ *http.Request, c *neutronrealtime.Conn) error {
+			conns <- c
+			return nil
+		},
+		OnMessage: func(_ *http.Request, c *neutronrealtime.Conn, msg []byte) error {
+			c.TrySend([]byte("refused:" + string(msg)))
+			return neutron.ErrForbidden("session revoked")
+		},
+	}))
+
+	for i := 0; i < 20; i++ {
+		c := dial(t, url, nil)
+		<-conns
+		write(t, c, "cmd")
+		if _, m, err := read(t, c); err != nil || m != "refused:cmd" {
+			t.Fatalf("round %d: read (%q, %v), want the refusal before the close", i, m, err)
+		}
+		_, _, err := read(t, c)
+		var ce websocket.CloseError
+		if !errors.As(err, &ce) || ce.Code != websocket.StatusPolicyViolation {
+			t.Fatalf("round %d: read error = %v, want close 1008", i, err)
+		}
+	}
+
+	c := dial(t, url, nil)
+	conn := <-conns
+	if err := conn.SendControl(context.Background(), []byte("revoked")); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.CloseWith(4001, "session revoked"); err != nil {
+		t.Fatal(err)
+	}
+	if _, m, err := read(t, c); err != nil || m != "revoked" {
+		t.Fatalf("read (%q, %v), want the control message before the close", m, err)
+	}
+	_, _, err := read(t, c)
+	var ce websocket.CloseError
+	if !errors.As(err, &ce) || ce.Code != 4001 || ce.Reason != "session revoked" {
+		t.Errorf("read error = %v, want close 4001 with the reason", err)
+	}
+}
+
 // The handler checks Origin before it calls the adapter, which has its own
 // check turned off: a cross-origin upgrade must never reach Accept.
 func TestCrossOriginRefusedBeforeTheAdapter(t *testing.T) {

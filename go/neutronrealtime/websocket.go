@@ -184,10 +184,13 @@ type WebSocketOptions struct {
 	// OnMessage receives every message from the client, in order, on the
 	// connection's read goroutine: the next message is not read until it
 	// returns. It gets the upgrade request, so it can re-check
-	// authorisation per message. Reply with c.TrySend, or fan out through
-	// the Hub. An error closes the connection with ClosePolicyViolation;
-	// the detail of a *neutron.AppError is sent as the close reason, any
-	// other error's text is not. Nil discards inbound messages.
+	// authorisation per message. Reply with c.TrySend, with c.SendControl
+	// for a reply that must not be dropped, or fan out through the Hub. An
+	// error closes the connection with ClosePolicyViolation, after writing
+	// what is already queued (so a reply sent before returning the error
+	// arrives ahead of the close frame); the detail of a *neutron.AppError
+	// is sent as the close reason, any other error's text is not. Nil
+	// discards inbound messages.
 	OnMessage func(r *http.Request, c *Conn, msg []byte) error
 
 	// OnClose runs once the connection has ended and been unregistered
@@ -210,8 +213,11 @@ type WebSocketOptions struct {
 //   - stops any enclosing neutron.Timeout (neutron.StopTimeout), because
 //     the connection is meant to outlive it;
 //   - upgrades, registers with Hub, runs OnConnect, joins the room;
-//   - reads messages into OnMessage and writes Send to the client, each
-//     write bounded by WriteTimeout, with pings every PingInterval;
+//   - reads messages into OnMessage and writes the control lane
+//     (Conn.SendControl), then Send, to the client, each write bounded by
+//     WriteTimeout, with pings every PingInterval;
+//   - on an OnMessage error or Conn.CloseWith, writes what is already
+//     queued, then closes with the requested status code;
 //   - closes with CloseGoingAway when the server starts its graceful drain
 //     (neutron.ShutdownSignal), so clients reconnect to a live instance,
 //     and holds the drain (neutron.HoldDrain) until it has finished, so
@@ -448,8 +454,8 @@ func (h *wsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// writeLoop is the connection's only writer: queued messages, pings, and the
-// close frame. It ends the connection when it returns, for whatever reason:
+// writeLoop is the connection's only writer: queued messages (the control
+// lane before Send), pings, and the close frame. It ends the connection when it returns, for whatever reason:
 // it cancels ctx, which unblocks a context-aware ReadMessage, and closes the
 // socket, which unblocks one that ignores ctx (a gorilla-style adapter).
 // Without the close, a failed write or ping, or a request context that ends
@@ -469,8 +475,25 @@ func (h *wsHandler) writeLoop(ctx context.Context, cancel context.CancelFunc, ws
 		ping = t.C
 	}
 	timeout := h.opts.WriteTimeout
+	control, appClose, _ := conn.lanes()
+
+	write := func(msg []byte) error {
+		wctx, wcancel := context.WithTimeout(ctx, timeout)
+		defer wcancel()
+		return ws.WriteMessage(wctx, msg)
+	}
 
 	for {
+		// The control lane goes first: SendControl replies must not wait
+		// behind a full Send buffer.
+		select {
+		case msg := <-control:
+			if write(msg) != nil {
+				return
+			}
+			continue
+		default:
+		}
 		select {
 		case <-ctx.Done():
 			return
@@ -478,6 +501,11 @@ func (h *wsHandler) writeLoop(ctx context.Context, cancel context.CancelFunc, ws
 			closeWith(ws, CloseGoingAway, "server shutting down")
 			return
 		case c := <-closeReq:
+			h.flush(ctx, ws, conn, control)
+			closeWith(ws, c.code, c.reason)
+			return
+		case c := <-appClose:
+			h.flush(ctx, ws, conn, control)
 			closeWith(ws, c.code, c.reason)
 			return
 		case <-ping:
@@ -487,17 +515,45 @@ func (h *wsHandler) writeLoop(ctx context.Context, cancel context.CancelFunc, ws
 			if err != nil {
 				return
 			}
+		case msg := <-control:
+			if write(msg) != nil {
+				return
+			}
 		case msg, ok := <-conn.Send:
 			if !ok {
 				return
 			}
-			wctx, wcancel := context.WithTimeout(ctx, timeout)
-			err := ws.WriteMessage(wctx, msg)
-			wcancel()
-			if err != nil {
+			if write(msg) != nil {
 				return
 			}
 		}
+	}
+}
+
+// flush writes what is queued when a close is requested, control lane
+// first, so a reply queued just before the close (an acknowledgement, the
+// reason for a refusal) reaches the client ahead of the close frame. It
+// writes only what was queued when it started, and stops when the total
+// time exceeds WriteTimeout or a write fails.
+func (h *wsHandler) flush(ctx context.Context, ws WebSocketConn, conn *Conn, control <-chan []byte) {
+	fctx, cancel := context.WithTimeout(ctx, h.opts.WriteTimeout)
+	defer cancel()
+	nControl, nSend := len(control), len(conn.Send)
+	drain := func(ch <-chan []byte, n int) bool {
+		for ; n > 0; n-- {
+			select {
+			case msg, ok := <-ch:
+				if !ok || ws.WriteMessage(fctx, msg) != nil {
+					return false
+				}
+			default:
+				return true
+			}
+		}
+		return true
+	}
+	if drain(control, nControl) {
+		drain(conn.Send, nSend)
 	}
 }
 
