@@ -52,7 +52,7 @@ SSR-first TypeScript UI framework on Preact: file-based routing, per-route loade
 Full backend framework built on `net/http`. Generic typed handlers, composable middleware, OpenAPI 3.1, RFC 7807 errors, OAuth2, WebAuthn, JWT, sessions, RBAC, API keys. Background jobs, cron, tiered cache, WebSocket hub, SSE.
 - Entry: `go/`
 - Tests: `go test ./...` in `go/`
-- Key packages: `neutron`, `nucleus`, `neutronauth`, `neutroncache`, `neutronjobs`, `neutronrealtime`
+- Key packages: `neutron`, `nucleus`, `neutronauth`, `neutroncache`, `neutronjobs` (+ `neutronjobs/scheduler`, database-free), `neutronrealtime` (+ `coderws` WebSocket upgrader, `nucleusbridge` LISTEN/NOTIFY bridge)
 
 ### python/ — Neutron Python (AI Framework)
 AI application framework: agents, RAG pipelines, MCP integration, structured output. Built on Starlette + Pydantic v2 + asyncpg. Modules covering middleware, CSRF, graceful shutdown (30s drain), OpenAPI 3.1.

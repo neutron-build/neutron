@@ -9,54 +9,79 @@ description: Production deployment with lifecycle hooks, health checks, and Dock
 import "github.com/neutron-build/neutron/go/neutron"
 
 func main() {
+    cfg, err := neutron.LoadConfig[neutron.Config]("APP")
+    if err != nil {
+        log.Fatal(err)
+    }
+
     app := neutron.New(
-        neutron.WithConfig(neutron.LoadConfig[ServerConfig]("APP")),
+        neutron.WithConfig(&cfg),
+        neutron.WithMiddleware(neutron.DefaultStack(neutron.DefaultStackConfig{
+            CORS:        &neutron.CORSOptions{AllowOrigins: []string{"https://app.example.com"}},
+            Compress:    true,
+            CrossOrigin: &neutron.CrossOriginOptions{},
+            Timeout:     30 * time.Second,
+        })...),
     )
 
-    app.Use(neutron.Chain(
-        neutron.RequestID(),
-        neutron.Logger(slog.Default()),
-        neutron.Recover(),
-        neutron.CORS(neutron.CORSOptions{AllowOrigins: []string{"*"}}),
-        neutron.Compress(5),
-        neutron.Timeout(30 * time.Second),
-    ))
-
     setupRoutes(app)
-    app.Run(":8080")
+    if err := app.Run(cfg.Server.Addr); err != nil {
+        log.Fatal(err)
+    }
 }
 ```
+
+See [Middleware](/docs/go/middleware) for the default stack and how to add your own layers to it.
 
 ## Configuration
 
-Struct-based config with environment variable loading:
+`neutron.Config` is loaded from environment variables. Each nested struct adds its `env` tag to the prefix:
 
 ```go
-type ServerConfig struct {
-    Server struct {
-        Addr            string        `env:"ADDR" default:":8080"`
-        ReadTimeout     time.Duration `env:"READ_TIMEOUT" default:"5s"`
-        WriteTimeout    time.Duration `env:"WRITE_TIMEOUT" default:"10s"`
-        ShutdownTimeout time.Duration `env:"SHUTDOWN_TIMEOUT" default:"30s"`
-    }
-    Database struct {
-        URL      string `env:"URL" required:"true"`
-        MaxConns int    `env:"MAX_CONNS" default:"25"`
-        MinConns int    `env:"MIN_CONNS" default:"5"`
-    }
-    Log struct {
-        Level  string `env:"LEVEL" default:"info"`
-        Format string `env:"FORMAT" default:"json"`
-    }
+type Config struct {
+    Server   ServerConfig   `env:"SERVER"`
+    Database DatabaseConfig `env:"DATABASE"`
+    Log      LogConfig      `env:"LOG"`
 }
 
-cfg, err := neutron.LoadConfig[ServerConfig]("APP")
-// Reads: APP_SERVER_ADDR, APP_DATABASE_URL, APP_LOG_LEVEL, etc.
+cfg, err := neutron.LoadConfig[neutron.Config]("APP")
+// Reads: APP_SERVER_ADDR, APP_SERVER_READ_TIMEOUT, APP_DATABASE_URL, APP_LOG_LEVEL, etc.
 ```
+
+`LoadConfig` works on your own structs too, with `env`, `default` and `required` tags.
+
+## Server Timeouts
+
+`app.Run` builds its `http.Server` from `Config.Server`:
+
+| Field | Variable | Default | Bounds |
+|-------|----------|---------|--------|
+| `ReadTimeout` | `APP_SERVER_READ_TIMEOUT` | `5s` | The whole request, body included |
+| `ReadHeaderTimeout` | `APP_SERVER_READ_HEADER_TIMEOUT` | `5s` | The request headers |
+| `WriteTimeout` | `APP_SERVER_WRITE_TIMEOUT` | `10s` | The whole response |
+| `IdleTimeout` | `APP_SERVER_IDLE_TIMEOUT` | `120s` | A keep-alive connection between requests |
+| `ShutdownTimeout` | `APP_SERVER_SHUTDOWN_TIMEOUT` | `30s` | The graceful drain |
+
+`neutron.New()` without `WithConfig` uses the same defaults. A `ReadHeaderTimeout` or `IdleTimeout` left at zero (a config written before those fields existed) falls back to `ReadTimeout`, as in `net/http`.
+
+The whole-request deadlines stay on for every route. A route whose response may outlive them, such as a download, an upload or a stream, opts out with `neutron.LongLived()` (see [Middleware](/docs/go/middleware)) instead of raising them for the whole app. The `neutronrealtime` SSE and WebSocket handlers manage their own deadlines and need no opt-out.
 
 ## Graceful Shutdown
 
-`app.Run()` handles `SIGINT`/`SIGTERM` automatically with a 30-second drain timeout.
+`app.Run()` handles `SIGINT`/`SIGTERM`: it stops accepting connections, drains in-flight requests for up to `ShutdownTimeout`, runs the `OnStop` hooks in reverse order, and returns.
+
+`net/http` does not cancel request contexts during the drain, so a response that only ends when its client leaves (an SSE stream, a WebSocket, a long poll) would hold the drain for the whole timeout. When the drain starts, `app.Run` closes the channel returned by `neutron.ShutdownSignal(ctx)`. The `neutronrealtime` handlers watch it: SSE streams end, so browsers reconnect to a live instance, and WebSockets close with status 1001. Your own streaming handlers can select on it too:
+
+```go
+select {
+case <-r.Context().Done():
+case <-neutron.ShutdownSignal(r.Context()):
+case msg := <-updates:
+    // ...
+}
+```
+
+Ordinary requests ignore it and finish normally. If you run your own `http.Server` around `app.Handler()`, wire the signal with `neutron.ContextWithShutdownSignal` from `BaseContext` and close it from `RegisterOnShutdown`.
 
 ### Lifecycle Hooks
 
@@ -95,30 +120,46 @@ Built-in `GET /health` endpoint registered automatically:
 ```json
 {
     "status": "ok",
-    "nucleus": true,
+    "nucleus": "connected",
     "version": "0.1.0"
 }
 ```
 
-Nucleus detection uses the `NucleusChecker` interface (optional).
+`nucleus` is `"connected"`, `"disconnected"` (and `status` becomes `"degraded"`) or `"unconfigured"` when the app registers no `NucleusChecker`.
 
 ## Environment Variables
+
+With `LoadConfig[neutron.Config]("APP")`, as above:
 
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `APP_SERVER_ADDR` | `:8080` | Listen address |
-| `APP_SERVER_READ_TIMEOUT` | `5s` | HTTP read timeout |
-| `APP_SERVER_WRITE_TIMEOUT` | `10s` | HTTP write timeout |
+| `APP_SERVER_READ_TIMEOUT` | `5s` | Whole-request read timeout |
+| `APP_SERVER_READ_HEADER_TIMEOUT` | `5s` | Header read timeout |
+| `APP_SERVER_WRITE_TIMEOUT` | `10s` | Whole-response write timeout |
+| `APP_SERVER_IDLE_TIMEOUT` | `120s` | Keep-alive idle timeout |
 | `APP_SERVER_SHUTDOWN_TIMEOUT` | `30s` | Graceful shutdown timeout |
-| `APP_DATABASE_URL` | — | Connection string (required) |
+| `APP_DATABASE_URL` | none | Connection string |
 | `APP_LOG_LEVEL` | `info` | Log level |
 | `APP_LOG_FORMAT` | `json` | Log format |
+
+`app.Run("")` listens on `NEUTRON_HOST`:`NEUTRON_PORT` (default all interfaces, port 8080); a non-empty address always wins.
+
+## Smaller Binaries
+
+Typed inputs are checked against their `validate:` struct tags by `go-playground/validator`, which adds roughly 2.8 MB to a small binary. A service that validates its own input can leave it out:
+
+```bash
+go build -tags neutron_novalidate ./cmd/server
+```
+
+That build fails closed. Registering a typed route whose input type (or any struct inside it) declares a `validate` tag panics at startup, and so does `neutron.Validate` on such a value, so input the types say to reject is never silently accepted. `go/benchmarks/binary-size/size.sh` in the repository measures the saving for your Go version.
 
 ## Docker
 
 ```dockerfile
 # Build stage
-FROM golang:1.22-alpine AS builder
+FROM golang:1.26-alpine AS builder
 WORKDIR /app
 COPY go.mod go.sum ./
 RUN go mod download

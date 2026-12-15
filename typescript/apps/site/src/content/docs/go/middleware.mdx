@@ -5,41 +5,87 @@ description: Built-in middleware and custom middleware patterns.
 
 Neutron Go middleware uses the standard `func(http.Handler) http.Handler` signature, compatible with the entire `net/http` ecosystem.
 
-## Built-In Middleware
+`neutron.New()` applies no middleware. Nothing wraps your routes, not even `Recover`, until you add it with `WithMiddleware`. Each `WithMiddleware` call appends, and the first layer added is the outermost.
+
+## The Default Stack
+
+`neutron.DefaultStack` returns the built-in middleware in the order the framework contract fixes, as a plain `[]neutron.Middleware`:
+
+```
+RequestID → Logging → Recovery → CORS → Compression → RateLimit → [CrossOrigin] → Auth → Timeout → OpenTelemetry
+```
+
+You configure its layers, not their order. A nil or zero field leaves that layer out:
 
 ```go
 app := neutron.New(
-    neutron.WithMiddleware(
-        neutron.Logger(logger),                          // Structured logging
-        neutron.Recover(),                               // Panic recovery
-        neutron.RequestID(),                             // X-Request-ID
-        neutron.CORS(neutron.CORSOptions{                // CORS headers
-            AllowOrigins:     []string{"https://example.com"},
-            AllowMethods:     []string{"GET", "POST"},
-            AllowHeaders:     []string{"Authorization"},
-            AllowCredentials: true,
-            MaxAge:           3600,
-        }),
-        neutron.RateLimit(100, 1000),                    // 100 RPS, burst 1000
-        neutron.Timeout(30 * time.Second),               // Request timeout
-        neutron.Compress(gzip.DefaultCompression),       // Gzip compression
-        neutron.OTel(neutron.OTelOptions{                // OpenTelemetry
-            ServiceName: "my-api",
-        }),
-    ),
+    neutron.WithMiddleware(neutron.DefaultStack(neutron.DefaultStackConfig{
+        Logger:      logger, // nil → slog.Default()
+        CORS:        &neutron.CORSOptions{AllowOrigins: []string{"https://app.example.com"}},
+        Compress:    true,
+        RateLimit:   &neutron.RateLimitConfig{RPS: 100, Burst: 1000},
+        CrossOrigin: &neutron.CrossOriginOptions{},
+        Auth:        requireSession, // func(http.Handler) http.Handler
+        Timeout:     30 * time.Second,
+        OTel:        &neutron.OTelOptions{ServiceName: "my-api"},
+    })...),
 )
 ```
 
 | Middleware | Description |
 |-----------|-------------|
+| `RequestID` | Generates the X-Request-Id header |
 | `Logger` | Method, path, status, duration, request_id |
 | `Recover` | Catches panics, returns 500 |
-| `RequestID` | Generates X-Request-Id header |
 | `CORS` | Cross-origin resource sharing |
-| `RateLimit` | Token bucket rate limiting, per client |
-| `Timeout` | Per-request deadline |
 | `Compress` | Gzip response compression |
+| `RateLimit` | Token bucket rate limiting, per client |
+| `CrossOrigin` | Refuses cross-site browser requests with unsafe methods |
+| `Timeout` | Per-request deadline |
 | `OTel` | OpenTelemetry trace context |
+
+Each is also exported on its own (`neutron.RequestID()`, `neutron.Logger(logger)`, `neutron.Recover()`, `neutron.CORS(opts)`, `neutron.Compress(level)`, `neutron.RateLimit(rps, burst)`, `neutron.CrossOrigin(opts)`, `neutron.Timeout(d)`, `neutron.OTel(opts)`) if you assemble a stack by hand. Keep the contract order when you do.
+
+### Composing your own stack
+
+Because `DefaultStack` returns a slice, an app-specific layer can sit outside it, and your own auth gate goes in the `Auth` slot:
+
+```go
+app := neutron.New(
+    neutron.WithMiddleware(maintenanceMode), // outermost, before RequestID
+    neutron.WithMiddleware(neutron.DefaultStack(cfg)...),
+)
+```
+
+A layer outside the stack runs before RequestID, Logging and Recovery: its requests carry no request ID, `Recover` does not catch its panics, and requests it answers are not logged, so keep it to simple gates. A gate in the `Auth` slot runs after CORS has answered preflights and after RateLimit and CrossOrigin have refused what they refuse. Route-specific layers go on a group (see Scoped Middleware below) and run inside the whole stack.
+
+## Request-Forgery Protection
+
+`neutron.CrossOrigin` wraps Go's `http.CrossOriginProtection`. It refuses cross-origin browser requests with unsafe methods (`POST`, `PUT`, `PATCH`, `DELETE`) with a 403 problem+json, detecting them from the `Sec-Fetch-Site` header, or else by comparing the `Origin` host with `Host`. It needs no token or cookie, so it is the recommended defence for JSON APIs. Token-based `neutron.CSRF` remains for apps that must also protect old browsers that send neither header.
+
+```go
+neutron.CrossOrigin(neutron.CrossOriginOptions{
+    TrustedOrigins:         []string{"https://app.example.com"}, // a separate front end
+    InsecureBypassPatterns: []string{"POST /webhooks/"},         // open to cross-site requests
+})
+```
+
+- An invalid origin or pattern panics at construction.
+- `GET`, `HEAD` and `OPTIONS` always pass. A WebSocket upgrade is a `GET`, so the WebSocket handler checks `Origin` itself (see [Real-Time](/docs/go/realtime)).
+- Requests with neither header (curl, server-to-server) pass, so API clients keep working.
+
+In `DefaultStack` it is the `CrossOrigin` field, between RateLimit and Auth: a forged request is refused before it reaches authentication, and a CORS preflight is still answered by CORS.
+
+## Long-Lived Routes
+
+`Timeout` and the server's `ReadTimeout`/`WriteTimeout` are right for ordinary routes and wrong for a download, an upload or a stream. Rather than raising them for the whole app, mark the route:
+
+```go
+r.Group("/live", neutron.LongLived()).HandleFunc("GET /events", events)
+r.Handle("GET /export", neutron.LongLived()(exportHandler))
+```
+
+`LongLived()` clears the server's read and write deadlines for the request and stops any enclosing `Timeout`; a `Timeout` nested inside it does not arm. The opt-out comes from routing only, so a client cannot escape `Timeout` by sending `Accept: text/event-stream`. A handler that decides for itself calls `neutron.StopTimeout(ctx)`. The `neutronrealtime` WebSocket and SSE handlers already do this. With the deadlines cleared, nothing bounds a stalled client, so a `LongLived` handler should set its own rolling write deadline with `http.ResponseController` and end when the request context is done.
 
 ## Rate limiting behind a proxy
 
