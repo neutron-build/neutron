@@ -77,7 +77,12 @@ fixes below; v0.5.0 includes it. See the [Go README](go/README.md) and
   cancelled on disconnect, failed write or drain.
 - `neutronrealtime/nucleusbridge`: `SSE(client, channel)` for
   `NewSSEHandler` and `ToHub`, the LISTEN/NOTIFY bridges outside
-  `neutronrealtime`.
+  `neutronrealtime`. `ToHub` listens again, with backoff (`WithBackoff`,
+  `WithOnError`), when its connection fails, including when the server's
+  `idle_session_timeout` ends the LISTEN session; `SSE` and
+  `nucleus.Client.Listen` return instead, so set that timeout above your
+  quietest channel or to 0 for long-lived streams. Notifications sent while
+  no connection is listening are lost.
 - Golden fixtures `contracts/schedule/golden.json` and
   `contracts/streaming/sse-framing.json`, read by the Go tests.
 

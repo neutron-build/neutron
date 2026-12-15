@@ -139,3 +139,64 @@ func TestToHubBroadcastsPayloads(t *testing.T) {
 		t.Fatal("ToHub did not return after cancel")
 	}
 }
+
+// When the server ends the LISTEN connection (an idle-session timeout, a
+// restart, pg_terminate_backend), ToHub reconnects and keeps forwarding,
+// instead of returning and leaving the room silent.
+func TestToHubReconnectsWhenTheListenConnectionDies(t *testing.T) {
+	client := testClient(t)
+	const channel = "nb_tohub_reconnect"
+	hub := neutronrealtime.NewHub()
+	conn := neutronrealtime.NewConn("c", 64)
+	hub.Register(conn)
+	hub.Subscribe("room", conn)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	returned := make(chan error, 1)
+	go func() { returned <- ToHub(ctx, client, channel, hub, "room") }()
+
+	receive := func(payload string) {
+		t.Helper()
+		done := make(chan struct{})
+		go notifyUntil(client, channel, payload, done)
+		defer close(done)
+		deadline := time.After(10 * time.Second)
+		for {
+			select {
+			case msg := <-conn.Send:
+				if string(msg) == payload {
+					return
+				}
+			case err := <-returned:
+				t.Fatalf("ToHub returned while waiting for %q: %v", payload, err)
+			case <-deadline:
+				t.Fatalf("notification %q never reached the hub", payload)
+			}
+		}
+	}
+	receive("before")
+
+	// End the listener's session from the server side, as an idle-session
+	// timeout does.
+	tag, err := client.Pool().Exec(context.Background(),
+		`SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+		 WHERE query = $1 AND pid <> pg_backend_pid()`, `LISTEN "`+channel+`"`)
+	if err != nil {
+		t.Skipf("cannot end the listener's session on this server: %v", err)
+	}
+	if tag.RowsAffected() == 0 {
+		t.Skip("listener session not found in pg_stat_activity")
+	}
+	receive("after")
+
+	cancel()
+	select {
+	case err := <-returned:
+		if err != nil {
+			t.Fatalf("ToHub after cancel = %v, want nil", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("ToHub did not return after cancel")
+	}
+}

@@ -194,6 +194,8 @@ go nucleusbridge.ToHub(ctx, db, "orders", hub, "orders")
 
 `nucleusbridge.SSE` holds one pooled connection per open stream. `ToHub` uses `Broadcast`, so its messages are not sequenced; for history, call `hub.Publish` from your own `Listen` callback. They replace `neutronrealtime.NucleusStream` and `NucleusHubBridge`, which are deprecated and planned for removal in v0.6.0.
 
+If the listening connection fails, `ToHub` listens again on a fresh one, backing off from 100ms to 30s (`nucleusbridge.WithBackoff`, `nucleusbridge.WithOnError`); notifications sent in the gap are lost, as LISTEN/NOTIFY does not buffer. `SSE` and `Listen` do not reconnect: they return. A server `idle_session_timeout` counts a connection waiting on LISTEN as idle, so it ends those streams on quiet channels; set it above your longest quiet period, or to 0.
+
 ## Multi-Instance Sync
 
 Send every message through NOTIFY and let each instance, the sender included, deliver it to its own hub. LISTEN takes one exact channel name (no wildcards), so put the room in the payload:

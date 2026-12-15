@@ -372,6 +372,14 @@ go nucleusbridge.ToHub(ctx, client, "orders", hub, "orders")
 
 `ToHub` uses `Broadcast`, so its messages are not sequenced. Call
 `hub.Publish` from your own `client.Listen` callback if you want history.
+
+If the listening connection fails, `ToHub` listens again on a fresh one,
+backing off from 100ms to 30s (`nucleusbridge.WithBackoff`,
+`nucleusbridge.WithOnError`); notifications sent in the gap are lost, as
+LISTEN/NOTIFY does not buffer. `SSE` and `client.Listen` do not reconnect:
+they return. A server `idle_session_timeout` counts a connection waiting on
+LISTEN as idle, so it ends those streams on quiet channels; set it above your
+longest quiet period, or to 0.
 `nucleusbridge.SSE` and `ToHub` replace the deprecated
 `neutronrealtime.NucleusStream` and `NucleusHubBridge`, which are planned for
 removal in v0.6.0.
