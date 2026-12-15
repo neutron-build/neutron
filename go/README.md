@@ -109,6 +109,48 @@ errors render as RFC 7807 `application/problem+json`; middleware
 (`Logger`, `Recover`, rate limiting, and the rest of the contract stack) is
 composed with `app.Router().Group(prefix, mw...)` or `WithMiddleware`.
 
+### Composing your own stack
+
+`neutron.New()` applies no middleware. Nothing wraps your routes, not even
+`Recover`, until you add it with `WithMiddleware`. Each `WithMiddleware` call
+appends, and the first layer added is the outermost.
+
+`neutron.DefaultStack(cfg)` returns the contract order (`FRAMEWORK_CONTRACT.md`
+§5) as a plain `[]neutron.Middleware`:
+
+```
+RequestID → Logging → Recovery → CORS → Compression → RateLimit → [CrossOrigin] → Auth → Timeout → OpenTelemetry
+```
+
+You configure its layers, not their order. Because the result is just a slice,
+an app-specific layer can sit outside it, and your own auth gate goes in the
+`Auth` slot:
+
+```go
+stack := neutron.DefaultStack(neutron.DefaultStackConfig{
+    CORS:        &neutron.CORSOptions{AllowOrigins: []string{"https://app.example.com"}},
+    Compress:    true,
+    RateLimit:   &neutron.RateLimitConfig{RPS: 20, Burst: 40},
+    CrossOrigin: &neutron.CrossOriginOptions{},
+    Auth:        requireSession, // func(http.Handler) http.Handler
+    Timeout:     15 * time.Second,
+})
+app := neutron.New(
+    neutron.WithMiddleware(maintenanceMode), // outermost, before RequestID
+    neutron.WithMiddleware(stack...),
+)
+```
+
+A layer outside the stack runs before RequestID, Logging and Recovery. Its
+requests carry no request ID, Recover does not catch its panics, and requests it
+answers are not logged, so keep it to simple gates. In the `Auth` slot, the
+gate runs after CORS has answered preflights and after RateLimit and
+CrossOrigin have refused what they refuse. Route-specific layers such as
+`LongLived` or a per-area auth check go on a group,
+`app.Router().Group(prefix, mw...)`, and run inside the whole stack.
+`ExampleDefaultStack` in `neutron/stack_example_test.go` runs this
+composition.
+
 ### Request-forgery protection
 
 `neutron.CrossOrigin(neutron.CrossOriginOptions{...})` wraps Go's
