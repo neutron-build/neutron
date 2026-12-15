@@ -67,6 +67,33 @@ func TestSSEWithoutFlusherIsProblem(t *testing.T) {
 	assertProblem(t, w, http.StatusInternalServerError, "internal", "Internal Server Error")
 }
 
+// unwrapOnly is a middleware-style wrapper that does not implement Flush
+// itself but exposes the writer it wraps.
+type unwrapOnly struct{ http.ResponseWriter }
+
+func (u unwrapOnly) Unwrap() http.ResponseWriter { return u.ResponseWriter }
+
+// Flushing goes through http.ResponseController, like the write deadline, so
+// a wrapper only needs Unwrap. A direct http.Flusher assertion used to refuse
+// such a chain with a 500.
+func TestSSEFlushesThroughUnwrap(t *testing.T) {
+	handler := SSEHandler(func(ctx interface{ Done() <-chan struct{} }, send func(string, []byte) error) error {
+		return send("message", []byte("hi"))
+	})
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(unwrapOnly{w}, httptest.NewRequest("GET", "/events", nil))
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200; body = %q", w.Code, w.Body.String())
+	}
+	if !w.Flushed {
+		t.Error("the stream was never flushed")
+	}
+	if got := w.Body.String(); got != "event: message\ndata: hi\n\n" {
+		t.Errorf("body = %q", got)
+	}
+}
+
 // A stream outlives the server's WriteTimeout: each write gets a rolling
 // deadline instead. Before this, every SSE stream served by App.Run ended
 // after the 10s default WriteTimeout with an unexpected EOF.

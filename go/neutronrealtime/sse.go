@@ -15,19 +15,21 @@ import (
 // outlives it (App.Run defaults that timeout to 10s), with a rolling
 // per-write deadline that still frees the handler when a client stops
 // reading.
-var sseWriteWindow = 30 * time.Second
+const sseWriteWindow = 30 * time.Second
 
 // SSEHandler returns an http.Handler that serves Server-Sent Events.
 // The stream function receives a send callback; it should block until done.
 //
 // The server's WriteTimeout does not cap the stream's lifetime: each write
-// gets its own deadline instead, when the ResponseWriter chain supports
-// http.ResponseController (wrappers must implement Unwrap). A send that
-// cannot complete within that window returns an error.
+// gets its own 30s deadline instead, which replaces the server's deadline
+// whether that is longer or shorter. A send that cannot complete within the
+// window returns an error. Deadlines and flushing both go through
+// http.ResponseController, so a middleware that wraps the ResponseWriter must
+// implement Unwrap (all of Neutron's do); if the chain cannot flush, the
+// handler answers 500 instead of streaming.
 func SSEHandler(stream func(ctx interface{ Done() <-chan struct{} }, send func(event string, data []byte) error) error) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		flusher, ok := w.(http.Flusher)
-		if !ok {
+		if !canFlush(w) {
 			neutron.WriteError(w, r, neutron.ErrInternal("streaming not supported"))
 			return
 		}
@@ -45,7 +47,7 @@ func SSEHandler(stream func(ctx interface{ Done() <-chan struct{} }, send func(e
 		}
 		extend()
 		w.WriteHeader(http.StatusOK)
-		flusher.Flush()
+		_ = rc.Flush()
 
 		send := func(event string, data []byte) error {
 			if strings.ContainsAny(event, "\r\n") {
@@ -55,12 +57,29 @@ func SSEHandler(stream func(ctx interface{ Done() <-chan struct{} }, send func(e
 			if _, err := w.Write(encodeSSE(event, data)); err != nil {
 				return err
 			}
-			flusher.Flush()
-			return nil
+			return rc.Flush()
 		}
 
 		_ = stream(r.Context(), send)
 	})
+}
+
+// canFlush reports whether http.ResponseController can flush w: w, or a
+// writer reached through its Unwrap chain, implements http.Flusher or
+// FlushError. It is the same walk ResponseController.Flush makes, done up
+// front so an unflushable chain gets an error response instead of a stream
+// that is silently buffered.
+func canFlush(w http.ResponseWriter) bool {
+	for {
+		switch t := w.(type) {
+		case http.Flusher, interface{ FlushError() error }:
+			return true
+		case interface{ Unwrap() http.ResponseWriter }:
+			w = t.Unwrap()
+		default:
+			return false
+		}
+	}
 }
 
 // encodeSSE frames one event. Each line of data becomes its own "data:" field
