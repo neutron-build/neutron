@@ -122,10 +122,11 @@ func (s *SQLModel) Exec(ctx context.Context, query string, args ...any) (int64, 
 
 // columnFieldMap maps result column names to struct field indices.
 //
-// A field's column is its `db` tag; without one, the name part of its `json`
-// tag; without either (or with `json:"-"`), its lower-cased Go name.
-// `db:"-"` excludes the field: it is never written by a scan, even when a
-// column happens to share its json or Go name.
+// A field's column is the name part of its `db` tag (options after a comma,
+// such as go/orm's `db:"name,nullable"`, are ignored); without one, the name
+// part of its `json` tag; without either (or with `json:"-"`), its lower-cased
+// Go name. `db:"-"` excludes the field: it is never written by a scan, even
+// when a column happens to share its json or Go name.
 //
 // When two fields claim the same column, an explicit `db` tag wins over a
 // name inferred from `json` or the Go name, and otherwise the first declared
@@ -144,6 +145,9 @@ func columnFieldMap(rt reflect.Type) map[string]int {
 		name, level := f.Tag.Get("db"), explicit
 		if name == "-" {
 			continue
+		}
+		if idx := strings.Index(name, ","); idx != -1 {
+			name = name[:idx]
 		}
 		if name == "" {
 			level = inferred

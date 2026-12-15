@@ -131,6 +131,37 @@ func TestScanRowTagPrecedence(t *testing.T) {
 	}
 }
 
+// A db tag's options (as go/orm writes them, db:"name,nullable") are not part
+// of the column name. Previously such a field mapped to a column literally
+// named "name,nullable" and was never filled.
+func TestColumnFieldMapStripsDBTagOptions(t *testing.T) {
+	type row struct {
+		Name     string `db:"name,nullable"`
+		Plain    string `db:"plain"`
+		Inferred string `db:",nullable" json:"inferred_col"`
+		Skipped  string `db:"-"`
+		Shadow   string `json:"name"`
+	}
+	got := columnFieldMap(reflect.TypeOf(row{}))
+	want := map[string]int{"name": 0, "plain": 1, "inferred_col": 2}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("columnFieldMap = %v, want %v", got, want)
+	}
+
+	rows := &mockScanRows{
+		cols: []string{"name", "plain", "inferred_col"},
+		oids: []uint32{pgtype.TextOID, pgtype.TextOID, pgtype.TextOID},
+		vals: []*string{strPtr("Ada"), strPtr("p"), strPtr("i")},
+	}
+	var r row
+	if err := scanRow(rows, &r); err != nil {
+		t.Fatal(err)
+	}
+	if r.Name != "Ada" || r.Plain != "p" || r.Inferred != "i" || r.Shadow != "" {
+		t.Errorf("scanned %+v", r)
+	}
+}
+
 // PostgreSQL's text rendering of timestamps parses even when the column does
 // not carry a timestamp OID (NI-004: "2026-08-13 02:56:38.833736+00" was
 // rejected as an unrecognized time format).
