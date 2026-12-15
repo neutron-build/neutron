@@ -465,7 +465,10 @@ All frameworks SHOULD apply middleware in this default order (outermost first):
 Request-forgery protection is optional. When an SDK's default stack offers
 it, as a cross-origin check on Fetch metadata (`Sec-Fetch-Site`, else
 `Origin` against `Host`) or as token CSRF, it MUST sit **after rate limiting
-and before authentication**. A forged request is then refused before it
+and before authentication**. When it falls back to `Origin` and knows the
+site's scheme (a TLS listener, or configuration behind a proxy), it SHOULD
+compare the scheme as well as the host, so an `http://` page on the same host
+is not treated as same-origin with an `https://` site. A forged request is then refused before it
 reaches authentication, a CORS preflight is still answered by the CORS layer,
 and rate limiting counts forged requests like any other. A refusal is a `403`
 with the `forbidden` problem type from §2.

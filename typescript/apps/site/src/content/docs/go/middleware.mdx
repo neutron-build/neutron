@@ -61,7 +61,7 @@ A layer outside the stack runs before RequestID, Logging and Recovery: its reque
 
 ## Request-Forgery Protection
 
-`neutron.CrossOrigin` wraps Go's `http.CrossOriginProtection`. It refuses cross-origin browser requests with unsafe methods (`POST`, `PUT`, `PATCH`, `DELETE`) with a 403 problem+json, detecting them from the `Sec-Fetch-Site` header, or else by comparing the `Origin` host with `Host`. It needs no token or cookie, so it is the recommended defence for JSON APIs. Token-based `neutron.CSRF` remains for apps that must also protect old browsers that send neither header.
+`neutron.CrossOrigin` wraps Go's `http.CrossOriginProtection`. It refuses cross-origin browser requests with unsafe methods (`POST`, `PUT`, `PATCH`, `DELETE`) with a 403 problem+json, detecting them from the `Sec-Fetch-Site` header, or else by comparing the `Origin` with the request: its host with `Host`, and its scheme with the site's. It needs no token or cookie, so it is the recommended defence for JSON APIs. Token-based `neutron.CSRF` remains for apps that must also protect old browsers that send neither header.
 
 ```go
 neutron.CrossOrigin(neutron.CrossOriginOptions{
@@ -70,7 +70,8 @@ neutron.CrossOrigin(neutron.CrossOriginOptions{
 })
 ```
 
-- An invalid origin or pattern panics at construction.
+- `SiteScheme` (`"https"` or `"http"`) is the scheme browsers use to reach the site. Without `Sec-Fetch-Site`, an `Origin` on the same host but another scheme (`http://example.com` posting to `https://example.com`) is refused. It defaults to `https` for a request received over TLS; set it behind a TLS-terminating proxy, where Go cannot tell, or the host alone is compared.
+- An invalid origin, pattern or `SiteScheme` panics at construction.
 - `GET`, `HEAD` and `OPTIONS` always pass. A WebSocket upgrade is a `GET`, so the WebSocket handler checks `Origin` itself (see [Real-Time](/docs/go/realtime)).
 - Requests with neither header (curl, server-to-server) pass, so API clients keep working.
 

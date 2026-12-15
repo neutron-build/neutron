@@ -159,14 +159,19 @@ composition.
 `neutron.CrossOrigin(neutron.CrossOriginOptions{...})` wraps Go's
 `http.CrossOriginProtection`. It refuses cross-origin browser requests with
 unsafe methods (`POST`, `PUT`, `PATCH`, `DELETE`) with a 403 problem+json. It
-detects them from `Sec-Fetch-Site`, or else by comparing the `Origin` host with
-`Host`. It needs no token, so it is the recommended defence for JSON APIs.
+detects them from `Sec-Fetch-Site`, or else by comparing the `Origin` with the
+request: its host with `Host`, and its scheme with the site's. It needs no token, so it is the recommended defence for JSON APIs.
 Token-based `neutron.CSRF` remains for apps that must also protect old browsers
 that send neither header.
 
 - `TrustedOrigins` admits other origins, such as a separate front end.
 - `InsecureBypassPatterns` exempts `ServeMux` patterns, such as a webhook.
-- An invalid origin or pattern panics at construction.
+- `SiteScheme` (`"https"` or `"http"`) is the scheme browsers use to reach
+  the site. Without `Sec-Fetch-Site`, an `Origin` on the same host but another
+  scheme (`http://example.com` posting to `https://example.com`) is refused.
+  It defaults to `https` for a request received over TLS; set it behind a
+  TLS-terminating proxy, where Go cannot tell, or the host alone is compared.
+- An invalid origin, pattern or `SiteScheme` panics at construction.
 - `GET`, `HEAD` and `OPTIONS` always pass, so a WebSocket upgrade (a `GET`)
   needs its own `Origin` check.
 - Requests with neither header (curl, server-to-server) pass.
@@ -236,9 +241,8 @@ for your Go version with `sh go/benchmarks/binary-size/size.sh`.
 
 The WebSocket upgrader (`coderws`) and the Nucleus bridges (`nucleusbridge`)
 are separate imports, so an app links `github.com/coder/websocket` or the
-database driver only if it uses them. Until the deprecated `NucleusStream` and
-`NucleusHubBridge` are removed, importing `neutronrealtime` itself still links
-`nucleus` and pgx.
+database driver only if it uses them. `neutronrealtime` itself does not
+import `nucleus` or pgx.
 
 ### WebSockets
 
@@ -270,6 +274,18 @@ app.Router().Handle("GET /ws/{room}", ws)
 - Each connection has a `SendBuffer` (default 256). When the buffer is full,
   broadcasts and `Conn.TrySend` drop the message for that client and count
   it in `Conn.Dropped`, so a slow client never blocks the sender.
+- `Conn.SendControl(ctx, msg)` is for replies that must arrive even when
+  `Send` is full: an acknowledgement, a refusal, a "you missed N messages"
+  notice. It goes on a separate lane that the writer sends ahead of the
+  `Send` backlog, and is never dropped. When the lane's few slots are full it
+  waits for `ctx`, or returns `ErrConnClosed` once the connection ends.
+- `Conn.CloseWith(code, reason)` closes the connection from any goroutine
+  with a chosen status code, such as 1008 when a session is revoked or
+  4000–4999 for your own codes. OnClose runs as usual.
+- Before a close requested by an `OnMessage` error or `CloseWith`, the writer
+  first sends what is already queued (control lane, then `Send`, within
+  `WriteTimeout`), so a reply queued just before the close arrives ahead of
+  the close frame.
 - `WebSocketHandler` and `WebSocketHandlerWithRoom` are the chat-style
   relays: they rebroadcast every client message to the hub or room, sender
   included. Since v0.5.0 they make the same `Origin` check and take no

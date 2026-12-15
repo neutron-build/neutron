@@ -33,7 +33,11 @@ fixes below; v0.5.0 includes it. See the [Go README](go/README.md) and
 - `neutron.CrossOrigin(CrossOriginOptions)`: request-forgery protection with
   Go's `http.CrossOriginProtection`, refusing cross-origin browser requests
   with unsafe methods as 403 problem+json. `DefaultStackConfig.CrossOrigin`
-  places it after RateLimit and before Auth.
+  places it after RateLimit and before Auth. Unlike the standard library,
+  it compares the `Origin` scheme too when `Sec-Fetch-Site` is absent: on a
+  request received over TLS, or with `CrossOriginOptions.SiteScheme` set
+  (`"https"` behind a TLS-terminating proxy), an `http://` origin on the same
+  host is refused.
 - The `neutron_novalidate` build tag compiles out go-playground/validator
   (about 2.8 MB). It fails closed: a typed route whose input declares
   `validate` tags panics at registration.
@@ -60,6 +64,19 @@ fixes below; v0.5.0 includes it. See the [Go README](go/README.md) and
   optional interfaces for `WebSocketConn`.
 - `Conn.TrySend` replies to one client without blocking, counting a full
   buffer in `Dropped`.
+- `Conn.SendControl(ctx, msg)`: a control lane for replies that must not be
+  dropped (acknowledgements, refusals, a "messages were dropped" notice). The
+  WebSocket writer sends it ahead of the `Send` backlog; it is never counted
+  in `Dropped`, and when its few slots are full it waits for `ctx` or the
+  connection's end (`ErrConnClosed`).
+- `Conn.CloseWith(code, reason)` closes a WebSocket connection with a chosen
+  status code (1008 for a revoked session, 4000–4999 for the application)
+  from any goroutine, not only by returning an error from `OnMessage`.
+- Before a close requested by `OnMessage` or `CloseWith`, the WebSocket
+  writer first writes what is already queued (control lane, then `Send`,
+  within `WriteTimeout`), so a reply queued just before the close reaches the
+  client. The writer used to choose at random between the close and a queued
+  reply, and lost the reply about once in 150 closes.
 - `neutronrealtime/coderws`, an `Upgrader` built on `github.com/coder/websocket`
   (new module dependency, linked only by programs that import `coderws`).
 - Hub history: `NewHub(WithHistory(n))`, `Hub.Publish` (each message's
@@ -126,6 +143,14 @@ fixes below; v0.5.0 includes it. See the [Go README](go/README.md) and
   the same bytes; its context is now also cancelled when the drain starts.
 - `App.Run` binds with `net.Listen` before serving and releases its signal
   registration when it returns.
+- `Recover` logs the request ID (quoted) with the panic, so the panic can be
+  matched with the access-log line.
+- `NucleusStream` and `NucleusHubBridge` (deprecated) are generic over the
+  client, so `neutronrealtime` no longer imports `nucleus`, and a program
+  that imports it without the database no longer links pgx. Calls with a
+  `*nucleus.Client` compile unchanged; an untyped `nil` client now needs a
+  conversion, and the functions cannot be used as values without
+  instantiation.
 
 #### Deprecated
 
@@ -135,9 +160,9 @@ fixes below; v0.5.0 includes it. See the [Go README](go/README.md) and
 
 #### Planned for v0.6.0
 
-- Remove `NucleusStream` and `NucleusHubBridge`. `neutronrealtime` then no
-  longer imports `nucleus` or pgx, and `TestCorePackagesStayDriverFree`
-  checks the whole package.
+- Remove `NucleusStream` and `NucleusHubBridge`. (`neutronrealtime` already
+  no longer imports `nucleus` or pgx; `TestCorePackagesStayDriverFree`
+  checks the whole package.)
 
 ### Go v0.4.2
 

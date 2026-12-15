@@ -54,6 +54,8 @@ What the handler does for you:
 - **Timeouts.** It stops any enclosing `neutron.Timeout`, because the connection is meant to outlive it.
 - **Graceful shutdown.** When the server starts its drain, it closes connections with status 1001 (going away), so clients reconnect to a live instance.
 - **Slow clients.** A full `SendBuffer` drops the message for that client and counts it in `Conn.Dropped()`, so a slow client never blocks a broadcast. Reply to one client with `Conn.TrySend`, which never blocks; writing to `Conn.Send` directly blocks when the buffer is full and panics once the connection has closed.
+- **Replies that must arrive.** `Conn.SendControl(ctx, msg)` queues on a separate control lane that the writer sends ahead of the `Send` backlog and never drops: use it for acknowledgements, refusals and "you missed N messages" notices. When its few slots are full it waits for `ctx`, or returns `ErrConnClosed` once the connection ends.
+- **Closing with a code.** `Conn.CloseWith(code, reason)` closes from any goroutine with a chosen status code, such as 1008 when a session is revoked, or 4000–4999 for your own codes. Before a close requested this way or by an `OnMessage` error, the writer sends what is already queued (control lane, then `Send`, within `WriteTimeout`), so a reply queued just before the close arrives ahead of the close frame.
 
 `WebSocketHandler(hub, upgrader)` and `WebSocketHandlerWithRoom(hub, room, upgrader)` are chat-style relays built on the same handler: every client message is rebroadcast to the hub or room, sender included.
 
