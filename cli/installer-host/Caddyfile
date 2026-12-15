@@ -2,13 +2,24 @@
     auto_https off
 }
 :80 {
+    # TLS ends at the front proxy, which passes these headers through.
+    # HSTS matters most here: the body is piped into `sh`.
+    header {
+        Strict-Transport-Security "max-age=31536000; includeSubDomains"
+        Content-Security-Policy "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+        X-Content-Type-Options "nosniff"
+        X-Frame-Options "DENY"
+        Referrer-Policy "no-referrer"
+        Permissions-Policy "camera=(), geolocation=(), microphone=(), payment=(), usb=()"
+        Cross-Origin-Resource-Policy "same-origin"
+        -Server
+    }
     @installer path / /install.sh
     handle @installer {
         root * /var/www
         rewrite * /install.sh
         header Content-Type "text/plain; charset=utf-8"
         header Cache-Control "no-cache"
-        header X-Content-Type-Options "nosniff"
         file_server
     }
     handle {
