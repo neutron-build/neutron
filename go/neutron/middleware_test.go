@@ -6,6 +6,7 @@ import (
 	"compress/gzip"
 	"fmt"
 	"io"
+	"log"
 	"log/slog"
 	"net"
 	"net/http"
@@ -101,6 +102,28 @@ func TestRecoverMiddleware(t *testing.T) {
 
 	if w.Code != http.StatusInternalServerError {
 		t.Errorf("status = %d, want 500", w.Code)
+	}
+}
+
+// W11: the panic log line carries the request ID, so it can be matched with
+// the access-log line for the same request.
+func TestRecoverLogsRequestID(t *testing.T) {
+	var buf bytes.Buffer
+	prev, prevFlags := log.Writer(), log.Flags()
+	log.SetOutput(&buf)
+	log.SetFlags(0)
+	defer func() { log.SetOutput(prev); log.SetFlags(prevFlags) }()
+
+	handler := RequestID()(Recover()(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		panic("boom")
+	})))
+	r := httptest.NewRequest("GET", "/", nil)
+	r.Header.Set("X-Request-Id", "req-7\nforged")
+	handler.ServeHTTP(httptest.NewRecorder(), r)
+
+	first, _, _ := strings.Cut(buf.String(), "\n")
+	if want := `request_id="req-7\nforged"`; !strings.Contains(first, want) || !strings.Contains(first, "boom") {
+		t.Errorf("panic log line = %q, want it to contain %s and the panic value", first, want)
 	}
 }
 

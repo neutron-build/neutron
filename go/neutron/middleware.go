@@ -124,7 +124,8 @@ func Logger(logger *slog.Logger) Middleware {
 }
 
 // Recover returns middleware that catches panics and returns a 500 error.
-// The panic details are logged server-side but NOT exposed to the client.
+// The panic details are logged server-side, with the request ID set by
+// RequestID, but NOT exposed to the client.
 //
 // http.ErrAbortHandler is re-panicked, not handled (GO-09): it is how the
 // compression middleware signals "response already partially on the wire,
@@ -140,7 +141,11 @@ func Recover() Middleware {
 						log.Printf("[neutron] aborting response after mid-stream panic (headers already sent; no in-band error possible)")
 						panic(rec)
 					}
-					log.Printf("[neutron] panic recovered: %v\n%s", rec, debug.Stack())
+					// The request ID ties the panic to the access-log line
+					// (RequestID runs before Recover). It is quoted: a
+					// client may have chosen it.
+					log.Printf("[neutron] panic recovered (request_id=%q): %v\n%s",
+						RequestIDFromContext(r.Context()), rec, debug.Stack())
 					err := ErrInternal("An unexpected error occurred")
 					WriteError(w, r, err)
 				}
