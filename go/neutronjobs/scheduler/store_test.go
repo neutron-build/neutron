@@ -3,6 +3,7 @@ package scheduler
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -93,9 +94,11 @@ func TestFileStorePersistsAcrossReopen(t *testing.T) {
 	}
 }
 
-// The claim is on disk before the Func starts: a crash during the run cannot
-// cause the occurrence to run again.
-func TestFileStoreClaimIsDurableBeforeRun(t *testing.T) {
+// The claim is in the store's file before the Func starts, so a restart
+// after the run has begun does not run the occurrence again. This checks
+// what a reader of the file sees, not that it reached the disk; the fsync
+// ordering is checked by TestFileStoreSyncsBeforeClaimReturns.
+func TestFileStoreClaimIsWrittenBeforeRun(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "s.json")
 	st, err := NewFileStore(path)
 	if err != nil {
@@ -127,6 +130,82 @@ func TestFileStoreClaimIsDurableBeforeRun(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("run never happened")
+	}
+}
+
+// A claim is durable before Claim reports it: the temporary file is synced
+// before the rename, and the directory after it, and only then does Claim
+// return true. A directory sync that fails for a reason other than the
+// platform not supporting it fails the claim.
+func TestFileStoreSyncsBeforeClaimReturns(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "s.json")
+	st, err := NewFileStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fs := st.(*fileStore)
+	var steps []string
+	fs.trace = func(step string) { steps = append(steps, step) }
+	platformSync := fs.syncDir
+	var syncErr error
+	fs.syncDir = func(dir string) error {
+		steps = append(steps, "sync-dir")
+		if syncErr != nil {
+			return syncErr
+		}
+		return platformSync(dir)
+	}
+
+	at := utc("2026-02-01T01:00:00Z")
+	if ok, err := st.Claim(context.Background(), "x", at); !ok || err != nil {
+		t.Fatalf("claim = %v, %v", ok, err)
+	}
+	if got, want := strings.Join(steps, " "), "sync-temp rename sync-dir"; got != want {
+		t.Fatalf("steps = %q, want %q", got, want)
+	}
+
+	syncErr = errors.New("I/O error")
+	if ok, err := st.Claim(context.Background(), "x", at.Add(time.Hour)); ok || err == nil {
+		t.Fatalf("claim with a failing directory sync = %v, %v; want false and an error", ok, err)
+	}
+	if last, _ := st.Last(context.Background(), "x"); !last.Equal(at) {
+		t.Fatalf("Last after a failed claim = %v, want %v", last, at)
+	}
+}
+
+// Temporary files are found by listing the directory, not by a glob, so a
+// path with glob metacharacters still has its leftovers removed, and only
+// this store's own temporary files are touched.
+func TestFileStoreCleanupMatchesOnlyItsOwnTempFiles(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "jobs [prod]*?")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "s.json")
+	write := func(name string) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	mine := write("s.json.tmp-123456")
+	others := []string{
+		write("s.json.tmp-backup"),     // not a CreateTemp name
+		write("s.json.tmp-foo.tmp-42"), // another store's temp file
+		write("other.json.tmp-123456"), // another store's temp file
+		write("s.json.tmp-"),           // no random part
+	}
+	if _, err := NewFileStore(path); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(mine); !os.IsNotExist(err) {
+		t.Errorf("own temp file not removed: %v", err)
+	}
+	for _, p := range others {
+		if _, err := os.Stat(p); err != nil {
+			t.Errorf("%s was touched: %v", filepath.Base(p), err)
+		}
 	}
 }
 
