@@ -28,7 +28,9 @@ import (
 // an occurrence inside a spring-forward gap is skipped for that day, and one
 // inside a fall-back overlap fires twice (once per instant that shows that
 // wall-clock time). Jobs that must not repeat, such as backups, should be
-// idempotent or be scheduled outside the 01:00-03:00 local window.
+// idempotent or be scheduled outside the zone's DST transition window: the
+// wall-clock times its changes skip or repeat, which differ by zone (some
+// zones change at midnight, and some shift by 30 minutes).
 //
 // Each call starts its own in-process timer. Schedule does not deduplicate
 // across processes: two replicas that both call it enqueue the job twice per
