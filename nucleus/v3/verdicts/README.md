@@ -10,9 +10,9 @@ Format: `key: value` lines, exactly these keys, then free text.
 ```
 Card: <ID>
 Class: spec | core | standard | test | experiment | bench | mechanical
-Card-gate: P | S                 (copied from the card's Gate: line)
+Card-gate: P | S                 (the card's Gate: letter; a remark in parentheses may follow)
 Verdict: MERGE | MERGE-WITH-FOLLOWUPS | REWORK | ESCALATE
-Gate-tier: P | S                 (P = Opus, S = GLM)
+Gate-tier: P | S                 (P = Opus, S = GLM; after S, a remark in parentheses may follow)
 Gate-model: <model id, e.g. claude-opus-5-5>
 Gate-session: <T3 task id / agent id of the gating session>
 Date: <YYYY-MM-DD>
@@ -23,8 +23,25 @@ Followups: <card ids, comma-separated> | none
 ```
 
 Rules: an orchestrator never gates a card it authored, nor any spec edit; a P
-card needs a P verdict; REWORK and ESCALATE verdicts are committed too (they
-block the merge and keep the history).
+card needs a P verdict, the one exception below excepted; REWORK and ESCALATE
+verdicts are committed too (they block the merge and keep the history).
+
+A remark is one parenthesised text, after a space, to the end of the line:
+`Gate-tier: S (OWNER DECISION 2026-12-01: ...)`, or `Card-gate: P (by ...)`
+copied from a card's `Gate:` line. `Gate-tier: P` takes none. Any other value,
+the format line above left unfilled included, is refused.
+
+**A tests-only card may take a GLM gate (OWNER DECISION 2026-12-01, card
+ENF-GLMGATE-1).** A `Gate: P` card whose Touch only holds no file under `src/`
+(tests only) is gated by a fresh GLM session, and its verdict cites the
+decision on the `Gate-tier` line. `merge-card.sh` and the audit accept a
+tier-S verdict on a P card only when that line's remark cites `OWNER DECISION
+2026-12-01` and every path the merge changes, the verdict file excepted, is
+under `crates/<crate>/tests/`, in any crate (at merge time, every entry of the
+card's Touch only list too). Anything else on a P card needs a tier-P verdict,
+and a `CORE_PATHS` path still needs one unless it is such a test file. The
+audit has no card: it judges the merge's paths. Who gated is not checked (the
+trust limit below).
 
 **Trust limit.** Verdict authorship is not cryptographically authenticated: a
 verdict file written by an orchestrator that claims `Gate-tier: P` is detectable
