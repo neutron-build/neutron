@@ -227,17 +227,17 @@ check_merge() {
   verdict=$(vfield "$v" Verdict); tier=$(vfield "$v" Gate-tier); gexit=$(vfield "$v" Gate-exit)
   model=$(vfield "$v" Gate-model); vcard=$(vfield "$v" Card); vgate=$(vfield "$v" Card-gate)
   vclass=$(vfield "$v" Class); vcommit=$(vfield "$v" Commit)
-  # ENF-GLMGATE-1: a tier field may carry a remark, in one shape: the letter,
-  # white space, and one parenthesised text to the end of the line. Gate-tier
-  # takes it on S only, where the GLM-gate rule below reads it (tier_note): a
-  # P verdict's field is still exactly `P`. Card-gate takes it on either
-  # letter, so a verdict may copy a card's `Gate: P (by ...)` line, whose
-  # letter is all merge-card.sh reads. Any other value is kept whole and
-  # refused below: `S(x)`, `P (x)` as a tier, or the README format's own
-  # `P | S (...)` left unfilled, which a first-word reading would take as P.
-  local re_tier='^S[[:space:]]+(\(.+\))$' re_gate='^([PS])[[:space:]]+\(.+\)$'
-  if [[ $tier =~ $re_tier ]]; then tier=S tier_note=${BASH_REMATCH[1]}; fi
-  if [[ $vgate =~ $re_gate ]]; then vgate=${BASH_REMATCH[1]}; fi
+  # ENF-GLMGATE-1: a tier-S verdict on a Gate: P card may carry a remark after
+  # Gate-tier's letter, read by the GLM-gate rule below (tier_note), and then
+  # after Card-gate's too, so it may copy a card's `Gate: P (by ...)` line,
+  # whose letter is all merge-card.sh reads. One shape: the letter, white
+  # space, one parenthesised text to the end of the line. Every other value is
+  # kept whole and refused below, as before: a remark on a P verdict or on an S
+  # card, `S(x)`, or the README format's own `P | S (...)` left unfilled, which
+  # a first-word reading would take as P. So this reading can only lead to the
+  # GLM-gate rule, which takes test files alone.
+  local re_tier='^S[[:space:]]+(\(.+\))$' re_gate='^P([[:space:]]+\(.+\))?$'
+  if [[ $vgate =~ $re_gate && $tier =~ $re_tier ]]; then tier=S vgate=P tier_note=${BASH_REMATCH[1]}; fi
 
   [ "$vcard" = "$id" ] || errs+=("verdict Card is '$vcard', not '$id'")
   case $verdict in MERGE|MERGE-WITH-FOLLOWUPS) ;; *) errs+=("verdict is '$verdict'") ;; esac
