@@ -6451,16 +6451,16 @@ scratch; expect_ok "GLM gate 31: under a GLM gate the Commit rule is unchanged: 
 tcard_note GL17 "$GLM_T/n.rs"; branch GL17 "$GLM_T/n.rs"; gverdict GL17 MERGE 'P (by OWNER DECISION 2026-12-01 item (1): a tests-only card with no src/ file in Touch takes a GLM gate, then an Opus batch audit)'
 scratch; expect_ok "GLM gate 32: a card whose own Gate: line carries a remark (card A-4c0-T-F2's form) and a verdict whose Card-gate copies it merge: the remark is set aside" mc GL17
 expect_ok "GLM gate 33: the audit accepts that pass" audit_n 1
-# A remark elsewhere grants nothing.
-card GL18 S standard; branch GL18 nucleus/v3/spikes/gl18.txt; verdict GL18 "S (a remark)" MERGE standard S
-scratch; expect_ok "GLM gate 34: an S card's tier-S verdict with a remark merges a spikes/ change, as a bare S does" mc GL18
+# A remark is read nowhere else: these verdicts are refused, as before the rule.
+card GL18 S standard; branch GL18 nucleus/v3/spikes/gl18.txt; verdict GL18 "$GLM_CITE" MERGE standard S
+scratch; expect_ok "GLM gate 34: an S card's verdict with a remark is refused, as before: the remark is for a Gate: P card" out_has "Gate-tier '$GLM_CITE' is not P or S" -- mc GL18
 card GL19 P core; branch GL19 nucleus/v3/scripts/gl19.sh; verdict GL19 "P (a remark)" MERGE core P
 scratch; expect_ok "GLM gate 35: Gate-tier P with a remark is refused, as before: a P verdict's field is exactly P" out_has "Gate-tier 'P (a remark)' is not P or S" "nucleus/v3/scripts/gl19.sh is under CORE_PATHS and needs a P verdict" -- mc GL19
 # The CORE lift is the exception's alone: no existing row changes a crates/ path.
 card GL23 S standard; branch GL23 nucleus/v3/crates/nucleus-store/src/gl23.rs; verdict GL23 S MERGE standard S
 scratch; expect_ok "GLM gate 36: an S card's bare tier-S verdict on a src/ file under a CORE crate is refused, as before" out_has "nucleus/v3/crates/nucleus-store/src/gl23.rs is under CORE_PATHS and needs a P verdict" -- mc GL23
-card GL24 S standard; branch GL24 "$GLM_T/q.rs"; verdict GL24 "$GLM_CITE" MERGE standard S
-scratch; expect_ok "GLM gate 37: an S card's tier-S verdict that cites the decision on a test file under a CORE crate is refused, as before: the lift is for a Gate: P card only" out_has "nucleus/v3/crates/nucleus-store/tests/q.rs is under CORE_PATHS and needs a P verdict" -- mc GL24
+card GL24 S standard; branch GL24 "$GLM_T/q.rs"; verdict GL24 S MERGE standard S
+scratch; expect_ok "GLM gate 37: an S card's bare tier-S verdict on a test file under a CORE crate is refused, as before: the lift is for a Gate: P card only" out_has "nucleus/v3/crates/nucleus-store/tests/q.rs is under CORE_PATHS and needs a P verdict" -- mc GL24
 # The citation is read on the Gate-tier line, not anywhere in the verdict.
 tcard GL22 "$GLM_T/p.rs"; branch GL22 "$GLM_T/p.rs"
 printf 'Card: GL22\nClass: impl\nCard-gate: P\nVerdict: MERGE\nGate-tier: S\nGate-model: test-model\nGate-session: t\nDate: 2026-12-01\nGate-exit: GATE EXIT=0\nCommit: %s\nMutants: n/a\nFollowups: none\n\n## Verdict in brief\n\nGated at tier S by OWNER DECISION 2026-12-01 item (1).\n' "$(git -C "$r" rev-parse HEAD)" >"$v3/verdicts/GL22.md"
@@ -6483,6 +6483,8 @@ tcard GL28 "$GLM_T/r.rs"; branch GL28 "$GLM_T/r.rs"; verdict GL28 "P | S        
 scratch; expect_ok "GLM gate 44: the README format's own Gate-tier and Card-gate lines, left unfilled, are refused (a first-word reading would take both as P)" out_has "Gate-tier 'P | S                 (P = Opus, S = GLM)' is not P or S" "Card-gate 'P | S                 (the card's Gate: letter)' is not P or S" -- mc GL28
 tcard GL29 "$GLM_T/s.rs"; branch GL29 "$GLM_T/s.rs" gl29.txt nucleus/v3/docs/gl29.md nucleus/v3/verdicts/README.md nucleus/v3/verdicts/BOOT.md; gverdict GL29 MERGE P
 scratch; expect_ok "GLM gate 45: under a GLM gate a file outside nucleus/v3, a docs/ file, the verdict README and another card's verdict keep their own refusals" out_has "gl29.txt is outside nucleus/v3 and needs a P verdict" "nucleus/v3/docs/gl29.md: docs/ changes need Class: spec and a P verdict" "nucleus/v3/verdicts/README.md needs a P verdict" "nucleus/v3/verdicts/BOOT.md: a card may change only its own verdict file" -- mc GL29
+card GL30 P core; branch GL30 nucleus/v3/scripts/gl30.sh; verdict GL30 P MERGE core "P (by OWNER DECISION 2026-12-01 item (1))"
+scratch; expect_ok "GLM gate 46: a P verdict whose Card-gate carries a remark is refused, as before" out_has "Card-gate 'P (by OWNER DECISION 2026-12-01 item (1))' is not P or S" -- mc GL30
 expect_ok "git state: none after the GLM-gate rows" no_state
 # --- Step 3 self-test (X-6-F1-F2-F3-F1-F4) -----------------------------------
 # A throwaway script that sources nothing but the suite's own abort-trap block
