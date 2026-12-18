@@ -10,9 +10,9 @@ Format: `key: value` lines, exactly these keys, then free text.
 ```
 Card: <ID>
 Class: spec | core | standard | test | experiment | bench | mechanical
-Card-gate: P | S                 (the card's Gate: letter; a remark in parentheses may follow)
+Card-gate: P | S                 (the card's Gate: letter; a remark: see below)
 Verdict: MERGE | MERGE-WITH-FOLLOWUPS | REWORK | ESCALATE
-Gate-tier: P | S                 (P = Opus, S = GLM; after S, a remark in parentheses may follow)
+Gate-tier: P | S                 (P = Opus, S = GLM; a remark: see below)
 Gate-model: <model id, e.g. claude-opus-5-5>
 Gate-session: <T3 task id / agent id of the gating session>
 Date: <YYYY-MM-DD>
@@ -26,10 +26,11 @@ Rules: an orchestrator never gates a card it authored, nor any spec edit; a P
 card needs a P verdict, the one exception below excepted; REWORK and ESCALATE
 verdicts are committed too (they block the merge and keep the history).
 
-A remark is one parenthesised text, after a space, to the end of the line:
-`Gate-tier: S (OWNER DECISION 2026-12-01: ...)`, or `Card-gate: P (by ...)`
-copied from a card's `Gate:` line. `Gate-tier: P` takes none. Any other value,
-the format line above left unfilled included, is refused.
+A remark is one parenthesised text, after a space, to the end of the line. Only
+a tier-S verdict on a P card takes one: `Gate-tier: S (OWNER DECISION
+2026-12-01: ...)`, and with it `Card-gate: P (by ...)` if the card's `Gate:`
+line reads so. Any other value is refused, the two format lines above left
+unfilled included.
 
 **A tests-only card may take a GLM gate (OWNER DECISION 2026-12-01, card
 ENF-GLMGATE-1).** A `Gate: P` card whose Touch only holds no file under `src/`
