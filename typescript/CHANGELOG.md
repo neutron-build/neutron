@@ -2,6 +2,31 @@
 
 All notable changes to this project are documented in this file.
 
+## 2026-12-17 (core 0.5.8, cli 0.5.8)
+
+### Security
+
+- **core: dependency floors moved past published advisories.** An app that
+  updates to core 0.5.8 can no longer resolve a vulnerable copy through
+  core's ranges:
+  - `@hono/node-server` `^2.1.6` (was `^2.1.3`): GHSA-jpvv-r467-5p4w
+    (a backslash in the request path is parsed as a path separator) and
+    GHSA-qv5m-9pm6-hqp3 (unhandled `ECONNRESET` during an async response).
+    `neutron start` and the Docker adapter serve through this package.
+  - `hono` peer `^4.13.16` (was `^4.13.11`): GHSA-h7mg-cq63-vhpq (RegExpRouter
+    skips wildcard middleware for some route sets), GHSA-4m76-xfj5-7975
+    (`mount()` forwards a path that bypasses scoped middleware),
+    GHSA-46wx-v44x-9hh2, GHSA-4h7h-rv7c-7m2v and GHSA-3gg2-335m-rxc6.
+  - `ws` `^8.23.0` (was `^8.18.0`): GHSA-37g9-w4hg-h9qr, memory exhaustion
+    through unbounded automatic pong replies. Core's realtime WebSocket
+    server uses this package.
+- **cli: `vite` `^8.3.7`** (was `^8.3.3`): GHSA-p4f5-76q4-ffq7, remote code
+  execution through a network-exposed dev server (`neutron-ts dev --host`).
+  Production builds were not affected.
+
+No framework code changed. Apps whose lockfile already resolves these
+versions or later get nothing new from the update except the guarantee.
+
 ## 2026-12-08 (core 0.5.7, cli 0.5.7)
 
 ### Added
