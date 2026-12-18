@@ -176,9 +176,20 @@ pub enum BindError {
     /// 42712 `table name "%s" specified more than once` (§2.4).
     #[error("table name \"{0}\" specified more than once")]
     TableNameRepeated(String),
-    /// 42703 `column "%s" does not exist` (§2.4, §2.6, §3.8).
-    #[error("column \"{0}\" does not exist")]
-    ColumnNotFound(String),
+    /// 42703 `column "%s" does not exist` (§2.4, §2.6, §3.8); with DETAIL
+    /// `There is a column named "%s" in table "%s", but it cannot be
+    /// referenced from this part of the query.` when `unreachable` names the
+    /// relation that has the column and the reference cannot reach, an
+    /// INSERT's target from its source (§3.8; PG 17.11's `errorMissingColumn`;
+    /// card C-2i, D-8).
+    #[error("column \"{column}\" does not exist")]
+    ColumnNotFound {
+        /// The column.
+        column: String,
+        /// The exposed name of the relation that has the column, when a
+        /// reference from here cannot reach it.
+        unreachable: Option<String>,
+    },
     /// 42703 `column %s.%s does not exist` (§2.4).
     #[error("column {qualifier}.{column} does not exist")]
     QualifiedColumnNotFound {
@@ -537,10 +548,24 @@ impl BindError {
                 ),
             ),
             TableNameRepeated(_) => (DUPLICATE_ALIAS, self.to_string(), None, None),
-            ColumnNotFound(_)
+            ColumnNotFound {
+                unreachable: None, ..
+            }
             | QualifiedColumnNotFound { .. }
             | ColumnOfRelationNotFound { .. }
             | UsingColumnMissing { .. } => (UNDEFINED_COLUMN, self.to_string(), None, None),
+            // The column is a table's that the reference cannot reach (§3.8; card C-2i, D-8).
+            ColumnNotFound {
+                column,
+                unreachable: Some(table),
+            } => (
+                UNDEFINED_COLUMN,
+                self.to_string(),
+                Some(format!(
+                    "There is a column named \"{column}\" in table \"{table}\", but it cannot be referenced from this part of the query."
+                )),
+                None,
+            ),
             QualifiedColumnUnreachable { qualifier, column } => (
                 UNDEFINED_COLUMN,
                 self.to_string(),

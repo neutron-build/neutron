@@ -35,6 +35,17 @@
 //! over a common type with an unknown input; the clause of an INSERT's
 //! general VALUES source, read and called; and the record of an aggregate
 //! over a subquery with columns of its own.
+//!
+//! Card C-2i (QUEUE rows C-2f-F1, C-2f-F4 and C-2f-T7; verdict C-2f): the
+//! length node of a typed or unknown NULL at an INSERT source's output, the
+//! one of a NULL assigned to the double's typmod'd array column, an
+//! aggregate's arguments bound once (G01's orphan entry gone), and the
+//! record of the mixed-level aggregate, which does not depend on its level.
+//!
+//! Card C-2i's rework (verdict C-2i): the record of N1, an outer level's
+//! aggregate inside an inner one's arguments, not nested (follow-up C-2i-F1),
+//! and of a GROUP BY item by position bound once, with the equality of an
+//! unknown select item resolved to text (follow-up C-2i-F2).
 
 // Test code: its helpers may unwrap and panic (PLAN-v3 §6.1).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -92,6 +103,11 @@ const TIMESTAMP: Fun = (1961, "timestamp");
 // a varchar argument converted to text (card C-2f).
 const COUNT_ANY: Fun = (2147, "count");
 const MAX_TEXT: Fun = (2129, "max");
+// `sum(bigint)`, of result numeric: the argument of N1's `sum` is `u.a +
+// count(t.a)`, an int4 beside a count, whose `+` is `int48pl(integer,
+// bigint)` (card C-2i's rework, N1's row).
+const SUM_INT8: Fun = (2107, "sum");
+const INT48PL: Fun = (1278, "int48pl");
 
 // Card C-2h (draft 4 of §5.1): the functions of the type-family closure's
 // slices, by PG17's oid and name, as the second fixture file's rows give them.
@@ -1054,6 +1070,27 @@ fn t_priv_record() {
             &[("u", Some(&[2]), None, None, false)],
             rec(&[], &[TEXTEQ], &[]),
         ),
+        // Card C-2i, follow-up C-2i-F2 (verdict C-2i's F2; PG17
+        // `transformGroupClauseExpr`, `findTargetlistEntrySQL92`): a GROUP BY
+        // item by position or by an output column's name is the select item's
+        // expression, bound once. At the base and the card's tip the record
+        // held `u` twice, the second entry read by nothing; and the group key
+        // of an unknown select item was unknown, so no equality was recorded
+        // where §5.1 gives the item's, text after §3.3's resolution (PG17
+        // `addTargetToGroupList`, code reading, not run).
+        (
+            "SELECT (SELECT a FROM u LIMIT 1) FROM t GROUP BY 1",
+            &[
+                ("t", Some(&[]), None, None, false),
+                ("u", Some(&[1]), None, None, false),
+            ],
+            rec(&[INT8], &[INT4EQ], &[]),
+        ),
+        (
+            "SELECT 'y' FROM t GROUP BY 1",
+            &[("t", Some(&[]), None, None, false)],
+            rec(&[], &[TEXTEQ], &[]),
+        ),
         // Card C-2d, follow-up C-2c-F1 (verdict C-2c's N pairs; PG 17.11,
         // the gate's `pg/c2c.out`): the ON condition and the USING
         // comparisons of a parenthesized join on the right of a join stay in
@@ -1704,19 +1741,124 @@ fn t_priv_record() {
         ),
         // Card C-2f, the sweep pilot's N-1 (D-11; PG 17.11,
         // `C-2f-card/pg/c2f3.out` G01): the outer `count`'s level reads no
-        // column, the inner `max` reads `tv (v)`. XX000 at the base. The
-        // middle entry is the first binding's: §2.6's nesting check binds an
-        // aggregate's arguments twice (card C-2a), and the first binding's
-        // entry stays in the range table, read by nothing (ESCALATE, card
-        // C-2f: the card's row names two entries).
+        // column, the inner `max` reads `tv (v)`. XX000 at the base. Card C-2i
+        // (follow-up C-2f-F4): an aggregate's arguments are bound once, so
+        // the range table has no entry of a second binding, read by nothing:
+        // the card C-2f's row named two entries, and the base recorded three.
         (
             "SELECT count((SELECT max(v) FROM tv)) FROM tv",
             &[
                 ("tv", Some(&[]), None, None, false),
-                ("tv", Some(&[]), None, None, false),
                 ("tv", Some(&[1]), None, None, false),
             ],
             rec(&[COUNT_ANY, MAX_TEXT], &[], &[]),
+        ),
+        // Card C-2i, follow-up C-2f-F1 (verdict C-2f's class finding; PG
+        // 17.11, the C-2f gate's `pg/gf.out` and `pg/gate3.out`): an INSERT
+        // source's typed or unknown NULL assigned to a typmod'd column has
+        // §3.4's length node at the source's output (D-1), which rule g
+        // records; the functions are in order of first use, the body's
+        // before its clauses'. The row path (W03) and a leaf of the target's
+        // own typmod (W09) record none; W06 is §8 O-8's kind (T-1).
+        (
+            "INSERT INTO tv(v) VALUES (NULL), ((SELECT v FROM tv LIMIT 1)) LIMIT 2",
+            &[
+                ("tv", None, Some(&[1]), None, false),
+                ("tv", Some(&[1]), None, None, false),
+            ],
+            rec(&[VARCHAR, INT8], &[], &[]),
+        ),
+        (
+            "INSERT INTO tv(v) VALUES (NULL), ((SELECT v FROM tv LIMIT 1))",
+            &[
+                ("tv", None, Some(&[1]), None, false),
+                ("tv", Some(&[1]), None, None, false),
+            ],
+            rec(&[INT8], &[], &[]),
+        ),
+        (
+            "INSERT INTO tv(v) SELECT NULL::varchar FROM tv LIMIT 1",
+            &[
+                ("tv", None, Some(&[1]), None, false),
+                ("tv", Some(&[]), None, None, false),
+            ],
+            rec(&[VARCHAR, INT8], &[], &[]),
+        ),
+        (
+            "INSERT INTO tv(v) SELECT NULL::varchar FROM tv",
+            &[
+                ("tv", None, Some(&[1]), None, false),
+                ("tv", Some(&[]), None, None, false),
+            ],
+            rec(&[VARCHAR], &[], &[]),
+        ),
+        (
+            "INSERT INTO tv(v) VALUES ((SELECT v FROM tv LIMIT 1)) LIMIT 2",
+            &[
+                ("tv", None, Some(&[1]), None, false),
+                ("tv", Some(&[1]), None, None, false),
+            ],
+            rec(&[INT8], &[], &[]),
+        ),
+        (
+            "INSERT INTO tv(v) VALUES (NULL::varchar), (NULL::varchar) OFFSET 0",
+            &[("tv", None, Some(&[1]), None, false)],
+            rec(&[VARCHAR, INT8], &[], &[]),
+        ),
+        (
+            "INSERT INTO tv(v) SELECT v FROM tv UNION ALL SELECT NULL::varchar",
+            &[
+                ("tv", None, Some(&[1]), None, false),
+                ("tv", Some(&[1]), None, None, false),
+            ],
+            rec(&[VARCHAR], &[], &[]),
+        ),
+        (
+            "INSERT INTO tv(v) SELECT x FROM (SELECT NULL::varchar AS x FROM tv LIMIT 1) s",
+            &[
+                ("tv", None, Some(&[1]), None, false),
+                ("tv", Some(&[]), None, None, false),
+            ],
+            rec(&[VARCHAR, INT8], &[], &[]),
+        ),
+        // Card C-2i, follow-up C-2f-F1 (b) (verdict C-2f's mutant J2; PG
+        // 17.11, the C-2e gate's `pg/g2e3.out` Z1): the NULL assigned to the
+        // `varchar(2)[]` column takes the element's length node on the row
+        // path too (card C-2f, D-1).
+        (
+            "INSERT INTO ta VALUES (NULL)",
+            &[("ta", None, Some(&[1]), None, false)],
+            rec(&[VARCHAR], &[], &[]),
+        ),
+        // Card C-2i, follow-up C-2f-T7 (verdict C-2f's T-7; PG 17.11,
+        // `C-2f-card/gate/pg/gate.out` Z01): the aggregate is the subquery's
+        // level's, where `u.a` is read; `t.a` is an outer read, as the base
+        // records for `SELECT t.b, (SELECT t.a FROM u LIMIT 1) FROM t`. The
+        // record is the same wherever the aggregate is placed: the parent
+        // `count` in order of first use before its argument's `+`, an
+        // operator call whose function and closure follow (G01's order).
+        (
+            "SELECT t.b, (SELECT count(t.a + u.a) FROM u) FROM t ORDER BY 1",
+            &[
+                ("t", Some(&[1, 2]), None, None, false),
+                ("u", Some(&[1]), None, None, false),
+            ],
+            rec(&[COUNT_ANY, INT4PL], &[], C_INT4),
+        ),
+        // Card C-2i's rework (verdict C-2i; PG 17.11, the C-2i gate's
+        // `pg/g2i.out` N1, which runs there with sum 2): an outer level's
+        // aggregate inside an inner one's arguments, over a column of the
+        // inner level, is not nested (follow-up C-2i-F1), and the record is
+        // the same wherever each is placed: `sum`, then its argument's `+`,
+        // an int4 beside an int8 through `int48pl`, then `count`, then the
+        // closure of int4 and int8, in that order.
+        (
+            "SELECT (SELECT sum(u.a + count(t.a)) FROM u) FROM t",
+            &[
+                ("t", Some(&[1]), None, None, false),
+                ("u", Some(&[1]), None, None, false),
+            ],
+            rec(&[SUM_INT8, INT48PL, COUNT_ANY], &[], C_INT4_INT8),
         ),
         // Card C-2h (draft 4 of §5.1): the worked examples of §5.1, the
         // order-pinning rows of its mutants, and the rows of the calls the

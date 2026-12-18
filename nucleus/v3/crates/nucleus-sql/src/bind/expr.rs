@@ -23,7 +23,9 @@ use crate::bind::resolve::{Resolved, binary_name, resolve_function, resolve_oper
 use crate::bind::{Binder, not_supported};
 use crate::catalog::PgType;
 use crate::error::BindError;
-use crate::statement::{Clause, Expr, FuncHead, Head, IsTest, OpHead, Quantifier, Subquery};
+use crate::statement::{
+    Clause, Expr, FuncHead, Head, IsTest, OpHead, Quantifier, Rte, RteKind, Subquery,
+};
 use crate::types;
 
 /// One node of an operator chain, with the parts that are not its tail child.
@@ -1083,6 +1085,11 @@ impl Binder<'_> {
         };
         let mut bound = Vec::new();
         let mut star = false;
+        // The entries the arguments add to the range table while they bind are
+        // theirs: the FROM subqueries of their subqueries, which no expression
+        // of the arguments holds (card C-2i, rework R1). `first_rte` is where
+        // they begin.
+        let first_rte = self.rte.len();
         for arg in &list.args {
             match arg {
                 FunctionArg::Unnamed(FunctionArgExpr::Wildcard) => star = true,
@@ -1133,7 +1140,7 @@ impl Binder<'_> {
                     star,
                     level: self.level(),
                 };
-                let mut args = bound;
+                let args = bound;
                 if resolved.aggregate {
                     // An aggregate in the ORDER BY expression of a body that is not one
                     // SELECT (card C-2e, follow-up C-2d-F3) is bound without being placed
@@ -1143,26 +1150,15 @@ impl Binder<'_> {
                     // `bind_output_order` then fails the item with the body's refusal.
                     // A subquery of the expression binds without the refusal (`bind_query`
                     // clears it), so its aggregate is its own. The arguments are bound
-                    // again inside it as the nesting check below binds them, so an
-                    // aggregate met in them under the refusal is nested, 42803, before
-                    // the body's refusal (card C-2f, D-9 (d)).
+                    // once: an aggregate in their own nodes is nested, 42803, before
+                    // the body's refusal (card C-2f, D-9 (d); card C-2i, D-5).
                     if self.order_refusal.is_some() {
-                        let nested = self
-                            .order_refusal
-                            .as_mut()
-                            .is_some_and(|refusal| refusal.in_aggregate > 0);
-                        if nested {
+                        if args.iter().any(holds_aggregate) {
                             return Err(BindError::NestedAggregate);
                         }
                         if let Some(refusal) = self.order_refusal.as_mut() {
                             refusal.met = true;
-                            refusal.in_aggregate += 1;
                         }
-                        let again = self.bind_call_args(&list.args, clause);
-                        if let Some(refusal) = self.order_refusal.as_mut() {
-                            refusal.in_aggregate -= 1;
-                        }
-                        let args = again?;
                         return self.finish_call(resolved, head, args);
                     }
                     let place = Self::aggregate_place(clause).map(str::to_owned);
@@ -1170,17 +1166,20 @@ impl Binder<'_> {
                         return Err(BindError::AggregateNotAllowed(place));
                     }
                     // §2.6: the aggregate belongs to the innermost level among those of
-                    // the variables in its arguments, counting a level at or outside the
-                    // one it is written in only: a subquery of the arguments opens deeper
-                    // levels, whose variables are its own and place nothing here (PG17
-                    // `find_minimum_var_level`; card C-2f, D-11).
+                    // the column references in its arguments that are at or outside the
+                    // level it is written in, and to the written level when there is
+                    // none. A reference is read wherever the arguments hold it: in their
+                    // own nodes, in the subqueries of those nodes and in the FROM
+                    // subqueries of those, which are entries of the range table. A
+                    // subquery's own columns are of a deeper level and place nothing
+                    // (PG17 `check_agg_arguments_walker`: a Var counts by its
+                    // `varlevelsup` less the subquery levels it is under, so a column a
+                    // subquery of the arguments reads from the written level, or from an
+                    // outer one, places the aggregate at that level; card C-2f, D-11;
+                    // card C-2i, D-6 and its rework R1).
                     let written = self.level();
-                    let level = args
-                        .iter()
-                        .map(|a| a.var_level)
-                        .filter(|level| *level <= written)
-                        .min()
-                        .unwrap_or(written);
+                    let (columns, nested) = argument_levels(&args, &self.rte[first_rte..], written);
+                    let level = columns.max(nested).unwrap_or(written);
                     // With no query level open there is no level to place the aggregate
                     // in: the unreachable form, never an index. After the refusal above
                     // and `find_bare`'s, `find_named`'s and `find_relation`'s no-level
@@ -1188,20 +1187,20 @@ impl Binder<'_> {
                     let Some(state) = self.levels.get_mut(level) else {
                         return Err(BindError::NoStatement(usize::MAX));
                     };
-                    if state.in_aggregate > 0 {
+                    // The arguments are bound once; an aggregate in them is found by
+                    // the walk above, as nesting (card C-2i, follow-up C-2f-F4). It is
+                    // nested, 42803, when it is of a level at or outside the written
+                    // one and no column of the arguments is of a level inside its own:
+                    // PG17 takes the aggregate's level as the outer one of its nested
+                    // aggregate's and of its columns', and refuses nesting when that is
+                    // the nested aggregate's (`agglevel = Min(min_varlevel,
+                    // min_agglevel)`, nested iff equal). So an aggregate of an outer
+                    // level inside one of an inner level, over a column of that inner
+                    // level, is not nested: `SELECT (SELECT sum(u.a + count(t.a)) FROM u)
+                    // FROM t` binds (card C-2i, follow-up C-2i-F1).
+                    if nested.is_some_and(|nested| columns.is_none_or(|level| level <= nested)) {
                         return Err(BindError::NestedAggregate);
                     }
-                    // The arguments are bound again inside this aggregate, so an aggregate
-                    // in them is seen as nested.
-                    // The level is open still when they are bound: a subquery of theirs
-                    // opens and closes its own levels alike.
-                    state.in_aggregate += 1;
-                    let again = self.bind_call_args(&list.args, clause);
-                    let Some(state) = self.levels.get_mut(level) else {
-                        return Err(BindError::NoStatement(usize::MAX));
-                    };
-                    state.in_aggregate -= 1;
-                    args = again?;
                     state.has_aggregate = true;
                     let head = FuncHead { level, ..head };
                     return self.finish_call(resolved, head, args);
@@ -1209,23 +1208,6 @@ impl Binder<'_> {
                 self.finish_call(resolved, head, args)
             }
         }
-    }
-
-    /// The expressions of a call's positional arguments, bound in `clause`:
-    /// the call's arguments as [`Binder::bind_function`] binds them, once
-    /// more when an aggregate's are bound again inside it.
-    fn bind_call_args(
-        &mut self,
-        args: &[FunctionArg],
-        clause: Clause,
-    ) -> Result<Vec<Expr>, BindError> {
-        let mut bound = Vec::with_capacity(args.len());
-        for arg in args {
-            if let FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) = arg {
-                bound.push(self.bind_expr(expr, clause)?);
-            }
-        }
-        Ok(bound)
     }
 
     /// One argument of COALESCE, GREATEST, LEAST or NULLIF.
@@ -1264,6 +1246,79 @@ impl Binder<'_> {
         let ty = coerce::check_result_type(resolved.result, &resolved.function.name)?;
         Ok(Expr::node(ty, Head::Func(head), coerced, Vec::new()))
     }
+}
+
+/// The levels an aggregate's arguments place it at (§2.6; card C-2i, D-6 and
+/// its rework R1 and follow-up C-2i-F1; PG17 `check_agg_arguments`): the
+/// innermost level, as an index, of the column references the arguments hold
+/// at or outside `written`, the level the aggregate is written in, and the
+/// innermost level of the aggregate calls in them at or outside `written`;
+/// `None` where there is none.
+///
+/// Both are read in one walk over the arguments as bound (B6): their own
+/// nodes, the expressions of the subqueries in those nodes, and the queries of
+/// `entries`, the range-table entries made while the arguments bound, which
+/// are the FROM subqueries of those subqueries. PG17's walker descends into a
+/// subquery's range table as into its expressions, and counts a Var or an
+/// Aggref by its level less the subquery levels it is under, so a column of a
+/// deeper level is the subquery's own and places nothing (card C-2f, D-11),
+/// and an aggregate of a deeper level is a subquery's own and nests nothing.
+/// It descends into a nested aggregate's arguments too ("Continue and descend
+/// into subtree", and `expression_tree_walker` over an `Aggref`'s arguments):
+/// an aggregate of a deeper level whose argument reads a column of the written
+/// level, or of an outer one, places this aggregate at that column's level,
+/// wherever the aggregate itself belongs (PG 17.11, `check_agg_arguments_walker`;
+/// code reading, not run). The walk follows a chain by iteration over the one
+/// stack.
+fn argument_levels(
+    args: &[Expr],
+    entries: &[Rte],
+    written: usize,
+) -> (Option<usize>, Option<usize>) {
+    let mut columns = None;
+    let mut aggregates = None;
+    let mut stack: Vec<&Expr> = args.iter().collect();
+    for rte in entries {
+        if let RteKind::Subquery { query } = &rte.kind {
+            crate::statement::push_query_roots(query, &mut stack);
+        }
+    }
+    while let Some(node) = stack.pop() {
+        match &node.head {
+            Head::Column { .. } if node.var_level <= written => {
+                columns = columns.max(Some(node.var_level));
+            }
+            Head::Func(call) if call.aggregate && call.level <= written => {
+                aggregates = aggregates.max(Some(call.level));
+            }
+            _ => {}
+        }
+        stack.extend(node.args.iter());
+        for subquery in &node.subqueries {
+            crate::statement::push_query_roots(&subquery.query, &mut stack);
+        }
+    }
+    (columns, aggregates)
+}
+
+/// Whether an expression's own nodes hold an aggregate call (§2.6): parent
+/// before children, by iteration over one stack (B6), the expressions of the
+/// subqueries at or below the expression aside. The ORDER BY expression of a
+/// body that is not one SELECT is bound under a refusal its subqueries bind
+/// without, so an aggregate of theirs is its own; one of the expression's own
+/// nodes, above or below another, is nested there, 42803, before the body's
+/// refusal (card C-2f, D-9 (d)).
+fn holds_aggregate(expr: &Expr) -> bool {
+    let mut stack = vec![expr];
+    while let Some(node) = stack.pop() {
+        if let Head::Func(call) = &node.head
+            && call.aggregate
+        {
+            return true;
+        }
+        stack.extend(node.args.iter().rev());
+    }
+    false
 }
 
 /// An output column's name and how firmly it is the expression's (§2.5,

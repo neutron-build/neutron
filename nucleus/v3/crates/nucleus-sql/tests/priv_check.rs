@@ -36,6 +36,24 @@
 //! reads and calls recorded; and the ORDER BY of a parenthesized SELECT,
 //! which reads the SELECT's input. H07's and H09's 42501s are §8 O-8's rule
 //! (card C-2f, T-2).
+//!
+//! Card C-2i (QUEUE rows C-2f-F1 and its (b); verdict C-2f's class finding
+//! and its mutant J2): an INSERT source whose leaf is a typed or an unknown
+//! NULL assigned to a typmod'd column gets §3.4's length node at the
+//! source's output, denied under the length function's revoke, as `r2` with
+//! INSERT on `tv` (PG 17.11, the C-2f gate's `pg/gf.out` W and X11, and
+//! `pg/gate3.out` V). W06's is §8 O-8's rule, stricter than 17.11 (card
+//! C-2i, T-1). The assignment half of S1 has its rows on the double's
+//! typmod'd array column `ta`, as the role `rw` (the C-2e gate's
+//! `pg/g2e3.out` Z1 to Z4).
+//!
+//! Card C-2i's rework (verdict C-2i): two denials stricter than 17.11, of §8
+//! O-8's kind, that the verdict's F3 named (follow-up C-2i-F3: an unknown NULL
+//! in an INSERT … SELECT source with LIMIT, and a typed NULL of a FROM
+//! subquery of an UPDATE … FROM, which run on 17.11, the C-2i gate's
+//! `pg/g2i.out` H15 and H06); and the equality of a GROUP BY item by position
+//! over an unknown literal, text after §3.3's resolution (follow-up C-2i-F2;
+//! PG17 `addTargetToGroupList`, code reading, not run).
 
 // Test code: its helpers may unwrap and panic (PLAN-v3 §6.1).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -207,6 +225,17 @@ const R2_INSERT_UPDATE_ON_TV: &[Change] = &[
         privilege: Privilege::Update,
     },
     revoked("varchar", &[1043, 23, 16]),
+];
+/// INSERT on `tv` granted to `r2`, with EXECUTE on `numeric(numeric,
+/// integer)` revoked from PUBLIC: the role `r2i` of `gf.sql` for the numeric
+/// column (card C-2i, W08).
+const R2_INSERT_ON_TV_NUMERIC_LENGTH_REVOKED: &[Change] = &[
+    Change::GrantRelation {
+        role: "r2",
+        relation: "tv",
+        privilege: Privilege::Insert,
+    },
+    revoked("numeric", &[1700, 23]),
 ];
 /// `REVOKE SELECT (a) ON pt FROM r1`.
 const REVOKE_SELECT_A: &[Change] = &[Change::RevokeRelation {
@@ -2299,6 +2328,22 @@ fn t_priv_check() {
             before: TEXTEQ_REVOKED,
             ..case("Q-1 GROUP BY 1", "r2", "SELECT v FROM tv GROUP BY 1", denied("function", "texteq"))
         },
+        // Card C-2i, follow-up C-2i-F2 (verdict C-2i's F2): a GROUP BY item by
+        // position is the select item's expression, bound once, and an
+        // unknown one is resolved to text (§3.3), so the group key's equality
+        // is text's (§5.1), as 17.11's is (PG17 `addTargetToGroupList` makes
+        // an UNKNOWN targetlist entry TEXT: code reading, not run). At the
+        // base and the card's tip the group key stayed unknown here, nothing
+        // was recorded and the check passed.
+        Case {
+            before: TEXTEQ_REVOKED,
+            ..case(
+                "C-2i-F2 GROUP BY 1 over an unknown literal, texteq",
+                "r2",
+                "SELECT 'y' FROM t GROUP BY 1",
+                denied("function", "texteq"),
+            )
+        },
         // The closure holds `texteq` as well: `||` compares text (§8 O-8 names
         // the one 17.11 named first).
         Case {
@@ -3168,6 +3213,268 @@ fn t_priv_check() {
         Case {
             before: G1_ON_R1_INT4EQ_REVOKED,
             ..case("closure UPDATE … FROM u JOIN pt USING (a), stricter", "r1", "UPDATE t SET b = 'x' FROM u JOIN pt USING (a)", denied("function", "int4eq"))
+        },
+        // Card C-2i, follow-up C-2f-F1 (verdict C-2f's class finding: "17.11
+        // denies … `check` passes at tip and base"; PG 17.11, the C-2f gate's
+        // `pg/gf.out` W01, W02, W05, W07, W08, W12 to W14 and `pg/gate3.out`
+        // V01, V02): an INSERT source whose leaf is a typed or an unknown
+        // NULL assigned to a typmod'd column takes the length node at the
+        // source's output (card C-2i, D-1), and the length function is denied,
+        // as `r2` with INSERT on `tv` (the role `r2i` of `gf.sql`). Each of
+        // the ten passed the base's check: the source's leaves were coerced
+        // one by one, where a NULL takes the column's typmod with no node.
+        Case {
+            before: R2_INSERT_ON_TV,
+            ..case(
+                "C-2f-F1 W01 general VALUES source, NULL and a varchar(3) row, LIMIT",
+                "r2",
+                "INSERT INTO tv(v) VALUES (NULL), ((SELECT v FROM tv LIMIT 1)) LIMIT 2",
+                denied("function", "varchar"),
+            )
+        },
+        Case {
+            before: R2_INSERT_ON_TV,
+            ..case(
+                "C-2f-F1 W02 general VALUES source, one typed NULL, LIMIT",
+                "r2",
+                "INSERT INTO tv(v) VALUES (NULL::varchar) LIMIT 1",
+                denied("function", "varchar"),
+            )
+        },
+        Case {
+            before: R2_INSERT_ON_TV,
+            ..case(
+                "C-2f-F1 W05 INSERT SELECT of a typed NULL, LIMIT",
+                "r2",
+                "INSERT INTO tv(v) SELECT NULL::varchar FROM tv LIMIT 1",
+                denied("function", "varchar"),
+            )
+        },
+        Case {
+            before: R2_INSERT_ON_TV,
+            ..case(
+                "C-2f-F1 W07 general VALUES source, ORDER BY",
+                "r2",
+                "INSERT INTO tv(v) VALUES (NULL), ((SELECT v FROM tv LIMIT 1)) ORDER BY 1",
+                denied("function", "varchar"),
+            )
+        },
+        Case {
+            before: R2_INSERT_ON_TV_NUMERIC_LENGTH_REVOKED,
+            ..case(
+                "C-2f-F1 W08 numeric, general VALUES source, LIMIT",
+                "r2",
+                "INSERT INTO tv(n) VALUES (NULL), ((SELECT n FROM tv LIMIT 1)) LIMIT 2",
+                denied("function", "numeric"),
+            )
+        },
+        Case {
+            before: R2_INSERT_ON_TV,
+            ..case(
+                "C-2f-F1 W12 general VALUES source, two typed NULLs of no typmod, OFFSET",
+                "r2",
+                "INSERT INTO tv(v) VALUES (NULL::varchar), (NULL::varchar) OFFSET 0",
+                denied("function", "varchar"),
+            )
+        },
+        Case {
+            before: R2_INSERT_ON_TV,
+            ..case(
+                "C-2f-F1 W13 INSERT SELECT, UNION ALL of v and a typed NULL",
+                "r2",
+                "INSERT INTO tv(v) SELECT v FROM tv UNION ALL SELECT NULL::varchar",
+                denied("function", "varchar"),
+            )
+        },
+        Case {
+            before: R2_INSERT_ON_TV,
+            ..case(
+                "C-2f-F1 W14 general VALUES source, FETCH",
+                "r2",
+                "INSERT INTO tv(v) VALUES (NULL::varchar) FETCH FIRST 1 ROWS ONLY",
+                denied("function", "varchar"),
+            )
+        },
+        Case {
+            before: R2_INSERT_ON_TV,
+            ..case(
+                "C-2f-F1 V01 INSERT SELECT of a typed NULL, ORDER BY",
+                "r2",
+                "INSERT INTO tv(v) SELECT NULL::varchar FROM tv ORDER BY 1",
+                denied("function", "varchar"),
+            )
+        },
+        Case {
+            before: R2_INSERT_ON_TV,
+            ..case(
+                "C-2f-F1 V02 INSERT SELECT DISTINCT of a typed NULL",
+                "r2",
+                "INSERT INTO tv(v) SELECT DISTINCT NULL::varchar FROM tv",
+                denied("function", "varchar"),
+            )
+        },
+        // W06 runs on 17.11, whose planner pulls the source up and folds the
+        // strict call over the NULL constant (§8 O-8). Here the source's
+        // output column is of no typmod and the target of one, so the node is
+        // built and denied: stricter, by card C-2i's D-1 and T-1.
+        Case {
+            before: R2_INSERT_ON_TV,
+            ..case(
+                "C-2f-F1 W06 INSERT SELECT of a typed NULL, no clause, stricter",
+                "r2",
+                "INSERT INTO tv(v) SELECT NULL::varchar FROM tv",
+                denied("function", "varchar"),
+            )
+        },
+        // The controls, which run on both sides: the row path, a plain VALUES
+        // source, keeps the NULL shortcut (W03, W04), and a leaf already of
+        // the target's typmod has no node (W09, W11; `gf.out`).
+        Case {
+            before: R2_INSERT_ON_TV,
+            ..case(
+                "C-2f-F1 W03 row path control, NULL and a varchar(3) row, runs",
+                "r2",
+                "INSERT INTO tv(v) VALUES (NULL), ((SELECT v FROM tv LIMIT 1))",
+                runs,
+            )
+        },
+        Case {
+            before: R2_INSERT_ON_TV,
+            ..case(
+                "C-2f-F1 W04 row path control, one typed NULL, runs",
+                "r2",
+                "INSERT INTO tv(v) VALUES (NULL::varchar)",
+                runs,
+            )
+        },
+        Case {
+            before: R2_INSERT_ON_TV,
+            ..case(
+                "C-2f-F1 W09 control, one varchar(3) row, LIMIT, runs",
+                "r2",
+                "INSERT INTO tv(v) VALUES ((SELECT v FROM tv LIMIT 1)) LIMIT 2",
+                runs,
+            )
+        },
+        Case {
+            before: R2_INSERT_ON_TV,
+            ..case(
+                "C-2f-F1 W11 control, NULL::varchar(3) rows, LIMIT, runs",
+                "r2",
+                "INSERT INTO tv(v) VALUES (NULL::varchar(3)), (NULL::varchar(3)) LIMIT 2",
+                runs,
+            )
+        },
+        // Denied at the base already, as on 17.11: an unknown literal, a
+        // scalar subquery assigned in UPDATE, and a FROM subquery's column
+        // (W10, W15, V03; `gf.out`, `gate3.out`); and a general VALUES
+        // subquery's typed NULL under a cast (X11, `gf.out`), not probed at
+        // the base.
+        Case {
+            before: R2_INSERT_ON_TV,
+            ..case(
+                "C-2f-F1 W10 general VALUES source, an unknown literal, LIMIT",
+                "r2",
+                "INSERT INTO tv(v) VALUES ('abc') LIMIT 1",
+                denied("function", "varchar"),
+            )
+        },
+        Case {
+            before: R2_INSERT_UPDATE_ON_TV,
+            ..case(
+                "C-2f-F1 W15 UPDATE from a subquery with LIMIT",
+                "r2",
+                "UPDATE tv SET v = (SELECT NULL::varchar LIMIT 1)",
+                denied("function", "varchar"),
+            )
+        },
+        Case {
+            before: R2_INSERT_ON_TV,
+            ..case(
+                "C-2f-F1 V03 INSERT SELECT of a FROM subquery with LIMIT holding a typed NULL",
+                "r2",
+                "INSERT INTO tv(v) SELECT x FROM (SELECT NULL::varchar AS x FROM tv LIMIT 1) s",
+                denied("function", "varchar"),
+            )
+        },
+        Case {
+            before: VARCHAR_REVOKED,
+            ..case(
+                "C-2f-F1 X11 a typed NULL of a general VALUES subquery, cast",
+                "r2",
+                "SELECT column1::varchar(3) FROM (VALUES (NULL::varchar) LIMIT 1) s",
+                denied("function", "varchar"),
+            )
+        },
+        // Card C-2i, follow-up C-2f-F1 (b) (verdict C-2f's mutant J2, which
+        // the double's typmod'd array column makes observable; PG 17.11, the
+        // C-2e gate's `pg/g2e3.out` Z1 to Z4): a NULL inserted or assigned to
+        // a `varchar(2)[]` column takes the element's length node (card C-2f,
+        // D-1), denied under its revoke, as the role `rw`. Z3 and Z4 run on
+        // both sides: no expression, and the column's own typmod.
+        Case {
+            before: VARCHAR_REVOKED,
+            ..case(
+                "C-2f-F1 (b) Z1 INSERT NULL into a varchar(2) array column",
+                "rw",
+                "INSERT INTO ta VALUES (NULL)",
+                denied("function", "varchar"),
+            )
+        },
+        Case {
+            before: VARCHAR_REVOKED,
+            ..case(
+                "C-2f-F1 (b) Z2 UPDATE SET NULL",
+                "rw",
+                "UPDATE ta SET a = NULL",
+                denied("function", "varchar"),
+            )
+        },
+        Case {
+            before: VARCHAR_REVOKED,
+            ..case(
+                "C-2f-F1 (b) Z3 INSERT DEFAULT VALUES, control, runs",
+                "rw",
+                "INSERT INTO ta DEFAULT VALUES",
+                runs,
+            )
+        },
+        Case {
+            before: VARCHAR_REVOKED,
+            ..case(
+                "C-2f-F1 (b) Z4 the column cast to its own typmod, control, runs",
+                "rw",
+                "SELECT a::varchar(2)[] FROM ta",
+                runs,
+            )
+        },
+        // Card C-2i, follow-up C-2i-F3 (verdict C-2i's F3: two denials
+        // stricter than 17.11, which the spec allows, §8 O-8; PG 17.11, the
+        // C-2i gate's `pg/g2i.out` H15 and H06, which run there). An unknown
+        // NULL in an INSERT … SELECT source with LIMIT takes the length node
+        // at the source's output (card C-2i, D-1), where 17.11 coerces the
+        // unknown constant itself and calls no length function (H15); a typed
+        // NULL of a FROM subquery of an UPDATE … FROM has its node here,
+        // where 17.11's planner pulls the subquery up and folds the strict
+        // call over the constant (H06). Both are denied under the length
+        // function's revoke.
+        Case {
+            before: R2_INSERT_ON_TV,
+            ..case(
+                "C-2i-F3 H15 INSERT SELECT of an unknown NULL, LIMIT, stricter",
+                "r2",
+                "INSERT INTO tv(v) SELECT NULL FROM tv LIMIT 1",
+                denied("function", "varchar"),
+            )
+        },
+        Case {
+            before: R2_INSERT_UPDATE_ON_TV,
+            ..case(
+                "C-2i-F3 H06 UPDATE from a subquery holding a typed NULL, stricter",
+                "r2",
+                "UPDATE tv SET v = s.x FROM (SELECT NULL::varchar AS x) s",
+                denied("function", "varchar"),
+            )
         },
     ]
     .into();
