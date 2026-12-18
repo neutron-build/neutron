@@ -13,10 +13,22 @@
 		file_server
 	}
 
+	# TLS ends at the front proxy, which passes these headers through.
+	# script-src hashes cover the two inline scripts @neutron-build/core
+	# emits on every page (view-transition hook and speculation rules).
+	# `pnpm build` runs scripts/check-csp.mjs, which fails when a built
+	# page carries an inline script, handler or external origin that this
+	# policy does not allow. Update the hashes from its output.
+	# style-src keeps 'unsafe-inline' for the per-page <style> blocks and
+	# style="" attributes the renderer writes; scripts stay hash-only.
 	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		Content-Security-Policy "default-src 'self'; script-src 'self' 'sha256-on6BcrtC8R/LE6q3/oqGJxI0Rzjwg/9aZjo2ISaSG2Q=' 'sha256-pz2u57WIl6ciWOGR7Nx45HHg2y5zYgoVyhu4wCEKZQ0='; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'; upgrade-insecure-requests"
 		X-Content-Type-Options nosniff
 		X-Frame-Options DENY
 		Referrer-Policy strict-origin-when-cross-origin
+		Permissions-Policy "accelerometer=(), camera=(), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), payment=(), usb=(), interest-cohort=()"
+		Cross-Origin-Opener-Policy same-origin
 		-Server
 	}
 

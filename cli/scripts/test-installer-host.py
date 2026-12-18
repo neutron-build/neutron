@@ -51,13 +51,19 @@ try:
         assert response.headers.get_content_type() == "text/plain"
         assert response.headers.get("Cache-Control") == "no-cache"
         assert response.headers.get("X-Content-Type-Options") == "nosniff"
+        assert response.headers.get("Strict-Transport-Security") == "max-age=31536000; includeSubDomains"
+        assert response.headers.get("Content-Security-Policy", "").startswith("default-src 'none'")
+        assert response.headers.get("X-Frame-Options") == "DENY"
+        assert response.headers.get("Referrer-Policy") == "no-referrer"
+        assert response.headers.get("Server") is None
     try:
         urllib.request.urlopen(base + "/missing", timeout=2)
     except urllib.error.HTTPError as error:
         assert error.code == 404
+        assert error.headers.get("Strict-Transport-Security"), "404 must carry HSTS too"
     else:
         raise AssertionError("unknown path must return 404")
-    print("PASS: real installer container, both paths exact, required headers, unknown path 404")
+    print("PASS: real installer container, both paths exact, required security headers, unknown path 404")
 finally:
     subprocess.run([engine, "rm", "-f", name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     subprocess.run([engine, "rmi", image], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

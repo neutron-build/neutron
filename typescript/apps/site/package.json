@@ -5,8 +5,9 @@
   "version": "0.1.0",
   "scripts": {
     "dev": "neutron-ts dev",
-    "build": "neutron-ts build",
-    "preview": "neutron-ts preview"
+    "build": "neutron-ts build && node scripts/check-csp.mjs",
+    "preview": "neutron-ts preview",
+    "check:csp": "node scripts/check-csp.mjs"
   },
   "dependencies": {
     "@neutron-build/core": "workspace:*",
