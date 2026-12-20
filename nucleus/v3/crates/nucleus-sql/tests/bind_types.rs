@@ -244,7 +244,7 @@ fn t_bind_types() {
         // type as written, whatever the modifiers are.
         ("SELECT 1::\"int4\"(5)", Expect::Err("42601", "type modifier is not allowed for type \"int4\"", "", "")),
         ("SELECT 1::pg_catalog.int4(2147483648)", Expect::Err("42601", "type modifier is not allowed for type \"pg_catalog.int4\"", "", "")),
-        ("SELECT '{a}'::int4(5)[]", Expect::Err("42601", "type modifier is not allowed for type \"int4[]\"", "", "")),
+        ("SELECT '{a}'::int4(5)[]", Expect::Err("42601", r#"type modifier is not allowed for type "int4[]""#, "", "")),
         // §3.1, draft 4 (card C-2k): a modifier outside int4, the number as written; then a
         // wrong count, 22023; then the typmod rules.
         ("SELECT '10:00'::\"time\"(2147483648)", Expect::Err("22003", "value \"2147483648\" is out of range for type integer", "", "")),
