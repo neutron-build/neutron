@@ -6,9 +6,12 @@
 # Refuses (rules in enforce-lib.sh) unless: the current branch is scratch/* and
 # the worktree is clean; the local card file exists; card/v3-<ID>'s tip is the
 # verdict commit for exactly the commit beneath it; the verdict is MERGE or
-# MERGE-WITH-FOLLOWUPS with `GATE EXIT=0` and a tier >= the card's Gate:; CORE,
-# docs/ and out-of-v3 changes carry a P verdict (docs/ also Class: spec); no
-# other verdict file changed; every named follow-up is a QUEUE entry.
+# MERGE-WITH-FOLLOWUPS with `GATE EXIT=0` and a tier >= the card's Gate: (a
+# tier-S verdict on a Gate: P card only for a tests-only card under OWNER
+# DECISION 2026-12-01, judged from the card's Touch only list, so the card
+# itself is check_merge's last argument); CORE, docs/ and out-of-v3 changes
+# carry a P verdict (docs/ also Class: spec); no other verdict file changed;
+# every named follow-up is a QUEUE entry.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 # shellcheck source=git-env.sh
@@ -51,7 +54,7 @@ card_class=$(sed -n 's/^Class:[[:space:]]*\([a-z]*\).*/\1/p' "$card" | head -1)
 verify_objects HEAD "$branch" || die "objects fail verification (git-env.sh's verify_objects):
 $VERIFY_PROBLEMS"
 base=$(git merge-base HEAD "$branch")
-if ! errs=$(check_merge "$id" "$base" "$branch" merge "$card_gate" "$card_class" "$cards/QUEUE.local.md") || [ -n "$GIT_STATE_PROBLEMS" ]; then
+if ! errs=$(check_merge "$id" "$base" "$branch" merge "$card_gate" "$card_class" "$cards/QUEUE.local.md" "$card") || [ -n "$GIT_STATE_PROBLEMS" ]; then
   die "refused:
 $errs"
 fi

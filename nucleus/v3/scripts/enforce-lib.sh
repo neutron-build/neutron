@@ -163,17 +163,57 @@ chain_carry() {
   [ -n "$o" ] || return 1 # absent at HEAD: a delete
 }
 
-# check_merge ID BASE HEAD MODE [CARD_GATE CARD_CLASS QUEUE_FILE | MERGE_SHA]
+# tests_path PATH (ENF-GLMGATE-1): PATH, repository-relative, is under
+# $V3/crates/<crate>/tests/. An allowlist, not "not under a src/": a bench, a
+# manifest, or a file under bench/, spikes/ or xtask/ is no test file, whatever
+# it lacks; and the path is read literally, so a crate's whole directory, or a
+# `tests` without its slash, does not qualify.
+tests_path() { local re="^$V3/crates/[^/]+/tests/"; [[ $1 =~ $re ]]; }
+
+# touch_entries CARD: the card's Touch only entries, one per line, read as
+# tools/run_card.py's parse_card reads them (the runner's own scope rule, so
+# the two never disagree on what a card may change): the `## Touch only`
+# section up to the next `## ` line, each line that starts with `- `, outer
+# whitespace and backticks stripped.
+touch_entries() {
+  awk '/^## Touch only$/ { s = 1; next } s && /^## / { exit } s && /^- .+$/ { sub(/^- /, ""); sub(/^[ \t]+/, ""); sub(/[ \t]+$/, ""); sub(/^`+/, ""); sub(/`+$/, ""); print }' "$1"
+}
+
+# touch_tests_only CARD ID: every entry of CARD's Touch only list is ID's own
+# verdict file or a path under $V3/crates/<crate>/tests/. The owner's decision
+# is about the Touch (QUEUE, OWNER DECISION 2026-12-01 item (1)), so a card
+# that declares a src/ file is a production card and keeps its P gate even when
+# the worker ended up changing none. A glob entry counts only when its literal
+# part, up to the first of [ * ? \, already lies under tests/
+# (crates/*/tests/*.rs does not: such a card names its crates). No card, no
+# list, or an unreadable one is "no": the predicate fails closed. The merge's
+# own paths are judged separately (check_merge's path loop), so this can only
+# add a refusal.
+touch_tests_only() {
+  local card=$1 id=$2 own="$V3/verdicts/$2.md" e entries
+  [ -n "$card" ] && [ -f "$card" ] && [ -r "$card" ] || return 1
+  entries=$(touch_entries "$card") || return 1
+  [ -n "$entries" ] || return 1
+  while IFS= read -r e; do
+    [ -n "$e" ] || continue
+    [ "$e" = "$own" ] && continue
+    tests_path "${e%%[[*?\\]*}" || return 1
+  done <<<"$entries"
+  return 0
+}
+
+# check_merge ID BASE HEAD MODE [CARD_GATE CARD_CLASS QUEUE_FILE CARD_FILE | MERGE_SHA]
 # MODE is "merge" (pre-merge, card file known) or "audit" (CI, from git only).
-# Merge mode takes CARD_GATE CARD_CLASS QUEUE_FILE; audit mode takes MERGE_SHA,
+# Merge mode takes CARD_GATE CARD_CLASS QUEUE_FILE CARD_FILE (the card, read by
+# the GLM-gate rule below); audit mode takes MERGE_SHA,
 # the audited merge's full commit id (only the Commit rule reads it).
 # Prints one line per violation; returns 1 if there were any.
 # Audit mode verifies no objects itself (the commit+tree closure of the
 # audited ref is verified once by audit-merges.sh; the skips below say why);
 # every other mode verifies the ranges it reads.
 check_merge() {
-  local id=$1 base=$2 head=$3 mode=$4 card_gate='' card_class='' queue='' merge_sha=''
-  if [ "$mode" = audit ]; then merge_sha=${5:-}; else card_gate=${5:-} card_class=${6:-} queue=${7:-}; fi
+  local id=$1 base=$2 head=$3 mode=$4 card_gate='' card_class='' queue='' merge_sha='' card=''
+  if [ "$mode" = audit ]; then merge_sha=${5:-}; else card_gate=${5:-} card_class=${6:-} queue=${7:-} card=${8:-}; fi
   local own="$V3/verdicts/$id.md" errs=() v vid vtmp
   # The verdict's content decides every check below, so its blob is hashed
   # (git-env.sh's verify_blob) in both modes, and its fields are read from the
@@ -183,10 +223,21 @@ check_merge() {
   vtmp=$(mktemp) || { echo "cannot create a temporary file for the verdict"; return 1; }
   if ! verify_blob "$vid" "$vtmp" "$head:$own" 2>/dev/null; then rm -f "$vtmp"; printf '%s\n' "$VERIFY_PROBLEMS"; return 1; fi
   v=$(cat "$vtmp"); rm -f "$vtmp"
-  local verdict tier gexit model vcard vgate vclass vcommit
+  local verdict tier gexit model vcard vgate vclass vcommit tier_note='' cited=0 glm=0
   verdict=$(vfield "$v" Verdict); tier=$(vfield "$v" Gate-tier); gexit=$(vfield "$v" Gate-exit)
   model=$(vfield "$v" Gate-model); vcard=$(vfield "$v" Card); vgate=$(vfield "$v" Card-gate)
   vclass=$(vfield "$v" Class); vcommit=$(vfield "$v" Commit)
+  # ENF-GLMGATE-1: a tier-S verdict on a Gate: P card may carry a remark after
+  # Gate-tier's letter, read by the GLM-gate rule below (tier_note), and then
+  # after Card-gate's too, so it may copy a card's `Gate: P (by ...)` line,
+  # whose letter is all merge-card.sh reads. One shape: the letter, white
+  # space, one parenthesised text to the end of the line. Every other value is
+  # kept whole and refused below, as before: a remark on a P verdict or on an S
+  # card, `S(x)`, or the README format's own `P | S (...)` left unfilled, which
+  # a first-word reading would take as P. So this reading can only lead to the
+  # GLM-gate rule, which takes test files alone.
+  local re_tier='^S[[:space:]]+(\(.+\))$' re_gate='^P([[:space:]]+\(.+\))?$'
+  if [[ $vgate =~ $re_gate && $tier =~ $re_tier ]]; then tier=S vgate=P tier_note=${BASH_REMATCH[1]}; fi
 
   [ "$vcard" = "$id" ] || errs+=("verdict Card is '$vcard', not '$id'")
   case $verdict in MERGE|MERGE-WITH-FOLLOWUPS) ;; *) errs+=("verdict is '$verdict'") ;; esac
@@ -198,7 +249,33 @@ check_merge() {
     [ "$vgate" = "$card_gate" ] || errs+=("verdict Card-gate $vgate differs from the card's Gate: $card_gate")
     [ "$vclass" = "$card_class" ] || errs+=("verdict Class $vclass differs from the card's Class: $card_class")
   fi
-  if [ "$vgate" = P ] && [ "$tier" != P ]; then errs+=("card needs a P gate; verdict tier is $tier"); fi
+  # ENF-GLMGATE-1 (OWNER DECISION 2026-12-01 item (1), QUEUE): a card whose
+  # change is tests only takes a GLM gate. A tier-S verdict on a Gate: P card
+  # is accepted when ALL of these hold (glm below); any other tier-S verdict on
+  # a P card is refused, as before.
+  #  1. Gate-tier's remark cites the decision (cited below). The verdicts
+  #     committed before this rule read `S (OWNER DECISION 2026-12-01: tests
+  #     only, no src/ file in Touch)`. Text a writer chooses: a trace for the
+  #     batch audit, not a proof of who gated.
+  #  2. Every path the merge changes, the card's own verdict file excepted, is
+  #     under crates/<crate>/tests/ (the path loop below, keyed on cited, so a
+  #     refusal names the paths whatever the Touch says). The audit has no
+  #     card, and this it can verify from git alone.
+  #  3. In merge mode every entry of the card's Touch only list is that verdict
+  #     file or such a path (touch_tests_only). The owner's words are about the
+  #     Touch: a card it cannot read is never tests only.
+  # Who gated is not checked here: Gate-model is an id the writer chose (the
+  # README's trust limit); a periodic Opus review spot-checks Gate-session.
+  if [ "$vgate" = P ] && [ "$tier" = S ]; then
+    case $tier_note in
+      *"OWNER DECISION 2026-12-01"*) cited=1 glm=1 ;;
+      *) errs+=("card needs a P gate; verdict tier is S without citing OWNER DECISION 2026-12-01 on the Gate-tier line (a tier-S verdict on a Gate: P card is for a tests-only card under that decision)") ;;
+    esac
+  elif [ "$vgate" = P ] && [ "$tier" != P ]; then errs+=("card needs a P gate; verdict tier is $tier"); fi
+  if [ "$glm" = 1 ] && [ "$mode" = merge ] && ! touch_tests_only "$card" "$id"; then
+    glm=0
+    errs+=("card needs a P gate; verdict tier is S but the card's Touch only list is not tests only (every entry must be $own or a file under $V3/crates/<crate>/tests/; an unreadable card or no list is never tests only)")
+  fi
 
   # The verdict must be the last commit, cover the commit before it, and touch only itself.
   # Commit must be a literal hex id, matched before git sees it: a ref or revision
@@ -330,7 +407,14 @@ check_merge() {
       docs/README.md) [ "$tier" = P ] || errs+=("$f needs a P verdict"); continue ;;
       docs/*) { [ "$tier" = P ] && [ "$vclass" = spec ]; } || errs+=("$f: docs/ changes need Class: spec and a P verdict") ;;
     esac
-    if [ "$tier" != P ] && is_core "$rel" "$core_entries" >/dev/null; then errs+=("$f is under CORE_PATHS and needs a P verdict"); fi
+    # ENF-GLMGATE-1: under a cited GLM gate (cited above) a changed path must be
+    # a test file. CORE_PATHS's crate entries (crates/nucleus-store/,
+    # crates/nucleus-env/) cover a crate's tests/ too, so that one refusal is
+    # lifted for a test file under a GLM gate that holds (glm) only; a src/
+    # file, a manifest or anything else under a crate keeps it, and every rule
+    # above is unchanged.
+    if [ "$cited" = 1 ] && ! tests_path "$f"; then errs+=("$f is not a test file: a tier-S verdict on a Gate: P card (OWNER DECISION 2026-12-01) covers files under $V3/crates/<crate>/tests/ only"); fi
+    if [ "$tier" != P ] && is_core "$rel" "$core_entries" >/dev/null && ! { [ "$glm" = 1 ] && tests_path "$f"; }; then errs+=("$f is under CORE_PATHS and needs a P verdict"); fi
   done <"$lst"
   rm -f "$lst"
 

@@ -6319,6 +6319,173 @@ cm9_list() {
 }
 expect_ok "CM9: the real CHAIN_MERGES holds exactly one entry, a full 40-hex id with E4-CHAIN-1" cm9_list
 expect_ok "git state: none after the chain-merge rows" no_state
+# --- GLM gate (ENF-GLMGATE-1) -------------------------------------------------
+# OWNER DECISION 2026-12-01 item (1): a tests-only card takes a GLM gate. A
+# tier-S verdict on a Gate: P card merges when its Gate-tier line cites the
+# decision and every path the merge changes (and, at merge time, every entry of
+# the card's Touch only list) is the card's own verdict file or a file under
+# crates/<crate>/tests/. GLM_CITE is the Gate-tier line of the three verdicts
+# committed before the rule (A-4a-E-F1 83b04a7e, A-4a-G-F1 3f8e9160, A-4c0-T-F1
+# c6622445), verbatim.
+GLM_CITE='S (OWNER DECISION 2026-12-01: tests only, no src/ file in Touch)'
+GLM_T=nucleus/v3/crates/nucleus-store/tests
+GLM_U=nucleus/v3/crates/nucleus-env/tests
+# tcard ID TOUCH...: a Gate: P, Class: impl card whose Touch only list is TOUCH.
+# tcard_note: the same, with the card's own Gate: line carrying a remark (card
+# A-4c0-T-F2's form).
+tcard() { local id=$1; shift; { printf '# CARD %s: test\n\nClass: impl        Author: S (t)        Status: ready\nBase: nucleus/v3-scaffold        Depends: —        Gate: P\n\n## Touch only\n' "$id"; printf -- '- %s\n' "$@"; } >"$cards/$id.local.md"; }
+tcard_note() {
+  local id=$1; shift
+  { printf '# CARD %s: test\n\nClass: impl        Author: S (t)        Status: ready\nBase: nucleus/v3-scaffold        Depends: —        Gate: P (by OWNER DECISION 2026-12-01 item (1): a tests-only card with no src/ file in Touch takes a GLM gate, then an Opus batch audit)\n\n## Touch only\n' "$id"; printf -- '- %s\n' "$@"; } >"$cards/$id.local.md"
+}
+# gverdict ID VERDICT CARDGATE [FOLLOWUPS]: commit verdicts/ID.md at the tip
+# with the three committed GLM-gate verdicts' header shape (Class impl,
+# Gate-tier GLM_CITE, Gate-model zai-coding-plan/glm-5.4, Date 2026-12-01).
+gverdict() {
+  local id=$1 vd=$2 cg=$3 fu=${4:-none}
+  printf 'Card: %s\nClass: impl\nCard-gate: %s\nVerdict: %s\nGate-tier: %s\nGate-model: zai-coding-plan/glm-5.4\nGate-session: a fresh GLM 5.4 max session (T3 Code review sub-agent, clientRequestId nv3-%s-gate-1; this agent wrote neither the card nor any commit of the branch, and is not the orchestrator)\nDate: 2026-12-01\nGate-exit: GATE EXIT=0\nCommit: %s\nMutants: n/a\nFollowups: %s\n' \
+    "$id" "$cg" "$vd" "$GLM_CITE" "$id" "$(git -C "$r" rev-parse HEAD)" "$fu" >"$v3/verdicts/$id.md"
+  git -C "$r" add -A && git -C "$r" commit -qm "nucleus v3: $id verdict $vd"
+}
+# cmg ID: check_merge on card/v3-ID off the scaffold, as audit-merges.sh calls
+# it. cmm ID [CARD]: merge mode (Gate P, Class impl), with CARD or without it.
+cmg() { (cd "$v3" && . scripts/core-paths-lib.sh && . scripts/enforce-lib.sh && check_merge "$1" nucleus/v3-scaffold "card/v3-$1" audit); }
+cmm() { (cd "$v3" && . scripts/core-paths-lib.sh && . scripts/enforce-lib.sh && check_merge "$1" nucleus/v3-scaffold "card/v3-$1" merge P impl "$cards/QUEUE.local.md" ${2:+"$2"}); }
+# audit_ok REF: audit-merges.sh accepts REF. audit_run REF: its raw run.
+audit_ok() { local o rc=0; o=$(cd "$v3" && bash scripts/audit-merges.sh "$1" 2>&1) || rc=$?; echo "$o"; [ "$rc" -eq 0 ] && grep -qE "^audit: ok \([0-9]+ commits\)$" <<<"$o"; }
+audit_run() { (cd "$v3" && bash scripts/audit-merges.sh "$1"); }
+# audit_n N: scratch/pass1 holds exactly N merges over the scaffold and the audit
+# accepts it (without the count, a pass whose merge was refused is accepted too).
+audit_n() { local n; n=$(git -C "$r" rev-list --first-parent nucleus/v3-scaffold..scratch/pass1 | wc -l) && { [ "$n" -eq "$1" ] || { echo "the pass holds $n merges, not $1"; return 1; }; } && audit_ok scratch/pass1; }
+# tp_yes / tp_no PATH...: tests_path (the copy the throwaway repository holds)
+# answers yes, or no, for every PATH.
+tp_yes() { local p; for p in "$@"; do (cd "$v3" && . scripts/enforce-lib.sh && tests_path "$p") || { echo "not a test path: $p"; return 1; }; done; }
+tp_no() { local p; for p in "$@"; do if (cd "$v3" && . scripts/enforce-lib.sh && tests_path "$p"); then echo "a test path: $p"; return 1; fi; done; }
+expect_ok "GLM gate premise: tests_path takes a file under nucleus/v3/crates/<crate>/tests/, at any depth and in any crate" tp_yes "$GLM_T/btree_edges.rs" "$GLM_U/harness/clock.rs" nucleus/v3/crates/nucleus-sql/tests/a/b.rs
+expect_ok "GLM gate premise: tests_path refuses a src/ file, a manifest, a bare tests, testsx/, bench/, spikes/, xtask/, tools/ and a path outside nucleus/v3" tp_no nucleus/v3/crates/nucleus-store/src/lib.rs nucleus/v3/crates/nucleus-store/Cargo.toml nucleus/v3/crates/nucleus-store/tests nucleus/v3/crates/nucleus-store/testsx/a.rs nucleus/v3/bench/nbench/src/a.rs nucleus/v3/spikes/e0/a.rs nucleus/v3/xtask/src/a.rs nucleus/v3/tools/a.py nucleus/src/a.rs
+# tt NAME ENTRY...: touch_tests_only on a scratch card X whose Touch only lists ENTRY.
+tt() { local n=$1; shift; mkdir -p "$t/glm"; { printf '# CARD X: test\n\nClass: impl        Gate: P\n\n## Touch only\n'; printf -- '- %s\n' "$@"; } >"$t/glm/$n.md"; (cd "$v3" && . scripts/enforce-lib.sh && touch_tests_only "$t/glm/$n.md" X); }
+expect_ok "GLM gate premise: touch_tests_only: the own verdict file, test files (backticked, in any crate) and a glob already under tests/ are tests only" tt yes nucleus/v3/verdicts/X.md "$(printf '\140%s\140' "$GLM_T/btree_edges.rs")" "$GLM_U/a.rs" "nucleus/v3/crates/nucleus-store/tests/**"
+expect_no "GLM gate premise: touch_tests_only: a src/ file beside the tests is not tests only" tt src "$GLM_T/x.rs" nucleus/v3/crates/nucleus-store/src/x.rs
+expect_no "GLM gate premise: touch_tests_only: a glob that only reaches tests/ after its wildcard is not (crates/*/tests/*.rs)" tt glob 'nucleus/v3/crates/*/tests/*.rs'
+expect_no "GLM gate premise: touch_tests_only: the crate directory, a bare tests, a manifest and spikes/ are not tests only" tt other nucleus/v3/crates/nucleus-store nucleus/v3/crates/nucleus-store/tests nucleus/v3/crates/nucleus-store/Cargo.toml nucleus/v3/spikes/x.txt
+expect_no "GLM gate premise: touch_tests_only: another card's verdict file in Touch only is not tests only (only the card's own verdict file is exempt)" tt verdict nucleus/v3/verdicts/Y.md
+# tt_none: no Touch only section (with test-file bullets elsewhere in the card,
+# which are no Touch list), an empty one, a missing card and an empty path are
+# each "no" (fail closed).
+tt_none() {
+  printf '# CARD X: test\n\nClass: impl        Gate: P\n' >"$t/glm/n1.md"
+  printf '# CARD X: test\n\n## Touch only\n\nLimits:\n1. Nothing under src/.\n' >"$t/glm/n2.md"
+  printf '# CARD X: test\n\n## Read\n\n- %s/a.rs\n' "$GLM_T" >"$t/glm/n3.md"
+  local c
+  for c in "$t/glm/n1.md" "$t/glm/n2.md" "$t/glm/n3.md" "$t/glm/absent.md" ""; do
+    (cd "$v3" && . scripts/enforce-lib.sh && touch_tests_only "$c" X) && { echo "tests only without a list: '$c'"; return 1; }
+  done
+  return 0
+}
+expect_ok "GLM gate premise: touch_tests_only fails closed: no Touch only section (test-file bullets elsewhere are no list), an empty one, a missing card and an empty path are never tests only" tt_none
+# The three committed verdict shapes (ids and files stand in for the real ones).
+tcard GL1 "$GLM_T/btree_edges.rs" nucleus/v3/verdicts/GL1.md; branch GL1 "$GLM_T/btree_edges.rs"; gverdict GL1 MERGE P
+scratch; expect_ok "GLM gate 1: A-4a-E-F1's shape (MERGE, the test file and the own verdict in Touch only, Gate-tier S citing OWNER DECISION 2026-12-01) merges" mc GL1
+expect_ok "GLM gate 2: the audit accepts the pass holding that merge" audit_n 1
+tcard GL2 "$GLM_T/ck_map.rs" nucleus/v3/verdicts/GL2.md; branch GL2 "$GLM_T/ck_map.rs"; printf -- '- GL2-F1 | queued | S | follow-up\n' >>"$cards/QUEUE.local.md"; gverdict GL2 MERGE-WITH-FOLLOWUPS P GL2-F1
+scratch; expect_ok "GLM gate 3: A-4a-G-F1's shape (MERGE-WITH-FOLLOWUPS naming a QUEUE entry) merges" mc GL2
+tcard GL3 "$GLM_U/timed_wait.rs"; branch GL3 "$GLM_U/timed_wait.rs"; printf -- '- GL3-F1 | queued | S | follow-up\n' >>"$cards/QUEUE.local.md"; gverdict GL3 MERGE-WITH-FOLLOWUPS P GL3-F1
+scratch; expect_ok "GLM gate 4: A-4c0-T-F1's shape (another crate, Touch only without the own verdict entry) merges" mc GL3
+mc3() { mc GL1 && mc GL2 && mc GL3; }
+scratch; expect_ok "GLM gate 5: the three shapes merge onto one pass" mc3
+expect_ok "GLM gate 6: the audit accepts that pass, three merges richer" audit_n 3
+# A src/ file in the change and in Touch only.
+tcard GL4 "$GLM_T/x.rs" nucleus/v3/crates/nucleus-store/src/gl4.rs; branch GL4 "$GLM_T/x.rs" nucleus/v3/crates/nucleus-store/src/gl4.rs; gverdict GL4 MERGE P
+scratch; expect_ok "GLM gate 7: a cited tier-S verdict is refused in merge mode when the change holds a src/ file: the path rule, the CORE rule and the Touch rule each name it" out_has "nucleus/v3/crates/nucleus-store/src/gl4.rs is not a test file" "nucleus/v3/crates/nucleus-store/src/gl4.rs is under CORE_PATHS and needs a P verdict" "card needs a P gate; verdict tier is S but the card's Touch only list is not tests only" -- mc GL4
+expect_ok "GLM gate 8: the same branch in audit mode (no card): refused by the path rule and by the CORE rule" out_has "nucleus/v3/crates/nucleus-store/src/gl4.rs is not a test file" "nucleus/v3/crates/nucleus-store/src/gl4.rs is under CORE_PATHS and needs a P verdict" -- cmg GL4
+scratch; git -C "$r" merge -q --no-ff -m "nucleus v3: merge card/v3-GL4 (MERGE, gate S/zai-coding-plan/glm-5.4)" card/v3-GL4
+expect_ok "GLM gate 9: a merge made past merge-card.sh fails the audit, naming GL4 and the src/ file" out_has "audit: GL4 (" "nucleus/v3/crates/nucleus-store/src/gl4.rs is not a test file" -- audit_run scratch/pass1
+# A tests-only Touch only, and a change outside it: the range is judged too.
+tcard GL20 "$GLM_T/x.rs" nucleus/v3/verdicts/GL20.md; branch GL20 "$GLM_T/x.rs" nucleus/v3/crates/nucleus-store/src/gl20.rs; gverdict GL20 MERGE P
+scratch; expect_ok "GLM gate 10: a tests-only Touch only and a change that also holds a src/ file: merge mode refuses by the path rule and the CORE rule" out_has "nucleus/v3/crates/nucleus-store/src/gl20.rs is not a test file" "nucleus/v3/crates/nucleus-store/src/gl20.rs is under CORE_PATHS and needs a P verdict" -- mc GL20
+expect_ok "GLM gate 11: the same in audit mode" out_has "nucleus/v3/crates/nucleus-store/src/gl20.rs is not a test file" "nucleus/v3/crates/nucleus-store/src/gl20.rs is under CORE_PATHS and needs a P verdict" -- cmg GL20
+tcard GL21 "$GLM_T/y.rs" nucleus/v3/verdicts/GL21.md; branch GL21 "$GLM_T/y.rs" nucleus/v3/spikes/gl21.txt; gverdict GL21 MERGE P
+scratch; expect_ok "GLM gate 12: a tests-only Touch only and a change that also holds a spikes/ file (not CORE, not a test file): merge mode refuses by the path rule" out_has "nucleus/v3/spikes/gl21.txt is not a test file" -- mc GL21
+expect_ok "GLM gate 13: the same in audit mode, by the path rule alone" out_has "nucleus/v3/spikes/gl21.txt is not a test file" -- cmg GL21
+# A src/ file in Touch only that the worker did not change: merge mode refuses
+# (the owner's words are about the Touch); the audit has no card, a limit pinned.
+tcard GL5 "$GLM_T/y.rs" nucleus/v3/crates/nucleus-store/src/gl5.rs; branch GL5 "$GLM_T/y.rs"; gverdict GL5 MERGE P
+scratch; expect_ok "GLM gate 14: merge mode refuses a card whose Touch only declares a src/ file though the change is tests only" out_has "card needs a P gate; verdict tier is S but the card's Touch only list is not tests only" -- mc GL5
+expect_ok "GLM gate 15: limit: that refusal is merge-time only; the audit, which has no card, accepts the same tests-only range" cmg GL5
+card GL6 P impl; branch GL6 "$GLM_T/z.rs"; gverdict GL6 MERGE P
+scratch; expect_ok "GLM gate 16: a Gate: P card with no Touch only list is never tests only (merge mode)" out_has "card needs a P gate; verdict tier is S but the card's Touch only list is not tests only" -- mc GL6
+expect_ok "GLM gate 17: merge mode without CARD_FILE (a caller from before this rule) is never tests only, whatever the card file says" out_has "card needs a P gate; verdict tier is S but the card's Touch only list is not tests only" -- cmm GL1
+# The citation.
+tcard GL8a "$GLM_T/a.rs"; branch GL8a "$GLM_T/a.rs"; verdict GL8a S MERGE impl P
+tcard GL8b "$GLM_T/b.rs"; branch GL8b "$GLM_T/b.rs"; verdict GL8b "S (tests only)" MERGE impl P
+tcard GL8c "$GLM_T/c.rs"; branch GL8c "$GLM_T/c.rs"; verdict GL8c "S (OWNER DECISION 2026-11-27: another decision)" MERGE impl P
+scratch; expect_ok "GLM gate 18: a bare Gate-tier S on a tests-only Gate: P card is refused: the decision must be cited" out_has "card needs a P gate; verdict tier is S without citing OWNER DECISION 2026-12-01" -- mc GL8a
+expect_ok "GLM gate 19: a remark that does not name the decision is refused" out_has "card needs a P gate; verdict tier is S without citing OWNER DECISION 2026-12-01" -- mc GL8b
+expect_ok "GLM gate 20: another decision's date is refused (the citation names this decision)" out_has "card needs a P gate; verdict tier is S without citing OWNER DECISION 2026-12-01" -- mc GL8c
+# The letter and its remark are matched as one shape.
+tcard GL9a "$GLM_T/a.rs"; branch GL9a "$GLM_T/a.rs"; verdict GL9a "S(OWNER DECISION 2026-12-01: tests only, no src/ file in Touch)" MERGE impl P
+tcard GL9b "$GLM_T/b.rs"; branch GL9b "$GLM_T/b.rs"; verdict GL9b T MERGE impl P
+scratch; expect_ok "GLM gate 21: S(OWNER DECISION 2026-12-01) with no space is no tier: the value is matched whole" out_has "Gate-tier 'S(OWNER DECISION 2026-12-01: tests only, no src/ file in Touch)' is not P or S" "card needs a P gate; verdict tier is S(OWNER" -- mc GL9a
+expect_ok "GLM gate 22: Gate-tier T is refused on a tests-only card, by both rules" out_has "Gate-tier 'T' is not P or S" "card needs a P gate; verdict tier is T" -- mc GL9b
+# An allowlist, not "not under src/".
+tcard GL10 nucleus/v3/spikes/gl10.txt nucleus/v3/verdicts/GL10.md; branch GL10 nucleus/v3/spikes/gl10.txt; gverdict GL10 MERGE P
+scratch; expect_ok "GLM gate 23: a cited tier-S verdict on a change under spikes/ (no src/ file, and no test file either) is refused: the rule is an allowlist" out_has "nucleus/v3/spikes/gl10.txt is not a test file" -- mc GL10
+expect_ok "GLM gate 24: the same in audit mode" out_has "nucleus/v3/spikes/gl10.txt is not a test file" -- cmg GL10
+tcard GL11 nucleus/v3/crates/nucleus-store/Cargo.toml nucleus/v3/verdicts/GL11.md; branch GL11 nucleus/v3/crates/nucleus-store/Cargo.toml; gverdict GL11 MERGE P
+scratch; expect_ok "GLM gate 25: a crate's Cargo.toml is no test file: refused by the path rule and by the CORE rule" out_has "nucleus/v3/crates/nucleus-store/Cargo.toml is not a test file" "nucleus/v3/crates/nucleus-store/Cargo.toml is under CORE_PATHS and needs a P verdict" -- mc GL11
+expect_ok "GLM gate 26: the same in audit mode" out_has "nucleus/v3/crates/nucleus-store/Cargo.toml is not a test file" "nucleus/v3/crates/nucleus-store/Cargo.toml is under CORE_PATHS and needs a P verdict" -- cmg GL11
+# Globs in Touch only.
+tcard GL12 "nucleus/v3/crates/nucleus-store/tests/**"; branch GL12 "$GLM_T/g.rs"; gverdict GL12 MERGE P
+scratch; expect_ok "GLM gate 27: a Touch only glob already under tests/ (crates/nucleus-store/tests/**) covers a test file: merges" mc GL12
+tcard GL13 'nucleus/v3/crates/*/tests/*.rs'; branch GL13 "$GLM_T/h.rs"; gverdict GL13 MERGE P
+scratch; expect_ok "GLM gate 28: a Touch only glob that only reaches tests/ after its wildcard (crates/*/tests/*.rs) is refused: fail closed" out_has "card needs a P gate; verdict tier is S but the card's Touch only list is not tests only" -- mc GL13
+# The older rules are unchanged under a GLM gate.
+tcard GL14 "$GLM_T/k.rs"; branch GL14 "$GLM_T/k.rs"; gverdict GL14 MERGE P; echo late >>"$r/$GLM_T/k.rs"; git -C "$r" commit -qam "nucleus v3: GL14 late change"
+scratch; expect_ok "GLM gate 29: under a GLM gate the tip rule is unchanged: a commit after the cited verdict is refused" out_has "the branch tip must be the verdict commit" -- mc GL14
+tcard GL15 "$GLM_T/l.rs"; branch GL15 "$GLM_T/l.rs"; echo extra >>"$r/$GLM_T/l.rs"; git -C "$r" add -A; gverdict GL15 MERGE P
+scratch; expect_ok "GLM gate 30: under a GLM gate a verdict commit that also changes the test file is refused" out_has "the branch tip must be the verdict commit" -- mc GL15
+tcard GL16 "$GLM_T/m.rs"; branch GL16 "$GLM_T/m.rs"; gverdict GL16 MERGE P; echo late >>"$r/$GLM_T/m.rs"; git -C "$r" commit -qam "nucleus v3: GL16 late change"; sed -i 's/^Date: .*/Date: 2026-12-02/' "$v3/verdicts/GL16.md"; git -C "$r" commit -qam "nucleus v3: GL16 verdict MERGE (re-committed)"
+scratch; expect_ok "GLM gate 31: under a GLM gate the Commit rule is unchanged: a verdict re-committed over a late change is refused" out_has "is not the commit under the verdict" -- mc GL16
+# A card whose own Gate: line carries a remark, and a verdict that copies it.
+tcard_note GL17 "$GLM_T/n.rs"; branch GL17 "$GLM_T/n.rs"; gverdict GL17 MERGE 'P (by OWNER DECISION 2026-12-01 item (1): a tests-only card with no src/ file in Touch takes a GLM gate, then an Opus batch audit)'
+scratch; expect_ok "GLM gate 32: a card whose own Gate: line carries a remark (card A-4c0-T-F2's form) and a verdict whose Card-gate copies it merge: the remark is set aside" mc GL17
+expect_ok "GLM gate 33: the audit accepts that pass" audit_n 1
+# A remark is read nowhere else: these verdicts are refused, as before the rule.
+card GL18 S standard; branch GL18 nucleus/v3/spikes/gl18.txt; verdict GL18 "$GLM_CITE" MERGE standard S
+scratch; expect_ok "GLM gate 34: an S card's verdict with a remark is refused, as before: the remark is for a Gate: P card" out_has "Gate-tier '$GLM_CITE' is not P or S" -- mc GL18
+card GL19 P core; branch GL19 nucleus/v3/scripts/gl19.sh; verdict GL19 "P (a remark)" MERGE core P
+scratch; expect_ok "GLM gate 35: Gate-tier P with a remark is refused, as before: a P verdict's field is exactly P" out_has "Gate-tier 'P (a remark)' is not P or S" "nucleus/v3/scripts/gl19.sh is under CORE_PATHS and needs a P verdict" -- mc GL19
+# The CORE lift is the exception's alone: no existing row changes a crates/ path.
+card GL23 S standard; branch GL23 nucleus/v3/crates/nucleus-store/src/gl23.rs; verdict GL23 S MERGE standard S
+scratch; expect_ok "GLM gate 36: an S card's bare tier-S verdict on a src/ file under a CORE crate is refused, as before" out_has "nucleus/v3/crates/nucleus-store/src/gl23.rs is under CORE_PATHS and needs a P verdict" -- mc GL23
+card GL24 S standard; branch GL24 "$GLM_T/q.rs"; verdict GL24 S MERGE standard S
+scratch; expect_ok "GLM gate 37: an S card's bare tier-S verdict on a test file under a CORE crate is refused, as before: the lift is for a Gate: P card only" out_has "nucleus/v3/crates/nucleus-store/tests/q.rs is under CORE_PATHS and needs a P verdict" -- mc GL24
+# The citation is read on the Gate-tier line, not anywhere in the verdict.
+tcard GL22 "$GLM_T/p.rs"; branch GL22 "$GLM_T/p.rs"
+printf 'Card: GL22\nClass: impl\nCard-gate: P\nVerdict: MERGE\nGate-tier: S\nGate-model: test-model\nGate-session: t\nDate: 2026-12-01\nGate-exit: GATE EXIT=0\nCommit: %s\nMutants: n/a\nFollowups: none\n\n## Verdict in brief\n\nGated at tier S by OWNER DECISION 2026-12-01 item (1).\n' "$(git -C "$r" rev-parse HEAD)" >"$v3/verdicts/GL22.md"
+git -C "$r" add -A && git -C "$r" commit -qm "nucleus v3: GL22 verdict MERGE"
+scratch; expect_ok "GLM gate 38: a bare Gate-tier S whose free text cites the decision is refused: the citation is read on the Gate-tier line" out_has "card needs a P gate; verdict tier is S without citing OWNER DECISION 2026-12-01" -- mc GL22
+# A crate that is not under CORE_PATHS: no CORE rule stands behind the path rule
+# there. GL25 is card C-2j's shape (Class core, two files, no own verdict entry).
+GLM_Q=nucleus/v3/crates/nucleus-sql
+tcard GL25 "$GLM_Q/tests/priv_record.rs" "$GLM_Q/tests/priv_check.rs"; sed -i 's/^Class: impl/Class: core/' "$cards/GL25.local.md"
+branch GL25 "$GLM_Q/tests/priv_record.rs" "$GLM_Q/tests/priv_check.rs"; verdict GL25 "$GLM_CITE" MERGE core P
+scratch; expect_ok "GLM gate 39: card C-2j's shape (Class core, two test files of crates/nucleus-sql, which is not a CORE crate) merges" mc GL25
+expect_ok "GLM gate 40: the audit accepts that pass" audit_n 1
+tcard GL26 "$GLM_Q/tests/priv_record.rs"; branch GL26 "$GLM_Q/tests/priv_record.rs" "$GLM_Q/src/gl26.rs"; gverdict GL26 MERGE P
+scratch; expect_ok "GLM gate 41: a change that also holds a src/ file of a crate that is not CORE is refused in merge mode" out_has "$GLM_Q/src/gl26.rs is not a test file" -- mc GL26
+expect_ok "GLM gate 42: the same in audit mode, by the path rule alone" out_has "$GLM_Q/src/gl26.rs is not a test file" -- cmg GL26
+tcard GL27 "$GLM_Q/tests/moved.rs"; git -C "$r" checkout -q -b card/v3-GL27 nucleus/v3-scaffold; mkdir -p "$r/$GLM_Q/tests"; git -C "$r" mv nucleus/v3/spikes/base.txt "$GLM_Q/tests/moved.rs"; git -C "$r" commit -qm "nucleus v3: GL27 work"; gverdict GL27 MERGE P
+scratch; expect_ok "GLM gate 43: a file moved into tests/ from elsewhere is refused: its old path is a changed path too" out_has "nucleus/v3/spikes/base.txt is not a test file" -- mc GL27
+# The README format's own lines, left unfilled, are no tier and no gate.
+tcard GL28 "$GLM_T/r.rs"; branch GL28 "$GLM_T/r.rs"; verdict GL28 "P | S                 (P = Opus, S = GLM)" MERGE impl "P | S                 (the card's Gate: letter)"
+scratch; expect_ok "GLM gate 44: the README format's own Gate-tier and Card-gate lines, left unfilled, are refused (a first-word reading would take both as P)" out_has "Gate-tier 'P | S                 (P = Opus, S = GLM)' is not P or S" "Card-gate 'P | S                 (the card's Gate: letter)' is not P or S" -- mc GL28
+tcard GL29 "$GLM_T/s.rs"; branch GL29 "$GLM_T/s.rs" gl29.txt nucleus/v3/docs/gl29.md nucleus/v3/verdicts/README.md nucleus/v3/verdicts/BOOT.md; gverdict GL29 MERGE P
+scratch; expect_ok "GLM gate 45: under a GLM gate a file outside nucleus/v3, a docs/ file, the verdict README and another card's verdict keep their own refusals" out_has "gl29.txt is outside nucleus/v3 and needs a P verdict" "nucleus/v3/docs/gl29.md: docs/ changes need Class: spec and a P verdict" "nucleus/v3/verdicts/README.md needs a P verdict" "nucleus/v3/verdicts/BOOT.md: a card may change only its own verdict file" -- mc GL29
+card GL30 P core; branch GL30 nucleus/v3/scripts/gl30.sh; verdict GL30 P MERGE core "P (by OWNER DECISION 2026-12-01 item (1))"
+scratch; expect_ok "GLM gate 46: a P verdict whose Card-gate carries a remark is refused, as before" out_has "Card-gate 'P (by OWNER DECISION 2026-12-01 item (1))' is not P or S" -- mc GL30
+expect_ok "git state: none after the GLM-gate rows" no_state
 # --- Step 3 self-test (X-6-F1-F2-F3-F1-F4) -----------------------------------
 # A throwaway script that sources nothing but the suite's own abort-trap block
 # (lifted verbatim between the markers above) and runs `false` under set -e:
