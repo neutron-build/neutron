@@ -2586,11 +2586,12 @@ impl Binder<'_> {
     /// of the level outside every aggregate of it must be a grouping column
     /// or lie inside an expression equal to a GROUP BY expression. A reference
     /// to a join's merged column (card C-2k, D-1) names no column of its own:
-    /// the check walks on through the copies of that merged column, the right
+    /// the check walks on through the copies of that merged column, the left
     /// one of a COALESCE first, each plain copy given the tests a column of
     /// the level is, a copy that is another join's merged column walked the
-    /// same way. So the column first found ungrouped is the one the merged
-    /// column's expansion, node by node, would have named.
+    /// same way. The walk is left to right, so the column first found
+    /// ungrouped is the leftmost the merged column's expansion would have
+    /// named (verdict C-2k, R5).
     fn check_ungrouped(
         &self,
         expr: &Expr,
@@ -2664,9 +2665,10 @@ impl Binder<'_> {
                             MergedRead::Right => [Some(merged.right), None],
                             MergedRead::Coalesce => [Some(merged.left), Some(merged.right)],
                         };
-                        // The stack is LIFO: the left copy is pushed first, so
-                        // the right one is met first, as a COALESCE's is.
-                        for copy in copies.into_iter().flatten() {
+                        // The stack is LIFO: the right copy is pushed first,
+                        // so the left one is met first, as a COALESCE's is
+                        // read (verdict C-2k, R5).
+                        for copy in copies.into_iter().flatten().rev() {
                             stack.push(match copy {
                                 ColumnSource::Plain { rte, attno } => {
                                     Task::Copy(self.column_ref(rte, attno, clause)?)
@@ -2714,13 +2716,17 @@ impl Binder<'_> {
                     }
                 }
             }
-            for arg in &node.args {
-                stack.push(Task::Node(arg));
-            }
-            for subquery in &node.subqueries {
+            // Left to right (verdict C-2k, R5), as PG17's walker reads an
+            // expression: the subqueries after the expression's own
+            // arguments, each in order. The stack is LIFO, so what is met
+            // first is pushed last.
+            for subquery in node.subqueries.iter().rev() {
                 let mut roots = Vec::new();
                 crate::statement::push_query_roots(&subquery.query, &mut roots);
-                stack.extend(roots.into_iter().map(Task::Node));
+                stack.extend(roots.into_iter().rev().map(Task::Node));
+            }
+            for arg in node.args.iter().rev() {
+                stack.push(Task::Node(arg));
             }
         }
         Ok(())

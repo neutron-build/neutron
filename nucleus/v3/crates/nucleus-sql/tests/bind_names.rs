@@ -916,11 +916,62 @@ fn t_bind_names() {
         "SELECT a FROM t JOIN (SELECT a::int8 AS a FROM u) v USING (a) JOIN (SELECT n AS a FROM tv) w USING (a)",
         Expect::Outputs(&[("a", "numeric")]),
     );
+    // The grouping check walks an expression left to right (§2.6; verdict C-2k, R5; PG
+    // 17.11, observed): the first column met that is ungrouped is the one named, in an
+    // operator's operands and in the copies of a COALESCE.
+    run(
+        &c,
+        "postgres",
+        DEFAULT_PATH,
+        "SELECT a + c FROM t GROUP BY b",
+        Expect::Err(
+            "42803",
+            "column \"t.a\" must appear in the GROUP BY clause or be used in an aggregate function",
+            "",
+            "",
+        ),
+    );
+    run(
+        &c,
+        "postgres",
+        DEFAULT_PATH,
+        "SELECT a FROM t FULL JOIN u USING (a) GROUP BY b",
+        Expect::Err(
+            "42803",
+            "column \"t.a\" must appear in the GROUP BY clause or be used in an aggregate function",
+            "",
+            "",
+        ),
+    );
+    run(
+        &c,
+        "postgres",
+        DEFAULT_PATH,
+        "SELECT d FROM u FULL JOIN (SELECT a, d FROM u) u1 USING (a, d) LEFT JOIN (SELECT a, d FROM u) u2 USING (a, d) GROUP BY a",
+        Expect::Err(
+            "42803",
+            "column \"u.d\" must appear in the GROUP BY clause or be used in an aggregate function",
+            "",
+            "",
+        ),
+    );
+    run(
+        &c,
+        "postgres",
+        DEFAULT_PATH,
+        "SELECT a FROM u FULL JOIN (SELECT a, d FROM u) u1 USING (a, d) LEFT JOIN (SELECT a, d FROM u) u2 USING (a, d) GROUP BY d",
+        Expect::Err(
+            "42803",
+            "column \"u.a\" must appear in the GROUP BY clause or be used in an aggregate function",
+            "",
+            "",
+        ),
+    );
     // §2.6's grouping check through a reference (card C-2k, D-1): the reference names no
     // column of its own, and the check walks on through the copies of the merged column it
-    // stands for, the right one of a COALESCE first, so the column named is the one the
-    // merged column's expansion named at the base. The outcomes are the base's (card C-2k's
-    // probe); the doc gives no pair of either shape (card C-2k, T-3).
+    // stands for, the left one of a COALESCE first, so the column named is the leftmost of
+    // the expansion, as on 17.11 (verdict C-2k, R5, observed; the card's row named the
+    // right one). The doc gives no pair of either shape (card C-2k, T-3).
     run(
         &c,
         "postgres",
@@ -928,7 +979,7 @@ fn t_bind_names() {
         "SELECT a FROM t FULL JOIN u u0 USING (a) FULL JOIN u u1 USING (a) GROUP BY u1.a",
         Expect::Err(
             "42803",
-            "column \"u0.a\" must appear in the GROUP BY clause or be used in an aggregate function",
+            "column \"t.a\" must appear in the GROUP BY clause or be used in an aggregate function",
             "",
             "",
         ),
