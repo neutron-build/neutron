@@ -362,6 +362,21 @@ fn t_bind_names() {
         // read alone is not the reference (PG 17.11, observed by the rework).
         ("postgres", DEFAULT_PATH, "SELECT a FROM t FULL JOIN u USING (a) LEFT JOIN u u2 USING (a) GROUP BY a HAVING COALESCE(t.a, u.a) > 0", Expect::Outputs(&[("a", "integer")])),
         ("postgres", DEFAULT_PATH, "SELECT a FROM t FULL JOIN u USING (a) LEFT JOIN u u2 USING (a) GROUP BY a ORDER BY COALESCE(t.a, u.a)", Expect::Outputs(&[("a", "integer")])),
+        // Verdict C-2k's list for card C-2l (its "Card C-2l", items 5 and 6) and its follow-up
+        // C-2k-F9: the grouping check over the keys card C-2l rewrites. The first is the row
+        // above by position: a `SelectItem` key whose expression is a reference to a join's
+        // merged column is equated with its expansion (`Binder::grouped_same`), where
+        // `Expr::same_as` would give 42803 `"t.a"`. The next three are the statements that
+        // tell apart the C-2k gate's uncaught mutants N6
+        // (GROUPED-SAME-FIRST-CHILD-ONLY), N4 (UNCONVERTED-PASSES-CONVERSIONS) and N7
+        // (PART-ARGUMENTS-NOT-MET), each of which binds its statement: they have `Expr` keys
+        // alone, no referred select item. PG 17.11 and the base give each outcome
+        // (`~/.cache/nv3-review/regate-C-2k/pg/g5.out` @@7, @@0, @@3 and @@2, and
+        // `probe/g5.P.out`).
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t FULL JOIN u USING (a) LEFT JOIN u u2 USING (a) GROUP BY 1 ORDER BY COALESCE(t.a, u.a)", Expect::Outputs(&[("a", "integer")])),
+        ("postgres", DEFAULT_PATH, "SELECT a + 2 FROM t GROUP BY a + 1", Expect::Err("42803", "column \"t.a\" must appear in the GROUP BY clause or be used in an aggregate function", "", "")),
+        ("postgres", DEFAULT_PATH, "SELECT COALESCE(t.a, u.a) FROM t FULL JOIN u USING (a) LEFT JOIN (SELECT n AS a FROM tv) w USING (a) LEFT JOIN u u3 USING (a) GROUP BY a", Expect::Err("42803", "column \"t.a\" must appear in the GROUP BY clause or be used in an aggregate function", "", "")),
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t FULL JOIN (SELECT a::int8 AS a FROM u) v USING (a) LEFT JOIN u u2 USING (a) GROUP BY v.a", Expect::Err("42803", "column \"t.a\" must appear in the GROUP BY clause or be used in an aggregate function", "", "")),
         ("postgres", DEFAULT_PATH, "SELECT a FROM t FULL JOIN u USING (a) LEFT JOIN u u2 USING (a) GROUP BY a HAVING t.a > 0", Expect::Err("42803", "column \"t.a\" must appear in the GROUP BY clause or be used in an aggregate function", "", "")),
         ("postgres", DEFAULT_PATH, "SELECT a FROM t FULL JOIN u USING (a) LEFT JOIN u u2 USING (a) GROUP BY a ORDER BY t.a", Expect::Err("42803", "column \"t.a\" must appear in the GROUP BY clause or be used in an aggregate function", "", "")),
         ("postgres", DEFAULT_PATH, "SELECT u2.a FROM t FULL JOIN u USING (a) LEFT JOIN u u2 USING (a) GROUP BY a", Expect::Err("42803", "column \"u2.a\" must appear in the GROUP BY clause or be used in an aggregate function", "", "")),
