@@ -338,23 +338,13 @@ impl Binder<'_> {
         };
         // A parenthesized body: its own queries bind the items, moved in above.
         let parenthesized = matches!(query.body.as_ref(), ASetExpr::Query(_));
-        // A LIMIT, FETCH or OFFSET written over a parenthesized query that
-        // already holds one of its kind is a second clause, 42601, LIMIT before
-        // OFFSET (PG17 `insertSelectOptions`; §2.6; card C-2k, D-3). Read on
-        // the parse tree, before the body is bound, as the ORDER BY conflict is,
-        // and after it: an ORDER BY this query holds over a query of the
-        // parentheses that holds one is `multiple ORDER BY clauses not
-        // allowed`, which binding the body reports as the items move in (PG17
-        // checks the sort clause first).
-        let order_by_conflict =
-            query.order_by.is_some() && below_holds(query, |inner| inner.order_by.is_some());
-        if parenthesized && !order_by_conflict {
-            if has_limit(query) && below_holds(query, has_limit) {
-                return Err(BindError::MultipleLimit);
-            }
-            if has_offset(query) && below_holds(query, has_offset) {
-                return Err(BindError::MultipleOffset);
-            }
+        // A second ORDER BY, OFFSET or LIMIT written over the parentheses of
+        // one SELECT is 42601 (PG17 `insertSelectOptions`; §2.6; card C-2k,
+        // D-3). Read on the parse tree, before the body is bound, so that it
+        // comes before a fault of the body's binding ([`second_clause`]; card
+        // C-2k, T-12).
+        if parenthesized && let Some(error) = second_clause(query) {
+            return Err(error);
         }
         // A clause this query holds over a body that is a set operation, through
         // parentheses, is refused before the body is bound (§4; card C-2d,
@@ -2997,26 +2987,44 @@ fn coerce_null_leaves(b: &Binder<'_>, body: &mut SetExpr, k: usize, target: PgTy
     }
 }
 
-/// Whether a query below `query` in its parentheses holds what `held` says:
-/// the chain of parenthesized queries that `query`'s body is, down to the
-/// first body that is not a parenthesized query (card C-2k, D-3). The pin
-/// gives each parenthesization its own query node, the clause written after
-/// the parentheses on that node; PG17's `insertSelectOptions` puts every
-/// clause written after nested parentheses of one SELECT on that SELECT, so
-/// two of a kind at any two levels are two clauses.
-fn below_holds(query: &Query, held: fn(&Query) -> bool) -> bool {
+/// The second clause over the parentheses of one SELECT, where `query`'s
+/// body is a parenthesized query (§2.6; card C-2k, D-3): the error of the
+/// first one, else `None`. The pin gives each parenthesization its own query
+/// node, the clause written after the parentheses on that node; PG17's
+/// `insertSelectOptions` puts every clause written after nested parentheses
+/// of one SELECT on that SELECT, one query at a time from the innermost out,
+/// and in each tests ORDER BY, then OFFSET, then LIMIT. So the chain of
+/// queries is read from its innermost, which is the SELECT or the set
+/// operation the parentheses hold, and the conflict met first is the one
+/// named: two ORDER BY clauses outrank a LIMIT written outside them, and a
+/// second OFFSET outranks a second LIMIT of the same query (verdict C-2k,
+/// R4). A body that is a set operation ends the chain as one SELECT does, its
+/// own clauses counting.
+fn second_clause(query: &Query) -> Option<BindError> {
+    // The chain's queries, the outermost first.
+    let mut chain = vec![query];
     let mut body = query.body.as_ref();
-    loop {
-        match body {
-            ASetExpr::Query(inner) => {
-                if held(inner) {
-                    return true;
-                }
-                body = inner.body.as_ref();
-            }
-            _ => return false,
-        }
+    while let ASetExpr::Query(inner) = body {
+        chain.push(inner.as_ref());
+        body = inner.body.as_ref();
     }
+    // What the SELECT holds so far, from the innermost query out.
+    let (mut ordered, mut offset, mut limit) = (false, false, false);
+    for held in chain.iter().rev() {
+        if held.order_by.is_some() && ordered {
+            return Some(BindError::MultipleOrderBy);
+        }
+        if has_offset(held) && offset {
+            return Some(BindError::MultipleOffset);
+        }
+        if has_limit(held) && limit {
+            return Some(BindError::MultipleLimit);
+        }
+        ordered |= held.order_by.is_some();
+        offset |= has_offset(held);
+        limit |= has_limit(held);
+    }
+    None
 }
 
 /// Whether `query` holds a LIMIT: a `LIMIT` count or a `FETCH FIRST`, with or

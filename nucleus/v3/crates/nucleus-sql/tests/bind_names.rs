@@ -286,12 +286,29 @@ fn t_bind_names() {
         ("postgres", DEFAULT_PATH, "(SELECT a FROM t LIMIT 1) LIMIT 1", Expect::Err("42601", "multiple LIMIT clauses not allowed", "", "")),
         ("postgres", DEFAULT_PATH, "(SELECT a FROM t OFFSET 1) OFFSET 1", Expect::Err("42601", "multiple OFFSET clauses not allowed", "", "")),
         // By the rule; not observed (PG17 `insertSelectOptions`: a FETCH is a LIMIT, a clause
-        // written after nested parentheses of one SELECT is that SELECT's, and LIMIT is
-        // checked before OFFSET): card C-2k, D-3 and T-6.
+        // written after nested parentheses of one SELECT is that SELECT's, and in each query
+        // OFFSET is checked before LIMIT): card C-2k, D-3 and T-6.
         ("postgres", DEFAULT_PATH, "((SELECT a FROM t) LIMIT 1) LIMIT 1", Expect::Err("42601", "multiple LIMIT clauses not allowed", "", "")),
         ("postgres", DEFAULT_PATH, "(SELECT a FROM t LIMIT 1) FETCH FIRST 1 ROWS ONLY", Expect::Err("42601", "multiple LIMIT clauses not allowed", "", "")),
         ("postgres", DEFAULT_PATH, "(SELECT a FROM t FETCH FIRST 1 ROWS ONLY) LIMIT 1", Expect::Err("42601", "multiple LIMIT clauses not allowed", "", "")),
-        ("postgres", DEFAULT_PATH, "(SELECT a FROM t LIMIT 1 OFFSET 1) LIMIT 1 OFFSET 1", Expect::Err("42601", "multiple LIMIT clauses not allowed", "", "")),
+        // §2.6, draft 4 (card C-2k; verdict C-2k, R4 and R5; PG 17.11, observed): a second
+        // clause over nested parentheses. PG17's `insertSelectOptions` runs once per query,
+        // the innermost first, and in each tests ORDER BY, then OFFSET, then LIMIT, so the
+        // conflict of the innermost query is named: an inner ORDER BY one outranks a LIMIT
+        // written outside it, and with a LIMIT and an OFFSET on both it is the OFFSET.
+        ("postgres", DEFAULT_PATH, "(SELECT a FROM t LIMIT 1 OFFSET 1) LIMIT 1 OFFSET 1", Expect::Err("42601", "multiple OFFSET clauses not allowed", "", "")),
+        ("postgres", DEFAULT_PATH, "((SELECT a FROM t LIMIT 1 OFFSET 1) LIMIT 1) OFFSET 1", Expect::Err("42601", "multiple LIMIT clauses not allowed", "", "")),
+        ("postgres", DEFAULT_PATH, "((SELECT a FROM t LIMIT 1 OFFSET 1) OFFSET 1) LIMIT 1", Expect::Err("42601", "multiple OFFSET clauses not allowed", "", "")),
+        ("postgres", DEFAULT_PATH, "((SELECT a FROM t ORDER BY a LIMIT 1) ORDER BY a) LIMIT 1", Expect::Err("42601", "multiple ORDER BY clauses not allowed", "", "")),
+        ("postgres", DEFAULT_PATH, "(((SELECT a FROM t ORDER BY a) ORDER BY a) LIMIT 1) LIMIT 1", Expect::Err("42601", "multiple ORDER BY clauses not allowed", "", "")),
+        // The same rule a level deeper: the inner query's clause that stands is one the outer
+        // one is not a second of (the gate's O10 read one level of parentheses).
+        ("postgres", DEFAULT_PATH, "((SELECT a FROM t LIMIT 1) OFFSET 1) LIMIT 1", Expect::Err("42601", "multiple LIMIT clauses not allowed", "", "")),
+        ("postgres", DEFAULT_PATH, "((SELECT a FROM t OFFSET 1) LIMIT 1) OFFSET 1", Expect::Err("42601", "multiple OFFSET clauses not allowed", "", "")),
+        // The same over three clauses, and in the FETCH FIRST form (PG 17.11, observed).
+        ("postgres", DEFAULT_PATH, "((SELECT a FROM t ORDER BY a LIMIT 1 OFFSET 1) ORDER BY a) LIMIT 1 OFFSET 1", Expect::Err("42601", "multiple ORDER BY clauses not allowed", "", "")),
+        ("postgres", DEFAULT_PATH, "((SELECT a FROM t LIMIT 1 OFFSET 1) OFFSET 1) ORDER BY a LIMIT 1", Expect::Err("42601", "multiple OFFSET clauses not allowed", "", "")),
+        ("postgres", DEFAULT_PATH, "(SELECT a FROM t OFFSET 1 ROWS FETCH FIRST 1 ROWS ONLY) OFFSET 1 ROWS FETCH FIRST 1 ROWS ONLY", Expect::Err("42601", "multiple OFFSET clauses not allowed", "", "")),
         // By the rule; not observed (PG17 `insertSelectOptions` checks the sort clause
         // before the counts): with a second ORDER BY and a second LIMIT, the ORDER BY's
         // message, as at the base. Card C-2k, D-3 and T-6.
