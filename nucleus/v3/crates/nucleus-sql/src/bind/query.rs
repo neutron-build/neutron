@@ -2680,12 +2680,12 @@ impl Binder<'_> {
         group_by: &[Expr],
         group_columns: &[(usize, u16)],
     ) -> Result<(), BindError> {
-        // What is met next: a node of the expression under check, or a part
-        // of the expansion of a reference, which the stack holds as the
-        // expansion it came from is gone.
+        // What is met next: a node of the expression under check, or a node of
+        // the expansion of a reference, which the stack holds as the expansion
+        // it came from is gone.
         enum Task<'a> {
             Node(&'a Expr),
-            Held(Box<Expr>),
+            Part(Box<Expr>),
         }
         // A column of this level outside a grouping column: 42803, named
         // `relation.column`. An entry that is a join is a reference to its
@@ -2705,7 +2705,7 @@ impl Binder<'_> {
         while let Some(task) = stack.pop() {
             let node = match &task {
                 Task::Node(node) => *node,
-                Task::Held(held) => held.as_ref(),
+                Task::Part(part) => part.as_ref(),
             };
             if self.is_grouped(node, group_by)? {
                 continue;
@@ -2733,7 +2733,7 @@ impl Binder<'_> {
                         parts
                             .into_iter()
                             .rev()
-                            .map(|part| Task::Held(Box::new(part))),
+                            .map(|part| Task::Part(Box::new(part))),
                     );
                     continue;
                 }
@@ -2759,10 +2759,10 @@ impl Binder<'_> {
                     }
                 }
                 // A part of an expansion has no subquery, and its arguments
-                // are held as it is.
-                Task::Held(held) => {
-                    for arg in held.args.iter().rev() {
-                        stack.push(Task::Held(Box::new(arg.clone())));
+                // are met as parts in turn.
+                Task::Part(part) => {
+                    for arg in part.args.iter().rev() {
+                        stack.push(Task::Part(Box::new(arg.clone())));
                     }
                 }
             }
@@ -2874,8 +2874,10 @@ impl Binder<'_> {
     /// The expansion of the merged column `name` of the join entry `join`, as
     /// a reference bound in `clause` reads it: the expression that merged
     /// column reads, as a read of the column builds it
-    /// ([`Binder::column_expr`]). `None` when the entry has no merged column
-    /// of that name.
+    /// ([`Binder::column_expr`]), with the merged columns it is read through
+    /// unconverted passed ([`Binder::unconverted`]), which add no node: what
+    /// is left is a node of the expansion the binder built by value before
+    /// the reference. `None` when the entry has no merged column of that name.
     fn expansion_of(
         &mut self,
         join: usize,
@@ -2885,8 +2887,37 @@ impl Binder<'_> {
         let Some(merged) = self.merged_of(join, name) else {
             return Ok(None);
         };
+        let merged = self.unconverted(merged);
         self.column_expr(&ColumnSource::Merged { merged }, clause)
             .map(Some)
+    }
+
+    /// The merged column a reference to the merged column `merged` reads
+    /// once the ones it is read through unconverted are passed: a merged
+    /// column whose copy is another join's merged column of its own type is
+    /// that column, as the expression of the one is the bare reference to the
+    /// other ([`Binder::column_expr`]). A copy of another type is adjusted,
+    /// a node of its own, and ends the chain, as a COALESCE does. Read in
+    /// `merges` alone, with no expression built, so that a chain of joins
+    /// costs its length and not a node a step (verdict C-2k, R1; its cost
+    /// note). By iteration (B6).
+    fn unconverted(&self, merged: usize) -> usize {
+        let mut merged = merged;
+        while let Some(column) = self.merges.get(merged) {
+            let copy = match column.read {
+                MergedRead::Left => column.left,
+                MergedRead::Right => column.right,
+                MergedRead::Coalesce => break,
+            };
+            let ColumnSource::Merged { merged: inner } = copy else {
+                break;
+            };
+            match self.merges.get(inner) {
+                Some(inner_column) if inner_column.ty == column.ty => merged = inner,
+                _ => break,
+            }
+        }
+        merged
     }
 
     /// The parts of the expansion of a reference to the merged column `name`
