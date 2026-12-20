@@ -1386,8 +1386,10 @@ fn harness_cell_handoff() {
 /// every wait predicate and by `Hold::nothing()`'s wrapper after an error,
 /// so each read is a scheduling point: the two searches, 95,737 and 4,637
 /// executions before it, grew to 120,493 and 132,520, past
-/// [`EXHAUSTIVE_CAP`]. They still end, and are still explored whole, within
-/// this cap.
+/// [`EXHAUSTIVE_CAP`], on shuttle-engine 0.1.8 with shuttle-std 0.1.5. On the
+/// pinned model checker (card A-4c0-T-F3: shuttle-engine 0.1.10 with
+/// shuttle-std 0.1.7) they end at 70,723 and 53,768, both within
+/// it. They still end, and are still explored whole, within this cap.
 const UNHELD_CAP: usize = 250_000;
 
 /// The exhaustive exploration of the two tests [`UNHELD_CAP`] names, with

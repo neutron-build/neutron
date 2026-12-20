@@ -384,8 +384,10 @@ pub fn run<H: Harness, L: LatchUnderTest<H>>(
 /// implementation: with the count in an atomic and the mutex only for the
 /// wait, the exhaustive search is 467,558 executions, past the cap, where
 /// this form's is 7,780 (both measured on this scenario on
-/// `Latch<Shuttle>` for K in {0, 1}), and the test passes only with the
-/// search complete.
+/// `Latch<Shuttle>` for K in {0, 1}, on shuttle-engine 0.1.8 with
+/// shuttle-std 0.1.5), and the test passes only with the search complete. On
+/// the model checker pinned by card A-4c0-T-F3 (shuttle-engine 0.1.10 with
+/// shuttle-std 0.1.7) this form's is 6,956.
 pub fn overflow<H: Harness>(k: u32) -> Result<(), String> {
     let latch = Arc::new(Latch::<H>::new(k, 1).map_err(|e| e.to_string())?);
     // The error count, under the mutex with the condition variable main
