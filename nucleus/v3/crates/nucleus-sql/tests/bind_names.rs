@@ -278,6 +278,33 @@ fn t_bind_names() {
         ("postgres", DEFAULT_PATH, "SELECT a FROM t UNION SELECT a FROM u ORDER BY a + count(*)", Expect::Err("0A000", "invalid UNION/INTERSECT/EXCEPT ORDER BY clause", "Only result column names can be used, not expressions or functions.", "Add the expression/function to every SELECT, or move the UNION into a FROM clause.")),
         ("postgres", DEFAULT_PATH, "SELECT a FROM t UNION SELECT a FROM u ORDER BY 'x'", Expect::Err("42601", "non-integer constant in ORDER BY", "", "")),
         ("postgres", DEFAULT_PATH, "SELECT a FROM t UNION SELECT a FROM u ORDER BY -1", Expect::Err("42P10", "ORDER BY position -1 is not in select list", "", "")),
+        // §2.6, draft 4 (card C-2k; verdict C-2k, R3; PG 17.11, observed): PG17 folds a sign
+        // into a number alone, so a signed string, NULL or boolean is an operator call over an
+        // unknown constant, an expression of the clause and no constant item.
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t ORDER BY -'x'", Expect::Err("42725", "operator is not unique: - unknown", "", "Could not choose a best candidate operator. You might need to add explicit type casts.")),
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t ORDER BY +'x'", Expect::Err("22P02", "invalid input syntax for type double precision: \"x\"", "", "")),
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t ORDER BY -'1'", Expect::Err("42725", "operator is not unique: - unknown", "", "Could not choose a best candidate operator. You might need to add explicit type casts.")),
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t ORDER BY +'1'", Expect::Outputs(&[("a", "integer")])),
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t ORDER BY -NULL", Expect::Err("42725", "operator is not unique: - unknown", "", "Could not choose a best candidate operator. You might need to add explicit type casts.")),
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t ORDER BY +NULL", Expect::Outputs(&[("a", "integer")])),
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t ORDER BY -true", Expect::Err("42883", "operator does not exist: - boolean", "", "No operator matches the given name and argument types. You might need to add explicit type casts.")),
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t ORDER BY +true", Expect::Err("42883", "operator does not exist: + boolean", "", "No operator matches the given name and argument types. You might need to add explicit type casts.")),
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t GROUP BY a, +'1'", Expect::Outputs(&[("a", "integer")])),
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t GROUP BY a, +NULL", Expect::Outputs(&[("a", "integer")])),
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t GROUP BY a, -NULL", Expect::Err("42725", "operator is not unique: - unknown", "", "Could not choose a best candidate operator. You might need to add explicit type casts.")),
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t GROUP BY a, -'x'", Expect::Err("42725", "operator is not unique: - unknown", "", "Could not choose a best candidate operator. You might need to add explicit type casts.")),
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t GROUP BY a, -true", Expect::Err("42883", "operator does not exist: - boolean", "", "No operator matches the given name and argument types. You might need to add explicit type casts.")),
+        ("postgres", DEFAULT_PATH, "VALUES (1) ORDER BY +'1'", Expect::Outputs(&[("column1", "integer")])),
+        ("postgres", DEFAULT_PATH, "VALUES (1) ORDER BY +NULL", Expect::Outputs(&[("column1", "integer")])),
+        ("postgres", DEFAULT_PATH, "VALUES (1) ORDER BY -'x'", Expect::Err("42725", "operator is not unique: - unknown", "", "Could not choose a best candidate operator. You might need to add explicit type casts.")),
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t UNION SELECT a FROM u ORDER BY +'1'", Expect::Err("0A000", "invalid UNION/INTERSECT/EXCEPT ORDER BY clause", "Only result column names can be used, not expressions or functions.", "Add the expression/function to every SELECT, or move the UNION into a FROM clause.")),
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t UNION SELECT a FROM u ORDER BY +NULL", Expect::Err("0A000", "invalid UNION/INTERSECT/EXCEPT ORDER BY clause", "Only result column names can be used, not expressions or functions.", "Add the expression/function to every SELECT, or move the UNION into a FROM clause.")),
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t UNION SELECT a FROM u ORDER BY -true", Expect::Err("42883", "operator does not exist: - boolean", "", "No operator matches the given name and argument types. You might need to add explicit type casts.")),
+        // A constant in parentheses is the constant, of which PG17's grammar keeps no node
+        // (PG 17.11, observed).
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t ORDER BY ('x')", Expect::Err("42601", "non-integer constant in ORDER BY", "", "")),
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t ORDER BY ((NULL))", Expect::Err("42601", "non-integer constant in ORDER BY", "", "")),
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t GROUP BY a, ('x')", Expect::Err("42601", "non-integer constant in GROUP BY", "", "")),
         // §2.6, draft 4 (card C-2k): a clause written after a parenthesized query is that
         // query's, and one that the query already holds is a second clause (PG17
         // `insertSelectOptions`).

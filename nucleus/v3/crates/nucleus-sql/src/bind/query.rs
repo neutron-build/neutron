@@ -249,24 +249,19 @@ fn number_position(expr: &AExpr) -> Option<Result<i64, BindError>> {
 
 /// Whether a parse-tree expression is a bare constant that is no number item
 /// of ORDER BY or GROUP BY (§2.6; card C-2k, D-2): a string constant, NULL,
-/// TRUE or FALSE, the parse tree's own literal, read through parentheses and
-/// a leading minus or plus as [`number_position`] reads a number. PG17's
-/// `findTargetlistEntrySQL92` takes such an item for a position and fails with
-/// 42601, `non-integer constant in ORDER BY` or `… in GROUP BY`. False for a
-/// number, which is `number_position`'s; for a placeholder, which is no
-/// constant; for a typed literal, which is a cast, an expression; and for
-/// everything else.
+/// TRUE or FALSE, the parse tree's own literal, read through parentheses, of
+/// which PG17's grammar keeps no node. A sign is read through for a number
+/// alone ([`number_position`], PG17's `doNegate`): over a string, NULL or a
+/// boolean a sign is an operator call, so the item is an expression (verdict
+/// C-2k, R3). PG17's `findTargetlistEntrySQL92` takes such an item for a
+/// position and fails with 42601, `non-integer constant in ORDER BY` or `… in
+/// GROUP BY`. False for a number, which is `number_position`'s; for a signed
+/// string, NULL or boolean; for a placeholder, which is no constant; for a
+/// typed literal, which is a cast, an expression; and for everything else.
 fn bare_constant(expr: &AExpr) -> bool {
     let mut node = expr;
-    loop {
-        match node {
-            AExpr::Nested(inner) => node = inner,
-            AExpr::UnaryOp {
-                op: UnaryOperator::Minus | UnaryOperator::Plus,
-                expr,
-            } => node = expr,
-            _ => break,
-        }
+    while let AExpr::Nested(inner) = node {
+        node = inner;
     }
     matches!(
         as_value(node).map(|value| &value.value),
