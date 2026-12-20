@@ -15,7 +15,9 @@
 //! each length coercion as its node, with its function, target typmod and
 //! explicit flag (§3.4); and each USING or NATURAL join's comparison, `l = r`
 //! for each common column, an operator call recorded with its implementing
-//! function (§2.4, §5.1). It holds no parse-tree value, so C-2b and C-3 read
+//! function (§2.4, §5.1); and each reference to a join's merged column, a column
+//! reference of the join's entry by the entry's own column (§1.1, §1.3; card C-2k).
+//! It holds no parse-tree value, so C-2b and C-3 read
 //! it without the pin's AST (B7). It holds the privilege record of §5.1
 //! (card C-2b and C-2h: a function of the statement and the catalog's rows,
 //! made once at the end of
@@ -319,6 +321,9 @@ pub enum Quantifier {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Head {
     /// A column reference: its range-table entry, attribute number and clause.
+    /// Of a join's entry it is a reference to the join's merged column (§1.1,
+    /// §1.3): `attno` and `name` are the entry's own column's, as `RteColumn` lists
+    /// it (card C-2k, D-1).
     Column {
         /// The range-table entry.
         rte: usize,

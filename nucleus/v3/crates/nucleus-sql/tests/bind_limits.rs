@@ -12,7 +12,7 @@
 mod support;
 
 use nucleus_sql::parse::operator_depth;
-use nucleus_sql::{BindInput, Head, Parsed, PgDialect, parse};
+use nucleus_sql::{BindInput, Head, Parsed, PgDialect, RteKind, parse};
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
 use sqlparser::tokenizer::Tokenizer;
@@ -71,6 +71,88 @@ fn assert_refused(
     assert_eq!(message, "stack depth limit exceeded", "{sql_label}");
     assert_eq!(found_detail.as_deref(), Some(detail), "{sql_label}");
     assert_eq!(hint, None, "{sql_label}");
+}
+
+/// What a bound statement of §1.3's merged-column pair holds, counted on the
+/// thread that bound it (card C-2k): its output columns, every expression
+/// node, its COALESCE nodes and what each COALESCE's left argument is.
+#[derive(Debug, PartialEq, Eq)]
+struct Counts {
+    /// The output columns.
+    outputs: usize,
+    /// Every expression node of the statement, its joins' comparisons included.
+    nodes: usize,
+    /// The `Head::Coalesce` nodes.
+    coalesces: usize,
+    /// The COALESCE nodes with a COALESCE below them.
+    nested: usize,
+    /// The COALESCE nodes whose left argument is a column of `t`.
+    left_of_t: usize,
+    /// The COALESCE nodes whose left argument is a column reference of a join's
+    /// range-table entry.
+    left_reference: usize,
+}
+
+impl Counts {
+    /// Count a bound statement.
+    fn of(statement: &nucleus_sql::BoundStatement) -> Counts {
+        let mut counts = Counts {
+            outputs: statement.outputs.len(),
+            nodes: 0,
+            coalesces: 0,
+            nested: 0,
+            left_of_t: 0,
+            left_reference: 0,
+        };
+        statement.for_each_expr(&mut |expr| {
+            counts.nodes += 1;
+            if !matches!(expr.head, Head::Coalesce) {
+                return;
+            }
+            counts.coalesces += 1;
+            for arg in &expr.args {
+                arg.for_each(&mut |below| {
+                    if matches!(below.head, Head::Coalesce) {
+                        counts.nested += 1;
+                    }
+                });
+            }
+            if let Some(left) = expr.args.first()
+                && let Head::Column { rte, .. } = &left.head
+                && let Some(entry) = statement.range_table.get(*rte)
+            {
+                match &entry.kind {
+                    RteKind::Relation { name, .. } if name == "t" => counts.left_of_t += 1,
+                    RteKind::Join { .. } => counts.left_reference += 1,
+                    _ => {}
+                }
+            }
+        });
+        counts
+    }
+}
+
+/// Bind one statement on a thread of `stack` bytes and return its [`Counts`],
+/// made there: the statement is bound, counted and dropped on that thread.
+fn counts_on(
+    c: &MemCatalog,
+    stack: usize,
+    sql: &str,
+) -> Result<Counts, (String, String, Option<String>, Option<String>)> {
+    let c = c.clone();
+    let sql = sql.to_owned();
+    on_thread(stack, move || {
+        let parsed = parse(&sql).map_err(|e| parts(&e))?;
+        let input = BindInput {
+            role: "postgres",
+            database: "postgres",
+            search_path: DEFAULT_PATH,
+            catalog: &c,
+            param_types: &[],
+        };
+        let statement = parsed.bind(0, &input).map_err(|error| parts(&error))?;
+        Ok(Counts::of(&statement))
+    })
 }
 
 fn plus_chain(count: usize) -> String {
@@ -225,8 +307,10 @@ fn t_bind_limits() {
     assert_eq!(bind_on(&c, 2 * MIB, &two_items).unwrap(), 2);
     // Derived from §1.3 "Walks" and §2.4's merged column (draft 3): each FULL
     // join of a chain over USING reads the merged column of the join inside it,
-    // so the merged column the select list reads is a COALESCE nested twice per
-    // join. It is built by iteration and dropped by iteration, as every walk is
+    // so the merged column the select list reads is, since card C-2k, one
+    // COALESCE per join, each over a reference to the merged column of the join
+    // inside it (§1.1, §1.3; card C-2k, D-1). It is built by iteration and
+    // dropped by iteration, as every walk is
     // (B6), so a chain of 2,000 such joins binds within 512 KiB; a walk taking
     // one call per join would overflow it and end the process.
     let mut full_chain = String::from("SELECT a FROM t");
@@ -236,6 +320,27 @@ fn t_bind_limits() {
         ));
     }
     assert_eq!(bind_on(&c, 512 * 1024, &full_chain).unwrap(), 1);
+    // §1.3's pair, draft 4 (card C-2k): the chain of 5,000 FULL joins binds to
+    // one output column, and its bound statement holds 5,000 COALESCE nodes,
+    // one for each join's merged column, each over a reference to the merged
+    // column of the join it reads. The first comparison reads `t.a` directly
+    // and the second the first join's merged column, a COALESCE over the two
+    // plain copies; every later one and the select list read a reference. The
+    // counts are the rule's: 25,001 nodes (3 for the first comparison, 5 for
+    // each of the other 4,999, 3 for the select list), bounded here by 30,000
+    // (a merged column copied by value gave 12,502,500 COALESCE nodes, verdict
+    // C-2a's 8.9 s at 5,000). No duration is read.
+    let mut chain = String::from("SELECT a FROM t");
+    for k in 0..5_000 {
+        chain.push_str(&format!(" FULL JOIN u u{k} USING (a)"));
+    }
+    let counts = counts_on(&c, 2 * MIB, &chain).unwrap();
+    assert_eq!(counts.outputs, 1);
+    assert_eq!(counts.coalesces, 5_000);
+    assert_eq!(counts.nested, 0);
+    assert_eq!(counts.left_of_t, 1);
+    assert_eq!(counts.left_reference, 4_999);
+    assert!(counts.nodes <= 30_000, "{} nodes", counts.nodes);
     // A multi-statement query string: one statement's depth refuses none other.
     let parsed = parse(&format!("{}; {}", plus_chain(3), plus_chain(10_001))).unwrap_err();
     assert_eq!(parsed.parts().detail.as_deref(), Some(OPERATOR_DETAIL));

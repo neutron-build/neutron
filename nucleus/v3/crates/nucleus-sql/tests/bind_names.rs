@@ -552,9 +552,12 @@ fn t_bind_names() {
     )
     .unwrap();
     assert!(s.outputs[0].relation.is_some() && s.outputs[0].attno == Some(1));
+    // Card C-2k, D-1 (§1.1 item 4): a reference to a join's merged column has neither, as a
+    // converted or COALESCE one has neither.
     for sql in [
         "SELECT a FROM t FULL JOIN u USING (a)",
         "SELECT a FROM t LEFT JOIN (SELECT a::int8 AS a FROM u) v USING (a)",
+        "SELECT a FROM t FULL JOIN u u0 USING (a) LEFT JOIN u u1 USING (a)",
     ] {
         let s = bind(&c, "postgres", DEFAULT_PATH, sql).unwrap();
         assert!(
@@ -804,5 +807,46 @@ fn t_bind_names() {
         DEFAULT_PATH,
         "SELECT a FROM t JOIN (SELECT a::int8 AS a FROM u) v USING (a) JOIN (SELECT a AS a FROM pt) w USING (a)",
         Expect::Outputs(&[("a", "bigint")]),
+    );
+    // Card C-2k, D-1 (§2.6; §1.1, §1.3): a copy that is another join's merged column is a
+    // reference to it, a column reference of the input join's entry, so a chain of joins binds
+    // to one node per join. A reference is converted to the enclosing join's common type as a
+    // plain copy is (PG17 `buildMergedJoinVar` coerces the inner join's Var): here bigint to
+    // numeric.
+    run(
+        &c,
+        "postgres",
+        DEFAULT_PATH,
+        "SELECT a FROM t JOIN (SELECT a::int8 AS a FROM u) v USING (a) JOIN (SELECT n AS a FROM tv) w USING (a)",
+        Expect::Outputs(&[("a", "numeric")]),
+    );
+    // §2.6's grouping check through a reference (card C-2k, D-1): the reference names no
+    // column of its own, and the check walks on through the copies of the merged column it
+    // stands for, the right one of a COALESCE first, so the column named is the one the
+    // merged column's expansion named at the base. The outcomes are the base's (card C-2k's
+    // probe); the doc gives no pair of either shape (card C-2k, T-3).
+    run(
+        &c,
+        "postgres",
+        DEFAULT_PATH,
+        "SELECT a FROM t FULL JOIN u u0 USING (a) FULL JOIN u u1 USING (a) GROUP BY u1.a",
+        Expect::Err(
+            "42803",
+            "column \"u0.a\" must appear in the GROUP BY clause or be used in an aggregate function",
+            "",
+            "",
+        ),
+    );
+    run(
+        &c,
+        "postgres",
+        DEFAULT_PATH,
+        "SELECT a FROM t FULL JOIN u USING (a) GROUP BY t.a",
+        Expect::Err(
+            "42803",
+            "column \"u.a\" must appear in the GROUP BY clause or be used in an aggregate function",
+            "",
+            "",
+        ),
     );
 }

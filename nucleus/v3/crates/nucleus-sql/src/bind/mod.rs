@@ -103,6 +103,8 @@ pub(crate) enum ColumnSource {
 /// unqualified name or `*` reaches. Plain data in the binder's flat list
 /// [`Binder::merges`], where a copy holds the index of the merged column it
 /// reads: a chain of joins each reading the one inside it stays flat here, and
+/// a copy that is another join's merged column is a reference to that column
+/// (card C-2k, D-1), and
 /// the expression it reads is built by iteration where the column is
 /// referenced (B6), so its conversion is in the bound statement exactly where
 /// the merged column is read (§5.1, §8 O-8).
@@ -114,6 +116,9 @@ pub(crate) struct MergedColumn {
     pub left: ColumnSource,
     /// The right input's copy.
     pub right: ColumnSource,
+    /// The common column's name, after §2.1: what a reference to this merged
+    /// column carries (§1.1; card C-2k, D-1).
+    pub name: String,
     /// The merged column's type: §3.6's common type of the copies, and the
     /// common typmod, the copies' when both are of the common type with the
     /// same typmod, else −1.

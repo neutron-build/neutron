@@ -1365,7 +1365,20 @@ impl Binder<'_> {
         for col in cols {
             let expr = self.column_expr(&col.source, clause)?;
             let (relation, attno) = match &expr.head {
-                Head::Column { rte, attno, .. } => (relation_id(&self.rte[*rte]), Some(*attno)),
+                Head::Column { rte, attno, .. } => {
+                    // A column reference of a join's entry is a reference to
+                    // the join's merged column: neither a relation nor an
+                    // attribute number (§1.1 item 4; card C-2k, D-1).
+                    let joined = self
+                        .rte
+                        .get(*rte)
+                        .is_some_and(|entry| matches!(entry.kind, RteKind::Join { .. }));
+                    if joined {
+                        (None, None)
+                    } else {
+                        (relation_id(&self.rte[*rte]), Some(*attno))
+                    }
+                }
                 _ => (None, None),
             };
             let name = crate::bind::name::truncate_identifier(col.name.clone(), &mut self.notices);
@@ -1437,7 +1450,19 @@ impl Binder<'_> {
         // relation's (card C-2f, D-9 (b)): it has no relation id.
         let (relation, attno) = match &bound.head {
             Head::Column { rte, attno, .. } => {
-                (self.rte.get(*rte).and_then(relation_id), Some(*attno))
+                // A column reference of a join's entry is a reference to the
+                // join's merged column: neither a relation nor an attribute
+                // number, as a converted or COALESCE one has neither (§1.1
+                // item 4; card C-2k, D-1).
+                let joined = self
+                    .rte
+                    .get(*rte)
+                    .is_some_and(|entry| matches!(entry.kind, RteKind::Join { .. }));
+                if joined {
+                    (None, None)
+                } else {
+                    (self.rte.get(*rte).and_then(relation_id), Some(*attno))
+                }
             }
             _ => (None, None),
         };
@@ -1642,6 +1667,7 @@ impl Binder<'_> {
                 join: 0,
                 left: *l,
                 right: *r,
+                name: name.clone(),
                 ty,
                 read,
             });
@@ -1775,9 +1801,11 @@ impl Binder<'_> {
     /// of an entry, or a USING or NATURAL join's merged column, which is the
     /// copy its join kind gives, converted where its type differs from the
     /// common type (§3.4, implicit) or relabelled to typmod −1 where only its
-    /// typmod does, or a COALESCE over both. Built by iteration over a stack
-    /// of tasks: a chain of joins each reading the merged column inside it
-    /// makes a chain of casts as long as the chain (B6).
+    /// typmod does, or a COALESCE over both, of this join alone: a copy that is
+    /// another join's merged column is a reference to it, a column reference of
+    /// that join's entry (§1.1, §1.3; card C-2k, D-1). Built by iteration over a stack
+    /// of tasks: a chain of joins each reading the merged column inside it makes
+    /// one node per join (B6).
     pub(crate) fn column_expr(
         &mut self,
         source: &ColumnSource,
@@ -1787,6 +1815,9 @@ impl Binder<'_> {
         // adjustment of its value, and both sides before their COALESCE.
         enum Task {
             Source(ColumnSource),
+            /// A copy that is another join's merged column: a reference to
+            /// that column, by its join's entry (card C-2k, D-1).
+            Reference(usize),
             Adjust(PgType),
             Coalesce(PgType),
         }
@@ -1800,23 +1831,55 @@ impl Binder<'_> {
                 }
                 Task::Source(ColumnSource::Merged { merged }) => {
                     let merged = self.merges[merged].clone();
+                    // One level: a copy that is another join's merged column
+                    // is a reference to it, never a copy of its node (§1.1).
+                    let copy = |source: ColumnSource| match source {
+                        ColumnSource::Merged { merged: inner } => Task::Reference(inner),
+                        plain => Task::Source(plain),
+                    };
                     match merged.read {
                         MergedRead::Left => {
                             tasks.push(Task::Adjust(merged.ty));
-                            tasks.push(Task::Source(merged.left));
+                            tasks.push(copy(merged.left));
                         }
                         MergedRead::Right => {
                             tasks.push(Task::Adjust(merged.ty));
-                            tasks.push(Task::Source(merged.right));
+                            tasks.push(copy(merged.right));
                         }
                         MergedRead::Coalesce => {
                             tasks.push(Task::Coalesce(merged.ty));
                             tasks.push(Task::Adjust(merged.ty));
-                            tasks.push(Task::Source(merged.right));
+                            tasks.push(copy(merged.right));
                             tasks.push(Task::Adjust(merged.ty));
-                            tasks.push(Task::Source(merged.left));
+                            tasks.push(copy(merged.left));
                         }
                     }
+                }
+                Task::Reference(inner) => {
+                    // The reference is a column of the input join's range-table
+                    // entry, by that entry's own column of the common name
+                    // (`attno` and `name`, as `RteColumn` lists it), of the
+                    // merged column's type and the entry's level; as a plain
+                    // copy, it then takes the adjustment under it (PG17
+                    // `buildMergedJoinVar` coerces the inner join's Var).
+                    let Some(merged) = self.merges.get(inner) else {
+                        return Err(impossible());
+                    };
+                    let entry = self.rte.get(merged.join).ok_or_else(impossible)?;
+                    let attno = entry
+                        .columns
+                        .iter()
+                        .find(|column| column.name == merged.name)
+                        .map(|column| column.attno)
+                        .ok_or_else(impossible)?;
+                    values.push(Expr::column(
+                        merged.ty,
+                        merged.join,
+                        attno,
+                        merged.name.clone(),
+                        clause,
+                        entry.level,
+                    ));
                 }
                 Task::Adjust(ty) => {
                     let Some(value) = values.pop() else {
@@ -2477,7 +2540,13 @@ impl Binder<'_> {
 
     /// §2.6's grouping check of one expression of a grouped level: a column
     /// of the level outside every aggregate of it must be a grouping column
-    /// or lie inside an expression equal to a GROUP BY expression.
+    /// or lie inside an expression equal to a GROUP BY expression. A reference
+    /// to a join's merged column (card C-2k, D-1) names no column of its own:
+    /// the check walks on through the copies of that merged column, the right
+    /// one of a COALESCE first, each plain copy given the tests a column of
+    /// the level is, a copy that is another join's merged column walked the
+    /// same way. So the column first found ungrouped is the one the merged
+    /// column's expansion, node by node, would have named.
     fn check_ungrouped(
         &self,
         expr: &Expr,
@@ -2485,28 +2554,129 @@ impl Binder<'_> {
         group_by: &[Expr],
         group_columns: &[(usize, u16)],
     ) -> Result<(), BindError> {
-        let mut stack = vec![expr];
-        while let Some(node) = stack.pop() {
-            if group_by.iter().any(|g| g.same_as(node)) {
+        // What is met next: a node of the expression, a plain copy of a merged
+        // column a reference stands for, or the copies of a merged column.
+        enum Task<'a> {
+            Node(&'a Expr),
+            Copy(Expr),
+            Copies {
+                /// The join's range-table entry.
+                join: usize,
+                /// The common column's name.
+                name: String,
+                /// The clause the reference was bound in.
+                clause: Clause,
+            },
+        }
+        // Equal to a GROUP BY expression, the clause of a column aside (§2.6).
+        let grouped = |node: &Expr| group_by.iter().any(|g| g.same_as(node));
+        // A column of this level outside a grouping column: 42803, named
+        // `relation.column`. An entry that is a join is a reference to its
+        // merged column, which names no column of its own.
+        let ungrouped = |node: &Expr| -> Option<BindError> {
+            let Head::Column {
+                rte, attno, name, ..
+            } = &node.head
+            else {
+                return None;
+            };
+            let entry = self.rte.get(*rte)?;
+            (entry.level == level
+                && !matches!(entry.kind, RteKind::Join { .. })
+                && !group_columns.contains(&(*rte, *attno)))
+            .then(|| {
+                BindError::Ungrouped(format!(
+                    "{}.{name}",
+                    entry.exposed.clone().unwrap_or_default()
+                ))
+            })
+        };
+        let mut stack = vec![Task::Node(expr)];
+        while let Some(task) = stack.pop() {
+            let node = match task {
+                Task::Node(node) => node,
+                // A plain copy of a merged column: the two tests a column of
+                // the level is given, and nothing below it.
+                Task::Copy(copy) => {
+                    if grouped(&copy) {
+                        continue;
+                    }
+                    if let Some(error) = ungrouped(&copy) {
+                        return Err(error);
+                    }
+                    continue;
+                }
+                Task::Copies { join, name, clause } => {
+                    // The merged column of that join's entry and name (the
+                    // name is unique among its join's columns); a reference
+                    // whose entry has none is passed by.
+                    if let Some(merged) = self
+                        .merges
+                        .iter()
+                        .find(|merged| merged.join == join && merged.name == name)
+                    {
+                        let copies: [Option<ColumnSource>; 2] = match merged.read {
+                            MergedRead::Left => [Some(merged.left), None],
+                            MergedRead::Right => [Some(merged.right), None],
+                            MergedRead::Coalesce => [Some(merged.left), Some(merged.right)],
+                        };
+                        // The stack is LIFO: the left copy is pushed first, so
+                        // the right one is met first, as a COALESCE's is.
+                        for copy in copies.into_iter().flatten() {
+                            stack.push(match copy {
+                                ColumnSource::Plain { rte, attno } => {
+                                    Task::Copy(self.column_ref(rte, attno, clause)?)
+                                }
+                                ColumnSource::Merged { merged: inner } => {
+                                    let merged = self
+                                        .merges
+                                        .get(inner)
+                                        .ok_or(BindError::NoStatement(usize::MAX))?;
+                                    Task::Copies {
+                                        join: merged.join,
+                                        name: merged.name.clone(),
+                                        clause,
+                                    }
+                                }
+                            });
+                        }
+                    }
+                    continue;
+                }
+            };
+            if grouped(node) {
                 continue;
             }
             match &node.head {
                 Head::Func(head) if head.aggregate && head.level == level => continue,
+                // A reference to a join's merged column: on through its copies.
                 Head::Column {
-                    rte, attno, name, ..
-                } if self.rte.get(*rte).is_some_and(|entry| entry.level == level)
-                    && !group_columns.contains(&(*rte, *attno)) =>
+                    rte, name, clause, ..
+                } if self
+                    .rte
+                    .get(*rte)
+                    .is_some_and(|entry| matches!(entry.kind, RteKind::Join { .. })) =>
                 {
-                    let relation = self.rte[*rte].exposed.clone().unwrap_or_default();
-                    return Err(BindError::Ungrouped(format!("{relation}.{name}")));
+                    stack.push(Task::Copies {
+                        join: *rte,
+                        name: name.clone(),
+                        clause: *clause,
+                    });
+                    continue;
                 }
-                _ => {}
+                _ => {
+                    if let Some(error) = ungrouped(node) {
+                        return Err(error);
+                    }
+                }
             }
             for arg in &node.args {
-                stack.push(arg);
+                stack.push(Task::Node(arg));
             }
             for subquery in &node.subqueries {
-                crate::statement::push_query_roots(&subquery.query, &mut stack);
+                let mut roots = Vec::new();
+                crate::statement::push_query_roots(&subquery.query, &mut roots);
+                stack.extend(roots.into_iter().map(Task::Node));
             }
         }
         Ok(())
