@@ -183,6 +183,10 @@ func (c releaseClient) fetchWithHeaders(ctx context.Context, address string, dst
 	if n > limit {
 		return nil, n, fmt.Errorf("release download exceeds %d bytes", limit)
 	}
+	if err == nil {
+		// A response that ends as the deadline cancels it can read as complete.
+		err = ctx.Err()
+	}
 	return resp.Header, n, err
 }
 
