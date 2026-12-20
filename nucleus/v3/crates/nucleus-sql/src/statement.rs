@@ -558,6 +558,17 @@ impl Expr {
     /// before children, by iteration (B6). The subqueries' own expressions
     /// are not visited here: they belong to their query; use
     /// [`BoundStatement::for_each_expr`] for the whole statement.
+    ///
+    /// Never inlined (card SQL-RELBUILD-1). The visitors built on this walk
+    /// recurse through the closure they pass here: [`BoundQuery::for_each_expr`]
+    /// and `priv.rs`'s `visit_query` call themselves again for each subquery
+    /// of each node. Every member of that cycle is small, so at a call site
+    /// that LLVM rates hot (card C-2c put one in a loop inside a loop) its
+    /// inliner followed the cycle round and round, each copy bringing the
+    /// next calls, until it ran out of memory: a release build of this crate
+    /// at opt-level 3 needed more than 10 GiB. Behind this one call the
+    /// cycle cannot be inlined into anything.
+    #[inline(never)]
     pub fn for_each(&self, f: &mut dyn FnMut(&Expr)) {
         let mut stack = vec![self];
         while let Some(expr) = stack.pop() {
