@@ -51,3 +51,41 @@ func TestCronStandardFieldSemantics(t *testing.T) {
 		t.Errorf("next time = %02d:%02d, want 09:30", next.Hour(), next.Minute())
 	}
 }
+
+func TestNextFireAlignsIntervalsAcrossProcesses(t *testing.T) {
+	schedule, err := cron.ParseStandard("@every 5m")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := time.Date(2026, 1, 5, 9, 5, 0, 0, time.UTC)
+	for _, boot := range []time.Time{
+		time.Date(2026, 1, 5, 9, 0, 0, 0, time.UTC),
+		time.Date(2026, 1, 5, 9, 1, 13, 7, time.UTC),
+		time.Date(2026, 1, 5, 9, 4, 59, 0, time.UTC),
+	} {
+		if got := nextFire(schedule, boot); !got.Equal(want) {
+			t.Errorf("nextFire from %s = %s, want %s", boot, got, want)
+		}
+	}
+	if got := nextFire(schedule, want); !got.Equal(want.Add(5 * time.Minute)) {
+		t.Errorf("a tick must move on to the next slot, got %s", got)
+	}
+}
+
+func TestTickIDSeparatesSchedules(t *testing.T) {
+	slot := time.Date(2026, 1, 5, 9, 5, 0, 0, time.UTC)
+	base := tickID("@hourly", "sync", []byte(`"a"`), slot)
+	if got := tickID("@hourly", "sync", []byte(`"a"`), slot.In(time.FixedZone("x", 3600))); got != base {
+		t.Error("the same instant in another zone must give the same id")
+	}
+	for name, other := range map[string]string{
+		"spec":    tickID("@daily", "sync", []byte(`"a"`), slot),
+		"type":    tickID("@hourly", "sync2", []byte(`"a"`), slot),
+		"payload": tickID("@hourly", "sync", []byte(`"b"`), slot),
+		"slot":    tickID("@hourly", "sync", []byte(`"a"`), slot.Add(time.Hour)),
+	} {
+		if other == base {
+			t.Errorf("a different %s must give a different id", name)
+		}
+	}
+}
