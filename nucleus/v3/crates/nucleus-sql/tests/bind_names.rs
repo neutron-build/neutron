@@ -112,7 +112,7 @@ fn t_bind_names() {
         ("postgres", DEFAULT_PATH, "SELECT t.a, u.a FROM t JOIN u USING (a)", Expect::Outputs(&[("a", "integer"), ("a", "integer")])),
         ("postgres", DEFAULT_PATH, "SELECT * FROM t JOIN u USING (d)", Expect::Err("42703", "column \"d\" specified in USING clause does not exist in left table", "", "")),
         ("postgres", DEFAULT_PATH, "SELECT * FROM t JOIN u USING (b)", Expect::Err("42703", "column \"b\" specified in USING clause does not exist in right table", "", "")),
-        // A USING column named again, and a common column an input repeats (§2.4 is silent on them; PG 17.11, observed): each column is looked up on the left, then on the right, and only then refused a second time.
+        // A USING column named again, and a common column an input repeats (§2.4, draft 4, card C-2k; PG 17.11, observed): each column is looked up on the left, then on the right, and only then refused a second time.
         ("postgres", DEFAULT_PATH, "SELECT * FROM t JOIN u USING (a, a)", Expect::Err("42701", "column name \"a\" appears more than once in USING clause", "", "")),
         ("postgres", DEFAULT_PATH, "SELECT * FROM t JOIN u USING (a, zz, a)", Expect::Err("42703", "column \"zz\" specified in USING clause does not exist in left table", "", "")),
         ("postgres", DEFAULT_PATH, "SELECT * FROM (SELECT 1 AS a, 2 AS a) x JOIN t USING (a)", Expect::Err("42702", "common column name \"a\" appears more than once in left table", "", "")),
@@ -249,6 +249,54 @@ fn t_bind_names() {
         ("postgres", DEFAULT_PATH, "SELECT \"coalesce\"(1,2)", Expect::Err("42883", "function coalesce(integer, integer) does not exist", "", "No function matches the given name and argument types. You might need to add explicit type casts.")),
         ("postgres", DEFAULT_PATH, "SELECT \"Coalesce\"(1,2)", Expect::Err("42883", "function Coalesce(integer, integer) does not exist", "", "No function matches the given name and argument types. You might need to add explicit type casts.")),
         ("postgres", DEFAULT_PATH, "SELECT \"nullif\"(1,1)", Expect::Err("42883", "function nullif(integer, integer) does not exist", "", "No function matches the given name and argument types. You might need to add explicit type casts.")),
+        // §2.4, draft 4 (card C-2k): a common column of NATURAL that names two columns of one
+        // input, and one that is not common and repeats.
+        ("postgres", DEFAULT_PATH, "SELECT * FROM (SELECT 1 AS a, 2 AS a) x NATURAL JOIN t", Expect::Err("42702", "common column name \"a\" appears more than once in left table", "", "")),
+        ("postgres", DEFAULT_PATH, "SELECT * FROM (SELECT 1 AS b, 2 AS b, 3 AS a) x NATURAL JOIN u", Expect::Outputs(&[("a", "integer"), ("b", "integer"), ("b", "integer"), ("d", "text")])),
+        // §2.6, draft 4 (card C-2k): a constant item of a lone SELECT's ORDER BY or GROUP BY.
+        // An integer is a position, read through parentheses and leading minuses as PG17's
+        // grammar reads it; any other constant is 42601 (PG17 `findTargetlistEntrySQL92`).
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t ORDER BY 'x'", Expect::Err("42601", "non-integer constant in ORDER BY", "", "")),
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t ORDER BY -1", Expect::Err("42P10", "ORDER BY position -1 is not in select list", "", "")),
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t GROUP BY 'x'", Expect::Err("42601", "non-integer constant in GROUP BY", "", "")),
+        // By the rule; not observed (PG17 `findTargetlistEntrySQL92`, which takes a constant
+        // that is not an integer for a position and fails with 42601, a negative or zero one
+        // being a position outside the list): card C-2k, D-2 and T-6.
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t ORDER BY 1.5", Expect::Err("42601", "non-integer constant in ORDER BY", "", "")),
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t ORDER BY NULL", Expect::Err("42601", "non-integer constant in ORDER BY", "", "")),
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t ORDER BY true", Expect::Err("42601", "non-integer constant in ORDER BY", "", "")),
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t GROUP BY -1", Expect::Err("42P10", "GROUP BY position -1 is not in select list", "", "")),
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t GROUP BY 0", Expect::Err("42P10", "GROUP BY position 0 is not in select list", "", "")),
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t GROUP BY 1.5", Expect::Err("42601", "non-integer constant in GROUP BY", "", "")),
+        // §2.6, draft 4 (card C-2k): a constant of the ORDER BY of a VALUES list or of a set
+        // operation, and an item bound first over the output columns with its own faults.
+        ("postgres", DEFAULT_PATH, "VALUES (1) ORDER BY 'x'", Expect::Err("42601", "non-integer constant in ORDER BY", "", "")),
+        ("postgres", DEFAULT_PATH, "VALUES (1) ORDER BY zz + count(*)", Expect::Err("42703", "column \"zz\" does not exist", "", "")),
+        ("postgres", DEFAULT_PATH, "VALUES (1) ORDER BY column1 + now()", Expect::Err("42883", "operator does not exist: integer + timestamp with time zone", "", "No operator matches the given name and argument types. You might need to add explicit type casts.")),
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t UNION SELECT a FROM u ORDER BY count(zz)", Expect::Err("42703", "column \"zz\" does not exist", "", "")),
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t UNION SELECT a FROM u ORDER BY a + now()", Expect::Err("42883", "operator does not exist: integer + timestamp with time zone", "", "No operator matches the given name and argument types. You might need to add explicit type casts.")),
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t UNION SELECT a FROM u ORDER BY a + count(*)", Expect::Err("0A000", "invalid UNION/INTERSECT/EXCEPT ORDER BY clause", "Only result column names can be used, not expressions or functions.", "Add the expression/function to every SELECT, or move the UNION into a FROM clause.")),
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t UNION SELECT a FROM u ORDER BY 'x'", Expect::Err("42601", "non-integer constant in ORDER BY", "", "")),
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t UNION SELECT a FROM u ORDER BY -1", Expect::Err("42P10", "ORDER BY position -1 is not in select list", "", "")),
+        // §2.6, draft 4 (card C-2k): a clause written after a parenthesized query is that
+        // query's, and one that the query already holds is a second clause (PG17
+        // `insertSelectOptions`).
+        ("postgres", DEFAULT_PATH, "(SELECT a FROM t) ORDER BY a DESC", Expect::Outputs(&[("a", "integer")])),
+        ("postgres", DEFAULT_PATH, "(SELECT a FROM t ORDER BY a) ORDER BY a", Expect::Err("42601", "multiple ORDER BY clauses not allowed", "", "")),
+        ("postgres", DEFAULT_PATH, "(SELECT a FROM t LIMIT 1) LIMIT 1", Expect::Err("42601", "multiple LIMIT clauses not allowed", "", "")),
+        ("postgres", DEFAULT_PATH, "(SELECT a FROM t OFFSET 1) OFFSET 1", Expect::Err("42601", "multiple OFFSET clauses not allowed", "", "")),
+        // By the rule; not observed (PG17 `insertSelectOptions`: a FETCH is a LIMIT, a clause
+        // written after nested parentheses of one SELECT is that SELECT's, and LIMIT is
+        // checked before OFFSET): card C-2k, D-3 and T-6.
+        ("postgres", DEFAULT_PATH, "((SELECT a FROM t) LIMIT 1) LIMIT 1", Expect::Err("42601", "multiple LIMIT clauses not allowed", "", "")),
+        ("postgres", DEFAULT_PATH, "(SELECT a FROM t LIMIT 1) FETCH FIRST 1 ROWS ONLY", Expect::Err("42601", "multiple LIMIT clauses not allowed", "", "")),
+        ("postgres", DEFAULT_PATH, "(SELECT a FROM t FETCH FIRST 1 ROWS ONLY) LIMIT 1", Expect::Err("42601", "multiple LIMIT clauses not allowed", "", "")),
+        ("postgres", DEFAULT_PATH, "(SELECT a FROM t LIMIT 1 OFFSET 1) LIMIT 1 OFFSET 1", Expect::Err("42601", "multiple LIMIT clauses not allowed", "", "")),
+        ("postgres", DEFAULT_PATH, "(SELECT a FROM t) LIMIT 1", Expect::Outputs(&[("a", "integer")])),
+        ("postgres", DEFAULT_PATH, "(SELECT a FROM t) OFFSET 1", Expect::Outputs(&[("a", "integer")])),
+        ("postgres", DEFAULT_PATH, "(SELECT a FROM t) LIMIT 1 OFFSET 1", Expect::Outputs(&[("a", "integer")])),
+        ("postgres", DEFAULT_PATH, "(SELECT a FROM t LIMIT 1) OFFSET 1", Expect::Outputs(&[("a", "integer")])),
+        ("postgres", DEFAULT_PATH, "(SELECT a FROM t OFFSET 1) LIMIT 1", Expect::Outputs(&[("a", "integer")])),
     ]
     .into_iter()
     .map(|(r, p, s, e)| (r.to_string(), p.to_string(), s.to_string(), e))

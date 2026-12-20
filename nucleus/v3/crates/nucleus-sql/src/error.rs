@@ -255,9 +255,10 @@ pub enum BindError {
     /// (`ORDER BY position -1 is not in select list`).
     #[error("ORDER BY position {0} is not in select list")]
     OrderByPosition(i64),
-    /// 42P10 `GROUP BY position %d is not in select list` (§2.6).
+    /// 42P10 `GROUP BY position %d is not in select list` (§2.6), signed as
+    /// `OrderByPosition`'s is (card C-2k, D-2).
     #[error("GROUP BY position {0} is not in select list")]
-    GroupByPosition(usize),
+    GroupByPosition(i64),
     /// 42P10 `for SELECT DISTINCT, ORDER BY expressions must appear in select list` (§2.6).
     #[error("for SELECT DISTINCT, ORDER BY expressions must appear in select list")]
     DistinctOrderBy,
@@ -279,8 +280,8 @@ pub enum BindError {
     #[error("type \"{0}\" does not exist")]
     TypeNotFound(String),
     /// 42601 `type modifier is not allowed for type "%s"`: a typmod written
-    /// for a type that takes none (`int4(5)`, `text(5)`). Not a pair of the
-    /// doc; PG17's text for it (§3.1).
+    /// for a type that takes none (`int4(5)`, `text(5)`). A pair of the doc
+    /// (§3.1; card C-2k); PG17's text for it.
     #[error("type modifier is not allowed for type \"{0}\"")]
     TypmodNotAllowed(String),
     /// XX000: no statement at that index of the parsed query string. A
@@ -288,7 +289,8 @@ pub enum BindError {
     #[error("no statement {0} in the query string")]
     NoStatement(usize),
     /// 3F000 `schema "%s" does not exist`: a qualified name whose schema is
-    /// missing. Not a pair of the doc; PG17's text for it.
+    /// missing. A pair of the doc, for a type (§3.1; card C-2k); PG17's text
+    /// for it.
     #[error("schema \"{0}\" does not exist")]
     SchemaNotFound(String),
     /// 42P18 `could not determine data type of parameter $%d` (§3.3).
@@ -296,14 +298,15 @@ pub enum BindError {
     UndeterminedParameter(usize),
     /// 22023: a typmod the type does not take; the message is §3.1's
     /// (complete), or PG 17.11's `invalid type modifier` for a wrong count
-    /// (verdict C-2a, follow-up C-2a-F4; not yet a pair of the doc), or its
+    /// (verdict C-2a, follow-up C-2a-F4; a pair of the doc, §3.1; card C-2k), or its
     /// `invalid INTERVAL type modifier` for a quoted interval's modifiers
     /// (verdict C-2c, follow-up C-2c-F2; card C-2d).
     #[error("{0}")]
     InvalidTypmod(String),
     /// 22003 `value "%s" is out of range for type integer`: a written type
-    /// modifier past int4, read as PG17 reads a typmod. Not a pair of the
-    /// doc; PG 17.11's text for it (verdict C-2a, follow-up C-2a-F4).
+    /// modifier past int4, read as PG17 reads a typmod. A pair of the doc
+    /// (§3.1; card C-2k); PG 17.11's text for it (verdict C-2a, follow-up
+    /// C-2a-F4).
     #[error("value \"{0}\" is out of range for type integer")]
     TypmodOutOfRange(String),
     /// 42804 `column "%s" is of type %s but expression is of type %s`, HINT
@@ -398,27 +401,39 @@ pub enum BindError {
     /// into a FROM clause.`: an ORDER BY item of a set operation that is
     /// neither an output column's position nor its name (§2.6; PG 17.11
     /// `transformSetOperationStmt`, observed by the C-2d gate, `pg/g2d2.out`
-    /// L3 and L15; card C-2e, follow-up C-2d-F3). Not yet a pair of the doc.
+    /// L3 and L15; card C-2e, follow-up C-2d-F3). A pair of the doc since
+    /// draft 4 (§2.6; card C-2k).
     #[error("invalid UNION/INTERSECT/EXCEPT ORDER BY clause")]
     SetOperationOrderBy,
     /// 42601 `multiple ORDER BY clauses not allowed`: an ORDER BY written
     /// over a parenthesized query whose innermost query has one of its own
-    /// (PG17 `insertSelectOptions`; card C-2f, D-9 (a)). Not a pair of the
-    /// doc; PG 17.11's text for it, with no DETAIL and no HINT.
+    /// (PG17 `insertSelectOptions`; card C-2f, D-9 (a)). A pair of the doc (§2.6;
+    /// card C-2k, D-3, with `MultipleLimit` and `MultipleOffset`); PG 17.11's text
+    /// for it, with no DETAIL and no HINT.
     #[error("multiple ORDER BY clauses not allowed")]
     MultipleOrderBy,
-    /// 42601 `non-integer constant in ORDER BY`: a number of the ORDER BY
-    /// over a body that is not one SELECT which is not an int4, a leading
-    /// minus folded in (PG17 `findTargetlistEntrySQL92`, its lexer reading an
-    /// integer past int4 as a float constant; card C-2f, D-9 (e)). Not a
-    /// pair of the doc; PG 17.11's text for it, with no DETAIL and no HINT.
+    /// 42601 `multiple LIMIT clauses not allowed`: a LIMIT or FETCH written over a parenthesized query whose own already holds one (PG17 `insertSelectOptions`; §2.6; card C-2k, D-3).
+    #[error("multiple LIMIT clauses not allowed")]
+    MultipleLimit,
+    /// 42601 `multiple OFFSET clauses not allowed`: an OFFSET written over a parenthesized query whose own already holds one (PG17 `insertSelectOptions`; §2.6; card C-2k, D-3).
+    #[error("multiple OFFSET clauses not allowed")]
+    MultipleOffset,
+    /// 42601 `non-integer constant in ORDER BY`: a constant of an ORDER BY
+    /// item that is not an integer position, of any body: a string, a number
+    /// past int4 (PG17's lexer reading an integer past int4 as a float
+    /// constant), NULL, TRUE or FALSE (PG17 `findTargetlistEntrySQL92`;
+    /// card C-2f, D-9 (e); card C-2k, D-2). A pair of the doc (§2.6); PG
+    /// 17.11's text for it, with no DETAIL and no HINT.
     #[error("non-integer constant in ORDER BY")]
     NonIntegerOrderBy,
+    /// 42601 `non-integer constant in GROUP BY`: a GROUP BY item that is a constant and not an integer position (§2.6; PG17 `findTargetlistEntrySQL92`; card C-2k, D-2).
+    #[error("non-integer constant in GROUP BY")]
+    NonIntegerGroupBy,
     /// 0A000 `%s cannot be applied to VALUES`: a query's own locking clause
     /// over a VALUES body, through the parentheses of nested queries (PG17
     /// `transformValuesClause`, `CheckSelectLocking`; card C-2f, D-6).
-    /// `lock` is `FOR UPDATE` or `FOR SHARE`. Not a pair of the doc; PG
-    /// 17.11's text for it, with no DETAIL and no HINT.
+    /// `lock` is `FOR UPDATE` or `FOR SHARE`. A pair of the doc (§4; card
+    /// C-2k); PG 17.11's text for it, with no DETAIL and no HINT.
     #[error("{lock} cannot be applied to VALUES")]
     LockOnValues {
         /// The locking clause: `FOR UPDATE` or `FOR SHARE`.
@@ -426,10 +441,19 @@ pub enum BindError {
     },
     /// 42601 `DEFAULT is not allowed in this context`: a DEFAULT item of a
     /// general VALUES list, one bound as a query (PG17 `transformExprRecurse`
-    /// on a `SetToDefault`; card C-2f, D-7). Not a pair of the doc; PG
-    /// 17.11's text for it, with no DETAIL and no HINT.
+    /// on a `SetToDefault`; card C-2f, D-7). A pair of the doc (§3.8; card
+    /// C-2k); PG 17.11's text for it, with no DETAIL and no HINT.
     #[error("DEFAULT is not allowed in this context")]
     DefaultNotAllowed,
+    /// 42601 `syntax error at or near "%s"`: §3.1's spelling of a type, written
+    /// unquoted and unqualified in function position, which PG17's grammar has no
+    /// call for (§3.5; spec card C-2-SPEC-4 D-4). `token` is of ours where 17.11's
+    /// depends on where its grammar stops (card C-2k, D-6).
+    #[error("syntax error at or near \"{token}\"")]
+    TypeKeywordCall {
+        /// The first token of the argument list as written.
+        token: String,
+    },
     /// An input function's own error, through `Catalog::input` (§3.3).
     #[error("{0}")]
     Input(#[from] InputError),
@@ -477,6 +501,10 @@ impl BindError {
             | SubqueryTooManyColumns
             | SetOperationColumnCount(_)
             | MultipleOrderBy
+            | NonIntegerGroupBy
+            | MultipleLimit
+            | MultipleOffset
+            | TypeKeywordCall { .. }
             | NonIntegerOrderBy
             | DefaultNotAllowed => (SYNTAX_ERROR, self.to_string(), None, None),
             LockNotAllowed { .. } | LockOnValues { .. } => {

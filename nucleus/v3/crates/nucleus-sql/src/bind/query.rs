@@ -204,24 +204,8 @@ fn value_kind(value: &Value) -> ValueKind<'_> {
     }
 }
 
-/// Whether a parse-tree expression is a bare integer constant.
-fn integer_constant(expr: &AExpr) -> Option<usize> {
-    match as_value(expr).map(|value| value_kind(&value.value)) {
-        Some(ValueKind::Number(text, false)) => {
-            if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
-                return None;
-            }
-            text.parse::<usize>().ok()
-        }
-        Some(
-            ValueKind::Number(_, true) | ValueKind::String | ValueKind::Null | ValueKind::Other,
-        )
-        | None => None,
-    }
-}
-
-/// A number item of the ORDER BY over a body that is not one SELECT (card
-/// C-2f, D-9 (e); card C-2i, follow-up C-2f-F5; PG17's lexer and grammar,
+/// A number item of the ORDER BY or GROUP BY (card C-2f, D-9 (e); card C-2i,
+/// follow-up C-2f-F5; card C-2k, D-2; PG17's lexer and grammar,
 /// `findTargetlistEntrySQL92`): the number is read through parentheses and
 /// through each leading minus, as PG17's grammar keeps no node for
 /// parentheses and folds each minus into an integer constant
@@ -229,8 +213,9 @@ fn integer_constant(expr: &AExpr) -> Option<usize> {
 /// `Some(Ok(position))` for an int4, the minuses folded in; `Some(Err(..))`
 /// for a number that is not an int4, 42601 `non-integer constant in ORDER
 /// BY`, since PG17's lexer reads an integer past int4 as a float constant
-/// and the minus keeps it one; `None` for every other item. A lone SELECT's
-/// ORDER BY and GROUP BY keep `integer_constant`.
+/// and the minus keeps it one; `None` for every other item. An ORDER BY over
+/// a body that is not one SELECT and a lone SELECT's ORDER BY and GROUP BY
+/// read it; [`bare_constant`] tells the other constants of those clauses.
 fn number_position(expr: &AExpr) -> Option<Result<i64, BindError>> {
     let mut node = expr;
     let mut negated = false;
@@ -260,6 +245,33 @@ fn number_position(expr: &AExpr) -> Option<Result<i64, BindError>> {
         }),
         Err(_) => Err(BindError::NonIntegerOrderBy),
     })
+}
+
+/// Whether a parse-tree expression is a bare constant that is no number item
+/// of ORDER BY or GROUP BY (§2.6; card C-2k, D-2): a string constant, NULL,
+/// TRUE or FALSE, the parse tree's own literal, read through parentheses and
+/// a leading minus or plus as [`number_position`] reads a number. PG17's
+/// `findTargetlistEntrySQL92` takes such an item for a position and fails with
+/// 42601, `non-integer constant in ORDER BY` or `… in GROUP BY`. False for a
+/// number, which is `number_position`'s; for a placeholder, which is no
+/// constant; for a typed literal, which is a cast, an expression; and for
+/// everything else.
+fn bare_constant(expr: &AExpr) -> bool {
+    let mut node = expr;
+    loop {
+        match node {
+            AExpr::Nested(inner) => node = inner,
+            AExpr::UnaryOp {
+                op: UnaryOperator::Minus | UnaryOperator::Plus,
+                expr,
+            } => node = expr,
+            _ => break,
+        }
+    }
+    matches!(
+        as_value(node).map(|value| &value.value),
+        Some(Value::SingleQuotedString(_) | Value::Null | Value::Boolean(_))
+    )
 }
 
 impl Binder<'_> {
@@ -317,6 +329,18 @@ impl Binder<'_> {
         };
         // A parenthesized body: its own queries bind the items, moved in above.
         let parenthesized = matches!(query.body.as_ref(), ASetExpr::Query(_));
+        // A LIMIT, FETCH or OFFSET written over a parenthesized query that
+        // already holds one of its kind is a second clause, 42601, LIMIT before
+        // OFFSET (PG17 `insertSelectOptions`; §2.6; card C-2k, D-3). Read on
+        // the parse tree, before the body is bound, as the ORDER BY conflict is.
+        if parenthesized {
+            if has_limit(query) && below_holds(query, has_limit) {
+                return Err(BindError::MultipleLimit);
+            }
+            if has_offset(query) && below_holds(query, has_offset) {
+                return Err(BindError::MultipleOffset);
+            }
+        }
         // A clause this query holds over a body that is a set operation, through
         // parentheses, is refused before the body is bound (§4; card C-2d,
         // follow-up C-2c-F3): PG17's `transformSetOperationStmt` checks it
@@ -468,6 +492,9 @@ impl Binder<'_> {
                         (Some(_), Some(_)) => return Err(BindError::AmbiguousOrderBy(name)),
                         (None, _) => return Err(self.column_not_found(&name)),
                     }
+                } else if bare_constant(&item.expr) {
+                    // A constant that is no position is 42601 (§2.6; card C-2k, D-2).
+                    return Err(BindError::NonIntegerOrderBy);
                 } else {
                     // An expression over the body's output columns, in a level of its own whose one input they are (PG17's namespace for a set operation's and a VALUES list's ORDER BY; card C-2f, follow-up C-2e-F3).
                     let set_operation = matches!(body, SetExpr::SetOperation { .. });
@@ -1182,11 +1209,21 @@ impl Binder<'_> {
         written: &AstItems<'_>,
         shared: &mut [Option<Expr>],
     ) -> Result<Expr, BindError> {
-        if let Some(position) = integer_constant(expr) {
+        if let Some(position) = number_position(expr) {
+            // A number that is not an int4 is no position of GROUP BY either:
+            // its 42601 names GROUP BY.
+            let position = match position {
+                Ok(position) => position,
+                Err(BindError::NonIntegerOrderBy) => return Err(BindError::NonIntegerGroupBy),
+                Err(other) => return Err(other),
+            };
             // A position of 1 or more; `written` is indexed by one less.
-            let item = (position >= 1)
-                .then_some(position - 1)
-                .and_then(|index| written.get(index).map(|ast| (index, ast.0)));
+            let item = if position >= 1 {
+                usize::try_from(position - 1).ok()
+            } else {
+                None
+            }
+            .and_then(|index| written.get(index).map(|ast| (index, ast.0)));
             return match item {
                 Some((index, Some(target))) => self.bind_shared_item(target, index, shared),
                 _ => Err(BindError::GroupByPosition(position)),
@@ -1232,6 +1269,9 @@ impl Binder<'_> {
                 }),
             };
         }
+        if bare_constant(expr) {
+            return Err(BindError::NonIntegerGroupBy);
+        }
         self.bind_expr(expr, Clause::GroupBy)
     }
 
@@ -1276,17 +1316,18 @@ impl Binder<'_> {
         item: &OrderByExpr,
         distinct: bool,
     ) -> Result<Expr, BindError> {
-        if let Some(position) = integer_constant(&item.expr) {
+        if let Some(position) = number_position(&item.expr) {
+            let position = position?;
             let target = if position >= 1 {
-                written.get(position - 1).and_then(|ast| ast.0)
+                usize::try_from(position - 1)
+                    .ok()
+                    .and_then(|index| written.get(index).and_then(|ast| ast.0))
             } else {
                 None
             };
             return match target {
                 Some(target) => self.bind_expr(target, Clause::OrderBy),
-                None => Err(BindError::OrderByPosition(
-                    i64::try_from(position).unwrap_or(i64::MAX),
-                )),
+                None => Err(BindError::OrderByPosition(position)),
             };
         }
         if let AExpr::Identifier(id) = &item.expr {
@@ -1303,6 +1344,9 @@ impl Binder<'_> {
             if let Some(target) = found.and_then(|index| written[index].0) {
                 return self.bind_expr(target, Clause::OrderBy);
             }
+        }
+        if bare_constant(&item.expr) {
+            return Err(BindError::NonIntegerOrderBy);
         }
         let bound = self.bind_expr(&item.expr, Clause::OrderBy)?;
         if distinct && !select_list.iter().any(|entry| entry.expr.same_as(&bound)) {
@@ -2936,6 +2980,48 @@ fn coerce_null_leaves(b: &Binder<'_>, body: &mut SetExpr, k: usize, target: PgTy
             }
         }
     }
+}
+
+/// Whether a query below `query` in its parentheses holds what `held` says:
+/// the chain of parenthesized queries that `query`'s body is, down to the
+/// first body that is not a parenthesized query (card C-2k, D-3). The pin
+/// gives each parenthesization its own query node, the clause written after
+/// the parentheses on that node; PG17's `insertSelectOptions` puts every
+/// clause written after nested parentheses of one SELECT on that SELECT, so
+/// two of a kind at any two levels are two clauses.
+fn below_holds(query: &Query, held: fn(&Query) -> bool) -> bool {
+    let mut body = query.body.as_ref();
+    loop {
+        match body {
+            ASetExpr::Query(inner) => {
+                if held(inner) {
+                    return true;
+                }
+                body = inner.body.as_ref();
+            }
+            _ => return false,
+        }
+    }
+}
+
+/// Whether `query` holds a LIMIT: a `LIMIT` count or a `FETCH FIRST`, with or
+/// without a quantity, which is LIMIT's (§2.6; card C-2k, D-3).
+fn has_limit(query: &Query) -> bool {
+    matches!(
+        &query.limit_clause,
+        Some(sqlparser::ast::LimitClause::LimitOffset { limit: Some(_), .. })
+    ) || query.fetch.is_some()
+}
+
+/// Whether `query` holds an OFFSET (§2.6; card C-2k, D-3).
+fn has_offset(query: &Query) -> bool {
+    matches!(
+        &query.limit_clause,
+        Some(sqlparser::ast::LimitClause::LimitOffset {
+            offset: Some(_),
+            ..
+        })
+    )
 }
 
 /// The one SELECT a body is, through the parentheses of nested queries;
