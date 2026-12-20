@@ -3262,7 +3262,7 @@ fn t_priv_record() {
         failures.len(),
         failures.join("\n")
     );
-    assert!(cases.len() >= 308, "{} cases", cases.len());
+    assert!(cases.len() >= 312, "{} cases", cases.len());
 
     // P1: the record is built for no role. A statement bound by other
     // roles, whose grants differ, has the same record.
