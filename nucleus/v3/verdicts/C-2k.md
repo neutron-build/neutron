@@ -1,255 +1,174 @@
 Card: C-2k
 Class: core
 Card-gate: P
-Verdict: REWORK
+Verdict: MERGE-WITH-FOLLOWUPS
 Gate-tier: P
 Gate-model: claude-opus-5-5
-Gate-session: nv3-C-2k-gate-1 (Claude Code session 9a5bfdd8-a737-46f1-9ef8-b0eaf8816236, parent thread 45584af2-e651-490e-862c-3402320cffa3; it wrote neither the card nor any commit of the branch)
+Gate-session: nv3-C-2k-regate-1 (Claude Code session d4b6e86e-5b20-4f77-b34b-c12dd591542c, parent thread 45584af2-e651-490e-862c-3402320cffa3; it wrote neither the card nor any commit of the branch)
 Date: 2026-12-20
 Gate-exit: GATE EXIT=0
-Commit: a1becb76d6369d0e78dc379936acc941afacfda0
-Mutants: 1 FOLD-NON-ASCII -> t_bind_names, 2 OUTER-LEVEL-FIRST -> t_bind_names, 3 USING-AMBIGUOUS -> t_bind_names, 4 ORDER-BY-INPUT-FIRST -> t_bind_names, 5 GROUP-BY-OUTPUT-FIRST -> t_bind_names, 6 PATH-KEEPS-NO-USAGE -> t_bind_names, 7 AGG-LEVEL-WRITTEN -> t_bind_names, 8 NAME-WEAK-CAST-KEPT -> t_bind_names, 9 NAME-CASE-FIXED -> t_bind_names, 10 NAME-SUBQUERY-NONE -> t_bind_names, 11 SAME-NAME-RELATIONS-CONFLICT -> t_bind_names, 12 TABLE-REF-FIRST-WINS -> t_bind_names, 13 SCHEMA-QUALIFIER-IGNORED -> t_bind_names, 14 MERGED-LEFT-ALWAYS -> t_bind_names, 15 MERGED-INNER-CONVERTED -> t_bind_names, 16 MERGED-UNCONVERTED -> t_bind_names, 17 MERGED-NO-COMMON-TYPE -> t_bind_names, 18 MERGED-FULL-ONE-COPY -> t_bind_names, 19 MERGED-TYPMOD-BLIND -> t_bind_names, 20 LITERAL-SKIPS-INT8 -> t_bind_types, 21 UNKNOWN-AT-RUN -> t_bind_types, 22 PARAM-DEFAULT-TEXT -> t_bind_types, 23 IO-CAST-IMPLICIT -> t_bind_types, 24 ASSIGN-AS-IMPLICIT -> t_bind_types, 25 BOOL-CONTEXT-EXPLICIT -> t_bind_types, 26 INPUT-TYPMOD -> t_bind_types, 27 LENGTH-NODE-DROPPED -> t_bind_types, 28 LENGTH-EXPLICIT-LOST -> t_bind_types, 29 ARRAY-LENGTH-COERCION-DROPPED -> t_bind_types, 30 TYPED-NULL-ARRAY-NO-NODE -> t_bind_types, 31 NO-UNKNOWN-EXACT -> t_bind_resolve, 32 NO-PREFERRED-STEP -> t_bind_resolve, 33 NO-STRING-BIAS -> t_bind_resolve, 34 LOOSE-CAST-STEP -> t_bind_resolve, 35 ANY-NOT-ADMITTED -> t_bind_resolve, 36 POLY-NOT-DROPPED -> t_bind_resolve, 37 COMMON-FIRST-WINS -> t_bind_common, 38 CASE-ELSE-LAST -> t_bind_common, 39 COMMON-TYPMOD-DROPPED -> t_bind_common, 40 COMMON-TYPMOD-KNOWN-ONLY -> t_bind_common, 41 VALUES-TYPMOD-FIRST-ROW -> t_bind_common, 42 SILENT-ACCEPT -> t_bind_surface, 43 STAGED-AS-SYNTAX -> t_bind_surface, 44 PATH-NOT-REBOUND -> t_bind_reuse, 45 USAGE-NOT-REBOUND -> t_bind_reuse, 46 OPERATOR-BOUND-OFF -> t_bind_limits, 47 DEPTH-COUNTS-TOTAL -> t_bind_limits, 48 DEPTH-ADDS-AT-ENTRY -> t_bind_limits, 49 BRACKETS-UNCOUNTED -> t_bind_limits, 50 WORDS-ANDOR-ONLY -> t_bind_limits, 51 GROUPS-SUMMED -> t_bind_limits, 52 CASE-NOT-SPLIT -> t_bind_limits, 53 NEST-LIMIT-RAISED -> t_bind_limits, 54 STRICT-DIALECT-OFF -> t_bind_limits, 55 SPINE-RECURSIVE -> t_bind_limits, 56 OR-NOT-FLATTENED -> t_bind_limits, 57 MERGED-COPIED -> t_bind_limits, 58 ORDER-BY-CONSTANT-EXPRESSION -> t_bind_names, 59 ORDER-BY-POSITION-UNSIGNED -> t_bind_names, 60 ORDER-BY-CONSTANT-OVER-SETOP -> t_bind_names, 61 GROUP-BY-CONSTANT-EXPRESSION -> t_bind_names, 62 GROUP-BY-POSITION-UNSIGNED -> t_bind_names, 63 LIMIT-STACKED -> t_bind_names, 64 OFFSET-STACKED -> t_bind_names, 65 FETCH-NOT-A-LIMIT -> t_bind_names, 66 AGG-RETURNING-ALLOWED -> t_bind_surface, 67 MERGED-REFERENCE-UNADJUSTED -> t_bind_names, 68 MERGED-REFERENCE-UNGROUPED-UNTESTED -> t_bind_names, 69 MERGED-REFERENCE-KEEPS-ATTNO -> t_bind_names, 70 ARRAY-CAST-NAMES-ARRAYS -> t_bind_types, 71 COMMON-42804-NAMES-TYPMOD -> t_bind_types, 72 FORMAT-TYPE-ARRAY-TYPMOD-DROPPED -> t_bind_types, 73 TYPEMOD-NAMES-ELEMENT-NOT-WRITTEN -> t_bind_types, 74 TYPE-CROSS-DB-QUOTED -> t_bind_types, 75 TYPE-KEYWORD-CALL-CAST -> t_bind_resolve, 76 TYPE-KEYWORD-CALL-QUOTED-TOO -> t_bind_resolve, 77 INTERVAL-PAREN-AS-VALUE -> t_bind_resolve, 78 ARRAY-SUBQUERY-MISNAMED -> t_bind_surface, O1 REF-COALESCE-SIDES-SWAPPED -> t_bind_limits and t_bind_names, O2 GROUP-WALK-RIGHT-ONLY -> UNCAUGHT, O3 GROUP-WALK-STOPS-AT-INNER-REFERENCE -> UNCAUGHT, O4 REFERENCE-NO-LEVEL -> UNCAUGHT, O5 REFERENCE-ATTNO-FIRST-COLUMN -> UNCAUGHT, O6 EXPAND-REFERENCE-KEEPS-ATTNO -> UNCAUGHT, O7 GROUP-BY-FLOAT-NAMES-ORDER-BY -> t_bind_names, O8 SUBQUERY-CLAUSE-INHERITED -> t_bind_surface, O9 OUTPUT-CLAUSE-NOT-RESTORED -> UNCAUGHT, O10 SECOND-CLAUSE-ONE-LEVEL -> UNCAUGHT, O11 ORDER-BY-CONFLICT-NOT-FIRST -> t_bind_names, O12 BARE-CONSTANT-NO-BOOLEAN -> t_bind_names, O13 BARE-CONSTANT-NO-PARENS -> UNCAUGHT, O14 COMMON-STEP5-NAMES-TYPMOD -> UNCAUGHT, O15 TYPE-KEYWORD-CASE-SENSITIVE -> UNCAUGHT, O16 ARRAY-SUBQUERY-QUOTED-TOO -> UNCAUGHT, O17 GROUP-WALK-INNER-BY-NAME-ONLY -> UNCAUGHT, O18 OFFSET-READ-AS-LIMIT -> t_bind_names
-Followups: C-2k-F1, C-2k-F2, C-2k-F3, C-2k-F4, C-2k-F5, C-2k-F6
+Commit: f8e17b9e8c458ac5a642d96238379af346b62c43
+Mutants: 14 MERGED-LEFT-ALWAYS -> t_bind_names, 16 MERGED-UNCONVERTED -> t_bind_names, 15 MERGED-INNER-CONVERTED -> t_bind_names, 18 MERGED-FULL-ONE-COPY -> t_bind_names, 17 MERGED-NO-COMMON-TYPE -> t_bind_names, 58 ORDER-BY-CONSTANT-EXPRESSION -> t_bind_names, 19 MERGED-TYPMOD-BLIND -> t_bind_names, 61 GROUP-BY-CONSTANT-EXPRESSION -> t_bind_names, 60 ORDER-BY-CONSTANT-OVER-SETOP -> t_bind_names, 67 MERGED-REFERENCE-UNADJUSTED -> t_bind_names, 65 FETCH-NOT-A-LIMIT -> t_bind_names, 69 MERGED-REFERENCE-KEEPS-ATTNO -> t_bind_names, O1 REF-COALESCE-SIDES-SWAPPED -> t_bind_limits and t_bind_names, O12 BARE-CONSTANT-NO-BOOLEAN -> t_bind_names, O2 GROUP-WALK-RIGHT-ONLY -> t_bind_names, O3 GROUP-WALK-STOPS-AT-INNER-REFERENCE -> t_bind_names, O4 REFERENCE-NO-LEVEL -> t_bind_names, O5 REFERENCE-ATTNO-FIRST-COLUMN -> t_bind_names, O10 SECOND-CLAUSE-ONE-LEVEL -> t_bind_names, O17 GROUP-WALK-INNER-BY-NAME-ONLY -> t_bind_names, R1a PLAIN-MERGED-COLUMN-A-REFERENCE-AGAIN -> t_bind_names, R1c DISTINCT-EQUATES-TOO -> t_bind_names, R1b GROUPING-EQUATES-NOTHING -> t_bind_names, R5a ARGUMENTS-RIGHT-TO-LEFT -> t_bind_names, R4b OUTERMOST-QUERY-FIRST -> t_bind_names, 63 LIMIT-STACKED -> t_bind_names, 57 MERGED-COPIED -> t_bind_names, 68 MERGED-REFERENCE-UNGROUPED-UNTESTED -> t_bind_names, 64 OFFSET-STACKED -> t_bind_names, O11 ORDER-BY-CONFLICT-NOT-FIRST -> t_bind_names, O18 OFFSET-READ-AS-LIMIT -> t_bind_names, N2 PLAIN-IGNORES-TYPMOD -> t_bind_names, N1 PLAIN-IGNORES-TYPE -> t_bind_names and t_priv_check and t_priv_record, N4 UNCONVERTED-PASSES-CONVERSIONS -> UNCAUGHT, N3 MERGED-OF-FIRST-ORDINAL -> t_bind_names, N6 GROUPED-SAME-FIRST-CHILD-ONLY -> UNCAUGHT, N5 GROUPED-SAME-KEY-NOT-EXPANDED -> t_bind_names, N7 PART-ARGUMENTS-NOT-MET -> UNCAUGHT, N8 PLAIN-RIGHT-READS-LEFT -> t_bind_names, N9 SECOND-CLAUSE-FORGETS -> t_bind_names, N10 SUBQUERIES-BEFORE-ARGUMENTS-REVERSED -> UNCAUGHT, O6 EXPAND-REFERENCE-KEEPS-ATTNO -> t_bind_names, O13 BARE-CONSTANT-NO-PARENS -> t_bind_names, O15 TYPE-KEYWORD-CASE-SENSITIVE -> t_bind_resolve, O9 OUTPUT-CLAUSE-NOT-RESTORED -> t_bind_surface, O14 COMMON-STEP5-NAMES-TYPMOD -> t_bind_types
+Followups: C-2k-F1, C-2k-F2, C-2k-F3, C-2k-F4, C-2k-F5, C-2k-F6, C-2k-F7, C-2k-F8, C-2k-F9
 
 ## Summary
-The gate is green, the scope is clean and the privilege record is unchanged.
-The card still cannot merge: it refuses statements that the base binds and
-that PG 17.11 runs, the commonest being a chain of two USING joins grouped by
-the merged column. Five defects, R1 to R5. Three follow the card's own text
-(D-1's output-column bullet, D-2's sign rule, D-3's order), so the worker is
-not at fault for them; the rulings below override the card there. Works 4 to 7
-are sound.
+A narrow re-gate of the rework `69cabc24..f8e17b9e` (seven commits). R1 to R5
+of the first verdict (REWORK on a1becb76d6369d0e78dc379936acc941afacfda0) are
+fixed, and all ten row groups are there with 17.11's outcomes. The first
+gate's findings on code the rework did not touch stand.
 
-## REWORK: the defects
-**R1. A chain of USING or NATURAL joins refuses valid GROUP BY, HAVING,
-ORDER BY and DISTINCT (regression).** `bind_select_inner` pushes a join
-reference into `group_columns` unresolved, and `check_ungrouped` and
-DISTINCT's `same_as` compare it with a table's column as two different things.
-19 of the statements run here bind at the base and on 17.11 and fail at the
-tip, with 42803 or, for DISTINCT, 42P10. Over
-`FROM t JOIN u USING (a) JOIN u u2 USING (a)`:
-- `SELECT t.a … GROUP BY a`; the same with LEFT JOINs and `count(*)`; with
-  NATURAL JOIN; with a third join;
-- `SELECT t.a + 1 … GROUP BY a`, `… GROUP BY a + 1`, and
-  `SELECT a + 1 … GROUP BY t.a + 1`;
-- `SELECT a … GROUP BY a HAVING t.a > 0`, `… GROUP BY a ORDER BY t.a`,
-  `… GROUP BY 1 ORDER BY t.a`;
-- `SELECT (SELECT t.a) … GROUP BY a`; `SELECT a::text … GROUP BY t.a::text`;
-- `SELECT DISTINCT t.a AS x … ORDER BY a`, `SELECT DISTINCT a … ORDER BY t.a`,
-  `SELECT DISTINCT t.a + 1 … ORDER BY a + 1`.
-
-And over other chains:
-- `SELECT COALESCE(t.a, u.a) FROM t FULL JOIN u USING (a) LEFT JOIN u u2 USING (a) GROUP BY a`,
-  and `SELECT a … GROUP BY COALESCE(t.a, u.a)` over the same FROM;
-- `SELECT v.a FROM t JOIN (SELECT a::int8 AS a FROM u) v USING (a) JOIN u u2 USING (a) GROUP BY a`;
-- `SELECT t.a FROM u u2 RIGHT JOIN (t JOIN u USING (a)) USING (a) GROUP BY a`.
-
-What PG does, and what the rework must reproduce:
-- An input join's merged column that is one unconverted plain column **is** that
-  table's column wherever it is read. Only a merged column that is a COALESCE,
-  a conversion or a relabelling is a reference to the join's entry. Resolved
-  once, when the join is bound, this stays O(n) nodes.
-- The grouping check equates a reference with its expansion (PG flattens join
-  variables there), so the two FULL JOIN statements bind.
-- DISTINCT does **not**:
-  `SELECT DISTINCT a FROM t FULL JOIN u USING (a) LEFT JOIN u u2 USING (a) ORDER BY COALESCE(t.a, u.a)`
-  is 42P10 on 17.11. The tip is right there and the base was wrong. Keep it.
-
-**R2. An output column over such a chain loses its table (regression).**
-`SELECT a FROM t JOIN u USING (a) JOIN u u2 USING (a)`, its LEFT and RIGHT
-forms and `SELECT *` send `t`'s OID and column 1 in 17.11's RowDescription
-(read on the wire) and did at the base; the tip gives none. A FULL JOIN's
-column has none in all three. This is D-1's bullet "An output column of a
-reference has neither a relation nor an attribute number", which is right only
-for a merged column that stays a reference after R1. R1's first rule fixes it.
-
-**R3. `bare_constant` reads through a sign.** PG folds a sign into a number and
-nothing else; over a string, NULL or a boolean it is an operator. 19 statements
-differ from 17.11 at the tip; the base agreed on all 19:
-- `SELECT a FROM t ORDER BY +'1'`, `… ORDER BY +NULL`, `… GROUP BY a, +'1'`,
-  `… GROUP BY a, +NULL`, `VALUES (1) ORDER BY +'1'`, `… +NULL`: run on 17.11;
-- `-'x'`, `-'1'`, `-NULL`: 42725 `operator is not unique: - unknown`;
-- `-true`, `+true`: 42883 `operator does not exist: - boolean`, `… + boolean`;
-- `+'x'`: 22P02; over a set operation, `+'1'` and `+NULL`: 0A000.
-
-Read through parentheses only. The doc's "another constant fails" stands.
-
-**R4. The order of LIMIT, OFFSET and ORDER BY conflicts.**
-`insertSelectOptions` runs once per query, innermost first, and in each tests
-ORDER BY, then OFFSET, then LIMIT. The tip goes outermost first and tests LIMIT
-before OFFSET. On 17.11:
-
-| Statement | 17.11 | Tip |
-|---|---|---|
-| `(SELECT a FROM t LIMIT 1 OFFSET 1) LIMIT 1 OFFSET 1` | OFFSET | LIMIT |
-| `((SELECT a FROM t LIMIT 1 OFFSET 1) LIMIT 1) OFFSET 1` | LIMIT | OFFSET |
-| `((SELECT a FROM t LIMIT 1 OFFSET 1) OFFSET 1) LIMIT 1` | OFFSET | LIMIT |
-| `((SELECT a FROM t ORDER BY a LIMIT 1) ORDER BY a) LIMIT 1` | ORDER BY | LIMIT |
-| `(((SELECT a FROM t ORDER BY a) ORDER BY a) LIMIT 1) LIMIT 1` | ORDER BY | LIMIT |
-
-The base gave 17.11's ORDER BY error on the last two. All are 42601. The FETCH
-FIRST forms follow the same order.
-
-**R5. Two committed rows in `tests/bind_names.rs` pin a wrong expectation.**
-- Line 294, the first statement of R4's table: 17.11 says
-  `multiple OFFSET clauses not allowed`.
-- Line 884, `SELECT a FROM t FULL JOIN u u0 USING (a) FULL JOIN u u1 USING (a) GROUP BY u1.a`:
-  17.11 names `"t.a"`, the row `"u0.a"`. The check meets the right side of any
-  expression first, which predates the card: `SELECT a + c FROM t GROUP BY b`
-  names `t.a` on 17.11 and `t.c` here. The rework makes `check_ungrouped` walk
-  left to right, in the copies and in `args`, and corrects the row. The message
-  `subquery uses ungrouped column "t.a" from outer query` is C-2k-F4's.
-
-## Rows the rework adds
-All in `tests/bind_names.rs` unless named. Every outcome was read on 17.11.
-1. R1: each statement listed there binds; the DISTINCT one is 42P10.
-2. R2: relation and attribute number of `SELECT a` over JOIN, LEFT and RIGHT
-   chains (`t`, 1) and over a FULL chain (none), and of `SELECT *` over the
-   JOIN chain (`t`, 1). To kill O6,
-   `SELECT * FROM t FULL JOIN u USING (a) LEFT JOIN u u2 USING (a)`, whose
-   first column has neither number.
-3. R3: the 19 statements, and the parenthesized constants
-   `SELECT a FROM t ORDER BY ('x')`, `… ORDER BY ((NULL))` and
-   `… GROUP BY a, ('x')` → 42601. These kill O13.
-4. R4: the table's statements, and, to kill O10,
-   `((SELECT a FROM t LIMIT 1) OFFSET 1) LIMIT 1` → LIMIT and
-   `((SELECT a FROM t OFFSET 1) LIMIT 1) OFFSET 1` → OFFSET.
-5. The grouping walk, 42803 each:
-   - O2: `SELECT a FROM t FULL JOIN u USING (a) LEFT JOIN u u2 USING (a) GROUP BY u.a` → `"t.a"`;
-     with `GROUP BY t.a` → `"u.a"`.
-   - O3: `SELECT a FROM t FULL JOIN u USING (a) LEFT JOIN u u2 USING (a) JOIN u u3 USING (a) GROUP BY b` → `"t.a"`.
-   - O17: `SELECT a FROM t LEFT JOIN u USING (a) FULL JOIN u u2 USING (a) LEFT JOIN u u3 USING (a) GROUP BY t.a` → `"u2.a"`.
-   - O4: `SELECT b, (SELECT count(a) FROM (SELECT 1 AS z) s) FROM t FULL JOIN u USING (a) LEFT JOIN u u2 USING (a)` → `"t.b"`.
-6. O5: a `column_refs()` row over a `USING (a, d)` FULL chain, the second
-   column's reference carrying its own attribute number.
-7. `tests/bind_surface.rs`, O9:
-   `INSERT INTO u VALUES (1) RETURNING (SELECT 1), count(a)` → 42803
-   `aggregate functions are not allowed in RETURNING`.
-8. `tests/bind_resolve.rs`, O15: `SELECT VARCHAR('x')` → 42601
-   `syntax error at or near "'x'"`.
-9. `tests/bind_types.rs`, O14: `SELECT COALESCE('{1}'::varchar(3)[], '{1}'::int4[])`
-   names its types without typmods. Its SQLSTATE here, 42804, is not 17.11's
-   42846: label the row with C-2k-F5.
-10. C-2i's Q10 pair: `SELECT 'y' FROM t GROUP BY 'y'` → 42601.
+Two things got worse than the base. Neither blocks the merge:
+- one shape of GROUP BY over a scalar subquery is refused (C-2k-F7);
+- the grouping check costs reads x keys x joins (C-2k-F8, before C-5).
 
 ## Gate run
 - `fresh-gate.sh` from a `--no-local` shallow clone of scaffold
-  `4355c3bcbff1047b4213956fa53210a964c8832e`, at CPUWeight 10000,
-  `CARGO_BUILD_JOBS=4`, nothing else building:
-  - `fresh-gate: commit a1becb76d6369d0e78dc379936acc941afacfda0`
+  `4355c3bcbff1047b4213956fa53210a964c8832e`, CPUWeight 10000,
+  `CARGO_BUILD_JOBS=4`:
+  - `fresh-gate: commit f8e17b9e8c458ac5a642d96238379af346b62c43`
   - `fresh-gate: base 4355c3bcbff1047b4213956fa53210a964c8832e`
-  - `fresh-gate: checks passed (5187 files hashed in 1.59 s)`
+  - `fresh-gate: checks passed (5188 files hashed in 1.56 s)`
   - `fresh-gate: 2 file(s) matched through their eol conversion`
   - every STEP `EXIT=0`, `enforcement-tests SKIPPED (no scripts/ or tools/
     change)`, 1310 tests passed, 0 failed, 1 ignored, last line
     `GATE EXIT=0`, rc 0.
 - **Trial merge** on 4355c3bc (`git merge-tree --write-tree`): clean.
-- **Scope: ok.** 14 files, all in Touch only. No `unsafe`; no new `unwrap`,
-  `expect` or `panic!` in `src/`.
-- **Acceptance:** no line captures `cargo test`'s stdout.
+- **Scope: ok.** The card's 14 files and this verdict. The rework adds no
+  `unsafe`, `unwrap`, `expect` or panic macro under `src/`. Its one new index,
+  `merge_start[rte]`, follows the `resize` that covers it.
 
-## Mutants
-One fresh extract each, a pristine pass before and after (14 tests pass in both).
-- **Card's 78:** all 78 caught, each by the test binary the card names. 55 is
-  caught by the stack overflow it is meant to cause. 57 was run apart (ESCALATE 5).
-- **The gate's own 18** (every test of the crate run): 6 caught, 12 UNCAUGHT.
-  Each survivor was built again and run on 41 statements, with 17.11 beside it:
-
-| Mutant | What it does | Ruling |
-|---|---|---|
-| O2 GROUP-WALK-RIGHT-ONLY | a COALESCE's left copy goes unchecked | accepts an invalid query; row 5 |
-| O3 GROUP-WALK-STOPS-AT-INNER-REFERENCE | the walk stops one join down | accepts an invalid query; row 5 |
-| O17 GROUP-WALK-INNER-BY-NAME-ONLY | finds another join's column of that name | accepts an invalid query; row 5 |
-| O4 REFERENCE-NO-LEVEL | an outer aggregate is taken for an inner one | accepts an invalid query; row 5 |
-| O9 OUTPUT-CLAUSE-NOT-RESTORED | a subquery in RETURNING lets a later aggregate in | accepts an invalid query; row 7 |
-| O10 SECOND-CLAUSE-ONE-LEVEL | reads one level of parentheses | accepts an invalid query; row 4 |
-| O13 BARE-CONSTANT-NO-PARENS | `('x')` is no constant | accepts an invalid query; row 3 |
-| O15 TYPE-KEYWORD-CASE-SENSITIVE | `VARCHAR('x')` binds | accepts an invalid query; row 8 |
-| O6 EXPAND-REFERENCE-KEEPS-ATTNO | `SELECT *` gives a column number and no table | row 2 |
-| O14 COMMON-STEP5-NAMES-TYPMOD | message text only | row 9 |
-| O5 REFERENCE-ATTNO-FIRST-COLUMN | the name still tells references apart; only `own_column` and `column_refs()` read the number | no outcome differs today; row 6 |
-| O16 ARRAY-SUBQUERY-QUOTED-TOO | `"array"(SELECT 1)` is a syntax error in the pin before this code | equivalent |
+## Review
+- **R1, fixed.** `MergedColumn::plain` is resolved once, at the join, and only
+  when the column has the merged type and typmod. RIGHT joins read the right
+  copy; a FULL join or a converted copy gives none. DISTINCT still uses
+  `Expr::same_as`, as the first verdict requires.
+- **R2, fixed** by R1's first rule. A FULL chain still gives neither number.
+- **R3 and R4, fixed.** `second_clause` reads the chain from the innermost query.
+- **R5, fixed.** The walk is left to right. The two wrong rows are corrected.
+- **Rows.** Only those two rows changed. None was weakened or removed.
+- **`merge_start` across queries: sound.** `rte` and `merges` only grow, for the
+  whole statement, so an index cannot go stale in a nested query.
+- **Termination and stack.** Every walk is iterative, and an expansion is one
+  node over leaves. Each join's merged column reads disjoint inputs, so the full
+  expansion is a tree no larger than the FROM clause: nothing is exponential.
+  Chains of 3,000 joins bind or fail in 1.2 s (debug), where the base took 1.8 to 12.6 s.
 
 ## PG 17.11
-530 statement runs (521 distinct), each described and then executed, and 12 more
-read on the wire for RowDescription.
-- **By-the-rule rows:** all were run. One is wrong, line 294 (R5); the others
-  match.
-- **Differences at the tip that the card brings** are R1 to R5. The rest are in
-  the follow-ups or are documented refusals.
+4,713 statements of the gate's own, described on 17.11 and bound at the base,
+at a1becb76 and at this tip: random chains of 2 to 5 joins of all four kinds,
+nested and converted, under GROUP BY, HAVING, ORDER BY and DISTINCT, and the same
+inside subqueries, DML and set operations.
+- No statement panics.
+- One statement that a1becb76 refused as 17.11 does (42P10) binds again, as at the
+  base: `SELECT DISTINCT a AS y, … FROM u x0 FULL JOIN ((SELECT a::int8 AS a, d FROM u) x1 LEFT JOIN u x2 USING (a)) USING (a) ORDER BY COALESCE(x0.a, x1.a)`.
+  It is C-2k-F4's DISTINCT over one FULL join: with R1, `x1.a` is a plain column again.
+- Two statements that the base got right are refused here, both one shape: C-2k-F7.
+- Two statements name another ungrouped column than 17.11, where a1becb76 and
+  the base named the right one by the old right-to-left order. Their cause is
+  C-2k-F4's: `GROUP BY x0.a::int8` does not group the implicit conversion.
+- The other differences are C-2k-F4's, C-2k-F7's, and documented refusals
+  (DISTINCT ON, FILTER).
 
-## Privilege record
-12,268 generated statements, base against tip: 2 to 5 joins, USING and NATURAL,
-nested parentheses, in SELECT, DML and subqueries.
-- 10,116 bind on both sides; 2,152 fail with the same error.
-- The relation and column sets, the function sets and the outcome of the check
-  are identical in all 10,116.
-- 1,385 differ in function order only. That is D-10 (i): the conversion's first
-  use moves to the enclosing comparison.
-- 189 differ in output relation or attribute number only: R2.
-- The set held no statement mixing the merged column with a qualified copy under
-  GROUP BY, so R1 does not show in it. After the rework, rerun it.
+**Privilege record**, rerun on the first gate's 12,268 statements, base against
+tip: 10,116 bind on both, 2,152 fail alike. Relations, function sets, outcomes
+and outputs are equal; 1,385 differ in function order (D-10 (i)). The 189 output
+differences of R2 are gone. Over the new grouped statements the sets are equal
+too, but for `ORDER BY -(-1)`, which is now position 1, as on 17.11.
+
+## Mutants
+A fresh extract each, with a pristine pass before and after. 46 run: 16 of the
+card's and 15 of the first gate's that the rework's diff or new rows reach, 5 of
+the worker's, 10 of this gate's own (N1 to N10, against eight test binaries).
+- **42 caught.** The re-run part of the worker's table holds. 57, 63, 64, 68,
+  O2, O3, O10, O11, O13, O17 and O18 were re-anchored to the rewritten code.
+- **57** is now caught by `t_bind_names` in an ordinary run.
+- **O16** was not re-run: equivalent, by the first verdict.
+- **4 UNCAUGHT.** None is equivalent; the tip is right on every statement below.
+  They are follow-up C-2k-F9, not missing required rows: the first verdict did
+  not ask for them.
+
+| Mutant | Statement that tells it apart | 17.11 and the tip | Mutant |
+|---|---|---|---|
+| N4 UNCONVERTED-PASSES-CONVERSIONS | `SELECT COALESCE(t.a, u.a) FROM t FULL JOIN u USING (a) LEFT JOIN (SELECT n AS a FROM tv) w USING (a) LEFT JOIN u u3 USING (a) GROUP BY a` | 42803 `"t.a"` | binds |
+| N6 GROUPED-SAME-FIRST-CHILD-ONLY | `SELECT a + 2 FROM t GROUP BY a + 1` | 42803 `"t.a"` | binds |
+| N7 PART-ARGUMENTS-NOT-MET | `SELECT a FROM t FULL JOIN (SELECT a::int8 AS a FROM u) v USING (a) LEFT JOIN u u2 USING (a) GROUP BY v.a` | 42803 `"t.a"` | binds |
+| N10 SUBQUERY-ROOTS-REVERSED | `SELECT 1 FROM t GROUP BY b HAVING EXISTS (SELECT t.a, t.c)` | 42803 on `"t.a"`; the message form is C-2k-F7's | names `"t.c"` |
+
+(N10's recorded name, SUBQUERIES-BEFORE-ARGUMENTS-REVERSED, is what the harness called it.)
 
 ## Cost
-The 5,000-join row holds. One cost to close with R1: `check_ungrouped` finds each
-step of a chain by scanning `merges`, so a read of the merged column costs the
-square of the chain's length. `SELECT a, a, … FROM t LEFT JOIN u u0 USING (a) …
-GROUP BY t.a` (debug build, one run each, nothing else running):
+Seconds, binding only, nothing else running. "Opt 2" is a release build at
+opt-level 2, because nucleus-sql does not build at opt-level 3 within 14 GiB
+(QUEUE row SQL-RELBUILD-1; it predates this card).
 
-| Joins | Reads | Base | Tip |
-|---|---|---|---|
-| 500 | 400 | 0.14 s | 0.25 s |
-| 1,000 | 400 | 0.34 s | 0.79 s |
-| 2,000 | 400 | 1.00 s | 2.90 s |
-| 1,000 | 800 | 0.39 s | 1.37 s |
+| Statement | Bytes | Base, opt 2 | Tip, opt 2 | Base, debug | a1becb76, debug | Tip, debug |
+|---|---|---|---|---|---|---|
+| keys1000 | 40,821 | 0.22 | 3.4 to 3.8 | 0.57 | 1.84 | 12.4 |
+| keys2000 | 83,821 | 0.72 | 23.7 to 23.9 | | | |
+| plain1000 | 34,925 | 0.16 to 0.18 | 3.6 to 3.8 | 0.47 | 0.28 | 12.0 |
+| two400 | 24,648 | 0.20 to 0.26 | 2.8 | 0.66 | 0.16 | 9.8 |
 
-R1's first rule removes the walk for these chains. For a FULL chain, look the
-merged column up by its index instead of scanning.
+- keysN: one FULL join, then N-1 LEFT joins; N reads of `a`; N keys `t.a + i`.
+- plainN: the same chain; N reads of `t.a`; N keys `a`.
+- two400: 400 FULL joins `USING (a, d)`; 20 reads of `a`; 401 keys.
+
+**Ruling: a follow-up (C-2k-F8), not rework.**
+- The results are right, and the bound is polynomial: reads x keys x joins. Twice
+  the statement costs about seven times as much.
+- It takes hundreds of joins, keys and reads together to notice: at 250 of each
+  a debug build needs 0.3 s.
+- Nothing network-facing calls the binder yet. C-2i-F2, which was exponential,
+  was a follow-up on the same ground.
+- It is still a way to hold a core for 24 s with 84 KB, so it closes before C-5.
 
 ## ESCALATE rulings
-1. **`GROUP BY 0`: confirmed and fixed.** The base panics at
-   `src/bind/query.rs:1188` (also with `SELECT *`, in a subquery, and as a later
-   item); the tip gives 42P10 `GROUP BY position 0 is not in select list`, as
-   17.11 does. The hunt found two more faults of the kind, both older than the
-   card: C-2k-F1 (a panic) and C-2k-F2 (a wrong column).
-2. **The worker is right, the card's string is wrong.** 17.11 says
-   `timestamp(6) without time zone[]`. D-5 (c) reads so from here on.
-3. **Accepted.** C-2i's rework moved the block into `push_output_item`; its text
-   occurs once and only its indentation differs.
-4. **D-6 stands.** 17.11 answers 42601 to all fourteen statements. D-6 is the
-   Goal's and doc §3.5's rule; Limit 2's list omitted it.
-5. **Mutant 57.** Caught by `t_bind_limits`, under a 12 GiB cap with no swap. At
-   the row's full 5,000 joins, `assert_eq!(counts.coalesces, 5_000)` fails with
-   12,502,500 (peak about 5.8 GB, 49 s). For that run the gate's extract skipped
-   the test's own `nested` counter, which walks below every COALESCE and is cubic
-   under this mutant; the pristine tip passes the same edited test. The test as
-   written was also started and was stopped by the gate after about 15 minutes,
-   still in that counter, so it has no result of its own. At 500 joins, with every
-   count scaled, the test with its counter fails the same assertion, 125,250
-   against 500. NIT: have the row assert `coalesces` before it counts `nested`.
+- **E1: a new follow-up, C-2k-F7, not part of C-2k-F4.** It is wider than the
+  report says and needs no join: 17.11 never matches a GROUP BY item that is not
+  a plain column inside a subquery. `SELECT (SELECT a + 1) FROM t GROUP BY a + 1`
+  is 42803 there and binds here, as at the base.
+- **E2:** agreed, O16 is equivalent.
+- **E3: accepted.** The re-anchored mutants keep their intent. An earlier row
+  failing first is no defect; each required statement separates its mutant.
+- **E4: confirmed, with a correction** for card C-2l, below.
+- **E5: accepted.** The NIT stays open and optional, the more so now that
+  `t_bind_names` catches 57.
 
-## Judgment calls
-- **D-3 over the whole chain of parentheses: right.** 17.11 agrees, as for
-  `((SELECT a FROM t LIMIT 1) OFFSET 1) LIMIT 1`.
-- **Yielding to a pending ORDER BY conflict: right within one query, wrong
-  across levels** (R4).
-- **SelectList as every subquery's output clause: accepted.** Only
-  `bind_output_expr`, `expand` and `output_copy` read it, then
-  `aggregate_place`. `priv.rs` reads no clause, so the record cannot change.
-- **LIMIT named first: wrong**, 17.11 names OFFSET (R4).
-- **The by-the-rule rows:** R5.
+## Rulings of the first verdict that still matter
+- D-1's output-column bullet holds only for a merged column that stays a
+  reference. D-2's sign rule and D-3's order are overridden by R3 and R4.
+- D-5 (c) reads `timestamp(6) without time zone[]`, as 17.11 says.
+- D-6 stands: doc §3.5's 42601 for all fourteen type-keyword calls.
+- D-3 applies over the whole chain of parentheses. SelectList as every
+  subquery's output clause is accepted.
+- `GROUP BY 0` is 42P10; the base's panic is gone.
 
 ## Card C-2l (prepared, not launched)
-It needs changes before launch, all after this card merges.
-- Its base is the reworked C-2k. Re-check every Old block in `bind_select_inner`,
-  `bind_group_by` and `check_ungrouped`, which R1 and R5 rewrite.
-- D-4's signature `check_ungrouped(expr, level, keys, group_columns)` must carry
-  whatever R1 uses to equate a reference with its expansion.
-- "`group_columns` as it is" and "per item as before" must mean R1's resolved
-  columns, also for a `SelectItem` key.
-- Add a row: `SELECT a FROM t JOIN u USING (a) JOIN u u2 USING (a) GROUP BY 1 ORDER BY t.a` binds.
+The first verdict's list holds, corrected here. C-2l is cut from this list, after
+this card merges.
+1. **Base:** the merge of this card. The prepared card's nine Old blocks each
+   occur once at f8e17b9e (`recheck.py`). Re-read its prose on
+   `bind_select_inner`, `bind_group_by` and `check_ungrouped` against the tip.
+2. **D-4's comparison is wrong as written.** "By `Expr::same_as`, as before"
+   must read: by `Binder::is_grouped`, which compares through
+   `Binder::grouped_same`. `same_as` there would undo R1 (mutant R1b).
+   DISTINCT alone keeps `same_as`.
+3. **D-4's signature** is `check_ungrouped(&mut self, expr, level, keys: &[&Expr],
+   group_columns)`, and `is_grouped` takes the same `keys`. No further argument
+   is needed: what equates a reference with its expansion is in `Binder`
+   (`merges`, `merge_start`). The keys borrow from local lists, never from `self`.
+4. **`group_columns`** needs no resolving step: a bound key's `Head::Column`
+   already is R1's resolved column, for a `SelectItem` key too. A reference's
+   entry may stand in the list; it groups no plain column.
+5. **Rows.** `SELECT a FROM t JOIN u USING (a) JOIN u u2 USING (a) GROUP BY 1 ORDER BY t.a`
+   is already in `tests/bind_names.rs`: keep it passing. Add
+   `SELECT a FROM t FULL JOIN u USING (a) LEFT JOIN u u2 USING (a) GROUP BY 1 ORDER BY COALESCE(t.a, u.a)`,
+   which binds (17.11 and the tip): a `SelectItem` key equated with its expansion.
+6. **C-2l carries C-2k-F9's three rows** (N4, N6, N7), as it rewrites the keys
+   that comparison reads.
+7. C-2k-F7 and C-2k-F8 are not C-2l's, unless its author's revision takes them in.
 
 ## Follow-ups
+F1 to F6 are the first verdict's, unchanged but for the note under F4.
 - **C-2k-F1 (DoS; predates the card; before C-5).** A parameter number sizes a
   vector: `param_types.resize` in `src/bind/mod.rs`. `SELECT $9223372036854775807::int4`
   and `SELECT $4611686018427387904::int4` panic with `capacity overflow`, in
@@ -272,17 +191,43 @@ It needs changes before launch, all after this card merges.
   `subquery uses ungrouped column "t.a" from outer query`, and the order of
   faults: `SELECT zz FROM t GROUP BY 'x'`, like `… GROUP BY 2`, names the GROUP BY
   item here and column `zz` on 17.11.
+  (Re-gate: the message form moves to C-2k-F7.)
 - **C-2k-F5 (error codes; predates the card).** A common type with no conversion
   is 42846 `COALESCE could not convert type integer[] to character varying[]` on
   17.11, 42804 here. `numeric(5)` prints as `numeric(5)`, there `numeric(5,0)`.
 - **C-2k-F6 (predates the card).** Row-limit forms: `LIMIT ALL` as a second
   LIMIT (the pin drops ALL), WITH TIES without ORDER BY, and SKIP LOCKED with
   WITH TIES are accepted here and 42601 on 17.11.
+- **C-2k-F7 (new; grouping and subqueries; before C-5).** Three parts.
+  (a) Predates the card: inside a subquery, 17.11 matches no GROUP BY item but a
+  plain column. `SELECT (SELECT a + 1) FROM t GROUP BY a + 1`,
+  `SELECT b FROM t GROUP BY b, COALESCE(a, 0) HAVING EXISTS (SELECT 1 WHERE COALESCE(t.a, 0) > 0)`
+  and the report's E1 statements are 42803 there and bind here. The message is
+  `subquery uses ungrouped column "t.a" from outer query`.
+  (b) Brought by the card's references: a key that is itself a subquery is
+  compared with `==`, which reads no reference. Over
+  `FROM t FULL JOIN u USING (a) LEFT JOIN u u2 USING (a)`,
+  `SELECT (SELECT COALESCE(t.a, u.a) AS x) … GROUP BY (SELECT a AS x)`, and the
+  two sides swapped, bind on 17.11 and at the base and are 42803 here. With the
+  same text on both sides it binds. It is not rework: it fails closed, and needs
+  a subquery without FROM as the key, spelled two ways over a FULL chain.
+  (c) Walk order: 17.11 reads a subquery's select list and ORDER BY before its
+  WHERE. `SELECT (SELECT 1 FROM u WHERE t.c = 1 ORDER BY t.a) FROM t GROUP BY b`
+  names `t.a` there and `t.c` here. Add N10's statement as a row.
+- **C-2k-F8 (new; cost; before C-5).** `grouped_same` expands a reference again for
+  every key, and `unconverted` walks the chain again each time, so the check
+  costs reads x keys x joins. Resolve the end of the unconverted chain once,
+  when the join is bound, as `MergedColumn::plain` is, and expand a node and each
+  key at most once per check. Bound it by count, never by clock. At keys1000,
+  keys2000, plain1000 and two400 the time should return to the base's order.
+- **C-2k-F9 (new; test rows; carried by C-2l).** The statements of N4, N6 and N7 in
+  the Mutants table, 42803 `"t.a"` each, in `tests/bind_names.rs`.
 
 ## Notes
-- D-2 closes C-2i's Q7 and Q10: `ORDER BY 'y'` and `GROUP BY 'y'` beside
-  `SELECT 'y'` match 17.11.
 - For the card that admits array comparison: through a FROM subquery over a
   converted reference, `own_column` would exempt an array that the base did not.
   Unreachable today.
-- Evidence: `~/.cache/nv3-review/gate-C-2k/`.
+- NIT: the `args.is_empty()` arm of `expansion_parts` cannot be reached: a merged
+  column that stays a reference always expands to a node with arguments.
+- Evidence: `~/.cache/nv3-review/regate-C-2k/`; the first gate's:
+  `~/.cache/nv3-review/gate-C-2k/`, its verdict in commit 69cabc24.
