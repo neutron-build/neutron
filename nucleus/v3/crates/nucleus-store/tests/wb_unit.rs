@@ -2045,8 +2045,10 @@ fn evict_steps() {
     evict_out(pool, mapleaf(0)).unwrap();
     assert_eq!(s1_flip(pool).unwrap(), 2);
     // Card A-3c-C-C, Work 8: x's eviction sets its entry in MapLeaf 0, clean
-    // at content epoch `e − 1`, which the touch check refuses until the map
-    // phase has taken it (§5.6): the MapLeaf is pre-touched first.
+    // at content epoch `e − 1`; since card A-7a that entry set goes through
+    // `Pool::write_guard`, which copies the MapLeaf where §5.6 says so. The
+    // pre-touch stays, so that the copy is made before the eviction under
+    // test.
     s3_touch_leaves(pool, &[0]).unwrap();
     {
         let p = pin(pool, lpid(1), &Hold::nothing()).unwrap();
@@ -2435,83 +2437,132 @@ fn touch_fixture() -> Result<(Pool<WbFile, StdPrimitives>, u64, u64), StoreError
     Ok((pool, 1, 5))
 }
 
-/// `touch_check_table` (card A-3c, Work 6.4), each case after `s1_flip`:
+/// `touch_check_table` (card A-3c, Work 6.4; its refusals replaced at card
+/// A-7a by what §5.6 makes the same calls do), each case after `s1_flip`,
+/// on its own fixture:
 /// (a) a clean MapLeaf at the old epoch, whose content the map phase has not
-/// taken, may not be mutated either (card A-3c-C-C, Work 3 and Work 8: §5.6
-/// copies a MapLeaf "whether or not its frame is dirty", which ended S1's
-/// A-3c clause); (a′) after `s3_touch_leaves(&[0])` made the copy, it goes
-/// on; (b) a dirty one may not, and nothing changes; (c) once mutated, it
-/// goes on. Mutant WB-TOUCH-SKIP. Card A-3c-B (Work 14): each refusal on its
-/// own fixture, since it poisons the pool with XX000; its reads that need an
-/// acquisition are made before the refusal, and that the page is still dirty
-/// is read from the table (`map_pin_info`), since a latch on it is an
-/// acquisition the mark refuses. (a′) then (c) run on another fixture.
+/// taken: the eviction under it goes on, and the entry set's `write_guard`
+/// copies the MapLeaf first (card A-3c-C-C, Work 3 and Work 8: §5.6 copies a
+/// MapLeaf "whether or not its frame is dirty", which ended S1's A-3c
+/// clause); (a′) after `s3_touch_leaves(&[0])` made the copy, the eviction
+/// goes on and the store's `write_guard` makes no second copy (card A-7a,
+/// Notes Q3); (b) a dirty one is copied too, and the eviction goes on; (c)
+/// once mutated, it goes on with no copy. Where the touch check refused the
+/// eviction and poisoned the pool (XX000), the same call now succeeds and
+/// the store stays unmarked. (a′) then (c) run on one fixture.
+///
+/// Mutant WRITE-GUARD-SKIP-MAP (`set_entry_locked`'s call replaced by the
+/// mark alone, the Base's line, which copies nothing: (a) and (b) fail at
+/// `reserve_find`); through `write_guard`'s W2: TAKEN-NEVER,
+/// TOUCH-CHECK-DIRTY-ONLY, COPY-SKIPPED; WG-NO-MARK ((a), (b)).
 #[test]
 fn touch_check_table() {
-    // (b) y touched under the dirty MapLeaf 1: the eviction is refused and
-    // nothing changes.
+    // (b) y touched under the dirty MapLeaf 1: the eviction goes on, and
+    // its entry set copied MapLeaf 1's content epoch 1 first (the copy the
+    // touch check used to refuse for); MapLeaf 1 is then dirty at content
+    // epoch 2, and y's entry names the home the eviction wrote.
     {
         let (pool, _x, y) = touch_fixture().unwrap();
-        let fy = {
+        {
             let p = pin(&pool, lpid(y), &Hold::nothing()).unwrap();
             s3_touch(&pool, &p, 0x23).unwrap();
             let g = p.latch_shared().unwrap();
             assert!(g.is_dirty(), "y is dirty once touched");
             assert_eq!(g.content_epoch(), 2);
-            drop(g);
-            p.frame()
-        };
+        }
         let entry_before = pool.entry_of(y).unwrap();
         assert_ne!(entry_before.slot, 0);
-        let refused = evict(&pool, lpid(y));
-        assert!(is_invalid(&refused), "a dirty MapLeaf from the old epoch");
-        assert_eq!(
-            refused.as_ref().err().map(|e| e.sqlstate()),
-            Some(INVARIANT)
-        );
-        assert_eq!(pool.poison().class(), Some(INVARIANT));
         assert!(
-            pool.map_pin_info(fy).unwrap().holds_dirty_pin,
-            "y is still dirty"
+            matches!(evict(&pool, lpid(y)).unwrap(), EvictOutcome::Obtained(_)),
+            "the eviction under the dirty MapLeaf goes on"
         );
-        assert_eq!(pool.frame_of(lpid(y)).unwrap(), Some(fy));
-        let later = pool.pin_page(lpid(y), &Hold::nothing()).map(|_| ());
-        assert_stopped("pin_page after the refused eviction", &later, INVARIANT).unwrap();
+        assert_eq!(pool.poison().class(), None, "the store is unmarked");
+        let i = pool
+            .reserve_find(ImageKey::map(0, 1))
+            .unwrap()
+            .expect("(b): MapLeaf 1's epoch copy, which the eviction made");
+        assert_eq!(
+            pool.reserve_slot(i).unwrap(),
+            nucleus_store::buf::ReserveSlotInfo::Copy {
+                key: ImageKey::map(0, 1),
+                content_epoch: 1,
+                seq: 0,
+            },
+            "(b): the copy of a dirty MapLeaf at content epoch 1"
+        );
+        {
+            let p = pin(&pool, mapleaf(1), &Hold::nothing()).unwrap();
+            let g = p.latch_exclusive().unwrap();
+            assert!(g.is_dirty(), "(b): MapLeaf 1 is dirty");
+            assert_eq!(g.content_epoch(), 2, "(b): at content epoch 2");
+        }
+        assert_eq!(
+            pool.frame_of(lpid(y)).unwrap(),
+            None,
+            "(b): y's frame left the table"
+        );
+        let home = pool.entry_of(y).unwrap();
+        assert_ne!(home.slot, entry_before.slot, "(b): a new home");
+        assert_eq!(home.epoch, 2, "(b): the epoch the eviction wrote at");
+        assert_eq!(
+            pin_read(&pool, lpid(y)).unwrap(),
+            0x23,
+            "(b): y reads back through its new home"
+        );
+        assert_eq!(pool.poison().class(), None, "(b): the store is unmarked");
     }
     // (a) x touched under MapLeaf 0, clean at content epoch 1: the eviction
-    // is refused, since the map phase has not taken that content.
+    // goes on, and its entry set copied MapLeaf 0 first, its frame clean
+    // (§5.6: "whether or not its frame is dirty"); MapLeaf 0 is then dirty
+    // at content epoch 2.
     {
         let (pool, x, _y) = touch_fixture().unwrap();
-        let fx = {
+        {
             let p = pin(&pool, lpid(x), &Hold::nothing()).unwrap();
             s3_touch(&pool, &p, 0x24).unwrap();
-            p.frame()
-        };
-        let refused = evict(&pool, lpid(x));
+        }
         assert!(
-            is_invalid(&refused),
-            "a clean MapLeaf from the old epoch whose content the map phase has not taken"
+            matches!(evict(&pool, lpid(x)).unwrap(), EvictOutcome::Obtained(_)),
+            "the eviction under the clean MapLeaf goes on"
         );
+        assert_eq!(pool.poison().class(), None, "(a): the store is unmarked");
+        let i = pool
+            .reserve_find(ImageKey::map(0, 0))
+            .unwrap()
+            .expect("(a): MapLeaf 0's epoch copy, which the eviction made");
         assert_eq!(
-            refused.as_ref().err().map(|e| e.sqlstate()),
-            Some(INVARIANT)
+            pool.reserve_slot(i).unwrap(),
+            nucleus_store::buf::ReserveSlotInfo::Copy {
+                key: ImageKey::map(0, 0),
+                content_epoch: 1,
+                seq: 0,
+            },
+            "(a): the copy of a clean MapLeaf at content epoch 1"
         );
-        assert_eq!(pool.poison().class(), Some(INVARIANT));
-        assert!(
-            pool.map_pin_info(fx).unwrap().holds_dirty_pin,
-            "x is still dirty"
+        {
+            let p = pin(&pool, mapleaf(0), &Hold::nothing()).unwrap();
+            let g = p.latch_exclusive().unwrap();
+            assert!(g.is_dirty(), "(a): MapLeaf 0 is dirty");
+            assert_eq!(g.content_epoch(), 2, "(a): at content epoch 2");
+        }
+        assert_eq!(
+            pool.frame_of(lpid(x)).unwrap(),
+            None,
+            "(a): x's frame left the table"
         );
-        assert_eq!(pool.frame_of(lpid(x)).unwrap(), Some(fx));
-        let later = pool.pin_page(lpid(x), &Hold::nothing()).map(|_| ());
-        assert_stopped("pin_page after the refused eviction", &later, INVARIANT).unwrap();
+        assert_eq!(pin_read(&pool, lpid(x)).unwrap(), 0x24, "(a): x reads back");
+        assert_eq!(pool.poison().class(), None, "(a): the store is unmarked");
     }
     // (a′) MapLeaf 0 pre-touched after the flip, its copy made: x touched and
-    // evicted under it goes on, and MapLeaf 0 is then dirty at content epoch
-    // 2. Then (c) z under MapLeaf 0 (the freed LPID 2, the lowest free):
-    // touched and evicted.
+    // evicted under it goes on, the store's `write_guard` on the pre-touched
+    // MapLeaf 0 makes no second copy, and MapLeaf 0 is then dirty at content
+    // epoch 2. Then (c) z under MapLeaf 0 (the freed LPID 2, the lowest
+    // free): touched and evicted.
     {
         let (pool, x, _y) = touch_fixture().unwrap();
         s3_touch_leaves(&pool, &[0]).unwrap();
+        let copies = pool.reserve_info().unwrap().copies;
+        assert_eq!(copies, 1, "(a′): the pre-touch made MapLeaf 0's copy");
         {
             let p = pin(&pool, lpid(x), &Hold::nothing()).unwrap();
             s3_touch(&pool, &p, 0x24).unwrap();
@@ -2520,6 +2571,11 @@ fn touch_check_table() {
             evict(&pool, lpid(x)).unwrap(),
             EvictOutcome::Obtained(_)
         ));
+        assert_eq!(
+            pool.reserve_info().unwrap().copies,
+            copies,
+            "(a′): the store's write_guard on the pre-touched MapLeaf 0 made no second copy"
+        );
         {
             let p = pin(&pool, mapleaf(0), &Hold::nothing()).unwrap();
             let g = p.latch_exclusive().unwrap();

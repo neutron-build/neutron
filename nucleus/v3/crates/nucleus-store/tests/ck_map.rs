@@ -459,7 +459,13 @@ fn taken_rules_case() -> Result<(), String> {
         pool.needs_epoch_copy(&g).map_err(said)
     };
     // (1) MapLeaf 0 clean at content epoch 1 after the flip: the copy is
-    // needed, and an eviction that sets an entry in it is refused.
+    // needed, and the eviction that sets an entry in it makes it (card
+    // A-7a, Work 3: the entry set goes through `Pool::write_guard`, where the
+    // touch check used to refuse the eviction and poison the store). The
+    // eviction goes on, the store stays unmarked, MapLeaf 0's copy is in the
+    // reserve at content epoch 1, and MapLeaf 0 is then dirty at content
+    // epoch 2 and needs no copy. Mutants WRITE-GUARD-SKIP-MAP and
+    // COPY-SKIPPED (no copy: `reserve_find` answers `None`).
     {
         let (_file, pool) = ckpt_fixture::<StdPrimitives>(31, &[], &[], false)?;
         if !needs(&pool, mapleaf(0))? {
@@ -469,14 +475,44 @@ fn taken_rules_case() -> Result<(), String> {
             let p = pin(&pool, lpid(1), &Hold::nothing()).map_err(said)?;
             s3_touch(&pool, &p, 0x24).map_err(said)?;
         }
-        let refused = evict(&pool, lpid(1));
-        if !is_internal(&refused) {
+        if !matches!(
+            evict(&pool, lpid(1)).map_err(said)?,
+            EvictOutcome::Obtained(_)
+        ) {
+            return Err("the eviction under the untaken MapLeaf did not go on".into());
+        }
+        if pool.poison().class().is_some() {
+            return Err("the store is poisoned".into());
+        }
+        let i = pool
+            .reserve_find(ImageKey::map(0, 0))
+            .map_err(said)?
+            .ok_or("the eviction set no epoch copy of MapLeaf 0 in the reserve")?;
+        let got = pool.reserve_slot(i).map_err(said)?;
+        if !matches!(
+            got,
+            nucleus_store::buf::ReserveSlotInfo::Copy {
+                content_epoch: 1,
+                ..
+            }
+        ) {
             return Err(format!(
-                "the eviction under the untaken MapLeaf gave {refused:?}"
+                "reserve slot {i} holds {got:?}, not MapLeaf 0's copy at content epoch 1"
             ));
         }
-        if pool.poison().class() != Some(Sqlstate::InternalError) {
-            return Err("the refusal did not poison".into());
+        {
+            let p = pin(&pool, mapleaf(0), &Hold::nothing()).map_err(said)?;
+            let g = p.latch_exclusive().map_err(said)?;
+            if !g.is_dirty() || g.content_epoch() != 2 {
+                return Err(format!(
+                    "after the eviction MapLeaf 0 is dirty {} at content epoch {}",
+                    g.is_dirty(),
+                    g.content_epoch()
+                ));
+            }
+        }
+        if needs(&pool, mapleaf(0))? {
+            return Err("MapLeaf 0 needs a copy after the eviction mutated it".into());
         }
     }
     // (2) After a checkpoint the map phase took MapLeaf 0 for image 1: no
@@ -2277,7 +2313,7 @@ fn e6_after_map_built_case() -> Result<(), String> {
         }
         // M5 wrote MapLeaf 2 and marked it built; the record's slot, the
         // current home, was kept. C holds nothing: X mutates the MapLeaf
-        // (taken, so the touch check goes on) and evicts it.
+        // (taken, so `write_guard` makes no copy) and evicts it.
         let x = touched_and_evicted(&pool, 9, 0x99).and_then(|()| match evict(&pool, mapleaf(2)) {
             Ok(EvictOutcome::Obtained(_)) => Ok(()),
             Ok(other) => Err(format!("the eviction gave {other:?}")),

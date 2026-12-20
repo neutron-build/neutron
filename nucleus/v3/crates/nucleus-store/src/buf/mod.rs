@@ -206,6 +206,17 @@
 //!   U1–U4 do, so an acquisition waiting at A7 re-tests the pool. Test
 //!   `kept_write_wakes_waiter` (card A-3c-C, Work 11.4, a `Deadlock` in
 //!   every execution without it); mutant KEPT-NO-UNHELD.
+//! - **BUF-COPY-ON-WRITE** (card A-7a; §5.6 "When it copies", "After the
+//!   call"; R-1-memory §4.3): a page is mutated only through
+//!   [`Pool::write_guard`], called under its exclusive latch and the
+//!   caller's gate hold: a frame at content epoch `e − 1` whose content the
+//!   image does not have (a dirty LPID page; a MapLeaf the map phase has not
+//!   taken) is first copied into a reserve frame, by a draw or a claim that
+//!   takes no map latch and never blocks, and then marked dirty at `e`; a
+//!   frame at `e` is not copied again; a MapInner is never copied. Tests
+//!   `wg_first_touch_copies_and_marks`, `insert_after_flip_copies_the_leaf`,
+//!   `touch_check_table`; mutants COPY-SKIPPED, COPY-ALWAYS, COPY-SECOND,
+//!   WRITE-GUARD-SKIP-MAP, WRITE-GUARD-SKIP-TREE, CLAIM-DEPTH-TWO.
 //!
 //! Card A-3c-C: the epoch-copy reserve's frames set apart (Work 1,
 //! `pool::Pool::build` and `Pool::reserve_frames`) and the image-record list
@@ -228,23 +239,26 @@
 //! tuple, moved by a new level), step 2's map phase (`step2`, Work 6's M0–M6,
 //! its module doc quotes §13 step 2 for each), the list's map-phase state
 //! (`imagelist`: `taken`, the walk's built mark, the sort and the map phase's
-//! refusals), the touch check and the copy predicate by §5.6 (`cmap`,
-//! `Pool::needs_epoch_copy`: S1's A-3c clause ended here), E2′'s `taken` case
+//! refusals), the copy predicate by §5.6 (`Pool::needs_epoch_copy`: S1's
+//! A-3c clause ended here), E2′'s `taken` case
 //! and E6's `MapLeafRefSetting` (`evict`), S4's MapLeaf clause
 //! (`SlotAlloc::supersede_mapleaf`, `free_rewritten`) and the map phase's
 //! buffers, made at construction through the seam (`step2::MapBuffers`, in
 //! `wb`). Each with the invariants its own module doc states.
 //!
+//! Card A-7a: `write_guard` (§5.6), the epoch copy-on-write of
+//! BUF-COPY-ON-WRITE, at the pool ([`Pool::write_guard`], its copy decision
+//! `Pool::needs_copy`) and at the store's two mutation sites, `btree::mutate`
+//! through [`HeldPage::write_guard`] and `cmap`'s `set_entry_locked`.
+//!
 //! # What later cards add (not here)
 //!
-//! Card A-7a: `write_guard`, whose copy decision `cmap`'s touch check and
-//! `Pool::needs_epoch_copy` stand in for (A-7a asks the list's `taken` where
-//! they do, and copies where `needs_epoch_copy` says). Card A-7b: the free
-//! set, the slot bitmap and persistence (image `k`'s slot bitmap from the
-//! built map, and the free set after `step2_map`). Card A-7d: the open, which
-//! sets every image ref and the root tuple's, and keeps a MapLeaf home it set
-//! from an image out of S4's MapLeaf clause (§4.4: "The home a MapLeaf had
-//! from the open is an image's slot, which step 6 frees"). `t_step2_waits_for_claimed_copy`'s
+//! Card A-7b: the free set, the slot bitmap and persistence (image `k`'s slot
+//! bitmap from the built map, and the free set after `step2_map`). Card A-7d:
+//! the open, which sets every image ref and the root tuple's, and keeps a
+//! MapLeaf home it set from an image out of S4's MapLeaf clause (§4.4: "The
+//! home a MapLeaf had from the open is an image's slot, which step 6 frees").
+//! `t_step2_waits_for_claimed_copy`'s
 //! variants (A-3c-C-D) and the reserve's harness tests (A-3c-C-E) are the
 //! rest of row A-3c-C.
 

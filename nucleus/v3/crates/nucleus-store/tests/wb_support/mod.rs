@@ -18,7 +18,8 @@
 //! module's doc lets into the binaries that declare it.
 //!
 //! Card A-3c-C-B adds `ckpt`, the checkpoint support (`ckpt.rs`): S3's first
-//! touch, as `write_guard`'s will be, and the checkpoint fixture.
+//! touch, as `Pool::write_guard` makes it since card A-7a, and the
+//! checkpoint fixture.
 
 pub mod ckpt;
 pub mod drive;

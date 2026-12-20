@@ -65,24 +65,28 @@
 //!   only if the ref is still null; neither obtains a frame or reads a
 //!   page". Positions count from the leaf level, so a new level changes no
 //!   page's id (card A-2's `position_id`).
-//! - **The touch check by §5.6** (card A-3c-C-C, Work 3; "When it copies":
+//! - **Writes are copy-on-write** (§4.1: "Map pages are mutated through
+//!   `write_guard` like every other page"; card A-7a): a MapLeaf's entries
+//!   are mutated through [`Pool::write_guard`] (§4.1; §5.6 "When it copies":
 //!   "A MapLeaf whose content epoch is `e − 1` is copied at its first
 //!   mutation in epoch `e`, whether or not its frame is dirty and whatever
 //!   slot it was loaded from, unless the map phase has taken that content for
-//!   image `e − 1`"), on a MapLeaf's entries only: "It never copies a
-//!   MapInner", so a MapInner's ref or child is set with no check. A MapLeaf
-//!   mutation in epoch `e` of content epoch `e − 1` needs the epoch copy
-//!   A-7a builds and is `Invalid` here, unless the image-record list says the
-//!   map phase took that content ([`ImageList::taken`]; S-STORE 7.26 §13
-//!   step 2's take, read under the MapLeaf's own latch). `dirty` no longer
-//!   decides, which ends S1's A-3c clause (§15; SF-C10). See `touch_check`.
+//!   image `e − 1`", the map phase's take read under the MapLeaf's own latch,
+//!   [`ImageList::taken`]): a MapLeaf at content epoch `e − 1` whose content
+//!   the map phase has not taken is copied at its first mutation in `e`,
+//!   whether or not its frame is dirty; a MapInner is never copied ("It never
+//!   copies a MapInner"), so its refs and children are set with no check.
+//!   Test `touch_check_table` (`tests/wb_unit.rs`); mutants
+//!   WRITE-GUARD-SKIP-MAP, TAKEN-NEVER, TOUCH-CHECK-DIRTY-ONLY (through
+//!   `write_guard`'s W2).
 //! - **A load reads the map holding no map latch while it pins or waits**
 //!   (§5.4: "No thread waits for a load while it holds a map latch"; §4.2).
 //!
 //! Tests `cmap_growth`, `entry_roundtrip`, `growth_race_level`,
-//! `growth_race_inner`, `touch_check_table`, `taken_rules` (`tests/ck_map.rs`);
-//! mutants MAPINNER-CREATE-UNCONDITIONAL, LEVEL-GROW-UNCONDITIONAL,
-//! WB-GROW-INDEX-FROM-ROOT, WB-TOUCH-SKIP, TAKEN-NEVER,
+//! `growth_race_inner`, `taken_rules` (`tests/ck_map.rs`),
+//! `touch_check_table` (`tests/wb_unit.rs`); mutants
+//! MAPINNER-CREATE-UNCONDITIONAL, LEVEL-GROW-UNCONDITIONAL,
+//! WB-GROW-INDEX-FROM-ROOT, WRITE-GUARD-SKIP-MAP, TAKEN-NEVER,
 //! TOUCH-CHECK-DIRTY-ONLY.
 //!
 //! Card A-3c-B (fail-stop, S-STORE §9.2): the map and every cell share the
@@ -1066,15 +1070,27 @@ impl<H: File, P: Primitives> Pool<H, P> {
     /// for this page), and its latch is taken blocking: a map latch under at
     /// most one frame latch, the caller's.
     ///
-    /// Card A-3c-B: the touch check's refusal is raised while the MapLeaf's
-    /// latch is held, before it is released (Work 4), and every other error
-    /// too.
+    /// Card A-7a: the mutation goes through [`Pool::write_guard`], as every
+    /// page's does (§5.6 "When it copies": "Map pages are mutated through
+    /// `write_guard` like every other page"): where the MapLeaf's content
+    /// epoch is `e − 1` and the map phase has not taken its content, its
+    /// epoch copy is made first, by a draw or a claim that takes no map
+    /// latch and blocks on nothing (R-1-memory §4.3: "A dirty eviction sets
+    /// its victim's map entry through `write_guard` on the victim's
+    /// MapLeaf"), and then the MapLeaf is marked dirty at `e`. The three
+    /// callers are the eviction's E5 (`evict`), step 2's D1, its adoption
+    /// (`step2`), and [`Pool::set_entry`]. Mutant WRITE-GUARD-SKIP-MAP (the
+    /// call replaced by the mark alone, which copies nothing); test
+    /// `touch_check_table` (`tests/wb_unit.rs`).
+    ///
+    /// Card A-3c-B: every error is raised while the MapLeaf's latch is held,
+    /// before it is released (Work 4).
     ///
     /// # Errors
-    /// [`StoreError::Invalid`] if the MapLeaf is not resident or the touch
-    /// check refuses (Work 3 of card A-3c-C-C: the mutation needs an epoch
-    /// copy); [`StoreError::Poisoned`] if a mutex was poisoned;
-    /// [`StoreError::Stopped`] once a failure was marked.
+    /// [`StoreError::Invalid`] if the MapLeaf is not resident, or as
+    /// [`Pool::write_guard`] answers (a claim's failed write, an install's
+    /// refusal, a freed page); [`StoreError::Poisoned`] if a mutex was
+    /// poisoned; [`StoreError::Stopped`] once a failure was marked.
     pub(crate) fn set_entry_locked(&self, lpid: u64, r: Ref, e: u32) -> Result<Ref, StoreError> {
         let raise = |er: StoreError| self.raise(er, Context::Operation);
         let cmap = self.cmap()?;
@@ -1086,13 +1102,13 @@ impl<H: File, P: Primitives> Pool<H, P> {
             ))));
         };
         let mut g = p.latch_exclusive()?;
-        // Raised under the MapLeaf's latch, before it is released. The
-        // check names the MapLeaf's index (card A-3c-C-C, Work 3): the list's
-        // mutex is taken under this latch, which is a leaf's nest.
-        self.touch_check(i, g.content_epoch(), e)?;
-        // A MapLeaf holds no §4.1 pin: its parent is a MapInner, outside the
-        // pool.
-        g.mark_dirty(e)?;
+        // §5.6 "When it copies": "Map pages are mutated through `write_guard`
+        // like every other page". Raised under the MapLeaf's latch, before it
+        // is released. The check the card A-3c-C-C made here, the touch
+        // check, named the MapLeaf's index: the list's mutex is taken under
+        // this latch, which is a leaf's nest, as `write_guard`'s take of it
+        // is (card A-7a).
+        self.write_guard(&mut g, e)?;
         let entry = u64::try_from(j)
             .map_err(|_| raise(StoreError::Invalid("a map entry past u64".into())))?;
         let old = map::map_ref(&g, &cmap.geom, entry).map_err(raise)?;
@@ -1100,72 +1116,6 @@ impl<H: File, P: Primitives> Pool<H, P> {
         drop(g);
         drop(p);
         Ok(old)
-    }
-
-    /// The touch check by §5.6 (card A-3c-C-C, Work 3; A-3c-F2 item 2), on
-    /// the MapLeaf `leaf`'s frame, whose content epoch is `content_epoch`,
-    /// for a mutation of its entries in epoch `e`: whether it may go on
-    /// without `write_guard`'s epoch copy (A-7a's). "It never copies a
-    /// MapInner" (§5.6 "When it copies"), so no MapInner mutation calls it.
-    /// S-STORE §5.6 "When it copies": "A MapLeaf whose content epoch is
-    /// `e − 1` is copied at its first mutation in epoch `e`, whether or not
-    /// its frame is dirty and whatever slot it was loaded from, unless the
-    /// map phase has taken that content for image `e − 1`". So:
-    /// - content epoch `e`: go on;
-    /// - above `e`: engine damage;
-    /// - `e − 1`: go on iff the image-record list says the map phase took
-    ///   the MapLeaf's content for image `e − 1` ([`ImageList::taken`], S-STORE
-    ///   7.26 §13 step 2's take: from a frame under its latch, from a slot
-    ///   under its MapInner's latch, "a writer's copy decision ... see[s] the
-    ///   take under [its] own latch", which is this frame's); else the
-    ///   mutation needs the copy and is `Invalid`;
-    /// - below `e − 1`: go on (the content's checkpoint took it).
-    ///
-    /// `dirty` no longer decides, which ends S1's A-3c clause (§15; SF-C10).
-    /// [`Pool::needs_epoch_copy`]'s MapLeaf branch answers `true` exactly
-    /// where this refuses for want of a copy. Test `taken_rules`
-    /// (`tests/ck_map.rs`); mutants TAKEN-NEVER, TOUCH-CHECK-DIRTY-ONLY.
-    ///
-    /// # Errors
-    /// [`StoreError::Invalid`] as above, raised;
-    /// [`StoreError::Internal`] or [`StoreError::Poisoned`] of the list,
-    /// raised; [`StoreError::Stopped`] once a failure was marked.
-    pub(crate) fn touch_check(
-        &self,
-        leaf: u64,
-        content_epoch: u32,
-        e: u32,
-    ) -> Result<(), StoreError> {
-        match content_epoch.cmp(&e) {
-            core::cmp::Ordering::Equal => Ok(()),
-            core::cmp::Ordering::Greater => Err(self.raise(
-                StoreError::Invalid(format!(
-                    "a map page's content epoch {content_epoch} is above the current epoch {e}"
-                )),
-                Context::Operation,
-            )),
-            core::cmp::Ordering::Less => {
-                if e.checked_sub(1) != Some(content_epoch) {
-                    // Below `e − 1`: its content's checkpoint took it.
-                    return Ok(());
-                }
-                if self
-                    .writeback()?
-                    .list
-                    .taken(&self.poison, leaf, content_epoch)?
-                {
-                    return Ok(());
-                }
-                Err(self.raise(
-                    StoreError::Invalid(format!(
-                        "this mutation of MapLeaf {leaf} needs write_guard's epoch copy (S-STORE \
-                         §5.6), A-7a's: content epoch {content_epoch}, epoch {e}, and the map \
-                         phase has not taken that content for image {content_epoch}"
-                    )),
-                    Context::Operation,
-                ))
-            }
-        }
     }
 
     /// The image ref of the map page at `(level, index)` (card A-3c-C-C, Work
@@ -1349,7 +1299,7 @@ impl<H: File, P: Primitives> Pool<H, P> {
 
     /// [`Pool::set_entry_locked`] for A-4b's free (§4.2 "Freeing"; A-3a
     /// OBL-5) and for the tests' S3 drivers: under the caller's gate hold
-    /// `g`, whose epoch the touch check takes. The caller holds the page's
+    /// `g`, whose epoch `write_guard` takes. The caller holds the page's
     /// exclusive latch. Card A-3c-B, Work 5: the mark is checked before
     /// anything is touched.
     ///
