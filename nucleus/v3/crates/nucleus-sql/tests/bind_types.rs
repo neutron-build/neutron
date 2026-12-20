@@ -236,6 +236,10 @@ fn t_bind_types() {
         ("SELECT ARRAY[1]::date[]", Expect::Err("42846", "cannot cast type integer to date", "", "")),
         ("SELECT 1::varchar(2)[]", Expect::Err("42846", "cannot cast type integer to character varying[]", "", "")),
         ("SELECT 1::varchar(2) UNION SELECT 2", Expect::Err("42804", "UNION types character varying and integer cannot be matched", "", "")),
+        // §3.6's step 5, COALESCE, names its types without a typmod too (§3.1; verdict C-2k,
+        // row 9; the gate's O14). PG 17.11 answers 42846 `COALESCE could not convert type
+        // integer[] to character varying[]` here: the SQLSTATE is follow-up C-2k-F5's.
+        ("SELECT COALESCE('{1}'::varchar(3)[], '{1}'::int4[])", Expect::Err("42804", "COALESCE types integer[] and character varying[] cannot be matched", "", "")),
         // §3.1, draft 4 (card C-2k): a type name written with its database.
         ("SELECT 1::postgres.pg_catalog.int4", Expect::Outputs(&[("int4", I)])),
         ("SELECT 1::nosuch.int4", Expect::Err("3F000", "schema \"nosuch\" does not exist", "", "")),

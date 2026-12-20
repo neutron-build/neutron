@@ -1303,6 +1303,36 @@ fn t_bind_surface() {
             "INSERT INTO u(a) VALUES (1) RETURNING (SELECT count(*) FROM t)",
             Expect::Outputs(&[("count", "bigint")]),
         ),
+        // Verdict C-2k, row 7 (§2.6; PG 17.11, observed): an aggregate written in RETURNING
+        // after a subquery is RETURNING's own still, the clause being restored once the
+        // subquery is bound (the gate's O9).
+        (
+            "INSERT INTO u VALUES (1) RETURNING (SELECT 1), count(a)",
+            Expect::Err(
+                "42803",
+                "aggregate functions are not allowed in RETURNING",
+                "",
+                "",
+            ),
+        ),
+        (
+            "INSERT INTO u VALUES (1) RETURNING (SELECT count(*) FROM t), count(*)",
+            Expect::Err(
+                "42803",
+                "aggregate functions are not allowed in RETURNING",
+                "",
+                "",
+            ),
+        ),
+        (
+            "UPDATE u SET a = 1 RETURNING (SELECT 1), count(*)",
+            Expect::Err(
+                "42803",
+                "aggregate functions are not allowed in RETURNING",
+                "",
+                "",
+            ),
+        ),
         // §4, draft 4 (card C-2k): the locking clauses' restrictions in PG17's order
         // (`CheckSelectLocking`), a clause pushed into a FROM subquery, an operand's own
         // clause after the set operation's, the nullable side (which binds), and the

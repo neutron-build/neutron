@@ -259,6 +259,9 @@ fn t_bind_names() {
         ("postgres", DEFAULT_PATH, "SELECT a FROM t ORDER BY 'x'", Expect::Err("42601", "non-integer constant in ORDER BY", "", "")),
         ("postgres", DEFAULT_PATH, "SELECT a FROM t ORDER BY -1", Expect::Err("42P10", "ORDER BY position -1 is not in select list", "", "")),
         ("postgres", DEFAULT_PATH, "SELECT a FROM t GROUP BY 'x'", Expect::Err("42601", "non-integer constant in GROUP BY", "", "")),
+        // C-2i's Q10 pair (§2.6; verdict C-2k, row 10; PG 17.11, observed): a constant GROUP BY
+        // item is no expression when the select list holds the same constant.
+        ("postgres", DEFAULT_PATH, "SELECT 'y' FROM t GROUP BY 'y'", Expect::Err("42601", "non-integer constant in GROUP BY", "", "")),
         // By the rule; not observed (PG17 `findTargetlistEntrySQL92`, which takes a constant
         // that is not an integer for a position and fails with 42601, a negative or zero one
         // being a position outside the list): card C-2k, D-2 and T-6.

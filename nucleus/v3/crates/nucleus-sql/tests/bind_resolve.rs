@@ -67,6 +67,9 @@ fn t_bind_resolve() {
         // written unquoted and unqualified in function position, are no call in its
         // grammar: 42601 before §3.5's steps. The doc's pair, with the message.
         ("SELECT varchar('x')", Expect::Err("42601", "syntax error at or near \"'x'\"", "", "")),
+        // The same word written in upper case, which §2.1 folds: 42601 with the same message
+        // (verdict C-2k, row 8; PG 17.11, observed; the gate's O15).
+        ("SELECT VARCHAR('x')", Expect::Err("42601", "syntax error at or near \"'x'\"", "", "")),
     ]
     .into_iter()
     .map(|(s, e)| (s.to_string(), e))
