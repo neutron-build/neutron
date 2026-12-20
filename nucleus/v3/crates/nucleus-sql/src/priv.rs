@@ -37,9 +37,9 @@ use std::collections::{BTreeSet, HashSet};
 use crate::catalog::{AccessMethod, Catalog, CatalogId, FuncRef, Object, Privilege};
 use crate::error::BindError;
 use crate::statement::{
-    Assignment, BoundQuery, BoundSelect, BoundStatement, CastMethod, ConflictAction, Expr, Head,
-    Join, OpHead, Quantifier, RteKind, SetExpr, SetOperator, StatementKind, UsingCopy,
-    push_query_roots,
+    Assignment, BoundQuery, BoundSelect, BoundStatement, CastMethod, ConflictAction, Expr,
+    GroupKey, Head, Join, OpHead, Quantifier, RteKind, SelectRoot, SetExpr, SetOperator,
+    StatementKind, UsingCopy, for_each_select_root, push_query_roots,
 };
 use crate::types;
 
@@ -893,13 +893,19 @@ impl Walk<'_> {
         }
     }
 
-    /// A SELECT's equalities (D-6, D-7): each GROUP BY item's type; then each
-    /// argument's type of the SELECT's aggregates written with DISTINCT over
-    /// two or more arguments, in the walk's order over the SELECT's roots and
-    /// their subqueries; then each output column's type, when DISTINCT.
+    /// A SELECT's equalities (D-6, D-7): each GROUP BY item's type, a
+    /// referred select item's being the type GROUP BY bound it with (card
+    /// C-2l), then each argument's type of the SELECT's aggregates written
+    /// with DISTINCT over two or more arguments, in the walk's order over the
+    /// SELECT's roots and their subqueries; then each output column's type,
+    /// when DISTINCT.
     fn select_equalities(&mut self, select: &BoundSelect, query: Option<&BoundQuery>) {
-        for item in &select.group_by {
-            self.push_equality(item.ty.oid);
+        for key in &select.group_by {
+            let r#type = match key {
+                GroupKey::SelectItem { ty, .. } => *ty,
+                GroupKey::Expr(expr) => expr.ty,
+            };
+            self.push_equality(r#type.oid);
         }
         let mut roots = Vec::new();
         match query {
@@ -1219,25 +1225,10 @@ fn output_ref_level(root: &Expr) -> Option<usize> {
 
 /// The roots of a SELECT's own clauses, in [`push_query_roots`]' order inside
 /// the body: WHERE, GROUP BY, HAVING, the select list, its ORDER BY, and each
-/// join's ON and USING comparisons.
+/// join's ON and USING comparisons, a select item a group key refers to
+/// visited once, as that key ([`for_each_select_root`]; card C-2l).
 fn push_select_roots<'a>(select: &'a BoundSelect, roots: &mut Vec<&'a Expr>) {
-    if let Some(expr) = &select.where_clause {
-        roots.push(expr);
-    }
-    roots.extend(select.group_by.iter());
-    if let Some(expr) = &select.having {
-        roots.push(expr);
-    }
-    roots.extend(select.select_list.iter().map(|item| &item.expr));
-    roots.extend(select.order_by.iter().map(|key| &key.expr));
-    for item in &select.from {
-        for join in &item.joins {
-            if let Some(on) = &join.on {
-                roots.push(on);
-            }
-            roots.extend(join.using.iter());
-        }
-    }
+    for_each_select_root(select, &mut |_, expr| roots.push(expr));
 }
 
 /// A body's expression roots, as [`BoundStatement::for_each_expr`] visits
@@ -1257,46 +1248,30 @@ fn collect_body_roots<'a>(
                 in_body,
                 ..Place::default()
             };
-            if let Some(expr) = &select.where_clause {
-                roots.push((
-                    expr,
-                    Place {
+            // The SELECT's roots in the walk's order, a select item a group
+            // key refers to visited once, as that key (`for_each_select_root`;
+            // card C-2l).
+            for_each_select_root(select, &mut |root, expr| {
+                let at = match root {
+                    // The WHERE stands as a qual, and as the top-level WHERE
+                    // of a side subquery when `side` is set; so do HAVING and
+                    // an ON condition as quals.
+                    SelectRoot::Where => Place {
                         in_qual: true,
                         side: side.then_some(select.level),
                         ..place
                     },
-                ));
-            }
-            for item in &select.group_by {
-                roots.push((item, place));
-            }
-            if let Some(expr) = &select.having {
-                roots.push((
-                    expr,
-                    Place {
+                    SelectRoot::Having | SelectRoot::JoinOn => Place {
                         in_qual: true,
                         ..place
                     },
-                ));
-            }
-            roots.extend(select.select_list.iter().map(|item| (&item.expr, place)));
-            for key in &select.order_by {
-                roots.push((&key.expr, place));
-            }
-            for item in &select.from {
-                for join in &item.joins {
-                    if let Some(on) = &join.on {
-                        roots.push((
-                            on,
-                            Place {
-                                in_qual: true,
-                                ..place
-                            },
-                        ));
-                    }
-                    roots.extend(join.using.iter().map(|comparison| (comparison, place)));
-                }
-            }
+                    SelectRoot::GroupKey
+                    | SelectRoot::Item
+                    | SelectRoot::OrderKey
+                    | SelectRoot::Using => place,
+                };
+                roots.push((expr, at));
+            });
         }
         SetExpr::Values(values) => {
             for row in &values.rows {

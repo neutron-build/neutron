@@ -1834,11 +1834,19 @@ fn t_bind_surface() {
     // position or by an output column's name is the select item's expression,
     // bound once, and the select list takes that binding. The range table
     // holds one entry per FROM item (at the card's tip: `t`, `u`, `u`, the
-    // second `u` read by nothing), the group expression and the select list's
-    // item are the same expression, and the copy's column references of the
-    // item's own expression are the select list's, as they were when the
-    // select list bound the item itself. The tower counts are in
+    // second `u` read by nothing), and the group key and the select list's
+    // item are the one expression (at that tip: two equal copies, the
+    // second's column references the select list's). The tower counts are in
     // `t_bind_cost_counts`.
+    //
+    // Card C-2l (verdict C-2i's ESCALATE E1: each grouped level of a tower
+    // of nested grouped queries held the level below twice, as the group key
+    // and as the select list's item): the group key is that select item
+    // itself, a reference to it by its place in the select list, and no
+    // second copy of its expression. The statement holds one expression,
+    // bound once in GROUP BY's clause, and the walks read it once, at the
+    // group key's place. At C-2i's tip `column_refs()` listed the column
+    // twice.
     {
         let s = support::bind(
             &c,
@@ -1851,44 +1859,49 @@ fn t_bind_surface() {
         let nucleus_sql::SetExpr::Select(select) = &s.query.as_ref().unwrap().body else {
             panic!("not one SELECT");
         };
+        let [key] = select.group_by.as_slice() else {
+            panic!("one GROUP BY item");
+        };
+        assert_eq!(
+            select.group_key(key),
+            Some(&select.select_list[0].expr),
+            "the group key is the select list's item, by reference"
+        );
         assert!(
-            select.group_by[0].same_as(&select.select_list[0].expr),
-            "the group expression is the select list's item"
+            matches!(
+                key,
+                nucleus_sql::GroupKey::SelectItem { item: 0, ty } if ty.oid == nucleus_sql::types::INT4
+            ),
+            "a reference to item 0, grouped by as bound: {key:?}"
         );
         assert_eq!(
             support::outputs(&s),
             vec![("a".to_owned(), "integer".to_owned())],
             "the output column is the select list's"
         );
-        // Both read the one `u` entry: the group expression's reference and
-        // the select list's copy, each the subquery's own select list, whose
-        // clause is the select list's in both (GROUP BY's binding first, as
-        // the statement is walked).
+        // The one `u` entry is read once, by the subquery's own select list,
+        // whose clause the reference keeps.
         let select_list = nucleus_sql::Clause::SelectList;
         assert_eq!(
             s.column_refs(),
-            vec![
-                (1, 1, "a".to_owned(), select_list),
-                (1, 1, "a".to_owned(), select_list)
-            ],
-            "one entry, read twice"
+            vec![(1, 1, "a".to_owned(), select_list)],
+            "one entry, read once"
         );
     }
-    for sql in [
-        "SELECT a + 1 AS x FROM t GROUP BY x",
-        "SELECT v FROM tv GROUP BY 1",
+    // The key's expression being a column of the level, the statement holds
+    // one reference, in GROUP BY's clause, where it was bound once (at
+    // C-2i's tip: one in GROUP BY's clause and one in the select list's).
+    for (sql, rte, attno, name) in [
+        ("SELECT a + 1 AS x FROM t GROUP BY x", 0usize, 1u16, "a"),
+        ("SELECT v FROM tv GROUP BY 1", 0, 1, "v"),
     ] {
         let s = support::bind(&c, "postgres", DEFAULT_PATH, sql).unwrap();
         let refs = s.column_refs();
-        for clause in [
-            nucleus_sql::Clause::GroupBy,
-            nucleus_sql::Clause::SelectList,
-        ] {
-            assert!(
-                refs.iter().any(|(_, _, _, bound_in)| *bound_in == clause),
-                "{sql}: no reference bound in {clause:?}, found {refs:?}"
-            );
-        }
+        assert_eq!(
+            refs,
+            vec![(rte, attno, name.to_owned(), nucleus_sql::Clause::GroupBy)],
+            "{sql}: one reference, in GROUP BY's clause"
+        );
     }
     let s = support::bind(
         &c,
