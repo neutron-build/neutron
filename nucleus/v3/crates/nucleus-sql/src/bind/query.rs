@@ -36,8 +36,8 @@ use crate::catalog::{PgType, RelationKind};
 use crate::error::BindError;
 use crate::statement::{
     BoundQuery, BoundSelect, BoundValues, CastHead, CastMethod, Clause, CoercionContext, Expr,
-    FromItem, Head, Join, JoinKind, LockMode, NonBlock, OutputColumn, RowLock, RteColumn, RteKind,
-    SelectItem as BoundItem, SetExpr, SetOp, SortKey, UsingColumn, UsingCopy,
+    FromItem, GroupKey, Head, Join, JoinKind, LockMode, NonBlock, OutputColumn, RowLock, RteColumn,
+    RteKind, SelectItem as BoundItem, SetExpr, SetOp, SortKey, UsingColumn, UsingCopy,
 };
 use crate::types;
 
@@ -83,6 +83,17 @@ pub(crate) fn set_outputs(body: &SetExpr) -> &[OutputColumn] {
 
 /// A select list as written: each item's expression and alias.
 type AstItems<'a> = Vec<(Option<&'a AExpr>, Option<&'a Ident>)>;
+
+/// How a GROUP BY item bound (§2.6; card C-2l): a select item's expression,
+/// by position or by an output column's name, which is that select item
+/// itself, bound once and kept for the select list by
+/// [`Binder::bind_shared_item`]; or an expression of GROUP BY's own.
+enum GroupByBinding {
+    /// The select item at this index of the select list as written.
+    Item(usize),
+    /// An expression bound in GROUP BY's clause.
+    Own(Expr),
+}
 
 pub(crate) fn ast_items_public(projection: &[SelectItem]) -> AstItems<'_> {
     projection
@@ -1089,7 +1100,13 @@ impl Binder<'_> {
         // and the card's tip the select list bound it a second time, so a
         // tower of `(SELECT … GROUP BY 1)` doubled the range table and the
         // record at each level, 512 entries at depth 8. `shared` holds, by a
-        // select item's index, the binding GROUP BY made of it.
+        // select item's index, the binding GROUP BY made of it. The item is
+        // then the group key itself: `group_by` holds a reference to it, by
+        // its place in the select list, and no second copy of the binding
+        // (card C-2l). The copy made each grouped level of such a tower hold
+        // the level below twice, 2^depth nodes of a statement linear in its
+        // text (917,498 at depth 16, 14,680,058 at depth 20: verdict C-2i's
+        // ESCALATE E1), and every walk over the statement walked them all.
         let group_by_exprs: &[AExpr] = match &select.group_by {
             GroupByExpr::Expressions(exprs, _) => exprs,
             GroupByExpr::All(_) => &[],
@@ -1098,11 +1115,31 @@ impl Binder<'_> {
         let mut group_by = Vec::new();
         let mut group_columns = Vec::new();
         for expr in group_by_exprs {
-            let bound = self.bind_group_by(expr, &written, &mut shared)?;
-            if let Head::Column { rte, attno, .. } = &bound.head {
-                group_columns.push((*rte, *attno));
+            match self.bind_group_by(expr, &written, &mut shared)? {
+                GroupByBinding::Item(index) => {
+                    // The one binding, which the select list keeps: it is
+                    // always there once `bind_shared_item` answers, and it is
+                    // read for the grouping column and for the type the level
+                    // groups by, as bound (a later coercion of the output
+                    // stands above it, §3.6, §3.8; card C-2l).
+                    let bound = shared.get(index).and_then(Option::as_ref);
+                    // A plain column, which the item's expression may be, is
+                    // a grouping column, as an `Expr` key's plain column is.
+                    if let Some(Head::Column { rte, attno, .. }) = bound.map(|bound| &bound.head) {
+                        group_columns.push((*rte, *attno));
+                    }
+                    // The projection's index, until the select list places it,
+                    // and the type the level groups by, as bound.
+                    let ty = bound.map_or_else(crate::types::unknown, |bound| bound.ty);
+                    group_by.push(GroupKey::SelectItem { item: index, ty });
+                }
+                GroupByBinding::Own(bound) => {
+                    if let Head::Column { rte, attno, .. } = &bound.head {
+                        group_columns.push((*rte, *attno));
+                    }
+                    group_by.push(GroupKey::Expr(bound));
+                }
             }
-            group_by.push(bound);
         }
         // HAVING.
         let having = match &select.having {
@@ -1117,23 +1154,34 @@ impl Binder<'_> {
         let mut select_list = Vec::new();
         let mut outputs = Vec::new();
         let mut counts = Vec::with_capacity(select.projection.len());
+        // Where each projection's first select-list item lies: an expression
+        // gives one, so a select item GROUP BY bound lies at its own place,
+        // and a wildcard's columns shift the places of the projections after it.
+        let mut places = vec![0usize; written.len()];
         for (index, (item, (expr, alias))) in select.projection.iter().zip(&written).enumerate() {
             let before = outputs.len();
-            // An item GROUP BY bound: the select list takes that binding, the
-            // column references of the item's own expression being the select
-            // list's, as when it bound the item itself. An unknown is resolved
-            // already, as the select list resolves one (§3.3), so one
-            // expression is the group key and the output. An item with no
-            // such binding, a wildcard included, binds here.
+            places[index] = select_list.len();
+            // An item GROUP BY bound: the select list keeps the one binding,
+            // in GROUP BY's clause, and its column references are read there,
+            // where they were bound once. An unknown is resolved already, as
+            // the select list resolves one (§3.3), so one expression is the
+            // group key and the output. An item with no such binding, a
+            // wildcard included, binds here.
             if let Some(bound) = shared[index].take()
                 && let Some(expr) = *expr
             {
-                let bound = output_copy(bound, self.output_clause);
                 self.push_output_item(expr, *alias, bound, &mut select_list, &mut outputs)?;
             } else {
                 self.bind_select_item(item, *expr, *alias, &mut select_list, &mut outputs)?;
             }
             counts.push(outputs.len() - before);
+        }
+        // Each reference to a select item's expression is to that item's
+        // place in the select list, now that it is known (card C-2l).
+        for key in &mut group_by {
+            if let GroupKey::SelectItem { item, .. } = key {
+                *item = places[*item];
+            }
         }
         let distinct = matches!(select.distinct, Some(Distinct::Distinct));
         // An unknown literal of the select list keeps `?column?` in a grouped
@@ -1165,14 +1213,34 @@ impl Binder<'_> {
         // column of the level outside every aggregate is ungrouped.
         let grouped = !group_by.is_empty() || having.is_some() || self.levels[level].has_aggregate;
         if grouped {
-            for item in &select_list {
-                self.check_ungrouped(&item.expr, level, &group_by, &group_columns)?;
+            // The group keys' expressions: a select item's is the item's own.
+            // They borrow these two lists, never the binder's own state.
+            let keys: Vec<&Expr> = group_by
+                .iter()
+                .filter_map(|key| match key {
+                    GroupKey::SelectItem { item, .. } => {
+                        select_list.get(*item).map(|entry| &entry.expr)
+                    }
+                    GroupKey::Expr(expr) => Some(expr),
+                })
+                .collect();
+            for (item, entry) in select_list.iter().enumerate() {
+                // A select item a group key refers to is that key: equal to
+                // it by identity, so nothing in it is ungrouped, and it is
+                // not walked against it (card C-2l: the walk compared two
+                // deep copies, the whole level below, at every grouped level).
+                let is_key = group_by
+                    .iter()
+                    .any(|key| matches!(key, GroupKey::SelectItem { item: at, .. } if *at == item));
+                if !is_key {
+                    self.check_ungrouped(&entry.expr, level, &keys, &group_columns)?;
+                }
             }
             if let Some(having) = &having {
-                self.check_ungrouped(having, level, &group_by, &group_columns)?;
+                self.check_ungrouped(having, level, &keys, &group_columns)?;
             }
             for key in &order_by {
-                self.check_ungrouped(&key.expr, level, &group_by, &group_columns)?;
+                self.check_ungrouped(&key.expr, level, &keys, &group_columns)?;
             }
         }
         let has_aggregate = self.levels[level].has_aggregate;
@@ -1204,13 +1272,14 @@ impl Binder<'_> {
     /// output column's name; an integer an output column's position. An item
     /// that is a select item's expression is bound once, for the group clause
     /// and the select list ([`Binder::bind_shared_item`]; card C-2i,
-    /// follow-up C-2i-F2).
+    /// follow-up C-2i-F2), and is then that item ([`GroupKey::SelectItem`];
+    /// card C-2l). Anything else is an expression of GROUP BY's own.
     fn bind_group_by(
         &mut self,
         expr: &AExpr,
         written: &AstItems<'_>,
         shared: &mut [Option<Expr>],
-    ) -> Result<Expr, BindError> {
+    ) -> Result<GroupByBinding, BindError> {
         if let Some(position) = number_position(expr) {
             // A number that is not an int4 is no position of GROUP BY either:
             // its 42601 names GROUP BY.
@@ -1227,14 +1296,16 @@ impl Binder<'_> {
             }
             .and_then(|index| written.get(index).map(|ast| (index, ast.0)));
             return match item {
-                Some((index, Some(target))) => self.bind_shared_item(target, index, shared),
+                Some((index, Some(target))) => self
+                    .bind_shared_item(target, index, shared)
+                    .map(|()| GroupByBinding::Item(index)),
                 _ => Err(BindError::GroupByPosition(position)),
             };
         }
         if let AExpr::Identifier(id) = expr {
             // The input column first.
             match self.resolve_column(std::slice::from_ref(id), Clause::GroupBy) {
-                Ok(found) => return Ok(found),
+                Ok(found) => return Ok(GroupByBinding::Own(found)),
                 Err(BindError::ColumnNotFound { .. }) => {}
                 Err(other) => return Err(other),
             }
@@ -1264,7 +1335,9 @@ impl Binder<'_> {
                 }
             }
             return match found.and_then(|index| written[index].0.map(|target| (index, target))) {
-                Some((index, target)) => self.bind_shared_item(target, index, shared),
+                Some((index, target)) => self
+                    .bind_shared_item(target, index, shared)
+                    .map(|()| GroupByBinding::Item(index)),
                 None => Err(BindError::ColumnNotFound {
                     column: name,
                     unreachable: None,
@@ -1275,6 +1348,7 @@ impl Binder<'_> {
             return Err(BindError::NonIntegerGroupBy);
         }
         self.bind_expr(expr, Clause::GroupBy)
+            .map(GroupByBinding::Own)
     }
 
     /// A select item's expression as a GROUP BY item takes it (§2.6; card
@@ -1284,26 +1358,25 @@ impl Binder<'_> {
     /// clause is the targetlist entry's expression, one expression for the
     /// group key and the output column. The binding is kept in `shared` at
     /// the item's `index` for the select list, which binds nothing of it
-    /// again; a second GROUP BY item naming the same select item takes the
-    /// binding kept.
+    /// again and keeps it as its item; the group key is then that item, by
+    /// reference, and a second GROUP BY item naming the same select item
+    /// refers to it too (card C-2l: no copy is made here).
     fn bind_shared_item(
         &mut self,
         target: &AExpr,
         index: usize,
         shared: &mut [Option<Expr>],
-    ) -> Result<Expr, BindError> {
-        if let Some(bound) = shared.get_mut(index)
-            && let Some(bound) = bound
-        {
-            return Ok(bound.clone());
+    ) -> Result<(), BindError> {
+        if shared.get(index).is_some_and(|bound| bound.is_some()) {
+            return Ok(());
         }
         let bound = self.bind_expr(target, Clause::GroupBy)?;
         let bound = self.resolve_output(bound)?;
         // GROUP BY's items are the select list's items: `index` is one of them.
         if let Some(slot) = shared.get_mut(index) {
-            *slot = Some(bound.clone());
+            *slot = Some(bound);
         }
-        Ok(bound)
+        Ok(())
     }
 
     /// One ORDER BY item of one SELECT (§2.6): an output column's position;
@@ -2662,10 +2735,13 @@ impl Binder<'_> {
 
     /// §2.6's grouping check of one expression of a grouped level: a column
     /// of the level outside every aggregate of it must be a grouping column
-    /// or lie inside an expression equal to a GROUP BY expression. For it a
-    /// reference to a join's merged column (card C-2k, D-1) is its expansion,
-    /// the expression that merged column reads, as PG17 flattens a join
-    /// variable before it compares (verdict C-2k, R1): an expression is a
+    /// or lie inside an expression equal to a GROUP BY expression. `keys` are
+    /// the group keys' expressions, a select item's being that item's own
+    /// expression; the select item a key refers to is not checked, and every
+    /// other expression is compared with each key by [`Binder::is_grouped`].
+    /// For it a reference to a join's merged column (card C-2k, D-1) is its
+    /// expansion, the expression that merged column reads, as PG17 flattens a
+    /// join variable before it compares (verdict C-2k, R1): an expression is a
     /// GROUP BY expression when the two are the same with a reference on
     /// either side read so ([`Binder::grouped_same`]), and a reference met
     /// outside any grouping expression is walked on through, node by node as
@@ -2677,7 +2753,7 @@ impl Binder<'_> {
         &mut self,
         expr: &Expr,
         level: usize,
-        group_by: &[Expr],
+        keys: &[&Expr],
         group_columns: &[(usize, u16)],
     ) -> Result<(), BindError> {
         // What is met next: a node of the expression under check, or a node of
@@ -2707,7 +2783,7 @@ impl Binder<'_> {
                 Task::Node(node) => *node,
                 Task::Part(part) => part.as_ref(),
             };
-            if self.is_grouped(node, group_by)? {
+            if self.is_grouped(node, keys)? {
                 continue;
             }
             if let Head::Func(head) = &node.head
@@ -2771,11 +2847,11 @@ impl Binder<'_> {
     }
 
     /// Whether `node` is a GROUP BY expression for the grouping check
-    /// (§2.6): the same expression as one of `group_by`, a reference to a
-    /// join's merged column on either side read as its expansion
-    /// ([`Binder::grouped_same`]; verdict C-2k, R1).
-    fn is_grouped(&mut self, node: &Expr, group_by: &[Expr]) -> Result<bool, BindError> {
-        for key in group_by {
+    /// (§2.6): the same expression as one of `keys`, the group keys'
+    /// expressions, a reference to a join's merged column on either side
+    /// read as its expansion ([`Binder::grouped_same`]; verdict C-2k, R1).
+    fn is_grouped(&mut self, node: &Expr, keys: &[&Expr]) -> Result<bool, BindError> {
+        for key in keys {
             if self.grouped_same(node, key)? {
                 return Ok(true);
             }
@@ -2949,27 +3025,6 @@ impl Binder<'_> {
         }
         Ok(args)
     }
-}
-
-/// The select list's copy of an expression GROUP BY bound (card C-2i,
-/// follow-up C-2i-F2): the column references of the expression's own nodes
-/// are the select list's, as they were when the select list bound the item
-/// itself, and read as `clause`. A subquery's own expressions keep theirs,
-/// which are theirs whatever bound the expression around them: a WHERE is a
-/// WHERE in GROUP BY's binding as in the select list's. By iteration over
-/// one stack (B6).
-fn output_copy(mut bound: Expr, clause: Clause) -> Expr {
-    let mut stack = vec![&mut bound];
-    while let Some(node) = stack.pop() {
-        if let Head::Column {
-            clause: bound_in, ..
-        } = &mut node.head
-        {
-            *bound_in = clause;
-        }
-        stack.extend(node.args.iter_mut());
-    }
-    bound
 }
 
 /// A wildcard's extra options (§4 refuses them).

@@ -53,7 +53,11 @@
 //! subquery of an UPDATE … FROM, which run on 17.11, the C-2i gate's
 //! `pg/g2i.out` H15 and H06); and the equality of a GROUP BY item by position
 //! over an unknown literal, text after §3.3's resolution (follow-up C-2i-F2;
-//! PG17 `addTargetToGroupList`, code reading, not run).
+//! PG17 `addTargetToGroupList`: observed, the C-2i re-gate's
+//! `~/.cache/nv3-review/regate-C-2i/pg/r2i.out` GU1 and GU1t make the key
+//! text). That denial too is the doc's rule (§5.1, §8 O-8), stricter than
+//! 17.11, which runs the statement with `texteq` revoked (the same re-gate's
+//! `pg/r2i2.out` Q1; card C-2l, verdict C-2i's NIT 1).
 //!
 //! Card C-2j (the rest of draft 4's §5.2 pairs; a tests-only card after
 //! C-2h and C-2i): every statement of §5.2's bullets that those cards left
@@ -409,6 +413,16 @@ const NUMERIC_EQ_REVOKED: &[Change] = &[revoked("numeric_eq", &[NUMERIC, NUMERIC
 const ARRAY_EQ_REVOKED: &[Change] = &[revoked("array_eq", &[ANYARRAY, ANYARRAY])];
 /// EXECUTE on `int8eq(int8, int8)` revoked from PUBLIC.
 const INT8EQ_REVOKED: &[Change] = &[revoked("int8eq", &[INT8, INT8])];
+/// `r2` with INSERT on `t` and EXECUTE on `int4eq(int4, int4)` revoked from
+/// PUBLIC (card C-2l: an INSERT's source grouped by position).
+const R2_INSERT_ON_T_INT4EQ_REVOKED: &[Change] = &[
+    Change::GrantRelation {
+        role: "r2",
+        relation: "t",
+        privilege: Privilege::Insert,
+    },
+    revoked("int4eq", &[INT4, INT4]),
+];
 /// EXECUTE on `byteaeq(bytea, bytea)` revoked from PUBLIC.
 const BYTEAEQ_REVOKED: &[Change] = &[revoked("byteaeq", &[BYTEA, BYTEA])];
 /// EXECUTE on `float8eq(float8, float8)` revoked from PUBLIC.
@@ -2843,9 +2857,13 @@ fn t_priv_check() {
         // position is the select item's expression, bound once, and an
         // unknown one is resolved to text (§3.3), so the group key's equality
         // is text's (§5.1), as 17.11's is (PG17 `addTargetToGroupList` makes
-        // an UNKNOWN targetlist entry TEXT: code reading, not run). At the
+        // an UNKNOWN targetlist entry TEXT: observed, the C-2i re-gate's
+        // `~/.cache/nv3-review/regate-C-2i/pg/r2i.out` GU1 and GU1t). At the
         // base and the card's tip the group key stayed unknown here, nothing
-        // was recorded and the check passed.
+        // was recorded and the check passed. 17.11 runs the statement with
+        // `texteq` revoked, dropping the constant key in planning; the denial
+        // here is the doc's rule (§5.1, §8 O-8), stricter than 17.11 (the
+        // same re-gate's `pg/r2i2.out` Q1; card C-2l, verdict C-2i's NIT 1).
         Case {
             before: TEXTEQ_REVOKED,
             ..case(
@@ -2964,6 +2982,42 @@ fn t_priv_check() {
         Case {
             before: NUMERIC_EQ_REVOKED,
             ..case("Q-1 UNION int4, numeric", "r2", "SELECT i FROM tv UNION SELECT n FROM tv", denied("function", "numeric_eq"))
+        },
+        // Card C-2l (PG 17.11, the pinned image: the E1 fix drafter's
+        // `~/.cache/nv3-review/c2i-e1-fix/pg/e1fix.out` X-08 and X-14,
+        // `e1fix2.out` Y-01 and Y-03): a leaf of a set operation, or an
+        // INSERT's source, grouped by position groups by its output column
+        // as bound, and the coercion to the common type or to the target's
+        // type stands above it. The record holds the leaf's equality, of the
+        // type the key was bound with, beside the step's: a reference that
+        // followed the coerced select item would hold `int8eq` alone, and
+        // the first and third rows would run.
+        Case {
+            before: INT4EQ_REVOKED,
+            ..case(
+                "C-2l UNION leaf grouped by 1, int4eq",
+                "r2",
+                "SELECT i FROM tv GROUP BY 1 UNION SELECT c FROM t",
+                denied("function", "int4eq"),
+            )
+        },
+        Case {
+            before: INT8EQ_REVOKED,
+            ..case(
+                "C-2l UNION leaf grouped by 1, int8eq",
+                "r2",
+                "SELECT i FROM tv GROUP BY 1 UNION SELECT c FROM t",
+                denied("function", "int8eq"),
+            )
+        },
+        Case {
+            before: R2_INSERT_ON_T_INT4EQ_REVOKED,
+            ..case(
+                "C-2l INSERT source grouped by 1, int4eq",
+                "r2",
+                "INSERT INTO t(c) SELECT i FROM tv GROUP BY 1",
+                denied("function", "int4eq"),
+            )
         },
         Case {
             before: ARRAY_EQ_REVOKED,

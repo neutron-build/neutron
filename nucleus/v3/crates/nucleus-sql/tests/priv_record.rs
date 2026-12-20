@@ -1635,7 +1635,12 @@ fn t_priv_record() {
         // held `u` twice, the second entry read by nothing; and the group key
         // of an unknown select item was unknown, so no equality was recorded
         // where §5.1 gives the item's, text after §3.3's resolution (PG17
-        // `addTargetToGroupList`, code reading, not run).
+        // `addTargetToGroupList`: observed, the C-2i re-gate's
+        // `~/.cache/nv3-review/regate-C-2i/pg/r2i.out` GU1 and GU1t make the
+        // key text). 17.11 runs the statement with `texteq` revoked, its
+        // planner dropping the constant key; the equality recorded here is
+        // the doc's rule (§5.1, §8 O-8), stricter than 17.11 (the same
+        // re-gate's `pg/r2i2.out` Q1; card C-2l, verdict C-2i's NIT 1).
         (
             "SELECT (SELECT a FROM u LIMIT 1) FROM t GROUP BY 1",
             &[
@@ -1648,6 +1653,39 @@ fn t_priv_record() {
             "SELECT 'y' FROM t GROUP BY 1",
             &[("t", Some(&[]), None, None, false)],
             rec(&[], &[TEXTEQ], &[]),
+        ),
+        // Card C-2l (PG 17.11, the pinned image: the E1 fix drafter's
+        // `~/.cache/nv3-review/c2i-e1-fix/pg/e1fix.out` X-08, X-11 and X-14,
+        // `e1fix2.out` Y-01 and Y-03): a leaf of a set operation or an
+        // INSERT's source, grouped by position, groups by its output column
+        // as bound; the coercion stands above it. The record holds the leaf's
+        // equality, of the type the group key was bound with, then the
+        // step's (`int4eq`, `int8eq`); the cast's function is the walk's. A
+        // group key that followed the coerced select item would hold `int8eq`
+        // alone.
+        (
+            "SELECT i FROM tv GROUP BY 1 UNION SELECT c FROM t",
+            &[
+                ("tv", Some(&[3]), None, None, false),
+                ("t", Some(&[3]), None, None, false),
+            ],
+            rec(&[INT8], &[INT4EQ, INT8EQ], &[]),
+        ),
+        (
+            "INSERT INTO t(c) SELECT i FROM tv GROUP BY 1",
+            &[
+                ("t", None, Some(&[3]), None, false),
+                ("tv", Some(&[3]), None, None, false),
+            ],
+            rec(&[INT8], &[INT4EQ], &[]),
+        ),
+        // Card C-2l (D-3): the select item a group key refers to is walked
+        // once, at the group key's place, before HAVING, as the key's copy
+        // was at C-2i's tip; so the record's order of first use is the tip's.
+        (
+            "SELECT a + 1 AS x FROM t GROUP BY 1 HAVING count(*) > 0",
+            &[("t", Some(&[1]), None, None, false)],
+            rec(&[INT4PL, INT84GT, COUNT], &[INT4EQ], C_INT4_INT8),
         ),
         // Card C-2d, follow-up C-2c-F1 (verdict C-2c's N pairs; PG 17.11,
         // the gate's `pg/c2c.out`): the ON condition and the USING

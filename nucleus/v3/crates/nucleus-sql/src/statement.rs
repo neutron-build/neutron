@@ -28,7 +28,11 @@
 //! typmod, −1 when none, and every coercion is a cast node. And **B6** for
 //! the walks this crate makes of a bound statement: dropping one follows a
 //! chain by iteration ([`Expr`]'s `Drop`), and so do the visitor and the
-//! equality the binder uses for GROUP BY and DISTINCT.
+//! equality the binder uses for GROUP BY and DISTINCT. And **a group key
+//! that is a select item's expression is a reference to that item**
+//! ([`GroupKey`]), never a copy of its node (§2.6), so that a tower of
+//! nested grouped queries binds to nodes linear in its depth and every walk
+//! over it is too (card C-2l).
 
 use crate::catalog::{CatalogId, PgType, RelationKind, SchemaId};
 use crate::error::Notice;
@@ -735,6 +739,47 @@ pub struct Join {
     pub using: Vec<Expr>,
 }
 
+/// One GROUP BY item of a bound SELECT (§2.6).
+///
+/// A GROUP BY item that is a select item's expression, by position or by an
+/// output column's name, is that select item: the group key is a reference
+/// to it, by its index in the select list, and not a second copy of its
+/// expression. PG17's group clause shares the targetlist entry
+/// (`findTargetlistEntrySQL92` gives it and transforms nothing again), so
+/// one expression is the group key and the output column. The binder binds
+/// such an item once, in GROUP BY's own clause (card C-2i, follow-up
+/// C-2i-F2), and the select list keeps that binding (card C-2l). A copy
+/// instead made each grouped level of a tower of nested grouped queries hold
+/// the level below it twice, so a bound statement grew as 2^depth in nodes,
+/// in the walks over it and in memory, from a statement linear in its text
+/// (verdict C-2i's ESCALATE E1: 917,498 nodes at depth 16, 14,680,058 at
+/// depth 20). With the reference the statement holds each level once, and
+/// every walk over it, `privileges::record`'s included, is linear in the
+/// statement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GroupKey {
+    /// The select item at `item` of [`BoundSelect::select_list`]: the group
+    /// key and the output column are one expression, read by the walks once,
+    /// at the group key's place. `ty` is the type the item's expression had
+    /// when GROUP BY bound it: the type the level groups by, whose equality
+    /// the record holds (§5.1). It is kept because a query's outputs are
+    /// coerced after they are bound, to a set operation's common types (§3.6)
+    /// or an INSERT's target columns (§3.8), and the level still groups by
+    /// the expression as bound: PG17's leaf groups by its own output column
+    /// and the coercion stands above it, so 17.11 checks the leaf's
+    /// `int4eq` for `SELECT i FROM tv GROUP BY 1 UNION SELECT c FROM t` and
+    /// the step's `int8eq` besides.
+    SelectItem {
+        /// The select item's index.
+        item: usize,
+        /// The type of the item's expression as GROUP BY bound it.
+        ty: PgType,
+    },
+    /// An expression of GROUP BY's own: an input column's reference, or
+    /// another expression that is no select item's.
+    Expr(Expr),
+}
+
 /// A bound SELECT: one query level.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BoundSelect {
@@ -742,13 +787,17 @@ pub struct BoundSelect {
     pub from: Vec<FromItem>,
     /// The WHERE clause, coerced to boolean.
     pub where_clause: Option<Expr>,
-    /// The GROUP BY expressions.
-    pub group_by: Vec<Expr>,
-    /// The entry and attribute number of each GROUP BY expression that is a
-    /// column reference, as its `Head::Column` carries them: a plain column's,
-    /// or a reference to a join's merged column's (card C-2k, D-1; verdict
-    /// C-2k, R1). A reference's entry groups no plain column by itself: the
-    /// grouping check equates the reference with its expansion.
+    /// The GROUP BY items (§2.6): a select item's expression as a reference
+    /// to that item, any other as an expression ([`GroupKey`]).
+    pub group_by: Vec<GroupKey>,
+    /// The entry and attribute number of each group key's expression that is
+    /// a column reference, as its `Head::Column` carries them: a plain
+    /// column's, or a reference to a join's merged column's (card C-2k, D-1;
+    /// verdict C-2k, R1). A reference's entry groups no plain column by
+    /// itself: the grouping check equates the reference with its expansion.
+    /// A key that refers to a select item ([`GroupKey::SelectItem`]) holds no
+    /// `Head::Column` itself: its entry is read off the item's expression
+    /// (card C-2l).
     pub group_columns: Vec<(usize, u16)>,
     /// The HAVING clause, coerced to boolean.
     pub having: Option<Expr>,
@@ -996,23 +1045,7 @@ pub(crate) fn push_query_roots<'a>(query: &'a BoundQuery, roots: &mut Vec<&'a Ex
 fn push_set_roots<'a>(body: &'a SetExpr, roots: &mut Vec<&'a Expr>) {
     match body {
         SetExpr::Select(select) => {
-            if let Some(expr) = &select.where_clause {
-                roots.push(expr);
-            }
-            roots.extend(select.group_by.iter());
-            if let Some(expr) = &select.having {
-                roots.push(expr);
-            }
-            roots.extend(select.select_list.iter().map(|item| &item.expr));
-            roots.extend(select.order_by.iter().map(|key| &key.expr));
-            for item in &select.from {
-                for join in &item.joins {
-                    if let Some(on) = &join.on {
-                        roots.push(on);
-                    }
-                    roots.extend(join.using.iter());
-                }
-            }
+            for_each_select_root(select, &mut |_, expr| roots.push(expr));
         }
         SetExpr::Values(values) => {
             for row in &values.rows {
@@ -1024,6 +1057,113 @@ fn push_set_roots<'a>(body: &'a SetExpr, roots: &mut Vec<&'a Expr>) {
             push_set_roots(first, roots);
             for step in rest {
                 push_set_roots(&step.right, roots);
+            }
+        }
+    }
+}
+
+/// Where a root of a SELECT's own clauses stands in its level: what decides
+/// the place the privilege record's walk gives it (card C-2l: the one order
+/// of a SELECT's roots, shared by the crate's walks).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SelectRoot {
+    /// The WHERE clause.
+    Where,
+    /// A GROUP BY item.
+    GroupKey,
+    /// The HAVING clause.
+    Having,
+    /// A select-list item that no GROUP BY item refers to.
+    Item,
+    /// An ORDER BY item of the level.
+    OrderKey,
+    /// A join's ON condition.
+    JoinOn,
+    /// A USING or NATURAL join's comparison.
+    Using,
+}
+
+impl BoundSelect {
+    /// The expression of a group key: the select item's for a reference,
+    /// the key's own otherwise. `None` for a reference past the select list,
+    /// which no bound statement holds: every walk skips such a key. The key is
+    /// of `self`'s `group_by`, so the expression lives as long as either.
+    pub fn group_key<'a>(&'a self, key: &'a GroupKey) -> Option<&'a Expr> {
+        match key {
+            GroupKey::SelectItem { item, .. } => self.select_list.get(*item).map(|item| &item.expr),
+            GroupKey::Expr(expr) => Some(expr),
+        }
+    }
+
+    /// The group keys' expressions, in GROUP BY's order: each key's as
+    /// [`BoundSelect::group_key`] gives it.
+    pub fn group_keys(&self) -> impl Iterator<Item = &Expr> {
+        self.group_by.iter().filter_map(|key| self.group_key(key))
+    }
+
+    /// Whether a GROUP BY item is the select item at `item` of the select
+    /// list, so that the item is the group key itself.
+    pub fn is_group_key(&self, item: usize) -> bool {
+        self.group_by
+            .iter()
+            .any(|key| matches!(key, GroupKey::SelectItem { item: at, .. } if *at == item))
+    }
+}
+
+/// Visit every expression root that is directly in a SELECT (not in a
+/// subquery of an expression: the visitor descends into those), each once,
+/// in the order the walks make: WHERE, GROUP BY, HAVING, the select list,
+/// the level's ORDER BY, then each join's ON condition and USING
+/// comparisons. A select item a GROUP BY item refers to
+/// ([`GroupKey::SelectItem`]) is one expression, the group key: it is
+/// visited once, at the group key's place, where the binder bound it (at the
+/// first key that names it, when two do), and not again as a select-list
+/// item. So every node of a bound statement is one of exactly one root, and
+/// the record's walk (§5.1's order of first use) meets each function where it
+/// met the first of the two copies a group key used to be (card C-2l).
+pub(crate) fn for_each_select_root<'a>(
+    select: &'a BoundSelect,
+    f: &mut dyn FnMut(SelectRoot, &'a Expr),
+) {
+    if let Some(expr) = &select.where_clause {
+        f(SelectRoot::Where, expr);
+    }
+    // The select items the keys refer to, each once, at the first key that
+    // names it.
+    let mut referred = vec![false; select.select_list.len()];
+    for key in &select.group_by {
+        if let GroupKey::SelectItem { item, .. } = key
+            && let Some(seen) = referred.get_mut(*item)
+        {
+            if *seen {
+                continue;
+            }
+            *seen = true;
+        }
+        if let Some(expr) = select.group_key(key) {
+            f(SelectRoot::GroupKey, expr);
+        }
+    }
+    if let Some(expr) = &select.having {
+        f(SelectRoot::Having, expr);
+    }
+    // The select list, an item a key refers to excepted: that one was met
+    // at its key's place above. `referred` is as long as the list.
+    for (item, entry) in select.select_list.iter().enumerate() {
+        if !referred[item] {
+            f(SelectRoot::Item, &entry.expr);
+        }
+    }
+    for key in &select.order_by {
+        f(SelectRoot::OrderKey, &key.expr);
+    }
+    for item in &select.from {
+        for join in &item.joins {
+            if let Some(on) = &join.on {
+                f(SelectRoot::JoinOn, on);
+            }
+            for comparison in &join.using {
+                f(SelectRoot::Using, comparison);
             }
         }
     }

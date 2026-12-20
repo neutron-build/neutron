@@ -1204,8 +1204,10 @@ fn t_bind_surface() {
                 "",
             ),
         ),
-        // The same rule where only the code gives the outcome (PG 17.11,
-        // `check_agg_arguments_walker`: code reading, not run): the walker
+        // The same rule (PG 17.11, `check_agg_arguments_walker`, and the C-2i
+        // re-gate's `~/.cache/nv3-review/regate-C-2i/pg/r2i.out` P5 and P6,
+        // each 42803 there as the two rows below expect; card C-2l, verdict
+        // C-2i's NIT 2): the walker
         // enters a subquery's range table (`query_tree_walker` with
         // `range_table_walker`), so a column a FROM subquery of the
         // arguments' subquery reads places the aggregate; and it descends into
@@ -1236,8 +1238,10 @@ fn t_bind_surface() {
         // outside the written one and no column of the arguments is of a level
         // inside its own. N1, where `u.a` is, binds: among the `run` calls
         // below. The last is N1's shape with `t.b` beside it: the inner
-        // aggregate is the outer level's, so the outer level is grouped (code
-        // reading, not run).
+        // aggregate is the outer level's, so the outer level is grouped (PG
+        // 17.11, the C-2i re-gate's
+        // `~/.cache/nv3-review/regate-C-2i/pg/r2i.out` N17: 42803 `t.b`, as
+        // the row expects; card C-2l, verdict C-2i's NIT 2).
         (
             "SELECT (SELECT count(t.a + max(u.a)) FROM u) FROM t",
             Expect::Err("42803", "aggregate function calls cannot be nested", "", ""),
@@ -1262,6 +1266,19 @@ fn t_bind_surface() {
                 "",
                 "",
             ),
+        ),
+        // Follow-up C-2i-F7 (verdict C-2i's Mutants, the survivor OWN2-A: the
+        // outermost nested aggregate kept, not the innermost, uncaught there;
+        // card C-2l): two aggregates nested in either order are each refused
+        // by the innermost one, as the rows above say. PG 17.11: the same
+        // (`~/.cache/nv3-review/regate2-C-2i/pg/g2.out` A1 and A2).
+        (
+            "SELECT (SELECT count(max(t.a) + max(u.a)) FROM u) FROM t",
+            Expect::Err("42803", "aggregate function calls cannot be nested", "", ""),
+        ),
+        (
+            "SELECT (SELECT count(max(u.a) + max(t.a)) FROM u) FROM t",
+            Expect::Err("42803", "aggregate function calls cannot be nested", "", ""),
         ),
         // §2.6, draft 4 (card C-2k): an aggregate fails with 42803 where its level
         // forbids one, RETURNING named as OFFSET is.
@@ -1763,7 +1780,9 @@ fn t_bind_surface() {
         // beside it (P7), and an outer level's aggregate inside an inner
         // one's arguments, over a column of the inner level, is not nested
         // (N1: 42803 at the base and at the card's tip). The last is N1's
-        // shape without the `+` (code reading, not run).
+        // shape without the `+` (PG 17.11, the C-2i re-gate's
+        // `~/.cache/nv3-review/regate-C-2i/pg/r2i.out` N16: it runs, `count`
+        // 1; card C-2l, verdict C-2i's NIT 2).
         (
             "SELECT t.b, (SELECT count(u.a + (SELECT t.a)) FROM u) FROM t",
             Expect::Outputs(&[("b", "text"), ("count", "bigint")]),
@@ -1779,6 +1798,18 @@ fn t_bind_surface() {
         (
             "SELECT (SELECT count(u.a + (SELECT max(t.a))) FROM u) FROM t",
             Expect::Outputs(&[("count", "bigint")]),
+        ),
+        // Follow-up C-2i-F7 (verdict C-2i's Mutants, the survivor OWN-2:
+        // every range-table entry walked in an aggregate's level, not only
+        // those its arguments' subqueries open, uncaught there; card C-2l):
+        // the entries of the outer queries, a FROM subquery's included,
+        // place no aggregate, so only the constant aggregate's own level is
+        // grouped and the statement binds. PG 17.11 runs it, three rows of 2
+        // (`~/.cache/nv3-review/regate2-C-2i/pg/g4.out` OF10); the mutant
+        // refuses it, 42803 `u.a`.
+        (
+            "SELECT (SELECT (SELECT u.a + (SELECT count(1) FROM u u3) FROM u LIMIT 1) FROM u u2 LIMIT 1) FROM (SELECT x.a FROM (SELECT t.a FROM t) x) s",
+            Expect::Outputs(&[("?column?", "bigint")]),
         ),
     ] {
         run(&c, "postgres", DEFAULT_PATH, sql, expected);
@@ -1834,11 +1865,19 @@ fn t_bind_surface() {
     // position or by an output column's name is the select item's expression,
     // bound once, and the select list takes that binding. The range table
     // holds one entry per FROM item (at the card's tip: `t`, `u`, `u`, the
-    // second `u` read by nothing), the group expression and the select list's
-    // item are the same expression, and the copy's column references of the
-    // item's own expression are the select list's, as they were when the
-    // select list bound the item itself. The tower counts are in
-    // `t_bind_cost_counts`.
+    // second `u` read by nothing), and the group key and the select list's
+    // item are the one expression (at that tip: two equal copies, the
+    // second's column references the select list's). The tower counts are in
+    // `t_bind_cost_counts`, and its node counts in `t_bind_cost_nodes`.
+    //
+    // Card C-2l (verdict C-2i's ESCALATE E1: each grouped level of a tower
+    // of nested grouped queries held the level below twice, as the group key
+    // and as the select list's item): the group key is that select item
+    // itself, a reference to it by its place in the select list, and no
+    // second copy of its expression. The statement holds one expression,
+    // bound once in GROUP BY's clause, and the walks read it once, at the
+    // group key's place. At C-2i's tip `column_refs()` listed the column
+    // twice.
     {
         let s = support::bind(
             &c,
@@ -1851,44 +1890,212 @@ fn t_bind_surface() {
         let nucleus_sql::SetExpr::Select(select) = &s.query.as_ref().unwrap().body else {
             panic!("not one SELECT");
         };
+        let [key] = select.group_by.as_slice() else {
+            panic!("one GROUP BY item");
+        };
+        assert_eq!(
+            select.group_key(key),
+            Some(&select.select_list[0].expr),
+            "the group key is the select list's item, by reference"
+        );
         assert!(
-            select.group_by[0].same_as(&select.select_list[0].expr),
-            "the group expression is the select list's item"
+            matches!(
+                key,
+                nucleus_sql::GroupKey::SelectItem { item: 0, ty } if ty.oid == nucleus_sql::types::INT4
+            ),
+            "a reference to item 0, grouped by as bound: {key:?}"
         );
         assert_eq!(
             support::outputs(&s),
             vec![("a".to_owned(), "integer".to_owned())],
             "the output column is the select list's"
         );
-        // Both read the one `u` entry: the group expression's reference and
-        // the select list's copy, each the subquery's own select list, whose
-        // clause is the select list's in both (GROUP BY's binding first, as
-        // the statement is walked).
+        // The one `u` entry is read once, by the subquery's own select list,
+        // whose clause the reference keeps.
+        let select_list = nucleus_sql::Clause::SelectList;
+        assert_eq!(
+            s.column_refs(),
+            vec![(1, 1, "a".to_owned(), select_list)],
+            "one entry, read once"
+        );
+    }
+    // The key's expression being a column of the level, the statement holds
+    // one reference, in GROUP BY's clause, where it was bound once (at
+    // C-2i's tip: one in GROUP BY's clause and one in the select list's).
+    for (sql, rte, attno, name) in [
+        ("SELECT a + 1 AS x FROM t GROUP BY x", 0usize, 1u16, "a"),
+        ("SELECT v FROM tv GROUP BY 1", 0, 1, "v"),
+    ] {
+        let s = support::bind(&c, "postgres", DEFAULT_PATH, sql).unwrap();
+        let refs = s.column_refs();
+        assert_eq!(
+            refs,
+            vec![(rte, attno, name.to_owned(), nucleus_sql::Clause::GroupBy)],
+            "{sql}: one reference, in GROUP BY's clause"
+        );
+    }
+    // A reference is to the select item's place in the select list, which a
+    // wildcard's columns shift: `*` gives the three of `t`, so the item `x`
+    // lies at place 3, not at its projection's index 1 (card C-2l; PG 17.11
+    // runs the statement, `~/.cache/nv3-review/c2i-e1-fix/pg/e1fix.out` X-02).
+    {
+        let s = support::bind(
+            &c,
+            "postgres",
+            DEFAULT_PATH,
+            "SELECT *, 1 AS x FROM t GROUP BY a, b, c, x",
+        )
+        .unwrap();
+        assert_eq!(
+            support::outputs(&s),
+            vec![
+                ("a".to_owned(), "integer".to_owned()),
+                ("b".to_owned(), "text".to_owned()),
+                ("c".to_owned(), "bigint".to_owned()),
+                ("x".to_owned(), "integer".to_owned())
+            ]
+        );
+        let nucleus_sql::SetExpr::Select(select) = &s.query.as_ref().unwrap().body else {
+            panic!("not one SELECT");
+        };
+        let [a, b, c, x] = select.group_by.as_slice() else {
+            panic!("four GROUP BY items");
+        };
+        for (key, attno) in [(a, 1u16), (b, 2), (c, 3)] {
+            assert!(
+                matches!(
+                    key,
+                    nucleus_sql::GroupKey::Expr(expr)
+                        if matches!(&expr.head, nucleus_sql::Head::Column { rte: 0, attno: at, .. } if *at == attno)
+                ),
+                "an input column: {key:?}"
+            );
+        }
+        assert!(
+            matches!(
+                x,
+                nucleus_sql::GroupKey::SelectItem { item: 3, ty } if ty.oid == nucleus_sql::types::INT4
+            ),
+            "the item after the wildcard's three columns, by its place: {x:?}"
+        );
+        assert_eq!(select.select_list.len(), 4);
+        assert!(
+            select.is_group_key(3) && !select.is_group_key(0) && !select.is_group_key(2),
+            "the fourth item alone is a group key"
+        );
+    }
+    // Two GROUP BY items naming one select item both refer to it: the second
+    // binds nothing again, and each is read as a grouping column, as at
+    // C-2i's tip (card C-2l; PG 17.11 runs the statement, the E1 fix
+    // drafter's `~/.cache/nv3-review/c2i-e1-fix/pg/e1fix.out` X-04).
+    {
+        let s = support::bind(
+            &c,
+            "postgres",
+            DEFAULT_PATH,
+            "SELECT a FROM t GROUP BY 1, 1",
+        )
+        .unwrap();
+        let nucleus_sql::SetExpr::Select(select) = &s.query.as_ref().unwrap().body else {
+            panic!("not one SELECT");
+        };
+        assert_eq!(select.group_by.len(), 2, "two GROUP BY items");
+        for key in &select.group_by {
+            assert!(
+                matches!(
+                    key,
+                    nucleus_sql::GroupKey::SelectItem { item: 0, ty } if ty.oid == nucleus_sql::types::INT4
+                ),
+                "both refer to item 0: {key:?}"
+            );
+        }
+        // A grouping column per item, as at C-2i's tip.
+        assert_eq!(select.group_columns, vec![(0, 1), (0, 1)]);
+        assert_eq!(
+            s.column_refs(),
+            vec![(0, 1, "a".to_owned(), nucleus_sql::Clause::GroupBy)],
+            "the column is read once"
+        );
+    }
+    // An item of GROUP BY's own, an input column's reference, stands beside a
+    // reference: it stays an expression, and the select list's own item for
+    // that column is its own binding, as at the base (card C-2l; PG 17.11
+    // runs the statement, the same file's X-05).
+    {
+        let s = support::bind(
+            &c,
+            "postgres",
+            DEFAULT_PATH,
+            "SELECT a, b FROM t GROUP BY 1, b",
+        )
+        .unwrap();
+        let nucleus_sql::SetExpr::Select(select) = &s.query.as_ref().unwrap().body else {
+            panic!("not one SELECT");
+        };
+        let [first, second] = select.group_by.as_slice() else {
+            panic!("two GROUP BY items");
+        };
+        assert!(
+            matches!(
+                first,
+                nucleus_sql::GroupKey::SelectItem { item: 0, ty } if ty.oid == nucleus_sql::types::INT4
+            ),
+            "the first is a reference to item 0: {first:?}"
+        );
+        assert!(
+            matches!(
+                second,
+                nucleus_sql::GroupKey::Expr(expr)
+                    if matches!(&expr.head, nucleus_sql::Head::Column { rte: 0, attno: 2, .. })
+            ),
+            "the second is the input column t.b: {second:?}"
+        );
+        assert_eq!(select.group_columns, vec![(0, 1), (0, 2)]);
+        let group_by = nucleus_sql::Clause::GroupBy;
         let select_list = nucleus_sql::Clause::SelectList;
         assert_eq!(
             s.column_refs(),
             vec![
-                (1, 1, "a".to_owned(), select_list),
-                (1, 1, "a".to_owned(), select_list)
-            ],
-            "one entry, read twice"
+                (0, 1, "a".to_owned(), group_by),
+                (0, 2, "b".to_owned(), group_by),
+                (0, 2, "b".to_owned(), select_list)
+            ]
         );
     }
-    for sql in [
-        "SELECT a + 1 AS x FROM t GROUP BY x",
-        "SELECT v FROM tv GROUP BY 1",
-    ] {
-        let s = support::bind(&c, "postgres", DEFAULT_PATH, sql).unwrap();
-        let refs = s.column_refs();
-        for clause in [
-            nucleus_sql::Clause::GroupBy,
-            nucleus_sql::Clause::SelectList,
-        ] {
+    // Follow-up C-2i-F7 (verdict C-2i's Mutants, the survivor OWN2-B: a
+    // second key on the same select item rebinds it, uncaught there; card
+    // C-2l): both keys are the reference to item 0, and the range table
+    // holds `t` and one `u`, where the mutant's holds a second `u` and the
+    // base's four entries. PG 17.11 runs it
+    // (`~/.cache/nv3-review/regate2-C-2i/pg/g2.out` B1 and `pg/g4.out`, its
+    // "B1 twice the same key").
+    {
+        let s = support::bind(
+            &c,
+            "postgres",
+            DEFAULT_PATH,
+            "SELECT (SELECT a FROM u LIMIT 1) FROM t GROUP BY 1, 1",
+        )
+        .unwrap();
+        assert_eq!(support::rte_names(&s), vec!["t".to_owned(), "u".to_owned()]);
+        assert_eq!(
+            support::outputs(&s),
+            vec![("a".to_owned(), "integer".to_owned())]
+        );
+        let nucleus_sql::SetExpr::Select(select) = &s.query.as_ref().unwrap().body else {
+            panic!("not one SELECT");
+        };
+        assert_eq!(select.group_by.len(), 2, "two GROUP BY items");
+        for key in &select.group_by {
             assert!(
-                refs.iter().any(|(_, _, _, bound_in)| *bound_in == clause),
-                "{sql}: no reference bound in {clause:?}, found {refs:?}"
+                matches!(
+                    key,
+                    nucleus_sql::GroupKey::SelectItem { item: 0, ty } if ty.oid == nucleus_sql::types::INT4
+                ),
+                "both keys are a reference to item 0: {key:?}"
             );
         }
+        assert_eq!(s.column_refs().len(), 1, "the column is read once");
     }
     let s = support::bind(
         &c,
@@ -2107,14 +2314,14 @@ fn t_bind_surface() {
 /// the select item again, and the range table and the record doubled at each
 /// level: 4, 8, 32, 128 and 512 entries at depth 1, 2, 4, 6 and 8.
 ///
-/// What this bounds is the count. The binding time of the GROUP BY towers is
-/// not linear yet, and no test here reads it: a grouped query holds the next
+/// What this bounds is the count of the range table and of the record. The
+/// size of the bound statement is bounded too, by a count and never a clock:
+/// `t_bind_cost_nodes` (card C-2l), since a group key that is a select
+/// item's expression is that item, by reference, and no copy of it (the
+/// rework's ESCALATE, E1: at C-2i's tip each grouped query held the next
 /// level's query twice, as the group key and as the select list's item, so
-/// each whole-statement walk over them (`privileges::record`, `Expr::node`'s
-/// `subquery_level`, `Expr::same_as`) visits twice as much per level. In a
-/// debug build the tower of depth 16 binds in 1.7 s and the one of depth 22,
-/// 809 bytes, in 202 s, with 18 and 24 entries (this rework's ESCALATE: the
-/// statement's shape, `src/statement.rs`, is outside the rework's Work).
+/// the bound statement held 2^depth nodes, 917,498 at depth 16 and
+/// 14,680,058 at depth 20, and every walk over it walked them all).
 #[test]
 fn t_bind_cost_counts() {
     // The crate's contract (lib.rs): 16 MiB of stack in a debug build.
@@ -2274,5 +2481,103 @@ fn cost_towers() {
             ),
             "depth 16, k 64"
         ),
+    }
+}
+
+/// `t_bind_cost_nodes` (card C-2l; verdict C-2i's ESCALATE E1,
+/// `~/.cache/nv3-review/c2i-escalate/E1.md`): a group key that is a select
+/// item's expression is that item, by reference, so a tower of GROUP BYs
+/// binds to a statement whose size is linear in its depth, and every walk
+/// over it (`privileges::record`'s five, `Expr::same_as`, `Drop`) is too.
+/// At C-2i's tip each grouped level held the level below twice, so the
+/// statement held `(4k + 10) * 2^depth - 6` expression nodes: 3,578 at depth
+/// 8 and 14,680,058 at depth 20 with one term, 68,090 at depth 8 with 64,
+/// from statements of 330, 750 and 582 bytes.
+///
+/// The bound, derived: the innermost level `(SELECT a + a + … FROM u LIMIT
+/// 1)` holds `2k - 1` nodes for its `k` terms and two for its LIMIT (the
+/// constant and its coercion to bigint), `2k + 1`; the top level `SELECT
+/// inner FROM t GROUP BY 1` holds one scalar-subquery node over it; each
+/// wrapper `(SELECT inner FROM u GROUP BY 1 LIMIT 1)` holds one
+/// scalar-subquery node over the level below and its LIMIT's two, and no
+/// copy of that level. So the statement holds `3 * depth + 2k + 2` nodes,
+/// by name as by position, and that is the bound: at most linear in the
+/// depth, where the tip's count doubled per level. The range table's
+/// `depth + 2` entries are asserted here again, as a count.
+///
+/// The by-position towers are bound a second time with two keys on the
+/// item, the wrapper `(SELECT inner FROM u GROUP BY 1, 1 LIMIT 1)` and the
+/// top level as [`group_tower`]'s (verdict C-2i's change 4; follow-up
+/// C-2i-F7's OWN2-B: the second key is a reference to the same select item,
+/// and binds nothing again). Each wrapper holds `, 1` more, so the statement
+/// is `3 * depth` bytes longer, and it holds no node and no entry more, so
+/// the bound is the same.
+///
+/// Asserted tower by tower, in this order, each before the next binds: a
+/// mutant that copies the level below again fails at depth 8 (3,578 nodes
+/// against 28) and never reaches depth 22, which it could not bind in the
+/// host's memory (E1.md: over 16 GiB at 165.6 s).
+#[test]
+fn t_bind_cost_nodes() {
+    // The crate's contract (lib.rs): 16 MiB of stack in a debug build.
+    support::on_stack(16 << 20, node_towers);
+}
+
+/// A tower of GROUP BYs with two keys on one select item (card C-2l; verdict
+/// C-2i's change 4): [`group_tower`]'s by position, `inner` as [`tower`]'s,
+/// wrapped `depth` times in `(SELECT inner FROM u GROUP BY 1, 1 LIMIT 1)`,
+/// where the second key names the same select item as the first, and the
+/// statement `SELECT inner FROM t GROUP BY 1`.
+fn group_tower_two_keys(depth: usize, k: usize) -> String {
+    let terms: Vec<&str> = std::iter::repeat_n("a", k).collect();
+    let mut inner = format!("(SELECT {} FROM u LIMIT 1)", terms.join(" + "));
+    for _ in 0..depth {
+        inner = format!("(SELECT {inner} FROM u GROUP BY 1, 1 LIMIT 1)");
+    }
+    format!("SELECT {inner} FROM t GROUP BY 1")
+}
+
+/// The towers of `t_bind_cost_nodes`: `(depth, k, by name, two keys)`, the
+/// bound's nodes and the statement's length as this card's prototype measured
+/// it (`~/.cache/nv3-review/c2i-e1-fix/PRECHECK.md`; the two-key lengths are
+/// the one-key tower's and `3 * depth` bytes).
+fn node_towers() {
+    let c = MemCatalog::new();
+    for (depth, k, by_name, two_keys, bound, len) in [
+        (8usize, 1usize, false, false, 28usize, 330usize),
+        (12, 1, false, false, 40, 470),
+        (16, 1, false, false, 52, 610),
+        (22, 1, false, false, 70, 820),
+        (8, 64, false, false, 154, 582),
+        // Depth 22 with eight terms or more is past the parse step's nesting
+        // limit (§1.3), as the prototype's probe found; depth 20 is the last
+        // with 64.
+        (20, 64, false, false, 190, 1002),
+        (22, 1, true, false, 70, 935),
+        // The same six by-position towers with two keys on the item.
+        (8, 1, false, true, 28, 354),
+        (12, 1, false, true, 40, 506),
+        (16, 1, false, true, 52, 658),
+        (22, 1, false, true, 70, 886),
+        (8, 64, false, true, 154, 606),
+        (20, 64, false, true, 190, 1062),
+    ] {
+        let sql = if two_keys {
+            group_tower_two_keys(depth, k)
+        } else {
+            group_tower(depth, k, by_name)
+        };
+        let tower = format!("depth {depth}, k {k}, by name: {by_name}, two keys: {two_keys}");
+        assert_eq!(sql.len(), len, "{tower}: the statement's length");
+        let statement = support::bind(&c, "postgres", DEFAULT_PATH, &sql)
+            .unwrap_or_else(|error| panic!("{tower}: {error:?}"));
+        let mut nodes = 0usize;
+        statement.for_each_expr(&mut |_| nodes += 1);
+        let entries = statement.range_table.len();
+        assert!(
+            nodes <= bound && entries <= depth + 2,
+            "{tower}: {nodes} expression nodes, more than the bound's {bound}, or {entries} range-table entries, more than {}",
+            depth + 2
+        );
     }
 }
