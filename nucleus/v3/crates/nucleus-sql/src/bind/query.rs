@@ -11,7 +11,9 @@
 //! common column's copies with `l = r` resolved by §3.5 and recorded with its
 //! function, and its merged column is of the common type and typmod and reads
 //! the copy the join kind gives (a COALESCE of both for FULL), built where it
-//! is referenced; `*` expands in order with the common columns first; the
+//! is referenced; but a merged column that is one plain column, unconverted,
+//! is that column wherever it is read (verdict C-2k, R1); `*` expands in
+//! order with the common columns first; the
 //! output columns are named as §2.5 says; ORDER BY, GROUP BY and grouping
 //! follow §2.6 with its 42P10 and 42803 errors; and a set operation takes
 //! each output column's type pairwise, left to right (§3.6). A set
@@ -1706,6 +1708,17 @@ impl Binder<'_> {
                 // A CROSS join has no USING or NATURAL list: refused above.
                 JoinKind::Cross => return Err(BindError::NoStatement(usize::MAX)),
             };
+            // What the merged column is, resolved here, once (verdict C-2k,
+            // R1): the column the copy it reads is, when that is one plain
+            // column of the merged type and typmod, itself or through the
+            // merged column of the join below; else no column, and an
+            // enclosing join reads it as a reference to this join's entry.
+            let plain = match read {
+                MergedRead::Left => self.plain_column(l),
+                MergedRead::Right => self.plain_column(r),
+                MergedRead::Coalesce => None,
+            }
+            .filter(|(rte, attno)| self.column_type(*rte, *attno) == ty);
             let merged = self.merges.len();
             self.merges.push(MergedColumn {
                 join: 0,
@@ -1714,6 +1727,7 @@ impl Binder<'_> {
                 name: name.clone(),
                 ty,
                 read,
+                plain,
             });
             cols.push(JoinColumn {
                 name: name.clone(),
@@ -1746,6 +1760,10 @@ impl Binder<'_> {
         for merged in &mut self.merges[first_merge..] {
             merged.join = rte;
         }
+        // Where the join's merged columns begin, for a reference to find its
+        // merged column by index.
+        self.merge_start.resize(self.rte.len(), None);
+        self.merge_start[rte] = Some(first_merge);
         let mut names = left.names;
         names.extend(right.names);
         // The item's joins in the order they were bound: the left input's,
@@ -1807,6 +1825,47 @@ impl Binder<'_> {
         }
     }
 
+    /// The column a copy of a common column is, when it is one plain column:
+    /// itself, or the merged column of a join below that is one
+    /// ([`MergedColumn::plain`]; verdict C-2k, R1).
+    fn plain_column(&self, source: &ColumnSource) -> Option<(usize, u16)> {
+        match *source {
+            ColumnSource::Plain { rte, attno } => Some((rte, attno)),
+            ColumnSource::Merged { merged } => {
+                self.merges.get(merged).and_then(|merged| merged.plain)
+            }
+        }
+    }
+
+    /// Whether the entry `rte` is a join's: a column reference of it is a
+    /// reference to a merged column of the join (card C-2k, D-1).
+    fn is_join(&self, rte: usize) -> bool {
+        self.rte
+            .get(rte)
+            .is_some_and(|entry| matches!(entry.kind, RteKind::Join { .. }))
+    }
+
+    /// The merged column of the join entry `join` named `name`, by its index
+    /// in `merges`: a join's merged columns are the first of its entry's
+    /// columns, in the order of its `using` list, and follow one another in
+    /// `merges` from where [`Binder::merge_start`] says. `None` when the entry
+    /// is no join, or has no merged column of that name. By index and never by
+    /// a scan of `merges`: a read of the merged column of a long chain would
+    /// otherwise cost the square of the chain's length (verdict C-2k, R1).
+    fn merged_of(&self, join: usize, name: &str) -> Option<usize> {
+        let start = self.merge_start.get(join).copied().flatten()?;
+        let entry = self.rte.get(join)?;
+        let RteKind::Join { using, .. } = &entry.kind else {
+            return None;
+        };
+        let ordinal = entry
+            .columns
+            .iter()
+            .position(|column| column.name == name)?;
+        let index = start.checked_add(ordinal)?;
+        (ordinal < using.len() && index < self.merges.len()).then_some(index)
+    }
+
     /// Where an item's column lives when it is a column of one entry (§2.4):
     /// a plain column's place, or that of the copy a merged column reads when
     /// the copy is itself plain. A merged column that reads a COALESCE, or
@@ -1842,14 +1901,17 @@ impl Binder<'_> {
     }
 
     /// The expression a reference to an item's column reads (§2.4): a column
-    /// of an entry, or a USING or NATURAL join's merged column, which is the
-    /// copy its join kind gives, converted where its type differs from the
+    /// of an entry, or a USING or NATURAL join's merged column. A merged
+    /// column that is one plain column of the merged type and typmod, through
+    /// the joins below, is that table's column wherever it is read, as PG17's
+    /// parser keeps the input's Var for it (verdict C-2k, R1). Any other is
+    /// the copy its join kind gives, converted where its type differs from the
     /// common type (§3.4, implicit) or relabelled to typmod −1 where only its
     /// typmod does, or a COALESCE over both, of this join alone: a copy that is
-    /// another join's merged column is a reference to it, a column reference of
-    /// that join's entry (§1.1, §1.3; card C-2k, D-1). Built by iteration over a stack
-    /// of tasks: a chain of joins each reading the merged column inside it makes
-    /// one node per join (B6).
+    /// another join's merged column of that kind is a reference to it, a column
+    /// reference of that join's entry (§1.1, §1.3; card C-2k, D-1). Built by
+    /// iteration over a stack of tasks: a chain of joins each reading the merged
+    /// column inside it makes one node per join (B6).
     pub(crate) fn column_expr(
         &mut self,
         source: &ColumnSource,
@@ -1859,7 +1921,8 @@ impl Binder<'_> {
         // adjustment of its value, and both sides before their COALESCE.
         enum Task {
             Source(ColumnSource),
-            /// A copy that is another join's merged column: a reference to
+            /// A copy that is another join's merged column and that column
+            /// is a COALESCE, a conversion or a relabelling: a reference to
             /// that column, by its join's entry (card C-2k, D-1).
             Reference(usize),
             Adjust(PgType),
@@ -1870,16 +1933,31 @@ impl Binder<'_> {
         let mut values: Vec<Expr> = Vec::new();
         while let Some(task) = tasks.pop() {
             match task {
-                Task::Source(ColumnSource::Plain { rte, attno }) => {
-                    values.push(self.column_ref(rte, attno, clause)?);
-                }
-                Task::Source(ColumnSource::Merged { merged }) => {
+                Task::Source(source) => {
+                    // A merged column that is one plain column is that
+                    // column, wherever it is read (verdict C-2k, R1); a plain
+                    // copy is itself.
+                    if let Some((rte, attno)) = self.plain_column(&source) {
+                        values.push(self.column_ref(rte, attno, clause)?);
+                        continue;
+                    }
+                    // Any other merged column: a COALESCE, a conversion or a
+                    // relabelling, this join's expression alone.
+                    let ColumnSource::Merged { merged } = source else {
+                        return Err(impossible());
+                    };
                     let merged = self.merges[merged].clone();
                     // One level: a copy that is another join's merged column
-                    // is a reference to it, never a copy of its node (§1.1).
-                    let copy = |source: ColumnSource| match source {
-                        ColumnSource::Merged { merged: inner } => Task::Reference(inner),
-                        plain => Task::Source(plain),
+                    // is a reference to it, never a copy of its node (§1.1),
+                    // when that column is a COALESCE, a conversion or a
+                    // relabelling; one that is a plain column is that column
+                    // (verdict C-2k, R1).
+                    let copy = |source: ColumnSource| match self.plain_column(&source) {
+                        Some((rte, attno)) => Task::Source(ColumnSource::Plain { rte, attno }),
+                        None => match source {
+                            ColumnSource::Merged { merged: inner } => Task::Reference(inner),
+                            plain => Task::Source(plain),
+                        },
                     };
                     match merged.read {
                         MergedRead::Left => {
@@ -2584,52 +2662,39 @@ impl Binder<'_> {
 
     /// §2.6's grouping check of one expression of a grouped level: a column
     /// of the level outside every aggregate of it must be a grouping column
-    /// or lie inside an expression equal to a GROUP BY expression. A reference
-    /// to a join's merged column (card C-2k, D-1) names no column of its own:
-    /// the check walks on through the copies of that merged column, the left
-    /// one of a COALESCE first, each plain copy given the tests a column of
-    /// the level is, a copy that is another join's merged column walked the
-    /// same way. The walk is left to right, so the column first found
-    /// ungrouped is the leftmost the merged column's expansion would have
-    /// named (verdict C-2k, R5).
+    /// or lie inside an expression equal to a GROUP BY expression. For it a
+    /// reference to a join's merged column (card C-2k, D-1) is its expansion,
+    /// the expression that merged column reads, as PG17 flattens a join
+    /// variable before it compares (verdict C-2k, R1): an expression is a
+    /// GROUP BY expression when the two are the same with a reference on
+    /// either side read so ([`Binder::grouped_same`]), and a reference met
+    /// outside any grouping expression is walked on through, node by node as
+    /// its expansion would be ([`Binder::expansion_parts`]). DISTINCT equates
+    /// nothing: it keeps [`Expr::same_as`] (verdict C-2k, R1). The walk is
+    /// left to right (verdict C-2k, R5), so the column first found ungrouped
+    /// is the leftmost the expression would have named.
     fn check_ungrouped(
-        &self,
+        &mut self,
         expr: &Expr,
         level: usize,
         group_by: &[Expr],
         group_columns: &[(usize, u16)],
     ) -> Result<(), BindError> {
-        // What is met next: a node of the expression, a plain copy of a merged
-        // column a reference stands for, or the copies of a merged column.
+        // What is met next: a node of the expression under check, or a part
+        // of the expansion of a reference, which the stack holds as the
+        // expansion it came from is gone.
         enum Task<'a> {
             Node(&'a Expr),
-            Copy(Expr),
-            Copies {
-                /// The join's range-table entry.
-                join: usize,
-                /// The common column's name.
-                name: String,
-                /// The clause the reference was bound in.
-                clause: Clause,
-            },
+            Held(Box<Expr>),
         }
-        // Equal to a GROUP BY expression, the clause of a column aside (§2.6).
-        let grouped = |node: &Expr| group_by.iter().any(|g| g.same_as(node));
         // A column of this level outside a grouping column: 42803, named
         // `relation.column`. An entry that is a join is a reference to its
-        // merged column, which names no column of its own.
-        let ungrouped = |node: &Expr| -> Option<BindError> {
-            let Head::Column {
-                rte, attno, name, ..
-            } = &node.head
-            else {
-                return None;
-            };
-            let entry = self.rte.get(*rte)?;
-            (entry.level == level
-                && !matches!(entry.kind, RteKind::Join { .. })
-                && !group_columns.contains(&(*rte, *attno)))
-            .then(|| {
+        // merged column, which names no column of its own and is not met here.
+        let ungrouped = |entry: &crate::statement::Rte,
+                         column: (usize, u16),
+                         name: &str|
+         -> Option<BindError> {
+            (entry.level == level && !group_columns.contains(&column)).then(|| {
                 BindError::Ungrouped(format!(
                     "{}.{name}",
                     entry.exposed.clone().unwrap_or_default()
@@ -2638,98 +2703,220 @@ impl Binder<'_> {
         };
         let mut stack = vec![Task::Node(expr)];
         while let Some(task) = stack.pop() {
-            let node = match task {
-                Task::Node(node) => node,
-                // A plain copy of a merged column: the two tests a column of
-                // the level is given, and nothing below it.
-                Task::Copy(copy) => {
-                    if grouped(&copy) {
-                        continue;
-                    }
-                    if let Some(error) = ungrouped(&copy) {
-                        return Err(error);
-                    }
-                    continue;
-                }
-                Task::Copies { join, name, clause } => {
-                    // The merged column of that join's entry and name (the
-                    // name is unique among its join's columns); a reference
-                    // whose entry has none is passed by.
-                    if let Some(merged) = self
-                        .merges
-                        .iter()
-                        .find(|merged| merged.join == join && merged.name == name)
-                    {
-                        let copies: [Option<ColumnSource>; 2] = match merged.read {
-                            MergedRead::Left => [Some(merged.left), None],
-                            MergedRead::Right => [Some(merged.right), None],
-                            MergedRead::Coalesce => [Some(merged.left), Some(merged.right)],
-                        };
-                        // The stack is LIFO: the right copy is pushed first,
-                        // so the left one is met first, as a COALESCE's is
-                        // read (verdict C-2k, R5).
-                        for copy in copies.into_iter().flatten().rev() {
-                            stack.push(match copy {
-                                ColumnSource::Plain { rte, attno } => {
-                                    Task::Copy(self.column_ref(rte, attno, clause)?)
-                                }
-                                ColumnSource::Merged { merged: inner } => {
-                                    let merged = self
-                                        .merges
-                                        .get(inner)
-                                        .ok_or(BindError::NoStatement(usize::MAX))?;
-                                    Task::Copies {
-                                        join: merged.join,
-                                        name: merged.name.clone(),
-                                        clause,
-                                    }
-                                }
-                            });
-                        }
-                    }
-                    continue;
-                }
+            let node = match &task {
+                Task::Node(node) => *node,
+                Task::Held(held) => held.as_ref(),
             };
-            if grouped(node) {
+            if self.is_grouped(node, group_by)? {
                 continue;
             }
-            match &node.head {
-                Head::Func(head) if head.aggregate && head.level == level => continue,
-                // A reference to a join's merged column: on through its copies.
-                Head::Column {
-                    rte, name, clause, ..
-                } if self
-                    .rte
-                    .get(*rte)
-                    .is_some_and(|entry| matches!(entry.kind, RteKind::Join { .. })) =>
-                {
-                    stack.push(Task::Copies {
-                        join: *rte,
-                        name: name.clone(),
-                        clause: *clause,
-                    });
+            if let Head::Func(head) = &node.head
+                && head.aggregate
+                && head.level == level
+            {
+                continue;
+            }
+            if let Head::Column {
+                rte,
+                attno,
+                name,
+                clause,
+                ..
+            } = &node.head
+            {
+                if self.is_join(*rte) {
+                    // A reference that is no grouping expression: on through
+                    // the parts of its expansion.
+                    let parts = self.expansion_parts(*rte, name, *clause)?;
+                    // The stack is LIFO: the first part met is pushed last.
+                    stack.extend(
+                        parts
+                            .into_iter()
+                            .rev()
+                            .map(|part| Task::Held(Box::new(part))),
+                    );
                     continue;
                 }
-                _ => {
-                    if let Some(error) = ungrouped(node) {
-                        return Err(error);
-                    }
+                if let Some(entry) = self.rte.get(*rte)
+                    && let Some(error) = ungrouped(entry, (*rte, *attno), name)
+                {
+                    return Err(error);
                 }
             }
-            // Left to right (verdict C-2k, R5), as PG17's walker reads an
-            // expression: the subqueries after the expression's own
-            // arguments, each in order. The stack is LIFO, so what is met
-            // first is pushed last.
-            for subquery in node.subqueries.iter().rev() {
-                let mut roots = Vec::new();
-                crate::statement::push_query_roots(&subquery.query, &mut roots);
-                stack.extend(roots.into_iter().rev().map(Task::Node));
-            }
-            for arg in node.args.iter().rev() {
-                stack.push(Task::Node(arg));
+            match &task {
+                // Left to right (verdict C-2k, R5), as PG17's walker reads an
+                // expression: the subqueries after the expression's own
+                // arguments, each in order. The stack is LIFO, so what is met
+                // first is pushed last.
+                Task::Node(node) => {
+                    for subquery in node.subqueries.iter().rev() {
+                        let mut roots = Vec::new();
+                        crate::statement::push_query_roots(&subquery.query, &mut roots);
+                        stack.extend(roots.into_iter().rev().map(Task::Node));
+                    }
+                    for arg in node.args.iter().rev() {
+                        stack.push(Task::Node(arg));
+                    }
+                }
+                // A part of an expansion has no subquery, and its arguments
+                // are held as it is.
+                Task::Held(held) => {
+                    for arg in held.args.iter().rev() {
+                        stack.push(Task::Held(Box::new(arg.clone())));
+                    }
+                }
             }
         }
         Ok(())
+    }
+
+    /// Whether `node` is a GROUP BY expression for the grouping check
+    /// (§2.6): the same expression as one of `group_by`, a reference to a
+    /// join's merged column on either side read as its expansion
+    /// ([`Binder::grouped_same`]; verdict C-2k, R1).
+    fn is_grouped(&mut self, node: &Expr, group_by: &[Expr]) -> Result<bool, BindError> {
+        for key in group_by {
+            if self.grouped_same(node, key)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether two expressions are the same expression for the grouping
+    /// check (§2.6; verdict C-2k, R1): the same as [`Expr::same_as`] takes
+    /// them, node by node, with one difference. Where the two nodes differ
+    /// and one is a reference to a join's merged column, that reference is
+    /// read as its expansion, the expression the merged column reads
+    /// ([`Binder::expansion_of`]); a nested reference in it again, until the
+    /// two agree or neither side has a reference left to read. That is the
+    /// comparison PG17 makes once `flatten_join_alias_vars` has replaced its
+    /// join variables, and what the binder's by-value expansion of a merged
+    /// column gave before the reference (card C-2k, D-1): `GROUP BY a` over a
+    /// FULL join groups `COALESCE(t.a, u.a)` and not `t.a` alone. By iteration
+    /// over a stack of pairs (B6): an expansion is held by its pair while it
+    /// is compared, and is shallow, a node over leaves.
+    fn grouped_same(&mut self, a: &Expr, b: &Expr) -> Result<bool, BindError> {
+        /// One side of a pair: a node of an expression of the statement, or a
+        /// node of an expansion, which the pair holds.
+        enum Side<'a> {
+            Ref(&'a Expr),
+            Held(Box<Expr>),
+        }
+        impl<'a> Side<'a> {
+            /// The node.
+            fn node(&self) -> &Expr {
+                match self {
+                    Side::Ref(node) => node,
+                    Side::Held(node) => node,
+                }
+            }
+
+            /// The node's children as sides, in order: a node of the
+            /// statement's are its, borrowed; a part of an expansion's are
+            /// held, as their parent is.
+            fn children(&self) -> Vec<Side<'a>> {
+                match self {
+                    Side::Ref(node) => node.args.iter().map(Side::Ref).collect(),
+                    Side::Held(node) => node
+                        .args
+                        .iter()
+                        .map(|child| Side::Held(Box::new(child.clone())))
+                        .collect(),
+                }
+            }
+        }
+        let mut stack = vec![(Side::Ref(a), Side::Ref(b))];
+        while let Some((x, y)) = stack.pop() {
+            if x.node().same_node(y.node()) {
+                // The children pair off, left to right: the first pair met is
+                // pushed last.
+                for pair in x.children().into_iter().zip(y.children()).rev() {
+                    stack.push(pair);
+                }
+                continue;
+            }
+            // They differ: a reference is read as its expansion. What each
+            // side is was read off it into values of its own, so that the
+            // sides move into their new pairs here.
+            let x_reference = self.reference_of(x.node());
+            let y_reference = self.reference_of(y.node());
+            if let Some((join, name, clause)) = x_reference
+                && let Some(expansion) = self.expansion_of(join, &name, clause)?
+            {
+                stack.push((Side::Held(Box::new(expansion)), y));
+                continue;
+            }
+            if let Some((join, name, clause)) = y_reference
+                && let Some(expansion) = self.expansion_of(join, &name, clause)?
+            {
+                stack.push((x, Side::Held(Box::new(expansion))));
+                continue;
+            }
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    /// Where `node` is a reference to a join's merged column (card C-2k,
+    /// D-1): the join's entry, the common column's name and the clause the
+    /// reference was bound in; `None` for every other node.
+    fn reference_of(&self, node: &Expr) -> Option<(usize, String, Clause)> {
+        let Head::Column {
+            rte, name, clause, ..
+        } = &node.head
+        else {
+            return None;
+        };
+        self.is_join(*rte).then(|| (*rte, name.clone(), *clause))
+    }
+
+    /// The expansion of the merged column `name` of the join entry `join`, as
+    /// a reference bound in `clause` reads it: the expression that merged
+    /// column reads, as a read of the column builds it
+    /// ([`Binder::column_expr`]). `None` when the entry has no merged column
+    /// of that name.
+    fn expansion_of(
+        &mut self,
+        join: usize,
+        name: &str,
+        clause: Clause,
+    ) -> Result<Option<Expr>, BindError> {
+        let Some(merged) = self.merged_of(join, name) else {
+            return Ok(None);
+        };
+        self.column_expr(&ColumnSource::Merged { merged }, clause)
+            .map(Some)
+    }
+
+    /// The parts of the expansion of a reference to the merged column `name`
+    /// of the join entry `join`, for the grouping check: the expansion is
+    /// [`Binder::expansion_of`]'s. Its root was met as the reference itself,
+    /// in [`Binder::grouped_same`]; what is below it is given in order, left
+    /// to right: the root's arguments, each a leaf or a node over a leaf,
+    /// whose own arguments the check meets in turn. A leaf is a plain column
+    /// or a nested reference, which the check meets as a reference again.
+    fn expansion_parts(
+        &mut self,
+        join: usize,
+        name: &str,
+        clause: Clause,
+    ) -> Result<Vec<Expr>, BindError> {
+        let Some(expansion) = self.expansion_of(join, name, clause)? else {
+            return Ok(Vec::new());
+        };
+        let (ty, var_level, head, args, subqueries) = expansion.into_parts();
+        if args.is_empty() {
+            // No node below the root: the root is met as what it is.
+            return Ok(vec![Expr {
+                ty,
+                var_level,
+                head,
+                args,
+                subqueries,
+            }]);
+        }
+        Ok(args)
     }
 }
 

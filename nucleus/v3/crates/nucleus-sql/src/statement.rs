@@ -587,6 +587,18 @@ impl Expr {
         }
         true
     }
+
+    /// Whether two nodes are the same node to [`Expr::same_as`]: equal in
+    /// type, head (the clause of a column reference aside), number of
+    /// arguments and subqueries. The binder steps `same_as` through it where
+    /// it reads a reference to a join's merged column as that column's
+    /// expansion (§2.6; verdict C-2k, R1).
+    pub(crate) fn same_node(&self, other: &Expr) -> bool {
+        self.ty == other.ty
+            && head_equal(&self.head, &other.head)
+            && self.args.len() == other.args.len()
+            && self.subqueries == other.subqueries
+    }
 }
 
 /// `Head` equality with the clause of a column reference left out.

@@ -107,7 +107,8 @@ pub(crate) enum ColumnSource {
 /// (card C-2k, D-1), and
 /// the expression it reads is built by iteration where the column is
 /// referenced (B6), so its conversion is in the bound statement exactly where
-/// the merged column is read (§5.1, §8 O-8).
+/// the merged column is read (§5.1, §8 O-8). A merged column that is one
+/// unconverted plain column is that column wherever it is read ([`MergedColumn::plain`]; verdict C-2k, R1).
 #[derive(Debug, Clone)]
 pub(crate) struct MergedColumn {
     /// The join whose merged column it is: that join's range-table entry.
@@ -125,6 +126,15 @@ pub(crate) struct MergedColumn {
     pub ty: PgType,
     /// Which copy it reads, by join kind.
     pub read: MergedRead,
+    /// The column this merged column is, resolved once when the join is
+    /// bound: `Some` when the copy it reads is one plain column of the merged
+    /// type and typmod, itself or through the merged columns of the joins
+    /// below, as a plain column is that table's column wherever it is read
+    /// and as PG17's parser keeps the input's Var for it (§1.1; verdict
+    /// C-2k, R1). `None` when the merged column is a COALESCE, a conversion
+    /// or a relabelling: an enclosing join then reads it as a reference to
+    /// this join's entry (card C-2k, D-1).
+    pub plain: Option<(usize, u16)>,
 }
 
 /// Which copy of a USING or NATURAL join's common column the merged column
@@ -209,6 +219,14 @@ pub(crate) struct Binder<'a> {
     pub(crate) relations: Vec<(usize, crate::catalog::Relation)>,
     /// The USING or NATURAL joins' merged columns (§2.4), by [`ColumnSource::Merged`]'s index.
     pub(crate) merges: Vec<MergedColumn>,
+    /// For each range-table entry, by index: where a USING or NATURAL join's
+    /// merged columns begin in [`Binder::merges`], `None` for every other
+    /// entry. They follow one another in the order of the join's `using`
+    /// list, which is the order of the merged columns at the head of the
+    /// entry's columns, so a reference to the join's column of a name finds
+    /// its merged column by index, never by a scan (verdict C-2k, R1; its
+    /// cost note).
+    pub(crate) merge_start: Vec<Option<usize>>,
     /// The clause an output expression is bound in: a select list or RETURNING.
     pub(crate) output_clause: Clause,
     /// Whether an output expression left unknown becomes text (§3.3). It is
@@ -283,6 +301,7 @@ pub fn bind(statement: &Statement, input: &BindInput<'_>) -> Result<BoundStateme
         barriers: Vec::new(),
         relations: Vec::new(),
         merges: Vec::new(),
+        merge_start: Vec::new(),
         output_clause: Clause::SelectList,
         resolve_unknowns: true,
         order_refusal: None,
