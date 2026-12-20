@@ -12,7 +12,8 @@
 //! Every test is a scenario generic over `H: Harness`, run through `check`
 //! under `Explore::Pct { seed, depth: 3, executions: 1000 }` (the harness's
 //! floor, `FLOOR_EXECUTIONS`) with a step budget of 100,000 ([`MAX_STEPS`]),
-//! the seed its own, but Work 1's two direct tests of card A-7a, which run on
+//! the seed its own, but Work 1's two direct tests of card A-7a and the four
+//! direct tests of card A-7a-F1 (verdict A-7a's follow-up), which run on
 //! `StdPrimitives`. The body builds its fixture inside each execution, on
 //! the model checker's backend, so the harness runs the pool's own code: the
 //! reserve's mutex, every frame latch, the page table's mutex, the gate and
@@ -1520,4 +1521,333 @@ fn t_epoch_reserve_floor() {
         .map_err(|f| format!("t_epoch_reserve_floor: {f}"))
         .unwrap();
     assert_eq!(report.executions, EXECUTIONS, "PCT's executions");
+}
+
+// ---------------------------------------------- card A-7a-F1's direct tests
+
+/// A dirty eviction's entry set copies the victim's MapLeaf before it
+/// changes the entry (verdict A-7a's follow-up A-7a-F1, (a); the map site:
+/// `set_entry_locked`, reached from the eviction's E5). S-STORE §4.1 "Map
+/// pages are mutated through `write_guard` like every other page (§5.6)";
+/// §5.6 "When it copies": "It copies only if the frame's content epoch
+/// `< e`, **and** that content is not yet at a slot the image map
+/// references (the page is dirty with respect to image `k`)" and "A MapLeaf
+/// whose content epoch is `e − 1` is copied at its first mutation in epoch
+/// `e`, whether or not its frame is dirty and whatever slot it was loaded
+/// from, unless the map phase has taken that content for image `e − 1`";
+/// R-1-memory §4.3 item 3: "A dirty eviction sets its victim's map entry
+/// through `write_guard` on the victim's MapLeaf". Page 1 is first touched
+/// in epoch 2, through the store's `write_guard`, under a MapLeaf at
+/// content epoch 1 that the map phase has not taken; no MapLeaf is
+/// pre-touched. The eviction writes page 1 to a new home, then sets its
+/// entry in MapLeaf 0: `write_guard` copies MapLeaf 0's content-epoch-1
+/// bytes, the entry still naming page 1's old home, into a free reserve
+/// frame, and only then is the entry moved. S1's checkpoint and S2's image
+/// read: image 1 holds page 1 at its epoch-1 content, `0x11`, while the
+/// pool answers the epoch-2 marker. Mutant COPY-AFTER-ENTRY (the copy made
+/// after the entry changed): the copy then holds the new home, and image 1
+/// reads `0xC1`.
+#[test]
+fn eviction_copies_the_mapleaf_before_the_entry_changes() {
+    // A1: every page and every MapLeaf clean at content epoch 1, e = 2.
+    let (file, pool, oracle, _f_n) = fixture::<StdPrimitives>(&[], &[]).unwrap();
+    assert_eq!(pool.epoch().unwrap(), 2, "the fixture's flip");
+    // A2: page 1's first touch in epoch 2, through the store's write_guard;
+    // a clean LPID page is at its home, so no copy.
+    wg_first_touch(&pool, lpid(1), 0xC1).unwrap();
+    assert_eq!(
+        pool.reserve_find(ImageKey::Lpid(1)).unwrap(),
+        None,
+        "a clean LPID page is at its home: no copy"
+    );
+    // A3, A4: the eviction, and the store unmarked.
+    let outcome = wb_support::drive::evict(&pool, lpid(1)).unwrap();
+    assert!(
+        matches!(outcome, nucleus_store::buf::EvictOutcome::Obtained(_)),
+        "the eviction of page 1 answered {outcome:?}"
+    );
+    drop(outcome);
+    assert_eq!(
+        pool.poison().class(),
+        None,
+        "the store is unmarked after the eviction"
+    );
+    // A5, A6: the entry set's copy of MapLeaf 0, at the epoch it preserves.
+    let i = pool
+        .reserve_find(ImageKey::map(0, 0))
+        .unwrap()
+        .expect("MapLeaf 0's epoch copy, which the eviction's entry set made");
+    assert_eq!(
+        pool.reserve_slot(i).unwrap(),
+        ReserveSlotInfo::Copy {
+            key: ImageKey::map(0, 0),
+            content_epoch: 1,
+            seq: 0,
+        },
+        "the entry set copied MapLeaf 0 at content epoch 1"
+    );
+    // A7: S1's checkpoint.
+    let root = s1_checkpoint(&pool).unwrap();
+    // A8: S2's image, through the file. The kill.
+    let read = s2_read_image(&file, root, &geom().unwrap()).unwrap();
+    assert_eq!(
+        read.markers.get(&1),
+        Some(&0x11),
+        "image 1's page 1 is its epoch-1 content, not the epoch-2 marker the \
+         eviction wrote: the entry set copied MapLeaf 0 after it changed the entry \
+         (COPY-AFTER-ENTRY)"
+    );
+    // A9: the oracle's whole image.
+    image_as_oracle(&file, &pool, &oracle, root).unwrap();
+    // A10: the pool answers epoch 2.
+    assert_eq!(pin_read(&pool, lpid(1)).unwrap(), 0xC1, "page 1 in epoch 2");
+    // A11.
+    assert_eq!(pool.poison().class(), None, "the store is unmarked");
+}
+
+/// `write_guard` answers `Invalid` on a freed page, and marks (verdict
+/// A-7a's follow-up A-7a-F1; W4, `mark_dirty`). S-STORE §4.2 "Nothing
+/// mutates a freed page."; §9.2 "How a poisoned store ends", items 1 and 2:
+/// "The failing operation makes it before it releases its first latch, the
+/// gate or a pin" and "every call into the store returns the error". Page 1
+/// is freed by S3's `s3_free` after the flip; `mark_freed` leaves its frame
+/// in the page table, clean and freed, and a pin of a resident frame is
+/// granted without reading a reference. Holding its exclusive latch,
+/// `write_guard` copies nothing (W2: a freed page is clean) and W4 refuses.
+/// The caller sees the error, not only the mark; the mark is made while the
+/// latch is held; the page and the reserve are as they were; the next
+/// acquisition answers `Stopped`. Mutant W4-ERROR-IGNORED.
+#[test]
+fn wg_freed_page_answers_invalid() {
+    // C1.
+    let (_file, pool, _oracle, _f_n) = fixture::<StdPrimitives>(&[], &[]).unwrap();
+    // C2: S3's free of page 1, after the flip; the entry it replaced is
+    // discarded.
+    let freed = wb_support::drive::s3_free(&pool, 1, 4);
+    assert!(freed.is_ok(), "S3's free of page 1 answered {freed:?}");
+    // C3: the freed frame, resident.
+    let p = pin(&pool, lpid(1), &Hold::nothing()).unwrap();
+    let mut g = p.latch_exclusive().unwrap();
+    assert_eq!(
+        (g.is_freed(), g.is_dirty(), g.content_epoch()),
+        (true, false, 1),
+        "page 1 after the free: freed, clean, at content epoch 1"
+    );
+    // C4.
+    let before = pool.reserve_info().unwrap();
+    // C5: W2 answers false, W4 refuses. The kill. The answer is matched,
+    // never compared: `StoreError` has no `PartialEq`.
+    let refused = pool.write_guard(&mut g, pool.epoch().unwrap());
+    assert!(
+        matches!(
+            &refused,
+            Err(StoreError::Invalid(m)) if m.contains("was freed and is never mutated again")
+        ),
+        "write_guard answered {refused:?}, not Invalid for a freed page: W4's error must \
+         reach the caller (W4-ERROR-IGNORED)"
+    );
+    assert_eq!(
+        refused.as_ref().err().map(|e| e.sqlstate()),
+        Some(Sqlstate::InternalError),
+        "{refused:?}"
+    );
+    // C6, C7, C8: under the page's latch, still held.
+    assert_eq!(
+        pool.poison().class(),
+        Some(Sqlstate::InternalError),
+        "the mark was made while the page's latch is held"
+    );
+    assert_eq!(
+        (g.content_epoch(), g.is_dirty(), g.is_freed()),
+        (1, false, true),
+        "page 1 is as it was"
+    );
+    assert_eq!(
+        pool.reserve_info().unwrap(),
+        before,
+        "the reserve is as it was"
+    );
+    // C9: the next acquisition.
+    drop(g);
+    drop(p);
+    let later = pool.pin_page(lpid(1), &Hold::nothing()).map(|_| ());
+    assert_stopped(
+        "pin_page after the refused write_guard",
+        &later,
+        Sqlstate::InternalError,
+    )
+    .unwrap();
+}
+
+/// `write_guard` answers `Internal` where the copy's install refuses a
+/// second epoch copy of a page (verdict A-7a's follow-up A-7a-F1; W3's
+/// `install`). S-STORE §5.6 "Reserve": "The copy's install is under the
+/// latch of the page it preserves."; `ReserveFrame::install`: "a page has
+/// one epoch copy"; §9.2 items 1 and 2. Page 2's first touch in epoch 2
+/// installs its content-epoch-1 copy by a draw, which lists no record. Two
+/// flips with no step 2 between are allowed while nothing is listed, so `e`
+/// is 3 with the list open for image 2 and that copy still indexed. Holding
+/// page 2's exclusive latch, dirty at content epoch 2, `write_guard(&mut g,
+/// 3)` draws a free frame, copies the bytes, and `install` refuses, since
+/// the index holds `Lpid(2)`. The caller sees the error; the mark is made
+/// while the latch is held; the page is not marked at `e`, since its copy
+/// was not installed; the refused frame goes back as a dropped one does; the
+/// next acquisition answers `Stopped`. Mutant INSTALL-ERROR-IGNORED.
+#[test]
+fn wg_second_copy_refusal_answers_internal() {
+    // E1: page 2 dirty at content epoch 1, e = 2.
+    let (_file, pool, _oracle, _f_n) = fixture::<StdPrimitives>(&[2], &[]).unwrap();
+    // E2: W3 draws a free frame and installs page 2's copy at content
+    // epoch 1.
+    wg_first_touch(&pool, lpid(2), 0xC2).unwrap();
+    // E3.
+    let before = pool.reserve_info().unwrap();
+    assert_eq!(
+        before,
+        ReserveInfo {
+            frames: 5,
+            free: 4,
+            copies: 1,
+            taken: 0,
+            detached: 0,
+        },
+        "page 2's copy, from a free reserve frame"
+    );
+    // E4, E5, E6: the reachability's preconditions, each asserted.
+    assert_eq!(
+        pool.image_list_info().unwrap().records,
+        0,
+        "a draw's install lists no record"
+    );
+    assert_eq!(
+        wb_support::drive::s1_flip(&pool).unwrap(),
+        3,
+        "nothing is listed between two flips"
+    );
+    assert_eq!(
+        pool.image_list_info().unwrap().image,
+        Some(2),
+        "the list is open for image 2"
+    );
+    // E7.
+    let p = pin(&pool, lpid(2), &Hold::nothing()).unwrap();
+    let mut g = p.latch_exclusive().unwrap();
+    assert_eq!(
+        (g.content_epoch(), g.is_dirty()),
+        (2, true),
+        "page 2 before the call"
+    );
+    // E8: W2 answers true, W3's install refuses. The kill.
+    let refused = pool.write_guard(&mut g, 3);
+    assert!(
+        matches!(
+            &refused,
+            Err(StoreError::Internal(m))
+                if m.contains("an install of a second epoch copy of Lpid(2)")
+        ),
+        "write_guard answered {refused:?}, not Internal for install's refusal: the error \
+         must reach the caller (INSTALL-ERROR-IGNORED)"
+    );
+    // E9, E10, E11, E12: under the page's latch, still held.
+    assert_eq!(
+        pool.poison().class(),
+        Some(Sqlstate::InternalError),
+        "the mark was made while the page's latch is held"
+    );
+    assert_eq!(
+        (g.content_epoch(), g.is_dirty()),
+        (2, true),
+        "page 2 is not marked at e: its copy was not installed"
+    );
+    assert_eq!(
+        pool.reserve_info().unwrap(),
+        before,
+        "the refused frame went back as a dropped one does"
+    );
+    assert_eq!(
+        pool.reserve_slot(0).unwrap(),
+        ReserveSlotInfo::Copy {
+            key: ImageKey::Lpid(2),
+            content_epoch: 1,
+            seq: 0,
+        },
+        "the first copy, alone"
+    );
+    // E13: the next acquisition.
+    drop(g);
+    drop(p);
+    let later = pool.pin_page(lpid(2), &Hold::nothing()).map(|_| ());
+    assert_stopped(
+        "pin_page after the refused write_guard",
+        &later,
+        Sqlstate::InternalError,
+    )
+    .unwrap();
+}
+
+/// `write_guard` answers `Internal` where the page's content epoch is above
+/// the `e` its caller passes (verdict A-7a's follow-up A-7a-F1; W2,
+/// `needs_copy`). `Pool::needs_copy`'s doc: "[`StoreError::Internal`] if it
+/// is above `e`: engine damage"; S-STORE §9.2 items 1 and 2. Page 1's first
+/// touch in epoch 2 leaves it dirty at content epoch 2. `Pool::write_guard`
+/// takes `e` from its caller, so a caller that passes the epoch before, 1,
+/// reaches the refusal with no seam. The caller sees the error; the mark is
+/// made while the latch is held; the page is as it was and W3 never ran;
+/// the next acquisition answers `Stopped`. The message is matched exactly,
+/// so that an install refusal, also `Internal`, cannot stand in for this
+/// one. Mutants DECISION-ERROR-IGNORED (W2's error dropped) and
+/// CE-ABOVE-NOT-REFUSED (the refusal removed).
+#[test]
+fn wg_epoch_above_e_answers_internal() {
+    // F1.
+    let (_file, pool, _oracle, _f_n) = fixture::<StdPrimitives>(&[], &[]).unwrap();
+    // F2: a clean page, so no copy; dirty at content epoch 2.
+    wg_first_touch(&pool, lpid(1), 0xC1).unwrap();
+    // F3.
+    let before = pool.reserve_info().unwrap();
+    let p = pin(&pool, lpid(1), &Hold::nothing()).unwrap();
+    let mut g = p.latch_exclusive().unwrap();
+    assert_eq!(
+        (g.content_epoch(), g.is_dirty()),
+        (2, true),
+        "page 1 before the call"
+    );
+    // F4: the epoch before the page's. The kill.
+    let stale = pool.epoch().unwrap() - 1;
+    let refused = pool.write_guard(&mut g, stale);
+    assert!(
+        matches!(
+            &refused,
+            Err(StoreError::Internal(m))
+                if m.as_str() == "a page's content epoch 2 is above the current epoch 1"
+        ),
+        "write_guard answered {refused:?}, not Internal for a content epoch above e: the \
+         refusal must reach the caller (DECISION-ERROR-IGNORED, CE-ABOVE-NOT-REFUSED)"
+    );
+    // F5, F6, F7: under the page's latch, still held.
+    assert_eq!(
+        pool.poison().class(),
+        Some(Sqlstate::InternalError),
+        "the mark was made while the page's latch is held"
+    );
+    assert_eq!(
+        (g.content_epoch(), g.is_dirty()),
+        (2, true),
+        "page 1 is as it was"
+    );
+    assert_eq!(
+        pool.reserve_info().unwrap(),
+        before,
+        "W3 never ran: no frame was drawn"
+    );
+    // F8: the next acquisition.
+    drop(g);
+    drop(p);
+    let later = pool.pin_page(lpid(1), &Hold::nothing()).map(|_| ());
+    assert_stopped(
+        "pin_page after the refused write_guard",
+        &later,
+        Sqlstate::InternalError,
+    )
+    .unwrap();
 }
