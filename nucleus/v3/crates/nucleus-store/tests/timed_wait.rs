@@ -476,8 +476,10 @@ fn rewait() -> Result<(), String> {
 }
 
 /// RW-2 (a): `check(PCT, ..)` and `check(RANDOM, ..)`. The exhaustive search
-/// of this fixture went past 400,000 executions in the rework's probe, so it
-/// is sampled.
+/// of this fixture went past 400,000 executions in the rework's probe, on
+/// shuttle-engine 0.1.8 with shuttle-std 0.1.5. On the pinned model checker
+/// (card A-4c0-T-F3) it ends at 113,825 executions, past the harness's
+/// cap, so the test stays sampled.
 #[test]
 fn t_timed_wait_harness_rewait() {
     let pct = check(PCT, rewait).unwrap();
@@ -989,20 +991,22 @@ fn lock_order() -> Result<(), String> {
     )
 }
 
-/// A-4c0-T-F1: `check(PCT, ..)` and `check(RANDOM, ..)`. The exhaustive search
-/// of this fixture reached the harness's cap in the card author's probe, so it
-/// is sampled.
+/// A-4c0-T-F1, made exhaustive by A-4c0-T-F3: `check(EXHAUSTIVE, ..)`, ending
+/// within the cap. On the pinned model checker (shuttle 0.9.10 with
+/// shuttle-engine 0.1.10, shuttle-schedulers 0.1.1 and shuttle-std 0.1.7) the
+/// search of this fixture ends at 81,400 executions; on shuttle-engine
+/// 0.1.8 with shuttle-std 0.1.5, which a fresh checkout resolved until
+/// 2026-12-18, it reached the cap, and the test was sampled.
 #[test]
 fn t_timed_wait_harness_lock_order() {
-    let pct = check(PCT, lock_order).unwrap();
+    let report = check(EXHAUSTIVE, lock_order).unwrap();
     println!(
-        "t_timed_wait_harness_lock_order: {:?}, {} executions",
-        PCT.explore, pct.executions
+        "t_timed_wait_harness_lock_order: {:?}, {} executions (cap {EXHAUSTIVE_CAP})",
+        EXHAUSTIVE.explore, report.executions
     );
-    let random = check(RANDOM, lock_order).unwrap();
-    println!(
-        "t_timed_wait_harness_lock_order: {:?}, {} executions",
-        RANDOM.explore, random.executions
+    assert!(
+        report.executions < EXHAUSTIVE_CAP,
+        "the search reached the cap"
     );
 }
 

@@ -38,7 +38,19 @@ nucleus-env = { path = "../nucleus-env" }
 [dev-dependencies]
 proptest = "1.12"
 # Card A-4c0: the model checker of the interleaving harness; dev-only, exact version.
+# Card A-4c0-T-F3: the three crates `shuttle` is made of, pinned exactly beside
+# it. `shuttle` requires `shuttle-engine ^0.1.8`, `shuttle-schedulers ^0.1.1`
+# and `shuttle-std ^0.1.5`, and this workspace has no lock file, so a fresh
+# checkout took the newest of each that the registry had: engine 0.1.8 with
+# std 0.1.5 until 2026-12-18, then 0.1.10 with 0.1.7, which changes the
+# schedules the harness explores and the execution counts its tests print
+# (S-STORE §15: a model test's result is a function of its bounds, its code
+# and the model checker). As `shuttle` is, these three are dev-only: nothing
+# here reaches a normal build, the wasm32 build included.
 shuttle = "=0.9.10"
+shuttle-engine = "=0.1.10"
+shuttle-schedulers = "=0.1.1"
+shuttle-std = "=0.1.7"
 nucleus-env = { path = "../nucleus-env", features = ["sim"] }
 # Self dev-dependency (card X-0-F1-F1): cargo unifies its features into the
 # lib copy the integration tests link, so `tests/btree_model.rs` sees
