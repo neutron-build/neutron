@@ -275,9 +275,18 @@ fn bare_constant(expr: &AExpr) -> bool {
 }
 
 impl Binder<'_> {
-    /// Bind a query (docs/C-2-binder.md §4's queries).
+    /// Bind a query (docs/C-2-binder.md §4's queries): a statement's own, or a
+    /// subquery's, in FROM or in an expression.
     pub(crate) fn bind_query(&mut self, query: &Query) -> Result<BoundQuery, BindError> {
-        self.bind_query_with(query, None)
+        // A subquery's output expressions are its own select list's, whatever
+        // clause the expression around it is bound in: one written in RETURNING
+        // is RETURNING's only at its own level, so an aggregate in a subquery of
+        // RETURNING is the subquery's and binds, as PG17's is its query's (§2.6;
+        // card C-2k, D-4).
+        let saved = std::mem::replace(&mut self.output_clause, Clause::SelectList);
+        let bound = self.bind_query_with(query, None);
+        self.output_clause = saved;
+        bound
     }
 
     /// [`Binder::bind_query`], with `pushed`, an ORDER BY written over the

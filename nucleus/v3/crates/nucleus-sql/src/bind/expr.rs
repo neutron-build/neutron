@@ -28,6 +28,56 @@ use crate::statement::{
 };
 use crate::types;
 
+/// §3.1's spellings that PG17 lists with catcode C (§3.5): written unquoted
+/// and unqualified in function position they are no call in its grammar, so
+/// the statement fails with 42601 before §3.5's steps (card C-2k, D-6).
+const TYPE_KEYWORDS: [&str; 13] = [
+    "bigint",
+    "boolean",
+    "decimal",
+    "float",
+    "int",
+    "integer",
+    "interval",
+    "numeric",
+    "real",
+    "smallint",
+    "time",
+    "timestamp",
+    "varchar",
+];
+
+/// The first token of a call's argument list as written, for the 42601 of a
+/// type keyword in function position (§3.5; card C-2k, D-6): the first
+/// argument's, `(` when there is none. PG17's message names the token at
+/// which its grammar stops, which depends on the keyword; this is 17.11's for
+/// the doc's pair, `varchar('x')`, and of ours elsewhere.
+fn first_token(args: &FunctionArguments) -> String {
+    match args {
+        FunctionArguments::List(list) => list
+            .args
+            .first()
+            .map(|arg| match arg {
+                FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) => first_token_of(expr),
+                _ => "(".to_owned(),
+            })
+            .unwrap_or_else(|| "(".to_owned()),
+        FunctionArguments::None | FunctionArguments::Subquery(_) => "(".to_owned(),
+    }
+}
+
+/// [`first_token`]'s rule over one expression: a string constant's text in
+/// single quotes, `(` for anything else.
+fn first_token_of(expr: &AExpr) -> String {
+    match expr {
+        AExpr::Value(value) => match &value.value {
+            Value::SingleQuotedString(text) => format!("'{text}'"),
+            _ => "(".to_owned(),
+        },
+        _ => "(".to_owned(),
+    }
+}
+
 /// One node of an operator chain, with the parts that are not its tail child.
 pub(crate) enum Spine<'a> {
     /// An infix operator; the tail child is its left operand.
@@ -646,6 +696,13 @@ impl Binder<'_> {
             }
             AExpr::Array(array) => self.bind_array(&array.elem, clause),
             AExpr::Interval(interval) => {
+                // `interval('1 day')`: the pin nests the parenthesized constant, and
+                // PG17's grammar has no call of the keyword (§3.5; card C-2k, D-6).
+                if let AExpr::Nested(inner) = interval.value.as_ref() {
+                    return Err(BindError::TypeKeywordCall {
+                        token: first_token_of(inner),
+                    });
+                }
                 let AExpr::Value(value) = interval.value.as_ref() else {
                     return Err(not_supported("INTERVAL over a non-string"));
                 };
@@ -1010,6 +1067,19 @@ impl Binder<'_> {
         let mut notices = Vec::new();
         let name = crate::bind::name::object_name(&function.name, &mut notices)?;
         self.notices.extend(notices);
+        // A type keyword in function position is no call in PG17's grammar: 42601
+        // before any argument is bound and before resolution (§3.5; card C-2k, D-6).
+        if let [ObjectNamePart::Identifier(id)] = function.name.0.as_slice()
+            && id.quote_style.is_none()
+            && name
+                .parts
+                .first()
+                .is_some_and(|part| TYPE_KEYWORDS.contains(&part.as_str()))
+        {
+            return Err(BindError::TypeKeywordCall {
+                token: first_token(&function.args),
+            });
+        }
         // The special forms of §3.6 by their keyword: unqualified and unquoted.
         // A quoted `"coalesce"` is a function of that name (§2.1), as PG17 has it.
         let mut keyword = None;

@@ -896,6 +896,15 @@ fn check_function(function: &sqlparser::ast::Function) -> Result<(), BindError> 
     // is (§4 `row constructors`), by its keyword: one unquoted, unqualified
     // name spelling `row` in any case. A quoted `"row"` or a qualified name
     // is a function's, and binds as one (card C-2d, follow-up C-2c-F4).
+    // `ARRAY(SELECT …)`, which the pin builds as a call of `array` over a subquery,
+    // is `ARRAY subqueries` by name (§4; spec card C-2-SPEC-4 D-5; card C-2k, D-7).
+    if let [ObjectNamePart::Identifier(id)] = function.name.0.as_slice()
+        && id.quote_style.is_none()
+        && id.value.eq_ignore_ascii_case("array")
+        && matches!(function.args, FunctionArguments::Subquery(_))
+    {
+        return Err(refuse("ARRAY subqueries"));
+    }
     if let [ObjectNamePart::Identifier(id)] = function.name.0.as_slice()
         && id.quote_style.is_none()
         && id.value.eq_ignore_ascii_case("row")
