@@ -1,9 +1,10 @@
-//! Card A-3c-C-B's checkpoint support (Work 8): S3's first touch, as
-//! `write_guard`'s will be where the page needs the epoch copy (S-STORE §15
-//! S3, §5.6 "When it copies" and "Reserve"), and the checkpoint fixture its
-//! tests start from (§13 step 2). Each driver is doc-commented with the card
-//! it stands for. Nothing here is store code: a driver calls the pool the way
-//! its card says that caller will. The card's rework adds one fixture,
+//! Card A-3c-C-B's checkpoint support (Work 8): S3's first touch, making the
+//! epoch copy itself where the page needs it, as `Pool::write_guard` does
+//! since card A-7a (S-STORE §15 S3, §5.6 "When it copies" and "Reserve"), and
+//! the checkpoint fixture its tests start from (§13 step 2). Each driver is
+//! doc-commented with the card it stands for. Nothing here is store code: a
+//! driver calls the pool the way its card says that caller will. The card's
+//! rework adds one fixture,
 //! [`ckpt_fixture_full`], whose last dirty page sits in the pool's last
 //! ordinary frame (verdict A-3c-C-B-F1 (d)).
 //!
@@ -51,8 +52,10 @@ fn invalid(what: &str) -> StoreError {
 
 /// S3, a first touch (card A-3c-C-B, Work 8; S-STORE §15 S3's first case,
 /// "`write_guard`'s first touch, copy and install, which call the reserve's
-/// draw and claim"; §5.6 "When it copies"), as `write_guard`'s will be where
-/// the copy is needed: `g = pin.latch_exclusive()`; if
+/// draw and claim"; §5.6 "When it copies"), as `Pool::write_guard` does where
+/// the copy is needed (card A-7a built it; a page this function touched is at
+/// content epoch `e`, so the store's `write_guard` on it copies nothing):
+/// `g = pin.latch_exclusive()`; if
 /// `pool.needs_epoch_copy(&g)`, a reserve frame is acquired holding `g`
 /// ("The copy's install is under the latch of the page it preserves", and "a
 /// writer that holds a MapLeaf's latch in `write_guard` can claim a copy"),
@@ -161,8 +164,10 @@ pub fn ckpt_fixture<P: Primitives>(
 /// at content epoch 1. Then `s1_flip` runs (image 1; `e` 2; the list open),
 /// and each MapLeaf, resident and dirty since its creation, is pre-touched
 /// through [`s3_first_touch`] (§5.6's MapLeaf sentence, card A-3c-C-C's Work
-/// 3: D1's adoptions set an entry in it, and the touch check refuses a
-/// mutation at content epoch `e − 1` until the map phase has taken it).
+/// 3: D1's adoptions set an entry in it; since card A-7a that entry set goes
+/// through `Pool::write_guard`, which would copy it at content epoch `e − 1`
+/// itself, so the pre-touch stays only to make the nine copies before step
+/// 2's first adoption).
 /// The reserve's five frames take the first five copies, and the next four
 /// first touches claim the oldest ones, whose four records are listed. The
 /// pool and its file.
@@ -241,8 +246,11 @@ pub fn first_touch<P: Primitives>(
 /// which makes the epoch copy where [`Pool::needs_epoch_copy`] says so. A
 /// test calls it right after its flip, before a mutation of those MapLeafs'
 /// entries in the new epoch (the data phase's adoption of a page it maps, an
-/// eviction's entry set), which the touch check refuses without the copy
-/// until A-7a's `write_guard` makes it. The copies stay in the reserve until
+/// eviction's entry set), which since card A-7a goes through
+/// `Pool::write_guard` and makes the copy itself where §5.6 says so: after
+/// the pre-touch the MapLeaf is at content epoch `e`, so the store's call on
+/// it copies nothing, and the copy is made before the first store call that
+/// needs it. The copies stay in the reserve until
 /// a claim or the map phase takes them: at `F` 18 (`R` 3) at most three are
 /// made without a claim, at `F` 46 (`R` 5) at most five.
 pub fn s3_touch_leaves<P: Primitives>(

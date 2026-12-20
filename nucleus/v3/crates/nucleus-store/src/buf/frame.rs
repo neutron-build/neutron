@@ -148,7 +148,8 @@ pub(crate) struct FrameContent {
     pub(crate) freed: bool,
     /// The content epoch (§1), low 32 bits, as the header and the map entry
     /// hold it. Card A-3a stores it and compares it with nothing but
-    /// `mark_written`'s reference; A-7a's `write_guard` decides the rest.
+    /// `mark_written`'s reference; card A-7a's [`Pool::write_guard`] (§5.6)
+    /// decides the rest.
     pub(crate) content_epoch: u32,
 }
 
@@ -817,8 +818,9 @@ impl<H: File, P: Primitives> fmt::Debug for SharedGuard<'_, H, P> {
 
 /// An exclusive latch on a frame (§5.3): from a [`Pin`], which it borrows,
 /// or inside a [`CreatedPage`]. It reads and writes as the whole page; a
-/// caller mutates the bytes only after [`ExclusiveGuard::mark_dirty`]
-/// returns `Ok` (A-7a's `write_guard` calls it).
+/// caller mutates the bytes only after [`ExclusiveGuard::write_guard`] (§5.6,
+/// card A-7a) returns `Ok`, or, for a page just created, after
+/// [`ExclusiveGuard::mark_dirty`], which `write_guard` ends with.
 pub struct ExclusiveGuard<'a, H: File, P: Primitives = StdPrimitives> {
     content: LatchExclusive<'a, H, P>,
     pool: &'a Pool<H, P>,

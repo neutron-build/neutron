@@ -2313,7 +2313,7 @@ fn e6_after_map_built_case() -> Result<(), String> {
         }
         // M5 wrote MapLeaf 2 and marked it built; the record's slot, the
         // current home, was kept. C holds nothing: X mutates the MapLeaf
-        // (taken, so the touch check goes on) and evicts it.
+        // (taken, so `write_guard` makes no copy) and evicts it.
         let x = touched_and_evicted(&pool, 9, 0x99).and_then(|()| match evict(&pool, mapleaf(2)) {
             Ok(EvictOutcome::Obtained(_)) => Ok(()),
             Ok(other) => Err(format!("the eviction gave {other:?}")),

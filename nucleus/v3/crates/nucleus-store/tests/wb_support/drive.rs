@@ -171,9 +171,9 @@ pub fn s3_new_page<'p, P: Primitives>(
     Err(invalid("restart bound exceeded"))
 }
 
-/// S3, a first touch (as `write_guard`'s will be where no copy is needed):
-/// latch the page exclusively, `mark_dirty(pool.epoch())`, write `marker` at
-/// `MARK`.
+/// S3, a first touch (as `Pool::write_guard` does where no copy is needed,
+/// which card A-7a built): latch the page exclusively,
+/// `mark_dirty(pool.epoch())`, write `marker` at `MARK`.
 pub fn s3_touch<P: Primitives>(
     pool: &Pool<WbFile, P>,
     p: &Pin<'_, WbFile, P>,

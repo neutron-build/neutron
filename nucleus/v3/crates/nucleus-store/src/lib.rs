@@ -41,7 +41,9 @@
 //!   A-3c-C): the reserve set apart from ordinary use and the list a flip
 //!   opens (S-STORE §5.6, §13); the reserve's draw and claim, S3's first
 //!   touch, §5.2's previous-epoch write and step 2's data phase (card
-//!   A-3c-C-B); step 2's map phase and the image refs (card A-3c-C-C).
+//!   A-3c-C-B); step 2's map phase and the image refs (card A-3c-C-C); card
+//!   A-7a: `write_guard` (§5.6), the epoch copy-on-write every page mutation
+//!   goes through.
 //! - `buf`'s frame acquisition and pool sizing (card A-3b-0): clock
 //!   eviction of clean victims with `try_latch`, the wait for an unpin,
 //!   and the minimum pool size at open with R-1-memory's values
@@ -95,8 +97,7 @@
 //!   `PoolStarved` (§5.2), for good: such a pool writes none (a write-back
 //!   pool writes a dirty victim from before the last flip, card A-3c-C-B);
 //!   no current page map behind its `CurrentRef` in a pool built with
-//!   `Pool::new` (card A-3c builds one for `Pool::with_writeback`); no
-//!   `write_guard` (§5.6): A-7a;
+//!   `Pool::new` (card A-3c builds one for `Pool::with_writeback`);
 //! - latch scope (§5.3 "No latch escapes a call"; §5.6's restart rule):
 //!   `buf` leaves both to its callers (its blocking `pin` may read a page,
 //!   so a caller under latches uses it only where §5.3 allows a read), which
@@ -112,7 +113,7 @@
 //! - no tree directory or root table (§6.8): A-7b;
 //! - WAL: the record codec (§12.2, §12.3) is card A-6a's; segments, the
 //!   writer and the walk (§12.1, §12.4–§12.6): A-6b, A-6c, A-6d; the
-//!   checkpoint (§13): A-7a, A-7b, A-7c; recovery (§14): A-7d.
+//!   checkpoint (§13): A-7b, A-7c; recovery (§14): A-7d.
 //!
 //! Every later A-card that removes a departure deletes or narrows its line.
 #![deny(clippy::indexing_slicing)]

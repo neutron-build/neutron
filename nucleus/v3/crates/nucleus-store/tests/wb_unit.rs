@@ -2045,8 +2045,10 @@ fn evict_steps() {
     evict_out(pool, mapleaf(0)).unwrap();
     assert_eq!(s1_flip(pool).unwrap(), 2);
     // Card A-3c-C-C, Work 8: x's eviction sets its entry in MapLeaf 0, clean
-    // at content epoch `e − 1`, which the touch check refuses until the map
-    // phase has taken it (§5.6): the MapLeaf is pre-touched first.
+    // at content epoch `e − 1`; since card A-7a that entry set goes through
+    // `Pool::write_guard`, which copies the MapLeaf where §5.6 says so. The
+    // pre-touch stays, so that the copy is made before the eviction under
+    // test.
     s3_touch_leaves(pool, &[0]).unwrap();
     {
         let p = pin(pool, lpid(1), &Hold::nothing()).unwrap();
