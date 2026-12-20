@@ -38,11 +38,18 @@ pub(crate) enum Failure {
 
 impl Failure {
     fn error(&self, from: PgType, to: PgType) -> BindError {
-        // PG17 names both types with `format_type_be`, without a typmod.
+        // PG17 names both types with `format_type_be`, without a typmod, and so
+        // does §3.6's 42804 (card C-2k, D-5).
         let from = PgType::bare(from.oid);
         let to = PgType::bare(to.oid);
         match self {
             Failure::Explicit | Failure::Implicit => {
+                // An array to an array names the element types (§3.1; card C-2k, D-5).
+                let (from, to) =
+                    match (types::array_element(from.oid), types::array_element(to.oid)) {
+                        (Some(from), Some(to)) => (PgType::bare(from), PgType::bare(to)),
+                        _ => (from, to),
+                    };
                 BindError::CannotCast(types::format_type(from), types::format_type(to))
             }
             Failure::Column(column) => BindError::ColumnTypeMismatch {

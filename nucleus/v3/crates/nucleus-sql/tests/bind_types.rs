@@ -43,7 +43,7 @@ fn t_bind_types() {
         // Card C-2f, follow-up C-2e-F4 (verdict C-2e's T-9 (a); 17.11, the C-2e gate's `g2e5.out` R3 and `c2e3.out` g1): a cast of an element to its own array type is no array of one element. `1::integer[]` is a cast of an int4 to a type no `pg_cast` row and no I/O path reaches (§3.4): 42846.
         ("SELECT 1::integer[]", Expect::Err("42846", "cannot cast type integer to integer[]", "", "")),
         // The row as it was, with an unknown literal for the int4 one: the §2.5 names of a cast to an array type, which an unknown constant never took the one-element branch for.
-        ("SELECT '{1}'::integer[], '{1}'::int4[], '{1}'::integer ARRAY, 'ab'::varchar(3)[], 'ab'::text[]", Expect::Outputs(&[("int4", "integer[]"), ("int4", "integer[]"), ("int4", "integer[]"), ("varchar", "character varying[]"), ("text", "text[]")])),
+        ("SELECT '{1}'::integer[], '{1}'::int4[], '{1}'::integer ARRAY, 'ab'::varchar(3)[], 'ab'::text[]", Expect::Outputs(&[("int4", "integer[]"), ("int4", "integer[]"), ("int4", "integer[]"), ("varchar", "character varying(3)[]"), ("text", "text[]")])),
         // The same follow-up, R1 and R2 (17.11, `g2e5.out` R1 and R2): a string converts by I/O to its own array type, so a text holding `{a,b}` is the array `{a,b}` and no array of one element. Their nodes are rows of the `First` table below.
         ("SELECT 1::nosuchtype", Expect::Err("42704", "type \"nosuchtype\" does not exist", "", "")),
         ("SELECT 1::bpchar", Expect::Err("0A000", "not supported yet: type character", "", "")),
@@ -230,6 +230,44 @@ fn t_bind_types() {
         ("INSERT INTO t VALUES (1, 'x') ON CONFLICT (a) DO UPDATE SET b = t.b || 'y'", Expect::Outputs(&[])),
         ("INSERT INTO t VALUES (1, 'x') ON CONFLICT (a) DO UPDATE SET b = 'z' WHERE t.c > 0", Expect::Outputs(&[])),
         ("SELECT excluded.a FROM t", Expect::Err("42P01", "missing FROM-clause entry for table \"excluded\"", "", "")),
+        // §3.1, draft 4 (card C-2k): how a message names a type. The 42846 of an array
+        // cast names the element types; §3.6's 42804 and the other 42846 name their types
+        // without a typmod.
+        ("SELECT ARRAY[1]::date[]", Expect::Err("42846", "cannot cast type integer to date", "", "")),
+        ("SELECT 1::varchar(2)[]", Expect::Err("42846", "cannot cast type integer to character varying[]", "", "")),
+        ("SELECT 1::varchar(2) UNION SELECT 2", Expect::Err("42804", "UNION types character varying and integer cannot be matched", "", "")),
+        // §3.1, draft 4 (card C-2k): a type name written with its database.
+        ("SELECT 1::postgres.pg_catalog.int4", Expect::Outputs(&[("int4", I)])),
+        ("SELECT 1::nosuch.int4", Expect::Err("3F000", "schema \"nosuch\" does not exist", "", "")),
+        ("SELECT 1::otherdb.pg_catalog.int4", Expect::Err("0A000", "cross-database references are not implemented: otherdb.pg_catalog.int4", "", "")),
+        // §3.1, draft 4 (card C-2k): a modifier on a type that takes none fails naming the
+        // type as written, whatever the modifiers are.
+        ("SELECT 1::\"int4\"(5)", Expect::Err("42601", "type modifier is not allowed for type \"int4\"", "", "")),
+        ("SELECT 1::pg_catalog.int4(2147483648)", Expect::Err("42601", "type modifier is not allowed for type \"pg_catalog.int4\"", "", "")),
+        ("SELECT '{a}'::int4(5)[]", Expect::Err("42601", "type modifier is not allowed for type \"int4[]\"", "", "")),
+        // §3.1, draft 4 (card C-2k): a modifier outside int4, the number as written; then a
+        // wrong count, 22023; then the typmod rules.
+        ("SELECT '10:00'::\"time\"(2147483648)", Expect::Err("22003", "value \"2147483648\" is out of range for type integer", "", "")),
+        ("SELECT 'x'::\"varchar\"(000000000002147483648)", Expect::Err("22003", "value \"000000000002147483648\" is out of range for type integer", "", "")),
+        ("SELECT '10:00'::\"time\"(1,2)", Expect::Err("22023", "invalid type modifier", "", "")),
+        ("SELECT '2020-01-01'::\"timestamp\"(1,2)", Expect::Err("22023", "invalid type modifier", "", "")),
+        ("SELECT '2020-01-01'::\"timestamptz\"(1,2)", Expect::Err("22023", "invalid type modifier", "", "")),
+        ("SELECT 'x'::\"varchar\"(0)", Expect::Err("22023", "length for type varchar must be at least 1", "", "")),
+        ("SELECT 'x'::\"varchar\"(3), 1::pg_catalog.numeric(5,2), 'x'::pg_catalog.varchar(5)", Expect::Outputs(&[("varchar", "character varying(3)"), ("numeric", "numeric(5,2)"), ("varchar", "character varying(5)")])),
+        // §3.1, draft 4 (card C-2k): a quoted or qualified interval's modifiers are a range
+        // mask and a precision (PG17 `intervaltypmodin`).
+        ("SELECT '1 day'::\"interval\"(32767, 3)", Expect::Outputs(&[("interval", "interval(3)")])),
+        ("SELECT '1 day'::\"interval\"(1,2)", Expect::Err("22023", "invalid INTERVAL type modifier", "", "")),
+        // An array type's printed name carries its element's typmod, `[]` after (§3.1; card
+        // C-2k, D-5 (c)): `format_type` as the test harness renders it.
+        ("SELECT NULL::varchar(2)[]", Expect::Outputs(&[("varchar", "character varying(2)[]")])),
+        // By the rule; not observed (§3.1, the name as written: PG17's grammar makes the
+        // type's name of the keyword): card C-2k, D-5 (d) and T-6.
+        ("SELECT 1::int4(5)", Expect::Err("42601", "type modifier is not allowed for type \"int4\"", "", "")),
+        // §3.8, draft 4 (card C-2k): RETURNING reaches the target by its name, and an INSERT's
+        // source does not.
+        ("INSERT INTO t(a) SELECT t.a", Expect::Err("42P01", "invalid reference to FROM-clause entry for table \"t\"", "There is an entry for table \"t\", but it cannot be referenced from this part of the query.", "")),
+        ("INSERT INTO t VALUES (2) RETURNING t.a", Expect::Outputs(&[("a", I)])),
     ]
     .into_iter()
     .map(|(s, e)| (s.to_string(), e))
@@ -278,7 +316,7 @@ fn t_bind_types() {
         (
             "SELECT '{2020-01-01 00:00:00}'::timestamp(9)[]",
             "TIMESTAMP(9) precision reduced to maximum allowed, 6",
-            "timestamp without time zone[]",
+            "timestamp(6) without time zone[]",
         ),
     ] {
         let s = bind(&c, "postgres", DEFAULT_PATH, sql).unwrap();
@@ -291,8 +329,8 @@ fn t_bind_types() {
             nucleus_sql::Severity::Warning
         ));
     }
-    // The array type's typmod is its element's, 6 here; `format_type` prints
-    // no array typmod (card C-2e, D-1 and T-9).
+    // The array type's typmod is its element's, 6 here; `format_type` prints the
+    // element's typmod, `[]` after (card C-2e, D-1 and T-9; card C-2k, D-5 (c)).
     let s = bind(
         &c,
         "postgres",

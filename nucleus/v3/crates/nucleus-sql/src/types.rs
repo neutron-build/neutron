@@ -383,7 +383,8 @@ pub(crate) fn type_row(catalog_row: Option<TypeRow>, oid: u32) -> Option<TypeRow
 /// reaches it with a client-visible name.
 pub fn format_type(ty: PgType) -> String {
     if let Some(elem) = array_element(ty.oid) {
-        return format!("{}[]", scalar_row(elem).map(|t| t.name).unwrap_or(""));
+        // The element's name and typmod, `[]` after (PG17 `format_type`; §3.1; card C-2k, D-5).
+        return format!("{}[]", format_type(PgType::with_typmod(elem, ty.typmod)));
     }
     let Some(t) = TYPES
         .iter()
@@ -722,8 +723,10 @@ pub fn unsupported_type(spelling: String) -> BindError {
 enum Written<'a> {
     /// A scalar of the slice that takes no typmod.
     Scalar(u32),
-    /// An integer type that takes no typmod, with what was written after it.
-    Integer(u32, &'a Option<u64>),
+    /// An integer type that takes no typmod, with what was written after it
+    /// and the keyword as written, which PG17's grammar makes the type's name
+    /// (§3.1, card C-2k, D-5).
+    Integer(u32, &'a Option<u64>, &'static str),
     /// `float` with what was written after it.
     Float(&'a ExactNumberInfo),
     /// `numeric` or `decimal` with what was written after it.
@@ -809,22 +812,22 @@ fn written(dt: &DataType) -> Written<'_> {
         TinyInt(f0) => with_u64("tinyint", f0),
         TinyIntUnsigned(f0) => with_u64("tinyint unsigned", f0),
         UTinyInt => s("utinyint"),
-        Int2(f0) => Written::Integer(INT2, f0),
+        Int2(f0) => Written::Integer(INT2, f0, "int2"),
         Int2Unsigned(f0) => with_u64("int2 unsigned", f0),
-        SmallInt(f0) => Written::Integer(INT2, f0),
+        SmallInt(f0) => Written::Integer(INT2, f0, "smallint"),
         SmallIntUnsigned(f0) => with_u64("smallint unsigned", f0),
         USmallInt => s("usmallint"),
         MediumInt(f0) => with_u64("mediumint", f0),
         MediumIntUnsigned(f0) => with_u64("mediumint unsigned", f0),
-        Int(f0) => Written::Integer(INT4, f0),
-        Int4(f0) => Written::Integer(INT4, f0),
-        Int8(f0) => Written::Integer(INT8, f0),
+        Int(f0) => Written::Integer(INT4, f0, "integer"),
+        Int4(f0) => Written::Integer(INT4, f0, "int4"),
+        Int8(f0) => Written::Integer(INT8, f0, "int8"),
         Int16 => s("int16"),
         Int32 => s("int32"),
         Int64 => s("int64"),
         Int128 => s("int128"),
         Int256 => s("int256"),
-        Integer(f0) => Written::Integer(INT4, f0),
+        Integer(f0) => Written::Integer(INT4, f0, "integer"),
         IntUnsigned(f0) => with_u64("integer unsigned", f0),
         Int4Unsigned(f0) => with_u64("integer unsigned", f0),
         IntegerUnsigned(f0) => with_u64("integer unsigned", f0),
@@ -836,7 +839,7 @@ fn written(dt: &DataType) -> Written<'_> {
         UInt64 => s("uint64"),
         UInt128 => s("uint128"),
         UInt256 => s("uint256"),
-        BigInt(f0) => Written::Integer(INT8, f0),
+        BigInt(f0) => Written::Integer(INT8, f0, "bigint"),
         BigIntUnsigned(f0) => with_u64("bigint unsigned", f0),
         UBigInt => s("ubigint"),
         Int8Unsigned(f0) => with_u64("int8 unsigned", f0),
@@ -981,9 +984,9 @@ pub(crate) fn resolve_data_type(
 ) -> Result<ResolvedType, BindError> {
     match written(dt) {
         Written::Scalar(oid) => Ok(ResolvedType::bare(oid)),
-        Written::Integer(oid, None) => Ok(ResolvedType::bare(oid)),
-        Written::Integer(oid, Some(_)) => {
-            Err(BindError::TypmodNotAllowed(format_type(PgType::bare(oid))))
+        Written::Integer(oid, None, _) => Ok(ResolvedType::bare(oid)),
+        Written::Integer(_, Some(_), spelling) => {
+            Err(BindError::TypmodNotAllowed(spelling.to_owned()))
         }
         Written::Float(ExactNumberInfo::None) => Ok(ResolvedType::bare(FLOAT8)),
         Written::Float(ExactNumberInfo::Precision(p)) => Ok(ResolvedType::bare(float_type(*p)?)),
@@ -1045,7 +1048,13 @@ pub(crate) fn resolve_data_type(
         }
         Written::Array(def) => {
             let elem = array_element_type(def)?;
-            let elem = resolve_data_type(elem, lookup)?;
+            let elem = resolve_data_type(elem, lookup).map_err(|error| match error {
+                // The array is named as written: its element's name, `[]` after (§3.1; card C-2k, D-5).
+                BindError::TypmodNotAllowed(name) => {
+                    BindError::TypmodNotAllowed(format!("{name}[]"))
+                }
+                other => other,
+            })?;
             match array_of(elem.r#type.oid) {
                 // An array type's typmod is its element's, and the element's WARNINGs are
                 // the array type's (PG17 `typenameTypeIdAndMod`: `_varchar`'s `typmodin` is
@@ -1092,7 +1101,8 @@ pub(crate) fn resolve_data_type(
 /// an int32 first, as PG17 reads a typmod: one past it is 22003 `value "%s"
 /// is out of range for type integer`; then a wrong count is 22023 `invalid
 /// type modifier` (numeric's, `invalid NUMERIC type modifier`). Both are PG
-/// 17.11's by verdict C-2a (follow-up C-2a-F4), not yet pairs of the doc. A
+/// 17.11's by verdict C-2a (follow-up C-2a-F4), pairs of the doc since draft 4
+/// (§3.1; card C-2k). A
 /// quoted or schema-qualified `interval`'s modifiers are PG17's
 /// `intervaltypmodin`'s, not the keyword spelling's precision: a range mask
 /// and an optional precision (card C-2d, follow-up C-2c-F2).
@@ -1291,7 +1301,7 @@ pub(crate) fn slice_type_name(
     custom: &mut dyn FnMut(&ObjectName) -> Option<u32>,
 ) -> Option<&'static str> {
     Some(match written(dt) {
-        Written::Scalar(oid) | Written::Integer(oid, _) => slice_name(oid)?,
+        Written::Scalar(oid) | Written::Integer(oid, _, _) => slice_name(oid)?,
         Written::Float(info) => match info {
             ExactNumberInfo::None => "float8",
             // `float_type`'s rule: float4 to 24, float8 from 25.
@@ -1332,7 +1342,7 @@ pub(crate) fn spelled_type(dt: &DataType) -> String {
     match written(dt) {
         Written::Outside(spelling) => spelling,
         Written::Scalar(oid) => format_type(PgType::bare(oid)),
-        Written::Integer(oid, _) => format_type(PgType::bare(oid)),
+        Written::Integer(oid, _, _) => format_type(PgType::bare(oid)),
         Written::Float(ExactNumberInfo::None) => "float".to_owned(),
         Written::Float(info) => format!("float{}", exact_number_info(info)),
         Written::Numeric(info) => format!("numeric{}", exact_number_info(info)),

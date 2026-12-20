@@ -498,7 +498,8 @@ impl<'a> Binder<'a> {
     /// the effective path's is searched (§2.2). Absent → 42704
     /// `type "%s" does not exist`, naming a qualified name as written after
     /// §2.1 (`public.int4`, as PG17 does); a missing schema → 3F000 naming
-    /// the schema alone.
+    /// the schema alone, and another database → 0A000 without quotes (§3.1;
+    /// card C-2k, D-5).
     fn lookup_type(
         &self,
         parts: &[sqlparser::ast::Ident],
@@ -521,6 +522,12 @@ impl<'a> Binder<'a> {
                 .cloned()
                 .unwrap_or_else(|| written.clone());
             BindError::SchemaNotFound(schema)
+        })
+        .map_err(|error| match error {
+            // A type of another database is named as a column reference is, without
+            // quotes (§3.1; card C-2k, D-5).
+            BindError::CrossDatabase(written) => BindError::CrossDatabaseReference(written),
+            other => other,
         })?;
         match target {
             name::Target::Path(name) => {
@@ -550,11 +557,9 @@ impl<'a> Binder<'a> {
             // OFFSET names itself, as PG17's `transformLimitClause` does (card C-2f, D-10).
             Clause::Offset => Some("OFFSET"),
             Clause::ConflictWhere => Some("WHERE"),
-            Clause::SelectList
-            | Clause::Having
-            | Clause::OrderBy
-            | Clause::Returning
-            | Clause::ConflictTarget => None,
+            // RETURNING names itself, as OFFSET does (§2.6; card C-2k, D-4).
+            Clause::Returning => Some("RETURNING"),
+            Clause::SelectList | Clause::Having | Clause::OrderBy | Clause::ConflictTarget => None,
         }
     }
 
