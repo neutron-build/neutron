@@ -9,8 +9,17 @@
 //! the controller opens; every bound is a count. Every threaded test records,
 //! releases every paused thread, joins, then asserts.
 //!
+//! `t_alloc_restart_pool_floor` has one bound on a clock besides (card
+//! A-4a-F-F1; verdict A-4a-F, F1): its waits are each ended by a deadline,
+//! so a thread left paused fails that test instead of hanging the gate. Its
+//! controller takes every event through one door ([`next_event`]), and no
+//! pause arrival is ever passed over: one it was not waiting for is queued
+//! or is an error ([`take_arrival`]). No other test here reads a clock.
+//!
 //! Mutants: RESTART-KEEPS-EMPTY-MAPLEAF (`t_alloc_restart_pool_floor`),
-//! MAPPIN-KEPT (`t_pool_floor_scattered_full`).
+//! MAPPIN-KEPT (`t_pool_floor_scattered_full`); PASS-OVER-BACK, STRAY-PAUSE,
+//! DEADLINE-ZERO and JOIN-HANG (`t_alloc_restart_pool_floor`, card
+//! A-4a-F-F1).
 
 mod btree_support;
 mod btree_wb_support;
@@ -22,6 +31,7 @@ use std::sync::Condvar as StdCondvar;
 use std::sync::Mutex as StdMutex;
 use std::sync::PoisonError;
 use std::thread;
+use std::time::{Duration, Instant};
 
 use btree_support::f_min;
 use btree_wb_support::{
@@ -347,6 +357,24 @@ const ROUND_BOUND: usize = 64;
 
 /// How many events a wait may pass before it is an error: a count.
 const EVENT_BOUND: usize = 4096;
+
+/// The note the watchdog sends the controller once [`WAIT_DEADLINE`] passed
+/// (card A-4a-F-F1).
+const DEADLINE: &str = "the test's deadline";
+
+/// How long all of `t_alloc_restart_pool_floor`'s waits together may last,
+/// on the clock: the test takes a tenth of a second, so a wait still open
+/// this long is a thread nothing will release or an event nothing will send.
+/// Its count bounds stay (the restart budget, [`EVENT_BOUND`],
+/// [`ROUND_BOUND`]): this ends the waits no count sees, where nothing at all
+/// happens (card A-4a-F-F1; verdict A-4a-F, F1: 1 hang in 9 gate runs).
+const WAIT_DEADLINE: Duration = Duration::from_secs(60);
+
+/// How long after [`WAIT_DEADLINE`] the script's threads have to end, once
+/// every pause is released, Z's rounds are closed and the gate is opened: a
+/// thread still running then is blocked in the store, and only ending the
+/// test binary ends the wait on it.
+const JOIN_GRACE: Duration = Duration::from_secs(30);
 
 /// The restart budget of both inserts together: a count.
 const RESTART_BUDGET: usize = 96;
@@ -757,23 +785,71 @@ struct Report {
     problems: Vec<String>,
 }
 
-/// The next event for which `want` answers true, passing over every other;
-/// `Err` when `stop` answers true first, or after [`EVENT_BOUND`] events.
+/// The next event of `t_alloc_restart_pool_floor`'s controller: the one door
+/// every wait of its script takes its events through (card A-4a-F-F1). The
+/// watchdog's [`DEADLINE`] note is an error that names the wait `what`, so
+/// no wait outlives [`WAIT_DEADLINE`]; every other event is the controller's.
+fn next_event(ctl: &Ctl<Tag, StdPrimitives>, what: &str) -> Result<Seen<Tag>, String> {
+    let seen = ctl.next_event()?;
+    if seen == Seen::Note(DEADLINE) {
+        return Err(format!(
+            "{what}: the test's deadline of {} s passed while the controller waited, so a thread \
+             is paused or blocked that nothing will release, or an event was never sent (card \
+             A-4a-F-F1)",
+            WAIT_DEADLINE.as_secs()
+        ));
+    }
+    Ok(seen)
+}
+
+/// What a wait of `t_alloc_restart_pool_floor`'s script does with an event
+/// it was not waiting for (card A-4a-F-F1; verdict A-4a-F, F1: the Base's
+/// waits before the rounds passed over an insert's `BeforeAlloc` arrival,
+/// and nothing then released that insert). Nothing is dropped. An insert's
+/// `BeforeAlloc` arrival, in whichever wait it comes and before or inside
+/// the rounds, goes to `waiting`, where the rounds take it; any other pause
+/// reached is an error, since the script releases no such pause.
+fn take_arrival(seen: Seen<Tag>, waiting: &mut Vec<usize>) -> Result<(), String> {
+    match seen {
+        Seen::Arrived(tag, _) if BEFORE_ALLOC.contains(&tag) => {
+            let i = usize::from(tag == BEFORE_ALLOC[1]);
+            if waiting.contains(&i) {
+                return Err(format!("{:?} arrived twice at its BeforeAlloc", INSERTS[i]));
+            }
+            waiting.push(i);
+            Ok(())
+        }
+        other @ Seen::Arrived(..) => Err(format!(
+            "a pause the script does not release was reached: {other:?}"
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// What each wait of the script does with an event it was not waiting for:
+/// [`take_arrival`] over the script's `waiting`.
+type Others<'a> = &'a mut dyn FnMut(Seen<Tag>) -> Result<(), String>;
+
+/// The next event for which `want` answers true, passing every other to
+/// `others`; `Err` when `stop` answers true first, at the deadline, or after
+/// [`EVENT_BOUND`] passed events.
 fn next_matching(
     ctl: &Ctl<Tag, StdPrimitives>,
     want: impl Fn(&Seen<Tag>) -> bool,
     stop: impl Fn(&Seen<Tag>) -> bool,
+    others: Others<'_>,
     what: &str,
 ) -> Result<Seen<Tag>, String> {
     let mut passed = 0;
     loop {
-        let seen = ctl.next_event()?;
+        let seen = next_event(ctl, what)?;
         if want(&seen) {
             return Ok(seen);
         }
         if stop(&seen) {
             return Err(format!("{what}: got {seen:?}"));
         }
+        others(seen)?;
         passed += 1;
         if passed > EVENT_BOUND {
             return Err(format!("{what}: {EVENT_BOUND} events passed without it"));
@@ -785,21 +861,24 @@ fn next_matching(
 type Want<'a> = &'a dyn Fn(&Seen<Tag>) -> bool;
 
 /// The next events until both `want`s have each answered true once, passing
-/// every other over; `Err` when `stop` answers true first, or after
-/// [`EVENT_BOUND`] events.
+/// every other to `others`; `Err` when `stop` answers true first, at the
+/// deadline, or after [`EVENT_BOUND`] passed events.
 fn wait_both(
     ctl: &Ctl<Tag, StdPrimitives>,
     wants: [Want<'_>; 2],
     stop: impl Fn(&Seen<Tag>) -> bool,
+    others: Others<'_>,
     what: &str,
 ) -> Result<(), String> {
     let mut got = [false; 2];
     let mut passed = 0;
     while !(got[0] && got[1]) {
-        let seen = ctl.next_event()?;
+        let seen = next_event(ctl, what)?;
+        let mut wanted = false;
         for i in 0..2 {
             if wants[i](&seen) {
                 got[i] = true;
+                wanted = true;
             }
         }
         if got[0] && got[1] {
@@ -807,6 +886,10 @@ fn wait_both(
         }
         if stop(&seen) {
             return Err(format!("{what}: got {seen:?}"));
+        }
+        // An event a want took is not one the wait passed over.
+        if !wanted {
+            others(seen)?;
         }
         passed += 1;
         if passed > EVENT_BOUND {
@@ -820,6 +903,89 @@ fn wait_both(
 /// or the queue's.
 fn is_stop(seen: &Seen<Tag>) -> bool {
     matches!(seen, Seen::Arrived(..) | Seen::Done(_) | Seen::Disconnected)
+}
+
+/// The deadline of `t_alloc_restart_pool_floor` (card A-4a-F-F1): what ends
+/// its waits when no event does. One thread runs [`Deadline::watch`] beside
+/// the script; the script marks the deadline finished when its last thread
+/// is joined.
+#[derive(Default)]
+struct Deadline {
+    /// Whether the script ended.
+    done: StdMutex<bool>,
+    wake: StdCondvar,
+}
+
+impl Deadline {
+    /// The script ended: every pause released, every thread joined.
+    fn finish(&self) {
+        *lock(&self.done) = true;
+        self.wake.notify_all();
+    }
+
+    /// Wait for the script's end until [`WAIT_DEADLINE`] passes; then send
+    /// the controller [`DEADLINE`], which ends whatever wait it is in, and
+    /// the script then releases, closes and opens everything on its way out.
+    /// A script that has not ended [`JOIN_GRACE`] later is blocked where no
+    /// note reaches it, in the store or on a thread the store does not end:
+    /// say so and abort the test binary, so `cargo test` fails instead of
+    /// hanging (gate.sh has no limit of its own). Nothing here panics.
+    fn watch(&self, ctl: &Ctl<Tag, StdPrimitives>) {
+        let start = Instant::now();
+        if self.until(start, WAIT_DEADLINE) {
+            return;
+        }
+        let _ = ctl.note(DEADLINE);
+        if self.until(start, WAIT_DEADLINE + JOIN_GRACE) {
+            return;
+        }
+        // The handle itself, not `eprintln!`: libtest captures what the
+        // threads a test spawned print, and an abort discards the capture.
+        let _ = std::io::Write::write_all(
+            &mut std::io::stderr(),
+            format!(
+                "t_alloc_restart_pool_floor: the test's deadline of {} s passed, and the test \
+                 had not ended {} s more. Its script releases every pause, closes Z's rounds and \
+                 opens the gate on its way out, and its controller is past its waits, so a thread \
+                 is blocked in the store. Aborting the test binary so the run fails instead of \
+                 hanging (card A-4a-F-F1).\n",
+                WAIT_DEADLINE.as_secs(),
+                JOIN_GRACE.as_secs()
+            )
+            .as_bytes(),
+        );
+        std::process::abort();
+    }
+
+    /// Wait until the script ended, or `until` after `start` passes:
+    /// whether it ended.
+    fn until(&self, start: Instant, until: Duration) -> bool {
+        let mut done = lock(&self.done);
+        while !*done {
+            let left = until.saturating_sub(start.elapsed());
+            if left.is_zero() {
+                break;
+            }
+            done = self
+                .wake
+                .wait_timeout(done, left)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        *done
+    }
+}
+
+/// Marks the [`Deadline`] finished when dropped: declared inside the scope's
+/// closure, it runs on every way out, a panic's included (card A-3c-C-F's
+/// release guard's rule), but not while a join blocks, which is what the
+/// deadline's abort is for.
+struct FinishOnDrop<'a>(&'a Deadline);
+
+impl Drop for FinishOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.finish();
+    }
 }
 
 /// `t_alloc_restart_pool_floor` (card A-4a-E-B, Work 3, its rounds re-cut by
@@ -896,7 +1062,16 @@ fn pool_floor() -> Result<(), String> {
         flip_gate: &flip_gate,
         report: &mut report,
     };
+    let deadline = Deadline::default();
+    let deadline = &deadline;
     let run = thread::scope(|s| {
+        // The watchdog goes first, before any thread of the script (card
+        // A-4a-F-F1), and is joined here: the guard below marks the deadline
+        // finished once the script's own joins returned, and the watchdog
+        // then ends at once.
+        let watching = ctl.clone();
+        s.spawn(move || deadline.watch(&watching));
+        let _finish = FinishOnDrop(deadline);
         let run = script.run(s);
         // Every path out released every pause, closed Z's rounds and opened
         // the flip's gate before the joins, which `run` made.
@@ -1096,7 +1271,10 @@ impl PoolFloor<'_> {
     /// The script, on scope `s`: the inserts and `Z` are spawned; both
     /// inserts reach their first `RestartPinned`; the flip; then the rounds
     /// until both inserts end. Every thread is joined before it returns,
-    /// and every pause is released first on every path out.
+    /// and every pause is released first on every path out. Every wait takes
+    /// its events through [`next_event`], so each ends at the test's
+    /// deadline, and hands what it was not waiting for to [`take_arrival`],
+    /// so no pause arrival is dropped (card A-4a-F-F1).
     fn run<'s, 'e>(&'s mut self, s: &'s Scope<'s, 'e>) -> Result<(), String> {
         let Self {
             fx,
@@ -1130,6 +1308,12 @@ impl PoolFloor<'_> {
         let mut hold: Option<nucleus_store::buf::GateHold<'_, WbFile, StdPrimitives>> = None;
         let mut flip: Option<std::thread::ScopedJoinHandle<'s, Result<(), String>>> = None;
         let script = (|| -> Result<(), String> {
+            // The inserts whose `BeforeAlloc` arrived and whose round is not
+            // served yet, from the first wait on (card A-4a-F-F1): an insert
+            // that takes the gate as the flip ends reaches its `BeforeAlloc`
+            // before the flip's `FLIP_DONE`, and that arrival is queued here,
+            // where the Base's waits dropped it and nothing released it.
+            let mut waiting: Vec<usize> = Vec::new();
             wait_both(
                 ctl,
                 [
@@ -1142,6 +1326,7 @@ impl PoolFloor<'_> {
                         Seen::Done(Tag::I1) | Seen::Done(Tag::I2) | Seen::Disconnected
                     )
                 },
+                &mut |seen| take_arrival(seen, &mut waiting),
                 "both inserts' first RestartPinned",
             )?;
             // The flip: the controller holds the gate shared, so that S1's
@@ -1170,6 +1355,7 @@ impl PoolFloor<'_> {
                         seen.reported_pool(S1_WAITING, Tag::Flip, HookPoint::GateExclusiveWaiting)
                     },
                     is_stop,
+                    &mut |seen| take_arrival(seen, &mut waiting),
                     "S1's GateExclusiveWaiting",
                 )?;
                 drop(hold.take());
@@ -1177,6 +1363,7 @@ impl PoolFloor<'_> {
                     ctl,
                     |seen| matches!(seen, Seen::Note(FLIP_HAS_GATE)),
                     |seen| matches!(seen, Seen::Done(Tag::Flip) | Seen::Disconnected),
+                    &mut |seen| take_arrival(seen, &mut waiting),
                     "the flip's hold on the gate",
                 )?;
                 // The hook lets both go on: both wait on the gate behind
@@ -1207,6 +1394,7 @@ impl PoolFloor<'_> {
                             Seen::Done(Tag::I1) | Seen::Done(Tag::I2) | Seen::Disconnected
                         )
                     },
+                    &mut |seen| take_arrival(seen, &mut waiting),
                     "both inserts' GateSharedBlocking",
                 )?;
                 flip_gate.release();
@@ -1214,21 +1402,22 @@ impl PoolFloor<'_> {
                     ctl,
                     |seen| matches!(seen, Seen::Note(FLIP_DONE)),
                     |seen| matches!(seen, Seen::Done(Tag::Flip) | Seen::Disconnected),
+                    &mut |seen| take_arrival(seen, &mut waiting),
                     "the flip's end",
                 )?;
                 report.flip_level = pool.map_shape().map_err(said)?.root_level;
                 // The rounds: an insert whose `BeforeAlloc` arrived waits in
-                // a queue while the controller serves one round at a time,
-                // so that no arrival is passed over while a round runs. A
-                // round is hooked only by a restart that pinned a MapLeaf
-                // for the allocation (the tracker's counted pins), and it is
-                // keyed on the insert's allocation (card A-4a-F's re-cut for
-                // S-STORE 7.28): the first such arrival of an insert, the
-                // retry of the restart that pinned every MapLeaf the
-                // allocation needs, is its allocation's round; a later one
-                // is let go.
+                // `waiting` while the controller serves one round at a time,
+                // so that no arrival is passed over while a round runs; the
+                // arrivals the waits before the rounds queued are there too
+                // (card A-4a-F-F1). A round is hooked only by a restart that
+                // pinned a MapLeaf for the allocation (the tracker's counted
+                // pins), and it is keyed on the insert's allocation (card
+                // A-4a-F's re-cut for S-STORE 7.28): the first such arrival
+                // of an insert, the retry of the restart that pinned every
+                // MapLeaf the allocation needs, is its allocation's round; a
+                // later one is let go.
                 let mut ended = [false; 2];
-                let mut waiting: Vec<usize> = Vec::new();
                 // The round being served: the insert, the MapLeafs of its
                 // one round, and the LPIDs taken so far.
                 let mut serving: Option<(usize, Vec<u64>, usize)> = None;
@@ -1259,7 +1448,7 @@ impl PoolFloor<'_> {
                             ctl.release(BEFORE_ALLOC[i])?;
                         }
                     }
-                    let seen = ctl.next_event()?;
+                    let seen = next_event(ctl, "the rounds")?;
                     match seen {
                         Seen::Note(Z_ROUND_DONE) if serving.is_some() => {
                             let (i, held, free) = serving.clone().ok_or("serving")?;
@@ -1283,18 +1472,7 @@ impl PoolFloor<'_> {
                             serving = None;
                             ctl.release(BEFORE_ALLOC[i])?;
                         }
-                        Seen::Arrived(tag, _)
-                            if tag == BEFORE_ALLOC[0] || tag == BEFORE_ALLOC[1] =>
-                        {
-                            let i = usize::from(tag == BEFORE_ALLOC[1]);
-                            if waiting.contains(&i) {
-                                return Err(format!(
-                                    "{:?} arrived twice at its BeforeAlloc",
-                                    INSERTS[i]
-                                ));
-                            }
-                            waiting.push(i);
-                        }
+                        seen @ Seen::Arrived(..) => take_arrival(seen, &mut waiting)?,
                         Seen::Reported(tag, _)
                             if tag == EVENTS[0]
                                 || tag == EVENTS[1]
