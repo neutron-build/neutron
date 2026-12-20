@@ -46,6 +46,14 @@
 //! aggregate inside an inner one's arguments, not nested (follow-up C-2i-F1),
 //! and of a GROUP BY item by position bound once, with the equality of an
 //! unknown select item resolved to text (follow-up C-2i-F2).
+//!
+//! Card C-2j (the rest of draft 4's §5.2 pairs; a tests-only card after
+//! C-2h and C-2i): the shapes its Work 3 names, the new pairs of
+//! `t_priv_check`, and one row per new slice of the type-family closure
+//! (card C-2j, D-2: date, time, timestamp, timestamptz, interval, bytea,
+//! uuid, jsonb, float4, float8, int2 and varchar, and the two-type sets the
+//! per-member sweep meets). A row the base's record gives otherwise than
+//! the card's table is written as the record gives, and its comment says so.
 
 // Test code: its helpers may unwrap and panic (PLAN-v3 §6.1).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -243,6 +251,164 @@ const IN_RANGE_INT2_INT2: Fun = (4132, "in_range");
 const IN_RANGE_NUMERIC: Fun = (4141, "in_range");
 const BTVARSTREQUALIMAGE: Fun = (5050, "btvarstrequalimage");
 const BTEQUALIMAGE: Fun = (5051, "btequalimage");
+// Card C-2j (the rest of §5.2's pairs): the functions of the new slices
+// (D-2) and of the new rows, by oid and name as the fixture's rows give
+// them. `float8` is two cast functions, of int4 and of numeric; `text` is
+// the cast function of bool.
+const TEXTOUT: Fun = (47, "textout");
+const FLOAT4EQ: Fun = (287, "float4eq");
+const FLOAT4NE: Fun = (288, "float4ne");
+const FLOAT4LT: Fun = (289, "float4lt");
+const FLOAT4LE: Fun = (290, "float4le");
+const FLOAT4GT: Fun = (291, "float4gt");
+const FLOAT4GE: Fun = (292, "float4ge");
+const FLOAT8EQ: Fun = (293, "float8eq");
+const FLOAT8NE: Fun = (294, "float8ne");
+const FLOAT8LT: Fun = (295, "float8lt");
+const FLOAT8LE: Fun = (296, "float8le");
+const FLOAT8GT: Fun = (297, "float8gt");
+const FLOAT8GE: Fun = (298, "float8ge");
+const FLOAT48EQ: Fun = (299, "float48eq");
+const FLOAT48NE: Fun = (300, "float48ne");
+const FLOAT48LT: Fun = (301, "float48lt");
+const FLOAT48LE: Fun = (302, "float48le");
+const FLOAT48GT: Fun = (303, "float48gt");
+const FLOAT48GE: Fun = (304, "float48ge");
+const FLOAT84EQ: Fun = (305, "float84eq");
+const FLOAT84NE: Fun = (306, "float84ne");
+const FLOAT84LT: Fun = (307, "float84lt");
+const FLOAT84LE: Fun = (308, "float84le");
+const FLOAT84GT: Fun = (309, "float84gt");
+const FLOAT84GE: Fun = (310, "float84ge");
+const FLOAT8_INT4: Fun = (316, "float8");
+const BTFLOAT4CMP: Fun = (354, "btfloat4cmp");
+const BTFLOAT8CMP: Fun = (355, "btfloat8cmp");
+const HASHFLOAT4EXTENDED: Fun = (443, "hashfloat4extended");
+const HASHFLOAT8EXTENDED: Fun = (444, "hashfloat8extended");
+const HASHFLOAT4: Fun = (451, "hashfloat4");
+const HASHFLOAT8: Fun = (452, "hashfloat8");
+const HASHVARLENA: Fun = (456, "hashvarlena");
+const ARRAY_OUT: Fun = (751, "array_out");
+const HASHVARLENAEXTENDED: Fun = (772, "hashvarlenaextended");
+const TIME_LT: Fun = (1102, "time_lt");
+const TIME_LE: Fun = (1103, "time_le");
+const TIME_GT: Fun = (1104, "time_gt");
+const TIME_GE: Fun = (1105, "time_ge");
+const TIME_NE: Fun = (1106, "time_ne");
+const TIME_CMP: Fun = (1107, "time_cmp");
+const TIME_EQ: Fun = (1145, "time_eq");
+const TIMESTAMPTZ_EQ: Fun = (1152, "timestamptz_eq");
+const TIMESTAMPTZ_NE: Fun = (1153, "timestamptz_ne");
+const TIMESTAMPTZ_LT: Fun = (1154, "timestamptz_lt");
+const TIMESTAMPTZ_LE: Fun = (1155, "timestamptz_le");
+const TIMESTAMPTZ_GE: Fun = (1156, "timestamptz_ge");
+const TIMESTAMPTZ_GT: Fun = (1157, "timestamptz_gt");
+const INTERVAL_EQ: Fun = (1162, "interval_eq");
+const INTERVAL_NE: Fun = (1163, "interval_ne");
+const INTERVAL_LT: Fun = (1164, "interval_lt");
+const INTERVAL_LE: Fun = (1165, "interval_le");
+const INTERVAL_GE: Fun = (1166, "interval_ge");
+const INTERVAL_GT: Fun = (1167, "interval_gt");
+const TEXTREGEXEQ: Fun = (1254, "textregexeq");
+const TEXTREGEXNE: Fun = (1256, "textregexne");
+const TIMESTAMPTZ_CMP: Fun = (1314, "timestamptz_cmp");
+const INTERVAL_CMP: Fun = (1315, "interval_cmp");
+const TEXTICLIKE: Fun = (1633, "texticlike");
+const TEXTICNLIKE: Fun = (1634, "texticnlike");
+const TIME_HASH: Fun = (1688, "time_hash");
+const INTERVAL_HASH: Fun = (1697, "interval_hash");
+const FLOAT8_NUMERIC: Fun = (1746, "float8");
+const BYTEAEQ: Fun = (1948, "byteaeq");
+const BYTEALT: Fun = (1949, "bytealt");
+const BYTEALE: Fun = (1950, "byteale");
+const BYTEAGT: Fun = (1951, "byteagt");
+const BYTEAGE: Fun = (1952, "byteage");
+const BYTEANE: Fun = (1953, "byteane");
+const BYTEACMP: Fun = (1954, "byteacmp");
+const TIMESTAMP_HASH: Fun = (2039, "timestamp_hash");
+const TIMESTAMP_CMP: Fun = (2045, "timestamp_cmp");
+const TIMESTAMP_EQ: Fun = (2052, "timestamp_eq");
+const TIMESTAMP_NE: Fun = (2053, "timestamp_ne");
+const TIMESTAMP_LT: Fun = (2054, "timestamp_lt");
+const TIMESTAMP_LE: Fun = (2055, "timestamp_le");
+const TIMESTAMP_GE: Fun = (2056, "timestamp_ge");
+const TIMESTAMP_GT: Fun = (2057, "timestamp_gt");
+const BTFLOAT48CMP: Fun = (2194, "btfloat48cmp");
+const BTFLOAT84CMP: Fun = (2195, "btfloat84cmp");
+const DATE_LT_TIMESTAMP: Fun = (2338, "date_lt_timestamp");
+const DATE_LE_TIMESTAMP: Fun = (2339, "date_le_timestamp");
+const DATE_EQ_TIMESTAMP: Fun = (2340, "date_eq_timestamp");
+const DATE_GT_TIMESTAMP: Fun = (2341, "date_gt_timestamp");
+const DATE_GE_TIMESTAMP: Fun = (2342, "date_ge_timestamp");
+const DATE_NE_TIMESTAMP: Fun = (2343, "date_ne_timestamp");
+const DATE_CMP_TIMESTAMP: Fun = (2344, "date_cmp_timestamp");
+const DATE_LT_TIMESTAMPTZ: Fun = (2351, "date_lt_timestamptz");
+const DATE_LE_TIMESTAMPTZ: Fun = (2352, "date_le_timestamptz");
+const DATE_EQ_TIMESTAMPTZ: Fun = (2353, "date_eq_timestamptz");
+const DATE_GT_TIMESTAMPTZ: Fun = (2354, "date_gt_timestamptz");
+const DATE_GE_TIMESTAMPTZ: Fun = (2355, "date_ge_timestamptz");
+const DATE_NE_TIMESTAMPTZ: Fun = (2356, "date_ne_timestamptz");
+const DATE_CMP_TIMESTAMPTZ: Fun = (2357, "date_cmp_timestamptz");
+const TIMESTAMP_LT_DATE: Fun = (2364, "timestamp_lt_date");
+const TIMESTAMP_LE_DATE: Fun = (2365, "timestamp_le_date");
+const TIMESTAMP_EQ_DATE: Fun = (2366, "timestamp_eq_date");
+const TIMESTAMP_GT_DATE: Fun = (2367, "timestamp_gt_date");
+const TIMESTAMP_GE_DATE: Fun = (2368, "timestamp_ge_date");
+const TIMESTAMP_NE_DATE: Fun = (2369, "timestamp_ne_date");
+const TIMESTAMP_CMP_DATE: Fun = (2370, "timestamp_cmp_date");
+const TIMESTAMPTZ_LT_DATE: Fun = (2377, "timestamptz_lt_date");
+const TIMESTAMPTZ_LE_DATE: Fun = (2378, "timestamptz_le_date");
+const TIMESTAMPTZ_EQ_DATE: Fun = (2379, "timestamptz_eq_date");
+const TIMESTAMPTZ_GT_DATE: Fun = (2380, "timestamptz_gt_date");
+const TIMESTAMPTZ_GE_DATE: Fun = (2381, "timestamptz_ge_date");
+const TIMESTAMPTZ_NE_DATE: Fun = (2382, "timestamptz_ne_date");
+const TIMESTAMPTZ_CMP_DATE: Fun = (2383, "timestamptz_cmp_date");
+const TIMESTAMP_LT_TIMESTAMPTZ: Fun = (2520, "timestamp_lt_timestamptz");
+const TIMESTAMP_LE_TIMESTAMPTZ: Fun = (2521, "timestamp_le_timestamptz");
+const TIMESTAMP_EQ_TIMESTAMPTZ: Fun = (2522, "timestamp_eq_timestamptz");
+const TIMESTAMP_GT_TIMESTAMPTZ: Fun = (2523, "timestamp_gt_timestamptz");
+const TIMESTAMP_GE_TIMESTAMPTZ: Fun = (2524, "timestamp_ge_timestamptz");
+const TIMESTAMP_NE_TIMESTAMPTZ: Fun = (2525, "timestamp_ne_timestamptz");
+const TIMESTAMP_CMP_TIMESTAMPTZ: Fun = (2526, "timestamp_cmp_timestamptz");
+const TIMESTAMPTZ_LT_TIMESTAMP: Fun = (2527, "timestamptz_lt_timestamp");
+const TIMESTAMPTZ_LE_TIMESTAMP: Fun = (2528, "timestamptz_le_timestamp");
+const TIMESTAMPTZ_EQ_TIMESTAMP: Fun = (2529, "timestamptz_eq_timestamp");
+const TIMESTAMPTZ_GT_TIMESTAMP: Fun = (2530, "timestamptz_gt_timestamp");
+const TIMESTAMPTZ_GE_TIMESTAMP: Fun = (2531, "timestamptz_ge_timestamp");
+const TIMESTAMPTZ_NE_TIMESTAMP: Fun = (2532, "timestamptz_ne_timestamp");
+const TIMESTAMPTZ_CMP_TIMESTAMP: Fun = (2533, "timestamptz_cmp_timestamp");
+const CORR: Fun = (2829, "corr");
+const UUID_LT: Fun = (2954, "uuid_lt");
+const UUID_LE: Fun = (2955, "uuid_le");
+const UUID_EQ: Fun = (2956, "uuid_eq");
+const UUID_GE: Fun = (2957, "uuid_ge");
+const UUID_GT: Fun = (2958, "uuid_gt");
+const UUID_NE: Fun = (2959, "uuid_ne");
+const UUID_CMP: Fun = (2960, "uuid_cmp");
+const UUID_HASH: Fun = (2963, "uuid_hash");
+const TEXT: Fun = (2971, "text");
+const BTFLOAT4SORTSUPPORT: Fun = (3132, "btfloat4sortsupport");
+const BTFLOAT8SORTSUPPORT: Fun = (3133, "btfloat8sortsupport");
+const TIMESTAMP_SORTSUPPORT: Fun = (3137, "timestamp_sortsupport");
+const UUID_SORTSUPPORT: Fun = (3300, "uuid_sortsupport");
+const BYTEA_SORTSUPPORT: Fun = (3331, "bytea_sortsupport");
+const TIME_HASH_EXTENDED: Fun = (3409, "time_hash_extended");
+const TIMESTAMP_HASH_EXTENDED: Fun = (3411, "timestamp_hash_extended");
+const UUID_HASH_EXTENDED: Fun = (3412, "uuid_hash_extended");
+const JSONB_HASH_EXTENDED: Fun = (3416, "jsonb_hash_extended");
+const INTERVAL_HASH_EXTENDED: Fun = (3418, "interval_hash_extended");
+const STRING_AGG: Fun = (3538, "string_agg");
+const JSONB_NE: Fun = (4038, "jsonb_ne");
+const JSONB_LT: Fun = (4039, "jsonb_lt");
+const JSONB_GT: Fun = (4040, "jsonb_gt");
+const JSONB_LE: Fun = (4041, "jsonb_le");
+const JSONB_GE: Fun = (4042, "jsonb_ge");
+const JSONB_EQ: Fun = (4043, "jsonb_eq");
+const JSONB_CMP: Fun = (4044, "jsonb_cmp");
+const JSONB_HASH: Fun = (4045, "jsonb_hash");
+const IN_RANGE_INTERVAL: Fun = (4136, "in_range");
+const IN_RANGE_FLOAT8_FLOAT8: Fun = (4139, "in_range");
+const IN_RANGE_FLOAT4_FLOAT8: Fun = (4140, "in_range");
 
 // The pairs: a family's members over (left, right), by strategy, its
 // procedures by number, then its `=` member's negator. Btree before hash.
@@ -389,6 +555,204 @@ const B_DATE: &[Fun] = &[
     DATE_NE,
 ];
 const H_DATE: &[Fun] = &[DATE_EQ, HASHINT4, HASHINT4EXTENDED, DATE_NE];
+// Card C-2j (D-2): the pairs of the new slices, in the record's order as
+// above: members by strategy, procedures by number, the `=` member's negator.
+// The cross-type pairs of `datetime_ops`, `float_ops`, `integer_ops` and
+// their hash families are over (left, right) as the name gives them.
+const B_DATE_TIMESTAMP: &[Fun] = &[
+    DATE_LT_TIMESTAMP,
+    DATE_LE_TIMESTAMP,
+    DATE_EQ_TIMESTAMP,
+    DATE_GE_TIMESTAMP,
+    DATE_GT_TIMESTAMP,
+    DATE_CMP_TIMESTAMP,
+    DATE_NE_TIMESTAMP,
+];
+const B_DATE_TIMESTAMPTZ: &[Fun] = &[
+    DATE_LT_TIMESTAMPTZ,
+    DATE_LE_TIMESTAMPTZ,
+    DATE_EQ_TIMESTAMPTZ,
+    DATE_GE_TIMESTAMPTZ,
+    DATE_GT_TIMESTAMPTZ,
+    DATE_CMP_TIMESTAMPTZ,
+    DATE_NE_TIMESTAMPTZ,
+];
+const B_TIMESTAMP_DATE: &[Fun] = &[
+    TIMESTAMP_LT_DATE,
+    TIMESTAMP_LE_DATE,
+    TIMESTAMP_EQ_DATE,
+    TIMESTAMP_GE_DATE,
+    TIMESTAMP_GT_DATE,
+    TIMESTAMP_CMP_DATE,
+    TIMESTAMP_NE_DATE,
+];
+const B_TIMESTAMP: &[Fun] = &[
+    TIMESTAMP_LT,
+    TIMESTAMP_LE,
+    TIMESTAMP_EQ,
+    TIMESTAMP_GE,
+    TIMESTAMP_GT,
+    TIMESTAMP_CMP,
+    TIMESTAMP_SORTSUPPORT,
+    BTEQUALIMAGE,
+    TIMESTAMP_NE,
+];
+const H_TIMESTAMP: &[Fun] = &[
+    TIMESTAMP_EQ,
+    TIMESTAMP_HASH,
+    TIMESTAMP_HASH_EXTENDED,
+    TIMESTAMP_NE,
+];
+const B_TIMESTAMP_TIMESTAMPTZ: &[Fun] = &[
+    TIMESTAMP_LT_TIMESTAMPTZ,
+    TIMESTAMP_LE_TIMESTAMPTZ,
+    TIMESTAMP_EQ_TIMESTAMPTZ,
+    TIMESTAMP_GE_TIMESTAMPTZ,
+    TIMESTAMP_GT_TIMESTAMPTZ,
+    TIMESTAMP_CMP_TIMESTAMPTZ,
+    TIMESTAMP_NE_TIMESTAMPTZ,
+];
+const B_TIMESTAMPTZ_DATE: &[Fun] = &[
+    TIMESTAMPTZ_LT_DATE,
+    TIMESTAMPTZ_LE_DATE,
+    TIMESTAMPTZ_EQ_DATE,
+    TIMESTAMPTZ_GE_DATE,
+    TIMESTAMPTZ_GT_DATE,
+    TIMESTAMPTZ_CMP_DATE,
+    TIMESTAMPTZ_NE_DATE,
+];
+const B_TIMESTAMPTZ_TIMESTAMP: &[Fun] = &[
+    TIMESTAMPTZ_LT_TIMESTAMP,
+    TIMESTAMPTZ_LE_TIMESTAMP,
+    TIMESTAMPTZ_EQ_TIMESTAMP,
+    TIMESTAMPTZ_GE_TIMESTAMP,
+    TIMESTAMPTZ_GT_TIMESTAMP,
+    TIMESTAMPTZ_CMP_TIMESTAMP,
+    TIMESTAMPTZ_NE_TIMESTAMP,
+];
+const B_TIMESTAMPTZ: &[Fun] = &[
+    TIMESTAMPTZ_LT,
+    TIMESTAMPTZ_LE,
+    TIMESTAMPTZ_EQ,
+    TIMESTAMPTZ_GE,
+    TIMESTAMPTZ_GT,
+    TIMESTAMPTZ_CMP,
+    TIMESTAMP_SORTSUPPORT,
+    BTEQUALIMAGE,
+    TIMESTAMPTZ_NE,
+];
+const H_TIMESTAMPTZ: &[Fun] = &[
+    TIMESTAMPTZ_EQ,
+    TIMESTAMP_HASH,
+    TIMESTAMP_HASH_EXTENDED,
+    TIMESTAMPTZ_NE,
+];
+const B_FLOAT4: &[Fun] = &[
+    FLOAT4LT,
+    FLOAT4LE,
+    FLOAT4EQ,
+    FLOAT4GE,
+    FLOAT4GT,
+    BTFLOAT4CMP,
+    BTFLOAT4SORTSUPPORT,
+    FLOAT4NE,
+];
+const B_FLOAT4_FLOAT8: &[Fun] = &[
+    FLOAT48LT,
+    FLOAT48LE,
+    FLOAT48EQ,
+    FLOAT48GE,
+    FLOAT48GT,
+    BTFLOAT48CMP,
+    IN_RANGE_FLOAT4_FLOAT8,
+    FLOAT48NE,
+];
+const B_FLOAT8_FLOAT4: &[Fun] = &[
+    FLOAT84LT,
+    FLOAT84LE,
+    FLOAT84EQ,
+    FLOAT84GE,
+    FLOAT84GT,
+    BTFLOAT84CMP,
+    FLOAT84NE,
+];
+const B_FLOAT8: &[Fun] = &[
+    FLOAT8LT,
+    FLOAT8LE,
+    FLOAT8EQ,
+    FLOAT8GE,
+    FLOAT8GT,
+    BTFLOAT8CMP,
+    BTFLOAT8SORTSUPPORT,
+    IN_RANGE_FLOAT8_FLOAT8,
+    FLOAT8NE,
+];
+const H_FLOAT4: &[Fun] = &[FLOAT4EQ, HASHFLOAT4, HASHFLOAT4EXTENDED, FLOAT4NE];
+const H_FLOAT4_FLOAT8: &[Fun] = &[FLOAT48EQ, FLOAT48NE];
+const H_FLOAT8_FLOAT4: &[Fun] = &[FLOAT84EQ, FLOAT84NE];
+const H_FLOAT8: &[Fun] = &[FLOAT8EQ, HASHFLOAT8, HASHFLOAT8EXTENDED, FLOAT8NE];
+const H_INT2_INT4: &[Fun] = &[INT24EQ, INT24NE];
+const H_INT2_INT8: &[Fun] = &[INT28EQ, INT28NE];
+const H_INT4_INT2: &[Fun] = &[INT42EQ, INT42NE];
+const H_INT4_INT8: &[Fun] = &[INT48EQ, INT48NE];
+const H_INT8_INT2: &[Fun] = &[INT82EQ, INT82NE];
+const H_INT8_INT4: &[Fun] = &[INT84EQ, INT84NE];
+const B_INTERVAL: &[Fun] = &[
+    INTERVAL_LT,
+    INTERVAL_LE,
+    INTERVAL_EQ,
+    INTERVAL_GE,
+    INTERVAL_GT,
+    INTERVAL_CMP,
+    IN_RANGE_INTERVAL,
+    INTERVAL_NE,
+];
+const H_INTERVAL: &[Fun] = &[
+    INTERVAL_EQ,
+    INTERVAL_HASH,
+    INTERVAL_HASH_EXTENDED,
+    INTERVAL_NE,
+];
+const B_JSONB: &[Fun] = &[
+    JSONB_LT, JSONB_LE, JSONB_EQ, JSONB_GE, JSONB_GT, JSONB_CMP, JSONB_NE,
+];
+const H_JSONB: &[Fun] = &[JSONB_EQ, JSONB_HASH, JSONB_HASH_EXTENDED, JSONB_NE];
+const H_TEXT_PATTERN: &[Fun] = &[TEXTEQ, HASHTEXT, HASHTEXTEXTENDED, TEXTNE];
+const B_TIME: &[Fun] = &[
+    TIME_LT,
+    TIME_LE,
+    TIME_EQ,
+    TIME_GE,
+    TIME_GT,
+    TIME_CMP,
+    BTEQUALIMAGE,
+    TIME_NE,
+];
+const H_TIME: &[Fun] = &[TIME_EQ, TIME_HASH, TIME_HASH_EXTENDED, TIME_NE];
+const B_BYTEA: &[Fun] = &[
+    BYTEALT,
+    BYTEALE,
+    BYTEAEQ,
+    BYTEAGE,
+    BYTEAGT,
+    BYTEACMP,
+    BYTEA_SORTSUPPORT,
+    BTEQUALIMAGE,
+    BYTEANE,
+];
+const H_BYTEA: &[Fun] = &[BYTEAEQ, HASHVARLENA, HASHVARLENAEXTENDED, BYTEANE];
+const B_UUID: &[Fun] = &[
+    UUID_LT,
+    UUID_LE,
+    UUID_EQ,
+    UUID_GE,
+    UUID_GT,
+    UUID_CMP,
+    UUID_SORTSUPPORT,
+    BTEQUALIMAGE,
+    UUID_NE,
+];
+const H_UUID: &[Fun] = &[UUID_EQ, UUID_HASH, UUID_HASH_EXTENDED, UUID_NE];
 
 // The slices of the ordered type sets: concatenations of the pair constants
 // in step 3's order (each family once, all pairs of the set, btree before
@@ -443,6 +807,200 @@ const C_BOOL_INT4_INT8: &[&[Fun]] = &[
     H_INT4,
     H_INT8,
 ];
+// Text, then a negator outside the families, which follows the closure (step 4).
+const C_TEXT_REGEXNE: &[&[Fun]] = &[B_TEXT, B_TEXT_PATTERN, H_TEXT, &[TEXTREGEXNE]];
+const C_TEXT_ICNLIKE: &[&[Fun]] = &[B_TEXT, B_TEXT_PATTERN, H_TEXT, &[TEXTICNLIKE]];
+// Card C-2j (D-2): the slices of the ordered type sets the new rows meet, by
+// the same rule as above (each family once in `type_families`' order, btree
+// before hash; all ordered pairs of the set in its order). A one-type set is
+// its type's btree family, then its hash family: so `C_INTERVAL` is
+// `interval_ops` alone, since `datetime_ops`, `time_ops` and `timetz_ops`
+// hold no member or procedure over (interval, interval). The two-type sets
+// are the cross-type pairs the per-member sweep of `t_priv_check` meets.
+// `C_VARCHAR`: a varchar statement's set is text's, with text's four
+// families; `rec` drops `H_TEXT_PATTERN`'s repeats of `H_TEXT`'s, as it
+// drops every repeat after the first. `C_ANYARRAY` (397 btree, 627 hash)
+// has no constant: no statement of the slice meets that set, an array
+// comparison being polymorphic and dropped (§8 O-3), so the sweep's
+// statements over `anyarray` do not bind; follow-up C-2h-F1 names the rows
+// to add when they bind. The three-type sets are the F1 pairs of §8 O-8:
+// bool first where the EXISTS stands in a WHERE, int4 before int8 where
+// `u.a` is the `=`'s left operand.
+const C_DATE: &[&[Fun]] = &[B_DATE, H_DATE];
+const C_TIME: &[&[Fun]] = &[B_TIME, H_TIME];
+const C_TIMESTAMP: &[&[Fun]] = &[B_TIMESTAMP, H_TIMESTAMP];
+const C_TIMESTAMPTZ: &[&[Fun]] = &[B_TIMESTAMPTZ, H_TIMESTAMPTZ];
+const C_INTERVAL: &[&[Fun]] = &[B_INTERVAL, H_INTERVAL];
+const C_BYTEA: &[&[Fun]] = &[B_BYTEA, H_BYTEA];
+const C_UUID: &[&[Fun]] = &[B_UUID, H_UUID];
+const C_JSONB: &[&[Fun]] = &[B_JSONB, H_JSONB];
+const C_FLOAT8: &[&[Fun]] = &[B_FLOAT8, H_FLOAT8];
+const C_FLOAT4: &[&[Fun]] = &[B_FLOAT4, H_FLOAT4];
+const C_INT2: &[&[Fun]] = &[B_INT2, H_INT2];
+const C_VARCHAR: &[&[Fun]] = &[B_TEXT, B_TEXT_PATTERN, H_TEXT, H_TEXT_PATTERN];
+const C_DATE_TIMESTAMP: &[&[Fun]] = &[
+    B_DATE,
+    B_DATE_TIMESTAMP,
+    B_TIMESTAMP_DATE,
+    B_TIMESTAMP,
+    H_DATE,
+    H_TIMESTAMP,
+];
+const C_DATE_TIMESTAMPTZ: &[&[Fun]] = &[
+    B_DATE,
+    B_DATE_TIMESTAMPTZ,
+    B_TIMESTAMPTZ_DATE,
+    B_TIMESTAMPTZ,
+    H_DATE,
+    H_TIMESTAMPTZ,
+];
+const C_TIMESTAMP_DATE: &[&[Fun]] = &[
+    B_TIMESTAMP,
+    B_TIMESTAMP_DATE,
+    B_DATE_TIMESTAMP,
+    B_DATE,
+    H_TIMESTAMP,
+    H_DATE,
+];
+const C_TIMESTAMP_TIMESTAMPTZ: &[&[Fun]] = &[
+    B_TIMESTAMP,
+    B_TIMESTAMP_TIMESTAMPTZ,
+    B_TIMESTAMPTZ_TIMESTAMP,
+    B_TIMESTAMPTZ,
+    H_TIMESTAMP,
+    H_TIMESTAMPTZ,
+];
+const C_TIMESTAMPTZ_DATE: &[&[Fun]] = &[
+    B_TIMESTAMPTZ,
+    B_TIMESTAMPTZ_DATE,
+    B_DATE_TIMESTAMPTZ,
+    B_DATE,
+    H_TIMESTAMPTZ,
+    H_DATE,
+];
+const C_TIMESTAMPTZ_TIMESTAMP: &[&[Fun]] = &[
+    B_TIMESTAMPTZ,
+    B_TIMESTAMPTZ_TIMESTAMP,
+    B_TIMESTAMP_TIMESTAMPTZ,
+    B_TIMESTAMP,
+    H_TIMESTAMPTZ,
+    H_TIMESTAMP,
+];
+const C_INT4_INT2: &[&[Fun]] = &[
+    B_INT4,
+    B_INT4_INT2,
+    B_INT2_INT4,
+    B_INT2,
+    H_INT4,
+    H_INT4_INT2,
+    H_INT2_INT4,
+    H_INT2,
+];
+const C_INT2_INT4: &[&[Fun]] = &[
+    B_INT2,
+    B_INT2_INT4,
+    B_INT4_INT2,
+    B_INT4,
+    H_INT2,
+    H_INT2_INT4,
+    H_INT4_INT2,
+    H_INT4,
+];
+const C_INT8_INT2: &[&[Fun]] = &[
+    B_INT8,
+    B_INT8_INT2,
+    B_INT2_INT8,
+    B_INT2,
+    H_INT8,
+    H_INT8_INT2,
+    H_INT2_INT8,
+    H_INT2,
+];
+const C_INT2_INT8: &[&[Fun]] = &[
+    B_INT2,
+    B_INT2_INT8,
+    B_INT8_INT2,
+    B_INT8,
+    H_INT2,
+    H_INT2_INT8,
+    H_INT8_INT2,
+    H_INT8,
+];
+const C_FLOAT4_FLOAT8: &[&[Fun]] = &[
+    B_FLOAT4,
+    B_FLOAT4_FLOAT8,
+    B_FLOAT8_FLOAT4,
+    B_FLOAT8,
+    H_FLOAT4,
+    H_FLOAT4_FLOAT8,
+    H_FLOAT8_FLOAT4,
+    H_FLOAT8,
+];
+const C_FLOAT8_FLOAT4: &[&[Fun]] = &[
+    B_FLOAT8,
+    B_FLOAT8_FLOAT4,
+    B_FLOAT4_FLOAT8,
+    B_FLOAT4,
+    H_FLOAT8,
+    H_FLOAT8_FLOAT4,
+    H_FLOAT4_FLOAT8,
+    H_FLOAT4,
+];
+const C_BOOL_INT8_INT4: &[&[Fun]] = &[
+    B_BOOL,
+    H_BOOL,
+    B_INT8,
+    B_INT8_INT4,
+    B_INT4_INT8,
+    B_INT4,
+    H_INT8,
+    H_INT8_INT4,
+    H_INT4_INT8,
+    H_INT4,
+];
+const C_INT4_INT8_TEXT: &[&[Fun]] = &[
+    B_INT4,
+    B_INT4_INT8,
+    B_INT8_INT4,
+    B_INT8,
+    H_INT4,
+    H_INT4_INT8,
+    H_INT8_INT4,
+    H_INT8,
+    B_TEXT,
+    B_TEXT_PATTERN,
+    H_TEXT,
+    H_TEXT_PATTERN,
+];
+const C_TEXT_INT4_INT8: &[&[Fun]] = &[
+    B_TEXT,
+    B_TEXT_PATTERN,
+    H_TEXT,
+    H_TEXT_PATTERN,
+    B_INT4,
+    B_INT4_INT8,
+    B_INT8_INT4,
+    B_INT8,
+    H_INT4,
+    H_INT4_INT8,
+    H_INT8_INT4,
+    H_INT8,
+];
+const C_INT8_INT4_TEXT: &[&[Fun]] = &[
+    B_INT8,
+    B_INT8_INT4,
+    B_INT4_INT8,
+    B_INT4,
+    H_INT8,
+    H_INT8_INT4,
+    H_INT4_INT8,
+    H_INT4,
+    B_TEXT,
+    B_TEXT_PATTERN,
+    H_TEXT,
+    H_TEXT_PATTERN,
+];
+const C_BOOL_INT4: &[&[Fun]] = &[B_BOOL, H_BOOL, B_INT4, H_INT4];
 
 // `integer_pl_date(int4, date)`'s body `($2 + $1)` calls `date_pli(date, int4)`.
 const INTEGER_PL_DATE: Fun = (2550, "integer_pl_date");
@@ -2108,6 +2666,576 @@ fn t_priv_record() {
             &[("tv", Some(&[2]), None, None, false)],
             rec(&[ROUND_NUMERIC, ROUND_NUMERIC_INT4], &[], &[]),
         ),
+        // Card C-2j (the rest of draft 4's §5.2 pairs; a tests-only card after
+        // C-2h and C-2i): the shapes its Work 3 names, the new pairs of
+        // `t_priv_check`, and one row per new slice of the closure (D-2). A
+        // row is `rec(FIRST, MIDDLE, SLICES)`: FIRST the walk's functions in
+        // the record's order (rule g, with Q-2's, T-7's and F1's additions at
+        // their places), MIDDLE what rule i adds after the walk (the
+        // equalities of GROUP BY, DISTINCT, a set operation, an aggregate's
+        // DISTINCT), SLICES the closure of the ordered type set, then step
+        // 4's negators where no family holds them. A row the base's record
+        // gives otherwise than the card's table is written as the record
+        // gives, and says so (card C-2j, Work 3's last sentence).
+
+        // Q-1 over a constant (§8 O-8: PG 17.11's planner drops a constant
+        // GROUP BY item or DISTINCT column and runs these with `texteq`
+        // revoked, `s4a` EQ): the equality is recorded, a constant's included.
+        (
+            "SELECT 1 FROM tv GROUP BY 'x'::text",
+            &[("tv", Some(&[]), None, None, false)],
+            rec(&[], &[TEXTEQ], &[]),
+        ),
+        (
+            "SELECT 1 FROM tv GROUP BY i, 'x'::text",
+            &[("tv", Some(&[3]), None, None, false)],
+            // GROUP BY items in order.
+            rec(&[], &[INT4EQ, TEXTEQ], &[]),
+        ),
+        (
+            "SELECT 1 FROM tv GROUP BY tx, i",
+            &[("tv", Some(&[3, 4]), None, None, false)],
+            rec(&[], &[TEXTEQ, INT4EQ], &[]),
+        ),
+        (
+            "SELECT DISTINCT 'x'::text FROM tv",
+            &[("tv", Some(&[]), None, None, false)],
+            rec(&[], &[TEXTEQ], &[]),
+        ),
+        // §8 O-8's order: with `texteq` and `textcat` revoked, 17.11 names
+        // `textcat` for `SELECT v || 'x' FROM tv GROUP BY v` and `texteq`
+        // for `SELECT max(v || 'x') FROM tv GROUP BY v`. Here the record's
+        // order decides: an aggregate before its argument (the parent node
+        // first), the equality after the walk. Card C-2j's Work 3 wrote the
+        // second as `rec(&[TEXTCAT, MAX_TEXT], …)`: the record gives `max`
+        // first.
+        (
+            "SELECT max(v || 'x') FROM tv GROUP BY v",
+            &[("tv", Some(&[1]), None, None, false)],
+            rec(&[MAX_TEXT, TEXTCAT], &[TEXTEQ], C_TEXT),
+        ),
+        (
+            "SELECT v || 'x' FROM tv GROUP BY v",
+            &[("tv", Some(&[1]), None, None, false)],
+            rec(&[TEXTCAT], &[TEXTEQ], C_TEXT),
+        ),
+        // An aggregate's DISTINCT (`s4c` A01, A04, F04; A10 is §8 O-8's):
+        // the equality of each argument's type after coercion, after the walk.
+        (
+            "SELECT string_agg(DISTINCT v, ',') FROM tv",
+            &[("tv", Some(&[1]), None, None, false)],
+            rec(&[STRING_AGG], &[TEXTEQ], &[]),
+        ),
+        (
+            "SELECT string_agg(DISTINCT i::text, ',') FROM tv",
+            &[("tv", Some(&[3]), None, None, false)],
+            // `i::text` is a conversion by I/O (Q-2): `int4out`, then `textin`,
+            // at the cast's place, after the aggregate's own call.
+            rec(&[STRING_AGG, INT4OUT, TEXTIN], &[TEXTEQ], &[]),
+        ),
+        (
+            "SELECT corr(DISTINCT i, n) FROM tv",
+            &[("tv", Some(&[2, 3]), None, None, false)],
+            // The casts of `i` and `n` to the aggregate's float8 arguments;
+            // the equality of float8, the arguments' type after coercion. No
+            // operator, so no closure.
+            rec(&[CORR, FLOAT8_INT4, FLOAT8_NUMERIC], &[FLOAT8EQ], &[]),
+        ),
+        (
+            "SELECT 1 FROM (SELECT string_agg(DISTINCT v, ',') AS s FROM tv) s",
+            &[("tv", Some(&[1]), None, None, false)],
+            // §8 O-8: 17.11's planner replaces the unread output by a NULL
+            // constant and runs it with `texteq` revoked (`s4c` A10).
+            rec(&[STRING_AGG], &[TEXTEQ], &[]),
+        ),
+        // F1, the subquery's side (`s4d` T; `s4e` E): the equality of the
+        // subquery's output type after the IN's own function.
+        (
+            "SELECT 1 FROM t WHERE c IN (SELECT a FROM u)",
+            &[
+                ("t", Some(&[3]), None, None, false),
+                ("u", Some(&[1]), None, None, false),
+            ],
+            rec(&[INT84EQ, INT4EQ], &[], C_INT8_INT4),
+        ),
+        (
+            "SELECT c IN (SELECT a FROM u) FROM t WHERE false",
+            &[
+                ("t", Some(&[3]), None, None, false),
+                ("u", Some(&[1]), None, None, false),
+            ],
+            // §8 O-8: a hashed subquery 17.11 never starts. A boolean constant
+            // standing as a qual adds bool, first met in the WHERE.
+            rec(&[INT84EQ, INT4EQ], &[], C_BOOL_INT8_INT4),
+        ),
+        (
+            "SELECT c IN (SELECT a FROM u WHERE u.d = t.b) FROM t",
+            &[
+                ("t", Some(&[2, 3]), None, None, false),
+                ("u", Some(&[1, 2]), None, None, false),
+            ],
+            // The IN's side `a` is int4 (F1); the subquery's WHERE compares
+            // text with text, its own function `texteq`. §8 O-8: a correlated
+            // IN in a select list, which 17.11 runs row by row.
+            rec(&[INT84EQ, INT4EQ, TEXTEQ], &[], C_INT8_INT4_TEXT),
+        ),
+        (
+            "SELECT b IN (SELECT d FROM u WHERE u.a = t.c) FROM t",
+            &[
+                ("t", Some(&[2, 3]), None, None, false),
+                ("u", Some(&[1, 2]), None, None, false),
+            ],
+            // The IN's side `d` is text, the `=`'s own function (F1 adds the
+            // same); the WHERE's `u.a = t.c` is `int48eq`. Card C-2j's
+            // ESCALATE: §5.1's F1 second half would add `int4eq` after it;
+            // the record holds `int4eq` in the closure alone.
+            rec(&[TEXTEQ, INT48EQ], &[], C_TEXT_INT4_INT8),
+        ),
+        (
+            "SELECT 1 FROM t WHERE c NOT IN (SELECT a FROM u WHERE u.d = t.b)",
+            &[
+                ("t", Some(&[2, 3]), None, None, false),
+                ("u", Some(&[1, 2]), None, None, false),
+            ],
+            // §8 O-8: an anti join, which 17.11 does not hash.
+            rec(&[INT84EQ, INT4EQ, TEXTEQ], &[], C_INT8_INT4_TEXT),
+        ),
+        // F1 adds nothing to `> ANY` and `<> ALL`. `= ALL` takes it as well:
+        // the binder judges the operator alone (follow-up C-2h-F2). Card
+        // C-2j's Work 3 wrote `rec(&[INT84EQ], &[], C_INT8_INT4)` for it.
+        (
+            "SELECT c > ANY (SELECT a FROM u) FROM t",
+            &[
+                ("t", Some(&[3]), None, None, false),
+                ("u", Some(&[1]), None, None, false),
+            ],
+            rec(&[INT84GT], &[], C_INT8_INT4),
+        ),
+        (
+            "SELECT c <> ALL (SELECT a FROM u) FROM t",
+            &[
+                ("t", Some(&[3]), None, None, false),
+                ("u", Some(&[1]), None, None, false),
+            ],
+            rec(&[INT84NE], &[], C_INT8_INT4),
+        ),
+        (
+            "SELECT c = ALL (SELECT a FROM u) FROM t",
+            &[
+                ("t", Some(&[3]), None, None, false),
+                ("u", Some(&[1]), None, None, false),
+            ],
+            rec(&[INT84EQ, INT4EQ], &[], C_INT8_INT4),
+        ),
+        // The comparison inside an EXISTS subquery (§5.1: F1's second half,
+        // at the `=`'s place). The record holds the comparison's own function
+        // alone; the own side's equality, `int4eq`, is in the closure (card
+        // C-2j's ESCALATE), and the EXISTS standing as a qual in a WHERE puts
+        // bool first in the type set. Card C-2j's Work 3 wrote
+        // `rec(&[INT48EQ, INT4EQ], &[], C_INT4_INT8)`.
+        (
+            "SELECT 1 FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.a = t.c)",
+            &[
+                ("t", Some(&[3]), None, None, false),
+                ("u", Some(&[1]), None, None, false),
+            ],
+            rec(&[INT48EQ], &[], C_BOOL_INT4_INT8),
+        ),
+        (
+            "SELECT 1 FROM t WHERE NOT EXISTS (SELECT 1 FROM u WHERE u.a = t.c)",
+            &[
+                ("t", Some(&[3]), None, None, false),
+                ("u", Some(&[1]), None, None, false),
+            ],
+            // The anti join of §8 O-8: as the EXISTS above.
+            rec(&[INT48EQ], &[], C_BOOL_INT4_INT8),
+        ),
+        // §8 O-8: an EXISTS subquery with HAVING, which 17.11 does not
+        // convert to a join. `count(*) > 0` is `int84gt`.
+        (
+            "SELECT EXISTS (SELECT 1 FROM u WHERE u.a = t.c HAVING count(*) > 0) FROM t",
+            &[
+                ("t", Some(&[3]), None, None, false),
+                ("u", Some(&[1]), None, None, false),
+            ],
+            rec(&[INT48EQ, INT84GT, COUNT], &[], C_INT4_INT8),
+        ),
+        (
+            "SELECT 1 FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.a = t.c HAVING count(*) > 0)",
+            &[
+                ("t", Some(&[3]), None, None, false),
+                ("u", Some(&[1]), None, None, false),
+            ],
+            // The EXISTS stands as a qual: bool first in the type set.
+            rec(&[INT48EQ, INT84GT, COUNT], &[], C_BOOL_INT4_INT8),
+        ),
+        (
+            "SELECT EXISTS (SELECT 1 FROM u WHERE u.a = t.c OR u.d = 'q') FROM t",
+            &[
+                ("t", Some(&[3]), None, None, false),
+                ("u", Some(&[1, 2]), None, None, false),
+            ],
+            rec(&[INT48EQ, TEXTEQ], &[], C_INT4_INT8_TEXT),
+        ),
+        (
+            "SELECT EXISTS (SELECT 1 FROM u WHERE u.a = 5::int8)",
+            &[("u", Some(&[1]), None, None, false)],
+            // `5::int8` is the function cast `int8(integer)`.
+            rec(&[INT48EQ, INT8], &[], C_INT4_INT8),
+        ),
+        // T-7, a list PG17 may hash (rule h; `s4f` P, T, N, O; `s4g` G, Q):
+        // the equality and the hash of the list's type after the operator's
+        // own function; a `<> ALL` list its `<>` first.
+        (
+            "SELECT 1 FROM tv WHERE i <> ALL (ARRAY[1, 2, 3, 4, 5, 6, 7, 8, 9])",
+            &[("tv", Some(&[3]), None, None, false)],
+            rec(&[INT4NE, INT4EQ, HASHINT4], &[], C_INT4),
+        ),
+        (
+            "SELECT 1 FROM tv WHERE i = ANY ('{1,2,3,4,5,6,7,8,9}'::int4[])",
+            &[("tv", Some(&[3]), None, None, false)],
+            rec(&[INT4EQ, HASHINT4], &[], C_INT4),
+        ),
+        (
+            "SELECT 1 FROM tv WHERE v IN ('a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i')",
+            &[("tv", Some(&[1]), None, None, false)],
+            rec(&[TEXTEQ, HASHTEXT], &[], C_TEXT),
+        ),
+        // An array constant: T-7 judges every other array qualified, a literal
+        // one of any length, since the binder does not count its elements. So
+        // one of fewer than 9 elements records the hash function too, where
+        // 17.11 hashes none (§8 O-8, stricter).
+        (
+            "SELECT 1 FROM tv WHERE i = ANY ('{1,2,3,4,5,6,7,8}'::int4[])",
+            &[("tv", Some(&[3]), None, None, false)],
+            rec(&[INT4EQ, HASHINT4], &[], C_INT4),
+        ),
+        (
+            "SELECT 1 FROM tv WHERE i NOT IN (1, 2, 3, 4, 5, 6, 7, 8)",
+            &[("tv", Some(&[3]), None, None, false)],
+            rec(&[INT4EQ], &[], C_INT4),
+        ),
+        // §8 O-8's lists that 17.11 does not hash, each `int4eq` then
+        // `hashint4` at the list's place here: an array that does not fold
+        // to a constant, a comparison folded away, a subquery not pulled up.
+        (
+            "SELECT 1 FROM tv WHERE i IN (1, 2, 3, 4, 5, 6, 7, 8, (SELECT 9))",
+            &[("tv", Some(&[3]), None, None, false)],
+            rec(&[INT4EQ, HASHINT4], &[], C_INT4),
+        ),
+        (
+            "SELECT 1 FROM tv WHERE i = ANY (ARRAY[i, i, i, i, i, i, i, i, i])",
+            &[("tv", Some(&[3]), None, None, false)],
+            rec(&[INT4EQ, HASHINT4], &[], C_INT4),
+        ),
+        (
+            "SELECT 1 IN (1, 2, 3, 4, 5, 6, 7, 8, 9)",
+            &[],
+            rec(&[INT4EQ, HASHINT4], &[], C_INT4),
+        ),
+        (
+            "SELECT 1 FROM tv WHERE false AND i IN (1, 2, 3, 4, 5, 6, 7, 8, 9)",
+            &[("tv", Some(&[3]), None, None, false)],
+            // The constant `false` stands as a qual: bool after int4.
+            rec(&[INT4EQ, HASHINT4], &[], C_BOOL_INT4),
+        ),
+        (
+            "SELECT 1 FROM tv, (SELECT ARRAY[1, 2, 3, 4, 5, 6, 7, 8, 9] AS arr OFFSET 0) s WHERE i = ANY (s.arr)",
+            &[("tv", Some(&[3]), None, None, false)],
+            // `OFFSET 0` casts its count to bigint through `int8(integer)`,
+            // in the FROM subquery's walk, after the top query's.
+            rec(&[INT4EQ, HASHINT4, INT8], &[], C_INT4),
+        ),
+        (
+            "SELECT 1 FROM tv, (SELECT ARRAY[1, 2, 3, 4, 5, 6, 7, 8, 9] AS arr LIMIT 1) s WHERE i = ANY (s.arr)",
+            &[("tv", Some(&[3]), None, None, false)],
+            rec(&[INT4EQ, HASHINT4, INT8], &[], C_INT4),
+        ),
+        (
+            "SELECT 1 FROM tv, (SELECT DISTINCT ARRAY[1, 2, 3, 4, 5, 6, 7, 8, 9] AS arr) s WHERE i = ANY (s.arr)",
+            &[("tv", Some(&[3]), None, None, false)],
+            // The subquery's DISTINCT: the equality of int4[], `array_eq` (Q-1).
+            rec(&[INT4EQ, HASHINT4], &[ARRAY_EQ], C_INT4),
+        ),
+        (
+            "SELECT 1 FROM tv, (SELECT ARRAY[1, 2, 3, 4, 5, 6, 7, 8, 9] AS arr UNION ALL SELECT ARRAY[1, 2, 3, 4, 5, 6, 7, 8, 9]) s WHERE i = ANY (s.arr)",
+            &[("tv", Some(&[3]), None, None, false)],
+            rec(&[INT4EQ, HASHINT4], &[], C_INT4),
+        ),
+        (
+            "SELECT 1 FROM tv LEFT JOIN (SELECT ARRAY[1, 2, 3, 4, 5, 6, 7, 8, 9] AS arr) s ON true WHERE i = ANY (s.arr)",
+            &[("tv", Some(&[3]), None, None, false)],
+            // `ON true` stands as a qual: bool after the WHERE's int4.
+            rec(&[INT4EQ, HASHINT4], &[], C_INT4_BOOL),
+        ),
+        (
+            "SELECT 1 FROM tv FULL JOIN (SELECT ARRAY[1, 2, 3, 4, 5, 6, 7, 8, 9] AS arr) s ON true WHERE i = ANY (s.arr)",
+            &[("tv", Some(&[3]), None, None, false)],
+            rec(&[INT4EQ, HASHINT4], &[], C_INT4_BOOL),
+        ),
+        (
+            "SELECT 1 FROM tv, (SELECT ARRAY[1, 2, 3, 4, 5, 6, 7, 8, 9] AS arr WHERE false) s WHERE i = ANY (s.arr)",
+            &[("tv", Some(&[3]), None, None, false)],
+            // The subquery's `WHERE false`: bool after the top query's int4.
+            rec(&[INT4EQ, HASHINT4], &[], C_INT4_BOOL),
+        ),
+        (
+            "SELECT 1 FROM tv WHERE i = ANY ((SELECT ARRAY[1, 2, 3, 4, 5, 6, 7, 8, 9])::int4[])",
+            &[("tv", Some(&[3]), None, None, false)],
+            rec(&[INT4EQ, HASHINT4], &[], C_INT4),
+        ),
+        (
+            "SELECT 1 FROM tv WHERE i = ANY (NULL::int4[])",
+            &[("tv", Some(&[3]), None, None, false)],
+            rec(&[INT4EQ, HASHINT4], &[], C_INT4),
+        ),
+        // The closure (rule k; `s4h` X, SWV; `s4i` O8): step 4's negator
+        // follows the closure, so a negator that is a member takes the
+        // member's place.
+        (
+            "SELECT 1 FROM tv WHERE NOT (i < 1 AND i > 5)",
+            &[("tv", Some(&[3]), None, None, false)],
+            rec(&[INT4LT, INT4GT], &[], C_INT4),
+        ),
+        (
+            "SELECT 1 FROM t WHERE NOT (c < a)",
+            &[("t", Some(&[1, 3]), None, None, false)],
+            rec(&[INT84LT], &[], C_INT8_INT4),
+        ),
+        (
+            "SELECT 1 FROM tv WHERE NOT (v = tx)",
+            &[("tv", Some(&[1, 4]), None, None, false)],
+            rec(&[TEXTEQ], &[], C_TEXT),
+        ),
+        (
+            "SELECT 1 FROM tv WHERE tx ~ 'a'",
+            &[("tv", Some(&[4]), None, None, false)],
+            // The regex match's negator follows the closure: it is no member.
+            // Card C-2j's Work 3 wrote `rec(&[TEXTREGEXEQ], &[], C_TEXT)`.
+            rec(&[TEXTREGEXEQ], &[], C_TEXT_REGEXNE),
+        ),
+        (
+            "SELECT 1 FROM tv WHERE NOT (tx ILIKE 'a%')",
+            &[("tv", Some(&[4]), None, None, false)],
+            rec(&[TEXTICLIKE], &[], C_TEXT_ICNLIKE),
+        ),
+        // A function that returns bool gives its arguments' types (`s4i` R2d).
+        (
+            "SELECT 1 FROM tv WHERE textlike(tx, 'abcd%')",
+            &[("tv", Some(&[4]), None, None, false)],
+            rec(&[TEXTLIKE], &[], C_TEXT),
+        ),
+        (
+            "SELECT 1 FROM (SELECT true AS f FROM tv OFFSET 0) s WHERE f AND f IS NOT NULL",
+            &[("tv", Some(&[]), None, None, false)],
+            // The bool qual and `IS NOT NULL` compare nothing: bool's families
+            // alone. `OFFSET 0` casts its count to bigint through `int8(integer)`,
+            // the only function of the walk. Card C-2j's Work 3 wrote
+            // `rec(&[], &[], C_BOOL)`.
+            rec(&[INT8], &[], C_BOOL),
+        ),
+        // §8 O-8's conversions by I/O over a column, a typed NULL, an array
+        // (Q-2; 17.11 checks none of them: `s4a` I, the C-2f gates).
+        (
+            "SELECT i::text FROM tv",
+            &[("tv", Some(&[3]), None, None, false)],
+            rec(&[INT4OUT, TEXTIN], &[], &[]),
+        ),
+        (
+            "SELECT ARRAY[i]::text[] FROM tv",
+            &[("tv", Some(&[3]), None, None, false)],
+            // Between array types, the element types' functions.
+            rec(&[INT4OUT, TEXTIN], &[], &[]),
+        ),
+        (
+            "SELECT ARRAY[1]::text",
+            &[],
+            // An array to a string is one conversion: `array_out`, then `textin`.
+            rec(&[ARRAY_OUT, TEXTIN], &[], &[]),
+        ),
+        (
+            "SELECT '{1}'::text::int4[]",
+            &[],
+            // A string to an array is one conversion: `textout`, then `array_in`.
+            rec(&[TEXTOUT, ARRAY_IN], &[], &[]),
+        ),
+        (
+            "SELECT true::text",
+            &[],
+            // A cast with a function, `text(bool)`: no conversion by I/O.
+            rec(&[TEXT], &[], &[]),
+        ),
+        // The rest of §8 O-8's list: every member of the families of the
+        // compared types, where 17.11's plan calls none.
+        (
+            "SELECT 1 FROM t JOIN u ON t.a < u.a",
+            &[
+                ("t", Some(&[1]), None, None, false),
+                ("u", Some(&[1]), None, None, false),
+            ],
+            rec(&[INT4LT], &[], C_INT4),
+        ),
+        (
+            "SELECT c = 1 FROM t",
+            &[("t", Some(&[3]), None, None, false)],
+            rec(&[INT84EQ], &[], C_INT8_INT4),
+        ),
+        (
+            "SELECT 1 FROM tv WHERE i < 1 ORDER BY i",
+            &[("tv", Some(&[3]), None, None, false)],
+            rec(&[INT4LT], &[], C_INT4),
+        ),
+        // §8 O-8's length coercions: to a typmod no tighter than the
+        // argument's, over a strict NULL, or in an output a plan drops.
+        (
+            "SELECT 1 FROM tv WHERE EXISTS (SELECT ARRAY[v]::varchar(2)[])",
+            &[("tv", Some(&[1]), None, None, false)],
+            // The EXISTS stands as a qual: bool's families.
+            rec(&[VARCHAR], &[], C_BOOL),
+        ),
+        (
+            "SELECT ARRAY[NULL]::varchar(2)[]",
+            &[],
+            rec(&[VARCHAR], &[], &[]),
+        ),
+        (
+            "SELECT ARRAY[v, NULL::varchar]::varchar(3)[] FROM tv",
+            &[("tv", Some(&[1]), None, None, false)],
+            rec(&[VARCHAR], &[], &[]),
+        ),
+        // One row per new slice of the closure (card C-2j, D-2): the sweep's
+        // `NOT (x >= y)` over the type's pair, its own function `x >= y`'s;
+        // `OFFSET 0` casts its count to bigint through `int8(integer)`.
+        (
+            "SELECT 1 FROM (SELECT '2020-01-01'::date AS x, '2020-01-01'::date AS y FROM tv OFFSET 0) s WHERE NOT (x >= y)",
+            &[("tv", Some(&[]), None, None, false)],
+            rec(&[DATE_GE, INT8], &[], C_DATE),
+        ),
+        (
+            "SELECT 1 FROM (SELECT '10:00'::time AS x, '10:00'::time AS y FROM tv OFFSET 0) s WHERE NOT (x >= y)",
+            &[("tv", Some(&[]), None, None, false)],
+            rec(&[TIME_GE, INT8], &[], C_TIME),
+        ),
+        (
+            "SELECT 1 FROM (SELECT '2020-01-01 10:00:00'::timestamp AS x, '2020-01-01 10:00:00'::timestamp AS y FROM tv OFFSET 0) s WHERE NOT (x >= y)",
+            &[("tv", Some(&[]), None, None, false)],
+            rec(&[TIMESTAMP_GE, INT8], &[], C_TIMESTAMP),
+        ),
+        (
+            "SELECT 1 FROM (SELECT '2020-01-01 10:00:00+00'::timestamptz AS x, '2020-01-01 10:00:00+00'::timestamptz AS y FROM tv OFFSET 0) s WHERE NOT (x >= y)",
+            &[("tv", Some(&[]), None, None, false)],
+            rec(&[TIMESTAMPTZ_GE, INT8], &[], C_TIMESTAMPTZ),
+        ),
+        (
+            "SELECT 1 FROM (SELECT '1 day'::interval AS x, '1 day'::interval AS y FROM tv OFFSET 0) s WHERE NOT (x >= y)",
+            &[("tv", Some(&[]), None, None, false)],
+            rec(&[INTERVAL_GE, INT8], &[], C_INTERVAL),
+        ),
+        (
+            "SELECT 1 FROM (SELECT '\\x01'::bytea AS x, '\\x01'::bytea AS y FROM tv OFFSET 0) s WHERE NOT (x >= y)",
+            &[("tv", Some(&[]), None, None, false)],
+            rec(&[BYTEAGE, INT8], &[], C_BYTEA),
+        ),
+        (
+            "SELECT 1 FROM (SELECT '00000000-0000-0000-0000-000000000000'::uuid AS x, '00000000-0000-0000-0000-000000000000'::uuid AS y FROM tv OFFSET 0) s WHERE NOT (x >= y)",
+            &[("tv", Some(&[]), None, None, false)],
+            rec(&[UUID_GE, INT8], &[], C_UUID),
+        ),
+        (
+            "SELECT 1 FROM (SELECT '{\"a\":1}'::jsonb AS x, '{\"a\":1}'::jsonb AS y FROM tv OFFSET 0) s WHERE NOT (x >= y)",
+            &[("tv", Some(&[]), None, None, false)],
+            rec(&[JSONB_GE, INT8], &[], C_JSONB),
+        ),
+        (
+            "SELECT 1 FROM (SELECT '1.5'::float8 AS x, '1.5'::float8 AS y FROM tv OFFSET 0) s WHERE NOT (x >= y)",
+            &[("tv", Some(&[]), None, None, false)],
+            rec(&[FLOAT8GE, INT8], &[], C_FLOAT8),
+        ),
+        (
+            "SELECT 1 FROM (SELECT '1.5'::float4 AS x, '1.5'::float4 AS y FROM tv OFFSET 0) s WHERE NOT (x >= y)",
+            &[("tv", Some(&[]), None, None, false)],
+            rec(&[FLOAT4GE, INT8], &[], C_FLOAT4),
+        ),
+        (
+            "SELECT 1 FROM (SELECT '1'::int2 AS x, '1'::int2 AS y FROM tv OFFSET 0) s WHERE NOT (x >= y)",
+            &[("tv", Some(&[]), None, None, false)],
+            rec(&[INT2GE, INT8], &[], C_INT2),
+        ),
+        (
+            "SELECT 1 FROM (SELECT 'x'::varchar AS x, 'x'::varchar AS y FROM tv OFFSET 0) s WHERE NOT (x >= y)",
+            &[("tv", Some(&[]), None, None, false)],
+            // varchar compares as text: the set is text's, step 2's class input.
+            rec(&[TEXT_GE, INT8], &[], C_VARCHAR),
+        ),
+        // The two-type sets: the cross-type pairs the sweep meets.
+        (
+            "SELECT 1 FROM (SELECT '2020-01-01'::date AS x, '2020-01-01 10:00:00'::timestamp AS y FROM tv OFFSET 0) s WHERE NOT (x >= y)",
+            &[("tv", Some(&[]), None, None, false)],
+            rec(&[DATE_GE_TIMESTAMP, INT8], &[], C_DATE_TIMESTAMP),
+        ),
+        (
+            "SELECT 1 FROM (SELECT '2020-01-01'::date AS x, '2020-01-01 10:00:00+00'::timestamptz AS y FROM tv OFFSET 0) s WHERE NOT (x >= y)",
+            &[("tv", Some(&[]), None, None, false)],
+            rec(&[DATE_GE_TIMESTAMPTZ, INT8], &[], C_DATE_TIMESTAMPTZ),
+        ),
+        (
+            "SELECT 1 FROM (SELECT '2020-01-01 10:00:00'::timestamp AS x, '2020-01-01'::date AS y FROM tv OFFSET 0) s WHERE NOT (x >= y)",
+            &[("tv", Some(&[]), None, None, false)],
+            rec(&[TIMESTAMP_GE_DATE, INT8], &[], C_TIMESTAMP_DATE),
+        ),
+        (
+            "SELECT 1 FROM (SELECT '2020-01-01 10:00:00'::timestamp AS x, '2020-01-01 10:00:00+00'::timestamptz AS y FROM tv OFFSET 0) s WHERE NOT (x >= y)",
+            &[("tv", Some(&[]), None, None, false)],
+            rec(
+                &[TIMESTAMP_GE_TIMESTAMPTZ, INT8],
+                &[],
+                C_TIMESTAMP_TIMESTAMPTZ,
+            ),
+        ),
+        (
+            "SELECT 1 FROM (SELECT '2020-01-01 10:00:00+00'::timestamptz AS x, '2020-01-01'::date AS y FROM tv OFFSET 0) s WHERE NOT (x >= y)",
+            &[("tv", Some(&[]), None, None, false)],
+            rec(&[TIMESTAMPTZ_GE_DATE, INT8], &[], C_TIMESTAMPTZ_DATE),
+        ),
+        (
+            "SELECT 1 FROM (SELECT '2020-01-01 10:00:00+00'::timestamptz AS x, '2020-01-01 10:00:00'::timestamp AS y FROM tv OFFSET 0) s WHERE NOT (x >= y)",
+            &[("tv", Some(&[]), None, None, false)],
+            rec(
+                &[TIMESTAMPTZ_GE_TIMESTAMP, INT8],
+                &[],
+                C_TIMESTAMPTZ_TIMESTAMP,
+            ),
+        ),
+        (
+            "SELECT 1 FROM (SELECT '1'::int4 AS x, '1'::int2 AS y FROM tv OFFSET 0) s WHERE NOT (x >= y)",
+            &[("tv", Some(&[]), None, None, false)],
+            rec(&[INT42GE, INT8], &[], C_INT4_INT2),
+        ),
+        (
+            "SELECT 1 FROM (SELECT '1'::int2 AS x, '1'::int4 AS y FROM tv OFFSET 0) s WHERE NOT (x >= y)",
+            &[("tv", Some(&[]), None, None, false)],
+            rec(&[INT24GE, INT8], &[], C_INT2_INT4),
+        ),
+        (
+            "SELECT 1 FROM (SELECT '1'::int8 AS x, '1'::int2 AS y FROM tv OFFSET 0) s WHERE NOT (x >= y)",
+            &[("tv", Some(&[]), None, None, false)],
+            rec(&[INT82GE, INT8], &[], C_INT8_INT2),
+        ),
+        (
+            "SELECT 1 FROM (SELECT '1'::int2 AS x, '1'::int8 AS y FROM tv OFFSET 0) s WHERE NOT (x >= y)",
+            &[("tv", Some(&[]), None, None, false)],
+            rec(&[INT28GE, INT8], &[], C_INT2_INT8),
+        ),
+        (
+            "SELECT 1 FROM (SELECT '1.5'::float4 AS x, '1.5'::float8 AS y FROM tv OFFSET 0) s WHERE NOT (x >= y)",
+            &[("tv", Some(&[]), None, None, false)],
+            rec(&[FLOAT48GE, INT8], &[], C_FLOAT4_FLOAT8),
+        ),
+        (
+            "SELECT 1 FROM (SELECT '1.5'::float8 AS x, '1.5'::float4 AS y FROM tv OFFSET 0) s WHERE NOT (x >= y)",
+            &[("tv", Some(&[]), None, None, false)],
+            rec(&[FLOAT84GE, INT8], &[], C_FLOAT8_FLOAT4),
+        ),
     ];
     // Every mismatch is reported, not the first alone.
     let mut failures = Vec::new();
@@ -2134,7 +3262,7 @@ fn t_priv_record() {
         failures.len(),
         failures.join("\n")
     );
-    assert!(cases.len() >= 42, "{} cases", cases.len());
+    assert!(cases.len() >= 312, "{} cases", cases.len());
 
     // P1: the record is built for no role. A statement bound by other
     // roles, whose grants differ, has the same record.
