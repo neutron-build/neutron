@@ -15,7 +15,9 @@
 //! each length coercion as its node, with its function, target typmod and
 //! explicit flag (§3.4); and each USING or NATURAL join's comparison, `l = r`
 //! for each common column, an operator call recorded with its implementing
-//! function (§2.4, §5.1). It holds no parse-tree value, so C-2b and C-3 read
+//! function (§2.4, §5.1); and each reference to a join's merged column, a column
+//! reference of the join's entry by the entry's own column (§1.1, §1.3; card C-2k).
+//! It holds no parse-tree value, so C-2b and C-3 read
 //! it without the pin's AST (B7). It holds the privilege record of §5.1
 //! (card C-2b and C-2h: a function of the statement and the catalog's rows,
 //! made once at the end of
@@ -319,6 +321,9 @@ pub enum Quantifier {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Head {
     /// A column reference: its range-table entry, attribute number and clause.
+    /// Of a join's entry it is a reference to the join's merged column (§1.1,
+    /// §1.3): `attno` and `name` are the entry's own column's, as `RteColumn` lists
+    /// it (card C-2k, D-1).
     Column {
         /// The range-table entry.
         rte: usize,
@@ -582,6 +587,18 @@ impl Expr {
         }
         true
     }
+
+    /// Whether two nodes are the same node to [`Expr::same_as`]: equal in
+    /// type, head (the clause of a column reference aside), number of
+    /// arguments and subqueries. The binder steps `same_as` through it where
+    /// it reads a reference to a join's merged column as that column's
+    /// expansion (§2.6; verdict C-2k, R1).
+    pub(crate) fn same_node(&self, other: &Expr) -> bool {
+        self.ty == other.ty
+            && head_equal(&self.head, &other.head)
+            && self.args.len() == other.args.len()
+            && self.subqueries == other.subqueries
+    }
 }
 
 /// `Head` equality with the clause of a column reference left out.
@@ -716,7 +733,11 @@ pub struct BoundSelect {
     pub where_clause: Option<Expr>,
     /// The GROUP BY expressions.
     pub group_by: Vec<Expr>,
-    /// The attribute numbers and entries of the plain grouping columns.
+    /// The entry and attribute number of each GROUP BY expression that is a
+    /// column reference, as its `Head::Column` carries them: a plain column's,
+    /// or a reference to a join's merged column's (card C-2k, D-1; verdict
+    /// C-2k, R1). A reference's entry groups no plain column by itself: the
+    /// grouping check equates the reference with its expansion.
     pub group_columns: Vec<(usize, u16)>,
     /// The HAVING clause, coerced to boolean.
     pub having: Option<Expr>,

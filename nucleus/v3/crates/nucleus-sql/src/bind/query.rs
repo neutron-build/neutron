@@ -11,7 +11,9 @@
 //! common column's copies with `l = r` resolved by §3.5 and recorded with its
 //! function, and its merged column is of the common type and typmod and reads
 //! the copy the join kind gives (a COALESCE of both for FULL), built where it
-//! is referenced; `*` expands in order with the common columns first; the
+//! is referenced; but a merged column that is one plain column, unconverted,
+//! is that column wherever it is read (verdict C-2k, R1); `*` expands in
+//! order with the common columns first; the
 //! output columns are named as §2.5 says; ORDER BY, GROUP BY and grouping
 //! follow §2.6 with its 42P10 and 42803 errors; and a set operation takes
 //! each output column's type pairwise, left to right (§3.6). A set
@@ -204,24 +206,8 @@ fn value_kind(value: &Value) -> ValueKind<'_> {
     }
 }
 
-/// Whether a parse-tree expression is a bare integer constant.
-fn integer_constant(expr: &AExpr) -> Option<usize> {
-    match as_value(expr).map(|value| value_kind(&value.value)) {
-        Some(ValueKind::Number(text, false)) => {
-            if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
-                return None;
-            }
-            text.parse::<usize>().ok()
-        }
-        Some(
-            ValueKind::Number(_, true) | ValueKind::String | ValueKind::Null | ValueKind::Other,
-        )
-        | None => None,
-    }
-}
-
-/// A number item of the ORDER BY over a body that is not one SELECT (card
-/// C-2f, D-9 (e); card C-2i, follow-up C-2f-F5; PG17's lexer and grammar,
+/// A number item of the ORDER BY or GROUP BY (card C-2f, D-9 (e); card C-2i,
+/// follow-up C-2f-F5; card C-2k, D-2; PG17's lexer and grammar,
 /// `findTargetlistEntrySQL92`): the number is read through parentheses and
 /// through each leading minus, as PG17's grammar keeps no node for
 /// parentheses and folds each minus into an integer constant
@@ -229,8 +215,9 @@ fn integer_constant(expr: &AExpr) -> Option<usize> {
 /// `Some(Ok(position))` for an int4, the minuses folded in; `Some(Err(..))`
 /// for a number that is not an int4, 42601 `non-integer constant in ORDER
 /// BY`, since PG17's lexer reads an integer past int4 as a float constant
-/// and the minus keeps it one; `None` for every other item. A lone SELECT's
-/// ORDER BY and GROUP BY keep `integer_constant`.
+/// and the minus keeps it one; `None` for every other item. An ORDER BY over
+/// a body that is not one SELECT and a lone SELECT's ORDER BY and GROUP BY
+/// read it; [`bare_constant`] tells the other constants of those clauses.
 fn number_position(expr: &AExpr) -> Option<Result<i64, BindError>> {
     let mut node = expr;
     let mut negated = false;
@@ -262,10 +249,41 @@ fn number_position(expr: &AExpr) -> Option<Result<i64, BindError>> {
     })
 }
 
+/// Whether a parse-tree expression is a bare constant that is no number item
+/// of ORDER BY or GROUP BY (§2.6; card C-2k, D-2): a string constant, NULL,
+/// TRUE or FALSE, the parse tree's own literal, read through parentheses, of
+/// which PG17's grammar keeps no node. A sign is read through for a number
+/// alone ([`number_position`], PG17's `doNegate`): over a string, NULL or a
+/// boolean a sign is an operator call, so the item is an expression (verdict
+/// C-2k, R3). PG17's `findTargetlistEntrySQL92` takes such an item for a
+/// position and fails with 42601, `non-integer constant in ORDER BY` or `… in
+/// GROUP BY`. False for a number, which is `number_position`'s; for a signed
+/// string, NULL or boolean; for a placeholder, which is no constant; for a
+/// typed literal, which is a cast, an expression; and for everything else.
+fn bare_constant(expr: &AExpr) -> bool {
+    let mut node = expr;
+    while let AExpr::Nested(inner) = node {
+        node = inner;
+    }
+    matches!(
+        as_value(node).map(|value| &value.value),
+        Some(Value::SingleQuotedString(_) | Value::Null | Value::Boolean(_))
+    )
+}
+
 impl Binder<'_> {
-    /// Bind a query (docs/C-2-binder.md §4's queries).
+    /// Bind a query (docs/C-2-binder.md §4's queries): a statement's own, or a
+    /// subquery's, in FROM or in an expression.
     pub(crate) fn bind_query(&mut self, query: &Query) -> Result<BoundQuery, BindError> {
-        self.bind_query_with(query, None)
+        // A subquery's output expressions are its own select list's, whatever
+        // clause the expression around it is bound in: one written in RETURNING
+        // is RETURNING's only at its own level, so an aggregate in a subquery of
+        // RETURNING is the subquery's and binds, as PG17's is its query's (§2.6;
+        // card C-2k, D-4).
+        let saved = std::mem::replace(&mut self.output_clause, Clause::SelectList);
+        let bound = self.bind_query_with(query, None);
+        self.output_clause = saved;
+        bound
     }
 
     /// [`Binder::bind_query`], with `pushed`, an ORDER BY written over the
@@ -317,6 +335,14 @@ impl Binder<'_> {
         };
         // A parenthesized body: its own queries bind the items, moved in above.
         let parenthesized = matches!(query.body.as_ref(), ASetExpr::Query(_));
+        // A second ORDER BY, OFFSET or LIMIT written over the parentheses of
+        // one SELECT is 42601 (PG17 `insertSelectOptions`; §2.6; card C-2k,
+        // D-3). Read on the parse tree, before the body is bound, so that it
+        // comes before a fault of the body's binding ([`second_clause`]; card
+        // C-2k, T-12).
+        if parenthesized && let Some(error) = second_clause(query) {
+            return Err(error);
+        }
         // A clause this query holds over a body that is a set operation, through
         // parentheses, is refused before the body is bound (§4; card C-2d,
         // follow-up C-2c-F3): PG17's `transformSetOperationStmt` checks it
@@ -468,6 +494,9 @@ impl Binder<'_> {
                         (Some(_), Some(_)) => return Err(BindError::AmbiguousOrderBy(name)),
                         (None, _) => return Err(self.column_not_found(&name)),
                     }
+                } else if bare_constant(&item.expr) {
+                    // A constant that is no position is 42601 (§2.6; card C-2k, D-2).
+                    return Err(BindError::NonIntegerOrderBy);
                 } else {
                     // An expression over the body's output columns, in a level of its own whose one input they are (PG17's namespace for a set operation's and a VALUES list's ORDER BY; card C-2f, follow-up C-2e-F3).
                     let set_operation = matches!(body, SetExpr::SetOperation { .. });
@@ -1182,11 +1211,21 @@ impl Binder<'_> {
         written: &AstItems<'_>,
         shared: &mut [Option<Expr>],
     ) -> Result<Expr, BindError> {
-        if let Some(position) = integer_constant(expr) {
+        if let Some(position) = number_position(expr) {
+            // A number that is not an int4 is no position of GROUP BY either:
+            // its 42601 names GROUP BY.
+            let position = match position {
+                Ok(position) => position,
+                Err(BindError::NonIntegerOrderBy) => return Err(BindError::NonIntegerGroupBy),
+                Err(other) => return Err(other),
+            };
             // A position of 1 or more; `written` is indexed by one less.
-            let item = (position >= 1)
-                .then_some(position - 1)
-                .and_then(|index| written.get(index).map(|ast| (index, ast.0)));
+            let item = if position >= 1 {
+                usize::try_from(position - 1).ok()
+            } else {
+                None
+            }
+            .and_then(|index| written.get(index).map(|ast| (index, ast.0)));
             return match item {
                 Some((index, Some(target))) => self.bind_shared_item(target, index, shared),
                 _ => Err(BindError::GroupByPosition(position)),
@@ -1232,6 +1271,9 @@ impl Binder<'_> {
                 }),
             };
         }
+        if bare_constant(expr) {
+            return Err(BindError::NonIntegerGroupBy);
+        }
         self.bind_expr(expr, Clause::GroupBy)
     }
 
@@ -1276,17 +1318,18 @@ impl Binder<'_> {
         item: &OrderByExpr,
         distinct: bool,
     ) -> Result<Expr, BindError> {
-        if let Some(position) = integer_constant(&item.expr) {
+        if let Some(position) = number_position(&item.expr) {
+            let position = position?;
             let target = if position >= 1 {
-                written.get(position - 1).and_then(|ast| ast.0)
+                usize::try_from(position - 1)
+                    .ok()
+                    .and_then(|index| written.get(index).and_then(|ast| ast.0))
             } else {
                 None
             };
             return match target {
                 Some(target) => self.bind_expr(target, Clause::OrderBy),
-                None => Err(BindError::OrderByPosition(
-                    i64::try_from(position).unwrap_or(i64::MAX),
-                )),
+                None => Err(BindError::OrderByPosition(position)),
             };
         }
         if let AExpr::Identifier(id) = &item.expr {
@@ -1303,6 +1346,9 @@ impl Binder<'_> {
             if let Some(target) = found.and_then(|index| written[index].0) {
                 return self.bind_expr(target, Clause::OrderBy);
             }
+        }
+        if bare_constant(&item.expr) {
+            return Err(BindError::NonIntegerOrderBy);
         }
         let bound = self.bind_expr(&item.expr, Clause::OrderBy)?;
         if distinct && !select_list.iter().any(|entry| entry.expr.same_as(&bound)) {
@@ -1365,7 +1411,20 @@ impl Binder<'_> {
         for col in cols {
             let expr = self.column_expr(&col.source, clause)?;
             let (relation, attno) = match &expr.head {
-                Head::Column { rte, attno, .. } => (relation_id(&self.rte[*rte]), Some(*attno)),
+                Head::Column { rte, attno, .. } => {
+                    // A column reference of a join's entry is a reference to
+                    // the join's merged column: neither a relation nor an
+                    // attribute number (§1.1 item 4; card C-2k, D-1).
+                    let joined = self
+                        .rte
+                        .get(*rte)
+                        .is_some_and(|entry| matches!(entry.kind, RteKind::Join { .. }));
+                    if joined {
+                        (None, None)
+                    } else {
+                        (relation_id(&self.rte[*rte]), Some(*attno))
+                    }
+                }
                 _ => (None, None),
             };
             let name = crate::bind::name::truncate_identifier(col.name.clone(), &mut self.notices);
@@ -1437,7 +1496,19 @@ impl Binder<'_> {
         // relation's (card C-2f, D-9 (b)): it has no relation id.
         let (relation, attno) = match &bound.head {
             Head::Column { rte, attno, .. } => {
-                (self.rte.get(*rte).and_then(relation_id), Some(*attno))
+                // A column reference of a join's entry is a reference to the
+                // join's merged column: neither a relation nor an attribute
+                // number, as a converted or COALESCE one has neither (§1.1
+                // item 4; card C-2k, D-1).
+                let joined = self
+                    .rte
+                    .get(*rte)
+                    .is_some_and(|entry| matches!(entry.kind, RteKind::Join { .. }));
+                if joined {
+                    (None, None)
+                } else {
+                    (self.rte.get(*rte).and_then(relation_id), Some(*attno))
+                }
             }
             _ => (None, None),
         };
@@ -1637,13 +1708,26 @@ impl Binder<'_> {
                 // A CROSS join has no USING or NATURAL list: refused above.
                 JoinKind::Cross => return Err(BindError::NoStatement(usize::MAX)),
             };
+            // What the merged column is, resolved here, once (verdict C-2k,
+            // R1): the column the copy it reads is, when that is one plain
+            // column of the merged type and typmod, itself or through the
+            // merged column of the join below; else no column, and an
+            // enclosing join reads it as a reference to this join's entry.
+            let plain = match read {
+                MergedRead::Left => self.plain_column(l),
+                MergedRead::Right => self.plain_column(r),
+                MergedRead::Coalesce => None,
+            }
+            .filter(|(rte, attno)| self.column_type(*rte, *attno) == ty);
             let merged = self.merges.len();
             self.merges.push(MergedColumn {
                 join: 0,
                 left: *l,
                 right: *r,
+                name: name.clone(),
                 ty,
                 read,
+                plain,
             });
             cols.push(JoinColumn {
                 name: name.clone(),
@@ -1676,6 +1760,10 @@ impl Binder<'_> {
         for merged in &mut self.merges[first_merge..] {
             merged.join = rte;
         }
+        // Where the join's merged columns begin, for a reference to find its
+        // merged column by index.
+        self.merge_start.resize(self.rte.len(), None);
+        self.merge_start[rte] = Some(first_merge);
         let mut names = left.names;
         names.extend(right.names);
         // The item's joins in the order they were bound: the left input's,
@@ -1737,6 +1825,47 @@ impl Binder<'_> {
         }
     }
 
+    /// The column a copy of a common column is, when it is one plain column:
+    /// itself, or the merged column of a join below that is one
+    /// ([`MergedColumn::plain`]; verdict C-2k, R1).
+    fn plain_column(&self, source: &ColumnSource) -> Option<(usize, u16)> {
+        match *source {
+            ColumnSource::Plain { rte, attno } => Some((rte, attno)),
+            ColumnSource::Merged { merged } => {
+                self.merges.get(merged).and_then(|merged| merged.plain)
+            }
+        }
+    }
+
+    /// Whether the entry `rte` is a join's: a column reference of it is a
+    /// reference to a merged column of the join (card C-2k, D-1).
+    fn is_join(&self, rte: usize) -> bool {
+        self.rte
+            .get(rte)
+            .is_some_and(|entry| matches!(entry.kind, RteKind::Join { .. }))
+    }
+
+    /// The merged column of the join entry `join` named `name`, by its index
+    /// in `merges`: a join's merged columns are the first of its entry's
+    /// columns, in the order of its `using` list, and follow one another in
+    /// `merges` from where [`Binder::merge_start`] says. `None` when the entry
+    /// is no join, or has no merged column of that name. By index and never by
+    /// a scan of `merges`: a read of the merged column of a long chain would
+    /// otherwise cost the square of the chain's length (verdict C-2k, R1).
+    fn merged_of(&self, join: usize, name: &str) -> Option<usize> {
+        let start = self.merge_start.get(join).copied().flatten()?;
+        let entry = self.rte.get(join)?;
+        let RteKind::Join { using, .. } = &entry.kind else {
+            return None;
+        };
+        let ordinal = entry
+            .columns
+            .iter()
+            .position(|column| column.name == name)?;
+        let index = start.checked_add(ordinal)?;
+        (ordinal < using.len() && index < self.merges.len()).then_some(index)
+    }
+
     /// Where an item's column lives when it is a column of one entry (§2.4):
     /// a plain column's place, or that of the copy a merged column reads when
     /// the copy is itself plain. A merged column that reads a COALESCE, or
@@ -1772,12 +1901,17 @@ impl Binder<'_> {
     }
 
     /// The expression a reference to an item's column reads (§2.4): a column
-    /// of an entry, or a USING or NATURAL join's merged column, which is the
-    /// copy its join kind gives, converted where its type differs from the
+    /// of an entry, or a USING or NATURAL join's merged column. A merged
+    /// column that is one plain column of the merged type and typmod, through
+    /// the joins below, is that table's column wherever it is read, as PG17's
+    /// parser keeps the input's Var for it (verdict C-2k, R1). Any other is
+    /// the copy its join kind gives, converted where its type differs from the
     /// common type (§3.4, implicit) or relabelled to typmod −1 where only its
-    /// typmod does, or a COALESCE over both. Built by iteration over a stack
-    /// of tasks: a chain of joins each reading the merged column inside it
-    /// makes a chain of casts as long as the chain (B6).
+    /// typmod does, or a COALESCE over both, of this join alone: a copy that is
+    /// another join's merged column of that kind is a reference to it, a column
+    /// reference of that join's entry (§1.1, §1.3; card C-2k, D-1). Built by
+    /// iteration over a stack of tasks: a chain of joins each reading the merged
+    /// column inside it makes one node per join (B6).
     pub(crate) fn column_expr(
         &mut self,
         source: &ColumnSource,
@@ -1787,6 +1921,10 @@ impl Binder<'_> {
         // adjustment of its value, and both sides before their COALESCE.
         enum Task {
             Source(ColumnSource),
+            /// A copy that is another join's merged column and that column
+            /// is a COALESCE, a conversion or a relabelling: a reference to
+            /// that column, by its join's entry (card C-2k, D-1).
+            Reference(usize),
             Adjust(PgType),
             Coalesce(PgType),
         }
@@ -1795,28 +1933,75 @@ impl Binder<'_> {
         let mut values: Vec<Expr> = Vec::new();
         while let Some(task) = tasks.pop() {
             match task {
-                Task::Source(ColumnSource::Plain { rte, attno }) => {
-                    values.push(self.column_ref(rte, attno, clause)?);
-                }
-                Task::Source(ColumnSource::Merged { merged }) => {
+                Task::Source(source) => {
+                    // A merged column that is one plain column is that
+                    // column, wherever it is read (verdict C-2k, R1); a plain
+                    // copy is itself.
+                    if let Some((rte, attno)) = self.plain_column(&source) {
+                        values.push(self.column_ref(rte, attno, clause)?);
+                        continue;
+                    }
+                    // Any other merged column: a COALESCE, a conversion or a
+                    // relabelling, this join's expression alone.
+                    let ColumnSource::Merged { merged } = source else {
+                        return Err(impossible());
+                    };
                     let merged = self.merges[merged].clone();
+                    // One level: a copy that is another join's merged column
+                    // is a reference to it, never a copy of its node (§1.1),
+                    // when that column is a COALESCE, a conversion or a
+                    // relabelling; one that is a plain column is that column
+                    // (verdict C-2k, R1).
+                    let copy = |source: ColumnSource| match self.plain_column(&source) {
+                        Some((rte, attno)) => Task::Source(ColumnSource::Plain { rte, attno }),
+                        None => match source {
+                            ColumnSource::Merged { merged: inner } => Task::Reference(inner),
+                            plain => Task::Source(plain),
+                        },
+                    };
                     match merged.read {
                         MergedRead::Left => {
                             tasks.push(Task::Adjust(merged.ty));
-                            tasks.push(Task::Source(merged.left));
+                            tasks.push(copy(merged.left));
                         }
                         MergedRead::Right => {
                             tasks.push(Task::Adjust(merged.ty));
-                            tasks.push(Task::Source(merged.right));
+                            tasks.push(copy(merged.right));
                         }
                         MergedRead::Coalesce => {
                             tasks.push(Task::Coalesce(merged.ty));
                             tasks.push(Task::Adjust(merged.ty));
-                            tasks.push(Task::Source(merged.right));
+                            tasks.push(copy(merged.right));
                             tasks.push(Task::Adjust(merged.ty));
-                            tasks.push(Task::Source(merged.left));
+                            tasks.push(copy(merged.left));
                         }
                     }
+                }
+                Task::Reference(inner) => {
+                    // The reference is a column of the input join's range-table
+                    // entry, by that entry's own column of the common name
+                    // (`attno` and `name`, as `RteColumn` lists it), of the
+                    // merged column's type and the entry's level; as a plain
+                    // copy, it then takes the adjustment under it (PG17
+                    // `buildMergedJoinVar` coerces the inner join's Var).
+                    let Some(merged) = self.merges.get(inner) else {
+                        return Err(impossible());
+                    };
+                    let entry = self.rte.get(merged.join).ok_or_else(impossible)?;
+                    let attno = entry
+                        .columns
+                        .iter()
+                        .find(|column| column.name == merged.name)
+                        .map(|column| column.attno)
+                        .ok_or_else(impossible)?;
+                    values.push(Expr::column(
+                        merged.ty,
+                        merged.join,
+                        attno,
+                        merged.name.clone(),
+                        clause,
+                        entry.level,
+                    ));
                 }
                 Task::Adjust(ty) => {
                     let Some(value) = values.pop() else {
@@ -2477,39 +2662,292 @@ impl Binder<'_> {
 
     /// §2.6's grouping check of one expression of a grouped level: a column
     /// of the level outside every aggregate of it must be a grouping column
-    /// or lie inside an expression equal to a GROUP BY expression.
+    /// or lie inside an expression equal to a GROUP BY expression. For it a
+    /// reference to a join's merged column (card C-2k, D-1) is its expansion,
+    /// the expression that merged column reads, as PG17 flattens a join
+    /// variable before it compares (verdict C-2k, R1): an expression is a
+    /// GROUP BY expression when the two are the same with a reference on
+    /// either side read so ([`Binder::grouped_same`]), and a reference met
+    /// outside any grouping expression is walked on through, node by node as
+    /// its expansion would be ([`Binder::expansion_parts`]). DISTINCT equates
+    /// nothing: it keeps [`Expr::same_as`] (verdict C-2k, R1). The walk is
+    /// left to right (verdict C-2k, R5), so the column first found ungrouped
+    /// is the leftmost the expression would have named.
     fn check_ungrouped(
-        &self,
+        &mut self,
         expr: &Expr,
         level: usize,
         group_by: &[Expr],
         group_columns: &[(usize, u16)],
     ) -> Result<(), BindError> {
-        let mut stack = vec![expr];
-        while let Some(node) = stack.pop() {
-            if group_by.iter().any(|g| g.same_as(node)) {
+        // What is met next: a node of the expression under check, or a node of
+        // the expansion of a reference, which the stack holds as the expansion
+        // it came from is gone.
+        enum Task<'a> {
+            Node(&'a Expr),
+            Part(Box<Expr>),
+        }
+        // A column of this level outside a grouping column: 42803, named
+        // `relation.column`. An entry that is a join is a reference to its
+        // merged column, which names no column of its own and is not met here.
+        let ungrouped = |entry: &crate::statement::Rte,
+                         column: (usize, u16),
+                         name: &str|
+         -> Option<BindError> {
+            (entry.level == level && !group_columns.contains(&column)).then(|| {
+                BindError::Ungrouped(format!(
+                    "{}.{name}",
+                    entry.exposed.clone().unwrap_or_default()
+                ))
+            })
+        };
+        let mut stack = vec![Task::Node(expr)];
+        while let Some(task) = stack.pop() {
+            let node = match &task {
+                Task::Node(node) => *node,
+                Task::Part(part) => part.as_ref(),
+            };
+            if self.is_grouped(node, group_by)? {
                 continue;
             }
-            match &node.head {
-                Head::Func(head) if head.aggregate && head.level == level => continue,
-                Head::Column {
-                    rte, attno, name, ..
-                } if self.rte.get(*rte).is_some_and(|entry| entry.level == level)
-                    && !group_columns.contains(&(*rte, *attno)) =>
-                {
-                    let relation = self.rte[*rte].exposed.clone().unwrap_or_default();
-                    return Err(BindError::Ungrouped(format!("{relation}.{name}")));
+            if let Head::Func(head) = &node.head
+                && head.aggregate
+                && head.level == level
+            {
+                continue;
+            }
+            if let Head::Column {
+                rte,
+                attno,
+                name,
+                clause,
+                ..
+            } = &node.head
+            {
+                if self.is_join(*rte) {
+                    // A reference that is no grouping expression: on through
+                    // the parts of its expansion.
+                    let parts = self.expansion_parts(*rte, name, *clause)?;
+                    // The stack is LIFO: the first part met is pushed last.
+                    stack.extend(
+                        parts
+                            .into_iter()
+                            .rev()
+                            .map(|part| Task::Part(Box::new(part))),
+                    );
+                    continue;
                 }
-                _ => {}
+                if let Some(entry) = self.rte.get(*rte)
+                    && let Some(error) = ungrouped(entry, (*rte, *attno), name)
+                {
+                    return Err(error);
+                }
             }
-            for arg in &node.args {
-                stack.push(arg);
-            }
-            for subquery in &node.subqueries {
-                crate::statement::push_query_roots(&subquery.query, &mut stack);
+            match &task {
+                // Left to right (verdict C-2k, R5), as PG17's walker reads an
+                // expression: the subqueries after the expression's own
+                // arguments, each in order. The stack is LIFO, so what is met
+                // first is pushed last.
+                Task::Node(node) => {
+                    for subquery in node.subqueries.iter().rev() {
+                        let mut roots = Vec::new();
+                        crate::statement::push_query_roots(&subquery.query, &mut roots);
+                        stack.extend(roots.into_iter().rev().map(Task::Node));
+                    }
+                    for arg in node.args.iter().rev() {
+                        stack.push(Task::Node(arg));
+                    }
+                }
+                // A part of an expansion has no subquery, and its arguments
+                // are met as parts in turn.
+                Task::Part(part) => {
+                    for arg in part.args.iter().rev() {
+                        stack.push(Task::Part(Box::new(arg.clone())));
+                    }
+                }
             }
         }
         Ok(())
+    }
+
+    /// Whether `node` is a GROUP BY expression for the grouping check
+    /// (§2.6): the same expression as one of `group_by`, a reference to a
+    /// join's merged column on either side read as its expansion
+    /// ([`Binder::grouped_same`]; verdict C-2k, R1).
+    fn is_grouped(&mut self, node: &Expr, group_by: &[Expr]) -> Result<bool, BindError> {
+        for key in group_by {
+            if self.grouped_same(node, key)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether two expressions are the same expression for the grouping
+    /// check (§2.6; verdict C-2k, R1): the same as [`Expr::same_as`] takes
+    /// them, node by node, with one difference. Where the two nodes differ
+    /// and one is a reference to a join's merged column, that reference is
+    /// read as its expansion, the expression the merged column reads
+    /// ([`Binder::expansion_of`]); a nested reference in it again, until the
+    /// two agree or neither side has a reference left to read. That is the
+    /// comparison PG17 makes once `flatten_join_alias_vars` has replaced its
+    /// join variables, and what the binder's by-value expansion of a merged
+    /// column gave before the reference (card C-2k, D-1): `GROUP BY a` over a
+    /// FULL join groups `COALESCE(t.a, u.a)` and not `t.a` alone. By iteration
+    /// over a stack of pairs (B6): an expansion is held by its pair while it
+    /// is compared, and is shallow, a node over leaves.
+    fn grouped_same(&mut self, a: &Expr, b: &Expr) -> Result<bool, BindError> {
+        /// One side of a pair: a node of an expression of the statement, or a
+        /// node of an expansion, which the pair holds.
+        enum Side<'a> {
+            Ref(&'a Expr),
+            Held(Box<Expr>),
+        }
+        impl<'a> Side<'a> {
+            /// The node.
+            fn node(&self) -> &Expr {
+                match self {
+                    Side::Ref(node) => node,
+                    Side::Held(node) => node,
+                }
+            }
+
+            /// The node's children as sides, in order: a node of the
+            /// statement's are its, borrowed; a part of an expansion's are
+            /// held, as their parent is.
+            fn children(&self) -> Vec<Side<'a>> {
+                match self {
+                    Side::Ref(node) => node.args.iter().map(Side::Ref).collect(),
+                    Side::Held(node) => node
+                        .args
+                        .iter()
+                        .map(|child| Side::Held(Box::new(child.clone())))
+                        .collect(),
+                }
+            }
+        }
+        let mut stack = vec![(Side::Ref(a), Side::Ref(b))];
+        while let Some((x, y)) = stack.pop() {
+            if x.node().same_node(y.node()) {
+                // The children pair off, left to right: the first pair met is
+                // pushed last.
+                for pair in x.children().into_iter().zip(y.children()).rev() {
+                    stack.push(pair);
+                }
+                continue;
+            }
+            // They differ: a reference is read as its expansion. What each
+            // side is was read off it into values of its own, so that the
+            // sides move into their new pairs here.
+            let x_reference = self.reference_of(x.node());
+            let y_reference = self.reference_of(y.node());
+            if let Some((join, name, clause)) = x_reference
+                && let Some(expansion) = self.expansion_of(join, &name, clause)?
+            {
+                stack.push((Side::Held(Box::new(expansion)), y));
+                continue;
+            }
+            if let Some((join, name, clause)) = y_reference
+                && let Some(expansion) = self.expansion_of(join, &name, clause)?
+            {
+                stack.push((x, Side::Held(Box::new(expansion))));
+                continue;
+            }
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    /// Where `node` is a reference to a join's merged column (card C-2k,
+    /// D-1): the join's entry, the common column's name and the clause the
+    /// reference was bound in; `None` for every other node.
+    fn reference_of(&self, node: &Expr) -> Option<(usize, String, Clause)> {
+        let Head::Column {
+            rte, name, clause, ..
+        } = &node.head
+        else {
+            return None;
+        };
+        self.is_join(*rte).then(|| (*rte, name.clone(), *clause))
+    }
+
+    /// The expansion of the merged column `name` of the join entry `join`, as
+    /// a reference bound in `clause` reads it: the expression that merged
+    /// column reads, as a read of the column builds it
+    /// ([`Binder::column_expr`]), with the merged columns it is read through
+    /// unconverted passed ([`Binder::unconverted`]), which add no node: what
+    /// is left is a node of the expansion the binder built by value before
+    /// the reference. `None` when the entry has no merged column of that name.
+    fn expansion_of(
+        &mut self,
+        join: usize,
+        name: &str,
+        clause: Clause,
+    ) -> Result<Option<Expr>, BindError> {
+        let Some(merged) = self.merged_of(join, name) else {
+            return Ok(None);
+        };
+        let merged = self.unconverted(merged);
+        self.column_expr(&ColumnSource::Merged { merged }, clause)
+            .map(Some)
+    }
+
+    /// The merged column a reference to the merged column `merged` reads
+    /// once the ones it is read through unconverted are passed: a merged
+    /// column whose copy is another join's merged column of its own type is
+    /// that column, as the expression of the one is the bare reference to the
+    /// other ([`Binder::column_expr`]). A copy of another type is adjusted,
+    /// a node of its own, and ends the chain, as a COALESCE does. Read in
+    /// `merges` alone, with no expression built, so that a chain of joins
+    /// costs its length and not a node a step (verdict C-2k, R1; its cost
+    /// note). By iteration (B6).
+    fn unconverted(&self, merged: usize) -> usize {
+        let mut merged = merged;
+        while let Some(column) = self.merges.get(merged) {
+            let copy = match column.read {
+                MergedRead::Left => column.left,
+                MergedRead::Right => column.right,
+                MergedRead::Coalesce => break,
+            };
+            let ColumnSource::Merged { merged: inner } = copy else {
+                break;
+            };
+            match self.merges.get(inner) {
+                Some(inner_column) if inner_column.ty == column.ty => merged = inner,
+                _ => break,
+            }
+        }
+        merged
+    }
+
+    /// The parts of the expansion of a reference to the merged column `name`
+    /// of the join entry `join`, for the grouping check: the expansion is
+    /// [`Binder::expansion_of`]'s. Its root was met as the reference itself,
+    /// in [`Binder::grouped_same`]; what is below it is given in order, left
+    /// to right: the root's arguments, each a leaf or a node over a leaf,
+    /// whose own arguments the check meets in turn. A leaf is a plain column
+    /// or a nested reference, which the check meets as a reference again.
+    fn expansion_parts(
+        &mut self,
+        join: usize,
+        name: &str,
+        clause: Clause,
+    ) -> Result<Vec<Expr>, BindError> {
+        let Some(expansion) = self.expansion_of(join, name, clause)? else {
+            return Ok(Vec::new());
+        };
+        let (ty, var_level, head, args, subqueries) = expansion.into_parts();
+        if args.is_empty() {
+            // No node below the root: the root is met as what it is.
+            return Ok(vec![Expr {
+                ty,
+                var_level,
+                head,
+                args,
+                subqueries,
+            }]);
+        }
+        Ok(args)
     }
 }
 
@@ -2766,6 +3204,66 @@ fn coerce_null_leaves(b: &Binder<'_>, body: &mut SetExpr, k: usize, target: PgTy
             }
         }
     }
+}
+
+/// The second clause over the parentheses of one SELECT, where `query`'s
+/// body is a parenthesized query (§2.6; card C-2k, D-3): the error of the
+/// first one, else `None`. The pin gives each parenthesization its own query
+/// node, the clause written after the parentheses on that node; PG17's
+/// `insertSelectOptions` puts every clause written after nested parentheses
+/// of one SELECT on that SELECT, one query at a time from the innermost out,
+/// and in each tests ORDER BY, then OFFSET, then LIMIT. So the chain of
+/// queries is read from its innermost, which is the SELECT or the set
+/// operation the parentheses hold, and the conflict met first is the one
+/// named: two ORDER BY clauses outrank a LIMIT written outside them, and a
+/// second OFFSET outranks a second LIMIT of the same query (verdict C-2k,
+/// R4). A body that is a set operation ends the chain as one SELECT does, its
+/// own clauses counting.
+fn second_clause(query: &Query) -> Option<BindError> {
+    // The chain's queries, the outermost first.
+    let mut chain = vec![query];
+    let mut body = query.body.as_ref();
+    while let ASetExpr::Query(inner) = body {
+        chain.push(inner.as_ref());
+        body = inner.body.as_ref();
+    }
+    // What the SELECT holds so far, from the innermost query out.
+    let (mut ordered, mut offset, mut limit) = (false, false, false);
+    for held in chain.iter().rev() {
+        if held.order_by.is_some() && ordered {
+            return Some(BindError::MultipleOrderBy);
+        }
+        if has_offset(held) && offset {
+            return Some(BindError::MultipleOffset);
+        }
+        if has_limit(held) && limit {
+            return Some(BindError::MultipleLimit);
+        }
+        ordered |= held.order_by.is_some();
+        offset |= has_offset(held);
+        limit |= has_limit(held);
+    }
+    None
+}
+
+/// Whether `query` holds a LIMIT: a `LIMIT` count or a `FETCH FIRST`, with or
+/// without a quantity, which is LIMIT's (§2.6; card C-2k, D-3).
+fn has_limit(query: &Query) -> bool {
+    matches!(
+        &query.limit_clause,
+        Some(sqlparser::ast::LimitClause::LimitOffset { limit: Some(_), .. })
+    ) || query.fetch.is_some()
+}
+
+/// Whether `query` holds an OFFSET (§2.6; card C-2k, D-3).
+fn has_offset(query: &Query) -> bool {
+    matches!(
+        &query.limit_clause,
+        Some(sqlparser::ast::LimitClause::LimitOffset {
+            offset: Some(_),
+            ..
+        })
+    )
 }
 
 /// The one SELECT a body is, through the parentheses of nested queries;

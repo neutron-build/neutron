@@ -112,7 +112,7 @@ fn t_bind_names() {
         ("postgres", DEFAULT_PATH, "SELECT t.a, u.a FROM t JOIN u USING (a)", Expect::Outputs(&[("a", "integer"), ("a", "integer")])),
         ("postgres", DEFAULT_PATH, "SELECT * FROM t JOIN u USING (d)", Expect::Err("42703", "column \"d\" specified in USING clause does not exist in left table", "", "")),
         ("postgres", DEFAULT_PATH, "SELECT * FROM t JOIN u USING (b)", Expect::Err("42703", "column \"b\" specified in USING clause does not exist in right table", "", "")),
-        // A USING column named again, and a common column an input repeats (§2.4 is silent on them; PG 17.11, observed): each column is looked up on the left, then on the right, and only then refused a second time.
+        // A USING column named again, and a common column an input repeats (§2.4, draft 4, card C-2k; PG 17.11, observed): each column is looked up on the left, then on the right, and only then refused a second time.
         ("postgres", DEFAULT_PATH, "SELECT * FROM t JOIN u USING (a, a)", Expect::Err("42701", "column name \"a\" appears more than once in USING clause", "", "")),
         ("postgres", DEFAULT_PATH, "SELECT * FROM t JOIN u USING (a, zz, a)", Expect::Err("42703", "column \"zz\" specified in USING clause does not exist in left table", "", "")),
         ("postgres", DEFAULT_PATH, "SELECT * FROM (SELECT 1 AS a, 2 AS a) x JOIN t USING (a)", Expect::Err("42702", "common column name \"a\" appears more than once in left table", "", "")),
@@ -249,6 +249,172 @@ fn t_bind_names() {
         ("postgres", DEFAULT_PATH, "SELECT \"coalesce\"(1,2)", Expect::Err("42883", "function coalesce(integer, integer) does not exist", "", "No function matches the given name and argument types. You might need to add explicit type casts.")),
         ("postgres", DEFAULT_PATH, "SELECT \"Coalesce\"(1,2)", Expect::Err("42883", "function Coalesce(integer, integer) does not exist", "", "No function matches the given name and argument types. You might need to add explicit type casts.")),
         ("postgres", DEFAULT_PATH, "SELECT \"nullif\"(1,1)", Expect::Err("42883", "function nullif(integer, integer) does not exist", "", "No function matches the given name and argument types. You might need to add explicit type casts.")),
+        // §2.4, draft 4 (card C-2k): a common column of NATURAL that names two columns of one
+        // input, and one that is not common and repeats.
+        ("postgres", DEFAULT_PATH, "SELECT * FROM (SELECT 1 AS a, 2 AS a) x NATURAL JOIN t", Expect::Err("42702", "common column name \"a\" appears more than once in left table", "", "")),
+        ("postgres", DEFAULT_PATH, "SELECT * FROM (SELECT 1 AS b, 2 AS b, 3 AS a) x NATURAL JOIN u", Expect::Outputs(&[("a", "integer"), ("b", "integer"), ("b", "integer"), ("d", "text")])),
+        // §2.6, draft 4 (card C-2k): a constant item of a lone SELECT's ORDER BY or GROUP BY.
+        // An integer is a position, read through parentheses and leading minuses as PG17's
+        // grammar reads it; any other constant is 42601 (PG17 `findTargetlistEntrySQL92`).
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t ORDER BY 'x'", Expect::Err("42601", "non-integer constant in ORDER BY", "", "")),
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t ORDER BY -1", Expect::Err("42P10", "ORDER BY position -1 is not in select list", "", "")),
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t GROUP BY 'x'", Expect::Err("42601", "non-integer constant in GROUP BY", "", "")),
+        // C-2i's Q10 pair (§2.6; verdict C-2k, row 10; PG 17.11, observed): a constant GROUP BY
+        // item is no expression when the select list holds the same constant.
+        ("postgres", DEFAULT_PATH, "SELECT 'y' FROM t GROUP BY 'y'", Expect::Err("42601", "non-integer constant in GROUP BY", "", "")),
+        // By the rule; not observed (PG17 `findTargetlistEntrySQL92`, which takes a constant
+        // that is not an integer for a position and fails with 42601, a negative or zero one
+        // being a position outside the list): card C-2k, D-2 and T-6.
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t ORDER BY 1.5", Expect::Err("42601", "non-integer constant in ORDER BY", "", "")),
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t ORDER BY NULL", Expect::Err("42601", "non-integer constant in ORDER BY", "", "")),
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t ORDER BY true", Expect::Err("42601", "non-integer constant in ORDER BY", "", "")),
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t GROUP BY -1", Expect::Err("42P10", "GROUP BY position -1 is not in select list", "", "")),
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t GROUP BY 0", Expect::Err("42P10", "GROUP BY position 0 is not in select list", "", "")),
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t GROUP BY 1.5", Expect::Err("42601", "non-integer constant in GROUP BY", "", "")),
+        // §2.6, draft 4 (card C-2k): a constant of the ORDER BY of a VALUES list or of a set
+        // operation, and an item bound first over the output columns with its own faults.
+        ("postgres", DEFAULT_PATH, "VALUES (1) ORDER BY 'x'", Expect::Err("42601", "non-integer constant in ORDER BY", "", "")),
+        ("postgres", DEFAULT_PATH, "VALUES (1) ORDER BY zz + count(*)", Expect::Err("42703", "column \"zz\" does not exist", "", "")),
+        ("postgres", DEFAULT_PATH, "VALUES (1) ORDER BY column1 + now()", Expect::Err("42883", "operator does not exist: integer + timestamp with time zone", "", "No operator matches the given name and argument types. You might need to add explicit type casts.")),
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t UNION SELECT a FROM u ORDER BY count(zz)", Expect::Err("42703", "column \"zz\" does not exist", "", "")),
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t UNION SELECT a FROM u ORDER BY a + now()", Expect::Err("42883", "operator does not exist: integer + timestamp with time zone", "", "No operator matches the given name and argument types. You might need to add explicit type casts.")),
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t UNION SELECT a FROM u ORDER BY a + count(*)", Expect::Err("0A000", "invalid UNION/INTERSECT/EXCEPT ORDER BY clause", "Only result column names can be used, not expressions or functions.", "Add the expression/function to every SELECT, or move the UNION into a FROM clause.")),
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t UNION SELECT a FROM u ORDER BY 'x'", Expect::Err("42601", "non-integer constant in ORDER BY", "", "")),
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t UNION SELECT a FROM u ORDER BY -1", Expect::Err("42P10", "ORDER BY position -1 is not in select list", "", "")),
+        // §2.6, draft 4 (card C-2k; verdict C-2k, R3; PG 17.11, observed): PG17 folds a sign
+        // into a number alone, so a signed string, NULL or boolean is an operator call over an
+        // unknown constant, an expression of the clause and no constant item.
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t ORDER BY -'x'", Expect::Err("42725", "operator is not unique: - unknown", "", "Could not choose a best candidate operator. You might need to add explicit type casts.")),
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t ORDER BY +'x'", Expect::Err("22P02", "invalid input syntax for type double precision: \"x\"", "", "")),
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t ORDER BY -'1'", Expect::Err("42725", "operator is not unique: - unknown", "", "Could not choose a best candidate operator. You might need to add explicit type casts.")),
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t ORDER BY +'1'", Expect::Outputs(&[("a", "integer")])),
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t ORDER BY -NULL", Expect::Err("42725", "operator is not unique: - unknown", "", "Could not choose a best candidate operator. You might need to add explicit type casts.")),
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t ORDER BY +NULL", Expect::Outputs(&[("a", "integer")])),
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t ORDER BY -true", Expect::Err("42883", "operator does not exist: - boolean", "", "No operator matches the given name and argument types. You might need to add explicit type casts.")),
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t ORDER BY +true", Expect::Err("42883", "operator does not exist: + boolean", "", "No operator matches the given name and argument types. You might need to add explicit type casts.")),
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t GROUP BY a, +'1'", Expect::Outputs(&[("a", "integer")])),
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t GROUP BY a, +NULL", Expect::Outputs(&[("a", "integer")])),
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t GROUP BY a, -NULL", Expect::Err("42725", "operator is not unique: - unknown", "", "Could not choose a best candidate operator. You might need to add explicit type casts.")),
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t GROUP BY a, -'x'", Expect::Err("42725", "operator is not unique: - unknown", "", "Could not choose a best candidate operator. You might need to add explicit type casts.")),
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t GROUP BY a, -true", Expect::Err("42883", "operator does not exist: - boolean", "", "No operator matches the given name and argument types. You might need to add explicit type casts.")),
+        ("postgres", DEFAULT_PATH, "VALUES (1) ORDER BY +'1'", Expect::Outputs(&[("column1", "integer")])),
+        ("postgres", DEFAULT_PATH, "VALUES (1) ORDER BY +NULL", Expect::Outputs(&[("column1", "integer")])),
+        ("postgres", DEFAULT_PATH, "VALUES (1) ORDER BY -'x'", Expect::Err("42725", "operator is not unique: - unknown", "", "Could not choose a best candidate operator. You might need to add explicit type casts.")),
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t UNION SELECT a FROM u ORDER BY +'1'", Expect::Err("0A000", "invalid UNION/INTERSECT/EXCEPT ORDER BY clause", "Only result column names can be used, not expressions or functions.", "Add the expression/function to every SELECT, or move the UNION into a FROM clause.")),
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t UNION SELECT a FROM u ORDER BY +NULL", Expect::Err("0A000", "invalid UNION/INTERSECT/EXCEPT ORDER BY clause", "Only result column names can be used, not expressions or functions.", "Add the expression/function to every SELECT, or move the UNION into a FROM clause.")),
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t UNION SELECT a FROM u ORDER BY -true", Expect::Err("42883", "operator does not exist: - boolean", "", "No operator matches the given name and argument types. You might need to add explicit type casts.")),
+        // A constant in parentheses is the constant, of which PG17's grammar keeps no node
+        // (PG 17.11, observed).
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t ORDER BY ('x')", Expect::Err("42601", "non-integer constant in ORDER BY", "", "")),
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t ORDER BY ((NULL))", Expect::Err("42601", "non-integer constant in ORDER BY", "", "")),
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t GROUP BY a, ('x')", Expect::Err("42601", "non-integer constant in GROUP BY", "", "")),
+        // §2.4 and §2.6, draft 4 (card C-2k; verdict C-2k, R1; PG 17.11, observed): a merged
+        // column that is one plain column of the merged type is that column wherever it is read,
+        // as PG17's parser keeps the input's Var for it. Over a chain of joins the merged column
+        // and a qualified copy of it are one grouping column, and to DISTINCT one item.
+        ("postgres", DEFAULT_PATH, "SELECT t.a FROM t JOIN u USING (a) JOIN u u2 USING (a) GROUP BY a", Expect::Outputs(&[("a", "integer")])),
+        ("postgres", DEFAULT_PATH, "SELECT t.a, count(*) FROM t LEFT JOIN u USING (a) LEFT JOIN u u2 USING (a) GROUP BY a", Expect::Outputs(&[("a", "integer"), ("count", "bigint")])),
+        ("postgres", DEFAULT_PATH, "SELECT t.a FROM t NATURAL JOIN u NATURAL JOIN u u2 GROUP BY a", Expect::Outputs(&[("a", "integer")])),
+        ("postgres", DEFAULT_PATH, "SELECT t.a FROM t JOIN u USING (a) JOIN u u2 USING (a) JOIN u u3 USING (a) GROUP BY a", Expect::Outputs(&[("a", "integer")])),
+        ("postgres", DEFAULT_PATH, "SELECT t.a + 1 FROM t JOIN u USING (a) JOIN u u2 USING (a) GROUP BY a", Expect::Outputs(&[("?column?", "integer")])),
+        ("postgres", DEFAULT_PATH, "SELECT t.a + 1 FROM t JOIN u USING (a) JOIN u u2 USING (a) GROUP BY a + 1", Expect::Outputs(&[("?column?", "integer")])),
+        ("postgres", DEFAULT_PATH, "SELECT a + 1 FROM t JOIN u USING (a) JOIN u u2 USING (a) GROUP BY t.a + 1", Expect::Outputs(&[("?column?", "integer")])),
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t JOIN u USING (a) JOIN u u2 USING (a) GROUP BY a HAVING t.a > 0", Expect::Outputs(&[("a", "integer")])),
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t JOIN u USING (a) JOIN u u2 USING (a) GROUP BY a ORDER BY t.a", Expect::Outputs(&[("a", "integer")])),
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t JOIN u USING (a) JOIN u u2 USING (a) GROUP BY 1 ORDER BY t.a", Expect::Outputs(&[("a", "integer")])),
+        ("postgres", DEFAULT_PATH, "SELECT (SELECT t.a) FROM t JOIN u USING (a) JOIN u u2 USING (a) GROUP BY a", Expect::Outputs(&[("a", "integer")])),
+        ("postgres", DEFAULT_PATH, "SELECT a::text FROM t JOIN u USING (a) JOIN u u2 USING (a) GROUP BY t.a::text", Expect::Outputs(&[("a", "text")])),
+        ("postgres", DEFAULT_PATH, "SELECT DISTINCT t.a AS x FROM t JOIN u USING (a) JOIN u u2 USING (a) ORDER BY a", Expect::Outputs(&[("x", "integer")])),
+        ("postgres", DEFAULT_PATH, "SELECT DISTINCT a FROM t JOIN u USING (a) JOIN u u2 USING (a) ORDER BY t.a", Expect::Outputs(&[("a", "integer")])),
+        ("postgres", DEFAULT_PATH, "SELECT DISTINCT t.a + 1 FROM t JOIN u USING (a) JOIN u u2 USING (a) ORDER BY a + 1", Expect::Outputs(&[("?column?", "integer")])),
+        // The column the merged column is, is the copy its join kind reads: the first join's, so
+        // the right input's own copy of it is not grouped with it.
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t JOIN u USING (a) JOIN u u2 USING (a) GROUP BY t.a", Expect::Outputs(&[("a", "integer")])),
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t JOIN u USING (a) JOIN u u2 USING (a) GROUP BY a", Expect::Outputs(&[("a", "integer")])),
+        ("postgres", DEFAULT_PATH, "SELECT * FROM t NATURAL JOIN u NATURAL JOIN u u2 GROUP BY a, b, c, d", Expect::Outputs(&[("a", "integer"), ("d", "text"), ("b", "text"), ("c", "bigint")])),
+        ("postgres", DEFAULT_PATH, "SELECT * FROM t JOIN u USING (a) JOIN u u2 USING (a) GROUP BY t.a, b, c, u.d, u2.d", Expect::Outputs(&[("a", "integer"), ("b", "text"), ("c", "bigint"), ("d", "text"), ("d", "text")])),
+        ("postgres", DEFAULT_PATH, "SELECT u.a FROM t RIGHT JOIN u USING (a) RIGHT JOIN u u2 USING (a) GROUP BY a", Expect::Err("42803", "column \"u.a\" must appear in the GROUP BY clause or be used in an aggregate function", "", "")),
+        ("postgres", DEFAULT_PATH, "SELECT u.a FROM t JOIN u USING (a) JOIN u u2 USING (a) GROUP BY a", Expect::Err("42803", "column \"u.a\" must appear in the GROUP BY clause or be used in an aggregate function", "", "")),
+        ("postgres", DEFAULT_PATH, "SELECT t.a, u.a, u2.a FROM t JOIN u USING (a) JOIN u u2 USING (a) GROUP BY t.a, u.a, u2.a", Expect::Outputs(&[("a", "integer"), ("a", "integer"), ("a", "integer")])),
+        ("postgres", DEFAULT_PATH, "SELECT t.b FROM t JOIN u USING (a) JOIN u u2 USING (a) GROUP BY a", Expect::Err("42803", "column \"t.b\" must appear in the GROUP BY clause or be used in an aggregate function", "", "")),
+        ("postgres", DEFAULT_PATH, "SELECT a AS x FROM t JOIN u USING (a) JOIN u u2 USING (a) GROUP BY x", Expect::Outputs(&[("x", "integer")])),
+        ("postgres", DEFAULT_PATH, "SELECT t.a AS x FROM t JOIN u USING (a) JOIN u u2 USING (a) GROUP BY x ORDER BY a", Expect::Outputs(&[("x", "integer")])),
+        ("postgres", DEFAULT_PATH, "SELECT t.a FROM t JOIN (SELECT a::int8 AS a FROM u) v USING (a) JOIN u u2 USING (a) GROUP BY a", Expect::Err("42803", "column \"t.a\" must appear in the GROUP BY clause or be used in an aggregate function", "", "")),
+        ("postgres", DEFAULT_PATH, "SELECT a::int8 FROM t JOIN (SELECT a::int8 AS a FROM u) v USING (a) GROUP BY a", Expect::Outputs(&[("a", "bigint")])),
+        ("postgres", DEFAULT_PATH, "SELECT u.a FROM (t JOIN u USING (a)) JOIN u u2 USING (a) GROUP BY a", Expect::Err("42803", "column \"u.a\" must appear in the GROUP BY clause or be used in an aggregate function", "", "")),
+        ("postgres", DEFAULT_PATH, "SELECT u2.a FROM u u2 JOIN (t JOIN u USING (a)) USING (a) GROUP BY a", Expect::Outputs(&[("a", "integer")])),
+        ("postgres", DEFAULT_PATH, "SELECT count(DISTINCT a) FROM t JOIN u USING (a) JOIN u u2 USING (a)", Expect::Outputs(&[("count", "bigint")])),
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t JOIN u USING (a) JOIN u u2 USING (a) WHERE t.a = a AND a IN (1,2,3)", Expect::Outputs(&[("a", "integer")])),
+        ("postgres", DEFAULT_PATH, "SELECT v.a FROM t JOIN (SELECT a::int8 AS a FROM u) v USING (a) JOIN u u2 USING (a) GROUP BY a", Expect::Outputs(&[("a", "bigint")])),
+        ("postgres", DEFAULT_PATH, "SELECT t.a FROM u u2 RIGHT JOIN (t JOIN u USING (a)) USING (a) GROUP BY a", Expect::Outputs(&[("a", "integer")])),
+        // A merged column that stays a reference (a COALESCE over a FULL join) is grouped with its
+        // expansion: the grouping check equates a reference with the expression it reads, as PG17
+        // flattens the join variable there, and not with one of the columns it reads.
+        ("postgres", DEFAULT_PATH, "SELECT COALESCE(t.a, u.a) FROM t FULL JOIN u USING (a) GROUP BY a", Expect::Outputs(&[("coalesce", "integer")])),
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t FULL JOIN u USING (a) LEFT JOIN u u2 USING (a) GROUP BY a", Expect::Outputs(&[("a", "integer")])),
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t FULL JOIN u USING (a) LEFT JOIN u u2 USING (a) GROUP BY t.a, u.a", Expect::Outputs(&[("a", "integer")])),
+        ("postgres", DEFAULT_PATH, "SELECT COALESCE(t.a, u.a) FROM t FULL JOIN u USING (a) LEFT JOIN u u2 USING (a) GROUP BY a", Expect::Outputs(&[("coalesce", "integer")])),
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t FULL JOIN u USING (a) LEFT JOIN u u2 USING (a) GROUP BY COALESCE(t.a, u.a)", Expect::Outputs(&[("a", "integer")])),
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t FULL JOIN u USING (a) LEFT JOIN u u2 USING (a) GROUP BY t.a", Expect::Err("42803", "column \"u.a\" must appear in the GROUP BY clause or be used in an aggregate function", "", "")),
+        // DISTINCT equates nothing: the reference is not the COALESCE it reads (42P10).
+        ("postgres", DEFAULT_PATH, "SELECT DISTINCT a FROM t FULL JOIN u USING (a) LEFT JOIN u u2 USING (a) ORDER BY COALESCE(t.a, u.a)", Expect::Err("42P10", "for SELECT DISTINCT, ORDER BY expressions must appear in select list", "", "")),
+        // The same in HAVING and ORDER BY, and through a longer chain; a column of the expansion
+        // read alone is not the reference (PG 17.11, observed by the rework).
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t FULL JOIN u USING (a) LEFT JOIN u u2 USING (a) GROUP BY a HAVING COALESCE(t.a, u.a) > 0", Expect::Outputs(&[("a", "integer")])),
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t FULL JOIN u USING (a) LEFT JOIN u u2 USING (a) GROUP BY a ORDER BY COALESCE(t.a, u.a)", Expect::Outputs(&[("a", "integer")])),
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t FULL JOIN u USING (a) LEFT JOIN u u2 USING (a) GROUP BY a HAVING t.a > 0", Expect::Err("42803", "column \"t.a\" must appear in the GROUP BY clause or be used in an aggregate function", "", "")),
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t FULL JOIN u USING (a) LEFT JOIN u u2 USING (a) GROUP BY a ORDER BY t.a", Expect::Err("42803", "column \"t.a\" must appear in the GROUP BY clause or be used in an aggregate function", "", "")),
+        ("postgres", DEFAULT_PATH, "SELECT u2.a FROM t FULL JOIN u USING (a) LEFT JOIN u u2 USING (a) GROUP BY a", Expect::Err("42803", "column \"u2.a\" must appear in the GROUP BY clause or be used in an aggregate function", "", "")),
+        ("postgres", DEFAULT_PATH, "SELECT * FROM t FULL JOIN u USING (a) LEFT JOIN u u2 USING (a) GROUP BY a", Expect::Err("42803", "column \"t.b\" must appear in the GROUP BY clause or be used in an aggregate function", "", "")),
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t FULL JOIN u USING (a) LEFT JOIN u u2 USING (a) LEFT JOIN u u3 USING (a) GROUP BY COALESCE(t.a, u.a)", Expect::Outputs(&[("a", "integer")])),
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t FULL JOIN u USING (a) LEFT JOIN u u2 USING (a) LEFT JOIN u u3 USING (a) GROUP BY t.a", Expect::Err("42803", "column \"u.a\" must appear in the GROUP BY clause or be used in an aggregate function", "", "")),
+        ("postgres", DEFAULT_PATH, "SELECT DISTINCT a FROM t FULL JOIN u USING (a) LEFT JOIN u u2 USING (a) ORDER BY a", Expect::Outputs(&[("a", "integer")])),
+        ("postgres", DEFAULT_PATH, "SELECT COALESCE(t.a, u.a) FROM t FULL JOIN u USING (a) FULL JOIN u u2 USING (a) GROUP BY a", Expect::Err("42803", "column \"t.a\" must appear in the GROUP BY clause or be used in an aggregate function", "", "")),
+        // A reference is converted to the enclosing join's common type as a plain copy is (PG17
+        // `buildMergedJoinVar` coerces the inner join's Var): here the FULL join's column, bigint,
+        // to numeric.
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t FULL JOIN (SELECT a::int8 AS a FROM u) v USING (a) JOIN (SELECT n AS a FROM tv) w USING (a)", Expect::Outputs(&[("a", "numeric")])),
+        ("postgres", DEFAULT_PATH, "SELECT a FROM t JOIN (SELECT a::int8 AS a FROM u) v USING (a) JOIN u u2 USING (a) GROUP BY v.a", Expect::Outputs(&[("a", "bigint")])),
+        // §2.6, draft 4 (card C-2k): a clause written after a parenthesized query is that
+        // query's, and one that the query already holds is a second clause (PG17
+        // `insertSelectOptions`).
+        ("postgres", DEFAULT_PATH, "(SELECT a FROM t) ORDER BY a DESC", Expect::Outputs(&[("a", "integer")])),
+        ("postgres", DEFAULT_PATH, "(SELECT a FROM t ORDER BY a) ORDER BY a", Expect::Err("42601", "multiple ORDER BY clauses not allowed", "", "")),
+        ("postgres", DEFAULT_PATH, "(SELECT a FROM t LIMIT 1) LIMIT 1", Expect::Err("42601", "multiple LIMIT clauses not allowed", "", "")),
+        ("postgres", DEFAULT_PATH, "(SELECT a FROM t OFFSET 1) OFFSET 1", Expect::Err("42601", "multiple OFFSET clauses not allowed", "", "")),
+        // By the rule; not observed (PG17 `insertSelectOptions`: a FETCH is a LIMIT, a clause
+        // written after nested parentheses of one SELECT is that SELECT's, and in each query
+        // OFFSET is checked before LIMIT): card C-2k, D-3 and T-6.
+        ("postgres", DEFAULT_PATH, "((SELECT a FROM t) LIMIT 1) LIMIT 1", Expect::Err("42601", "multiple LIMIT clauses not allowed", "", "")),
+        ("postgres", DEFAULT_PATH, "(SELECT a FROM t LIMIT 1) FETCH FIRST 1 ROWS ONLY", Expect::Err("42601", "multiple LIMIT clauses not allowed", "", "")),
+        ("postgres", DEFAULT_PATH, "(SELECT a FROM t FETCH FIRST 1 ROWS ONLY) LIMIT 1", Expect::Err("42601", "multiple LIMIT clauses not allowed", "", "")),
+        // §2.6, draft 4 (card C-2k; verdict C-2k, R4 and R5; PG 17.11, observed): a second
+        // clause over nested parentheses. PG17's `insertSelectOptions` runs once per query,
+        // the innermost first, and in each tests ORDER BY, then OFFSET, then LIMIT, so the
+        // conflict of the innermost query is named: an inner ORDER BY one outranks a LIMIT
+        // written outside it, and with a LIMIT and an OFFSET on both it is the OFFSET.
+        ("postgres", DEFAULT_PATH, "(SELECT a FROM t LIMIT 1 OFFSET 1) LIMIT 1 OFFSET 1", Expect::Err("42601", "multiple OFFSET clauses not allowed", "", "")),
+        ("postgres", DEFAULT_PATH, "((SELECT a FROM t LIMIT 1 OFFSET 1) LIMIT 1) OFFSET 1", Expect::Err("42601", "multiple LIMIT clauses not allowed", "", "")),
+        ("postgres", DEFAULT_PATH, "((SELECT a FROM t LIMIT 1 OFFSET 1) OFFSET 1) LIMIT 1", Expect::Err("42601", "multiple OFFSET clauses not allowed", "", "")),
+        ("postgres", DEFAULT_PATH, "((SELECT a FROM t ORDER BY a LIMIT 1) ORDER BY a) LIMIT 1", Expect::Err("42601", "multiple ORDER BY clauses not allowed", "", "")),
+        ("postgres", DEFAULT_PATH, "(((SELECT a FROM t ORDER BY a) ORDER BY a) LIMIT 1) LIMIT 1", Expect::Err("42601", "multiple ORDER BY clauses not allowed", "", "")),
+        // The same rule a level deeper: the inner query's clause that stands is one the outer
+        // one is not a second of (the gate's O10 read one level of parentheses).
+        ("postgres", DEFAULT_PATH, "((SELECT a FROM t LIMIT 1) OFFSET 1) LIMIT 1", Expect::Err("42601", "multiple LIMIT clauses not allowed", "", "")),
+        ("postgres", DEFAULT_PATH, "((SELECT a FROM t OFFSET 1) LIMIT 1) OFFSET 1", Expect::Err("42601", "multiple OFFSET clauses not allowed", "", "")),
+        // The same over three clauses, and in the FETCH FIRST form (PG 17.11, observed).
+        ("postgres", DEFAULT_PATH, "((SELECT a FROM t ORDER BY a LIMIT 1 OFFSET 1) ORDER BY a) LIMIT 1 OFFSET 1", Expect::Err("42601", "multiple ORDER BY clauses not allowed", "", "")),
+        ("postgres", DEFAULT_PATH, "((SELECT a FROM t LIMIT 1 OFFSET 1) OFFSET 1) ORDER BY a LIMIT 1", Expect::Err("42601", "multiple OFFSET clauses not allowed", "", "")),
+        ("postgres", DEFAULT_PATH, "(SELECT a FROM t OFFSET 1 ROWS FETCH FIRST 1 ROWS ONLY) OFFSET 1 ROWS FETCH FIRST 1 ROWS ONLY", Expect::Err("42601", "multiple OFFSET clauses not allowed", "", "")),
+        // By the rule; not observed (PG17 `insertSelectOptions` checks the sort clause
+        // before the counts): with a second ORDER BY and a second LIMIT, the ORDER BY's
+        // message, as at the base. Card C-2k, D-3 and T-6.
+        ("postgres", DEFAULT_PATH, "(SELECT a FROM t ORDER BY a LIMIT 1) ORDER BY a LIMIT 1", Expect::Err("42601", "multiple ORDER BY clauses not allowed", "", "")),
+        ("postgres", DEFAULT_PATH, "(SELECT a FROM t) LIMIT 1", Expect::Outputs(&[("a", "integer")])),
+        ("postgres", DEFAULT_PATH, "(SELECT a FROM t) OFFSET 1", Expect::Outputs(&[("a", "integer")])),
+        ("postgres", DEFAULT_PATH, "(SELECT a FROM t) LIMIT 1 OFFSET 1", Expect::Outputs(&[("a", "integer")])),
+        ("postgres", DEFAULT_PATH, "(SELECT a FROM t LIMIT 1) OFFSET 1", Expect::Outputs(&[("a", "integer")])),
+        ("postgres", DEFAULT_PATH, "(SELECT a FROM t OFFSET 1) LIMIT 1", Expect::Outputs(&[("a", "integer")])),
     ]
     .into_iter()
     .map(|(r, p, s, e)| (r.to_string(), p.to_string(), s.to_string(), e))
@@ -552,9 +718,12 @@ fn t_bind_names() {
     )
     .unwrap();
     assert!(s.outputs[0].relation.is_some() && s.outputs[0].attno == Some(1));
+    // Card C-2k, D-1 (§1.1 item 4): a reference to a join's merged column has neither, as a
+    // converted or COALESCE one has neither.
     for sql in [
         "SELECT a FROM t FULL JOIN u USING (a)",
         "SELECT a FROM t LEFT JOIN (SELECT a::int8 AS a FROM u) v USING (a)",
+        "SELECT a FROM t FULL JOIN u u0 USING (a) LEFT JOIN u u1 USING (a)",
     ] {
         let s = bind(&c, "postgres", DEFAULT_PATH, sql).unwrap();
         assert!(
@@ -562,6 +731,52 @@ fn t_bind_names() {
             "{sql}"
         );
     }
+    // Verdict C-2k, R2 (§1.1 item 4; PG 17.11's RowDescription, read on the wire): the output
+    // column of a merged column that is one plain column names that table and its attribute
+    // number over a chain of joins, as over one join, for `*` as for a name; one that stays a
+    // reference, over a FULL join, has neither.
+    let placed = |sql: &str| -> Vec<(Option<nucleus_sql::CatalogId>, Option<u16>)> {
+        let s = bind(&c, "postgres", DEFAULT_PATH, sql).unwrap();
+        s.outputs
+            .iter()
+            .map(|output| (output.relation, output.attno))
+            .collect()
+    };
+    let (t, u) = (
+        Some(support::relation_id(&c, support::PUBLIC, "t")),
+        Some(support::relation_id(&c, support::PUBLIC, "u")),
+    );
+    assert_eq!(
+        placed("SELECT a FROM t JOIN u USING (a) JOIN u u2 USING (a)"),
+        vec![(t, Some(1))]
+    );
+    assert_eq!(
+        placed("SELECT a FROM t LEFT JOIN u USING (a) LEFT JOIN u u2 USING (a)"),
+        vec![(t, Some(1))]
+    );
+    assert_eq!(
+        placed("SELECT a FROM pt x0 RIGHT JOIN t x1 USING (a) LEFT JOIN t x2 USING (a)"),
+        vec![(t, Some(1))]
+    );
+    assert_eq!(
+        placed("SELECT a FROM t FULL JOIN u USING (a) LEFT JOIN u u2 USING (a)"),
+        vec![(None, None)]
+    );
+    assert_eq!(
+        placed("SELECT * FROM t JOIN u USING (a) JOIN u u2 USING (a)"),
+        vec![
+            (t, Some(1)),
+            (t, Some(2)),
+            (t, Some(3)),
+            (u, Some(2)),
+            (u, Some(2))
+        ]
+    );
+    // The first column of `*` over that FULL chain is a reference's: neither (the gate's O6).
+    assert_eq!(
+        placed("SELECT * FROM t FULL JOIN u USING (a) LEFT JOIN u u2 USING (a)")[..1],
+        vec![(None, None)]
+    );
     // The comparison of each common column, `l = r`, is an operator call resolved by §3.5 and
     // recorded with its implementing function; so is each cast the merged column needs where
     // it is read (C-2b's record reads these from the bound statement).
@@ -804,5 +1019,163 @@ fn t_bind_names() {
         DEFAULT_PATH,
         "SELECT a FROM t JOIN (SELECT a::int8 AS a FROM u) v USING (a) JOIN (SELECT a AS a FROM pt) w USING (a)",
         Expect::Outputs(&[("a", "bigint")]),
+    );
+    // Card C-2k, D-1 (§2.6; §1.1, §1.3): a copy that is another join's merged column is a
+    // reference to it, a column reference of the input join's entry, so a chain of joins binds
+    // to one node per join, unless the inner merged column is one plain column (verdict C-2k,
+    // R1), as here: the first join's is `v`'s own column. That column, as a reference would be,
+    // is converted to the enclosing join's common type as a plain copy is (PG17
+    // `buildMergedJoinVar` coerces the inner join's Var): here bigint to numeric.
+    run(
+        &c,
+        "postgres",
+        DEFAULT_PATH,
+        "SELECT a FROM t JOIN (SELECT a::int8 AS a FROM u) v USING (a) JOIN (SELECT n AS a FROM tv) w USING (a)",
+        Expect::Outputs(&[("a", "numeric")]),
+    );
+    // The grouping check walks an expression left to right (§2.6; verdict C-2k, R5; PG
+    // 17.11, observed): the first column met that is ungrouped is the one named, in an
+    // operator's operands and in the copies of a COALESCE.
+    run(
+        &c,
+        "postgres",
+        DEFAULT_PATH,
+        "SELECT a + c FROM t GROUP BY b",
+        Expect::Err(
+            "42803",
+            "column \"t.a\" must appear in the GROUP BY clause or be used in an aggregate function",
+            "",
+            "",
+        ),
+    );
+    run(
+        &c,
+        "postgres",
+        DEFAULT_PATH,
+        "SELECT a FROM t FULL JOIN u USING (a) GROUP BY b",
+        Expect::Err(
+            "42803",
+            "column \"t.a\" must appear in the GROUP BY clause or be used in an aggregate function",
+            "",
+            "",
+        ),
+    );
+    run(
+        &c,
+        "postgres",
+        DEFAULT_PATH,
+        "SELECT d FROM u FULL JOIN (SELECT a, d FROM u) u1 USING (a, d) LEFT JOIN (SELECT a, d FROM u) u2 USING (a, d) GROUP BY a",
+        Expect::Err(
+            "42803",
+            "column \"u.d\" must appear in the GROUP BY clause or be used in an aggregate function",
+            "",
+            "",
+        ),
+    );
+    run(
+        &c,
+        "postgres",
+        DEFAULT_PATH,
+        "SELECT a FROM u FULL JOIN (SELECT a, d FROM u) u1 USING (a, d) LEFT JOIN (SELECT a, d FROM u) u2 USING (a, d) GROUP BY d",
+        Expect::Err(
+            "42803",
+            "column \"u.a\" must appear in the GROUP BY clause or be used in an aggregate function",
+            "",
+            "",
+        ),
+    );
+    // §2.6's grouping check through a reference (card C-2k, D-1): the reference names no
+    // column of its own, and the check walks on through the copies of the merged column it
+    // stands for, the left one of a COALESCE first, so the column named is the leftmost of
+    // the expansion, as on 17.11 (verdict C-2k, R5, observed; the card's row named the
+    // right one). The doc gives no pair of either shape (card C-2k, T-3).
+    run(
+        &c,
+        "postgres",
+        DEFAULT_PATH,
+        "SELECT a FROM t FULL JOIN u u0 USING (a) FULL JOIN u u1 USING (a) GROUP BY u1.a",
+        Expect::Err(
+            "42803",
+            "column \"t.a\" must appear in the GROUP BY clause or be used in an aggregate function",
+            "",
+            "",
+        ),
+    );
+    run(
+        &c,
+        "postgres",
+        DEFAULT_PATH,
+        "SELECT a FROM t FULL JOIN u USING (a) GROUP BY t.a",
+        Expect::Err(
+            "42803",
+            "column \"u.a\" must appear in the GROUP BY clause or be used in an aggregate function",
+            "",
+            "",
+        ),
+    );
+    // Verdict C-2k, row 5 (§2.6; PG 17.11, observed): the grouping check walks a reference's
+    // expansion left to right and on through each join below it, and names the first column of
+    // it that is not grouped. The rows kill the gate's O2 (a COALESCE's left copy unchecked),
+    // O17 (a reference found by its name alone), O3 (the walk stopping one join down) and O4
+    // (a reference of no level).
+    for (sql, message) in [
+        (
+            "SELECT a FROM t FULL JOIN u USING (a) LEFT JOIN u u2 USING (a) GROUP BY u.a",
+            "column \"t.a\" must appear in the GROUP BY clause or be used in an aggregate function",
+        ),
+        (
+            "SELECT a FROM t FULL JOIN u USING (a) LEFT JOIN u u2 USING (a) GROUP BY t.a",
+            "column \"u.a\" must appear in the GROUP BY clause or be used in an aggregate function",
+        ),
+        (
+            "SELECT a FROM t FULL JOIN u USING (a) LEFT JOIN u u2 USING (a) JOIN u u3 USING (a) GROUP BY b",
+            "column \"t.a\" must appear in the GROUP BY clause or be used in an aggregate function",
+        ),
+        (
+            "SELECT a FROM t LEFT JOIN u USING (a) FULL JOIN u u2 USING (a) LEFT JOIN u u3 USING (a) GROUP BY t.a",
+            "column \"u2.a\" must appear in the GROUP BY clause or be used in an aggregate function",
+        ),
+        (
+            "SELECT b, (SELECT count(a) FROM (SELECT 1 AS z) s) FROM t FULL JOIN u USING (a) LEFT JOIN u u2 USING (a)",
+            "column \"t.b\" must appear in the GROUP BY clause or be used in an aggregate function",
+        ),
+    ] {
+        run(
+            &c,
+            "postgres",
+            DEFAULT_PATH,
+            sql,
+            Expect::Err("42803", message, "", ""),
+        );
+    }
+    // Verdict C-2k, row 6 (§1.1 item 3; the gate's O5): a reference carries the attribute number
+    // of its own column as the join's entry lists it, not the entry's first column's. Over a
+    // `USING (a, d)` chain whose `d` stays a reference (a relabelling of the left copy), the
+    // reference to `d` that `SELECT d` reads carries `d`'s number in the inner join's entry, 2,
+    // beside `u2`'s own `d`.
+    let s = bind(
+        &c,
+        "postgres",
+        DEFAULT_PATH,
+        "SELECT d FROM (SELECT a, d::varchar(9) AS d FROM u) u0 LEFT JOIN (SELECT a, d FROM u) u1 USING (a, d) FULL JOIN (SELECT a, d FROM u) u2 USING (a, d)",
+    )
+    .unwrap();
+    // The statement's own level only: the FROM subqueries' select lists read `u`'s columns.
+    let nucleus_sql::SetExpr::Select(select) = &s.query.as_ref().unwrap().body else {
+        panic!("not one SELECT");
+    };
+    let level = select.level;
+    let names = rte_names(&s);
+    assert_eq!(
+        s.column_refs()
+            .into_iter()
+            .filter(|(_, _, _, clause)| *clause == select_list)
+            .filter(|(rte, _, _, _)| s.range_table[*rte].level == level)
+            .map(|(rte, attno, name, _)| (names[rte].clone(), attno, name))
+            .collect::<Vec<_>>(),
+        vec![
+            ("<join>".to_owned(), 2, "d".to_owned()),
+            ("u2".to_owned(), 2, "d".to_owned())
+        ]
     );
 }

@@ -1263,6 +1263,128 @@ fn t_bind_surface() {
                 "",
             ),
         ),
+        // §2.6, draft 4 (card C-2k): an aggregate fails with 42803 where its level
+        // forbids one, RETURNING named as OFFSET is.
+        (
+            "SELECT 1 FROM t OFFSET count(*)",
+            Expect::Err("42803", "aggregate functions are not allowed in OFFSET", "", ""),
+        ),
+        (
+            "INSERT INTO u(a) VALUES (1) RETURNING count(*)",
+            Expect::Err(
+                "42803",
+                "aggregate functions are not allowed in RETURNING",
+                "",
+                "",
+            ),
+        ),
+        (
+            "UPDATE u SET a = 1 RETURNING count(*)",
+            Expect::Err(
+                "42803",
+                "aggregate functions are not allowed in RETURNING",
+                "",
+                "",
+            ),
+        ),
+        (
+            "DELETE FROM u RETURNING count(*)",
+            Expect::Err(
+                "42803",
+                "aggregate functions are not allowed in RETURNING",
+                "",
+                "",
+            ),
+        ),
+        // By the rule; not observed (§2.6's aggregate level, PG manual §4.2.7: an
+        // aggregate belongs to the innermost level of the variables in its arguments,
+        // the subquery's here, so RETURNING forbids nothing): card C-2k, D-4 and T-6.
+        (
+            "INSERT INTO u(a) VALUES (1) RETURNING (SELECT count(*) FROM t)",
+            Expect::Outputs(&[("count", "bigint")]),
+        ),
+        // Verdict C-2k, row 7 (§2.6; PG 17.11, observed): an aggregate written in RETURNING
+        // after a subquery is RETURNING's own still, the clause being restored once the
+        // subquery is bound (the gate's O9).
+        (
+            "INSERT INTO u VALUES (1) RETURNING (SELECT 1), count(a)",
+            Expect::Err(
+                "42803",
+                "aggregate functions are not allowed in RETURNING",
+                "",
+                "",
+            ),
+        ),
+        (
+            "INSERT INTO u VALUES (1) RETURNING (SELECT count(*) FROM t), count(*)",
+            Expect::Err(
+                "42803",
+                "aggregate functions are not allowed in RETURNING",
+                "",
+                "",
+            ),
+        ),
+        (
+            "UPDATE u SET a = 1 RETURNING (SELECT 1), count(*)",
+            Expect::Err(
+                "42803",
+                "aggregate functions are not allowed in RETURNING",
+                "",
+                "",
+            ),
+        ),
+        // §4, draft 4 (card C-2k): the locking clauses' restrictions in PG17's order
+        // (`CheckSelectLocking`), a clause pushed into a FROM subquery, an operand's own
+        // clause after the set operation's, the nullable side (which binds), and the
+        // forms outside the slice by name.
+        (
+            "SELECT 1 FROM t GROUP BY a HAVING true FOR UPDATE",
+            lock_restricted!("FOR UPDATE", "GROUP BY clause"),
+        ),
+        (
+            "SELECT * FROM (SELECT a FROM t) s FOR UPDATE OF s",
+            Expect::Outputs(&[("a", "integer")]),
+        ),
+        (
+            "(SELECT zz FROM t FOR UPDATE) UNION SELECT a FROM u",
+            lock_restricted!("FOR UPDATE", "UNION/INTERSECT/EXCEPT"),
+        ),
+        (
+            "(SELECT a FROM t) UNION (SELECT zz FROM u FOR UPDATE)",
+            lock_restricted!("FOR UPDATE", "UNION/INTERSECT/EXCEPT"),
+        ),
+        (
+            "(SELECT zz FROM t) UNION (SELECT a FROM u FOR UPDATE)",
+            Expect::Err("42703", "column \"zz\" does not exist", "", ""),
+        ),
+        (
+            "SELECT t.a FROM t LEFT JOIN u ON true FOR UPDATE",
+            Expect::Outputs(&[("a", "integer")]),
+        ),
+        ("SELECT ROW(a, b) FROM t", refused!("row constructors")),
+        ("SELECT ARRAY(SELECT a FROM t)", refused!("ARRAY subqueries")),
+        (
+            "SELECT INTERVAL '1-2' YEAR TO MONTH",
+            refused!("INTERVAL with fields"),
+        ),
+        ("SELECT INTERVAL '1' SECOND(3)", refused!("INTERVAL with fields")),
+        (
+            "SELECT '1-2'::interval year to month",
+            refused!("type interval year to month"),
+        ),
+        ("SELECT CAST('1' AS interval day)", refused!("type interval day")),
+        ("SELECT '1'::interval second(3)", refused!("type interval second(3)")),
+        // After a subquery it is a syntax error here as in PG17 (`syntax error at or
+        // near "WITH"`); the pin's own text.
+        (
+            "SELECT * FROM (SELECT 1) WITH ORDINALITY",
+            Expect::Err(
+                "42601",
+                "Expected: end of statement, found: WITH at Line: 1, Column: 26",
+                "",
+                "",
+            ),
+        ),
     ]
     .into_iter()
     .map(|(s, e)| (s.to_string(), e))

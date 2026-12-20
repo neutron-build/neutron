@@ -63,6 +63,13 @@ fn t_bind_resolve() {
         ("SELECT array_length(ARRAY[1], 1)", Expect::Err("0A000", "not supported yet: polymorphic, variadic or defaulted parameters in array_length(integer[], integer)", "", "")),
         // The zero-argument `count()` (2803 in the fixture) is reached by `count(*)`.
         ("SELECT count(*) FROM t", Expect::Outputs(&[("count", "bigint")])),
+        // §3.5, draft 4 (card C-2k): §3.1's spellings that PG17 lists with catcode C,
+        // written unquoted and unqualified in function position, are no call in its
+        // grammar: 42601 before §3.5's steps. The doc's pair, with the message.
+        ("SELECT varchar('x')", Expect::Err("42601", "syntax error at or near \"'x'\"", "", "")),
+        // The same word written in upper case, which §2.1 folds: 42601 with the same message
+        // (verdict C-2k, row 8; PG 17.11, observed; the gate's O15).
+        ("SELECT VARCHAR('x')", Expect::Err("42601", "syntax error at or near \"'x'\"", "", "")),
     ]
     .into_iter()
     .map(|(s, e)| (s.to_string(), e))
@@ -71,6 +78,29 @@ fn t_bind_resolve() {
         run(&c, "postgres", DEFAULT_PATH, sql, *expected);
     }
     assert!(cases.len() >= 29, "{} cases", cases.len());
+    // §3.5, draft 4 (card C-2k): the other thirteen statements of the type-keyword
+    // sentence. PG17's message names the token at which its grammar stops, which
+    // these pairs do not check (card C-2k, T-5): the SQLSTATE alone. A quoted or a
+    // qualified name is a call, and `int4` and `text` are no keyword of the list:
+    // the rows above and `SELECT int4('5'), text(1)` are their controls.
+    for sql in [
+        "SELECT varchar(1)",
+        "SELECT numeric(1)",
+        "SELECT integer('1')",
+        "SELECT int('1')",
+        "SELECT bigint('1')",
+        "SELECT smallint('1')",
+        "SELECT real('1')",
+        "SELECT float('1')",
+        "SELECT boolean('t')",
+        "SELECT decimal('1')",
+        "SELECT interval('1 day')",
+        "SELECT time('10:00')",
+        "SELECT timestamp('2020-01-01')",
+    ] {
+        let error = support::bind(&c, "postgres", DEFAULT_PATH, sql).expect_err(sql);
+        assert_eq!(support::parts(&error).0, "42601", "{sql}");
+    }
     // Every operator call records its implementing function, by id and name.
     let s = support::bind(&c, "postgres", DEFAULT_PATH, "SELECT 1 + '1'").unwrap();
     let mut ops = Vec::new();

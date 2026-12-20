@@ -53,10 +53,11 @@ pub(crate) fn common_type(
     let category = b.category(candidate.oid);
     for input in &known {
         if b.category(input.oid) != category {
+            // Without a typmod, as 42846 is (§3.1; card C-2k, D-5).
             return Err(BindError::TypesCannotBeMatched {
                 construct: construct.to_owned(),
-                first: types::format_type(candidate),
-                second: types::format_type(*input),
+                first: types::format_type(PgType::bare(candidate.oid)),
+                second: types::format_type(PgType::bare(input.oid)),
             });
         }
     }
@@ -81,10 +82,11 @@ pub(crate) fn common_type(
         if input.oid != candidate.oid
             && !coerce::can_coerce(b, input.oid, candidate.oid, coerce::Context::Implicit)
         {
+            // Without a typmod, as 42846 is (§3.1; card C-2k, D-5).
             return Err(BindError::TypesCannotBeMatched {
                 construct: construct.to_owned(),
-                first: types::format_type(*input),
-                second: types::format_type(candidate),
+                first: types::format_type(PgType::bare(input.oid)),
+                second: types::format_type(PgType::bare(candidate.oid)),
             });
         }
     }
