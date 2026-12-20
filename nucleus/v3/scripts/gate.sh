@@ -78,6 +78,53 @@ enforcement_decision() (
 enf=$(enforcement_decision 2>&1) || enf="the decision failed (exit $?): $enf"
 [[ $enf != *$'\n'skip ]] || enf="git wrote to stderr: ${enf%$'\n'skip}"
 
+# SQL-RELBUILD-2: a release build of nucleus-sql under an address-space cap. No
+# other step builds that crate in release, and from 2026-11-29 to 12-20 such a
+# build took the whole machine's memory (over 32 GB, then swap) on a tree every
+# other step passed: LLVM's inliner followed a recursive visitor family
+# (verdict SQL-RELBUILD-1). The cap turns that into a red step. It is never
+# raised for a red step: the cause is fixed in the crate. SQL-RELBUILD-1's
+# #[inline(never)] on Expr::for_each covers two of the crate's three visitor
+# cycles. The third is src/priv.rs's for_each_with_subqueries, which calls
+# for_each_node, whose closure calls for_each_with_subqueries again: nothing
+# but this step guards it, and the remedy to try is the same attribute on
+# for_each_node.
+#
+# The crate's own release artifacts go first, so rustc runs for it even in a
+# warm target directory. rc=0 alone proves nothing: the step reads the rustc
+# line of cargo's -v output, and the last opt-level there (the one rustc
+# obeys) must be 3, since lower levels build the defect without trouble. The
+# body is a subshell, so the cap ends with this step. The output is read from
+# here-strings, never piped into grep -q (pipefail). Every release build of
+# this crate by hand runs under the same cap and a timeout.
+relbuild() (
+  local out rc levels why
+  ulimit -v 10485760 || { echo "relbuild: FAIL: cannot set the memory cap, so nothing was built"; return 1; }
+  cargo clean -p nucleus-sql --release || { echo "relbuild: FAIL: cargo clean failed, so nothing was built"; return 1; }
+  out=$(CARGO_TERM_COLOR=never CARGO_BUILD_JOBS=4 timeout 300 cargo build --release -p nucleus-sql -v 2>&1)
+  rc=$?
+  levels=$(awk '/^ *Running `.*--crate-name nucleus_sql / { l = "none"; for (i = 1; i <= NF; i++) if (match($i, /opt-level=[0-9a-z]+/)) l = substr($i, RSTART + 10, RLENGTH - 10); print l }' <<<"$out" | sort -u)
+  if [ "$rc" -eq 124 ]; then
+    why="timed out after 300 s: a loaded host or a slow build, not shown to be the memory defect"
+  elif [ "$rc" -ne 0 ] && grep -qiE 'out of memory|memory allocation of [0-9]+ bytes failed|cannot allocate memory' <<<"$out"; then
+    why="out of memory under the 10 GiB cap: do not raise it, fix the crate (verdict SQL-RELBUILD-1)"
+  elif [ "$rc" -ne 0 ]; then
+    why="the build failed"
+  elif [ -z "$levels" ]; then
+    why="rustc did not run for nucleus-sql, so nothing was checked"
+  elif [ "$levels" != 3 ]; then
+    why="built at opt-level ${levels//$'\n'/ and }, not 3: an override in a profile, the environment or rustflags hides the defect"
+  elif ! grep -q '^ *Finished ' <<<"$out"; then
+    why="cargo did not report a finished build"
+  else
+    echo "relbuild: nucleus-sql built in release at opt-level 3 under ulimit -v 10485760"
+    return 0
+  fi
+  tail -n 20 <<<"$out"
+  echo "relbuild: FAIL (rc=$rc): $why"
+  return 1
+)
+
 # The crates that must build for the browser (PLAN-v3 §1.6). A crate is added
 # here by the card that makes it wasm-safe.
 wasm_crates=(-p nucleus-env -p nucleus-store)
@@ -87,6 +134,7 @@ step clippy cargo clippy -q --workspace --all-targets -- -D warnings
 step fmt cargo fmt --all -- --check
 step deny cargo deny --log-level error check
 step wasm32 cargo build -q --target wasm32-unknown-unknown "${wasm_crates[@]}"
+step relbuild relbuild
 step core-paths-selftest bash scripts/check-core-paths.sh --self-test
 if [ "$enf" = skip ]; then
   echo "STEP enforcement-tests SKIPPED (no scripts/ or tools/ change)"
