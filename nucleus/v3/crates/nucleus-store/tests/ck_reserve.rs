@@ -9,7 +9,8 @@
 //! Every test is a scenario generic over `H: Harness`, run through `check`
 //! under `Explore::Pct { seed, depth: 3, executions: 1000 }` (the harness's
 //! floor, `FLOOR_EXECUTIONS`) with a step budget of 100,000 ([`MAX_STEPS`]),
-//! the seed its own. The body builds its fixture inside each execution, on
+//! the seed its own, but Work 1's two direct tests of card A-7a, which run on
+//! `StdPrimitives`. The body builds its fixture inside each execution, on
 //! the model checker's backend, so the harness runs the pool's own code: the
 //! reserve's mutex, every frame latch, the page table's mutex, the gate and
 //! the map's latches. A pass needs every execution to pass and end within the
@@ -88,14 +89,18 @@ use nucleus_store::buf::{
     FrameId, Hold, Hook, HookPoint, ImageKey, ImageMapRoot, PageKey, Pin, Pool, ReserveFrame,
     ReserveInfo, ReserveSlotInfo,
 };
-use nucleus_store::sync::Primitives;
+use nucleus_store::poison::Sqlstate;
+use nucleus_store::sync::{Primitives, StdPrimitives};
 use wb_support::ckpt::{
-    EpochOracle, check_image, ckpt_fixture, first_touch, fixture_oracle, s1_checkpoint,
+    EpochOracle, check_image, ckpt_fixture, first_touch, fixture_oracle, geom, s1_checkpoint,
+    s2_read_image, s3_touch_leaves,
 };
 use wb_support::drive::slot_bytes;
+use wb_support::fail::assert_stopped;
 use wb_support::file::WbFile;
 use wb_support::model::{Event, ModelPauser};
-use wb_support::{MARK, min_f, pin, said};
+use wb_support::oracle::WbOracle;
+use wb_support::{MARK, PS, min_f, pin, pin_read, said};
 
 use HookPoint::{
     ClaimCandidate, ClaimLatched, ClaimWrite, LatchQueued, LatchTaking, ReserveLatched,
@@ -417,6 +422,252 @@ fn image_as_oracle<H: Harness>(
         ));
     }
     check_image(file, root, oracle, 1, pool, ROOT_LEVEL)
+}
+
+// ------------------------------------------------------- card A-7a's direct tests
+
+/// A first touch through the store's own `Pool::write_guard` (card A-7a,
+/// Work 1 and Work 4): S3's `s3_first_touch` (`tests/wb_support/ckpt.rs`)
+/// with its copy step, the lines that acquire a reserve frame, copy the bytes
+/// and install them, made by store code. Pin `key` holding nothing, latch it
+/// exclusively, read `e`, call `pool.write_guard(&mut g, e)`, which copies
+/// where §5.6 "When it copies" says so and then marks the page dirty at `e`;
+/// for an LPID page write `marker` at `MARK`, the new epoch's mutation, as
+/// S3's does; then drop the latch and the pin. A test-only caller on raw pool
+/// pages that no tree reaches (§15 S3), as [`first_touch`] is: no flip races
+/// with its read of `e`.
+fn wg_first_touch<P: Primitives>(
+    pool: &Pool<WbFile, P>,
+    key: PageKey,
+    marker: u8,
+) -> Result<(), StoreError> {
+    let p = pin(pool, key, &Hold::nothing())?;
+    let mut g = p.latch_exclusive()?;
+    let e = pool.epoch()?;
+    pool.write_guard(&mut g, e)?;
+    if let PageKey::Lpid(_) = p.key() {
+        *g.get_mut(MARK).ok_or_else(|| {
+            StoreError::Invalid("a page shorter than the marker's byte".to_string())
+        })? = marker;
+    }
+    drop(g);
+    drop(p);
+    Ok(())
+}
+
+/// `Pool::write_guard`'s three steps on raw pool pages (card A-7a, Work 1;
+/// S-STORE §5.6 "When it copies", "After the call"; §4.1 "Writes are
+/// copy-on-write"), each touch through [`wg_first_touch`], on the platform's
+/// backend with no hook installed. The fixture: page 2 dirty at content
+/// epoch 1, every other page and every MapLeaf clean at content epoch 1, and
+/// `e` = 2 after the flip.
+/// - (a) A clean LPID page is not copied (its content is at its home, a slot
+///   the image map references), and it is dirty at content epoch 2.
+/// - (b) A dirty LPID page's content epoch 1 is copied into a reserve frame
+///   indexed under its LPID, and the page is dirty at content epoch 2.
+/// - (c) The same calls again: a frame at `e` is not copied again, and
+///   nothing is refused.
+/// - (d) A MapLeaf at `e − 1` the map phase has not taken is copied, its
+///   frame clean; after S3 pre-touched MapLeaf 1, the store's `write_guard`
+///   on it copies nothing: one copy between them (Notes, Q3).
+///
+/// Then S1's checkpoint and S2's image check: image 1 reads page 1 at its
+/// made marker `0x11` and page 2 at `0x82`, the markers of epoch 1, while
+/// the pool answers the `0xC` markers of epoch 2. Mutants COPY-SKIPPED ((b),
+/// the image), COPY-ALWAYS ((a)), COPY-SECOND ((c)), WG-COPY-KEY-WRONG
+/// ((b), (d)), WG-COPY-EPOCH-WRONG ((b)), WG-NO-MARK ((a)).
+#[test]
+fn wg_first_touch_copies_and_marks() {
+    let (file, pool, oracle, _f_n) = fixture::<StdPrimitives>(&[2], &[]).unwrap();
+    assert_eq!(pool.epoch().unwrap(), 2, "the fixture's flip");
+    // A page's (dirty, content epoch, marker at `MARK`), under a shared latch.
+    let state = |key: PageKey| -> (bool, u32, u8) {
+        let p = pin(&pool, key, &Hold::nothing()).unwrap();
+        let g = p.latch_shared().unwrap();
+        let at = (
+            g.is_dirty(),
+            g.content_epoch(),
+            g.get(MARK).copied().unwrap(),
+        );
+        drop(g);
+        drop(p);
+        at
+    };
+    let empty = ReserveInfo {
+        frames: 5,
+        free: 5,
+        copies: 0,
+        taken: 0,
+        detached: 0,
+    };
+    assert_eq!(pool.reserve_info().unwrap(), empty);
+    // (a) A clean LPID page: no copy, marked at `e`.
+    wg_first_touch(&pool, lpid(1), 0xC1).unwrap();
+    assert_eq!(
+        pool.reserve_info().unwrap(),
+        empty,
+        "(a): a clean LPID page is not copied"
+    );
+    assert_eq!(
+        state(lpid(1)),
+        (true, 2, 0xC1),
+        "(a): dirty at content epoch 2, the marker written"
+    );
+    // (b) A dirty LPID page: its content epoch 1 is copied, then it is
+    // marked at `e`.
+    wg_first_touch(&pool, lpid(2), 0xC2).unwrap();
+    let i = pool
+        .reserve_find(ImageKey::Lpid(2))
+        .unwrap()
+        .expect("(b): page 2's epoch copy");
+    assert_eq!(
+        pool.reserve_slot(i).unwrap(),
+        ReserveSlotInfo::Copy {
+            key: ImageKey::Lpid(2),
+            content_epoch: 1,
+            seq: 0,
+        },
+        "(b): installed under the page's LPID at the epoch it preserves"
+    );
+    assert_eq!(
+        state(lpid(2)),
+        (true, 2, 0xC2),
+        "(b): dirty at content epoch 2, the marker written"
+    );
+    // (c) Again: a frame at `e` is not copied again, and nothing is refused.
+    wg_first_touch(&pool, lpid(2), 0xC2).unwrap();
+    wg_first_touch(&pool, lpid(1), 0xC1).unwrap();
+    assert_eq!(
+        pool.reserve_info().unwrap().copies,
+        1,
+        "(c): a frame at e is not copied again"
+    );
+    assert_eq!(pool.poison().class(), None, "(c): no error");
+    // (d) MapLeafs: S3 pre-touches MapLeaf 1, whose copy is S3's; the
+    // store's call on it copies nothing, and on MapLeaf 0, clean at `e − 1`
+    // and untaken, makes one.
+    s3_touch_leaves(&pool, &[1]).unwrap();
+    assert_eq!(
+        pool.reserve_info().unwrap().copies,
+        2,
+        "S3's copy of MapLeaf 1"
+    );
+    wg_first_touch(&pool, mapleaf(1), 0).unwrap();
+    assert_eq!(
+        pool.reserve_info().unwrap().copies,
+        2,
+        "(d): the store's write_guard on a page S3 touched copies nothing"
+    );
+    wg_first_touch(&pool, mapleaf(0), 0).unwrap();
+    assert_eq!(
+        pool.reserve_info().unwrap().copies,
+        3,
+        "(d): a clean MapLeaf at e − 1 is copied"
+    );
+    for i in [0u64, 1] {
+        let s = pool
+            .reserve_find(ImageKey::map(0, i))
+            .unwrap()
+            .unwrap_or_else(|| panic!("(d): MapLeaf {i}'s epoch copy is not indexed"));
+        assert!(
+            matches!(
+                pool.reserve_slot(s).unwrap(),
+                ReserveSlotInfo::Copy {
+                    key: ImageKey::Map { level: 0, index },
+                    content_epoch: 1,
+                    ..
+                } if index == i
+            ),
+            "(d): MapLeaf {i}'s copy is indexed as its map position, at content epoch 1"
+        );
+    }
+    assert_eq!(pool.poison().class(), None, "(d): the store is unmarked");
+    // The checkpoint, then the image through the file: the markers of
+    // epoch 1, as the oracle has them.
+    let root = s1_checkpoint(&pool).unwrap();
+    image_as_oracle(&file, &pool, &oracle, root).unwrap();
+    let read = s2_read_image(&file, root, &geom().unwrap()).unwrap();
+    assert_eq!(read.markers.get(&1), Some(&0x11), "image 1's page 1");
+    assert_eq!(read.markers.get(&2), Some(&0x82), "image 1's page 2");
+    assert_eq!(pin_read(&pool, lpid(1)).unwrap(), 0xC1, "page 1 in epoch 2");
+    assert_eq!(pin_read(&pool, lpid(2)).unwrap(), 0xC2, "page 2 in epoch 2");
+    assert_eq!(pool.poison().class(), None);
+}
+
+/// `Pool::write_guard`'s error is raised before the page's latch can go
+/// (card A-7a, Work 1; S-STORE §9.2 "Physical failures poison the store",
+/// item 1: "The failing operation makes it before it releases its first
+/// latch, the gate or a pin"; R-1-memory §4.3: the claim depth is 1). The
+/// reserve is full of copies of pages 1..5. The next claim's write, of page
+/// 1's copy to the slot the oracle names, is made to fail. Holding page 6's
+/// exclusive latch, dirty at content epoch 1, `write_guard(&mut g, 2)` draws
+/// nothing and its claim fails at K8's `write_at`: the answer is 58030, the
+/// mark is `IoError` while `g` is still held, the page is as it was, the
+/// claimed slot stays `Claiming` in a store that is failed, and the next
+/// acquisition answers `Stopped(IoError)`. Mutant CLAIM-ENV-UNRAISED (card
+/// A-3c-C-B's raise site, the claim's write, re-judged through
+/// `write_guard`).
+#[test]
+fn wg_claim_error_marks_under_latch() {
+    let (file, pool, _oracle, _f_n) = fixture::<StdPrimitives>(&[1, 2, 3, 4, 5, 6], &[]).unwrap();
+    for x in 1..=5u64 {
+        let marker = u8::try_from(0xA0 + x).unwrap();
+        first_touch(&pool, lpid(x), marker).unwrap();
+    }
+    full(&pool, 5).unwrap();
+    // The slot the claim's write takes, as the oracle names it from the
+    // writes the fixture made (`tests/ck_unit.rs`'s
+    // `claim_record_under_latch`): the next write fails there.
+    let mut oracle = WbOracle::new(PS, 600, 1);
+    for w in file.writes() {
+        oracle.wrote(w.kind, w.id, w.offset / u64::from(PS), w.epoch);
+    }
+    let slot = oracle.predict_alloc();
+    file.fail_write_at(Some(slot * u64::from(PS)));
+
+    let p = pin(&pool, lpid(6), &Hold::nothing()).unwrap();
+    let mut g = p.latch_exclusive().unwrap();
+    assert_eq!(
+        (g.content_epoch(), g.is_dirty()),
+        (1, true),
+        "page 6 before the call"
+    );
+    let refused = pool.write_guard(&mut g, 2);
+    assert_eq!(
+        refused.as_ref().err().map(|e| e.sqlstate()),
+        Some(Sqlstate::IoError),
+        "{refused:?}"
+    );
+    // Under the page's latch, still held: the mark, the page as it was, and
+    // the claimed slot.
+    assert_eq!(
+        pool.poison().class(),
+        Some(Sqlstate::IoError),
+        "the mark was made while the page's latch is held"
+    );
+    assert_eq!(
+        (g.content_epoch(), g.is_dirty()),
+        (1, true),
+        "page 6 is as it was: not marked at e"
+    );
+    assert_eq!(
+        pool.reserve_slot(0).unwrap(),
+        ReserveSlotInfo::Claiming {
+            key: ImageKey::Lpid(1),
+            content_epoch: 1,
+            seq: 0,
+        },
+        "page 1's copy, claimed and left"
+    );
+    drop(g);
+    drop(p);
+    let later = pool.pin_page(lpid(6), &Hold::nothing()).map(|_| ());
+    assert_stopped(
+        "pin_page after the failed write_guard",
+        &later,
+        Sqlstate::IoError,
+    )
+    .unwrap();
 }
 
 // ------------------------------------------------- t_epoch_reserve_two_exhausters

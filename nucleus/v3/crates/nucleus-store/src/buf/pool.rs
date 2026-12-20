@@ -67,6 +67,7 @@ use super::frame::{
     LatchExclusive, Pin, Removal, VictimGuard, set_dirty,
 };
 use super::gate::Gate;
+use super::imagelist::ImageKey;
 use super::key::PageKey;
 use super::lpids::LpidState;
 use super::slots::SlotAlloc;
@@ -2805,14 +2806,14 @@ impl<H: File, P: Primitives> Pool<H, P> {
         self.own(self.own(self.lock_table())?.lookup(key))
     }
 
-    /// The copy predicate (card A-3c-C-B, Work 5; S-STORE §5.6 "When it
-    /// copies": "It copies only if the frame's content epoch `< e`, **and**
-    /// that content is not yet at a slot the image map references (the page
-    /// is dirty with respect to image `k`)"): the stand-in for `write_guard`'s
-    /// copy decision that S3's first touch asks (§15 S3: "`write_guard`'s
-    /// first touch, copy and install, which call the reserve's draw and
-    /// claim"). Called holding `g`, the page's exclusive latch, it reads `e`
-    /// from the gate:
+    /// [`Pool::write_guard`]'s copy decision, W2 (card A-3c-C-B, Work 5, as
+    /// card A-7a's Work 1 gives it the epoch; S-STORE §5.6 "When it copies":
+    /// "It copies only if the frame's content epoch `< e`, **and** that
+    /// content is not yet at a slot the image map references (the page is
+    /// dirty with respect to image `k`)"): the table, with `e` given, the
+    /// caller's gate-hold epoch. Called holding `g`, the page's exclusive
+    /// latch, so the content epoch, the dirty flag and the take it reads
+    /// change under no other thread:
     /// - `false` if the frame's content epoch is `e`: nothing to copy;
     /// - [`StoreError::Internal`] if it is above `e`: engine damage;
     /// - an LPID page: whether it is dirty, since a dirty page's content is
@@ -2823,24 +2824,25 @@ impl<H: File, P: Primitives> Pool<H, P> {
     ///   frame is dirty and whatever slot it was loaded from, unless the map
     ///   phase has taken that content for image `e − 1`". So `true` at
     ///   content epoch `e − 1` unless the list says taken
-    ///   ([`super::imagelist::ImageList::taken`]), `false` below it. This is
-    ///   `Pool::touch_check`'s refusal read as a predicate, and the two
-    ///   answer together: S1's A-3c clause ended at card A-3c-C-C (§15;
-    ///   SF-C10). Test `taken_rules` (`tests/ck_map.rs`); mutants
-    ///   TAKEN-NEVER, TOUCH-CHECK-DIRTY-ONLY.
+    ///   ([`super::imagelist::ImageList::taken`]), read under the page's
+    ///   latch, `false` below it. S1's A-3c clause ended at card A-3c-C-C
+    ///   (§15; SF-C10).
     ///
-    /// It is the touch check's twin, for S3 only: A-7a's `write_guard`
-    /// replaces both. Its callers make no flip race with it (card A-3c-C-B,
-    /// Notes OP-B3): `e` is read with the gate not held; the take is read
-    /// under the page's latch, as the touch check reads it.
+    /// Tests `taken_rules` (`tests/ck_map.rs`),
+    /// `copy_predicate_table` (`tests/ck_unit.rs`), `touch_check_table`
+    /// (`tests/wb_unit.rs`); mutants TAKEN-NEVER,
+    /// TOUCH-CHECK-DIRTY-ONLY, COPY-PREDICATE-CLEAN-LPID, COPY-ALWAYS,
+    /// COPY-SECOND.
     ///
     /// # Errors
     ///
     /// [`StoreError::Internal`] for a content epoch above `e`, raised;
-    /// [`StoreError::Poisoned`] if the gate's or the list's mutex was
-    /// poisoned, raised.
-    pub fn needs_epoch_copy(&self, g: &ExclusiveGuard<'_, H, P>) -> Result<bool, StoreError> {
-        let e = self.epoch()?;
+    /// [`StoreError::Poisoned`] if the list's mutex was poisoned, raised.
+    pub(crate) fn needs_copy(
+        &self,
+        g: &ExclusiveGuard<'_, H, P>,
+        e: u32,
+    ) -> Result<bool, StoreError> {
         let ce = g.content_epoch();
         if ce == e {
             return Ok(false);
@@ -2853,12 +2855,96 @@ impl<H: File, P: Primitives> Pool<H, P> {
         Ok(match g.key() {
             PageKey::Lpid(_) => g.is_dirty(),
             // §5.6's MapLeaf sentence: copied at `e − 1` unless the map
-            // phase took that content (cmap::touch_check's twin).
+            // phase took that content.
             PageKey::MapLeaf(i) => {
                 e.checked_sub(1) == Some(ce)
                     && !self.writeback()?.list.taken(&self.poison, i, ce)?
             }
         })
+    }
+
+    /// [`Pool::write_guard`]'s copy decision (W2), which S3's first touch
+    /// asks too (card A-3c-C-B, Work 5; §15 S3: "`write_guard`'s first
+    /// touch, copy and install, which call the reserve's draw and claim").
+    /// Called holding `g`, the page's exclusive latch, it reads `e` from the
+    /// gate and asks [`Pool::needs_copy`], whose doc states the answers. The
+    /// store's own mutations go through [`Pool::write_guard`], which takes
+    /// the caller's gate-hold epoch. Its callers make no flip race with it
+    /// (card A-3c-C-B, Notes OP-B3): `e` is read with the gate not held; the
+    /// take is read under the page's latch, as `write_guard` reads it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Pool::needs_copy`].
+    pub fn needs_epoch_copy(&self, g: &ExclusiveGuard<'_, H, P>) -> Result<bool, StoreError> {
+        let e = self.epoch()?;
+        self.needs_copy(g, e)
+    }
+
+    /// `write_guard(frame)`, "the only way to mutate a page" (card A-7a;
+    /// S-STORE §5.6; R-1-memory §4.3; the module doc of `buf`'s
+    /// BUF-COPY-ON-WRITE). Called holding `g`, the page's exclusive latch,
+    /// under a gate hold whose epoch is `e`, as [`Pool::mark_dirty_frame`]
+    /// and `set_entry_locked` take it, before the caller changes a byte. In
+    /// order:
+    /// - **W2, the decision** (§5.6 "When it copies": "It copies only if the
+    ///   frame's content epoch `< e`, **and** that content is not yet at a
+    ///   slot the image map references (the page is dirty with respect to
+    ///   image `k`)"): [`Pool::needs_copy`], the table of
+    ///   [`Pool::needs_epoch_copy`] with `e` given.
+    /// - **W3, the copy step**, only where W2 answers `true`, and the only
+    ///   step that draws or claims (R-1-memory §4.3 item 2: "`write_guard`
+    ///   draws or claims only in its copy step"): "it first copies the bytes
+    ///   into an **epoch-copy frame**", one of the reserve's through
+    ///   [`Pool::reserve_acquire`], the draw then the claim, neither
+    ///   blocking; and "The copy's install is under the latch of the page it
+    ///   preserves", which the caller holds: the frame is installed as the
+    ///   page's epoch copy at the content epoch it preserves, under the key
+    ///   the image-record list gives the page, `Lpid(x)` or `map(0, i)` for
+    ///   MapLeaf `i`. W3 takes no map latch and calls no `write_guard`
+    ///   (§5.6 "Reserve"), and [`super::reserve::ReserveFrame::install`]
+    ///   releases the reserve frame's latch before it answers, so after W3
+    ///   the thread holds no reserve latch: the claim depth is 1.
+    /// - **W4, the mark** (§5.6 "After the call, the frame's content epoch
+    ///   is `e`"): [`ExclusiveGuard::mark_dirty`] at `e`, which on a clean
+    ///   LPID page takes §4.1's pin as it always did.
+    ///
+    /// It makes no mark check of its own: the latch, gate and pin
+    /// acquisitions that led here checked it (§9.2 item 2), and the draw
+    /// (DR1), the claim (K1) and the claim's write check it again. So on a
+    /// page that needs no copy it makes exactly the sync-layer operations
+    /// the call it replaces, `mark_dirty`, made.
+    ///
+    /// # Errors
+    ///
+    /// W2's [`StoreError::Internal`] (XX000, marks anywhere); W3's, raised by
+    /// the reserve with [`Context::Operation`] before the reserve latch is
+    /// released (a claim's failed write, 58030; an install's refusal);
+    /// W4's [`StoreError::Invalid`] on a freed page. Each is raised while the
+    /// caller still holds `g`, so before the page's latch is released (§9.2
+    /// item 1). A page whose copy step failed is left as it was.
+    ///
+    /// Tests `wg_first_touch_copies_and_marks`,
+    /// `wg_claim_error_marks_under_latch` (`tests/ck_reserve.rs`); mutants
+    /// COPY-SKIPPED, COPY-ALWAYS, COPY-SECOND, WG-COPY-KEY-WRONG,
+    /// WG-COPY-EPOCH-WRONG, WG-NO-MARK, CLAIM-DEPTH-TWO, CLAIM-ENV-UNRAISED.
+    pub fn write_guard(&self, g: &mut ExclusiveGuard<'_, H, P>, e: u32) -> Result<(), StoreError> {
+        // W2.
+        if self.needs_copy(g, e)? {
+            // W3: the page's key as its copy is indexed, and the epoch the
+            // copy preserves, read under the page's latch before a byte
+            // changes (`page_of`'s mapping, read backwards).
+            let key = match g.key() {
+                PageKey::Lpid(x) => ImageKey::Lpid(x),
+                PageKey::MapLeaf(i) => ImageKey::map(0, i),
+            };
+            let ce = g.content_epoch();
+            let mut rf = self.reserve_acquire()?;
+            rf.bytes_mut().copy_from_slice(g);
+            rf.install(key, ce)?;
+        }
+        // W4.
+        g.mark_dirty(e)
     }
 
     /// The page-table bucket `key` lands in: its hash masked by the bucket
