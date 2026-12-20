@@ -341,8 +341,14 @@ impl Binder<'_> {
         // A LIMIT, FETCH or OFFSET written over a parenthesized query that
         // already holds one of its kind is a second clause, 42601, LIMIT before
         // OFFSET (PG17 `insertSelectOptions`; §2.6; card C-2k, D-3). Read on
-        // the parse tree, before the body is bound, as the ORDER BY conflict is.
-        if parenthesized {
+        // the parse tree, before the body is bound, as the ORDER BY conflict is,
+        // and after it: an ORDER BY this query holds over a query of the
+        // parentheses that holds one is `multiple ORDER BY clauses not
+        // allowed`, which binding the body reports as the items move in (PG17
+        // checks the sort clause first).
+        let order_by_conflict =
+            query.order_by.is_some() && below_holds(query, |inner| inner.order_by.is_some());
+        if parenthesized && !order_by_conflict {
             if has_limit(query) && below_holds(query, has_limit) {
                 return Err(BindError::MultipleLimit);
             }

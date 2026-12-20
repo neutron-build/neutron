@@ -292,6 +292,10 @@ fn t_bind_names() {
         ("postgres", DEFAULT_PATH, "(SELECT a FROM t LIMIT 1) FETCH FIRST 1 ROWS ONLY", Expect::Err("42601", "multiple LIMIT clauses not allowed", "", "")),
         ("postgres", DEFAULT_PATH, "(SELECT a FROM t FETCH FIRST 1 ROWS ONLY) LIMIT 1", Expect::Err("42601", "multiple LIMIT clauses not allowed", "", "")),
         ("postgres", DEFAULT_PATH, "(SELECT a FROM t LIMIT 1 OFFSET 1) LIMIT 1 OFFSET 1", Expect::Err("42601", "multiple LIMIT clauses not allowed", "", "")),
+        // By the rule; not observed (PG17 `insertSelectOptions` checks the sort clause
+        // before the counts): with a second ORDER BY and a second LIMIT, the ORDER BY's
+        // message, as at the base. Card C-2k, D-3 and T-6.
+        ("postgres", DEFAULT_PATH, "(SELECT a FROM t ORDER BY a LIMIT 1) ORDER BY a LIMIT 1", Expect::Err("42601", "multiple ORDER BY clauses not allowed", "", "")),
         ("postgres", DEFAULT_PATH, "(SELECT a FROM t) LIMIT 1", Expect::Outputs(&[("a", "integer")])),
         ("postgres", DEFAULT_PATH, "(SELECT a FROM t) OFFSET 1", Expect::Outputs(&[("a", "integer")])),
         ("postgres", DEFAULT_PATH, "(SELECT a FROM t) LIMIT 1 OFFSET 1", Expect::Outputs(&[("a", "integer")])),
