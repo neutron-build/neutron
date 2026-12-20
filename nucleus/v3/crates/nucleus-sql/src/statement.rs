@@ -733,7 +733,11 @@ pub struct BoundSelect {
     pub where_clause: Option<Expr>,
     /// The GROUP BY expressions.
     pub group_by: Vec<Expr>,
-    /// The attribute numbers and entries of the plain grouping columns.
+    /// The entry and attribute number of each GROUP BY expression that is a
+    /// column reference, as its `Head::Column` carries them: a plain column's,
+    /// or a reference to a join's merged column's (card C-2k, D-1; verdict
+    /// C-2k, R1). A reference's entry groups no plain column by itself: the
+    /// grouping check equates the reference with its expansion.
     pub group_columns: Vec<(usize, u16)>,
     /// The HAVING clause, coerced to boolean.
     pub having: Option<Expr>,
