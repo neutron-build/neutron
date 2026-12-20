@@ -48,7 +48,7 @@ type App struct {
 	nucleusChecker NucleusChecker
 	// built records that Build() has already registered the default routes, so
 	// Run() and Handler() can both call it without registering them twice.
-	built bool
+	buildOnce sync.Once
 	// disableDefaultRoutes suppresses every framework-supplied route
 	// (/openapi.json, /docs, /health) rather than just the docs pair.
 	disableDefaultRoutes bool
@@ -188,12 +188,17 @@ func (a *App) openapiJSONBytes() ([]byte, error) {
 // overwritten or treated as a collision: defining your own /health is normal,
 // and a framework default should yield to it silently rather than panic on
 // startup.
+//
+// Build is safe to call from several goroutines, as Handler is: the defaults
+// are registered once, and every caller returns only after they are in place.
 func (a *App) Build() {
-	if a.built || a.disableDefaultRoutes {
+	if a.disableDefaultRoutes {
 		return
 	}
-	a.built = true
+	a.buildOnce.Do(a.registerDefaultRoutes)
+}
 
+func (a *App) registerDefaultRoutes() {
 	// The default endpoint resolves the current spec for every request rather
 	// than bytes serialized once here: a registration after Build() used to be
 	// invisible to /openapi.json until the process restarted (NA-05). The

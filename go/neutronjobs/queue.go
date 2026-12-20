@@ -320,30 +320,40 @@ func Enqueue[T any](ctx context.Context, q *Queue, jobType string, payload T, op
 		fn(&o)
 	}
 
-	id := generateJobID()
 	data, err := json.Marshal(payload)
 	if err != nil {
 		return "", fmt.Errorf("neutronjobs: marshal payload: %w", err)
 	}
 
-	runAt := time.Now().Add(o.delay)
+	id := generateJobID()
+	if _, err := q.insertJob(ctx, insertJobSQL, id, jobType, data, o); err != nil {
+		return "", err
+	}
+	return id, nil
+}
 
-	sql := `INSERT INTO _neutron_jobs (id, job_type, payload, max_retry, backoff_ms, run_at, deadline)
+const (
+	insertJobSQL = `INSERT INTO _neutron_jobs (id, job_type, payload, max_retry, backoff_ms, run_at, deadline)
 		VALUES ($1, $2, $3, $4, $5, $6, $7)`
 
+	// The primary key carries the deduplication, so it needs no extra column or
+	// index and works on a table created by any earlier version.
+	insertTickSQL = insertJobSQL + ` ON CONFLICT (id) DO NOTHING`
+)
+
+// insertJob writes one pending job and reports how many rows were inserted.
+func (q *Queue) insertJob(ctx context.Context, sql, id, jobType string, data []byte, o jobOpts) (int64, error) {
 	var deadline *time.Time
 	if !o.deadline.IsZero() {
 		deadline = &o.deadline
 	}
-
-	_, err = q.client.SQL().Exec(ctx, sql,
+	n, err := q.client.SQL().Exec(ctx, sql,
 		id, jobType, string(data), o.maxRetry,
-		o.backoff.Milliseconds(), runAt, deadline)
+		o.backoff.Milliseconds(), time.Now().Add(o.delay), deadline)
 	if err != nil {
-		return "", fmt.Errorf("neutronjobs: enqueue: %w", err)
+		return 0, fmt.Errorf("neutronjobs: enqueue: %w", err)
 	}
-
-	return id, nil
+	return n, nil
 }
 
 // Process starts processing jobs of the given type. It blocks until the
