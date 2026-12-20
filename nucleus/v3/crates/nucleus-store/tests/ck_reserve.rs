@@ -1,10 +1,13 @@
 //! Card A-3c-C-E's tests of the epoch-copy reserve's exhaustion under A-4c0's
 //! interleaving harness (Work 1–4; S-STORE §5.6 "Reserve", §15 I-CKPT-AT-T
-//! and §15.1's row for `t_epoch_reserve_two_exhausters`; R-1-memory §4.3):
-//! `t_epoch_reserve_two_exhausters` in its two forms, `t_epoch_reserve_cross`
-//! and `t_epoch_reserve_floor`, "first touches by test-only callers of the
-//! reserve" (S3's `s3_first_touch` through [`first_touch`]), each closing
-//! with S1's checkpoint and S2's image check.
+//! and §15.1's rows for `t_epoch_reserve_two_exhausters`; R-1-memory §4.3),
+//! in the form card A-7a gives them (Work 4): `t_epoch_reserve_two_exhausters`
+//! in its two forms, `t_epoch_reserve_cross` and `t_epoch_reserve_floor`,
+//! each closing with S1's checkpoint and S2's image check. Since card A-7a
+//! the touches under test are first touches through the store's own
+//! `Pool::write_guard` ([`wg_first_touch`]), whose copy step draws or claims;
+//! the setups' first touches stay S3's, by test-only callers of the reserve
+//! ([`first_touch`], and the floor variant's [`install_held`]).
 //!
 //! Every test is a scenario generic over `H: Harness`, run through `check`
 //! under `Explore::Pct { seed, depth: 3, executions: 1000 }` (the harness's
@@ -18,28 +21,38 @@
 //! included. `WbFile`'s own locks are std's, held inside one call, so the
 //! model checker sees each as one step.
 //!
-//! The row, its forms, its seeds and its bounds (S-STORE §15.1: the row
-//! `t_epoch_reserve_two_exhausters`, I-CKPT-AT-T, judged on A-3c with
-//! A-4c0's harness, the floor variant included):
+//! The rows, their forms, their seeds and their bounds (S-STORE §15.1: the
+//! two rows `t_epoch_reserve_two_exhausters`, I-CKPT-AT-T, each judged with
+//! A-4c0's harness and the floor variant included: A-3c's, on S1–S3 with
+//! first touches by test-only callers of the reserve, the form this file ran
+//! at that card, and A-7a's, the last form, with first touches through
+//! `write_guard`, which this file runs since card A-7a):
 //!
 //! | Test | Seed | Step budget | Mutant judged here |
 //! |---|---|---|---|
 //! | `t_epoch_reserve_two_exhausters`, form (i), the stale candidate | `0xA3CE_0001` | 100,000 | EXHAUST-DOUBLE-EVICT |
 //! | `t_epoch_reserve_two_exhausters`, form (ii), the latched candidate | `0xA3CE_0002` | 100,000 | EXHAUST-BLOCKING-CLAIM |
 //! | `t_epoch_reserve_cross` | `0xA3CE_0003` | 100,000 | CLAIM-LATCHES-MAP |
-//! | `t_epoch_reserve_floor` | `0xA3CE_0004` | 100,000 | RESERVE-PER-THREAD-ONLY |
+//! | `t_epoch_reserve_floor` | `0xA3CE_0004` | 100,000 | RESERVE-PER-THREAD-ONLY, CLAIM-DEPTH-TWO |
 //!
-//! CLAIM-DEPTH-TWO is A-7a's (the row below this one in §15.1). Every hook
-//! of this file also carries the floor variant's per-task count of the
-//! reserve frames' latches held (Work 3; verdict A-3c-C-E's follow-up
-//! A-3c-C-E-F2): no task holds two of them at once in any of the four
+//! CLAIM-DEPTH-TWO is judged here since card A-7a (§15.1's row for A-7a, the
+//! row below A-3c's; S-STORE §5.6 "Reserve": "`write_guard` draws or claims a
+//! second reserve frame while it holds its first"; R-1-memory §4.3: "The
+//! claim depth is 1"), through the count every hook of this file carries, the
+//! floor variant's per-task count of the reserve frames' latches held (Work
+//! 3; verdict A-3c-C-E's follow-up A-3c-C-E-F2; [`reserve_counter`]), which
+//! [`held_one`] judges: no task holds two of them at once in any of the four
 //! scenarios (S-STORE §5.6: "a reserve frame's latch is held only by such a
 //! re-check or by a draw"). In form (i) and the cross variant a released
 //! writer's claim meets a stale candidate, by the pause's order, so a claim
 //! that keeps that candidate's latch while it takes the next copy (the
-//! A-3c-C-E gate's OWN-B; A-7a's CLAIM-DEPTH-TWO is `write_guard`'s form of
-//! it) holds two reserve latches there, and the count reaches 2 in every
-//! execution.
+//! A-3c-C-E gate's OWN-B) holds two reserve latches there, and the count
+//! reaches 2 in every execution; and a `write_guard` whose copy step draws or
+//! claims a second frame before its install, holding its first
+//! (CLAIM-DEPTH-TWO), holds two in form (i), form (ii) and the cross variant,
+//! where `held_one` reads 2 once both calls have ended, and in the floor
+//! variant, where the count read before any release is 2, not 1. The hooks
+//! fire in the reserve's code, which `write_guard` calls from the store.
 //!
 //! Each scenario is a controller: it records what each thread reports, lets
 //! every thread end, and only then judges. A report is an event of A-3c's
@@ -75,6 +88,13 @@
 //! - **RESERVE-PER-THREAD-ONLY** (the floor variant): `R` is 3, W1, W2 and
 //!   C hold all three reserve frames, and W3's draw and claim find nothing
 //!   and start again until `StepLimit`.
+//! - **CLAIM-DEPTH-TWO** (card A-7a; the floor variant, the named kill; also
+//!   forms (i) and (ii) and the cross variant): `write_guard`'s copy step
+//!   calls `reserve_acquire` a second time before its install, holding its
+//!   first frame. In the floor variant W3, its claim of index 3 made, claims
+//!   index 4 too while it holds index 3, and the count read before any
+//!   release is 2, not 1; in the other three the count once both calls had
+//!   ended is 2, not 1.
 
 mod harness;
 mod wb_support;
@@ -708,6 +728,9 @@ struct Stale {
 /// holds two at once. A claim that keeps the stale candidate's latch while
 /// it takes the next copy holds two, and the count reaches 2 in every
 /// execution, since the pause makes B's candidate stale.
+///
+/// Card A-7a, Work 4: A's and B's first touches go through the store's
+/// `write_guard` ([`wg_first_touch`]); the setup's five stay S3's.
 fn stale_candidate<H: Harness>() -> Result<(), String> {
     const DIRTY: [u64; 7] = [1, 2, 3, 4, 5, 6, 7];
     let (file, pool, oracle, f_n) = fixture::<H>(&DIRTY, &[])?;
@@ -729,7 +752,7 @@ fn stale_candidate<H: Harness>() -> Result<(), String> {
     // B: its first touch of page 7 claims the oldest copy, page 1's.
     let b = spawn_as(&pz, "B", {
         let pool = Arc::clone(&pool);
-        move || first_touch(&pool, lpid(7), 0xA7)
+        move || wg_first_touch(&pool, lpid(7), 0xA7)
     });
     let mut first = None;
     if let Some(ev) = next(&pz, &mut problem) {
@@ -744,7 +767,7 @@ fn stale_candidate<H: Harness>() -> Result<(), String> {
         // A holds nothing of B's: its first touch of page 6 runs to its end.
         a = Some(spawn_as(&pz, "A", {
             let pool = Arc::clone(&pool);
-            move || first_touch(&pool, lpid(6), 0xA6)
+            move || wg_first_touch(&pool, lpid(6), 0xA6)
         }));
         if let Some(ev) = next(&pz, &mut problem) {
             after = Some(ev);
@@ -848,6 +871,9 @@ struct Latched {
 /// task holds (follow-up A-3c-C-E-F2): A holds frame `N`'s latch and B
 /// holds frame `N + 1`'s, one each, and B's failed try on frame `N` takes
 /// no latch, so no task holds two at once.
+///
+/// Card A-7a, Work 4: A's and B's first touches go through the store's
+/// `write_guard` ([`wg_first_touch`]); the setup's five stay S3's.
 fn latched_candidate<H: Harness>() -> Result<(), String> {
     const DIRTY: [u64; 7] = [1, 2, 3, 4, 5, 6, 7];
     let (file, pool, oracle, f_n) = fixture::<H>(&DIRTY, &[])?;
@@ -866,7 +892,7 @@ fn latched_candidate<H: Harness>() -> Result<(), String> {
     // A: holds page 6's latch and frame `N`'s, before its re-check.
     let a = spawn_as(&pz, "A", {
         let pool = Arc::clone(&pool);
-        move || first_touch(&pool, lpid(6), 0xA6)
+        move || wg_first_touch(&pool, lpid(6), 0xA6)
     });
     let mut first = None;
     if let Some(ev) = next(&pz, &mut problem) {
@@ -885,7 +911,7 @@ fn latched_candidate<H: Harness>() -> Result<(), String> {
         kept(pz.report(LatchQueued, NO_KEY), &mut problem);
         b = Some(spawn_as(&pz, "B", {
             let pool = Arc::clone(&pool);
-            move || first_touch(&pool, lpid(7), 0xA7)
+            move || wg_first_touch(&pool, lpid(7), 0xA7)
         }));
         // The deciding wait: the first of `Done("B")` and B's queueing on a
         // reserve frame; B's candidate on page 1's copy is collected on the
@@ -1060,6 +1086,10 @@ struct Cross {
 /// holds two at once. A claim that keeps the stale candidate's latch while
 /// it takes the next copy holds two, and the count reaches 2 in every
 /// execution, since the pause makes B's candidate stale.
+///
+/// Card A-7a, Work 4: A's and B's first touches go through the store's
+/// `write_guard` ([`wg_first_touch`]), each a writer that holds its
+/// MapLeaf's latch in `write_guard`; the setup's five stay S3's.
 fn cross<H: Harness>() -> Result<(), String> {
     const PAGES: [u64; 5] = [6, 7, 8, 10, 11];
     const LEAVES: [u64; 2] = [1, 2];
@@ -1084,7 +1114,7 @@ fn cross<H: Harness>() -> Result<(), String> {
     // B: holds MapLeaf 2's exclusive latch, inside its claim, before its try.
     let b = spawn_as(&pz, "B", {
         let pool = Arc::clone(&pool);
-        move || first_touch(&pool, mapleaf(2), 0)
+        move || wg_first_touch(&pool, mapleaf(2), 0)
     });
     let mut first = None;
     if let Some(ev) = next(&pz, &mut problem) {
@@ -1100,7 +1130,7 @@ fn cross<H: Harness>() -> Result<(), String> {
         // A: holds MapLeaf 1's latch; its claim takes page 10's copy.
         a = Some(spawn_as(&pz, "A", {
             let pool = Arc::clone(&pool);
-            move || first_touch(&pool, mapleaf(1), 0)
+            move || wg_first_touch(&pool, mapleaf(1), 0)
         }));
         // The deciding wait: the first of `Done("A")` and A's queueing on
         // MapLeaf 2's latch. Every other event is an unexpected one, so one
@@ -1277,7 +1307,14 @@ struct Floor {
 /// at `Step2CopyWrite` in frame `N`; W3's first touch of MapLeaf 4 then
 /// completes, its claim taking index 3. Mutant RESERVE-PER-THREAD-ONLY: `R`
 /// is 3, W1, W2 and C hold all three reserve frames, and W3's draw and claim
-/// find nothing and start again until `StepLimit`.
+/// find nothing and start again until `StepLimit`. Mutant CLAIM-DEPTH-TWO
+/// (card A-7a): W3's `write_guard` claims a second copy, at reserve index 4,
+/// while it holds index 3, and the count read before any release is not 1.
+///
+/// Card A-7a, Work 4: W1's, W2's and W3's first touches go through the
+/// store's `write_guard` ([`wg_first_touch`]); the setup's stay S3's
+/// ([`install_held`] installs copies at chosen indices, which `write_guard`
+/// cannot).
 fn floor<H: Harness>() -> Result<(), String> {
     const PAGES: [u64; 3] = [1, 2, 3];
     const LEAVES: [u64; 5] = [2, 3, 4, 5, 6];
@@ -1366,7 +1403,7 @@ fn floor<H: Harness>() -> Result<(), String> {
     // held inside the claim, after its latch and before its release.
     let w1 = spawn_as(&pz, "W1", {
         let pool = Arc::clone(&pool);
-        move || first_touch(&pool, mapleaf(2), 0)
+        move || wg_first_touch(&pool, mapleaf(2), 0)
     });
     if let Some(ev) = next(&pz, &mut problem) {
         arrivals[0] = Some(ev);
@@ -1379,7 +1416,7 @@ fn floor<H: Harness>() -> Result<(), String> {
         // W2: the same, with MapLeaf 3 and index 2.
         w2 = Some(spawn_as(&pz, "W2", {
             let pool = Arc::clone(&pool);
-            move || first_touch(&pool, mapleaf(3), 0)
+            move || wg_first_touch(&pool, mapleaf(3), 0)
         }));
         if let Some(ev) = next(&pz, &mut problem) {
             arrivals[1] = Some(ev);
@@ -1410,7 +1447,7 @@ fn floor<H: Harness>() -> Result<(), String> {
         // and completes while the other three are held.
         w3 = Some(spawn_as(&pz, "W3", {
             let pool = Arc::clone(&pool);
-            move || first_touch(&pool, mapleaf(4), 0)
+            move || wg_first_touch(&pool, mapleaf(4), 0)
         }));
         if let Some(ev) = next(&pz, &mut problem) {
             arrivals[3] = Some(ev);
