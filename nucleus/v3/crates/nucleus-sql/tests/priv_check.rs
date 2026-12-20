@@ -54,13 +54,21 @@
 //! `pg/g2i.out` H15 and H06); and the equality of a GROUP BY item by position
 //! over an unknown literal, text after §3.3's resolution (follow-up C-2i-F2;
 //! PG17 `addTargetToGroupList`, code reading, not run).
+//!
+//! Card C-2j (the rest of draft 4's §5.2 pairs; a tests-only card after
+//! C-2h and C-2i): every statement of §5.2's bullets that those cards left
+//! out, as the bullets give it; the forms that never reach the check, as
+//! bind errors (D-5); and three loops built once from the double's rows: the
+//! per-member sweep over every btree or hash family member, `=` negator and
+//! procedure of §3.1's types (D-3; `s4i` SM and SP), and the per-type
+//! equality and hash families of §1.2's lists (D-4; `s4a` EQT, `s4f` P).
 
 // Test code: its helpers may unwrap and panic (PLAN-v3 §6.1).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod support;
 
-use nucleus_sql::{Privilege, privileges::check};
+use nucleus_sql::{AccessMethod, Catalog, FamilyRow, FuncRef, Privilege, privileges::check};
 use support::{DEFAULT_PATH, MemCatalog, bind, parts};
 
 /// A grant change a pair makes (card C-2b, Work 5), as the double applies it.
@@ -130,6 +138,16 @@ enum Outcome {
         code: &'static str,
         /// The message.
         message: &'static str,
+    },
+    /// Binding ends with this error, which carries a HINT: its SQLSTATE,
+    /// message and hint (card C-2j's D-5 rows: §3.5's 42883s).
+    BindErrorWithHint {
+        /// The SQLSTATE.
+        code: &'static str,
+        /// The message.
+        message: &'static str,
+        /// The HINT.
+        hint: &'static str,
     },
 }
 
@@ -488,6 +506,12 @@ const TIMESTAMP_HASH_REVOKED: &[Change] = &[revoked("timestamp_hash", &[TIMESTAM
 const INTERVAL_HASH_REVOKED: &[Change] = &[revoked("interval_hash", &[INTERVAL])];
 const UUID_HASH_REVOKED: &[Change] = &[revoked("uuid_hash", &[UUID])];
 const JSONB_HASH_REVOKED: &[Change] = &[revoked("jsonb_hash", &[JSONB])];
+/// The hints PG17 gives with §3.5's errors (card C-2j's D-5 rows).
+const NO_OPERATOR_HINT: &str = "No operator matches the given name and argument types. You might need to add explicit type casts.";
+const NO_FUNCTION_HINT: &str = "No function matches the given name and argument types. You might need to add explicit type casts.";
+
+/// EXECUTE on `hash_array(anyarray)` revoked from PUBLIC.
+const HASH_ARRAY_REVOKED: &[Change] = &[revoked("hash_array", &[ANYARRAY])];
 
 /// K03: EXECUTE on `int48lt(int4, int8)` revoked from PUBLIC, and SELECT on
 /// `ca (i)` revoked from `r2`.
@@ -522,6 +546,15 @@ macro_rules! nine {
     };
 }
 
+/// A constant `k` eight times, comma-separated, as a string literal.
+macro_rules! eight {
+    ($k:literal) => {
+        concat!(
+            $k, ", ", $k, ", ", $k, ", ", $k, ", ", $k, ", ", $k, ", ", $k, ", ", $k
+        )
+    };
+}
+
 /// Run one pair: `Err` says how its outcome differs from the pair's.
 fn run_case(case: &Case) -> Result<(), String> {
     let mut c = MemCatalog::new();
@@ -533,6 +566,29 @@ fn run_case(case: &Case) -> Result<(), String> {
     match (bind(&c, bind_role, DEFAULT_PATH, case.sql), &case.expected) {
         (Err(error), Outcome::BindError { code, message }) => {
             let want = (code.to_string(), message.to_string(), None, None);
+            if parts(&error) == want {
+                Ok(())
+            } else {
+                Err(format!(
+                    "{pair} as {bind_role}: expected {want:?}, binding failed with {:?}",
+                    parts(&error)
+                ))
+            }
+        }
+        (
+            Err(error),
+            Outcome::BindErrorWithHint {
+                code,
+                message,
+                hint,
+            },
+        ) => {
+            let want = (
+                code.to_string(),
+                message.to_string(),
+                None,
+                Some(hint.to_string()),
+            );
             if parts(&error) == want {
                 Ok(())
             } else {
@@ -578,11 +634,466 @@ fn run_case(case: &Case) -> Result<(), String> {
     }
 }
 
+// Card C-2j (the rest of draft 4's §5.2 pairs; a tests-only card after
+// C-2h and C-2i): the loops. Each table is built once, at the start of
+// `t_priv_check`, from the double's rows: to rebuild the catalog per
+// statement is C-2g's 934 s, and the rows are the same for every pair. A
+// built statement, tag or name is leaked for the test's run, since `Case`
+// borrows `&'static str`.
+
+/// A built pair: `r2` with EXECUTE on `function` revoked from PUBLIC, denied
+/// that function.
+fn built(tag: String, sql: String, function: &FuncRef, args: &[u32]) -> Case {
+    let name: &'static str = function.name.clone().leak();
+    let args: &'static [u32] = args.to_vec().leak();
+    Case {
+        pair: tag.leak(),
+        bind_role: "r2",
+        check_role: None,
+        sql: sql.leak(),
+        before: vec![revoked(name, args)].leak(),
+        after: NO_CHANGE,
+        expected: Outcome::Denied("function", name),
+    }
+}
+
+/// The function's row in the double: its argument types.
+fn args_of(catalog: &MemCatalog, function: &FuncRef) -> Vec<u32> {
+    let row = catalog
+        .function_by_id(function.id.0)
+        .unwrap_or_else(|| panic!("no function row for {}", function.name));
+    row.args.clone()
+}
+
+/// The types of the per-member sweep (card C-2j, D-3; §5.2's per-member
+/// sentence): §3.1's 17 scalar types and `anyarray`, each with the spelling
+/// of §3.1's first column (`anyarray` as `int4[]`) and the constant `k` the
+/// card names.
+const SWEEP_TYPES: [(u32, &str, &str); 18] = [
+    (BOOL, "bool", "true"),
+    (INT2, "int2", "1"),
+    (INT4, "int4", "1"),
+    (INT8, "int8", "1"),
+    (FLOAT4, "float4", "1.5"),
+    (FLOAT8, "float8", "1.5"),
+    (NUMERIC, "numeric", "1.5"),
+    (TEXT, "text", "x"),
+    (1043, "varchar", "x"),
+    (BYTEA, "bytea", "\\x01"),
+    (1082, "date", "2020-01-01"),
+    (TIME, "time", "10:00"),
+    (TIMESTAMP, "timestamp", "2020-01-01 10:00:00"),
+    (1184, "timestamptz", "2020-01-01 10:00:00+00"),
+    (INTERVAL, "interval", "1 day"),
+    (UUID, "uuid", "00000000-0000-0000-0000-000000000000"),
+    (JSONB, "jsonb", "{\"a\":1}"),
+    (ANYARRAY, "int4[]", "{1}"),
+];
+
+/// `text_pattern_ops`, the btree family whose members are named `~<~` and
+/// its kin (PG17's `pg_opfamily` oid; §1.2).
+const TEXT_PATTERN_OPS: u64 = 2095;
+
+/// The operator of a member by its strategy (§1.2): a btree family's `<`,
+/// `<=`, `=`, `>=` and `>`, `text_pattern_ops`'s `~<~`, `~<=~`, `=`,
+/// `~>=~` and `~>~`; a hash family's one member is `=`.
+fn member_operator(family: &FamilyRow, strategy: u8) -> &'static str {
+    if family.method == AccessMethod::Hash {
+        return "=";
+    }
+    match (family.id.0 == TEXT_PATTERN_OPS, strategy) {
+        (false, 1) => "<",
+        (false, 2) => "<=",
+        (false, 3) => "=",
+        (false, 4) => ">=",
+        (false, 5) => ">",
+        (true, 1) => "~<~",
+        (true, 2) => "~<=~",
+        (true, 3) => "=",
+        (true, 4) => "~>=~",
+        (true, 5) => "~>~",
+        (_, other) => panic!("family {} has a member of strategy {other}", family.id.0),
+    }
+}
+
+/// The negator of the operator, as PG17's `pg_operator` pairs them (§1.2).
+fn negated(operator: &str) -> &'static str {
+    match operator {
+        "<" => ">=",
+        "<=" => ">",
+        "=" => "<>",
+        ">=" => "<",
+        ">" => "<=",
+        "~<~" => "~>=~",
+        "~<=~" => "~>~",
+        "~>~" => "~<=~",
+        "~>=~" => "~<~",
+        other => panic!("no negator for {other}"),
+    }
+}
+
+/// What the per-member sweep made (card C-2j, Work 4).
+struct Sweep {
+    /// The statements that reach the check: one per member, per `=` member's
+    /// negator and per procedure, each denied the function revoked.
+    cases: Vec<Case>,
+    /// The member rows of the double the sweep met.
+    members: usize,
+    /// The `=` members among them that have a negator.
+    negators: usize,
+    /// The procedure rows it met.
+    procedures: usize,
+    /// A statement that does not reach the check, with what the crate
+    /// answered: `(tag, statement, outcome)`. It does not bind, or it binds
+    /// to a record that does not hold the function.
+    skipped: Vec<(String, String, String)>,
+}
+
+/// The per-member sweep (card C-2j, D-3; §5.2's per-member sentence; the
+/// 17.11 record's `s4i` SM, where each is denied, and SP): for every member
+/// of a btree or hash family over every ordered pair of `SWEEP_TYPES`, with
+/// the families of §3.1's 17 array types too (`anyarray` has no
+/// `typefam` row; its pairs come through theirs), the statement
+/// `SELECT 1 FROM (SELECT 'k'::L AS x, 'k'::R AS y FROM tv OFFSET 0) s WHERE
+/// NOT (x op y)`, `op` the negator of the member, with the member's function
+/// revoked; for a `=` member with a negator, also `NOT (x = y)` with the
+/// negator's function revoked; and for every procedure of those families
+/// over those pairs, `WHERE x < y` with its function revoked (PG17 called no
+/// procedure under any shape tried, §8 O-8, so these run there).
+fn sweep_pairs(catalog: &MemCatalog) -> Sweep {
+    let mut sweep = Sweep {
+        cases: Vec::new(),
+        members: 0,
+        negators: 0,
+        procedures: 0,
+        skipped: Vec::new(),
+    };
+    // The families of the 18 types and of their arrays, each once, btree
+    // before hash: the order `record` closes them in.
+    let mut families: Vec<FamilyRow> = Vec::new();
+    let mut types: Vec<u32> = SWEEP_TYPES.iter().map(|(oid, _, _)| *oid).collect();
+    for oid in types.clone() {
+        if let Some(row) = catalog.type_of(oid)
+            && row.array_oid != 0
+        {
+            types.push(row.array_oid);
+        }
+    }
+    for oid in &types {
+        let mut rows = catalog.type_families(*oid);
+        rows.sort_by_key(|family| family.method == AccessMethod::Hash);
+        for row in rows {
+            if !families.iter().any(|family| family.id == row.id) {
+                families.push(row);
+            }
+        }
+    }
+    let pairs: Vec<(u32, u32)> = SWEEP_TYPES
+        .iter()
+        .flat_map(|(left, _, _)| SWEEP_TYPES.iter().map(move |(right, _, _)| (*left, *right)))
+        .collect();
+    for family in &families {
+        let equality = match family.method {
+            AccessMethod::Btree => 3,
+            AccessMethod::Hash => 1,
+        };
+        for (left, right) in &pairs {
+            let spell = |oid| SWEEP_TYPES.iter().find(|(t, _, _)| t == oid);
+            let (Some((_, lp, lk)), Some((_, rp, rk))) = (spell(left), spell(right)) else {
+                panic!("no spelling for ({left}, {right})");
+            };
+            let tag = |what: &str, which: String| {
+                format!(
+                    "{what}: family {} over ({left}, {right}), {which}",
+                    family.id.0
+                )
+            };
+            let statement = |clause: &str| {
+                format!(
+                    "SELECT 1 FROM (SELECT '{lk}'::{lp} AS x, '{rk}'::{rp} AS y FROM tv OFFSET 0) s WHERE {clause}"
+                )
+            };
+            for member in catalog.family_operators(family.id, *left, *right) {
+                sweep.members += 1;
+                let operator = member_operator(family, member.strategy);
+                let negator = negated(operator);
+                sweep.reach(
+                    catalog,
+                    tag("member", format!("strategy {}", member.strategy)),
+                    statement(&format!("NOT (x {negator} y)")),
+                    &member.function,
+                );
+                if member.strategy == equality
+                    && let Some(negator) = &member.negator
+                {
+                    sweep.negators += 1;
+                    sweep.reach(
+                        catalog,
+                        tag("negator", format!("the = member's (strategy {equality})")),
+                        statement("NOT (x = y)"),
+                        negator,
+                    );
+                }
+            }
+            for procedure in catalog.family_procs(family.id, *left, *right) {
+                sweep.procedures += 1;
+                sweep.reach(
+                    catalog,
+                    tag("procedure", format!("number {}", procedure.number)),
+                    statement("x < y"),
+                    &procedure.function,
+                );
+            }
+        }
+    }
+    sweep
+}
+
+impl Sweep {
+    /// One statement of the sweep, bound once: a row when the check can deny
+    /// the function, a named skip when it cannot.
+    fn reach(&mut self, catalog: &MemCatalog, tag: String, sql: String, function: &FuncRef) {
+        let args = args_of(catalog, function);
+        let reached = match bind(catalog, "r2", DEFAULT_PATH, &sql) {
+            Err(error) => {
+                let (code, message, ..) = parts(&error);
+                Err(format!("{code} {message}"))
+            }
+            Ok(statement) => {
+                if statement
+                    .privileges
+                    .functions
+                    .iter()
+                    .any(|f| f.id == function.id)
+                {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "binds, but its record does not hold {}",
+                        function.name
+                    ))
+                }
+            }
+        };
+        match reached {
+            Ok(()) => self.cases.push(built(tag, sql, function, &args)),
+            Err(error) => self.skipped.push((tag, sql, error)),
+        }
+    }
+}
+
+/// The statements of the sweep that do not reach the check, in the sweep's
+/// order (card C-2j, D-3 and T-1): the members and procedures over
+/// `anyarray`, whose operators are polymorphic and dropped (§8 O-3), and the
+/// four `in_range` procedures whose pair has no `x < y`: three between a
+/// date type and interval, and time against interval, which converts to
+/// interval (§3.4) so that `interval_ops` alone closes.
+const SWEEP_SKIPS: [(&str, &str, &str); 15] = [
+    (
+        "procedure: family 434 over (1082, 1186), number 3",
+        "SELECT 1 FROM (SELECT '2020-01-01'::date AS x, '1 day'::interval AS y FROM tv OFFSET 0) s WHERE x < y",
+        "42883 operator does not exist: date < interval",
+    ),
+    (
+        "procedure: family 434 over (1114, 1186), number 3",
+        "SELECT 1 FROM (SELECT '2020-01-01 10:00:00'::timestamp AS x, '1 day'::interval AS y FROM tv OFFSET 0) s WHERE x < y",
+        "42883 operator does not exist: timestamp without time zone < interval",
+    ),
+    (
+        "procedure: family 434 over (1184, 1186), number 3",
+        "SELECT 1 FROM (SELECT '2020-01-01 10:00:00+00'::timestamptz AS x, '1 day'::interval AS y FROM tv OFFSET 0) s WHERE x < y",
+        "42883 operator does not exist: timestamp with time zone < interval",
+    ),
+    (
+        "procedure: family 1996 over (1083, 1186), number 3",
+        "SELECT 1 FROM (SELECT '10:00'::time AS x, '1 day'::interval AS y FROM tv OFFSET 0) s WHERE x < y",
+        "binds, but its record does not hold in_range",
+    ),
+    (
+        "member: family 397 over (2277, 2277), strategy 1",
+        "SELECT 1 FROM (SELECT '{1}'::int4[] AS x, '{1}'::int4[] AS y FROM tv OFFSET 0) s WHERE NOT (x >= y)",
+        "42883 operator does not exist: integer[] >= integer[]",
+    ),
+    (
+        "member: family 397 over (2277, 2277), strategy 2",
+        "SELECT 1 FROM (SELECT '{1}'::int4[] AS x, '{1}'::int4[] AS y FROM tv OFFSET 0) s WHERE NOT (x > y)",
+        "42883 operator does not exist: integer[] > integer[]",
+    ),
+    (
+        "member: family 397 over (2277, 2277), strategy 3",
+        "SELECT 1 FROM (SELECT '{1}'::int4[] AS x, '{1}'::int4[] AS y FROM tv OFFSET 0) s WHERE NOT (x <> y)",
+        "42883 operator does not exist: integer[] <> integer[]",
+    ),
+    (
+        "negator: family 397 over (2277, 2277), the = member's (strategy 3)",
+        "SELECT 1 FROM (SELECT '{1}'::int4[] AS x, '{1}'::int4[] AS y FROM tv OFFSET 0) s WHERE NOT (x = y)",
+        "42883 operator does not exist: integer[] = integer[]",
+    ),
+    (
+        "member: family 397 over (2277, 2277), strategy 4",
+        "SELECT 1 FROM (SELECT '{1}'::int4[] AS x, '{1}'::int4[] AS y FROM tv OFFSET 0) s WHERE NOT (x < y)",
+        "42883 operator does not exist: integer[] < integer[]",
+    ),
+    (
+        "member: family 397 over (2277, 2277), strategy 5",
+        "SELECT 1 FROM (SELECT '{1}'::int4[] AS x, '{1}'::int4[] AS y FROM tv OFFSET 0) s WHERE NOT (x <= y)",
+        "42883 operator does not exist: integer[] <= integer[]",
+    ),
+    (
+        "procedure: family 397 over (2277, 2277), number 1",
+        "SELECT 1 FROM (SELECT '{1}'::int4[] AS x, '{1}'::int4[] AS y FROM tv OFFSET 0) s WHERE x < y",
+        "42883 operator does not exist: integer[] < integer[]",
+    ),
+    (
+        "member: family 627 over (2277, 2277), strategy 1",
+        "SELECT 1 FROM (SELECT '{1}'::int4[] AS x, '{1}'::int4[] AS y FROM tv OFFSET 0) s WHERE NOT (x <> y)",
+        "42883 operator does not exist: integer[] <> integer[]",
+    ),
+    (
+        "negator: family 627 over (2277, 2277), the = member's (strategy 1)",
+        "SELECT 1 FROM (SELECT '{1}'::int4[] AS x, '{1}'::int4[] AS y FROM tv OFFSET 0) s WHERE NOT (x = y)",
+        "42883 operator does not exist: integer[] = integer[]",
+    ),
+    (
+        "procedure: family 627 over (2277, 2277), number 1",
+        "SELECT 1 FROM (SELECT '{1}'::int4[] AS x, '{1}'::int4[] AS y FROM tv OFFSET 0) s WHERE x < y",
+        "42883 operator does not exist: integer[] < integer[]",
+    ),
+    (
+        "procedure: family 627 over (2277, 2277), number 2",
+        "SELECT 1 FROM (SELECT '{1}'::int4[] AS x, '{1}'::int4[] AS y FROM tv OFFSET 0) s WHERE x < y",
+        "42883 operator does not exist: integer[] < integer[]",
+    ),
+];
+
+/// The types of §1.2's equality and hash lists (17 scalars and two arrays),
+/// each with the constant of its statements as the 17.11 record writes it:
+/// `k_eqt` for `s4a` EQT, `k_p` for `s4f` P (bytea's differs).
+const FAMILY_TYPES: [(u32, &str, &str, &str, &str); 19] = [
+    (BOOL, "bool", "bool", "true", "true"),
+    (INT2, "int2", "int2", "1", "1"),
+    (INT4, "int4", "int4", "1", "1"),
+    (INT8, "int8", "int8", "1", "1"),
+    (FLOAT4, "float4", "float4", "1", "1"),
+    (FLOAT8, "float8", "float8", "1", "1"),
+    (NUMERIC, "numeric", "numeric", "1", "1"),
+    (TEXT, "text", "text", "x", "x"),
+    (1043, "varchar", "varchar", "x", "x"),
+    (BYTEA, "bytea", "bytea", "x", "\\x01"),
+    (1082, "date", "date", "2020-01-01", "2020-01-01"),
+    (TIME, "time", "time", "10:00", "10:00"),
+    (
+        TIMESTAMP,
+        "timestamp",
+        "timestamp",
+        "2020-01-01",
+        "2020-01-01",
+    ),
+    (
+        1184,
+        "timestamptz",
+        "timestamptz",
+        "2020-01-01",
+        "2020-01-01",
+    ),
+    (INTERVAL, "interval", "interval", "1 day", "1 day"),
+    (
+        UUID,
+        "uuid",
+        "uuid",
+        "00000000-0000-0000-0000-000000000000",
+        "00000000-0000-0000-0000-000000000000",
+    ),
+    (JSONB, "jsonb", "jsonb", "1", "1"),
+    (1007, "int4[]", "int4[]", "{1}", "{1}"),
+    (1009, "text[]", "text[]", "{x}", "{x}"),
+];
+
+/// The per-type equality family (§5.2's equality bullet; card C-2j, D-4;
+/// `s4a` EQT): for each of the 19 types, with its equality function revoked,
+/// `SELECT DISTINCT x FROM (SELECT 'k'::T AS x FROM tv OFFSET 0) s`, the
+/// same `GROUP BY x` and `UNION` are denied that function, as 17.11 denies
+/// them (`array_eq` for the arrays).
+fn equality_family(catalog: &MemCatalog) -> Vec<Case> {
+    let mut cases = Vec::new();
+    for (oid, name, spelling, k, _) in FAMILY_TYPES {
+        let equality = catalog
+            .type_of(oid)
+            .and_then(|row| row.equality)
+            .unwrap_or_else(|| panic!("no equality function for {name}"));
+        let args = args_of(catalog, &equality);
+        for (what, sql) in [
+            (
+                "DISTINCT",
+                format!(
+                    "SELECT DISTINCT x FROM (SELECT '{k}'::{spelling} AS x FROM tv OFFSET 0) s"
+                ),
+            ),
+            (
+                "GROUP BY",
+                format!(
+                    "SELECT x FROM (SELECT '{k}'::{spelling} AS x FROM tv OFFSET 0) s GROUP BY x"
+                ),
+            ),
+            (
+                "UNION",
+                format!(
+                    "SELECT x FROM (SELECT '{k}'::{spelling} AS x FROM tv OFFSET 0) s UNION SELECT x FROM (SELECT '{k}'::{spelling} AS x FROM tv OFFSET 0) s2"
+                ),
+            ),
+        ] {
+            cases.push(built(format!("EQT {name} {what}"), sql, &equality, &args));
+        }
+    }
+    cases
+}
+
+/// The per-type hash family (§5.2's hash bullet; card C-2j, D-4; `s4f` P01
+/// to P17): for each scalar type, with its default hash function revoked, an
+/// IN list of nine constants of the type over a column of the type is denied
+/// that function, as 17.11 denies it; one of eight is denied here too, where
+/// 17.11 runs it: the closure holds the hash function (§8 O-8, stricter). The
+/// arrays' lists (P18, P19) do not bind: they are the D-5 rows of `t_priv_check`.
+fn hash_family(catalog: &MemCatalog) -> Vec<Case> {
+    let mut cases = Vec::new();
+    for (index, (oid, name, spelling, _, k)) in FAMILY_TYPES.iter().enumerate().take(17) {
+        let hash = catalog
+            .type_of(*oid)
+            .and_then(|row| row.hash)
+            .unwrap_or_else(|| panic!("no hash function for {name}"));
+        let args = args_of(catalog, &hash);
+        // The record writes bool bare: `true::bool` and the elements `true`.
+        let column = if *oid == BOOL {
+            "true::bool".to_owned()
+        } else {
+            format!("'{k}'::{spelling}")
+        };
+        let element = if *oid == BOOL {
+            "true".to_owned()
+        } else {
+            format!("'{k}'")
+        };
+        for (letter, count) in [('a', 9), ('b', 8)] {
+            let list = vec![element.as_str(); count].join(", ");
+            let sql = format!(
+                "SELECT 1 FROM (SELECT {column} AS x FROM tv OFFSET 0) s WHERE x IN ({list})"
+            );
+            cases.push(built(
+                format!("P{index:02}{letter} {name}, {count} elements"),
+                sql,
+                &hash,
+                &args,
+            ));
+        }
+    }
+    cases
+}
+
 /// `t_priv_check`: every pair of §5.2 and §5.3.
 #[test]
 fn t_priv_check() {
     let runs = Outcome::Runs;
-    let cases: Vec<Case> = [
+    let mut cases: Vec<Case> = [
         // §5.2, as `r1`.
         case("SELECT * FROM t", "r1", "SELECT * FROM t", Outcome::Denied("table", "t")),
         case("SELECT a FROM pt", "r1", "SELECT a FROM pt", runs),
@@ -3476,8 +3987,671 @@ fn t_priv_check() {
                 denied("function", "varchar"),
             )
         },
+        // Card C-2j (the rest of draft 4's §5.2 pairs; a tests-only card after
+        // C-2h and C-2i): the statements of the bullets that C-2h and C-2i
+        // left out, each under the bullet's role and revokes; the per-type
+        // families and the per-member sweep are the loops below (D-3, D-4).
+        //
+        // §5.2's aggregate bullet and hash bullet name forms that never
+        // reach the check (card C-2j, D-5): §4 refuses them or §3.5 drops
+        // their candidates, so binding fails. Each row is the crate's outcome;
+        // 17.11's is the comment's (`s4c` A06, A21, A24 and F01 to F07,
+        // `s4f` P18 and P19, T23, T24; `s4g` G04). The card's ESCALATE lists
+        // those whose 17.11 outcome is a denial.
+        Case {
+            before: TEXTEQ_REVOKED,
+            ..case(
+                "aggregate DISTINCT with ORDER BY (A06: 17.11 denies texteq)",
+                "r2",
+                "SELECT string_agg(DISTINCT v, ',' ORDER BY v) FROM tv",
+                Outcome::BindError {
+                    code: "0A000",
+                    message: "not supported yet: ORDER BY in an aggregate",
+                },
+            )
+        },
+        // `array_agg` takes `anyarray`: the fixture holds no row of it, so the
+        // call is 42883 here where a held polymorphic row would be the 0A000
+        // of §3.5. A21 runs on 17.11.
+        Case {
+            before: TEXTEQ_REVOKED,
+            ..case(
+                "array_agg(DISTINCT v) (A21: 17.11 runs)",
+                "r2",
+                "SELECT array_agg(DISTINCT v) FROM tv",
+                Outcome::BindErrorWithHint {
+                    code: "42883",
+                    message: "function array_agg(character varying) does not exist",
+                    hint: NO_FUNCTION_HINT,
+                },
+            )
+        },
+        // A24 runs on 17.11.
+        Case {
+            before: TEXTEQ_REVOKED,
+            ..case(
+                "string_agg(v, ',' ORDER BY v) (A24: 17.11 runs)",
+                "r2",
+                "SELECT string_agg(v, ',' ORDER BY v) FROM tv",
+                Outcome::BindError {
+                    code: "0A000",
+                    message: "not supported yet: ORDER BY in an aggregate",
+                },
+            )
+        },
+        // The statistical aggregates over arguments that do not convert to
+        // float8: F01 to F03 are denied `float8eq` on 17.11 over a float8
+        // column and F05 to F07 run there; §6's fixture has no float8 column,
+        // so over its text column none resolves here.
+        Case {
+            before: FLOAT8EQ_REVOKED,
+            ..case(
+                "corr(DISTINCT v, v) (F01: 17.11 denies float8eq)",
+                "r2",
+                "SELECT corr(DISTINCT v, v) FROM tv",
+                Outcome::BindErrorWithHint {
+                    code: "42883",
+                    message: "function corr(character varying, character varying) does not exist",
+                    hint: NO_FUNCTION_HINT,
+                },
+            )
+        },
+        Case {
+            before: FLOAT8EQ_REVOKED,
+            ..case(
+                "covar_pop(DISTINCT v, v) (F02: 17.11 denies float8eq)",
+                "r2",
+                "SELECT covar_pop(DISTINCT v, v) FROM tv",
+                Outcome::BindErrorWithHint {
+                    code: "42883",
+                    message: "function covar_pop(character varying, character varying) does not exist",
+                    hint: NO_FUNCTION_HINT,
+                },
+            )
+        },
+        Case {
+            before: FLOAT8EQ_REVOKED,
+            ..case(
+                "regr_slope(DISTINCT v, v) (F03: 17.11 denies float8eq)",
+                "r2",
+                "SELECT regr_slope(DISTINCT v, v) FROM tv",
+                Outcome::BindErrorWithHint {
+                    code: "42883",
+                    message: "function regr_slope(character varying, character varying) does not exist",
+                    hint: NO_FUNCTION_HINT,
+                },
+            )
+        },
+        Case {
+            before: FLOAT8EQ_REVOKED,
+            ..case(
+                "corr(v, v) (F05: 17.11 runs)",
+                "r2",
+                "SELECT corr(v, v) FROM tv",
+                Outcome::BindErrorWithHint {
+                    code: "42883",
+                    message: "function corr(character varying, character varying) does not exist",
+                    hint: NO_FUNCTION_HINT,
+                },
+            )
+        },
+        Case {
+            before: FLOAT8EQ_REVOKED,
+            ..case(
+                "sum(DISTINCT v) (F06: 17.11 runs)",
+                "r2",
+                "SELECT sum(DISTINCT v) FROM tv",
+                Outcome::BindErrorWithHint {
+                    code: "42883",
+                    message: "function sum(character varying) does not exist",
+                    hint: NO_FUNCTION_HINT,
+                },
+            )
+        },
+        Case {
+            before: FLOAT8EQ_REVOKED,
+            ..case(
+                "avg(DISTINCT v) (F07: 17.11 runs)",
+                "r2",
+                "SELECT avg(DISTINCT v) FROM tv",
+                Outcome::BindErrorWithHint {
+                    code: "42883",
+                    message: "function avg(character varying) does not exist",
+                    hint: NO_FUNCTION_HINT,
+                },
+            )
+        },
+        // Three lists of §5.2's hash bullet that 17.11 denies `hashint4`: an
+        // array of arrays is outside the slice (§3.1's message), and `||` and
+        // `=` over arrays are polymorphic and dropped (§8 O-3).
+        Case {
+            before: HASHINT4_REVOKED,
+            ..case(
+                "T-7 i = ANY (ARRAY[ARRAY[…]]) (T23: 17.11 denies hashint4)",
+                "r2",
+                "SELECT 1 FROM tv WHERE i = ANY (ARRAY[ARRAY[1, 2, 3], ARRAY[4, 5, 6], ARRAY[7, 8, 9]])",
+                Outcome::BindError {
+                    code: "0A000",
+                    message: "not supported yet: integer[][]",
+                },
+            )
+        },
+        Case {
+            before: HASHINT4_REVOKED,
+            ..case(
+                "T-7 i = ANY (ARRAY[…] || ARRAY[…]) (T24: 17.11 denies hashint4)",
+                "r2",
+                "SELECT 1 FROM tv WHERE i = ANY (ARRAY[1, 2, 3, 4] || ARRAY[5, 6, 7, 8, 9])",
+                Outcome::BindErrorWithHint {
+                    code: "42883",
+                    message: "operator does not exist: integer[] || integer[]",
+                    hint: NO_OPERATOR_HINT,
+                },
+            )
+        },
+        Case {
+            before: HASHINT4_REVOKED,
+            ..case(
+                "T-7 a USING merged column of arrays (G04: 17.11 denies hashint4)",
+                "r2",
+                "SELECT 1 FROM tv, (SELECT ARRAY[1, 2, 3, 4, 5, 6, 7, 8, 9] AS arr) s JOIN (SELECT ARRAY[1, 2, 3, 4, 5, 6, 7, 8, 9] AS arr) s2 USING (arr) WHERE i = ANY (arr)",
+                Outcome::BindErrorWithHint {
+                    code: "42883",
+                    message: "operator does not exist: integer[] = integer[]",
+                    hint: NO_OPERATOR_HINT,
+                },
+            )
+        },
+        // The arrays' IN lists (P18, P19): 17.11 runs the nine-element lists
+        // and the eight-element ones with `hash_array` revoked, and §5.2 says
+        // they fail here, the closure recording `hash_array`. They do not
+        // bind: `array_eq` is polymorphic and dropped (§8 O-3), so the list's
+        // comparison has no operator.
+        Case {
+            before: HASH_ARRAY_REVOKED,
+            ..case(
+                "P18a int4[], 9 elements (17.11 runs)",
+                "r2",
+                concat!(
+                    "SELECT 1 FROM (SELECT '{1}'::int4[] AS x FROM tv OFFSET 0) s WHERE x IN (",
+                    nine!("'{1}'"),
+                    ")"
+                ),
+                Outcome::BindErrorWithHint {
+                    code: "42883",
+                    message: "operator does not exist: integer[] = unknown",
+                    hint: NO_OPERATOR_HINT,
+                },
+            )
+        },
+        Case {
+            before: HASH_ARRAY_REVOKED,
+            ..case(
+                "P18b int4[], 8 elements (17.11 runs)",
+                "r2",
+                concat!(
+                    "SELECT 1 FROM (SELECT '{1}'::int4[] AS x FROM tv OFFSET 0) s WHERE x IN (",
+                    eight!("'{1}'"),
+                    ")"
+                ),
+                Outcome::BindErrorWithHint {
+                    code: "42883",
+                    message: "operator does not exist: integer[] = unknown",
+                    hint: NO_OPERATOR_HINT,
+                },
+            )
+        },
+        Case {
+            before: HASH_ARRAY_REVOKED,
+            ..case(
+                "P19a text[], 9 elements (17.11 runs)",
+                "r2",
+                concat!(
+                    "SELECT 1 FROM (SELECT '{x}'::text[] AS x FROM tv OFFSET 0) s WHERE x IN (",
+                    nine!("'{x}'"),
+                    ")"
+                ),
+                Outcome::BindErrorWithHint {
+                    code: "42883",
+                    message: "operator does not exist: text[] = unknown",
+                    hint: NO_OPERATOR_HINT,
+                },
+            )
+        },
+        Case {
+            before: HASH_ARRAY_REVOKED,
+            ..case(
+                "P19b text[], 8 elements (17.11 runs)",
+                "r2",
+                concat!(
+                    "SELECT 1 FROM (SELECT '{x}'::text[] AS x FROM tv OFFSET 0) s WHERE x IN (",
+                    eight!("'{x}'"),
+                    ")"
+                ),
+                Outcome::BindErrorWithHint {
+                    code: "42883",
+                    message: "operator does not exist: text[] = unknown",
+                    hint: NO_OPERATOR_HINT,
+                },
+            )
+        },
+        // §5.2's last bullet: §8 O-8's list, each of which runs on 17.11 with
+        // the function revoked and fails here. The tags named are the 17.11
+        // record's own: `s4a` H07; `s4c` A10, S17, S23, S30, S32, S33,
+        // S35, S37, S38; `s4d` T03, T04, T05; `s4e` E03; `s4f` N06, P18,
+        // P19, T09, T18, T23, T24, T27, T28, T32; `s4g` G04, G07 to G13,
+        // G17, G18; `C-2f-card/pg/c2f.out` U13 and `c2f2.out` E11. A row
+        // without a tag is the draft's own observation (§8 O-8's list).
+        Case {
+            before: TEXTEQ_REVOKED,
+            ..case(
+                "O-8 GROUP BY a constant (U13: 17.11 runs)",
+                "r2",
+                "SELECT 1 FROM tv GROUP BY 'x'::text",
+                denied("function", "texteq"),
+            )
+        },
+        Case {
+            before: TEXTEQ_REVOKED,
+            ..case(
+                "O-8 GROUP BY i, a constant (H07: 17.11 runs)",
+                "r2",
+                "SELECT 1 FROM tv GROUP BY i, 'x'::text",
+                denied("function", "texteq"),
+            )
+        },
+        Case {
+            before: TEXTEQ_REVOKED,
+            ..case(
+                "O-8 DISTINCT a constant (E11: 17.11 runs)",
+                "r2",
+                "SELECT DISTINCT 'x'::text FROM tv",
+                denied("function", "texteq"),
+            )
+        },
+        // A10: an aggregate's DISTINCT in an output the outer query does not read.
+        Case {
+            before: TEXTEQ_REVOKED,
+            ..case(
+                "O-8 an aggregate's DISTINCT in an unread output (A10: 17.11 runs)",
+                "r2",
+                "SELECT 1 FROM (SELECT string_agg(DISTINCT v, ',') AS s FROM tv) s",
+                denied("function", "texteq"),
+            )
+        },
+        Case {
+            before: VARCHAR_REVOKED,
+            ..case(
+                "O-8 a coercion to a looser typmod, v::varchar(5) (17.11 runs)",
+                "r2",
+                "SELECT v::varchar(5) FROM tv",
+                denied("function", "varchar"),
+            )
+        },
+        Case {
+            before: VARCHAR_REVOKED,
+            ..case(
+                "O-8 the select list of an EXISTS subquery (17.11 runs)",
+                "r2",
+                "SELECT 1 FROM tv WHERE EXISTS (SELECT ARRAY[v]::varchar(2)[])",
+                denied("function", "varchar"),
+            )
+        },
+        // §8 O-8: a strict call over a NULL constant, which 17.11's planner
+        // folds away unchecked (card C-2f's sweep).
+        Case {
+            before: VARCHAR_REVOKED,
+            ..case(
+                "O-8 ARRAY[NULL]::varchar(2)[] (17.11 runs)",
+                "r2",
+                "SELECT ARRAY[NULL]::varchar(2)[]",
+                denied("function", "varchar"),
+            )
+        },
+        Case {
+            before: VARCHAR_REVOKED,
+            ..case(
+                "O-8 ARRAY[v, NULL::varchar]::varchar(3)[] (17.11 runs)",
+                "r2",
+                "SELECT ARRAY[v, NULL::varchar]::varchar(3)[] FROM tv",
+                denied("function", "varchar"),
+            )
+        },
+        // F1's pairs that 17.11's plan neither hashes nor makes unique (§8
+        // O-8; `s4c` S17, S33; `s4d` T04, T05; `s4e` E03): denied `int4eq`
+        // here, the closure holding it.
+        Case {
+            before: INT4EQ_REVOKED,
+            ..case(
+                "O-8 c IN (SELECT a FROM u) under WHERE false (S17: 17.11 runs)",
+                "r2",
+                "SELECT c IN (SELECT a FROM u) FROM t WHERE false",
+                denied("function", "int4eq"),
+            )
+        },
+        Case {
+            before: INT4EQ_REVOKED,
+            ..case(
+                "O-8 a correlated IN in a select list (S33: 17.11 runs)",
+                "r2",
+                "SELECT c IN (SELECT a FROM u WHERE u.d = t.b) FROM t",
+                denied("function", "int4eq"),
+            )
+        },
+        Case {
+            before: INT4EQ_REVOKED,
+            ..case(
+                "O-8 a correlated IN over text, its WHERE's int4 = int8 (E03: 17.11 runs)",
+                "r2",
+                "SELECT b IN (SELECT d FROM u WHERE u.a = t.c) FROM t",
+                denied("function", "int4eq"),
+            )
+        },
+        Case {
+            before: INT4EQ_REVOKED,
+            ..case(
+                "O-8 a correlated NOT IN (T04: 17.11 runs)",
+                "r2",
+                "SELECT 1 FROM t WHERE c NOT IN (SELECT a FROM u WHERE u.d = t.b)",
+                denied("function", "int4eq"),
+            )
+        },
+        // An anti join, which 17.11 does not hash (§8 O-8).
+        Case {
+            before: INT4EQ_REVOKED,
+            ..case(
+                "O-8 a correlated NOT EXISTS (17.11 runs)",
+                "r2",
+                "SELECT 1 FROM t WHERE NOT EXISTS (SELECT 1 FROM u WHERE u.a = t.c)",
+                denied("function", "int4eq"),
+            )
+        },
+        Case {
+            before: INT4EQ_REVOKED,
+            ..case(
+                "O-8 an EXISTS with HAVING (S23: 17.11 runs)",
+                "r2",
+                "SELECT EXISTS (SELECT 1 FROM u WHERE u.a = t.c HAVING count(*) > 0) FROM t",
+                denied("function", "int4eq"),
+            )
+        },
+        Case {
+            before: INT4EQ_REVOKED,
+            ..case(
+                "O-8 an EXISTS with HAVING in a WHERE (T05: 17.11 runs)",
+                "r2",
+                "SELECT 1 FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.a = t.c HAVING count(*) > 0)",
+                denied("function", "int4eq"),
+            )
+        },
+        // The hashed list's shapes 17.11 does not hash (`s4f` T09, T18, T27,
+        // T28, T32; `s4g` G07 to G13, G18): denied `hashint4` here.
+        Case {
+            before: HASHINT4_REVOKED,
+            ..case(
+                "O-8 an array constant of 8 (T09: 17.11 runs)",
+                "r2",
+                "SELECT 1 FROM tv WHERE i = ANY ('{1,2,3,4,5,6,7,8}'::int4[])",
+                denied("function", "hashint4"),
+            )
+        },
+        Case {
+            before: HASHINT4_REVOKED,
+            ..case(
+                "O-8 IN, 8 and a scalar subquery (T18: 17.11 runs)",
+                "r2",
+                "SELECT 1 FROM tv WHERE i IN (1, 2, 3, 4, 5, 6, 7, 8, (SELECT 9))",
+                denied("function", "hashint4"),
+            )
+        },
+        Case {
+            before: HASHINT4_REVOKED,
+            ..case(
+                "O-8 an array of a column (T32: 17.11 runs)",
+                "r2",
+                "SELECT 1 FROM tv WHERE i = ANY (ARRAY[i, i, i, i, i, i, i, i, i])",
+                denied("function", "hashint4"),
+            )
+        },
+        Case {
+            before: HASHINT4_REVOKED,
+            ..case(
+                "O-8 a constant left side (T27: 17.11 runs)",
+                "r2",
+                "SELECT 1 IN (1, 2, 3, 4, 5, 6, 7, 8, 9)",
+                denied("function", "hashint4"),
+            )
+        },
+        Case {
+            before: HASHINT4_REVOKED,
+            ..case(
+                "O-8 a qual folded to false (T28: 17.11 runs)",
+                "r2",
+                "SELECT 1 FROM tv WHERE false AND i IN (1, 2, 3, 4, 5, 6, 7, 8, 9)",
+                denied("function", "hashint4"),
+            )
+        },
+        Case {
+            before: HASHINT4_REVOKED,
+            ..case(
+                "O-8 a subquery kept by OFFSET 0 (G08: 17.11 runs)",
+                "r2",
+                "SELECT 1 FROM tv, (SELECT ARRAY[1, 2, 3, 4, 5, 6, 7, 8, 9] AS arr OFFSET 0) s WHERE i = ANY (s.arr)",
+                denied("function", "hashint4"),
+            )
+        },
+        Case {
+            before: HASHINT4_REVOKED,
+            ..case(
+                "O-8 a subquery with LIMIT 1 (G07: 17.11 runs)",
+                "r2",
+                "SELECT 1 FROM tv, (SELECT ARRAY[1, 2, 3, 4, 5, 6, 7, 8, 9] AS arr LIMIT 1) s WHERE i = ANY (s.arr)",
+                denied("function", "hashint4"),
+            )
+        },
+        Case {
+            before: HASHINT4_REVOKED,
+            ..case(
+                "O-8 a DISTINCT subquery (G12: 17.11 runs)",
+                "r2",
+                "SELECT 1 FROM tv, (SELECT DISTINCT ARRAY[1, 2, 3, 4, 5, 6, 7, 8, 9] AS arr) s WHERE i = ANY (s.arr)",
+                denied("function", "hashint4"),
+            )
+        },
+        Case {
+            before: HASHINT4_REVOKED,
+            ..case(
+                "O-8 a UNION ALL subquery (G11: 17.11 runs)",
+                "r2",
+                "SELECT 1 FROM tv, (SELECT ARRAY[1, 2, 3, 4, 5, 6, 7, 8, 9] AS arr UNION ALL SELECT ARRAY[1, 2, 3, 4, 5, 6, 7, 8, 9]) s WHERE i = ANY (s.arr)",
+                denied("function", "hashint4"),
+            )
+        },
+        Case {
+            before: HASHINT4_REVOKED,
+            ..case(
+                "O-8 the nullable side of a LEFT JOIN (G09: 17.11 runs)",
+                "r2",
+                "SELECT 1 FROM tv LEFT JOIN (SELECT ARRAY[1, 2, 3, 4, 5, 6, 7, 8, 9] AS arr) s ON true WHERE i = ANY (s.arr)",
+                denied("function", "hashint4"),
+            )
+        },
+        Case {
+            before: HASHINT4_REVOKED,
+            ..case(
+                "O-8 a FULL JOIN side (G10: 17.11 runs)",
+                "r2",
+                "SELECT 1 FROM tv FULL JOIN (SELECT ARRAY[1, 2, 3, 4, 5, 6, 7, 8, 9] AS arr) s ON true WHERE i = ANY (s.arr)",
+                denied("function", "hashint4"),
+            )
+        },
+        Case {
+            before: HASHINT4_REVOKED,
+            ..case(
+                "O-8 a subquery with WHERE false (G13: 17.11 runs)",
+                "r2",
+                "SELECT 1 FROM tv, (SELECT ARRAY[1, 2, 3, 4, 5, 6, 7, 8, 9] AS arr WHERE false) s WHERE i = ANY (s.arr)",
+                denied("function", "hashint4"),
+            )
+        },
+        Case {
+            before: HASHINT4_REVOKED,
+            ..case(
+                "O-8 a scalar subquery cast (G17: 17.11 runs)",
+                "r2",
+                "SELECT 1 FROM tv WHERE i = ANY ((SELECT ARRAY[1, 2, 3, 4, 5, 6, 7, 8, 9])::int4[])",
+                denied("function", "hashint4"),
+            )
+        },
+        Case {
+            before: HASHINT4_REVOKED,
+            ..case(
+                "O-8 a typed NULL array (G18: 17.11 runs)",
+                "r2",
+                "SELECT 1 FROM tv WHERE i = ANY (NULL::int4[])",
+                denied("function", "hashint4"),
+            )
+        },
+        // The other revokes of the list (`s4c` S30, S32, S35, S38; `s4d` T03;
+        // `s4f` N06; `s4h` X02; `s4i` O8).
+        Case {
+            before: INT4NE_REVOKED,
+            ..case(
+                "O-8 NOT IN of 9, int4ne (17.11 runs)",
+                "r2",
+                "SELECT 1 FROM tv WHERE i NOT IN (1, 2, 3, 4, 5, 6, 7, 8, 9)",
+                denied("function", "int4ne"),
+            )
+        },
+        Case {
+            before: INT8EQ_REVOKED,
+            ..case(
+                "O-8 JOIN ON t.c = u.a, int8eq (17.11 runs)",
+                "r2",
+                "SELECT 1 FROM t JOIN u ON t.c = u.a",
+                denied("function", "int8eq"),
+            )
+        },
+        Case {
+            before: INT8EQ_REVOKED,
+            ..case(
+                "O-8 WHERE EXISTS (u.a = t.c), int8eq (17.11 runs)",
+                "r2",
+                "SELECT 1 FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.a = t.c)",
+                denied("function", "int8eq"),
+            )
+        },
+        Case {
+            before: INT8EQ_REVOKED,
+            ..case(
+                "O-8 c IN (SELECT a FROM u), int8eq (17.11 runs)",
+                "r2",
+                "SELECT c IN (SELECT a FROM u) FROM t",
+                denied("function", "int8eq"),
+            )
+        },
+        Case {
+            before: INT4EQ_REVOKED,
+            ..case(
+                "O-8 JOIN ON t.c = u.a, int4eq (17.11 runs)",
+                "r2",
+                "SELECT 1 FROM t JOIN u ON t.c = u.a",
+                denied("function", "int4eq"),
+            )
+        },
+        Case {
+            before: INT4EQ_REVOKED,
+            ..case(
+                "O-8 c = 1 (S30: 17.11 runs)",
+                "r2",
+                "SELECT c = 1 FROM t",
+                denied("function", "int4eq"),
+            )
+        },
+        Case {
+            before: INT4EQ_REVOKED,
+            ..case(
+                "O-8 c > ANY (SELECT a FROM u) (S32: 17.11 runs)",
+                "r2",
+                "SELECT c > ANY (SELECT a FROM u) FROM t",
+                denied("function", "int4eq"),
+            )
+        },
+        Case {
+            before: INT4EQ_REVOKED,
+            ..case(
+                "O-8 c <> ALL (SELECT a FROM u) (S37: 17.11 runs)",
+                "r2",
+                "SELECT c <> ALL (SELECT a FROM u) FROM t",
+                denied("function", "int4eq"),
+            )
+        },
+        Case {
+            before: INT4EQ_REVOKED,
+            ..case(
+                "O-8 c = ALL (SELECT a FROM u) (T03: 17.11 runs)",
+                "r2",
+                "SELECT c = ALL (SELECT a FROM u) FROM t",
+                denied("function", "int4eq"),
+            )
+        },
+        Case {
+            before: INT4EQ_REVOKED,
+            ..case(
+                "O-8 EXISTS under OR (S35: 17.11 runs)",
+                "r2",
+                "SELECT EXISTS (SELECT 1 FROM u WHERE u.a = t.c OR u.d = 'q') FROM t",
+                denied("function", "int4eq"),
+            )
+        },
+        Case {
+            before: INT4EQ_REVOKED,
+            ..case(
+                "O-8 an uncorrelated EXISTS, u.a = 5::int8 (S38: 17.11 runs)",
+                "r2",
+                "SELECT EXISTS (SELECT 1 FROM u WHERE u.a = 5::int8)",
+                denied("function", "int4eq"),
+            )
+        },
+        Case {
+            before: INT4EQ_REVOKED,
+            ..case(
+                "O-8 NOT IN of 8, int4eq (17.11 runs)",
+                "r2",
+                "SELECT 1 FROM tv WHERE i NOT IN (1, 2, 3, 4, 5, 6, 7, 8)",
+                denied("function", "int4eq"),
+            )
+        },
     ]
     .into();
+    // Card C-2j's loops (D-3, D-4): built once, from the double's rows.
+    let catalog = MemCatalog::new();
+    let sweep = sweep_pairs(&catalog);
+    // The rows of the double the sweep met: every member (186), every `=`
+    // member's negator (58) and every procedure (108) of the families over
+    // the ordered pairs. The statements that do not reach the check are the
+    // fifteen `SWEEP_SKIPS` names, and no other: a skip is never silent.
+    assert_eq!(sweep.members, 186, "member rows");
+    assert_eq!(sweep.negators, 58, "`=` members with a negator");
+    assert_eq!(sweep.procedures, 108, "procedure rows");
+    let skipped: Vec<(&str, &str, &str)> = sweep
+        .skipped
+        .iter()
+        .map(|(tag, sql, outcome)| (tag.as_str(), sql.as_str(), outcome.as_str()))
+        .collect();
+    assert_eq!(skipped, SWEEP_SKIPS);
+    assert_eq!(
+        sweep.cases.len(),
+        337,
+        "180 members, 56 negators and 101 procedures reach the check"
+    );
+    cases.extend(sweep.cases);
+    let equalities = equality_family(&catalog);
+    assert_eq!(equalities.len(), 19 * 3, "EQT rows");
+    cases.extend(equalities);
+    let hashes = hash_family(&catalog);
+    assert_eq!(hashes.len(), 17 * 2, "P rows");
+    cases.extend(hashes);
     // Every mismatch is reported, not the first alone.
     let failures: Vec<String> = cases
         .iter()
@@ -3489,5 +4663,5 @@ fn t_priv_check() {
         failures.len(),
         failures.join("\n")
     );
-    assert!(cases.len() >= 80, "{} pairs", cases.len());
+    assert!(cases.len() >= 939, "{} pairs", cases.len());
 }
