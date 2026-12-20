@@ -87,10 +87,14 @@
 //!   `V_INLINE` and an entry [`entry::validate_entry`] refuses, through
 //!   `fail_stop`, before the gate. Tests `tree_size_checks_every_page_size`
 //!   (G4-TREE-KMAX-PLUS1), `insert_validates_entries` (VALIDATE-OFF).
-//! - **L10, one mutation entry point** (§5.6: a page is marked dirty before
-//!   its first mutation): [`mutate`] marks the page at the gate's epoch and
-//!   fires `FirstMutation` once. Test `mutation_takes_current_epoch`; mutant
-//!   MUTATE-OLD-EPOCH.
+//! - **L10, one mutation entry point** (§5.6; card A-7a): a page's first
+//!   mutation in epoch `e` goes through `write_guard` — its epoch-`k`
+//!   content copied into the reserve where §5.6 "When it copies" says so, by
+//!   a draw or a claim that takes no map latch and no frame — then it is
+//!   marked dirty at `e` (§5.6, card A-7a), and `FirstMutation` fires once.
+//!   Tests `mutation_takes_current_epoch` (MUTATE-OLD-EPOCH),
+//!   `insert_after_flip_copies_the_leaf` (COPY-SKIPPED,
+//!   WRITE-GUARD-SKIP-TREE).
 
 use nucleus_env::File;
 
@@ -511,19 +515,24 @@ fn pin_mapleafs<'o, H: File, P: Primitives>(
     Ok(true)
 }
 
-/// L10, the one mutation entry point (card A-4a-C, Work 4; §5.6): mark
-/// `page` dirty at the gate's epoch `e`, so on a clean LPID page A-3c takes
-/// §4.1's pin from the MapLeaf L5 pinned (`write_guard` replaces this call at
-/// A-7a), firing `FirstMutation` if the operation has not mutated, before
-/// the caller changes the page. The header's `epoch` is the page writer's
-/// at the seal (§3.1), not this call's.
+/// L10, the one mutation entry point (card A-4a-C, Work 4; §5.6; card
+/// A-7a): `page`'s first mutation in epoch `e`, the gate's, goes through
+/// [`HeldPage::write_guard`] — its epoch-`k` content copied into the reserve
+/// where §5.6 "When it copies" says so, by a draw or a claim that takes no
+/// map latch and no ordinary frame, so on a clean LPID page A-3c still takes
+/// §4.1's pin from the MapLeaf L5 pinned — then the page is marked dirty at
+/// `e`; and `FirstMutation` fires if the operation has not mutated, once,
+/// before the caller changes the page. No new restart: a dirty page's
+/// MapLeaf pin is already held (§4.1), and a copy needs no MapLeaf
+/// (R-1-memory §4.3). The header's `epoch` is the page writer's at the seal
+/// (§3.1), not this call's.
 fn mutate<H: File, P: Primitives>(
     mutated: &mut bool,
     events: Events<'_>,
     page: &mut HeldPage<'_, H, P>,
     e: u32,
 ) -> Result<(), StoreError> {
-    page.mark_dirty(e)?;
+    page.write_guard(e)?;
     if !*mutated {
         *mutated = true;
         fire!(events, FirstMutation);

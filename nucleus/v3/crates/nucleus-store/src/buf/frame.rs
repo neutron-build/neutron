@@ -899,6 +899,22 @@ impl<'a, H: File, P: Primitives> ExclusiveGuard<'a, H, P> {
             .mark_dirty_frame(&mut self.content, self.key, self.frame, epoch)
     }
 
+    /// `write_guard` (§5.6; card A-7a): the page's mutation in epoch `e`,
+    /// the caller's gate-hold epoch, under this exclusive latch, called
+    /// before the first byte changes. Where §5.6 "When it copies" says so,
+    /// [`Pool::write_guard`] first copies the page's bytes into an
+    /// epoch-copy frame of the reserve, by a draw or a claim that blocks on
+    /// nothing and takes no map latch, and then marks the page dirty at `e`
+    /// as [`ExclusiveGuard::mark_dirty`] does ("After the call, the frame's
+    /// content epoch is `e`").
+    ///
+    /// # Errors
+    ///
+    /// As [`Pool::write_guard`]: each raised while this latch is still held.
+    pub fn write_guard(&mut self, e: u32) -> Result<(), StoreError> {
+        self.pool.write_guard(self, e)
+    }
+
     /// Record that the caller wrote these bytes, sealed, to `home.slot`
     /// (§5.2): for an LPID page it set the key's current reference to `home`
     /// first, and for a map page it keeps a pin on the frame until the
@@ -992,6 +1008,15 @@ impl<H: File, P: Primitives> HeldPage<'_, H, P> {
     /// [`StoreError::Invalid`] on a freed page.
     pub fn mark_dirty(&mut self, epoch: u32) -> Result<(), StoreError> {
         self.latch.mark_dirty(epoch)
+    }
+
+    /// As [`ExclusiveGuard::write_guard`] (§5.6; card A-7a): the tree's one
+    /// mutation entry point, `btree::mutate`, calls it.
+    ///
+    /// # Errors
+    /// As [`Pool::write_guard`].
+    pub fn write_guard(&mut self, e: u32) -> Result<(), StoreError> {
+        self.latch.write_guard(e)
     }
 }
 
