@@ -12,6 +12,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -478,6 +479,31 @@ func TestFetchTransportAndBounds(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A server that ends its response as the client gives up can make a cut-off
+// body look complete. The deadline has still passed, so it must be an error.
+func TestFetchRejectsCleanEOFAfterDeadline(t *testing.T) {
+	client := newReleaseClient(roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, ContentLength: -1, Header: http.Header{},
+			Body: io.NopCloser(eofAfter{r.Context().Done()}), Request: r}, nil
+	}), func(*url.URL) bool { return true })
+	_, err := client.fetch(context.Background(), "https://release.test/stall", io.Discard, 32, 20*time.Millisecond)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected a deadline error, got %v", err)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// eofAfter reads as an empty stream that ends once its channel closes.
+type eofAfter struct{ done <-chan struct{} }
+
+func (e eofAfter) Read([]byte) (int, error) {
+	<-e.done
+	return 0, io.EOF
 }
 
 func TestStrictArchiveExtraction(t *testing.T) {
