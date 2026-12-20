@@ -133,6 +133,28 @@ cat >"$t/bin/cargo" <<'F'
 # the names of `-- --list`) and exits FAKE_CARGO_RC. Inert unless FAKE_CARGO_OUT is set,
 # which only the LL rows do.
 [ "${1:-}" = test ] && [ -n "${FAKE_CARGO_OUT:-}" ] && { cat "$FAKE_CARGO_OUT"; exit "${FAKE_CARGO_RC:-0}"; }
+# SQL-RELBUILD-2: gate.sh's capped release build, answered with the two lines its relbuild
+# step reads. It is refused outside the cap of exactly 10485760 KiB and its 300 s timeout,
+# so every green gate in this suite shows both. FAKE_REL (rows GS33-GS39 only) scripts a
+# failure or another answer.
+if [ "${1:-}" = build ] && [[ " $* " == *" --release "* ]]; then
+  [ "$(ulimit -v)" = 10485760 ] || { echo "fake cargo: a release build under ulimit -v $(ulimit -v)"; exit 1; }
+  [[ $(tr '\0' ' ' <"/proc/$PPID/cmdline") == "timeout 300 cargo $* " ]] || { echo "fake cargo: a release build without timeout 300"; exit 1; }
+  [ "$*" = "build --release -p nucleus-sql -v" ] || { echo "fake cargo: not the release build of nucleus-sql: $*"; exit 1; }
+  lvl="-C opt-level=3" flags=""
+  case ${FAKE_REL:-} in
+    oom) echo "rustc-LLVM ERROR: out of memory" >&2; exit 101 ;;
+    error) echo "error[E0308]: mismatched types" >&2; exit 101 ;;
+    timeout) exit 124 ;;
+    level) lvl="-C opt-level=1" ;;
+    nolevel) lvl="" ;;
+    rustflags) flags=" -C opt-level=1" ;;
+  esac
+  if [ "${FAKE_REL:-}" = fresh ]; then echo "       Fresh nucleus-sql v3.0.0-dev" >&2
+  else echo "     Running \`rustc --crate-name nucleus_sql --edition=2024 crates/nucleus-sql/src/lib.rs $lvl -C embed-bitcode=no$flags\`" >&2; fi
+  [ "${FAKE_REL:-}" = unfinished ] || echo "    Finished \`release\` profile [optimized] target(s) in 3.40s" >&2
+  exit 0
+fi
 if [ "${1:-}" = fmt ] && [ -f .cargo/config.toml ] && grep -qE '^[[:space:]]*fmt[[:space:]]*=' .cargo/config.toml; then
   echo "warning: user-defined alias \`fmt\` is shadowing an external subcommand" >&2
   [ -n "${FMT_NS_MARK:-}" ] && readlink /proc/self/ns/pid >"$FMT_NS_MARK"
@@ -565,7 +587,8 @@ gs=$t/gs
 git init -q -b nucleus/v3-scaffold "$gs"
 mkdir -p "$gs/nucleus/v3/scripts" "$gs/nucleus/v3/tools" "$gs/nucleus/v3/docs" "$gs/nucleus/v3/verdicts" "$gs/nucleus/v3/spikes"
 cp "$src/scripts/gate.sh" "$src/scripts/git-env.sh" "$gs/nucleus/v3/scripts/"
-printf '#!/usr/bin/env bash\nexit 0\n' >"$gs/nucleus/v3/scripts/check-core-paths.sh"
+# The core-paths stub, the step after relbuild, prints the cap it runs under (GS32).
+printf '#!/usr/bin/env bash\necho "cap after relbuild: $(ulimit -v)"\nexit 0\n' >"$gs/nucleus/v3/scripts/check-core-paths.sh"
 # The API-surface stub answers 0 unless a row sets GS_API_RC (the lint) or
 # GS_SELF_RC (its --self-test): rows GS29 and GS30 fail one step at a time.
 printf '#!/usr/bin/env bash\n[ "${1:-}" = --self-test ] && exit "${GS_SELF_RC:-0}"\nexit "${GS_API_RC:-0}"\n' >"$gs/nucleus/v3/scripts/check-api-surface.sh"
@@ -591,7 +614,7 @@ gs_skipped() {
   local n=${1:-0} s; cat "$t/gs.out"
   [ "$(cat "$t/gs.rc")" = "$n" ] && [ "$(tail -n 1 "$t/gs.out")" = "GATE EXIT=$n" ] && grep -qxF "$GS_SKIP" "$t/gs.out" &&
     ! grep -qx 'ENF-RAN' "$t/gs.out" && ! grep -q '^STEP enforcement-tests EXIT=' "$t/gs.out" || return 1
-  for s in test clippy fmt deny wasm32 core-paths-selftest api-surface-selftest api-surface; do grep -q "^STEP $s EXIT=[0-9]*$" "$t/gs.out" || { echo "no STEP $s line"; return 1; }; done
+  for s in test clippy fmt deny wasm32 relbuild core-paths-selftest api-surface-selftest api-surface; do grep -q "^STEP $s EXIT=[0-9]*$" "$t/gs.out" || { echo "no STEP $s line"; return 1; }; done
 }
 # gs_ran WHY [ENF_RC [N]]: the suite ran (ENF-RAN, `STEP enforcement-tests
 # EXIT=ENF_RC`, default 0), no SKIPPED line, the reason line names WHY, exit N
@@ -736,6 +759,40 @@ gsrun GS_API_RC=1
 expect_ok "gate: GS29: a failing api-surface step gives STEP api-surface EXIT=1, GATE EXIT=1, exit 1" gs_api api-surface api-surface-selftest
 gsrun GS_SELF_RC=1
 expect_ok "gate: GS30: a failing api-surface-selftest step gives STEP api-surface-selftest EXIT=1, GATE EXIT=1, exit 1" gs_api api-surface-selftest api-surface
+# GS31-GS40 (card SQL-RELBUILD-2): the capped release build of nucleus-sql. The
+# step fails when the build does, whatever the reason, and when rustc did not
+# compile the crate at opt-level 3; every other step stays green, so the red is
+# its own. gs_skipped above requires its EXIT= line, so it cannot go missing.
+# gs_rel N WHY: STEP relbuild EXIT=N and GATE EXIT=N, a `relbuild: ` line holding
+# WHY, every other step EXIT=0.
+gs_rel() {
+  local n=$1 why=$2 l
+  gs_skipped "$n" && grep -qx "STEP relbuild EXIT=$n" "$t/gs.out" || return 1
+  l=$(grep '^relbuild: ' "$t/gs.out") && grep -qF -- "$why" <<<"$l" || { echo "no relbuild line with: $why"; return 1; }
+  l=$(grep '^STEP .* EXIT=[1-9]' "$t/gs.out" | grep -v '^STEP relbuild ') || true
+  [ -z "$l" ] || { echo "another step is red: $l"; return 1; }
+}
+gsrun
+expect_ok "gate: GS31: the release build runs under the cap and its timeout, at opt-level 3: STEP relbuild EXIT=0" gs_rel 0 "nucleus-sql built in release at opt-level 3 under ulimit -v 10485760"
+expect_ok "gate: GS32: the cap ends with its step: the next one runs under the caller's limit" grep -qx "cap after relbuild: $(ulimit -v)" "$t/gs.out"
+gsrun FAKE_REL=oom
+expect_ok "gate: GS33: a release build out of memory gives STEP relbuild EXIT=1, GATE EXIT=1, and says so" gs_rel 1 "FAIL (rc=101): out of memory under the 10 GiB cap"
+gsrun FAKE_REL=timeout
+expect_ok "gate: GS34: a release build that times out is red, and named a timeout, not the memory defect" gs_rel 1 "FAIL (rc=124): timed out after 300 s"
+gsrun FAKE_REL=error
+expect_ok "gate: GS35: a release build that fails for another reason is red" gs_rel 1 "FAIL (rc=101): the build failed"
+gsrun FAKE_REL=level
+expect_ok "gate: GS36: a release build at opt-level 1 (a profile override) is refused though it succeeds" gs_rel 1 "FAIL (rc=0): built at opt-level 1, not 3"
+gsrun FAKE_REL=nolevel
+expect_ok "gate: GS36: a release build with no opt-level (cargo's form of level 0) is refused" gs_rel 1 "FAIL (rc=0): built at opt-level none, not 3"
+gsrun FAKE_REL=rustflags
+expect_ok "gate: GS37: a later opt-level on rustc's line (rustflags) is the one read: refused" gs_rel 1 "FAIL (rc=0): built at opt-level 1, not 3"
+gsrun FAKE_REL=fresh
+expect_ok "gate: GS38: a build in which rustc did not run for the crate is refused" gs_rel 1 "FAIL (rc=0): rustc did not run for nucleus-sql"
+gsrun FAKE_REL=unfinished
+expect_ok "gate: GS39: a build that never reports Finished is refused" gs_rel 1 "FAIL (rc=0): cargo did not report a finished build"
+gsrun FAKE_FAIL=clean
+expect_ok "gate: GS40: a failing cargo clean is red, and nothing is built" gs_rel 1 "FAIL: cargo clean failed"
 # AS1 (card A-1a-B-F2): the lint's self-test cannot pass without a real cargo.
 # Under this suite's fake cargo nothing is built and nothing is refused, so
 # every refusal case fails and the self-test exits 1. (The gate's own
