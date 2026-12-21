@@ -2823,6 +2823,10 @@ fn t_operand_once() {
         assert_eq!(comparisons.len(), 2, "{sql}");
         assert!(is_abs(&comparisons[0].args[0]), "{sql}: the first use");
         assert!(is_operand(&comparisons[1].args[0]), "{sql}: the later use");
+        // It is of the operand's level, and so is the comparison over it.
+        assert_eq!(comparisons[0].args[0].var_level, 0, "{sql}");
+        assert_eq!(comparisons[1].args[0].var_level, 0, "{sql}");
+        assert_eq!(comparisons[1].var_level, 0, "{sql}");
         assert_eq!(s.privileges, bind(written).privileges, "{sql}: the record");
     }
     let sql = "SELECT CASE abs(a) WHEN 1 THEN 2 WHEN 3 THEN 4 END FROM t";
