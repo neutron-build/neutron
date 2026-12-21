@@ -36,8 +36,8 @@ use crate::catalog::{PgType, RelationKind};
 use crate::error::BindError;
 use crate::statement::{
     BoundQuery, BoundSelect, BoundValues, CastHead, CastMethod, Clause, CoercionContext, Expr,
-    FromItem, GroupKey, Head, Join, JoinKind, LockMode, NonBlock, OutputColumn, RowLock, RteColumn,
-    RteKind, SelectItem as BoundItem, SetExpr, SetOp, SortKey, UsingColumn, UsingCopy,
+    FromItem, GroupKey, Head, Join, JoinKind, LockMode, NonBlock, OrderKey, OutputColumn, RowLock,
+    RteColumn, RteKind, SelectItem as BoundItem, SetExpr, SetOp, SortKey, UsingColumn, UsingCopy,
 };
 use crate::types;
 
@@ -597,7 +597,7 @@ impl Binder<'_> {
                         return Err(refusal);
                     }
                     return Ok(SortKey {
-                        expr: bound,
+                        key: OrderKey::Expr(bound),
                         desc: is_desc(item),
                         nulls_first: item.options.nulls_first,
                     });
@@ -624,7 +624,7 @@ impl Binder<'_> {
             Expr::NO_LEVEL,
         );
         Ok(SortKey {
-            expr,
+            key: OrderKey::Expr(expr),
             desc: is_desc(item),
             nulls_first: item.options.nulls_first,
         })
@@ -1267,16 +1267,10 @@ impl Binder<'_> {
         let mut order_by = Vec::new();
         if let Some(items) = order_items {
             for item in items {
-                let bound = self.bind_order_by(
-                    &written,
-                    &columns,
-                    &item_names,
-                    &select_list,
-                    item,
-                    distinct,
-                )?;
+                let key =
+                    self.bind_order_by(&columns.places, &item_names, &select_list, item, distinct)?;
                 order_by.push(SortKey {
-                    expr: bound,
+                    key,
                     desc: is_desc(item),
                     nulls_first: item.options.nulls_first,
                 });
@@ -1315,7 +1309,22 @@ impl Binder<'_> {
                 self.check_ungrouped(having, level, &keys, &group_columns)?;
             }
             for key in &order_by {
-                self.check_ungrouped(&key.expr, level, &keys, &group_columns)?;
+                let expr = match &key.key {
+                    OrderKey::Expr(expr) => expr,
+                    // A reference is its select item (card C-2m), which is
+                    // the group key itself when a key refers to it too, as in
+                    // the select list above.
+                    OrderKey::SelectItem { item, .. } => {
+                        let is_key = group_by.iter().any(
+                            |key| matches!(key, GroupKey::SelectItem { item: at, .. } if at == item),
+                        );
+                        match select_list.get(*item) {
+                            Some(entry) if !is_key => &entry.expr,
+                            _ => continue,
+                        }
+                    }
+                };
+                self.check_ungrouped(expr, level, &keys, &group_columns)?;
             }
         }
         let has_aggregate = self.levels[level].has_aggregate;
@@ -1468,16 +1477,26 @@ impl Binder<'_> {
     /// a wildcard's columns counted (card C-2m);
     /// a bare name an output column's name first (the names the select list
     /// was bound with, §2.5), then an input column; anything else an
-    /// expression over the input.
+    /// expression over the input. An item that is an output column is a
+    /// reference to its select item, which the select list bound, and nothing
+    /// is bound again ([`OrderKey`]; card C-2m, D-2): `places` says where each
+    /// projection's first select item lies. A reference is in the select list
+    /// as it stands, so DISTINCT's test is an expression's alone.
     fn bind_order_by(
         &mut self,
-        written: &AstItems<'_>,
-        columns: &Places,
+        places: &[usize],
         item_names: &[Option<String>],
         select_list: &[BoundItem],
         item: &OrderByExpr,
         distinct: bool,
-    ) -> Result<Expr, BindError> {
+    ) -> Result<OrderKey, BindError> {
+        // The reference to the select item at `place`, when there is one.
+        let reference = |place: usize| {
+            select_list.get(place).map(|entry| OrderKey::SelectItem {
+                item: place,
+                ty: entry.expr.ty,
+            })
+        };
         if let Some(position) = number_position(&item.expr) {
             let position = position?;
             let place = if position >= 1 {
@@ -1485,14 +1504,9 @@ impl Binder<'_> {
             } else {
                 None
             };
-            let found = place.and_then(|place| Some((place, columns.projection_at(place)?)));
-            let Some((place, projection)) = found else {
-                return Err(BindError::OrderByPosition(position));
-            };
-            return match written[projection].0 {
-                Some(target) => self.bind_expr(target, Clause::OrderBy),
-                None => Ok(select_list[place].expr.clone()),
-            };
+            return place
+                .and_then(reference)
+                .ok_or(BindError::OrderByPosition(position));
         }
         if let AExpr::Identifier(id) = &item.expr {
             let name = crate::bind::name::identifier(id, &mut self.notices);
@@ -1505,8 +1519,8 @@ impl Binder<'_> {
                     found = Some(index);
                 }
             }
-            if let Some(target) = found.and_then(|index| written[index].0) {
-                return self.bind_expr(target, Clause::OrderBy);
+            if let Some(key) = found.and_then(|index| reference(places[index])) {
+                return Ok(key);
             }
         }
         if bare_constant(&item.expr) {
@@ -1516,7 +1530,7 @@ impl Binder<'_> {
         if distinct && !select_list.iter().any(|entry| entry.expr.same_as(&bound)) {
             return Err(BindError::DistinctOrderBy);
         }
-        Ok(bound)
+        Ok(OrderKey::Expr(bound))
     }
 
     /// One select-list or RETURNING item: an expression, or a wildcard expanded (§2.4, §2.5).

@@ -479,17 +479,19 @@ fn t_bind_names() {
         "SELECT a AS b FROM t ORDER BY b",
     )
     .unwrap();
-    let key = &s.query.as_ref().unwrap().order_by[0].expr;
-    assert!(
-        matches!(
-            &key.head,
-            Head::Column {
-                attno: 1,
-                clause: nucleus_sql::Clause::OrderBy,
-                ..
-            }
-        ),
-        "{key:?}"
+    // The key is the select item itself (card C-2m, D-2; verdict C-2i, Q6): one
+    // binding, the select list's, and none in `Clause::OrderBy`.
+    let key = &s.query.as_ref().unwrap().order_by[0].key;
+    assert_eq!(
+        key,
+        &nucleus_sql::OrderKey::SelectItem {
+            item: 0,
+            ty: nucleus_sql::PgType::bare(nucleus_sql::types::INT4),
+        }
+    );
+    assert_eq!(
+        s.column_refs(),
+        vec![(0, 1, "a".to_owned(), nucleus_sql::Clause::SelectList)]
     );
     let s = bind(
         &c,
@@ -1236,6 +1238,15 @@ fn t_order_positions() {
         (
             "SELECT *, 1 AS z FROM t ORDER BY 5",
             Expect::Err("42P10", "ORDER BY position 5 is not in select list", "", ""),
+        ),
+        // `~/.cache/nv3-review/c2i-escalate/E2.md` O9 and O10.
+        (
+            "SELECT DISTINCT (SELECT a FROM u LIMIT 1) FROM t ORDER BY 1",
+            Expect::Outputs(&[("a", I)]),
+        ),
+        (
+            "SELECT (SELECT a FROM u LIMIT 1) FROM t ORDER BY 2",
+            Expect::Err("42P10", "ORDER BY position 2 is not in select list", "", ""),
         ),
         // `g3.out` G1 and G2; `g2.out` X03 and X01.
         (

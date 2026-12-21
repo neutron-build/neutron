@@ -32,7 +32,8 @@
 //! that is a select item's expression is a reference to that item**
 //! ([`GroupKey`]), never a copy of its node (§2.6), so that a tower of
 //! nested grouped queries binds to nodes linear in its depth and every walk
-//! over it is too (card C-2l).
+//! over it is too (card C-2l). And so is an ORDER BY key that is a select
+//! item's expression ([`OrderKey`]; card C-2m).
 
 use crate::catalog::{CatalogId, PgType, RelationKind, SchemaId};
 use crate::error::Notice;
@@ -668,13 +669,45 @@ pub struct SelectItem {
 /// One ORDER BY item.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SortKey {
-    /// The expression, over the input or the select list's expression for an
-    /// output reference (§2.6).
-    pub expr: Expr,
+    /// What the key is (§2.6): a reference to a select item, or an
+    /// expression ([`OrderKey`]; card C-2m).
+    pub key: OrderKey,
     /// `DESC`.
     pub desc: bool,
     /// `NULLS FIRST` (`Some(true)`) or `NULLS LAST` (`Some(false)`).
     pub nulls_first: Option<bool>,
+}
+
+/// What one ORDER BY item sorts by (§2.6; card C-2m).
+///
+/// An item that is an output column of a SELECT, by position or by name, is
+/// that select item: the key is a reference to it, by its index in the select
+/// list, as a GROUP BY item is ([`GroupKey`]). PG17's sort clause shares the
+/// targetlist entry (`findTargetlistEntrySQL92`), so one expression is the
+/// sort key and the output column. The item is bound once, by the select list
+/// or by GROUP BY, and its column references keep the clause they were bound
+/// in; none is bound in [`Clause::OrderBy`]. A second binding instead made
+/// each level of a tower of nested ordered queries hold the level below twice
+/// (verdict C-2i, follow-up C-2i-F6). [`BoundQuery::order_key`] gives a key's
+/// expression.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OrderKey {
+    /// The select item at `item` of the SELECT's select list: every walk
+    /// visits it there, and not here. `ty` is the type of the item's
+    /// expression as the select list bound it, the type the level sorts by.
+    /// It is kept because an INSERT coerces its query's outputs to the target
+    /// columns after they are bound (§3.8), and the level still sorts by the
+    /// expression as bound, as [`GroupKey::SelectItem`]'s does.
+    SelectItem {
+        /// The select item's index.
+        item: usize,
+        /// The type of the item's expression as the select list bound it.
+        ty: PgType,
+    },
+    /// An expression of ORDER BY's own: over the input, even where it equals
+    /// a select item (§2.6), or over the output columns of a body that is not
+    /// one SELECT.
+    Expr(Expr),
 }
 
 /// A row-locking clause's lock on one relation (§4).
@@ -1025,14 +1058,32 @@ impl BoundQuery {
     pub fn outputs(&self) -> &[OutputColumn] {
         &self.outputs
     }
+
+    /// The expression of an ORDER BY key of this query (card C-2m): the
+    /// key's own, or for a reference its select item's, which stands in the
+    /// one SELECT the body is. `None` for a reference past the select list or
+    /// over a body that is not one SELECT, which no bound statement holds.
+    pub fn order_key<'a>(&'a self, key: &'a OrderKey) -> Option<&'a Expr> {
+        match key {
+            OrderKey::Expr(expr) => Some(expr),
+            OrderKey::SelectItem { item, .. } => match &self.body {
+                SetExpr::Select(select) => select.select_list.get(*item).map(|item| &item.expr),
+                SetExpr::Values(_) | SetExpr::Query(_) | SetExpr::SetOperation { .. } => None,
+            },
+        }
+    }
 }
 
 /// Push every expression root that is directly in a query (not in a
-/// subquery of an expression: the visitor descends into those).
+/// subquery of an expression: the visitor descends into those). An ORDER BY
+/// key that refers to a select item is no root: the item is one already, in
+/// the body (card C-2m).
 pub(crate) fn push_query_roots<'a>(query: &'a BoundQuery, roots: &mut Vec<&'a Expr>) {
     push_set_roots(&query.body, roots);
     for key in &query.order_by {
-        roots.push(&key.expr);
+        if let OrderKey::Expr(expr) = &key.key {
+            roots.push(expr);
+        }
     }
     if let Some(limit) = &query.limit {
         roots.push(limit);
@@ -1075,7 +1126,8 @@ pub(crate) enum SelectRoot {
     Having,
     /// A select-list item that no GROUP BY item refers to.
     Item,
-    /// An ORDER BY item of the level.
+    /// An ORDER BY item of the level that is an expression, no select item
+    /// (card C-2m).
     OrderKey,
     /// A join's ON condition.
     JoinOn,
@@ -1113,8 +1165,10 @@ impl BoundSelect {
 /// Visit every expression root that is directly in a SELECT (not in a
 /// subquery of an expression: the visitor descends into those), each once,
 /// in the order the walks make: WHERE, GROUP BY, HAVING, the select list,
-/// the level's ORDER BY, then each join's ON condition and USING
-/// comparisons. A select item a GROUP BY item refers to
+/// the level's ORDER BY items that are expressions, then each join's ON
+/// condition and USING comparisons. An ORDER BY item that refers to a select
+/// item is visited as that item alone (card C-2m). A select item a GROUP BY
+/// item refers to
 /// ([`GroupKey::SelectItem`]) is one expression, the group key: it is
 /// visited once, at the group key's place, where the binder bound it (at the
 /// first key that names it, when two do), and not again as a select-list
@@ -1155,7 +1209,9 @@ pub(crate) fn for_each_select_root<'a>(
         }
     }
     for key in &select.order_by {
-        f(SelectRoot::OrderKey, &key.expr);
+        if let OrderKey::Expr(expr) = &key.key {
+            f(SelectRoot::OrderKey, expr);
+        }
     }
     for item in &select.from {
         for join in &item.joins {

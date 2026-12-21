@@ -1589,11 +1589,11 @@ fn t_bind_surface() {
         assert_eq!(query.order_by.len(), 1, "e72: one sort key");
         assert!(
             !matches!(
-                query.order_by[0].expr.head,
+                order_expr(&query.order_by[0].key).head,
                 nucleus_sql::Head::Column { .. }
             ),
             "e72: the key is an expression, found {:?}",
-            query.order_by[0].expr.head
+            order_expr(&query.order_by[0].key).head
         );
     }
     // NIT-5's USAGE pair (17.11, `g2e2.out` U1): as `r1`, which holds no USAGE
@@ -1679,11 +1679,11 @@ fn t_bind_surface() {
         assert!(query.order_by[0].desc, "F03: descending");
         assert!(
             !matches!(
-                query.order_by[0].expr.head,
+                order_expr(&query.order_by[0].key).head,
                 nucleus_sql::Head::Column { .. }
             ),
             "F03: the key is an expression, found {:?}",
-            query.order_by[0].expr.head
+            order_expr(&query.order_by[0].key).head
         );
         assert!(query.limit.is_some(), "F03: the limit");
         // F08: the OFFSET bound.
@@ -1829,11 +1829,11 @@ fn t_bind_surface() {
         assert_eq!(keys.len(), 1, "{sql}: one sort key");
         assert!(
             matches!(
-                &keys[0].expr.head,
+                &order_expr(&keys[0].key).head,
                 nucleus_sql::Head::Column { rte, .. } if *rte == usize::MAX
             ),
             "{sql}: the key is the output column's, found {:?}",
-            keys[0].expr.head
+            order_expr(&keys[0].key).head
         );
         if sql.starts_with("VALUES") {
             assert!(
@@ -2582,6 +2582,15 @@ fn node_towers() {
     }
 }
 
+/// The expression of a sort key that is one, no reference to a select item
+/// (card C-2m): each key of a VALUES list and of a set operation is.
+fn order_expr(key: &nucleus_sql::OrderKey) -> &nucleus_sql::Expr {
+    match key {
+        nucleus_sql::OrderKey::Expr(expr) => expr,
+        nucleus_sql::OrderKey::SelectItem { .. } => panic!("a reference: {key:?}"),
+    }
+}
+
 /// The one SELECT of a statement's query.
 fn one_select(statement: &nucleus_sql::BoundStatement) -> &nucleus_sql::BoundSelect {
     match statement.query.as_ref().map(|query| &query.body) {
@@ -2597,7 +2606,7 @@ fn one_select(statement: &nucleus_sql::BoundStatement) -> &nucleus_sql::BoundSel
 /// columns counted, bound once and referred to.
 #[test]
 fn t_order_reference() {
-    use nucleus_sql::{Clause, GroupKey, Head, PgType, types};
+    use nucleus_sql::{Clause, GroupKey, Head, OrderKey, PgType, types};
     let c = MemCatalog::new();
     let bind = |sql: &str| {
         support::bind(&c, "postgres", DEFAULT_PATH, sql)
@@ -2653,5 +2662,108 @@ fn t_order_reference() {
             read(2, "b", Clause::SelectList),
             read(3, "c", Clause::SelectList),
         ]
+    );
+
+    // ORDER BY: a position and an output column's name are the select item,
+    // by reference, at its place in the select list (card C-2m, D-2).
+    let text = PgType::bare(types::TEXT);
+    let key = |s: &nucleus_sql::BoundStatement| {
+        let keys = &s.query.as_ref().unwrap().order_by;
+        assert_eq!(keys.len(), 1, "one sort key");
+        keys[0].key.clone()
+    };
+    for (sql, item, ty) in [
+        // The wildcard's three columns shift the place.
+        ("SELECT *, a AS x FROM t ORDER BY 2", 1usize, text),
+        ("SELECT *, a AS x FROM t ORDER BY x", 3, int4),
+        ("SELECT *, -a AS x FROM t ORDER BY 4", 3, int4),
+        // The first place and the last of a list that ends in a wildcard.
+        ("SELECT a + 1 AS x, t.* FROM t ORDER BY 1", 0, int4),
+        ("SELECT a + 1 AS x, t.* FROM t ORDER BY 3", 2, text),
+        (
+            "SELECT a + 1 AS x, t.* FROM t ORDER BY 4",
+            3,
+            PgType::bare(types::INT8),
+        ),
+        // The item a group key refers to.
+        ("SELECT a AS x FROM t GROUP BY x ORDER BY 1", 0, int4),
+    ] {
+        assert_eq!(key(&bind(sql)), OrderKey::SelectItem { item, ty }, "{sql}");
+    }
+    run(
+        &c,
+        "postgres",
+        DEFAULT_PATH,
+        "SELECT a AS x FROM t GROUP BY b ORDER BY 1",
+        Expect::Err(
+            "42803",
+            "column \"t.a\" must appear in the GROUP BY clause or be used in an aggregate function",
+            "",
+            "",
+        ),
+    );
+    // One binding, the select list's, and one range-table entry per FROM item
+    // (`~/.cache/nv3-review/c2i-escalate/E2.md` O4, O1, O2: at the card's base
+    // the item's columns were listed twice, and a subquery's relation was two
+    // entries).
+    for (sql, entries, refs) in [
+        (
+            "SELECT a AS b FROM t ORDER BY b",
+            1usize,
+            vec![read(1, "a", Clause::SelectList)],
+        ),
+        (
+            "SELECT a FROM t ORDER BY 1",
+            1,
+            vec![read(1, "a", Clause::SelectList)],
+        ),
+        (
+            "SELECT (SELECT a FROM u LIMIT 1) FROM t ORDER BY 1",
+            2,
+            vec![(1, 1, "a".to_owned(), Clause::SelectList)],
+        ),
+        (
+            "SELECT (SELECT a FROM u LIMIT 1) AS z FROM t ORDER BY z",
+            2,
+            vec![(1, 1, "a".to_owned(), Clause::SelectList)],
+        ),
+    ] {
+        let s = bind(sql);
+        let key = key(&s);
+        assert_eq!(key, OrderKey::SelectItem { item: 0, ty: int4 }, "{sql}");
+        assert_eq!(
+            s.query.as_ref().unwrap().order_key(&key),
+            Some(&one_select(&s).select_list[0].expr),
+            "{sql}"
+        );
+        assert_eq!(s.range_table.len(), entries, "{sql}: the range table");
+        assert_eq!(s.column_refs(), refs, "{sql}: the column references");
+    }
+    // An expression that equals the select item stays one of ORDER BY's own
+    // (E2.md O3; §2.6 "Anything else is an expression over the input").
+    let sql = "SELECT (SELECT a FROM u LIMIT 1) FROM t ORDER BY (SELECT a FROM u LIMIT 1)";
+    let s = bind(sql);
+    let bound = key(&s);
+    let mut heads = Vec::new();
+    order_expr(&bound).for_each(&mut |node| heads.push(node.head.clone()));
+    assert_eq!(heads, vec![Head::ScalarSubquery], "{sql}");
+    assert_eq!(s.range_table.len(), 3, "{sql}");
+    let s = bind("SELECT a FROM t ORDER BY a + 0");
+    assert!(matches!(key(&s), OrderKey::Expr(_)));
+    assert_eq!(
+        s.column_refs(),
+        vec![
+            read(1, "a", Clause::SelectList),
+            read(1, "a", Clause::OrderBy)
+        ]
+    );
+    // The type is the one the select list bound: the INSERT's coercion of the
+    // item to `t.c`'s bigint comes after it (17.11 runs the statement:
+    // `~/.cache/nv3-review/C-2m-probes/q1.out` @@19).
+    let s = bind("INSERT INTO t(c) SELECT i FROM tv ORDER BY 1");
+    assert_eq!(key(&s), OrderKey::SelectItem { item: 0, ty: int4 });
+    assert_eq!(
+        one_select(&s).select_list[0].expr.ty,
+        PgType::bare(types::INT8)
     );
 }
