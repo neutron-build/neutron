@@ -32,7 +32,12 @@
 //! COLLAPSE-KEEPS-CHILD (`row_i_root_stable_collapse`); LEAK-ON-PACK,
 //! FREED-FRAME-WRITTEN, MERGE-KEEPS-LEFT-SEP, DELETE-NO-PACK
 //! (`row_i_lpid_exact_s2`); FREE-OUTSIDE-OP (`t_free_in_the_pack_s_operation`);
-//! DELETE-RESTART-AFTER-MUTATION (`t_delete_pins_freed_mapleaf_first`).
+//! DELETE-RESTART-AFTER-MUTATION (`t_delete_pins_freed_mapleaf_first`);
+//! G1-REDIST-R-NO-COPY and G2-REMOVE-NO-COPY
+//! (`plain_delete_and_redistribute_after_flip_copy`, card A-4b-F1);
+//! G4-INNER-FIT-INDEX (`row_i_pack_inner_unequal_separators`);
+//! G6-DUE-LE (`delete_is_due_below_the_quarter_not_at_it`); G7-SAFE-LE
+//! (`delete_keeps_the_parent_below_the_quarter_not_at_it`).
 
 mod btree_support;
 mod btree_wb_support;
@@ -650,7 +655,7 @@ fn row_i_pack_inner() -> Result<(), StoreError> {
                 answers(
                     tree.get(&c.key),
                     Some(c.value),
-                    "{case}: leaf {j}'s key reads",
+                    &format!("{case}: leaf {j}'s key reads"),
                 );
             }
             tree.check().unwrap();
@@ -1767,5 +1772,517 @@ fn t_delete_pins_freed_mapleaf_first() -> Result<(), StoreError> {
     tree.check().unwrap();
     leak_check_wb(&pool, &[root]).unwrap();
     assert_eq!(pool.poison().class(), None, "the store is unmarked");
+    Ok(())
+}
+
+// ---------------------------------------------- card A-4b-F1's helpers and tests
+
+/// `side_leaf(side, n, 100)`'s `n` cells and one more of `cost` bytes, of
+/// user key `side‖n`, the leaf's largest key: a leaf whose `used` is
+/// `100·n + cost` (S-STORE §1: "the bytes of p's live cells plus its slot
+/// array"), so that a fixture sets `used` to the byte. A cell of `cost`
+/// bytes is exact whatever its key's length ([`cell`]).
+fn side_leaf_plus(side: u8, n: usize, cost: usize) -> Result<Shape, StoreError> {
+    let mut cells = Vec::with_capacity(n + 1);
+    for j in 0..n {
+        cells.push(cell(&[side, byte(j)?], 100)?);
+    }
+    cells.push(cell(&[side, byte(n)?], cost)?);
+    Ok(Shape::leaf(cells))
+}
+
+/// `used(p)`, written here from S-STORE §1's sentence ("the bytes of p's
+/// live cells plus its slot array") over `page`'s readers and never from
+/// `pack.rs`: the file's `U` less the page's free bytes and less its hole
+/// bytes, the form of `pack::used`.
+fn own_used(bytes: &[u8]) -> Result<usize, StoreError> {
+    Ok(U.saturating_sub(page::free_bytes(bytes)?)
+        .saturating_sub(page::hole_bytes(bytes)?))
+}
+
+/// S-STORE §6.5's fit for an inner redistribute ("Inner pages (a rotation
+/// through `P`)": "Moving `k` children brings down `P`'s separator and
+/// `R`'s first `k − 1` separators ... The fits test is on `P`'s
+/// separator"), written here from that sentence and taken from neither
+/// `page` nor `pack`: the largest `k` with `used_l`, `P`'s separator of
+/// `sep_p_len` bytes and `R`'s first `k − 1` separators, of `lens` bytes,
+/// within `budget`, an inner cell costing `14 + seplen`. So every `k` up to
+/// `lens.len()` when each fits.
+fn own_inner_k(used_l: usize, sep_p_len: usize, lens: &[usize], budget: usize) -> usize {
+    let mut acc = used_l + 14 + sep_p_len;
+    let mut k = 0usize;
+    while k < lens.len() {
+        if k >= 1 {
+            acc += 14 + lens[k - 1];
+        }
+        if acc > budget {
+            break;
+        }
+        k += 1;
+    }
+    k
+}
+
+/// A plain delete and a redistribute after a flip keep image 1's epoch-1
+/// content of every page they change (card A-4b-F1, verdict A-4b's
+/// follow-up A-4b-F1; S-STORE §5.6: "`write_guard(frame)` is the only way
+/// to mutate a page"; "It copies only if the frame's content epoch `< e`
+/// ... In that case it first copies the bytes into an epoch-copy frame";
+/// §13: "Pages created or mutated only after the flip are not part of the
+/// image"). On a `WbFile` pool, two cases, each on a fresh store, a root
+/// (3) over two leaves: (a) 20 and 20 cells of cost 100, where the delete
+/// of `L`'s first key makes no `PackReady`; (b) 10 and 30, where it makes
+/// `PackReady { parent: 3, left: 1, right: 2, outcome: Redistributed {
+/// moved: 25 } }` and changes `L`, `R` and `P`. Every page is dirty in
+/// epoch 1 when its cells are recorded; S1's flip makes epoch 2; the
+/// delete changes its pages in epoch 2, each through `write_guard`. After
+/// it, `s1_checkpoint` and `s2_tree_pages`: image 1 maps exactly {1, 2, 3}
+/// and each page holds its recorded cells of epoch 1; `leak_check` holds.
+/// Mutants G1-REDIST-R-NO-COPY (a redistribute's `R` marked dirty without
+/// `write_guard`: case (b) maps `[1, 3]`) and G2-REMOVE-NO-COPY (a delete
+/// with no pack marks its leaf dirty without `write_guard`: case (a) maps
+/// `[2, 3]`).
+#[test]
+fn plain_delete_and_redistribute_after_flip_copy() {
+    for (n_a, n_b, want) in [
+        (20usize, 20usize, None),
+        (10, 30, Some(PackOutcome::Redistributed { moved: 25 })),
+    ] {
+        let (file, pool) = wb_store().unwrap();
+        let shape = Shape::inner(
+            vec![(side_leaf(0x01, n_a, 100).unwrap(), vec![0x02])],
+            side_leaf(0x02, n_b, 100).unwrap(),
+        );
+        let root = build_wb(&pool, &shape).unwrap();
+        assert_eq!(root, 3);
+        let mut recorded = BTreeMap::new();
+        for x in 1..=root {
+            let p = pin_wb(&pool, lpid(x), &Hold::nothing()).unwrap();
+            let g = p.latch_shared().unwrap();
+            assert!(
+                g.is_dirty() && g.content_epoch() == 1,
+                "({n_a}, {n_b}): page {x} is dirty in epoch 1"
+            );
+            drop(g);
+            drop(p);
+            recorded.insert(x, wb_cells(&pool, x).unwrap());
+        }
+        assert_eq!(s1_flip(&pool).unwrap(), 2, "S1's flip");
+        let steer = Steer::new();
+        let tree = BTree::at(&pool, root).with_hook(steer.hook());
+        is_removed(tree.delete(&side_key(0x01, 0).unwrap()), "the delete");
+        let packs: Vec<_> = pack_events(&steer.log());
+        match want {
+            None => assert!(packs.is_empty(), "no pack: {packs:?}"),
+            Some(o) => assert_eq!(
+                packs,
+                vec![TreeEvent::PackReady {
+                    parent: root,
+                    left: 1,
+                    right: 2,
+                    outcome: o
+                }]
+            ),
+        }
+        let image = s1_checkpoint(&pool).unwrap();
+        let pages: BTreeMap<u64, Vec<u8>> =
+            s2_tree_pages(&file, image, &geometry(FANOUT).unwrap()).unwrap();
+        assert_eq!(
+            pages.keys().copied().collect::<Vec<_>>(),
+            vec![1, 2, 3],
+            "({n_a}, {n_b})"
+        );
+        for (x, bytes) in &pages {
+            assert_eq!(
+                cells_in(bytes).unwrap(),
+                *recorded.get(x).unwrap(),
+                "({n_a}, {n_b}): image 1's page {x} holds its cells of epoch 1"
+            );
+        }
+        leak_check_wb(&pool, &[root]).unwrap();
+    }
+}
+
+/// S-STORE §6.5's inner rotation with `R`'s separators of unequal lengths
+/// (card A-4b-F1, verdict A-4b's follow-up A-4b-F2 (a); "Inner pages (a
+/// rotation through `P`)": "Moving `k` children brings down `P`'s separator
+/// and `R`'s first `k − 1` separators, together with `R`'s first `k` child
+/// pointers. `R`'s `k`-th separator rises into `P` in its place. The fits
+/// test is on `P`'s separator"; §15.1's row I-PACK at A-4b).
+/// `row_i_pack_inner`'s form on a `TreeFile` pool: a root over inner pages
+/// `L` (104 cells of cost 30, `used` 3120) and `R` (12 cells), the leaves as
+/// that test makes them, `P`'s separator 16 bytes; and `R`'s separator `i`
+/// is `o(106 + i)` filled with `0x01` to the length the row names, one of
+/// 300 bytes among sixteen: row A, 300 then eleven of 16; row B, 16, 300,
+/// then ten of 16. `pack_for_tests(leaf 0's key, 2)`. The fit is written
+/// here (`own_inner_k`): the sums start at 3150 = 3120 + 14 + 16; in A the
+/// second child would bring down the 300-byte separator (3464 > 3444), so
+/// `k` is 1; in B the second brings a 16-byte one (3180) and the third
+/// would bring the 300-byte one (3494 > 3444), so `k` is 2. Pass: the
+/// outcome; §6.5's cell lists, the 300-byte separator risen into `P`; `L`
+/// within the budget, 3150 in A and 3180 in B; every leaf's key reads,
+/// `check()`, `leak_check`. Mutant G4-INNER-FIT-INDEX (the fit adds `R`'s
+/// separator `k`, not `k − 1`: A answers `moved: 10` and B `moved: 1`).
+#[test]
+fn row_i_pack_inner_unequal_separators() -> Result<(), StoreError> {
+    let cost = 30usize;
+    let budget = page::usable(4096) * 85 / 100;
+    assert_eq!(budget, 3444, "F_PACK·U at 4096 bytes");
+    let leaf = |j: usize| -> Result<Shape, StoreError> {
+        Ok(Shape::leaf(vec![cell(&leaf_user(j)?, cost)?]))
+    };
+    for (name, lens, want, l_after) in [
+        (
+            "A",
+            vec![300usize, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16],
+            1usize,
+            3150usize,
+        ),
+        (
+            "B",
+            vec![16, 300, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16],
+            2,
+            3180,
+        ),
+    ] {
+        let pool = tree_store()?;
+        let (n_l, n_r) = (104usize, 12usize);
+        let leaves = n_l + n_r + 2;
+        // L's cells separate leaves 0..=nL; the root's separator, leaf nL + 1.
+        let mut l_list = Vec::new();
+        for j in 1..=n_l {
+            l_list.push((leaf(j - 1)?, sep_before(j)?));
+        }
+        let l_shape = Shape::inner(l_list, leaf(n_l)?);
+        // R's cell i separates leaves nL + 1 + i and nL + 2 + i: the
+        // separator before the latter, `o(nL + 2 + i)`, of `lens[i]` bytes.
+        let sep = |i: usize| -> Result<Vec<u8>, StoreError> {
+            let m = n_l + 2 + i;
+            let mut s = vec![0x01; lens[i]];
+            s[0] = 1 + byte(m)? / 200;
+            s[1] = 1 + byte(m)? % 200;
+            Ok(s)
+        };
+        let mut r_list = Vec::new();
+        for i in 0..n_r {
+            r_list.push((leaf(n_l + 1 + i)?, sep(i)?));
+        }
+        let r_shape = Shape::inner(r_list, leaf(n_l + n_r + 1)?);
+        let root = build_tree(
+            &pool,
+            &Shape::inner(vec![(l_shape, sep_before(n_l + 1)?)], r_shape),
+        )?;
+        let Cells::Inner(p_cells, p_right) = tree_cells(&pool, root)? else {
+            panic!("the root is an Inner page");
+        };
+        assert_eq!(p_cells.len(), 1, "row {name}: the root over L and R");
+        let (l, r) = (p_cells[0].0, p_right);
+        let (Cells::Inner(l_cells, l_right), Cells::Inner(r_cells, r_right)) =
+            (tree_cells(&pool, l)?, tree_cells(&pool, r)?)
+        else {
+            panic!("L and R are Inner pages");
+        };
+        assert_eq!(
+            (l_cells.len(), r_cells.len()),
+            (n_l, n_r),
+            "row {name}: L's and R's cells before"
+        );
+        assert_eq!(
+            r_cells.iter().map(|(_, s)| s.len()).collect::<Vec<_>>(),
+            lens,
+            "row {name}: R's separators, as built"
+        );
+        let case = format!("row {name}");
+        let used_l = own_used(&tree_bytes(&pool, l)?)?;
+        assert_eq!(used_l, 3120, "{case}: L before, 104 × 30");
+        let sep_p = p_cells[0].1.clone();
+        assert_eq!(sep_p.len(), 16, "{case}: P's separator");
+        assert_eq!(
+            own_inner_k(used_l, sep_p.len(), &lens, budget),
+            want,
+            "{case}: §6.5's fit, written here"
+        );
+        let tree = BTree::at(&pool, root);
+        let out = tree.pack_for_tests(&cell(&leaf_user(0)?, cost)?.key, 2)?;
+        assert_eq!(out, PackOutcome::Redistributed { moved: want }, "{case}");
+        let riser = r_cells[want - 1].clone();
+        let mut l_want = l_cells.clone();
+        l_want.push((l_right, sep_p));
+        l_want.extend(r_cells[..want - 1].iter().cloned());
+        assert_eq!(
+            tree_cells(&pool, l)?,
+            Cells::Inner(l_want, riser.0),
+            "{case}: L after the redistribute"
+        );
+        assert_eq!(
+            tree_cells(&pool, r)?,
+            Cells::Inner(r_cells[want..].to_vec(), r_right),
+            "{case}: R after the redistribute"
+        );
+        assert_eq!(
+            riser.1.len(),
+            300,
+            "{case}: the riser is the long separator"
+        );
+        assert_eq!(
+            tree_cells(&pool, root)?,
+            Cells::Inner(vec![(l, riser.1)], r),
+            "{case}: R's k-th separator rose into P"
+        );
+        assert_eq!(
+            own_used(&tree_bytes(&pool, l)?)?,
+            l_after,
+            "{case}: L after is within the budget"
+        );
+        for j in 0..leaves {
+            let c = cell(&leaf_user(j)?, cost)?;
+            answers(
+                tree.get(&c.key),
+                Some(c.value),
+                &format!("{case}: leaf {j}'s key reads after the pack"),
+            );
+        }
+        tree.check().unwrap();
+        leak_check(&pool, std::slice::from_ref(&tree))?;
+    }
+    Ok(())
+}
+
+/// A delete packs a leaf below `U/4`, not at it (card A-4b-F1, verdict
+/// A-4b's follow-up A-4b-F2 (b); S-STORE §6.5 "Who calls pack": a delete
+/// "may pack the affected leaf with its right neighbour ... when `used <
+/// U/4`, while it still holds the parent"). On a `TreeFile` pool, two rows,
+/// each on a fresh store: a root (3) over `L` (`side_leaf_plus(0x01, 10,
+/// tail)`: 10 cells of cost 100 and one of `tail` bytes) and `R`
+/// (`side_leaf(0x02, 10, 100)`); the tree hook records the root's pins at
+/// each `FirstMutation` and `PackReady`; the key is `L`'s first cell, of
+/// 100 bytes. Every `used` is read here from the page's own bytes
+/// (`own_used`), never from `pack.rs`. With `tail` 113, `L` before is 1113
+/// and the copy with the removal made is 1013, exactly `U/4`: no pack is
+/// due. The record is `[(None, 1)]` (the parent held, since 1113 − 1013 =
+/// 100 is under `U/4`); `pages()` is `[1, 2, 3]`; page 1 is a Leaf of the
+/// 10 other cells; `(height, pages)` is `(2, 3)`. With `tail` 112, the copy
+/// is 1012, one byte under: `PackReady { parent: 3, left: 1, right: 2,
+/// outcome: Merged }` at root pins 1, then the removal at 1; `pages()` is
+/// `[3]`, since 1012 + 1000 = 2012 merges and the root is left one child;
+/// the root is a Leaf of the 20 cells; `(height, pages)` is `(1, 1)`.
+/// Always `check()` and `leak_check`. Mutant G6-DUE-LE (D5's `due` at `used
+/// ≤ U/4`: the 113 row reads the 112 column).
+#[test]
+fn delete_is_due_below_the_quarter_not_at_it() -> Result<(), StoreError> {
+    let (quarter, max_cost) = (page::usable(4096) / 4, page::max_leaf_cost(4096));
+    assert_eq!((quarter, max_cost), (1013, 1013), "U/4 and Q at 4096 bytes");
+    let ready = |outcome| TreeEvent::PackReady {
+        parent: 3,
+        left: 1,
+        right: 2,
+        outcome,
+    };
+    for (tail, due, l_before, copy_used, headroom) in [
+        (113usize, false, 1113usize, 1013usize, 100usize),
+        (112, true, 1112, 1012, 99),
+    ] {
+        let pool = Arc::new(tree_store()?);
+        let root = build_tree(
+            &pool,
+            &Shape::inner(
+                vec![(side_leaf_plus(0x01, 10, tail)?, vec![0x02])],
+                side_leaf(0x02, 10, 100)?,
+            ),
+        )?;
+        assert_eq!(root, 3, "tail {tail}: L, R, then the root");
+        let (l, r) = (1u64, 2);
+        let key = side_key(0x01, 0)?;
+        let l_cells = leaf_of(&tree_cells(&pool, l)?, "L")?;
+        let r_cells = leaf_of(&tree_cells(&pool, r)?, "R")?;
+        assert_eq!(
+            (l_cells.len(), r_cells.len()),
+            (11, 10),
+            "tail {tail}: L's and R's cells before"
+        );
+        assert_eq!(l_cells[0].0, key, "tail {tail}: the key is L's first cell");
+        assert_eq!(
+            own_used(&tree_bytes(&pool, l)?)?,
+            l_before,
+            "tail {tail}: L before"
+        );
+        // D4 on a copy, as `delete` makes it: the removal, then `used`.
+        let mut copy = tree_bytes(&pool, l)?;
+        let Ok(pos) = page::leaf_find(&copy, &key)? else {
+            panic!("tail {tail}: the key is not in L");
+        };
+        page::leaf_remove(&mut copy, pos)?;
+        assert_eq!(
+            own_used(&copy)?,
+            copy_used,
+            "tail {tail}: L's copy with the removal made"
+        );
+        assert_eq!(
+            (max_cost, l_before - max_cost),
+            (1013, headroom),
+            "tail {tail}: Q, and L before less it"
+        );
+        let seen: Arc<Mutex<Coupled>> = Arc::new(Mutex::new(Vec::new()));
+        let hook: TreeHook = {
+            let pool = Arc::clone(&pool);
+            let seen = Arc::clone(&seen);
+            Arc::new(move |event: &TreeEvent| match event {
+                TreeEvent::FirstMutation => {
+                    lock(&seen).push((None, pins_on(&pool, lpid(root)).unwrap()));
+                }
+                TreeEvent::PackReady { .. } => {
+                    lock(&seen).push((Some(event.clone()), pins_on(&pool, lpid(root)).unwrap()));
+                }
+                _ => {}
+            })
+        };
+        let tree = BTree::at(&pool, root).with_hook(hook);
+        let take = || std::mem::take(&mut *lock(&seen));
+        is_removed(tree.delete(&key), &format!("tail {tail}: the delete"));
+        let mut l_after = l_cells[1..].to_vec();
+        if due {
+            assert_eq!(
+                take(),
+                vec![(Some(ready(PackOutcome::Merged)), 1), (None, 1)],
+                "tail {tail}: the pack with R, then the removal, the parent held"
+            );
+            assert_eq!(
+                tree.pages()?,
+                vec![root],
+                "tail {tail}: the merge and the collapse leave the root alone"
+            );
+            l_after.extend(r_cells.iter().cloned());
+            assert_eq!(
+                tree_cells(&pool, root)?,
+                Cells::Leaf(l_after),
+                "tail {tail}: the root is a Leaf of the 20 cells"
+            );
+            let stats = tree.check().unwrap();
+            assert_eq!(
+                (stats.height, stats.pages),
+                (1, 1),
+                "tail {tail}: the root, a leaf"
+            );
+        } else {
+            assert_eq!(
+                take(),
+                vec![(None, 1)],
+                "tail {tail}: no pack; the parent held"
+            );
+            assert_eq!(
+                tree.pages()?,
+                vec![l, r, root],
+                "tail {tail}: the three pages"
+            );
+            assert_eq!(
+                tree_cells(&pool, l)?,
+                Cells::Leaf(l_after),
+                "tail {tail}: page 1 is a Leaf of the 10 other cells"
+            );
+            let stats = tree.check().unwrap();
+            assert_eq!(
+                (stats.height, stats.pages),
+                (2, 3),
+                "tail {tail}: the root over two leaves"
+            );
+        }
+        leak_check(&pool, std::slice::from_ref(&tree))?;
+    }
+    Ok(())
+}
+
+/// A delete keeps the leaf's parent only while one more delete can leave
+/// the leaf under `U/4`, so at `used − Q` exactly `U/4` the parent goes
+/// (card A-4b-F1, verdict A-4b's follow-up A-4b-F2 (c); S-STORE §6.5 "Who
+/// calls pack": "... when `used < U/4`, while it still holds the parent";
+/// `Safe::Delete`'s doc, `src/btree/write.rs`: "a leaf with `used −
+/// max_leaf_cost ≥ U/4` cannot fall under `U/4`"; card A-4b's SF-3, the
+/// delete's rule). The same store, hook and key as
+/// `delete_is_due_below_the_quarter_not_at_it`, with `L` =
+/// `side_leaf_plus(0x01, 20, tail)`: 20 cells of cost 100 and one of `tail`
+/// bytes. Two rows: with `tail` 26, `L` before is 2026 and 2026 − 1013 =
+/// 1013, exactly `U/4` and not under it, so `descend` releases the parent:
+/// the record is `[(None, 0)]`; with `tail` 25, 1012 is under it, so the
+/// parent stays: `[(None, 1)]`. After each delete `L` is at 1926 and 1925,
+/// neither under `U/4`, so no pack was due in either row: `pages()` is
+/// `[1, 2, 3]` and page 1 is a Leaf of the 20 other cells; `check()` and
+/// `leak_check`. Mutant G7-SAFE-LE (`keeps_parent` at `used − Q ≤ U/4`:
+/// the 26 row reads `[(None, 1)]`).
+#[test]
+fn delete_keeps_the_parent_below_the_quarter_not_at_it() -> Result<(), StoreError> {
+    let (quarter, max_cost) = (page::usable(4096) / 4, page::max_leaf_cost(4096));
+    assert_eq!((max_cost, quarter), (1013, 1013), "Q and U/4 at 4096 bytes");
+    for (tail, kept, l_before, headroom, l_after) in [
+        (26usize, false, 2026usize, 1013usize, 1926usize),
+        (25, true, 2025, 1012, 1925),
+    ] {
+        let pool = Arc::new(tree_store()?);
+        let root = build_tree(
+            &pool,
+            &Shape::inner(
+                vec![(side_leaf_plus(0x01, 20, tail)?, vec![0x02])],
+                side_leaf(0x02, 10, 100)?,
+            ),
+        )?;
+        assert_eq!(root, 3, "tail {tail}: L, R, then the root");
+        let (l, r) = (1u64, 2);
+        let key = side_key(0x01, 0)?;
+        let l_cells = leaf_of(&tree_cells(&pool, l)?, "L")?;
+        assert_eq!(l_cells.len(), 21, "tail {tail}: L's 21 cells before");
+        assert_eq!(l_cells[0].0, key, "tail {tail}: the key is L's first cell");
+        assert_eq!(
+            own_used(&tree_bytes(&pool, l)?)?,
+            l_before,
+            "tail {tail}: L before"
+        );
+        assert_eq!(
+            l_before - max_cost,
+            headroom,
+            "tail {tail}: L before, less Q"
+        );
+        let seen: Arc<Mutex<Coupled>> = Arc::new(Mutex::new(Vec::new()));
+        let hook: TreeHook = {
+            let pool = Arc::clone(&pool);
+            let seen = Arc::clone(&seen);
+            Arc::new(move |event: &TreeEvent| match event {
+                TreeEvent::FirstMutation => {
+                    lock(&seen).push((None, pins_on(&pool, lpid(root)).unwrap()));
+                }
+                TreeEvent::PackReady { .. } => {
+                    lock(&seen).push((Some(event.clone()), pins_on(&pool, lpid(root)).unwrap()));
+                }
+                _ => {}
+            })
+        };
+        let tree = BTree::at(&pool, root).with_hook(hook);
+        let take = || std::mem::take(&mut *lock(&seen));
+        is_removed(tree.delete(&key), &format!("tail {tail}: the delete"));
+        if kept {
+            assert_eq!(take(), vec![(None, 1)], "tail {tail}: the parent is kept");
+        } else {
+            assert_eq!(
+                take(),
+                vec![(None, 0)],
+                "tail {tail}: the parent is released: L before less Q is not under U/4"
+            );
+        }
+        assert_eq!(
+            own_used(&tree_bytes(&pool, l)?)?,
+            l_after,
+            "tail {tail}: L after, not under U/4"
+        );
+        assert_eq!(
+            tree.pages()?,
+            vec![l, r, root],
+            "tail {tail}: the three pages"
+        );
+        assert_eq!(
+            tree_cells(&pool, l)?,
+            Cells::Leaf(l_cells[1..].to_vec()),
+            "tail {tail}: page 1 is a Leaf of the 20 other cells"
+        );
+        tree.check().unwrap();
+        leak_check(&pool, std::slice::from_ref(&tree))?;
+    }
     Ok(())
 }
