@@ -66,9 +66,19 @@
 //!   descent reaches or releases"): a cold page of the descent or a cold
 //!   sibling restarts before any mutation, and a sibling's restart names
 //!   the whole path's length plus one as its depth, so the kept pin lasts
-//!   until the sibling is latched; the token is written only after `Op::run`
+//!   until the sibling is latched; the token is written only after `Op::run_skipping`
 //!   answered `Done`. Tests `sweep_step_restarts_on_cold_page`,
 //!   `sweep_step_poisoned_store`; mutant SWEEP-COLD-PIN-DROPPED.
+//! - **A tree too tall for the step** (§9.2 "A tree too tall for a
+//!   background step": "it releases its latches, pins and the gate and ends
+//!   without the mark"; card A-4b-B-F1): the step's one operation runs
+//!   through `op.rs`'s `Op::run_skipping`, which answers a
+//!   `StoreError::HeightBound` met before any mutation as it is, marks
+//!   nothing and leaves the token as it was; every other error ends through
+//!   `Pool::fail_stop`. The job that skips the tree is card B-3's. Tests
+//!   `sweep_step_skips_a_tree_past_the_height_bound`,
+//!   `sweep_step_marks_on_its_rules_error`; mutants HEIGHT-SKIP-POISONS,
+//!   SWEEP-ERRORS-UNMARKED, HEIGHT-SKIP-BY-CLASS.
 //!
 //! # Why the cascade reaches every page, at every height
 //!
@@ -102,7 +112,7 @@ use crate::store::{PageId, StoreError};
 use crate::sync::Primitives;
 
 /// What one step's operation decided. [`step`] writes it into the token
-/// only once `Op::run` has answered `Done` (card A-4b-B, Work 2: "`pos` is
+/// only once `Op::run_skipping` has answered `Done` (card A-4b-B, Work 2: "`pos` is
 /// changed only once the operation has ended"), so a restart or an error
 /// leaves the token as it was.
 struct Answer {
@@ -158,10 +168,17 @@ pub(super) fn step<H: File, P: Primitives>(
         position, cascade, ..
     } = pos;
     let op = Op::new(pool, 0);
-    let answer = op.run(events, |op, events| match cascade {
-        Some(c) => cascade_step(op, events, root, position, c),
-        None => leaf_step(op, events, root, position, gc),
-    })?;
+    // The height bound's 53200 meets the step before its first mutation, so
+    // the step has changed nothing: the operation is released with no mark
+    // and the error is answered (§9.2 "A tree too tall for a background step").
+    let answer = op.run_skipping(
+        events,
+        |op, events| match cascade {
+            Some(c) => cascade_step(op, events, root, position, c),
+            None => leaf_step(op, events, root, position, gc),
+        },
+        |e| matches!(e, StoreError::HeightBound { .. }),
+    )?;
     let skips = pos.skips.saturating_add(u64::from(answer.skipped));
     *pos = SweepPos {
         position: answer.position,

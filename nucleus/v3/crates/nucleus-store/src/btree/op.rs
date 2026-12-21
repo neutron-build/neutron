@@ -96,6 +96,15 @@
 //! - **A `Stopped` is an end, not a restart** (§9.2 item 2: "every call into
 //!   the store returns the error"; a restart made on it would loop). Test
 //!   `create_restart_meets_poison`; mutant RESTART-ON-STOPPED.
+//! - **A background step's skip is no failure** (§9.2 "A tree too tall for a
+//!   background step": "it releases its latches, pins and the gate and ends
+//!   without the mark"; card A-4b-B-F1): through [`Op::run_skipping`] an
+//!   error its caller's predicate names, met before the operation's first
+//!   mutation, ends the operation as a `Done` does and is answered to the
+//!   caller; every other error ends it through [`Pool::fail_stop`], as in
+//!   [`Op::run`]. Tests `sweep_step_skips_a_tree_past_the_height_bound`,
+//!   `sweep_step_marks_on_its_rules_error`; mutants HEIGHT-SKIP-POISONS,
+//!   SWEEP-ERRORS-UNMARKED, HEIGHT-SKIP-BY-CLASS, SKIP-NO-RELEASE.
 
 use nucleus_env::File;
 
@@ -306,6 +315,38 @@ impl<'o, H: File, P: Primitives> Op<'o, H, P> {
                     return Ok(made);
                 }
                 Ok(Progress::Retry) => {}
+                Err(e) => {
+                    let pool = self.pool;
+                    return Err(pool.fail_stop(e, self));
+                }
+            }
+        }
+    }
+
+    /// Run the operation as [`Self::run`] does, except that an error for
+    /// which `skip` answers true, met before the operation's first mutation,
+    /// ends it as a `Done` does (through `finish`, `GateReleased` fired),
+    /// marks nothing and is answered to the caller as it is (§9.2 "A tree
+    /// too tall for a background step"; card A-4b-B-F1). Every other error
+    /// ends it through [`Pool::fail_stop`]. Only `BTree::sweep_step` passes
+    /// a predicate that can answer true, for a [`StoreError::HeightBound`].
+    pub(crate) fn run_skipping<T>(
+        mut self,
+        events: Events<'_>,
+        mut attempt: impl FnMut(&mut Self, Events<'_>) -> Result<Progress<T>, StoreError>,
+        skip: impl Fn(&StoreError) -> bool,
+    ) -> Result<T, StoreError> {
+        loop {
+            match attempt(&mut self, events) {
+                Ok(Progress::Done(made)) => {
+                    self.finish(events);
+                    return Ok(made);
+                }
+                Ok(Progress::Retry) => {}
+                Err(e) if skip(&e) && !self.mutated => {
+                    self.finish(events);
+                    return Err(e);
+                }
                 Err(e) => {
                     let pool = self.pool;
                     return Err(pool.fail_stop(e, self));
