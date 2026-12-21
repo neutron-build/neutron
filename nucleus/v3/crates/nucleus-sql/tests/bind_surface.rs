@@ -2581,3 +2581,77 @@ fn node_towers() {
         );
     }
 }
+
+/// The one SELECT of a statement's query.
+fn one_select(statement: &nucleus_sql::BoundStatement) -> &nucleus_sql::BoundSelect {
+    match statement.query.as_ref().map(|query| &query.body) {
+        Some(nucleus_sql::SetExpr::Select(select)) => select,
+        other => panic!("not one SELECT: {other:?}"),
+    }
+}
+
+/// `t_order_reference` (card C-2m, D-1 and D-2; verdict C-2i, follow-ups
+/// C-2i-F4 and C-2i-F6): what a position and an output column's name bind to,
+/// in GROUP BY and in ORDER BY. The rows are of the bound shape, not pairs of
+/// the doc: the select item at its place in the select list, a wildcard's
+/// columns counted, bound once and referred to.
+#[test]
+fn t_order_reference() {
+    use nucleus_sql::{Clause, GroupKey, Head, PgType, types};
+    let c = MemCatalog::new();
+    let bind = |sql: &str| {
+        support::bind(&c, "postgres", DEFAULT_PATH, sql)
+            .unwrap_or_else(|error| panic!("{sql}: {error:?}"))
+    };
+    let int4 = PgType::bare(types::INT4);
+    let group = |item: usize, ty: PgType| GroupKey::SelectItem { item, ty };
+
+    // GROUP BY's position on a wildcard's column: the select item itself.
+    // `SELECT * FROM t GROUP BY 1` itself is 42803 (`t_order_positions`), so the
+    // shape is read off the fixture's one-column table.
+    let s = bind("SELECT * FROM s2.t GROUP BY 1");
+    let select = one_select(&s);
+    assert_eq!(select.group_by, vec![group(0, int4)]);
+    assert_eq!(
+        select.group_key(&select.group_by[0]),
+        Some(&select.select_list[0].expr)
+    );
+    assert_eq!(select.group_columns, vec![(0, 1)]);
+    assert!(select.is_group_key(0) && !select.is_group_key(1));
+    let s = bind("SELECT u.*, count(*) FROM u GROUP BY 1, 2");
+    let select = one_select(&s);
+    assert_eq!(
+        select.group_by,
+        vec![group(0, int4), group(1, PgType::bare(types::TEXT))]
+    );
+    assert_eq!(select.group_columns, vec![(0, 1), (0, 2)]);
+    let read = |attno: u16, name: &str, clause: Clause| (0usize, attno, name.to_owned(), clause);
+    assert_eq!(
+        s.column_refs(),
+        vec![
+            read(1, "a", Clause::SelectList),
+            read(2, "d", Clause::SelectList)
+        ]
+    );
+    let s = bind("SELECT *, 1 FROM t GROUP BY a, b, c, 4");
+    let select = one_select(&s);
+    for (key, wanted) in select.group_by.iter().zip(1u16..=3) {
+        assert!(
+            matches!(key, GroupKey::Expr(expr) if matches!(expr.head, Head::Column { rte: 0, attno, .. } if attno == wanted)),
+            "key {wanted}: {key:?}"
+        );
+    }
+    assert_eq!(select.group_by.len(), 4);
+    assert_eq!(select.group_by[3], group(3, int4));
+    assert_eq!(
+        s.column_refs(),
+        vec![
+            read(1, "a", Clause::GroupBy),
+            read(2, "b", Clause::GroupBy),
+            read(3, "c", Clause::GroupBy),
+            read(1, "a", Clause::SelectList),
+            read(2, "b", Clause::SelectList),
+            read(3, "c", Clause::SelectList),
+        ]
+    );
+}
