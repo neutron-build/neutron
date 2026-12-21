@@ -1,8 +1,10 @@
 //! The writer: the descent with exclusive coupling and the leaf step (card
-//! A-4a-C, Work 3–4; S-STORE §5.3 "No I/O while holding an exclusive latch on
-//! an inner node", §5.4's height bound, "What a pin finds" and "The load",
-//! §5.6 "Restart", §6.2 "Writers use latch coupling", §6.3 "Root split", §6.4
-//! "Atomicity", §9.1, §9.2, §10.3).
+//! A-4a-C, Work 3–4; the descent, W3–W4, is one function that both writers
+//! call, [`descend`] with a [`Safe`] policy: `insert`'s and, from card A-4b,
+//! Work 4, `delete`'s in `delete.rs`; S-STORE §5.3 "No I/O while holding an
+//! exclusive latch on an inner node", §5.4's height bound, "What a pin
+//! finds" and "The load", §5.6 "Restart", §6.2 "Writers use latch coupling",
+//! §6.3 "Root split", §6.4 "Atomicity", §9.1, §9.2, §10.3).
 //!
 //! Invariants owned here (the plan's are `plan.rs`'s):
 //! - **I-TREE's write side** (§6.1: "Every key below child `i` lies in
@@ -14,9 +16,10 @@
 //!   `split_orders_exhaustive`, `split_boundaries_every_page_size`; mutants
 //!   SPLIT-OFF-BY-ONE, SEP-NOT-UPDATED.
 //! - **T-COUPLING** (§6.2: "they release every ancestor once the latched child
-//!   is *safe*, meaning it has room for one more maximum-size cell"): W4
-//!   keeps a child's ancestors latched until the child passes [`page::is_safe`],
-//!   and a split never reaches past the retained path (`plan.rs` refuses it).
+//!   is *safe*, meaning it has room for one more maximum-size cell"):
+//!   [`descend`], under `insert`'s policy ([`Safe::Insert`]), keeps a child's
+//!   ancestors latched until the child passes [`page::is_safe`], and a split
+//!   never reaches past the retained path (`plan.rs` refuses it).
 //!   Tests `tree_model_exact`, `split_without_retained_ancestor_refused`
 //!   (through `insert_early_release`, the seed's X-0-F1-F1 hook); mutants
 //!   COUPLING-EARLY-RELEASE, LEAF-SAFE-INNER-COST, G-ERR-AS-ROOT.
@@ -183,7 +186,8 @@ fn entry_checks<H: File, P: Primitives>(
     })
 }
 
-/// One attempt of `insert` (card A-4a-C, Work 3–4): W2–W4, then the leaf step.
+/// One attempt of `insert` (card A-4a-C, Work 3–4): W2, the shared descent
+/// (W3–W4), then the leaf step.
 fn attempt<'o, H: File, P: Primitives>(
     op: &mut Op<'o, H, P>,
     events: Events<'_>,
@@ -196,8 +200,90 @@ fn attempt<'o, H: File, P: Primitives>(
     let pool = op.pool;
     let h_max = pool.height_bound();
 
+    // W3–W4: the descent every writer makes (card A-4b, Work 4), under
+    // `insert`'s policy: the seed's hook reports every child safe.
+    let policy = if args.early_release {
+        Safe::InsertEarlyRelease
+    } else {
+        Safe::Insert
+    };
+    if matches!(
+        descend(
+            op,
+            events,
+            args.root,
+            args.key,
+            Some(policy),
+            u32::MAX,
+            h_max
+        )?,
+        Progress::Retry
+    ) {
+        return Ok(Progress::Retry);
+    }
+
+    // W5: the leaf step.
+    leaf_step(op, events, args, e, h_max)
+}
+
+/// Which ancestors a writer's descent keeps once it latches a child (card
+/// A-4b, Work 4): the policy of [`descend`], one per writer, so that the
+/// descent's code is written once. What each releases is the table of Work
+/// 4; the reason is §6.2's coupling for `insert` and §6.5's "Who calls pack"
+/// for `delete`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Safe {
+    /// `insert`'s rule (§6.2: "they release every ancestor once the latched
+    /// child is *safe*, meaning it has room for one more maximum-size
+    /// cell"): once a child is latched, every ancestor above it, if the
+    /// child passes [`page::is_safe`]; otherwise the whole path stays.
+    Insert,
+    /// The seed's hook (card A-0-F4, `insert_early_release`): once a child
+    /// is latched, every ancestor above it, whatever the child holds.
+    InsertEarlyRelease,
+    /// `delete`'s rule (§6.5 "Who calls pack": a delete "may pack the
+    /// affected leaf with its right neighbour ... when `used < U/4`, while
+    /// it still holds the parent"): once a child is latched, every ancestor
+    /// above the child's parent, so the path keeps at most the parent and
+    /// the child; and the parent too when the child needs none, which is
+    /// whenever the child is not a leaf that one delete can leave under
+    /// `U/4`. One delete lowers `used` by at most one maximum cell, so a
+    /// leaf with `used − max_leaf_cost ≥ U/4` cannot fall under `U/4`; an
+    /// inner child never keeps its parent, because inner pages pack by a
+    /// re-descent that latches the parent first (§6.5), in a later card.
+    Delete,
+}
+
+/// The writer's descent, W3–W4 of card A-4a-C's Work 3–4 as one function
+/// (card A-4b, Work 4), called by `insert`'s [`attempt`], `delete` and the
+/// `test-hooks` entry `pack_for_tests`: the root pinned only if resident,
+/// then while the latched page is Inner, route, check the height bound,
+/// pin the child only if resident, latch it, put it on the path and release
+/// what `policy` says.
+///
+/// `Done(())` leaves the latched path in `op.path`: it ends at a leaf, or at
+/// the page at depth `stop` if the descent meets that first (`u32::MAX`: the
+/// whole path down to the leaf). A `Retry` is the one `op.restart` answered,
+/// for the root or a child that is not resident (§5.3: no I/O under an inner
+/// page's exclusive latch; §5.4 "The load": "a page being loaded is not
+/// resident"), which the caller returns as it is.
+///
+/// `stop` is an argument and "release nothing" is `None`, not a fourth
+/// [`Safe`] variant: only `pack_for_tests` uses them here, and a variant
+/// only a `test-hooks` build constructs is dead code in the others.
+pub(super) fn descend<'o, H: File, P: Primitives>(
+    op: &mut Op<'o, H, P>,
+    events: Events<'_>,
+    root: u64,
+    key: &[u8],
+    policy: Option<Safe>,
+    stop: u32,
+    h_max: u32,
+) -> Result<Progress<()>, StoreError> {
+    let pool = op.pool;
+
     // W3: the root, pinned only if resident (§5.3), latched exclusively.
-    let root_key = PageKey::Lpid(args.root);
+    let root_key = PageKey::Lpid(root);
     let Some(pin) = pool.pin_resident(root_key)? else {
         return op.restart(
             events,
@@ -210,16 +296,16 @@ fn attempt<'o, H: File, P: Primitives>(
     let page = pin.into_exclusive()?;
     op.path.push(Held {
         page,
-        lpid: args.root,
+        lpid: root,
         depth: 1,
     });
     op.passed(root_key, 1);
 
-    // W4: while the latched page is Inner, route, check the height bound,
-    // pin the child only if resident, latch it, and release every ancestor
-    // once it is safe (§6.2).
+    // W4: while the latched page is Inner and the descent has not reached
+    // `stop`, route, check the height bound, pin the child only if resident,
+    // latch it, and release what the policy says (§6.2).
     let mut depth = 1u32;
-    loop {
+    while depth < stop {
         let step = {
             let cur = top(op)?;
             let named = cur.page.key();
@@ -228,7 +314,7 @@ fn attempt<'o, H: File, P: Primitives>(
                 break;
             }
             let (_, child) =
-                page::inner_route(&cur.page, args.key).map_err(|err| damaged(named, err))?;
+                page::inner_route(&cur.page, key).map_err(|err| damaged(named, err))?;
             let next = depth.saturating_add(1);
             if next > h_max {
                 return Err(StoreError::HeightBound {
@@ -265,19 +351,48 @@ fn attempt<'o, H: File, P: Primitives>(
         // The safety test reads a guard the context holds (§9.2 item 1): a
         // child whose header it refuses stays latched and pinned there until
         // `fail_stop` has marked the store (card A-4a-C's rework, R2).
-        let safe = args.early_release || page::is_safe(&top(op)?.page)?;
-        if safe {
-            // Every ancestor above the child (§6.2), each its latch then its
-            // pin; the child stays.
-            let child_at = op.path.len().saturating_sub(1);
-            op.path.drain(..child_at);
+        match policy {
+            None => {}
+            Some(Safe::Insert) => {
+                if page::is_safe(&top(op)?.page)? {
+                    release_above_child(op);
+                }
+            }
+            Some(Safe::InsertEarlyRelease) => release_above_child(op),
+            Some(Safe::Delete) => {
+                // Every ancestor above the child's parent: the path keeps at
+                // most those two.
+                let parent_at = op.path.len().saturating_sub(2);
+                op.path.drain(..parent_at);
+                // The parent too when the child needs none (the variant's
+                // doc): an inner page always; a leaf whose `used` stays at
+                // or above `U/4` once one maximum cell goes.
+                let child = top(op)?;
+                let keeps_parent = match page::header(&child.page)?.kind {
+                    PageKind::Leaf => {
+                        let len = child.page.len();
+                        super::pack::used(&child.page)?.saturating_sub(page::max_leaf_cost(len))
+                            < super::pack::quarter(len)
+                    }
+                    PageKind::Inner => false,
+                };
+                if !keeps_parent {
+                    release_above_child(op);
+                }
+            }
         }
         depth = next;
         op.passed(child_key, depth);
     }
+    Ok(Progress::Done(()))
+}
 
-    // W5: the leaf step.
-    leaf_step(op, events, args, e, h_max)
+/// Release every ancestor above the path's last page, the child just
+/// latched (card A-4a-C's W4; §6.2: "release every ancestor"), each its
+/// latch then its pin; the child stays.
+fn release_above_child<H: File, P: Primitives>(op: &mut Op<'_, H, P>) {
+    let child_at = op.path.len().saturating_sub(1);
+    op.path.drain(..child_at);
 }
 
 /// The leaf step (card A-4a-C, Work 4): L1–L4 decide, L5–L7 reserve, L8–L11
@@ -417,7 +532,7 @@ fn leaf_step<'o, H: File, P: Primitives>(
 }
 
 /// The last page of the path.
-fn top<'o, 'p, H: File, P: Primitives>(
+pub(super) fn top<'o, 'p, H: File, P: Primitives>(
     op: &'p Op<'o, H, P>,
 ) -> Result<&'p Held<'o, H, P>, StoreError> {
     op.path
@@ -426,19 +541,19 @@ fn top<'o, 'p, H: File, P: Primitives>(
 }
 
 /// A page-parsing error, named by the page it was found in.
-fn damaged(named: PageKey, e: StoreError) -> StoreError {
+pub(super) fn damaged(named: PageKey, e: StoreError) -> StoreError {
     StoreError::Corrupt(format!("page {named:?}: {e}"))
 }
 
 /// A plan/apply drift (Work 4's L8): an engine invariant violation.
-fn drift(what: &str) -> StoreError {
+pub(super) fn drift(what: &str) -> StoreError {
     StoreError::Internal(format!(
         "plan/apply drift: {what} (the execution refused what the plan accepted on a copy)"
     ))
 }
 
 /// A plan/apply drift from a page routine's error.
-fn drift_from(what: &str, e: StoreError) -> StoreError {
+pub(super) fn drift_from(what: &str, e: StoreError) -> StoreError {
     StoreError::Internal(format!(
         "plan/apply drift: {what}: {e} (the execution refused what the plan accepted on a copy)"
     ))
@@ -475,7 +590,7 @@ fn accepts(copy: &mut [u8], key: &[u8], value: &[u8], marks: &[usize]) -> Result
 /// attempt or taken now, before the first mutation; a cold one restarts the
 /// operation, which pins it holding nothing. First each kept pin that no
 /// page there needs is released. Answers `false` when the attempt restarted.
-fn pin_mapleafs<'o, H: File, P: Primitives>(
+pub(super) fn pin_mapleafs<'o, H: File, P: Primitives>(
     op: &mut Op<'o, H, P>,
     events: Events<'_>,
     to_dirty: &[usize],
@@ -526,7 +641,7 @@ fn pin_mapleafs<'o, H: File, P: Primitives>(
 /// MapLeaf pin is already held (§4.1), and a copy needs no MapLeaf
 /// (R-1-memory §4.3). The header's `epoch` is the page writer's at the seal
 /// (§3.1), not this call's.
-fn mutate<H: File, P: Primitives>(
+pub(super) fn mutate<H: File, P: Primitives>(
     mutated: &mut bool,
     events: Events<'_>,
     page: &mut HeldPage<'_, H, P>,

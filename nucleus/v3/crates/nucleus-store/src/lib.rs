@@ -74,7 +74,11 @@
 //!   (§5.6, card S-MU), restarts for a cold page, a cold MapLeaf, a frame or
 //!   its allocation only before that mutation, and refuses a descent or a
 //!   root split past the height bound (§5.4); and the §15.1 forms that judge
-//!   these rules.
+//!   these rules. Card A-4b adds `delete`, which removes one entry and, when
+//!   its leaf falls under `U/4`, packs it with a neighbour while it holds the
+//!   parent (§6.5); the pack step; the free of a merged page, through
+//!   `write_guard`, in the operation that unlinks it (§4.2, §5.6
+//!   I-LINK-ATOMIC); and the root collapse (§6.3).
 //! - `page`'s slotted body and `store` (card A-0, re-based on §3.1 by card
 //!   A-2): the E0 spike's page format with its page id and error type,
 //!   copied with provenance from `spikes/e0-btree`. They meet E0's
@@ -88,7 +92,7 @@
 //!
 //! - ids: write-back pools hold the current page map (§4.1), LPID allocation
 //!   (§4.2), the free set in memory (§4.3) and slot reuse (§4.4, §4.5) (card
-//!   A-3c), in memory only: persisted by A-7b; LPID freeing: A-4b;
+//!   A-3c), in memory only: persisted by A-7b;
 //! - the file header is encoded and selected (`meta`, `open`) but never
 //!   written or read: A-7c (step 4's meta write), A-7d (the open); map and
 //!   free-set persistence: A-7b;
@@ -105,7 +109,8 @@
 //! - fail-stop (§9.2), beyond `buf` (card A-3c-B): the mark in a frame
 //!   latch's wait predicate: A-4c; the WAL writer's errors: A-7c; C-T0 v8's
 //!   waits: B-1b, B-1c;
-//! - `btree`: no delete, pack, page free or root collapse (§6.5): A-4b; no
+//! - `btree`: no sweep traversal and no re-descent after a delete's pack
+//!   (§6.5, §10.4): A-4b-B; no GC rule or sweep job (§10.2): B-3; no
 //!   parked cursor or scan, only `seek_ge` (§6.6, §8): A-4e; no prefix
 //!   truncation: A-4d; no overflow chains, so tags 4, 5 and 8 and values over
 //!   `V_INLINE` are refused at insert (§6.7): A-5; the prune's `w` is its
