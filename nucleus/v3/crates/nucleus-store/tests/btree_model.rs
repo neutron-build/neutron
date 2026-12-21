@@ -15,6 +15,13 @@
 //! non-root parent, through the tall phase); G-ERR-AS-ROOT
 //! (`split_without_retained_ancestor_refused`); ROOT-MOVES and
 //! SPLIT-OFF-BY-ONE (`row_i_root_stable`).
+//!
+//! Card A-4b (Work 11) adds `tree_model_exact_delete`, §15.1's row I-TREE at
+//! A-4b, "full (splits and packs)", and its drain: the same operations with
+//! a `Delete` among them, the tall phase unchanged, then every key of the
+//! oracle deleted in two passes until the tree holds nothing. Its mutants:
+//! SPLIT-OFF-BY-ONE, SEP-NOT-UPDATED (the tall phase), PACK-SEP-STALE,
+//! ROOT-MOVES (its collapse form), LEAK-ON-PACK (through `leak_check`).
 
 mod btree_support;
 
@@ -25,7 +32,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use btree_support::tomb as tombstone;
 use btree_support::{FANOUT, Steer, TreeFile, invalid, leak_check, live, pin, said, store, walk};
 use nucleus_store::StoreError;
-use nucleus_store::btree::{BTree, Inserted, TreeEvent, TreeHook};
+use nucleus_store::btree::{BTree, Deleted, Inserted, PackOutcome, TreeEvent, TreeHook};
 use nucleus_store::buf::{Hold, PageKey, Pool};
 use nucleus_store::entry;
 use nucleus_store::page;
@@ -116,6 +123,14 @@ enum Op {
     },
     /// A `check`.
     Check,
+    /// A `delete` of an inserted entry or of one never inserted (card A-4b,
+    /// Work 11), resolved as `Get`'s key is.
+    Delete {
+        /// The user key's index.
+        key: usize,
+        /// Which inserted entry, by position; `None` for one never inserted.
+        at: Option<usize>,
+    },
 }
 
 fn op() -> impl Strategy<Value = Op> {
@@ -152,6 +167,17 @@ fn op() -> impl Strategy<Value = Op> {
     ]
 }
 
+/// The strategy of `tree_model_exact_delete` (card A-4b, Work 11): `op()`
+/// twice to a `Delete` drawn as `Get`'s key is. `op()` itself is not edited,
+/// since an arm more would change the cases its seed draws.
+fn op_d() -> impl Strategy<Value = Op> {
+    prop_oneof![
+        2 => op(),
+        1 => (0..KEYS, prop_oneof![1 => Just(None), 1 => (0..600usize).prop_map(Some)])
+            .prop_map(|(key, at)| Op::Delete { key, at })
+    ]
+}
+
 /// The model's state: the oracle and what the operations resolve against.
 struct Model {
     /// The oracle: every entry's key to its value.
@@ -183,8 +209,12 @@ impl Op {
     /// index and, where it has one, the position it names.
     fn tag(&self) -> u64 {
         match self {
-            Op::Insert { key, .. } | Op::Get { key, at: None } => *key as u64,
-            Op::Get { key, at: Some(at) } | Op::SeekGe { key, at, .. } => *key as u64 + *at as u64,
+            Op::Insert { key, .. } | Op::Get { key, at: None } | Op::Delete { key, at: None } => {
+                *key as u64
+            }
+            Op::Get { key, at: Some(at) }
+            | Op::SeekGe { key, at, .. }
+            | Op::Delete { key, at: Some(at) } => *key as u64 + *at as u64,
             Op::ReInsert { at } => *at as u64,
             Op::Check => 0,
         }
@@ -273,6 +303,261 @@ fn shape_holds(
     Ok(())
 }
 
+/// The generated operations (the loop body of `tree_model_exact`, card
+/// A-4a-C, Work 7, and of `tree_model_exact_delete`, card A-4b, Work 11):
+/// each resolved against the model and made on the tree, `shape_holds`
+/// every 50 operations and at the end. A `Delete` (card A-4b) is resolved
+/// as `Get`'s key is: the `at`-th inserted key, or the key at `NEVER`; the
+/// tree answers `Removed` iff the oracle held the key, which then leaves
+/// the oracle and `inserted`, else `Absent`.
+fn run_ops(
+    pool: &Pool<TreeFile>,
+    tree: &BTree<'_, TreeFile>,
+    model: &mut Model,
+    ops: &[Op],
+    original: u64,
+) -> Result<(), TestCaseError> {
+    for (at, op) in ops.iter().enumerate() {
+        match op {
+            Op::Insert {
+                key,
+                bytes,
+                tomb,
+                provisional,
+            } => {
+                let user = user_key(key % KEYS).map_err(|e| TestCaseError::fail(e.to_string()))?;
+                let provisional_key = entry::entry_key(&user, u64::MAX);
+                let make_provisional =
+                    *provisional == Some(true) && !model.oracle.contains_key(&provisional_key);
+                let (key, value) = if make_provisional {
+                    // A provisional tag-6 or tag-7 entry at the suffix
+                    // u64::MAX: 21 bytes of header, then the value for 6.
+                    let tag = if bytes.first().copied().unwrap_or(0) % 2 == 0 {
+                        entry::Tag::ProvLive
+                    } else {
+                        entry::Tag::ProvTombstone
+                    };
+                    let body = if tag == entry::Tag::ProvLive {
+                        let mut body = vec![0u8; 21];
+                        body.extend(bytes.iter().take(8));
+                        body
+                    } else {
+                        vec![0u8; 21]
+                    };
+                    (
+                        provisional_key,
+                        entry::encode_value(tag, &body)
+                            .map_err(|e| TestCaseError::fail(e.to_string()))?,
+                    )
+                } else {
+                    let ts = model.next_ts;
+                    model.next_ts += 1;
+                    let value = if *tomb {
+                        tombstone().map_err(|e| TestCaseError::fail(e.to_string()))?
+                    } else {
+                        live(bytes).map_err(|e| TestCaseError::fail(e.to_string()))?
+                    };
+                    (entry::entry_key(&user, ts), value)
+                };
+                prop_assert!(
+                    !model.oracle.contains_key(&key),
+                    "op {at}: the entry is fresh"
+                );
+                let out = tree.insert(&key, &value, 0);
+                prop_assert!(
+                    matches!(out, Ok(Inserted::New)),
+                    "op {at}: insert: {:?}",
+                    out.map_err(said)
+                );
+                model.oracle.insert(key.clone(), value);
+                model.inserted.push(key);
+            }
+            Op::ReInsert { at: pick } => {
+                let Some(key) = model.inserted_at(*pick) else {
+                    continue;
+                };
+                let value = model.oracle.get(&key).cloned();
+                prop_assert!(value.is_some(), "op {at}: an inserted entry");
+                let out = tree.insert(&key, &value.unwrap_or_default(), 0);
+                prop_assert!(
+                    matches!(out, Ok(Inserted::Identical)),
+                    "op {at}: re-insert: {:?}",
+                    out.map_err(said)
+                );
+            }
+            Op::Get { key: ki, at: pick } => {
+                let key = match pick {
+                    Some(at) => match model.inserted_at(*at) {
+                        Some(key) => key,
+                        None => continue,
+                    },
+                    None => entry::entry_key(
+                        &user_key(ki % KEYS).map_err(|e| TestCaseError::fail(e.to_string()))?,
+                        NEVER,
+                    ),
+                };
+                let got = tree
+                    .get(&key)
+                    .map_err(|e| TestCaseError::fail(format!("op {at}: {e}")))?;
+                prop_assert_eq!(got, model.oracle.get(&key).cloned(), "op {}: get", at);
+            }
+            Op::SeekGe {
+                key: ki,
+                form,
+                at: pick,
+                bytes,
+            } => {
+                let user = user_key(ki % KEYS).map_err(|e| TestCaseError::fail(e.to_string()))?;
+                let from = match form % 4 {
+                    0 => entry::prefix(&user),
+                    1 => entry::upper(&user),
+                    2 => match model.inserted_at(*pick) {
+                        Some(key) => key,
+                        None => continue,
+                    },
+                    _ => bytes.clone(),
+                };
+                let got = tree
+                    .seek_ge(&from)
+                    .map_err(|e| TestCaseError::fail(format!("op {at}: {e}")))?;
+                let want = model
+                    .oracle
+                    .range(from.clone()..)
+                    .next()
+                    .map(|(k, v)| (k.clone(), v.clone()));
+                prop_assert_eq!(got, want, "op {}: seek_ge from {:?}", at, from);
+            }
+            Op::Delete { key: ki, at: pick } => {
+                let key = match pick {
+                    Some(at) => match model.inserted_at(*at) {
+                        Some(key) => key,
+                        None => continue,
+                    },
+                    None => entry::entry_key(
+                        &user_key(ki % KEYS).map_err(|e| TestCaseError::fail(e.to_string()))?,
+                        NEVER,
+                    ),
+                };
+                let held = model.oracle.remove(&key);
+                let out = tree.delete(&key);
+                prop_assert_eq!(
+                    matches!(out, Ok(Deleted::Removed)),
+                    held.is_some(),
+                    "op {}: delete: {:?}; the oracle held the key: {}",
+                    at,
+                    out.map_err(said),
+                    held.is_some()
+                );
+                if held.is_some() {
+                    model.inserted.retain(|k| *k != key);
+                }
+            }
+            Op::Check => {
+                tree.check()
+                    .map_err(|e| TestCaseError::fail(format!("op {at}: check failed: {e}")))?;
+            }
+        }
+        if (at + 1) % 50 == 0 {
+            shape_holds(pool, tree, model, original, at)?;
+        }
+    }
+    shape_holds(pool, tree, model, original, ops.len())
+}
+
+/// The tall phase of `tree_model_exact` (card A-4a-C's rework, row 2; verdict
+/// A-4a-C-F3 (a)): maximum cells of the long groups, at drawn positions,
+/// until three levels and `TALL_SPLITS` splits under a non-root parent.
+/// `tree_model_exact_delete` (card A-4b) runs it unchanged, with no delete
+/// in it, so that it reaches height 3. Answers how many inserts it made.
+fn tall_phase(
+    pool: &Pool<TreeFile>,
+    tree: &BTree<'_, TreeFile>,
+    model: &mut Model,
+    ops: &[Op],
+    tall: &Tall,
+    original: u64,
+) -> Result<usize, TestCaseError> {
+    // The tall phase: maximum cells of the long groups, at drawn
+    // positions, until three levels and `TALL_SPLITS` splits under a
+    // non-root parent.
+    let value = live(&vec![0u8; page::v_inline(4096) - 1])
+        .map_err(|e| TestCaseError::fail(e.to_string()))?;
+    let mut draw = Draw::new(ops);
+    let (mut three, mut splits, mut made) = (0usize, 0usize, 0usize);
+    for i in 0..TALL_INSERTS {
+        if three > 0 && splits >= TALL_SPLITS {
+            break;
+        }
+        let group = KEYS - TALL_KEYS + (draw.next() % TALL_KEYS as u64) as usize;
+        let user = user_key(group).map_err(|e| TestCaseError::fail(e.to_string()))?;
+        let ts = model.next_ts;
+        model.next_ts += 1;
+        let key = entry::entry_key(&user, ts);
+        prop_assert!(
+            !model.oracle.contains_key(&key),
+            "tall {i}: the entry is fresh"
+        );
+        let (roots, under) = (
+            tall.roots.load(Ordering::SeqCst),
+            tall.under.load(Ordering::SeqCst),
+        );
+        let out = tree.insert(&key, &value, 0);
+        prop_assert!(
+            matches!(out, Ok(Inserted::New)),
+            "tall {i}: insert: {:?}",
+            out.map_err(said)
+        );
+        model.oracle.insert(key.clone(), value.clone());
+        model.inserted.push(key);
+        if tall.roots.load(Ordering::SeqCst) > roots {
+            three += 1;
+        }
+        if three > 0 && tall.under.load(Ordering::SeqCst) > under {
+            splits += 1;
+        }
+        made += 1;
+    }
+    prop_assert!(
+        three >= 1,
+        "the tall phase: the tree is not three levels high after {made} inserts"
+    );
+    prop_assert!(
+        splits >= TALL_SPLITS,
+        "the tall phase: {splits} splits under a non-root parent in {made} inserts, \
+         fewer than {TALL_SPLITS}"
+    );
+    prop_assert_eq!(three, 1, "the tall phase: one root split, to three levels");
+    shape_holds(pool, tree, model, original, ops.len() + made)?;
+    let height = tree
+        .check()
+        .map_err(|e| TestCaseError::fail(format!("tall: check failed: {e}")))?
+        .height;
+    prop_assert_eq!(
+        height,
+        3,
+        "the tall phase leaves the tree three levels high"
+    );
+    Ok(made)
+}
+
+/// The tree hook of `tree_model_exact_delete` (card A-4b, Work 11): counts
+/// the pack steps that merged, and forwards every event to `inner`, the tall
+/// phase's hook.
+fn merged_hook(merged: Arc<AtomicUsize>, inner: TreeHook) -> TreeHook {
+    Arc::new(move |event: &TreeEvent| {
+        if matches!(
+            event,
+            TreeEvent::PackReady {
+                outcome: PackOutcome::Merged,
+                ..
+            }
+        ) {
+            merged.fetch_add(1, Ordering::SeqCst);
+        }
+        inner(event);
+    })
+}
+
 // `tree_model_exact` is a `proptest!` function; its doc is on the function.
 proptest! {
     #![proptest_config(ProptestConfig {
@@ -313,164 +598,77 @@ proptest! {
         let original = tree.root();
         prop_assert_eq!(original, 1, "the first tree's root is LPID 1");
         let mut model = Model::new();
-        for (at, op) in ops.iter().enumerate() {
-            match op {
-                Op::Insert { key, bytes, tomb, provisional } => {
-                    let user = user_key(key % KEYS).map_err(|e| TestCaseError::fail(e.to_string()))?;
-                    let provisional_key = entry::entry_key(&user, u64::MAX);
-                    let make_provisional = *provisional == Some(true)
-                        && !model.oracle.contains_key(&provisional_key);
-                    let (key, value) = if make_provisional {
-                        // A provisional tag-6 or tag-7 entry at the suffix
-                        // u64::MAX: 21 bytes of header, then the value for 6.
-                        let tag = if bytes.first().copied().unwrap_or(0) % 2 == 0 {
-                            entry::Tag::ProvLive
-                        } else {
-                            entry::Tag::ProvTombstone
-                        };
-                        let body = if tag == entry::Tag::ProvLive {
-                            let mut body = vec![0u8; 21];
-                            body.extend(bytes.iter().take(8));
-                            body
-                        } else {
-                            vec![0u8; 21]
-                        };
-                        (
-                            provisional_key,
-                            entry::encode_value(tag, &body).map_err(|e| TestCaseError::fail(e.to_string()))?,
-                        )
-                    } else {
-                        let ts = model.next_ts;
-                        model.next_ts += 1;
-                        let value = if *tomb {
-                            tombstone().map_err(|e| TestCaseError::fail(e.to_string()))?
-                        } else {
-                            live(bytes).map_err(|e| TestCaseError::fail(e.to_string()))?
-                        };
-                        (entry::entry_key(&user, ts), value)
-                    };
-                    prop_assert!(
-                        !model.oracle.contains_key(&key),
-                        "op {at}: the entry is fresh"
-                    );
-                    let out = tree.insert(&key, &value, 0);
-                    prop_assert!(
-                        matches!(out, Ok(Inserted::New)),
-                        "op {at}: insert: {:?}",
-                        out.map_err(said)
-                    );
-                    model.oracle.insert(key.clone(), value);
-                    model.inserted.push(key);
-                }
-                Op::ReInsert { at: pick } => {
-                    let Some(key) = model.inserted_at(*pick) else {
-                        continue;
-                    };
-                    let value = model.oracle.get(&key).cloned();
-                    prop_assert!(value.is_some(), "op {at}: an inserted entry");
-                    let out = tree.insert(&key, &value.unwrap_or_default(), 0);
-                    prop_assert!(
-                        matches!(out, Ok(Inserted::Identical)),
-                        "op {at}: re-insert: {:?}",
-                        out.map_err(said)
-                    );
-                }
-                Op::Get { key: ki, at: pick } => {
-                    let key = match pick {
-                        Some(at) => match model.inserted_at(*at) {
-                            Some(key) => key,
-                            None => continue,
-                        },
-                        None => entry::entry_key(
-                            &user_key(ki % KEYS).map_err(|e| TestCaseError::fail(e.to_string()))?,
-                            NEVER,
-                        ),
-                    };
-                    let got = tree.get(&key).map_err(|e| TestCaseError::fail(format!("op {at}: {e}")))?;
-                    prop_assert_eq!(got, model.oracle.get(&key).cloned(), "op {}: get", at);
-                }
-                Op::SeekGe { key: ki, form, at: pick, bytes } => {
-                    let user = user_key(ki % KEYS).map_err(|e| TestCaseError::fail(e.to_string()))?;
-                    let from = match form % 4 {
-                        0 => entry::prefix(&user),
-                        1 => entry::upper(&user),
-                        2 => match model.inserted_at(*pick) {
-                            Some(key) => key,
-                            None => continue,
-                        },
-                        _ => bytes.clone(),
-                    };
-                    let got = tree.seek_ge(&from).map_err(|e| TestCaseError::fail(format!("op {at}: {e}")))?;
-                    let want = model
-                        .oracle
-                        .range(from.clone()..)
-                        .next()
-                        .map(|(k, v)| (k.clone(), v.clone()));
-                    prop_assert_eq!(got, want, "op {}: seek_ge from {:?}", at, from);
-                }
-                Op::Check => {
-                    tree.check().map_err(|e| TestCaseError::fail(format!("op {at}: check failed: {e}")))?;
-                }
-            }
-            if (at + 1) % 50 == 0 {
-                shape_holds(&pool, &tree, &model, original, at)?;
-            }
-        }
-        shape_holds(&pool, &tree, &model, original, ops.len())?;
+        run_ops(&pool, &tree, &mut model, &ops, original)?;
+        tall_phase(&pool, &tree, &mut model, &ops, &tall, original)?;
+    }
+}
 
-        // The tall phase: maximum cells of the long groups, at drawn
-        // positions, until three levels and `TALL_SPLITS` splits under a
-        // non-root parent.
-        let value = live(&vec![0u8; page::v_inline(4096) - 1])
-            .map_err(|e| TestCaseError::fail(e.to_string()))?;
-        let mut draw = Draw::new(&ops);
-        let (mut three, mut splits, mut made) = (0usize, 0usize, 0usize);
-        for i in 0..TALL_INSERTS {
-            if three > 0 && splits >= TALL_SPLITS {
-                break;
+// `tree_model_exact_delete` is a `proptest!` function; its doc is on the function.
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: 64,
+        rng_seed: RngSeed::Fixed(0x0A4A_0006),
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })]
+
+    /// §15.1's row I-TREE at A-4b, "full (splits and packs)" (card A-4b,
+    /// Work 11; S-STORE §6.1, §9.1; Notes Q8, Q18): the operations of
+    /// `tree_model_exact` with a `Delete` among them, drawn by [`op_d`]
+    /// (`op()` twice to a `Delete` once), 64 cases, seed `0x0A4A_0006`, the
+    /// next free one of this file's family, against the same `BTreeMap`
+    /// oracle; persistence off. Every 50 operations and at the end the tree's
+    /// shape holds. Then the tall phase unchanged, with no delete in it, so
+    /// that it reaches height 3 and SPLIT-OFF-BY-ONE and SEP-NOT-UPDATED are
+    /// judged as at A-4a. Then the drain: every key of the oracle, ascending,
+    /// deleted in two passes (every second key, then the rest), `shape_holds`
+    /// every 50 deletes and at the end, when the tree holds nothing. Over the
+    /// case at least one `PackReady` with outcome `Merged` fired. No
+    /// assertion names the height after the drain (card A-4b-B lowers it).
+    /// Mutants SPLIT-OFF-BY-ONE, SEP-NOT-UPDATED (the tall phase),
+    /// PACK-SEP-STALE, ROOT-MOVES (its collapse form), LEAK-ON-PACK.
+    #[test]
+    fn tree_model_exact_delete(ops in proptest::collection::vec(op_d(), 1..=600)) {
+        let (_file, pool) = store(4096, 34, FANOUT, 1).map_err(|e| TestCaseError::fail(e.to_string()))?;
+        let tall = Arc::new(Tall::default());
+        let merged = Arc::new(AtomicUsize::new(0));
+        let tree = BTree::create_with_hook(
+            &pool,
+            merged_hook(Arc::clone(&merged), tall_hook(Arc::clone(&tall))),
+        )
+        .map_err(|e| TestCaseError::fail(e.to_string()))?;
+        let original = tree.root();
+        prop_assert_eq!(original, 1, "the first tree's root is LPID 1");
+        let mut model = Model::new();
+        run_ops(&pool, &tree, &mut model, &ops, original)?;
+        tall_phase(&pool, &tree, &mut model, &ops, &tall, original)?;
+        // The drain: two passes over the oracle's keys, ascending.
+        let keys: Vec<Vec<u8>> = model.oracle.keys().cloned().collect();
+        prop_assert!(!keys.is_empty(), "the tree holds entries to drain");
+        let mut deletes = 0usize;
+        for pass in 0..2usize {
+            for (i, key) in keys.iter().enumerate().filter(|(i, _)| i % 2 == pass) {
+                let out = tree.delete(key);
+                prop_assert!(
+                    matches!(out, Ok(Deleted::Removed)),
+                    "drain {deletes} (key {i}): {:?}",
+                    out.map_err(said)
+                );
+                let held = model.oracle.remove(key);
+                prop_assert!(held.is_some(), "drain {deletes}: the oracle held the key");
+                model.inserted.retain(|k| k != key);
+                deletes += 1;
+                if deletes.is_multiple_of(50) {
+                    shape_holds(&pool, &tree, &model, original, ops.len() + deletes)?;
+                }
             }
-            let group = KEYS - TALL_KEYS + (draw.next() % TALL_KEYS as u64) as usize;
-            let user = user_key(group).map_err(|e| TestCaseError::fail(e.to_string()))?;
-            let ts = model.next_ts;
-            model.next_ts += 1;
-            let key = entry::entry_key(&user, ts);
-            prop_assert!(!model.oracle.contains_key(&key), "tall {i}: the entry is fresh");
-            let (roots, under) = (
-                tall.roots.load(Ordering::SeqCst),
-                tall.under.load(Ordering::SeqCst),
-            );
-            let out = tree.insert(&key, &value, 0);
-            prop_assert!(
-                matches!(out, Ok(Inserted::New)),
-                "tall {i}: insert: {:?}",
-                out.map_err(said)
-            );
-            model.oracle.insert(key.clone(), value.clone());
-            model.inserted.push(key);
-            if tall.roots.load(Ordering::SeqCst) > roots {
-                three += 1;
-            }
-            if three > 0 && tall.under.load(Ordering::SeqCst) > under {
-                splits += 1;
-            }
-            made += 1;
         }
+        shape_holds(&pool, &tree, &model, original, ops.len() + deletes)?;
+        prop_assert!(model.oracle.is_empty(), "the tree holds nothing after the drain");
         prop_assert!(
-            three >= 1,
-            "the tall phase: the tree is not three levels high after {made} inserts"
+            merged.load(Ordering::SeqCst) >= 1,
+            "at least one pack step merged over the case"
         );
-        prop_assert!(
-            splits >= TALL_SPLITS,
-            "the tall phase: {splits} splits under a non-root parent in {made} inserts, \
-             fewer than {TALL_SPLITS}"
-        );
-        prop_assert_eq!(three, 1, "the tall phase: one root split, to three levels");
-        shape_holds(&pool, &tree, &model, original, ops.len() + made)?;
-        let height = tree
-            .check()
-            .map_err(|e| TestCaseError::fail(format!("tall: check failed: {e}")))?
-            .height;
-        prop_assert_eq!(height, 3, "the tall phase leaves the tree three levels high");
     }
 }
 
