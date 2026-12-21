@@ -40,7 +40,19 @@
 //! HEIGHT-SKIP-POISONS, SKIP-NO-RELEASE
 //! (`sweep_step_skips_a_tree_past_the_height_bound`),
 //! SWEEP-ERRORS-UNMARKED, HEIGHT-SKIP-BY-CLASS
-//! (`sweep_step_marks_on_its_rules_error`; card A-4b-B-F1).
+//! (`sweep_step_marks_on_its_rules_error`; card A-4b-B-F1);
+//! REMOVE-MARKS-FIRST-PAGE-ONLY, G1-REMOVE-MARKS-NO-COPY,
+//! REMOVE-MARKS-COPY-AFTER-CHANGE
+//! (`sweep_removal_after_flip_copies_the_second_page`);
+//! NO-LEVEL-CHECK, FENCE-SHALLOW, AFTER-INCLUSIVE, FROM-EXCLUSIVE,
+//! CHECK-MARKS-DUP, CHECK-MARKS-PAST, FINISH-SKIP-UNCOUNTED,
+//! JUNCTION-NO-QUARTER (card A-4b-B-F3's tests, one mutant each:
+//! `sweep_step_refuses_a_cascade_at_level_one`,
+//! `sweep_resumes_at_the_lowest_fence`,
+//! `sweep_rule_sees_only_entries_past_the_position`,
+//! `sweep_rule_sees_the_entry_at_the_fence`, `sweep_step_refuses_bad_marks`,
+//! `sweep_finish_counts_an_inner_packs_skip`,
+//! `sweep_junction_walk_ends_at_a_page_not_under_quarter`).
 
 mod btree_support;
 mod btree_wb_support;
@@ -2834,5 +2846,1015 @@ fn sweep_step_marks_on_its_rules_error() -> Result<(), StoreError> {
             "C3 ({what}): no event fired"
         );
     }
+    Ok(())
+}
+
+// ---------------------------------------------- card A-4b-B-F3's tests
+
+/// A root over a leaf with one older version and a leaf of versions: the
+/// removal from `R`, the operation's second page, keeps image 1's epoch-1
+/// content of `R` (card A-4b-B-F3, verdict A-4b-B-F2's follow-up
+/// A-4b-B-F2-F1, the A-4b-B-F2 gate's own probe; S-STORE §5.6:
+/// "`write_guard(frame)` is the only way to mutate a page"; "It copies only if
+/// the frame's content epoch `< e` ... In that case it first copies the bytes
+/// into an epoch-copy frame"; §6.5 "Full": "Otherwise, do nothing"; §10.4 step
+/// 3: "Delete the marked entries, in this step's mutation"; §13: "Pages
+/// created or mutated only after the flip are not part of the image"). With
+/// `R`, the removals run in `pack::step`'s closure through `remove_marks`,
+/// `L`'s first and then `R`'s, and each page goes through `mutate` on its
+/// own: the copy of one page is not the copy of the other. Here `L` has a
+/// mark, so its removal is the operation's first mutation and `R`'s is the
+/// second page's only one. On a `WbFile` pool: a root (3) over `L` (1), a
+/// leaf of 35 cells of cost 100, the user key `0x01‖0` at ts 10 and at ts 5,
+/// then `0x01‖j` for `j` from 1 to 33, and `R` (2), a leaf of the ten user
+/// keys `0x02‖j`, each at ts 10 and at ts 5, every page dirty in epoch 1
+/// when its cells are recorded; S1's flip makes epoch 2. A sweep under
+/// `OldVersions { w: 10 }` takes three calls: the first packs `(1, 2)` and
+/// answers `Full`, since `L`'s copy, the removal made, is 3400 and `R`'s
+/// 1000, past the budget 3444 together, and the first cell alone would make
+/// 3500; the second is the leaf step on `R`, the rightmost child, with no
+/// mark past the position, so no removal; the third is `finish` at the root,
+/// which has two children, and answers `Done { skips: 0 }`. `L` then holds
+/// 34 cells and `R` ten, each key's newest version alone. After
+/// `s1_checkpoint` and `s2_tree_pages`: image 1 maps exactly {1, 2, 3} and
+/// each page holds its recorded cells of epoch 1; `leak_check` holds and the
+/// store is unmarked. Mutants REMOVE-MARKS-FIRST-PAGE-ONLY (in
+/// `remove_marks`, a page after the operation's first mutation is
+/// `mark_dirty` alone: `R` is dirty in epoch 2 with no copy, so image 1 maps
+/// `[1, 3]`), G1-REMOVE-MARKS-NO-COPY (`mutate(…)` becomes `mark_dirty`:
+/// image 1 maps `[3]`) and REMOVE-MARKS-COPY-AFTER-CHANGE (`mutate(…)` after
+/// the removal loop: image 1's page 1 holds 34 cells against the 35 of
+/// epoch 1).
+#[test]
+fn sweep_removal_after_flip_copies_the_second_page() -> Result<(), StoreError> {
+    let (file, pool) = wb_store()?;
+    let mut l = vec![cell_ts(&[0x01, 0], 10, 100)?, cell_ts(&[0x01, 0], 5, 100)?];
+    for j in 1..34 {
+        l.push(cell(&[0x01, byte(j)?], 100)?);
+    }
+    let shape = Shape::inner(vec![(Shape::leaf(l), sep(0x02))], versions_leaf(0x02, 10)?);
+    let root = build_wb(&pool, &shape)?;
+    assert_eq!(root, 3, "L is 1 and R is 2, then the root");
+    let mut recorded: BTreeMap<u64, Cells> = BTreeMap::new();
+    for x in 1..=root {
+        let p = pin_wb(&pool, lpid(x), &Hold::nothing())?;
+        let g = p.latch_shared()?;
+        assert!(
+            g.is_dirty() && g.content_epoch() == 1,
+            "page {x} is dirty in epoch 1"
+        );
+        drop(g);
+        drop(p);
+        recorded.insert(x, cells_of(&pool, x)?);
+    }
+    match (recorded.get(&1), recorded.get(&2), recorded.get(&3)) {
+        (Some(Cells::Leaf(l_cells)), Some(Cells::Leaf(r_cells)), Some(top)) => {
+            assert_eq!(l_cells.len(), 35, "L: 35 cells of epoch 1 recorded");
+            assert_eq!(r_cells.len(), 20, "R: 20 cells of epoch 1 recorded");
+            assert_eq!(
+                top,
+                &Cells::Inner(vec![(1, sep(0x02))], 2),
+                "the root over L, with R as its right-most child"
+            );
+        }
+        _ => return Err(invalid("the record loop left one of pages 1, 2 and 3 out")),
+    }
+    assert_eq!(s1_flip(&pool)?, 2, "S1's flip");
+    let steer = Steer::new();
+    steer.restart_budget(CALLS);
+    let tree = BTree::at(&pool, root).with_hook(steer.hook());
+    let mut pos = SweepPos::start();
+    let calls = sweep(&tree, &steer, &mut pos, &mut OldVersions { w: 10 }, CALLS)?;
+    assert_eq!(
+        calls.len(),
+        3,
+        "the leaf step with R, the leaf step on R, finish at the root: {calls:?}"
+    );
+    assert_eq!(
+        packs_of(&calls),
+        vec![vec![ready(3, 1, 2, PackOutcome::Full)], vec![], vec![]],
+        "one pack, Full; then two calls that pack nothing"
+    );
+    assert_eq!(
+        calls[2].answered,
+        Swept::Done { skips: 0 },
+        "the root has two children"
+    );
+    let mut l_keys = Vec::with_capacity(34);
+    l_keys.push(cell_ts(&[0x01, 0], 10, 100)?.key);
+    for j in 1..34 {
+        l_keys.push(cell(&[0x01, byte(j)?], 100)?.key);
+    }
+    let list = leaf_of(&cells_of(&pool, 1)?, "L")?;
+    assert_eq!(list.len(), 34, "L's older version removed");
+    let keys: Vec<&[u8]> = list.iter().map(|c| c.0.as_slice()).collect();
+    assert_eq!(
+        keys, l_keys,
+        "L's 34 cells: [0x01, 0] at ts 10, then [0x01, j] at ts 5"
+    );
+    let mut newest = Vec::with_capacity(10);
+    for j in 0..10 {
+        newest.push(cell_ts(&[0x02, byte(j)?], 10, 100)?.key);
+    }
+    let list = leaf_of(&cells_of(&pool, 2)?, "R")?;
+    assert_eq!(list.len(), 10, "R's older versions removed");
+    let keys: Vec<&[u8]> = list.iter().map(|c| c.0.as_slice()).collect();
+    assert_eq!(keys, newest, "R's ten newest versions, one of each key");
+    let image = s1_checkpoint(&pool)?;
+    let pages: BTreeMap<u64, Vec<u8>> =
+        s2_tree_pages(&file, image, &geometry(FANOUT)?).map_err(|e| invalid(&e))?;
+    assert_eq!(
+        pages.keys().copied().collect::<Vec<_>>(),
+        vec![1, 2, 3],
+        "the second marked page"
+    );
+    for (x, bytes) in &pages {
+        assert_eq!(
+            cells_in(bytes)?,
+            recorded
+                .get(x)
+                .cloned()
+                .ok_or_else(|| invalid("a page the tree never held"))?,
+            "image 1's page {x} holds its cells of epoch 1"
+        );
+    }
+    leak_check_wb(&pool, &[root])?;
+    assert_eq!(pool.poison().class(), None, "the store is unmarked");
+    Ok(())
+}
+
+/// A rule that marks nothing and records the length of each list it is
+/// given (card A-4b-B-F3): what a sweep step handed §10.2, counted.
+struct CountingGc {
+    /// What each call of `marks` was given: the length of `L`'s list and
+    /// that of `R`'s, in order.
+    seen: Vec<(usize, usize)>,
+}
+
+impl GcStep for CountingGc {
+    fn marks(&mut self, l: &[(&[u8], &[u8])], r: &[(&[u8], &[u8])]) -> Result<Marks, StoreError> {
+        self.seen.push((l.len(), r.len()));
+        Ok(Marks {
+            l: Vec::new(),
+            r: Vec::new(),
+        })
+    }
+}
+
+/// The rule is given `L`'s entries past the resume position alone (card
+/// A-4b-B-F3, verdict A-4b-B's follow-up A-4b-B-F3, the A-4b-B gate's own S06
+/// test; S-STORE §10.4 step 2: "Apply §10.2 in order to `L`'s entries past
+/// the resume position, then to all of `R`'s"). The tree of
+/// `sweep_step_shape`, a root (4) over three leaves of 20, swept under
+/// `CountingGc`, which marks nothing: the same four calls as under `NoGc`.
+/// The rule's lists are `(20, 20)` at call 1, all of `L` and `R`; `(0, 20)`
+/// at call 2, whose `L`, leaf 2, kept its last six cells when 14 moved to
+/// leaf 1, none past the position "after `R`'s last entry key"; and `(0, 0)`
+/// at call 3, the leaf step on the merged leaf, whose 26 cells all lie at or
+/// before the position. Then height 2, 3 pages, `leak_check` holds and the
+/// store is unmarked. Mutant S06-AFTER-INCLUSIVE (`cells_before`'s `After`
+/// counts the entry at `x` as past it: call 2 sees `(1, 20)`).
+#[test]
+fn sweep_rule_sees_only_entries_past_the_position() -> Result<(), StoreError> {
+    let pool = tree_store()?;
+    let root = build_tree(&pool, &three_leaves()?)?;
+    assert_eq!(root, 4, "the leaves 1, 2, 3, then the root");
+    let steer = Steer::new();
+    steer.restart_budget(CALLS);
+    let tree = BTree::at(&pool, root).with_hook(steer.hook());
+    let mut pos = SweepPos::start();
+    let mut gc = CountingGc { seen: Vec::new() };
+    let calls = sweep(&tree, &steer, &mut pos, &mut gc, CALLS)?;
+    assert_eq!(calls.len(), 4, "four calls, as under NoGc: {calls:?}");
+    assert_eq!(gc.seen.first(), Some(&(20, 20)), "call 1: all of L and R");
+    assert_eq!(
+        gc.seen.get(1),
+        Some(&(0, 20)),
+        "call 2: nothing of L at or before x: {:?}",
+        gc.seen
+    );
+    assert_eq!(
+        gc.seen,
+        vec![(20, 20), (0, 20), (0, 0)],
+        "three rule calls: the rule sees only what lies past the position"
+    );
+    let stats = checked(&tree)?;
+    assert_eq!((stats.height, stats.pages), (2, 3), "{stats:?}");
+    leak_check(&pool, std::slice::from_ref(&tree))?;
+    assert_eq!(pool.poison().class(), None, "the store is unmarked");
+    Ok(())
+}
+
+/// A step "from `f`" gives the rule the entry whose key is `f` (card
+/// A-4b-B-F3, verdict A-4b-B's follow-up A-4b-B-F3, the A-4b-B gate's own S07
+/// test; S-STORE §10.4 step 1: "record the **fence** `f`: the lowest
+/// separator to the right of the path"; "After the cascade": "otherwise the
+/// position becomes 'from `f`'"; step 2: "`L`'s entries past the resume
+/// position, then to all of `R`'s"). The tree of `sweep_visits_every_leaf_once`
+/// (ii), height 3, with the root's one separator equal to leaf 6's first
+/// entry key: the leaves 1–4 under 5, whose separators are 330 bytes each,
+/// the leaves 6–9 under 10, the root 11. Swept under `CountingGc`:
+/// `(1,2)`, `(2,3)`, `(3,4)` under 5, all `Full`; the leaf 4 step; then
+/// `finish(5)`, page 5 being at 1032, not under `U/4`, ends the cascade at
+/// the fence, the root's separator, and call 5 ends at `From(f)`. The
+/// rule's lists at that step are `(34, 34)`: leaf 6's first entry has the
+/// key `f`, and an entry at `f` is past a position "from `f`". Eight rule
+/// calls in eleven; then height 3, 11 pages, `leak_check` holds and the
+/// store is unmarked. Mutant S07-FROM-EXCLUSIVE (`cells_before`'s `From`
+/// passes over the entry at `f`: `(33, 34)`).
+#[test]
+fn sweep_rule_sees_the_entry_at_the_fence() -> Result<(), StoreError> {
+    let f = side_key(6, 0)?;
+    let under_5 = Shape::inner(
+        vec![
+            (side_leaf(1, 34, 100)?, long_sep(2, 330)),
+            (side_leaf(2, 34, 100)?, long_sep(3, 330)),
+            (side_leaf(3, 34, 100)?, long_sep(4, 330)),
+        ],
+        side_leaf(4, 34, 100)?,
+    );
+    let under_10 = Shape::inner(
+        vec![
+            (side_leaf(6, 34, 100)?, sep(7)),
+            (side_leaf(7, 34, 100)?, sep(8)),
+            (side_leaf(8, 34, 100)?, sep(9)),
+        ],
+        side_leaf(9, 34, 100)?,
+    );
+    let shape = Shape::inner(vec![(under_5, f.clone())], under_10);
+    let pool = tree_store()?;
+    let root = build_tree(&pool, &shape)?;
+    assert_eq!(
+        root, 11,
+        "the leaves 1 to 4, page 5, the leaves 6 to 9, page 10, the root"
+    );
+    let steer = Steer::new();
+    steer.restart_budget(CALLS);
+    let tree = BTree::at(&pool, root).with_hook(steer.hook());
+    let mut pos = SweepPos::start();
+    let mut gc = CountingGc { seen: Vec::new() };
+    let calls = sweep(&tree, &steer, &mut pos, &mut gc, CALLS)?;
+    assert_eq!(calls.len(), 11, "11 calls: {calls:?}");
+    let from_f = calls
+        .iter()
+        .position(|c| c.pos.position == Position::From(Some(f.clone())))
+        .ok_or_else(|| invalid("no call ends at From(f)"))?;
+    assert_eq!(
+        from_f,
+        4,
+        "call 5 ends the cascade at From(f): {:?}",
+        packs_of(&calls)
+    );
+    assert_eq!(
+        gc.seen.get(4),
+        Some(&(34, 34)),
+        "the step from f gives all 34 of leaf 6: {:?}",
+        gc.seen
+    );
+    assert_eq!(
+        gc.seen,
+        vec![
+            (34, 34),
+            (0, 34),
+            (0, 34),
+            (0, 0),
+            (34, 34),
+            (0, 34),
+            (0, 34),
+            (0, 0)
+        ],
+        "eight rule calls: an entry at the fence is past the position"
+    );
+    assert_eq!(
+        pos,
+        SweepPos {
+            position: Position::From(None),
+            cascade: None,
+            skips: 0
+        },
+        "tree end, nothing skipped"
+    );
+    let stats = checked(&tree)?;
+    assert_eq!((stats.height, stats.pages), (3, 11), "{stats:?}");
+    leak_check(&pool, std::slice::from_ref(&tree))?;
+    assert_eq!(pool.poison().class(), None, "the store is unmarked");
+    Ok(())
+}
+
+/// A rule that answers the marks it was built with, whatever lists it is
+/// given (card A-4b-B-F3): a rule that marks an index twice, that marks in
+/// descending order, or that marks past its list, none of which a correct
+/// engine gives.
+struct BadMarks {
+    /// The indexes the rule answers for `L`.
+    l: Vec<usize>,
+    /// The indexes the rule answers for `R`.
+    r: Vec<usize>,
+}
+
+impl GcStep for BadMarks {
+    fn marks(&mut self, _: &[(&[u8], &[u8])], _: &[(&[u8], &[u8])]) -> Result<Marks, StoreError> {
+        Ok(Marks {
+            l: self.l.clone(),
+            r: self.r.clone(),
+        })
+    }
+}
+
+/// A rule's marks that no correct rule gives are refused before anything is
+/// removed (card A-4b-B-F3, verdict A-4b-B's follow-up A-4b-B-F3; S-STORE
+/// §10.4 step 2: "`L`'s entries past the resume position, then to all of
+/// `R`'s"; §9.2: "A check that a correct engine never fails … fails with
+/// **XX000**"; `GcStep::marks`: "An index past its list, or a list that is
+/// not ascending, is `Invalid` (XX000) by the step"). Four cases, each on
+/// its own store, since the refusal fail-stops it, under a recording `Steer`
+/// with no pause: (a) a leaf root of five cells, the rule marking `L[1]`
+/// twice; (b) the same tree, the rule's list for `L` descending, `[4, 2]`,
+/// refused by the same check as (a); (c) the same tree, `L[5]`, past the
+/// five cells the rule was given; (d) the tree of `sweep_step_shape`,
+/// `R[20]`, past `R`'s twenty, `L`'s empty list passing first. Each answers
+/// `Invalid` with its own text, XX000; the store is marked and one broadcast
+/// is made; the step fired `GateAcquired` alone, no `PackReady` and no
+/// `FirstMutation`, which is the evidence that nothing was removed, since
+/// every removal goes through `mutate` first; the token is as it was; a
+/// second step answers `Stopped` and fires no event. The answer is asserted
+/// before any read, because the store is then fail-stopped. Mutants
+/// S26-CHECK-MARKS-DUP (`check_marks` lets a repeated mark through: (a) and
+/// (b) answer `Done { skips: 0 }` and the leaf is left with three cells) and
+/// S27-CHECK-MARKS-PAST (an index equal to its list's length passes: (c)
+/// answers `Corrupt`, XX001, after a `FirstMutation`).
+#[test]
+fn sweep_step_refuses_bad_marks() -> Result<(), StoreError> {
+    for (case, three, l, r, root_want, text) in [
+        (
+            "(a)",
+            false,
+            vec![1, 1],
+            Vec::new(),
+            1,
+            "sweep_step: the rule's marks for L are not ascending at index 1 (S-STORE §10.4 \
+             step 3)",
+        ),
+        (
+            "(b)",
+            false,
+            vec![4, 2],
+            Vec::new(),
+            1,
+            "sweep_step: the rule's marks for L are not ascending at index 2 (S-STORE §10.4 \
+             step 3)",
+        ),
+        (
+            "(c)",
+            false,
+            vec![5],
+            Vec::new(),
+            1,
+            "sweep_step: the rule marked L[5], past the 5 cells it was given (S-STORE §10.4 \
+             step 2)",
+        ),
+        (
+            "(d)",
+            true,
+            Vec::new(),
+            vec![20],
+            4,
+            "sweep_step: the rule marked R[20], past the 20 cells it was given (S-STORE §10.4 \
+             step 2)",
+        ),
+    ] {
+        let pool = tree_store()?;
+        let shape = if three {
+            three_leaves()?
+        } else {
+            side_leaf(1, 5, 100)?
+        };
+        let root = build_tree(&pool, &shape)?;
+        assert_eq!(root, root_want, "{case}: the fixture's root");
+        let steer = Steer::new();
+        steer.restart_budget(CALLS);
+        let tree = BTree::at(&pool, root).with_hook(steer.hook());
+        let mut pos = SweepPos::start();
+        let before = pos.clone();
+        let broadcasts = pool.broadcast_count();
+        // The answer, before any read of the store.
+        let mut gc = BadMarks { l, r };
+        let Err(err) = tree.sweep_step(&mut pos, &mut gc) else {
+            return Err(invalid(&format!(
+                "{case}: a step under a rule that marked badly answered"
+            )));
+        };
+        assert!(
+            matches!(&err, StoreError::Invalid(got) if got.as_str() == text),
+            "{case}: the refusal's text, but the step answered {err:?}"
+        );
+        assert_eq!(err.sqlstate(), Sqlstate::InternalError, "{case}: XX000");
+        assert_eq!(
+            pool.poison().class(),
+            Some(Sqlstate::InternalError),
+            "{case}: the store is marked"
+        );
+        assert_eq!(
+            pool.broadcast_count(),
+            broadcasts + 1,
+            "{case}: one broadcast, the refusal's"
+        );
+        assert_eq!(
+            steer.log(),
+            vec![TreeEvent::GateAcquired],
+            "{case}: the gate's acquire alone: no PackReady, no FirstMutation"
+        );
+        assert_eq!(pos, before, "{case}: the token as it was");
+        let Err(again) = tree.sweep_step(&mut pos, &mut NoGc) else {
+            return Err(invalid(&format!(
+                "{case}: a second step on the marked store answered"
+            )));
+        };
+        assert!(
+            matches!(&again, StoreError::Stopped(class) if *class == Sqlstate::InternalError),
+            "{case}: {again:?}"
+        );
+        assert_eq!(
+            steer.log(),
+            vec![TreeEvent::GateAcquired],
+            "{case}: no event fired"
+        );
+    }
+    Ok(())
+}
+
+/// A token whose cascade names a level where no inner page lies is refused
+/// before the gate (card A-4b-B-F3, verdict A-4b-B's follow-up A-4b-B-F3;
+/// S-STORE §10.4 "Addressing": "count levels from the leaves (a leaf is
+/// level 1)"; `finish(X)` "runs on an inner page `X`"; §9.2's XX000; the
+/// comment at `sweep.rs`'s check). Two cases, `level` 0 and 1, each on its
+/// own store, on the tree of `sweep_step_shape`, under a recording `Steer`
+/// with no pause: the token is "after" leaf 2's last key with a cascade at
+/// that level. `sweep_step` answers `Invalid`, XX000, naming the level; the
+/// check comes before `Op::new`, so nothing was latched and the log is
+/// empty, not even `GateAcquired`; the store is marked and one broadcast is
+/// made; the token is as it was; a second step answers `Stopped` and fires
+/// no event. Mutant S02-NO-LEVEL-CHECK (the check never fires, and the step
+/// runs: at level 1 `finish` takes leaf 2 for an inner page and answers
+/// `Ok(Step)` at `From(sep(0x03))`; at level 0 it answers `Internal`, since
+/// no page sits at the path's index 2).
+#[test]
+fn sweep_step_refuses_a_cascade_at_level_one() -> Result<(), StoreError> {
+    for level in [0u32, 1] {
+        let pool = tree_store()?;
+        let root = build_tree(&pool, &three_leaves()?)?;
+        assert_eq!(root, 4, "level {level}: the leaves 1, 2, 3, then the root");
+        let steer = Steer::new();
+        steer.restart_budget(CALLS);
+        let tree = BTree::at(&pool, root).with_hook(steer.hook());
+        let mut pos = SweepPos {
+            position: Position::After(side_key(0x02, 19)?),
+            cascade: Some(Cascade {
+                level,
+                junction: false,
+            }),
+            skips: 0,
+        };
+        let before = pos.clone();
+        let broadcasts = pool.broadcast_count();
+        let want = format!(
+            "sweep_step: the token's cascade names level {level}, where no inner page lies \
+             (S-STORE §10.4 step 5)"
+        );
+        let Err(err) = tree.sweep_step(&mut pos, &mut NoGc) else {
+            return Err(invalid(&format!(
+                "level {level}: a step under a cascade at that level answered"
+            )));
+        };
+        assert!(
+            matches!(&err, StoreError::Invalid(got) if got.as_str() == want),
+            "level {level}: {err:?}"
+        );
+        assert_eq!(
+            err.sqlstate(),
+            Sqlstate::InternalError,
+            "level {level}: XX000"
+        );
+        assert_eq!(
+            pool.poison().class(),
+            Some(Sqlstate::InternalError),
+            "level {level}: the store is marked"
+        );
+        assert_eq!(
+            pool.broadcast_count(),
+            broadcasts + 1,
+            "level {level}: one broadcast, the refusal's"
+        );
+        assert!(
+            steer.log().is_empty(),
+            "level {level}: no GateAcquired, the gate is never taken: {:?}",
+            steer.log()
+        );
+        assert_eq!(pos, before, "level {level}: the token as it was");
+        let Err(again) = tree.sweep_step(&mut pos, &mut NoGc) else {
+            return Err(invalid(&format!(
+                "level {level}: a second step on the marked store answered"
+            )));
+        };
+        assert!(
+            matches!(&again, StoreError::Stopped(class) if *class == Sqlstate::InternalError),
+            "level {level}: {again:?}"
+        );
+        assert!(steer.log().is_empty(), "level {level}: still no event");
+    }
+    Ok(())
+}
+
+/// A cascade that ends at a level-2 page whose parent is not the root's
+/// right-most child resumes at the parent's separator, the lowest separator
+/// to the right of the path (card A-4b-B-F3, verdict A-4b-B's follow-up
+/// A-4b-B-F3, the A-4b-B gate's own S03 test; S-STORE §10.4 step 1: "record
+/// the **fence** `f`: the lowest separator to the right of the path";
+/// "After the cascade": "otherwise the position becomes 'from `f`'"). A
+/// height-4 tree of ten leaves of 34: `C` (5) over the leaves 1–4, its
+/// three separators 330 bytes each, so it is at 1032; `D` (8) over the
+/// leaves 6 and 7; `A` (9) over `C` and `D`, its separator `sep(6)`; `E`
+/// (12) over the leaves 10 and 11; `F` (15) over the leaves 13 and 14; `B`
+/// (16) over `E` and `F`; the root (17) over `A` and `B`. Swept under `NoGc`,
+/// 21 calls. Three `Full` leaf packs under `C`, the leaf 4 step, and
+/// `finish(C)`: `C` is not under `U/4`, so the cascade ends at the fence,
+/// which is `A`'s separator `sep(6)`, not the root's `sep(0x0A)`, and leaf
+/// 6, `D`'s first, is a pack's left page exactly once. `D` goes up; the
+/// pack `(9, 16)` merges and the root, left one child, collapses; the
+/// junction walk's first pack merges `D` with `E`, then the walk meets the
+/// leaf; `D`, which now holds four leaves, is finished again and merges
+/// `F`; the rest are leaf packs under `D`. Then height 3, 13 pages, four
+/// LPIDs freed, `leak_check` holds and the store is unmarked. Mutant
+/// S03-FENCE-SHALLOW (`fence` reads the shallowest page first: call 5 ends
+/// at the root's separator, the sweep resumes in `B`'s subtree, and leaf 6
+/// is never a pack's left page).
+#[test]
+fn sweep_resumes_at_the_lowest_fence() -> Result<(), StoreError> {
+    let full = PackOutcome::Full;
+    let c = Shape::inner(
+        vec![
+            (side_leaf(1, 34, 100)?, long_sep(2, 330)),
+            (side_leaf(2, 34, 100)?, long_sep(3, 330)),
+            (side_leaf(3, 34, 100)?, long_sep(4, 330)),
+        ],
+        side_leaf(4, 34, 100)?,
+    );
+    let d = Shape::inner(
+        vec![(side_leaf(6, 34, 100)?, sep(7))],
+        side_leaf(7, 34, 100)?,
+    );
+    let a = Shape::inner(vec![(c, sep(6))], d);
+    let e = Shape::inner(
+        vec![(side_leaf(0x0A, 34, 100)?, sep(0x0B))],
+        side_leaf(0x0B, 34, 100)?,
+    );
+    let f = Shape::inner(
+        vec![(side_leaf(0x0D, 34, 100)?, sep(0x0E))],
+        side_leaf(0x0E, 34, 100)?,
+    );
+    let b = Shape::inner(vec![(e, sep(0x0D))], f);
+    let shape = Shape::inner(vec![(a, sep(0x0A))], b);
+    let pool = tree_store()?;
+    let root = build_tree(&pool, &shape)?;
+    assert_eq!(
+        root, 17,
+        "the leaves 1 to 4, C (5), the leaves 6 and 7, D (8), A (9), the leaves 10 and 11, E \
+         (12), the leaves 13 and 14, F (15), B (16), the root"
+    );
+    assert_eq!(
+        own_used(&tree_bytes(&pool, 5)?)?,
+        1032,
+        "C is at 1032, at or over U/4"
+    );
+    let steer = Steer::new();
+    steer.restart_budget(CALLS);
+    let tree = BTree::at(&pool, root).with_hook(steer.hook());
+    let mut pos = SweepPos::start();
+    let calls = sweep(&tree, &steer, &mut pos, &mut NoGc, CALLS)?;
+    assert_eq!(calls.len(), 21, "21 calls: {calls:?}");
+    let packs = packs_of(&calls);
+    assert_eq!(
+        packs[..5],
+        vec![
+            vec![ready(5, 1, 2, full)],
+            vec![ready(5, 2, 3, full)],
+            vec![ready(5, 3, 4, full)],
+            vec![],
+            vec![],
+        ],
+        "calls 1 to 5: three Full leaf packs under C, the leaf 4 step, finish(C)"
+    );
+    assert_eq!(
+        calls[3].pos.cascade,
+        Some(Cascade {
+            level: 2,
+            junction: false
+        }),
+        "after call 4: finish(C) is due"
+    );
+    assert_eq!(calls[4].answered, Swept::Step, "call 5");
+    assert_eq!(calls[4].packs, vec![], "call 5 packs nothing");
+    assert_eq!(
+        calls[4].pos,
+        SweepPos {
+            position: Position::From(Some(sep(6))),
+            cascade: None,
+            skips: 0
+        },
+        "call 5: C is not under U/4, so the cascade ends at the fence, A's separator, the \
+         lowest to the right of the path and not the root's"
+    );
+    assert_eq!(
+        left_pages(&calls, &[6]),
+        vec![6],
+        "leaf 6 (D's first) is a pack's left page once: {:?}",
+        packs_of(&calls)
+    );
+    assert_eq!(
+        packs[5..10],
+        vec![
+            vec![ready(8, 6, 7, full)],
+            vec![],
+            vec![],
+            vec![ready(17, 9, 16, PackOutcome::Merged), collapsed(9)],
+            vec![ready(17, 8, 12, PackOutcome::Merged)],
+        ],
+        "calls 6 to 10: D goes up; (9, 16) merges and the root collapses; the walk's first \
+         pack merges D with E"
+    );
+    assert_eq!(
+        packs[10..],
+        vec![
+            vec![],
+            vec![ready(8, 7, 10, full)],
+            vec![ready(8, 10, 11, full)],
+            vec![],
+            vec![ready(17, 8, 15, PackOutcome::Merged)],
+            vec![],
+            vec![ready(8, 11, 13, full)],
+            vec![ready(8, 13, 14, full)],
+            vec![],
+            vec![],
+            vec![],
+        ],
+        "calls 11 to 21: the walk meets the leaf; D, with four leaves, is finished again and \
+         merges F; the rest are leaf packs under D"
+    );
+    assert_eq!(
+        calls[20].answered,
+        Swept::Done { skips: 0 },
+        "call 21: the root has two children"
+    );
+    assert_eq!(
+        pos,
+        SweepPos {
+            position: Position::From(None),
+            cascade: None,
+            skips: 0
+        },
+        "tree end, nothing skipped"
+    );
+    let stats = checked(&tree)?;
+    assert_eq!(
+        (stats.height, stats.pages),
+        (3, 13),
+        "height 3, 13 pages: {stats:?}"
+    );
+    assert_eq!(
+        tree_cells(&pool, 17)?,
+        Cells::Inner(vec![(5, sep(6))], 8),
+        "the root over C and D, which holds every other leaf"
+    );
+    assert_eq!(
+        tree.pages()?,
+        vec![1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 13, 14, 17],
+        "every page but the four merged or collapsed away"
+    );
+    assert_eq!(freed(&pool)?, BTreeSet::from([9, 12, 15, 16]));
+    leak_check(&pool, std::slice::from_ref(&tree))?;
+    assert_eq!(pool.poison().class(), None, "the store is unmarked");
+    Ok(())
+}
+
+/// A junction walk that meets an inner page at or above `U/4` ends there
+/// (card A-4b-B-F3, verdict A-4b-B's follow-up A-4b-B-F3; S-STORE §10.4
+/// "The junction walk": "If `c` is an inner page with `used(c) < U/4`, run
+/// `pack(X, c, c_r)` and count any skip"; "Otherwise, stop"; "After the
+/// cascade": "otherwise the position becomes 'from `f`'"). A height-4 tree:
+/// `c` (5) over the leaves 1–4, its separators 330 bytes each, so it is at
+/// 1032 and stays there, its leaves' packs being `Full`; `x` (6) over `c`;
+/// `y` (8) over the leaf 7; `x_r` (9) over `y`; the root (10) over `x` and
+/// `x_r`. Swept under `NoGc`, 10 calls: three `Full` leaf packs under `c`;
+/// the leaf 4 step; `finish(c)`, `c` being `x`'s right-most child, goes up;
+/// `finish(x)` packs `(6, 9)`, which merges, and the root, left one child,
+/// collapses; the junction walk from the root meets `c`, an inner page not
+/// under `U/4`, packs nothing and ends the cascade at the fence `sep(6)`,
+/// the root's separator; from `sep(6)`, the leaf 7 step, `finish(y)` goes
+/// up, and `finish` at the root answers `Done { skips: 0 }`. Then height 3,
+/// 8 pages, two LPIDs freed, `leak_check` holds and the store is unmarked.
+/// Mutant S19-JUNCTION-NO-QUARTER (the walk packs any inner `c`: call 7
+/// packs `(5, 8)`, `Merged` with `RootCollapsed { child: 5 }`, and goes one
+/// level down).
+#[test]
+fn sweep_junction_walk_ends_at_a_page_not_under_quarter() -> Result<(), StoreError> {
+    let full = PackOutcome::Full;
+    let c = Shape::inner(
+        vec![
+            (side_leaf(1, 34, 100)?, long_sep(2, 330)),
+            (side_leaf(2, 34, 100)?, long_sep(3, 330)),
+            (side_leaf(3, 34, 100)?, long_sep(4, 330)),
+        ],
+        side_leaf(4, 34, 100)?,
+    );
+    let x = Shape::inner(vec![], c);
+    let y = Shape::inner(vec![], side_leaf(7, 34, 100)?);
+    let x_r = Shape::inner(vec![], y);
+    let shape = Shape::inner(vec![(x, sep(6))], x_r);
+    let pool = tree_store()?;
+    let root = build_tree(&pool, &shape)?;
+    assert_eq!(
+        root, 10,
+        "the leaves 1 to 4, c (5), the leaf 7, y (8), x_r (9), the root"
+    );
+    assert_eq!(
+        own_used(&tree_bytes(&pool, 5)?)?,
+        1032,
+        "c is at 1032, at or over U/4"
+    );
+    let steer = Steer::new();
+    steer.restart_budget(CALLS);
+    let tree = BTree::at(&pool, root).with_hook(steer.hook());
+    let mut pos = SweepPos::start();
+    let calls = sweep(&tree, &steer, &mut pos, &mut NoGc, CALLS)?;
+    assert_eq!(calls.len(), 10, "10 calls: {calls:?}");
+    assert_eq!(
+        packs_of(&calls),
+        vec![
+            vec![ready(5, 1, 2, full)],
+            vec![ready(5, 2, 3, full)],
+            vec![ready(5, 3, 4, full)],
+            vec![],
+            vec![],
+            vec![ready(10, 6, 9, PackOutcome::Merged), collapsed(6)],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+        ],
+        "three Full leaf packs under c, the inner merge and the collapse, then no pack"
+    );
+    assert_eq!(
+        calls[5].pos,
+        SweepPos {
+            position: Position::After(side_key(4, 33)?),
+            cascade: Some(Cascade {
+                level: 3,
+                junction: true
+            }),
+            skips: 0
+        },
+        "after call 6: (6, 9) merged into x and the root collapsed; the walk is under way"
+    );
+    assert_eq!(calls[6].answered, Swept::Step, "call 7");
+    assert_eq!(calls[6].packs, vec![], "call 7 packs nothing");
+    assert_eq!(
+        calls[6].pos,
+        SweepPos {
+            position: Position::From(Some(sep(6))),
+            cascade: None,
+            skips: 0
+        },
+        "call 7: the walk meets c, at 1032 not under U/4, and ends at the fence, the root's \
+         separator"
+    );
+    assert_eq!(
+        calls[9].answered,
+        Swept::Done { skips: 0 },
+        "call 10: the root has two children"
+    );
+    assert_eq!(
+        pos,
+        SweepPos {
+            position: Position::From(None),
+            cascade: None,
+            skips: 0
+        },
+        "tree end, nothing skipped"
+    );
+    assert_eq!(
+        tree_cells(&pool, 10)?,
+        Cells::Inner(vec![(5, sep(6))], 8),
+        "the root over c and y, y over the leaf 7"
+    );
+    let stats = checked(&tree)?;
+    assert_eq!((stats.height, stats.pages), (3, 8), "{stats:?}");
+    assert_eq!(tree.pages()?, vec![1, 2, 3, 4, 5, 7, 8, 10]);
+    assert_eq!(freed(&pool)?, BTreeSet::from([6, 9]));
+    leak_check(&pool, std::slice::from_ref(&tree))?;
+    assert_eq!(pool.poison().class(), None, "the store is unmarked");
+    Ok(())
+}
+
+/// A leaf of 34 cells of cost 100 with the user keys `[a, b, j]` for
+/// `j < 34` (card A-4b-B-F3), built as `filler_leaf` builds its cells.
+fn keyed_leaf(a: u8, b: u8) -> Result<Shape, StoreError> {
+    let mut cells = Vec::with_capacity(34);
+    for j in 0..34 {
+        cells.push(cell(&[a, b, byte(j)?], 100)?);
+    }
+    Ok(Shape::leaf(cells))
+}
+
+/// A separator of `len` bytes: `prefix`, then zeros (card A-4b-B-F3), as
+/// `long_sep` pads `[side]`. With `prefix` the user-key prefix of the leaf
+/// to its right it lies below that leaf's first entry key, whose next zero
+/// escapes as `0x00 0xFF` (§7.2), and above the leaf before it.
+fn pad_sep(prefix: &[u8], len: usize) -> Vec<u8> {
+    let mut s = prefix.to_vec();
+    s.resize(len, 0x00);
+    s
+}
+
+/// A `Skipped` pack of `finish` is counted in the token (card A-4b-B-F3,
+/// verdict A-4b-B's follow-up A-4b-B-F3; S-STORE §10.4 `finish(X)`, item 3:
+/// "If `used(X) < U/4`, run `pack(G, X, X_r)` … and add any skip to the
+/// token's count"; §6.5 "Parent-overflow skip": "A redistribute whose new
+/// separator is longer than the old one by more than `P`'s free space is
+/// **skipped** … The caller counts the skip"; §11: "the at most `skips`
+/// pages whose pack was skipped"). A height-3 tree: `x` (4) over three
+/// leaves, its two separators of 330 bytes, so at 688, under `U/4`; `x_r`
+/// (14) over nine leaves, its eight separators of 330 bytes, so at 2752;
+/// eleven fillers, each an empty inner page over a leaf of 34; the root
+/// (37) over them with 299 bytes free, as `row_i_space_forced_skip`'s.
+/// Swept under `NoGc`, 53 calls: three leaf steps under `x`; `finish(x)`,
+/// whose pack `(4, 14)` is `Skipped`, since no merge fits and the separator
+/// that would rise is 329 bytes longer than the root's 1, more than its 299
+/// free, and the skip is counted; nine leaf steps under `x_r`; `finish(x_r)`,
+/// at 2752, ends the cascade at the fence; then the first two filler pages
+/// each absorb their next three siblings and the third the last two, eight
+/// inner merges: a page of three filler cells is at 1020, past `U/4`, so
+/// the `finish` after a third merge packs nothing, and the last page runs
+/// out of siblings; and `Done { skips: 1 }`. §11's oracle with that one
+/// skip finds one breaker, `x`, which the skip covers. Mutant
+/// S17-FINISH-SKIP-UNCOUNTED (`finish`'s `Skipped` arm ends the cascade
+/// without the count: the token after call 4 holds 0 skips, and `Done {
+/// skips: 0 }`).
+#[test]
+fn sweep_finish_counts_an_inner_packs_skip() -> Result<(), StoreError> {
+    let x = Shape::inner(
+        vec![
+            (keyed_leaf(1, 0)?, pad_sep(&[1, 1], 330)),
+            (keyed_leaf(1, 1)?, pad_sep(&[1, 2], 330)),
+        ],
+        keyed_leaf(1, 2)?,
+    );
+    let mut x_r_cells = Vec::with_capacity(8);
+    for a in 0..8u8 {
+        x_r_cells.push((keyed_leaf(2, a)?, pad_sep(&[2, a + 1], 330)));
+    }
+    let x_r = Shape::inner(x_r_cells, keyed_leaf(2, 8)?);
+    let eleven: Vec<Shape> = (0..11)
+        .map(|f| -> Result<Shape, StoreError> { Ok(Shape::inner(vec![], filler_leaf(f)?)) })
+        .collect::<Result<_, StoreError>>()?;
+    let pool = tree_store()?;
+    let root = build_tree(&pool, &skip_root(x, x_r, eleven, 3584)?)?;
+    assert_eq!(root, 37, "x, x_r, the eleven fillers, then the root");
+    assert_eq!(
+        page::free_bytes(&tree_bytes(&pool, root)?)?,
+        299,
+        "the root has 299 bytes free"
+    );
+    assert_eq!(own_used(&tree_bytes(&pool, 4)?)?, 688, "used(x)");
+    assert_eq!(own_used(&tree_bytes(&pool, 14)?)?, 2752, "used(x_r)");
+    // The fixture has 37 pages for 34 frames (`row_i_space_height_4` (b) has
+    // 41), so a step restarts at a cold page's first touch, before any
+    // mutation: the budget is four times the file's.
+    let steer = Steer::new();
+    steer.restart_budget(4 * CALLS);
+    let tree = BTree::at(&pool, root).with_hook(steer.hook());
+    let mut pos = SweepPos::start();
+    let calls = sweep(&tree, &steer, &mut pos, &mut NoGc, CALLS)?;
+    assert_eq!(calls.len(), 53, "53 calls: {calls:?}");
+    assert!(
+        calls.iter().all(|c| c.restarts().1),
+        "every Restart reports mutated: false: {:?}",
+        calls
+    );
+    assert_eq!(
+        calls[2].pos.cascade,
+        Some(Cascade {
+            level: 2,
+            junction: false
+        }),
+        "after call 3: finish(x) is due"
+    );
+    assert_eq!(calls[3].answered, Swept::Step, "call 4");
+    assert_eq!(
+        calls[3].packs,
+        vec![ready(37, 4, 14, PackOutcome::Skipped)],
+        "call 4: finish(x)'s pack is Skipped"
+    );
+    // Why the pack is `Skipped` (§6.5 "Parent-overflow skip"): `make` finds
+    // no merge, since 688 + 2752 + 15 = 3455 is past 3444; its fit takes all
+    // eight of `x_r`'s children (703 + 7 × 344 = 3111 is within it); the
+    // separator that would rise is `x_r`'s last, 330 bytes, for the root's
+    // 1 byte: 329 past the old, more than the root's 299 free bytes.
+    assert_eq!(
+        calls[3].pos,
+        SweepPos {
+            position: Position::From(Some(sep(0x02))),
+            cascade: None,
+            skips: 1
+        },
+        "after call 4: the cascade ends at the fence, and the skip is counted"
+    );
+    /// How many `PackReady` events of `outcome` a log holds.
+    fn with_outcome(log: &[TreeEvent], outcome: PackOutcome) -> usize {
+        log.iter()
+            .filter(|e| matches!(e, TreeEvent::PackReady { outcome: o, .. } if *o == outcome))
+            .count()
+    }
+    let log = steer.log();
+    assert_eq!(
+        (
+            with_outcome(&log, PackOutcome::Full),
+            with_outcome(&log, PackOutcome::Merged),
+            with_outcome(&log, PackOutcome::Skipped)
+        ),
+        (18, 8, 1),
+        "two and eight leaf packs under x and x_r, then 3, 3 and 2 under the filler pages; \
+         eight inner merges; one skip"
+    );
+    assert_eq!(
+        log.iter()
+            .filter(|e| matches!(e, TreeEvent::Freed { .. }))
+            .count(),
+        8,
+        "eight pages freed, one per merge"
+    );
+    assert!(
+        !log.iter()
+            .any(|e| matches!(e, TreeEvent::RootCollapsed { .. })),
+        "no collapse: the root keeps five children"
+    );
+    assert_eq!(
+        calls[52].answered,
+        Swept::Done { skips: 1 },
+        "call 53: the root has five children"
+    );
+    assert_eq!(
+        pos,
+        SweepPos {
+            position: Position::From(None),
+            cascade: None,
+            skips: 1
+        },
+        "tree end, one skip counted"
+    );
+    let f = fillers(3584)?;
+    assert_eq!(
+        tree_cells(&pool, 37)?,
+        Cells::Inner(
+            vec![
+                (4, sep(0x02)),
+                (14, f[0].clone()),
+                (16, f[4].clone()),
+                (24, f[8].clone())
+            ],
+            32
+        ),
+        "the root over x, x_r and the three filler pages that are left"
+    );
+    let stats = checked(&tree)?;
+    assert_eq!(
+        (stats.height, stats.pages),
+        (3, 29),
+        "height 3, 29 pages: {stats:?}"
+    );
+    assert_eq!(
+        tree.pages()?,
+        vec![
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 19, 21, 23, 24, 25, 27, 29,
+            31, 32, 33, 35, 37
+        ],
+        "every page but the eight merged away"
+    );
+    assert_eq!(
+        freed(&pool)?,
+        BTreeSet::from([18, 20, 22, 26, 28, 30, 34, 36])
+    );
+    assert_eq!(walk(&tree, 1000)?.len(), 782, "23 leaves of 34");
+    let space = i_space(&pool, root, 1)?;
+    assert_eq!(
+        space,
+        Space {
+            c_max: 344,
+            c_max_leaf: 100,
+            breakers: vec!["inner page 4 has used 688, under U/4 = 1013".to_string()]
+        },
+        "I-SPACE with 1 skip: x alone breaks a clause, and the skip covers it"
+    );
+    leak_check(&pool, std::slice::from_ref(&tree))?;
+    assert_eq!(pool.poison().class(), None, "the store is unmarked");
     Ok(())
 }
