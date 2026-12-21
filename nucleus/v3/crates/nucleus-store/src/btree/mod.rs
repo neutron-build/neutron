@@ -17,8 +17,8 @@
 //! `tests/btree_read.rs`, `tests/btree_check.rs`, `tests/btree_create.rs`,
 //! `tests/btree_split.rs`, `tests/btree_model.rs`, `tests/btree_spec.rs`,
 //! `tests/btree_prune.rs` (card A-4a-D), `tests/btree_restart.rs`,
-//! `tests/btree_edges.rs`, `tests/btree_race.rs`, `tests/btree_floor.rs`
-//! and `tests/btree_harness.rs`.
+//! `tests/btree_edges.rs`, `tests/btree_race.rs`, `tests/btree_floor.rs`,
+//! `tests/btree_harness.rs` and `tests/btree_delete.rs` (card A-4b).
 //!
 //! - **I-TREE's read side** (§6.1: "Every key below child `i` lies in
 //!   `[sep(i−1), sep(i))`"; "Leaves hold entries with strictly ascending
@@ -36,8 +36,10 @@
 //!   test for each rule that had none that sees it reject:
 //!   `check_rejects_leaf_keys_out_of_order`, `check_rejects_equal_leaf_keys`,
 //!   `check_rejects_separators_out_of_order`, `check_rejects_page_reached_twice`,
-//!   `check_rejects_leaves_at_two_depths`, `check_rejects_empty_inner_page`,
-//!   `check_rejects_overlapping_cells`, `check_rejects_key_at_or_above_leaf_bound`,
+//!   `check_rejects_leaves_at_two_depths`, `check_rejects_inner_child_lpid_zero`
+//!   (card A-4b, Work 3: an inner page with no cell is legal, §6.3 and
+//!   §6.5), `check_rejects_overlapping_cells`,
+//!   `check_rejects_key_at_or_above_leaf_bound`,
 //!   `check_rejects_key_above_rightmost_inherited_bound`; mutants
 //!   CHILD0-LO-NONE, SEP-HI-UNCHECKED, G-SEP-LO-SKIPPED, G-LO-PRECEDENCE,
 //!   CHECK-NO-DECODE, CHECK-NO-HEADER.
@@ -189,6 +191,61 @@
 //! - **One mutation entry point** (§5.6: a page is marked dirty before its
 //!   first mutation, at the gate's epoch; `write.rs`'s `mutate`): test
 //!   `mutation_takes_current_epoch`; mutant MUTATE-OLD-EPOCH.
+//! - **I-PACK, the pack step** (§6.5 "Pack step: merge and redistribution":
+//!   "The step preserves the multiset of entries, I-TREE and every key's
+//!   subtree bound"; "merge iff it fits in `F_PACK·U`"; "A pack step never
+//!   splits"; its "Parent-overflow skip"; card A-4b, `pack.rs`): the step is
+//!   planned on owned copies of `P`, `L`, `R` and applied under their
+//!   latches, in the order `P`, `L`, `R`; a merge moves all of `R` into `L`
+//!   (an inner merge pulling `P`'s separator down) and frees `R`, a
+//!   redistribute moves the longest prefix that keeps `L` within the budget
+//!   and replaces `P`'s separator, and a redistribute whose new separator
+//!   does not fit `P` is skipped with nothing changed. Tests
+//!   `row_i_pack_leaf`, `row_i_pack_inner`, `pack_skip_changes_nothing`,
+//!   `tree_model_exact_delete`; mutants PACK-DROP-LAST, PACK-OVERFILL,
+//!   PACK-SEP-STALE, MERGE-INNER-NO-SEP, MERGE-KEEPS-LEFT-SEP, SKIP-APPLIED.
+//! - **I-LINK-ATOMIC's free half** (§5.6: an LPID is "unmapped in the same
+//!   gated operation that removes its last, after removing it"; §4.2
+//!   "Freeing": "a mutation of the page and of its map entry, both through
+//!   `write_guard`"; A-3a's OBL-1 and OBL-5; card A-4b, `free.rs`): the
+//!   merged page and a collapsed root's child are freed by the operation
+//!   that unlinked them, in the order `mutate` (the page's half, which
+//!   copies a page at `e − 1` so the closing image keeps it), the entry to
+//!   null (through `write_guard` on the MapLeaf), the frame freed and clean,
+//!   the home superseded, the LPID released, then the `Freed` event; the
+//!   MapLeafs of the pages it frees are pinned before the operation's first
+//!   mutation (§5.6 "Restart"). Tests `free_after_flip_copies_the_page`,
+//!   `free_order_events`, `freed_held_page_is_clean`, `row_i_lpid_exact_s2`,
+//!   `t_free_in_the_pack_s_operation`, `t_delete_pins_freed_mapleaf_first`;
+//!   mutants LEAK-ON-PACK, FREED-FRAME-WRITTEN, FREE-OUTSIDE-OP,
+//!   FREE-BEFORE-UNMAP, FREE-LEAVES-DIRTY, FREE-SKIPS-WRITE-GUARD,
+//!   DELETE-RESTART-AFTER-MUTATION.
+//! - **I-ROOT-STABLE's collapse half** (§6.3: "Root collapse: when the root
+//!   is an inner page with one child, copy the child's content into the root
+//!   and free the child"; "A tree's root LPID is fixed when the tree is
+//!   created and never changes"; card A-4b, `pack.rs`'s `collapse`): a merge
+//!   that leaves the root one child, in the same operation, rewrites the
+//!   root under its own LPID from the child's cells and frees the child.
+//!   Tests `row_i_root_stable_collapse`, `row_i_lpid_exact_s2`,
+//!   `tree_model_exact_delete`; mutants ROOT-MOVES (its collapse form),
+//!   COLLAPSE-KEEPS-CHILD.
+//! - **The delete's coupling** (§6.5 "Who calls pack": a delete that
+//!   descends from the root under latch coupling "may pack the affected leaf
+//!   with its right neighbour, or its left neighbour if it is the rightmost
+//!   child, when `used < U/4`, while it still holds the parent"; §6.2; the
+//!   descent shared by both writers, `write.rs`'s `descend` under its
+//!   `Safe::Delete` policy; card A-4b, `delete.rs`): the descent keeps the
+//!   leaf's parent unless the leaf cannot fall under `U/4` from one removal,
+//!   the removal is decided on an owned copy and packs only when the parent
+//!   is held, the left neighbour of a rightmost leaf is latched after the
+//!   leaf's latch is released and before it is taken again (§6.5's order),
+//!   and a cold neighbour restarts with its cold pin kept past the retry's
+//!   leaf. Tests `delete_coupling_keeps_the_parent_it_needs` (A-0-F4: the
+//!   structure), `delete_removes_and_absent_is_nothing`,
+//!   `delete_restarts_on_cold_neighbour`, `delete_size_checks_every_page_size`
+//!   (A-2-F3), `tree_model_exact_delete`; mutants DELETE-SAFE-LAX,
+//!   DELETE-PACK-LEFT-FIRST, DELETE-NO-PACK, DELETE-SIZE-CHECK-OFF,
+//!   COLD-NEIGHBOUR-PIN-DROPPED.
 //! - **Fail-stop** (§9.2; the table below). Tests `read_faults_never_poison`,
 //!   `create_exists_is_damage`, `create_restart_meets_poison`; and, from card
 //!   A-4a-B's rework, `read_broadcasts_after_releasing` (a read's XX000 is
@@ -229,7 +286,10 @@
 
 mod alloc;
 mod check;
+mod delete;
+mod free;
 mod op;
+mod pack;
 mod plan;
 mod read;
 mod write;
@@ -277,6 +337,41 @@ pub enum Inserted {
     /// The tree held the entry with the same value: nothing changed (§9.1:
     /// "with an **identical** value: a no-op").
     Identical,
+}
+
+/// What [`BTree::delete`] did (card A-4b, Work 7; S-STORE §6.1: "Leaves hold
+/// entries with strictly ascending keys").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Deleted {
+    /// The tree held the entry: its cell is removed.
+    Removed,
+    /// The tree held no entry with the key: nothing changed.
+    Absent,
+}
+
+/// What one pack step did (card A-4b, Work 5; S-STORE §6.5's three outcomes
+/// and its "Parent-overflow skip"), as [`BTree::pack_for_tests`] answers it
+/// and [`TreeEvent::PackReady`] reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PackOutcome {
+    /// §6.5 "Merge": `used(L) + used(R)`, plus the separator's cell for
+    /// inner pages, is `≤ F_PACK·U`; all of `R`'s cells moved into `L` and
+    /// `R`'s LPID was freed.
+    Merged,
+    /// §6.5 "Redistribute": "the **longest prefix** that keeps `used(L) ≤
+    /// F_PACK·U`" of `R`'s cells moved into `L`, children and separators
+    /// through `P` for inner pages.
+    Redistributed {
+        /// How many cells moved from `R` to `L`.
+        moved: usize,
+    },
+    /// §6.5 "Full": "The cell that would enter `L` first ... does not fit",
+    /// so `L` already holds more than `F_PACK·U − C_max`: nothing changed.
+    Full,
+    /// §6.5 "Parent-overflow skip": a redistribute whose new separator is
+    /// "longer than the old one by more than `P`'s free space", "skipped
+    /// instead, and nothing changes".
+    Skipped,
 }
 
 /// A B+tree (S-STORE §6) over a write-back [`Pool`]: every page is read
@@ -370,6 +465,37 @@ pub enum TreeEvent {
     RootSplit {
         /// The tree's height after the split.
         height_after: u32,
+    },
+    /// A pack step's plan, made (card A-4b, Work 5; §6.5): the decision
+    /// between a merge, a redistribution and nothing, on owned copies of
+    /// `P`, `L` and `R`, once per operation, after its last restart and
+    /// before its first mutation. The thread holds the gate and `P`, `L`,
+    /// `R` exclusively, in that order.
+    PackReady {
+        /// The parent `P`.
+        parent: u64,
+        /// The left page `L`.
+        left: u64,
+        /// The right page `R`.
+        right: u64,
+        /// What the step will do.
+        outcome: PackOutcome,
+    },
+    /// An LPID was freed (card A-4b, Work 6; §4.2 "Freeing"; §5.6
+    /// I-LINK-ATOMIC): after its entry was set to null, its frame freed and
+    /// its bit set, in the operation that removed its last reference. The
+    /// thread holds the gate and still the page's latch, which goes with the
+    /// path.
+    Freed {
+        /// The LPID freed.
+        lpid: u64,
+    },
+    /// After a root collapse copied the child's content into the root, under
+    /// the root's own LPID, and freed the child (card A-4b, Work 8; §6.3
+    /// I-ROOT-STABLE). The thread holds the root's latch and the gate.
+    RootCollapsed {
+        /// The child the root took its cells from, now freed.
+        child: u64,
     },
 }
 
@@ -606,6 +732,36 @@ impl<'p, H: File, P: Primitives> BTree<'p, H, P> {
         write::insert(self.pool, self.root, key, value, w, false, self.events())
     }
 
+    /// Remove one entry from the tree (card A-4b, Work 7; S-STORE §6.1,
+    /// §6.2, §6.5 "Who calls pack"): `key` is an entry key (§7.2). A gated
+    /// operation (§5.6): the writer descends with exclusive latch coupling
+    /// under `delete`'s rule, which keeps the leaf's parent unless the leaf
+    /// cannot fall under `U/4` from one removal, restarts before its first
+    /// mutation for a cold page, a cold neighbour or a cold MapLeaf, and
+    /// removes the cell from the leaf. When the removal leaves the leaf under
+    /// `U/4` and the parent is held, the leaf is packed with its right
+    /// neighbour, or its left one when it is the rightmost child, in the same
+    /// operation (§6.5): a merge frees the merged-away page's LPID (§4.2),
+    /// and a merge that leaves the root one child collapses the root under
+    /// its own LPID (§6.3). An entry the tree does not hold changes nothing.
+    /// A delete allocates nothing: no frame is reserved and no LPID is
+    /// taken.
+    ///
+    /// # Errors
+    ///
+    /// The first error of the operation, a lower layer's included, after
+    /// [`Pool::fail_stop`] marked the store with it and released everything
+    /// the operation held (§9.2); [`StoreError::Corrupt`] for a tree page
+    /// that fails to decode or a cell that names LPID 0;
+    /// [`StoreError::HeightBound`] for a descent past the pool's height
+    /// bound (§5.4); [`StoreError::Invalid`] for an entry key past `K_MAX`,
+    /// an engine invariant violation since "Apply never sees it" (§3.2),
+    /// raised before the gate; [`StoreError::Stopped`] once a failure was
+    /// marked.
+    pub fn delete(&self, key: &[u8]) -> Result<Deleted, StoreError> {
+        delete::delete(self.pool, self.root, key, self.events())
+    }
+
     /// [`Self::insert`] with W4's safety test reporting every child safe
     /// (card A-4a-C, Work 1; the seed's X-0-F1-F1 hook): each ancestor's
     /// latch is released as soon as its child is latched, the exact shape of
@@ -630,10 +786,36 @@ impl<'p, H: File, P: Primitives> BTree<'p, H, P> {
         write::insert(self.pool, self.root, key, value, w, true, self.events())
     }
 
+    /// One pack step on the tree, for a test (card A-4b, Work 5; `test-hooks`
+    /// only; S-STORE §6.5): one gated operation descends toward `key` with
+    /// every page of its path latched and stops at depth `left_depth` (the
+    /// root is depth 1), and packs that page `L`, a leaf or an inner page,
+    /// with `P`, its parent, and `R`, `P`'s child after `L`, as [`Self::delete`]
+    /// packs a leaf: the plan on owned copies, then its application, with
+    /// no removal of the test's own. It answers the outcome, and reaches
+    /// `Full`, `Skipped`, an inner pack and a left page of any size, which
+    /// `delete` cannot reach on its own; it is S-STORE §15's stand-in S3 for
+    /// §10.4's traversal, which card A-4b-B builds. Never call outside tests.
+    /// The `test-hooks` feature never reaches crates outside this workspace,
+    /// nor any normal (non-test) build; no workspace crate other than
+    /// nucleus-store may reference it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::delete`]; and [`StoreError::Invalid`] (XX000, through
+    /// [`Pool::fail_stop`]) for `left_depth < 2`, before the gate, since a
+    /// left page needs a parent above it; for a descent that met a leaf
+    /// above `left_depth`; and for an `L` that is `P`'s right-most child,
+    /// which has no right neighbour (§6.5: "`R` immediately right of `L`").
+    #[cfg(feature = "test-hooks")]
+    pub fn pack_for_tests(&self, key: &[u8], left_depth: u32) -> Result<PackOutcome, StoreError> {
+        pack::for_tests(self.pool, self.root, key, left_depth, self.events())
+    }
+
     /// Validate the whole tree and return its shape (card A-4a-B, Work 7; the
     /// seed's `check`, ported): I-TREE's bounds end to end, strictly ascending
     /// keys, every page reachable exactly once, all leaves at one depth, no
-    /// empty inner page, every page a Leaf or an Inner page named by its own
+    /// null child, every page a Leaf or an Inner page named by its own
     /// LPID, every entry decodable (§7.2, §7.3) and no depth past the pool's
     /// height bound (§5.4).
     ///

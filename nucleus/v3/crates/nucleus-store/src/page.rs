@@ -1030,8 +1030,11 @@ pub fn leaf_remove(buf: &mut [u8], i: usize) -> Result<(), StoreError> {
     remove_slot(buf, i)
 }
 
-/// Remove slot `i` from an inner page. Unused by the tree (inner cells are
-/// never removed in this spike — no merges); part of the format contract.
+/// Remove slot `i` from an inner page; part of the format contract. The
+/// tree's pack step (card A-4b; S-STORE §6.5 "Merge") does not call it: a
+/// merge rebuilds the parent from its cell list through [`inner_rebuild`],
+/// since besides dropping a cell it points the slot after the merged page at
+/// that page, which no slot edit of its own makes.
 pub fn inner_remove(buf: &mut [u8], i: usize) -> Result<(), StoreError> {
     remove_slot(buf, i)
 }
@@ -1411,6 +1414,55 @@ pub fn inner_rebuild(
         return Ok(false);
     }
     rebuild_inner(buf, cells.iter(), rightmost)?;
+    Ok(true)
+}
+
+/// Rewrite `buf` as a Leaf page holding `cells` (card A-4b; for the tree's
+/// pack step, S-STORE §6.5 "Merge": "move all of `R`'s cells into `L`", and
+/// its root collapse, §6.3): the leaf twin of [`inner_rebuild`], over the
+/// same owned cells the private `rebuild_leaf` takes. The page keeps the
+/// `id`, `epoch` and `crc` its header carries (§3.3), whatever kind it was:
+/// an Inner page becomes a Leaf under the same name, as a root collapse
+/// needs.
+///
+/// Before any byte is written: the page's length is an allowed page size,
+/// the keys are in strictly ascending order, and the cells fit the page's
+/// usable bytes. The fit is against [`usable`], not a pack's budget: the
+/// caller decides what a pack may fill (§6.5's `F_PACK·U`, card A-4b's
+/// `pack.rs`). The answer is `false`, with the page byte-for-byte unchanged,
+/// when they do not fit.
+///
+/// # Errors
+/// [`StoreError::Corrupt`] for a list not in strictly ascending key order
+/// (I-TREE, §6.1), nothing written; [`StoreError::Invalid`] for a page of a
+/// length outside `meta::PAGE_SIZES` or a cell list whose cost passes
+/// `usize`, nothing written.
+pub fn leaf_rebuild(buf: &mut [u8], cells: &[(Vec<u8>, Vec<u8>)]) -> Result<bool, StoreError> {
+    let len = buf.len();
+    if !is_page_len(len) {
+        return Err(StoreError::Invalid(format!(
+            "a page of {len} bytes is not an allowed page size"
+        )));
+    }
+    let out_of_order = cells
+        .iter()
+        .zip(cells.iter().skip(1))
+        .any(|(a, b)| a.0 >= b.0);
+    if out_of_order {
+        return Err(corrupt("leaf rebuild out of order"));
+    }
+    let mut need = 0usize;
+    for (key, value) in cells {
+        need = need
+            .checked_add(leaf_cell_cost(key.len(), value.len())?)
+            .ok_or_else(|| StoreError::Invalid("a leaf page's cells passed usize".into()))?;
+    }
+    // A cell of a list that fits is at most the usable bytes, below 65536,
+    // so its offset and length fit their u16 slot fields.
+    if need > usable(len) {
+        return Ok(false);
+    }
+    rebuild_leaf(buf, cells.iter())?;
     Ok(true)
 }
 
