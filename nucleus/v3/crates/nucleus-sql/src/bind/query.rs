@@ -31,8 +31,8 @@ use sqlparser::ast::{
 use crate::bind::coerce::{self, Context, Failure};
 use crate::bind::common::common_type;
 use crate::bind::{
-    Barrier, Binder, ColumnSource, Item, JoinColumn, Level, MergedColumn, MergedRead, NamedInput,
-    OrderRefusal, not_supported,
+    Barrier, Binder, ColumnSource, Item, JoinColumn, Level, MAX_TARGET_LIST, MergedColumn,
+    MergedRead, NamedInput, OrderRefusal, not_supported,
 };
 use crate::catalog::{PgType, RelationKind};
 use crate::error::BindError;
@@ -320,6 +320,81 @@ fn bare_constant(expr: &AExpr) -> bool {
     )
 }
 
+/// The attribute number of the output column at `position`, from 0. No query
+/// has more columns than [`MAX_TARGET_LIST`], so a number past a `u16` is that
+/// limit's refusal (card C-2m, D-5).
+fn output_attno(position: usize) -> Result<u16, BindError> {
+    u16::try_from(position + 1).map_err(|_| BindError::TargetListTooLong)
+}
+
+/// Refuse a query whose target list has more than [`MAX_TARGET_LIST`] entries
+/// (54011; card C-2m, D-5): `body` and the ORDER BY keys bound over it, or an
+/// operand of a set operation. A body in parentheses is the query in them, one
+/// query with what is written over them (PG17 `insertSelectOptions`). A set
+/// operation's operands were checked as each was bound.
+///
+/// Counted are the select list's entries, or a VALUES list's columns, and each
+/// sort or group key that is an expression equal to none of them and to no
+/// such key before it: PG17 appends it to the target list. The equalities are
+/// looked for only where the entries and the keys together pass the limit.
+fn check_target_list(body: &SetExpr, order_by: &[SortKey]) -> Result<(), BindError> {
+    let (mut body, mut order_by) = (body, order_by);
+    while let SetExpr::Query(query) = body {
+        (body, order_by) = (&query.body, &query.order_by);
+    }
+    let (width, items, group_by): (usize, &[BoundItem], &[GroupKey]) = match body {
+        SetExpr::Select(select) => (
+            select.select_list.len(),
+            &select.select_list,
+            &select.group_by,
+        ),
+        SetExpr::Values(values) => (values.outputs.len(), &[], &[]),
+        SetExpr::SetOperation { .. } | SetExpr::Query(_) => return Ok(()),
+    };
+    if width > MAX_TARGET_LIST {
+        return Err(BindError::TargetListTooLong);
+    }
+    let group_keys = group_by.iter().filter_map(|key| match key {
+        GroupKey::Expr(expr) => Some(expr),
+        GroupKey::SelectItem { .. } => None,
+    });
+    let sort_keys = order_by.iter().filter_map(|key| match &key.key {
+        // A column of a VALUES list, which its entry is.
+        OrderKey::Expr(expr) if is_output_column(expr) => None,
+        OrderKey::Expr(expr) => Some(expr),
+        OrderKey::SelectItem { .. } => None,
+    });
+    let keys: Vec<&Expr> = group_keys.chain(sort_keys).collect();
+    if width + keys.len() <= MAX_TARGET_LIST {
+        return Ok(());
+    }
+    let mut added: Vec<&Expr> = Vec::new();
+    for key in keys {
+        if items.iter().any(|item| item.expr.same_as(key))
+            || added.iter().any(|before| before.same_as(key))
+        {
+            continue;
+        }
+        added.push(key);
+        if width + added.len() > MAX_TARGET_LIST {
+            return Err(BindError::TargetListTooLong);
+        }
+    }
+    Ok(())
+}
+
+/// Whether an ORDER BY key over a VALUES list or a set operation is one of its
+/// output columns, which is of no range-table entry (card C-2m).
+fn is_output_column(expr: &Expr) -> bool {
+    matches!(
+        expr.head,
+        Head::Column {
+            rte: usize::MAX,
+            ..
+        }
+    )
+}
+
 impl Binder<'_> {
     /// Bind a query (docs/C-2-binder.md §4's queries): a statement's own, or a
     /// subquery's, in FROM or in an expression.
@@ -332,7 +407,11 @@ impl Binder<'_> {
         let saved = std::mem::replace(&mut self.output_clause, Clause::SelectList);
         let bound = self.bind_query_with(query, None);
         self.output_clause = saved;
-        bound
+        let bound = bound?;
+        // After every fault of this query's own, before the query around it
+        // goes on (PG17's `free_parsestate`; card C-2m, D-5).
+        check_target_list(&bound.body, &bound.order_by)?;
+        Ok(bound)
     }
 
     /// [`Binder::bind_query`], with `pushed`, an ORDER BY written over the
@@ -904,7 +983,14 @@ impl Binder<'_> {
                     let own_items = steps.is_empty().then_some(order_items).flatten();
                     let bound = self.bind_set_leaf(other, own_items);
                     self.resolve_unknowns = saved;
-                    break bound?;
+                    let bound = bound?;
+                    // An operand is a query of its own, whose target list is
+                    // checked before the next is bound (card C-2m, D-5); a
+                    // whole body's is, once its query is bound.
+                    if !steps.is_empty() {
+                        check_target_list(&bound, &[])?;
+                    }
+                    break bound;
                 }
             }
         };
@@ -941,6 +1027,7 @@ impl Binder<'_> {
                 self.resolve_unknowns = saved;
                 bound?
             };
+            check_target_list(&right, &[])?;
             let left_types: Vec<PgType> = set_outputs(&first).iter().map(|o| o.r#type).collect();
             let right_types: Vec<PgType> = set_outputs(&right).iter().map(|o| o.r#type).collect();
             if left_types.len() != right_types.len() {
@@ -2265,13 +2352,15 @@ impl Binder<'_> {
                     .outputs
                     .iter()
                     .enumerate()
-                    .map(|(i, o)| RteColumn {
-                        name: o.name.clone(),
-                        attno: (i + 1) as u16,
-                        r#type: o.r#type,
-                        source: None,
+                    .map(|(i, o)| {
+                        Ok(RteColumn {
+                            name: o.name.clone(),
+                            attno: output_attno(i)?,
+                            r#type: o.r#type,
+                            source: None,
+                        })
                     })
-                    .collect();
+                    .collect::<Result<_, BindError>>()?;
                 let exposed = alias
                     .as_ref()
                     .map(|alias| crate::bind::name::identifier(&alias.name, &mut self.notices));
@@ -2599,7 +2688,7 @@ impl Binder<'_> {
                         return Ok(Expr::column(
                             output.r#type,
                             usize::MAX,
-                            (position + 1) as u16,
+                            output_attno(position)?,
                             output.name.clone(),
                             clause,
                             level,

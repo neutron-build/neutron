@@ -36,6 +36,10 @@ use crate::types;
 
 pub use name::effective_path;
 
+/// The most entries a query's target list has: PG17's
+/// `MaxTupleAttributeNumber` (card C-2m, D-5).
+pub(crate) const MAX_TARGET_LIST: usize = 1664;
+
 /// What a session gives the binder (docs/C-2-binder.md §1.1): its current
 /// role, current database, `search_path` setting and catalog snapshot, and,
 /// for a prepared statement, the parameter types the client gave.
