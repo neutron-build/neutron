@@ -22,12 +22,18 @@
 //!   `check_rejects_key_above_rightmost_inherited_bound`.
 //! - **Shape**: keys strictly ascending in each leaf, separators strictly
 //!   ascending in each inner page, every page reachable exactly once, no cell
-//!   overlap, all leaves at one depth, no empty inner page. One damage each:
-//!   tests `check_rejects_leaf_keys_out_of_order`, `check_rejects_equal_leaf_keys`,
+//!   overlap, all leaves at one depth, no null child. An inner page with no
+//!   cell is legal (card A-4b): §6.3 has the root be "an inner page with one
+//!   child" before a collapse, §6.5's redistribute can leave a page one, and
+//!   §11 exempts "the rightmost child of each inner page" at any size; the
+//!   walk pushes that child with the page's own bounds, and a child field of
+//!   0 is damage when it is read. One damage each: tests
+//!   `check_rejects_leaf_keys_out_of_order`, `check_rejects_equal_leaf_keys`,
 //!   `check_rejects_separators_out_of_order`, `check_rejects_page_reached_twice`,
 //!   `check_rejects_overlapping_cells`, `check_rejects_leaves_at_two_depths`,
-//!   `check_rejects_empty_inner_page`. No false positive: test
-//!   `check_accepts_a_valid_three_level_tree`.
+//!   `check_rejects_inner_child_lpid_zero`. No false positive: tests
+//!   `check_accepts_a_valid_three_level_tree`,
+//!   `check_accepts_a_one_child_inner_page`.
 //! - **Every page is a tree page named by its LPID** (§3.1, §3.3; new): each
 //!   page is read through the pool, so a load is checked (I-INTEGRITY), and a
 //!   resident page's header `kind` is Leaf or Inner and its `id` is the LPID it
@@ -212,11 +218,9 @@ pub(super) fn walk<H: File, P: Primitives>(
                 height = height.max(usize::try_from(depth).unwrap_or(usize::MAX));
             }
             PageKind::Inner => {
-                if h.nslots == 0 {
-                    return Err(StoreError::Corrupt(format!(
-                        "inner page {named:?} has no cells"
-                    )));
-                }
+                // An inner page with no cell is legal (the module doc's
+                // "Shape"): its right-most child is its only child, pushed
+                // below with the page's own bounds.
                 let next_depth = depth.saturating_add(1);
                 if next_depth > h_max {
                     // No depth passes the height bound (§5.4).

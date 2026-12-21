@@ -1020,6 +1020,18 @@ impl<H: File, P: Primitives> HeldPage<'_, H, P> {
     pub fn write_guard(&mut self, e: u32) -> Result<(), StoreError> {
         self.latch.write_guard(e)
     }
+
+    /// As [`ExclusiveGuard::mark_freed`] (§4.2 "Freeing": "The free sets the
+    /// entry to slot 0 and leaves the page's frame **freed** and not
+    /// dirty"): the tree's free, `btree::free`, calls it on a page it holds
+    /// here, after the page's own mutation through `write_guard` and its
+    /// entry's (card A-4b).
+    ///
+    /// # Errors
+    /// As [`ExclusiveGuard::mark_freed`].
+    pub fn mark_freed(&mut self) -> Result<(), StoreError> {
+        self.latch.mark_freed()
+    }
 }
 
 impl<H: File, P: Primitives> Deref for HeldPage<'_, H, P> {

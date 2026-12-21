@@ -24,8 +24,10 @@
 //! (`check_rejects_equal_leaf_keys`), separators out of order
 //! (`check_rejects_separators_out_of_order`), a page reached twice
 //! (`check_rejects_page_reached_twice`), leaves at two depths
-//! (`check_rejects_leaves_at_two_depths`), an empty inner page
-//! (`check_rejects_empty_inner_page`), overlapping cells
+//! (`check_rejects_leaves_at_two_depths`), a null child
+//! (`check_rejects_inner_child_lpid_zero`; an inner page with no cell is
+//! legal since card A-4b, which replaced that page's empty-inner-page rule),
+//! overlapping cells
 //! (`check_rejects_overlapping_cells`), a leaf key at or above its `hi`
 //! (`check_rejects_key_at_or_above_leaf_bound`), and the right-most child's
 //! inherited `hi` (`check_rejects_key_above_rightmost_inherited_bound`).
@@ -586,16 +588,53 @@ fn check_rejects_leaves_at_two_depths() {
     );
 }
 
-/// An empty inner page (card A-4a-B's rework; A-4a-B-F1 (e); S-STORE §6.1):
-/// a root with no cell and one leaf as its right-most child.
+/// An inner page with no cell is legal (card A-4b, Work 3, in place of the
+/// empty-inner-page rule of card A-4a-B's rework; S-STORE §6.3: the root is
+/// "an inner page with one child" before its collapse; §6.5: a redistribute
+/// "can always run" and leaves a two-child non-root page one child; §11
+/// exempts "the rightmost child of each inner page" at any size): a root
+/// with no cell and one leaf as its right-most child. `check()` accepts it:
+/// `height` 2 and `pages` 2, the leaf's key answers, nothing poisoned.
+/// Mutant CHECK-ONE-CHILD-REFUSED (the rule as it was).
 #[test]
-fn check_rejects_empty_inner_page() {
+fn check_accepts_a_one_child_inner_page() {
     let (_file, pool) = store(4096, 34, FANOUT, 1).expect("a store");
     let leaf = build(&pool, &build_leaf(&[10]).expect("a leaf's shape")).expect("leaf built");
-    let root = build_inner_over(&pool, &[], leaf).expect("damaged tree still builds");
+    let root = build_inner_over(&pool, &[], leaf).expect("the one-child root builds");
     let tree = BTree::at(&pool, root);
-    let err = tree.check().expect_err("an empty inner page is damage");
-    assert!(err.contains("has no cells"), "unexpected message: {err}");
+    let stats = tree
+        .check()
+        .expect("an inner page with one child passes check");
+    assert_eq!(
+        (stats.height, stats.pages),
+        (2, 2),
+        "the root and its one leaf"
+    );
+    assert_eq!(
+        tree.get(&k(10)).expect("a get"),
+        Some(v().expect("a value")),
+        "the leaf's key answers"
+    );
+    assert_eq!(pool.poison().class(), None, "nothing poisoned");
+}
+
+/// A null child (card A-4b, Work 3; S-STORE §1: LPID 0 is null; §6.1): the
+/// same root with its right-child field set to 0 (`page::set_right_child`).
+/// The walk pushes the right-most child with the page's own bounds and
+/// refuses the null name; `check()` is an error naming LPID 0, and nothing
+/// is poisoned.
+#[test]
+fn check_rejects_inner_child_lpid_zero() {
+    let (_file, pool) = store(4096, 34, FANOUT, 1).expect("a store");
+    let leaf = build(&pool, &build_leaf(&[10]).expect("a leaf's shape")).expect("leaf built");
+    let root = build_inner_over(&pool, &[], leaf).expect("the one-child root builds");
+    rewrite(&pool, root, |g| {
+        page::set_right_child(g, nucleus_store::PageId(0))
+    })
+    .expect("the right-most child set to LPID 0");
+    let tree = BTree::at(&pool, root);
+    let err = tree.check().expect_err("a null child is damage");
+    assert!(err.contains("LPID 0"), "unexpected message: {err}");
     assert_eq!(
         pool.poison().class(),
         None,
