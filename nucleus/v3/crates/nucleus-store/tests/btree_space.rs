@@ -36,7 +36,11 @@
 //! SKIP-UNCOUNTED, PACK-OFF (`row_i_space_forced_skip`);
 //! REMOVE-MARKS-NO-COPY, REMOVE-MARKS-COPY-AFTER-CHANGE
 //! (`sweep_removal_after_flip_copies_the_leaf_root`,
-//! `sweep_removal_after_flip_copies_the_right_leaf`; card A-4b-B-F2).
+//! `sweep_removal_after_flip_copies_the_right_leaf`; card A-4b-B-F2);
+//! HEIGHT-SKIP-POISONS, SKIP-NO-RELEASE
+//! (`sweep_step_skips_a_tree_past_the_height_bound`),
+//! SWEEP-ERRORS-UNMARKED, HEIGHT-SKIP-BY-CLASS
+//! (`sweep_step_marks_on_its_rules_error`; card A-4b-B-F1).
 
 mod btree_support;
 mod btree_wb_support;
@@ -2538,5 +2542,297 @@ fn sweep_removal_after_flip_copies_the_right_leaf() -> Result<(), StoreError> {
     }
     leak_check_wb(&pool, &[root])?;
     assert_eq!(pool.poison().class(), None, "the store is unmarked");
+    Ok(())
+}
+
+// ---------------------------------------------- card A-4b-B-F1's tests
+
+/// §10.2's rule failing on what it was given (card A-4b-B-F1: every error of a
+/// sweep step but the height bound's still marks the store). `marks` runs under
+/// `P`, `L` and `R` exclusively latched and the gate, so the rule waits on
+/// nothing and does no I/O: it answers its error at once, whatever lists it is
+/// given.
+#[derive(Clone, Copy)]
+enum FailingGc {
+    /// XX001, a check of what the device returned (§9.2: "Physical failures
+    /// poison the store").
+    Corrupt,
+    /// A 53200 from another source than the height bound (§9.2: "except a
+    /// 53200 from the height bound").
+    Starved,
+}
+
+impl GcStep for FailingGc {
+    fn marks(&mut self, _: &[(&[u8], &[u8])], _: &[(&[u8], &[u8])]) -> Result<Marks, StoreError> {
+        Err(match self {
+            FailingGc::Corrupt => StoreError::Corrupt("the rule's own check".to_string()),
+            FailingGc::Starved => StoreError::PoolStarved,
+        })
+    }
+}
+
+/// A sweep step whose descent passes the height bound skips the tree and marks
+/// nothing (card A-4b-B-F1, verdict A-4b-B's src follow-up; S-STORE §9.2
+/// "Physical failures poison the store": "a step of a background store job
+/// (... the GC sweep, §10.4), except a 53200 from the height bound (§5.4), on
+/// which the job skips the tree"; "A tree too tall for a background step": "it
+/// releases its latches, pins and the gate and ends without the mark" and "a
+/// sweep's token keeps its resume position"; §5.4: "except a GC sweep step's
+/// or a drop-walk step's, whose job skips the tree"). Each case is on its own
+/// `tree_store()`, whose own bound is 5, with a recording `Steer` and no pause.
+/// (a) A leaf step: the tree of `delete_cascades_to_the_root` (height 4, the
+/// root 15), then the bound lowered to 3 (S3). The step answers `HeightBound
+/// { depth: 4, bound: 3 }`, 53200, and the store is unmarked; nothing was
+/// broadcast; the step's events are the gate's acquire and release, nothing
+/// mutated; the token is as it was; every page is as it was before the bound
+/// was lowered, with nothing pinned on it; nothing is freed. A second tree is
+/// created under the bound, and the gate is free for an exclusive taker. The
+/// bound raised to 5 again (the pool's own), the same token's next call is
+/// the leaf step as if nothing had happened: §6.5 merges `(1, 2)`, 1000 +
+/// 1000 ≤ 3444, and the position moves past `R`. (b) A cascade step: the one
+/// child root (the leaf 1, the inner page 2, the root 3), whose first call
+/// does nothing and starts the cascade at level 2, then the bound lowered to
+/// 2. The step answers `HeightBound { depth: 3, bound: 2 }` with the
+/// token's cascade kept, the same events and nothing marked. The job that
+/// skips the tree, reports each skip and keeps it is card B-3's. Mutants
+/// HEIGHT-SKIP-POISONS (the height bound ends the step through `fail_stop`
+/// again: the store is marked 53200), SKIP-NO-RELEASE (the skip answers
+/// without `finish`: no `GateReleased`).
+#[test]
+fn sweep_step_skips_a_tree_past_the_height_bound() -> Result<(), StoreError> {
+    let skip_events = vec![
+        TreeEvent::GateAcquired,
+        TreeEvent::GateReleased { mutated: false },
+    ];
+    // (a) A leaf step.
+    {
+        let pool = tree_store()?;
+        assert_eq!(pool.height_bound(), 5, "A1: the pool's own H");
+        let root = build_tree(&pool, &tall_shape(|side| side_leaf(side, 10, 100))?)?;
+        assert_eq!(
+            root, 15,
+            "A2: the leaves, the pages above them, then the root"
+        );
+        let steer = Steer::new();
+        steer.restart_budget(CALLS);
+        let tree = BTree::at(&pool, root).with_hook(steer.hook());
+        let stats = checked(&tree)?;
+        assert_eq!(
+            (stats.height, stats.pages),
+            (4, 15),
+            "A2: height 4, 15 pages"
+        );
+        leak_check(&pool, std::slice::from_ref(&tree))?;
+        assert!(freed(&pool)?.is_empty(), "A2: nothing freed");
+        let recorded: Vec<(u64, Vec<u8>)> = (1..=root)
+            .map(|x| Ok((x, tree_bytes(&pool, x)?)))
+            .collect::<Result<_, StoreError>>()?;
+        // A3: the bound lowered, as an open with the smaller pool sets it (S3).
+        pool.lower_height_bound_for_tests(3)?;
+        assert_eq!(pool.height_bound(), 3, "A3");
+        // A4: the leaf step's descent would pin leaf 1 at depth 4.
+        let mut pos = SweepPos::start();
+        let token = pos.clone();
+        let broadcasts = pool.broadcast_count();
+        let Err(err) = tree.sweep_step(&mut pos, &mut NoGc) else {
+            return Err(invalid("A4: a leaf step past the bound answered"));
+        };
+        assert!(
+            matches!(&err, StoreError::HeightBound { depth: 4, bound: 3 }),
+            "A4: {err:?}"
+        );
+        assert_eq!(err.sqlstate(), Sqlstate::OutOfMemory, "A4: 53200");
+        // A5: nothing marked, broadcast or changed.
+        assert_eq!(pool.poison().class(), None, "A5: the store is unmarked");
+        assert_eq!(pool.broadcast_count(), broadcasts, "A5: nothing broadcast");
+        assert_eq!(steer.log(), skip_events, "A5: the skip's events");
+        assert_eq!(pos, token, "A5: the token as it was");
+        for (x, bytes) in &recorded {
+            assert_eq!(tree_bytes(&pool, *x)?, *bytes, "A5: page {x} unchanged");
+            assert_eq!(
+                pins_on(&pool, lpid(*x))?,
+                0,
+                "A5: nothing pinned on page {x}"
+            );
+        }
+        assert!(freed(&pool)?.is_empty(), "A5: nothing freed");
+        // A6: a later acquisition on the unmarked store, an exclusive one.
+        let other = Steer::new();
+        let second = BTree::create_with_hook(&pool, other.hook())?;
+        assert_eq!(checked(&second)?.height, 1, "A6: a second tree");
+        drop(pool.gate_exclusive()?);
+        assert_eq!(pool.poison().class(), None, "A6: the store is unmarked");
+        // A7: the bound raised again, to the pool's own.
+        pool.lower_height_bound_for_tests(5)?;
+        assert_eq!(pool.height_bound(), 5, "A7");
+        let stats = checked(&tree)?;
+        assert_eq!(
+            (stats.height, stats.pages),
+            (4, 15),
+            "A7: the tree as it was"
+        );
+        // A8: the same token's next call, as if nothing had happened.
+        let call = one_call(&tree, &steer, &mut pos, &mut NoGc)?;
+        assert_eq!(call.answered, Swept::Step, "A8");
+        assert_eq!(
+            pack_events(&call.events),
+            vec![ready(3, 1, 2, PackOutcome::Merged), freed_event(2)],
+            "A8: §6.5 merges `(1, 2)`, then `R` is freed"
+        );
+        assert_eq!(
+            pos.position,
+            Position::After(side_key(0x02, 9)?),
+            "A8: the position moves past `R`"
+        );
+        assert_eq!((pos.cascade.clone(), pos.skips), (None, 0), "A8");
+        leak_check(&pool, &[tree, second])?;
+        assert_eq!(pool.poison().class(), None, "A8: the store is unmarked");
+    }
+    // (b) A cascade step.
+    {
+        let pool = tree_store()?;
+        let steer = Steer::new();
+        steer.restart_budget(CALLS);
+        let root = build_tree(&pool, &one_child_root()?)?;
+        assert_eq!(root, 3, "B1: the leaf 1, the inner page 2, then the root");
+        let tree = BTree::at(&pool, root).with_hook(steer.hook());
+        let cascade = Some(Cascade {
+            level: 2,
+            junction: false,
+        });
+        // B1: the leaf step, which has no `R` and no mark: nothing is done.
+        let mut pos = SweepPos::start();
+        let call = one_call(&tree, &steer, &mut pos, &mut NoGc)?;
+        assert_eq!(call.answered, Swept::Step, "B1");
+        assert_eq!(call.events, skip_events, "B1: no `R`, no mark");
+        assert_eq!(pos.cascade, cascade, "B1: the cascade starts at level 2");
+        let stats = checked(&tree)?;
+        assert_eq!((stats.height, stats.pages), (3, 3), "B1");
+        leak_check(&pool, std::slice::from_ref(&tree))?;
+        // B2: the bound lowered below the cascade's descent.
+        let recorded: Vec<(u64, Vec<u8>)> = (1..=root)
+            .map(|x| Ok((x, tree_bytes(&pool, x)?)))
+            .collect::<Result<_, StoreError>>()?;
+        pool.lower_height_bound_for_tests(2)?;
+        assert_eq!(pool.height_bound(), 2, "B2");
+        let token = pos.clone();
+        let broadcasts = pool.broadcast_count();
+        let at = steer.log().len();
+        let Err(err) = tree.sweep_step(&mut pos, &mut NoGc) else {
+            return Err(invalid("B2: a cascade step past the bound answered"));
+        };
+        assert!(
+            matches!(&err, StoreError::HeightBound { depth: 3, bound: 2 }),
+            "B2: {err:?}"
+        );
+        // B3: nothing marked, broadcast or changed.
+        assert_eq!(pool.poison().class(), None, "B3: the store is unmarked");
+        assert_eq!(pool.broadcast_count(), broadcasts, "B3: nothing broadcast");
+        assert_eq!(
+            steer.log()[at..].to_vec(),
+            skip_events,
+            "B3: the skip's events"
+        );
+        assert_eq!(pos, token, "B3: the token as it was");
+        assert_eq!(pos.cascade, cascade, "B3: its cascade kept");
+        for (x, bytes) in &recorded {
+            assert_eq!(tree_bytes(&pool, *x)?, *bytes, "B3: page {x} unchanged");
+            assert_eq!(
+                pins_on(&pool, lpid(*x))?,
+                0,
+                "B3: nothing pinned on page {x}"
+            );
+        }
+        // B4: the gate is free, the store unmarked, and the tree as it was.
+        drop(pool.gate_exclusive()?);
+        assert_eq!(pool.poison().class(), None, "B4: the store is unmarked");
+        pool.lower_height_bound_for_tests(5)?;
+        let stats = checked(&tree)?;
+        assert_eq!((stats.height, stats.pages), (3, 3), "B4");
+        leak_check(&pool, std::slice::from_ref(&tree))?;
+    }
+    Ok(())
+}
+
+/// Every other error of a sweep step still marks the store (card A-4b-B-F1;
+/// S-STORE §9.2 "Physical failures poison the store": "a step of a background
+/// store job (... the GC sweep, §10.4), except a 53200 from the height bound
+/// (§5.4)", and "A tree too tall for a background step" exempts that one
+/// alone, since "it has changed nothing"; item 1: "the failing operation makes
+/// it before it releases its first latch, the gate or a pin"; item 4: the
+/// broadcast after the release). On `three_leaves()`, a rule that fails
+/// answers its own error as it is, XX001 or a 53200 that is not the height
+/// bound's; the store is marked with its class, one broadcast is made, the
+/// step fired `GateAcquired` alone (`fail_stop` drops the operation and fires
+/// no `GateReleased`), the token is as it was, and a second step answers
+/// `Stopped` with no event. Mutants SWEEP-ERRORS-UNMARKED (every error of a
+/// step skips unmarked), HEIGHT-SKIP-BY-CLASS (a 53200 is skipped by its
+/// class and not as the height bound's: `PoolStarved` goes unmarked).
+#[test]
+fn sweep_step_marks_on_its_rules_error() -> Result<(), StoreError> {
+    for (gc, class, what) in [
+        (FailingGc::Corrupt, Sqlstate::DataCorrupted, "XX001"),
+        (
+            FailingGc::Starved,
+            Sqlstate::OutOfMemory,
+            "a 53200 that is not the height bound's",
+        ),
+    ] {
+        let pool = tree_store()?;
+        let root = build_tree(&pool, &three_leaves()?)?;
+        assert_eq!(root, 4, "C1: the leaves 1, 2, 3, then the root");
+        let steer = Steer::new();
+        steer.restart_budget(CALLS);
+        let tree = BTree::at(&pool, root).with_hook(steer.hook());
+        let mut pos = SweepPos::start();
+        let before = pos.clone();
+        let broadcasts = pool.broadcast_count();
+        // C1: the rule's error, as it is.
+        let mut gc = gc;
+        let Err(err) = tree.sweep_step(&mut pos, &mut gc) else {
+            return Err(invalid("C1: a step under a failing rule answered"));
+        };
+        match (gc, &err) {
+            (FailingGc::Corrupt, StoreError::Corrupt(text))
+                if text.as_str() == "the rule's own check" => {}
+            (FailingGc::Starved, StoreError::PoolStarved) => {}
+            _ => {
+                return Err(invalid(&format!(
+                    "C1: {what}, but the step answered {err:?}"
+                )));
+            }
+        }
+        assert_eq!(err.sqlstate(), class, "C1: {what}");
+        // C2: the mark, one broadcast, the gate's acquire alone, the token.
+        assert_eq!(
+            pool.poison().class(),
+            Some(class),
+            "C2 ({what}): the store is marked"
+        );
+        assert_eq!(
+            pool.broadcast_count(),
+            broadcasts + 1,
+            "C2 ({what}): one broadcast"
+        );
+        assert_eq!(
+            steer.log(),
+            vec![TreeEvent::GateAcquired],
+            "C2 ({what}): no GateReleased"
+        );
+        assert_eq!(pos, before, "C2 ({what}): the token as it was");
+        // C3: a second step answers `Stopped` and fires no event.
+        let Err(err) = tree.sweep_step(&mut pos, &mut NoGc) else {
+            return Err(invalid("C3: a step on the marked store answered"));
+        };
+        assert!(
+            matches!(&err, StoreError::Stopped(c) if *c == class),
+            "C3 ({what}): {err:?}"
+        );
+        assert_eq!(
+            steer.log(),
+            vec![TreeEvent::GateAcquired],
+            "C3 ({what}): no event fired"
+        );
+    }
     Ok(())
 }

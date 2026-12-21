@@ -340,7 +340,7 @@
 //! | any call on a poisoned store | `Stopped(class)`, from the entry check ([`Poison::check`]) before anything | no: it is marked already |
 //! | [`BTree::create`], [`BTree::insert`], from the gate's first acquisition to its end, restarts included; and `insert`'s sizes and validity, before the gate | every error, a lower layer's included: an entry `insert` refuses is XX000, since "Apply never sees it" (§3.2) | yes: [`Pool::fail_stop`] with the whole context, which marks with [`Context::Operation`] before the context is dropped and broadcasts after (an error of a class outside §9.2's five becomes XX000) |
 //! | [`BTree::delete`], and each re-descent it makes after a merging pack (§6.5 "Inner pages") | as [`BTree::insert`]'s operation, before the gate and from its first acquisition to its end | yes, as above |
-//! | [`BTree::sweep_step`], from the gate's first acquisition to its end, restarts included; and a token whose cascade names level 1 or none, before the gate | every error, a lower layer's included; an index the rule's [`Marks`] names past its list, or a list not ascending, is `Invalid` (XX000), as "Apply never sees it" (§3.2) | yes, as above |
+//! | [`BTree::sweep_step`], from the gate's first acquisition to its end, restarts included; and a token whose cascade names level 1 or none, before the gate | every error, a lower layer's included; an index the rule's [`Marks`] names past its list, or a list not ascending, is `Invalid` (XX000), as "Apply never sees it" (§3.2) | yes, as above, with one exception: a [`StoreError::HeightBound`] met before the operation's first mutation marks nothing, since the step "has changed nothing: it releases its latches, pins and the gate and ends without the mark" (§9.2 "A tree too tall for a background step"; card A-4b-B-F1) |
 //! | [`BTree::get`], [`BTree::seek_ge`], [`BTree::check`], [`BTree::pages`] | `Corrupt` (XX001), `Env` (58030), [`StoreError::HeightBound`] (53200) | no ("Client reads never poison"; §5.4: "which a client read returns to its caller") |
 //! | the same | an XX000 a lower layer raised, which marked already | the read drops what it holds, then calls [`Pool::broadcast`] (§9.2 item 4: the poisoner releases, **then** broadcasts) |
 //!
@@ -998,11 +998,19 @@ impl<'p, H: File, P: Primitives> BTree<'p, H, P> {
     /// [`Pool::fail_stop`] marked the store with it and released everything
     /// the operation held (§9.2); [`StoreError::Corrupt`] for a tree page
     /// that fails to decode or a cell that names LPID 0;
-    /// [`StoreError::HeightBound`] for a descent past the pool's height
+    /// [`StoreError::HeightBound`] (no mark: below) for a descent past the pool's height
     /// bound (§5.4); [`StoreError::Invalid`] (XX000, before the gate) for a
     /// token whose cascade names level 1 or none, and, inside, for
     /// [`Marks`] with an index past its list or a list not ascending;
     /// [`StoreError::Stopped`] once a failure was marked.
+    ///
+    /// One error marks nothing: [`StoreError::HeightBound`] for a descent
+    /// past the pool's height bound (§5.4). The step's descent precedes its
+    /// first mutation, so it "has changed nothing: it releases its latches,
+    /// pins and the gate and ends without the mark" (§9.2 "A tree too tall
+    /// for a background step"): the error is answered as it is and the token
+    /// keeps its resume position, for the caller's job to skip the tree
+    /// (card B-3).
     pub fn sweep_step(&self, pos: &mut SweepPos, gc: &mut dyn GcStep) -> Result<Swept, StoreError> {
         sweep::step(self.pool, self.root, pos, gc, self.events())
     }
