@@ -261,6 +261,25 @@ fn split(node: &AExpr) -> Option<(Spine<'_>, &AExpr)> {
     }
 }
 
+/// The number of the parameter a placeholder names, `$` and digits, read as
+/// PG17's lexer reads it, by C's `atoi` (card C-2m, D-4): a 64-bit value that
+/// stops at its greatest, cut to its low 32 bits as a signed int4. So
+/// `$4294967297` is parameter 1; a number that is 0 or negative once cut is
+/// 42P02, named as cut.
+fn parameter_number(text: &str) -> Result<usize, BindError> {
+    let digits = text
+        .strip_prefix('$')
+        .filter(|rest| !rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_digit()))
+        .ok_or_else(|| not_supported("named placeholders"))?;
+    // Digits alone fail to parse only when they are past an i64.
+    let wide = digits.parse::<i64>().unwrap_or(i64::MAX);
+    let number = wide as i32;
+    match usize::try_from(number) {
+        Ok(index) if index > 0 => Ok(index),
+        _ => Err(BindError::NoParameter(number)),
+    }
+}
+
 /// A use after the first of an operand that a BETWEEN, an IN list or a simple
 /// CASE compares more than once (card C-2m, D-3): the operand is bound once,
 /// and the first use holds it. A leaf (a constant, a parameter, a column
@@ -835,13 +854,7 @@ impl Binder<'_> {
             )),
             Value::Null => Ok(Expr::leaf(types::unknown(), Head::Const { text: None })),
             Value::Placeholder(text) => {
-                let index = text
-                    .strip_prefix('$')
-                    .and_then(|rest| rest.parse::<usize>().ok())
-                    .ok_or_else(|| not_supported("named placeholders"))?;
-                if index == 0 {
-                    return Err(not_supported("$0"));
-                }
+                let index = parameter_number(text)?;
                 let given = self.input.param_types.get(index - 1).copied().unwrap_or(0);
                 // Every parameter written is counted, so one never coerced is 42P18 (§3.3).
                 self.note_param(index);

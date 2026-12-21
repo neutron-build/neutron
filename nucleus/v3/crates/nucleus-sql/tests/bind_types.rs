@@ -802,3 +802,80 @@ fn t_bind_types() {
     .unwrap();
     assert_eq!(s.param_types, vec![1043]);
 }
+
+/// `t_param_number` (card C-2m, D-4; verdict C-2k, follow-up C-2k-F1): the
+/// number of a parameter is read as PG17's lexer reads it, a 64-bit value cut
+/// to a signed int4, one that is 0 or negative is 42P02, and no number sizes
+/// anything. 17.11: `~/.cache/nv3-review/gate-C-2k/pg/s6.out` @@7, @@8;
+/// `~/.cache/nv3-review/C-2m-probes/q1.out` @@0 to @@5, @@20, @@21.
+#[test]
+fn t_param_number() {
+    const I: &str = "integer";
+    let c = MemCatalog::new();
+    let none = |message: &'static str| Expect::Err("42P02", message, "", "");
+    let undetermined = |message: &'static str| Expect::Err("42P18", message, "", "");
+    for (sql, expected) in [
+        // 2^63 - 1 and 2^62: the binder panicked at the card's base.
+        (
+            "SELECT $9223372036854775807::int4",
+            none("there is no parameter $-1"),
+        ),
+        (
+            "SELECT $4611686018427387904::int4",
+            none("there is no parameter $0"),
+        ),
+        ("SELECT $0", none("there is no parameter $0")),
+        ("SELECT $4294967296::int4", none("there is no parameter $0")),
+        // 2^64 - 1, past an i64: read as 2^63 - 1.
+        (
+            "SELECT $18446744073709551615::int4",
+            none("there is no parameter $-1"),
+        ),
+        (
+            "SELECT $2147483648::int4",
+            none("there is no parameter $-2147483648"),
+        ),
+        // Cut to a positive int4, the number is that parameter's.
+        (
+            "SELECT $4294967297::int4",
+            Expect::Params(&[("int4", I)], &[23]),
+        ),
+        (
+            "SELECT $4294967298::int4, $1::int4",
+            Expect::Params(&[("int4", I), ("int4", I)], &[23, 23]),
+        ),
+        // A number never written is undetermined, the lowest one named.
+        (
+            "SELECT $65536::int4",
+            undetermined("could not determine data type of parameter $1"),
+        ),
+        // About 400 MB of parameter types at the card's base.
+        (
+            "SELECT $100000000::int4",
+            undetermined("could not determine data type of parameter $1"),
+        ),
+        (
+            "SELECT $3::int4, $1::int4",
+            undetermined("could not determine data type of parameter $2"),
+        ),
+        // The greatest int4 (UNMEASURED: 17.11 not asked; by D-4's rule).
+        (
+            "SELECT $2147483647::int4",
+            undetermined("could not determine data type of parameter $1"),
+        ),
+    ] {
+        run(&c, "postgres", DEFAULT_PATH, sql, expected);
+    }
+
+    // The types the client gives are kept, one left unspecified (0) included.
+    let sql = "SELECT $1::int4";
+    let s = bind_with(&c, "postgres", DEFAULT_PATH, sql, &[23, 25]).unwrap();
+    assert_eq!(s.param_types, vec![23, 25], "{sql}");
+    let error = bind_with(&c, "postgres", DEFAULT_PATH, sql, &[23, 0]).unwrap_err();
+    let parts = error.parts();
+    assert_eq!(
+        (parts.sqlstate.as_str(), parts.message.as_str()),
+        ("42P18", "could not determine data type of parameter $2"),
+        "{sql}"
+    );
+}
