@@ -18,7 +18,8 @@
 //! `tests/btree_split.rs`, `tests/btree_model.rs`, `tests/btree_spec.rs`,
 //! `tests/btree_prune.rs` (card A-4a-D), `tests/btree_restart.rs`,
 //! `tests/btree_edges.rs`, `tests/btree_race.rs`, `tests/btree_floor.rs`,
-//! `tests/btree_harness.rs` and `tests/btree_delete.rs` (card A-4b).
+//! `tests/btree_harness.rs`, `tests/btree_delete.rs` (card A-4b) and
+//! `tests/btree_space.rs` (card A-4b-B).
 //!
 //! - **I-TREE's read side** (§6.1: "Every key below child `i` lies in
 //!   `[sep(i−1), sep(i))`"; "Leaves hold entries with strictly ascending
@@ -246,6 +247,82 @@
 //!   (A-2-F3), `tree_model_exact_delete`; mutants DELETE-SAFE-LAX,
 //!   DELETE-PACK-LEFT-FIRST, DELETE-NO-PACK, DELETE-SIZE-CHECK-OFF,
 //!   COLD-NEIGHBOUR-PIN-DROPPED.
+//! - **I-SPACE's count and the sweep's traversal** (§11: "every leaf has
+//!   `used > F_PACK·U − C_max` ... with two exceptions: the rightmost child
+//!   of each inner page, and the at most `skips` leaves whose pack step was
+//!   skipped"; "no non-root inner page has `used < U/4`, except the
+//!   rightmost child of each inner page and the at most `skips` pages whose
+//!   pack was skipped. This holds at every tree height"; §10.4 step 4: "add
+//!   any parent-overflow skip to the token's count"; §10.4 "Sweep report";
+//!   card A-4b-B, `sweep.rs`): a leaf step marks through the caller's
+//!   [`GcStep`], deletes the marked cells and packs `L` with `R`; a
+//!   `Skipped` pack adds one to the token's count, once; a step answers
+//!   [`Swept::Done`] with that count only at "tree end" with no cascade
+//!   under way. Tests `row_i_space_height_4` (two fixtures, of height 4 and
+//!   3, after a complete sweep, judged by an oracle of the test's own over
+//!   `page::usable`), `row_i_space_forced_skip` (a forced skip, counted,
+//!   then taken by the next sweep); mutants PACK-OFF, SKIP-UNCOUNTED.
+//! - **The cascade's reach** (§10.4 step 5: "Rightmost child: go up. ...
+//!   `G`'s children are now done too, so run `finish(G)`"; "pack right ...
+//!   `X_r` is `X`'s **right** neighbour (never its left one, §6.5)"; "If the
+//!   pack moved cells from `X_r` into `X` ... run the **junction walk**
+//!   from `X`"; "If `c` is the leaf `L`, stop. The leaf step that follows
+//!   packs `L` with `c_r`"; "otherwise the position becomes 'from `f`'";
+//!   §6.3's collapse; card A-4b-B, `sweep.rs`): `finish` goes up through
+//!   rightmost children, packs an inner page only with its right neighbour
+//!   and only under `U/4`, a pack that moved cells into a page starts the
+//!   junction walk, which re-checks the page's former rightmost child one
+//!   level at a time and ends at the leaf with the position unchanged, and
+//!   every other end sets the position to the step's fence; a one-child
+//!   root is collapsed, one collapse per call, through `pack::collapse`
+//!   alone, so the root's copy after a flip is `write_guard`'s there. Tests
+//!   `sweep_visits_every_leaf_once` (every leaf but the last is a pack's
+//!   left page exactly once, with short and with long separators),
+//!   `sweep_resumes_mid_cascade` (the token after every call),
+//!   `sweep_collapses_a_one_child_root`,
+//!   `sweep_collapse_after_flip_copies_the_root` (the collapse alone copies
+//!   the root at `e − 1`: verdict A-4b's G9), `sweep_passes_an_empty_leaf`,
+//!   `row_i_space_height_4`; mutants SWEEP-PACK-LEFT, CASCADE-ONE-LEVEL,
+//!   JUNCTION-SKIP, SWEEP-NO-ADVANCE, FENCE-WRONG, SWEEP-NO-COLLAPSE,
+//!   COLLAPSE-ROOT-NO-COPY, EMPTY-RIGHT-NO-ADVANCE.
+//! - **I-LATCH in the traversal** (§10.4 "Per step": "latches only
+//!   top-down and left to right"; §10.4 "Latching": "Each pack is its own
+//!   gated operation, reached by a fresh descent toward `x` that latches
+//!   the parent first"; §6.5 "Inner pages": "by a **re-descent** that
+//!   latches the parent first. Nothing ever latches a parent after its
+//!   child"; §6.5's left pack of a delete: "it releases the leaf and, still
+//!   holding the parent exclusively, latches the neighbour and then the
+//!   leaf"; card A-4b-B, `sweep.rs`): every step, and every re-descent of
+//!   a delete, is one gated operation that latches a fresh path top-down
+//!   through `write.rs`'s `descend`, keeps only the pages it needs, and
+//!   latches a sibling after its left neighbour and with nothing deeper
+//!   held: in one function for every right sibling (`sweep.rs`'s
+//!   `latch_right_after`, PACK-RIGHT-FIRST's site) and in `delete.rs`'s
+//!   `latch_neighbour` for a delete's left or right one. Tests
+//!   `sweep_step_shape` (at `PackReady` the path holds `P`, `L` and `R`
+//!   and nothing above), `sweep_visits_every_leaf_once`,
+//!   `delete_cascades_to_the_root`; mutants SWEEP-DROPS-PARENT,
+//!   SWEEP-PACK-LEFT.
+//! - **The restart rule of a step and of the re-descent** (§5.6 "Restart":
+//!   "An operation restarts only before its first mutation"; §10.4 step 1:
+//!   "A non-resident page makes the step release everything, pin the page,
+//!   and restart"; §5.4's path term: "plus the one page a restart pinned
+//!   cold ..., which its retry's descent reaches or releases"; §6.5 "Inner
+//!   pages": inner pages "whose `used` falls below `U/4` after a pack
+//!   removed a child are packed under their parent"; card A-4b-B,
+//!   `sweep.rs` and `delete.rs`'s `pack_under`): a cold sibling restarts
+//!   with the whole path's length plus one as its depth, so its kept pin
+//!   lasts until the sibling is latched, not until the retry's descent
+//!   passes the sibling's depth; the token changes only once its operation
+//!   has ended, so a restart leaves it as it was; and a delete whose pack
+//!   merged re-descends once per level, from the leaf's parent up, packing
+//!   each inner page the merge left under `U/4` under its own parent, in a
+//!   gated operation of its own, until a level names the root or a pack
+//!   moved nothing. Tests `sweep_step_restarts_on_cold_page` (a leaf's
+//!   sibling and an inner page's), `delete_cascades_to_the_root` (the
+//!   right-neighbour and the left-neighbour form, three gated operations),
+//!   `sweep_step_poisoned_store`; mutants SWEEP-COLD-PIN-DROPPED,
+//!   DELETE-NO-CASCADE.
 //! - **Fail-stop** (§9.2; the table below). Tests `read_faults_never_poison`,
 //!   `create_exists_is_damage`, `create_restart_meets_poison`; and, from card
 //!   A-4a-B's rework, `read_broadcasts_after_releasing` (a read's XX000 is
@@ -262,6 +339,8 @@
 //! |---|---|---|
 //! | any call on a poisoned store | `Stopped(class)`, from the entry check ([`Poison::check`]) before anything | no: it is marked already |
 //! | [`BTree::create`], [`BTree::insert`], from the gate's first acquisition to its end, restarts included; and `insert`'s sizes and validity, before the gate | every error, a lower layer's included: an entry `insert` refuses is XX000, since "Apply never sees it" (§3.2) | yes: [`Pool::fail_stop`] with the whole context, which marks with [`Context::Operation`] before the context is dropped and broadcasts after (an error of a class outside §9.2's five becomes XX000) |
+//! | [`BTree::delete`], and each re-descent it makes after a merging pack (§6.5 "Inner pages") | as [`BTree::insert`]'s operation, before the gate and from its first acquisition to its end | yes, as above |
+//! | [`BTree::sweep_step`], from the gate's first acquisition to its end, restarts included; and a token whose cascade names level 1 or none, before the gate | every error, a lower layer's included; an index the rule's [`Marks`] names past its list, or a list not ascending, is `Invalid` (XX000), as "Apply never sees it" (§3.2) | yes, as above |
 //! | [`BTree::get`], [`BTree::seek_ge`], [`BTree::check`], [`BTree::pages`] | `Corrupt` (XX001), `Env` (58030), [`StoreError::HeightBound`] (53200) | no ("Client reads never poison"; §5.4: "which a client read returns to its caller") |
 //! | the same | an XX000 a lower layer raised, which marked already | the read drops what it holds, then calls [`Pool::broadcast`] (§9.2 item 4: the poisoner releases, **then** broadcasts) |
 //!
@@ -292,6 +371,7 @@ mod op;
 mod pack;
 mod plan;
 mod read;
+mod sweep;
 mod write;
 
 use core::fmt;
@@ -372,6 +452,126 @@ pub enum PackOutcome {
     /// "longer than the old one by more than `P`'s free space", "skipped
     /// instead, and nothing changes".
     Skipped,
+}
+
+/// Where a sweep resumes (card A-4b-B, Work 1; S-STORE §10.4 "Fixed `w`":
+/// the token holds "the **resume position**: 'after entry key `x`' or 'from
+/// key `f`'").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Position {
+    /// "After entry key `x`" (§10.4 step 5: "the resume position becomes
+    /// 'after `R`'s last entry key'"; "the position stays 'after `x`'"): the
+    /// descent for `x` reaches the leaf that held it, and the entries past
+    /// the position are those with a key greater than `x`.
+    After(Vec<u8>),
+    /// "From key `f`" (§10.4 step 1: the fence `f` is "the lowest separator
+    /// to the right of the path, or 'tree end'"; "After the cascade":
+    /// "the position becomes 'from `f`'"): the entries past the position are
+    /// those with a key at or above `f`. `None` is "tree end", which no
+    /// entry is past (SF-2).
+    From(Option<Vec<u8>>),
+}
+
+/// The cascade's progress (card A-4b-B, Work 1; S-STORE §10.4 step 5
+/// "Addressing": "count levels from the leaves (a leaf is level 1). Each
+/// page of the cascade is addressed by `x` and its level: the page at that
+/// level on the path to `x`"; "The token records the cascade's progress
+/// (`x`, the current level, and whether a junction walk is under way)").
+/// `x` is the position's own key ([`SweepPos::position`]) and is not stored
+/// twice (card A-4b-B, Notes Q1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cascade {
+    /// The level of the page the next call works on, on the path to the
+    /// position's key: a leaf is level 1, its parent 2, and so on; the root
+    /// is the tree's height. A level at or above the height names the root
+    /// (§6.3: a collapse moves the root's content down a level, which a
+    /// depth from the root would not survive).
+    pub level: u32,
+    /// Whether a junction walk is under way from that page (§10.4 "The
+    /// junction walk": it "has just gained cells from its right neighbour")
+    /// rather than its `finish` (§10.4 step 5).
+    pub junction: bool,
+}
+
+/// The traversal half of §10.4's token (card A-4b-B, Work 1; §10.4 "Fixed
+/// `w`": the token stores `w`, "the carried state", "the **resume
+/// position**" and "the running count of parent-overflow skips"). `w` and
+/// the carried state are card B-3's; a sweep composes its token from them
+/// and this.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SweepPos {
+    /// The resume position.
+    pub position: Position,
+    /// The cascade under way, if any (§10.4 step 5).
+    pub cascade: Option<Cascade>,
+    /// How many pack steps were skipped for a parent-overflow so far (§6.5
+    /// "Parent-overflow skip": "The caller counts the skip (the sweep
+    /// reports it, §10.4)").
+    pub skips: u64,
+}
+
+impl SweepPos {
+    /// A sweep's start (card A-4b-B, Work 1): "from" the empty key, so at
+    /// the tree's first entry; no cascade; 0 skips.
+    pub fn start() -> Self {
+        SweepPos {
+            position: Position::From(Some(Vec::new())),
+            cascade: None,
+            skips: 0,
+        }
+    }
+}
+
+/// What one call of §10.2's rule answers (card A-4b-B, Work 1; §10.4 step
+/// 3 "Delete": "Delete the marked entries"): the entries the rule marked,
+/// each list ascending and each an index into the list the rule was given.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Marks {
+    /// The marked entries of `L`, as indexes into the rule's first list.
+    pub l: Vec<usize>,
+    /// The marked entries of `R`, as indexes into the rule's second list.
+    pub r: Vec<usize>,
+}
+
+/// §10.2's rule as one sweep step calls it (card A-4b-B, Work 1; S-STORE
+/// §10.4 step 2 "Mark": "Apply §10.2 in order to `L`'s entries past the
+/// resume position, then to all of `R`'s, using the carried state. This is
+/// sound by §10.1"): each cell an entry key and its entry value, in key
+/// order. The rule itself, its carried state and `w` are card B-3's.
+///
+/// The step may call `marks` again for the same position after a restart
+/// (§5.6, §10.4 step 1), so an implementor's state must not advance on a
+/// call: it is a function of the two lists and what the implementor already
+/// carries, never a step of its own.
+pub trait GcStep {
+    /// The entries to delete: of `l`, the leaf's cells past the resume
+    /// position, and of `r`, all of the right sibling's cells (none, when
+    /// the leaf has no right sibling).
+    ///
+    /// # Errors
+    ///
+    /// What the rule's own checks give; an error ends the step's operation
+    /// through [`Pool::fail_stop`] (§9.2). An index past its list, or a list
+    /// that is not ascending, is `Invalid` (XX000) by the step.
+    ///
+    /// [`Pool::fail_stop`]: crate::buf::Pool::fail_stop
+    fn marks(&mut self, l: &[(&[u8], &[u8])], r: &[(&[u8], &[u8])]) -> Result<Marks, StoreError>;
+}
+
+/// What one call of [`BTree::sweep_step`] answers (card A-4b-B, Work 1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Swept {
+    /// The step ended and the token names the next (§10.4 "Per step": one
+    /// gated operation per call).
+    Step,
+    /// The sweep is complete (§10.4 "Sweep report": "A complete sweep
+    /// returns `done` together with its count of parent-overflow skips"):
+    /// the token's position is "tree end" with no cascade under way, and
+    /// `skips` is its count.
+    Done {
+        /// The token's count of parent-overflow skips (§11 reads it).
+        skips: u64,
+    },
 }
 
 /// A B+tree (S-STORE §6) over a write-back [`Pool`]: every page is read
@@ -747,12 +947,23 @@ impl<'p, H: File, P: Primitives> BTree<'p, H, P> {
     /// A delete allocates nothing: no frame is reserved and no LPID is
     /// taken.
     ///
+    /// A delete may run several gated operations (card A-4b-B, Work 5;
+    /// §6.5 "Who calls pack", inner pages: those "whose `used` falls below
+    /// `U/4` after a pack removed a child are packed under their parent, by
+    /// a **re-descent** that latches the parent first"): when its pack
+    /// merged, and so removed a child from the leaf's parent, each inner
+    /// page the merge left under `U/4` is packed under its own parent in a
+    /// gated operation of its own, one per level from the leaf's parent up,
+    /// each by a fresh descent, until a level names the root, a page is not
+    /// under `U/4`, or it is its parent's only child (SF-5). Every restart
+    /// of every operation comes before that operation's first mutation.
+    ///
     /// # Errors
     ///
-    /// The first error of the operation, a lower layer's included, after
-    /// [`Pool::fail_stop`] marked the store with it and released everything
-    /// the operation held (§9.2); [`StoreError::Corrupt`] for a tree page
-    /// that fails to decode or a cell that names LPID 0;
+    /// The first error of any of its operations, a lower layer's included,
+    /// after [`Pool::fail_stop`] marked the store with it and released
+    /// everything the operation held (§9.2); [`StoreError::Corrupt`] for a
+    /// tree page that fails to decode or a cell that names LPID 0;
     /// [`StoreError::HeightBound`] for a descent past the pool's height
     /// bound (§5.4); [`StoreError::Invalid`] for an entry key past `K_MAX`,
     /// an engine invariant violation since "Apply never sees it" (§3.2),
@@ -760,6 +971,40 @@ impl<'p, H: File, P: Primitives> BTree<'p, H, P> {
     /// marked.
     pub fn delete(&self, key: &[u8]) -> Result<Deleted, StoreError> {
         delete::delete(self.pool, self.root, key, self.events())
+    }
+
+    /// One step of §10.4's sweep (card A-4b-B, Work 4; S-STORE §10.4 "Per
+    /// step", steps 1–5, `finish`, "The junction walk" and "After the
+    /// cascade"; §6.5's "Parent-overflow skip"): **one gated operation**
+    /// (§5.6), which a leaf step takes from the gate's acquisition through a
+    /// fresh descent (exclusive latch coupling, the whole path), the
+    /// rule's marks through `gc`, the deletion of the marked cells and the
+    /// pack of the leaf with its right sibling, and a cascade step through
+    /// a fresh descent to the page its [`Cascade`] names, its `finish` or
+    /// its junction walk. `pos` is the token's traversal half and is changed
+    /// only once the operation has ended: a restart (§5.6, for a cold page
+    /// or a cold MapLeaf) or an error leaves it as it was. A call whose
+    /// position is "tree end" with no cascade under way answers
+    /// [`Swept::Done`] and takes no gate.
+    ///
+    /// **At most one sweep per tree at a time** (§10.4 "Concurrency"): the
+    /// caller's, as is when sweeps run (card B-3). A leaf step's pack may
+    /// leave the root one child, which the cascade collapses later; a tree
+    /// so, between two calls, is legal (§6.3).
+    ///
+    /// # Errors
+    ///
+    /// The first error of the operation, a lower layer's included, after
+    /// [`Pool::fail_stop`] marked the store with it and released everything
+    /// the operation held (§9.2); [`StoreError::Corrupt`] for a tree page
+    /// that fails to decode or a cell that names LPID 0;
+    /// [`StoreError::HeightBound`] for a descent past the pool's height
+    /// bound (§5.4); [`StoreError::Invalid`] (XX000, before the gate) for a
+    /// token whose cascade names level 1 or none, and, inside, for
+    /// [`Marks`] with an index past its list or a list not ascending;
+    /// [`StoreError::Stopped`] once a failure was marked.
+    pub fn sweep_step(&self, pos: &mut SweepPos, gc: &mut dyn GcStep) -> Result<Swept, StoreError> {
+        sweep::step(self.pool, self.root, pos, gc, self.events())
     }
 
     /// [`Self::insert`] with W4's safety test reporting every child safe

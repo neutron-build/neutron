@@ -109,8 +109,8 @@
 //! - fail-stop (§9.2), beyond `buf` (card A-3c-B): the mark in a frame
 //!   latch's wait predicate: A-4c; the WAL writer's errors: A-7c; C-T0 v8's
 //!   waits: B-1b, B-1c;
-//! - `btree`: no sweep traversal and no re-descent after a delete's pack
-//!   (§6.5, §10.4): A-4b-B; no GC rule or sweep job (§10.2): B-3; no
+//! - `btree`: the sweep's traversal (§10.4) is built, its GC rule and its
+//!   job (§10.2) are not: B-3; no
 //!   parked cursor or scan, only `seek_ge` (§6.6, §8): A-4e; no prefix
 //!   truncation: A-4d; no overflow chains, so tags 4, 5 and 8 and values over
 //!   `V_INLINE` are refused at insert (§6.7): A-5; the prune's `w` is its
