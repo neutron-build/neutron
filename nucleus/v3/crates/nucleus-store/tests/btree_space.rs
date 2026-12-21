@@ -33,7 +33,10 @@
 //! DROPPED (`sweep_step_restarts_on_cold_page`); DELETE-NO-CASCADE
 //! (`delete_cascades_to_the_root`); PACK-OFF, SWEEP-PACK-LEFT,
 //! CASCADE-ONE-LEVEL, JUNCTION-SKIP (`row_i_space_height_4`);
-//! SKIP-UNCOUNTED, PACK-OFF (`row_i_space_forced_skip`).
+//! SKIP-UNCOUNTED, PACK-OFF (`row_i_space_forced_skip`);
+//! REMOVE-MARKS-NO-COPY, REMOVE-MARKS-COPY-AFTER-CHANGE
+//! (`sweep_removal_after_flip_copies_the_leaf_root`,
+//! `sweep_removal_after_flip_copies_the_right_leaf`; card A-4b-B-F2).
 
 mod btree_support;
 mod btree_wb_support;
@@ -2334,6 +2337,206 @@ fn row_i_space_forced_skip() -> Result<(), StoreError> {
     assert_eq!(space.breakers, Vec::<String>::new(), "every clause holds");
     checked(&tree)?;
     leak_check(&pool, std::slice::from_ref(&tree))?;
+    assert_eq!(pool.poison().class(), None, "the store is unmarked");
+    Ok(())
+}
+
+// ---------------------------------------------- card A-4b-B-F2's tests
+
+/// A leaf root whose older versions the sweep removes after a flip keeps
+/// image 1's epoch-1 content of the leaf (card A-4b-B-F2, verdict A-4b-B's
+/// follow-up A-4b-B-F2 (a), the gate's own G1; S-STORE §5.6:
+/// "`write_guard(frame)` is the only way to mutate a page"; "It copies only if
+/// the frame's content epoch `< e` ... In that case it first copies the bytes
+/// into an epoch-copy frame"; §10.4 step 3: "Delete the marked entries, in
+/// this step's mutation"; §13: "Pages created or mutated only after the flip
+/// are not part of the image"). A leaf step without `R` removes its marks
+/// through `sweep.rs`'s `remove_marks` once its MapLeaf is pinned and packs
+/// nothing, so the root's first mutation of the new epoch is that removal's
+/// `mutate`. On a `WbFile` pool: a leaf root (1) of the five user keys
+/// `0x01‖j`, each at ts 10 and at ts 5, ten cells of cost 100, dirty in
+/// epoch 1 when its cells are recorded; S1's flip makes epoch 2; a sweep
+/// under `OldVersions { w: 10 }`, which marks the ts-5 version of each key,
+/// answers `Done { skips: 0 }` in one call, with no `PackReady`: no `R`, so
+/// no pack. The leaf then holds the five newest versions, one of each key.
+/// After `s1_checkpoint` and `s2_tree_pages`: image 1 maps exactly {1} and
+/// its page holds the ten recorded cells of epoch 1; `leak_check` holds and
+/// the store is unmarked. Mutants REMOVE-MARKS-NO-COPY (in `remove_marks`,
+/// `mutate(…)` becomes `mark_dirty`, `FirstMutation` kept: the page is
+/// dirty in epoch 2 with no copy, so image 1 maps `[]`) and
+/// REMOVE-MARKS-COPY-AFTER-CHANGE (`mutate(…)` after the removal loop: every
+/// page is mapped, and image 1's page 1 holds 5 cells against the 10 of
+/// epoch 1).
+#[test]
+fn sweep_removal_after_flip_copies_the_leaf_root() -> Result<(), StoreError> {
+    let (file, pool) = wb_store()?;
+    let root = build_wb(&pool, &versions_leaf(0x01, 5)?)?;
+    assert_eq!(root, 1, "a fresh store's first page is the root");
+    let mut recorded: BTreeMap<u64, Cells> = BTreeMap::new();
+    for x in 1..=root {
+        let p = pin_wb(&pool, lpid(x), &Hold::nothing())?;
+        let g = p.latch_shared()?;
+        assert!(
+            g.is_dirty() && g.content_epoch() == 1,
+            "page {x} is dirty in epoch 1"
+        );
+        drop(g);
+        drop(p);
+        recorded.insert(x, cells_of(&pool, x)?);
+    }
+    assert_eq!(s1_flip(&pool)?, 2, "S1's flip");
+    let steer = Steer::new();
+    steer.restart_budget(CALLS);
+    let tree = BTree::at(&pool, root).with_hook(steer.hook());
+    let mut pos = SweepPos::start();
+    let calls = sweep(&tree, &steer, &mut pos, &mut OldVersions { w: 10 }, CALLS)?;
+    assert_eq!(calls.len(), 1, "a leaf root: one call");
+    assert_eq!(
+        calls[0].answered,
+        Swept::Done { skips: 0 },
+        "a leaf root ends the sweep, and no pack was Skipped"
+    );
+    assert_eq!(
+        packs_of(&calls),
+        vec![vec![]],
+        "no R, so the one call packs nothing"
+    );
+    let mut newest = Vec::with_capacity(5);
+    for j in 0..5 {
+        newest.push(cell_ts(&[0x01, byte(j)?], 10, 100)?.key);
+    }
+    let list = leaf_of(&cells_of(&pool, root)?, "the root")?;
+    assert_eq!(list.len(), 5, "the five older versions removed");
+    let keys: Vec<&[u8]> = list.iter().map(|c| c.0.as_slice()).collect();
+    assert_eq!(keys, newest, "the five newest versions, one of each key");
+    let image = s1_checkpoint(&pool)?;
+    let pages: BTreeMap<u64, Vec<u8>> =
+        s2_tree_pages(&file, image, &geometry(FANOUT)?).map_err(|e| invalid(&e))?;
+    assert_eq!(
+        pages.keys().copied().collect::<Vec<_>>(),
+        vec![1],
+        "image 1 maps the pages of the tree before the flip"
+    );
+    for (x, bytes) in &pages {
+        assert_eq!(
+            cells_in(bytes)?,
+            recorded
+                .get(x)
+                .cloned()
+                .ok_or_else(|| invalid("a page the tree never held"))?,
+            "image 1's page {x} holds its cells of epoch 1"
+        );
+    }
+    leak_check_wb(&pool, &[root])?;
+    assert_eq!(pool.poison().class(), None, "the store is unmarked");
+    Ok(())
+}
+
+/// A root over a full leaf and a leaf of versions: the sweep's removal from
+/// `R` under a `Full` pack keeps image 1's epoch-1 content of `R` (card
+/// A-4b-B-F2, verdict A-4b-B's follow-up A-4b-B-F2 (b), the gate's own G1;
+/// S-STORE §5.6: "`write_guard(frame)` is the only way to mutate a page"; "It
+/// copies only if the frame's content epoch `< e` ... In that case it first
+/// copies the bytes into an epoch-copy frame"; §6.5 "Full": "Otherwise, do
+/// nothing"; §10.4 step 3: "Delete the marked entries, in this step's
+/// mutation"; §13: "Pages created or mutated only after the flip are not part
+/// of the image"). With `R`, the removals run in `pack::step`'s closure,
+/// through `remove_marks`, before `apply`, and a `Full` pack changes nothing,
+/// so `R`'s removal is `R`'s only mutation of the new epoch. On a `WbFile`
+/// pool: a root (3) over `L` (1), a leaf of 34 cells of cost 100, and `R`
+/// (2), a leaf of the ten user keys `0x02‖j`, each at ts 10 and at ts 5,
+/// every page dirty in epoch 1 when its cells are recorded; S1's flip makes
+/// epoch 2. A sweep under `OldVersions { w: 10 }` takes three calls: the
+/// first packs `(1, 2)` and answers `Full`, since `L` is 3400 and `R`'s
+/// copy, the removals made, 1000, are past the budget 3444 together, and the
+/// first cell alone would make 3500; the second is the leaf step on `R`, the
+/// rightmost child, with no mark past the position, so no removal and a
+/// cascade at level 2; the third is `finish` at the root, which has two
+/// children, and answers `Done { skips: 0 }`. `R` then holds the ten newest
+/// versions, one of each key, and `L` is untouched: it has no mark, so
+/// `remove_marks` returns at once. After `s1_checkpoint` and `s2_tree_pages`:
+/// image 1 maps exactly {1, 2, 3} and each page holds its recorded cells of
+/// epoch 1; `leak_check` holds and the store is unmarked. Mutants
+/// REMOVE-MARKS-NO-COPY (in `remove_marks`, `mutate(…)` becomes `mark_dirty`,
+/// `FirstMutation` kept: `R` is dirty in epoch 2 with no copy, so image 1
+/// maps `[1, 3]`) and REMOVE-MARKS-COPY-AFTER-CHANGE (`mutate(…)` after the
+/// removal loop: every page is mapped, and image 1's page 2 holds 10 cells
+/// against the 20 of epoch 1).
+#[test]
+fn sweep_removal_after_flip_copies_the_right_leaf() -> Result<(), StoreError> {
+    let (file, pool) = wb_store()?;
+    let shape = Shape::inner(
+        vec![(side_leaf(0x01, 34, 100)?, sep(0x02))],
+        versions_leaf(0x02, 10)?,
+    );
+    let root = build_wb(&pool, &shape)?;
+    assert_eq!(root, 3, "the leaves 1 and 2, then the root");
+    let mut recorded: BTreeMap<u64, Cells> = BTreeMap::new();
+    for x in 1..=root {
+        let p = pin_wb(&pool, lpid(x), &Hold::nothing())?;
+        let g = p.latch_shared()?;
+        assert!(
+            g.is_dirty() && g.content_epoch() == 1,
+            "page {x} is dirty in epoch 1"
+        );
+        drop(g);
+        drop(p);
+        recorded.insert(x, cells_of(&pool, x)?);
+    }
+    assert_eq!(s1_flip(&pool)?, 2, "S1's flip");
+    let steer = Steer::new();
+    steer.restart_budget(CALLS);
+    let tree = BTree::at(&pool, root).with_hook(steer.hook());
+    let mut pos = SweepPos::start();
+    let calls = sweep(&tree, &steer, &mut pos, &mut OldVersions { w: 10 }, CALLS)?;
+    assert_eq!(calls.len(), 3, "{calls:?}");
+    assert_eq!(
+        calls[0].packs,
+        vec![ready(root, 1, 2, PackOutcome::Full)],
+        "the first call's pack is Full"
+    );
+    assert_eq!(
+        packs_of(&calls),
+        vec![vec![ready(root, 1, 2, PackOutcome::Full)], vec![], vec![]],
+        "the Full pack, then two calls that pack nothing"
+    );
+    assert_eq!(
+        calls[2].answered,
+        Swept::Done { skips: 0 },
+        "the root has two children"
+    );
+    let mut newest = Vec::with_capacity(10);
+    for j in 0..10 {
+        newest.push(cell_ts(&[0x02, byte(j)?], 10, 100)?.key);
+    }
+    let list = leaf_of(&cells_of(&pool, 2)?, "R")?;
+    assert_eq!(list.len(), 10, "R's older versions removed");
+    let keys: Vec<&[u8]> = list.iter().map(|c| c.0.as_slice()).collect();
+    assert_eq!(keys, newest, "R's ten newest versions, one of each key");
+    assert_eq!(
+        cells_of(&pool, 1)?,
+        recorded[&1],
+        "L is untouched: it has no mark"
+    );
+    let image = s1_checkpoint(&pool)?;
+    let pages: BTreeMap<u64, Vec<u8>> =
+        s2_tree_pages(&file, image, &geometry(FANOUT)?).map_err(|e| invalid(&e))?;
+    assert_eq!(
+        pages.keys().copied().collect::<Vec<_>>(),
+        vec![1, 2, 3],
+        "image 1 maps the pages of the tree before the flip"
+    );
+    for (x, bytes) in &pages {
+        assert_eq!(
+            cells_in(bytes)?,
+            recorded
+                .get(x)
+                .cloned()
+                .ok_or_else(|| invalid("a page the tree never held"))?,
+            "image 1's page {x} holds its cells of epoch 1"
+        );
+    }
+    leak_check_wb(&pool, &[root])?;
     assert_eq!(pool.poison().class(), None, "the store is unmarked");
     Ok(())
 }

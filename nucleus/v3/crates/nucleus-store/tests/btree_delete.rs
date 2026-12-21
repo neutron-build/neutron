@@ -37,7 +37,9 @@
 //! (`plain_delete_and_redistribute_after_flip_copy`, card A-4b-F1);
 //! G4-INNER-FIT-INDEX (`row_i_pack_inner_unequal_separators`);
 //! G6-DUE-LE (`delete_is_due_below_the_quarter_not_at_it`); G7-SAFE-LE
-//! (`delete_keeps_the_parent_below_the_quarter_not_at_it`).
+//! (`delete_keeps_the_parent_below_the_quarter_not_at_it`);
+//! S1-REDIST-L-NO-COPY, REDIST-L-COPY-AFTER-CHANGE
+//! (`left_case_redistribute_after_flip_copy`, card A-4b-B-F2).
 
 mod btree_support;
 mod btree_wb_support;
@@ -2285,4 +2287,96 @@ fn delete_keeps_the_parent_below_the_quarter_not_at_it() -> Result<(), StoreErro
         leak_check(&pool, std::slice::from_ref(&tree))?;
     }
     Ok(())
+}
+
+// ---------------------------------------------- card A-4b-B-F2's test (QUEUE row A-4b-F1-F1)
+
+/// A delete's left case after a flip keeps image 1's epoch-1 content of the
+/// left neighbour a redistribute fills (card A-4b-B-F2, QUEUE row
+/// A-4b-F1-F1, verdict A-4b-F1's follow-up and its GAP-1; S-STORE §5.6:
+/// "`write_guard(frame)` is the only way to mutate a page"; "It copies only if
+/// the frame's content epoch `< e` ... In that case it first copies the bytes
+/// into an epoch-copy frame"; §6.5 "Who calls pack": a delete "may pack the
+/// affected leaf with its right neighbour, or its left neighbour if it is the
+/// rightmost child, when `used < U/4`"; §13: "Pages created or mutated only
+/// after the flip are not part of the image"). In the right case of
+/// `plain_delete_and_redistribute_after_flip_copy` the removal's own `mutate`
+/// has already copied `L` when `apply` reaches its `mutate_at(…, sides.l)`.
+/// Here the affected leaf is the root's right child, so the pack is with its
+/// left neighbour `L`, the removal runs on the right child, and `L`'s first
+/// mutation of the new epoch is `apply`'s. On a `WbFile` pool: a root (3)
+/// over `L` (1), a leaf of 30 cells of cost 100, and `R` (2), a leaf of 10,
+/// every page dirty in epoch 1 when its cells are recorded; S1's flip makes
+/// epoch 2; the delete of `R`'s first key answers `Removed` with one
+/// `PackReady` `{ parent: 3, left: 1, right: 2, outcome: Redistributed {
+/// moved: 4 } }`: `R`'s copy is 900, under `U/4` = 1013, so a pack is due;
+/// 3000 + 900 is past the budget 3444; 3000 + 4 × 100 is 3400, within it,
+/// and 3500 is not. `L` then holds 34 cells and `R` 5. After `s1_checkpoint`
+/// and `s2_tree_pages`: image 1 maps exactly {1, 2, 3} and each page holds
+/// its recorded cells of epoch 1; `leak_check` holds. Mutants
+/// S1-REDIST-L-NO-COPY (in `apply`, `L`'s `mutate_at` becomes `mark_dirty`:
+/// `L` is dirty in epoch 2 with no copy, so image 1 maps `[2, 3]`) and
+/// REDIST-L-COPY-AFTER-CHANGE (`L` is rebuilt before its `mutate_at`: every
+/// page is mapped, and image 1's page 1 holds 34 cells against the 30 of
+/// epoch 1).
+#[test]
+fn left_case_redistribute_after_flip_copy() {
+    let (file, pool) = wb_store().unwrap();
+    let shape = Shape::inner(
+        vec![(side_leaf(0x01, 30, 100).unwrap(), vec![0x02])],
+        side_leaf(0x02, 10, 100).unwrap(),
+    );
+    let root = build_wb(&pool, &shape).unwrap();
+    assert_eq!(root, 3);
+    let mut recorded = BTreeMap::new();
+    for x in 1..=root {
+        let p = pin_wb(&pool, lpid(x), &Hold::nothing()).unwrap();
+        let g = p.latch_shared().unwrap();
+        assert!(
+            g.is_dirty() && g.content_epoch() == 1,
+            "page {x} is dirty in epoch 1"
+        );
+        drop(g);
+        drop(p);
+        recorded.insert(x, wb_cells(&pool, x).unwrap());
+    }
+    assert_eq!(s1_flip(&pool).unwrap(), 2, "S1's flip");
+    let steer = Steer::new();
+    let tree = BTree::at(&pool, root).with_hook(steer.hook());
+    is_removed(
+        tree.delete(&side_key(0x02, 0).unwrap()),
+        "the delete in the right-most leaf",
+    );
+    let packs: Vec<_> = pack_events(&steer.log());
+    assert_eq!(
+        packs,
+        vec![TreeEvent::PackReady {
+            parent: root,
+            left: 1,
+            right: 2,
+            outcome: PackOutcome::Redistributed { moved: 4 }
+        }],
+        "the pack with the left neighbour"
+    );
+    assert_eq!(
+        (wb_count(&pool, 1).unwrap(), wb_count(&pool, 2).unwrap()),
+        (34, 5),
+        "four cells moved from R to L, and the one removed"
+    );
+    let image = s1_checkpoint(&pool).unwrap();
+    let pages: BTreeMap<u64, Vec<u8>> =
+        s2_tree_pages(&file, image, &geometry(FANOUT).unwrap()).unwrap();
+    assert_eq!(
+        pages.keys().copied().collect::<Vec<_>>(),
+        vec![1, 2, 3],
+        "the left case"
+    );
+    for (x, bytes) in &pages {
+        assert_eq!(
+            cells_in(bytes).unwrap(),
+            *recorded.get(x).unwrap(),
+            "the left case: image 1's page {x} holds its cells of epoch 1"
+        );
+    }
+    leak_check_wb(&pool, &[root]).unwrap();
 }
