@@ -1562,7 +1562,9 @@ fn comparison_join_columns(join: &Join, compared: &mut HashSet<usize>) {
 
 /// The function a node calls (rule g): a function call's, an operator's
 /// implementing function, a cast's when its row has one, and a length
-/// coercion's. NULLIF and `IN (subquery)` go through the `=` operator.
+/// coercion's. NULLIF and `IN (subquery)` go through the `=` operator. A later
+/// use of an operand calls nothing: the operand's first use, met before it,
+/// holds the calls (card C-2m).
 fn called_function(head: &Head) -> Option<&FuncRef> {
     match head {
         Head::Func(call) => Some(&call.function),
@@ -1575,6 +1577,7 @@ fn called_function(head: &Head) -> Option<&FuncRef> {
         Head::Column { .. }
         | Head::Const { .. }
         | Head::Param { .. }
+        | Head::Operand
         | Head::Default
         | Head::And
         | Head::Or

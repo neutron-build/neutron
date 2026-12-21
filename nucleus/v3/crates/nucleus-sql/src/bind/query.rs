@@ -20,6 +20,8 @@
 //! operation's chain is bound from its leftmost operand by iteration and kept
 //! flat (B6), and so is the expression of a merged column.
 
+use std::collections::HashSet;
+
 use sqlparser::ast::{
     Distinct, Expr as AExpr, GroupByExpr, Ident, JoinConstraint, LockClause, LockType, OrderByExpr,
     Query, Select, SelectItem, SetExpr as ASetExpr, SetOperator, SetQuantifier, TableFactor,
@@ -2865,7 +2867,10 @@ impl Binder<'_> {
     /// its expansion would be ([`Binder::expansion_parts`]). DISTINCT equates
     /// nothing: it keeps [`Expr::same_as`] (verdict C-2k, R1). The walk is
     /// left to right (verdict C-2k, R5), so the column first found ungrouped
-    /// is the leftmost the expression would have named.
+    /// is the leftmost the expression would have named. A later use of an
+    /// operand ([`Head::Operand`]) is the operand again: where its first use
+    /// was not walked, a grouping expression holding it, it is walked at the
+    /// later one, once (card C-2m).
     fn check_ungrouped(
         &mut self,
         expr: &Expr,
@@ -2877,9 +2882,14 @@ impl Binder<'_> {
         // the expansion of a reference, which the stack holds as the expansion
         // it came from is gone.
         enum Task<'a> {
-            Node(&'a Expr),
+            /// A node, and the node above it that holds the operand of a later
+            /// use at or below it (card C-2m).
+            Node(&'a Expr, Option<&'a Expr>),
             Part(Box<Expr>),
         }
+        // The operands held once and used again that the walk has met, by
+        // address: the expression is borrowed, so no node of it moves.
+        let mut met: HashSet<*const Expr> = HashSet::new();
         // A column of this level outside a grouping column: 42803, named
         // `relation.column`. An entry that is a join is a reference to its
         // merged column, which names no column of its own and is not met here.
@@ -2894,13 +2904,27 @@ impl Binder<'_> {
                 ))
             })
         };
-        let mut stack = vec![Task::Node(expr)];
+        let mut stack = vec![Task::Node(expr, None)];
         while let Some(task) = stack.pop() {
-            let node = match &task {
-                Task::Node(node) => *node,
-                Task::Part(part) => part.as_ref(),
+            let (node, holder) = match &task {
+                Task::Node(node, holder) => (*node, *holder),
+                Task::Part(part) => (part.as_ref(), None),
             };
-            if self.is_grouped(node, keys)? {
+            if let Task::Node(node, _) = &task {
+                met.insert(std::ptr::from_ref(*node));
+            }
+            if self.is_grouped(node, holder, keys)? {
+                continue;
+            }
+            // A later use of an operand (card C-2m): the operand is walked
+            // here only when its first use, which comes before, was not. So
+            // each operand is walked once, whatever nests in it.
+            if let Task::Node(node, holder) = &task
+                && let Some(operand) = node.operand_read(*holder)
+            {
+                if !met.contains(&std::ptr::from_ref(operand)) {
+                    stack.push(Task::Node(operand, None));
+                }
                 continue;
             }
             if let Head::Func(head) = &node.head
@@ -2941,14 +2965,19 @@ impl Binder<'_> {
                 // expression: the subqueries after the expression's own
                 // arguments, each in order. The stack is LIFO, so what is met
                 // first is pushed last.
-                Task::Node(node) => {
+                Task::Node(node, holder) => {
+                    let holder = if node.holds_operand() {
+                        Some(*node)
+                    } else {
+                        *holder
+                    };
                     for subquery in node.subqueries.iter().rev() {
                         let mut roots = Vec::new();
                         crate::statement::push_query_roots(&subquery.query, &mut roots);
-                        stack.extend(roots.into_iter().rev().map(Task::Node));
+                        stack.extend(roots.into_iter().rev().map(|root| Task::Node(root, None)));
                     }
                     for arg in node.args.iter().rev() {
-                        stack.push(Task::Node(arg));
+                        stack.push(Task::Node(arg, holder));
                     }
                 }
                 // A part of an expansion has no subquery, and its arguments
@@ -2967,9 +2996,16 @@ impl Binder<'_> {
     /// (§2.6): the same expression as one of `keys`, the group keys'
     /// expressions, a reference to a join's merged column on either side
     /// read as its expansion ([`Binder::grouped_same`]; verdict C-2k, R1).
-    fn is_grouped(&mut self, node: &Expr, keys: &[&Expr]) -> Result<bool, BindError> {
+    /// `holder` is the node above `node` that holds the operand of a later
+    /// use in it (card C-2m); a key is whole and needs none.
+    fn is_grouped(
+        &mut self,
+        node: &Expr,
+        holder: Option<&Expr>,
+        keys: &[&Expr],
+    ) -> Result<bool, BindError> {
         for key in keys {
-            if self.grouped_same(node, key)? {
+            if self.grouped_same(node, holder, key)? {
                 return Ok(true);
             }
         }
@@ -2988,8 +3024,16 @@ impl Binder<'_> {
     /// column gave before the reference (card C-2k, D-1): `GROUP BY a` over a
     /// FULL join groups `COALESCE(t.a, u.a)` and not `t.a` alone. By iteration
     /// over a stack of pairs (B6): an expansion is held by its pair while it
-    /// is compared, and is shallow, a node over leaves.
-    fn grouped_same(&mut self, a: &Expr, b: &Expr) -> Result<bool, BindError> {
+    /// is compared, and is shallow, a node over leaves. A later use of an
+    /// operand is read as the operand, as [`Expr::same_as`] reads it, through
+    /// the node that holds it: `a_holder` for `a`, and below it the last one
+    /// the pair met (card C-2m).
+    fn grouped_same(
+        &mut self,
+        a: &Expr,
+        a_holder: Option<&Expr>,
+        b: &Expr,
+    ) -> Result<bool, BindError> {
         /// One side of a pair: a node of an expression of the statement, or a
         /// node of an expansion, which the pair holds.
         enum Side<'a> {
@@ -3018,15 +3062,38 @@ impl Binder<'_> {
                         .collect(),
                 }
             }
+
+            /// The node that holds the operand of a later use below this
+            /// side: the node itself when it is one, else `above`. A part of
+            /// an expansion holds none and has no such use in it (card C-2m).
+            fn holder(&self, above: Option<&'a Expr>) -> Option<&'a Expr> {
+                match self {
+                    Side::Ref(node) if node.holds_operand() => Some(node),
+                    Side::Ref(_) | Side::Held(_) => above,
+                }
+            }
         }
-        let mut stack = vec![(Side::Ref(a), Side::Ref(b))];
-        while let Some((x, y)) = stack.pop() {
+        // The holders are a pair the walk met, as in `Expr::same_as`: two
+        // later uses of one type are the same node, their operands compared
+        // as the first uses.
+        let mut stack = vec![(Side::Ref(a), Side::Ref(b), a_holder, None)];
+        while let Some((x, y, x_holder, y_holder)) = stack.pop() {
             if x.node().same_node(y.node()) {
                 // The children pair off, left to right: the first pair met is
                 // pushed last.
-                for pair in x.children().into_iter().zip(y.children()).rev() {
-                    stack.push(pair);
+                let (x_holder, y_holder) = (x.holder(x_holder), y.holder(y_holder));
+                for (x, y) in x.children().into_iter().zip(y.children()).rev() {
+                    stack.push((x, y, x_holder, y_holder));
                 }
+                continue;
+            }
+            // A later use of an operand is read as the operand (card C-2m).
+            if let Some(operand) = x.node().operand_read(x_holder) {
+                stack.push((Side::Ref(operand), y, x_holder, y_holder));
+                continue;
+            }
+            if let Some(operand) = y.node().operand_read(y_holder) {
+                stack.push((x, Side::Ref(operand), x_holder, y_holder));
                 continue;
             }
             // They differ: a reference is read as its expansion. What each
@@ -3037,13 +3104,13 @@ impl Binder<'_> {
             if let Some((join, name, clause)) = x_reference
                 && let Some(expansion) = self.expansion_of(join, &name, clause)?
             {
-                stack.push((Side::Held(Box::new(expansion)), y));
+                stack.push((Side::Held(Box::new(expansion)), y, x_holder, y_holder));
                 continue;
             }
             if let Some((join, name, clause)) = y_reference
                 && let Some(expansion) = self.expansion_of(join, &name, clause)?
             {
-                stack.push((x, Side::Held(Box::new(expansion))));
+                stack.push((x, Side::Held(Box::new(expansion)), x_holder, y_holder));
                 continue;
             }
             return Ok(false);

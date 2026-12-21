@@ -2767,3 +2767,337 @@ fn t_order_reference() {
         PgType::bare(types::INT8)
     );
 }
+
+/// `t_operand_once` (card C-2m, D-3; verdict C-2i, follow-up C-2i-F6): the
+/// operand of a BETWEEN, of an IN list and of a simple CASE is bound once and
+/// held once, by its first use; each later use is a [`nucleus_sql::Head::Operand`],
+/// and the statement's record and its equality to the same comparisons written
+/// out are what two bindings gave.
+#[test]
+fn t_operand_once() {
+    use nucleus_sql::{BoundStatement, Clause, Expr, Head, PgType, types};
+    const B: &str = "boolean";
+    let c = MemCatalog::new();
+    let bind = |sql: &str| {
+        support::bind(&c, "postgres", DEFAULT_PATH, sql)
+            .unwrap_or_else(|error| panic!("{sql}: {error:?}"))
+    };
+    fn item(statement: &BoundStatement) -> &Expr {
+        &one_select(statement).select_list[0].expr
+    }
+    let a = (0usize, 1u16, "a".to_owned(), Clause::SelectList);
+    let int4 = PgType::bare(types::INT4);
+
+    // A leaf operand is copied: one node for one node (E2.md C3, B2, I2).
+    for sql in [
+        "SELECT a BETWEEN 1 AND 2 FROM t",
+        "SELECT a IN (1, 2) FROM t",
+        "SELECT CASE a WHEN 1 THEN 1 END FROM t",
+    ] {
+        assert_eq!(bind(sql).column_refs(), vec![a.clone(), a.clone()], "{sql}");
+    }
+
+    // Any other operand is held by its first use, and the record is that of
+    // the comparisons written out.
+    let is_operand = |node: &Expr| matches!(node.head, Head::Operand) && node.ty == int4;
+    let is_abs =
+        |node: &Expr| matches!(&node.head, Head::Func(call) if call.function.name == "abs");
+    for (sql, written) in [
+        (
+            "SELECT abs(a) BETWEEN 1 AND 2 FROM t",
+            "SELECT abs(a) >= 1 AND abs(a) <= 2 FROM t",
+        ),
+        (
+            "SELECT abs(a) IN (1, 2) FROM t",
+            "SELECT abs(a) = 1 OR abs(a) = 2 FROM t",
+        ),
+        (
+            "SELECT abs(a) NOT BETWEEN 1 AND 2 FROM t",
+            "SELECT abs(a) < 1 OR abs(a) > 2 FROM t",
+        ),
+    ] {
+        let s = bind(sql);
+        assert_eq!(s.column_refs(), vec![a.clone()], "{sql}");
+        assert_eq!(s.range_table.len(), 1, "{sql}");
+        let comparisons = &item(&s).args;
+        assert_eq!(comparisons.len(), 2, "{sql}");
+        assert!(is_abs(&comparisons[0].args[0]), "{sql}: the first use");
+        assert!(is_operand(&comparisons[1].args[0]), "{sql}: the later use");
+        assert_eq!(s.privileges, bind(written).privileges, "{sql}: the record");
+    }
+    let sql = "SELECT CASE abs(a) WHEN 1 THEN 2 WHEN 3 THEN 4 END FROM t";
+    let s = bind(sql);
+    assert_eq!(s.column_refs(), vec![a.clone()], "{sql}");
+    let args = &item(&s).args;
+    assert_eq!(args.len(), 5, "{sql}");
+    assert!(is_abs(&args[0]), "{sql}: the first use");
+    for comparison in [&args[1], &args[3]] {
+        assert!(is_operand(&comparison.args[0]), "{sql}: {comparison:?}");
+    }
+    let functions: Vec<&str> = s
+        .privileges
+        .functions
+        .iter()
+        .map(|function| function.name.as_str())
+        .collect();
+    assert_eq!(functions[..2], ["abs", "int4eq"], "{sql}: the record");
+
+    // The type as bound, under the coercion each use takes: `int48ge` takes
+    // the integer as it is, `numeric_le` a numeric.
+    let numeric = PgType::bare(types::NUMERIC);
+    let is_cast = |node: &Expr| matches!(node.head, Head::Cast(_)) && node.ty == numeric;
+    let s = bind("SELECT abs(a) BETWEEN 1::int8 AND 1.5 FROM t");
+    let comparisons = &item(&s).args;
+    assert!(is_abs(&comparisons[0].args[0]));
+    assert!(is_cast(&comparisons[1].args[0]) && is_operand(&comparisons[1].args[0].args[0]));
+    let s = bind("SELECT abs(a) BETWEEN 1.5 AND 2.5 FROM t");
+    let comparisons = &item(&s).args;
+    assert!(is_cast(&comparisons[0].args[0]) && is_abs(&comparisons[0].args[0].args[0]));
+    assert!(is_cast(&comparisons[1].args[0]) && is_operand(&comparisons[1].args[0].args[0]));
+
+    // Equality reads a later use as the operand, in GROUP BY's check and in
+    // DISTINCT's test of ORDER BY.
+    let ungrouped = |column: &'static str| {
+        Expect::Err(
+            "42803",
+            match column {
+                "t.a" => {
+                    "column \"t.a\" must appear in the GROUP BY clause or be used in an aggregate function"
+                }
+                _ => {
+                    "column \"t.c\" must appear in the GROUP BY clause or be used in an aggregate function"
+                }
+            },
+            "",
+            "",
+        )
+    };
+    let boolean = Expect::Outputs(&[("?column?", B)]);
+    for (sql, expected) in [
+        // 17.11: `~/.cache/nv3-review/C-2m-probes/q1.out` @@13, @@14, @@15,
+        // @@18, @@22; `q2.out` IN-COLS, BETWEEN-MIXED, CASE-GROUP; `q3.out` @@0.
+        (
+            "SELECT abs(a) >= 1 AND abs(a) <= 2 FROM t GROUP BY abs(a) BETWEEN 1 AND 2",
+            boolean,
+        ),
+        (
+            "SELECT abs(a) >= 1::int8 AND abs(a) <= 2::int8 FROM t GROUP BY abs(a) BETWEEN 1::int8 AND 2::int8",
+            boolean,
+        ),
+        // The first use is under a coercion too, which the reading passes.
+        (
+            "SELECT abs(a) >= 1.5 AND abs(a) <= 2.5 FROM t GROUP BY abs(a) BETWEEN 1.5 AND 2.5",
+            boolean,
+        ),
+        (
+            "SELECT abs(a) >= 1::int8 AND abs(a) <= 1.5 FROM t GROUP BY abs(a) BETWEEN 1::int8 AND 1.5",
+            boolean,
+        ),
+        (
+            "SELECT abs(a) = a OR abs(a) = c FROM t GROUP BY abs(a) IN (a, c)",
+            boolean,
+        ),
+        (
+            "SELECT DISTINCT abs(a) >= 1 AND abs(a) <= 2 FROM t ORDER BY abs(a) BETWEEN 1 AND 2",
+            boolean,
+        ),
+        (
+            "SELECT abs(a) IN (1, 2) FROM t GROUP BY abs(a) IN (1, 2)",
+            boolean,
+        ),
+        (
+            "SELECT CASE abs(a) WHEN 1 THEN 2 END FROM t GROUP BY CASE abs(a) WHEN 1 THEN 2 END",
+            Expect::Outputs(&[("case", "integer")]),
+        ),
+        (
+            "SELECT abs(a) >= 1 AND abs(c) <= 2 FROM t GROUP BY abs(a) BETWEEN 1 AND 2",
+            ungrouped("t.a"),
+        ),
+        // The rows from here on are the card's own, 17.11 not asked
+        // (UNMEASURED): each outcome is the one two bindings of the operand
+        // gave at the card's base. The operand on the select list's side, the
+        // DISTINCT test the other way round, a flattened AND, a NOT.
+        (
+            "SELECT abs(a) BETWEEN 1.5 AND 2.5 FROM t GROUP BY abs(a) >= 1.5 AND abs(a) <= 2.5",
+            boolean,
+        ),
+        (
+            "SELECT DISTINCT abs(a) BETWEEN 1.5 AND 2.5 FROM t ORDER BY abs(a) >= 1.5 AND abs(a) <= 2.5",
+            boolean,
+        ),
+        (
+            "SELECT (abs(a) BETWEEN 1 AND 2) AND c = 3 FROM t GROUP BY abs(a) >= 1 AND abs(a) <= 2 AND c = 3",
+            boolean,
+        ),
+        (
+            "SELECT NOT (abs(a) = a OR abs(a) = c) FROM t GROUP BY abs(a) NOT IN (a, c)",
+            boolean,
+        ),
+        (
+            "SELECT DISTINCT abs(a) >= 1 AND abs(c) <= 2 FROM t ORDER BY abs(a) BETWEEN 1 AND 2",
+            Expect::Err(
+                "42P10",
+                "for SELECT DISTINCT, ORDER BY expressions must appear in select list",
+                "",
+                "",
+            ),
+        ),
+        // The operand is grouped, or each comparison is.
+        (
+            "SELECT abs(a) BETWEEN 1 AND 2 FROM t GROUP BY abs(a)",
+            boolean,
+        ),
+        (
+            "SELECT abs(a) BETWEEN 1 AND 2 FROM t GROUP BY abs(a) >= 1, abs(a) <= 2",
+            boolean,
+        ),
+        // The first comparison alone is grouped: its operand is not walked
+        // there, and the later use of it is ungrouped, as a copy was.
+        (
+            "SELECT abs(a) BETWEEN 1 AND 2 FROM t GROUP BY abs(a) >= 1",
+            ungrouped("t.a"),
+        ),
+        (
+            "SELECT abs(a) IN (a, c) FROM t GROUP BY abs(a) = a, c",
+            ungrouped("t.a"),
+        ),
+        (
+            "SELECT abs(a) IN (a, c) FROM t GROUP BY abs(a) = a, abs(a), c",
+            boolean,
+        ),
+        // A column beside a grouped construct.
+        (
+            "SELECT abs(a) BETWEEN 1 AND 2, c FROM t GROUP BY abs(a) BETWEEN 1 AND 2",
+            ungrouped("t.c"),
+        ),
+        // A parameter takes its type from the first comparison and has it in
+        // the second (§3.3: one parameter has one type).
+        (
+            "SELECT $1 BETWEEN 1 AND 2.5",
+            Expect::Params(&[("?column?", B)], &[23]),
+        ),
+        (
+            "SELECT $1 IN (1, 2.5)",
+            Expect::Params(&[("?column?", B)], &[23]),
+        ),
+        (
+            "SELECT CASE $1 WHEN 1 THEN 2 WHEN 2.5 THEN 3 END",
+            Expect::Params(&[("case", "integer")], &[1700]),
+        ),
+    ] {
+        run(&c, "postgres", DEFAULT_PATH, sql, expected);
+    }
+}
+
+/// `t_bind_cost_keys` (card C-2m, D-6; verdict C-2i, follow-up C-2i-F6,
+/// `~/.cache/nv3-review/c2i-escalate/E2.md`): a tower of ORDER BYs, by position
+/// or by name, of simple CASEs, of BETWEENs and of IN lists binds to a range
+/// table and to expression nodes linear in its depth. At the card's base each
+/// level bound the level below twice, a CASE three times: at depth 8, 512
+/// range-table entries (9,842 for CASE) and 1,789 to 3,319 nodes.
+///
+/// The bounds, derived: the innermost `(SELECT a FROM u LIMIT 1)` and the top
+/// level hold 4 nodes (the scalar subquery, `a`, the LIMIT and its coercion).
+/// An ORDER BY wrapper adds 3, its scalar subquery and its LIMIT's two, and its
+/// key none. A CASE wrapper adds 8: those three, the CASE, the comparison, its
+/// later use of the operand and two constants. A BETWEEN and an IN wrapper add
+/// 10: the three, the cast, the AND or OR, two comparisons, the later use and
+/// two constants. ORDER BY's bound is the count itself, `3 * depth + 4`; the
+/// others leave two nodes a level and four more.
+///
+/// Counts, never a clock. Asserted tower by tower, each before the next
+/// binds, so a mutant that copies fails at depth 8 and reaches no deeper one.
+#[test]
+fn t_bind_cost_keys() {
+    // The crate's contract (lib.rs): 16 MiB of stack in a debug build.
+    support::on_stack(16 << 20, key_towers);
+}
+
+/// `inner`, `(SELECT a FROM u LIMIT 1)`, wrapped `depth` times in `wrap`,
+/// where `{}` stands for the level below, as `SELECT inner FROM t` (E2.md).
+fn wrapped_tower(depth: usize, wrap: &str) -> String {
+    let mut inner = "(SELECT a FROM u LIMIT 1)".to_owned();
+    for _ in 0..depth {
+        inner = wrap.replace("{}", &inner);
+    }
+    format!("SELECT {inner} FROM t")
+}
+
+/// The tower of ORDER BYs, by position or by an output column's name.
+fn order_tower(depth: usize, by_name: bool) -> String {
+    if by_name {
+        wrapped_tower(depth, "(SELECT {} AS z FROM u ORDER BY z LIMIT 1)")
+    } else {
+        wrapped_tower(depth, "(SELECT {} FROM u ORDER BY 1 LIMIT 1)")
+    }
+}
+
+/// The tower of simple CASEs.
+fn case_tower(depth: usize) -> String {
+    wrapped_tower(depth, "(SELECT CASE {} WHEN 1 THEN 1 END FROM u LIMIT 1)")
+}
+
+/// The tower of BETWEENs.
+fn between_tower(depth: usize) -> String {
+    wrapped_tower(depth, "(SELECT ({} BETWEEN 1 AND 2)::int4 FROM u LIMIT 1)")
+}
+
+/// The tower of IN lists.
+fn in_tower(depth: usize) -> String {
+    wrapped_tower(depth, "(SELECT ({} IN (1, 2))::int4 FROM u LIMIT 1)")
+}
+
+/// Builds the statement of a tower of the depth given.
+type Tower = fn(usize) -> String;
+
+/// The towers of `t_bind_cost_keys`: the tower, its depth, the length of its
+/// statement and the bound on its expression nodes. Depth 22 is ORDER BY's
+/// last under the parse step's nesting limit (§1.3), 14 the others' (E2.md).
+fn key_towers() {
+    let c = MemCatalog::new();
+    let mut towers: Vec<(String, String, usize, usize, usize)> = Vec::new();
+    for by_name in [false, true] {
+        for depth in [8usize, 12, 16, 22] {
+            towers.push((
+                format!("ORDER BY, by name: {by_name}, depth {depth}"),
+                order_tower(depth, by_name),
+                depth,
+                if by_name { 40 } else { 35 } * depth + 39,
+                3 * depth + 4,
+            ));
+        }
+    }
+    let constructs: [(&str, Tower, usize, usize); 3] = [
+        ("CASE", case_tower, 47, 10),
+        ("BETWEEN", between_tower, 48, 12),
+        ("IN", in_tower, 42, 12),
+    ];
+    for (construct, tower, length, nodes) in constructs {
+        for depth in [8usize, 12, 14] {
+            towers.push((
+                format!("{construct}, depth {depth}"),
+                tower(depth),
+                depth,
+                length * depth + 39,
+                nodes * depth + 8,
+            ));
+        }
+    }
+    for (tower, sql, depth, len, bound) in towers {
+        assert_eq!(sql.len(), len, "{tower}: the statement's length");
+        let statement = support::bind(&c, "postgres", DEFAULT_PATH, &sql)
+            .unwrap_or_else(|error| panic!("{tower}: {error:?}"));
+        let entries = statement.range_table.len();
+        assert!(
+            entries <= depth + 2,
+            "{tower}: {entries} range-table entries, more than {}",
+            depth + 2
+        );
+        let mut nodes = 0usize;
+        statement.for_each_expr(&mut |_| nodes += 1);
+        assert!(
+            nodes <= bound,
+            "{tower}: {nodes} expression nodes, more than the bound's {bound}"
+        );
+    }
+}

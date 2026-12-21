@@ -261,6 +261,22 @@ fn split(node: &AExpr) -> Option<(Spine<'_>, &AExpr)> {
     }
 }
 
+/// A use after the first of an operand that a BETWEEN, an IN list or a simple
+/// CASE compares more than once (card C-2m, D-3): the operand is bound once,
+/// and the first use holds it. A leaf (a constant, a parameter, a column
+/// reference) is copied, one node for one node; any other operand is referred
+/// to by a [`Head::Operand`] of its type and level, so that a tower of such
+/// constructs binds to nodes linear in its depth. A later use of a later use
+/// is the same reference, a leaf too.
+fn later_use(operand: &Expr) -> Expr {
+    if operand.args.is_empty() && operand.subqueries.is_empty() {
+        return operand.clone();
+    }
+    let mut again = Expr::leaf(operand.ty, Head::Operand);
+    again.var_level = operand.var_level;
+    again
+}
+
 impl Binder<'_> {
     /// Bind a parse-tree expression in the clause `clause` (the spine walk).
     pub(crate) fn bind_expr(&mut self, node: &AExpr, clause: Clause) -> Result<Expr, BindError> {
@@ -676,23 +692,24 @@ impl Binder<'_> {
                 low,
                 high,
             } => {
-                // BETWEEN is two comparisons (§4), as PG17's `transformAExprBetween` builds them.
+                // BETWEEN is two comparisons (§4), as PG17's `transformAExprBetween` builds
+                // them, of one operand: bound once, and held by the first (card C-2m, D-3).
                 let bool = PgType::bare(types::BOOL);
-                let comparison = |b: &mut Self, op: &str, bound: &AExpr| {
-                    let left = b.bind_expr(expr, clause)?;
-                    let bound = b.bind_expr(bound, clause)?;
-                    b.operator(op, vec![left, bound])
-                };
-                if !negated {
+                let (head, first_op, second_op) = if *negated {
+                    // `x < low OR x > high`.
+                    (Head::Or, "<", ">")
+                } else {
                     // `x >= low AND x <= high`.
-                    let ge = comparison(self, ">=", low)?;
-                    let le = comparison(self, "<=", high)?;
-                    return Ok(Expr::node(bool, Head::And, vec![ge, le], Vec::new()));
-                }
-                // `x < low OR x > high`.
-                let lt = comparison(self, "<", low)?;
-                let gt = comparison(self, ">", high)?;
-                Ok(Expr::node(bool, Head::Or, vec![lt, gt], Vec::new()))
+                    (Head::And, ">=", "<=")
+                };
+                let left = self.bind_expr(expr, clause)?;
+                let again = later_use(&left);
+                let low = self.bind_expr(low, clause)?;
+                let first = self.operator(first_op, vec![left, low])?;
+                let again = self.determined(again);
+                let high = self.bind_expr(high, clause)?;
+                let second = self.operator(second_op, vec![again, high])?;
+                Ok(Expr::node(bool, head, vec![first, second], Vec::new()))
             }
             AExpr::Array(array) => self.bind_array(&array.elem, clause),
             AExpr::Interval(interval) => {
@@ -915,7 +932,25 @@ impl Binder<'_> {
         ))
     }
 
-    /// `x [NOT] IN (a, b, ...)`: an OR of `=` comparisons (PG17's `transformAExprIn`).
+    /// The type of a later use of an operand that is a parameter: a copy of
+    /// one that was undetermined takes the type the comparisons before it gave
+    /// the parameter, as the parameter written again would (§3.3: one
+    /// parameter has one type; card C-2m). Every other node is as it was.
+    fn determined(&self, mut operand: Expr) -> Expr {
+        if operand.ty.is_unknown()
+            && let Head::Param { index } = operand.head
+        {
+            let oid = self.param_type(index);
+            if oid != 0 {
+                operand.ty = PgType::bare(oid);
+            }
+        }
+        operand
+    }
+
+    /// `x [NOT] IN (a, b, ...)`: an OR of `=` comparisons (PG17's
+    /// `transformAExprIn`) of one operand, bound once and held by the first
+    /// (card C-2m, D-3).
     fn bind_in_list(
         &mut self,
         expr: &AExpr,
@@ -924,10 +959,16 @@ impl Binder<'_> {
         clause: Clause,
     ) -> Result<Expr, BindError> {
         let mut comparisons = Vec::with_capacity(list.len());
-        for element in list {
+        if let Some((first, rest)) = list.split_first() {
             let left = self.bind_expr(expr, clause)?;
-            let right = self.bind_expr(element, clause)?;
+            let operand = later_use(&left);
+            let right = self.bind_expr(first, clause)?;
             comparisons.push(self.operator("=", vec![left, right])?);
+            for element in rest {
+                let left = self.determined(later_use(&operand));
+                let right = self.bind_expr(element, clause)?;
+                comparisons.push(self.operator("=", vec![left, right])?);
+            }
         }
         let bool = PgType::bare(types::BOOL);
         let or = Expr::node(bool, Head::Or, comparisons, Vec::new());
@@ -972,17 +1013,26 @@ impl Binder<'_> {
         };
         let mut args = Vec::with_capacity(2 * whens.len() + 2);
         let mut pairs = Vec::with_capacity(whens.len());
+        // The operand as bound: the node's first argument, below.
+        let mut held = None;
         if let Some(operand) = operand {
             // The operand and the WHEN values take one type; the operand is bound
-            // once per comparison, as PG17 copies it before transforming.
+            // once, and each comparison reads it (card C-2m, D-3).
             let first = self.bind_expr(operand, clause)?;
+            let again = later_use(&first);
             let mut inputs = vec![first.ty];
             for (condition, _) in &whens {
                 inputs.push(condition.ty);
             }
             let common = common_type(self, &inputs, "CASE")?;
-            let head_type =
-                coerce::coerce(self, first, common, Context::Implicit, &Failure::Implicit)?.ty;
+            let head_type = coerce::coerce(
+                self,
+                later_use(&again),
+                common,
+                Context::Implicit,
+                &Failure::Implicit,
+            )?
+            .ty;
             for (condition, result) in whens {
                 let value = coerce::coerce(
                     self,
@@ -991,12 +1041,13 @@ impl Binder<'_> {
                     Context::Implicit,
                     &Failure::Implicit,
                 )?;
-                let left = self.bind_expr(operand, clause)?;
+                let left = self.determined(later_use(&again));
                 let left =
                     coerce::coerce(self, left, head_type, Context::Implicit, &Failure::Implicit)?;
                 let comparison = self.operator("=", vec![left, value])?;
                 pairs.push((comparison, result));
             }
+            held = Some(self.determined(first));
         } else {
             for (condition, result) in whens {
                 let condition = coerce::to_boolean(self, condition, "CASE/WHEN")?;
@@ -1021,8 +1072,7 @@ impl Binder<'_> {
         } else {
             common_type(self, &result_types, "CASE")?
         };
-        if let Some(operand) = operand {
-            let head = self.bind_expr(operand, clause)?;
+        if let Some(head) = held {
             let common_in = common_type(self, &[head.ty], "CASE").unwrap_or(head.ty);
             args.push(coerce::coerce(
                 self,

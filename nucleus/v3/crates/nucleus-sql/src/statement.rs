@@ -33,7 +33,9 @@
 //! ([`GroupKey`]), never a copy of its node (§2.6), so that a tower of
 //! nested grouped queries binds to nodes linear in its depth and every walk
 //! over it is too (card C-2l). And so is an ORDER BY key that is a select
-//! item's expression ([`OrderKey`]; card C-2m).
+//! item's expression ([`OrderKey`]; card C-2m), and a later use of the
+//! operand of a BETWEEN, of an IN list or of a simple CASE
+//! ([`Head::Operand`]; card C-2m).
 
 use crate::catalog::{CatalogId, PgType, RelationKind, SchemaId};
 use crate::error::Notice;
@@ -349,6 +351,28 @@ pub enum Head {
         /// The parameter's number, from 1.
         index: usize,
     },
+    /// The operand again: a use after the first of the operand of a BETWEEN,
+    /// of an IN list or of a simple CASE (§4), which is bound once and held
+    /// once, by its first use (card C-2m, D-3). It is a leaf, of the type of
+    /// the operand as bound, below the coercion this use takes. An operand
+    /// that is itself a leaf (a constant, a parameter, a column reference) is
+    /// copied instead, one node for one node.
+    ///
+    /// It reads the operand as bound that the first use holds. That is found
+    /// from the node the use belongs to, the nearest `Case` with an operand,
+    /// `And` or `Or` above it: of a `Case` its first argument; of the `And` or
+    /// `Or` of a BETWEEN or an IN list the left operand of its first argument,
+    /// which is the first comparison; and from there down through the coercion
+    /// nodes above the operand as bound, to the first node whose type is this
+    /// node's.
+    ///
+    /// How often the operand is evaluated is the construct's (PG 17.11, with a
+    /// volatile operand). The operand of a simple CASE is evaluated once, and
+    /// each `Operand` reads that value. Under a BETWEEN's or an IN list's
+    /// `And` or `Or` each `Operand` that is reached evaluates the operand
+    /// again, as 17.11's copies do: a BETWEEN twice, an IN list with a column
+    /// in it once per element reached.
+    Operand,
     /// `DEFAULT`, in a VALUES row or an UPDATE's SET: the target column's default.
     Default,
     /// A function call. Arguments: the call's.
@@ -587,21 +611,70 @@ impl Expr {
     /// Whether two expressions are the same expression: equal in type, head
     /// and children, the clause a column reference was bound in aside. This
     /// is the equality of §2.6 (a GROUP BY expression, a DISTINCT select
-    /// list item). By iteration over the expression chains (B6).
+    /// list item). A later use of an operand ([`Head::Operand`]) is read as
+    /// the operand, so that a BETWEEN equals its two comparisons written out
+    /// (card C-2m). By iteration over the expression chains (B6).
     pub fn same_as(&self, other: &Expr) -> bool {
-        let mut stack = vec![(self, other)];
-        while let Some((a, b)) = stack.pop() {
-            if a.ty != b.ty || !head_equal(&a.head, &b.head) || a.args.len() != b.args.len() {
-                return false;
+        // Each pair with the two nodes that hold the operands of the uses
+        // below it. The two are a pair the walk met, so where both nodes are
+        // later uses their operands were paired by it too, as the first uses,
+        // and the operand below is not compared again.
+        let mut stack = vec![(self, other, None, None)];
+        while let Some((a, b, a_holder, b_holder)) = stack.pop() {
+            if a.same_node(b) {
+                let (a_holder, b_holder) = if a.holds_operand() {
+                    (Some(a), Some(b))
+                } else {
+                    (a_holder, b_holder)
+                };
+                for (x, y) in a.args.iter().zip(b.args.iter()) {
+                    stack.push((x, y, a_holder, b_holder));
+                }
+                continue;
             }
-            if a.subqueries != b.subqueries {
-                return false;
-            }
-            for (x, y) in a.args.iter().zip(b.args.iter()) {
-                stack.push((x, y));
+            match (a.operand_read(a_holder), b.operand_read(b_holder)) {
+                (Some(operand), _) => stack.push((operand, b, a_holder, b_holder)),
+                (None, Some(operand)) => stack.push((a, operand, a_holder, b_holder)),
+                (None, None) => return false,
             }
         }
         true
+    }
+
+    /// Whether a later use of an operand below this node reads it here
+    /// ([`Head::Operand`]'s rule; card C-2m): a CASE with an operand, an AND
+    /// or an OR.
+    pub(crate) fn holds_operand(&self) -> bool {
+        matches!(
+            self.head,
+            Head::And
+                | Head::Or
+                | Head::Case {
+                    has_operand: true,
+                    ..
+                }
+        )
+    }
+
+    /// The operand this node reads, when it is a later use of one under
+    /// `holder`, by the rule of [`Head::Operand`]'s doc (card C-2m); `None`
+    /// for every other node, and under no holder.
+    pub(crate) fn operand_read<'a>(&self, holder: Option<&'a Expr>) -> Option<&'a Expr> {
+        if !matches!(self.head, Head::Operand) {
+            return None;
+        }
+        let first = holder?.args.first()?;
+        let mut node = match holder?.head {
+            Head::Case { .. } => first,
+            _ => first.args.first()?,
+        };
+        while node.ty != self.ty {
+            match node.head {
+                Head::Cast(_) | Head::LengthCoercion { .. } => node = node.args.first()?,
+                _ => return None,
+            }
+        }
+        Some(node)
     }
 
     /// Whether two nodes are the same node to [`Expr::same_as`]: equal in
