@@ -62,6 +62,20 @@
 //!   no frame is reserved and no LPID is taken; the MapLeafs pinned for the
 //!   pages it frees are §5.4's third term. Test `row_i_lpid_exact_s2`
 //!   (`leak_check` at each delete).
+//! - **The inner re-descent** (§6.5 "Who calls pack", inner pages: those
+//!   "whose `used` falls below `U/4` after a pack removed a child are packed
+//!   under their parent, by a **re-descent** that latches the parent first.
+//!   Nothing ever latches a parent after its child (I-LATCH). After a
+//!   delete, they pack the same way as the leaf (the right neighbour, or
+//!   the left one for a rightmost child)"; card A-4b-B, Work 5, Notes Q3
+//!   and SF-5): a merge is the one outcome that removes a child, so only
+//!   after one does the delete re-descend, once per level from the leaf's
+//!   parent up, each level a gated operation of its own that names its page
+//!   by the deleted key and its level and packs it through `pack::step`
+//!   with the neighbour `latch_neighbour` latches; a level that names the
+//!   root, a page at or above `U/4` and a parent's only child end the loop
+//!   with nothing changed. Test `delete_cascades_to_the_root` (card
+//!   A-4b-B); mutant DELETE-NO-CASCADE.
 //! - **Fail-stop** (§9.2; the module doc's table): every error inside the
 //!   operation, from the gate's first acquisition to its end, ends it
 //!   through `Pool::fail_stop`, which marks before the context's release;
@@ -76,15 +90,17 @@ use nucleus_env::File;
 use super::op::{Cause, Held, Op, Progress, internal};
 use super::pack::{self, Sides};
 use super::write::{Safe, damaged, descend, mutate, pin_mapleafs};
-use super::{Deleted, Events, fire};
+use super::{Deleted, Events, PackOutcome, fire};
 use crate::buf::{PageKey, Pool};
-use crate::page;
+use crate::page::{self, PageKind};
 use crate::store::{PageId, StoreError};
 use crate::sync::Primitives;
 
-/// [`BTree::delete`](super::BTree::delete)'s operation (card A-4b, Work 7):
-/// D1, the entry check and the key's size, then the attempts until one ends
-/// D4–D7.
+/// [`BTree::delete`](super::BTree::delete)'s operation (card A-4b, Work 7;
+/// card A-4b-B, Work 5): D1, the entry check and the key's size, then the
+/// attempts until one ends D4–D7; then, while the last pack merged, one
+/// gated operation per level for the inner pages the merge left under
+/// `U/4` (§6.5 "Inner pages").
 pub(super) fn delete<H: File, P: Primitives>(
     pool: &Pool<H, P>,
     root: u64,
@@ -99,7 +115,53 @@ pub(super) fn delete<H: File, P: Primitives>(
         return Err(pool.fail_stop(refused, ()));
     }
     let op = Op::new(pool, 0);
-    op.run(events, |op, events| attempt(op, events, root, key))
+    let first = op.run(events, |op, events| attempt(op, events, root, key))?;
+    // §6.5 "Inner pages": "Inner pages whose `used` falls below `U/4` after
+    // a pack removed a child are packed under their parent, by a re-descent
+    // that latches the parent first". A merge is the one outcome that
+    // removes a child; each level is one gated operation, from the leaf's
+    // parent up, at most `h_max` of them (card A-4b-B, Work 5). A level the
+    // last descent's height already shows to be the root's ("`X` is the
+    // root (`level ≥ h`)") ends the loop before any gate is taken.
+    let h_max = pool.height_bound();
+    let mut merged = first.merged;
+    let mut height = first.height;
+    let mut level = 2u32;
+    let mut rounds = 0u32;
+    while merged && level < height && rounds < h_max {
+        rounds = rounds.saturating_add(1);
+        let op = Op::new(pool, 0);
+        let packed = op.run(events, |op, events| {
+            pack_under(op, events, root, key, level)
+        })?;
+        merged = packed.merged;
+        height = packed.height;
+        level = level.saturating_add(1);
+    }
+    Ok(first.deleted)
+}
+
+/// What the first operation answers (card A-4b-B, Work 5): D4–D7's
+/// [`Deleted`], whether its pack was `Merged`, and the tree's height as the
+/// descent found it, the leaf's depth.
+struct First {
+    /// What the delete did.
+    deleted: Deleted,
+    /// Whether the delete's pack merged, so removed a child of the leaf's
+    /// parent.
+    merged: bool,
+    /// The leaf's depth from the root, the root being 1: the tree's height.
+    height: u32,
+}
+
+/// What one re-descent answers (card A-4b-B, Work 5): whether its pack
+/// merged, and the tree's height as its descent found it.
+struct Redescent {
+    /// Whether the pack merged, so removed a child of the packed page's
+    /// parent.
+    merged: bool,
+    /// The path's length, the root being depth 1: the tree's height.
+    height: u32,
 }
 
 /// D1's check (A-2-F3; §3.2, §7.2): the entry key is at most
@@ -129,13 +191,15 @@ struct Removed {
     copy: Vec<u8>,
 }
 
-/// One attempt of `delete` (card A-4b, Work 7): D2, D3, then D4–D7.
+/// One attempt of `delete` (card A-4b, Work 7): D2, D3, then D4–D7; from
+/// card A-4b-B, Work 5, the attempt also answers whether its pack merged
+/// and the height its descent found.
 fn attempt<'o, H: File, P: Primitives>(
     op: &mut Op<'o, H, P>,
     events: Events<'_>,
     root: u64,
     key: &[u8],
-) -> Result<Progress<Deleted>, StoreError> {
+) -> Result<Progress<First>, StoreError> {
     // D2: the gate, its epoch and the height bound.
     op.take_gate()?;
     fire!(events, GateAcquired);
@@ -149,6 +213,12 @@ fn attempt<'o, H: File, P: Primitives>(
     ) {
         return Ok(Progress::Retry);
     }
+    // The tree's height is the leaf's depth (card A-4b-B, Work 5).
+    let height = op
+        .path
+        .last()
+        .ok_or_else(|| internal("the descent left no page on the path"))?
+        .depth;
 
     // D4: the key on an owned copy of the leaf; absent, nothing is mutated.
     let leaf_at = op
@@ -157,7 +227,11 @@ fn attempt<'o, H: File, P: Primitives>(
         .checked_sub(1)
         .ok_or_else(|| internal("the descent left no page on the path"))?;
     let Some(first) = removed_copy(op, leaf_at, key)? else {
-        return Ok(Progress::Done(Deleted::Absent));
+        return Ok(Progress::Done(First {
+            deleted: Deleted::Absent,
+            merged: false,
+            height,
+        }));
     };
 
     // D5: the neighbour, nothing mutated yet. A pack is due iff the parent
@@ -197,7 +271,11 @@ fn attempt<'o, H: File, P: Primitives>(
                 return Ok(Progress::Retry);
             }
             remove(op, events, e, leaf_at, first.pos)?;
-            Ok(Progress::Done(Deleted::Removed))
+            Ok(Progress::Done(First {
+                deleted: Deleted::Removed,
+                merged: false,
+                height,
+            }))
         }
         Some((packed, again)) => {
             let Sides { p, l, r } = packed.sides;
@@ -233,9 +311,133 @@ fn attempt<'o, H: File, P: Primitives>(
                 |op, events| remove(op, events, e, packed.page, pos),
             )? {
                 Progress::Retry => Ok(Progress::Retry),
-                Progress::Done(_) => Ok(Progress::Done(Deleted::Removed)),
+                Progress::Done(outcome) => Ok(Progress::Done(First {
+                    deleted: Deleted::Removed,
+                    merged: outcome == PackOutcome::Merged,
+                    height,
+                })),
             }
         }
+    }
+}
+
+/// One re-descent of a delete (card A-4b-B, Work 5; §6.5 "Who calls pack",
+/// inner pages: those "whose `used` falls below `U/4` after a pack removed a
+/// child are packed under their parent, by a **re-descent** that latches the
+/// parent first ... After a delete, they pack the same way as the leaf (the
+/// right neighbour, or the left one for a rightmost child)"): one gated
+/// operation whose descent latches the whole path toward the deleted key,
+/// so that `X`, the page at `level`, is the path's page `h − level` from the
+/// top (levels count from the leaves, which a root collapse leaves in place
+/// where a depth would not be: Notes Q3). The loop ends with nothing changed
+/// when `X` is the root (`level ≥ h`), when `used(X) ≥ U/4`, or when `X` is
+/// its parent's only child (SF-5); otherwise the pages below `X` are
+/// released, its neighbour is latched by D5's `latch_neighbour`, the right
+/// one or the left one for a right-most `X`, with a cold one's restart
+/// reporting the path's length plus one, and `pack::step` runs with no
+/// removal of the caller's. Answers whether the pack merged, and the height
+/// the descent found.
+fn pack_under<'o, H: File, P: Primitives>(
+    op: &mut Op<'o, H, P>,
+    events: Events<'_>,
+    root: u64,
+    key: &[u8],
+    level: u32,
+) -> Result<Progress<Redescent>, StoreError> {
+    // The gate, its epoch and the height bound, as D2.
+    op.take_gate()?;
+    fire!(events, GateAcquired);
+    let e = op.gate()?.epoch();
+    let h_max = op.pool.height_bound();
+
+    // The whole path toward the deleted key, nothing released on the way.
+    if matches!(
+        descend(op, events, root, key, None, u32::MAX, h_max)?,
+        Progress::Retry
+    ) {
+        return Ok(Progress::Retry);
+    }
+    let h = u32::try_from(op.path.len())
+        .map_err(|_| internal("a path longer than u32::MAX pages (S-STORE §5.4)"))?;
+    let cold_depth = h.saturating_add(1);
+    let nothing = Progress::Done(Redescent {
+        merged: false,
+        height: h,
+    });
+    // `X` is the root: nothing is above it to pack under.
+    if level >= h {
+        return Ok(nothing);
+    }
+    let x_at = usize::try_from(h - level)
+        .map_err(|_| internal("a level index past usize (S-STORE §6.5)"))?;
+    let g_at = x_at
+        .checked_sub(1)
+        .ok_or_else(|| internal("a non-root page with no parent on the path (S-STORE §6.1)"))?;
+    {
+        let x = op
+            .path
+            .get(x_at)
+            .ok_or_else(|| internal("the path names no page at the level (S-STORE §6.5)"))?;
+        let len = x.page.len();
+        let named = x.page.key();
+        let kind = page::header(&x.page)
+            .map_err(|err| damaged(named, err))?
+            .kind;
+        if kind != PageKind::Inner {
+            return Err(internal(
+                "a re-descent of a delete met a leaf where an inner page was to be packed \
+                 (S-STORE §6.5)",
+            ));
+        }
+        let g = op
+            .path
+            .get(g_at)
+            .ok_or_else(|| internal("the path names no parent of the page to pack"))?;
+        let g_named = g.page.key();
+        let only_child = page::header(&g.page)
+            .map_err(|err| damaged(g_named, err))?
+            .nslots
+            == 0;
+        if only_child || pack::used(&x.page)? >= pack::quarter(len) {
+            return Ok(nothing);
+        }
+    }
+    // The pages below `X` are released, each its latch then its pin, so the
+    // path ends at `X` under its parent, as `latch_neighbour` takes it.
+    op.path.truncate(x_at.saturating_add(1));
+    let page_depth = op
+        .path
+        .last()
+        .ok_or_else(|| internal("the path holds no page to pack"))?
+        .depth;
+    let packed = match latch_neighbour(op, events, page_depth, cold_depth)? {
+        Progress::Retry => return Ok(Progress::Retry),
+        Progress::Done(None) => return Ok(nothing),
+        Progress::Done(Some(packed)) => packed,
+    };
+    // The plan's copies: the three pages as they are latched.
+    let latched = |at: usize| -> Result<Vec<u8>, StoreError> {
+        op.path
+            .get(at)
+            .map(|held| held.page.to_vec())
+            .ok_or_else(|| internal("the pack step names no page of the path"))
+    };
+    let Sides { p, l, r } = packed.sides;
+    let bytes = (latched(p)?, latched(l)?, latched(r)?);
+    match pack::step(
+        op,
+        events,
+        e,
+        packed.sides,
+        (&bytes.0, &bytes.1, &bytes.2),
+        &[],
+        |_op, _events| Ok(()),
+    )? {
+        Progress::Retry => Ok(Progress::Retry),
+        Progress::Done(outcome) => Ok(Progress::Done(Redescent {
+            merged: outcome == PackOutcome::Merged,
+            height: h,
+        })),
     }
 }
 
