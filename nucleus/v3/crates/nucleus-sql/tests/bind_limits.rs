@@ -5,14 +5,18 @@
 //! 10,000-`+` statement once more alone on a 512 KiB thread, its parse tree
 //! made and dropped on a 2 MiB one. An overflow ends the process, which
 //! fails the run. Card C-2q adds the chains whose grouping it changes, and
-//! NOT EXISTS nested.
+//! NOT EXISTS nested. Card C-2r adds `t_stack_shapes`: chains at the operator
+//! limit on a 2 MiB thread in both builds, and the statements that need the most
+//! stack on one of `MIN_STACK`, the stack the crate asks its callers for. Run it
+//! with `GLIBC_TUNABLES=glibc.pthread.stack_cache_size=0`: glibc otherwise gives a
+//! small thread the larger stack of one that ended.
 
 // Test code: its helpers may unwrap and panic (PLAN-v3 §6.1).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod support;
 
-use nucleus_sql::parse::operator_depth;
+use nucleus_sql::parse::{MIN_STACK, operator_depth};
 use nucleus_sql::{BindInput, Head, Parsed, PgDialect, RteKind, parse};
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
@@ -719,4 +723,232 @@ fn t_target_list_limit() {
         };
         assert_eq!(found, expected, "{label}");
     }
+}
+
+/// `n` joins, each the input of the one before it: no parentheses are written.
+fn right_nested(n: usize) -> String {
+    let joins: String = (0..n).map(|i| format!(" LEFT JOIN u u{i}")).collect();
+    format!("SELECT t.a FROM t{joins}{}", repeated(n, " ON true"))
+}
+
+/// `t_stack_shapes` (card C-2r): no statement overflows the stack §1.3 has the
+/// callers give. An overflow ends the process, which fails the run.
+#[test]
+fn t_stack_shapes() {
+    let c = MemCatalog::new();
+    // The chains at the operator limit, on a 2 MiB thread in both builds.
+    for (count, item) in [
+        (10_000, " IN (true)"),
+        (5_000, " NOT IN (true, false)"),
+        (10_000, " IN (SELECT true)"),
+        (3_333, " BETWEEN false AND true IS TRUE"),
+        (2_500, " NOT BETWEEN false AND true IS TRUE"),
+        (10_000, "::bool"),
+    ] {
+        let sql = format!("SELECT true{} FROM t", repeated(count, item));
+        assert_eq!(bind_on(&c, 2 * MIB, &sql).unwrap(), 1, "{item}");
+    }
+    for (sql, code, message) in [
+        (
+            format!("SELECT NULL::int4{}", repeated(4_999, "[]")),
+            "0A000",
+            "not supported yet: type integer[][]".to_owned(),
+        ),
+        (
+            format!("SELECT int4(3){} '1'", repeated(3, "[]")),
+            "42601",
+            "type modifier is not allowed for type \"int4[][][]\"".to_owned(),
+        ),
+        (
+            format!(
+                "SELECT 1 FROM t{}",
+                repeated(4_999, " PIVOT(sum(a) FOR b IN (1))")
+            ),
+            "0A000",
+            "not supported yet: PIVOT".to_owned(),
+        ),
+    ] {
+        let (found, text, _, _) = bind_on(&c, 2 * MIB, &sql).unwrap_err();
+        assert_eq!((found.as_str(), text), (code, message));
+    }
+    assert_refused(
+        bind_on(
+            &c,
+            2 * MIB,
+            &format!(
+                "SELECT 1 FROM t{}",
+                repeated(5_000, " PIVOT(sum(a) FOR b IN (1))")
+            ),
+        ),
+        OPERATOR_DETAIL,
+        "5,000 PIVOT",
+    );
+    assert_refused(
+        bind_on(
+            &c,
+            2 * MIB,
+            &format!(
+                "SELECT 1 FROM t{}",
+                repeated(100_000, " PIVOT(sum(a) FOR b IN (1))")
+            ),
+        ),
+        OPERATOR_DETAIL,
+        "100,000 PIVOT",
+    );
+    // Equal subqueries are compared, and a bound statement is copied, by iteration.
+    let chain = repeated(9_990, " + a");
+    for sql in [
+        format!("SELECT (SELECT a{chain}) FROM t GROUP BY a, (SELECT a{chain})"),
+        format!("SELECT DISTINCT (SELECT a{chain}) FROM t ORDER BY (SELECT a{chain})"),
+    ] {
+        let c = c.clone();
+        on_thread(2 * MIB, move || {
+            let statement = support::bind(&c, "postgres", DEFAULT_PATH, &sql).unwrap();
+            std::thread::scope(|scope| {
+                std::thread::Builder::new()
+                    .stack_size(512 * 1024)
+                    .spawn_scoped(scope, || assert!(statement.clone() == statement))
+                    .unwrap()
+                    .join()
+                    .unwrap();
+            });
+        });
+    }
+    // Subqueries that differ below their root are not equal (§2.6).
+    for (item, key) in [("a + 1", "a + 2"), ("coalesce(a, 1)", "coalesce(a, 1, 2)")] {
+        let sql = format!("SELECT (SELECT {item}) FROM t GROUP BY (SELECT {key})");
+        assert_eq!(bind_on(&c, 2 * MIB, &sql).unwrap_err().0, "42803", "{sql}");
+    }
+    // A chain of casts is named by its outermost one.
+    let casts = format!("SELECT a{}::text FROM t", repeated(9_999, "::int8"));
+    let named = on_thread(2 * MIB, {
+        let c = c.clone();
+        move || support::outputs(&support::bind(&c, "postgres", DEFAULT_PATH, &casts).unwrap())
+    });
+    assert_eq!(named, [("a".to_owned(), "text".to_owned())]);
+    let casts = format!("SELECT 1{}::text FROM t", repeated(9_999, "::int8"));
+    let named = on_thread(2 * MIB, {
+        let c = c.clone();
+        move || support::outputs(&support::bind(&c, "postgres", DEFAULT_PATH, &casts).unwrap())
+    });
+    assert_eq!(named, [("text".to_owned(), "text".to_owned())]);
+    // Joins nested to the right count against the parser's nesting limit, as the
+    // same joins written with their parentheses do.
+    assert_eq!(bind_on(&c, MIN_STACK, &right_nested(47)).unwrap(), 1);
+    for count in [48, 300, 100_000] {
+        assert_refused(
+            bind_on(&c, MIN_STACK, &right_nested(count)),
+            NESTING_DETAIL,
+            "joins",
+        );
+    }
+    // Without their conditions they are refused as they were, at any length.
+    let bare = format!("SELECT 1 FROM t{}", repeated(20_000, " JOIN u"));
+    let (code, message, _, _) = bind_on(&c, MIN_STACK, &bare).unwrap_err();
+    assert_eq!(
+        (code.as_str(), message.as_str()),
+        ("42601", "syntax error: JOIN without ON, USING or NATURAL")
+    );
+    // What the parser nests without counting is bounded by its brackets.
+    let nested_path = |count: usize| {
+        format!(
+            "SELECT 1 FROM JSON_TABLE('[]', '$' COLUMNS({}a int PATH '$'{}))",
+            repeated(count, "NESTED PATH '$' COLUMNS("),
+            repeated(count, ")")
+        )
+    };
+    let option = |count: usize| {
+        format!(
+            "CREATE USER x {}k=1{}",
+            repeated(count, "k=("),
+            repeated(count, ")")
+        )
+    };
+    for (sql, form) in [(nested_path(62), "JSONTABLE"), (option(64), "CREATE USER")] {
+        let (code, message, _, _) = bind_on(&c, MIN_STACK, &sql).unwrap_err();
+        assert_eq!(
+            (code.as_str(), message),
+            ("0A000", format!("not supported yet: {form}"))
+        );
+    }
+    for sql in [
+        nested_path(63),
+        nested_path(9_000),
+        option(65),
+        option(9_000),
+    ] {
+        assert_refused(bind_on(&c, MIN_STACK, &sql), NESTING_DETAIL, "brackets");
+    }
+    // The forms that cost the parser the most stack a level, repeated to its limit
+    // with the longest chain at the bottom: whole, and cut off there, so that the
+    // chain's tree is dropped at the full depth. What the statement answers is not
+    // the question; that it answers is.
+    let mut asked = 0;
+    for (before, open, bottom, close, after) in [
+        (
+            "",
+            "SELECT 1 UNION SELECT 1 INTERSECT (",
+            "SELECT 1",
+            ")",
+            "",
+        ),
+        ("", "SELECT 1 UNION (", "SELECT 1", ")", ""),
+        (
+            "",
+            "SELECT 1 UNION SELECT 1 INTERSECT SELECT 1 FROM t JOIN (",
+            "SELECT 1",
+            ") s ON true",
+            "",
+        ),
+        (
+            "SELECT 1 FROM ",
+            "t JOIN (SELECT 1 FROM ",
+            "(SELECT 1",
+            ") s ON true",
+            " z",
+        ),
+        ("SELECT 1 FROM ", "(t CROSS JOIN ", "(SELECT 1", ")", ") z"),
+        (
+            "SELECT 1 FROM ",
+            "t LEFT JOIN u ON EXISTS (SELECT 1 FROM ",
+            "(SELECT 1",
+            ")",
+            ") z",
+        ),
+        ("SELECT ", "abs(", "1", ")", ""),
+        ("SELECT ", "CASE WHEN true THEN ", "1", " END", ""),
+        ("SELECT ", "NOT EXISTS (SELECT ", "true", ")", ""),
+        ("SELECT ", "1 IN (SELECT ", "1", ")", ""),
+    ] {
+        let deepest = (1..=50)
+            .rev()
+            .find(|depth| {
+                let sql = format!("{before}{}{bottom} ]", repeated(*depth, open));
+                let refusal = bind_on(&c, MIN_STACK, &sql).unwrap_err();
+                refusal.2.as_deref() != Some(NESTING_DETAIL)
+            })
+            .unwrap();
+        for (item, count) in [
+            (" + 1", 9_900),
+            (" COLLATE x", 9_900),
+            (" IN (1)", 9_900),
+            ("::int4", 9_900),
+        ] {
+            for depth in [deepest, deepest - 1] {
+                let start = format!(
+                    "{before}{}{bottom}{}",
+                    repeated(depth, open),
+                    repeated(count, item)
+                );
+                for end in [
+                    " ]".to_owned(),
+                    format!("{}{after}", repeated(depth, close)),
+                ] {
+                    let _ = bind_on(&c, MIN_STACK, &format!("{start}{end}"));
+                    asked += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(asked, 160);
 }

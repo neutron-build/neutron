@@ -478,7 +478,12 @@ pub struct Subquery {
 /// A bound expression node (B3): its type, the innermost query level of the
 /// column references below it (the maximum when there are none), its head
 /// and its children.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// It is compared, copied and dropped by iteration over its operator chains.
+/// `Debug` is derived and takes one call an operator: a caller must not print a
+/// statement that comes from outside, whose chain may overflow the stack (card
+/// C-2r, Limit 7).
+#[derive(Debug, Eq)]
 pub struct Expr {
     /// The node's type and typmod.
     pub ty: PgType,
@@ -716,6 +721,61 @@ fn subquery_level(query: &BoundQuery) -> usize {
     let mut level = Expr::NO_LEVEL;
     query.for_each_expr(&mut |e| level = level.min(e.var_level));
     level
+}
+
+impl PartialEq for Expr {
+    // By iteration over the expression chains (B6), as every walk is: the derived
+    // comparison takes one call an operator (card C-2r, D-6).
+    fn eq(&self, other: &Expr) -> bool {
+        let mut stack = vec![(self, other)];
+        while let Some((a, b)) = stack.pop() {
+            let Expr {
+                ty,
+                var_level,
+                head,
+                args,
+                subqueries,
+            } = a;
+            if *ty != b.ty
+                || *var_level != b.var_level
+                || *head != b.head
+                || args.len() != b.args.len()
+                || *subqueries != b.subqueries
+            {
+                return false;
+            }
+            stack.extend(args.iter().zip(&b.args));
+        }
+        true
+    }
+}
+
+impl Clone for Expr {
+    // By iteration, for the same reason: the nodes parent before children, last
+    // child first, then each built from the copies of its children.
+    fn clone(&self) -> Expr {
+        let mut nodes = vec![self];
+        let mut next = 0;
+        while let Some(node) = nodes.get(next).copied() {
+            nodes.extend(&node.args);
+            next += 1;
+        }
+        let mut copies: std::collections::VecDeque<Expr> = std::collections::VecDeque::new();
+        // Breadth first backwards: when a node's turn comes, its children's copies
+        // are the oldest ones left, last child first.
+        while let Some(node) = nodes.pop() {
+            let mut args: Vec<Expr> = copies.drain(..node.args.len()).collect();
+            args.reverse();
+            copies.push_back(Expr {
+                ty: node.ty,
+                var_level: node.var_level,
+                head: node.head.clone(),
+                args,
+                subqueries: node.subqueries.clone(),
+            });
+        }
+        copies.pop_front().unwrap_or_else(Expr::placeholder)
+    }
 }
 
 impl Drop for Expr {

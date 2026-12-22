@@ -5448,3 +5448,160 @@ fn t_limit_scope() {
         );
     }
 }
+
+/// `t_join_grouping` (card C-2r, D-1): a join's ON or USING belongs to the nearest
+/// join before it that has none, as in PG17's grammar, and the joins between the
+/// two are that join's input. 17.11: `C-2r-probes/out/d1.out`, `out/j3.out`.
+#[test]
+fn t_join_grouping() {
+    let c = MemCatalog::new();
+    // As written, and with the parentheses the grammar's grouping has: one tree.
+    for (written, grouped) in [
+        (
+            "t JOIN u ON true JOIN u v ON true",
+            "(t JOIN u ON true) JOIN u v ON true",
+        ),
+        (
+            "t JOIN u JOIN u v ON true ON true",
+            "t JOIN (u JOIN u v ON true) ON true",
+        ),
+        (
+            "t JOIN u CROSS JOIN u v ON true",
+            "t JOIN (u CROSS JOIN u v) ON true",
+        ),
+        (
+            "t JOIN u NATURAL JOIN u v ON true",
+            "t JOIN (u NATURAL JOIN u v) ON true",
+        ),
+        (
+            "t LEFT JOIN u NATURAL LEFT JOIN u v JOIN u w ON true ON t.a = u.a",
+            "t LEFT JOIN (u NATURAL LEFT JOIN u v JOIN u w ON true) ON t.a = u.a",
+        ),
+        (
+            "t LEFT JOIN u v RIGHT JOIN u w FULL JOIN u x USING (a) USING (a) USING (a)",
+            "t LEFT JOIN (u v RIGHT JOIN (u w FULL JOIN u x USING (a)) USING (a)) USING (a)",
+        ),
+        (
+            "t JOIN u NATURAL LEFT OUTER JOIN u v ON true",
+            "t JOIN (u NATURAL LEFT OUTER JOIN u v) ON true",
+        ),
+        (
+            "t NATURAL JOIN u JOIN u v ON true",
+            "(t NATURAL JOIN u) JOIN u v ON true",
+        ),
+        (
+            "t CROSS JOIN u JOIN u v JOIN u w ON true ON true",
+            "(t CROSS JOIN u) JOIN (u v JOIN u w ON true) ON true",
+        ),
+        (
+            "t, u JOIN u v JOIN u w ON true ON true, u x JOIN u y ON true",
+            "t, u JOIN (u v JOIN u w ON true) ON true, u x JOIN u y ON true",
+        ),
+        (
+            "t JOIN (SELECT a AS x FROM u z) s JOIN u ON x = u.a ON t.a = x",
+            "t JOIN ((SELECT a AS x FROM u z) s JOIN u ON x = u.a) ON t.a = x",
+        ),
+        (
+            "t /* a */ JOIN /* b */ u INNER JOIN u v /* c */ ON true /* d */ ON true",
+            "t JOIN (u INNER JOIN u v ON true) ON true",
+        ),
+        (
+            "t JOIN u \"join\" JOIN u v ON \"join\".a = v.a ON true",
+            "t JOIN (u \"join\" JOIN u v ON \"join\".a = v.a) ON true",
+        ),
+        (
+            "t JOIN u JOIN u v ON u.a IS DISTINCT FROM v.a ON true",
+            "t JOIN (u JOIN u v ON u.a IS DISTINCT FROM v.a) ON true",
+        ),
+        (
+            "t JOIN u JOIN u v ON true ON EXISTS (SELECT 1 FROM t JOIN u JOIN u v ON true ON true)",
+            "t JOIN (u JOIN u v ON true) ON EXISTS (SELECT 1 FROM t JOIN (u JOIN u v ON true) ON true)",
+        ),
+    ] {
+        for (before, after) in [
+            ("SELECT * FROM ", ""),
+            ("SELECT 1 AS join, 2 join FROM ", " WHERE true"),
+            ("DELETE FROM t z USING ", ""),
+        ] {
+            let bound = |from: &str| {
+                let sql = format!("{before}{from}{after}");
+                support::bind(&c, "postgres", DEFAULT_PATH, &sql).expect(&sql)
+            };
+            assert_eq!(bound(written), bound(grouped), "{before}{written}");
+        }
+    }
+    // The ON of ON CONFLICT is no join's, nor is a label a join.
+    let sql = "INSERT INTO t(a) SELECT 1 join FROM u JOIN u v ON true ON CONFLICT DO NOTHING";
+    support::bind(&c, "postgres", DEFAULT_PATH, sql).expect(sql);
+    // In a select or RETURNING list JOIN, ON, USING and FROM are labels, and no
+    // word of a list waits for a condition written after it.
+    for (labels, quoted) in [
+        (
+            "SELECT 1 AS join, 2 AS join, 3 AS on, 4 AS using",
+            "SELECT 1 AS \"join\", 2 AS \"join\", 3 AS \"on\", 4 AS \"using\"",
+        ),
+        (
+            "SELECT 1 AS from, 2 join, 3 join, 4 using, 5 using FROM t JOIN u ON true",
+            "SELECT 1 \"from\", 2 \"join\", 3 \"join\", 4 \"using\", 5 \"using\" FROM t JOIN u ON true",
+        ),
+        (
+            "SELECT 1 IS NOT DISTINCT FROM 2 AS join, 2 AS join, 3 AS on, 4 AS on",
+            "SELECT 1 IS NOT DISTINCT FROM 2 AS \"join\", 2 AS \"join\", 3 AS \"on\", 4 AS \"on\"",
+        ),
+        (
+            "DELETE FROM t RETURNING 1 join, 2 join, 3 using, 4 using",
+            "DELETE FROM t RETURNING 1 \"join\", 2 \"join\", 3 \"using\", 4 \"using\"",
+        ),
+        (
+            "INSERT INTO t(a, b) SELECT 1 AS join, 'a' AS distinct FROM u JOIN u v ON true ON CONFLICT DO NOTHING",
+            "INSERT INTO t(a, b) SELECT 1 AS \"join\", 'a' AS \"distinct\" FROM u JOIN u v ON true ON CONFLICT DO NOTHING",
+        ),
+    ] {
+        let bound = |sql: &str| support::bind(&c, "postgres", DEFAULT_PATH, sql).expect(sql);
+        assert_eq!(bound(labels), bound(quoted), "{labels}");
+    }
+    let sql = "CREATE VIEW v AS SELECT 1 join, 2 join, 3 using, 4 using";
+    let error = support::bind(&c, "postgres", DEFAULT_PATH, sql).unwrap_err();
+    assert_eq!(support::parts(&error).0, "0A000", "{sql}");
+    // Nor does a join wait past the end of its statement.
+    let sql =
+        "SELECT 1 FROM t JOIN u CROSS JOIN u v; INSERT INTO t(a) VALUES (1) ON CONFLICT DO NOTHING";
+    assert_eq!(nucleus_sql::parse(sql).expect(sql).len(), 2);
+    // A condition too few or too many, and a name the grouping hides.
+    let missing = (
+        "42601",
+        "syntax error: JOIN without ON, USING or NATURAL".to_owned(),
+    );
+    all_fail(
+        &c,
+        missing,
+        &[
+            "SELECT 1 FROM t JOIN u v JOIN u w",
+            "SELECT 1 FROM t JOIN u v JOIN u w ON true",
+            "SELECT 1 FROM t JOIN u v JOIN u w ON true WHERE true",
+            "SELECT 1 FROM t JOIN u v CROSS JOIN u w",
+            "SELECT 1 FROM t JOIN u v JOIN u w ON true, u x",
+        ],
+    );
+    for (sql, code) in [
+        (
+            "SELECT 1 FROM t JOIN u v JOIN u w ON true ON true ON true",
+            "42601",
+        ),
+        (
+            "SELECT 1 FROM t JOIN u v JOIN u w ON t.a = v.a ON true",
+            "42P01",
+        ),
+        (
+            "SELECT 1 FROM t, u JOIN u v JOIN u w ON u.a = v.a ON true",
+            "42P01",
+        ),
+        (
+            "SELECT 1 FROM t JOIN u v JOIN u w ON v.on = 1 ON v.join = 1",
+            "42703",
+        ),
+    ] {
+        let error = support::bind(&c, "postgres", DEFAULT_PATH, sql).unwrap_err();
+        assert_eq!(support::parts(&error).0, code, "{sql}");
+    }
+}
