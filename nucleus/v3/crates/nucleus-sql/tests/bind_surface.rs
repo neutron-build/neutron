@@ -6081,6 +6081,7 @@ fn t_subquery_twice() {
         "SELECT t.a IN (SELECT a FROM u) FROM t GROUP BY t.a NOT IN (SELECT a FROM u)",
         "SELECT t.a NOT IN (SELECT a FROM u) FROM t GROUP BY t.a IN (SELECT a FROM u x)",
         "SELECT t.a NOT IN (SELECT a FROM u) FROM t GROUP BY t.c IN (SELECT a FROM u)",
+        "SELECT t.a + 1 NOT IN (SELECT a FROM u) FROM t GROUP BY t.a + 2 IN (SELECT a FROM u)",
         // A key is no key inside a subquery of the item.
         "SELECT (SELECT (SELECT t.b FROM u)) FROM t GROUP BY (SELECT t.b FROM u)",
         "SELECT (SELECT 1 FROM u WHERE (SELECT t.b FROM u) = 'x') FROM t GROUP BY (SELECT t.b FROM u)",
