@@ -701,6 +701,26 @@ impl Expr {
     pub(crate) fn same_node(&self, other: &Expr, table: &[Rte]) -> bool {
         Pairs::new(table).node(self, other)
     }
+
+    /// Whether this node is a NOT IN over a subquery and `other` the IN it denies, their
+    /// arguments aside: to PG17 the one is a NOT over the other, so a GROUP BY key that
+    /// is the IN groups it (card C-2s, D-9).
+    pub(crate) fn denies(&self, other: &Expr, table: &[Rte]) -> bool {
+        match (&self.head, &other.head) {
+            (
+                Head::InSubquery { negated: true, op },
+                Head::InSubquery {
+                    negated: false,
+                    op: denied,
+                },
+            ) => {
+                op == denied
+                    && self.args.len() == other.args.len()
+                    && Pairs::new(table).subqueries(self, other)
+            }
+            _ => false,
+        }
+    }
 }
 
 /// The comparison of two expressions, two writings of a subquery included (card C-2s,
@@ -985,7 +1005,12 @@ impl<'t> Pairs<'t> {
         a.ty == b.ty
             && self.head(&a.head, &b.head)
             && a.args.len() == b.args.len()
-            && a.subqueries.len() == b.subqueries.len()
+            && self.subqueries(a, b)
+    }
+
+    /// Whether two nodes hold the same subqueries.
+    fn subqueries(&mut self, a: &Expr, b: &Expr) -> bool {
+        a.subqueries.len() == b.subqueries.len()
             && a.subqueries.iter().zip(&b.subqueries).all(|(a, b)| {
                 a.outputs == b.outputs && self.whole(Whole::query(&a.query), Whole::query(&b.query))
             })

@@ -3244,8 +3244,10 @@ impl Binder<'_> {
         // later uses of one type are the same node, their operands compared
         // as the first uses.
         let mut stack = vec![(Side::Ref(a), Side::Ref(b), a_holder, None)];
+        // A NOT IN is grouped by the IN it denies, as the operand of a NOT is.
+        let mut denied = a.denies(b, &self.rte);
         while let Some((x, y, x_holder, y_holder)) = stack.pop() {
-            if x.node().same_node(y.node(), &self.rte) {
+            if std::mem::take(&mut denied) || x.node().same_node(y.node(), &self.rte) {
                 // The children pair off, left to right: the first pair met is
                 // pushed last.
                 let (x_holder, y_holder) = (x.holder(x_holder), y.holder(y_holder));
