@@ -63,7 +63,8 @@
 //!
 //! Card C-2s: `t_aggregate_place`, every clause crossed with every clause of a subquery
 //! in it and each kind of aggregate argument, and `t_aggregate_level`, what follows from
-//! the query an aggregate belongs to; with NOT IN's refusal and its NOT.
+//! the query an aggregate belongs to; with NOT IN's refusal and its NOT; and
+//! `t_subquery_twice`, which two writings of a subquery are one expression.
 
 // Test code: its helpers may unwrap and panic (PLAN-v3 §6.1).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -6035,4 +6036,274 @@ fn t_aggregate_level() {
         let expected = format!("operator does not exist: {operator}");
         assert_eq!((code.as_str(), message), ("42883", expected), "{sql}");
     }
+}
+
+/// `t_subquery_twice`: two writings of a subquery are one expression where PG17's
+/// `equal` takes the two queries for one, and two where it does not (card C-2s, D-9).
+/// Every answer is 17.11's recorded one.
+#[test]
+fn t_subquery_twice() {
+    let c = MemCatalog::new();
+    let binds = |sql: &str| {
+        if let Err(error) = support::bind(&c, "postgres", DEFAULT_PATH, sql) {
+            panic!("{sql}: {:?}", support::parts(&error));
+        }
+    };
+    let refused = |sql: &str, code: &str| {
+        let error = support::bind(&c, "postgres", DEFAULT_PATH, sql).expect_err(sql);
+        assert_eq!(support::parts(&error).0, code, "{sql}");
+    };
+    for sql in [
+        // A FROM subquery's column under the key (verdict C-2s, R1).
+        "SELECT (SELECT 1 FROM (SELECT t.b) s) FROM t GROUP BY (SELECT 1 FROM (SELECT t.b) s)",
+        "SELECT count(*), EXISTS (SELECT 1 FROM (SELECT t.b) s) FROM t GROUP BY EXISTS (SELECT 1 FROM (SELECT t.b) s)",
+        "SELECT (SELECT 1 FROM (VALUES (t.a)) s) FROM t GROUP BY (SELECT 1 FROM (VALUES (t.a)) s)",
+        "SELECT count(*) FROM t GROUP BY (SELECT 1 FROM (SELECT t.b) s) HAVING (SELECT 1 FROM (SELECT t.b) s) = 1",
+        "SELECT count(*) FROM t GROUP BY (SELECT 1 FROM (SELECT t.b) s) ORDER BY (SELECT 1 FROM (SELECT t.b) s)",
+        "SELECT (SELECT 1 FROM (SELECT t.b) s), (SELECT 1 FROM (SELECT t.b) s) FROM t GROUP BY 1",
+        "SELECT (SELECT 1 FROM (SELECT t.b) s) + t.a FROM t GROUP BY (SELECT 1 FROM (SELECT t.b) s), t.a",
+        "INSERT INTO u (a) SELECT (SELECT 1 FROM (SELECT t.b) s) FROM t GROUP BY (SELECT 1 FROM (SELECT t.b) s)",
+        "UPDATE u SET a = (SELECT (SELECT 1 FROM (SELECT t.b) s) FROM t GROUP BY (SELECT 1 FROM (SELECT t.b) s))",
+        "DELETE FROM u RETURNING (SELECT (SELECT 1 FROM (SELECT t.b) s) FROM t GROUP BY (SELECT 1 FROM (SELECT t.b) s))",
+        // One level further out, and a key that no FROM subquery is in (C-2s-F5).
+        "SELECT (SELECT (SELECT t.b FROM u) FROM tv GROUP BY (SELECT t.b FROM u)) FROM t",
+        "SELECT (SELECT t.b FROM u) FROM t GROUP BY (SELECT t.b FROM u)",
+        "SELECT DISTINCT (SELECT 1 FROM u) FROM t ORDER BY (SELECT 1 FROM u)",
+    ] {
+        binds(sql);
+    }
+    for sql in [
+        "SELECT (SELECT 1 FROM (SELECT t.b) s) FROM t GROUP BY (SELECT 1 FROM (SELECT t.b) r)",
+        "SELECT (SELECT t.b FROM u) FROM t GROUP BY (SELECT t.b FROM tv)",
+        // A key is no key inside a subquery of the item.
+        "SELECT (SELECT (SELECT t.b FROM u)) FROM t GROUP BY (SELECT t.b FROM u)",
+        "SELECT (SELECT 1 FROM u WHERE (SELECT t.b FROM u) = 'x') FROM t GROUP BY (SELECT t.b FROM u)",
+    ] {
+        refused(sql, "42803");
+    }
+    // Pairs, each asked both ways round: DISTINCT with ORDER BY binds when the two are one.
+    let twice = |a: &str, b: &str| format!("SELECT DISTINCT {a} FROM t ORDER BY {b}");
+    for (a, b) in [
+        // What is spelling only.
+        ("(SELECT 1 FROM u)", "(SELECT 1 FROM public.u)"),
+        ("(SELECT 1 FROM u x)", "((SELECT 1 FROM u AS x))"),
+        ("(SELECT a FROM u)", "(SELECT u.a AS a FROM u)"),
+        (
+            "(SELECT 1 FROM (SELECT * FROM u) s)",
+            "(SELECT 1 FROM (SELECT a, d FROM u) s)",
+        ),
+        (
+            "(SELECT 1 FROM u JOIN tv ON true JOIN t ON true)",
+            "(SELECT 1 FROM (u INNER JOIN tv ON true) JOIN t ON true)",
+        ),
+        // A key is the output column it is or equals, and is a key once.
+        (
+            "(SELECT a FROM u ORDER BY a)",
+            "(SELECT a FROM u ORDER BY 1 ASC NULLS LAST)",
+        ),
+        (
+            "(SELECT a FROM u ORDER BY 1)",
+            "(SELECT a FROM u ORDER BY u.a, a DESC)",
+        ),
+        (
+            "(SELECT a FROM u ORDER BY d, u.a)",
+            "(SELECT a FROM u ORDER BY d, 1, d)",
+        ),
+        (
+            "(SELECT a FROM u ORDER BY a DESC)",
+            "(SELECT a FROM u ORDER BY a DESC NULLS FIRST)",
+        ),
+        (
+            "(SELECT a FROM u GROUP BY 1)",
+            "(SELECT a FROM u GROUP BY a, u.a)",
+        ),
+        (
+            "EXISTS (VALUES (1, 2) ORDER BY 1)",
+            "EXISTS (VALUES (1, 2) ORDER BY (column1), 1)",
+        ),
+        (
+            "(SELECT c FROM t UNION (SELECT a FROM u ORDER BY 1))",
+            "(SELECT c FROM t UNION (SELECT a FROM u ORDER BY u.a))",
+        ),
+        // Parentheses that hold no clause of their own.
+        (
+            "EXISTS (SELECT a FROM u UNION SELECT 2 UNION SELECT 3)",
+            "EXISTS (SELECT a FROM u UNION (SELECT 2) UNION SELECT 3)",
+        ),
+        // One lock an entry, the strongest asked for.
+        (
+            "(SELECT 1 FROM u FOR UPDATE)",
+            "(SELECT 1 FROM u FOR SHARE FOR UPDATE OF u)",
+        ),
+        (
+            "(SELECT 1 FROM u, tv FOR UPDATE)",
+            "(SELECT 1 FROM u, tv FOR UPDATE OF u FOR UPDATE OF tv)",
+        ),
+    ] {
+        binds(&twice(a, b));
+        binds(&twice(b, a));
+    }
+    for (a, b) in [
+        // The relation and the names.
+        ("(SELECT 1 FROM u x)", "(SELECT 1 FROM t x)"),
+        ("(SELECT 1 FROM u x)", "(SELECT 1 FROM u y)"),
+        ("(SELECT 1 FROM u)", "(SELECT 1 FROM u u)"),
+        ("(SELECT 1 FROM (SELECT 1))", "(SELECT 1 FROM (SELECT 1) s)"),
+        (
+            "(SELECT 1 FROM (SELECT 1 AS x) s)",
+            "(SELECT 1 FROM (SELECT 1 AS y) s)",
+        ),
+        ("(SELECT 1 AS x FROM u)", "(SELECT 1 AS y FROM u)"),
+        // The joins, and the order of the FROM items.
+        (
+            "(SELECT 1 FROM u JOIN tv ON true)",
+            "(SELECT 1 FROM u LEFT JOIN tv ON true)",
+        ),
+        (
+            "(SELECT 1 FROM u JOIN tv ON true)",
+            "(SELECT 1 FROM u CROSS JOIN tv)",
+        ),
+        (
+            "(SELECT 1 FROM u JOIN tv ON u.a = tv.i)",
+            "(SELECT 1 FROM u JOIN tv ON u.a <> tv.i)",
+        ),
+        (
+            "(SELECT 1 FROM u JOIN tv ON true JOIN t ON true)",
+            "(SELECT 1 FROM u JOIN (tv JOIN t ON true) ON true)",
+        ),
+        (
+            "(SELECT 1 FROM u JOIN t USING (a))",
+            "(SELECT 1 FROM u JOIN t ON u.a = t.a)",
+        ),
+        (
+            "(SELECT 1 FROM u JOIN t USING (a))",
+            "(SELECT 1 FROM u NATURAL JOIN t)",
+        ),
+        (
+            "(SELECT 1 FROM u JOIN u x USING (a, d))",
+            "(SELECT 1 FROM u JOIN u x USING (d, a))",
+        ),
+        ("(SELECT 1 FROM u, tv)", "(SELECT 1 FROM tv, u)"),
+        ("(SELECT 1 FROM u, tv)", "(SELECT 1 FROM u CROSS JOIN tv)"),
+        // The clauses.
+        (
+            "(SELECT 1 FROM u WHERE a = 1)",
+            "(SELECT 1 FROM u WHERE a = 2)",
+        ),
+        ("(SELECT 1 FROM u WHERE true)", "(SELECT 1 FROM u)"),
+        ("(SELECT 1 FROM u)", "(SELECT 2 FROM u)"),
+        ("(SELECT a FROM u)", "(SELECT DISTINCT a FROM u)"),
+        (
+            "(SELECT a FROM u GROUP BY a, d)",
+            "(SELECT a FROM u GROUP BY d, a)",
+        ),
+        (
+            "(SELECT a FROM u GROUP BY a HAVING true)",
+            "(SELECT a FROM u GROUP BY a)",
+        ),
+        ("(SELECT 1 FROM u LIMIT 1)", "(SELECT 1 FROM u LIMIT 2)"),
+        ("(SELECT 1 FROM u LIMIT 1)", "(SELECT 1 FROM u OFFSET 1)"),
+        ("(SELECT 1 FROM u LIMIT ALL)", "(SELECT 1 FROM u)"),
+        (
+            "(SELECT a FROM u ORDER BY a LIMIT 1)",
+            "(SELECT a FROM u ORDER BY a FETCH FIRST 1 ROW WITH TIES)",
+        ),
+        (
+            "(SELECT a FROM u ORDER BY a)",
+            "(SELECT a FROM u ORDER BY a DESC)",
+        ),
+        (
+            "(SELECT a FROM u ORDER BY a)",
+            "(SELECT a FROM u ORDER BY a NULLS FIRST)",
+        ),
+        ("(SELECT a FROM u ORDER BY a)", "(SELECT a FROM u)"),
+        // Two output columns of one name and type are two.
+        (
+            "EXISTS (SELECT a, a FROM u ORDER BY 1)",
+            "EXISTS (SELECT a, a FROM u ORDER BY 2)",
+        ),
+        (
+            "EXISTS (SELECT a, a FROM u UNION SELECT 3, 4 ORDER BY 1)",
+            "EXISTS (SELECT a, a FROM u UNION SELECT 3, 4 ORDER BY 2)",
+        ),
+        // The set operation.
+        (
+            "(SELECT a FROM u UNION SELECT 1)",
+            "(SELECT a FROM u UNION ALL SELECT 1)",
+        ),
+        (
+            "(SELECT a FROM u UNION SELECT 1)",
+            "(SELECT a FROM u EXCEPT SELECT 1)",
+        ),
+        (
+            "(SELECT a FROM u UNION SELECT 1 UNION SELECT 2)",
+            "(SELECT a FROM u UNION (SELECT 1 UNION SELECT 2))",
+        ),
+        (
+            "(SELECT a FROM u UNION SELECT 1)",
+            "(SELECT a FROM u UNION (SELECT 1 LIMIT 1))",
+        ),
+        // The row locks.
+        ("(SELECT 1 FROM u FOR UPDATE)", "(SELECT 1 FROM u)"),
+        (
+            "(SELECT 1 FROM u FOR UPDATE)",
+            "(SELECT 1 FROM u FOR SHARE)",
+        ),
+        (
+            "(SELECT 1 FROM u FOR UPDATE)",
+            "(SELECT 1 FROM u FOR UPDATE NOWAIT)",
+        ),
+        (
+            "(SELECT 1 FROM u, tv FOR UPDATE)",
+            "(SELECT 1 FROM u, tv FOR UPDATE OF tv FOR UPDATE OF u)",
+        ),
+        (
+            "(SELECT 1 FROM (SELECT a FROM u FOR UPDATE) s)",
+            "(SELECT 1 FROM (SELECT a FROM u) s FOR UPDATE)",
+        ),
+        (
+            "(SELECT 1 FROM (SELECT a FROM u FOR UPDATE) s FOR UPDATE)",
+            "(SELECT 1 FROM (SELECT a FROM u) s FOR UPDATE)",
+        ),
+        // A nested subquery's own difference, in an expression and in FROM.
+        ("(SELECT (SELECT 1 FROM u))", "(SELECT (SELECT 1 FROM u x))"),
+        (
+            "(SELECT 1 FROM (SELECT a FROM u) s)",
+            "(SELECT 1 FROM (SELECT a FROM u WHERE true) s)",
+        ),
+        // The entries: an outer one against an inner one of the same name, one of two
+        // uses of a table, and two that must correspond everywhere in the pair.
+        ("(SELECT t.b FROM t x)", "(SELECT x.b FROM t x)"),
+        (
+            "(SELECT 1 FROM u WHERE t.a = 1)",
+            "(SELECT 1 FROM u WHERE u.a = 1)",
+        ),
+        ("(SELECT x.b FROM t x, t y)", "(SELECT y.b FROM t x, t y)"),
+        (
+            "(SELECT 1 FROM t x, t y WHERE x.a = y.c)",
+            "(SELECT 1 FROM t x, t y WHERE x.a = x.c)",
+        ),
+        (
+            "(SELECT 1 FROM t x, t y WHERE x.a = x.c)",
+            "(SELECT 1 FROM t x, t y WHERE y.a = x.c)",
+        ),
+    ] {
+        binds(&twice(a, a));
+        binds(&twice(b, b));
+        refused(&twice(a, b), "42P10");
+        refused(&twice(b, a), "42P10");
+    }
+    // The outer entry: one of two uses of a table outside both subqueries.
+    let outer = "FROM t x, t y";
+    binds(&format!(
+        "SELECT (SELECT x.b FROM u) {outer} GROUP BY (SELECT x.b FROM u)"
+    ));
+    refused(
+        &format!("SELECT (SELECT x.b FROM u) {outer} GROUP BY (SELECT y.b FROM u)"),
+        "42803",
+    );
+    refused(
+        &format!("SELECT DISTINCT (SELECT x.b FROM u) {outer} ORDER BY (SELECT y.b FROM u)"),
+        "42P10",
+    );
 }

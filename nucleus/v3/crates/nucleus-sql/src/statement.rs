@@ -37,6 +37,8 @@
 //! operand of a BETWEEN, of an IN list or of a simple CASE
 //! ([`Head::Operand`]; card C-2m).
 
+use std::collections::BTreeMap;
+
 use crate::catalog::{CatalogId, PgType, RelationKind, SchemaId};
 use crate::error::Notice;
 use crate::privileges::PrivRecord;
@@ -224,6 +226,35 @@ pub struct Rte {
     pub columns: Vec<RteColumn>,
     /// The query level it belongs to.
     pub level: usize,
+    /// How it was written, for the comparison of two subqueries alone.
+    pub(crate) written: Written,
+}
+
+/// What PG17's range-table entry or its query holds of how a FROM item was written and
+/// no other field here tells: two subqueries that differ in it are two expressions
+/// ([`Expr::same_as`]; card C-2s, D-9). But for the derived `==`, nothing else reads it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Written {
+    /// A relation's alias was written: `u u` is not `u`.
+    pub(crate) aliased: bool,
+    /// The join was written NATURAL and not with USING.
+    pub(crate) natural: bool,
+    /// The row lock its query holds on it, a FROM subquery's own included.
+    pub(crate) lock: Option<LockMark>,
+}
+
+/// The one lock a query holds on an entry of its FROM clause, as PG17's
+/// `applyLockingClause` keeps it: the strongest of those the clauses ask for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LockMark {
+    /// The strongest mode.
+    pub(crate) mode: LockMode,
+    /// `NOWAIT` before `SKIP LOCKED` before none.
+    pub(crate) nonblock: Option<NonBlock>,
+    /// Every clause that asked for it was pushed down from a level above.
+    pub(crate) pushed: bool,
+    /// Its place among the statement's locks, by the first clause that asked for it.
+    pub(crate) place: usize,
 }
 
 /// The context a cast was made in (docs/C-2-binder.md §3.4).
@@ -618,32 +649,11 @@ impl Expr {
     /// is the equality of §2.6 (a GROUP BY expression, a DISTINCT select
     /// list item). A later use of an operand ([`Head::Operand`]) is read as
     /// the operand, so that a BETWEEN equals its two comparisons written out
-    /// (card C-2m). By iteration over the expression chains (B6).
-    pub fn same_as(&self, other: &Expr) -> bool {
-        // Each pair with the two nodes that hold the operands of the uses
-        // below it. The two are a pair the walk met, so where both nodes are
-        // later uses their operands were paired by it too, as the first uses,
-        // and the operand below is not compared again.
-        let mut stack = vec![(self, other, None, None)];
-        while let Some((a, b, a_holder, b_holder)) = stack.pop() {
-            if a.same_node(b) {
-                let (a_holder, b_holder) = if a.holds_operand() {
-                    (Some(a), Some(b))
-                } else {
-                    (a_holder, b_holder)
-                };
-                for (x, y) in a.args.iter().zip(b.args.iter()) {
-                    stack.push((x, y, a_holder, b_holder));
-                }
-                continue;
-            }
-            match (a.operand_read(a_holder), b.operand_read(b_holder)) {
-                (Some(operand), _) => stack.push((operand, b, a_holder, b_holder)),
-                (None, Some(operand)) => stack.push((a, operand, a_holder, b_holder)),
-                (None, None) => return false,
-            }
-        }
-        true
+    /// (card C-2m). By iteration over the expression chains (B6). Two writings of a
+    /// subquery are the same as [`Pairs`] takes them, over the entries of `table`, the
+    /// range table (card C-2s, D-9).
+    pub(crate) fn same_as(&self, other: &Expr, table: &[Rte]) -> bool {
+        Pairs::new(table).expr(self, other)
     }
 
     /// Whether a later use of an operand below this node reads it here
@@ -684,35 +694,511 @@ impl Expr {
 
     /// Whether two nodes are the same node to [`Expr::same_as`]: equal in
     /// type, head (the clause of a column reference aside), number of
-    /// arguments and subqueries. The binder steps `same_as` through it where
+    /// arguments and subqueries, these compared by [`Pairs`] (card C-2s, D-9). The
+    /// binder steps `same_as` through it where
     /// it reads a reference to a join's merged column as that column's
     /// expansion (§2.6; verdict C-2k, R1).
-    pub(crate) fn same_node(&self, other: &Expr) -> bool {
-        self.ty == other.ty
-            && head_equal(&self.head, &other.head)
-            && self.args.len() == other.args.len()
-            && self.subqueries == other.subqueries
+    pub(crate) fn same_node(&self, other: &Expr, table: &[Rte]) -> bool {
+        Pairs::new(table).node(self, other)
     }
 }
 
-/// `Head` equality with the clause of a column reference left out.
-fn head_equal(a: &Head, b: &Head) -> bool {
-    match (a, b) {
-        (
-            Head::Column {
-                rte,
-                attno,
-                name,
-                clause: _,
+/// The comparison of two expressions, two writings of a subquery included (card C-2s,
+/// D-9): PG17's `equal` over two trees. Two subqueries are the same when everything the
+/// bound tree holds of them is, the entries each one added to the range table compared
+/// pairwise in place of their numbers, alias and column names included; an entry of a
+/// query outside both keeps its number.
+///
+/// What is compared, and how:
+/// - a query's parentheses are not there (PG17 `insertSelectOptions`), nor are those of
+///   a set operation's leftmost operand that holds no clause;
+/// - an ORDER BY or GROUP BY key is the output column it is or equals, however it was
+///   written, and a second key that is the same column is none ([`Pairs::keys`]);
+/// - `BoundSelect::group_columns`, an entry's `columns` and `BoundQuery::locks` are not
+///   read: they follow from the keys, from the entry's kind and from
+///   [`Written::lock`];
+/// - of the entries, [`Written`] holds what no other field does.
+///
+/// By iteration over the operands, the joins and a chain of set operations; it recurses
+/// into a query only, so the nesting of queries bounds it. What is cheap comes first,
+/// since a level's keys are crossed with its items.
+struct Pairs<'t> {
+    /// The range table.
+    table: &'t [Rte],
+    /// The entry of the second side that each of the first side's own stands for.
+    to: BTreeMap<usize, usize>,
+    /// The same map read backwards, so that it is one to one.
+    from: BTreeMap<usize, usize>,
+}
+
+/// A query as PG17's one Query has it: the body in its parentheses, and the clauses
+/// written at any of them, each at most once.
+#[derive(Clone, Copy)]
+struct Whole<'q> {
+    body: &'q SetExpr,
+    order_by: &'q [SortKey],
+    limit: Option<&'q Expr>,
+    offset: Option<&'q Expr>,
+    with_ties: bool,
+}
+
+/// What an ORDER BY or GROUP BY key is.
+#[derive(Clone, Copy)]
+enum KeyOf<'q> {
+    /// The output column of that index.
+    Output(usize),
+    /// An expression, which may equal one.
+    Expr(&'q Expr),
+}
+
+/// The keys of one query: ORDER BY's, each with DESC and NULLS FIRST, then GROUP BY's.
+struct Keys<'q> {
+    outputs: Vec<&'q Expr>,
+    order: Vec<(KeyOf<'q>, bool, bool)>,
+    group: Vec<KeyOf<'q>>,
+}
+
+/// The keys of one query by the entry of PG17's target list each one is, and the entries
+/// they add to it, in the order it adds them.
+struct Numbered<'q> {
+    order: Vec<(usize, bool, bool)>,
+    group: Vec<usize>,
+    added: Vec<&'q Expr>,
+}
+
+impl<'q> Whole<'q> {
+    /// A query's.
+    fn query(query: &'q BoundQuery) -> Whole<'q> {
+        let mut whole = Whole {
+            body: &query.body,
+            order_by: &query.order_by,
+            limit: query.limit.as_ref(),
+            offset: query.offset.as_ref(),
+            with_ties: query.with_ties,
+        };
+        while let SetExpr::Query(inner) = whole.body {
+            whole.body = &inner.body;
+            if whole.order_by.is_empty() {
+                whole.order_by = &inner.order_by;
+            }
+            whole.limit = whole.limit.or(inner.limit.as_ref());
+            whole.offset = whole.offset.or(inner.offset.as_ref());
+            whole.with_ties |= inner.with_ties;
+        }
+        whole
+    }
+
+    /// A set operation's operand's.
+    fn operand(body: &'q SetExpr) -> Whole<'q> {
+        match body {
+            SetExpr::Query(query) => Whole::query(query),
+            body => Whole {
+                body,
+                order_by: &[],
+                limit: None,
+                offset: None,
+                with_ties: false,
             },
-            Head::Column {
-                rte: rte_b,
-                attno: attno_b,
-                name: name_b,
-                clause: _,
-            },
-        ) => rte == rte_b && attno == attno_b && name == name_b,
-        (x, y) => x == y,
+        }
+    }
+
+    /// Whether no clause was written over the body.
+    fn is_bare(&self) -> bool {
+        self.order_by.is_empty() && self.limit.is_none() && self.offset.is_none()
+    }
+
+    /// A set operation's leftmost operand and its steps, the last first: `(a UNION b)
+    /// UNION c` is `a UNION b UNION c`.
+    fn chain(mut self) -> (Whole<'q>, Vec<&'q SetOp>) {
+        let mut steps = Vec::new();
+        while let SetExpr::SetOperation { first, rest } = self.body {
+            if !steps.is_empty() && !self.is_bare() {
+                break;
+            }
+            steps.extend(rest.iter().rev());
+            self = Whole::operand(first);
+        }
+        (self, steps)
+    }
+
+    /// The query's keys. Over a body that is not one SELECT a key is an output column
+    /// by its place, or by its name where the key was written in parentheses.
+    fn keys(&self) -> Keys<'q> {
+        let select = match self.body {
+            SetExpr::Select(select) => Some(select.as_ref()),
+            SetExpr::Values(_) | SetExpr::Query(_) | SetExpr::SetOperation { .. } => None,
+        };
+        let outputs = match self.chain().0.body {
+            SetExpr::Values(values) => &values.outputs,
+            SetExpr::Select(first) if select.is_none() => &first.outputs,
+            _ => &Vec::new(),
+        };
+        let order = self.order_by.iter().map(|key| {
+            let of = match (&key.key, key.output) {
+                (OrderKey::SelectItem { item, .. }, _) => KeyOf::Output(*item),
+                (OrderKey::Expr(_), Some(output)) => KeyOf::Output(output),
+                (OrderKey::Expr(expr), None) => match &expr.head {
+                    Head::Column {
+                        rte: usize::MAX,
+                        name,
+                        ..
+                    } => outputs
+                        .iter()
+                        .position(|output| output.name == *name)
+                        .map_or(KeyOf::Expr(expr), KeyOf::Output),
+                    _ => KeyOf::Expr(expr),
+                },
+            };
+            // NULLS FIRST is DESC's default, NULLS LAST is ASC's.
+            (of, key.desc, key.nulls_first.unwrap_or(key.desc))
+        });
+        let group = select.map_or(&[][..], |select| &select.group_by);
+        Keys {
+            outputs: select.map_or_else(Vec::new, |select| {
+                select.select_list.iter().map(|item| &item.expr).collect()
+            }),
+            order: order.collect(),
+            group: group
+                .iter()
+                .map(|key| match key {
+                    GroupKey::SelectItem { item, .. } => KeyOf::Output(*item),
+                    GroupKey::Expr(expr) => KeyOf::Expr(expr),
+                })
+                .collect(),
+        }
+    }
+}
+
+impl<'q> Keys<'q> {
+    /// The keys numbered as PG17's `transformSortClause` and `transformGroupClause` do:
+    /// an expression is the first output column equal to it, else the first added one,
+    /// else added; a key whose number an earlier key of its clause has is dropped.
+    fn numbered(&self, table: &[Rte]) -> Numbered<'q> {
+        let mut added: Vec<&'q Expr> = Vec::new();
+        let mut number = |of: &KeyOf<'q>| match of {
+            KeyOf::Output(output) => *output,
+            KeyOf::Expr(expr) => {
+                let equal = |entry: &&Expr| as_sorted(entry, expr.ty).same_as(expr, table);
+                let known = self.outputs.iter().position(equal).or_else(|| {
+                    let at = added.iter().position(equal);
+                    at.map(|at| self.outputs.len() + at)
+                });
+                known.unwrap_or_else(|| {
+                    added.push(expr);
+                    self.outputs.len() + added.len() - 1
+                })
+            }
+        };
+        let mut order: Vec<(usize, bool, bool)> = Vec::new();
+        for (of, desc, nulls_first) in &self.order {
+            let at = number(of);
+            if !order.iter().any(|(before, _, _)| *before == at) {
+                order.push((at, *desc, *nulls_first));
+            }
+        }
+        let mut group = Vec::new();
+        for of in &self.group {
+            let at = number(of);
+            if !group.contains(&at) {
+                group.push(at);
+            }
+        }
+        Numbered {
+            order,
+            group,
+            added,
+        }
+    }
+}
+
+/// A select item as a key of type `ty` was compared with it: without the conversion to
+/// a set operation's common type, which came after (§3.6).
+fn as_sorted(item: &Expr, ty: PgType) -> &Expr {
+    match (&item.head, item.args.first()) {
+        (Head::Cast(cast), Some(arg))
+            if item.ty != ty && cast.context == CoercionContext::Implicit =>
+        {
+            arg
+        }
+        _ => item,
+    }
+}
+
+impl<'t> Pairs<'t> {
+    /// No entry paired yet.
+    fn new(table: &'t [Rte]) -> Pairs<'t> {
+        Pairs {
+            table,
+            to: BTreeMap::new(),
+            from: BTreeMap::new(),
+        }
+    }
+
+    /// Whether two entries are the same one: a pair, or one entry outside both sides.
+    fn entry(&self, a: usize, b: usize) -> bool {
+        match (self.to.get(&a), self.from.get(&b)) {
+            (None, None) => a == b,
+            (Some(to), Some(from)) => *to == b && *from == a,
+            _ => false,
+        }
+    }
+
+    /// Pair two entries, unless either is another's.
+    fn pair(&mut self, a: usize, b: usize) -> bool {
+        if self.to.contains_key(&a) || self.from.contains_key(&b) {
+            return self.entry(a, b);
+        }
+        self.to.insert(a, b);
+        self.from.insert(b, a);
+        true
+    }
+
+    /// [`Expr::same_as`].
+    fn expr(&mut self, a: &Expr, b: &Expr) -> bool {
+        // Each pair with the two nodes that hold the operands of the uses
+        // below it. The two are a pair the walk met, so where both nodes are
+        // later uses their operands were paired by it too, as the first uses,
+        // and the operand below is not compared again.
+        let mut stack = vec![(a, b, None, None)];
+        while let Some((a, b, a_holder, b_holder)) = stack.pop() {
+            if self.node(a, b) {
+                let (a_holder, b_holder) = if a.holds_operand() {
+                    (Some(a), Some(b))
+                } else {
+                    (a_holder, b_holder)
+                };
+                for (x, y) in a.args.iter().zip(b.args.iter()) {
+                    stack.push((x, y, a_holder, b_holder));
+                }
+                continue;
+            }
+            match (a.operand_read(a_holder), b.operand_read(b_holder)) {
+                (Some(operand), _) => stack.push((operand, b, a_holder, b_holder)),
+                (None, Some(operand)) => stack.push((a, operand, a_holder, b_holder)),
+                (None, None) => return false,
+            }
+        }
+        true
+    }
+
+    /// [`Expr::same_node`].
+    fn node(&mut self, a: &Expr, b: &Expr) -> bool {
+        a.ty == b.ty
+            && self.head(&a.head, &b.head)
+            && a.args.len() == b.args.len()
+            && a.subqueries.len() == b.subqueries.len()
+            && a.subqueries.iter().zip(&b.subqueries).all(|(a, b)| {
+                a.outputs == b.outputs && self.whole(Whole::query(&a.query), Whole::query(&b.query))
+            })
+    }
+
+    /// `Head` equality with the clause of a column reference left out.
+    fn head(&self, a: &Head, b: &Head) -> bool {
+        match (a, b) {
+            (
+                Head::Column {
+                    rte,
+                    attno,
+                    name,
+                    clause: _,
+                },
+                Head::Column {
+                    rte: rte_b,
+                    attno: attno_b,
+                    name: name_b,
+                    clause: _,
+                },
+            ) => self.entry(*rte, *rte_b) && attno == attno_b && name == name_b,
+            (x, y) => x == y,
+        }
+    }
+
+    /// Whether both sides have an expression, the same, or neither has.
+    fn option(&mut self, a: Option<&Expr>, b: Option<&Expr>) -> bool {
+        match (a, b) {
+            (Some(a), Some(b)) => self.expr(a, b),
+            (a, b) => a.is_none() && b.is_none(),
+        }
+    }
+
+    /// Two queries. The one function of the comparison that every recursion goes
+    /// through, so never inlined, as [`Expr::for_each`] is.
+    #[inline(never)]
+    fn whole(&mut self, a: Whole<'_>, b: Whole<'_>) -> bool {
+        if a.with_ties != b.with_ties
+            || a.order_by.is_empty() != b.order_by.is_empty()
+            || a.limit.is_some() != b.limit.is_some()
+            || a.offset.is_some() != b.offset.is_some()
+        {
+            return false;
+        }
+        let bodies = match (a.body, b.body) {
+            (SetExpr::Select(a), SetExpr::Select(b)) => self.select(a, b),
+            // A list always has a row: one without is the query of an entry that is
+            // taken out of the table for a while, which nothing here may read.
+            (SetExpr::Values(a), SetExpr::Values(b)) => {
+                !a.rows.is_empty()
+                    && a.rows.len() == b.rows.len()
+                    && a.outputs == b.outputs
+                    && a.rows.iter().zip(&b.rows).all(|(a, b)| {
+                        a.len() == b.len() && a.iter().zip(b).all(|(a, b)| self.expr(a, b))
+                    })
+            }
+            (SetExpr::SetOperation { .. }, SetExpr::SetOperation { .. }) => {
+                let ((a, a_steps), (b, b_steps)) = (a.chain(), b.chain());
+                a_steps.len() == b_steps.len()
+                    && a_steps.iter().zip(&b_steps).all(|(a, b)| {
+                        a.operator == b.operator
+                            && a.all == b.all
+                            && a.common_types == b.common_types
+                    })
+                    && self.whole(a, b)
+                    && a_steps.iter().zip(&b_steps).all(|(a, b)| {
+                        self.whole(Whole::operand(&a.right), Whole::operand(&b.right))
+                    })
+            }
+            _ => false,
+        };
+        bodies
+            && self.option(a.limit, b.limit)
+            && self.option(a.offset, b.offset)
+            && self.keys(&a, &b)
+    }
+
+    /// The bodies of two SELECTs, but for the GROUP BY keys. The FROM items' entries are
+    /// paired before an expression is compared, and the queries of the FROM subqueries
+    /// come last.
+    fn select(&mut self, a: &BoundSelect, b: &BoundSelect) -> bool {
+        if a.level != b.level
+            || a.distinct != b.distinct
+            || a.has_aggregate != b.has_aggregate
+            || a.from.len() != b.from.len()
+            || a.select_list.len() != b.select_list.len()
+            || a.group_by.is_empty() != b.group_by.is_empty()
+            || a.outputs != b.outputs
+        {
+            return false;
+        }
+        let mut queries = Vec::new();
+        let mut locks = Vec::new();
+        for (a, b) in a.from.iter().zip(&b.from) {
+            if a.joins.len() != b.joins.len() {
+                return false;
+            }
+            let last = |item: &FromItem| item.joins.last().map_or(item.base, |join| join.rte);
+            // The last join's entry leads to every other one of the item.
+            let mut entries = vec![(last(a), last(b))];
+            while let Some((a, b)) = entries.pop() {
+                let (Some(x), Some(y)) = (self.table.get(a), self.table.get(b)) else {
+                    return false;
+                };
+                if x.exposed != y.exposed
+                    || x.level != y.level
+                    || x.written.aliased != y.written.aliased
+                    || x.written.natural != y.written.natural
+                    || !self.pair(a, b)
+                {
+                    return false;
+                }
+                match (&x.kind, &y.kind) {
+                    (RteKind::Relation { id, .. }, RteKind::Relation { id: other, .. })
+                        if id == other => {}
+                    (RteKind::Subquery { query }, RteKind::Subquery { query: other }) => {
+                        queries.push((query, other));
+                    }
+                    (
+                        RteKind::Join {
+                            kind,
+                            left,
+                            right,
+                            using,
+                        },
+                        RteKind::Join {
+                            kind: other,
+                            left: left_b,
+                            right: right_b,
+                            using: using_b,
+                        },
+                    ) if kind == other
+                        && using.len() == using_b.len()
+                        && using.iter().zip(using_b).all(|(a, b)| a.name == b.name) =>
+                    {
+                        entries.push((*right, *right_b));
+                        entries.push((*left, *left_b));
+                    }
+                    _ => return false,
+                }
+                match (&x.written.lock, &y.written.lock) {
+                    (None, None) => {}
+                    (Some(x), Some(y))
+                        if x.mode == y.mode && x.nonblock == y.nonblock && x.pushed == y.pushed =>
+                    {
+                        locks.push((x.place, y.place));
+                    }
+                    _ => return false,
+                }
+            }
+        }
+        // A query's locks are a list, in the order they were asked for.
+        locks.sort_unstable();
+        if !locks.is_sorted_by_key(|(_, place)| *place) {
+            return false;
+        }
+        let items = a.select_list.iter().zip(&b.select_list);
+        let joins = a.from.iter().zip(&b.from);
+        items
+            .map(|(a, b)| (&a.expr, &b.expr))
+            .all(|(a, b)| self.expr(a, b))
+            && self.option(a.where_clause.as_ref(), b.where_clause.as_ref())
+            && self.option(a.having.as_ref(), b.having.as_ref())
+            && joins
+                .flat_map(|(a, b)| a.joins.iter().zip(&b.joins))
+                .all(|(a, b)| {
+                    self.entry(a.rte, b.rte)
+                        && self.option(a.on.as_ref(), b.on.as_ref())
+                        && a.using.len() == b.using.len()
+                        && a.using.iter().zip(&b.using).all(|(a, b)| self.expr(a, b))
+                })
+            && queries
+                .iter()
+                .all(|(a, b)| self.whole(Whole::query(a), Whole::query(b)))
+    }
+
+    /// The ORDER BY and GROUP BY keys of two queries whose bodies are the same: key by
+    /// key as they stand, and where that fails by the numbers PG17 gives them
+    /// ([`Keys::numbered`]).
+    fn keys(&mut self, a: &Whole<'_>, b: &Whole<'_>) -> bool {
+        let ungrouped = |whole: &Whole<'_>| !matches!(whole.body, SetExpr::Select(select) if !select.group_by.is_empty());
+        // `whole` and `select` found that either both have such a clause or neither.
+        if a.order_by.is_empty() && ungrouped(a) {
+            return true;
+        }
+        let (a, b) = (a.keys(), b.keys());
+        let written_alike = a.order.len() == b.order.len()
+            && a.group.len() == b.group.len()
+            && a.order
+                .iter()
+                .zip(&b.order)
+                .all(|(a, b)| (a.1, a.2) == (b.1, b.2))
+            && {
+                let sort = a.order.iter().map(|key| &key.0);
+                let sort_b = b.order.iter().map(|key| &key.0);
+                sort.chain(&a.group)
+                    .zip(sort_b.chain(&b.group))
+                    .all(|(a, b)| match (a, b) {
+                        (KeyOf::Output(a), KeyOf::Output(b)) => a == b,
+                        (KeyOf::Expr(a), KeyOf::Expr(b)) => self.expr(a, b),
+                        _ => false,
+                    })
+            };
+        if written_alike {
+            return true;
+        }
+        let (a, b) = (a.numbered(self.table), b.numbered(self.table));
+        a.order == b.order
+            && a.group == b.group
+            && a.added.len() == b.added.len()
+            && a.added.iter().zip(&b.added).all(|(a, b)| self.expr(a, b))
     }
 }
 
@@ -809,6 +1295,10 @@ pub struct SortKey {
     pub desc: bool,
     /// `NULLS FIRST` (`Some(true)`) or `NULLS LAST` (`Some(false)`).
     pub nulls_first: Option<bool>,
+    /// Over a body that is not one SELECT, the output column the key is, by its index,
+    /// when it was written as a position or a name: two outputs may share a name. Read
+    /// by the comparison of two subqueries alone (card C-2s, D-9).
+    pub(crate) output: Option<usize>,
 }
 
 /// What one ORDER BY item sorts by (§2.6; card C-2m).
