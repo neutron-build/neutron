@@ -5549,8 +5549,8 @@ fn t_join_grouping() {
             "SELECT 1 IS NOT DISTINCT FROM 2 AS \"join\", 2 AS \"join\", 3 AS \"on\", 4 AS \"on\"",
         ),
         (
-            "DELETE FROM t RETURNING 1 AS join, 2 AS join, 3 AS on, 4 AS on",
-            "DELETE FROM t RETURNING 1 AS \"join\", 2 AS \"join\", 3 AS \"on\", 4 AS \"on\"",
+            "DELETE FROM t RETURNING 1 join, 2 join, 3 using, 4 using",
+            "DELETE FROM t RETURNING 1 \"join\", 2 \"join\", 3 \"using\", 4 \"using\"",
         ),
         (
             "INSERT INTO t(a, b) SELECT 1 AS join, 'a' AS distinct FROM u JOIN u v ON true ON CONFLICT DO NOTHING",
@@ -5560,7 +5560,7 @@ fn t_join_grouping() {
         let bound = |sql: &str| support::bind(&c, "postgres", DEFAULT_PATH, sql).expect(sql);
         assert_eq!(bound(labels), bound(quoted), "{labels}");
     }
-    let sql = "CREATE VIEW v AS SELECT 1 AS join, 2 AS join, 3 AS on, 4 AS on";
+    let sql = "CREATE VIEW v AS SELECT 1 join, 2 join, 3 using, 4 using";
     let error = support::bind(&c, "postgres", DEFAULT_PATH, sql).unwrap_err();
     assert_eq!(support::parts(&error).0, "0A000", "{sql}");
     // Nor does a join wait past the end of its statement.
