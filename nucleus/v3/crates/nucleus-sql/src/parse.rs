@@ -418,9 +418,10 @@ pub fn parse(sql: &str) -> Result<Parsed, BindError> {
 // ---------------------------------------------------------------------------
 
 /// The words after which `ISNULL` is no postfix operator: an expression or a
-/// name begins there. PG17 lets none of them be the bare name of a column, so
-/// none ends an expression; BY, SET, VALUES, BETWEEN and UPDATE can be one, and
-/// `SELECT by ISNULL` is a test there.
+/// name begins there. PG17 lets none of them but UPDATE be the bare name of a
+/// column, so none ends an expression, and UPDATE is read here only where it
+/// begins a statement. BY, SET, VALUES and BETWEEN can be one too, and are not
+/// here: `SELECT by ISNULL` is a test in PG17, and `ORDER BY isnull` 42601.
 const BEFORE_EXPRESSION: &[Keyword] = &[
     Keyword::SELECT,
     Keyword::DISTINCT,
@@ -444,6 +445,8 @@ const BEFORE_EXPRESSION: &[Keyword] = &[
     Keyword::LIMIT,
     Keyword::OFFSET,
     Keyword::INTO,
+    Keyword::UPDATE,
+    Keyword::USING,
     Keyword::TABLE,
     Keyword::ONLY,
     Keyword::AS,
@@ -481,7 +484,7 @@ fn keep_words(written: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
     };
     let mut kept = Vec::with_capacity(written.len());
     // The token before this one that is no whitespace, and the word it is when it
-    // is one that no period makes a name.
+    // is one that its own place does not make a name.
     let mut before: Option<&Token> = None;
     let mut before_word = Keyword::NoKeyword;
     for (place, token) in written.iter().enumerate() {
@@ -535,8 +538,16 @@ fn keep_words(written: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
             _ => kept.push(token.clone()),
         }
         before_word = match word {
-            Some(word) if before != Some(&Token::Period) => word.keyword,
-            _ => Keyword::NoKeyword,
+            // `x.on` is a name, and so is an UPDATE that begins no statement.
+            Some(_) if before == Some(&Token::Period) => Keyword::NoKeyword,
+            Some(word)
+                if word.keyword == Keyword::UPDATE
+                    && !matches!(before, None | Some(Token::SemiColon)) =>
+            {
+                Keyword::NoKeyword
+            }
+            Some(word) => word.keyword,
+            None => Keyword::NoKeyword,
         };
         before = Some(&token.token);
     }
@@ -555,9 +566,17 @@ fn ends_limit(after: Option<&Token>) -> bool {
 }
 
 /// Whether an unquoted `ISNULL` between these tokens is the postfix operator:
-/// an expression ends before it, and it is not itself a name that goes on.
+/// an expression ends before it, and it is not itself a name that goes on (a
+/// call, an argument's name, a qualified name, or a type before its constant).
 fn is_postfix(before: Option<&Token>, before_word: Keyword, after: Option<&Token>) -> bool {
-    if let Some(Token::LParen | Token::RArrow | Token::Assignment | Token::Period) = after {
+    if let Some(
+        Token::LParen
+        | Token::RArrow
+        | Token::Assignment
+        | Token::Period
+        | Token::SingleQuotedString(_),
+    ) = after
+    {
         return false;
     }
     match before {

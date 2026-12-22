@@ -3862,7 +3862,19 @@ fn t_parse_words() {
     all_fail(
         &c,
         ("42704", "type \"isnull\" does not exist".to_owned()),
-        &["SELECT a::isnull FROM t"],
+        &[
+            "SELECT a::isnull FROM t",
+            "SELECT a FROM t ORDER BY isnull '1'",
+        ],
+    );
+    // 17.11 stops at the word; it is still the name the statement writes.
+    all_fail(
+        &c,
+        ("42P01", "relation \"isnull\" does not exist".to_owned()),
+        &[
+            "UPDATE isnull SET a = 1",
+            "DELETE FROM t USING isnull WHERE a = 1",
+        ],
     );
     all_fail(
         &c,
@@ -3882,6 +3894,10 @@ fn t_parse_words() {
         ),
         (
             "SELECT set ISNULL FROM (SELECT 1 AS set) x",
+            Expect::Outputs(&[("?column?", "boolean")]),
+        ),
+        (
+            "SELECT update ISNULL FROM (SELECT 1 AS update) x",
             Expect::Outputs(&[("?column?", "boolean")]),
         ),
         (
