@@ -17,6 +17,7 @@
 
 use std::any::TypeId;
 
+use sqlparser::ast::{Expr, UnaryOperator};
 use sqlparser::dialect::{BindPlaceholderStyle, Dialect, PostgreSqlDialect, Precedence};
 use sqlparser::keywords::Keyword;
 use sqlparser::parser::{Parser, ParserError};
@@ -151,10 +152,22 @@ const PG17_RESERVED: &[Keyword] = &[
     Keyword::WITH,
 ];
 
+/// How tightly a prefix `-` or `+` binds, for `Parser::parse_subexpr` (card
+/// C-2q, D-1): tighter than `^` and than AT and COLLATE, which are 100, 110 and
+/// 120 to the pin's PostgreSQL dialect, and looser than a subscript (130) and
+/// `::` (140), as `UMINUS` stands in PG17's gram.y. `Precedence` has no name for
+/// it. The pin reads COLLATE after an operand whatever the number is, so
+/// `-a COLLATE c` nests wrongly: the card that adds COLLATE returns here.
+const SIGN: u8 = 120;
+
 /// §1.3's dialect: the PostgreSQL dialect with the words PG17 reserves
-/// reserved for identifiers. It delegates every method the PostgreSQL
+/// reserved for identifiers, and with operators grouped by the levels of
+/// PG17's gram.y (card C-2q, D-1). It delegates every method the PostgreSQL
 /// dialect overrides and reports that dialect's type, so the parser's
-/// PostgreSQL paths apply; it changes only how a failed construct recovers.
+/// PostgreSQL paths apply; it changes how a failed construct recovers, how
+/// tightly the prefix operators, the match operators, `<=>` and `OPERATOR()`
+/// bind, and where BETWEEN's low bound ends. What the grammar does not let
+/// associate the parser still groups: the surface pass refuses it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PgDialect {
     /// The PostgreSQL dialect every other method goes to.
@@ -212,8 +225,75 @@ impl Dialect for PgDialect {
     fn is_custom_operator_part(&self, _ch: char) -> bool {
         self.inner.is_custom_operator_part(_ch)
     }
-    fn get_next_precedence(&self, _parser: &Parser) -> Option<Result<u8, ParserError>> {
-        self.inner.get_next_precedence(_parser)
+    /// The level of the operator ahead. PG17 has one level for every operator with
+    /// none of its own, between LIKE's and `+`'s; the pin puts the match operators
+    /// and `<=>` with the comparisons, and `OPERATOR()` with LIKE.
+    fn get_next_precedence(&self, parser: &Parser) -> Option<Result<u8, ParserError>> {
+        match &parser.peek_token_ref().token {
+            Token::Tilde
+            | Token::TildeAsterisk
+            | Token::ExclamationMarkTilde
+            | Token::ExclamationMarkTildeAsterisk
+            | Token::DoubleTilde
+            | Token::DoubleTildeAsterisk
+            | Token::ExclamationMarkDoubleTilde
+            | Token::ExclamationMarkDoubleTildeAsterisk
+            | Token::Spaceship => {}
+            token if is_word(Some(token), Keyword::OPERATOR) => {}
+            _ => return self.inner.get_next_precedence(parser),
+        }
+        // The pin parses what the parentheses of ANY, ALL and SOME hold with this same
+        // number, so at the level's own `b ~~ ANY (r || s)` would stop at the `||`. One
+        // above LIKE's stands to every other level as the level's own does: none lies
+        // between them.
+        let quantified = is_quantifier(&parser.peek_nth_token_ref(1).token);
+        Some(Ok(if quantified {
+            self.prec_value(Precedence::Like) + 1
+        } else {
+            self.prec_value(Precedence::PgOther)
+        }))
+    }
+    /// A prefix operator with its operand, taken by PG17's levels: a sign binds
+    /// tighter than `^`, NOT looser than every operator but AND and OR, and every
+    /// other one is of the level of the operators with none of their own.
+    fn parse_prefix(&self, parser: &mut Parser) -> Option<Result<Expr, ParserError>> {
+        let other = self.prec_value(Precedence::PgOther);
+        let (op, level) = match &parser.peek_token_ref().token {
+            Token::Minus => (UnaryOperator::Minus, SIGN),
+            Token::Plus => (UnaryOperator::Plus, SIGN),
+            Token::Tilde => (UnaryOperator::BitwiseNot, other),
+            Token::AtSign => (UnaryOperator::PGAbs, other),
+            Token::DoubleExclamationMark => (UnaryOperator::PGPrefixFactorial, other),
+            Token::PGSquareRoot => (UnaryOperator::PGSquareRoot, other),
+            Token::PGCubeRoot => (UnaryOperator::PGCubeRoot, other),
+            Token::Sharp => (UnaryOperator::Hash, other),
+            Token::AtDashAt => (UnaryOperator::AtDashAt, other),
+            Token::AtAt => (UnaryOperator::DoubleAt, other),
+            Token::QuestionMarkDash => (UnaryOperator::QuestionDash, other),
+            Token::QuestionPipe => (UnaryOperator::QuestionPipe, other),
+            token if is_word(Some(token), Keyword::NOT) => {
+                (UnaryOperator::Not, self.prec_value(Precedence::UnaryNot))
+            }
+            _ => return None,
+        };
+        parser.advance_token();
+        let before_exists = op == UnaryOperator::Not
+            && is_word(Some(&parser.peek_token_ref().token), Keyword::EXISTS);
+        let operand = if before_exists {
+            parse_after_not(parser, level)
+        } else {
+            parser.parse_subexpr(level)
+        };
+        Some(operand.map(|operand| Expr::UnaryOp {
+            op,
+            expr: Box::new(operand),
+        }))
+    }
+    /// BETWEEN's low bound is a `b_expr` of PG17's grammar: IS DISTINCT FROM, the
+    /// comparisons and every tighter operator, up to its AND. What else the pin takes
+    /// at these levels the surface pass refuses (card C-2q, D-4).
+    fn between_low_bound_precedence(&self) -> u8 {
+        self.prec_value(Precedence::Is) - 1
     }
     fn supports_filter_during_aggregation(&self) -> bool {
         self.inner.supports_filter_during_aggregation()
@@ -267,7 +347,8 @@ impl Dialect for PgDialect {
         self.inner.supports_tilde_like_match_operator()
     }
     fn supports_comparison_in_between_low_bound(&self) -> bool {
-        self.inner.supports_comparison_in_between_low_bound()
+        // The bound's own number takes them, in the levels' order.
+        false
     }
     fn supports_comment_on(&self) -> bool {
         self.inner.supports_comment_on()
@@ -368,6 +449,21 @@ impl Dialect for PgDialect {
     }
     fn supports_column_generic_options(&self) -> bool {
         self.inner.supports_column_generic_options()
+    }
+}
+
+/// The operand of a NOT that stands before EXISTS: `Parser::parse_subexpr`
+/// without the nesting level it counts, since the pin reads `NOT EXISTS` as one
+/// construct and counts none for the NOT (card C-2q, D-1). `EXISTS (…)` takes no
+/// subscript or field, so only the loop over the operators is left of it.
+fn parse_after_not(parser: &mut Parser, level: u8) -> Result<Expr, ParserError> {
+    let mut operand = parser.parse_prefix()?;
+    loop {
+        let next = parser.get_next_precedence()?;
+        if next <= level || parser.peek_token_ref().token == Token::Period {
+            return Ok(operand);
+        }
+        operand = parser.parse_infix(operand, next)?;
     }
 }
 
@@ -472,8 +568,12 @@ const AFTER_LIMIT: &[Keyword] = &[
 /// precision or after fields, which the pin reads as a type and drops, is a cast
 /// or a plain name ([`qualified_interval`]). Only unquoted words change, in any
 /// case; whitespace and comments are skipped between neighbours, and a word
-/// after a period is a name whatever it spells. One pass: each run of
-/// whitespace is read again a fixed number of times at most.
+/// after a period is a name whatever it spells. The parentheses of a query after
+/// an operator and ANY, ALL or SOME are written twice (card C-2q, D-2): the pin
+/// parses an expression that begins with the query there, so that what follows
+/// its `)` would go inside; within a second pair the expression ends with the
+/// query. One pass: each run of whitespace is read again a fixed number of times
+/// at most.
 fn keep_words(written: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
     // The next token from `from` on that is no whitespace, with its place.
     let next = |from: usize| {
@@ -491,6 +591,10 @@ fn keep_words(written: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
     let mut before_word = Keyword::NoKeyword;
     // The place of the constant of an INTERVAL written as a cast.
     let mut cast_constant = None;
+    // Whether the token before this one is an ANY, ALL or SOME after an operator, and
+    // for each open parenthesis whether it was written twice.
+    let mut quantifies = false;
+    let mut doubled: Vec<bool> = Vec::new();
     for (place, token) in written.iter().enumerate() {
         let spelled = |keyword: &str| TokenWithSpan {
             token: Token::make_keyword(keyword),
@@ -564,8 +668,29 @@ fn keep_words(written: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
                 kept.push(spelled("IS"));
                 kept.push(spelled("NULL"));
             }
+            None if token.token == Token::LParen => {
+                let query = after.is_some_and(|(_, token)| {
+                    is_word(Some(token), Keyword::SELECT) || is_word(Some(token), Keyword::WITH)
+                });
+                kept.push(token.clone());
+                if quantifies && query {
+                    kept.push(token.clone());
+                }
+                doubled.push(quantifies && query);
+            }
+            None if token.token == Token::RParen => {
+                kept.push(token.clone());
+                if doubled.pop() == Some(true) {
+                    kept.push(token.clone());
+                }
+            }
             _ => kept.push(token.clone()),
         }
+        // The depth rule's operator words (AND, UNION, LIKE …) take no quantifier.
+        quantifies = is_quantifier(&token.token)
+            && before.is_some_and(|operator| {
+                kind(operator) == Kind::Operator && !matches!(operator, Token::Word(_))
+            });
         before_word = match word {
             // `x.on` is a name, and so is an UPDATE that begins no statement.
             Some(_) if before == Some(&Token::Period) => Keyword::NoKeyword,
@@ -966,6 +1091,13 @@ impl StagedForm {
 
 fn is_word(token: Option<&Token>, keyword: Keyword) -> bool {
     matches!(token, Some(Token::Word(w)) if w.quote_style.is_none() && w.keyword == keyword)
+}
+
+/// Whether a token is one of the words that quantify an operator.
+fn is_quantifier(token: &Token) -> bool {
+    [Keyword::ANY, Keyword::ALL, Keyword::SOME]
+        .iter()
+        .any(|&keyword| is_word(Some(token), keyword))
 }
 
 fn is_identifier(token: Option<&Token>) -> bool {
