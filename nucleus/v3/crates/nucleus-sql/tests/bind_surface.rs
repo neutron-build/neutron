@@ -5929,14 +5929,6 @@ fn t_aggregate_level() {
     // one of the ORDER BY's own is, through a subquery too.
     all_fail(
         &c,
-        (
-            "0A000",
-            "invalid UNION/INTERSECT/EXCEPT ORDER BY clause".to_owned(),
-        ),
-        &["SELECT (SELECT 1 AS x UNION SELECT 1 ORDER BY sum(x + count(t.a))) FROM t"],
-    );
-    all_fail(
-        &c,
         not_in("WHERE"),
         &["SELECT 1 FROM t WHERE 1 = (SELECT 1 AS x UNION SELECT 1 ORDER BY sum(x + count(t.a)))"],
     );
@@ -5973,6 +5965,10 @@ fn t_aggregate_level() {
     for (sql, code) in [
         (
             "SELECT (SELECT 1 UNION SELECT 1 ORDER BY sum(t.a)) FROM t",
+            "0A000",
+        ),
+        (
+            "SELECT (SELECT 1 AS x UNION SELECT 1 ORDER BY sum(x + count(t.a))) FROM t",
             "0A000",
         ),
         (
