@@ -3613,3 +3613,282 @@ fn t_surface_dropped() {
         &["SELECT coalesce()", "SELECT greatest()", "SELECT least()"],
     );
 }
+
+/// `t_parse_words`: a word the pin reads and leaves out of its tree is bound as
+/// PG 17.11 binds it, or refused (card C-2o, D-3; PG 17.11, observed).
+#[test]
+fn t_parse_words() {
+    let c = MemCatalog::new();
+    // END after a complete statement: the rest of the string is not dropped.
+    all_fail(
+        &c,
+        near("END"),
+        &[
+            "DELETE FROM t END WHERE a = 1",
+            "DELETE FROM t WHERE a = 1 END",
+            "UPDATE t SET a = 1 END WHERE a = 2",
+            "SELECT a FROM t END; DELETE FROM t",
+            "SELECT a FROM t END-EXEC",
+            "INSERT INTO u VALUES (1, 'x') END ON CONFLICT DO NOTHING",
+        ],
+    );
+    all_fail(&c, near("end"), &["SELECT a FROM t end"]);
+    all_fail(
+        &c,
+        ("0A000", "not supported yet: COMMIT".to_owned()),
+        &["END"],
+    );
+    for (sql, expected) in [
+        (
+            "SELECT a FROM t \"end\"",
+            Expect::Outputs(&[("a", "integer")]),
+        ),
+        ("SELECT 1; END", Expect::Outputs(&[("?column?", "integer")])),
+        (
+            "SELECT CASE WHEN true THEN 1 END",
+            Expect::Outputs(&[("case", "integer")]),
+        ),
+    ] {
+        run(&c, "postgres", DEFAULT_PATH, sql, expected);
+    }
+    // LIMIT ALL is a limit, a null one.
+    for (sql, expected) in [
+        (
+            "SELECT a FROM t LIMIT ALL",
+            Expect::Outputs(&[("a", "integer")]),
+        ),
+        (
+            "SELECT a FROM t limit all",
+            Expect::Outputs(&[("a", "integer")]),
+        ),
+        (
+            "SELECT a FROM t LIMIT /* x */ ALL",
+            Expect::Outputs(&[("a", "integer")]),
+        ),
+        (
+            "SELECT a FROM t LIMIT ALL OFFSET 1",
+            Expect::Outputs(&[("a", "integer")]),
+        ),
+        (
+            "SELECT a FROM t OFFSET 1 LIMIT ALL",
+            Expect::Outputs(&[("a", "integer")]),
+        ),
+        (
+            "SELECT a FROM t LIMIT ALL FOR UPDATE",
+            Expect::Outputs(&[("a", "integer")]),
+        ),
+        (
+            "SELECT a FROM t FOR UPDATE LIMIT ALL",
+            Expect::Outputs(&[("a", "integer")]),
+        ),
+        (
+            "(SELECT a FROM t LIMIT ALL) OFFSET 1",
+            Expect::Outputs(&[("a", "integer")]),
+        ),
+        (
+            "(SELECT a FROM t OFFSET 1) LIMIT ALL",
+            Expect::Outputs(&[("a", "integer")]),
+        ),
+    ] {
+        run(&c, "postgres", DEFAULT_PATH, sql, expected);
+    }
+    all_fail(
+        &c,
+        ("42601", "multiple LIMIT clauses not allowed".to_owned()),
+        &[
+            "(SELECT a FROM t LIMIT 1) LIMIT ALL",
+            "(SELECT a FROM t LIMIT ALL) LIMIT 1",
+            "(SELECT a FROM t LIMIT ALL) FETCH FIRST ROW ONLY",
+            "(SELECT a FROM t FETCH FIRST ROW ONLY) LIMIT ALL",
+        ],
+    );
+    all_fail(
+        &c,
+        (
+            "42601",
+            "syntax error: LIMIT and FETCH in one query".to_owned(),
+        ),
+        &[
+            "SELECT a FROM t LIMIT ALL FETCH FIRST ROW ONLY",
+            "SELECT a FROM t FETCH FIRST ROW ONLY LIMIT ALL",
+        ],
+    );
+    all_fail(
+        &c,
+        ("0A000", "not supported yet: LIMIT in DELETE".to_owned()),
+        &[
+            "DELETE FROM t LIMIT ALL",
+            "DELETE FROM t WHERE a = 1 LIMIT ALL",
+        ],
+    );
+    // 42601 with the parser's own text.
+    for sql in [
+        "SELECT a FROM t LIMIT ALL FOR UPDATE LIMIT 1",
+        "SELECT a FROM t LIMIT ALL + 1",
+        "SELECT a FROM t LIMIT ALL ALL",
+        "SELECT count(*) FILTER > 1 FROM t",
+        "SELECT (count(*) FILTER ( ) FROM t",
+        "SELECT a FROM t GROUP BY a HAVING count(*) FILTER > 1",
+        "SELECT a FROM t isnull",
+        "SELECT a AS isnull FROM t ORDER BY isnull",
+    ] {
+        let error = support::bind(&c, "postgres", DEFAULT_PATH, sql).expect_err(sql);
+        assert_eq!(support::parts(&error).0, "42601", "{sql}");
+    }
+    all_fail(
+        &c,
+        ("42703", "column \"all\" does not exist".to_owned()),
+        &["SELECT a FROM t LIMIT \"all\""],
+    );
+    // LOCAL after INSERT or INTO is a name.
+    all_fail(
+        &c,
+        ("42P01", "relation \"local\" does not exist".to_owned()),
+        &[
+            "INSERT INTO local (a) VALUES (1)",
+            "INSERT INTO LOCAL VALUES (1)",
+            "INSERT INTO LOCAL SELECT 1",
+            "INSERT INTO LOCAL DEFAULT VALUES",
+        ],
+    );
+    all_fail(
+        &c,
+        ("42P01", "relation \"local.t\" does not exist".to_owned()),
+        &["INSERT INTO local.t VALUES (1)"],
+    );
+    all_fail(
+        &c,
+        (
+            "0A000",
+            "not supported yet: table aliases in INSERT".to_owned(),
+        ),
+        &[
+            "INSERT INTO LOCAL t VALUES (1)",
+            "INSERT LOCAL t VALUES (1)",
+        ],
+    );
+    // FILTER is a word of the grammar only before `(` and WHERE.
+    all_fail(
+        &c,
+        ("0A000", "not supported yet: FILTER".to_owned()),
+        &["SELECT count(*) FILTER /* x */ ( WHERE true) FROM t"],
+    );
+    for (sql, expected) in [
+        (
+            "SELECT filter.a FROM t filter",
+            Expect::Outputs(&[("a", "integer")]),
+        ),
+        (
+            "SELECT a AS filter FROM t",
+            Expect::Outputs(&[("filter", "integer")]),
+        ),
+        (
+            "SELECT \"count\"(*) \"filter\" FROM t",
+            Expect::Outputs(&[("filter", "bigint")]),
+        ),
+    ] {
+        run(&c, "postgres", DEFAULT_PATH, sql, expected);
+    }
+    // A postfix ISNULL is IS NULL.
+    for (sql, expected) in [
+        (
+            "SELECT a ISNULL FROM t",
+            Expect::Outputs(&[("?column?", "boolean")]),
+        ),
+        (
+            "SELECT a isnull FROM t",
+            Expect::Outputs(&[("?column?", "boolean")]),
+        ),
+        (
+            "SELECT a ISNULL IS NULL FROM t",
+            Expect::Outputs(&[("?column?", "boolean")]),
+        ),
+        (
+            "SELECT a + 1 ISNULL FROM t",
+            Expect::Outputs(&[("?column?", "boolean")]),
+        ),
+        (
+            "SELECT NOT a ISNULL FROM t",
+            Expect::Outputs(&[("?column?", "boolean")]),
+        ),
+        (
+            "SELECT a = 1 ISNULL FROM t",
+            Expect::Outputs(&[("?column?", "boolean")]),
+        ),
+        (
+            "SELECT (a ISNULL) FROM t",
+            Expect::Outputs(&[("?column?", "boolean")]),
+        ),
+        (
+            "SELECT a ISNULL ISNULL FROM t",
+            Expect::Outputs(&[("?column?", "boolean")]),
+        ),
+        (
+            "SELECT 1 FROM t WHERE a ISNULL AND b ISNULL",
+            Expect::Outputs(&[("?column?", "integer")]),
+        ),
+        (
+            "SELECT a ISNULL AS x FROM t",
+            Expect::Outputs(&[("x", "boolean")]),
+        ),
+    ] {
+        run(&c, "postgres", DEFAULT_PATH, sql, expected);
+    }
+    // A name, and never an operator.
+    for (sql, expected) in [
+        (
+            "SELECT a \"isnull\" FROM t",
+            Expect::Outputs(&[("isnull", "integer")]),
+        ),
+        (
+            "SELECT a AS isnull FROM t",
+            Expect::Outputs(&[("isnull", "integer")]),
+        ),
+    ] {
+        run(&c, "postgres", DEFAULT_PATH, sql, expected);
+    }
+    run(
+        &c,
+        "postgres",
+        DEFAULT_PATH,
+        "SELECT isnull(a) FROM t",
+        Expect::Err(
+            "42883",
+            "function isnull(integer) does not exist",
+            "",
+            NO_FUNCTION,
+        ),
+    );
+    all_fail(
+        &c,
+        ("42704", "type \"isnull\" does not exist".to_owned()),
+        &["SELECT a::isnull FROM t"],
+    );
+    all_fail(
+        &c,
+        ("42703", "column t.isnull does not exist".to_owned()),
+        &["SELECT t.isnull FROM t"],
+    );
+    // A column may have the name of a word the rules read: after a period any word, and
+    // without one a word PG17 does not reserve.
+    for (sql, expected) in [
+        (
+            "SELECT x.on ISNULL FROM (SELECT 1 AS on) x",
+            Expect::Outputs(&[("?column?", "boolean")]),
+        ),
+        (
+            "SELECT by ISNULL FROM (SELECT 1 AS by) x",
+            Expect::Outputs(&[("?column?", "boolean")]),
+        ),
+        (
+            "SELECT set ISNULL FROM (SELECT 1 AS set) x",
+            Expect::Outputs(&[("?column?", "boolean")]),
+        ),
+        (
+            "SELECT (SELECT x.limit all) FROM (SELECT 1 AS limit) x",
+            Expect::Outputs(&[("all", "integer")]),
+        ),
+    ] {
+        run(&c, "postgres", DEFAULT_PATH, sql, expected);
+    }
+}
