@@ -479,17 +479,19 @@ fn t_bind_names() {
         "SELECT a AS b FROM t ORDER BY b",
     )
     .unwrap();
-    let key = &s.query.as_ref().unwrap().order_by[0].expr;
-    assert!(
-        matches!(
-            &key.head,
-            Head::Column {
-                attno: 1,
-                clause: nucleus_sql::Clause::OrderBy,
-                ..
-            }
-        ),
-        "{key:?}"
+    // The key is the select item itself (card C-2m, D-2; verdict C-2i, Q6): one
+    // binding, the select list's, and none in `Clause::OrderBy`.
+    let key = &s.query.as_ref().unwrap().order_by[0].key;
+    assert_eq!(
+        key,
+        &nucleus_sql::OrderKey::SelectItem {
+            item: 0,
+            ty: nucleus_sql::PgType::bare(nucleus_sql::types::INT4),
+        }
+    );
+    assert_eq!(
+        s.column_refs(),
+        vec![(0, 1, "a".to_owned(), nucleus_sql::Clause::SelectList)]
     );
     let s = bind(
         &c,
@@ -1200,4 +1202,106 @@ fn t_bind_names() {
             ("u2".to_owned(), 2, "d".to_owned())
         ]
     );
+}
+
+/// `t_order_positions` (card C-2m; §2.6): an integer of ORDER BY or GROUP BY
+/// is an output column, a wildcard's columns counted (verdict C-2i, follow-up
+/// C-2i-F4). At the card's base a position counted the select list as written,
+/// so each statement below with a wildcard was 42P10, or read another column.
+#[test]
+fn t_order_positions() {
+    const I: &str = "integer";
+    let c = MemCatalog::new();
+    for (sql, expected) in [
+        // 17.11: `~/.cache/nv3-review/regate2-C-2i/pg/g3.out` W1, whose plan
+        // sorts by `b`, W2, W3 and D1; `g2.out` W1 and W4.
+        (
+            "SELECT *, a AS x FROM t ORDER BY 2",
+            Expect::Outputs(&[("a", I), ("b", "text"), ("c", "bigint"), ("x", I)]),
+        ),
+        (
+            "SELECT *, -a AS x FROM t ORDER BY 4",
+            Expect::Outputs(&[("a", I), ("b", "text"), ("c", "bigint"), ("x", I)]),
+        ),
+        (
+            "SELECT * FROM t ORDER BY 2",
+            Expect::Outputs(&[("a", I), ("b", "text"), ("c", "bigint")]),
+        ),
+        (
+            "SELECT DISTINCT *, a AS x FROM t ORDER BY 2",
+            Expect::Outputs(&[("a", I), ("b", "text"), ("c", "bigint"), ("x", I)]),
+        ),
+        (
+            "SELECT *, (SELECT a FROM u LIMIT 1) AS x FROM t ORDER BY 2",
+            Expect::Outputs(&[("a", I), ("b", "text"), ("c", "bigint"), ("x", I)]),
+        ),
+        (
+            "SELECT *, 1 AS z FROM t ORDER BY 5",
+            Expect::Err("42P10", "ORDER BY position 5 is not in select list", "", ""),
+        ),
+        // `~/.cache/nv3-review/c2i-escalate/E2.md` O9 and O10.
+        (
+            "SELECT DISTINCT (SELECT a FROM u LIMIT 1) FROM t ORDER BY 1",
+            Expect::Outputs(&[("a", I)]),
+        ),
+        (
+            "SELECT (SELECT a FROM u LIMIT 1) FROM t ORDER BY 2",
+            Expect::Err("42P10", "ORDER BY position 2 is not in select list", "", ""),
+        ),
+        // `g3.out` G1 and G2; `g2.out` X03 and X01.
+        (
+            "SELECT t.*, a AS x FROM t GROUP BY 1, 2, 3",
+            Expect::Outputs(&[("a", I), ("b", "text"), ("c", "bigint"), ("x", I)]),
+        ),
+        (
+            "SELECT u.*, count(*) FROM u GROUP BY 1, 2",
+            Expect::Outputs(&[("a", I), ("d", "text"), ("count", "bigint")]),
+        ),
+        (
+            "SELECT *, 1 FROM t GROUP BY a, b, c, 4",
+            Expect::Outputs(&[("a", I), ("b", "text"), ("c", "bigint"), ("?column?", I)]),
+        ),
+        (
+            "SELECT * FROM t GROUP BY 1",
+            Expect::Err(
+                "42803",
+                "column \"t.b\" must appear in the GROUP BY clause or be used in an aggregate function",
+                "",
+                "",
+            ),
+        ),
+        // `~/.cache/nv3-review/C-2m-probes/q1.out` @@12 and @@6: a wildcard's
+        // own fault comes before the group clause's.
+        (
+            "SELECT * FROM t GROUP BY 1, 2",
+            Expect::Err(
+                "42803",
+                "column \"t.c\" must appear in the GROUP BY clause or be used in an aggregate function",
+                "",
+                "",
+            ),
+        ),
+        // By the rule, 17.11 not asked (UNMEASURED): the target list's own
+        // faults come from left to right, a wildcard's among them, as at the
+        // card's base.
+        (
+            "SELECT zz, q.* FROM t",
+            Expect::Err("42703", "column \"zz\" does not exist", "", ""),
+        ),
+        (
+            "SELECT q.*, zz FROM t",
+            Expect::Err("42P01", "missing FROM-clause entry for table \"q\"", "", ""),
+        ),
+        (
+            "SELECT zz.* FROM t GROUP BY 1",
+            Expect::Err(
+                "42P01",
+                "missing FROM-clause entry for table \"zz\"",
+                "",
+                "",
+            ),
+        ),
+    ] {
+        run(&c, "postgres", DEFAULT_PATH, sql, expected);
+    }
 }

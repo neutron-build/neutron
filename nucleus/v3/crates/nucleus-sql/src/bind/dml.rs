@@ -574,10 +574,14 @@ impl Binder<'_> {
     }
 
     /// The statement: every parameter determined (§3.3), and what §1.1 lists.
+    /// The lowest number from 1 that no parameter was given or written with,
+    /// or whose type is still undetermined, is 42P18; the list of types is
+    /// made once there is none, so its length is the number of parameters met
+    /// (card C-2m, D-4).
     fn finish_statement(self, parts: StatementParts) -> Result<BoundStatement, BindError> {
-        for (index, oid) in self.param_types.iter().enumerate() {
-            if *oid == 0 {
-                return Err(BindError::UndeterminedParameter(index + 1));
+        for (expected, (index, oid)) in (1..).zip(&self.param_types) {
+            if *index != expected || *oid == 0 {
+                return Err(BindError::UndeterminedParameter(expected));
             }
         }
         Ok(BoundStatement {
@@ -590,7 +594,7 @@ impl Binder<'_> {
             insert: parts.insert,
             update: parts.update,
             delete: parts.delete,
-            param_types: self.param_types,
+            param_types: self.param_types.into_values().collect(),
             notices: self.notices,
             effective_path: self.path,
             catalog_version: self.input.catalog.version(),

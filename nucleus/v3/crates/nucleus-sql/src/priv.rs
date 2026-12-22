@@ -38,7 +38,7 @@ use crate::catalog::{AccessMethod, Catalog, CatalogId, FuncRef, Object, Privileg
 use crate::error::BindError;
 use crate::statement::{
     Assignment, BoundQuery, BoundSelect, BoundStatement, CastMethod, ConflictAction, Expr,
-    GroupKey, Head, Join, OpHead, Quantifier, RteKind, SelectRoot, SetExpr, SetOperator,
+    GroupKey, Head, Join, OpHead, OrderKey, Quantifier, RteKind, SelectRoot, SetExpr, SetOperator,
     StatementKind, UsingCopy, for_each_select_root, push_query_roots,
 };
 use crate::types;
@@ -410,8 +410,12 @@ impl Walk<'_> {
             ..Place::default()
         };
         for key in &query.order_by {
-            let level = select.or_else(|| output_ref_level(&key.expr));
-            roots.push((&key.expr, Place { level, ..over }));
+            // A reference to a select item was visited as that item (card C-2m).
+            let OrderKey::Expr(expr) = &key.key else {
+                continue;
+            };
+            let level = select.or_else(|| output_ref_level(expr));
+            roots.push((expr, Place { level, ..over }));
         }
         for expr in query.limit.iter().chain(query.offset.iter()) {
             let level = select.or_else(|| output_ref_level(expr));
@@ -1313,10 +1317,14 @@ fn collect_query_roots<'a>(
         ..Place::default()
     };
     for key in &query.order_by {
+        // A reference to a select item was visited as that item (card C-2m).
+        let OrderKey::Expr(expr) = &key.key else {
+            continue;
+        };
         roots.push((
-            &key.expr,
+            expr,
             Place {
-                level: over.level.or_else(|| output_ref_level(&key.expr)),
+                level: over.level.or_else(|| output_ref_level(expr)),
                 ..over
             },
         ));
@@ -1554,7 +1562,9 @@ fn comparison_join_columns(join: &Join, compared: &mut HashSet<usize>) {
 
 /// The function a node calls (rule g): a function call's, an operator's
 /// implementing function, a cast's when its row has one, and a length
-/// coercion's. NULLIF and `IN (subquery)` go through the `=` operator.
+/// coercion's. NULLIF and `IN (subquery)` go through the `=` operator. A later
+/// use of an operand calls nothing: the operand's first use, met before it,
+/// holds the calls (card C-2m).
 fn called_function(head: &Head) -> Option<&FuncRef> {
     match head {
         Head::Func(call) => Some(&call.function),
@@ -1567,6 +1577,7 @@ fn called_function(head: &Head) -> Option<&FuncRef> {
         Head::Column { .. }
         | Head::Const { .. }
         | Head::Param { .. }
+        | Head::Operand
         | Head::Default
         | Head::And
         | Head::Or

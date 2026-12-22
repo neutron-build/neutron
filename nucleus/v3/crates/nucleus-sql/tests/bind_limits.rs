@@ -496,3 +496,173 @@ fn t_bind_limits() {
         .unwrap();
     assert_eq!(format!("{ours:?}"), format!("{theirs:?}"));
 }
+
+/// `1 AS c1, …, n AS cn`, the select list `L(n)` of card C-2m's rows.
+fn list(n: usize) -> String {
+    (1..=n)
+        .map(|i| format!("{i} AS c{i}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// `t_target_list_limit` (card C-2m, D-5; verdict C-2k, follow-up C-2k-F2): a
+/// query's target list, its sort and group keys that are no select item
+/// counted, has at most 1,664 entries, and a longer one is 54011 where 17.11
+/// raises it: after every fault of the query's own, before the query around
+/// it goes on. 17.11: `~/.cache/nv3-review/gate-C-2k/pg/s6.out` @@0 to @@2;
+/// `~/.cache/nv3-review/C-2m-probes/` `q1.out`, `q2.out`, `q3.out`.
+#[test]
+fn t_target_list_limit() {
+    /// What a row expects: a number of output columns, the limit's refusal,
+    /// or a fault of the query's own that comes first.
+    #[derive(Debug, Clone, Copy)]
+    enum Want {
+        Columns(usize),
+        Refused,
+        NoColumn,
+        /// 42P01: the locking clause names no FROM item.
+        NoLock,
+    }
+    use Want::{Columns, NoColumn, NoLock, Refused};
+    let c = MemCatalog::new();
+    let (l1663, l1664, l1665) = (list(1663), list(1664), list(1665));
+    let l65537 = list(65537);
+    let numbers = |n: usize| {
+        (1..=n)
+            .map(|i| i.to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let (v1664, v1665) = (numbers(1664), numbers(1665));
+    let distinct_keys = (1..=3)
+        .map(|i| format!("a + {i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let rows: Vec<(String, Want)> = vec![
+        // The select list alone.
+        (format!("SELECT c1 FROM (SELECT {l1664}) s"), Columns(1)),
+        (format!("SELECT c1 FROM (SELECT {l1665}) s"), Refused),
+        // Bound at the card's base, reading the first column.
+        (format!("SELECT c65537 FROM (SELECT {l65537}) s"), Refused),
+        (format!("SELECT {l1664}"), Columns(1664)),
+        (format!("SELECT {l1665}"), Refused),
+        (format!("SELECT * FROM (SELECT {l1665}) s"), Refused),
+        (
+            format!("SELECT s.*, 1 AS z FROM (SELECT {l1664}) s"),
+            Refused,
+        ),
+        (format!("VALUES ({v1665})"), Refused),
+        (format!("SELECT EXISTS (SELECT {l1665})"), Refused),
+        (
+            format!("SELECT 1 UNION ALL (SELECT {l1664} FROM t ORDER BY a)"),
+            Refused,
+        ),
+        (format!("INSERT INTO t(a) SELECT {l1665}"), Refused),
+        // Its keys: an expression that is no select item is an entry, once.
+        (format!("SELECT {l1664} FROM t ORDER BY a"), Refused),
+        (format!("SELECT {l1664} FROM t GROUP BY a"), Refused),
+        (format!("SELECT {l1664} FROM t ORDER BY 1"), Columns(1664)),
+        (format!("SELECT {l1664} FROM t GROUP BY 1"), Columns(1664)),
+        (
+            format!("SELECT {l1663} FROM t ORDER BY a, a"),
+            Columns(1663),
+        ),
+        (
+            format!("SELECT {l1663} FROM t GROUP BY a ORDER BY a"),
+            Columns(1663),
+        ),
+        (format!("SELECT {l1663} FROM t GROUP BY a, b"), Refused),
+        (
+            format!("SELECT {l1663}, a AS z FROM t ORDER BY a"),
+            Columns(1664),
+        ),
+        (
+            format!("SELECT {l1663}, a AS z FROM t GROUP BY a"),
+            Columns(1664),
+        ),
+        // When: after the query's own faults, before what is bound later.
+        (format!("SELECT zz FROM (SELECT {l1665}) s"), Refused),
+        (
+            format!("(SELECT {l1664} FROM t ORDER BY a) UNION ALL SELECT zz"),
+            Refused,
+        ),
+        (format!("SELECT $2::int4, {l1665}"), Refused),
+        (
+            format!("SELECT zz, (SELECT 1 FROM (SELECT {l1665}) s) FROM t"),
+            NoColumn,
+        ),
+        (format!("SELECT {l1665} FROM t WHERE zz = 1"), NoColumn),
+        (
+            format!("SELECT {l1664} FROM t ORDER BY a LIMIT zz"),
+            NoColumn,
+        ),
+        (
+            format!("SELECT zz UNION ALL (SELECT {l1664} FROM t ORDER BY a)"),
+            NoColumn,
+        ),
+        (
+            format!("SELECT {l1663}, a AS z FROM t GROUP BY a HAVING zz"),
+            NoColumn,
+        ),
+        (
+            format!("SELECT {l1664} FROM t ORDER BY a FOR UPDATE OF nope"),
+            NoLock,
+        ),
+        // The two arms' own limit, and a set operation's position.
+        (format!("SELECT {l1665} UNION ALL SELECT {l1665}"), Refused),
+        (
+            format!("SELECT {l1664} UNION ALL SELECT {l1664} ORDER BY 1"),
+            Columns(1664),
+        ),
+        // RETURNING has no limit at binding (D-5).
+        (
+            format!("INSERT INTO t(a) VALUES (1) RETURNING {l1665}"),
+            Columns(1665),
+        ),
+        // The rows from here on are UNMEASURED: 17.11 was not asked, and each
+        // is D-5's rule. An arm that is a bare SELECT is checked before the
+        // next arm is bound, the last before the arms' widths are compared.
+        (format!("SELECT {l1665} UNION ALL SELECT zz"), Refused),
+        (format!("SELECT 1 UNION ALL SELECT {l1665}"), Refused),
+        // A VALUES list's own columns are its entries; another key is one more.
+        (format!("VALUES ({v1664})"), Columns(1664)),
+        (format!("VALUES ({v1664}) ORDER BY column1"), Columns(1664)),
+        (format!("VALUES ({v1664}) ORDER BY column1 + 1"), Refused),
+        // What is written over a query's parentheses is that query's.
+        (
+            format!("(SELECT {l1664} FROM t ORDER BY a) LIMIT zz"),
+            NoColumn,
+        ),
+        (format!("(SELECT {l1664} FROM t) ORDER BY a"), Refused),
+        (
+            format!("(SELECT {l1664} FROM t) ORDER BY 1 LIMIT 1"),
+            Columns(1664),
+        ),
+        (
+            format!("SELECT {l1663} FROM t ORDER BY {distinct_keys}"),
+            Refused,
+        ),
+    ];
+    for (sql, want) in rows {
+        let label = format!(
+            "{} … {} ({} bytes)",
+            &sql[..sql.len().min(40)],
+            &sql[sql.len() - sql.len().min(60)..],
+            sql.len()
+        );
+        let found = bind_on(&c, 16 * MIB, &sql);
+        let error = |code: &str, message: &str| {
+            Err((code.to_owned(), message.to_owned(), None::<String>, None))
+        };
+        let expected = match want {
+            Columns(count) => Ok(count),
+            Refused => error("54011", "target lists can have at most 1664 entries"),
+            NoColumn => error("42703", "column \"zz\" does not exist"),
+            NoLock => error(
+                "42P01",
+                "relation \"nope\" in FOR UPDATE clause not found in FROM clause",
+            ),
+        };
+        assert_eq!(found, expected, "{label}");
+    }
+}

@@ -25,6 +25,8 @@ pub mod name;
 pub mod query;
 pub mod resolve;
 
+use std::collections::BTreeMap;
+
 use sqlparser::ast::{ObjectName, Statement};
 
 use crate::catalog::{Catalog, PgType, SchemaId, TypeRow};
@@ -33,6 +35,10 @@ use crate::statement::{BoundStatement, Clause, OutputColumn, Rte, RteColumn, Rte
 use crate::types;
 
 pub use name::effective_path;
+
+/// The most entries a query's target list has: PG17's
+/// `MaxTupleAttributeNumber` (card C-2m, D-5).
+pub(crate) const MAX_TARGET_LIST: usize = 1664;
 
 /// What a session gives the binder (docs/C-2-binder.md §1.1): its current
 /// role, current database, `search_path` setting and catalog snapshot, and,
@@ -204,8 +210,10 @@ pub(crate) struct Binder<'a> {
     pub(crate) input: &'a BindInput<'a>,
     /// The effective search path (§2.3).
     pub(crate) path: Vec<SchemaId>,
-    /// The resolved types of `$1` … `$n`; 0 while undetermined.
-    pub(crate) param_types: Vec<u32>,
+    /// The type of each parameter given or written so far, by its number from
+    /// 1; 0 while undetermined. A map, so that no parameter's number sizes
+    /// anything (card C-2m, D-4).
+    pub(crate) param_types: BTreeMap<usize, u32>,
     /// The NOTICEs and WARNINGs so far.
     pub(crate) notices: Vec<Notice>,
     /// The range table.
@@ -289,7 +297,8 @@ pub(crate) fn not_supported(form: impl Into<String>) -> BindError {
 pub fn bind(statement: &Statement, input: &BindInput<'_>) -> Result<BoundStatement, BindError> {
     crate::surface::check(statement)?;
     let path = effective_path(input);
-    let given: Vec<u32> = input.param_types.to_vec();
+    // Every type the client gave, one left unspecified (0) included.
+    let given: BTreeMap<usize, u32> = (1..).zip(input.param_types.iter().copied()).collect();
     let binder = Binder {
         cat: input.catalog,
         input,
@@ -441,23 +450,19 @@ impl<'a> Binder<'a> {
 
     /// Give a parameter its type: the first type it is coerced to (§3.3).
     pub(crate) fn set_param_type(&mut self, index: usize, oid: u32) {
-        if self.param_types.len() < index {
-            self.param_types.resize(index, 0);
-        }
-        self.param_types[index - 1] = oid;
+        self.param_types.insert(index, oid);
     }
 
-    /// Count parameter `$index` as written: the list of parameter types
-    /// reaches it, 0 while undetermined (§3.3).
+    /// Count parameter `$index` as written: it has an entry, 0 while
+    /// undetermined (§3.3; one entry whatever its number, card C-2m).
     pub(crate) fn note_param(&mut self, index: usize) {
-        if self.param_types.len() < index {
-            self.param_types.resize(index, 0);
-        }
+        self.param_types.entry(index).or_insert(0);
     }
 
-    /// The type a parameter has so far: 0 while undetermined (§3.3).
+    /// The type a parameter has so far: 0 while undetermined, or not yet
+    /// written (§3.3; card C-2m).
     pub(crate) fn param_type(&self, index: usize) -> u32 {
-        self.param_types.get(index - 1).copied().unwrap_or(0)
+        self.param_types.get(&index).copied().unwrap_or(0)
     }
 
     /// The type a name points to (§2.2), or `None`: §3.5's step 3 asks

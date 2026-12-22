@@ -1589,11 +1589,11 @@ fn t_bind_surface() {
         assert_eq!(query.order_by.len(), 1, "e72: one sort key");
         assert!(
             !matches!(
-                query.order_by[0].expr.head,
+                order_expr(&query.order_by[0].key).head,
                 nucleus_sql::Head::Column { .. }
             ),
             "e72: the key is an expression, found {:?}",
-            query.order_by[0].expr.head
+            order_expr(&query.order_by[0].key).head
         );
     }
     // NIT-5's USAGE pair (17.11, `g2e2.out` U1): as `r1`, which holds no USAGE
@@ -1679,11 +1679,11 @@ fn t_bind_surface() {
         assert!(query.order_by[0].desc, "F03: descending");
         assert!(
             !matches!(
-                query.order_by[0].expr.head,
+                order_expr(&query.order_by[0].key).head,
                 nucleus_sql::Head::Column { .. }
             ),
             "F03: the key is an expression, found {:?}",
-            query.order_by[0].expr.head
+            order_expr(&query.order_by[0].key).head
         );
         assert!(query.limit.is_some(), "F03: the limit");
         // F08: the OFFSET bound.
@@ -1829,11 +1829,11 @@ fn t_bind_surface() {
         assert_eq!(keys.len(), 1, "{sql}: one sort key");
         assert!(
             matches!(
-                &keys[0].expr.head,
+                &order_expr(&keys[0].key).head,
                 nucleus_sql::Head::Column { rte, .. } if *rte == usize::MAX
             ),
             "{sql}: the key is the output column's, found {:?}",
-            keys[0].expr.head
+            order_expr(&keys[0].key).head
         );
         if sql.starts_with("VALUES") {
             assert!(
@@ -2578,6 +2578,530 @@ fn node_towers() {
             nodes <= bound && entries <= depth + 2,
             "{tower}: {nodes} expression nodes, more than the bound's {bound}, or {entries} range-table entries, more than {}",
             depth + 2
+        );
+    }
+}
+
+/// The expression of a sort key that is one, no reference to a select item
+/// (card C-2m): each key of a VALUES list and of a set operation is.
+fn order_expr(key: &nucleus_sql::OrderKey) -> &nucleus_sql::Expr {
+    match key {
+        nucleus_sql::OrderKey::Expr(expr) => expr,
+        nucleus_sql::OrderKey::SelectItem { .. } => panic!("a reference: {key:?}"),
+    }
+}
+
+/// The one SELECT of a statement's query.
+fn one_select(statement: &nucleus_sql::BoundStatement) -> &nucleus_sql::BoundSelect {
+    match statement.query.as_ref().map(|query| &query.body) {
+        Some(nucleus_sql::SetExpr::Select(select)) => select,
+        other => panic!("not one SELECT: {other:?}"),
+    }
+}
+
+/// `t_order_reference` (card C-2m, D-1 and D-2; verdict C-2i, follow-ups
+/// C-2i-F4 and C-2i-F6): what a position and an output column's name bind to,
+/// in GROUP BY and in ORDER BY. The rows are of the bound shape, not pairs of
+/// the doc: the select item at its place in the select list, a wildcard's
+/// columns counted, bound once and referred to.
+#[test]
+fn t_order_reference() {
+    use nucleus_sql::{Clause, GroupKey, Head, OrderKey, PgType, types};
+    let c = MemCatalog::new();
+    let bind = |sql: &str| {
+        support::bind(&c, "postgres", DEFAULT_PATH, sql)
+            .unwrap_or_else(|error| panic!("{sql}: {error:?}"))
+    };
+    let int4 = PgType::bare(types::INT4);
+    let group = |item: usize, ty: PgType| GroupKey::SelectItem { item, ty };
+
+    // GROUP BY's position on a wildcard's column: the select item itself.
+    // `SELECT * FROM t GROUP BY 1` itself is 42803 (`t_order_positions`), so the
+    // shape is read off the fixture's one-column table.
+    let s = bind("SELECT * FROM s2.t GROUP BY 1");
+    let select = one_select(&s);
+    assert_eq!(select.group_by, vec![group(0, int4)]);
+    assert_eq!(
+        select.group_key(&select.group_by[0]),
+        Some(&select.select_list[0].expr)
+    );
+    assert_eq!(select.group_columns, vec![(0, 1)]);
+    assert!(select.is_group_key(0) && !select.is_group_key(1));
+    let s = bind("SELECT u.*, count(*) FROM u GROUP BY 1, 2");
+    let select = one_select(&s);
+    assert_eq!(
+        select.group_by,
+        vec![group(0, int4), group(1, PgType::bare(types::TEXT))]
+    );
+    assert_eq!(select.group_columns, vec![(0, 1), (0, 2)]);
+    let read = |attno: u16, name: &str, clause: Clause| (0usize, attno, name.to_owned(), clause);
+    assert_eq!(
+        s.column_refs(),
+        vec![
+            read(1, "a", Clause::SelectList),
+            read(2, "d", Clause::SelectList)
+        ]
+    );
+    let s = bind("SELECT *, 1 FROM t GROUP BY a, b, c, 4");
+    let select = one_select(&s);
+    for (key, wanted) in select.group_by.iter().zip(1u16..=3) {
+        assert!(
+            matches!(key, GroupKey::Expr(expr) if matches!(expr.head, Head::Column { rte: 0, attno, .. } if attno == wanted)),
+            "key {wanted}: {key:?}"
+        );
+    }
+    assert_eq!(select.group_by.len(), 4);
+    assert_eq!(select.group_by[3], group(3, int4));
+    assert_eq!(
+        s.column_refs(),
+        vec![
+            read(1, "a", Clause::GroupBy),
+            read(2, "b", Clause::GroupBy),
+            read(3, "c", Clause::GroupBy),
+            read(1, "a", Clause::SelectList),
+            read(2, "b", Clause::SelectList),
+            read(3, "c", Clause::SelectList),
+        ]
+    );
+
+    // ORDER BY: a position and an output column's name are the select item,
+    // by reference, at its place in the select list (card C-2m, D-2).
+    let text = PgType::bare(types::TEXT);
+    let key = |s: &nucleus_sql::BoundStatement| {
+        let keys = &s.query.as_ref().unwrap().order_by;
+        assert_eq!(keys.len(), 1, "one sort key");
+        keys[0].key.clone()
+    };
+    for (sql, item, ty) in [
+        // The wildcard's three columns shift the place.
+        ("SELECT *, a AS x FROM t ORDER BY 2", 1usize, text),
+        ("SELECT *, a AS x FROM t ORDER BY x", 3, int4),
+        ("SELECT *, -a AS x FROM t ORDER BY 4", 3, int4),
+        // The first place and the last of a list that ends in a wildcard.
+        ("SELECT a + 1 AS x, t.* FROM t ORDER BY 1", 0, int4),
+        ("SELECT a + 1 AS x, t.* FROM t ORDER BY 3", 2, text),
+        (
+            "SELECT a + 1 AS x, t.* FROM t ORDER BY 4",
+            3,
+            PgType::bare(types::INT8),
+        ),
+        // The item a group key refers to.
+        ("SELECT a AS x FROM t GROUP BY x ORDER BY 1", 0, int4),
+    ] {
+        assert_eq!(key(&bind(sql)), OrderKey::SelectItem { item, ty }, "{sql}");
+    }
+    run(
+        &c,
+        "postgres",
+        DEFAULT_PATH,
+        "SELECT a AS x FROM t GROUP BY b ORDER BY 1",
+        Expect::Err(
+            "42803",
+            "column \"t.a\" must appear in the GROUP BY clause or be used in an aggregate function",
+            "",
+            "",
+        ),
+    );
+    // One binding, the select list's, and one range-table entry per FROM item
+    // (`~/.cache/nv3-review/c2i-escalate/E2.md` O4, O1, O2: at the card's base
+    // the item's columns were listed twice, and a subquery's relation was two
+    // entries).
+    for (sql, entries, refs) in [
+        (
+            "SELECT a AS b FROM t ORDER BY b",
+            1usize,
+            vec![read(1, "a", Clause::SelectList)],
+        ),
+        (
+            "SELECT a FROM t ORDER BY 1",
+            1,
+            vec![read(1, "a", Clause::SelectList)],
+        ),
+        (
+            "SELECT (SELECT a FROM u LIMIT 1) FROM t ORDER BY 1",
+            2,
+            vec![(1, 1, "a".to_owned(), Clause::SelectList)],
+        ),
+        (
+            "SELECT (SELECT a FROM u LIMIT 1) AS z FROM t ORDER BY z",
+            2,
+            vec![(1, 1, "a".to_owned(), Clause::SelectList)],
+        ),
+    ] {
+        let s = bind(sql);
+        let key = key(&s);
+        assert_eq!(key, OrderKey::SelectItem { item: 0, ty: int4 }, "{sql}");
+        assert_eq!(
+            s.query.as_ref().unwrap().order_key(&key),
+            Some(&one_select(&s).select_list[0].expr),
+            "{sql}"
+        );
+        assert_eq!(s.range_table.len(), entries, "{sql}: the range table");
+        assert_eq!(s.column_refs(), refs, "{sql}: the column references");
+    }
+    // An expression that equals the select item stays one of ORDER BY's own
+    // (E2.md O3; §2.6 "Anything else is an expression over the input").
+    let sql = "SELECT (SELECT a FROM u LIMIT 1) FROM t ORDER BY (SELECT a FROM u LIMIT 1)";
+    let s = bind(sql);
+    let bound = key(&s);
+    let mut heads = Vec::new();
+    order_expr(&bound).for_each(&mut |node| heads.push(node.head.clone()));
+    assert_eq!(heads, vec![Head::ScalarSubquery], "{sql}");
+    assert_eq!(s.range_table.len(), 3, "{sql}");
+    let s = bind("SELECT a FROM t ORDER BY a + 0");
+    assert!(matches!(key(&s), OrderKey::Expr(_)));
+    assert_eq!(
+        s.column_refs(),
+        vec![
+            read(1, "a", Clause::SelectList),
+            read(1, "a", Clause::OrderBy)
+        ]
+    );
+    // The type is the one the select list bound: the INSERT's coercion of the
+    // item to `t.c`'s bigint comes after it (17.11 runs the statement:
+    // `~/.cache/nv3-review/C-2m-probes/q1.out` @@19).
+    let s = bind("INSERT INTO t(c) SELECT i FROM tv ORDER BY 1");
+    assert_eq!(key(&s), OrderKey::SelectItem { item: 0, ty: int4 });
+    assert_eq!(
+        one_select(&s).select_list[0].expr.ty,
+        PgType::bare(types::INT8)
+    );
+}
+
+/// `t_operand_once` (card C-2m, D-3; verdict C-2i, follow-up C-2i-F6): the
+/// operand of a BETWEEN, of an IN list and of a simple CASE is bound once and
+/// held once, by its first use; each later use is a [`nucleus_sql::Head::Operand`],
+/// and the statement's record and its equality to the same comparisons written
+/// out are what two bindings gave.
+#[test]
+fn t_operand_once() {
+    use nucleus_sql::{BoundStatement, Clause, Expr, Head, PgType, types};
+    const B: &str = "boolean";
+    let c = MemCatalog::new();
+    let bind = |sql: &str| {
+        support::bind(&c, "postgres", DEFAULT_PATH, sql)
+            .unwrap_or_else(|error| panic!("{sql}: {error:?}"))
+    };
+    fn item(statement: &BoundStatement) -> &Expr {
+        &one_select(statement).select_list[0].expr
+    }
+    let a = (0usize, 1u16, "a".to_owned(), Clause::SelectList);
+    let int4 = PgType::bare(types::INT4);
+
+    // A leaf operand is copied: one node for one node (E2.md C3, B2, I2).
+    for sql in [
+        "SELECT a BETWEEN 1 AND 2 FROM t",
+        "SELECT a IN (1, 2) FROM t",
+        "SELECT CASE a WHEN 1 THEN 1 END FROM t",
+    ] {
+        assert_eq!(bind(sql).column_refs(), vec![a.clone(), a.clone()], "{sql}");
+    }
+
+    // Any other operand is held by its first use, and the record is that of
+    // the comparisons written out.
+    let is_operand = |node: &Expr| matches!(node.head, Head::Operand) && node.ty == int4;
+    let is_abs =
+        |node: &Expr| matches!(&node.head, Head::Func(call) if call.function.name == "abs");
+    for (sql, written) in [
+        (
+            "SELECT abs(a) BETWEEN 1 AND 2 FROM t",
+            "SELECT abs(a) >= 1 AND abs(a) <= 2 FROM t",
+        ),
+        (
+            "SELECT abs(a) IN (1, 2) FROM t",
+            "SELECT abs(a) = 1 OR abs(a) = 2 FROM t",
+        ),
+        (
+            "SELECT abs(a) NOT BETWEEN 1 AND 2 FROM t",
+            "SELECT abs(a) < 1 OR abs(a) > 2 FROM t",
+        ),
+    ] {
+        let s = bind(sql);
+        assert_eq!(s.column_refs(), vec![a.clone()], "{sql}");
+        assert_eq!(s.range_table.len(), 1, "{sql}");
+        let comparisons = &item(&s).args;
+        assert_eq!(comparisons.len(), 2, "{sql}");
+        assert!(is_abs(&comparisons[0].args[0]), "{sql}: the first use");
+        assert!(is_operand(&comparisons[1].args[0]), "{sql}: the later use");
+        // It is of the operand's level, and so is the comparison over it.
+        assert_eq!(comparisons[0].args[0].var_level, 0, "{sql}");
+        assert_eq!(comparisons[1].args[0].var_level, 0, "{sql}");
+        assert_eq!(comparisons[1].var_level, 0, "{sql}");
+        assert_eq!(s.privileges, bind(written).privileges, "{sql}: the record");
+    }
+    let sql = "SELECT CASE abs(a) WHEN 1 THEN 2 WHEN 3 THEN 4 END FROM t";
+    let s = bind(sql);
+    assert_eq!(s.column_refs(), vec![a.clone()], "{sql}");
+    let args = &item(&s).args;
+    assert_eq!(args.len(), 5, "{sql}");
+    assert!(is_abs(&args[0]), "{sql}: the first use");
+    for comparison in [&args[1], &args[3]] {
+        assert!(is_operand(&comparison.args[0]), "{sql}: {comparison:?}");
+    }
+    let functions: Vec<&str> = s
+        .privileges
+        .functions
+        .iter()
+        .map(|function| function.name.as_str())
+        .collect();
+    assert_eq!(functions[..2], ["abs", "int4eq"], "{sql}: the record");
+
+    // The type as bound, under the coercion each use takes: `int48ge` takes
+    // the integer as it is, `numeric_le` a numeric.
+    let numeric = PgType::bare(types::NUMERIC);
+    let is_cast = |node: &Expr| matches!(node.head, Head::Cast(_)) && node.ty == numeric;
+    let s = bind("SELECT abs(a) BETWEEN 1::int8 AND 1.5 FROM t");
+    let comparisons = &item(&s).args;
+    assert!(is_abs(&comparisons[0].args[0]));
+    assert!(is_cast(&comparisons[1].args[0]) && is_operand(&comparisons[1].args[0].args[0]));
+    let s = bind("SELECT abs(a) BETWEEN 1.5 AND 2.5 FROM t");
+    let comparisons = &item(&s).args;
+    assert!(is_cast(&comparisons[0].args[0]) && is_abs(&comparisons[0].args[0].args[0]));
+    assert!(is_cast(&comparisons[1].args[0]) && is_operand(&comparisons[1].args[0].args[0]));
+
+    // Equality reads a later use as the operand, in GROUP BY's check and in
+    // DISTINCT's test of ORDER BY.
+    let ungrouped = |column: &'static str| {
+        Expect::Err(
+            "42803",
+            match column {
+                "t.a" => {
+                    "column \"t.a\" must appear in the GROUP BY clause or be used in an aggregate function"
+                }
+                _ => {
+                    "column \"t.c\" must appear in the GROUP BY clause or be used in an aggregate function"
+                }
+            },
+            "",
+            "",
+        )
+    };
+    let boolean = Expect::Outputs(&[("?column?", B)]);
+    for (sql, expected) in [
+        // 17.11: `~/.cache/nv3-review/C-2m-probes/q1.out` @@13, @@14, @@15,
+        // @@18, @@22; `q2.out` IN-COLS, BETWEEN-MIXED, CASE-GROUP; `q3.out` @@0.
+        (
+            "SELECT abs(a) >= 1 AND abs(a) <= 2 FROM t GROUP BY abs(a) BETWEEN 1 AND 2",
+            boolean,
+        ),
+        (
+            "SELECT abs(a) >= 1::int8 AND abs(a) <= 2::int8 FROM t GROUP BY abs(a) BETWEEN 1::int8 AND 2::int8",
+            boolean,
+        ),
+        // The first use is under a coercion too, which the reading passes.
+        (
+            "SELECT abs(a) >= 1.5 AND abs(a) <= 2.5 FROM t GROUP BY abs(a) BETWEEN 1.5 AND 2.5",
+            boolean,
+        ),
+        (
+            "SELECT abs(a) >= 1::int8 AND abs(a) <= 1.5 FROM t GROUP BY abs(a) BETWEEN 1::int8 AND 1.5",
+            boolean,
+        ),
+        (
+            "SELECT abs(a) = a OR abs(a) = c FROM t GROUP BY abs(a) IN (a, c)",
+            boolean,
+        ),
+        (
+            "SELECT DISTINCT abs(a) >= 1 AND abs(a) <= 2 FROM t ORDER BY abs(a) BETWEEN 1 AND 2",
+            boolean,
+        ),
+        (
+            "SELECT abs(a) IN (1, 2) FROM t GROUP BY abs(a) IN (1, 2)",
+            boolean,
+        ),
+        (
+            "SELECT CASE abs(a) WHEN 1 THEN 2 END FROM t GROUP BY CASE abs(a) WHEN 1 THEN 2 END",
+            Expect::Outputs(&[("case", "integer")]),
+        ),
+        (
+            "SELECT abs(a) >= 1 AND abs(c) <= 2 FROM t GROUP BY abs(a) BETWEEN 1 AND 2",
+            ungrouped("t.a"),
+        ),
+        // The rows from here on are the card's own, 17.11 not asked
+        // (UNMEASURED): each outcome is the one two bindings of the operand
+        // gave at the card's base. The operand on the select list's side, the
+        // DISTINCT test the other way round, a flattened AND, a NOT.
+        (
+            "SELECT abs(a) BETWEEN 1.5 AND 2.5 FROM t GROUP BY abs(a) >= 1.5 AND abs(a) <= 2.5",
+            boolean,
+        ),
+        (
+            "SELECT DISTINCT abs(a) BETWEEN 1.5 AND 2.5 FROM t ORDER BY abs(a) >= 1.5 AND abs(a) <= 2.5",
+            boolean,
+        ),
+        (
+            "SELECT (abs(a) BETWEEN 1 AND 2) AND c = 3 FROM t GROUP BY abs(a) >= 1 AND abs(a) <= 2 AND c = 3",
+            boolean,
+        ),
+        (
+            "SELECT NOT (abs(a) = a OR abs(a) = c) FROM t GROUP BY abs(a) NOT IN (a, c)",
+            boolean,
+        ),
+        (
+            "SELECT DISTINCT abs(a) >= 1 AND abs(c) <= 2 FROM t ORDER BY abs(a) BETWEEN 1 AND 2",
+            Expect::Err(
+                "42P10",
+                "for SELECT DISTINCT, ORDER BY expressions must appear in select list",
+                "",
+                "",
+            ),
+        ),
+        // The operand is grouped, or each comparison is.
+        (
+            "SELECT abs(a) BETWEEN 1 AND 2 FROM t GROUP BY abs(a)",
+            boolean,
+        ),
+        (
+            "SELECT abs(a) BETWEEN 1 AND 2 FROM t GROUP BY abs(a) >= 1, abs(a) <= 2",
+            boolean,
+        ),
+        // The first comparison alone is grouped: its operand is not walked
+        // there, and the later use of it is ungrouped, as a copy was.
+        (
+            "SELECT abs(a) BETWEEN 1 AND 2 FROM t GROUP BY abs(a) >= 1",
+            ungrouped("t.a"),
+        ),
+        (
+            "SELECT abs(a) IN (a, c) FROM t GROUP BY abs(a) = a, c",
+            ungrouped("t.a"),
+        ),
+        (
+            "SELECT abs(a) IN (a, c) FROM t GROUP BY abs(a) = a, abs(a), c",
+            boolean,
+        ),
+        // A column beside a grouped construct.
+        (
+            "SELECT abs(a) BETWEEN 1 AND 2, c FROM t GROUP BY abs(a) BETWEEN 1 AND 2",
+            ungrouped("t.c"),
+        ),
+        // A parameter takes its type from the first comparison and has it in
+        // the second (§3.3: one parameter has one type).
+        (
+            "SELECT $1 BETWEEN 1 AND 2.5",
+            Expect::Params(&[("?column?", B)], &[23]),
+        ),
+        (
+            "SELECT $1 IN (1, 2.5)",
+            Expect::Params(&[("?column?", B)], &[23]),
+        ),
+        (
+            "SELECT CASE $1 WHEN 1 THEN 2 WHEN 2.5 THEN 3 END",
+            Expect::Params(&[("case", "integer")], &[1700]),
+        ),
+    ] {
+        run(&c, "postgres", DEFAULT_PATH, sql, expected);
+    }
+}
+
+/// `t_bind_cost_keys` (card C-2m, D-6; verdict C-2i, follow-up C-2i-F6,
+/// `~/.cache/nv3-review/c2i-escalate/E2.md`): a tower of ORDER BYs, by position
+/// or by name, of simple CASEs, of BETWEENs and of IN lists binds to a range
+/// table and to expression nodes linear in its depth. At the card's base each
+/// level bound the level below twice, a CASE three times: at depth 8, 512
+/// range-table entries (9,842 for CASE) and 1,789 to 3,319 nodes.
+///
+/// The bounds, derived: the innermost `(SELECT a FROM u LIMIT 1)` and the top
+/// level hold 4 nodes (the scalar subquery, `a`, the LIMIT and its coercion).
+/// An ORDER BY wrapper adds 3, its scalar subquery and its LIMIT's two, and its
+/// key none. A CASE wrapper adds 8: those three, the CASE, the comparison, its
+/// later use of the operand and two constants. A BETWEEN and an IN wrapper add
+/// 10: the three, the cast, the AND or OR, two comparisons, the later use and
+/// two constants. ORDER BY's bound is the count itself, `3 * depth + 4`; the
+/// others leave two nodes a level and four more.
+///
+/// Counts, never a clock. Asserted tower by tower, each before the next
+/// binds, so a mutant that copies fails at depth 8 and reaches no deeper one.
+#[test]
+fn t_bind_cost_keys() {
+    // The crate's contract (lib.rs): 16 MiB of stack in a debug build.
+    support::on_stack(16 << 20, key_towers);
+}
+
+/// `inner`, `(SELECT a FROM u LIMIT 1)`, wrapped `depth` times in `wrap`,
+/// where `{}` stands for the level below, as `SELECT inner FROM t` (E2.md).
+fn wrapped_tower(depth: usize, wrap: &str) -> String {
+    let mut inner = "(SELECT a FROM u LIMIT 1)".to_owned();
+    for _ in 0..depth {
+        inner = wrap.replace("{}", &inner);
+    }
+    format!("SELECT {inner} FROM t")
+}
+
+/// The tower of ORDER BYs, by position or by an output column's name.
+fn order_tower(depth: usize, by_name: bool) -> String {
+    if by_name {
+        wrapped_tower(depth, "(SELECT {} AS z FROM u ORDER BY z LIMIT 1)")
+    } else {
+        wrapped_tower(depth, "(SELECT {} FROM u ORDER BY 1 LIMIT 1)")
+    }
+}
+
+/// The tower of simple CASEs.
+fn case_tower(depth: usize) -> String {
+    wrapped_tower(depth, "(SELECT CASE {} WHEN 1 THEN 1 END FROM u LIMIT 1)")
+}
+
+/// The tower of BETWEENs.
+fn between_tower(depth: usize) -> String {
+    wrapped_tower(depth, "(SELECT ({} BETWEEN 1 AND 2)::int4 FROM u LIMIT 1)")
+}
+
+/// The tower of IN lists.
+fn in_tower(depth: usize) -> String {
+    wrapped_tower(depth, "(SELECT ({} IN (1, 2))::int4 FROM u LIMIT 1)")
+}
+
+/// Builds the statement of a tower of the depth given.
+type Tower = fn(usize) -> String;
+
+/// The towers of `t_bind_cost_keys`: the tower, its depth, the length of its
+/// statement and the bound on its expression nodes. Depth 22 is ORDER BY's
+/// last under the parse step's nesting limit (§1.3), 14 the others' (E2.md).
+fn key_towers() {
+    let c = MemCatalog::new();
+    let mut towers: Vec<(String, String, usize, usize, usize)> = Vec::new();
+    for by_name in [false, true] {
+        for depth in [8usize, 12, 16, 22] {
+            towers.push((
+                format!("ORDER BY, by name: {by_name}, depth {depth}"),
+                order_tower(depth, by_name),
+                depth,
+                if by_name { 40 } else { 35 } * depth + 39,
+                3 * depth + 4,
+            ));
+        }
+    }
+    let constructs: [(&str, Tower, usize, usize); 3] = [
+        ("CASE", case_tower, 47, 10),
+        ("BETWEEN", between_tower, 48, 12),
+        ("IN", in_tower, 42, 12),
+    ];
+    for (construct, tower, length, nodes) in constructs {
+        for depth in [8usize, 12, 14] {
+            towers.push((
+                format!("{construct}, depth {depth}"),
+                tower(depth),
+                depth,
+                length * depth + 39,
+                nodes * depth + 8,
+            ));
+        }
+    }
+    for (tower, sql, depth, len, bound) in towers {
+        assert_eq!(sql.len(), len, "{tower}: the statement's length");
+        let statement = support::bind(&c, "postgres", DEFAULT_PATH, &sql)
+            .unwrap_or_else(|error| panic!("{tower}: {error:?}"));
+        let entries = statement.range_table.len();
+        assert!(
+            entries <= depth + 2,
+            "{tower}: {entries} range-table entries, more than {}",
+            depth + 2
+        );
+        let mut nodes = 0usize;
+        statement.for_each_expr(&mut |_| nodes += 1);
+        assert!(
+            nodes <= bound,
+            "{tower}: {nodes} expression nodes, more than the bound's {bound}"
         );
     }
 }

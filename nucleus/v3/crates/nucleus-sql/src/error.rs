@@ -34,10 +34,14 @@ pub const INVALID_COLUMN_REFERENCE: &str = "42P10";
 pub const GROUPING_ERROR: &str = "42803";
 /// SQLSTATE 42P18: an indeterminate datatype.
 pub const INDETERMINATE_DATATYPE: &str = "42P18";
+/// SQLSTATE 42P02: an undefined parameter (card C-2m).
+pub const UNDEFINED_PARAMETER: &str = "42P02";
 /// SQLSTATE 0A000: a feature not supported.
 pub const FEATURE_NOT_SUPPORTED: &str = "0A000";
 /// SQLSTATE 54001: a statement too complex for the stack.
 pub const STATEMENT_TOO_COMPLEX: &str = "54001";
+/// SQLSTATE 54011: too many columns (card C-2m).
+pub const TOO_MANY_COLUMNS: &str = "54011";
 /// SQLSTATE 42804: a datatype mismatch.
 pub const DATATYPE_MISMATCH: &str = "42804";
 /// SQLSTATE 42846: a cast that cannot be made.
@@ -296,6 +300,18 @@ pub enum BindError {
     /// 42P18 `could not determine data type of parameter $%d` (§3.3).
     #[error("could not determine data type of parameter ${0}")]
     UndeterminedParameter(usize),
+    /// 42P02 `there is no parameter $%d`: a parameter's number that is 0 or
+    /// negative as PG17's lexer reads it, cut to an int4 (card C-2m, D-4).
+    #[error("there is no parameter ${0}")]
+    NoParameter(i32),
+    /// 54011 `target lists can have at most 1664 entries`: a query's select
+    /// list or VALUES list, its sort and group keys that are no select item
+    /// counted, is longer (card C-2m, D-5).
+    #[error(
+        "target lists can have at most {} entries",
+        crate::bind::MAX_TARGET_LIST
+    )]
+    TargetListTooLong,
     /// 22023: a typmod the type does not take; the message is §3.1's
     /// (complete), or PG 17.11's `invalid type modifier` for a wrong count
     /// (verdict C-2a, follow-up C-2a-F4; a pair of the doc, §3.1; card C-2k), or its
@@ -619,6 +635,8 @@ impl BindError {
             NoStatement(_) => ("XX000", self.to_string(), None, None),
             SchemaNotFound(_) => (INVALID_SCHEMA_NAME, self.to_string(), None, None),
             UndeterminedParameter(_) => (INDETERMINATE_DATATYPE, self.to_string(), None, None),
+            NoParameter(_) => (UNDEFINED_PARAMETER, self.to_string(), None, None),
+            TargetListTooLong => (TOO_MANY_COLUMNS, self.to_string(), None, None),
             InvalidTypmod(_) => ("22023", self.to_string(), None, None),
             TypmodOutOfRange(_) => ("22003", self.to_string(), None, None),
             ColumnTypeMismatch { .. } => (

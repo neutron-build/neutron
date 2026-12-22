@@ -32,7 +32,10 @@
 //! that is a select item's expression is a reference to that item**
 //! ([`GroupKey`]), never a copy of its node (§2.6), so that a tower of
 //! nested grouped queries binds to nodes linear in its depth and every walk
-//! over it is too (card C-2l).
+//! over it is too (card C-2l). And so is an ORDER BY key that is a select
+//! item's expression ([`OrderKey`]; card C-2m), and a later use of the
+//! operand of a BETWEEN, of an IN list or of a simple CASE
+//! ([`Head::Operand`]; card C-2m).
 
 use crate::catalog::{CatalogId, PgType, RelationKind, SchemaId};
 use crate::error::Notice;
@@ -348,6 +351,28 @@ pub enum Head {
         /// The parameter's number, from 1.
         index: usize,
     },
+    /// The operand again: a use after the first of the operand of a BETWEEN,
+    /// of an IN list or of a simple CASE (§4), which is bound once and held
+    /// once, by its first use (card C-2m, D-3). It is a leaf, of the type of
+    /// the operand as bound, below the coercion this use takes. An operand
+    /// that is itself a leaf (a constant, a parameter, a column reference) is
+    /// copied instead, one node for one node.
+    ///
+    /// It reads the operand as bound that the first use holds. That is found
+    /// from the node the use belongs to, the nearest `Case` with an operand,
+    /// `And` or `Or` above it: of a `Case` its first argument; of the `And` or
+    /// `Or` of a BETWEEN or an IN list the left operand of its first argument,
+    /// which is the first comparison; and from there down through the coercion
+    /// nodes above the operand as bound, to the first node whose type is this
+    /// node's.
+    ///
+    /// How often the operand is evaluated is the construct's (PG 17.11, with a
+    /// volatile operand). The operand of a simple CASE is evaluated once, and
+    /// each `Operand` reads that value. Under a BETWEEN's or an IN list's
+    /// `And` or `Or` each `Operand` that is reached evaluates the operand
+    /// again, as 17.11's copies do: a BETWEEN twice, an IN list with a column
+    /// in it once per element reached.
+    Operand,
     /// `DEFAULT`, in a VALUES row or an UPDATE's SET: the target column's default.
     Default,
     /// A function call. Arguments: the call's.
@@ -586,21 +611,70 @@ impl Expr {
     /// Whether two expressions are the same expression: equal in type, head
     /// and children, the clause a column reference was bound in aside. This
     /// is the equality of §2.6 (a GROUP BY expression, a DISTINCT select
-    /// list item). By iteration over the expression chains (B6).
+    /// list item). A later use of an operand ([`Head::Operand`]) is read as
+    /// the operand, so that a BETWEEN equals its two comparisons written out
+    /// (card C-2m). By iteration over the expression chains (B6).
     pub fn same_as(&self, other: &Expr) -> bool {
-        let mut stack = vec![(self, other)];
-        while let Some((a, b)) = stack.pop() {
-            if a.ty != b.ty || !head_equal(&a.head, &b.head) || a.args.len() != b.args.len() {
-                return false;
+        // Each pair with the two nodes that hold the operands of the uses
+        // below it. The two are a pair the walk met, so where both nodes are
+        // later uses their operands were paired by it too, as the first uses,
+        // and the operand below is not compared again.
+        let mut stack = vec![(self, other, None, None)];
+        while let Some((a, b, a_holder, b_holder)) = stack.pop() {
+            if a.same_node(b) {
+                let (a_holder, b_holder) = if a.holds_operand() {
+                    (Some(a), Some(b))
+                } else {
+                    (a_holder, b_holder)
+                };
+                for (x, y) in a.args.iter().zip(b.args.iter()) {
+                    stack.push((x, y, a_holder, b_holder));
+                }
+                continue;
             }
-            if a.subqueries != b.subqueries {
-                return false;
-            }
-            for (x, y) in a.args.iter().zip(b.args.iter()) {
-                stack.push((x, y));
+            match (a.operand_read(a_holder), b.operand_read(b_holder)) {
+                (Some(operand), _) => stack.push((operand, b, a_holder, b_holder)),
+                (None, Some(operand)) => stack.push((a, operand, a_holder, b_holder)),
+                (None, None) => return false,
             }
         }
         true
+    }
+
+    /// Whether a later use of an operand below this node reads it here
+    /// ([`Head::Operand`]'s rule; card C-2m): a CASE with an operand, an AND
+    /// or an OR.
+    pub(crate) fn holds_operand(&self) -> bool {
+        matches!(
+            self.head,
+            Head::And
+                | Head::Or
+                | Head::Case {
+                    has_operand: true,
+                    ..
+                }
+        )
+    }
+
+    /// The operand this node reads, when it is a later use of one under
+    /// `holder`, by the rule of [`Head::Operand`]'s doc (card C-2m); `None`
+    /// for every other node, and under no holder.
+    pub(crate) fn operand_read<'a>(&self, holder: Option<&'a Expr>) -> Option<&'a Expr> {
+        if !matches!(self.head, Head::Operand) {
+            return None;
+        }
+        let first = holder?.args.first()?;
+        let mut node = match holder?.head {
+            Head::Case { .. } => first,
+            _ => first.args.first()?,
+        };
+        while node.ty != self.ty {
+            match node.head {
+                Head::Cast(_) | Head::LengthCoercion { .. } => node = node.args.first()?,
+                _ => return None,
+            }
+        }
+        Some(node)
     }
 
     /// Whether two nodes are the same node to [`Expr::same_as`]: equal in
@@ -668,13 +742,45 @@ pub struct SelectItem {
 /// One ORDER BY item.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SortKey {
-    /// The expression, over the input or the select list's expression for an
-    /// output reference (§2.6).
-    pub expr: Expr,
+    /// What the key is (§2.6): a reference to a select item, or an
+    /// expression ([`OrderKey`]; card C-2m).
+    pub key: OrderKey,
     /// `DESC`.
     pub desc: bool,
     /// `NULLS FIRST` (`Some(true)`) or `NULLS LAST` (`Some(false)`).
     pub nulls_first: Option<bool>,
+}
+
+/// What one ORDER BY item sorts by (§2.6; card C-2m).
+///
+/// An item that is an output column of a SELECT, by position or by name, is
+/// that select item: the key is a reference to it, by its index in the select
+/// list, as a GROUP BY item is ([`GroupKey`]). PG17's sort clause shares the
+/// targetlist entry (`findTargetlistEntrySQL92`), so one expression is the
+/// sort key and the output column. The item is bound once, by the select list
+/// or by GROUP BY, and its column references keep the clause they were bound
+/// in; none is bound in [`Clause::OrderBy`]. A second binding instead made
+/// each level of a tower of nested ordered queries hold the level below twice
+/// (verdict C-2i, follow-up C-2i-F6). [`BoundQuery::order_key`] gives a key's
+/// expression.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OrderKey {
+    /// The select item at `item` of the SELECT's select list: every walk
+    /// visits it there, and not here. `ty` is the type of the item's
+    /// expression as the select list bound it, the type the level sorts by.
+    /// It is kept because an INSERT coerces its query's outputs to the target
+    /// columns after they are bound (§3.8), and the level still sorts by the
+    /// expression as bound, as [`GroupKey::SelectItem`]'s does.
+    SelectItem {
+        /// The select item's index.
+        item: usize,
+        /// The type of the item's expression as the select list bound it.
+        ty: PgType,
+    },
+    /// An expression of ORDER BY's own: over the input, even where it equals
+    /// a select item (§2.6), or over the output columns of a body that is not
+    /// one SELECT.
+    Expr(Expr),
 }
 
 /// A row-locking clause's lock on one relation (§4).
@@ -1025,14 +1131,32 @@ impl BoundQuery {
     pub fn outputs(&self) -> &[OutputColumn] {
         &self.outputs
     }
+
+    /// The expression of an ORDER BY key of this query (card C-2m): the
+    /// key's own, or for a reference its select item's, which stands in the
+    /// one SELECT the body is. `None` for a reference past the select list or
+    /// over a body that is not one SELECT, which no bound statement holds.
+    pub fn order_key<'a>(&'a self, key: &'a OrderKey) -> Option<&'a Expr> {
+        match key {
+            OrderKey::Expr(expr) => Some(expr),
+            OrderKey::SelectItem { item, .. } => match &self.body {
+                SetExpr::Select(select) => select.select_list.get(*item).map(|item| &item.expr),
+                SetExpr::Values(_) | SetExpr::Query(_) | SetExpr::SetOperation { .. } => None,
+            },
+        }
+    }
 }
 
 /// Push every expression root that is directly in a query (not in a
-/// subquery of an expression: the visitor descends into those).
+/// subquery of an expression: the visitor descends into those). An ORDER BY
+/// key that refers to a select item is no root: the item is one already, in
+/// the body (card C-2m).
 pub(crate) fn push_query_roots<'a>(query: &'a BoundQuery, roots: &mut Vec<&'a Expr>) {
     push_set_roots(&query.body, roots);
     for key in &query.order_by {
-        roots.push(&key.expr);
+        if let OrderKey::Expr(expr) = &key.key {
+            roots.push(expr);
+        }
     }
     if let Some(limit) = &query.limit {
         roots.push(limit);
@@ -1075,7 +1199,8 @@ pub(crate) enum SelectRoot {
     Having,
     /// A select-list item that no GROUP BY item refers to.
     Item,
-    /// An ORDER BY item of the level.
+    /// An ORDER BY item of the level that is an expression, no select item
+    /// (card C-2m).
     OrderKey,
     /// A join's ON condition.
     JoinOn,
@@ -1113,8 +1238,10 @@ impl BoundSelect {
 /// Visit every expression root that is directly in a SELECT (not in a
 /// subquery of an expression: the visitor descends into those), each once,
 /// in the order the walks make: WHERE, GROUP BY, HAVING, the select list,
-/// the level's ORDER BY, then each join's ON condition and USING
-/// comparisons. A select item a GROUP BY item refers to
+/// the level's ORDER BY items that are expressions, then each join's ON
+/// condition and USING comparisons. An ORDER BY item that refers to a select
+/// item is visited as that item alone (card C-2m). A select item a GROUP BY
+/// item refers to
 /// ([`GroupKey::SelectItem`]) is one expression, the group key: it is
 /// visited once, at the group key's place, where the binder bound it (at the
 /// first key that names it, when two do), and not again as a select-list
@@ -1155,7 +1282,9 @@ pub(crate) fn for_each_select_root<'a>(
         }
     }
     for key in &select.order_by {
-        f(SelectRoot::OrderKey, &key.expr);
+        if let OrderKey::Expr(expr) = &key.key {
+            f(SelectRoot::OrderKey, expr);
+        }
     }
     for item in &select.from {
         for join in &item.joins {
