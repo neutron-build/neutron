@@ -758,7 +758,7 @@ pub struct SortKey {
 /// list, as a GROUP BY item is ([`GroupKey`]). PG17's sort clause shares the
 /// targetlist entry (`findTargetlistEntrySQL92`), so one expression is the
 /// sort key and the output column. The item is bound once, by the select list
-/// or by GROUP BY, and its column references keep the clause they were bound
+/// (card C-2n, D-4), and its column references keep the clause they were bound
 /// in; none is bound in [`Clause::OrderBy`]. A second binding instead made
 /// each level of a tower of nested ordered queries hold the level below twice
 /// (verdict C-2i, follow-up C-2i-F6). [`BoundQuery::order_key`] gives a key's
@@ -1243,9 +1243,9 @@ impl BoundSelect {
 /// item is visited as that item alone (card C-2m). A select item a GROUP BY
 /// item refers to
 /// ([`GroupKey::SelectItem`]) is one expression, the group key: it is
-/// visited once, at the group key's place, where the binder bound it (at the
-/// first key that names it, when two do), and not again as a select-list
-/// item. So every node of a bound statement is one of exactly one root, and
+/// visited once, at the group key's place (at the first key that names it,
+/// when two do), though the binder bound it with the select list (card C-2n,
+/// D-4), and not again as a select-list item. So every node of a bound statement is one of exactly one root, and
 /// the record's walk (§5.1's order of first use) meets each function where it
 /// met the first of the two copies a group key used to be (card C-2l).
 pub(crate) fn for_each_select_root<'a>(

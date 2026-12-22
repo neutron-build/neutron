@@ -2036,6 +2036,13 @@ fn t_priv_record() {
             &[],
             rec(&[VARCHAR], &[], &[]),
         ),
+        // Each element is coerced to the target's element type, its length too
+        // (card C-2n, D-8; verdict C-2n, mutant G16).
+        (
+            "SELECT ARRAY[$1, 'abcd']::varchar(2)[]",
+            &[],
+            rec(&[VARCHAR], &[], &[]),
+        ),
         (
             "SELECT '{abc}'::varchar(2)[]",
             &[],

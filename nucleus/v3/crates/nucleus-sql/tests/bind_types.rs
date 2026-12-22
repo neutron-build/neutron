@@ -1167,8 +1167,21 @@ fn t_param_undetermined_node() {
             "INSERT INTO t(a) VALUES (1) ON CONFLICT (a) DO UPDATE SET b = ($2 IS NULL)::text WHERE $1 IS NULL RETURNING $3 IS NULL, t.a = $1, t.a = $2, t.a = $3",
             untyped(2),
         ),
+        // Verdict C-2n, mutants G08, G10 and G11.
+        (
+            "SELECT 1 FROM t WHERE ($2 IS NULL) IN (SELECT $1 IS NULL) AND a = $1 AND a = $2",
+            untyped(2),
+        ),
+        (
+            "SELECT 1 FROM (SELECT $2 IS NULL AS x) p, (SELECT $1 IS NULL AS y) q WHERE 1 = $1 AND 1 = $2",
+            untyped(2),
+        ),
+        (
+            "SELECT ($1 = 1::int8) FROM (SELECT true AS x) s JOIN (SELECT $1 IS NULL AS y) r ON true",
+            untyped(1),
+        ),
     ];
-    assert_eq!(rows.len(), 27);
+    assert_eq!(rows.len(), 30);
     for (sql, expected) in rows {
         run(&c, "postgres", DEFAULT_PATH, sql, expected);
     }
@@ -1363,8 +1376,101 @@ fn t_param_clause_order() {
             "UPDATE t SET a = zz RETURNING yy",
             Expect::Err("42703", "column \"yy\" does not exist", "", ""),
         ),
+        // Clauses over parentheses and in them are one query's (item 9, verdict
+        // C-2n). 17.11: `~/.cache/nv3-review/C-2n-impl/rw1/pg/out/v1.out`.
+        (
+            "(SELECT 1 FROM t LIMIT (SELECT count(*) FROM u WHERE $1 IS NULL)) OFFSET $1",
+            Expect::Params(&[("?column?", "integer")], &[20]),
+        ),
+        (
+            "((SELECT 1 FROM t LIMIT (SELECT count(*) FROM u WHERE $1 IS NULL))) OFFSET $1",
+            Expect::Params(&[("?column?", "integer")], &[20]),
+        ),
+        (
+            "((SELECT 1 FROM t LIMIT (SELECT count(*) FROM u WHERE $1 IS NULL)) ORDER BY 1) OFFSET $1",
+            Expect::Params(&[("?column?", "integer")], &[20]),
+        ),
+        (
+            "(SELECT a FROM t UNION SELECT a FROM u LIMIT (SELECT count(*) FROM u WHERE $1 IS NULL)) OFFSET $1",
+            Expect::Params(&[("a", "integer")], &[20]),
+        ),
+        (
+            "(VALUES (1), (2) LIMIT (SELECT count(*) FROM u WHERE $1 IS NULL)) OFFSET $1",
+            Expect::Params(&[("column1", "integer")], &[20]),
+        ),
+        (
+            "SELECT 1 FROM ((SELECT 1 FROM t LIMIT (SELECT count(*) FROM u WHERE $1 IS NULL)) OFFSET $1) s",
+            Expect::Params(&[("?column?", "integer")], &[20]),
+        ),
+        (
+            "SELECT 1 IN ((SELECT 1 FROM t LIMIT (SELECT count(*) FROM u WHERE $1 IS NULL)) OFFSET $1)",
+            Expect::Params(&[("?column?", "boolean")], &[20]),
+        ),
+        (
+            "INSERT INTO t(a) (SELECT 1 LIMIT (SELECT count(*) FROM u WHERE $1 IS NULL)) OFFSET $1",
+            Expect::Params(&[], &[20]),
+        ),
+        (
+            "(SELECT 1 FROM t LIMIT (SELECT count(*) FROM u WHERE a = $1)) OFFSET $1",
+            Expect::Params(&[("?column?", "integer")], &[20]),
+        ),
+        (
+            "(SELECT 1 FROM t LIMIT (SELECT count(*) FROM u WHERE $1 = 1::int8)) OFFSET (SELECT count(*) FROM u WHERE $1 IS NULL)",
+            untyped(1),
+        ),
+        (
+            "(SELECT 1 FROM t LIMIT zz) OFFSET yy",
+            Expect::Err("42703", "column \"yy\" does not exist", "", ""),
+        ),
+        (
+            "((SELECT a FROM t ORDER BY $1 FETCH FIRST $1 ROWS ONLY)) OFFSET yy",
+            Expect::Err("42703", "column \"yy\" does not exist", "", ""),
+        ),
+        (
+            "(SELECT 1 FROM t FOR UPDATE OF nope) LIMIT zz",
+            Expect::Err("42703", "column \"zz\" does not exist", "", ""),
+        ),
+        (
+            "(SELECT 1 FROM t FOR UPDATE OF nope) OFFSET zz",
+            Expect::Err("42703", "column \"zz\" does not exist", "", ""),
+        ),
+        (
+            "(SELECT a FROM t GROUP BY a FOR UPDATE) LIMIT zz",
+            Expect::Err("42703", "column \"zz\" does not exist", "", ""),
+        ),
+        (
+            "(VALUES (1) FOR UPDATE) LIMIT zz",
+            Expect::Err("42703", "column \"zz\" does not exist", "", ""),
+        ),
+        (
+            "((SELECT 1 FROM t FOR UPDATE OF nope) FOR SHARE OF nada) LIMIT 1",
+            Expect::Err(
+                "42P01",
+                "relation \"nope\" in FOR UPDATE clause not found in FROM clause",
+                "",
+                "",
+            ),
+        ),
+        (
+            "SELECT 1 UNION ALL ((SELECT 1 FROM t FOR UPDATE) FOR SHARE)",
+            Expect::Err(
+                "0A000",
+                "FOR UPDATE is not allowed with UNION/INTERSECT/EXCEPT",
+                "",
+                "",
+            ),
+        ),
+        (
+            "SELECT (SELECT max(t.a) FROM u), t.b FROM t",
+            Expect::Err(
+                "42803",
+                "column \"t.b\" must appear in the GROUP BY clause or be used in an aggregate function",
+                "",
+                "",
+            ),
+        ),
     ];
-    assert_eq!(rows.len(), 38);
+    assert_eq!(rows.len(), 57);
     for (sql, expected) in rows {
         run(&c, "postgres", DEFAULT_PATH, sql, expected);
     }

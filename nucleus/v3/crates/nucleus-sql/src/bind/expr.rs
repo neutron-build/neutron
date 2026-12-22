@@ -1655,8 +1655,9 @@ pub(crate) fn output_name(
 /// Figure an expression's name (§2.5, PG17 `FigureColname`), parentheses
 /// aside. `bound` is the expression as bound, when it is at hand: a scalar
 /// subquery's first output column is named from it, since a wildcard's first
-/// column needs the scope and the parse tree cannot give it (GROUP BY names
-/// the select list before it is bound, and passes `None`). The match is
+/// column needs the scope and the parse tree cannot give it (it is `None` for
+/// an item of a subquery's select list read from the parse tree,
+/// [`first_output_name`]). The match is
 /// exhaustive and has no `_` arm (D-7): what has no name is named here too.
 ///
 /// - strong: a column reference, by the last part of the reference; a function

@@ -468,11 +468,33 @@ fn t_unknown_output() {
                 "You will need to rewrite or cast the expression.",
             ),
         ),
+        // A column of VALUES is coerced before the next is typed (verdict C-2n, G23).
+        (
+            "VALUES ($1, $2), ($2, $1), (1::int8, 'a'::text)",
+            Expect::Err(
+                "42P08",
+                "inconsistent types deduced for parameter $2",
+                "bigint versus text",
+                "",
+            ),
+        ),
     ];
-    assert_eq!(rows.len(), 22);
+    assert_eq!(rows.len(), 23);
     for (sql, expected) in rows {
         run(&c, "postgres", DEFAULT_PATH, sql, expected);
     }
+    // The source's output has the target column's type (verdict C-2n, G05).
+    let sql = "INSERT INTO t(a) (SELECT $1)";
+    let s = bind(&c, "postgres", DEFAULT_PATH, sql).unwrap();
+    let types: Vec<u32> = s
+        .query
+        .as_ref()
+        .unwrap()
+        .outputs
+        .iter()
+        .map(|output| output.r#type.oid)
+        .collect();
+    assert_eq!(types, [23], "{sql}");
 }
 
 /// `t_in_list_common` (card C-2n, D-6; verdict C-2m, follow-up C-2m-F5): two or
@@ -547,8 +569,21 @@ fn t_in_list_common() {
             "SELECT a IN ((SELECT x FROM (SELECT t.a AS x) q), 2.5, $1) FROM t",
             Expect::Params(&[("?column?", "boolean")], &[1700]),
         ),
+        // Verdict C-2n, mutants G01, G02 and G24.
+        (
+            "SELECT 1 FROM t JOIN u ON $1 IN (t.a, u.a, 2.5)",
+            inconsistent("integer versus numeric"),
+        ),
+        (
+            "SELECT $1 IN ((SELECT x FROM (SELECT t.a AS x) q), 1::int8) FROM t",
+            inconsistent("integer versus bigint"),
+        ),
+        (
+            "SELECT $1 IN ($1 + 1, 2.5)",
+            inconsistent("integer versus numeric"),
+        ),
     ];
-    assert_eq!(rows.len(), 16);
+    assert_eq!(rows.len(), 19);
     for (sql, expected) in rows {
         run(&c, "postgres", DEFAULT_PATH, sql, expected);
     }
@@ -647,8 +682,18 @@ fn t_case_operand() {
                 "",
             ),
         ),
+        // ELSE is coerced first (verdict C-2n, mutant G15).
+        (
+            "SELECT CASE WHEN a = 1 THEN 'abc' WHEN a = 2 THEN 5 ELSE 'xyz' END FROM t",
+            Expect::Err(
+                "22P02",
+                "invalid input syntax for type integer: \"xyz\"",
+                "",
+                "",
+            ),
+        ),
     ];
-    assert_eq!(rows.len(), 13);
+    assert_eq!(rows.len(), 14);
     for (sql, expected) in rows {
         run(&c, "postgres", DEFAULT_PATH, sql, expected);
     }
@@ -720,8 +765,18 @@ fn t_distinct_from_array() {
             "SELECT ARRAY[$1, a + $1, 2.5] FROM t",
             inconsistent("integer versus numeric"),
         ),
+        // Verdict C-2n, mutant G17.
+        (
+            "SELECT NULL IS DISTINCT FROM $1, $1 = a FROM t",
+            Expect::Err(
+                "42P08",
+                "could not determine data type of parameter $1",
+                "",
+                "",
+            ),
+        ),
     ];
-    assert_eq!(rows.len(), 13);
+    assert_eq!(rows.len(), 14);
     for (sql, expected) in rows {
         run(&c, "postgres", DEFAULT_PATH, sql, expected);
     }

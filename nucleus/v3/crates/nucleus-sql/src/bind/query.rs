@@ -386,7 +386,7 @@ impl Binder<'_> {
         // RETURNING is the subquery's and binds, as PG17's is its query's (§2.6;
         // card C-2k, D-4).
         let saved = std::mem::replace(&mut self.output_clause, Clause::SelectList);
-        let bound = self.bind_query_with(query, None, resolve);
+        let bound = self.bind_query_with(query, resolve);
         self.output_clause = saved;
         let bound = bound?;
         // After every fault of this query's own, before the query around it
@@ -395,46 +395,47 @@ impl Binder<'_> {
         Ok(bound)
     }
 
-    /// [`Binder::bind_query`], with `pushed`, an ORDER BY written over the
-    /// parentheses `query` is written in, which the query binds as its own
-    /// (card C-2f, D-9 (a); `None` for a query with no such clause over it),
-    /// and `resolve`, whether the query resolves its unknown outputs at its
-    /// end (card C-2n, D-5).
-    fn bind_query_with(
-        &mut self,
-        query: &Query,
-        pushed: Option<&[OrderByExpr]>,
-        resolve: bool,
-    ) -> Result<BoundQuery, BindError> {
+    /// [`Binder::bind_query`], with `resolve`, whether the query resolves its
+    /// unknown outputs at its end (card C-2n, D-5).
+    fn bind_query_with(&mut self, query: &Query, resolve: bool) -> Result<BoundQuery, BindError> {
         // Whether a query resolves its outputs' unknowns is its own, whatever its neighbour is.
         // It binds without the refusal an enclosing ORDER BY expression carries: a
         // subquery of that expression is any other query, and its aggregates are its own
         // (card C-2e, follow-up C-2d-F3).
         let saved = std::mem::replace(&mut self.resolve_unknowns, resolve);
         let saved_refusal = self.order_refusal.take();
-        let bound = self.bind_query_inner(query, pushed);
+        let bound = self.bind_query_inner(query);
         self.order_refusal = saved_refusal;
         self.resolve_unknowns = saved;
         bound
     }
 
-    fn bind_query_inner(
-        &mut self,
-        query: &Query,
-        pushed: Option<&[OrderByExpr]>,
-    ) -> Result<BoundQuery, BindError> {
-        // The ORDER BY items the body is bound with (§2.6): one written over
-        // the parentheses this query is in goes to the innermost query of
-        // them, so a query of its own under it is a second clause, 42601 (PG17
-        // `insertSelectOptions`; card C-2f, D-9 (a)). Else it is the query's own.
-        let given: Option<&[OrderByExpr]> = match pushed {
-            Some(items) => {
-                if query.order_by.is_some() {
-                    return Err(BindError::MultipleOrderBy);
-                }
-                Some(items)
-            }
-            None => match &query.order_by {
+    /// The queries of nested parentheses are one query to PG17, whose
+    /// `insertSelectOptions` puts each clause written over the parentheses
+    /// into the query in them. So the body in the innermost is bound once, and
+    /// then the clauses of all of them in one query's order, wherever each is
+    /// written: ORDER BY, OFFSET, LIMIT or FETCH, the locks (card C-2n, D-4 and
+    /// item 9). In the bound statement each clause but ORDER BY, which is the
+    /// innermost query's, stays on the query it is written on.
+    fn bind_query_inner(&mut self, query: &Query) -> Result<BoundQuery, BindError> {
+        // The queries, the outermost first, and the body that is no query.
+        let mut chain = vec![query];
+        let mut written = query.body.as_ref();
+        while let ASetExpr::Query(inner) = written {
+            chain.push(inner);
+            written = inner.body.as_ref();
+        }
+        // A second ORDER BY, OFFSET or LIMIT written over the parentheses of
+        // one SELECT is 42601 (PG17 `insertSelectOptions`; §2.6; card C-2k,
+        // D-3). Read on the parse tree, before the body is bound, so that it
+        // comes before a fault of the body's binding ([`second_clause`]; card
+        // C-2k, T-12).
+        if let Some(error) = second_clause(&chain) {
+            return Err(error);
+        }
+        // The one ORDER BY, which the body is bound with (§2.6; card C-2f, D-9 (a)).
+        let given: Option<&[OrderByExpr]> =
+            match chain.iter().find_map(|held| held.order_by.as_ref()) {
                 Some(order) => match &order.kind {
                     sqlparser::ast::OrderByKind::Expressions(items) => Some(items),
                     sqlparser::ast::OrderByKind::All(_) => {
@@ -442,140 +443,155 @@ impl Binder<'_> {
                     }
                 },
                 None => None,
-            },
-        };
-        // A parenthesized body: its own queries bind the items, moved in above.
-        let parenthesized = matches!(query.body.as_ref(), ASetExpr::Query(_));
-        // A second ORDER BY, OFFSET or LIMIT written over the parentheses of
-        // one SELECT is 42601 (PG17 `insertSelectOptions`; §2.6; card C-2k,
-        // D-3). Read on the parse tree, before the body is bound, so that it
-        // comes before a fault of the body's binding ([`second_clause`]; card
-        // C-2k, T-12).
-        if parenthesized && let Some(error) = second_clause(query) {
-            return Err(error);
-        }
+            };
         // A clause this query holds over a body that is a set operation, through
         // parentheses, is refused before the body is bound (§4; card C-2d,
         // follow-up C-2c-F3): PG17's `transformSetOperationStmt` checks it
         // before `transformSetOperationTree` transforms an operand.
-        Self::refuse_set_operation_lock(query)?;
-        let mut body = self.bind_set_expr(&query.body, given)?;
+        if matches!(written, ASetExpr::SetOperation { .. }) {
+            refuse_first_lock(&chain)?;
+        }
+        let mut body = self.bind_set_expr(written, given)?;
         // A body that is not one SELECT: ORDER BY sees only the output columns (§2.6).
         let mut order_by = Vec::new();
         if let SetExpr::Select(select) = &mut body {
             order_by = std::mem::take(&mut select.order_by);
-        }
-        if let Some(items) = given.filter(|_| !parenthesized)
-            && !matches!(body, SetExpr::Select(_))
-        {
-            for item in items {
+        } else {
+            for item in given.unwrap_or_default() {
                 order_by.push(self.bind_output_order(&body, item)?);
             }
         }
+        // From here on each query's clauses beside it, the innermost query first.
+        let mut queries: Vec<(&Query, BoundQuery)> = chain
+            .into_iter()
+            .rev()
+            .map(|held| (held, empty_query()))
+            .collect();
         // OFFSET, then LIMIT or FETCH (§3.7), the order PG17's
         // `transformSelectStmt` takes them in (card C-2n, D-4).
-        let mut limit = None;
-        let mut offset = None;
-        let mut with_ties = false;
-        match &query.limit_clause {
-            None => {}
-            Some(sqlparser::ast::LimitClause::LimitOffset {
-                limit: l,
-                offset: o,
-                limit_by,
-            }) => {
-                if !limit_by.is_empty() {
-                    return Err(not_supported("LIMIT BY"));
+        for (held, bound) in &mut queries {
+            match &held.limit_clause {
+                None => {}
+                Some(sqlparser::ast::LimitClause::LimitOffset {
+                    offset, limit_by, ..
+                }) => {
+                    if !limit_by.is_empty() {
+                        return Err(not_supported("LIMIT BY"));
+                    }
+                    if let Some(offset) = offset {
+                        let offset = self.bind_expr(&offset.value, Clause::Offset)?;
+                        bound.offset = Some(coerce::to_limit(self, offset, "OFFSET")?);
+                    }
                 }
-                if let Some(offset_expr) = o {
-                    let bound = self.bind_expr(&offset_expr.value, Clause::Offset)?;
-                    offset = Some(coerce::to_limit(self, bound, "OFFSET")?);
+                Some(sqlparser::ast::LimitClause::OffsetCommaLimit { .. }) => {
+                    return Err(not_supported("LIMIT offset, count"));
                 }
-                if let Some(expr) = l {
-                    let bound = self.bind_expr(expr, Clause::Limit)?;
-                    limit = Some(coerce::to_limit(self, bound, "LIMIT")?);
-                }
-            }
-            Some(sqlparser::ast::LimitClause::OffsetCommaLimit { .. }) => {
-                return Err(not_supported("LIMIT offset, count"));
             }
         }
-        if let Some(fetch) = &query.fetch {
-            if fetch.percent {
-                return Err(not_supported("FETCH PERCENT"));
+        for (held, bound) in &mut queries {
+            if let Some(sqlparser::ast::LimitClause::LimitOffset {
+                limit: Some(limit), ..
+            }) = &held.limit_clause
+            {
+                let limit = self.bind_expr(limit, Clause::Limit)?;
+                bound.limit = Some(coerce::to_limit(self, limit, "LIMIT")?);
             }
-            with_ties = fetch.with_ties;
-            match &fetch.quantity {
-                None => {
-                    limit = Some(Expr::leaf(
+            if let Some(fetch) = &held.fetch {
+                if fetch.percent {
+                    return Err(not_supported("FETCH PERCENT"));
+                }
+                bound.with_ties = fetch.with_ties;
+                bound.limit = Some(match &fetch.quantity {
+                    None => Expr::leaf(
                         PgType::bare(types::INT8),
                         Head::Const {
                             text: Some("1".to_owned()),
                         },
-                    ))
-                }
-                Some(expr) => {
-                    let bound = self.bind_expr(expr, Clause::Limit)?;
-                    limit = Some(coerce::to_limit(self, bound, "FETCH")?);
-                }
+                    ),
+                    Some(expr) => {
+                        let limit = self.bind_expr(expr, Clause::Limit)?;
+                        coerce::to_limit(self, limit, "FETCH")?
+                    }
+                });
             }
         }
-        // The query's own step (card C-2n, D-5): an output still unknown is text.
-        if self.resolve_unknowns {
-            self.resolve_body_unknowns(&mut body)?;
+        // The query's own step (card C-2n, D-5): an output of its SELECT still
+        // unknown is text. A VALUES list's outputs and a set operation's are typed
+        // already (§3.6).
+        if self.resolve_unknowns
+            && let SetExpr::Select(select) = &mut body
+        {
+            let select = select.as_mut();
+            self.resolve_items(&mut select.select_list, &mut select.outputs)?;
         }
-        // The row-locking clauses (§4). Over a body that is a set operation, through
-        // parentheses, the first clause written over it, the innermost parenthesized
-        // query's first, is refused before the body is bound (PG17
-        // `transformSetOperationStmt`; card C-2d, follow-up C-2c-F3). Each other is
-        // checked against this level's body, then locks every input of the level's
-        // FROM items, or the one OF names; a FROM subquery has it pushed down the
-        // same way, so that a relation is locked in the query that owns it (PG17
-        // `transformLockingClause` and the planner's push-down).
-        let mut locks = Vec::new();
-        for lock in &query.locks {
-            Self::check_lock(&body, lock, true)?;
-            let mode = match lock.lock_type {
-                LockType::Update => LockMode::Update,
-                LockType::Share => LockMode::Share,
-            };
-            let nonblock = match lock.nonblock {
-                None => None,
-                Some(sqlparser::ast::NonBlock::Nowait) => Some(NonBlock::Nowait),
-                Some(sqlparser::ast::NonBlock::SkipLocked) => Some(NonBlock::SkipLocked),
-            };
-            let targets: Vec<usize> = match &lock.of {
-                None => self.level_inputs(&body),
-                Some(name) => {
-                    let parts = crate::bind::name::object_name(name, &mut self.notices)?;
-                    if parts.parts.len() != 1 {
-                        return Err(BindError::LockRelationNotFound(parts.written.clone()));
-                    }
-                    let wanted = parts.parts[0].clone();
-                    match self
-                        .lock_candidates(&body)
-                        .into_iter()
-                        .find(|(_, exposed)| *exposed == wanted)
-                    {
-                        None => return Err(BindError::LockRelationNotFound(wanted)),
-                        Some((rte, _)) => vec![rte],
-                    }
-                }
-            };
-            for rte in targets {
-                self.lock_input(rte, &mut locks, mode, nonblock, lock)?;
+        // The row-locking clauses (§4), after every OFFSET and LIMIT, one written
+        // over the parentheses included (card C-2n, item 9). Over a body that is a
+        // set operation the first was refused above, before the body was bound
+        // (card C-2d, follow-up C-2c-F3). Each is checked against the body, then
+        // locks every input of the level's FROM items, or the one OF names; a FROM
+        // subquery has it pushed down the same way, so that a relation is locked in
+        // the query that owns it (PG17 `transformLockingClause` and the planner's
+        // push-down).
+        for (held, bound) in &mut queries {
+            for lock in &held.locks {
+                self.bind_lock(&body, lock, &mut bound.locks)?;
             }
         }
-        let outputs = set_outputs(&body).to_vec();
-        Ok(BoundQuery {
-            body,
-            outputs,
-            order_by,
-            limit,
-            offset,
-            with_ties,
-            locks,
-        })
+        // Each query's body is the query in its parentheses.
+        let mut nested: Option<BoundQuery> = None;
+        for (_, mut bound) in queries {
+            bound.body = match nested.take() {
+                None => std::mem::replace(&mut body, empty_query().body),
+                Some(inner) => SetExpr::Query(Box::new(inner)),
+            };
+            bound.outputs = set_outputs(&bound.body).to_vec();
+            bound.order_by = std::mem::take(&mut order_by);
+            nested = Some(bound);
+        }
+        // The chain holds `query` at least.
+        nested.ok_or(BindError::NoStatement(usize::MAX))
+    }
+
+    /// Bind one row-locking clause of a query over `body` (§4), its locks
+    /// added to `locks`.
+    fn bind_lock(
+        &mut self,
+        body: &SetExpr,
+        lock: &LockClause,
+        locks: &mut Vec<RowLock>,
+    ) -> Result<(), BindError> {
+        Self::check_lock(body, lock, true)?;
+        let mode = match lock.lock_type {
+            LockType::Update => LockMode::Update,
+            LockType::Share => LockMode::Share,
+        };
+        let nonblock = match lock.nonblock {
+            None => None,
+            Some(sqlparser::ast::NonBlock::Nowait) => Some(NonBlock::Nowait),
+            Some(sqlparser::ast::NonBlock::SkipLocked) => Some(NonBlock::SkipLocked),
+        };
+        let targets: Vec<usize> = match &lock.of {
+            None => self.level_inputs(body),
+            Some(name) => {
+                let parts = crate::bind::name::object_name(name, &mut self.notices)?;
+                if parts.parts.len() != 1 {
+                    return Err(BindError::LockRelationNotFound(parts.written.clone()));
+                }
+                let wanted = parts.parts[0].clone();
+                match self
+                    .lock_candidates(body)
+                    .into_iter()
+                    .find(|(_, exposed)| *exposed == wanted)
+                {
+                    None => return Err(BindError::LockRelationNotFound(wanted)),
+                    Some((rte, _)) => vec![rte],
+                }
+            }
+        };
+        for rte in targets {
+            self.lock_input(rte, locks, mode, nonblock, lock)?;
+        }
+        Ok(())
     }
 
     /// ORDER BY over a VALUES list or a set operation (§2.6): an output
@@ -758,66 +774,16 @@ impl Binder<'_> {
     /// operand holds is that query's own, and binds as any other (card C-2c,
     /// Limit 7); a clause of a set operation inside the operand is refused
     /// when that operation is bound.
+    /// Of clauses over and inside nested parentheses, the innermost query's
+    /// first is named ([`refuse_first_lock`]; card C-2n, item 9).
     fn refuse_operand_lock(operand: &ASetExpr) -> Result<(), BindError> {
+        let mut chain = Vec::new();
         let mut operand = operand;
-        loop {
-            match operand {
-                ASetExpr::Query(query) => {
-                    if let Some(lock) = query.locks.first() {
-                        let lock = match lock.lock_type {
-                            LockType::Update => "FOR UPDATE",
-                            LockType::Share => "FOR SHARE",
-                        };
-                        return Err(BindError::LockNotAllowed {
-                            lock,
-                            what: "UNION/INTERSECT/EXCEPT",
-                        });
-                    }
-                    operand = &query.body;
-                }
-                ASetExpr::Select(_)
-                | ASetExpr::Values(_)
-                | ASetExpr::SetOperation { .. }
-                | ASetExpr::Table(_)
-                | ASetExpr::Insert(_)
-                | ASetExpr::Update(_)
-                | ASetExpr::Delete(_)
-                | ASetExpr::Merge(_) => return Ok(()),
-            }
+        while let ASetExpr::Query(query) = operand {
+            chain.push(query.as_ref());
+            operand = query.body.as_ref();
         }
-    }
-
-    /// A set operation's own locking clause is refused before any operand is
-    /// bound (§4; PG 17.11 `transformSetOperationStmt` checks the clause
-    /// written over a set operation before `transformSetOperationTree`
-    /// transforms an arm: card C-2d, follow-up C-2c-F3): 0A000 `%s is not
-    /// allowed with UNION/INTERSECT/EXCEPT`, `%s` the clause's own word. Read
-    /// on the parse tree: when the body, through the parentheses of nested
-    /// queries, is a set operation, the clauses written over it are read from
-    /// the innermost parenthesized query outward, each list in order (the
-    /// grammar's `insertSelectOptions` appends a clause written after a
-    /// parenthesized query to that query's own list), and the first one fails.
-    /// A clause over a body that is not a set operation, a FROM subquery's and
-    /// an operand's own are not read here: the first two are `check_lock`'s,
-    /// on the body as bound, and the third `refuse_operand_lock`'s. By
-    /// iteration over the nested queries (B6).
-    fn refuse_set_operation_lock(query: &Query) -> Result<(), BindError> {
-        // The queries from the outermost to the innermost parenthesized one.
-        let mut queries: Vec<&Query> = vec![query];
-        let mut body: &ASetExpr = &query.body;
-        while let ASetExpr::Query(inner) = body {
-            queries.push(inner);
-            body = inner.body.as_ref();
-        }
-        if !matches!(body, ASetExpr::SetOperation { .. }) {
-            return Ok(());
-        }
-        for query in queries.iter().rev() {
-            if let Some(lock) = query.locks.first() {
-                return Err(lock_not_allowed(lock));
-            }
-        }
-        Ok(())
+        refuse_first_lock(&chain)
     }
 
     /// The inputs of a query level's FROM items, in FROM order, each once: an
@@ -1093,15 +1059,14 @@ impl Binder<'_> {
                     .collect();
                 Ok(SetExpr::Values(BoundValues { rows, outputs }))
             }
-            // A parenthesized query: an ORDER BY written over the parentheses is
-            // bound as its own, moved in (card C-2f, D-9 (a)). Its unknown
-            // outputs are for the query around it to resolve, after that query's
-            // LIMIT, or for its set operation's common type (card C-2n, D-5).
-            ASetExpr::Query(query) => Ok(SetExpr::Query(Box::new(self.bind_query_with(
-                query,
-                order_items,
-                false,
-            )?))),
+            // A parenthesized operand of a set operation: a body that is a query's
+            // own is reached through its parentheses (`bind_query_inner`). Its
+            // unknown outputs are for the set operation's common type (card C-2n,
+            // D-5).
+            ASetExpr::Query(query) => {
+                let bound = self.bind_query_with(query, false)?;
+                Ok(SetExpr::Query(Box::new(bound)))
+            }
             // A set operation never reaches this function: `bind_set_expr` walks its chain.
             ASetExpr::SetOperation { .. } => Err(BindError::NoStatement(usize::MAX)),
             ASetExpr::Table(_) => Err(not_supported("TABLE")),
@@ -1681,30 +1646,6 @@ impl Binder<'_> {
             self.resolve_item(place, select_list, outputs)?;
         }
         Ok(())
-    }
-
-    /// A query's step at its end (card C-2n, D-5): every output of its SELECT
-    /// still unknown, through the parentheses it is written in, is text. A
-    /// VALUES list's outputs and a set operation's are typed already (§3.6).
-    fn resolve_body_unknowns(&mut self, body: &mut SetExpr) -> Result<(), BindError> {
-        let mut body = body;
-        loop {
-            match body {
-                SetExpr::Select(select) => {
-                    let select = select.as_mut();
-                    return self.resolve_items(&mut select.select_list, &mut select.outputs);
-                }
-                SetExpr::Query(query) => {
-                    for output in &mut query.outputs {
-                        if output.r#type.is_unknown() {
-                            output.r#type = PgType::bare(types::TEXT);
-                        }
-                    }
-                    body = &mut query.body;
-                }
-                SetExpr::Values(_) | SetExpr::SetOperation { .. } => return Ok(()),
-            }
-        }
     }
 
     /// An output item with its expression bound: its name (§2.5), its output
@@ -3519,10 +3460,23 @@ fn coerce_null_leaves(b: &Binder<'_>, body: &mut SetExpr, k: usize, target: PgTy
     }
 }
 
-/// The second clause over the parentheses of one SELECT, where `query`'s
-/// body is a parenthesized query (§2.6; card C-2k, D-3): the error of the
-/// first one, else `None`. The pin gives each parenthesization its own query
-/// node, the clause written after the parentheses on that node; PG17's
+/// The refusal of a row-locking clause over or in a set operation (§4), if a
+/// query of `chain`, nested parentheses' queries from the outermost in, holds
+/// one: the innermost query's first clause is named, each list in order (the
+/// grammar's `insertSelectOptions` appends a clause written after a
+/// parenthesized query to that query's own list). Read on the parse tree.
+fn refuse_first_lock(chain: &[&Query]) -> Result<(), BindError> {
+    match chain.iter().rev().find_map(|query| query.locks.first()) {
+        Some(lock) => Err(lock_not_allowed(lock)),
+        None => Ok(()),
+    }
+}
+
+/// The second clause over the parentheses of one SELECT (§2.6; card C-2k,
+/// D-3): the error of the first one, else `None`. `chain` is the queries of
+/// nested parentheses, the outermost first. The pin gives each
+/// parenthesization its own query node, the clause written after the
+/// parentheses on that node; PG17's
 /// `insertSelectOptions` puts every clause written after nested parentheses
 /// of one SELECT on that SELECT, one query at a time from the innermost out,
 /// and in each tests ORDER BY, then OFFSET, then LIMIT. So the chain of
@@ -3532,14 +3486,7 @@ fn coerce_null_leaves(b: &Binder<'_>, body: &mut SetExpr, k: usize, target: PgTy
 /// second OFFSET outranks a second LIMIT of the same query (verdict C-2k,
 /// R4). A body that is a set operation ends the chain as one SELECT does, its
 /// own clauses counting.
-fn second_clause(query: &Query) -> Option<BindError> {
-    // The chain's queries, the outermost first.
-    let mut chain = vec![query];
-    let mut body = query.body.as_ref();
-    while let ASetExpr::Query(inner) = body {
-        chain.push(inner.as_ref());
-        body = inner.body.as_ref();
-    }
+fn second_clause(chain: &[&Query]) -> Option<BindError> {
     // What the SELECT holds so far, from the innermost query out.
     let (mut ordered, mut offset, mut limit) = (false, false, false);
     for held in chain.iter().rev() {
