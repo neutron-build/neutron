@@ -3847,18 +3847,25 @@ fn t_parse_words() {
     ] {
         run(&c, "postgres", DEFAULT_PATH, sql, expected);
     }
-    run(
-        &c,
-        "postgres",
-        DEFAULT_PATH,
+    // A call, also where the word before it could end an expression.
+    for sql in [
         "SELECT isnull(a) FROM t",
-        Expect::Err(
-            "42883",
-            "function isnull(integer) does not exist",
-            "",
-            NO_FUNCTION,
-        ),
-    );
+        "SELECT a FROM t ORDER BY isnull(a)",
+        "SELECT a BETWEEN isnull(a) AND 1 FROM t",
+    ] {
+        run(
+            &c,
+            "postgres",
+            DEFAULT_PATH,
+            sql,
+            Expect::Err(
+                "42883",
+                "function isnull(integer) does not exist",
+                "",
+                NO_FUNCTION,
+            ),
+        );
+    }
     all_fail(
         &c,
         ("42704", "type \"isnull\" does not exist".to_owned()),
