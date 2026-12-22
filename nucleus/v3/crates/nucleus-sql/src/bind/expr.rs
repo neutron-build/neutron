@@ -1524,6 +1524,11 @@ impl Binder<'_> {
                     if nested.is_some_and(|nested| columns.is_none_or(|level| level <= nested)) {
                         return Err(BindError::NestedAggregate);
                     }
+                    // An aggregate of a query in a subquery of that query's own
+                    // OFFSET or LIMIT (card C-2p, D-3).
+                    if let Some(place) = state.place {
+                        return Err(BindError::AggregateNotAllowed(place.to_owned()));
+                    }
                     state.has_aggregate = true;
                     let head = FuncHead { level, ..head };
                     return self.finish_call(resolved, head, args);
@@ -1599,7 +1604,10 @@ impl Binder<'_> {
 /// wherever the aggregate itself belongs (PG 17.11, `check_agg_arguments_walker`;
 /// code reading, not run). The walk follows a chain by iteration over the one
 /// stack.
-fn argument_levels(
+///
+/// A second caller, `bind_count` (card C-2p, D-2), asks it for the columns alone, of
+/// a LIMIT or OFFSET count, `written` being the level of the count's own query.
+pub(crate) fn argument_levels(
     args: &[Expr],
     entries: &[Rte],
     written: usize,

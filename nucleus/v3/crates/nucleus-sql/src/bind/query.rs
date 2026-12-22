@@ -30,6 +30,7 @@ use sqlparser::ast::{
 
 use crate::bind::coerce::{self, Context, Failure};
 use crate::bind::common::common_type;
+use crate::bind::expr::argument_levels;
 use crate::bind::{
     Barrier, Binder, ColumnSource, Item, JoinColumn, Level, MAX_TARGET_LIST, MergedColumn,
     MergedRead, NamedInput, OrderRefusal, not_supported,
@@ -53,16 +54,20 @@ fn operator_name(op: &SetOperator) -> &'static str {
     }
 }
 
+/// A locking clause's own words, as the errors write them (§4; card C-2p, D-4).
+fn lock_words(lock: &LockClause) -> &'static str {
+    match lock.lock_type {
+        LockType::Update => "FOR UPDATE",
+        LockType::Share => "FOR SHARE",
+    }
+}
+
 /// §4's refusal of a locking clause written over a set operation: 0A000 `%s
 /// is not allowed with UNION/INTERSECT/EXCEPT`, `%s` the clause's own word
 /// (PG17 `CheckSelectLocking`), with no DETAIL and no HINT.
 fn lock_not_allowed(lock: &LockClause) -> BindError {
-    let lock = match lock.lock_type {
-        LockType::Update => "FOR UPDATE",
-        LockType::Share => "FOR SHARE",
-    };
     BindError::LockNotAllowed {
-        lock,
+        lock: lock_words(lock),
         what: "UNION/INTERSECT/EXCEPT",
     }
 }
@@ -452,6 +457,8 @@ impl Binder<'_> {
             refuse_first_lock(&chain)?;
         }
         let mut body = self.bind_set_expr(written, given)?;
+        // Taken after every body, so that no other query finds it (card C-2p, D-2).
+        let closed = self.closed_level.take();
         // A body that is not one SELECT: ORDER BY sees only the output columns (§2.6).
         let mut order_by = Vec::new();
         if let SetExpr::Select(select) = &mut body {
@@ -467,54 +474,35 @@ impl Binder<'_> {
             .rev()
             .map(|held| (held, empty_query()))
             .collect();
-        // OFFSET, then LIMIT or FETCH (§3.7), the order PG17's
-        // `transformSelectStmt` takes them in (card C-2n, D-4).
-        for (held, bound) in &mut queries {
-            match &held.limit_clause {
-                None => {}
-                Some(sqlparser::ast::LimitClause::LimitOffset {
-                    offset, limit_by, ..
-                }) => {
-                    if !limit_by.is_empty() {
-                        return Err(not_supported("LIMIT BY"));
-                    }
-                    if let Some(offset) = offset {
-                        let offset = self.bind_expr(&offset.value, Clause::Offset)?;
-                        bound.offset = Some(coerce::to_limit(self, offset, "OFFSET")?);
-                    }
-                }
-                Some(sqlparser::ast::LimitClause::OffsetCommaLimit { .. }) => {
-                    return Err(not_supported("LIMIT offset, count"));
-                }
+        // OFFSET and LIMIT are bound with the query's own scope open (card C-2p, D-2;
+        // PG17 `transformLimitClause`): the SELECT's level again, or a VALUES
+        // list's columns. A set operation has none, and its counts see the outer
+        // queries only.
+        let scope = if queries.iter().any(|(held, _)| has_count(held)) {
+            match &body {
+                SetExpr::Select(_) => closed,
+                SetExpr::Values(values) => Some(Level {
+                    items: Vec::new(),
+                    names: Vec::new(),
+                    has_aggregate: false,
+                    outputs: values.outputs.clone(),
+                    place: None,
+                }),
+                SetExpr::SetOperation { .. } | SetExpr::Query(_) => None,
             }
+        } else {
+            None
+        };
+        let own = scope.map(|level| {
+            self.levels.push(level);
+            self.level()
+        });
+        let counted = self.bind_counts(&mut queries, own);
+        // The level is closed on every path out, the error paths too.
+        if own.is_some() {
+            self.pop_level();
         }
-        for (held, bound) in &mut queries {
-            if let Some(sqlparser::ast::LimitClause::LimitOffset {
-                limit: Some(limit), ..
-            }) = &held.limit_clause
-            {
-                let limit = self.bind_expr(limit, Clause::Limit)?;
-                bound.limit = Some(coerce::to_limit(self, limit, "LIMIT")?);
-            }
-            if let Some(fetch) = &held.fetch {
-                if fetch.percent {
-                    return Err(not_supported("FETCH PERCENT"));
-                }
-                bound.with_ties = fetch.with_ties;
-                bound.limit = Some(match &fetch.quantity {
-                    None => Expr::leaf(
-                        PgType::bare(types::INT8),
-                        Head::Const {
-                            text: Some("1".to_owned()),
-                        },
-                    ),
-                    Some(expr) => {
-                        let limit = self.bind_expr(expr, Clause::Limit)?;
-                        coerce::to_limit(self, limit, "FETCH")?
-                    }
-                });
-            }
-        }
+        counted?;
         // The query's own step (card C-2n, D-5): an output of its SELECT still
         // unknown is text. A VALUES list's outputs and a set operation's are typed
         // already (§3.6).
@@ -552,6 +540,90 @@ impl Binder<'_> {
         nested.ok_or(BindError::NoStatement(usize::MAX))
     }
 
+    /// Bind the OFFSET and LIMIT counts of one query's chain of parentheses, the
+    /// innermost query first, each onto the query it is written on. `own` is the
+    /// index of the query's own level, open, where its body has one (card C-2p, D-2).
+    fn bind_counts(
+        &mut self,
+        queries: &mut [(&Query, BoundQuery)],
+        own: Option<usize>,
+    ) -> Result<(), BindError> {
+        // OFFSET, then LIMIT or FETCH (§3.7), the order PG17's
+        // `transformSelectStmt` takes them in (card C-2n, D-4).
+        for (held, bound) in &mut *queries {
+            match &held.limit_clause {
+                None => {}
+                Some(sqlparser::ast::LimitClause::LimitOffset {
+                    offset, limit_by, ..
+                }) => {
+                    if !limit_by.is_empty() {
+                        return Err(not_supported("LIMIT BY"));
+                    }
+                    if let Some(offset) = offset {
+                        bound.offset =
+                            Some(self.bind_count(&offset.value, Clause::Offset, "OFFSET", own)?);
+                    }
+                }
+                Some(sqlparser::ast::LimitClause::OffsetCommaLimit { .. }) => {
+                    return Err(not_supported("LIMIT offset, count"));
+                }
+            }
+        }
+        for (held, bound) in &mut *queries {
+            if let Some(sqlparser::ast::LimitClause::LimitOffset {
+                limit: Some(limit), ..
+            }) = &held.limit_clause
+            {
+                bound.limit = Some(self.bind_count(limit, Clause::Limit, "LIMIT", own)?);
+            }
+            if let Some(fetch) = &held.fetch {
+                if fetch.percent {
+                    return Err(not_supported("FETCH PERCENT"));
+                }
+                bound.with_ties = fetch.with_ties;
+                bound.limit = Some(match &fetch.quantity {
+                    None => Expr::leaf(
+                        PgType::bare(types::INT8),
+                        Head::Const {
+                            text: Some("1".to_owned()),
+                        },
+                    ),
+                    // FETCH's count is LIMIT's to PG17, its errors too (card C-2p, D-4).
+                    Some(expr) => self.bind_count(expr, Clause::Limit, "LIMIT", own)?,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Bind one count of the clause named `words` (§3.7), in PG17's order
+    /// (`transformLimitClause`; card C-2p, D-2): the expression, its coercion to
+    /// bigint, and then the refusal of a column of the query itself, wherever the
+    /// count holds it. An outer query's column stays.
+    fn bind_count(
+        &mut self,
+        expr: &AExpr,
+        clause: Clause,
+        words: &'static str,
+        own: Option<usize>,
+    ) -> Result<Expr, BindError> {
+        if let Some(level) = own.and_then(|own| self.levels.get_mut(own)) {
+            level.place = Some(words);
+        }
+        // The entries the count adds to the range table are its subqueries'.
+        let first_rte = self.rte.len();
+        let bound = self.bind_expr(expr, clause)?;
+        let bound = coerce::to_limit(self, bound, words)?;
+        if let Some(own) = own {
+            let entries = &self.rte[first_rte..];
+            let (columns, _) = argument_levels(std::slice::from_ref(&bound), entries, own);
+            if columns == Some(own) {
+                return Err(BindError::LimitVariables(words));
+            }
+        }
+        Ok(bound)
+    }
+
     /// Bind one row-locking clause of a query over `body` (§4), its locks
     /// added to `locks`.
     fn bind_lock(
@@ -574,8 +646,9 @@ impl Binder<'_> {
             None => self.level_inputs(body),
             Some(name) => {
                 let parts = crate::bind::name::object_name(name, &mut self.notices)?;
+                // OF names an item by its exposed name alone (card C-2p, D-4).
                 if parts.parts.len() != 1 {
-                    return Err(BindError::LockRelationNotFound(parts.written.clone()));
+                    return Err(BindError::LockNameQualified(lock_words(lock)));
                 }
                 let wanted = parts.parts[0].clone();
                 match self
@@ -583,7 +656,12 @@ impl Binder<'_> {
                     .into_iter()
                     .find(|(_, exposed)| *exposed == wanted)
                 {
-                    None => return Err(BindError::LockRelationNotFound(wanted)),
+                    None => {
+                        return Err(BindError::LockRelationNotFound {
+                            lock: lock_words(lock),
+                            relation: wanted,
+                        });
+                    }
                     Some((rte, _)) => vec![rte],
                 }
             }
@@ -644,6 +722,7 @@ impl Binder<'_> {
                         names: Vec::new(),
                         has_aggregate: false,
                         outputs: outputs.to_vec(),
+                        place: None,
                     });
                     // The outputs level's index: the one an output column's reference
                     // carries as its level (`find_bare`; card C-2i, D-4).
@@ -728,10 +807,7 @@ impl Binder<'_> {
     /// clause is checked here alike. A VALUES body is refused for a query's own
     /// clause only (PG17 `transformValuesClause`; card C-2f, D-6).
     fn check_lock(body: &SetExpr, lock: &LockClause, own: bool) -> Result<(), BindError> {
-        let word = match lock.lock_type {
-            LockType::Update => "FOR UPDATE",
-            LockType::Share => "FOR SHARE",
-        };
+        let word = lock_words(lock);
         let denied = |what: &'static str| BindError::LockNotAllowed { lock: word, what };
         let mut body = body;
         let select = loop {
@@ -1128,7 +1204,8 @@ impl Binder<'_> {
 
     /// A SELECT: one query level, bound in PG 17.11's order (card C-2n, D-4): FROM, the
     /// select list, WHERE, HAVING, ORDER BY, GROUP BY, DISTINCT; OFFSET and LIMIT
-    /// are the query's ([`Binder::bind_query_with`]).
+    /// are the query's ([`Binder::bind_query_inner`]), which are bound with this level
+    /// open again: it is left in [`Binder::closed_level`] (card C-2p, D-2).
     fn bind_select(
         &mut self,
         select: &Select,
@@ -1305,15 +1382,20 @@ impl Binder<'_> {
             }
         }
         let has_aggregate = self.levels[level].has_aggregate;
-        let items = std::mem::take(&mut self.levels[level].items);
-        self.pop_level();
-        let from = items
-            .into_iter()
+        // The joins go into the statement; what a name can reach stays in the level,
+        // for the query's OFFSET and LIMIT (card C-2p, D-2).
+        let from = self.levels[level]
+            .items
+            .iter_mut()
             .map(|item| FromItem {
                 base: item.base,
-                joins: item.joins,
+                joins: std::mem::take(&mut item.joins),
             })
             .collect();
+        self.closed_level = self.levels.pop().map(|level| Level {
+            has_aggregate: false,
+            ..level
+        });
         Ok(BoundSelect {
             from,
             where_clause,
@@ -1775,6 +1857,7 @@ impl Binder<'_> {
                         .collect(),
                     has_aggregate: false,
                     outputs: Vec::new(),
+                    place: None,
                 };
                 self.barriers.push((self.level(), Barrier::JoinOn));
                 self.levels.push(level);
@@ -3485,10 +3568,15 @@ fn refuse_first_lock(chain: &[&Query]) -> Result<(), BindError> {
 /// named: two ORDER BY clauses outrank a LIMIT written outside them, and a
 /// second OFFSET outranks a second LIMIT of the same query (verdict C-2k,
 /// R4). A body that is a set operation ends the chain as one SELECT does, its
-/// own clauses counting.
+/// own clauses counting. After those three tests come the row-limit options of a
+/// query that holds an OFFSET, LIMIT or FETCH (card C-2p, D-1): none over a FETCH
+/// … WITH TIES, and a WITH TIES needs an ORDER BY and no SKIP LOCKED, each as
+/// written so far, on the query itself or on one inside it.
 fn second_clause(chain: &[&Query]) -> Option<BindError> {
     // What the SELECT holds so far, from the innermost query out.
     let (mut ordered, mut offset, mut limit) = (false, false, false);
+    // The options: whether a WITH TIES is held, and whether a clause so far skips locked rows.
+    let (mut ties, mut skips) = (false, false);
     for held in chain.iter().rev() {
         if held.order_by.is_some() && ordered {
             return Some(BindError::MultipleOrderBy);
@@ -3500,6 +3588,22 @@ fn second_clause(chain: &[&Query]) -> Option<BindError> {
             return Some(BindError::MultipleLimit);
         }
         ordered |= held.order_by.is_some();
+        skips |= held
+            .locks
+            .iter()
+            .any(|lock| matches!(lock.nonblock, Some(sqlparser::ast::NonBlock::SkipLocked)));
+        if has_offset(held) || has_limit(held) {
+            if ties {
+                return Some(BindError::MultipleLimitOptions);
+            }
+            ties = held.fetch.as_ref().is_some_and(|fetch| fetch.with_ties);
+            if ties && !ordered {
+                return Some(BindError::TiesWithoutOrderBy);
+            }
+            if ties && skips {
+                return Some(BindError::TiesWithSkipLocked);
+            }
+        }
         offset |= has_offset(held);
         limit |= has_limit(held);
     }
@@ -3524,6 +3628,20 @@ fn has_offset(query: &Query) -> bool {
             ..
         })
     )
+}
+
+/// Whether `query` holds an OFFSET, LIMIT or FETCH count: an expression to bind
+/// (card C-2p, D-2). `FETCH FIRST ROW ONLY` holds none.
+fn has_count(query: &Query) -> bool {
+    has_offset(query)
+        || matches!(
+            &query.limit_clause,
+            Some(sqlparser::ast::LimitClause::LimitOffset { limit: Some(_), .. })
+        )
+        || query
+            .fetch
+            .as_ref()
+            .is_some_and(|fetch| fetch.quantity.is_some())
 }
 
 /// The one SELECT a body is, through the parentheses of nested queries;

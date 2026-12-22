@@ -189,8 +189,13 @@ pub(crate) struct Level {
     /// The output columns of the body whose ORDER BY expression this level
     /// is the namespace of, as the level's one input (card C-2f, D-9 (b),
     /// (c)): a bare name of them binds here, as a reference that is no
-    /// relation's. Empty for every other level.
+    /// relation's. So are the columns of a VALUES list whose OFFSET and LIMIT are
+    /// bound (card C-2p, D-2). Empty for every other level.
     pub outputs: Vec<OutputColumn>,
+    /// The clause an aggregate that belongs to this level is refused in, 42803:
+    /// OFFSET, then LIMIT, while the counts of the level's own query are bound
+    /// (card C-2p, D-3). `None` at every other time.
+    pub place: Option<&'static str>,
 }
 
 /// What keeps a level's items from being seen from the level above it
@@ -268,6 +273,12 @@ pub(crate) struct Binder<'a> {
     /// DO UPDATE's SET and WHERE (`bind_conflict`) and in RETURNING (card
     /// C-2i, D-7 (b)). `None` everywhere else.
     pub(crate) insert_target: Option<usize>,
+    /// The level of the SELECT bound last, closed (card C-2p, D-2): what its
+    /// FROM items expose, the joins gone into the bound statement. An inner
+    /// query ends before the one around it, so after a body that is one SELECT
+    /// it is that SELECT's, and `bind_query_inner` takes it there, after every
+    /// body, to open it again for OFFSET and LIMIT.
+    pub(crate) closed_level: Option<Level>,
 }
 
 /// What the binder carries while the ORDER BY expression of a body that is
@@ -328,6 +339,7 @@ pub fn bind(statement: &Statement, input: &BindInput<'_>) -> Result<BoundStateme
         resolve_unknowns: true,
         order_refusal: None,
         insert_target: None,
+        closed_level: None,
     };
     let cat = binder.cat;
     let mut bound = binder.bind_statement(statement)?;
@@ -353,6 +365,7 @@ impl<'a> Binder<'a> {
             names: Vec::new(),
             has_aggregate: false,
             outputs: Vec::new(),
+            place: None,
         });
         self.levels.len() - 1
     }
