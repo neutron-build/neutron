@@ -86,51 +86,19 @@ pub(crate) fn set_outputs(body: &SetExpr) -> &[OutputColumn] {
 /// A select list as written: each item's expression and alias.
 type AstItems<'a> = Vec<(Option<&'a AExpr>, Option<&'a Ident>)>;
 
-/// What a wildcard gives: its select-list items and its output columns.
-type Expanded = (Vec<BoundItem>, Vec<OutputColumn>);
-
-/// Where the projections of a select list lie among its output columns
-/// (§2.6; card C-2m): a projection that is an expression gives one, a
-/// wildcard as many as it expands to.
-struct Places {
-    /// Where each projection's first output column lies in the select list.
+/// What GROUP BY and ORDER BY read of the select list bound before them (§2.6;
+/// card C-2n, D-4): where each projection's select items lie, what each is
+/// called, and which hold an aggregate. A projection that is an expression
+/// gives one select item, a wildcard as many as it expands to (card C-2m).
+#[derive(Default)]
+struct Projections {
+    /// Where each projection's first select item lies in the select list.
     places: Vec<usize>,
-    /// How many output columns each projection gives.
-    counts: Vec<usize>,
-}
-
-impl Places {
-    /// The projection that gives the output column at `place`, or `None` past
-    /// the last. The places rise, so the projection is the last one at or
-    /// before `place`: one that gives no column (a wildcard over no column)
-    /// shares its place with the next and is passed.
-    fn projection_at(&self, place: usize) -> Option<usize> {
-        let projection = self
-            .places
-            .partition_point(|&at| at <= place)
-            .checked_sub(1)?;
-        let first = self.places.get(projection)?;
-        let count = self.counts.get(projection)?;
-        (place - first < *count).then_some(projection)
-    }
-}
-
-/// How a GROUP BY item bound (§2.6; card C-2l): a select item's expression,
-/// by position or by an output column's name, which is that select item
-/// itself, bound once and kept for the select list by
-/// [`Binder::bind_shared_item`]; or an expression of GROUP BY's own.
-enum GroupByBinding {
-    /// The select item at `place` of the select list, which the projection
-    /// `projection` as written gives: the projection's own expression, or a
-    /// column of a wildcard (§2.6: a position is an output column; card C-2m).
-    Item {
-        /// The projection's index.
-        projection: usize,
-        /// The select item's index, a wildcard's columns counted.
-        place: usize,
-    },
-    /// An expression bound in GROUP BY's clause.
-    Own(Expr),
+    /// Each projection's output name, as bound, `None` for a wildcard: what a
+    /// bare name of ORDER BY or GROUP BY names an output column by.
+    names: Vec<Option<String>>,
+    /// For each select item, whether it holds an aggregate of the level.
+    aggregates: Vec<bool>,
 }
 
 pub(crate) fn ast_items_public(projection: &[SelectItem]) -> AstItems<'_> {
@@ -399,13 +367,26 @@ impl Binder<'_> {
     /// Bind a query (docs/C-2-binder.md §4's queries): a statement's own, or a
     /// subquery's, in FROM or in an expression.
     pub(crate) fn bind_query(&mut self, query: &Query) -> Result<BoundQuery, BindError> {
+        self.bind_whole_query(query, true)
+    }
+
+    /// Bind an INSERT's source query (§3.8): as [`Binder::bind_query`], but an
+    /// output left unknown stays unknown, for the target column's type (card
+    /// C-2n, D-5; PG17 `transformInsertStmt` clears `p_resolve_unknowns`).
+    pub(crate) fn bind_source_query(&mut self, query: &Query) -> Result<BoundQuery, BindError> {
+        self.bind_whole_query(query, false)
+    }
+
+    /// A query that is no operand and no parenthesized body; `resolve` is
+    /// [`Binder::resolve_unknowns`] for it.
+    fn bind_whole_query(&mut self, query: &Query, resolve: bool) -> Result<BoundQuery, BindError> {
         // A subquery's output expressions are its own select list's, whatever
         // clause the expression around it is bound in: one written in RETURNING
         // is RETURNING's only at its own level, so an aggregate in a subquery of
         // RETURNING is the subquery's and binds, as PG17's is its query's (§2.6;
         // card C-2k, D-4).
         let saved = std::mem::replace(&mut self.output_clause, Clause::SelectList);
-        let bound = self.bind_query_with(query, None);
+        let bound = self.bind_query_with(query, None, resolve);
         self.output_clause = saved;
         let bound = bound?;
         // After every fault of this query's own, before the query around it
@@ -416,19 +397,21 @@ impl Binder<'_> {
 
     /// [`Binder::bind_query`], with `pushed`, an ORDER BY written over the
     /// parentheses `query` is written in, which the query binds as its own
-    /// (card C-2f, D-9 (a); `None` for a query with no such clause over it).
+    /// (card C-2f, D-9 (a); `None` for a query with no such clause over it),
+    /// and `resolve`, whether the query resolves its unknown outputs at its
+    /// end (card C-2n, D-5).
     fn bind_query_with(
         &mut self,
         query: &Query,
         pushed: Option<&[OrderByExpr]>,
+        resolve: bool,
     ) -> Result<BoundQuery, BindError> {
-        // A query of its own resolves its outputs' unknowns, whatever its neighbour is.
+        // Whether a query resolves its outputs' unknowns is its own, whatever its neighbour is.
         // It binds without the refusal an enclosing ORDER BY expression carries: a
         // subquery of that expression is any other query, and its aggregates are its own
         // (card C-2e, follow-up C-2d-F3).
-        let saved = self.resolve_unknowns;
+        let saved = std::mem::replace(&mut self.resolve_unknowns, resolve);
         let saved_refusal = self.order_refusal.take();
-        self.resolve_unknowns = true;
         let bound = self.bind_query_inner(query, pushed);
         self.order_refusal = saved_refusal;
         self.resolve_unknowns = saved;
@@ -489,7 +472,8 @@ impl Binder<'_> {
                 order_by.push(self.bind_output_order(&body, item)?);
             }
         }
-        // LIMIT, OFFSET and FETCH (§3.7).
+        // OFFSET, then LIMIT or FETCH (§3.7), the order PG17's
+        // `transformSelectStmt` takes them in (card C-2n, D-4).
         let mut limit = None;
         let mut offset = None;
         let mut with_ties = false;
@@ -503,13 +487,13 @@ impl Binder<'_> {
                 if !limit_by.is_empty() {
                     return Err(not_supported("LIMIT BY"));
                 }
-                if let Some(expr) = l {
-                    let bound = self.bind_expr(expr, Clause::Limit)?;
-                    limit = Some(coerce::to_limit(self, bound, "LIMIT")?);
-                }
                 if let Some(offset_expr) = o {
                     let bound = self.bind_expr(&offset_expr.value, Clause::Offset)?;
                     offset = Some(coerce::to_limit(self, bound, "OFFSET")?);
+                }
+                if let Some(expr) = l {
+                    let bound = self.bind_expr(expr, Clause::Limit)?;
+                    limit = Some(coerce::to_limit(self, bound, "LIMIT")?);
                 }
             }
             Some(sqlparser::ast::LimitClause::OffsetCommaLimit { .. }) => {
@@ -535,6 +519,10 @@ impl Binder<'_> {
                     limit = Some(coerce::to_limit(self, bound, "FETCH")?);
                 }
             }
+        }
+        // The query's own step (card C-2n, D-5): an output still unknown is text.
+        if self.resolve_unknowns {
+            self.resolve_body_unknowns(&mut body)?;
         }
         // The row-locking clauses (§4). Over a body that is a set operation, through
         // parentheses, the first clause written over it, the innermost parenthesized
@@ -677,6 +665,8 @@ impl Binder<'_> {
                     if let Some(refusal) = refusal.failure(set_operation, bare_output_column) {
                         return Err(refusal);
                     }
+                    // A key left unknown sorts as text (card C-2n, D-5).
+                    let bound = self.unknown_to_text(bound)?;
                     return Ok(SortKey {
                         key: OrderKey::Expr(bound),
                         desc: is_desc(item),
@@ -974,16 +964,14 @@ impl Binder<'_> {
                     if !steps.is_empty() {
                         Self::refuse_operand_lock(other)?;
                     }
-                    // A leaf of a set operation keeps its unknowns for the common type (§3.6).
-                    let saved = self.resolve_unknowns;
-                    self.resolve_unknowns = steps.is_empty();
+                    // An operand of a set operation keeps its unknowns for the common
+                    // type (§3.6): it has no step of its own that resolves them, which
+                    // is the whole query's (`bind_query_inner`; card C-2n, D-5).
                     // The leftmost operand takes the query's ORDER BY items only when it
                     // is the whole body: bound in an arm's level they were bound twice,
                     // and `bind_output_order` binds them once (card C-2e, follow-up C-2d-F3).
                     let own_items = steps.is_empty().then_some(order_items).flatten();
-                    let bound = self.bind_set_leaf(other, own_items);
-                    self.resolve_unknowns = saved;
-                    let bound = bound?;
+                    let bound = self.bind_set_leaf(other, own_items)?;
                     // An operand is a query of its own, whose target list is
                     // checked before the next is bound (card C-2m, D-5); a
                     // whole body's is, once its query is bound.
@@ -1020,13 +1008,7 @@ impl Binder<'_> {
                     return Err(not_supported("BY NAME"));
                 }
             };
-            let mut right = {
-                let saved = self.resolve_unknowns;
-                self.resolve_unknowns = false;
-                let bound = self.bind_set_leaf(right, None);
-                self.resolve_unknowns = saved;
-                bound?
-            };
+            let mut right = self.bind_set_leaf(right, None)?;
             check_target_list(&right, &[])?;
             let left_types: Vec<PgType> = set_outputs(&first).iter().map(|o| o.r#type).collect();
             let right_types: Vec<PgType> = set_outputs(&right).iter().map(|o| o.r#type).collect();
@@ -1040,7 +1022,8 @@ impl Binder<'_> {
                 common.push(common_type(self, &[*l, *r], operator_name(op))?);
             }
             // Every operand so far takes the common type.
-            coerce_set_outputs(self, &mut first, &common, operator_name(op))?;
+            let failure = |_: usize| Failure::Common(operator_name(op).to_owned());
+            coerce_set_outputs(self, &mut first, &common, &failure)?;
             for step in &mut rest {
                 let mut right = std::mem::replace(
                     step.right.as_mut(),
@@ -1049,10 +1032,10 @@ impl Binder<'_> {
                         outputs: Vec::new(),
                     }),
                 );
-                coerce_set_outputs(self, &mut right, &common, operator_name(op))?;
+                coerce_set_outputs(self, &mut right, &common, &failure)?;
                 *step.right = right;
             }
-            coerce_set_outputs(self, &mut right, &common, operator_name(op))?;
+            coerce_set_outputs(self, &mut right, &common, &failure)?;
             rest.push(SetOp {
                 operator,
                 all,
@@ -1111,10 +1094,14 @@ impl Binder<'_> {
                 Ok(SetExpr::Values(BoundValues { rows, outputs }))
             }
             // A parenthesized query: an ORDER BY written over the parentheses is
-            // bound as its own, moved in (card C-2f, D-9 (a)).
-            ASetExpr::Query(query) => Ok(SetExpr::Query(Box::new(
-                self.bind_query_with(query, order_items)?,
-            ))),
+            // bound as its own, moved in (card C-2f, D-9 (a)). Its unknown
+            // outputs are for the query around it to resolve, after that query's
+            // LIMIT, or for its set operation's common type (card C-2n, D-5).
+            ASetExpr::Query(query) => Ok(SetExpr::Query(Box::new(self.bind_query_with(
+                query,
+                order_items,
+                false,
+            )?))),
             // A set operation never reaches this function: `bind_set_expr` walks its chain.
             ASetExpr::SetOperation { .. } => Err(BindError::NoStatement(usize::MAX)),
             ASetExpr::Table(_) => Err(not_supported("TABLE")),
@@ -1125,7 +1112,9 @@ impl Binder<'_> {
         }
     }
 
-    /// A VALUES list: each column takes one type over every row (§3.6).
+    /// A VALUES list used as a query: each column takes one type over every row
+    /// (§3.6), text when it is unknown in every row, wherever the list stands (card
+    /// C-2n, D-5).
     fn bind_values(
         &mut self,
         rows: &[sqlparser::ast::Parens<Vec<AExpr>>],
@@ -1151,38 +1140,30 @@ impl Binder<'_> {
             }
             bound_rows.push(bound);
         }
-        let mut columns = Vec::with_capacity(width);
+        // Column by column: the column's common type, text when every row's is
+        // unknown, then each row's coercion to it from the first row on, before
+        // the next column's type is looked for. So the first column a parameter
+        // stands in types it (PG17 `transformValuesClause`; card C-2n, D-5).
         for column in 0..width {
             let types_in: Vec<PgType> = bound_rows.iter().map(|row| row[column].ty).collect();
             let common = common_type(self, &types_in, "VALUES")?;
-            let all_unknown = types_in.iter().all(|t| t.oid == types::UNKNOWN);
-            columns.push(if all_unknown && !self.resolve_unknowns {
-                types::unknown()
-            } else {
-                common
-            });
-        }
-        for row in &mut bound_rows {
-            for (expr, column) in row.iter_mut().zip(&mut columns) {
-                // A leaf of a set operation leaves an all-unknown column unknown.
-                if !self.resolve_unknowns && column.oid == types::UNKNOWN {
-                    continue;
-                }
-                let moved = std::mem::replace(expr, Expr::placeholder());
-                *expr = coerce::coerce(
+            for row in &mut bound_rows {
+                let moved = std::mem::replace(&mut row[column], Expr::placeholder());
+                row[column] = coerce::coerce(
                     self,
                     moved,
-                    PgType::bare(column.oid),
+                    PgType::bare(common.oid),
                     Context::Implicit,
                     &Failure::Implicit,
                 )?;
-                column.oid = expr.ty.oid;
             }
         }
         Ok(bound_rows)
     }
 
-    /// A SELECT: one query level, bound in the doc's transform order.
+    /// A SELECT: one query level, bound in PG 17.11's order (card C-2n, D-4): FROM, the
+    /// select list, WHERE, HAVING, ORDER BY, GROUP BY, DISTINCT; OFFSET and LIMIT
+    /// are the query's ([`Binder::bind_query_with`]).
     fn bind_select(
         &mut self,
         select: &Select,
@@ -1207,6 +1188,33 @@ impl Binder<'_> {
             let bound = self.bind_table_with_joins(item)?;
             self.add_item(bound)?;
         }
+        // The select list (§2.5), from left to right, a wildcard in its place: before
+        // every other clause but FROM, as PG17's `transformSelectStmt` has it
+        // (card C-2n, D-4). An item left unknown stays so until a clause below or the
+        // query's end makes it text (D-5).
+        let written = ast_items_public(&select.projection);
+        let mut select_list = Vec::with_capacity(written.len());
+        let mut outputs = Vec::with_capacity(written.len());
+        let mut projections = Projections::default();
+        // Whether each item holds an aggregate of this level is read off the
+        // level's flag, cleared before each projection and at the end the OR of all.
+        let mut has_aggregate = self.levels[level].has_aggregate;
+        for (item, (expr, alias)) in select.projection.iter().zip(&written) {
+            let place = select_list.len();
+            self.levels[level].has_aggregate = false;
+            self.bind_select_item(item, *expr, *alias, &mut select_list, &mut outputs)?;
+            let held = self.levels[level].has_aggregate;
+            has_aggregate |= held;
+            projections.places.push(place);
+            // An unknown literal of the select list keeps `?column?` in a grouped
+            // level too: nothing renames it (§2.5's observed pair; PG 17.11).
+            projections.names.push(
+                expr.and(outputs.get(place))
+                    .map(|output: &OutputColumn| output.name.clone()),
+            );
+            projections.aggregates.resize(select_list.len(), held);
+        }
+        self.levels[level].has_aggregate = has_aggregate;
         // WHERE (§3.7).
         let where_clause = match &select.selection {
             None => None,
@@ -1215,100 +1223,6 @@ impl Binder<'_> {
                 Some(coerce::to_boolean(self, bound, "WHERE")?)
             }
         };
-        let written = ast_items_public(&select.projection);
-        // Each projection's output columns are counted before anything reads a
-        // position (§2.6: a position is an output column, a wildcard's columns
-        // counted; card C-2m, D-1), so each wildcard is bound here, once: its
-        // own fault comes before a GROUP BY item's, as PG17 transforms the
-        // target list before the group clause. The select list takes the
-        // columns below, at their place.
-        let mut expanded: Vec<Option<Expanded>> = Vec::with_capacity(written.len());
-        let mut columns = Places {
-            places: Vec::with_capacity(written.len()),
-            counts: Vec::with_capacity(written.len()),
-        };
-        let mut width = 0;
-        for (index, item) in select.projection.iter().enumerate() {
-            let wildcard = match self.bind_wildcard(item) {
-                Ok(wildcard) => wildcard,
-                Err(error) => {
-                    // The target list is transformed from left to right: a
-                    // fault of a projection before the wildcard comes first,
-                    // as it did when the select list bound both. On this path
-                    // the level is given up, so nothing is bound twice in a
-                    // statement that binds.
-                    let (mut items, mut outputs) = (Vec::new(), Vec::new());
-                    for (item, (expr, alias)) in select.projection.iter().zip(&written).take(index)
-                    {
-                        self.bind_select_item(item, *expr, *alias, &mut items, &mut outputs)?;
-                    }
-                    return Err(error);
-                }
-            };
-            let count = wildcard.as_ref().map_or(1, |(_, outputs)| outputs.len());
-            columns.places.push(width);
-            columns.counts.push(count);
-            width += count;
-            expanded.push(wildcard);
-        }
-        // GROUP BY (§2.6). An item by position or by an output column's name
-        // is a select item's expression, and PG17 does not transform it again:
-        // `findTargetlistEntrySQL92` gives the targetlist entry, which the
-        // group clause shares with the select list. Here GROUP BY binds first,
-        // so the item is bound once, in GROUP BY's own clause, and the select
-        // list takes that binding (card C-2i, follow-up C-2i-F2): at the base
-        // and the card's tip the select list bound it a second time, so a
-        // tower of `(SELECT … GROUP BY 1)` doubled the range table and the
-        // record at each level, 512 entries at depth 8. `shared` holds, by a
-        // projection's index, the binding GROUP BY made of it; a wildcard's
-        // columns are bound already, in `expanded`, and an item that is one of
-        // them binds nothing (card C-2m). The item is
-        // then the group key itself: `group_by` holds a reference to it, by
-        // its place in the select list, and no second copy of the binding
-        // (card C-2l). The copy made each grouped level of such a tower hold
-        // the level below twice, 2^depth nodes of a statement linear in its
-        // text (917,498 at depth 16, 14,680,058 at depth 20: verdict C-2i's
-        // ESCALATE E1), and every walk over the statement walked them all.
-        let group_by_exprs: &[AExpr] = match &select.group_by {
-            GroupByExpr::Expressions(exprs, _) => exprs,
-            GroupByExpr::All(_) => &[],
-        };
-        let mut shared: Vec<Option<Expr>> = vec![None; written.len()];
-        let mut group_by = Vec::new();
-        let mut group_columns = Vec::new();
-        for expr in group_by_exprs {
-            match self.bind_group_by(expr, &written, &columns, &mut shared)? {
-                GroupByBinding::Item { projection, place } => {
-                    // The one binding, which the select list keeps: a
-                    // wildcard's column as expanded above, or the expression,
-                    // which is always there once `bind_shared_item` answers.
-                    // It is read for the grouping column and for the type the
-                    // level groups by, as bound (a later coercion of the
-                    // output stands above it, §3.6, §3.8; card C-2l).
-                    let bound = match &expanded[projection] {
-                        Some((items, _)) => items
-                            .get(place - columns.places[projection])
-                            .map(|item| &item.expr),
-                        None => shared[projection].as_ref(),
-                    };
-                    // A plain column, which the item's expression may be, is
-                    // a grouping column, as an `Expr` key's plain column is.
-                    if let Some(Head::Column { rte, attno, .. }) = bound.map(|bound| &bound.head) {
-                        group_columns.push((*rte, *attno));
-                    }
-                    // The item's place in the select list, and the type the
-                    // level groups by, as bound.
-                    let ty = bound.map_or_else(crate::types::unknown, |bound| bound.ty);
-                    group_by.push(GroupKey::SelectItem { item: place, ty });
-                }
-                GroupByBinding::Own(bound) => {
-                    if let Head::Column { rte, attno, .. } = &bound.head {
-                        group_columns.push((*rte, *attno));
-                    }
-                    group_by.push(GroupKey::Expr(bound));
-                }
-            }
-        }
         // HAVING.
         let having = match &select.having {
             None => None,
@@ -1317,53 +1231,62 @@ impl Binder<'_> {
                 Some(coerce::to_boolean(self, bound, "HAVING")?)
             }
         };
-        // The select list (§2.5). Every projection adds the output columns
-        // counted above, so its first one lies at `columns.places` of it: an
-        // expression gives one, and a wildcard's columns shift the places of
-        // the projections after it (card C-2m).
-        let mut select_list = Vec::with_capacity(width);
-        let mut outputs = Vec::with_capacity(width);
-        for (index, (item, (expr, alias))) in select.projection.iter().zip(&written).enumerate() {
-            // A wildcard's columns, bound above, before GROUP BY (card C-2m).
-            // An item GROUP BY bound: the select list keeps the one binding,
-            // in GROUP BY's clause, and its column references are read there,
-            // where they were bound once. An unknown is resolved already, as
-            // the select list resolves one (§3.3), so one expression is the
-            // group key and the output. An item with no such binding binds
-            // here.
-            if let Some((items, item_outputs)) = expanded[index].take() {
-                select_list.extend(items);
-                outputs.extend(item_outputs);
-            } else if let Some(bound) = shared[index].take()
-                && let Some(expr) = *expr
-            {
-                self.push_output_item(expr, *alias, bound, &mut select_list, &mut outputs)?;
-            } else {
-                self.bind_select_item(item, *expr, *alias, &mut select_list, &mut outputs)?;
-            }
-        }
-        let distinct = matches!(select.distinct, Some(Distinct::Distinct));
-        // An unknown literal of the select list keeps `?column?` in a grouped
-        // level too: nothing renames it (§2.5's observed pair; PG 17.11).
-        // Each item's output name, as bound, when the item has exactly one
-        // output column: what ORDER BY's bare name matches first (§2.6).
-        let mut item_names = Vec::with_capacity(written.len());
-        for ((place, count), (expr, _)) in columns.places.iter().zip(&columns.counts).zip(&written)
-        {
-            item_names.push((*count == 1 && expr.is_some()).then(|| outputs[*place].name.clone()));
-        }
         // ORDER BY (§2.6): a bare name an output column's name first.
         let mut order_by = Vec::new();
         if let Some(items) = order_items {
             for item in items {
-                let key =
-                    self.bind_order_by(&columns.places, &item_names, &select_list, item, distinct)?;
+                let key = self.bind_order_by(&projections, &mut select_list, &mut outputs, item)?;
                 order_by.push(SortKey {
                     key,
                     desc: is_desc(item),
                     nulls_first: item.options.nulls_first,
                 });
             }
+        }
+        // GROUP BY (§2.6). An item by position or by an output column's name
+        // is a select item, which the select list bound above, once, and PG17
+        // does not transform it again: `findTargetlistEntrySQL92` gives the
+        // targetlist entry, which the group clause shares. So the item is the
+        // group key itself: `group_by` holds a reference to it, by its place in
+        // the select list, and no second copy of the binding (card C-2l). The
+        // copy made each grouped level of a tower of `(SELECT … GROUP BY 1)` hold
+        // the level below twice, 2^depth nodes of a statement linear in its
+        // text (917,498 at depth 16, 14,680,058 at depth 20: verdict C-2i's
+        // ESCALATE E1), and every walk over the statement walked them all.
+        let group_by_exprs: &[AExpr] = match &select.group_by {
+            GroupByExpr::Expressions(exprs, _) => exprs,
+            GroupByExpr::All(_) => &[],
+        };
+        let mut group_by = Vec::new();
+        let mut group_columns = Vec::new();
+        for expr in group_by_exprs {
+            let key = self.bind_group_by(expr, &projections, &mut select_list, &mut outputs)?;
+            // A key that is a plain column, a select item's expression or an
+            // expression of GROUP BY's own, is a grouping column. The item is
+            // read as bound here (a later coercion of the output stands above
+            // it, §3.6, §3.8; card C-2l).
+            let bound = match &key {
+                GroupKey::SelectItem { item, .. } => select_list.get(*item).map(|item| &item.expr),
+                GroupKey::Expr(expr) => Some(expr),
+            };
+            if let Some(Head::Column { rte, attno, .. }) = bound.map(|bound| &bound.head) {
+                group_columns.push((*rte, *attno));
+            }
+            group_by.push(key);
+        }
+        // DISTINCT, after GROUP BY (card C-2n, D-4): an ORDER BY expression is one of
+        // the select list (§2.6; a reference is in it as it stands), and then
+        // every item still unknown is text (D-5).
+        let distinct = matches!(select.distinct, Some(Distinct::Distinct));
+        if distinct {
+            for key in &order_by {
+                if let OrderKey::Expr(key) = &key.key
+                    && !select_list.iter().any(|entry| entry.expr.same_as(key))
+                {
+                    return Err(BindError::DistinctOrderBy);
+                }
+            }
+            self.resolve_items(&mut select_list, &mut outputs)?;
         }
         // §2.6: a level is grouped by GROUP BY, HAVING or an aggregate of its
         // own, the select list's, HAVING's or ORDER BY's; ORDER BY is bound
@@ -1443,20 +1366,17 @@ impl Binder<'_> {
 
     /// One GROUP BY item (§2.6): a bare name an input column first, then an
     /// output column's name; an integer an output column's position, a
-    /// wildcard's columns counted, `columns` saying which projection gives
-    /// which (card C-2m). A position on a wildcard's column binds nothing: the
-    /// wildcard is bound before GROUP BY. An item
-    /// that is a select item's expression is bound once, for the group clause
-    /// and the select list ([`Binder::bind_shared_item`]; card C-2i,
-    /// follow-up C-2i-F2), and is then that item ([`GroupKey::SelectItem`];
-    /// card C-2l). Anything else is an expression of GROUP BY's own.
+    /// wildcard's columns counted (card C-2m). An item that is an output column
+    /// is a reference to its select item, which the select list bound before
+    /// GROUP BY ([`GroupKey::SelectItem`]; card C-2l; card C-2n, D-4). Anything
+    /// else is an expression of GROUP BY's own.
     fn bind_group_by(
         &mut self,
         expr: &AExpr,
-        written: &AstItems<'_>,
-        columns: &Places,
-        shared: &mut [Option<Expr>],
-    ) -> Result<GroupByBinding, BindError> {
+        projections: &Projections,
+        select_list: &mut [BoundItem],
+        outputs: &mut [OutputColumn],
+    ) -> Result<GroupKey, BindError> {
         if let Some(position) = number_position(expr) {
             // A number that is not an int4 is no position of GROUP BY either:
             // its 42601 names GROUP BY.
@@ -1466,60 +1386,37 @@ impl Binder<'_> {
                 Err(other) => return Err(other),
             };
             // A position of 1 or more; its output column's place is one less.
-            let item = if position >= 1 {
+            let place = if position >= 1 {
                 usize::try_from(position - 1).ok()
             } else {
                 None
             }
-            .and_then(|place| columns.projection_at(place).map(|found| (found, place)));
-            let Some((projection, place)) = item else {
+            .filter(|place| *place < select_list.len());
+            let Some(place) = place else {
                 return Err(BindError::GroupByPosition(position));
             };
-            // An expression binds once, here; a wildcard's column is bound.
-            if let Some(target) = written[projection].0 {
-                self.bind_shared_item(target, projection, shared)?;
-            }
-            return Ok(GroupByBinding::Item { projection, place });
+            return self.group_item(place, projections, select_list, outputs);
         }
         if let AExpr::Identifier(id) = expr {
             // The input column first.
             match self.resolve_column(std::slice::from_ref(id), Clause::GroupBy) {
-                Ok(found) => return Ok(GroupByBinding::Own(found)),
+                Ok(found) => return Ok(GroupKey::Expr(found)),
                 Err(BindError::ColumnNotFound { .. }) => {}
                 Err(other) => return Err(other),
             }
-            // Then an output column's name.
+            // Then an output column's name, of the names ORDER BY reads.
             let name = crate::bind::name::identifier(id, &mut self.notices);
             let mut found = None;
-            for (index, (out_expr, alias)) in written.iter().enumerate() {
-                let mut more = Vec::new();
-                let output = match alias {
-                    Some(alias) => Some(crate::bind::name::identifier(alias, &mut more)),
-                    None => out_expr.map(|e| {
-                        crate::bind::expr::output_name(
-                            None,
-                            e,
-                            None,
-                            &mut more,
-                            &mut self.custom_namer(),
-                        )
-                    }),
-                };
-                self.notices.extend(more);
+            for (output, place) in projections.names.iter().zip(&projections.places) {
                 if output.as_deref() == Some(name.as_str()) {
                     if found.is_some() {
                         return Err(BindError::AmbiguousGroupBy(name));
                     }
-                    found = Some(index);
+                    found = Some(*place);
                 }
             }
-            return match found.and_then(|index| written[index].0.map(|target| (index, target))) {
-                Some((projection, target)) => self
-                    .bind_shared_item(target, projection, shared)
-                    .map(|()| GroupByBinding::Item {
-                        projection,
-                        place: columns.places[projection],
-                    }),
+            return match found {
+                Some(place) => self.group_item(place, projections, select_list, outputs),
                 None => Err(BindError::ColumnNotFound {
                     column: name,
                     unreachable: None,
@@ -1529,37 +1426,50 @@ impl Binder<'_> {
         if bare_constant(expr) {
             return Err(BindError::NonIntegerGroupBy);
         }
-        self.bind_expr(expr, Clause::GroupBy)
-            .map(GroupByBinding::Own)
+        let bound = self.bind_expr(expr, Clause::GroupBy)?;
+        self.own_key(bound, select_list, outputs)
+            .map(GroupKey::Expr)
     }
 
-    /// A select item's expression as a GROUP BY item takes it (§2.6; card
-    /// C-2i, follow-up C-2i-F2): bound once, in GROUP BY's own clause, where
-    /// an aggregate in it is refused as `… in GROUP BY`, and an unknown one
-    /// resolved to text as the select list resolves it (§3.3): PG17's group
-    /// clause is the targetlist entry's expression, one expression for the
-    /// group key and the output column. The binding is kept in `shared` at
-    /// `index`, the item's projection's (card C-2m: not its place, which a
-    /// wildcard before it shifts), for the select list, which binds nothing of it
-    /// again and keeps it as its item; the group key is then that item, by
-    /// reference, and a second GROUP BY item naming the same select item
-    /// refers to it too (card C-2l: no copy is made here).
-    fn bind_shared_item(
+    /// The group key that is the select item at `place` (§2.6; card C-2n, D-4):
+    /// refused, 42803, when the item holds an aggregate of this level (PG17
+    /// `checkTargetlistEntrySQL92`); an unknown one is text from here on (D-5).
+    /// The key keeps the item's type as the level groups by it.
+    fn group_item(
         &mut self,
-        target: &AExpr,
-        index: usize,
-        shared: &mut [Option<Expr>],
-    ) -> Result<(), BindError> {
-        if shared.get(index).is_some_and(|bound| bound.is_some()) {
-            return Ok(());
+        place: usize,
+        projections: &Projections,
+        select_list: &mut [BoundItem],
+        outputs: &mut [OutputColumn],
+    ) -> Result<GroupKey, BindError> {
+        if projections.aggregates.get(place) == Some(&true) {
+            return Err(BindError::AggregateNotAllowed("GROUP BY".to_owned()));
         }
-        let bound = self.bind_expr(target, Clause::GroupBy)?;
-        let bound = self.resolve_output(bound)?;
-        // `index` is a projection's: `shared` has one slot for each.
-        if let Some(slot) = shared.get_mut(index) {
-            *slot = Some(bound);
+        self.resolve_item(place, select_list, outputs)?;
+        let ty = select_list
+            .get(place)
+            .map_or_else(types::unknown, |item| item.expr.ty);
+        Ok(GroupKey::SelectItem { item: place, ty })
+    }
+
+    /// A sort or group key that is an expression of its own clause. One left
+    /// unknown is text from here on; and where it is an undetermined parameter
+    /// that is an undetermined select item too, the two are one expression to
+    /// PG17 (`findTargetlistEntrySQL99`), so that item becomes text with it
+    /// (card C-2n, D-5).
+    fn own_key(
+        &mut self,
+        key: Expr,
+        select_list: &mut [BoundItem],
+        outputs: &mut [OutputColumn],
+    ) -> Result<Expr, BindError> {
+        if !key.ty.is_unknown() {
+            return Ok(key);
         }
-        Ok(())
+        if let Some(place) = select_list.iter().position(|item| item.expr.same_as(&key)) {
+            self.resolve_item(place, select_list, outputs)?;
+        }
+        self.unknown_to_text(key)
     }
 
     /// One ORDER BY item of one SELECT (§2.6): an output column's position,
@@ -1568,58 +1478,63 @@ impl Binder<'_> {
     /// was bound with, §2.5), then an input column; anything else an
     /// expression over the input. An item that is an output column is a
     /// reference to its select item, which the select list bound, and nothing
-    /// is bound again ([`OrderKey`]; card C-2m, D-2): `places` says where each
-    /// projection's first select item lies. A reference is in the select list
-    /// as it stands, so DISTINCT's test is an expression's alone.
+    /// is bound again ([`OrderKey`]; card C-2m, D-2).
     fn bind_order_by(
         &mut self,
-        places: &[usize],
-        item_names: &[Option<String>],
-        select_list: &[BoundItem],
+        projections: &Projections,
+        select_list: &mut [BoundItem],
+        outputs: &mut [OutputColumn],
         item: &OrderByExpr,
-        distinct: bool,
     ) -> Result<OrderKey, BindError> {
-        // The reference to the select item at `place`, when there is one.
-        let reference = |place: usize| {
-            select_list.get(place).map(|entry| OrderKey::SelectItem {
-                item: place,
-                ty: entry.expr.ty,
-            })
-        };
         if let Some(position) = number_position(&item.expr) {
             let position = position?;
             let place = if position >= 1 {
                 usize::try_from(position - 1).ok()
             } else {
                 None
+            }
+            .filter(|place| *place < select_list.len());
+            let Some(place) = place else {
+                return Err(BindError::OrderByPosition(position));
             };
-            return place
-                .and_then(reference)
-                .ok_or(BindError::OrderByPosition(position));
+            return self.order_item(place, select_list, outputs);
         }
         if let AExpr::Identifier(id) = &item.expr {
             let name = crate::bind::name::identifier(id, &mut self.notices);
             let mut found = None;
-            for (index, output) in item_names.iter().enumerate() {
+            for (output, place) in projections.names.iter().zip(&projections.places) {
                 if output.as_deref() == Some(name.as_str()) {
                     if found.is_some() {
                         return Err(BindError::AmbiguousOrderBy(name));
                     }
-                    found = Some(index);
+                    found = Some(*place);
                 }
             }
-            if let Some(key) = found.and_then(|index| reference(places[index])) {
-                return Ok(key);
+            if let Some(place) = found {
+                return self.order_item(place, select_list, outputs);
             }
         }
         if bare_constant(&item.expr) {
             return Err(BindError::NonIntegerOrderBy);
         }
         let bound = self.bind_expr(&item.expr, Clause::OrderBy)?;
-        if distinct && !select_list.iter().any(|entry| entry.expr.same_as(&bound)) {
-            return Err(BindError::DistinctOrderBy);
-        }
-        Ok(OrderKey::Expr(bound))
+        self.own_key(bound, select_list, outputs)
+            .map(OrderKey::Expr)
+    }
+
+    /// The sort key that is the select item at `place` (card C-2m, D-2): an
+    /// unknown one is text from here on (card C-2n, D-5).
+    fn order_item(
+        &mut self,
+        place: usize,
+        select_list: &mut [BoundItem],
+        outputs: &mut [OutputColumn],
+    ) -> Result<OrderKey, BindError> {
+        self.resolve_item(place, select_list, outputs)?;
+        let ty = select_list
+            .get(place)
+            .map_or_else(types::unknown, |item| item.expr.ty);
+        Ok(OrderKey::SelectItem { item: place, ty })
     }
 
     /// One select-list or RETURNING item: an expression, or a wildcard expanded (§2.4, §2.5).
@@ -1634,29 +1549,31 @@ impl Binder<'_> {
         match item {
             SelectItem::UnnamedExpr(_) | SelectItem::ExprWithAlias { .. } => {
                 let expr = expr.ok_or_else(|| not_supported("select items"))?;
-                let bound = self.bind_output_expr(expr)?;
+                let bound = self.bind_expr(expr, self.output_clause)?;
                 self.push_output_item(expr, alias, bound, select_list, outputs)?;
             }
             SelectItem::ExprWithAliases { .. } => return Err(not_supported("multiple aliases")),
             SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(_, _) => {
-                if let Some((items, item_outputs)) = self.bind_wildcard(item)? {
-                    select_list.extend(items);
-                    outputs.extend(item_outputs);
-                }
+                self.bind_wildcard(item, select_list, outputs)?;
             }
         }
         Ok(())
     }
 
-    /// The select-list items and the output columns of a projection that is a
-    /// wildcard, `None` for one that is an expression (§2.4): the one path of
-    /// a SELECT's wildcards, bound before GROUP BY so that a position counts
-    /// their columns, and of RETURNING's (card C-2m).
-    fn bind_wildcard(&mut self, item: &SelectItem) -> Result<Option<Expanded>, BindError> {
-        let cols = match item {
+    /// Add the select items and the output columns of a projection that is a
+    /// wildcard (§2.4), and nothing for one that is an expression: the one path
+    /// of a SELECT's wildcards, bound at their place in the select list (card
+    /// C-2n, D-4), and of RETURNING's (card C-2m).
+    fn bind_wildcard(
+        &mut self,
+        item: &SelectItem,
+        select_list: &mut Vec<BoundItem>,
+        outputs: &mut Vec<OutputColumn>,
+    ) -> Result<(), BindError> {
+        let cols: Vec<JoinColumn> = match item {
             SelectItem::UnnamedExpr(_)
             | SelectItem::ExprWithAlias { .. }
-            | SelectItem::ExprWithAliases { .. } => return Ok(None),
+            | SelectItem::ExprWithAliases { .. } => return Ok(()),
             SelectItem::Wildcard(options) => {
                 check_wildcard_options(options)?;
                 let level = self.level();
@@ -1677,16 +1594,19 @@ impl Binder<'_> {
                 self.resolve_wildcard(&parts)?
             }
         };
-        self.expand(&cols).map(Some)
+        self.expand(&cols, select_list, outputs)
     }
 
     /// Expand `*` or `q.*` to the item's columns in order (§2.4): each as the
     /// expression a reference to it reads, so a USING or NATURAL join's
     /// common column is its merged column, once.
-    fn expand(&mut self, cols: &[JoinColumn]) -> Result<Expanded, BindError> {
+    fn expand(
+        &mut self,
+        cols: &[JoinColumn],
+        select_list: &mut Vec<BoundItem>,
+        outputs: &mut Vec<OutputColumn>,
+    ) -> Result<(), BindError> {
         let clause = self.output_clause;
-        let mut select_list = Vec::with_capacity(cols.len());
-        let mut outputs = Vec::with_capacity(cols.len());
         for col in cols {
             let expr = self.column_expr(&col.source, clause)?;
             let (relation, attno) = match &expr.head {
@@ -1715,36 +1635,81 @@ impl Binder<'_> {
             });
             select_list.push(BoundItem { expr, alias: None });
         }
-        Ok((select_list, outputs))
+        Ok(())
     }
 
-    /// Bind an output expression and resolve an unknown one to text (§3.3).
-    fn bind_output_expr(&mut self, expr: &AExpr) -> Result<Expr, BindError> {
-        let clause = self.output_clause;
-        let bound = self.bind_expr(expr, clause)?;
-        self.resolve_output(bound)
-    }
-
-    /// An output expression's unknown, resolved to text (§3.3) when the
-    /// query resolves unknowns: a leaf of a set operation keeps them for the
-    /// common type (§3.6).
-    fn resolve_output(&mut self, bound: Expr) -> Result<Expr, BindError> {
-        if bound.ty.is_unknown() && self.resolve_unknowns {
-            return coerce::coerce(
-                self,
-                bound,
-                PgType::bare(types::TEXT),
-                Context::Implicit,
-                &Failure::Implicit,
-            );
+    /// An expression left unknown, made text (§3.3); any other as it is.
+    pub(crate) fn unknown_to_text(&mut self, expr: Expr) -> Result<Expr, BindError> {
+        if !expr.ty.is_unknown() {
+            return Ok(expr);
         }
-        Ok(bound)
+        coerce::coerce(
+            self,
+            expr,
+            PgType::bare(types::TEXT),
+            Context::Implicit,
+            &Failure::Implicit,
+        )
+    }
+
+    /// Make the select item at `place` text when it is unknown, and its output
+    /// column with it (card C-2n, D-5).
+    fn resolve_item(
+        &mut self,
+        place: usize,
+        select_list: &mut [BoundItem],
+        outputs: &mut [OutputColumn],
+    ) -> Result<(), BindError> {
+        if let (Some(item), Some(output)) = (select_list.get_mut(place), outputs.get_mut(place))
+            && item.expr.ty.is_unknown()
+        {
+            let moved = std::mem::replace(&mut item.expr, Expr::placeholder());
+            item.expr = self.unknown_to_text(moved)?;
+            output.r#type = item.expr.ty;
+        }
+        Ok(())
+    }
+
+    /// Make every select or RETURNING item still unknown text (§3.3; card C-2n,
+    /// D-5; PG17 `resolveTargetListUnknowns`).
+    pub(crate) fn resolve_items(
+        &mut self,
+        select_list: &mut [BoundItem],
+        outputs: &mut [OutputColumn],
+    ) -> Result<(), BindError> {
+        for place in 0..select_list.len() {
+            self.resolve_item(place, select_list, outputs)?;
+        }
+        Ok(())
+    }
+
+    /// A query's step at its end (card C-2n, D-5): every output of its SELECT
+    /// still unknown, through the parentheses it is written in, is text. A
+    /// VALUES list's outputs and a set operation's are typed already (§3.6).
+    fn resolve_body_unknowns(&mut self, body: &mut SetExpr) -> Result<(), BindError> {
+        let mut body = body;
+        loop {
+            match body {
+                SetExpr::Select(select) => {
+                    let select = select.as_mut();
+                    return self.resolve_items(&mut select.select_list, &mut select.outputs);
+                }
+                SetExpr::Query(query) => {
+                    for output in &mut query.outputs {
+                        if output.r#type.is_unknown() {
+                            output.r#type = PgType::bare(types::TEXT);
+                        }
+                    }
+                    body = &mut query.body;
+                }
+                SetExpr::Values(_) | SetExpr::SetOperation { .. } => return Ok(()),
+            }
+        }
     }
 
     /// An output item with its expression bound: its name (§2.5), its output
     /// column and its place in the list. `expr` is the expression as written,
-    /// `bound` as bound, by the select list or RETURNING, or by GROUP BY for
-    /// an item the select list takes from it (card C-2i, follow-up C-2i-F2).
+    /// `bound` as bound, by the select list or RETURNING.
     fn push_output_item(
         &mut self,
         expr: &AExpr,
@@ -3360,39 +3325,38 @@ impl Item {
 }
 
 /// Coerce a body's output expressions to the given types, a set operation's
-/// common types.
+/// common types. `failure` answers for the output column at an index.
 pub(crate) fn coerce_set_outputs(
     b: &mut Binder<'_>,
     body: &mut SetExpr,
     types_in: &[PgType],
-    construct: &str,
+    failure: &dyn Fn(usize) -> Failure,
 ) -> Result<(), BindError> {
-    let failure = Failure::Common(construct.to_owned());
     match body {
         SetExpr::Select(select) => {
-            for (item, ty) in select.select_list.iter_mut().zip(types_in) {
+            for (at, (item, ty)) in select.select_list.iter_mut().zip(types_in).enumerate() {
                 let moved = std::mem::replace(&mut item.expr, Expr::placeholder());
-                item.expr = coerce::coerce(b, moved, *ty, Context::Implicit, &failure)?;
+                item.expr = coerce::coerce(b, moved, *ty, Context::Implicit, &failure(at))?;
             }
             set_output_types(&mut select.outputs, types_in);
         }
         SetExpr::Values(values) => {
             for row in &mut values.rows {
-                for (expr, ty) in row.iter_mut().zip(types_in) {
+                for (at, (expr, ty)) in row.iter_mut().zip(types_in).enumerate() {
                     let moved = std::mem::replace(expr, Expr::placeholder());
-                    *expr = coerce::coerce(b, moved, *ty, Context::Implicit, &failure)?;
+                    *expr = coerce::coerce(b, moved, *ty, Context::Implicit, &failure(at))?;
                 }
             }
             set_output_types(&mut values.outputs, types_in);
         }
         SetExpr::Query(query) => {
-            coerce_set_outputs(b, &mut query.body, types_in, construct)?;
+            coerce_set_outputs(b, &mut query.body, types_in, failure)?;
             set_output_types(&mut query.outputs, types_in);
         }
         SetExpr::SetOperation { first, rest } => {
-            coerce_set_outputs(b, first, types_in, construct)?;
+            coerce_set_outputs(b, first, types_in, failure)?;
             for step in rest {
-                coerce_set_outputs(b, &mut step.right, types_in, construct)?;
+                coerce_set_outputs(b, &mut step.right, types_in, failure)?;
             }
         }
     }
@@ -3412,7 +3376,23 @@ pub(crate) fn coerce_query_to_columns(
     query: &mut BoundQuery,
     targets: &[(PgType, String)],
 ) -> Result<(), BindError> {
-    coerce_body_to_columns(b, &mut query.body, targets)
+    coerce_body_to_columns(b, &mut query.body, targets)?;
+    // An output the source left unknown took its column's type above (card
+    // C-2n, D-5): so does each list of outputs over it, through parentheses.
+    let mut query = query;
+    loop {
+        for (output, (ty, _)) in query.outputs.iter_mut().zip(targets) {
+            if output.r#type.is_unknown() {
+                output.r#type = *ty;
+            }
+        }
+        match &mut query.body {
+            SetExpr::Query(inner) => query = inner,
+            SetExpr::Select(_) | SetExpr::Values(_) | SetExpr::SetOperation { .. } => {
+                return Ok(());
+            }
+        }
+    }
 }
 
 /// An INSERT's source coerced into the target columns (§3.8; card C-2i, D-1,
@@ -3467,7 +3447,12 @@ fn coerce_body_to_columns(
         }
         SetExpr::SetOperation { .. } => {
             let types: Vec<PgType> = targets.iter().map(|(ty, _)| *ty).collect();
-            coerce_set_outputs(b, body, &types, "INSERT")?;
+            // The outputs of a set operation are typed, an all-unknown column's
+            // text, so a refusal is the column's (card C-2n, D-5).
+            let failure = |at: usize| {
+                Failure::Column(targets.get(at).map_or("", |(_, name)| name).to_owned())
+            };
+            coerce_set_outputs(b, body, &types, &failure)?;
         }
     }
     // (3) A column of another source typmod than its target's: each typed NULL

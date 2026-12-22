@@ -116,6 +116,9 @@ pub(crate) enum Spine<'a> {
         op: &'a BinaryOperator,
         /// The array or subquery.
         right: &'a AExpr,
+        /// `right` when it is a subquery, bound on the way down the chain,
+        /// before the left operand (card C-2n, D-4); `None` for an array.
+        subquery: Option<Box<Subquery>>,
         /// `ALL`; else `ANY` or `SOME`.
         all: bool,
     },
@@ -194,6 +197,7 @@ fn split(node: &AExpr) -> Option<(Spine<'_>, &AExpr)> {
             Spine::Quantified {
                 op: compare_op,
                 right,
+                subquery: None,
                 all: false,
             },
             left,
@@ -206,6 +210,7 @@ fn split(node: &AExpr) -> Option<(Spine<'_>, &AExpr)> {
             Spine::Quantified {
                 op: compare_op,
                 right,
+                subquery: None,
                 all: true,
             },
             left,
@@ -312,7 +317,17 @@ impl Binder<'_> {
         }
         let mut chain = Vec::new();
         let mut current = node;
-        while let Some((part, tail)) = split(current) {
+        while let Some((mut part, tail)) = split(current) {
+            // A quantified subquery is bound before the operand it is compared
+            // with (PG17 `transformSubLink`; card C-2n, D-4).
+            if let Spine::Quantified {
+                right: AExpr::Subquery(query),
+                subquery,
+                ..
+            } = &mut part
+            {
+                *subquery = Some(Box::new(self.bind_subquery(query)?));
+            }
             chain.push(part);
             current = tail;
         }
@@ -388,7 +403,12 @@ impl Binder<'_> {
                 };
                 self.operator(name, vec![left, pattern])
             }
-            Spine::Quantified { op, right, all } => self.quantified(left, op, right, all, clause),
+            Spine::Quantified {
+                op,
+                right,
+                subquery,
+                all,
+            } => self.quantified(left, op, right, subquery, all, clause),
             Spine::Unary {
                 op: UnaryOperator::Not,
             } => {
@@ -491,19 +511,21 @@ impl Binder<'_> {
     /// then takes the operator's right input type, as PG17 casts it
     /// (`make_scalar_array_op`; `make_fn_arguments` for a subquery's output,
     /// coerced inside its query): the cast's function is recorded (card C-2d,
-    /// follow-up C-2c-F1). A subquery operand is one subquery of the node.
+    /// follow-up C-2c-F1). A subquery operand is one subquery of the node, and
+    /// was bound before `left` (`subquery`; card C-2n, D-4); an array is bound
+    /// here, after it.
     fn quantified(
         &mut self,
         left: Expr,
         op: &BinaryOperator,
         right: &AExpr,
+        subquery: Option<Box<Subquery>>,
         all: bool,
         clause: Clause,
     ) -> Result<Expr, BindError> {
         let name = binary_name(op);
-        let (rhs, array, subquery) = match right {
-            AExpr::Subquery(query) => {
-                let bound = self.bind_subquery(query)?;
+        let (rhs, array, subquery) = match subquery {
+            Some(bound) => {
                 if bound.outputs.len() != 1 {
                     return Err(BindError::SubqueryTooManyColumns);
                 }
@@ -511,11 +533,11 @@ impl Binder<'_> {
                 (
                     Expr::leaf(ty, Head::Const { text: None }),
                     None,
-                    Some(bound),
+                    Some(*bound),
                 )
             }
-            array => {
-                let right = self.bind_expr(array, clause)?;
+            None => {
+                let right = self.bind_expr(right, clause)?;
                 match types::array_element(right.ty.oid) {
                     Some(elem) => (
                         Expr::leaf(PgType::bare(elem), Head::Const { text: None }),
@@ -601,12 +623,9 @@ impl Binder<'_> {
         resolved: &Resolved,
     ) -> Result<(), BindError> {
         let target = PgType::bare(resolved.args[1]);
-        coerce_set_outputs(
-            self,
-            &mut subquery.query.body,
-            &[target],
-            resolved.name.as_str(),
-        )?;
+        coerce_set_outputs(self, &mut subquery.query.body, &[target], &|_| {
+            Failure::Common(resolved.name.clone())
+        })?;
         let outputs = set_outputs(&subquery.query.body).to_vec();
         // The three lists are one: the body's, the query's and the subquery's
         // (card C-2e, follow-up C-2d-F2).
@@ -682,8 +701,9 @@ impl Binder<'_> {
                 negated,
                 global: _,
             } => {
-                let left = self.bind_expr(expr, clause)?;
+                // The subquery first (PG17 `transformSubLink`; card C-2n, D-4).
                 let mut bound = self.bind_subquery(query)?;
+                let left = self.bind_expr(expr, clause)?;
                 if bound.outputs.len() != 1 {
                     return Err(BindError::SubqueryTooManyColumns);
                 }
@@ -1364,7 +1384,13 @@ impl Binder<'_> {
         let mut coerced = Vec::with_capacity(args.len());
         for (arg, &param) in args.into_iter().zip(&resolved.args) {
             let arg = if param == types::ANY {
-                arg
+                // `"any"` takes an unknown argument as it is, but DISTINCT compares its
+                // values, as text (PG17 `transformDistinctClause`; card C-2n, D-5).
+                if head.aggregate && head.distinct {
+                    self.unknown_to_text(arg)?
+                } else {
+                    arg
+                }
             } else {
                 coerce::coerce(
                     self,

@@ -1920,8 +1920,8 @@ fn t_bind_surface() {
         );
     }
     // The key's expression being a column of the level, the statement holds
-    // one reference, in GROUP BY's clause, where it was bound once (at
-    // C-2i's tip: one in GROUP BY's clause and one in the select list's).
+    // one reference, in the select list's clause, where it was bound once
+    // (card C-2n, D-4: GROUP BY is bound after the select list and refers to it).
     for (sql, rte, attno, name) in [
         ("SELECT a + 1 AS x FROM t GROUP BY x", 0usize, 1u16, "a"),
         ("SELECT v FROM tv GROUP BY 1", 0, 1, "v"),
@@ -1930,8 +1930,8 @@ fn t_bind_surface() {
         let refs = s.column_refs();
         assert_eq!(
             refs,
-            vec![(rte, attno, name.to_owned(), nucleus_sql::Clause::GroupBy)],
-            "{sql}: one reference, in GROUP BY's clause"
+            vec![(rte, attno, name.to_owned(), nucleus_sql::Clause::SelectList)],
+            "{sql}: one reference, in the select list's clause"
         );
     }
     // A reference is to the select item's place in the select list, which a
@@ -2013,7 +2013,7 @@ fn t_bind_surface() {
         assert_eq!(select.group_columns, vec![(0, 1), (0, 1)]);
         assert_eq!(
             s.column_refs(),
-            vec![(0, 1, "a".to_owned(), nucleus_sql::Clause::GroupBy)],
+            vec![(0, 1, "a".to_owned(), nucleus_sql::Clause::SelectList)],
             "the column is read once"
         );
     }
@@ -2056,7 +2056,7 @@ fn t_bind_surface() {
         assert_eq!(
             s.column_refs(),
             vec![
-                (0, 1, "a".to_owned(), group_by),
+                (0, 1, "a".to_owned(), select_list),
                 (0, 2, "b".to_owned(), group_by),
                 (0, 2, "b".to_owned(), select_list)
             ]

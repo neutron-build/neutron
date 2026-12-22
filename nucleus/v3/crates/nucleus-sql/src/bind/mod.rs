@@ -4,9 +4,9 @@
 //! parse step produced it and the session's input, and returns one error or
 //! a [`BoundStatement`]. The surface pass runs first and refuses every form
 //! outside §4 with no catalog call; the binder then walks the statement and
-//! resolves names, types and coercion in PG17's transform order as the
-//! worker reads it from the doc's sections (card C-2a T-8): FROM, WHERE,
-//! GROUP BY, HAVING, select list, ORDER BY, LIMIT, locks. Every walk of the
+//! resolves names, types and coercion in PG 17.11's transform order (card
+//! C-2a T-8; card C-2n, D-4): FROM, select list, WHERE, HAVING, ORDER BY,
+//! GROUP BY, DISTINCT, OFFSET, LIMIT, locks. Every walk of the
 //! parse tree follows an operator chain by iteration (B6), and no message
 //! formats a parse-tree value (B7). Binding consults privileges for schema
 //! USAGE only, in [`name`] (§5.3), and ends with the statement's privilege
@@ -237,9 +237,13 @@ pub(crate) struct Binder<'a> {
     pub(crate) merge_start: Vec<Option<usize>>,
     /// The clause an output expression is bound in: a select list or RETURNING.
     pub(crate) output_clause: Clause,
-    /// Whether an output expression left unknown becomes text (§3.3). It is
-    /// false for a leaf of a set operation, whose unknowns the set
-    /// operation's common type resolves (§3.6).
+    /// Whether the query being bound resolves its unknown outputs to text at
+    /// its end, after LIMIT (§3.3; card C-2n, D-5). True for a statement's own
+    /// query, a subquery and a FROM subquery; false for an operand of a set
+    /// operation, whose unknowns the operation's common type resolves (§3.6),
+    /// for an INSERT's source query, whose unknowns take their target columns'
+    /// types (§3.8), and for a parenthesized body, which the query around it
+    /// resolves through the parentheses.
     pub(crate) resolve_unknowns: bool,
     /// The ORDER BY expression of a body that is not one SELECT, while that
     /// expression is being bound, and `None` everywhere else (card C-2e,

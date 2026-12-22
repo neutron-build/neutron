@@ -114,70 +114,34 @@ impl Binder<'_> {
             | None => None,
         };
         let mut query = None;
-        let mut default_values = false;
-        let mut width = 0;
-        if insert.source.is_none() {
-            default_values = true;
-        } else if let Some(values) = values_ast {
-            width = values
-                .rows
-                .first()
-                .map(|row| row.content.len())
-                .unwrap_or(0);
-        } else {
-            let source = insert
-                .source
-                .as_ref()
-                .ok_or(BindError::NoStatement(usize::MAX))?;
-            self.barriers.push((self.level(), Barrier::Subquery));
-            let bound = self.bind_query(source);
-            self.barriers.pop();
-            let bound = bound?;
-            width = bound.outputs.len();
-            query = Some(bound);
-        }
-        if !default_values {
-            if !listed {
-                // The table's first n columns.
-                if width > columns.len() {
-                    return Err(BindError::InsertMoreExpressions);
-                }
-                target_columns = columns.iter().take(width).map(|c| c.attno).collect();
-            } else {
-                if width > target_columns.len() {
-                    return Err(BindError::InsertMoreExpressions);
-                }
-                if width < target_columns.len() {
-                    return Err(BindError::InsertMoreTargets);
-                }
-            }
-        } else {
+        let default_values = insert.source.is_none();
+        if default_values {
             target_columns.clear();
-        }
-        let targets: Vec<(PgType, String)> = target_columns
-            .iter()
-            .map(|attno| {
-                let column = columns.iter().find(|c| c.attno == *attno);
-                (
-                    column.map(|c| c.r#type).unwrap_or_else(types::unknown),
-                    column.map(|c| c.name.clone()).unwrap_or_default(),
-                )
-            })
-            .collect();
-        if let Some(values) = values_ast {
-            // Each value is bound against its own column (PG17's `transformInsertRow`):
-            // no type is taken across the rows first.
+        } else if let Some(values) = values_ast {
+            // Row by row: every value is bound, then the row's width is checked, then
+            // each value is coerced to its column, from left to right (PG17
+            // `transformInsertStmt` and `transformInsertRow`; card C-2n, D-4): no type
+            // is taken across the rows.
+            let mut targets = Vec::new();
             let mut rows = Vec::with_capacity(values.rows.len());
-            for row in &values.rows {
-                if row.content.len() > target_columns.len() {
+            for (index, row) in values.rows.iter().enumerate() {
+                let mut written = Vec::with_capacity(row.content.len());
+                for expr in &row.content {
+                    written.push(self.bind_assigned(expr, Clause::Values)?);
+                }
+                if index == 0 {
+                    take_targets(&mut target_columns, &columns, listed, written.len())?;
+                    targets = target_types(&target_columns, &columns);
+                }
+                if written.len() > targets.len() {
                     return Err(BindError::InsertMoreExpressions);
                 }
-                if row.content.len() < target_columns.len() {
+                if written.len() < targets.len() {
                     return Err(BindError::InsertMoreTargets);
                 }
-                let mut bound = Vec::with_capacity(row.content.len());
-                for (expr, (ty, name)) in row.content.iter().zip(&targets) {
-                    bound.push(self.bind_insert_value(expr, *ty, name)?);
+                let mut bound = Vec::with_capacity(written.len());
+                for (value, (ty, name)) in written.into_iter().zip(&targets) {
+                    bound.push(self.assign(value, *ty, name)?);
                 }
                 rows.push(bound);
             }
@@ -202,8 +166,19 @@ impl Binder<'_> {
                 with_ties: false,
                 locks: Vec::new(),
             });
-        } else if let Some(bound) = query.as_mut() {
-            coerce_query_to_columns(&mut self, bound, &targets)?;
+        } else {
+            let source = insert
+                .source
+                .as_ref()
+                .ok_or(BindError::NoStatement(usize::MAX))?;
+            self.barriers.push((self.level(), Barrier::Subquery));
+            let bound = self.bind_source_query(source);
+            self.barriers.pop();
+            let mut bound = bound?;
+            take_targets(&mut target_columns, &columns, listed, bound.outputs.len())?;
+            let targets = target_types(&target_columns, &columns);
+            coerce_query_to_columns(&mut self, &mut bound, &targets)?;
+            query = Some(bound);
         }
         // The source is bound: the target's name is DO UPDATE's and RETURNING's to reach (§3.8).
         self.insert_target = None;
@@ -246,20 +221,64 @@ impl Binder<'_> {
         })
     }
 
-    /// One value of a VALUES row (§3.8): `DEFAULT` is the column's default;
-    /// anything else is bound and coerced to the column's type and typmod in
-    /// assignment context.
-    fn bind_insert_value(
+    /// A value to be assigned to a column (§3.8), of a VALUES row or a SET, bound
+    /// and not yet coerced; `None` is `DEFAULT`, the column's default.
+    fn bind_assigned(
         &mut self,
         expr: &sqlparser::ast::Expr,
-        ty: PgType,
-        column: &str,
-    ) -> Result<Expr, BindError> {
+        clause: Clause,
+    ) -> Result<Option<Expr>, BindError> {
         if is_default(expr) {
-            return Ok(Expr::leaf(ty, Head::Default));
+            return Ok(None);
         }
-        let bound = self.bind_expr(expr, Clause::Values)?;
-        coerce::to_column(self, bound, ty, column)
+        self.bind_expr(expr, clause).map(Some)
+    }
+
+    /// A bound value coerced to its column's type and typmod in assignment
+    /// context (§3.8), or the column's `DEFAULT`.
+    fn assign(&mut self, value: Option<Expr>, ty: PgType, column: &str) -> Result<Expr, BindError> {
+        match value {
+            None => Ok(Expr::leaf(ty, Head::Default)),
+            Some(bound) => coerce::to_column(self, bound, ty, column),
+        }
+    }
+
+    /// The SET list of an UPDATE or of ON CONFLICT DO UPDATE (§3.8), in two
+    /// passes as PG17's `transformUpdateTargetList` makes them (card C-2n,
+    /// D-4): every value is bound, then for each assignment its column is
+    /// looked up and its value coerced. A column assigned twice is refused
+    /// after the second pass, as 17.11's rewriter refuses it: `SET a = 1, a =
+    /// true` is the 42804 of the second value.
+    fn bind_assignments(
+        &mut self,
+        list: &[sqlparser::ast::Assignment],
+        target_rte: usize,
+        exposed: &str,
+        clause: Clause,
+    ) -> Result<Vec<Assignment>, BindError> {
+        let mut values = Vec::with_capacity(list.len());
+        for assignment in list {
+            values.push(self.bind_assigned(&assignment.value, clause)?);
+        }
+        let mut assignments: Vec<Assignment> = Vec::with_capacity(list.len());
+        let mut repeated = None;
+        for (assignment, value) in list.iter().zip(values) {
+            let AssignmentTarget::ColumnName(name) = &assignment.target else {
+                return Err(not_supported("multiple-column SET"));
+            };
+            let name = crate::bind::name::single_part(name, &mut self.notices)?;
+            let attno = self.target_column(target_rte, &name, exposed)?;
+            let ty = self.column_type(target_rte, attno);
+            let value = self.assign(value, ty, &name)?;
+            if repeated.is_none() && assignments.iter().any(|before| before.attno == attno) {
+                repeated = Some(name);
+            }
+            assignments.push(Assignment { attno, value });
+        }
+        match repeated {
+            Some(name) => Err(BindError::ColumnRepeated(name)),
+            None => Ok(assignments),
+        }
     }
 
     /// ON CONFLICT (§3.8). `target_names` are the target's named inputs
@@ -348,24 +367,12 @@ impl Binder<'_> {
                 for input in target_names {
                     self.register_name(input.clone())?;
                 }
-                let mut assigned = Vec::new();
-                let mut assignments = Vec::new();
-                for assignment in &update.assignments {
-                    let sqlparser::ast::AssignmentTarget::ColumnName(name) = &assignment.target
-                    else {
-                        return Err(not_supported("multiple-column SET"));
-                    };
-                    let name = crate::bind::name::single_part(name, &mut self.notices)?;
-                    let attno = self.target_column(target_rte, &name, exposed)?;
-                    if assigned.contains(&attno) {
-                        return Err(BindError::ColumnRepeated(name));
-                    }
-                    assigned.push(attno);
-                    let ty = self.column_type(target_rte, attno);
-                    let value =
-                        self.bind_set_value(&assignment.value, ty, &name, Clause::ConflictSet)?;
-                    assignments.push(Assignment { attno, value });
-                }
+                let assignments = self.bind_assignments(
+                    &update.assignments,
+                    target_rte,
+                    exposed,
+                    Clause::ConflictSet,
+                )?;
                 let where_clause = match &update.selection {
                     None => None,
                     Some(expr) => {
@@ -391,22 +398,6 @@ impl Binder<'_> {
             target_columns,
             action,
         }))
-    }
-
-    /// The right side of a SET or of a VALUES row: `DEFAULT` is the column's
-    /// default; anything else is bound and coerced to the column (§3.8).
-    fn bind_set_value(
-        &mut self,
-        expr: &sqlparser::ast::Expr,
-        ty: PgType,
-        column: &str,
-        clause: Clause,
-    ) -> Result<Expr, BindError> {
-        if is_default(expr) {
-            return Ok(Expr::leaf(ty, Head::Default));
-        }
-        let bound = self.bind_expr(expr, clause)?;
-        coerce::to_column(self, bound, ty, column)
     }
 
     /// An UPDATE (§3.8).
@@ -441,24 +432,11 @@ impl Binder<'_> {
                 return Err(not_supported("UPDATE FROM before SET"));
             }
         }
-        let mut assigned = Vec::new();
-        let mut assignments = Vec::new();
-        for assignment in &update.assignments {
-            let AssignmentTarget::ColumnName(name) = &assignment.target else {
-                return Err(not_supported("multiple-column SET"));
-            };
-            let name = crate::bind::name::single_part(name, &mut self.notices)?;
-            let attno = self.target_column(target_rte, &name, &exposed)?;
-            if assigned.contains(&attno) {
-                return Err(BindError::ColumnRepeated(name));
-            }
-            assigned.push(attno);
-            let ty = self.column_type(target_rte, attno);
-            let value = self.bind_set_value(&assignment.value, ty, &name, Clause::Set)?;
-            assignments.push(Assignment { attno, value });
-        }
+        // WHERE, RETURNING, then SET: PG17's `transformUpdateStmt` (card C-2n, D-4).
         let where_clause = self.bind_where(update.selection.as_ref())?;
         let (returning, outputs) = self.bind_returning(update.returning.as_deref())?;
+        let assignments =
+            self.bind_assignments(&update.assignments, target_rte, &exposed, Clause::Set)?;
         let bound = BoundUpdate {
             target: target_rte,
             assignments,
@@ -565,6 +543,8 @@ impl Binder<'_> {
         }
         self.output_clause = saved;
         result?;
+        // After the last item, one still unknown is text (§3.3; card C-2n, D-5).
+        self.resolve_items(&mut select_list, &mut outputs)?;
         Ok((select_list, outputs))
     }
 
@@ -605,6 +585,46 @@ impl Binder<'_> {
             privileges: crate::privileges::PrivRecord::default(),
         })
     }
+}
+
+/// An INSERT's target columns for a source of `width` columns (§3.8): the
+/// listed ones, or with no list the table's first `width`; 42601 when the
+/// widths differ.
+fn take_targets(
+    target_columns: &mut Vec<u16>,
+    columns: &[RteColumn],
+    listed: bool,
+    width: usize,
+) -> Result<(), BindError> {
+    if !listed {
+        // The table's first n columns.
+        if width > columns.len() {
+            return Err(BindError::InsertMoreExpressions);
+        }
+        *target_columns = columns.iter().take(width).map(|c| c.attno).collect();
+    } else {
+        if width > target_columns.len() {
+            return Err(BindError::InsertMoreExpressions);
+        }
+        if width < target_columns.len() {
+            return Err(BindError::InsertMoreTargets);
+        }
+    }
+    Ok(())
+}
+
+/// Each target column's type and name.
+fn target_types(target_columns: &[u16], columns: &[RteColumn]) -> Vec<(PgType, String)> {
+    target_columns
+        .iter()
+        .map(|attno| {
+            let column = columns.iter().find(|c| c.attno == *attno);
+            (
+                column.map(|c| c.r#type).unwrap_or_else(types::unknown),
+                column.map(|c| c.name.clone()).unwrap_or_default(),
+            )
+        })
+        .collect()
 }
 
 /// What the statement's parts are, before they become a [`BoundStatement`].
