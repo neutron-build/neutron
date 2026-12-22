@@ -192,9 +192,11 @@ pub(crate) struct Level {
     /// relation's. So are the columns of a VALUES list whose OFFSET and LIMIT are
     /// bound (card C-2p, D-2). Empty for every other level.
     pub outputs: Vec<OutputColumn>,
-    /// The clause an aggregate that belongs to this level is refused in, 42803:
-    /// OFFSET, then LIMIT, while the counts of the level's own query are bound
-    /// (card C-2p, D-3). `None` at every other time.
+    /// The clause an aggregate that belongs to this level is refused in, 42803, as
+    /// §2.6 names it: that of the last subquery bound in a clause of this level,
+    /// `None` where the clause may hold one, since an aggregate written in the
+    /// subquery may belong here (card C-2s, D-1); and OFFSET, then LIMIT, while the
+    /// counts of the level's own query are bound (card C-2p, D-3).
     pub place: Option<&'static str>,
 }
 

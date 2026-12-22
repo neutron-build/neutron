@@ -2948,7 +2948,8 @@ impl Binder<'_> {
     /// is the leftmost the expression would have named. A later use of an
     /// operand ([`Head::Operand`]) is the operand again: where its first use
     /// was not walked, a grouping expression holding it, it is walked at the
-    /// later one, once (card C-2m).
+    /// later one, once (card C-2m). The FROM subqueries of the subqueries it meets
+    /// are walked too, after the expression (card C-2s, D-5).
     fn check_ungrouped(
         &mut self,
         expr: &Expr,
@@ -2982,6 +2983,7 @@ impl Binder<'_> {
                 ))
             })
         };
+        let mut entries = Vec::new();
         let mut stack = vec![Task::Node(expr, None)];
         while let Some(task) = stack.pop() {
             let (node, holder) = match &task {
@@ -3049,6 +3051,9 @@ impl Binder<'_> {
                     } else {
                         *holder
                     };
+                    for subquery in &node.subqueries {
+                        crate::statement::push_from_entries(&subquery.query, &mut entries);
+                    }
                     for subquery in node.subqueries.iter().rev() {
                         let mut roots = Vec::new();
                         crate::statement::push_query_roots(&subquery.query, &mut roots);
@@ -3065,6 +3070,32 @@ impl Binder<'_> {
                         stack.push(Task::Part(Box::new(arg.clone())));
                     }
                 }
+            }
+        }
+        // The FROM subqueries of the subqueries met are entries of the range table: the
+        // walk goes on into each, taken out of the table for as long, since the check
+        // needs the binder. Only a subquery in an expression of one recurses, so the
+        // nesting of queries bounds the recursion.
+        while let Some(at) = entries.pop() {
+            match self.rte.get_mut(at).map(|entry| &mut entry.kind) {
+                Some(RteKind::Join { left, right, .. }) => entries.extend([*left, *right]),
+                Some(RteKind::Subquery { query }) => {
+                    let query = std::mem::replace(query, Box::new(empty_query()));
+                    let mut roots = Vec::new();
+                    crate::statement::push_query_roots(&query, &mut roots);
+                    crate::statement::push_from_entries(&query, &mut entries);
+                    let checked = roots.into_iter().try_for_each(|root| {
+                        self.check_ungrouped(root, level, keys, group_columns)
+                    });
+                    // Back in its place before the refusal, if any, is returned.
+                    if let Some(RteKind::Subquery { query: place }) =
+                        self.rte.get_mut(at).map(|entry| &mut entry.kind)
+                    {
+                        *place = query;
+                    }
+                    checked?;
+                }
+                _ => {}
             }
         }
         Ok(())

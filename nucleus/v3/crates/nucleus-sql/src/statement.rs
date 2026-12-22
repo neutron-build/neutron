@@ -1226,6 +1226,28 @@ pub(crate) fn push_query_roots<'a>(query: &'a BoundQuery, roots: &mut Vec<&'a Ex
     }
 }
 
+/// Push the range-table entry of each FROM item of a query's body, parentheses and
+/// set operations gone through: the item's relation, or its last join (card C-2s, D-5).
+pub(crate) fn push_from_entries(query: &BoundQuery, entries: &mut Vec<usize>) {
+    let mut bodies = vec![&query.body];
+    while let Some(body) = bodies.pop() {
+        match body {
+            SetExpr::Select(select) => entries.extend(
+                select
+                    .from
+                    .iter()
+                    .map(|item| item.joins.last().map_or(item.base, |join| join.rte)),
+            ),
+            SetExpr::Values(_) => {}
+            SetExpr::Query(query) => bodies.push(&query.body),
+            SetExpr::SetOperation { first, rest } => {
+                bodies.push(first);
+                bodies.extend(rest.iter().map(|step| step.right.as_ref()));
+            }
+        }
+    }
+}
+
 fn push_set_roots<'a>(body: &'a SetExpr, roots: &mut Vec<&'a Expr>) {
     match body {
         SetExpr::Select(select) => {
