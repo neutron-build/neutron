@@ -12,15 +12,15 @@
 //! (B6); query nesting bounds the recursion into subqueries.
 
 use sqlparser::ast::{
-    Array, Assignment, AssignmentTarget, CaseWhen, CastKind, ConflictTarget, Delete, Distinct,
-    DoUpdate, Expr, Fetch, FromTable, Function, FunctionArg, FunctionArgExpr,
+    Array, Assignment, AssignmentTarget, BinaryOperator, CaseWhen, CastKind, ConflictTarget,
+    Delete, Distinct, DoUpdate, Expr, Fetch, FromTable, Function, FunctionArg, FunctionArgExpr,
     FunctionArgumentClause, FunctionArgumentList, FunctionArguments, GroupByExpr, Ident, InTarget,
     Insert, Interval, Join, JoinConstraint, JoinOperator, LimitClause, LockClause, ObjectName,
     ObjectNamePart, Offset, OnConflict, OnConflictAction, OnInsert, OrderBy, OrderByExpr,
     OrderByKind, OrderByOptions, OrderBySort, Parens, Query, Select, SelectItem,
     SelectItemQualifiedWildcardKind, SetExpr, Statement, TableAlias, TableFactor, TableObject,
-    TableWithJoins, TypedString, Update, UpdateTableFromKind, Value, ValueWithSpan, Values,
-    WildcardAdditionalOptions,
+    TableWithJoins, TypedString, UnaryOperator, Update, UpdateTableFromKind, Value, ValueWithSpan,
+    Values, WildcardAdditionalOptions,
 };
 
 use crate::error::BindError;
@@ -813,6 +813,7 @@ fn check_table_alias(alias: &TableAlias) -> Result<(), BindError> {
 fn check_expr(root: &Expr) -> Result<(), BindError> {
     let mut stack = vec![root];
     while let Some(expr) = stack.pop() {
+        check_grouping(expr)?;
         match expr {
             // The binder reads them.
             Expr::Identifier(_) | Expr::CompoundIdentifier(_) => {}
@@ -856,6 +857,7 @@ fn check_expr(root: &Expr) -> Result<(), BindError> {
                 low,
                 high,
             } => {
+                check_low_bound(low)?;
                 stack.push(expr);
                 stack.push(low);
                 stack.push(high);
@@ -1058,6 +1060,352 @@ fn check_expr(root: &Expr) -> Result<(), BindError> {
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// How operators group (card C-2q, D-3, D-4)
+// ---------------------------------------------------------------------------
+
+/// The levels of PG17's gram.y that do not associate (`%nonassoc`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Level {
+    /// `IS …`, `IS [NOT] DISTINCT FROM` included.
+    Is,
+    /// `<`, `>`, `=`, `<=`, `>=`, `<>`, quantified ones included.
+    Comparison,
+    /// `[NOT] BETWEEN`, `IN`, `LIKE` and `ILIKE`.
+    Pattern,
+}
+
+/// A node of a level that does not associate.
+struct Placed<'a> {
+    /// Its level.
+    level: Level,
+    /// The token at which PG17's grammar stops when the operator cannot stand where
+    /// it does, as the tree has it: `<>` for a `!=` too, and NOT when negated.
+    token: &'static str,
+    /// Its left operand.
+    left: &'a Expr,
+    /// Whether it ends in an operand. After one the grammar cannot take another
+    /// operator of the level; after a word or a parenthesis (`IS NULL`, `IN (…)`,
+    /// `= ANY (…)`) it can.
+    ends_in_operand: bool,
+}
+
+/// The operators of the comparisons' level, as an error names them.
+const COMPARISONS: [(BinaryOperator, &str); 6] = [
+    (BinaryOperator::Eq, "="),
+    (BinaryOperator::NotEq, "<>"),
+    (BinaryOperator::Lt, "<"),
+    (BinaryOperator::LtEq, "<="),
+    (BinaryOperator::Gt, ">"),
+    (BinaryOperator::GtEq, ">="),
+];
+
+/// `word`, or the NOT written before it.
+fn or_not(negated: bool, word: &'static str) -> &'static str {
+    if negated { "NOT" } else { word }
+}
+
+/// The node's place among the levels that do not associate; `None` for a node of
+/// another level.
+fn placed(expr: &Expr) -> Option<Placed<'_>> {
+    let (level, token, left, ends_in_operand) = match expr {
+        Expr::IsDistinctFrom(left, _) | Expr::IsNotDistinctFrom(left, _) => {
+            (Level::Is, "IS", left, true)
+        }
+        Expr::IsNull(left)
+        | Expr::IsNotNull(left)
+        | Expr::IsTrue(left)
+        | Expr::IsNotTrue(left)
+        | Expr::IsFalse(left)
+        | Expr::IsNotFalse(left)
+        | Expr::IsUnknown(left)
+        | Expr::IsNotUnknown(left) => (Level::Is, "IS", left, false),
+        Expr::BinaryOp { left, op, right: _ } => {
+            let (_, token) = COMPARISONS
+                .iter()
+                .find(|(comparison, _)| comparison == op)?;
+            (Level::Comparison, *token, left, true)
+        }
+        Expr::AnyOp {
+            left,
+            compare_op,
+            right: _,
+            is_some: _,
+        }
+        | Expr::AllOp {
+            left,
+            compare_op,
+            right: _,
+        } => {
+            let (_, token) = COMPARISONS
+                .iter()
+                .find(|(comparison, _)| comparison == compare_op)?;
+            (Level::Comparison, *token, left, false)
+        }
+        Expr::Like {
+            negated,
+            any: _,
+            expr,
+            pattern: _,
+            escape_char: _,
+        } => (Level::Pattern, or_not(*negated, "LIKE"), expr, true),
+        Expr::ILike {
+            negated,
+            any: _,
+            expr,
+            pattern: _,
+            escape_char: _,
+        } => (Level::Pattern, or_not(*negated, "ILIKE"), expr, true),
+        Expr::Between {
+            expr,
+            negated,
+            low: _,
+            high: _,
+        } => (Level::Pattern, or_not(*negated, "BETWEEN"), expr, true),
+        Expr::In {
+            expr,
+            target: _,
+            negated,
+            global: _,
+        } => (Level::Pattern, or_not(*negated, "IN"), expr, false),
+        // Operators of a level that associates, and what is no operator.
+        Expr::UnaryOp { op: _, expr: _ }
+        | Expr::Cast {
+            kind: _,
+            expr: _,
+            data_type: _,
+            format: _,
+        }
+        | Expr::Nested(_)
+        | Expr::Identifier(_)
+        | Expr::CompoundIdentifier(_)
+        | Expr::Value(_)
+        | Expr::TypedString(_)
+        | Expr::Function(_)
+        | Expr::Case {
+            case_token: _,
+            end_token: _,
+            operand: _,
+            conditions: _,
+            else_result: _,
+        }
+        | Expr::Exists {
+            subquery: _,
+            negated: _,
+        }
+        | Expr::Subquery(_)
+        | Expr::Array(_)
+        | Expr::Interval(_) => return None,
+        // `check_expr` or the binder refuses them wherever they stand.
+        Expr::IsJson { .. }
+        | Expr::IsNormalized { .. }
+        | Expr::SimilarTo { .. }
+        | Expr::RLike { .. }
+        | Expr::Convert { .. }
+        | Expr::AtTimeZone { .. }
+        | Expr::Extract { .. }
+        | Expr::Ceil { .. }
+        | Expr::Floor { .. }
+        | Expr::Position { .. }
+        | Expr::Substring { .. }
+        | Expr::Trim { .. }
+        | Expr::Overlay { .. }
+        | Expr::Collate { .. }
+        | Expr::Prefixed { .. }
+        | Expr::GroupingSets(_)
+        | Expr::Cube(_)
+        | Expr::Rollup(_)
+        | Expr::Tuple(_)
+        | Expr::Struct { .. }
+        | Expr::Named { .. }
+        | Expr::Dictionary(_)
+        | Expr::Map(_)
+        | Expr::MatchAgainst { .. }
+        | Expr::Wildcard(_)
+        | Expr::QualifiedWildcard(_, _)
+        | Expr::OuterJoin(_)
+        | Expr::Prior(_)
+        | Expr::Lambda(_)
+        | Expr::MemberOf(_)
+        | Expr::CompoundFieldAccess { .. }
+        | Expr::JsonAccess { .. } => return None,
+    };
+    Some(Placed {
+        level,
+        token,
+        left,
+        ends_in_operand,
+    })
+}
+
+/// Refuse a node that takes as its left operand, without parentheses, a node of its
+/// own level that ends in an operand (`a = b = c`): the level does not associate
+/// (card C-2q, D-3). One step for each node.
+fn check_grouping(expr: &Expr) -> Result<(), BindError> {
+    if let Some(node) = placed(expr)
+        && let Some(inner) = placed(node.left)
+        && inner.level == node.level
+        && inner.ends_in_operand
+    {
+        return Err(near(node.token));
+    }
+    Ok(())
+}
+
+/// A step of the walk over BETWEEN's low bound.
+enum Step<'a> {
+    /// Read an expression.
+    Expr(&'a Expr),
+    /// Stop at a word: what stands before it was read and is a `b_expr`.
+    Word(&'static str),
+}
+
+/// BETWEEN's low bound, which is a `b_expr` in PG17's grammar (card C-2q, D-4): it
+/// has no NOT, no IS test but `IS [NOT] DISTINCT FROM`, no LIKE, ILIKE, IN, BETWEEN,
+/// quantified operator, COLLATE or AT. The walk is in the order written, by a list
+/// of its own, and the error names the word at which the grammar stops. What it does
+/// not enter is a `c_expr`: parentheses, a call, a constant and the like. A BETWEEN
+/// inside the bound is in parentheses or refused, so one such walk reads a node.
+fn check_low_bound(low: &Expr) -> Result<(), BindError> {
+    let mut stack = vec![Step::Expr(low)];
+    while let Some(step) = stack.pop() {
+        let expr = match step {
+            Step::Expr(expr) => expr,
+            Step::Word(word) => return Err(near(word)),
+        };
+        // A form `b_expr` does not have: its left operand, then the word.
+        let (left, word) = match expr {
+            Expr::BinaryOp { left, op: _, right }
+            | Expr::IsDistinctFrom(left, right)
+            | Expr::IsNotDistinctFrom(left, right) => {
+                stack.push(Step::Expr(right));
+                stack.push(Step::Expr(left));
+                continue;
+            }
+            Expr::UnaryOp { op, expr } => {
+                if *op == UnaryOperator::Not {
+                    return Err(near("NOT"));
+                }
+                stack.push(Step::Expr(expr));
+                continue;
+            }
+            Expr::Cast {
+                kind,
+                expr,
+                data_type: _,
+                format: _,
+            } => {
+                // `CAST(…)` holds its operand in parentheses.
+                if *kind == CastKind::DoubleColon {
+                    stack.push(Step::Expr(expr));
+                }
+                continue;
+            }
+            Expr::IsNull(left) | Expr::IsNotNull(left) => (left, "NULL"),
+            Expr::IsTrue(left) | Expr::IsNotTrue(left) => (left, "TRUE"),
+            Expr::IsFalse(left) | Expr::IsNotFalse(left) => (left, "FALSE"),
+            Expr::IsUnknown(left) | Expr::IsNotUnknown(left) => (left, "UNKNOWN"),
+            Expr::Like {
+                negated,
+                any: _,
+                expr,
+                pattern: _,
+                escape_char: _,
+            } => (expr, or_not(*negated, "LIKE")),
+            Expr::ILike {
+                negated,
+                any: _,
+                expr,
+                pattern: _,
+                escape_char: _,
+            } => (expr, or_not(*negated, "ILIKE")),
+            Expr::In {
+                expr,
+                target: _,
+                negated,
+                global: _,
+            } => (expr, or_not(*negated, "IN")),
+            Expr::Between {
+                expr,
+                negated,
+                low: _,
+                high: _,
+            } => (expr, or_not(*negated, "BETWEEN")),
+            Expr::AnyOp {
+                left,
+                compare_op: _,
+                right: _,
+                is_some,
+            } => (left, if *is_some { "SOME" } else { "ANY" }),
+            Expr::AllOp {
+                left,
+                compare_op: _,
+                right: _,
+            } => (left, "ALL"),
+            Expr::Collate { expr, collation: _ } => (expr, "COLLATE"),
+            Expr::AtTimeZone {
+                timestamp,
+                time_zone: _,
+            } => (timestamp, "AT"),
+            // A `c_expr`: what it holds is an expression of its own.
+            Expr::Nested(_)
+            | Expr::Identifier(_)
+            | Expr::CompoundIdentifier(_)
+            | Expr::Value(_)
+            | Expr::TypedString(_)
+            | Expr::Function(_)
+            | Expr::Case {
+                case_token: _,
+                end_token: _,
+                operand: _,
+                conditions: _,
+                else_result: _,
+            }
+            | Expr::Exists {
+                subquery: _,
+                negated: _,
+            }
+            | Expr::Subquery(_)
+            | Expr::Array(_)
+            | Expr::Interval(_) => continue,
+            // `check_expr` or the binder refuses them wherever they stand.
+            Expr::IsJson { .. }
+            | Expr::IsNormalized { .. }
+            | Expr::SimilarTo { .. }
+            | Expr::RLike { .. }
+            | Expr::Convert { .. }
+            | Expr::Extract { .. }
+            | Expr::Ceil { .. }
+            | Expr::Floor { .. }
+            | Expr::Position { .. }
+            | Expr::Substring { .. }
+            | Expr::Trim { .. }
+            | Expr::Overlay { .. }
+            | Expr::Prefixed { .. }
+            | Expr::GroupingSets(_)
+            | Expr::Cube(_)
+            | Expr::Rollup(_)
+            | Expr::Tuple(_)
+            | Expr::Struct { .. }
+            | Expr::Named { .. }
+            | Expr::Dictionary(_)
+            | Expr::Map(_)
+            | Expr::MatchAgainst { .. }
+            | Expr::Wildcard(_)
+            | Expr::QualifiedWildcard(_, _)
+            | Expr::OuterJoin(_)
+            | Expr::Prior(_)
+            | Expr::Lambda(_)
+            | Expr::MemberOf(_)
+            | Expr::CompoundFieldAccess { .. }
+            | Expr::JsonAccess { .. } => continue,
+        };
+        stack.push(Step::Word(word));
+        stack.push(Step::Expr(left));
+    }
+    Ok(())
+}
+
 /// A written type: a collation on it is outside the slice.
 fn check_data_type(data_type: &sqlparser::ast::DataType) -> Result<(), BindError> {
     // types.rs classifies every variant of the pin's `DataType` (D-7).
@@ -1132,6 +1480,16 @@ fn check_function(function: &Function) -> Result<(), BindError> {
     };
     if *uses_odbc_syntax {
         return Err(refuse("ODBC escapes"));
+    }
+    // ANY, ALL and SOME are no function's name in PG17's grammar. Where the operator
+    // before them is no infix one, `SET c = ANY (SELECT …)`, the pin reads a call
+    // (card C-2q, D-2).
+    if let Some(word) = word
+        && ["any", "all", "some"]
+            .iter()
+            .any(|quantifier| word.eq_ignore_ascii_case(quantifier))
+    {
+        return Err(near(word));
     }
     // `ROW(…)` is PG17's row constructor, refused as the parenthesized form
     // is (§4 `row constructors`), by its keyword: one unquoted, unqualified

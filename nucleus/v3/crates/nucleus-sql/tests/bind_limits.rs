@@ -4,7 +4,8 @@
 //! debug build and a 2 MiB one in a release build; and the binding of the
 //! 10,000-`+` statement once more alone on a 512 KiB thread, its parse tree
 //! made and dropped on a 2 MiB one. An overflow ends the process, which
-//! fails the run.
+//! fails the run. Card C-2q adds the chains whose grouping it changes, and
+//! NOT EXISTS nested.
 
 // Test code: its helpers may unwrap and panic (PLAN-v3 §6.1).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -341,6 +342,44 @@ fn t_bind_limits() {
     assert_eq!(counts.left_of_t, 1);
     assert_eq!(counts.left_reference, 4_999);
     assert!(counts.nodes <= 30_000, "{} nodes", counts.nodes);
+    // Card C-2q: the chains its grouping changes, at the operator limit. The match
+    // operators group to the left with every operator that has no level of its own,
+    // so the second one has a boolean on its left, as on 17.11.
+    let (code, message, _, _) = bind_on(
+        &c,
+        2 * MIB,
+        &format!("SELECT b{} FROM t", repeated(10_000, " ~~ b")),
+    )
+    .expect_err("10,000 ~~");
+    assert_eq!(
+        (code.as_str(), message.as_str()),
+        ("42883", "operator does not exist: boolean ~~ text")
+    );
+    // Two operators a term, so 5,000 terms: the query's doubled parentheses count none.
+    let any_terms = format!(
+        "SELECT a = ANY (SELECT 1){} FROM t",
+        repeated(4_999, " OR a = ANY (SELECT 1)")
+    );
+    assert_eq!(bind_on(&c, 2 * MIB, &any_terms).unwrap(), 1);
+    let not_exists_terms = format!(
+        "SELECT true{}",
+        repeated(5_000, " AND NOT EXISTS (SELECT 1)")
+    );
+    assert_eq!(bind_on(&c, 2 * MIB, &not_exists_terms).unwrap(), 1);
+    // A chain of a level that does not associate is refused at its outermost node.
+    let (code, message, _, _) = bind_on(
+        &c,
+        2 * MIB,
+        &format!("SELECT a{} FROM t", repeated(10_000, " = a")),
+    )
+    .expect_err("10,000 =");
+    assert_eq!(
+        (code.as_str(), message.as_str()),
+        ("42601", "syntax error at or near \"=\"")
+    );
+    // The low bound's own walk goes down the chain by iteration.
+    let low_bound = format!("SELECT a BETWEEN a{} AND a FROM t", repeated(9_990, " + a"));
+    assert_eq!(bind_on(&c, 2 * MIB, &low_bound).unwrap(), 1);
     // A multi-statement query string: one statement's depth refuses none other.
     let parsed = parse(&format!("{}; {}", plus_chain(3), plus_chain(10_001))).unwrap_err();
     assert_eq!(parsed.parts().detail.as_deref(), Some(OPERATOR_DETAIL));
@@ -410,6 +449,21 @@ fn t_bind_limits() {
         assert!(found.is_ok(), "{name} at the admitted depth: {found:?}");
         assert_refused(bind_on(&c, stack, fails), NESTING_DETAIL, name);
     }
+
+    // Card C-2q: NOT before EXISTS counts no nesting level, as in the pin.
+    let not_exists = |depth: usize| {
+        format!(
+            "SELECT {}true{}",
+            repeated(depth, "NOT EXISTS (SELECT "),
+            repeated(depth, ")")
+        )
+    };
+    assert_eq!(bind_on(&c, stack, &not_exists(23)).unwrap(), 1);
+    assert_refused(
+        bind_on(&c, stack, &not_exists(24)),
+        NESTING_DETAIL,
+        "NOT EXISTS",
+    );
 
     // The four statements of PG17's trees bind to the same AND and OR nodes.
     let shape = |sql: &str| -> Vec<Vec<usize>> {

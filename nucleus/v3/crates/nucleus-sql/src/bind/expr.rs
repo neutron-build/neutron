@@ -329,17 +329,6 @@ fn is_undetermined(expr: &Expr) -> bool {
 impl Binder<'_> {
     /// Bind a parse-tree expression in the clause `clause` (the spine walk).
     pub(crate) fn bind_expr(&mut self, node: &AExpr, clause: Clause) -> Result<Expr, BindError> {
-        // A leading minus on a numeric literal is folded in (§3.2).
-        if let AExpr::UnaryOp {
-            op: UnaryOperator::Minus,
-            expr,
-        } = node
-            && let AExpr::Value(value) = expr.as_ref()
-            && let Value::Number(text, false) = &value.value
-        {
-            let (ty, text) = types::number_literal(text, true);
-            return Ok(Expr::leaf(ty, Head::Const { text: Some(text) }));
-        }
         let mut chain = Vec::new();
         let mut current = node;
         while let Some((mut part, tail)) = split(current) {
@@ -356,12 +345,33 @@ impl Binder<'_> {
             chain.push(part);
             current = tail;
         }
-        let mut bound = match (current, cast_over(&chain)) {
-            (AExpr::Array(array), Some((at, data_type))) => {
-                chain.truncate(at);
-                self.bind_cast_array(&array.elem, data_type, clause)?
+        let mut bound = if let AExpr::Value(value) = current
+            && let Value::Number(text, false) = &value.value
+        {
+            // The minuses over a number, parentheses aside, are the constant's sign
+            // wherever it stands (§3.2; PG17 `doNegate`; card C-2q, D-5). A plus, a cast
+            // or any other node over them ends that.
+            let mut negated = false;
+            while let Some(part) = chain.last() {
+                match part {
+                    Spine::Nested => {}
+                    Spine::Unary {
+                        op: UnaryOperator::Minus,
+                    } => negated = !negated,
+                    _ => break,
+                }
+                chain.pop();
             }
-            (leaf, _) => self.bind_leaf(leaf, clause)?,
+            let (ty, text) = types::number_literal(text, negated);
+            Expr::leaf(ty, Head::Const { text: Some(text) })
+        } else {
+            match (current, cast_over(&chain)) {
+                (AExpr::Array(array), Some((at, data_type))) => {
+                    chain.truncate(at);
+                    self.bind_cast_array(&array.elem, data_type, clause)?
+                }
+                (leaf, _) => self.bind_leaf(leaf, clause)?,
+            }
         };
         while let Some(part) = chain.pop() {
             bound = self.finish(bound, part, clause)?;
