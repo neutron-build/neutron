@@ -879,3 +879,599 @@ fn t_param_number() {
         "{sql}"
     );
 }
+
+/// 42P08: a use of `$1` coerced to another type than the parameter has, with
+/// the two types of its DETAIL (card C-2n, D-1).
+fn inconsistent(detail: &'static str) -> Expect {
+    Expect::Err(
+        "42P08",
+        "inconsistent types deduced for parameter $1",
+        detail,
+        "",
+    )
+}
+
+/// The message of a parameter without a type: `$1`, `$2` or `$3`.
+fn untyped_message(index: usize) -> &'static str {
+    [
+        "could not determine data type of parameter $1",
+        "could not determine data type of parameter $2",
+        "could not determine data type of parameter $3",
+    ][index - 1]
+}
+
+/// 42P08: a use without a type of a parameter that has one (card C-2n, D-2).
+fn untyped(index: usize) -> Expect {
+    Expect::Err("42P08", untyped_message(index), "", "")
+}
+
+/// 42P18: a parameter without a type.
+fn undetermined(index: usize) -> Expect {
+    Expect::Err("42P18", untyped_message(index), "", "")
+}
+
+/// [`run`], with the parameter types the client gave.
+fn run_given(c: &MemCatalog, sql: &str, types: &[u32], expected: Expect) {
+    let owned = |columns: &[(&str, &str)]| -> Vec<(String, String)> {
+        columns
+            .iter()
+            .map(|(name, ty)| (name.to_string(), ty.to_string()))
+            .collect()
+    };
+    let error = |code: &str, message: &str, detail: &str, hint: &str| {
+        [code, message, detail, hint].map(str::to_owned)
+    };
+    let found = bind_with(c, "postgres", DEFAULT_PATH, sql, types)
+        .map(|statement| (outputs(&statement), statement.param_types))
+        .map_err(|found| {
+            let parts = found.parts();
+            let or_none = |text: &Option<String>| text.clone().unwrap_or_default();
+            [
+                parts.sqlstate.clone(),
+                parts.message.clone(),
+                or_none(&parts.detail),
+                or_none(&parts.hint),
+            ]
+        });
+    let expected = match expected {
+        Expect::Outputs(columns) => Ok((owned(columns), Vec::new())),
+        Expect::Params(columns, params) => Ok((owned(columns), params.to_vec())),
+        Expect::Err(code, message, detail, hint) => Err(error(code, message, detail, hint)),
+    };
+    assert_eq!(found, expected, "{sql}");
+}
+
+/// `t_param_one_type` (card C-2n, D-1; verdict C-2m, follow-up C-2m-F8): the
+/// first type a parameter is coerced to stays, and a use coerced to another is
+/// 42P08, naming the two; a type the client gave is never replaced. 17.11:
+/// `~/.cache/nv3-review/C-2n-probes/out/q7.out`.
+#[test]
+fn t_param_one_type() {
+    let c = MemCatalog::new();
+    let rows = [
+        (
+            "SELECT $1 = (a + $1 > 0) FROM t",
+            inconsistent("integer versus boolean"),
+        ),
+        (
+            "SELECT $1 BETWEEN (a + $1 > 0) AND true FROM t",
+            inconsistent("integer versus boolean"),
+        ),
+        (
+            "SELECT $1 IN (a + $1 > 0) FROM t",
+            inconsistent("integer versus boolean"),
+        ),
+        (
+            "SELECT $1 = ($1 = a) FROM t",
+            inconsistent("integer versus boolean"),
+        ),
+        (
+            "SELECT $1 = (a + $1) FROM t",
+            Expect::Params(&[("?column?", "boolean")], &[23]),
+        ),
+        (
+            "SELECT greatest($1, a + $1, 2.5) FROM t",
+            inconsistent("integer versus numeric"),
+        ),
+        (
+            "SELECT coalesce($1, a + $1, 2.5) FROM t",
+            inconsistent("integer versus numeric"),
+        ),
+        (
+            "SELECT CASE WHEN true THEN $1 WHEN false THEN a + $1 ELSE 2.5 END FROM t",
+            inconsistent("integer versus numeric"),
+        ),
+        (
+            "SELECT $1, a = $1 FROM t",
+            inconsistent("integer versus text"),
+        ),
+        (
+            "SELECT a = $1, $1 FROM t",
+            Expect::Params(&[("?column?", "boolean"), ("?column?", "integer")], &[23]),
+        ),
+        ("SELECT $1, $1::int4", inconsistent("integer versus text")),
+        (
+            "SELECT $1 IN (a, c) FROM t",
+            inconsistent("integer versus bigint"),
+        ),
+        (
+            "SELECT $1 IN (c, a) FROM t",
+            inconsistent("bigint versus integer"),
+        ),
+        (
+            "SELECT $1 IN (a, a) FROM t",
+            Expect::Params(&[("?column?", "boolean")], &[23]),
+        ),
+        (
+            "SELECT $1 IN (1, true)",
+            inconsistent("integer versus boolean"),
+        ),
+        (
+            "SELECT $1, $1 UNION SELECT a, c FROM t",
+            inconsistent("integer versus bigint"),
+        ),
+        (
+            "VALUES ($1, $1), (1, 2.5)",
+            inconsistent("integer versus numeric"),
+        ),
+        (
+            "VALUES (1::int8, $1), ($1, 1)",
+            inconsistent("bigint versus integer"),
+        ),
+        (
+            "INSERT INTO t(a, c) VALUES ($1, $1)",
+            inconsistent("integer versus bigint"),
+        ),
+        (
+            "INSERT INTO t(a) VALUES ($1), ($1)",
+            Expect::Params(&[], &[23]),
+        ),
+        (
+            "INSERT INTO t(a, c) VALUES ($1, 1), (1, $1)",
+            Expect::Params(&[], &[23]),
+        ),
+        (
+            "INSERT INTO tv(v, tx) VALUES ($1, $1)",
+            inconsistent("character varying versus text"),
+        ),
+        (
+            "UPDATE t SET a = $1, c = $1",
+            inconsistent("integer versus bigint"),
+        ),
+        (
+            "INSERT INTO t(a) VALUES (1) ON CONFLICT (a) DO UPDATE SET c = $1, a = $1",
+            inconsistent("bigint versus integer"),
+        ),
+    ];
+    assert_eq!(rows.len(), 24);
+    for (sql, expected) in rows {
+        run(&c, "postgres", DEFAULT_PATH, sql, expected);
+    }
+    // The types the client gave.
+    let given: [(&str, &[u32], Expect); 2] = [
+        (
+            "SELECT $1 IN (a, c) FROM t",
+            &[23],
+            Expect::Params(&[("?column?", "boolean")], &[23]),
+        ),
+        (
+            "INSERT INTO t(a, c) VALUES ($1, $1)",
+            &[20],
+            Expect::Params(&[], &[20]),
+        ),
+    ];
+    for (sql, types, expected) in given {
+        run_given(&c, sql, types, expected);
+    }
+}
+
+/// `t_param_undetermined_node` (card C-2n, D-2, D-3; verdict C-2m, follow-up
+/// C-2m-F10): a use that nothing gave a type, of a parameter another use gave
+/// one, is 42P08, named in 17.11's order of them; a parameter without any is
+/// 42P18, after it; and a type given as `unknown` is none. 17.11:
+/// `~/.cache/nv3-review/C-2n-probes/out/q7.out`.
+#[test]
+fn t_param_undetermined_node() {
+    let c = MemCatalog::new();
+    let rows = [
+        ("SELECT $1 IS NULL, a = $1 FROM t", untyped(1)),
+        (
+            "SELECT a = $1, $1 IS NULL FROM t",
+            Expect::Params(&[("?column?", "boolean"), ("?column?", "boolean")], &[23]),
+        ),
+        ("SELECT 1 FROM t WHERE $1 IS NULL OR a = $1", untyped(1)),
+        (
+            "SELECT 1 FROM t WHERE a = $1 OR $1 IS NULL",
+            Expect::Params(&[("?column?", "integer")], &[23]),
+        ),
+        (
+            "SELECT 1 FROM t WHERE $1::int4 IS NULL OR a = $1",
+            Expect::Params(&[("?column?", "integer")], &[23]),
+        ),
+        (
+            "SELECT a = $1 FROM t WHERE $1 IS NULL",
+            Expect::Params(&[("?column?", "boolean")], &[23]),
+        ),
+        ("SELECT count($1), max(a + $1) FROM t", untyped(1)),
+        (
+            "SELECT ($1 IS NULL) BETWEEN true AND (a = $1) FROM t",
+            untyped(1),
+        ),
+        ("SELECT $1 IS NULL", undetermined(1)),
+        ("SELECT $1 IS NULL, a = $1, $3::int4 FROM t", untyped(1)),
+        (
+            "SELECT $1 IS NULL FROM t WHERE $2 IS NULL AND a = $1 AND a = $2",
+            untyped(1),
+        ),
+        (
+            "SELECT $2 IS NULL FROM t WHERE $1 IS NULL AND a = $1 AND a = $2",
+            untyped(2),
+        ),
+        (
+            "SELECT 1 FROM t WHERE $1 IS NULL ORDER BY $2 IS NULL, a = $1, a = $2",
+            untyped(2),
+        ),
+        (
+            "SELECT 1 FROM t GROUP BY a, $1 IS NULL, a = $1, a = $2 ORDER BY $2 IS NULL",
+            untyped(2),
+        ),
+        (
+            "SELECT 1 FROM t JOIN u ON $2 IS NULL WHERE $1 IS NULL AND t.a = $1 AND t.a = $2",
+            untyped(2),
+        ),
+        (
+            "SELECT 1 FROM t WHERE $2 IS NULL HAVING $1 IS NULL AND count(*) = $1 AND count(*) = $2",
+            untyped(2),
+        ),
+        (
+            "SELECT 1 FROM t LIMIT (SELECT count(*) FROM u WHERE $1 IS NULL AND a = $1 AND a = $2) OFFSET (SELECT count(*) FROM u WHERE $2 IS NULL)",
+            untyped(2),
+        ),
+        (
+            "SELECT 1 FROM (SELECT $1 IS NULL AS x) s LIMIT (SELECT count(*) FROM u WHERE $2 IS NULL AND a = $1 AND a = $2)",
+            untyped(2),
+        ),
+        (
+            "SELECT $2 IS NULL UNION ALL SELECT $1 IS NULL AND 1 = $1 AND 1 = $2",
+            untyped(2),
+        ),
+        (
+            "SELECT $2 IS NULL UNION ALL SELECT $1 IS NULL ORDER BY 1 LIMIT (SELECT count(*) FROM u WHERE $3 IS NULL AND a = $1 AND a = $2 AND a = $3)",
+            untyped(3),
+        ),
+        (
+            "UPDATE t SET a = CASE WHEN $2 IS NULL THEN 1 ELSE $2 END WHERE $1 IS NULL RETURNING a = $1",
+            untyped(2),
+        ),
+        (
+            "UPDATE t SET a = CASE WHEN $2 IS NULL THEN 1 ELSE $1 END, c = CASE WHEN true THEN $2 ELSE c END RETURNING $1 IS NULL",
+            untyped(2),
+        ),
+        (
+            "DELETE FROM t WHERE $1 IS NULL RETURNING $2 IS NULL, a = $1, a = $2",
+            untyped(2),
+        ),
+        (
+            "INSERT INTO t(b, a) VALUES (($1 IS NULL)::text, 1) RETURNING $2 IS NULL, a = $1, a = $2",
+            untyped(1),
+        ),
+        (
+            "INSERT INTO t(b, a) VALUES (($2 IS NULL)::text, 1), (($1 IS NULL)::text, 2) RETURNING $3 IS NULL, a = $1, a = $2, a = $3",
+            untyped(3),
+        ),
+        (
+            "INSERT INTO t(b, a) SELECT ($1 IS NULL)::text, 1 RETURNING $2 IS NULL, a = $1, a = $2",
+            untyped(2),
+        ),
+        (
+            "INSERT INTO t(a) VALUES (1) ON CONFLICT (a) DO UPDATE SET b = ($2 IS NULL)::text WHERE $1 IS NULL RETURNING $3 IS NULL, t.a = $1, t.a = $2, t.a = $3",
+            untyped(2),
+        ),
+        // Verdict C-2n, mutants G08, G10 and G11.
+        (
+            "SELECT 1 FROM t WHERE ($2 IS NULL) IN (SELECT $1 IS NULL) AND a = $1 AND a = $2",
+            untyped(2),
+        ),
+        (
+            "SELECT 1 FROM (SELECT $2 IS NULL AS x) p, (SELECT $1 IS NULL AS y) q WHERE 1 = $1 AND 1 = $2",
+            untyped(2),
+        ),
+        (
+            "SELECT ($1 = 1::int8) FROM (SELECT true AS x) s JOIN (SELECT $1 IS NULL AS y) r ON true",
+            untyped(1),
+        ),
+    ];
+    assert_eq!(rows.len(), 30);
+    for (sql, expected) in rows {
+        run(&c, "postgres", DEFAULT_PATH, sql, expected);
+    }
+    // The types the client gave.
+    let given: [(&str, &[u32], Expect); 3] = [
+        ("SELECT $1 IS NULL, a = $1 FROM t", &[705], untyped(1)),
+        (
+            "SELECT a = $1 FROM t",
+            &[705],
+            Expect::Params(&[("?column?", "boolean")], &[23]),
+        ),
+        ("SELECT $1", &[23, 705], undetermined(2)),
+    ];
+    for (sql, types, expected) in given {
+        run_given(&c, sql, types, expected);
+    }
+}
+
+/// `t_param_clause_order` (card C-2n, D-4): the clauses are bound in 17.11's
+/// order, which decides the use of a parameter that types it and the fault that
+/// is named. 17.11: `~/.cache/nv3-review/C-2n-probes/out/q7.out`.
+#[test]
+fn t_param_clause_order() {
+    let c = MemCatalog::new();
+    let rows = [
+        (
+            "SELECT a = $1 FROM t WHERE c = $1",
+            Expect::Params(&[("?column?", "boolean")], &[23]),
+        ),
+        (
+            "SELECT max(c) = $1 FROM t GROUP BY a + $1",
+            Expect::Params(&[("?column?", "boolean")], &[20]),
+        ),
+        (
+            "SELECT a FROM t GROUP BY a, c, a + $1 ORDER BY c + $1",
+            Expect::Params(&[("a", "integer")], &[20]),
+        ),
+        (
+            "SELECT a FROM t GROUP BY a, c + $1 HAVING a = $1",
+            Expect::Params(&[("a", "integer")], &[23]),
+        ),
+        (
+            "SELECT 1 FROM t LIMIT (SELECT count(*) FROM u WHERE a = $1) OFFSET $1",
+            Expect::Params(&[("?column?", "integer")], &[20]),
+        ),
+        (
+            "SELECT $1 FROM t WHERE a = $1",
+            inconsistent("integer versus text"),
+        ),
+        (
+            "SELECT $1 FROM t LIMIT $1",
+            inconsistent("bigint versus text"),
+        ),
+        (
+            "SELECT $1 IN (SELECT a FROM t WHERE c = $1)",
+            Expect::Params(&[("?column?", "boolean")], &[20]),
+        ),
+        (
+            "SELECT (a + $1) IN (SELECT c FROM t WHERE c = $1) FROM t",
+            Expect::Params(&[("?column?", "boolean")], &[20]),
+        ),
+        (
+            "SELECT $1 = ANY (SELECT a FROM t WHERE c = $1)",
+            Expect::Params(&[("?column?", "boolean")], &[20]),
+        ),
+        (
+            "UPDATE t SET b = $1 WHERE a = $1",
+            Expect::Params(&[], &[23]),
+        ),
+        (
+            "UPDATE t SET a = $1 WHERE c = $1",
+            Expect::Params(&[], &[20]),
+        ),
+        (
+            "UPDATE t SET a = $1 RETURNING $1 = c",
+            Expect::Params(&[("?column?", "boolean")], &[20]),
+        ),
+        (
+            "UPDATE t SET a = $1 RETURNING $1",
+            Expect::Err(
+                "42804",
+                "column \"a\" is of type integer but expression is of type text",
+                "",
+                "You will need to rewrite or cast the expression.",
+            ),
+        ),
+        (
+            "DELETE FROM t RETURNING $1, a = $1",
+            inconsistent("integer versus text"),
+        ),
+        ("(SELECT $1) LIMIT $1", inconsistent("bigint versus text")),
+        (
+            "((SELECT $1 FROM t WHERE a = $1))",
+            inconsistent("integer versus text"),
+        ),
+        (
+            "SELECT zz FROM t WHERE yy = 1",
+            Expect::Err("42703", "column \"zz\" does not exist", "", ""),
+        ),
+        (
+            "SELECT zz FROM t GROUP BY yy",
+            Expect::Err("42703", "column \"zz\" does not exist", "", ""),
+        ),
+        (
+            "SELECT a FROM t GROUP BY zz HAVING yy = 1",
+            Expect::Err("42703", "column \"yy\" does not exist", "", ""),
+        ),
+        (
+            "SELECT a FROM t GROUP BY zz ORDER BY yy",
+            Expect::Err("42703", "column \"yy\" does not exist", "", ""),
+        ),
+        (
+            "SELECT DISTINCT a FROM t GROUP BY zz ORDER BY b",
+            Expect::Err("42703", "column \"zz\" does not exist", "", ""),
+        ),
+        (
+            "SELECT 1 LIMIT zz OFFSET yy",
+            Expect::Err("42703", "column \"yy\" does not exist", "", ""),
+        ),
+        (
+            "SELECT count(*) + zz FROM t GROUP BY 1",
+            Expect::Err("42703", "column \"zz\" does not exist", "", ""),
+        ),
+        (
+            "SELECT count(*) FROM t GROUP BY 1, zz",
+            Expect::Err(
+                "42803",
+                "aggregate functions are not allowed in GROUP BY",
+                "",
+                "",
+            ),
+        ),
+        (
+            "SELECT count(*) FROM t GROUP BY zz, 1",
+            Expect::Err("42703", "column \"zz\" does not exist", "", ""),
+        ),
+        (
+            "SELECT (SELECT max(t.a) FROM u) FROM t GROUP BY 1",
+            Expect::Err(
+                "42803",
+                "aggregate functions are not allowed in GROUP BY",
+                "",
+                "",
+            ),
+        ),
+        (
+            "SELECT (SELECT max(t.a) FROM u GROUP BY 1) FROM t",
+            Expect::Params(&[("max", "integer")], &[]),
+        ),
+        (
+            "SELECT (SELECT count(*) FROM u) FROM t GROUP BY 1",
+            Expect::Params(&[("count", "bigint")], &[]),
+        ),
+        (
+            "SELECT zz IN (SELECT yy)",
+            Expect::Err("42703", "column \"yy\" does not exist", "", ""),
+        ),
+        (
+            "SELECT zz = ANY (SELECT 1) = ANY (SELECT yy)",
+            Expect::Err("42703", "column \"yy\" does not exist", "", ""),
+        ),
+        (
+            "INSERT INTO t(a, c) VALUES (true, zz)",
+            Expect::Err("42703", "column \"zz\" does not exist", "", ""),
+        ),
+        (
+            "INSERT INTO t(a, c) VALUES (1, 2, zz)",
+            Expect::Err("42703", "column \"zz\" does not exist", "", ""),
+        ),
+        (
+            "UPDATE t SET a = true, c = zz",
+            Expect::Err("42703", "column \"zz\" does not exist", "", ""),
+        ),
+        (
+            "UPDATE t SET zz = 1, c = yy",
+            Expect::Err("42703", "column \"yy\" does not exist", "", ""),
+        ),
+        (
+            "UPDATE t SET a = 1, a = true, c = true",
+            Expect::Err(
+                "42804",
+                "column \"a\" is of type integer but expression is of type boolean",
+                "",
+                "You will need to rewrite or cast the expression.",
+            ),
+        ),
+        (
+            "UPDATE t SET zz = 1 WHERE yy = 1",
+            Expect::Err("42703", "column \"yy\" does not exist", "", ""),
+        ),
+        (
+            "UPDATE t SET a = zz RETURNING yy",
+            Expect::Err("42703", "column \"yy\" does not exist", "", ""),
+        ),
+        // Clauses over parentheses and in them are one query's (item 9, verdict
+        // C-2n). 17.11: `~/.cache/nv3-review/C-2n-impl/rw1/pg/out/v1.out`.
+        (
+            "(SELECT 1 FROM t LIMIT (SELECT count(*) FROM u WHERE $1 IS NULL)) OFFSET $1",
+            Expect::Params(&[("?column?", "integer")], &[20]),
+        ),
+        (
+            "((SELECT 1 FROM t LIMIT (SELECT count(*) FROM u WHERE $1 IS NULL))) OFFSET $1",
+            Expect::Params(&[("?column?", "integer")], &[20]),
+        ),
+        (
+            "((SELECT 1 FROM t LIMIT (SELECT count(*) FROM u WHERE $1 IS NULL)) ORDER BY 1) OFFSET $1",
+            Expect::Params(&[("?column?", "integer")], &[20]),
+        ),
+        (
+            "(SELECT a FROM t UNION SELECT a FROM u LIMIT (SELECT count(*) FROM u WHERE $1 IS NULL)) OFFSET $1",
+            Expect::Params(&[("a", "integer")], &[20]),
+        ),
+        (
+            "(VALUES (1), (2) LIMIT (SELECT count(*) FROM u WHERE $1 IS NULL)) OFFSET $1",
+            Expect::Params(&[("column1", "integer")], &[20]),
+        ),
+        (
+            "SELECT 1 FROM ((SELECT 1 FROM t LIMIT (SELECT count(*) FROM u WHERE $1 IS NULL)) OFFSET $1) s",
+            Expect::Params(&[("?column?", "integer")], &[20]),
+        ),
+        (
+            "SELECT 1 IN ((SELECT 1 FROM t LIMIT (SELECT count(*) FROM u WHERE $1 IS NULL)) OFFSET $1)",
+            Expect::Params(&[("?column?", "boolean")], &[20]),
+        ),
+        (
+            "INSERT INTO t(a) (SELECT 1 LIMIT (SELECT count(*) FROM u WHERE $1 IS NULL)) OFFSET $1",
+            Expect::Params(&[], &[20]),
+        ),
+        (
+            "(SELECT 1 FROM t LIMIT (SELECT count(*) FROM u WHERE a = $1)) OFFSET $1",
+            Expect::Params(&[("?column?", "integer")], &[20]),
+        ),
+        (
+            "(SELECT 1 FROM t LIMIT (SELECT count(*) FROM u WHERE $1 = 1::int8)) OFFSET (SELECT count(*) FROM u WHERE $1 IS NULL)",
+            untyped(1),
+        ),
+        (
+            "(SELECT 1 FROM t LIMIT zz) OFFSET yy",
+            Expect::Err("42703", "column \"yy\" does not exist", "", ""),
+        ),
+        (
+            "((SELECT a FROM t ORDER BY $1 FETCH FIRST $1 ROWS ONLY)) OFFSET yy",
+            Expect::Err("42703", "column \"yy\" does not exist", "", ""),
+        ),
+        (
+            "(SELECT 1 FROM t FOR UPDATE OF nope) LIMIT zz",
+            Expect::Err("42703", "column \"zz\" does not exist", "", ""),
+        ),
+        (
+            "(SELECT 1 FROM t FOR UPDATE OF nope) OFFSET zz",
+            Expect::Err("42703", "column \"zz\" does not exist", "", ""),
+        ),
+        (
+            "(SELECT a FROM t GROUP BY a FOR UPDATE) LIMIT zz",
+            Expect::Err("42703", "column \"zz\" does not exist", "", ""),
+        ),
+        (
+            "(VALUES (1) FOR UPDATE) LIMIT zz",
+            Expect::Err("42703", "column \"zz\" does not exist", "", ""),
+        ),
+        (
+            "((SELECT 1 FROM t FOR UPDATE OF nope) FOR SHARE OF nada) LIMIT 1",
+            Expect::Err(
+                "42P01",
+                "relation \"nope\" in FOR UPDATE clause not found in FROM clause",
+                "",
+                "",
+            ),
+        ),
+        (
+            "SELECT 1 UNION ALL ((SELECT 1 FROM t FOR UPDATE) FOR SHARE)",
+            Expect::Err(
+                "0A000",
+                "FOR UPDATE is not allowed with UNION/INTERSECT/EXCEPT",
+                "",
+                "",
+            ),
+        ),
+        (
+            "SELECT (SELECT max(t.a) FROM u), t.b FROM t",
+            Expect::Err(
+                "42803",
+                "column \"t.b\" must appear in the GROUP BY clause or be used in an aggregate function",
+                "",
+                "",
+            ),
+        ),
+    ];
+    assert_eq!(rows.len(), 57);
+    for (sql, expected) in rows {
+        run(&c, "postgres", DEFAULT_PATH, sql, expected);
+    }
+}

@@ -20,7 +20,7 @@ use crate::bind::coerce::{self, Context, Failure};
 use crate::bind::common::common_type;
 use crate::bind::query::{coerce_set_outputs, set_outputs};
 use crate::bind::resolve::{Resolved, binary_name, resolve_function, resolve_operator, unary_name};
-use crate::bind::{Binder, not_supported};
+use crate::bind::{Barrier, Binder, not_supported};
 use crate::catalog::PgType;
 use crate::error::BindError;
 use crate::statement::{
@@ -116,6 +116,9 @@ pub(crate) enum Spine<'a> {
         op: &'a BinaryOperator,
         /// The array or subquery.
         right: &'a AExpr,
+        /// `right` when it is a subquery, bound on the way down the chain,
+        /// before the left operand (card C-2n, D-4); `None` for an array.
+        subquery: Option<Box<Subquery>>,
         /// `ALL`; else `ANY` or `SOME`.
         all: bool,
     },
@@ -194,6 +197,7 @@ fn split(node: &AExpr) -> Option<(Spine<'_>, &AExpr)> {
             Spine::Quantified {
                 op: compare_op,
                 right,
+                subquery: None,
                 all: false,
             },
             left,
@@ -206,6 +210,7 @@ fn split(node: &AExpr) -> Option<(Spine<'_>, &AExpr)> {
             Spine::Quantified {
                 op: compare_op,
                 right,
+                subquery: None,
                 all: true,
             },
             left,
@@ -296,6 +301,30 @@ fn later_use(operand: &Expr) -> Expr {
     again
 }
 
+/// The cast written directly over a chain's leaf, parentheses aside: its place
+/// in the chain and the type it names.
+fn cast_over<'a>(chain: &[Spine<'a>]) -> Option<(usize, &'a DataType)> {
+    let (at, part) = chain
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, part)| !matches!(part, Spine::Nested))?;
+    match part {
+        Spine::Cast { data_type } => Some((at, data_type)),
+        _ => None,
+    }
+}
+
+/// Whether a bound operand is the literal NULL, which nothing has typed.
+fn is_null_literal(expr: &Expr) -> bool {
+    expr.ty.is_unknown() && matches!(expr.head, Head::Const { text: None })
+}
+
+/// Whether a bound expression is a parameter still without a type.
+fn is_undetermined(expr: &Expr) -> bool {
+    expr.ty.is_unknown() && matches!(expr.head, Head::Param { .. })
+}
+
 impl Binder<'_> {
     /// Bind a parse-tree expression in the clause `clause` (the spine walk).
     pub(crate) fn bind_expr(&mut self, node: &AExpr, clause: Clause) -> Result<Expr, BindError> {
@@ -312,11 +341,27 @@ impl Binder<'_> {
         }
         let mut chain = Vec::new();
         let mut current = node;
-        while let Some((part, tail)) = split(current) {
+        while let Some((mut part, tail)) = split(current) {
+            // A quantified subquery is bound before the operand it is compared
+            // with (PG17 `transformSubLink`; card C-2n, D-4).
+            if let Spine::Quantified {
+                right: AExpr::Subquery(query),
+                subquery,
+                ..
+            } = &mut part
+            {
+                *subquery = Some(Box::new(self.bind_subquery(query)?));
+            }
             chain.push(part);
             current = tail;
         }
-        let mut bound = self.bind_leaf(current, clause)?;
+        let mut bound = match (current, cast_over(&chain)) {
+            (AExpr::Array(array), Some((at, data_type))) => {
+                chain.truncate(at);
+                self.bind_cast_array(&array.elem, data_type, clause)?
+            }
+            (leaf, _) => self.bind_leaf(leaf, clause)?,
+        };
         while let Some(part) = chain.pop() {
             bound = self.finish(bound, part, clause)?;
         }
@@ -359,11 +404,28 @@ impl Binder<'_> {
             }
             Spine::IsDistinctFrom { negated, right } => {
                 let right = self.bind_expr(right, clause)?;
-                let common = common_type(self, &[left.ty, right.ty], "IS DISTINCT FROM")?;
-                let left =
-                    coerce::coerce(self, left, common, Context::Implicit, &Failure::Implicit)?;
-                let right =
-                    coerce::coerce(self, right, common, Context::Implicit, &Failure::Implicit)?;
+                // Against the literal NULL it is a null test of the other side, and
+                // calls no function (PG17 `make_nulltest_from_distinct`; card C-2n, D-8).
+                let tested = if is_null_literal(&right) {
+                    Ok(left)
+                } else if is_null_literal(&left) {
+                    Ok(right)
+                } else {
+                    Err((left, right))
+                };
+                let (left, right) = match tested {
+                    Ok(operand) => {
+                        let test = if negated {
+                            IsTest::Null
+                        } else {
+                            IsTest::NotNull
+                        };
+                        return Ok(Expr::node(bool, Head::Is(test), vec![operand], Vec::new()));
+                    }
+                    Err(operands) => operands,
+                };
+                // Else `=` is resolved on the operands as they are: they take no
+                // common type first (card C-2n, D-8).
                 let resolved = resolve_operator(self, "=", &[left.ty.oid, right.ty.oid])?;
                 let operands = self.coerce_operands(vec![left, right], &resolved)?;
                 let head = Head::IsDistinctFrom {
@@ -388,7 +450,12 @@ impl Binder<'_> {
                 };
                 self.operator(name, vec![left, pattern])
             }
-            Spine::Quantified { op, right, all } => self.quantified(left, op, right, all, clause),
+            Spine::Quantified {
+                op,
+                right,
+                subquery,
+                all,
+            } => self.quantified(left, op, right, subquery, all, clause),
             Spine::Unary {
                 op: UnaryOperator::Not,
             } => {
@@ -491,19 +558,21 @@ impl Binder<'_> {
     /// then takes the operator's right input type, as PG17 casts it
     /// (`make_scalar_array_op`; `make_fn_arguments` for a subquery's output,
     /// coerced inside its query): the cast's function is recorded (card C-2d,
-    /// follow-up C-2c-F1). A subquery operand is one subquery of the node.
+    /// follow-up C-2c-F1). A subquery operand is one subquery of the node, and
+    /// was bound before `left` (`subquery`; card C-2n, D-4); an array is bound
+    /// here, after it.
     fn quantified(
         &mut self,
         left: Expr,
         op: &BinaryOperator,
         right: &AExpr,
+        subquery: Option<Box<Subquery>>,
         all: bool,
         clause: Clause,
     ) -> Result<Expr, BindError> {
         let name = binary_name(op);
-        let (rhs, array, subquery) = match right {
-            AExpr::Subquery(query) => {
-                let bound = self.bind_subquery(query)?;
+        let (rhs, array, subquery) = match subquery {
+            Some(bound) => {
                 if bound.outputs.len() != 1 {
                     return Err(BindError::SubqueryTooManyColumns);
                 }
@@ -511,11 +580,11 @@ impl Binder<'_> {
                 (
                     Expr::leaf(ty, Head::Const { text: None }),
                     None,
-                    Some(bound),
+                    Some(*bound),
                 )
             }
-            array => {
-                let right = self.bind_expr(array, clause)?;
+            None => {
+                let right = self.bind_expr(right, clause)?;
                 match types::array_element(right.ty.oid) {
                     Some(elem) => (
                         Expr::leaf(PgType::bare(elem), Head::Const { text: None }),
@@ -601,12 +670,9 @@ impl Binder<'_> {
         resolved: &Resolved,
     ) -> Result<(), BindError> {
         let target = PgType::bare(resolved.args[1]);
-        coerce_set_outputs(
-            self,
-            &mut subquery.query.body,
-            &[target],
-            resolved.name.as_str(),
-        )?;
+        coerce_set_outputs(self, &mut subquery.query.body, &[target], &|_| {
+            Failure::Common(resolved.name.clone())
+        })?;
         let outputs = set_outputs(&subquery.query.body).to_vec();
         // The three lists are one: the body's, the query's and the subquery's
         // (card C-2e, follow-up C-2d-F2).
@@ -682,8 +748,9 @@ impl Binder<'_> {
                 negated,
                 global: _,
             } => {
-                let left = self.bind_expr(expr, clause)?;
+                // The subquery first (PG17 `transformSubLink`; card C-2n, D-4).
                 let mut bound = self.bind_subquery(query)?;
+                let left = self.bind_expr(expr, clause)?;
                 if bound.outputs.len() != 1 {
                     return Err(BindError::SubqueryTooManyColumns);
                 }
@@ -855,14 +922,13 @@ impl Binder<'_> {
             Value::Null => Ok(Expr::leaf(types::unknown(), Head::Const { text: None })),
             Value::Placeholder(text) => {
                 let index = parameter_number(text)?;
-                let given = self.input.param_types.get(index - 1).copied().unwrap_or(0);
                 // Every parameter written is counted, so one never coerced is 42P18 (§3.3).
                 self.note_param(index);
-                // Undetermined so far: unknown until the first type it is coerced to (§3.3).
-                let oid = match (given, self.param_type(index)) {
-                    (given, _) if given != 0 => given,
-                    (_, resolved) if resolved != 0 => resolved,
-                    _ => types::UNKNOWN,
+                // The type given for it or, with none, the first it was coerced to; still
+                // undetermined, unknown until then (§3.3; card C-2n, D-3).
+                let oid = match self.param_type(index) {
+                    0 => types::UNKNOWN,
+                    oid => oid,
                 };
                 let ty = PgType::bare(oid);
                 Ok(Expr::leaf(ty, Head::Param { index }))
@@ -914,6 +980,58 @@ impl Binder<'_> {
         for element in elements {
             bound.push(self.bind_expr(element, clause)?);
         }
+        self.array_node(bound)
+    }
+
+    /// `ARRAY[…]::T`. Where `T` is an array type and an element is a parameter
+    /// still without a type, every element is cast to `T`'s element type, with
+    /// its typmod, and the array is a `T`: the element's first type is the
+    /// cast's, as PG17's `transformTypeCast` has it for every such cast (card
+    /// C-2n, D-8; without such an element the array takes its own type first, and
+    /// then the cast, C-2n-F1). An array of arrays is outside the slice (§3.1).
+    fn bind_cast_array(
+        &mut self,
+        elements: &[AExpr],
+        data_type: &DataType,
+        clause: Clause,
+    ) -> Result<Expr, BindError> {
+        if elements.is_empty() {
+            return Err(not_supported("ARRAY[]"));
+        }
+        let mut bound = Vec::with_capacity(elements.len());
+        for element in elements {
+            bound.push(self.bind_expr(element, clause)?);
+        }
+        let pushed = bound.iter().any(is_undetermined)
+            && !bound
+                .iter()
+                .any(|e| types::array_element(e.ty.oid).is_some());
+        if !pushed {
+            let array = self.array_node(bound)?;
+            let target = self.resolve_type(data_type)?;
+            return coerce::coerce(self, array, target, Context::Explicit, &Failure::Explicit);
+        }
+        let target = self.resolve_type(data_type)?;
+        let Some(element) = types::array_element(target.oid) else {
+            let array = self.array_node(bound)?;
+            return coerce::coerce(self, array, target, Context::Explicit, &Failure::Explicit);
+        };
+        let element = PgType::with_typmod(element, target.typmod);
+        let mut coerced = Vec::with_capacity(bound.len());
+        for value in bound {
+            coerced.push(coerce::coerce(
+                self,
+                value,
+                element,
+                Context::Explicit,
+                &Failure::Explicit,
+            )?);
+        }
+        Ok(Expr::node(target, Head::Array, coerced, Vec::new()))
+    }
+
+    /// The `ARRAY[…]` node over its elements as bound.
+    fn array_node(&mut self, bound: Vec<Expr>) -> Result<Expr, BindError> {
         let types_in: Vec<PgType> = bound.iter().map(|e| e.ty).collect();
         let common = common_type(self, &types_in, "ARRAY")?;
         let mut coerced = Vec::with_capacity(bound.len());
@@ -948,7 +1066,9 @@ impl Binder<'_> {
     /// The type of a later use of an operand that is a parameter: a copy of
     /// one that was undetermined takes the type the comparisons before it gave
     /// the parameter, as the parameter written again would (§3.3: one
-    /// parameter has one type; card C-2m). Every other node is as it was.
+    /// parameter has one type; card C-2m). Every other node is as it was. For
+    /// BETWEEN's second comparison, and the comparisons of an IN list's
+    /// elements of one common type and the operand after them (card C-2n, D-6).
     fn determined(&self, mut operand: Expr) -> Expr {
         if operand.ty.is_unknown()
             && let Head::Param { index } = operand.head
@@ -963,7 +1083,11 @@ impl Binder<'_> {
 
     /// `x [NOT] IN (a, b, ...)`: an OR of `=` comparisons (PG17's
     /// `transformAExprIn`) of one operand, bound once and held by the first
-    /// (card C-2m, D-3).
+    /// (card C-2m, D-3). The operand is bound, then every element. Two or more
+    /// elements that hold no column of the level take one common type with the
+    /// operand, where there is one, and are compared first; each other element
+    /// is compared as it is, in written order (card C-2n, D-6; PG17 makes a
+    /// `ScalarArrayOpExpr` of the former).
     fn bind_in_list(
         &mut self,
         expr: &AExpr,
@@ -971,17 +1095,70 @@ impl Binder<'_> {
         negated: bool,
         clause: Clause,
     ) -> Result<Expr, BindError> {
-        let mut comparisons = Vec::with_capacity(list.len());
-        if let Some((first, rest)) = list.split_first() {
-            let left = self.bind_expr(expr, clause)?;
-            let operand = later_use(&left);
-            let right = self.bind_expr(first, clause)?;
-            comparisons.push(self.operator("=", vec![left, right])?);
-            for element in rest {
-                let left = self.determined(later_use(&operand));
-                let right = self.bind_expr(element, clause)?;
-                comparisons.push(self.operator("=", vec![left, right])?);
+        let left = self.bind_expr(expr, clause)?;
+        let mut operand = later_use(&left);
+        // The first comparison holds the operand, each other a later use of it.
+        let mut held = Some(left);
+        let level = self.column_level();
+        let mut constants = Vec::new();
+        let mut others = Vec::new();
+        for (place, element) in list.iter().enumerate() {
+            let first_rte = self.rte.len();
+            let bound = self.bind_expr(element, clause)?;
+            let (columns, _) = argument_levels(
+                std::slice::from_ref(&bound),
+                self.rte.get(first_rte..).unwrap_or_default(),
+                level,
+            );
+            if columns == Some(level) {
+                others.push((place, bound));
+            } else {
+                constants.push((place, bound));
             }
+        }
+        let mut comparisons = Vec::with_capacity(list.len());
+        let common = if constants.len() < 2 {
+            None
+        } else {
+            let mut inputs = vec![operand.ty];
+            inputs.extend(constants.iter().map(|(_, element)| element.ty));
+            // No common type is no fault here: each element is then compared as it is.
+            common_type(self, &inputs, "IN")
+                .ok()
+                .filter(|common| types::array_of(common.oid).is_some())
+        };
+        if let Some(common) = common {
+            let mut coerced = Vec::with_capacity(constants.len());
+            for (_, element) in std::mem::take(&mut constants) {
+                coerced.push(coerce::coerce(
+                    self,
+                    element,
+                    PgType::bare(common.oid),
+                    Context::Implicit,
+                    &Failure::Implicit,
+                )?);
+            }
+            for element in coerced {
+                // The first use is the operand as bound: a type an element gave the
+                // parameter is no type of this use, and another common type is
+                // its 42P08. It gives the parameter the type the later uses have.
+                let left = match held.take() {
+                    Some(left) => left,
+                    None => self.determined(later_use(&operand)),
+                };
+                comparisons.push(self.operator("=", vec![left, element])?);
+            }
+            // The one comparison PG17 makes of these gave the parameter its type.
+            operand = self.determined(operand);
+        } else {
+            others.append(&mut constants);
+            others.sort_by_key(|(place, _)| *place);
+        }
+        // Each gets the operand as it stands now, whatever type a comparison
+        // here gives a parameter: `$1 IN (a, c)` is the 42P08 of two types.
+        for (_, element) in others {
+            let left = held.take().unwrap_or_else(|| later_use(&operand));
+            comparisons.push(self.operator("=", vec![left, element])?);
         }
         let bool = PgType::bare(types::BOOL);
         let or = Expr::node(bool, Head::Or, comparisons, Vec::new());
@@ -989,6 +1166,18 @@ impl Binder<'_> {
             Ok(Expr::node(bool, Head::Not, vec![or], Vec::new()))
         } else {
             Ok(or)
+        }
+    }
+
+    /// The level whose columns are the current query's own, for D-6's question
+    /// whether an element holds one: the innermost level, but directly in a
+    /// join's ON condition, whose level only lends the join's inputs to it, the
+    /// FROM clause's, which those inputs are entries of (card C-2n, D-6).
+    fn column_level(&self) -> usize {
+        let level = self.level();
+        match self.barriers.last() {
+            Some((from, Barrier::JoinOn)) if from + 1 == level => *from,
+            _ => level,
         }
     }
 
@@ -1004,8 +1193,12 @@ impl Binder<'_> {
         })
     }
 
-    /// CASE (§3.6): the results take one type, ELSE first; a simple CASE's
-    /// operand and WHEN values take one type, and each WHEN is `operand = value`.
+    /// CASE (§3.6): the results take one type, ELSE first. In PG17's order
+    /// (`transformCaseExpr`; card C-2n, D-7): the operand, an unknown one text at
+    /// once; each WHEN with its comparison, then its result; ELSE. Each WHEN
+    /// of a simple CASE is `operand = value`, resolved by itself on the
+    /// operand's type and the value's: the operand and the WHENs take no common
+    /// type. Each of a searched CASE is coerced to boolean.
     fn bind_case(
         &mut self,
         operand: &Option<Box<AExpr>>,
@@ -1013,60 +1206,28 @@ impl Binder<'_> {
         else_result: &Option<Box<AExpr>>,
         clause: Clause,
     ) -> Result<Expr, BindError> {
-        let mut whens = Vec::with_capacity(conditions.len());
+        // The operand is bound once and is the node's first argument, as bound;
+        // each comparison reads it (card C-2m, D-3).
+        let held = match operand {
+            None => None,
+            Some(operand) => {
+                let bound = self.bind_expr(operand, clause)?;
+                Some(self.unknown_to_text(bound)?)
+            }
+        };
+        let mut pairs = Vec::with_capacity(conditions.len());
         for when in conditions {
-            whens.push((
-                self.bind_expr(&when.condition, clause)?,
-                self.bind_expr(&when.result, clause)?,
-            ));
+            let condition = self.bind_expr(&when.condition, clause)?;
+            let condition = match &held {
+                Some(operand) => self.operator("=", vec![later_use(operand), condition])?,
+                None => coerce::to_boolean(self, condition, "CASE/WHEN")?,
+            };
+            pairs.push((condition, self.bind_expr(&when.result, clause)?));
         }
         let else_bound = match else_result {
             None => None,
             Some(expr) => Some(self.bind_expr(expr, clause)?),
         };
-        let mut args = Vec::with_capacity(2 * whens.len() + 2);
-        let mut pairs = Vec::with_capacity(whens.len());
-        // The operand as bound: the node's first argument, below.
-        let mut held = None;
-        if let Some(operand) = operand {
-            // The operand and the WHEN values take one type; the operand is bound
-            // once, and each comparison reads it (card C-2m, D-3).
-            let first = self.bind_expr(operand, clause)?;
-            let again = later_use(&first);
-            let mut inputs = vec![first.ty];
-            for (condition, _) in &whens {
-                inputs.push(condition.ty);
-            }
-            let common = common_type(self, &inputs, "CASE")?;
-            let head_type = coerce::coerce(
-                self,
-                later_use(&again),
-                common,
-                Context::Implicit,
-                &Failure::Implicit,
-            )?
-            .ty;
-            for (condition, result) in whens {
-                let value = coerce::coerce(
-                    self,
-                    condition,
-                    common,
-                    Context::Implicit,
-                    &Failure::Implicit,
-                )?;
-                let left = self.determined(later_use(&again));
-                let left =
-                    coerce::coerce(self, left, head_type, Context::Implicit, &Failure::Implicit)?;
-                let comparison = self.operator("=", vec![left, value])?;
-                pairs.push((comparison, result));
-            }
-            held = Some(self.determined(first));
-        } else {
-            for (condition, result) in whens {
-                let condition = coerce::to_boolean(self, condition, "CASE/WHEN")?;
-                pairs.push((condition, result));
-            }
-        }
         // The results: ELSE first, then the THEN results (§3.6). A CASE with
         // no ELSE has PG17's implicit `ELSE NULL`, an unknown input first
         // (`transformCaseExpr`), which counts for the type and the typmod
@@ -1080,23 +1241,22 @@ impl Binder<'_> {
         for (_, result) in &pairs {
             result_types.push(result.ty);
         }
-        let common = if result_types.is_empty() {
-            PgType::bare(types::TEXT)
-        } else {
-            common_type(self, &result_types, "CASE")?
-        };
-        if let Some(head) = held {
-            let common_in = common_type(self, &[head.ty], "CASE").unwrap_or(head.ty);
-            args.push(coerce::coerce(
+        let common = common_type(self, &result_types, "CASE")?;
+        // Coerced in that order too, which decides the fault named.
+        let else_bound = match else_bound {
+            None => None,
+            Some(expr) => Some(coerce::coerce(
                 self,
-                head,
-                common_in,
+                expr,
+                common,
                 Context::Implicit,
                 &Failure::Implicit,
-            )?);
-        }
-        for (comparison, result) in pairs {
-            args.push(comparison);
+            )?),
+        };
+        let mut args = Vec::with_capacity(2 * pairs.len() + 2);
+        args.extend(held);
+        for (condition, result) in pairs {
+            args.push(condition);
             args.push(coerce::coerce(
                 self,
                 result,
@@ -1105,15 +1265,7 @@ impl Binder<'_> {
                 &Failure::Implicit,
             )?);
         }
-        if let Some(expr) = else_bound {
-            args.push(coerce::coerce(
-                self,
-                expr,
-                common,
-                Context::Implicit,
-                &Failure::Implicit,
-            )?);
-        }
+        args.extend(else_bound);
         let head = Head::Case {
             has_operand: operand.is_some(),
             whens: conditions.len(),
@@ -1364,7 +1516,13 @@ impl Binder<'_> {
         let mut coerced = Vec::with_capacity(args.len());
         for (arg, &param) in args.into_iter().zip(&resolved.args) {
             let arg = if param == types::ANY {
-                arg
+                // `"any"` takes an unknown argument as it is, but DISTINCT compares its
+                // values, as text (PG17 `transformDistinctClause`; card C-2n, D-5).
+                if head.aggregate && head.distinct {
+                    self.unknown_to_text(arg)?
+                } else {
+                    arg
+                }
             } else {
                 coerce::coerce(
                     self,
@@ -1497,8 +1655,9 @@ pub(crate) fn output_name(
 /// Figure an expression's name (§2.5, PG17 `FigureColname`), parentheses
 /// aside. `bound` is the expression as bound, when it is at hand: a scalar
 /// subquery's first output column is named from it, since a wildcard's first
-/// column needs the scope and the parse tree cannot give it (GROUP BY names
-/// the select list before it is bound, and passes `None`). The match is
+/// column needs the scope and the parse tree cannot give it (it is `None` for
+/// an item of a subquery's select list read from the parse tree,
+/// [`first_output_name`]). The match is
 /// exhaustive and has no `_` arm (D-7): what has no name is named here too.
 ///
 /// - strong: a column reference, by the last part of the reference; a function

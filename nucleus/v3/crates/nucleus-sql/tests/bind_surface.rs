@@ -1920,8 +1920,8 @@ fn t_bind_surface() {
         );
     }
     // The key's expression being a column of the level, the statement holds
-    // one reference, in GROUP BY's clause, where it was bound once (at
-    // C-2i's tip: one in GROUP BY's clause and one in the select list's).
+    // one reference, in the select list's clause, where it was bound once
+    // (card C-2n, D-4: GROUP BY is bound after the select list and refers to it).
     for (sql, rte, attno, name) in [
         ("SELECT a + 1 AS x FROM t GROUP BY x", 0usize, 1u16, "a"),
         ("SELECT v FROM tv GROUP BY 1", 0, 1, "v"),
@@ -1930,8 +1930,8 @@ fn t_bind_surface() {
         let refs = s.column_refs();
         assert_eq!(
             refs,
-            vec![(rte, attno, name.to_owned(), nucleus_sql::Clause::GroupBy)],
-            "{sql}: one reference, in GROUP BY's clause"
+            vec![(rte, attno, name.to_owned(), nucleus_sql::Clause::SelectList)],
+            "{sql}: one reference, in the select list's clause"
         );
     }
     // A reference is to the select item's place in the select list, which a
@@ -2013,7 +2013,7 @@ fn t_bind_surface() {
         assert_eq!(select.group_columns, vec![(0, 1), (0, 1)]);
         assert_eq!(
             s.column_refs(),
-            vec![(0, 1, "a".to_owned(), nucleus_sql::Clause::GroupBy)],
+            vec![(0, 1, "a".to_owned(), nucleus_sql::Clause::SelectList)],
             "the column is read once"
         );
     }
@@ -2056,7 +2056,7 @@ fn t_bind_surface() {
         assert_eq!(
             s.column_refs(),
             vec![
-                (0, 1, "a".to_owned(), group_by),
+                (0, 1, "a".to_owned(), select_list),
                 (0, 2, "b".to_owned(), group_by),
                 (0, 2, "b".to_owned(), select_list)
             ]
@@ -2975,18 +2975,25 @@ fn t_operand_once() {
             ungrouped("t.c"),
         ),
         // A parameter takes its type from the first comparison and has it in
-        // the second (§3.3: one parameter has one type).
+        // the second (§3.3: one parameter has one type); in an IN list, from the
+        // common type of the constants; as a simple CASE's operand it is text at
+        // once (card C-2n, D-6, D-7).
         (
             "SELECT $1 BETWEEN 1 AND 2.5",
             Expect::Params(&[("?column?", B)], &[23]),
         ),
         (
             "SELECT $1 IN (1, 2.5)",
-            Expect::Params(&[("?column?", B)], &[23]),
+            Expect::Params(&[("?column?", B)], &[1700]),
         ),
         (
             "SELECT CASE $1 WHEN 1 THEN 2 WHEN 2.5 THEN 3 END",
-            Expect::Params(&[("case", "integer")], &[1700]),
+            Expect::Err(
+                "42883",
+                "operator does not exist: text = integer",
+                "",
+                "No operator matches the given name and argument types. You might need to add explicit type casts.",
+            ),
         ),
     ] {
         run(&c, "postgres", DEFAULT_PATH, sql, expected);

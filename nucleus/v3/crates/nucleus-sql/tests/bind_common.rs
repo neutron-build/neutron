@@ -10,7 +10,8 @@
 
 mod support;
 
-use support::{DEFAULT_PATH, Expect, MemCatalog, run};
+use nucleus_sql::{Head, SetExpr};
+use support::{DEFAULT_PATH, Expect, MemCatalog, bind, run};
 
 /// `t_bind_common`: every pair of §3.6.
 #[test]
@@ -311,4 +312,472 @@ fn t_bind_common() {
             "",
         ),
     );
+}
+
+/// 42P08: a use of `$1` coerced to another type than the parameter has, with
+/// the two types of its DETAIL (card C-2n, D-1).
+fn inconsistent(detail: &'static str) -> Expect {
+    Expect::Err(
+        "42P08",
+        "inconsistent types deduced for parameter $1",
+        detail,
+        "",
+    )
+}
+
+/// 42883: an operator that does not exist, with its HINT.
+fn no_operator(message: &'static str) -> Expect {
+    Expect::Err(
+        "42883",
+        message,
+        "",
+        "No operator matches the given name and argument types. You might need to add explicit type casts.",
+    )
+}
+
+/// `t_unknown_output` (card C-2n, D-5; verdict C-2i, follow-up C-2i-F5): where
+/// an output left unknown becomes text: at its query's end, or earlier where a
+/// sort or group key, DISTINCT or a VALUES list reads it; never in an INSERT's
+/// source, whose column gives it its type. 17.11:
+/// `~/.cache/nv3-review/C-2n-probes/out/q7.out`.
+#[test]
+fn t_unknown_output() {
+    let c = MemCatalog::new();
+    let rows = [
+        (
+            "SELECT a FROM t ORDER BY $1",
+            Expect::Params(&[("a", "integer")], &[25]),
+        ),
+        (
+            "SELECT count(*) FROM t GROUP BY $1",
+            Expect::Params(&[("count", "bigint")], &[25]),
+        ),
+        (
+            "SELECT a FROM t GROUP BY a, $1, $1 = a",
+            no_operator("operator does not exist: text = integer"),
+        ),
+        (
+            "SELECT $1 FROM t GROUP BY $1 UNION SELECT 1",
+            Expect::Err(
+                "42804",
+                "UNION types text and integer cannot be matched",
+                "",
+                "",
+            ),
+        ),
+        (
+            "SELECT count(DISTINCT $1) FROM t",
+            Expect::Params(&[("count", "bigint")], &[25]),
+        ),
+        (
+            "SELECT count(DISTINCT $1), max(a + $1) FROM t",
+            no_operator("operator does not exist: integer + text"),
+        ),
+        (
+            "VALUES (1) ORDER BY $1",
+            Expect::Params(&[("column1", "integer")], &[25]),
+        ),
+        (
+            "SELECT DISTINCT $1 FROM t WHERE a = $1 ORDER BY $1",
+            Expect::Err(
+                "42P10",
+                "for SELECT DISTINCT, ORDER BY expressions must appear in select list",
+                "",
+                "",
+            ),
+        ),
+        (
+            "SELECT DISTINCT $1 UNION SELECT a FROM t",
+            Expect::Err(
+                "42804",
+                "UNION types text and integer cannot be matched",
+                "",
+                "",
+            ),
+        ),
+        (
+            "VALUES ($1) UNION SELECT a FROM t",
+            Expect::Err(
+                "42804",
+                "UNION types text and integer cannot be matched",
+                "",
+                "",
+            ),
+        ),
+        (
+            "(SELECT $1 LIMIT 1) UNION SELECT a FROM t",
+            Expect::Params(&[("?column?", "integer")], &[23]),
+        ),
+        (
+            "(SELECT $1 FROM t ORDER BY 1) UNION SELECT a FROM t",
+            Expect::Err(
+                "42804",
+                "UNION types text and integer cannot be matched",
+                "",
+                "",
+            ),
+        ),
+        (
+            "SELECT '1' FROM t GROUP BY 1 UNION SELECT 2",
+            Expect::Err(
+                "42804",
+                "UNION types text and integer cannot be matched",
+                "",
+                "",
+            ),
+        ),
+        (
+            "INSERT INTO t(a, c) SELECT $1, $2",
+            Expect::Params(&[], &[23, 20]),
+        ),
+        ("INSERT INTO t(a) SELECT '7'", Expect::Params(&[], &[])),
+        ("INSERT INTO t(a) SELECT NULL", Expect::Params(&[], &[])),
+        ("INSERT INTO t(a) (SELECT $1)", Expect::Params(&[], &[23])),
+        (
+            "INSERT INTO t(a) SELECT $1 FROM t WHERE a = $1",
+            Expect::Params(&[], &[23]),
+        ),
+        (
+            "INSERT INTO t(a) SELECT DISTINCT $1 FROM t",
+            Expect::Err(
+                "42804",
+                "column \"a\" is of type integer but expression is of type text",
+                "",
+                "You will need to rewrite or cast the expression.",
+            ),
+        ),
+        (
+            "INSERT INTO t(a) VALUES ($1) LIMIT 1",
+            Expect::Err(
+                "42804",
+                "column \"a\" is of type integer but expression is of type text",
+                "",
+                "You will need to rewrite or cast the expression.",
+            ),
+        ),
+        (
+            "INSERT INTO t(c) SELECT $1 LIMIT $1",
+            Expect::Params(&[], &[20]),
+        ),
+        (
+            "INSERT INTO t(a) SELECT $1 UNION SELECT $1",
+            Expect::Err(
+                "42804",
+                "column \"a\" is of type integer but expression is of type text",
+                "",
+                "You will need to rewrite or cast the expression.",
+            ),
+        ),
+        // A column of VALUES is coerced before the next is typed (verdict C-2n, G23).
+        (
+            "VALUES ($1, $2), ($2, $1), (1::int8, 'a'::text)",
+            Expect::Err(
+                "42P08",
+                "inconsistent types deduced for parameter $2",
+                "bigint versus text",
+                "",
+            ),
+        ),
+    ];
+    assert_eq!(rows.len(), 23);
+    for (sql, expected) in rows {
+        run(&c, "postgres", DEFAULT_PATH, sql, expected);
+    }
+    // The source's output has the target column's type (verdict C-2n, G05).
+    let sql = "INSERT INTO t(a) (SELECT $1)";
+    let s = bind(&c, "postgres", DEFAULT_PATH, sql).unwrap();
+    let types: Vec<u32> = s
+        .query
+        .as_ref()
+        .unwrap()
+        .outputs
+        .iter()
+        .map(|output| output.r#type.oid)
+        .collect();
+    assert_eq!(types, [23], "{sql}");
+}
+
+/// `t_in_list_common` (card C-2n, D-6; verdict C-2m, follow-up C-2m-F5): two or
+/// more elements of an IN list that hold no column of the level take one type
+/// with the operand and are compared first. 17.11:
+/// `~/.cache/nv3-review/C-2n-probes/out/q7.out`.
+#[test]
+fn t_in_list_common() {
+    let c = MemCatalog::new();
+    let rows = [
+        (
+            "SELECT $1 IN (1, 2.5)",
+            Expect::Params(&[("?column?", "boolean")], &[1700]),
+        ),
+        (
+            "SELECT $1 IN ($2, 1)",
+            Expect::Params(&[("?column?", "boolean")], &[23, 23]),
+        ),
+        (
+            "SELECT $1 IN (1, c) FROM t",
+            inconsistent("integer versus bigint"),
+        ),
+        (
+            "SELECT ('3' IN (1, c)) FROM t",
+            Expect::Params(&[("?column?", "boolean")], &[]),
+        ),
+        (
+            "SELECT ('3' IN (1, 2, c)) FROM t",
+            Expect::Params(&[("?column?", "boolean")], &[]),
+        ),
+        (
+            "SELECT NULL IN (NULL, 1)",
+            Expect::Params(&[("?column?", "boolean")], &[]),
+        ),
+        (
+            "SELECT a IN ($1, 2.5) FROM t",
+            Expect::Params(&[("?column?", "boolean")], &[1700]),
+        ),
+        (
+            "SELECT a IN (c, $1, 2.5) FROM t",
+            Expect::Params(&[("?column?", "boolean")], &[1700]),
+        ),
+        (
+            "SELECT v IN ($1, $2) FROM tv",
+            Expect::Params(&[("?column?", "boolean")], &[1043, 1043]),
+        ),
+        (
+            "SELECT '7.5' IN (1, 2.5)",
+            Expect::Params(&[("?column?", "boolean")], &[]),
+        ),
+        (
+            "SELECT a IN (1, '2.5', 2.5) FROM t",
+            Expect::Params(&[("?column?", "boolean")], &[]),
+        ),
+        (
+            "SELECT $1 IN (1, 2, c) FROM t",
+            Expect::Params(&[("?column?", "boolean")], &[23]),
+        ),
+        (
+            "SELECT $1 IN (a, 1, 2.5) FROM t",
+            Expect::Params(&[("?column?", "boolean")], &[1700]),
+        ),
+        (
+            "SELECT (SELECT $1 IN (t.a, t.c) FROM u) FROM t",
+            Expect::Params(&[("?column?", "boolean")], &[20]),
+        ),
+        (
+            "SELECT a IN (1, true) FROM t",
+            no_operator("operator does not exist: integer = boolean"),
+        ),
+        (
+            "SELECT a IN ((SELECT x FROM (SELECT t.a AS x) q), 2.5, $1) FROM t",
+            Expect::Params(&[("?column?", "boolean")], &[1700]),
+        ),
+        // Verdict C-2n, mutants G01, G02 and G24.
+        (
+            "SELECT 1 FROM t JOIN u ON $1 IN (t.a, u.a, 2.5)",
+            inconsistent("integer versus numeric"),
+        ),
+        (
+            "SELECT $1 IN ((SELECT x FROM (SELECT t.a AS x) q), 1::int8) FROM t",
+            inconsistent("integer versus bigint"),
+        ),
+        (
+            "SELECT $1 IN ($1 + 1, 2.5)",
+            inconsistent("integer versus numeric"),
+        ),
+    ];
+    assert_eq!(rows.len(), 19);
+    for (sql, expected) in rows {
+        run(&c, "postgres", DEFAULT_PATH, sql, expected);
+    }
+    // The node stays an OR of comparisons; the elements of the common type
+    // come first, then the column.
+    let s = bind(&c, "postgres", DEFAULT_PATH, "SELECT a IN (c, 1, 2) FROM t").unwrap();
+    let SetExpr::Select(select) = &s.query.as_ref().unwrap().body else {
+        panic!("not one SELECT");
+    };
+    let or = &select.select_list[0].expr;
+    assert_eq!(or.head, Head::Or);
+    let right: Vec<String> = or
+        .args
+        .iter()
+        .map(|comparison| match &comparison.args[1].head {
+            Head::Const { text: Some(text) } => text.clone(),
+            Head::Column { name, .. } => name.clone(),
+            other => panic!("an unexpected right operand: {other:?}"),
+        })
+        .collect();
+    assert_eq!(right, ["1", "2", "c"]);
+}
+
+/// `t_case_operand` (card C-2n, D-7; verdict C-2m, follow-up C-2m-F5): a simple
+/// CASE's operand and WHENs take no common type: an unknown operand is text, and
+/// each WHEN is its own `=`, resolved before its result is bound. 17.11:
+/// `~/.cache/nv3-review/C-2n-probes/out/q7.out`.
+#[test]
+fn t_case_operand() {
+    let c = MemCatalog::new();
+    let rows = [
+        (
+            "SELECT CASE $1 WHEN 1 THEN 1 END",
+            no_operator("operator does not exist: text = integer"),
+        ),
+        (
+            "SELECT CASE '7' WHEN 1 THEN 1 END",
+            no_operator("operator does not exist: text = integer"),
+        ),
+        (
+            "SELECT CASE a = $1 WHEN $1 THEN 1 END FROM t",
+            no_operator("operator does not exist: boolean = integer"),
+        ),
+        (
+            "SELECT CASE (a + $1) WHEN 1.5 THEN 1 WHEN $1 THEN 2 END FROM t",
+            Expect::Params(&[("case", "integer")], &[23]),
+        ),
+        (
+            "SELECT CASE (SELECT count(*) FROM u WHERE a = $1) WHEN $1 THEN 1 END",
+            Expect::Params(&[("case", "integer")], &[23]),
+        ),
+        (
+            "SELECT CASE a WHEN 2.5 THEN 1 WHEN $1 THEN 2 END FROM t",
+            Expect::Params(&[("case", "integer")], &[23]),
+        ),
+        (
+            "SELECT CASE a WHEN $1 THEN $1 END FROM t",
+            Expect::Params(&[("case", "integer")], &[23]),
+        ),
+        (
+            "SELECT CASE a WHEN 1 THEN $1 WHEN $1 THEN c END FROM t",
+            inconsistent("integer versus bigint"),
+        ),
+        (
+            "SELECT CASE a WHEN 'x'::text THEN 1 END FROM t",
+            no_operator("operator does not exist: integer = text"),
+        ),
+        (
+            "SELECT CASE a WHEN 2.5 THEN 1 WHEN '2.5' THEN 2 END FROM t",
+            Expect::Err(
+                "22P02",
+                "invalid input syntax for type integer: \"2.5\"",
+                "",
+                "",
+            ),
+        ),
+        (
+            "SELECT CASE zz WHEN yy THEN 1 END",
+            Expect::Err("42703", "column \"zz\" does not exist", "", ""),
+        ),
+        (
+            "SELECT CASE WHEN 1 THEN zz END",
+            Expect::Err(
+                "42804",
+                "argument of CASE/WHEN must be type boolean, not type integer",
+                "",
+                "",
+            ),
+        ),
+        (
+            "SELECT CASE WHEN $1 THEN 1 ELSE $1 END",
+            Expect::Err(
+                "42804",
+                "CASE types boolean and integer cannot be matched",
+                "",
+                "",
+            ),
+        ),
+        // ELSE is coerced first (verdict C-2n, mutant G15).
+        (
+            "SELECT CASE WHEN a = 1 THEN 'abc' WHEN a = 2 THEN 5 ELSE 'xyz' END FROM t",
+            Expect::Err(
+                "22P02",
+                "invalid input syntax for type integer: \"xyz\"",
+                "",
+                "",
+            ),
+        ),
+    ];
+    assert_eq!(rows.len(), 14);
+    for (sql, expected) in rows {
+        run(&c, "postgres", DEFAULT_PATH, sql, expected);
+    }
+}
+
+/// `t_distinct_from_array` (card C-2n, D-8): IS DISTINCT FROM resolves `=` on
+/// its operands as they are, and against the literal NULL is a null test; an
+/// ARRAY with an undetermined parameter under a cast takes the cast's type.
+/// 17.11: `~/.cache/nv3-review/C-2n-probes/out/q7.out`; the output's typmod of `varchar(2)[]` is
+/// §3.4's, `pg_typeof` showing none.
+#[test]
+fn t_distinct_from_array() {
+    let c = MemCatalog::new();
+    let rows = [
+        (
+            "SELECT v IS DISTINCT FROM $1 FROM tv",
+            Expect::Params(&[("?column?", "boolean")], &[25]),
+        ),
+        (
+            "SELECT $1 FROM tv WHERE v IS DISTINCT FROM $1",
+            Expect::Params(&[("?column?", "text")], &[25]),
+        ),
+        (
+            "SELECT a IS DISTINCT FROM true FROM t",
+            no_operator("operator does not exist: integer = boolean"),
+        ),
+        (
+            "SELECT a IS NOT DISTINCT FROM NULL FROM t",
+            Expect::Params(&[("?column?", "boolean")], &[]),
+        ),
+        (
+            "SELECT $1 IS DISTINCT FROM NULL",
+            Expect::Err(
+                "42P18",
+                "could not determine data type of parameter $1",
+                "",
+                "",
+            ),
+        ),
+        (
+            "SELECT a = $1, $1 IS DISTINCT FROM (NULL) FROM t",
+            Expect::Params(&[("?column?", "boolean"), ("?column?", "boolean")], &[23]),
+        ),
+        (
+            "SELECT $1 IS DISTINCT FROM NULL::int4",
+            Expect::Params(&[("?column?", "boolean")], &[23]),
+        ),
+        (
+            "SELECT ARRAY[$1]::int4[], a = $1 FROM t",
+            Expect::Params(&[("array", "integer[]"), ("?column?", "boolean")], &[23]),
+        ),
+        (
+            "SELECT ARRAY[$1, a + $1, 2.5]::int4[] FROM t",
+            Expect::Params(&[("array", "integer[]")], &[23]),
+        ),
+        (
+            "SELECT ARRAY[$1, a + $1]::int8[] FROM t",
+            inconsistent("integer versus bigint"),
+        ),
+        (
+            "SELECT ARRAY[$1, 'abc']::varchar(2)[]",
+            Expect::Params(&[("array", "character varying(2)[]")], &[1043]),
+        ),
+        (
+            "SELECT ARRAY[true, $1]::int4[]",
+            Expect::Params(&[("array", "integer[]")], &[23]),
+        ),
+        (
+            "SELECT ARRAY[$1, a + $1, 2.5] FROM t",
+            inconsistent("integer versus numeric"),
+        ),
+        // Verdict C-2n, mutant G17.
+        (
+            "SELECT NULL IS DISTINCT FROM $1, $1 = a FROM t",
+            Expect::Err(
+                "42P08",
+                "could not determine data type of parameter $1",
+                "",
+                "",
+            ),
+        ),
+    ];
+    assert_eq!(rows.len(), 14);
+    for (sql, expected) in rows {
+        run(&c, "postgres", DEFAULT_PATH, sql, expected);
+    }
 }

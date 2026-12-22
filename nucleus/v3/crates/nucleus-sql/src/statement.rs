@@ -758,7 +758,7 @@ pub struct SortKey {
 /// list, as a GROUP BY item is ([`GroupKey`]). PG17's sort clause shares the
 /// targetlist entry (`findTargetlistEntrySQL92`), so one expression is the
 /// sort key and the output column. The item is bound once, by the select list
-/// or by GROUP BY, and its column references keep the clause they were bound
+/// (card C-2n, D-4), and its column references keep the clause they were bound
 /// in; none is bound in [`Clause::OrderBy`]. A second binding instead made
 /// each level of a tower of nested ordered queries hold the level below twice
 /// (verdict C-2i, follow-up C-2i-F6). [`BoundQuery::order_key`] gives a key's
@@ -853,8 +853,8 @@ pub struct Join {
 /// expression. PG17's group clause shares the targetlist entry
 /// (`findTargetlistEntrySQL92` gives it and transforms nothing again), so
 /// one expression is the group key and the output column. The binder binds
-/// such an item once, in GROUP BY's own clause (card C-2i, follow-up
-/// C-2i-F2), and the select list keeps that binding (card C-2l). A copy
+/// such an item once, in the select list, which it binds before GROUP BY
+/// (card C-2n, D-4), and the group key refers to it (card C-2l). A copy
 /// instead made each grouped level of a tower of nested grouped queries hold
 /// the level below it twice, so a bound statement grew as 2^depth in nodes,
 /// in the walks over it and in memory, from a statement linear in its text
@@ -867,7 +867,7 @@ pub enum GroupKey {
     /// The select item at `item` of [`BoundSelect::select_list`]: the group
     /// key and the output column are one expression, read by the walks once,
     /// at the group key's place. `ty` is the type the item's expression had
-    /// when GROUP BY bound it: the type the level groups by, whose equality
+    /// when GROUP BY referred to it: the type the level groups by, whose equality
     /// the record holds (§5.1). It is kept because a query's outputs are
     /// coerced after they are bound, to a set operation's common types (§3.6)
     /// or an INSERT's target columns (§3.8), and the level still groups by
@@ -878,7 +878,7 @@ pub enum GroupKey {
     SelectItem {
         /// The select item's index.
         item: usize,
-        /// The type of the item's expression as GROUP BY bound it.
+        /// The type of the item's expression as GROUP BY referred to it.
         ty: PgType,
     },
     /// An expression of GROUP BY's own: an input column's reference, or
@@ -1243,9 +1243,9 @@ impl BoundSelect {
 /// item is visited as that item alone (card C-2m). A select item a GROUP BY
 /// item refers to
 /// ([`GroupKey::SelectItem`]) is one expression, the group key: it is
-/// visited once, at the group key's place, where the binder bound it (at the
-/// first key that names it, when two do), and not again as a select-list
-/// item. So every node of a bound statement is one of exactly one root, and
+/// visited once, at the group key's place (at the first key that names it,
+/// when two do), though the binder bound it with the select list (card C-2n,
+/// D-4), and not again as a select-list item. So every node of a bound statement is one of exactly one root, and
 /// the record's walk (§5.1's order of first use) meets each function where it
 /// met the first of the two copies a group key used to be (card C-2l).
 pub(crate) fn for_each_select_root<'a>(

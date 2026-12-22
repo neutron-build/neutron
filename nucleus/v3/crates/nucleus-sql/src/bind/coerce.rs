@@ -4,7 +4,8 @@
 //! Invariant owned: **B-coerce** — when an unknown expression is coerced to a
 //! known type, a string constant goes through `Catalog::input` with typmod
 //! −1 for every type but interval, NULL becomes a typed NULL and a parameter
-//! takes the type (§3.3); a cast is allowed exactly as the `pg_cast` rows
+//! takes the type, the first one it is coerced to, a second one being 42P08
+//! (§3.3; card C-2n, D-1); a cast is allowed exactly as the `pg_cast` rows
 //! and the I/O rule of §3.4 say in its context; and a value of the target
 //! type with another typmod gets a length-coercion node, built and never
 //! evaluated (§3.4, card C-2-SPEC-2's ruling E-4): of an array type, the
@@ -179,7 +180,19 @@ pub(crate) fn coerce(
             }
             Head::Param { index } => {
                 let index = *index;
-                b.set_param_type(index, target.oid);
+                // The first type stays (card C-2n, D-1; PG17 `variable_coerce_param_hook`):
+                // the nodes already bound were resolved with it.
+                match b.param_type(index) {
+                    0 => b.set_param_type(index, target.oid),
+                    registered if registered == target.oid => {}
+                    registered => {
+                        return Err(BindError::InconsistentParameter {
+                            index,
+                            registered: types::format_type(PgType::bare(registered)),
+                            target: types::format_type(PgType::bare(target.oid)),
+                        });
+                    }
+                }
                 let typed = Expr::leaf(PgType::bare(target.oid), Head::Param { index });
                 return same_type(b, typed, target, ctx);
             }
