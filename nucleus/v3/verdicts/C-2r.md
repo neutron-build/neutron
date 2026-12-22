@@ -4,12 +4,47 @@ Card-gate: P
 Verdict: MERGE-WITH-FOLLOWUPS
 Gate-tier: P
 Gate-model: claude-opus-5-6
-Gate-session: nv3-C-2r-gate-1 (Claude Code session 77562554-27b2-4d3f-a5ca-9114ae0f962d, parent thread 45584af2-e651-490e-862c-3402320cffa3; it wrote neither the card nor the code)
+Gate-session: nv3-C-2r-regate-1 (Claude Code session 95252f3e-4da0-41a7-998b-92d95a0c1275, parent thread 45584af2-e651-490e-862c-3402320cffa3; it wrote neither the card nor the code), over the first gate nv3-C-2r-gate-1 (session 77562554-27b2-4d3f-a5ca-9114ae0f962d, verdict 0c0db232 on 0103d9df)
 Date: 2026-12-22
 Gate-exit: GATE EXIT=0
-Commit: 0103d9df30d600a7f7d84b0493c4337b63e984fb
+Commit: 989fc7d85481161b6474ced5a05953be9c3fcf07
 Mutants: 1 JOIN-PIN -> t_stack_shapes (overflow), 2 JOIN-UNGROUPED -> t_join_grouping and t_stack_shapes and t_surface_dropped, 3 CROSS-WAITS -> t_join_grouping, 4 CROSS-NO-INPUT -> t_join_grouping, 5 OUTER-RESETS -> t_join_grouping, 6 LABEL-WAITS -> t_join_grouping, 6b FROM-CLEARS-NOTHING -> t_join_grouping and t_stack_shapes and t_surface_dropped, 7 DISTINCT-FROM -> t_join_grouping, 8 NAME-IS-WORD -> t_join_grouping, 9 ONE-GROUP -> t_join_grouping, 10 BRACKETS-UNBOUNDED -> t_stack_shapes, 11 BRACKETS-63 -> t_stack_shapes, 12 BRACKETS-TOTAL -> t_stack_shapes and t_bind_limits, 13 PIVOT-FREE -> t_stack_shapes, 14 PIVOT-ONE -> t_stack_shapes, 15 IN-SUBQUERY-LATE -> t_stack_shapes and t_limit_scope and t_bind_surface, 16 TYPE-ONE-SUFFIX -> t_stack_shapes, 17 CAST-INNERMOST-NAME -> t_stack_shapes, 18 EQ-ARGS -> t_stack_shapes, 19 EQ-LENGTH -> t_stack_shapes, 20 CLONE-ORDER -> t_stack_shapes, 21 EQ-DERIVED -> t_stack_shapes (overflow), 22 CLONE-DERIVED -> t_stack_shapes (overflow), I1 AS-IS-WORD -> t_join_grouping, I2 AS-SELECT-NAME -> t_join_grouping, I3 RETURNING-NO-LIST -> t_join_grouping, I4 SEMI-KEEPS -> t_join_grouping, G1 FROM-KEEPS-LIST -> t_join_grouping and t_stack_shapes and t_surface_dropped, G2 USING-UNREAD -> t_join_grouping, G3 CLOSE-LOSES -> t_join_grouping, G4 OPENS-UNSORTED -> t_join_grouping and t_stack_shapes, G5 NATURAL-WAITS -> t_join_grouping, G6 LEFT-RESETS -> t_join_grouping, G7 EQ-HEAD -> t_stack_shapes, G8 CLONE-SUBQUERIES -> t_stack_shapes, G9 ARRAY-TYPMOD -> t_bind_types and t_distinct_from_array, G10 STACK-2MIB -> t_stack_shapes (overflow), G11 DISTINCT-FROM-ANY -> UNCAUGHT (F4), G12 NOT-DISTINCT -> UNCAUGHT (F4), G13 UNPIVOT-FREE -> UNCAUGHT (F4), G14 EQ-SUBQUERIES -> UNCAUGHT (F4), G15 EQ-TYPMOD -> UNCAUGHT (F4), G16 IN-SUBQUERY-NOT-LOST -> UNCAUGHT (F4), G17 NAME-BOUND-LOST -> UNCAUGHT (F4), G18 COLLATED-ELEMENT -> UNCAUGHT (F4), G19 JOIN-IN-LIST -> UNCAUGHT (equivalent), G20 ON-IN-LIST -> UNCAUGHT (equivalent)
 Followups: C-2r-F3, C-2r-F4
+
+## Re-gate, and who measured what
+
+merge-card.sh refused the first verdict's merge: the card changed docs/ (D-9) and is
+not of Class spec. The sentence is now card C-2-SPEC-5. This verdict covers the tip
+without it.
+
+**The second gate (nv3-C-2r-regate-1) measured, on 989fc7d8:**
+- `git diff` of 0103d9df and the tip, both ways, names two files:
+  `verdicts/C-2r.md`, added, and `docs/C-2-binder.md`, whose blob is the base's again
+  (d045e5ca). The trees of the crate's `src/` (cf715206) and `tests/` (3d416293) are
+  the same objects at both commits. So the first gate judged this code.
+- The fresh gate, once, with the scaffold's script of 922bb98d: `fresh-gate: commit
+  989fc7d8…`, `fresh-gate: base 922bb98d…`, every STEP EXIT=0 (enforcement-tests
+  skipped: no scripts/ or tools/ change), last line `GATE EXIT=0`. Its stderr holds
+  one line, `sh: 0: getcwd() failed`.
+- Acceptance lines 1 to 12 pass, run in the worktree with an empty target directory.
+  A first run, in the target directory both fresh gates had used, failed line 5: its
+  release library was C-2-SPEC-5's, which has the base's code, and cargo took it for
+  this worktree's (`unresolved import … MIN_STACK`, reproduced by building the base
+  first in a new directory). That is my setup, not the card. Two worktrees must not
+  share a target directory. The two gate runs did not mix: each ran its own number of
+  tests, 14 and 13 in bind_surface.
+- Least stack, with a probe of its own on cargo's builds, to 1 KiB in release and 4
+  in debug: 2,341 KiB for the implementer's statement, 2,357 with `CREATE TABLE x AS `
+  before it, 8,443 in debug at 44 levels. They agree with the first gate's figures.
+
+**The first gate (nv3-C-2r-gate-1) measured everything below** on 0103d9df: all
+mutants, all sweeps, 17.11's answers, the stack search. "I" and "my" below are that
+session's. Of it the second gate repeated only the three stack figures above.
+
+**Corrected here,** two slips of the first verdict: it searched 84 nesting forms, not
+82 (its list holds 84; with the old 54 they give 52 cycles of one form and 2,726 of
+two, the 2,778 below); and the debug worst case stands at 44 levels, not 45 (45 is
+past the parser's limit: 54001, 7,816 KiB).
 
 ## Summary
 
@@ -20,11 +55,9 @@ grouping. It has one gap, which no catalog of today can reach: a function named
 `join`, called without quotes, is read as a join (F3). It ends in a refusal, never in
 another tree. Several rows are missing (F4, tests only).
 
-The fresh gate ran once, with the scaffold's script of 922bb98d: `fresh-gate: commit
-0103d9df…`, `fresh-gate: base 922bb98d…`, every STEP EXIT=0 (enforcement-tests
-skipped: no scripts/ or tools/ change), last line `GATE EXIT=0`. Its stderr holds one
-line, `sh: 0: getcwd() failed`. Acceptance lines 1 to 12, run by me in the worktree,
-pass. Scope: eight files, all in Touch only.
+The first gate's fresh gate, on 0103d9df, ended in `GATE EXIT=0` too, and Acceptance
+lines 1 to 12 passed there. Scope at the tip: seven files of the crate and this
+verdict, all in Touch only.
 
 My release probes of base and tip are byte-identical to the implementer's, though
 built in target directories of my own, so his release figures and mine are of the
@@ -66,11 +99,11 @@ same binaries.
 | Build | Worst found | Of MIN_STACK | Statement |
 |---|---|---|---|
 | release | 2,358 KiB | 76.8 % | `CREATE TABLE x AS ` before the implementer's (his own: 2,342, confirmed) |
-| debug | 8,443 KiB | 51.5 % | `CREATE TABLE x AS SELECT 1 FROM ` and 45 levels of `(t CROSS JOIN `, chain of 9,999, cut off |
+| debug | 8,443 KiB | 51.5 % | `CREATE TABLE x AS SELECT 1 FROM ` and 44 levels of `(t CROSS JOIN `, chain of 9,999, cut off |
 
-- Searched: 82 nesting forms the implementer's list lacks (INSERT, UPDATE, DELETE and
+- Searched: 84 nesting forms the implementer's list lacks (INSERT, UPDATE, DELETE and
   MERGE in WITH; procedural statements; JSON_TABLE, XMLTABLE, window frames; joins
-  whose parentheses group_joins writes), alone, in all 2,778 cycles of two and in
+  whose parentheses group_joins writes), alone, in all 2,778 cycles of one or two and in
   4,000 sampled cycles of three; 900 cycles of two in debug; 61 statement heads
   before the four costliest nests. No overflow.
 - Every chain costs the same 64 bytes an operator, at most 653 KiB.
@@ -99,9 +132,9 @@ answer changes; 30,000 chains in nests. No panic, no overflow.
   subqueries around that join. Written with its parentheses the base refuses both. It
   is the card's rule: such a join is one level, wherever it stands.
 
-**5. D-9.** The sentence is true as measured: 2,342 KiB, 46 brackets, 9,900
-operators (` COLLATE x`). In docs/ only that line of C-2-binder.md changed, by the
-card's two edits. lib.rs says the same.
+**5. D-9.** Withdrawn from this card; the sentence is judged in verdict C-2-SPEC-5. It
+is true as measured: 2,342 KiB, 46 brackets, 9,900 operators (` COLLATE x`). lib.rs
+says 3 and 16 MiB and cites §1.3, so C-2-SPEC-5 must merge first, as its card orders.
 
 **6. The stack left for C-2l-F5.** Binding starts when the parser's frames are gone,
 so the two peaks do not add. Binding alone, 46 levels, release / debug:
