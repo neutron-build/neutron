@@ -6455,6 +6455,17 @@ fn twice_deep() {
         tower
     };
     refused(tower("(SELECT 1)"), tower("(SELECT 2)"));
+    // The same where each level's output column is the level below but for its end.
+    let tower = |inner: &str| {
+        let mut output = "1".to_owned();
+        let mut tower = inner.to_owned();
+        for i in 0..20 {
+            tower = format!("(SELECT {output} ORDER BY {tower})");
+            output = format!("(SELECT {output} ORDER BY 3 + {i})");
+        }
+        tower
+    };
+    refused(tower("(SELECT 1)"), tower("(SELECT 2)"));
     // A key's number is found once, not at each pair of an item and a group key: here
     // each item holds 150 keys that repeat others, which no group key does.
     let keys: Vec<String> = (0..150).map(|i| format!("a + {i}")).collect();
