@@ -733,7 +733,7 @@ impl Expr {
 /// - a query's parentheses are not there (PG17 `insertSelectOptions`), nor are those of
 ///   a set operation's leftmost operand that holds no clause;
 /// - an ORDER BY or GROUP BY key is the output column it is or equals, however it was
-///   written, and a second key that is the same column is none ([`Pairs::keys`]);
+///   written, and a second key that is the same column is none ([`Pairs::clause`]);
 /// - `BoundSelect::group_columns`, an entry's `columns` and `BoundQuery::locks` are not
 ///   read: they follow from the keys, from the entry's kind and from
 ///   [`Written::lock`]; nor are an entry's `level`, which its SELECT's is, and a join's
@@ -743,6 +743,14 @@ impl Expr {
 /// By iteration over the operands, the joins and a chain of set operations; it recurses
 /// into a query only, so the nesting of queries bounds it. What is cheap comes first,
 /// since a level's keys are crossed with its items.
+///
+/// No two nodes are compared twice in one comparison, whatever fails (verdict C-2s,
+/// R2). A node of the one side meets a node of the other below one pair of their
+/// parents only, and [`Pairs::clause`] meets no two keys again. Two nodes of one side
+/// meet below the two siblings, keys or output columns of one query, that hold them,
+/// and those are compared once ([`Pairs::siblings`]). Were either done again at each
+/// level, the time would grow as a power of the depth. An operand that is read again
+/// meets another node each time.
 struct Pairs<'t> {
     /// The range table.
     table: &'t [Rte],
@@ -750,6 +758,9 @@ struct Pairs<'t> {
     to: BTreeMap<usize, usize>,
     /// The same map read backwards, so that it is one to one.
     from: BTreeMap<usize, usize>,
+    /// What [`Pairs::siblings`] found, by the two nodes, which are borrowed for as long
+    /// as this lives. Only looked up, so no answer depends on an address.
+    siblings: BTreeMap<(*const Expr, *const Expr), bool>,
 }
 
 /// A query as PG17's one Query has it: the body in its parentheses, and the clauses
@@ -772,19 +783,15 @@ enum KeyOf<'q> {
     Expr(&'q Expr),
 }
 
-/// The keys of one query: ORDER BY's, each with DESC and NULLS FIRST, then GROUP BY's.
-struct Keys<'q> {
-    outputs: Vec<&'q Expr>,
-    order: Vec<(KeyOf<'q>, bool, bool)>,
-    group: Vec<KeyOf<'q>>,
-}
+/// A key: what it is, DESC and NULLS FIRST, both false for GROUP BY's.
+type Key<'q> = (KeyOf<'q>, bool, bool);
 
-/// The keys of one query by the entry of PG17's target list each one is, and the entries
-/// they add to it, in the order it adds them.
-struct Numbered<'q> {
-    order: Vec<(usize, bool, bool)>,
-    group: Vec<usize>,
-    added: Vec<&'q Expr>,
+/// The keys of one query.
+struct Keys<'q> {
+    /// The output columns' expressions, where the body is one SELECT.
+    outputs: Vec<&'q Expr>,
+    order: Vec<Key<'q>>,
+    group: Vec<Key<'q>>,
 }
 
 impl<'q> Whole<'q> {
@@ -882,52 +889,10 @@ impl<'q> Whole<'q> {
             group: group
                 .iter()
                 .map(|key| match key {
-                    GroupKey::SelectItem { item, .. } => KeyOf::Output(*item),
-                    GroupKey::Expr(expr) => KeyOf::Expr(expr),
+                    GroupKey::SelectItem { item, .. } => (KeyOf::Output(*item), false, false),
+                    GroupKey::Expr(expr) => (KeyOf::Expr(expr), false, false),
                 })
                 .collect(),
-        }
-    }
-}
-
-impl<'q> Keys<'q> {
-    /// The keys numbered as PG17's `transformSortClause` and `transformGroupClause` do:
-    /// an expression is the first output column equal to it, else the first added one,
-    /// else added; a key whose number an earlier key of its clause has is dropped.
-    fn numbered(&self, table: &[Rte]) -> Numbered<'q> {
-        let mut added: Vec<&'q Expr> = Vec::new();
-        let mut number = |of: &KeyOf<'q>| match of {
-            KeyOf::Output(output) => *output,
-            KeyOf::Expr(expr) => {
-                let equal = |entry: &&Expr| as_sorted(entry, expr.ty).same_as(expr, table);
-                let known = self.outputs.iter().position(equal).or_else(|| {
-                    let at = added.iter().position(equal);
-                    at.map(|at| self.outputs.len() + at)
-                });
-                known.unwrap_or_else(|| {
-                    added.push(expr);
-                    self.outputs.len() + added.len() - 1
-                })
-            }
-        };
-        let mut order: Vec<(usize, bool, bool)> = Vec::new();
-        for (of, desc, nulls_first) in &self.order {
-            let at = number(of);
-            if !order.iter().any(|(before, _, _)| *before == at) {
-                order.push((at, *desc, *nulls_first));
-            }
-        }
-        let mut group = Vec::new();
-        for of in &self.group {
-            let at = number(of);
-            if !group.contains(&at) {
-                group.push(at);
-            }
-        }
-        Numbered {
-            order,
-            group,
-            added,
         }
     }
 }
@@ -952,6 +917,7 @@ impl<'t> Pairs<'t> {
             table,
             to: BTreeMap::new(),
             from: BTreeMap::new(),
+            siblings: BTreeMap::new(),
         }
     }
 
@@ -973,7 +939,7 @@ impl<'t> Pairs<'t> {
     }
 
     /// [`Expr::same_as`].
-    fn expr(&mut self, a: &Expr, b: &Expr) -> bool {
+    fn expr(&mut self, a: &'t Expr, b: &'t Expr) -> bool {
         // Each pair with the two nodes that hold the operands of the uses
         // below it. The two are a pair the walk met, so where both nodes are
         // later uses their operands were paired by it too, as the first uses,
@@ -1001,7 +967,7 @@ impl<'t> Pairs<'t> {
     }
 
     /// [`Expr::same_node`].
-    fn node(&mut self, a: &Expr, b: &Expr) -> bool {
+    fn node(&mut self, a: &'t Expr, b: &'t Expr) -> bool {
         a.ty == b.ty
             && self.head(&a.head, &b.head)
             && a.args.len() == b.args.len()
@@ -1009,7 +975,7 @@ impl<'t> Pairs<'t> {
     }
 
     /// Whether two nodes hold the same subqueries.
-    fn subqueries(&mut self, a: &Expr, b: &Expr) -> bool {
+    fn subqueries(&mut self, a: &'t Expr, b: &'t Expr) -> bool {
         a.subqueries.len() == b.subqueries.len()
             && a.subqueries.iter().zip(&b.subqueries).all(|(a, b)| {
                 a.outputs == b.outputs && self.whole(Whole::query(&a.query), Whole::query(&b.query))
@@ -1038,7 +1004,7 @@ impl<'t> Pairs<'t> {
     }
 
     /// Whether both sides have an expression, the same, or neither has.
-    fn option(&mut self, a: Option<&Expr>, b: Option<&Expr>) -> bool {
+    fn option(&mut self, a: Option<&'t Expr>, b: Option<&'t Expr>) -> bool {
         match (a, b) {
             (Some(a), Some(b)) => self.expr(a, b),
             (a, b) => a.is_none() && b.is_none(),
@@ -1048,7 +1014,7 @@ impl<'t> Pairs<'t> {
     /// Two queries. The one function of the comparison that every recursion goes
     /// through, so never inlined, as [`Expr::for_each`] is.
     #[inline(never)]
-    fn whole(&mut self, a: Whole<'_>, b: Whole<'_>) -> bool {
+    fn whole(&mut self, a: Whole<'t>, b: Whole<'t>) -> bool {
         if a.with_ties != b.with_ties
             || a.order_by.is_empty() != b.order_by.is_empty()
             || a.limit.is_some() != b.limit.is_some()
@@ -1092,7 +1058,7 @@ impl<'t> Pairs<'t> {
     /// The bodies of two SELECTs, but for the GROUP BY keys. The FROM items' entries are
     /// paired before an expression is compared, and the queries of the FROM subqueries
     /// come last.
-    fn select(&mut self, a: &BoundSelect, b: &BoundSelect) -> bool {
+    fn select(&mut self, a: &'t BoundSelect, b: &'t BoundSelect) -> bool {
         if a.level != b.level
             || a.distinct != b.distinct
             || a.has_aggregate != b.has_aggregate
@@ -1181,41 +1147,121 @@ impl<'t> Pairs<'t> {
                 .all(|(a, b)| self.whole(Whole::query(a), Whole::query(b)))
     }
 
-    /// The ORDER BY and GROUP BY keys of two queries whose bodies are the same: key by
-    /// key as they stand, and where that fails by the numbers PG17 gives them
-    /// ([`Keys::numbered`]).
-    fn keys(&mut self, a: &Whole<'_>, b: &Whole<'_>) -> bool {
+    /// The ORDER BY and GROUP BY keys of two queries whose bodies are the same.
+    fn keys(&mut self, a: &Whole<'t>, b: &Whole<'t>) -> bool {
         let ungrouped = |whole: &Whole<'_>| !matches!(whole.body, SetExpr::Select(select) if !select.group_by.is_empty());
         // `whole` and `select` found that either both have such a clause or neither.
         if a.order_by.is_empty() && ungrouped(a) {
             return true;
         }
         let (a, b) = (a.keys(), b.keys());
-        let written_alike = a.order.len() == b.order.len()
-            && a.group.len() == b.group.len()
-            && a.order
-                .iter()
-                .zip(&b.order)
-                .all(|(a, b)| (a.1, a.2) == (b.1, b.2))
-            && {
-                let sort = a.order.iter().map(|key| &key.0);
-                let sort_b = b.order.iter().map(|key| &key.0);
-                sort.chain(&a.group)
-                    .zip(sort_b.chain(&b.group))
-                    .all(|(a, b)| match (a, b) {
-                        (KeyOf::Output(a), KeyOf::Output(b)) => a == b,
-                        (KeyOf::Expr(a), KeyOf::Expr(b)) => self.expr(a, b),
+        self.clause((&a.outputs, &a.order), (&b.outputs, &b.order))
+            && self.clause((&a.outputs, &a.group), (&b.outputs, &b.group))
+    }
+
+    /// One clause's keys, each side's after its output columns. PG17 (`transformSortClause`,
+    /// `transformGroupClause`) numbers a key by the first output column equal to it, else
+    /// by the first key it adds that is, and drops a key whose number an earlier one of
+    /// the clause has: the two clauses are the same when the numbers left are, in order,
+    /// and what they stand for.
+    ///
+    /// The two lists are walked together, and a key is numbered only where two disagree.
+    /// Two equal keys need no numbers: the bodies are the same and the keys before them
+    /// are, so both have been met or neither. Of two that differ, one that repeats an
+    /// earlier key is passed; two new ones agree when both are the same output column,
+    /// and an added one agrees with nothing but its equal. Each step passes a key, so no
+    /// two keys meet again.
+    fn clause(
+        &mut self,
+        (a_outputs, a): (&[&'t Expr], &[Key<'t>]),
+        (b_outputs, b): (&[&'t Expr], &[Key<'t>]),
+    ) -> bool {
+        let (mut i, mut j) = (0, 0);
+        loop {
+            let (x, y) = (a.get(i), b.get(j));
+            let (alike, sorted_alike) = match (x, y) {
+                (Some(x), Some(y)) => {
+                    let alike = match (x.0, y.0) {
+                        (KeyOf::Output(x), KeyOf::Output(y)) => x == y,
+                        (KeyOf::Expr(x), KeyOf::Expr(y)) => self.expr(x, y),
                         _ => false,
-                    })
+                    };
+                    (alike, (x.1, x.2) == (y.1, y.2))
+                }
+                (None, None) => return true,
+                _ => (false, false),
             };
-        if written_alike {
-            return true;
+            if alike && sorted_alike {
+                (i, j) = (i + 1, j + 1);
+                continue;
+            }
+            // How a key that is dropped sorts does not matter.
+            if x.is_some_and(|x| self.repeats(a_outputs, a.get(..i), x.0)) {
+                (i, j) = (i + 1, j + usize::from(alike));
+                continue;
+            }
+            if y.is_some_and(|y| self.repeats(b_outputs, b.get(..j), y.0)) {
+                j += 1;
+                continue;
+            }
+            let (Some(x), Some(y)) = (x, y) else {
+                return false;
+            };
+            let output = self.output(a_outputs, x.0);
+            if !sorted_alike || output.is_none() || output != self.output(b_outputs, y.0) {
+                return false;
+            }
+            (i, j) = (i + 1, j + 1);
         }
-        let (a, b) = (a.numbered(self.table), b.numbered(self.table));
-        a.order == b.order
-            && a.group == b.group
-            && a.added.len() == b.added.len()
-            && a.added.iter().zip(&b.added).all(|(a, b)| self.expr(a, b))
+    }
+
+    /// The output column a key is: the first one equal to it.
+    fn output(&mut self, outputs: &[&'t Expr], key: KeyOf<'t>) -> Option<usize> {
+        match key {
+            KeyOf::Output(output) => Some(output),
+            KeyOf::Expr(key) => outputs
+                .iter()
+                .position(|output| self.siblings(as_sorted(output, key.ty), key)),
+        }
+    }
+
+    /// Whether a key has the number of one of those `before` it in its clause.
+    fn repeats(
+        &mut self,
+        outputs: &[&'t Expr],
+        before: Option<&[Key<'t>]>,
+        key: KeyOf<'t>,
+    ) -> bool {
+        let output = self.output(outputs, key);
+        before.unwrap_or_default().iter().any(|(earlier, _, _)| {
+            match (output, *earlier, key) {
+                (Some(output), KeyOf::Output(earlier), _) => output == earlier,
+                (Some(output), KeyOf::Expr(earlier), _) => {
+                    // That column first: most keys are not equal to it.
+                    outputs
+                        .get(output)
+                        .is_some_and(|it| self.siblings(as_sorted(it, earlier.ty), earlier))
+                        && self.output(outputs, KeyOf::Expr(earlier)) == Some(output)
+                }
+                (None, KeyOf::Expr(earlier), KeyOf::Expr(key)) => self.siblings(earlier, key),
+                (None, _, _) => false,
+            }
+        })
+    }
+
+    /// Whether two expressions of one query, output columns or keys, are the same:
+    /// compared once, and by themselves, since the entries of a query around both keep
+    /// their numbers here.
+    fn siblings(&mut self, a: &'t Expr, b: &'t Expr) -> bool {
+        let nodes = (std::ptr::from_ref(a), std::ptr::from_ref(b));
+        if let Some(same) = self.siblings.get(&nodes) {
+            return *same;
+        }
+        let outside = (std::mem::take(&mut self.to), std::mem::take(&mut self.from));
+        let same = self.expr(a, b);
+        (self.to, self.from) = outside;
+        self.siblings.insert(nodes, same);
+        same
     }
 }
 

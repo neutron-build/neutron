@@ -6136,6 +6136,10 @@ fn t_subquery_twice() {
             "(SELECT a FROM u ORDER BY (SELECT i FROM tv), (SELECT i FROM tv), (SELECT i + 1 FROM tv))",
             "(SELECT a FROM u ORDER BY (SELECT i FROM tv), (SELECT i + 1 FROM tv), (SELECT i + 1 FROM tv))",
         ),
+        (
+            "(SELECT a FROM u ORDER BY a, a DESC, d)",
+            "(SELECT a FROM u ORDER BY 1, d, 1 DESC)",
+        ),
         // An operand read twice, and one written twice.
         (
             "(SELECT 1 FROM u WHERE (SELECT i FROM tv) BETWEEN 1 AND 2)",
@@ -6162,6 +6166,14 @@ fn t_subquery_twice() {
         (
             "(SELECT 1 FROM u, tv FOR UPDATE)",
             "(SELECT 1 FROM u, tv FOR UPDATE OF u FOR UPDATE OF tv)",
+        ),
+        (
+            "(SELECT 1 FROM u FOR UPDATE SKIP LOCKED FOR SHARE NOWAIT)",
+            "(SELECT 1 FROM u FOR UPDATE NOWAIT)",
+        ),
+        (
+            "(SELECT 1 FROM (SELECT a FROM u FOR SHARE) s FOR UPDATE)",
+            "(SELECT 1 FROM (SELECT a FROM u FOR UPDATE) s FOR UPDATE)",
         ),
     ] {
         binds(&twice(a, b));
@@ -6301,6 +6313,46 @@ fn t_subquery_twice() {
             "(SELECT 1 FROM (SELECT a FROM u FOR UPDATE) s FOR UPDATE)",
             "(SELECT 1 FROM (SELECT a FROM u) s FOR UPDATE)",
         ),
+        (
+            "(SELECT 1 FROM (SELECT a FROM u FOR SHARE) s FOR UPDATE)",
+            "(SELECT 1 FROM (SELECT a FROM u) s FOR UPDATE)",
+        ),
+        (
+            "(SELECT 1 FROM (SELECT a FROM u FOR SHARE) s)",
+            "(SELECT 1 FROM (SELECT a FROM u FOR SHARE) s FOR SHARE)",
+        ),
+        // What each clause and list holds, and how many (verdict C-2s, section 3).
+        ("(SELECT 1 FROM u OFFSET 1)", "(SELECT 1 FROM u OFFSET 2)"),
+        (
+            "(SELECT 1 FROM (VALUES (1), (2)) s)",
+            "(SELECT 1 FROM (VALUES (2), (1)) s)",
+        ),
+        (
+            "(SELECT 1 FROM (VALUES (t.a), (1)) s)",
+            "(SELECT 1 FROM (VALUES (t.a), (1), (t.a)) s)",
+        ),
+        (
+            "(SELECT y.a FROM u y JOIN u w ON true UNION SELECT 1)",
+            "(SELECT y.a FROM u w JOIN u y ON true UNION SELECT 1)",
+        ),
+        (
+            "EXISTS (SELECT 1 UNION SELECT 1)",
+            "EXISTS (SELECT 1 UNION SELECT 1 UNION SELECT 1)",
+        ),
+        ("EXISTS (SELECT 1 FROM u)", "EXISTS (SELECT 1 FROM u, t x)"),
+        (
+            "EXISTS (SELECT 1 FROM u)",
+            "EXISTS (SELECT 1 FROM u GROUP BY a)",
+        ),
+        (
+            "(SELECT 1 FROM u ORDER BY count(*))",
+            "(SELECT 1 FROM u ORDER BY count(a))",
+        ),
+        // Over a VALUES list a key by position is no added one.
+        (
+            "EXISTS (VALUES (1), (2) ORDER BY 1, column1 + 1)",
+            "EXISTS (VALUES (1), (2) ORDER BY column1 + 1, 1)",
+        ),
         // A nested subquery's own difference, in an expression and in FROM.
         ("(SELECT (SELECT 1 FROM u))", "(SELECT (SELECT 1 FROM u x))"),
         (
@@ -6342,4 +6394,53 @@ fn t_subquery_twice() {
         &format!("SELECT DISTINCT (SELECT x.b FROM u) {outer} ORDER BY (SELECT y.b FROM u)"),
         "42P10",
     );
+    // The crate's contract (lib.rs): 16 MiB of stack in a debug build.
+    support::on_stack(16 << 20, twice_deep);
+}
+
+/// The time `t_subquery_twice`'s comparison takes (verdict C-2s, R2): what fails deep
+/// down is not compared again at each level. A comparison that does so ends these in
+/// minutes to years, and this one at once. Depth 21 is the last under the parse step's
+/// nesting limit (§1.3).
+fn twice_deep() {
+    let c = MemCatalog::new();
+    let bind = |sql: &str| support::bind(&c, "postgres", DEFAULT_PATH, sql);
+    let refused = |a: String, b: String| {
+        let error =
+            bind(&format!("SELECT DISTINCT {a} FROM t ORDER BY {b}")).expect_err("two towers");
+        assert_eq!(support::parts(&error).0, "42P10");
+    };
+    let wrap = |level: &str, inner: String, depth: usize| {
+        (0..depth).fold(inner, |inner, _| level.replace("{}", &inner))
+    };
+    for level in ["(SELECT 1 ORDER BY {})", "(SELECT 1 FROM u GROUP BY {})"] {
+        let towers: Vec<String> = (0..16)
+            .map(|i| wrap(level, format!("(SELECT t.a + {i})"), 21))
+            .collect();
+        let (items, keys) = towers.split_at(8);
+        let sql = format!(
+            "SELECT {} FROM t GROUP BY t.a, {}",
+            items.join(", "),
+            keys.join(", ")
+        );
+        assert!(bind(&sql).is_ok(), "{level}");
+    }
+    // Nor are the keys of one level, which are numbered against each other.
+    let level = "(SELECT 1 ORDER BY {}, (SELECT 1 ORDER BY 1 + 1), (SELECT 1 ORDER BY 1 + 2), (SELECT 1 ORDER BY 1 + 3))";
+    let tower = |inner: &str| wrap(level, inner.to_owned(), 20);
+    refused(tower("(SELECT 1)"), tower("(SELECT 2)"));
+    // The same where each level repeats a key that is the level below but for its end.
+    let tower = |inner: &str| {
+        let mut repeated = "(SELECT 1 ORDER BY 2 + 1)".to_owned();
+        let mut tower = inner.to_owned();
+        for i in 0..20 {
+            tower = format!(
+                "(SELECT 1 ORDER BY {}{tower})",
+                format!("{repeated}, ").repeat(4)
+            );
+            repeated = format!("(SELECT 1 ORDER BY {repeated}, 3 + {i})");
+        }
+        tower
+    };
+    refused(tower("(SELECT 1)"), tower("(SELECT 2)"));
 }
