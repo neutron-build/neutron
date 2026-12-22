@@ -61,6 +61,8 @@ mod support;
 
 use support::{DEFAULT_PATH, Expect, MemCatalog, run};
 
+const NO_FUNCTION: &str = "No function matches the given name and argument types. You might need to add explicit type casts.";
+
 /// `t_bind_surface`: §4's forms, each refused by its own name.
 #[test]
 fn t_bind_surface() {
@@ -3110,5 +3112,1030 @@ fn key_towers() {
             nodes <= bound,
             "{tower}: {nodes} expression nodes, more than the bound's {bound}"
         );
+    }
+}
+
+/// The 42601 of a word or a bracket PG17's grammar stops at (card C-2o).
+fn near(token: &'static str) -> (&'static str, String) {
+    ("42601", format!("syntax error at or near \"{token}\""))
+}
+
+/// Check that each statement fails with this SQLSTATE and message, with no
+/// DETAIL and no HINT.
+fn all_fail(c: &MemCatalog, (code, message): (&str, String), statements: &[&str]) {
+    for sql in statements {
+        let error = support::bind(c, "postgres", DEFAULT_PATH, sql).expect_err(sql);
+        assert_eq!(
+            support::parts(&error),
+            (code.to_owned(), message.clone(), None, None),
+            "{sql}"
+        );
+    }
+}
+
+/// `t_surface_parenthesized`: a form is refused by its own name in parentheses
+/// as it is outside them, wherever an expression can stand (card C-2o, D-1).
+#[test]
+fn t_surface_parenthesized() {
+    let c = MemCatalog::new();
+    let unsupported = |form: &str| ("0A000", format!("not supported yet: {form}"));
+    let forms: &[(&str, &[&str])] = &[
+        (
+            "ESCAPE",
+            &[
+                "b LIKE 'x' ESCAPE '!'",
+                "b NOT LIKE 'x' ESCAPE '!'",
+                "b ILIKE 'x' ESCAPE '!'",
+            ],
+        ),
+        ("TryCast", &["TRY_CAST(a AS text)"]),
+        ("SAFE_CAST", &["SAFE_CAST(a AS text)"]),
+        ("CAST FORMAT", &["CAST(a AS text FORMAT 'x')"]),
+        (
+            "ODBC escapes",
+            &[
+                "{ts '2020-01-01'}",
+                "{d '2020-01-01'}",
+                "{t '10:00:00'}",
+                "{fn abs(a)}",
+            ],
+        ),
+        (
+            "FILTER",
+            &[
+                "count(*) FILTER (WHERE a = 1)",
+                "sum(a) FILTER (WHERE true) OVER ()",
+            ],
+        ),
+        (
+            "window functions",
+            &[
+                "count(*) OVER ()",
+                "count(*) OVER w",
+                "rank() OVER (ORDER BY a)",
+                "(SELECT a FROM u WINDOW w AS ())",
+            ],
+        ),
+        (
+            "ORDER BY in an aggregate",
+            &[
+                "sum(DISTINCT a ORDER BY a)",
+                "string_agg(b, ',' ORDER BY a)",
+            ],
+        ),
+        ("LIMIT in an aggregate", &["count(a LIMIT 1)"]),
+        (
+            "IGNORE NULLS",
+            &[
+                "sum(a) IGNORE NULLS",
+                "sum(a) RESPECT NULLS",
+                "first_value(a) IGNORE NULLS OVER ()",
+            ],
+        ),
+        (
+            "ordered-set aggregates",
+            &["percentile_disc(0.5) WITHIN GROUP (ORDER BY a)"],
+        ),
+        ("qualified wildcards", &["count(t.*)"]),
+        (
+            "IS UNKNOWN",
+            &[
+                "a IS UNKNOWN",
+                "a IS NOT UNKNOWN",
+                "CASE WHEN a IS UNKNOWN THEN 1 END",
+            ],
+        ),
+        ("IS JSON", &["b IS JSON"]),
+        ("IS NORMALIZED", &["b IS NORMALIZED"]),
+        ("LIKE ANY", &["b LIKE ANY (ARRAY['x'])"]),
+        ("SIMILAR TO", &["b SIMILAR TO 'x'"]),
+        ("RLIKE", &["b RLIKE 'x'"]),
+        ("UNNEST", &["a IN UNNEST(ARRAY[1])"]),
+        ("CONVERT", &["CONVERT(a, text)"]),
+        ("COLLATE", &["b COLLATE \"C\""]),
+        ("AT TIME ZONE", &["now() AT TIME ZONE 'UTC'"]),
+        ("EXTRACT", &["EXTRACT(YEAR FROM now())"]),
+        ("CEIL TO", &["CEIL(a TO DAY)"]),
+        ("FLOOR TO", &["FLOOR(a TO DAY)"]),
+        ("POSITION", &["POSITION('a' IN b)"]),
+        ("SUBSTRING FROM", &["SUBSTRING(b FROM 2)"]),
+        ("TRIM FROM", &["TRIM(BOTH 'x' FROM b)"]),
+        ("OVERLAY", &["OVERLAY(b PLACING 'x' FROM 1)"]),
+        ("MEMBER OF", &["b MEMBER OF (b)"]),
+        ("named expressions", &["XMLFOREST(a AS x)"]),
+        (
+            "row constructors",
+            &["(a, c)", "ROW(a, c)", "(1, 2) = (1, 2)"],
+        ),
+        ("subscripts", &["ARRAY[a][1]", "(ARRAY[a])[1:2]", "a[1]"]),
+        ("field selection", &["(t).a"]),
+        ("ARRAY subqueries", &["ARRAY(SELECT a FROM u)"]),
+        ("JSON null clauses", &["JSON_ARRAY(1 NULL ON NULL)"]),
+        (
+            "WITH",
+            &[
+                "(WITH w AS (SELECT 1 AS a) SELECT a FROM w)",
+                "EXISTS (WITH w AS (SELECT 1 AS a) SELECT a FROM w)",
+                "a IN (WITH w AS (SELECT 1 AS a) SELECT a FROM w)",
+                "a = ANY (WITH w AS (SELECT 1 AS a) SELECT a FROM w)",
+            ],
+        ),
+        (
+            "TABLESAMPLE",
+            &[
+                "(SELECT a FROM u TABLESAMPLE SYSTEM (0))",
+                "a = ANY (SELECT a FROM u TABLESAMPLE SYSTEM (0))",
+            ],
+        ),
+        ("DISTINCT ON", &["(SELECT DISTINCT ON (a) a FROM u)"]),
+        ("ONLY", &["(SELECT a FROM ONLY u)"]),
+        ("INCLUDE DESCENDANTS", &["(SELECT a FROM u *)"]),
+        ("column aliases", &["(SELECT x FROM (SELECT 1) s(x))"]),
+        (
+            "set-returning functions in FROM",
+            &["(SELECT 1 FROM generate_series(1,2))"],
+        ),
+        (
+            "WITH ORDINALITY",
+            &["(SELECT 1 FROM generate_series(1,2) WITH ORDINALITY)"],
+        ),
+        ("ORDER BY USING", &["(SELECT a FROM u ORDER BY a USING <)"]),
+        (
+            "GROUPING SETS",
+            &["(SELECT a FROM u GROUP BY GROUPING SETS ((a)))"],
+        ),
+        ("ROLLUP", &["(SELECT a FROM u GROUP BY ROLLUP (a))"]),
+        ("CUBE", &["(SELECT a FROM u GROUP BY CUBE (a))"]),
+        ("optimizer hints", &["(SELECT /*+ x */ 1)"]),
+        ("SELECT INTO", &["(SELECT (a) INTO zz FROM u)"]),
+        ("QUALIFY", &["(SELECT a FROM u QUALIFY a = 1)"]),
+        ("TOP", &["(SELECT TOP 1 a FROM u)"]),
+        ("table hints", &["(SELECT 1 FROM u WITH (NOLOCK))"]),
+        ("wildcard aliases", &["(SELECT u.* AS x FROM u)"]),
+    ];
+    let mut count = 0;
+    for (form, expressions) in forms {
+        for e in *expressions {
+            count += 1;
+            for sql in [
+                format!("SELECT {e} FROM t"),
+                format!("SELECT ({e}) FROM t"),
+                format!("SELECT 1 FROM t WHERE (({e})) IS NULL"),
+                format!("DELETE FROM t WHERE NOT ({e}) IS NULL"),
+            ] {
+                all_fail(&c, unsupported(form), &[&sql]);
+            }
+        }
+    }
+    assert_eq!(count, 76);
+    all_fail(
+        &c,
+        unsupported("wildcards in expressions"),
+        &[
+            "SELECT (t.*) FROM t",
+            "SELECT 1 FROM t WHERE ((t.*)) IS NULL",
+            "DELETE FROM t WHERE NOT (t.*) IS NULL",
+        ],
+    );
+    // Each place an expression stands. 17.11 runs them.
+    all_fail(
+        &c,
+        unsupported("ESCAPE"),
+        &[
+            "SELECT ((((b LIKE 'x' ESCAPE '!')))) FROM t",
+            "SELECT 1 FROM t JOIN u ON (b LIKE 'x' ESCAPE '!')",
+            "SELECT 1 FROM t GROUP BY (b LIKE 'x' ESCAPE '!')",
+            "SELECT 1 FROM t HAVING (max(b) LIKE 'x' ESCAPE '!')",
+            "SELECT a FROM t ORDER BY (b LIKE 'x' ESCAPE '!')",
+            "SELECT a FROM t LIMIT (SELECT 1 WHERE ('x' LIKE 'x' ESCAPE '!'))",
+            "SELECT a FROM t OFFSET (SELECT 1 WHERE ('x' LIKE 'x' ESCAPE '!'))",
+            "VALUES (('x' LIKE 'x' ESCAPE '!'))",
+            "INSERT INTO t(a) VALUES (1) ON CONFLICT (a) DO UPDATE SET a = 2 WHERE (t.b LIKE 'x' ESCAPE '!')",
+            "UPDATE t SET b = (b LIKE 'x' ESCAPE '!')",
+            "DELETE FROM t RETURNING (b LIKE 'x' ESCAPE '!')",
+        ],
+    );
+    // What parentheses may hold still binds.
+    for (sql, expected) in [
+        (
+            "SELECT ((SELECT a FROM u)) FROM t",
+            Expect::Outputs(&[("a", "integer")]),
+        ),
+        (
+            "SELECT (CASE a WHEN 1 THEN 2 END) FROM t",
+            Expect::Outputs(&[("case", "integer")]),
+        ),
+        (
+            "SELECT (TIMESTAMP 'now') FROM t",
+            Expect::Outputs(&[("timestamp", "timestamp without time zone")]),
+        ),
+    ] {
+        run(&c, "postgres", DEFAULT_PATH, sql, expected);
+    }
+}
+
+/// `t_surface_dropped`: a word, a bracket or a clause that PG 17.11 refuses and
+/// the pin only marks in its tree, or leaves out, is refused, never dropped
+/// (card C-2o, D-2, D-4, D-5; PG 17.11, observed).
+#[test]
+fn t_surface_dropped() {
+    let c = MemCatalog::new();
+    all_fail(
+        &c,
+        near("ROW"),
+        &[
+            "VALUES ROW(1)",
+            "VALUES ROW(1), ROW(2)",
+            "SELECT a IN (VALUES ROW(1)) FROM t",
+            "SELECT 1 UNION VALUES ROW(1)",
+        ],
+    );
+    all_fail(
+        &c,
+        near("["),
+        &[
+            "SELECT [1]",
+            "SELECT a = ANY ([1]) FROM t",
+            "SELECT ARRAY[([1])]",
+            "SELECT ARRAY[coalesce([1])]",
+            "SELECT ARRAY[[(SELECT [1])]]",
+        ],
+    );
+    // Directly in an array's brackets they are a row of the array.
+    all_fail(
+        &c,
+        ("0A000", "not supported yet: integer[][]".to_owned()),
+        &[
+            "SELECT ARRAY[[1],[2]]",
+            "SELECT ARRAY[[[1], [2]], [[3], [4]]]",
+        ],
+    );
+    // A precision after the constant with no field before it.
+    all_fail(
+        &c,
+        near("("),
+        &[
+            "SELECT INTERVAL '1 day' (3)",
+            "SELECT (INTERVAL '1 day' (3)) FROM t",
+        ],
+    );
+    // INSERT without INTO.
+    all_fail(
+        &c,
+        near("u"),
+        &["INSERT u VALUES (1, 'x')", "INSERT u DEFAULT VALUES"],
+    );
+    all_fail(&c, near("\"u\""), &["INSERT \"u\" VALUES (1, 'x')"]);
+    all_fail(&c, near("public"), &["INSERT public.u VALUES (1, 'x')"]);
+    all_fail(&c, near("zz"), &["INSERT zz VALUES (1)"]);
+    all_fail(
+        &c,
+        (
+            "42601",
+            "syntax error: JOIN without ON, USING or NATURAL".to_owned(),
+        ),
+        &[
+            "SELECT 1 FROM t JOIN u",
+            "SELECT 1 FROM t LEFT JOIN u",
+            "SELECT 1 FROM t FULL OUTER JOIN u",
+            "SELECT 1 FROM t JOIN u, tv",
+            "SELECT 1 FROM t JOIN u ON true JOIN tv",
+            "SELECT 1 FROM t JOIN u JOIN tv ON true",
+            "SELECT 1 FROM t JOIN zz",
+            "SELECT 1 FROM (SELECT 1 FROM t JOIN u) x",
+            "UPDATE t SET a = 1 FROM u JOIN tv",
+            "DELETE FROM t USING u JOIN tv",
+        ],
+    );
+    for (sql, expected) in [
+        (
+            "SELECT 1 FROM t JOIN u JOIN tv ON true ON true",
+            Expect::Outputs(&[("?column?", "integer")]),
+        ),
+        (
+            "SELECT 1 FROM (t CROSS JOIN u) JOIN tv ON true",
+            Expect::Outputs(&[("?column?", "integer")]),
+        ),
+        (
+            "SELECT 1 FROM t NATURAL JOIN u JOIN tv ON true",
+            Expect::Outputs(&[("?column?", "integer")]),
+        ),
+    ] {
+        run(&c, "postgres", DEFAULT_PATH, sql, expected);
+    }
+    // A parenthesized query as the target of UPDATE or DELETE.
+    all_fail(
+        &c,
+        near("("),
+        &[
+            "UPDATE (SELECT 1 AS a) x SET a = 1",
+            "UPDATE (VALUES (1)) x SET a = 1",
+            "DELETE FROM (SELECT 1 AS a) x",
+            "DELETE FROM (VALUES (1)) x",
+            "DELETE FROM (TABLE t)",
+        ],
+    );
+    all_fail(
+        &c,
+        (
+            "42601",
+            "syntax error: LIMIT and FETCH in one query".to_owned(),
+        ),
+        &[
+            "SELECT a FROM t LIMIT 1 FETCH FIRST 1 ROW ONLY",
+            "SELECT a FROM t FETCH FIRST 1 ROW ONLY LIMIT 1",
+            "SELECT a FROM t FETCH FIRST ROW ONLY FOR UPDATE LIMIT 2",
+            "SELECT (SELECT 1 LIMIT 1 FETCH FIRST ROW ONLY)",
+            "INSERT INTO u (a) SELECT 1 LIMIT 1 FETCH FIRST ROW ONLY",
+        ],
+    );
+    // `*` is the whole argument list of a call, without DISTINCT or ALL.
+    all_fail(
+        &c,
+        near("*"),
+        &[
+            "SELECT count(a, *) FROM t",
+            "SELECT count(a, *, a) FROM t",
+            "SELECT count(DISTINCT *) FROM t",
+            "SELECT count(ALL *) FROM t",
+            "SELECT count(DISTINCT *, a) FROM t",
+            "SELECT count(DISTINCT a, *) FROM t",
+            "SELECT nosuch(a, *) FROM t",
+            "SELECT (count(a, *)) FROM t",
+        ],
+    );
+    all_fail(
+        &c,
+        near(","),
+        &["SELECT count(*, a) FROM t", "SELECT count(*, *)"],
+    );
+    // What only an aggregate takes: 42809, after a fault of an argument and 42883.
+    all_fail(
+        &c,
+        (
+            "42809",
+            "count(*) must be used to call a parameterless aggregate function".to_owned(),
+        ),
+        &[
+            "SELECT count()",
+            "SELECT \"count\"()",
+            "SELECT count() FROM t WHERE zz",
+            "SELECT 1 FROM t WHERE count()",
+            "SELECT sum(count()) FROM t",
+        ],
+    );
+    all_fail(
+        &c,
+        (
+            "42809",
+            "pg_catalog.count(*) must be used to call a parameterless aggregate function"
+                .to_owned(),
+        ),
+        &["SELECT pg_catalog.count()"],
+    );
+    all_fail(
+        &c,
+        (
+            "42809",
+            "now(*) specified, but now is not an aggregate function".to_owned(),
+        ),
+        &["SELECT now(*)"],
+    );
+    all_fail(
+        &c,
+        (
+            "42809",
+            "pg_catalog.now(*) specified, but pg_catalog.now is not an aggregate function"
+                .to_owned(),
+        ),
+        &["SELECT pg_catalog.now(*)"],
+    );
+    all_fail(
+        &c,
+        (
+            "42809",
+            "DISTINCT specified, but abs is not an aggregate function".to_owned(),
+        ),
+        &["SELECT abs(DISTINCT a) FROM t"],
+    );
+    all_fail(
+        &c,
+        (
+            "42809",
+            "DISTINCT specified, but pg_catalog.abs is not an aggregate function".to_owned(),
+        ),
+        &["SELECT pg_catalog.abs(DISTINCT a) FROM t"],
+    );
+    all_fail(
+        &c,
+        (
+            "42809",
+            "DISTINCT specified, but int4 is not an aggregate function".to_owned(),
+        ),
+        &[
+            "SELECT int4(DISTINCT c) FROM t",
+            "SELECT int4(DISTINCT 'x')",
+        ],
+    );
+    all_fail(
+        &c,
+        (
+            "42809",
+            "DISTINCT specified, but length is not an aggregate function".to_owned(),
+        ),
+        &["SELECT length(DISTINCT 'x')"],
+    );
+    all_fail(
+        &c,
+        (
+            "42809",
+            "DISTINCT specified, but varchar is not an aggregate function".to_owned(),
+        ),
+        &["SELECT \"varchar\"(DISTINCT a) FROM t"],
+    );
+    all_fail(
+        &c,
+        (
+            "42809",
+            "DISTINCT specified, but pg_catalog.int8 is not an aggregate function".to_owned(),
+        ),
+        &["SELECT pg_catalog.int8(DISTINCT 1)"],
+    );
+    run(
+        &c,
+        "postgres",
+        DEFAULT_PATH,
+        "SELECT abs(DISTINCT zz) FROM t",
+        Expect::Err("42703", "column \"zz\" does not exist", "", ""),
+    );
+    run(
+        &c,
+        "postgres",
+        DEFAULT_PATH,
+        "SELECT abs(DISTINCT b) FROM t",
+        Expect::Err(
+            "42883",
+            "function abs(text) does not exist",
+            "",
+            NO_FUNCTION,
+        ),
+    );
+    for (sql, expected) in [
+        (
+            "SELECT abs(ALL a) FROM t",
+            Expect::Outputs(&[("abs", "integer")]),
+        ),
+        (
+            "SELECT count(ALL a) FROM t",
+            Expect::Outputs(&[("count", "bigint")]),
+        ),
+        (
+            "SELECT count(DISTINCT a) FROM t",
+            Expect::Outputs(&[("count", "bigint")]),
+        ),
+    ] {
+        run(&c, "postgres", DEFAULT_PATH, sql, expected);
+    }
+    // The constructs PG17 has a grammar rule for take neither word, and one argument at least.
+    all_fail(
+        &c,
+        near("DISTINCT"),
+        &[
+            "SELECT coalesce(DISTINCT 1)",
+            "SELECT coalesce(DISTINCT zz) FROM t",
+            "SELECT nullif(DISTINCT 1, 2)",
+        ],
+    );
+    all_fail(&c, near("ALL"), &["SELECT greatest(ALL 1, 2)"]);
+    all_fail(
+        &c,
+        near(")"),
+        &["SELECT coalesce()", "SELECT greatest()", "SELECT least()"],
+    );
+}
+
+/// `t_parse_words`: a word the pin reads and leaves out of its tree is bound as
+/// PG 17.11 binds it, or refused (card C-2o, D-3; PG 17.11, observed).
+#[test]
+fn t_parse_words() {
+    let c = MemCatalog::new();
+    // END after a complete statement: the rest of the string is not dropped.
+    all_fail(
+        &c,
+        near("END"),
+        &[
+            "DELETE FROM t END WHERE a = 1",
+            "DELETE FROM t WHERE a = 1 END",
+            "UPDATE t SET a = 1 END WHERE a = 2",
+            "SELECT a FROM t END; DELETE FROM t",
+            "SELECT a FROM t END-EXEC",
+            "INSERT INTO u VALUES (1, 'x') END ON CONFLICT DO NOTHING",
+        ],
+    );
+    all_fail(&c, near("end"), &["SELECT a FROM t end"]);
+    all_fail(
+        &c,
+        ("0A000", "not supported yet: COMMIT".to_owned()),
+        &["END"],
+    );
+    for (sql, expected) in [
+        (
+            "SELECT a FROM t \"end\"",
+            Expect::Outputs(&[("a", "integer")]),
+        ),
+        ("SELECT 1; END", Expect::Outputs(&[("?column?", "integer")])),
+        (
+            "SELECT CASE WHEN true THEN 1 END",
+            Expect::Outputs(&[("case", "integer")]),
+        ),
+    ] {
+        run(&c, "postgres", DEFAULT_PATH, sql, expected);
+    }
+    // LIMIT ALL is a limit, a null one.
+    for (sql, expected) in [
+        (
+            "SELECT a FROM t LIMIT ALL",
+            Expect::Outputs(&[("a", "integer")]),
+        ),
+        (
+            "SELECT a FROM t limit all",
+            Expect::Outputs(&[("a", "integer")]),
+        ),
+        (
+            "SELECT a FROM t LIMIT /* x */ ALL",
+            Expect::Outputs(&[("a", "integer")]),
+        ),
+        (
+            "SELECT a FROM t LIMIT ALL OFFSET 1",
+            Expect::Outputs(&[("a", "integer")]),
+        ),
+        (
+            "SELECT a FROM t OFFSET 1 LIMIT ALL",
+            Expect::Outputs(&[("a", "integer")]),
+        ),
+        (
+            "SELECT a FROM t LIMIT ALL FOR UPDATE",
+            Expect::Outputs(&[("a", "integer")]),
+        ),
+        (
+            "SELECT a FROM t FOR UPDATE LIMIT ALL",
+            Expect::Outputs(&[("a", "integer")]),
+        ),
+        (
+            "(SELECT a FROM t LIMIT ALL) OFFSET 1",
+            Expect::Outputs(&[("a", "integer")]),
+        ),
+        (
+            "(SELECT a FROM t OFFSET 1) LIMIT ALL",
+            Expect::Outputs(&[("a", "integer")]),
+        ),
+    ] {
+        run(&c, "postgres", DEFAULT_PATH, sql, expected);
+    }
+    all_fail(
+        &c,
+        ("42601", "multiple LIMIT clauses not allowed".to_owned()),
+        &[
+            "(SELECT a FROM t LIMIT 1) LIMIT ALL",
+            "(SELECT a FROM t LIMIT ALL) LIMIT 1",
+            "(SELECT a FROM t LIMIT ALL) FETCH FIRST ROW ONLY",
+            "(SELECT a FROM t FETCH FIRST ROW ONLY) LIMIT ALL",
+        ],
+    );
+    all_fail(
+        &c,
+        (
+            "42601",
+            "syntax error: LIMIT and FETCH in one query".to_owned(),
+        ),
+        &[
+            "SELECT a FROM t LIMIT ALL FETCH FIRST ROW ONLY",
+            "SELECT a FROM t FETCH FIRST ROW ONLY LIMIT ALL",
+        ],
+    );
+    all_fail(
+        &c,
+        ("0A000", "not supported yet: LIMIT in DELETE".to_owned()),
+        &[
+            "DELETE FROM t LIMIT ALL",
+            "DELETE FROM t WHERE a = 1 LIMIT ALL",
+        ],
+    );
+    // 42601 with the parser's own text.
+    for sql in [
+        "SELECT a FROM t LIMIT ALL FOR UPDATE LIMIT 1",
+        "SELECT a FROM t LIMIT ALL + 1",
+        "SELECT a FROM t LIMIT ALL ALL",
+        "SELECT count(*) FILTER > 1 FROM t",
+        "SELECT (count(*) FILTER ( ) FROM t",
+        "SELECT a FROM t GROUP BY a HAVING count(*) FILTER > 1",
+        "SELECT a FROM t isnull",
+        "SELECT a AS isnull FROM t ORDER BY isnull",
+    ] {
+        let error = support::bind(&c, "postgres", DEFAULT_PATH, sql).expect_err(sql);
+        assert_eq!(support::parts(&error).0, "42601", "{sql}");
+    }
+    all_fail(
+        &c,
+        ("42703", "column \"all\" does not exist".to_owned()),
+        &["SELECT a FROM t LIMIT \"all\""],
+    );
+    // LOCAL after INSERT or INTO is a name.
+    all_fail(
+        &c,
+        ("42P01", "relation \"local\" does not exist".to_owned()),
+        &[
+            "INSERT INTO local (a) VALUES (1)",
+            "INSERT INTO LOCAL VALUES (1)",
+            "INSERT INTO LOCAL SELECT 1",
+            "INSERT INTO LOCAL DEFAULT VALUES",
+        ],
+    );
+    all_fail(
+        &c,
+        ("42P01", "relation \"local.t\" does not exist".to_owned()),
+        &["INSERT INTO local.t VALUES (1)"],
+    );
+    all_fail(
+        &c,
+        (
+            "0A000",
+            "not supported yet: table aliases in INSERT".to_owned(),
+        ),
+        &[
+            "INSERT INTO LOCAL t VALUES (1)",
+            "INSERT LOCAL t VALUES (1)",
+        ],
+    );
+    // FILTER is a word of the grammar only before `(` and WHERE.
+    all_fail(
+        &c,
+        ("0A000", "not supported yet: FILTER".to_owned()),
+        &["SELECT count(*) FILTER /* x */ ( WHERE true) FROM t"],
+    );
+    for (sql, expected) in [
+        (
+            "SELECT filter.a FROM t filter",
+            Expect::Outputs(&[("a", "integer")]),
+        ),
+        (
+            "SELECT a AS filter FROM t",
+            Expect::Outputs(&[("filter", "integer")]),
+        ),
+        (
+            "SELECT \"count\"(*) \"filter\" FROM t",
+            Expect::Outputs(&[("filter", "bigint")]),
+        ),
+    ] {
+        run(&c, "postgres", DEFAULT_PATH, sql, expected);
+    }
+    // GLOBAL is a name, wherever it stands. After a table it is the alias, which hides
+    // the table's own name: `t.a` below is the outer row's, of query level 0.
+    for (sql, level) in [
+        (
+            "DELETE FROM t WHERE EXISTS (SELECT 1 FROM t global WHERE t.a = 1)",
+            0,
+        ),
+        (
+            "UPDATE t SET b = 'z' WHERE EXISTS (SELECT 1 FROM t global WHERE t.a = 1)",
+            0,
+        ),
+        (
+            "DELETE FROM t WHERE EXISTS (SELECT 1 FROM t WHERE t.a = 1)",
+            1,
+        ),
+    ] {
+        let bound = support::bind(&c, "postgres", DEFAULT_PATH, sql).expect(sql);
+        let exists = bound.where_clause.as_ref().expect(sql);
+        let nucleus_sql::SetExpr::Select(inner) = &exists.subqueries[0].query.body else {
+            panic!("{sql}: not one SELECT");
+        };
+        let column = &inner.where_clause.as_ref().expect(sql).args[0];
+        assert!(
+            matches!(column.head, nucleus_sql::Head::Column { attno: 1, .. }),
+            "{sql}: {column:?}"
+        );
+        assert_eq!(column.var_level, level, "{sql}");
+    }
+    for (sql, table) in [
+        ("DELETE FROM t USING u GLOBAL WHERE u.a = t.a", "u"),
+        ("SELECT t.a FROM t GLOBAL", "t"),
+        ("DELETE FROM t GLOBAL WHERE t.a = 1", "t"),
+        ("UPDATE t GLOBAL SET a = 1 WHERE t.a = 1", "t"),
+    ] {
+        let error = support::bind(&c, "postgres", DEFAULT_PATH, sql).expect_err(sql);
+        let (code, message, _, hint) = support::parts(&error);
+        assert_eq!(code, "42P01", "{sql}");
+        assert_eq!(
+            message,
+            format!("invalid reference to FROM-clause entry for table \"{table}\""),
+            "{sql}"
+        );
+        assert_eq!(
+            hint.as_deref(),
+            Some("Perhaps you meant to reference the table alias \"global\"."),
+            "{sql}"
+        );
+    }
+    for (sql, expected) in [
+        (
+            "SELECT global.a FROM t GLOBAL",
+            Expect::Outputs(&[("a", "integer")]),
+        ),
+        (
+            "SELECT \"global\".a FROM t Global",
+            Expect::Outputs(&[("a", "integer")]),
+        ),
+        (
+            "SELECT global.a FROM t GLOBAL JOIN u ON true",
+            Expect::Outputs(&[("a", "integer")]),
+        ),
+        (
+            "SELECT 1 FROM t LEFT JOIN u GLOBAL ON t.a = global.a",
+            Expect::Outputs(&[("?column?", "integer")]),
+        ),
+        (
+            "SELECT 1 FROM t CROSS JOIN u GLOBAL CROSS JOIN t x",
+            Expect::Outputs(&[("?column?", "integer")]),
+        ),
+        (
+            "SELECT a GLOBAL FROM t",
+            Expect::Outputs(&[("global", "integer")]),
+        ),
+    ] {
+        run(&c, "postgres", DEFAULT_PATH, sql, expected);
+    }
+    // 42601 with the parser's own text: GLOBAL after an alias, and the fields between
+    // INTERVAL and its constant, or after the constant that has a precision before it.
+    for sql in [
+        "DELETE FROM t x GLOBAL WHERE a = 1",
+        "UPDATE t x GLOBAL SET a = 1",
+        "SELECT a FROM t x GLOBAL JOIN u ON true",
+        "SELECT INTERVAL DAY '1'",
+        "SELECT INTERVAL YEAR '1'",
+        "SELECT INTERVAL MONTH '1'",
+        "SELECT INTERVAL HOUR '1'",
+        "SELECT INTERVAL MINUTE '1'",
+        "SELECT INTERVAL SECOND '1'",
+        "SELECT INTERVAL YEAR TO MONTH '1'",
+        "SELECT INTERVAL DAY TO HOUR '1'",
+        "SELECT INTERVAL DAY TO MINUTE '1'",
+        "SELECT INTERVAL DAY TO SECOND '1'",
+        "SELECT INTERVAL HOUR TO MINUTE '1'",
+        "SELECT INTERVAL HOUR TO SECOND '1'",
+        "SELECT INTERVAL MINUTE TO SECOND '1'",
+        "SELECT INTERVAL DAY (2) '1'",
+        "SELECT INTERVAL SECOND (2) '1.234'",
+        "SELECT INTERVAL DAY TO SECOND (2) '1'",
+        "SELECT INTERVAL /* x */ DAY /* x */ TO /* x */ HOUR /* x */ '1'",
+        "SELECT INTERVAL DAY '1' DAY",
+        "SELECT INTERVAL DAY E'1'",
+        "SELECT INTERVAL DAY (0) $$1$$",
+        "DELETE FROM t WHERE INTERVAL DAY '1' > INTERVAL '0'",
+        "SELECT INTERVAL (0) '1' DAY",
+        "SELECT INTERVAL (0) '1' SECOND",
+        "SELECT INTERVAL (0) '1' (3)",
+        "SELECT INTERVAL (0) '1' '2'",
+        "SELECT a::INTERVAL (0) '1' FROM t",
+        "SELECT 1 AS INTERVAL (0) '1'",
+        "SELECT 1 FROM interval (0) '1'",
+    ] {
+        let error = support::bind(&c, "postgres", DEFAULT_PATH, sql).expect_err(sql);
+        assert_eq!(support::parts(&error).0, "42601", "{sql}");
+    }
+    // A precision between INTERVAL and its constant is the input's: the tree is that of
+    // the cast, and not that of the constant without it.
+    let tree = |sql: &str| {
+        let bound = support::bind(&c, "postgres", DEFAULT_PATH, sql).expect(sql);
+        format!("{:?} {:?}", bound.query, bound.where_clause)
+    };
+    for (written, cast, without) in [
+        (
+            "SELECT INTERVAL (0) '0.4 seconds'",
+            "SELECT '0.4 seconds'::interval(0)",
+            "SELECT INTERVAL '0.4 seconds'",
+        ),
+        (
+            "SELECT interval /* x */ ( 0 ) /* x */ '0.4 seconds'",
+            "SELECT CAST('0.4 seconds' AS interval(0))",
+            "SELECT INTERVAL '0.4 seconds'",
+        ),
+        (
+            "DELETE FROM t WHERE INTERVAL (0) '0.4 seconds' > INTERVAL '0'",
+            "DELETE FROM t WHERE '0.4 seconds'::interval(0) > INTERVAL '0'",
+            "DELETE FROM t WHERE INTERVAL '0.4 seconds' > INTERVAL '0'",
+        ),
+        (
+            "SELECT INTERVAL (0) '1' + INTERVAL (1) '2'",
+            "SELECT '1'::interval(0) + '2'::interval(1)",
+            "SELECT INTERVAL '1' + INTERVAL '2'",
+        ),
+    ] {
+        assert_eq!(tree(written), tree(cast), "{written}");
+        assert_ne!(tree(written), tree(without), "{written}");
+    }
+    for (sql, expected) in [
+        (
+            "SELECT INTERVAL (0) '0.4 seconds'",
+            Expect::Outputs(&[("interval", "interval(0)")]),
+        ),
+        (
+            "SELECT INTERVAL (0) '0.4 seconds' \"day\"",
+            Expect::Outputs(&[("day", "interval(0)")]),
+        ),
+        (
+            "SELECT INTERVAL (99) '1'",
+            Expect::Outputs(&[("interval", "interval(6)")]),
+        ),
+        (
+            "SELECT INTERVAL (0) '1' ISNULL",
+            Expect::Outputs(&[("?column?", "boolean")]),
+        ),
+        (
+            "SELECT INTERVAL (0) '1' FROM t GROUP BY '1'::interval(0)",
+            Expect::Outputs(&[("interval", "interval(0)")]),
+        ),
+        // A cast, and a column, an alias or a function named interval.
+        (
+            "SELECT CAST('0.4 seconds' AS interval(0))",
+            Expect::Outputs(&[("interval", "interval(0)")]),
+        ),
+        (
+            "SELECT '0.4 seconds'::interval(0)",
+            Expect::Outputs(&[("interval", "interval(0)")]),
+        ),
+        (
+            "SELECT x.interval, 'a' FROM (SELECT 1 AS interval) x",
+            Expect::Outputs(&[("interval", "integer"), ("?column?", "text")]),
+        ),
+        (
+            "SELECT interval, '1' FROM (SELECT 1 AS interval) x",
+            Expect::Outputs(&[("interval", "integer"), ("?column?", "text")]),
+        ),
+        (
+            "SELECT a interval FROM t",
+            Expect::Outputs(&[("interval", "integer")]),
+        ),
+        (
+            "SELECT interval.a FROM t interval",
+            Expect::Outputs(&[("a", "integer")]),
+        ),
+        (
+            "SELECT \"interval\" ('1')",
+            Expect::Outputs(&[("interval", "interval")]),
+        ),
+    ] {
+        run(&c, "postgres", DEFAULT_PATH, sql, expected);
+    }
+    let bound = support::bind(&c, "postgres", DEFAULT_PATH, "SELECT INTERVAL (99) '1'").unwrap();
+    assert_eq!(bound.notices.len(), 1);
+    assert_eq!(
+        bound.notices[0].message,
+        "INTERVAL(99) precision reduced to maximum allowed, 6"
+    );
+    // A constant the slice refuses is refused with the precision before it.
+    all_fail(
+        &c,
+        (
+            "0A000",
+            "not supported yet: escape string constants".to_owned(),
+        ),
+        &["SELECT INTERVAL (0) E'0.4 seconds'"],
+    );
+    // After a period the word is a name: the parser stops at the constant.
+    let error = support::bind(
+        &c,
+        "postgres",
+        DEFAULT_PATH,
+        "SELECT pg_catalog.interval (0) '1'",
+    )
+    .expect_err("a qualified interval");
+    let (code, message, _, _) = support::parts(&error);
+    assert_eq!(code, "42601");
+    assert!(message.contains("found: '1'"), "{message}");
+    // A postfix ISNULL is IS NULL.
+    for (sql, expected) in [
+        (
+            "SELECT a ISNULL FROM t",
+            Expect::Outputs(&[("?column?", "boolean")]),
+        ),
+        (
+            "SELECT a isnull FROM t",
+            Expect::Outputs(&[("?column?", "boolean")]),
+        ),
+        (
+            "SELECT a ISNULL IS NULL FROM t",
+            Expect::Outputs(&[("?column?", "boolean")]),
+        ),
+        (
+            "SELECT a + 1 ISNULL FROM t",
+            Expect::Outputs(&[("?column?", "boolean")]),
+        ),
+        (
+            "SELECT NOT a ISNULL FROM t",
+            Expect::Outputs(&[("?column?", "boolean")]),
+        ),
+        (
+            "SELECT a = 1 ISNULL FROM t",
+            Expect::Outputs(&[("?column?", "boolean")]),
+        ),
+        (
+            "SELECT (a ISNULL) FROM t",
+            Expect::Outputs(&[("?column?", "boolean")]),
+        ),
+        (
+            "SELECT a ISNULL ISNULL FROM t",
+            Expect::Outputs(&[("?column?", "boolean")]),
+        ),
+        (
+            "SELECT 1 FROM t WHERE a ISNULL AND b ISNULL",
+            Expect::Outputs(&[("?column?", "integer")]),
+        ),
+        (
+            "SELECT a ISNULL AS x FROM t",
+            Expect::Outputs(&[("x", "boolean")]),
+        ),
+    ] {
+        run(&c, "postgres", DEFAULT_PATH, sql, expected);
+    }
+    // A name, and never an operator.
+    for (sql, expected) in [
+        (
+            "SELECT a \"isnull\" FROM t",
+            Expect::Outputs(&[("isnull", "integer")]),
+        ),
+        (
+            "SELECT a AS isnull FROM t",
+            Expect::Outputs(&[("isnull", "integer")]),
+        ),
+    ] {
+        run(&c, "postgres", DEFAULT_PATH, sql, expected);
+    }
+    // A call, also where the word before it could end an expression.
+    for sql in [
+        "SELECT isnull(a) FROM t",
+        "SELECT a FROM t ORDER BY isnull(a)",
+        "SELECT a BETWEEN isnull(a) AND 1 FROM t",
+    ] {
+        run(
+            &c,
+            "postgres",
+            DEFAULT_PATH,
+            sql,
+            Expect::Err(
+                "42883",
+                "function isnull(integer) does not exist",
+                "",
+                NO_FUNCTION,
+            ),
+        );
+    }
+    all_fail(
+        &c,
+        ("42704", "type \"isnull\" does not exist".to_owned()),
+        &[
+            "SELECT a::isnull FROM t",
+            "SELECT a FROM t ORDER BY isnull '1'",
+        ],
+    );
+    // 17.11 stops at the word; it is still the name the statement writes.
+    all_fail(
+        &c,
+        ("42P01", "relation \"isnull\" does not exist".to_owned()),
+        &[
+            "UPDATE isnull SET a = 1",
+            "DELETE FROM t USING isnull WHERE a = 1",
+        ],
+    );
+    all_fail(
+        &c,
+        ("42703", "column t.isnull does not exist".to_owned()),
+        &["SELECT t.isnull FROM t"],
+    );
+    // A column may have the name of a word the rules read: after a period any word, and
+    // without one a word PG17 does not reserve.
+    for (sql, expected) in [
+        (
+            "SELECT x.on ISNULL FROM (SELECT 1 AS on) x",
+            Expect::Outputs(&[("?column?", "boolean")]),
+        ),
+        (
+            "SELECT by ISNULL FROM (SELECT 1 AS by) x",
+            Expect::Outputs(&[("?column?", "boolean")]),
+        ),
+        (
+            "SELECT set ISNULL FROM (SELECT 1 AS set) x",
+            Expect::Outputs(&[("?column?", "boolean")]),
+        ),
+        (
+            "SELECT update ISNULL FROM (SELECT 1 AS update) x",
+            Expect::Outputs(&[("?column?", "boolean")]),
+        ),
+        (
+            "SELECT (SELECT x.limit all) FROM (SELECT 1 AS limit) x",
+            Expect::Outputs(&[("all", "integer")]),
+        ),
+    ] {
+        run(&c, "postgres", DEFAULT_PATH, sql, expected);
     }
 }

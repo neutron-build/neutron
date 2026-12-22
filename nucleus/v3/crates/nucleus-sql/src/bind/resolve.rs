@@ -185,8 +185,11 @@ fn select_candidate(b: &Binder<'_>, candidates: Vec<Candidate>, inputs: &[u32]) 
     }
     // e. Unknown arguments: the category at each such position.
     if inputs.contains(&types::UNKNOWN) {
-        let before = alive.clone();
-        let mut selected: Vec<char> = Vec::new();
+        // Each unknown position with its category, and whether a candidate of that
+        // category has a preferred type there. The position is kept beside them:
+        // the list is of the unknown positions only (card C-2o, D-6).
+        let mut slots: Vec<(usize, char, bool)> = Vec::new();
+        let mut conflict = false;
         for (i, &input) in inputs.iter().enumerate() {
             if input != types::UNKNOWN {
                 continue;
@@ -194,41 +197,41 @@ fn select_candidate(b: &Binder<'_>, candidates: Vec<Candidate>, inputs: &[u32]) 
             let mut categories: Vec<char> = alive.iter().map(|c| b.category(c.args[i])).collect();
             categories.sort_unstable();
             categories.dedup();
-            if categories.contains(&'S') {
-                selected.push('S');
-            } else if categories.len() == 1 {
-                selected.push(categories[0]);
+            let category = if categories.contains(&'S') {
+                'S'
+            } else if let [only] = categories[..] {
+                only
             } else {
-                return Pick::Ambiguous;
-            }
-        }
-        alive.retain(|c| {
-            inputs
+                // Several categories and none is string: nothing is stripped, and step
+                // f still runs (PG17 `func_select_candidate`).
+                conflict = true;
+                break;
+            };
+            let preferred = alive
                 .iter()
-                .enumerate()
-                .all(|(i, &input)| input != types::UNKNOWN || b.category(c.args[i]) == selected[i])
-        });
-        if !alive.is_empty() {
-            // A preferred type in the category beats a non-preferred one, per position.
-            for (i, &input) in inputs.iter().enumerate() {
-                if input != types::UNKNOWN {
-                    continue;
-                }
-                let any_preferred = alive
-                    .iter()
-                    .any(|c| b.category(c.args[i]) == selected[i] && b.preferred(c.args[i]));
-                if any_preferred {
-                    alive.retain(|c| b.preferred(c.args[i]));
-                }
-            }
+                .any(|c| b.category(c.args[i]) == category && b.preferred(c.args[i]));
+            slots.push((i, category, preferred));
         }
-        if alive.is_empty() {
-            alive = before;
-        } else if alive.len() == 1 {
-            return alive
-                .pop()
-                .map(|c| Pick::One(c.resolved))
-                .unwrap_or(Pick::NotFound);
+        if !conflict {
+            let kept: Vec<Candidate> = alive
+                .iter()
+                .filter(|c| {
+                    slots.iter().all(|&(i, category, preferred)| {
+                        b.category(c.args[i]) == category && (!preferred || b.preferred(c.args[i]))
+                    })
+                })
+                .cloned()
+                .collect();
+            // None left strips none.
+            if !kept.is_empty() {
+                alive = kept;
+            }
+            if alive.len() == 1 {
+                return alive
+                    .pop()
+                    .map(|c| Pick::One(c.resolved))
+                    .unwrap_or(Pick::NotFound);
+            }
         }
         // f. All the known arguments of one type: which candidates accept it
         // where the unknown ones are.

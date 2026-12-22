@@ -25,6 +25,7 @@ use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer};
 use crate::bind::BindInput;
 use crate::error::BindError;
 use crate::statement::BoundStatement;
+use crate::surface::near;
 
 /// The greatest operator depth a statement may have (§1.3).
 pub const MAX_OPERATOR_DEPTH: usize = 10_000;
@@ -376,7 +377,11 @@ impl Dialect for PgDialect {
 /// with its text; an operator depth over 10,000 is 54001 before the parser
 /// runs; the parser's nesting refusal is 54001; any other parser error is
 /// 0A000 when §4's staged forms are found in the tokens, else 42601 with
-/// the parser's text. A query string that parses is never searched.
+/// the parser's text; and a parser that stops before the end of the tokens
+/// is 42601 at the token it stopped at. The parser is handed the tokens with
+/// the words it would read and drop written as PG17's grammar takes them
+/// ([`keep_words`]; card C-2o, D-3). A query string that parses is never
+/// searched for a staged form.
 pub fn parse(sql: &str) -> Result<Parsed, BindError> {
     let postgres = PostgreSqlDialect {};
     let tokens = Tokenizer::new(&postgres, sql)
@@ -385,19 +390,301 @@ pub fn parse(sql: &str) -> Result<Parsed, BindError> {
     if operator_depth(&tokens) > MAX_OPERATOR_DEPTH {
         return Err(BindError::OperatorDepth);
     }
-    let for_detection = tokens.clone();
+    // §4's staged forms are looked for in the tokens as written.
+    let for_detection = tokens;
+    let tokens = keep_words(&for_detection);
     let dialect = PgDialect::default();
     let mut parser = Parser::new(&dialect)
         .with_recursion_limit(PARSE_RECURSION_LIMIT)
         .with_tokens_with_locations(tokens);
     match parser.parse_statements() {
-        Ok(statements) => Ok(Parsed { statements }),
+        // The pin takes an END after a complete statement for the end of a block, and
+        // stops there: what follows it would be dropped (card C-2o, D-3).
+        Ok(statements) => match parser.peek_token().token {
+            Token::EOF => Ok(Parsed { statements }),
+            token => Err(near(&token.to_string())),
+        },
         Err(ParserError::RecursionLimitExceeded) => Err(BindError::NestingDepth),
         Err(ParserError::TokenizerError(text)) => Err(BindError::Syntax(text)),
         Err(ParserError::ParserError(text)) => Err(match detect_staged_form(&for_detection) {
             Some(form) => form.error(),
             None => BindError::Syntax(text),
         }),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The words the pin reads and drops (card C-2o, D-3)
+// ---------------------------------------------------------------------------
+
+/// The words after which `ISNULL` is no postfix operator: an expression or a
+/// name begins there. PG17 lets none of them but UPDATE be the bare name of a
+/// column, so none ends an expression, and UPDATE is read here only where it
+/// begins a statement. BY, SET, VALUES and BETWEEN can be one too, and are not
+/// here: `SELECT by ISNULL` is a test in PG17, and `ORDER BY isnull` 42601.
+const BEFORE_EXPRESSION: &[Keyword] = &[
+    Keyword::SELECT,
+    Keyword::DISTINCT,
+    Keyword::ALL,
+    Keyword::FROM,
+    Keyword::JOIN,
+    Keyword::WHERE,
+    Keyword::HAVING,
+    Keyword::ON,
+    Keyword::WHEN,
+    Keyword::THEN,
+    Keyword::ELSE,
+    Keyword::CASE,
+    Keyword::AND,
+    Keyword::OR,
+    Keyword::NOT,
+    Keyword::LIKE,
+    Keyword::ILIKE,
+    Keyword::IN,
+    Keyword::RETURNING,
+    Keyword::LIMIT,
+    Keyword::OFFSET,
+    Keyword::INTO,
+    Keyword::UPDATE,
+    Keyword::USING,
+    Keyword::TABLE,
+    Keyword::ONLY,
+    Keyword::AS,
+    Keyword::IS,
+];
+
+/// The words that can follow a whole `LIMIT ALL`.
+const AFTER_LIMIT: &[Keyword] = &[
+    Keyword::OFFSET,
+    Keyword::FETCH,
+    Keyword::FOR,
+    Keyword::LIMIT,
+    Keyword::ON,
+    Keyword::RETURNING,
+];
+
+/// The tokens with the words the pin reads and leaves out of its tree written
+/// so that it keeps or refuses them (card C-2o, D-3): the `ALL` of a whole
+/// `LIMIT ALL` is `NULL`, as PG17's grammar makes it a null constant; `GLOBAL`,
+/// `LOCAL` after `INSERT` or `INTO`, and a `FILTER` that `(` and `WHERE` do not
+/// follow, are plain names; a postfix `ISNULL`, which the pin takes for an
+/// alias, is `IS NULL`; and an `INTERVAL` whose constant stands after a
+/// precision or after fields, which the pin reads as a type and drops, is a cast
+/// or a plain name ([`qualified_interval`]). Only unquoted words change, in any
+/// case; whitespace and comments are skipped between neighbours, and a word
+/// after a period is a name whatever it spells. One pass: each run of
+/// whitespace is read again a fixed number of times at most.
+fn keep_words(written: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
+    // The next token from `from` on that is no whitespace, with its place.
+    let next = |from: usize| {
+        written
+            .iter()
+            .enumerate()
+            .skip(from)
+            .map(|(place, token)| (place, &token.token))
+            .find(|(_, token)| !matches!(token, Token::Whitespace(_)))
+    };
+    let mut kept = Vec::with_capacity(written.len());
+    // The token before this one that is no whitespace, and the word it is when it
+    // is one that its own place does not make a name.
+    let mut before: Option<&Token> = None;
+    let mut before_word = Keyword::NoKeyword;
+    // The place of the constant of an INTERVAL written as a cast.
+    let mut cast_constant = None;
+    for (place, token) in written.iter().enumerate() {
+        let spelled = |keyword: &str| TokenWithSpan {
+            token: Token::make_keyword(keyword),
+            span: token.span,
+        };
+        let word = match &token.token {
+            Token::Whitespace(_) => {
+                kept.push(token.clone());
+                continue;
+            }
+            Token::Word(word) if word.quote_style.is_none() => Some(word),
+            _ => None,
+        };
+        let after = next(place + 1);
+        let interval = match word {
+            Some(word) if word.keyword == Keyword::INTERVAL && before != Some(&Token::Period) => {
+                qualified_interval(next, place)
+            }
+            _ => None,
+        };
+        match word {
+            // `INTERVAL (p) 'c'` is `CAST('c' AS INTERVAL (p))`, the cast PG17's grammar
+            // makes of it: the constant moves to the front, and the `)` takes its place.
+            Some(_) if let Some(QualifiedInterval::Precision(constant)) = interval => {
+                kept.push(spelled("CAST"));
+                kept.push(TokenWithSpan {
+                    token: Token::LParen,
+                    span: token.span,
+                });
+                kept.push(written[constant].clone());
+                kept.push(spelled("AS"));
+                kept.push(token.clone());
+                cast_constant = Some(constant);
+            }
+            None if cast_constant == Some(place) => kept.push(TokenWithSpan {
+                token: Token::RParen,
+                span: token.span,
+            }),
+            Some(word)
+                if word.keyword == Keyword::ALL
+                    && before_word == Keyword::LIMIT
+                    && ends_limit(after.map(|(_, token)| token)) =>
+            {
+                kept.push(spelled("NULL"));
+            }
+            Some(word)
+                if word.keyword == Keyword::GLOBAL
+                    || interval == Some(QualifiedInterval::Refused)
+                    || (word.keyword == Keyword::LOCAL
+                        && matches!(before_word, Keyword::INSERT | Keyword::INTO))
+                    || (word.keyword == Keyword::FILTER
+                        && !after.is_some_and(|(open, token)| {
+                            *token == Token::LParen
+                                && is_word(next(open + 1).map(|(_, token)| token), Keyword::WHERE)
+                        })) =>
+            {
+                // Folded here as §2.1 folds an unquoted name: an error that prints a
+                // relation's name prints it as it stands in the tree.
+                let mut name = word.clone();
+                name.value.make_ascii_lowercase();
+                name.keyword = Keyword::NoKeyword;
+                kept.push(TokenWithSpan {
+                    token: Token::Word(name),
+                    span: token.span,
+                });
+            }
+            Some(word)
+                if word.value.eq_ignore_ascii_case("ISNULL")
+                    && is_postfix(before, before_word, after.map(|(_, token)| token)) =>
+            {
+                kept.push(spelled("IS"));
+                kept.push(spelled("NULL"));
+            }
+            _ => kept.push(token.clone()),
+        }
+        before_word = match word {
+            // `x.on` is a name, and so is an UPDATE that begins no statement.
+            Some(_) if before == Some(&Token::Period) => Keyword::NoKeyword,
+            Some(word)
+                if word.keyword == Keyword::UPDATE
+                    && !matches!(before, None | Some(Token::SemiColon)) =>
+            {
+                Keyword::NoKeyword
+            }
+            Some(word) => word.keyword,
+            None => Keyword::NoKeyword,
+        };
+        before = Some(&token.token);
+    }
+    kept
+}
+
+/// An `INTERVAL` with a precision or fields between it and its constant. The pin
+/// parses them as a type, then the constant by itself, and leaves the type out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QualifiedInterval {
+    /// `INTERVAL (p) 'c'`, with the constant's place: the precision is the
+    /// input's, as in `'c'::interval(p)`.
+    Precision(usize),
+    /// `INTERVAL DAY 'c'` and every other form with fields before the constant, and
+    /// `INTERVAL (p) 'c' DAY`: 42601 on PG17. The word is left as a plain name,
+    /// for the parser to stop at what follows it.
+    Refused,
+}
+
+/// Read what follows the `INTERVAL` at `place`; `next` is the next token from a
+/// place on that is no whitespace, with its place. `None` for every other
+/// `INTERVAL`: before its constant, a type, or a name.
+fn qualified_interval<'t>(
+    next: impl Fn(usize) -> Option<(usize, &'t Token)>,
+    place: usize,
+) -> Option<QualifiedInterval> {
+    let field = |from: usize| next(from).filter(|(_, token)| is_interval_field(token));
+    let mut at = place;
+    let mut has_fields = false;
+    if let Some((first, _)) = field(at + 1) {
+        has_fields = true;
+        at = first;
+        if let Some((to, token)) = next(at + 1)
+            && is_word(Some(token), Keyword::TO)
+            && let Some((last, _)) = field(to + 1)
+        {
+            at = last;
+        }
+    }
+    let mut has_precision = false;
+    if let Some((open, Token::LParen)) = next(at + 1)
+        && let Some((number, Token::Number(..))) = next(open + 1)
+        && let Some((close, Token::RParen)) = next(number + 1)
+    {
+        has_precision = true;
+        at = close;
+    }
+    let (constant, token) = next(at + 1)?;
+    match token {
+        Token::SingleQuotedString(_)
+        | Token::EscapedStringLiteral(_)
+        | Token::UnicodeStringLiteral(_)
+        | Token::DollarQuotedString(_) => {}
+        _ => return None,
+    }
+    if has_fields || (has_precision && field(constant + 1).is_some()) {
+        Some(QualifiedInterval::Refused)
+    } else if has_precision {
+        Some(QualifiedInterval::Precision(constant))
+    } else {
+        None
+    }
+}
+
+/// Whether a token is one of the six words PG17 takes as an interval's field.
+fn is_interval_field(token: &Token) -> bool {
+    [
+        Keyword::YEAR,
+        Keyword::MONTH,
+        Keyword::DAY,
+        Keyword::HOUR,
+        Keyword::MINUTE,
+        Keyword::SECOND,
+    ]
+    .iter()
+    .any(|&keyword| is_word(Some(token), keyword))
+}
+
+/// Whether `LIMIT ALL` is whole before this token; else it is left, for the
+/// parser to refuse.
+fn ends_limit(after: Option<&Token>) -> bool {
+    match after {
+        None | Some(Token::EOF | Token::SemiColon | Token::RParen) => true,
+        Some(token) => AFTER_LIMIT
+            .iter()
+            .any(|&keyword| is_word(Some(token), keyword)),
+    }
+}
+
+/// Whether an unquoted `ISNULL` between these tokens is the postfix operator:
+/// an expression ends before it, and it is not itself a name that goes on (a
+/// call, an argument's name, a qualified name, or a type before its constant).
+fn is_postfix(before: Option<&Token>, before_word: Keyword, after: Option<&Token>) -> bool {
+    if let Some(
+        Token::LParen
+        | Token::RArrow
+        | Token::Assignment
+        | Token::Period
+        | Token::SingleQuotedString(_),
+    ) = after
+    {
+        return false;
+    }
+    match before {
+        None | Some(Token::Period | Token::LParen | Token::Comma | Token::SemiColon) => false,
+        Some(Token::Word(_)) => !BEFORE_EXPRESSION.contains(&before_word),
+        // `::` is one of the depth rule's operator tokens.
+        Some(token) => kind(token) != Kind::Operator,
     }
 }
 

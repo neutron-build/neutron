@@ -125,3 +125,52 @@ fn t_bind_resolve() {
         vec![(nucleus_sql::CastMethod::Function, Some("int8".to_owned()))]
     );
 }
+
+/// `t_resolve_unknown_right`: an unknown argument that is not the first (card
+/// C-2o, D-6; PG 17.11, observed): §3.5's step e keeps each category with its
+/// position, and a position of several categories goes on to step f.
+#[test]
+fn t_resolve_unknown_right() {
+    let c = MemCatalog::new();
+    const BOOLEAN: &[(&str, &str)] = &[("?column?", "boolean")];
+    const JSONB: &[(&str, &str)] = &[("?column?", "jsonb")];
+    const TIME: &[(&str, &str)] = &[("?column?", "time without time zone")];
+    const DATE_PLUS: Expect = Expect::Err(
+        "42725",
+        "operator is not unique: date + unknown",
+        "",
+        AMBIGUOUS_OPERATOR,
+    );
+    let cases: &[(&str, Expect)] = &[
+        ("SELECT v >= 'a' FROM tv", Expect::Params(BOOLEAN, &[])),
+        ("SELECT v <= 'a' FROM tv", Expect::Params(BOOLEAN, &[])),
+        (
+            "SELECT v BETWEEN 'a' AND 'b' FROM tv",
+            Expect::Params(BOOLEAN, &[]),
+        ),
+        ("SELECT v >= NULL FROM tv", Expect::Params(BOOLEAN, &[])),
+        ("SELECT v >= $1 FROM tv", Expect::Params(BOOLEAN, &[25])),
+        // An unknown first argument, whose place in the list is its position.
+        ("SELECT 'a' >= v FROM tv", Expect::Params(BOOLEAN, &[])),
+        (
+            "SELECT v NOT BETWEEN 'a' AND 'b' FROM tv",
+            Expect::Params(BOOLEAN, &[]),
+        ),
+        ("SELECT NULL::jsonb - 'a'", Expect::Params(JSONB, &[])),
+        ("SELECT NULL::jsonb -> 'a'", Expect::Params(JSONB, &[])),
+        ("SELECT NULL::jsonb - $1", Expect::Params(JSONB, &[25])),
+        ("SELECT NULL::jsonb -> $1", Expect::Params(JSONB, &[25])),
+        // Several categories and none is string: step f finds the one operator
+        // that takes the known argument's type on both sides.
+        ("SELECT time '10:00' + '1'", Expect::Params(TIME, &[])),
+        ("SELECT '1' + time '10:00'", Expect::Params(TIME, &[])),
+        ("SELECT time '10:00' + NULL", Expect::Params(TIME, &[])),
+        ("SELECT time '10:00' + $1", Expect::Params(TIME, &[1186])),
+        ("SELECT date '2020-01-01' + '1'", DATE_PLUS),
+        ("SELECT date '2020-01-01' + $1", DATE_PLUS),
+    ];
+    assert_eq!(cases.len(), 17);
+    for (sql, expected) in cases {
+        run(&c, "postgres", DEFAULT_PATH, sql, *expected);
+    }
+}
