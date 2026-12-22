@@ -5,7 +5,8 @@
 //! call; nothing outside the slice is accepted and ignored. Every `match` on
 //! a `sqlparser::ast` type is exhaustive and has no `_` arm, so a variant is
 //! classified where it is met and the compiler asks again when the pin
-//! moves. No message formats a parse-tree value (B7): a refused form is
+//! moves; the one exception is `OnInsert`, which the pin marks
+//! `#[non_exhaustive]`, and its `_` arm refuses. No message formats a parse-tree value (B7): a refused form is
 //! named by the keyword tables of this module. Expression chains are walked
 //! by iteration (B6); query nesting bounds the recursion into subqueries.
 

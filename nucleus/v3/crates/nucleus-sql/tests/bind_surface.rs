@@ -3789,6 +3789,230 @@ fn t_parse_words() {
     ] {
         run(&c, "postgres", DEFAULT_PATH, sql, expected);
     }
+    // GLOBAL is a name, wherever it stands. After a table it is the alias, which hides
+    // the table's own name: `t.a` below is the outer row's, of query level 0.
+    for (sql, level) in [
+        (
+            "DELETE FROM t WHERE EXISTS (SELECT 1 FROM t global WHERE t.a = 1)",
+            0,
+        ),
+        (
+            "UPDATE t SET b = 'z' WHERE EXISTS (SELECT 1 FROM t global WHERE t.a = 1)",
+            0,
+        ),
+        (
+            "DELETE FROM t WHERE EXISTS (SELECT 1 FROM t WHERE t.a = 1)",
+            1,
+        ),
+    ] {
+        let bound = support::bind(&c, "postgres", DEFAULT_PATH, sql).expect(sql);
+        let exists = bound.where_clause.as_ref().expect(sql);
+        let nucleus_sql::SetExpr::Select(inner) = &exists.subqueries[0].query.body else {
+            panic!("{sql}: not one SELECT");
+        };
+        let column = &inner.where_clause.as_ref().expect(sql).args[0];
+        assert!(
+            matches!(column.head, nucleus_sql::Head::Column { attno: 1, .. }),
+            "{sql}: {column:?}"
+        );
+        assert_eq!(column.var_level, level, "{sql}");
+    }
+    for (sql, table) in [
+        ("DELETE FROM t USING u GLOBAL WHERE u.a = t.a", "u"),
+        ("SELECT t.a FROM t GLOBAL", "t"),
+        ("DELETE FROM t GLOBAL WHERE t.a = 1", "t"),
+        ("UPDATE t GLOBAL SET a = 1 WHERE t.a = 1", "t"),
+    ] {
+        let error = support::bind(&c, "postgres", DEFAULT_PATH, sql).expect_err(sql);
+        let (code, message, _, hint) = support::parts(&error);
+        assert_eq!(code, "42P01", "{sql}");
+        assert_eq!(
+            message,
+            format!("invalid reference to FROM-clause entry for table \"{table}\""),
+            "{sql}"
+        );
+        assert_eq!(
+            hint.as_deref(),
+            Some("Perhaps you meant to reference the table alias \"global\"."),
+            "{sql}"
+        );
+    }
+    for (sql, expected) in [
+        (
+            "SELECT global.a FROM t GLOBAL",
+            Expect::Outputs(&[("a", "integer")]),
+        ),
+        (
+            "SELECT \"global\".a FROM t Global",
+            Expect::Outputs(&[("a", "integer")]),
+        ),
+        (
+            "SELECT global.a FROM t GLOBAL JOIN u ON true",
+            Expect::Outputs(&[("a", "integer")]),
+        ),
+        (
+            "SELECT 1 FROM t LEFT JOIN u GLOBAL ON t.a = global.a",
+            Expect::Outputs(&[("?column?", "integer")]),
+        ),
+        (
+            "SELECT 1 FROM t CROSS JOIN u GLOBAL CROSS JOIN t x",
+            Expect::Outputs(&[("?column?", "integer")]),
+        ),
+        (
+            "SELECT a GLOBAL FROM t",
+            Expect::Outputs(&[("global", "integer")]),
+        ),
+    ] {
+        run(&c, "postgres", DEFAULT_PATH, sql, expected);
+    }
+    // 42601 with the parser's own text: GLOBAL after an alias, and the fields between
+    // INTERVAL and its constant, or after the constant that has a precision before it.
+    for sql in [
+        "DELETE FROM t x GLOBAL WHERE a = 1",
+        "UPDATE t x GLOBAL SET a = 1",
+        "SELECT a FROM t x GLOBAL JOIN u ON true",
+        "SELECT INTERVAL DAY '1'",
+        "SELECT INTERVAL YEAR '1'",
+        "SELECT INTERVAL MONTH '1'",
+        "SELECT INTERVAL HOUR '1'",
+        "SELECT INTERVAL MINUTE '1'",
+        "SELECT INTERVAL SECOND '1'",
+        "SELECT INTERVAL YEAR TO MONTH '1'",
+        "SELECT INTERVAL DAY TO HOUR '1'",
+        "SELECT INTERVAL DAY TO MINUTE '1'",
+        "SELECT INTERVAL DAY TO SECOND '1'",
+        "SELECT INTERVAL HOUR TO MINUTE '1'",
+        "SELECT INTERVAL HOUR TO SECOND '1'",
+        "SELECT INTERVAL MINUTE TO SECOND '1'",
+        "SELECT INTERVAL DAY (2) '1'",
+        "SELECT INTERVAL SECOND (2) '1.234'",
+        "SELECT INTERVAL DAY TO SECOND (2) '1'",
+        "SELECT INTERVAL /* x */ DAY /* x */ TO /* x */ HOUR /* x */ '1'",
+        "SELECT INTERVAL DAY '1' DAY",
+        "SELECT INTERVAL DAY E'1'",
+        "SELECT INTERVAL DAY (0) $$1$$",
+        "DELETE FROM t WHERE INTERVAL DAY '1' > INTERVAL '0'",
+        "SELECT INTERVAL (0) '1' DAY",
+        "SELECT INTERVAL (0) '1' SECOND",
+        "SELECT INTERVAL (0) '1' (3)",
+        "SELECT INTERVAL (0) '1' '2'",
+        "SELECT a::INTERVAL (0) '1' FROM t",
+        "SELECT 1 AS INTERVAL (0) '1'",
+        "SELECT 1 FROM interval (0) '1'",
+    ] {
+        let error = support::bind(&c, "postgres", DEFAULT_PATH, sql).expect_err(sql);
+        assert_eq!(support::parts(&error).0, "42601", "{sql}");
+    }
+    // A precision between INTERVAL and its constant is the input's: the tree is that of
+    // the cast, and not that of the constant without it.
+    let tree = |sql: &str| {
+        let bound = support::bind(&c, "postgres", DEFAULT_PATH, sql).expect(sql);
+        format!("{:?} {:?}", bound.query, bound.where_clause)
+    };
+    for (written, cast, without) in [
+        (
+            "SELECT INTERVAL (0) '0.4 seconds'",
+            "SELECT '0.4 seconds'::interval(0)",
+            "SELECT INTERVAL '0.4 seconds'",
+        ),
+        (
+            "SELECT interval /* x */ ( 0 ) /* x */ '0.4 seconds'",
+            "SELECT CAST('0.4 seconds' AS interval(0))",
+            "SELECT INTERVAL '0.4 seconds'",
+        ),
+        (
+            "DELETE FROM t WHERE INTERVAL (0) '0.4 seconds' > INTERVAL '0'",
+            "DELETE FROM t WHERE '0.4 seconds'::interval(0) > INTERVAL '0'",
+            "DELETE FROM t WHERE INTERVAL '0.4 seconds' > INTERVAL '0'",
+        ),
+        (
+            "SELECT INTERVAL (0) '1' + INTERVAL (1) '2'",
+            "SELECT '1'::interval(0) + '2'::interval(1)",
+            "SELECT INTERVAL '1' + INTERVAL '2'",
+        ),
+    ] {
+        assert_eq!(tree(written), tree(cast), "{written}");
+        assert_ne!(tree(written), tree(without), "{written}");
+    }
+    for (sql, expected) in [
+        (
+            "SELECT INTERVAL (0) '0.4 seconds'",
+            Expect::Outputs(&[("interval", "interval(0)")]),
+        ),
+        (
+            "SELECT INTERVAL (0) '0.4 seconds' \"day\"",
+            Expect::Outputs(&[("day", "interval(0)")]),
+        ),
+        (
+            "SELECT INTERVAL (99) '1'",
+            Expect::Outputs(&[("interval", "interval(6)")]),
+        ),
+        (
+            "SELECT INTERVAL (0) '1' ISNULL",
+            Expect::Outputs(&[("?column?", "boolean")]),
+        ),
+        (
+            "SELECT INTERVAL (0) '1' FROM t GROUP BY '1'::interval(0)",
+            Expect::Outputs(&[("interval", "interval(0)")]),
+        ),
+        // A cast, and a column, an alias or a function named interval.
+        (
+            "SELECT CAST('0.4 seconds' AS interval(0))",
+            Expect::Outputs(&[("interval", "interval(0)")]),
+        ),
+        (
+            "SELECT '0.4 seconds'::interval(0)",
+            Expect::Outputs(&[("interval", "interval(0)")]),
+        ),
+        (
+            "SELECT x.interval, 'a' FROM (SELECT 1 AS interval) x",
+            Expect::Outputs(&[("interval", "integer"), ("?column?", "text")]),
+        ),
+        (
+            "SELECT interval, '1' FROM (SELECT 1 AS interval) x",
+            Expect::Outputs(&[("interval", "integer"), ("?column?", "text")]),
+        ),
+        (
+            "SELECT a interval FROM t",
+            Expect::Outputs(&[("interval", "integer")]),
+        ),
+        (
+            "SELECT interval.a FROM t interval",
+            Expect::Outputs(&[("a", "integer")]),
+        ),
+        (
+            "SELECT \"interval\" ('1')",
+            Expect::Outputs(&[("interval", "interval")]),
+        ),
+    ] {
+        run(&c, "postgres", DEFAULT_PATH, sql, expected);
+    }
+    let bound = support::bind(&c, "postgres", DEFAULT_PATH, "SELECT INTERVAL (99) '1'").unwrap();
+    assert_eq!(bound.notices.len(), 1);
+    assert_eq!(
+        bound.notices[0].message,
+        "INTERVAL(99) precision reduced to maximum allowed, 6"
+    );
+    // A constant the slice refuses is refused with the precision before it.
+    all_fail(
+        &c,
+        (
+            "0A000",
+            "not supported yet: escape string constants".to_owned(),
+        ),
+        &["SELECT INTERVAL (0) E'0.4 seconds'"],
+    );
+    // After a period the word is a name: the parser stops at the constant.
+    let error = support::bind(
+        &c,
+        "postgres",
+        DEFAULT_PATH,
+        "SELECT pg_catalog.interval (0) '1'",
+    )
+    .expect_err("a qualified interval");
+    let (code, message, _, _) = support::parts(&error);
+    assert_eq!(code, "42601");
+    assert!(message.contains("found: '1'"), "{message}");
     // A postfix ISNULL is IS NULL.
     for (sql, expected) in [
         (

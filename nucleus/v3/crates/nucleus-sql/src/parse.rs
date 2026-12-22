@@ -465,13 +465,15 @@ const AFTER_LIMIT: &[Keyword] = &[
 
 /// The tokens with the words the pin reads and leaves out of its tree written
 /// so that it keeps or refuses them (card C-2o, D-3): the `ALL` of a whole
-/// `LIMIT ALL` is `NULL`, as PG17's grammar makes it a null constant; `LOCAL`
-/// after `INSERT` or `INTO`, and a `FILTER` that `(` and `WHERE` do not
-/// follow, are plain names; and a postfix `ISNULL`, which the pin takes for an
-/// alias, is `IS NULL`. Only unquoted words change, in any case; whitespace and
-/// comments are skipped between neighbours, and a word after a period is a
-/// name whatever it spells. One pass: each run of whitespace is read again at
-/// most twice.
+/// `LIMIT ALL` is `NULL`, as PG17's grammar makes it a null constant; `GLOBAL`,
+/// `LOCAL` after `INSERT` or `INTO`, and a `FILTER` that `(` and `WHERE` do not
+/// follow, are plain names; a postfix `ISNULL`, which the pin takes for an
+/// alias, is `IS NULL`; and an `INTERVAL` whose constant stands after a
+/// precision or after fields, which the pin reads as a type and drops, is a cast
+/// or a plain name ([`qualified_interval`]). Only unquoted words change, in any
+/// case; whitespace and comments are skipped between neighbours, and a word
+/// after a period is a name whatever it spells. One pass: each run of
+/// whitespace is read again a fixed number of times at most.
 fn keep_words(written: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
     // The next token from `from` on that is no whitespace, with its place.
     let next = |from: usize| {
@@ -487,6 +489,8 @@ fn keep_words(written: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
     // is one that its own place does not make a name.
     let mut before: Option<&Token> = None;
     let mut before_word = Keyword::NoKeyword;
+    // The place of the constant of an INTERVAL written as a cast.
+    let mut cast_constant = None;
     for (place, token) in written.iter().enumerate() {
         let spelled = |keyword: &str| TokenWithSpan {
             token: Token::make_keyword(keyword),
@@ -501,7 +505,30 @@ fn keep_words(written: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
             _ => None,
         };
         let after = next(place + 1);
+        let interval = match word {
+            Some(word) if word.keyword == Keyword::INTERVAL && before != Some(&Token::Period) => {
+                qualified_interval(next, place)
+            }
+            _ => None,
+        };
         match word {
+            // `INTERVAL (p) 'c'` is `CAST('c' AS INTERVAL (p))`, the cast PG17's grammar
+            // makes of it: the constant moves to the front, and the `)` takes its place.
+            Some(_) if let Some(QualifiedInterval::Precision(constant)) = interval => {
+                kept.push(spelled("CAST"));
+                kept.push(TokenWithSpan {
+                    token: Token::LParen,
+                    span: token.span,
+                });
+                kept.push(written[constant].clone());
+                kept.push(spelled("AS"));
+                kept.push(token.clone());
+                cast_constant = Some(constant);
+            }
+            None if cast_constant == Some(place) => kept.push(TokenWithSpan {
+                token: Token::RParen,
+                span: token.span,
+            }),
             Some(word)
                 if word.keyword == Keyword::ALL
                     && before_word == Keyword::LIMIT
@@ -510,8 +537,10 @@ fn keep_words(written: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
                 kept.push(spelled("NULL"));
             }
             Some(word)
-                if (word.keyword == Keyword::LOCAL
-                    && matches!(before_word, Keyword::INSERT | Keyword::INTO))
+                if word.keyword == Keyword::GLOBAL
+                    || interval == Some(QualifiedInterval::Refused)
+                    || (word.keyword == Keyword::LOCAL
+                        && matches!(before_word, Keyword::INSERT | Keyword::INTO))
                     || (word.keyword == Keyword::FILTER
                         && !after.is_some_and(|(open, token)| {
                             *token == Token::LParen
@@ -552,6 +581,78 @@ fn keep_words(written: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
         before = Some(&token.token);
     }
     kept
+}
+
+/// An `INTERVAL` with a precision or fields between it and its constant. The pin
+/// parses them as a type, then the constant by itself, and leaves the type out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QualifiedInterval {
+    /// `INTERVAL (p) 'c'`, with the constant's place: the precision is the
+    /// input's, as in `'c'::interval(p)`.
+    Precision(usize),
+    /// `INTERVAL DAY 'c'` and every other form with fields before the constant, and
+    /// `INTERVAL (p) 'c' DAY`: 42601 on PG17. The word is left as a plain name,
+    /// for the parser to stop at what follows it.
+    Refused,
+}
+
+/// Read what follows the `INTERVAL` at `place`; `next` is the next token from a
+/// place on that is no whitespace, with its place. `None` for every other
+/// `INTERVAL`: before its constant, a type, or a name.
+fn qualified_interval<'t>(
+    next: impl Fn(usize) -> Option<(usize, &'t Token)>,
+    place: usize,
+) -> Option<QualifiedInterval> {
+    let field = |from: usize| next(from).filter(|(_, token)| is_interval_field(token));
+    let mut at = place;
+    let mut has_fields = false;
+    if let Some((first, _)) = field(at + 1) {
+        has_fields = true;
+        at = first;
+        if let Some((to, token)) = next(at + 1)
+            && is_word(Some(token), Keyword::TO)
+            && let Some((last, _)) = field(to + 1)
+        {
+            at = last;
+        }
+    }
+    let mut has_precision = false;
+    if let Some((open, Token::LParen)) = next(at + 1)
+        && let Some((number, Token::Number(..))) = next(open + 1)
+        && let Some((close, Token::RParen)) = next(number + 1)
+    {
+        has_precision = true;
+        at = close;
+    }
+    let (constant, token) = next(at + 1)?;
+    match token {
+        Token::SingleQuotedString(_)
+        | Token::EscapedStringLiteral(_)
+        | Token::UnicodeStringLiteral(_)
+        | Token::DollarQuotedString(_) => {}
+        _ => return None,
+    }
+    if has_fields || (has_precision && field(constant + 1).is_some()) {
+        Some(QualifiedInterval::Refused)
+    } else if has_precision {
+        Some(QualifiedInterval::Precision(constant))
+    } else {
+        None
+    }
+}
+
+/// Whether a token is one of the six words PG17 takes as an interval's field.
+fn is_interval_field(token: &Token) -> bool {
+    [
+        Keyword::YEAR,
+        Keyword::MONTH,
+        Keyword::DAY,
+        Keyword::HOUR,
+        Keyword::MINUTE,
+        Keyword::SECOND,
+    ]
+    .iter()
+    .any(|&keyword| is_word(Some(token), keyword))
 }
 
 /// Whether `LIMIT ALL` is whole before this token; else it is left, for the
