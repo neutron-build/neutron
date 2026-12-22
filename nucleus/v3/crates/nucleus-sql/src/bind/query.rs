@@ -39,9 +39,9 @@ use crate::catalog::{PgType, RelationKind};
 use crate::error::BindError;
 use crate::statement::{
     BoundQuery, BoundSelect, BoundValues, CastHead, CastMethod, Clause, CoercionContext, Expr,
-    FromItem, GroupKey, Head, Join, JoinKind, LockMark, LockMode, NonBlock, OrderKey, OutputColumn,
-    RowLock, Rte, RteColumn, RteKind, SelectItem as BoundItem, SetExpr, SetOp, SortKey,
-    UsingColumn, UsingCopy,
+    FromItem, GroupKey, Head, Join, JoinKind, LockMark, LockMode, NonBlock, Numbered, OrderKey,
+    OutputColumn, RowLock, Rte, RteColumn, RteKind, SelectItem as BoundItem, SetExpr, SetOp,
+    SortKey, UsingColumn, UsingCopy,
 };
 use crate::types;
 
@@ -769,6 +769,7 @@ impl Binder<'_> {
                         desc: is_desc(item),
                         nulls_first: item.options.nulls_first,
                         output: None,
+                        numbered: Numbered::default(),
                     });
                 }
             }
@@ -797,6 +798,7 @@ impl Binder<'_> {
             desc: is_desc(item),
             nulls_first: item.options.nulls_first,
             output: usize::try_from(position - 1).ok(),
+            numbered: Numbered::default(),
         })
     }
 
@@ -1332,6 +1334,7 @@ impl Binder<'_> {
                     desc: is_desc(item),
                     nulls_first: item.options.nulls_first,
                     output: None,
+                    numbered: Numbered::default(),
                 });
             }
         }
@@ -1451,6 +1454,7 @@ impl Binder<'_> {
         Ok(BoundSelect {
             from,
             where_clause,
+            group_numbers: vec![Numbered::default(); group_by.len()],
             group_by,
             group_columns,
             having,

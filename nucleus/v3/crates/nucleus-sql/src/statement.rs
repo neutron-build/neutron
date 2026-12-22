@@ -38,6 +38,7 @@
 //! ([`Head::Operand`]; card C-2m).
 
 use std::collections::BTreeMap;
+use std::sync::OnceLock;
 
 use crate::catalog::{CatalogId, PgType, RelationKind, SchemaId};
 use crate::error::Notice;
@@ -744,13 +745,13 @@ impl Expr {
 /// into a query only, so the nesting of queries bounds it. What is cheap comes first,
 /// since a level's keys are crossed with its items.
 ///
-/// No two nodes are compared twice in one comparison, whatever fails (verdict C-2s,
-/// R2). A node of the one side meets a node of the other below one pair of their
-/// parents only, and [`Pairs::clause`] meets no two keys again. Two nodes of one side
-/// meet below the two siblings, keys or output columns of one query, that hold them,
-/// and those are compared once ([`Pairs::siblings`]). Were either done again at each
-/// level, the time would grow as a power of the depth. An operand that is read again
-/// meets another node each time.
+/// No two nodes are compared twice, whatever fails (verdict C-2s, R2). A node of the
+/// one side meets a node of the other below one pair of their parents only, and
+/// [`Pairs::clause`] meets no two keys again. Two nodes of one side meet below the two
+/// siblings, keys or output columns of one query, that hold them, and those are
+/// compared once in the statement, as a key's [`Numbered`] is kept with the key. Were
+/// either done again at each level, the time would grow as a power of the depth. An
+/// operand that is read again meets another node each time.
 struct Pairs<'t> {
     /// The range table.
     table: &'t [Rte],
@@ -758,9 +759,6 @@ struct Pairs<'t> {
     to: BTreeMap<usize, usize>,
     /// The same map read backwards, so that it is one to one.
     from: BTreeMap<usize, usize>,
-    /// What [`Pairs::siblings`] found, by the two nodes, which are borrowed for as long
-    /// as this lives. Only looked up, so no answer depends on an address.
-    siblings: BTreeMap<(*const Expr, *const Expr), bool>,
 }
 
 /// A query as PG17's one Query has it: the body in its parentheses, and the clauses
@@ -783,8 +781,41 @@ enum KeyOf<'q> {
     Expr(&'q Expr),
 }
 
-/// A key: what it is, DESC and NULLS FIRST, both false for GROUP BY's.
-type Key<'q> = (KeyOf<'q>, bool, bool);
+/// A key of one query.
+#[derive(Clone, Copy)]
+struct Key<'q> {
+    of: KeyOf<'q>,
+    /// DESC and NULLS FIRST, both false for GROUP BY's.
+    sorted: (bool, bool),
+    numbered: &'q Numbered,
+}
+
+/// What PG17's number of a key says, found when a comparison first asks for it and kept
+/// with the key: a level's keys are crossed with its items, and each pair would find it
+/// again (card C-2s, D-9; verdict C-2s, R2). It follows from the key's own query, which
+/// nothing changes once an expression holds it, so it is no part of the tree: any two
+/// are equal, and all print alike.
+#[derive(Clone, Default)]
+pub(crate) struct Numbered {
+    /// The output column the key is.
+    output: OnceLock<Option<usize>>,
+    /// Whether an earlier key of its clause has its number.
+    repeats: OnceLock<bool>,
+}
+
+impl PartialEq for Numbered {
+    fn eq(&self, _: &Numbered) -> bool {
+        true
+    }
+}
+
+impl Eq for Numbered {}
+
+impl std::fmt::Debug for Numbered {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Numbered")
+    }
+}
 
 /// The keys of one query.
 struct Keys<'q> {
@@ -878,19 +909,31 @@ impl<'q> Whole<'q> {
                 },
             };
             // NULLS FIRST is DESC's default, NULLS LAST is ASC's.
-            (of, key.desc, key.nulls_first.unwrap_or(key.desc))
+            Key {
+                of,
+                sorted: (key.desc, key.nulls_first.unwrap_or(key.desc)),
+                numbered: &key.numbered,
+            }
         });
-        let group = select.map_or(&[][..], |select| &select.group_by);
+        let group = select.map_or((&[][..], &[][..]), |select| {
+            (&select.group_by[..], &select.group_numbers[..])
+        });
         Keys {
             outputs: select.map_or_else(Vec::new, |select| {
                 select.select_list.iter().map(|item| &item.expr).collect()
             }),
             order: order.collect(),
             group: group
+                .0
                 .iter()
-                .map(|key| match key {
-                    GroupKey::SelectItem { item, .. } => (KeyOf::Output(*item), false, false),
-                    GroupKey::Expr(expr) => (KeyOf::Expr(expr), false, false),
+                .zip(group.1)
+                .map(|(key, numbered)| Key {
+                    of: match key {
+                        GroupKey::SelectItem { item, .. } => KeyOf::Output(*item),
+                        GroupKey::Expr(expr) => KeyOf::Expr(expr),
+                    },
+                    sorted: (false, false),
+                    numbered,
                 })
                 .collect(),
         }
@@ -917,7 +960,6 @@ impl<'t> Pairs<'t> {
             table,
             to: BTreeMap::new(),
             from: BTreeMap::new(),
-            siblings: BTreeMap::new(),
         }
     }
 
@@ -1181,12 +1223,12 @@ impl<'t> Pairs<'t> {
             let (x, y) = (a.get(i), b.get(j));
             let (alike, sorted_alike) = match (x, y) {
                 (Some(x), Some(y)) => {
-                    let alike = match (x.0, y.0) {
+                    let alike = match (x.of, y.of) {
                         (KeyOf::Output(x), KeyOf::Output(y)) => x == y,
                         (KeyOf::Expr(x), KeyOf::Expr(y)) => self.expr(x, y),
                         _ => false,
                     };
-                    (alike, (x.1, x.2) == (y.1, y.2))
+                    (alike, x.sorted == y.sorted)
                 }
                 (None, None) => return true,
                 _ => (false, false),
@@ -1196,19 +1238,19 @@ impl<'t> Pairs<'t> {
                 continue;
             }
             // How a key that is dropped sorts does not matter.
-            if x.is_some_and(|x| self.repeats(a_outputs, a.get(..i), x.0)) {
+            if x.is_some_and(|x| self.repeats(a_outputs, a.get(..i), x)) {
                 i += 1;
                 continue;
             }
-            if y.is_some_and(|y| self.repeats(b_outputs, b.get(..j), y.0)) {
+            if y.is_some_and(|y| self.repeats(b_outputs, b.get(..j), y)) {
                 j += 1;
                 continue;
             }
             let (Some(x), Some(y)) = (x, y) else {
                 return false;
             };
-            let output = self.output(a_outputs, x.0);
-            if !sorted_alike || output.is_none() || output != self.output(b_outputs, y.0) {
+            let output = self.output(a_outputs, x);
+            if !sorted_alike || output.is_none() || output != self.output(b_outputs, y) {
                 return false;
             }
             (i, j) = (i + 1, j + 1);
@@ -1216,52 +1258,38 @@ impl<'t> Pairs<'t> {
     }
 
     /// The output column a key is: the first one equal to it.
-    fn output(&mut self, outputs: &[&'t Expr], key: KeyOf<'t>) -> Option<usize> {
-        match key {
-            KeyOf::Output(output) => Some(output),
-            KeyOf::Expr(key) => outputs
+    fn output(&mut self, outputs: &[&'t Expr], key: &Key<'t>) -> Option<usize> {
+        let of = match key.of {
+            KeyOf::Output(output) => return Some(output),
+            KeyOf::Expr(of) => of,
+        };
+        *key.numbered.output.get_or_init(|| {
+            outputs
                 .iter()
-                .position(|output| self.siblings(as_sorted(output, key.ty), key)),
-        }
+                .position(|output| self.siblings(as_sorted(output, of.ty), of))
+        })
     }
 
     /// Whether a key has the number of one of those `before` it in its clause.
-    fn repeats(
-        &mut self,
-        outputs: &[&'t Expr],
-        before: Option<&[Key<'t>]>,
-        key: KeyOf<'t>,
-    ) -> bool {
-        let output = self.output(outputs, key);
-        before.unwrap_or_default().iter().any(|(earlier, _, _)| {
-            match (output, *earlier, key) {
-                (Some(output), KeyOf::Output(earlier), _) => output == earlier,
-                (Some(output), KeyOf::Expr(earlier), _) => {
-                    // That column first: most keys are not equal to it.
-                    outputs
-                        .get(output)
-                        .is_some_and(|it| self.siblings(as_sorted(it, earlier.ty), earlier))
-                        && self.output(outputs, KeyOf::Expr(earlier)) == Some(output)
-                }
-                (None, KeyOf::Expr(earlier), KeyOf::Expr(key)) => self.siblings(earlier, key),
-                (None, _, _) => false,
-            }
+    fn repeats(&mut self, outputs: &[&'t Expr], before: Option<&[Key<'t>]>, key: &Key<'t>) -> bool {
+        *key.numbered.repeats.get_or_init(|| {
+            let output = self.output(outputs, key);
+            before
+                .unwrap_or_default()
+                .iter()
+                .any(|earlier| match (output, earlier.of, key.of) {
+                    (Some(_), _, _) => self.output(outputs, earlier) == output,
+                    (None, KeyOf::Expr(earlier), KeyOf::Expr(key)) => self.siblings(earlier, key),
+                    (None, _, _) => false,
+                })
         })
     }
 
     /// Whether two expressions of one query, output columns or keys, are the same:
-    /// compared once, and by themselves, since the entries of a query around both keep
-    /// their numbers here.
+    /// compared by themselves, since the entries of a query around both keep their
+    /// numbers here.
     fn siblings(&mut self, a: &'t Expr, b: &'t Expr) -> bool {
-        let nodes = (std::ptr::from_ref(a), std::ptr::from_ref(b));
-        if let Some(same) = self.siblings.get(&nodes) {
-            return *same;
-        }
-        let outside = (std::mem::take(&mut self.to), std::mem::take(&mut self.from));
-        let same = self.expr(a, b);
-        (self.to, self.from) = outside;
-        self.siblings.insert(nodes, same);
-        same
+        Pairs::new(self.table).expr(a, b)
     }
 }
 
@@ -1362,6 +1390,8 @@ pub struct SortKey {
     /// when it was written as a position or a name: two outputs may share a name. Read
     /// by the comparison of two subqueries alone (card C-2s, D-9).
     pub(crate) output: Option<usize>,
+    /// What the comparison of two subqueries found of the key (card C-2s, D-9).
+    pub(crate) numbered: Numbered,
 }
 
 /// What one ORDER BY item sorts by (§2.6; card C-2m).
@@ -1509,6 +1539,8 @@ pub struct BoundSelect {
     /// The GROUP BY items (§2.6): a select item's expression as a reference
     /// to that item, any other as an expression ([`GroupKey`]).
     pub group_by: Vec<GroupKey>,
+    /// What the comparison of two subqueries found of each of these (card C-2s, D-9).
+    pub(crate) group_numbers: Vec<Numbered>,
     /// The entry and attribute number of each group key's expression that is
     /// a column reference, as its `Head::Column` carries them: a plain
     /// column's, or a reference to a join's merged column's (card C-2k, D-1;

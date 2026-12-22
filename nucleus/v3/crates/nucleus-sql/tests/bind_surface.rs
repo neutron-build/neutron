@@ -6455,4 +6455,18 @@ fn twice_deep() {
         tower
     };
     refused(tower("(SELECT 1)"), tower("(SELECT 2)"));
+    // A key's number is found once, not at each pair of an item and a group key: here
+    // each item holds 150 keys that repeat others, which no group key does.
+    let keys: Vec<String> = (0..150).map(|i| format!("a + {i}")).collect();
+    let keys = keys.join(", ");
+    let item = |i: usize| format!("(SELECT 1 FROM u ORDER BY {keys}, {keys}, a + {i})");
+    let key = |i: usize| format!("(SELECT 1 FROM u ORDER BY {keys}, a + {i})");
+    let items: Vec<String> = (200..240).map(item).collect();
+    let group: Vec<String> = (240..280).map(key).collect();
+    let sql = format!(
+        "SELECT {} FROM t GROUP BY {}",
+        items.join(", "),
+        group.join(", ")
+    );
+    assert!(bind(&sql).is_ok(), "repeated keys");
 }
