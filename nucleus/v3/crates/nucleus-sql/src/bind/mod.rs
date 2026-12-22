@@ -31,7 +31,10 @@ use sqlparser::ast::{ObjectName, Statement};
 
 use crate::catalog::{Catalog, PgType, SchemaId, TypeRow};
 use crate::error::{BindError, Notice};
-use crate::statement::{BoundStatement, Clause, OutputColumn, Rte, RteColumn, RteKind};
+use crate::statement::{
+    BoundQuery, BoundStatement, Clause, ConflictAction, Expr, FromItem, GroupKey, Head, OrderKey,
+    OutputColumn, Rte, RteColumn, RteKind, SetExpr,
+};
 use crate::types;
 
 pub use name::effective_path;
@@ -301,8 +304,14 @@ pub(crate) fn not_supported(form: impl Into<String>) -> BindError {
 pub fn bind(statement: &Statement, input: &BindInput<'_>) -> Result<BoundStatement, BindError> {
     crate::surface::check(statement)?;
     let path = effective_path(input);
-    // Every type the client gave, one left unspecified (0) included.
-    let given: BTreeMap<usize, u32> = (1..).zip(input.param_types.iter().copied()).collect();
+    // Every type the client gave, one left unspecified (0) included. A type
+    // given as `unknown` is unspecified too (card C-2n, D-3).
+    let given: BTreeMap<usize, u32> = (1..)
+        .zip(input.param_types.iter().map(|&oid| match oid {
+            types::UNKNOWN => 0,
+            oid => oid,
+        }))
+        .collect();
     let binder = Binder {
         cat: input.catalog,
         input,
@@ -452,7 +461,9 @@ impl<'a> Binder<'a> {
         Ok(())
     }
 
-    /// Give a parameter its type: the first type it is coerced to (§3.3).
+    /// Give a parameter its type: the first type it is coerced to (§3.3). Its
+    /// one caller, `coerce`'s arm for a parameter, gives one only to a
+    /// parameter that has none, so no type is ever replaced (card C-2n, D-1).
     pub(crate) fn set_param_type(&mut self, index: usize, oid: u32) {
         self.param_types.insert(index, oid);
     }
@@ -750,6 +761,219 @@ impl<'a> Binder<'a> {
             Statement::RefreshMaterializedView { .. } => {
                 Err(not_supported("REFRESH MATERIALIZED VIEW"))
             }
+        }
+    }
+}
+
+/// One part of a finished statement that [`untyped_use`] has still to visit.
+enum Part<'a> {
+    /// An expression.
+    Expr(&'a Expr),
+    /// A query: a FROM subquery's, an expression's or an INSERT's source.
+    Query(&'a BoundQuery),
+    /// An operand of a set operation.
+    Body(&'a SetExpr),
+}
+
+/// The first use of a parameter that nothing gave a type while another use
+/// gave the parameter one (card C-2n, D-2; PG17 `check_parameter_resolution_walker`):
+/// its number, for the 42P08. `param_types` is each parameter's type, 0 for one
+/// never typed, whose own answer is 42P18.
+///
+/// "First" is by the order PG 17.11 names one in, where several are: of a
+/// SELECT its select list, ORDER BY's own keys, GROUP BY's own keys, the ON
+/// conditions and WHERE, HAVING, OFFSET, LIMIT, and then its FROM subqueries
+/// in the order of their range-table entries; of a set operation the query's
+/// own clauses, then its operands from left to right; of a DML statement its
+/// SET values or its one VALUES row, ON CONFLICT's SET and WHERE, RETURNING,
+/// the ON conditions and WHERE, the FROM or USING subqueries, and last an
+/// INSERT's source query. In an expression: the node, its arguments, then its
+/// subqueries. No other walk over a bound statement has this order. It is by
+/// iteration over one stack of parts, the next one last (B6).
+pub(crate) fn untyped_use(
+    statement: &BoundStatement,
+    param_types: &BTreeMap<usize, u32>,
+) -> Option<usize> {
+    let mut stack = statement_parts(statement);
+    stack.reverse();
+    while let Some(part) = stack.pop() {
+        let mut next = Vec::new();
+        match part {
+            Part::Expr(expr) => {
+                if let Head::Param { index } = expr.head
+                    && expr.ty.is_unknown()
+                    && param_types.get(&index).is_some_and(|&oid| oid != 0)
+                {
+                    return Some(index);
+                }
+                next.extend(expr.args.iter().map(Part::Expr));
+                next.extend(expr.subqueries.iter().map(|sub| Part::Query(&sub.query)));
+            }
+            Part::Query(query) => query_parts(query, &statement.range_table, &mut next),
+            Part::Body(body) => body_parts(body, &[], &statement.range_table, &mut next),
+        }
+        stack.extend(next.into_iter().rev());
+    }
+    None
+}
+
+/// The parts of a statement, in [`untyped_use`]'s order.
+fn statement_parts(statement: &BoundStatement) -> Vec<Part<'_>> {
+    let mut parts = Vec::new();
+    // An INSERT's one VALUES row is its target list, before the clauses below;
+    // any other source is a query of its own, after them.
+    let mut source = statement.query.as_ref();
+    if statement.insert.is_some()
+        && let Some(query) = source
+        && let SetExpr::Values(values) = &query.body
+        && let [row] = values.rows.as_slice()
+        && query.order_by.is_empty()
+        && query.limit.is_none()
+        && query.offset.is_none()
+    {
+        parts.extend(row.iter().map(Part::Expr));
+        source = None;
+    }
+    let mut from: &[FromItem] = &[];
+    if let Some(update) = &statement.update {
+        parts.extend(update.assignments.iter().map(|a| Part::Expr(&a.value)));
+        from = &update.from;
+    }
+    if let Some(delete) = &statement.delete {
+        from = &delete.using;
+    }
+    if let Some(insert) = &statement.insert
+        && let Some(conflict) = &insert.conflict
+        && let ConflictAction::DoUpdate {
+            assignments,
+            where_clause,
+        } = &conflict.action
+    {
+        parts.extend(assignments.iter().map(|a| Part::Expr(&a.value)));
+        parts.extend(where_clause.iter().map(Part::Expr));
+    }
+    parts.extend(
+        statement
+            .returning
+            .iter()
+            .map(|item| Part::Expr(&item.expr)),
+    );
+    push_conditions(from, statement.where_clause.as_ref(), &mut parts);
+    push_from_subqueries(from, &statement.range_table, &mut parts);
+    parts.extend(source.map(Part::Query));
+    parts
+}
+
+/// The parts of a query, in [`untyped_use`]'s order. A parenthesized query is
+/// the query it holds, whose clauses the ones written over it join.
+fn query_parts<'a>(query: &'a BoundQuery, range_table: &'a [Rte], parts: &mut Vec<Part<'a>>) {
+    let mut clauses = vec![query];
+    let mut body = &query.body;
+    while let SetExpr::Query(inner) = body {
+        clauses.push(inner);
+        body = &inner.body;
+    }
+    body_parts(body, &clauses, range_table, parts);
+}
+
+/// The parts of a body with the clauses of the queries it is the body of.
+fn body_parts<'a>(
+    body: &'a SetExpr,
+    clauses: &[&'a BoundQuery],
+    range_table: &'a [Rte],
+    parts: &mut Vec<Part<'a>>,
+) {
+    let sort_keys = |parts: &mut Vec<Part<'a>>| {
+        for query in clauses {
+            for key in &query.order_by {
+                if let OrderKey::Expr(expr) = &key.key {
+                    parts.push(Part::Expr(expr));
+                }
+            }
+        }
+    };
+    let limits = |parts: &mut Vec<Part<'a>>| {
+        parts.extend(
+            clauses
+                .iter()
+                .filter_map(|q| q.offset.as_ref())
+                .map(Part::Expr),
+        );
+        parts.extend(
+            clauses
+                .iter()
+                .filter_map(|q| q.limit.as_ref())
+                .map(Part::Expr),
+        );
+    };
+    match body {
+        SetExpr::Select(select) => {
+            parts.extend(select.select_list.iter().map(|item| Part::Expr(&item.expr)));
+            sort_keys(parts);
+            for key in &select.group_by {
+                if let GroupKey::Expr(expr) = key {
+                    parts.push(Part::Expr(expr));
+                }
+            }
+            push_conditions(&select.from, select.where_clause.as_ref(), parts);
+            parts.extend(select.having.iter().map(Part::Expr));
+            limits(parts);
+            push_from_subqueries(&select.from, range_table, parts);
+        }
+        SetExpr::SetOperation { first, rest } => {
+            sort_keys(parts);
+            limits(parts);
+            parts.push(Part::Body(first));
+            parts.extend(rest.iter().map(|step| Part::Body(&step.right)));
+        }
+        SetExpr::Values(values) => {
+            sort_keys(parts);
+            limits(parts);
+            parts.extend(values.rows.iter().flatten().map(Part::Expr));
+        }
+        // An operand that is a parenthesized query, with its own clauses.
+        SetExpr::Query(query) => parts.push(Part::Query(query)),
+    }
+}
+
+/// The ON conditions of FROM items, then WHERE. A USING or NATURAL join's
+/// comparisons hold columns alone, never a parameter.
+fn push_conditions<'a>(
+    from: &'a [FromItem],
+    where_clause: Option<&'a Expr>,
+    parts: &mut Vec<Part<'a>>,
+) {
+    for item in from {
+        parts.extend(
+            item.joins
+                .iter()
+                .filter_map(|j| j.on.as_ref())
+                .map(Part::Expr),
+        );
+    }
+    parts.extend(where_clause.map(Part::Expr));
+}
+
+/// The subqueries that are inputs of FROM items, by their range-table entries.
+fn push_from_subqueries<'a>(
+    from: &'a [FromItem],
+    range_table: &'a [Rte],
+    parts: &mut Vec<Part<'a>>,
+) {
+    let mut entries = std::collections::BTreeSet::new();
+    for item in from {
+        entries.insert(item.base);
+        for join in &item.joins {
+            if let Some(RteKind::Join { left, right, .. }) =
+                range_table.get(join.rte).map(|entry| &entry.kind)
+            {
+                entries.extend([*left, *right]);
+            }
+        }
+    }
+    for entry in entries {
+        if let Some(RteKind::Subquery { query }) = range_table.get(entry).map(|entry| &entry.kind) {
+            parts.push(Part::Query(query));
         }
     }
 }

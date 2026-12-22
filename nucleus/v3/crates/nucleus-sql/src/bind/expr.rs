@@ -301,6 +301,30 @@ fn later_use(operand: &Expr) -> Expr {
     again
 }
 
+/// The cast written directly over a chain's leaf, parentheses aside: its place
+/// in the chain and the type it names.
+fn cast_over<'a>(chain: &[Spine<'a>]) -> Option<(usize, &'a DataType)> {
+    let (at, part) = chain
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, part)| !matches!(part, Spine::Nested))?;
+    match part {
+        Spine::Cast { data_type } => Some((at, data_type)),
+        _ => None,
+    }
+}
+
+/// Whether a bound operand is the literal NULL, which nothing has typed.
+fn is_null_literal(expr: &Expr) -> bool {
+    expr.ty.is_unknown() && matches!(expr.head, Head::Const { text: None })
+}
+
+/// Whether a bound expression is a parameter still without a type.
+fn is_undetermined(expr: &Expr) -> bool {
+    expr.ty.is_unknown() && matches!(expr.head, Head::Param { .. })
+}
+
 impl Binder<'_> {
     /// Bind a parse-tree expression in the clause `clause` (the spine walk).
     pub(crate) fn bind_expr(&mut self, node: &AExpr, clause: Clause) -> Result<Expr, BindError> {
@@ -331,7 +355,13 @@ impl Binder<'_> {
             chain.push(part);
             current = tail;
         }
-        let mut bound = self.bind_leaf(current, clause)?;
+        let mut bound = match (current, cast_over(&chain)) {
+            (AExpr::Array(array), Some((at, data_type))) => {
+                chain.truncate(at);
+                self.bind_cast_array(&array.elem, data_type, clause)?
+            }
+            (leaf, _) => self.bind_leaf(leaf, clause)?,
+        };
         while let Some(part) = chain.pop() {
             bound = self.finish(bound, part, clause)?;
         }
@@ -374,11 +404,28 @@ impl Binder<'_> {
             }
             Spine::IsDistinctFrom { negated, right } => {
                 let right = self.bind_expr(right, clause)?;
-                let common = common_type(self, &[left.ty, right.ty], "IS DISTINCT FROM")?;
-                let left =
-                    coerce::coerce(self, left, common, Context::Implicit, &Failure::Implicit)?;
-                let right =
-                    coerce::coerce(self, right, common, Context::Implicit, &Failure::Implicit)?;
+                // Against the literal NULL it is a null test of the other side, and
+                // calls no function (PG17 `make_nulltest_from_distinct`; card C-2n, D-8).
+                let tested = if is_null_literal(&right) {
+                    Ok(left)
+                } else if is_null_literal(&left) {
+                    Ok(right)
+                } else {
+                    Err((left, right))
+                };
+                let (left, right) = match tested {
+                    Ok(operand) => {
+                        let test = if negated {
+                            IsTest::Null
+                        } else {
+                            IsTest::NotNull
+                        };
+                        return Ok(Expr::node(bool, Head::Is(test), vec![operand], Vec::new()));
+                    }
+                    Err(operands) => operands,
+                };
+                // Else `=` is resolved on the operands as they are: they take no
+                // common type first (card C-2n, D-8).
                 let resolved = resolve_operator(self, "=", &[left.ty.oid, right.ty.oid])?;
                 let operands = self.coerce_operands(vec![left, right], &resolved)?;
                 let head = Head::IsDistinctFrom {
@@ -875,14 +922,13 @@ impl Binder<'_> {
             Value::Null => Ok(Expr::leaf(types::unknown(), Head::Const { text: None })),
             Value::Placeholder(text) => {
                 let index = parameter_number(text)?;
-                let given = self.input.param_types.get(index - 1).copied().unwrap_or(0);
                 // Every parameter written is counted, so one never coerced is 42P18 (§3.3).
                 self.note_param(index);
-                // Undetermined so far: unknown until the first type it is coerced to (§3.3).
-                let oid = match (given, self.param_type(index)) {
-                    (given, _) if given != 0 => given,
-                    (_, resolved) if resolved != 0 => resolved,
-                    _ => types::UNKNOWN,
+                // The type given for it or, with none, the first it was coerced to; still
+                // undetermined, unknown until then (§3.3; card C-2n, D-3).
+                let oid = match self.param_type(index) {
+                    0 => types::UNKNOWN,
+                    oid => oid,
                 };
                 let ty = PgType::bare(oid);
                 Ok(Expr::leaf(ty, Head::Param { index }))
@@ -934,6 +980,58 @@ impl Binder<'_> {
         for element in elements {
             bound.push(self.bind_expr(element, clause)?);
         }
+        self.array_node(bound)
+    }
+
+    /// `ARRAY[…]::T`. Where `T` is an array type and an element is a parameter
+    /// still without a type, every element is cast to `T`'s element type, with
+    /// its typmod, and the array is a `T`: the element's first type is the
+    /// cast's, as PG17's `transformTypeCast` has it for every such cast (card
+    /// C-2n, D-8; without such an element the array takes its own type first, and
+    /// then the cast, C-2n-F1). An array of arrays is outside the slice (§3.1).
+    fn bind_cast_array(
+        &mut self,
+        elements: &[AExpr],
+        data_type: &DataType,
+        clause: Clause,
+    ) -> Result<Expr, BindError> {
+        if elements.is_empty() {
+            return Err(not_supported("ARRAY[]"));
+        }
+        let mut bound = Vec::with_capacity(elements.len());
+        for element in elements {
+            bound.push(self.bind_expr(element, clause)?);
+        }
+        let pushed = bound.iter().any(is_undetermined)
+            && !bound
+                .iter()
+                .any(|e| types::array_element(e.ty.oid).is_some());
+        if !pushed {
+            let array = self.array_node(bound)?;
+            let target = self.resolve_type(data_type)?;
+            return coerce::coerce(self, array, target, Context::Explicit, &Failure::Explicit);
+        }
+        let target = self.resolve_type(data_type)?;
+        let Some(element) = types::array_element(target.oid) else {
+            let array = self.array_node(bound)?;
+            return coerce::coerce(self, array, target, Context::Explicit, &Failure::Explicit);
+        };
+        let element = PgType::with_typmod(element, target.typmod);
+        let mut coerced = Vec::with_capacity(bound.len());
+        for value in bound {
+            coerced.push(coerce::coerce(
+                self,
+                value,
+                element,
+                Context::Explicit,
+                &Failure::Explicit,
+            )?);
+        }
+        Ok(Expr::node(target, Head::Array, coerced, Vec::new()))
+    }
+
+    /// The `ARRAY[…]` node over its elements as bound.
+    fn array_node(&mut self, bound: Vec<Expr>) -> Result<Expr, BindError> {
         let types_in: Vec<PgType> = bound.iter().map(|e| e.ty).collect();
         let common = common_type(self, &types_in, "ARRAY")?;
         let mut coerced = Vec::with_capacity(bound.len());
@@ -1024,8 +1122,12 @@ impl Binder<'_> {
         })
     }
 
-    /// CASE (§3.6): the results take one type, ELSE first; a simple CASE's
-    /// operand and WHEN values take one type, and each WHEN is `operand = value`.
+    /// CASE (§3.6): the results take one type, ELSE first. In PG17's order
+    /// (`transformCaseExpr`; card C-2n, D-7): the operand, an unknown one text at
+    /// once; each WHEN with its comparison, then its result; ELSE. Each WHEN
+    /// of a simple CASE is `operand = value`, resolved by itself on the
+    /// operand's type and the value's: the operand and the WHENs take no common
+    /// type. Each of a searched CASE is coerced to boolean.
     fn bind_case(
         &mut self,
         operand: &Option<Box<AExpr>>,
@@ -1033,60 +1135,28 @@ impl Binder<'_> {
         else_result: &Option<Box<AExpr>>,
         clause: Clause,
     ) -> Result<Expr, BindError> {
-        let mut whens = Vec::with_capacity(conditions.len());
+        // The operand is bound once and is the node's first argument, as bound;
+        // each comparison reads it (card C-2m, D-3).
+        let held = match operand {
+            None => None,
+            Some(operand) => {
+                let bound = self.bind_expr(operand, clause)?;
+                Some(self.unknown_to_text(bound)?)
+            }
+        };
+        let mut pairs = Vec::with_capacity(conditions.len());
         for when in conditions {
-            whens.push((
-                self.bind_expr(&when.condition, clause)?,
-                self.bind_expr(&when.result, clause)?,
-            ));
+            let condition = self.bind_expr(&when.condition, clause)?;
+            let condition = match &held {
+                Some(operand) => self.operator("=", vec![later_use(operand), condition])?,
+                None => coerce::to_boolean(self, condition, "CASE/WHEN")?,
+            };
+            pairs.push((condition, self.bind_expr(&when.result, clause)?));
         }
         let else_bound = match else_result {
             None => None,
             Some(expr) => Some(self.bind_expr(expr, clause)?),
         };
-        let mut args = Vec::with_capacity(2 * whens.len() + 2);
-        let mut pairs = Vec::with_capacity(whens.len());
-        // The operand as bound: the node's first argument, below.
-        let mut held = None;
-        if let Some(operand) = operand {
-            // The operand and the WHEN values take one type; the operand is bound
-            // once, and each comparison reads it (card C-2m, D-3).
-            let first = self.bind_expr(operand, clause)?;
-            let again = later_use(&first);
-            let mut inputs = vec![first.ty];
-            for (condition, _) in &whens {
-                inputs.push(condition.ty);
-            }
-            let common = common_type(self, &inputs, "CASE")?;
-            let head_type = coerce::coerce(
-                self,
-                later_use(&again),
-                common,
-                Context::Implicit,
-                &Failure::Implicit,
-            )?
-            .ty;
-            for (condition, result) in whens {
-                let value = coerce::coerce(
-                    self,
-                    condition,
-                    common,
-                    Context::Implicit,
-                    &Failure::Implicit,
-                )?;
-                let left = self.determined(later_use(&again));
-                let left =
-                    coerce::coerce(self, left, head_type, Context::Implicit, &Failure::Implicit)?;
-                let comparison = self.operator("=", vec![left, value])?;
-                pairs.push((comparison, result));
-            }
-            held = Some(self.determined(first));
-        } else {
-            for (condition, result) in whens {
-                let condition = coerce::to_boolean(self, condition, "CASE/WHEN")?;
-                pairs.push((condition, result));
-            }
-        }
         // The results: ELSE first, then the THEN results (§3.6). A CASE with
         // no ELSE has PG17's implicit `ELSE NULL`, an unknown input first
         // (`transformCaseExpr`), which counts for the type and the typmod
@@ -1100,23 +1170,22 @@ impl Binder<'_> {
         for (_, result) in &pairs {
             result_types.push(result.ty);
         }
-        let common = if result_types.is_empty() {
-            PgType::bare(types::TEXT)
-        } else {
-            common_type(self, &result_types, "CASE")?
-        };
-        if let Some(head) = held {
-            let common_in = common_type(self, &[head.ty], "CASE").unwrap_or(head.ty);
-            args.push(coerce::coerce(
+        let common = common_type(self, &result_types, "CASE")?;
+        // Coerced in that order too, which decides the fault named.
+        let else_bound = match else_bound {
+            None => None,
+            Some(expr) => Some(coerce::coerce(
                 self,
-                head,
-                common_in,
+                expr,
+                common,
                 Context::Implicit,
                 &Failure::Implicit,
-            )?);
-        }
-        for (comparison, result) in pairs {
-            args.push(comparison);
+            )?),
+        };
+        let mut args = Vec::with_capacity(2 * pairs.len() + 2);
+        args.extend(held);
+        for (condition, result) in pairs {
+            args.push(condition);
             args.push(coerce::coerce(
                 self,
                 result,
@@ -1125,15 +1194,7 @@ impl Binder<'_> {
                 &Failure::Implicit,
             )?);
         }
-        if let Some(expr) = else_bound {
-            args.push(coerce::coerce(
-                self,
-                expr,
-                common,
-                Context::Implicit,
-                &Failure::Implicit,
-            )?);
-        }
+        args.extend(else_bound);
         let head = Head::Case {
             has_operand: operand.is_some(),
             whens: conditions.len(),

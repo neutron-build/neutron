@@ -2555,6 +2555,26 @@ fn t_priv_record() {
             &[("tv", Some(&[3]), None, None, false)],
             rec(&[NUMERIC_EQ, NUMERIC, INT4EQ], &[], C_NUMERIC_INT4),
         ),
+        // Card C-2n's rows, each function revoked alone on 17.11
+        // (`~/.cache/nv3-review/C-2n-probes/out/den.out`).
+        // D-7: each WHEN is its own operator, on the operand as it is.
+        (
+            "SELECT CASE a WHEN 1 THEN 1 WHEN c THEN 2 END FROM t",
+            &[("t", Some(&[1, 3]), None, None, false)],
+            rec(&[INT4EQ, INT48EQ], &[], C_INT4_INT8),
+        ),
+        // D-8: IS DISTINCT FROM converts neither side, and is a null test, which
+        // calls nothing, against the literal NULL.
+        (
+            "SELECT a IS DISTINCT FROM c FROM t",
+            &[("t", Some(&[1, 3]), None, None, false)],
+            rec(&[INT48EQ], &[], C_INT4_INT8),
+        ),
+        (
+            "SELECT a IS DISTINCT FROM NULL FROM t",
+            &[("t", Some(&[1]), None, None, false)],
+            rec(&[], &[], &[]),
+        ),
         // The closure (rule k; `s4h` X, SWV; `s4i` R1–R4, O8; `s4j` J).
         (
             "SELECT 1 FROM tv WHERE i = 1",

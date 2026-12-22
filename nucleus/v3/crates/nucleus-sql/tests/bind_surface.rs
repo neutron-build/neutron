@@ -2975,7 +2975,8 @@ fn t_operand_once() {
             ungrouped("t.c"),
         ),
         // A parameter takes its type from the first comparison and has it in
-        // the second (§3.3: one parameter has one type).
+        // the second (§3.3: one parameter has one type); as a simple CASE's operand
+        // it is text at once (card C-2n, D-7).
         (
             "SELECT $1 BETWEEN 1 AND 2.5",
             Expect::Params(&[("?column?", B)], &[23]),
@@ -2986,7 +2987,12 @@ fn t_operand_once() {
         ),
         (
             "SELECT CASE $1 WHEN 1 THEN 2 WHEN 2.5 THEN 3 END",
-            Expect::Params(&[("case", "integer")], &[1700]),
+            Expect::Err(
+                "42883",
+                "operator does not exist: text = integer",
+                "",
+                "No operator matches the given name and argument types. You might need to add explicit type casts.",
+            ),
         ),
     ] {
         run(&c, "postgres", DEFAULT_PATH, sql, expected);

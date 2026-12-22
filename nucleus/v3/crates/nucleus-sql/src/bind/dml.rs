@@ -18,7 +18,7 @@ use sqlparser::ast::{
 
 use crate::bind::coerce;
 use crate::bind::query::{coerce_query_to_columns, is_default};
-use crate::bind::{Barrier, Binder, NamedInput, not_supported};
+use crate::bind::{Barrier, Binder, NamedInput, not_supported, untyped_use};
 use crate::catalog::PgType;
 use crate::error::BindError;
 use crate::statement::{
@@ -554,17 +554,15 @@ impl Binder<'_> {
     }
 
     /// The statement: every parameter determined (§3.3), and what §1.1 lists.
-    /// The lowest number from 1 that no parameter was given or written with,
-    /// or whose type is still undetermined, is 42P18; the list of types is
-    /// made once there is none, so its length is the number of parameters met
-    /// (card C-2m, D-4).
+    /// First, a use that never got a type of a parameter that has one is 42P08
+    /// ([`untyped_use`]; card C-2n, D-2), so that every use of a parameter in a
+    /// bound statement has the type the parameter is reported with. Then the
+    /// lowest number from 1 that no parameter was given or written with, or whose
+    /// type is still undetermined, is 42P18; the list of types is made once
+    /// there is none, so its length is the number of parameters met (card C-2m,
+    /// D-4).
     fn finish_statement(self, parts: StatementParts) -> Result<BoundStatement, BindError> {
-        for (expected, (index, oid)) in (1..).zip(&self.param_types) {
-            if *index != expected || *oid == 0 {
-                return Err(BindError::UndeterminedParameter(expected));
-            }
-        }
-        Ok(BoundStatement {
+        let mut statement = BoundStatement {
             kind: parts.kind,
             range_table: self.rte,
             query: parts.query,
@@ -574,7 +572,7 @@ impl Binder<'_> {
             insert: parts.insert,
             update: parts.update,
             delete: parts.delete,
-            param_types: self.param_types.into_values().collect(),
+            param_types: Vec::new(),
             notices: self.notices,
             effective_path: self.path,
             catalog_version: self.input.catalog.version(),
@@ -583,7 +581,19 @@ impl Binder<'_> {
             // The privilege record is made from the whole statement at the
             // end of `bind` (§5.1, card C-2b); it is empty here.
             privileges: crate::privileges::PrivRecord::default(),
-        })
+        };
+        if !self.param_types.is_empty()
+            && let Some(index) = untyped_use(&statement, &self.param_types)
+        {
+            return Err(BindError::UntypedParameterUse(index));
+        }
+        for (expected, (index, oid)) in (1..).zip(&self.param_types) {
+            if *index != expected || *oid == 0 {
+                return Err(BindError::UndeterminedParameter(expected));
+            }
+        }
+        statement.param_types = self.param_types.into_values().collect();
+        Ok(statement)
     }
 }
 
