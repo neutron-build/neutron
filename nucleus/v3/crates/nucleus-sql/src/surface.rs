@@ -10,11 +10,15 @@
 //! by iteration (B6); query nesting bounds the recursion into subqueries.
 
 use sqlparser::ast::{
-    AssignmentTarget, CastKind, ConflictTarget, Distinct, Expr, FromTable, FunctionArg,
-    FunctionArgExpr, FunctionArgumentClause, FunctionArguments, GroupByExpr, InTarget, Insert,
-    JoinConstraint, JoinOperator, LimitClause, ObjectNamePart, OnConflictAction, OrderByKind,
-    OrderBySort, Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, Statement,
-    TableFactor, TableObject, Update, UpdateTableFromKind, Value,
+    Array, Assignment, AssignmentTarget, CaseWhen, CastKind, ConflictTarget, Delete, Distinct,
+    DoUpdate, Expr, Fetch, FromTable, Function, FunctionArg, FunctionArgExpr,
+    FunctionArgumentClause, FunctionArgumentList, FunctionArguments, GroupByExpr, Ident, InTarget,
+    Insert, Interval, Join, JoinConstraint, JoinOperator, LimitClause, LockClause, ObjectName,
+    ObjectNamePart, Offset, OnConflict, OnConflictAction, OnInsert, OrderBy, OrderByExpr,
+    OrderByKind, OrderByOptions, OrderBySort, Parens, Query, Select, SelectItem,
+    SelectItemQualifiedWildcardKind, SetExpr, Statement, TableAlias, TableFactor, TableObject,
+    TableWithJoins, TypedString, Update, UpdateTableFromKind, Value, ValueWithSpan, Values,
+    WildcardAdditionalOptions,
 };
 
 use crate::error::BindError;
@@ -26,6 +30,18 @@ fn refuse(form: &str) -> BindError {
         hint: None,
     }
 }
+
+/// 42601 `syntax error at or near "%s"`, PG17's own text, for a word or a
+/// bracket its grammar refuses where the pin takes it (card C-2o, D-4, D-5).
+pub(crate) fn near(token: &str) -> BindError {
+    BindError::Syntax(format!("syntax error at or near \"{token}\""))
+}
+
+// Each function below that reads a struct of the parser takes it apart naming
+// every field, without `..`, so a field the pin adds stops the build (card
+// C-2o, D-2). A field the pass does not act on is `field: _` with the reason:
+// the binder reads it, the binder refuses it, or it is spelling only (a token's
+// place, or a second way to write the same thing).
 
 /// Check a statement: every form outside §4 is refused here.
 pub(crate) fn check(statement: &Statement) -> Result<(), BindError> {
@@ -186,47 +202,70 @@ pub(crate) fn check(statement: &Statement) -> Result<(), BindError> {
 }
 
 fn check_query(query: &Query) -> Result<(), BindError> {
-    if query.with.is_some() {
+    let Query {
+        with,
+        body,
+        order_by,
+        limit_clause,
+        fetch,
+        locks,
+        for_clause,
+        settings,
+        format_clause,
+        pipe_operators,
+    } = query;
+    if with.is_some() {
         return Err(refuse("WITH"));
     }
-    if let Some(clause) = &query.for_clause {
+    if let Some(clause) = for_clause {
         return Err(match clause {
             sqlparser::ast::ForClause::Browse => refuse("FOR BROWSE"),
             sqlparser::ast::ForClause::Json { .. } => refuse("FOR JSON"),
             sqlparser::ast::ForClause::Xml { .. } => refuse("FOR XML"),
         });
     }
-    if query.settings.is_some() {
+    if settings.is_some() {
         return Err(refuse("SETTINGS"));
     }
-    if query.format_clause.is_some() {
+    if format_clause.is_some() {
         return Err(refuse("FORMAT"));
     }
-    if !query.pipe_operators.is_empty() {
+    if !pipe_operators.is_empty() {
         return Err(refuse("pipe operators"));
     }
-    check_set_expr(&query.body)?;
-    if let Some(order) = &query.order_by {
-        match &order.kind {
+    check_set_expr(body)?;
+    if let Some(OrderBy { kind, interpolate }) = order_by {
+        match kind {
             OrderByKind::All(_) => return Err(refuse("ORDER BY ALL")),
             OrderByKind::Expressions(items) => {
                 for item in items {
-                    if item.with_fill.is_some() {
+                    let OrderByExpr {
+                        expr,
+                        options:
+                            OrderByOptions {
+                                sort,
+                                // The binder reads it: a sort key's `nulls_first`.
+                                nulls_first: _,
+                            },
+                        with_fill,
+                    } = item;
+                    if with_fill.is_some() {
                         return Err(refuse("WITH FILL"));
                     }
-                    match &item.options.sort {
+                    match sort {
                         None | Some(OrderBySort::Asc) | Some(OrderBySort::Desc) => {}
                         Some(OrderBySort::Using(_)) => return Err(refuse("ORDER BY USING")),
                     }
-                    check_expr(&item.expr)?;
+                    check_expr(expr)?;
                 }
             }
         }
-        if order.interpolate.is_some() {
+        if interpolate.is_some() {
             return Err(refuse("INTERPOLATE"));
         }
     }
-    match &query.limit_clause {
+    let mut has_limit = false;
+    match limit_clause {
         None => {}
         Some(LimitClause::LimitOffset {
             limit,
@@ -237,21 +276,48 @@ fn check_query(query: &Query) -> Result<(), BindError> {
                 return Err(refuse("LIMIT BY"));
             }
             if let Some(expr) = limit {
+                has_limit = true;
                 check_expr(expr)?;
             }
-            if let Some(offset) = offset {
-                check_expr(&offset.value)?;
+            if let Some(Offset {
+                value,
+                // Spelling only: ROW or ROWS after the count.
+                rows: _,
+            }) = offset
+            {
+                check_expr(value)?;
             }
         }
         Some(LimitClause::OffsetCommaLimit { .. }) => return Err(refuse("LIMIT offset, count")),
     }
-    if let Some(fetch) = &query.fetch
-        && let Some(quantity) = &fetch.quantity
+    if let Some(Fetch {
+        // The binder reads it: the bound query's `with_ties`.
+        with_ties: _,
+        // The binder refuses it: `FETCH PERCENT`.
+        percent: _,
+        quantity,
+    }) = fetch
     {
-        check_expr(quantity)?;
+        // They are two spellings of one clause, and PG17's grammar takes one. The
+        // tree does not say which came first, so no token is named.
+        if has_limit {
+            return Err(BindError::Syntax(
+                "syntax error: LIMIT and FETCH in one query".to_owned(),
+            ));
+        }
+        if let Some(quantity) = quantity {
+            check_expr(quantity)?;
+        }
     }
-    for lock in &query.locks {
-        if let Some(name) = &lock.of {
+    for LockClause {
+        // The binder reads it: the lock's mode.
+        lock_type: _,
+        of,
+        // The binder reads it: NOWAIT or SKIP LOCKED.
+        nonblock: _,
+    } in locks
+    {
+        if let Some(name) = of {
             check_object_name(name)?;
         }
     }
@@ -265,9 +331,25 @@ fn check_set_expr(body: &SetExpr) -> Result<(), BindError> {
         match node {
             SetExpr::Select(select) => check_select(select)?,
             SetExpr::Query(query) => check_query(query)?,
-            SetExpr::Values(values) => {
-                for row in &values.rows {
-                    for expr in &row.content {
+            SetExpr::Values(Values {
+                explicit_row,
+                value_keyword,
+                rows,
+            }) => {
+                if *explicit_row {
+                    return Err(near("ROW"));
+                }
+                if *value_keyword {
+                    return Err(near("VALUE"));
+                }
+                for Parens {
+                    // Spelling only: the parentheses' places.
+                    opening_token: _,
+                    closing_token: _,
+                    content,
+                } in rows
+                {
+                    for expr in content {
                         check_expr(expr)?;
                     }
                 }
@@ -275,6 +357,7 @@ fn check_set_expr(body: &SetExpr) -> Result<(), BindError> {
             SetExpr::SetOperation {
                 left,
                 op,
+                // The binder reads ALL and DISTINCT, and refuses `BY NAME`.
                 set_quantifier: _,
                 right,
             } => {
@@ -294,47 +377,76 @@ fn check_set_expr(body: &SetExpr) -> Result<(), BindError> {
 }
 
 fn check_select(select: &Select) -> Result<(), BindError> {
-    if !select.optimizer_hints.is_empty() {
+    let Select {
+        // Spelling only: the keyword's place.
+        select_token: _,
+        optimizer_hints,
+        distinct,
+        select_modifiers,
+        top,
+        // Spelling only: where TOP stands, which is refused below.
+        top_before_distinct: _,
+        projection,
+        exclude,
+        into,
+        from,
+        lateral_views,
+        prewhere,
+        selection,
+        connect_by,
+        group_by,
+        cluster_by,
+        distribute_by,
+        sort_by,
+        having,
+        named_window,
+        qualify,
+        // Spelling only: which of WINDOW and QUALIFY comes first; both are refused below.
+        window_before_qualify: _,
+        value_table_mode,
+        flavor,
+    } = select;
+    if !optimizer_hints.is_empty() {
         return Err(refuse("optimizer hints"));
     }
-    if let Some(distinct) = &select.distinct {
+    if let Some(distinct) = distinct {
         match distinct {
             Distinct::All | Distinct::Distinct => {}
             Distinct::On(_) => return Err(refuse("DISTINCT ON")),
         }
     }
-    if select.select_modifiers.is_some() {
+    if select_modifiers.is_some() {
         return Err(refuse("select modifiers"));
     }
-    if select.top.is_some() {
+    if top.is_some() {
         return Err(refuse("TOP"));
     }
-    for item in &select.projection {
+    for item in projection {
         check_select_item(item)?;
     }
-    if select.exclude.is_some() {
+    if exclude.is_some() {
         return Err(refuse("EXCLUDE"));
     }
-    if select.into.is_some() {
+    if into.is_some() {
         return Err(refuse("SELECT INTO"));
     }
-    for item in &select.from {
+    for item in from {
         check_table_with_joins(item)?;
     }
-    if !select.lateral_views.is_empty() {
+    if !lateral_views.is_empty() {
         return Err(refuse("LATERAL VIEW"));
     }
-    if let Some(prewhere) = &select.prewhere {
+    if let Some(prewhere) = prewhere {
         check_expr(prewhere)?;
         return Err(refuse("PREWHERE"));
     }
-    if let Some(selection) = &select.selection {
+    if let Some(selection) = selection {
         check_expr(selection)?;
     }
-    if !select.connect_by.is_empty() {
+    if !connect_by.is_empty() {
         return Err(refuse("CONNECT BY"));
     }
-    match &select.group_by {
+    match group_by {
         GroupByExpr::All(_) => return Err(refuse("GROUP BY ALL")),
         GroupByExpr::Expressions(exprs, modifiers) => {
             if let Some(modifier) = modifiers.iter().next() {
@@ -350,29 +462,29 @@ fn check_select(select: &Select) -> Result<(), BindError> {
             }
         }
     }
-    if !select.cluster_by.is_empty() {
+    if !cluster_by.is_empty() {
         return Err(refuse("CLUSTER BY"));
     }
-    if !select.distribute_by.is_empty() {
+    if !distribute_by.is_empty() {
         return Err(refuse("DISTRIBUTE BY"));
     }
-    if !select.sort_by.is_empty() {
+    if !sort_by.is_empty() {
         return Err(refuse("SORT BY"));
     }
-    if let Some(having) = &select.having {
+    if let Some(having) = having {
         check_expr(having)?;
     }
-    if !select.named_window.is_empty() {
+    if !named_window.is_empty() {
         return Err(refuse("window functions"));
     }
-    if let Some(qualify) = &select.qualify {
+    if let Some(qualify) = qualify {
         check_expr(qualify)?;
         return Err(refuse("QUALIFY"));
     }
-    if select.value_table_mode.is_some() {
+    if value_table_mode.is_some() {
         return Err(refuse("AS STRUCT"));
     }
-    match select.flavor {
+    match flavor {
         sqlparser::ast::SelectFlavor::Standard => {}
         sqlparser::ast::SelectFlavor::FromFirst => return Err(refuse("FROM-first SELECT")),
         sqlparser::ast::SelectFlavor::FromFirstNoSelect => return Err(refuse("FROM-first SELECT")),
@@ -380,9 +492,11 @@ fn check_select(select: &Select) -> Result<(), BindError> {
     Ok(())
 }
 
-fn check_object_name(name: &sqlparser::ast::ObjectName) -> Result<(), BindError> {
-    for part in &name.0 {
+fn check_object_name(name: &ObjectName) -> Result<(), BindError> {
+    let ObjectName(parts) = name;
+    for part in parts {
         match part {
+            // The binder reads it.
             ObjectNamePart::Identifier(_) => {}
             ObjectNamePart::Function(_) => return Err(refuse("function parts in qualified names")),
         }
@@ -390,25 +504,33 @@ fn check_object_name(name: &sqlparser::ast::ObjectName) -> Result<(), BindError>
     Ok(())
 }
 
-fn check_wildcard_options(
-    options: &sqlparser::ast::WildcardAdditionalOptions,
-) -> Result<(), BindError> {
-    if options.opt_ilike.is_some() {
+fn check_wildcard_options(options: &WildcardAdditionalOptions) -> Result<(), BindError> {
+    let WildcardAdditionalOptions {
+        // Spelling only: the `*`'s place.
+        wildcard_token: _,
+        opt_ilike,
+        opt_exclude,
+        opt_except,
+        opt_replace,
+        opt_rename,
+        opt_alias,
+    } = options;
+    if opt_ilike.is_some() {
         return Err(refuse("wildcard ILIKE"));
     }
-    if options.opt_exclude.is_some() {
+    if opt_exclude.is_some() {
         return Err(refuse("wildcard EXCLUDE"));
     }
-    if options.opt_except.is_some() {
+    if opt_except.is_some() {
         return Err(refuse("wildcard EXCEPT"));
     }
-    if options.opt_replace.is_some() {
+    if opt_replace.is_some() {
         return Err(refuse("wildcard REPLACE"));
     }
-    if options.opt_rename.is_some() {
+    if opt_rename.is_some() {
         return Err(refuse("wildcard RENAME"));
     }
-    if options.opt_alias.is_some() {
+    if opt_alias.is_some() {
         return Err(refuse("wildcard aliases"));
     }
     Ok(())
@@ -416,9 +538,12 @@ fn check_wildcard_options(
 
 fn check_select_item(item: &SelectItem) -> Result<(), BindError> {
     match item {
-        SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, alias: _ } => {
-            check_expr(expr)
-        }
+        SelectItem::UnnamedExpr(expr)
+        | SelectItem::ExprWithAlias {
+            expr,
+            // The binder reads it: the output column's name.
+            alias: _,
+        } => check_expr(expr),
         SelectItem::ExprWithAliases { .. } => Err(refuse("multiple aliases")),
         SelectItem::QualifiedWildcard(kind, options) => {
             check_wildcard_options(options)?;
@@ -433,14 +558,22 @@ fn check_select_item(item: &SelectItem) -> Result<(), BindError> {
     }
 }
 
-fn check_table_with_joins(item: &sqlparser::ast::TableWithJoins) -> Result<(), BindError> {
-    check_table_factor(&item.relation)?;
-    for join in &item.joins {
-        check_table_factor(&join.relation)?;
-        if join.global {
+fn check_table_with_joins(item: &TableWithJoins) -> Result<(), BindError> {
+    let TableWithJoins { relation, joins } = item;
+    check_table_factor(relation)?;
+    for Join {
+        relation,
+        global,
+        join_operator,
+    } in joins
+    {
+        check_table_factor(relation)?;
+        if *global {
             return Err(refuse("GLOBAL joins"));
         }
-        match &join.join_operator {
+        match join_operator {
+            // CROSS JOIN alone takes no condition.
+            JoinOperator::CrossJoin(JoinConstraint::None) => Ok(()),
             JoinOperator::Join(constraint)
             | JoinOperator::Inner(constraint)
             | JoinOperator::Left(constraint)
@@ -477,7 +610,12 @@ fn check_join_constraint(constraint: &JoinConstraint) -> Result<(), BindError> {
             Ok(())
         }
         JoinConstraint::UsingAlias(_, _) => Err(refuse("USING aliases")),
-        JoinConstraint::Natural | JoinConstraint::None => Ok(()),
+        // The binder reads it.
+        JoinConstraint::Natural => Ok(()),
+        // PG17 names the token after the join, which the tree does not have.
+        JoinConstraint::None => Err(BindError::Syntax(
+            "syntax error: JOIN without ON, USING or NATURAL".to_owned(),
+        )),
     }
 }
 
@@ -651,11 +789,19 @@ fn check_table_factor(factor: &TableFactor) -> Result<(), BindError> {
     }
 }
 
-fn check_table_alias(alias: &sqlparser::ast::TableAlias) -> Result<(), BindError> {
-    if !alias.columns.is_empty() {
+fn check_table_alias(alias: &TableAlias) -> Result<(), BindError> {
+    let TableAlias {
+        // Spelling only: whether AS is written.
+        explicit: _,
+        // The binder reads it: the item's exposed name.
+        name: _,
+        columns,
+        at,
+    } = alias;
+    if !columns.is_empty() {
         return Err(refuse("column aliases"));
     }
-    if alias.at.is_some() {
+    if at.is_some() {
         return Err(refuse("AT"));
     }
     Ok(())
@@ -666,7 +812,10 @@ fn check_expr(root: &Expr) -> Result<(), BindError> {
     let mut stack = vec![root];
     while let Some(expr) = stack.pop() {
         match expr {
-            Expr::Identifier(_) | Expr::CompoundIdentifier(_) | Expr::Nested(_) => {}
+            // The binder reads them.
+            Expr::Identifier(_) | Expr::CompoundIdentifier(_) => {}
+            // What parentheses hold is an expression like another (card C-2o, D-1).
+            Expr::Nested(inner) => stack.push(inner),
             Expr::IsNull(e)
             | Expr::IsNotNull(e)
             | Expr::IsTrue(e)
@@ -683,6 +832,7 @@ fn check_expr(root: &Expr) -> Result<(), BindError> {
             Expr::In {
                 expr,
                 target,
+                // The binder reads it.
                 negated: _,
                 global,
             } => {
@@ -699,6 +849,7 @@ fn check_expr(root: &Expr) -> Result<(), BindError> {
             }
             Expr::Between {
                 expr,
+                // The binder reads it.
                 negated: _,
                 low,
                 high,
@@ -707,11 +858,17 @@ fn check_expr(root: &Expr) -> Result<(), BindError> {
                 stack.push(low);
                 stack.push(high);
             }
-            Expr::BinaryOp { left, op: _, right } => {
+            Expr::BinaryOp {
+                left,
+                // The binder reads it: the operator's name.
+                op: _,
+                right,
+            } => {
                 stack.push(left);
                 stack.push(right);
             }
             Expr::Like {
+                // The binder reads it.
                 negated: _,
                 any,
                 expr,
@@ -719,6 +876,7 @@ fn check_expr(root: &Expr) -> Result<(), BindError> {
                 escape_char,
             }
             | Expr::ILike {
+                // The binder reads it.
                 negated: _,
                 any,
                 expr,
@@ -738,19 +896,26 @@ fn check_expr(root: &Expr) -> Result<(), BindError> {
             Expr::RLike { .. } => return Err(refuse("RLIKE")),
             Expr::AnyOp {
                 left,
+                // The binder reads it: the operator's name.
                 compare_op: _,
                 right,
+                // Spelling only: SOME is ANY.
                 is_some: _,
             }
             | Expr::AllOp {
                 left,
+                // The binder reads it: the operator's name.
                 compare_op: _,
                 right,
             } => {
                 stack.push(left);
                 stack.push(right);
             }
-            Expr::UnaryOp { op: _, expr } => stack.push(expr),
+            Expr::UnaryOp {
+                // The binder reads it: the operator's name.
+                op: _,
+                expr,
+            } => stack.push(expr),
             Expr::Convert { .. } => return Err(refuse("CONVERT")),
             Expr::Cast {
                 kind,
@@ -778,28 +943,34 @@ fn check_expr(root: &Expr) -> Result<(), BindError> {
             Expr::Trim { .. } => return Err(refuse("TRIM FROM")),
             Expr::Overlay { .. } => return Err(refuse("OVERLAY")),
             Expr::Collate { .. } => return Err(refuse("COLLATE")),
-            Expr::Value(value) => check_value(&value.value)?,
+            Expr::Value(value) => check_value(value)?,
             Expr::Prefixed { .. } => return Err(refuse("prefixed literals")),
-            Expr::TypedString(typed) => {
-                if typed.uses_odbc_syntax {
+            Expr::TypedString(TypedString {
+                data_type,
+                value,
+                uses_odbc_syntax,
+            }) => {
+                if *uses_odbc_syntax {
                     return Err(refuse("ODBC escapes"));
                 }
-                check_value(&typed.value.value)?;
-                check_data_type(&typed.data_type)?;
+                check_value(value)?;
+                check_data_type(data_type)?;
             }
             Expr::Function(function) => check_function(function)?,
             Expr::Case {
+                // Spelling only: the keywords' places.
+                case_token: _,
+                end_token: _,
                 operand,
                 conditions,
                 else_result,
-                ..
             } => {
                 if let Some(operand) = operand {
                     stack.push(operand);
                 }
-                for when in conditions {
-                    stack.push(&when.condition);
-                    stack.push(&when.result);
+                for CaseWhen { condition, result } in conditions {
+                    stack.push(condition);
+                    stack.push(result);
                 }
                 if let Some(else_result) = else_result {
                     stack.push(else_result);
@@ -807,6 +978,7 @@ fn check_expr(root: &Expr) -> Result<(), BindError> {
             }
             Expr::Exists {
                 subquery,
+                // The binder reads it.
                 negated: _,
             } => check_query(subquery)?,
             Expr::Subquery(query) => check_query(query)?,
@@ -818,9 +990,41 @@ fn check_expr(root: &Expr) -> Result<(), BindError> {
             Expr::Named { .. } => return Err(refuse("named expressions")),
             Expr::Dictionary(_) => return Err(refuse("STRUCT literals")),
             Expr::Map(_) => return Err(refuse("MAP literals")),
-            Expr::Array(array) => stack.extend(array.elem.iter()),
-            Expr::Interval(interval) => {
-                stack.push(&interval.value);
+            Expr::Array(Array { elem, named }) => {
+                // `[1]` with no ARRAY is no expression of PG17's, but directly in an
+                // array's brackets it is a row of the array. Those rows are walked
+                // here, their other elements pushed in the order written, so an
+                // unnamed array met on the stack is always a refused one.
+                if !*named {
+                    return Err(near("["));
+                }
+                let mut rows = vec![elem.iter()];
+                while let Some(row) = rows.last_mut() {
+                    match row.next() {
+                        None => {
+                            rows.pop();
+                        }
+                        Some(Expr::Array(Array { elem, named: false })) => rows.push(elem.iter()),
+                        Some(element) => stack.push(element),
+                    }
+                }
+            }
+            Expr::Interval(Interval {
+                value,
+                leading_field,
+                leading_precision,
+                // The binder refuses it: `INTERVAL with fields`.
+                last_field: _,
+                // The binder reads it: the type's precision.
+                fractional_seconds_precision: _,
+            }) => {
+                // A precision written after the constant with no field before it,
+                // `INTERVAL '1 day' (3)`: the pin keeps it here, PG17 takes none. One
+                // after a field goes to the binder, which refuses the field.
+                if leading_field.is_none() && leading_precision.is_some() {
+                    return Err(near("("));
+                }
+                stack.push(value);
             }
             Expr::MatchAgainst { .. } => return Err(refuse("MATCH")),
             Expr::Wildcard(_) | Expr::QualifiedWildcard(_, _) => {
@@ -830,7 +1034,11 @@ fn check_expr(root: &Expr) -> Result<(), BindError> {
             Expr::Prior(_) => return Err(refuse("PRIOR")),
             Expr::Lambda(_) => return Err(refuse("lambda functions")),
             Expr::MemberOf(_) => return Err(refuse("MEMBER OF")),
-            Expr::CompoundFieldAccess { access_chain, .. } => {
+            Expr::CompoundFieldAccess {
+                // The binder refuses it: the whole node, with a chain or without.
+                root: _,
+                access_chain,
+            } => {
                 if let Some(access) = access_chain.iter().next() {
                     match access {
                         sqlparser::ast::AccessExpr::Subscript(_) => {
@@ -857,8 +1065,14 @@ fn check_data_type(data_type: &sqlparser::ast::DataType) -> Result<(), BindError
     Ok(())
 }
 
-fn check_value(value: &Value) -> Result<(), BindError> {
+fn check_value(value: &ValueWithSpan) -> Result<(), BindError> {
+    let ValueWithSpan {
+        value,
+        // Spelling only: the constant's place.
+        span: _,
+    } = value;
     match value {
+        // The binder reads them.
         Value::Number(_, false)
         | Value::SingleQuotedString(_)
         | Value::Boolean(_)
@@ -888,8 +1102,33 @@ fn check_value(value: &Value) -> Result<(), BindError> {
     }
 }
 
-fn check_function(function: &sqlparser::ast::Function) -> Result<(), BindError> {
-    if function.uses_odbc_syntax {
+fn check_function(function: &Function) -> Result<(), BindError> {
+    let Function {
+        name,
+        uses_odbc_syntax,
+        parameters,
+        args,
+        within_group,
+        filter,
+        null_treatment,
+        over,
+    } = function;
+    // The name when it is one unquoted, unqualified word.
+    let ObjectName(parts) = name;
+    let word = if let [
+        ObjectNamePart::Identifier(Ident {
+            value,
+            quote_style: None,
+            // Spelling only: the word's place.
+            span: _,
+        }),
+    ] = parts.as_slice()
+    {
+        Some(value)
+    } else {
+        None
+    };
+    if *uses_odbc_syntax {
         return Err(refuse("ODBC escapes"));
     }
     // `ROW(…)` is PG17's row constructor, refused as the parenthesized form
@@ -898,34 +1137,34 @@ fn check_function(function: &sqlparser::ast::Function) -> Result<(), BindError> 
     // is a function's, and binds as one (card C-2d, follow-up C-2c-F4).
     // `ARRAY(SELECT …)`, which the pin builds as a call of `array` over a subquery,
     // is `ARRAY subqueries` by name (§4; spec card C-2-SPEC-4 D-5; card C-2k, D-7).
-    if let [ObjectNamePart::Identifier(id)] = function.name.0.as_slice()
-        && id.quote_style.is_none()
-        && id.value.eq_ignore_ascii_case("array")
-        && matches!(function.args, FunctionArguments::Subquery(_))
+    if word.is_some_and(|word| word.eq_ignore_ascii_case("array"))
+        && matches!(args, FunctionArguments::Subquery(_))
     {
         return Err(refuse("ARRAY subqueries"));
     }
-    if let [ObjectNamePart::Identifier(id)] = function.name.0.as_slice()
-        && id.quote_style.is_none()
-        && id.value.eq_ignore_ascii_case("row")
-    {
+    if word.is_some_and(|word| word.eq_ignore_ascii_case("row")) {
         return Err(refuse("row constructors"));
     }
-    check_object_name(&function.name)?;
-    match &function.parameters {
+    check_object_name(name)?;
+    match parameters {
         FunctionArguments::None => {}
         FunctionArguments::Subquery(_) | FunctionArguments::List(_) => {
             return Err(refuse("named arguments"));
         }
     }
-    match &function.args {
+    match args {
+        // The binder refuses it: `subquery arguments`.
         FunctionArguments::None => {}
         FunctionArguments::Subquery(query) => check_query(query)?,
-        FunctionArguments::List(list) => {
-            if list.duplicate_treatment == Some(sqlparser::ast::DuplicateTreatment::All) {
+        FunctionArguments::List(FunctionArgumentList {
+            duplicate_treatment,
+            args,
+            clauses,
+        }) => {
+            if *duplicate_treatment == Some(sqlparser::ast::DuplicateTreatment::All) {
                 // `ALL` inside a call is the default; the binder records only DISTINCT.
             }
-            if let Some(clause) = list.clauses.first() {
+            if let Some(clause) = clauses.first() {
                 return Err(match clause {
                     FunctionArgumentClause::IgnoreOrRespectNulls(_) => refuse("IGNORE NULLS"),
                     FunctionArgumentClause::Where(_) => refuse("FILTER"),
@@ -940,13 +1179,20 @@ fn check_function(function: &sqlparser::ast::Function) -> Result<(), BindError> 
                     }
                 });
             }
-            for arg in &list.args {
+            for (place, arg) in args.iter().enumerate() {
                 match arg {
                     FunctionArg::Named { .. } | FunctionArg::ExprNamed { .. } => {
                         return Err(refuse("named arguments"));
                     }
                     FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) => check_expr(expr)?,
-                    FunctionArg::Unnamed(FunctionArgExpr::Wildcard) => {}
+                    FunctionArg::Unnamed(FunctionArgExpr::Wildcard) => {
+                        // `*` is the whole argument list. PG17 names the token it stops
+                        // at: the comma after a `*` that could stand, else the `*`.
+                        if args.len() > 1 || duplicate_treatment.is_some() {
+                            let could_stand = place == 0 && duplicate_treatment.is_none();
+                            return Err(near(if could_stand { "," } else { "*" }));
+                        }
+                    }
                     FunctionArg::Unnamed(FunctionArgExpr::QualifiedWildcard(_)) => {
                         return Err(refuse("qualified wildcards"));
                     }
@@ -957,16 +1203,16 @@ fn check_function(function: &sqlparser::ast::Function) -> Result<(), BindError> 
             }
         }
     }
-    if !function.within_group.is_empty() {
+    if !within_group.is_empty() {
         return Err(refuse("ordered-set aggregates"));
     }
-    if function.filter.is_some() {
+    if filter.is_some() {
         return Err(refuse("FILTER"));
     }
-    if function.null_treatment.is_some() {
+    if null_treatment.is_some() {
         return Err(refuse("IGNORE NULLS"));
     }
-    if let Some(over) = &function.over {
+    if let Some(over) = over {
         return Err(match over {
             sqlparser::ast::WindowType::WindowSpec(_) => refuse("window functions"),
             sqlparser::ast::WindowType::NamedWindow(_) => refuse("window functions"),
@@ -976,133 +1222,211 @@ fn check_function(function: &sqlparser::ast::Function) -> Result<(), BindError> 
 }
 
 fn check_insert(insert: &Insert) -> Result<(), BindError> {
-    if !insert.optimizer_hints.is_empty() {
+    let Insert {
+        // Spelling only: the keyword's place.
+        insert_token: _,
+        optimizer_hints,
+        or,
+        ignore,
+        into,
+        table,
+        table_alias,
+        columns,
+        by_name,
+        overwrite,
+        source,
+        assignments,
+        partitioned,
+        after_columns,
+        overriding,
+        has_table_keyword,
+        on,
+        returning,
+        output,
+        replace_into,
+        priority,
+        insert_alias,
+        settings,
+        format_clause,
+        multi_table_insert_type,
+        multi_table_into_clauses,
+        multi_table_when_clauses,
+        multi_table_else_clause,
+    } = insert;
+    if !optimizer_hints.is_empty() {
         return Err(refuse("optimizer hints"));
     }
-    if insert.or.is_some() {
+    if or.is_some() {
         return Err(refuse("OR REPLACE"));
     }
-    if insert.ignore {
+    if *ignore {
         return Err(refuse("IGNORE"));
     }
-    match &insert.table {
+    match table {
         TableObject::TableName(name) => check_object_name(name)?,
         TableObject::TableFunction(_) => return Err(refuse("function targets")),
         TableObject::TableQuery(_) => return Err(refuse("query targets")),
     }
-    if insert.table_alias.is_some() {
+    if table_alias.is_some() {
         return Err(refuse("table aliases in INSERT"));
     }
-    for column in &insert.columns {
+    for column in columns {
         check_object_name(column)?;
     }
-    if insert.by_name {
+    if *by_name {
         return Err(refuse("INSERT BY NAME"));
     }
-    if insert.overwrite {
+    if *overwrite {
         return Err(refuse("OVERWRITE"));
     }
-    if let Some(source) = &insert.source {
+    if let Some(source) = source {
         check_query(source)?;
     }
-    if !insert.assignments.is_empty() {
+    if !assignments.is_empty() {
         return Err(refuse("INSERT SET"));
     }
-    if insert.partitioned.is_some() {
+    if partitioned.is_some() {
         return Err(refuse("PARTITION"));
     }
-    if !insert.after_columns.is_empty() {
+    if !after_columns.is_empty() {
         return Err(refuse("INSERT with a second column list"));
     }
-    if insert.overriding.is_some() {
+    if overriding.is_some() {
         return Err(refuse("OVERRIDING"));
     }
-    if insert.has_table_keyword {
+    if *has_table_keyword {
         return Err(refuse("INSERT INTO TABLE"));
     }
-    if let Some(on) = &insert.on {
-        // `OnInsert` is not exhaustive in the pin; the two kinds it has are named.
-        if let sqlparser::ast::OnInsert::DuplicateKeyUpdate(_) = on {
-            return Err(refuse("ON DUPLICATE KEY UPDATE"));
-        }
-        if let sqlparser::ast::OnInsert::OnConflict(on_conflict) = on {
-            match &on_conflict.conflict_target {
-                None => {}
-                Some(ConflictTarget::Columns { predicate, .. }) => {
-                    if predicate.is_some() {
-                        return Err(refuse("ON CONFLICT WHERE"));
+    if let Some(on) = on {
+        // `OnInsert` is not exhaustive in the pin, so the match needs a last arm: a
+        // kind the pin adds is refused there, never dropped (card C-2o, D-2).
+        match on {
+            OnInsert::DuplicateKeyUpdate(_) => return Err(refuse("ON DUPLICATE KEY UPDATE")),
+            OnInsert::OnConflict(OnConflict {
+                conflict_target,
+                action,
+            }) => {
+                match conflict_target {
+                    None => {}
+                    Some(ConflictTarget::Columns {
+                        // The binder reads it: the target's columns.
+                        columns: _,
+                        predicate,
+                    }) => {
+                        if predicate.is_some() {
+                            return Err(refuse("ON CONFLICT WHERE"));
+                        }
+                    }
+                    Some(ConflictTarget::OnConstraint(_)) => {
+                        return Err(refuse("ON CONFLICT ON CONSTRAINT"));
                     }
                 }
-                Some(ConflictTarget::OnConstraint(_)) => {
-                    return Err(refuse("ON CONFLICT ON CONSTRAINT"));
+                match action {
+                    OnConflictAction::DoNothing => {}
+                    OnConflictAction::DoUpdate(DoUpdate {
+                        assignments,
+                        selection,
+                    }) => {
+                        for assignment in assignments {
+                            check_assignment(assignment)?;
+                        }
+                        if let Some(selection) = selection {
+                            check_expr(selection)?;
+                        }
+                    }
                 }
             }
-            match &on_conflict.action {
-                OnConflictAction::DoNothing => {}
-                OnConflictAction::DoUpdate(update) => {
-                    for assignment in &update.assignments {
-                        check_assignment(assignment)?;
-                    }
-                    if let Some(selection) = &update.selection {
-                        check_expr(selection)?;
-                    }
-                }
-            }
+            _ => return Err(refuse("ON clauses")),
         }
     }
-    if let Some(returning) = &insert.returning {
+    if let Some(returning) = returning {
         for item in returning {
             check_select_item(item)?;
         }
     }
-    if insert.output.is_some() {
+    if output.is_some() {
         return Err(refuse("OUTPUT"));
     }
-    if insert.replace_into {
+    if *replace_into {
         return Err(refuse("REPLACE"));
     }
-    if insert.priority.is_some() {
+    if priority.is_some() {
         return Err(refuse("PRIORITY"));
     }
-    if insert.insert_alias.is_some() {
+    if insert_alias.is_some() {
         return Err(refuse("INSERT aliases"));
     }
-    if insert.settings.is_some() {
+    if settings.is_some() {
         return Err(refuse("SETTINGS"));
     }
-    if insert.format_clause.is_some() {
+    if format_clause.is_some() {
         return Err(refuse("FORMAT"));
     }
-    if insert.multi_table_insert_type.is_some()
-        || !insert.multi_table_into_clauses.is_empty()
-        || !insert.multi_table_when_clauses.is_empty()
-        || insert.multi_table_else_clause.is_some()
+    if multi_table_insert_type.is_some()
+        || !multi_table_into_clauses.is_empty()
+        || !multi_table_when_clauses.is_empty()
+        || multi_table_else_clause.is_some()
     {
         return Err(refuse("multi-table INSERT"));
+    }
+    // INTO is not optional in PG17: it stops at the target's first name.
+    if !*into {
+        let first = match table {
+            TableObject::TableName(ObjectName(parts)) => parts.first(),
+            TableObject::TableFunction(_) | TableObject::TableQuery(_) => None,
+        };
+        return Err(near(&first.map(ToString::to_string).unwrap_or_default()));
     }
     Ok(())
 }
 
-fn check_assignment(assignment: &sqlparser::ast::Assignment) -> Result<(), BindError> {
-    match &assignment.target {
+fn check_assignment(assignment: &Assignment) -> Result<(), BindError> {
+    let Assignment { target, value } = assignment;
+    match target {
         AssignmentTarget::ColumnName(name) => check_object_name(name)?,
         AssignmentTarget::Tuple(_) => return Err(refuse("multiple-column SET")),
     }
-    check_expr(&assignment.value)
+    check_expr(value)
+}
+
+/// The target of an UPDATE or a DELETE: PG17's grammar takes a relation's name,
+/// never a parenthesized query, and stops at its parenthesis (card C-2o, D-4).
+fn check_target(target: &TableWithJoins) -> Result<(), BindError> {
+    if matches!(target.relation, TableFactor::Derived { .. }) {
+        return Err(near("("));
+    }
+    Ok(())
 }
 
 fn check_update(update: &Update) -> Result<(), BindError> {
-    if !update.optimizer_hints.is_empty() {
+    let Update {
+        // Spelling only: the keyword's place.
+        update_token: _,
+        optimizer_hints,
+        table,
+        on_cluster,
+        assignments,
+        from,
+        selection,
+        returning,
+        output,
+        or,
+        order_by,
+        limit,
+        settings,
+    } = update;
+    if !optimizer_hints.is_empty() {
         return Err(refuse("optimizer hints"));
     }
-    check_table_with_joins(&update.table)?;
-    if update.on_cluster.is_some() {
+    check_target(table)?;
+    check_table_with_joins(table)?;
+    if on_cluster.is_some() {
         return Err(refuse("ON CLUSTER"));
     }
-    for assignment in &update.assignments {
+    for assignment in assignments {
         check_assignment(assignment)?;
     }
-    match &update.from {
+    match from {
         None => {}
         Some(UpdateTableFromKind::BeforeSet(items)) => {
             for item in items {
@@ -1116,74 +1440,92 @@ fn check_update(update: &Update) -> Result<(), BindError> {
             }
         }
     }
-    if let Some(selection) = &update.selection {
+    if let Some(selection) = selection {
         check_expr(selection)?;
     }
-    if let Some(returning) = &update.returning {
+    if let Some(returning) = returning {
         for item in returning {
             check_select_item(item)?;
         }
     }
-    if update.output.is_some() {
+    if output.is_some() {
         return Err(refuse("OUTPUT"));
     }
-    if update.or.is_some() {
+    if or.is_some() {
         return Err(refuse("OR REPLACE"));
     }
-    if !update.order_by.is_empty() {
+    if !order_by.is_empty() {
         return Err(refuse("ORDER BY in UPDATE"));
     }
-    if update.limit.is_some() {
+    if limit.is_some() {
         return Err(refuse("LIMIT in UPDATE"));
     }
-    if update.settings.is_some() {
+    if settings.is_some() {
         return Err(refuse("SETTINGS"));
     }
     Ok(())
 }
 
-fn check_delete(delete: &sqlparser::ast::Delete) -> Result<(), BindError> {
-    if !delete.optimizer_hints.is_empty() {
+fn check_delete(delete: &Delete) -> Result<(), BindError> {
+    let Delete {
+        // Spelling only: the keyword's place.
+        delete_token: _,
+        optimizer_hints,
+        tables,
+        from,
+        on_cluster,
+        using,
+        selection,
+        returning,
+        output,
+        order_by,
+        limit,
+        settings,
+    } = delete;
+    if !optimizer_hints.is_empty() {
         return Err(refuse("optimizer hints"));
     }
-    for table in &delete.tables {
+    for table in tables {
         check_object_name(table)?;
     }
-    if !delete.tables.is_empty() {
+    if !tables.is_empty() {
         return Err(refuse("multi-table DELETE"));
     }
-    match &delete.from {
+    match from {
         FromTable::WithFromKeyword(items) => {
+            if let Some(target) = items.first() {
+                check_target(target)?;
+            }
             for item in items {
                 check_table_with_joins(item)?;
             }
         }
         FromTable::WithoutKeyword(_) => return Err(refuse("DELETE without FROM")),
     }
-    if delete.on_cluster.is_some() {
+    if on_cluster.is_some() {
         return Err(refuse("ON CLUSTER"));
     }
-    for item in delete.using.iter().flatten() {
+    for item in using.iter().flatten() {
         check_table_with_joins(item)?;
     }
-    if let Some(selection) = &delete.selection {
+    if let Some(selection) = selection {
         check_expr(selection)?;
     }
-    if let Some(returning) = &delete.returning {
+    if let Some(returning) = returning {
         for item in returning {
             check_select_item(item)?;
         }
     }
-    if delete.output.is_some() {
+    if output.is_some() {
         return Err(refuse("OUTPUT"));
     }
-    if !delete.order_by.is_empty() {
+    if !order_by.is_empty() {
         return Err(refuse("ORDER BY in DELETE"));
     }
-    if delete.limit.is_some() {
+    if limit.is_some() {
         return Err(refuse("LIMIT in DELETE"));
     }
-    if delete.settings.is_some() {
+    if settings.is_some() {
         return Err(refuse("SETTINGS"));
     }
     Ok(())

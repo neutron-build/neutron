@@ -11,9 +11,9 @@
 //! go through §3.5 and §3.6.
 
 use sqlparser::ast::{
-    BinaryOperator, DataType, Expr as AExpr, Function, FunctionArg, FunctionArgExpr,
-    FunctionArguments, Ident, InTarget, ObjectName, ObjectNamePart, Select, SelectItem,
-    SetExpr as ASetExpr, UnaryOperator, Value,
+    BinaryOperator, DataType, DuplicateTreatment, Expr as AExpr, Function, FunctionArg,
+    FunctionArgExpr, FunctionArguments, Ident, InTarget, ObjectName, ObjectNamePart, Select,
+    SelectItem, SetExpr as ASetExpr, UnaryOperator, Value,
 };
 
 use crate::bind::coerce::{self, Context, Failure};
@@ -26,6 +26,7 @@ use crate::error::BindError;
 use crate::statement::{
     Clause, Expr, FuncHead, Head, IsTest, OpHead, Quantifier, Rte, RteKind, Subquery,
 };
+use crate::surface::near;
 use crate::types;
 
 /// §3.1's spellings that PG17 lists with catcode C (§3.5): written unquoted
@@ -1303,6 +1304,22 @@ impl Binder<'_> {
         {
             keyword = name.parts.first().map(String::as_str);
         }
+        // These are constructs of PG17's grammar, which stops at DISTINCT or ALL in
+        // them, and at the `)` of an empty list (card C-2o, D-5; NULLIF's two arguments
+        // are counted below).
+        if let Some("coalesce" | "greatest" | "least" | "nullif") = keyword
+            && let Some(treatment) = list.duplicate_treatment
+        {
+            return Err(near(match treatment {
+                DuplicateTreatment::Distinct => "DISTINCT",
+                DuplicateTreatment::All => "ALL",
+            }));
+        }
+        if let Some("coalesce" | "greatest" | "least") = keyword
+            && list.args.is_empty()
+        {
+            return Err(near(")"));
+        }
         if let Some(keyword) = keyword {
             match keyword {
                 "coalesce" | "greatest" | "least" => {
@@ -1387,7 +1404,21 @@ impl Binder<'_> {
                 }
             }
         }
-        match resolve_function(self, &function.name, &bound, star)? {
+        // What only an aggregate takes, asked once the call is resolved: after a fault
+        // of an argument and 42883, before the cast's input is read and before the
+        // aggregate's place and nesting (PG17 `ParseFuncOrColumn`; card C-2o, D-5).
+        let resolved = resolve_function(self, &function.name, &bound, star)?;
+        let distinct = matches!(list.duplicate_treatment, Some(DuplicateTreatment::Distinct));
+        if resolved.as_ref().is_some_and(|resolved| resolved.aggregate) {
+            if bound.is_empty() && !star {
+                return Err(BindError::AggregateNeedsStar(name.parts.join(".")));
+            }
+        } else if star {
+            return Err(BindError::StarOnFunction(name.parts.join(".")));
+        } else if distinct {
+            return Err(BindError::DistinctOnFunction(name.parts.join(".")));
+        }
+        match resolved {
             None => {
                 // A function-style cast (§3.5, step 3): the name is a type's.
                 let mut idents = Vec::new();
@@ -1418,10 +1449,7 @@ impl Binder<'_> {
                 let head = FuncHead {
                     function: resolved.function.clone(),
                     aggregate: resolved.aggregate,
-                    distinct: matches!(
-                        list.duplicate_treatment,
-                        Some(sqlparser::ast::DuplicateTreatment::Distinct)
-                    ),
+                    distinct,
                     star,
                     level: self.level(),
                 };

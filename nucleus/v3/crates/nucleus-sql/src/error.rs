@@ -50,6 +50,9 @@ pub const DATATYPE_MISMATCH: &str = "42804";
 pub const CANNOT_COERCE: &str = "42846";
 /// SQLSTATE 42883: an undefined function.
 pub const UNDEFINED_FUNCTION: &str = "42883";
+/// SQLSTATE 42809: an object of the wrong kind, as a function called as only
+/// an aggregate can be (card C-2o).
+pub const WRONG_OBJECT_TYPE: &str = "42809";
 /// SQLSTATE 42725: an ambiguous function.
 pub const AMBIGUOUS_FUNCTION: &str = "42725";
 /// SQLSTATE 3F000: an undefined schema.
@@ -394,6 +397,19 @@ pub enum BindError {
     /// written, `length(integer)` (§3.5).
     #[error("function {0} does not exist")]
     FunctionNotFound(String),
+    /// 42809 `%s(*) must be used to call a parameterless aggregate function`:
+    /// `count()`; the field is the name as 42883 prints it (card C-2o, D-5).
+    #[error("{0}(*) must be used to call a parameterless aggregate function")]
+    AggregateNeedsStar(String),
+    /// 42809 `%s(*) specified, but %s is not an aggregate function`: `now(*)`;
+    /// the field is the name as 42883 prints it (card C-2o, D-5).
+    #[error("{0}(*) specified, but {0} is not an aggregate function")]
+    StarOnFunction(String),
+    /// 42809 `DISTINCT specified, but %s is not an aggregate function`:
+    /// `abs(DISTINCT 1)`, a function-style cast too; the field is the name as
+    /// 42883 prints it (card C-2o, D-5).
+    #[error("DISTINCT specified, but {0} is not an aggregate function")]
+    DistinctOnFunction(String),
     /// 42725 `operator is not unique: %s` (§3.5).
     #[error("operator is not unique: {0}")]
     OperatorNotUnique(String),
@@ -689,6 +705,9 @@ impl BindError {
                 None,
                 Some(HINT_NO_FUNCTION.to_owned()),
             ),
+            AggregateNeedsStar(_) | StarOnFunction(_) | DistinctOnFunction(_) => {
+                (WRONG_OBJECT_TYPE, self.to_string(), None, None)
+            }
             OperatorNotUnique(_) => (
                 AMBIGUOUS_FUNCTION,
                 self.to_string(),
