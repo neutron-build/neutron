@@ -53,6 +53,10 @@
 //! arguments is of a level inside its own (N1 to N6); and a GROUP BY item by
 //! position or by an output column's name is the select item's expression,
 //! bound once, its towers bounded in `t_bind_cost_counts`.
+//!
+//! Card C-2q: `t_operator_pairs`, every ordered pair of the operators the binder
+//! accepts by the levels of PG17's gram.y, and `t_operator_grouping`, what the
+//! grouping decides on 17.11.
 
 // Test code: its helpers may unwrap and panic (PLAN-v3 §6.1).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -4138,4 +4142,835 @@ fn t_parse_words() {
     ] {
         run(&c, "postgres", DEFAULT_PATH, sql, expected);
     }
+}
+
+// ---------------------------------------------------------------------------
+// How operators group (card C-2q)
+// ---------------------------------------------------------------------------
+
+/// The levels of PG17's gram.y, from the loosest to the tightest: its `%left`,
+/// `%right` and `%nonassoc` lines, in their order, with the levels of refused
+/// forms and of what is no operator left out (card C-2q, D-1). Written from the
+/// grammar, never from `src/parse.rs`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Level {
+    /// `%left OR`.
+    Or,
+    /// `%left AND`.
+    And,
+    /// `%right NOT`.
+    Not,
+    /// `%nonassoc IS ISNULL NOTNULL`.
+    Is,
+    /// `%nonassoc '<' '>' '=' LESS_EQUALS GREATER_EQUALS NOT_EQUALS`.
+    Comparison,
+    /// `%nonassoc BETWEEN IN_P LIKE ILIKE SIMILAR NOT_LA`.
+    Pattern,
+    /// `%left Op OPERATOR`: every operator that has no level of its own, the prefix
+    /// ones but the signs included.
+    Op,
+    /// `%left '+' '-'`.
+    Additive,
+    /// `%left '*' '/' '%'`.
+    Multiplicative,
+    /// `%left '^'`.
+    Power,
+    /// `%right UMINUS`: a prefix `-` or `+`.
+    Sign,
+    /// `%left TYPECAST`.
+    Typecast,
+}
+
+impl Level {
+    /// Whether the grammar declares the level `%nonassoc`.
+    fn associates(self) -> bool {
+        !matches!(self, Level::Is | Level::Comparison | Level::Pattern)
+    }
+}
+
+/// The infix operators and constructs, by level: a spelling stands between two
+/// operands, `BETWEEN l AND` with its low bound.
+const INFIX: &[(Level, &[&str])] = &[
+    (Level::Or, &["OR"]),
+    (Level::And, &["AND"]),
+    (Level::Is, &["IS DISTINCT FROM", "IS NOT DISTINCT FROM"]),
+    (Level::Comparison, &["=", "<>", "!=", "<", ">", "<=", ">="]),
+    (
+        Level::Pattern,
+        &[
+            "LIKE",
+            "NOT LIKE",
+            "ILIKE",
+            "NOT ILIKE",
+            "BETWEEN l AND",
+            "NOT BETWEEN l AND",
+        ],
+    ),
+    (
+        Level::Op,
+        &[
+            "~",
+            "~*",
+            "!~",
+            "!~*",
+            "~~",
+            "~~*",
+            "!~~",
+            "!~~*",
+            "||",
+            "|",
+            "&",
+            "#",
+            "<<",
+            ">>",
+            "&&",
+            "^@",
+            "->",
+            "->>",
+            "#>",
+            "#>>",
+            "@>",
+            "<@",
+            "#-",
+            "@?",
+            "@@",
+            "?",
+            "?&",
+            "?|",
+            "##",
+            "&<",
+            "&>",
+            "?-",
+            "&<|",
+            "|&>",
+            "<->",
+            "<^",
+            ">^",
+            "?#",
+            "?||",
+            "?-|",
+            "~=",
+            "<<|",
+            "|>>",
+            "@",
+            "<=>",
+            "<#>",
+            "<%%>",
+            "~<~",
+            "OPERATOR(+)",
+            "OPERATOR(public.=)",
+            "OPERATOR(public.*)",
+        ],
+    ),
+    (Level::Additive, &["+", "-"]),
+    (Level::Multiplicative, &["*", "/", "%"]),
+    (Level::Power, &["^"]),
+];
+
+/// The constructs that stand after their one operand, by level.
+const POSTFIX: &[(Level, &[&str])] = &[
+    (
+        Level::Is,
+        &[
+            "IS NULL",
+            "IS NOT NULL",
+            "IS TRUE",
+            "IS NOT TRUE",
+            "IS FALSE",
+            "IS NOT FALSE",
+            "ISNULL",
+            "NOTNULL",
+        ],
+    ),
+    (
+        Level::Comparison,
+        &[
+            "= ANY (r)",
+            "<> ALL (r)",
+            "< SOME (r)",
+            "= ANY (SELECT q FROM w)",
+            "<> ALL (SELECT q FROM w)",
+            ">= SOME (SELECT q FROM w)",
+        ],
+    ),
+    (
+        Level::Pattern,
+        &[
+            "IN (l, m)",
+            "NOT IN (l, m)",
+            "IN (SELECT q FROM w)",
+            "NOT IN (SELECT q FROM w)",
+        ],
+    ),
+    (
+        Level::Op,
+        &[
+            "~~ ANY (r)",
+            "!~ ALL (r)",
+            "~~ ANY (SELECT q FROM w)",
+            "~* ALL (SELECT q FROM w)",
+        ],
+    ),
+    (Level::Typecast, &["::bool"]),
+];
+
+/// The prefix operators, by level.
+const PREFIX: &[(Level, &[&str])] = &[
+    (Level::Not, &["NOT"]),
+    (
+        Level::Op,
+        &["~", "@", "!!", "|/", "||/", "@-@", "#", "@@", "?-", "?|"],
+    ),
+    (Level::Sign, &["-", "+"]),
+];
+
+/// A table's spellings, each with its level.
+fn spellings(table: &[(Level, &[&'static str])]) -> Vec<(Level, &'static str)> {
+    table
+        .iter()
+        .flat_map(|(level, all)| all.iter().map(|spelling| (*level, *spelling)))
+        .collect()
+}
+
+/// A parse-tree expression with every operator in parentheses and those written
+/// left out: two expressions print alike when they group alike. A kind of
+/// expression the pairs do not hold fails the test.
+fn grouped(expr: &sqlparser::ast::Expr) -> String {
+    use sqlparser::ast::{CastKind, Expr, InTarget};
+    let not = |negated: &bool| if *negated { "NOT " } else { "" };
+    match expr {
+        Expr::Nested(inner) => grouped(inner),
+        Expr::Identifier(name) => name.value.clone(),
+        Expr::Subquery(query) => format!("[{query}]"),
+        Expr::Exists {
+            subquery,
+            negated: false,
+        } => format!("(EXISTS [{subquery}])"),
+        Expr::BinaryOp { left, op, right } => {
+            format!("({} {op} {})", grouped(left), grouped(right))
+        }
+        Expr::UnaryOp { op, expr } => format!("({op} {})", grouped(expr)),
+        Expr::Cast {
+            kind: CastKind::DoubleColon,
+            expr,
+            data_type,
+            format: None,
+        } => format!("({} :: {data_type})", grouped(expr)),
+        Expr::IsNull(e) => format!("({} IS NULL)", grouped(e)),
+        Expr::IsNotNull(e) => format!("({} IS NOT NULL)", grouped(e)),
+        Expr::IsTrue(e) => format!("({} IS TRUE)", grouped(e)),
+        Expr::IsNotTrue(e) => format!("({} IS NOT TRUE)", grouped(e)),
+        Expr::IsFalse(e) => format!("({} IS FALSE)", grouped(e)),
+        Expr::IsNotFalse(e) => format!("({} IS NOT FALSE)", grouped(e)),
+        Expr::IsDistinctFrom(l, r) => {
+            format!("({} IS DISTINCT FROM {})", grouped(l), grouped(r))
+        }
+        Expr::IsNotDistinctFrom(l, r) => {
+            format!("({} IS NOT DISTINCT FROM {})", grouped(l), grouped(r))
+        }
+        Expr::Like {
+            negated,
+            any: false,
+            expr,
+            pattern,
+            escape_char: None,
+        } => format!(
+            "({} {}LIKE {})",
+            grouped(expr),
+            not(negated),
+            grouped(pattern)
+        ),
+        Expr::ILike {
+            negated,
+            any: false,
+            expr,
+            pattern,
+            escape_char: None,
+        } => format!(
+            "({} {}ILIKE {})",
+            grouped(expr),
+            not(negated),
+            grouped(pattern)
+        ),
+        Expr::Between {
+            expr,
+            negated,
+            low,
+            high,
+        } => format!(
+            "({} {}BETWEEN {} AND {})",
+            grouped(expr),
+            not(negated),
+            grouped(low),
+            grouped(high)
+        ),
+        Expr::In {
+            expr,
+            target,
+            negated,
+            global: false,
+        } => {
+            let target = match target {
+                InTarget::List(list) => list.iter().map(grouped).collect::<Vec<_>>().join(", "),
+                InTarget::Subquery(query) => format!("[{query}]"),
+                other => panic!("no pair has this list: {other:?}"),
+            };
+            format!("({} {}IN ({target}))", grouped(expr), not(negated))
+        }
+        Expr::AnyOp {
+            left,
+            compare_op,
+            right,
+            is_some,
+        } => format!(
+            "({} {compare_op} {} ({}))",
+            grouped(left),
+            if *is_some { "SOME" } else { "ANY" },
+            grouped(right)
+        ),
+        Expr::AllOp {
+            left,
+            compare_op,
+            right,
+        } => format!("({} {compare_op} ALL ({}))", grouped(left), grouped(right)),
+        other => panic!("no pair holds this: {other:?}"),
+    }
+}
+
+/// How the parser groups the one select item of `SELECT <expression> FROM t`.
+fn grouping(expression: &str) -> String {
+    use sqlparser::ast::{SelectItem, SetExpr, Statement};
+    let sql = format!("SELECT {expression} FROM t");
+    let parsed = nucleus_sql::parse(&sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    let [Statement::Query(query)] = parsed.statements() else {
+        panic!("{sql}: not one query");
+    };
+    let SetExpr::Select(select) = query.body.as_ref() else {
+        panic!("{sql}: not a SELECT");
+    };
+    let [SelectItem::UnnamedExpr(expr)] = select.projection.as_slice() else {
+        panic!("{sql}: not one expression: {:?}", select.projection);
+    };
+    grouped(expr)
+}
+
+/// What the grammar makes of two operators.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pair {
+    /// The first is the operand of the second.
+    Left,
+    /// The second is the operand of the first.
+    Right,
+    /// They are of one level that does not associate.
+    Refused,
+}
+
+/// The rule of an operator of level `first` before one of level `second` that
+/// both want the operand between them.
+fn contest(first: Level, second: Level) -> Pair {
+    match first.cmp(&second) {
+        std::cmp::Ordering::Greater => Pair::Left,
+        std::cmp::Ordering::Less => Pair::Right,
+        std::cmp::Ordering::Equal if first.associates() => Pair::Left,
+        std::cmp::Ordering::Equal => Pair::Refused,
+    }
+}
+
+/// `t_operator_pairs` (card C-2q, D-1 to D-3): every ordered pair of the operators
+/// the binder accepts groups, or is refused, as gram.y's levels say. PG 17.11's own
+/// grouping of the same 11,801 expressions, `pg_get_viewdef` over a type that has
+/// every operator, agrees with the rule in each
+/// (`~/.cache/nv3-review/C-2q-probes/table.py`, `out/pairs.json`).
+#[test]
+fn t_operator_pairs() {
+    let c = MemCatalog::new();
+    let (infix, postfix, prefix) = (spellings(INFIX), spellings(POSTFIX), spellings(PREFIX));
+    assert_eq!((infix.len(), postfix.len(), prefix.len()), (74, 23, 13));
+    // The expression as written, the grouping to the left and the one to the right.
+    let mut pairs: Vec<(String, String, String, Pair)> = Vec::new();
+    for &(level, i) in &infix {
+        for &(second, j) in &infix {
+            pairs.push((
+                format!("a {i} b {j} c"),
+                format!("(a {i} b) {j} c"),
+                format!("a {i} (b {j} c)"),
+                contest(level, second),
+            ));
+        }
+        for &(second, q) in &postfix {
+            pairs.push((
+                format!("a {i} b {q}"),
+                format!("(a {i} b) {q}"),
+                format!("a {i} (b {q})"),
+                contest(level, second),
+            ));
+        }
+        // What has taken its operand is one, whatever the levels are; and a prefix
+        // operator after an infix one has its operand to itself.
+        for &(_, q) in &postfix {
+            pairs.push((
+                format!("a {q} {i} b"),
+                format!("(a {q}) {i} b"),
+                String::new(),
+                Pair::Left,
+            ));
+        }
+        for &(_, p) in &prefix {
+            pairs.push((
+                format!("a {i} {p} b"),
+                String::new(),
+                format!("a {i} ({p} b)"),
+                Pair::Right,
+            ));
+        }
+        for &(first, p) in &prefix {
+            pairs.push((
+                format!("{p} a {i} b"),
+                format!("({p} a) {i} b"),
+                format!("{p} (a {i} b)"),
+                contest(first, level),
+            ));
+        }
+    }
+    for &(second, q) in &postfix {
+        for &(_, r) in &postfix {
+            pairs.push((
+                format!("a {q} {r}"),
+                format!("(a {q}) {r}"),
+                String::new(),
+                Pair::Left,
+            ));
+        }
+        for &(first, p) in &prefix {
+            pairs.push((
+                format!("{p} a {q}"),
+                format!("({p} a) {q}"),
+                format!("{p} (a {q})"),
+                contest(first, second),
+            ));
+        }
+    }
+    for &(_, p) in &prefix {
+        for &(_, o) in &prefix {
+            pairs.push((
+                format!("{p} {o} a"),
+                String::new(),
+                format!("{p} ({o} a)"),
+                Pair::Right,
+            ));
+        }
+    }
+    let asked: std::collections::BTreeSet<&str> =
+        pairs.iter().map(|(written, ..)| written.as_str()).collect();
+    assert_eq!((pairs.len(), asked.len()), (11_801, 11_801));
+    // NOT before EXISTS, which the parser reads by a path of its own.
+    let exists = "EXISTS (SELECT 1)";
+    let not = Level::Not;
+    for &(level, j) in infix.iter() {
+        pairs.push((
+            format!("NOT {exists} {j} b"),
+            format!("(NOT ({exists})) {j} b"),
+            format!("NOT (({exists}) {j} b)"),
+            contest(not, level),
+        ));
+    }
+    for &(level, q) in &postfix {
+        pairs.push((
+            format!("NOT {exists} {q}"),
+            format!("(NOT ({exists})) {q}"),
+            format!("NOT (({exists}) {q})"),
+            contest(not, level),
+        ));
+    }
+    assert_eq!(pairs.len(), 11_801 + 74 + 23);
+    let mut found = [0; 3];
+    for (written, left, right, pair) in &pairs {
+        found[*pair as usize] += 1;
+        match pair {
+            Pair::Left => assert_eq!(grouping(written), grouping(left), "{written}"),
+            Pair::Right => assert_eq!(grouping(written), grouping(right), "{written}"),
+            Pair::Refused => {}
+        }
+        // The columns need not exist: the grammar's refusal comes before any name.
+        let sql = format!("SELECT {written} FROM t");
+        let refused = match support::bind(&c, "postgres", DEFAULT_PATH, &sql) {
+            Ok(_) => false,
+            Err(error) => support::parts(&error).0 == "42601",
+        };
+        assert_eq!(refused, *pair == Pair::Refused, "{sql}");
+    }
+    // 17.11 groups 8,721 of the 11,801 to the left and 2,909 to the right, and refuses
+    // 171; of the 97 with EXISTS only OR and AND leave the NOT its operand alone.
+    assert_eq!(found, [8_721 + 2, 2_909 + 95, 171]);
+}
+
+/// The outermost operation of a bound expression, by the operator's name or the
+/// construct's words. An IN list is an OR of comparisons: one of one element is its
+/// comparison.
+fn head(expr: &nucleus_sql::Expr) -> String {
+    match &expr.head {
+        nucleus_sql::Head::Op(op) => op.operator.clone(),
+        nucleus_sql::Head::Or if expr.args.len() == 1 => head(&expr.args[0]),
+        nucleus_sql::Head::Not => "NOT".to_owned(),
+        nucleus_sql::Head::Exists { negated: false } => "EXISTS".to_owned(),
+        other => format!("{other:?}"),
+    }
+}
+
+/// `t_operator_grouping` (card C-2q): what the grouping of a statement decides, its
+/// types, its record and its refusal. 17.11's answers:
+/// `~/.cache/nv3-review/C-2q-probes/ty/out/e.out`, `f.out` and `i.out`.
+#[test]
+fn t_operator_grouping() {
+    let c = MemCatalog::new();
+    let bound = |sql: &str| support::bind(&c, "postgres", DEFAULT_PATH, sql).expect(sql);
+    // D-1: the expression's type and its outermost operation.
+    for (sql, r#type, operation) in [
+        ("SELECT -a ^ 2 FROM t", "double precision", "^"),
+        ("SELECT +a ^ 2 FROM t", "double precision", "^"),
+        ("SELECT ~a + 1 FROM t", "integer", "~"),
+        ("SELECT @ a - 5 FROM t", "integer", "@"),
+        ("SELECT |/ 4 + 5", "double precision", "|/"),
+        (
+            "SELECT NOT EXISTS (SELECT 1 FROM u) IS NULL FROM t",
+            "boolean",
+            "NOT",
+        ),
+        (
+            "SELECT NOT EXISTS (SELECT 1 FROM u) = true FROM t",
+            "boolean",
+            "NOT",
+        ),
+        (
+            "SELECT NOT EXISTS (SELECT 1 FROM u) IN (true, false) FROM t",
+            "boolean",
+            "NOT",
+        ),
+        // The name was `exists`, as if no NOT were there.
+        (
+            "SELECT NOT EXISTS (SELECT 1 FROM u) FROM t",
+            "boolean",
+            "NOT",
+        ),
+        // D-2: what follows the query's parentheses is applied to the comparison.
+        (
+            "SELECT a = ANY (SELECT a FROM u) IN (true) FROM t",
+            "boolean",
+            "=",
+        ),
+        (
+            "SELECT a = ANY (SELECT a FROM u)::text LIKE 't%' FROM t",
+            "boolean",
+            "~~",
+        ),
+        ("SELECT true = b ~ 'x' FROM t", "boolean", "="),
+        ("SELECT b ~ 'x' IN (true) FROM t", "boolean", "="),
+    ] {
+        let statement = bound(sql);
+        assert_eq!(
+            support::outputs(&statement),
+            [("?column?".to_owned(), r#type.to_owned())],
+            "{sql}"
+        );
+        let item = &one_select(&statement).select_list[0].expr;
+        assert_eq!(head(item), operation, "{sql}");
+    }
+    let ordered = "SELECT a FROM t ORDER BY -a ^ 2";
+    let statement = bound(ordered);
+    assert_eq!(
+        support::outputs(&statement),
+        [("a".to_owned(), "integer".to_owned())]
+    );
+    let key = &statement.query.as_ref().unwrap().order_by[0].key;
+    assert_eq!(head(order_expr(key)), "^", "{ordered}");
+    run(
+        &c,
+        "postgres",
+        DEFAULT_PATH,
+        "SELECT ~$1 + 1",
+        Expect::Params(&[("?column?", "integer")], &[23]),
+    );
+    // Rows a statement reads, deletes or changes: the condition is a NOT, over what
+    // is written after EXISTS too.
+    for (sql, below) in [
+        (
+            "SELECT a FROM t WHERE NOT EXISTS (SELECT 1 FROM u WHERE u.a = t.a) IS NULL",
+            "Is(Null)",
+        ),
+        (
+            "DELETE FROM t WHERE NOT EXISTS (SELECT 1 FROM u) IS NULL",
+            "Is(Null)",
+        ),
+        (
+            "UPDATE t SET b = 'q' WHERE NOT EXISTS (SELECT 1 FROM u) IS DISTINCT FROM true",
+            "IsDistinctFrom",
+        ),
+        ("DELETE FROM t WHERE NOT EXISTS (SELECT 1 FROM u)", "EXISTS"),
+    ] {
+        let statement = bound(sql);
+        let condition = if statement.query.is_some() {
+            one_select(&statement).where_clause.as_ref()
+        } else {
+            statement.where_clause.as_ref()
+        }
+        .expect(sql);
+        assert_eq!(head(condition), "NOT", "{sql}");
+        let inner = head(&condition.args[0]);
+        assert!(inner.starts_with(below), "{sql}: {inner}");
+    }
+    // The types an operand has only where it stands as on 17.11.
+    for (sql, expected) in [
+        (
+            "SELECT 'a' = ANY (SELECT b FROM t)::text FROM t",
+            Expect::Outputs(&[("text", "text")]),
+        ),
+        (
+            "SELECT 'a' = ANY (SELECT b FROM t)::text::text[] FROM t",
+            Expect::Outputs(&[("text", "text[]")]),
+        ),
+        // The query's own `)` ends it, with others, a second quantifier and comments
+        // inside.
+        (
+            "SELECT 'a' = ANY (SELECT (b) FROM t WHERE (a = 1))::text FROM t",
+            Expect::Outputs(&[("text", "text")]),
+        ),
+        (
+            "SELECT 'a' = ANY (SELECT b FROM t WHERE a = ANY (SELECT a FROM u))::text FROM t",
+            Expect::Outputs(&[("text", "text")]),
+        ),
+        (
+            "SELECT 'x' = ANY /* c */ (/* c */ SELECT b FROM t)::text FROM t",
+            Expect::Outputs(&[("text", "text")]),
+        ),
+        (
+            "SELECT b !~~* ALL (SELECT d FROM u)::text FROM t",
+            Expect::Outputs(&[("text", "text")]),
+        ),
+        // Written inside the quantifier's parentheses, the cast is the query's.
+        (
+            "SELECT 1 = ANY ((SELECT ARRAY[1,2])::int4[]) FROM t",
+            Expect::Outputs(&[("?column?", "boolean")]),
+        ),
+        (
+            "SELECT (a = 1) = true FROM t",
+            Expect::Outputs(&[("?column?", "boolean")]),
+        ),
+        (
+            "SELECT a IS NULL IS NULL FROM t",
+            Expect::Outputs(&[("?column?", "boolean")]),
+        ),
+        (
+            "SELECT a IN (1) IN (true) FROM t",
+            Expect::Outputs(&[("?column?", "boolean")]),
+        ),
+        (
+            "SELECT a = 1 IS NULL FROM t",
+            Expect::Outputs(&[("?column?", "boolean")]),
+        ),
+        (
+            "SELECT a IN (1) = true FROM t",
+            Expect::Outputs(&[("?column?", "boolean")]),
+        ),
+        // BETWEEN's low bound is a `b_expr`.
+        (
+            "SELECT true BETWEEN a IS DISTINCT FROM 1 AND true FROM t",
+            Expect::Outputs(&[("?column?", "boolean")]),
+        ),
+        (
+            "SELECT true BETWEEN a = 1 IS NOT DISTINCT FROM true AND true FROM t",
+            Expect::Outputs(&[("?column?", "boolean")]),
+        ),
+        (
+            "SELECT true BETWEEN b ~ 'x' AND true FROM t",
+            Expect::Outputs(&[("?column?", "boolean")]),
+        ),
+        (
+            "SELECT true BETWEEN (a IS NULL) AND true FROM t",
+            Expect::Outputs(&[("?column?", "boolean")]),
+        ),
+        // D-5: the minuses over a constant are its sign wherever it stands.
+        (
+            "SELECT -2147483648 + 1",
+            Expect::Outputs(&[("?column?", "integer")]),
+        ),
+        (
+            "SELECT -2147483648 * a FROM t",
+            Expect::Outputs(&[("?column?", "integer")]),
+        ),
+        (
+            "SELECT ~ -2147483648",
+            Expect::Outputs(&[("?column?", "integer")]),
+        ),
+        (
+            "SELECT + -2147483648",
+            Expect::Outputs(&[("?column?", "integer")]),
+        ),
+        (
+            "SELECT -(-(-2147483648))",
+            Expect::Outputs(&[("?column?", "integer")]),
+        ),
+        (
+            "SELECT -0x80000000 + 1",
+            Expect::Outputs(&[("?column?", "integer")]),
+        ),
+        (
+            "SELECT - -2147483648",
+            Expect::Outputs(&[("?column?", "bigint")]),
+        ),
+        (
+            "SELECT - +2147483648",
+            Expect::Outputs(&[("?column?", "bigint")]),
+        ),
+        (
+            "SELECT -9223372036854775808 + 1",
+            Expect::Outputs(&[("?column?", "bigint")]),
+        ),
+        (
+            "SELECT -5 * a FROM t",
+            Expect::Outputs(&[("?column?", "integer")]),
+        ),
+    ] {
+        run(&c, "postgres", DEFAULT_PATH, sql, expected);
+    }
+    // The sign is no call; over a column it is one.
+    let calls = |sql: &str| {
+        let statement = bound(sql);
+        let functions = &statement.privileges.functions;
+        functions.iter().any(|function| function.name == "int4um")
+    };
+    assert!(!calls("SELECT -5 * a FROM t"));
+    assert!(calls("SELECT -a * 5 FROM t"));
+    // What the grouping makes a fault of the types.
+    const NO_OPERATOR: &str = "No operator matches the given name and argument types. You might need to add explicit type casts.";
+    const NOT_UNIQUE: &str =
+        "Could not choose a best candidate operator. You might need to add explicit type casts.";
+    for (sql, code, message, hint) in [
+        (
+            "SELECT -'5' ^ 2",
+            "42725",
+            "operator is not unique: - unknown",
+            NOT_UNIQUE,
+        ),
+        (
+            "SELECT -$1 ^ 2",
+            "42725",
+            "operator is not unique: - unknown",
+            NOT_UNIQUE,
+        ),
+        (
+            "SELECT NOT EXISTS (SELECT 1 FROM u)::text FROM t",
+            "42804",
+            "argument of NOT must be type boolean, not type text",
+            "",
+        ),
+        (
+            "SELECT a = ANY (SELECT a FROM u) + 1 FROM t",
+            "42883",
+            "operator does not exist: boolean + integer",
+            NO_OPERATOR,
+        ),
+        (
+            "SELECT 1 = ANY (SELECT ARRAY[1,2])::int4[] FROM t",
+            "42883",
+            "operator does not exist: integer = integer[]",
+            NO_OPERATOR,
+        ),
+        (
+            "SELECT a = b ~ 'x' FROM t",
+            "42883",
+            "operator does not exist: integer = boolean",
+            NO_OPERATOR,
+        ),
+        (
+            "SELECT b LIKE d ~ 'q' FROM t, u",
+            "42883",
+            "operator does not exist: text ~~ boolean",
+            NO_OPERATOR,
+        ),
+        (
+            "SELECT b ~ 'x' LIKE 't' FROM t",
+            "42883",
+            "operator does not exist: boolean ~~ unknown",
+            NO_OPERATOR,
+        ),
+    ] {
+        run(
+            &c,
+            "postgres",
+            DEFAULT_PATH,
+            sql,
+            Expect::Err(code, message, "", hint),
+        );
+    }
+    // The array of a quantifier holds an expression of every level. `text[] || text[]`
+    // is no operator of the slice, so the parse is what there is to see.
+    assert_eq!(grouping("b ~~ ANY (r || s)"), "(b ~~ ANY ((r || s)))");
+    // 42601 with the word as the statement or the tree has it.
+    for (token, statements) in [
+        // D-2: no infix operator stands before the quantifier.
+        ("ANY", &["UPDATE t SET c = ANY (SELECT a FROM u)"][..]),
+        ("ALL", &["SELECT a <> + ALL (SELECT a FROM u) FROM t"]),
+        ("any", &["SELECT any((SELECT 1))"]),
+        // D-3: the levels that do not associate.
+        (
+            "=",
+            &[
+                "SELECT a = 1 = true FROM t",
+                "SELECT a = 1 = ANY (ARRAY[true]) FROM t",
+                "UPDATE t SET b = 'x' WHERE a = 1 = true",
+                "SELECT a FROM t JOIN u ON t.a = u.a = true",
+                "SELECT CASE WHEN a = 1 = true THEN 1 END FROM t",
+                // Before any name is looked up.
+                "SELECT a FROM t WHERE a = zz = 1",
+                "SELECT a FROM nope WHERE a = 1 = 1",
+            ],
+        ),
+        (
+            "<",
+            &["SELECT a < 5 < c FROM t", "DELETE FROM t WHERE a < 5 < 7"],
+        ),
+        ("<>", &["SELECT a = 1 <> (c = 1) FROM t"]),
+        (
+            "IS",
+            &[
+                "SELECT a IS DISTINCT FROM 1 IS NULL FROM t",
+                "SELECT a IS DISTINCT FROM 1 IS DISTINCT FROM true FROM t",
+            ],
+        ),
+        (
+            "LIKE",
+            &[
+                "SELECT b LIKE 'x' LIKE 't' FROM t",
+                "SELECT true BETWEEN b LIKE 'x' AND true FROM t",
+            ],
+        ),
+        (
+            "IN",
+            &[
+                "SELECT b LIKE 'x' IN (true) FROM t",
+                "SELECT a BETWEEN 1 AND 2 IN (true) FROM t",
+                "SELECT true BETWEEN a IN (1) AND true FROM t",
+            ],
+        ),
+        (
+            "BETWEEN",
+            &["SELECT a BETWEEN 1 AND 2 BETWEEN false AND true FROM t"],
+        ),
+        // D-4: the words a low bound does not have.
+        (
+            "NOT",
+            &[
+                "SELECT true BETWEEN NOT true AND true FROM t",
+                "SELECT true BETWEEN a = NOT true AND true FROM t",
+            ],
+        ),
+        ("NULL", &["SELECT true BETWEEN a IS NULL AND true FROM t"]),
+    ] {
+        all_fail(&c, near(token), statements);
+    }
+    all_fail(
+        &c,
+        near("ANY"),
+        &["SELECT true BETWEEN a = ANY (ARRAY[1]) AND true FROM t"],
+    );
 }
