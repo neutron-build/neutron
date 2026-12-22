@@ -179,9 +179,15 @@ pub enum BindError {
     /// function the statement calls (card C-2b).
     #[error("permission denied for function {0}")]
     PermissionDeniedFunction(String),
-    /// 42P01 `relation "%s" in FOR UPDATE clause not found in FROM clause` (§4).
-    #[error("relation \"{0}\" in FOR UPDATE clause not found in FROM clause")]
-    LockRelationNotFound(String),
+    /// 42P01 `relation "%s" in %s clause not found in FROM clause` (§4), with the
+    /// words of the clause that names the relation (card C-2p, D-4).
+    #[error("relation \"{relation}\" in {lock} clause not found in FROM clause")]
+    LockRelationNotFound {
+        /// The locking clause: `FOR UPDATE` or `FOR SHARE`.
+        lock: &'static str,
+        /// The name OF gives.
+        relation: String,
+    },
     /// 42712 `table name "%s" specified more than once` (§2.4).
     #[error("table name \"{0}\" specified more than once")]
     TableNameRepeated(String),
@@ -469,6 +475,30 @@ pub enum BindError {
     /// 42601 `multiple OFFSET clauses not allowed`: an OFFSET written over a parenthesized query whose own already holds one (PG17 `insertSelectOptions`; §2.6; card C-2k, D-3).
     #[error("multiple OFFSET clauses not allowed")]
     MultipleOffset,
+    /// 42601 `multiple limit options not allowed`: an OFFSET, LIMIT or FETCH
+    /// written over a parenthesized query that holds a FETCH … WITH TIES (PG17
+    /// `insertSelectOptions`; card C-2p, D-1).
+    #[error("multiple limit options not allowed")]
+    MultipleLimitOptions,
+    /// 42601 `WITH TIES cannot be specified without ORDER BY clause`: the query,
+    /// through its parentheses, has no ORDER BY when the FETCH is reached (PG17
+    /// `insertSelectOptions`; card C-2p, D-1).
+    #[error("WITH TIES cannot be specified without ORDER BY clause")]
+    TiesWithoutOrderBy,
+    /// 42601 `SKIP LOCKED and WITH TIES options cannot be used together` (PG17
+    /// `insertSelectOptions`; card C-2p, D-1).
+    #[error("SKIP LOCKED and WITH TIES options cannot be used together")]
+    TiesWithSkipLocked,
+    /// 42601 `%s must specify unqualified relation names`: a name of more than one
+    /// part in a locking clause's OF (PG17 `transformLockingClause`; card C-2p,
+    /// D-4).
+    #[error("{0} must specify unqualified relation names")]
+    LockNameQualified(&'static str),
+    /// 42P10 `argument of %s must not contain variables`: a LIMIT, OFFSET or FETCH
+    /// count that reads a column of its own query, a subquery's read included; an
+    /// outer query's column is legal (PG17 `checkExprIsVarFree`; card C-2p, D-2).
+    #[error("argument of {0} must not contain variables")]
+    LimitVariables(&'static str),
     /// 42601 `non-integer constant in ORDER BY`: a constant of an ORDER BY
     /// item that is not an integer position, of any body: a string, a number
     /// past int4 (PG17's lexer reading an integer past int4 as a float
@@ -555,6 +585,10 @@ impl BindError {
             | NonIntegerGroupBy
             | MultipleLimit
             | MultipleOffset
+            | MultipleLimitOptions
+            | TiesWithoutOrderBy
+            | TiesWithSkipLocked
+            | LockNameQualified(_)
             | TypeKeywordCall { .. }
             | NonIntegerOrderBy
             | DefaultNotAllowed => (SYNTAX_ERROR, self.to_string(), None, None),
@@ -593,7 +627,7 @@ impl BindError {
             }
             // Returned above, before the match: an input error keeps its own code.
             Input(_) => (SYNTAX_ERROR, self.to_string(), None, None),
-            RelationNotFound(_) | MissingFromEntry(_) | LockRelationNotFound(_) => {
+            RelationNotFound(_) | MissingFromEntry(_) | LockRelationNotFound { .. } => {
                 (UNDEFINED_TABLE, self.to_string(), None, None)
             }
             UnreachableFromEntry(name) => (
@@ -660,9 +694,8 @@ impl BindError {
             ColumnRepeated(_) | UsingColumnRepeated(_) => {
                 (DUPLICATE_COLUMN, self.to_string(), None, None)
             }
-            OrderByPosition(_) | GroupByPosition(_) | DistinctOrderBy | NoUniqueConstraint => {
-                (INVALID_COLUMN_REFERENCE, self.to_string(), None, None)
-            }
+            OrderByPosition(_) | GroupByPosition(_) | DistinctOrderBy | NoUniqueConstraint
+            | LimitVariables(_) => (INVALID_COLUMN_REFERENCE, self.to_string(), None, None),
             Ungrouped(_) | AggregateNotAllowed(_) | NestedAggregate => {
                 (GROUPING_ERROR, self.to_string(), None, None)
             }

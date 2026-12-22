@@ -57,6 +57,9 @@
 //! Card C-2q: `t_operator_pairs`, every ordered pair of the operators the binder
 //! accepts by the levels of PG17's gram.y, and `t_operator_grouping`, what the
 //! grouping decides on 17.11.
+//!
+//! Card C-2p: `t_limit_options`, the row-limit options and the words of the locking
+//! clauses, and `t_limit_scope`, what a LIMIT or OFFSET count reads.
 
 // Test code: its helpers may unwrap and panic (PLAN-v3 §6.1).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -4973,4 +4976,475 @@ fn t_operator_grouping() {
         near("ANY"),
         &["SELECT true BETWEEN a = ANY (ARRAY[1]) AND true FROM t"],
     );
+}
+
+/// Each query of a chain of parentheses, the outermost first: whether it holds an
+/// OFFSET, a LIMIT or FETCH, and WITH TIES.
+fn row_limits(query: &nucleus_sql::BoundQuery) -> Vec<[bool; 3]> {
+    let mut found = Vec::new();
+    let mut query = query;
+    loop {
+        found.push([
+            query.offset.is_some(),
+            query.limit.is_some(),
+            query.with_ties,
+        ]);
+        match &query.body {
+            nucleus_sql::SetExpr::Query(inner) => query = inner,
+            _ => return found,
+        }
+    }
+}
+
+/// `t_limit_options` (card C-2p, D-1 and D-4; verdict C-2n, F5 and F12; verdict C-2k,
+/// F6): FETCH … WITH TIES beside the query's other clauses, FETCH's count by LIMIT's
+/// name, and what OF names. 17.11's answers: `~/.cache/nv3-review/C-2p-probes/out/`
+/// `p5.out`, `p12.out`, `j1.out` and `j2.out`.
+#[test]
+fn t_limit_options() {
+    let c = MemCatalog::new();
+    let syntax = |message: &str| ("42601", message.to_owned());
+    // No ORDER BY of the query's own, before any name of it is looked up.
+    all_fail(
+        &c,
+        syntax("WITH TIES cannot be specified without ORDER BY clause"),
+        &[
+            "SELECT a FROM t FETCH FIRST 1 ROW WITH TIES",
+            "INSERT INTO u (a) SELECT a FROM t FETCH FIRST 1 ROW WITH TIES",
+            "INSERT INTO u (a) VALUES (1) FETCH FIRST 1 ROW WITH TIES",
+            "(VALUES (1)) FETCH FIRST 1 ROW WITH TIES",
+            "SELECT 1 FROM (SELECT a FROM t FETCH FIRST 1 ROW WITH TIES) x",
+            "SELECT 1 UNION (SELECT a FROM t FETCH FIRST 1 ROW WITH TIES)",
+            "SELECT a FROM zz FETCH FIRST 1 ROW WITH TIES",
+            "SELECT zz FROM t FETCH FIRST 1 ROW WITH TIES",
+        ],
+    );
+    all_fail(
+        &c,
+        syntax("SKIP LOCKED and WITH TIES options cannot be used together"),
+        &[
+            "SELECT a FROM t ORDER BY a FETCH FIRST 1 ROW WITH TIES FOR UPDATE SKIP LOCKED",
+            "SELECT a FROM t ORDER BY a FETCH FIRST 1 ROW WITH TIES FOR UPDATE FOR SHARE SKIP LOCKED",
+            "SELECT a FROM t ORDER BY a FETCH FIRST 1 ROW WITH TIES FOR UPDATE OF zz SKIP LOCKED",
+            "((SELECT a FROM t FOR UPDATE SKIP LOCKED) ORDER BY a) FETCH FIRST 1 ROW WITH TIES",
+        ],
+    );
+    all_fail(
+        &c,
+        syntax("multiple limit options not allowed"),
+        &[
+            "((SELECT a FROM t ORDER BY a) FETCH FIRST 1 ROW WITH TIES) OFFSET 1",
+            "((SELECT a FROM t ORDER BY a FETCH FIRST 1 ROW WITH TIES) FOR UPDATE) OFFSET 1",
+        ],
+    );
+    // A second clause of a kind comes before the options.
+    for (kind, statements) in [
+        (
+            "LIMIT",
+            &[
+                "(SELECT a FROM t ORDER BY a FETCH FIRST 1 ROW WITH TIES) LIMIT 1",
+                "(SELECT a FROM t LIMIT 1) FETCH FIRST 1 ROW WITH TIES",
+            ][..],
+        ),
+        (
+            "OFFSET",
+            &["(SELECT a FROM t ORDER BY a FETCH FIRST 1 ROW WITH TIES OFFSET 1) OFFSET 2"],
+        ),
+        (
+            "ORDER BY",
+            &["(SELECT a FROM t ORDER BY a FETCH FIRST 1 ROW WITH TIES) ORDER BY a"],
+        ),
+    ] {
+        all_fail(
+            &c,
+            syntax(&format!("multiple {kind} clauses not allowed")),
+            statements,
+        );
+    }
+    // An ORDER BY fault comes before what the counts are.
+    all_fail(
+        &c,
+        ("42703", "column \"zz\" does not exist".to_owned()),
+        &[
+            "SELECT a FROM t ORDER BY zz FETCH FIRST 1 ROW WITH TIES",
+            "(SELECT a FROM t ORDER BY zz) LIMIT 1",
+            // And a name's fault before OF's.
+            "SELECT zz FROM t FOR UPDATE OF public.t",
+        ],
+    );
+    // What binds: each clause stays on the query it is written on, WITH TIES too. The
+    // queries from the outermost in, each its OFFSET, its LIMIT and its WITH TIES.
+    const NONE: [bool; 3] = [false, false, false];
+    const OFFSET: [bool; 3] = [true, false, false];
+    const LIMIT: [bool; 3] = [false, true, false];
+    const TIES: [bool; 3] = [false, true, true];
+    for (sql, written) in [
+        (
+            "(SELECT a FROM t ORDER BY a FETCH FIRST 1 ROW WITH TIES)",
+            &[NONE, TIES][..],
+        ),
+        (
+            "((SELECT a FROM t ORDER BY a) OFFSET 1) FETCH FIRST 1 ROW WITH TIES",
+            &[TIES, OFFSET, NONE],
+        ),
+        (
+            "(SELECT 1 UNION SELECT 2 ORDER BY 1) FETCH FIRST 1 ROW WITH TIES",
+            &[TIES, NONE],
+        ),
+        (
+            "SELECT a FROM t ORDER BY a FETCH FIRST 1 ROW WITH TIES FOR UPDATE NOWAIT",
+            &[TIES],
+        ),
+        // Written outside the query that holds the WITH TIES, SKIP LOCKED is legal.
+        (
+            "(SELECT a FROM t ORDER BY a FETCH FIRST 1 ROW WITH TIES) FOR UPDATE SKIP LOCKED",
+            &[NONE, TIES],
+        ),
+        (
+            "SELECT 1 FROM (SELECT a FROM t ORDER BY a FETCH FIRST 1 ROW WITH TIES) x FOR UPDATE SKIP LOCKED",
+            &[NONE],
+        ),
+        ("(SELECT a FROM t LIMIT 1) OFFSET 2", &[OFFSET, LIMIT]),
+        ("(SELECT a FROM t OFFSET 2) LIMIT 1", &[LIMIT, OFFSET]),
+    ] {
+        let statement = support::bind(&c, "postgres", DEFAULT_PATH, sql).expect(sql);
+        assert_eq!(support::outputs(&statement)[0].1, "integer", "{sql}");
+        assert_eq!(
+            row_limits(statement.query.as_ref().unwrap()),
+            written,
+            "{sql}"
+        );
+        // The FROM subquery of the one statement that has one.
+        for entry in &statement.range_table {
+            if let nucleus_sql::RteKind::Subquery { query } = &entry.kind {
+                assert_eq!(row_limits(query), [TIES], "{sql}");
+            }
+        }
+    }
+    // FETCH's count is LIMIT's. A parameter typed by ORDER BY, or by the client.
+    all_fail(
+        &c,
+        (
+            "42804",
+            "argument of LIMIT must be type bigint, not type boolean".to_owned(),
+        ),
+        &["SELECT a FROM t FETCH FIRST true ROW ONLY"],
+    );
+    for (sql, given, clause) in [
+        (
+            "SELECT a FROM t FETCH FIRST $1 ROWS ONLY",
+            &[25][..],
+            "LIMIT",
+        ),
+        ("(SELECT 1 FROM t ORDER BY $1) OFFSET $1", &[], "OFFSET"),
+        ("(SELECT 1 FROM t ORDER BY $1) LIMIT $1", &[], "LIMIT"),
+    ] {
+        let error = support::bind_with(&c, "postgres", DEFAULT_PATH, sql, given).expect_err(sql);
+        let message = format!("argument of {clause} must be type bigint, not type text");
+        assert_eq!(
+            support::parts(&error),
+            ("42804".to_owned(), message, None, None),
+            "{sql}"
+        );
+    }
+    // The clause names itself where OF names nothing of the query.
+    for (name, statements) in [
+        (
+            "zz",
+            &[
+                "SELECT a FROM t FOR SHARE OF zz",
+                "SELECT a FROM t FOR UPDATE OF t FOR SHARE OF zz",
+                "SELECT a FROM t FOR SHARE OF zz FOR UPDATE OF yy",
+            ][..],
+        ),
+        ("ZZ", &["SELECT a FROM t FOR SHARE OF \"ZZ\" NOWAIT"]),
+    ] {
+        let message = format!("relation \"{name}\" in FOR SHARE clause not found in FROM clause");
+        all_fail(&c, ("42P01", message), statements);
+    }
+    all_fail(
+        &c,
+        syntax("FOR UPDATE must specify unqualified relation names"),
+        &["SELECT a FROM t FOR UPDATE OF public.t"],
+    );
+    all_fail(
+        &c,
+        syntax("FOR SHARE must specify unqualified relation names"),
+        &["SELECT a FROM t FOR SHARE OF t.a"],
+    );
+    all_fail(
+        &c,
+        (
+            "0A000",
+            "FOR UPDATE is not allowed with aggregate functions".to_owned(),
+        ),
+        &["SELECT count(*) FROM t FOR UPDATE OF public.t"],
+    );
+}
+
+/// `t_limit_scope` (card C-2p, D-2 and D-3; verdict C-2n, F11): a LIMIT or OFFSET count
+/// is bound in its own query's scope, where a column of that query is refused and an
+/// outer query's is legal. 17.11's answers:
+/// `~/.cache/nv3-review/C-2p-probes/out/` `p11.out`, `p12.out`, `j1.out` and `j2.out`.
+#[test]
+fn t_limit_scope() {
+    let c = MemCatalog::new();
+    let variables = |clause: &str| {
+        (
+            "42P10",
+            format!("argument of {clause} must not contain variables"),
+        )
+    };
+    all_fail(
+        &c,
+        variables("LIMIT"),
+        &[
+            // A subquery's own column, where an outer query has one of the name.
+            "DELETE FROM t WHERE a = (SELECT a FROM u LIMIT a)",
+            "UPDATE t SET a = (SELECT a FROM u LIMIT a)",
+            "SELECT (SELECT a FROM u LIMIT a) FROM t",
+            "SELECT a FROM t WHERE a IN (SELECT a FROM u LIMIT a)",
+            "DELETE FROM t RETURNING (SELECT 1 FROM u LIMIT a)",
+            // The statement's own.
+            "SELECT a FROM t LIMIT a",
+            "SELECT 1 FROM t x LIMIT x.a",
+            "SELECT 1 FROM t LIMIT public.t.a",
+            "SELECT 1 FROM t, u LIMIT c",
+            "SELECT count(*) FROM t LIMIT a",
+            "SELECT 1 FROM (SELECT a AS k FROM t) x LIMIT k",
+            // Of a join, a merged column too.
+            "SELECT 1 FROM t JOIN u USING (a) LIMIT a",
+            "SELECT 1 FROM t FULL JOIN u USING (a) LIMIT a",
+            "SELECT 1 FROM t NATURAL JOIN u LIMIT u.a",
+            "SELECT a FROM t LIMIT b::int8",
+            // Read by a subquery of the count, or by a FROM subquery of that.
+            "SELECT a FROM t LIMIT (SELECT i FROM tv WHERE i = t.a)",
+            "SELECT a FROM t LIMIT (SELECT 1 FROM (SELECT t.a) x)",
+            "SELECT a FROM t LIMIT (SELECT 1 LIMIT t.a)",
+            "SELECT a FROM t LIMIT (SELECT 1 WHERE 1 = ANY (SELECT t.a))",
+            // A VALUES list's.
+            "VALUES (1) LIMIT column1",
+            "VALUES (1) LIMIT (SELECT column1)",
+            "SELECT 1 FROM (SELECT 1 AS column1) x WHERE 1 IN (VALUES (1) LIMIT column1)",
+            "INSERT INTO t (a) SELECT a FROM u LIMIT a",
+        ],
+    );
+    all_fail(
+        &c,
+        variables("OFFSET"),
+        &[
+            "SELECT (SELECT a FROM u LIMIT c OFFSET a) FROM t",
+            "SELECT a FROM t OFFSET a ROWS",
+            "SELECT DISTINCT a FROM t OFFSET a",
+            // The innermost query's OFFSET first, and every OFFSET before a LIMIT.
+            "(SELECT a FROM u OFFSET a) LIMIT 1",
+            "((SELECT a FROM u) LIMIT 1) OFFSET a",
+            "SELECT 1 FROM t, u OFFSET u.a LIMIT t.zz",
+            "SELECT a FROM t OFFSET (SELECT sum(t.a + u.a) FROM u)",
+            "VALUES (1), (2) OFFSET column1",
+        ],
+    );
+    // An outer query's column is legal, the nearest query's of the name: its entry and
+    // its level.
+    for (sql, relation, name, level) in [
+        (
+            "DELETE FROM t WHERE a = (SELECT a FROM u LIMIT c)",
+            "t",
+            "c",
+            0,
+        ),
+        ("SELECT (SELECT a FROM u LIMIT t.a) FROM t", "t", "a", 0),
+        ("SELECT (SELECT 1 LIMIT c) FROM t", "t", "c", 0),
+        (
+            "SELECT (SELECT (SELECT i FROM tv LIMIT a) FROM u) FROM t",
+            "u",
+            "a",
+            1,
+        ),
+        // A set operation has no scope of its own.
+        (
+            "SELECT (SELECT a FROM u UNION SELECT 1 LIMIT a) FROM t",
+            "t",
+            "a",
+            0,
+        ),
+    ] {
+        let statement = support::bind(&c, "postgres", DEFAULT_PATH, sql).expect(sql);
+        let mut read = Vec::new();
+        statement.for_each_expr(&mut |expr| {
+            if let nucleus_sql::Head::Column {
+                rte,
+                name,
+                clause: nucleus_sql::Clause::Limit,
+                ..
+            } = &expr.head
+            {
+                read.push((*rte, name.clone(), expr.var_level));
+            }
+        });
+        let [(rte, column, at)] = read.as_slice() else {
+            panic!("{sql}: not one column in LIMIT: {read:?}");
+        };
+        let entry = &statement.range_table[*rte];
+        assert_eq!(
+            (entry.exposed.as_deref(), column.as_str(), *at, entry.level),
+            (Some(relation), name, level, level),
+            "{sql}"
+        );
+    }
+    // Whole subqueries that read nothing of the count's own query; a table of the same
+    // name inside is another one, and so is the outer query's.
+    for sql in [
+        "SELECT a FROM t LIMIT (SELECT t.a FROM t LIMIT 1)",
+        "SELECT (SELECT a FROM u LIMIT (SELECT t.a)) FROM t",
+        "SELECT a FROM t LIMIT (SELECT u.a FROM u LIMIT 1) OFFSET (SELECT count(*) FROM u)",
+    ] {
+        run(
+            &c,
+            "postgres",
+            DEFAULT_PATH,
+            sql,
+            Expect::Outputs(&[("a", "integer")]),
+        );
+    }
+    // An aggregate of the query in a subquery of its count.
+    for (clause, statements) in [
+        (
+            "LIMIT",
+            &[
+                "SELECT a FROM t LIMIT (SELECT count(t.a) FROM u)",
+                "SELECT (SELECT a FROM u LIMIT (SELECT count(u.a) FROM tv)) FROM t",
+                "SELECT a FROM t LIMIT count(a) + zz",
+                "VALUES (1) LIMIT (SELECT count(column1) FROM u)",
+            ][..],
+        ),
+        (
+            "OFFSET",
+            &["SELECT a FROM t OFFSET (SELECT count(a) FROM (SELECT 1) x)"],
+        ),
+    ] {
+        let message = format!("aggregate functions are not allowed in {clause}");
+        all_fail(&c, ("42803", message), statements);
+    }
+    // The count's type comes before its columns, and OFFSET before LIMIT.
+    for (clause, statements) in [
+        (
+            "LIMIT",
+            &[
+                "SELECT a FROM t LIMIT a::text",
+                "VALUES (1, 'x') LIMIT column2",
+            ][..],
+        ),
+        ("OFFSET", &["SELECT a FROM t LIMIT a::text OFFSET b"]),
+    ] {
+        let message = format!("argument of {clause} must be type bigint, not type text");
+        all_fail(&c, ("42804", message), statements);
+    }
+    // A name's fault comes before both.
+    const TARGET_A: &str = "There is a column named \"a\" in table \"t\", but it cannot be referenced from this part of the query.";
+    const TARGET_C: &str = "There is a column named \"c\" in table \"t\", but it cannot be referenced from this part of the query.";
+    for (sql, code, message, detail, hint) in [
+        (
+            "SELECT 1 FROM t, u LIMIT a",
+            "42702",
+            "column reference \"a\" is ambiguous",
+            "",
+            "",
+        ),
+        (
+            "SELECT 1 FROM t x LIMIT t.a",
+            "42P01",
+            "invalid reference to FROM-clause entry for table \"t\"",
+            "",
+            "Perhaps you meant to reference the table alias \"x\".",
+        ),
+        (
+            "SELECT a FROM t LIMIT a + zz",
+            "42703",
+            "column \"zz\" does not exist",
+            "",
+            "",
+        ),
+        (
+            "(SELECT a FROM u LIMIT a) OFFSET zz",
+            "42703",
+            "column \"zz\" does not exist",
+            "",
+            "",
+        ),
+        (
+            "SELECT a FROM t HAVING zz LIMIT a",
+            "42703",
+            "column \"zz\" does not exist",
+            "",
+            "",
+        ),
+        (
+            "SELECT DISTINCT a FROM t ORDER BY c LIMIT a",
+            "42P10",
+            "for SELECT DISTINCT, ORDER BY expressions must appear in select list",
+            "",
+            "",
+        ),
+        (
+            "INSERT INTO t (a) VALUES (1) LIMIT a",
+            "42703",
+            "column \"a\" does not exist",
+            TARGET_A,
+            "",
+        ),
+        (
+            "INSERT INTO t (a) SELECT a FROM u LIMIT c",
+            "42703",
+            "column \"c\" does not exist",
+            TARGET_C,
+            "",
+        ),
+        (
+            "INSERT INTO u (a) SELECT a FROM t LIMIT u.a",
+            "42P01",
+            "invalid reference to FROM-clause entry for table \"u\"",
+            "There is an entry for table \"u\", but it cannot be referenced from this part of the query.",
+            "",
+        ),
+        // A set operation's operands are no scope of its LIMIT, nor is a FROM item of a
+        // subquery beside it.
+        (
+            "SELECT a FROM t UNION SELECT a FROM u LIMIT a",
+            "42703",
+            "column \"a\" does not exist",
+            "",
+            "",
+        ),
+        (
+            "SELECT a FROM t UNION SELECT a FROM u LIMIT u.a",
+            "42P01",
+            "missing FROM-clause entry for table \"u\"",
+            "",
+            "",
+        ),
+        (
+            "SELECT x.a FROM t, (SELECT a FROM u LIMIT c) x",
+            "42703",
+            "column \"c\" does not exist",
+            "",
+            "",
+        ),
+        // The scope is closed again once the counts are bound.
+        (
+            "(SELECT a FROM t LIMIT 1) UNION SELECT b FROM u",
+            "42703",
+            "column \"b\" does not exist",
+            "",
+            "",
+        ),
+    ] {
+        run(
+            &c,
+            "postgres",
+            DEFAULT_PATH,
+            sql,
+            Expect::Err(code, message, detail, hint),
+        );
+    }
 }
