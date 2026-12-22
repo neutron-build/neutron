@@ -1571,31 +1571,6 @@ impl Binder<'_> {
                         argument_levels(&args, &self.rte[first_rte..], written)
                     };
                     let placed = columns.max(nested);
-                    // An aggregate in the ORDER BY expression of a body that is not one
-                    // SELECT (card C-2e, follow-up C-2d-F3) is bound without being placed
-                    // in a level, before §2.6's placement and wherever in the expression
-                    // it is written, and is remembered: the expression is bound to its
-                    // end, so that a fault of its own is reported first, and
-                    // `bind_output_order` then fails the item with the body's refusal.
-                    // A subquery of the expression binds without the refusal (`bind_query`
-                    // clears it), so its aggregate is its own. The arguments are bound
-                    // once: an aggregate in their own nodes is nested, 42803, before
-                    // the body's refusal (card C-2f, D-9 (d); card C-2i, D-5).
-                    // One that belongs to a query around this one, or stands in a
-                    // `(VALUES (x))` of the expression, is judged below as any other
-                    // (card C-2s, D-3).
-                    if self.order_refusal.is_some()
-                        && !opens_no_level(clause)
-                        && placed.is_none_or(|level| level == written)
-                    {
-                        if args.iter().any(holds_aggregate) {
-                            return Err(BindError::NestedAggregate);
-                        }
-                        if let Some(refusal) = self.order_refusal.as_mut() {
-                            refusal.met = true;
-                        }
-                        return self.finish_call(resolved, head, args);
-                    }
                     // The arguments are bound once; an aggregate in them is found by
                     // the walk above, as nesting (card C-2i, follow-up C-2f-F4). It is
                     // nested, 42803, when it is of a level at or outside the written
@@ -1609,6 +1584,28 @@ impl Binder<'_> {
                     // FROM t` binds (card C-2i, follow-up C-2i-F1).
                     if nested.is_some_and(|nested| columns.is_none_or(|level| level <= nested)) {
                         return Err(BindError::NestedAggregate);
+                    }
+                    // An aggregate in the ORDER BY expression of a body that is not one
+                    // SELECT (card C-2e, follow-up C-2d-F3) is bound without being placed
+                    // in a level, before §2.6's placement and wherever in the expression
+                    // it is written, and is remembered: the expression is bound to its
+                    // end, so that a fault of its own is reported first, and
+                    // `bind_output_order` then fails the item with the body's refusal.
+                    // A subquery of the expression binds without the refusal (`bind_query`
+                    // clears it), so its aggregate is its own. The arguments are bound
+                    // once: an aggregate in their own nodes is nested, 42803, before
+                    // the body's refusal (card C-2f, D-9 (d); card C-2i, D-5).
+                    // One that belongs to a query around this one, or stands in a
+                    // `(VALUES (x))` of the expression, is judged below as any other,
+                    // and is not nested in one of the body's (card C-2s, D-3).
+                    if self.order_refusal.is_some()
+                        && !opens_no_level(clause)
+                        && placed.is_none_or(|level| level == written)
+                    {
+                        if let Some(refusal) = self.order_refusal.as_mut() {
+                            refusal.met = true;
+                        }
+                        return self.finish_call(resolved, head, args);
                     }
                     // Then its place: the clause of the query it belongs to, which is
                     // the clause it is written in only where that query is this one
@@ -1746,26 +1743,6 @@ pub(crate) fn argument_levels(
         }
     }
     (columns, aggregates)
-}
-
-/// Whether an expression's own nodes hold an aggregate call (§2.6): parent
-/// before children, by iteration over one stack (B6), the expressions of the
-/// subqueries at or below the expression aside. The ORDER BY expression of a
-/// body that is not one SELECT is bound under a refusal its subqueries bind
-/// without, so an aggregate of theirs is its own; one of the expression's own
-/// nodes, above or below another, is nested there, 42803, before the body's
-/// refusal (card C-2f, D-9 (d)).
-fn holds_aggregate(expr: &Expr) -> bool {
-    let mut stack = vec![expr];
-    while let Some(node) = stack.pop() {
-        if let Head::Func(call) = &node.head
-            && call.aggregate
-        {
-            return true;
-        }
-        stack.extend(node.args.iter().rev());
-    }
-    false
 }
 
 /// An output column's name and how firmly it is the expression's (§2.5,

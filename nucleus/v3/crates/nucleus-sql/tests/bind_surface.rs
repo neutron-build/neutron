@@ -5925,6 +5925,33 @@ fn t_aggregate_level() {
             "VALUES (sum((SELECT count(q.a) FROM u q)))",
         ],
     );
+    // An aggregate of a query around the body is not nested in one of the body's ORDER BY;
+    // one of the ORDER BY's own is, through a subquery too.
+    all_fail(
+        &c,
+        (
+            "0A000",
+            "invalid UNION/INTERSECT/EXCEPT ORDER BY clause".to_owned(),
+        ),
+        &["SELECT (SELECT 1 AS x UNION SELECT 1 ORDER BY sum(x + count(t.a))) FROM t"],
+    );
+    all_fail(
+        &c,
+        not_in("WHERE"),
+        &["SELECT 1 FROM t WHERE 1 = (SELECT 1 AS x UNION SELECT 1 ORDER BY sum(x + count(t.a)))"],
+    );
+    all_fail(
+        &c,
+        (
+            "42803",
+            "aggregate function calls cannot be nested".to_owned(),
+        ),
+        &[
+            "SELECT (SELECT 1 AS x UNION SELECT 1 ORDER BY sum(x + count(x))) FROM t",
+            "SELECT 1 AS x UNION SELECT 1 ORDER BY sum((SELECT count(x) FROM u))",
+            "VALUES (1) ORDER BY sum((SELECT count(column1) FROM u))",
+        ],
+    );
     let ungrouped = |column: &str| {
         (
             "42803",
