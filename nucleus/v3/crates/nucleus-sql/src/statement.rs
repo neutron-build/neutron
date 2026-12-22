@@ -716,7 +716,8 @@ impl Expr {
 ///   written, and a second key that is the same column is none ([`Pairs::keys`]);
 /// - `BoundSelect::group_columns`, an entry's `columns` and `BoundQuery::locks` are not
 ///   read: they follow from the keys, from the entry's kind and from
-///   [`Written::lock`];
+///   [`Written::lock`]; nor are an entry's `level`, which its SELECT's is, and a join's
+///   common columns, which its comparisons read;
 /// - of the entries, [`Written`] holds what no other field does.
 ///
 /// By iteration over the operands, the joins and a chain of set operations; it recurses
@@ -943,14 +944,12 @@ impl<'t> Pairs<'t> {
         }
     }
 
-    /// Pair two entries, unless either is another's.
-    fn pair(&mut self, a: usize, b: usize) -> bool {
-        if self.to.contains_key(&a) || self.from.contains_key(&b) {
-            return self.entry(a, b);
-        }
+    /// Pair two entries of two queries that are being compared, which only an expression
+    /// inside those can name. An earlier pair of either goes: a query is compared again
+    /// where an operand is read again or a key is matched with another.
+    fn pair(&mut self, a: usize, b: usize) {
         self.to.insert(a, b);
         self.from.insert(b, a);
-        true
     }
 
     /// [`Expr::same_as`].
@@ -1093,13 +1092,12 @@ impl<'t> Pairs<'t> {
                     return false;
                 };
                 if x.exposed != y.exposed
-                    || x.level != y.level
                     || x.written.aliased != y.written.aliased
                     || x.written.natural != y.written.natural
-                    || !self.pair(a, b)
                 {
                     return false;
                 }
+                self.pair(a, b);
                 match (&x.kind, &y.kind) {
                     (RteKind::Relation { id, .. }, RteKind::Relation { id: other, .. })
                         if id == other => {}
@@ -1108,21 +1106,15 @@ impl<'t> Pairs<'t> {
                     }
                     (
                         RteKind::Join {
-                            kind,
-                            left,
-                            right,
-                            using,
+                            kind, left, right, ..
                         },
                         RteKind::Join {
                             kind: other,
                             left: left_b,
                             right: right_b,
-                            using: using_b,
+                            ..
                         },
-                    ) if kind == other
-                        && using.len() == using_b.len()
-                        && using.iter().zip(using_b).all(|(a, b)| a.name == b.name) =>
-                    {
+                    ) if kind == other => {
                         entries.push((*right, *right_b));
                         entries.push((*left, *left_b));
                     }

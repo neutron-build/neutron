@@ -6125,10 +6125,27 @@ fn t_subquery_twice() {
             "(SELECT c FROM t UNION (SELECT a FROM u ORDER BY 1))",
             "(SELECT c FROM t UNION (SELECT a FROM u ORDER BY u.a))",
         ),
+        (
+            "(SELECT a FROM u ORDER BY (SELECT i FROM tv), (SELECT i FROM tv), (SELECT i + 1 FROM tv))",
+            "(SELECT a FROM u ORDER BY (SELECT i FROM tv), (SELECT i + 1 FROM tv), (SELECT i + 1 FROM tv))",
+        ),
+        // An operand read twice, and one written twice.
+        (
+            "(SELECT 1 FROM u WHERE (SELECT i FROM tv) BETWEEN 1 AND 2)",
+            "(SELECT 1 FROM u WHERE (SELECT i FROM tv) >= 1 AND (SELECT i FROM tv) <= 2)",
+        ),
         // Parentheses that hold no clause of their own.
         (
             "EXISTS (SELECT a FROM u UNION SELECT 2 UNION SELECT 3)",
             "EXISTS (SELECT a FROM u UNION (SELECT 2) UNION SELECT 3)",
+        ),
+        (
+            "(SELECT 1 FROM (SELECT a FROM u UNION SELECT 2 UNION SELECT 3) s)",
+            "(SELECT 1 FROM ((SELECT a FROM u UNION SELECT 2) UNION SELECT 3) s)",
+        ),
+        (
+            "(SELECT 1 FROM (SELECT a FROM u ORDER BY a LIMIT 1) s)",
+            "(SELECT 1 FROM ((SELECT a FROM u ORDER BY a) LIMIT 1) s)",
         ),
         // One lock an entry, the strongest asked for.
         (
@@ -6216,7 +6233,15 @@ fn t_subquery_twice() {
             "(SELECT a FROM u ORDER BY a)",
             "(SELECT a FROM u ORDER BY a NULLS FIRST)",
         ),
+        (
+            "(SELECT a FROM u ORDER BY a)",
+            "(SELECT a FROM u ORDER BY a DESC NULLS LAST)",
+        ),
         ("(SELECT a FROM u ORDER BY a)", "(SELECT a FROM u)"),
+        (
+            "(SELECT 1 FROM ((SELECT a FROM u ORDER BY a) LIMIT 1) s)",
+            "(SELECT 1 FROM ((SELECT a FROM u ORDER BY d) LIMIT 1) s)",
+        ),
         // Two output columns of one name and type are two.
         (
             "EXISTS (SELECT a, a FROM u ORDER BY 1)",
@@ -6242,6 +6267,10 @@ fn t_subquery_twice() {
         (
             "(SELECT a FROM u UNION SELECT 1)",
             "(SELECT a FROM u UNION (SELECT 1 LIMIT 1))",
+        ),
+        (
+            "(SELECT 1 FROM ((SELECT a FROM u UNION SELECT 1 LIMIT 1) UNION SELECT 2) s)",
+            "(SELECT 1 FROM ((SELECT a FROM u UNION SELECT 1) UNION SELECT 2) s)",
         ),
         // The row locks.
         ("(SELECT 1 FROM u FOR UPDATE)", "(SELECT 1 FROM u)"),
