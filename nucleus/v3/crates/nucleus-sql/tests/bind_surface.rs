@@ -2975,15 +2975,16 @@ fn t_operand_once() {
             ungrouped("t.c"),
         ),
         // A parameter takes its type from the first comparison and has it in
-        // the second (§3.3: one parameter has one type); as a simple CASE's operand
-        // it is text at once (card C-2n, D-7).
+        // the second (§3.3: one parameter has one type); in an IN list, from the
+        // common type of the constants; as a simple CASE's operand it is text at
+        // once (card C-2n, D-6, D-7).
         (
             "SELECT $1 BETWEEN 1 AND 2.5",
             Expect::Params(&[("?column?", B)], &[23]),
         ),
         (
             "SELECT $1 IN (1, 2.5)",
-            Expect::Params(&[("?column?", B)], &[23]),
+            Expect::Params(&[("?column?", B)], &[1700]),
         ),
         (
             "SELECT CASE $1 WHEN 1 THEN 2 WHEN 2.5 THEN 3 END",

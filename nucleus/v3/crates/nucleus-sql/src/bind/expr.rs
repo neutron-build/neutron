@@ -20,7 +20,7 @@ use crate::bind::coerce::{self, Context, Failure};
 use crate::bind::common::common_type;
 use crate::bind::query::{coerce_set_outputs, set_outputs};
 use crate::bind::resolve::{Resolved, binary_name, resolve_function, resolve_operator, unary_name};
-use crate::bind::{Binder, not_supported};
+use crate::bind::{Barrier, Binder, not_supported};
 use crate::catalog::PgType;
 use crate::error::BindError;
 use crate::statement::{
@@ -1066,7 +1066,9 @@ impl Binder<'_> {
     /// The type of a later use of an operand that is a parameter: a copy of
     /// one that was undetermined takes the type the comparisons before it gave
     /// the parameter, as the parameter written again would (§3.3: one
-    /// parameter has one type; card C-2m). Every other node is as it was.
+    /// parameter has one type; card C-2m). Every other node is as it was. For
+    /// BETWEEN's second comparison, and the comparisons of an IN list's
+    /// elements of one common type and the operand after them (card C-2n, D-6).
     fn determined(&self, mut operand: Expr) -> Expr {
         if operand.ty.is_unknown()
             && let Head::Param { index } = operand.head
@@ -1081,7 +1083,11 @@ impl Binder<'_> {
 
     /// `x [NOT] IN (a, b, ...)`: an OR of `=` comparisons (PG17's
     /// `transformAExprIn`) of one operand, bound once and held by the first
-    /// (card C-2m, D-3).
+    /// (card C-2m, D-3). The operand is bound, then every element. Two or more
+    /// elements that hold no column of the level take one common type with the
+    /// operand, where there is one, and are compared first; each other element
+    /// is compared as it is, in written order (card C-2n, D-6; PG17 makes a
+    /// `ScalarArrayOpExpr` of the former).
     fn bind_in_list(
         &mut self,
         expr: &AExpr,
@@ -1089,17 +1095,70 @@ impl Binder<'_> {
         negated: bool,
         clause: Clause,
     ) -> Result<Expr, BindError> {
-        let mut comparisons = Vec::with_capacity(list.len());
-        if let Some((first, rest)) = list.split_first() {
-            let left = self.bind_expr(expr, clause)?;
-            let operand = later_use(&left);
-            let right = self.bind_expr(first, clause)?;
-            comparisons.push(self.operator("=", vec![left, right])?);
-            for element in rest {
-                let left = self.determined(later_use(&operand));
-                let right = self.bind_expr(element, clause)?;
-                comparisons.push(self.operator("=", vec![left, right])?);
+        let left = self.bind_expr(expr, clause)?;
+        let mut operand = later_use(&left);
+        // The first comparison holds the operand, each other a later use of it.
+        let mut held = Some(left);
+        let level = self.column_level();
+        let mut constants = Vec::new();
+        let mut others = Vec::new();
+        for (place, element) in list.iter().enumerate() {
+            let first_rte = self.rte.len();
+            let bound = self.bind_expr(element, clause)?;
+            let (columns, _) = argument_levels(
+                std::slice::from_ref(&bound),
+                self.rte.get(first_rte..).unwrap_or_default(),
+                level,
+            );
+            if columns == Some(level) {
+                others.push((place, bound));
+            } else {
+                constants.push((place, bound));
             }
+        }
+        let mut comparisons = Vec::with_capacity(list.len());
+        let common = if constants.len() < 2 {
+            None
+        } else {
+            let mut inputs = vec![operand.ty];
+            inputs.extend(constants.iter().map(|(_, element)| element.ty));
+            // No common type is no fault here: each element is then compared as it is.
+            common_type(self, &inputs, "IN")
+                .ok()
+                .filter(|common| types::array_of(common.oid).is_some())
+        };
+        if let Some(common) = common {
+            let mut coerced = Vec::with_capacity(constants.len());
+            for (_, element) in std::mem::take(&mut constants) {
+                coerced.push(coerce::coerce(
+                    self,
+                    element,
+                    PgType::bare(common.oid),
+                    Context::Implicit,
+                    &Failure::Implicit,
+                )?);
+            }
+            for element in coerced {
+                // The first use is the operand as bound: a type an element gave the
+                // parameter is no type of this use, and another common type is
+                // its 42P08. It gives the parameter the type the later uses have.
+                let left = match held.take() {
+                    Some(left) => left,
+                    None => self.determined(later_use(&operand)),
+                };
+                comparisons.push(self.operator("=", vec![left, element])?);
+            }
+            // The one comparison PG17 makes of these gave the parameter its type.
+            operand = self.determined(operand);
+        } else {
+            others.append(&mut constants);
+            others.sort_by_key(|(place, _)| *place);
+        }
+        // Each gets the operand as it stands now, whatever type a comparison
+        // here gives a parameter: `$1 IN (a, c)` is the 42P08 of two types.
+        for (_, element) in others {
+            let left = held.take().unwrap_or_else(|| later_use(&operand));
+            comparisons.push(self.operator("=", vec![left, element])?);
         }
         let bool = PgType::bare(types::BOOL);
         let or = Expr::node(bool, Head::Or, comparisons, Vec::new());
@@ -1107,6 +1166,18 @@ impl Binder<'_> {
             Ok(Expr::node(bool, Head::Not, vec![or], Vec::new()))
         } else {
             Ok(or)
+        }
+    }
+
+    /// The level whose columns are the current query's own, for D-6's question
+    /// whether an element holds one: the innermost level, but directly in a
+    /// join's ON condition, whose level only lends the join's inputs to it, the
+    /// FROM clause's, which those inputs are entries of (card C-2n, D-6).
+    fn column_level(&self) -> usize {
+        let level = self.level();
+        match self.barriers.last() {
+            Some((from, Barrier::JoinOn)) if from + 1 == level => *from,
+            _ => level,
         }
     }
 

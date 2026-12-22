@@ -991,8 +991,20 @@ fn t_param_one_type() {
         ),
         ("SELECT $1, $1::int4", inconsistent("integer versus text")),
         (
+            "SELECT $1 IN (a, c) FROM t",
+            inconsistent("integer versus bigint"),
+        ),
+        (
+            "SELECT $1 IN (c, a) FROM t",
+            inconsistent("bigint versus integer"),
+        ),
+        (
             "SELECT $1 IN (a, a) FROM t",
             Expect::Params(&[("?column?", "boolean")], &[23]),
+        ),
+        (
+            "SELECT $1 IN (1, true)",
+            inconsistent("integer versus boolean"),
         ),
         (
             "SELECT $1, $1 UNION SELECT a, c FROM t",
@@ -1031,7 +1043,7 @@ fn t_param_one_type() {
             inconsistent("bigint versus integer"),
         ),
     ];
-    assert_eq!(rows.len(), 21);
+    assert_eq!(rows.len(), 24);
     for (sql, expected) in rows {
         run(&c, "postgres", DEFAULT_PATH, sql, expected);
     }

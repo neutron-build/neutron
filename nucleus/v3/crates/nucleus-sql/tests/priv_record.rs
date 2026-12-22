@@ -2542,21 +2542,34 @@ fn t_priv_record() {
             &[("tv", Some(&[3]), None, None, false)],
             rec(&[INT4EQ, HASHINT4], &[], C_INT4),
         ),
-        // A cross-type list: T-7 adds nothing; `hashint8` is in the slice
-        // before `hashint4`.
+        // An int8 column and int4 constants take one type, int8, so the list
+        // qualifies for its hash function (card C-2n, D-6).
         (
             "SELECT 1 FROM t WHERE c IN (1, 2, 3, 4, 5, 6, 7, 8, 9)",
             &[("t", Some(&[3]), None, None, false)],
-            rec(&[INT84EQ], &[], C_INT8_INT4),
+            rec(&[INT8EQ, HASHINT8, INT8], &[], &[B_INT8, H_INT8]),
         ),
-        // The comparisons differ (`numeric_eq`, then `int4eq`): T-7 adds nothing.
+        // The constants take one type, numeric, so one comparison serves them all
+        // and the list qualifies: 17.11 runs it with `int4eq` revoked and is
+        // denied `hash_numeric` (card C-2n, D-6).
         (
             "SELECT 1 FROM tv WHERE i IN (1.5, 2, 3, 4, 5, 6, 7, 8, 9)",
             &[("tv", Some(&[3]), None, None, false)],
-            rec(&[NUMERIC_EQ, NUMERIC, INT4EQ], &[], C_NUMERIC_INT4),
+            rec(&[NUMERIC_EQ, HASH_NUMERIC, NUMERIC], &[], C_NUMERIC),
         ),
         // Card C-2n's rows, each function revoked alone on 17.11
-        // (`~/.cache/nv3-review/C-2n-probes/out/den.out`).
+        // (`~/.cache/nv3-review/C-2n-probes/out/den.out`). D-6: a short list of one
+        // type calls no `int4eq`, which an element that is a column does.
+        (
+            "SELECT 1 FROM tv WHERE i IN (1.5, 2, 3)",
+            &[("tv", Some(&[3]), None, None, false)],
+            rec(&[NUMERIC_EQ, NUMERIC], &[], C_NUMERIC),
+        ),
+        (
+            "SELECT 1 FROM tv WHERE i IN (1.5, i)",
+            &[("tv", Some(&[3]), None, None, false)],
+            rec(&[NUMERIC_EQ, NUMERIC, INT4EQ], &[], C_NUMERIC_INT4),
+        ),
         // D-7: each WHEN is its own operator, on the operand as it is.
         (
             "SELECT CASE a WHEN 1 THEN 1 WHEN c THEN 2 END FROM t",

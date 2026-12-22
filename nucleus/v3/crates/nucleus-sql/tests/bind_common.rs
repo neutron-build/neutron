@@ -10,7 +10,8 @@
 
 mod support;
 
-use support::{DEFAULT_PATH, Expect, MemCatalog, run};
+use nucleus_sql::{Head, SetExpr};
+use support::{DEFAULT_PATH, Expect, MemCatalog, bind, run};
 
 /// `t_bind_common`: every pair of §3.6.
 #[test]
@@ -472,6 +473,103 @@ fn t_unknown_output() {
     for (sql, expected) in rows {
         run(&c, "postgres", DEFAULT_PATH, sql, expected);
     }
+}
+
+/// `t_in_list_common` (card C-2n, D-6; verdict C-2m, follow-up C-2m-F5): two or
+/// more elements of an IN list that hold no column of the level take one type
+/// with the operand and are compared first. 17.11:
+/// `~/.cache/nv3-review/C-2n-probes/out/q7.out`.
+#[test]
+fn t_in_list_common() {
+    let c = MemCatalog::new();
+    let rows = [
+        (
+            "SELECT $1 IN (1, 2.5)",
+            Expect::Params(&[("?column?", "boolean")], &[1700]),
+        ),
+        (
+            "SELECT $1 IN ($2, 1)",
+            Expect::Params(&[("?column?", "boolean")], &[23, 23]),
+        ),
+        (
+            "SELECT $1 IN (1, c) FROM t",
+            inconsistent("integer versus bigint"),
+        ),
+        (
+            "SELECT ('3' IN (1, c)) FROM t",
+            Expect::Params(&[("?column?", "boolean")], &[]),
+        ),
+        (
+            "SELECT ('3' IN (1, 2, c)) FROM t",
+            Expect::Params(&[("?column?", "boolean")], &[]),
+        ),
+        (
+            "SELECT NULL IN (NULL, 1)",
+            Expect::Params(&[("?column?", "boolean")], &[]),
+        ),
+        (
+            "SELECT a IN ($1, 2.5) FROM t",
+            Expect::Params(&[("?column?", "boolean")], &[1700]),
+        ),
+        (
+            "SELECT a IN (c, $1, 2.5) FROM t",
+            Expect::Params(&[("?column?", "boolean")], &[1700]),
+        ),
+        (
+            "SELECT v IN ($1, $2) FROM tv",
+            Expect::Params(&[("?column?", "boolean")], &[1043, 1043]),
+        ),
+        (
+            "SELECT '7.5' IN (1, 2.5)",
+            Expect::Params(&[("?column?", "boolean")], &[]),
+        ),
+        (
+            "SELECT a IN (1, '2.5', 2.5) FROM t",
+            Expect::Params(&[("?column?", "boolean")], &[]),
+        ),
+        (
+            "SELECT $1 IN (1, 2, c) FROM t",
+            Expect::Params(&[("?column?", "boolean")], &[23]),
+        ),
+        (
+            "SELECT $1 IN (a, 1, 2.5) FROM t",
+            Expect::Params(&[("?column?", "boolean")], &[1700]),
+        ),
+        (
+            "SELECT (SELECT $1 IN (t.a, t.c) FROM u) FROM t",
+            Expect::Params(&[("?column?", "boolean")], &[20]),
+        ),
+        (
+            "SELECT a IN (1, true) FROM t",
+            no_operator("operator does not exist: integer = boolean"),
+        ),
+        (
+            "SELECT a IN ((SELECT x FROM (SELECT t.a AS x) q), 2.5, $1) FROM t",
+            Expect::Params(&[("?column?", "boolean")], &[1700]),
+        ),
+    ];
+    assert_eq!(rows.len(), 16);
+    for (sql, expected) in rows {
+        run(&c, "postgres", DEFAULT_PATH, sql, expected);
+    }
+    // The node stays an OR of comparisons; the elements of the common type
+    // come first, then the column.
+    let s = bind(&c, "postgres", DEFAULT_PATH, "SELECT a IN (c, 1, 2) FROM t").unwrap();
+    let SetExpr::Select(select) = &s.query.as_ref().unwrap().body else {
+        panic!("not one SELECT");
+    };
+    let or = &select.select_list[0].expr;
+    assert_eq!(or.head, Head::Or);
+    let right: Vec<String> = or
+        .args
+        .iter()
+        .map(|comparison| match &comparison.args[1].head {
+            Head::Const { text: Some(text) } => text.clone(),
+            Head::Column { name, .. } => name.clone(),
+            other => panic!("an unexpected right operand: {other:?}"),
+        })
+        .collect();
+    assert_eq!(right, ["1", "2", "c"]);
 }
 
 /// `t_case_operand` (card C-2n, D-7; verdict C-2m, follow-up C-2m-F5): a simple
