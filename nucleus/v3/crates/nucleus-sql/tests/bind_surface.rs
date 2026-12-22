@@ -6140,6 +6140,10 @@ fn t_subquery_twice() {
             "(SELECT a FROM u ORDER BY a, a DESC, d)",
             "(SELECT a FROM u ORDER BY 1, d, 1 DESC)",
         ),
+        (
+            "(SELECT c FROM t UNION (SELECT a FROM u ORDER BY u.a, 1))",
+            "(SELECT c FROM t UNION (SELECT a FROM u ORDER BY 1))",
+        ),
         // An operand read twice, and one written twice.
         (
             "(SELECT 1 FROM u WHERE (SELECT i FROM tv) BETWEEN 1 AND 2)",
@@ -6269,6 +6273,14 @@ fn t_subquery_twice() {
         (
             "EXISTS (SELECT a, a FROM u UNION SELECT 3, 4 ORDER BY 1)",
             "EXISTS (SELECT a, a FROM u UNION SELECT 3, 4 ORDER BY 2)",
+        ),
+        (
+            "EXISTS (SELECT a, a FROM u ORDER BY u.a, 2)",
+            "EXISTS (SELECT a, a FROM u ORDER BY u.a)",
+        ),
+        (
+            "(SELECT a FROM u ORDER BY 1, d)",
+            "(SELECT a FROM u ORDER BY 1)",
         ),
         // The set operation.
         (

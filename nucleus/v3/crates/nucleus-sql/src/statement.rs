@@ -1197,7 +1197,7 @@ impl<'t> Pairs<'t> {
             }
             // How a key that is dropped sorts does not matter.
             if x.is_some_and(|x| self.repeats(a_outputs, a.get(..i), x.0)) {
-                (i, j) = (i + 1, j + usize::from(alike));
+                i += 1;
                 continue;
             }
             if y.is_some_and(|y| self.repeats(b_outputs, b.get(..j), y.0)) {
