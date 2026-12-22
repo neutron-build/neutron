@@ -37,8 +37,9 @@
 //!
 //! # What the caller gives
 //!
-//! A thread with at least 2 MiB of stack free in a release build and 16 MiB
-//! in a debug build (§1.3 "The stack"), for the parse step and for binding.
+//! A thread with at least [`parse::MIN_STACK`] of stack free, 3 MiB in a release
+//! build and 16 MiB in a debug build (§1.3 "The stack"; card C-2r, D-7), for the
+//! parse step, for binding, and for dropping what they return.
 #![forbid(unsafe_code)]
 
 pub mod catalog;

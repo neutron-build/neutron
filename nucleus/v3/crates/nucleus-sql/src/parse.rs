@@ -31,12 +31,16 @@ use crate::surface::near;
 /// The greatest operator depth a statement may have (§1.3).
 pub const MAX_OPERATOR_DEPTH: usize = 10_000;
 
+/// The stack a caller gives [`parse`], [`Parsed::bind`] and the drop of what
+/// they return (§1.3; card C-2r, D-7): no query string overflows it.
+pub const MIN_STACK: usize = if cfg!(debug_assertions) { 16 } else { 3 } * 1024 * 1024;
+
 /// The parser's nesting limit: the crate's default, 50 (§1.3, card C-2a T-3).
 pub const PARSE_RECURSION_LIMIT: usize = 50;
 
 /// A parsed query string: its statements, each within §1.3's limits. Only
 /// [`parse`] builds one, so nothing the binder reads has skipped the limits.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct Parsed {
     statements: Vec<sqlparser::ast::Statement>,
 }
@@ -398,8 +402,10 @@ impl Dialect for PgDialect {
     fn supports_alter_column_type_using(&self) -> bool {
         self.inner.supports_alter_column_type_using()
     }
+    // Not the PostgreSQL dialect's answer: with `false` the pin nests joins by a
+    // recursion it does not count. [`group_joins`] groups them (card C-2r, D-1).
     fn supports_left_associative_joins_without_parens(&self) -> bool {
-        self.inner.supports_left_associative_joins_without_parens()
+        true
     }
     fn supports_notnull_operator(&self) -> bool {
         self.inner.supports_notnull_operator()
@@ -471,13 +477,15 @@ fn parse_after_not(parser: &mut Parser, level: u8) -> Result<Expr, ParserError> 
 ///
 /// The errors, in the order they can happen: a tokenizer error is 42601
 /// with its text; an operator depth over 10,000 is 54001 before the parser
-/// runs; the parser's nesting refusal is 54001; any other parser error is
+/// runs, and so is a token inside more than 64 open brackets (card C-2r, D-2);
+/// the parser's nesting refusal is 54001; any other parser error is
 /// 0A000 when §4's staged forms are found in the tokens, else 42601 with
 /// the parser's text; and a parser that stops before the end of the tokens
 /// is 42601 at the token it stopped at. The parser is handed the tokens with
 /// the words it would read and drop written as PG17's grammar takes them
-/// ([`keep_words`]; card C-2o, D-3). A query string that parses is never
-/// searched for a staged form.
+/// ([`keep_words`]; card C-2o, D-3), and with the parentheses the grammar implies
+/// around a join that is a join's input ([`group_joins`]; card C-2r, D-1). A query
+/// string that parses is never searched for a staged form.
 pub fn parse(sql: &str) -> Result<Parsed, BindError> {
     let postgres = PostgreSqlDialect {};
     let tokens = Tokenizer::new(&postgres, sql)
@@ -486,9 +494,12 @@ pub fn parse(sql: &str) -> Result<Parsed, BindError> {
     if operator_depth(&tokens) > MAX_OPERATOR_DEPTH {
         return Err(BindError::OperatorDepth);
     }
+    if most_open_brackets(&tokens) > MAX_OPEN_BRACKETS {
+        return Err(BindError::NestingDepth);
+    }
     // §4's staged forms are looked for in the tokens as written.
     let for_detection = tokens;
-    let tokens = keep_words(&for_detection);
+    let tokens = group_joins(keep_words(&for_detection));
     let dialect = PgDialect::default();
     let mut parser = Parser::new(&dialect)
         .with_recursion_limit(PARSE_RECURSION_LIMIT)
@@ -865,6 +876,8 @@ enum Kind {
     Operator,
     /// A word that is not an operator.
     Word,
+    /// PIVOT or UNPIVOT: counts two in the open segment.
+    Pivot,
     /// A word that opens a CASE group.
     Case,
     /// A word that closes a CASE group.
@@ -906,6 +919,7 @@ fn kind(token: &Token) -> Kind {
             Keyword::CASE => Kind::Case,
             Keyword::END => Kind::End,
             Keyword::WHEN | Keyword::THEN | Keyword::ELSE => Kind::Divider,
+            Keyword::PIVOT | Keyword::UNPIVOT => Kind::Pivot,
             _ if is_operator_word(w) => Kind::Operator,
             _ => Kind::Word,
         },
@@ -951,8 +965,10 @@ fn kind(token: &Token) -> Kind {
 /// rule: a segment's depth is its operator tokens (the `[` and `]` of each
 /// group it opens counted among them) plus the greatest depth among the
 /// groups it opens; a group's is the greatest of its segments'; a
-/// statement's is the greatest of its top-level segments'. One pass, with
-/// a stack of open groups: no recursion, whatever the input.
+/// statement's is the greatest of its top-level segments'. PIVOT and UNPIVOT
+/// count as two operator tokens: dropping the tree of one costs the stack of two
+/// (card C-2r, D-2). One pass, with a stack of open groups: no recursion,
+/// whatever the input.
 pub fn operator_depth(tokens: &[TokenWithSpan]) -> usize {
     let mut stack: Vec<Group> = vec![Group::default()];
     let mut brackets: Vec<Bracket> = Vec::new();
@@ -962,6 +978,11 @@ pub fn operator_depth(tokens: &[TokenWithSpan]) -> usize {
             Kind::Operator => {
                 if let Some(top) = stack.last_mut() {
                     top.segment_operators += 1;
+                }
+            }
+            Kind::Pivot => {
+                if let Some(top) = stack.last_mut() {
+                    top.segment_operators += 2;
                 }
             }
             Kind::Open(bracket) => {
@@ -1019,6 +1040,150 @@ pub fn operator_depth(tokens: &[TokenWithSpan]) -> usize {
     }
     end_statement(&mut stack, &mut brackets, &mut deepest);
     deepest
+}
+
+/// The most brackets a token may stand in (card C-2r, D-2). What the parser
+/// accepts within its nesting limit opens at most 48; the forms it nests without
+/// counting (a JSON_TABLE's NESTED, a role option's `key=(…)`) stop here.
+const MAX_OPEN_BRACKETS: usize = 64;
+
+/// The most brackets open at one token.
+fn most_open_brackets(tokens: &[TokenWithSpan]) -> usize {
+    let (mut open, mut most) = (0usize, 0);
+    for token in tokens {
+        match kind(&token.token) {
+            Kind::Open(_) => {
+                open += 1;
+                most = most.max(open);
+            }
+            Kind::Close(_) => open = open.saturating_sub(1),
+            _ => {}
+        }
+    }
+    most
+}
+
+/// A join waiting for its ON or USING.
+struct WaitingJoin {
+    /// The place of its JOIN.
+    place: usize,
+    /// Whether another join stands after its input.
+    holds_join: bool,
+}
+
+/// What [`group_joins`] keeps for the innermost open bracket, and for each around it.
+#[derive(Default)]
+struct JoinLevel {
+    /// The joins still without their condition, the nearest last.
+    waiting: Vec<WaitingJoin>,
+    /// Whether the token stands in a select or RETURNING list, or after one that no
+    /// FROM follows. No join stands there: JOIN, ON and USING are labels, or the
+    /// words of ON CONFLICT, DISTINCT ON and ORDER BY … USING.
+    in_list: bool,
+}
+
+/// The tokens with the input of a join in parentheses where it is a join itself:
+/// `t JOIN u JOIN v ON c ON d` is `t JOIN (u JOIN v ON c) ON d` (card C-2r, D-1).
+/// The pin reads such joins by a recursion it does not count; it counts the
+/// parentheses. An ON or USING belongs to the nearest join before it, in the same
+/// brackets, that has none; CROSS and NATURAL joins take none. One pass and one
+/// stack of open brackets: no recursion, whatever the input.
+fn group_joins(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let mut level = JoinLevel::default();
+    let mut around: Vec<JoinLevel> = Vec::new();
+    let mut opens = Vec::new();
+    let mut closes = Vec::new();
+    let mut after_period = false;
+    // The two words before this token, the nearer last.
+    let mut before = [Keyword::NoKeyword; 2];
+    let mut takes_no_condition = false;
+    for (place, token) in tokens.iter().enumerate() {
+        let word = match &token.token {
+            Token::Whitespace(_) => continue,
+            // A word after a period is a name whatever it spells, and so is one after
+            // AS, but the SELECT of `CREATE VIEW v AS SELECT`; a quoted one is no keyword.
+            Token::Word(word)
+                if !after_period
+                    && (before[1] != Keyword::AS || word.keyword == Keyword::SELECT) =>
+            {
+                word.keyword
+            }
+            _ => Keyword::NoKeyword,
+        };
+        after_period = token.token == Token::Period;
+        match (kind(&token.token), word) {
+            (Kind::Open(_), _) => around.push(std::mem::take(&mut level)),
+            (Kind::Close(_), _) => level = around.pop().unwrap_or_default(),
+            (Kind::Semi, _) => {
+                level = JoinLevel::default();
+                around.clear();
+            }
+            (_, Keyword::SELECT | Keyword::RETURNING) => {
+                level = JoinLevel {
+                    in_list: true,
+                    ..JoinLevel::default()
+                };
+            }
+            // The FROM of IS [NOT] DISTINCT FROM begins no list of tables.
+            (_, Keyword::FROM)
+                if !matches!(before, [Keyword::IS | Keyword::NOT, Keyword::DISTINCT]) =>
+            {
+                level = JoinLevel::default();
+            }
+            (_, Keyword::JOIN) if !level.in_list => {
+                if let Some(outer) = level.waiting.last_mut() {
+                    outer.holds_join = true;
+                }
+                if !takes_no_condition {
+                    level.waiting.push(WaitingJoin {
+                        place,
+                        holds_join: false,
+                    });
+                }
+            }
+            (_, Keyword::ON | Keyword::USING) if !level.in_list => {
+                if let Some(join) = level.waiting.pop()
+                    && join.holds_join
+                {
+                    opens.push(join.place);
+                    closes.push(place);
+                }
+            }
+            _ => {}
+        }
+        before = [before[1], word];
+        takes_no_condition = match word {
+            Keyword::CROSS | Keyword::NATURAL => true,
+            Keyword::INNER | Keyword::LEFT | Keyword::RIGHT | Keyword::FULL | Keyword::OUTER => {
+                takes_no_condition
+            }
+            _ => false,
+        };
+    }
+    if opens.is_empty() {
+        return tokens;
+    }
+    // The inner join's condition comes first, so its JOIN, the later one, does too.
+    opens.sort_unstable();
+    let (mut opens, mut closes) = (opens.into_iter().peekable(), closes.into_iter().peekable());
+    let mut grouped = Vec::with_capacity(tokens.len() + 2 * opens.len());
+    for (place, token) in tokens.into_iter().enumerate() {
+        let span = token.span;
+        if closes.next_if_eq(&place).is_some() {
+            grouped.push(TokenWithSpan {
+                token: Token::RParen,
+                span,
+            });
+        }
+        grouped.push(token);
+        if opens.next_if_eq(&place).is_some() {
+            grouped.push(TokenWithSpan {
+                token: Token::LParen,
+                span,
+            });
+        }
+    }
+    grouped
 }
 
 /// Close the innermost group into the segment of the group around it.
