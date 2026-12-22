@@ -934,6 +934,18 @@ fn array_element_type(def: &sqlparser::ast::ArrayElemTypeDef) -> Result<&DataTyp
     }
 }
 
+/// The type under a written type's array suffixes, and how many there are. By
+/// iteration: `int4[][]…` is one level a pair of brackets (card C-2r, D-4).
+fn innermost(dt: &DataType) -> Result<(&DataType, usize), BindError> {
+    let mut elem = dt;
+    let mut dimensions = 0;
+    while let DataType::Array(def) = elem {
+        elem = array_element_type(def)?;
+        dimensions += 1;
+    }
+    Ok((elem, dimensions))
+}
+
 fn fields_spelled_type(fields: &Option<sqlparser::ast::IntervalFields>) -> String {
     use sqlparser::ast::IntervalFields::*;
     match fields {
@@ -1047,24 +1059,23 @@ pub(crate) fn resolve_data_type(
             Ok(ResolvedType::with(INTERVAL, interval_typmod(p), notice))
         }
         Written::Array(def) => {
-            let elem = array_element_type(def)?;
-            let elem = resolve_data_type(elem, lookup).map_err(|error| match error {
-                // The array is named as written: its element's name, `[]` after (§3.1; card C-2k, D-5).
+            let (elem, dimensions) = innermost(array_element_type(def)?)?;
+            let mut resolved = resolve_data_type(elem, lookup).map_err(|error| match error {
                 BindError::TypmodNotAllowed(name) => {
-                    BindError::TypmodNotAllowed(format!("{name}[]"))
+                    BindError::TypmodNotAllowed(format!("{name}{}", "[]".repeat(dimensions + 1)))
                 }
                 other => other,
             })?;
-            match array_of(elem.r#type.oid) {
-                // An array type's typmod is its element's, and the element's WARNINGs are
-                // the array type's (PG17 `typenameTypeIdAndMod`: `_varchar`'s `typmodin` is
-                // `varchartypmodin`; card C-2e, D-1).
-                Some(array_oid) => Ok(ResolvedType {
-                    r#type: PgType::with_typmod(array_oid, elem.r#type.typmod),
-                    notices: elem.notices,
-                }),
-                None => Err(unsupported_type(format!("{}[]", format_type(elem.r#type)))),
+            for _ in 0..=dimensions {
+                let Some(array_oid) = array_of(resolved.r#type.oid) else {
+                    return Err(unsupported_type(format!(
+                        "{}[]",
+                        format_type(resolved.r#type)
+                    )));
+                };
+                resolved.r#type = PgType::with_typmod(array_oid, resolved.r#type.typmod);
             }
+            Ok(resolved)
         }
         Written::Custom(name, modifiers) => {
             // A name the pin does not take as a type keyword (§2.2, §2.3): a
@@ -1320,7 +1331,9 @@ pub(crate) fn slice_type_name(
             TimezoneInfo::WithTimeZone | TimezoneInfo::Tz => "timestamptz",
         },
         Written::Interval { .. } => "interval",
-        Written::Array(def) => slice_type_name(array_element_type(def).ok()?, custom)?,
+        Written::Array(def) => {
+            slice_type_name(innermost(array_element_type(def).ok()?).ok()?.0, custom)?
+        }
         Written::Custom(name, _) => slice_name(custom(name)?)?,
         Written::Outside(_) => return None,
     })
@@ -1331,7 +1344,9 @@ pub(crate) fn slice_type_name(
 pub(crate) fn type_has_collation(dt: &DataType) -> bool {
     match written(dt) {
         Written::Outside(spelling) => spelling.ends_with(" COLLATE"),
-        Written::Array(def) => array_element_type(def).is_ok_and(type_has_collation),
+        Written::Array(def) => array_element_type(def)
+            .and_then(innermost)
+            .is_ok_and(|(elem, _)| type_has_collation(elem)),
         _ => false,
     }
 }
@@ -1381,12 +1396,12 @@ pub(crate) fn spelled_type(dt: &DataType) -> String {
                 precision_suffix(precision)
             )
         }
-        Written::Array(def) => format!(
-            "{}[]",
-            array_element_type(def)
-                .map(spelled_type)
-                .unwrap_or_default()
-        ),
+        Written::Array(def) => match array_element_type(def).and_then(innermost) {
+            Ok((elem, dimensions)) => {
+                format!("{}{}", spelled_type(elem), "[]".repeat(dimensions + 1))
+            }
+            Err(_) => "[]".to_owned(),
+        },
         Written::Custom(name, _) => name
             .0
             .iter()

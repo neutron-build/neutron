@@ -123,6 +123,31 @@ pub(crate) enum Spine<'a> {
         /// `ALL`; else `ANY` or `SOME`.
         all: bool,
     },
+    /// `[NOT] IN (a, b, ...)`; the tail child is the operand.
+    InList {
+        /// The elements.
+        list: &'a [AExpr],
+        /// Whether `NOT` was written.
+        negated: bool,
+    },
+    /// `[NOT] IN (SELECT ...)`; the tail child is the left operand.
+    InSubquery {
+        /// The query.
+        query: &'a sqlparser::ast::Query,
+        /// The query, bound on the way down the chain, as `Quantified`'s is.
+        bound: Option<Box<Subquery>>,
+        /// Whether `NOT` was written.
+        negated: bool,
+    },
+    /// `[NOT] BETWEEN low AND high`; the tail child is the operand.
+    Between {
+        /// Whether `NOT` was written.
+        negated: bool,
+        /// The low bound.
+        low: &'a AExpr,
+        /// The high bound.
+        high: &'a AExpr,
+    },
     /// A prefix operator; the tail child is its operand.
     Unary {
         /// The operator.
@@ -216,6 +241,44 @@ fn split(node: &AExpr) -> Option<(Spine<'_>, &AExpr)> {
             },
             left,
         )),
+        AExpr::In {
+            expr,
+            target: InTarget::List(list),
+            negated,
+            global: _,
+        } => Some((
+            Spine::InList {
+                list,
+                negated: *negated,
+            },
+            expr,
+        )),
+        AExpr::In {
+            expr,
+            target: InTarget::Subquery(query),
+            negated,
+            global: _,
+        } => Some((
+            Spine::InSubquery {
+                query,
+                bound: None,
+                negated: *negated,
+            },
+            expr,
+        )),
+        AExpr::Between {
+            expr,
+            negated,
+            low,
+            high,
+        } => Some((
+            Spine::Between {
+                negated: *negated,
+                low,
+                high,
+            },
+            expr,
+        )),
         AExpr::UnaryOp { op, expr } => Some((Spine::Unary { op }, expr)),
         AExpr::Nested(inner) => Some((Spine::Nested, inner)),
         AExpr::Identifier(_)
@@ -227,7 +290,6 @@ fn split(node: &AExpr) -> Option<(Spine<'_>, &AExpr)> {
         | AExpr::IsJson { .. }
         | AExpr::IsNormalized { .. }
         | AExpr::In { .. }
-        | AExpr::Between { .. }
         | AExpr::SimilarTo { .. }
         | AExpr::RLike { .. }
         | AExpr::Convert { .. }
@@ -341,6 +403,9 @@ impl Binder<'_> {
             } = &mut part
             {
                 *subquery = Some(Box::new(self.bind_subquery(query)?));
+            }
+            if let Spine::InSubquery { query, bound, .. } = &mut part {
+                *bound = Some(Box::new(self.bind_subquery(query)?));
             }
             chain.push(part);
             current = tail;
@@ -467,6 +532,47 @@ impl Binder<'_> {
                 subquery,
                 all,
             } => self.quantified(left, op, right, subquery, all, clause),
+            Spine::InList { list, negated } => self.bind_in_list(left, list, negated, clause),
+            Spine::InSubquery { bound, negated, .. } => {
+                // The subquery was bound first, on the way down (PG17 `transformSubLink`;
+                // card C-2n, D-4; card C-2r, D-3).
+                let Some(mut bound) = bound.map(|bound| *bound) else {
+                    return Err(not_supported("that IN form"));
+                };
+                if bound.outputs.len() != 1 {
+                    return Err(BindError::SubqueryTooManyColumns);
+                }
+                let ty = bound.outputs[0].r#type;
+                let resolved = resolve_operator(self, "=", &[left.ty.oid, ty.oid])?;
+                let mut operands = self.coerce_operands(vec![left], &resolved)?;
+                let left = operands.pop().unwrap_or_else(Expr::placeholder);
+                // The subquery's output takes the operator's right input type
+                // (card C-2d, follow-up C-2c-F1), as an ANY/ALL subquery's does.
+                self.coerce_subquery_output(&mut bound, &resolved)?;
+                let head = Head::InSubquery {
+                    negated,
+                    op: self.op_head(&resolved),
+                };
+                Ok(Expr::node(bool, head, vec![left], vec![bound]))
+            }
+            Spine::Between { negated, low, high } => {
+                // BETWEEN is two comparisons (§4), as PG17's `transformAExprBetween` builds
+                // them, of one operand: bound once, and held by the first (card C-2m, D-3).
+                let (head, first_op, second_op) = if negated {
+                    // `x < low OR x > high`.
+                    (Head::Or, "<", ">")
+                } else {
+                    // `x >= low AND x <= high`.
+                    (Head::And, ">=", "<=")
+                };
+                let again = later_use(&left);
+                let low = self.bind_expr(low, clause)?;
+                let first = self.operator(first_op, vec![left, low])?;
+                let again = self.determined(again);
+                let high = self.bind_expr(high, clause)?;
+                let second = self.operator(second_op, vec![again, high])?;
+                Ok(Expr::node(bool, head, vec![first, second], Vec::new()))
+            }
             Spine::Unary {
                 op: UnaryOperator::Not,
             } => {
@@ -747,67 +853,6 @@ impl Binder<'_> {
                     vec![bound],
                 ))
             }
-            AExpr::In {
-                expr,
-                target: InTarget::List(list),
-                negated,
-                global: _,
-            } => self.bind_in_list(expr, list, *negated, clause),
-            AExpr::In {
-                expr,
-                target: InTarget::Subquery(query),
-                negated,
-                global: _,
-            } => {
-                // The subquery first (PG17 `transformSubLink`; card C-2n, D-4).
-                let mut bound = self.bind_subquery(query)?;
-                let left = self.bind_expr(expr, clause)?;
-                if bound.outputs.len() != 1 {
-                    return Err(BindError::SubqueryTooManyColumns);
-                }
-                let ty = bound.outputs[0].r#type;
-                let resolved = resolve_operator(self, "=", &[left.ty.oid, ty.oid])?;
-                let mut operands = self.coerce_operands(vec![left], &resolved)?;
-                let left = operands.pop().unwrap_or_else(Expr::placeholder);
-                // The subquery's output takes the operator's right input type
-                // (card C-2d, follow-up C-2c-F1), as an ANY/ALL subquery's does.
-                self.coerce_subquery_output(&mut bound, &resolved)?;
-                let head = Head::InSubquery {
-                    negated: *negated,
-                    op: self.op_head(&resolved),
-                };
-                Ok(Expr::node(
-                    PgType::bare(types::BOOL),
-                    head,
-                    vec![left],
-                    vec![bound],
-                ))
-            }
-            AExpr::Between {
-                expr,
-                negated,
-                low,
-                high,
-            } => {
-                // BETWEEN is two comparisons (§4), as PG17's `transformAExprBetween` builds
-                // them, of one operand: bound once, and held by the first (card C-2m, D-3).
-                let bool = PgType::bare(types::BOOL);
-                let (head, first_op, second_op) = if *negated {
-                    // `x < low OR x > high`.
-                    (Head::Or, "<", ">")
-                } else {
-                    // `x >= low AND x <= high`.
-                    (Head::And, ">=", "<=")
-                };
-                let left = self.bind_expr(expr, clause)?;
-                let again = later_use(&left);
-                let low = self.bind_expr(low, clause)?;
-                let first = self.operator(first_op, vec![left, low])?;
-                let again = self.determined(again);
-                let high = self.bind_expr(high, clause)?;
-                let second = self.operator(second_op, vec![again, high])?;
-                Ok(Expr::node(bool, head, vec![first, second], Vec::new()))
-            }
             AExpr::Array(array) => self.bind_array(&array.elem, clause),
             AExpr::Interval(interval) => {
                 // `interval('1 day')`: the pin nests the parenthesized constant, and
@@ -866,7 +911,12 @@ impl Binder<'_> {
             | AExpr::Like { .. }
             | AExpr::ILike { .. }
             | AExpr::AnyOp { .. }
-            | AExpr::AllOp { .. } => Err(BindError::NoStatement(usize::MAX)),
+            | AExpr::AllOp { .. }
+            | AExpr::In {
+                target: InTarget::List(_) | InTarget::Subquery(_),
+                ..
+            }
+            | AExpr::Between { .. } => Err(BindError::NoStatement(usize::MAX)),
             AExpr::CompoundFieldAccess { .. }
             | AExpr::JsonAccess { .. }
             | AExpr::IsUnknown(_)
@@ -1094,19 +1144,19 @@ impl Binder<'_> {
 
     /// `x [NOT] IN (a, b, ...)`: an OR of `=` comparisons (PG17's
     /// `transformAExprIn`) of one operand, bound once and held by the first
-    /// (card C-2m, D-3). The operand is bound, then every element. Two or more
-    /// elements that hold no column of the level take one common type with the
-    /// operand, where there is one, and are compared first; each other element
-    /// is compared as it is, in written order (card C-2n, D-6; PG17 makes a
-    /// `ScalarArrayOpExpr` of the former).
+    /// (card C-2m, D-3). The operand, `left`, comes bound, from the spine (card
+    /// C-2r, D-3); then every element is bound. Two or more elements that hold no
+    /// column of the level take one common type with the operand, where there is
+    /// one, and are compared first; each other element is compared as it is, in
+    /// written order (card C-2n, D-6; PG17 makes a `ScalarArrayOpExpr` of the
+    /// former).
     fn bind_in_list(
         &mut self,
-        expr: &AExpr,
+        left: Expr,
         list: &[AExpr],
         negated: bool,
         clause: Clause,
     ) -> Result<Expr, BindError> {
-        let left = self.bind_expr(expr, clause)?;
         let mut operand = later_use(&left);
         // The first comparison holds the operand, each other a later use of it.
         let mut held = Some(left);
@@ -1723,8 +1773,39 @@ fn figure_colname(
     custom: &mut dyn FnMut(&ObjectName) -> Option<u32>,
 ) -> Option<Colname> {
     let mut node = expr;
-    while let AExpr::Nested(inner) = node {
-        node = inner;
+    let mut bound = bound;
+    // Casts in a chain by iteration; the outermost's type names the column when what
+    // they are of has no strong name (card C-2r, D-5).
+    let mut outermost = None;
+    loop {
+        match node {
+            AExpr::Nested(inner) => node = inner,
+            AExpr::Cast {
+                expr, data_type, ..
+            } => {
+                outermost = outermost.or(Some(data_type));
+                bound = match bound {
+                    Some(Expr {
+                        head: Head::Cast(_) | Head::LengthCoercion { .. },
+                        args,
+                        ..
+                    }) => args.first(),
+                    // A cast that changed nothing (the same type, no typmod to
+                    // coerce) leaves its argument's node as the bound expression.
+                    other => other,
+                };
+                node = expr;
+            }
+            _ => break,
+        }
+    }
+    if let Some(data_type) = outermost {
+        return match figure_colname(node, bound, notices, custom) {
+            Some(Colname::Strong(name)) => Some(Colname::Strong(name)),
+            Some(Colname::Weak(_)) | None => Some(Colname::Weak(
+                types::slice_type_name(data_type, custom)?.to_owned(),
+            )),
+        };
     }
     let strong = |name: String| Some(Colname::Strong(name));
     match node {
@@ -1769,26 +1850,8 @@ fn figure_colname(
                 Some(Colname::Weak(_)) | None => Some(Colname::Weak("case".to_owned())),
             }
         }
-        AExpr::Cast {
-            expr, data_type, ..
-        } => {
-            let bound_arg = match bound {
-                Some(Expr {
-                    head: Head::Cast(_) | Head::LengthCoercion { .. },
-                    args,
-                    ..
-                }) => args.first(),
-                // A cast that changed nothing (the same type, no typmod to
-                // coerce) leaves its argument's node as the bound expression.
-                other => other,
-            };
-            match figure_colname(expr, bound_arg, notices, custom) {
-                Some(Colname::Strong(name)) => strong(name),
-                Some(Colname::Weak(_)) | None => Some(Colname::Weak(
-                    types::slice_type_name(data_type, custom)?.to_owned(),
-                )),
-            }
-        }
+        // The loop above went through it.
+        AExpr::Cast { .. } => None,
         AExpr::TypedString(typed) => Some(Colname::Weak(
             types::slice_type_name(&typed.data_type, custom)?.to_owned(),
         )),
