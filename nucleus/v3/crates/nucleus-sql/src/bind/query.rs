@@ -20,7 +20,7 @@
 //! operation's chain is bound from its leftmost operand by iteration and kept
 //! flat (B6), and so is the expression of a merged column.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use sqlparser::ast::{
     Distinct, Expr as AExpr, GroupByExpr, Ident, JoinConstraint, LockClause, LockType, OrderByExpr,
@@ -93,18 +93,14 @@ pub(crate) fn set_outputs(body: &SetExpr) -> &[OutputColumn] {
 type AstItems<'a> = Vec<(Option<&'a AExpr>, Option<&'a Ident>)>;
 
 /// What GROUP BY and ORDER BY read of the select list bound before them (§2.6;
-/// card C-2n, D-4): where each projection's select items lie, what each is
-/// called, and which hold an aggregate. A projection that is an expression
-/// gives one select item, a wildcard as many as it expands to (card C-2m).
+/// card C-2n, D-4; card C-2t, D-3).
 #[derive(Default)]
 struct Projections {
-    /// Where each projection's first select item lies in the select list.
-    places: Vec<usize>,
-    /// Each projection's output name, as bound, `None` for a wildcard: what a
-    /// bare name of ORDER BY or GROUP BY names an output column by.
-    names: Vec<Option<String>>,
     /// For each select item, whether it holds an aggregate of the level.
     aggregates: Vec<bool>,
+    /// The select item each name read so far is, once its type is known: from then
+    /// on no key changes the items of that name, so they are compared once.
+    named: BTreeMap<String, usize>,
 }
 
 pub(crate) fn ast_items_public(projection: &[SelectItem]) -> AstItems<'_> {
@@ -369,6 +365,20 @@ fn is_output_column(expr: &Expr) -> bool {
     )
 }
 
+/// The name an ORDER BY or GROUP BY item is, when it is a bare name (§2.6),
+/// read through parentheses, of which PG17's grammar keeps no node (card C-2t,
+/// D-1). A qualified name is an expression.
+fn bare_name(expr: &AExpr) -> Option<&Ident> {
+    let mut node = expr;
+    while let AExpr::Nested(inner) = node {
+        node = inner;
+    }
+    match node {
+        AExpr::Identifier(id) => Some(id),
+        _ => None,
+    }
+}
+
 impl Binder<'_> {
     /// Bind a query (docs/C-2-binder.md §4's queries): a statement's own, or a
     /// subquery's, in FROM or in an expression.
@@ -465,8 +475,15 @@ impl Binder<'_> {
         if let SetExpr::Select(select) = &mut body {
             order_by = std::mem::take(&mut select.order_by);
         } else {
+            // A set operation refuses its ORDER BY once every item is bound, so a later
+            // item's own fault comes first (card C-2t, D-4; PG17
+            // `transformSetOperationStmt`).
+            let mut refused = None;
             for item in given.unwrap_or_default() {
-                order_by.push(self.bind_output_order(&body, item)?);
+                order_by.push(self.bind_output_order(&body, item, &mut refused)?);
+            }
+            if let Some(refusal) = refused {
+                return Err(refusal);
             }
         }
         // From here on each query's clauses beside it, the innermost query first.
@@ -685,27 +702,25 @@ impl Binder<'_> {
         &mut self,
         body: &SetExpr,
         item: &OrderByExpr,
+        refused: &mut Option<BindError>,
     ) -> Result<SortKey, BindError> {
         let outputs = set_outputs(body);
         let position: i64 = match number_position(&item.expr) {
             Some(found) => found?,
             None => {
-                if let AExpr::Identifier(id) = &item.expr {
-                    let name = crate::bind::name::identifier(id, &mut self.notices);
-                    let mut found = outputs.iter().filter(|o| o.name == name);
-                    match (found.next(), found.next()) {
-                        // One output column of that name: its position.
-                        (Some(_), None) => outputs
-                            .iter()
-                            .position(|o| o.name == name)
-                            .map(|p| p as i64 + 1)
-                            .unwrap_or(0),
-                        // Two output columns of that name: 42702, as PG17's
-                        // `findTargetlistEntrySQL92` refuses them before the input is
-                        // looked at; none: 42703 (card C-2e, follow-up C-2d-F3).
-                        (Some(_), Some(_)) => return Err(BindError::AmbiguousOrderBy(name)),
-                        (None, _) => return Err(self.column_not_found(&name)),
+                // A bare name is folded once, whatever it turns out to name.
+                let name = bare_name(&item.expr)
+                    .map(|id| crate::bind::name::identifier(id, &mut self.notices));
+                let mut named = outputs
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, output)| Some(&output.name) == name.as_ref());
+                if let Some((place, output)) = named.next() {
+                    // Two output columns of one name are two columns: 42702.
+                    if named.next().is_some() {
+                        return Err(BindError::AmbiguousOrderBy(output.name.clone()));
                     }
+                    place as i64 + 1
                 } else if bare_constant(&item.expr) {
                     // A constant that is no position is 42601 (§2.6; card C-2k, D-2).
                     return Err(BindError::NonIntegerOrderBy);
@@ -733,7 +748,12 @@ impl Binder<'_> {
                         error: refusal,
                         met: false,
                     });
-                    let bound = self.bind_expr(&item.expr, Clause::OrderBy);
+                    // A name no output column has is an outer query's, if any's (card
+                    // C-2t, D-4).
+                    let bound = match &name {
+                        Some(name) => self.find_bare(name, Clause::OrderBy),
+                        None => self.bind_expr(&item.expr, Clause::OrderBy),
+                    };
                     // The expression's binding leaves the refusal in place: a
                     // subquery of it saves it, clears it and restores it.
                     let refusal = self.order_refusal.take();
@@ -754,13 +774,27 @@ impl Binder<'_> {
                     refusal.met |= placed_here;
                     // One bare output column: a reference that is no relation's (rte
                     // `usize::MAX`), as a position's key is.
-                    let bare_output_column =
-                        matches!(bound.head, Head::Column { rte, .. } if rte == usize::MAX);
+                    // Of this body's level: another VALUES list's, around it, is an outer
+                    // query's column, which a set operation refuses (card C-2t, D-4).
+                    // An output column under a cast that changes nothing keeps its
+                    // place, so that no comparison looks its name up (card C-2t, D-5).
+                    let place = match &bound.head {
+                        Head::Column {
+                            rte: usize::MAX,
+                            attno,
+                            ..
+                        } if bound.var_level == outputs_level => usize::from(*attno).checked_sub(1),
+                        _ => None,
+                    };
                     // A fault of the expression's own comes first, wherever in it an
                     // aggregate is written; then the body's refusal. Else the bound
                     // expression is the sort key.
-                    if let Some(refusal) = refusal.failure(set_operation, bare_output_column) {
-                        return Err(refusal);
+                    if let Some(refusal) = refusal.failure(set_operation, place.is_some()) {
+                        // A set operation's waits for the items after this one.
+                        if !set_operation {
+                            return Err(refusal);
+                        }
+                        refused.get_or_insert(refusal);
                     }
                     // A key left unknown sorts as text (card C-2n, D-5).
                     let bound = self.unknown_to_text(bound)?;
@@ -768,27 +802,24 @@ impl Binder<'_> {
                         key: OrderKey::Expr(bound),
                         desc: is_desc(item),
                         nulls_first: item.options.nulls_first,
-                        output: None,
+                        output: place,
                         numbered: Numbered::default(),
                     });
                 }
             }
         };
         // A position less than 1 or past the outputs is 42P10 (card C-2f, D-9 (e)).
-        let found = if position >= 1 {
-            usize::try_from(position - 1)
-                .ok()
-                .and_then(|index| outputs.get(index))
-        } else {
-            None
-        };
-        let Some(column) = found else {
+        let found = usize::try_from(position - 1)
+            .ok()
+            .and_then(|place| Some((place, outputs.get(place)?)));
+        let Some((place, column)) = found else {
             return Err(BindError::OrderByPosition(position));
         };
         let expr = Expr::column(
             column.r#type,
             usize::MAX,
-            column.attno.unwrap_or(0),
+            // Its place, as `find_bare` numbers it: two outputs may have one name.
+            output_attno(place)?,
             column.name.clone(),
             Clause::OrderBy,
             Expr::NO_LEVEL,
@@ -797,7 +828,7 @@ impl Binder<'_> {
             key: OrderKey::Expr(expr),
             desc: is_desc(item),
             nulls_first: item.options.nulls_first,
-            output: usize::try_from(position - 1).ok(),
+            output: Some(place),
             numbered: Numbered::default(),
         })
     }
@@ -1293,18 +1324,10 @@ impl Binder<'_> {
         // level's flag, cleared before each projection and at the end the OR of all.
         let mut has_aggregate = self.levels[level].has_aggregate;
         for (item, (expr, alias)) in select.projection.iter().zip(&written) {
-            let place = select_list.len();
             self.levels[level].has_aggregate = false;
             self.bind_select_item(item, *expr, *alias, &mut select_list, &mut outputs)?;
             let held = self.levels[level].has_aggregate;
             has_aggregate |= held;
-            projections.places.push(place);
-            // An unknown literal of the select list keeps `?column?` in a grouped
-            // level too: nothing renames it (§2.5's observed pair; PG 17.11).
-            projections.names.push(
-                expr.and(outputs.get(place))
-                    .map(|output: &OutputColumn| output.name.clone()),
-            );
             projections.aggregates.resize(select_list.len(), held);
         }
         self.levels[level].has_aggregate = has_aggregate;
@@ -1328,7 +1351,8 @@ impl Binder<'_> {
         let mut order_by = Vec::new();
         if let Some(items) = order_items {
             for item in items {
-                let key = self.bind_order_by(&projections, &mut select_list, &mut outputs, item)?;
+                let key =
+                    self.bind_order_by(&mut projections, &mut select_list, &mut outputs, item)?;
                 order_by.push(SortKey {
                     key,
                     desc: is_desc(item),
@@ -1355,7 +1379,7 @@ impl Binder<'_> {
         let mut group_by = Vec::new();
         let mut group_columns = Vec::new();
         for expr in group_by_exprs {
-            let key = self.bind_group_by(expr, &projections, &mut select_list, &mut outputs)?;
+            let key = self.bind_group_by(expr, &mut projections, &mut select_list, &mut outputs)?;
             // A key that is a plain column, a select item's expression or an
             // expression of GROUP BY's own, is a grouping column. The item is
             // read as bound here (a later coercion of the output stands above
@@ -1476,7 +1500,7 @@ impl Binder<'_> {
     fn bind_group_by(
         &mut self,
         expr: &AExpr,
-        projections: &Projections,
+        projections: &mut Projections,
         select_list: &mut [BoundItem],
         outputs: &mut [OutputColumn],
     ) -> Result<GroupKey, BindError> {
@@ -1500,30 +1524,17 @@ impl Binder<'_> {
             };
             return self.group_item(place, projections, select_list, outputs);
         }
-        if let AExpr::Identifier(id) = expr {
-            // The input column first.
-            match self.resolve_column(std::slice::from_ref(id), Clause::GroupBy) {
-                Ok(found) => return Ok(GroupKey::Expr(found)),
-                Err(BindError::ColumnNotFound { .. }) => {}
-                Err(other) => return Err(other),
-            }
-            // Then an output column's name, of the names ORDER BY reads.
+        if let Some(id) = bare_name(expr) {
             let name = crate::bind::name::identifier(id, &mut self.notices);
-            let mut found = None;
-            for (output, place) in projections.names.iter().zip(&projections.places) {
-                if output.as_deref() == Some(name.as_str()) {
-                    if found.is_some() {
-                        return Err(BindError::AmbiguousGroupBy(name));
-                    }
-                    found = Some(*place);
-                }
+            // A column of the query's own level first, then an output column's name,
+            // then an outer query's column (PG17's `colNameToVar`, local only).
+            if let Some(found) = self.find_bare_at(self.level(), &name, Clause::GroupBy)? {
+                return Ok(GroupKey::Expr(found));
             }
-            return match found {
-                Some(place) => self.group_item(place, projections, select_list, outputs),
-                None => Err(BindError::ColumnNotFound {
-                    column: name,
-                    unreachable: None,
-                }),
+            return match self.output_named(&name, projections, select_list, outputs) {
+                Err(()) => Err(BindError::AmbiguousGroupBy(name)),
+                Ok(Some(place)) => self.group_item(place, projections, select_list, outputs),
+                Ok(None) => self.find_bare(&name, Clause::GroupBy).map(GroupKey::Expr),
             };
         }
         if bare_constant(expr) {
@@ -1532,6 +1543,38 @@ impl Binder<'_> {
         let bound = self.bind_expr(expr, Clause::GroupBy)?;
         self.own_key(bound, select_list, outputs)
             .map(GroupKey::Expr)
+    }
+
+    /// The select item an output column of that name is (§2.6; card C-2t, D-3), a
+    /// wildcard's columns among them: the first, where every other of the name is
+    /// the same expression as it stands now, and `Err` where one is not (PG17
+    /// `findTargetlistEntrySQL92`).
+    fn output_named(
+        &self,
+        name: &str,
+        projections: &mut Projections,
+        select_list: &[BoundItem],
+        outputs: &[OutputColumn],
+    ) -> Result<Option<usize>, ()> {
+        if let Some(place) = projections.named.get(name) {
+            return Ok(Some(*place));
+        }
+        let mut named = outputs
+            .iter()
+            .zip(select_list)
+            .enumerate()
+            .filter(|(_, (output, _))| output.name == name)
+            .map(|(place, (_, item))| (place, &item.expr));
+        let Some((place, first)) = named.next() else {
+            return Ok(None);
+        };
+        if !named.all(|(_, other)| first.same_as(other, &self.rte)) {
+            return Err(());
+        }
+        if !first.ty.is_unknown() {
+            projections.named.insert(name.to_owned(), place);
+        }
+        Ok(Some(place))
     }
 
     /// The group key that is the select item at `place` (§2.6; card C-2n, D-4):
@@ -1587,7 +1630,7 @@ impl Binder<'_> {
     /// is bound again ([`OrderKey`]; card C-2m, D-2).
     fn bind_order_by(
         &mut self,
-        projections: &Projections,
+        projections: &mut Projections,
         select_list: &mut [BoundItem],
         outputs: &mut [OutputColumn],
         item: &OrderByExpr,
@@ -1605,20 +1648,13 @@ impl Binder<'_> {
             };
             return self.order_item(place, select_list, outputs);
         }
-        if let AExpr::Identifier(id) = &item.expr {
+        if let Some(id) = bare_name(&item.expr) {
             let name = crate::bind::name::identifier(id, &mut self.notices);
-            let mut found = None;
-            for (output, place) in projections.names.iter().zip(&projections.places) {
-                if output.as_deref() == Some(name.as_str()) {
-                    if found.is_some() {
-                        return Err(BindError::AmbiguousOrderBy(name));
-                    }
-                    found = Some(*place);
-                }
-            }
-            if let Some(place) = found {
-                return self.order_item(place, select_list, outputs);
-            }
+            return match self.output_named(&name, projections, select_list, outputs) {
+                Err(()) => Err(BindError::AmbiguousOrderBy(name)),
+                Ok(Some(place)) => self.order_item(place, select_list, outputs),
+                Ok(None) => self.find_bare(&name, Clause::OrderBy).map(OrderKey::Expr),
+            };
         }
         if bare_constant(&item.expr) {
             return Err(BindError::NonIntegerOrderBy);
@@ -2718,61 +2754,10 @@ impl Binder<'_> {
     fn find_bare(&mut self, name: &str, clause: Clause) -> Result<Expr, BindError> {
         let mut level = self.level();
         // Each open level from the innermost out: where none is open the loop does not
-        // run, so nothing is looked up and `levels` is never indexed (card C-2e,
-        // follow-up C-2d-F3).
-        while let Some(open) = self.levels.get(level) {
-            if self.barrier(level).is_none() {
-                // The level's output columns: one input, whose column is read as a
-                // position's key reads an output column, a reference that is no
-                // relation's and records nothing (card C-2f, D-9 (b)). The reference
-                // is of this level, the outputs level's index being its `var_level`:
-                // an aggregate over it belongs to the level the ORDER BY is written
-                // for (§2.6; card C-2i, D-4).
-                let mut found = open
-                    .outputs
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, output)| output.name == name);
-                match (found.next(), found.next()) {
-                    (Some((position, output)), None) => {
-                        return Ok(Expr::column(
-                            output.r#type,
-                            usize::MAX,
-                            output_attno(position)?,
-                            output.name.clone(),
-                            clause,
-                            level,
-                        ));
-                    }
-                    (Some(_), Some(_)) => {
-                        return Err(BindError::AmbiguousColumn(name.to_owned()));
-                    }
-                    (None, _) => {}
-                }
-                let mut found = None;
-                let mut twice = false;
-                for item in &open.items {
-                    for col in &item.cols {
-                        if col.name == name {
-                            twice |= found.is_some();
-                            found = Some(col.source);
-                        }
-                    }
-                }
-                if twice {
-                    return Err(BindError::AmbiguousColumn(name.to_owned()));
-                }
-                if let Some(source) = found {
-                    // The column is the INSERT target's, which its source cannot
-                    // read (§3.8; card C-2i, D-7 (a)): the entry found is the one
-                    // `insert_target` names while the source binds.
-                    if let ColumnSource::Plain { rte, .. } = source
-                        && self.insert_target == Some(rte)
-                    {
-                        return Err(self.column_not_found(name));
-                    }
-                    return self.column_expr(&source, clause);
-                }
+        // run, so nothing is looked up (card C-2e, follow-up C-2d-F3).
+        while level < self.levels.len() {
+            if let Some(found) = self.find_bare_at(level, name, clause)? {
+                return Ok(found);
             }
             if level == 0 {
                 break;
@@ -2780,6 +2765,74 @@ impl Binder<'_> {
             level -= 1;
         }
         Err(self.column_not_found(name))
+    }
+
+    /// [`Binder::find_bare`]'s look at one level: its column of that name, `None`
+    /// where it has none or is not open to the reference.
+    fn find_bare_at(
+        &mut self,
+        level: usize,
+        name: &str,
+        clause: Clause,
+    ) -> Result<Option<Expr>, BindError> {
+        let Some(open) = self.levels.get(level) else {
+            return Ok(None);
+        };
+        if self.barrier(level).is_some() {
+            return Ok(None);
+        }
+        // The level's output columns: one input, whose column is read as a
+        // position's key reads an output column, a reference that is no
+        // relation's and records nothing (card C-2f, D-9 (b)). The reference
+        // is of this level, the outputs level's index being its `var_level`:
+        // an aggregate over it belongs to the level the ORDER BY is written
+        // for (§2.6; card C-2i, D-4).
+        let mut found = open
+            .outputs
+            .iter()
+            .enumerate()
+            .filter(|(_, output)| output.name == name);
+        match (found.next(), found.next()) {
+            (Some((position, output)), None) => {
+                return Ok(Some(Expr::column(
+                    output.r#type,
+                    usize::MAX,
+                    output_attno(position)?,
+                    output.name.clone(),
+                    clause,
+                    level,
+                )));
+            }
+            (Some(_), Some(_)) => {
+                return Err(BindError::AmbiguousColumn(name.to_owned()));
+            }
+            (None, _) => {}
+        }
+        let mut found = None;
+        let mut twice = false;
+        for item in &open.items {
+            for col in &item.cols {
+                if col.name == name {
+                    twice |= found.is_some();
+                    found = Some(col.source);
+                }
+            }
+        }
+        if twice {
+            return Err(BindError::AmbiguousColumn(name.to_owned()));
+        }
+        if let Some(source) = found {
+            // The column is the INSERT target's, which its source cannot
+            // read (§3.8; card C-2i, D-7 (a)): the entry found is the one
+            // `insert_target` names while the source binds.
+            if let ColumnSource::Plain { rte, .. } = source
+                && self.insert_target == Some(rte)
+            {
+                return Err(self.column_not_found(name));
+            }
+            return self.column_expr(&source, clause).map(Some);
+        }
+        Ok(None)
     }
 
     /// 42703 `column "%s" does not exist` for a bare name that no item open
