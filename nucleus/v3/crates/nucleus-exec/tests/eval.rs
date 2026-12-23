@@ -1,0 +1,436 @@
+//! E1–E3, F1–F3 and P1–P2 on programs made by hand. The answers of PG 17.11 to whole
+//! statements are `nucleus-sql`'s test `exec_oracle`.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::cell::RefCell;
+use std::sync::Arc;
+
+use nucleus_exec::eval::{Evaluator, Outcome};
+use nucleus_exec::functions::{Call, Function, Stop, Volatility, function};
+use nucleus_exec::program::{Builder, Keep, Program, Test};
+use nucleus_exec::{Batch, ExecError, Kind, Vector};
+use nucleus_exec_testkit::values::{
+    Value, Value::Bool, Value::Int, Value::Null, context, text, vector,
+};
+
+const PLUS: u32 = 177;
+const DIVIDE: u32 = 154;
+const EQUAL: u32 = 65;
+
+fn call(program: &mut Builder, oid: u32, count: usize, kind: Kind) {
+    program.call(function(oid).unwrap(), count, kind);
+}
+
+fn int(value: i32) -> Arc<Vector> {
+    let (cx, _) = context(1 << 10, 1);
+    Arc::new(
+        vector(Kind::Int4, &[Int(value)], &cx.account)
+            .unwrap()
+            .into_constant()
+            .unwrap(),
+    )
+}
+
+fn build(f: impl FnOnce(&mut Builder)) -> Program {
+    let mut program = Builder::new();
+    f(&mut program);
+    program.output();
+    program.finish().unwrap()
+}
+
+/// Run over columns of ints, the rows of `rows` selected.
+fn run(program: &Program, columns: &[&[Value]], rows: &[u16]) -> Outcome {
+    let (mut cx, account) = context(1 << 20, 1024);
+    cx.parameters = vec![int(100)];
+    let kind = |values: &[Value]| {
+        if values.iter().any(|v| matches!(v, Bool(_))) {
+            Kind::Bool
+        } else {
+            Kind::Int4
+        }
+    };
+    let vectors = columns
+        .iter()
+        .map(|c| Arc::new(vector(kind(c), c, &cx.account).unwrap()))
+        .collect();
+    let batch = Batch::new(columns[0].len(), vectors)
+        .unwrap()
+        .select(rows)
+        .unwrap();
+    let done = Evaluator::new().run(program, &batch, &cx).unwrap();
+    drop(batch);
+    assert!(account.used() > 0 || done.rows.is_empty());
+    done
+}
+
+fn values(done: &Outcome) -> Vec<String> {
+    done.rows
+        .iter()
+        .map(|row| text(&done.columns[0], usize::from(*row)))
+        .collect()
+}
+
+fn fault(done: &Outcome) -> Option<(usize, String)> {
+    done.fault
+        .as_ref()
+        .map(|f| (f.row, f.error.parts().sqlstate.into_owned()))
+}
+
+/// column 0 / column 1.
+fn ratio(program: &mut Builder) {
+    program.column(0);
+    program.column(1);
+    call(program, DIVIDE, 2, Kind::Int4);
+}
+
+#[test]
+fn only_a_selected_row_raises_and_the_first_of_them_does() {
+    let program = build(ratio);
+    let (a, b) = (
+        [Int(8), Int(8), Int(8), Null, Int(8)],
+        [Int(2), Int(0), Int(4), Int(0), Int(0)],
+    );
+    let done = run(&program, &[&a, &b], &[0, 2, 3]);
+    assert_eq!(
+        (values(&done), fault(&done)),
+        (vec!["4".into(), "2".into(), "NULL".into()], None)
+    );
+    let done = run(&program, &[&a, &b], &[0, 2, 3, 4]);
+    assert_eq!(
+        (done.rows.clone(), fault(&done)),
+        (vec![0, 2, 3], Some((4, "22012".into())))
+    );
+    let done = run(&program, &[&a, &b], &[0, 1, 2, 3, 4]);
+    assert_eq!(
+        (done.rows.clone(), fault(&done)),
+        (vec![0], Some((1, "22012".into())))
+    );
+    // One row far behind: the pass over the rows by number.
+    let done = run(&program, &[&a, &b], &[4]);
+    assert_eq!(
+        (done.rows.clone(), fault(&done)),
+        (vec![], Some((4, "22012".into())))
+    );
+}
+
+#[test]
+fn the_fault_is_the_first_rows_and_of_a_row_the_first_steps() {
+    // (a / b) + (c + c), the sum over the range at an earlier row than the division.
+    let program = build(|p| {
+        ratio(p);
+        p.column(2);
+        p.column(2);
+        call(p, PLUS, 2, Kind::Int4);
+        call(p, PLUS, 2, Kind::Int4);
+    });
+    let one = [Int(1), Int(1), Int(1)];
+    let done = run(
+        &program,
+        &[
+            &one,
+            &[Int(1), Int(1), Int(0)],
+            &[Int(1), Int(i32::MAX), Int(1)],
+        ],
+        &[0, 1, 2],
+    );
+    assert_eq!(
+        (values(&done), fault(&done)),
+        (vec!["3".into()], Some((1, "22003".into())))
+    );
+    // Both in one row: the division comes first.
+    let done = run(
+        &program,
+        &[
+            &one,
+            &[Int(1), Int(0), Int(1)],
+            &[Int(1), Int(i32::MAX), Int(1)],
+        ],
+        &[0, 1, 2],
+    );
+    assert_eq!(
+        (values(&done), fault(&done)),
+        (vec!["3".into()], Some((1, "22012".into())))
+    );
+}
+
+#[test]
+fn and_or_stop_at_what_decides_and_go_on_after_a_null() {
+    // c AND (a / b = 1), then the same with OR.
+    let construct = |and: bool| {
+        build(|p| {
+            p.blank(Kind::Bool, Some(and));
+            let result = p.last();
+            p.open();
+            p.column(2);
+            p.fold(and);
+            p.refine(result, if and { Keep::NotFalse } else { Keep::NotTrue });
+            ratio(p);
+            p.constant(int(1));
+            call(p, EQUAL, 2, Kind::Bool);
+            p.fold(and);
+            p.close();
+        })
+    };
+    let ones = [Int(1), Int(1), Int(1), Int(1)];
+    let c = [Bool(false), Bool(true), Null, Null];
+    let done = run(
+        &construct(true),
+        &[&ones, &[Int(0), Int(1), Int(1), Int(2)], &c],
+        &[0, 1, 2, 3],
+    );
+    assert_eq!(
+        (values(&done).join(" "), fault(&done)),
+        ("f t NULL f".into(), None)
+    );
+    let done = run(
+        &construct(false),
+        &[&ones, &[Int(2), Int(0), Int(1), Int(2)], &c],
+        &[0, 1, 2, 3],
+    );
+    assert_eq!(
+        (values(&done).join(" "), fault(&done)),
+        ("f t t NULL".into(), None)
+    );
+    let done = run(
+        &construct(true),
+        &[&ones, &[Int(0), Int(1), Int(0), Int(2)], &c],
+        &[0, 1, 2, 3],
+    );
+    assert_eq!(
+        (values(&done).join(" "), fault(&done)),
+        ("f t".into(), Some((2, "22012".into())))
+    );
+}
+
+#[test]
+fn a_refinement_keeps_what_it_says_with_and_without_nulls() {
+    let (cx, _) = context(1 << 10, 1);
+    let yes = vector(Kind::Bool, &[Bool(true)], &cx.account).unwrap();
+    let yes = Arc::new(yes.into_constant().unwrap());
+    for (keep, nullable, not_null) in [
+        (Keep::True, "t f f", "t f"),
+        (Keep::NotTrue, "f t t", "f t"),
+        (Keep::NotFalse, "t f t", "t f"),
+        (Keep::Null, "f f t", "f f"),
+    ] {
+        let program = build(|p| {
+            p.column(0);
+            p.blank(Kind::Bool, Some(false));
+            let result = p.last();
+            p.open();
+            p.refine(0, keep);
+            p.constant(Arc::clone(&yes));
+            p.copy_to(result);
+            p.close();
+        });
+        let values = |c: &[Value], rows: &[u16]| values(&run(&program, &[c], rows)).join(" ");
+        assert_eq!(
+            values(&[Bool(true), Bool(false), Null], &[0, 1, 2]),
+            nullable,
+            "{keep:?}"
+        );
+        assert_eq!(
+            values(&[Bool(true), Bool(false)], &[0, 1]),
+            not_null,
+            "{keep:?}"
+        );
+    }
+}
+
+#[test]
+fn a_filter_ends_the_row_for_what_follows() {
+    let mut p = Builder::new();
+    p.column(2);
+    p.filter();
+    ratio(&mut p);
+    p.output();
+    let program = p.finish().unwrap();
+    let c = [Bool(true), Null, Bool(false), Bool(true)];
+    let done = run(
+        &program,
+        &[&[Int(1); 4], &[Int(1), Int(0), Int(0), Int(1)], &c],
+        &[0, 1, 2, 3],
+    );
+    assert_eq!(
+        (done.rows.clone(), values(&done), fault(&done)),
+        (vec![0, 3], vec!["1".into(), "1".into()], None)
+    );
+    // No row left: still a column, and nothing evaluated.
+    let done = run(
+        &program,
+        &[&[Int(1); 2], &[Int(0); 2], &[Bool(false), Null]],
+        &[0, 1],
+    );
+    assert_eq!(
+        (done.rows.len(), done.columns.len(), fault(&done)),
+        (0, 1, None)
+    );
+}
+
+#[test]
+fn tests_and_null_constructs() {
+    let c = [Bool(true), Bool(false), Null];
+    for (test, wanted) in [
+        (Test::Null, "f f t"),
+        (Test::NotNull, "t t f"),
+        (Test::True, "t f f"),
+        (Test::NotTrue, "f t t"),
+        (Test::False, "f t f"),
+        (Test::NotFalse, "t f t"),
+    ] {
+        let program = build(|p| {
+            p.column(0);
+            p.is(test);
+        });
+        assert_eq!(
+            values(&run(&program, &[&c], &[0, 1, 2])).join(" "),
+            wanted,
+            "{test:?}"
+        );
+    }
+    let program = build(|p| {
+        p.column(0);
+        p.not();
+    });
+    assert_eq!(
+        values(&run(&program, &[&c], &[0, 1, 2])).join(" "),
+        "f t NULL"
+    );
+    let both = |last: fn(&mut Builder)| {
+        build(|p| {
+            p.column(0);
+            p.column(1);
+            p.again(0);
+            p.again(1);
+            call(p, EQUAL, 2, Kind::Bool);
+            last(p);
+        })
+    };
+    let (a, b) = (
+        [Int(1), Int(1), Int(1), Null, Null],
+        [Int(1), Int(2), Null, Int(1), Null],
+    );
+    let done = run(&both(Builder::distinct), &[&a, &b], &[0, 1, 2, 3, 4]);
+    assert_eq!(values(&done).join(" "), "f t t t f");
+    let done = run(&both(Builder::null_where), &[&a, &b], &[0, 1, 2, 3, 4]);
+    assert_eq!(values(&done).join(" "), "NULL 1 1 NULL NULL");
+}
+
+thread_local!(static SEEN: RefCell<Vec<i32>> = const { RefCell::new(Vec::new()) });
+
+fn seen(call: &mut Call<'_>) -> Result<(), Stop> {
+    let step = call.args[0].stride();
+    for row in call.rows.iter().map(|row| usize::from(*row)) {
+        let value = call.args[0].cells::<i32>()?[row * step];
+        SEEN.with_borrow_mut(|seen| seen.push(value));
+        call.out.cells_mut::<i32>()?[row] = value;
+    }
+    Ok(())
+}
+
+static VOLATILE: Function = Function {
+    oid: 0,
+    name: "seen",
+    strict: true,
+    volatility: Volatility::Volatile,
+    kernel: seen,
+};
+
+#[test]
+fn a_volatile_function_runs_once_for_each_row_and_not_for_a_null() {
+    let program = build(|p| {
+        p.column(0);
+        p.call(&VOLATILE, 1, Kind::Int4);
+    });
+    assert!(program.is_volatile() && !build(ratio).is_volatile());
+    let done = run(
+        &program,
+        &[&[Int(5), Int(6), Null, Int(8), Int(9)]],
+        &[0, 2, 3, 4],
+    );
+    assert_eq!(values(&done).join(" "), "5 NULL 8 9");
+    assert_eq!(SEEN.take(), [5, 8, 9]);
+}
+
+#[test]
+fn a_parameter_and_a_constant_stand_for_every_row() {
+    let program = build(|p| {
+        p.parameter(0);
+        p.column(0);
+        call(p, PLUS, 2, Kind::Int4);
+        p.constant(int(1));
+        call(p, PLUS, 2, Kind::Int4);
+    });
+    assert_eq!(
+        values(&run(&program, &[&[Int(1), Null, Int(3)]], &[0, 1, 2])).join(" "),
+        "102 NULL 104"
+    );
+}
+
+#[test]
+fn buffers_are_used_again_and_none_that_is_still_held() {
+    let program = build(ratio);
+    let (cx, account) = context(1 << 20, 1024);
+    let mut evaluator = Evaluator::new();
+    let batch = |b: i32| {
+        let columns =
+            [Int(100), Int(b)].map(|v| Arc::new(vector(Kind::Int4, &[v], &cx.account).unwrap()));
+        Batch::new(1, columns.to_vec()).unwrap()
+    };
+    let first = evaluator.run(&program, &batch(5), &cx).unwrap();
+    let second = evaluator.run(&program, &batch(10), &cx).unwrap();
+    assert_eq!(
+        (values(&first), values(&second)),
+        (vec!["20".into()], vec!["10".into()])
+    );
+    drop((first, second));
+    let used = account.used();
+    for b in 1..100 {
+        evaluator.run(&program, &batch(b), &cx).unwrap();
+        assert!(account.used() <= used, "{b}");
+    }
+    drop(evaluator);
+    assert_eq!(account.used(), 0);
+}
+
+#[test]
+fn memory_is_refused_for_the_batch_and_not_for_a_row() {
+    let program = build(ratio);
+    let (cx, _) = context(1 << 20, 1024);
+    let column = Arc::new(vector(Kind::Int4, &vec![Int(1); 1000], &cx.account).unwrap());
+    let batch = Batch::new(1000, vec![Arc::clone(&column), column]).unwrap();
+    let (small, account) = context(7999, 1024);
+    let refused = Evaluator::new().run(&program, &batch, &small).unwrap_err();
+    assert_eq!(
+        (refused, account.used()),
+        (ExecError::OutOfMemory { wanted: 4000 }, 0)
+    );
+}
+
+#[test]
+fn a_program_that_is_not_well_formed_is_not_made() {
+    let broken: [fn(&mut Builder); 6] = [
+        |p| p.not(),
+        |p| p.again(0),
+        |p| p.open(),
+        |p| {
+            p.column(0);
+            p.refine(0, Keep::True);
+        },
+        |p| {
+            p.column(0);
+            p.fold(true);
+        },
+        |p| {
+            p.open();
+            p.column(0);
+            p.filter();
+            p.close();
+        },
+    ];
+    for (n, make) in broken.iter().enumerate() {
+        let mut program = Builder::new();
+        make(&mut program);
+        assert!(program.finish().is_err(), "{n}");
+    }
+}

@@ -17,7 +17,8 @@ pub mod vector;
 
 pub mod functions;
 
-// programs: card C-4-0d
+pub mod eval;
+pub mod program;
 
 // pipelines: card C-4-0e
 
