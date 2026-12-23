@@ -7837,6 +7837,7 @@ fn t_equal_spellings() {
         ),
         ("NULL::varchar::varchar(3)", "NULL::varchar(3)", true),
         ("NULL::interval::interval(3)", "NULL::interval(3)", false),
+        ("NULL::interval(3)::interval", "NULL::interval", true),
         (
             "NULL::varchar(2)::varchar(3)",
             "\"varchar\"(NULL::varchar(2), 7, true)",

@@ -253,6 +253,12 @@ fn same_type(
         if ctx != CoercionContext::Explicit {
             return Ok(expr);
         }
+        // An interval's NULL has its typmod with no node under it, and PG17 changes the
+        // constant in place (`applyRelabelType`; rework R2).
+        if target.oid == types::INTERVAL && matches!(expr.head, Head::Const { text: None }) {
+            expr.ty = target;
+            return Ok(expr);
+        }
         let head = Head::Cast(CastHead {
             method: CastMethod::Binary,
             function: None,
