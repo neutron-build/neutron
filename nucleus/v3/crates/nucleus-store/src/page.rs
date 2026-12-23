@@ -168,7 +168,7 @@ pub enum Kind {
     Leaf = 3,
     /// A B+tree inner page, with the slotted body (§3.1, §6).
     Inner = 4,
-    /// A page of an overflow chain (§6.7); its body is card A-5's.
+    /// A page of an overflow chain (§6.7); its body is `overflow`'s.
     Overflow = 5,
     /// A page-map leaf (§4.1); its body is `map`'s.
     MapLeaf = 6,

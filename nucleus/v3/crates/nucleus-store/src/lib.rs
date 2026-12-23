@@ -112,9 +112,10 @@
 //! - `btree`: the sweep's traversal (§10.4) is built, its GC rule and its
 //!   job (§10.2) are not: B-3; no
 //!   parked cursor or scan, only `seek_ge` (§6.6, §8): A-4e; no prefix
-//!   truncation: A-4d; no overflow chains, so tags 4, 5 and 8 and values over
-//!   `V_INLINE` are refused at insert (§6.7): A-5; the prune's `w` is its
-//!   caller's argument (§10.1): B-1c; no latch-scope tracker (§5.3): A-4c;
+//!   truncation: A-4d; overflow chains are read and checked, not built, so
+//!   tags 4, 5 and 8 and values over `V_INLINE` are refused at insert (§6.7):
+//!   A-5-B, A-5-C; the prune's `w` is its caller's argument (§10.1): B-1c; no
+//!   latch-scope tracker (§5.3): A-4c;
 //! - no tree directory or root table (§6.8): A-7b;
 //! - WAL: the record codec (§12.2, §12.3) is card A-6a's; segments, the
 //!   writer and the walk (§12.1, §12.4–§12.6): A-6b, A-6c, A-6d; the
@@ -137,6 +138,7 @@ pub mod entry;
 pub mod map;
 pub mod meta;
 pub mod open;
+pub mod overflow;
 pub mod page;
 pub mod poison;
 pub mod prune;
