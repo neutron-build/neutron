@@ -7718,6 +7718,10 @@ fn t_equal_spellings() {
             "SELECT DISTINCT c IN (SELECT a FROM (SELECT a::int8 AS a FROM u) s RIGHT JOIN (SELECT a + 0 AS a FROM t) w USING (a)) FROM t ORDER BY c IN (SELECT w.a FROM (SELECT a::int8 AS a FROM u) s RIGHT JOIN (SELECT a + 0 AS a FROM t) w USING (a))",
             "42P10 for SELECT DISTINCT, ORDER BY expressions must appear in select list",
         ),
+        (
+            "SELECT DISTINCT (SELECT a FROM (SELECT a::int8 AS a FROM u) s RIGHT JOIN t USING (a) ORDER BY t.a LIMIT 1) FROM u ORDER BY (SELECT a FROM (SELECT a::int8 AS a FROM u) s RIGHT JOIN t USING (a) ORDER BY a LIMIT 1)",
+            "42P10 for SELECT DISTINCT, ORDER BY expressions must appear in select list",
+        ),
         // A conversion made over a query's output is no cast that was written in it; over
         // the rows of a VALUES it is one.
         (
