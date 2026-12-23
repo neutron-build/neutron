@@ -174,8 +174,14 @@ pub(crate) fn coerce(
                 return same_type(b, typed, target, ctx);
             }
             Head::Const { text: None } => {
-                // A NULL takes the target type with no typmod, then the typmod step: of a scalar target it only takes the typmod, of an array target it gets the element's length node (PG 17.11 checks it there; card C-2f, follow-up C-2e-F1).
-                let typed = Expr::leaf(PgType::bare(target.oid), Head::Const { text: None });
+                // A NULL takes the target type with no typmod, but for interval as above, then the typmod step: of a scalar target it only takes the typmod, of an array target it gets the element's length node (PG 17.11 checks it there; card C-2f, follow-up C-2e-F1).
+                let typmod = if target.oid == types::INTERVAL {
+                    target.typmod
+                } else {
+                    -1
+                };
+                let ty = PgType::with_typmod(target.oid, typmod);
+                let typed = Expr::leaf(ty, Head::Const { text: None });
                 return same_type(b, typed, target, ctx);
             }
             Head::Param { index } => {
@@ -256,9 +262,13 @@ fn same_type(
     }
     // A scalar target's typed NULL: it has no length, so it takes the target's
     // typmod and no node (PG17 folds a strict call over a NULL before any
-    // check). An array target's falls through to the element's node, as any
-    // other value of the array type (card C-2f, D-1).
+    // check). One that has a typmod keeps it, and the coercion to another is a node over
+    // it, as PG17 holds one for each cast; so is an interval's, whose NULL has its typmod
+    // from its input alone (card C-2u, rework R2). An array target's falls through to the
+    // element's node, as any other value of the array type (card C-2f, D-1).
     if let Head::Const { text: None } = expr.head
+        && expr.ty.typmod < 0
+        && target.oid != types::INTERVAL
         && types::array_element(target.oid).is_none()
     {
         expr.ty = target;

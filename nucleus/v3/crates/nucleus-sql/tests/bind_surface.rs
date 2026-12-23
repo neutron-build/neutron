@@ -7767,6 +7767,20 @@ fn t_equal_spellings() {
             "SELECT DISTINCT n::numeric FROM tv ORDER BY \"numeric\"(n)",
             "42P10 for SELECT DISTINCT, ORDER BY expressions must appear in select list",
         ),
+        // The one constant of a list is compared as it is, in a LIMIT that has a column of
+        // its own; with an outer query's it is an array of one type.
+        (
+            "SELECT 1 FROM tv LIMIT CASE WHEN '1.5' IN (n, 1) THEN 1 END",
+            "22P02 invalid input syntax for type integer: \"1.5\"",
+        ),
+        (
+            "SELECT (SELECT 1 UNION SELECT 2 LIMIT CASE WHEN '1.5' IN (n, 1) THEN 1 END) FROM tv",
+            "",
+        ),
+        (
+            "SELECT 1 FROM tv LIMIT (SELECT 1 UNION SELECT 2 LIMIT CASE WHEN '1.5' IN (n, 1) THEN 1 END)",
+            "42P10 argument of LIMIT must not contain variables",
+        ),
     ] {
         let expected = match expected {
             "t.a" => {
@@ -7782,6 +7796,65 @@ fn t_equal_spellings() {
             }
         };
         assert_eq!(found, expected, "{sql}");
+    }
+    // Pairs asked both ways round, whether they are one (rework 1; 17.11:
+    // `~/.cache/nv3-review/C-2u-impl/set/rows.in`, `out/rows.pg.gz`).
+    let mut pairs: Vec<(String, String, &str, bool)> = Vec::new();
+    // The LIMIT and OFFSET of a set operation have no column of their own: an outer
+    // query's is a constant of a list there, as in a VALUES list (R1).
+    for clause in ["LIMIT", "OFFSET"] {
+        let count = |condition: &str| {
+            format!("(SELECT 1 UNION SELECT 2 {clause} CASE WHEN {condition} THEN 1 ELSE 2 END)")
+        };
+        for (list, other, one) in [
+            ("t.a IN (t.c, 1)", "t.a = ANY (ARRAY[t.c, 1])", true),
+            ("t.a IN (t.c, 1)", "t.a = t.c OR t.a = 1", false),
+            ("t.a NOT IN (t.c, 1)", "t.a <> ALL (ARRAY[t.c, 1])", true),
+            ("t.a NOT IN (t.c, 1)", "t.a <> t.c AND t.a <> 1", false),
+        ] {
+            pairs.push((count(list), count(other), "t", one));
+        }
+    }
+    for (a, b, one) in [
+        // A cast of a NULL that has a typmod to another is a node over it; an interval's
+        // NULL has a typmod from its input alone (R2).
+        ("NULL::varchar(3)::varchar(4)", "NULL::varchar(4)", false),
+        (
+            "NULL::numeric(3,1)::numeric(5,2)",
+            "NULL::numeric(5,2)",
+            false,
+        ),
+        ("NULL::interval(1)::interval(3)", "NULL::interval(3)", false),
+        (
+            "NULL::timestamp(1)::timestamp(3)",
+            "NULL::timestamp(3)",
+            false,
+        ),
+        (
+            "ARRAY[v, NULL::varchar(2)::varchar(3)]",
+            "ARRAY[v, NULL]::varchar(3)[]",
+            false,
+        ),
+        ("NULL::varchar::varchar(3)", "NULL::varchar(3)", true),
+        ("NULL::interval::interval(3)", "NULL::interval(3)", false),
+        (
+            "NULL::varchar(2)::varchar(3)",
+            "\"varchar\"(NULL::varchar(2), 7, true)",
+            true,
+        ),
+        // One conversion of a VALUES' cell beside two.
+        ("v IN (VALUES (v::text))", "v IN (VALUES (v))", false),
+    ] {
+        pairs.push((a.to_owned(), b.to_owned(), "tv", one));
+    }
+    for (a, b, from, one) in &pairs {
+        for (a, b) in [(a, b), (b, a)] {
+            let sql = format!("SELECT DISTINCT {a} FROM {from} ORDER BY {b}");
+            let found = support::bind(&c, "postgres", DEFAULT_PATH, &sql)
+                .map_err(|error| support::parts(&error).0);
+            let expected = if *one { None } else { Some("42P10".to_owned()) };
+            assert_eq!(found.err(), expected, "{sql}");
+        }
     }
     // Two long lists that differ at their end are told apart by their length first: at
     // every element of the one the other's would be compared again, 200 million pairs of
@@ -7942,6 +8015,14 @@ fn t_operand_reads() {
             };
         assert_eq!(reads, evaluated, "{expression}: evaluated on 17.11");
     }
+    // In the LIMIT of a set operation an outer query's column is a constant of the list,
+    // and the operand is evaluated once (rework 1, R1).
+    let s = bind(
+        "SELECT (SELECT 1 UNION SELECT 2 LIMIT CASE WHEN abs(t.a) IN (t.c, 1) THEN 1 END) FROM t",
+    );
+    let count = &one_select(&s).select_list[0].expr.subqueries[0].query;
+    let limit = count.limit.as_ref().unwrap();
+    assert_eq!(shape(limit), "CASE((abs(a) = ANY [c, 1]), 1, NULL)");
     // The record of a CASE whose operand holds a subquery is the comparison's, a USING
     // join's columns among them (card C-2m, D-8).
     let operand = "(SELECT count(*) FROM t JOIN u USING (a))";

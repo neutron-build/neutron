@@ -95,6 +95,8 @@ const COUNT: Fun = (2803, "count");
 const MAX: Fun = (2116, "max");
 const TEXTCAT: Fun = (1258, "textcat");
 const F1: Fun = (61_000, "f1");
+/// `nine(int4)`, an SQL function whose body is a NOT IN of nine constants (card C-2u, R3).
+const NINE: Fun = (61_900, "nine");
 const TEXTEQ: Fun = (67, "texteq");
 // The length functions of §3.1's same-type rows, as a 42501 names them
 // (card C-2e, QUEUE row C-2d-F1): `varchar(character varying, integer,
@@ -1081,7 +1083,9 @@ fn expected(catalog: &MemCatalog, entries: &[Entry], functions: &[Fun]) -> PrivR
 /// `t_priv_record`: the exact record of every statement of §5.2 and §5.3.
 #[test]
 fn t_priv_record() {
-    let c = MemCatalog::new();
+    let mut c = MemCatalog::new();
+    let body = "$1 NOT IN (1, 2, 3, 4, 5, 6, 7, 8, 9)";
+    c.add_sql_function(NINE.0, NINE.1, &[23], body);
     let cases: Vec<(&str, &[Entry], Vec<Fun>)> = vec![
         // §5.2, as `r1` (the record is the same for every role).
         (
@@ -3176,6 +3180,60 @@ fn t_priv_record() {
             "SELECT ARRAY[v, NULL::varchar]::varchar(3)[] FROM tv",
             &[("tv", Some(&[1]), None, None, false)],
             rec(&[], &[], &[]),
+        ),
+        // Rework 1 of card C-2u (17.11: `~/.cache/nv3-review/C-2u-impl/set/rp.sql`,
+        // `out/rp.pg`). A length coercion over a NULL constant is folded away there, one
+        // over another too (R2); an array's, a column's and an INSERT source's are not.
+        (
+            "SELECT NULL::varchar(4)::varchar(3), NULL::numeric(5,2)::numeric(3,1) FROM tv",
+            &[("tv", Some(&[]), None, None, false)],
+            rec(&[], &[], &[]),
+        ),
+        (
+            "SELECT NULL::interval::interval(3), NULL::timestamp(3)::timestamp(1), NULL::varchar(4)::varchar::varchar(3) FROM tv",
+            &[("tv", Some(&[]), None, None, false)],
+            rec(&[], &[], &[]),
+        ),
+        (
+            "SELECT ARRAY[NULL::varchar(4)]::varchar(3)[] FROM tv",
+            &[("tv", Some(&[]), None, None, false)],
+            rec(&[], &[], &[]),
+        ),
+        (
+            "SELECT NULL::varchar(4)[]::varchar(3)[] FROM tv",
+            &[("tv", Some(&[]), None, None, false)],
+            rec(&[VARCHAR], &[], &[]),
+        ),
+        (
+            "SELECT v::varchar(2)::varchar(1) FROM tv",
+            &[("tv", Some(&[1]), None, None, false)],
+            rec(&[VARCHAR], &[], &[]),
+        ),
+        (
+            "INSERT INTO tv(v) SELECT NULL::varchar(2)::varchar(4) FROM tv LIMIT 1",
+            &[
+                ("tv", None, Some(&[1]), None, false),
+                ("tv", Some(&[]), None, None, false),
+            ],
+            rec(&[VARCHAR, INT8], &[], &[]),
+        ),
+        (
+            "INSERT INTO tv(v) VALUES (NULL::varchar(2)::varchar(4))",
+            &[("tv", None, Some(&[1]), None, false)],
+            rec(&[], &[], &[]),
+        ),
+        // A list in an SQL body: its own functions, and the closure alone for the rest,
+        // which holds the `int4eq` and `hashint4` that 17.11 needs (follow-up C-2u-F5).
+        (
+            "SELECT nine(i) FROM tv",
+            &[("tv", Some(&[3]), None, None, false)],
+            rec(&[NINE, INT4NE], &[], C_INT4),
+        ),
+        // No list that 17.11 hashes: `<` over ALL.
+        (
+            "SELECT 1 FROM tv WHERE i < ALL (ARRAY[1, 2, 3, 4, 5, 6, 7, 8, 9])",
+            &[("tv", Some(&[3]), None, None, false)],
+            rec(&[INT4LT], &[], C_INT4),
         ),
         // One row per new slice of the closure (card C-2j, D-2): the sweep's
         // `NOT (x >= y)` over the type's pair, its own function `x >= y`'s;

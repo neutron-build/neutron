@@ -515,6 +515,10 @@ pub struct Expr {
     /// the column was named: to PG17 that is a variable of the join, no expression that was
     /// written, until the grouping check flattens it (card C-2u, D-1).
     merged: bool,
+    /// Whether the node is an INSERT source's coercion to its column, put on a NULL of the
+    /// source (card C-2i, D-1): PG17 holds it over the source's output column, where it
+    /// does not fold (card C-2u, rework R2).
+    of_source: bool,
 }
 
 impl Expr {
@@ -531,6 +535,7 @@ impl Expr {
             subqueries: Vec::new(),
             joined: 0,
             merged: false,
+            of_source: false,
         }
     }
 
@@ -546,6 +551,32 @@ impl Expr {
     /// A typed NULL: the placeholder a node leaves behind while it is moved.
     pub(crate) fn placeholder() -> Expr {
         Expr::leaf(crate::types::unknown(), Head::Const { text: None })
+    }
+
+    /// Whether the node is a length coercion, or a cast that changes the type alone, to a
+    /// type that is no array: over a NULL constant PG17's planner folds each to a NULL
+    /// constant, the coercion's strict function not checked (card C-2u, rework R2). An
+    /// array's coercion is a node for its elements, which is not folded, and an INSERT
+    /// source's is over a column.
+    pub(crate) fn length_or_type_alone(&self) -> bool {
+        let kind = match &self.head {
+            Head::LengthCoercion { .. } => true,
+            Head::Cast(cast) => cast.method == CastMethod::Binary,
+            _ => false,
+        };
+        kind && !self.of_source && crate::types::array_element(self.ty.oid).is_none()
+    }
+
+    /// Whether the expression is a NULL constant, alone or under a run of nodes of
+    /// [`Expr::length_or_type_alone`]. By iteration (B6).
+    pub(crate) fn folds_to_null(&self) -> bool {
+        let mut node = self;
+        while node.length_or_type_alone()
+            && let [arg] = node.args.as_slice()
+        {
+            node = arg;
+        }
+        matches!(node.head, Head::Const { text: None })
     }
 
     /// A column reference of the given level.
@@ -570,6 +601,7 @@ impl Expr {
             subqueries: Vec::new(),
             joined: 0,
             merged: false,
+            of_source: false,
         }
     }
 
@@ -597,6 +629,7 @@ impl Expr {
             subqueries,
             joined,
             merged: false,
+            of_source: false,
         }
     }
 
@@ -604,6 +637,12 @@ impl Expr {
     /// what it is: the variable of the entry it names.
     pub(crate) fn into_merged(mut self) -> Expr {
         self.merged = !matches!(self.head, Head::Column { .. });
+        self
+    }
+
+    /// This expression as an INSERT source's coercion to its column.
+    pub(crate) fn into_of_source(mut self) -> Expr {
+        self.of_source = true;
         self
     }
 
@@ -1418,11 +1457,13 @@ impl PartialEq for Expr {
                 subqueries,
                 joined,
                 merged,
+                of_source,
             } = a;
             if *ty != b.ty
                 || *var_level != b.var_level
                 || *joined != b.joined
                 || *merged != b.merged
+                || *of_source != b.of_source
                 || *head != b.head
                 || args.len() != b.args.len()
                 || *subqueries != b.subqueries
@@ -1459,6 +1500,7 @@ impl Clone for Expr {
                 subqueries: node.subqueries.clone(),
                 joined: node.joined,
                 merged: node.merged,
+                of_source: node.of_source,
             });
         }
         copies.pop_front().unwrap_or_else(Expr::placeholder)

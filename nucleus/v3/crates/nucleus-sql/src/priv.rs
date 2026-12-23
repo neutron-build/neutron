@@ -285,6 +285,9 @@ struct Place {
     /// Whether the node is in one of the catalog's expressions (rule j): the
     /// closure's step 4 reads the statement's operator calls alone.
     cataloged: bool,
+    /// Below a node of [`Expr::length_or_type_alone`]: whether the run it is in stands
+    /// over a NULL constant ([`Expr::folds_to_null`]).
+    folded: Option<bool>,
 }
 
 /// The state rules g to k share: the statement, the catalog it reads, the
@@ -469,8 +472,14 @@ impl Walk<'_> {
                 }
             }
         }
-        // Rule g: the function the node calls.
-        let called = called_function(&node.head).cloned();
+        // Rule g: the function the node calls, but for a length coercion that PG17 folds
+        // away. The first node of a run of them answers for the run, which is so read once.
+        let folded = node
+            .length_or_type_alone()
+            .then(|| place.folded.unwrap_or_else(|| node.folds_to_null()));
+        let called = called_function(&node.head)
+            .filter(|_| folded != Some(true))
+            .cloned();
         if let Some(function) = &called {
             self.push(function.clone());
         }
@@ -507,6 +516,7 @@ impl Walk<'_> {
             in_body: place.in_body,
             level: place.level,
             cataloged: place.cataloged,
+            folded,
         }
     }
 

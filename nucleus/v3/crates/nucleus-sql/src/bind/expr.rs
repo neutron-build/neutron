@@ -1291,10 +1291,10 @@ impl Binder<'_> {
 
     /// Bind a subquery of an expression of `clause`: its own levels above the current
     /// ones. The level the clause is of keeps the clause's place, for an aggregate
-    /// written in the subquery that belongs to it (card C-2s, D-1). A VALUES list,
-    /// and the LIMIT or OFFSET of a set operation, open no level of their own, so
-    /// the level here is another clause's, whose place it holds already; that of
-    /// any other LIMIT or OFFSET holds the place `bind_count` wrote (card C-2p, D-3).
+    /// written in the subquery that belongs to it (card C-2s, D-1). A VALUES list
+    /// opens no level of its own, so the level here is another clause's, whose place it
+    /// holds already; that of a LIMIT or OFFSET, a set operation's empty one among them,
+    /// holds the place `bind_count` wrote (card C-2p, D-3; card C-2u, rework R1).
     pub(crate) fn bind_subquery(
         &mut self,
         query: &sqlparser::ast::Query,
@@ -1708,10 +1708,9 @@ impl Binder<'_> {
     }
 }
 
-/// Whether an expression of `clause` may be bound with no level of its own query
-/// open. The innermost level is then that of a query around it; where one is open
-/// all the same, for a LIMIT or OFFSET (card C-2p, D-2), it holds the clause's place.
-/// Either way the place is the level's to say (card C-2s, D-1).
+/// Whether the place of an expression of `clause` is the innermost level's to say (card
+/// C-2s, D-1): a VALUES list opens no level, and the innermost is that of a query around
+/// it; the level of a LIMIT or OFFSET (card C-2p, D-2) holds the clause's place.
 fn opens_no_level(clause: Clause) -> bool {
     matches!(clause, Clause::Values | Clause::Limit | Clause::Offset)
 }

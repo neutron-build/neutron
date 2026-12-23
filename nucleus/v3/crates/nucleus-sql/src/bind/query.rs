@@ -494,19 +494,22 @@ impl Binder<'_> {
             .collect();
         // OFFSET and LIMIT are bound with the query's own scope open (card C-2p, D-2;
         // PG17 `transformLimitClause`): the SELECT's level again, or a VALUES
-        // list's columns. A set operation has none, and its counts see the outer
-        // queries only.
+        // list's columns. A set operation has none: its level is empty, so that its
+        // counts see the outer queries only, and no outer query's column is taken for
+        // one of its own (card C-2u, rework R1).
         let scope = if queries.iter().any(|(held, _)| has_count(held)) {
             match &body {
                 SetExpr::Select(_) => closed,
-                SetExpr::Values(values) => Some(Level {
+                body => Some(Level {
                     items: Vec::new(),
                     names: Vec::new(),
                     has_aggregate: false,
-                    outputs: values.outputs.clone(),
+                    outputs: match body {
+                        SetExpr::Values(values) => values.outputs.clone(),
+                        _ => Vec::new(),
+                    },
                     place: None,
                 }),
-                SetExpr::SetOperation { .. } | SetExpr::Query(_) => None,
             }
         } else {
             None
@@ -560,7 +563,7 @@ impl Binder<'_> {
 
     /// Bind the OFFSET and LIMIT counts of one query's chain of parentheses, the
     /// innermost query first, each onto the query it is written on. `own` is the
-    /// index of the query's own level, open, where its body has one (card C-2p, D-2).
+    /// index of the query's own level, open where a count is written (card C-2p, D-2).
     fn bind_counts(
         &mut self,
         queries: &mut [(&Query, BoundQuery)],
@@ -3649,10 +3652,11 @@ fn coerce_body_to_columns(
 /// array), the target typmod, not explicit, over the NULL as it was before
 /// the shortcut gave it the target's typmod, a constant of the type without
 /// one. A type whose row has no function only takes the typmod, as the
-/// shortcut did.
+/// shortcut did. A NULL under casts of its own, to a typmod or to a type of the same
+/// value, is such a leaf too (card C-2u, rework R2).
 fn coerce_null_leaves(b: &Binder<'_>, body: &mut SetExpr, k: usize, target: PgType) {
     let leaf = |b: &Binder<'_>, expr: &mut Expr| {
-        if !matches!(expr.head, Head::Const { text: None }) || expr.ty.oid != target.oid {
+        if !expr.folds_to_null() || expr.ty.oid != target.oid {
             return;
         }
         let null = Expr::leaf(PgType::bare(target.oid), Head::Const { text: None });
@@ -3666,7 +3670,8 @@ fn coerce_null_leaves(b: &Binder<'_>, body: &mut SetExpr, k: usize, target: PgTy
                 },
                 vec![null],
                 Vec::new(),
-            ),
+            )
+            .into_of_source(),
             None => Expr::leaf(target, Head::Const { text: None }),
         };
     };
