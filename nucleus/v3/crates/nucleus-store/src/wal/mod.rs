@@ -26,10 +26,11 @@
 //!   implementation each, refused by [`encode`] with `StoreError::Invalid`
 //!   (a caller's bug) and by [`decode_body`] with `StoreError::Corrupt`.
 //! - **Sealing at reservation is O(log len)** (§12.2's design note):
-//!   [`encode`] does the O(len) work, the CRC of everything after the chain
-//!   fields; [`Unsealed::seal`] writes the chain fields and finishes the
-//!   CRC with a 20-byte CRC and a CRC32C combine, taking no lock, starting
-//!   no I/O and waiting for nothing (§12.4).
+//!   [`encode`] does the O(len) work, the CRC of the payload;
+//!   [`Unsealed::seal`] writes the chain fields, and for the group-commit
+//!   writer (`writer`) the `commit_ts` too, and finishes the CRC with a
+//!   41-byte CRC and a CRC32C combine, taking no lock, starting no I/O and
+//!   waiting for nothing (§12.4).
 //! - **Records never span segments** (§12.2): [`place`] puts a record at
 //!   the append position only if it ends exactly at its segment's end or
 //!   leaves room for a `SegmentEnd`, and otherwise places a `SegmentEnd`
@@ -40,11 +41,11 @@
 //! Segment names, segment 0, preallocation, the writer rule, recycling
 //! (`segment`), the walk with its `lsn`, boot-id and chain checks on a
 //! [`Frame`]'s fields, its stops, its hops and its damage outcomes
-//! (`walk`), and a serial appender (`append`) are card A-6b's; the
-//! concurrent writer, the append critical section, batches, the chain
-//! head's moves under them, sealing in LSN order and group commit are card
-//! A-6c's; the open-chunk set and chunking, card A-6d's; recovery, card
-//! A-7d's.
+//! (`walk`), and a serial appender (`append`) are card A-6b's; the append
+//! critical section, the chain head's moves and sealing in LSN order under
+//! it, batches in flight, group commit and the open-chunk set's entries are
+//! `writer`'s (card A-6c); the set's leave rules, the replay start and
+//! chunking, card A-6d's; recovery, card A-7d's.
 //!
 //! # The record (§12.2)
 //!
@@ -95,6 +96,7 @@ mod seal;
 pub mod append;
 pub mod segment;
 pub mod walk;
+pub mod writer;
 
 pub use op::Op;
 pub use place::{Placement, max_record_len, place};
