@@ -7710,6 +7710,14 @@ fn t_equal_spellings() {
             "SELECT n FROM tv p FULL JOIN (SELECT n::numeric(4,1) AS n FROM tv) q USING (n) GROUP BY coalesce(p.n::numeric, q.n::numeric)",
             "",
         ),
+        (
+            "SELECT (SELECT i + a FROM tv GROUP BY i + coalesce(p.a, q.a) LIMIT 1) FROM t p FULL JOIN u q USING (a)",
+            "42803 column \"tv.i\" must appear in the GROUP BY clause or be used in an aggregate function",
+        ),
+        (
+            "SELECT DISTINCT c IN (SELECT a FROM (SELECT a::int8 AS a FROM u) s RIGHT JOIN (SELECT a + 0 AS a FROM t) w USING (a)) FROM t ORDER BY c IN (SELECT w.a FROM (SELECT a::int8 AS a FROM u) s RIGHT JOIN (SELECT a + 0 AS a FROM t) w USING (a))",
+            "42P10 for SELECT DISTINCT, ORDER BY expressions must appear in select list",
+        ),
         // A conversion made over a query's output is no cast that was written in it; over
         // the rows of a VALUES it is one.
         (

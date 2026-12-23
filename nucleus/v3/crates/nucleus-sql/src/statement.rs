@@ -1100,33 +1100,48 @@ impl<'t> Pairs<'t> {
         }
     }
 
-    /// Whether an output column of two bodies is the same expression, `a` and `b` being its
-    /// cells: a SELECT's one item, or a VALUES list's one a row. A conversion of the output
-    /// stands over every cell; the one to a VALUES column's own type is written in the
-    /// cells, to PG17 too, and never over all of them. The column's typmod, the one its
-    /// cells share, is compared as well: a call of a length coercion's function has none,
-    /// and the conversion beside the query is of a value with that typmod.
-    fn output_column(&mut self, mut a: Vec<&'t Expr>, mut b: Vec<&'t Expr>) -> bool {
-        let below = |cells: &[&'t Expr]| -> Option<Vec<&'t Expr>> {
-            cells.iter().map(|cell| converted(cell)).collect()
-        };
-        loop {
-            match (below(&a), below(&b)) {
-                (Some(x), Some(y)) if a.first().map(|a| a.ty) == b.first().map(|b| b.ty) => {
-                    (a, b) = (x, y);
-                }
-                (None, None) => break,
-                _ => return false,
+    /// Whether an output column of two bodies is the same expression, `a` and `b` giving
+    /// its cells by row: a SELECT's one item, or a VALUES list's one a row. A conversion of
+    /// the output stands over every cell; the one to a VALUES column's own type is written
+    /// in the cells, to PG17 too, and never over all of them. The column's typmod, the one
+    /// its cells share, is compared as well: a call of a length coercion's function has
+    /// none, and the conversion beside the query is of a value with that typmod. What each
+    /// conversion is to, the outputs and the common types of the bodies say.
+    fn output_column(
+        &mut self,
+        rows: usize,
+        a: impl Fn(usize) -> Option<&'t Expr>,
+        b: impl Fn(usize) -> Option<&'t Expr>,
+    ) -> bool {
+        // How many conversions stand over every cell of the column.
+        fn over<'t>(cells: impl Iterator<Item = &'t Expr>) -> usize {
+            cells
+                .map(|cell| std::iter::successors(converted(cell), |cell| converted(cell)).count())
+                .min()
+                .unwrap_or(0)
+        }
+        fn written(mut cell: &Expr, over: usize) -> &Expr {
+            for _ in 0..over {
+                cell = converted(cell).unwrap_or(cell);
+            }
+            cell
+        }
+        fn shared<'t>(mut cells: impl Iterator<Item = &'t Expr>) -> i32 {
+            let first = cells.next().map_or(-1, |cell| cell.ty.typmod);
+            if cells.all(|cell| cell.ty.typmod == first) {
+                first
+            } else {
+                -1
             }
         }
-        let shared = |cells: &[&'t Expr]| {
-            let mut typmods = cells.iter().map(|cell| cell.ty.typmod);
-            let first = typmods.next();
-            first.filter(|first| typmods.all(|typmod| typmod == *first))
-        };
-        a.len() == b.len()
-            && shared(&a).unwrap_or(-1) == shared(&b).unwrap_or(-1)
-            && a.into_iter().zip(b).all(|(a, b)| self.expr(a, b))
+        let layers = over((0..rows).filter_map(&a));
+        if layers != over((0..rows).filter_map(&b)) {
+            return false;
+        }
+        let a = |row| a(row).map(|cell| written(cell, layers));
+        let b = |row| b(row).map(|cell| written(cell, layers));
+        shared((0..rows).filter_map(a)) == shared((0..rows).filter_map(b))
+            && (0..rows).all(|row| self.option(a(row), b(row)))
     }
 
     /// Whether both sides have an expression, the same, or neither has.
@@ -1158,10 +1173,11 @@ impl<'t> Pairs<'t> {
                     && a.outputs == b.outputs
                     && a.rows.iter().zip(&b.rows).all(|(a, b)| a.len() == b.len())
                     && (0..a.outputs.len()).all(|at| {
-                        let cells = |rows: &'t [Vec<Expr>]| {
-                            rows.iter().filter_map(|row| row.get(at)).collect()
+                        let cell = |rows: &'t [Vec<Expr>], row: usize| {
+                            rows.get(row).and_then(|cells| cells.get(at))
                         };
-                        self.output_column(cells(&a.rows), cells(&b.rows))
+                        let (x, y) = (&a.rows, &b.rows);
+                        self.output_column(x.len(), |row| cell(x, row), |row| cell(y, row))
                     })
             }
             (SetExpr::SetOperation { .. }, SetExpr::SetOperation { .. }) => {
@@ -1261,7 +1277,7 @@ impl<'t> Pairs<'t> {
         let joins = a.from.iter().zip(&b.from);
         items
             .map(|(a, b)| (&a.expr, &b.expr))
-            .all(|(a, b)| self.output_column(vec![a], vec![b]))
+            .all(|(a, b)| self.output_column(1, |_| Some(a), |_| Some(b)))
             && self.option(a.where_clause.as_ref(), b.where_clause.as_ref())
             && self.option(a.having.as_ref(), b.having.as_ref())
             && joins
