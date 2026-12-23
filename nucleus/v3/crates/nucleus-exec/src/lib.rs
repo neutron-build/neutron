@@ -20,7 +20,9 @@ pub mod functions;
 pub mod eval;
 pub mod program;
 
-// pipelines: card C-4-0e
+pub mod ops;
+pub mod pipeline;
+pub mod scan;
 
 pub use batch::{BATCH_ROWS, Batch, MAX_ROWS};
 pub use context::Context;

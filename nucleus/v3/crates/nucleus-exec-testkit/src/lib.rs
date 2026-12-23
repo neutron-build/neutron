@@ -2,6 +2,6 @@
 //! it but as a dev-dependency.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-// the scan seam's double: card C-4-0e
+pub mod table;
 
 pub mod values;

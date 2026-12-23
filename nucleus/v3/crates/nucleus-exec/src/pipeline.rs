@@ -1,0 +1,187 @@
+//! A pipeline: one source and the operators its rows are pushed through (PLAN-v3 §3.6).
+//!
+//! Invariants owned:
+//! - **D1** — batches go through depth first: everything that comes of a batch has left the
+//!   last operator before the next is asked for. So a row's effects, an error included, come
+//!   in the order PG 17's row at a time gives them.
+//! - **D2** — an operator's fault is raised after the rows it gave before it have gone
+//!   through all operators below, and not at all when one of these has had enough.
+//! - **D3** — an operator that is refused memory for a batch is given its halves, and 53200 is
+//!   the statement's only when one row is refused.
+//! - **D4** — a cancel is seen before each step.
+//!
+//! The driver holds what is left to do in a list, so its depth of calls does not grow with
+//! the number of operators; and it stops between two batches whenever the caller likes,
+//! which is a cursor.
+
+use crate::batch::Batch;
+use crate::context::Context;
+use crate::error::ExecError;
+use crate::scan::Source;
+
+/// What an operator gives for one call.
+#[derive(Debug, Default)]
+pub struct Given {
+    /// Rows.
+    pub batch: Option<Batch>,
+    /// There are more for the same input: [`Operator::more`] is called when these are through.
+    pub more: bool,
+    /// The error of the row after those given.
+    pub fault: Option<ExecError>,
+    /// It needs no further input, whatever is left of it.
+    pub enough: bool,
+}
+
+/// An operator of a pipeline.
+///
+/// An `Err` is of the whole call. [`ExecError::OutOfMemory`] from [`Operator::push`] must
+/// leave the operator as it was, for it is given the batch again in halves (D3); a row's own
+/// error goes in [`Given::fault`], with the rows before it in [`Given::batch`].
+pub trait Operator: std::fmt::Debug + Send {
+    /// Take a batch, which has a row.
+    fn push(&mut self, cx: &Context, batch: &Batch) -> Result<Given, ExecError>;
+
+    /// Whether it needs any input at all. It is asked once, before the first row: LIMIT 0
+    /// evaluates nothing.
+    fn wants_input(&self) -> bool {
+        true
+    }
+
+    /// Go on with what [`Given::more`] promised.
+    fn more(&mut self, _cx: &Context) -> Result<Given, ExecError> {
+        Err(ExecError::Internal("an operator promised more than it has"))
+    }
+
+    /// The input is at its end.
+    fn finish(&mut self, _cx: &Context) -> Result<Given, ExecError> {
+        Ok(Given::default())
+    }
+}
+
+#[derive(Debug)]
+enum Work {
+    Push(usize, Batch),
+    More(usize),
+    Finish(usize),
+    Raise(usize, ExecError),
+}
+
+impl Work {
+    fn operator(&self) -> usize {
+        match self {
+            Work::Push(at, _) | Work::More(at) | Work::Finish(at) | Work::Raise(at, _) => *at,
+        }
+    }
+}
+
+/// A source and its operators. It is a source itself, so an operator that must see all of
+/// its other input (a sort, a hash join's build side) pulls it from a pipeline of its own.
+#[derive(Debug)]
+pub struct Pipeline {
+    source: Box<dyn Source>,
+    operators: Vec<Box<dyn Operator>>,
+    /// What is left to do, the next last.
+    work: Vec<Work>,
+    ended: bool,
+}
+
+impl Pipeline {
+    /// A pipeline that has not started.
+    pub fn new(source: Box<dyn Source>, operators: Vec<Box<dyn Operator>>) -> Pipeline {
+        let idle = operators
+            .iter()
+            .rposition(|operator| !operator.wants_input());
+        let mut pipeline = Pipeline {
+            source,
+            operators,
+            work: Vec::new(),
+            ended: false,
+        };
+        if let Some(at) = idle {
+            pipeline.end(at + 1);
+        }
+        pipeline
+    }
+
+    /// No input after this, and [`Operator::finish`] for the operators from `first` on.
+    fn end(&mut self, first: usize) {
+        if !std::mem::replace(&mut self.ended, true) {
+            let finish = (first..self.operators.len()).rev().map(Work::Finish);
+            self.work.splice(0..0, finish);
+        }
+    }
+
+    fn given(&mut self, at: usize, given: Given) {
+        if given.enough {
+            self.work.retain(|work| work.operator() > at);
+            self.end(at + 1);
+        }
+        self.work
+            .extend(given.fault.map(|error| Work::Raise(at, error)));
+        if given.more && !given.enough {
+            self.work.push(Work::More(at));
+        }
+        self.work
+            .extend(given.batch.map(|batch| Work::Push(at + 1, batch)));
+    }
+
+    fn step(&mut self, cx: &Context) -> Result<Option<Batch>, ExecError> {
+        loop {
+            cx.interrupted()?;
+            let Some(work) = self.work.pop() else {
+                if self.ended {
+                    return Ok(None);
+                }
+                match self.source.next(cx)? {
+                    Some(batch) => self.work.push(Work::Push(0, batch)),
+                    None => self.end(0),
+                }
+                continue;
+            };
+            let at = work.operator();
+            let given = match work {
+                Work::Raise(_, error) => return Err(error),
+                Work::Push(_, batch) if batch.is_empty() => continue,
+                Work::Push(_, batch) if batch.count() > cx.batch_rows => {
+                    self.halves(at, batch, cx.batch_rows)?;
+                    continue;
+                }
+                Work::Push(_, batch) => match self.operators.get_mut(at) {
+                    None => return Ok(Some(batch)),
+                    Some(operator) => match operator.push(cx, &batch) {
+                        Err(ExecError::OutOfMemory { .. }) if batch.count() > 1 => {
+                            let half = batch.count() / 2;
+                            self.halves(at, batch, half)?;
+                            continue;
+                        }
+                        given => given?,
+                    },
+                },
+                Work::More(_) => self.operators[at].more(cx)?,
+                Work::Finish(_) => self.operators[at].finish(cx)?,
+            };
+            self.given(at, given);
+        }
+    }
+
+    /// The first `first` rows of a batch now and the rest after them.
+    fn halves(&mut self, at: usize, batch: Batch, first: usize) -> Result<(), ExecError> {
+        let rows = batch.rows();
+        let (now, later) = rows.split_at(first);
+        self.work.push(Work::Push(at, batch.clone().select(later)?));
+        self.work.push(Work::Push(at, batch.select(now)?));
+        Ok(())
+    }
+}
+
+impl Source for Pipeline {
+    fn next(&mut self, cx: &Context) -> Result<Option<Batch>, ExecError> {
+        let next = self.step(cx);
+        if next.is_err() {
+            // Nothing after an error.
+            self.work.clear();
+            self.ended = true;
+        }
+        next
+    }
+}
