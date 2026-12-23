@@ -9,6 +9,7 @@ mod btree_wb_support;
 mod wb_support;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use btree_support::{Cell, FANOUT, Shape, ek};
 use btree_wb_support::{
@@ -17,7 +18,7 @@ use btree_wb_support::{
 };
 use nucleus_store::StoreError;
 use nucleus_store::btree::BTree;
-use nucleus_store::buf::{Hold, PageKey, Pool};
+use nucleus_store::buf::{Hold, HookPoint, PageKey, Pool};
 use nucleus_store::entry::{self, Tag};
 use nucleus_store::meta::PAGE_SIZES;
 use nucleus_store::overflow;
@@ -145,6 +146,26 @@ fn chain_of_three(len: u64, value: &[u8]) -> Result<(Arc<WbFile>, WbPool), Store
     }
     free_lpid(&pool, 4, FANOUT)?;
     Ok((file, pool))
+}
+
+/// Free LPID `x` on the reader's own thread the first time LPID `at` is
+/// pinned, before the reader latches it: what a reader whose snapshot is not
+/// registered can meet (§6.7). The answer says whether the free was made.
+fn free_at_pin(pool: &Arc<WbPool>, at: u64, x: u64) -> Arc<AtomicBool> {
+    let armed = AtomicBool::new(true);
+    let freed = Arc::new(AtomicBool::new(false));
+    let (hook_pool, done) = (Arc::clone(pool), Arc::clone(&freed));
+    pool.set_hook(Some(Arc::new(move |point, key, _frame| {
+        // Disarmed first: the free pins pages itself.
+        if point == HookPoint::Pinned
+            && key == PageKey::Lpid(at)
+            && armed.swap(false, Ordering::SeqCst)
+        {
+            let made = free_lpid(&hook_pool, x, FANOUT).is_ok();
+            done.store(made, Ordering::SeqCst);
+        }
+    })));
+    freed
 }
 
 /// Judge one damage: `read_chain` and `pages` answer XX001, `check` fails,
@@ -391,6 +412,20 @@ fn chain_damage_reads() {
     let (_file, pool) = chain_of_three(len, &whole).unwrap();
     poke(&pool, &(2, 8, lpid(3))).unwrap();
     judge(&pool, 6, &whole, "another id").unwrap();
+
+    // Page 2 freed while the walk is between its pages (its pin finds it
+    // unmapped), and between its pin and its latch (the page is whole, and
+    // only its freed mark says so).
+    for at in [1, 2] {
+        let (_file, pool) = chain_of_three(len, &whole).unwrap();
+        let pool = Arc::new(pool);
+        let freed = free_at_pin(&pool, at, 2);
+        let e = BTree::at(&pool, 6).read_chain(&whole).unwrap_err();
+        pool.set_hook(None);
+        assert!(freed.load(Ordering::SeqCst), "freed at the pin of {at}");
+        assert!(matches!(e, StoreError::Corrupt(_)), "{at}: {e:?}");
+        judge(&pool, 6, &whole, "a page freed under the reader").unwrap();
+    }
 
     // Two entries that name one chain: each reads, and the check refuses.
     let (_file, pool) = store().unwrap();

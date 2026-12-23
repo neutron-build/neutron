@@ -29,7 +29,8 @@
 //!
 //! Tests `chain_read_and_check`, `chain_damage_reads`
 //! (`tests/btree_chain.rs`); mutants KIND-UNCHECKED, WILD-LPID-XX000,
-//! FIRST-ZERO, and `overflow`'s.
+//! FIRST-ZERO, ID-UNCHECKED, FREED-UNCHECKED, PROV-HEAD-READ, READ-MARKS, and
+//! `overflow`'s.
 
 use nucleus_env::File;
 
