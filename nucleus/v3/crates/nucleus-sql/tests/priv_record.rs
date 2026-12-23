@@ -3204,6 +3204,12 @@ fn t_priv_record() {
             &[("tv", Some(&[]), None, None, false)],
             rec(&[VARCHAR], &[], &[]),
         ),
+        // §8 O-8: 17.11 folds this too; a cast that calls a function is recorded here.
+        (
+            "SELECT NULL::int4::numeric(3,1) FROM tv",
+            &[("tv", Some(&[]), None, None, false)],
+            rec(&[NUMERIC_LENGTH, NUMERIC], &[], &[]),
+        ),
         (
             "SELECT v::varchar(2)::varchar(1) FROM tv",
             &[("tv", Some(&[1]), None, None, false)],
