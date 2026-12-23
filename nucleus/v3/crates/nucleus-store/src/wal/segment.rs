@@ -36,7 +36,7 @@
 //! # What it does not own
 //!
 //! The walk and its stops (§12.5; [`super::walk`]); where a record goes and
-//! when it is synced (`super::append`; the concurrent writer, card A-6c);
+//! when it is synced (`super::append`; `super::writer`);
 //! which bound recycling uses and when it runs (A-7c: meta `k−1`'s
 //! `wal_start_lsn`, at step 6; the bound's terms are A-6d's); the rest of
 //! file creation (§2.3: page 0, image 0, meta 0; A-7c, which calls

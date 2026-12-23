@@ -2,9 +2,9 @@
 //! §12.2, "Records never span segments", the chain head and the order of
 //! sealing; §12.4 in its serial form; §12.5's writer rule).
 //!
-//! It is the form card A-6c's concurrent writer builds on: placement, the
-//! chain head, the write rule and the error latch are the same there, inside
-//! an append critical section and over batches.
+//! The group-commit writer (`super::writer`) has the same placement, chain
+//! head, write rule and error latch, inside an append critical section and
+//! over batches in flight.
 //!
 //! # Invariants this module owns
 //!
@@ -27,7 +27,7 @@
 //!   wrote, and reports `durable_end`. A resumed appender starts with
 //!   `durable_end` below `written_end`, since the bytes in between may be a
 //!   crashed process's unsynced writes (I-BOOT-DURABLE, whose pin for the
-//!   concurrent writer is card A-6c's).
+//!   group-commit writer is in `super::writer`'s tests).
 //! - **The error latch** (§9.2): an `Env` error from `ensure_segment`,
 //!   `write_at` or `sync_data` is stored, returned, and returned again by
 //!   every later `append` and `sync`. `durable_end` never moves past it, and
@@ -49,9 +49,9 @@
 //!
 //! The append critical section, batches in flight, the frontiers over the
 //! contiguous prefix (I-ACK-PREFIX), sealing order across batches,
-//! `synchronous_commit`, group commit and `t_append_section_leaf` (card
-//! A-6c); chunked records and the open-chunk set (A-6d); recycling and the
-//! bound it uses (`segment::recycle_below`; A-6c, A-7c); the writer's start
+//! `synchronous_commit`, group commit and the open-chunk set's entries
+//! (`super::writer`); chunked transactions (A-6d); recycling and the
+//! bound it uses (`segment::recycle_below`; A-7c); the writer's start
 //! state at open (A-7d passes the walk's valid end, its chain head and
 //! `durable_end` at the walk's start); the store's poison mark, to which
 //! A-7c wires this latch's error.
