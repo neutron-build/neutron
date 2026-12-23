@@ -30,11 +30,15 @@ pub struct Outcome {
     pub fault: Option<Fault>,
 }
 
-/// A program's registers, kept from batch to batch so that their buffers are used again.
+/// The registers of one program, kept from batch to batch so that their buffers are used
+/// again. An evaluator that is given another program starts afresh.
 #[derive(Debug, Default)]
 pub struct Evaluator {
     /// The program's, and one that stays empty.
     registers: Vec<Arc<Vector>>,
+    /// Which of them hold a vector that this evaluator made, not a column of the input, a
+    /// constant or a parameter.
+    made: Vec<bool>,
     /// The selection, and those put aside, the current one last.
     selections: Vec<Vec<u16>>,
     /// How many of them are in use.
@@ -43,10 +47,10 @@ pub struct Evaluator {
     present: Vec<u16>,
     /// Vectors nobody else holds, to be written again.
     spare: Vec<Arc<Vector>>,
-    /// The outputs given, taken back when nobody holds them any more.
+    /// The outputs given that it made, taken back when nobody holds them any more.
     lent: Vec<Arc<Vector>>,
     fault: Option<Fault>,
-    /// What the selections and the registers themselves are charged with.
+    /// What the selections and the lists above are charged with.
     memory: Option<Reservation>,
 }
 
@@ -68,19 +72,39 @@ impl Evaluator {
         batch: &Batch,
         cx: &Context,
     ) -> Result<Outcome, ExecError> {
-        self.spare.extend(self.lent.drain(..).filter_map(own));
+        let (registers, outputs) = (program.registers + 1, program.outputs.len());
+        if self.registers.len() != registers || self.selections.len() != program.saves + 1 {
+            *self = Evaluator::new();
+        }
         let held = self
             .memory
             .get_or_insert_with(|| Reservation::new(&cx.account));
-        // A selection for each that is put aside, the current one and `present`.
-        let wanted = (program.saves + 2) * batch.len() * size_of::<u16>()
-            + program.registers * size_of::<Arc<Vector>>();
-        held.grow(wanted.saturating_sub(held.bytes()))?;
-        if self.registers.len() != program.registers + 1 {
-            let nothing = Arc::new(Vector::new(Kind::Bool, 0, &cx.account)?);
-            self.registers = vec![nothing; program.registers + 1];
+        // A selection for each that is put aside, the current one and `present`; the
+        // registers, as many spare vectors and the outputs that come back to them.
+        let wanted = (program.saves + 2) * (batch.len() * size_of::<u16>() + size_of::<Vec<u16>>())
+            + 2 * (registers + outputs) * size_of::<Arc<Vector>>()
+            + registers;
+        let more = wanted.saturating_sub(held.bytes());
+        if held.grow(more).is_err() {
+            // What is kept for the next batch goes before one is refused.
+            self.spare.clear();
+            self.lent.clear();
+            held.grow(more)?;
         }
-        self.selections.resize_with(program.saves + 1, Vec::new);
+        if self.registers.is_empty() {
+            let nothing = Arc::new(Vector::new(Kind::Bool, 0, &cx.account)?);
+            self.registers = vec![nothing; registers];
+            self.made = vec![false; registers];
+            self.spare.reserve_exact(registers + outputs);
+            self.lent.reserve_exact(outputs);
+            self.selections = vec![Vec::new(); program.saves + 1];
+        }
+        self.spare.extend(self.lent.drain(..).filter_map(own));
+        for rows in self.selections.iter_mut().chain([&mut self.present]) {
+            // No more than was charged: left to itself a list takes twice what it needs.
+            rows.clear();
+            rows.reserve_exact(batch.len());
+        }
         self.depth = 0;
         self.fault = None;
         batch.rows_into(&mut self.selections[0]);
@@ -93,14 +117,23 @@ impl Evaluator {
                 fault: self.fault.take(),
             })
         });
+        if let Ok(outcome) = &outcome {
+            // Not a column of the input: its memory is the input's to give back.
+            let made = program.outputs.iter().map(|reg| self.made[*reg]);
+            let columns = outcome.columns.iter().zip(made);
+            self.lent.extend(
+                columns
+                    .filter(|(_, made)| *made)
+                    .map(|(c, _)| Arc::clone(c)),
+            );
+        }
         // No register holds a column of the input, or an output, from one run to the next.
         for reg in 0..program.registers {
-            self.put(reg, Arc::clone(self.get(program.registers)?));
+            self.put(reg, Arc::clone(self.get(program.registers)?), false);
         }
-        match &outcome {
-            Ok(outcome) => self.lent.extend(outcome.columns.iter().cloned()),
+        if outcome.is_err() {
             // The rows come again in halves, and want what these hold.
-            Err(_) => self.spare.clear(),
+            self.spare.clear();
         }
         outcome
     }
@@ -109,8 +142,10 @@ impl Evaluator {
         self.registers.get(reg).ok_or(EMPTY)
     }
 
-    /// Put a vector in a register, and keep the one that was there when nobody else has it.
-    fn put(&mut self, reg: Reg, vector: Arc<Vector>) {
+    /// Put a vector in a register, `made` here or not, and keep the one that was there when
+    /// nobody else has it.
+    fn put(&mut self, reg: Reg, vector: Arc<Vector>, made: bool) {
+        self.made[reg] = made;
         let old = std::mem::replace(&mut self.registers[reg], vector);
         if self.spare.len() < self.registers.len() {
             self.spare.extend(own(old));
@@ -145,15 +180,15 @@ impl Evaluator {
             match step {
                 Step::Column { to, column } => {
                     let column = batch.columns().get(*column).ok_or(EMPTY)?;
-                    self.put(*to, Arc::clone(column));
+                    self.put(*to, Arc::clone(column), false);
                 }
-                Step::Constant { to, value } => self.put(*to, Arc::clone(value)),
+                Step::Constant { to, value } => self.put(*to, Arc::clone(value), false),
                 Step::Parameter { to, index } => {
-                    let value = cx.parameters.get(*index).ok_or(EMPTY)?;
-                    self.put(*to, Arc::clone(value));
+                    let value = cx.parameters.get(*index).filter(|v| v.is_constant());
+                    self.put(*to, Arc::clone(value.ok_or(EMPTY)?), false);
                 }
                 Step::Again { to, from } => {
-                    self.put(*to, Arc::clone(self.get(*from)?));
+                    self.put(*to, Arc::clone(self.get(*from)?), self.made[*from]);
                 }
                 Step::Call {
                     to,
@@ -167,7 +202,7 @@ impl Evaluator {
                         Err(Stop::Fault(fault)) => self.stop_at(fault),
                         Err(Stop::Whole(error)) => return Err(error),
                     }
-                    self.put(*to, out);
+                    self.put(*to, out, true);
                 }
                 Step::Blank { to, kind, value } => {
                     let mut out = self.fresh(*kind, len, cx)?;
@@ -176,7 +211,7 @@ impl Evaluator {
                         None => blank.set_all_null()?,
                         Some(value) => blank.cells_mut::<bool>()?.fill(*value),
                     }
-                    self.put(*to, out);
+                    self.put(*to, out, true);
                 }
                 Step::Fold { to, and } => self.fold(*to, *and)?,
                 Step::Copy { to, from } => {
@@ -237,7 +272,7 @@ impl Evaluator {
                             result.copy(row, &from, row)?;
                         }
                     }
-                    self.put(*to, out);
+                    self.put(*to, out, true);
                 }
                 Step::Save => {
                     let (low, high) = self.selections.split_at_mut(self.depth + 1);
@@ -268,7 +303,7 @@ impl Evaluator {
     fn blanks(&mut self, program: &Program, len: usize, cx: &Context) -> Result<(), ExecError> {
         for reg in &program.outputs {
             let blank = self.fresh(Kind::Bool, len, cx)?;
-            self.put(*reg, blank);
+            self.put(*reg, blank, true);
         }
         Ok(())
     }
@@ -342,7 +377,7 @@ impl Evaluator {
                 None => result.set_null(row, true)?,
             }
         }
-        self.put(to, out);
+        self.put(to, out, true);
         Ok(())
     }
 }

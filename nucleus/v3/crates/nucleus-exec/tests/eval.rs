@@ -336,6 +336,25 @@ static VOLATILE: Function = Function {
     kernel: seen,
 };
 
+fn or_seven(call: &mut Call<'_>) -> Result<(), Stop> {
+    for row in call.rows.iter().map(|row| usize::from(*row)) {
+        call.out.copy(row, &call.args[0], row)?;
+        if call.args[0].is_null(row) {
+            call.out.set_null(row, false)?;
+            call.out.cells_mut::<i32>()?[row] = 7;
+        }
+    }
+    Ok(())
+}
+
+static OR_SEVEN: Function = Function {
+    oid: 0,
+    name: "or_seven",
+    strict: false,
+    volatility: Volatility::Immutable,
+    kernel: or_seven,
+};
+
 #[test]
 fn a_volatile_function_runs_once_for_each_row_and_not_for_a_null() {
     let program = build(|p| {
@@ -350,6 +369,13 @@ fn a_volatile_function_runs_once_for_each_row_and_not_for_a_null() {
     );
     assert_eq!(values(&done).join(" "), "5 NULL 8 9");
     assert_eq!(SEEN.take(), [5, 8, 9]);
+    // One that is not strict is given the NULLs too, and says itself what comes of them.
+    let program = build(|p| {
+        p.column(0);
+        p.call(&OR_SEVEN, 1, Kind::Int4);
+    });
+    let done = run(&program, &[&[Int(5), Null, Int(6), Null]], &[0, 1, 2]);
+    assert_eq!(values(&done).join(" "), "5 7 6");
 }
 
 #[test]
@@ -365,6 +391,14 @@ fn a_parameter_and_a_constant_stand_for_every_row() {
         values(&run(&program, &[&[Int(1), Null, Int(3)]], &[0, 1, 2])).join(" "),
         "102 NULL 104"
     );
+    // One that is a column of its own length is refused, not read beyond its end.
+    let (mut cx, _) = context(1 << 10, 1024);
+    let two = vector(Kind::Int4, &[Int(1), Int(2)], &cx.account).unwrap();
+    cx.parameters = vec![Arc::new(two)];
+    let input = Arc::new(vector(Kind::Int4, &[Int(1); 3], &cx.account).unwrap());
+    let batch = Batch::new(3, vec![input]).unwrap();
+    let refused = Evaluator::new().run(&program, &batch, &cx).unwrap_err();
+    assert_eq!(refused.parts().sqlstate, "XX000");
 }
 
 #[test]
@@ -391,6 +425,14 @@ fn buffers_are_used_again_and_none_that_is_still_held() {
     }
     drop(evaluator);
     assert_eq!(account.used(), 0);
+    // A column of the input that is an output is not the evaluator's to keep or to write.
+    let program = build(|p| p.column(0));
+    let mut evaluator = Evaluator::new();
+    let input = batch(5);
+    let column = Arc::downgrade(&input.columns()[0]);
+    drop(evaluator.run(&program, &input, &cx).unwrap());
+    drop(input);
+    assert!(column.upgrade().is_none());
 }
 
 #[test]
@@ -405,11 +447,106 @@ fn memory_is_refused_for_the_batch_and_not_for_a_row() {
         (refused, account.used()),
         (ExecError::OutOfMemory { wanted: 4000 }, 0)
     );
+    // What the evaluator keeps for the next batch, here a long text, does not stand in the way
+    // of one that has more rows.
+    let program = build(|p| {
+        p.column(0);
+        call(p, 47, 1, Kind::Bytes);
+    });
+    let mut long = Vector::new(Kind::Bytes, 1, &cx.account).unwrap();
+    long.set_bytes(0, &[b'x'; 50_000]).unwrap();
+    let short = vector(Kind::Bytes, &vec![Value::Text("a"); 1000], &cx.account).unwrap();
+    let (small, account) = context(52_000, 1024);
+    let mut evaluator = Evaluator::new();
+    for texts in [long, short] {
+        let batch = Batch::new(texts.len(), vec![Arc::new(texts)]).unwrap();
+        evaluator.run(&program, &batch, &small).unwrap();
+    }
+    assert!(account.peak() > 50_000);
+    // Another program with other registers starts afresh, and gives back what it had.
+    let other = build(|p| {
+        p.column(0);
+        p.column(0);
+        p.column(0);
+    });
+    let one = vector(Kind::Int4, &[Int(1)], &cx.account).unwrap();
+    let batch = Batch::new(1, vec![Arc::new(one)]).unwrap();
+    evaluator.run(&other, &batch, &small).unwrap();
+    assert!(account.used() < 500, "{}", account.used());
 }
 
 #[test]
 fn a_program_that_is_not_well_formed_is_not_made() {
-    let broken: [fn(&mut Builder); 6] = [
+    let broken: [fn(&mut Builder); 16] = [
+        // Read after the part whose rows alone it has a value for.
+        |p| {
+            p.column(0);
+            p.open();
+            p.refine(0, Keep::True);
+            p.column(1);
+            p.close();
+            p.output();
+        },
+        |p| {
+            p.column(0);
+            p.open();
+            p.column(1);
+            p.close();
+            p.open();
+            p.refine(1, Keep::True);
+            p.close();
+        },
+        // One for every row, replaced for the rows of a part.
+        |p| {
+            p.column(0);
+            p.open();
+            p.refine(0, Keep::True);
+            p.not();
+            p.close();
+        },
+        |p| {
+            p.column(0);
+            p.open();
+            p.forget();
+            p.close();
+        },
+        // Written into, though it is a column, or is held by another register, or was given.
+        |p| {
+            p.column(0);
+            p.column(0);
+            p.fold(true);
+        },
+        |p| {
+            p.blank(Kind::Bool, None);
+            p.again(0);
+            p.column(0);
+            p.copy_to(0);
+        },
+        |p| {
+            p.blank(Kind::Bool, None);
+            p.output();
+            p.column(0);
+            p.copy_to(0);
+        },
+        // An output taken off, or of a part.
+        |p| {
+            p.column(0);
+            p.output();
+            p.forget();
+            p.column(1);
+            p.output();
+        },
+        |p| {
+            p.column(0);
+            p.output();
+            p.not();
+        },
+        |p| {
+            p.open();
+            p.column(0);
+            p.output();
+            p.close();
+        },
         |p| p.not(),
         |p| p.again(0),
         |p| p.open(),
