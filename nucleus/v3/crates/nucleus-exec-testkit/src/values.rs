@@ -1,0 +1,65 @@
+//! Contexts, vectors from literals and their text.
+
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+use nucleus_exec::memory::{Account, Capped};
+use nucleus_exec::vector::Data;
+use nucleus_exec::{Context, ExecError, Kind, Vector};
+
+/// A context with an account of `cap` bytes.
+pub fn context(cap: usize, batch_rows: usize) -> (Context, Arc<Capped>) {
+    let account = Capped::new(cap, None);
+    let cx = Context {
+        account: Arc::<Capped>::clone(&account),
+        interrupt: Arc::new(AtomicBool::new(false)),
+        batch_rows,
+        parameters: Vec::new(),
+    };
+    (cx, account)
+}
+
+/// A value of a test's table.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Value {
+    /// NULL.
+    Null,
+    /// An int4.
+    Int(i32),
+    /// A bool.
+    Bool(bool),
+    /// A text.
+    Text(&'static str),
+}
+
+/// A column of these values.
+pub fn vector(
+    kind: Kind,
+    values: &[Value],
+    account: &Arc<dyn Account>,
+) -> Result<Vector, ExecError> {
+    let mut vector = Vector::new(kind, values.len(), account)?;
+    for (row, value) in values.iter().enumerate() {
+        match value {
+            Value::Null => vector.set_null(row, true)?,
+            Value::Int(value) => vector.cells_mut::<i32>()?[row] = *value,
+            Value::Bool(value) => vector.cells_mut::<bool>()?[row] = *value,
+            Value::Text(value) => vector.set_bytes(row, value.as_bytes())?,
+        }
+    }
+    Ok(vector)
+}
+
+/// A value as `psql -At` prints it, NULL as `NULL`.
+pub fn text(vector: &Vector, row: usize) -> String {
+    if vector.is_null(row) {
+        return "NULL".to_owned();
+    }
+    let at = row * vector.stride();
+    match vector.data() {
+        Data::Bool(cells) => if cells[at] { "t" } else { "f" }.to_owned(),
+        Data::Int4(cells) => cells[at].to_string(),
+        Data::Bytes(_) => String::from_utf8(vector.get_bytes(row).unwrap().to_vec()).unwrap(),
+        other => panic!("no text for {other:?}"),
+    }
+}
