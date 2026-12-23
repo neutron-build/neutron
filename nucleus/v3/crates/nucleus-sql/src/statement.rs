@@ -1103,7 +1103,9 @@ impl<'t> Pairs<'t> {
     /// Whether an output column of two bodies is the same expression, `a` and `b` being its
     /// cells: a SELECT's one item, or a VALUES list's one a row. A conversion of the output
     /// stands over every cell; the one to a VALUES column's own type is written in the
-    /// cells, to PG17 too, and never over all of them.
+    /// cells, to PG17 too, and never over all of them. The column's typmod, the one its
+    /// cells share, is compared as well: a call of a length coercion's function has none,
+    /// and the conversion beside the query is of a value with that typmod.
     fn output_column(&mut self, mut a: Vec<&'t Expr>, mut b: Vec<&'t Expr>) -> bool {
         let below = |cells: &[&'t Expr]| -> Option<Vec<&'t Expr>> {
             cells.iter().map(|cell| converted(cell)).collect()
@@ -1117,7 +1119,14 @@ impl<'t> Pairs<'t> {
                 _ => return false,
             }
         }
-        a.len() == b.len() && a.into_iter().zip(b).all(|(a, b)| self.expr(a, b))
+        let shared = |cells: &[&'t Expr]| {
+            let mut typmods = cells.iter().map(|cell| cell.ty.typmod);
+            let first = typmods.next();
+            first.filter(|first| typmods.all(|typmod| typmod == *first))
+        };
+        a.len() == b.len()
+            && shared(&a).unwrap_or(-1) == shared(&b).unwrap_or(-1)
+            && a.into_iter().zip(b).all(|(a, b)| self.expr(a, b))
     }
 
     /// Whether both sides have an expression, the same, or neither has.

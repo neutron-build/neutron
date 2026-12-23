@@ -1211,7 +1211,9 @@ impl Binder<'_> {
                 self.rte.get(first_rte..).unwrap_or_default(),
                 level,
             );
-            if columns == Some(level) {
+            // A VALUES list is a query of its own that has no column: one named there is an
+            // outer query's.
+            if columns == Some(level) && clause != Clause::Values {
                 others.push((place, bound));
             } else {
                 constants.push((place, bound));

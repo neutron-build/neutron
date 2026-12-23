@@ -7668,6 +7668,93 @@ fn t_equal_spellings() {
         ("SELECT ARRAY[1, 'x']::text[]", ""),
         ("SELECT ARRAY[1, true]::text[]", ""),
         ("SELECT ARRAY[a, b]::text[] FROM t", ""),
+        // What a merged column reads and the same written out: one where the grouping check
+        // looks through the join, two everywhere else.
+        (
+            "SELECT a, coalesce(p.a, q.a) AS a FROM t p FULL JOIN u q USING (a) ORDER BY a",
+            "42702 ORDER BY \"a\" is ambiguous",
+        ),
+        (
+            "SELECT a, coalesce(p.a, q.a) AS a FROM t p FULL JOIN u q USING (a) GROUP BY a",
+            "",
+        ),
+        (
+            "SELECT a AS x, coalesce(p.a, q.a) AS x FROM t p FULL JOIN u q USING (a) ORDER BY x",
+            "42702 ORDER BY \"x\" is ambiguous",
+        ),
+        (
+            "SELECT a AS x, coalesce(p.a, q.a) AS x FROM t p FULL JOIN u q USING (a) GROUP BY x",
+            "42702 GROUP BY \"x\" is ambiguous",
+        ),
+        (
+            "SELECT a AS x, a AS x FROM t p FULL JOIN u q USING (a) GROUP BY x ORDER BY x",
+            "",
+        ),
+        (
+            "SELECT DISTINCT a FROM t p FULL JOIN u q USING (a) ORDER BY coalesce(p.a, q.a)",
+            "42P10 for SELECT DISTINCT, ORDER BY expressions must appear in select list",
+        ),
+        (
+            "SELECT a FROM t p FULL JOIN u q USING (a) GROUP BY coalesce(p.a, q.a)",
+            "",
+        ),
+        (
+            "SELECT DISTINCT a FROM (SELECT a::int8 AS a FROM u) s RIGHT JOIN t USING (a) ORDER BY t.a::int8",
+            "42P10 for SELECT DISTINCT, ORDER BY expressions must appear in select list",
+        ),
+        (
+            "SELECT a FROM (SELECT a::int8 AS a FROM u) s RIGHT JOIN t USING (a) GROUP BY t.a::int8",
+            "",
+        ),
+        (
+            "SELECT n FROM tv p FULL JOIN (SELECT n::numeric(4,1) AS n FROM tv) q USING (n) GROUP BY coalesce(p.n::numeric, q.n::numeric)",
+            "",
+        ),
+        // A conversion made over a query's output is no cast that was written in it; over
+        // the rows of a VALUES it is one.
+        (
+            "SELECT DISTINCT n IN (SELECT a + 1 AS x FROM u) FROM tv ORDER BY n IN (SELECT (a + 1)::numeric AS x FROM u)",
+            "42P10 for SELECT DISTINCT, ORDER BY expressions must appear in select list",
+        ),
+        (
+            "SELECT DISTINCT n IN (VALUES (1), (2)) FROM tv ORDER BY n IN (VALUES (1::numeric), (2))",
+            "42P10 for SELECT DISTINCT, ORDER BY expressions must appear in select list",
+        ),
+        (
+            "SELECT DISTINCT n IN (VALUES (a), (n)) FROM t, tv ORDER BY n IN (VALUES (a::numeric), (n))",
+            "",
+        ),
+        (
+            "SELECT DISTINCT (SELECT a FROM u UNION SELECT c FROM t LIMIT 1) FROM tv ORDER BY (SELECT a::int8 AS a FROM u UNION SELECT c FROM t LIMIT 1)",
+            "42P10 for SELECT DISTINCT, ORDER BY expressions must appear in select list",
+        ),
+        (
+            "SELECT DISTINCT tx IN (SELECT v::varchar(2) AS x FROM tv i) FROM tv ORDER BY tx IN (SELECT \"varchar\"(v, 6, true) AS x FROM tv i)",
+            "42P10 for SELECT DISTINCT, ORDER BY expressions must appear in select list",
+        ),
+        (
+            "SELECT DISTINCT tx IN (VALUES (b::varchar(3))) FROM t, tv ORDER BY tx IN (VALUES (\"varchar\"(\"varchar\"(b), 7, true)))",
+            "42P10 for SELECT DISTINCT, ORDER BY expressions must appear in select list",
+        ),
+        // To a VALUES list an outer query's column is a constant of a list.
+        (
+            "SELECT DISTINCT i IN (VALUES (CASE WHEN i IN (a, 1) THEN 1 END)) FROM t, tv ORDER BY i IN (VALUES (CASE WHEN i = ANY (ARRAY[a, 1]) THEN 1 END))",
+            "",
+        ),
+        (
+            "SELECT DISTINCT i IN (VALUES (CASE WHEN i IN (a, 1) THEN 1 END)) FROM t, tv ORDER BY i IN (VALUES (CASE WHEN i = a OR i = 1 THEN 1 END))",
+            "42P10 for SELECT DISTINCT, ORDER BY expressions must appear in select list",
+        ),
+        // A cast written as a call to the value's own type is the value; `::` drops its typmod.
+        ("SELECT DISTINCT v FROM tv ORDER BY \"varchar\"(v)", ""),
+        (
+            "SELECT DISTINCT \"varchar\"(v) FROM tv ORDER BY v::varchar",
+            "42P10 for SELECT DISTINCT, ORDER BY expressions must appear in select list",
+        ),
+        (
+            "SELECT DISTINCT n::numeric FROM tv ORDER BY \"numeric\"(n)",
+            "42P10 for SELECT DISTINCT, ORDER BY expressions must appear in select list",
+        ),
     ] {
         let expected = match expected {
             "t.a" => {
