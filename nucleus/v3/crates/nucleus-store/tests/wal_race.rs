@@ -1,0 +1,685 @@
+//! Card A-6c's writer under A-4c0's interleaving harness.
+#![allow(dead_code)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+mod harness;
+mod wal_common;
+
+use std::collections::BTreeMap;
+use std::marker::PhantomData;
+use std::sync::{Arc, Mutex as StdMutex, PoisonError};
+use std::time::Duration;
+
+use harness::{Bounds, EXHAUSTIVE_CAP, Explore, Harness, Shuttle, check};
+use nucleus_env::{Env, EnvError, File, MemEnv, OpenMode};
+use nucleus_store::store::StoreError;
+use nucleus_store::sync::{Condvar, Mutex};
+use nucleus_store::wal::append::Resume;
+use nucleus_store::wal::writer::{CommitMode, Writer};
+use nucleus_store::wal::{Body, Op, Record, TxnId};
+use wal_common::{S, Seen, collect, commit, ddl_payload, io_error, start};
+
+type Images = Arc<StdMutex<BTreeMap<String, Vec<u8>>>>;
+
+/// A flag of the model's.
+struct Flag<H: Harness>(Mutex<H, bool>, Condvar<H>);
+impl<H: Harness> Flag<H> {
+    fn new() -> Arc<Self> {
+        Arc::new(Self(Mutex::new(false), Condvar::new()))
+    }
+    fn set(&self) {
+        if let Ok(mut g) = self.0.lock() {
+            *g = true;
+        }
+        self.1.notify_all();
+    }
+    fn wait(&self) -> Result<(), StoreError> {
+        let mut g = self.0.lock()?;
+        while !*g {
+            g = self.1.wait(g)?;
+        }
+        Ok(())
+    }
+}
+
+/// MemEnv with a durable image: a sync makes durable what the file held when
+/// the sync started, and only once it has returned.
+struct RaceEnv<H: Harness> {
+    mem: MemEnv,
+    durable: Images,
+    /// Fails the n-th call of the op, counted from 0.
+    fail: Option<(&'static str, usize)>,
+    counts: Arc<StdMutex<BTreeMap<&'static str, usize>>>,
+    /// Held before a segment is created.
+    create_gate: Option<Arc<Flag<H>>>,
+    _h: PhantomData<fn() -> H>,
+}
+struct RaceFile<H: Harness> {
+    inner: <MemEnv as Env>::File,
+    path: String,
+    durable: Images,
+    fail: Option<(&'static str, usize)>,
+    counts: Arc<StdMutex<BTreeMap<&'static str, usize>>>,
+    _h: PhantomData<fn() -> H>,
+}
+fn lock<T>(m: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+impl<H: Harness> RaceEnv<H> {
+    fn new() -> Self {
+        let mem = MemEnv::new(7);
+        mem.create_dir("wal").expect("wal/");
+        Self {
+            mem,
+            durable: Images::default(),
+            fail: None,
+            counts: Arc::default(),
+            create_gate: None,
+            _h: PhantomData,
+        }
+    }
+}
+impl<H: Harness> RaceFile<H> {
+    fn enter(&self, op: &'static str) -> Result<(), EnvError> {
+        let n = {
+            let mut c = lock(&self.counts);
+            let n = c.entry(op).or_insert(0);
+            *n += 1;
+            *n - 1
+        };
+        if self.fail == Some((op, n)) {
+            return Err(io_error(op, &self.path));
+        }
+        Ok(())
+    }
+    fn sync(&self) -> Result<(), EnvError> {
+        let mut image = vec![0; usize::try_from(self.inner.len()?).unwrap_or(0)];
+        self.inner.read_at(0, &mut image)?;
+        H::yield_now();
+        lock(&self.durable).insert(self.path.clone(), image);
+        Ok(())
+    }
+}
+impl<H: Harness> Env for RaceEnv<H> {
+    type File = RaceFile<H>;
+    fn open(&self, path: &str, mode: OpenMode) -> Result<Self::File, EnvError> {
+        if mode == OpenMode::CreateNew
+            && let Some(g) = &self.create_gate
+        {
+            g.wait().map_err(|_| io_error("open", path))?;
+        }
+        Ok(RaceFile {
+            inner: self.mem.open(path, mode)?,
+            path: path.into(),
+            durable: Arc::clone(&self.durable),
+            fail: self.fail,
+            counts: Arc::clone(&self.counts),
+            _h: PhantomData,
+        })
+    }
+    fn create_dir(&self, p: &str) -> Result<(), EnvError> {
+        self.mem.create_dir(p)
+    }
+    fn sync_dir(&self, p: &str) -> Result<(), EnvError> {
+        self.mem.sync_dir(p)
+    }
+    fn rename(&self, a: &str, b: &str) -> Result<(), EnvError> {
+        self.mem.rename(a, b)
+    }
+    fn remove(&self, p: &str) -> Result<(), EnvError> {
+        self.mem.remove(p)
+    }
+    fn exists(&self, p: &str) -> Result<bool, EnvError> {
+        self.mem.exists(p)
+    }
+    fn list_dir(&self, p: &str) -> Result<Vec<String>, EnvError> {
+        self.mem.list_dir(p)
+    }
+    fn now(&self) -> Duration {
+        self.mem.now()
+    }
+    fn sleep(&self, d: Duration) {
+        self.mem.sleep(d)
+    }
+    fn rand(&self) -> u64 {
+        self.mem.rand()
+    }
+}
+impl<H: Harness> File for RaceFile<H> {
+    fn read_at(&self, o: u64, b: &mut [u8]) -> Result<usize, EnvError> {
+        self.inner.read_at(o, b)
+    }
+    fn lock_exclusive(&self) -> Result<(), EnvError> {
+        self.inner.lock_exclusive()
+    }
+    fn lock_shared(&self) -> Result<(), EnvError> {
+        self.inner.lock_shared()
+    }
+    fn unlock(&self) -> Result<(), EnvError> {
+        self.inner.unlock()
+    }
+    fn write_at(&self, o: u64, b: &[u8]) -> Result<(), EnvError> {
+        self.enter("write_at")?;
+        self.inner.write_at(o, b)
+    }
+    fn sync_data(&self) -> Result<(), EnvError> {
+        self.enter("sync_data")?;
+        self.sync()
+    }
+    fn sync_all(&self) -> Result<(), EnvError> {
+        // The creation's: no scheduling point, it holds the handles.
+        self.enter("sync_all")?;
+        let mut image = vec![0; usize::try_from(self.inner.len()?).unwrap_or(0)];
+        self.inner.read_at(0, &mut image)?;
+        lock(&self.durable).insert(self.path.clone(), image);
+        Ok(())
+    }
+    fn set_len(&self, n: u64) -> Result<(), EnvError> {
+        self.inner.set_len(n)
+    }
+    fn len(&self) -> Result<u64, EnvError> {
+        self.inner.len()
+    }
+}
+
+type W<H> = Writer<Arc<RaceEnv<H>>, H>;
+
+fn text(e: StoreError) -> String {
+    e.to_string()
+}
+
+/// The writer at `pos`, the first record of its WAL there.
+fn writer<H: Harness>(env: RaceEnv<H>, pos: u64, w_buf: u64) -> Result<Arc<W<H>>, String> {
+    let at = Resume {
+        append_pos: pos,
+        prev_lsn: u64::MAX,
+        prev_crc: 0,
+        durable_end: pos,
+    };
+    Writer::new(Arc::new(env), S, 1, at, 0, w_buf)
+        .map(Arc::new)
+        .map_err(text)
+}
+
+/// Every record a walk of `image` accepts from `pos`, and where it stops.
+fn walk_image(image: &Images, pos: u64) -> Result<(u64, Vec<Seen>), String> {
+    let env = MemEnv::new(7);
+    env.create_dir("wal").map_err(|e| e.to_string())?;
+    for (path, bytes) in lock(image).iter() {
+        let f = env
+            .open(path, OpenMode::CreateNew)
+            .map_err(|e| e.to_string())?;
+        f.set_len(bytes.len() as u64).map_err(|e| e.to_string())?;
+        f.write_at(0, bytes).map_err(|e| e.to_string())?;
+    }
+    walk_env(&env, pos)
+}
+fn walk_env(env: &MemEnv, pos: u64) -> Result<(u64, Vec<Seen>), String> {
+    let (walk, seen) = collect(env, &start(pos, (u64::MAX, 0), 0)).map_err(text)?;
+    let end = walk
+        .valid_end()
+        .ok_or_else(|| format!("the walk reports damage: {:?}", walk.end))?;
+    Ok((end, seen))
+}
+
+fn chunk<'a>(n: u64, seq: u32, payload: &'a [u8]) -> Record<'a> {
+    Record {
+        txn: TxnId { boot: 1, n },
+        body: Body::Chunk {
+            seq,
+            ops: vec![Op::Ddl { bytes: payload }],
+        },
+    }
+}
+
+/// The commits' ts source: takes the next number under a std mutex of its
+/// own, which holds across no model operation.
+#[derive(Clone, Default)]
+struct Ts(Arc<StdMutex<u64>>);
+impl Ts {
+    fn next(&self) -> Result<u64, StoreError> {
+        let mut g = lock(&self.0);
+        *g += 1;
+        Ok(*g)
+    }
+}
+
+/// The whole stream at the end: every record there, chained, ts in order.
+fn whole(w_end: u64, env_end: u64, seen: &[Seen], commits: usize) -> Result<(), String> {
+    if w_end != env_end {
+        return Err(format!("the walk stops at {env_end}, not {w_end}"));
+    }
+    let ts: Vec<u64> = seen
+        .iter()
+        .map(|s| s.commit_ts)
+        .filter(|t| *t > 0)
+        .collect();
+    if ts.len() != commits || !ts.is_sorted_by(|a, b| a < b) {
+        return Err(format!("I-WAL-TS-ORDER: {ts:?}"));
+    }
+    Ok(())
+}
+
+/// Each thread appends the commits its row lists and waits for each ack; the
+/// oracle is read at the ack.
+fn acks<H: Harness>(
+    pos: u64,
+    w_buf: u64,
+    rows: &'static [&'static [(u64, CommitMode)]],
+    fail: Option<(&'static str, usize)>,
+) -> Result<(), String> {
+    let mut env = RaceEnv::<H>::new();
+    env.fail = fail;
+    let (durable, mem) = (Arc::clone(&env.durable), env.mem.clone());
+    let w = writer(env, pos, w_buf)?;
+    let ts = Ts::default();
+    let mut threads = Vec::new();
+    for (t, row) in rows.iter().enumerate() {
+        let (w, ts, durable, mem) = (
+            Arc::clone(&w),
+            ts.clone(),
+            Arc::clone(&durable),
+            mem.clone(),
+        );
+        threads.push(H::spawn(move || -> Result<(), String> {
+            for (i, (len, mode)) in row.iter().enumerate() {
+                let p = ddl_payload(*len, i as u64);
+                let n = (t * 10 + i + 1) as u64;
+                let r = w
+                    .append_commit(&commit(1, n, 1, &p), || ts.next())
+                    .and_then(|(a, _)| w.commit(a.end, *mode).map(|()| a));
+                let a = match r {
+                    Ok(a) => a,
+                    Err(StoreError::Env(_)) if fail.is_some() => return Ok(()),
+                    Err(e) => return Err(text(e)),
+                };
+                let (end, _) = match mode {
+                    CommitMode::On => walk_image(&durable, pos)?,
+                    CommitMode::Off => walk_env(&mem, pos)?,
+                };
+                if end < a.end {
+                    return Err(format!(
+                        "acked {mode:?} at {} with a stream to {end}",
+                        a.end
+                    ));
+                }
+            }
+            Ok(())
+        }));
+    }
+    let mut all = Ok(());
+    for t in threads {
+        let r = H::join(t).and_then(|r| r);
+        if all.is_ok() {
+            all = r;
+        }
+    }
+    all?;
+    if fail.is_some() {
+        return match w.commit(w.position().map_err(text)?, CommitMode::On) {
+            Err(StoreError::Env(_)) => Ok(()),
+            other => Err(format!("the latch: {other:?}")),
+        };
+    }
+    let end = w.position().map_err(text)?;
+    w.commit(end, CommitMode::On).map_err(text)?;
+    let (got, seen) = walk_image(&durable, pos)?;
+    whole(end, got, &seen, rows.iter().map(|r| r.len()).sum())
+}
+
+/// Two committers whose flights go into one new segment, whose creation
+/// fails once: neither is acked, and nobody creates it again, since a second
+/// `sync_all` may well succeed over what the first one lost.
+fn creation_fails<H: Harness>() -> Result<(), String> {
+    let mut env = RaceEnv::<H>::new();
+    env.fail = Some(("sync_all", 0));
+    let counts = Arc::clone(&env.counts);
+    let w = writer(env, 0, 4096)?;
+    let mut threads = Vec::new();
+    let mut ends = Vec::new();
+    for n in 1..=2u64 {
+        let p = ddl_payload(100, n);
+        let (a, _) = w
+            .append_commit(&commit(1, n, 1, &p), || Ok(n))
+            .map_err(text)?;
+        ends.push(a.end);
+    }
+    for end in ends {
+        let w = Arc::clone(&w);
+        threads.push(H::spawn(move || match w.commit(end, On) {
+            Err(StoreError::Env(_)) => Ok(()),
+            other => Err(format!("{other:?} at {end} in a segment never made")),
+        }));
+    }
+    let mut all = Ok(());
+    for t in threads {
+        let r = H::join(t).and_then(|r| r);
+        if all.is_ok() {
+            all = r;
+        }
+    }
+    all?;
+    match lock(&counts).get("sync_all") {
+        Some(1) => Ok(()),
+        n => Err(format!("the creation was tried {n:?} times")),
+    }
+}
+
+/// Two commits reserved at once and nothing written until both are.
+fn order<H: Harness>() -> Result<(), String> {
+    let env = RaceEnv::<H>::new();
+    let mem = env.mem.clone();
+    let w = writer(env, 0, 4096)?;
+    let ts = Ts::default();
+    let threads: Vec<_> = (1..=2u64)
+        .map(|n| {
+            let (w, ts) = (Arc::clone(&w), ts.clone());
+            H::spawn(move || {
+                let p = ddl_payload(100, n);
+                w.append_commit(&commit(1, n, 1, &p), || ts.next())
+                    .map(|_| ())
+                    .map_err(text)
+            })
+        })
+        .collect();
+    for t in threads {
+        H::join(t).and_then(|r| r)?;
+    }
+    w.commit(200, CommitMode::Off).map_err(text)?;
+    let (end, seen) = walk_env(&mem, 0)?;
+    whole(200, end, &seen, 2)
+}
+
+/// Two appenders that share no order section: a commit and a chunk. The
+/// chain holds only if each reads the head inside its own critical section.
+fn head<H: Harness>() -> Result<(), String> {
+    let env = RaceEnv::<H>::new();
+    let mem = env.mem.clone();
+    let w = writer(env, 0, 4096)?;
+    let a = {
+        let w = Arc::clone(&w);
+        H::spawn(move || {
+            let p = ddl_payload(100, 1);
+            w.append_commit(&commit(1, 1, 1, &p), || Ok(5))
+                .map(|_| ())
+                .map_err(text)
+        })
+    };
+    let b = {
+        let w = Arc::clone(&w);
+        H::spawn(move || {
+            let p = ddl_payload(100, 2);
+            w.append_chunk(&chunk(2, 0, &p[9..]))
+                .map(|_| ())
+                .map_err(text)
+        })
+    };
+    let (a, b) = (H::join(a).and_then(|r| r), H::join(b).and_then(|r| r));
+    a?;
+    b?;
+    let end = w.position().map_err(text)?;
+    w.commit(end, CommitMode::Off).map_err(text)?;
+    let (got, seen) = walk_env(&mem, 0)?;
+    whole(end, got, &seen, 1)
+}
+
+/// A buffer of one record: three appenders, nobody commits.
+fn room<H: Harness>(threads: u64, each: u64) -> Result<(), String> {
+    let env = RaceEnv::<H>::new();
+    let mem = env.mem.clone();
+    let w = writer(env, 0, 309)?;
+    let handles: Vec<_> = (1..=threads)
+        .map(|n| {
+            let w = Arc::clone(&w);
+            H::spawn(move || {
+                for seq in 0..each {
+                    let p = ddl_payload(256, seq);
+                    w.append_chunk(&chunk(n, seq as u32, &p[9..]))
+                        .map_err(text)?;
+                }
+                Ok::<(), String>(())
+            })
+        })
+        .collect();
+    for t in handles {
+        H::join(t).and_then(|r| r)?;
+    }
+    let end = w.position().map_err(text)?;
+    w.commit(end, CommitMode::Off).map_err(text)?;
+    let (got, seen) = walk_env(&mem, 0)?;
+    if seen.iter().filter(|s| s.commit_ts == 0 && s.n > 0).count() != (threads * each) as usize {
+        return Err("a chunk is missing".into());
+    }
+    whole(end, got, &seen, 0)
+}
+
+/// G4 (the S-GAMMA gate's rule): a chunk's append, hopping, returns while a
+/// committer inside the I-WAL-TS-ORDER section waits for it.
+fn chunk_in_order_section<H: Harness>() -> Result<(), String> {
+    let env = RaceEnv::<H>::new();
+    let mem = env.mem.clone();
+    let w = writer(env, HOPS, 4096)?;
+    let (inside, returned) = (Flag::<H>::new(), Flag::<H>::new());
+    let a = {
+        let (w, inside, returned) = (Arc::clone(&w), Arc::clone(&inside), Arc::clone(&returned));
+        H::spawn(move || {
+            let p = ddl_payload(100, 1);
+            w.append_commit(&commit(1, 1, 1, &p), || {
+                inside.set();
+                returned.wait()?;
+                Ok(5)
+            })
+            .map(|_| ())
+            .map_err(text)
+        })
+    };
+    let b = {
+        let w = Arc::clone(&w);
+        H::spawn(move || {
+            let p = ddl_payload(200, 2);
+            let r = inside
+                .wait()
+                .and_then(|()| w.append_chunk(&chunk(2, 0, &p[9..])));
+            returned.set();
+            r.map(|_| ()).map_err(text)
+        })
+    };
+    let (a, b) = (H::join(a).and_then(|r| r), H::join(b).and_then(|r| r));
+    a?;
+    b?;
+    let end = w.position().map_err(text)?;
+    w.commit(end, CommitMode::Off).map_err(text)?;
+    let (got, seen) = walk_env(&mem, HOPS)?;
+    whole(end, got, &seen, 1)
+}
+
+/// Two committers of one reserved record, `Off`: one writes it, the other
+/// must not sleep through the publish.
+fn wake_commit<H: Harness>() -> Result<(), String> {
+    let w = writer(RaceEnv::<H>::new(), 0, 4096)?;
+    let p = ddl_payload(100, 1);
+    w.append_commit(&commit(1, 1, 1, &p), || Ok(5))
+        .map_err(text)?;
+    let threads: Vec<_> = (0..2)
+        .map(|_| {
+            let w = Arc::clone(&w);
+            H::spawn(move || w.commit(100, CommitMode::Off).map_err(text))
+        })
+        .collect();
+    for t in threads {
+        H::join(t).and_then(|r| r)?;
+    }
+    Ok(())
+}
+
+/// A full buffer: one thread writes what fills it, an appender needs the
+/// room and must not sleep through the publish.
+fn wake_room<H: Harness>() -> Result<(), String> {
+    let w = writer(RaceEnv::<H>::new(), 0, LEAST)?;
+    let p = ddl_payload(256, 1);
+    w.append_chunk(&chunk(1, 0, &p[9..])).map_err(text)?;
+    let a = {
+        let w = Arc::clone(&w);
+        H::spawn(move || w.write_ready().map(|_| ()).map_err(text))
+    };
+    let b = {
+        let w = Arc::clone(&w);
+        H::spawn(move || {
+            let p = ddl_payload(256, 2);
+            w.append_chunk(&chunk(2, 0, &p[9..]))
+                .map(|_| ())
+                .map_err(text)
+        })
+    };
+    let (a, b) = (H::join(a).and_then(|r| r), H::join(b).and_then(|r| r));
+    a?;
+    b
+}
+
+/// The next segment's creation is held until the append that hopped into it
+/// has returned (§15.1, `t_append_section_leaf`), while a writer thread
+/// writes whatever is reserved.
+fn hop_while_creating<H: Harness>() -> Result<(), String> {
+    let mut env = RaceEnv::<H>::new();
+    // Segment 0 is there; only the hop's segment is created under the hold.
+    let first = env
+        .mem
+        .open("wal/0000000000000000.log", OpenMode::CreateNew);
+    first.map_err(|e| e.to_string())?;
+    let returned = Flag::<H>::new();
+    env.create_gate = Some(Arc::clone(&returned));
+    let mem = env.mem.clone();
+    let w = writer(env, HOPS, 4096)?;
+    let a = {
+        let w = Arc::clone(&w);
+        H::spawn(move || {
+            let p = ddl_payload(200, 2);
+            let r = (0..2).try_for_each(|seq| w.append_chunk(&chunk(2, seq, &p[9..])).map(|_| ()));
+            returned.set();
+            r.map_err(text)
+        })
+    };
+    let b = {
+        let w = Arc::clone(&w);
+        H::spawn(move || w.write_ready().map(|_| ()).map_err(text))
+    };
+    let (a, b) = (H::join(a).and_then(|r| r), H::join(b).and_then(|r| r));
+    a?;
+    b?;
+    let end = w.position().map_err(text)?;
+    w.commit(end, CommitMode::Off).map_err(text)?;
+    let (got, seen) = walk_env(&mem, HOPS)?;
+    whole(end, got, &seen, 0)
+}
+
+/// A position a 200-byte record hops from.
+const HOPS: u64 = 1024 - 150;
+use CommitMode::{Off, On};
+/// Three committers, four commits across a hop, both modes.
+const MIXED: &[&[(u64, CommitMode)]] = &[&[(100, On)], &[(200, Off), (100, On)], &[(100, On)]];
+const PAIR: &[&[(u64, CommitMode)]] = &[&[(100, On)], &[(100, On)]];
+/// A position from which t_ack_prefix's four records reach the next segment.
+const NEAR_END: u64 = 1024 - 250;
+const LEAST: u64 = 309;
+
+const fn pct(seed: u64) -> Bounds {
+    Bounds {
+        explore: Explore::Pct {
+            seed,
+            depth: 3,
+            executions: 1_000,
+        },
+        max_steps: 10_000,
+    }
+}
+const ALL: Bounds = Bounds {
+    explore: Explore::Exhaustive {
+        max_executions: EXHAUSTIVE_CAP,
+    },
+    max_steps: 10_000,
+};
+
+fn run(name: &str, bounds: Bounds, body: fn() -> Result<(), String>) {
+    match check(bounds, body) {
+        Ok(r) => println!("{name}: {} executions", r.executions),
+        Err(f) => panic!(
+            "{name}: {:?} at {}: {}",
+            f.class,
+            f.execution,
+            f.message.lines().next().unwrap_or("")
+        ),
+    }
+}
+
+#[test]
+fn t_ack_prefix() {
+    run("t_ack_prefix", pct(0xA6C0_0001), || {
+        acks::<Shuttle>(NEAR_END, 4096, MIXED, None)
+    });
+}
+#[test]
+fn wal_ack_room() {
+    run("wal_ack_room", pct(0xA6C0_0002), || {
+        acks::<Shuttle>(NEAR_END, LEAST, MIXED, None)
+    });
+}
+#[test]
+fn t_wal_ts_order() {
+    run("t_wal_ts_order", ALL, order::<Shuttle>);
+}
+#[test]
+fn wal_head_in_section() {
+    run("wal_head_in_section", ALL, head::<Shuttle>);
+}
+#[test]
+fn wal_chunk_takes_no_order() {
+    run(
+        "wal_chunk_takes_no_order",
+        ALL,
+        chunk_in_order_section::<Shuttle>,
+    );
+}
+#[test]
+fn wal_wake_commit() {
+    run("wal_wake_commit", pct(0xA6C0_0008), wake_commit::<Shuttle>);
+}
+#[test]
+fn wal_wake_room() {
+    run("wal_wake_room", pct(0xA6C0_0009), wake_room::<Shuttle>);
+}
+#[test]
+fn wal_hop_waits_for_nothing() {
+    run(
+        "wal_hop_waits_for_nothing",
+        pct(0xA6C0_0007),
+        hop_while_creating::<Shuttle>,
+    );
+}
+#[test]
+fn wal_stop_wakes_write() {
+    run("wal_stop_wakes_write", pct(0xA6C0_0003), || {
+        acks::<Shuttle>(0, 4096, PAIR, Some(("write_at", 0)))
+    });
+}
+#[test]
+fn wal_stop_wakes_sync() {
+    run("wal_stop_wakes_sync", pct(0xA6C0_0004), || {
+        acks::<Shuttle>(0, 4096, PAIR, Some(("sync_data", 0)))
+    });
+    // The sync that makes a segment, which two flights may be waiting for.
+    run(
+        "wal_stop_wakes_sync, creation",
+        pct(0xA6C0_000A),
+        creation_fails::<Shuttle>,
+    );
+}
+#[test]
+fn wal_stop_wakes_room() {
+    run("wal_stop_wakes_room", pct(0xA6C0_0006), || {
+        acks::<Shuttle>(NEAR_END, LEAST, MIXED, Some(("write_at", 1)))
+    });
+}
+#[test]
+fn wal_room() {
+    run("wal_room", pct(0xA6C0_0005), || room::<Shuttle>(3, 2));
+}
