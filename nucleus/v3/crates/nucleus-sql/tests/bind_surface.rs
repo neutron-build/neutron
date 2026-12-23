@@ -6481,3 +6481,633 @@ fn twice_deep() {
     );
     assert!(bind(&sql).is_ok(), "repeated keys");
 }
+
+/// What an ORDER BY or GROUP BY key is, as `t_key_names` reads it off the bound tree:
+/// an output column by its index, or a column by the entry and name it is of.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Taken {
+    Output(usize),
+    Column(String),
+    Expression,
+    Refused(String),
+}
+
+/// A SELECT's FROM clause, its columns (a name twice where it is ambiguous) and the
+/// select lists asked over it, each output column with the column it is, if it is one.
+struct Body {
+    from: &'static str,
+    columns: &'static [(&'static str, &'static str)],
+    lists: &'static [(&'static str, &'static [(&'static str, &'static str)])],
+}
+
+const BODIES: [Body; 4] = [
+    Body {
+        from: "u",
+        columns: &[("a", "u.a"), ("d", "u.d")],
+        lists: &[
+            ("5 AS x", &[("x", "5")]),
+            ("d AS a", &[("a", "u.d")]),
+            ("5 AS a, 6 AS zz", &[("a", "5"), ("zz", "6")]),
+            ("5 AS x, 5 AS x", &[("x", "5"), ("x", "5")]),
+            ("5 AS x, 6 AS x", &[("x", "5"), ("x", "6")]),
+            (
+                "a AS x, a AS x, u.a AS x",
+                &[("x", "u.a"), ("x", "u.a"), ("x", "u.a")],
+            ),
+            (
+                "a AS x, a AS x, d AS x",
+                &[("x", "u.a"), ("x", "u.a"), ("x", "u.d")],
+            ),
+            ("a, d", &[("a", "u.a"), ("d", "u.d")]),
+            ("a AS d, d AS a", &[("d", "u.a"), ("a", "u.d")]),
+            ("*", &[("a", "u.a"), ("d", "u.d")]),
+            ("*, 5 AS a", &[("a", "u.a"), ("d", "u.d"), ("a", "5")]),
+            ("5 AS d, u.*", &[("d", "5"), ("a", "u.a"), ("d", "u.d")]),
+            ("*, d", &[("a", "u.a"), ("d", "u.d"), ("d", "u.d")]),
+        ],
+    },
+    Body {
+        from: "t JOIN u ON true",
+        columns: &[
+            ("a", "t.a"),
+            ("b", "t.b"),
+            ("c", "t.c"),
+            ("a", "u.a"),
+            ("d", "u.d"),
+        ],
+        lists: &[
+            ("5 AS a", &[("a", "5")]),
+            ("u.a", &[("a", "u.a")]),
+            ("u.a, t.a", &[("a", "u.a"), ("a", "t.a")]),
+            ("t.a, t.a", &[("a", "t.a"), ("a", "t.a")]),
+            (
+                "*",
+                &[
+                    ("a", "t.a"),
+                    ("b", "t.b"),
+                    ("c", "t.c"),
+                    ("a", "u.a"),
+                    ("d", "u.d"),
+                ],
+            ),
+            ("5 AS x, b AS zz", &[("x", "5"), ("zz", "t.b")]),
+        ],
+    },
+    Body {
+        from: "t LEFT JOIN u USING (a)",
+        columns: &[("a", "t.a"), ("b", "t.b"), ("c", "t.c"), ("d", "u.d")],
+        lists: &[
+            ("5 AS a", &[("a", "5")]),
+            ("d AS a, b AS x", &[("a", "u.d"), ("x", "t.b")]),
+            (
+                "*",
+                &[("a", "t.a"), ("b", "t.b"), ("c", "t.c"), ("d", "u.d")],
+            ),
+            (
+                "*, 5 AS a",
+                &[
+                    ("a", "t.a"),
+                    ("b", "t.b"),
+                    ("c", "t.c"),
+                    ("d", "u.d"),
+                    ("a", "5"),
+                ],
+            ),
+        ],
+    },
+    Body {
+        from: "t FULL JOIN u USING (a)",
+        columns: &[("a", "a"), ("b", "t.b"), ("c", "t.c"), ("d", "u.d")],
+        lists: &[
+            ("5 AS a", &[("a", "5")]),
+            ("d AS a, b AS x", &[("a", "u.d"), ("x", "t.b")]),
+            (
+                "*, a",
+                &[
+                    ("a", "a"),
+                    ("b", "t.b"),
+                    ("c", "t.c"),
+                    ("d", "u.d"),
+                    ("a", "a"),
+                ],
+            ),
+        ],
+    },
+];
+
+/// The bodies that are not one SELECT, with their output columns' names.
+const OTHERS: [(&str, &[&str]); 4] = [
+    ("VALUES (5, 6)", &["column1", "column2"]),
+    ("SELECT 5 AS a, 6 AS x UNION SELECT 7, 8", &["a", "x"]),
+    ("SELECT 5 AS x, 6 AS x UNION SELECT 7, 8", &["x", "x"]),
+    (
+        "(VALUES (5, 6)) EXCEPT VALUES (7, 8)",
+        &["column1", "column2"],
+    ),
+];
+
+/// The queries around: their FROM clause and its columns.
+const AROUND: [(&str, &[&str]); 4] = [
+    ("", &[]),
+    ("(SELECT 1) o", &["?column?"]),
+    (
+        "(SELECT 1 AS a, 2 AS d, 3 AS x, 4 AS zz, 5 AS column1, 6 AS nn) o",
+        &["a", "d", "x", "zz", "column1", "nn"],
+    ),
+    (
+        "(SELECT 1 AS x, 2 AS nn) o, (SELECT 1 AS x, 2 AS nn) p",
+        &["x", "x", "nn", "nn"],
+    ),
+];
+
+/// How a key is written, `{n}` standing for the name, and what of it is read.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Way {
+    /// A bare name, parentheses and quotes aside.
+    Name,
+    /// An expression over the name.
+    Over,
+    /// A position.
+    At(i64),
+    /// A constant that is no position.
+    Constant,
+}
+
+const WAYS: [(&str, Way); 22] = [
+    ("{n}", Way::Name),
+    ("({n})", Way::Name),
+    ("(({n}))", Way::Name),
+    ("\"{n}\"", Way::Name),
+    ("(\"{n}\")", Way::Name),
+    ("coalesce({n}, NULL)", Way::Over),
+    ("(coalesce(({n}), NULL))", Way::Over),
+    ("(({n}) IS NULL)", Way::Over),
+    ("CASE WHEN true THEN {n} END", Way::Over),
+    ("1", Way::At(1)),
+    ("(1)", Way::At(1)),
+    ("((2))", Way::At(2)),
+    ("- -1", Way::At(1)),
+    ("(-(-1))", Way::At(1)),
+    ("-1", Way::At(-1)),
+    ("(9)", Way::At(9)),
+    ("0", Way::At(0)),
+    ("'n'", Way::Constant),
+    ("(NULL)", Way::Constant),
+    ("(true)", Way::Constant),
+    ("1.0", Way::Constant),
+    ("(3000000000)", Way::Constant),
+];
+
+/// PG17's rule (`findTargetlistEntrySQL92`): what a key is, `group` where the clause is
+/// GROUP BY. `columns` are the query's own, `outputs` its output columns with what each
+/// is, `around` the columns of the query around it.
+fn key_taken(
+    way: Way,
+    name: &str,
+    group: bool,
+    columns: Option<&[(&str, &str)]>,
+    outputs: &[(&str, &str)],
+    around: &[&str],
+) -> Taken {
+    let clause = if group { "GROUP BY" } else { "ORDER BY" };
+    let refused = |text: String| Taken::Refused(text);
+    let ambiguous = || refused(format!("42702 column reference \"{name}\" is ambiguous"));
+    let own: Vec<&str> = columns
+        .unwrap_or_default()
+        .iter()
+        .filter(|(column, _)| *column == name)
+        .map(|(_, column)| *column)
+        .collect();
+    let own_column = || match own[..] {
+        [] => None,
+        // A FULL join's merged column is an expression, the COALESCE of the two.
+        [one] if !one.contains('.') => Some(Taken::Expression),
+        [one] => Some(Taken::Column(one.to_owned())),
+        _ => Some(ambiguous()),
+    };
+    let outer_column = || match around.iter().filter(|column| **column == name).count() {
+        0 => refused(format!("42703 column \"{name}\" does not exist")),
+        1 => Taken::Column(format!("o.{name}")),
+        _ => ambiguous(),
+    };
+    match way {
+        Way::Constant => refused(format!("42601 non-integer constant in {clause}")),
+        Way::At(position) => match usize::try_from(position - 1) {
+            Ok(place) if place < outputs.len() => Taken::Output(place),
+            _ => refused(format!(
+                "42P10 {clause} position {position} is not in select list"
+            )),
+        },
+        Way::Name => {
+            if group && let Some(own) = own_column() {
+                return own;
+            }
+            let mut named = (0..outputs.len()).filter(|place| outputs[*place].0 == name);
+            if let Some(first) = named.next() {
+                // Two entries of one name are one where they are one expression; those of
+                // a body that is not one SELECT never are.
+                return if named.all(|other| columns.is_some() && outputs[other] == outputs[first]) {
+                    Taken::Output(first)
+                } else {
+                    refused(format!("42702 {clause} \"{name}\" is ambiguous"))
+                };
+            }
+            own_column().unwrap_or_else(outer_column)
+        }
+        Way::Over => {
+            // Over a body that is not one SELECT an expression reads its output columns.
+            let output = columns
+                .is_none()
+                .then(|| outputs.iter().filter(|(output, _)| *output == name).count());
+            let read = match (output, own_column()) {
+                (Some(1), _) => Taken::Expression,
+                (Some(2..), _) => ambiguous(),
+                (_, Some(own)) => own,
+                _ => outer_column(),
+            };
+            match read {
+                Taken::Column(_) => Taken::Expression,
+                read => read,
+            }
+        }
+    }
+}
+
+/// `t_key_names` (card C-2t, D-1 to D-4; QUEUE rows C-2s-F10, C-2s-F6, C-2s-F4 and
+/// C-2l-F3): which column a key of ORDER BY and GROUP BY takes, for every way of
+/// writing one, every place its name can exist and every query it can be a key of. The
+/// expected answer is PG17's rule, above, which 17.11 was asked on every statement here
+/// (`~/.cache/nv3-review/C-2t-probes/`, `tk`).
+#[test]
+fn t_key_names() {
+    let c = MemCatalog::new();
+    let mut asked = [0usize; 3];
+    let mut check = |sql: &str, kind: usize, expected: Taken| {
+        asked[kind] += 1;
+        let found = match support::bind(&c, "postgres", DEFAULT_PATH, sql) {
+            Err(error) => {
+                let (code, message, _, _) = support::parts(&error);
+                Taken::Refused(format!("{code} {message}"))
+            }
+            Ok(bound) => last_key(&bound, kind == 1),
+        };
+        assert_eq!(found, expected, "{sql}");
+    };
+    let inside = |query: &str, around: &str| {
+        if around.is_empty() {
+            query.to_owned()
+        } else {
+            format!("SELECT EXISTS ({query}) FROM {around}")
+        }
+    };
+    for (around, names) in AROUND {
+        for (written, way) in WAYS {
+            for name in ["a", "d", "x", "zz", "column1", "nn"] {
+                let key = match way {
+                    Way::Name | Way::Over => written.replace("{n}", name),
+                    _ => written.to_owned(),
+                };
+                if !matches!(way, Way::Name | Way::Over) && name != "a" {
+                    continue;
+                }
+                for body in &BODIES {
+                    for (list, outputs) in body.lists {
+                        let taken =
+                            |group| key_taken(way, name, group, Some(body.columns), outputs, names);
+                        let sql = format!("SELECT {list} FROM {} ORDER BY {key}", body.from);
+                        check(&inside(&sql, around), 0, taken(false));
+                        // Every column of the query is a key before it, so that no output
+                        // column is ungrouped.
+                        let every: Vec<&str> =
+                            body.columns.iter().map(|(_, column)| *column).collect();
+                        let sql = format!(
+                            "SELECT {list} FROM {} GROUP BY {}, {key}",
+                            body.from,
+                            every.join(", ")
+                        );
+                        check(&inside(&sql, around), 1, taken(true));
+                    }
+                }
+                for (body, outputs) in OTHERS {
+                    let outputs: Vec<(&str, &str)> =
+                        outputs.iter().map(|name| (*name, "")).collect();
+                    let mut taken = key_taken(way, name, false, None, &outputs, names);
+                    if !body.starts_with("VALUES")
+                        && matches!(taken, Taken::Column(_) | Taken::Expression)
+                    {
+                        taken = Taken::Refused(
+                            "0A000 invalid UNION/INTERSECT/EXCEPT ORDER BY clause".to_owned(),
+                        );
+                    }
+                    check(&inside(&format!("{body} ORDER BY {key}"), around), 2, taken);
+                }
+            }
+        }
+    }
+    assert_eq!(asked, [6_968, 6_968, 1_072]);
+}
+
+/// The last key of the statement's query, or of the EXISTS it holds.
+fn last_key(statement: &nucleus_sql::BoundStatement, group: bool) -> Taken {
+    use nucleus_sql::{GroupKey, Head, OrderKey, SetExpr};
+    let mut query = statement.query.as_ref().unwrap();
+    if let SetExpr::Select(select) = &query.body
+        && let [item] = &select.select_list[..]
+        && let Head::Exists { .. } = item.expr.head
+    {
+        query = &item.expr.subqueries[0].query;
+    }
+    let of = |expr: &nucleus_sql::Expr| match &expr.head {
+        Head::Column {
+            rte: usize::MAX,
+            attno,
+            ..
+        } => Taken::Output(usize::from(*attno) - 1),
+        Head::Column { rte, name, .. } => {
+            let entry = &statement.range_table[*rte];
+            match &entry.exposed {
+                Some(exposed) => Taken::Column(format!("{exposed}.{name}")),
+                None => Taken::Column(name.clone()),
+            }
+        }
+        _ => Taken::Expression,
+    };
+    if group {
+        let SetExpr::Select(select) = &query.body else {
+            panic!("one SELECT");
+        };
+        match select.group_by.last().unwrap() {
+            GroupKey::SelectItem { item, .. } => Taken::Output(*item),
+            GroupKey::Expr(expr) => of(expr),
+        }
+    } else {
+        match &query.order_by.last().unwrap().key {
+            OrderKey::SelectItem { item, .. } => Taken::Output(*item),
+            OrderKey::Expr(expr) => of(expr),
+        }
+    }
+}
+
+/// `t_key_rows` (card C-2t; QUEUE rows C-2s-F10, C-2s-F6, C-2s-F9, C-2s-F4, C-2l-F3
+/// and C-2l-F4): what the generated names of `t_key_names` do not hold, each answer
+/// 17.11's (`~/.cache/nv3-review/C-2t-probes/`, `kr`, `ks` and `ku`).
+#[test]
+fn t_key_rows() {
+    let c = MemCatalog::new();
+    let column = |name: &str| Taken::Column(name.to_owned());
+    // The last key of ORDER BY, or of GROUP BY where `true`.
+    for (sql, group, expected) in [
+        // DISTINCT, whose keys must be output columns: the name is one, u.a is not.
+        (
+            "SELECT DISTINCT d AS a FROM u ORDER BY (a)",
+            false,
+            Taken::Output(0),
+        ),
+        (
+            "SELECT d AS a FROM u ORDER BY u.a, (a)",
+            false,
+            Taken::Output(0),
+        ),
+        (
+            "SELECT d AS a FROM u GROUP BY a, (d) ORDER BY (a)",
+            false,
+            Taken::Output(0),
+        ),
+        (
+            "SELECT u.d AS a FROM t FULL JOIN u USING (a) ORDER BY (a)",
+            false,
+            Taken::Output(0),
+        ),
+        (
+            "INSERT INTO u (a) SELECT i AS a FROM tv GROUP BY (a)",
+            true,
+            Taken::Output(0),
+        ),
+        (
+            "INSERT INTO u (a) SELECT i AS d FROM tv ORDER BY (d)",
+            false,
+            Taken::Output(0),
+        ),
+        // Folded as any name is.
+        (
+            "SELECT a AS \"A\" FROM u ORDER BY (A)",
+            false,
+            column("u.a"),
+        ),
+        (
+            "SELECT d AS \"A\" FROM u ORDER BY (\"A\")",
+            false,
+            Taken::Output(0),
+        ),
+        (
+            "SELECT d AS \"current_date\" FROM u ORDER BY (\"current_date\")",
+            false,
+            Taken::Output(0),
+        ),
+        // Output columns of one name that are one expression, and an unknown one's type
+        // as it stands when the key is read.
+        (
+            "SELECT 'x' AS x, 'x' AS x FROM u ORDER BY x",
+            false,
+            Taken::Output(0),
+        ),
+        (
+            "SELECT 'x' AS x, 'x' AS x FROM u GROUP BY x",
+            true,
+            Taken::Output(0),
+        ),
+        (
+            "SELECT $1 AS x, $1 AS x FROM u GROUP BY x",
+            true,
+            Taken::Output(0),
+        ),
+        (
+            "SELECT 'x' AS x, 'x' AS x FROM u GROUP BY 1, 2, x",
+            true,
+            Taken::Output(0),
+        ),
+        (
+            "SELECT count(*) AS x, count(*) AS x FROM u ORDER BY x",
+            false,
+            Taken::Output(0),
+        ),
+        // A name read again.
+        (
+            "SELECT 'x' AS x FROM u ORDER BY x, x",
+            false,
+            Taken::Output(0),
+        ),
+        (
+            "SELECT a AS x, a AS x FROM u ORDER BY x, d, x",
+            false,
+            Taken::Output(0),
+        ),
+        (
+            "SELECT a AS x, d AS y, a AS x, d AS y FROM u GROUP BY y, x ORDER BY x, y",
+            false,
+            Taken::Output(1),
+        ),
+        (
+            "SELECT 'x' AS x, 'x' AS x FROM u GROUP BY 1, 2, x, x ORDER BY x",
+            false,
+            Taken::Output(0),
+        ),
+        (
+            "SELECT (SELECT 1 FROM tv) AS x, (SELECT 1 FROM tv) AS x FROM u ORDER BY x",
+            false,
+            Taken::Output(0),
+        ),
+    ] {
+        let bound = support::bind(&c, "postgres", DEFAULT_PATH, sql)
+            .unwrap_or_else(|error| panic!("{sql}: {:?}", support::parts(&error)));
+        assert_eq!(last_key(&bound, group), expected, "{sql}");
+    }
+    for (sql, refusal) in [
+        (
+            "SELECT DISTINCT d AS a FROM u ORDER BY (u.a)",
+            "42P10 for SELECT DISTINCT, ORDER BY expressions must appear in select list",
+        ),
+        (
+            "SELECT 'x' AS x, 'x' AS x FROM u GROUP BY x ORDER BY x",
+            "42702 GROUP BY \"x\" is ambiguous",
+        ),
+        (
+            "SELECT 'x' AS x, 'x' AS x FROM u ORDER BY x, x",
+            "42702 ORDER BY \"x\" is ambiguous",
+        ),
+        (
+            "SELECT $1 AS x, $1 AS x FROM u GROUP BY x ORDER BY x",
+            "42702 GROUP BY \"x\" is ambiguous",
+        ),
+        (
+            "SELECT EXISTS (SELECT a AS x, a AS x FROM u ORDER BY x), a AS x, d AS x FROM u ORDER BY x",
+            "42702 ORDER BY \"x\" is ambiguous",
+        ),
+        (
+            "SELECT 'x' AS x, 'x' AS x FROM u GROUP BY 1, x",
+            "42702 GROUP BY \"x\" is ambiguous",
+        ),
+        (
+            "SELECT 'x' AS x, 'x' AS x FROM u ORDER BY 1, x",
+            "42702 ORDER BY \"x\" is ambiguous",
+        ),
+        (
+            "SELECT (SELECT 1 FROM tv) AS x, (SELECT 1 FROM tv q) AS x FROM u ORDER BY x",
+            "42702 ORDER BY \"x\" is ambiguous",
+        ),
+        // An aggregate's name in GROUP BY, twice the same, and with an outer column of it.
+        (
+            "SELECT count(*) AS x FROM u GROUP BY (x)",
+            "42803 aggregate functions are not allowed in GROUP BY",
+        ),
+        (
+            "SELECT count(*) AS x, count(*) AS x FROM u GROUP BY x",
+            "42803 aggregate functions are not allowed in GROUP BY",
+        ),
+        (
+            "SELECT EXISTS (SELECT count(*) AS x FROM u GROUP BY x) FROM (SELECT 1 AS x) o",
+            "42803 aggregate functions are not allowed in GROUP BY",
+        ),
+        // The name is u.a, so u.d is not grouped.
+        (
+            "SELECT d AS a, count(*) FROM u GROUP BY (a)",
+            "42803 column \"u.d\" must appear in the GROUP BY clause or be used in an aggregate function",
+        ),
+        // The item that is the key is grouped, the others are looked at (C-2l-F4).
+        (
+            "SELECT a + 1 AS x, c FROM t GROUP BY 1",
+            "42803 column \"t.c\" must appear in the GROUP BY clause or be used in an aggregate function",
+        ),
+        (
+            "SELECT a + 1 AS x, c FROM t GROUP BY (x)",
+            "42803 column \"t.c\" must appear in the GROUP BY clause or be used in an aggregate function",
+        ),
+        // A parameter's type as it stands where the name is read (17.11: `C-2t-impl/`, `h1`).
+        (
+            "SELECT $1 AS x, $1::int4 AS y, $1 AS x FROM u ORDER BY x",
+            "42702 ORDER BY \"x\" is ambiguous",
+        ),
+        (
+            "SELECT $1 AS x, $1 AS x FROM u ORDER BY $1, x",
+            "42702 ORDER BY \"x\" is ambiguous",
+        ),
+        // The column of a VALUES list around a set operation is no output column of it (`h1`).
+        (
+            "VALUES (1, 2) ORDER BY EXISTS (SELECT 1 AS x UNION SELECT 2 ORDER BY column2)",
+            "0A000 invalid UNION/INTERSECT/EXCEPT ORDER BY clause",
+        ),
+        (
+            "VALUES (1, 2) ORDER BY EXISTS (SELECT 1 AS x UNION SELECT 2 ORDER BY column2::int4)",
+            "0A000 invalid UNION/INTERSECT/EXCEPT ORDER BY clause",
+        ),
+        (
+            "VALUES (1, 2) LIMIT (SELECT 1 AS x UNION SELECT 2 ORDER BY (column2))",
+            "0A000 invalid UNION/INTERSECT/EXCEPT ORDER BY clause",
+        ),
+        // Key lists: one key taken for two, and a second direction for a repeated key.
+        (
+            "SELECT DISTINCT EXISTS (SELECT d FROM u GROUP BY d, d) FROM t ORDER BY EXISTS (SELECT d FROM u GROUP BY d, a, d)",
+            "42P10 for SELECT DISTINCT, ORDER BY expressions must appear in select list",
+        ),
+        (
+            "SELECT DISTINCT EXISTS (SELECT d FROM u GROUP BY d, a, d) FROM t ORDER BY EXISTS (SELECT d FROM u GROUP BY d, d)",
+            "42P10 for SELECT DISTINCT, ORDER BY expressions must appear in select list",
+        ),
+    ] {
+        let error = support::bind(&c, "postgres", DEFAULT_PATH, sql).expect_err(sql);
+        let (code, message, _, _) = support::parts(&error);
+        assert_eq!(format!("{code} {message}"), refusal, "{sql}");
+    }
+    for (a, b) in [("u.a, a DESC", "u.a, a"), ("u.a, a", "u.a, a DESC")] {
+        let sql = format!(
+            "SELECT DISTINCT EXISTS (SELECT d FROM u ORDER BY {a}) FROM t ORDER BY EXISTS (SELECT d FROM u ORDER BY {b})"
+        );
+        assert!(
+            support::bind(&c, "postgres", DEFAULT_PATH, &sql).is_ok(),
+            "{sql}"
+        );
+    }
+    // A name of more than 63 bytes is folded once: its alias's notice and its own.
+    let name = "n".repeat(64);
+    for (sql, notices) in [
+        (format!("SELECT d AS {name} FROM u ORDER BY ({name})"), 2),
+        (format!("SELECT d AS {name} FROM u GROUP BY ({name}x)"), 2),
+        (
+            format!("SELECT EXISTS (SELECT 1 FROM u GROUP BY {name}) FROM (SELECT 1 AS {name}) o"),
+            2,
+        ),
+        (
+            format!("SELECT EXISTS (VALUES (1) ORDER BY {name}) FROM (SELECT 1 AS {name}) o"),
+            2,
+        ),
+    ] {
+        let bound = support::bind(&c, "postgres", DEFAULT_PATH, &sql).expect("binds");
+        assert_eq!(bound.notices.len(), notices, "{sql}");
+    }
+    // Over a VALUES list and a set operation a key that is an output column keeps its
+    // place, however it is written, and its reference says which it is: no comparison
+    // looks a name up (D-5; verdict C-2s, section 5).
+    for (sql, output, attno) in [
+        ("VALUES (1, 2) ORDER BY (column2)", 1, 2),
+        ("VALUES (1, 2) ORDER BY column2::int4", 1, 2),
+        ("VALUES (1, 2) ORDER BY (2)", 1, 2),
+        (
+            "SELECT 5 AS x, 6 AS y UNION SELECT 7, 8 ORDER BY ((y))",
+            1,
+            2,
+        ),
+        ("SELECT 5 AS x, 6 AS x UNION SELECT 7, 8 ORDER BY 2", 1, 2),
+    ] {
+        let bound = support::bind(&c, "postgres", DEFAULT_PATH, sql).expect(sql);
+        let key = &bound.query.as_ref().unwrap().order_by[0];
+        let shown = format!("{key:?}");
+        assert!(
+            shown.contains(&format!("output: Some({output})")),
+            "{sql}: {shown}"
+        );
+        assert!(
+            shown.contains(&format!("attno: {attno},")),
+            "{sql}: {shown}"
+        );
+    }
+}
