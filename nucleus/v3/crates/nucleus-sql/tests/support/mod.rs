@@ -366,7 +366,6 @@ fn is_call(head: &Head) -> bool {
             | Head::Op(_)
             | Head::IsDistinctFrom { .. }
             | Head::Nullif { .. }
-            | Head::InSubquery { .. }
             | Head::Quantified { .. }
             | Head::Cast(_)
             | Head::LengthCoercion { .. }

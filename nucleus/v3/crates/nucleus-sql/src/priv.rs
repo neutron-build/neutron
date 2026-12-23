@@ -282,8 +282,6 @@ struct Place {
     /// Whether the node is among a body's calls: no list and no subquery
     /// side is judged there (D-12).
     in_body: bool,
-    /// Whether the node is the OR of a NOT IN list, judged already at its NOT.
-    judged: bool,
     /// Whether the node is in one of the catalog's expressions (rule j): the
     /// closure's step 4 reads the statement's operator calls alone.
     cataloged: bool,
@@ -477,7 +475,9 @@ impl Walk<'_> {
             self.push(function.clone());
         }
         // T-7 (D-9) and F1 (D-8) are not judged inside a body's calls (D-12).
-        let judged = !place.in_body && self.hashed_list(node, place);
+        if !place.in_body {
+            self.hashed_list(node);
+        }
         if !place.in_body {
             self.subquery_side_equality(node, place);
         }
@@ -496,8 +496,7 @@ impl Walk<'_> {
             self.body_calls(function.id);
         }
         // The children's place: a qual through AND, OR, NOT and the four
-        // boolean IS tests alone; a subquery's side through AND alone; the
-        // OR of a NOT IN list, judged at its NOT, is not judged again.
+        // boolean IS tests alone; a subquery's side through AND alone.
         Place {
             in_qual: place.in_qual && carries_qual(&node.head),
             side: if matches!(node.head, Head::And) {
@@ -507,105 +506,37 @@ impl Walk<'_> {
             },
             in_body: place.in_body,
             level: place.level,
-            judged,
             cataloged: place.cataloged,
         }
     }
 
     /// T-7 (card C-2h, D-9): the equality and hash functions of a list PG17
-    /// may compare through a hash table, after the node's own function. An IN
-    /// list is the OR of its comparisons, a NOT IN list that OR under a NOT
-    /// (judged at the NOT, which adds the negator's function first); an `= ANY`
-    /// or `= SOME` over an array, and a `<> ALL` over one, qualify when the
+    /// may compare through a hash table, after the node's own function. An `= ANY`
+    /// or `= SOME` over an array, and a `<> ALL` over one, an IN or NOT IN list's
+    /// constants among them (card C-2u, D-2), qualify when the
     /// operator's two input types are one type that is not an array type and
     /// the array is neither a table's own column nor a short `ARRAY[…]`.
-    /// Returns whether the node is the NOT of a list judged here.
-    fn hashed_list(&mut self, node: &Expr, place: Place) -> bool {
-        if place.judged {
-            return false;
+    fn hashed_list(&mut self, node: &Expr) {
+        let Head::Quantified { quantifier, op } = &node.head else {
+            return;
+        };
+        if node.args.len() != 2 || !node.subqueries.is_empty() {
+            return;
         }
-        match &node.head {
-            Head::Not if matches!(node.args.as_slice(), [arg] if matches!(arg.head, Head::Or)) => {
-                let Some((r#type, negator)) = self.in_list(&node.args[0], place.level) else {
-                    return false;
-                };
-                if let Some(negator) = negator.cloned() {
-                    self.push(negator);
-                }
-                self.push_equality(r#type);
-                self.push_hash(r#type);
-                true
-            }
-            Head::Or => {
-                if let Some((r#type, _)) = self.in_list(node, place.level) {
-                    self.push_equality(r#type);
-                    self.push_hash(r#type);
-                }
-                false
-            }
-            Head::Quantified { quantifier, op }
-                if node.args.len() == 2 && node.subqueries.is_empty() =>
-            {
-                let hashed = matches!(
-                    (quantifier, op.operator.as_str()),
-                    (Quantifier::Any, "=") | (Quantifier::All, "<>")
-                );
-                let element = types::array_element(node.args[1].ty.oid);
-                if hashed
-                    && let Some(element) = element
-                    && element == node.args[0].ty.oid
-                    && types::array_element(element).is_none()
-                    && !self.exempt_array(&node.args[1])
-                {
-                    self.push_equality(element);
-                    self.push_hash(element);
-                }
-                false
-            }
-            _ => false,
+        let hashed = matches!(
+            (quantifier, op.operator.as_str()),
+            (Quantifier::Any, "=") | (Quantifier::All, "<>")
+        );
+        let element = types::array_element(node.args[1].ty.oid);
+        if hashed
+            && let Some(element) = element
+            && element == node.args[0].ty.oid
+            && types::array_element(element).is_none()
+            && !self.exempt_array(&node.args[1])
+        {
+            self.push_equality(element);
+            self.push_hash(element);
         }
-    }
-
-    /// An IN list's type and its comparisons' negator's function (D-9), when
-    /// the list qualifies: every comparison resolved to the one `=` operator,
-    /// its two input types are one type that is not an array type, and 9 or
-    /// more elements refer to no column of the list's own query, NULLs and
-    /// repeats counted. The elements are each comparison's right operand.
-    fn in_list<'a>(
-        &self,
-        or: &'a Expr,
-        level: Option<usize>,
-    ) -> Option<(u32, Option<&'a FuncRef>)> {
-        if !matches!(or.head, Head::Or) {
-            return None;
-        }
-        let mut first: Option<(&OpHead, u32, u32)> = None;
-        let mut free = 0usize;
-        for comparison in &or.args {
-            let Head::Op(op) = &comparison.head else {
-                return None;
-            };
-            if op.operator != "=" || comparison.args.len() != 2 {
-                return None;
-            }
-            let types = (comparison.args[0].ty.oid, comparison.args[1].ty.oid);
-            match first {
-                None => first = Some((op, types.0, types.1)),
-                Some((head, left, right)) => {
-                    if head.id != op.id || (left, right) != types {
-                        return None;
-                    }
-                }
-            }
-            if !refers_to_level(&comparison.args[1], level) {
-                free += 1;
-            }
-        }
-        let (_, left, right) = first?;
-        if left != right || types::array_element(left).is_some() || free < 9 {
-            return None;
-        }
-        first.map(|(op, _, _)| (left, op.negator.as_ref()))
     }
 
     /// Whether an `= ANY`, `= SOME` or `<> ALL` operand's array is exempt
@@ -674,7 +605,7 @@ impl Walk<'_> {
     /// enclosing query's, after that comparison's own function.
     fn subquery_side_equality(&mut self, node: &Expr, place: Place) {
         match &node.head {
-            Head::InSubquery { op, .. } | Head::Quantified { op, .. } if op.operator == "=" => {
+            Head::Quantified { op, .. } if op.operator == "=" => {
                 if let Some(output) = node
                     .subqueries
                     .first()
@@ -769,17 +700,6 @@ impl Walk<'_> {
                     }
                     (None, Some(array)) => types_in.extend(types::array_element(array.ty.oid)),
                     (None, None) => {}
-                }
-                types_in
-            }
-            Head::InSubquery { .. } => {
-                let mut types_in = vec![node.args[0].ty.oid];
-                if let Some(output) = node
-                    .subqueries
-                    .first()
-                    .and_then(|subquery| subquery.outputs.first())
-                {
-                    types_in.push(output.r#type.oid);
                 }
                 types_in
             }
@@ -1127,10 +1047,9 @@ impl Walk<'_> {
 /// DISTINCT FROM, IN a subquery and ANY or ALL; `None` for every other node.
 fn op_head(head: &Head) -> Option<&OpHead> {
     match head {
-        Head::Op(op)
-        | Head::IsDistinctFrom { operator: op, .. }
-        | Head::InSubquery { op, .. }
-        | Head::Quantified { op, .. } => Some(op),
+        Head::Op(op) | Head::IsDistinctFrom { operator: op, .. } | Head::Quantified { op, .. } => {
+            Some(op)
+        }
         _ => None,
     }
 }
@@ -1165,7 +1084,7 @@ fn stands_as_qual(head: &Head) -> bool {
             | Head::Greatest
             | Head::Least
             | Head::Cast(_)
-            | Head::Exists { .. }
+            | Head::Exists
             | Head::ScalarSubquery
     )
 }
@@ -1175,8 +1094,8 @@ fn stands_as_qual(head: &Head) -> bool {
 /// a subquery, and EXISTS.
 fn subquery_side(node: &Expr) -> bool {
     match &node.head {
-        Head::Exists { .. } => true,
-        Head::InSubquery { op, .. } | Head::Quantified { op, .. } => op.operator == "=",
+        Head::Exists => true,
+        Head::Quantified { op, .. } => op.operator == "=",
         _ => false,
     }
 }
@@ -1377,16 +1296,6 @@ fn for_each_column<'a>(expr: &'a Expr, f: &mut dyn FnMut(&'a Expr)) {
     });
 }
 
-/// Whether a column of the level is at or below the expression, its subqueries
-/// included; no level refers to nothing.
-fn refers_to_level(expr: &Expr, level: Option<usize>) -> bool {
-    let mut found = false;
-    if let Some(level) = level {
-        for_each_column(expr, &mut |column| found |= column.var_level == level);
-    }
-    found
-}
-
 /// Check a bound statement's record against `role`, through the catalog
 /// (§5.2; P2, P3). A caller runs it at the start of each execution of the
 /// statement, before any row is read or written, with the role current at
@@ -1568,10 +1477,9 @@ fn comparison_join_columns(join: &Join, compared: &mut HashSet<usize>) {
 fn called_function(head: &Head) -> Option<&FuncRef> {
     match head {
         Head::Func(call) => Some(&call.function),
-        Head::Op(op)
-        | Head::IsDistinctFrom { operator: op, .. }
-        | Head::InSubquery { op, .. }
-        | Head::Quantified { op, .. } => Some(&op.function),
+        Head::Op(op) | Head::IsDistinctFrom { operator: op, .. } | Head::Quantified { op, .. } => {
+            Some(&op.function)
+        }
         Head::Nullif { function } | Head::LengthCoercion { function, .. } => Some(function),
         Head::Cast(cast) => cast.function.as_ref(),
         Head::Column { .. }
@@ -1587,8 +1495,7 @@ fn called_function(head: &Head) -> Option<&FuncRef> {
         | Head::Coalesce
         | Head::Greatest
         | Head::Least
-        | Head::InList { .. }
-        | Head::Exists { .. }
+        | Head::Exists
         | Head::ScalarSubquery
         | Head::Array => None,
     }

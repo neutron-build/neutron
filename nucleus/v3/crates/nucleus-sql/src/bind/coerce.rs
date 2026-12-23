@@ -238,8 +238,21 @@ fn same_type(
     target: PgType,
     ctx: CoercionContext,
 ) -> Result<Expr, BindError> {
-    if target.typmod < 0 || expr.ty.typmod == target.typmod {
+    if expr.ty.typmod == target.typmod {
         return Ok(expr);
+    }
+    if target.typmod < 0 {
+        // A cast that only drops the typmod changes no value, but it is a node: the
+        // expression under it is another one (PG17's `RelabelType`; card C-2u, D-7).
+        if ctx != CoercionContext::Explicit {
+            return Ok(expr);
+        }
+        let head = Head::Cast(CastHead {
+            method: CastMethod::Binary,
+            function: None,
+            context: ctx,
+        });
+        return Ok(Expr::node(target, head, vec![expr], Vec::new()));
     }
     // A scalar target's typed NULL: it has no length, so it takes the target's
     // typmod and no node (PG17 folds a strict call over a NULL before any

@@ -39,9 +39,9 @@ use crate::catalog::{PgType, RelationKind};
 use crate::error::BindError;
 use crate::statement::{
     BoundQuery, BoundSelect, BoundValues, CastHead, CastMethod, Clause, CoercionContext, Expr,
-    FromItem, GroupKey, Head, Join, JoinKind, LockMark, LockMode, NonBlock, Numbered, OrderKey,
-    OutputColumn, RowLock, Rte, RteColumn, RteKind, SelectItem as BoundItem, SetExpr, SetOp,
-    SortKey, UsingColumn, UsingCopy,
+    FromItem, GroupKey, Head, Held, Join, JoinKind, LockMark, LockMode, NonBlock, Numbered,
+    OrderKey, OutputColumn, RowLock, Rte, RteColumn, RteKind, SelectItem as BoundItem, SetExpr,
+    SetOp, SortKey, UsingColumn, UsingCopy,
 };
 use crate::types;
 
@@ -600,12 +600,14 @@ impl Binder<'_> {
                 }
                 bound.with_ties = fetch.with_ties;
                 bound.limit = Some(match &fetch.quantity {
-                    None => Expr::leaf(
-                        PgType::bare(types::INT8),
-                        Head::Const {
+                    // As if 1 were written (PG17's grammar; card C-2u, D-10).
+                    None => {
+                        let one = Head::Const {
                             text: Some("1".to_owned()),
-                        },
-                    ),
+                        };
+                        let one = Expr::leaf(PgType::bare(types::INT4), one);
+                        coerce::to_limit(self, one, "LIMIT")?
+                    }
                     // FETCH's count is LIMIT's to PG17, its errors too (card C-2p, D-4).
                     Some(expr) => self.bind_count(expr, Clause::Limit, "LIMIT", own)?,
                 });
@@ -2386,7 +2388,11 @@ impl Binder<'_> {
                 }
             }
         }
-        values.pop().ok_or_else(impossible)
+        let value = values.pop().ok_or_else(impossible)?;
+        Ok(match source {
+            ColumnSource::Plain { .. } => value,
+            ColumnSource::Merged { .. } => value.into_merged(),
+        })
     }
 
     /// A copy of a merged column brought to the merged column's type (§2.4):
@@ -3077,7 +3083,7 @@ impl Binder<'_> {
         enum Task<'a> {
             /// A node, and the node above it that holds the operand of a later
             /// use at or below it (card C-2m).
-            Node(&'a Expr, Option<&'a Expr>),
+            Node(&'a Expr, Held<'a>),
             Part(Box<Expr>),
         }
         // The operands held once and used again that the walk has met, by
@@ -3098,16 +3104,16 @@ impl Binder<'_> {
             })
         };
         let mut entries = Vec::new();
-        let mut stack = vec![Task::Node(expr, None)];
+        let mut stack = vec![Task::Node(expr, Held::default())];
         while let Some(task) = stack.pop() {
             let (node, holder) = match &task {
                 Task::Node(node, holder) => (*node, *holder),
-                Task::Part(part) => (part.as_ref(), None),
+                Task::Part(part) => (part.as_ref(), Held::default()),
             };
             if let Task::Node(node, _) = &task {
                 met.insert(std::ptr::from_ref(*node));
             }
-            if self.is_grouped(node, holder, keys)? {
+            if self.is_grouped(node, holder, keys, level)? {
                 continue;
             }
             // A later use of an operand (card C-2m): the operand is walked
@@ -3117,7 +3123,7 @@ impl Binder<'_> {
                 && let Some(operand) = node.operand_read(*holder)
             {
                 if !met.contains(&std::ptr::from_ref(operand)) {
-                    stack.push(Task::Node(operand, None));
+                    stack.push(Task::Node(operand, Held::default()));
                 }
                 continue;
             }
@@ -3160,21 +3166,22 @@ impl Binder<'_> {
                 // arguments, each in order. The stack is LIFO, so what is met
                 // first is pushed last.
                 Task::Node(node, holder) => {
-                    let holder = if node.holds_operand() {
-                        Some(*node)
-                    } else {
-                        *holder
-                    };
+                    let below = holder.below(node);
                     for subquery in &node.subqueries {
                         crate::statement::push_from_entries(&subquery.query, &mut entries);
                     }
                     for subquery in node.subqueries.iter().rev() {
                         let mut roots = Vec::new();
                         crate::statement::push_query_roots(&subquery.query, &mut roots);
-                        stack.extend(roots.into_iter().rev().map(|root| Task::Node(root, None)));
+                        stack.extend(
+                            roots
+                                .into_iter()
+                                .rev()
+                                .map(|root| Task::Node(root, Held::default())),
+                        );
                     }
-                    for arg in node.args.iter().rev() {
-                        stack.push(Task::Node(arg, holder));
+                    for (at, arg) in node.args.iter().enumerate().rev() {
+                        stack.push(Task::Node(arg, below.of_argument(at)));
                     }
                 }
                 // A part of an expansion has no subquery, and its arguments
@@ -3224,11 +3231,12 @@ impl Binder<'_> {
     fn is_grouped(
         &mut self,
         node: &Expr,
-        holder: Option<&Expr>,
+        holder: Held<'_>,
         keys: &[&Expr],
+        level: usize,
     ) -> Result<bool, BindError> {
         for key in keys {
-            if self.grouped_same(node, holder, key)? {
+            if self.grouped_same(node, holder, key, level)? {
                 return Ok(true);
             }
         }
@@ -3255,8 +3263,9 @@ impl Binder<'_> {
     fn grouped_same(
         &mut self,
         a: &Expr,
-        a_holder: Option<&Expr>,
+        a_holder: Held<'_>,
         b: &Expr,
+        level: usize,
     ) -> Result<bool, BindError> {
         /// One side of a pair: a node of an expression of the statement, or a
         /// node of an expansion, which the pair holds.
@@ -3290,26 +3299,25 @@ impl Binder<'_> {
             /// The node that holds the operand of a later use below this
             /// side: the node itself when it is one, else `above`. A part of
             /// an expansion holds none and has no such use in it (card C-2m).
-            fn holder(&self, above: Option<&'a Expr>) -> Option<&'a Expr> {
+            fn holder(&self, above: Held<'a>) -> Held<'a> {
                 match self {
-                    Side::Ref(node) if node.holds_operand() => Some(node),
-                    Side::Ref(_) | Side::Held(_) => above,
+                    Side::Ref(node) => above.below(node),
+                    Side::Held(_) => above,
                 }
             }
         }
         // The holders are a pair the walk met, as in `Expr::same_as`: two
         // later uses of one type are the same node, their operands compared
         // as the first uses.
-        let mut stack = vec![(Side::Ref(a), Side::Ref(b), a_holder, None)];
-        // A NOT IN is grouped by the IN it denies, as the operand of a NOT is.
-        let mut denied = a.denies(b, &self.rte);
+        let mut stack = vec![(Side::Ref(a), Side::Ref(b), a_holder, Held::default())];
         while let Some((x, y, x_holder, y_holder)) = stack.pop() {
-            if std::mem::take(&mut denied) || x.node().same_node(y.node(), &self.rte) {
+            if x.node().same_node(y.node(), &self.rte, level) {
                 // The children pair off, left to right: the first pair met is
                 // pushed last.
                 let (x_holder, y_holder) = (x.holder(x_holder), y.holder(y_holder));
-                for (x, y) in x.children().into_iter().zip(y.children()).rev() {
-                    stack.push((x, y, x_holder, y_holder));
+                let children = x.children().into_iter().zip(y.children());
+                for (at, (x, y)) in children.collect::<Vec<_>>().into_iter().enumerate().rev() {
+                    stack.push((x, y, x_holder.of_argument(at), y_holder.of_argument(at)));
                 }
                 continue;
             }
@@ -3422,17 +3430,11 @@ impl Binder<'_> {
         let Some(expansion) = self.expansion_of(join, name, clause)? else {
             return Ok(Vec::new());
         };
-        let (ty, var_level, head, args, subqueries) = expansion.into_parts();
-        if args.is_empty() {
+        if expansion.args.is_empty() {
             // No node below the root: the root is met as what it is.
-            return Ok(vec![Expr {
-                ty,
-                var_level,
-                head,
-                args,
-                subqueries,
-            }]);
+            return Ok(vec![expansion]);
         }
+        let (_, _, _, args, _) = expansion.into_parts();
         Ok(args)
     }
 }

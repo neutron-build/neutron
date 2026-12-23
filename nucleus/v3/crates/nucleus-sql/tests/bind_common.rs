@@ -587,8 +587,8 @@ fn t_in_list_common() {
     for (sql, expected) in rows {
         run(&c, "postgres", DEFAULT_PATH, sql, expected);
     }
-    // The node stays an OR of comparisons; the elements of the common type
-    // come first, then the column.
+    // The elements of the common type are one array, compared first, then the column
+    // (card C-2u, D-2).
     let s = bind(&c, "postgres", DEFAULT_PATH, "SELECT a IN (c, 1, 2) FROM t").unwrap();
     let SetExpr::Select(select) = &s.query.as_ref().unwrap().body else {
         panic!("not one SELECT");
@@ -598,13 +598,18 @@ fn t_in_list_common() {
     let right: Vec<String> = or
         .args
         .iter()
-        .map(|comparison| match &comparison.args[1].head {
+        .flat_map(|comparison| match &comparison.args[1].head {
+            Head::Array => comparison.args[1].args.iter().collect(),
+            _ => vec![&comparison.args[1]],
+        })
+        .map(|element| match &element.head {
             Head::Const { text: Some(text) } => text.clone(),
             Head::Column { name, .. } => name.clone(),
             other => panic!("an unexpected right operand: {other:?}"),
         })
         .collect();
     assert_eq!(right, ["1", "2", "c"]);
+    assert_eq!(or.args.len(), 2);
 }
 
 /// `t_case_operand` (card C-2n, D-7; verdict C-2m, follow-up C-2m-F5): a simple

@@ -498,12 +498,9 @@ fn t_bind_types() {
     for (sql, first, typmod, argument) in [
         (
             "SELECT ARRAY[v]::varchar(2)[] FROM tv",
-            First::Length {
-                function: "varchar",
-                explicit: true,
-            },
+            First::Array,
             6,
-            Some((1015, 7)),
+            Some((1043, 6)),
         ),
         (
             "SELECT '{abc}'::varchar(2)[]",
@@ -516,12 +513,9 @@ fn t_bind_types() {
         ),
         (
             "SELECT ARRAY['abc']::varchar(2)[]",
-            First::Length {
-                function: "varchar",
-                explicit: true,
-            },
+            First::Array,
             6,
-            Some((1015, -1)),
+            Some((1043, 6)),
         ),
         (
             "SELECT v::varchar(2)[] FROM tv",
@@ -543,21 +537,15 @@ fn t_bind_types() {
         ),
         (
             "SELECT ARRAY[i]::varchar(2)[] FROM tv",
-            First::Length {
-                function: "varchar",
-                explicit: true,
-            },
+            First::Array,
             6,
-            Some((1015, -1)),
+            Some((1043, 6)),
         ),
         (
             "SELECT ARRAY[n]::numeric(3,1)[] FROM tv",
-            First::Length {
-                function: "numeric",
-                explicit: false,
-            },
+            First::Array,
             196613,
-            Some((1231, 327686)),
+            Some((1700, 196613)),
         ),
         (
             "SELECT '{1.0}'::numeric(3,1)[]",
@@ -570,21 +558,15 @@ fn t_bind_types() {
         ),
         (
             "SELECT ARRAY['1 day 01:02:03.456'::interval]::interval(1)[]",
-            First::Length {
-                function: "interval",
-                explicit: false,
-            },
+            First::Array,
             2147418113,
-            Some((1187, -1)),
+            Some((1186, 2147418113)),
         ),
         (
             "SELECT ARRAY['2020-01-01 01:02:03.456'::timestamp]::timestamp(0)[]",
-            First::Length {
-                function: "timestamp",
-                explicit: false,
-            },
+            First::Array,
             0,
-            Some((1115, -1)),
+            Some((1114, 0)),
         ),
         (
             "SELECT ARRAY[v]::varchar(3)[] FROM tv",

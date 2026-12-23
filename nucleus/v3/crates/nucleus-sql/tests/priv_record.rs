@@ -2991,7 +2991,7 @@ fn t_priv_record() {
         (
             "SELECT 1 FROM tv WHERE i NOT IN (1, 2, 3, 4, 5, 6, 7, 8)",
             &[("tv", Some(&[3]), None, None, false)],
-            rec(&[INT4EQ], &[], C_INT4),
+            rec(&[INT4NE], &[], C_INT4),
         ),
         // §8 O-8's lists that 17.11 does not hash, each `int4eq` then
         // `hashint4` at the list's place here: an array that does not fold
@@ -3171,15 +3171,11 @@ fn t_priv_record() {
             // The EXISTS stands as a qual: bool's families.
             rec(&[VARCHAR], &[], C_BOOL),
         ),
-        (
-            "SELECT ARRAY[NULL]::varchar(2)[]",
-            &[],
-            rec(&[VARCHAR], &[], &[]),
-        ),
+        ("SELECT ARRAY[NULL]::varchar(2)[]", &[], rec(&[], &[], &[])),
         (
             "SELECT ARRAY[v, NULL::varchar]::varchar(3)[] FROM tv",
             &[("tv", Some(&[1]), None, None, false)],
-            rec(&[VARCHAR], &[], &[]),
+            rec(&[], &[], &[]),
         ),
         // One row per new slice of the closure (card C-2j, D-2): the sweep's
         // `NOT (x >= y)` over the type's pair, its own function `x >= y`'s;
