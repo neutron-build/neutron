@@ -7044,6 +7044,19 @@ fn t_key_rows() {
             "VALUES (1, 2) LIMIT (SELECT 1 AS x UNION SELECT 2 ORDER BY (column2))",
             "0A000 invalid UNION/INTERSECT/EXCEPT ORDER BY clause",
         ),
+        // A set operation refuses its ORDER BY after every item is bound (`h2`).
+        (
+            "VALUES (1, 2) ORDER BY EXISTS (SELECT 1 AS y, 2 AS y UNION SELECT 3, 4 ORDER BY (column2), y)",
+            "42702 ORDER BY \"y\" is ambiguous",
+        ),
+        (
+            "SELECT 5 AS x UNION SELECT 6 ORDER BY x + 1, zz",
+            "42703 column \"zz\" does not exist",
+        ),
+        (
+            "SELECT 5 AS x UNION SELECT 6 ORDER BY x + 1, 2",
+            "42P10 ORDER BY position 2 is not in select list",
+        ),
         // Key lists: one key taken for two, and a second direction for a repeated key.
         (
             "SELECT DISTINCT EXISTS (SELECT d FROM u GROUP BY d, d) FROM t ORDER BY EXISTS (SELECT d FROM u GROUP BY d, a, d)",

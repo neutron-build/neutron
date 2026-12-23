@@ -475,8 +475,15 @@ impl Binder<'_> {
         if let SetExpr::Select(select) = &mut body {
             order_by = std::mem::take(&mut select.order_by);
         } else {
+            // A set operation refuses its ORDER BY once every item is bound, so a later
+            // item's own fault comes first (card C-2t, D-4; PG17
+            // `transformSetOperationStmt`).
+            let mut refused = None;
             for item in given.unwrap_or_default() {
-                order_by.push(self.bind_output_order(&body, item)?);
+                order_by.push(self.bind_output_order(&body, item, &mut refused)?);
+            }
+            if let Some(refusal) = refused {
+                return Err(refusal);
             }
         }
         // From here on each query's clauses beside it, the innermost query first.
@@ -695,6 +702,7 @@ impl Binder<'_> {
         &mut self,
         body: &SetExpr,
         item: &OrderByExpr,
+        refused: &mut Option<BindError>,
     ) -> Result<SortKey, BindError> {
         let outputs = set_outputs(body);
         let position: i64 = match number_position(&item.expr) {
@@ -782,7 +790,11 @@ impl Binder<'_> {
                     // aggregate is written; then the body's refusal. Else the bound
                     // expression is the sort key.
                     if let Some(refusal) = refusal.failure(set_operation, place.is_some()) {
-                        return Err(refusal);
+                        // A set operation's waits for the items after this one.
+                        if !set_operation {
+                            return Err(refusal);
+                        }
+                        refused.get_or_insert(refusal);
                     }
                     // A key left unknown sorts as text (card C-2n, D-5).
                     let bound = self.unknown_to_text(bound)?;
