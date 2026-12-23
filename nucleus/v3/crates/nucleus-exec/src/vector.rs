@@ -210,6 +210,29 @@ fn cells<T: Copy + Default>(memory: &mut Reservation, len: usize) -> Result<Vec<
     Ok(vec![T::default(); len])
 }
 
+/// Give `cells` the room for `len` of them, twice what it had when the account has that. The
+/// new buffer is charged while the old one is still held, as both exist during the move.
+fn room<T: Copy>(
+    cells: &mut Vec<T>,
+    len: usize,
+    memory: &mut Reservation,
+) -> Result<(), ExecError> {
+    let old = cells.capacity();
+    if len > old {
+        let bytes = |capacity: usize| capacity.saturating_mul(size_of::<T>());
+        let mut capacity = len.max(old.saturating_mul(2));
+        if memory.grow(bytes(capacity)).is_err() {
+            capacity = len;
+            memory.grow(bytes(capacity))?;
+        }
+        let mut grown = Vec::with_capacity(capacity);
+        grown.extend_from_slice(cells);
+        *cells = grown;
+        memory.shrink(bytes(old));
+    }
+    Ok(())
+}
+
 /// The largest heap that [`Vector::reuse`] keeps, so that one long value does not hold its
 /// memory for the rest of a statement.
 const KEPT_HEAP: usize = 1 << 16;
@@ -396,23 +419,22 @@ impl Vector {
 
     /// Make every value NULL.
     pub fn set_all_null(&mut self) -> Result<(), ExecError> {
-        if self.valid.is_none() {
-            self.memory.grow(self.len())?;
+        if let Some(valid) = &mut self.valid {
+            valid.fill(false);
+            return Ok(());
         }
+        self.memory.grow(self.len())?;
         self.valid = Some(vec![false; self.len()]);
         Ok(())
     }
 
     /// The bytes of a span of this vector.
     pub fn bytes(&self, span: Span) -> Result<&[u8], ExecError> {
-        let start = span.start as usize;
-        self.heap
-            .get(start..start + span.len as usize)
-            .ok_or(NO_ROW)
+        let from = self.heap.get(span.start as usize..).ok_or(NO_ROW)?;
+        from.get(..span.len as usize).ok_or(NO_ROW)
     }
 
-    /// Put bytes in the heap and give their span. The heap doubles; the new buffer is
-    /// charged while the old one is still held, as both exist during the move.
+    /// Put bytes in the heap and give their span.
     pub fn store(&mut self, bytes: &[u8]) -> Result<Span, ExecError> {
         let (start, end) = (self.heap.len(), self.heap.len().saturating_add(bytes.len()));
         let full = ExecError::OutOfMemory {
@@ -423,19 +445,7 @@ impl Vector {
             len: u32::try_from(bytes.len()).map_err(|_| full.clone())?,
         };
         u32::try_from(end).map_err(|_| full)?;
-        let old = self.heap.capacity();
-        if end > old {
-            // The double when the account has it, else what is needed.
-            let mut capacity = end.max(old.saturating_mul(2));
-            if self.memory.grow(capacity).is_err() {
-                capacity = end;
-                self.memory.grow(capacity)?;
-            }
-            let mut heap = Vec::with_capacity(capacity);
-            heap.extend_from_slice(&self.heap);
-            self.heap = heap;
-            self.memory.shrink(old);
-        }
+        room(&mut self.heap, end, &mut self.memory)?;
         self.heap.extend_from_slice(bytes);
         Ok(span)
     }
@@ -459,33 +469,21 @@ impl Vector {
         self.bytes(*span)
     }
 
-    /// Add `more` rows at the end, none NULL.
+    /// Add `more` rows at the end, none NULL. When it is refused the vector has the rows it had.
     pub fn extend(&mut self, more: usize) -> Result<(), ExecError> {
-        fn longer<T: Copy + Default>(
-            cells: &mut Vec<T>,
-            more: usize,
-            memory: &mut Reservation,
-        ) -> Result<(), ExecError> {
-            let (old, len) = (cells.capacity(), cells.len() + more);
-            if len > old {
-                let capacity = len.max(old * 2);
-                memory.grow(capacity * size_of::<T>())?;
-                let mut grown = Vec::with_capacity(capacity);
-                grown.extend_from_slice(cells);
-                *cells = grown;
-                memory.shrink(old * size_of::<T>());
-            }
+        fn fill<T: Copy + Default>(cells: &mut Vec<T>, len: usize) {
             cells.resize(len, T::default());
-            Ok(())
         }
-        let len = self.len() + more;
+        let full = ExecError::OutOfMemory { wanted: more };
+        let len = self.len().checked_add(more).ok_or(full)?;
         let memory = &mut self.memory;
+        each!(&mut self.data, cells => room(cells, len, memory))?;
         if let Some(valid) = &mut self.valid {
-            memory.grow(more)?;
-            valid.reserve_exact(more);
+            room(valid, len, memory)?;
             valid.resize(len, true);
         }
-        each!(&mut self.data, cells => longer(cells, more, memory))
+        each!(&mut self.data, cells => fill(cells, len));
+        Ok(())
     }
 
     /// Copy one value of `from`, NULL included, into `row`.
@@ -541,7 +539,12 @@ impl Vector {
             return Err(WRONG_FORM);
         };
         let first = mine.len();
-        let start = u32::try_from(first).map_err(|_| NO_ROW)?;
+        // As a heap's bytes: the elements of all the arrays are counted by a u32.
+        let full = |_| ExecError::OutOfMemory {
+            wanted: of.len as usize,
+        };
+        let start = u32::try_from(first).map_err(full)?;
+        u32::try_from(first.saturating_add(of.len as usize)).map_err(full)?;
         mine.extend(of.len as usize)?;
         for n in 0..of.len as usize {
             mine.copy(first + n, elements, of.start as usize + n)?;

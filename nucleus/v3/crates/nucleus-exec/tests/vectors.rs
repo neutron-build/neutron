@@ -81,14 +81,9 @@ fn a_heap_is_charged_before_it_grows_and_keeps_its_values() {
         (vector.get_bytes(0).unwrap(), capped.used()),
         (&b"value 0"[..], used)
     );
-    assert!(
-        vector
-            .bytes(Span {
-                start: u32::MAX,
-                len: 1
-            })
-            .is_err()
-    );
+    for (start, len) in [(u32::MAX, 1), (0, u32::MAX), (u32::MAX, u32::MAX)] {
+        assert!(vector.bytes(Span { start, len }).is_err());
+    }
 }
 
 fn refused_bytes(error: &ExecError) -> usize {
@@ -176,6 +171,37 @@ fn an_array_is_copied_with_its_elements() {
     );
     assert_eq!(elements.get_bytes(2).unwrap(), b"bc");
     assert_eq!(all.charged(), capped.used());
+    // Rows added one by one, some of them NULL: the cells and what says which are NULL grow
+    // alike, at most to the double, and what holds them is what is charged.
+    let mut rows = Vector::new(Kind::Int4, 1, &of).unwrap();
+    rows.set_null(0, true).unwrap();
+    let others = all.charged();
+    for len in 2..1000 {
+        rows.extend(1).unwrap();
+        assert_eq!((rows.len(), rows.valid().unwrap().len()), (len, len));
+        assert_eq!(capped.used() - others, rows.charged());
+        assert!((len * 5..=len * 10).contains(&rows.charged()), "{len}");
+    }
+    assert!(rows.is_null(0) && !rows.is_null(998));
+    // Refused, whichever of the two buffers does not fit: the rows it had. The double is not
+    // insisted on: two bools and one more fit in nine bytes.
+    let sizes = [
+        (9, 4, false),
+        (13, 4, false),
+        (14, 4, true),
+        (8, 1, false),
+        (9, 1, true),
+    ];
+    for (cap, more, grows) in sizes {
+        let (capped, of) = account(cap);
+        let mut rows = Vector::new(Kind::Bool, 2, &of).unwrap();
+        rows.set_null(1, true).unwrap();
+        assert_eq!(rows.extend(more).is_ok(), grows, "{cap} {more}");
+        let len = if grows { 2 + more } else { 2 };
+        assert_eq!((rows.len(), rows.valid().unwrap().len()), (len, len));
+        assert_eq!(capped.used(), rows.charged());
+        assert!(rows.is_null(1));
+    }
 }
 
 #[test]
@@ -187,6 +213,15 @@ fn a_constant_is_every_rows() {
     one.set_null(0, false).unwrap();
     let one = one.into_constant().unwrap();
     assert_eq!((one.stride(), one.is_null(5)), (0, false));
+    // Made NULL as a whole, whether some of it was or not, in one buffer.
+    let (capped, account) = account(12 * 5);
+    for first in [false, true] {
+        let mut all = Vector::new(Kind::Int4, 12, &account).unwrap();
+        all.set_null(3, first).unwrap();
+        all.set_all_null().unwrap();
+        assert!((0..12).all(|row| all.is_null(row)));
+        assert_eq!((all.charged(), capped.peak()), (60, 60));
+    }
     Batch::new(MAX_ROWS, vec![Arc::new(one)]).unwrap();
     assert!(
         Vector::new(Kind::Int4, 2, &of)
@@ -236,6 +271,11 @@ fn a_selection_is_ascending_and_inside_its_batch() {
     let some = batch.clone().select(&[1, 3]).unwrap();
     assert_eq!((some.len(), some.count(), some.rows()), (4, 2, vec![1, 3]));
     assert_eq!(some.with_columns(vec![column]).unwrap().rows(), [1, 3]);
+    // A row taken out does not come back.
+    assert_eq!(some.clone().select(&[3]).unwrap().rows(), [3]);
+    for gone in [&[0][..], &[1, 2], &[2, 3], &[0, 1, 3]] {
+        assert!(some.clone().select(gone).is_err(), "{gone:?}");
+    }
     assert!(batch.clone().select(&[]).unwrap().is_empty());
     for wrong in [&[1, 1][..], &[2, 1], &[4]] {
         assert!(batch.clone().select(wrong).is_err(), "{wrong:?}");

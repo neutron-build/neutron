@@ -16,7 +16,7 @@ use crate::vector::Vector;
 /// The most physical rows of a batch.
 pub const MAX_ROWS: usize = 2048;
 
-/// The rows a scan is asked for at a time, when nothing asks for fewer (card C-4-0a, D-4).
+/// The rows a scan is asked for at a time, when nothing asks for fewer (card C-4-0b, D-4).
 pub const BATCH_ROWS: usize = 1024;
 
 /// Rows by number, strictly ascending (S1).
@@ -60,11 +60,16 @@ impl Batch {
         })
     }
 
-    /// The same columns with these rows alone.
+    /// The same columns with these of its rows alone. A row that the batch does not have (S1)
+    /// is refused: a version that is not visible would come back as a row.
     pub fn select(mut self, rows: &[u16]) -> Result<Batch, ExecError> {
-        if !rows.is_sorted_by(|a, b| a < b) || bound(rows) > self.len {
+        let there = self.selection.as_deref().is_none_or(|had| {
+            let mut had = had.iter();
+            rows.iter().all(|row| had.any(|has| has == row))
+        });
+        if !rows.is_sorted_by(|a, b| a < b) || bound(rows) > self.len || !there {
             return Err(ExecError::Internal(
-                "a selection that is not ascending, or outside its batch",
+                "a selection that is not ascending, or not of its batch's rows",
             ));
         }
         self.selection = Some(rows.into());
