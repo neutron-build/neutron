@@ -39,8 +39,9 @@ use crate::catalog::{PgType, RelationKind};
 use crate::error::BindError;
 use crate::statement::{
     BoundQuery, BoundSelect, BoundValues, CastHead, CastMethod, Clause, CoercionContext, Expr,
-    FromItem, GroupKey, Head, Join, JoinKind, LockMode, NonBlock, OrderKey, OutputColumn, RowLock,
-    RteColumn, RteKind, SelectItem as BoundItem, SetExpr, SetOp, SortKey, UsingColumn, UsingCopy,
+    FromItem, GroupKey, Head, Join, JoinKind, LockMark, LockMode, NonBlock, Numbered, OrderKey,
+    OutputColumn, RowLock, Rte, RteColumn, RteKind, SelectItem as BoundItem, SetExpr, SetOp,
+    SortKey, UsingColumn, UsingCopy,
 };
 use crate::types;
 
@@ -310,7 +311,7 @@ fn output_attno(position: usize) -> Result<u16, BindError> {
 /// sort or group key that is an expression equal to none of them and to no
 /// such key before it: PG17 appends it to the target list. The equalities are
 /// looked for only where the entries and the keys together pass the limit.
-fn check_target_list(body: &SetExpr, order_by: &[SortKey]) -> Result<(), BindError> {
+fn check_target_list(body: &SetExpr, order_by: &[SortKey], table: &[Rte]) -> Result<(), BindError> {
     let (mut body, mut order_by) = (body, order_by);
     while let SetExpr::Query(query) = body {
         (body, order_by) = (&query.body, &query.order_by);
@@ -343,8 +344,8 @@ fn check_target_list(body: &SetExpr, order_by: &[SortKey]) -> Result<(), BindErr
     }
     let mut added: Vec<&Expr> = Vec::new();
     for key in keys {
-        if items.iter().any(|item| item.expr.same_as(key))
-            || added.iter().any(|before| before.same_as(key))
+        if items.iter().any(|item| item.expr.same_as(key, table))
+            || added.iter().any(|before| before.same_as(key, table))
         {
             continue;
         }
@@ -396,7 +397,7 @@ impl Binder<'_> {
         let bound = bound?;
         // After every fault of this query's own, before the query around it
         // goes on (PG17's `free_parsestate`; card C-2m, D-5).
-        check_target_list(&bound.body, &bound.order_by)?;
+        check_target_list(&bound.body, &bound.order_by, &self.rte)?;
         Ok(bound)
     }
 
@@ -667,6 +668,7 @@ impl Binder<'_> {
             }
         };
         for rte in targets {
+            self.mark_lock(rte, mode, nonblock, false);
             self.lock_input(rte, locks, mode, nonblock, lock)?;
         }
         Ok(())
@@ -766,6 +768,8 @@ impl Binder<'_> {
                         key: OrderKey::Expr(bound),
                         desc: is_desc(item),
                         nulls_first: item.options.nulls_first,
+                        output: None,
+                        numbered: Numbered::default(),
                     });
                 }
             }
@@ -793,6 +797,8 @@ impl Binder<'_> {
             key: OrderKey::Expr(expr),
             desc: is_desc(item),
             nulls_first: item.options.nulls_first,
+            output: usize::try_from(position - 1).ok(),
+            numbered: Numbered::default(),
         })
     }
 
@@ -915,6 +921,50 @@ impl Binder<'_> {
             .collect()
     }
 
+    /// Mark the entry `rte` as locked by its query, for the comparison of two subqueries
+    /// (card C-2s, D-9): a relation or a FROM subquery, with the strongest lock asked
+    /// for so far (PG17 `applyLockingClause`). `pushed`: from a level above.
+    fn mark_lock(&mut self, rte: usize, mode: LockMode, nonblock: Option<NonBlock>, pushed: bool) {
+        let strength = |mode: LockMode| match mode {
+            LockMode::KeyShare => 0,
+            LockMode::Share => 1,
+            LockMode::NoKeyUpdate => 2,
+            LockMode::Update => 3,
+        };
+        let wait = |nonblock: Option<NonBlock>| match nonblock {
+            None => 0,
+            Some(NonBlock::SkipLocked) => 1,
+            Some(NonBlock::Nowait) => 2,
+        };
+        let entry = &mut self.rte[rte];
+        if !matches!(
+            entry.kind,
+            RteKind::Relation { .. } | RteKind::Subquery { .. }
+        ) {
+            return;
+        }
+        match &mut entry.written.lock {
+            Some(mark) => {
+                if strength(mode) > strength(mark.mode) {
+                    mark.mode = mode;
+                }
+                if wait(nonblock) > wait(mark.nonblock) {
+                    mark.nonblock = nonblock;
+                }
+                mark.pushed &= pushed;
+            }
+            none => {
+                *none = Some(LockMark {
+                    mode,
+                    nonblock,
+                    pushed,
+                    place: self.lock_marks,
+                });
+                self.lock_marks += 1;
+            }
+        }
+    }
+
     /// Lock one input of a query level for a row-locking clause (§4): a
     /// relation takes the lock; a FROM subquery has it pushed down; a VALUES
     /// list locks nothing, named by OF or reached without it.
@@ -972,6 +1022,7 @@ impl Binder<'_> {
     ) -> Result<(), BindError> {
         Self::check_lock(&subquery.body, lock, false)?;
         for input in self.level_inputs(&subquery.body) {
+            self.mark_lock(input, mode, nonblock, true);
             self.lock_input(input, &mut subquery.locks, mode, nonblock, lock)?;
         }
         Ok(())
@@ -1018,7 +1069,7 @@ impl Binder<'_> {
                     // checked before the next is bound (card C-2m, D-5); a
                     // whole body's is, once its query is bound.
                     if !steps.is_empty() {
-                        check_target_list(&bound, &[])?;
+                        check_target_list(&bound, &[], &self.rte)?;
                     }
                     break bound;
                 }
@@ -1051,7 +1102,7 @@ impl Binder<'_> {
                 }
             };
             let mut right = self.bind_set_leaf(right, None)?;
-            check_target_list(&right, &[])?;
+            check_target_list(&right, &[], &self.rte)?;
             let left_types: Vec<PgType> = set_outputs(&first).iter().map(|o| o.r#type).collect();
             let right_types: Vec<PgType> = set_outputs(&right).iter().map(|o| o.r#type).collect();
             if left_types.len() != right_types.len() {
@@ -1282,6 +1333,8 @@ impl Binder<'_> {
                     key,
                     desc: is_desc(item),
                     nulls_first: item.options.nulls_first,
+                    output: None,
+                    numbered: Numbered::default(),
                 });
             }
         }
@@ -1323,7 +1376,9 @@ impl Binder<'_> {
         if distinct {
             for key in &order_by {
                 if let OrderKey::Expr(key) = &key.key
-                    && !select_list.iter().any(|entry| entry.expr.same_as(key))
+                    && !select_list
+                        .iter()
+                        .any(|entry| entry.expr.same_as(key, &self.rte))
                 {
                     return Err(BindError::DistinctOrderBy);
                 }
@@ -1399,6 +1454,7 @@ impl Binder<'_> {
         Ok(BoundSelect {
             from,
             where_clause,
+            group_numbers: vec![Numbered::default(); group_by.len()],
             group_by,
             group_columns,
             having,
@@ -1513,7 +1569,10 @@ impl Binder<'_> {
         if !key.ty.is_unknown() {
             return Ok(key);
         }
-        if let Some(place) = select_list.iter().position(|item| item.expr.same_as(&key)) {
+        if let Some(place) = select_list
+            .iter()
+            .position(|item| item.expr.same_as(&key, &self.rte))
+        {
             self.resolve_item(place, select_list, outputs)?;
         }
         self.unknown_to_text(key)
@@ -2025,6 +2084,7 @@ impl Binder<'_> {
             None,
             columns,
         );
+        self.rte[rte].written.natural = matches!(constraint, JoinConstraint::Natural);
         for merged in &mut self.merges[first_merge..] {
             merged.join = rte;
         }
@@ -2518,6 +2578,7 @@ impl Binder<'_> {
             name: relation_name.clone(),
         };
         let rte = self.add_rte(kind, Some(exposed.clone()), columns);
+        self.rte[rte].written.aliased = alias.is_some();
         let item = self.simple_item(
             rte,
             Some(exposed),
@@ -2948,7 +3009,8 @@ impl Binder<'_> {
     /// is the leftmost the expression would have named. A later use of an
     /// operand ([`Head::Operand`]) is the operand again: where its first use
     /// was not walked, a grouping expression holding it, it is walked at the
-    /// later one, once (card C-2m).
+    /// later one, once (card C-2m). The FROM subqueries of the subqueries it meets
+    /// are walked too, after the expression (card C-2s, D-5).
     fn check_ungrouped(
         &mut self,
         expr: &Expr,
@@ -2982,6 +3044,7 @@ impl Binder<'_> {
                 ))
             })
         };
+        let mut entries = Vec::new();
         let mut stack = vec![Task::Node(expr, None)];
         while let Some(task) = stack.pop() {
             let (node, holder) = match &task {
@@ -3049,6 +3112,9 @@ impl Binder<'_> {
                     } else {
                         *holder
                     };
+                    for subquery in &node.subqueries {
+                        crate::statement::push_from_entries(&subquery.query, &mut entries);
+                    }
                     for subquery in node.subqueries.iter().rev() {
                         let mut roots = Vec::new();
                         crate::statement::push_query_roots(&subquery.query, &mut roots);
@@ -3065,6 +3131,32 @@ impl Binder<'_> {
                         stack.push(Task::Part(Box::new(arg.clone())));
                     }
                 }
+            }
+        }
+        // The FROM subqueries of the subqueries met are entries of the range table: the
+        // walk goes on into each, taken out of the table for as long, since the check
+        // needs the binder. Only a subquery in an expression of one recurses, so the
+        // nesting of queries bounds the recursion.
+        while let Some(at) = entries.pop() {
+            match self.rte.get_mut(at).map(|entry| &mut entry.kind) {
+                Some(RteKind::Join { left, right, .. }) => entries.extend([*left, *right]),
+                Some(RteKind::Subquery { query }) => {
+                    let query = std::mem::replace(query, Box::new(empty_query()));
+                    let mut roots = Vec::new();
+                    crate::statement::push_query_roots(&query, &mut roots);
+                    crate::statement::push_from_entries(&query, &mut entries);
+                    let checked = roots.into_iter().try_for_each(|root| {
+                        self.check_ungrouped(root, level, keys, group_columns)
+                    });
+                    // Back in its place before the refusal, if any, is returned.
+                    if let Some(RteKind::Subquery { query: place }) =
+                        self.rte.get_mut(at).map(|entry| &mut entry.kind)
+                    {
+                        *place = query;
+                    }
+                    checked?;
+                }
+                _ => {}
             }
         }
         Ok(())
@@ -3105,7 +3197,8 @@ impl Binder<'_> {
     /// is compared, and is shallow, a node over leaves. A later use of an
     /// operand is read as the operand, as [`Expr::same_as`] reads it, through
     /// the node that holds it: `a_holder` for `a`, and below it the last one
-    /// the pair met (card C-2m).
+    /// the pair met (card C-2m). Two subqueries are compared as `Expr::same_node`
+    /// compares them (card C-2s, D-9), a reference inside one as it stands (C-2k-F7).
     fn grouped_same(
         &mut self,
         a: &Expr,
@@ -3155,8 +3248,10 @@ impl Binder<'_> {
         // later uses of one type are the same node, their operands compared
         // as the first uses.
         let mut stack = vec![(Side::Ref(a), Side::Ref(b), a_holder, None)];
+        // A NOT IN is grouped by the IN it denies, as the operand of a NOT is.
+        let mut denied = a.denies(b, &self.rte);
         while let Some((x, y, x_holder, y_holder)) = stack.pop() {
-            if x.node().same_node(y.node()) {
+            if std::mem::take(&mut denied) || x.node().same_node(y.node(), &self.rte) {
                 // The children pair off, left to right: the first pair met is
                 // pushed last.
                 let (x_holder, y_holder) = (x.holder(x_holder), y.holder(y_holder));

@@ -402,10 +402,10 @@ impl Binder<'_> {
                 ..
             } = &mut part
             {
-                *subquery = Some(Box::new(self.bind_subquery(query)?));
+                *subquery = Some(Box::new(self.bind_subquery(query, clause)?));
             }
             if let Spine::InSubquery { query, bound, .. } = &mut part {
-                *bound = Some(Box::new(self.bind_subquery(query)?));
+                *bound = Some(Box::new(self.bind_subquery(query, clause)?));
             }
             chain.push(part);
             current = tail;
@@ -831,7 +831,7 @@ impl Binder<'_> {
                 ..
             } => self.bind_case(operand, conditions, else_result, clause),
             AExpr::Exists { subquery, negated } => {
-                let bound = self.bind_subquery(subquery)?;
+                let bound = self.bind_subquery(subquery, clause)?;
                 let head = Head::Exists { negated: *negated };
                 Ok(Expr::node(
                     PgType::bare(types::BOOL),
@@ -841,7 +841,7 @@ impl Binder<'_> {
                 ))
             }
             AExpr::Subquery(query) => {
-                let bound = self.bind_subquery(query)?;
+                let bound = self.bind_subquery(query, clause)?;
                 if bound.outputs.len() != 1 {
                     return Err(BindError::SubqueryNotScalar);
                 }
@@ -1207,7 +1207,7 @@ impl Binder<'_> {
                     Some(left) => left,
                     None => self.determined(later_use(&operand)),
                 };
-                comparisons.push(self.operator("=", vec![left, element])?);
+                comparisons.push(self.list_operator(left, element, negated)?);
             }
             // The one comparison PG17 makes of these gave the parameter its type.
             operand = self.determined(operand);
@@ -1219,7 +1219,7 @@ impl Binder<'_> {
         // here gives a parameter: `$1 IN (a, c)` is the 42P08 of two types.
         for (_, element) in others {
             let left = held.take().unwrap_or_else(|| later_use(&operand));
-            comparisons.push(self.operator("=", vec![left, element])?);
+            comparisons.push(self.list_operator(left, element, negated)?);
         }
         let bool = PgType::bare(types::BOOL);
         let or = Expr::node(bool, Head::Or, comparisons, Vec::new());
@@ -1228,6 +1228,24 @@ impl Binder<'_> {
         } else {
             Ok(or)
         }
+    }
+
+    /// One comparison of an IN list. A NOT IN whose operands have no `=` is refused
+    /// naming `<>`, the operator PG17 looks for (card C-2s, D-6).
+    fn list_operator(
+        &mut self,
+        left: Expr,
+        element: Expr,
+        negated: bool,
+    ) -> Result<Expr, BindError> {
+        let inputs = [left.ty.oid, element.ty.oid];
+        let found = self.operator("=", vec![left, element]);
+        if negated
+            && let Err(BindError::OperatorNotFound(_) | BindError::OperatorNotUnique(_)) = &found
+        {
+            resolve_operator(self, "<>", &inputs)?;
+        }
+        found
     }
 
     /// The level whose columns are the current query's own, for D-6's question
@@ -1242,16 +1260,33 @@ impl Binder<'_> {
         }
     }
 
-    /// Bind a subquery of an expression: its own levels above the current ones.
+    /// Bind a subquery of an expression of `clause`: its own levels above the current
+    /// ones. The level the clause is of keeps the clause's place, for an aggregate
+    /// written in the subquery that belongs to it (card C-2s, D-1). A VALUES list,
+    /// and the LIMIT or OFFSET of a set operation, open no level of their own, so
+    /// the level here is another clause's, whose place it holds already; that of
+    /// any other LIMIT or OFFSET holds the place `bind_count` wrote (card C-2p, D-3).
     pub(crate) fn bind_subquery(
         &mut self,
         query: &sqlparser::ast::Query,
+        clause: Clause,
     ) -> Result<Subquery, BindError> {
+        self.keep_place(clause);
         let bound = self.bind_query(query)?;
         Ok(Subquery {
             outputs: bound.outputs.clone(),
             query: Box::new(bound),
         })
+    }
+
+    /// Keep the place of `clause` on the level it is of, before a query written in it binds.
+    fn keep_place(&mut self, clause: Clause) {
+        let level = self.column_level();
+        if !opens_no_level(clause)
+            && let Some(level) = self.levels.get_mut(level)
+        {
+            level.place = Self::aggregate_place(clause);
+        }
     }
 
     /// CASE (§3.6): the results take one type, ELSE first. In PG17's order
@@ -1441,6 +1476,7 @@ impl Binder<'_> {
         // naming VALUES, as PG17's `transformValuesClause` refuses it (card
         // C-2f, NIT-7).
         let clause = if keyword == Some("values") {
+            self.keep_place(clause);
             Clause::Values
         } else {
             clause
@@ -1515,29 +1551,6 @@ impl Binder<'_> {
                 };
                 let args = bound;
                 if resolved.aggregate {
-                    // An aggregate in the ORDER BY expression of a body that is not one
-                    // SELECT (card C-2e, follow-up C-2d-F3) is bound without being placed
-                    // in a level, before §2.6's placement and wherever in the expression
-                    // it is written, and is remembered: the expression is bound to its
-                    // end, so that a fault of its own is reported first, and
-                    // `bind_output_order` then fails the item with the body's refusal.
-                    // A subquery of the expression binds without the refusal (`bind_query`
-                    // clears it), so its aggregate is its own. The arguments are bound
-                    // once: an aggregate in their own nodes is nested, 42803, before
-                    // the body's refusal (card C-2f, D-9 (d); card C-2i, D-5).
-                    if self.order_refusal.is_some() {
-                        if args.iter().any(holds_aggregate) {
-                            return Err(BindError::NestedAggregate);
-                        }
-                        if let Some(refusal) = self.order_refusal.as_mut() {
-                            refusal.met = true;
-                        }
-                        return self.finish_call(resolved, head, args);
-                    }
-                    let place = Self::aggregate_place(clause).map(str::to_owned);
-                    if let Some(place) = place {
-                        return Err(BindError::AggregateNotAllowed(place));
-                    }
                     // §2.6: the aggregate belongs to the innermost level among those of
                     // the column references in its arguments that are at or outside the
                     // level it is written in, and to the written level when there is
@@ -1551,15 +1564,13 @@ impl Binder<'_> {
                     // outer one, places the aggregate at that level; card C-2f, D-11;
                     // card C-2i, D-6 and its rework R1).
                     let written = self.level();
-                    let (columns, nested) = argument_levels(&args, &self.rte[first_rte..], written);
-                    let level = columns.max(nested).unwrap_or(written);
-                    // With no query level open there is no level to place the aggregate
-                    // in: the unreachable form, never an index. After the refusal above
-                    // and `find_bare`'s, `find_named`'s and `find_relation`'s no-level
-                    // paths, no statement of the slice reaches it (card C-2e, D-8).
-                    let Some(state) = self.levels.get_mut(level) else {
-                        return Err(BindError::NoStatement(usize::MAX));
+                    // With no level open every query of the arguments is inside them.
+                    let (columns, nested) = if self.levels.is_empty() {
+                        (None, None)
+                    } else {
+                        argument_levels(&args, &self.rte[first_rte..], written)
                     };
+                    let placed = columns.max(nested);
                     // The arguments are bound once; an aggregate in them is found by
                     // the walk above, as nesting (card C-2i, follow-up C-2f-F4). It is
                     // nested, 42803, when it is of a level at or outside the written
@@ -1574,11 +1585,49 @@ impl Binder<'_> {
                     if nested.is_some_and(|nested| columns.is_none_or(|level| level <= nested)) {
                         return Err(BindError::NestedAggregate);
                     }
-                    // An aggregate of a query in a subquery of that query's own
-                    // OFFSET or LIMIT (card C-2p, D-3).
-                    if let Some(place) = state.place {
+                    // An aggregate in the ORDER BY expression of a body that is not one
+                    // SELECT (card C-2e, follow-up C-2d-F3) is bound without being placed
+                    // in a level, before §2.6's placement and wherever in the expression
+                    // it is written, and is remembered: the expression is bound to its
+                    // end, so that a fault of its own is reported first, and
+                    // `bind_output_order` then fails the item with the body's refusal.
+                    // A subquery of the expression binds without the refusal (`bind_query`
+                    // clears it), so its aggregate is its own. The arguments are bound
+                    // once: an aggregate in their own nodes is nested, 42803, before
+                    // the body's refusal (card C-2f, D-9 (d); card C-2i, D-5).
+                    // One that belongs to a query around this one, or stands in a
+                    // `(VALUES (x))` of the expression, is judged below as any other,
+                    // and is not nested in one of the body's (card C-2s, D-3).
+                    if self.order_refusal.is_some()
+                        && !opens_no_level(clause)
+                        && placed.is_none_or(|level| level == written)
+                    {
+                        if let Some(refusal) = self.order_refusal.as_mut() {
+                            refusal.met = true;
+                        }
+                        return self.finish_call(resolved, head, args);
+                    }
+                    // Then its place: the clause of the query it belongs to, which is
+                    // the clause it is written in only where that query is this one
+                    // (PG17 `check_agglevels_and_constraints` reads the clause off the
+                    // parse state of the aggregate's own level; card C-2s, D-1, D-2).
+                    let place = match placed {
+                        Some(level) if level < self.column_level() || opens_no_level(clause) => {
+                            self.levels.get(level).and_then(|level| level.place)
+                        }
+                        _ => Self::aggregate_place(clause),
+                    };
+                    if let Some(place) = place {
                         return Err(BindError::AggregateNotAllowed(place.to_owned()));
                     }
+                    let level = placed.unwrap_or(written);
+                    // With no query level open there is no level to place the aggregate
+                    // in: the unreachable form, never an index. After the refusal above
+                    // and `find_bare`'s, `find_named`'s and `find_relation`'s no-level
+                    // paths, no statement of the slice reaches it (card C-2e, D-8).
+                    let Some(state) = self.levels.get_mut(level) else {
+                        return Err(BindError::NoStatement(usize::MAX));
+                    };
                     state.has_aggregate = true;
                     let head = FuncHead { level, ..head };
                     return self.finish_call(resolved, head, args);
@@ -1630,6 +1679,14 @@ impl Binder<'_> {
         let ty = coerce::check_result_type(resolved.result, &resolved.function.name)?;
         Ok(Expr::node(ty, Head::Func(head), coerced, Vec::new()))
     }
+}
+
+/// Whether an expression of `clause` may be bound with no level of its own query
+/// open. The innermost level is then that of a query around it; where one is open
+/// all the same, for a LIMIT or OFFSET (card C-2p, D-2), it holds the clause's place.
+/// Either way the place is the level's to say (card C-2s, D-1).
+fn opens_no_level(clause: Clause) -> bool {
+    matches!(clause, Clause::Values | Clause::Limit | Clause::Offset)
 }
 
 /// The levels an aggregate's arguments place it at (§2.6; card C-2i, D-6 and
@@ -1686,26 +1743,6 @@ pub(crate) fn argument_levels(
         }
     }
     (columns, aggregates)
-}
-
-/// Whether an expression's own nodes hold an aggregate call (§2.6): parent
-/// before children, by iteration over one stack (B6), the expressions of the
-/// subqueries at or below the expression aside. The ORDER BY expression of a
-/// body that is not one SELECT is bound under a refusal its subqueries bind
-/// without, so an aggregate of theirs is its own; one of the expression's own
-/// nodes, above or below another, is nested there, 42803, before the body's
-/// refusal (card C-2f, D-9 (d)).
-fn holds_aggregate(expr: &Expr) -> bool {
-    let mut stack = vec![expr];
-    while let Some(node) = stack.pop() {
-        if let Head::Func(call) = &node.head
-            && call.aggregate
-        {
-            return true;
-        }
-        stack.extend(node.args.iter().rev());
-    }
-    false
 }
 
 /// An output column's name and how firmly it is the expression's (§2.5,

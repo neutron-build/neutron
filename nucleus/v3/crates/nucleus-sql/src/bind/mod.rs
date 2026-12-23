@@ -33,7 +33,7 @@ use crate::catalog::{Catalog, PgType, SchemaId, TypeRow};
 use crate::error::{BindError, Notice};
 use crate::statement::{
     BoundQuery, BoundStatement, Clause, ConflictAction, Expr, FromItem, GroupKey, Head, OrderKey,
-    OutputColumn, Rte, RteColumn, RteKind, SetExpr,
+    OutputColumn, Rte, RteColumn, RteKind, SetExpr, Written,
 };
 use crate::types;
 
@@ -192,9 +192,11 @@ pub(crate) struct Level {
     /// relation's. So are the columns of a VALUES list whose OFFSET and LIMIT are
     /// bound (card C-2p, D-2). Empty for every other level.
     pub outputs: Vec<OutputColumn>,
-    /// The clause an aggregate that belongs to this level is refused in, 42803:
-    /// OFFSET, then LIMIT, while the counts of the level's own query are bound
-    /// (card C-2p, D-3). `None` at every other time.
+    /// The clause an aggregate that belongs to this level is refused in, 42803, as
+    /// §2.6 names it: that of the last subquery bound in a clause of this level,
+    /// `None` where the clause may hold one, since an aggregate written in the
+    /// subquery may belong here (card C-2s, D-1); and OFFSET, then LIMIT, while the
+    /// counts of the level's own query are bound (card C-2p, D-3).
     pub place: Option<&'static str>,
 }
 
@@ -279,6 +281,9 @@ pub(crate) struct Binder<'a> {
     /// it is that SELECT's, and `bind_query_inner` takes it there, after every
     /// body, to open it again for OFFSET and LIMIT.
     pub(crate) closed_level: Option<Level>,
+    /// How many entries a row-locking clause has marked (`Binder::mark_lock`; card
+    /// C-2s, D-9).
+    pub(crate) lock_marks: usize,
 }
 
 /// What the binder carries while the ORDER BY expression of a body that is
@@ -340,6 +345,7 @@ pub fn bind(statement: &Statement, input: &BindInput<'_>) -> Result<BoundStateme
         order_refusal: None,
         insert_target: None,
         closed_level: None,
+        lock_marks: 0,
     };
     let cat = binder.cat;
     let mut bound = binder.bind_statement(statement)?;
@@ -424,6 +430,7 @@ impl<'a> Binder<'a> {
             exposed,
             columns,
             level,
+            written: Written::default(),
         });
         self.rte.len() - 1
     }

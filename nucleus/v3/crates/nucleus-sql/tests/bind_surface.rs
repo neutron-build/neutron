@@ -60,6 +60,11 @@
 //!
 //! Card C-2p: `t_limit_options`, the row-limit options and the words of the locking
 //! clauses, and `t_limit_scope`, what a LIMIT or OFFSET count reads.
+//!
+//! Card C-2s: `t_aggregate_place`, every clause crossed with every clause of a subquery
+//! in it and each kind of aggregate argument, and `t_aggregate_level`, what follows from
+//! the query an aggregate belongs to; with NOT IN's refusal and its NOT; and
+//! `t_subquery_twice`, which two writings of a subquery are one expression.
 
 // Test code: its helpers may unwrap and panic (PLAN-v3 §6.1).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -5604,4 +5609,875 @@ fn t_join_grouping() {
         let error = support::bind(&c, "postgres", DEFAULT_PATH, sql).unwrap_err();
         assert_eq!(support::parts(&error).0, code, "{sql}");
     }
+}
+
+/// Where a clause stands to an aggregate of its own query.
+#[derive(Clone, Copy, PartialEq)]
+enum Place {
+    /// The aggregate may stand there.
+    Free,
+    /// It may not, and the clause's name says so as it is bound.
+    In(&'static str),
+    /// The select item a GROUP BY names: refused at the query's end.
+    Late,
+}
+use Place::{Free, In, Late};
+
+// Each clause an aggregate can stand in: the text with its hole, an integer's `{V}` or a
+// condition's `{B}`; the place; then for OUTER whether a column of `t` may stand beside no
+// aggregate there, for INNER whether the query's own column is seen at the hole.
+const OUTER: &[(&str, Place, bool)] = &[
+    ("SELECT {V} FROM t", Free, true),
+    ("SELECT CASE WHEN {B} THEN 1 END FROM t", Free, true),
+    ("SELECT 1 FROM t HAVING {B}", Free, false),
+    ("SELECT t.b FROM t GROUP BY t.b HAVING {B}", Free, false),
+    ("SELECT t.b, {V} FROM t GROUP BY t.b", Free, false),
+    ("SELECT 1 FROM t ORDER BY {V}", Free, true),
+    ("SELECT DISTINCT {V} FROM t ORDER BY 1", Free, true),
+    ("SELECT 1 UNION ALL SELECT {V} FROM t", Free, true),
+    ("INSERT INTO t (a) SELECT {V} FROM t", Free, true),
+    ("SELECT 1 FROM t WHERE {B}", In("WHERE"), true),
+    (
+        "SELECT 1 UNION SELECT 1 FROM t WHERE {B}",
+        In("WHERE"),
+        true,
+    ),
+    (
+        "INSERT INTO t (a) SELECT 1 FROM t WHERE {B}",
+        In("WHERE"),
+        true,
+    ),
+    ("UPDATE t SET a = 1 WHERE {B}", In("WHERE"), true),
+    ("DELETE FROM t WHERE {B}", In("WHERE"), true),
+    (
+        "INSERT INTO t (a) VALUES (1) ON CONFLICT (a) DO UPDATE SET b = NULL WHERE {B}",
+        In("WHERE"),
+        true,
+    ),
+    (
+        "SELECT 1 FROM t JOIN tv ON {B}",
+        In("JOIN conditions"),
+        true,
+    ),
+    (
+        "SELECT 1 FROM t JOIN (tv JOIN s2.t t2 ON true) ON {B}",
+        In("JOIN conditions"),
+        true,
+    ),
+    (
+        "SELECT 1 FROM u z JOIN (t LEFT JOIN tv ON {B}) ON true",
+        In("JOIN conditions"),
+        true,
+    ),
+    (
+        "UPDATE u SET a = 1 FROM t JOIN tv ON {B}",
+        In("JOIN conditions"),
+        true,
+    ),
+    (
+        "DELETE FROM u USING t JOIN tv ON {B}",
+        In("JOIN conditions"),
+        true,
+    ),
+    ("SELECT 1 FROM t GROUP BY {V}", In("GROUP BY"), true),
+    ("SELECT {V} FROM t GROUP BY 1", Late, true),
+    ("SELECT {V} AS z FROM t GROUP BY z", Late, true),
+    ("SELECT 1 FROM t LIMIT {V}", In("LIMIT"), false),
+    ("SELECT 1 FROM t OFFSET {V}", In("OFFSET"), false),
+    ("UPDATE t SET a = {V}", In("UPDATE"), true),
+    ("UPDATE t SET a = {V} FROM tv", In("UPDATE"), true),
+    (
+        "INSERT INTO t (a) VALUES (1) ON CONFLICT (a) DO UPDATE SET a = {V}",
+        In("UPDATE"),
+        true,
+    ),
+    (
+        "INSERT INTO t (a) VALUES (1) RETURNING {V}",
+        In("RETURNING"),
+        true,
+    ),
+    ("UPDATE t SET a = 1 RETURNING {V}", In("RETURNING"), true),
+    ("DELETE FROM t RETURNING {V}", In("RETURNING"), true),
+];
+const INNER: &[(&str, Place, bool)] = &[
+    ("SELECT {V} FROM {T}", Free, true),
+    ("SELECT {V}", Free, false),
+    ("SELECT 1 FROM {T} HAVING {B}", Free, true),
+    ("SELECT {V} FROM {T} GROUP BY {C}", Free, true),
+    ("SELECT {C} FROM {T} GROUP BY {C} HAVING {B}", Free, true),
+    ("SELECT 1 FROM {T} ORDER BY {V}", Free, true),
+    ("SELECT DISTINCT {V} FROM {T}", Free, true),
+    ("SELECT 1 UNION ALL SELECT {V} FROM {T}", Free, true),
+    ("SELECT 1 FROM {T}, (SELECT {V}) s", Free, false),
+    ("SELECT 1 FROM {T} WHERE {B}", In("WHERE"), true),
+    (
+        "SELECT 1 FROM {T} JOIN tv {O} ON {B}",
+        In("JOIN conditions"),
+        true,
+    ),
+    ("SELECT 1 FROM {T} GROUP BY {V}", In("GROUP BY"), true),
+    ("SELECT {V} FROM {T} GROUP BY 1", Late, true),
+    ("SELECT 1 FROM {T} LIMIT {V}", In("LIMIT"), true),
+    ("SELECT 1 FROM {T} OFFSET {V}", In("OFFSET"), true),
+    ("SELECT 1 FROM (VALUES ({V})) s", In("VALUES"), false),
+    ("SELECT 1 UNION SELECT 1 LIMIT {V}", In("LIMIT"), false),
+    ("SELECT 1 UNION SELECT 1 OFFSET {V}", In("OFFSET"), false),
+];
+const ARGUMENTS: &[(&str, &[usize], &[usize], bool)] = &[
+    ("count(*)", &[], &[1], false),
+    ("sum(1)", &[], &[1], false),
+    ("sum(t.a)", &[0], &[0], false),
+    ("sum(u.a)", &[1], &[1], false),
+    ("sum(t.a + u.a)", &[0, 1], &[1], false),
+    ("sum((SELECT t.a + u.a))", &[0, 1], &[1], false),
+    (
+        "sum((SELECT q.a FROM (SELECT t.a AS a) q))",
+        &[0],
+        &[0],
+        false,
+    ),
+    ("sum(count(t.a))", &[0], &[0], true),
+    ("sum(t.a + count(u.a))", &[0, 1], &[1], true),
+    ("sum(u.a + count(t.a))", &[0, 1], &[0, 1], false),
+    ("sum((SELECT count(t.a) FROM u q))", &[0], &[0], true),
+    ("sum((SELECT count(q.a) FROM u q))", &[], &[1], false),
+];
+const DEEP_ARGUMENTS: &[(&str, &[usize], &[usize], bool)] = &[
+    ("count(*)", &[], &[2], false),
+    ("sum(t.a)", &[0], &[0], false),
+    ("sum(u.a)", &[1], &[1], false),
+    ("sum(w.i)", &[2], &[2], false),
+    ("sum(w.i + count(t.a))", &[0, 2], &[0, 2], false),
+];
+
+/// The refusal 17.11 gives an argument's aggregates, `None` where it runs: `places` are the
+/// clauses' from the outermost query in, `of` the query of each aggregate, inner first.
+fn refusal(places: &[Place], of: &[usize], nested: bool) -> Option<String> {
+    let not_in = |place: &str| format!("aggregate functions are not allowed in {place}");
+    for &query in of {
+        if let In(place) = places[query] {
+            return Some(not_in(place));
+        }
+    }
+    if nested {
+        return Some("aggregate function calls cannot be nested".to_owned());
+    }
+    (0..places.len())
+        .any(|query| places[query] == Late && of.contains(&query))
+        .then(|| not_in("GROUP BY"))
+}
+
+/// `t_aggregate_place` (card C-2s): an aggregate is judged by the clause of the query it
+/// belongs to. Every clause crossed with every clause of a subquery in it and with each kind
+/// of argument, and three queries deep; the rule agrees with 17.11 on each statement
+/// (`C-2s-probes/rule.py`).
+#[test]
+fn t_aggregate_place() {
+    let c = MemCatalog::new();
+    let fill = |form: &str, hole: &str| {
+        form.replace("{V}", hole)
+            .replace("{B}", &format!("{hole} = 1"))
+    };
+    let inner = |form: &str, table: &str, column: &str, other: &str| {
+        form.replace("{T}", table)
+            .replace("{C}", column)
+            .replace("{O}", other)
+    };
+    let check = |sql: &str, expected: Option<String>| {
+        let found = support::bind(&c, "postgres", DEFAULT_PATH, sql)
+            .err()
+            .map(|error| support::parts(&error));
+        match (found, expected) {
+            (None, None) => {}
+            (Some((code, message, _, _)), Some(expected)) => {
+                assert_eq!((code.as_str(), message), ("42803", expected), "{sql}");
+            }
+            (found, expected) => panic!("{sql}: {found:?}, 17.11 {expected:?}"),
+        }
+    };
+    let (mut two, mut three) = (0, 0);
+    for (outer, outer_place, bare) in OUTER {
+        for (middle, middle_place, seen) in INNER {
+            let middle = inner(middle, "u", "u.a", "o1");
+            for (argument, reads, of, nested) in ARGUMENTS {
+                let expected = refusal(&[*outer_place, *middle_place], of, *nested);
+                let beside = reads.contains(&0) && !of.contains(&0);
+                if (reads.contains(&1) && !seen) || (beside && !bare && expected.is_none()) {
+                    continue;
+                }
+                let sql = fill(outer, &format!("({})", fill(&middle, argument)));
+                check(&sql, expected);
+                two += 1;
+            }
+        }
+    }
+    for at in [0, 2, 13, 15, 20, 25, 30] {
+        let (outer, outer_place, _) = OUTER[at];
+        for (middle, middle_place, middle_seen) in INNER {
+            let middle = inner(middle, "u", "u.a", "o1");
+            for (deep, deep_place, deep_seen) in INNER {
+                let deep = inner(deep, "tv w", "w.i", "o2");
+                for (argument, reads, of, nested) in DEEP_ARGUMENTS {
+                    if (reads.contains(&1) && !middle_seen) || (reads.contains(&2) && !deep_seen) {
+                        continue;
+                    }
+                    let hole = fill(&middle, &format!("({})", fill(&deep, argument)));
+                    let places = [outer_place, *middle_place, *deep_place];
+                    check(
+                        &fill(outer, &format!("({hole})")),
+                        refusal(&places, of, *nested),
+                    );
+                    three += 1;
+                }
+            }
+        }
+    }
+    assert_eq!((two, three), (5_851, 9_450));
+}
+
+/// `t_aggregate_level` (card C-2s): what follows from the level an aggregate belongs to,
+/// on 17.11's answers (`C-2s-probes/out/rows.out`).
+#[test]
+fn t_aggregate_level() {
+    let c = MemCatalog::new();
+    // The aggregate groups the query it belongs to, not the one it is written in.
+    let sql = "SELECT (SELECT 1 FROM u WHERE count(t.a) = 1) FROM t";
+    let statement = support::bind(&c, "postgres", DEFAULT_PATH, sql).unwrap();
+    let outer = one_select(&statement);
+    assert!(outer.has_aggregate);
+    let subquery = &outer.select_list[0].expr.subqueries[0].query;
+    let nucleus_sql::SetExpr::Select(inner) = &subquery.body else {
+        panic!("one SELECT");
+    };
+    assert!(!inner.has_aggregate);
+    let mut levels = Vec::new();
+    inner
+        .where_clause
+        .as_ref()
+        .unwrap()
+        .for_each(&mut |node| match &node.head {
+            nucleus_sql::Head::Func(call) if call.aggregate => levels.push(call.level),
+            _ => {}
+        });
+    assert_eq!(levels, [outer.level]);
+    // The grouping check reads a FROM subquery inside a subquery, and leaves it whole.
+    let sql = "SELECT count(*), (SELECT 1 FROM (SELECT u.d FROM u) s) FROM t";
+    let statement = support::bind(&c, "postgres", DEFAULT_PATH, sql).unwrap();
+    let widths: Vec<usize> = statement
+        .range_table
+        .iter()
+        .filter_map(|entry| match &entry.kind {
+            nucleus_sql::RteKind::Subquery { query } => Some(query.outputs().len()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(widths, [1]);
+    for sql in [
+        "SELECT t.b, (SELECT 1 FROM u WHERE count(t.a) = 1) FROM t GROUP BY t.b",
+        "SELECT count(*), (SELECT 1 FROM (SELECT t.b) s) FROM t GROUP BY t.b",
+        "SELECT count(*), (SELECT 1 FROM (SELECT count(t.b)) s) FROM t",
+        "SELECT (SELECT count(*) FROM (SELECT t.b) s) FROM t",
+        "SELECT (SELECT 1 FROM (VALUES (1) ORDER BY sum(t.a)) s) FROM t",
+        "SELECT (SELECT 1 FROM tv WHERE count(a) = 1) FROM t JOIN u USING (a)",
+        "SELECT (SELECT 1 WHERE t.a = (SELECT 1)), (SELECT max(t.a)) FROM t GROUP BY t.a",
+        "SELECT (SELECT max(t.a)) FROM t JOIN u ON (SELECT true)",
+        "SELECT 1 FROM t WHERE a = (SELECT 1) HAVING (SELECT max(t.a)) = 1 ORDER BY (SELECT max(t.a))",
+    ] {
+        support::bind(&c, "postgres", DEFAULT_PATH, sql).expect(sql);
+    }
+    let not_in = |place: &str| {
+        (
+            "42803",
+            format!("aggregate functions are not allowed in {place}"),
+        )
+    };
+    all_fail(
+        &c,
+        not_in("WHERE"),
+        &[
+            "SELECT 1 FROM t WHERE EXISTS (SELECT count(t.a) FROM u)",
+            "SELECT 1 FROM t WHERE a = ANY (SELECT max(t.a) FROM u)",
+            "SELECT 1 FROM t WHERE a IN (SELECT max(t.a) FROM u)",
+            "SELECT 1 FROM t WHERE a = 1 AND CASE WHEN EXISTS (SELECT max(t.a) FROM u) THEN true END",
+            "SELECT 1 FROM t WHERE a = (SELECT 1) AND a = (SELECT max(t.a))",
+            "SELECT 1 FROM t JOIN u USING (a) WHERE (SELECT count(t.a)) = 1",
+            "SELECT 1 FROM t WHERE 1 = (SELECT 1 FROM u WHERE EXISTS (SELECT 1 FROM tv WHERE count(u.a) = 1))",
+            "SELECT 1 FROM t WHERE EXISTS (SELECT 1 FROM (VALUES (1) ORDER BY sum(t.a)) s)",
+            "DELETE FROM t WHERE (SELECT 1 UNION SELECT 1 ORDER BY sum(t.a)) = 1",
+            // The pin's call named VALUES.
+            "DELETE FROM t WHERE (VALUES (sum(t.a))) = 1",
+            "DELETE FROM t WHERE (VALUES (sum(count(t.a)))) = 1",
+            // Before a fault written after the aggregate.
+            "SELECT 1 FROM t WHERE (SELECT zz(sum(t.a)) FROM u) = 1",
+            "SELECT 1 FROM t WHERE (SELECT count(t.a) || t.zz FROM u) = 1",
+        ],
+    );
+    all_fail(
+        &c,
+        not_in("JOIN conditions"),
+        &["SELECT 1 FROM t JOIN u ON (SELECT 1 FROM tv WHERE count(u.a) = 1) = 1"],
+    );
+    all_fail(
+        &c,
+        not_in("VALUES"),
+        &[
+            "SELECT (VALUES (count(*))) FROM t",
+            "SELECT 1 FROM (VALUES (1) ORDER BY (VALUES (sum(1)))) s",
+            "VALUES (sum((SELECT count(q.a) FROM u q)))",
+        ],
+    );
+    // An aggregate of a query around the body is not nested in one of the body's ORDER BY;
+    // one of the ORDER BY's own is, through a subquery too.
+    all_fail(
+        &c,
+        not_in("WHERE"),
+        &["SELECT 1 FROM t WHERE 1 = (SELECT 1 AS x UNION SELECT 1 ORDER BY sum(x + count(t.a)))"],
+    );
+    all_fail(
+        &c,
+        (
+            "42803",
+            "aggregate function calls cannot be nested".to_owned(),
+        ),
+        &[
+            "SELECT (SELECT 1 AS x UNION SELECT 1 ORDER BY sum(x + count(x))) FROM t",
+            "SELECT 1 AS x UNION SELECT 1 ORDER BY sum((SELECT count(x) FROM u))",
+            "VALUES (1) ORDER BY sum((SELECT count(column1) FROM u))",
+        ],
+    );
+    let ungrouped = |column: &str| {
+        (
+            "42803",
+            format!(
+                "column \"{column}\" must appear in the GROUP BY clause or be used in an aggregate function"
+            ),
+        )
+    };
+    all_fail(
+        &c,
+        ungrouped("t.a"),
+        &[
+            "SELECT t.a, (SELECT 1 FROM u WHERE count(t.a) = 1) FROM t",
+            "SELECT a, (SELECT 1 FROM tv WHERE count(a) = 1) FROM t JOIN u USING (a)",
+            "SELECT (SELECT 1 FROM (VALUES (1) ORDER BY sum(t.a) + column1) s), t.a FROM t",
+        ],
+    );
+    // The body's own refusal, and a fault of the argument's own before the place.
+    for (sql, code) in [
+        (
+            "SELECT (SELECT 1 UNION SELECT 1 ORDER BY sum(t.a)) FROM t",
+            "0A000",
+        ),
+        (
+            "SELECT (SELECT 1 AS x UNION SELECT 1 ORDER BY sum(x + count(t.a))) FROM t",
+            "0A000",
+        ),
+        (
+            "SELECT 1 FROM t WHERE (SELECT sum(t.b) FROM u) = 1",
+            "42883",
+        ),
+        (
+            "SELECT 1 FROM t WHERE (SELECT sum(t.zz) FROM u) = 1",
+            "42703",
+        ),
+    ] {
+        let error = support::bind(&c, "postgres", DEFAULT_PATH, sql).unwrap_err();
+        assert_eq!(support::parts(&error).0, code, "{sql}");
+    }
+    // The same refusal with 17.11's other words (C-2k-F7): the SQLSTATE alone is held.
+    for sql in [
+        "SELECT count(*), (SELECT 1 FROM (SELECT t.b) s) FROM t",
+        "SELECT count(*), (SELECT 1 FROM u JOIN (SELECT t.b) s ON true) FROM t",
+        "SELECT count(*), (SELECT 1 FROM (VALUES (t.b)) s) FROM t",
+        "SELECT count(*), (SELECT 1 FROM u UNION SELECT 1 FROM (SELECT t.b) s) FROM t",
+        "SELECT count(*), (SELECT 1 FROM ((SELECT 1 FROM (SELECT t.b) s) LIMIT 1) r) FROM t",
+        "SELECT count(*), (SELECT 1 FROM (SELECT 1 FROM u WHERE EXISTS (SELECT 1 FROM (SELECT t.b) s)) r) FROM t",
+        "SELECT count(*) FROM t HAVING EXISTS (SELECT 1 FROM (SELECT t.b) s)",
+        "SELECT count(*) FROM t ORDER BY (SELECT 1 FROM (SELECT t.b) s)",
+        "SELECT (SELECT 1 FROM (VALUES (sum(t.a) + t.a)) s) FROM t",
+    ] {
+        let error = support::bind(&c, "postgres", DEFAULT_PATH, sql).unwrap_err();
+        assert_eq!(support::parts(&error).0, "42803", "{sql}");
+    }
+    // NOT IN (SELECT …) keeps its NOT (C-2r-F4, G16). The tree is that of NOT over the
+    // IN, with the NOT held by the comparison itself, and is not the IN's.
+    let tree = |sql: &str| support::bind(&c, "postgres", DEFAULT_PATH, sql).expect(sql);
+    let not_in_query = tree("SELECT a NOT IN (SELECT u.a FROM u) FROM t");
+    let mut under_not = tree("SELECT NOT (a IN (SELECT u.a FROM u)) FROM t");
+    let Some(nucleus_sql::BoundQuery {
+        body: nucleus_sql::SetExpr::Select(select),
+        ..
+    }) = &mut under_not.query
+    else {
+        panic!("one SELECT");
+    };
+    let item = &mut select.select_list[0].expr;
+    assert_eq!(item.head, nucleus_sql::Head::Not);
+    let mut comparison = item.args[0].clone();
+    let nucleus_sql::Head::InSubquery { negated, .. } = &mut comparison.head else {
+        panic!("an IN");
+    };
+    assert!(!std::mem::replace(negated, true));
+    *item = comparison;
+    assert_eq!(not_in_query, under_not);
+    assert_ne!(not_in_query, tree("SELECT a IN (SELECT u.a FROM u) FROM t"));
+    // NOT IN's refusal names `<>`, IN's and NOT IN (SELECT …)'s `=` (C-2n-F4).
+    for (sql, operator) in [
+        ("SELECT a NOT IN (true) FROM t", "integer <> boolean"),
+        ("SELECT a NOT IN (1, true) FROM t", "integer <> boolean"),
+        ("SELECT a NOT IN (a, b) FROM t", "integer <> text"),
+        ("SELECT a NOT IN (1.5, b) FROM t", "integer <> text"),
+        ("SELECT a IN (true) FROM t", "integer = boolean"),
+        ("SELECT NOT a IN (true) FROM t", "integer = boolean"),
+        ("SELECT a NOT IN (SELECT true) FROM t", "integer = boolean"),
+    ] {
+        let error = support::bind(&c, "postgres", DEFAULT_PATH, sql).unwrap_err();
+        let (code, message, _, _) = support::parts(&error);
+        let expected = format!("operator does not exist: {operator}");
+        assert_eq!((code.as_str(), message), ("42883", expected), "{sql}");
+    }
+}
+
+/// `t_subquery_twice`: two writings of a subquery are one expression where PG17's
+/// `equal` takes the two queries for one, and two where it does not (card C-2s, D-9).
+/// Every answer is 17.11's recorded one.
+#[test]
+fn t_subquery_twice() {
+    let c = MemCatalog::new();
+    let binds = |sql: &str| {
+        if let Err(error) = support::bind(&c, "postgres", DEFAULT_PATH, sql) {
+            panic!("{sql}: {:?}", support::parts(&error));
+        }
+    };
+    let refused = |sql: &str, code: &str| {
+        let error = support::bind(&c, "postgres", DEFAULT_PATH, sql).expect_err(sql);
+        assert_eq!(support::parts(&error).0, code, "{sql}");
+    };
+    for sql in [
+        // A FROM subquery's column under the key (verdict C-2s, R1).
+        "SELECT (SELECT 1 FROM (SELECT t.b) s) FROM t GROUP BY (SELECT 1 FROM (SELECT t.b) s)",
+        "SELECT count(*), EXISTS (SELECT 1 FROM (SELECT t.b) s) FROM t GROUP BY EXISTS (SELECT 1 FROM (SELECT t.b) s)",
+        "SELECT (SELECT 1 FROM (VALUES (t.a)) s) FROM t GROUP BY (SELECT 1 FROM (VALUES (t.a)) s)",
+        "SELECT count(*) FROM t GROUP BY (SELECT 1 FROM (SELECT t.b) s) HAVING (SELECT 1 FROM (SELECT t.b) s) = 1",
+        "SELECT count(*) FROM t GROUP BY (SELECT 1 FROM (SELECT t.b) s) ORDER BY (SELECT 1 FROM (SELECT t.b) s)",
+        "SELECT (SELECT 1 FROM (SELECT t.b) s), (SELECT 1 FROM (SELECT t.b) s) FROM t GROUP BY 1",
+        "SELECT (SELECT 1 FROM (SELECT t.b) s) + t.a FROM t GROUP BY (SELECT 1 FROM (SELECT t.b) s), t.a",
+        "INSERT INTO u (a) SELECT (SELECT 1 FROM (SELECT t.b) s) FROM t GROUP BY (SELECT 1 FROM (SELECT t.b) s)",
+        "UPDATE u SET a = (SELECT (SELECT 1 FROM (SELECT t.b) s) FROM t GROUP BY (SELECT 1 FROM (SELECT t.b) s))",
+        "DELETE FROM u RETURNING (SELECT (SELECT 1 FROM (SELECT t.b) s) FROM t GROUP BY (SELECT 1 FROM (SELECT t.b) s))",
+        // One level further out, and a key that no FROM subquery is in (C-2s-F5).
+        "SELECT (SELECT (SELECT t.b FROM u) FROM tv GROUP BY (SELECT t.b FROM u)) FROM t",
+        "SELECT (SELECT t.b FROM u) FROM t GROUP BY (SELECT t.b FROM u)",
+        "SELECT DISTINCT (SELECT 1 FROM u) FROM t ORDER BY (SELECT 1 FROM u)",
+        // The IN that a NOT IN denies.
+        "SELECT count(*), t.a NOT IN (SELECT 1 FROM (SELECT t.b) s) FROM t GROUP BY t.a, t.a IN (SELECT 1 FROM (SELECT t.b) s)",
+        "SELECT t.a NOT IN (SELECT a FROM u) FROM t GROUP BY t.a IN (SELECT a FROM u)",
+    ] {
+        binds(sql);
+    }
+    for sql in [
+        "SELECT (SELECT 1 FROM (SELECT t.b) s) FROM t GROUP BY (SELECT 1 FROM (SELECT t.b) r)",
+        "SELECT (SELECT t.b FROM u) FROM t GROUP BY (SELECT t.b FROM tv)",
+        "SELECT t.a IN (SELECT a FROM u) FROM t GROUP BY t.a NOT IN (SELECT a FROM u)",
+        "SELECT t.a NOT IN (SELECT a FROM u) FROM t GROUP BY t.a IN (SELECT a FROM u x)",
+        "SELECT t.a NOT IN (SELECT a FROM u) FROM t GROUP BY t.c IN (SELECT a FROM u)",
+        "SELECT t.a + 1 NOT IN (SELECT a FROM u) FROM t GROUP BY t.a + 2 IN (SELECT a FROM u)",
+        // A key is no key inside a subquery of the item.
+        "SELECT (SELECT (SELECT t.b FROM u)) FROM t GROUP BY (SELECT t.b FROM u)",
+        "SELECT (SELECT 1 FROM u WHERE (SELECT t.b FROM u) = 'x') FROM t GROUP BY (SELECT t.b FROM u)",
+    ] {
+        refused(sql, "42803");
+    }
+    // Pairs, each asked both ways round: DISTINCT with ORDER BY binds when the two are one.
+    let twice = |a: &str, b: &str| format!("SELECT DISTINCT {a} FROM t ORDER BY {b}");
+    for (a, b) in [
+        // What is spelling only.
+        ("(SELECT 1 FROM u)", "(SELECT 1 FROM public.u)"),
+        ("(SELECT 1 FROM u x)", "((SELECT 1 FROM u AS x))"),
+        ("(SELECT a FROM u)", "(SELECT u.a AS a FROM u)"),
+        (
+            "(SELECT 1 FROM (SELECT * FROM u) s)",
+            "(SELECT 1 FROM (SELECT a, d FROM u) s)",
+        ),
+        (
+            "(SELECT 1 FROM u JOIN tv ON true JOIN t ON true)",
+            "(SELECT 1 FROM (u INNER JOIN tv ON true) JOIN t ON true)",
+        ),
+        // A key is the output column it is or equals, and is a key once.
+        (
+            "(SELECT a FROM u ORDER BY a)",
+            "(SELECT a FROM u ORDER BY 1 ASC NULLS LAST)",
+        ),
+        (
+            "(SELECT a FROM u ORDER BY 1)",
+            "(SELECT a FROM u ORDER BY u.a, a DESC)",
+        ),
+        (
+            "(SELECT a FROM u ORDER BY d, u.a)",
+            "(SELECT a FROM u ORDER BY d, 1, d)",
+        ),
+        (
+            "(SELECT a FROM u ORDER BY a DESC)",
+            "(SELECT a FROM u ORDER BY a DESC NULLS FIRST)",
+        ),
+        (
+            "(SELECT a FROM u GROUP BY 1)",
+            "(SELECT a FROM u GROUP BY a, u.a)",
+        ),
+        (
+            "EXISTS (VALUES (1, 2) ORDER BY 1)",
+            "EXISTS (VALUES (1, 2) ORDER BY (column1), 1)",
+        ),
+        (
+            "(SELECT c FROM t UNION (SELECT a FROM u ORDER BY 1))",
+            "(SELECT c FROM t UNION (SELECT a FROM u ORDER BY u.a))",
+        ),
+        (
+            "(SELECT a FROM u ORDER BY (SELECT i FROM tv), (SELECT i FROM tv), (SELECT i + 1 FROM tv))",
+            "(SELECT a FROM u ORDER BY (SELECT i FROM tv), (SELECT i + 1 FROM tv), (SELECT i + 1 FROM tv))",
+        ),
+        (
+            "(SELECT a FROM u ORDER BY a, a DESC, d)",
+            "(SELECT a FROM u ORDER BY 1, d, 1 DESC)",
+        ),
+        (
+            "(SELECT c FROM t UNION (SELECT a FROM u ORDER BY u.a, 1))",
+            "(SELECT c FROM t UNION (SELECT a FROM u ORDER BY 1))",
+        ),
+        // An operand read twice, and one written twice.
+        (
+            "(SELECT 1 FROM u WHERE (SELECT i FROM tv) BETWEEN 1 AND 2)",
+            "(SELECT 1 FROM u WHERE (SELECT i FROM tv) >= 1 AND (SELECT i FROM tv) <= 2)",
+        ),
+        // Parentheses that hold no clause of their own.
+        (
+            "EXISTS (SELECT a FROM u UNION SELECT 2 UNION SELECT 3)",
+            "EXISTS (SELECT a FROM u UNION (SELECT 2) UNION SELECT 3)",
+        ),
+        (
+            "(SELECT 1 FROM (SELECT a FROM u UNION SELECT 2 UNION SELECT 3) s)",
+            "(SELECT 1 FROM ((SELECT a FROM u UNION SELECT 2) UNION SELECT 3) s)",
+        ),
+        (
+            "(SELECT 1 FROM (SELECT a FROM u ORDER BY a LIMIT 1) s)",
+            "(SELECT 1 FROM ((SELECT a FROM u ORDER BY a) LIMIT 1) s)",
+        ),
+        // One lock an entry, the strongest asked for.
+        (
+            "(SELECT 1 FROM u FOR UPDATE)",
+            "(SELECT 1 FROM u FOR SHARE FOR UPDATE OF u)",
+        ),
+        (
+            "(SELECT 1 FROM u, tv FOR UPDATE)",
+            "(SELECT 1 FROM u, tv FOR UPDATE OF u FOR UPDATE OF tv)",
+        ),
+        (
+            "(SELECT 1 FROM u FOR UPDATE SKIP LOCKED FOR SHARE NOWAIT)",
+            "(SELECT 1 FROM u FOR UPDATE NOWAIT)",
+        ),
+        (
+            "(SELECT 1 FROM (SELECT a FROM u FOR SHARE) s FOR UPDATE)",
+            "(SELECT 1 FROM (SELECT a FROM u FOR UPDATE) s FOR UPDATE)",
+        ),
+    ] {
+        binds(&twice(a, b));
+        binds(&twice(b, a));
+    }
+    for (a, b) in [
+        // The relation and the names.
+        ("(SELECT 1 FROM u x)", "(SELECT 1 FROM t x)"),
+        ("(SELECT 1 FROM u x)", "(SELECT 1 FROM u y)"),
+        ("(SELECT 1 FROM u)", "(SELECT 1 FROM u u)"),
+        ("(SELECT 1 FROM (SELECT 1))", "(SELECT 1 FROM (SELECT 1) s)"),
+        (
+            "(SELECT 1 FROM (SELECT 1 AS x) s)",
+            "(SELECT 1 FROM (SELECT 1 AS y) s)",
+        ),
+        ("(SELECT 1 AS x FROM u)", "(SELECT 1 AS y FROM u)"),
+        // The joins, and the order of the FROM items.
+        (
+            "(SELECT 1 FROM u JOIN tv ON true)",
+            "(SELECT 1 FROM u LEFT JOIN tv ON true)",
+        ),
+        (
+            "(SELECT 1 FROM u JOIN tv ON true)",
+            "(SELECT 1 FROM u CROSS JOIN tv)",
+        ),
+        (
+            "(SELECT 1 FROM u JOIN tv ON u.a = tv.i)",
+            "(SELECT 1 FROM u JOIN tv ON u.a <> tv.i)",
+        ),
+        (
+            "(SELECT 1 FROM u JOIN tv ON true JOIN t ON true)",
+            "(SELECT 1 FROM u JOIN (tv JOIN t ON true) ON true)",
+        ),
+        (
+            "(SELECT 1 FROM u JOIN t USING (a))",
+            "(SELECT 1 FROM u JOIN t ON u.a = t.a)",
+        ),
+        (
+            "(SELECT 1 FROM u JOIN t USING (a))",
+            "(SELECT 1 FROM u NATURAL JOIN t)",
+        ),
+        (
+            "(SELECT 1 FROM u JOIN u x USING (a, d))",
+            "(SELECT 1 FROM u JOIN u x USING (d, a))",
+        ),
+        ("(SELECT 1 FROM u, tv)", "(SELECT 1 FROM tv, u)"),
+        ("(SELECT 1 FROM u, tv)", "(SELECT 1 FROM u CROSS JOIN tv)"),
+        // The clauses.
+        (
+            "(SELECT 1 FROM u WHERE a = 1)",
+            "(SELECT 1 FROM u WHERE a = 2)",
+        ),
+        ("(SELECT 1 FROM u WHERE true)", "(SELECT 1 FROM u)"),
+        ("(SELECT 1 FROM u)", "(SELECT 2 FROM u)"),
+        ("(SELECT a FROM u)", "(SELECT DISTINCT a FROM u)"),
+        (
+            "(SELECT a FROM u GROUP BY a, d)",
+            "(SELECT a FROM u GROUP BY d, a)",
+        ),
+        (
+            "(SELECT a FROM u GROUP BY a HAVING true)",
+            "(SELECT a FROM u GROUP BY a)",
+        ),
+        ("(SELECT 1 FROM u LIMIT 1)", "(SELECT 1 FROM u LIMIT 2)"),
+        ("(SELECT 1 FROM u LIMIT 1)", "(SELECT 1 FROM u OFFSET 1)"),
+        ("(SELECT 1 FROM u LIMIT ALL)", "(SELECT 1 FROM u)"),
+        (
+            "(SELECT a FROM u ORDER BY a LIMIT 1)",
+            "(SELECT a FROM u ORDER BY a FETCH FIRST 1 ROW WITH TIES)",
+        ),
+        (
+            "(SELECT a FROM u ORDER BY a)",
+            "(SELECT a FROM u ORDER BY a DESC)",
+        ),
+        (
+            "(SELECT a FROM u ORDER BY a)",
+            "(SELECT a FROM u ORDER BY a NULLS FIRST)",
+        ),
+        (
+            "(SELECT a FROM u ORDER BY a)",
+            "(SELECT a FROM u ORDER BY a DESC NULLS LAST)",
+        ),
+        ("(SELECT a FROM u ORDER BY a)", "(SELECT a FROM u)"),
+        (
+            "(SELECT 1 FROM ((SELECT a FROM u ORDER BY a) LIMIT 1) s)",
+            "(SELECT 1 FROM ((SELECT a FROM u ORDER BY d) LIMIT 1) s)",
+        ),
+        // Two output columns of one name and type are two.
+        (
+            "EXISTS (SELECT a, a FROM u ORDER BY 1)",
+            "EXISTS (SELECT a, a FROM u ORDER BY 2)",
+        ),
+        (
+            "EXISTS (SELECT a, a FROM u UNION SELECT 3, 4 ORDER BY 1)",
+            "EXISTS (SELECT a, a FROM u UNION SELECT 3, 4 ORDER BY 2)",
+        ),
+        (
+            "EXISTS (SELECT a, a FROM u ORDER BY u.a, 2)",
+            "EXISTS (SELECT a, a FROM u ORDER BY u.a)",
+        ),
+        (
+            "(SELECT a FROM u ORDER BY 1, d)",
+            "(SELECT a FROM u ORDER BY 1)",
+        ),
+        // The set operation.
+        (
+            "(SELECT a FROM u UNION SELECT 1)",
+            "(SELECT a FROM u UNION ALL SELECT 1)",
+        ),
+        (
+            "(SELECT a FROM u UNION SELECT 1)",
+            "(SELECT a FROM u EXCEPT SELECT 1)",
+        ),
+        (
+            "(SELECT a FROM u UNION SELECT 1 UNION SELECT 2)",
+            "(SELECT a FROM u UNION (SELECT 1 UNION SELECT 2))",
+        ),
+        (
+            "(SELECT a FROM u UNION SELECT 1)",
+            "(SELECT a FROM u UNION (SELECT 1 LIMIT 1))",
+        ),
+        (
+            "(SELECT 1 FROM ((SELECT a FROM u UNION SELECT 1 LIMIT 1) UNION SELECT 2) s)",
+            "(SELECT 1 FROM ((SELECT a FROM u UNION SELECT 1) UNION SELECT 2) s)",
+        ),
+        // The row locks.
+        ("(SELECT 1 FROM u FOR UPDATE)", "(SELECT 1 FROM u)"),
+        (
+            "(SELECT 1 FROM u FOR UPDATE)",
+            "(SELECT 1 FROM u FOR SHARE)",
+        ),
+        (
+            "(SELECT 1 FROM u FOR UPDATE)",
+            "(SELECT 1 FROM u FOR UPDATE NOWAIT)",
+        ),
+        (
+            "(SELECT 1 FROM u, tv FOR UPDATE)",
+            "(SELECT 1 FROM u, tv FOR UPDATE OF tv FOR UPDATE OF u)",
+        ),
+        (
+            "(SELECT 1 FROM (SELECT a FROM u FOR UPDATE) s)",
+            "(SELECT 1 FROM (SELECT a FROM u) s FOR UPDATE)",
+        ),
+        (
+            "(SELECT 1 FROM (SELECT a FROM u FOR UPDATE) s FOR UPDATE)",
+            "(SELECT 1 FROM (SELECT a FROM u) s FOR UPDATE)",
+        ),
+        (
+            "(SELECT 1 FROM (SELECT a FROM u FOR SHARE) s FOR UPDATE)",
+            "(SELECT 1 FROM (SELECT a FROM u) s FOR UPDATE)",
+        ),
+        (
+            "(SELECT 1 FROM (SELECT a FROM u FOR SHARE) s)",
+            "(SELECT 1 FROM (SELECT a FROM u FOR SHARE) s FOR SHARE)",
+        ),
+        // What each clause and list holds, and how many (verdict C-2s, section 3).
+        ("(SELECT 1 FROM u OFFSET 1)", "(SELECT 1 FROM u OFFSET 2)"),
+        (
+            "(SELECT 1 FROM (VALUES (1), (2)) s)",
+            "(SELECT 1 FROM (VALUES (2), (1)) s)",
+        ),
+        (
+            "(SELECT 1 FROM (VALUES (t.a), (1)) s)",
+            "(SELECT 1 FROM (VALUES (t.a), (1), (t.a)) s)",
+        ),
+        (
+            "(SELECT y.a FROM u y JOIN u w ON true UNION SELECT 1)",
+            "(SELECT y.a FROM u w JOIN u y ON true UNION SELECT 1)",
+        ),
+        (
+            "EXISTS (SELECT 1 UNION SELECT 1)",
+            "EXISTS (SELECT 1 UNION SELECT 1 UNION SELECT 1)",
+        ),
+        ("EXISTS (SELECT 1 FROM u)", "EXISTS (SELECT 1 FROM u, t x)"),
+        (
+            "EXISTS (SELECT 1 FROM u)",
+            "EXISTS (SELECT 1 FROM u GROUP BY a)",
+        ),
+        (
+            "(SELECT 1 FROM u ORDER BY count(*))",
+            "(SELECT 1 FROM u ORDER BY count(a))",
+        ),
+        // Over a VALUES list a key by position is no added one.
+        (
+            "EXISTS (VALUES (1), (2) ORDER BY 1, column1 + 1)",
+            "EXISTS (VALUES (1), (2) ORDER BY column1 + 1, 1)",
+        ),
+        // A nested subquery's own difference, in an expression and in FROM.
+        ("(SELECT (SELECT 1 FROM u))", "(SELECT (SELECT 1 FROM u x))"),
+        (
+            "(SELECT 1 FROM (SELECT a FROM u) s)",
+            "(SELECT 1 FROM (SELECT a FROM u WHERE true) s)",
+        ),
+        // The entries: an outer one against an inner one of the same name, one of two
+        // uses of a table, and two that must correspond everywhere in the pair.
+        ("(SELECT t.b FROM t x)", "(SELECT x.b FROM t x)"),
+        (
+            "(SELECT 1 FROM u WHERE t.a = 1)",
+            "(SELECT 1 FROM u WHERE u.a = 1)",
+        ),
+        ("(SELECT x.b FROM t x, t y)", "(SELECT y.b FROM t x, t y)"),
+        (
+            "(SELECT 1 FROM t x, t y WHERE x.a = y.c)",
+            "(SELECT 1 FROM t x, t y WHERE x.a = x.c)",
+        ),
+        (
+            "(SELECT 1 FROM t x, t y WHERE x.a = x.c)",
+            "(SELECT 1 FROM t x, t y WHERE y.a = x.c)",
+        ),
+    ] {
+        binds(&twice(a, a));
+        binds(&twice(b, b));
+        refused(&twice(a, b), "42P10");
+        refused(&twice(b, a), "42P10");
+    }
+    // The outer entry: one of two uses of a table outside both subqueries.
+    let outer = "FROM t x, t y";
+    binds(&format!(
+        "SELECT (SELECT x.b FROM u) {outer} GROUP BY (SELECT x.b FROM u)"
+    ));
+    refused(
+        &format!("SELECT (SELECT x.b FROM u) {outer} GROUP BY (SELECT y.b FROM u)"),
+        "42803",
+    );
+    refused(
+        &format!("SELECT DISTINCT (SELECT x.b FROM u) {outer} ORDER BY (SELECT y.b FROM u)"),
+        "42P10",
+    );
+    // The crate's contract (lib.rs): 16 MiB of stack in a debug build.
+    support::on_stack(16 << 20, twice_deep);
+}
+
+/// The time `t_subquery_twice`'s comparison takes (verdict C-2s, R2): what fails deep
+/// down is not compared again at each level. A comparison that does so ends these in
+/// minutes to years, and this one at once. Depth 21 is the last under the parse step's
+/// nesting limit (§1.3).
+fn twice_deep() {
+    let c = MemCatalog::new();
+    let bind = |sql: &str| support::bind(&c, "postgres", DEFAULT_PATH, sql);
+    let refused = |a: String, b: String| {
+        let error =
+            bind(&format!("SELECT DISTINCT {a} FROM t ORDER BY {b}")).expect_err("two towers");
+        assert_eq!(support::parts(&error).0, "42P10");
+    };
+    let wrap = |level: &str, inner: String, depth: usize| {
+        (0..depth).fold(inner, |inner, _| level.replace("{}", &inner))
+    };
+    for level in ["(SELECT 1 ORDER BY {})", "(SELECT 1 FROM u GROUP BY {})"] {
+        let towers: Vec<String> = (0..16)
+            .map(|i| wrap(level, format!("(SELECT t.a + {i})"), 21))
+            .collect();
+        let (items, keys) = towers.split_at(8);
+        let sql = format!(
+            "SELECT {} FROM t GROUP BY t.a, {}",
+            items.join(", "),
+            keys.join(", ")
+        );
+        assert!(bind(&sql).is_ok(), "{level}");
+    }
+    // Nor are the keys of one level, which are numbered against each other.
+    let level = "(SELECT 1 ORDER BY {}, (SELECT 1 ORDER BY 1 + 1), (SELECT 1 ORDER BY 1 + 2), (SELECT 1 ORDER BY 1 + 3))";
+    let tower = |inner: &str| wrap(level, inner.to_owned(), 20);
+    refused(tower("(SELECT 1)"), tower("(SELECT 2)"));
+    // The same where each level repeats a key that is the level below but for its end.
+    let tower = |inner: &str| {
+        let mut repeated = "(SELECT 1 ORDER BY 2 + 1)".to_owned();
+        let mut tower = inner.to_owned();
+        for i in 0..20 {
+            tower = format!(
+                "(SELECT 1 ORDER BY {}{tower})",
+                format!("{repeated}, ").repeat(4)
+            );
+            repeated = format!("(SELECT 1 ORDER BY {repeated}, 3 + {i})");
+        }
+        tower
+    };
+    refused(tower("(SELECT 1)"), tower("(SELECT 2)"));
+    // The same where each level's output column is the level below but for its end.
+    let tower = |inner: &str| {
+        let mut output = "1".to_owned();
+        let mut tower = inner.to_owned();
+        for i in 0..20 {
+            tower = format!("(SELECT {output} ORDER BY {tower})");
+            output = format!("(SELECT {output} ORDER BY 3 + {i})");
+        }
+        tower
+    };
+    refused(tower("(SELECT 1)"), tower("(SELECT 2)"));
+    // A key's number is found once, not at each pair of an item and a group key: here
+    // each item holds 150 keys that repeat others, which no group key does.
+    let keys: Vec<String> = (0..150).map(|i| format!("a + {i}")).collect();
+    let keys = keys.join(", ");
+    let item = |i: usize| format!("(SELECT 1 FROM u ORDER BY {keys}, {keys}, a + {i})");
+    let key = |i: usize| format!("(SELECT 1 FROM u ORDER BY {keys}, a + {i})");
+    let items: Vec<String> = (200..240).map(item).collect();
+    let group: Vec<String> = (240..280).map(key).collect();
+    let sql = format!(
+        "SELECT {} FROM t GROUP BY {}",
+        items.join(", "),
+        group.join(", ")
+    );
+    assert!(bind(&sql).is_ok(), "repeated keys");
 }
