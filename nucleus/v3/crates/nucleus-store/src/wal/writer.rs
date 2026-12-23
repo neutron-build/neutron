@@ -79,8 +79,9 @@
 //!   [`Writer::write_ready`], [`Writer::sync_ready`] and [`Writer::commit`]
 //!   returns it, also for a frontier already reached: nothing is retried and
 //!   nothing is acked. A call already past its look at the stop may finish
-//!   its step: an append its reservation, a write or a sync its call to the
-//!   `Env`. What it then moves is true, and acks nobody.
+//!   its step: an append that was admitted draws its ts and reserves, a write
+//!   makes its segment and writes, a sync ends its `sync_data`. What such a
+//!   step moves is true, and acks nobody once the stop is set.
 //! - **No lost wake-up.** A waiter reads `epoch` with the state it judged,
 //!   and sleeps only if `epoch` has not moved since. Whatever could end a
 //!   wait, a frontier's move, a stop, and room or a new flight for an
