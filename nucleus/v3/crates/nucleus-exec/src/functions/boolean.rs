@@ -14,8 +14,12 @@ pub const FUNCTIONS: &[Function] = &[
 fn input(call: &mut super::Call<'_>) -> Result<(), Stop> {
     for row in call.rows.iter().map(|row| usize::from(*row)) {
         let text = String::from_utf8_lossy(call.args[0].get_bytes(row)?);
-        let word = text.trim_matches(is_space).to_ascii_lowercase();
-        let starts = |whole: &str, least: usize| word.len() >= least && whole.starts_with(&word);
+        let word = text.trim_matches(is_space);
+        // Compared in place: a copy of the text would be memory that nobody charged.
+        let starts = |whole: &str, least: usize| {
+            let start = whole.get(..word.len());
+            word.len() >= least && start.is_some_and(|start| start.eq_ignore_ascii_case(word))
+        };
         let value = if starts("true", 1) || starts("yes", 1) || starts("on", 2) || word == "1" {
             true
         } else if starts("false", 1) || starts("no", 1) || starts("off", 2) || word == "0" {
