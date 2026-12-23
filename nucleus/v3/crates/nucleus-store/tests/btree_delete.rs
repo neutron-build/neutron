@@ -39,7 +39,11 @@
 //! G6-DUE-LE (`delete_is_due_below_the_quarter_not_at_it`); G7-SAFE-LE
 //! (`delete_keeps_the_parent_below_the_quarter_not_at_it`);
 //! S1-REDIST-L-NO-COPY, REDIST-L-COPY-AFTER-CHANGE
-//! (`left_case_redistribute_after_flip_copy`, card A-4b-B-F2).
+//! (`left_case_redistribute_after_flip_copy`, card A-4b-B-F2);
+//! O6-LEAF-MERGE-LT, O7-LEAF-FIT-GE (`row_i_pack_leaf_at_the_budget`),
+//! O5-FIT-GE, O8-INNER-MERGE-LT (`row_i_pack_inner_at_the_budget`),
+//! G8-NO-SECOND-PIN (`delete_left_case_keeps_the_leaf_pinned`; card
+//! A-4b-C).
 
 mod btree_support;
 mod btree_wb_support;
@@ -52,7 +56,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 
 use btree_support::{
-    Cell, FANOUT, PS, Shape, Steer, TreeFile, build as build_tree, ek, evict_all, invalid,
+    Cell, FANOUT, PS, Shape, Steer, TreeFile, build as build_tree, ek, evict_all, evicted, invalid,
     leak_check, live, pin as pin_tree, pins_on, said, store, store_at_floor as store_tree_at_floor,
     walk,
 };
@@ -2379,4 +2383,199 @@ fn left_case_redistribute_after_flip_copy() {
         );
     }
     leak_check_wb(&pool, &[root]).unwrap();
+}
+
+// ---------------------------------------------- card A-4b-C's tests
+
+/// The leaf pack at the budget's own edge (card A-4b-C, verdict A-4b-F1's
+/// follow-up A-4b-F1-F2; S-STORE §6.5: "If `used(L) + used(R) ≤ F_PACK·U`"
+/// a merge, else "the **longest prefix** that keeps `used(L) ≤ F_PACK·U`").
+/// On a `TreeFile` pool, a fresh store per row: a root (3) over `L`, `n_l`
+/// cells of cost 100 and one of `tail`, and `R`, `n_r` cells of cost 100;
+/// `pack_for_tests` at `L`. The budget, 3444, is read from `page::usable`.
+/// With `tail` 44 a sum lands on the budget: 24 cells and 10 are 3444 and
+/// merge; 24 and 11 move 10 and leave `L` at 3444; 33 and 2 move 1. With
+/// `tail` 45 each sum is one byte over and the outcome is the next one:
+/// 9 moved, 9 moved, and `Full`. Mutants O6-LEAF-MERGE-LT (the merge test
+/// at `<`: 24 and 10 are refused, `Internal`), O7-LEAF-FIT-GE (the fit at
+/// `>=`: 24 and 11 move 9).
+#[test]
+fn row_i_pack_leaf_at_the_budget() -> Result<(), StoreError> {
+    let budget = page::usable(4096) * 85 / 100;
+    assert_eq!(budget, 3444, "F_PACK·U at 4096 bytes");
+    let moved = |moved: usize| PackOutcome::Redistributed { moved };
+    for (n_l, tail, n_r, want, l_after) in [
+        (24usize, 44usize, 10usize, PackOutcome::Merged, budget),
+        (24, 45, 10, moved(9), 3345),
+        (24, 44, 11, moved(10), budget),
+        (24, 45, 11, moved(9), 3345),
+        (33, 44, 2, moved(1), budget),
+        (33, 45, 2, PackOutcome::Full, 3345),
+    ] {
+        let case = format!("{n_l} cells and one of {tail} beside {n_r}");
+        let pool = tree_store()?;
+        let root = build_tree(
+            &pool,
+            &Shape::inner(
+                vec![(side_leaf_plus(0x01, n_l, tail)?, vec![0x02])],
+                side_leaf(0x02, n_r, 100)?,
+            ),
+        )?;
+        assert_eq!(root, 3, "{case}: L, R, then the root");
+        assert_eq!(
+            own_used(&tree_bytes(&pool, 1)?)?,
+            n_l * 100 + tail,
+            "{case}: L before"
+        );
+        let mut all = leaf_of(&tree_cells(&pool, 1)?, "L")?;
+        all.extend(leaf_of(&tree_cells(&pool, 2)?, "R")?);
+        let tree = BTree::at(&pool, root);
+        let out = tree.pack_for_tests(&side_key(0x01, 0)?, 2)?;
+        assert_eq!(out, want, "{case}");
+        // A merge under a root of two children collapses into the root.
+        let at = if want == PackOutcome::Merged { root } else { 1 };
+        assert_eq!(own_used(&tree_bytes(&pool, at)?)?, l_after, "{case}: after");
+        assert_eq!(entries(&tree)?, all, "{case}: every entry, in order");
+        tree.check().map_err(|e| invalid(&e))?;
+        leak_check(&pool, std::slice::from_ref(&tree))?;
+    }
+    Ok(())
+}
+
+/// The inner pack at the budget's own edge (card A-4b-C, verdict A-4b-F1's
+/// follow-up A-4b-F1-F2; S-STORE §6.5 "Inner pages (a rotation through
+/// `P`)": "The fits test is on `P`'s separator"). The tree of
+/// `row_i_pack_inner_unequal_separators`: a root over inner pages `L` (`n_l`
+/// separators of 16 bytes, each cell 30) and `R`, leaves of one cell, `P`'s
+/// separator 16 bytes; `R`'s first separator is `first` bytes and its other
+/// `n_r − 1` are 16. (a) The fit: `n_l` 104, so the sums start at 3150; with
+/// `first` 280 the second child brings `L` to 3444 exactly and `k` is 2;
+/// with 281 it is 1. (b) The merge: `n_l` 100, `n_r` 13, so `L`, `P`'s
+/// separator and `R` are 3000 + 30 + (14 + `first`) + 360; with `first` 40
+/// that is 3444 and the pages merge, and the root takes the merged page's
+/// cells; with 41 it is one over and `R` keeps its last child alone. Mutants
+/// O5-FIT-GE (the fit at `>=`: (a)'s 280 moves 1), O8-INNER-MERGE-LT (the
+/// merge test at `<`: (b)'s 40 redistributes).
+#[test]
+fn row_i_pack_inner_at_the_budget() -> Result<(), StoreError> {
+    let cost = 30usize;
+    let budget = page::usable(4096) * 85 / 100;
+    assert_eq!(budget, 3444, "F_PACK·U at 4096 bytes");
+    let leaf = |j: usize| -> Result<Shape, StoreError> {
+        Ok(Shape::leaf(vec![cell(&leaf_user(j)?, cost)?]))
+    };
+    let moved = |moved: usize| PackOutcome::Redistributed { moved };
+    for (n_l, n_r, first, want, l_after) in [
+        (104usize, 12usize, 280usize, moved(2), budget),
+        (104, 12, 281, moved(1), 3150),
+        (100, 13, 40, PackOutcome::Merged, budget),
+        (100, 13, 41, moved(13), 3415),
+    ] {
+        let case = format!("{n_l} beside {n_r}, the first {first} bytes");
+        let pool = tree_store()?;
+        let mut l_list = Vec::new();
+        for j in 1..=n_l {
+            l_list.push((leaf(j - 1)?, sep_before(j)?));
+        }
+        let mut r_list = Vec::new();
+        for i in 0..n_r {
+            let mut s = sep_before(n_l + 2 + i)?;
+            if i == 0 {
+                s.resize(first, 0x01);
+            }
+            r_list.push((leaf(n_l + 1 + i)?, s));
+        }
+        let lens: Vec<usize> = r_list.iter().map(|(_, s)| s.len()).collect();
+        let root = build_tree(
+            &pool,
+            &Shape::inner(
+                vec![(Shape::inner(l_list, leaf(n_l)?), sep_before(n_l + 1)?)],
+                Shape::inner(r_list, leaf(n_l + n_r + 1)?),
+            ),
+        )?;
+        let Cells::Inner(p_cells, r) = tree_cells(&pool, root)? else {
+            return Err(invalid("the root is a Leaf"));
+        };
+        let l = p_cells[0].0;
+        let (used_l, used_r) = (
+            own_used(&tree_bytes(&pool, l)?)?,
+            own_used(&tree_bytes(&pool, r)?)?,
+        );
+        assert_eq!(
+            (used_l, used_r, p_cells[0].1.len()),
+            (n_l * 30, 14 + first + (n_r - 1) * 30, 16),
+            "{case}: L, R and P's separator before"
+        );
+        if let PackOutcome::Redistributed { moved } = want {
+            assert!(used_l + 30 + used_r > budget, "{case}: no merge");
+            assert_eq!(own_inner_k(used_l, 16, &lens, budget), moved, "{case}");
+        }
+        let tree = BTree::at(&pool, root);
+        let before = entries(&tree)?;
+        assert_eq!(before.len(), n_l + n_r + 2, "{case}: one entry a leaf");
+        let out = tree.pack_for_tests(&cell(&leaf_user(0)?, cost)?.key, 2)?;
+        assert_eq!(out, want, "{case}");
+        let at = if want == PackOutcome::Merged { root } else { l };
+        assert_eq!(own_used(&tree_bytes(&pool, at)?)?, l_after, "{case}: after");
+        assert_eq!(entries(&tree)?, before, "{case}: every entry, in order");
+        tree.check().map_err(|e| invalid(&e))?;
+        leak_check(&pool, std::slice::from_ref(&tree))?;
+    }
+    Ok(())
+}
+
+/// The left case holds the leaf by a second pin while its latch is released
+/// (card A-4b-C, verdict A-4b's follow-up A-4b-F3; S-STORE §6.5: "its left
+/// neighbour if it is the rightmost child"; I-LATCH: left before right, so
+/// the leaf is released and latched again after its neighbour). On a
+/// `TreeFile` pool, a root (3) over two leaves of 10; a delete in leaf 2,
+/// the right-most. A pool hook at leaf 2's first `Unpinned`, which is the
+/// release, reads the leaf's pins and tries to evict it. Pass: one pin and
+/// no eviction, `Removed`, no restart, `check()`, `leak_check`. Mutant
+/// G8-NO-SECOND-PIN (the second pin is taken only after the neighbour's
+/// latch: the leaf has no pin there and the hook evicts it).
+#[test]
+fn delete_left_case_keeps_the_leaf_pinned() -> Result<(), StoreError> {
+    let pool = Arc::new(tree_store()?);
+    let root = build_tree(
+        &pool,
+        &Shape::inner(
+            vec![(side_leaf(0x01, 10, 100)?, vec![0x02])],
+            side_leaf(0x02, 10, 100)?,
+        ),
+    )?;
+    assert_eq!(root, 3, "the leaves 1 and 2, then the root");
+    let steer = Steer::new();
+    steer.restart_budget(4);
+    let tree = BTree::at(&pool, root).with_hook(steer.hook());
+    let fired = Arc::new(AtomicBool::new(false));
+    let seen: Arc<Mutex<Vec<(u64, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+    let hook: Hook = {
+        let pool = Arc::clone(&pool);
+        let seen = Arc::clone(&seen);
+        Arc::new(move |point, key, frame| {
+            if point == HookPoint::Unpinned && key == lpid(2) && !fired.swap(true, Ordering::SeqCst)
+            {
+                let pins = pool.frame_info(frame).map_or(u64::MAX, |i| i.pins);
+                // An error counts as evicted: the assertion then fails.
+                let gone = evicted(&pool, lpid(2)).unwrap_or(true);
+                lock(&seen).push((pins, gone));
+            }
+        })
+    };
+    pool.set_hook(Some(hook));
+    let out = tree.delete(&side_key(0x02, 0)?);
+    pool.set_hook(None);
+    assert_eq!(
+        *lock(&seen),
+        vec![(1, false)],
+        "at the leaf's release its second pin holds it"
+    );
+    is_removed(out, "the delete in the right-most leaf");
+    assert_eq!(steer.restarts(), 0, "no restart");
+    assert_eq!(tree.pages()?, vec![root], "the leaves merged into the root");
+    tree.check().map_err(|e| invalid(&e))?;
+    leak_check(&pool, std::slice::from_ref(&tree))?;
+    assert_eq!(pool.poison().class(), None, "the store is unmarked");
+    Ok(())
 }

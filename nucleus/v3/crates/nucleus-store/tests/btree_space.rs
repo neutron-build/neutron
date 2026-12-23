@@ -52,7 +52,16 @@
 //! `sweep_rule_sees_only_entries_past_the_position`,
 //! `sweep_rule_sees_the_entry_at_the_fence`, `sweep_step_refuses_bad_marks`,
 //! `sweep_finish_counts_an_inner_packs_skip`,
-//! `sweep_junction_walk_ends_at_a_page_not_under_quarter`).
+//! `sweep_junction_walk_ends_at_a_page_not_under_quarter`);
+//! S05-LEAF-COLD-DEPTH-H (`sweep_step_restarts_on_cold_page` (a)),
+//! S36-PU-COLD-DEPTH (`delete_re_descent_keeps_its_cold_pin`),
+//! S31-DELETE-MERGED-STICKY, S33-PU-NO-QUARTER, PU-QUARTER-GT,
+//! S37-DELETE-REDIST-CASCADES (`delete_re_descents_stop_at_their_rules`),
+//! S09-NO-R-NO-MAPLEAF, S10-NO-ALSO-DIRTY, ALSO-DIRTY-NO-L, ALSO-DIRTY-NO-R,
+//! S14-COLLAPSE-PIN-ROOT-ONLY (`sweep_pins_a_cold_mapleaf_before_it_mutates`),
+//! AFTER-ERR-INCLUSIVE (`sweep_rule_sees_nothing_before_a_removed_position`),
+//! MERGE-L-NO-COPY, MERGE-L-COPY-AFTER, PACK-INNER-NO-COPY
+//! (`delete_cascade_after_flip_copies_every_page`; card A-4b-C).
 
 mod btree_support;
 mod btree_wb_support;
@@ -1522,13 +1531,21 @@ fn sweep_step_restarts_on_cold_page() -> Result<(), StoreError> {
         assert!(pool.frame_of(lpid(2))?.is_none(), "leaf 2 is cold");
         let steer = Steer::new();
         steer.restart_budget(CALLS);
-        let tree = BTree::at(&pool, root).with_hook(steer.hook());
+        let (hook, pins) = watch_cold_pin(&pool, &steer, 2);
+        let tree = BTree::at(&pool, root).with_hook(hook);
         let mut pos = SweepPos::start();
         let call = one_call(&tree, &steer, &mut pos, &mut NoGc)?;
+        pool.set_hook(None);
         assert_eq!(
             call.restarts(),
             (vec![RestartCause::ColdPage(lpid(2))], true),
             "call 1: exactly one restart, for leaf 2, before any mutation"
+        );
+        let seen = lock(&pins).clone();
+        assert_eq!(
+            seen.first(),
+            Some(&1),
+            "at leaf 2's first Unpinned after RestartPinned the path holds it: {seen:?}"
         );
         assert_eq!(
             call.packs,
@@ -2463,7 +2480,7 @@ fn sweep_removal_after_flip_copies_the_leaf_root() -> Result<(), StoreError> {
 /// (2), a leaf of the ten user keys `0x02‖j`, each at ts 10 and at ts 5,
 /// every page dirty in epoch 1 when its cells are recorded; S1's flip makes
 /// epoch 2. A sweep under `OldVersions { w: 10 }` takes three calls: the
-/// first packs `(1, 2)` and answers `Full`, since `L` is 3400 and `R`'s
+/// first packs `(1, 2)`, whose outcome is `Full`, since `L` is 3400 and `R`'s
 /// copy, the removals made, 1000, are past the budget 3444 together, and the
 /// first cell alone would make 3500; the second is the leaf step on `R`, the
 /// rightmost child, with no mark past the position, so no removal and a
@@ -2869,8 +2886,8 @@ fn sweep_step_marks_on_its_rules_error() -> Result<(), StoreError> {
 /// then `0x01‖j` for `j` from 1 to 33, and `R` (2), a leaf of the ten user
 /// keys `0x02‖j`, each at ts 10 and at ts 5, every page dirty in epoch 1
 /// when its cells are recorded; S1's flip makes epoch 2. A sweep under
-/// `OldVersions { w: 10 }` takes three calls: the first packs `(1, 2)` and
-/// answers `Full`, since `L`'s copy, the removal made, is 3400 and `R`'s
+/// `OldVersions { w: 10 }` takes three calls: the first packs `(1, 2)`, whose
+/// outcome is `Full`, since `L`'s copy, the removal made, is 3400 and `R`'s
 /// 1000, past the budget 3444 together, and the first cell alone would make
 /// 3500; the second is the leaf step on `R`, the rightmost child, with no
 /// mark past the position, so no removal; the third is `finish` at the root,
@@ -3179,8 +3196,8 @@ impl GcStep for BadMarks {
 /// every removal goes through `mutate` first; the token is as it was; a
 /// second step answers `Stopped` and fires no event. The answer is asserted
 /// before any read, because the store is then fail-stopped. Mutants
-/// S26-CHECK-MARKS-DUP (`check_marks` lets a repeated mark through: (a) and
-/// (b) answer `Done { skips: 0 }` and the leaf is left with three cells) and
+/// S26-CHECK-MARKS-DUP (`check_marks` lets a repeated mark through: (a)
+/// answers `Done { skips: 0 }` and the leaf is left with three cells) and
 /// S27-CHECK-MARKS-PAST (an index equal to its list's length passes: (c)
 /// answers `Corrupt`, XX001, after a `FirstMutation`).
 #[test]
@@ -3855,6 +3872,494 @@ fn sweep_finish_counts_an_inner_packs_skip() -> Result<(), StoreError> {
         "I-SPACE with 1 skip: x alone breaks a clause, and the skip covers it"
     );
     leak_check(&pool, std::slice::from_ref(&tree))?;
+    assert_eq!(pool.poison().class(), None, "the store is unmarked");
+    Ok(())
+}
+
+// ---------------------------------------------- card A-4b-C's tests
+
+/// Watch a page's cold pin (card A-4b-C; S-STORE §5.4's path term: the cold
+/// pin lasts until the retry's descent "reaches or releases" the page). A
+/// pool hook is set that records `frame_info(f).pins` at each `Unpinned` of
+/// `x` once a `RestartPinned` has fired; the tree hook to use, which passes
+/// each event on to `steer`, and the record.
+fn watch_cold_pin(
+    pool: &Arc<Pool<TreeFile>>,
+    steer: &Steer,
+    x: u64,
+) -> (TreeHook, Arc<Mutex<Vec<u64>>>) {
+    let after_restart = Arc::new(AtomicBool::new(false));
+    let pins: Arc<Mutex<Vec<u64>>> = Arc::new(Mutex::new(Vec::new()));
+    let hook: Hook = {
+        let pool = Arc::clone(pool);
+        let pins = Arc::clone(&pins);
+        let after_restart = Arc::clone(&after_restart);
+        Arc::new(move |point, key, frame| {
+            if point == HookPoint::Unpinned
+                && key == lpid(x)
+                && after_restart.load(Ordering::SeqCst)
+            {
+                lock(&pins).push(pool.frame_info(frame).map_or(u64::MAX, |i| i.pins));
+            }
+        })
+    };
+    pool.set_hook(Some(hook));
+    let inner = steer.hook();
+    let tree_hook: TreeHook = Arc::new(move |event: &TreeEvent| {
+        if matches!(event, TreeEvent::RestartPinned) {
+            after_restart.store(true, Ordering::SeqCst);
+        }
+        inner(event);
+    });
+    (tree_hook, pins)
+}
+
+/// A delete's re-descent keeps its cold neighbour's pin until the path holds
+/// the page (card A-4b-C, verdict A-4b-B's follow-up A-4b-B-F4, S36; S-STORE
+/// §5.4's path term). The tree of `delete_cascades_to_the_root`, page 6
+/// evicted: the delete of leaf 1's first key merges `(1, 2)`, and the
+/// re-descent that packs page 3 with page 6 restarts once, for page 6, before
+/// any mutation; at page 6's first `Unpinned` after `RestartPinned` it has
+/// one pin, the path's. Then the same packs as warm. Mutant S36-PU-COLD-DEPTH
+/// (the restart's depth is the leaf's: the pin goes when the descent reaches
+/// the leaf, and the record's first is 0).
+#[test]
+fn delete_re_descent_keeps_its_cold_pin() -> Result<(), StoreError> {
+    let pool = Arc::new(tree_store()?);
+    let root = build_tree(&pool, &tall_shape(|side| side_leaf(side, 10, 100))?)?;
+    assert_eq!(root, 15);
+    assert!(evicted(&pool, lpid(6))?, "page 6 is cold");
+    let steer = Steer::new();
+    steer.restart_budget(CALLS);
+    let (hook, pins) = watch_cold_pin(&pool, &steer, 6);
+    let tree = BTree::at(&pool, root).with_hook(hook);
+    let out = tree.delete(&side_key(0x01, 0)?);
+    pool.set_hook(None);
+    is_removed(out, "the delete of leaf 1's first key");
+    let log = steer.log();
+    let restarts: Vec<&TreeEvent> = log
+        .iter()
+        .filter(|e| matches!(e, TreeEvent::Restart { .. }))
+        .collect();
+    assert_eq!(
+        restarts,
+        vec![&TreeEvent::Restart {
+            cause: RestartCause::ColdPage(lpid(6)),
+            mutated: false
+        }],
+        "one restart, for page 6, before any mutation"
+    );
+    let seen = lock(&pins).clone();
+    assert_eq!(
+        seen.first(),
+        Some(&1),
+        "at page 6's first Unpinned after RestartPinned the path holds it: {seen:?}"
+    );
+    let merged = PackOutcome::Merged;
+    assert_eq!(
+        pack_events(&log),
+        vec![
+            ready(3, 1, 2, merged),
+            freed_event(2),
+            ready(7, 3, 6, merged),
+            freed_event(6),
+            ready(15, 7, 14, merged),
+            freed_event(14),
+            freed_event(7),
+            collapsed(7),
+        ],
+        "the packs of the warm tree"
+    );
+    checked(&tree)?;
+    leak_check(&pool, std::slice::from_ref(&tree))?;
+    assert_eq!(pool.poison().class(), None, "the store is unmarked");
+    Ok(())
+}
+
+/// A delete's re-descents stop where §6.5 stops them (card A-4b-C, verdict
+/// A-4b-B's follow-up A-4b-B-F4, S31, S33 and S37; S-STORE §6.5 "Who calls
+/// pack": "Inner pages whose `used` falls below `U/4` after a pack removed a
+/// child are packed under their parent"). Four trees of height 4, a delete of
+/// leaf 1's first key in each:
+/// - (a) `tall_shape` with leaf 2 of 30 cells: the leaf's pack redistributes,
+///   which removes no child, so there is no re-descent: one gated operation,
+///   though page 3 is under `U/4`.
+/// - (b) Page 3's right neighbour over eleven leaves, its separators 330
+///   bytes: `(1, 2)` merges, the re-descent's pack redistributes, and the
+///   loop ends: page 7's level is not packed, though page 16 is under `U/4`.
+/// - (c) Page 6 over five leaves, 1013 bytes left after the merge, `U/4`
+///   exactly: the re-descent runs and packs nothing.
+/// - (d) As (c) with one byte less: `(6, 9)` merges, then `(10, 17)`, then
+///   the root collapses.
+///
+/// Mutants S37-DELETE-REDIST-CASCADES (at (a)), S31-DELETE-MERGED-STICKY (at
+/// (b)), S33-PU-NO-QUARTER and PU-QUARTER-GT (at (c)).
+#[test]
+fn delete_re_descents_stop_at_their_rules() -> Result<(), StoreError> {
+    let merged = PackOutcome::Merged;
+    let ten = |side: u8| side_leaf(side, 10, 100);
+    let pair = |a: u8, b: u8| Ok::<_, StoreError>(Shape::inner(vec![(ten(a)?, sep(b))], ten(b)?));
+    // (b): 1, 2 -> 3; 4..=14 -> 15; 3, 15 -> 16; 17, 18 -> 19; 20, 21 -> 22;
+    // 19, 22 -> 23; the root 24.
+    let mut wide = Vec::new();
+    for side in 4..14u8 {
+        wide.push((ten(side)?, long_sep(side + 1, 330)));
+    }
+    let b = Shape::inner(
+        vec![(
+            Shape::inner(vec![(pair(1, 2)?, sep(4))], Shape::inner(wide, ten(14)?)),
+            sep(17),
+        )],
+        Shape::inner(vec![(pair(17, 18)?, sep(20))], pair(20, 21)?),
+    );
+    // (c), (d): 1..=5 -> 6; 7, 8 -> 9; 6, 9 -> 10; 11, 12 -> 13; 14, 15 -> 16;
+    // 13, 16 -> 17; the root 18.
+    let five = |last: usize| -> Result<Shape, StoreError> {
+        let six = Shape::inner(
+            vec![
+                (ten(1)?, sep(2)),
+                (ten(2)?, long_sep(3, 330)),
+                (ten(3)?, long_sep(4, 330)),
+                (ten(4)?, long_sep(5, last)),
+            ],
+            ten(5)?,
+        );
+        Ok(Shape::inner(
+            vec![(Shape::inner(vec![(six, sep(7))], pair(7, 8)?), sep(11))],
+            Shape::inner(vec![(pair(11, 12)?, sep(14))], pair(14, 15)?),
+        ))
+    };
+    let rows = [
+        (
+            "(a) a redistribute",
+            tall_shape(|side| side_leaf(side, if side == 2 { 30 } else { 10 }, 100))?,
+            15u64,
+            vec![ready(3, 1, 2, PackOutcome::Redistributed { moved: 25 })],
+            1usize,
+            (3u64, 16usize),
+        ),
+        (
+            "(b) a re-descent that redistributes",
+            b,
+            24,
+            vec![
+                ready(3, 1, 2, merged),
+                freed_event(2),
+                ready(16, 3, 15, PackOutcome::Redistributed { moved: 10 }),
+            ],
+            2,
+            (16, 344),
+        ),
+        (
+            "(c) U/4 exactly",
+            five(311)?,
+            18,
+            vec![ready(6, 1, 2, merged), freed_event(2)],
+            2,
+            (6, QUARTER),
+        ),
+        (
+            "(d) a byte under U/4",
+            five(310)?,
+            18,
+            vec![
+                ready(6, 1, 2, merged),
+                freed_event(2),
+                ready(10, 6, 9, merged),
+                freed_event(9),
+                ready(18, 10, 17, merged),
+                freed_event(17),
+                freed_event(10),
+                collapsed(10),
+            ],
+            3,
+            (6, QUARTER - 1 + 15 + 15),
+        ),
+    ];
+    for (case, shape, want_root, want, want_gates, (x, x_used)) in rows {
+        let pool = tree_store()?;
+        let root = build_tree(&pool, &shape)?;
+        assert_eq!(root, want_root, "{case}: the root is allocated last");
+        let steer = Steer::new();
+        steer.restart_budget(CALLS);
+        let tree = BTree::at(&pool, root).with_hook(steer.hook());
+        is_removed(tree.delete(&side_key(0x01, 0)?), case);
+        assert_eq!(pack_events(&steer.log()), want, "{case}: the packs");
+        assert_eq!(gates(&steer.log()), want_gates, "{case}: gated operations");
+        assert_eq!(
+            own_used(&tree_bytes(&pool, x)?)?,
+            x_used,
+            "{case}: page {x} after"
+        );
+        checked(&tree)?;
+        leak_check(&pool, std::slice::from_ref(&tree))?;
+        assert_eq!(pool.poison().class(), None, "{case}: the store is unmarked");
+    }
+    Ok(())
+}
+
+/// A sweep step pins the MapLeaf of every page it dirties before its first
+/// mutation (card A-4b-C, verdict A-4b-B's follow-up A-4b-B-F4, S09, S10 and
+/// S14; S-STORE §5.6 "Restart": an operation restarts "only before its first
+/// mutation"). Fanout 4, so MapLeaf `i` maps LPIDs `4i` to `4i + 3`. Each
+/// tree is evicted whole, the pages the call reads are loaded again, and one
+/// MapLeaf is left cold; the call restarts once, for that MapLeaf, before any
+/// mutation, and does what it does warm:
+/// - (a) A leaf root of versions: the removal with no right sibling.
+/// - (b), (c) A root (5) over four leaves, the call on `L` = 3 and `R` = 4, a
+///   `Full` pack: with a mark on `L` alone MapLeaf 0 is cold, with marks on
+///   `R` alone MapLeaf 1.
+/// - (d) A root (4) with one child (3), the sweep's last call: the collapse
+///   changes the root, under MapLeaf 1, and frees page 3, under MapLeaf 0.
+///
+/// Mutants S09-NO-R-NO-MAPLEAF (at (a)), S10-NO-ALSO-DIRTY and its halves,
+/// ALSO-DIRTY-NO-L and ALSO-DIRTY-NO-R (at (b) and (c)),
+/// S14-COLLAPSE-PIN-ROOT-ONLY (at (d)): the mutation finds the MapLeaf cold and
+/// the step fails with `Invalid`.
+#[test]
+fn sweep_pins_a_cold_mapleaf_before_it_mutates() -> Result<(), StoreError> {
+    let full = |side: u8| side_leaf(side, 34, 100);
+    let four = |l: Shape, r: Shape| -> Result<Shape, StoreError> {
+        Ok(Shape::inner(
+            vec![(full(1)?, sep(2)), (full(2)?, sep(3)), (l, sep(4))],
+            r,
+        ))
+    };
+    // `L` of 34 user keys and one older version.
+    let mut older = vec![cell_ts(&[0x03, 0], 10, 100)?];
+    for j in 0..34 {
+        older.push(cell(&[0x03, byte(j)?], 100)?);
+    }
+    let from_3 = SweepPos {
+        position: Position::From(Some(sep(3))),
+        cascade: None,
+        skips: 0,
+    };
+    let at_root = SweepPos {
+        position: Position::After(side_key(0x02, 33)?),
+        cascade: Some(Cascade {
+            level: 3,
+            junction: false,
+        }),
+        skips: 0,
+    };
+    let one_child = Shape::inner(vec![], Shape::inner(vec![(full(1)?, sep(2))], full(2)?));
+    let ready_full = vec![ready(5, 3, 4, PackOutcome::Full)];
+    let rows = [
+        (
+            "(a)",
+            versions_leaf(1, 5)?,
+            1u64,
+            SweepPos::start(),
+            vec![1u64],
+            0u64,
+            vec![],
+            vec![(1u64, 5usize)],
+        ),
+        (
+            "(b)",
+            four(Shape::leaf(older), side_leaf(4, 10, 100)?)?,
+            5,
+            from_3.clone(),
+            vec![5, 3, 4],
+            0,
+            ready_full.clone(),
+            vec![(3, 34), (4, 10)],
+        ),
+        (
+            "(c)",
+            four(full(3)?, versions_leaf(4, 5)?)?,
+            5,
+            from_3,
+            vec![5, 3, 4],
+            1,
+            ready_full,
+            vec![(3, 34), (4, 5)],
+        ),
+        (
+            "(d)",
+            one_child,
+            4,
+            at_root,
+            vec![4, 3, 2],
+            0,
+            vec![collapsed(3)],
+            vec![(1, 34), (2, 34)],
+        ),
+    ];
+    for (case, shape, want_root, start, warm, cold, packs, counts) in rows {
+        let pool = tree_store()?;
+        let root = build_tree(&pool, &shape)?;
+        assert_eq!(root, want_root, "{case}: the root is allocated last");
+        evict_all(&pool)?;
+        for x in warm {
+            drop(pin_tree(&pool, lpid(x), &Hold::nothing())?);
+        }
+        assert!(
+            evicted(&pool, mapleaf(cold))?,
+            "{case}: MapLeaf {cold} is cold"
+        );
+        let steer = Steer::new();
+        steer.restart_budget(CALLS);
+        let tree = BTree::at(&pool, root).with_hook(steer.hook());
+        let mut pos = start;
+        let call = one_call(&tree, &steer, &mut pos, &mut OldVersions { w: 10 })?;
+        assert_eq!(
+            call.restarts(),
+            (vec![RestartCause::ColdMapLeaf(cold)], true),
+            "{case}: one restart, for the MapLeaf, before any mutation"
+        );
+        assert_eq!(call.packs, packs, "{case}: what the call does warm");
+        for (x, n) in counts {
+            assert_eq!(count(&pool, x)?, n, "{case}: page {x} after");
+        }
+        checked(&tree)?;
+        leak_check(&pool, std::slice::from_ref(&tree))?;
+        assert_eq!(pool.poison().class(), None, "{case}: the store is unmarked");
+    }
+    Ok(())
+}
+
+/// A rule that marks as [`OldVersions`] does and records what it was given
+/// (card A-4b-C): for each call, `L`'s length and first key, and `R`'s
+/// length.
+struct MarkingRecorder {
+    /// The timestamp [`OldVersions`] takes.
+    w: u64,
+    /// Each call's `(L's length, L's first key, R's length)`, in order.
+    seen: Vec<(usize, Option<Vec<u8>>, usize)>,
+}
+
+impl GcStep for MarkingRecorder {
+    fn marks(&mut self, l: &[(&[u8], &[u8])], r: &[(&[u8], &[u8])]) -> Result<Marks, StoreError> {
+        self.seen
+            .push((l.len(), l.first().map(|c| c.0.to_vec()), r.len()));
+        OldVersions { w: self.w }.marks(l, r)
+    }
+}
+
+/// After a call that removed the key its position names, the rule is given
+/// nothing at or before it (card A-4b-C, verdict A-4b-B-F3's follow-up
+/// A-4b-B-F3-F1; S-STORE §10.4 step 2: "`L`'s entries past the resume
+/// position"). The tree of `sweep_removal_after_flip_copies_the_second_page`
+/// on a `TreeFile` pool: call 1 is given all 35 of `L`'s cells and `R`'s 20,
+/// its pack is `Full`, it leaves the position after `R`'s last key,
+/// `[0x02, 9]` at ts 5, and it removes that key's own cell with `R`'s nine
+/// other older versions; so call 2 looks for a key the leaf does not hold,
+/// and is given no cell. Mutant AFTER-ERR-INCLUSIVE (`cells_before`'s `After`
+/// answers one less where the key is absent: call 2 is given the entry
+/// `[0x02, 9]` at ts 10, before the position).
+#[test]
+fn sweep_rule_sees_nothing_before_a_removed_position() -> Result<(), StoreError> {
+    let mut l = vec![cell_ts(&[0x01, 0], 10, 100)?, cell_ts(&[0x01, 0], 5, 100)?];
+    for j in 1..34 {
+        l.push(cell(&[0x01, byte(j)?], 100)?);
+    }
+    let first = l.first().map(|c| c.key.clone());
+    let pool = tree_store()?;
+    let root = build_tree(
+        &pool,
+        &Shape::inner(vec![(Shape::leaf(l), sep(0x02))], versions_leaf(0x02, 10)?),
+    )?;
+    assert_eq!(root, 3);
+    let steer = Steer::new();
+    steer.restart_budget(CALLS);
+    let tree = BTree::at(&pool, root).with_hook(steer.hook());
+    let mut pos = SweepPos::start();
+    let mut gc = MarkingRecorder {
+        w: 10,
+        seen: Vec::new(),
+    };
+    let calls = sweep(&tree, &steer, &mut pos, &mut gc, CALLS)?;
+    assert_eq!(
+        calls.iter().map(|c| c.answered).collect::<Vec<_>>(),
+        vec![Swept::Step, Swept::Step, Swept::Done { skips: 0 }],
+        "the leaf step with R, the leaf step on R, finish at the root"
+    );
+    assert_eq!(
+        calls[0].pos.position,
+        Position::After(cell_ts(&[0x02, 9], 5, 100)?.key),
+        "the position names a key the call removed"
+    );
+    assert_eq!(
+        gc.seen,
+        vec![(35, first, 20), (0, None, 0)],
+        "what the rule was given: all of L and R, then nothing"
+    );
+    assert_eq!((count(&pool, 1)?, count(&pool, 2)?), (34, 10));
+    checked(&tree)?;
+    leak_check(&pool, std::slice::from_ref(&tree))?;
+    assert_eq!(pool.poison().class(), None, "the store is unmarked");
+    Ok(())
+}
+
+/// The packs of a delete's cascade copy each page they change first (card
+/// A-4b-C, from the audit of 2026-12-23; S-STORE §5.6 "`write_guard(frame)` is the only
+/// way to mutate a page"; §13: "Pages created or mutated only after the flip
+/// are not part of the image"). The left form of
+/// `delete_cascades_to_the_root` on a `WbFile` pool, every page dirty in
+/// epoch 1 when its bytes are recorded; S1's flip makes epoch 2; the delete
+/// of the tree's last key merges `(11, 12)`, `(10, 13)` and `(7, 14)` and
+/// collapses the root. In each merge the left page's first change of the
+/// epoch is the merge itself: a leaf, then two inner pages. After
+/// `s1_checkpoint`, image 1 maps the fifteen pages, the five freed ones
+/// included, each with its bytes of epoch 1 past the header's 4-byte `crc`.
+/// Mutants MERGE-L-NO-COPY (the merge's left page is `mark_dirty` alone:
+/// image 1 lacks 7, 10 and 11), MERGE-L-COPY-AFTER (`mutate_at` after
+/// the rebuild: image 1's page 7 differs), PACK-INNER-NO-COPY (an inner page
+/// is `mark_dirty` alone).
+#[test]
+fn delete_cascade_after_flip_copies_every_page() -> Result<(), StoreError> {
+    let merged = PackOutcome::Merged;
+    let (file, pool) = wb_store()?;
+    let root = build_wb(&pool, &tall_shape(|side| side_leaf(side, 10, 100))?)?;
+    assert_eq!(root, 15);
+    let mut recorded: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
+    for x in 1..=root {
+        let p = pin_wb(&pool, lpid(x), &Hold::nothing())?;
+        let g = p.latch_shared()?;
+        assert!(
+            g.is_dirty() && g.content_epoch() == 1,
+            "page {x} is dirty in epoch 1"
+        );
+        recorded.insert(x, g.to_vec());
+    }
+    assert_eq!(s1_flip(&pool)?, 2, "S1's flip");
+    let steer = Steer::new();
+    steer.restart_budget(CALLS);
+    let tree = BTree::at(&pool, root).with_hook(steer.hook());
+    is_removed(
+        tree.delete(&side_key(0x0C, 9)?),
+        "the delete of the tree's last key",
+    );
+    assert_eq!(
+        pack_events(&steer.log()),
+        vec![
+            ready(13, 11, 12, merged),
+            freed_event(12),
+            ready(14, 10, 13, merged),
+            freed_event(13),
+            ready(15, 7, 14, merged),
+            freed_event(14),
+            freed_event(7),
+            collapsed(7),
+        ],
+        "a merge with the left neighbour at each level, then the collapse"
+    );
+    let image = s1_checkpoint(&pool)?;
+    let pages = s2_tree_pages(&file, image, &geometry(FANOUT)?).map_err(|e| invalid(&e))?;
+    assert_eq!(
+        pages.keys().collect::<Vec<_>>(),
+        recorded.keys().collect::<Vec<_>>(),
+        "image 1 maps the fifteen pages of epoch 1"
+    );
+    for (x, bytes) in &pages {
+        assert!(
+            recorded.get(x).and_then(|old| old.get(4..)) == bytes.get(4..),
+            "image 1's page {x} holds its bytes of epoch 1, past the checksum"
+        );
+    }
+    leak_check_wb(&pool, &[root])?;
     assert_eq!(pool.poison().class(), None, "the store is unmarked");
     Ok(())
 }
