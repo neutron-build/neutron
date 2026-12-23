@@ -1,0 +1,253 @@
+//! The functions a program calls: one row for each of PG 17's by its `pg_proc` OID, which
+//! is the catalog's id of a built-in function (docs/C-2-binder.md §1.2).
+//!
+//! Invariants owned:
+//! - **F1** — a kernel writes the cells of the rows it is given, or reports the fault of the
+//!   *first* of them that has one, with every row before it written. It never reports one
+//!   for another row; what it leaves in the cells of others has no meaning (V2).
+//! - **F2** — a strict function's kernel is given only rows where no argument is NULL, and
+//!   its result is NULL for the others. The evaluator does this, no kernel.
+//! - **F3** — a volatile function's kernel runs once for each row given, in their order.
+//!
+//! A family of functions is one file with one table. No two families share a file, so the
+//! cards that fill them run side by side. A cast's function is of its result's family.
+
+pub mod array;
+pub mod boolean;
+pub mod datetime;
+pub mod float;
+pub mod int;
+pub mod json;
+pub mod numeric;
+pub mod text;
+pub mod uuid;
+
+use std::sync::Arc;
+
+use crate::batch::{Rows, bound};
+use crate::context::Context;
+use crate::error::ExecError;
+use crate::vector::{Cell, Vector};
+
+/// The first row that failed, and its error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fault {
+    /// The row.
+    pub row: usize,
+    /// Its error.
+    pub error: ExecError,
+}
+
+/// Why a kernel stopped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Stop {
+    /// A row's own error (F1).
+    Fault(Fault),
+    /// What belongs to no row: memory, a cancel, a broken invariant.
+    Whole(ExecError),
+}
+
+impl From<ExecError> for Stop {
+    fn from(error: ExecError) -> Stop {
+        Stop::Whole(error)
+    }
+}
+
+/// One call of a kernel.
+#[derive(Debug)]
+pub struct Call<'a> {
+    /// The arguments. Read a cell by the row number times [`Vector::stride`].
+    pub args: &'a [Arc<Vector>],
+    /// The rows to compute, never none.
+    pub rows: Rows<'a>,
+    /// The result, a cell for every row of the batch.
+    pub out: &'a mut Vector,
+    /// What the statement's run has from outside.
+    pub cx: &'a Context,
+}
+
+/// A function's body.
+pub type Kernel = fn(&mut Call<'_>) -> Result<(), Stop>;
+
+/// `provolatile`: what the planner may do with a call (card C-3's), and how it runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Volatility {
+    /// One result for the same arguments, for ever.
+    Immutable,
+    /// One result for the same arguments within a statement.
+    Stable,
+    /// Any: the plan that holds it runs one row at a time (F3).
+    Volatile,
+}
+
+/// A function: its row in a family's table.
+#[derive(Debug)]
+pub struct Function {
+    /// Its `pg_proc` OID.
+    pub oid: u32,
+    /// Its name, for a message to a developer.
+    pub name: &'static str,
+    /// `proisstrict`: a NULL argument makes the result NULL without a call (F2).
+    pub strict: bool,
+    /// `provolatile`.
+    pub volatility: Volatility,
+    /// Its body.
+    pub kernel: Kernel,
+}
+
+impl Function {
+    /// A strict and immutable function, as nearly all are.
+    pub const fn strict(oid: u32, name: &'static str, kernel: Kernel) -> Function {
+        Function {
+            oid,
+            name,
+            strict: true,
+            volatility: Volatility::Immutable,
+            kernel,
+        }
+    }
+}
+
+/// The families' tables, each in the order of its OIDs.
+const FAMILIES: &[&[Function]] = &[
+    array::FUNCTIONS,
+    boolean::FUNCTIONS,
+    datetime::FUNCTIONS,
+    float::FUNCTIONS,
+    int::FUNCTIONS,
+    json::FUNCTIONS,
+    numeric::FUNCTIONS,
+    text::FUNCTIONS,
+    uuid::FUNCTIONS,
+];
+
+/// The families' tables.
+pub fn families() -> impl Iterator<Item = &'static [Function]> {
+    FAMILIES.iter().copied()
+}
+
+/// The function of that OID, when a family has it.
+pub fn function(oid: u32) -> Option<&'static Function> {
+    let mut families = FAMILIES.iter();
+    families.find_map(|family| Some(&family[family.binary_search_by_key(&oid, |f| f.oid).ok()?]))
+}
+
+fn argument<'a>(call: &Call<'a>, place: usize) -> Result<&'a Vector, Stop> {
+    let args: &'a [Arc<Vector>] = call.args;
+    Ok(args
+        .get(place)
+        .ok_or(ExecError::Internal("too few arguments"))?)
+}
+
+/// Whether a pass over every cell up to the last row costs less than one by row number.
+fn whole(rows: Rows<'_>) -> bool {
+    rows.len() * 2 >= bound(rows)
+}
+
+/// The kernel of an immutable function of one fixed-size argument. `f` gives the result
+/// and whether the argument is one it fails for; `fail` is the error then.
+///
+/// Every cell up to the last row is computed, those outside the rows as well, and only when
+/// one of all these failed are the rows gone through again for the first that did: so the
+/// loop that nearly always runs has no branch, and no row outside the rows can raise.
+pub fn unary<A: Cell, R: Cell>(
+    call: &mut Call<'_>,
+    f: impl Fn(A) -> (R, bool),
+    fail: impl Fn(A) -> ExecError,
+) -> Result<(), Stop> {
+    let a = argument(call, 0)?;
+    let (cells, step) = (a.cells::<A>()?, a.stride());
+    let rows = call.rows;
+    let out = call.out.cells_mut::<R>()?;
+    if whole(rows) && step == 1 {
+        let mut failed = false;
+        for (out, a) in out.iter_mut().zip(cells).take(bound(rows)) {
+            let (value, bad) = f(*a);
+            *out = value;
+            failed |= bad;
+        }
+        if !failed {
+            return Ok(());
+        }
+    }
+    for row in rows.iter().map(|row| usize::from(*row)) {
+        let a = cells[row * step];
+        let (value, bad) = f(a);
+        if bad {
+            return Err(Stop::Fault(Fault {
+                row,
+                error: fail(a),
+            }));
+        }
+        out[row] = value;
+    }
+    Ok(())
+}
+
+/// [`unary`], for two arguments.
+pub fn binary<A: Cell, B: Cell, R: Cell>(
+    call: &mut Call<'_>,
+    f: impl Fn(A, B) -> (R, bool),
+    fail: impl Fn(A, B) -> ExecError,
+) -> Result<(), Stop> {
+    let (a, b) = (argument(call, 0)?, argument(call, 1)?);
+    let (left, right) = (a.cells::<A>()?, b.cells::<B>()?);
+    let (left_step, right_step) = (a.stride(), b.stride());
+    let rows = call.rows;
+    let out = call.out.cells_mut::<R>()?;
+    if whole(rows) {
+        let end = bound(rows);
+        let mut failed = false;
+        match (left_step, right_step) {
+            (1, 1) => {
+                for ((out, a), b) in out.iter_mut().zip(left).zip(right).take(end) {
+                    let (value, bad) = f(*a, *b);
+                    *out = value;
+                    failed |= bad;
+                }
+            }
+            (1, _) => {
+                let b = right[0];
+                for (out, a) in out.iter_mut().zip(left).take(end) {
+                    let (value, bad) = f(*a, b);
+                    *out = value;
+                    failed |= bad;
+                }
+            }
+            _ => {
+                for (row, out) in out.iter_mut().enumerate().take(end) {
+                    let (value, bad) = f(left[row * left_step], right[row * right_step]);
+                    *out = value;
+                    failed |= bad;
+                }
+            }
+        }
+        if !failed {
+            return Ok(());
+        }
+    }
+    for row in rows.iter().map(|row| usize::from(*row)) {
+        let (a, b) = (left[row * left_step], right[row * right_step]);
+        let (value, bad) = f(a, b);
+        if bad {
+            return Err(Stop::Fault(Fault {
+                row,
+                error: fail(a, b),
+            }));
+        }
+        out[row] = value;
+    }
+    Ok(())
+}
+
+/// [`binary`], for a function that fails for no value.
+pub fn total<A: Cell, B: Cell, R: Cell>(
+    call: &mut Call<'_>,
+    f: impl Fn(A, B) -> R,
+) -> Result<(), Stop> {
+    binary(
+        call,
+        |a, b| (f(a, b), false),
+        |_: A, _: B| ExecError::Internal("a total function failed"),
+    )
+}
