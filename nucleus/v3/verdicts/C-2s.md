@@ -1,148 +1,144 @@
 Card: C-2s
 Class: core
 Card-gate: P
-Verdict: REWORK
+Verdict: MERGE-WITH-FOLLOWUPS
 Gate-tier: P
 Gate-model: claude-opus-5-6
-Gate-session: nv3-C-2s-regate-1 (Claude Code session 5e6d3474-ff43-49ce-b854-dd92e4533aa7, parent thread 45584af2-e651-490e-862c-3402320cffa3; it wrote neither the card nor the code)
+Gate-session: nv3-C-2s-regate-2 (Claude Code session 60fe76c9-d45c-4e43-8b9d-c8c683da5555, parent thread 45584af2-e651-490e-862c-3402320cffa3; it wrote neither the card nor the code)
 Date: 2026-12-22
 Gate-exit: GATE EXIT=0
-Commit: 81c765a846fc211f2c89f2a0ecb65fdcc24e5af1
-Mutants: CARD-NUMBERS-COMPARED-AGAIN -> t_subquery_twice, CARD-ALIASES-SKIPPED -> t_subquery_twice, CARD-RELATION-SKIPPED -> t_subquery_twice, CARD-OUTER-AS-INNER -> t_subquery_twice, CARD-NOT-ONE-TO-ONE -> t_subquery_twice, NOT-ONE-TO-ONE-BACK -> t_subquery_twice, LOCK-MODE -> t_subquery_twice, LOCK-NONBLOCK -> t_subquery_twice, ORDER-PRESENCE -> t_subquery_twice, SETOP-RIGHT -> t_subquery_twice, ITEMS -> t_subquery_twice, KEY-OUTPUT -> t_subquery_twice, KEY-GROUP -> t_subquery_twice, KEY-ORDER -> t_subquery_twice, OFFSET -> UNCAUGHT (gap: section 3), VALUES-CELLS -> UNCAUGHT (gap), VALUES-ROWS -> UNCAUGHT (gap), SETOP-FIRST -> UNCAUGHT (gap), SETOP-COUNT -> UNCAUGHT (gap), FROM-COUNT -> UNCAUGHT (gap), GROUP-PRESENCE -> UNCAUGHT (gap), KEY-ADDED -> UNCAUGHT (gap), LOCK-WAIT-NOT-MERGED -> UNCAUGHT (gap), LOCK-NOT-PUSHED-DOWN -> UNCAUGHT (gap), INNER-OUTER-BY-NUMBER -> UNCAUGHT (no answer changed: section 5), LOCK-PUSHED-STAYS -> UNCAUGHT (no answer changed), LIMIT-PRESENCE -> UNCAUGHT (equivalent), VALUES-OUTPUTS -> UNCAUGHT (no answer changed), COMMON-TYPES -> UNCAUGHT (no answer changed), HAS-AGGREGATE -> UNCAUGHT (no answer changed), ITEM-COUNT -> UNCAUGHT (no answer changed), JOIN-COUNT -> UNCAUGHT (no answer changed), ATTNO -> UNCAUGHT (no answer changed), COLUMN-NAME -> UNCAUGHT (no answer changed), KEY-ADDED-COUNT -> UNCAUGHT (no answer changed), SUBQUERY-OUTPUTS -> UNCAUGHT (no answer changed), OWN-KEY-RAW -> UNCAUGHT (no answer changed), CHECK-LIST-RAW -> UNCAUGHT (no answer changed), DENIES-ANY-OPERATOR -> UNCAUGHT (equivalent: section 5), EMPTY-QUERY-PANICS -> UNCAUGHT (guard never reached: section 5)
-Followups: C-2s-F8
+Commit: bec2e8f65061bbfb7c037a386ec412f2ae8cef90
+Mutants: OFFSET -> t_subquery_twice, VALUES-CELLS -> t_subquery_twice, VALUES-ROWS -> t_subquery_twice, SETOP-FIRST -> t_subquery_twice, SETOP-COUNT -> t_subquery_twice, FROM-COUNT -> t_subquery_twice, GROUP-PRESENCE -> t_subquery_twice, KEY-ADDED -> t_subquery_twice, LOCK-WAIT-NOT-MERGED -> t_subquery_twice, LOCK-NOT-PUSHED-DOWN -> t_subquery_twice, COMPARED-TWICE -> t_subquery_twice (does not end in 150 s), REPEATS-FORGOTTEN -> t_subquery_twice (does not end in 150 s), BOTH-PASS-ON-REPEAT -> t_subquery_twice, LEFT-OVER-REFUSED -> t_subquery_twice, LEFT-OVER-ACCEPTED -> t_subquery_twice, OUTPUT-LAST -> t_subquery_twice, GROUP-CELL-SHARED -> t_subquery_twice, ORDER-CELL-SHARED -> t_subquery_twice, NAME-NOT-OUTPUT -> t_subquery_twice, GROUP-OUTPUT-AS-ORDER -> t_subquery_twice, REPEAT-FIRST-ONLY -> t_subquery_twice, VALUES-NAMES-LOST -> t_subquery_twice, BEFORE-OF-OTHER-SIDE -> UNCAUGHT (gap: C-2s-F9), SORT-DIFFERS-IS-FINAL -> UNCAUGHT (gap: C-2s-F9), OUTPUT-FORGOTTEN -> UNCAUGHT (equivalent in answers, cost only), CELLS-IN-EQ -> UNCAUGHT (no comparison of statements in src reads it)
+Followups: C-2s-F8, C-2s-F9, C-2s-F10
 
-Verdict on rework 1, `862222f4..81c765a8`. R1 is closed and no two different subqueries
-were held for one. Two defects: R2, the comparison takes 2^depth time; R3, statements that
-17.11 and the base bind are refused. Ten test rows are owed (section 3).
+Verdict on rework 2, `5c3961af..bec2e8f6`. R2 is closed: the comparison no longer grows with
+a power of the depth. Equality is 17.11's on 160,000 new pairs of key lists. One cost defect is
+left, polynomial and not in the depth (C-2s-F9). R3 was ruled into C-2m-F4.
 
-From the first gate (862222f4, on 2ef64f88) stands all it judged but R1; `bind/expr.rs` is
-unchanged since, confirmed. Evidence: `~/.cache/nv3-review/gate-C-2s-2/`.
+**What stands.** The diff touches `statement.rs` (the comparison's keys), `bind/query.rs` (four
+initial values) and `bind_surface.rs`. All else the verdicts 862222f4 and 5c3961af judged stands.
+Evidence: `~/.cache/nv3-review/gate-C-2s-3/`.
 
-## 1. R2: the comparison is exponential in the nesting depth
+## 1. Cost
 
-`Pairs::keys` (`src/statement.rs`) compares the expression keys of ORDER BY and GROUP BY
-for `written_alike`, and when that fails compares the same keys again as `added`. That is
-two recursions a level. With T(x) = x wrapped 18 or 20 times in `(SELECT 1 ORDER BY x)`:
+Release build, bind time alone. The last verdict's shapes (`r2.txt`):
 
-    SELECT T(t.a + 0), .. T(t.a + 7) FROM t GROUP BY t.a, T(t.a + 8), .. T(t.a + 15)
+| Shape | 81c765a8, whole process | base | tip |
+|---|---|---|---|
+| ORDER BY tower, 8 x 8, depth 20 | 27.77 s | 3.0 ms | 4.3 ms |
+| the same, depth 21, the parser's last | | 4.7 ms | 3.8 ms |
+| GROUP BY tower, depth 21 | | 6.1 ms | 5.5 ms |
+| 40 x 40, 400 ORDER BY keys | 16.9 s | 0.98 s | 1.15 s |
 
-| items x keys, depth | bytes | tip | base | 17.11 |
-|---|---|---|---|---|
-| 1 x 1, 20 | 861 | 0.45 s | 0.01 s | |
-| 8 x 8, 16 | 5,439 | 1.63 s | 0.02 s | |
-| 8 x 8, 18 | 6,079 | 6.50 s | 0.02 s | 1.8 ms |
-| 8 x 8, 20 | 6,719 | 27.77 s | 0.02 s | 1.6 ms |
+By reading, no place retries, tries both orders or numbers a key twice: each step of
+`Pairs::clause` passes a key; two siblings of one query meet once in the statement; `denies` and
+`same_node` never both go into the subqueries; an entry's query is in one FROM list.
+`check_target_list` compares every key with the entries, as at the base.
 
-Release build, whole process for the binder (`tw2.txt`), 17.11 in `set/out/tm.out`. All of
-these bind on 17.11, base and tip. Two more levels cost four times as much; so do twice the
-items and keys. The same with a FROM, with LIMIT, and with GROUP BY keys in the subquery. Towers
-in WHERE, FROM, HAVING, BETWEEN and IN lists are linear.
+- **Random search.** 2,600 level templates of my own (seeds 31 to 34), one to three holes, ORDER BY
+  and GROUP BY mixed, VALUES, set operations, FROM, NOT IN, templates alternating, repeats, each at
+  two depths: 5,200 statements. No growth with depth against the base. The 80 with the worst ratio,
+  measured again on one core with base and tip in turn: at most 1.5 times the base.
+- **Bushy towers**, each level's list respelled with repeats, up to 1.7 MB: at most 2.2 times
+  above 3 KB.
+- **Many items crossed with many keys, alike but at the end**, FROM inside: up to 6 times the base
+  (600 x 600 towers of depth 20: 1.2 s, 7.5 s). Accepted: the base stopped at the first entry's
+  number. Without a FROM the base takes 5.8 s for the same shape, and 17.11 takes as long as the
+  tip (300 x 300: 1.46 s, tip 1.7 s). It is D-9's price, and of no higher power.
+- **One query's keys numbered against 800 of its own outputs**: 3.1 times, 77 ms. 17.11 does the
+  same, and so does the base past 1,664 entries.
+- **C-2s-F9, a finding.** A key over a VALUES list or a set operation written as a name in
+  parentheses, `ORDER BY (column200)`, is looked up among the output names at every comparison:
+  items x keys x (keys of the list x columns), where the base compares their sum.
 
-The repair is small. A build that skips `written_alike` and decides by the numbers alone
-takes 0.02 s for the last row (`cf.txt`) and gave the tip's answer on every statement of
-h3, k0, kk1, kk2, j1, gany, ggroup and glimit (`last.txt`). It is evidence, not a patch.
+  | VALUES of 200 columns, 200 such keys | bytes | base | tip | 17.11 |
+  |---|---|---|---|---|
+  | 100 x 100 | 0.6 MB | 0.9 s | 3.5 s | |
+  | 200 x 200 | 1.3 MB | 2.4 s | 12.5 s | 1.2 s |
+  | 400 x 400 | 2.6 MB | 7.1 s | 46.8 s | |
+  | 400 x 400, names without parentheses | 2.3 MB | 4.8 s | 4.7 s | |
 
-Second, smaller: `numbered` is done anew for every pair, k^2 for k keys. 40 items x 40 keys
-with 200 ORDER BY keys each (138 KB) take 4.0 s, base 0.23; with 400 (282 KB) 16.9 s, base
-0.45. The rework should number a subquery's keys only after the cheap comparisons, or once.
+  The same over a set operation (3.4 s, 30.7 s). Keeping the place when the key is bound, eight
+  lines in `bind_output_order`, gives the base's time (6.2 s for 400 x 400) and the same answers on
+  my 160,000. Not a REWORK: no power of the depth, megabytes of an odd spelling, and the base is
+  slow on such lists too. The card's "a subquery's keys are numbered once" is wider than the truth
+  by this case.
 
-**Owed**: each key pair compared a bounded number of times a level, and a count or cost row
-on the tower above, crossed items x keys, that fails with the present code.
+## 2. The kept numbers
 
-## 2. R3: 17.11 and the base bind, the tip refuses
+- **Reading.** `output` and `repeats` follow from one query's own keys and select list and from the
+  table, compared with an empty map, so not from the pair at hand. A query is changed after its
+  binding by `coerce_subquery_output`, set operations' and INSERT's coercions and lock marks. Each
+  runs before an expression that is compared holds it, or changes only entries of the query's own
+  FROM. `group_by` and `group_numbers` are built together and not changed. A clone copies a number
+  with its tree. The entry D-5 takes out is never inside a node or key compared meanwhile.
+- **Checked.** A build that numbers anew at each read and asserts the kept number, and compares the
+  walk with the numbers as 17.11 defines them, ran on 1,163,947 statements: no assertion fired.
+- Out of `==` and Debug is right. Of 89,305 bound statements each bound twice and cloned, 0 differ in
+  `==` or Debug. `BoundStatement` is `Send`, `Sync` and unwind safe, by the compiler.
 
-    SELECT (SELECT 1 FROM (SELECT t.a) s LIMIT 1) FROM t
-      GROUP BY (SELECT 1 FROM (SELECT t.a) s LIMIT 1::int8)
+## 3. Equality
 
-is 42803 at the tip. The base did not look into a FROM subquery, so it bound these. The
-brief's "must be zero" is not: 26 of the 176 statements of `j1` and 10 of 180,000 random
-pairs (`r3.txt`). In a subquery whose outer column is in a FROM subquery or VALUES, these
-spellings are one tree in 17.11 and two here:
+- **By reading**, 17.11's rule: a key is the first select list entry equal to it, an implicit cast
+  aside, else the first added one, else new; one already in the clause is dropped whatever its sort;
+  ORDER BY adds before GROUP BY. Two unequal new keys can be one entry only as the same output
+  column, since an added entry is its expression.
+- **160,000 pairs** (`gk.py`, seeds 60661 and 7717): lists reordered, repeated, respelled by
+  position, name and expression, sorts changed, one or two levels, correlated, in SELECT, DISTINCT,
+  VALUES, set operations, FROM and parentheses. 88,407 bind on 17.11.
+- As written, 1,581 bind here and not there, all by C-2s-F10. With the parentheses taken off bare
+  names, which is the same statement to 17.11: **0 held for one that differ**. 833 refused that run
+  there, all 42702, C-2l-F3, older.
+- Against 81c765a8, 817 answers change, all the VALUES repair, 0 away from 17.11.
 
-- `int8(t.a)` and `t.a::int8`; `coalesce(t.c, 1)` and `coalesce(t.c, 1::int8)`;
-  `LIMIT 1` and `LIMIT 1::int8`, the same for OFFSET; `LIMIT 1` and `FETCH FIRST ROW ONLY`
-- `IN (1)` and `= 1`; `NOT IN (1)` and `<> 1`; `IN (1, 2)` and `= ANY (ARRAY[1,2])`
-- `IN (SELECT ..)` and `= ANY (SELECT ..)`; `NOT IN (SELECT ..)` and `NOT (.. IN ..)` or
-  `NOT (.. = ANY ..)`
-- `CASE` without ELSE and with `ELSE NULL`; `IS NOT DISTINCT FROM` and `NOT (.. IS
-  DISTINCT FROM ..)`
+## 4. The base's behaviour
 
-It fails closed. RESULT.md and the C-2m-F4 row call them "refused here and at the base";
-for these places that is false. **Owed**: repair them, or a ruling by the orchestrator, in
-the card, that takes this regression into C-2m-F4 (which closes before C-5). I do not rule
-it: it is behaviour the card said would not change.
-
-## 3. Rows owed for the comparison's own fields
-
-`bind_surface` stays green with each of these checks taken out. All but the last then bind
-statements that 17.11 refuses, the worse error (`mut3.txt`, `mut4a.txt`, `mut5.txt`,
-`mut7.txt`). The code is right; no test holds it. Pairs X, Y for
-`SELECT DISTINCT X FROM t ORDER BY Y`, or of that kind:
-
-- OFFSET: `(SELECT (t.c - 2) OFFSET '1')`, `(SELECT (t.c - 2) OFFSET $1)` (GROUP BY, HAVING)
-- VALUES-CELLS: `(SELECT 1 FROM (VALUES (1), (2)) s)`, `(.. (VALUES (2), (1)) s)`
-- VALUES-ROWS: `(VALUES (t.a), (1))`, `(VALUES (t.a), (1), (t.a))` in FROM
-- SETOP-FIRST: first arm `u y JOIN u w`, first arm `u w JOIN u y`, both reading `y.a`
-- SETOP-COUNT: `EXISTS (SELECT 1 UNION SELECT 1)`, the same with a third arm
-- FROM-COUNT: `EXISTS (SELECT 1 FROM u)`, `EXISTS (SELECT 1 FROM u, t x)`
-- GROUP-PRESENCE: `EXISTS (SELECT 1 FROM u)`, `EXISTS (SELECT 1 FROM u GROUP BY a)`
-- KEY-ADDED: `(SELECT 1 FROM u ORDER BY count(*))`, `(SELECT 1 FROM u ORDER BY count(a))`
-- LOCK-WAIT-NOT-MERGED: `FOR UPDATE SKIP LOCKED FOR SHARE NOWAIT`, `FOR UPDATE NOWAIT`
-- LOCK-NOT-PUSHED-DOWN: a lock on a FROM subquery (kk1 changes one answer)
-
-## 4. What was measured and is right
-
-- **R1.** The first gate's 420,000 (gany, gdml, glimit, gjoin, ggroup): 0 that 17.11 and
-  the base bind and the tip refuses, 0 that both refuse and the tip binds, 0 panics. The
-  first verdict's section 1 statements are rows of `t_subquery_twice`, which passes.
-- **Two for one.** 186,000 pairs of my own generator, seeds 1, 7119, 7219, 7319, 7419,
-  one change each of 20 kinds, and 145 pairs by hand with their mirrors (`h3`, `h4`):
-  0 different subqueries held for one. What binds here and is refused there (263 and 10)
-  is 42702, C-2o-F6, older and not the comparison. By `j1`: `LIMIT '1'` with `FETCH FIRST
-  ROW ONLY` is one tree here, ruled E-5.
-- **Fields not read** (levels, columns, group columns, lock lists, the column clause): each
-  is implied by what is read, but only while the slice refuses column alias lists, TABLESAMPLE,
-  ONLY, LATERAL, WITH, DISTINCT ON, windows and the like (all refused in `m0`). C-2s-F8.
-- **The map** is one to one both ways and kept over the whole pair. An entry left from a
-  failed attempt can only refuse.
-- **E-6.** Right in the select list, HAVING, ORDER BY, under CASE and IS NULL, and with
-  merged columns on the left. `<> ALL`, another left or right side, and a NOT IN key for an
-  IN item are refused as in 17.11. NOT IN lists over an IN list bind at the base too
-  (C-2m-F4). Narrower, at the base too: `NOT (a IN X)` against `a NOT IN X`.
-- **Equal trees.** Every statement that binds at base and tip has the same tree but for the
-  two new fields: 0 others in the first gate's five, l1, l2, l2e, l3, r1, mx and all of mine.
-  The five sets l1 to r1: 0 bound here and refused there, 0 refused here alone.
-- **Stack.** `parse::MIN_STACK`'s known worst is 2,357 KiB release and 8,440 debug, the same
-  at base and tip. Towers of comparisons need at most 327 KiB release, 1,511 debug. Length
-  does not recurse: 4,000 UNION arms, 9,000 operators and 5,000 rows bind on 512 KiB.
-- **API.** The surface lint passes. No derived `==` on `Expr`, `Rte`, `SortKey` or a query is
-  used in `src/` outside the derives, so the new fields change no answer.
+- The earlier gates' 23 sets, 1,003,947 statements: 0 answers differ from 81c765a8, 0 panics.
+- Mine: 0 panics. 25 that 17.11 and the base bind are refused here, and at 81c765a8: one writing has
+  `ORDER BY (a)`, the other `ORDER BY a`, with the outer column in a FROM subquery or VALUES. These
+  are outside the R3 list as written. **Ruled:** the same kind as R3 (the base did not look there),
+  they fail closed, and go when C-2s-F10 is repaired. Two of two faults name the other one.
+- Bound trees, the new fields aside: 90,195 that bind at both (19 sets), 0 others.
 
 ## 5. Mutants
 
-- Each on a fresh extract of the crate; the pristine source passes 17 before and after.
-- "No answer changed" in the header is measured, not proved: on h3 (512) and k0 (6,000) for
-  all, and kk1 (45,000) or h4 (34) for most. By reading, ITEM-COUNT, JOIN-COUNT, HAS-AGGREGATE and
-  KEY-ADDED-COUNT are implied by another check, and LIMIT-PRESENCE by `option`.
-- **EMPTY-QUERY-EQUAL's guard**: an assertion in its place never fired on h3, k0, kk1, kk2,
-  j1, gany, ggroup, glimit. By reading no statement reaches it: the entry taken out during a
-  walk is never inside the item walked. Right to keep; it fails closed.
-- **DENIES-ANY-OPERATOR** is equivalent: the operator follows from the types compared next.
-  0 answers changed on h3, k0, gany, ggroup, glimit, kk1, kk2.
+- The ten owed rows each kill their mutant. With 5c3961af's code `t_subquery_twice` fails on the
+  VALUES pair; with that pair taken out it does not end in 150 s.
+- **Two gaps, the code being right.** BEFORE-OF-OTHER-SIDE reads the second list's earlier keys up to
+  the first list's place, and holds two subqueries for one 1,871 times in my sets.
+  SORT-DIFFERS-IS-FINAL refuses 4,001 that should bind. Rows in C-2s-F9.
+- **OUTPUT-FORGOTTEN** is equivalent in answers: the number is a function of the query alone, and 0
+  of 211,512 statements change. It costs 1.5 times at 400 keys.
+- The other uncaught ones the implementer names are in code 5c3961af judged.
 
-## 6. Gate run and scope
+## 6. Stack, gate run, scope
 
-- Scaffold's `fresh-gate.sh` of bbdd3d4b, once: commit 81c765a8, base bbdd3d4b, last line
-  `GATE EXIT=0`. Its stderr holds one line, `sh: 0: getcwd() failed`.
-- Four files changed, all in Touch only.
-- Its checkout `/tmp/tmp.K8vwaCRLb1` is still there: the tool harness refused the `rm -rf`.
-- Not run: the implementer's own 2.4 million saved statements; the first gate's 38 mutants.
+- `parse::MIN_STACK`'s known worst is 2,357 KiB release and 8,440 debug, at base and tip. My towers
+  of keys need at most 279 KiB release and 1,215 debug, 8 and 16 more than the base.
+- Scaffold's `fresh-gate.sh` of bbdd3d4b, once: commit bec2e8f6, base bbdd3d4b, last line `GATE
+  EXIT=0`. Stderr: `sh: 0: getcwd() failed`. Acceptance lines 1 to 11 pass.
+- Every changed file is in Touch only.
+- Not run: the implementer's 2.4 million saved statements and their 86 mutants as a set.
 
-## Follow-up
+## Follow-ups
 
-**C-2s-F8** (P; not a fault today; not before C-5). The card that admits a column alias
-list, TABLESAMPLE, ONLY, LATERAL, a WITH, DISTINCT ON, aggregate ORDER BY or a window must
-extend `Pairs` with it: `Rte.columns`, for one, is not compared, so two subqueries that
-differ only there would be held for one.
+**C-2s-F9** (P; this card's; before C-5, with C-2m-F4 if that is sooner). `bind_output_order` keeps the
+output column's place for a name in parentheses, as it does for a position or a bare name, so that
+`Whole::keys` looks up nothing; a cost row on the shape of section 1. And two rows of
+`t_subquery_twice`: `EXISTS (SELECT d FROM u GROUP BY d, d)` against `EXISTS (SELECT d FROM u GROUP BY
+d, a, d)` is refused; `EXISTS (SELECT d FROM u ORDER BY u.a, a DESC)` against `.. ORDER BY u.a, a)`
+binds.
 
-C-2s-F5 closes with this card once the rework is right.
+**C-2s-F10** (P; predates the card; before C-5: it sorts by another column without an error). 17.11
+drops parentheses, so `ORDER BY (a)` and `GROUP BY (a)` are the bare name. Here `(a)` is an
+expression over the input. `SELECT d AS a FROM u ORDER BY (a)` sorts by `u.a`, there by `d`; `SELECT d
+AS x FROM u ORDER BY (x)` is 42703 and runs there. One card with C-2s-F6, C-2l-F3 and C-2m-B.
+
+**C-2s-F8** (P; from 5c3961af; no fault today; not before C-5). The card that admits a column alias
+list, TABLESAMPLE, ONLY, LATERAL, a WITH, DISTINCT ON, aggregate ORDER BY or a window must extend
+`Pairs` with it: `Rte.columns`, for one, is not compared, so two subqueries that differ only there
+would be held for one.
+
+Carried over: E-5 (IN list, BETWEEN and their written forms, `LIMIT '1'` and FETCH FIRST ROW ONLY are
+one tree here) goes to C-2m-F3 and C-2m-F4; R3's list is C-2m-F4's, before C-5. C-2s-F5 closes with
+this card.
