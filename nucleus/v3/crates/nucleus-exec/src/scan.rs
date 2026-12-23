@@ -20,7 +20,9 @@ pub const LOCATOR: u16 = 0;
 
 /// Something that gives rows a batch at a time: a scan, or a whole pipeline.
 pub trait Source: std::fmt::Debug + Send {
-    /// The next rows, or `None` after the last. It is not called again after that or an error.
+    /// The next rows, or `None` after the last. It is not called again after that or an
+    /// error: a source that is, never answers an error with `None`, which would pass for the
+    /// end of its rows.
     fn next(&mut self, cx: &Context) -> Result<Option<Batch>, ExecError>;
 }
 

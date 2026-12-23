@@ -1,4 +1,4 @@
-//! D1–D4 and C1–C4, with the double's operators.
+//! D1–D5 and C1–C4, with the double's operators.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::sync::atomic::Ordering;
@@ -79,9 +79,11 @@ fn answer(
     let scan = storage(rows, broken).scan(1, &[1, 2]).unwrap();
     let mut pipeline = Pipeline::new(scan, operators);
     let (lines, error) = drain(&mut pipeline, &cx);
-    assert!(
-        matches!(pipeline.next(&cx), Ok(None)),
-        "nothing after the end"
+    let again = pipeline.next(&cx).map(|batch| batch.map(|b| b.count()));
+    let last = error.clone().map_or(Ok(None), Err);
+    assert_eq!(
+        again, last,
+        "nothing after the end, and an error is no end (D5)"
     );
     drop(pipeline);
     assert_eq!(account.used(), 0, "all memory is given back");
@@ -154,6 +156,50 @@ fn a_batch_that_does_not_fit_goes_through_in_halves() {
         }
     }
     assert!((1..200).contains(&refused), "{refused}");
+    // Refused while it pulls its other input, an operator has changed; given its rows again
+    // it must not take what it has for all of that input.
+    let mut whole = 0;
+    for cap in (0..4000).step_by(50) {
+        let (cx, account) = context(cap, 8);
+        let scan = |rows| storage(rows, false).scan(1, &[1, 2]).unwrap();
+        let build = Build {
+            input: Pipeline::new(scan(&rows), Vec::new()),
+            held: Vec::new(),
+        };
+        let mut pipeline = Pipeline::new(scan(&rows[..5]), vec![Box::new(build)]);
+        let (lines, error) = drain(&mut pipeline, &cx);
+        match error {
+            None => assert_eq!(lines, vec!["64"; 5], "{cap}"),
+            Some(error) => assert_eq!(error.parts().sqlstate, "53200", "{cap}"),
+        }
+        whole += usize::from(!lines.is_empty());
+        drop(pipeline);
+        assert_eq!(account.used(), 0);
+    }
+    assert!((1..80).contains(&whole), "{whole}");
+}
+
+/// Pulls all of another input at the first batch, as a hash join its build side, and gives
+/// the number of its rows for each row.
+#[derive(Debug)]
+struct Build {
+    input: Pipeline,
+    held: Vec<Batch>,
+}
+
+impl Operator for Build {
+    fn push(&mut self, cx: &Context, batch: &Batch) -> Result<Given, ExecError> {
+        while let Some(more) = self.input.next(cx)? {
+            self.held.push(more);
+        }
+        let count: usize = self.held.iter().map(Batch::count).sum();
+        let count = Int(i32::try_from(count).unwrap());
+        let one = vector(Kind::Int4, &[count], &cx.account)?.into_constant()?;
+        Ok(Given {
+            batch: Some(batch.with_columns(vec![Arc::new(one)])?),
+            ..Given::default()
+        })
+    }
 }
 
 /// Takes a batch of at most `most` rows, gives each row `times` times, and says at the end
@@ -207,6 +253,20 @@ impl Operator for Repeat {
     }
 }
 
+/// A source that gives all it has at once, whatever it is asked for.
+#[derive(Debug)]
+struct Greedy(Box<dyn Source>);
+
+impl Source for Greedy {
+    fn next(&mut self, cx: &Context) -> Result<Option<Batch>, ExecError> {
+        let batch_rows = 1024;
+        self.0.next(&Context {
+            batch_rows,
+            ..cx.clone()
+        })
+    }
+}
+
 fn repeats(size: usize, most: usize, take: Option<usize>) -> (String, String) {
     let log = Arc::new(Mutex::new(Vec::new()));
     let repeat = |name, most, times| -> Box<dyn Operator> {
@@ -250,6 +310,18 @@ fn batches_go_depth_first_and_the_ends_in_order() {
             format!("a1,b1,b1,a1,b1,b1,a1,b1,b1,{ends}")
         )
     );
+    // A batch that is longer than was asked for reaches no operator, and no caller.
+    let (cx, _) = context(1 << 20, 2);
+    let all: Vec<(i32, i32)> = (4..9).map(|n| (n, 1)).collect();
+    for operators in [Vec::new(), vec![Box::new(NOT_THREE) as Box<dyn Operator>]] {
+        let scan = Greedy(storage(&all, false).scan(1, &[1, 2]).unwrap());
+        let mut pipeline = Pipeline::new(Box::new(scan), operators);
+        let mut counts = Vec::new();
+        while let Some(batch) = pipeline.next(&cx).unwrap() {
+            counts.push(batch.count());
+        }
+        assert_eq!(counts, [2, 2, 1]);
+    }
     // Three rows, two at most: one, then two.
     assert_eq!(
         repeats(9, 2, None),
@@ -310,12 +382,16 @@ fn many_operators_and_pipelines_do_not_nest_calls() {
     let done = std::thread::Builder::new()
         .stack_size(128 << 10)
         .spawn(move || {
-            let (cx, _) = context(1 << 24, 1);
+            let (cx, account) = context(1 << 24, 1);
             let operators = (0..20_000)
                 .map(|_| Box::new(NOT_THREE) as Box<dyn Operator>)
                 .collect();
             let scan = storage(&rows, false).scan(1, &[1, 2]).unwrap();
-            drain(&mut Pipeline::new(scan, operators), &cx)
+            let got = drain(&mut Pipeline::new(scan, operators), &cx);
+            // The list of what is left to do, here the ends of them all, is charged.
+            assert!(account.peak() > 20_000 * size_of::<usize>());
+            assert_eq!(account.used(), 0);
+            got
         });
     assert_eq!(
         done.unwrap().join().unwrap(),
