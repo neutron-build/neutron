@@ -3,6 +3,10 @@
 //!
 //! - `t_wal_chain_crash`: the `SegmentEnd` and exact-end hops under power
 //!   cuts (§15.1, I-WAL-CHAIN; PREV-HOP-WRONG);
+//! - `t_wal_chain_crash_batches` (card A-6c-B): the same stream through the
+//!   group-commit writer, with batches written and synced out of order under
+//!   power cuts (§15.1; SEAL-STALE-HEAD, ACK-OVER-HOLE,
+//!   SYNC-OWN-SEGMENTS-ONLY). One task: `HookEnv::during` places the order;
 //! - `t_seg_ack_durable`: acked means the writer's synced report, S3 of
 //!   §15's stand-ins (I-RO-OPEN; SEG-ACK-BEFORE-DURABLE, SEG-LEN-NOT-DURABLE);
 //! - `t_wal_exact_segment_end`: the walk's valid end and the writer's tail
@@ -10,7 +14,8 @@
 //! - `t_wal_start`: segment 0's creation, the recycling order under lost
 //!   renames and its targets, and the walk's start (I-WAL-START;
 //!   START-SEG-AS-END, SEG0-LAZY, RECYCLE-UNORDERED, and S-STORE 7.17's
-//!   RECYCLE-TARGET-LOW and START-SEG-SHORT-AS-END);
+//!   RECYCLE-TARGET-LOW and START-SEG-SHORT-AS-END), with A-6b-F2's run, whose
+//!   append position lies in a segment above every segment present;
 //! - `wal_model`: three boots over histories of crashes against a plain
 //!   list of expected records (SYNC-OWN-SEGMENTS-ONLY).
 //!
@@ -33,9 +38,11 @@ use std::sync::{Arc, Mutex};
 
 use nucleus_env::sim::{Sim, SimEnv};
 use nucleus_env::{Env, EnvError, MemEnv};
+use nucleus_store::crc::crc32c;
 use nucleus_store::wal::append::{Appended, Appender, Resume};
 use nucleus_store::wal::segment::{create_wal, recycle_below};
 use nucleus_store::wal::walk::{StopReason, Walk, WalkEnd, WalkStart};
+use nucleus_store::wal::writer::{CommitMode, Writer};
 use nucleus_store::wal::{PREV_NONE, RecordKind};
 use wal_common::*;
 
@@ -507,6 +514,176 @@ fn t_wal_chain_crash() {
     eprintln!(
         "t_wal_chain_crash: Y per mode {yields:?}; {rounds} rounds; {lost_unreported} rounds lost a written, unreported record"
     );
+}
+
+// ---------------------------------------------------------------------
+// t_wal_chain_crash_batches (§15.1, I-WAL-CHAIN; SEAL-STALE-HEAD)
+// ---------------------------------------------------------------------
+
+/// How many records are in flight together.
+const GROUP: usize = 4;
+
+/// The writer's life with batches out of order (§12.5: "the test orders the
+/// writes and syncs, and the writer still seals in LSN order"). `plan`, part
+/// of fixture F, goes [`GROUP`] records at a time, all reserved before the
+/// first write. The first is written. Inside the second's first `write_at`
+/// the third and fourth are written and a sync runs: it covers their
+/// segments' bytes too, and reports the first's end, since the second is a
+/// hole. Then the second is written, and one more sync covers the four.
+fn batches_life(
+    env: &SimEnv,
+    resume: Resume,
+    plan: &[Plan],
+    progress: &Arc<Mutex<Progress>>,
+) -> Result<(), EnvError> {
+    let env = Arc::new(HookEnv::new(env.clone()));
+    let w: Writer<_> =
+        Writer::new(Arc::clone(&env), S, 1, resume, 0, u64::MAX).map_err(to_env_error)?;
+    let w = Arc::new(w);
+    for group in plan.chunks(GROUP) {
+        let mut reserved = Vec::new();
+        for p in group {
+            // `n` is the record's place in fixture F, from 1; the body's own
+            // ts is a placeholder.
+            let ddl = ddl_payload(p.len, p.n - 1);
+            let (a, _) = w
+                .append_commit(&commit(p.boot, p.n, 1, &ddl), || Ok(p.commit_ts))
+                .map_err(to_env_error)?;
+            reserved.push(a);
+        }
+        if let Some(second) = reserved.get(1) {
+            let at = second.segment_end.map_or(second.lsn, |(q, _)| q);
+            let (w, shared) = (Arc::clone(&w), Arc::clone(progress));
+            env.during("write_at", &seg_name(seg_of(at)), at % S, move || {
+                // An error in here has stopped the writer, and the outer call
+                // returns it. In the last group the third is not there.
+                let _ = w.write_ready();
+                let _ = w.write_ready();
+                if let (Ok(true), Ok((_, durable))) = (w.sync_ready(), w.frontiers()) {
+                    progress_lock(&shared).reports.push(durable);
+                }
+            });
+        }
+        for a in reserved {
+            w.commit(a.end, CommitMode::Off).map_err(to_env_error)?;
+            progress_lock(progress).appended.push(a);
+        }
+        let end = w.position().map_err(to_env_error)?;
+        w.commit(end, CommitMode::On).map_err(to_env_error)?;
+        progress_lock(progress).reports.push(end);
+    }
+    Ok(())
+}
+
+/// Whether a whole record of `list` lies on the device: read there, with its
+/// own `lsn` and a `crc` that holds.
+fn whole_on_disk(sim: &Sim, r: &Seen) -> bool {
+    let Some(id) = sim.file_id(&seg_name(seg_of(r.lsn))).ok().flatten() else {
+        return false;
+    };
+    let bytes = sim.disk().durable_read(id, r.lsn % S, u64::from(r.len));
+    lsn_of(&bytes) == r.lsn && crc_of(&bytes) == crc32c(0, &bytes[12..])
+}
+
+/// Batches in flight, written and synced out of order, under power cuts
+/// (§15.1; [`batches_life`]). `fresh` is a new WAL and all of fixture F.
+/// `resumed` follows a process that appended records 1 to 5, synced nothing
+/// and crashed: the writer resumes at 1024 with `durable_end` at the walk's
+/// start (§12.4 "After recovery"), so its first sync must cover segment 0,
+/// which it never wrote. Every crash point runs in P0, P1, P2 and C. The walk
+/// accepts a prefix of the oracle's stream and stops, never at a splice, and
+/// covers every report; the reports themselves are the oracle's record ends,
+/// never one past a hole.
+#[test]
+fn t_wal_chain_crash_batches() {
+    let plan = fixture_f();
+    let oracle = seen_stream(&oracle_stream(0, &plan));
+    assert_eq!(oracle.len(), 25, "the stream ends at 4212 with 25 records");
+    let ends: Vec<u64> = oracle
+        .iter()
+        .filter(|r| r.kind == RecordKind::Commit)
+        .map(end_of)
+        .collect();
+    for (variant, held) in [("fresh", 0usize), ("resumed", 5)] {
+        // What the first life's appender returned.
+        let recorded = Mutex::new(Vec::<Appended>::new());
+        let mut setup = |sim: &mut Sim| {
+            create_life(sim);
+            if held > 0 {
+                let progress = progress();
+                let shared = Arc::clone(&progress);
+                let life = append_life(CREATING, 1, &plan[..held], &[]);
+                let out = sim.run_life(1, None, move |env, _t| life(env, &shared));
+                assert_clean(&out);
+                *recorded.lock().unwrap() = progress_lock(&progress).appended.clone();
+            }
+        };
+        setup(&mut machine(0, &P0));
+        let resume = recorded
+            .lock()
+            .unwrap()
+            .last()
+            .map_or(CREATING, |a| Resume {
+                append_pos: a.end,
+                prev_lsn: a.lsn,
+                prev_crc: a.crc,
+                durable_end: 0,
+            });
+        assert_eq!(resume.append_pos, if held == 0 { 0 } else { 1024 });
+        // The reports of a life without a crash, and those of them that a
+        // group's first sync makes, with a hole in front of the rest.
+        let (mut reports, mut firsts) = (Vec::new(), Vec::new());
+        for group in ends[held..].chunks(GROUP) {
+            if group.len() > 1 {
+                reports.push(group[0]);
+                firsts.push(group[0]);
+            }
+            reports.push(group[group.len() - 1]);
+        }
+        let life = |env: &SimEnv, progress: &Arc<Mutex<Progress>>| {
+            batches_life(env, resume, &plan[held..], progress)
+        };
+        let (mut rounds, mut holes, mut between) = (0usize, Vec::new(), 0usize);
+        for mode in [P0, P1, P2, C] {
+            let mut behind_hole = 0usize;
+            rounds += sweep_rounds(&mode, &mut setup, &life, &start0(), |k, round| {
+                let what = format!("{variant}, {} at crash point {k}", mode.name);
+                let m = check_prefix(&round.walk, &round.seen, &oracle, 0, &what);
+                check_covered(m, &oracle, &round.progress.reports, &what);
+                if mode.power_cut.is_none() {
+                    check_process(m, &oracle, &round.progress.appended, held, &what);
+                }
+                let made = &round.progress.reports;
+                assert!(
+                    reports.starts_with(made),
+                    "{what}: reports {made:?}, not a prefix of {reports:?}"
+                );
+                if k == 0 {
+                    assert_eq!(m, 25, "{what}: the whole stream");
+                    assert_eq!(made, &reports, "{what}: two syncs a group, in this order");
+                    assert_eq!(made.last(), Some(&4212));
+                }
+                // The walk stopped where record `m` would be: the hole.
+                let mut behind = oracle.iter().skip(m + 1);
+                behind_hole += usize::from(behind.any(|r| whole_on_disk(&round.sim, r)));
+                between += usize::from(made.last().is_some_and(|r| firsts.contains(r)));
+            });
+            holes.push((mode.name, behind_hole));
+        }
+        // A P0 cut keeps nothing unsynced: a record behind the hole there was
+        // written early and covered by the group's first sync.
+        assert!(
+            holes[0].1 > 0,
+            "{variant}: no synced record behind a hole in P0"
+        );
+        assert!(
+            between > 0,
+            "{variant}: no crash between a group's two syncs"
+        );
+        eprintln!(
+            "t_wal_chain_crash_batches {variant}: {rounds} rounds; {between} between a group's two syncs; with a whole record behind the hole {holes:?}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -1062,6 +1239,17 @@ fn t_wal_start() {
             .collect();
         firsts.sort_unstable();
         assert_eq!(firsts, vec![5120, 6144, 7168, 8192, 9216]);
+    }
+    // A-6b-F2: the append position, 4500, lies in segment 4096, above every
+    // segment present, so the targets count from it and not from the highest
+    // name (RECYCLE-TARGET-LOW, the form that knows only the names).
+    {
+        let env = MemEnv::new(5);
+        for seg in [0u64, 1024, 2048] {
+            zeros(&env, seg);
+        }
+        let pairs = recycle_below(&env, S, 3072, 4500).expect("the run");
+        assert_eq!(pairs, vec![(0, 5120), (1024, 6144), (2048, 7168)]);
     }
     // S-STORE 7.17: a walk from a start whose segment ends before a byte
     // the walk needs, at the start itself and after records the walk

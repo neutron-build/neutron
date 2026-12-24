@@ -1,74 +1,48 @@
-//! A serial appender: a single-threaded WAL writer (card A-6b; S-STORE
-//! §12.2, "Records never span segments", the chain head and the order of
-//! sealing; §12.4 in its serial form; §12.5's writer rule).
+//! A serial appender: the group-commit writer driven by one thread (cards
+//! A-6b and A-6c-B; S-STORE §12.4 in its serial form).
 //!
-//! The group-commit writer (`super::writer`) has the same placement, chain
-//! head, write rule and error latch, inside an append critical section and
-//! over batches in flight.
+//! [`Appender`] is a **driver**, for tests and for a single-threaded caller
+//! with a stream of its own making. It holds a [`Writer`] and makes one
+//! append and its write, or one sync, per call. Placement, the chain, the
+//! write rule (§12.5), the range a sync covers, the frontiers and the stop
+//! (§9.2) are the writer's: `super::writer` states and owns those
+//! invariants, and there is no second implementation of them here. So the
+//! tests that run over an `Appender` judge the writer's code.
+//!
+//! A store must not append through it. It appends a record as it is, at the
+//! record's own `commit_ts`, outside the I-WAL-TS-ORDER section and without
+//! the open-chunk set.
 //!
 //! # Invariants this module owns
 //!
-//! - **Placement** (§12.2): a record goes at the append position when it
-//!   ends exactly at its segment's end or leaves room for a `SegmentEnd`
-//!   after it (A-6a's `place`); otherwise a `SegmentEnd` goes there and the
-//!   record at the next segment's first LSN. So a segment never ends with a
-//!   gap shorter than a `SegmentEnd` (mutant SEG-TAIL-SHORT is `place`'s).
-//! - **The chain** (§12.2, I-WAL-CHAIN): every record is sealed with the
-//!   chain head, the start and `crc` of the record reserved just before it,
-//!   `SegmentEnd` included (mutant PREV-HOP-WRONG: the record after a
-//!   `SegmentEnd` names that `SegmentEnd`), and the head moves with the
-//!   append position. A `SegmentEnd` carries the writing boot's id and
-//!   `n = 0`. Every record carries the boot id of the boot that wrote it.
-//! - **The write rule** (§12.5): before this appender's first write into a
-//!   segment, [`ensure_segment`] has returned for it in this boot: the
-//!   segment's creation or rename and its preallocated length are durable.
-//! - **The synced report** (§12.4): `sync` syncs every segment that holds a
-//!   byte in `[durable_end, written_end)`, not only those this appender
-//!   wrote, and reports `durable_end`. A resumed appender starts with
-//!   `durable_end` below `written_end`, since the bytes in between may be a
-//!   crashed process's unsynced writes (I-BOOT-DURABLE, whose pin for the
-//!   group-commit writer is in `super::writer`'s tests).
-//! - **The error latch** (§9.2): an `Env` error from `ensure_segment`,
-//!   `write_at` or `sync_data` is stored, returned, and returned again by
-//!   every later `append` and `sync`. `durable_end` never moves past it, and
-//!   the appender makes no further `Env` call: a failed WAL `sync_data` is
-//!   never retried as if its bytes were safe.
-//! - **Memory**: at most one `SegmentEnd` and one record in bytes at a
-//!   time, and the handles of the segments from `durable_end`'s to the
-//!   append position's. Steps 1–4 of an `append` do no I/O and leave the
-//!   appender unchanged on error.
+//! - **Serial**: `append` returns once the record's bytes are written, so
+//!   `written_end` equals the append position between two calls, and at most
+//!   one record and its hop's `SegmentEnd` are in flight.
+//! - **What it reports is what succeeded**: the append position, the chain
+//!   head and `durable_end` are the driver's own copies, moved only by a call
+//!   that returns `Ok`. The writer's own move at the reservation, before the
+//!   write (§12.4 "Append"), so after a failed write they stand past a
+//!   record that is not in the file; these do not.
 //!
-//! What is durable when a report says `durable_end = L`: every record byte
+//! What is durable when `sync` reports `durable_end = L`: every record byte
 //! below `L` was written before a `sync_data` of its segment that completed,
 //! and every segment holding such a byte had its creation or rename and its
-//! length made durable before its first byte was written. After any power
-//! cut that follows the report, a walk's valid end is at or above the end of
-//! every record below `L`, or the walk reports damage that is not a stop.
+//! length made durable in the boot that wrote it, before its first byte was
+//! written. After any power cut that follows the report, a walk's valid end
+//! is at or above the end of every record below `L`, or the walk reports
+//! damage that is not a stop.
 //!
 //! # What it does not own
 //!
-//! The append critical section, batches in flight, the frontiers over the
-//! contiguous prefix (I-ACK-PREFIX), sealing order across batches,
-//! `synchronous_commit`, group commit and the open-chunk set's entries
-//! (`super::writer`); chunked transactions (A-6d); recycling and the
-//! bound it uses (`segment::recycle_below`; A-7c); the writer's start
-//! state at open (A-7d passes the walk's valid end, its chain head and
-//! `durable_end` at the walk's start); the store's poison mark, to which
-//! A-7c wires this latch's error.
+//! Everything `super::writer` owns, and what that module hands on; [`Resume`]
+//! and [`Appended`], defined here, are the writer's types too.
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use crate::store::StoreError;
-use crate::wal::record::SEGMENT_END_LEN;
-use crate::wal::segment::{check_seg_size, ensure_segment, segment_first, segment_path};
-use crate::wal::{Body, Chain, Record, TxnId, encode, place};
-use nucleus_env::{Env, EnvError, File, OpenMode};
-
-/// The `Invalid` error of this module.
-fn invalid(what: impl std::fmt::Display) -> StoreError {
-    StoreError::Invalid(format!("WAL append: {what}"))
-}
+use crate::wal::Record;
+use crate::wal::writer::{CommitMode, Writer};
+use nucleus_env::Env;
 
 /// Where an appender resumes (§12.4 "After recovery"): the append position
 /// and `written_end` at the valid end, the chain head from the recovery
@@ -105,272 +79,81 @@ pub struct Appended {
     pub segment_end: Option<(u64, u32)>,
 }
 
-/// A single-threaded WAL writer over `env` (the module doc). One thread
-/// uses it at a time; it takes no lock.
-pub struct Appender<'e, E: Env> {
-    /// The environment every call goes through (§2).
-    env: &'e E,
-    /// `wal_seg_size`.
-    seg_size: u64,
-    /// The boot id every record it appends carries (§12.2).
-    boot: u32,
-    /// The append position.
+/// A single-threaded WAL writer over `env`: the serial driver of a
+/// [`Writer`] (the module doc). One thread uses it at a time.
+pub struct Appender<'e, E: Env>
+where
+    E::File: Send + Sync,
+{
+    /// The writer it drives: `W_buf` unbounded, no frontier.
+    writer: Writer<&'e E>,
+    /// The append position, as the last call that returned `Ok` left it.
     pos: u64,
-    /// The chain head: the start and `crc` of the record reserved last.
+    /// The chain head there: the start and `crc` of the record before it.
     head: (u64, u32),
-    /// `written_end`: equal to `pos` in a serial writer, since each write
-    /// returns before the next reservation.
-    written: u64,
-    /// `durable_end`: what the last `sync` reported.
+    /// `durable_end`: what the last `sync` that returned `Ok` reported.
     durable: u64,
-    /// Open handles, by first LSN, of the segments from `durable_end`'s to
-    /// the append position's. Dropped as `durable_end` moves past them.
-    handles: BTreeMap<u64, E::File>,
-    /// The segments [`ensure_segment`] has returned for in this appender
-    /// (the write rule): only these are written to.
-    ensured: BTreeSet<u64>,
-    /// The latched `Env` error, once one has occurred.
-    failed: Option<EnvError>,
 }
 
-impl<E: Env> fmt::Debug for Appender<'_, E> {
+impl<E: Env> fmt::Debug for Appender<'_, E>
+where
+    E::File: Send + Sync,
+{
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Appender")
-            .field("seg_size", &self.seg_size)
-            .field("boot", &self.boot)
             .field("pos", &self.pos)
             .field("head", &self.head)
-            .field("written", &self.written)
             .field("durable", &self.durable)
-            .field("handles", &self.handles.keys().collect::<Vec<_>>())
-            .field("ensured", &self.ensured.iter().collect::<Vec<_>>())
-            .field("failed", &self.failed)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
-impl<'e, E: Env> Appender<'e, E> {
+impl<'e, E: Env> Appender<'e, E>
+where
+    E::File: Send + Sync,
+{
     /// An appender of boot `boot` over `env`, resumed at `at`. No I/O.
     ///
-    /// `Invalid` unless `seg_size` is a `wal_seg_size` (§12.1),
-    /// `at.durable_end ≤ at.append_pos`, and the room at `at.append_pos`
-    /// (`seg_size − append_pos % seg_size`) is at least 53: a correct writer
-    /// never leaves a shorter tail (§12.2). `written_end` starts at the
-    /// append position and the chain head at `(prev_lsn, prev_crc)`.
+    /// `Invalid` for what [`Writer::new`] refuses: a `seg_size` that is no
+    /// `wal_seg_size` (§12.1), a `durable_end` above the append position, and
+    /// an append position that leaves a tail shorter than 53 bytes (§12.2).
     pub fn new(env: &'e E, seg_size: u64, boot: u32, at: Resume) -> Result<Self, StoreError> {
-        check_seg_size(seg_size)?;
-        if at.durable_end > at.append_pos {
-            return Err(invalid(format!(
-                "durable_end {} is above the append position {}",
-                at.durable_end, at.append_pos
-            )));
-        }
-        let offset = at
-            .append_pos
-            .checked_rem(seg_size)
-            .ok_or_else(|| invalid(format!("wal_seg_size {seg_size}")))?;
-        let room = seg_size - offset;
-        if room < SEGMENT_END_LEN {
-            return Err(invalid(format!(
-                "the append position {} leaves a tail of {room} bytes, shorter than a SegmentEnd \
-                 (S-STORE §12.2)",
-                at.append_pos
-            )));
-        }
         Ok(Self {
-            env,
-            seg_size,
-            boot,
+            writer: Writer::new(env, seg_size, boot, at, 0, u64::MAX)?,
             pos: at.append_pos,
             head: (at.prev_lsn, at.prev_crc),
-            written: at.append_pos,
             durable: at.durable_end,
-            handles: BTreeMap::new(),
-            ensured: BTreeSet::new(),
-            failed: None,
         })
     }
 
-    /// The latched error, if any: every later `append` and `sync` returns it.
-    fn latched(&self) -> Result<(), StoreError> {
-        match &self.failed {
-            Some(e) => Err(StoreError::Env(e.clone())),
-            None => Ok(()),
-        }
-    }
-
-    /// Latches an `Env` error: the first one is stored, and every error is
-    /// returned as it was (§9.2, the error latch).
-    fn latch<T>(&mut self, r: Result<T, StoreError>) -> Result<T, StoreError> {
-        if let Err(StoreError::Env(e)) = &r
-            && self.failed.is_none()
-        {
-            self.failed = Some(e.clone());
-        }
-        r
-    }
-
-    /// The handle a write into the segment holding `lsn` goes through: the
-    /// write rule makes the segment usable first, once per appender (§12.5).
-    fn writer(&mut self, lsn: u64) -> Result<&E::File, StoreError> {
-        let s = segment_first(lsn, self.seg_size);
-        if !self.ensured.contains(&s) {
-            let file = self.latch(ensure_segment(self.env, self.seg_size, s))?;
-            self.handles.insert(s, file);
-            self.ensured.insert(s);
-        }
-        self.handles
-            .get(&s)
-            .ok_or_else(|| invalid(format!("segment {s} was made usable and lost its handle")))
-    }
-
-    /// Writes `bytes` at LSN `lsn`: into the segment that holds it, at
-    /// `lsn − first_lsn` (§12.2: a record never spans segments).
-    fn write(&mut self, lsn: u64, bytes: &[u8]) -> Result<(), StoreError> {
-        let s = segment_first(lsn, self.seg_size);
-        let r = self
-            .writer(lsn)
-            .and_then(|f| f.write_at(lsn - s, bytes).map_err(StoreError::Env));
-        self.latch(r)
-    }
-
-    /// The handle `sync_data` of the segment `s` goes through: one this
-    /// appender holds, or one opened `ReadWrite` for the sync (a segment an
-    /// earlier boot wrote and the walk accepted, which this appender has not
-    /// written to).
-    fn sync_handle(&mut self, s: u64) -> Result<&E::File, StoreError> {
-        if !self.handles.contains_key(&s) {
-            let file = self.latch(
-                self.env
-                    .open(&segment_path(s), OpenMode::ReadWrite)
-                    .map_err(StoreError::Env),
-            )?;
-            self.handles.insert(s, file);
-        }
-        self.handles.get(&s).ok_or_else(|| {
-            invalid(format!(
-                "segment {s} was opened for a sync and lost its handle"
-            ))
-        })
-    }
-
-    /// Appends `rec` and returns where it went (§12.2). In order:
+    /// Appends `rec`, writes it, and returns where it went (§12.2). A hop's
+    /// `SegmentEnd` is written first.
     ///
-    /// 1. a latched error is returned;
-    /// 2. `Invalid` if `rec` carries another boot's id (§12.2: "Every record
-    ///    carries the boot id of the boot that wrote it") or is a
-    ///    `SegmentEnd` (the appender places those);
-    /// 3. the record is encoded and 4. placed (A-6a's `encode` and `place`,
-    ///    whose refusals are `Invalid`). Steps 1–4 do no I/O and leave the
-    ///    appender unchanged on error.
-    /// 5. If the record hops, a `SegmentEnd` of this boot is written at the
-    ///    append position, sealed with the chain head, which moves to it.
-    /// 6. The record is sealed with the chain head and written where `place`
-    ///    put it; the chain head moves to it, and the append position and
-    ///    `written_end` move past it.
-    ///
-    /// An `Env` error at step 5 or 6 is latched (the module doc).
+    /// The stop, once an `Env` call has failed: every later `append` and
+    /// `sync` returns that error and makes no `Env` call (§9.2). `Invalid`,
+    /// with no I/O and nothing changed, for a record of another boot, a
+    /// `SegmentEnd`, one that `encode` refuses or that is longer than
+    /// `wal_seg_size / 4`, and a position whose segment would end past
+    /// `u64::MAX`.
     pub fn append(&mut self, rec: &Record<'_>) -> Result<Appended, StoreError> {
-        self.latched()?;
-        if rec.txn.boot != self.boot {
-            return Err(invalid(format!(
-                "a record of boot {} in the WAL of boot {} (S-STORE §12.2)",
-                rec.txn.boot, self.boot
-            )));
-        }
-        if matches!(rec.body, Body::SegmentEnd) {
-            return Err(invalid(
-                "a SegmentEnd is placed by the appender, never appended by a caller",
-            ));
-        }
-        let unsealed = encode(rec)?;
-        let len = u64::try_from(unsealed.len())
-            .map_err(|_| invalid("a record longer than u64::MAX bytes"))?;
-        let placed = place(self.pos, len, self.seg_size)?;
-        // 5. The hop.
-        let mut segment_end = None;
-        if let Some(q) = placed.segment_end {
-            let end = Record {
-                txn: TxnId {
-                    boot: self.boot,
-                    n: 0,
-                },
-                body: Body::SegmentEnd,
-            };
-            let sealed = encode(&end)?.seal(Chain {
-                lsn: q,
-                prev_lsn: self.head.0,
-                prev_crc: self.head.1,
-            });
-            let crc = sealed.crc();
-            self.write(q, sealed.bytes())?;
-            self.head = (q, crc);
-            segment_end = Some((q, crc));
-        }
-        // 6. The record.
-        let sealed = unsealed.seal(Chain {
-            lsn: placed.lsn,
-            prev_lsn: self.head.0,
-            prev_crc: self.head.1,
-        });
-        let crc = sealed.crc();
-        self.write(placed.lsn, sealed.bytes())?;
-        self.head = (placed.lsn, crc);
-        self.pos = placed
-            .lsn
-            .checked_add(len)
-            .ok_or_else(|| invalid(format!("the end of the record at LSN {}", placed.lsn)))?;
-        self.written = self.pos;
-        Ok(Appended {
-            lsn: placed.lsn,
-            end: self.pos,
-            crc,
-            segment_end,
-        })
+        let done = self.writer.append_as_is(rec)?;
+        self.writer.commit(done.end, CommitMode::Off)?;
+        self.pos = done.end;
+        self.head = (done.lsn, done.crc);
+        Ok(done)
     }
 
     /// Makes every record byte below `written_end` durable and reports
     /// `durable_end`: the writer's synced report (§12.4), which an `on` ack
     /// takes as its witness (I-ACK-PREFIX).
     ///
-    /// A latched error is returned. Otherwise, if `written_end >
-    /// durable_end`, every segment from `segment_first(durable_end)` to
-    /// `segment_first(written_end − 1)`, ascending, is `sync_data`'d, its
-    /// handle opened `ReadWrite` if this appender holds none; then
-    /// `durable_end` becomes `written_end`, and the handles of the segments
-    /// wholly below its segment are dropped. It syncs every segment in
-    /// `[durable_end, written_end)`, not only those this appender wrote (the
-    /// module doc). A failing `sync_data` is latched and leaves
-    /// `durable_end` where it was.
+    /// It syncs every segment that holds a byte in `[durable_end,
+    /// written_end)`, whether or not this appender wrote it, and nothing when
+    /// that range is empty. A failed `sync_data` stops the appender as a
+    /// failed write does, and `durable_end` stays where it was.
     pub fn sync(&mut self) -> Result<u64, StoreError> {
-        self.latched()?;
-        if self.written > self.durable {
-            let first = segment_first(self.durable, self.seg_size);
-            let last = segment_first(self.written - 1, self.seg_size);
-            let mut s = first;
-            while s <= last {
-                let r = self
-                    .sync_handle(s)
-                    .and_then(|f| f.sync_data().map_err(StoreError::Env));
-                self.latch(r)?;
-                // The next segment. The sum saturates rather than wrap:
-                // `last` is the first LSN of the segment that holds the
-                // last written byte, `written_end − 1`, which ends inside a
-                // `u64` (A-6a's `place` puts no record in one that does
-                // not), so a saturated value lies past `last` and ends the
-                // loop instead of wrapping under it.
-                s = s.saturating_add(self.seg_size);
-            }
-            self.durable = self.written;
-            // The segments wholly below `durable_end`'s are never written
-            // or synced again: their handles go, and so does their record
-            // in `ensured`, so neither grows with the WAL. A write never
-            // targets a segment below the append position's.
-            let keep = segment_first(self.durable, self.seg_size);
-            self.handles
-                .retain(|seg, _| seg.checked_add(self.seg_size).is_none_or(|end| end > keep));
-            self.ensured.retain(|seg| *seg >= keep);
-        }
+        self.writer.commit(self.pos, CommitMode::On)?;
+        self.durable = self.pos;
         Ok(self.durable)
     }
 
@@ -387,12 +170,84 @@ impl<'e, E: Env> Appender<'e, E> {
 
     /// `written_end` (§12.4): equal to the append position here.
     pub fn written_end(&self) -> u64 {
-        self.written
+        self.pos
     }
 
     /// `durable_end` (§12.4): what the last `sync` reported, or the resumed
     /// value.
     pub fn durable_end(&self) -> u64 {
         self.durable
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wal::{Body, TxnId};
+    use nucleus_env::{EnvError, MemEnv};
+
+    /// A record of `boot`'s transaction `n`.
+    fn record(boot: u32, n: u64, body: Body<'_>) -> Record<'_> {
+        Record {
+            txn: TxnId { boot, n },
+            body,
+        }
+    }
+
+    /// The four readers.
+    fn reads(app: &Appender<'_, MemEnv>) -> (u64, (u64, u32), u64, u64) {
+        (
+            app.position(),
+            app.chain_head(),
+            app.written_end(),
+            app.durable_end(),
+        )
+    }
+
+    /// The error of the environment in `r`.
+    fn env_error<T: fmt::Debug>(r: Result<T, StoreError>) -> EnvError {
+        match r {
+            Err(StoreError::Env(e)) => e,
+            other => panic!("not an environment's error: {other:?}"),
+        }
+    }
+
+    /// Only an `Ok` moves what an appender reports, a failed write's chain
+    /// head and a failed sync's `durable_end` included; and once it has
+    /// stopped, the stop comes before any refusal (the module doc; §9.2).
+    #[test]
+    fn a_failed_call_moves_nothing() {
+        // No `wal/`, so no segment can be made or opened.
+        let env = MemEnv::new(1);
+        let at = Resume {
+            append_pos: 100,
+            prev_lsn: 7,
+            prev_crc: 9,
+            durable_end: 50,
+        };
+        let resumed = (100, (7, 9), 100, 50);
+        let commit = |boot| {
+            let ops = Vec::new();
+            record(boot, 1, Body::Commit { commit_ts: 1, ops })
+        };
+
+        let mut app = Appender::new(&env, 1024, 1, at).expect("new");
+        assert_eq!(reads(&app), resumed);
+        // A refusal: a well-formed `SegmentEnd`, which only a hop places.
+        let hop = record(1, 0, Body::SegmentEnd);
+        assert!(matches!(app.append(&hop), Err(StoreError::Invalid(_))));
+        assert_eq!(reads(&app), resumed);
+        // A write that fails, then the stop, before another boot's record is
+        // refused.
+        let stop = env_error(app.append(&commit(1)));
+        assert_eq!(reads(&app), resumed);
+        assert_eq!(env_error(app.append(&commit(2))), stop);
+        assert_eq!(env_error(app.sync()), stop);
+        assert_eq!(reads(&app), resumed);
+
+        // A sync that fails.
+        let mut app = Appender::new(&env, 1024, 1, at).expect("new");
+        env_error(app.sync());
+        assert_eq!(reads(&app), resumed);
     }
 }
