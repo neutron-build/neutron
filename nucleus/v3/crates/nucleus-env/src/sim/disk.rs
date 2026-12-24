@@ -4,6 +4,7 @@
 // D2: the cur_len accessor, which the SimEnv layer needs for File::len and short reads.
 // D3 (card A-6b-0, A-1b-F2): a synced shrink drops the durable bytes past the new length, and a power cut keeps a length only to the end of the surviving written data, not to the end of its sector.
 // D4 (card A-6b-0): DirLoss::Independent, a power cut that keeps each unsynced directory op independently (S-STORE §12.5, t_wal_start); DirLoss::Prefix, the default, keeps the E4 rule and the E4 draws.
+// D5 (card ENV-SYNCFAIL-1): a sync that fails: the device keeps a drawn part of the unsynced state, the current view keeps all of it, and a later sync covers only what was changed after the failure. Without a failed sync it changes no byte and makes no draw.
 #![deny(clippy::indexing_slicing)]
 //! The simulated disk (card X-5 Work 1.1) and the pre-registered fault
 //! model (1.3) with taint tracking and the accept hook (1.4).
@@ -36,6 +37,26 @@
 //! F-MEDIA-PAGE / F-MEDIA-WAL (class MP/MW only, at the round's crash,
 //! after F-CRASH, never on a recovery crash): 1–3 (MP) or 1–2 (MW) durable
 //! writes whose bytes are still current get LOST / MISDIRECTED / TORN.
+//!
+//! F-SYNC (D5, card ENV-SYNCFAIL-1; off unless a harness asks): a
+//! `sync_data`, `sync_all` or `sync_dir` that fails. The unsynced state of
+//! its file or directory is resolved as F-CRASH resolves it, but only on
+//! the device: the current view does not move, and nothing stays volatile.
+//! So a later sync has nothing to write there and succeeds over the loss;
+//! only a new write, length change or directory operation makes a range, a
+//! length or a name durable again. A process crash keeps the view; a power
+//! cut shows the device's. That is what Linux filesystems leave after a
+//! failed writeback: the page stays in the cache, marked clean. Three
+//! choices, each the worst such a system may do:
+//! - A failed `sync_data` loses an unsynced `set_len` too, with the zeros
+//!   it made, although a completed one does not promise it: `fdatasync`
+//!   flushes a changed size.
+//! - A write heals its own bytes, not the rest of their sector: the lost
+//!   page may have left the cache before the write, which then fills the
+//!   sector from the device.
+//! - Names are entries, not files: when a lost rename is followed by a
+//!   durable one of the same file, the device keeps the oldest name beside
+//!   the newest, as if hard-linked.
 //!
 //! Taint (1.4): bytes returned by a read are **tainted** if they differ
 //! from the last bytes the store issued to that range in any life of this
@@ -315,9 +336,87 @@ struct Inode {
     /// The taint reference: last issued bytes per range, as an interval
     /// map (start → bytes). Kept across lives; never trimmed by crashes.
     issued: BTreeMap<u64, Vec<u8>>,
+    /// D5: the ranges, sorted and disjoint, where a failed sync left the
+    /// device's bytes other than the view's and nothing has changed the
+    /// view since; past the view's end, what a lost shrink left there.
+    lost: Vec<(u64, u64)>,
+    /// D5: a failed sync covered the current length, and nothing has
+    /// changed it since: the device's length may differ from it.
+    len_lost: bool,
 }
 
 impl Inode {
+    /// D5: takes `[start, end)` out of the lost ranges.
+    fn unlose(&mut self, start: u64, end: u64) {
+        if self.lost.is_empty() {
+            return;
+        }
+        self.lost = self
+            .lost
+            .iter()
+            .flat_map(|&(s, e)| [(s, e.min(start)), (s.max(end), e)])
+            .filter(|&(s, e)| s < e)
+            .collect();
+    }
+
+    /// D5: the view's length changes to `n`. That is new, and so are the
+    /// zeros a growth makes: the next `sync_all` covers both.
+    fn new_len(&mut self, n: u64) {
+        self.len_lost = false;
+        self.unlose(n.min(self.cur.len() as u64), u64::MAX);
+    }
+
+    /// D5: puts the device's own bytes over the lost parts of `view`, the
+    /// file's bytes from `off`.
+    fn show_lost(&self, off: u64, view: &mut [u8]) {
+        let end = off + view.len() as u64;
+        for &(s, e) in &self.lost {
+            let (s, e) = (s.max(off), e.min(end));
+            if s < e
+                && let Some(dst) = view.get_mut((s - off) as usize..(e - off) as usize)
+            {
+                dst.copy_from_slice(&self.durable_view(s, e - s));
+            }
+        }
+    }
+
+    /// D5: after a failed sync has resolved on the device, everything in
+    /// which it differs from the view is lost. Comparing the two finds the
+    /// zeros of an unsynced cut as well as the unsynced writes.
+    fn lose(&mut self) {
+        // As at a power cut, no byte stays behind the device's length.
+        self.durable.truncate(self.durable_len as usize);
+        self.len_lost = self.durable_len != self.cur.len() as u64;
+        self.lost.clear();
+        let end = self.durable_len.max(self.cur.len() as u64);
+        let mut s = 0;
+        while s < end {
+            let e = end.min(s + SECTOR);
+            if self.read_cur(s, e - s) != self.durable_view(s, e - s) {
+                match self.lost.last_mut() {
+                    Some(last) if last.1 == s => last.1 = e,
+                    _ => self.lost.push((s, e)),
+                }
+            }
+            s = e;
+        }
+    }
+
+    /// D5: what a completed `sync_all` leaves on the device of a file with
+    /// a loss: the current bytes, except that a lost range keeps the
+    /// device's own, and the current length, unless the length is lost:
+    /// then the device's, or the end of the data just written if that is
+    /// larger (E-DURABLE: "the length it needs").
+    fn sync_over_loss(&mut self, written_end: u64) {
+        let mut next = self.cur.clone();
+        if self.len_lost {
+            next.resize(self.durable_len.max(written_end) as usize, 0);
+        }
+        self.show_lost(0, &mut next);
+        self.durable_len = next.len() as u64;
+        self.durable = next;
+    }
+
     fn read_cur(&self, off: u64, len: u64) -> Vec<u8> {
         let mut out = vec![0u8; len as usize];
         let start = (off as usize).min(self.cur.len());
@@ -448,6 +547,9 @@ pub struct SimDisk {
     cur_bindings: BTreeMap<String, BTreeMap<String, FileId>>,
     durable_bindings: BTreeMap<String, BTreeMap<String, FileId>>,
     volatile_ops: BTreeMap<String, Vec<DirOp>>,
+    /// D5: the directories in which a failed sync covered an operation:
+    /// their current names may differ from the device's until a power cut.
+    lost_dirs: BTreeSet<String>,
     /// Reads this round (for the accept hook and the twin read sets).
     pub reads: Vec<ReadRec>,
     /// `accepted` calls this round, for the gate review of accept sites.
@@ -557,12 +659,94 @@ impl SimDisk {
             .get(dir)
             .ok_or_else(|| format!("sync_dir: no dir {dir}"))?
             .clone();
-        self.durable_bindings.insert(dir.to_owned(), cur);
-        self.volatile_ops.insert(dir.to_owned(), Vec::new());
+        let ops = self.volatile_ops.insert(dir.to_owned(), Vec::new());
+        if self.lost_dirs.contains(dir) {
+            // D5: only the operations issued since the failure.
+            let durable = self.durable_bindings.entry(dir.to_owned()).or_default();
+            for op in ops.unwrap_or_default() {
+                apply_op(durable, op);
+            }
+        } else {
+            self.durable_bindings.insert(dir.to_owned(), cur);
+        }
         self.events.push(DiskEvent::SyncDirReturned {
             dir: dir.to_owned(),
         });
         Ok(())
+    }
+
+    /// D5: a `sync_data` or `sync_all` of the file that **fails**. Each
+    /// sector of the unsynced writes resolves on the device as F-CRASH
+    /// resolves it ([`SimDisk::apply_crash`]), an unsynced length lasts only
+    /// as far as the kept data needs it, the current view does not move, and
+    /// nothing stays volatile. The kept writes are no media-fault
+    /// candidates: no completed sync covered them. No
+    /// [`DiskEvent::SyncReturned`] follows the [`DiskEvent::SyncIssued`].
+    pub fn fail_sync(
+        &mut self,
+        id: FileId,
+        all: bool,
+        rng: &mut Rng,
+        knobs: &FaultKnobs,
+    ) -> Result<(), String> {
+        self.events.push(DiskEvent::SyncIssued { inode: id, all });
+        let inode = self.inodes.get_mut(id).ok_or("bad file id")?;
+        resolve_writes(inode, rng, knobs);
+        inode.lose();
+        Ok(())
+    }
+
+    /// D5: a `sync_dir` that **fails**: the directory's unsynced operations
+    /// resolve on the device as a power cut resolves them, the names a
+    /// reader sees do not change, and nothing stays volatile.
+    pub fn fail_sync_dir(
+        &mut self,
+        dir: &str,
+        rng: &mut Rng,
+        knobs: &FaultKnobs,
+        dir_loss: DirLoss,
+    ) -> Result<(), String> {
+        if !self.cur_bindings.contains_key(dir) {
+            return Err(format!("sync_dir: no dir {dir}"));
+        }
+        if self.resolve_dir(dir, rng, knobs, dir_loss) > 0 {
+            self.lost_dirs.insert(dir.to_owned());
+        }
+        Ok(())
+    }
+
+    /// F-CRASH's directory step for one directory: its unsynced operations
+    /// against the device's names. Returns the operations dropped.
+    fn resolve_dir(
+        &mut self,
+        dir: &str,
+        rng: &mut Rng,
+        knobs: &FaultKnobs,
+        dir_loss: DirLoss,
+    ) -> u64 {
+        let ops = self.volatile_ops.get(dir).cloned().unwrap_or_default();
+        if ops.is_empty() {
+            return 0;
+        }
+        self.volatile_ops.insert(dir.to_owned(), Vec::new());
+        let durable = self.durable_bindings.entry(dir.to_owned()).or_default();
+        if dir_loss == DirLoss::Independent {
+            // D4 (card A-6b-0): each op kept independently, in issue
+            // order, where it still applies; the Prefix path below is
+            // E4's, untouched, with its draws.
+            return keep_independently(durable, ops, rng, knobs);
+        }
+        let keep = rng.below(1000) < knobs.keep_latest_pm as u64;
+        let nkeep = if keep {
+            ops.len()
+        } else {
+            rng.below(ops.len() as u64 + 1) as usize
+        };
+        let dropped = (ops.len() - nkeep) as u64;
+        for op in ops.into_iter().take(nkeep) {
+            apply_op(durable, op);
+        }
+        dropped
     }
 
     fn lookup(&self, path: &str) -> Option<FileId> {
@@ -605,10 +789,15 @@ impl SimDisk {
     pub fn write_at(&mut self, id: FileId, off: u64, bytes: &[u8]) -> Result<(), String> {
         let inode = self.inodes.get_mut(id).ok_or("bad file id")?;
         let end = off + bytes.len() as u64;
+        // D5: a LOST fault restores what the device held, which after a
+        // failed sync is not what the view shows.
+        let mut pre = inode.read_cur(off, bytes.len() as u64);
+        inode.show_lost(off, &mut pre);
+        inode.unlose(off, end);
         if end > inode.cur.len() as u64 {
+            inode.new_len(end);
             inode.cur.resize(end as usize, 0);
         }
-        let pre = inode.read_cur(off, bytes.len() as u64);
         if let Some(dst) = inode.cur.get_mut(off as usize..end as usize) {
             dst.copy_from_slice(bytes);
         }
@@ -634,6 +823,11 @@ impl SimDisk {
     /// Change the current length (metadata; volatile until a sync).
     pub fn set_len(&mut self, id: FileId, n: u64) -> Result<(), String> {
         let inode = self.inodes.get_mut(id).ok_or("bad file id")?;
+        if n != inode.cur.len() as u64 {
+            // D5: a length equal to the current one changes nothing, so it
+            // heals nothing.
+            inode.new_len(n);
+        }
         if (n as usize) <= inode.cur.len() {
             inode.cur.truncate(n as usize);
         } else {
@@ -681,6 +875,12 @@ impl SimDisk {
         });
         let inode = self.inodes.get_mut(id).ok_or("bad file id")?;
         let cur_len = inode.cur.len() as u64;
+        let written_end = inode
+            .volatile
+            .iter()
+            .map(|w| w.off + w.bytes.len() as u64)
+            .max()
+            .unwrap_or(0);
         let ws = std::mem::take(&mut inode.volatile);
         for w in ws {
             graduate(inode, &w, id, true);
@@ -698,8 +898,12 @@ impl SimDisk {
         // sector images, which compose from `durable`, carry none of it.
         // Without a shrink this changes nothing: the composition already
         // equals the current bytes.
-        inode.durable.clone_from(&inode.cur);
-        inode.durable_len = cur_len;
+        if inode.lost.is_empty() && !inode.len_lost {
+            inode.durable.clone_from(&inode.cur);
+            inode.durable_len = cur_len;
+        } else {
+            inode.sync_over_loss(written_end);
+        }
         self.events.push(DiskEvent::SyncReturned {
             inode: id,
             all: true,
@@ -807,61 +1011,7 @@ impl SimDisk {
         self.events.push(DiskEvent::Crash);
         let mut dropped_ops = 0u64;
         for inode in self.inodes.iter_mut() {
-            if !inode.volatile.is_empty() {
-                let mut sectors: Vec<u64> = Vec::new();
-                for w in inode.volatile.iter() {
-                    let s0 = w.off / SECTOR;
-                    let s1 = (w.off + w.bytes.len() as u64).div_ceil(SECTOR);
-                    for s in s0..s1 {
-                        sectors.push(s * SECTOR);
-                    }
-                }
-                sectors.sort_unstable();
-                sectors.dedup();
-                let mut surviving_end = inode.durable_len;
-                for &sec in sectors.iter() {
-                    // History: [durable image, image after each write].
-                    let mut images: Vec<Vec<u8>> = Vec::new();
-                    let mut img = sector_image(&inode.durable, sec);
-                    images.push(img.clone());
-                    for w in inode.volatile.iter() {
-                        apply_write_to(&mut img, sec, w);
-                        images.push(img.clone());
-                    }
-                    let n = images.len() - 1;
-                    let keep = rng.below(1000) < knobs.keep_latest_pm as u64;
-                    let idx = if keep {
-                        n
-                    } else if rng.below(1000) < knobs.tear_pm as u64 {
-                        rng.below(n as u64) as usize
-                    } else {
-                        0
-                    };
-                    let chosen = images.get(idx).cloned().unwrap_or_default();
-                    write_durable(inode, sec, &chosen);
-                    if idx > 0 {
-                        // D3 (b) (card A-6b-0, A-1b-F2): the length a kept
-                        // prefix needs ends where the data it wrote in this
-                        // sector ends, not at the sector's end — no real
-                        // filesystem shows a length nothing wrote.
-                        let sec_end = sec + SECTOR;
-                        let written_end = inode
-                            .volatile
-                            .iter()
-                            .take(idx)
-                            .filter(|w| w.off < sec_end && w.off + w.bytes.len() as u64 > sec)
-                            .map(|w| (w.off + w.bytes.len() as u64).min(sec_end))
-                            .max();
-                        if let Some(end) = written_end {
-                            surviving_end = surviving_end.max(end);
-                        }
-                    }
-                }
-                if surviving_end > inode.durable_len {
-                    inode.durable_len = surviving_end;
-                }
-                inode.volatile.clear();
-            }
+            resolve_writes(inode, rng, knobs);
             // The current view collapses to the durable state; a volatile
             // length change persists only as far as the surviving data.
             // Gate REWORK item 6a: a **synced** shrink must survive the
@@ -871,6 +1021,10 @@ impl SimDisk {
             let dlen = inode.durable_len.min(inode.durable.len() as u64) as usize;
             inode.durable.truncate(dlen);
             inode.cur = inode.durable.clone();
+            // D5: the view is the device's again, so nothing is lost. (Marks
+            // left here would name equal bytes and change no later sync.)
+            inode.lost.clear();
+            inode.len_lost = false;
             if (inode.durable_len as usize) > inode.cur.len() {
                 inode.cur.resize(inode.durable_len as usize, 0);
             }
@@ -878,43 +1032,9 @@ impl SimDisk {
         // Directory prefixes.
         let dirs: Vec<String> = self.volatile_ops.keys().cloned().collect();
         for dir in dirs {
-            let ops = self.volatile_ops.get(&dir).cloned().unwrap_or_default();
-            if ops.is_empty() {
-                continue;
-            }
-            if dir_loss == DirLoss::Independent {
-                // D4 (card A-6b-0): each op kept independently, in issue
-                // order, where it still applies; the Prefix path below is
-                // E4's, untouched, with its draws.
-                let durable = self.durable_bindings.entry(dir.clone()).or_default();
-                dropped_ops += keep_independently(durable, ops, rng, knobs);
-                self.volatile_ops.insert(dir, Vec::new());
-                continue;
-            }
-            let keep = rng.below(1000) < knobs.keep_latest_pm as u64;
-            let nkeep = if keep {
-                ops.len()
-            } else {
-                rng.below(ops.len() as u64 + 1) as usize
-            };
-            dropped_ops += (ops.len() - nkeep) as u64;
-            let durable = self.durable_bindings.entry(dir.clone()).or_default();
-            for op in ops.into_iter().take(nkeep) {
-                match op {
-                    DirOp::Create(name, id) => {
-                        durable.insert(name, id);
-                    }
-                    DirOp::Rename(from, to, id) => {
-                        durable.remove(&from);
-                        durable.insert(to, id);
-                    }
-                    DirOp::Unlink(name, _) => {
-                        durable.remove(&name);
-                    }
-                }
-            }
-            self.volatile_ops.insert(dir, Vec::new());
+            dropped_ops += self.resolve_dir(&dir, rng, knobs, dir_loss);
         }
+        self.lost_dirs.clear();
         // Rebuild the current namespace from the durable bindings.
         self.cur_bindings = self.durable_bindings.clone();
         // Files no longer bound are gone; their state is discarded (their
@@ -1431,6 +1551,84 @@ fn keep_independently(
         }
     }
     dropped
+}
+
+/// F-CRASH's data step for one file: every sector the volatile writes touch
+/// resolves to the durable value or to a prefix of its history, a length
+/// lasts only as far as the kept data needs it, and nothing stays volatile.
+fn resolve_writes(inode: &mut Inode, rng: &mut Rng, knobs: &FaultKnobs) {
+    if inode.volatile.is_empty() {
+        return;
+    }
+    let mut sectors: Vec<u64> = Vec::new();
+    for w in inode.volatile.iter() {
+        let s0 = w.off / SECTOR;
+        let s1 = (w.off + w.bytes.len() as u64).div_ceil(SECTOR);
+        for s in s0..s1 {
+            sectors.push(s * SECTOR);
+        }
+    }
+    sectors.sort_unstable();
+    sectors.dedup();
+    let mut surviving_end = inode.durable_len;
+    for &sec in sectors.iter() {
+        // History: [durable image, image after each write].
+        let mut images: Vec<Vec<u8>> = Vec::new();
+        let mut img = sector_image(&inode.durable, sec);
+        images.push(img.clone());
+        for w in inode.volatile.iter() {
+            apply_write_to(&mut img, sec, w);
+            images.push(img.clone());
+        }
+        let n = images.len() - 1;
+        let keep = rng.below(1000) < knobs.keep_latest_pm as u64;
+        let idx = if keep {
+            n
+        } else if rng.below(1000) < knobs.tear_pm as u64 {
+            rng.below(n as u64) as usize
+        } else {
+            0
+        };
+        let chosen = images.get(idx).cloned().unwrap_or_default();
+        write_durable(inode, sec, &chosen);
+        if idx > 0 {
+            // D3 (b) (card A-6b-0, A-1b-F2): the length a kept
+            // prefix needs ends where the data it wrote in this
+            // sector ends, not at the sector's end — no real
+            // filesystem shows a length nothing wrote.
+            let sec_end = sec + SECTOR;
+            let written_end = inode
+                .volatile
+                .iter()
+                .take(idx)
+                .filter(|w| w.off < sec_end && w.off + w.bytes.len() as u64 > sec)
+                .map(|w| (w.off + w.bytes.len() as u64).min(sec_end))
+                .max();
+            if let Some(end) = written_end {
+                surviving_end = surviving_end.max(end);
+            }
+        }
+    }
+    if surviving_end > inode.durable_len {
+        inode.durable_len = surviving_end;
+    }
+    inode.volatile.clear();
+}
+
+/// Apply one directory operation to a directory's names.
+fn apply_op(names: &mut BTreeMap<String, FileId>, op: DirOp) {
+    match op {
+        DirOp::Create(name, id) => {
+            names.insert(name, id);
+        }
+        DirOp::Rename(from, to, id) => {
+            names.remove(&from);
+            names.insert(to, id);
+        }
+        DirOp::Unlink(name, _) => {
+            names.remove(&name);
+        }
+    }
 }
 
 /// Move a volatile write into the durable bytes and the durable-write log.
