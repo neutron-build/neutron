@@ -3927,6 +3927,12 @@ def state(p):  # the state letter of /proc/<p>/stat, or None once p is gone
             return f.read().rsplit(b")", 1)[1].split()[0]
     except OSError:
         return None
+def corpse(p):  # bounded: a SIGKILLed process is a zombie only once it has run again (ENF-ZRACE-1)
+    for _ in range(1500):
+        if state(p) == b"Z":
+            return
+        time.sleep(0.02)
+    sys.exit(f"{p} was killed and never read Z")
 a = subprocess.Popen([sys.executable, "-c",
     "import ctypes, time; ctypes.CDLL(None).prctl(15, b'zomb (ie)'); time.sleep(300)"])
 for _ in range(500):  # bounded: the child sets its comm before sleeping
@@ -3939,12 +3945,14 @@ for _ in range(500):  # bounded: the child sets its comm before sleeping
 else:
     sys.exit("the zombie child never set its comm")
 a.kill()  # a child of a non-reaping parent, killed: the corpse stays
+corpse(a.pid)
 lead = subprocess.Popen(["bash", "-c", "sleep 300 & echo $!; wait"],
                         stdout=subprocess.PIPE, process_group=0)
 member = int(lead.stdout.readline())
 lead.kill(); lead.wait()  # kill_child's shape: the leader killed AND reaped
 os.kill(member, signal.SIGKILL)  # the member: adopted by this subreaper when the
                                  # leader died, killed, never reaped
+corpse(member)
 g = subprocess.Popen(["true"]); g.wait()  # fully gone
 d = subprocess.Popen(["sleep", "300"])  # live
 # The new children never write, and neither of their output streams is the
@@ -3984,13 +3992,14 @@ time.sleep(300)
 P
 }
 zkeeper & zk=$!
-i=0; while [ ! -e "$e/XZ.ready" ] && [ "$i" -lt 4000 ]; do sleep 0.02; i=$((i + 1)); done
+i=0; while [ ! -e "$e/XZ.ready" ] && [ "$i" -lt 7000 ]; do sleep 0.02; i=$((i + 1)); done
 expect_ok "runner e2e: Z: premise: the keeper recorded its eight pids" bash -c 'for x in a b c d e f g h; do [ -s "$1/XZ-$x.n.pid" ] || exit 1; done' _ "$e"
 expect_ok "runner e2e: Z: a zombie counts as dead" res XZ-a "dead()"
 expect_ok "runner e2e: Z: a reaped leader whose zombie member holds the group counts as dead (rows K and BG's worker input)" res XZ-b "dead()"
 expect_ok "runner e2e: Z: a gone pid counts as dead" res XZ-c "dead()"
 expect_no "runner e2e: Z: a live process is not dead" res XZ-d "dead()"
-expect_ok "runner e2e: Z: a live one is killed first, whatever EXPR says" bash -c 'p=$(cat "$1/XZ-d.n.pid") || exit 1; s=$(ps -o stat= -p "$p" 2>/dev/null) || true; [ -z "$s" ] || [ "${s#Z}" != "$s" ]' _ "$e"
+# Up to 30 s: res() sends the SIGKILL and does not wait for the death (ENF-ZRACE-1).
+expect_ok "runner e2e: Z: a live one is killed first, whatever EXPR says" bash -c 'p=$(cat "$1/XZ-d.n.pid") || exit 1; for _ in {1..600}; do s=$(ps -o stat= -p "$p" 2>/dev/null) || true; [ -n "$s" ] && [ "${s#Z}" = "$s" ] || exit 0; sleep 0.05; done; echo "$p still reads $s"; exit 1' _ "$e"
 # ENF-HARDEN-1 (ENF-ZOMBIE-1-F2): the contract items no row pinned (verdict
 # ENF-ZOMBIE-1, findings 2 and 3): a stopped process is alive (its mutant
 # was UNCAUGHT); an undecodable comm still gets an answer (the old read
