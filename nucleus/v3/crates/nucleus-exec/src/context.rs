@@ -44,6 +44,10 @@ impl Cause {
 
 /// The flag by which anybody stops a statement, from any thread, and why. It is one
 /// statement's: the next has a new one.
+///
+/// A statement's error tells the cause that was there when it was looked at. A stronger one may
+/// come after that, or after the last row, so the session asks for [`Interrupt::cause`] once
+/// more when it puts the flag away: one that ends the session is not lost with the statement.
 #[derive(Debug, Default)]
 pub struct Interrupt(AtomicU8);
 

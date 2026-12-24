@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use nucleus_exec::context::Cause;
+use nucleus_exec::context::{Cause, Interrupt};
 use nucleus_exec::memory::{Account, Capped, List};
 use nucleus_exec::pipeline::{Given, Operator, Pipeline};
 use nucleus_exec::scan::{Source, Storage};
@@ -446,6 +446,28 @@ fn what_an_operator_owes_and_did_not_promise_is_noticed() {
         let said = said.downcast_ref::<&str>().unwrap();
         assert!(said.contains("did not promise"), "{size} {said}");
     }
+    // Nor does the driver tell one of its end that wants no input.
+    #[derive(Debug)]
+    struct Idle(Vec<Value>);
+    impl Operator for Idle {
+        fn wants_input(&self) -> bool {
+            false
+        }
+        fn push(&mut self, _: &Context, _: &Batch) -> Result<Given, ExecError> {
+            Err(ExecError::Internal("a row that it does not want"))
+        }
+        fn finish(&mut self, cx: &Context) -> Result<Given, ExecError> {
+            let column = Arc::new(vector(Kind::Int4, &self.0, &cx.account)?);
+            let batch = Batch::new(self.0.len(), List::of([column], &cx.account)?)?;
+            Ok(Given {
+                batch: Some(batch),
+                ..Given::default()
+            })
+        }
+    }
+    Checked::of(Box::new(Idle(Vec::new())));
+    let owes = std::panic::catch_unwind(|| Checked::of(Box::new(Idle(vec![Int(1)]))));
+    assert!(owes.is_err());
 }
 
 /// A source that gives all it has at once, whatever it is asked for.
@@ -944,6 +966,22 @@ fn a_statement_is_stopped_for_a_cause() {
             }
         }
     }
+    // Two threads at once, neither before the other.
+    let turn = std::sync::Barrier::new(2);
+    let flags: Vec<Interrupt> = (0..2000).map(|_| Interrupt::default()).collect();
+    std::thread::scope(|scope| {
+        for cause in [Cause::Request, Cause::TransactionTimeout] {
+            let (turn, flags) = (&turn, &flags);
+            scope.spawn(move || {
+                for flag in flags {
+                    turn.wait();
+                    flag.set(cause);
+                }
+            });
+        }
+    });
+    let told = |flag: &Interrupt| flag.cause() == Some(Cause::TransactionTimeout);
+    assert!(flags.iter().all(told));
 }
 
 /// What an operator keeps is a copy without the rows that were filtered out, and its own

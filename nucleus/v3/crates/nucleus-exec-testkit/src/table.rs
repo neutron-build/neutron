@@ -11,9 +11,9 @@ use std::sync::Arc;
 use nucleus_exec::memory::List;
 use nucleus_exec::pipeline::{Given, Operator, Pipeline};
 use nucleus_exec::scan::{RelationId, Source, Storage};
-use nucleus_exec::{Batch, Context, ExecError, Kind};
+use nucleus_exec::{BATCH_ROWS, Batch, Context, ExecError, Kind};
 
-use crate::values::{Value, text, vector};
+use crate::values::{Value, context, text, vector};
 
 /// A table of the double.
 #[derive(Debug, Clone)]
@@ -162,6 +162,7 @@ impl Operator for Limit {
 /// An operator that is looked at when it says that it has had enough. One that then keeps rows
 /// for [`Operator::finish`] loses them, at every batch size alike and without an error; so it
 /// is asked for its end here all the same, and the test fails when it gives something there.
+/// So is one that wants no input, which the driver tells of no end either, when it is put in.
 /// Every operator's own tests run it in this.
 #[derive(Debug)]
 pub struct Checked {
@@ -171,7 +172,10 @@ pub struct Checked {
 
 impl Checked {
     /// This operator, looked at.
-    pub fn of(operator: Box<dyn Operator>) -> Box<dyn Operator> {
+    pub fn of(mut operator: Box<dyn Operator>) -> Box<dyn Operator> {
+        if !operator.wants_input() {
+            nothing_owed(&mut *operator, &context(1 << 30, BATCH_ROWS).0);
+        }
         Box::new(Checked {
             operator,
             enough: false,
@@ -181,18 +185,20 @@ impl Checked {
     fn look(&mut self, cx: &Context, given: Given) -> Given {
         self.enough |= given.enough;
         if self.enough && !given.more && given.fault.is_none() {
-            let owes = match self.operator.finish(cx) {
-                Ok(end) => {
-                    end.more || end.fault.is_some() || end.batch.is_some_and(|b| !b.is_empty())
-                }
-                // The memory for an empty answer: nothing is seen of what it owes.
-                Err(ExecError::OutOfMemory { .. }) => false,
-                Err(_) => true,
-            };
-            assert!(!owes, "had enough, and owes what it did not promise");
+            nothing_owed(&mut *self.operator, cx);
         }
         given
     }
+}
+
+fn nothing_owed(operator: &mut dyn Operator, cx: &Context) {
+    let owes = match operator.finish(cx) {
+        Ok(end) => end.more || end.fault.is_some() || end.batch.is_some_and(|b| !b.is_empty()),
+        // The memory for an empty answer: nothing is seen of what it owes.
+        Err(ExecError::OutOfMemory { .. }) => false,
+        Err(_) => true,
+    };
+    assert!(!owes, "had enough, and owes what it did not promise");
 }
 
 impl Operator for Checked {
