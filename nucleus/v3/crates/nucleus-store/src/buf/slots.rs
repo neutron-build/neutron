@@ -612,6 +612,15 @@ impl<P: Primitives> SlotAlloc<P> {
         })
     }
 
+    /// The file's length in slots (§4.5), which step 2's free set covers (card
+    /// A-7b).
+    ///
+    /// # Errors
+    /// [`StoreError::Poisoned`] if the mutex was poisoned (raised: XX000).
+    pub(crate) fn slot_count(&self) -> Result<u64, StoreError> {
+        Ok(self.own(self.lock())?.slot_count)
+    }
+
     /// The counters (the diagnostics of Work 4).
     ///
     /// # Errors

@@ -127,6 +127,13 @@
 //!   looks find nothing: "has no epoch-`k` content and is not part of image
 //!   `k`". Mutants TAKEN-BEFORE-READ, SLOT-NO-RECHECK, RECHECK-IGNORES-RECORD,
 //!   RECHECK-RECORD-FIRST, NULL-BASE-UNCHECKED, EPOCH-K-HOME-CURRENT.
+//! - **The image's bits** (card A-7b; §13 step 2: "Image `k`'s slot bitmap is
+//!   derived from its built map, not from the list (I-FREE-EXACT)"). For each
+//!   page it writes, the map phase moves the bits of `freeimage` from the
+//!   page's old image ref to its new one, and for a MapLeaf from the entries of
+//!   its page in the last image to those it writes. That page is read, holding
+//!   nothing and with §3.3's checks, unless it was the source; a read that
+//!   fails is a checkpoint step's failure.
 //! - **M5, which MapLeafs are written.** "each MapLeaf whose epoch-`k`
 //!   content has content epoch `k`, or for one of whose entries the list
 //!   holds a record": built "from its epoch-`k` content, with the list's
@@ -165,6 +172,7 @@ use nucleus_env::File;
 use super::alloc::{AllocSeam, boxed_slice, reserve_exact};
 use super::cmap::{MapInner, Parked};
 use super::frame::{FrameId, FrameState};
+use super::freeimage::FreeImage;
 use super::gate::ImageRoot;
 use super::imagelist::ImageKey;
 use super::key::PageKey;
@@ -221,6 +229,9 @@ pub(crate) fn map_levels(fanout: u64) -> usize {
     n
 }
 
+/// What [`MapBuffers::leaf_parts`] lends.
+type LeafParts<'a> = (&'a mut [u8], &'a mut [u8], &'a mut FreeImage);
+
 /// The map phase's buffers (card A-3c-C-C, Work 6 and Limit 5; S-STORE §5.7:
 /// "one map page's buffer per radix level, for the deepest radix a `u64`
 /// LPID allows; reserved at open (R-1), so a checkpoint allocates none of
@@ -234,6 +245,12 @@ pub(crate) struct MapBuffers {
     pages: Vec<Box<[u8]>>,
     /// M0's copy of the register, which the drain walks.
     register: Box<[Option<FrameId>]>,
+    /// The page a MapLeaf has in the last image, while M5 builds the one that
+    /// takes its place (card A-7b).
+    spare: Box<[u8]>,
+    /// The bits of the newest image (card A-7b), which the map phase changes
+    /// and the free set's phase writes.
+    pub(crate) free: FreeImage,
 }
 
 impl MapBuffers {
@@ -251,6 +268,7 @@ impl MapBuffers {
         page_size: usize,
         fanout: u64,
         sizing: &PoolSizing,
+        free: FreeImage,
     ) -> Result<MapBuffers, StoreError> {
         let seam: AllocSeam<StdPrimitives> = AllocSeam::new();
         let invalid = |what: &str| StoreError::Invalid(format!("map phase's buffers: {what}"));
@@ -265,7 +283,27 @@ impl MapBuffers {
             .checked_add(1)
             .ok_or_else(|| invalid("a register size past usize"))?;
         let register = boxed_slice(entries, None, &seam)?;
-        Ok(MapBuffers { pages, register })
+        let spare = boxed_slice(page_size, 0u8, &seam)?;
+        Ok(MapBuffers {
+            pages,
+            register,
+            spare,
+            free,
+        })
+    }
+
+    /// The level-0 buffer, the spare page and the image's bits together (card
+    /// A-7b).
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Invalid`] if there is no level 0.
+    pub(crate) fn leaf_parts(&mut self) -> Result<LeafParts<'_>, StoreError> {
+        let page = self
+            .pages
+            .first_mut()
+            .ok_or_else(|| StoreError::Invalid("no buffer at level 0".into()))?;
+        Ok((page.as_mut(), self.spare.as_mut(), &mut self.free))
     }
 
     /// The buffer of the page at `level`.
@@ -742,6 +780,10 @@ impl<H: File, P: Primitives> Pool<H, P> {
         // flight, and D2 left no LPID copy.
         wb.list.start_map(&self.poison).map_err(raise)?;
 
+        // The image's bits cover the file and the LPIDs as they are now (card
+        // A-7b): every LPID an epoch-`k` entry maps is below `next_lpid`.
+        self.free_image_start(&mut buffers.free)?;
+
         // M1, the records.
         wb.list.sort(&self.poison).map_err(raise)?;
 
@@ -773,6 +815,7 @@ impl<H: File, P: Primitives> Pool<H, P> {
             ))));
         }
         wb.list.close(&self.poison).map_err(raise)?;
+        Self::free_image_built(&mut buffers.free, k);
         Ok(ImageMapRoot {
             image: k,
             level,
@@ -879,6 +922,7 @@ impl<H: File, P: Primitives> Pool<H, P> {
             // "Once it has written a page, the map phase sets the page's
             // image ref to the new ref", where it lives (§4.1).
             self.set_image_ref(level, index, r)?;
+            self.free_image_moved(&mut buffers.free, image, r)?;
             self.fire_wb(HookPoint::MapBuilt, NO_KEY, NO_FRAME);
         }
         wb.list
@@ -891,9 +935,21 @@ impl<H: File, P: Primitives> Pool<H, P> {
     /// (§4.4) and answer its ref (M3.3 and M5's write): the mark is checked
     /// immediately before the write (§9.2 item 5).
     fn map_write(&self, page: &mut [u8], k: u32) -> Result<Ref, StoreError> {
+        let s = self.own(self.slots())?.alloc(self.file().as_ref())?;
+        self.write_image_page(page, s, k)
+    }
+
+    /// Seal `page` and write it to the slot `s` just allocated for it, and
+    /// answer its ref in image `k`: a map page's write and a FreeSet page's
+    /// (card A-7b).
+    pub(crate) fn write_image_page(
+        &self,
+        page: &mut [u8],
+        s: u64,
+        k: u32,
+    ) -> Result<Ref, StoreError> {
         let raise = |e: StoreError| self.raise(e, Context::Operation);
         let crc = page::seal(page).map_err(raise)?;
-        let s = self.own(self.slots())?.alloc(self.file().as_ref())?;
         self.poison.check()?;
         let ps = u64::from(self.page_size());
         let off = self.own(
@@ -929,7 +985,7 @@ impl<H: File, P: Primitives> Pool<H, P> {
         let f = geom.fanout();
         let LeafSlot { parent, i, c } = *slot;
         let key = PageKey::MapLeaf(i);
-        let page0 = buffers.page(0).map_err(raise)?;
+        let (page0, spare, free) = buffers.leaf_parts().map_err(raise)?;
         let mut seen_newer = false;
         let Some(source) = self.map_leaf_source(slot, k, page0, &mut seen_newer, parked)? else {
             // "A MapLeaf with no base ... has no epoch-`k` content and is not
@@ -951,17 +1007,18 @@ impl<H: File, P: Primitives> Pool<H, P> {
         let records = list.lpid_records(&self.poison, lo, hi).map_err(raise)?;
         let listed = records.end > records.start;
         let write = source.content_epoch() == k || listed;
+        // The MapLeaf's page in the last image: only the map phase sets it.
+        let image = parent
+            .cell
+            .with(key, parked, true, |body| {
+                Ok(body.image_refs.get(c).copied().unwrap_or(Ref::NULL))
+            })
+            .map_err(raise)?;
         if !write {
             // "a page it does not write keeps its image ref, which image `k`
             // names too": one whose content epoch is below `k` was written by
             // the map phase that took it, which set its image ref; a null one
             // here is damage.
-            let image = parent
-                .cell
-                .with(key, parked, true, |body| {
-                    Ok(body.image_refs.get(c).copied().unwrap_or(Ref::NULL))
-                })
-                .map_err(raise)?;
             if image.is_null() {
                 return Err(raise(StoreError::Internal(format!(
                     "MapLeaf {i}'s epoch-{k} content has content epoch {} and no record names \
@@ -977,6 +1034,19 @@ impl<H: File, P: Primitives> Pool<H, P> {
                 .map_err(raise)?;
             return Ok(false);
         }
+        // The last image's page, which the bits of image `k` are taken from
+        // (card A-7b): the source itself when it was that page, else read here,
+        // holding nothing, with §3.3's checks; image `k−1` keeps its slot
+        // (I-TWO-GEN).
+        let id = map::position_id(Radix::Map, 0, i).map_err(raise)?;
+        if image.is_null() {
+            spare.fill(0);
+        } else if matches!(source, Source::Slot(base) if base == image) {
+            spare.copy_from_slice(page0);
+        } else {
+            self.map_read_slot(image.slot, spare)?;
+            page::verify(spare, &image, id).map_err(raise)?;
+        }
         // "built ... from its epoch-`k` content, with the list's records for
         // its entries applied".
         for pos in records {
@@ -988,9 +1058,10 @@ impl<H: File, P: Primitives> Pool<H, P> {
             };
             map::set_map_ref(page0, &geom, x % f, record.home).map_err(raise)?;
         }
-        let id = map::position_id(Radix::Map, 0, i).map_err(raise)?;
         page::write_header(page0, Kind::MapLeaf, id, k).map_err(raise)?;
         let r = self.map_write(page0, k)?;
+        self.free_image_leaf(free, &geom, i, spare, page0)?;
+        self.free_image_moved(free, image, r)?;
         // Under the MapInner's latch: the image ref, the mark, and the
         // release of the list's slots for the page, none the current home
         // nor a pending record's.
