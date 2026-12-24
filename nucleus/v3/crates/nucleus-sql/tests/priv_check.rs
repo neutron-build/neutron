@@ -73,7 +73,7 @@
 mod support;
 
 use nucleus_sql::{AccessMethod, Catalog, FamilyRow, FuncRef, Privilege, privileges::check};
-use support::{DEFAULT_PATH, MemCatalog, bind, parts};
+use support::{DEFAULT_PATH, MemCatalog, bind, on_stack, parts};
 
 /// A grant change a pair makes (card C-2b, Work 5), as the double applies it.
 #[derive(Debug, Clone, Copy)]
@@ -4718,4 +4718,210 @@ fn t_priv_check() {
         failures.join("\n")
     );
     assert!(cases.len() >= 939, "{} pairs", cases.len());
+}
+
+/// Card C-2w: a statement; the functions 17.11 checks for it and the record of the base
+/// did not hold, or held already beside them; functions neither holds; and functions the
+/// record holds where 17.11 runs without them (§8 O-8). Asked on 17.11 as `r2`, one
+/// function revoked at a time, under five settings of the planner.
+type GapRow = (
+    &'static str,
+    &'static [&'static str],
+    &'static [&'static str],
+    &'static [&'static str],
+);
+#[rustfmt::skip]
+const GAPS: &[GapRow] = &[
+    ("INSERT INTO ng (c) VALUES ('b')", &["textnlike", "textregexne", "texticregexne"], &[], &[]),
+    ("UPDATE ng SET c = 'b'", &["textnlike", "texticregexne"], &["textregexne"], &[]),
+    ("UPDATE ng SET d = DEFAULT", &["textregexne"], &[], &[]),
+    ("INSERT INTO ng (c, d) VALUES ('b', DEFAULT)", &["textregexne"], &[], &[]),
+    ("INSERT INTO ng (c, d) VALUES ('b', true)", &[], &["textregexne"], &[]),
+    ("SELECT 1 FROM (SELECT c FROM ng UNION ALL SELECT d FROM u) s WHERE c > 'b'", &[], &[], &["textnlike"]),
+    ("SELECT c FROM ng", &[], &["texticregexne", "textregexne"], &["textnlike"]),
+    ("DELETE FROM ng", &[], &[], &["textnlike"]),
+    ("SELECT nl(tx) FROM tv", &["texticnlike"], &[], &[]),
+    ("SELECT nl2(tx) FROM tv", &["texticnlike"], &[], &[]),
+    ("SELECT 1 FROM tv WHERE NOT pl(tx)", &["texticnlike"], &[], &[]),
+    ("SELECT 1 FROM tv WHERE pl(tx) = false", &["texticnlike"], &[], &[]),
+    ("SELECT pl(tx) FROM tv", &[], &[], &["texticnlike"]),
+    ("INSERT INTO t (c) SELECT DISTINCT i FROM tv", &["int4eq"], &["int8eq"], &[]),
+    ("INSERT INTO t (c, b) SELECT DISTINCT i, n FROM tv", &["int4eq", "numeric_eq"], &["int8eq", "texteq"], &[]),
+    ("(SELECT DISTINCT i FROM tv) UNION ALL SELECT c FROM t", &["int4eq"], &["int8eq"], &[]),
+    ("SELECT c FROM t UNION SELECT DISTINCT i FROM tv", &["int4eq", "int8eq"], &[], &[]),
+    ("INSERT INTO t (c) SELECT DISTINCT i FROM tv UNION ALL SELECT DISTINCT a FROM u", &["int4eq"], &[], &[]),
+    ("INSERT INTO t (c) (SELECT DISTINCT i FROM tv) LIMIT 3", &["int4eq"], &[], &[]),
+    ("SELECT 1 FROM tv ORDER BY i, tx FETCH FIRST 1 ROW WITH TIES", &["int4eq", "texteq"], &[], &[]),
+    ("SELECT 1 FROM tv ORDER BY i, tx FETCH FIRST 1 ROW ONLY", &[], &["int4eq", "texteq"], &[]),
+    ("INSERT INTO t (c) SELECT i FROM tv ORDER BY i FETCH FIRST 1 ROW WITH TIES", &["int4eq"], &["int8eq"], &[]),
+    ("(SELECT i FROM tv ORDER BY i FETCH FIRST 1 ROW WITH TIES) UNION ALL SELECT c FROM t", &["int4eq"], &[], &[]),
+    ("SELECT i FROM tv UNION ALL SELECT c FROM t ORDER BY 1 FETCH FIRST 1 ROW WITH TIES", &["int8eq"], &[], &[]),
+    ("SELECT 1 FROM (SELECT n FROM tv ORDER BY tx FETCH FIRST 1 ROW WITH TIES) s", &["texteq"], &[], &[]),
+    ("SELECT (SELECT i FROM tv WHERE i = 9 ORDER BY tx FETCH FIRST 1 ROW WITH TIES)", &["texteq"], &[], &[]),
+    ("SELECT 1 FROM u WHERE a IN (SELECT i FROM tv ORDER BY tx FETCH FIRST 1 ROW WITH TIES)", &["texteq"], &[], &[]),
+    ("SELECT 1 FROM tv WHERE EXISTS (SELECT 1 FROM u ORDER BY d FETCH FIRST 0 ROWS WITH TIES)", &["texteq"], &[], &[]),
+    ("SELECT 1 FROM tv WHERE EXISTS (SELECT 1 FROM u ORDER BY d FETCH FIRST 1 ROW WITH TIES)", &[], &[], &["texteq"]),
+    ("DELETE FROM t WHERE a IN (SELECT a FROM u ORDER BY d FETCH FIRST 1 ROW WITH TIES)", &["texteq"], &[], &[]),
+    ("(SELECT i FROM tv ORDER BY tx) FETCH FIRST 1 ROW WITH TIES", &["texteq"], &[], &[]),
+    ("SELECT 1 FROM t WHERE c IN (SELECT u.a + length(t.b) FROM u GROUP BY 1)", &["texteq"], &[], &[]),
+    ("SELECT 1 FROM t WHERE a < ANY (SELECT DISTINCT CASE WHEN t.b IS NULL THEN 1 ELSE u.a END FROM u WHERE u.d = 'x' LIMIT 9)", &["texteq"], &[], &[]),
+    ("SELECT 1 FROM tv JOIN t ON t.c IN (SELECT DISTINCT CASE WHEN t.b IS NULL THEN 1 ELSE u.a END FROM u)", &["texteq"], &[], &[]),
+    ("DELETE FROM t WHERE c IN (SELECT DISTINCT CASE WHEN t.b IS NULL THEN 1 ELSE u.a END FROM u)", &["texteq"], &[], &[]),
+    ("UPDATE t SET c = 1 FROM tv WHERE tv.i IN (SELECT DISTINCT CASE WHEN t.b IS NULL THEN 1 ELSE u.a END FROM u)", &["texteq"], &[], &[]),
+    ("SELECT 1 FROM t WHERE EXISTS (SELECT 1 FROM tv WHERE tv.i = t.c AND t.c IN (SELECT DISTINCT CASE WHEN t.b IS NULL THEN 1 ELSE u.a END FROM u))", &["texteq"], &[], &[]),
+    ("SELECT 1 FROM t WHERE c IN (SELECT x FROM (SELECT DISTINCT CASE WHEN t.b IS NULL THEN 1 ELSE u.a END AS x FROM u) s)", &["texteq"], &[], &[]),
+    ("SELECT 1 FROM t WHERE c IN (SELECT DISTINCT u.a FROM u WHERE u.a IN (SELECT DISTINCT CASE WHEN t.b IS NULL THEN 1 ELSE tv.i END FROM tv))", &["texteq"], &[], &[]),
+    ("SELECT 1 FROM (SELECT i, length(tx) AS y FROM tv) s WHERE i IN (SELECT DISTINCT CASE WHEN s.y IS NULL THEN 1 ELSE u.a END FROM u)", &["texteq"], &[], &[]),
+    ("SELECT 1 FROM (SELECT i, y FROM (SELECT i, length(tx) AS y FROM tv) s1) s WHERE i IN (SELECT DISTINCT CASE WHEN s.y IS NULL THEN 1 ELSE u.a END FROM u)", &["texteq"], &[], &[]),
+    ("SELECT 1 FROM (SELECT n::int4 AS k, i FROM tv) p LEFT JOIN u ON u.a = p.i JOIN (SELECT a AS k FROM t) q USING (k) WHERE i IN (SELECT DISTINCT CASE WHEN k IS NULL THEN 1 ELSE u.a END FROM u)", &["numeric_eq"], &[], &[]),
+    ("SELECT 1 FROM (SELECT n::int4 AS k, i FROM tv) p LEFT JOIN (SELECT c AS k FROM t WHERE a < 9) q USING (k) LEFT JOIN (SELECT a AS k FROM u LIMIT 3) z USING (k) WHERE i IN (SELECT DISTINCT CASE WHEN k IS NULL THEN 1 ELSE u.a END FROM u)", &["numeric_eq"], &[], &[]),
+    ("SELECT 1 FROM (SELECT n::int4 AS k, i FROM tv) p FULL JOIN (SELECT c::int4 AS k, c FROM t WHERE a < 9) q USING (k) WHERE c IN (SELECT DISTINCT CASE WHEN k IS NULL THEN 1 ELSE u.a END FROM u)", &[], &[], &["numeric_eq"]),
+    ("SELECT 1 FROM t WHERE a > 0 AND c IN (SELECT DISTINCT CASE WHEN t.b IS NULL THEN 1 ELSE u.a END FROM u)", &["texteq"], &[], &[]),
+    ("DELETE FROM u USING t LEFT JOIN tv ON tv.i IN (SELECT DISTINCT CASE WHEN tv.tx IS NULL THEN 1 ELSE q.a END FROM u q) WHERE u.a = t.c", &["texteq"], &[], &[]),
+    ("SELECT 1 FROM (SELECT a AS i, 1 AS y FROM u UNION ALL SELECT i, n::int4 FROM tv) s WHERE i IN (SELECT DISTINCT CASE WHEN s.y IS NULL THEN 1 ELSE u.a END FROM u)", &[], &["numeric_eq"], &[]),
+    ("SELECT 1 FROM t WHERE c IN (SELECT DISTINCT u.a FROM u WHERE EXISTS (SELECT 1 FROM tv WHERE t.b IS NULL OR tv.i = 1))", &["texteq"], &[], &[]),
+    ("SELECT 1 FROM t WHERE a NOT IN (SELECT DISTINCT CASE WHEN t.b IS NULL THEN 1 ELSE u.a END FROM u)", &[], &["texteq"], &[]),
+    ("SELECT 1 FROM t WHERE a = ALL (SELECT DISTINCT CASE WHEN t.b IS NULL THEN 1 ELSE u.a END FROM u)", &[], &["texteq"], &[]),
+    ("SELECT 1 FROM t WHERE a IN (SELECT DISTINCT CASE WHEN t.b IS NULL THEN 1 ELSE u.a END FROM u) OR a = 1", &[], &["texteq"], &[]),
+    ("SELECT 1 FROM t WHERE EXISTS (SELECT DISTINCT CASE WHEN t.b IS NULL THEN 1 ELSE u.a END FROM u)", &[], &["texteq"], &[]),
+    ("SELECT a IN (SELECT DISTINCT CASE WHEN t.b IS NULL THEN 1 ELSE u.a END FROM u) FROM t", &[], &["texteq"], &[]),
+    ("SELECT 1 FROM t HAVING max(c) IN (SELECT DISTINCT CASE WHEN max(t.b) IS NULL THEN 1 ELSE u.a END FROM u)", &[], &["texteq"], &[]),
+    ("INSERT INTO t (a) VALUES (1) ON CONFLICT (a) DO UPDATE SET c = 1 WHERE t.a IN (SELECT DISTINCT CASE WHEN t.b IS NULL THEN 1 ELSE u.a END FROM u)", &[], &["texteq"], &[]),
+    ("SELECT 1 FROM t WHERE a IN (SELECT CASE WHEN t.b IS NULL THEN 1 ELSE u.a END FROM u)", &[], &[], &["texteq"]),
+];
+
+/// The equality function of each type of [`SWEEP_TYPES`], in its order.
+const SWEEP_EQUALITIES: [&str; 18] = [
+    "booleq",
+    "int2eq",
+    "int4eq",
+    "int8eq",
+    "float4eq",
+    "float8eq",
+    "numeric_eq",
+    "texteq",
+    "texteq",
+    "byteaeq",
+    "date_eq",
+    "time_eq",
+    "timestamp_eq",
+    "timestamptz_eq",
+    "interval_eq",
+    "uuid_eq",
+    "jsonb_eq",
+    "array_eq",
+];
+
+/// Outer columns that an ANY subquery reads further off, each needed by 17.11: in a FROM
+/// subquery below a join; in a set operation's second operand; in a subquery of the output
+/// that the outer column is; and two columns of one entry.
+const GAPS_FAR: &[(&str, &[&str])] = &[
+    (
+        "SELECT 1 FROM t WHERE c IN (SELECT DISTINCT s.x FROM u JOIN (SELECT DISTINCT CASE WHEN t.b IS NULL THEN 1 ELSE q.a END AS x FROM u q) s ON s.x = u.a)",
+        &["texteq"],
+    ),
+    (
+        "SELECT 1 FROM t WHERE c IN (SELECT 1 UNION SELECT x FROM (SELECT DISTINCT CASE WHEN t.b IS NULL THEN 1 ELSE u.a END AS x FROM u) s)",
+        &["texteq"],
+    ),
+    (
+        "SELECT 1 FROM (SELECT i, (SELECT max(CASE WHEN tv.tx IS NULL THEN 1 ELSE u.a END) FROM u) AS y FROM tv) s WHERE i IN (SELECT DISTINCT CASE WHEN s.y IS NULL THEN 1 ELSE u.a END FROM u)",
+        &["texteq"],
+    ),
+    (
+        "SELECT 1 FROM tv WHERE i IN (SELECT DISTINCT CASE WHEN tv.n IS NULL OR tv.tx IS NULL THEN 1 ELSE u.a END FROM u)",
+        &["numeric_eq", "texteq"],
+    ),
+];
+
+/// Card C-2w: the functions 17.11 checks that no node of the statement calls: a negator
+/// of a call in a CHECK, a default, a generated column or an SQL body; the equality of
+/// DISTINCT's own types; WITH TIES' equality of each ORDER BY item; and the equality of
+/// each outer column that an ANY subquery standing in a WHERE or an ON reads.
+#[test]
+fn t_priv_gaps() {
+    let mut c = MemCatalog::new();
+    c.add_gaps(&SWEEP_TYPES.map(|(oid, _, _)| if oid == ANYARRAY { 1007 } else { oid }));
+    // `None` when the check passes, else the function denied, `function` alone revoked.
+    let denied = |sql: &str, function: &str| -> Option<String> {
+        let statement = bind(&c, "r2", DEFAULT_PATH, sql)
+            .unwrap_or_else(|error| panic!("{sql}: {:?}", parts(&error)));
+        let mut c = c.clone();
+        assert!(c.revoke_by_name(function) > 0, "no function {function}");
+        match check(&statement.privileges, "r2", &c) {
+            Ok(()) => None,
+            Err(error) => Some(parts(&error).1),
+        }
+    };
+    let mut failures = Vec::new();
+    let mut asked = [0usize; 3];
+    let mut row = |sql: &str, function: &str, class: usize| {
+        let want = (class != 1).then(|| format!("permission denied for function {function}"));
+        let found = denied(sql, function);
+        asked[class] += 1;
+        if found != want {
+            failures.push(format!(
+                "{sql}\n      {function}: expected {want:?}, found {found:?}"
+            ));
+        }
+    };
+    for (sql, needed, runs, stricter) in GAPS {
+        for (class, functions) in [needed, runs, stricter].into_iter().enumerate() {
+            for function in *functions {
+                row(sql, function, class);
+            }
+        }
+    }
+    for (n, ((_, spelling, k), function)) in SWEEP_TYPES.iter().zip(SWEEP_EQUALITIES).enumerate() {
+        let ties = format!(
+            "SELECT 1 FROM (SELECT '{k}'::{spelling} AS x FROM tv OFFSET 0) s ORDER BY x FETCH FIRST 1 ROW WITH TIES"
+        );
+        row(&ties, function, 0);
+        let outer = format!(
+            "SELECT 1 FROM ty WHERE i IN (SELECT DISTINCT CASE WHEN x{n} IS NULL THEN 1 ELSE u.a END FROM u)"
+        );
+        row(&outer, function, 0);
+    }
+    assert!(
+        failures.is_empty(),
+        "{} row(s) differ:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+    assert_eq!(asked, [81, 19, 7], "needed, run, stricter");
+    for (sql, functions) in GAPS_FAR {
+        for function in *functions {
+            let want = format!("permission denied for function {function}");
+            assert_eq!(denied(sql, function), Some(want), "{sql}");
+        }
+    }
+}
+
+/// A query between parentheses and the query it stands in have the same roots: the record
+/// takes each once (card C-2w). A DISTINCT below eight operands, three pairs of parentheses
+/// each: its equality was asked of the catalog 65,536 times, four times as often a level;
+/// now what a level adds is the same for each.
+#[test]
+fn t_priv_nested() {
+    use std::sync::atomic::Ordering::Relaxed;
+    on_stack(64 << 20, || {
+        let c = MemCatalog::new();
+        let reads = |depth: usize| {
+            let mut sql = String::from("SELECT DISTINCT a FROM u");
+            for _ in 0..depth {
+                sql = format!("SELECT 1 UNION ALL (((SELECT ({sql}))))");
+            }
+            let before = c.type_reads.load(Relaxed);
+            let bound = bind(&c, "r2", DEFAULT_PATH, &sql).unwrap();
+            let functions = &bound.privileges.functions;
+            assert_eq!(functions.len(), 1, "depth {depth}");
+            assert_eq!(functions[0].name, "int4eq");
+            c.type_reads.load(Relaxed) - before
+        };
+        let asked: Vec<usize> = (0..=8).map(reads).collect();
+        let level = asked[2] - asked[1];
+        for pair in asked[1..].windows(2) {
+            assert_eq!(pair[1] - pair[0], level, "{asked:?}");
+        }
+    });
 }
