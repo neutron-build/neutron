@@ -28,7 +28,7 @@
 //!   with `StoreError::Corrupt` (XX001), never a panic.
 //!
 //! Not here: the free set's FreeSetLeaf and FreeSetInner bodies (kinds 8
-//! and 9; card A-7b, which uses [`Radix::FreeSet`] positions); map
+//! and 9; `freeset`, which uses [`Radix::FreeSet`] positions); map
 //! residency, growth and the image map (card A-3c).
 
 use crate::meta::Ref;
@@ -36,7 +36,7 @@ use crate::page::{self, Kind, PAGE_HEADER};
 use crate::store::StoreError;
 
 /// The size of one ref: `slot u64, epoch u32, crc u32` (§4.1, §2.2).
-const REF_LEN: usize = 16;
+pub(crate) const REF_LEN: usize = 16;
 
 /// The bit of a position id that names its radix.
 const RADIX_SHIFT: u32 = 63;

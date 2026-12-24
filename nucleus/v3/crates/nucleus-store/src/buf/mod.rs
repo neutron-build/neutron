@@ -264,7 +264,7 @@
 
 mod acquire;
 mod alloc;
-mod bitmap;
+pub(crate) mod bitmap;
 mod cmap;
 mod evict;
 mod fault;

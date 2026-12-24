@@ -174,9 +174,9 @@ pub enum Kind {
     MapLeaf = 6,
     /// A page-map inner page (§4.1); its body is `map`'s.
     MapInner = 7,
-    /// A free-set leaf (§4.3); its body is card A-7b's.
+    /// A free-set leaf (§4.3); its body is `freeset`'s.
     FreeSetLeaf = 8,
-    /// A free-set inner page (§4.3); its body is card A-7b's.
+    /// A free-set inner page (§4.3); its body is `freeset`'s.
     FreeSetInner = 9,
 }
 
