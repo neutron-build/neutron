@@ -39,6 +39,8 @@ struct MemScan {
     table: Table,
     columns: Vec<u16>,
     at: usize,
+    /// The error it ended with (C5).
+    failed: Option<ExecError>,
 }
 
 impl Storage for MemStorage {
@@ -52,13 +54,28 @@ impl Storage for MemStorage {
             table,
             columns: columns.to_vec(),
             at: 0,
+            failed: None,
         }))
     }
 }
 
 impl Source for MemScan {
     fn next(&mut self, cx: &Context) -> Result<Option<Batch>, ExecError> {
+        if let Some(error) = &self.failed {
+            return Err(error.clone());
+        }
+        let next = self.read(cx);
+        self.failed = next.as_ref().err().cloned();
+        next
+    }
+}
+
+impl MemScan {
+    fn read(&mut self, cx: &Context) -> Result<Option<Batch>, ExecError> {
         cx.interrupted()?;
+        if cx.batch_rows == 0 {
+            return Err(ExecError::Internal("batches of no row"));
+        }
         let rows = &self.table.rows[self.at..];
         let rows = &rows[..rows.len().min(cx.batch_rows)];
         if rows.is_empty() {
@@ -68,7 +85,6 @@ impl Source for MemScan {
                 Ok(None)
             };
         }
-        self.at += rows.len();
         let (mut all, mut selected) = (Vec::new(), Vec::new());
         for row in rows {
             if let Some((hidden, between)) = &self.table.hidden {
@@ -87,12 +103,13 @@ impl Source for MemScan {
                 &cx.account,
             )?));
         }
-        let batch = Batch::new(all.len(), columns)?;
-        Ok(Some(if self.table.hidden.is_some() {
-            batch.select(&selected)?
-        } else {
-            batch
-        }))
+        let mut batch = Batch::new(all.len(), columns)?;
+        if self.table.hidden.is_some() {
+            batch = batch.select(&selected)?;
+        }
+        // Nothing can be refused from here on.
+        self.at += selected.len();
+        Ok(Some(batch))
     }
 }
 
@@ -114,10 +131,12 @@ impl Operator for Limit {
         let rows = batch.rows();
         let from = self.skip.min(rows.len());
         let to = (from + self.take.min(rows.len())).min(rows.len());
+        let given = batch.clone().select(&rows[from..to])?;
+        // Counted when nothing can be refused any more.
         self.skip -= from;
         self.take -= to - from;
         Ok(Given {
-            batch: Some(batch.clone().select(&rows[from..to])?),
+            batch: Some(given),
             enough: self.take == 0,
             ..Given::default()
         })

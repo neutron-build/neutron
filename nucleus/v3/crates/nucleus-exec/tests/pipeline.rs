@@ -1,9 +1,11 @@
-//! D1–D5 and C1–C4, with the double's operators.
+//! D1–D5 and C1–C5, with the double's operators.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::sync::atomic::Ordering;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use nucleus_exec::memory::Account;
 use nucleus_exec::pipeline::{Given, Operator, Pipeline};
 use nucleus_exec::scan::{Source, Storage};
 use nucleus_exec::{Batch, Context, ExecError, Kind, Vector};
@@ -137,6 +139,38 @@ fn limit_zero_evaluates_nothing() {
         let got = answer(&[(1, 0)], true, Some((0, 0)), 1 << 20, size);
         assert_eq!(got, (String::new(), String::new()), "{size}");
     }
+    // Of two that want no input the last counts: what lies between is not told of the end.
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let repeat = |name| Repeat {
+        most: 9,
+        times: 1,
+        left: None,
+        log: Arc::clone(&log),
+        name,
+    };
+    let zero = || Box::new(Limit { skip: 0, take: 0 });
+    let operators: Vec<Box<dyn Operator>> =
+        vec![zero(), Box::new(repeat("a")), zero(), Box::new(repeat("b"))];
+    let scan = storage(&[(1, 0)], true).scan(1, &[1]).unwrap();
+    let (cx, _) = context(1 << 20, 2);
+    let got = drain(&mut Pipeline::new(scan, operators), &cx);
+    assert_eq!(got, (vec!["-1".to_owned()], None));
+    assert_eq!(*log.lock().unwrap(), ["b end"]);
+    // Batches of no row at all are a broken plan, not a statement without an end.
+    let (cx, _) = context(1 << 20, 0);
+    for broken in [false, true] {
+        let source = storage(&[(1, 1)], false).scan(1, &[1]).unwrap();
+        let source = if broken {
+            source
+        } else {
+            Box::new(Greedy(source))
+        };
+        let (lines, error) = drain(&mut Pipeline::new(source, Vec::new()), &cx);
+        assert_eq!(
+            (lines.len(), error.unwrap().parts().sqlstate),
+            (0, "XX000".into())
+        );
+    }
 }
 
 #[test]
@@ -163,7 +197,7 @@ fn a_batch_that_does_not_fit_goes_through_in_halves() {
         let (cx, account) = context(cap, 8);
         let scan = |rows| storage(rows, false).scan(1, &[1, 2]).unwrap();
         let build = Build {
-            input: Pipeline::new(scan(&rows), Vec::new()),
+            input: Box::new(Pipeline::new(scan(&rows), Vec::new())),
             held: Vec::new(),
         };
         let mut pipeline = Pipeline::new(scan(&rows[..5]), vec![Box::new(build)]);
@@ -177,13 +211,89 @@ fn a_batch_that_does_not_fit_goes_through_in_halves() {
         assert_eq!(account.used(), 0);
     }
     assert!((1..80).contains(&whole), "{whole}");
+    // The same over a bare scan, each charge refused once: an error is final for every source.
+    let mut refused = 0;
+    for bare in [true, false] {
+        for nth in 1..200 {
+            let account = Nth::new(nth);
+            let mut cx = context(0, 2).0;
+            cx.account = Arc::<Nth>::clone(&account);
+            let scan = |rows| storage(rows, false).scan(1, &[1, 2]).unwrap();
+            let input = if bare {
+                scan(&rows[..8])
+            } else {
+                Box::new(Pipeline::new(scan(&rows[..8]), Vec::new()))
+            };
+            let held = Vec::new();
+            let build = Build { input, held };
+            let mut pipeline = Pipeline::new(scan(&rows[..5]), vec![Box::new(build)]);
+            let (lines, error) = drain(&mut pipeline, &cx);
+            assert!(
+                lines.iter().all(|line| line == "8"),
+                "{bare} {nth} {lines:?}"
+            );
+            match error {
+                None => assert_eq!(lines.len(), 5, "{bare} {nth}"),
+                Some(error) => assert_eq!(error.parts().sqlstate, "53200"),
+            }
+            refused += usize::from(account.hit());
+        }
+    }
+    // Asked again, the scan itself: refused at its second column, and cancelled.
+    let mut cx = context(50, 4).0;
+    let mut small = storage(&rows, true).scan(1, &[1, 2]).unwrap();
+    let first = small.next(&cx).unwrap_err();
+    cx.account = context(1 << 20, 4).1;
+    assert_eq!(small.next(&cx).unwrap_err(), first);
+    let mut stopped = storage(&rows, true).scan(1, &[1, 2]).unwrap();
+    cx.interrupt.store(true, Ordering::Relaxed);
+    stopped.next(&cx).unwrap_err();
+    cx.interrupt.store(false, Ordering::Relaxed);
+    assert_eq!(stopped.next(&cx).unwrap_err(), ExecError::Canceled);
+    assert!(refused > 10, "{refused}");
+}
+
+/// Refuses the n-th charge, and no other.
+#[derive(Debug)]
+struct Nth {
+    left: AtomicUsize,
+    used: AtomicUsize,
+}
+
+impl Nth {
+    fn new(nth: usize) -> Arc<Nth> {
+        Arc::new(Nth {
+            left: AtomicUsize::new(nth),
+            used: AtomicUsize::new(0),
+        })
+    }
+
+    fn hit(&self) -> bool {
+        self.left.load(Ordering::Relaxed) == 0
+    }
+}
+
+impl Account for Nth {
+    fn charge(&self, bytes: usize) -> Result<(), ExecError> {
+        let left = self.left.load(Ordering::Relaxed);
+        self.left.store(left.saturating_sub(1), Ordering::Relaxed);
+        if left == 1 {
+            return Err(ExecError::OutOfMemory { wanted: bytes });
+        }
+        self.used.fetch_add(bytes, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn credit(&self, bytes: usize) {
+        self.used.fetch_sub(bytes, Ordering::Relaxed);
+    }
 }
 
 /// Pulls all of another input at the first batch, as a hash join its build side, and gives
 /// the number of its rows for each row.
 #[derive(Debug)]
 struct Build {
-    input: Pipeline,
+    input: Box<dyn Source>,
     held: Vec<Batch>,
 }
 
@@ -347,6 +457,284 @@ fn enough_stops_what_is_above_and_nothing_below() {
     );
     // Enough at the end above: what is below is still told of its own.
     assert_eq!(repeats(1, 2, Some(7)), repeats(1, 2, None));
+    every_answer_gives_what_one_row_at_a_time_gives();
+}
+
+/// What an operator has to say to a row, or at the end: rows, then an error, then that it
+/// needs no more.
+#[derive(Debug, Clone, Default)]
+struct Answer {
+    rows: Vec<i32>,
+    fault: bool,
+    enough: bool,
+}
+
+/// In which answers a [`Say`] says it.
+#[derive(Debug, Clone, Copy)]
+struct Pack {
+    /// The rows of the first answer, and of each one after it (then at least one).
+    rows: usize,
+    /// The error, or that it is enough, comes with the first answer though there are more.
+    fault_first: bool,
+    enough_first: bool,
+    /// No rows are an empty batch, not none.
+    empty: bool,
+    /// It refuses a batch of more than one row.
+    refuse: bool,
+}
+
+/// An operator that hands rows on, and has `answer` for the row `on` and `end` for the end.
+#[derive(Debug, Clone)]
+struct Say {
+    on: i32,
+    answer: Answer,
+    end: Answer,
+    pack: Pack,
+    left: VecDeque<i32>,
+    fault: bool,
+    enough: bool,
+}
+
+impl Say {
+    fn new(on: i32, answer: Answer, end: Answer, pack: Pack) -> Say {
+        Say {
+            on,
+            answer,
+            end,
+            pack,
+            left: VecDeque::new(),
+            fault: false,
+            enough: false,
+        }
+    }
+
+    fn to(&self, row: i32) -> Answer {
+        if row == self.on {
+            return self.answer.clone();
+        }
+        Answer {
+            rows: vec![row],
+            ..Answer::default()
+        }
+    }
+
+    fn take(&mut self, answer: Answer) -> bool {
+        self.left.extend(answer.rows);
+        (self.fault, self.enough) = (answer.fault, answer.enough);
+        !(answer.fault || answer.enough)
+    }
+
+    /// The next `most` rows. When it is refused nothing has changed.
+    fn piece(&mut self, cx: &Context, most: usize) -> Result<Given, ExecError> {
+        let count = most.min(self.left.len());
+        let rows: Vec<Value> = self.left.iter().take(count).map(|row| Int(*row)).collect();
+        let batch = if count > 0 || self.pack.empty {
+            let column = vector(Kind::Int4, &rows, &cx.account)?;
+            Some(Batch::new(count, vec![Arc::new(column)])?)
+        } else {
+            None
+        };
+        self.left.drain(..count);
+        let more = !self.left.is_empty();
+        let say = |what: &mut bool, first| (first || !more) && std::mem::take(what);
+        let fault = say(&mut self.fault, self.pack.fault_first);
+        Ok(Given {
+            batch,
+            more,
+            fault: fault.then(|| ExecError::data("22012", "division by zero")),
+            enough: say(&mut self.enough, self.pack.enough_first),
+        })
+    }
+}
+
+impl Operator for Say {
+    fn push(&mut self, cx: &Context, batch: &Batch) -> Result<Given, ExecError> {
+        if self.pack.refuse && batch.count() > 1 {
+            return Err(ExecError::OutOfMemory { wanted: 1 });
+        }
+        for row in batch.rows() {
+            let row = batch.columns()[0].cells::<i32>()?[usize::from(row)];
+            if !self.take(self.to(row)) {
+                break;
+            }
+        }
+        let given = self.piece(cx, self.pack.rows);
+        if given.is_err() {
+            self.left.clear();
+            self.take(Answer::default());
+        }
+        given
+    }
+
+    fn more(&mut self, cx: &Context) -> Result<Given, ExecError> {
+        self.piece(cx, self.pack.rows.max(1))
+    }
+
+    fn finish(&mut self, cx: &Context) -> Result<Given, ExecError> {
+        self.take(self.end.clone());
+        self.piece(cx, self.pack.rows)
+    }
+}
+
+#[derive(Debug, Clone)]
+enum Plan {
+    Say(Say),
+    Limit(usize, usize),
+}
+
+impl Plan {
+    fn operator(&self) -> Box<dyn Operator> {
+        match self.clone() {
+            Plan::Say(say) => Box::new(say),
+            Plan::Limit(skip, take) => Box::new(Limit { skip, take }),
+        }
+    }
+}
+
+/// The reference: one row at a time through all the operators, each asked for no more than
+/// what those below it want. The operator that has had enough, when one has; `Err` for 22012.
+fn give(plan: &mut [Plan], at: usize, row: i32, out: &mut Vec<i32>) -> Result<Option<usize>, ()> {
+    let answer = match plan.get_mut(at) {
+        None => {
+            out.push(row);
+            return Ok(None);
+        }
+        Some(Plan::Say(say)) => say.to(row),
+        Some(Plan::Limit(skip, take)) => {
+            let given = *skip == 0;
+            *skip -= usize::from(!given);
+            *take -= usize::from(given);
+            Answer {
+                rows: if given { vec![row] } else { Vec::new() },
+                fault: false,
+                enough: *take == 0,
+            }
+        }
+    };
+    pass(plan, at, answer, out)
+}
+
+fn pass(
+    plan: &mut [Plan],
+    at: usize,
+    answer: Answer,
+    out: &mut Vec<i32>,
+) -> Result<Option<usize>, ()> {
+    for row in answer.rows {
+        if let Some(enough) = give(plan, at + 1, row, out)? {
+            return Ok(Some(enough));
+        }
+    }
+    if answer.fault {
+        return Err(());
+    }
+    Ok(answer.enough.then_some(at))
+}
+
+fn one_by_one(plan: &[Plan], rows: &[i32], broken: bool) -> (Vec<i32>, &'static str) {
+    let (mut plan, mut out) = (plan.to_vec(), Vec::new());
+    let idle = |plan: &Plan| matches!(plan, Plan::Limit(_, 0));
+    let mut from = plan.iter().rposition(idle).map(|at| at + 1);
+    for row in rows {
+        if from.is_none() {
+            match give(&mut plan, 0, *row, &mut out) {
+                Ok(enough) => from = enough.map(|at| at + 1),
+                Err(()) => return (out, "22012"),
+            }
+        }
+    }
+    if from.is_none() && broken {
+        return (out, "XX001");
+    }
+    let mut at = from.unwrap_or(0);
+    while at < plan.len() {
+        let end = match &plan[at] {
+            Plan::Say(say) => say.end.clone(),
+            Plan::Limit(..) => Answer::default(),
+        };
+        match pass(&mut plan, at, end, &mut out) {
+            Ok(enough) => at = enough.unwrap_or(at) + 1,
+            Err(()) => return (out, "22012"),
+        }
+    }
+    (out, "")
+}
+
+fn through(plan: &[Plan], rows: &[i32], broken: bool, cx: &Context) -> (Vec<i32>, String) {
+    let rows: Vec<(i32, i32)> = rows.iter().map(|row| (*row, 0)).collect();
+    let scan = storage(&rows, broken).scan(1, &[1]).unwrap();
+    let operators = plan.iter().map(Plan::operator).collect();
+    let mut pipeline = Pipeline::new(scan, operators);
+    let (lines, error) = drain(&mut pipeline, cx);
+    let error = error.map_or(String::new(), |e| e.parts().sqlstate.into_owned());
+    (
+        lines.iter().map(|line| line.parse().unwrap()).collect(),
+        error,
+    )
+}
+
+/// The plan at every batch size, and with each of its charges refused once.
+fn check(plan: &[Plan], rows: &[i32], broken: bool, refusals: bool) {
+    let wanted = one_by_one(plan, rows, broken);
+    let wanted = (wanted.0, wanted.1.to_owned());
+    for size in [1, 2, 3, 1024] {
+        let (cx, account) = context(1 << 20, size);
+        let got = through(plan, rows, broken, &cx);
+        assert_eq!(got, wanted, "batches of {size}: {plan:?}");
+        assert_eq!(account.used(), 0);
+        for nth in 1.. {
+            let mut cx = context(0, size).0;
+            let account = Nth::new(nth);
+            cx.account = Arc::<Nth>::clone(&account);
+            if !refusals {
+                break;
+            }
+            let got = through(plan, rows, broken, &cx);
+            let gone = got.1 == "53200" && wanted.0.starts_with(&got.0);
+            assert!(got == wanted || gone, "charge {nth}: {got:?} {plan:?}");
+            assert_eq!(account.used.load(Ordering::Relaxed), 0);
+            if !account.hit() {
+                break;
+            }
+        }
+    }
+}
+
+/// Every answer from push, more and finish: with no rows, an empty batch, some and more than
+/// a batch, with the rest, the error and the end of its input said at once or later, alone
+/// and together; an operator below that has its own end to tell of, and LIMIT between them.
+fn every_answer_gives_what_one_row_at_a_time_gives() {
+    let bits = |n: usize, bit: usize| n >> bit & 1 == 1;
+    for n in 0..1 << 7 {
+        for (rows, count) in [(0, 0), (0, 3), (1, 3), (2, 3), (5, 5), (5, 0)] {
+            let pack = Pack {
+                rows,
+                fault_first: bits(n, 0),
+                enough_first: bits(n, 1),
+                empty: bits(n, 2),
+                refuse: bits(n, 3),
+            };
+            let answer = Answer {
+                rows: (0..count).map(|n| 20 + n).collect(),
+                fault: bits(n, 4),
+                enough: bits(n, 5),
+            };
+            let say = if bits(n, 6) {
+                Say::new(2, answer, Answer::default(), pack)
+            } else {
+                Say::new(0, Answer::default(), answer, pack)
+            };
+            let own = Answer {
+                rows: vec![7],
+                ..Answer::default()
+            };
+            let last = Plan::Say(Say::new(0, Answer::default(), own, pack));
+            for take in [1, 2, 3, 4, 9] {
+                let plan = [Plan::Say(say.clone()), Plan::Limit(0, take), last.clone()];
+                check(&plan, &[1, 2, 3], bits(n, 0), take > 3 && n % 3 == 0);
+            }
+        }
+    }
 }
 
 #[test]

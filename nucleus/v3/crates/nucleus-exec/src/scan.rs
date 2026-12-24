@@ -7,6 +7,8 @@
 //! - **C3** — what a batch holds was charged to `cx.account` first and is owned by it: no
 //!   latch, pin or borrow of the storage lives from one call to the next.
 //! - **C4** — a long stretch without a row still looks at [`Context::interrupted`].
+//! - **C5** — an error is final, 53200 and 57014 included: a source that is asked again gives
+//!   the same error, never rows and never the end.
 
 use crate::batch::Batch;
 use crate::context::Context;
@@ -20,9 +22,11 @@ pub const LOCATOR: u16 = 0;
 
 /// Something that gives rows a batch at a time: a scan, or a whole pipeline.
 pub trait Source: std::fmt::Debug + Send {
-    /// The next rows, or `None` after the last. It is not called again after that or an
-    /// error: a source that is, never answers an error with `None`, which would pass for the
-    /// end of its rows.
+    /// The next rows, or `None` after the last; it is not called again after that.
+    ///
+    /// After an error it gives that error again (C5):
+    /// an operator that pulls from it and was refused memory is given its own rows once more,
+    /// and rows behind those that were lost, or `None`, would pass for all there are.
     fn next(&mut self, cx: &Context) -> Result<Option<Batch>, ExecError>;
 }
 

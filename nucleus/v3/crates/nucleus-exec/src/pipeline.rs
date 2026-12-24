@@ -12,8 +12,8 @@
 //! - **D5** — an error is final: asked again, a pipeline gives it again and never the end.
 //!
 //! The driver holds what is left to do in a list, so its depth of calls does not grow with
-//! the number of operators, and charges the list, which does; and it stops between two batches whenever the caller likes,
-//! which is a cursor.
+//! the number of operators, and charges the list, which does; and it stops between two
+//! batches whenever the caller likes, which is a cursor.
 
 use crate::batch::Batch;
 use crate::context::Context;
@@ -28,9 +28,11 @@ pub struct Given {
     pub batch: Option<Batch>,
     /// There are more for the same input: [`Operator::more`] is called when these are through.
     pub more: bool,
-    /// The error of the row after those given.
+    /// The error of the row after those given, and after those of [`Given::more`].
     pub fault: Option<ExecError>,
-    /// It needs no further input, whatever is left of it.
+    /// It needs no further input, whatever is left of it: it is given no batch after this and
+    /// is not told of the end. What it has itself still comes, the rest that `more` promises
+    /// and its `fault` too.
     pub enough: bool,
 }
 
@@ -134,14 +136,19 @@ impl Pipeline {
 
     fn given(&mut self, cx: &Context, at: usize, given: Given) -> Result<(), ExecError> {
         if given.enough {
-            self.work.retain(|work| work.operator() > at);
+            // Its input goes, and what gives it. The error it told of before stays: that is
+            // of rows it has taken.
+            self.work.retain(|work| match work {
+                Work::Raise(by, _) => *by >= at,
+                other => other.operator() > at,
+            });
             self.end(cx, at + 1)?;
         }
         // The error, the rest and the rows.
         self.room(cx, 3)?;
         self.work
             .extend(given.fault.map(|error| Work::Raise(at, error)));
-        if given.more && !given.enough {
+        if given.more {
             self.work.push(Work::More(at));
         }
         self.work
@@ -150,6 +157,10 @@ impl Pipeline {
     }
 
     fn step(&mut self, cx: &Context) -> Result<Option<Batch>, ExecError> {
+        if cx.batch_rows == 0 {
+            // A batch would be cut into nothing and itself for ever.
+            return Err(ExecError::Internal("batches of no row"));
+        }
         if !std::mem::replace(&mut self.started, true) {
             let mut operators = self.operators.iter();
             if let Some(at) = operators.rposition(|operator| !operator.wants_input()) {
