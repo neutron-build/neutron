@@ -17,7 +17,10 @@
 //! (`insert_after_flip_copies_the_leaf`), COPY-ALWAYS
 //! (`insert_into_a_clean_leaf_after_a_flip_copies_nothing`),
 //! WG-FIRST-PAGE-ONLY (`split_after_flip_copies_every_mutated_page`, card
-//! A-7a-F1).
+//! A-7a-F1), LEAF-SPLIT-NO-COPY, LEAF-SPLIT-COPY-AFTER,
+//! INNER-SPLIT-NO-COPY, INNER-SPLIT-COPY-AFTER, ROOT-SPLIT-NO-COPY,
+//! ROOT-SPLIT-COPY-AFTER
+//! (`split_at_every_level_after_flip_copies_every_page`, card A-4b-C-B).
 
 mod btree_support;
 mod btree_wb_support;
@@ -26,9 +29,10 @@ mod wb_support;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use btree_support::{FANOUT, ek, live};
+use btree_support::{Cell, FANOUT, Shape, ek, invalid, live};
 use btree_wb_support::{
-    Cells, cells_in, evict_everything, geometry, leak_check, pin, s2_tree_pages, store_at_floor,
+    Cells, build, cell_of_cost, cells_in, evict_everything, geometry, leak_check, pin,
+    s2_tree_pages, store_at_floor,
 };
 use nucleus_store::StoreError;
 use nucleus_store::btree::{BTree, Inserted};
@@ -267,8 +271,8 @@ fn insert_into_a_clean_leaf_after_a_flip_copies_nothing() {
 /// values are `value(7)`, each `Inserted::New`; every page is then dirty at
 /// content epoch 1, which is refused otherwise; S1's flip makes `e` = 2;
 /// where `insert_after_flip` is set, 300 entries `ek(2u + 1, 5)` whose
-/// values are `value(9)` follow, each `Inserted::New`, and the tree is
-/// checked. The image is S1's checkpoint's, `s1_checkpoint`, read by
+/// values are `value(9)` follow, each `Inserted::New`; the tree is checked
+/// in both cases. The image is S1's checkpoint's, `s1_checkpoint`, read by
 /// `s2_tree_pages`. It borrows nothing and runs no thread.
 fn tree_image(
     insert_after_flip: bool,
@@ -346,14 +350,13 @@ fn tree_image(
 /// `k`)"; §13: "Pages created or mutated only after the flip are not part
 /// of the image." A tree with an inner root, every page dirty at content
 /// epoch 1; after S1's flip (`e` = 2), 300 inserts split leaves, so one
-/// operation mutates the leaf and then its parent (`split`: `mutate` at
-/// `src/btree/write.rs:657` for the leaf, then at `:708` or `:746` for its
-/// ancestor; a root split at `:835`), each through `write_guard`, which
+/// operation mutates the leaf and then its parent, which absorbs the split
+/// (`split` in `src/btree/write.rs`), each through `write_guard`, which
 /// copies the page's content-epoch-1 bytes into the reserve before the
 /// first byte changes. The checkpoint's image 1, read back through the
 /// file, equals the image of a twin store that made no insert after its
-/// flip: an oracle, not a second run of the code under test, since no
-/// mutation after the flip means no copy step runs there. Mutant
+/// flip: an oracle, not a second run of the code under test, since with no
+/// tree mutation after the flip `mutate`'s copy step never runs there. Mutant
 /// WG-FIRST-PAGE-ONLY (`mutate` copies only an operation's first mutated
 /// page): the parent is marked at `e` with no copy, and image 1 lacks it.
 #[test]
@@ -365,6 +368,11 @@ fn split_after_flip_copies_every_mutated_page() {
     // B3: the same tree at the flip.
     assert_eq!(got_root, want_root, "the same root at the flip");
     assert_eq!(got_at_flip, want_at_flip, "the same page count at the flip");
+    assert_eq!(
+        want.len(),
+        want_at_flip,
+        "the twin's image 1 holds every page the tree had at the flip"
+    );
     // B4: the inserts split leaves.
     assert!(
         got_after > got_at_flip,
@@ -395,4 +403,103 @@ fn split_after_flip_copies_every_mutated_page() {
         got, want,
         "image 1 differs from the twin's, which made no insert after the flip"
     );
+}
+
+// ---------------------------------------------- card A-4b-C-B's test
+
+/// A cell of user key `user` at ts 5, of `cost` bytes.
+fn wide_cell(user: &[u8], cost: usize) -> Result<Cell, StoreError> {
+    cell_of_cost(user, 5, cost)
+}
+
+/// One insert that splits a page at every level copies each page it changes
+/// (card A-4b-C-B, from the audit of 2026-12-23; S-STORE §5.6
+/// "`write_guard(frame)` is the only way to mutate a page"; §13: "Pages
+/// created or mutated only after the flip are not part of the image"). In
+/// `split_after_flip_copies_every_mutated_page` a leaf's first change after
+/// the flip is an insert that fits, and the one inner page absorbs every
+/// split; here the leaf's first change is its split, and an inner page and
+/// the inner root split too. Height 3, 36 pages: page 13 over leaves 1 to
+/// 12, 11 separators of 330 bytes; eleven more inner pages of one leaf each;
+/// the root (36) over the twelve, 11 separators of 330 bytes. An inner page
+/// is full at 11 × 344 = 3784 of 4052 bytes. Leaf 1 is 12 cells of 322 bytes
+/// whose user keys share 300 bytes, so it is full and its split's separator
+/// is as long. Every page is dirty in epoch 1 when its bytes are recorded;
+/// S1's flip makes epoch 2; one insert of a thirteenth such key makes the
+/// height 4 and four new pages. Image 1 maps the 36 pages, each with its
+/// bytes of epoch 1 past the header's 4-byte `crc`. The pool has 70 frames,
+/// for 40 pages and their MapLeafs, at the height floor 4. Mutants
+/// LEAF-SPLIT-NO-COPY (leaf 1 is `mark_dirty` alone: image 1 lacks it),
+/// LEAF-SPLIT-COPY-AFTER (`mutate` after the split), INNER-SPLIT-NO-COPY and
+/// INNER-SPLIT-COPY-AFTER (page 13), ROOT-SPLIT-NO-COPY and
+/// ROOT-SPLIT-COPY-AFTER (the root).
+#[test]
+fn split_at_every_level_after_flip_copies_every_page() -> Result<(), StoreError> {
+    let long_sep = |side: u8| {
+        let mut s = vec![side];
+        s.resize(330, 0x00);
+        s
+    };
+    let long_key = |j: u8| {
+        let mut k = vec![0x01; 300];
+        k.push(j);
+        k
+    };
+    let one =
+        |side: u8| -> Result<Shape, StoreError> { Ok(Shape::leaf(vec![wide_cell(&[side], 100)?])) };
+    let (file, pool) = store_at_floor::<StdPrimitives>(70, FANOUT, 1, 4)?;
+    let mut full = Vec::new();
+    for j in 1..=12u8 {
+        full.push(wide_cell(&long_key(j), 322)?);
+    }
+    let mut thirteen = vec![(Shape::leaf(full), long_sep(2))];
+    for side in 2..12u8 {
+        thirteen.push((one(side)?, long_sep(side + 1)));
+    }
+    let mut top = vec![(Shape::inner(thirteen, one(12)?), long_sep(13))];
+    for side in 13..23u8 {
+        top.push((Shape::inner(vec![], one(side)?), long_sep(side + 1)));
+    }
+    let root = build(&pool, &Shape::inner(top, Shape::inner(vec![], one(23)?)))?;
+    assert_eq!(root, 36, "the root is allocated last");
+    let mut recorded: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
+    for x in 1..=root {
+        let p = pin(&pool, PageKey::Lpid(x), &Hold::nothing())?;
+        let g = p.latch_shared()?;
+        assert_eq!(
+            (g.is_dirty(), g.content_epoch()),
+            (true, 1),
+            "page {x} is dirty in epoch 1"
+        );
+        recorded.insert(x, g.to_vec());
+    }
+    assert_eq!(s1_flip(&pool)?, 2, "S1's flip");
+    let tree = BTree::at(&pool, root);
+    let new = wide_cell(&long_key(13), 322)?;
+    assert!(
+        matches!(tree.insert(&new.key, &new.value, 0), Ok(Inserted::New)),
+        "the insert"
+    );
+    let stats = tree.check().map_err(|e| invalid(&e))?;
+    assert_eq!(
+        (stats.height, stats.pages),
+        (4, 40),
+        "a leaf, an inner page and the root split"
+    );
+    let image = s1_checkpoint(&pool)?;
+    let pages = s2_tree_pages(&file, image, &geometry(FANOUT)?).map_err(|e| invalid(&e))?;
+    assert_eq!(
+        pages.keys().collect::<Vec<_>>(),
+        recorded.keys().collect::<Vec<_>>(),
+        "image 1 maps the 36 pages of epoch 1"
+    );
+    for (x, bytes) in &pages {
+        assert!(
+            recorded.get(x).and_then(|old| old.get(4..)) == bytes.get(4..),
+            "image 1's page {x} holds its bytes of epoch 1, past the checksum"
+        );
+    }
+    leak_check(&pool, &[root])?;
+    assert_eq!(pool.poison().class(), None, "the store is unmarked");
+    Ok(())
 }
