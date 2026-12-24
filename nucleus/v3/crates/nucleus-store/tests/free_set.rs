@@ -1,0 +1,750 @@
+//! The free set, persisted (card A-7b; S-STORE §4.3, §13 step 2 "then the free
+//! set last"): rows I-FREE-EXACT ("full: FreeSet pages read back"),
+//! `t_replica_region` ("persisted: the slot bitmaps of checkpoints through the
+//! region, FreeSet pages read back") and I-NO-INPLACE ("write hook on step 2's
+//! writes").
+//!
+//! The judge is written from §4.3 alone: a slot in `[3, slot_count)` is free in
+//! image `k` exactly when S2's read-back of image `k` does not reach it, no
+//! FreeSet page of the image lies there, and it is not reserved; an LPID is
+//! free exactly when that read-back does not map it. The FreeSet pages are read
+//! by this file's own walk ([`raw_free_set`]); the store's reader must agree.
+
+mod wb_support;
+
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use nucleus_env::File;
+use nucleus_store::StoreError;
+use nucleus_store::buf::{
+    Hold, ImageFreeRoot, ImageMapRoot, ImageSlot, PageKey, Pool, PoolConfig, SlotInit, SlotUse,
+    WriteBackConfig,
+};
+use nucleus_store::freeset::{FreeSetImage, leaf_bits, read_free_set, shape};
+use nucleus_store::map::{self, MapGeometry, Radix, position_of};
+use nucleus_store::meta::Ref;
+use nucleus_store::page::{self, Kind};
+use nucleus_store::poison::Sqlstate;
+use nucleus_store::sync::StdPrimitives;
+use wb_support::ckpt::{EpochOracle, ImageRead, first_touch, s2_check, s2_read_image};
+use wb_support::drive::{evict_if_resident, s1_flip, s3_free, s3_new_page, s3_release};
+use wb_support::fail::{assert_class, assert_stopped};
+use wb_support::file::WbFile;
+use wb_support::{H_MIN_TEST, PS, RESERVED, callers_for, min_f, pin, pin_read, said, wb_pool};
+
+/// The bits a FreeSetLeaf holds at 4 KiB: `8·(4096 − 24)`.
+const BITS: u64 = 32_576;
+
+/// Lock a test mutex, recovering from poison.
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What this file's own walk found in a free set.
+struct Raw {
+    /// The slots marked free.
+    slots: BTreeSet<u64>,
+    /// The LPIDs marked free.
+    lpids: BTreeSet<u64>,
+    /// The slots of the FreeSet pages.
+    pages: BTreeSet<u64>,
+}
+
+/// The page at `r`, checked by §3.3 against the id its position must have.
+fn page_at(file: &WbFile, r: &Ref, level: u8, index: u64) -> Result<Vec<u8>, String> {
+    let bytes = file
+        .peek(r.slot * u64::from(PS), PS as usize)
+        .map_err(said)?;
+    let id = map::position_id(Radix::FreeSet, level, index).map_err(said)?;
+    let h = page::verify(&bytes, r, id).map_err(said)?;
+    let kind = if level == 0 {
+        Kind::FreeSetLeaf
+    } else {
+        Kind::FreeSetInner
+    };
+    if h.kind != kind {
+        return Err(format!("kind {:?} at level {level}", h.kind));
+    }
+    Ok(bytes)
+}
+
+/// The free set at `free`, walked from the root by the ids the pages carry.
+fn raw_free_set(file: &WbFile, free: &ImageFreeRoot, geom: &MapGeometry) -> Result<Raw, String> {
+    let root = file
+        .peek(free.root.slot * u64::from(PS), PS as usize)
+        .map_err(said)?;
+    let (radix, top, 0) = position_of(page::read_header(&root).map_err(said)?.id) else {
+        return Err("the root is not at index 0".into());
+    };
+    if radix != Radix::FreeSet || top == 0 {
+        return Err(format!("the root is {radix:?} at level {top}"));
+    }
+    let mut raw = Raw {
+        slots: BTreeSet::new(),
+        lpids: BTreeSet::new(),
+        pages: BTreeSet::new(),
+    };
+    let slot_leaves = free.slot_count.div_ceil(BITS);
+    let mut todo = vec![(top, 0u64, free.root)];
+    while let Some((level, index, r)) = todo.pop() {
+        let bytes = page_at(file, &r, level, index)?;
+        if !raw.pages.insert(r.slot) {
+            return Err(format!("slot {} holds two FreeSet pages", r.slot));
+        }
+        if level > 0 {
+            for c in 0..geom.fanout() {
+                let child = map::map_ref(&bytes, geom, c).map_err(said)?;
+                if !child.is_null() {
+                    todo.push((level - 1, index * geom.fanout() + c, child));
+                }
+            }
+            continue;
+        }
+        for (at, byte) in bytes[24..].iter().enumerate() {
+            for bit in 0..8 {
+                if byte >> bit & 1 == 1 {
+                    let i = index * BITS + at as u64 * 8 + bit;
+                    if index < slot_leaves {
+                        raw.slots.insert(i);
+                    } else {
+                        raw.lpids.insert(i - slot_leaves * BITS);
+                    }
+                }
+            }
+        }
+    }
+    Ok(raw)
+}
+
+/// The store's reader on `free`.
+fn read(
+    file: &WbFile,
+    free: &ImageFreeRoot,
+    geom: &MapGeometry,
+) -> Result<FreeSetImage, StoreError> {
+    read_free_set(file, PS, geom, free.root, free.slot_count, free.next_lpid)
+}
+
+/// A pool, its oracle, and the images its checkpoints built.
+struct Rig {
+    file: Arc<WbFile>,
+    pool: Pool<WbFile, StdPrimitives>,
+    geom: MapGeometry,
+    oracle: EpochOracle,
+    /// Every slot the last image names, and the one before it.
+    images: [BTreeSet<u64>; 2],
+    /// The last image's two roots.
+    last: Option<(ImageMapRoot, ImageFreeRoot)>,
+    /// What no write may touch: [`Rig::images`], shared with the write hook.
+    protected: Arc<Mutex<BTreeSet<u64>>>,
+}
+
+impl Rig {
+    /// A fresh pool of `frames` frames with map fanout `fanout`.
+    fn new(frames: u32, fanout: u64, slots: u64) -> Result<Rig, String> {
+        let (file, pool) = wb_pool::<StdPrimitives>(frames, fanout, slots, 1, H_MIN_TEST)?;
+        Rig::over(file, pool, fanout)
+    }
+
+    /// A rig over a pool the test built, with I-NO-INPLACE's write hook: no
+    /// page write lands in a fixed or a reserved slot, or in one that the last
+    /// two images name.
+    fn over(
+        file: Arc<WbFile>,
+        pool: Pool<WbFile, StdPrimitives>,
+        fanout: u64,
+    ) -> Result<Rig, String> {
+        let protected: Arc<Mutex<BTreeSet<u64>>> = Arc::default();
+        let seen = Arc::clone(&protected);
+        file.set_on_write(Some(Arc::new(move |slot, _| {
+            if slot < 3 || RESERVED.contains(&slot) || lock(&seen).contains(&slot) {
+                return Err(format!("a page write at slot {slot}, which is not fresh"));
+            }
+            Ok(())
+        })));
+        Ok(Rig {
+            geom: MapGeometry::with_fanout(PS as usize, fanout).map_err(said)?,
+            file,
+            pool,
+            oracle: EpochOracle::new(),
+            images: Default::default(),
+            last: None,
+            protected,
+        })
+    }
+
+    /// A new page with `marker`.
+    fn make(&mut self, marker: u8) -> Result<u64, String> {
+        let (x, p) = s3_new_page(&self.pool, marker).map_err(said)?;
+        drop(p);
+        self.oracle.wrote(x, marker);
+        Ok(x)
+    }
+
+    /// Page `x` written with `marker`.
+    fn touch(&mut self, x: u64, marker: u8) -> Result<(), String> {
+        // §5.6: an operation pins the MapLeaf of a page it changes first.
+        let leaf = PageKey::MapLeaf(x / self.geom.fanout());
+        let held = pin(&self.pool, leaf, &Hold::nothing()).map_err(said)?;
+        first_touch(&self.pool, PageKey::Lpid(x), marker).map_err(said)?;
+        drop(held);
+        self.oracle.wrote(x, marker);
+        Ok(())
+    }
+
+    /// Page `x` freed.
+    fn free(&mut self, x: u64) -> Result<(), String> {
+        s3_free(&self.pool, x, self.geom.fanout()).map_err(said)?;
+        self.oracle.freed(x);
+        Ok(())
+    }
+
+    /// Evict page `x`, and its MapLeaf with `leaf`.
+    fn evict(&self, x: u64, leaf: bool) -> Result<(), String> {
+        evict_if_resident(&self.pool, PageKey::Lpid(x)).map_err(said)?;
+        if leaf {
+            let i = x / self.geom.fanout();
+            evict_if_resident(&self.pool, PageKey::MapLeaf(i)).map_err(said)?;
+        }
+        Ok(())
+    }
+
+    /// Flip; the two phases before the free set, with `between` after each.
+    fn until_map(
+        &mut self,
+        mut between: impl FnMut(&mut Rig) -> Result<(), String>,
+    ) -> Result<ImageMapRoot, String> {
+        s1_flip(&self.pool).map_err(said)?;
+        self.oracle.flip();
+        between(self)?;
+        self.pool.step2_data().map_err(said)?;
+        between(self)?;
+        let root = self.pool.step2_map().map_err(said)?;
+        between(self)?;
+        Ok(root)
+    }
+
+    /// A whole step 2 and step 6, with every check of image `k`.
+    fn checkpoint(
+        &mut self,
+        between: impl FnMut(&mut Rig) -> Result<(), String>,
+    ) -> Result<ImageFreeRoot, String> {
+        let root = self.until_map(between)?;
+        let free = self.pool.step2_free().map_err(said)?;
+        if free.image != root.image {
+            return Err(format!("{free:?} is not image {}'s", root.image));
+        }
+        // Read after the free set is written, so a FreeSet page over a page of
+        // the image is caught too.
+        let image = s2_read_image(&self.file, root, &self.geom)?;
+        s2_check(
+            &image,
+            root,
+            &self.oracle,
+            root.image,
+            &self.pool,
+            root.level,
+        )?;
+        let named = self.exact(&image, &free)?;
+        // What a crash anywhere in step 2 leaves is the last image, whole.
+        if let Some((root, free)) = &self.last {
+            let image = s2_read_image(&self.file, *root, &self.geom)?;
+            let raw = raw_free_set(&self.file, free, &self.geom)?;
+            let names: BTreeSet<u64> = image.slots.union(&raw.pages).copied().collect();
+            if !self.images[0].is_superset(&names) || names.len() + 2 != self.images[0].len() {
+                return Err(format!("image {} changed after it was built", root.image));
+            }
+        }
+        self.last = Some((root, free));
+        self.release(named)?;
+        Ok(free)
+    }
+
+    /// I-FREE-EXACT on the pages read back; the answer is every slot image `k`
+    /// names.
+    fn exact(&self, image: &ImageRead, free: &ImageFreeRoot) -> Result<BTreeSet<u64>, String> {
+        let raw = raw_free_set(&self.file, free, &self.geom)?;
+        let read = read(&self.file, free, &self.geom).map_err(said)?;
+        let mut named: BTreeSet<u64> = image.slots.union(&raw.pages).copied().collect();
+        if named.len() != image.slots.len() + raw.pages.len() {
+            return Err("a FreeSet page lies on a page of the image".into());
+        }
+        let want: BTreeSet<u64> = (3..free.slot_count)
+            .filter(|s| !named.contains(s) && !RESERVED.contains(s))
+            .collect();
+        if raw.slots != want {
+            return Err(format!(
+                "slots free but named {:?}, unnamed but not free {:?}",
+                raw.slots.difference(&want).collect::<Vec<_>>(),
+                want.difference(&raw.slots).collect::<Vec<_>>()
+            ));
+        }
+        let want: BTreeSet<u64> = (1..free.next_lpid)
+            .filter(|x| !image.mapped.contains(x))
+            .collect();
+        if raw.lpids != want {
+            return Err(format!(
+                "LPIDs free but mapped {:?}, unmapped but not free {:?}",
+                raw.lpids.difference(&want).collect::<Vec<_>>(),
+                want.difference(&raw.lpids).collect::<Vec<_>>()
+            ));
+        }
+        if read.slot_count() != free.slot_count
+            || read.next_lpid() != free.next_lpid
+            || (0..=free.slot_count).any(|s| read.slot_free(s) != raw.slots.contains(&s))
+            || (0..=free.next_lpid).any(|x| read.lpid_free(x) != raw.lpids.contains(&x))
+            || read.pages().iter().copied().collect::<BTreeSet<_>>() != raw.pages
+        {
+            return Err("the store's reader disagrees with the pages".into());
+        }
+        named.extend(RESERVED);
+        for s in 3..free.slot_count {
+            let is = self
+                .pool
+                .image_slot(s)
+                .map_err(said)?
+                .ok_or("step 2 runs")?;
+            let want = if named.contains(&s) {
+                ImageSlot::Named
+            } else if self.images[0].contains(&s) {
+                ImageSlot::Superseded
+            } else {
+                ImageSlot::Unnamed
+            };
+            if is != want {
+                return Err(format!("slot {s} is {is:?}, not {want:?}"));
+            }
+        }
+        Ok(named)
+    }
+
+    /// Step 6, as A-7c's checkpoint runs it: the slots the last image names and
+    /// this one does not become pending.
+    fn release(&mut self, named: BTreeSet<u64>) -> Result<(), String> {
+        let newly: Vec<u64> = self.images[0].difference(&named).copied().collect();
+        s3_release(&self.pool, &newly).map_err(said)?;
+        self.images.swap(0, 1);
+        self.images[0] = named;
+        *lock(&self.protected) = self.images.iter().flatten().copied().collect();
+        Ok(())
+    }
+
+    /// No write broke I-NO-INPLACE, and every page reads its last marker.
+    fn end(&self, pages: &[(u64, u8)]) -> Result<(), String> {
+        let bad = self.file.violations();
+        if !bad.is_empty() {
+            return Err(format!("{bad:?}"));
+        }
+        for &(x, m) in pages {
+            let got = pin_read(&self.pool, PageKey::Lpid(x)).map_err(said)?;
+            if got != m {
+                return Err(format!("page {x} reads {got}, not {m}"));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Row I-FREE-EXACT (§4.3; "full: FreeSet pages read back"), and I-NO-INPLACE's
+/// write hook on step 2's writes: eight checkpoints of a pool at its minimum
+/// with pages made, changed, freed and evicted, before the flip and between and
+/// after step 2's phases, so that current state differs from the image at each
+/// (homes of epoch `k+1`, LPIDs allocated or freed since the flip, eviction
+/// homes no image adopted). Mutants BITMAP-OMITS-FREESET-PAGES, INPLACE-EVICT,
+/// INPLACE-STEP2, OLD-FREESET-KEPT, SLOTS-CURRENT, LPIDS-CURRENT, ENTRY-SLOT-KEPT,
+/// BITS-AFTER-RECORDS, OLD-PAGE-FROM-SOURCE, SUPERSEDED-KEPT,
+/// MAPLEAF-SLOT-KEPT, MAPINNER-SLOT-KEPT.
+#[test]
+fn row_i_free_exact() {
+    let mut rig = Rig::new(min_f(3), 4, 600).unwrap();
+    let mut live: Vec<(u64, u8)> = Vec::new();
+    // A fixed sequence: the test takes no randomness from the system.
+    let mut seed = 0x9E37_79B9u32;
+    let mut pick = move |n: usize| {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (seed >> 16) as usize % n
+    };
+    for x in 0..40u8 {
+        live.push((rig.make(x + 1).unwrap(), x + 1));
+    }
+    let mut mark = 50u8;
+    for _ in 0..8 {
+        let mut stir = |rig: &mut Rig, frees: bool| -> Result<(), String> {
+            for _ in 0..12 {
+                mark = mark.wrapping_add(1);
+                let at = pick(live.len());
+                match pick(5) {
+                    0 if frees && live.len() > 20 => {
+                        let (x, _) = live.swap_remove(at);
+                        rig.free(x)?;
+                    }
+                    1 => live.push((rig.make(mark)?, mark)),
+                    2 => rig.evict(live[at].0, true)?,
+                    _ => {
+                        live[at].1 = mark;
+                        rig.touch(live[at].0, mark)?;
+                        rig.evict(live[at].0, pick(2) == 0)?;
+                    }
+                }
+            }
+            Ok(())
+        };
+        stir(&mut rig, true).unwrap();
+        // The flip's own dirty pages are written before one of them is freed.
+        let mut phase = 0;
+        rig.checkpoint(|rig| {
+            phase += 1;
+            stir(rig, phase > 1)
+        })
+        .unwrap();
+        assert!(
+            rig.file.violations().is_empty(),
+            "{:?}",
+            rig.file.violations()
+        );
+    }
+    rig.end(&live).unwrap();
+}
+
+/// `t_replica_region`, persisted (§2.4; row I-META-COPIES): "a store grows past
+/// the region, with allocations and evictions through it, and at A-7b a
+/// checkpoint after each growth. A hook on every page write asserts that none
+/// lands in a reserved slot, and the persisted slot bitmaps mark the reserved
+/// slots used." 258 slots hold the region's two and nothing after it. Mutant
+/// REPLICA-SLOT-FREE.
+#[test]
+fn t_replica_region_persisted() {
+    let mut rig = Rig::new(min_f(1), 254, 258).unwrap();
+    let mut pages = Vec::new();
+    let mut growths = Vec::new();
+    for round in 0..6u8 {
+        for i in 0..70u8 {
+            let m = round * 40 + i % 40 + 1;
+            let x = rig.make(m).unwrap();
+            pages.push((x, m));
+            rig.evict(x, false).unwrap();
+        }
+        let free = rig.checkpoint(|_| Ok(())).unwrap();
+        growths.push((free.slot_count - 258) / 256);
+        let read = read(&rig.file, &free, &rig.geom).unwrap();
+        for s in RESERVED {
+            assert!(!read.slot_free(s), "reserved slot {s} is free on file");
+        }
+        assert!(read.slot_free(255) || rig.images[0].contains(&255));
+    }
+    assert_eq!((growths[0], growths[5]), (0, 1), "{growths:?}");
+    rig.end(&pages).unwrap();
+}
+
+/// A pool whose LPID bitmap has several leaves, over a file with `free` free
+/// slots: every other slot is used by nothing this test reads.
+fn wide(fanout: u64, slots: u64, free: Vec<u64>, next_lpid: u64) -> Result<Rig, String> {
+    let file = Arc::new(WbFile::new().map_err(said)?);
+    file.set_len(slots * u64::from(PS)).map_err(said)?;
+    let frames = min_f(1);
+    let cfg = PoolConfig {
+        frames,
+        page_size: PS,
+        callers: callers_for(frames, H_MIN_TEST).ok_or("no callers")?,
+    };
+    let wb = WriteBackConfig {
+        slots: SlotInit::Given {
+            free,
+            pending: Vec::new(),
+        },
+        next_lpid,
+        ..WriteBackConfig::fresh(PS, fanout, slots)
+    };
+    let pool =
+        Pool::with_writeback_below_minimum_for_tests(Arc::clone(&file), cfg, wb).map_err(said)?;
+    Rig::over(file, pool, fanout)
+}
+
+/// §13 step 2 "Sizing" and "Convergence": the free set's own allocation grows
+/// the file, for every number of free slots it can start with, and the bitmap
+/// covers the grown file. Fanout 2 and five LPID leaves make a root at level 3
+/// and 13 pages; at each of `0..=13` free slots left, image 1's free set is
+/// exact and names its own pages. Mutants SIZE-BEFORE-GROWTH,
+/// ROOT-LEVEL-ONE, PARENT-STALE.
+#[test]
+fn free_set_grows_the_file() {
+    let want = shape(
+        PS as usize,
+        &MapGeometry::with_fanout(4096, 2).unwrap(),
+        600,
+        4 * BITS + 1,
+    )
+    .unwrap();
+    assert_eq!((want.slot_leaves, want.lpid_leaves), (1, 5));
+    assert_eq!((want.level, want.pages), (3, 6 + 3 + 2 + 1));
+    for left in 0..=want.pages {
+        // The map's root is the one page image 1 needs besides.
+        let free: Vec<u64> = (300..301 + left).collect();
+        let mut rig = wide(2, 600, free, 4 * BITS + 1).unwrap();
+        let got = rig.checkpoint(|_| Ok(())).unwrap();
+        let grown = if left < want.pages { 256 } else { 0 };
+        assert_eq!(got.slot_count, 600 + grown, "{left} slots left");
+        rig.end(&[]).unwrap();
+    }
+}
+
+/// The growth that the free set's allocation makes puts the file past one
+/// leaf's bits, so the slot bitmap needs a leaf more than when it was sized
+/// first: "the checkpointer recomputes the number of FreeSet pages after the
+/// growth and allocates the difference". Mutant SIZE-BEFORE-GROWTH.
+#[test]
+fn free_set_growth_crosses_a_leaf() {
+    let slots = BITS - 100;
+    let mut rig = wide(4, slots, vec![300, 301], 1).unwrap();
+    let got = rig.checkpoint(|_| Ok(())).unwrap();
+    assert_eq!(got.slot_count, slots + slots / 16);
+    let read = read(&rig.file, &got, &rig.geom).unwrap();
+    assert_eq!(
+        read.pages().len(),
+        4,
+        "two slot leaves, an LPID leaf, the root"
+    );
+    assert!(read.slot_free(got.slot_count - 1));
+}
+
+/// An eviction between two of the free set's allocations takes the last free
+/// slots and grows the file itself: the bitmap covers that growth, and the
+/// eviction's slot, no part of image `k`, is free in it. The slot hook runs in
+/// the checkpointer's own allocation, so the order is fixed. Mutant
+/// SLOTS-CURRENT.
+#[test]
+fn eviction_inside_the_free_set() {
+    let (file, pool) = wb_pool::<StdPrimitives>(min_f(1), 4, 600, 1, H_MIN_TEST).unwrap();
+    let mut rig = Rig::over(file, pool, 4).unwrap();
+    let x = rig.make(7).unwrap();
+    let root = rig.until_map(|_| Ok(())).unwrap();
+    rig.touch(x, 8).unwrap();
+    let rig = Arc::new(rig);
+    let took: Arc<Mutex<Vec<u64>>> = Arc::default();
+    let (weak, seen) = (Arc::downgrade(&rig), Arc::clone(&took));
+    rig.pool.set_slot_hook(Some(Arc::new(move |s| {
+        let first = {
+            let mut t = lock(&seen);
+            t.push(s);
+            t.len() == 1
+        };
+        if let (true, Some(rig)) = (first, weak.upgrade()) {
+            evict_if_resident(&rig.pool, PageKey::Lpid(x)).unwrap();
+        }
+    })));
+    let free = rig.pool.step2_free().unwrap();
+    rig.pool.set_slot_hook(None);
+    let image = s2_read_image(&rig.file, root, &rig.geom).unwrap();
+    rig.exact(&image, &free).unwrap();
+    let took = lock(&took).clone();
+    assert_eq!(took.len(), 4, "the eviction's slot among the three pages'");
+    let read = read(&rig.file, &free, &rig.geom).unwrap();
+    assert!(
+        read.slot_free(took[1]),
+        "a home of epoch 2 is not image 1's"
+    );
+    assert_eq!(rig.pool.slot_use(took[1]).unwrap(), SlotUse::Used);
+}
+
+/// The free set is written once for each image, and only after its map.
+/// Mutants FREESET-BEFORE-MAP, FREESET-TWICE.
+#[test]
+fn free_set_order() {
+    let mut rig = Rig::new(min_f(1), 4, 600).unwrap();
+    rig.make(1).unwrap();
+    s1_flip(&rig.pool).unwrap();
+    rig.pool.step2_data().unwrap();
+    assert_class(
+        "the free set",
+        &rig.pool.step2_free(),
+        Sqlstate::InternalError,
+    )
+    .unwrap();
+
+    let mut rig = Rig::new(min_f(1), 4, 600).unwrap();
+    rig.make(1).unwrap();
+    rig.checkpoint(|_| Ok(())).unwrap();
+    assert_class(
+        "the free set",
+        &rig.pool.step2_free(),
+        Sqlstate::InternalError,
+    )
+    .unwrap();
+}
+
+/// Every failure of the free set, and of the page the map phase reads for it,
+/// is a checkpoint step's and stops the store (§9.2): a failed write of a
+/// FreeSet page, a failed growth or allocation, and an old MapLeaf that reads back with an
+/// error or damaged. Mutants FREESET-ERROR-CLIENT,
+/// OLD-PAGE-UNVERIFIED.
+#[test]
+fn free_set_failures_poison() {
+    // Image 2's free set: the next free slot is known, so its write fails.
+    let mut rig = Rig::new(min_f(1), 4, 600).unwrap();
+    rig.make(1).unwrap();
+    rig.until_map(|_| Ok(())).unwrap();
+    let next = (3..600)
+        .find(|s| rig.pool.slot_use(*s).unwrap() == SlotUse::Free)
+        .unwrap();
+    rig.file.fail_write_at(Some(next * u64::from(PS)));
+    let got = rig.pool.step2_free();
+    assert_class("a write", &got, Sqlstate::IoError).unwrap();
+    assert_stopped("the next call", &rig.pool.step2_free(), Sqlstate::IoError).unwrap();
+
+    // One free slot after the map's root, and the file cannot grow.
+    let mut rig = wide(4, 600, vec![300, 301], 1).unwrap();
+    rig.until_map(|_| Ok(())).unwrap();
+    rig.file.fail_set_len(true);
+    let got = rig.pool.step2_free();
+    assert_class("a growth", &got, Sqlstate::IoError).unwrap();
+    assert_stopped("the next call", &rig.pool.step2_free(), Sqlstate::IoError).unwrap();
+
+    // No room for the list of its slots.
+    let mut rig = Rig::new(min_f(1), 4, 600).unwrap();
+    rig.until_map(|_| Ok(())).unwrap();
+    rig.pool.set_fail_alloc_after_open(true).unwrap();
+    let got = rig.pool.step2_free();
+    assert_class("the list", &got, Sqlstate::OutOfMemory).unwrap();
+    let again = rig.pool.step2_free();
+    assert_stopped("the next call", &again, Sqlstate::OutOfMemory).unwrap();
+
+    // MapLeaf 0's page in image 1, read when checkpoint 2 replaces it.
+    for damage in [false, true] {
+        let mut rig = Rig::new(min_f(1), 4, 600).unwrap();
+        let x = rig.make(1).unwrap();
+        rig.checkpoint(|_| Ok(())).unwrap();
+        rig.touch(x, 2).unwrap();
+        s1_flip(&rig.pool).unwrap();
+        rig.pool.step2_data().unwrap();
+        let at = rig.pool.image_ref(0, 0).unwrap().slot * u64::from(PS);
+        let class = if damage {
+            rig.file.poke(at + 50, &[0xFF]).unwrap();
+            Sqlstate::DataCorrupted
+        } else {
+            rig.file.fail_read_at(Some(at));
+            Sqlstate::IoError
+        };
+        assert_class("the map phase", &rig.pool.step2_map(), class).unwrap();
+        assert_stopped("the free set", &rig.pool.step2_free(), class).unwrap();
+    }
+}
+
+/// A free set of one slot leaf, one LPID leaf and a root, and its file.
+fn small() -> Result<(Rig, ImageFreeRoot), String> {
+    let mut rig = Rig::new(min_f(1), 4, 600)?;
+    for m in 1..=5 {
+        rig.make(m)?;
+    }
+    let free = rig.checkpoint(|_| Ok(()))?;
+    Ok((rig, free))
+}
+
+/// The reader refuses with XX001, never a panic, every page that passes its
+/// checksum and is not a free set (§3.1: "every malformed byte sequence is
+/// XX001"): a leaf or the root is changed and sealed again, its parent's ref
+/// with it. Mutants READER-TRUSTS-TAIL, READER-TRUSTS-RESERVED,
+/// READER-TRUSTS-OWN-PAGES, READER-TRUSTS-CHILDREN, READER-TRUSTS-KIND,
+/// READER-SIZES-FIRST.
+#[test]
+fn reader_refuses() {
+    type Change = fn(&mut [u8], &ImageFreeRoot);
+    let bit = |i: u64| (24 + (i / 8) as usize, 1u8 << (i % 8));
+    assert_eq!(bit(256), (56, 1));
+    // (what, the child changed or `None` for the root, the change)
+    let cases: [(&str, Option<u64>, Change); 12] = [
+        ("slot 2 free", Some(0), |p, _| p[24] |= 4),
+        ("a reserved slot free", Some(0), |p, _| p[56] |= 1),
+        ("a slot past slot_count free", Some(0), |p, _| {
+            p[24 + 75] |= 1
+        }),
+        ("the last bit of the leaf", Some(0), |p, _| p[4095] |= 0x80),
+        ("the root's slot free", Some(0), |p, f| {
+            p[24 + (f.root.slot / 8) as usize] |= 1 << (f.root.slot % 8);
+        }),
+        ("LPID 0 free", Some(1), |p, _| p[24] |= 1),
+        ("an LPID past next_lpid free", Some(1), |p, _| {
+            p[24 + 100] |= 1
+        }),
+        ("a leaf of the wrong kind", Some(0), |p, _| {
+            p[4] = Kind::MapLeaf as u8
+        }),
+        ("a leaf at another position", Some(0), |p, _| p[8] = 9),
+        ("no LPID leaf", None, |p, _| p[40..56].fill(0)),
+        ("a third leaf", None, |p, _| p.copy_within(24..40, 56)),
+        ("a byte after the refs", None, |p, _| p[24 + 64] = 1),
+    ];
+    let (rig, good) = small().unwrap();
+    assert_eq!((good.slot_count, good.next_lpid), (600, 6));
+    read(&rig.file, &good, &rig.geom).unwrap();
+    let ps = u64::from(PS);
+    for (what, child, change) in cases {
+        let (rig, mut free) = small().unwrap();
+        let mut root = rig.file.peek(free.root.slot * ps, 4096).unwrap();
+        if let Some(c) = child {
+            let mut r = map::map_ref(&root, &rig.geom, c).unwrap();
+            let mut leaf = rig.file.peek(r.slot * ps, 4096).unwrap();
+            change(&mut leaf, &free);
+            r.crc = page::seal(&mut leaf).unwrap();
+            rig.file.poke(r.slot * ps, &leaf).unwrap();
+            map::set_map_ref(&mut root, &rig.geom, c, r).unwrap();
+        } else {
+            change(&mut root, &free);
+        }
+        free.root.crc = page::seal(&mut root).unwrap();
+        rig.file.poke(free.root.slot * ps, &root).unwrap();
+        let got = read(&rig.file, &free, &rig.geom);
+        assert_class(what, &got, Sqlstate::DataCorrupted).unwrap();
+    }
+    // Counts that no such file has, refused before a bitmap is sized by them,
+    // and refs that name no page.
+    let wrong: [fn(&mut ImageFreeRoot); 8] = [
+        |f| f.slot_count = 601,
+        |f| f.slot_count = u64::MAX,
+        |f| f.slot_count = 257,
+        |f| f.next_lpid = u64::MAX,
+        |f| f.next_lpid = 6 + 2 * BITS,
+        |f| f.root = Ref::NULL,
+        |f| f.root.slot = u64::MAX,
+        |f| f.root.epoch += 1,
+    ];
+    for (i, change) in wrong.iter().enumerate() {
+        let mut free = good;
+        change(&mut free);
+        let got = read(&rig.file, &free, &rig.geom);
+        assert_class(&format!("case {i}"), &got, Sqlstate::DataCorrupted).unwrap();
+    }
+}
+
+/// The layout's numbers (`freeset`'s module doc), by hand.
+#[test]
+fn shapes() {
+    for (ps, bits) in [
+        (4096, BITS),
+        (8192, 65_344),
+        (16_384, 130_880),
+        (32_768, 261_952),
+        (65_536, 524_096),
+    ] {
+        assert_eq!(leaf_bits(ps), bits);
+        assert_eq!(bits % 64, 0, "a leaf holds whole words");
+    }
+    let geom = MapGeometry::with_fanout(4096, 4).unwrap();
+    // (slot_count, next_lpid) → (A, B, level, pages)
+    for (s, l, want) in [
+        (600, 1, (1, 1, 1, 3)),
+        (BITS, BITS, (1, 1, 1, 3)),
+        (BITS + 1, BITS, (2, 1, 1, 4)),
+        (2 * BITS, 2 * BITS, (2, 2, 1, 5)),
+        (2 * BITS, 2 * BITS + 1, (2, 3, 2, 8)),
+        (16 * BITS, BITS, (16, 1, 3, 17 + 5 + 2 + 1)),
+    ] {
+        let got = shape(4096, &geom, s, l).unwrap();
+        assert_eq!(
+            (got.slot_leaves, got.lpid_leaves, got.level, got.pages),
+            want
+        );
+    }
+    assert!(shape(4096, &geom, 0, 1).is_err() && shape(4096, &geom, 1, 0).is_err());
+    assert!(shape(4096, &geom, u64::MAX, u64::MAX).is_ok());
+}
