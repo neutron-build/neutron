@@ -829,7 +829,7 @@ impl Binder<'_> {
         resolved: &Resolved,
     ) -> Result<(), BindError> {
         let target = PgType::bare(resolved.args[1]);
-        coerce_set_outputs(self, &mut subquery.query.body, &[target], &|_| {
+        coerce_set_outputs(self, &mut subquery.query.body, 0, &[target], &|_| {
             Failure::Common(resolved.name.clone())
         })?;
         let outputs = set_outputs(&subquery.query.body).to_vec();

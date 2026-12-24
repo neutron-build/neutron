@@ -285,6 +285,9 @@ pub enum BindError {
         "column \"{0}\" must appear in the GROUP BY clause or be used in an aggregate function"
     )]
     Ungrouped(String),
+    /// 42803 `subquery uses ungrouped column "%s" from outer query` (§2.6; card C-2v).
+    #[error("subquery uses ungrouped column \"{0}\" from outer query")]
+    UngroupedOuter(String),
     /// 42803 `aggregate functions are not allowed in %s` (§2.6).
     #[error("aggregate functions are not allowed in {0}")]
     AggregateNotAllowed(String),
@@ -696,7 +699,7 @@ impl BindError {
             }
             OrderByPosition(_) | GroupByPosition(_) | DistinctOrderBy | NoUniqueConstraint
             | LimitVariables(_) => (INVALID_COLUMN_REFERENCE, self.to_string(), None, None),
-            Ungrouped(_) | AggregateNotAllowed(_) | NestedAggregate => {
+            Ungrouped(_) | UngroupedOuter(_) | AggregateNotAllowed(_) | NestedAggregate => {
                 (GROUPING_ERROR, self.to_string(), None, None)
             }
             TypeNotFound(_) => (UNDEFINED_OBJECT, self.to_string(), None, None),

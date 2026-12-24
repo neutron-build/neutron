@@ -735,19 +735,6 @@ impl Expr {
         }
         Some(node)
     }
-
-    /// Whether two nodes are the same node to [`Expr::same_as`]: equal in
-    /// type, head (the clause of a column reference aside), number of
-    /// arguments and subqueries, these compared by [`Pairs`] (card C-2s, D-9). The
-    /// binder steps `same_as` through it where
-    /// it reads a reference to a join's merged column as that column's
-    /// expansion (§2.6; verdict C-2k, R1): one of the level `level` is the expression it
-    /// reads.
-    pub(crate) fn same_node(&self, other: &Expr, table: &[Rte], level: usize) -> bool {
-        let mut pairs = Pairs::new(table);
-        pairs.flattened = Some(level);
-        pairs.node(self, other)
-    }
 }
 
 /// What a walk down an expression holds for the later uses of an operand below it
@@ -762,6 +749,11 @@ pub(crate) struct Held<'a> {
 }
 
 impl<'a> Held<'a> {
+    /// Whether there is an operand that a later use below may read.
+    pub(crate) fn is_held(self) -> bool {
+        self.operand.is_some()
+    }
+
     /// What the arguments of `node` have, `self` being what it has.
     pub(crate) fn below(self, node: &'a Expr) -> Held<'a> {
         let operand = match node.head {
@@ -823,16 +815,47 @@ impl<'a> Held<'a> {
 /// compared once in the statement, as a key's [`Numbered`] is kept with the key. Were
 /// either done again at each level, the time would grow as a power of the depth. An
 /// operand that is read again meets another node each time.
-struct Pairs<'t> {
+pub(crate) struct Pairs<'t> {
     /// The range table.
     table: &'t [Rte],
     /// The entry of the second side that each of the first side's own stands for.
     to: BTreeMap<usize, usize>,
     /// The same map read backwards, so that it is one to one.
     from: BTreeMap<usize, usize>,
-    /// The level whose merged columns are the expressions they read, where the grouping
-    /// check compares; none elsewhere.
-    flattened: Option<usize>,
+    /// The merged columns that are the expressions they read, where the grouping check
+    /// compares; none elsewhere.
+    flattened: Option<&'t Flattened>,
+    /// How many pairs of nodes were compared.
+    visits: usize,
+}
+
+/// What the grouping check reads for each reference to a merged column of the level it
+/// checks (PG17's `flatten_join_alias_vars`; card C-2v). An outer query's stay references.
+pub(crate) struct Flattened {
+    /// The level.
+    level: usize,
+    /// By the join's entry and the column's name, the expression, one node over its copies.
+    reads: BTreeMap<usize, BTreeMap<String, Expr>>,
+}
+
+impl Flattened {
+    /// The merged columns of the level `level`.
+    pub(crate) fn new(level: usize, reads: BTreeMap<usize, BTreeMap<String, Expr>>) -> Flattened {
+        Flattened { level, reads }
+    }
+
+    /// What `node` reads: the expression, where it is a reference to one of them, else
+    /// itself.
+    pub(crate) fn read<'a>(&'a self, node: &'a Expr) -> &'a Expr {
+        match &node.head {
+            Head::Column { rte, name, .. } => self
+                .reads
+                .get(rte)
+                .and_then(|columns| columns.get(name))
+                .unwrap_or(node),
+            _ => node,
+        }
+    }
 }
 
 /// A query as PG17's one Query has it: the body in its parentheses, and the clauses
@@ -1060,7 +1083,21 @@ impl<'t> Pairs<'t> {
             to: BTreeMap::new(),
             from: BTreeMap::new(),
             flattened: None,
+            visits: 0,
         }
+    }
+
+    /// The grouping check's comparison (card C-2v).
+    pub(crate) fn flattened(table: &'t [Rte], flattened: &'t Flattened) -> Pairs<'t> {
+        Pairs {
+            flattened: Some(flattened),
+            ..Pairs::new(table)
+        }
+    }
+
+    /// How many pairs of nodes were compared so far.
+    pub(crate) fn visits(&self) -> usize {
+        self.visits
     }
 
     /// Whether two entries are the same one: a pair, or one entry outside both sides.
@@ -1082,33 +1119,55 @@ impl<'t> Pairs<'t> {
 
     /// [`Expr::same_as`].
     fn expr(&mut self, a: &'t Expr, b: &'t Expr) -> bool {
+        self.same(a, Held::default(), b)
+    }
+
+    /// [`Expr::same_as`] of a whole expression `b` and a node `a` with what the walk down
+    /// to it holds.
+    pub(crate) fn same(&mut self, a: &'t Expr, held: Held<'t>, b: &'t Expr) -> bool {
         // Each pair with the two nodes that hold the operands of the uses
         // below it. The two are a pair the walk met, so where both nodes are
         // later uses their operands were paired by it too, as the first uses,
         // and the operand below is not compared again.
-        let mut stack = vec![(a, b, Held::default(), Held::default())];
-        while let Some((a, b, a_holder, b_holder)) = stack.pop() {
+        let mut stack = Vec::new();
+        let mut next = Some((a, b, held, Held::default()));
+        while let Some((a, b, a_holder, b_holder)) = next {
+            self.visits += 1;
             if self.node(a, b) {
                 let (a_holder, b_holder) = (a_holder.below(a), b_holder.below(b));
                 for (at, (x, y)) in a.args.iter().zip(b.args.iter()).enumerate() {
                     stack.push((x, y, a_holder.of_argument(at), b_holder.of_argument(at)));
                 }
+                next = stack.pop();
                 continue;
             }
-            match (a.operand_read(a_holder), b.operand_read(b_holder)) {
-                (Some(operand), _) => stack.push((operand, b, a_holder, b_holder)),
-                (None, Some(operand)) => stack.push((a, operand, a_holder, b_holder)),
-                (None, None) => return false,
-            }
+            next = match (a.operand_read(a_holder), b.operand_read(b_holder)) {
+                (Some(operand), _) => Some((operand, b, a_holder, b_holder)),
+                (None, Some(operand)) => Some((a, operand, a_holder, b_holder)),
+                // A merged column that differs is read as the expression it is.
+                (None, None) => {
+                    let Some(flattened) = self.flattened else {
+                        return false;
+                    };
+                    let (x, y) = (flattened.read(a), flattened.read(b));
+                    if std::ptr::eq(x, a) && std::ptr::eq(y, b) {
+                        return false;
+                    }
+                    Some((x, y, a_holder, b_holder))
+                }
+            };
         }
         true
     }
 
-    /// [`Expr::same_node`].
+    /// Whether two nodes are the same but for their arguments.
     fn node(&mut self, a: &'t Expr, b: &'t Expr) -> bool {
         a.ty == b.ty
             && a.joined == b.joined
-            && (a.merged == b.merged || self.flattened == Some(a.var_level.min(b.var_level)))
+            && (a.merged == b.merged
+                || self
+                    .flattened
+                    .is_some_and(|flattened| flattened.level == a.var_level.min(b.var_level)))
             && self.head(&a.head, &b.head)
             && a.args.len() == b.args.len()
             && self.subqueries(a, b)
@@ -1449,7 +1508,10 @@ impl<'t> Pairs<'t> {
     /// compared by themselves, since the entries of a query around both keep their
     /// numbers here.
     fn siblings(&mut self, a: &'t Expr, b: &'t Expr) -> bool {
-        Pairs::new(self.table).expr(a, b)
+        let mut pairs = Pairs::new(self.table);
+        let same = pairs.expr(a, b);
+        self.visits += pairs.visits;
+        same
     }
 }
 
@@ -1977,28 +2039,6 @@ pub(crate) fn push_query_roots<'a>(query: &'a BoundQuery, roots: &mut Vec<&'a Ex
     }
     if let Some(offset) = &query.offset {
         roots.push(offset);
-    }
-}
-
-/// Push the range-table entry of each FROM item of a query's body, parentheses and
-/// set operations gone through: the item's relation, or its last join (card C-2s, D-5).
-pub(crate) fn push_from_entries(query: &BoundQuery, entries: &mut Vec<usize>) {
-    let mut bodies = vec![&query.body];
-    while let Some(body) = bodies.pop() {
-        match body {
-            SetExpr::Select(select) => entries.extend(
-                select
-                    .from
-                    .iter()
-                    .map(|item| item.joins.last().map_or(item.base, |join| join.rte)),
-            ),
-            SetExpr::Values(_) => {}
-            SetExpr::Query(query) => bodies.push(&query.body),
-            SetExpr::SetOperation { first, rest } => {
-                bodies.push(first);
-                bodies.extend(rest.iter().map(|step| step.right.as_ref()));
-            }
-        }
     }
 }
 
