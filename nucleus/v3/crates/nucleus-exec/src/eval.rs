@@ -76,6 +76,21 @@ impl Evaluator {
         batch: &Batch,
         cx: &Context,
     ) -> Result<Outcome, ExecError> {
+        let outcome = self.attempt(program, batch, cx);
+        if outcome.is_err() {
+            // The rows come again in halves, and want all that this holds: buffers for more
+            // rows than are left, and the text of an earlier row's error.
+            self.held = None;
+        }
+        outcome
+    }
+
+    fn attempt(
+        &mut self,
+        program: &Program,
+        batch: &Batch,
+        cx: &Context,
+    ) -> Result<Outcome, ExecError> {
         let fits = self.held.take().filter(|held| {
             held.registers.len() == program.registers + 1
                 && held.selections.len() == program.saves + 1
@@ -91,17 +106,13 @@ impl Evaluator {
             held.lent.truncate(0);
             held.begin(batch)?;
         }
-        let done = held.steps(program, batch, cx);
-        let outcome = done.and_then(|()| held.outcome(program, cx));
+        held.steps(program, batch, cx)?;
+        let outcome = held.outcome(program, cx)?;
         // No register holds a column of the input, or an output, from one run to the next.
         for reg in 0..program.registers {
             held.put(reg, Arc::clone(held.get(program.registers)?), false);
         }
-        if outcome.is_err() {
-            // The rows come again in halves, and want what these hold.
-            held.spare.truncate(0);
-        }
-        outcome
+        Ok(outcome)
     }
 }
 
