@@ -4,6 +4,7 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
+use nucleus_exec::context::Cause;
 use nucleus_exec::memory::{Account, Capped, List, Reservation};
 use nucleus_exec::{ExecError, Kind, Vector};
 
@@ -124,8 +125,30 @@ fn an_error_has_the_words_of_postgres() {
         parts(ExecError::OutOfMemory { wanted: 7 }),
         row("53200", "out of memory", detail)
     );
-    let canceled = "canceling statement due to user request";
-    assert_eq!(parts(ExecError::Canceled), row("57014", canceled, None));
+    for (cause, code, message) in [
+        (
+            Cause::Request,
+            "57014",
+            "canceling statement due to user request",
+        ),
+        (
+            Cause::StatementTimeout,
+            "57014",
+            "canceling statement due to statement timeout",
+        ),
+        (
+            Cause::IdleInTransaction,
+            "25P03",
+            "terminating connection due to idle-in-transaction timeout",
+        ),
+        (
+            Cause::TransactionTimeout,
+            "25P04",
+            "terminating connection due to transaction timeout",
+        ),
+    ] {
+        assert_eq!(parts(ExecError::Canceled(cause)), row(code, message, None));
+    }
     let data = ExecError::data("22012", "division by zero");
     assert_eq!(data.to_string(), "division by zero");
     assert_eq!(parts(data), row("22012", "division by zero", None));

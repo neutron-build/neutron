@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use nucleus_exec::batch::{before, bound, is_dense};
-use nucleus_exec::memory::{Account, Capped};
+use nucleus_exec::memory::{Account, Capped, List};
 use nucleus_exec::vector::{ArrayCell, Data, Form, Num, Span};
 use nucleus_exec::{Batch, ExecError, Kind, MAX_ROWS, Vector};
 
@@ -290,7 +290,7 @@ fn a_constant_is_every_rows() {
         let whole = own() + 60;
         assert_eq!((all.charged(), capped.peak()), (whole, whole));
     }
-    Batch::new(MAX_ROWS, vec![Arc::new(one)]).unwrap();
+    Batch::new(MAX_ROWS, List::of([Arc::new(one)], &of).unwrap()).unwrap();
     assert!(
         Vector::new(Kind::Int4, 2, &of)
             .unwrap()
@@ -348,22 +348,67 @@ fn a_used_vector_comes_back_empty() {
 fn a_selection_is_ascending_and_inside_its_batch() {
     let (_, of) = account(1 << 16);
     let column = Arc::new(Vector::new(Kind::Int4, 4, &of).unwrap());
-    let batch = Batch::new(4, vec![Arc::clone(&column)]).unwrap();
-    assert_eq!((batch.count(), batch.rows()), (4, vec![0, 1, 2, 3]));
-    let some = batch.clone().select(&[1, 3]).unwrap();
-    assert_eq!((some.len(), some.count(), some.rows()), (4, 2, vec![1, 3]));
-    assert_eq!(some.with_columns(vec![column]).unwrap().rows(), [1, 3]);
+    let columns = || List::of([Arc::clone(&column)], &of).unwrap();
+    let batch = Batch::new(4, columns()).unwrap();
+    let select = |batch: &Batch, rows: &[u16]| {
+        let rows = List::of(rows.iter().copied(), &of).unwrap();
+        batch.clone().select(rows)
+    };
+    let rows = |batch: &Batch| {
+        let mut into = List::of([9], &of).unwrap();
+        batch.rows_into(&mut into).unwrap();
+        assert_eq!(
+            (into.len(), batch.is_empty()),
+            (batch.count(), into.is_empty())
+        );
+        assert!(batch.rows().eq(into.iter().copied()));
+        into.to_vec()
+    };
+    assert_eq!(rows(&batch), [0, 1, 2, 3]);
+    let some = select(&batch, &[1, 3]).unwrap();
+    assert_eq!((some.len(), rows(&some)), (4, vec![1, 3]));
+    assert_eq!(rows(&some.with_columns(columns()).unwrap()), [1, 3]);
     // A row taken out does not come back.
-    assert_eq!(some.clone().select(&[3]).unwrap().rows(), [3]);
+    assert_eq!(rows(&select(&some, &[3]).unwrap()), [3]);
     for gone in [&[0][..], &[1, 2], &[2, 3], &[0, 1, 3]] {
-        assert!(some.clone().select(gone).is_err(), "{gone:?}");
+        assert!(select(&some, gone).is_err(), "{gone:?}");
     }
-    assert!(batch.clone().select(&[]).unwrap().is_empty());
+    assert!(select(&batch, &[]).unwrap().is_empty());
     for wrong in [&[1, 1][..], &[2, 1], &[4]] {
-        assert!(batch.clone().select(wrong).is_err(), "{wrong:?}");
+        assert!(select(&batch, wrong).is_err(), "{wrong:?}");
     }
-    assert!(Batch::new(5, batch.columns().to_vec()).is_err());
-    assert!(Batch::new(MAX_ROWS + 1, Vec::new()).is_err());
+    // A part of the rows, and a part of that; none of it gives a row that it has not.
+    for (whole, all) in [(&batch, vec![0, 1, 2, 3]), (&some, vec![1, 3])] {
+        for (from, count) in (0..6).flat_map(|from| (0..6).map(move |count| (from, count))) {
+            let part = whole.part(from, count);
+            let wanted: Vec<u16> = all.iter().copied().skip(from).take(count).collect();
+            assert_eq!((part.len(), rows(&part)), (4, wanted.clone()));
+            let rest = wanted.get(1..).unwrap_or_default();
+            assert_eq!(rows(&part.part(1, usize::MAX)), rest);
+            for row in 0..5 {
+                assert_eq!(select(&part, &[row]).is_ok(), wanted.contains(&row));
+            }
+            let other = part.with_columns(columns()).unwrap();
+            assert_eq!(rows(&other), wanted);
+        }
+    }
+    // The list of the columns and the rows are charged, and shared by the parts.
+    let (capped, mine) = account(1 << 16);
+    let columns = List::of([Arc::clone(&column)], &mine).unwrap();
+    let batch = Batch::new(4, columns).unwrap();
+    let one = capped.used();
+    assert!(one > 8 + size_of::<List<u16>>());
+    let both = batch.select(List::of([1, 2, 3], &mine).unwrap()).unwrap();
+    assert!(capped.used() >= one + 6 + size_of::<List<u16>>());
+    let used = capped.used();
+    let part = both.part(1, 1);
+    drop(both);
+    assert_eq!(capped.used(), used);
+    drop(part);
+    assert_eq!(capped.used(), 0);
+    let columns = || List::of([Arc::clone(&column)], &of).unwrap();
+    assert!(Batch::new(5, columns()).is_err());
+    assert!(Batch::new(MAX_ROWS + 1, List::new(&of)).is_err());
     assert_eq!(
         (
             is_dense(&[0, 1, 2]),

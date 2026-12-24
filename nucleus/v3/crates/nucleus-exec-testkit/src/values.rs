@@ -1,21 +1,16 @@
 //! Contexts, vectors from literals and their text.
 
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 
-use nucleus_exec::memory::{Account, Capped};
+use nucleus_exec::memory::{Account, Capped, List};
 use nucleus_exec::vector::Data;
 use nucleus_exec::{Batch, Context, ExecError, Kind, Vector};
 
 /// A context with an account of `cap` bytes.
 pub fn context(cap: usize, batch_rows: usize) -> (Context, Arc<Capped>) {
     let account = Capped::new(cap, None);
-    let cx = Context {
-        account: Arc::<Capped>::clone(&account),
-        interrupt: Arc::new(AtomicBool::new(false)),
-        batch_rows,
-        parameters: Vec::new(),
-    };
+    let mut cx = Context::new(Arc::<Capped>::clone(&account));
+    cx.batch_rows = batch_rows;
     (cx, account)
 }
 
@@ -50,12 +45,19 @@ pub fn vector(
     Ok(vector)
 }
 
+/// These things as a list that an account of its own pays for.
+pub fn list<T>(items: Vec<T>) -> Result<List<T>, ExecError> {
+    let account: Arc<dyn Account> = Capped::new(1 << 30, None);
+    List::of(items, &account)
+}
+
 /// The rows `rows` of a batch of these columns, which are of one length: all of them for
 /// `None`.
 pub fn batch(columns: Vec<Arc<Vector>>, rows: Option<&[u16]>) -> Result<Batch, ExecError> {
-    let batch = Batch::new(columns.first().map_or(0, |column| column.len()), columns)?;
+    let len = columns.first().map_or(0, |column| column.len());
+    let batch = Batch::new(len, list(columns)?)?;
     match rows {
-        Some(rows) => batch.select(rows),
+        Some(rows) => batch.select(list(rows.to_vec())?),
         None => Ok(batch),
     }
 }
