@@ -459,6 +459,159 @@ fn creation_fails<H: Harness>(op: &'static str) -> Result<(), String> {
     }
 }
 
+/// An earlier boot's record is in segment 0, written and never synced. One
+/// thread runs step 1's wait for it (§13) while another writes this boot's
+/// first record, whose making of the segment fails. The failure may
+/// lose the earlier record: no ack, and no `durable_end`, may cover it then.
+fn sync_beside_making<H: Harness>() -> Result<(), String> {
+    let mut env = RaceEnv::<H>::new();
+    // The earlier boot's making is call 0.
+    env.fail = Some(("sync_all", 1));
+    let env = Arc::new(env);
+    let durable = Arc::clone(&env.durable);
+    let mut at = Resume {
+        append_pos: 0,
+        prev_lsn: u64::MAX,
+        prev_crc: 0,
+        durable_end: 0,
+    };
+    let old: W<H> = Writer::new(Arc::clone(&env), S, 1, at, 0, 4096).map_err(text)?;
+    let p = ddl_payload(200, 1);
+    let r = old.append_commit(&commit(1, 1, 1, &p), || Ok(1));
+    let (a, _) = r.map_err(text)?;
+    old.commit(a.end, Off).map_err(text)?;
+    (at.append_pos, at.prev_lsn, at.prev_crc) = (a.end, a.lsn, a.crc);
+    let w: W<H> = Writer::new(env, S, 2, at, 1, 4096).map_err(text)?;
+    let w = Arc::new(w);
+    let p = ddl_payload(100, 2);
+    w.append_commit(&commit(2, 2, 1, &p), || Ok(2))
+        .map_err(text)?;
+    let step1 = {
+        let (w, durable) = (Arc::clone(&w), Arc::clone(&durable));
+        H::spawn(move || match w.commit(a.end, On) {
+            Err(StoreError::Env(_)) => Ok(()),
+            Err(e) => Err(text(e)),
+            Ok(()) => match walk_image(&durable, 0)? {
+                (end, _) if end >= a.end => Ok(()),
+                (end, _) => Err(format!("step 1 is done at {} over {end}", a.end)),
+            },
+        })
+    };
+    let making = {
+        let w = Arc::clone(&w);
+        H::spawn(move || match w.write_ready() {
+            Err(StoreError::Env(_)) => Ok(()),
+            other => Err(format!("{other:?} from the failed making")),
+        })
+    };
+    let (a, b) = (
+        H::join(step1).and_then(|r| r),
+        H::join(making).and_then(|r| r),
+    );
+    a?;
+    b?;
+    durable_is_true(&w, &durable, 0)
+}
+
+/// Two threads sync one written record. One `sync_data` runs: a second is
+/// needless after one that ended well, and after one that failed (`fail`) it
+/// may succeed over what that one lost.
+fn sync_once<H: Harness>(fail: bool) -> Result<(), String> {
+    let mut env = RaceEnv::<H>::new();
+    env.quiet = true;
+    env.fail = fail.then_some(("sync_data", 0));
+    let (durable, counts) = (Arc::clone(&env.durable), Arc::clone(&env.counts));
+    let w = writer(env, 0, 4096)?;
+    let p = ddl_payload(100, 1);
+    w.append_commit(&commit(1, 1, 1, &p), || Ok(1))
+        .map_err(text)?;
+    w.commit(100, Off).map_err(text)?;
+    let threads: Vec<_> = (0..2)
+        .map(|_| {
+            let w = Arc::clone(&w);
+            H::spawn(move || match w.sync_ready() {
+                Err(StoreError::Env(_)) if fail => Ok(true),
+                Ok(true) if !fail => Ok(true),
+                Ok(false) => Ok(false),
+                other => Err(format!("{other:?} with a sync that fails: {fail}")),
+            })
+        })
+        .collect();
+    let mut ran = false;
+    for t in threads {
+        ran |= H::join(t).and_then(|r| r)?;
+    }
+    durable_is_true(&w, &durable, 0)?;
+    let n = lock(&counts).get("sync_data").copied();
+    match (n, w.frontiers().map_err(text)?.1) {
+        (Some(1), 100) if ran && !fail => Ok(()),
+        (Some(1), 0) if ran && fail => Ok(()),
+        other => Err(format!("syncs and durable_end: {other:?}, ran: {ran}")),
+    }
+}
+
+/// A refused append that held the whole buffer wakes the appender that waits
+/// for the room: nothing is reserved, so nothing else ever would.
+fn refusal_wakes<H: Harness>() -> Result<(), String> {
+    let w = writer(RaceEnv::<H>::new(), 0, LEAST)?;
+    let refused = {
+        let w = Arc::clone(&w);
+        H::spawn(move || {
+            let p = ddl_payload(256, 1);
+            match w.append_commit(&commit(1, 1, 1, &p), || Ok(0)) {
+                Err(StoreError::Invalid(_)) => Ok(()),
+                other => Err(format!("ts 0: {other:?}")),
+            }
+        })
+    };
+    let waits = {
+        let w = Arc::clone(&w);
+        H::spawn(move || {
+            let p = ddl_payload(256, 2);
+            let r = w.append_chunk(&chunk(2, 0, &p[9..]));
+            r.map(|_| ()).map_err(text)
+        })
+    };
+    let (a, b) = (
+        H::join(refused).and_then(|r| r),
+        H::join(waits).and_then(|r| r),
+    );
+    a?;
+    b
+}
+
+/// The snapshot is one point of the stream (§13 step 0 item 2): the marker
+/// beside it is in all of its fields or in none.
+fn snapshot_beside_marker<H: Harness>() -> Result<(), String> {
+    let w = writer(RaceEnv::<H>::new(), 0, 4096)?;
+    let p = ddl_payload(100, 1);
+    let c = w.append_chunk(&chunk(7, 0, &p[9..])).map_err(text)?;
+    let marker = {
+        let w = Arc::clone(&w);
+        H::spawn(move || {
+            let body = Body::CommitMarker {
+                commit_ts: 1,
+                nchunks: 1,
+            };
+            let txn = TxnId { boot: 1, n: 7 };
+            let r = w.append_commit(&Record { txn, body }, || Ok(5));
+            r.map(|(a, _)| a).map_err(text)
+        })
+    };
+    let reads = {
+        let w = Arc::clone(&w);
+        H::spawn(move || w.snapshot().map_err(text))
+    };
+    let (m, s) = (H::join(marker), H::join(reads));
+    let (m, s) = (m.and_then(|r| r)?, s.and_then(|r| r)?);
+    let set = s.open.get(&7).and_then(|o| o.marker_ts);
+    match (s.position, s.head, s.ts_hi, set) {
+        (pos, head, 0, None) if (pos, head) == (c.end, (c.lsn, c.crc)) => Ok(()),
+        (pos, head, 5, Some(5)) if (pos, head) == (m.end, (m.lsn, m.crc)) => Ok(()),
+        other => Err(format!("two points in one snapshot: {other:?}")),
+    }
+}
+
 /// Two commits reserved at once and nothing written until both are.
 fn order<H: Harness>() -> Result<(), String> {
     let env = RaceEnv::<H>::new();
@@ -811,4 +964,46 @@ fn wal_stop_wakes_room() {
 #[test]
 fn wal_room() {
     run("wal_room", pct(0xA6C0_0005), || room::<Shuttle>(3, 2));
+}
+#[test]
+fn wal_creation_entry_lost() {
+    run("wal_creation_entry_lost", pct(0xA6C0_0010), || {
+        creation_fails::<Shuttle>("sync_dir")
+    });
+}
+#[test]
+fn wal_sync_beside_failed_making() {
+    run(
+        "wal_sync_beside_failed_making",
+        pct(0xA6C0_0011),
+        sync_beside_making::<Shuttle>,
+    );
+}
+#[test]
+fn wal_failed_sync_is_final() {
+    run("wal_failed_sync_is_final", ALL, || {
+        sync_once::<Shuttle>(true)
+    });
+}
+#[test]
+fn wal_one_sync_at_a_time() {
+    run("wal_one_sync_at_a_time", ALL, || {
+        sync_once::<Shuttle>(false)
+    });
+}
+#[test]
+fn wal_refusal_wakes_room() {
+    run(
+        "wal_refusal_wakes_room",
+        pct(0xA6C0_0014),
+        refusal_wakes::<Shuttle>,
+    );
+}
+#[test]
+fn wal_snapshot_one_point() {
+    run(
+        "wal_snapshot_one_point",
+        ALL,
+        snapshot_beside_marker::<Shuttle>,
+    );
 }
