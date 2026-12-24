@@ -92,6 +92,17 @@
 //!   (`sim_lock_mode_on_same_handle`). A new life starts with no
 //!   locks, so **a crash releases every lock**
 //!   (`sim_power_cut_releases_locks`).
+//! - **Failed syncs** (card ENV-SYNCFAIL-1; none unless
+//!   [`Sim::fail_syncs`] armed them for the life). The syncs that reach
+//!   the disk, `sync_data`, `sync_all` and `sync_dir` together, are
+//!   numbered from 1 in each life, in the order they run. An armed one
+//!   returns `Io { kind: Other }`; the device keeps a part of what it
+//!   covered, drawn by the seed's knobs from a stream of its own, and
+//!   the view keeps all of it (`disk.rs`, F-SYNC). It covers its whole
+//!   file or directory as it stands when the sync runs, whichever task
+//!   or handle made the change, and nothing of another file. A later sync succeeds
+//!   over the loss, in this life or, after a process crash, in the next;
+//!   a power cut shows it (`tests/sim_syncfail.rs`).
 //! - **Clock and randomness.** `now` is the virtual clock, which
 //!   survives lives and which only `sleep` moves; `sleep(d)` is a
 //!   yield point and then adds `d`. `rand` draws from a per-life
@@ -107,7 +118,8 @@
 //!   the others (rng.rs's rule): the schedule per life
 //!   (`TAG_SCHED + life`), `rand` per life (`TAG_RAND + life`),
 //!   F-CRASH once across lives (`TAG_CRASH`), media once across
-//!   lives (`TAG_MEDIA`). The same seed and body give the same
+//!   lives (`TAG_MEDIA`), failed syncs once across lives
+//!   (`TAG_SYNC`). The same seed and body give the same
 //!   `LifeOutcome::trace` and the same disk (`sim_seeds_differ`).
 //! - **Crash kinds.** A life that ends `crashed` with no
 //!   [`Sim::power_cut`] after it is a **process crash**: the page
@@ -158,6 +170,7 @@ const TAG_SCHED: u64 = 0x00A1_7B01;
 const TAG_RAND: u64 = 0x00A1_7B02;
 const TAG_CRASH: u64 = 0x00A1_7B03;
 const TAG_MEDIA: u64 = 0x00A1_7B04;
+const TAG_SYNC: u64 = 0x00A1_7B05;
 
 // The calling task, recorded by `run_life` in each task thread
 // before the body runs (S-ENV "Tasks"). Thread-locals are not
@@ -319,6 +332,17 @@ fn disk_internal(op: &'static str, p: &str, what: String) -> EnvError {
     }
 }
 
+/// The error of an armed sync (S-ENV "Failed syncs"): what a store sees
+/// of a device that lost a write.
+fn sync_failure(op: &'static str, p: &str) -> EnvError {
+    EnvError::Io {
+        op,
+        path: p.to_string(),
+        kind: std::io::ErrorKind::Other,
+        detail: "simulated sync failure".to_string(),
+    }
+}
+
 /// Whether `p` is a file path in the wal directory (`wal/<name>`).
 fn in_wal(p: &str) -> bool {
     p.starts_with("wal/")
@@ -405,6 +429,15 @@ struct SimWorld {
     /// Every `Halted` the layer raised in this life, in order
     /// (A-1b-F1 (f)); `run_life` moves it into [`LifeOutcome::halts`].
     halts: Vec<String>,
+    /// The syncs that reached the disk in this life (S-ENV "Failed syncs").
+    syncs: u64,
+    /// The numbers of this life's syncs that fail.
+    fail_syncs: BTreeSet<u64>,
+    /// What a failed sync leaves on the device: the seed's stream and
+    /// knobs, moved in from [`Sim`] for the life as the disk is.
+    sync_rng: Rng,
+    knobs: FaultKnobs,
+    dir_loss: DirLoss,
 }
 
 impl SchedHost for SimWorld {
@@ -421,6 +454,30 @@ impl HasDisk for SimWorld {
 }
 
 impl SimWorld {
+    /// Counts one sync that is about to reach the disk, and whether it is
+    /// one of the life's armed failures (S-ENV "Failed syncs").
+    fn sync_fails(&mut self) -> Result<bool, EnvError> {
+        self.disk_ref()?;
+        self.syncs = self.syncs.saturating_add(1);
+        Ok(self.fail_syncs.contains(&self.syncs))
+    }
+
+    /// `sync_dir` of one of the disk's two directories.
+    fn sync_disk_dir(&mut self, dir: &str, p: &str) -> Result<(), EnvError> {
+        let op = "sync_dir";
+        let fails = self.sync_fails()?;
+        let (knobs, dir_loss) = (self.knobs, self.dir_loss);
+        let Some(disk) = self.disk.as_mut() else {
+            return self.disk_ref().map(|_| ());
+        };
+        if fails {
+            disk.fail_sync_dir(dir, &mut self.sync_rng, &knobs, dir_loss)
+                .map_err(|e| disk_internal(op, p, e))?;
+            return Err(sync_failure(op, p));
+        }
+        disk.sync_dir(dir).map_err(|e| disk_internal(op, p, e))
+    }
+
     /// The disk for a read, or `Halted` once the life has ended (a
     /// stale handle from a finished life; unreachable in a live one).
     fn disk_ref(&self) -> Result<&SimDisk, EnvError> {
@@ -558,10 +615,7 @@ impl SimWorld {
         }
         if p == "wal" {
             if self.wal_exists() {
-                let disk = self.disk_mut()?;
-                return disk
-                    .sync_dir(crate::sim::disk::WAL_DIR)
-                    .map_err(|e| disk_internal("sync_dir", p, e));
+                return self.sync_disk_dir(crate::sim::disk::WAL_DIR, p);
             }
             if self.dstat("/wal").is_some() {
                 return Err(not_a_directory("sync_dir", p));
@@ -569,10 +623,7 @@ impl SimWorld {
             return Err(not_found(p));
         }
         if p.is_empty() {
-            let disk = self.disk_mut()?;
-            return disk
-                .sync_dir(crate::sim::disk::ROOT_DIR)
-                .map_err(|e| disk_internal("sync_dir", p, e));
+            return self.sync_disk_dir(crate::sim::disk::ROOT_DIR, p);
         }
         if disk_file_path(p).is_some_and(|d| self.dstat(&d).is_some()) {
             return Err(not_a_directory("sync_dir", p));
@@ -721,13 +772,23 @@ impl SimWorld {
     }
 
     fn sync(&mut self, id: FileId, all: bool, p: &str) -> Result<(), EnvError> {
-        let disk = self.disk_mut()?;
+        let op = if all { "sync_all" } else { "sync_data" };
+        let fails = self.sync_fails()?;
+        let knobs = self.knobs;
+        let Some(disk) = self.disk.as_mut() else {
+            return self.disk_ref().map(|_| ());
+        };
+        if fails {
+            disk.fail_sync(id, all, &mut self.sync_rng, &knobs)
+                .map_err(|e| disk_internal(op, p, e))?;
+            return Err(sync_failure(op, p));
+        }
         let r = if all {
             disk.sync_all(id)
         } else {
             disk.sync_data(id)
         };
-        r.map_err(|e| disk_internal(if all { "sync_all" } else { "sync_data" }, p, e))
+        r.map_err(|e| disk_internal(op, p, e))
     }
 
     fn cur_len(&self, id: FileId) -> Result<u64, EnvError> {
@@ -751,6 +812,10 @@ pub struct Sim {
     /// (D4, card A-6b-0): [`DirLoss::Prefix`], E4's rule, unless
     /// [`Sim::set_dir_loss`] chose otherwise.
     dir_loss: DirLoss,
+    /// The failed syncs' stream, used by nothing else.
+    sync_rng: Rng,
+    /// The next life's failing syncs ([`Sim::fail_syncs`]).
+    fail_syncs: BTreeSet<u64>,
 }
 
 impl Sim {
@@ -769,7 +834,22 @@ impl Sim {
             wal_dir: false,
             lives: 0,
             dir_loss: DirLoss::Prefix,
+            sync_rng: Rng::new(rng::derive(seed, TAG_SYNC)),
+            fail_syncs: BTreeSet::new(),
         }
+    }
+
+    /// Makes syncs of the **next life** fail (S-ENV "Failed syncs"; card
+    /// ENV-SYNCFAIL-1): those whose numbers are in `which`. The life's
+    /// syncs that reach the disk are numbered from 1, so a run without a
+    /// failure gives the range to sweep, [`LifeOutcome::syncs`]. A second
+    /// call replaces the first, and a life's end disarms them. What the
+    /// device keeps follows the seed's [`FaultKnobs`]: with
+    /// `keep_latest_pm` and `tear_pm` 0, no byte and no length; the
+    /// directory step follows [`Sim::set_dir_loss`], and under
+    /// `DirLoss::Independent` with those knobs it keeps no operation.
+    pub fn fail_syncs(&mut self, which: &[u64]) {
+        self.fail_syncs = which.iter().copied().collect();
     }
 
     /// Run one life: `tasks` workload tasks (ids `1..=tasks`) under
@@ -813,6 +893,11 @@ impl Sim {
             wal_dir: self.wal_dir,
             locks: LockTable::default(),
             halts: Vec::new(),
+            syncs: 0,
+            fail_syncs: std::mem::take(&mut self.fail_syncs),
+            sync_rng: std::mem::replace(&mut self.sync_rng, Rng::new(0)),
+            knobs: self.knobs,
+            dir_loss: self.dir_loss,
         };
         let sched = Arc::new(Sched::new(world));
         // The life-ended flag (Work 10): every `SimEnv` of this life, and
@@ -884,7 +969,7 @@ impl Sim {
         // Take the world back out of the scheduler (it may outlive the
         // life through a leaked SimEnv clone; the disk moves home
         // regardless, and a stale handle then answers `Halted`).
-        let (trace, yields, crashed, deadlock, livelock, halts) = {
+        let (trace, yields, crashed, deadlock, livelock, halts, syncs) = {
             let mut guard = sched.lock();
             let w = &mut *guard;
             let core = &w.sched;
@@ -899,7 +984,9 @@ impl Sim {
                     None
                 },
                 std::mem::take(&mut w.halts),
+                w.syncs,
             );
+            self.sync_rng = std::mem::replace(&mut w.sync_rng, Rng::new(0));
             self.disk = w.disk.take().unwrap_or_default();
             self.clock_ns = w.clock_ns;
             self.wal_dir = self.wal_dir || w.wal_dir;
@@ -918,6 +1005,7 @@ impl Sim {
             trace,
             results: results.into_iter().map(|(_, r)| r).collect(),
             halts,
+            syncs,
         }
     }
 
@@ -1038,6 +1126,9 @@ pub struct LifeOutcome {
     /// Every `Halted` the layer raised in this life, in order,
     /// including those a body swallowed; A-1b-F1 (f).
     pub halts: Vec<String>,
+    /// The syncs that reached the disk in this life, armed failures
+    /// included: the range [`Sim::fail_syncs`] numbers.
+    pub syncs: u64,
 }
 
 /// A task's view of the world: clone it freely inside the life's body
