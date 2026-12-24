@@ -439,7 +439,13 @@ fn rows_that_are_kept_are_charged_to_who_keeps_them() {
         assert_eq!(kept.charged(), operator.used());
         // One row more or less than the vector: refused, and it is what it was.
         let (from, before) = (three(form, &of), kept.charged());
+        let elements = |vector: &Vector| match vector.data() {
+            Data::Array(_, elements) => elements.len(),
+            _ => 0,
+        };
+        let held = elements(&kept);
         assert!(kept.append(&from, [0, 3].into_iter()).is_err(), "{form:?}");
+        assert_eq!(elements(&kept), held);
         assert_eq!((kept.len(), seen(&kept, 3)), (4, wanted[3].clone()));
         let other = if form == Kind::Bool.into() {
             Kind::Int2
@@ -461,11 +467,13 @@ fn rows_that_are_kept_are_charged_to_who_keeps_them() {
             let (small, mine) = account(cap);
             let mut kept = Vector::new(form, 0, &mine).unwrap();
             kept.append(&from, [1, 2].into_iter()).unwrap();
+            let held = elements(&kept);
             let rows = [1, 0, 2].into_iter().cycle().take(90);
             let rows: Vec<usize> = rows.collect();
             let done = kept.append(&from, rows.iter().copied());
             let len = if done.is_ok() { 92 } else { 2 };
             refused += usize::from(done.is_err());
+            assert!(done.is_ok() || elements(&kept) == held, "{form:?}");
             assert_eq!((kept.len(), kept.charged()), (len, small.used()));
             assert_eq!([0, 1].map(|row| seen(&kept, row)), wanted[..2]);
         }
