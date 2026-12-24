@@ -478,6 +478,33 @@ where
         Ok((done, ts))
     }
 
+    /// Appends `rec` as it is, at its own `commit_ts`: the append of the
+    /// serial driver [`Appender`](crate::wal::append::Appender), its one
+    /// caller. The stop comes first, then the refusals, the admission and the
+    /// reservation of any other append; a `SegmentEnd` is `Invalid`, since
+    /// only a hop places one.
+    ///
+    /// It takes the I-WAL-TS-ORDER section for no kind of record, so nothing
+    /// checks a `commit_ts` against the one before it and `ts_hi` does not
+    /// move, and it neither reads nor changes the open-chunk set: the
+    /// driver's tests append crafted streams. A store must never call it, nor
+    /// append through the driver: [`Writer::append_commit`] and
+    /// [`Writer::append_chunk`] own those two invariants, and a stream
+    /// written past them breaks I-WAL-TS-ORDER and §12.6's replay start.
+    pub(crate) fn append_as_is(&self, rec: &Record<'_>) -> Result<Appended, StoreError> {
+        self.check()?;
+        if matches!(rec.body, Body::SegmentEnd) {
+            return Err(invalid(
+                "a SegmentEnd is placed by the writer, never appended by a caller",
+            ));
+        }
+        let bytes = self.encode(rec)?;
+        let charge = self.admit(&bytes)?;
+        let done = self.reserve(bytes, None, SetEntry::None)?;
+        charge.settle(&done);
+        Ok(done)
+    }
+
     /// The refusals made before anything is admitted, and the O(len) work.
     fn encode(&self, rec: &Record<'_>) -> Result<Unsealed, StoreError> {
         if rec.txn.boot != self.boot {
