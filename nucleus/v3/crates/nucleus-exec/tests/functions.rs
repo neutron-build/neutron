@@ -161,6 +161,9 @@ fn a_call_with_another_number_of_arguments_is_refused() {
     let mut out = Vector::new(Kind::Int4, 1, &cx.account).unwrap();
     let done = REFUSED.call(&mut Call::new(&[], &[], &[0], &mut out, INT, &cx));
     assert_eq!(done, Err(Stop::Whole(ExecError::OutOfMemory { wanted: 7 })));
+    // No row is no call: this kernel would look for the first.
+    let done = REFUSED.call(&mut Call::new(&[], &[], &[], &mut out, INT, &cx));
+    assert_eq!(done, Ok(()));
 }
 
 /// `array_out` without its quotes: what an element prints as is its type's to say.
