@@ -127,13 +127,32 @@ relbuild() (
 
 # The crates that must build for the browser (PLAN-v3 §1.6). A crate is added
 # here by the card that makes it wasm-safe.
-wasm_crates=(-p nucleus-env -p nucleus-store)
+wasm_crates=(-p nucleus-env -p nucleus-store -p nucleus-sql -p nucleus-exec)
 
-step test cargo test -q --workspace
-step clippy cargo clippy -q --workspace --all-targets -- -D warnings
-step fmt cargo fmt --all -- --check
-step deny cargo deny --log-level error check
-step wasm32 cargo build -q --target wasm32-unknown-unknown "${wasm_crates[@]}"
+# TOOL-GATE-PAR-1: tools/run_tests.py runs what `cargo test -q --workspace` runs,
+# the test binaries side by side, and fails unless each one of cargo's own list
+# gave a whole green result. The four steps after it need no test's result, so
+# they run beside it, one after another, their output held back and printed in
+# its old place. The plan comes first: it builds the tests and is all of the test
+# step that needs cargo's build lock before the doc tests, so clippy cannot make
+# the tests wait. Without a whole plan step test is red. relbuild stays behind
+# the tests: its 300 s limit would count their load.
+beside() {
+  gate=0
+  step clippy cargo clippy -q --workspace --all-targets -- -D warnings
+  step fmt cargo fmt --all -- --check
+  step deny cargo deny --log-level error check
+  step wasm32 cargo build -q --target wasm32-unknown-unknown "${wasm_crates[@]}"
+  exit "$gate"
+}
+held=$(mktemp -d)  # if this fails, there is no plan, and wait and cat are red too
+python3 -I -B tools/run_tests.py --plan "$held" 2>&1
+beside >"$held/beside" 2>&1 &
+beside_pid=$!
+step test python3 -I -B tools/run_tests.py --run "$held"
+wait "$beside_pid" || gate=1
+cat "$held/beside" || gate=1
+rm -rf "$held"
 step relbuild relbuild
 step core-paths-selftest bash scripts/check-core-paths.sh --self-test
 if [ "$enf" = skip ]; then
