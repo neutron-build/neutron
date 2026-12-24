@@ -1,162 +1,104 @@
 Card: C-2u
 Class: core
 Card-gate: P
-Verdict: REWORK
+Verdict: MERGE-WITH-FOLLOWUPS
 Gate-tier: P
 Gate-model: claude-opus-5-6
-Gate-session: C-2u second gate, after rework 1 (Claude Code session 6019deaf-9582-4913-89bc-bbb1b1393427, parent thread 45584af2-e651-490e-862c-3402320cffa3; it wrote neither the card nor the code)
-Date: 2026-12-23
+Gate-session: C-2u third gate, after rework 2 (Claude Code session baabd681-6bfe-4c3d-882c-c0366cf293f7, parent thread 45584af2-e651-490e-862c-3402320cffa3; it wrote neither the card nor the code)
+Date: 2026-12-24
 Gate-exit: GATE EXIT=0
-Commit: 4d46bcf89a579f06de5154d7968c23c9b9440aed
-Mutants: HELD-NOT-DESCENDED -> t_equal_spellings, CASE-OPERAND-READ -> t_equal_spellings, HOLDER-FROM-ABOVE -> t_equal_spellings+t_operand_once, FORM-COMPARED -> t_equal_spellings, METHOD-COMPARED -> t_equal_spellings, CALL-IS-NO-CAST -> t_equal_spellings, LENGTH-CALL-UNSEEN -> t_equal_spellings, LENGTH-FLAG-IGNORED -> t_equal_spellings, LENGTH-TYPMOD-IGNORED -> t_equal_spellings, FLATTEN-ANY -> t_equal_spellings+t_operand_once+t_operand_reads, FLATTEN-NEVER -> t_equal_spellings+t_operand_once+t_operand_reads, PARENTHESES-STOP -> t_equal_spellings+t_operand_reads, NOT-IN-ANY -> t_equal_spellings+t_operand_reads, NOT-IN-OR -> t_equal_spellings+t_operand_reads, ONE-CONSTANT-IS-A-LIST -> t_equal_spellings+t_operand_reads, NOT-IN-SUBQUERY-LOST -> t_equal_spellings+t_operand_reads, DISTINCT-NOT-LOST -> t_equal_spellings+t_operand_reads, CASE-LEAF-COPIED -> t_operand_once+t_operand_reads, ELSE-LOST -> t_equal_spellings+t_operand_once+t_operand_reads, ARRAY-CAST-AFTER -> t_equal_spellings, TYPMOD-DROPPED-SILENTLY -> t_equal_spellings, TYPMOD-NODE-IMPLICIT -> t_equal_spellings, FETCH-ROW-IS-INT8 -> t_equal_spellings, HASHED-NOT-IN-UNSEEN -> t_priv_record, NO-EMPTY-LEVEL -> t_equal_spellings+t_operand_reads, OUTPUTS-FOR-ALL -> t_limit_scope, LIMIT-LISTS-HAVE-NO-COLUMN -> t_equal_spellings, NULL-TAKES-ANY-TYPMOD -> t_equal_spellings, INTERVAL-NULL-SHORTCUT -> t_equal_spellings, INTERVAL-NULL-BARE -> t_equal_spellings, FOLDED-NULL-RECORDED -> t_priv_record, FOLD-OVER-ANYTHING -> t_priv_check+t_priv_record, FOLD-OF-ARRAYS -> t_priv_check+t_priv_record, FOLD-OF-SOURCES -> t_priv_check+t_priv_record, FOLD-LENGTHS-ALONE -> t_priv_record, FOLD-ANY-CAST -> t_priv_record, RUN-NOT-CARRIED -> UNCAUGHT, INTERVAL-DROP-IS-A-NODE -> t_equal_spellings, SOURCE-RUN-UNSEEN -> t_priv_record, M-PARAM-FOLDS -> UNCAUGHT, M-ANY-CONSTANT-FOLDS -> t_priv_check+t_priv_record, M-CASE-FOLDS -> t_priv_check+t_priv_record, M-COALESCE-FOLDS -> t_priv_check, M-SUBQUERY-FOLDS -> t_priv_check+t_priv_record, M-COLUMN-FOLDS -> t_priv_check+t_priv_record, M-LEVEL-NEVER-CLOSED -> t_equal_spellings, M-EQ-IGNORES-OF-SOURCE -> UNCAUGHT, M-CLONE-LOSES-OF-SOURCE -> UNCAUGHT, M-FOLDED-LEAKS-DOWN -> UNCAUGHT, M-NULL-TYPMOD-ANY-DROP -> UNCAUGHT, M-INTERVAL-DROP-ANY-CONST -> UNCAUGHT, HELD-FIRST-ANY-PLACE -> t_equal_spellings, LAYERS-UNCOMPARED -> t_equal_spellings, BODY-HASHED -> t_priv_record, ALL-OF-ANY-OPERATOR-HASHED -> t_priv_record
-Followups: C-2u-F4, C-2u-F6, C-2u-F7
+Commit: cdd6a850a8e8fab5625b0ad3e60310c57e381f8e
+Mutants: R2-LENGTH-UNCOMPARED -> UNCAUGHT, G-TYPMOD-ZERO -> UNCAUGHT, G-NO-LENGTH-ASSIGNED -> t_bind_types, G-LENGTH-TWICE -> t_bind_types, G-CAST-FUNCTION-UNCOMPARED -> UNCAUGHT, G-OF-ELEMENTS-NO-FUNCTION -> t_equal_spellings, M-PARAM-FOLDS -> t_priv_record, M-NULL-TYPMOD-ANY-DROP -> t_equal_spellings, G-FOLD-ARRAY-NULL-LENGTH -> t_priv_record, G-IO-LENGTH-UNRECORDED -> t_priv_record, R2-LENGTH-UNRECORDED -> t_priv_record, R2-TWO-NODES -> t_bind_types+t_equal_spellings, R2-ANY-ARRAY-TARGET -> t_bind_types+t_equal_spellings, R2-LENGTH-DROPPED -> t_bind_types+t_priv_record, R2-LENGTH-WITHOUT-TYPMOD -> t_priv_record, R2-FLAG-ALWAYS -> t_bind_types, R2-ROW-OF-THE-ARRAY -> t_bind_types+t_equal_spellings+t_priv_record, G-LENGTH-AFTER-CAST -> t_priv_record, R2-LENGTH-BODY-UNSEEN -> UNCAUGHT
+Followups: C-2u-F4, C-2u-F6, C-2u-F7, C-2u-F8, C-2u-F9
 
-R1, R2 and R3 of the first gate (f73ac746) are repaired, each as a class. One defect remains, which
-that gate did not meet: an array value cast to an array of another type with a typmod binds beside
-the same cast written in two steps, and 17.11 refuses the pair. The base has it too, as it had R1 and
-R2; the card sets such pairs to zero. The cause is one place, and a trial repair is measured below.
-Two mutants of the new code pass the suite and are wrong, one of them on the privilege record.
-Evidence: `~/.cache/nv3-review/gate-C-2u-3/`.
-
-## The rework
-
-**R4. An array value cast to another element type with a typmod.** 17.11 makes ONE array coercion,
-whose element expression holds the element's cast and its length coercion. Here it is two nodes, the
-cast to `T[]` and a length coercion over it, which is the tree of `x::T[]::T(n)[]`:
-
-    SELECT DISTINCT NULL::int4[]::varchar(3)[] FROM tv ORDER BY NULL::int4[]::varchar[]::varchar(3)[]
-    SELECT ARRAY[v]::text[]::varchar(3)[] FROM tv GROUP BY ARRAY[v]::text[]::varchar[], i
-
-17.11: 42P10 and 42803. The base and the tip bind both; the second finds the key inside the item.
-Any value but an `ARRAY[…]` directly under the cast has it (D-7 casts that one's elements): a NULL, a
-literal, coalesce, CASE, a subquery, a cast over a cast.
-
-| Set | Asked | Binds here only, base -> tip | With the trial |
-|---|---|---|---|
-| z2, aimed at it | 1,764 | 532 -> 256 | 0 |
-| r9, chains of array casts in 8 contexts | 60,000 | 8,072 -> 4,501 | 0 |
-| r6, R2's random pairs | 90,000 | 13,925 -> 8 | 0 |
-
-Cause: `coerce` (bind/coerce.rs) builds the array cast with typmod -1 and `same_type` puts the
-length coercion over it. Trial: where the value cast is itself of an array type and `same_type` added
-the length coercion, the cast below it takes the target's typmod, which no written cast can give it.
-No new refusal in these sets or in i2, r7, h1 and w1. The suite passes (45),
-and 76,933 privilege records are unchanged.
-The test must be on the type cast FROM. With the target's alone, `v::varchar(3)[]` (an I/O conversion,
-two nodes on 17.11 as well) is refused beside `v::varchar[]::varchar(3)[]`: 100 of w1's 900, and
-t_bind_types fails. Another form of the repair is as good if the counts are.
-
-**R5. Rows.** 17.11 asked first; no new test function.
-- R4's two statements, one of a literal or a subquery's array, and as a pair that binds
-  `v::varchar(3)[]` beside `v::varchar[]::varchar(3)[]`.
-- `$1::varchar(3)` with `varchar` revoked, a prepared statement: 17.11 denies it under a generic plan
-  and the tip records it, but no row does. With M-PARAM-FOLDS (a parameter folds as a NULL constant)
-  the suite passes. By the code the length coercion is
-  then left out for every such parameter, the harm point 3 warns of; how many records of my sets
-  would lose it is UNMEASURED.
-- `NULL::varchar(3)::varchar` beside `NULL::varchar`, 42P10 on 17.11 and here. With
-  M-NULL-TYPMOD-ANY-DROP (interval's rule of a dropped typmod, for every type) the suite passes, and
-  2,517 of i2's 45,011 pairs and 1,993 of r6's bind wrongly.
+R4 and R5 of the second gate (51ed2172) are repaired, R4 as a class. An array value cast to another
+element type with a typmod is one node, and every walk that reads an element cast reads its length
+coercion too: the comparison, the privilege record, its body walk, the grouping check. What 51ed2172
+and f73ac746 found right and this diff (4 source and 3 test files) cannot move stands.
+Evidence: `~/.cache/nv3-review/gate-C-2u-4/`.
 
 ## The points
 
-**Fresh gate.** Scaffold f2426f789a65b7798a7f60ec70bdea971237111d, `fresh-gate:` commit 4d46bcf8, base
-f2426f78, every step EXIT=0, last line `GATE EXIT=0`. The rework touched 8 files, all in Touch only.
-What the first gate judged and this diff cannot move stands: its points 2, 3 and 5, and the 40,000
-nestings of point 6.
+**Fresh gate.** `fresh-gate:` commit cdd6a850, base caba5b8453a82cc3eb075ae6c18517274d4bf26b, every
+step EXIT=0, last line `GATE EXIT=0`.
 
-**1. R1: closed as a class.** The empty level is opened for every set operation with a count and is
-closed before the error of a count is returned. The implementer's table of places is complete as far
-as I could find by reading each reader of a level. `Place.level` of priv.rs answers wrongly in such a
-clause and nothing reads it, as the table says.
+**1. R4, the class: closed.** My own generators write one expression that holds an array value's cast
+twice, in two spellings, into 34 and then 37 contexts: select list with ORDER BY and GROUP BY,
+output names, HAVING, UNION, UNION ALL and INTERSECT arms, VALUES, COALESCE, CASE, GREATEST, ANY and
+ALL, JOIN … ON, subquery and FROM-subquery outputs, INSERT, UPDATE SET, ON CONFLICT, RETURNING,
+DELETE, and `$1`, `$2`. 17.11 was asked each.
 
-| Set | Asked | Binds here only, base -> tip | 42P10 or 42803 here only, at the tip |
+| Set | Asked | Binds here only: base -> 4d46bcf8 -> tip | Both bind, tip |
 |---|---|---|---|
-| lv, the first gate's | 3,600 | 20 -> 0 | 0 |
-| i1, i3, the implementer's | 39,774 | 292 -> 0 | 0 |
-| r4, r5, mine: lists, aggregates, subqueries, 1 to 3 levels out | 190,000 | 883 -> 0 | 0 |
-| r8, mine: names, barriers, merged columns, stars, DML | 150,000 | 0 -> 0 | 0 |
+| n1 (seed 4411) | 90,000 | 7,242 -> 3,987 -> 0 | 46,625 |
+| n2 (seed 90211) | 40,000 | 3,345 -> 1,826 -> 0 | 22,872 |
+| the second gate's 15 sets again (z2, r4 to r9, i1 to i3, w1, lv, h1, g1, g2) | 931,160 | tip 33, all of z2 | 395,441 |
 
-Trees, 229,774 statements of r4, r5, i1 and i3: 2,113 differ from 17.11's: 2,110 nested set
-operations that my dump of 17.11 lists flat, and 3 a VALUES item's conversion (the first gate's
-allowed form).
+The 33 are 42P01 on 17.11 for a table its set-up lacked; point 2. Refused here and bound there: 4,094
+of n1 and 432 of n2, the same as at 4d46bcf8, all of older rows (DISTINCT ON, a FROM subquery's
+column aliases, a scalar `(VALUES …)`), none for equality.
+Trees of both sets, with the element expression of every array coercion written out: of the 69,497
+that bind on both sides 60,437 are equal, and the other 9,060 are INSERT's own coercion, which 17.11
+holds beside the source (allowed, C-2i D-1), or C-2u-F4's interval constant.
+The exceptions the brief allows, E-1 and the double's inputs (C-2u-F6), did not occur in n1 and n2.
 
-**2. R2: closed but for R4.** 135,011 pairs of r6 and i2: binds here only 24,311 -> 8, all R4. Refused
-here only for equality: 29, a length coercion written as a call (C-2u-F2) or a string's interval
-(C-2u-F4). Trees of 195,011 statements (r6, r7, i2): different are INSERT's coercions, held in the
-source here and beside it there (allowed, C-2i D-1), C-2u-F4's form and R4's. I/O casts of a scalar to
-an array, w1: 900 of 900 as 17.11.
+**2. The claims.**
+- "470 and 278 are all 22007": shown. They are `'1'` and `'2'` read as a time or a timestamp. With
+  those constants replaced by NULL all 748 were asked again: none binds here only.
+- "z2's 33 are all 42P01": shown, table `ta`. All 147 statements of z2 that name `ta` were asked again
+  with the table there: none binds here only.
+- R2-LENGTH-UNCOMPARED passes the suite: equivalent. With type and typmod equal the length
+  function is the same, so only `explicit` can differ, and it is false only on a DML's own coercion,
+  made after the query's comparisons. Built and asked 326,775 pairs (n1, n2, r6, r9, i2, z2): every answer is
+  the tip's, byte for byte.
+- R2-LENGTH-BODY-UNSEEN is equivalent: the function of a length coercion is the target type's
+  same-type `pg_cast` row; all ten on 17.11 are of language internal, so no body is ever walked.
 
-**3. The record: never smaller than 17.11's through this card.** Each function revoked alone; varchar,
-numeric, interval, timestamp, timestamptz and time, scalar and array:
+**3. The record: never smaller than the base's where 17.11 needs the function.** 24,000 of my own
+(seed 9917), each needed function revoked on 17.11: 15,549 of them answered with a set, and those
+were compared.
 
-| Place | Compared | Smaller, base | Smaller, tip |
-|---|---|---|---|
-| queries, DML, RETURNING, ON CONFLICT | 234,021 | 2,857 | 29 |
-| CHECK constraints | 33,184 | 82 | 0 |
-| defaults | 30,771 | 128 | 0 |
-| generated columns | 18,854 | 41 | 0 |
-| SQL bodies | 31,752 | 39 | 0 |
-| prepared, `$1` NULL, generic plan | 5,073 | 5 | 0 |
+| Place | Compared | Smaller: base | 4d46bcf8 | Tip |
+|---|---|---|---|---|
+| queries, DML, RETURNING | 9,982 | 6 | 0 | 0 |
+| CHECK constraints | 1,451 | 0 | 0 | 0 |
+| defaults and generated columns | 1,026 | 0 | 0 | 0 |
+| SQL bodies | 2,358 | 10 | 8 | 8 |
+| prepared, `$1` | 732 | 0 | 0 | 0 |
 
-The 29 are `INSERT … SELECT DISTINCT` with a converting column, the same at the base: C-2l-F2, open.
-Of the 353,655 the tip records less than the base in 8,767, none of it a function 17.11 checks. A
-parameter's, a column's, a subquery's, CASE's and COALESCE's NULL are recorded.
-**A fault of the earlier probes, for whoever uses them again:** `need()` in the first gate's `p0`,
-`p1` and the implementer's `pn`, `pr` returns on an error without taking back what it had granted, so
-later statements of the session need too little on 17.11 (`UPDATE tv SET v = v::varchar` came out as
-needing nothing; it is denied `varchar`). My counts, `p0` and `p1` among them, are asked again with
-that repaired; `pn` I did not ask again.
-Larger than 17.11 where the base is not: 656 rows, §8 O-8's strictness, such as
-`INSERT INTO tv(v) SELECT NULL::varchar(3)::varchar`. No finding.
+The 8 are bodies that hold a subquery directly; the test double keeps none of it, and the base lacks
+the same functions. The tip's record is 4d46bcf8's on every one compared. The record holds the length
+coercion's function before the conversion's, once.
 
-**4. Rows and mutants.** R3's rows and C-2u-F5's two kill theirs; C-2u-F5 closes with this card.
-RUN-NOT-CARRIED changes cost alone: a child of a run has the answer of its parent.
-
-**5. Zero: no, for R4 only.** No panic in any set. Over the first gate's and the card's sets
-(pg, pd, ph, pq, te, k1 to k4, g1, g2, m1, lv, h1; 1,320,061) binds here only 0, and the answers are
-those of 7cf9b4ad but in lv (40) and h1 (7), the repairs. e3 (E-1): 21,876, unchanged, as ruled.
-Statements 17.11 and the base answer alike and the tip otherwise: 0 but for 17 of r6 and r7, all
-`ARRAY['2020-01-01 1:2:3.456', …]::date[]`: the element is now read as a date (D-7), and the test
-double's date input refuses a time of day where 17.11's takes it. The double's, not the binder's. Of
-the 2,467,921 saved statements 504 differ from the base, the card's, no panic.
-
-**6. Cost and stack: hold.** Base, 7cf9b4ad and tip by turns, least of three, on a shared host. An IN
-list of 50,000 outer columns in a set operation's LIMIT, twice: 2.44, 2.70, 0.15 s, as it is one array
-now. 200 x 200 such set operations as keys 0.29, 0.35, 0.13 s; 4,000 NULLs under three casts 0.005,
-0.005, 0.009 s; 400 x 400 lists of 50 columns 3.3, 6.2, 5.9 s, the first gate's worst. Stack: tip and
-7cf9b4ad equal in 8 shapes, release and debug. The known worst: 2,357 KiB release, 8,440 debug.
-
-## D-8's wording, the first gate's ruling, carried over
-The code is right; C-5 must read the card's sentence so:
-- "a node evaluates each argument once" is too wide: CASE and COALESCE stop as AND and OR do.
-- With a NULL constant the tree's count is an upper bound: 17.11's planner folds a strict call over
-  one, so an error in the call's other argument (`1/0`) is not raised there either.
-- The other way for a constant that fails: 17.11 raises 22012 while planning for `a = 9 OR a = 1/0`,
-  `a IN (9, 1/0)`, `coalesce(a, 1/0)` and `CASE WHEN a = 1 THEN 1/0 END`, though no row reaches it.
+**4. Rows, mutants, scope, Acceptance.** R5's three rows are there, each as 17.11 answers. Mutants
+below. Lines 1 to 11 of the Acceptance pass on a clean clone (45 tests in 11 result lines; 21 and 2 by
+name; the capped release build in 147 s on a loaded host); line 12 is the fresh gate. The rework touches
+7 files, all in Touch only.
 
 ## Mutants
-45 tests passed before and after. The card's 23 and METHOD-COMPARED: killed. Of the rework's 15, 14
-are killed and RUN-NOT-CARRIED passes (cost alone). The first gate's HELD-FIRST-ANY-PLACE,
-LAYERS-UNCOMPARED, BODY-HASHED and ALL-OF-ANY-OPERATOR-HASHED: killed. Its others I did not run again.
-Mine, twelve on the new code: six are killed, and
-- M-PARAM-FOLDS, M-NULL-TYPMOD-ANY-DROP: pass and are wrong; R5.
-- M-EQ-IGNORES-OF-SOURCE and M-CLONE-LOSES-OF-SOURCE: pass; built together they answer as the tip on
-  196,886 statements and 90,349 records. No difference found.
-- M-FOLDED-LEAKS-DOWN (a run's answer carried below another node): passes. It only enlarges the
-  record (6 of 3,553), never makes it smaller. No finding.
-- M-INTERVAL-DROP-ANY-CONST: passes; see C-2u-F4.
+45 tests passed before and after, on one extract of the tip. Work 3c's two, M-PARAM-FOLDS and
+M-NULL-TYPMOD-ANY-DROP, are killed. Of the implementer's nine on the new code seven are killed, and the
+two others are equivalent (point 2). Of my eight, six are killed, and
+- G-TYPMOD-ZERO (`typmod >= 0` as `> 0`) passes and would lose the coercion of a typmod of 0: C-2u-F9.
+- G-CAST-FUNCTION-UNCOMPARED passes; equivalent by reading, not measured: source type, target type and
+  context fix the cast function, and the comparison has compared both types.
+The earlier gates' mutants outside the changed lines I did not run again.
 
 ## Follow-ups
 
-**C-2u-F4** (tier P; predates the card; not before C-5), as the first gate has it. Its obvious repair
-(interval's rule of the dropped typmod for every constant) closes the 12 refusals of r6 but cannot be
-judged with the test double, whose interval input does not round: `'1.23456 s'::interval(3)::interval`
-then binds beside `'1.23456 s'::interval`, 42P10 on 17.11. The double's input comes first.
+**C-2u-F4** (tier P; predates the card; not before C-5; a wrong refusal only).
+`'1 s'::interval(3)::interval` beside `'1 s'::interval`. To be judged only after C-2u-F6.
 
 **C-2u-F6** (tier P; tests only; predates the card; not before C-5). The double's date input refuses
 `'2020-01-01 1:2:3'`, which 17.11 takes, and its interval input keeps the digits a typmod cuts.
 
-**C-2u-F7** (tier P; predates the card; not before C-5; no wrong answer today). `Place.level` in
-priv.rs names an outer query's level in a clause that opens none, and nothing reads it: drop the field
-or make it right before something does.
+**C-2u-F7** (tier P; predates the card; not before C-5). `Place.level` in priv.rs names an outer
+query's level in a clause that opens none, and nothing reads it: drop it or make it right.
+
+**C-2u-F8** (tier P; predates the card; its row exists). `(SELECT * FROM (SELECT i) s)::numeric(5,2)`
+is named `?column?` here and `i` on 17.11. Not before C-5; card C-2x takes it if its files allow, as its row says.
+
+**C-2u-F9** (tier P; tests only; from this rework; not before C-5). No row casts an array value to a
+typmod of 0. With `typmod > 0` for `typmod >= 0` in `coerce`, `NULL::date[]::timestamp(0)[]` keeps its
+type and loses its length coercion, from the tree and from the record, and the suite passes. The code
+is right. One row of it in t_bind_types (`First::Elements`) and one in t_priv_record hold it.
