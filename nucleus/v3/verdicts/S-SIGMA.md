@@ -1,81 +1,77 @@
 Card: S-SIGMA
 Class: spec
 Card-gate: P
-Verdict: REWORK
+Verdict: MERGE-WITH-FOLLOWUPS
 Gate-tier: P
 Gate-model: claude-opus-5-6
-Gate-session: T3 review sub-agent dispatched from T3 thread 45584af2-e651-490e-862c-3402320cffa3, the second independent P gate for spec card S-SIGMA, on its rework 1. This agent wrote neither the card, its script nor the text, and is not the first gate (verdict 0af709d3) or the orchestrator.
+Gate-session: T3 review sub-agent dispatched from T3 thread 45584af2-e651-490e-862c-3402320cffa3, the third independent P gate for spec card S-SIGMA, on its rework 2. This agent wrote neither the card, its script nor the text, and is neither of the two earlier gates (verdicts 0af709d3, 76ab1a2a) nor the orchestrator.
 Date: 2026-12-23
 Gate-exit: GATE EXIT=0
-Commit: e51f7b4ff0b8799fc3e100d82f0a37e1c1b973fe
-Mutants: spec card, adds no mutant. One build was run as the counterexample to R1, card A-6c's writer before its implementer's repair (a segment's making that failed is run again) -> a commit acked `On` over a failed `sync_all` at execution 28 of 100,000 (PCT 3); the repaired writer -> none in 200,000. Judged by reading: ACK-OVER-HOLE -> excluded by the new "One sync at a time" | SYNC-TO-THE-POSITION, TWO-SYNCS -> still excluded
-Followups: S-SIGMA-F7, S-SIGMA-F8
+Commit: 1388dfaec443330a922ec790e1027597c113bcfb
+Mutants: spec card, adds no mutant, and none was run. Judged by reading: ACK-OVER-HOLE, and a segment's making run again after it failed -> excluded by §12.4's text
+Followups: S-SIGMA-F1, S-SIGMA-F3, S-SIGMA-F5, S-SIGMA-F6, S-SIGMA-F8, S-SIGMA-F9, S-SIGMA-F10
 
 ## Verdict in brief
-**REWORK, for one sentence of §12.4 "The stop"** (R1 below, with its text). It allows a late step that can lose an acked commit. It is the first gate's own text, which the author took over; the author's change to it is right. The first gate's R1 and R3, and its F2 and F4, are closed.
+**MERGE-WITH-FOLLOWUPS.** Rework 2 closes R1 of verdict 76ab1a2a, and F7. No sentence of the four changed lines is false. One order that loses an acked commit is still not excluded: two segments made at the same time, which share the directory `wal/` (S-SIGMA-F9). The writer on card A-6c's branch excludes it.
 
-**What stands from the first gate** (0af709d3): its points 1 to 6 on D1, the delete's coupling, the page body, the comparison, the replace and the other sentences. `git diff 0af709d3 e51f7b4f` touches six lines of `docs/S-STORE.md` and nothing else: §6.7 "Format" and "Building", §12.4's two bullets, and the Changelog's "Chains" and "The WAL writer". I did not judge the rest again.
+**Why F9 is not a REWORK.** R1 was an order in which the bullet let a late thread repeat a making that had failed. F9's order uses no permission of the bullet: the stop is unset until after the ack, and no making is run twice. It is a rule the text does not have, and draft 7.28 did not have it either. The only writer built so far is already stricter. F9 must be ruled in the next S-STORE card (S-TAU), and before card A-7c adds the recycling rename.
 
-## Rework
-**R1, §12.4 "The stop": a late thread may make again a segment whose making failed.** The bullet counts "the making of the write's segment" into a write's one step, and lets a thread that looked before the stop finish that step. But the making is not private to one batch, as a write is: two batches that lie in one new segment both need it. So the premise that a making which fails "can be finished by nobody else" is not a fact, and the permission allows the harm:
-1. B claims the lower batch of a new segment and looks: no stop.
-2. A claims the next batch, looks, makes the segment, and its `sync_all` fails. A has not set the stop yet.
-3. B finishes its one step: it makes the segment again. This `sync_all` succeeds, though it may not cover what the first one lost (§9.2 "Why the WAL path"). B writes.
-4. B looks, syncs, reads the frontier with the stop still unset, and acks its `On` commit. A power cut that loses the segment's directory entry then ends the walk cleanly at the hop, and the acked commit is gone without detection.
-
-B made every look the bullet asks for. If A sets the stop earlier, nothing is acked, but B has still written into a segment whose length may not be durable. After a power cut a read-write open can then report damage (XX001, §12.5 "Short segments").
-
-This happened: A-6c's prototype did it, and its implementer repaired it (`Handles.failed`; its NOTES, "FAULT 2"). They had not reproduced the ack. I ran both writers under A-4c0's harness on two batches in one new segment, the first `sync_all` failing:
-
-| Writer | Segment made twice | Acked `On` after the failure |
-|---|---|---|
-| before the repair | execution 3 (PCT 3), 1 (PCT 4) | execution 28 (PCT 3), 130 (PCT 4) |
-| as repaired | none in 100,000 at each depth | none in 100,000 at each depth |
-
-The ack shows only once the test's `sync_data` does not yield. PCT demotes a yielding thread below the failing one, so with the yield 200,000 executions showed none.
-
-§9.2 names only a failed `sync_data` as never retried, and §12.5 asks for a segment "`sync_all`'d", which B's is. So the meaning is not settled elsewhere, and this is not a follow-up. Replace "what the step moves acks nobody, and a reservation made after the stop is never written." by:
-
-> what the step moves acks nobody, and a reservation made after the stop is never written. The making of a segment is the exception, since every batch that lies in the segment waits for the same one: a making that ended in an error or a panic is never run again, neither by a thread that looked before the stop nor by one that waited while it ran, and also not before the stop is set, because a second `sync_all` may succeed over what the first one lost (§9.2 "Why the WAL path"). Such a thread returns the error and writes nothing into that segment.
-
-In the Changelog, "and a thread that looked before the stop may finish its one step." becomes "and a thread that looked before the stop may finish its one step, but never makes again a segment whose making failed."
-
-Each old text occurs once in e51f7b4f's file (`rework.py`). Card A-6c's branch already does this: `usable` reads `failed` under the lock that the making holds. The card's hashes and S-TAU's base hash change; the numstat stays `25 15`.
+**What stands.** What the verdicts 0af709d3 and 76ab1a2a found right. `git diff 76ab1a2a 1388dfae` changes four lines of `docs/S-STORE.md` and nothing else: §6.7 "Format", §12.4 "The stop", and two Changelog clauses. I did not judge the rest again.
 
 ## Gate run
-- **Extract** by the GATE-PROMPT procedure; scaffold id `f2426f789a65b7798a7f60ec70bdea971237111d`; no EXTRACT FAILED.
-- **Run**, once. A first request waited about 65 minutes for a `cargo` slot, never started and was withdrawn; the second waited in both slots with a run-once lock. `CPUWeight=10000`, 4 jobs, target `~/.cache/nv3-target/gate-S-SIGMA-2`:
-  `fresh-gate: commit e51f7b4ff0b8799fc3e100d82f0a37e1c1b973fe` / `fresh-gate: base f2426f789a65b7798a7f60ec70bdea971237111d` / `fresh-gate: checks passed (5217 files hashed in 3.18 s)` / `fresh-gate: 2 file(s) matched through their eol conversion` / `STEP test EXIT=0` / `STEP clippy EXIT=0` / `STEP fmt EXIT=0` / `STEP deny EXIT=0` / `STEP wasm32 EXIT=0` / `STEP relbuild EXIT=0` / `STEP core-paths-selftest EXIT=0` / `STEP enforcement-tests SKIPPED (no scripts/ or tools/ change)` / `STEP api-surface-selftest EXIT=0` / `STEP api-surface EXIT=0` / `GATE EXIT=0`. Literal last line: `GATE EXIT=0`, shell rc 0. stderr: `sh: 0: getcwd() failed: No such file or directory`.
+- **Extract** by the GATE-PROMPT procedure; scaffold id `caba5b8453a82cc3eb075ae6c18517274d4bf26b`; no EXTRACT FAILED.
+- **Run**, once, in the `prio` slot, `CPUWeight=10000`, 4 jobs, target `~/.cache/nv3-target/gate-S-SIGMA-3`, on a shared host:
+  `fresh-gate: commit 1388dfaec443330a922ec790e1027597c113bcfb` / `fresh-gate: base caba5b8453a82cc3eb075ae6c18517274d4bf26b` / `fresh-gate: checks passed (5217 files hashed in 6.12 s)` / `fresh-gate: 2 file(s) matched through their eol conversion` / `STEP test EXIT=0` / `STEP clippy EXIT=0` / `STEP fmt EXIT=0` / `STEP deny EXIT=0` / `STEP wasm32 EXIT=0` / `STEP relbuild EXIT=0` / `STEP core-paths-selftest EXIT=0` / `STEP enforcement-tests SKIPPED (no scripts/ or tools/ change)` / `STEP api-surface-selftest EXIT=0` / `STEP api-surface EXIT=0` / `GATE EXIT=0`. Literal last line: `GATE EXIT=0`, shell rc 0. stderr: `sh: 0: getcwd() failed: No such file or directory`.
 - **Host smoke:** none.
 
-## 1. The first gate's R1, "One sync at a time": true
-- **Any order of batches.** `written_end` is a contiguous prefix, so every record that ends at or below it is written. After the sync, all of `[durable_end, written_end)` is durable. A commit above it, written or not, needs a later sync, because the sync raises `durable_end` to nothing higher.
-- **A chunked transaction:** its `CommitMarker` is the record, and its chunks lie below it.
-- **`off` commits.** The sentence says what a sync covers, not what an ack waits for, so it does not touch their ack at `written_end`.
-- **An earlier boot's bytes.** `durable_end` starts at the walk's start and `written_end` at the valid end, so the first sync takes in every segment the walk accepted (I-BOOT-DURABLE).
+## 1. §12.4 "The stop"
+**The changed sentences are true, and close R1.** A segment has one making, "the same one" for every batch in it. If it ended in an error or a panic, a thread that looked before the stop, one that waited, and one that comes before the stop is set all return the error. So no batch of that segment is written, `written_end` cannot pass the segment's first LSN, and no `On` commit in it or behind it is acked.
+- **"in that boot"** is right. By §12.5 "Short segments" a later boot's writer makes a segment durable itself unless an accepted record shows it durable, so "never" alone would forbid what §12.5 asks. What it leaves open is older than this card: F10.
+- **§9.2.** Item 5 lets a write complete whose thread checked the mark before it was made; the exception only narrows that. "Why the WAL path" speaks of `sync_data`; the bullet extends its reason to `sync_all`. The list of poisoning failures already names a segment's creation, preallocation and directory sync.
+- **§12.2 and §12.6.** A hop's `SegmentEnd` lies in the old segment and its record in the new one. If the new one's making fails, the record is not written, and the walk ends at the hop. §12.6's terms are taken at reservation and do not depend on a making.
+- **A-6c as built** (tip 3dc9f375). `usable` makes a segment under the `handles` lock and reads `failed` first, so a waiter gets the error. `failed` covers every segment, not only the one that failed, and `syncable` reads it too. This is stricter than the text. An error that is no `Env` error leaves `failed` unset, but `ensure_segment` returns such an error only for its arguments, before any I/O.
+- **A making whose thread died.** With unwinding, a panic poisons `handles`, so every later `usable` and `syncable` fails, and `guarded` sets the stop. With aborting panics the process is gone. On wasm32 a trap leaves the lock held, and §9.2 item 6 stops the handle. I found no fourth case.
+- **A segment made ahead of its first batch.** A-6c never does this. The text covers it: the rule is about the segment's making, whoever ran it, and §9.2 makes its failure a poison.
+- **A walk-accepted segment** that this boot syncs while another thread makes it: this cannot happen in the store, since the boot checkpoint syncs those bytes before any append (§12.4 "After recovery").
 
-## 2. The first gate's R2, "The stop": true but for R1 above
-- **The looks** are A-6c's: `admit`, `write_ready` before each `write_at` with its `usable`, and `sync_ready` before each `sync_data`.
-- **A late write** can raise `written_end` only over bytes that were written, and a stopped writer acks nobody.
-- **A late sync** cannot follow a failed sync of the same file, since one sync runs at a time and a failed one stays the last.
-- **A late making of another segment** leaves what a crash during a making leaves. The walk ends there or before it.
-- **"A reservation made after the stop is never written"** holds: a write of it must look after it was reserved.
-- **§9.2 item 5** agrees. It lets a write complete whose thread checked the mark before it was made; the bullet says how far that step reaches, and a build that looks again after the making keeps both. For a making that another thread failed, item 5 says nothing, which is why R1 is needed.
+**The order that is left** (found by reading, not run). A making ends with a sync of `wal/`, which every segment shares:
+1. A looks, makes segment 2, and its `sync_all` returns. A has not synced `wal/` yet.
+2. C looks, makes segment 3, and its sync of `wal/` fails. The failure may have lost segment 2's entry as well. C has not set the stop yet.
+3. A syncs `wal/`. This succeeds over what C's sync lost, the premise the bullet itself states. A's making has ended without an error.
+4. A writes, syncs, reads the frontier with the stop still unset, and acks its `On` commit. Then C sets the stop.
+5. A power cut loses segment 2's entry. The walk ends cleanly at the hop, and the acked commit is gone without detection.
 
-## 3. The first gate's R3, F4 and F2: true
-- **Lengths and first LPID 0.** As A-5's ruling 2, on a read, a compare and a free alike. `u32::MAX` full pages is the bound, so the largest `index` is 2^32 − 2.
-- **The tail** is written as zero and not checked. A non-zero tail is therefore no malformed page in §3.1's sense.
-- **The entry's own leaf.** A compare and a free hold it and refuse it before the latch. A reader without the leaf's latch meets a wrong kind, so XX001 holds there too.
-- **First LPID 0 until the build sets it.** The cell is placed and set under one hold of the leaf's latch and of the shared gate, a split's new page included. No flip can fall between, and the leaf's epoch-`k` content was copied before the cell went in, so image `k` cannot hold the 0. The leaf is pinned and latched, so nothing evicts it. After an error or a panic the mark comes first, and every later latch acquisition checks it.
-- **Another page the thread holds.** A chain cannot name a MapLeaf, which has no LPID. It can name a chain page that the thread still holds, if a build latches the next page before it releases the last one: F7. It can also name a page that another thread holds while that thread waits for this leaf: F8.
+Every sentence of the bullet is obeyed: segment 2's making never failed, and segment 3's is not run again. §12.4 allows more than one batch in flight, and nothing says that makings run one at a time. With writers alone, step 2 needs most of a segment in flight, which R-1-memory's 16 MiB `W_buf` allows at `wal_seg_size` 8 MiB. Checkpoint step 6's recycling rename takes C's part with no such need: it syncs `wal/` too (§12.1), and the append position's segment may still be unmade.
+
+## 2. §6.7 "Format": true
+- A sound chain never names a page twice, so a page the thread still holds is always damage, and XX001 is right.
+- §5.4 lets a compare or a free hold two chain pages, so without the phrase a build that latches the next page before it releases the last could wait for itself. The phrase carries §5.3 "No recursive latch" to that case.
+- A chain page already released falls under the sentence before it: its `index`, or its kind once freed, disagrees, so the walk ends in XX001.
+- A page that another thread holds is F8, which stays open.
+
+## 3. The Changelog: true
+- "a compare or a free refuses a chain that names its entry's own leaf before it latches that page" is what "Format" says.
+- "but never makes again a segment whose making failed" is what "The stop" says.
 
 ## 4. Mechanics
-- Script sha256 `1e56bb10…3799`, base `0101639d…742b`, tip `d0032880…904f`: as the card says. On the base it printed `S-SIGMA: 28 edits applied`, and the result is byte-identical (`cmp`) to the tip's file. All 28 Old/New pairs of the card equal the script's `EDITS`.
+- Script sha256 `fde2e05b…eae2`, base `0101639d…742b`, tip `3cc0a1c2…58da`: as the card says. On the base it printed `S-SIGMA: 28 edits applied`, and the result is byte-identical (`cmp`) to the tip's file. All 28 Old/New pairs of the card equal the script's `EDITS`.
+- Numstat `25 15` for base to tip, `4 4` for the rework.
 - Acceptance lines 1 to 5 in the clean worktree: `1`; `1`; `numstat: ok`; `diff: the edits exactly`; `scope: ok`. Line 6 is the fresh gate.
-- The rework's own numstat is `6 6`. The Changelog says what the edits do, but for R1's words.
+- The scaffold moved from the merge base f2426f78 to caba5b84 in `nucleus-exec`, `nucleus-exec-testkit` and `verdicts/` only, so no spec text moved under the card.
 
 ## Follow-ups
-- **S-SIGMA-F7** (S-TAU; may ride with the rework). §6.7 "Format" refuses before the latch only a chain that names the entry's leaf. §5.4 lets a compare or a free hold two chain pages, and one that latches the next page while it holds the last would wait for itself where a `next` names that page. §5.3 "No recursive latch" already forbids this, and A-5-B and A-5-C hold one chain page at a time, so the meaning is not in doubt. After "the entry's own leaf" in the last sentence of "Format", add: "or a chain page the thread still holds latched".
-- **S-SIGMA-F8** (cards A-5-B and A-5-C, and the next S-STORE card). A-5-B's open point 4 found no cycle for a chain that names a live page of a tree. There is one: the chain names an inner page `P` above its own leaf `L`. A descent holds `P` and waits for `L`; the compare or free holds `L` and latches `P` to read its kind. Both wait for ever, and XX001 is never raised. Such a page has passed §3.3, so it takes an engine fault, not a device's, and this blocks nothing. Found by reading, not run. Rule it: a kind check that needs no blocking latch, or a stated residual in §5.3's "Why latching cannot deadlock".
+**Closed by the text:** S-SIGMA-F2 and S-SIGMA-F4 (rework 1), S-SIGMA-F7 (rework 2).
 
-NIT: the Changelog's "refused before that page is latched" is true of a compare and a free; a reader finds the wrong kind instead.
+**Still open, with rows:**
+- **S-SIGMA-F1** (card A-7d, or the spec card before it). How replay handles a superseding op on a chain-bearing entry, and that a compare which found a difference is not repeated.
+- **S-SIGMA-F3** (S-TAU). Register mutants for the new rules on Phase A rows.
+- **S-SIGMA-F5** (next plan card). PLAN §9's row A-6c names A-4c0 and I-WAL-TS-ORDER.
+- **S-SIGMA-F6** (S-TAU). `t_ack_prefix`, `t_wal_chain_crash` and `t_ckpt_sync_prefix` need an earlier batch, written and not yet synced, in batch 2's segment.
+- **S-SIGMA-F8** (S-TAU, cards A-5-B and A-5-C). A damaged chain that names an inner page above its own leaf can deadlock with a descent, before its kind is read.
+
+**New:**
+- **S-SIGMA-F9** (S-TAU; card A-7c obeys it). The order in point 1: a failed sync of `wal/` in one segment's making, or in step 6's recycling rename, can lose the entry of another segment whose own making then ends without an error. Proposed text, after "Such a thread returns the error and writes nothing into that segment.": "Every making, and every recycling rename (§12.1), syncs the one `wal/` directory, so they run one at a time, and once one has failed, none is begun in that boot, of that segment or of another." A-6c's `handles` lock and `failed` already do this for makings. A-7c must bring step 6's renames under the same rule.
+- **S-SIGMA-F10** (the next S-STORE card, to rule). Older than this card, and its "in that boot" keeps it: a process whose making failed stops, and the next boot, with no power cut between, finds the segment in the page cache at the valid end. By §12.5 it makes the segment durable itself, but its sync may succeed over what the first process's sync lost, as the bullet's own reason says. It then acks commits there, and a power cut can lose them, though not silently while the boot meta survives: its start segment is then missing (I-WAL-START, XX001). Either the boot removes such a segment, which holds no accepted record, and creates it afresh, or §12.5 states the residual.
+
+NIT: the Changelog's "Chains" clause names only the entry's own leaf, not the chain page still held.
+NIT: "Format" says a compare or a free refuses before the latch; a reader that latches the next chain page before it releases the last needs the same care, which §5.3 "No recursive latch" already asks.
