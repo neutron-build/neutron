@@ -9275,6 +9275,12 @@ fn t_insert_source() {
             "",
             "character varying(3)!(character varying(?column? text)) FROM ('x' text UNION NULL text)",
         ),
+        // A NULL of the column's length takes no node over it.
+        (
+            "INSERT INTO tv (v) SELECT NULL::varchar(3)",
+            "",
+            "NULL character varying(3)",
+        ),
         (
             "INSERT INTO tv (v) SELECT v FROM tv UNION SELECT v FROM tv",
             "",
@@ -9350,6 +9356,19 @@ fn t_insert_source() {
             }
         };
         assert_eq!(found, (params.to_owned(), expected.to_owned()), "{sql}");
+    }
+    // The SELECT whose list is assigned is of one level, the source's own or one put over it.
+    for source in ["SELECT 1", "(SELECT 1)", "SELECT 1 UNION SELECT 2"] {
+        let sql = format!("INSERT INTO t (c) {source}");
+        let statement = support::bind(&c, "postgres", DEFAULT_PATH, &sql).unwrap();
+        let mut body = &statement.query.as_ref().unwrap().body;
+        while let nucleus_sql::SetExpr::Query(query) = body {
+            body = &query.body;
+        }
+        let nucleus_sql::SetExpr::Select(select) = body else {
+            panic!("{sql}: no SELECT");
+        };
+        assert_eq!(select.level, 1, "{sql}");
     }
     // The statement's own level is the innermost one again after its source: an aggregate
     // of RETURNING's level is found in RETURNING.
@@ -9508,6 +9527,31 @@ fn t_array_operands() {
             "42703 column \"zz\" does not exist",
         ),
         ("SELECT ARRAY[ARRAY[]]", "0A000 not supported yet: ARRAY[]"),
+        // PG17's grammar has rows in brackets alone beside each other, or expressions.
+        (
+            "SELECT ARRAY[[1], ARRAY[2]]",
+            "42601 syntax error at or near \"ARRAY\"",
+        ),
+        (
+            "SELECT ARRAY[ARRAY[1], [2]]",
+            "42601 syntax error at or near \"[\"",
+        ),
+        (
+            "SELECT ARRAY[1, [2]]::int4[]",
+            "42601 syntax error at or near \"[\"",
+        ),
+        (
+            "SELECT ARRAY[[1], (ARRAY[2])]",
+            "42601 syntax error at or near \"(\"",
+        ),
+        (
+            "SELECT ARRAY[[1], NULL]",
+            "42601 syntax error at or near \"NULL\"",
+        ),
+        (
+            "SELECT ARRAY[[ARRAY[1]], [ARRAY[2]]]",
+            "integer[][integer[][integer[]['1' integer]], integer[][integer[]['2' integer]]]",
+        ),
         // Through a set operation the literal is read as the array type (C-2n-F1).
         (
             "SELECT ARRAY[1] UNION SELECT '{1,2}'",

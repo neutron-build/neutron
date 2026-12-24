@@ -1082,6 +1082,19 @@ impl Binder<'_> {
         if elements.is_empty() {
             return Err(not_supported("ARRAY[]"));
         }
+        // PG17's grammar lists rows in brackets alone, `[1]` with no ARRAY, or expressions
+        // alone (`array_expr`; card C-2y, D-5).
+        let row = |element: &AExpr| matches!(element, AExpr::Array(array) if !array.named);
+        let rows = elements.first().is_some_and(row);
+        if let Some(other) = elements.iter().find(|element| row(element) != rows) {
+            return Err(match other {
+                AExpr::Array(array) if array.named => near("ARRAY"),
+                AExpr::Nested(_) | AExpr::Subquery(_) => near("("),
+                AExpr::Value(value) => near(&value.to_string()),
+                _ if rows => near(","),
+                _ => near("["),
+            });
+        }
         let mut nested = false;
         let mut bound = Vec::with_capacity(elements.len());
         for element in elements {
