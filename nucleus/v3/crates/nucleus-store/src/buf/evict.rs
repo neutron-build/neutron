@@ -133,7 +133,7 @@ use super::imagelist::{ImageKey, InFlight};
 use super::key::PageKey;
 use super::pool::{HookPoint, Pool};
 use super::sync::{Primitives, StdPrimitives};
-use super::wb::{Hold, NO_FRAME};
+use super::wb::Hold;
 use crate::meta::Ref;
 use crate::page;
 use crate::poison::Context;
@@ -412,7 +412,7 @@ impl<H: File, P: Primitives> Pool<H, P> {
                 let p = self.pin_frame_internal(f, key)?;
                 drop(v);
                 self.fire_wb(HookPoint::MapLeafRefSetting, key, f);
-                let parked = |at: PageKey| self.fire_wb(HookPoint::MapLatchParked, at, NO_FRAME);
+                let parked = |point: HookPoint, at: PageKey| self.map_seam(point, at);
                 let latching = || self.fire_wb(HookPoint::MapLeafRefLatching, key, f);
                 let wb = self.writeback()?;
                 // The ref is set, and in the same hold of the MapInner's
