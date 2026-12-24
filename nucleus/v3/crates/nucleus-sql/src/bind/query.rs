@@ -20,7 +20,7 @@
 //! operation's chain is bound from its leftmost operand by iteration and kept
 //! flat (B6), and so is the expression of a merged column.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 
 use sqlparser::ast::{
     Distinct, Expr as AExpr, GroupByExpr, Ident, JoinConstraint, LockClause, LockType, OrderByExpr,
@@ -39,9 +39,9 @@ use crate::catalog::{PgType, RelationKind};
 use crate::error::BindError;
 use crate::statement::{
     BoundQuery, BoundSelect, BoundValues, CastHead, CastMethod, Clause, CoercionContext, Expr,
-    FromItem, GroupKey, Head, Held, Join, JoinKind, LockMark, LockMode, NonBlock, Numbered,
-    OrderKey, OutputColumn, RowLock, Rte, RteColumn, RteKind, SelectItem as BoundItem, SetExpr,
-    SetOp, SortKey, UsingColumn, UsingCopy,
+    FromItem, GroupKey, Head, Join, JoinKind, LockMark, LockMode, NonBlock, Numbered, OrderKey,
+    OutputColumn, RowLock, Rte, RteColumn, RteKind, SelectItem as BoundItem, SetExpr, SetOp,
+    SortKey, UsingColumn, UsingCopy,
 };
 use crate::types;
 
@@ -545,6 +545,10 @@ impl Binder<'_> {
             for lock in &held.locks {
                 self.bind_lock(&body, lock, &mut bound.locks)?;
             }
+        }
+        // The last step, as in PG17's `transformSelectStmt` (card C-2v).
+        if let SetExpr::Select(select) = &body {
+            self.check_grouping(select, &order_by)?;
         }
         // Each query's body is the query in its parentheses.
         let mut nested: Option<BoundQuery> = None;
@@ -1105,7 +1109,7 @@ impl Binder<'_> {
                     // checked before the next is bound (card C-2m, D-5); a
                     // whole body's is, once its query is bound.
                     if !steps.is_empty() {
-                        check_target_list(&bound, &[], &self.rte)?;
+                        self.check_operand(&bound)?;
                     }
                     break bound;
                 }
@@ -1138,7 +1142,7 @@ impl Binder<'_> {
                 }
             };
             let mut right = self.bind_set_leaf(right, None)?;
-            check_target_list(&right, &[], &self.rte)?;
+            self.check_operand(&right)?;
             let left_types: Vec<PgType> = set_outputs(&first).iter().map(|o| o.r#type).collect();
             let right_types: Vec<PgType> = set_outputs(&right).iter().map(|o| o.r#type).collect();
             if left_types.len() != right_types.len() {
@@ -1146,25 +1150,20 @@ impl Binder<'_> {
                     operator_name(op).to_owned(),
                 ));
             }
-            let mut common = Vec::with_capacity(left_types.len());
-            for (l, r) in left_types.iter().zip(right_types.iter()) {
-                common.push(common_type(self, &[*l, *r], operator_name(op))?);
-            }
-            // Every operand so far takes the common type.
+            // Column by column, the common type and then every operand's coercion to it, so
+            // that a column's fault comes before the next one's (PG17
+            // `transformSetOperationTree`; card C-2v).
             let failure = |_: usize| Failure::Common(operator_name(op).to_owned());
-            coerce_set_outputs(self, &mut first, &common, &failure)?;
-            for step in &mut rest {
-                let mut right = std::mem::replace(
-                    step.right.as_mut(),
-                    SetExpr::Values(BoundValues {
-                        rows: Vec::new(),
-                        outputs: Vec::new(),
-                    }),
-                );
-                coerce_set_outputs(self, &mut right, &common, &failure)?;
-                *step.right = right;
+            let mut common = Vec::with_capacity(left_types.len());
+            for (at, (l, r)) in left_types.iter().zip(right_types.iter()).enumerate() {
+                let ty = common_type(self, &[*l, *r], operator_name(op))?;
+                coerce_set_outputs(self, &mut first, at, &[ty], &failure)?;
+                for step in &mut rest {
+                    coerce_set_outputs(self, &mut step.right, at, &[ty], &failure)?;
+                }
+                coerce_set_outputs(self, &mut right, at, &[ty], &failure)?;
+                common.push(ty);
             }
-            coerce_set_outputs(self, &mut right, &common, &failure)?;
             rest.push(SetOp {
                 operator,
                 all,
@@ -1179,6 +1178,15 @@ impl Binder<'_> {
             first: Box::new(first),
             rest,
         })
+    }
+
+    /// The end of an operand of a set operation, a query of its own: the grouping check of
+    /// a bare SELECT (card C-2v; one in parentheses had its own) and its target list.
+    fn check_operand(&mut self, operand: &SetExpr) -> Result<(), BindError> {
+        if let SetExpr::Select(select) = operand {
+            self.check_grouping(select, &[])?;
+        }
+        check_target_list(operand, &[], &self.rte)
     }
 
     /// Bind a body that is not a set operation.
@@ -1413,57 +1421,6 @@ impl Binder<'_> {
                 }
             }
             self.resolve_items(&mut select_list, &mut outputs)?;
-        }
-        // §2.6: a level is grouped by GROUP BY, HAVING or an aggregate of its
-        // own, the select list's, HAVING's or ORDER BY's; ORDER BY is bound
-        // by now, so an aggregate it brings is seen. In a grouped level, a
-        // column of the level outside every aggregate is ungrouped.
-        let grouped = !group_by.is_empty() || having.is_some() || self.levels[level].has_aggregate;
-        if grouped {
-            // The group keys' expressions: a select item's is the item's own.
-            // They borrow these two lists, never the binder's own state.
-            let keys: Vec<&Expr> = group_by
-                .iter()
-                .filter_map(|key| match key {
-                    GroupKey::SelectItem { item, .. } => {
-                        select_list.get(*item).map(|entry| &entry.expr)
-                    }
-                    GroupKey::Expr(expr) => Some(expr),
-                })
-                .collect();
-            for (item, entry) in select_list.iter().enumerate() {
-                // A select item a group key refers to is that key: equal to
-                // it by identity, so nothing in it is ungrouped, and it is
-                // not walked against it (card C-2l: the walk compared two
-                // deep copies, the whole level below, at every grouped level).
-                let is_key = group_by
-                    .iter()
-                    .any(|key| matches!(key, GroupKey::SelectItem { item: at, .. } if *at == item));
-                if !is_key {
-                    self.check_ungrouped(&entry.expr, level, &keys, &group_columns)?;
-                }
-            }
-            if let Some(having) = &having {
-                self.check_ungrouped(having, level, &keys, &group_columns)?;
-            }
-            for key in &order_by {
-                let expr = match &key.key {
-                    OrderKey::Expr(expr) => expr,
-                    // A reference is its select item (card C-2m), which is
-                    // the group key itself when a key refers to it too, as in
-                    // the select list above.
-                    OrderKey::SelectItem { item, .. } => {
-                        let is_key = group_by.iter().any(
-                            |key| matches!(key, GroupKey::SelectItem { item: at, .. } if at == item),
-                        );
-                        match select_list.get(*item) {
-                            Some(entry) if !is_key => &entry.expr,
-                            _ => continue,
-                        }
-                    }
-                };
-                self.check_ungrouped(expr, level, &keys, &group_columns)?;
-            }
         }
         let has_aggregate = self.levels[level].has_aggregate;
         // The joins go into the statement; what a name can reach stays in the level,
@@ -2204,35 +2161,6 @@ impl Binder<'_> {
                 self.merges.get(merged).and_then(|merged| merged.plain)
             }
         }
-    }
-
-    /// Whether the entry `rte` is a join's: a column reference of it is a
-    /// reference to a merged column of the join (card C-2k, D-1).
-    fn is_join(&self, rte: usize) -> bool {
-        self.rte
-            .get(rte)
-            .is_some_and(|entry| matches!(entry.kind, RteKind::Join { .. }))
-    }
-
-    /// The merged column of the join entry `join` named `name`, by its index
-    /// in `merges`: a join's merged columns are the first of its entry's
-    /// columns, in the order of its `using` list, and follow one another in
-    /// `merges` from where [`Binder::merge_start`] says. `None` when the entry
-    /// is no join, or has no merged column of that name. By index and never by
-    /// a scan of `merges`: a read of the merged column of a long chain would
-    /// otherwise cost the square of the chain's length (verdict C-2k, R1).
-    fn merged_of(&self, join: usize, name: &str) -> Option<usize> {
-        let start = self.merge_start.get(join).copied().flatten()?;
-        let entry = self.rte.get(join)?;
-        let RteKind::Join { using, .. } = &entry.kind else {
-            return None;
-        };
-        let ordinal = entry
-            .columns
-            .iter()
-            .position(|column| column.name == name)?;
-        let index = start.checked_add(ordinal)?;
-        (ordinal < using.len() && index < self.merges.len()).then_some(index)
     }
 
     /// Where an item's column lives when it is a column of one entry (§2.4):
@@ -3053,394 +2981,6 @@ impl Binder<'_> {
             entry.level,
         ))
     }
-
-    /// §2.6's grouping check of one expression of a grouped level: a column
-    /// of the level outside every aggregate of it must be a grouping column
-    /// or lie inside an expression equal to a GROUP BY expression. `keys` are
-    /// the group keys' expressions, a select item's being that item's own
-    /// expression; the select item a key refers to is not checked, and every
-    /// other expression is compared with each key by [`Binder::is_grouped`].
-    /// For it a reference to a join's merged column (card C-2k, D-1) is its
-    /// expansion, the expression that merged column reads, as PG17 flattens a
-    /// join variable before it compares (verdict C-2k, R1): an expression is a
-    /// GROUP BY expression when the two are the same with a reference on
-    /// either side read so ([`Binder::grouped_same`]), and a reference met
-    /// outside any grouping expression is walked on through, node by node as
-    /// its expansion would be ([`Binder::expansion_parts`]). DISTINCT equates
-    /// nothing: it keeps [`Expr::same_as`] (verdict C-2k, R1). The walk is
-    /// left to right (verdict C-2k, R5), so the column first found ungrouped
-    /// is the leftmost the expression would have named. A later use of an
-    /// operand ([`Head::Operand`]) is the operand again: where its first use
-    /// was not walked, a grouping expression holding it, it is walked at the
-    /// later one, once (card C-2m). The FROM subqueries of the subqueries it meets
-    /// are walked too, after the expression (card C-2s, D-5).
-    fn check_ungrouped(
-        &mut self,
-        expr: &Expr,
-        level: usize,
-        keys: &[&Expr],
-        group_columns: &[(usize, u16)],
-    ) -> Result<(), BindError> {
-        // What is met next: a node of the expression under check, or a node of
-        // the expansion of a reference, which the stack holds as the expansion
-        // it came from is gone.
-        enum Task<'a> {
-            /// A node, and the node above it that holds the operand of a later
-            /// use at or below it (card C-2m).
-            Node(&'a Expr, Held<'a>),
-            Part(Box<Expr>),
-        }
-        // The operands held once and used again that the walk has met, by
-        // address: the expression is borrowed, so no node of it moves.
-        let mut met: HashSet<*const Expr> = HashSet::new();
-        // A column of this level outside a grouping column: 42803, named
-        // `relation.column`. An entry that is a join is a reference to its
-        // merged column, which names no column of its own and is not met here.
-        let ungrouped = |entry: &crate::statement::Rte,
-                         column: (usize, u16),
-                         name: &str|
-         -> Option<BindError> {
-            (entry.level == level && !group_columns.contains(&column)).then(|| {
-                BindError::Ungrouped(format!(
-                    "{}.{name}",
-                    entry.exposed.clone().unwrap_or_default()
-                ))
-            })
-        };
-        let mut entries = Vec::new();
-        let mut stack = vec![Task::Node(expr, Held::default())];
-        while let Some(task) = stack.pop() {
-            let (node, holder) = match &task {
-                Task::Node(node, holder) => (*node, *holder),
-                Task::Part(part) => (part.as_ref(), Held::default()),
-            };
-            if let Task::Node(node, _) = &task {
-                met.insert(std::ptr::from_ref(*node));
-            }
-            if self.is_grouped(node, holder, keys, level)? {
-                continue;
-            }
-            // A later use of an operand (card C-2m): the operand is walked
-            // here only when its first use, which comes before, was not. So
-            // each operand is walked once, whatever nests in it.
-            if let Task::Node(node, holder) = &task
-                && let Some(operand) = node.operand_read(*holder)
-            {
-                if !met.contains(&std::ptr::from_ref(operand)) {
-                    stack.push(Task::Node(operand, Held::default()));
-                }
-                continue;
-            }
-            if let Head::Func(head) = &node.head
-                && head.aggregate
-                && head.level == level
-            {
-                continue;
-            }
-            if let Head::Column {
-                rte,
-                attno,
-                name,
-                clause,
-                ..
-            } = &node.head
-            {
-                if self.is_join(*rte) {
-                    // A reference that is no grouping expression: on through
-                    // the parts of its expansion.
-                    let parts = self.expansion_parts(*rte, name, *clause)?;
-                    // The stack is LIFO: the first part met is pushed last.
-                    stack.extend(
-                        parts
-                            .into_iter()
-                            .rev()
-                            .map(|part| Task::Part(Box::new(part))),
-                    );
-                    continue;
-                }
-                if let Some(entry) = self.rte.get(*rte)
-                    && let Some(error) = ungrouped(entry, (*rte, *attno), name)
-                {
-                    return Err(error);
-                }
-            }
-            match &task {
-                // Left to right (verdict C-2k, R5), as PG17's walker reads an
-                // expression: the subqueries after the expression's own
-                // arguments, each in order. The stack is LIFO, so what is met
-                // first is pushed last.
-                Task::Node(node, holder) => {
-                    let below = holder.below(node);
-                    for subquery in &node.subqueries {
-                        crate::statement::push_from_entries(&subquery.query, &mut entries);
-                    }
-                    for subquery in node.subqueries.iter().rev() {
-                        let mut roots = Vec::new();
-                        crate::statement::push_query_roots(&subquery.query, &mut roots);
-                        stack.extend(
-                            roots
-                                .into_iter()
-                                .rev()
-                                .map(|root| Task::Node(root, Held::default())),
-                        );
-                    }
-                    for (at, arg) in node.args.iter().enumerate().rev() {
-                        stack.push(Task::Node(arg, below.of_argument(at)));
-                    }
-                }
-                // A part of an expansion has no subquery, and its arguments
-                // are met as parts in turn.
-                Task::Part(part) => {
-                    for arg in part.args.iter().rev() {
-                        stack.push(Task::Part(Box::new(arg.clone())));
-                    }
-                }
-            }
-        }
-        // The FROM subqueries of the subqueries met are entries of the range table: the
-        // walk goes on into each, taken out of the table for as long, since the check
-        // needs the binder. Only a subquery in an expression of one recurses, so the
-        // nesting of queries bounds the recursion.
-        while let Some(at) = entries.pop() {
-            match self.rte.get_mut(at).map(|entry| &mut entry.kind) {
-                Some(RteKind::Join { left, right, .. }) => entries.extend([*left, *right]),
-                Some(RteKind::Subquery { query }) => {
-                    let query = std::mem::replace(query, Box::new(empty_query()));
-                    let mut roots = Vec::new();
-                    crate::statement::push_query_roots(&query, &mut roots);
-                    crate::statement::push_from_entries(&query, &mut entries);
-                    let checked = roots.into_iter().try_for_each(|root| {
-                        self.check_ungrouped(root, level, keys, group_columns)
-                    });
-                    // Back in its place before the refusal, if any, is returned.
-                    if let Some(RteKind::Subquery { query: place }) =
-                        self.rte.get_mut(at).map(|entry| &mut entry.kind)
-                    {
-                        *place = query;
-                    }
-                    checked?;
-                }
-                _ => {}
-            }
-        }
-        Ok(())
-    }
-
-    /// Whether `node` is a GROUP BY expression for the grouping check
-    /// (§2.6): the same expression as one of `keys`, the group keys'
-    /// expressions, a reference to a join's merged column on either side
-    /// read as its expansion ([`Binder::grouped_same`]; verdict C-2k, R1).
-    /// `holder` is the node above `node` that holds the operand of a later
-    /// use in it (card C-2m); a key is whole and needs none.
-    fn is_grouped(
-        &mut self,
-        node: &Expr,
-        holder: Held<'_>,
-        keys: &[&Expr],
-        level: usize,
-    ) -> Result<bool, BindError> {
-        for key in keys {
-            if self.grouped_same(node, holder, key, level)? {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
-    /// Whether two expressions are the same expression for the grouping
-    /// check (§2.6; verdict C-2k, R1): the same as [`Expr::same_as`] takes
-    /// them, node by node, with one difference. Where the two nodes differ
-    /// and one is a reference to a join's merged column, that reference is
-    /// read as its expansion, the expression the merged column reads
-    /// ([`Binder::expansion_of`]); a nested reference in it again, until the
-    /// two agree or neither side has a reference left to read. That is the
-    /// comparison PG17 makes once `flatten_join_alias_vars` has replaced its
-    /// join variables, and what the binder's by-value expansion of a merged
-    /// column gave before the reference (card C-2k, D-1): `GROUP BY a` over a
-    /// FULL join groups `COALESCE(t.a, u.a)` and not `t.a` alone. By iteration
-    /// over a stack of pairs (B6): an expansion is held by its pair while it
-    /// is compared, and is shallow, a node over leaves. A later use of an
-    /// operand is read as the operand, as [`Expr::same_as`] reads it, through
-    /// the node that holds it: `a_holder` for `a`, and below it the last one
-    /// the pair met (card C-2m). Two subqueries are compared as `Expr::same_node`
-    /// compares them (card C-2s, D-9), a reference inside one as it stands (C-2k-F7).
-    fn grouped_same(
-        &mut self,
-        a: &Expr,
-        a_holder: Held<'_>,
-        b: &Expr,
-        level: usize,
-    ) -> Result<bool, BindError> {
-        /// One side of a pair: a node of an expression of the statement, or a
-        /// node of an expansion, which the pair holds.
-        enum Side<'a> {
-            Ref(&'a Expr),
-            Held(Box<Expr>),
-        }
-        impl<'a> Side<'a> {
-            /// The node.
-            fn node(&self) -> &Expr {
-                match self {
-                    Side::Ref(node) => node,
-                    Side::Held(node) => node,
-                }
-            }
-
-            /// The node's children as sides, in order: a node of the
-            /// statement's are its, borrowed; a part of an expansion's are
-            /// held, as their parent is.
-            fn children(&self) -> Vec<Side<'a>> {
-                match self {
-                    Side::Ref(node) => node.args.iter().map(Side::Ref).collect(),
-                    Side::Held(node) => node
-                        .args
-                        .iter()
-                        .map(|child| Side::Held(Box::new(child.clone())))
-                        .collect(),
-                }
-            }
-
-            /// The node that holds the operand of a later use below this
-            /// side: the node itself when it is one, else `above`. A part of
-            /// an expansion holds none and has no such use in it (card C-2m).
-            fn holder(&self, above: Held<'a>) -> Held<'a> {
-                match self {
-                    Side::Ref(node) => above.below(node),
-                    Side::Held(_) => above,
-                }
-            }
-        }
-        // The holders are a pair the walk met, as in `Expr::same_as`: two
-        // later uses of one type are the same node, their operands compared
-        // as the first uses.
-        let mut stack = vec![(Side::Ref(a), Side::Ref(b), a_holder, Held::default())];
-        while let Some((x, y, x_holder, y_holder)) = stack.pop() {
-            if x.node().same_node(y.node(), &self.rte, level) {
-                // The children pair off, left to right: the first pair met is
-                // pushed last.
-                let (x_holder, y_holder) = (x.holder(x_holder), y.holder(y_holder));
-                let children = x.children().into_iter().zip(y.children());
-                for (at, (x, y)) in children.collect::<Vec<_>>().into_iter().enumerate().rev() {
-                    stack.push((x, y, x_holder.of_argument(at), y_holder.of_argument(at)));
-                }
-                continue;
-            }
-            // A later use of an operand is read as the operand (card C-2m).
-            if let Some(operand) = x.node().operand_read(x_holder) {
-                stack.push((Side::Ref(operand), y, x_holder, y_holder));
-                continue;
-            }
-            if let Some(operand) = y.node().operand_read(y_holder) {
-                stack.push((x, Side::Ref(operand), x_holder, y_holder));
-                continue;
-            }
-            // They differ: a reference is read as its expansion. What each
-            // side is was read off it into values of its own, so that the
-            // sides move into their new pairs here.
-            let x_reference = self.reference_of(x.node());
-            let y_reference = self.reference_of(y.node());
-            if let Some((join, name, clause)) = x_reference
-                && let Some(expansion) = self.expansion_of(join, &name, clause)?
-            {
-                stack.push((Side::Held(Box::new(expansion)), y, x_holder, y_holder));
-                continue;
-            }
-            if let Some((join, name, clause)) = y_reference
-                && let Some(expansion) = self.expansion_of(join, &name, clause)?
-            {
-                stack.push((x, Side::Held(Box::new(expansion)), x_holder, y_holder));
-                continue;
-            }
-            return Ok(false);
-        }
-        Ok(true)
-    }
-
-    /// Where `node` is a reference to a join's merged column (card C-2k,
-    /// D-1): the join's entry, the common column's name and the clause the
-    /// reference was bound in; `None` for every other node.
-    fn reference_of(&self, node: &Expr) -> Option<(usize, String, Clause)> {
-        let Head::Column {
-            rte, name, clause, ..
-        } = &node.head
-        else {
-            return None;
-        };
-        self.is_join(*rte).then(|| (*rte, name.clone(), *clause))
-    }
-
-    /// The expansion of the merged column `name` of the join entry `join`, as
-    /// a reference bound in `clause` reads it: the expression that merged
-    /// column reads, as a read of the column builds it
-    /// ([`Binder::column_expr`]), with the merged columns it is read through
-    /// unconverted passed ([`Binder::unconverted`]), which add no node: what
-    /// is left is a node of the expansion the binder built by value before
-    /// the reference. `None` when the entry has no merged column of that name.
-    fn expansion_of(
-        &mut self,
-        join: usize,
-        name: &str,
-        clause: Clause,
-    ) -> Result<Option<Expr>, BindError> {
-        let Some(merged) = self.merged_of(join, name) else {
-            return Ok(None);
-        };
-        let merged = self.unconverted(merged);
-        self.column_expr(&ColumnSource::Merged { merged }, clause)
-            .map(Some)
-    }
-
-    /// The merged column a reference to the merged column `merged` reads
-    /// once the ones it is read through unconverted are passed: a merged
-    /// column whose copy is another join's merged column of its own type is
-    /// that column, as the expression of the one is the bare reference to the
-    /// other ([`Binder::column_expr`]). A copy of another type is adjusted,
-    /// a node of its own, and ends the chain, as a COALESCE does. Read in
-    /// `merges` alone, with no expression built, so that a chain of joins
-    /// costs its length and not a node a step (verdict C-2k, R1; its cost
-    /// note). By iteration (B6).
-    fn unconverted(&self, merged: usize) -> usize {
-        let mut merged = merged;
-        while let Some(column) = self.merges.get(merged) {
-            let copy = match column.read {
-                MergedRead::Left => column.left,
-                MergedRead::Right => column.right,
-                MergedRead::Coalesce => break,
-            };
-            let ColumnSource::Merged { merged: inner } = copy else {
-                break;
-            };
-            match self.merges.get(inner) {
-                Some(inner_column) if inner_column.ty == column.ty => merged = inner,
-                _ => break,
-            }
-        }
-        merged
-    }
-
-    /// The parts of the expansion of a reference to the merged column `name`
-    /// of the join entry `join`, for the grouping check: the expansion is
-    /// [`Binder::expansion_of`]'s. Its root was met as the reference itself,
-    /// in [`Binder::grouped_same`]; what is below it is given in order, left
-    /// to right: the root's arguments, each a leaf or a node over a leaf,
-    /// whose own arguments the check meets in turn. A leaf is a plain column
-    /// or a nested reference, which the check meets as a reference again.
-    fn expansion_parts(
-        &mut self,
-        join: usize,
-        name: &str,
-        clause: Clause,
-    ) -> Result<Vec<Expr>, BindError> {
-        let Some(expansion) = self.expansion_of(join, name, clause)? else {
-            return Ok(Vec::new());
-        };
-        if expansion.args.is_empty() {
-            // No node below the root: the root is met as what it is.
-            return Ok(vec![expansion]);
-        }
-        let (_, _, _, args, _) = expansion.into_parts();
-        Ok(args)
-    }
 }
 
 /// A wildcard's extra options (§4 refuses them).
@@ -3502,47 +3042,52 @@ impl Item {
     }
 }
 
-/// Coerce a body's output expressions to the given types, a set operation's
-/// common types. `failure` answers for the output column at an index.
+/// Coerce a body's output expressions, from the column at `from` on, to the given types, a
+/// set operation's common types. `failure` answers for the output column at an index.
 pub(crate) fn coerce_set_outputs(
     b: &mut Binder<'_>,
     body: &mut SetExpr,
+    from: usize,
     types_in: &[PgType],
     failure: &dyn Fn(usize) -> Failure,
 ) -> Result<(), BindError> {
+    let mut one = |expr: &mut Expr, at: usize, ty: PgType| -> Result<(), BindError> {
+        let moved = std::mem::replace(expr, Expr::placeholder());
+        *expr = coerce::coerce(b, moved, ty, Context::Implicit, &failure(at))?;
+        Ok(())
+    };
     match body {
         SetExpr::Select(select) => {
-            for (at, (item, ty)) in select.select_list.iter_mut().zip(types_in).enumerate() {
-                let moved = std::mem::replace(&mut item.expr, Expr::placeholder());
-                item.expr = coerce::coerce(b, moved, *ty, Context::Implicit, &failure(at))?;
+            let items = select.select_list.iter_mut().enumerate().skip(from);
+            for ((at, item), ty) in items.zip(types_in) {
+                one(&mut item.expr, at, *ty)?;
             }
-            set_output_types(&mut select.outputs, types_in);
+            set_output_types(&mut select.outputs, from, types_in);
         }
         SetExpr::Values(values) => {
             for row in &mut values.rows {
-                for (at, (expr, ty)) in row.iter_mut().zip(types_in).enumerate() {
-                    let moved = std::mem::replace(expr, Expr::placeholder());
-                    *expr = coerce::coerce(b, moved, *ty, Context::Implicit, &failure(at))?;
+                for ((at, expr), ty) in row.iter_mut().enumerate().skip(from).zip(types_in) {
+                    one(expr, at, *ty)?;
                 }
             }
-            set_output_types(&mut values.outputs, types_in);
+            set_output_types(&mut values.outputs, from, types_in);
         }
         SetExpr::Query(query) => {
-            coerce_set_outputs(b, &mut query.body, types_in, failure)?;
-            set_output_types(&mut query.outputs, types_in);
+            coerce_set_outputs(b, &mut query.body, from, types_in, failure)?;
+            set_output_types(&mut query.outputs, from, types_in);
         }
         SetExpr::SetOperation { first, rest } => {
-            coerce_set_outputs(b, first, types_in, failure)?;
+            coerce_set_outputs(b, first, from, types_in, failure)?;
             for step in rest {
-                coerce_set_outputs(b, &mut step.right, types_in, failure)?;
+                coerce_set_outputs(b, &mut step.right, from, types_in, failure)?;
             }
         }
     }
     Ok(())
 }
 
-fn set_output_types(outputs: &mut [OutputColumn], types_in: &[PgType]) {
-    for (output, ty) in outputs.iter_mut().zip(types_in) {
+fn set_output_types(outputs: &mut [OutputColumn], from: usize, types_in: &[PgType]) {
+    for (output, ty) in outputs.iter_mut().skip(from).zip(types_in) {
         output.r#type = *ty;
     }
 }
@@ -3630,7 +3175,7 @@ fn coerce_body_to_columns(
             let failure = |at: usize| {
                 Failure::Column(targets.get(at).map_or("", |(_, name)| name).to_owned())
             };
-            coerce_set_outputs(b, body, &types, &failure)?;
+            coerce_set_outputs(b, body, 0, &types, &failure)?;
         }
     }
     // (3) A column of another source typmod than its target's: each typed NULL

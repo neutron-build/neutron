@@ -21,6 +21,7 @@ pub mod coerce;
 pub mod common;
 pub mod dml;
 pub mod expr;
+pub mod group;
 pub mod name;
 pub mod query;
 pub mod resolve;
@@ -786,7 +787,7 @@ impl<'a> Binder<'a> {
 }
 
 /// One part of a finished statement that [`untyped_use`] has still to visit.
-enum Part<'a> {
+pub(crate) enum Part<'a> {
     /// An expression.
     Expr(&'a Expr),
     /// A query: a FROM subquery's, an expression's or an INSERT's source.
@@ -886,7 +887,11 @@ fn statement_parts(statement: &BoundStatement) -> Vec<Part<'_>> {
 
 /// The parts of a query, in [`untyped_use`]'s order. A parenthesized query is
 /// the query it holds, whose clauses the ones written over it join.
-fn query_parts<'a>(query: &'a BoundQuery, range_table: &'a [Rte], parts: &mut Vec<Part<'a>>) {
+pub(crate) fn query_parts<'a>(
+    query: &'a BoundQuery,
+    range_table: &'a [Rte],
+    parts: &mut Vec<Part<'a>>,
+) {
     let mut clauses = vec![query];
     let mut body = &query.body;
     while let SetExpr::Query(inner) = body {
@@ -897,7 +902,7 @@ fn query_parts<'a>(query: &'a BoundQuery, range_table: &'a [Rte], parts: &mut Ve
 }
 
 /// The parts of a body with the clauses of the queries it is the body of.
-fn body_parts<'a>(
+pub(crate) fn body_parts<'a>(
     body: &'a SetExpr,
     clauses: &[&'a BoundQuery],
     range_table: &'a [Rte],

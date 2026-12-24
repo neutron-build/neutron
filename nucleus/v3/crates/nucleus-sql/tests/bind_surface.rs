@@ -5981,21 +5981,30 @@ fn t_aggregate_level() {
         let error = support::bind(&c, "postgres", DEFAULT_PATH, sql).unwrap_err();
         assert_eq!(support::parts(&error).0, code, "{sql}");
     }
-    // The same refusal with 17.11's other words (C-2k-F7): the SQLSTATE alone is held.
-    for sql in [
-        "SELECT count(*), (SELECT 1 FROM (SELECT t.b) s) FROM t",
-        "SELECT count(*), (SELECT 1 FROM u JOIN (SELECT t.b) s ON true) FROM t",
-        "SELECT count(*), (SELECT 1 FROM (VALUES (t.b)) s) FROM t",
-        "SELECT count(*), (SELECT 1 FROM u UNION SELECT 1 FROM (SELECT t.b) s) FROM t",
-        "SELECT count(*), (SELECT 1 FROM ((SELECT 1 FROM (SELECT t.b) s) LIMIT 1) r) FROM t",
-        "SELECT count(*), (SELECT 1 FROM (SELECT 1 FROM u WHERE EXISTS (SELECT 1 FROM (SELECT t.b) s)) r) FROM t",
-        "SELECT count(*) FROM t HAVING EXISTS (SELECT 1 FROM (SELECT t.b) s)",
-        "SELECT count(*) FROM t ORDER BY (SELECT 1 FROM (SELECT t.b) s)",
-        "SELECT (SELECT 1 FROM (VALUES (sum(t.a) + t.a)) s) FROM t",
-    ] {
-        let error = support::bind(&c, "postgres", DEFAULT_PATH, sql).unwrap_err();
-        assert_eq!(support::parts(&error).0, "42803", "{sql}");
-    }
+    // The same refusal with 17.11's other words (card C-2v; C-2k-F7).
+    let outer = |column: &str| {
+        let message = format!("subquery uses ungrouped column \"{column}\" from outer query");
+        ("42803", message)
+    };
+    all_fail(
+        &c,
+        outer("t.b"),
+        &[
+            "SELECT count(*), (SELECT 1 FROM (SELECT t.b) s) FROM t",
+            "SELECT count(*), (SELECT 1 FROM u JOIN (SELECT t.b) s ON true) FROM t",
+            "SELECT count(*), (SELECT 1 FROM (VALUES (t.b)) s) FROM t",
+            "SELECT count(*), (SELECT 1 FROM u UNION SELECT 1 FROM (SELECT t.b) s) FROM t",
+            "SELECT count(*), (SELECT 1 FROM ((SELECT 1 FROM (SELECT t.b) s) LIMIT 1) r) FROM t",
+            "SELECT count(*), (SELECT 1 FROM (SELECT 1 FROM u WHERE EXISTS (SELECT 1 FROM (SELECT t.b) s)) r) FROM t",
+            "SELECT count(*) FROM t HAVING EXISTS (SELECT 1 FROM (SELECT t.b) s)",
+            "SELECT count(*) FROM t ORDER BY (SELECT 1 FROM (SELECT t.b) s)",
+        ],
+    );
+    all_fail(
+        &c,
+        outer("t.a"),
+        &["SELECT (SELECT 1 FROM (VALUES (sum(t.a) + t.a)) s) FROM t"],
+    );
     // NOT IN (SELECT …) keeps its NOT (C-2r-F4, G16). The tree is that of NOT over the
     // IN, with the NOT held by the comparison itself, and is not the IN's.
     let tree = |sql: &str| support::bind(&c, "postgres", DEFAULT_PATH, sql).expect(sql);
@@ -8074,4 +8083,414 @@ fn t_operand_reads() {
         record(format!("SELECT CASE WHEN {operand} = 1 THEN 2 END FROM tv"))
     );
     assert_eq!(case.relations.len(), 3);
+}
+
+/// What an expression reads, as PG17's `flatten_join_alias_vars` leaves it: a column of a
+/// relation, or a node, by a name that is the same for the same expression, over what its
+/// arguments read.
+#[derive(Clone)]
+enum Reads {
+    Column(&'static str),
+    Node(String, Vec<Reads>),
+}
+
+impl Reads {
+    fn name(&self) -> &str {
+        match self {
+            Reads::Column(name) => name,
+            Reads::Node(name, _) => name,
+        }
+    }
+}
+
+/// PG17's rule (`check_ungrouped_columns_walker`): the first column of `reads` that no key
+/// groups. `inside` a subquery a key that is no column groups nothing.
+fn first_ungrouped(reads: &Reads, key: &Reads, inside: bool) -> Option<&'static str> {
+    match reads {
+        Reads::Column(column) => (key.name() != *column).then_some(*column),
+        Reads::Node(name, _) if !inside && key.name() == name => None,
+        Reads::Node(_, parts) => parts
+            .iter()
+            .find_map(|part| first_ungrouped(part, key, inside)),
+    }
+}
+
+/// `t_grouping_places` (card C-2v; QUEUE rows C-2k-F7 and C-2k-F4): what a grouped query
+/// accepts and which column it names, for every way to name a column, every place that can
+/// stand in, every kind of GROUP BY key and every kind of join. The expected answer is
+/// PG17's rule, above, which 17.11 was asked on every statement here
+/// (`~/.cache/nv3-review/C-2v-draft/probes/`, `tg`).
+#[test]
+fn t_grouping_places() {
+    let c = MemCatalog::new();
+    let node = |name: &str, parts: &[&Reads]| {
+        Reads::Node(name.to_owned(), parts.iter().copied().cloned().collect())
+    };
+    let [t, u, v] = ["t.a", "u.a", "v.a"].map(Reads::Column);
+    let both = node("t|u", &[&t, &u]);
+    let wide = node("t::int8", &[&t]);
+    let wide_both = node("t::int8|u", &[&wide, &u]);
+    let all = node("t|u|v", &[&both, &v]);
+    // The FROM clause, and each way to write something with what it reads.
+    let plain = |merged: &Reads| {
+        vec![
+            ("a", merged.clone()),
+            ("t.a", t.clone()),
+            ("u.a", u.clone()),
+            ("COALESCE(t.a, u.a)", both.clone()),
+        ]
+    };
+    let converted = |merged: &Reads| {
+        vec![
+            ("a", merged.clone()),
+            ("t.a", t.clone()),
+            ("u.a", u.clone()),
+            ("t.a::int8", wide.clone()),
+            ("COALESCE(t.a::int8, u.a)", wide_both.clone()),
+        ]
+    };
+    let chain = |merged: &Reads| {
+        vec![
+            ("a", merged.clone()),
+            ("v.a", v.clone()),
+            ("COALESCE(t.a, u.a)", both.clone()),
+            ("COALESCE(COALESCE(t.a, u.a), v.a)", all.clone()),
+        ]
+    };
+    let wider = "(SELECT a::int8 AS a FROM u) u USING (a)";
+    let shapes = [
+        ("t JOIN u USING (a)".to_owned(), plain(&t)),
+        ("t LEFT JOIN u USING (a)".to_owned(), plain(&t)),
+        ("t RIGHT JOIN u USING (a)".to_owned(), plain(&u)),
+        ("t FULL JOIN u USING (a)".to_owned(), plain(&both)),
+        (format!("t JOIN {wider}"), converted(&u)),
+        (format!("t LEFT JOIN {wider}"), converted(&wide)),
+        (format!("t RIGHT JOIN {wider}"), converted(&u)),
+        (format!("t FULL JOIN {wider}"), converted(&wide_both)),
+        (
+            "t FULL JOIN u USING (a) LEFT JOIN u v USING (a)".to_owned(),
+            chain(&both),
+        ),
+        (
+            "t FULL JOIN u USING (a) RIGHT JOIN u v USING (a)".to_owned(),
+            chain(&v),
+        ),
+        (
+            "t FULL JOIN u USING (a) FULL JOIN u v USING (a)".to_owned(),
+            chain(&all),
+        ),
+    ];
+    // Each place, and whether it is inside a subquery; `None` for an aggregate of the level.
+    let places = [
+        ("{}", Some(false)),
+        ("CASE WHEN true THEN {} END", Some(false)),
+        ("{} BETWEEN 1 AND 2", Some(false)),
+        ("{} IN (SELECT 1)", Some(false)),
+        ("sum({})", None),
+        ("(SELECT sum({}))", None),
+        ("(SELECT sum(z.i + {}) FROM tv z)", Some(true)),
+        ("(SELECT {})", Some(true)),
+        ("(SELECT 1 FROM tv z WHERE z.i = {})", Some(true)),
+        ("(SELECT 1 FROM tv z GROUP BY {})", Some(true)),
+        ("(SELECT 1 FROM tv z HAVING max(z.i) = {})", Some(true)),
+        ("(SELECT 1 FROM tv z ORDER BY {})", Some(true)),
+        ("(SELECT 1 LIMIT {})", Some(true)),
+        ("(SELECT 1 OFFSET {})", Some(true)),
+        ("(SELECT 1 FROM tv z JOIN tv y ON z.i = {})", Some(true)),
+        ("(SELECT 1 FROM (SELECT {} AS q) s)", Some(true)),
+        (
+            "(SELECT 1 FROM tv z JOIN (SELECT {} AS q) s ON true)",
+            Some(true),
+        ),
+        ("(SELECT 1 UNION SELECT 2 LIMIT {})", Some(true)),
+        (
+            "(SELECT true UNION ALL SELECT {} IS NULL LIMIT 1)",
+            Some(true),
+        ),
+        ("EXISTS (VALUES ({}))", Some(true)),
+        ("(SELECT (SELECT {}))", Some(true)),
+        ("(SELECT (SELECT 1 FROM (SELECT {} AS q) s))", Some(true)),
+        ("(SELECT (SELECT (SELECT {} FROM tv)))", Some(true)),
+    ];
+    let clauses = [
+        "SELECT {e} FROM {f} GROUP BY {k}",
+        "SELECT 1 FROM {f} GROUP BY {k} HAVING {e} IS NULL",
+        "SELECT 1 FROM {f} GROUP BY {k} ORDER BY {e} IS NULL",
+        "INSERT INTO t (c) SELECT 1 FROM {f} GROUP BY {k} HAVING {e} IS NULL",
+        "SELECT 1 UNION SELECT 1 FROM {f} GROUP BY {k} HAVING {e} IS NULL",
+    ];
+    let mut asked = [0usize; 3];
+    for (from, ways) in &shapes {
+        // The ways themselves, and each under an operator.
+        let mut written: Vec<(String, Reads)> = Vec::new();
+        for (text, reads) in ways {
+            written.push((format!("({text})"), reads.clone()));
+            let sum = node(&format!("{} + 1", reads.name()), &[reads]);
+            written.push((format!("({text} + 1)"), sum));
+        }
+        for (key, grouped) in &written {
+            for (expr, reads) in &written {
+                for (at, (place, inside)) in places.iter().enumerate() {
+                    let expr = place.replace("{}", expr);
+                    let fault = inside.and_then(|inside| {
+                        first_ungrouped(reads, grouped, inside).map(|column| (column, inside))
+                    });
+                    let expected = match fault {
+                        None => String::new(),
+                        Some((column, false)) => format!(
+                            "42803 column \"{column}\" must appear in the GROUP BY clause or be used in an aggregate function"
+                        ),
+                        Some((column, true)) => {
+                            format!(
+                                "42803 subquery uses ungrouped column \"{column}\" from outer query"
+                            )
+                        }
+                    };
+                    asked[fault.map_or(0, |(_, inside)| 1 + usize::from(inside))] += 1;
+                    // Every place in the select list or another clause, by turns.
+                    let clause = clauses[(asked.iter().sum::<usize>() + at) % clauses.len()];
+                    let sql = clause
+                        .replace("{e}", &expr)
+                        .replace("{f}", from)
+                        .replace("{k}", key);
+                    let found = match support::bind(&c, "postgres", DEFAULT_PATH, &sql) {
+                        Ok(_) => String::new(),
+                        Err(error) => {
+                            let (code, message, _, _) = support::parts(&error);
+                            format!("{code} {message}")
+                        }
+                    };
+                    assert_eq!(found, expected, "{sql}");
+                }
+            }
+        }
+    }
+    assert_eq!(asked, [4_004, 2_512, 12_988]);
+}
+
+/// Statements and 17.11's answer to each: `binds`, `column C` and `outer C` for its two 42803
+/// messages about the ungrouped column C, else the SQLSTATE and the message.
+const GROUPING_ROWS: &str = r#"outer t.a | SELECT (SELECT a + 1) FROM t GROUP BY a + 1
+outer t.a | SELECT b FROM t GROUP BY b, COALESCE(a, 0) HAVING EXISTS (SELECT 1 WHERE COALESCE(t.a, 0) > 0)
+outer t.a | SELECT a, count(*), (SELECT 1 FROM (SELECT a) s) FROM t FULL JOIN u USING (a) GROUP BY a
+outer t.a | SELECT a, count(*), (SELECT a) FROM t FULL JOIN u USING (a) GROUP BY a
+binds | SELECT (SELECT a) FROM t LEFT JOIN u USING (a) GROUP BY a
+outer t.a | SELECT (SELECT a) FROM t LEFT JOIN (SELECT a::int8 AS a FROM u) v USING (a) GROUP BY a
+binds | SELECT a FROM t LEFT JOIN (SELECT a::int8 AS a FROM u) v USING (a) GROUP BY a
+binds | SELECT (SELECT COALESCE(t.a, u.a) AS x) FROM t FULL JOIN u USING (a) LEFT JOIN u u2 USING (a) GROUP BY (SELECT a AS x)
+binds | SELECT (SELECT a AS x) FROM t FULL JOIN u USING (a) LEFT JOIN u u2 USING (a) GROUP BY (SELECT COALESCE(t.a, u.a) AS x)
+outer t.a | SELECT (SELECT 1 FROM u WHERE t.c = 1 ORDER BY t.a) FROM t GROUP BY b
+outer t.a | SELECT 1 FROM t GROUP BY b HAVING EXISTS (SELECT t.a, t.c)
+binds | SELECT (SELECT a GROUP BY 1) FROM t GROUP BY (SELECT a GROUP BY a)
+binds | SELECT (SELECT a GROUP BY a) FROM t GROUP BY (SELECT a GROUP BY 1)
+42803 aggregate functions are not allowed in OFFSET | SELECT u.a FROM u ORDER BY sum(1) OFFSET sum(1)
+42P10 argument of LIMIT must not contain variables | SELECT u.a FROM u ORDER BY sum(1) LIMIT u.a
+42703 column "zz" does not exist | SELECT u.a FROM u ORDER BY sum(1) LIMIT zz
+42703 column "zz" does not exist | SELECT a, count(*) FROM u OFFSET (SELECT zz)
+0A000 FOR UPDATE is not allowed with aggregate functions | SELECT a, count(*) FROM u FOR UPDATE OF zz
+0A000 FOR UPDATE is not allowed with aggregate functions | SELECT a, count(*) FROM u FOR UPDATE
+0A000 FOR UPDATE is not allowed with aggregate functions | SELECT a, count(*) FROM u FOR UPDATE OF u
+column t.a | SELECT a FROM t HAVING c > 0 ORDER BY b
+column t.b | SELECT 1 FROM t HAVING c > 0 ORDER BY b
+column t.b | SELECT 1 FROM t GROUP BY a HAVING c > 0 ORDER BY b || 'x', a
+column t.a | SELECT a, count(*) FROM t UNION SELECT zz, 1 FROM t
+column t.a | SELECT a, count(*) FROM t UNION SELECT 1
+column t.a | SELECT a, count(*) FROM t UNION SELECT a, count(*) FROM u ORDER BY zz
+column u.a | SELECT 1, 2 UNION SELECT a, count(*) FROM u ORDER BY zz
+42803 aggregate functions are not allowed in LIMIT | (SELECT a, count(*) FROM t LIMIT sum(1)) UNION SELECT 1, 1
+42703 column "zz" does not exist | (SELECT a, count(*) FROM t) LIMIT zz
+42703 column "zz" does not exist | (SELECT a, count(*) FROM t) ORDER BY zz
+column unnamed_subquery.x | SELECT x, count(*) FROM (SELECT 1 AS x)
+outer unnamed_subquery.x | SELECT (SELECT x), count(*) FROM (SELECT 1 AS x)
+column unnamed_subquery.column1 | SELECT column1, count(*) FROM (VALUES (1))
+column v.column1 | SELECT column1, count(*) FROM (VALUES (1)) v
+column unnamed_subquery.x | SELECT x, count(*) FROM (SELECT 1 AS x) JOIN t ON true
+column t.b | SELECT * FROM t JOIN u USING (a) GROUP BY a
+column u.d | SELECT * FROM t FULL JOIN u USING (a) GROUP BY a, b, c
+binds | SELECT * FROM t FULL JOIN u USING (a) GROUP BY a, b, c, d
+column t.a | SELECT t.*, count(*) FROM t FULL JOIN u USING (a) GROUP BY a
+column t.b | SELECT b FROM t GROUP BY a
+42703 column "zz" does not exist | SELECT DISTINCT a FROM t GROUP BY b ORDER BY zz
+42P10 for SELECT DISTINCT, ORDER BY expressions must appear in select list | SELECT DISTINCT a FROM t GROUP BY b ORDER BY c
+column t.a | SELECT DISTINCT a, count(*) FROM t ORDER BY a
+column t.a | INSERT INTO u (a) SELECT a FROM t GROUP BY b
+column t.b | INSERT INTO u (a) SELECT b FROM t GROUP BY a
+column t.a | INSERT INTO u (a) SELECT a::text FROM t GROUP BY b
+column t.a | INSERT INTO u (a, d) SELECT a, count(*) FROM t
+column t.a | INSERT INTO u (a) SELECT a FROM t GROUP BY a + 1 RETURNING zz
+binds | SELECT (SELECT sum(t.a)) FROM t GROUP BY b
+outer t.a | SELECT (SELECT sum(t.a + u.a) FROM u) FROM t GROUP BY b
+outer t.a | SELECT (SELECT sum(t.a) + t.a) FROM t GROUP BY b
+binds | SELECT (SELECT u.a FROM u GROUP BY u.a HAVING sum(t.a) > 0) FROM t GROUP BY b
+binds | SELECT (SELECT u.a + t.a FROM u GROUP BY u.a + t.a) FROM t
+binds | SELECT (SELECT u.a + t.a FROM u GROUP BY u.a + t.a) FROM t GROUP BY t.a
+column x.a | SELECT (SELECT x.a + COALESCE(t.a, u.a) FROM u x GROUP BY x.a + a) FROM t FULL JOIN u USING (a)
+binds | SELECT (SELECT x.b FROM t x GROUP BY (SELECT a), x.b) FROM t FULL JOIN u USING (a)
+binds | SELECT (SELECT (SELECT COALESCE(t.a, u.a) AS q) FROM tv x GROUP BY (SELECT a AS q), x.i + 1) FROM t FULL JOIN u USING (a)
+column x.i | SELECT (SELECT x.i + (SELECT COALESCE(t.a, u.a) AS q) FROM tv x GROUP BY x.i + (SELECT a AS q)) FROM t FULL JOIN u USING (a)
+binds | SELECT (SELECT x.i + (SELECT a AS q) FROM tv x GROUP BY x.i + (SELECT a AS q)) FROM t FULL JOIN u USING (a)
+column t.a | SELECT a BETWEEN 1 AND 2 FROM t GROUP BY a >= 1
+outer t.a | SELECT (SELECT abs(a) BETWEEN 1 AND 2) FROM t GROUP BY abs(a)
+column t.c | SELECT CASE a WHEN 1 THEN c END FROM t GROUP BY a
+outer t.c | SELECT CASE (SELECT c) WHEN 1 THEN a END FROM t GROUP BY a
+binds | SELECT a FROM t GROUP BY a::int4
+column t.a | SELECT a::int8, a FROM t GROUP BY a::int8
+binds | SELECT $1 + a FROM t GROUP BY $1 + a
+column t.a | SELECT $1 + a FROM t GROUP BY $2 + a
+binds | SELECT a + 1, count(*) FROM t GROUP BY 1 ORDER BY a + 1
+column t.a | SELECT a + 1, count(*) FROM t GROUP BY 1 ORDER BY a
+outer t.c | SELECT 1 FROM t GROUP BY a ORDER BY (SELECT c), b
+binds | SELECT a IN (SELECT z.a FROM u z) FROM t GROUP BY a IN (SELECT z.a FROM u z)
+outer t.a | SELECT (SELECT 1 FROM u x JOIN u y ON x.a = t.a WHERE t.c = 1) FROM t GROUP BY b
+outer t.c | SELECT (SELECT 1 FROM (SELECT t.a) q JOIN u y ON y.a = t.c) FROM t GROUP BY b
+outer t.a | SELECT (SELECT 1 FROM u x WHERE t.a = 1 HAVING t.c = 1) FROM t GROUP BY b
+outer t.a | SELECT (SELECT 1 FROM u x OFFSET t.a LIMIT t.c) FROM t GROUP BY b
+outer t.c | SELECT (SELECT 1 FROM u x LIMIT t.a OFFSET t.c) FROM t GROUP BY b
+outer t.a | SELECT (SELECT 1 GROUP BY t.a HAVING t.c = 1) FROM t GROUP BY b
+outer t.c | SELECT (SELECT 1 WHERE t.a = 1 GROUP BY t.c) FROM t GROUP BY b
+outer t.c | SELECT (SELECT t.a UNION SELECT 1 LIMIT t.c) FROM t GROUP BY b
+outer t.c | SELECT (SELECT 1 UNION (SELECT t.a UNION SELECT 2 LIMIT t.c)) FROM t GROUP BY b
+outer t.c | SELECT EXISTS (VALUES (t.a), (2) ORDER BY t.c) FROM t GROUP BY b
+outer t.c | SELECT EXISTS (VALUES (t.a), (2) LIMIT t.c) FROM t GROUP BY b
+column t.c | SELECT c IN (SELECT t.a) FROM t GROUP BY b
+column t.a | SELECT CASE WHEN true THEN 1 ELSE a END FROM t GROUP BY b
+binds | SELECT a FROM t t1 FULL JOIN t t2 USING (a, c) GROUP BY a
+column t1.c | SELECT c FROM t t1 FULL JOIN t t2 USING (a, c) GROUP BY a
+binds | SELECT a, c FROM t t1 FULL JOIN t t2 USING (a, c) GROUP BY c, a
+binds | SELECT a FROM t t1 FULL JOIN t t2 USING (c, a) FULL JOIN t t3 USING (a, c) GROUP BY COALESCE(COALESCE(t1.a, t2.a), t3.a)
+binds | SELECT a FROM t NATURAL FULL JOIN u GROUP BY t.a, u.a
+column u.a | SELECT a FROM t NATURAL FULL JOIN u GROUP BY t.a
+binds | SELECT a FROM t x FULL JOIN (t y FULL JOIN u z USING (a)) USING (a) GROUP BY COALESCE(x.a, COALESCE(y.a, z.a))
+column x.a | SELECT a FROM t x FULL JOIN (t y FULL JOIN u z USING (a)) USING (a) GROUP BY COALESCE(COALESCE(x.a, y.a), z.a)
+outer t.a | SELECT (SELECT (SELECT (SELECT t.a + 1))) FROM t GROUP BY a + 1
+binds | SELECT (SELECT (SELECT (SELECT t.a))) FROM t GROUP BY a
+outer x.c | SELECT (SELECT 1 FROM t x GROUP BY x.a HAVING (SELECT x.c + t.c) > 0) FROM t GROUP BY b
+outer t.c | SELECT (SELECT 1 FROM t x GROUP BY x.a HAVING (SELECT t.c + x.a) > 0) FROM t GROUP BY b
+binds | SELECT count(*) FROM t WHERE a = 1 HAVING true
+column t.a | SELECT a FROM t HAVING true
+binds | SELECT a, count(DISTINCT c) FROM t GROUP BY a
+column t.a | SELECT 1 FROM (SELECT a, count(*) FROM t) q
+column t.c | SELECT a, sum(c) + c FROM t GROUP BY a
+binds | SELECT sum(a), (SELECT sum(t.a) + sum(u.a) FROM u) FROM t
+column u.a | SELECT (SELECT u.a FROM u GROUP BY t.a) FROM t
+binds | SELECT 1 FROM u GROUP BY EXISTS (SELECT 1 FROM t WHERE t.a = u.a) HAVING EXISTS (SELECT 1 FROM t WHERE t.a = u.a)
+42P08 inconsistent types deduced for parameter $1 | SELECT $1, $1, a FROM t UNION SELECT 1, 'x'::text, true
+42703 column "zz" does not exist | SELECT $1, a, 'z' FROM t UNION SELECT 1, 'x'::text, zz FROM u
+42804 UNION types integer and boolean cannot be matched | SELECT 1, a, $1 FROM t UNION SELECT true, 'x'::text, 1
+42P08 inconsistent types deduced for parameter $1 | (VALUES ('x', true, 'x')) UNION SELECT $1, $1, a FROM t
+42P08 inconsistent types deduced for parameter $1 | SELECT $1, $1 + 1 FROM t UNION SELECT 1.5, b FROM t
+42P08 inconsistent types deduced for parameter $1 | SELECT $1, (SELECT $1) FROM t INTERSECT SELECT a, 1 FROM t
+42P08 inconsistent types deduced for parameter $1 | SELECT $1, b FROM t EXCEPT SELECT $1, a + $1 FROM t
+22P02 invalid input syntax for type integer: "x" | SELECT 'x', a FROM t UNION (VALUES (1, 'x'))
+22P02 invalid input syntax for type integer: "x" | SELECT 'x', b FROM t UNION SELECT 1, a + $1 FROM t
+22P02 invalid input syntax for type integer: "y" | SELECT a, 'x' FROM t UNION SELECT 'y', 1 FROM t
+22P02 invalid input syntax for type integer: "z" | SELECT 1, 'x' UNION SELECT 2, 'y' UNION SELECT 'z', 1
+column t.a | SELECT a, count(*) FROM t UNION SELECT 'x', 1 FROM u
+column t.c | SELECT a, c, count(*) FROM t GROUP BY a UNION SELECT 1, 1
+column u.a | SELECT a, 1 FROM t UNION SELECT a, count(*) FROM u ORDER BY zz
+outer t.b | SELECT count(*), (SELECT 1 FROM (SELECT t.b) s) FROM t
+outer t.b | SELECT count(*), (SELECT 1 FROM u JOIN (SELECT t.b) s ON true) FROM t
+outer t.b | SELECT count(*), (SELECT 1 FROM (VALUES (t.b)) s) FROM t
+outer t.b | SELECT count(*), (SELECT 1 FROM u UNION SELECT 1 FROM (SELECT t.b) s) FROM t
+outer t.b | SELECT count(*), (SELECT 1 FROM ((SELECT 1 FROM (SELECT t.b) s) LIMIT 1) r) FROM t
+outer t.b | SELECT count(*), (SELECT 1 FROM (SELECT 1 FROM u WHERE EXISTS (SELECT 1 FROM (SELECT t.b) s)) r) FROM t
+outer t.b | SELECT count(*) FROM t HAVING EXISTS (SELECT 1 FROM (SELECT t.b) s)
+outer t.b | SELECT count(*) FROM t ORDER BY (SELECT 1 FROM (SELECT t.b) s)
+outer t.a | SELECT (SELECT 1 FROM (VALUES (sum(t.a) + t.a)) s) FROM t
+outer t.b | SELECT (SELECT t.b FROM u WHERE EXISTS (SELECT count(t.a) WHERE t.c = 1)) FROM t
+outer t.a | SELECT 1 FROM t FULL JOIN u USING (a) GROUP BY a HAVING a IS NULL AND (SELECT a) = 1
+outer t.a | SELECT 1 FROM t FULL JOIN u USING (a) GROUP BY a HAVING (SELECT a) = 1 AND a IS NULL
+binds | SELECT (SELECT a), a + 0 FROM t FULL JOIN u USING (a) GROUP BY a, t.a, u.a
+binds | SELECT 1 FROM t FULL JOIN u USING (a) LEFT JOIN u u2 USING (a) LEFT JOIN u u3 USING (a) LEFT JOIN u u4 USING (a) GROUP BY COALESCE(t.a, u.a) HAVING a IS NULL
+binds | SELECT 1 FROM t FULL JOIN u USING (a) LEFT JOIN u u2 USING (a) LEFT JOIN u u3 USING (a) LEFT JOIN u u4 USING (a) GROUP BY COALESCE(t.a, u.a) HAVING COALESCE(t.a, u.a) IS NULL
+outer t.a | SELECT 1 FROM t FULL JOIN u USING (a) LEFT JOIN u u2 USING (a) LEFT JOIN u u3 USING (a) LEFT JOIN u u4 USING (a) GROUP BY COALESCE(t.a, u.a) HAVING (SELECT a) IS NULL
+binds | SELECT 1 FROM t FULL JOIN u USING (a) LEFT JOIN u u2 USING (a) LEFT JOIN u u3 USING (a) LEFT JOIN u u4 USING (a) GROUP BY a HAVING a IS NULL
+binds | SELECT 1 FROM t FULL JOIN u USING (a) LEFT JOIN u u2 USING (a) LEFT JOIN u u3 USING (a) LEFT JOIN u u4 USING (a) GROUP BY a HAVING COALESCE(t.a, u.a) IS NULL
+outer t.a | SELECT 1 FROM t FULL JOIN u USING (a) LEFT JOIN u u2 USING (a) LEFT JOIN u u3 USING (a) LEFT JOIN u u4 USING (a) GROUP BY a HAVING (SELECT a) IS NULL
+column u.a | SELECT 1 FROM t FULL JOIN u USING (a) LEFT JOIN u u2 USING (a) LEFT JOIN u u3 USING (a) LEFT JOIN u u4 USING (a) GROUP BY t.a HAVING a IS NULL
+column u.a | SELECT 1 FROM t FULL JOIN u USING (a) LEFT JOIN u u2 USING (a) LEFT JOIN u u3 USING (a) LEFT JOIN u u4 USING (a) GROUP BY t.a HAVING COALESCE(t.a, u.a) IS NULL
+outer u.a | SELECT 1 FROM t FULL JOIN u USING (a) LEFT JOIN u u2 USING (a) LEFT JOIN u u3 USING (a) LEFT JOIN u u4 USING (a) GROUP BY t.a HAVING (SELECT a) IS NULL
+binds | SELECT 1 FROM t FULL JOIN u USING (a) LEFT JOIN u u2 USING (a) LEFT JOIN u u3 USING (a) LEFT JOIN u u4 USING (a) GROUP BY t.a, u.a HAVING a IS NULL
+binds | SELECT 1 FROM t FULL JOIN u USING (a) LEFT JOIN u u2 USING (a) LEFT JOIN u u3 USING (a) LEFT JOIN u u4 USING (a) GROUP BY t.a, u.a HAVING COALESCE(t.a, u.a) IS NULL
+binds | SELECT 1 FROM t FULL JOIN u USING (a) LEFT JOIN u u2 USING (a) LEFT JOIN u u3 USING (a) LEFT JOIN u u4 USING (a) GROUP BY t.a, u.a HAVING (SELECT a) IS NULL
+outer t.a | SELECT 1 FROM t FULL JOIN u USING (a) LEFT JOIN u u2 USING (a) GROUP BY a HAVING a IS NULL AND (SELECT a) = 1
+binds | SELECT 1 FROM t FULL JOIN u USING (a) LEFT JOIN u u2 USING (a) GROUP BY a HAVING (SELECT 1) = 1 AND a IS NULL AND a = 1"#;
+
+/// PG17 numbers a subquery's ORDER BY and GROUP BY keys as they were written, an output column
+/// or a key of their own, and only then reads a merged column as its expression: two writings
+/// that read the same are one GROUP BY expression where the numbers are the same too. In the
+/// last row the second of two keys is meant that differ inside their subqueries alone.
+const GROUPING_NUMBERS: &str = "\
+outer x.a | SELECT (SELECT a AS k ORDER BY a) FROM t x FULL JOIN u y USING (a) GROUP BY (SELECT a AS k ORDER BY COALESCE(x.a, y.a))
+outer x.a | SELECT (SELECT a AS k ORDER BY COALESCE(x.a, y.a)) FROM t x FULL JOIN u y USING (a) GROUP BY (SELECT a AS k ORDER BY a)
+binds | SELECT (SELECT a AS k ORDER BY COALESCE(x.a, y.a)) FROM t x FULL JOIN u y USING (a) GROUP BY (SELECT COALESCE(x.a, y.a) AS k ORDER BY a)
+binds | SELECT (SELECT a AS k ORDER BY a) FROM t x FULL JOIN u y USING (a) GROUP BY (SELECT COALESCE(x.a, y.a) AS k ORDER BY COALESCE(x.a, y.a))
+outer x.a | SELECT (SELECT a AS k ORDER BY a) FROM t x FULL JOIN u y USING (a) GROUP BY (SELECT COALESCE(x.a, y.a) AS k ORDER BY a)
+outer x.a | SELECT (SELECT 1 AS k ORDER BY a, COALESCE(x.a, y.a)) FROM t x FULL JOIN u y USING (a) GROUP BY (SELECT 1 AS k ORDER BY a, a)
+binds | SELECT (SELECT 1 AS k ORDER BY a, COALESCE(x.a, y.a)) FROM t x FULL JOIN u y USING (a) GROUP BY (SELECT 1 AS k ORDER BY COALESCE(x.a, y.a), a)
+outer x.a | SELECT (SELECT 1 AS k GROUP BY a, COALESCE(x.a, y.a)) FROM t x FULL JOIN u y USING (a) GROUP BY (SELECT 1 AS k GROUP BY COALESCE(x.a, y.a))
+outer x.a | SELECT (SELECT a AS k GROUP BY COALESCE(x.a, y.a), a) FROM t x FULL JOIN u y USING (a) GROUP BY (SELECT a AS k GROUP BY a, COALESCE(x.a, y.a))
+outer x.a | SELECT (SELECT (SELECT a) AS k ORDER BY (SELECT a)) FROM t x FULL JOIN u y USING (a) GROUP BY (SELECT (SELECT a) AS k ORDER BY (SELECT COALESCE(x.a, y.a)))
+outer x.a | SELECT (SELECT (SELECT a) AS k ORDER BY (SELECT a)) FROM t x FULL JOIN u y USING (a) GROUP BY (SELECT (SELECT COALESCE(x.a, y.a)) AS k ORDER BY (SELECT COALESCE(x.a, y.a)))
+outer x.a | SELECT (SELECT a AS k ORDER BY a) FROM t x LEFT JOIN (SELECT a::int8 AS a FROM u) y USING (a) GROUP BY (SELECT a AS k ORDER BY x.a::int8)
+binds | SELECT (SELECT a AS k ORDER BY x.a::int8) FROM t x LEFT JOIN (SELECT a::int8 AS a FROM u) y USING (a) GROUP BY (SELECT x.a::int8 AS k ORDER BY a)
+outer x.a | SELECT (SELECT (SELECT 1 ORDER BY a, COALESCE(x.a, y.a)) AS k) FROM t x FULL JOIN u y USING (a) GROUP BY (SELECT (SELECT 1 ORDER BY a, a) AS k)
+outer x.a | SELECT (SELECT 1 AS k GROUP BY 1, COALESCE(x.a, y.a) ORDER BY a) FROM t x FULL JOIN u y USING (a) GROUP BY (SELECT 1 AS k GROUP BY 1, a ORDER BY a)
+binds | SELECT (SELECT 1 AS k GROUP BY 1, a ORDER BY COALESCE(x.a, y.a)) FROM t x FULL JOIN u y USING (a) GROUP BY (SELECT 1 AS k GROUP BY 1, COALESCE(x.a, y.a) ORDER BY a)
+outer x.a | SELECT (SELECT 1 AS k GROUP BY a, COALESCE(x.a, y.a) ORDER BY COALESCE(x.a, y.a), a) FROM t x FULL JOIN u y USING (a) GROUP BY (SELECT 1 AS k GROUP BY a, COALESCE(x.a, y.a) ORDER BY a, COALESCE(x.a, y.a))
+binds | SELECT (SELECT 1 AS k GROUP BY COALESCE(x.a, y.a), a ORDER BY COALESCE(x.a, y.a), 1, COALESCE(x.a, y.a), a) FROM t x FULL JOIN u y USING (a) GROUP BY (SELECT 1 AS k GROUP BY a, COALESCE(x.a, y.a) ORDER BY a, 1, COALESCE(x.a, y.a))
+outer x.a | SELECT (SELECT 1 AS k ORDER BY (SELECT a AS z), (SELECT COALESCE(x.a, y.a) AS z)) FROM t x FULL JOIN u y USING (a) GROUP BY (SELECT 1 AS k ORDER BY (SELECT a AS z), (SELECT a AS z))
+binds | SELECT (SELECT c + 1) FROM t GROUP BY (SELECT c + 0), (SELECT c + 1)";
+
+/// One row, `answer | statement`, bound; which kind of answer it has.
+fn grouping_row(c: &MemCatalog, row: &str) -> usize {
+    let (answer, sql) = row.split_once(" | ").expect(row);
+    let (kind, expected) = match answer.split_once(' ') {
+        None => (0, answer.to_owned()),
+        Some(("column", column)) => (
+            1,
+            format!(
+                "42803 column \"{column}\" must appear in the GROUP BY clause or be used in an aggregate function"
+            ),
+        ),
+        Some(("outer", column)) => (
+            2,
+            format!("42803 subquery uses ungrouped column \"{column}\" from outer query"),
+        ),
+        Some(_) => (3, answer.to_owned()),
+    };
+    let found = match support::bind(c, "postgres", DEFAULT_PATH, sql) {
+        Ok(_) => "binds".to_owned(),
+        Err(error) => {
+            let (code, message, _, _) = support::parts(&error);
+            format!("{code} {message}")
+        }
+    };
+    assert_eq!(found, expected, "{sql}");
+    kind
+}
+
+/// `t_grouping_rows` (card C-2v; QUEUE rows C-2k-F7, C-2k-F4, C-2l-F1 and C-2s-F3): the
+/// grouping check's order among the other faults of a query, a subquery's clauses in order,
+/// merged columns inside subqueries, a relation without a name, and the columns of a set
+/// operation one after the other.
+#[test]
+fn t_grouping_rows() {
+    let c = MemCatalog::new();
+    let mut asked = [0usize; 4];
+    for row in GROUPING_ROWS.lines() {
+        asked[grouping_row(&c, row)] += 1;
+    }
+    assert_eq!(asked, [37, 42, 43, 23]);
+    let mut asked = [0usize; 4];
+    for row in GROUPING_NUMBERS.lines() {
+        asked[grouping_row(&c, row)] += 1;
+    }
+    assert_eq!(asked, [7, 0, 13, 0]);
+    // An operand's check comes before the length of its select list, 1,665 here.
+    let long = format!("SELECT a, count(*){} FROM t", ", 1".repeat(1_663));
+    for sql in [format!("{long} UNION SELECT 1"), long] {
+        let error = support::bind(&c, "postgres", DEFAULT_PATH, &sql).unwrap_err();
+        assert_eq!(support::parts(&error).0, "42803");
+    }
 }

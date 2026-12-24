@@ -365,7 +365,7 @@ fn t_bind_names() {
         // Verdict C-2k's list for card C-2l (its "Card C-2l", items 5 and 6) and its follow-up
         // C-2k-F9: the grouping check over the keys card C-2l rewrites. The first is the row
         // above by position: a `SelectItem` key whose expression is a reference to a join's
-        // merged column is equated with its expansion (`Binder::grouped_same`), where
+        // merged column is read as its expansion (`Flattened`, card C-2v), where
         // `Expr::same_as` would give 42803 `"t.a"`. The next four have `Expr` keys alone, no
         // referred select item, so card C-2l moves none of them. The second and the third
         // tell apart the C-2k gate's uncaught mutants N6 (GROUPED-SAME-FIRST-CHILD-ONLY) and
