@@ -18,7 +18,7 @@
 use crate::batch::Batch;
 use crate::context::Context;
 use crate::error::ExecError;
-use crate::memory::Reservation;
+use crate::memory::List;
 use crate::scan::Source;
 
 /// What an operator gives for one call.
@@ -57,7 +57,9 @@ pub trait Operator: std::fmt::Debug + Send {
         Err(ExecError::Internal("an operator promised more than it has"))
     }
 
-    /// The input is at its end.
+    /// The input is at its end. An operator is not told of it once it has had enough
+    /// ([`Given::enough`]) or when it wants no input: what it owes then it promises by
+    /// [`Given::more`], and rows kept for here would be lost without an error.
     fn finish(&mut self, _cx: &Context) -> Result<Given, ExecError> {
         Ok(Given::default())
     }
@@ -85,10 +87,9 @@ impl Work {
 pub struct Pipeline {
     source: Box<dyn Source>,
     operators: Vec<Box<dyn Operator>>,
-    /// What is left to do, the next last.
-    work: Vec<Work>,
-    /// What `work` is charged with (M1).
-    memory: Option<Reservation>,
+    /// What is left to do, the next last; no list before the first call, which brings the
+    /// account.
+    work: Option<List<Work>>,
     started: bool,
     ended: bool,
     /// The error it ended with.
@@ -101,35 +102,26 @@ impl Pipeline {
         Pipeline {
             source,
             operators,
-            work: Vec::new(),
-            memory: None,
+            work: None,
             started: false,
             ended: false,
             failed: None,
         }
     }
 
-    /// Room for `more` entries of what is left to do.
-    fn room(&mut self, cx: &Context, more: usize) -> Result<(), ExecError> {
-        let wanted = self.work.len() + more;
-        if wanted > self.work.capacity() {
-            let capacity = wanted.max(self.work.capacity() * 2);
-            let mut memory = Reservation::new(&cx.account);
-            memory.grow(capacity * size_of::<Work>())?;
-            let mut work = Vec::with_capacity(capacity);
-            work.append(&mut self.work);
-            self.work = work;
-            self.memory = Some(memory);
-        }
-        Ok(())
+    fn work(&mut self, cx: &Context) -> &mut List<Work> {
+        self.work.get_or_insert_with(|| List::new(&cx.account))
     }
 
     /// No input after this, and [`Operator::finish`] for the operators from `first` on.
     fn end(&mut self, cx: &Context, first: usize) -> Result<(), ExecError> {
         if !std::mem::replace(&mut self.ended, true) {
-            self.room(cx, self.operators.len() - first)?;
-            let finish = (first..self.operators.len()).rev().map(Work::Finish);
-            self.work.splice(0..0, finish);
+            let finish = (first..self.operators.len()).rev();
+            let count = finish.len();
+            let work = self.work(cx);
+            work.extend(finish.map(Work::Finish))?;
+            // Behind all that is left to do.
+            work.rotate_right(count);
         }
         Ok(())
     }
@@ -138,21 +130,22 @@ impl Pipeline {
         if given.enough {
             // Its input goes, and what gives it. The error it told of before stays: that is
             // of rows it has taken.
-            self.work.retain(|work| match work {
+            self.work(cx).retain(|work| match work {
                 Work::Raise(by, _) => *by >= at,
                 other => other.operator() > at,
             });
             self.end(cx, at + 1)?;
         }
-        // The error, the rest and the rows.
-        self.room(cx, 3)?;
-        self.work
-            .extend(given.fault.map(|error| Work::Raise(at, error)));
-        if given.more {
-            self.work.push(Work::More(at));
+        let work = self.work(cx);
+        if let Some(error) = given.fault {
+            work.push(Work::Raise(at, error))?;
         }
-        self.work
-            .extend(given.batch.map(|batch| Work::Push(at + 1, batch)));
+        if given.more {
+            work.push(Work::More(at))?;
+        }
+        if let Some(batch) = given.batch {
+            work.push(Work::Push(at + 1, batch))?;
+        }
         Ok(())
     }
 
@@ -169,15 +162,12 @@ impl Pipeline {
         }
         loop {
             cx.interrupted()?;
-            let Some(work) = self.work.pop() else {
+            let Some(work) = self.work(cx).pop() else {
                 if self.ended {
                     return Ok(None);
                 }
                 match self.source.next(cx)? {
-                    Some(batch) => {
-                        self.room(cx, 1)?;
-                        self.work.push(Work::Push(0, batch));
-                    }
+                    Some(batch) => self.work(cx).push(Work::Push(0, batch))?,
                     None => self.end(cx, 0)?,
                 }
                 continue;
@@ -187,7 +177,7 @@ impl Pipeline {
                 Work::Raise(_, error) => return Err(error),
                 Work::Push(_, batch) if batch.is_empty() => continue,
                 Work::Push(_, batch) if batch.count() > cx.batch_rows => {
-                    self.halves(cx, at, batch, cx.batch_rows)?;
+                    self.halves(cx, at, &batch, cx.batch_rows)?;
                     continue;
                 }
                 Work::Push(_, batch) => match self.operators.get_mut(at) {
@@ -195,7 +185,7 @@ impl Pipeline {
                     Some(operator) => match operator.push(cx, &batch) {
                         Err(ExecError::OutOfMemory { .. }) if batch.count() > 1 => {
                             let half = batch.count() / 2;
-                            self.halves(cx, at, batch, half)?;
+                            self.halves(cx, at, &batch, half)?;
                             continue;
                         }
                         given => given?,
@@ -208,20 +198,18 @@ impl Pipeline {
         }
     }
 
-    /// The first `first` rows of a batch now and the rest after them.
+    /// The first `first` rows of a batch now and the rest after them. They are the same
+    /// batch's, so that a cut for want of memory wants a place in this list at most.
     fn halves(
         &mut self,
         cx: &Context,
         at: usize,
-        batch: Batch,
+        batch: &Batch,
         first: usize,
     ) -> Result<(), ExecError> {
-        self.room(cx, 2)?;
-        let rows = batch.rows();
-        let (now, later) = rows.split_at(first);
-        self.work.push(Work::Push(at, batch.clone().select(later)?));
-        self.work.push(Work::Push(at, batch.select(now)?));
-        Ok(())
+        let work = self.work(cx);
+        work.push(Work::Push(at, batch.part(first, usize::MAX)))?;
+        work.push(Work::Push(at, batch.part(0, first)))
     }
 }
 
@@ -234,7 +222,7 @@ impl Source for Pipeline {
         }
         let next = self.step(cx);
         if let Err(error) = &next {
-            self.work.clear();
+            self.work = None;
             self.failed = Some(error.clone());
         }
         next

@@ -11,7 +11,7 @@ use nucleus_exec::program::{Builder, Keep, Program, Test};
 use nucleus_exec::vector::Span;
 use nucleus_exec::{ExecError, Form, Kind, Type, Vector};
 use nucleus_exec_testkit::values::{
-    Value, Value::Bool, Value::Int, Value::Null, batch, context, text, vector,
+    Value, Value::Bool, Value::Int, Value::Null, batch, context, list, text, vector,
 };
 
 const PLUS: u32 = 177;
@@ -53,7 +53,7 @@ fn build(f: impl FnOnce(&mut Builder)) -> Program {
 /// Run over columns of ints, the rows of `rows` selected.
 fn run(program: &Program, columns: &[&[Value]], rows: &[u16]) -> Outcome {
     let (mut cx, account) = context(1 << 20, 1024);
-    cx.parameters = vec![int(100)];
+    cx.parameters = Arc::new(list(vec![int(100)]).unwrap());
     let kind = |values: &[Value]| {
         if values.iter().any(|v| matches!(v, Bool(_))) {
             Kind::Bool
@@ -502,7 +502,7 @@ fn a_parameter_and_a_constant_stand_for_every_row() {
     // One that is a column of its own length is refused, not read beyond its end.
     let (mut cx, _) = context(1 << 10, 1024);
     let two = vector(Kind::Int4, &[Int(1), Int(2)], &cx.account).unwrap();
-    cx.parameters = vec![Arc::new(two)];
+    cx.parameters = Arc::new(list(vec![Arc::new(two)]).unwrap());
     let input = Arc::new(vector(Kind::Int4, &[Int(1); 3], &cx.account).unwrap());
     let batch = batch(vec![input], None).unwrap();
     let refused = Evaluator::new().run(&program, &batch, &cx).unwrap_err();

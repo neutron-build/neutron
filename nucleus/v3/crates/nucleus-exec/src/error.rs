@@ -14,6 +14,7 @@ use std::borrow::Cow;
 use std::fmt::{self, Write};
 use std::sync::Arc;
 
+use crate::context::Cause;
 use crate::memory::{Account, Reservation};
 
 /// The SQLSTATE, message, DETAIL and HINT of one error, as a client reads them, borrowed
@@ -87,6 +88,19 @@ impl Write for Length {
     }
 }
 
+/// PG 17's SQLSTATE and message for a statement that was stopped.
+fn canceled(cause: &Cause) -> (&'static str, &'static str) {
+    match cause {
+        Cause::Request => ("57014", "canceling statement due to user request"),
+        Cause::StatementTimeout => ("57014", "canceling statement due to statement timeout"),
+        Cause::IdleInTransaction => (
+            "25P03",
+            "terminating connection due to idle-in-transaction timeout",
+        ),
+        Cause::TransactionTimeout => ("25P04", "terminating connection due to transaction timeout"),
+    }
+}
+
 /// A value's own error: what [`ExecError::Data`] shares.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Raised {
@@ -114,9 +128,10 @@ pub enum ExecError {
         /// The bytes asked for.
         wanted: usize,
     },
-    /// 57014: the statement was cancelled.
-    #[error("canceling statement due to user request")]
-    Canceled,
+    /// 57014 or a session timeout's own: the statement was stopped, and why
+    /// (docs/C-T0-txn-protocol.md §6.3).
+    #[error("{}", canceled(.0).1)]
+    Canceled(Cause),
     /// 0A000: a form the executor does not run yet, by a name of this crate's or a number.
     #[error("not supported yet: {0}")]
     NotSupported(String),
@@ -199,7 +214,7 @@ impl ExecError {
                 "53200",
                 Some(Cow::Owned(format!("Failed on request of size {wanted}."))),
             ),
-            ExecError::Canceled => ("57014", None),
+            ExecError::Canceled(cause) => (canceled(cause).0, None),
             ExecError::NotSupported(_) => ("0A000", None),
             ExecError::Internal(_) => ("XX000", None),
         };
