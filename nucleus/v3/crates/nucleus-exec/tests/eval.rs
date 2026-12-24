@@ -751,12 +751,12 @@ fn what_a_program_gives_is_charged_until_it_is_dropped() {
     assert!(most.is_some_and(|cap| cap < 10_000), "{most:?}");
     // The text of an error is not kept either when a step behind it is refused: row 1 is no
     // bool, and for row 0 there is no room for a text as long.
-    let mut program = Builder::new();
+    let mut program = builder();
     program.column(0);
-    program.call(function(1242).unwrap(), 1, Kind::Bool);
+    program.call(function(1242).unwrap(), &[TEXT], BOOL);
     program.output();
     program.column(1);
-    program.call(function(47).unwrap(), 1, Kind::Bytes);
+    program.call(function(47).unwrap(), &[TEXT], TEXT);
     program.output();
     let program = program.finish().unwrap();
     let mut texts = [b"t", b"x"].map(|word| {

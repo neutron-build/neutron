@@ -18,25 +18,39 @@ pub fn answer(
     len: usize,
     rows: &[u16],
 ) -> Answer {
+    let (all, fault) = written(function, (types, result), args, len, rows);
+    fault.map_or(Ok(all), Err)
+}
+
+/// The same with the results of the rows before the fault, which the kernel has written (F1).
+fn written(
+    function: &Function,
+    (types, result): (&[Type], Type),
+    args: Vec<Vector>,
+    len: usize,
+    rows: &[u16],
+) -> (Vec<String>, Option<(usize, String)>) {
     let (cx, _) = context(1 << 24, 1);
     let args: Vec<Arc<Vector>> = args.into_iter().map(Arc::new).collect();
     let mut out = Vector::new(result.form().unwrap(), len, &cx.account).unwrap();
     let mut call = Call::new(&args, types, rows, &mut out, result, &cx);
-    match function.call(&mut call) {
-        Ok(()) => Ok(rows
-            .iter()
-            .map(|row| text(&out, usize::from(*row)))
-            .collect()),
+    let fault = match function.call(&mut call) {
+        Ok(()) => None,
         Err(Stop::Fault(fault)) => {
             let parts = fault.error.parts();
-            Err((fault.row, format!("{} {}", parts.sqlstate, parts.message)))
+            let words = format!("{} {}", parts.sqlstate, parts.message);
+            Some((fault.row, words))
         }
         Err(Stop::Whole(error)) => panic!("{error:?}"),
-    }
+    };
+    let before = |row: &usize| fault.as_ref().is_none_or(|(first, _)| row < first);
+    let rows = rows.iter().map(|row| usize::from(*row)).filter(before);
+    (rows.map(|row| text(&out, row)).collect(), fault)
 }
 
 /// Every selection of eight rows gives what its rows give one by one, and the fault of the
-/// first of them that has one (F1). Gives how many selections had a fault.
+/// first of them that has one, with the rows before it written (F1). Gives how many selections
+/// had a fault. For a strict function no argument may be NULL (F2).
 pub fn every_selection(
     function: &Function,
     types: (&[Type], Type),
@@ -48,16 +62,18 @@ pub fn every_selection(
     let mut faults = 0;
     for selection in 1..256_u16 {
         let rows: Vec<u16> = (0..8).filter(|row| selection >> row & 1 == 1).collect();
-        let one_by_one = || {
-            let mut all = Vec::new();
-            for row in &rows {
-                all.extend(alone[usize::from(*row)].clone()?);
+        let mut wanted = (Vec::new(), None);
+        for row in &rows {
+            match alone[usize::from(*row)].clone() {
+                Ok(one) => wanted.0.extend(one),
+                Err(fault) => {
+                    wanted.1 = Some(fault);
+                    break;
+                }
             }
-            Ok(all)
-        };
-        let wanted: Answer = one_by_one();
-        faults += usize::from(wanted.is_err());
-        let got = answer(function, types, args(), 8, &rows);
+        }
+        faults += usize::from(wanted.1.is_some());
+        let got = written(function, types, args(), 8, &rows);
         assert_eq!(got, wanted, "{} {rows:?}", function.name);
     }
     faults

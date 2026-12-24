@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use nucleus_exec::functions::{Call, Function, Stop, families, function, unary};
+use nucleus_exec::functions::{Call, Fault, Function, Stop, families, function, unary};
 use nucleus_exec::vector::{Data, Span};
 use nucleus_exec::{ExecError, Form, Kind, Type, Vector};
 use nucleus_exec_testkit::kernels::{Answer, answer, every_selection};
@@ -131,6 +131,36 @@ fn a_call_with_another_number_of_arguments_is_refused() {
         }
     }
     assert!(all > 100, "{all}");
+    // Nor for a row that one of its vectors does not have. A constant has them all.
+    let column =
+        |len: usize| Arc::new(vector(Kind::Int4, &vec![Int(1); len], &cx.account).unwrap());
+    let one = vector(Kind::Int4, &[Int(1)], &cx.account).unwrap();
+    let one = Arc::new(one.into_constant().unwrap());
+    for (left, right, out, fits) in [
+        (column(3), column(3), 3, true),
+        (column(3), Arc::clone(&one), 3, true),
+        (column(2), Arc::clone(&one), 3, false),
+        (one, column(2), 3, false),
+        (column(3), column(3), 2, false),
+    ] {
+        let mut out = Vector::new(Kind::Int4, out, &cx.account).unwrap();
+        let args = [left, right];
+        let mut call = Call::new(&args, &[INT; 2], &[0, 2], &mut out, INT, &cx);
+        let done = function(177).unwrap().call(&mut call);
+        assert!(matches!(
+            (fits, done),
+            (true, Ok(())) | (false, Err(Stop::Whole(ExecError::Internal(_))))
+        ));
+    }
+    // A refusal that a kernel gives for a row is the call's, for which fewer rows are tried.
+    static REFUSED: Function = Function::strict(0, "refused", 0, |call| {
+        let row = usize::from(call.rows[0]);
+        let error = ExecError::OutOfMemory { wanted: 7 };
+        Err(Stop::Fault(Fault { row, error }))
+    });
+    let mut out = Vector::new(Kind::Int4, 1, &cx.account).unwrap();
+    let done = REFUSED.call(&mut Call::new(&[], &[], &[0], &mut out, INT, &cx));
+    assert_eq!(done, Err(Stop::Whole(ExecError::OutOfMemory { wanted: 7 })));
 }
 
 /// `array_out` without its quotes: what an element prints as is its type's to say.
