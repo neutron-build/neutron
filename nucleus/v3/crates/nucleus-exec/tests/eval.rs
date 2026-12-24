@@ -94,18 +94,18 @@ fn only_a_selected_row_raises_and_the_first_of_them_does() {
     );
     let done = run(&program, &[&a, &b], &[0, 2, 3, 4]);
     assert_eq!(
-        (done.rows.clone(), fault(&done)),
+        (done.rows.to_vec(), fault(&done)),
         (vec![0, 2, 3], Some((4, "22012".into())))
     );
     let done = run(&program, &[&a, &b], &[0, 1, 2, 3, 4]);
     assert_eq!(
-        (done.rows.clone(), fault(&done)),
+        (done.rows.to_vec(), fault(&done)),
         (vec![0], Some((1, "22012".into())))
     );
     // One row far behind: the pass over the rows by number.
     let done = run(&program, &[&a, &b], &[4]);
     assert_eq!(
-        (done.rows.clone(), fault(&done)),
+        (done.rows.to_vec(), fault(&done)),
         (vec![], Some((4, "22012".into())))
     );
 }
@@ -360,7 +360,7 @@ fn a_filter_ends_the_row_for_what_follows() {
         &[0, 1, 2, 3],
     );
     assert_eq!(
-        (done.rows.clone(), values(&done), fault(&done)),
+        (done.rows.to_vec(), values(&done), fault(&done)),
         (vec![0, 3], vec!["1".into(), "1".into()], None)
     );
     // No row left: still a column, and nothing evaluated.
@@ -687,4 +687,45 @@ fn a_program_that_is_not_well_formed_is_not_made() {
         make(&mut program);
         assert!(program.finish().is_err(), "{n}");
     }
+}
+
+/// The rows and the list of columns of an outcome are its holder's, and charged as long.
+#[test]
+fn what_a_program_gives_is_charged_until_it_is_dropped() {
+    let mut program = Builder::new();
+    program.column(0);
+    program.column(0);
+    program.output();
+    let program = program.finish().unwrap();
+    let (cx, account) = context(1 << 20, 1024);
+    let column = Arc::new(vector(Kind::Int4, &[Int(1); 1000], &cx.account).unwrap());
+    let ones = batch(vec![column], None).unwrap();
+    let mut evaluator = Evaluator::new();
+    evaluator.run(&program, &ones, &cx).unwrap();
+    let before = account.used();
+    let mut held = Vec::new();
+    for n in 1..10 {
+        held.push(evaluator.run(&program, &ones, &cx).unwrap());
+        assert_eq!(account.used(), before + n * (2 * 1000 + 8));
+    }
+    drop(held);
+    assert_eq!(account.used(), before);
+    // Refused at any of its charges: nothing is kept that is not charged, and with one byte
+    // more than the most it ever had it runs.
+    let mut most = None;
+    for cap in (0..20_000).rev().step_by(64) {
+        let (small, account) = context(cap, 1024);
+        let mut evaluator = Evaluator::new();
+        let done = evaluator.run(&program, &ones, &small);
+        match &done {
+            Ok(done) => assert_eq!((done.rows.len(), most), (1000, None), "{cap}"),
+            Err(error) => {
+                assert_eq!(error.parts().sqlstate, "53200", "{cap}");
+                most = most.or(Some(cap));
+            }
+        }
+        drop((done, evaluator));
+        assert_eq!(account.used(), 0, "{cap}");
+    }
+    assert!(most.is_some_and(|cap| cap < 10_000), "{most:?}");
 }

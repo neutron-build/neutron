@@ -255,3 +255,49 @@ fn input_functions_answer_as_postgres_does() {
 }
 
 include!("support/pg17_input.rs");
+
+/// A row's error quotes the whole of its value; when that does not fit it is the call's 53200,
+/// for which fewer rows are tried, and no error of the row with a text cut short.
+#[test]
+fn an_error_quotes_a_long_value_or_is_53200() {
+    let long: &'static str = String::leak("9".repeat(100_000));
+    for (oid, name, state) in [
+        (42, "value \"@\" is out of range for type integer", "22003"),
+        (
+            1242,
+            "invalid input syntax for type boolean: \"@\"",
+            "22P02",
+        ),
+    ] {
+        let (cx, _) = context(1 << 20, 1);
+        let args = [Arc::new(
+            vector(Kind::Bytes, &[Value::Text(long)], &cx.account).unwrap(),
+        )];
+        let kind = if oid == 42 { Kind::Int4 } else { Kind::Bool };
+        let words = name.replace('@', long);
+        for (cap, fits) in [(1000 + words.len(), true), (words.len(), false)] {
+            let (cx, account) = context(cap, 1);
+            let mut out = Vector::new(kind, 1, &cx.account).unwrap();
+            let mut call = Call {
+                args: &args,
+                rows: &[0],
+                out: &mut out,
+                cx: &cx,
+            };
+            let stop = (function(oid).unwrap().kernel)(&mut call).unwrap_err();
+            match stop {
+                Stop::Fault(fault) => {
+                    assert!(fits);
+                    let parts = fault.error.parts();
+                    assert_eq!((&*parts.sqlstate, &*parts.message), (state, &*words));
+                    assert!(account.used() >= words.len());
+                }
+                Stop::Whole(error) => {
+                    assert!(!fits);
+                    let wanted = words.len();
+                    assert_eq!(error, ExecError::OutOfMemory { wanted });
+                }
+            }
+        }
+    }
+}

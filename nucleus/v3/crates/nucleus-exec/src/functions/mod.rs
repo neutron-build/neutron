@@ -47,6 +47,17 @@ pub enum Stop {
     Whole(ExecError),
 }
 
+impl Stop {
+    /// The row's own error. One that is a refusal of memory, as [`ExecError::quoting`] gives
+    /// for a text that does not fit, is the whole call's: fewer rows may leave the room.
+    pub fn at(row: usize, error: ExecError) -> Stop {
+        match error {
+            ExecError::OutOfMemory { .. } => Stop::Whole(error),
+            error => Stop::Fault(Fault { row, error }),
+        }
+    }
+}
+
 impl From<ExecError> for Stop {
     fn from(error: ExecError) -> Stop {
         Stop::Whole(error)
@@ -174,10 +185,7 @@ pub fn unary<A: Cell, R: Cell>(
         let a = cells[row * step];
         let (value, bad) = f(a);
         if bad {
-            return Err(Stop::Fault(Fault {
-                row,
-                error: fail(a),
-            }));
+            return Err(Stop::at(row, fail(a)));
         }
         out[row] = value;
     }
@@ -230,10 +238,7 @@ pub fn binary<A: Cell, B: Cell, R: Cell>(
         let (a, b) = (left[row * left_step], right[row * right_step]);
         let (value, bad) = f(a, b);
         if bad {
-            return Err(Stop::Fault(Fault {
-                row,
-                error: fail(a, b),
-            }));
+            return Err(Stop::at(row, fail(a, b)));
         }
         out[row] = value;
     }

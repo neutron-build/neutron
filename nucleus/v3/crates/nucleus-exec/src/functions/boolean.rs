@@ -1,6 +1,7 @@
 //! bool: comparison, input and output (PG 17 `bool.c`).
 
-use super::{Fault, Function, Stop, total};
+use super::{Function, Stop, total};
+use crate::context::Context;
 use crate::error::ExecError;
 
 /// The family's table.
@@ -13,21 +14,24 @@ pub const FUNCTIONS: &[Function] = &[
 
 fn input(call: &mut super::Call<'_>) -> Result<(), Stop> {
     for row in call.rows.iter().map(|row| usize::from(*row)) {
-        let text = String::from_utf8_lossy(call.args[0].get_bytes(row)?);
+        let text = call.args[0].get_text(row)?;
         let word = text.trim_matches(is_space);
-        // Compared in place: a copy of the text would be memory that nobody charged.
-        let starts = |whole: &str, least: usize| {
-            let start = whole.get(..word.len());
-            word.len() >= least && start.is_some_and(|start| start.eq_ignore_ascii_case(word))
+        // The one word it can be, by its first letters as PG does it, and how much of the word
+        // is enough.
+        let (whole, least, value) = match word.as_bytes() {
+            [b't' | b'T', ..] => ("true", 1, true),
+            [b'y' | b'Y', ..] => ("yes", 1, true),
+            [b'o' | b'O', b'n' | b'N', ..] => ("on", 2, true),
+            [b'1', ..] => ("1", 1, true),
+            [b'f' | b'F', ..] => ("false", 1, false),
+            [b'n' | b'N', ..] => ("no", 1, false),
+            [b'o' | b'O', ..] => ("off", 2, false),
+            _ => ("0", 1, false),
         };
-        let value = if starts("true", 1) || starts("yes", 1) || starts("on", 2) || word == "1" {
-            true
-        } else if starts("false", 1) || starts("no", 1) || starts("off", 2) || word == "0" {
-            false
-        } else {
-            let error = invalid("boolean", &text);
-            return Err(Stop::Fault(Fault { row, error }));
-        };
+        let start = whole.get(..word.len());
+        if word.len() < least || !start.is_some_and(|start| start.eq_ignore_ascii_case(word)) {
+            return Err(Stop::at(row, invalid(call.cx, "boolean", text)));
+        }
         call.out.cells_mut::<bool>()?[row] = value;
     }
     Ok(())
@@ -48,9 +52,7 @@ pub(super) fn is_space(c: char) -> bool {
 }
 
 /// 22P02.
-pub(super) fn invalid(name: &str, text: &str) -> ExecError {
-    ExecError::data(
-        "22P02",
-        format!("invalid input syntax for type {name}: \"{text}\""),
-    )
+pub(super) fn invalid(cx: &Context, name: &str, text: &str) -> ExecError {
+    let message = format_args!("invalid input syntax for type {name}: \"{text}\"");
+    ExecError::quoting("22P02", message, &cx.account)
 }

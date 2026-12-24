@@ -11,6 +11,7 @@
 use std::sync::Arc;
 
 use crate::error::ExecError;
+use crate::memory::List;
 use crate::vector::Vector;
 
 /// The most physical rows of a batch.
@@ -104,10 +105,10 @@ impl Batch {
     }
 
     /// Its rows, put in `into` after what that held is dropped.
-    pub fn rows_into(&self, into: &mut Vec<u16>) {
-        into.clear();
+    pub fn rows_into(&self, into: &mut List<u16>) -> Result<(), ExecError> {
+        into.truncate(0);
         match &self.selection {
-            Some(rows) => into.extend_from_slice(rows),
+            Some(rows) => into.extend(rows.iter().copied()),
             // S3: the length fits a u16.
             None => into.extend((0..=u16::MAX).take(self.len)),
         }
@@ -115,8 +116,9 @@ impl Batch {
 
     /// Its rows.
     pub fn rows(&self) -> Vec<u16> {
-        let mut rows = Vec::new();
-        self.rows_into(&mut rows);
-        rows
+        match &self.selection {
+            Some(rows) => rows.to_vec(),
+            None => (0..=u16::MAX).take(self.len).collect(),
+        }
     }
 }

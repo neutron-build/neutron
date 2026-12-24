@@ -1,6 +1,7 @@
 //! The account (docs/R-1-memory.md M1, M3) and the errors' parts.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use nucleus_exec::memory::{Account, Capped, List, Reservation};
@@ -108,7 +109,7 @@ fn an_error_has_the_words_of_postgres() {
         (
             parts.sqlstate.into_owned(),
             parts.message.into_owned(),
-            parts.detail,
+            parts.detail.map(Cow::into_owned),
         )
     };
     let row = |code: &str, message: &str, detail: Option<&str>| {
@@ -139,6 +140,52 @@ fn an_error_has_the_words_of_postgres() {
 fn account(cap: usize) -> (Arc<Capped>, Arc<dyn Account>) {
     let capped = Capped::new(cap, None);
     (Arc::clone(&capped), capped)
+}
+
+#[test]
+fn an_error_that_quotes_a_value_holds_its_charge() {
+    let long = "é".repeat(500_000);
+    let (capped, of) = account(1_500_000);
+    let make = || ExecError::quoting("22P02", format_args!("no \"{long}\""), &of);
+    let error = make();
+    assert_eq!(capped.used(), 1_000_005);
+    assert_eq!(error.parts().message, format!("no \"{long}\""));
+    assert_eq!(error.to_string().len(), 1_000_005);
+    // A clone is the same text, and pays nothing.
+    let again = error.clone();
+    assert_eq!((again == error, capped.used()), (true, 1_000_005));
+    // One that does not fit is 53200 for the bytes of it, and nothing stays of it.
+    let wanted = 1_000_005;
+    assert_eq!(make(), ExecError::OutOfMemory { wanted });
+    let refused = error.detail(format_args!("{long}"), &of);
+    // The error is shared already: it stays as it was given.
+    assert_eq!(refused, again);
+    drop((refused, again));
+    assert_eq!(capped.used(), 0);
+    // Not one that the compiler would put into the text.
+    let one = std::hint::black_box(1);
+    let error = ExecError::data("22023", "a literal")
+        .detail(format_args!("of {one}"), &of)
+        .hint(format_args!("a literal too"), &of);
+    let parts = error.parts();
+    assert_eq!(
+        (parts.sqlstate, parts.message, parts.detail, parts.hint),
+        (
+            "22023".into(),
+            "a literal".into(),
+            Some("of 1".into()),
+            Some("a literal too".into())
+        )
+    );
+    assert_eq!(capped.used(), 4);
+    let wanted = 1_000_000;
+    let (_, small) = account(3);
+    assert_eq!(
+        ExecError::data("22023", "a literal").hint(format_args!("{long}"), &small),
+        ExecError::OutOfMemory { wanted }
+    );
+    drop(error);
+    assert_eq!(capped.used(), 0);
 }
 
 #[test]
