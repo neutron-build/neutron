@@ -1,16 +1,26 @@
-//! `t_latch_scope` (card A-4c-B; S-STORE §5.3, §15 I-LATCH, §15.1) and
-//! I-LATCH's row test on the tree's own writers, under the interleaving
+//! `t_latch_scope` (cards A-4c-B, A-4c-C; S-STORE §5.3, §15 I-LATCH, §15.1),
+//! I-LATCH's row test on the tree's own writers, and the reader form of
+//! `t_poison_before_unlatch` (§9.2, §15 I-FAIL-STOP), under the interleaving
 //! harness, each judged by the latch-scope tracker of `scope_support`.
 //!
 //! - `t_latch_scope_two_leaves`: §15.1's two-leaf fixture, and before it the
 //!   creation of a MapLeaf under its MapInner's latch. Mutants
 //!   LATCH-ACROSS-YIELD, NESTED-READ-UNDER-LATCH.
+//! - `t_latch_scope_map`: a MapLeaf's eviction paused in §4.1's window, while
+//!   writers exhaust the epoch-copy reserve and a checkpoint runs. Mutants
+//!   MAP-PARENT-UNDER-CHILD, MAP-DROP-BEFORE-REF, MAP-REF-SET-STALE.
 //! - `t_latch_scope_load`: a MapLeaf's load nested in a page's. Mutant
 //!   LOAD-ACROSS-YIELD.
+//! - `t_latch_scope_checkpoint`: step 2 waits for a frame whose holder then
+//!   records into a MapLeaf. Mutant CKPT-WAIT-HOLDING-MAP.
+//! - `t_latch_scope_floor`: a split that finds no frame while a gated writer
+//!   holds the pins that would free one. Mutant POOL-FLOOR-BLOCK.
 //! - `row_i_latch_writers`: a split against an insert of the same leaf and two
 //!   packing deletes. Mutant COUPLING-EARLY-RELEASE.
 //! - `row_i_latch_paths`: every write path of one thread. Mutants
 //!   PACK-RIGHT-FIRST, DELETE-LEFT-FIRST, FINISH-HOLD-DEEPER.
+//! - `t_poison_before_unlatch_reader`: a reader queued on a failing split's
+//!   root. Mutant POISON-AFTER-UNLATCH.
 
 mod btree_support;
 mod btree_wb_support;
@@ -22,21 +32,29 @@ use std::sync::Arc;
 
 use btree_support::{Shape, f_min};
 use btree_wb_support::{
-    Ctl, DoneOnDrop, Seen, build, evict_out, filler_cells, new_cell, said, shuttle_tag, small_cell,
-    store_at_floor, tree_of_height_3,
+    Ctl, DoneOnDrop, Msg, Seen, build, evict_out, filler_cells, new_cell, pages_of, pin, said,
+    shuttle_tag, small_cell, store_at_floor, tree_of_height_3,
 };
 use harness::{Bounds, Explore, Harness, Shuttle, at_yield, check};
 use nucleus_store::StoreError;
-use nucleus_store::btree::{BTree, Deleted, GcStep, Inserted, Marks, SweepPos, Swept};
-use nucleus_store::buf::{Hold, HookPoint, PageKey, Pool};
+use nucleus_store::btree::{
+    BTree, Deleted, GcStep, Inserted, Marks, RestartCause, SweepPos, Swept, TreeEvent,
+};
+use nucleus_store::buf::{CreateOutcome, Hold, HookPoint, PageKey, Pool};
+use nucleus_store::meta::Ref;
+use nucleus_store::page::Kind;
+use nucleus_store::poison::Sqlstate::DataCorrupted;
 use nucleus_store::sync::StdPrimitives;
 use scope_support::Tracker;
-
-use wb_support::drive::s3_new_page;
-
+use wb_support::ckpt::{check_image, ckpt_fixture, fixture_oracle, s1_checkpoint, s3_first_touch};
+use wb_support::drive::{s1_flip, s3_new_page};
+use wb_support::fail::{Holds, Tell, assert_stopped, hold_here};
 use wb_support::{H_MIN_TEST, WbFile, pin_read, wb_pool};
 
-use HookPoint::{EvictWrite, SweepEnded};
+use HookPoint::{
+    EvictWrite, GateExclusiveWaiting, LatchParked, LatchQueued, MapLeafRefSetting, SweepEnded,
+    Unpinned,
+};
 
 /// The executions of a sampled test: the harness's floor (§15).
 const EXECUTIONS: usize = 1000;
@@ -173,6 +191,93 @@ fn two_leaves<H: Harness>() -> Result<(), String> {
     tracker.check()
 }
 
+// ------------------------------------------------------- the map variant
+
+/// Two writers whose first touches of MapLeafs exhaust the epoch-copy reserve,
+/// a checkpoint, and a lookup through a MapLeaf whose eviction is paused in
+/// §4.1's two-step window.
+#[test]
+fn t_latch_scope_map() {
+    run("t_latch_scope_map", 0xA4CB_0002, map_variant::<Shuttle>).unwrap();
+}
+
+/// MapLeaf `i`'s current ref.
+fn home<H: Harness>(pool: &Pool<WbFile, H>, i: u64) -> Result<Ref, String> {
+    Ok(pool.latch_leaf_parent(i).map_err(said)?.leaf_ref())
+}
+
+fn map_variant<H: Harness>() -> Result<(), String> {
+    let (file, pool) = ckpt_fixture::<H>(31, &[29], &[0], false)?;
+    let pool: Shared<H> = Arc::new(pool);
+    let oracle = fixture_oracle(31, &[29], &[0])?;
+    let tracker = tracked(&pool);
+    // Three of the reserve's five frames hold copies before the writers start.
+    let touch = |leaves: &'static [u64]| {
+        let (pool, tracker) = (Arc::clone(&pool), tracker.clone());
+        move || -> Result<(), StoreError> {
+            for &i in leaves {
+                let p = pin(&pool, mapleaf(i), &Hold::nothing())?;
+                s3_first_touch(&pool, &p, 0)?;
+                drop(p);
+                tracker.returned(0);
+            }
+            Ok(())
+        }
+    };
+    touch(&[1, 2, 3])().map_err(said)?;
+    let homes: Vec<Ref> = (0..8).map(|i| home(&pool, i)).collect::<Result<_, _>>()?;
+    let ctl = Ctl::<usize, H>::new(shuttle_tag)?;
+    pool.set_hook(Some(ctl.pool_hook()));
+    ctl.pause_when("E", |msg| msg.is_pool_at(MapLeafRefSetting, mapleaf(0)))?;
+    let frame = pool
+        .frame_of(mapleaf(0))
+        .map_err(said)?
+        .ok_or("MapLeaf 0 is not resident")?;
+    let evictor = {
+        let pool = Arc::clone(&pool);
+        spawn(&ctl, move || {
+            pool.evict_frame(frame, &Hold::nothing()).map(|_| ())
+        })
+    };
+    until(&ctl, "E")?;
+    tracker.check()?;
+    let lookup = {
+        let (pool, tracker) = (Arc::clone(&pool), tracker.clone());
+        spawn(&ctl, move || {
+            let found = pin_read(&pool, lpid(1));
+            tracker.returned(0);
+            found
+        })
+    };
+    let writers = [spawn(&ctl, touch(&[4, 5])), spawn(&ctl, touch(&[6, 7]))];
+    let checkpoint = {
+        let (pool, tracker) = (Arc::clone(&pool), tracker.clone());
+        spawn(&ctl, move || {
+            let root = s1_checkpoint(&pool);
+            tracker.returned(0);
+            root
+        })
+    };
+    let found = joined::<H, _>(lookup)?;
+    if found != 0x40 {
+        return Err(format!("the lookup read {found:#x}, a stale home's page"));
+    }
+    for writer in writers {
+        joined::<H, _>(writer)?;
+    }
+    let root = joined::<H, _>(checkpoint)?;
+    for (i, was) in (0u64..).zip(&homes) {
+        let now = home(&pool, i)?;
+        if now != *was {
+            return Err(format!("the map phase moved MapLeaf {i}'s home to {now:?}"));
+        }
+    }
+    ctl.release("E")?;
+    joined::<H, _>(evictor)?;
+    check_image(&file, root, &oracle, 1, &pool, root.level)?;
+    tracker.check()
+}
+
 // ------------------------------------------------------ the nested load
 
 /// The load of an evicted MapLeaf, nested in a page's load, finds every frame
@@ -238,6 +343,168 @@ fn nested_load<H: Harness>() -> Result<(), String> {
         return Err(format!("page 1 reads {found:#x}"));
     }
     drop(held);
+    tracker.check()
+}
+
+// ------------------------------------------------ the checkpoint variant
+
+/// Step 2 waits for a frame whose holder then records into a MapLeaf.
+#[test]
+fn t_latch_scope_checkpoint() {
+    run(
+        "t_latch_scope_checkpoint",
+        0xA4CB_0004,
+        checkpoint_variant::<Shuttle>,
+    )
+    .unwrap();
+}
+
+fn checkpoint_variant<H: Harness>() -> Result<(), String> {
+    let (file, pool) = ckpt_fixture::<H>(31, &[5], &[], false)?;
+    let pool: Shared<H> = Arc::new(pool);
+    let oracle = fixture_oracle(31, &[5], &[])?;
+    let tracker = tracked(&pool);
+    let ctl = Ctl::<usize, H>::new(shuttle_tag)?;
+    pool.set_hook(Some(ctl.pool_hook()));
+    ctl.report("C waits", |msg| msg.is_pool_at(LatchParked, lpid(5)))?;
+    let holds = Arc::new(Holds::<H>::new());
+    let tell: Tell = {
+        let ctl = ctl.clone();
+        Arc::new(move |name| {
+            let _ = ctl.note(name);
+        })
+    };
+    // W frees page 5 as the tree's free does.
+    let writer = {
+        let (pool, tracker) = (Arc::clone(&pool), tracker.clone());
+        let holds = Arc::clone(&holds);
+        spawn(&ctl, move || -> Result<(), StoreError> {
+            let g = pool.gate_shared()?;
+            let leaf = pin(&pool, mapleaf(1), &Hold::gated(&g))?;
+            let mut page = pin(&pool, lpid(5), &Hold::gated(&g))?.into_exclusive()?;
+            hold_here(&holds, &tell, "W holds")?;
+            page.write_guard(g.epoch())?;
+            let old = pool.set_entry(5, Ref::NULL, &g)?;
+            page.mark_freed()?;
+            drop(page);
+            pool.supersede(old, &g)?;
+            pool.release_lpid(5)?;
+            drop((leaf, g));
+            tracker.returned(0);
+            Ok(())
+        })
+    };
+    match ctl.next_event()? {
+        Seen::Note("W holds") => {}
+        other => return Err(format!("W reached {other:?}")),
+    }
+    let checkpoint = {
+        let (pool, tracker) = (Arc::clone(&pool), tracker.clone());
+        spawn(&ctl, move || {
+            let root = s1_checkpoint(&pool);
+            tracker.returned(0);
+            root
+        })
+    };
+    until(&ctl, "C waits")?;
+    holds.release("W holds").map_err(said)?;
+    joined::<H, _>(writer)?;
+    let root = joined::<H, _>(checkpoint)?;
+    check_image(&file, root, &oracle, 1, &pool, root.level)?;
+    tracker.check()
+}
+
+// ----------------------------------------------------- the floor variant
+
+/// Every frame is held; a split under the root needs one; the pins that would
+/// free one belong to a gated writer queued on that root, behind which a flip
+/// is pending.
+#[test]
+fn t_latch_scope_floor() {
+    run("t_latch_scope_floor", 0xA4CB_0005, floor_variant::<Shuttle>).unwrap();
+}
+
+fn floor_variant<H: Harness>() -> Result<(), String> {
+    let (_file, pool) = store_at_floor::<H>(f_min(3, 3), 4, 3, 3).map_err(said)?;
+    let pool: Shared<H> = Arc::new(pool);
+    let room = Shape::leaf(vec![small_cell(&[0x10], 1, 5, &[1]).map_err(said)?]);
+    let full = Shape::leaf(filler_cells(&[0x40], 5, 30).map_err(said)?);
+    let root = build(&pool, &Shape::inner(vec![(room, vec![0x18])], full)).map_err(said)?;
+    let tracker = tracked(&pool);
+    tracker.learn(&pool, &[root]).map_err(said)?;
+    let mut pages = Vec::new();
+    for x in pages_of(&pool, root).map_err(said)? {
+        pages.push(pin(&pool, lpid(x), &Hold::nothing()).map_err(said)?);
+    }
+    let mut held = Vec::new();
+    // W's own frames: two of the ones §5.4 counts for a thread's reservation.
+    let frames = pool.stats().map_err(said)?.free;
+    while pool.stats().map_err(said)?.free > 2 {
+        held.push(pool.reserve_with(&Hold::nothing()).map_err(said)?);
+    }
+    if frames < 3 {
+        return Err("the pool is full before the threads start".into());
+    }
+    let ctl = Ctl::<usize, H>::new(shuttle_tag)?;
+    pool.set_hook(Some(ctl.pool_hook()));
+    ctl.pause_when("A", |msg| {
+        matches!(
+            msg,
+            Msg::Tree {
+                event: TreeEvent::PlanReady { .. },
+                ..
+            }
+        )
+    })?;
+    ctl.report("W queued", move |msg| {
+        msg.is_pool_at(LatchQueued, lpid(root))
+    })?;
+    ctl.report("S1 waits", |msg| {
+        msg.is_pool_at(GateExclusiveWaiting, lpid(0))
+    })?;
+    ctl.report("A restarts", |msg| {
+        matches!(
+            msg,
+            Msg::Tree {
+                event: TreeEvent::Restart {
+                    cause: RestartCause::NoFrame,
+                    ..
+                },
+                ..
+            }
+        )
+    })?;
+    let insert = |cell: btree_support::Cell, frames: usize| {
+        let (pool, tracker, hook) = (Arc::clone(&pool), tracker.clone(), ctl.tree_hook());
+        spawn(&ctl, move || -> Result<Inserted, StoreError> {
+            let mut own = Vec::new();
+            for _ in 0..frames {
+                own.push(pool.reserve_with(&Hold::nothing())?);
+            }
+            let out = BTree::at(&*pool, root)
+                .with_hook(hook)
+                .insert(&cell.key, &cell.value, 0);
+            tracker.returned(0);
+            drop(own);
+            out
+        })
+    };
+    let a = insert(new_cell(5, 7).map_err(said)?, 0);
+    until(&ctl, "A")?;
+    let w = insert(small_cell(&[0x10], 2, 5, &[1]).map_err(said)?, 2);
+    until(&ctl, "W queued")?;
+    let flip = {
+        let pool = Arc::clone(&pool);
+        spawn(&ctl, move || s1_flip(&pool))
+    };
+    until(&ctl, "S1 waits")?;
+    ctl.release("A")?;
+    until(&ctl, "A restarts")?;
+    joined::<H, _>(w)?;
+    joined::<H, _>(a)?;
+    joined::<H, _>(flip)?;
+    drop((held, pages));
+    BTree::at(&*pool, root).check().map_err(said)?;
     tracker.check()
 }
 
@@ -396,4 +663,85 @@ fn paths() -> Result<(), String> {
         }
     }
     Err("the sweep does not end in 64 steps".into())
+}
+
+// ------------------------------------------ t_poison_before_unlatch, reader
+
+/// A reader queued on the leaf root a failing split holds (§9.2 items 1 and
+/// 2): the split fails with XX001 when a frame already holds the second page
+/// it creates, and the reader gets the error.
+#[test]
+fn t_poison_before_unlatch_reader() {
+    run(
+        "t_poison_before_unlatch_reader",
+        0xA4CB_0007,
+        reader_and_split::<Shuttle>,
+    )
+    .unwrap();
+}
+
+fn reader_and_split<H: Harness>() -> Result<(), String> {
+    let (_file, pool) = store_at_floor::<H>(f_min(3, 3), 4, 3, 3).map_err(said)?;
+    let pool: Shared<H> = Arc::new(pool);
+    let cells = filler_cells(&[0x01], 5, 30).map_err(said)?;
+    let key = cells.first().ok_or("no cell")?.key.clone();
+    let root = build(&pool, &Shape::leaf(cells)).map_err(said)?;
+    // The damage: a live frame of an LPID the bitmap calls free.
+    let next = pool.lpid_stats().map_err(said)?.next_lpid;
+    let res = pool.reserve_with(&Hold::nothing()).map_err(said)?;
+    let g = pool.gate_shared().map_err(said)?;
+    match pool.create(res, lpid(next + 1), Kind::Leaf, g.epoch()) {
+        Ok(CreateOutcome::Created(made)) => drop(made),
+        Ok(_) => return Err("the damaged page was not made".into()),
+        Err(e) => return Err(said(e)),
+    }
+    drop(g);
+    let tracker = tracked(&pool);
+    let ctl = Ctl::<usize, H>::new(shuttle_tag)?;
+    pool.set_hook(Some(ctl.pool_hook()));
+    ctl.pause_when("S", |msg| {
+        matches!(
+            msg,
+            Msg::Tree {
+                event: TreeEvent::Allocated { .. },
+                ..
+            }
+        )
+    })?;
+    ctl.report("R waits", move |msg| {
+        msg.is_pool_at(LatchParked, lpid(root))
+    })?;
+    let split = {
+        let (pool, hook) = (Arc::clone(&pool), ctl.tree_hook());
+        let new = new_cell(5, 7).map_err(said)?;
+        spawn(&ctl, move || {
+            BTree::at(&*pool, root)
+                .with_hook(hook)
+                .insert(&new.key, &new.value, 0)
+        })
+    };
+    let s = until(&ctl, "S")?;
+    let reader = {
+        let (pool, tracker) = (Arc::clone(&pool), tracker.clone());
+        spawn(&ctl, move || {
+            let found = BTree::at(&*pool, root).get(&key);
+            tracker.returned(0);
+            found
+        })
+    };
+    until(&ctl, "R waits")?;
+    // S stops once it has let the root go, until the reader has its answer.
+    ctl.pause_when("S let go", move |msg| {
+        msg.tag() == s && msg.is_pool_at(Unpinned, lpid(root))
+    })?;
+    ctl.release("S")?;
+    until(&ctl, "S let go")?;
+    let read = H::join(reader)?;
+    ctl.release("S let go")?;
+    let split = H::join(split)?;
+    assert_stopped("the reader", &read, DataCorrupted)?;
+    if !matches!(split, Err(StoreError::Corrupt(_))) {
+        return Err(format!("the split ended with {split:?}"));
+    }
+    tracker.check()
 }
