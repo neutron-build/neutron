@@ -8439,6 +8439,7 @@ outer x.a | SELECT (SELECT 1 AS k GROUP BY 1, COALESCE(x.a, y.a) ORDER BY a) FRO
 binds | SELECT (SELECT 1 AS k GROUP BY 1, a ORDER BY COALESCE(x.a, y.a)) FROM t x FULL JOIN u y USING (a) GROUP BY (SELECT 1 AS k GROUP BY 1, COALESCE(x.a, y.a) ORDER BY a)
 outer x.a | SELECT (SELECT 1 AS k GROUP BY a, COALESCE(x.a, y.a) ORDER BY COALESCE(x.a, y.a), a) FROM t x FULL JOIN u y USING (a) GROUP BY (SELECT 1 AS k GROUP BY a, COALESCE(x.a, y.a) ORDER BY a, COALESCE(x.a, y.a))
 binds | SELECT (SELECT 1 AS k GROUP BY COALESCE(x.a, y.a), a ORDER BY COALESCE(x.a, y.a), 1, COALESCE(x.a, y.a), a) FROM t x FULL JOIN u y USING (a) GROUP BY (SELECT 1 AS k GROUP BY a, COALESCE(x.a, y.a) ORDER BY a, 1, COALESCE(x.a, y.a))
+outer x.a | SELECT (SELECT 1 AS k ORDER BY (SELECT a AS z), (SELECT COALESCE(x.a, y.a) AS z)) FROM t x FULL JOIN u y USING (a) GROUP BY (SELECT 1 AS k ORDER BY (SELECT a AS z), (SELECT a AS z))
 binds | SELECT (SELECT c + 1) FROM t GROUP BY (SELECT c + 0), (SELECT c + 1)";
 
 /// One row, `answer | statement`, bound; which kind of answer it has.
@@ -8485,7 +8486,7 @@ fn t_grouping_rows() {
     for row in GROUPING_NUMBERS.lines() {
         asked[grouping_row(&c, row)] += 1;
     }
-    assert_eq!(asked, [7, 0, 12, 0]);
+    assert_eq!(asked, [7, 0, 13, 0]);
     // An operand's check comes before the length of its select list, 1,665 here.
     let long = format!("SELECT a, count(*){} FROM t", ", 1".repeat(1_663));
     for sql in [format!("{long} UNION SELECT 1"), long] {
