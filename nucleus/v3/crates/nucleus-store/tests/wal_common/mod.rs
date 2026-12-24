@@ -581,11 +581,58 @@ pub fn no_space(op: &'static str, path: &str) -> EnvError {
     }
 }
 
-/// The log and the arms.
+/// What a test runs inside one call ([`HookEnv::during`]).
+struct During {
+    op: &'static str,
+    path: String,
+    a: u64,
+    run: Box<dyn FnOnce() + Send>,
+}
+
+impl std::fmt::Debug for During {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "During({} {} {})", self.op, self.path, self.a)
+    }
+}
+
+/// Logs `call`, runs what the test placed inside it, then fails it with the
+/// first armed fault it matches. The lock is held for neither the run nor
+/// the inner call.
+fn enter(hooks: &Mutex<Hooks>, call: Call) -> Result<(), EnvError> {
+    let run = {
+        let mut h = hooks_lock(hooks);
+        h.log.push(call.clone());
+        let at = h
+            .during
+            .iter()
+            .position(|d| d.op == call.op && d.path == call.path && d.a == call.a);
+        at.map(|i| h.during.remove(i).run)
+    };
+    if let Some(run) = run {
+        run();
+    }
+    let mut h = hooks_lock(hooks);
+    if h.refuse_writes && is_write_class(call.op) {
+        return Err(EnvError::ReadOnly { path: call.path });
+    }
+    let hit = h.arms.iter().position(|arm| arm.matches(&call));
+    if let Some(i) = hit {
+        let arm = if h.arms[i].once {
+            h.arms.remove(i)
+        } else {
+            h.arms[i].clone()
+        };
+        return Err(arm.error);
+    }
+    Ok(())
+}
+
+/// The log, the arms and the runs.
 #[derive(Debug, Default)]
 struct Hooks {
     log: Vec<Call>,
     arms: Vec<Arm>,
+    during: Vec<During>,
     refuse_writes: bool,
 }
 
@@ -684,23 +731,26 @@ impl<E: Env> HookEnv<E> {
             .collect()
     }
 
-    /// Logs `call`, then fails it with the first armed fault it matches.
+    /// Runs `run` once, on the calling thread, inside the next call that
+    /// matches exactly, before the inner `Env` is called and with no lock of
+    /// the hook held: a test places other calls of the code under test there.
+    pub fn during(
+        &self,
+        op: &'static str,
+        path: &str,
+        a: u64,
+        run: impl FnOnce() + Send + 'static,
+    ) {
+        hooks_lock(&self.hooks).during.push(During {
+            op,
+            path: path.to_string(),
+            a,
+            run: Box::new(run),
+        });
+    }
+
     fn enter(&self, call: Call) -> Result<(), EnvError> {
-        let mut h = hooks_lock(&self.hooks);
-        h.log.push(call.clone());
-        if h.refuse_writes && is_write_class(call.op) {
-            return Err(EnvError::ReadOnly { path: call.path });
-        }
-        let hit = h.arms.iter().position(|arm| arm.matches(&call));
-        if let Some(i) = hit {
-            let arm = if h.arms[i].once {
-                h.arms.remove(i)
-            } else {
-                h.arms[i].clone()
-            };
-            return Err(arm.error);
-        }
-        Ok(())
+        enter(&self.hooks, call)
     }
 }
 
@@ -833,27 +883,8 @@ pub struct HookFile<F: File> {
 impl<F: File> HookFile<F> {
     /// Logs and arms a file call, as [`HookEnv::enter`].
     fn enter(&self, op: &'static str, a: u64, b: u64) -> Result<(), EnvError> {
-        let call = Call {
-            op,
-            path: self.path.clone(),
-            a,
-            b,
-        };
-        let mut h = hooks_lock(&self.hooks);
-        h.log.push(call.clone());
-        if h.refuse_writes && is_write_class(op) {
-            return Err(EnvError::ReadOnly { path: call.path });
-        }
-        let hit = h.arms.iter().position(|arm| arm.matches(&call));
-        if let Some(i) = hit {
-            let arm = if h.arms[i].once {
-                h.arms.remove(i)
-            } else {
-                h.arms[i].clone()
-            };
-            return Err(arm.error);
-        }
-        Ok(())
+        let path = self.path.clone();
+        enter(&self.hooks, Call { op, path, a, b })
     }
 }
 

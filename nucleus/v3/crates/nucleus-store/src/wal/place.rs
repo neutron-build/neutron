@@ -16,7 +16,7 @@
 //! [`place`] is arithmetic. It neither knows nor cares whether the next
 //! segment exists: a reservation that hops does nothing about that segment
 //! (§12.4), and the writer makes it durable before its first write there
-//! (§12.5; card A-6c).
+//! (§12.5; `super::writer`).
 
 use crate::store::StoreError;
 use crate::wal::record::SEGMENT_END_LEN;

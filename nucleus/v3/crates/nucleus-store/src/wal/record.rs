@@ -47,12 +47,14 @@ pub(crate) const CRC_AT: usize = 8;
 /// Where `lsn` sits: the first byte under the CRC and the first chain field.
 pub(crate) const LSN_AT: usize = 12;
 /// Where `prev_lsn` sits.
-const PREV_LSN_AT: usize = 20;
+pub(crate) const PREV_LSN_AT: usize = 20;
 /// Where `prev_crc` sits.
-const PREV_CRC_AT: usize = 28;
-/// Where `kind` sits: the first byte after the chain fields, where the part
-/// of the CRC that [`encode`] computes starts (§12.2's design note).
-pub(crate) const KIND_AT: usize = 32;
+pub(crate) const PREV_CRC_AT: usize = 28;
+/// Where `kind` sits: the first byte after the chain fields.
+const KIND_AT: usize = 32;
+/// Where `commit_ts` sits: the header's last field, which a commit's seal
+/// sets (§12.4, I-WAL-TS-ORDER; card A-6c).
+pub(crate) const COMMIT_TS_AT: usize = 45;
 
 // The table, checked at compile time: each field starts where the one
 // before it ends, and the header ends after `kind` (1), `txn.boot` (4),
@@ -63,7 +65,8 @@ const _: () = assert!(LSN_AT == CRC_AT + 4);
 const _: () = assert!(PREV_LSN_AT == LSN_AT + 8);
 const _: () = assert!(PREV_CRC_AT == PREV_LSN_AT + 8);
 const _: () = assert!(KIND_AT == PREV_CRC_AT + 4);
-const _: () = assert!(RECORD_HEADER_LEN == KIND_AT + 1 + 4 + 8 + 8);
+const _: () = assert!(COMMIT_TS_AT == KIND_AT + 1 + 4 + 8);
+const _: () = assert!(RECORD_HEADER_LEN == COMMIT_TS_AT + 8);
 const _: () = assert!(SEGMENT_END_LEN == RECORD_HEADER_LEN as u64);
 
 /// A record's kind (§12.2: `kind u8 1 Commit | 2 Chunk | 3 CommitMarker |

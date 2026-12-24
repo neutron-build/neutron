@@ -79,6 +79,11 @@
 //!   parent (§6.5); the pack step; the free of a merged page, through
 //!   `write_guard`, in the operation that unlinks it (§4.2, §5.6
 //!   I-LINK-ATOMIC); and the root collapse (§6.3).
+//! - `wal` (cards A-6a, A-6b, A-6c): the record codec, segments, the walk,
+//!   and the group-commit writer: one leaf critical section that places and
+//!   seals a record, writes and syncs outside it, `written_end` and
+//!   `durable_end` over the contiguous prefix, and the `synchronous_commit`
+//!   acks (§12).
 //! - `page`'s slotted body and `store` (card A-0, re-based on §3.1 by card
 //!   A-2): the E0 spike's page format with its page id and error type,
 //!   copied with provenance from `spikes/e0-btree`. They meet E0's
@@ -118,8 +123,10 @@
 //!   latch-scope tracker (§5.3): A-4c;
 //! - no tree directory or root table (§6.8): A-7b;
 //! - WAL: the record codec (§12.2, §12.3) is card A-6a's; segments, the
-//!   writer and the walk (§12.1, §12.4–§12.6): A-6b, A-6c, A-6d; the
-//!   checkpoint (§13): A-7b, A-7c; recovery (§14): A-7d.
+//!   serial appender and the walk (§12.1, §12.5), card A-6b's;
+//!   the group-commit writer (§12.4), card A-6c's; chunked transactions
+//!   (§12.6, §12.7): A-6d; the checkpoint (§13): A-7b, A-7c; recovery
+//!   (§14): A-7d.
 //!
 //! Every later A-card that removes a departure deletes or narrows its line.
 #![deny(clippy::indexing_slicing)]
