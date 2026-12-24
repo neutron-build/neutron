@@ -23,7 +23,7 @@
 //! | `queue`, with `progressed` | the two frontiers, the bytes in flight, the running sync, the stop | nothing; every wait is made under it |
 //! | `handles` | the open segments, which of them this boot made usable, and a creation's failure | one segment's [`ensure_segment`], or one `open` for a sync |
 //!
-//! `order` then `section` is the only nesting. A thread sleeps only in
+//! `order` then `section` is the only nesting. A thread waits only in
 //! [`Writer::commit`] and in an append that finds the buffer full, holding
 //! no lock of the writer.
 //!
@@ -68,7 +68,7 @@
 //! - **`W_buf`** (R-1-memory §5, §7.1). The bytes admitted and not yet below
 //!   `written_end` are at most `w_buf`. An append is admitted before it
 //!   takes `order` or `section`. One that finds no room writes the reserved
-//!   flights itself, since perhaps nobody else will, and sleeps only when
+//!   flights itself, since perhaps nobody else will, and waits only when
 //!   every one is claimed. Admitted bytes go back exactly once: with the
 //!   flight that holds them, when `written_end` passes it, or by a drop
 //!   guard, for what no flight took.
@@ -83,7 +83,7 @@
 //!   makes its segment and writes, a sync ends its `sync_data`. What such a
 //!   step moves is true, and acks nobody once the stop is set.
 //! - **No lost wake-up.** A waiter reads `epoch` with the state it judged,
-//!   and sleeps only if `epoch` has not moved since. Whatever could end a
+//!   and waits only if `epoch` has not moved since. Whatever could end a
 //!   wait, a frontier's move, a stop, and room or a new flight for an
 //!   appender, moves `epoch` under `queue` and then notifies.
 //!
@@ -317,7 +317,7 @@ where
     section: Mutex<P, Section>,
     /// The frontiers, the room and the stop.
     queue: Mutex<P, Queue>,
-    /// Notified after every move of `Queue::epoch` that a sleeper may wait
+    /// Notified after every move of `Queue::epoch` that a waiter may wait
     /// for.
     progressed: Condvar<P>,
     /// The segments' files.
@@ -717,7 +717,7 @@ where
     /// of the commit whose record ends there (I-ACK-PREFIX, §12.4), and
     /// §13's step 1 as `commit(wal_ckpt_end, On)`.
     ///
-    /// It writes flights and syncs while there is some to do, and sleeps
+    /// It writes flights and syncs while there is some to do, and waits
     /// otherwise. While one thread syncs, the others write and wait, and the
     /// next sync covers them all: the group commit.
     ///
