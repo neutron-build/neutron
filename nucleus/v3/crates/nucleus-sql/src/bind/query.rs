@@ -1239,8 +1239,17 @@ impl Binder<'_> {
                 let bound = self.bind_query_with(query, false)?;
                 Ok(SetExpr::Query(Box::new(bound)))
             }
-            // A set operation never reaches this function: `bind_set_expr` walks its chain.
-            ASetExpr::SetOperation { .. } => Err(BindError::NoStatement(usize::MAX)),
+            // A right operand that INTERSECT makes a set operation is the parenthesized
+            // one (card C-2y, D-1).
+            ASetExpr::SetOperation { .. } => {
+                let body = self.bind_set_expr(node, None)?;
+                let outputs = set_outputs(&body).to_vec();
+                Ok(SetExpr::Query(Box::new(BoundQuery {
+                    body,
+                    outputs,
+                    ..empty_query()
+                })))
+            }
             ASetExpr::Table(_) => Err(not_supported("TABLE")),
             ASetExpr::Insert(_)
             | ASetExpr::Update(_)
@@ -3117,156 +3126,163 @@ fn set_output_types(outputs: &mut [OutputColumn], from: usize, types_in: &[PgTyp
     }
 }
 
-/// Coerce a query's outputs to an INSERT's target columns in the assignment
-/// context (§3.8): 42804 `column "%s" is of type %s but expression is of type %s`.
+/// An INSERT's source query coerced to its target columns in the assignment context
+/// (§3.8): 42804 `column "%s" is of type %s but expression is of type %s`. A SELECT,
+/// through its parentheses, takes the coercions in its select list, where an unknown item
+/// takes its column's type (card C-2n, D-5), and a typed NULL of a column with a
+/// typmod its length-coercion node ([`coerce_null_item`]). A set operation or a VALUES
+/// list whose outputs need one is the FROM subquery of a SELECT of the coerced columns, as
+/// PG17's `transformInsertStmt` makes it: its own steps and clauses are over the values
+/// as they are written (card C-2y, D-2). That SELECT is of the innermost level.
 pub(crate) fn coerce_query_to_columns(
     b: &mut Binder<'_>,
     query: &mut BoundQuery,
     targets: &[(PgType, String)],
 ) -> Result<(), BindError> {
-    coerce_body_to_columns(b, &mut query.body, targets)?;
-    // An output the source left unknown took its column's type above (card
-    // C-2n, D-5): so does each list of outputs over it, through parentheses.
-    let mut query = query;
-    loop {
-        for (output, (ty, _)) in query.outputs.iter_mut().zip(targets) {
-            if output.r#type.is_unknown() {
-                output.r#type = *ty;
-            }
-        }
-        match &mut query.body {
-            SetExpr::Query(inner) => query = inner,
-            SetExpr::Select(_) | SetExpr::Values(_) | SetExpr::SetOperation { .. } => {
-                return Ok(());
-            }
-        }
-    }
-}
-
-/// An INSERT's source coerced into the target columns (§3.8; card C-2i, D-1,
-/// follow-up C-2f-F1): (1) the source's output types are read before any
-/// leaf is coerced; (2) each leaf is coerced into its column in assignment
-/// context, as at the base, where a typed or unknown NULL takes the column's
-/// typmod with no node (§3.4's shortcut for a scalar NULL, card C-2e's D-1);
-/// (3) a column whose source typmod differs from its target's, the target
-/// having one, gets §3.4's length-coercion node over every leaf of it that
-/// is such a NULL: PG 17.11 coerces the source's output column and checks
-/// EXECUTE on the length function unless its planner pulls the source up and
-/// folds the strict call (§8 O-8). The row path, a plain VALUES source, keeps
-/// the shortcut. A leaf that already has its node keeps it, and a leaf
-/// already of the target's typmod is left as it is.
-fn coerce_body_to_columns(
-    b: &mut Binder<'_>,
-    body: &mut SetExpr,
-    targets: &[(PgType, String)],
-) -> Result<(), BindError> {
-    // (1) The source's types: a SELECT item's own, a VALUES column's common
-    // typmod (card C-2f, D-4), a set operation's (card C-2f, D-2).
-    let source: Vec<PgType> = set_outputs(body).iter().map(|o| o.r#type).collect();
-    let one = |b: &mut Binder<'_>, expr: &mut Expr, ty: PgType, name: &str| {
-        let moved = std::mem::replace(expr, Expr::placeholder());
-        *expr = coerce::to_column(b, moved, ty, name)?;
-        Ok::<(), BindError>(())
-    };
-    match body {
-        SetExpr::Select(select) => {
-            for (item, (ty, name)) in select.select_list.iter_mut().zip(targets.iter()) {
-                one(b, &mut item.expr, *ty, name)?;
-            }
-            for (output, (ty, _)) in select.outputs.iter_mut().zip(targets.iter()) {
-                output.r#type = *ty;
-            }
-        }
-        SetExpr::Values(values) => {
-            for row in &mut values.rows {
-                for (expr, (ty, name)) in row.iter_mut().zip(targets.iter()) {
-                    one(b, expr, *ty, name)?;
-                }
-            }
-            for (output, (ty, _)) in values.outputs.iter_mut().zip(targets.iter()) {
-                output.r#type = *ty;
-            }
-        }
-        SetExpr::Query(query) => {
-            // A parenthesized query is its body: the recursive call makes the
-            // three steps there.
-            coerce_body_to_columns(b, &mut query.body, targets)?;
+    if the_select(&query.body).is_none() {
+        let same = |(output, (ty, _)): (&OutputColumn, &(PgType, String))| {
+            output.r#type.oid == ty.oid && (ty.typmod < 0 || output.r#type.typmod == ty.typmod)
+        };
+        if query.outputs.iter().zip(targets).all(same) {
             return Ok(());
         }
-        SetExpr::SetOperation { .. } => {
-            let types: Vec<PgType> = targets.iter().map(|(ty, _)| *ty).collect();
-            // The outputs of a set operation are typed, an all-unknown column's
-            // text, so a refusal is the column's (card C-2n, D-5).
-            let failure = |at: usize| {
-                Failure::Column(targets.get(at).map_or("", |(_, name)| name).to_owned())
-            };
-            coerce_set_outputs(b, body, 0, &types, &failure)?;
-        }
+        let source = std::mem::replace(query, empty_query());
+        *query = select_from(b, source, targets)?;
+        return Ok(());
     }
-    // (3) A column of another source typmod than its target's: each typed NULL
-    // of the target's type in it takes the length node.
-    for (k, (ty, _)) in targets.iter().enumerate() {
-        if ty.typmod == -1 || source.get(k).is_none_or(|s| s.typmod == ty.typmod) {
-            continue;
+    // The outputs of the SELECT are typed with it, and each list over it, through parentheses.
+    let mut query = query;
+    loop {
+        match &mut query.body {
+            SetExpr::Select(select) => {
+                for ((item, output), (ty, name)) in select
+                    .select_list
+                    .iter_mut()
+                    .zip(&mut select.outputs)
+                    .zip(targets)
+                {
+                    let typmod = item.expr.ty.typmod;
+                    let moved = std::mem::replace(&mut item.expr, Expr::placeholder());
+                    item.expr = coerce::to_column(b, moved, *ty, name)?;
+                    if ty.typmod >= 0 && typmod != ty.typmod {
+                        coerce_null_item(b, &mut item.expr, *ty);
+                    }
+                    output.r#type = *ty;
+                }
+                query.outputs.clone_from(&select.outputs);
+                return Ok(());
+            }
+            SetExpr::Query(_) => {}
+            // `the_select` found the SELECT.
+            SetExpr::Values(_) | SetExpr::SetOperation { .. } => return Ok(()),
         }
-        coerce_null_leaves(b, body, k, *ty);
+        for (output, (ty, _)) in query.outputs.iter_mut().zip(targets) {
+            output.r#type = *ty;
+        }
+        let SetExpr::Query(inner) = &mut query.body else {
+            return Ok(());
+        };
+        query = inner;
     }
-    Ok(())
 }
 
-/// Give every leaf of column `k` that is a typed NULL of the target's type
-/// the length-coercion node (card C-2i, D-1, step 3): each select item, each
-/// VALUES row's cell, each arm's item, through a set operation's operands.
-/// The node is the one `coerce::same_type` builds for a value of the target
-/// type with another typmod, the typed-NULL shortcut aside: the function of
-/// the target type's same-type `pg_cast` row (the element type's, for an
-/// array), the target typmod, not explicit, over the NULL as it was before
-/// the shortcut gave it the target's typmod, a constant of the type without
-/// one. A type whose row has no function only takes the typmod, as the
-/// shortcut did. A NULL under casts of its own, to a typmod or to a type of the same
-/// value, is such a leaf too (card C-2u, rework R2).
-fn coerce_null_leaves(b: &Binder<'_>, body: &mut SetExpr, k: usize, target: PgType) {
-    let leaf = |b: &Binder<'_>, expr: &mut Expr| {
-        if !expr.folds_to_null() || expr.ty.oid != target.oid {
-            return;
-        }
-        let null = Expr::leaf(PgType::bare(target.oid), Head::Const { text: None });
-        let row_oid = types::array_element(target.oid).unwrap_or(target.oid);
-        *expr = match b.cat.cast(row_oid, row_oid).and_then(|row| row.function) {
-            Some(function) => Expr::node(
-                target,
-                Head::LengthCoercion {
-                    function,
-                    explicit: false,
-                },
-                vec![null],
-                Vec::new(),
-            )
-            .into_of_source(),
-            None => Expr::leaf(target, Head::Const { text: None }),
-        };
-    };
-    match body {
-        SetExpr::Select(select) => {
-            if let Some(item) = select.select_list.get_mut(k) {
-                leaf(b, &mut item.expr);
-            }
-        }
-        SetExpr::Values(values) => {
-            for row in &mut values.rows {
-                if let Some(expr) = row.get_mut(k) {
-                    leaf(b, expr);
-                }
-            }
-        }
-        SetExpr::Query(query) => coerce_null_leaves(b, &mut query.body, k, target),
-        SetExpr::SetOperation { first, rest } => {
-            coerce_null_leaves(b, first, k, target);
-            for step in rest {
-                coerce_null_leaves(b, &mut step.right, k, target);
-            }
-        }
+/// `SELECT` the columns of `source`, a FROM subquery, each coerced to its target column.
+fn select_from(
+    b: &mut Binder<'_>,
+    source: BoundQuery,
+    targets: &[(PgType, String)],
+) -> Result<BoundQuery, BindError> {
+    let level = b.level();
+    let mut columns = Vec::with_capacity(source.outputs.len());
+    for (place, output) in source.outputs.iter().enumerate() {
+        columns.push(RteColumn {
+            name: output.name.clone(),
+            attno: output_attno(place)?,
+            r#type: output.r#type,
+            source: None,
+        });
     }
+    let kind = RteKind::Subquery {
+        query: Box::new(source),
+    };
+    let rte = b.add_rte(kind, None, columns.clone());
+    let mut select_list = Vec::with_capacity(columns.len());
+    let mut outputs = Vec::with_capacity(columns.len());
+    for (column, (ty, name)) in columns.into_iter().zip(targets) {
+        let read = Expr::column(
+            column.r#type,
+            rte,
+            column.attno,
+            column.name.clone(),
+            Clause::SelectList,
+            level,
+        );
+        select_list.push(BoundItem {
+            expr: coerce::to_column(b, read, *ty, name)?,
+            alias: None,
+        });
+        outputs.push(OutputColumn {
+            name: column.name,
+            r#type: *ty,
+            relation: None,
+            attno: None,
+        });
+    }
+    let select = BoundSelect {
+        from: vec![FromItem {
+            base: rte,
+            joins: Vec::new(),
+        }],
+        where_clause: None,
+        group_by: Vec::new(),
+        group_numbers: Vec::new(),
+        group_columns: Vec::new(),
+        having: None,
+        select_list,
+        distinct: false,
+        distinct_types: Vec::new(),
+        level,
+        outputs: outputs.clone(),
+        has_aggregate: false,
+        order_by: Vec::new(),
+    };
+    Ok(BoundQuery {
+        body: SetExpr::Select(Box::new(select)),
+        outputs,
+        ..empty_query()
+    })
+}
+
+/// An INSERT source's select item that is a typed NULL of its target column's type gets the
+/// length-coercion node (card C-2i, D-1, step 3): PG 17.11 coerces the source's output
+/// column and checks EXECUTE on the length function unless its planner pulls the
+/// source up and folds the strict call (§8 O-8). The node is the one `coerce::same_type`
+/// builds for a value of the target type with another typmod, the typed-NULL shortcut
+/// aside: the function of the target type's same-type `pg_cast` row (the element type's,
+/// for an array), the target typmod, not explicit, over the NULL as it was before the
+/// shortcut gave it the target's typmod, a constant of the type without one. A type
+/// whose row has no function only takes the typmod, as the shortcut did. A NULL under casts
+/// of its own, to a typmod or to a type of the same value, is such an item too (card
+/// C-2u, rework R2).
+fn coerce_null_item(b: &Binder<'_>, expr: &mut Expr, target: PgType) {
+    if !expr.folds_to_null() || expr.ty.oid != target.oid {
+        return;
+    }
+    let null = Expr::leaf(PgType::bare(target.oid), Head::Const { text: None });
+    let row_oid = types::array_element(target.oid).unwrap_or(target.oid);
+    *expr = match b.cat.cast(row_oid, row_oid).and_then(|row| row.function) {
+        Some(function) => Expr::node(
+            target,
+            Head::LengthCoercion {
+                function,
+                explicit: false,
+            },
+            vec![null],
+            Vec::new(),
+        )
+        .into_of_source(),
+        None => Expr::leaf(target, Head::Const { text: None }),
+    };
 }
 
 /// The refusal of a row-locking clause over or in a set operation (§4), if a

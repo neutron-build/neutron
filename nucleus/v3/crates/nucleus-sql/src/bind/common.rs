@@ -3,8 +3,8 @@
 //! Invariant owned: **I-BIND-COMMON** — UNION, INTERSECT and EXCEPT, CASE
 //! (its ELSE first), COALESCE, GREATEST, LEAST, VALUES and `ARRAY[…]` take
 //! one type by PG17's `select_common_type`, the manual's five steps as the
-//! doc quotes them. A failure at step 3 or 5 is 42804 `%s types %s and %s
-//! cannot be matched`.
+//! doc quotes them. A failure at step 3 is 42804 `%s types %s and %s cannot be
+//! matched`, at step 5 42846 `%s could not convert type %s to %s`.
 
 use crate::bind::Binder;
 use crate::bind::coerce;
@@ -77,16 +77,21 @@ pub(crate) fn common_type(
             }
         }
     }
-    // 5. Every input converts to the candidate.
+    // 5. Every input converts to the candidate, else 42846 (PG17 `coerce_to_common_type`,
+    // which names a CASE's WHEN results so; its ELSE, the first input, always converts;
+    // card C-2y, D-3).
     for input in &known {
         if input.oid != candidate.oid
             && !coerce::can_coerce(b, input.oid, candidate.oid, coerce::Context::Implicit)
         {
-            // Without a typmod, as 42846 is (§3.1; card C-2k, D-5).
-            return Err(BindError::TypesCannotBeMatched {
+            let construct = match construct {
+                "CASE" => "CASE/WHEN",
+                _ => construct,
+            };
+            return Err(BindError::CannotConvert {
                 construct: construct.to_owned(),
-                first: types::format_type(PgType::bare(input.oid)),
-                second: types::format_type(PgType::bare(candidate.oid)),
+                from: types::format_type(PgType::bare(input.oid)),
+                to: types::format_type(PgType::bare(candidate.oid)),
             });
         }
     }
