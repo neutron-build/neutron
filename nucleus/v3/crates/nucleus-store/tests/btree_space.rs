@@ -39,8 +39,8 @@
 //! `sweep_removal_after_flip_copies_the_right_leaf`; card A-4b-B-F2);
 //! HEIGHT-SKIP-POISONS, SKIP-NO-RELEASE
 //! (`sweep_step_skips_a_tree_past_the_height_bound`),
-//! SWEEP-ERRORS-UNMARKED, HEIGHT-SKIP-BY-CLASS
-//! (`sweep_step_marks_on_its_rules_error`; card A-4b-B-F1);
+//! SWEEP-ERRORS-UNMARKED, HEIGHT-SKIP-BY-CLASS, HEIGHT-SKIP-ANY-ORIGIN
+//! (`sweep_step_marks_on_its_rules_error`; cards A-4b-B-F1, A-4b-B-F1-F1);
 //! REMOVE-MARKS-FIRST-PAGE-ONLY, G1-REMOVE-MARKS-NO-COPY,
 //! REMOVE-MARKS-COPY-AFTER-CHANGE
 //! (`sweep_removal_after_flip_copies_the_second_page`);
@@ -2589,6 +2589,11 @@ enum FailingGc {
     /// A 53200 from another source than the height bound (§9.2: "except a
     /// 53200 from the height bound").
     Starved,
+    /// The height bound's own error, from the rule and not from the step's
+    /// descent (card A-4b-B-F1-F1; §9.2 "A tree too tall for a background
+    /// step" is about the step's descent, which "precedes its first
+    /// mutation").
+    Height,
 }
 
 impl GcStep for FailingGc {
@@ -2596,6 +2601,7 @@ impl GcStep for FailingGc {
         Err(match self {
             FailingGc::Corrupt => StoreError::Corrupt("the rule's own check".to_string()),
             FailingGc::Starved => StoreError::PoolStarved,
+            FailingGc::Height => StoreError::HeightBound { depth: 9, bound: 8 },
         })
     }
 }
@@ -2790,13 +2796,15 @@ fn sweep_step_skips_a_tree_past_the_height_bound() -> Result<(), StoreError> {
 /// alone, since "it has changed nothing"; item 1: "the failing operation makes
 /// it before it releases its first latch, the gate or a pin"; item 4: the
 /// broadcast after the release). On `three_leaves()`, a rule that fails
-/// answers its own error as it is, XX001 or a 53200 that is not the height
-/// bound's; the store is marked with its class, one broadcast is made, the
+/// answers its own error as it is, XX001, a 53200 that is not the height
+/// bound's, or a height bound's that is not the descent's (card
+/// A-4b-B-F1-F1); the store is marked with its class, one broadcast is made, the
 /// step fired `GateAcquired` alone (`fail_stop` drops the operation and fires
 /// no `GateReleased`), the token is as it was, and a second step answers
 /// `Stopped` with no event. Mutants SWEEP-ERRORS-UNMARKED (every error of a
 /// step skips unmarked), HEIGHT-SKIP-BY-CLASS (a 53200 is skipped by its
-/// class and not as the height bound's: `PoolStarved` goes unmarked).
+/// class and not as the height bound's: `PoolStarved` goes unmarked),
+/// HEIGHT-SKIP-ANY-ORIGIN (a `HeightBound` is skipped whoever answered it).
 #[test]
 fn sweep_step_marks_on_its_rules_error() -> Result<(), StoreError> {
     for (gc, class, what) in [
@@ -2805,6 +2813,11 @@ fn sweep_step_marks_on_its_rules_error() -> Result<(), StoreError> {
             FailingGc::Starved,
             Sqlstate::OutOfMemory,
             "a 53200 that is not the height bound's",
+        ),
+        (
+            FailingGc::Height,
+            Sqlstate::OutOfMemory,
+            "a height bound's 53200 that is not the descent's",
         ),
     ] {
         let pool = tree_store()?;
@@ -2824,7 +2837,8 @@ fn sweep_step_marks_on_its_rules_error() -> Result<(), StoreError> {
         match (gc, &err) {
             (FailingGc::Corrupt, StoreError::Corrupt(text))
                 if text.as_str() == "the rule's own check" => {}
-            (FailingGc::Starved, StoreError::PoolStarved) => {}
+            (FailingGc::Starved, StoreError::PoolStarved)
+            | (FailingGc::Height, StoreError::HeightBound { depth: 9, bound: 8 }) => {}
             _ => {
                 return Err(invalid(&format!(
                     "C1: {what}, but the step answered {err:?}"
