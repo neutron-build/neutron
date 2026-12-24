@@ -825,6 +825,8 @@ pub(crate) struct Pairs<'t> {
     /// The merged columns that are the expressions they read, where the grouping check
     /// compares; none elsewhere.
     flattened: Option<&'t Flattened>,
+    /// Whether two nodes of the query under comparison agreed only so.
+    read: bool,
     /// How many pairs of nodes were compared.
     visits: usize,
 }
@@ -898,6 +900,8 @@ pub(crate) struct Numbered {
     output: OnceLock<Option<usize>>,
     /// Whether an earlier key of its clause has its number.
     repeats: OnceLock<bool>,
+    /// Which of the ORDER BY's keys that are no output column a GROUP BY key is.
+    sorted: OnceLock<Option<usize>>,
 }
 
 impl PartialEq for Numbered {
@@ -1083,6 +1087,7 @@ impl<'t> Pairs<'t> {
             to: BTreeMap::new(),
             from: BTreeMap::new(),
             flattened: None,
+            read: false,
             visits: 0,
         }
     }
@@ -1134,6 +1139,7 @@ impl<'t> Pairs<'t> {
         while let Some((a, b, a_holder, b_holder)) = next {
             self.visits += 1;
             if self.node(a, b) {
+                self.read |= a.merged != b.merged;
                 let (a_holder, b_holder) = (a_holder.below(a), b_holder.below(b));
                 for (at, (x, y)) in a.args.iter().zip(b.args.iter()).enumerate() {
                     stack.push((x, y, a_holder.of_argument(at), b_holder.of_argument(at)));
@@ -1153,6 +1159,7 @@ impl<'t> Pairs<'t> {
                     if std::ptr::eq(x, a) && std::ptr::eq(y, b) {
                         return false;
                     }
+                    self.read = true;
                     Some((x, y, a_holder, b_holder))
                 }
             };
@@ -1278,6 +1285,7 @@ impl<'t> Pairs<'t> {
         {
             return false;
         }
+        let around = std::mem::take(&mut self.read);
         let bodies = match (a.body, b.body) {
             (SetExpr::Select(a), SetExpr::Select(b)) => self.select(a, b),
             // A list always has a row: one without is the query of an entry that is
@@ -1310,10 +1318,12 @@ impl<'t> Pairs<'t> {
             }
             _ => false,
         };
-        bodies
+        let same = bodies
             && self.option(a.limit, b.limit)
             && self.option(a.offset, b.offset)
-            && self.keys(&a, &b)
+            && self.keys(&a, &b);
+        self.read |= around;
+        same
     }
 
     /// The bodies of two SELECTs, but for the GROUP BY keys. The FROM items' entries are
@@ -1416,8 +1426,11 @@ impl<'t> Pairs<'t> {
             return true;
         }
         let (a, b) = (a.keys(), b.keys());
-        self.clause((&a.outputs, &a.order), (&b.outputs, &b.order))
-            && self.clause((&a.outputs, &a.group), (&b.outputs, &b.group))
+        self.clause((&a.outputs, &[], &a.order), (&b.outputs, &[], &b.order))
+            && self.clause(
+                (&a.outputs, &a.order, &a.group),
+                (&b.outputs, &b.order, &b.group),
+            )
     }
 
     /// One clause's keys, each side's after its output columns. PG17 (`transformSortClause`,
@@ -1428,14 +1441,17 @@ impl<'t> Pairs<'t> {
     ///
     /// The two lists are walked together, and a key is numbered only where two disagree.
     /// Two equal keys need no numbers: the bodies are the same and the keys before them
-    /// are, so both have been met or neither. Of two that differ, one that repeats an
-    /// earlier key is passed; two new ones agree when both are the same output column,
-    /// and an added one agrees with nothing but its equal. Each step passes a key, so no
-    /// two keys meet again.
+    /// are, so both have been met or neither. Where the grouping check read a merged
+    /// column as its expression to find something the same, they do (card C-2v): PG17
+    /// numbers the keys before it flattens the join's variables, and `a` is then no
+    /// COALESCE of its copies. It numbers ORDER BY's first, and a GROUP BY key can be one
+    /// of those. Of two that differ, one that repeats an earlier key is passed; two new
+    /// ones agree when both are the same output column, and an added one agrees with
+    /// nothing but its equal. Each step passes a key, so no two keys meet again.
     fn clause(
         &mut self,
-        (a_outputs, a): (&[&'t Expr], &[Key<'t>]),
-        (b_outputs, b): (&[&'t Expr], &[Key<'t>]),
+        (a_outputs, a_order, a): (&[&'t Expr], &[Key<'t>], &[Key<'t>]),
+        (b_outputs, b_order, b): (&[&'t Expr], &[Key<'t>], &[Key<'t>]),
     ) -> bool {
         let (mut i, mut j) = (0, 0);
         loop {
@@ -1444,7 +1460,15 @@ impl<'t> Pairs<'t> {
                 (Some(x), Some(y)) => {
                     let alike = match (x.of, y.of) {
                         (KeyOf::Output(x), KeyOf::Output(y)) => x == y,
-                        (KeyOf::Expr(x), KeyOf::Expr(y)) => self.expr(x, y),
+                        (KeyOf::Expr(of), KeyOf::Expr(other)) => {
+                            self.expr(of, other)
+                                && (!self.read
+                                    || self.output(a_outputs, x) == self.output(b_outputs, y)
+                                        && self.sorted(a_outputs, a_order, x)
+                                            == self.sorted(b_outputs, b_order, y)
+                                        && self.repeats(a_outputs, a.get(..i), x)
+                                            == self.repeats(b_outputs, b.get(..j), y))
+                        }
                         _ => false,
                     };
                     (alike, x.sorted == y.sorted)
@@ -1486,6 +1510,28 @@ impl<'t> Pairs<'t> {
             outputs
                 .iter()
                 .position(|output| self.siblings(as_sorted(output), of))
+        })
+    }
+
+    /// Which of the keys that `order`, the ORDER BY of the key's query, adds to the output
+    /// columns a key is.
+    fn sorted(&mut self, outputs: &[&'t Expr], order: &[Key<'t>], key: &Key<'t>) -> Option<usize> {
+        *key.numbered.sorted.get_or_init(|| {
+            let mut added = 0;
+            for (at, earlier) in order.iter().enumerate() {
+                if self.output(outputs, earlier).is_some()
+                    || self.repeats(outputs, order.get(..at), earlier)
+                {
+                    continue;
+                }
+                if let (KeyOf::Expr(earlier), KeyOf::Expr(key)) = (earlier.of, key.of)
+                    && self.siblings(earlier, key)
+                {
+                    return Some(added);
+                }
+                added += 1;
+            }
+            None
         })
     }
 

@@ -8416,6 +8416,59 @@ binds | SELECT 1 FROM t FULL JOIN u USING (a) LEFT JOIN u u2 USING (a) LEFT JOIN
 outer t.a | SELECT 1 FROM t FULL JOIN u USING (a) LEFT JOIN u u2 USING (a) GROUP BY a HAVING a IS NULL AND (SELECT a) = 1
 binds | SELECT 1 FROM t FULL JOIN u USING (a) LEFT JOIN u u2 USING (a) GROUP BY a HAVING (SELECT 1) = 1 AND a IS NULL AND a = 1"#;
 
+/// PG17 numbers a subquery's ORDER BY and GROUP BY keys as they were written, an output column
+/// or a key of their own, and only then reads a merged column as its expression: two writings
+/// that read the same are one GROUP BY expression where the numbers are the same too. In the
+/// last row the second of two keys is meant that differ inside their subqueries alone.
+const GROUPING_NUMBERS: &str = "\
+outer x.a | SELECT (SELECT a AS k ORDER BY a) FROM t x FULL JOIN u y USING (a) GROUP BY (SELECT a AS k ORDER BY COALESCE(x.a, y.a))
+outer x.a | SELECT (SELECT a AS k ORDER BY COALESCE(x.a, y.a)) FROM t x FULL JOIN u y USING (a) GROUP BY (SELECT a AS k ORDER BY a)
+binds | SELECT (SELECT a AS k ORDER BY COALESCE(x.a, y.a)) FROM t x FULL JOIN u y USING (a) GROUP BY (SELECT COALESCE(x.a, y.a) AS k ORDER BY a)
+binds | SELECT (SELECT a AS k ORDER BY a) FROM t x FULL JOIN u y USING (a) GROUP BY (SELECT COALESCE(x.a, y.a) AS k ORDER BY COALESCE(x.a, y.a))
+outer x.a | SELECT (SELECT a AS k ORDER BY a) FROM t x FULL JOIN u y USING (a) GROUP BY (SELECT COALESCE(x.a, y.a) AS k ORDER BY a)
+outer x.a | SELECT (SELECT 1 AS k ORDER BY a, COALESCE(x.a, y.a)) FROM t x FULL JOIN u y USING (a) GROUP BY (SELECT 1 AS k ORDER BY a, a)
+binds | SELECT (SELECT 1 AS k ORDER BY a, COALESCE(x.a, y.a)) FROM t x FULL JOIN u y USING (a) GROUP BY (SELECT 1 AS k ORDER BY COALESCE(x.a, y.a), a)
+outer x.a | SELECT (SELECT 1 AS k GROUP BY a, COALESCE(x.a, y.a)) FROM t x FULL JOIN u y USING (a) GROUP BY (SELECT 1 AS k GROUP BY COALESCE(x.a, y.a))
+outer x.a | SELECT (SELECT a AS k GROUP BY COALESCE(x.a, y.a), a) FROM t x FULL JOIN u y USING (a) GROUP BY (SELECT a AS k GROUP BY a, COALESCE(x.a, y.a))
+outer x.a | SELECT (SELECT (SELECT a) AS k ORDER BY (SELECT a)) FROM t x FULL JOIN u y USING (a) GROUP BY (SELECT (SELECT a) AS k ORDER BY (SELECT COALESCE(x.a, y.a)))
+outer x.a | SELECT (SELECT (SELECT a) AS k ORDER BY (SELECT a)) FROM t x FULL JOIN u y USING (a) GROUP BY (SELECT (SELECT COALESCE(x.a, y.a)) AS k ORDER BY (SELECT COALESCE(x.a, y.a)))
+outer x.a | SELECT (SELECT a AS k ORDER BY a) FROM t x LEFT JOIN (SELECT a::int8 AS a FROM u) y USING (a) GROUP BY (SELECT a AS k ORDER BY x.a::int8)
+binds | SELECT (SELECT a AS k ORDER BY x.a::int8) FROM t x LEFT JOIN (SELECT a::int8 AS a FROM u) y USING (a) GROUP BY (SELECT x.a::int8 AS k ORDER BY a)
+outer x.a | SELECT (SELECT (SELECT 1 ORDER BY a, COALESCE(x.a, y.a)) AS k) FROM t x FULL JOIN u y USING (a) GROUP BY (SELECT (SELECT 1 ORDER BY a, a) AS k)
+outer x.a | SELECT (SELECT 1 AS k GROUP BY 1, COALESCE(x.a, y.a) ORDER BY a) FROM t x FULL JOIN u y USING (a) GROUP BY (SELECT 1 AS k GROUP BY 1, a ORDER BY a)
+binds | SELECT (SELECT 1 AS k GROUP BY 1, a ORDER BY COALESCE(x.a, y.a)) FROM t x FULL JOIN u y USING (a) GROUP BY (SELECT 1 AS k GROUP BY 1, COALESCE(x.a, y.a) ORDER BY a)
+outer x.a | SELECT (SELECT 1 AS k GROUP BY a, COALESCE(x.a, y.a) ORDER BY COALESCE(x.a, y.a), a) FROM t x FULL JOIN u y USING (a) GROUP BY (SELECT 1 AS k GROUP BY a, COALESCE(x.a, y.a) ORDER BY a, COALESCE(x.a, y.a))
+binds | SELECT (SELECT 1 AS k GROUP BY COALESCE(x.a, y.a), a ORDER BY COALESCE(x.a, y.a), 1, COALESCE(x.a, y.a), a) FROM t x FULL JOIN u y USING (a) GROUP BY (SELECT 1 AS k GROUP BY a, COALESCE(x.a, y.a) ORDER BY a, 1, COALESCE(x.a, y.a))
+binds | SELECT (SELECT c + 1) FROM t GROUP BY (SELECT c + 0), (SELECT c + 1)";
+
+/// One row, `answer | statement`, bound; which kind of answer it has.
+fn grouping_row(c: &MemCatalog, row: &str) -> usize {
+    let (answer, sql) = row.split_once(" | ").expect(row);
+    let (kind, expected) = match answer.split_once(' ') {
+        None => (0, answer.to_owned()),
+        Some(("column", column)) => (
+            1,
+            format!(
+                "42803 column \"{column}\" must appear in the GROUP BY clause or be used in an aggregate function"
+            ),
+        ),
+        Some(("outer", column)) => (
+            2,
+            format!("42803 subquery uses ungrouped column \"{column}\" from outer query"),
+        ),
+        Some(_) => (3, answer.to_owned()),
+    };
+    let found = match support::bind(c, "postgres", DEFAULT_PATH, sql) {
+        Ok(_) => "binds".to_owned(),
+        Err(error) => {
+            let (code, message, _, _) = support::parts(&error);
+            format!("{code} {message}")
+        }
+    };
+    assert_eq!(found, expected, "{sql}");
+    kind
+}
+
 /// `t_grouping_rows` (card C-2v; QUEUE rows C-2k-F7, C-2k-F4, C-2l-F1 and C-2s-F3): the
 /// grouping check's order among the other faults of a query, a subquery's clauses in order,
 /// merged columns inside subqueries, a relation without a name, and the columns of a set
@@ -8425,32 +8478,14 @@ fn t_grouping_rows() {
     let c = MemCatalog::new();
     let mut asked = [0usize; 4];
     for row in GROUPING_ROWS.lines() {
-        let (answer, sql) = row.split_once(" | ").expect(row);
-        let (kind, expected) = match answer.split_once(' ') {
-            None => (0, answer.to_owned()),
-            Some(("column", column)) => (
-                1,
-                format!(
-                    "42803 column \"{column}\" must appear in the GROUP BY clause or be used in an aggregate function"
-                ),
-            ),
-            Some(("outer", column)) => (
-                2,
-                format!("42803 subquery uses ungrouped column \"{column}\" from outer query"),
-            ),
-            Some(_) => (3, answer.to_owned()),
-        };
-        asked[kind] += 1;
-        let found = match support::bind(&c, "postgres", DEFAULT_PATH, sql) {
-            Ok(_) => "binds".to_owned(),
-            Err(error) => {
-                let (code, message, _, _) = support::parts(&error);
-                format!("{code} {message}")
-            }
-        };
-        assert_eq!(found, expected, "{sql}");
+        asked[grouping_row(&c, row)] += 1;
     }
     assert_eq!(asked, [37, 42, 43, 23]);
+    let mut asked = [0usize; 4];
+    for row in GROUPING_NUMBERS.lines() {
+        asked[grouping_row(&c, row)] += 1;
+    }
+    assert_eq!(asked, [7, 0, 12, 0]);
     // An operand's check comes before the length of its select list, 1,665 here.
     let long = format!("SELECT a, count(*){} FROM t", ", 1".repeat(1_663));
     for sql in [format!("{long} UNION SELECT 1"), long] {
