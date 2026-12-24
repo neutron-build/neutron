@@ -1,7 +1,10 @@
 //! int4: arithmetic, comparison, input and output (PG 17 `int.c`, `numutils.c`). int2, int8
 //! and the rest of the family are C-4b's.
 
-use super::{Call, Fault, Function, Stop, binary, boolean, total};
+use std::fmt::Write;
+
+use super::{Call, Function, Stop, binary, boolean, total};
+use crate::context::Context;
 use crate::error::ExecError;
 
 /// The family's table.
@@ -54,19 +57,16 @@ fn divide(call: &mut Call<'_>) -> Result<(), Stop> {
 
 fn input(call: &mut Call<'_>) -> Result<(), Stop> {
     for row in call.rows.iter().map(|row| usize::from(*row)) {
-        let text = String::from_utf8_lossy(call.args[0].get_bytes(row)?);
-        match parse(&text) {
-            Ok(value) => call.out.cells_mut::<i32>()?[row] = value,
-            Err(error) => return Err(Stop::Fault(Fault { row, error })),
-        }
+        let value = parse(call.cx, call.args[0].get_text(row)?);
+        call.out.cells_mut::<i32>()?[row] = value.map_err(|error| Stop::at(row, error))?;
     }
     Ok(())
 }
 
 /// PG 17 `pg_strtoint32_safe`: spaces, a sign, digits in base 10, 16, 8 or 2, with one
 /// underscore between two digits or before the first of another base.
-fn parse(text: &str) -> Result<i32, ExecError> {
-    let invalid = || boolean::invalid("integer", text);
+fn parse(cx: &Context, text: &str) -> Result<i32, ExecError> {
+    let invalid = || boolean::invalid(cx, "integer", text);
     let word = text.trim_matches(boolean::is_space);
     let (negative, word) = match word.as_bytes().first() {
         Some(b'-') => (true, &word[1..]),
@@ -80,10 +80,8 @@ fn parse(text: &str) -> Result<i32, ExecError> {
         _ => (10, word),
     };
     let range = || {
-        ExecError::data(
-            "22003",
-            format!("value \"{text}\" is out of range for type integer"),
-        )
+        let message = format_args!("value \"{text}\" is out of range for type integer");
+        ExecError::quoting("22003", message, &cx.account)
     };
     let (mut value, mut last) = (0_i64, if base == 10 { '_' } else { '0' });
     for digit in digits.chars() {
@@ -106,7 +104,10 @@ fn output(call: &mut Call<'_>) -> Result<(), Stop> {
     let step = call.args[0].stride();
     for row in call.rows.iter().map(|row| usize::from(*row)) {
         let value = call.args[0].cells::<i32>()?[row * step];
-        call.out.set_bytes(row, value.to_string().as_bytes())?;
+        let mut out = call.out.writer();
+        // A refusal is what `finish` gives.
+        let _ = write!(out, "{value}");
+        out.finish(row)?;
     }
     Ok(())
 }

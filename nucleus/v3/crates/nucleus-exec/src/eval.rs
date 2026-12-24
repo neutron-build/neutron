@@ -15,7 +15,7 @@ use crate::batch::{Batch, before, bound};
 use crate::context::Context;
 use crate::error::ExecError;
 use crate::functions::{Call, Fault, Function, Stop};
-use crate::memory::Reservation;
+use crate::memory::{Account, List};
 use crate::program::{Keep, Program, Reg, Step, Test};
 use crate::vector::{Kind, Vector};
 
@@ -23,9 +23,9 @@ use crate::vector::{Kind, Vector};
 #[derive(Debug)]
 pub struct Outcome {
     /// The rows that passed every filter and stand before the fault.
-    pub rows: Vec<u16>,
+    pub rows: List<u16>,
     /// The program's outputs, for those rows.
-    pub columns: Vec<Arc<Vector>>,
+    pub columns: List<Arc<Vector>>,
     /// The first row's error, and none of an earlier row.
     pub fault: Option<Fault>,
 }
@@ -34,24 +34,28 @@ pub struct Outcome {
 /// again. An evaluator that is given another program starts afresh.
 #[derive(Debug, Default)]
 pub struct Evaluator {
+    held: Option<Held>,
+}
+
+/// What an evaluator holds from one batch to the next, each list charged to the statement.
+#[derive(Debug)]
+struct Held {
     /// The program's, and one that stays empty.
-    registers: Vec<Arc<Vector>>,
+    registers: List<Arc<Vector>>,
     /// Which of them hold a vector that this evaluator made, not a column of the input, a
     /// constant or a parameter.
-    made: Vec<bool>,
+    made: List<bool>,
     /// The selection, and those put aside, the current one last.
-    selections: Vec<Vec<u16>>,
+    selections: List<List<u16>>,
     /// How many of them are in use.
     depth: usize,
     /// The rows of a call where no argument is NULL.
-    present: Vec<u16>,
-    /// Vectors nobody else holds, to be written again.
-    spare: Vec<Arc<Vector>>,
+    present: List<u16>,
+    /// Vectors nobody else holds, to be written again: as many as there is room for.
+    spare: List<Arc<Vector>>,
     /// The outputs given that it made, taken back when nobody holds them any more.
-    lent: Vec<Arc<Vector>>,
+    lent: List<Arc<Vector>>,
     fault: Option<Fault>,
-    /// What the selections and the lists above are charged with.
-    memory: Option<Reservation>,
 }
 
 const EMPTY: ExecError = ExecError::Internal("a register or a column that is not there");
@@ -72,70 +76,106 @@ impl Evaluator {
         batch: &Batch,
         cx: &Context,
     ) -> Result<Outcome, ExecError> {
-        let (registers, outputs) = (program.registers + 1, program.outputs.len());
-        if self.registers.len() != registers || self.selections.len() != program.saves + 1 {
-            *self = Evaluator::new();
+        let outcome = self.attempt(program, batch, cx);
+        if outcome.is_err() {
+            // The rows come again in halves, and want all that this holds: buffers for more
+            // rows than are left, and the text of an earlier row's error.
+            self.held = None;
         }
-        let held = self
-            .memory
-            .get_or_insert_with(|| Reservation::new(&cx.account));
-        // A selection for each that is put aside, the current one and `present`; the
-        // registers, as many spare vectors and the outputs that come back to them.
-        let wanted = (program.saves + 2) * (batch.len() * size_of::<u16>() + size_of::<Vec<u16>>())
-            + 2 * (registers + outputs) * size_of::<Arc<Vector>>()
-            + registers;
-        let more = wanted.saturating_sub(held.bytes());
-        if held.grow(more).is_err() {
+        outcome
+    }
+
+    fn attempt(
+        &mut self,
+        program: &Program,
+        batch: &Batch,
+        cx: &Context,
+    ) -> Result<Outcome, ExecError> {
+        let fits = self.held.take().filter(|held| {
+            held.registers.len() == program.registers + 1
+                && held.selections.len() == program.saves + 1
+        });
+        let held = match fits {
+            Some(held) => held,
+            None => Held::new(program, &cx.account)?,
+        };
+        let held = self.held.insert(held);
+        if held.begin(batch).is_err() {
             // What is kept for the next batch goes before one is refused.
-            self.spare.clear();
-            self.lent.clear();
-            held.grow(more)?;
+            held.spare.truncate(0);
+            held.lent.truncate(0);
+            held.begin(batch)?;
         }
-        if self.registers.is_empty() {
-            let nothing = Arc::new(Vector::new(Kind::Bool, 0, &cx.account)?);
-            self.registers = vec![nothing; registers];
-            self.made = vec![false; registers];
-            self.spare.reserve_exact(registers + outputs);
-            self.lent.reserve_exact(outputs);
-            self.selections = vec![Vec::new(); program.saves + 1];
+        held.steps(program, batch, cx)?;
+        let outcome = held.outcome(program, cx)?;
+        // No register holds a column of the input, or an output, from one run to the next.
+        for reg in 0..program.registers {
+            held.put(reg, Arc::clone(held.get(program.registers)?), false);
         }
-        self.spare.extend(self.lent.drain(..).filter_map(own));
+        Ok(outcome)
+    }
+}
+
+impl Held {
+    fn new(program: &Program, account: &Arc<dyn Account>) -> Result<Held, ExecError> {
+        let (registers, outputs) = (program.registers + 1, program.outputs.len());
+        let nothing = Arc::new(Vector::new(Kind::Bool, 0, account)?);
+        let mut held = Held {
+            registers: List::of((0..registers).map(|_| Arc::clone(&nothing)), account)?,
+            made: List::of((0..registers).map(|_| false), account)?,
+            selections: List::of((0..program.saves + 1).map(|_| List::new(account)), account)?,
+            depth: 0,
+            present: List::new(account),
+            spare: List::new(account),
+            lent: List::new(account),
+            fault: None,
+        };
+        held.spare.room(registers + outputs)?;
+        held.lent.room(outputs)?;
+        Ok(held)
+    }
+
+    /// Make ready for the rows of `batch`.
+    fn begin(&mut self, batch: &Batch) -> Result<(), ExecError> {
+        while let Some(vector) = self.lent.pop() {
+            self.keep(vector);
+        }
         for rows in self.selections.iter_mut().chain([&mut self.present]) {
-            // No more than was charged: left to itself a list takes twice what it needs.
-            rows.clear();
-            rows.reserve_exact(batch.len());
+            // The room for every row, so that no step is refused it.
+            rows.truncate(0);
+            rows.room(batch.len())?;
         }
         self.depth = 0;
         self.fault = None;
-        batch.rows_into(&mut self.selections[0]);
-        let done = self.steps(program, batch, cx);
-        let outcome = done.and_then(|()| {
-            let columns = program.outputs.iter().map(|reg| self.get(*reg).cloned());
-            Ok(Outcome {
-                rows: self.selections[0].clone(),
-                columns: columns.collect::<Result<_, _>>()?,
-                fault: self.fault.take(),
-            })
-        });
-        if let Ok(outcome) = &outcome {
+        batch.rows_into(&mut self.selections[0])
+    }
+
+    fn outcome(&mut self, program: &Program, cx: &Context) -> Result<Outcome, ExecError> {
+        let rows = List::of(self.selections[0].iter().copied(), &cx.account)?;
+        let mut columns = List::new(&cx.account);
+        columns.room(program.outputs.len())?;
+        for reg in &program.outputs {
+            columns.push(Arc::clone(self.get(*reg)?))?;
+        }
+        for (reg, column) in program.outputs.iter().zip(columns.iter()) {
             // Not a column of the input: its memory is the input's to give back.
-            let made = program.outputs.iter().map(|reg| self.made[*reg]);
-            let columns = outcome.columns.iter().zip(made);
-            self.lent.extend(
-                columns
-                    .filter(|(_, made)| *made)
-                    .map(|(c, _)| Arc::clone(c)),
-            );
+            if self.made[*reg] {
+                self.lent.push(Arc::clone(column))?;
+            }
         }
-        // No register holds a column of the input, or an output, from one run to the next.
-        for reg in 0..program.registers {
-            self.put(reg, Arc::clone(self.get(program.registers)?), false);
+        Ok(Outcome {
+            rows,
+            columns,
+            fault: self.fault.take(),
+        })
+    }
+
+    /// Keep a vector to write again, when nobody else holds it and there is room.
+    fn keep(&mut self, mut vector: Arc<Vector>) {
+        if Arc::get_mut(&mut vector).is_some() && self.spare.has_room() {
+            // Granted, for there is room.
+            let _ = self.spare.push(vector);
         }
-        if outcome.is_err() {
-            // The rows come again in halves, and want what these hold.
-            self.spare.clear();
-        }
-        outcome
     }
 
     fn get(&self, reg: Reg) -> Result<&Arc<Vector>, ExecError> {
@@ -147,27 +187,28 @@ impl Evaluator {
     fn put(&mut self, reg: Reg, vector: Arc<Vector>, made: bool) {
         self.made[reg] = made;
         let old = std::mem::replace(&mut self.registers[reg], vector);
-        if self.spare.len() < self.registers.len() {
-            self.spare.extend(own(old));
-        }
+        self.keep(old);
     }
 
     /// A vector to write: one that was used before, or a new one.
     fn fresh(&mut self, kind: Kind, len: usize, cx: &Context) -> Result<Arc<Vector>, ExecError> {
         for at in (0..self.spare.len()).rev() {
             if writable(&mut self.spare[at])?.reuse(kind, len) {
-                return Ok(self.spare.swap_remove(at));
+                let last = self.spare.len() - 1;
+                self.spare.swap(at, last);
+                return self.spare.pop().ok_or(EMPTY);
             }
         }
         // What does not fit would only keep its memory.
-        self.spare.clear();
+        self.spare.truncate(0);
         Ok(Arc::new(Vector::new(kind, len, &cx.account)?))
     }
 
     /// E1: from now on there are no rows from the fault's on.
     fn stop_at(&mut self, fault: Fault) {
         for rows in &mut self.selections[..=self.depth] {
-            rows.truncate(before(rows, fault.row).len());
+            let left = before(rows, fault.row).len();
+            rows.truncate(left);
         }
         self.fault = Some(fault);
     }
@@ -216,14 +257,13 @@ impl Evaluator {
                 Step::Fold { to, and } => self.fold(*to, *and)?,
                 Step::Copy { to, from } => {
                     let from = Arc::clone(self.get(*from)?);
-                    let rows = std::mem::take(&mut self.selections[self.depth]);
-                    let copied = writable(&mut self.registers[*to]).and_then(|own| {
-                        rows.iter().try_for_each(|row| {
-                            own.copy(usize::from(*row), &from, usize::from(*row))
-                        })
-                    });
-                    self.selections[self.depth] = rows;
-                    copied?;
+                    let own = writable(&mut self.registers[*to])?;
+                    for row in self.selections[self.depth]
+                        .iter()
+                        .map(|row| usize::from(*row))
+                    {
+                        own.copy(row, &from, row)?;
+                    }
                 }
                 Step::Not { to } => {
                     let out = self.fresh(Kind::Bool, len, cx)?;
@@ -277,8 +317,8 @@ impl Evaluator {
                 Step::Save => {
                     let (low, high) = self.selections.split_at_mut(self.depth + 1);
                     let next = high.first_mut().ok_or(EMPTY)?;
-                    next.clear();
-                    next.extend_from_slice(&low[self.depth]);
+                    next.truncate(0);
+                    next.extend(low[self.depth].iter().copied())?;
                     self.depth += 1;
                 }
                 Step::Restore => self.depth = self.depth.checked_sub(1).ok_or(EMPTY)?,
@@ -317,11 +357,13 @@ impl Evaluator {
         cx: &Context,
     ) -> Result<(), Stop> {
         let args = self.registers.get(to..to + count).ok_or(EMPTY)?;
-        let mut rows = self.selections[self.depth].as_slice();
+        let mut rows = &self.selections[self.depth][..];
         if function.strict && args.iter().any(|arg| arg.valid().is_some()) {
-            self.present.clear();
+            self.present.truncate(0);
             let present = |row: &u16| !args.iter().any(|arg| arg.is_null(usize::from(*row)));
-            self.present.extend(rows.iter().copied().filter(present));
+            for row in rows.iter().copied().filter(present) {
+                self.present.push(row)?;
+            }
             if self.present.len() < rows.len() {
                 out.set_nulls_of(args, bound(rows))?;
             }
@@ -342,22 +384,19 @@ impl Evaluator {
     /// until a value that decides comes (PG 17 `EEOP_BOOL_AND_STEP`).
     fn fold(&mut self, to: Reg, and: bool) -> Result<(), ExecError> {
         let from = Arc::clone(self.get(to + 1)?);
-        let rows = std::mem::take(&mut self.selections[self.depth]);
-        let mut step = || {
-            let own = writable(&mut self.registers[to])?;
-            for row in rows.iter().map(|row| usize::from(*row)) {
-                if from.is_null(row) {
-                    own.set_null(row, true)?;
-                } else if truth(&from, row)? != and {
-                    own.cells_mut::<bool>()?[row] = !and;
-                    own.set_null(row, false)?;
-                }
+        let own = writable(&mut self.registers[to])?;
+        for row in self.selections[self.depth]
+            .iter()
+            .map(|row| usize::from(*row))
+        {
+            if from.is_null(row) {
+                own.set_null(row, true)?;
+            } else if truth(&from, row)? != and {
+                own.cells_mut::<bool>()?[row] = !and;
+                own.set_null(row, false)?;
             }
-            Ok(())
-        };
-        let done = step();
-        self.selections[self.depth] = rows;
-        done
+        }
+        Ok(())
     }
 
     fn each(
@@ -380,11 +419,6 @@ impl Evaluator {
         self.put(to, out, true);
         Ok(())
     }
-}
-
-/// The vector, when nobody else holds it.
-fn own(mut vector: Arc<Vector>) -> Option<Arc<Vector>> {
-    Arc::get_mut(&mut vector).is_some().then_some(vector)
 }
 
 fn writable(vector: &mut Arc<Vector>) -> Result<&mut Vector, ExecError> {
@@ -411,9 +445,10 @@ fn is(vector: &Vector, row: usize, test: Test) -> Result<bool, ExecError> {
 
 /// Narrow `rows` in place. Without a branch by row: which rows pass is what a processor
 /// cannot foretell.
-fn refine(rows: &mut Vec<u16>, by: &Vector, keep: Keep) -> Result<(), ExecError> {
+fn refine(rows: &mut List<u16>, by: &Vector, keep: Keep) -> Result<(), ExecError> {
     let mut kept = 0;
     let mut pass = |test: &mut dyn FnMut(usize) -> bool| {
+        let rows = &mut rows[..];
         for at in 0..rows.len() {
             let row = rows[at];
             rows[kept] = row;
