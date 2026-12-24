@@ -10,12 +10,13 @@
 //! type with another typmod gets a length-coercion node, built and never
 //! evaluated (§3.4, card C-2-SPEC-2's ruling E-4): of an array type, the
 //! element type's length coercion over each element (card C-2e, follow-up
-//! C-2d-F1).
+//! C-2d-F1), and of a value cast from another array type the same inside the
+//! cast's own node (card C-2u, rework R4).
 
 use crate::bind::{Binder, not_supported};
-use crate::catalog::{CastContext, PgType};
+use crate::catalog::{CastContext, FuncRef, PgType};
 use crate::error::BindError;
-use crate::statement::{CastHead, CastMethod, CoercionContext, Expr, Head};
+use crate::statement::{CastHead, CastMethod, CoercionContext, ElementLength, Expr, Head};
 use crate::types;
 
 pub use crate::statement::CoercionContext as Context;
@@ -123,7 +124,7 @@ fn method(
     from: u32,
     to: u32,
     ctx: CoercionContext,
-) -> Option<(CastMethod, Option<crate::catalog::FuncRef>)> {
+) -> Option<(CastMethod, Option<FuncRef>)> {
     if let (Some(fe), Some(te)) = (types::array_element(from), types::array_element(to)) {
         // An array to an array: the element cast's path, under `ArrayElement`,
         // and the element cast's function, which the node then holds as a
@@ -207,6 +208,7 @@ pub(crate) fn coerce(
                 let head = Head::Cast(CastHead {
                     method: CastMethod::Io,
                     function: None,
+                    length: None,
                     context: ctx,
                 });
                 return Ok(Expr::node(target, head, vec![expr], Vec::new()));
@@ -220,12 +222,26 @@ pub(crate) fn coerce(
     match method(b, from, target.oid, ctx) {
         None => Err(failure.error(expr.ty, PgType::with_typmod(target.oid, -1))),
         Some((method, function)) => {
+            // An array to an array: the typmod step is in the element's expression, so the
+            // node has the target's typmod itself (PG17 `build_coercion_expression`; card
+            // C-2u, rework R4). A scalar's I/O conversion to an array has the step over it.
+            let of_elements = matches!(method, CastMethod::ArrayElement(_));
+            let length = (of_elements && target.typmod >= 0)
+                .then(|| length_function(b, target.oid, ctx))
+                .flatten()
+                .map(|(function, explicit)| ElementLength { function, explicit });
+            let ty = if of_elements {
+                target
+            } else {
+                PgType::bare(target.oid)
+            };
             let head = Head::Cast(CastHead {
                 method,
                 function,
+                length,
                 context: ctx,
             });
-            let cast = Expr::node(PgType::bare(target.oid), head, vec![expr], Vec::new());
+            let cast = Expr::node(ty, head, vec![expr], Vec::new());
             same_type(b, cast, target, ctx)
         }
     }
@@ -262,6 +278,7 @@ fn same_type(
         let head = Head::Cast(CastHead {
             method: CastMethod::Binary,
             function: None,
+            length: None,
             context: ctx,
         });
         return Ok(Expr::node(target, head, vec![expr], Vec::new()));
@@ -280,26 +297,25 @@ fn same_type(
         expr.ty = target;
         return Ok(expr);
     }
+    let Some((function, explicit)) = length_function(b, target.oid, ctx) else {
+        // No length function: the typmod is the type's alone.
+        expr.ty = target;
+        return Ok(expr);
+    };
+    let head = Head::LengthCoercion { function, explicit };
+    Ok(Expr::node(target, head, vec![expr], Vec::new()))
+}
+
+/// The length function of a type and the explicit flag it is called with; `None` when
+/// the type has none.
+fn length_function(b: &Binder<'_>, oid: u32, ctx: CoercionContext) -> Option<(FuncRef, bool)> {
     // An array type has no same-type row of its own: the row is its element's.
-    let row_oid = types::array_element(target.oid).unwrap_or(target.oid);
-    match b.cat.cast(row_oid, row_oid) {
-        Some(row) => {
-            let Some(function) = row.function else {
-                // No length function: the typmod is the type's alone.
-                expr.ty = target;
-                return Ok(expr);
-            };
-            // Among §3.1's same-type rows only varchar's function takes a third argument;
-            // of an array target the row and the flag are the element type's.
-            let explicit = ctx == CoercionContext::Explicit && row_oid == types::VARCHAR;
-            let head = Head::LengthCoercion { function, explicit };
-            Ok(Expr::node(target, head, vec![expr], Vec::new()))
-        }
-        None => {
-            expr.ty = target;
-            Ok(expr)
-        }
-    }
+    let row_oid = types::array_element(oid).unwrap_or(oid);
+    let function = b.cat.cast(row_oid, row_oid)?.function?;
+    // Among §3.1's same-type rows only varchar's function takes a third argument;
+    // of an array target the row and the flag are the element type's.
+    let explicit = ctx == CoercionContext::Explicit && row_oid == types::VARCHAR;
+    Some((function, explicit))
 }
 
 /// Coerce to boolean in assignment context: §3.7's fixed-type contexts, with

@@ -451,6 +451,15 @@ impl Walk<'_> {
     /// body's calls (D-12), and its types for the closure's step 1 (D-10).
     /// Returns the place of its children.
     fn node(&mut self, node: &Expr, place: Place) -> Place {
+        // The length coercion inside an array's cast is called over the element's cast, so
+        // its function comes before the cast's (card C-2u, rework R4).
+        let length = match &node.head {
+            Head::Cast(cast) => cast.length.as_ref().map(|length| length.function.clone()),
+            _ => None,
+        };
+        if let Some(function) = &length {
+            self.push(function.clone());
+        }
         // Q-2 (D-13): a conversion by I/O records the source type's output
         // function, then the target type's input function; between two array
         // types, the element types' functions.
@@ -499,9 +508,9 @@ impl Walk<'_> {
         }
         // Step 1's types (D-10): the node's own before its body's calls'.
         self.node_types(node, place);
-        // The node's function's body's calls (D-12), depth first: each call
+        // The node's functions' bodies' calls (D-12), depth first: each call
         // node as a node of the statement, after the node's own additions.
-        if let Some(function) = &called {
+        for function in length.iter().chain(&called) {
             self.body_calls(function.id);
         }
         // The children's place: a qual through AND, OR, NOT and the four
@@ -1480,7 +1489,8 @@ fn comparison_join_columns(join: &Join, compared: &mut HashSet<usize>) {
 }
 
 /// The function a node calls (rule g): a function call's, an operator's
-/// implementing function, a cast's when its row has one, and a length
+/// implementing function, a cast's when its row has one (the length function
+/// inside an array's cast is read where this is called), and a length
 /// coercion's. NULLIF and `IN (subquery)` go through the `=` operator. A later
 /// use of an operand calls nothing: the operand's first use, met before it,
 /// holds the calls (card C-2m).

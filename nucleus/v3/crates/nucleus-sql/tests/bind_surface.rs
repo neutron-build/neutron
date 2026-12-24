@@ -7767,6 +7767,16 @@ fn t_equal_spellings() {
             "SELECT DISTINCT n::numeric FROM tv ORDER BY \"numeric\"(n)",
             "42P10 for SELECT DISTINCT, ORDER BY expressions must appear in select list",
         ),
+        // An array value's cast to a typmod holds no cast of the array alone (rework 2,
+        // R4): the key is not in the item.
+        (
+            "SELECT ARRAY[v]::text[]::varchar(3)[] FROM tv GROUP BY ARRAY[v]::text[]::varchar[], i",
+            "42803 column \"tv.v\" must appear in the GROUP BY clause or be used in an aggregate function",
+        ),
+        (
+            "SELECT ARRAY[v]::text[]::varchar(3)[] FROM tv GROUP BY ARRAY[v]::text[], i",
+            "",
+        ),
         // The one constant of a list is compared as it is, in a LIMIT that has a column of
         // its own; with an outer query's it is an array of one type.
         (
@@ -7843,6 +7853,32 @@ fn t_equal_spellings() {
             "\"varchar\"(NULL::varchar(2), 7, true)",
             true,
         ),
+        ("NULL::varchar(3)::varchar", "NULL::varchar", false),
+        // An array value cast to another element type with a typmod is one node, whose
+        // elements are converted and cut; in two steps it is two. A scalar's I/O
+        // conversion to an array is two either way (rework 2, R4 and R5; 17.11:
+        // `~/.cache/nv3-review/C-2u-impl/set/r5.in`, `out/r5.pg.gz`).
+        (
+            "NULL::int4[]::varchar(3)[]",
+            "NULL::int4[]::varchar[]::varchar(3)[]",
+            false,
+        ),
+        (
+            "'{1}'::int4[]::numeric(5,2)[]",
+            "'{1}'::int4[]::numeric[]::numeric(5,2)[]",
+            false,
+        ),
+        (
+            "(SELECT ARRAY[i])::numeric(5,2)[]",
+            "(SELECT ARRAY[i])::numeric[]::numeric(5,2)[]",
+            false,
+        ),
+        (
+            "ARRAY[i]::text[]::varchar(3)[]",
+            "ARRAY[i]::text[]::varchar(4)[]",
+            false,
+        ),
+        ("v::varchar(3)[]", "v::varchar[]::varchar(3)[]", true),
         // One conversion of a VALUES' cell beside two.
         ("v IN (VALUES (v::text))", "v IN (VALUES (v))", false),
     ] {

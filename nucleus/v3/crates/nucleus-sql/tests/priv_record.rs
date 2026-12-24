@@ -3204,6 +3204,20 @@ fn t_priv_record() {
             &[("tv", Some(&[]), None, None, false)],
             rec(&[VARCHAR], &[], &[]),
         ),
+        // Rework 2 (`set/r5p.sql`, `out/r5p.pg`): an array value's cast to a typmod calls
+        // the element's cast and the length coercion in one node (R4); a parameter is no
+        // NULL constant, 17.11 checks the coercion over it under a generic plan (R5).
+        (
+            "SELECT NULL::int4[]::numeric(3,1)[] FROM tv",
+            &[("tv", Some(&[]), None, None, false)],
+            rec(&[NUMERIC_LENGTH, NUMERIC], &[], &[]),
+        ),
+        (
+            "SELECT NULL::text[]::varchar(3)[] FROM tv",
+            &[("tv", Some(&[]), None, None, false)],
+            rec(&[VARCHAR], &[], &[]),
+        ),
+        ("SELECT $1::varchar(3)", &[], rec(&[VARCHAR], &[], &[])),
         // §8 O-8: 17.11 folds this too; a cast that calls a function is recorded here.
         (
             "SELECT NULL::int4::numeric(3,1) FROM tv",

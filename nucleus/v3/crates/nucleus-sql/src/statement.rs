@@ -12,7 +12,8 @@
 //! columns and both inputs; INSERT's target columns and UPDATE's SET
 //! columns; the locking clauses with their modes and relations; ON
 //! CONFLICT's parts and `excluded`; AND and OR as n-ary nodes (§1.3); and
-//! each length coercion as its node, with its function, target typmod and
+//! each length coercion as its node, or in the array-to-array cast it is a part
+//! of (card C-2u, rework R4), with its function, target typmod and
 //! explicit flag (§3.4); and each USING or NATURAL join's comparison, `l = r`
 //! for each common column, an operator call recorded with its implementing
 //! function (§2.4, §5.1); and each reference to a join's merged column, a column
@@ -318,6 +319,15 @@ pub struct OpHead {
     pub negator: Option<crate::catalog::FuncRef>,
 }
 
+/// The length coercion of the elements inside an array-to-array cast ([`CastHead::length`]).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ElementLength {
+    /// The function of the element type's same-type `pg_cast` row, by id and name.
+    pub function: crate::catalog::FuncRef,
+    /// Whether the context is explicit, when the function takes a third argument.
+    pub explicit: bool,
+}
+
 /// A cast node (§3.4). The node's type is the target.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CastHead {
@@ -326,6 +336,11 @@ pub struct CastHead {
     /// The cast's function, when the row has one; of an array-to-array cast,
     /// the element cast's (§5.1: a cast's function included; card C-2d).
     pub function: Option<crate::catalog::FuncRef>,
+    /// Of an array-to-array cast to a target with a typmod (the node's type's): the length
+    /// coercion that follows the element's cast. PG17 has one node for both, an
+    /// `ArrayCoerceExpr` whose element expression holds the two calls (card C-2u, rework
+    /// R4). `None` for every other cast, whose length coercion is a node over it.
+    pub length: Option<ElementLength>,
     /// The context the cast was made in.
     pub context: CoercionContext,
 }
@@ -1130,7 +1145,9 @@ impl<'t> Pairs<'t> {
             // cast, one the binder put in, and a call of the cast's function. Nor is its
             // method: the two types and the function decide it, and what a merged column
             // relabels is what a cast to no typmod is.
-            (Head::Cast(a), Head::Cast(b)) => a.function == b.function,
+            // The length coercion of an array's elements is: it is a call in the element's
+            // expression.
+            (Head::Cast(a), Head::Cast(b)) => a.function == b.function && a.length == b.length,
             (Head::Cast(cast), Head::Func(call)) | (Head::Func(call), Head::Cast(cast)) => {
                 cast.method == CastMethod::Function
                     && cast.function.as_ref() == Some(&call.function)

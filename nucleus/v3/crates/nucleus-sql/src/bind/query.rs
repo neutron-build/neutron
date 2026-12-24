@@ -2411,6 +2411,7 @@ impl Binder<'_> {
             let head = Head::Cast(CastHead {
                 method: CastMethod::Relabel,
                 function: None,
+                length: None,
                 context: CoercionContext::Implicit,
             });
             return Ok(Expr::node(ty, head, vec![value], Vec::new()));
