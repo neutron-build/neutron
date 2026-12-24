@@ -11,7 +11,9 @@
 pub mod error;
 pub mod memory;
 
-// vectors and batches: card C-4-0b
+pub mod batch;
+pub mod context;
+pub mod vector;
 
 // functions: card C-4-0c
 
@@ -19,4 +21,7 @@ pub mod memory;
 
 // pipelines: card C-4-0e
 
+pub use batch::{BATCH_ROWS, Batch, MAX_ROWS};
+pub use context::Context;
 pub use error::{ExecError, Parts};
+pub use vector::{Kind, Vector};

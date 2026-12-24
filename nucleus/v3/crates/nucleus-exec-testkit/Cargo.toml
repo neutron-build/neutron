@@ -1,0 +1,16 @@
+[package]
+name = "nucleus-exec-testkit"
+description = "For tests alone: contexts, vectors from literals and the scan seam's double, shared by the tests of nucleus-exec and of nucleus-sql"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+# A dev-dependency of the crates whose tests use it, and of nothing else. The API-surface
+# lint refuses a `#[path]` that leaves its crate, so files under tests/ cannot be shared.
+[dependencies]
+nucleus-exec = { path = "../nucleus-exec" }
+
+[lints]
+workspace = true

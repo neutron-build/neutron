@@ -12,5 +12,9 @@ publish.workspace = true
 [dependencies]
 thiserror = { workspace = true }
 
+# Cargo allows this circle: the kit is built upon this crate and only its tests upon the kit.
+[dev-dependencies]
+nucleus-exec-testkit = { path = "../nucleus-exec-testkit" }
+
 [lints]
 workspace = true
