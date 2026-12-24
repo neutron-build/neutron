@@ -5,7 +5,7 @@
 mod harness;
 mod wal_common;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::marker::PhantomData;
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use std::time::Duration;
@@ -19,7 +19,60 @@ use nucleus_store::wal::writer::{CommitMode, Writer};
 use nucleus_store::wal::{Body, Op, Record, TxnId};
 use wal_common::{S, Seen, collect, commit, ddl_payload, io_error, start};
 
-type Images = Arc<StdMutex<BTreeMap<String, Vec<u8>>>>;
+/// What a power cut leaves. A failed sync loses what it covered, and a later
+/// one succeeds over the loss, whichever handle it goes through: the least
+/// ENV-SYNCFAIL-1 promises.
+#[derive(Default)]
+struct Platter {
+    /// Durable bytes, by segment.
+    bytes: BTreeMap<String, Vec<u8>>,
+    /// Written, and neither made durable nor lost: `(offset, bytes)`, by
+    /// segment and by the write's number.
+    dirty: BTreeMap<String, BTreeMap<usize, (u64, Vec<u8>)>>,
+    writes: usize,
+    /// Created, and their entry neither durable nor lost.
+    created: BTreeSet<String>,
+    /// Entries of `wal/` that are durable.
+    entries: BTreeSet<String>,
+}
+impl Platter {
+    /// The writes a sync that starts now covers.
+    fn covered(&self, path: &str) -> Vec<usize> {
+        let of = self.dirty.get(path);
+        of.map_or(Vec::new(), |d| d.keys().copied().collect())
+    }
+    /// The sync of `covered` ends: whatever another sync has lost since is
+    /// not there to be made durable.
+    fn synced(&mut self, path: &str, covered: &[usize], ok: bool) {
+        let dirty = self.dirty.entry(path.into()).or_default();
+        for n in covered {
+            if let Some((off, b)) = dirty.remove(n)
+                && ok
+            {
+                let file = self.bytes.entry(path.into());
+                let file = file.or_insert_with(|| vec![0; S as usize]);
+                file[off as usize..][..b.len()].copy_from_slice(&b);
+            }
+        }
+    }
+}
+type Images = Arc<StdMutex<Platter>>;
+type Counts = Arc<StdMutex<BTreeMap<&'static str, usize>>>;
+type Fail = Option<(&'static str, usize)>;
+
+/// Counts a call of `op`, and fails it if it is the `fail`-th.
+fn enter(fail: Fail, counts: &Counts, op: &'static str, path: &str) -> Result<(), EnvError> {
+    let n = {
+        let mut c = lock(counts);
+        let n = c.entry(op).or_insert(0);
+        *n += 1;
+        *n - 1
+    };
+    if fail == Some((op, n)) {
+        return Err(io_error(op, path));
+    }
+    Ok(())
+}
 
 /// A flag of the model's.
 struct Flag<H: Harness>(Mutex<H, bool>, Condvar<H>);
@@ -42,24 +95,28 @@ impl<H: Harness> Flag<H> {
     }
 }
 
-/// MemEnv with a durable image: a sync makes durable what the file held when
-/// the sync started, and only once it has returned.
+/// MemEnv over a platter: a sync makes durable what the file held when the
+/// sync started, and only once it has returned.
 struct RaceEnv<H: Harness> {
     mem: MemEnv,
     durable: Images,
     /// Fails the n-th call of the op, counted from 0.
-    fail: Option<(&'static str, usize)>,
-    counts: Arc<StdMutex<BTreeMap<&'static str, usize>>>,
+    fail: Fail,
+    counts: Counts,
     /// Held before a segment is created.
     create_gate: Option<Arc<Flag<H>>>,
+    /// No scheduling point inside `sync_data`. A yield there puts the thread
+    /// behind the others, which hides what follows its return.
+    quiet: bool,
     _h: PhantomData<fn() -> H>,
 }
 struct RaceFile<H: Harness> {
     inner: <MemEnv as Env>::File,
     path: String,
     durable: Images,
-    fail: Option<(&'static str, usize)>,
-    counts: Arc<StdMutex<BTreeMap<&'static str, usize>>>,
+    fail: Fail,
+    counts: Counts,
+    quiet: bool,
     _h: PhantomData<fn() -> H>,
 }
 fn lock<T>(m: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -75,29 +132,24 @@ impl<H: Harness> RaceEnv<H> {
             fail: None,
             counts: Arc::default(),
             create_gate: None,
+            quiet: false,
             _h: PhantomData,
         }
     }
 }
 impl<H: Harness> RaceFile<H> {
     fn enter(&self, op: &'static str) -> Result<(), EnvError> {
-        let n = {
-            let mut c = lock(&self.counts);
-            let n = c.entry(op).or_insert(0);
-            *n += 1;
-            *n - 1
-        };
-        if self.fail == Some((op, n)) {
-            return Err(io_error(op, &self.path));
-        }
-        Ok(())
+        enter(self.fail, &self.counts, op, &self.path)
     }
-    fn sync(&self) -> Result<(), EnvError> {
-        let mut image = vec![0; usize::try_from(self.inner.len()?).unwrap_or(0)];
-        self.inner.read_at(0, &mut image)?;
-        H::yield_now();
-        lock(&self.durable).insert(self.path.clone(), image);
-        Ok(())
+    /// `sync_all` is a making's: no scheduling point, it holds the handles.
+    fn sync(&self, op: &'static str) -> Result<(), EnvError> {
+        let covered = lock(&self.durable).covered(&self.path);
+        let r = self.enter(op);
+        if r.is_ok() && op == "sync_data" && !self.quiet {
+            H::yield_now();
+        }
+        lock(&self.durable).synced(&self.path, &covered, r.is_ok());
+        r
     }
 }
 impl<H: Harness> Env for RaceEnv<H> {
@@ -108,12 +160,17 @@ impl<H: Harness> Env for RaceEnv<H> {
         {
             g.wait().map_err(|_| io_error("open", path))?;
         }
+        let inner = self.mem.open(path, mode)?;
+        if mode == OpenMode::CreateNew {
+            lock(&self.durable).created.insert(path.into());
+        }
         Ok(RaceFile {
-            inner: self.mem.open(path, mode)?,
+            inner,
             path: path.into(),
             durable: Arc::clone(&self.durable),
             fail: self.fail,
             counts: Arc::clone(&self.counts),
+            quiet: self.quiet,
             _h: PhantomData,
         })
     }
@@ -121,6 +178,10 @@ impl<H: Harness> Env for RaceEnv<H> {
         self.mem.create_dir(p)
     }
     fn sync_dir(&self, p: &str) -> Result<(), EnvError> {
+        let mut d = lock(&self.durable);
+        let created = std::mem::take(&mut d.created);
+        enter(self.fail, &self.counts, "sync_dir", p)?;
+        d.entries.extend(created);
         self.mem.sync_dir(p)
     }
     fn rename(&self, a: &str, b: &str) -> Result<(), EnvError> {
@@ -160,19 +221,19 @@ impl<H: Harness> File for RaceFile<H> {
     }
     fn write_at(&self, o: u64, b: &[u8]) -> Result<(), EnvError> {
         self.enter("write_at")?;
-        self.inner.write_at(o, b)
+        self.inner.write_at(o, b)?;
+        let mut d = lock(&self.durable);
+        d.writes += 1;
+        let n = d.writes;
+        let of = d.dirty.entry(self.path.clone()).or_default();
+        of.insert(n, (o, b.to_vec()));
+        Ok(())
     }
     fn sync_data(&self) -> Result<(), EnvError> {
-        self.enter("sync_data")?;
-        self.sync()
+        self.sync("sync_data")
     }
     fn sync_all(&self) -> Result<(), EnvError> {
-        // The creation's: no scheduling point, it holds the handles.
-        self.enter("sync_all")?;
-        let mut image = vec![0; usize::try_from(self.inner.len()?).unwrap_or(0)];
-        self.inner.read_at(0, &mut image)?;
-        lock(&self.durable).insert(self.path.clone(), image);
-        Ok(())
+        self.sync("sync_all")
     }
     fn set_len(&self, n: u64) -> Result<(), EnvError> {
         self.inner.set_len(n)
@@ -201,11 +262,14 @@ fn writer<H: Harness>(env: RaceEnv<H>, pos: u64, w_buf: u64) -> Result<Arc<W<H>>
         .map_err(text)
 }
 
-/// Every record a walk of `image` accepts from `pos`, and where it stops.
+/// Every record a walk of the platter accepts from `pos`, and where it stops.
 fn walk_image(image: &Images, pos: u64) -> Result<(u64, Vec<Seen>), String> {
     let env = MemEnv::new(7);
     env.create_dir("wal").map_err(|e| e.to_string())?;
-    for (path, bytes) in lock(image).iter() {
+    let disk = lock(image);
+    for path in &disk.entries {
+        let zeros = vec![0; S as usize];
+        let bytes = disk.bytes.get(path).unwrap_or(&zeros);
         let f = env
             .open(path, OpenMode::CreateNew)
             .map_err(|e| e.to_string())?;
@@ -213,6 +277,17 @@ fn walk_image(image: &Images, pos: u64) -> Result<(u64, Vec<Seen>), String> {
         f.write_at(0, bytes).map_err(|e| e.to_string())?;
     }
     walk_env(&env, pos)
+}
+/// `durable_end` is true: the platter's stream from `pos` reaches it.
+fn durable_is_true<H: Harness>(w: &W<H>, image: &Images, pos: u64) -> Result<(), String> {
+    let (_, durable) = w.frontiers().map_err(text)?;
+    if durable > pos {
+        let (end, _) = walk_image(image, pos)?;
+        if end < durable {
+            return Err(format!("durable_end {durable} over a stream to {end}"));
+        }
+    }
+    Ok(())
 }
 fn walk_env(env: &MemEnv, pos: u64) -> Result<(u64, Vec<Seen>), String> {
     let (walk, seen) = collect(env, &start(pos, (u64::MAX, 0), 0)).map_err(text)?;
@@ -333,6 +408,7 @@ fn acks<H: Harness>(
         }
     }
     all?;
+    durable_is_true(&w, &durable, pos)?;
     if fail.is_some() {
         return match w.commit(w.position().map_err(text)?, CommitMode::On) {
             Err(StoreError::Env(_)) => Ok(()),
@@ -346,11 +422,11 @@ fn acks<H: Harness>(
 }
 
 /// Two committers whose flights go into one new segment, whose creation
-/// fails once: neither is acked, and nobody creates it again, since a second
-/// `sync_all` may well succeed over what the first one lost.
-fn creation_fails<H: Harness>() -> Result<(), String> {
+/// fails once in `op`: neither is acked, and nobody creates it again, since a
+/// second `op` may well succeed over what the first one lost.
+fn creation_fails<H: Harness>(op: &'static str) -> Result<(), String> {
     let mut env = RaceEnv::<H>::new();
-    env.fail = Some(("sync_all", 0));
+    env.fail = Some((op, 0));
     let counts = Arc::clone(&env.counts);
     let w = writer(env, 0, 4096)?;
     let mut threads = Vec::new();
@@ -377,7 +453,7 @@ fn creation_fails<H: Harness>() -> Result<(), String> {
         }
     }
     all?;
-    match lock(&counts).get("sync_all") {
+    match lock(&counts).get(op) {
         Some(1) => Ok(()),
         n => Err(format!("the creation was tried {n:?} times")),
     }
@@ -722,11 +798,9 @@ fn wal_stop_wakes_sync() {
         acks::<Shuttle>(0, 4096, PAIR, Some(("sync_data", 0)))
     });
     // The sync that makes a segment, which two flights may be waiting for.
-    run(
-        "wal_stop_wakes_sync, creation",
-        pct(0xA6C0_000A),
-        creation_fails::<Shuttle>,
-    );
+    run("wal_stop_wakes_sync, creation", pct(0xA6C0_000A), || {
+        creation_fails::<Shuttle>("sync_all")
+    });
 }
 #[test]
 fn wal_stop_wakes_room() {
