@@ -37,6 +37,13 @@
 //!   the number of later requests granted before it, which is what §5.3
 //!   bounds. With `K = 0` nothing is granted while any request waits: strict
 //!   FIFO, with reader batches.
+//! - **R5, withdrawal** (card A-4c; §9.2 item 3). A queued request may leave
+//!   without a grant only because its store was marked as failed, which is
+//!   for good, so the whole queue leaves with it, at one instant. No entry
+//!   behind it moves, so a seq still names its place; the queue is empty, so
+//!   R1 (c) has no head to count; and nothing becomes grantable, so W4 needs
+//!   no wake for it. A batch member whose grant was handed to it is a holder,
+//!   not a queued request: it stays, collects, and releases.
 //!
 //! **The blocking latch (W1–W7).**
 //! - **W1, one hold per decision.** R1's decision and the grant, enqueue or
@@ -56,10 +63,17 @@
 //!   §2.4 M1). The only allocation is the core's queue, in its constructor.
 //!   The only allocation after construction is a returned error's message.
 //!
-//! **What this module does not own:** §9.2's poison mark in its waits (A-3c,
-//! A-4c); the owner and recursion tracker of §5.3 "No recursive latch" (A-4c's
-//! `t_latch_scope`); and the production values of the bound and the capacity
-//! (§5.3: "A-3b pins `K`").
+//! - **W8, the mark** (card A-4c; §9.2 items 3 and 4). A wait made through
+//!   [`Latch::latch_with`] tests its caller's mark under the internal mutex
+//!   before every wait, and on one withdraws the queue (R5) and returns the
+//!   mark's error; [`Latch::broadcast`] takes that mutex to wake every
+//!   waiter. A latch whose requests use the mark uses it in all of them:
+//!   [`Latch::latch`], which has none, is the harness's and the tests' form.
+//!
+//! **What this module does not own:** the mark itself ([`crate::poison`]);
+//! the owner and recursion tracker of §5.3 "No recursive latch" (the test
+//! crate's, `tests/latch_scope`); and the production values of the bound and
+//! the capacity (§5.3: "A-3b pins `K`").
 
 use core::fmt;
 use core::hash::{Hash, Hasher};
@@ -474,6 +488,17 @@ impl LatchCore {
         })
     }
 
+    /// R5, withdrawal: the queued request `seq` leaves without a grant, and
+    /// every other queued request with it. The holders and a batch's
+    /// uncollected members are unchanged. A `seq` that is not queued, handed
+    /// or withdrawn before, changes nothing.
+    pub fn withdraw(&mut self, seq: u32) {
+        if seq.wrapping_sub(self.head_seq) < self.len {
+            self.head_seq = self.head_seq.wrapping_add(self.len);
+            self.len = 0;
+        }
+    }
+
     /// `handed_first − head_seq`, wrapping: what equality and hashing keep of
     /// the seqs, since neither is part of the logical state.
     fn handed_offset(&self) -> u32 {
@@ -758,15 +783,23 @@ impl<P: Primitives> Latch<P> {
     /// `may_grant` before it waits, so a release meanwhile is not missed. A
     /// request granted at arrival never calls it.
     ///
+    /// Card A-4c, W8: before each wait, under the internal mutex, the request
+    /// asks `mark`; on its error the queue withdraws (R5) and the error is
+    /// returned. Then `on_park()` reports the wait, under the same hold,
+    /// immediately before it (§15 I-FAIL-STOP). A grant is taken before the
+    /// mark is asked: the caller checks the mark after a grant.
+    ///
     /// # Errors
     ///
     /// As [`Latch::latch`]: [`StoreError::Invalid`] at once when the waiter
     /// queue is full (§9.2: XX000), and [`StoreError::Poisoned`] if the
-    /// internal mutex is poisoned.
-    pub fn latch_with<F: FnOnce()>(
+    /// internal mutex is poisoned; and `mark`'s error.
+    pub fn latch_with(
         &self,
         mode: Mode,
-        on_queued: F,
+        mark: impl Fn() -> Result<(), StoreError>,
+        on_queued: impl FnOnce(),
+        on_park: impl Fn(),
     ) -> Result<LatchGuard<'_, P>, StoreError> {
         let mut st = self.state.lock()?;
         if st.core.admits(mode, Kind::Blocking) {
@@ -806,8 +839,19 @@ impl<P: Primitives> Latch<P> {
                     released: false,
                 });
             }
+            if let Err(stopped) = mark() {
+                st.core.withdraw(seq);
+                return Err(stopped);
+            }
+            on_park();
             st = self.wake.wait(st)?;
         }
+    }
+
+    /// §9.2 item 4: wake every waiter, taking the internal mutex, which a
+    /// panic may have poisoned (W8). It takes no hold of the latch.
+    pub fn broadcast(&self) {
+        self.wake.notify_all_under(&self.state);
     }
 
     /// W5, try: a request in `mode` that never waits. It takes the internal
