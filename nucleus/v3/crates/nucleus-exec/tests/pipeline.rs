@@ -158,18 +158,11 @@ fn limit_zero_evaluates_nothing() {
     assert_eq!(*log.lock().unwrap(), ["b end"]);
     // Batches of no row at all are a broken plan, not a statement without an end.
     let (cx, _) = context(1 << 20, 0);
-    for broken in [false, true] {
-        let source = storage(&[(1, 1)], false).scan(1, &[1]).unwrap();
-        let source = if broken {
-            source
-        } else {
-            Box::new(Greedy(source))
-        };
-        let (lines, error) = drain(&mut Pipeline::new(source, Vec::new()), &cx);
-        assert_eq!(
-            (lines.len(), error.unwrap().parts().sqlstate),
-            (0, "XX000".into())
-        );
+    let scan = || storage(&[(1, 1)], false).scan(1, &[1]).unwrap();
+    let mut pipeline = Pipeline::new(Box::new(Greedy(scan())), Vec::new());
+    for source in [&mut pipeline as &mut dyn Source, scan().as_mut()] {
+        let error = source.next(&cx).unwrap_err();
+        assert_eq!(error.parts().sqlstate, "XX000");
     }
 }
 
