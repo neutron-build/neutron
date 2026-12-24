@@ -35,6 +35,11 @@
 //! - **A-4c0-T-F1's remainder** (the confirming verdict's OWN-3): T6's order
 //!   inside T5, `t_timed_wait_harness_lock_order`: two timed waiters on one
 //!   mutex, one registering while the other returns.
+//! - **A-4c0-T-F2** (the GLM gate's verdict on that card): T6's order at the
+//!   zero wait's own return, `t_timed_wait_harness_zero_lock_order`: a
+//!   waiter of zero and a timed waiter on one mutex, explored exhaustively;
+//!   and at the return of a wait that a notify ended (verdict A-4c0-T-F3,
+//!   NIT-3), `t_timed_wait_harness_woken_lock_order`.
 //! - **The OS-thread form**, on `StdPrimitives` with `StdEnv` (unix only):
 //!   `t_timed_wait_os_timeout` and `t_timed_wait_os_notify`.
 //! - **F8 and F5**: `sync_condvar_timed_poison_std` and
@@ -53,7 +58,11 @@
 //! wait is not seen until the deadline) fail these tests (card A-4c0-T,
 //! Mutation evidence); OWN-3 (T5 takes `m` back before releasing the clock's
 //! mutex: T6 inverted) fails `t_timed_wait_harness_lock_order` by a deadlock
-//! (card A-4c0-T-F1; verdict A-4c0-T).
+//! (card A-4c0-T-F1; verdict A-4c0-T); T6-ZERO-INVERTED (the zero wait takes
+//! `m` back under the clock's mutex) fails
+//! `t_timed_wait_harness_zero_lock_order` by a deadlock in every run (card
+//! A-4c0-T-F2; verdict A-4c0-T-F1); OWN3-WOKEN-ONLY (OWN-3 on the notified
+//! ending alone) fails `t_timed_wait_harness_woken_lock_order` likewise.
 //!
 //! Every helper returns `Result`: the workspace lints deny `unwrap`, `expect`
 //! and `panic!` outside `#[test]` functions.
@@ -1002,6 +1011,122 @@ fn t_timed_wait_harness_lock_order() {
     let report = check(EXHAUSTIVE, lock_order).unwrap();
     println!(
         "t_timed_wait_harness_lock_order: {:?}, {} executions (cap {EXHAUSTIVE_CAP})",
+        EXHAUSTIVE.explore, report.executions
+    );
+    assert!(
+        report.executions < EXHAUSTIVE_CAP,
+        "the search reached the cap"
+    );
+}
+
+// ------------------------------------ A-4c0-T-F2 (T6 at the other returns)
+
+/// A-4c0-T-F2's scenario, T6's order at the zero wait's own return (the GLM
+/// gate's verdict on A-4c0-T-F1, Ruling 2): `A` waits for no time at all on
+/// `ca` and `B` waits 10 ms on `cb`, on one mutex. `A` holds `m` and the
+/// clock's mutex, which it takes to read the clock, and releases `m`; in some
+/// schedules `B` takes `m` then, to register, which takes the clock's mutex
+/// under `m` (T2), while `A` takes `m` back. `A` releases the clock's mutex
+/// before it takes `m` back (T6), so `B`'s registration goes on, `B` sleeps,
+/// and `A` returns at once, timed out. A build that takes `m` back under the
+/// clock's mutex has `A` wait for `m` and `B` wait for the clock, a deadlock
+/// the harness reports. The fixture's search ends within the cap, so every
+/// schedule of it is explored.
+fn zero_lock_order() -> Result<(), String> {
+    let env = ModelEnv::new();
+    let shared: Arc<Pair> = Arc::new((Mutex::new(()), Condvar::new(), Condvar::new()));
+    let a = Shuttle::spawn({
+        let env = Arc::clone(&env);
+        let shared = Arc::clone(&shared);
+        move || waiter(&env, &shared.0, &shared.1, Duration::ZERO)
+    });
+    let b = Shuttle::spawn({
+        let env = Arc::clone(&env);
+        let shared = Arc::clone(&shared);
+        move || waiter(&env, &shared.0, &shared.2, A_LEFT)
+    });
+    let a = Shuttle::join(a)??;
+    env.await_waiting(1)?;
+    let s1 = env.step()?;
+    let b = Shuttle::join(b)??;
+    let s2 = env.step()?;
+    let end = env.now();
+    require(
+        (s1, s2) == (Some(A_LEFT), None),
+        format!(
+            "the steps answered {s1:?} and {s2:?}, where Some({A_LEFT:?}) and None are required"
+        ),
+    )?;
+    ended(
+        &a,
+        WaitEnd::TimedOut,
+        Duration::ZERO,
+        Duration::ZERO,
+        "A, the waiter of zero",
+    )?;
+    ended(&b, WaitEnd::TimedOut, Duration::ZERO, A_LEFT, "B")?;
+    require(
+        end == A_LEFT,
+        format!("the clock reads {end:?} at the end, where {A_LEFT:?} is required"),
+    )
+}
+
+/// A-4c0-T-F2: `check(EXHAUSTIVE, ..)`, ending within the cap.
+#[test]
+fn t_timed_wait_harness_zero_lock_order() {
+    let report = check(EXHAUSTIVE, zero_lock_order).unwrap();
+    println!(
+        "t_timed_wait_harness_zero_lock_order: {:?}, {} executions (cap {EXHAUSTIVE_CAP})",
+        EXHAUSTIVE.explore, report.executions
+    );
+    assert!(
+        report.executions < EXHAUSTIVE_CAP,
+        "the search reached the cap"
+    );
+}
+
+/// A-4c0-T-F2's second scenario, T6's order at the return of a wait that a
+/// notify ended (verdict A-4c0-T-F3, NIT-3): `A` waits 10 ms on `ca`; once it
+/// is parked, `B` comes to wait 10 ms on `cb`, on the same mutex, while main
+/// notifies `ca`. In some schedules `B` takes `m` to register, which takes the
+/// clock's mutex under `m` (T2), while `A`, woken, takes `m` back. A build
+/// that takes `m` back under the clock's mutex on this ending is a deadlock.
+fn woken_lock_order() -> Result<(), String> {
+    let env = ModelEnv::new();
+    let shared: Arc<Pair> = Arc::new((Mutex::new(()), Condvar::new(), Condvar::new()));
+    let a = Shuttle::spawn({
+        let env = Arc::clone(&env);
+        let shared = Arc::clone(&shared);
+        move || waiter(&env, &shared.0, &shared.1, A_LEFT)
+    });
+    env.await_waiting(1)?;
+    let b = Shuttle::spawn({
+        let env = Arc::clone(&env);
+        let shared = Arc::clone(&shared);
+        move || waiter(&env, &shared.0, &shared.2, A_LEFT)
+    });
+    shared.1.notify_one();
+    let a = Shuttle::join(a)??;
+    env.await_waiting(1)?;
+    let s1 = env.step()?;
+    let b = Shuttle::join(b)??;
+    let s2 = env.step()?;
+    require(
+        (s1, s2) == (Some(A_LEFT), None),
+        format!(
+            "the steps answered {s1:?} and {s2:?}, where Some({A_LEFT:?}) and None are required"
+        ),
+    )?;
+    ended(&a, WaitEnd::Woken, Duration::ZERO, Duration::ZERO, "A")?;
+    ended(&b, WaitEnd::TimedOut, Duration::ZERO, A_LEFT, "B")
+}
+
+/// A-4c0-T-F2: `check(EXHAUSTIVE, ..)`, ending within the cap.
+#[test]
+fn t_timed_wait_harness_woken_lock_order() {
+    let report = check(EXHAUSTIVE, woken_lock_order).unwrap();
+    println!(
+        "t_timed_wait_harness_woken_lock_order: {:?}, {} executions (cap {EXHAUSTIVE_CAP})",
         EXHAUSTIVE.explore, report.executions
     );
     assert!(
