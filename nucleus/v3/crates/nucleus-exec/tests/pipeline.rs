@@ -966,15 +966,23 @@ fn a_statement_is_stopped_for_a_cause() {
             }
         }
     }
-    // Two threads at once, neither before the other.
-    let turn = std::sync::Barrier::new(2);
-    let flags: Vec<Interrupt> = (0..2000).map(|_| Interrupt::default()).collect();
+    // Two threads at once, neither before the other: each waits for the other at every flag,
+    // awake, for the time between a load and a store is short.
+    let turns = [AtomicUsize::new(0), AtomicUsize::new(0)];
+    let flags: Vec<Interrupt> = (0..20_000).map(|_| Interrupt::default()).collect();
     std::thread::scope(|scope| {
-        for cause in [Cause::Request, Cause::TransactionTimeout] {
-            let (turn, flags) = (&turn, &flags);
+        for (mine, cause) in [(0, Cause::Request), (1, Cause::TransactionTimeout)] {
+            let (turns, flags) = (&turns, &flags);
             scope.spawn(move || {
-                for flag in flags {
-                    turn.wait();
+                for (n, flag) in flags.iter().enumerate() {
+                    turns[mine].store(n + 1, Ordering::SeqCst);
+                    let mut looks = 0;
+                    while turns[1 - mine].load(Ordering::SeqCst) <= n {
+                        looks += 1;
+                        if looks % 1000 == 0 {
+                            std::thread::yield_now();
+                        }
+                    }
                     flag.set(cause);
                 }
             });
