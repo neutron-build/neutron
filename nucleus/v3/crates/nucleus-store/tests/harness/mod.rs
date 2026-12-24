@@ -349,8 +349,26 @@ impl Primitives for Shuttle {
     }
 
     fn yield_now() {
+        let seen = AT_YIELD.with(|slot| slot.borrow().clone());
+        if let Some(seen) = seen {
+            seen();
+        }
         shuttle::thread::yield_now();
     }
+}
+
+thread_local! {
+    /// What [`at_yield`] installed.
+    static AT_YIELD: RefCell<Option<Arc<dyn Fn()>>> = const { RefCell::new(None) };
+}
+
+/// Calls `seen`, on the yielding task, before every yield store code makes on
+/// [`Shuttle`] from here on (card A-4c-B: S-STORE §15 I-LATCH's tracker, "at
+/// ... every yield point"). An execution's body installs its own first thing.
+/// The cell is the explorer's OS thread's, which runs every task of its
+/// executions, and is no part of the model: it adds no scheduling point.
+pub fn at_yield(seen: Arc<dyn Fn()>) {
+    AT_YIELD.with(|slot| *slot.borrow_mut() = Some(seen));
 }
 
 /// A sync layer's backend with threads to run a scenario on (card A-4c0 Work
