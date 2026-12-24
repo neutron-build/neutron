@@ -4832,6 +4832,70 @@ const GAPS_FAR: &[(&str, &[&str])] = &[
         "SELECT 1 FROM tv WHERE i IN (SELECT DISTINCT CASE WHEN tv.n IS NULL OR tv.tx IS NULL THEN 1 ELSE u.a END FROM u)",
         &["numeric_eq", "texteq"],
     ),
+    // Below a FROM inside an output column's subquery, one place each (rework 1).
+    (
+        "SELECT 1 FROM (SELECT i, (SELECT q.x FROM (SELECT 1 AS x WHERE tv.tx IS NOT NULL) q) AS y FROM tv) s WHERE i IN (SELECT DISTINCT CASE WHEN s.y IS NULL THEN 1 ELSE u.a END FROM u)",
+        &["texteq"],
+    ),
+    (
+        "SELECT 1 FROM (SELECT i, (SELECT q.x FROM (SELECT 1 AS x LIMIT length(tv.tx)) q) AS y FROM tv) s WHERE i IN (SELECT DISTINCT CASE WHEN s.y IS NULL THEN 1 ELSE u.a END FROM u)",
+        &["texteq"],
+    ),
+    (
+        "SELECT 1 FROM (SELECT i, (SELECT count(*) FROM (SELECT 1 GROUP BY length(tv.tx)) q) AS y FROM tv) s WHERE i IN (SELECT DISTINCT CASE WHEN s.y IS NULL THEN 1 ELSE u.a END FROM u)",
+        &["texteq"],
+    ),
+    (
+        "SELECT 1 FROM (SELECT i, (SELECT max(q.column1) FROM (VALUES (length(tv.tx)), (3)) q) AS y FROM tv) s WHERE i IN (SELECT DISTINCT CASE WHEN s.y IS NULL THEN 1 ELSE u.a END FROM u)",
+        &["texteq"],
+    ),
+    (
+        "SELECT 1 FROM (SELECT i, (SELECT max(q.x) FROM (SELECT 1 AS x UNION ALL SELECT length(tv.tx)) q) AS y FROM tv) s WHERE i IN (SELECT DISTINCT CASE WHEN s.y IS NULL THEN 1 ELSE u.a END FROM u)",
+        &["texteq"],
+    ),
+    (
+        "SELECT 1 FROM (SELECT i, (SELECT q.x FROM (SELECT 1 AS x) q JOIN (SELECT 2 AS x2 WHERE tv.n IS NOT NULL) q2 ON true) AS y FROM tv) s WHERE i IN (SELECT DISTINCT CASE WHEN s.y IS NULL THEN 1 ELSE u.a END FROM u)",
+        &["numeric_eq"],
+    ),
+    (
+        "UPDATE t SET c = 1 FROM (SELECT i, (SELECT max(q.x) FROM (SELECT 3 AS x UNION ALL SELECT length(tv.tx)) q) AS y FROM tv) s WHERE t.a = 1 AND s.i IN (SELECT DISTINCT CASE WHEN s.y IS NULL THEN 1 ELSE u.a END FROM u)",
+        &["texteq"],
+    ),
+    // The outer query's own DISTINCT aggregate below a FROM of a sublink (rule i, rework 1).
+    (
+        "SELECT a, (SELECT q.c FROM (SELECT string_agg(DISTINCT u.d, ',') AS c) q) FROM u GROUP BY a",
+        &["texteq"],
+    ),
+    (
+        "SELECT a FROM u GROUP BY a HAVING 1 = (SELECT length(q.c) FROM (SELECT string_agg(DISTINCT u.d, ',') AS c) q)",
+        &["texteq"],
+    ),
+    (
+        "SELECT a FROM u GROUP BY a ORDER BY (SELECT q.c FROM (SELECT string_agg(DISTINCT u.d, ',') AS c) q)",
+        &["texteq"],
+    ),
+    // A negator of ANY; class 4 for another operator than `=`; a second item of a FROM; a subquery
+    // in a subquery of an output, without and with a FROM between them.
+    (
+        "SELECT 1 FROM tv WHERE NOT (tx ~ ANY (ARRAY['a', 'b']))",
+        &["textregexne"],
+    ),
+    (
+        "SELECT 1 FROM tv WHERE i >= SOME (SELECT max(CASE WHEN tv.tx IS NULL THEN 1 ELSE u.a END) FROM u)",
+        &["texteq"],
+    ),
+    (
+        "SELECT 1 FROM t WHERE c IN (SELECT DISTINCT q.x FROM u, (SELECT CASE WHEN t.b IS NULL THEN 1 ELSE 2 END AS x) q)",
+        &["texteq"],
+    ),
+    (
+        "SELECT 1 FROM (SELECT i, (SELECT max(u.a) FROM u WHERE u.a = (SELECT CASE WHEN tv.tx IS NULL THEN 1 ELSE 2 END)) AS y FROM tv) s WHERE i IN (SELECT DISTINCT CASE WHEN s.y IS NULL THEN 1 ELSE u.a END FROM u)",
+        &["texteq"],
+    ),
+    (
+        "SELECT 1 FROM (SELECT i, (SELECT q.x FROM (SELECT (SELECT r.x FROM (SELECT 1 AS x WHERE tv.tx IS NOT NULL) r) AS x) q) AS y FROM tv) s WHERE i IN (SELECT DISTINCT CASE WHEN s.y IS NULL THEN 1 ELSE u.a END FROM u)",
+        &["texteq"],
+    ),
 ];
 
 /// Card C-2w: the functions 17.11 checks that no node of the statement calls: a negator
