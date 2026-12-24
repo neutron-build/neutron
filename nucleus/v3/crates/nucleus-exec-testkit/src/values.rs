@@ -5,7 +5,7 @@ use std::sync::atomic::AtomicBool;
 
 use nucleus_exec::memory::{Account, Capped};
 use nucleus_exec::vector::Data;
-use nucleus_exec::{Context, ExecError, Kind, Vector};
+use nucleus_exec::{Batch, Context, ExecError, Kind, Vector};
 
 /// A context with an account of `cap` bytes.
 pub fn context(cap: usize, batch_rows: usize) -> (Context, Arc<Capped>) {
@@ -48,6 +48,16 @@ pub fn vector(
         }
     }
     Ok(vector)
+}
+
+/// The rows `rows` of a batch of these columns, which are of one length: all of them for
+/// `None`.
+pub fn batch(columns: Vec<Arc<Vector>>, rows: Option<&[u16]>) -> Result<Batch, ExecError> {
+    let batch = Batch::new(columns.first().map_or(0, |column| column.len()), columns)?;
+    match rows {
+        Some(rows) => batch.select(rows),
+        None => Ok(batch),
+    }
 }
 
 /// A value as `psql -At` prints it, NULL as `NULL`.

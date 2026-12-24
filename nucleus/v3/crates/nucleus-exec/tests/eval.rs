@@ -8,9 +8,9 @@ use std::sync::Arc;
 use nucleus_exec::eval::{Evaluator, Outcome};
 use nucleus_exec::functions::{Call, Function, Stop, Volatility, function};
 use nucleus_exec::program::{Builder, Keep, Program, Test};
-use nucleus_exec::{Batch, ExecError, Kind, Vector};
+use nucleus_exec::{ExecError, Kind, Vector};
 use nucleus_exec_testkit::values::{
-    Value, Value::Bool, Value::Int, Value::Null, context, text, vector,
+    Value, Value::Bool, Value::Int, Value::Null, batch, context, text, vector,
 };
 
 const PLUS: u32 = 177;
@@ -53,10 +53,7 @@ fn run(program: &Program, columns: &[&[Value]], rows: &[u16]) -> Outcome {
         .iter()
         .map(|c| Arc::new(vector(kind(c), c, &cx.account).unwrap()))
         .collect();
-    let batch = Batch::new(columns[0].len(), vectors)
-        .unwrap()
-        .select(rows)
-        .unwrap();
+    let batch = batch(vectors, Some(rows)).unwrap();
     let done = Evaluator::new().run(program, &batch, &cx).unwrap();
     drop(batch);
     assert!(account.used() > 0 || done.rows.is_empty());
@@ -200,6 +197,117 @@ fn and_or_stop_at_what_decides_and_go_on_after_a_null() {
         (values(&done).join(" "), fault(&done)),
         ("f t".into(), Some((2, "22012".into())))
     );
+}
+
+/// CASE WHEN `when` THEN `then` ELSE -1 END, of int4, its result left as the last value.
+fn case(p: &mut Builder, when: usize, then: impl FnOnce(&mut Builder)) {
+    p.blank(Kind::Int4, None);
+    let result = p.last();
+    p.open();
+    p.column(when);
+    let condition = p.last();
+    p.open();
+    p.refine(condition, Keep::True);
+    then(p);
+    p.copy_to(result);
+    p.close();
+    p.refine(condition, Keep::NotTrue);
+    p.forget();
+    p.constant(int(-1));
+    p.copy_to(result);
+    p.close();
+}
+
+/// A part inside a part has the rows that the outer one left, not the batch's.
+#[test]
+fn a_part_inside_a_part_begins_with_the_rows_the_outer_one_left() {
+    // CASE WHEN c THEN CASE WHEN d THEN a / b ELSE -1 END ELSE -1 END: rows 1 and 4 would
+    // divide by zero, but c takes them out before d is asked.
+    let program = build(|p| case(p, 2, |p| case(p, 3, ratio)));
+    let a = [Int(8), Int(8), Int(6), Int(6), Int(1)];
+    let b = [Int(2), Int(0), Int(0), Int(3), Int(0)];
+    let c = [Bool(true), Bool(false), Bool(true), Bool(true), Null];
+    let d = [Bool(true), Bool(true), Bool(false), Bool(true), Bool(true)];
+    let rows = [0, 1, 2, 3, 4];
+    let done = run(&program, &[&a, &b, &c, &d], &rows);
+    assert_eq!(
+        (values(&done).join(" "), fault(&done)),
+        ("4 -1 -1 2 -1".into(), None)
+    );
+    // c OR (d AND a / b = 4): the division only where c is not true and d is not false.
+    let program = build(|p| {
+        p.blank(Kind::Bool, Some(false));
+        let or = p.last();
+        p.open();
+        p.column(2);
+        p.fold(false);
+        p.refine(or, Keep::NotTrue);
+        p.blank(Kind::Bool, Some(true));
+        let and = p.last();
+        p.open();
+        p.column(3);
+        p.fold(true);
+        p.refine(and, Keep::NotFalse);
+        ratio(p);
+        p.constant(int(4));
+        call(p, EQUAL, 2, Kind::Bool);
+        p.fold(true);
+        p.close();
+        p.fold(false);
+        p.close();
+    });
+    let c = [Bool(false), Bool(true), Null, Bool(false), Bool(true)];
+    let done = run(&program, &[&a, &b, &c, &d], &rows);
+    assert_eq!(
+        (values(&done).join(" "), fault(&done)),
+        ("t t NULL f t".into(), None)
+    );
+    // The same with a row that reaches the division: its error, and the rows before it.
+    let c = [Bool(false), Bool(true), Null, Bool(false), Bool(false)];
+    let done = run(&program, &[&a, &b, &c, &d], &rows);
+    assert_eq!(
+        (values(&done).join(" "), fault(&done)),
+        ("t t NULL f".into(), Some((4, "22012".into())))
+    );
+}
+
+/// What stands behind a part runs for every row, though no row was left in the part.
+#[test]
+fn a_part_that_every_row_left_ends_where_it_ends() {
+    let ones = [Int(1), Int(2), Int(3)];
+    let zeros = [Int(0); 3];
+    for when in [
+        [Bool(false); 3],
+        [Null, Bool(false), Null],
+        [Bool(true); 3],
+        [Bool(true), Null, Bool(false)],
+    ] {
+        // CASE WHEN c THEN a ELSE -1 END + a, and once more with the part alone.
+        let program = build(|p| {
+            case(p, 2, |p| p.column(0));
+            p.column(0);
+            call(p, PLUS, 2, Kind::Int4);
+        });
+        let wanted = |row: usize| {
+            let a = i32::try_from(row).unwrap() + 1;
+            (if when[row] == Bool(true) {
+                2 * a
+            } else {
+                a - 1
+            })
+            .to_string()
+        };
+        let done = run(&program, &[&ones, &zeros, &when], &[0, 1, 2]);
+        assert_eq!(values(&done), [wanted(0), wanted(1), wanted(2)], "{when:?}");
+        // An error behind the part is every row's own again.
+        let program = build(|p| {
+            case(p, 2, |p| p.column(0));
+            p.forget();
+            ratio(p);
+        });
+        let done = run(&program, &[&ones, &zeros, &when], &[1, 2]);
+        assert_eq!(fault(&done), Some((1, "22012".into())), "{when:?}");
+    }
 }
 
 #[test]
@@ -396,7 +504,7 @@ fn a_parameter_and_a_constant_stand_for_every_row() {
     let two = vector(Kind::Int4, &[Int(1), Int(2)], &cx.account).unwrap();
     cx.parameters = vec![Arc::new(two)];
     let input = Arc::new(vector(Kind::Int4, &[Int(1); 3], &cx.account).unwrap());
-    let batch = Batch::new(3, vec![input]).unwrap();
+    let batch = batch(vec![input], None).unwrap();
     let refused = Evaluator::new().run(&program, &batch, &cx).unwrap_err();
     assert_eq!(refused.parts().sqlstate, "XX000");
 }
@@ -406,13 +514,13 @@ fn buffers_are_used_again_and_none_that_is_still_held() {
     let program = build(ratio);
     let (cx, account) = context(1 << 20, 1024);
     let mut evaluator = Evaluator::new();
-    let batch = |b: i32| {
+    let input = |b: i32| {
         let columns =
             [Int(100), Int(b)].map(|v| Arc::new(vector(Kind::Int4, &[v], &cx.account).unwrap()));
-        Batch::new(1, columns.to_vec()).unwrap()
+        batch(columns.to_vec(), None).unwrap()
     };
-    let first = evaluator.run(&program, &batch(5), &cx).unwrap();
-    let second = evaluator.run(&program, &batch(10), &cx).unwrap();
+    let first = evaluator.run(&program, &input(5), &cx).unwrap();
+    let second = evaluator.run(&program, &input(10), &cx).unwrap();
     assert_eq!(
         (values(&first), values(&second)),
         (vec!["20".into()], vec!["10".into()])
@@ -420,19 +528,27 @@ fn buffers_are_used_again_and_none_that_is_still_held() {
     drop((first, second));
     let used = account.used();
     for b in 1..100 {
-        evaluator.run(&program, &batch(b), &cx).unwrap();
+        evaluator.run(&program, &input(b), &cx).unwrap();
         assert!(account.used() <= used, "{b}");
     }
     drop(evaluator);
     assert_eq!(account.used(), 0);
     // A column of the input that is an output is not the evaluator's to keep or to write.
-    let program = build(|p| p.column(0));
-    let mut evaluator = Evaluator::new();
-    let input = batch(5);
-    let column = Arc::downgrade(&input.columns()[0]);
-    drop(evaluator.run(&program, &input, &cx).unwrap());
-    drop(input);
-    assert!(column.upgrade().is_none());
+    // Nor one that was read again: it is still the input's.
+    let again: fn(&mut Builder) = |p| {
+        p.column(0);
+        p.again(0);
+    };
+    for program in [build(|p| p.column(0)), build(again)] {
+        let mut evaluator = Evaluator::new();
+        let input = input(5);
+        let column = Arc::downgrade(&input.columns()[0]);
+        let done = evaluator.run(&program, &input, &cx).unwrap();
+        assert_eq!(values(&done), ["100"]);
+        drop(done);
+        drop(input);
+        assert!(column.upgrade().is_none());
+    }
 }
 
 #[test]
@@ -440,9 +556,9 @@ fn memory_is_refused_for_the_batch_and_not_for_a_row() {
     let program = build(ratio);
     let (cx, _) = context(1 << 20, 1024);
     let column = Arc::new(vector(Kind::Int4, &vec![Int(1); 1000], &cx.account).unwrap());
-    let batch = Batch::new(1000, vec![Arc::clone(&column), column]).unwrap();
+    let ones = batch(vec![Arc::clone(&column), column], None).unwrap();
     let (small, account) = context(7999, 1024);
-    let refused = Evaluator::new().run(&program, &batch, &small).unwrap_err();
+    let refused = Evaluator::new().run(&program, &ones, &small).unwrap_err();
     assert_eq!(
         (refused, account.used()),
         (ExecError::OutOfMemory { wanted: 4000 }, 0)
@@ -459,7 +575,7 @@ fn memory_is_refused_for_the_batch_and_not_for_a_row() {
     let (small, account) = context(52_000, 1024);
     let mut evaluator = Evaluator::new();
     for texts in [long, short] {
-        let batch = Batch::new(texts.len(), vec![Arc::new(texts)]).unwrap();
+        let batch = batch(vec![Arc::new(texts)], None).unwrap();
         evaluator.run(&program, &batch, &small).unwrap();
     }
     assert!(account.peak() > 50_000);
@@ -470,7 +586,7 @@ fn memory_is_refused_for_the_batch_and_not_for_a_row() {
         p.column(0);
     });
     let one = vector(Kind::Int4, &[Int(1)], &cx.account).unwrap();
-    let batch = Batch::new(1, vec![Arc::new(one)]).unwrap();
+    let batch = batch(vec![Arc::new(one)], None).unwrap();
     evaluator.run(&other, &batch, &small).unwrap();
     assert!(account.used() < 500, "{}", account.used());
 }

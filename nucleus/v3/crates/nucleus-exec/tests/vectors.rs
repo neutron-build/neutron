@@ -47,6 +47,51 @@ fn every_scalar_type_of_the_slice_has_a_form() {
         assert!(Kind::of(oid).is_some(), "{oid}");
     }
     assert_eq!(Kind::of(1007), None);
+    // What a type's values are stored in, for two types of one form as for one: a wrong form
+    // would be read as a value of the right one, days as microseconds.
+    let forms = [
+        (Kind::Bool, &[16][..]),
+        (Kind::Int2, &[21]),
+        (Kind::Int4, &[23, 1082]),
+        (Kind::Int8, &[20, 1083, 1114, 1184]),
+        (Kind::Float4, &[700]),
+        (Kind::Float8, &[701]),
+        (Kind::Numeric, &[1700]),
+        (Kind::Interval, &[1186]),
+        (Kind::Uuid, &[2950]),
+        (Kind::Bytes, &[25, 1043, 17, 3802]),
+    ];
+    for (kind, oids) in forms {
+        for oid in oids {
+            assert_eq!(Kind::of(*oid), Some(kind), "{oid}");
+        }
+    }
+}
+
+#[test]
+fn a_null_argument_makes_every_row_null_that_reads_it() {
+    let (_, of) = account(1 << 16);
+    let int4 = |len: usize, nulls: &[usize]| {
+        let mut vector = Vector::new(Kind::Int4, len, &of).unwrap();
+        for row in nulls {
+            vector.set_null(*row, true).unwrap();
+        }
+        vector
+    };
+    let constant = |null: bool| {
+        let one = int4(1, if null { &[0] } else { &[] });
+        Arc::new(one.into_constant().unwrap())
+    };
+    let column = Arc::new(int4(6, &[1, 4]));
+    let nulls = |args: &[Arc<Vector>]| {
+        let mut out = int4(6, &[]);
+        out.set_nulls_of(args, 6).unwrap();
+        (0..6).filter(|row| out.is_null(*row)).collect::<Vec<_>>()
+    };
+    assert_eq!(nulls(&[Arc::clone(&column), constant(false)]), [1, 4]);
+    let every = [0, 1, 2, 3, 4, 5];
+    assert_eq!(nulls(&[Arc::clone(&column), constant(true)]), every);
+    assert_eq!(nulls(&[constant(true), column]), every);
 }
 
 #[test]
@@ -170,6 +215,18 @@ fn an_array_is_copied_with_its_elements() {
         (&b"a"[..], true)
     );
     assert_eq!(elements.get_bytes(2).unwrap(), b"bc");
+    // An array of two dimensions, by its own lower bounds, keeps its shape in every copy.
+    let shape: Vec<u8> = [2_i32, -5, 1, 7].map(i32::to_le_bytes).concat();
+    let mut square = Vector::arrays(Kind::Bytes, 1, &of).unwrap();
+    let two = Span { start: 0, len: 2 };
+    square.set_array(0, elements, two, &shape).unwrap();
+    let mut copy = Vector::arrays(Kind::Bytes, 3, &of).unwrap();
+    copy.copy(2, &square, 0).unwrap();
+    let Data::Array(cells, _) = copy.data() else {
+        panic!("no array")
+    };
+    assert_eq!(copy.bytes(cells[2].shape).unwrap(), shape);
+    drop((square, copy));
     assert_eq!(all.charged(), capped.used());
     // Rows added one by one, some of them NULL: the cells and what says which are NULL grow
     // alike, at most to the double, and what holds them is what is charged.
@@ -260,6 +317,20 @@ fn a_used_vector_comes_back_empty() {
     );
     drop(vector);
     assert_eq!(capped.used(), 0);
+    // With its NULLs gone, their charge is too; and a constant is a column again.
+    let mut vector = Vector::new(Kind::Int4, 8, &of).unwrap();
+    let fresh = vector.charged();
+    for _ in 0..3 {
+        vector.set_null(1, true).unwrap();
+        assert_eq!(vector.charged(), fresh + 8);
+        assert!(vector.reuse(Kind::Int4, 8));
+        assert_eq!((vector.charged(), capped.used()), (fresh, fresh));
+    }
+    let mut one = Vector::new(Kind::Int4, 1, &of).unwrap();
+    one.cells_mut::<i32>().unwrap()[0] = 7;
+    let mut one = one.into_constant().unwrap();
+    assert!(one.reuse(Kind::Int4, 1));
+    assert_eq!((one.is_constant(), one.stride()), (false, 1));
 }
 
 #[test]

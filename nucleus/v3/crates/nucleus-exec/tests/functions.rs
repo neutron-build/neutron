@@ -3,9 +3,11 @@
 
 use std::sync::Arc;
 
-use nucleus_exec::functions::{Call, Stop, families, function};
-use nucleus_exec::{Kind, Vector};
-use nucleus_exec_testkit::values::{Value, Value::Int, context, text, vector};
+use nucleus_exec::functions::{Call, Kernel, Stop, families, function, unary};
+use nucleus_exec::{ExecError, Kind, Vector};
+use nucleus_exec_testkit::values::{
+    Value, Value::Bool, Value::Int, Value::Null, context, text, vector,
+};
 
 /// The results of `rows`, or the row and the SQLSTATE of the fault.
 fn call(
@@ -15,10 +17,20 @@ fn call(
     len: usize,
     rows: &[u16],
 ) -> Result<Vec<String>, (usize, String)> {
+    answer(function(oid).unwrap().kernel, result, args, len, rows)
+}
+
+fn answer(
+    kernel: Kernel,
+    result: Kind,
+    args: Vec<Vector>,
+    len: usize,
+    rows: &[u16],
+) -> Result<Vec<String>, (usize, String)> {
     let (cx, _) = context(1 << 20, 1);
     let args: Vec<Arc<Vector>> = args.into_iter().map(Arc::new).collect();
     let mut out = Vector::new(result, len, &cx.account).unwrap();
-    let done = (function(oid).unwrap().kernel)(&mut Call {
+    let done = kernel(&mut Call {
         args: &args,
         rows,
         out: &mut out,
@@ -73,14 +85,7 @@ fn a_kernel_answers_as_its_rows_do_one_by_one() {
                 .collect();
             for selection in 1..256_u16 {
                 let rows: Vec<u16> = (0..8).filter(|row| selection >> row & 1 == 1).collect();
-                let mut wanted = Ok(Vec::new());
-                for row in &rows {
-                    match (&mut wanted, &alone[usize::from(*row)]) {
-                        (Ok(all), Ok(one)) => all.extend(one.clone()),
-                        (Ok(_), Err(fault)) => wanted = Err(fault.clone()),
-                        (Err(_), _) => {}
-                    }
-                }
+                let wanted = together(&alone, &rows);
                 faults += usize::from(wanted.is_err());
                 assert_eq!(
                     call(oid, kind, args(), 8, &rows),
@@ -120,6 +125,94 @@ fn a_kernel_answers_as_its_rows_do_one_by_one() {
             &[1]
         ),
         Ok(vec!["0".into()])
+    );
+}
+
+/// What `rows` give together, from what each of them gives alone.
+fn together(
+    alone: &[Result<Vec<String>, (usize, String)>],
+    rows: &[u16],
+) -> Result<Vec<String>, (usize, String)> {
+    let mut all = Vec::new();
+    for row in rows {
+        all.extend(alone[usize::from(*row)].clone()?);
+    }
+    Ok(all)
+}
+
+/// [`unary`] with a kernel that fails for some values, and the output functions: over every
+/// selection of eight rows, of a column and of a constant.
+#[test]
+fn one_argument_is_computed_as_row_by_row() {
+    const NEGATE: Kernel = |call| {
+        unary(call, i32::overflowing_neg, |_| {
+            ExecError::data("22003", "integer out of range")
+        })
+    };
+    let output = |oid: u32| function(oid).unwrap().kernel;
+    let ints = [1, i32::MIN, 7, i32::MAX, i32::MIN, 0, -5, 9].map(Int);
+    let bools = [true, false, false, true, true, false, true, false].map(Bool);
+    let mut faults = 0;
+    for (kernel, result, kind, values) in [
+        (NEGATE, Kind::Int4, Kind::Int4, ints),
+        (output(43), Kind::Bytes, Kind::Int4, ints),
+        (output(1243), Kind::Bytes, Kind::Bool, bools),
+    ] {
+        let (cx, _) = context(1 << 20, 1);
+        for constant in [None, Some(0), Some(1)] {
+            let args = || match constant {
+                None => vec![vector(kind, &values, &cx.account).unwrap()],
+                Some(at) => {
+                    let one = vector(kind, &values[at..=at], &cx.account).unwrap();
+                    vec![one.into_constant().unwrap()]
+                }
+            };
+            let alone: Vec<_> = (0..8)
+                .map(|row| answer(kernel, result, args(), 8, &[row]))
+                .collect();
+            for selection in 1..256_u16 {
+                let rows: Vec<u16> = (0..8).filter(|row| selection >> row & 1 == 1).collect();
+                let wanted = together(&alone, &rows);
+                faults += usize::from(wanted.is_err());
+                let got = answer(kernel, result, args(), 8, &rows);
+                assert_eq!(got, wanted, "{constant:?} {rows:?}");
+            }
+        }
+    }
+    assert!(faults > 400, "{faults}");
+    // The values themselves, NULL's cell among the others.
+    let (cx, _) = context(1 << 20, 1);
+    let rows = [0, 1, 2, 3];
+    let ints = [Int(i32::MIN), Int(0), Null, Int(i32::MAX)];
+    let ints = vector(Kind::Int4, &ints, &cx.account).unwrap();
+    assert_eq!(
+        call(43, Kind::Bytes, vec![ints], 4, &[0, 1, 3]),
+        Ok(["-2147483648", "0", "2147483647"].map(str::to_owned).into())
+    );
+    for value in [true, false] {
+        let one = vector(Kind::Bool, &[Bool(value)], &cx.account).unwrap();
+        let word = if value { "t" } else { "f" };
+        assert_eq!(
+            call(
+                1243,
+                Kind::Bytes,
+                vec![one.into_constant().unwrap()],
+                4,
+                &rows
+            ),
+            Ok(vec![word.to_owned(); 4])
+        );
+    }
+    let one = vector(Kind::Int4, &[Int(-7)], &cx.account).unwrap();
+    assert_eq!(
+        call(
+            43,
+            Kind::Bytes,
+            vec![one.into_constant().unwrap()],
+            4,
+            &rows
+        ),
+        Ok(vec!["-7".to_owned(); 4])
     );
 }
 
