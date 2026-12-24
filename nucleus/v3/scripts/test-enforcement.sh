@@ -105,6 +105,9 @@ printf '#!/usr/bin/env bash\nexit 0\n' >"$r/nucleus/v3/scripts/test-enforcement.
 # and reads manifests with a real cargo, and the fake cargo below runs nothing.
 # The row AS1 (below, after GS30) runs the real script for that very reason.
 printf '#!/usr/bin/env bash\nexit 0\n' >"$r/nucleus/v3/scripts/check-api-surface.sh"
+# … nor the test step's runner (card TOOL-GATE-PAR-1), which refuses a cargo
+# that builds nothing. The RT rows below run the real one.
+printf 'import os,sys,time\nif os.environ.get("RT_STUB_LOG"):\n    time.sleep(0.5); open(os.environ["RT_STUB_LOG"], "a").write(sys.argv[1] + "\\n")\nraise SystemExit(int(os.environ.get("RT_STUB_RC", "0")))\n' >"$r/nucleus/v3/tools/run_tests.py"
 echo base >"$r/nucleus/v3/spikes/base.txt"
 git -C "$r" add -A && git -C "$r" commit -qm "nucleus v3: BOOT work"
 printf 'Card: BOOT\nClass: core\nCard-gate: P\nVerdict: MERGE\nGate-tier: P\nGate-model: test-model\nGate-session: t\nDate: 2026-10-17\nGate-exit: GATE EXIT=0\nCommit: %s\nMutants: n/a\nFollowups: none\n' "$(git -C "$r" rev-parse HEAD)" >"$r/nucleus/v3/verdicts/BOOT.md"
@@ -160,6 +163,7 @@ if [ "${1:-}" = fmt ] && [ -f .cargo/config.toml ] && grep -qE '^[[:space:]]*fmt
   [ -n "${FMT_NS_MARK:-}" ] && readlink /proc/self/ns/pid >"$FMT_NS_MARK"
   exit 1
 fi
+[ "${1:-}" != clippy ] || [ -z "${RT_STUB_LOG:-}" ] || echo clippy >>"$RT_STUB_LOG"
 exit 0
 F
 chmod +x "$t/bin/cargo"
@@ -593,6 +597,7 @@ printf '#!/usr/bin/env bash\necho "cap after relbuild: $(ulimit -v)"\nexit 0\n' 
 # GS_SELF_RC (its --self-test): rows GS29 and GS30 fail one step at a time.
 printf '#!/usr/bin/env bash\n[ "${1:-}" = --self-test ] && exit "${GS_SELF_RC:-0}"\nexit "${GS_API_RC:-0}"\n' >"$gs/nucleus/v3/scripts/check-api-surface.sh"
 printf '#!/usr/bin/env bash\necho ENF-RAN\nexit "${GS_ENF_RC:-0}"\n' >"$gs/nucleus/v3/scripts/test-enforcement.sh"
+cp "$r/nucleus/v3/tools/run_tests.py" "$gs/nucleus/v3/tools/"
 for f in tools/run_card.py CORE_PATHS docs/README.md verdicts/README.md spikes/base.txt; do echo base >"$gs/nucleus/v3/$f"; done
 git -C "$gs" add -A && git -C "$gs" commit -qm "gs base"
 gs_base=$(git -C "$gs" rev-parse HEAD)
@@ -793,6 +798,125 @@ gsrun FAKE_REL=unfinished
 expect_ok "gate: GS39: a build that never reports Finished is refused" gs_rel 1 "FAIL (rc=0): cargo did not report a finished build"
 gsrun FAKE_FAIL=clean
 expect_ok "gate: GS40: a failing cargo clean is red, and nothing is built" gs_rel 1 "FAIL: cargo clean failed"
+# GS41-GS44 (card TOOL-GATE-PAR-1): the steps that run beside the tests. Each
+# one's status still reaches the gate, and the STEP lines keep their order.
+gsrun RT_STUB_RC=1
+gs_one() { local s=$1 l; gs_skipped 1 || return 1; l=$(grep '^STEP .* EXIT=[1-9]' "$t/gs.out"); echo "red: $l"; [ "$l" = "STEP $s EXIT=1" ]; }
+expect_ok "gate: GS41: a failing test step alone gives GATE EXIT=1, exit 1" gs_one test
+for f in clippy:clippy fmt:fmt deny:deny build:wasm32; do
+  gsrun FAKE_FAIL="${f%%:*}"
+  gs_beside() { gs_skipped 1 && grep -qx "STEP $1 EXIT=1" "$t/gs.out" && grep -qx "STEP test EXIT=0" "$t/gs.out"; }
+  expect_ok "gate: GS42: a failing ${f#*:} beside the tests gives its STEP line and GATE EXIT=1" gs_beside "${f#*:}"
+done
+gsrun
+gs_order() { local l; l=$(grep -o '^STEP [a-z0-9-]*' "$t/gs.out" | cut -d' ' -f2 | tr '\n' ' '); echo "$l"; [ "$l" = "test clippy fmt deny wasm32 relbuild core-paths-selftest enforcement-tests api-surface-selftest api-surface " ]; }
+expect_ok "gate: GS43: the STEP lines stand in their old order, each once" gs_order
+gsrun TMPDIR=/nonexistent
+expect_ok "gate: GS44: no place to hold their output is red, never silent" bash -c '[ "$(cat "$1/gs.rc")" = 1 ] && [ "$(tail -n 1 "$1/gs.out")" = "GATE EXIT=1" ]' _ "$t"
+# GS45: what holds cargo's build lock for the tests is over before clippy starts,
+# or the tests would wait for clippy. The stub notes when each call ends.
+gsrun RT_STUB_LOG="$t/gs.log"
+gs_plan_first() { cat "$t/gs.log"; [ "$(head -n 1 "$t/gs.log")" = "--plan" ] && [ "$(sed -n 2p "$t/gs.log")" != "--plan" ] && grep -qx clippy "$t/gs.log" && grep -qx -- --run "$t/gs.log"; }
+expect_ok "gate: GS45: the tests' plan is made before clippy starts" gs_plan_first
+# --- tools/run_tests.py: the test step (TOOL-GATE-PAR-1) ----------------------
+# The real script over a fake cargo and stub test binaries (shell scripts that
+# answer --list and print what libtest prints). RT_BINS names the binaries cargo
+# builds and runs. RT_BUILT, RT_RUN: the same for one of the two lists alone.
+rt=$t/rt
+mkdir -p "$rt/bin" "$rt/ws/pkg"
+cat >"$rt/bin/cargo" <<'F'
+#!/usr/bin/env bash
+set -u
+d=$(dirname "$0")/..
+case " $* " in
+  *" metadata "*) echo '{"packages":[{"targets":[{"doctest":true},{"doctest":false}]}]}' ;;
+  *" --no-run "*)
+    [ "${RT_BUILD_RC:-0}" = 0 ] || exit "$RT_BUILD_RC"
+    for b in ${RT_BUILT-$RT_BINS}; do
+      case $b in workload) c=e4-recovery ;; btree_harness) c=nucleus-store ;; *) c=$b ;; esac
+      printf '{"reason":"compiler-artifact","manifest_path":"/w/%s/Cargo.toml","target":{"kind":["test"],"name":"%s"},"profile":{"test":true},"executable":"%s"}\n' "$c" "$b" "$d/$b"
+    done
+    printf '{"reason":"compiler-artifact","manifest_path":"/w/x/Cargo.toml","target":{"kind":["example"],"name":"x"},"profile":{"test":false},"executable":"/x"}\n' ;;
+  *" --doc "*) cat "${RT_DOC:-$d/doc.ok}"; exit "${RT_DOC_RC:-0}" ;;
+  *" --tests "*)
+    while [ "$1" != --config ]; do shift; done
+    mapfile -t r < <(python3 -I -c 'import json,sys; print("\n".join(json.loads(sys.argv[1].split("runner=",1)[1])))' "$2")
+    for b in ${RT_RUN-$RT_BINS}; do (cd "$d/ws/pkg" && RT_ENV=$b "${r[@]}" "$d/$b" --quiet) || exit 1; done ;;
+  *) echo "rt cargo: $*" >&2; exit 9 ;;
+esac
+F
+chmod +x "$rt/bin/cargo"
+rt_ok='test result: ok. 2 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s'
+printf '\nrunning 3 tests\n..i\n%s\n\n' "$rt_ok" | tee "$rt/doc.ok" >"$rt/ok.txt"
+# rtb NAME LINE...: a stub binary with three tests; the LINEs are its run.
+rtb() { local n=$1; shift; { printf '#!/usr/bin/env bash\ncd "$(dirname "$0")" || exit 9\n[ "${1:-}" != --list ] || { printf "a: test\\nb: test\\nc: test\\n"; exit "${RT_LIST_RC:-0}"; }\n'; printf '%s\n' "$@"; } >"$rt/$n"; chmod +x "$rt/$n"; }
+rtb good1 'cat ok.txt'
+rtb good2 'sleep 0.3' 'cat ok.txt'
+rtb red 'echo RED-BODY' 'echo "test result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s"' 'exit 101'
+rtb sig 'echo SIG-BODY' 'cat ok.txt' 'kill -SEGV $$'
+rtb liar 'echo LIAR-BODY' 'cat ok.txt' 'exit 1'
+rtb mute 'exit 0'
+rtb early 'cat ok.txt' 'echo EARLY-BODY' 'exit 0'
+rtb few 'sed s/2.passed/1\ passed/ ok.txt'
+rtb filt 'sed s/0.filtered/1\ filtered/ ok.txt'
+rtb env '[ "$RT_ENV" = env ] && [ "$OLDPWD" -ef ws/pkg ] && [ "$1" = --quiet ] && cat ok.txt'
+rtb meet1 'touch m1; for _ in {1..100}; do [ -e m2 ] && break; sleep 0.05; done; [ -e m2 ] && cat ok.txt'
+rtb meet2 'touch m2; for _ in {1..100}; do [ -e m1 ] && break; sleep 0.05; done; [ -e m1 ] && cat ok.txt'
+for i in cnt1 cnt2 cnt3 cnt4 cnt5 workload btree_harness; do rtb "$i" 'mkdir "in.$$"' 'ls -d in.* | wc -l >>seen' 'sleep 0.2' 'rmdir "in.$$"' 'cat ok.txt'; done
+rtrun() { local rc=0; (cd "$rt/ws" && env PATH="$rt/bin:$PATH" NV3_TEST_SLOTS=4 "$@" bash -c 'rm -rf ../d; mkdir ../d; python3 -I -B "$1" --plan ../d; python3 -I -B "$1" --run ../d' _ "$src/tools/run_tests.py") >"$t/rt.out" 2>&1 || rc=$?; echo "$rc" >"$t/rt.rc"; cat "$t/rt.out"; }
+# rt_is RC TEXT...: the exit status, and every TEXT is in the output.
+rt_is() { local rc=$1 x; shift; cat "$t/rt.out"; [ "$(cat "$t/rt.rc")" = "$rc" ] || return 1; for x in "$@"; do grep -qF -- "$x" "$t/rt.out" || { echo "missing: $x"; return 1; }; done; }
+rtrun RT_BINS="good1 good2 env" >/dev/null
+expect_ok "tests: RT1: all green passes, cargo's arguments, environment and directory included" rt_is 0 "run-tests: 4 of 4 ok" "3 test binaries with 9 tests, and the doc tests of 1 crates, 4 at once"
+rt_lines() { [ "$(grep -cxF "$rt_ok" "$t/rt.out")" = 4 ]; }
+expect_ok "tests: RT2: every binary's output is in the log, its result line included" rt_lines
+rtrun RT_BINS="good1 red good2" >/dev/null
+expect_ok "tests: RT3: a failing test fails the step; its output is there and the others still ran" rt_is 1 RED-BODY "FAIL: red/test/red: exit 101" "3 of 4 ok"
+rtrun RT_BINS="good1 sig good2" >/dev/null
+expect_ok "tests: RT4: a binary that dies by a signal after a green result fails" rt_is 1 SIG-BODY "FAIL: sig/test/sig: died by signal 11" "3 of 4 ok"
+rtrun RT_BINS="good1 liar" >/dev/null
+expect_ok "tests: RT5: a green result and exit 1 fails" rt_is 1 LIAR-BODY "FAIL: liar/test/liar: exit 1"
+rtrun RT_BINS="good1 mute" >/dev/null
+expect_ok "tests: RT6: a binary that prints nothing and exits 0 fails" rt_is 1 "FAIL: mute/test/mute: exit 0 without"
+rtrun RT_BINS="good1 early" >/dev/null
+expect_ok "tests: RT7: a result line that is not the last one fails" rt_is 1 EARLY-BODY "FAIL: early/test/early: exit 0 without"
+rtrun RT_BINS="good1 few" >/dev/null
+expect_ok "tests: RT8: fewer tests than --list has fails" rt_is 1 "FAIL: few/test/few: reports 2 tests, its --list has 3"
+rtrun RT_BINS="good1 filt" >/dev/null
+expect_ok "tests: RT9: a filtered-out test fails" rt_is 1 "FAIL: filt/test/filt: exit 0 without"
+rtrun RT_BINS="red liar good1" >/dev/null
+expect_ok "tests: RT10: two failures at once are both named, both outputs whole" rt_is 1 RED-BODY LIAR-BODY "FAIL: red/test/red: exit 101" "FAIL: liar/test/liar: exit 1" "2 of 4 ok"
+rtrun RT_BINS="good1 good2" RT_RUN="good1" >/dev/null
+expect_ok "tests: RT11: a binary built but not run fails the step" rt_is 1 "only in the build: " "FAIL: cargo built 2 test binaries and runs 1"
+rtrun RT_BINS="good1 good2" RT_BUILT="good1" >/dev/null
+expect_ok "tests: RT12: a binary run but not in the build's list fails the step" rt_is 1 "only in the run: "
+rtrun RT_BINS="" >/dev/null
+expect_ok "tests: RT13: an empty list fails" rt_is 1 "FAIL: cargo built 0 test binaries and runs 0"
+rtrun RT_BINS="good1" RT_BUILD_RC=101 >/dev/null
+expect_ok "tests: RT14: a failed build fails" rt_is 1 "FAIL: the build failed (cargo exit 101)"
+rtrun RT_BINS="good1" RT_LIST_RC=1 >/dev/null
+expect_ok "tests: RT15: a failed --list fails" rt_is 1 "FAIL: good1/test/good1: its --list failed"
+rtrun RT_BINS="good1" RT_DOC=/dev/null >/dev/null
+expect_ok "tests: RT16: doc tests without a result fail" rt_is 1 "FAIL: doc-tests: 0 doc-test results, not 1"
+rtrun RT_BINS="good1" RT_DOC_RC=101 >/dev/null
+expect_ok "tests: RT17: failing doc tests fail" rt_is 1 "FAIL: doc-tests: exit 101"
+rm -f "$rt/m1" "$rt/m2"; rtrun RT_BINS="meet1 meet2" >/dev/null
+expect_ok "tests: RT18: binaries run at the same time" rt_is 0 "3 of 3 ok"
+rm -f "$rt/seen"; rtrun NV3_TEST_SLOTS=2 RT_BINS="cnt1 cnt2 cnt3 cnt4 cnt5" >/dev/null
+rt_bound() { rt_is 0 "2 at once" && [ "$(wc -l <"$rt/seen")" = 5 ] && [ "$(sort -n "$rt/seen" | tail -n 1)" -le 2 ]; }
+expect_ok "tests: RT19: never more at once than the bound" rt_bound
+rtrun NV3_TEST_SLOTS= CARGO_BUILD_JOBS=3 RT_BINS="good1" >/dev/null
+expect_ok "tests: RT20: the bound is CARGO_BUILD_JOBS when nothing else is set" rt_is 0 "3 at once"
+rtrun NV3_TEST_SLOTS=x RT_BINS="good1" >/dev/null
+expect_ok "tests: RT21: a bound that is no number is refused" rt_is 1 "FAIL: NV3_TEST_SLOTS='x' is not a number"
+rm -f "$rt/seen"; rtrun RT_BINS="workload btree_harness" >/dev/null
+rt_heavy() { rt_is 0 "3 of 3 ok" && [ "$(tr '\n' ' ' <"$rt/seen")" = "1 1 " ]; }
+expect_ok "tests: RT22: the two binaries that take the most memory never run together" rt_heavy
+rtrun NV3_TEST_SLOTS=1 RT_BINS="red good1 good2" >/dev/null
+expect_ok "tests: RT23: after a failure the binaries still waiting run" rt_is 1 "FAIL: red/test/red: exit 101" "3 of 4 ok"
+rm -rf "$rt/d"; mkdir "$rt/d"
+rt_noplan() { local o rc=0; o=$(python3 -I -B "$src/tools/run_tests.py" --run "$rt/d" 2>&1) || rc=$?; echo "$o"; [ "$rc" = 1 ] && grep -qF 'FAIL: there is no plan' <<<"$o"; }
+expect_ok "tests: RT24: a run without a plan fails" rt_noplan
 # AS1 (card A-1a-B-F2): the lint's self-test cannot pass without a real cargo.
 # Under this suite's fake cargo nothing is built and nothing is refused, so
 # every refusal case fails and the self-test exits 1. (The gate's own
