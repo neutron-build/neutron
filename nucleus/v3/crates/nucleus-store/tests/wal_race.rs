@@ -261,7 +261,8 @@ fn whole(w_end: u64, env_end: u64, seen: &[Seen], commits: usize) -> Result<(), 
 }
 
 /// Each thread appends the commits its row lists and waits for each ack; the
-/// oracle is read at the ack.
+/// oracle is read at the ack. Under the least buffer an append's return is
+/// judged too: what is reserved and not below `written_end` fits in it.
 fn acks<H: Harness>(
     pos: u64,
     w_buf: u64,
@@ -274,7 +275,10 @@ fn acks<H: Harness>(
     let w = writer(env, pos, w_buf)?;
     let ts = Ts::default();
     let mut threads = Vec::new();
+    // `(end, bytes held)` of the appends that have returned.
+    let reserved: Arc<StdMutex<Vec<(u64, u64)>>> = Arc::default();
     for (t, row) in rows.iter().enumerate() {
+        let reserved = Arc::clone(&reserved);
         let (w, ts, durable, mem) = (
             Arc::clone(&w),
             ts.clone(),
@@ -287,7 +291,21 @@ fn acks<H: Harness>(
                 let n = (t * 10 + i + 1) as u64;
                 let r = w
                     .append_commit(&commit(1, n, 1, &p), || ts.next())
-                    .and_then(|(a, _)| w.commit(a.end, *mode).map(|()| a));
+                    .and_then(|(a, _)| {
+                        if w_buf == LEAST && fail.is_none() {
+                            let hop = a.segment_end.map_or(0, |_| 53);
+                            lock(&reserved).push((a.end, *len + hop));
+                            let mine = lock(&reserved).clone();
+                            let (written, _) = w.frontiers()?;
+                            let live = mine.iter().filter(|r| r.0 > written);
+                            let sum: u64 = live.map(|r| r.1).sum();
+                            if sum > w_buf {
+                                let what = format!("{sum} bytes in a buffer of {w_buf}");
+                                return Err(StoreError::Invalid(what));
+                            }
+                        }
+                        w.commit(a.end, *mode).map(|()| a)
+                    });
                 let a = match r {
                     Ok(a) => a,
                     Err(StoreError::Env(_)) if fail.is_some() => return Ok(()),
@@ -512,6 +530,33 @@ fn wake_commit<H: Harness>() -> Result<(), String> {
     Ok(())
 }
 
+/// Two flights written by two threads, whose publishes may reach the
+/// frontier in either order: it never goes back.
+fn publish_twice<H: Harness>() -> Result<(), String> {
+    let w = writer(RaceEnv::<H>::new(), 0, 4096)?;
+    let mut end = 0;
+    for n in 1..=2u64 {
+        let p = ddl_payload(100, n);
+        let r = w.append_commit(&commit(1, n, 1, &p), || Ok(n));
+        end = r.map_err(text)?.0.end;
+    }
+    let threads: Vec<_> = (0..2)
+        .map(|_| {
+            let w = Arc::clone(&w);
+            H::spawn(move || w.write_ready().map_err(text))
+        })
+        .collect();
+    for t in threads {
+        if !H::join(t).and_then(|r| r)? {
+            return Err("two flights for two threads".into());
+        }
+    }
+    match w.frontiers().map_err(text)? {
+        (written, 0) if written == end => Ok(()),
+        other => Err(format!("{other:?} after both writes to {end}")),
+    }
+}
+
 /// A full buffer: one thread writes what fills it, an appender needs the
 /// room and must not sleep through the publish.
 fn wake_room<H: Harness>() -> Result<(), String> {
@@ -642,10 +687,20 @@ fn wal_chunk_takes_no_order() {
 #[test]
 fn wal_wake_commit() {
     run("wal_wake_commit", pct(0xA6C0_0008), wake_commit::<Shuttle>);
+    run(
+        "wal_wake_commit, two publishers",
+        pct(0xA6C0_000B),
+        publish_twice::<Shuttle>,
+    );
 }
 #[test]
 fn wal_wake_room() {
     run("wal_wake_room", pct(0xA6C0_0009), wake_room::<Shuttle>);
+    // The room is gone and its flight not there yet: the appender must see
+    // the flight come.
+    run("wal_wake_room, two appenders", pct(0xA6C0_000C), || {
+        room::<Shuttle>(2, 1)
+    });
 }
 #[test]
 fn wal_hop_waits_for_nothing() {

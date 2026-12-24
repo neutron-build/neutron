@@ -192,6 +192,11 @@ fn wal_commit_modes() {
     assert!(e.log().is_empty(), "group commit: b's ack costs nothing");
     assert!(is_invalid(w.commit(b.end + 1, CommitMode::On)));
     assert!(is_invalid(w.commit(b.end + 1, CommitMode::Off)));
+    // The segment is made usable once in this boot, a sync or not between.
+    let c = put_commit(&w, 3, 100);
+    e.forget();
+    w.commit(c.end, CommitMode::Off).unwrap();
+    assert_eq!(e.ops(), [("write_at", seg_name(0))]);
 }
 
 /// Every way the writer stops: the error is stored, returned by every later
@@ -309,6 +314,14 @@ fn wal_buffer_bound() {
         "the refusals held no room: {:?}",
         e.log()
     );
+    // 100 bytes held and 200 more are under 309, 53 for a hop are not: this
+    // append, which does hop, writes the first.
+    w.commit(w.position().unwrap(), CommitMode::Off).unwrap();
+    let held = put_commit(&w, 5, 100);
+    e.forget();
+    assert_eq!(put_commit(&w, 6, 200).lsn, S);
+    assert_eq!(e.ops(), [("write_at", seg_name(0))]);
+    assert_eq!(w.frontiers().unwrap().0, held.end);
 }
 
 /// A hop charges the buffer its `SegmentEnd`'s 53 bytes, never the gap it
