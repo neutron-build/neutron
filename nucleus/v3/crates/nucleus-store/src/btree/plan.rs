@@ -51,7 +51,7 @@ use nucleus_env::File;
 
 use super::op::{Held, internal};
 use crate::entry;
-use crate::page::{self, PageKind};
+use crate::page::{self, Body, PageKind};
 use crate::store::{PageId, StoreError};
 use crate::sync::Primitives;
 
@@ -196,11 +196,12 @@ pub(crate) fn separator_change(
     new: u64,
     sep: &[u8],
 ) -> Result<(InnerCells, PageId), StoreError> {
-    let h = page::header(buf)?;
     let rightmost = page::right_child(buf)?;
-    let mut list: InnerCells = Vec::with_capacity(h.nslots);
-    for i in 0..h.nslots {
-        let (c, s) = page::inner_cell(buf, i)?;
+    let body = Body::parse(buf)?;
+    let nslots = body.header().nslots;
+    let mut list: InnerCells = Vec::with_capacity(nslots);
+    for i in 0..nslots {
+        let (c, s) = body.inner_cell(i)?;
         list.push((c, s.to_vec()));
     }
     if rightmost.0 == child {
@@ -325,10 +326,11 @@ pub(crate) fn make<H: File, P: Primitives>(
 
 /// The cells of a leaf page, in slot order.
 fn leaf_cells(buf: &[u8]) -> Result<Cells, StoreError> {
-    let h = page::header(buf)?;
-    let mut cells: Cells = Vec::with_capacity(h.nslots);
-    for i in 0..h.nslots {
-        let (k, v) = page::leaf_cell(buf, i)?;
+    let body = Body::parse(buf)?;
+    let nslots = body.header().nslots;
+    let mut cells: Cells = Vec::with_capacity(nslots);
+    for i in 0..nslots {
+        let (k, v) = body.leaf_cell(i)?;
         cells.push((k.to_vec(), v.to_vec()));
     }
     Ok(cells)

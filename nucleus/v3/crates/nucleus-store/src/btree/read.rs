@@ -45,7 +45,10 @@
 //!   none it descends again from the leaf's bound, the tightest upper bound
 //!   the path gave (bounds nest), an entry equal to the bound lying in the
 //!   right subtree. Each re-descent starts at a strictly larger key, so the
-//!   loop ends. Tests `get_seek_on_built_trees`; mutant SEEK-BOUND-EXCLUSIVE.
+//!   loop ends. A bound belongs to one descent: each starts under none, the
+//!   one after a cold page's restart included (card SCALE-1). Tests
+//!   `get_seek_on_built_trees`, `seek_ends_under_no_bound`; mutants
+//!   SEEK-BOUND-EXCLUSIVE, BOUND-NOT-STARTED, BOUND-STARTED-ONCE.
 //! - **A read never poisons** (§9.2: "Client reads never poison on damage they
 //!   meet in what the device returned"; §5.4: the height bound's 53200 "which a
 //!   client read returns to its caller"): a read raises nothing of its own,
@@ -61,7 +64,7 @@ use nucleus_env::File;
 
 use super::{EntryPair, Events, fire};
 use crate::buf::{Hold, PageKey, Pin, PinOutcome, Pool, SharedGuard};
-use crate::page::{self, PageKind};
+use crate::page::{Body, PageKind};
 use crate::poison::ENGINE_INVARIANT;
 use crate::store::StoreError;
 use crate::sync::Primitives;
@@ -105,17 +108,40 @@ pub(super) fn damaged(key: PageKey, e: StoreError) -> StoreError {
 
 /// What one descent from the root ended with.
 enum Descent {
-    /// A leaf was reached: the entry it answers, `None` if it has none, and
-    /// the leaf's upper bound, `None` under none (R4).
-    Leaf(Option<EntryPair>, Option<Vec<u8>>),
+    /// A leaf was reached: the entry it answers, `None` if it has none (R4).
+    Leaf(Option<EntryPair>),
     /// A child page is not resident (R3): the descent returned up the
     /// recursion and every guard and pin of it is dropped.
     Cold(PageKey),
 }
 
-/// What one descent answers: the leaf's entry, `None` if it has none, and the
-/// leaf's upper bound.
-type LeafAnswer = (Option<EntryPair>, Option<Vec<u8>>);
+/// The leaf's upper bound as a descent finds it (R4): the separator of the
+/// deepest cell it went through that is not a right-most child. One buffer
+/// serves every level, every restart and every re-descent of a `seek_ge`
+/// (card SCALE-1), so a level copies bytes and allocates none once the buffer
+/// has held a separator as long.
+#[derive(Default)]
+struct Bound {
+    /// The separator's bytes; they mean nothing unless `known`.
+    key: Vec<u8>,
+    /// Whether this descent went through a cell that has a separator.
+    known: bool,
+}
+
+impl Bound {
+    /// A new descent starts: it is under no bound yet.
+    fn start(&mut self) {
+        self.known = false;
+    }
+
+    /// The descent goes through the cell whose separator is `sep`. Bounds
+    /// nest, so the deeper one is the tighter one and replaces the other.
+    fn tighten(&mut self, sep: &[u8]) {
+        self.key.clear();
+        self.key.extend_from_slice(sep);
+        self.known = true;
+    }
+}
 
 /// The entry value of the exact entry key `key` (card A-4a-B, Work 5; the
 /// handle made the entry check).
@@ -126,9 +152,8 @@ pub(super) fn get<H: File, P: Primitives>(
     events: Events<'_>,
 ) -> Result<Option<Vec<u8>>, StoreError> {
     // R4 for `get`: the exact key, or none; the bound is not used.
-    match once(pool, root, key, events, true) {
-        Ok((Some((_, value)), _)) => Ok(Some(value)),
-        Ok((None, _)) => Ok(None),
+    match once(pool, root, key, events, None) {
+        Ok(found) => Ok(found.map(|(_, value)| value)),
         Err(e) => Err(read_error(pool, e)),
     }
 }
@@ -142,29 +167,33 @@ pub(super) fn seek_ge<H: File, P: Primitives>(
     events: Events<'_>,
 ) -> Result<Option<EntryPair>, StoreError> {
     let mut from = from.to_vec();
+    let mut bound = Bound::default();
     loop {
-        let found = once(pool, root, &from, events, false);
-        match found {
-            Ok((Some(entry), _)) => return Ok(Some(entry)),
+        match once(pool, root, &from, events, Some(&mut bound)) {
+            Ok(Some(entry)) => return Ok(Some(entry)),
             // R4: no slot at or after `from` in its leaf: none when the leaf
             // is under no bound, else the next descent starts at the bound.
             // An entry equal to the bound belongs to the right subtree (§6.1),
             // so the bound itself is the new `from`.
-            Ok((None, None)) => return Ok(None),
-            Ok((None, Some(bound))) => from = bound,
+            Ok(None) if !bound.known => return Ok(None),
+            Ok(None) => core::mem::swap(&mut from, &mut bound.key),
             Err(e) => return Err(read_error(pool, e)),
         }
     }
 }
 
-/// One descent from the root (R2–R4), its cold-page restarts included.
+/// One descent from the root (R2–R4), its cold-page restarts included: the
+/// leaf's entry, `None` if it has none. With a `bound` the leaf answers its
+/// first entry at or after `key` and `bound` ends as the leaf's upper bound;
+/// with none it answers `key` itself, and no bound is copied (`get` uses
+/// none).
 fn once<H: File, P: Primitives>(
     pool: &Pool<H, P>,
     root: u64,
     key: &[u8],
     events: Events<'_>,
-    exact: bool,
-) -> Result<LeafAnswer, StoreError> {
+    mut bound: Option<&mut Bound>,
+) -> Result<Option<EntryPair>, StoreError> {
     // The page a restart pinned cold, kept until the next descent has pinned
     // that page again or passed it (§5.4's path term).
     let mut cold: Option<Pin<H, P>> = None;
@@ -172,10 +201,13 @@ fn once<H: File, P: Primitives>(
         // R2: the bound, then the root, pinned holding nothing and latched.
         // The block ends the root's pin with the descent.
         let h_max = pool.height_bound();
+        if let Some(b) = bound.as_deref_mut() {
+            b.start();
+        }
         let found = {
             let root_pin = pin(pool, PageKey::Lpid(root), "root")?;
             match root_pin.latch_shared() {
-                Ok(root_latch) => level(root_latch, pool, key, 1, h_max, None, exact),
+                Ok(root_latch) => level(root_latch, pool, key, 1, h_max, bound.as_deref_mut()),
                 Err(e) => Err(e),
             }
         };
@@ -183,7 +215,7 @@ fn once<H: File, P: Primitives>(
         // cold page's: that pin goes before any other is taken.
         drop(cold.take());
         match found? {
-            Descent::Leaf(found, bound) => return Ok((found, bound)),
+            Descent::Leaf(found) => return Ok(found),
             Descent::Cold(cold_page) => {
                 // R3: every latch and pin of the descent is released, and
                 // nothing is held when the page is read: the event says so.
@@ -196,7 +228,9 @@ fn once<H: File, P: Primitives>(
 
 /// One level of the descent, R3 and R4, on the page under `g`, a shared latch
 /// this call owns, at `depth` from the root (the root is depth 1), under the
-/// bound `bound` the path above gave. The caller owns the page's pin and keeps
+/// bound `bound` the path above gave (`None`: an exact read, [`once`]). The
+/// page's header is parsed once, here, under the latch; the [`Body`] borrows
+/// `g`, so it ends before `g` is released. The caller owns the page's pin and keeps
 /// it until this call returns, so every ancestor's pin lives while the pages
 /// below it are read: at most the tree's height (§5.4's path term).
 fn level<H: File, P: Primitives>(
@@ -205,36 +239,35 @@ fn level<H: File, P: Primitives>(
     key: &[u8],
     depth: u32,
     h_max: u32,
-    bound: Option<Vec<u8>>,
-    exact: bool,
+    mut bound: Option<&mut Bound>,
 ) -> Result<Descent, StoreError> {
     let named = g.key();
-    let h = page::header(&g).map_err(|e| damaged(named, e))?;
-    match h.kind {
+    let body = Body::parse(&g).map_err(|e| damaged(named, e))?;
+    let nslots = body.header().nslots;
+    match body.header().kind {
         PageKind::Leaf => {
             // R4: the exact key, or the first slot at or after the point.
-            let found = match page::leaf_find(&g, key).map_err(|e| damaged(named, e))? {
-                Ok(i) => Some(cell(&g, named, i)?),
-                Err(pos) if !exact && pos < h.nslots => Some(cell(&g, named, pos)?),
+            let found = match body.leaf_find(key).map_err(|e| damaged(named, e))? {
+                Ok(i) => Some(cell(&body, named, i)?),
+                Err(pos) if bound.is_some() && pos < nslots => Some(cell(&body, named, pos)?),
                 Err(_) => None,
             };
-            Ok(Descent::Leaf(found, bound))
+            Ok(Descent::Leaf(found))
         }
         PageKind::Inner => {
             // R3: route; the tightest upper bound is the separator of the
             // chosen cell unless it is the right-most child, since bounds
             // nest.
-            let (cell_index, child) = page::inner_route(&g, key).map_err(|e| damaged(named, e))?;
-            let bound = if cell_index < h.nslots {
-                Some(
-                    page::inner_cell(&g, cell_index)
+            let (cell_index, child) = body.inner_route(key).map_err(|e| damaged(named, e))?;
+            if let Some(b) = bound.as_deref_mut()
+                && cell_index < nslots
+            {
+                b.tighten(
+                    body.inner_cell(cell_index)
                         .map_err(|e| damaged(named, e))?
-                        .1
-                        .to_vec(),
-                )
-            } else {
-                bound
-            };
+                        .1,
+                );
+            }
             // A descent that would pin a page at depth `H + 1` stops with
             // 53200 before that pin (§5.4).
             let next_depth = depth.saturating_add(1);
@@ -259,7 +292,7 @@ fn level<H: File, P: Primitives>(
                 Some(child_pin) => {
                     let child_latch = child_pin.latch_shared()?;
                     drop(g);
-                    level(child_latch, pool, key, next_depth, h_max, bound, exact)
+                    level(child_latch, pool, key, next_depth, h_max, bound)
                 }
                 // Not resident, a page being loaded included (§5.4 "The
                 // load"): return up the recursion, which releases every latch
@@ -271,7 +304,7 @@ fn level<H: File, P: Primitives>(
 }
 
 /// Copy leaf cell `i`'s key and value out.
-fn cell(g: &[u8], named: PageKey, i: usize) -> Result<EntryPair, StoreError> {
-    let (k, v) = page::leaf_cell(g, i).map_err(|e| damaged(named, e))?;
+fn cell(body: &Body<'_>, named: PageKey, i: usize) -> Result<EntryPair, StoreError> {
+    let (k, v) = body.leaf_cell(i).map_err(|e| damaged(named, e))?;
     Ok((k.to_vec(), v.to_vec()))
 }

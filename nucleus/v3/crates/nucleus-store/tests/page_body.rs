@@ -7,9 +7,26 @@
 //!   every slot as `page::slot` did before the card, on pages with every
 //!   header and slot byte and every cell's length fields damaged. The answers
 //!   are compared whole, the errors' texts included.
+//! - `header_damage_is_seen_at_the_next_latch`: the header, a slot and a cell
+//!   of the root, an inner page and the leaf damaged between two reads.
+//! - `header_damage_while_unlatched_is_seen`: the root damaged while a reader
+//!   that has released it loads a cold leaf; the restart parses it again.
+//! - `one_parse_for_each_page_visit`: the count.
+//! - `seek_ends_under_no_bound`: the bound of one descent does not reach the
+//!   next one, whether the next is a re-descent or a cold page's restart.
 
+mod btree_support;
+mod buf_support;
+
+use btree_support::{
+    FANOUT, PS, Shape, TS, TreeFile, build, ek, evict_out, invalid, leaf, over, pin, store,
+    value_of,
+};
+use buf_support::{Event, Pauser, spawn};
 use nucleus_store::StoreError;
-use nucleus_store::page::{self, HEADER, PageKind, SLOT};
+use nucleus_store::btree::{BTree, EntryPair};
+use nucleus_store::buf::{Hold, HookPoint, PageKey, Pool};
+use nucleus_store::page::{self, Body, HEADER, PageKind, SLOT};
 use nucleus_store::store::PageId;
 
 // ---------------------------------------------------------------------------
@@ -231,4 +248,278 @@ fn body_answers_as_the_probe_by_probe_reader() {
     // The damage reaches the checks: without refusals the comparison would
     // say nothing.
     assert!(refused > 50_000, "only {refused} refusals");
+}
+
+// ---------------------------------------------------------------------------
+// The tree: a page is parsed again whenever its latch was released
+// ---------------------------------------------------------------------------
+
+fn leaf_of(a: u64, b: u64) -> R<Shape> {
+    leaf(&(a..=b).map(|u| (u, TS)).collect::<Vec<_>>())
+}
+
+/// Height 3: a root over two inner pages, each over two leaves of five; the
+/// user keys are `1..=20`. `last` replaces the last leaf.
+fn tree3(last: Option<Shape>) -> R<Shape> {
+    let last = match last {
+        Some(s) => s,
+        None => leaf_of(16, 20)?,
+    };
+    over(vec![
+        over(vec![leaf_of(1, 5)?, leaf_of(6, 10)?])?,
+        over(vec![leaf_of(11, 15)?, last])?,
+    ])
+}
+
+/// Change `x`'s bytes under its exclusive latch: the test's own damage, or
+/// its own change. Answers what `f` answers.
+fn rewrite<T>(pool: &Pool<TreeFile>, x: u64, f: impl FnOnce(&mut [u8]) -> T) -> R<T> {
+    let p = pin(pool, PageKey::Lpid(x), &Hold::nothing())?;
+    let mut g = p.latch_exclusive()?;
+    let answer = f(&mut g);
+    drop(g);
+    drop(p);
+    Ok(answer)
+}
+
+/// The pages from the root to the leaf of `key`, by the pages' own cells.
+fn path_to(pool: &Pool<TreeFile>, root: u64, key: &[u8]) -> R<Vec<u64>> {
+    let mut path = vec![root];
+    loop {
+        let x = *path.last().ok_or_else(|| invalid("no page"))?;
+        let p = pin(pool, PageKey::Lpid(x), &Hold::nothing())?;
+        let g = p.latch_shared()?;
+        let body = Body::parse(&g)?;
+        if body.header().kind == PageKind::Leaf {
+            return Ok(path);
+        }
+        path.push(body.inner_route(key)?.1.0);
+    }
+}
+
+#[test]
+fn header_damage_is_seen_at_the_next_latch() {
+    for ps in PS {
+        let (_file, pool) = store(ps, 34, FANOUT, 1).expect("a store");
+        let root = build(&pool, &tree3(None).expect("the shape")).expect("the tree");
+        let tree = BTree::at(&pool, root);
+        let key = ek(3, TS);
+        let path = path_to(&pool, root, &key).expect("the path");
+        assert_eq!(path.len(), 3);
+        for &x in &path {
+            // `nslots`' high byte, `free_start`, `free_end`, the kind; slot
+            // 0's offset and length; and cell 0's `klen`, by its offset.
+            for what in [
+                "nslots",
+                "free_start",
+                "free_end",
+                "kind",
+                "off",
+                "len",
+                "klen",
+            ] {
+                let mut kept = Vec::new();
+                rewrite(&pool, x, |g| {
+                    kept = g.to_vec();
+                    let (off, _) = page::slot(g, 0).expect("slot 0");
+                    match what {
+                        "nslots" => g[25] = 0xFF,
+                        "free_start" => g[28..32].fill(0xFF),
+                        "free_end" => g[32..36].fill(0xFF),
+                        "kind" => g[4] = 6,
+                        "off" => g[HEADER..HEADER + 2].fill(0),
+                        "len" => g[HEADER + 2..HEADER + 4].fill(0xFF),
+                        _ => g[off + 1] = 0xFF,
+                    }
+                })
+                .expect("the damage");
+                // Key 1 is the tree's first entry, so its search probes slot
+                // 0 of every page of the path: the two inner pages have one
+                // cell each, and the halving of the leaf's five is 2, 1, 0.
+                let first = ek(1, TS);
+                for got in [
+                    tree.get(&first).map(|_| ()),
+                    tree.seek_ge(&first).map(|_| ()),
+                ] {
+                    let err = got.expect_err("damage a read passed over");
+                    assert!(
+                        matches!(&err, StoreError::Corrupt(m) if m.contains(&format!("Lpid({x})"))),
+                        "{ps}, page {x}, {what}: {err:?}"
+                    );
+                }
+                rewrite(&pool, x, |g| g.copy_from_slice(&kept)).expect("the repair");
+                assert_eq!(
+                    tree.get(&key).expect("a repaired page reads"),
+                    Some(value_of(3).expect("the value"))
+                );
+            }
+        }
+        assert_eq!(pool.poison().class(), None);
+    }
+}
+
+#[test]
+fn header_damage_while_unlatched_is_seen() {
+    let (_file, pool) = store(4096, 34, FANOUT, 1).expect("a store");
+    let root = build(&pool, &tree3(None).expect("the shape")).expect("the tree");
+    let key = ek(3, TS);
+    let path = path_to(&pool, root, &key).expect("the path");
+    let cold = PageKey::Lpid(path[2]);
+    evict_out(&pool, cold).expect("the leaf evicted");
+    let pauser = Pauser::new();
+    pool.set_hook(Some(pauser.hook()));
+    pauser.pause_at(HookPoint::LoadPublished, cold);
+    let (event, damaged, got) = std::thread::scope(|s| {
+        let t1 = spawn(s, &pauser, "T1", || BTree::at(&pool, root).get(&key));
+        let event = pauser.next_event();
+        // T1 holds no latch while it loads (§5.3): the root can be changed.
+        let damaged = rewrite(&pool, root, |g| g[32..36].fill(0xFF));
+        pauser.release_all();
+        (event, damaged, t1.join())
+    });
+    assert!(
+        matches!(event, Event::Arrived(HookPoint::LoadPublished, at, _) if at == cold),
+        "{event:?}"
+    );
+    damaged.expect("the damage");
+    let err = got
+        .expect("T1 did not panic")
+        .expect_err("the restart read the root under a header parsed before it let go");
+    assert!(
+        matches!(&err, StoreError::Corrupt(m) if m.contains("free space out of order")),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn one_parse_for_each_page_visit() {
+    let (_file, pool) = store(4096, 34, FANOUT, 1).expect("a store");
+    let root = build(&pool, &tree3(None).expect("the shape")).expect("the tree");
+    let tree = BTree::at(&pool, root);
+    let count = |f: &dyn Fn()| {
+        let before = page::header_parses();
+        f();
+        page::header_parses() - before
+    };
+    for u in 1..=20 {
+        let n = count(&|| assert!(tree.get(&ek(u, TS)).expect("get").is_some()));
+        assert_eq!(n, 3, "get of key {u}: a tree of three levels");
+        let n = count(&|| assert!(tree.seek_ge(&ek(u, TS)).expect("seek").is_some()));
+        assert_eq!(n, 3, "seek of key {u}");
+    }
+    // Past the last entry of leaves 1 and 2: a second descent, from the bound.
+    for u in [5, 10] {
+        let past = btree_support::upper_of(u);
+        let n = count(&|| {
+            let hit = tree.seek_ge(&past).expect("seek").expect("the next leaf's");
+            assert_eq!(hit.0, ek(u + 1, TS));
+        });
+        assert_eq!(n, 6, "seek past key {u}: two descents of three levels");
+    }
+    let mut leaf = seven(4096, PageKind::Leaf).expect("a leaf");
+    assert_eq!(count(&|| drop(page::leaf_find(&leaf, &[4, 7]))), 1);
+    assert_eq!(count(&|| drop(page::hole_bytes(&leaf))), 1);
+    let before = page::header_parses();
+    page::compact(&mut leaf).expect("compact");
+    assert_eq!(page::header_parses() - before, 1, "compact");
+}
+
+/// The last leaf holds no entry, so a seek past the leaf before it descends
+/// twice, the second time under no bound: it ends there.
+#[test]
+fn seek_ends_under_no_bound() {
+    let (_file, pool) = store(4096, 34, FANOUT, 1).expect("a store");
+    let last = Shape::leaf(Vec::new());
+    let shape = Shape::inner(
+        vec![(
+            Shape::inner(
+                vec![(leaf_of(1, 5).expect("a leaf"), ek(6, TS))],
+                leaf_of(6, 10).expect("a leaf"),
+            ),
+            ek(11, TS),
+        )],
+        Shape::inner(vec![(leaf_of(11, 15).expect("a leaf"), ek(16, TS))], last),
+    );
+    let root = build(&pool, &shape).expect("the tree");
+    let tree = BTree::at(&pool, root);
+    let past = btree_support::upper_of(15);
+    // A bound that outlives its descent would send the seek round for ever:
+    // the hook ends it. Two descents of three pages pin six.
+    let pins = std::sync::atomic::AtomicU32::new(0);
+    pool.set_hook(Some(std::sync::Arc::new(move |point, _, _| {
+        if point == HookPoint::Pinned {
+            let n = pins.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            assert!(n < 6, "a third descent: the bound outlived its own");
+        }
+    })));
+    let before = page::header_parses();
+    assert_eq!(tree.seek_ge(&past).expect("seek"), None);
+    assert_eq!(page::header_parses() - before, 6, "two descents");
+    pool.set_hook(None);
+    // The bound is the deepest separator of the path, not the first.
+    let hit = tree
+        .seek_ge(&btree_support::upper_of(5))
+        .expect("seek")
+        .expect("key 6");
+    assert_eq!(hit.0, ek(6, TS));
+    let hit = tree
+        .seek_ge(&btree_support::upper_of(10))
+        .expect("seek")
+        .expect("key 11");
+    assert_eq!(hit.0, ek(11, TS));
+    // A cold page's restart starts under no bound too: the seek parses the
+    // root before it, and the root and the leaf after it.
+    let (hit, parses) = seek_over_a_restart().expect("the restart");
+    assert_eq!(hit, None);
+    assert_eq!(parses, 3, "the restart kept the bound before it");
+}
+
+/// The part of `seek_ends_under_no_bound` for a restart inside one descent:
+/// what the seek answered, and how many headers it parsed. The descent goes
+/// through the cell of a cold leaf, whose separator is its bound. While it
+/// loads the leaf, holding nothing, the leaf becomes the root's right-most
+/// child, as a merge with an empty right neighbour makes it. The restart is
+/// under no bound, so the seek ends with it: a bound kept from before the
+/// restart would cost one more descent.
+fn seek_over_a_restart() -> R<(Option<EntryPair>, u64)> {
+    let (_file, pool) = store(4096, 34, FANOUT, 1)?;
+    let shape = Shape::inner(
+        vec![(leaf_of(1, 5)?, ek(6, TS)), (leaf_of(6, 10)?, ek(11, TS))],
+        Shape::leaf(Vec::new()),
+    );
+    let root = build(&pool, &shape)?;
+    let past = btree_support::upper_of(10);
+    let leaf = PageId(
+        *path_to(&pool, root, &past)?
+            .last()
+            .ok_or_else(|| invalid("no leaf"))?,
+    );
+    let cold = PageKey::Lpid(leaf.0);
+    evict_out(&pool, cold)?;
+    let pauser = Pauser::new();
+    pool.set_hook(Some(pauser.hook()));
+    pauser.pause_at(HookPoint::LoadPublished, cold);
+    let (event, changed, got) = std::thread::scope(|s| {
+        let t1 = spawn(s, &pauser, "T1", || {
+            let before = page::header_parses();
+            let hit = BTree::at(&pool, root).seek_ge(&past);
+            (hit, page::header_parses() - before)
+        });
+        let event = pauser.next_event();
+        let changed = rewrite(&pool, root, |g| {
+            if page::inner_cell(g, 1)?.0 != leaf {
+                return Err(invalid("the seek did not go through cell 1"));
+            }
+            page::inner_remove(g, 1)?;
+            page::set_right_child(g, leaf)
+        });
+        pauser.release_all();
+        (event, changed, t1.join())
+    });
+    changed??;
+    if !matches!(event, Event::Arrived(HookPoint::LoadPublished, at, _) if at == cold) {
+        return Err(invalid(&format!("T1 did not load the leaf: {event:?}")));
+    }
+    let (hit, parses) = got.map_err(|_| invalid("T1 panicked"))?;
+    Ok((hit?, parses))
 }
