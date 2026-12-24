@@ -65,6 +65,16 @@
 //!   Env terms: the segment "`sync_all`'d and its `wal/` directory
 //!   entry synced through `Env`". StdEnv provides it; MemEnv has no
 //!   crash, so its syncs are no-ops; A-1b's SimEnv makes the losses
+//!   happen. A sync that **fails** promises nothing, then or later: the
+//!   file or directory may go on reading as written while the device
+//!   lacks any part of what was unsynced there when it failed, a
+//!   `set_len` before a failed `sync_data` included, and a later sync, by
+//!   any handle or life, may succeed without writing that part. Only
+//!   what is written, resized (to another length), created, renamed or
+//!   removed anew after the failure is covered by the next sync that
+//!   covers such a change, written data with the length it needs. A lost
+//!   removal or rename leaves the old name on the device, beside any
+//!   name the file is given later. S-ENV "Failed syncs" makes this loss
 //!   happen.
 //! - **E-NAMESPACE** — `rename` moves a file within one directory
 //!   (cross-directory is [`EnvError::InvalidPath`]) and never replaces

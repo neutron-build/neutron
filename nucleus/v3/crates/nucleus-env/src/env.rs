@@ -94,8 +94,10 @@ pub trait File {
 
     /// Makes the file's written bytes durable (E-DURABLE: this is the
     /// `fdatasync` reading — data plus the length growth that data
-    /// needs). On a [`OpenMode::Read`] handle this is
-    /// [`EnvError::ReadOnly`], before any I/O.
+    /// needs). After an `Err` a later `Ok` does not cover what was
+    /// unsynced at this call (E-DURABLE); so for the other two syncs. On
+    /// a [`OpenMode::Read`] handle this is [`EnvError::ReadOnly`], before
+    /// any I/O.
     fn sync_data(&self) -> Result<(), EnvError>;
 
     /// Makes the file's bytes, length and metadata durable (E-DURABLE:
