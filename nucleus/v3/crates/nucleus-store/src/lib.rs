@@ -97,10 +97,11 @@
 //!
 //! - ids: write-back pools hold the current page map (§4.1), LPID allocation
 //!   (§4.2), the free set in memory (§4.3) and slot reuse (§4.4, §4.5) (card
-//!   A-3c), in memory only: persisted by A-7b;
+//!   A-3c); step 2 writes image `k`'s map and free set (`Pool::step2_map`,
+//!   `Pool::step2_free`, card A-7b), which no meta names yet: A-7c;
 //! - the file header is encoded and selected (`meta`, `open`) but never
-//!   written or read: A-7c (step 4's meta write), A-7d (the open); map and
-//!   free-set persistence: A-7b;
+//!   written or read: A-7c (step 4's meta write), A-7d (the open, which loads
+//!   the free set with `freeset::read_free_set`);
 //! - `buf` (card A-3c): in a pool built with `Pool::new`, dirty victims are
 //!   not evicted, so a pool whose unpinned frames are all dirty answers
 //!   `PoolStarved` (§5.2), for good: such a pool writes none (a write-back
@@ -125,8 +126,8 @@
 //! - WAL: the record codec (§12.2, §12.3) is card A-6a's; segments, the
 //!   serial appender and the walk (§12.1, §12.5), card A-6b's;
 //!   the group-commit writer (§12.4), card A-6c's; chunked transactions
-//!   (§12.6, §12.7): A-6d; the checkpoint (§13): A-7b, A-7c; recovery
-//!   (§14): A-7d.
+//!   (§12.6, §12.7): A-6d; the checkpoint (§13) past its step 2: A-7c;
+//!   recovery (§14): A-7d.
 //!
 //! Every later A-card that removes a departure deletes or narrows its line.
 #![deny(clippy::indexing_slicing)]
