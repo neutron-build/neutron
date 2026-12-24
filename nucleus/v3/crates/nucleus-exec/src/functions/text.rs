@@ -4,8 +4,8 @@ use super::{Call, Function, Stop};
 
 /// The family's table.
 pub const FUNCTIONS: &[Function] = &[
-    Function::strict(46, "textin", same),
-    Function::strict(47, "textout", same),
+    Function::strict(46, "textin", 1, same),
+    Function::strict(47, "textout", 1, same),
 ];
 
 fn same(call: &mut Call<'_>) -> Result<(), Stop> {

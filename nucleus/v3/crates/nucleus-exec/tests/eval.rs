@@ -8,7 +8,8 @@ use std::sync::Arc;
 use nucleus_exec::eval::{Evaluator, Outcome};
 use nucleus_exec::functions::{Call, Function, Stop, Volatility, function};
 use nucleus_exec::program::{Builder, Keep, Program, Test};
-use nucleus_exec::{ExecError, Kind, Vector};
+use nucleus_exec::vector::Span;
+use nucleus_exec::{ExecError, Form, Kind, Type, Vector};
 use nucleus_exec_testkit::values::{
     Value, Value::Bool, Value::Int, Value::Null, batch, context, text, vector,
 };
@@ -17,8 +18,19 @@ const PLUS: u32 = 177;
 const DIVIDE: u32 = 154;
 const EQUAL: u32 = 65;
 
-fn call(program: &mut Builder, oid: u32, count: usize, kind: Kind) {
-    program.call(function(oid).unwrap(), count, kind);
+const BOOL: Type = Type::of(16);
+const INT4: Type = Type::of(23);
+const TEXT: Type = Type::of(25);
+
+/// A call with int4 arguments.
+fn call(program: &mut Builder, oid: u32, result: Type) {
+    let function = function(oid).unwrap();
+    program.call(function, &vec![INT4; function.args], result);
+}
+
+/// A builder whose lists an account of its own pays for.
+fn builder() -> Builder {
+    Builder::new(&context(1 << 20, 1).0.account)
 }
 
 fn int(value: i32) -> Arc<Vector> {
@@ -32,7 +44,7 @@ fn int(value: i32) -> Arc<Vector> {
 }
 
 fn build(f: impl FnOnce(&mut Builder)) -> Program {
-    let mut program = Builder::new();
+    let mut program = builder();
     f(&mut program);
     program.output();
     program.finish().unwrap()
@@ -77,7 +89,7 @@ fn fault(done: &Outcome) -> Option<(usize, String)> {
 fn ratio(program: &mut Builder) {
     program.column(0);
     program.column(1);
-    call(program, DIVIDE, 2, Kind::Int4);
+    call(program, DIVIDE, INT4);
 }
 
 #[test]
@@ -117,8 +129,8 @@ fn the_fault_is_the_first_rows_and_of_a_row_the_first_steps() {
         ratio(p);
         p.column(2);
         p.column(2);
-        call(p, PLUS, 2, Kind::Int4);
-        call(p, PLUS, 2, Kind::Int4);
+        call(p, PLUS, INT4);
+        call(p, PLUS, INT4);
     });
     let one = [Int(1), Int(1), Int(1)];
     let done = run(
@@ -163,7 +175,7 @@ fn and_or_stop_at_what_decides_and_go_on_after_a_null() {
             p.refine(result, if and { Keep::NotFalse } else { Keep::NotTrue });
             ratio(p);
             p.constant(int(1));
-            call(p, EQUAL, 2, Kind::Bool);
+            call(p, EQUAL, BOOL);
             p.fold(and);
             p.close();
         })
@@ -250,7 +262,7 @@ fn a_part_inside_a_part_begins_with_the_rows_the_outer_one_left() {
         p.refine(and, Keep::NotFalse);
         ratio(p);
         p.constant(int(4));
-        call(p, EQUAL, 2, Kind::Bool);
+        call(p, EQUAL, BOOL);
         p.fold(true);
         p.close();
         p.fold(false);
@@ -286,7 +298,7 @@ fn a_part_that_every_row_left_ends_where_it_ends() {
         let program = build(|p| {
             case(p, 2, |p| p.column(0));
             p.column(0);
-            call(p, PLUS, 2, Kind::Int4);
+            call(p, PLUS, INT4);
         });
         let wanted = |row: usize| {
             let a = i32::try_from(row).unwrap() + 1;
@@ -347,7 +359,7 @@ fn a_refinement_keeps_what_it_says_with_and_without_nulls() {
 
 #[test]
 fn a_filter_ends_the_row_for_what_follows() {
-    let mut p = Builder::new();
+    let mut p = builder();
     p.column(2);
     p.filter();
     ratio(&mut p);
@@ -410,7 +422,7 @@ fn tests_and_null_constructs() {
             p.column(1);
             p.again(0);
             p.again(1);
-            call(p, EQUAL, 2, Kind::Bool);
+            call(p, EQUAL, BOOL);
             last(p);
         })
     };
@@ -436,13 +448,7 @@ fn seen(call: &mut Call<'_>) -> Result<(), Stop> {
     Ok(())
 }
 
-static VOLATILE: Function = Function {
-    oid: 0,
-    name: "seen",
-    strict: true,
-    volatility: Volatility::Volatile,
-    kernel: seen,
-};
+static VOLATILE: Function = Function::strict(0, "seen", 1, seen).with(Volatility::Volatile);
 
 fn or_seven(call: &mut Call<'_>) -> Result<(), Stop> {
     for row in call.rows.iter().map(|row| usize::from(*row)) {
@@ -455,19 +461,13 @@ fn or_seven(call: &mut Call<'_>) -> Result<(), Stop> {
     Ok(())
 }
 
-static OR_SEVEN: Function = Function {
-    oid: 0,
-    name: "or_seven",
-    strict: false,
-    volatility: Volatility::Immutable,
-    kernel: or_seven,
-};
+static OR_SEVEN: Function = Function::nullable(0, "or_seven", 1, or_seven);
 
 #[test]
 fn a_volatile_function_runs_once_for_each_row_and_not_for_a_null() {
     let program = build(|p| {
         p.column(0);
-        p.call(&VOLATILE, 1, Kind::Int4);
+        p.call(&VOLATILE, &[INT4], INT4);
     });
     assert!(program.is_volatile() && !build(ratio).is_volatile());
     let done = run(
@@ -480,7 +480,7 @@ fn a_volatile_function_runs_once_for_each_row_and_not_for_a_null() {
     // One that is not strict is given the NULLs too, and says itself what comes of them.
     let program = build(|p| {
         p.column(0);
-        p.call(&OR_SEVEN, 1, Kind::Int4);
+        p.call(&OR_SEVEN, &[INT4], INT4);
     });
     let done = run(&program, &[&[Int(5), Null, Int(6), Null]], &[0, 1, 2]);
     assert_eq!(values(&done).join(" "), "5 7 6");
@@ -491,9 +491,9 @@ fn a_parameter_and_a_constant_stand_for_every_row() {
     let program = build(|p| {
         p.parameter(0);
         p.column(0);
-        call(p, PLUS, 2, Kind::Int4);
+        call(p, PLUS, INT4);
         p.constant(int(1));
-        call(p, PLUS, 2, Kind::Int4);
+        call(p, PLUS, INT4);
     });
     assert_eq!(
         values(&run(&program, &[&[Int(1), Null, Int(3)]], &[0, 1, 2])).join(" "),
@@ -568,7 +568,7 @@ fn memory_is_refused_for_the_batch_and_not_for_a_row() {
     // of one that has more rows.
     let program = build(|p| {
         p.column(0);
-        call(p, 47, 1, Kind::Bytes);
+        p.call(function(47).unwrap(), &[TEXT], TEXT);
     });
     let mut long = Vector::new(Kind::Bytes, 1, &cx.account).unwrap();
     long.set_bytes(0, &[b'x'; 50_000]).unwrap();
@@ -594,7 +594,7 @@ fn memory_is_refused_for_the_batch_and_not_for_a_row() {
 
 #[test]
 fn a_program_that_is_not_well_formed_is_not_made() {
-    let broken: [fn(&mut Builder); 16] = [
+    let broken: [fn(&mut Builder); 20] = [
         // Read after the part whose rows alone it has a value for.
         |p| {
             p.column(0);
@@ -664,6 +664,25 @@ fn a_program_that_is_not_well_formed_is_not_made() {
             p.output();
             p.close();
         },
+        // A call with fewer or more arguments than its function has, or of no type.
+        |p| {
+            p.column(0);
+            p.call(function(PLUS).unwrap(), &[INT4], INT4);
+        },
+        |p| {
+            p.column(0);
+            p.column(0);
+            p.call(function(47).unwrap(), &[INT4; 2], TEXT);
+        },
+        |p| {
+            p.column(0);
+            p.column(0);
+            p.call(function(PLUS).unwrap(), &[INT4; 2], Type::of(26));
+        },
+        |p| {
+            p.column(0);
+            call(p, PLUS, INT4);
+        },
         |p| p.not(),
         |p| p.again(0),
         |p| p.open(),
@@ -683,7 +702,7 @@ fn a_program_that_is_not_well_formed_is_not_made() {
         },
     ];
     for (n, make) in broken.iter().enumerate() {
-        let mut program = Builder::new();
+        let mut program = builder();
         make(&mut program);
         assert!(program.finish().is_err(), "{n}");
     }
@@ -692,7 +711,7 @@ fn a_program_that_is_not_well_formed_is_not_made() {
 /// The rows and the list of columns of an outcome are its holder's, and charged as long.
 #[test]
 fn what_a_program_gives_is_charged_until_it_is_dropped() {
-    let mut program = Builder::new();
+    let mut program = builder();
     program.column(0);
     program.column(0);
     program.output();
@@ -732,12 +751,12 @@ fn what_a_program_gives_is_charged_until_it_is_dropped() {
     assert!(most.is_some_and(|cap| cap < 10_000), "{most:?}");
     // The text of an error is not kept either when a step behind it is refused: row 1 is no
     // bool, and for row 0 there is no room for a text as long.
-    let mut program = Builder::new();
+    let mut program = builder();
     program.column(0);
-    program.call(function(1242).unwrap(), 1, Kind::Bool);
+    program.call(function(1242).unwrap(), &[TEXT], BOOL);
     program.output();
     program.column(1);
-    program.call(function(47).unwrap(), 1, Kind::Bytes);
+    program.call(function(47).unwrap(), &[TEXT], TEXT);
     program.output();
     let program = program.finish().unwrap();
     let mut texts = [b"t", b"x"].map(|word| {
@@ -758,4 +777,147 @@ fn what_a_program_gives_is_charged_until_it_is_dropped() {
         assert_eq!((done.is_ok(), account.used() == 0), (fits, !fits));
         assert!(done.is_err() || fault(&done.unwrap()).is_some_and(|(row, _)| row == 1));
     }
+}
+
+/// Without a row left an output is still of its own form: whoever asks for its cells first
+/// is not answered XX000 in the place of the statement's own error.
+#[test]
+fn an_output_without_a_row_is_of_its_own_form() {
+    let mut p = builder();
+    ratio(&mut p);
+    p.output();
+    p.column(2);
+    p.output();
+    p.constant(int(1));
+    p.output();
+    p.parameter(0);
+    p.output();
+    p.blank(Form::Array(Kind::Int8), None);
+    p.output();
+    p.column(0);
+    p.is(Test::Null);
+    p.output();
+    p.again(1);
+    p.output();
+    p.column(0);
+    p.column(1);
+    p.column(2);
+    p.null_where();
+    p.output();
+    let program = p.finish().unwrap();
+    let columns: [&[Value]; 3] = [&[Int(1); 2], &[Int(0); 2], &[Bool(true), Null]];
+    for rows in [&[0, 1][..], &[1], &[]] {
+        let done = run(&program, &columns, rows);
+        let first = rows.first().map(|row| (usize::from(*row), "22012".into()));
+        assert_eq!((done.rows.len(), fault(&done)), (0, first));
+        let forms: Vec<Form> = done.columns.iter().map(|column| column.form()).collect();
+        let (int4, bool) = (Form::Scalar(Kind::Int4), Form::Scalar(Kind::Bool));
+        let array = Form::Array(Kind::Int8);
+        assert_eq!(forms, [int4, bool, int4, int4, array, bool, bool, int4]);
+        assert!(done.columns.iter().all(|c| c.is_constant() || c.len() == 2));
+    }
+}
+
+/// CASE and NULLIF of arrays: a result is made of any form.
+#[test]
+fn a_construct_gives_an_array_as_it_gives_a_scalar() {
+    let (cx, _) = context(1 << 20, 1024);
+    let mut arrays = Vector::new(Form::Array(Kind::Int4), 2, &cx.account).unwrap();
+    let elements = vector(Kind::Int4, &[Int(1), Int(2), Int(3)], &cx.account).unwrap();
+    for (row, len) in [(0, 2), (1, 3)] {
+        let span = Span { start: 0, len };
+        arrays.set_array(row, &elements, span, b"").unwrap();
+    }
+    let by = vector(Kind::Bool, &[Bool(true), Bool(false)], &cx.account).unwrap();
+    let input = batch(vec![Arc::new(arrays), Arc::new(by)], None).unwrap();
+    let nullif = build(|p| {
+        p.column(0);
+        p.column(0);
+        p.column(1);
+        p.null_where();
+    });
+    let case = build(|p| {
+        p.blank(Form::Array(Kind::Int4), None);
+        p.open();
+        p.column(1);
+        p.refine(p.last(), Keep::NotTrue);
+        p.column(0);
+        p.copy_to(0);
+        p.close();
+        p.forget();
+    });
+    for program in [nullif, case] {
+        let done = Evaluator::new().run(&program, &input, &cx).unwrap();
+        let column = &done.columns[0];
+        assert_eq!((column.is_null(0), column.is_null(1)), (true, false));
+        let nucleus_exec::vector::Data::Array(cells, _) = column.data() else {
+            panic!("no array")
+        };
+        assert_eq!(cells[1].elements.len, 3);
+    }
+}
+
+/// The lists of a program are the statement's memory, while it is built and after.
+#[test]
+fn a_program_is_charged_for_its_steps() {
+    let long = |account: &Arc<dyn nucleus_exec::memory::Account>| {
+        let mut p = Builder::new(account);
+        p.column(0);
+        for _ in 0..1000 {
+            p.column(1);
+            call(&mut p, PLUS, INT4);
+        }
+        p.output();
+        p.finish()
+    };
+    let (cx, account) = context(1 << 20, 1);
+    let program = long(&cx.account).unwrap();
+    assert_eq!(program.len(), 2001);
+    // Two types for each call and a word at least for each step.
+    assert!(account.used() > 2000 * size_of::<Type>() + 2001 * size_of::<usize>());
+    let most = account.peak();
+    drop(program);
+    assert_eq!(account.used(), 0);
+    let mut refused = 0;
+    for cap in (0..most).step_by(997) {
+        let (cx, account) = context(cap, 1);
+        // Refused is not the same as not well formed.
+        if let Err(error) = long(&cx.account) {
+            assert_eq!(error.parts().sqlstate, "53200", "{cap}");
+            refused += 1;
+        }
+        assert_eq!(account.used(), 0);
+    }
+    assert!(refused > 20, "{refused}");
+}
+
+/// Each call is told its own types, the modifier of its result with them.
+#[test]
+fn a_kernel_is_told_the_types_of_its_own_step() {
+    fn told(call: &mut Call<'_>) -> Result<(), Stop> {
+        let types: Vec<i64> = call.types.iter().map(|ty| i64::from(ty.oid)).collect();
+        let result = call.result;
+        let all = types.iter().sum::<i64>() + i64::from(result.oid) + i64::from(result.typmod);
+        call.out.cells_mut::<i64>()?.fill(all);
+        Ok(())
+    }
+    static TOLD: Function = Function::strict(0, "told", 2, told);
+    let (int8, date) = (Type::of(20), Type::of(1082));
+    let modified = Type {
+        typmod: 1000,
+        ..int8
+    };
+    let mut p = builder();
+    for (types, result) in [([INT4, date], int8), ([BOOL, TEXT], modified)] {
+        p.column(0);
+        p.column(0);
+        p.call(&TOLD, &types, result);
+        p.output();
+    }
+    let done = run(&p.finish().unwrap(), &[&[Int(1)]], &[0]);
+    let given = |n: usize| done.columns[n].cells::<i64>().unwrap()[0];
+    assert_eq!(
+        (given(0), given(1)),
+        (23 + 1082 + 20 - 1, 16 + 25 + 20 + 1000)
+    );
 }

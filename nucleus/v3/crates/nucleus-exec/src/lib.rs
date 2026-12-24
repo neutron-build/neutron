@@ -16,6 +16,7 @@ pub mod context;
 pub mod vector;
 
 pub mod functions;
+pub mod types;
 
 pub mod eval;
 pub mod program;
@@ -27,4 +28,5 @@ pub mod scan;
 pub use batch::{BATCH_ROWS, Batch, MAX_ROWS};
 pub use context::Context;
 pub use error::{ExecError, Parts};
-pub use vector::{Kind, Vector};
+pub use types::Type;
+pub use vector::{Form, Kind, Vector};

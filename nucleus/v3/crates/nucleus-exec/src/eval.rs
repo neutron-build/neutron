@@ -16,15 +16,17 @@ use crate::context::Context;
 use crate::error::ExecError;
 use crate::functions::{Call, Fault, Function, Stop};
 use crate::memory::{Account, List};
-use crate::program::{Keep, Program, Reg, Step, Test};
-use crate::vector::{Kind, Vector};
+use crate::program::{Keep, NOWHERE, Program, Reg, Shape, Step, Test};
+use crate::types::Type;
+use crate::vector::{Form, Kind, Vector};
 
 /// What a program gave for a batch.
 #[derive(Debug)]
 pub struct Outcome {
     /// The rows that passed every filter and stand before the fault.
     pub rows: List<u16>,
-    /// The program's outputs, for those rows.
+    /// The program's outputs, for those rows. Each is of its own form also when there is no
+    /// row, so that a caller may ask for its cells before it looks at the rows.
     pub columns: List<Arc<Vector>>,
     /// The first row's error, and none of an earlier row.
     pub fault: Option<Fault>,
@@ -58,6 +60,7 @@ struct Held {
     fault: Option<Fault>,
 }
 
+const BOOL: Form = Form::Scalar(Kind::Bool);
 const EMPTY: ExecError = ExecError::Internal("a register or a column that is not there");
 
 impl Evaluator {
@@ -154,10 +157,10 @@ impl Held {
         let rows = List::of(self.selections[0].iter().copied(), &cx.account)?;
         let mut columns = List::new(&cx.account);
         columns.room(program.outputs.len())?;
-        for reg in &program.outputs {
+        for (reg, _) in program.outputs.iter() {
             columns.push(Arc::clone(self.get(*reg)?))?;
         }
-        for (reg, column) in program.outputs.iter().zip(columns.iter()) {
+        for ((reg, _), column) in program.outputs.iter().zip(columns.iter()) {
             // Not a column of the input: its memory is the input's to give back.
             if self.made[*reg] {
                 self.lent.push(Arc::clone(column))?;
@@ -191,9 +194,9 @@ impl Held {
     }
 
     /// A vector to write: one that was used before, or a new one.
-    fn fresh(&mut self, kind: Kind, len: usize, cx: &Context) -> Result<Arc<Vector>, ExecError> {
+    fn fresh(&mut self, form: Form, len: usize, cx: &Context) -> Result<Arc<Vector>, ExecError> {
         for at in (0..self.spare.len()).rev() {
-            if writable(&mut self.spare[at])?.reuse(kind, len) {
+            if writable(&mut self.spare[at])?.reuse(form, len) {
                 let last = self.spare.len() - 1;
                 self.spare.swap(at, last);
                 return self.spare.pop().ok_or(EMPTY);
@@ -201,7 +204,7 @@ impl Held {
         }
         // What does not fit would only keep its memory.
         self.spare.truncate(0);
-        Ok(Arc::new(Vector::new(kind, len, &cx.account)?))
+        Ok(Arc::new(Vector::new(form, len, &cx.account)?))
     }
 
     /// E1: from now on there are no rows from the fault's on.
@@ -233,20 +236,23 @@ impl Held {
                 }
                 Step::Call {
                     to,
-                    count,
                     function,
+                    types,
                     result,
+                    form,
                 } => {
-                    let mut out = self.fresh(*result, len, cx)?;
-                    match self.call(*to, *count, function, writable(&mut out)?, cx) {
+                    let types = program.types.get(*types..*types + function.args);
+                    let types = types.ok_or(EMPTY)?;
+                    let mut out = self.fresh(*form, len, cx)?;
+                    match self.call(*to, function, types, writable(&mut out)?, *result, cx) {
                         Ok(()) => {}
                         Err(Stop::Fault(fault)) => self.stop_at(fault),
                         Err(Stop::Whole(error)) => return Err(error),
                     }
                     self.put(*to, out, true);
                 }
-                Step::Blank { to, kind, value } => {
-                    let mut out = self.fresh(*kind, len, cx)?;
+                Step::Blank { to, form, value } => {
+                    let mut out = self.fresh(*form, len, cx)?;
                     let blank = writable(&mut out)?;
                     match value {
                         None => blank.set_all_null()?,
@@ -266,7 +272,7 @@ impl Held {
                     }
                 }
                 Step::Not { to } => {
-                    let out = self.fresh(Kind::Bool, len, cx)?;
+                    let out = self.fresh(BOOL, len, cx)?;
                     self.each(*to, out, |a, row| {
                         Ok(if a.is_null(row) {
                             None
@@ -276,12 +282,12 @@ impl Held {
                     })?;
                 }
                 Step::Is { to, test } => {
-                    let out = self.fresh(Kind::Bool, len, cx)?;
+                    let out = self.fresh(BOOL, len, cx)?;
                     let test = *test;
                     self.each(*to, out, |a, row| Ok(Some(is(a, row, test)?)))?;
                 }
                 Step::Distinct { to } => {
-                    let out = self.fresh(Kind::Bool, len, cx)?;
+                    let out = self.fresh(BOOL, len, cx)?;
                     let (b, equal) = (
                         Arc::clone(self.get(*to + 1)?),
                         Arc::clone(self.get(*to + 2)?),
@@ -297,10 +303,7 @@ impl Held {
                     let by = Arc::clone(self.get(*to + 2)?);
                     let from = Arc::clone(self.get(*to)?);
                     // The value may be a column's or a constant's: it is copied, not written.
-                    let mut out = match from.kind() {
-                        Some(kind) => self.fresh(kind, len, cx)?,
-                        None => return Err(ExecError::NotSupported("NULLIF of an array".into())),
-                    };
+                    let mut out = self.fresh(from.form(), len, cx)?;
                     let result = writable(&mut out)?;
                     for row in self.selections[self.depth]
                         .iter()
@@ -326,23 +329,28 @@ impl Held {
                     let by = Arc::clone(self.get(*by)?);
                     let rows = &mut self.selections[self.depth];
                     refine(rows, &by, *keep)?;
-                    if rows.is_empty() && *end != usize::MAX {
+                    if rows.is_empty() && *end != NOWHERE {
                         at = *end;
                     }
                 }
             }
             // No row is left, now or after a Restore.
             if self.selections[0].is_empty() {
-                return self.blanks(program, len, cx);
+                return self.blanks(program, batch, cx);
             }
         }
         Ok(())
     }
 
     /// Outputs for a batch whose every row is gone: a column of the right length each.
-    fn blanks(&mut self, program: &Program, len: usize, cx: &Context) -> Result<(), ExecError> {
-        for reg in &program.outputs {
-            let blank = self.fresh(Kind::Bool, len, cx)?;
+    fn blanks(&mut self, program: &Program, batch: &Batch, cx: &Context) -> Result<(), ExecError> {
+        for (reg, shape) in program.outputs.iter() {
+            let form = match shape {
+                Shape::Form(form) => *form,
+                Shape::Column(column) => batch.columns().get(*column).ok_or(EMPTY)?.form(),
+                Shape::Parameter(index) => cx.parameters.get(*index).ok_or(EMPTY)?.form(),
+            };
+            let blank = self.fresh(form, batch.len(), cx)?;
             self.put(*reg, blank, true);
         }
         Ok(())
@@ -351,12 +359,13 @@ impl Held {
     fn call(
         &mut self,
         to: Reg,
-        count: usize,
         function: &Function,
+        types: &[Type],
         out: &mut Vector,
+        result: Type,
         cx: &Context,
     ) -> Result<(), Stop> {
-        let args = self.registers.get(to..to + count).ok_or(EMPTY)?;
+        let args = self.registers.get(to..to + types.len()).ok_or(EMPTY)?;
         let mut rows = &self.selections[self.depth][..];
         if function.strict && args.iter().any(|arg| arg.valid().is_some()) {
             self.present.truncate(0);
@@ -369,15 +378,7 @@ impl Held {
             }
             rows = &self.present;
         }
-        if rows.is_empty() {
-            return Ok(());
-        }
-        (function.kernel)(&mut Call {
-            args,
-            rows,
-            out,
-            cx,
-        })
+        function.call(&mut Call::new(args, types, rows, out, result, cx))
     }
 
     /// Three-valued AND or OR of `to + 1` into `to`, where a NULL stays

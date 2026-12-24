@@ -8,6 +8,10 @@
 //! - **F2** — a strict function's kernel is given only rows where no argument is NULL, and
 //!   its result is NULL for the others. The evaluator does this, no kernel.
 //! - **F3** — a volatile function's kernel runs once for each row given, in their order.
+//! - **F4** — a call has as many arguments and types as its function says
+//!   ([`Function::args`]), and its vectors a cell for each row, so a kernel may read `args[n]`
+//!   below that number and the cell of every row it is given. [`Function::call`], the only way
+//!   to a kernel, refuses any other, and the builder of a program another number.
 //!
 //! A family of functions is one file with one table. No two families share a file, so the
 //! cards that fill them run side by side. A cast's function is of its result's family.
@@ -27,6 +31,7 @@ use std::sync::Arc;
 use crate::batch::{Rows, bound};
 use crate::context::Context;
 use crate::error::ExecError;
+use crate::types::Type;
 use crate::vector::{Cell, Vector};
 
 /// The first row that failed, and its error.
@@ -66,15 +71,44 @@ impl From<ExecError> for Stop {
 
 /// One call of a kernel.
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct Call<'a> {
     /// The arguments. Read a cell by the row number times [`Vector::stride`].
     pub args: &'a [Arc<Vector>],
+    /// The type of each argument.
+    pub types: &'a [Type],
     /// The rows to compute, never none.
     pub rows: Rows<'a>,
     /// The result, a cell for every row of the batch.
     pub out: &'a mut Vector,
+    /// The type of the result: of the value an input function reads, too.
+    pub result: Type,
     /// What the statement's run has from outside.
     pub cx: &'a Context,
+}
+
+impl<'a> Call<'a> {
+    /// A call that computes `rows` of `out`: what the evaluator makes for a program's step,
+    /// and a kernel for the function of an element type, which it finds by [`Type::output`]
+    /// and its like. A strict function is given only rows where no argument is NULL (F2). A
+    /// row number is a `u16`, so more elements than that go in several calls.
+    pub fn new(
+        args: &'a [Arc<Vector>],
+        types: &'a [Type],
+        rows: Rows<'a>,
+        out: &'a mut Vector,
+        result: Type,
+        cx: &'a Context,
+    ) -> Call<'a> {
+        Call {
+            args,
+            types,
+            rows,
+            out,
+            result,
+            cx,
+        }
+    }
 }
 
 /// A function's body.
@@ -91,30 +125,89 @@ pub enum Volatility {
     Volatile,
 }
 
-/// A function: its row in a family's table.
-#[derive(Debug)]
-pub struct Function {
-    /// Its `pg_proc` OID.
-    pub oid: u32,
-    /// Its name, for a message to a developer.
-    pub name: &'static str,
-    /// `proisstrict`: a NULL argument makes the result NULL without a call (F2).
-    pub strict: bool,
-    /// `provolatile`.
-    pub volatility: Volatility,
-    /// Its body.
-    pub kernel: Kernel,
-}
+pub use entry::Function;
 
-impl Function {
-    /// A strict and immutable function, as nearly all are.
-    pub const fn strict(oid: u32, name: &'static str, kernel: Kernel) -> Function {
-        Function {
-            oid,
-            name,
-            strict: true,
-            volatility: Volatility::Immutable,
-            kernel,
+/// A module of its own, so that the families, which are inside this one, cannot reach a
+/// kernel either but through [`Function::call`] (F4).
+mod entry {
+    use super::{Call, Kernel, Stop, Volatility};
+    use crate::batch::bound;
+    use crate::error::ExecError;
+    use crate::vector::Vector;
+
+    /// A function: its row in a family's table.
+    #[derive(Debug)]
+    #[non_exhaustive]
+    pub struct Function {
+        /// Its `pg_proc` OID.
+        pub oid: u32,
+        /// Its name, for a message to a developer.
+        pub name: &'static str,
+        /// How many arguments it reads: `pronargs`, but 1 for a type's input function
+        /// ([`crate::types::Type::input`]).
+        pub args: usize,
+        /// `proisstrict`: a NULL argument makes the result NULL without a call (F2).
+        pub strict: bool,
+        /// `provolatile`.
+        pub volatility: Volatility,
+        kernel: Kernel,
+    }
+
+    impl Function {
+        /// A strict and immutable function, as nearly all are.
+        pub const fn strict(oid: u32, name: &'static str, args: usize, kernel: Kernel) -> Function {
+            Function {
+                oid,
+                name,
+                args,
+                strict: true,
+                volatility: Volatility::Immutable,
+                kernel,
+            }
+        }
+
+        /// An immutable function that is called with NULLs too, and says itself what comes of
+        /// them.
+        pub const fn nullable(
+            oid: u32,
+            name: &'static str,
+            args: usize,
+            kernel: Kernel,
+        ) -> Function {
+            Function {
+                strict: false,
+                ..Function::strict(oid, name, args, kernel)
+            }
+        }
+
+        /// The same function, but stable or volatile.
+        #[must_use]
+        pub const fn with(self, volatility: Volatility) -> Function {
+            Function { volatility, ..self }
+        }
+
+        /// Run its kernel (F4). No row is no call (F1, F3).
+        pub fn call(&self, call: &mut Call<'_>) -> Result<(), Stop> {
+            if call.args.len() != self.args || call.types.len() != self.args {
+                return Err(Stop::Whole(ExecError::Internal(
+                    "a call with another number of arguments than its function has",
+                )));
+            }
+            if call.rows.is_empty() {
+                return Ok(());
+            }
+            let end = bound(call.rows);
+            let short = |arg: &Vector| arg.len() < end && !arg.is_constant();
+            if call.out.len() < end || call.args.iter().any(|arg| short(arg)) {
+                return Err(Stop::Whole(ExecError::Internal(
+                    "a call for rows that its vectors do not have",
+                )));
+            }
+            (self.kernel)(call).map_err(|stop| match stop {
+                // A refusal is no row's, however the kernel put it.
+                Stop::Fault(fault) => Stop::at(fault.row, fault.error),
+                whole => whole,
+            })
         }
     }
 }
