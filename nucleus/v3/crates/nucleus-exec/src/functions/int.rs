@@ -9,29 +9,29 @@ use crate::error::ExecError;
 
 /// The family's table.
 pub const FUNCTIONS: &[Function] = &[
-    Function::strict(42, "int4in", input),
-    Function::strict(43, "int4out", output),
-    Function::strict(65, "int4eq", |c| total(c, |a: i32, b: i32| a == b)),
-    Function::strict(66, "int4lt", |c| total(c, |a: i32, b: i32| a < b)),
-    Function::strict(141, "int4mul", |c| {
+    Function::strict(42, "int4in", 1, input),
+    Function::strict(43, "int4out", 1, output),
+    Function::strict(65, "int4eq", 2, |c| total(c, |a: i32, b: i32| a == b)),
+    Function::strict(66, "int4lt", 2, |c| total(c, |a: i32, b: i32| a < b)),
+    Function::strict(141, "int4mul", 2, |c| {
         binary(c, i32::overflowing_mul, |_, _| range())
     }),
-    Function::strict(144, "int4ne", |c| total(c, |a: i32, b: i32| a != b)),
-    Function::strict(147, "int4gt", |c| total(c, |a: i32, b: i32| a > b)),
-    Function::strict(149, "int4le", |c| total(c, |a: i32, b: i32| a <= b)),
-    Function::strict(150, "int4ge", |c| total(c, |a: i32, b: i32| a >= b)),
-    Function::strict(154, "int4div", divide),
-    Function::strict(156, "int4mod", |c| {
+    Function::strict(144, "int4ne", 2, |c| total(c, |a: i32, b: i32| a != b)),
+    Function::strict(147, "int4gt", 2, |c| total(c, |a: i32, b: i32| a > b)),
+    Function::strict(149, "int4le", 2, |c| total(c, |a: i32, b: i32| a <= b)),
+    Function::strict(150, "int4ge", 2, |c| total(c, |a: i32, b: i32| a >= b)),
+    Function::strict(154, "int4div", 2, divide),
+    Function::strict(156, "int4mod", 2, |c| {
         binary(
             c,
             |a: i32, b: i32| (a.wrapping_rem(if b == 0 { 1 } else { b }), b == 0),
             |_, _| zero(),
         )
     }),
-    Function::strict(177, "int4pl", |c| {
+    Function::strict(177, "int4pl", 2, |c| {
         binary(c, i32::overflowing_add, |_, _| range())
     }),
-    Function::strict(181, "int4mi", |c| {
+    Function::strict(181, "int4mi", 2, |c| {
         binary(c, i32::overflowing_sub, |_, _| range())
     }),
 ];

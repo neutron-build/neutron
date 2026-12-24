@@ -6,10 +6,10 @@ use crate::error::ExecError;
 
 /// The family's table.
 pub const FUNCTIONS: &[Function] = &[
-    Function::strict(60, "booleq", |c| total(c, |a: bool, b: bool| a == b)),
-    Function::strict(84, "boolne", |c| total(c, |a: bool, b: bool| a != b)),
-    Function::strict(1242, "boolin", input),
-    Function::strict(1243, "boolout", output),
+    Function::strict(60, "booleq", 2, |c| total(c, |a: bool, b: bool| a == b)),
+    Function::strict(84, "boolne", 2, |c| total(c, |a: bool, b: bool| a != b)),
+    Function::strict(1242, "boolin", 1, input),
+    Function::strict(1243, "boolout", 1, output),
 ];
 
 fn input(call: &mut super::Call<'_>) -> Result<(), Stop> {

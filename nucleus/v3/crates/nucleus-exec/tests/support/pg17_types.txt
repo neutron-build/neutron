@@ -1,0 +1,17 @@
+16 1000 1242 boolin 1243 boolout 750 array_in 751 array_out
+17 1001 1244 byteain 31 byteaout 750 array_in 751 array_out
+20 1016 460 int8in 461 int8out 750 array_in 751 array_out
+21 1005 38 int2in 39 int2out 750 array_in 751 array_out
+23 1007 42 int4in 43 int4out 750 array_in 751 array_out
+25 1009 46 textin 47 textout 750 array_in 751 array_out
+700 1021 200 float4in 201 float4out 750 array_in 751 array_out
+701 1022 214 float8in 215 float8out 750 array_in 751 array_out
+1043 1015 1046 varcharin 1047 varcharout 750 array_in 751 array_out
+1082 1182 1084 date_in 1085 date_out 750 array_in 751 array_out
+1083 1183 1143 time_in 1144 time_out 750 array_in 751 array_out
+1114 1115 1312 timestamp_in 1313 timestamp_out 750 array_in 751 array_out
+1184 1185 1150 timestamptz_in 1151 timestamptz_out 750 array_in 751 array_out
+1186 1187 1160 interval_in 1161 interval_out 750 array_in 751 array_out
+1700 1231 1701 numeric_in 1702 numeric_out 750 array_in 751 array_out
+2950 2951 2952 uuid_in 2953 uuid_out 750 array_in 751 array_out
+3802 3807 3806 jsonb_in 3804 jsonb_out 750 array_in 751 array_out

@@ -8,13 +8,17 @@
 //!   forward to one of these; what a step writes into, a `Step::Blank` made and nothing else
 //!   holds. [`Builder`] makes no other.
 //!
-//! No step holds another, so neither building, running nor dropping a program recurses.
+//! No step holds another, so neither building, running nor dropping a program recurses. Its
+//! lists are as long as the statement's text makes them, and charged to the account that
+//! [`Builder::new`] is given.
 
 use std::sync::Arc;
 
 use crate::error::ExecError;
 use crate::functions::{Function, Volatility};
-use crate::vector::{Kind, Vector};
+use crate::memory::{Account, List};
+use crate::types::Type;
+use crate::vector::{Form, Kind, Vector};
 
 /// A register: a vector while the program runs.
 pub type Reg = usize;
@@ -63,14 +67,16 @@ pub(crate) enum Step {
     /// A call: arguments in the registers from `to` on, the result in `to`.
     Call {
         to: Reg,
-        count: usize,
         function: &'static Function,
-        result: Kind,
+        /// Where the types of its arguments begin in [`Program::types`].
+        types: usize,
+        result: Type,
+        form: Form,
     },
     /// A value for every row to start from: NULL, or a bool.
     Blank {
         to: Reg,
-        kind: Kind,
+        form: Form,
         value: Option<bool>,
     },
     /// AND (or OR) the bool in `to + 1` into the one in `to`.
@@ -93,11 +99,22 @@ pub(crate) enum Step {
     Restore,
 }
 
+/// Where the form of a register's values is known from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Shape {
+    Form(Form),
+    /// The column of the batch.
+    Column(usize),
+    /// The parameter.
+    Parameter(usize),
+}
+
 /// A program and where its results are.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct Program {
-    pub(crate) steps: Vec<Step>,
-    pub(crate) outputs: Vec<Reg>,
+    pub(crate) steps: List<Step>,
+    pub(crate) types: List<Type>,
+    pub(crate) outputs: List<(Reg, Shape)>,
     pub(crate) registers: usize,
     pub(crate) saves: usize,
     pub(crate) volatile: bool,
@@ -126,21 +143,30 @@ impl Program {
 /// What was pushed since a [`Builder::open`] has a value for the rows of that part alone. So
 /// once it is closed these values are only to be forgotten, and in the part nothing below
 /// them is replaced: a result of the part goes into a [`Builder::blank`] made before it.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Builder {
-    steps: Vec<Step>,
+    steps: List<Step>,
+    types: List<Type>,
     /// What each register that was ever pushed holds.
-    holds: Vec<Holds>,
+    holds: List<(Holds, Shape)>,
     top: usize,
     registers: usize,
-    /// For each open [`Builder::open`], the register pushed first since, and the refinements
-    /// that jump to its end.
-    open: Vec<(Reg, Vec<usize>)>,
+    /// For each open [`Builder::open`], the register pushed first since, and the last of the
+    /// refinements that jump to its end: until it is known, each names the one before it.
+    open: List<(Reg, usize)>,
     saves: usize,
     volatile: bool,
-    outputs: Vec<Reg>,
+    outputs: List<(Reg, Shape)>,
     broken: bool,
+    /// The first refusal of memory. What was pushed since is lost, and [`Builder::finish`]
+    /// gives this.
+    refused: Option<ExecError>,
 }
+
+/// No refinement, and the end of a [`Builder::filter`], which has none.
+pub(crate) const NOWHERE: usize = usize::MAX;
+
+const BOOL: Shape = Shape::Form(Form::Scalar(Kind::Bool));
 
 /// What a register holds while a program is built.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -154,9 +180,38 @@ enum Holds {
 }
 
 impl Builder {
-    /// An empty program.
-    pub fn new() -> Builder {
-        Builder::default()
+    /// An empty program, whose lists `account` pays for.
+    pub fn new(account: &Arc<dyn Account>) -> Builder {
+        Builder {
+            steps: List::new(account),
+            types: List::new(account),
+            holds: List::new(account),
+            top: 0,
+            registers: 0,
+            open: List::new(account),
+            saves: 0,
+            volatile: false,
+            outputs: List::new(account),
+            broken: false,
+            refused: None,
+        }
+    }
+
+    fn granted(&mut self, done: Result<(), ExecError>) {
+        if let Err(refused) = done {
+            self.refused.get_or_insert(refused);
+        }
+    }
+
+    fn step(&mut self, step: Step) {
+        let done = self.steps.push(step);
+        self.granted(done);
+    }
+
+    fn shape(&self, reg: Reg) -> Shape {
+        // A register that is not there is refused where it is read.
+        let holds = self.holds.get(reg);
+        holds.map_or(BOOL, |(_, shape)| *shape)
     }
 
     /// The register pushed last.
@@ -164,13 +219,14 @@ impl Builder {
         self.top.saturating_sub(1)
     }
 
-    fn push(&mut self, step: impl FnOnce(Reg) -> Step) {
+    fn push(&mut self, shape: Shape, step: impl FnOnce(Reg) -> Step) {
         let to = self.top;
-        self.steps.push(step(to));
+        self.step(step(to));
         // What lies below an open part has a value for more rows than the part's.
         self.broken |= self.open.last().is_some_and(|(first, _)| to < *first);
         self.holds.truncate(to);
-        self.holds.push(Holds::Value);
+        let done = self.holds.push((Holds::Value, shape));
+        self.granted(done);
         self.top += 1;
         self.registers = self.registers.max(self.top);
     }
@@ -180,7 +236,7 @@ impl Builder {
         self.broken |= count > self.top;
         self.top = self.top.saturating_sub(count);
         // An output stays where it is.
-        self.broken |= self.outputs.last().is_some_and(|reg| *reg >= self.top);
+        self.broken |= self.outputs.last().is_some_and(|(reg, _)| *reg >= self.top);
         self.top
     }
 
@@ -193,58 +249,75 @@ impl Builder {
     }
 
     fn read(&mut self, reg: Reg) {
-        self.broken |= reg >= self.top || self.holds.get(reg) == Some(&Holds::Part);
+        self.broken |= reg >= self.top || matches!(self.holds.get(reg), Some((Holds::Part, _)));
     }
 
     fn write(&mut self, reg: Reg) {
-        self.broken |= reg >= self.top || self.holds.get(reg) != Some(&Holds::Blank);
+        self.broken |= reg >= self.top || !matches!(self.holds.get(reg), Some((Holds::Blank, _)));
     }
 
     /// Push a column.
     pub fn column(&mut self, column: usize) {
-        self.push(|to| Step::Column { to, column });
+        self.push(Shape::Column(column), |to| Step::Column { to, column });
     }
 
     /// Push a constant, a vector of one row.
     pub fn constant(&mut self, value: Arc<Vector>) {
         self.broken |= !value.is_constant();
-        self.push(|to| Step::Constant { to, value });
+        let shape = Shape::Form(value.form());
+        self.push(shape, |to| Step::Constant { to, value });
     }
 
     /// Push a parameter.
     pub fn parameter(&mut self, index: usize) {
-        self.push(|to| Step::Parameter { to, index });
+        self.push(Shape::Parameter(index), |to| Step::Parameter { to, index });
     }
 
     /// Push the value a register holds again, without evaluating it again. A
     /// [`Builder::blank`] is not written into after this.
     pub fn again(&mut self, from: Reg) {
         self.read(from);
-        if let Some(holds @ Holds::Blank) = self.holds.get_mut(from) {
-            *holds = Holds::Value;
-        }
-        self.push(|to| Step::Again { to, from });
+        self.given(from);
+        self.push(self.shape(from), |to| Step::Again { to, from });
     }
 
-    /// Call a function with the `count` values pushed last.
-    pub fn call(&mut self, function: &'static Function, count: usize, result: Kind) {
+    /// Nothing is written into a register that something else holds.
+    fn given(&mut self, reg: Reg) {
+        if let Some((holds @ Holds::Blank, _)) = self.holds.get_mut(reg) {
+            *holds = Holds::Value;
+        }
+    }
+
+    /// Call a function with the values pushed last, one for each of `types`, which are as
+    /// many as the function reads (F4).
+    pub fn call(&mut self, function: &'static Function, types: &[Type], result: Type) {
         self.volatile |= function.volatility == Volatility::Volatile;
-        self.take(count);
-        self.push(|to| Step::Call {
+        self.broken |= types.len() != function.args;
+        let Some(form) = result.form() else {
+            self.broken = true;
+            return;
+        };
+        self.take(types.len());
+        let first = self.types.len();
+        let done = self.types.extend(types.iter().copied());
+        self.granted(done);
+        self.push(Shape::Form(form), |to| Step::Call {
             to,
-            count,
             function,
+            types: first,
             result,
+            form,
         });
         // The result is computed beside the arguments.
-        self.registers = self.registers.max(self.top + count);
+        self.registers = self.registers.max(self.top + types.len());
     }
 
     /// Push a value for every row to start from, to [`Builder::fold`] or
     /// [`Builder::copy_to`] others into.
-    pub fn blank(&mut self, kind: Kind, value: Option<bool>) {
-        self.push(|to| Step::Blank { to, kind, value });
-        if let Some(holds) = self.holds.last_mut() {
+    pub fn blank(&mut self, form: impl Into<Form>, value: Option<bool>) {
+        let form = form.into();
+        self.push(Shape::Form(form), |to| Step::Blank { to, form, value });
+        if let Some((holds, _)) = self.holds.last_mut() {
             *holds = Holds::Blank;
         }
     }
@@ -252,27 +325,27 @@ impl Builder {
     /// NOT of the last value.
     pub fn not(&mut self) {
         self.take(1);
-        self.push(|to| Step::Not { to });
+        self.push(BOOL, |to| Step::Not { to });
     }
 
     /// An `IS` test of the last value.
     pub fn is(&mut self, test: Test) {
         self.take(1);
-        self.push(|to| Step::Is { to, test });
+        self.push(BOOL, |to| Step::Is { to, test });
     }
 
     /// AND or OR the last value into the one below it, which a [`Builder::blank`] made.
     pub fn fold(&mut self, and: bool) {
         let to = self.take(1).saturating_sub(1);
         self.write(to);
-        self.steps.push(Step::Fold { to, and });
+        self.step(Step::Fold { to, and });
     }
 
     /// Take the last value off and copy it into a register that a [`Builder::blank`] made.
     pub fn copy_to(&mut self, to: Reg) {
         let from = self.take(1);
         self.write(to);
-        self.steps.push(Step::Copy { to, from });
+        self.step(Step::Copy { to, from });
     }
 
     /// Take the last value off.
@@ -283,49 +356,52 @@ impl Builder {
     /// `IS DISTINCT FROM` of two values and their equality, pushed in this order.
     pub fn distinct(&mut self) {
         self.take(3);
-        self.push(|to| Step::Distinct { to });
+        self.push(BOOL, |to| Step::Distinct { to });
     }
 
     /// NULLIF: the first of two values, NULL where their equality, pushed after them, is true.
     pub fn null_where(&mut self) {
-        self.take(3);
-        self.push(|to| Step::NullWhere { to });
+        let first = self.take(3);
+        self.push(self.shape(first), |to| Step::NullWhere { to });
     }
 
     /// Put the selection aside until [`Builder::close`].
     pub fn open(&mut self) {
-        self.steps.push(Step::Save);
-        self.open.push((self.top, Vec::new()));
+        self.step(Step::Save);
+        let done = self.open.push((self.top, NOWHERE));
+        self.granted(done);
         self.saves = self.saves.max(self.open.len());
     }
 
     /// Narrow the selection by a register, going to the end of the open part when none is left.
     pub fn refine(&mut self, by: Reg, keep: Keep) {
         self.read(by);
-        match self.open.last_mut() {
-            Some((_, jumps)) => jumps.push(self.steps.len()),
-            None => self.broken = true,
-        }
-        self.steps.push(Step::Refine { by, keep, end: 0 });
+        let here = self.steps.len();
+        let end = match self.open.last_mut() {
+            Some((_, last)) => std::mem::replace(last, here),
+            None => {
+                self.broken = true;
+                NOWHERE
+            }
+        };
+        self.step(Step::Refine { by, keep, end });
     }
 
     /// Take back the selection of the last [`Builder::open`].
     pub fn close(&mut self) {
         let here = self.steps.len();
-        let (first, jumps) = self.open.pop().unwrap_or_else(|| {
+        let (first, mut jump) = self.open.pop().unwrap_or_else(|| {
             self.broken = true;
-            (self.top, Vec::new())
+            (self.top, NOWHERE)
         });
         self.broken |= self.top < first;
-        for holds in self.holds.iter_mut().take(self.top).skip(first) {
+        for (holds, _) in self.holds.iter_mut().take(self.top).skip(first) {
             *holds = Holds::Part;
         }
-        for jump in jumps {
-            if let Step::Refine { end, .. } = &mut self.steps[jump] {
-                *end = here;
-            }
+        while let Some(Step::Refine { end, .. }) = self.steps.get_mut(jump) {
+            jump = std::mem::replace(end, here);
         }
-        self.steps.push(Step::Restore);
+        self.step(Step::Restore);
     }
 
     /// Drop the last value, a condition: the rows where it is not true are no rows from here
@@ -333,10 +409,10 @@ impl Builder {
     pub fn filter(&mut self) {
         self.broken |= !self.open.is_empty();
         let by = self.take(1);
-        self.steps.push(Step::Refine {
+        self.step(Step::Refine {
             by,
             keep: Keep::True,
-            end: usize::MAX,
+            end: NOWHERE,
         });
     }
 
@@ -345,14 +421,16 @@ impl Builder {
         self.broken |= !self.open.is_empty();
         let last = self.last();
         self.read(last);
-        if let Some(holds) = self.holds.get_mut(last) {
-            *holds = Holds::Value;
-        }
-        self.outputs.push(last);
+        self.given(last);
+        let done = self.outputs.push((last, self.shape(last)));
+        self.granted(done);
     }
 
-    /// The program.
+    /// The program, or the first refusal of memory there was.
     pub fn finish(self) -> Result<Program, ExecError> {
+        if let Some(refused) = self.refused {
+            return Err(refused);
+        }
         if self.broken || !self.open.is_empty() {
             return Err(ExecError::Internal(
                 "an expression program that is not well formed",
@@ -360,6 +438,7 @@ impl Builder {
         }
         Ok(Program {
             steps: self.steps,
+            types: self.types,
             outputs: self.outputs,
             registers: self.registers,
             saves: self.saves,

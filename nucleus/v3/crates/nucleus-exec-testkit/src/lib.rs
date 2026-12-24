@@ -2,6 +2,7 @@
 //! it but as a dev-dependency.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+pub mod kernels;
 pub mod table;
 
 pub mod values;
