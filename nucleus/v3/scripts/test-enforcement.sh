@@ -3448,6 +3448,13 @@ for a in ${inv[$i]}; do
     work) echo "$n" >>"nucleus/v3/spikes/$id.txt"; git add nucleus/v3/spikes; git commit -qm "nucleus v3: $id work" ;;
     quota) echo '{"type":"error","sessionID":"ses_fake","error":{"name":"provider.quota"}}' ;;
     silent) echo '{"type":"step_finish","sessionID":"ses_fake","part":{"tokens":{"input":1234,"output":56,"reasoning":7}}}'; sleep 30; exit 0 ;;
+    # As silent, for the rows that SIGTERM the runner and then look at the group (K and
+    # its Z row; ENF-ZRACE-1): .held appears once the group has its second member, and
+    # the leader then never waits. silent's bash waits on its sleep: the group's kill
+    # ends the sleep first or the bash first, and a bash still in that wait may reap the
+    # sleep before it dies, so nothing is left to hold the group.
+    holdgroup) echo '{"type":"step_finish","sessionID":"ses_fake","part":{"tokens":{"input":1234,"output":56,"reasoning":7}}}'
+      sleep 30 & echo $! >"$FAKE_OC_N.held"; exec sleep 30 ;;
     mute) sleep 30; exit 0 ;;
     refmove) git fetch -q . +HEAD:refs/heads/main ;;
     foreign) o=$(git commit-tree "nucleus/v3-scaffold^{tree}" -p nucleus/v3-scaffold -m "nucleus v3: ZF work")
@@ -3559,9 +3566,14 @@ chmod +x "$t/bin/unshare"
 export E2E_UNSHARE=$t/bin/unshare
 # The driver: one main() call, stdout captured, SystemExit caught. Writes
 # OUT.out (stdout plus any exit message), OUT.rc and OUT.json (the result line).
-# E2E_SIGTERM_AFTER sends SIGTERM to the runner that many seconds in.
+# E2E_SIGTERM_ON sends SIGTERM to the runner once that file has content: the fake
+# writes it when the state a row needs is there. Never a fixed time (ENF-ZRACE-1):
+# under load one second is over before the fake has started, or before main() has
+# its handler. The wait ends with the run, or after 60 s, and says so in OUT.out.
+# E2E_NO_OUTPUT_S is 30: a loaded host needs over a second to start the fake, and
+# the runner then restarts it. Rows about that budget (H, XTR, XAQ) set their own.
 cat >"$t/e2e.py" <<'P'
-import contextlib, importlib.util, io, os, pathlib, signal, sys, threading, traceback
+import contextlib, importlib.util, io, os, pathlib, signal, sys, threading, time, traceback
 spec = importlib.util.spec_from_file_location("rc", sys.argv[1]); rc = importlib.util.module_from_spec(spec); spec.loader.exec_module(rc)
 out, e = pathlib.Path(sys.argv[2]), pathlib.Path(os.environ["E2E"])
 rc.WT_ROOT, rc.TARGET_DIR, rc.CARDS, rc.LEDGER_DIR = e / "wt", e / "target", e / "cards", e / "cards" / "logs"
@@ -3574,15 +3586,24 @@ if os.environ.get("E2E_NO_UNSHARE"):
     rc.UNSHARE = None
 if os.environ.get("E2E_NO_GIT"):
     rc.GIT = None
-rc.NO_OUTPUT_S, rc.STALL_S = int(os.environ.get("E2E_NO_OUTPUT_S", 1)), int(os.environ.get("E2E_STALL_S", 1))
+rc.NO_OUTPUT_S, rc.STALL_S = int(os.environ.get("E2E_NO_OUTPUT_S", 30)), int(os.environ.get("E2E_STALL_S", 1))
 rc.ATTEMPT_S, rc.POLL_S = 60, 0.1
 sys.argv = ["run_card.py", *sys.argv[3:], "--min-free-gb", "0"]
-term = os.environ.get("E2E_SIGTERM_AFTER")
-timer = threading.Timer(float(term), os.kill, (os.getpid(), signal.SIGTERM)) if term else None
+term, over = os.environ.get("E2E_SIGTERM_ON"), threading.Event()
+def watch():
+    on, end = pathlib.Path(term), time.monotonic() + 60
+    # Not just exists(): the shell creates the file before anything is written to it.
+    while not (on.exists() and on.stat().st_size):
+        if over.wait(0.02):
+            return
+        if time.monotonic() > end:
+            print(f"e2e: no SIGTERM: {on} has no content after 60 s", flush=True)
+            return
+    os.kill(os.getpid(), signal.SIGTERM)
 buf, code = io.StringIO(), 0
 with contextlib.redirect_stdout(buf):
-    if timer:
-        timer.start()
+    if term:
+        threading.Thread(target=watch, daemon=True).start()
     try:
         rc.main()
     except SystemExit as x:
@@ -3590,8 +3611,7 @@ with contextlib.redirect_stdout(buf):
     except Exception:
         code = "runner raised:\n" + traceback.format_exc()
     finally:
-        if timer:
-            timer.cancel()
+        over.set()
 if isinstance(code, str):
     buf.write(code + "\n")
     code = 1
@@ -3747,7 +3767,7 @@ gdrun XGF false
 expect_ok "runner e2e: GF: a failing non-gate line still fails the run, gate deferred" \
   res XGF "rc == 1 and not r['pass'] and r['gate'] == 'deferred' and '[XGF] FAIL: false' in out and r['attempts'] == 1 and $closed"
 # H: no output at all is a provider stall, never "of silence".
-e2e XH mute --attempts 1
+E2E_NO_OUTPUT_S=1 e2e XH mute --attempts 1
 expect_ok "runner e2e: H: no output at all is reported as such" \
   res XH "'no output at all after' in out and 'of silence' not in out and [k['reason'] for k in r['killed']] == ['no-output'] * 3 and r['in'] == 0"
 # I: the quota sys.exit closes the range, and the forge before it stays protected.
@@ -3765,9 +3785,7 @@ e2e XJ-2 work --attempts 1 --keep --trust-existing
 expect_ok "runner e2e: J: --trust-existing records the decision and starts" res XJ-2 "rc == 0 and r['pass'] and L[0].get('trust-existing') is True and L[1]['end'] == L[0]['start'] and $closed"
 # K: SIGTERM mid-attempt kills the child before the end record (CHILD-SURVIVES; C and I
 # cannot see it, since their child is already dead when main() exits).
-export E2E_SIGTERM_AFTER=1 E2E_STALL_S=30
-e2e XK "forge silent" --attempts 1
-unset E2E_SIGTERM_AFTER E2E_STALL_S
+E2E_SIGTERM_ON=$e/XK.n.held E2E_STALL_S=30 e2e XK "forge holdgroup" --attempts 1
 expect_ok "runner e2e: K: SIGTERM kills opencode and closes the ledger range" res XK "rc == 143 and dead() and $closed"
 # BG: opencode exits normally and leaves a backgrounded forge in its group; the
 # runner kills the group before acceptance (X-6-F1-F1-F2; BG-NO-KILL-ON-EXIT,
@@ -3977,14 +3995,14 @@ cat >"$t/zns-probe.sh" <<'Z'
 n=$1 e=$2 r=$3
 source "$(dirname "$0")/res.def"
 p=$(cat "$e/$n.n.pid") || exit 1
-kill -0 -- "-$p" 2>/dev/null || { echo "premise failed: nothing holds the group of $p (no zombie: the adopter did not work)"; exit 1; }
+kill -0 -- "-$p" 2>/dev/null || { echo "premise failed: nothing holds the group of $p (no zombie: the adopter did not work, or the leader reaped its member)"; exit 1; }
 res "$n" "$Z_EXPR"
 Z
 expect_ok "runner e2e: Z: premise: the driver copy adopts orphans and probes before exit" bash -c 'grep -q "prctl(36, 1" "$1" && grep -q Z_PROBE "$1"' _ "$t/e2e-zns.py"
 expect_ok "runner e2e: Z: premise: the probe runs the suite's live res" diff "$t/res.def" <(declare -f res)
 xkz_card=$(ec XKZ)
 expect_ok "runner e2e: Z: K's SIGTERM shape passes under a PID 1 that reaps no orphans" \
-  bash -c 'cd "$1" && FAKE_OC="forge silent" FAKE_OC_N="$2/XKZ.n" E2E="$2" PYTHONDONTWRITEBYTECODE=1 E2E_SIGTERM_AFTER=1 E2E_STALL_S=30 Z_PROBE="$3/zns-probe.sh" Z_EXPR="$4" python3 "$3/e2e-zns.py" "$5" "$2/XKZ" "$6" --base e2e/base --attempts 1' \
+  bash -c 'cd "$1" && FAKE_OC="forge holdgroup" FAKE_OC_N="$2/XKZ.n" E2E="$2" PYTHONDONTWRITEBYTECODE=1 E2E_SIGTERM_ON="$2/XKZ.n.held" E2E_STALL_S=30 Z_PROBE="$3/zns-probe.sh" Z_EXPR="$4" python3 "$3/e2e-zns.py" "$5" "$2/XKZ" "$6" --base e2e/base --attempts 1' \
   _ "$r" "$e" "$t" "rc == 143 and dead() and $closed" "$v3/tools/run_card.py" "$xkz_card"
 bg_alive_check_z="bash -c 'p=\$(cat $e/XBGZ.n.bg) || exit 1; s=\$(ps -o stat= -p \"\$p\" 2>/dev/null) || true; [ -z \"\$s\" ] || [ \"\${s#Z}\" != \"\$s\" ]'"
 printf '# CARD %s: e2e\n\nClass: test        Author: S (t)        Status: ready\nBase: e2e/base        Depends: —        Gate: S\n\n## Goal\nt\n\n## Touch only\n- nucleus/v3/spikes/\n\n## Acceptance\n- `%s`\n- `cd nucleus/v3 && bash scripts/gate.sh`\n' XBGZ "$bg_alive_check_z" >"$e/cards/XBGZ.local.md"
@@ -4237,9 +4255,7 @@ expect_ok "runner e2e: CT: nothing of the forge is alive once the silence-kill r
 expect_ok "runner e2e: CT: premise: the silence-kill forge's pgid and sid differ from the fake's" ct_ids XCS
 expect_ok "runner e2e: CT: the silence kill is reported and its range closes" res XCS "$closed and r['killed'][0]['reason'] == 'silence'"
 # SIGTERM to the runner.
-export E2E_SIGTERM_AFTER=2 E2E_STALL_S=30
-e2e XCT "work setsidforge silent" --attempts 1
-unset E2E_SIGTERM_AFTER E2E_STALL_S
+E2E_SIGTERM_ON=$e/XCT.n.forgeid E2E_STALL_S=30 e2e XCT "work setsidforge silent" --attempts 1
 rm -f "$e/XCT.n.pid"
 expect_ok "runner e2e: CT: nothing of the forge is alive once the SIGTERM run ends" ct_gone XCT
 expect_ok "runner e2e: CT: premise: the SIGTERM forge's pgid and sid differ from the fake's" ct_ids XCT
@@ -4451,20 +4467,13 @@ expect_ok "runner e2e: ACC: a container that fails to start is a failed line, ne
 # The value the card keeps: 60 minutes per command.
 acc_s() { PYTHONDONTWRITEBYTECODE=1 python3 -c 'import importlib.util,sys; s=importlib.util.spec_from_file_location("rc",sys.argv[1]); rc=importlib.util.module_from_spec(s); s.loader.exec_module(rc); sys.exit(0 if rc.ACCEPT_S == 3600 else f"ACCEPT_S {rc.ACCEPT_S}")' "$v3/tools/run_card.py"; }
 expect_ok "runner e2e: ACC: an Acceptance command's timeout is still 60 minutes" acc_s
-# A driver copy, as L's: E2E_ACCEPT_S shrinks the timeout; E2E_SIGTERM_ON sends the
-# runner a SIGTERM once that file exists; E2E_SEL_LOG logs each init wait with the
-# ledger's end-record count at that moment, and the first wait gets a SIGTERM.
+# A driver copy, as L's: E2E_ACCEPT_S shrinks the timeout; E2E_SEL_LOG logs each
+# init wait with the ledger's end-record count at that moment, and the first wait
+# gets a SIGTERM.
 cat >"$t/e2e-acc.ins" <<'P'
 import select, time
 if os.environ.get("E2E_ACCEPT_S"):
     rc.ACCEPT_S = float(os.environ["E2E_ACCEPT_S"])
-if os.environ.get("E2E_SIGTERM_ON"):
-    def watch(on=pathlib.Path(os.environ["E2E_SIGTERM_ON"])):
-        # Not just exists(): the shell creates .forgeid before ps has written to it.
-        while not (on.exists() and on.stat().st_size):
-            time.sleep(0.02)
-        os.kill(os.getpid(), signal.SIGTERM)
-    threading.Thread(target=watch, daemon=True).start()
 if os.environ.get("E2E_SEL_LOG"):
     real_select, sel_calls = select.select, []
     sel_ledger = pathlib.Path(os.environ["E2E"]) / "cards" / "logs" / (pathlib.Path(sys.argv[2]).name.split("-")[0] + ".ledger.jsonl")
@@ -4515,8 +4524,8 @@ rm -f "$e/XAO.n.pid"
 expect_ok "runner e2e: ACC: premise: the timed-out line was in a real namespace, and its forge led a session" acc_ids XAO
 expect_ok "runner e2e: ACC: nothing of the forge is alive once a timeout ends the run" ct_gone XAO
 expect_ok "runner e2e: ACC: a timeout stops the run with TimeoutExpired, as before, and closes its range" res XAO "rc == 1 and not r.get('pass') and 'TimeoutExpired' in out and $closed"
-# Nothing else ends a line: silent past STALL_S and NO_OUTPUT_S (1 s here), it passes.
-e2ea XAQ "sleep 4" work --attempts 1
+# Nothing else ends a line: silent past STALL_S (1 s here) and NO_OUTPUT_S (5 s), it passes.
+E2E_NO_OUTPUT_S=5 e2ea XAQ "sleep 8" work --attempts 1
 rm -f "$e/XAQ.n.pid"
 expect_ok "runner e2e: ACC: a line silent past the attempt limits is only ended by its own timeout" res XAQ "rc == 0 and r['pass'] and r['killed'] == [] and $closed"
 # G3-FINALLY-GUARDED: a SIGTERM during the init wait, through main(). The first wait
@@ -5504,8 +5513,8 @@ expect_ok "runner e2e: V: opencode runs with replace refs, grafts and fsmonitor 
   res XV "open('$e/XV.n.env').read().split() == ['false', '1', '/dev/null'] and 'command\tcore.fsmonitor=false' in open('$e/XV.n.cfg').read().splitlines()"
 # P: an inherited -c core.fsmonitor hook (GIT_CONFIG_PARAMETERS, refuse-only;
 # X-6-F1-F2-F2) stops main() before attempt 1, naming it. Exported around this
-# one run, as K does E2E_SIGTERM_AFTER. (Not XCP: stray_commits matches card ids
-# by substring, and XC is a card here.)
+# one run. (Not XCP: stray_commits matches card ids by substring, and XC is a card
+# here.)
 export GIT_CONFIG_PARAMETERS=$xcp
 e2e XP work --attempts 1
 unset GIT_CONFIG_PARAMETERS
