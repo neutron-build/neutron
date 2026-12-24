@@ -8858,6 +8858,11 @@ fn t_name_words() {
             "SELECT 1 FROM CURRENT_ROLE",
             "0A000 not supported yet: set-returning functions in FROM",
         ),
+        // After a period the word is a relation's name.
+        (
+            "SELECT 1 FROM public.current_role",
+            "42P01 relation \"public.current_role\" does not exist",
+        ),
         (
             "INSERT INTO t (a) VALUES (1) ON CONFLICT (current_role) DO NOTHING",
             "0A000 not supported yet: current_role",
