@@ -1330,6 +1330,16 @@ fn input(r#type: PgType, text: &str) -> Result<Const, InputError> {
             text: Some(out),
         })
     };
+    if let Some(element) = nucleus_sql::types::array_element(r#type.oid) {
+        return match array_input(PgType::bare(element), text) {
+            Ok(true) => constant(text.to_owned()),
+            Ok(false) => Err(error(
+                "22P02",
+                format!("malformed array literal: \"{text}\""),
+            )),
+            Err(refused) => Err(refused),
+        };
+    }
     match r#type.oid {
         21 | 23 | 20 => {
             let value: i128 = text.parse().map_err(|_| {
@@ -1444,6 +1454,90 @@ fn input(r#type: PgType, text: &str) -> Result<Const, InputError> {
         }
         _ => constant(text.to_owned()),
     }
+}
+
+/// Whether an array literal is well formed; each element goes through its type's input
+/// function (PG17 `array_in`; card C-2y, Work 2). A literal with bounds (`[1:2]={1,2}`) is
+/// not read: it counts as malformed.
+fn array_input(element: PgType, text: &str) -> Result<bool, InputError> {
+    /// What stands before the next token.
+    #[derive(PartialEq)]
+    enum Last {
+        Open,
+        Item,
+        Comma,
+    }
+    let mut chars = text.trim().chars().peekable();
+    // Each open brace's members so far, and every depth's number once one is closed.
+    let mut open: Vec<usize> = Vec::new();
+    let mut sizes: Vec<Option<usize>> = Vec::new();
+    // The depth the elements are at.
+    let mut leaves = None;
+    let mut last = Last::Comma;
+    while let Some(c) = chars.next() {
+        match c {
+            c if c.is_ascii_whitespace() => {}
+            '{' if last != Last::Item && leaves != Some(open.len()) => {
+                open.push(0);
+                if sizes.len() < open.len() {
+                    sizes.push(None);
+                }
+                last = Last::Open;
+            }
+            '}' if last != Last::Comma => {
+                let Some(count) = open.pop() else {
+                    return Ok(false);
+                };
+                if *sizes[open.len()].get_or_insert(count) != count {
+                    return Ok(false);
+                }
+                let Some(outer) = open.last_mut() else {
+                    // The outermost brace: nothing may follow.
+                    return Ok(chars.next().is_none());
+                };
+                *outer += 1;
+                last = Last::Item;
+            }
+            ',' if last == Last::Item => last = Last::Comma,
+            '{' | '}' | ',' => return Ok(false),
+            _ => {
+                if last == Last::Item || *leaves.get_or_insert(open.len()) != open.len() {
+                    return Ok(false);
+                }
+                let mut item = String::new();
+                let quoted = c == '"';
+                let mut next = if quoted { chars.next() } else { Some(c) };
+                loop {
+                    match next {
+                        Some('"') if quoted => break,
+                        Some('\\') => match chars.next() {
+                            Some(escaped) => item.push(escaped),
+                            None => return Ok(false),
+                        },
+                        Some('"') | None => return Ok(false),
+                        Some(c) => item.push(c),
+                    }
+                    if !quoted && matches!(chars.peek(), Some(',' | '{' | '}') | None) {
+                        break;
+                    }
+                    next = chars.next();
+                }
+                // An element is read where a comma or a brace ends it.
+                let rest = chars.clone().find(|c| !c.is_ascii_whitespace());
+                if !matches!(rest, Some(',' | '}')) || open.is_empty() {
+                    return Ok(false);
+                }
+                if quoted || !item.trim_end().eq_ignore_ascii_case("null") {
+                    input(element, if quoted { &item } else { item.trim_end() })?;
+                }
+                if let Some(members) = open.last_mut() {
+                    *members += 1;
+                }
+                last = Last::Item;
+            }
+        }
+    }
+    Ok(false)
 }
 
 impl Catalog for MemCatalog {

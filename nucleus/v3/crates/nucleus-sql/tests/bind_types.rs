@@ -34,7 +34,7 @@ fn t_bind_types() {
         ("SELECT 1::smallint, 1::int2, 1::integer, 1::int, 1::int4, 1::bigint, 1::int8", Expect::Outputs(&[("int2", "smallint"), ("int2", "smallint"), ("int4", "integer"), ("int4", "integer"), ("int4", "integer"), ("int8", "bigint"), ("int8", "bigint")])),
         ("SELECT 1::real, 1::float4, 1::float(1), 1::float(24)", Expect::Outputs(&[("float4", "real"), ("float4", "real"), ("float4", "real"), ("float4", "real")])),
         ("SELECT 1::double precision, 1::float8, 1::float, 1::float(25), 1::float(53)", Expect::Outputs(&[("float8", "double precision"), ("float8", "double precision"), ("float8", "double precision"), ("float8", "double precision"), ("float8", "double precision")])),
-        ("SELECT 1::numeric, 1::decimal, 1::numeric(5), 1::numeric(5,2), 1::varchar(3)", Expect::Outputs(&[("numeric", "numeric"), ("numeric", "numeric"), ("numeric", "numeric(5)"), ("numeric", "numeric(5,2)"), ("varchar", "character varying(3)")])),
+        ("SELECT 1::numeric, 1::decimal, 1::numeric(5), 1::numeric(5,2), 1::varchar(3)", Expect::Outputs(&[("numeric", "numeric"), ("numeric", "numeric"), ("numeric", "numeric(5,0)"), ("numeric", "numeric(5,2)"), ("varchar", "character varying(3)")])),
         ("SELECT 1::text, 1::character varying, 1::varchar", Expect::Outputs(&[("text", T), ("varchar", "character varying"), ("varchar", "character varying")])),
         ("SELECT 'x'::bytea, '2024-01-01'::date, '00:00:00'::time, '00:00:00'::time without time zone", Expect::Outputs(&[("bytea", "bytea"), ("date", "date"), ("time", "time without time zone"), ("time", "time without time zone")])),
         ("SELECT '2024-01-01'::timestamp, '2024-01-01'::timestamp without time zone, '2024-01-01'::timestamptz, '2024-01-01'::timestamp with time zone", Expect::Outputs(&[("timestamp", "timestamp without time zone"), ("timestamp", "timestamp without time zone"), ("timestamptz", "timestamp with time zone"), ("timestamptz", "timestamp with time zone")])),
@@ -43,7 +43,7 @@ fn t_bind_types() {
         // Card C-2f, follow-up C-2e-F4 (verdict C-2e's T-9 (a); 17.11, the C-2e gate's `g2e5.out` R3 and `c2e3.out` g1): a cast of an element to its own array type is no array of one element. `1::integer[]` is a cast of an int4 to a type no `pg_cast` row and no I/O path reaches (§3.4): 42846.
         ("SELECT 1::integer[]", Expect::Err("42846", "cannot cast type integer to integer[]", "", "")),
         // The row as it was, with an unknown literal for the int4 one: the §2.5 names of a cast to an array type, which an unknown constant never took the one-element branch for.
-        ("SELECT '{1}'::integer[], '{1}'::int4[], '{1}'::integer ARRAY, 'ab'::varchar(3)[], 'ab'::text[]", Expect::Outputs(&[("int4", "integer[]"), ("int4", "integer[]"), ("int4", "integer[]"), ("varchar", "character varying(3)[]"), ("text", "text[]")])),
+        ("SELECT '{1}'::integer[], '{1}'::int4[], '{1}'::integer ARRAY, '{ab}'::varchar(3)[], '{ab}'::text[]", Expect::Outputs(&[("int4", "integer[]"), ("int4", "integer[]"), ("int4", "integer[]"), ("varchar", "character varying(3)[]"), ("text", "text[]")])),
         // The same follow-up, R1 and R2 (17.11, `g2e5.out` R1 and R2): a string converts by I/O to its own array type, so a text holding `{a,b}` is the array `{a,b}` and no array of one element. Their nodes are rows of the `First` table below.
         ("SELECT 1::nosuchtype", Expect::Err("42704", "type \"nosuchtype\" does not exist", "", "")),
         ("SELECT 1::bpchar", Expect::Err("0A000", "not supported yet: type character", "", "")),
@@ -237,9 +237,8 @@ fn t_bind_types() {
         ("SELECT 1::varchar(2)[]", Expect::Err("42846", "cannot cast type integer to character varying[]", "", "")),
         ("SELECT 1::varchar(2) UNION SELECT 2", Expect::Err("42804", "UNION types character varying and integer cannot be matched", "", "")),
         // §3.6's step 5, COALESCE, names its types without a typmod too (§3.1; verdict C-2k,
-        // row 9; the gate's O14). PG 17.11 answers 42846 `COALESCE could not convert type
-        // integer[] to character varying[]` here: the SQLSTATE is follow-up C-2k-F5's.
-        ("SELECT COALESCE('{1}'::varchar(3)[], '{1}'::int4[])", Expect::Err("42804", "COALESCE types integer[] and character varying[] cannot be matched", "", "")),
+        // row 9; the gate's O14), and is 42846 (card C-2y, D-3).
+        ("SELECT COALESCE('{1}'::varchar(3)[], '{1}'::int4[])", Expect::Err("42846", "COALESCE could not convert type integer[] to character varying[]", "", "")),
         // §3.1, draft 4 (card C-2k): a type name written with its database.
         ("SELECT 1::postgres.pg_catalog.int4", Expect::Outputs(&[("int4", I)])),
         ("SELECT 1::nosuch.int4", Expect::Err("3F000", "schema \"nosuch\" does not exist", "", "")),

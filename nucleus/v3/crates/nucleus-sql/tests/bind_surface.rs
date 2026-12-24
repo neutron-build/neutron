@@ -3370,15 +3370,14 @@ fn t_surface_dropped() {
             "SELECT ARRAY[[(SELECT [1])]]",
         ],
     );
-    // Directly in an array's brackets they are a row of the array.
-    all_fail(
-        &c,
-        ("0A000", "not supported yet: integer[][]".to_owned()),
-        &[
-            "SELECT ARRAY[[1],[2]]",
-            "SELECT ARRAY[[[1], [2]], [[3], [4]]]",
-        ],
-    );
+    // Directly in an array's brackets they are a row of the array (card C-2y, D-5).
+    for sql in [
+        "SELECT ARRAY[[1],[2]]",
+        "SELECT ARRAY[[[1], [2]], [[3], [4]]]",
+    ] {
+        let expected = Expect::Outputs(&[("array", "integer[]")]);
+        run(&c, "postgres", DEFAULT_PATH, sql, expected);
+    }
     // A precision after the constant with no field before it.
     all_fail(
         &c,
@@ -8980,6 +8979,634 @@ fn t_distinct_keys() {
             "SELECT DISTINCT 'x' AS x FROM u GROUP BY zz ORDER BY 'x'::text, 1",
             "42703 column \"zz\" does not exist",
         ),
+    ] {
+        assert_eq!(answer(&c, sql), expected, "{sql}");
+    }
+}
+
+/// An expression as it is bound, for part 2's trees: `text('1')` is a constant or a column of
+/// type text, `integer <- numeric` a conversion, `(3)` a length coercion.
+fn typed(expr: &nucleus_sql::Expr) -> String {
+    use nucleus_sql::Head;
+    let ty = nucleus_sql::types::format_type(expr.ty);
+    let args = || expr.args.iter().map(typed).collect::<Vec<_>>().join(", ");
+    match &expr.head {
+        Head::Column { name, .. } => format!("{name} {ty}"),
+        Head::Const { text: Some(text) } => format!("'{text}' {ty}"),
+        Head::Const { text: None } => format!("NULL {ty}"),
+        Head::Param { index } => format!("${index} {ty}"),
+        Head::Default => format!("DEFAULT {ty}"),
+        Head::Array => format!("{ty}[{}]", args()),
+        Head::Cast(_) => format!("{ty}({})", args()),
+        Head::LengthCoercion { .. } => format!("{ty}!({})", args()),
+        Head::Quantified { quantifier, op } => {
+            format!("{quantifier:?}[{}]({})", op.operator, args())
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The tree of a query: its operands and set operations, a subquery in FROM after its SELECT.
+fn tree(statement: &nucleus_sql::BoundStatement, body: &nucleus_sql::SetExpr) -> String {
+    use nucleus_sql::{RteKind, SetExpr};
+    let list = |exprs: &mut dyn Iterator<Item = &nucleus_sql::Expr>| {
+        exprs.map(typed).collect::<Vec<_>>().join(", ")
+    };
+    match body {
+        SetExpr::Select(select) => {
+            let mut text = list(&mut select.select_list.iter().map(|item| &item.expr));
+            if let Some(from) = select.from.first()
+                && let RteKind::Subquery { query } = &statement.range_table[from.base].kind
+            {
+                text += &format!(" FROM {}", tree(statement, &query.body));
+            }
+            text
+        }
+        SetExpr::Values(values) => {
+            let rows: Vec<String> = values
+                .rows
+                .iter()
+                .map(|row| format!("({})", list(&mut row.iter())))
+                .collect();
+            format!("VALUES {}", rows.join(", "))
+        }
+        SetExpr::Query(query) => tree(statement, &query.body),
+        SetExpr::SetOperation { first, rest } => {
+            rest.iter().fold(tree(statement, first), |left, step| {
+                let operator = format!("{:?}", step.operator).to_uppercase();
+                let all = if step.all { " ALL" } else { "" };
+                format!("({left} {operator}{all} {})", tree(statement, &step.right))
+            })
+        }
+    }
+}
+
+/// The tree of a statement's query, or the SQLSTATE and message.
+fn query_tree(c: &MemCatalog, sql: &str) -> String {
+    match support::bind(c, "postgres", DEFAULT_PATH, sql) {
+        Ok(statement) => tree(&statement, &statement.query.as_ref().unwrap().body),
+        Err(error) => {
+            let (code, message, _, _) = support::parts(&error);
+            format!("{code} {message}")
+        }
+    }
+}
+
+/// `t_set_shapes` (card C-2y, D-1; QUEUE row C-2l-F5): INTERSECT binds tighter than UNION and
+/// EXCEPT, which go left to right, in every sequence of up to four operators; written without
+/// parentheses a right operand is the tree it is with them.
+#[test]
+fn t_set_shapes() {
+    let c = MemCatalog::new();
+    let operators = ["UNION", "EXCEPT", "INTERSECT", "UNION ALL", "INTERSECT ALL"];
+    let mut statements = 0;
+    for length in 1..=4u32 {
+        for number in 0..operators.len().pow(length) {
+            let chosen: Vec<&str> = (0..length)
+                .map(|place| operators[number / operators.len().pow(place) % operators.len()])
+                .collect();
+            // The statement as written, with its right operands in parentheses, and its tree.
+            let mut plain = "SELECT 1".to_owned();
+            let mut terms = vec![(plain.clone(), "'1' integer".to_owned(), "")];
+            for (place, operator) in chosen.iter().enumerate() {
+                let arm = format!("SELECT {}", place + 2);
+                let leaf = format!("'{}' integer", place + 2);
+                plain += &format!(" {operator} {arm}");
+                if operator.starts_with("INTERSECT") {
+                    let (text, tree, _) = terms.last_mut().unwrap();
+                    *text += &format!(" {operator} {arm}");
+                    *tree = format!("({tree} {operator} {leaf})");
+                } else {
+                    terms.push((arm, leaf, operator));
+                }
+            }
+            let mut terms = terms.into_iter();
+            let (mut written, mut expected, _) = terms.next().unwrap();
+            for (text, tree, operator) in terms {
+                written += &if text.contains("INTERSECT") {
+                    format!(" {operator} ({text})")
+                } else {
+                    format!(" {operator} {text}")
+                };
+                expected = format!("({expected} {operator} {tree})");
+            }
+            assert_eq!(query_tree(&c, &plain), expected, "{plain}");
+            for around in [
+                "{}",
+                "{} ORDER BY 1 LIMIT 1",
+                "SELECT 1 IN ({})",
+                "SELECT * FROM ({}) q",
+                "INSERT INTO t (c) {}",
+            ] {
+                let bind = |text: &str| {
+                    let sql = around.replace("{}", text);
+                    support::bind(&c, "postgres", DEFAULT_PATH, &sql).unwrap()
+                };
+                assert_eq!(bind(&plain), bind(&written), "{around}: {plain}");
+            }
+            statements += 1;
+        }
+    }
+    assert_eq!(statements, 780);
+    // The types meet step by step, an unknown item at the first step that types it.
+    for (sql, expected) in [
+        (
+            "SELECT 1 UNION SELECT 2.5 INTERSECT SELECT NULL",
+            "(numeric('1' integer) UNION ('2.5' numeric INTERSECT NULL numeric))",
+        ),
+        (
+            "SELECT NULL UNION SELECT NULL INTERSECT SELECT 1",
+            "(NULL integer UNION (NULL integer INTERSECT '1' integer))",
+        ),
+        (
+            "SELECT 'x' UNION SELECT NULL INTERSECT SELECT 1",
+            "22P02 invalid input syntax for type integer: \"x\"",
+        ),
+        (
+            "SELECT 1 UNION SELECT 'x' INTERSECT SELECT 'y'",
+            "42804 UNION types integer and text cannot be matched",
+        ),
+        (
+            "SELECT 1 UNION SELECT '2' INTERSECT SELECT 3",
+            "('1' integer UNION ('2' integer INTERSECT '3' integer))",
+        ),
+        (
+            "SELECT 1 UNION SELECT true INTERSECT SELECT false",
+            "42804 UNION types integer and boolean cannot be matched",
+        ),
+        (
+            "SELECT 1 UNION SELECT 2, 3 INTERSECT SELECT 4, 5",
+            "42601 each UNION query must have the same number of columns",
+        ),
+        (
+            "SELECT 1 UNION SELECT 2 INTERSECT SELECT 4, 5",
+            "42601 each INTERSECT query must have the same number of columns",
+        ),
+        (
+            "SELECT $1 UNION SELECT $2 INTERSECT SELECT 1",
+            "($1 integer UNION ($2 integer INTERSECT '1' integer))",
+        ),
+        (
+            "SELECT a FROM t UNION VALUES (1) INTERSECT VALUES (2.5)",
+            "(numeric(a integer) UNION (VALUES (numeric('1' integer)) INTERSECT VALUES ('2.5' numeric)))",
+        ),
+        (
+            "SELECT 1 UNION SELECT 2 INTERSECT (SELECT 3 ORDER BY 1 LIMIT 1)",
+            "('1' integer UNION ('2' integer INTERSECT '3' integer))",
+        ),
+        (
+            "SELECT 1 UNION SELECT 2 INTERSECT SELECT zz",
+            "42703 column \"zz\" does not exist",
+        ),
+        (
+            "SELECT '{1' UNION SELECT NULL INTERSECT SELECT ARRAY[1]",
+            "22P02 malformed array literal: \"{1\"",
+        ),
+    ] {
+        assert_eq!(query_tree(&c, sql), expected, "{sql}");
+    }
+}
+
+/// `t_insert_source` (card C-2y, D-2; QUEUE row C-2n-F7): an INSERT's VALUES list is bound
+/// row by row in parentheses too; a source that is no SELECT is bound as the query it is and
+/// its columns are assigned over it, so that its parameters have its types.
+#[test]
+fn t_insert_source() {
+    let c = MemCatalog::new();
+    for (sql, params, expected) in [
+        ("INSERT INTO t (a) VALUES ('1')", "", "VALUES ('1' integer)"),
+        (
+            "INSERT INTO t (a) (VALUES ('1'))",
+            "",
+            "VALUES ('1' integer)",
+        ),
+        (
+            "INSERT INTO t (a) ((VALUES ('1'), (DEFAULT), ($1)))",
+            "23",
+            "VALUES ('1' integer), (DEFAULT integer), ($1 integer)",
+        ),
+        (
+            "INSERT INTO t (a) (VALUES ('x'))",
+            "",
+            "22P02 invalid input syntax for type integer: \"x\"",
+        ),
+        (
+            "INSERT INTO t (a, c) (VALUES (DEFAULT, $1), (2.5, 3))",
+            "20",
+            "VALUES (DEFAULT integer, $1 bigint), (integer('2.5' numeric), bigint('3' integer))",
+        ),
+        (
+            "INSERT INTO t (a) (VALUES ('1') LIMIT 1)",
+            "",
+            "42804 column \"a\" is of type integer but expression is of type text",
+        ),
+        (
+            "INSERT INTO t (a) (VALUES ('1')) LIMIT 1",
+            "",
+            "42804 column \"a\" is of type integer but expression is of type text",
+        ),
+        (
+            "INSERT INTO t (a) (VALUES (DEFAULT) LIMIT 1)",
+            "",
+            "42601 DEFAULT is not allowed in this context",
+        ),
+        (
+            "INSERT INTO t (c) VALUES (1), (2) LIMIT 1",
+            "",
+            "bigint(column1 integer) FROM VALUES ('1' integer), ('2' integer)",
+        ),
+        (
+            "INSERT INTO t (c) VALUES (1), ($1) ORDER BY 1",
+            "23",
+            "bigint(column1 integer) FROM VALUES ('1' integer), ($1 integer)",
+        ),
+        (
+            "INSERT INTO t (b) VALUES ($1) LIMIT 1",
+            "25",
+            "VALUES ($1 text)",
+        ),
+        (
+            "INSERT INTO tv (v) VALUES ($1), ('abcd') LIMIT 1",
+            "25",
+            "character varying(3)!(character varying(column1 text)) FROM VALUES ($1 text), ('abcd' text)",
+        ),
+        (
+            "INSERT INTO t (c) SELECT 1 UNION SELECT $1",
+            "23",
+            "bigint(?column? integer) FROM ('1' integer UNION $1 integer)",
+        ),
+        (
+            "INSERT INTO t (c) (SELECT 1 UNION SELECT $1)",
+            "23",
+            "bigint(?column? integer) FROM ('1' integer UNION $1 integer)",
+        ),
+        (
+            "INSERT INTO t (a) SELECT 1 UNION SELECT 2",
+            "",
+            "('1' integer UNION '2' integer)",
+        ),
+        (
+            "INSERT INTO t (a) SELECT 1.5 UNION ALL SELECT 2",
+            "",
+            "integer(?column? numeric) FROM ('1.5' numeric UNION ALL numeric('2' integer))",
+        ),
+        (
+            "INSERT INTO t (b) SELECT 1 UNION SELECT 2",
+            "",
+            "text(?column? integer) FROM ('1' integer UNION '2' integer)",
+        ),
+        (
+            "INSERT INTO t (b) SELECT $1 UNION SELECT $2",
+            "25 25",
+            "($1 text UNION $2 text)",
+        ),
+        (
+            "INSERT INTO t (a) SELECT '1' UNION SELECT '2'",
+            "",
+            "42804 column \"a\" is of type integer but expression is of type text",
+        ),
+        (
+            "INSERT INTO t (a) SELECT NULL UNION SELECT $1",
+            "",
+            "42804 column \"a\" is of type integer but expression is of type text",
+        ),
+        (
+            "INSERT INTO tv (v) SELECT 'x' UNION SELECT NULL",
+            "",
+            "character varying(3)!(character varying(?column? text)) FROM ('x' text UNION NULL text)",
+        ),
+        (
+            "INSERT INTO tv (v) SELECT v FROM tv UNION SELECT v FROM tv",
+            "",
+            "(v character varying(3) UNION v character varying(3))",
+        ),
+        (
+            "INSERT INTO tv (v) SELECT v FROM tv UNION SELECT 'abcd'",
+            "",
+            "character varying(3)!(v character varying) FROM (v character varying(3) UNION 'abcd' character varying)",
+        ),
+        (
+            "INSERT INTO tv (n) SELECT 1 UNION SELECT 2.555",
+            "",
+            "numeric(5,2)!(?column? numeric) FROM (numeric('1' integer) UNION '2.555' numeric)",
+        ),
+        (
+            "INSERT INTO t (a, b) SELECT 1, 2 UNION SELECT 3, 4",
+            "",
+            "?column? integer, text(?column? integer) FROM ('1' integer, '2' integer UNION '3' integer, '4' integer)",
+        ),
+        (
+            "INSERT INTO t (a) SELECT true UNION SELECT false",
+            "",
+            "42804 column \"a\" is of type integer but expression is of type boolean",
+        ),
+        (
+            "INSERT INTO t (a, b) SELECT 1 UNION SELECT 2",
+            "",
+            "42601 INSERT has more target columns than expressions",
+        ),
+        (
+            "INSERT INTO t (a) SELECT 1, 2 UNION SELECT 3, 4",
+            "",
+            "42601 INSERT has more expressions than target columns",
+        ),
+        (
+            "INSERT INTO t (c) SELECT 1 UNION SELECT 2 INTERSECT SELECT $1",
+            "23",
+            "bigint(?column? integer) FROM ('1' integer UNION ('2' integer INTERSECT $1 integer))",
+        ),
+        ("INSERT INTO t (a) SELECT $1", "23", "$1 integer"),
+        (
+            "INSERT INTO t (c) ((SELECT $1 LIMIT 1) LIMIT 1)",
+            "",
+            "42601 multiple LIMIT clauses not allowed",
+        ),
+        (
+            "INSERT INTO t (a) SELECT * FROM (VALUES ('1')) v",
+            "",
+            "42804 column \"a\" is of type integer but expression is of type text",
+        ),
+    ] {
+        let found = match support::bind(&c, "postgres", DEFAULT_PATH, sql) {
+            Ok(statement) => {
+                assert!(
+                    statement.outputs.is_empty(),
+                    "{sql}: {:?}",
+                    statement.outputs
+                );
+                let types: Vec<String> = statement
+                    .param_types
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect();
+                (
+                    types.join(" "),
+                    tree(&statement, &statement.query.as_ref().unwrap().body),
+                )
+            }
+            Err(error) => {
+                let (code, message, _, _) = support::parts(&error);
+                (String::new(), format!("{code} {message}"))
+            }
+        };
+        assert_eq!(found, (params.to_owned(), expected.to_owned()), "{sql}");
+    }
+    // The statement's own level is the innermost one again after its source: an aggregate
+    // of RETURNING's level is found in RETURNING.
+    for source in [
+        "VALUES (1)",
+        "SELECT 1",
+        "SELECT 1 UNION SELECT 2",
+        "VALUES (1) LIMIT 1",
+        "(VALUES (1))",
+    ] {
+        let sql = format!("INSERT INTO t (c) {source} RETURNING (SELECT max(t.a))");
+        let expected = "42803 aggregate functions are not allowed in RETURNING";
+        assert_eq!(answer(&c, &sql), expected, "{sql}");
+    }
+}
+
+/// `t_array_operands` (card C-2y, D-4 and D-5; QUEUE rows C-2j-F3 and C-2n-F1): an unknown
+/// right operand of ANY and ALL takes the array type of the operator's right input; an array
+/// of arrays is of its elements' type, and under a cast each element is cast.
+#[test]
+fn t_array_operands() {
+    let c = MemCatalog::new();
+    for (sql, expected) in [
+        (
+            "SELECT a = ANY ('{1,2}') FROM t",
+            "Any[=](a integer, '{1,2}' integer[])",
+        ),
+        (
+            "SELECT c = ANY ('{1,2}') FROM t",
+            "Any[=](c bigint, '{1,2}' bigint[])",
+        ),
+        (
+            "SELECT a = SOME ('{1,2}') FROM t",
+            "Any[=](a integer, '{1,2}' integer[])",
+        ),
+        (
+            "SELECT a <> ALL ($1) FROM t",
+            "All[<>](a integer, $1 integer[])",
+        ),
+        (
+            "SELECT a = ANY (NULL) FROM t",
+            "Any[=](a integer, NULL integer[])",
+        ),
+        (
+            "SELECT v = ANY ('{x}') FROM tv",
+            "Any[=](text(v character varying(3)), '{x}' text[])",
+        ),
+        ("SELECT 'x' = ANY ('{x}')", "Any[=]('x' text, '{x}' text[])"),
+        ("SELECT $1 = ANY ($2)", "Any[=]($1 text, $2 text[])"),
+        (
+            "SELECT $1 = ANY (ARRAY[1])",
+            "Any[=]($1 integer, integer[]['1' integer])",
+        ),
+        (
+            "SELECT a = ANY ('{1') FROM t",
+            "22P02 malformed array literal: \"{1\"",
+        ),
+        (
+            "SELECT a = ANY ('{x}') FROM t",
+            "22P02 invalid input syntax for type integer: \"x\"",
+        ),
+        (
+            "SELECT a = ANY (((SELECT ARRAY[1]))) FROM t",
+            "42883 operator does not exist: integer = integer[]",
+        ),
+        (
+            "SELECT a = ALL (((SELECT ARRAY[1]))) FROM t",
+            "42883 operator does not exist: integer = integer[]",
+        ),
+        (
+            "SELECT a = ANY (1) FROM t",
+            "42809 op ANY/ALL (array) requires array on right side",
+        ),
+        (
+            "SELECT a = ANY (b) FROM t",
+            "42809 op ANY/ALL (array) requires array on right side",
+        ),
+        (
+            "SELECT a = ANY ('{1}'::text) FROM t",
+            "42809 op ANY/ALL (array) requires array on right side",
+        ),
+        (
+            "SELECT a = ANY (SELECT '{1}') FROM t",
+            "42883 operator does not exist: integer = text",
+        ),
+        (
+            "SELECT ARRAY[ARRAY[1, 2], ARRAY[3, 4]]",
+            "integer[][integer[]['1' integer, '2' integer], integer[]['3' integer, '4' integer]]",
+        ),
+        (
+            "SELECT ARRAY[[1, 2], [3, 4]]",
+            "integer[][integer[]['1' integer, '2' integer], integer[]['3' integer, '4' integer]]",
+        ),
+        (
+            "SELECT ARRAY[[[1]], [[2.5]]]",
+            "numeric[][numeric[](integer[][integer[]['1' integer]]), numeric[][numeric[]['2.5' numeric]]]",
+        ),
+        (
+            "SELECT ARRAY[ARRAY[1], ARRAY[2.5]]",
+            "numeric[][numeric[](integer[]['1' integer]), numeric[]['2.5' numeric]]",
+        ),
+        (
+            "SELECT ARRAY[ARRAY[1], '{2}']",
+            "integer[][integer[]['1' integer], '{2}' integer[]]",
+        ),
+        (
+            "SELECT ARRAY[ARRAY[1], NULL]",
+            "integer[][integer[]['1' integer], NULL integer[]]",
+        ),
+        (
+            "SELECT ARRAY[ARRAY[1], '{x}']",
+            "22P02 invalid input syntax for type integer: \"x\"",
+        ),
+        (
+            "SELECT ARRAY[ARRAY[1], 2]",
+            "42804 ARRAY types integer[] and integer cannot be matched",
+        ),
+        (
+            "SELECT ARRAY[ARRAY[1], ARRAY[true]]",
+            "42846 ARRAY could not convert type boolean[] to integer[]",
+        ),
+        (
+            "SELECT ARRAY[ARRAY['1'], ARRAY['2']]::int4[]",
+            "integer[][integer[]['1' integer], integer[]['2' integer]]",
+        ),
+        (
+            "SELECT CAST(ARRAY[['1'], ['2']] AS numeric(5,2)[])",
+            "numeric(5,2)[][numeric(5,2)[][numeric(5,2)!('1' numeric)], numeric(5,2)[][numeric(5,2)!('2' numeric)]]",
+        ),
+        (
+            "SELECT ARRAY['{1}', ARRAY[2]]::int4[]",
+            "integer[]['{1}' integer[], integer[]['2' integer]]",
+        ),
+        (
+            "SELECT ARRAY[ARRAY[1], '{2}']::varchar(2)[]",
+            "character varying(2)[][character varying(2)[][character varying(2)!(character varying('1' integer))], character varying(2)[]!('{2}' character varying[])]",
+        ),
+        (
+            "SELECT ARRAY['{1}', '{2}']::int4[]",
+            "22P02 invalid input syntax for type integer: \"{1}\"",
+        ),
+        (
+            "SELECT (ARRAY[(ARRAY['1'])])::int8[]",
+            "bigint[][bigint[]['1' bigint]]",
+        ),
+        (
+            "SELECT ARRAY[ARRAY[1]]::int4",
+            "42846 cannot cast type integer[] to integer",
+        ),
+        (
+            "SELECT ARRAY[ARRAY[$1]]::int4[]",
+            "integer[][integer[][$1 integer]]",
+        ),
+        (
+            "SELECT ARRAY[zz]::int4[]",
+            "42703 column \"zz\" does not exist",
+        ),
+        ("SELECT ARRAY[ARRAY[]]", "0A000 not supported yet: ARRAY[]"),
+        // Through a set operation the literal is read as the array type (C-2n-F1).
+        (
+            "SELECT ARRAY[1] UNION SELECT '{1,2}'",
+            "(integer[]['1' integer] UNION '{1,2}' integer[])",
+        ),
+        (
+            "SELECT ARRAY[1] UNION SELECT '{1'",
+            "22P02 malformed array literal: \"{1\"",
+        ),
+        (
+            "SELECT '{x}' UNION ALL SELECT ARRAY[1]",
+            "22P02 invalid input syntax for type integer: \"x\"",
+        ),
+        (
+            "SELECT ARRAY[ARRAY[1]] UNION SELECT '{{1,2},{3}}'",
+            "22P02 malformed array literal: \"{{1,2},{3}}\"",
+        ),
+        (
+            "SELECT ARRAY[ARRAY[1]] UNION SELECT '{{1,2},{3,4}}'",
+            "(integer[][integer[]['1' integer]] UNION '{{1,2},{3,4}}' integer[])",
+        ),
+        (
+            "VALUES (ARRAY[1]), ('{1')",
+            "22P02 malformed array literal: \"{1\"",
+        ),
+    ] {
+        assert_eq!(query_tree(&c, sql), expected, "{sql}");
+    }
+}
+
+/// `t_common_convert` (card C-2y, D-3; QUEUE row C-2k-F5): two types of one category, neither
+/// of which converts to the other, are 42846 in every construct, two categories 42804; a
+/// numeric type is printed with its scale.
+#[test]
+fn t_common_convert() {
+    let c = MemCatalog::new();
+    for (construct, sql) in [
+        ("UNION", "SELECT {A} UNION SELECT {B}"),
+        ("UNION", "SELECT {A} UNION ALL SELECT {B}"),
+        ("INTERSECT", "SELECT {A} INTERSECT SELECT {B}"),
+        ("EXCEPT", "SELECT {A} EXCEPT SELECT {B}"),
+        ("COALESCE", "SELECT coalesce({A}, {B})"),
+        ("GREATEST", "SELECT greatest({A}, {B})"),
+        ("LEAST", "SELECT least({A}, {B})"),
+        ("ARRAY", "SELECT ARRAY[{A}, {B}]"),
+        ("VALUES", "VALUES ({A}), ({B})"),
+        ("CASE/WHEN", "SELECT CASE WHEN true THEN {B} ELSE {A} END"),
+        (
+            "CASE/WHEN",
+            "SELECT CASE WHEN true THEN {A} WHEN false THEN {B} END",
+        ),
+        (
+            "CASE/WHEN",
+            "SELECT CASE WHEN true THEN NULL WHEN false THEN {B} ELSE {A} END",
+        ),
+    ] {
+        for (a, b, from, to) in [
+            (
+                "'{1}'::varchar(3)[]",
+                "'{1}'::int4[]",
+                "integer[]",
+                "character varying[]",
+            ),
+            (
+                "'{1}'::int4[]",
+                "'{1}'::varchar(3)[]",
+                "character varying[]",
+                "integer[]",
+            ),
+            (
+                "now()",
+                "'10:00'::time",
+                "time without time zone",
+                "timestamp with time zone",
+            ),
+        ] {
+            let sql = sql.replace("{A}", a).replace("{B}", b);
+            let refused = format!("42846 {construct} could not convert type {from} to {to}");
+            assert_eq!(answer(&c, &sql), refused, "{sql}");
+        }
+    }
+    for (sql, expected) in [
+        (
+            "SELECT CASE WHEN true THEN '10:00'::time WHEN false THEN now() ELSE '10:00'::time END",
+            "42846 CASE/WHEN could not convert type timestamp with time zone to time without time zone",
+        ),
+        (
+            "SELECT coalesce(1, true)",
+            "42804 COALESCE types integer and boolean cannot be matched",
+        ),
+        (
+            "SELECT CASE WHEN true THEN 1 ELSE true END",
+            "42804 CASE types boolean and integer cannot be matched",
+        ),
+        ("SELECT 1::numeric(5) AS n", "n numeric(5,0)"),
+        ("SELECT 1::numeric(5,0) AS n", "n numeric(5,0)"),
+        ("SELECT 1::numeric(5,2) AS n", "n numeric(5,2)"),
+        ("SELECT 1::numeric AS n", "n numeric"),
+        ("SELECT '{1}'::numeric(5)[] AS n", "n numeric(5,0)[]"),
     ] {
         assert_eq!(answer(&c, sql), expected, "{sql}");
     }
