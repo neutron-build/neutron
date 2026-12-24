@@ -4107,15 +4107,12 @@ fn t_parse_words() {
             "SELECT a FROM t ORDER BY isnull '1'",
         ],
     );
-    // 17.11 stops at the word; it is still the name the statement writes.
-    all_fail(
-        &c,
-        ("42P01", "relation \"isnull\" does not exist".to_owned()),
-        &[
-            "UPDATE isnull SET a = 1",
-            "DELETE FROM t USING isnull WHERE a = 1",
-        ],
-    );
+    // The word is no relation's name (card C-2x, D-3).
+    all_fail(&c, near("isnull"), &["UPDATE isnull SET a = 1"]);
+    // 17.11 names the word after it: a function's call in FROM may begin with it.
+    let sql = "DELETE FROM t USING isnull WHERE a = 1";
+    let error = support::bind(&c, "postgres", DEFAULT_PATH, sql).unwrap_err();
+    assert_eq!(support::parts(&error).0, "42601", "{sql}");
     all_fail(
         &c,
         ("42703", "column t.isnull does not exist".to_owned()),
@@ -8492,5 +8489,493 @@ fn t_grouping_rows() {
     for sql in [format!("{long} UNION SELECT 1"), long] {
         let error = support::bind(&c, "postgres", DEFAULT_PATH, &sql).unwrap_err();
         assert_eq!(support::parts(&error).0, "42803");
+    }
+}
+
+/// What a statement comes to: its output columns, or the SQLSTATE and message.
+fn answer(c: &MemCatalog, sql: &str) -> String {
+    match support::bind(c, "postgres", DEFAULT_PATH, sql) {
+        Ok(statement) => {
+            let columns: Vec<String> = support::outputs(&statement)
+                .into_iter()
+                .map(|(name, ty)| format!("{name} {ty}"))
+                .collect();
+            columns.join(", ")
+        }
+        Err(error) => {
+            let (code, message, _, _) = support::parts(&error);
+            format!("{code} {message}")
+        }
+    }
+}
+
+/// `t_system_columns` (card C-2x, D-1; QUEUE row C-2t-F2): a name that 17.11 takes for a
+/// system column is refused, and is never an output column, an outer query's column or
+/// unknown; where 17.11 takes it for another column it is that column. `N` stands for each of
+/// the six names (17.11: `~/.cache/nv3-review/C-2x-draft/probes/set/nc.in`).
+#[test]
+fn t_system_columns() {
+    let c = MemCatalog::new();
+    let refused = "0A000 not supported yet: system columns";
+    let twice = "42702 column reference \"N\" is ambiguous";
+    for (sql, expected) in [
+        ("SELECT N FROM u", refused),
+        ("SELECT u.N FROM u", refused),
+        ("SELECT public.u.N FROM u", refused),
+        ("SELECT postgres.public.u.N FROM u", refused),
+        ("SELECT x.N FROM u x", refused),
+        ("SELECT 1 FROM u WHERE N IS NULL", refused),
+        ("SELECT 1 FROM u HAVING count(N) = 1", refused),
+        ("SELECT 1 FROM u ORDER BY N", refused),
+        ("SELECT 1 FROM u LIMIT N", refused),
+        // An output column of the name: GROUP BY looks for the input's first, ORDER BY last.
+        ("SELECT 1 AS N FROM u GROUP BY N", refused),
+        ("SELECT 1 AS N FROM u GROUP BY (N)", refused),
+        ("SELECT 1 AS N FROM u ORDER BY N", "N integer"),
+        ("SELECT 1 AS N FROM u ORDER BY (N)", "N integer"),
+        ("SELECT 1 AS N FROM u ORDER BY N IS NULL", refused),
+        ("SELECT DISTINCT 1 AS N FROM u ORDER BY N", "N integer"),
+        // An outer query's column of the name is behind the relation's own.
+        ("SELECT (SELECT N FROM u) FROM (SELECT 1 AS N) o", refused),
+        (
+            "SELECT (SELECT 1 FROM u ORDER BY N) FROM (SELECT 1 AS N) o",
+            refused,
+        ),
+        (
+            "SELECT (SELECT 1 FROM u LIMIT N) FROM (SELECT 1 AS N) o",
+            refused,
+        ),
+        ("SELECT (SELECT N) FROM u", refused),
+        ("SELECT (SELECT N FROM (SELECT 1 AS a) s) FROM u", refused),
+        (
+            "SELECT (SELECT N FROM (SELECT 1 AS N) s) FROM u",
+            "N integer",
+        ),
+        // A column of the name beside a relation is one of two.
+        ("SELECT N FROM t, u", twice),
+        ("SELECT N FROM u, (SELECT 1 AS N) s", twice),
+        ("SELECT N FROM (SELECT 1 AS N) s, u", twice),
+        ("SELECT 1 AS N FROM t, u GROUP BY N", twice),
+        ("SELECT s.N FROM u, (SELECT 1 AS N) s", "N integer"),
+        (
+            "SELECT N FROM u JOIN (SELECT 1 AS N) s ON true",
+            "N integer",
+        ),
+        ("SELECT 1 FROM u JOIN (SELECT 1 AS N) s ON N = 1", twice),
+        // A join shows no system column, its inputs by their names do.
+        (
+            "SELECT N FROM t JOIN u ON true",
+            "42703 column \"N\" does not exist",
+        ),
+        ("SELECT t.N FROM t JOIN u ON true", refused),
+        ("SELECT N FROM t JOIN u ON true, tv", refused),
+        ("SELECT 1 FROM t JOIN u ON t.N IS NULL", refused),
+        ("SELECT 1 FROM t JOIN u ON N IS NULL", twice),
+        // What is no relation has none.
+        ("SELECT N", "42703 column \"N\" does not exist"),
+        (
+            "SELECT N FROM (SELECT a FROM u) s",
+            "42703 column \"N\" does not exist",
+        ),
+        (
+            "SELECT s.N FROM (SELECT a FROM u) s",
+            "42703 column s.N does not exist",
+        ),
+        (
+            "SELECT N FROM (VALUES (1)) v",
+            "42703 column \"N\" does not exist",
+        ),
+        ("VALUES (1) ORDER BY N", "42703 column \"N\" does not exist"),
+        ("SELECT N FROM (SELECT 1 AS N) s", "N integer"),
+        ("SELECT s.N FROM (SELECT 1 AS N) s GROUP BY N", "N integer"),
+        (
+            "SELECT N FROM (SELECT 1 AS N) s JOIN (SELECT 1 AS N) r USING (N)",
+            "N integer",
+        ),
+        (
+            "SELECT 1 FROM t JOIN u USING (N)",
+            "42703 column \"N\" specified in USING clause does not exist in left table",
+        ),
+        // DML: the INSERT list has none, an assignment and an arbiter are refused.
+        (
+            "INSERT INTO u (N) VALUES (1)",
+            "42703 column \"N\" of relation \"u\" does not exist",
+        ),
+        (
+            "INSERT INTO u (a) VALUES (N)",
+            "42703 column \"N\" does not exist",
+        ),
+        (
+            "INSERT INTO u (a) SELECT N",
+            "42703 column \"N\" does not exist",
+        ),
+        ("INSERT INTO u (d) SELECT N FROM t", refused),
+        ("INSERT INTO u (a) VALUES (1) RETURNING N", refused),
+        ("INSERT INTO u (a) VALUES (1) RETURNING u.N", refused),
+        (
+            "INSERT INTO t (a) VALUES (1) ON CONFLICT (N) DO NOTHING",
+            refused,
+        ),
+        (
+            "INSERT INTO t (a) VALUES (1) ON CONFLICT (a) DO UPDATE SET N = 1",
+            refused,
+        ),
+        (
+            "INSERT INTO t (a) VALUES (1) ON CONFLICT (a) DO UPDATE SET b = N",
+            refused,
+        ),
+        (
+            "INSERT INTO t (a) VALUES (1) ON CONFLICT (a) DO UPDATE SET b = t.N",
+            refused,
+        ),
+        (
+            "INSERT INTO t (a) VALUES (1) ON CONFLICT (a) DO UPDATE SET b = excluded.N",
+            "42703 column excluded.N does not exist",
+        ),
+        ("UPDATE u SET N = 1", refused),
+        ("UPDATE u SET d = N", refused),
+        ("UPDATE u SET a = 1 WHERE u.N IS NULL", refused),
+        ("UPDATE u SET a = N FROM (SELECT 1 AS N) s", twice),
+        ("UPDATE u SET a = s.N FROM (SELECT 1 AS N) s", ""),
+        ("UPDATE u SET a = 1 RETURNING N", refused),
+        ("DELETE FROM u WHERE N IS NULL", refused),
+        ("DELETE FROM u USING t WHERE N IS NULL", twice),
+        ("DELETE FROM u RETURNING N", refused),
+        // A quoted name in capitals is another name.
+        ("SELECT \"N\" FROM u", refused),
+        (
+            "SELECT \"CTID\" FROM u",
+            "42703 column \"CTID\" does not exist",
+        ),
+        ("SELECT oid FROM u", "42703 column \"oid\" does not exist"),
+    ] {
+        for name in ["ctid", "xmin", "xmax", "cmin", "cmax", "tableoid"] {
+            // `INTO` and `CTID` hold the letter too: the name stands alone.
+            let put = |text: &str| {
+                text.split_inclusive(|c: char| !c.is_ascii_alphabetic())
+                    .map(|word| match word.strip_prefix('N') {
+                        Some(end) if !end.starts_with(|c: char| c.is_ascii_alphabetic()) => {
+                            format!("{name}{end}")
+                        }
+                        _ => word.to_owned(),
+                    })
+                    .collect::<String>()
+            };
+            let sql = put(sql);
+            assert_eq!(answer(&c, &sql), put(expected), "{sql}");
+        }
+    }
+    // The DETAIL of a column that the place cannot read: the INSERT's target seen from
+    // its source, and an outer relation behind a subquery of the same name.
+    for (sql, table) in [
+        ("INSERT INTO u (a) VALUES (ctid)", "u"),
+        ("INSERT INTO u (a) SELECT ctid", "u"),
+        (
+            "SELECT (SELECT x.ctid FROM (SELECT 1 AS a) x) FROM u x",
+            "x",
+        ),
+    ] {
+        let error = support::bind(&c, "postgres", DEFAULT_PATH, sql).unwrap_err();
+        assert_eq!(
+            support::parts(&error).2,
+            Some(format!(
+                "There is a column named \"ctid\" in table \"{table}\", but it cannot be referenced from this part of the query."
+            )),
+            "{sql}"
+        );
+    }
+}
+
+/// `t_name_twice` (card C-2x, D-2; QUEUE row C-2o-F6): two columns of one name under one
+/// qualifier are ambiguous wherever `q.a` is written, and `q.*` is both.
+#[test]
+fn t_name_twice() {
+    let c = MemCatalog::new();
+    let twice = "42702 column reference \"a\" is ambiguous";
+    for source in [
+        "(SELECT 1 AS a, 2 AS a) q",
+        "(SELECT a, a FROM u) q",
+        "(SELECT * FROM t, u) q",
+        "(SELECT * FROM t JOIN u ON true) q",
+        "(SELECT 1 AS a, 2 AS a UNION SELECT 3, 4) q",
+        "(SELECT 3 AS b, 1 AS a, 2 AS a) q",
+        "tv JOIN (SELECT 1 AS a, 2 AS a) q ON true",
+        "tv, (SELECT 1 AS a, 2 AS a) q",
+    ] {
+        for sql in [
+            "SELECT q.a FROM {F}",
+            "SELECT 1 FROM {F} WHERE q.a = 1",
+            "SELECT 1 FROM {F} GROUP BY q.a",
+            "SELECT 1 AS a FROM {F} ORDER BY q.a",
+            "SELECT 1 FROM {F} HAVING max(q.a) = 1",
+            "SELECT 1 FROM {F} LIMIT q.a",
+            "SELECT (SELECT q.a) FROM {F}",
+            "SELECT 1 FROM {F} JOIN pt ON q.a = 1",
+            "UPDATE np SET a = q.a FROM {F}",
+            "DELETE FROM np USING {F} WHERE q.a = 1",
+            "DELETE FROM np USING {F} RETURNING q.a",
+            "INSERT INTO np SELECT q.a FROM {F}",
+        ] {
+            let sql = sql.replace("{F}", source);
+            assert_eq!(answer(&c, &sql), twice, "{sql}");
+        }
+    }
+    for (sql, expected) in [
+        (
+            "SELECT q.* FROM (SELECT 1 AS a, true AS a) q",
+            "a integer, a boolean",
+        ),
+        (
+            "SELECT q.b FROM (SELECT 1 AS a, 2 AS a, true AS b) q",
+            "b boolean",
+        ),
+        (
+            "SELECT q.a FROM (SELECT 1 AS a, true AS \"A\") q",
+            "a integer",
+        ),
+        (
+            "SELECT q.a FROM (SELECT * FROM t JOIN u USING (a)) q",
+            "a integer",
+        ),
+        ("SELECT t.a FROM t, (SELECT 1 AS a, 2 AS a) q", "a integer"),
+        (
+            "SELECT q.zz FROM (SELECT 1 AS a, 2 AS a) q",
+            "42703 column q.zz does not exist",
+        ),
+    ] {
+        assert_eq!(answer(&c, sql), expected, "{sql}");
+    }
+}
+
+/// `t_name_words` (card C-2x, D-3; QUEUE row C-2t-F3): the 101 words of catcode R and T are
+/// no column's, relation's or alias's name, whatever columns of that name there are; quoted,
+/// after a period and after AS they are names; three of them are functions that the parser
+/// leaves as names.
+#[test]
+fn t_name_words() {
+    const WORDS: &str = "all analyse analyze and any array as asc asymmetric authorization binary both case cast check collate collation column concurrently constraint create cross current_catalog current_date current_role current_schema current_time current_timestamp current_user default deferrable desc distinct do else end except false fetch for foreign freeze from full grant group having ilike in initially inner intersect into is isnull join lateral leading left like limit localtime localtimestamp natural not notnull null offset on only or order outer overlaps placing primary references returning right select session_user similar some symmetric system_user table tablesample then to trailing true union unique user using variadic verbose when where window with";
+    /// The words with a call or a form of their own as an expression, which the pin reads.
+    const FORMS: &str = "array case cast current_catalog current_date current_time current_timestamp current_user distinct all from into localtime localtimestamp not session_user user";
+    let c = MemCatalog::new();
+    let words: Vec<&str> = WORDS.split_whitespace().collect();
+    assert_eq!(words.len(), 101);
+    let code = |sql: &str| {
+        support::bind(&c, "postgres", DEFAULT_PATH, sql)
+            .map_err(|error| support::parts(&error).0)
+            .err()
+    };
+    for word in &words {
+        let function = ["current_role", "current_schema", "system_user"].contains(word);
+        for written in [(*word).to_owned(), word.to_uppercase()] {
+            // Where an expression may stand.
+            for sql in [
+                "SELECT {W} FROM (SELECT 1 AS \"{Q}\") s",
+                "SELECT ({W}) FROM (SELECT 1 AS \"{Q}\") s",
+                "SELECT 1 FROM (SELECT 1 AS \"{Q}\") s WHERE {W} = 1",
+                "SELECT d AS \"{Q}\" FROM u GROUP BY {W}",
+                "SELECT d AS \"{Q}\" FROM u ORDER BY {W}",
+                "SELECT 1 AS \"{Q}\" UNION SELECT 2 ORDER BY {W}",
+                "SELECT coalesce({W}, 1) FROM (SELECT 1 AS \"{Q}\") s",
+                "SELECT (SELECT {W}) FROM (SELECT 1 AS \"{Q}\") s",
+                "UPDATE u SET a = {W} FROM (SELECT 1 AS \"{Q}\") s",
+            ] {
+                let sql = sql.replace("{W}", &written).replace("{Q}", word);
+                if function {
+                    let refused = format!("0A000 not supported yet: {word}");
+                    assert_eq!(answer(&c, &sql), refused, "{sql}");
+                } else if ["true", "false", "null"].contains(word) {
+                    // Constants: the last rows.
+                } else if *word == "all" && sql.starts_with(&format!("SELECT {written} FROM")) {
+                    // `SELECT ALL` with an empty list, on 17.11 too.
+                    assert_eq!(answer(&c, &sql), "", "{sql}");
+                } else if FORMS.split_whitespace().any(|form| form == *word) {
+                    assert!(code(&sql).is_some(), "{sql}");
+                } else if !(*word == "default" && sql.starts_with("UPDATE")) {
+                    assert_eq!(code(&sql).as_deref(), Some("42601"), "{sql}");
+                }
+            }
+            // Where only a name may.
+            for sql in [
+                "SELECT {W}.a FROM u AS \"{Q}\"",
+                "SELECT {W}.* FROM u AS \"{Q}\"",
+                "SELECT 1 FROM u AS {W}",
+                "SELECT 1 FROM (SELECT 1 AS a) AS {W}",
+                "SELECT 1 FROM {W}.u",
+                "SELECT 1 FROM (SELECT 1 AS \"{Q}\") r JOIN (SELECT 1 AS \"{Q}\") s USING ({W})",
+                "SELECT 1 FROM u AS \"{Q}\" FOR UPDATE OF {W}",
+                "INSERT INTO {W} VALUES (1)",
+                "INSERT INTO u ({W}) VALUES (1)",
+                "UPDATE u SET {W} = 1",
+                "INSERT INTO t (a) VALUES (1) ON CONFLICT (a) DO UPDATE SET {W} = 1",
+            ] {
+                let sql = sql.replace("{W}", &written).replace("{Q}", word);
+                let found = code(&sql);
+                // The parser has a form of its own for these as an expression.
+                let own = found.as_deref() == Some("0A000")
+                    && sql.starts_with("SELECT")
+                    && sql.contains(".a FROM");
+                assert!(own || found.as_deref() == Some("42601"), "{sql}: {found:?}");
+            }
+        }
+        // Names all the same.
+        for (sql, expected) in [
+            ("SELECT s.W FROM (SELECT true AS W) s", "W boolean"),
+            ("SELECT \"W\" FROM (SELECT true AS \"W\") s", "W boolean"),
+            ("SELECT d AS W FROM u ORDER BY \"W\"", "W text"),
+            ("SELECT \"W\".a FROM u AS \"W\"", "a integer"),
+        ] {
+            let sql = sql.replace('W', word);
+            assert_eq!(answer(&c, &sql), expected.replace('W', word), "{sql}");
+        }
+    }
+    for (sql, expected) in [
+        (
+            "SELECT true, false, null FROM (SELECT 1 AS \"true\", 2 AS \"false\", 3 AS \"null\") s",
+            "?column? boolean, ?column? boolean, ?column? text",
+        ),
+        // A word of another category is a name.
+        (
+            "SELECT year, name, value FROM (SELECT 1 AS year, 2 AS name, 3 AS value) s",
+            "year integer, name integer, value integer",
+        ),
+        // DEFAULT stays where the binder reads it.
+        ("INSERT INTO u (a) VALUES (DEFAULT)", ""),
+        ("UPDATE u SET a = DEFAULT", ""),
+        (
+            "INSERT INTO t (a) VALUES (1) ON CONFLICT (a) DO UPDATE SET b = DEFAULT",
+            "",
+        ),
+        (
+            "SELECT * FROM (VALUES (DEFAULT)) v",
+            "42601 DEFAULT is not allowed in this context",
+        ),
+        // The functions that stand where a relation or an arbiter does.
+        (
+            "SELECT 1 FROM current_user",
+            "0A000 not supported yet: set-returning functions in FROM",
+        ),
+        (
+            "SELECT 1 FROM CURRENT_ROLE",
+            "0A000 not supported yet: set-returning functions in FROM",
+        ),
+        (
+            "INSERT INTO t (a) VALUES (1) ON CONFLICT (current_role) DO NOTHING",
+            "0A000 not supported yet: current_role",
+        ),
+        // Identifiers that the parser's tokens do not hold.
+        (
+            "SELECT U&\"x\" FROM (SELECT 1 AS u, 2 AS x) s",
+            "0A000 not supported yet: Unicode-escaped identifiers",
+        ),
+        (
+            "SELECT s.u&\"x\" FROM (SELECT 1 AS u, 2 AS x) s",
+            "0A000 not supported yet: Unicode-escaped identifiers",
+        ),
+        (
+            "SELECT 1 AS U&\"\\0078\"",
+            "0A000 not supported yet: Unicode-escaped identifiers",
+        ),
+        (
+            "SELECT U & \"x\" FROM (SELECT 1 AS u, 2 AS x) s",
+            "?column? integer",
+        ),
+        (
+            "SELECT \"U\"&\"x\" FROM (SELECT 1 AS \"U\", 2 AS x) s",
+            "?column? integer",
+        ),
+        (
+            "SELECT u&x FROM (SELECT 1 AS u, 2 AS x) s",
+            "?column? integer",
+        ),
+        (
+            "SELECT 1 AS \"\"",
+            "42601 zero-length delimited identifier at or near \"\"\"\"",
+        ),
+        ("SELECT 1 AS \" \"", "  integer"),
+        ("SELECT ''", "?column? text"),
+    ] {
+        assert_eq!(answer(&c, sql), expected, "{sql}");
+    }
+    // The pin reads the word as DISTINCT over an empty list; 17.11 stops at the word after.
+    assert_eq!(code("SELECT DISTINCT FROM u").as_deref(), Some("42601"));
+}
+
+/// `t_distinct_keys` (card C-2x, D-4; QUEUE row C-2t-F1): with DISTINCT an ORDER BY
+/// expression is one of the select list as the list stands when the expression is bound. A
+/// later key or GROUP BY that makes an unknown item text changes nothing.
+#[test]
+fn t_distinct_keys() {
+    let c = MemCatalog::new();
+    let refused = "42P10 for SELECT DISTINCT, ORDER BY expressions must appear in select list";
+    for (sql, expected) in [
+        (
+            "SELECT DISTINCT 'x' AS x FROM u ORDER BY 'x'::text, 1",
+            refused,
+        ),
+        (
+            "SELECT DISTINCT 'x' AS x FROM u ORDER BY 1, 'x'::text",
+            "x text",
+        ),
+        (
+            "SELECT DISTINCT 'x' AS x FROM u ORDER BY x, 'x'::text",
+            "x text",
+        ),
+        (
+            "SELECT DISTINCT 'x' AS x FROM u ORDER BY 'x'::text, x",
+            refused,
+        ),
+        (
+            "SELECT DISTINCT 'x' AS x FROM u GROUP BY 1 ORDER BY 'x'::text",
+            refused,
+        ),
+        (
+            "SELECT DISTINCT 'x' AS x FROM u GROUP BY x ORDER BY 'x'::text",
+            refused,
+        ),
+        (
+            "SELECT DISTINCT 'x' AS x FROM u ORDER BY 'x'::text",
+            refused,
+        ),
+        (
+            "SELECT DISTINCT 'x'::text AS x FROM u ORDER BY 'x'::text, 1",
+            "x text",
+        ),
+        (
+            "SELECT DISTINCT NULL AS x FROM u ORDER BY NULL::text, 1",
+            refused,
+        ),
+        (
+            "SELECT DISTINCT NULL AS x FROM u ORDER BY 1, NULL::text",
+            "x text",
+        ),
+        (
+            "SELECT DISTINCT $1 AS x FROM u ORDER BY $1::text, 1",
+            refused,
+        ),
+        (
+            "SELECT DISTINCT $1 AS x FROM u ORDER BY 1, $1::text",
+            "x text",
+        ),
+        (
+            "SELECT DISTINCT $1 AS x FROM u ORDER BY ($1), $1::text",
+            "x text",
+        ),
+        (
+            "SELECT DISTINCT 'x' AS x, 'y' AS y FROM u ORDER BY y, 'x'::text, x",
+            refused,
+        ),
+        ("SELECT DISTINCT a FROM u ORDER BY a, d", refused),
+        (
+            "SELECT DISTINCT a + 1 AS b FROM u ORDER BY a + 1, 1",
+            "b integer",
+        ),
+        ("SELECT 'x' AS x FROM u ORDER BY 'x'::text, 1", "x text"),
+        // A fault of GROUP BY comes before it.
+        (
+            "SELECT DISTINCT 'x' AS x FROM u GROUP BY zz ORDER BY 'x'::text, 1",
+            "42703 column \"zz\" does not exist",
+        ),
+    ] {
+        assert_eq!(answer(&c, sql), expected, "{sql}");
     }
 }
