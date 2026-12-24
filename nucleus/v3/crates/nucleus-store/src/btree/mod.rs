@@ -570,7 +570,8 @@ pub trait GcStep {
     /// # Errors
     ///
     /// What the rule's own checks give; an error ends the step's operation
-    /// through [`Pool::fail_stop`] (§9.2). An index past its list, or a list
+    /// through [`Pool::fail_stop`] (§9.2), a [`StoreError::HeightBound`] too:
+    /// only the step's own descent ends without the mark. An index past its list, or a list
     /// that is not ascending, is `Invalid` (XX000) by the step.
     ///
     /// [`Pool::fail_stop`]: crate::buf::Pool::fail_stop

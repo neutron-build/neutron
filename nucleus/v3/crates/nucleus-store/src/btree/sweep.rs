@@ -99,6 +99,7 @@
 //! every height (§11).
 
 use std::borrow::Cow;
+use std::cell::Cell;
 
 use nucleus_env::File;
 
@@ -171,13 +172,15 @@ pub(super) fn step<H: File, P: Primitives>(
     // The height bound's 53200 meets the step before its first mutation, so
     // the step has changed nothing: the operation is released with no mark
     // and the error is answered (§9.2 "A tree too tall for a background step").
+    // Only the descent's: an error of the rule's own marks, whatever it is.
+    let rule_failed = Cell::new(false);
     let answer = op.run_skipping(
         events,
         |op, events| match cascade {
             Some(c) => cascade_step(op, events, root, position, c),
-            None => leaf_step(op, events, root, position, gc),
+            None => leaf_step(op, events, root, position, gc, &rule_failed),
         },
-        |e| matches!(e, StoreError::HeightBound { .. }),
+        |e| matches!(e, StoreError::HeightBound { .. }) && !rule_failed.get(),
     )?;
     let skips = pos.skips.saturating_add(u64::from(answer.skipped));
     *pos = SweepPos {
@@ -253,13 +256,15 @@ fn fence<H: File, P: Primitives>(
 /// The leaf step (card A-4b-B, Work 2; §10.4 steps 1–5), run when no cascade
 /// is under way: S1 the descent, the fence and the release above `P`; S2
 /// `R`; S3 the rule's marks; S4 the next position, before any deletion; S5
-/// the removals and the pack; S6 the advance.
+/// the removals and the pack; S6 the advance. `rule_failed` is set when S3's
+/// rule answers an error, so that [`step`] can tell it from the descent's.
 fn leaf_step<'o, H: File, P: Primitives>(
     op: &mut Op<'o, H, P>,
     events: Events<'_>,
     root: u64,
     position: &Position,
     gc: &mut dyn GcStep,
+    rule_failed: &Cell<bool>,
 ) -> Result<Progress<Answer>, StoreError> {
     let (e, h_max) = begin(op, events)?;
 
@@ -322,7 +327,9 @@ fn leaf_step<'o, H: File, P: Primitives>(
             Some(r) => cells_from(r, 0)?,
             None => Vec::new(),
         };
-        let Marks { l, r } = gc.marks(&l_past, &r_all)?;
+        let Marks { l, r } = gc
+            .marks(&l_past, &r_all)
+            .inspect_err(|_| rule_failed.set(true))?;
         check_marks(&l, l_past.len(), "L")?;
         check_marks(&r, r_all.len(), "R")?;
         let slots = l
