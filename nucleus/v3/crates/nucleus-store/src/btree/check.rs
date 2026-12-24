@@ -43,6 +43,15 @@
 //!   XX001"; §7.3: a reserved tag is XX001; new). Tests
 //!   `check_rejects_undecodable_entry`, `check_rejects_reserved_tag`; mutant
 //!   CHECK-NO-DECODE.
+//! - **Every chain is whole, and its pages are its own** (§6.7; card A-5): the
+//!   chain of each entry that names one is walked with `chain.rs`'s checks,
+//!   and each of its pages goes through the same set as the tree's pages, so
+//!   a page that two chains, or a chain and the tree, reach is damage. The
+//!   walk without the rules does this too, since `pages` answers the chains'
+//!   pages: so it needs every entry value to decode. The shape's counts are
+//!   the tree's pages alone (§11: I-SPACE is about the tree). Tests
+//!   `chain_read_and_check`, `chain_damage_reads`; mutants CHECK-SKIPS-CHAINS,
+//!   CHECK-NO-DUPLICATE, CHECK-CHAINS-AS-TREE-PAGES.
 //! - **No depth passes the height bound** (§5.4; new): a tree of exactly
 //!   `H` levels checks, and the walk of a taller one stops with 53200 before
 //!   the page at depth `H + 1` is pinned. Tests `reader_height_bound`
@@ -50,14 +59,18 @@
 //!   rework: exactly `H`).
 //! - **One latch at a time, quiescent use**: the walk pins, latches, reads and
 //!   releases one page before the next, so it holds one page latch and one pin
-//!   at a time and reads a page under no latch (§5.3). It is a client read: a
-//!   device error gives `Err`, never poison (§9.2).
+//!   at a time and reads a page under no latch (§5.3). A leaf's chains are
+//!   noted under its latch and walked after it is released, one page at a time
+//!   as well (card A-5). It is a client read: a device error gives `Err`,
+//!   never poison (§9.2).
 //!
-//! Tests are in `tests/btree_check.rs` and `tests/btree_read.rs`.
+//! Tests are in `tests/btree_check.rs`, `tests/btree_read.rs` and
+//! `tests/btree_chain.rs`.
 
 use nucleus_env::File;
 
 use super::TreeStats;
+use super::chain::{self, ChainRef};
 use super::read::{damaged, pin};
 use crate::buf::{PageKey, Pool};
 use crate::entry;
@@ -80,11 +93,13 @@ struct Visit {
     depth: u32,
 }
 
-/// Walk the tree from `root` and answer its shape and the LPIDs the walk
-/// reached, ascending. With `rules` set, every rule of the module doc is
-/// checked and a violation is a `Corrupt` naming it; without it only what the
-/// walk needs to go on is checked (a page that is a tree page named by its
-/// LPID, reachable once, no deeper than the height bound).
+/// Walk the tree from `root` and answer its shape, of its Leaf and Inner
+/// pages, and the LPIDs the walk reached, the pages of its entries' overflow
+/// chains included (§6.7; card A-5), ascending. With `rules` set, every rule
+/// of the module doc is checked and a violation is a `Corrupt` naming it;
+/// without it only what the walk needs to go on is checked (a page that is a
+/// tree page named by its LPID, reachable once, no deeper than the height
+/// bound; an entry value that decodes, and each page of its chain).
 pub(super) fn walk<H: File, P: Primitives>(
     pool: &Pool<H, P>,
     root: u64,
@@ -95,6 +110,8 @@ pub(super) fn walk<H: File, P: Primitives>(
     let h_max = pool.height_bound();
     let mut reached: Vec<u64> = Vec::new();
     let mut seen: HashSet<u64> = HashSet::new();
+    // The chains' pages, apart from the tree's, which the shape counts.
+    let mut chained: Vec<u64> = Vec::new();
     let mut stack: Vec<Visit> = vec![Visit {
         id: root,
         lo: None,
@@ -118,6 +135,7 @@ pub(super) fn walk<H: File, P: Primitives>(
             )));
         }
         reached.push(id);
+        let mut chains: Vec<ChainRef> = Vec::new();
         // One page at a time: pinned holding nothing (the load is checked,
         // §3.3), latched shared, read, and both released before the next.
         let pin = pin(pool, named, "page")?;
@@ -203,6 +221,9 @@ pub(super) fn walk<H: File, P: Primitives>(
                                  (S-STORE §7.3): {e}"
                             )));
                         }
+                    }
+                    if let Some(chain) = chain::of(v).map_err(|e| damaged(named, e))? {
+                        chains.push(chain);
                     }
                     prev = Some(k.to_vec());
                 }
@@ -299,10 +320,26 @@ pub(super) fn walk<H: File, P: Primitives>(
                 height = height.max(usize::try_from(depth).unwrap_or(usize::MAX));
             }
         }
+        // The leaf's chains, read without its latch (§6.7).
+        drop(g);
+        drop(pin);
+        for chain in chains {
+            chain::walk(pool, chain, |x| {
+                if !seen.insert(x) {
+                    return Err(StoreError::Corrupt(format!(
+                        "LPID {x}, a page of an overflow chain of page {named:?}, is reachable \
+                         more than once (S-STORE §6.7)"
+                    )));
+                }
+                chained.push(x);
+                Ok(())
+            })?;
+        }
     }
-    reached.sort_unstable();
     let usable = page_size.saturating_sub(page::HEADER);
     let pages = reached.len();
+    reached.append(&mut chained);
+    reached.sort_unstable();
     let fill_factor = occupied as f64 / (pages.max(1) as f64 * usable as f64);
     Ok((
         TreeStats {

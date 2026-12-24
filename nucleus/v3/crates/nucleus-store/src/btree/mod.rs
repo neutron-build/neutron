@@ -18,8 +18,9 @@
 //! `tests/btree_split.rs`, `tests/btree_model.rs`, `tests/btree_spec.rs`,
 //! `tests/btree_prune.rs` (card A-4a-D), `tests/btree_restart.rs`,
 //! `tests/btree_edges.rs`, `tests/btree_race.rs`, `tests/btree_floor.rs`,
-//! `tests/btree_harness.rs`, `tests/btree_delete.rs` (card A-4b) and
-//! `tests/btree_space.rs` (card A-4b-B).
+//! `tests/btree_harness.rs`, `tests/btree_delete.rs` (card A-4b),
+//! `tests/btree_space.rs` (card A-4b-B) and `tests/btree_chain.rs` (card
+//! A-5).
 //!
 //! - **I-TREE's read side** (§6.1: "Every key below child `i` lies in
 //!   `[sep(i−1), sep(i))`"; "Leaves hold entries with strictly ascending
@@ -323,6 +324,21 @@
 //!   right-neighbour and the left-neighbour form, three gated operations),
 //!   `sweep_step_poisoned_store`; mutants SWEEP-COLD-PIN-DROPPED,
 //!   DELETE-NO-CASCADE.
+//! - **An overflow chain's read** (§6.7 "Reading without the leaf latch";
+//!   §5.3; §5.4 "What a pin finds"; card A-5, `chain.rs`):
+//!   [`BTree::read_chain`] holds nothing between two of a chain's pages and one
+//!   pin with its shared latch on a page, and takes no gate; the caller's
+//!   registered snapshot is what keeps the chain. Every damage is XX001 and
+//!   poisons nothing: a page unmapped, freed, of another kind or id, or past
+//!   every map position, and a field other than the entry's length and the
+//!   page's place say. The walk is bounded by the length's page count, a page
+//!   out of its place ends it, and memory grows by the pages read, never by
+//!   the length. [`BTree::check`] and [`BTree::pages`] walk every chain and
+//!   refuse a page reached twice. Tests `overflow_page_bodies`,
+//!   `overflow_page_refusals`, `chain_read_and_check`, `chain_damage_reads`;
+//!   mutants INDEX-UNCHECKED, USED-UNCHECKED, LAST-UNCHECKED, KIND-UNCHECKED,
+//!   WILD-LPID-XX000, LENGTH-ZERO, FIRST-ZERO, PAGES-TRUNCATED,
+//!   CHECK-SKIPS-CHAINS, CHECK-NO-DUPLICATE, CHECK-CHAINS-AS-TREE-PAGES.
 //! - **Fail-stop** (§9.2; the table below). Tests `read_faults_never_poison`,
 //!   `create_exists_is_damage`, `create_restart_meets_poison`; and, from card
 //!   A-4a-B's rework, `read_broadcasts_after_releasing` (a read's XX000 is
@@ -341,8 +357,9 @@
 //! | [`BTree::create`], [`BTree::insert`], from the gate's first acquisition to its end, restarts included; and `insert`'s sizes and validity, before the gate | every error, a lower layer's included: an entry `insert` refuses is XX000, since "Apply never sees it" (§3.2) | yes: [`Pool::fail_stop`] with the whole context, which marks with [`Context::Operation`] before the context is dropped and broadcasts after (an error of a class outside §9.2's five becomes XX000) |
 //! | [`BTree::delete`], and each re-descent it makes after a merging pack (§6.5 "Inner pages") | as [`BTree::insert`]'s operation, before the gate and from its first acquisition to its end | yes, as above |
 //! | [`BTree::sweep_step`], from the gate's first acquisition to its end, restarts included; and a token whose cascade names level 1 or none, before the gate | every error, a lower layer's included; an index the rule's [`Marks`] names past its list, or a list not ascending, is `Invalid` (XX000), as "Apply never sees it" (§3.2) | yes, as above, with one exception: a [`StoreError::HeightBound`] met before the operation's first mutation marks nothing, since the step "has changed nothing: it releases its latches, pins and the gate and ends without the mark" (§9.2 "A tree too tall for a background step"; card A-4b-B-F1) |
-//! | [`BTree::get`], [`BTree::seek_ge`], [`BTree::check`], [`BTree::pages`] | `Corrupt` (XX001), `Env` (58030), [`StoreError::HeightBound`] (53200) | no ("Client reads never poison"; §5.4: "which a client read returns to its caller") |
+//! | [`BTree::get`], [`BTree::seek_ge`], [`BTree::read_chain`], [`BTree::check`], [`BTree::pages`] | `Corrupt` (XX001), `Env` (58030), [`StoreError::HeightBound`] (53200), and `read_chain`'s `OutOfMemory` (53200) for data memory has no room for | no ("Client reads never poison"; §5.4: "which a client read returns to its caller") |
 //! | the same | an XX000 a lower layer raised, which marked already | the read drops what it holds, then calls [`Pool::broadcast`] (§9.2 item 4: the poisoner releases, **then** broadcasts) |
+//! | [`BTree::read_chain`] of a value that names no chain | `Invalid` (XX000), the caller's mistake and not damage | yes ("wherever it is raised, a client read included"), then the broadcast |
 //!
 //! Every acquisition the tree makes is a `buf` call, and each checks the mark
 //! before it acts and again once it holds what it took (card A-3c-B's
@@ -364,6 +381,7 @@
 //! [`Context::Operation`]: crate::poison::Context::Operation
 
 mod alloc;
+mod chain;
 mod check;
 mod delete;
 mod free;
@@ -396,7 +414,8 @@ use crate::sync::{Primitives, StdPrimitives};
 pub struct TreeStats {
     /// The tree's height in pages: a leaf root alone is 1.
     pub height: usize,
-    /// How many pages are reachable from the root.
+    /// How many tree pages, Leaf and Inner, are reachable from the root. The
+    /// pages of overflow chains (§6.7) are not counted (card A-5).
     pub pages: usize,
     /// The bytes the pages' slots and cells occupy, over the usable bytes of
     /// every page (`pages × (page_size − 44)`).
@@ -904,6 +923,40 @@ impl<'p, H: File, P: Primitives> BTree<'p, H, P> {
         }
     }
 
+    /// The data of the overflow chain that `value`, an entry value
+    /// [`BTree::get`] or [`BTree::seek_ge`] answered, names (S-STORE §6.7
+    /// "Reading without the leaf latch"; §7.3, tags 4, 5 and 8). A client
+    /// read, as [`BTree::get`]: it holds one page's pin and latch at a time,
+    /// nothing between two pages, and no gate.
+    ///
+    /// The caller holds, from before it read `value` until this returns, the
+    /// registration of the snapshot `S ≥ W` that reads the entry: that alone
+    /// keeps the chain from being freed (§6.7, I-GC-READEQ), and the store
+    /// cannot check it. Without it a freed page is XX001, or another
+    /// chain's bytes where the LPID was taken again.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Corrupt`] (XX001) for a value that does not decode, and
+    /// for a chain that is not whole: a page unmapped, freed or of another
+    /// kind or id, or one that disagrees with the value's length;
+    /// [`StoreError::Env`] (58030) for a failed read;
+    /// [`StoreError::OutOfMemory`] (53200) when the data does not fit in
+    /// memory; [`StoreError::Invalid`] (XX000), which poisons the store
+    /// (§9.2), for a value that names no chain: ask
+    /// [`ValueView::holds_chain`](crate::entry::ValueView::holds_chain)
+    /// first; [`StoreError::Stopped`] once a failure was marked.
+    pub fn read_chain(&self, value: &[u8]) -> Result<Vec<u8>, StoreError> {
+        self.entry()
+            .and_then(|()| match chain::of(value)? {
+                Some(chain) => chain::data(self.pool, chain),
+                None => Err(self.pool.raise_own(StoreError::Invalid(
+                    "read_chain: the entry value names no overflow chain".into(),
+                ))),
+            })
+            .map_err(|e| read::read_error(self.pool, e))
+    }
+
     /// Put one entry into the tree (card A-4a-C, Work 1; S-STORE §9.1 "one
     /// entry insert", §6.2, §6.4): `key` is an entry key (§7.2), `value` an
     /// entry value (§7.3), and `w` the watermark the leaf's page-local prune
@@ -1069,8 +1122,9 @@ impl<'p, H: File, P: Primitives> BTree<'p, H, P> {
     /// seed's `check`, ported): I-TREE's bounds end to end, strictly ascending
     /// keys, every page reachable exactly once, all leaves at one depth, no
     /// null child, every page a Leaf or an Inner page named by its own
-    /// LPID, every entry decodable (§7.2, §7.3) and no depth past the pool's
-    /// height bound (§5.4).
+    /// LPID, every entry decodable (§7.2, §7.3), every overflow chain whole
+    /// and its pages its own (§6.7) and no depth past the pool's height bound
+    /// (§5.4).
     ///
     /// Call it quiescently: it holds one page latch at a time and reads one
     /// page after another, so under concurrency it may see a torn multi-page
@@ -1091,13 +1145,15 @@ impl<'p, H: File, P: Primitives> BTree<'p, H, P> {
         }
     }
 
-    /// The LPIDs of every page reachable from the root, ascending: the walk of
+    /// The LPIDs of every page reachable from the root, the pages of overflow
+    /// chains included (§6.7; card A-5), ascending: the walk of
     /// [`BTree::check`] without its rules. A client read, as [`BTree::get`].
     ///
     /// # Errors
     ///
     /// As [`BTree::get`], and [`StoreError::Corrupt`] for a page that is not
-    /// a tree page or is reachable more than once.
+    /// a tree page or is reachable more than once, for an entry value that
+    /// does not decode, and for a chain that is not whole.
     pub fn pages(&self) -> Result<Vec<u64>, StoreError> {
         self.entry()
             .and_then(|()| check::walk(self.pool, self.root, false))
