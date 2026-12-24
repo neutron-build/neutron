@@ -561,7 +561,8 @@ fn memory_is_refused_for_the_batch_and_not_for_a_row() {
     let refused = Evaluator::new().run(&program, &ones, &small).unwrap_err();
     assert_eq!(
         (refused, account.used()),
-        (ExecError::OutOfMemory { wanted: 4000 }, 0)
+        // The cells and the vector's struct.
+        (ExecError::OutOfMemory { wanted: 4128 }, 0)
     );
     // What the evaluator keeps for the next batch, here a long text, does not stand in the way
     // of one that has more rows.
