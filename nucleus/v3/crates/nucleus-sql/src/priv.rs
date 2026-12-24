@@ -1467,9 +1467,10 @@ enum Below<'a> {
 /// roots in [`push_query_roots`]' order, then the subqueries in its FROM. Those are
 /// entries of the range table and no part of an expression, so a walk that goes from an
 /// expression into its subqueries misses them: every such walk that decides what the
-/// record holds is this one (card C-2w, rework 1). The walks over the whole statement ([`Walk::walk_statement`],
-/// [`Walk::equalities`], [`for_each_query`]) take them from the range table instead.
-/// `enters` says of each query met whether to visit it. By iteration (B6).
+/// record holds is this one (card C-2w, rework 1). The walks over the whole statement
+/// ([`Walk::walk_statement`], [`Walk::equalities`], [`for_each_query`]) take them from
+/// the range table instead. `enters` says of each query met whether to visit it. By
+/// iteration (B6).
 fn for_each_below<'a>(
     table: &'a [Rte],
     start: Below<'a>,
