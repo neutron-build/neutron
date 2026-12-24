@@ -15,7 +15,7 @@ pub mod batch;
 pub mod context;
 pub mod vector;
 
-// functions: card C-4-0c
+pub mod functions;
 
 // programs: card C-4-0d
 
