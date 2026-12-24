@@ -5,12 +5,20 @@ use std::sync::Arc;
 
 use nucleus_exec::batch::{before, bound, is_dense};
 use nucleus_exec::memory::{Account, Capped};
-use nucleus_exec::vector::{ArrayCell, Data, Num, Span};
+use nucleus_exec::vector::{ArrayCell, Data, Form, Num, Span};
 use nucleus_exec::{Batch, ExecError, Kind, MAX_ROWS, Vector};
 
 fn account(cap: usize) -> (Arc<Capped>, Arc<dyn Account>) {
     let capped = Capped::new(cap, None);
     (Arc::clone(&capped), capped)
+}
+
+/// What a vector is charged with beside its cells: its struct.
+fn own() -> usize {
+    let (_, of) = account(1 << 10);
+    let own = Vector::new(Kind::Bool, 0, &of).unwrap().charged();
+    assert!((size_of::<Vector>()..=128).contains(&own), "{own}");
+    own
 }
 
 const KINDS: [Kind; 10] = [
@@ -33,7 +41,7 @@ fn cells_have_the_sizes_the_card_counts_on() {
         let (capped, account) = account(1 << 20);
         let vector = Vector::new(kind, 100, &account).unwrap();
         assert_eq!((vector.kind(), vector.len()), (Some(kind), 100));
-        assert_eq!(capped.used(), 100 * size, "{kind:?}");
+        assert_eq!(capped.used(), 100 * size + own(), "{kind:?}");
         drop(vector);
         assert_eq!(capped.used(), 0, "{kind:?}");
     }
@@ -110,9 +118,10 @@ fn a_heap_is_charged_before_it_grows_and_keeps_its_values() {
         );
     }
     assert_eq!(vector.charged(), capped.used());
-    // The cells and one heap, at most twice what lies in it.
+    // The cells and one heap, at most twice what lies in it, and the struct.
     let bytes: usize = (0..300).map(|row| format!("value {row}").len()).sum();
-    assert!((300 * 8 + bytes..=300 * 8 + 2 * bytes).contains(&capped.used()));
+    let used = capped.used() - own();
+    assert!((300 * 8 + bytes..=300 * 8 + 2 * bytes).contains(&used));
     // A value that does not fit: refused, and the vector is as it was.
     let used = capped.used();
     let refused = vector.set_bytes(0, &vec![b'x'; 1 << 16]).unwrap_err();
@@ -237,7 +246,8 @@ fn an_array_is_copied_with_its_elements() {
         rows.extend(1).unwrap();
         assert_eq!((rows.len(), rows.valid().unwrap().len()), (len, len));
         assert_eq!(capped.used() - others, rows.charged());
-        assert!((len * 5..=len * 10).contains(&rows.charged()), "{len}");
+        let buffers = rows.charged() - own();
+        assert!((len * 5..=len * 10).contains(&buffers), "{len}");
     }
     assert!(rows.is_null(0) && !rows.is_null(998));
     // Refused, whichever of the two buffers does not fit: the rows it had. The double is not
@@ -250,7 +260,7 @@ fn an_array_is_copied_with_its_elements() {
         (9, 1, true),
     ];
     for (cap, more, grows) in sizes {
-        let (capped, of) = account(cap);
+        let (capped, of) = account(own() + cap);
         let mut rows = Vector::new(Kind::Bool, 2, &of).unwrap();
         rows.set_null(1, true).unwrap();
         assert_eq!(rows.extend(more).is_ok(), grows, "{cap} {more}");
@@ -271,13 +281,14 @@ fn a_constant_is_every_rows() {
     let one = one.into_constant().unwrap();
     assert_eq!((one.stride(), one.is_null(5)), (0, false));
     // Made NULL as a whole, whether some of it was or not, in one buffer.
-    let (capped, account) = account(12 * 5);
+    let (capped, account) = account(own() + 12 * 5);
     for first in [false, true] {
         let mut all = Vector::new(Kind::Int4, 12, &account).unwrap();
         all.set_null(3, first).unwrap();
         all.set_all_null().unwrap();
         assert!((0..12).all(|row| all.is_null(row)));
-        assert_eq!((all.charged(), capped.peak()), (60, 60));
+        let whole = own() + 60;
+        assert_eq!((all.charged(), capped.peak()), (whole, whole));
     }
     Batch::new(MAX_ROWS, vec![Arc::new(one)]).unwrap();
     assert!(
@@ -363,4 +374,185 @@ fn a_selection_is_ascending_and_inside_its_batch() {
         (true, false, 3, 0)
     );
     assert_eq!(before(&[1, 3, 5], 3), [1]);
+}
+
+/// Three rows of every form, the last NULL and the second with bytes or elements of its own.
+fn three(form: Form, of: &Arc<dyn Account>) -> Vector {
+    let mut three = Vector::new(form, 3, of).unwrap();
+    match form {
+        Form::Scalar(Kind::Bytes) => three.set_bytes(1, b"digits").unwrap(),
+        Form::Scalar(Kind::Numeric) => {
+            let digits = three.store(b"digits").unwrap();
+            three.cells_mut::<Num>().unwrap()[1] = Num::Big(digits);
+        }
+        Form::Scalar(Kind::Int4) => three.cells_mut::<i32>().unwrap()[1] = 9,
+        Form::Scalar(_) => {}
+        Form::Array(kind) => {
+            let elements = self::three(kind.into(), of);
+            let all = Span { start: 0, len: 3 };
+            three.set_array(1, &elements, all, b"").unwrap();
+        }
+    }
+    three.set_null(2, true).unwrap();
+    three
+}
+
+/// A row for a reader: its cell with what it points to.
+fn seen(vector: &Vector, row: usize) -> String {
+    if vector.is_null(row) {
+        return "NULL".into();
+    }
+    let bytes = |span: Span| String::from_utf8(vector.bytes(span).unwrap().to_vec()).unwrap();
+    match vector.data() {
+        Data::Bytes(cells) => bytes(cells[row]),
+        Data::Numeric(cells) => match cells[row] {
+            Num::Big(span) => bytes(span),
+            other => format!("{other:?}"),
+        },
+        Data::Int4(cells) => cells[row].to_string(),
+        Data::Array(cells, elements) => {
+            let of = cells[row].elements;
+            let all = of.start as usize..(of.start + of.len) as usize;
+            all.map(|at| seen(elements, at) + ",").collect()
+        }
+        _ => "a value".into(),
+    }
+}
+
+/// What an operator keeps is a copy that its own account pays for, whatever becomes of the
+/// batch it came from; and a refusal leaves the rows that were there, with nothing behind them.
+#[test]
+fn rows_that_are_kept_are_charged_to_who_keeps_them() {
+    let forms = KINDS.into_iter().map(Form::Scalar);
+    for form in forms.chain(KINDS.into_iter().map(Form::Array)) {
+        let (statement, of) = account(1 << 16);
+        let (operator, mine) = account(1 << 16);
+        let from = three(form, &of);
+        let wanted = [1, 2, 0, 1].map(|row| seen(&from, row));
+        let mut kept = Vector::new(form, 0, &mine).unwrap();
+        kept.append(&from, [1, 2].into_iter()).unwrap();
+        kept.append(&from, [0, 1].into_iter()).unwrap();
+        drop(from);
+        assert_eq!(statement.used(), 0);
+        assert_eq!((kept.form(), kept.len()), (form, 4));
+        assert_eq!([0, 1, 2, 3].map(|row| seen(&kept, row)), wanted, "{form:?}");
+        assert_eq!(kept.charged(), operator.used());
+        // One row more or less than the vector: refused, and it is what it was.
+        let (from, before) = (three(form, &of), kept.charged());
+        assert!(kept.append(&from, [0, 3].into_iter()).is_err(), "{form:?}");
+        assert_eq!((kept.len(), seen(&kept, 3)), (4, wanted[3].clone()));
+        let other = if form == Kind::Bool.into() {
+            Kind::Int2
+        } else {
+            Kind::Bool
+        };
+        for null in [false, true] {
+            let mut other = Vector::new(other, 1, &of).unwrap();
+            other.set_null(0, null).unwrap();
+            assert!(kept.append(&other, [0].into_iter()).is_err(), "{form:?}");
+            assert!(kept.copy(0, &other, 0).is_err(), "{form:?}");
+        }
+        assert!(kept.copy(0, &from, 3).is_err() && kept.copy(4, &from, 0).is_err());
+        assert_eq!([0, 1, 2, 3].map(|row| seen(&kept, row)), wanted, "{form:?}");
+        // Refused at each of its charges in turn.
+        let mut refused = 0;
+        for cap in before..before + 2000 {
+            let (small, mine) = account(cap);
+            let mut kept = Vector::new(form, 0, &mine).unwrap();
+            kept.append(&from, [1, 2].into_iter()).unwrap();
+            let rows = [1, 0, 2].into_iter().cycle().take(90);
+            let rows: Vec<usize> = rows.collect();
+            let done = kept.append(&from, rows.iter().copied());
+            let len = if done.is_ok() { 92 } else { 2 };
+            refused += usize::from(done.is_err());
+            assert_eq!((kept.len(), kept.charged()), (len, small.used()));
+            assert_eq!([0, 1].map(|row| seen(&kept, row)), wanted[..2]);
+        }
+        assert!(refused > 0, "{form:?}");
+    }
+    // Every row of a constant is its one.
+    for form in KINDS
+        .map(Form::Scalar)
+        .into_iter()
+        .chain(KINDS.map(Form::Array))
+    {
+        let (_, of) = account(1 << 16);
+        let (from, mut one) = (three(form, &of), Vector::new(form, 0, &of).unwrap());
+        one.append(&from, [1].into_iter()).unwrap();
+        let one = one.into_constant().unwrap();
+        let mut kept = Vector::new(form, 0, &of).unwrap();
+        kept.append(&one, 5..8).unwrap();
+        let rows = [0, 1, 2].map(|row| seen(&kept, row));
+        assert_eq!(rows, [1; 3].map(|row| seen(&from, row)), "{form:?}");
+    }
+}
+
+#[test]
+fn a_vector_of_arrays_is_made_and_used_again_by_its_form() {
+    let (capped, of) = account(1 << 20);
+    let mut arrays = three(Form::Array(Kind::Bytes), &of);
+    let before = arrays.charged();
+    for other in [Form::Array(Kind::Int4), Kind::Bytes.into()] {
+        assert!(!arrays.reuse(other, 3));
+    }
+    assert_eq!(seen(&arrays, 1), ",digits,NULL,");
+    assert!(arrays.reuse(Form::Array(Kind::Bytes), 3));
+    let Data::Array(_, elements) = arrays.data() else {
+        panic!("no array")
+    };
+    assert_eq!((elements.len(), arrays.is_null(2)), (0, false));
+    assert!(capped.used() == arrays.charged() && arrays.charged() < before);
+    // Elements that take much memory are not kept.
+    let mut long = Vector::new(Kind::Bytes, 1, &of).unwrap();
+    long.set_bytes(0, &[b'x'; 70_000]).unwrap();
+    let all = Span { start: 0, len: 1 };
+    arrays.set_array(0, &long, all, b"").unwrap();
+    assert!(!arrays.reuse(Form::Array(Kind::Bytes), 3));
+    // What is no array is not written as one, nor charged for it.
+    let used = capped.used();
+    assert!(long.set_array(0, &arrays, all, b"shape").is_err());
+    assert_eq!(capped.used(), used);
+}
+
+#[test]
+fn a_value_is_written_piece_by_piece() {
+    use std::fmt::Write;
+    let (capped, of) = account(own() + 2 * 8 + 1 + 40);
+    let mut vector = Vector::new(Kind::Bytes, 2, &of).unwrap();
+    let mut out = vector.writer();
+    out.push(b"ab").unwrap();
+    write!(out, "{}-é", 7).unwrap();
+    assert_eq!(out.written(), "ab7-é".as_bytes());
+    out.finish(1).unwrap();
+    // One given up leaves nothing.
+    vector.writer().push(b"gone").unwrap();
+    let mut out = vector.writer();
+    out.push(b"c").unwrap();
+    let span = out.span().unwrap();
+    assert_eq!(span, Span { start: 6, len: 1 });
+    vector.writer().finish(0).unwrap();
+    assert_eq!(
+        (vector.get_text(0), vector.get_text(1)),
+        (Ok(""), Ok("ab7-é"))
+    );
+    // Refused in the middle: `write!` cannot say why, the end of it does.
+    let mut out = vector.writer();
+    assert!(write!(out, "{:>90}", 1).is_err());
+    let refused = out.finish(0).unwrap_err();
+    assert_eq!(refused.parts().sqlstate, "53200");
+    assert_eq!(vector.get_text(0), Ok(""));
+    let mut one = vector.writer();
+    one.push(b"d").unwrap();
+    assert_eq!(one.span().unwrap(), Span { start: 7, len: 1 });
+    assert_eq!(vector.charged(), capped.used());
+    // Of another form, or a row it has not: no value and no bytes that somebody sees.
+    let mut out = vector.writer();
+    out.push(b"\xff").unwrap();
+    assert!(out.finish(2).is_err());
+    let mut raw = vector.writer();
+    raw.push(b"\xff").unwrap();
+    raw.finish(0).unwrap();
+    assert!(vector.get_text(0).is_err() && vector.get_bytes(0).is_ok());
+    let mut ints = Vector::new(Kind::Int4, 1, &account(1 << 10).1).unwrap();
+    assert!(ints.writer().finish(0).is_err());
 }

@@ -8,8 +8,8 @@
 //! - **V2** — the cell under a NULL, and the cell of a row outside the selection, hold a
 //!   value of the type and no meaning. No function may raise for one or read it as data.
 //! - **V3** — a span lies inside the heap of its own vector. A heap only grows.
-//! - **V4** — every buffer was charged before it was allocated, capacity included
-//!   ([`crate::memory`]).
+//! - **V4** — every buffer was charged before it was allocated, capacity included, and the
+//!   vector's own struct with them ([`crate::memory`]).
 //! - **V5** — a finite numeric whose digits fit an `i64` and whose scale fits a `u16` is
 //!   [`Num::Small`], so that one value with one display scale has one cell form.
 //!
@@ -19,7 +19,7 @@
 use std::sync::Arc;
 
 use crate::error::ExecError;
-use crate::memory::{Account, Reservation};
+use crate::memory::{Account, Reservation, filled, room};
 
 /// Where a variable-length value lies in its vector's heap.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -124,6 +124,21 @@ impl Kind {
     }
 }
 
+/// The physical form of a type or of an array type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Form {
+    /// A scalar type's.
+    Scalar(Kind),
+    /// An array's, with elements of this one.
+    Array(Kind),
+}
+
+impl From<Kind> for Form {
+    fn from(kind: Kind) -> Form {
+        Form::Scalar(kind)
+    }
+}
+
 /// The cells of a vector.
 #[derive(Debug)]
 pub enum Data {
@@ -204,45 +219,45 @@ pub struct Vector {
     memory: Reservation,
 }
 
-/// `len` default cells, charged first.
-fn cells<T: Copy + Default>(memory: &mut Reservation, len: usize) -> Result<Vec<T>, ExecError> {
-    memory.grow(len.saturating_mul(size_of::<T>()))?;
-    Ok(vec![T::default(); len])
-}
-
-/// Give `cells` the room for `len` of them, twice what it had when the account has that. The
-/// new buffer is charged while the old one is still held, as both exist during the move.
-fn room<T: Copy>(
-    cells: &mut Vec<T>,
-    len: usize,
-    memory: &mut Reservation,
-) -> Result<(), ExecError> {
-    let old = cells.capacity();
-    if len > old {
-        let bytes = |capacity: usize| capacity.saturating_mul(size_of::<T>());
-        let mut capacity = len.max(old.saturating_mul(2));
-        if memory.grow(bytes(capacity)).is_err() {
-            capacity = len;
-            memory.grow(bytes(capacity))?;
-        }
-        let mut grown = Vec::with_capacity(capacity);
-        grown.extend_from_slice(cells);
-        *cells = grown;
-        memory.shrink(bytes(old));
-    }
-    Ok(())
-}
+/// What a vector is charged with beside its buffers: its struct, and the two counts of the
+/// `Arc` that a batch holds it by.
+const OWN: usize = size_of::<Vector>() + 2 * size_of::<usize>();
 
 /// The largest heap that [`Vector::reuse`] keeps, so that one long value does not hold its
 /// memory for the rest of a statement.
 const KEPT_HEAP: usize = 1 << 16;
 
-const WRONG_FORM: ExecError = ExecError::Internal("a vector of another type");
-const NO_ROW: ExecError = ExecError::Internal("a row outside its vector");
+// Functions, not constants for `ok_or`: that would make and drop an error for every call
+// that succeeds, which took `get_bytes` four times as long.
+#[cold]
+fn wrong_form() -> ExecError {
+    ExecError::Internal("a vector of another type")
+}
+
+#[cold]
+fn no_row() -> ExecError {
+    ExecError::Internal("a row outside its vector")
+}
+
+#[cold]
+fn full(wanted: usize) -> ExecError {
+    ExecError::OutOfMemory { wanted }
+}
 
 impl Vector {
     /// A vector of `len` rows, none NULL, their cells the type's default.
-    pub fn new(kind: Kind, len: usize, account: &Arc<dyn Account>) -> Result<Vector, ExecError> {
+    pub fn new(
+        form: impl Into<Form>,
+        len: usize,
+        account: &Arc<dyn Account>,
+    ) -> Result<Vector, ExecError> {
+        fn cells<T: Copy + Default>(m: &mut Reservation, len: usize) -> Result<Vec<T>, ExecError> {
+            filled(T::default(), len, OWN, m)
+        }
+        let kind = match form.into() {
+            Form::Scalar(kind) => kind,
+            Form::Array(element) => return Vector::arrays(element, len, account),
+        };
         let mut memory = Reservation::new(account);
         let m = &mut memory;
         let data = match kind {
@@ -267,7 +282,7 @@ impl Vector {
         account: &Arc<dyn Account>,
     ) -> Result<Vector, ExecError> {
         let mut memory = Reservation::new(account);
-        let arrays = cells(&mut memory, len)?;
+        let arrays = filled(ArrayCell::default(), len, OWN, &mut memory)?;
         let elements = Box::new(Vector::new(element, 0, account)?);
         Ok(Vector::of(Data::Array(arrays, elements), memory))
     }
@@ -282,9 +297,9 @@ impl Vector {
         }
     }
 
-    /// This vector again as a new one of `len` rows, when it is of `kind` and has the room;
+    /// This vector again as a new one of `len` rows, when it is of `form` and has the room;
     /// `false`, and nothing changed, when not. No cell of the old content stays (V2, V3).
-    pub fn reuse(&mut self, kind: Kind, len: usize) -> bool {
+    pub fn reuse(&mut self, form: impl Into<Form>, len: usize) -> bool {
         fn again<T: Copy + Default>(cells: &mut Vec<T>, len: usize) -> bool {
             let room = cells.capacity() >= len;
             if room {
@@ -294,9 +309,14 @@ impl Vector {
             room
         }
         let room = self.heap.capacity() <= KEPT_HEAP
-            && self.kind() == Some(kind)
+            && self.form() == form.into()
+            && self.elements_mut().is_none_or(|e| e.charged() <= KEPT_HEAP)
             && each!(&mut self.data, cells => again(cells, len));
         if room {
+            if let Some(elements) = self.elements_mut() {
+                // The elements of the arrays that were here go with them.
+                elements.truncate(0);
+            }
             if let Some(valid) = self.valid.take() {
                 self.memory.shrink(valid.capacity());
             }
@@ -309,7 +329,7 @@ impl Vector {
     /// This vector of one row as the value of every row of any batch.
     pub fn into_constant(mut self) -> Result<Vector, ExecError> {
         if self.len() != 1 {
-            return Err(NO_ROW);
+            return Err(no_row());
         }
         self.constant = true;
         Ok(self)
@@ -342,12 +362,12 @@ impl Vector {
 
     /// The cells as `T`, indexed by a row number times [`Vector::stride`].
     pub fn cells<T: Cell>(&self) -> Result<&[T], ExecError> {
-        T::cells(&self.data).ok_or(WRONG_FORM)
+        T::cells(&self.data).ok_or_else(wrong_form)
     }
 
     /// The cells as `T`, to write.
     pub fn cells_mut<T: Cell>(&mut self) -> Result<&mut [T], ExecError> {
-        T::cells_mut(&mut self.data).ok_or(WRONG_FORM)
+        T::cells_mut(&mut self.data).ok_or_else(wrong_form)
     }
 
     /// Which cells are not NULL, by cell; `None` when no cell is NULL.
@@ -365,24 +385,37 @@ impl Vector {
 
     /// Make the row's value NULL, or not.
     pub fn set_null(&mut self, row: usize, null: bool) -> Result<(), ExecError> {
-        if self.valid.is_none() {
-            if !null {
-                return Ok(());
-            }
-            self.memory.grow(self.len())?;
-            self.valid = Some(vec![true; self.len()]);
+        if self.valid.is_none() && null {
+            self.valid = Some(filled(true, self.len(), 0, &mut self.memory)?);
         }
-        let valid = self.valid.as_mut().and_then(|valid| valid.get_mut(row));
-        *valid.ok_or(NO_ROW)? = !null;
+        if self.valid.is_none() && row >= self.len() {
+            return Err(no_row());
+        }
+        self.mark(row, null)
+    }
+
+    /// [`Vector::set_null`] of a row that is known to be there, with a value now.
+    #[inline]
+    fn has_value(&mut self, row: usize) -> Result<(), ExecError> {
+        if self.valid.is_none() {
+            return Ok(());
+        }
+        self.mark(row, false)
+    }
+
+    fn mark(&mut self, row: usize, null: bool) -> Result<(), ExecError> {
+        if let Some(valid) = &mut self.valid {
+            *valid.get_mut(row).ok_or_else(no_row)? = !null;
+        }
         Ok(())
     }
 
     /// Make every row before `end` NULL where one of `args` is.
     pub fn set_nulls_of(&mut self, args: &[Arc<Vector>], end: usize) -> Result<(), ExecError> {
-        if self.valid.is_none() {
-            self.memory.grow(self.len())?;
-        }
-        let mut valid = self.valid.take().unwrap_or_else(|| vec![true; self.len()]);
+        let mut valid = match self.valid.take() {
+            Some(valid) => valid,
+            None => filled(true, self.len(), 0, &mut self.memory)?,
+        };
         for (arg, theirs) in args.iter().filter_map(|arg| Some((arg, arg.valid()?))) {
             if arg.is_constant() {
                 if !theirs[0] {
@@ -402,7 +435,15 @@ impl Vector {
 
     /// The form of its cells, when it is not an array type's.
     pub fn kind(&self) -> Option<Kind> {
-        Some(match &self.data {
+        match self.form() {
+            Form::Scalar(kind) => Some(kind),
+            Form::Array(_) => None,
+        }
+    }
+
+    /// The form of its cells.
+    pub fn form(&self) -> Form {
+        Form::Scalar(match &self.data {
             Data::Bool(_) => Kind::Bool,
             Data::Int2(_) => Kind::Int2,
             Data::Int4(_) => Kind::Int4,
@@ -413,7 +454,10 @@ impl Vector {
             Data::Interval(_) => Kind::Interval,
             Data::Uuid(_) => Kind::Uuid,
             Data::Bytes(_) => Kind::Bytes,
-            Data::Array(..) => return None,
+            Data::Array(_, elements) => {
+                // The elements of an array are never arrays: no other call makes them.
+                return Form::Array(elements.kind().unwrap_or(Kind::Bytes));
+            }
         })
     }
 
@@ -423,50 +467,86 @@ impl Vector {
             valid.fill(false);
             return Ok(());
         }
-        self.memory.grow(self.len())?;
-        self.valid = Some(vec![false; self.len()]);
+        self.valid = Some(filled(false, self.len(), 0, &mut self.memory)?);
         Ok(())
     }
 
     /// The bytes of a span of this vector.
+    #[inline]
     pub fn bytes(&self, span: Span) -> Result<&[u8], ExecError> {
-        let from = self.heap.get(span.start as usize..).ok_or(NO_ROW)?;
-        from.get(..span.len as usize).ok_or(NO_ROW)
+        let start = span.start as usize;
+        // Checked: on wasm32 the sum of two u32 may not fit.
+        let end = start.checked_add(span.len as usize);
+        end.and_then(|end| self.heap.get(start..end))
+            .ok_or_else(no_row)
     }
 
     /// Put bytes in the heap and give their span.
     pub fn store(&mut self, bytes: &[u8]) -> Result<Span, ExecError> {
-        let (start, end) = (self.heap.len(), self.heap.len().saturating_add(bytes.len()));
-        let full = ExecError::OutOfMemory {
-            wanted: bytes.len(),
-        };
-        let span = Span {
-            start: u32::try_from(start).map_err(|_| full.clone())?,
-            len: u32::try_from(bytes.len()).map_err(|_| full.clone())?,
-        };
-        u32::try_from(end).map_err(|_| full)?;
+        let start = self.heap.len();
+        self.put(bytes)?;
+        self.since(start)
+    }
+
+    /// Add bytes to the heap, which stays within what a [`Span`] can name.
+    #[inline]
+    fn put(&mut self, bytes: &[u8]) -> Result<(), ExecError> {
+        let end = self.heap.len().saturating_add(bytes.len());
+        if u32::try_from(end).is_err() {
+            return Err(full(bytes.len()));
+        }
         room(&mut self.heap, end, &mut self.memory)?;
         self.heap.extend_from_slice(bytes);
-        Ok(span)
+        Ok(())
+    }
+
+    /// The span from `start` to the heap's end.
+    #[inline]
+    fn since(&self, start: usize) -> Result<Span, ExecError> {
+        let len = self.heap.len() - start;
+        match (u32::try_from(start), u32::try_from(len)) {
+            (Ok(start), Ok(len)) => Ok(Span { start, len }),
+            _ => Err(full(len)),
+        }
+    }
+
+    /// Begin a value that is written piece by piece, straight into the heap.
+    pub fn writer(&mut self) -> Writer<'_> {
+        Writer {
+            start: self.heap.len(),
+            vector: self,
+            refused: None,
+            finished: false,
+        }
     }
 
     /// Write a [`Kind::Bytes`] value.
     pub fn set_bytes(&mut self, row: usize, bytes: &[u8]) -> Result<(), ExecError> {
         if !matches!(self.data, Data::Bytes(_)) {
-            return Err(WRONG_FORM);
+            return Err(wrong_form());
         }
         let span = self.store(bytes)?;
-        *self.cells_mut::<Span>()?.get_mut(row).ok_or(NO_ROW)? = span;
-        self.set_null(row, false)
+        self.set_span(row, span)
+    }
+
+    #[inline]
+    fn set_span(&mut self, row: usize, span: Span) -> Result<(), ExecError> {
+        *self.cells_mut::<Span>()?.get_mut(row).ok_or_else(no_row)? = span;
+        self.has_value(row)
     }
 
     /// The bytes of a [`Kind::Bytes`] value, whatever its NULL says.
+    #[inline]
     pub fn get_bytes(&self, row: usize) -> Result<&[u8], ExecError> {
-        let span = self
-            .cells::<Span>()?
-            .get(row * self.stride())
-            .ok_or(NO_ROW)?;
+        let cells = self.cells::<Span>()?;
+        let span = cells.get(row * self.stride()).ok_or_else(no_row)?;
         self.bytes(*span)
+    }
+
+    /// [`Vector::get_bytes`] of a text.
+    pub fn get_text(&self, row: usize) -> Result<&str, ExecError> {
+        std::str::from_utf8(self.get_bytes(row)?)
+            .map_err(|_| ExecError::Internal("a text that is not UTF-8"))
     }
 
     /// Add `more` rows at the end, none NULL. When it is refused the vector has the rows it had.
@@ -474,8 +554,7 @@ impl Vector {
         fn fill<T: Copy + Default>(cells: &mut Vec<T>, len: usize) {
             cells.resize(len, T::default());
         }
-        let full = ExecError::OutOfMemory { wanted: more };
-        let len = self.len().checked_add(more).ok_or(full)?;
+        let len = self.len().checked_add(more).ok_or_else(|| full(more))?;
         let memory = &mut self.memory;
         each!(&mut self.data, cells => room(cells, len, memory))?;
         if let Some(valid) = &mut self.valid {
@@ -486,14 +565,93 @@ impl Vector {
         Ok(())
     }
 
+    /// Drop the rows from `len` on. The buffers stay, and their charge.
+    fn truncate(&mut self, len: usize) {
+        each!(&mut self.data, cells => cells.truncate(len));
+        if let Some(valid) = &mut self.valid {
+            valid.truncate(len);
+        }
+        if len == 0 {
+            // No cell is left that points into it.
+            self.heap.clear();
+        }
+    }
+
+    /// Add these rows of `from`, NULLs included, at the end: how an operator copies what it
+    /// keeps into a vector of its own account. When it is refused the vector has the rows it
+    /// had.
+    pub fn append<R>(&mut self, from: &Vector, rows: R) -> Result<(), ExecError>
+    where
+        R: ExactSizeIterator<Item = usize> + Clone,
+    {
+        fn pick<T: Copy>(
+            to: &mut [T],
+            of: &[T],
+            rows: impl Iterator<Item = usize>,
+        ) -> Result<(), ExecError> {
+            for (to, at) in to.iter_mut().zip(rows) {
+                *to = *of.get(at).ok_or_else(no_row)?;
+            }
+            Ok(())
+        }
+        let (first, step) = (self.len(), from.stride());
+        let (bytes, elements) = (self.heap.len(), self.elements_mut().map(|e| e.len()));
+        self.extend(rows.len())?;
+        let cells = rows.clone().map(|row| row * step);
+        let done = match (&mut self.data, &from.data) {
+            (Data::Bool(to), Data::Bool(of)) => pick(&mut to[first..], of, cells),
+            (Data::Int2(to), Data::Int2(of)) => pick(&mut to[first..], of, cells),
+            (Data::Int4(to), Data::Int4(of)) => pick(&mut to[first..], of, cells),
+            (Data::Int8(to), Data::Int8(of)) => pick(&mut to[first..], of, cells),
+            (Data::Float4(to), Data::Float4(of)) => pick(&mut to[first..], of, cells),
+            (Data::Float8(to), Data::Float8(of)) => pick(&mut to[first..], of, cells),
+            (Data::Interval(to), Data::Interval(of)) => pick(&mut to[first..], of, cells),
+            (Data::Uuid(to), Data::Uuid(of)) => pick(&mut to[first..], of, cells),
+            // What has bytes or elements of its own, value by value, its NULL with it.
+            _ => {
+                let mut rows = rows.clone().zip(first..);
+                rows.try_for_each(|(row, to)| self.copy(to, from, row))
+            }
+        };
+        let done = done.and_then(|()| {
+            if from.valid.is_none() {
+                return Ok(());
+            }
+            let mut nulls = rows.zip(first..).filter(|(row, _)| from.is_null(*row));
+            nulls.try_for_each(|(_, to)| self.set_null(to, true))
+        });
+        if done.is_err() {
+            self.truncate(first);
+            self.heap.truncate(bytes);
+            if let (Some(mine), Some(len)) = (self.elements_mut(), elements) {
+                mine.truncate(len);
+            }
+        }
+        done
+    }
+
+    fn elements_mut(&mut self) -> Option<&mut Vector> {
+        match &mut self.data {
+            Data::Array(_, elements) => Some(elements),
+            _ => None,
+        }
+    }
+
     /// Copy one value of `from`, NULL included, into `row`.
     pub fn copy(&mut self, row: usize, from: &Vector, from_row: usize) -> Result<(), ExecError> {
+        let at = from_row * from.stride();
         if from.is_null(from_row) {
+            // A row that is not there, or a value of another type, is no NULL.
+            if at >= from.len() {
+                return Err(no_row());
+            }
+            if self.form() != from.form() {
+                return Err(wrong_form());
+            }
             return self.set_null(row, true);
         }
-        let at = from_row * from.stride();
         fn put<T: Copy>(to: &mut [T], row: usize, from: &[T], at: usize) -> Result<(), ExecError> {
-            *to.get_mut(row).ok_or(NO_ROW)? = *from.get(at).ok_or(NO_ROW)?;
+            *to.get_mut(row).ok_or_else(no_row)? = *from.get(at).ok_or_else(no_row)?;
             Ok(())
         }
         match (&mut self.data, &from.data) {
@@ -509,20 +667,20 @@ impl Vector {
                 return self.set_bytes(row, from.get_bytes(from_row)?);
             }
             (Data::Numeric(_), Data::Numeric(of)) => {
-                let cell = match *of.get(at).ok_or(NO_ROW)? {
+                let cell = match *of.get(at).ok_or_else(no_row)? {
                     Num::Big(span) => Num::Big(self.store(from.bytes(span)?)?),
                     other => other,
                 };
-                *self.cells_mut::<Num>()?.get_mut(row).ok_or(NO_ROW)? = cell;
+                *self.cells_mut::<Num>()?.get_mut(row).ok_or_else(no_row)? = cell;
             }
             (Data::Array(_, _), Data::Array(of, elements)) => {
-                let cell = *of.get(at).ok_or(NO_ROW)?;
+                let cell = *of.get(at).ok_or_else(no_row)?;
                 let shape = from.bytes(cell.shape)?;
                 return self.set_array(row, elements, cell.elements, shape);
             }
-            _ => return Err(WRONG_FORM),
+            _ => return Err(wrong_form()),
         }
-        self.set_null(row, false)
+        self.has_value(row)
     }
 
     /// Write an array: the elements at `of` in `elements`, and its shape's bytes
@@ -534,24 +692,23 @@ impl Vector {
         of: Span,
         shape: &[u8],
     ) -> Result<(), ExecError> {
+        if !matches!(self.data, Data::Array(..)) {
+            return Err(wrong_form());
+        }
         let shape = self.store(shape)?;
         let Data::Array(arrays, mine) = &mut self.data else {
-            return Err(WRONG_FORM);
+            return Err(wrong_form());
         };
-        let first = mine.len();
+        let cell = arrays.get_mut(row).ok_or_else(no_row)?;
         // As a heap's bytes: the elements of all the arrays are counted by a u32.
-        let full = |_| ExecError::OutOfMemory {
-            wanted: of.len as usize,
-        };
-        let start = u32::try_from(first).map_err(full)?;
-        u32::try_from(first.saturating_add(of.len as usize)).map_err(full)?;
-        mine.extend(of.len as usize)?;
-        for n in 0..of.len as usize {
-            mine.copy(first + n, elements, of.start as usize + n)?;
-        }
+        let (first, len) = (mine.len(), of.len as usize);
+        let start = u32::try_from(first).map_err(|_| full(len))?;
+        u32::try_from(first.saturating_add(len)).map_err(|_| full(len))?;
+        let from = of.start as usize;
+        mine.append(elements, from..from.saturating_add(len))?;
         let elements = Span { start, len: of.len };
-        *arrays.get_mut(row).ok_or(NO_ROW)? = ArrayCell { elements, shape };
-        self.set_null(row, false)
+        *cell = ArrayCell { elements, shape };
+        self.has_value(row)
     }
 
     /// The bytes it has charged, its elements' included.
@@ -561,5 +718,69 @@ impl Vector {
                 Data::Array(_, elements) => elements.charged(),
                 _ => 0,
             }
+    }
+}
+
+/// A variable-length value while it is written: digits, an array's text, a text put together
+/// from many. Its pieces go into the vector's heap at once, so nothing is held twice and
+/// nothing uncharged. Dropped before it is finished, it leaves nothing behind.
+///
+/// It takes `write!` too, which cannot say why it failed: [`Writer::finish`] and
+/// [`Writer::span`] then give the refusal.
+#[derive(Debug)]
+pub struct Writer<'v> {
+    vector: &'v mut Vector,
+    start: usize,
+    refused: Option<ExecError>,
+    finished: bool,
+}
+
+impl Writer<'_> {
+    /// Add a piece.
+    #[inline]
+    pub fn push(&mut self, piece: &[u8]) -> Result<(), ExecError> {
+        self.vector.put(piece)
+    }
+
+    /// What is written so far.
+    pub fn written(&self) -> &[u8] {
+        &self.vector.heap[self.start..]
+    }
+
+    /// End the value and give its span, for a cell that holds one, as [`Num::Big`].
+    pub fn span(mut self) -> Result<Span, ExecError> {
+        self.end()
+    }
+
+    /// End the value: it is the row's of a [`Kind::Bytes`] vector.
+    pub fn finish(mut self, row: usize) -> Result<(), ExecError> {
+        let span = self.end()?;
+        self.vector.set_span(row, span)
+    }
+
+    fn end(&mut self) -> Result<Span, ExecError> {
+        if let Some(refused) = self.refused.take() {
+            return Err(refused);
+        }
+        let span = self.vector.since(self.start)?;
+        self.finished = true;
+        Ok(span)
+    }
+}
+
+impl std::fmt::Write for Writer<'_> {
+    fn write_str(&mut self, piece: &str) -> std::fmt::Result {
+        self.push(piece.as_bytes()).map_err(|refused| {
+            self.refused = Some(refused);
+            std::fmt::Error
+        })
+    }
+}
+
+impl Drop for Writer<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.vector.heap.truncate(self.start);
+        }
     }
 }

@@ -3,8 +3,8 @@
 
 use std::sync::Arc;
 
-use nucleus_exec::ExecError;
-use nucleus_exec::memory::{Account, Capped, Reservation};
+use nucleus_exec::memory::{Account, Capped, List, Reservation};
+use nucleus_exec::{ExecError, Kind, Vector};
 
 #[test]
 fn a_refused_charge_changes_nothing_at_any_level() {
@@ -134,4 +134,75 @@ fn an_error_has_the_words_of_postgres() {
         row("0A000", "not supported yet: ANY and ALL", None)
     );
     assert_eq!(parts(ExecError::Internal("x")).0, "XX000");
+}
+
+fn account(cap: usize) -> (Arc<Capped>, Arc<dyn Account>) {
+    let capped = Capped::new(cap, None);
+    (Arc::clone(&capped), capped)
+}
+
+#[test]
+fn a_list_is_charged_for_the_room_it_has() {
+    let (capped, of) = account(1000);
+    let mut list = List::new(&of);
+    assert_eq!((list.pop(), capped.used()), (None, 0));
+    // 8 bytes each: doubled while the old buffer is there too, then only as many as it must.
+    let mut given = 0;
+    while list.push(given).is_ok() {
+        given += 1;
+        let used = capped.used();
+        assert!((list.len() * 8..=list.len() * 16).contains(&used));
+        assert_eq!(used, list.charged());
+    }
+    // From 64 to 65 both buffers would be 1,032 bytes.
+    assert_eq!((given, list.len()), (64_u64, 64));
+    assert!(list.iter().copied().eq(0..64));
+    assert_eq!(list.room(1), Err(ExecError::OutOfMemory { wanted: 520 }));
+    let used = capped.used();
+    list.truncate(1);
+    assert_eq!((&list[..], capped.used()), (&[0][..], used));
+    list.room(63).unwrap();
+    list[0] = 7;
+    assert_eq!((list.pop(), capped.used()), (Some(7), used));
+    drop(list);
+    assert_eq!(capped.used(), 0);
+    let mut some = List::of([1_u16, 2, 3], &of).unwrap();
+    assert_eq!((&some[..], capped.used()), (&[1, 2, 3][..], 6));
+    some.retain(|item| *item != 2);
+    assert_eq!((&some[..], capped.used()), (&[1, 3][..], 6));
+    assert!(List::of([0_u8; 995], &of).is_err());
+    assert_eq!(capped.used(), 6);
+    // Shared, it pays for what it is shared by, until the last holder is gone.
+    let one = some.share().unwrap();
+    let other = Arc::clone(&one);
+    let whole = 6 + size_of::<List<u16>>() + 2 * size_of::<usize>();
+    assert_eq!((one.charged(), capped.used()), (whole, whole));
+    drop(one);
+    assert_eq!((&other[..], capped.used()), (&[1, 3][..], whole));
+    drop(other);
+    assert_eq!(capped.used(), 0);
+}
+
+/// The account grants it and the machine has it not: 53200 with nothing kept, and no abort.
+#[test]
+fn what_the_allocator_refuses_is_out_of_memory() {
+    let (capped, of) = account(usize::MAX);
+    let refused = |error: ExecError| {
+        assert_eq!(error.parts().sqlstate, "53200");
+        capped.used()
+    };
+    // More than an allocation may have, and more than any machine has.
+    let sizes = [usize::MAX / 2, usize::MAX / 4, usize::MAX / 32];
+    for bytes in sizes {
+        let error = Vector::new(Kind::Uuid, bytes / 16, &of).unwrap_err();
+        assert_eq!(refused(error), 0);
+        let mut one = Vector::new(Kind::Bytes, 1, &of).unwrap();
+        one.set_null(0, true).unwrap();
+        one.set_bytes(0, b"kept").unwrap();
+        let before = capped.used();
+        assert_eq!(refused(one.extend(bytes / 8).unwrap_err()), before);
+        assert_eq!((one.len(), one.get_bytes(0).unwrap()), (1, &b"kept"[..]));
+        let mut list: List<u64> = List::new(&of);
+        assert_eq!(refused(list.room(bytes / 8).unwrap_err()), before);
+    }
 }
