@@ -2749,10 +2749,10 @@ fn t_priv_check() {
         Case {
             before: VARCHAR_REVOKED,
             ..case(
-                "O-8: SELECT ARRAY[v, NULL]::varchar(3)[] FROM tv",
+                "SELECT ARRAY[v, NULL]::varchar(3)[] FROM tv",
                 "r2",
                 "SELECT ARRAY[v, NULL]::varchar(3)[] FROM tv",
-                Outcome::Denied("function", "varchar"),
+                Outcome::Runs,
             )
         },
         // Card C-2f, follow-up C-2e-F2 (verdict C-2e's S3; PG 17.11, the C-2e
@@ -4351,24 +4351,24 @@ fn t_priv_check() {
                 denied("function", "varchar"),
             )
         },
-        // §8 O-8: a strict call over a NULL constant, which 17.11's planner
-        // folds away unchecked (card C-2f's sweep).
+        // An element of an `ARRAY[…]` under a cast is cast alone, so a NULL and one of
+        // the typmod take no length coercion, as on 17.11 (card C-2u, D-7).
         Case {
             before: VARCHAR_REVOKED,
             ..case(
-                "O-8 ARRAY[NULL]::varchar(2)[] (17.11 runs)",
+                "ARRAY[NULL]::varchar(2)[]",
                 "r2",
                 "SELECT ARRAY[NULL]::varchar(2)[]",
-                denied("function", "varchar"),
+                Outcome::Runs,
             )
         },
         Case {
             before: VARCHAR_REVOKED,
             ..case(
-                "O-8 ARRAY[v, NULL::varchar]::varchar(3)[] (17.11 runs)",
+                "ARRAY[v, NULL::varchar]::varchar(3)[]",
                 "r2",
                 "SELECT ARRAY[v, NULL::varchar]::varchar(3)[] FROM tv",
-                denied("function", "varchar"),
+                Outcome::Runs,
             )
         },
         // F1's pairs that 17.11's plan neither hashes nor makes unique (§8

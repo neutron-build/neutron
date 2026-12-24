@@ -488,6 +488,17 @@ fn t_bind_types() {
         },
         /// An array constructor.
         Array,
+        /// An array-to-array cast that holds its elements' length coercion (card C-2u,
+        /// rework 2): the element cast's function's id, 0 for none, the length function's
+        /// id and its `explicit` flag.
+        Elements {
+            /// The element cast's function's id, 0 for none.
+            cast: u64,
+            /// The length function's id.
+            length: u64,
+            /// The length function's `explicit` flag.
+            explicit: bool,
+        },
         /// An I/O cast, with no function (card C-2f: `x::T[]`, follow-up
         /// C-2e-F4).
         Io,
@@ -498,12 +509,9 @@ fn t_bind_types() {
     for (sql, first, typmod, argument) in [
         (
             "SELECT ARRAY[v]::varchar(2)[] FROM tv",
-            First::Length {
-                function: "varchar",
-                explicit: true,
-            },
+            First::Array,
             6,
-            Some((1015, 7)),
+            Some((1043, 6)),
         ),
         (
             "SELECT '{abc}'::varchar(2)[]",
@@ -516,12 +524,9 @@ fn t_bind_types() {
         ),
         (
             "SELECT ARRAY['abc']::varchar(2)[]",
-            First::Length {
-                function: "varchar",
-                explicit: true,
-            },
+            First::Array,
             6,
-            Some((1015, -1)),
+            Some((1043, 6)),
         ),
         (
             "SELECT v::varchar(2)[] FROM tv",
@@ -543,21 +548,15 @@ fn t_bind_types() {
         ),
         (
             "SELECT ARRAY[i]::varchar(2)[] FROM tv",
-            First::Length {
-                function: "varchar",
-                explicit: true,
-            },
+            First::Array,
             6,
-            Some((1015, -1)),
+            Some((1043, 6)),
         ),
         (
             "SELECT ARRAY[n]::numeric(3,1)[] FROM tv",
-            First::Length {
-                function: "numeric",
-                explicit: false,
-            },
+            First::Array,
             196613,
-            Some((1231, 327686)),
+            Some((1700, 196613)),
         ),
         (
             "SELECT '{1.0}'::numeric(3,1)[]",
@@ -570,21 +569,15 @@ fn t_bind_types() {
         ),
         (
             "SELECT ARRAY['1 day 01:02:03.456'::interval]::interval(1)[]",
-            First::Length {
-                function: "interval",
-                explicit: false,
-            },
+            First::Array,
             2147418113,
-            Some((1187, -1)),
+            Some((1186, 2147418113)),
         ),
         (
             "SELECT ARRAY['2020-01-01 01:02:03.456'::timestamp]::timestamp(0)[]",
-            First::Length {
-                function: "timestamp",
-                explicit: false,
-            },
+            First::Array,
             0,
-            Some((1115, -1)),
+            Some((1114, 0)),
         ),
         (
             "SELECT ARRAY[v]::varchar(3)[] FROM tv",
@@ -667,6 +660,49 @@ fn t_bind_types() {
             7,
             Some((1015, -1)),
         ),
+        // Card C-2u, rework 2, R4 (17.11: `~/.cache/nv3-review/C-2u-impl/set/r5.in`,
+        // `out/r5.px`): an array value's cast to another element type with a typmod has
+        // the typmod and calls both functions itself, over the value as it was.
+        (
+            "SELECT '{1}'::int4[]::numeric(5,2)[]",
+            First::Elements {
+                cast: 1740,
+                length: 1703,
+                explicit: false,
+            },
+            327686,
+            Some((1007, -1)),
+        ),
+        (
+            "SELECT NULL::int4[]::varchar(3)[]",
+            First::Elements {
+                cast: 0,
+                length: 669,
+                explicit: true,
+            },
+            7,
+            Some((1007, -1)),
+        ),
+        (
+            "SELECT ARRAY[v]::text[]::varchar(3)[] FROM tv",
+            First::Elements {
+                cast: 0,
+                length: 669,
+                explicit: true,
+            },
+            7,
+            Some((1009, -1)),
+        ),
+        (
+            "INSERT INTO ta(a) SELECT ARRAY[i] FROM tv",
+            First::Elements {
+                cast: 0,
+                length: 669,
+                explicit: false,
+            },
+            6,
+            Some((1007, -1)),
+        ),
     ] {
         let s = bind(&c, "postgres", DEFAULT_PATH, sql).unwrap();
         // The select list's first expression, or the VALUES row's first.
@@ -691,6 +727,23 @@ fn t_bind_types() {
                 assert_eq!(*found_explicit, explicit, "{sql}: the explicit flag");
             }
             (First::Array, Head::Array) => {}
+            (
+                First::Elements {
+                    cast,
+                    length,
+                    explicit,
+                },
+                Head::Cast(head),
+            ) => {
+                let id = |f: &nucleus_sql::catalog::FuncRef| f.id.0;
+                assert_eq!(
+                    head.function.as_ref().map_or(0, id),
+                    cast,
+                    "{sql}: the cast"
+                );
+                let found = head.length.as_ref().map(|l| (id(&l.function), l.explicit));
+                assert_eq!(found, Some((length, explicit)), "{sql}: the length");
+            }
             (First::Io, Head::Cast(head))
                 if head.method == CastMethod::Io && head.function.is_none() => {}
             (first, head) => panic!("{sql}: expected {first:?}, found {head:?}"),

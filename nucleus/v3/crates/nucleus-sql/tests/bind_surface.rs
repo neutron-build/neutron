@@ -2802,13 +2802,14 @@ fn t_operand_once() {
     let a = (0usize, 1u16, "a".to_owned(), Clause::SelectList);
     let int4 = PgType::bare(types::INT4);
 
-    // A leaf operand is copied: one node for one node (E2.md C3, B2, I2).
-    for sql in [
-        "SELECT a BETWEEN 1 AND 2 FROM t",
-        "SELECT a IN (1, 2) FROM t",
-        "SELECT CASE a WHEN 1 THEN 1 END FROM t",
+    // A leaf operand is copied: one node for one node (E2.md C3, B2). Not a simple
+    // CASE's, and an IN list's constants are one comparison (card C-2u, D-2, D-5).
+    for (sql, count) in [
+        ("SELECT a BETWEEN 1 AND 2 FROM t", 2),
+        ("SELECT a IN (1, 2) FROM t", 1),
+        ("SELECT CASE a WHEN 1 THEN 1 END FROM t", 1),
     ] {
-        assert_eq!(bind(sql).column_refs(), vec![a.clone(), a.clone()], "{sql}");
+        assert_eq!(bind(sql).column_refs(), vec![a.clone(); count], "{sql}");
     }
 
     // Any other operand is held by its first use, and the record is that of
@@ -2820,10 +2821,6 @@ fn t_operand_once() {
         (
             "SELECT abs(a) BETWEEN 1 AND 2 FROM t",
             "SELECT abs(a) >= 1 AND abs(a) <= 2 FROM t",
-        ),
-        (
-            "SELECT abs(a) IN (1, 2) FROM t",
-            "SELECT abs(a) = 1 OR abs(a) = 2 FROM t",
         ),
         (
             "SELECT abs(a) NOT BETWEEN 1 AND 2 FROM t",
@@ -2847,7 +2844,7 @@ fn t_operand_once() {
     let s = bind(sql);
     assert_eq!(s.column_refs(), vec![a.clone()], "{sql}");
     let args = &item(&s).args;
-    assert_eq!(args.len(), 5, "{sql}");
+    assert_eq!(args.len(), 6, "{sql}");
     assert!(is_abs(&args[0]), "{sql}: the first use");
     for comparison in [&args[1], &args[3]] {
         assert!(is_operand(&comparison.args[0]), "{sql}: {comparison:?}");
@@ -2931,10 +2928,10 @@ fn t_operand_once() {
             "SELECT abs(a) >= 1 AND abs(c) <= 2 FROM t GROUP BY abs(a) BETWEEN 1 AND 2",
             ungrouped("t.a"),
         ),
-        // The rows from here on are the card's own, 17.11 not asked
-        // (UNMEASURED): each outcome is the one two bindings of the operand
-        // gave at the card's base. The operand on the select list's side, the
-        // DISTINCT test the other way round, a flattened AND, a NOT.
+        // The operand on the select list's side, the DISTINCT test the other way
+        // round; then what is two trees to 17.11: an AND under an AND it was not
+        // written in, and NOT IN beside the NOT of an OR (card C-2u;
+        // `~/.cache/nv3-review/C-2u-probes/out/ur.pg.gz`).
         (
             "SELECT abs(a) BETWEEN 1.5 AND 2.5 FROM t GROUP BY abs(a) >= 1.5 AND abs(a) <= 2.5",
             boolean,
@@ -2945,11 +2942,11 @@ fn t_operand_once() {
         ),
         (
             "SELECT (abs(a) BETWEEN 1 AND 2) AND c = 3 FROM t GROUP BY abs(a) >= 1 AND abs(a) <= 2 AND c = 3",
-            boolean,
+            ungrouped("t.a"),
         ),
         (
             "SELECT NOT (abs(a) = a OR abs(a) = c) FROM t GROUP BY abs(a) NOT IN (a, c)",
-            boolean,
+            ungrouped("t.a"),
         ),
         (
             "SELECT DISTINCT abs(a) >= 1 AND abs(c) <= 2 FROM t ORDER BY abs(a) BETWEEN 1 AND 2",
@@ -4620,7 +4617,7 @@ fn head(expr: &nucleus_sql::Expr) -> String {
         nucleus_sql::Head::Op(op) => op.operator.clone(),
         nucleus_sql::Head::Or if expr.args.len() == 1 => head(&expr.args[0]),
         nucleus_sql::Head::Not => "NOT".to_owned(),
-        nucleus_sql::Head::Exists { negated: false } => "EXISTS".to_owned(),
+        nucleus_sql::Head::Exists => "EXISTS".to_owned(),
         other => format!("{other:?}"),
     }
 }
@@ -6013,12 +6010,10 @@ fn t_aggregate_level() {
     };
     let item = &mut select.select_list[0].expr;
     assert_eq!(item.head, nucleus_sql::Head::Not);
-    let mut comparison = item.args[0].clone();
-    let nucleus_sql::Head::InSubquery { negated, .. } = &mut comparison.head else {
-        panic!("an IN");
-    };
-    assert!(!std::mem::replace(negated, true));
-    *item = comparison;
+    assert!(matches!(
+        item.args[0].head,
+        nucleus_sql::Head::Quantified { .. }
+    ));
     assert_eq!(not_in_query, under_not);
     assert_ne!(not_in_query, tree("SELECT a IN (SELECT u.a FROM u) FROM t"));
     // NOT IN's refusal names `<>`, IN's and NOT IN (SELECT …)'s `=` (C-2n-F4).
@@ -6813,7 +6808,7 @@ fn last_key(statement: &nucleus_sql::BoundStatement, group: bool) -> Taken {
     let mut query = statement.query.as_ref().unwrap();
     if let SetExpr::Select(select) = &query.body
         && let [item] = &select.select_list[..]
-        && let Head::Exists { .. } = item.expr.head
+        && let Head::Exists = item.expr.head
     {
         query = &item.expr.subqueries[0].query;
     }
@@ -7123,4 +7118,960 @@ fn t_key_rows() {
             "{sql}: {shown}"
         );
     }
+}
+
+/// Families of spellings, each a list of the trees 17.11 makes of them (card C-2u).
+const SPELLINGS: [&[&[&str]]; 14] = [
+    &[
+        &["{x} = 1", "{x} IN (1)", "({x}) IN (1)", "{x} IN (1::int4)"],
+        &["{x} = ANY (ARRAY[1])", "{x} = SOME (ARRAY[1])"],
+        &["{x} = 1::int8", "{x} IN (1::int8)"],
+        &[
+            "{x} IN (1, 2)",
+            "{x} IN ((1), 2)",
+            "{x} IN (1, '2')",
+            "{x} IN ('1', 2)",
+        ],
+        &["{x} IN (2, 1)"],
+        &["{x} IN (1, 1)"],
+        &["{x} = 1 OR {x} = 2", "({x} = 1) OR ({x} = 2)"],
+        &["{x} = ANY ('{1,2}'::int4[])"],
+        &[
+            "{x} IN (1::int8, 2)",
+            "{x} IN (1::int8, 2::int8)",
+            "{x} = ANY (ARRAY[1::int8, 2])",
+            "{x} = ANY (ARRAY[1, 2]::int8[])",
+        ],
+        &["{x} IN (1, NULL)", "{x} = ANY (ARRAY[1, NULL])"],
+        &["{x} = NULL", "{x} IN (NULL)"],
+        &["{x} IN (1, 2.5)", "{x} = ANY (ARRAY[1, 2.5])"],
+        &["{x} IN (1, 2, 3)"],
+        &["{x} IN (1, 2) OR {x} = 3"],
+        &["{x} = 1 OR {x} = 2 OR {x} = 3"],
+        &[
+            "{x} IN (c, 1, 2)",
+            "{x} IN (1, c, 2)",
+            "{x} IN (1, 2, c)",
+            "{x} IN (1, 2) OR {x} = c",
+        ],
+        &["{x} = a", "{x} IN (a)"],
+    ],
+    &[
+        &["{x} <> 1", "{x} != 1", "{x} NOT IN (1)"],
+        &[
+            "NOT {x} = 1",
+            "NOT ({x} = 1)",
+            "NOT {x} IN (1)",
+            "NOT ({x} IN (1))",
+        ],
+        &["{x} <> ALL (ARRAY[1])"],
+        &["NOT ({x} = ANY (ARRAY[1]))"],
+        &[
+            "{x} NOT IN (1, 2)",
+            "{x} <> ALL (ARRAY[1, 2])",
+            "{x} <> ALL (ARRAY[1, 2]::int4[])",
+        ],
+        &[
+            "NOT {x} IN (1, 2)",
+            "NOT ({x} IN (1, 2))",
+            "NOT {x} = ANY (ARRAY[1, 2])",
+        ],
+        &["NOT ({x} = 1 OR {x} = 2)"],
+        &["{x} <> 1 AND {x} <> 2", "({x} <> 1) AND ({x} != 2)"],
+        &["{x} <> ANY (ARRAY[1, 2])"],
+        &[
+            "{x} NOT IN (1::int8, 2)",
+            "{x} <> ALL (ARRAY[1, 2]::int8[])",
+        ],
+        &["{x} <> NULL", "{x} NOT IN (NULL)"],
+        &["{x} NOT IN (c, 1)", "{x} <> c AND {x} <> 1"],
+        &["NOT ({x} IN (c, 1))"],
+        &[
+            "{x} NOT IN (c, 1, 2)",
+            "{x} NOT IN (1, c, 2)",
+            "{x} NOT IN (1, 2) AND {x} <> c",
+            "{x} <> ALL (ARRAY[1, 2]) AND {x} <> c",
+        ],
+        &["{x} NOT IN (a, c)", "{x} <> a AND {x} <> c"],
+        &["NOT {x} IN (a, c)", "NOT ({x} = a OR {x} = c)"],
+        &["{x} <> c", "{x} NOT IN (c)"],
+    ],
+    &[
+        &[
+            "{x} BETWEEN 1 AND 2",
+            "({x} BETWEEN 1 AND 2)",
+            "{x} BETWEEN (1) AND (2)",
+            "{x} >= 1 AND {x} <= 2",
+        ],
+        &["{x} BETWEEN 1 AND 3"],
+        &[
+            "{x} BETWEEN 1::int8 AND 2::int8",
+            "{x} >= 1::int8 AND {x} <= 2::int8",
+        ],
+        &["{x} BETWEEN a AND c", "{x} >= a AND {x} <= c"],
+        &[
+            "{x} BETWEEN 1 AND 2 AND c = 3",
+            "({x} BETWEEN 1 AND 2) AND c = 3",
+        ],
+        &[
+            "{x} >= 1 AND {x} <= 2 AND c = 3",
+            "({x} >= 1 AND {x} <= 2) AND c = 3",
+        ],
+        &[
+            "{x} BETWEEN 1 AND 2 AND c = 3 AND a = 4",
+            "({x} BETWEEN 1 AND 2 AND c = 3) AND a = 4",
+        ],
+        &["({x} >= 1 AND {x} <= 2) AND c = 3 AND a = 4"],
+        &["{x} NOT BETWEEN 1 AND 2 OR c = 3"],
+        &[
+            "{x} < 1 OR {x} > 2 OR c = 3",
+            "({x} < 1 OR {x} > 2) OR c = 3",
+        ],
+        &["{x} IN (a, c) OR c = 3", "({x} IN (a, c)) OR c = 3"],
+        &[
+            "{x} = a OR {x} = c OR c = 3",
+            "({x} = a OR {x} = c) OR c = 3",
+        ],
+        &["{x} BETWEEN 1 AND 2 AND {x} BETWEEN 3 AND 4"],
+        &["({x} >= 1 AND {x} <= 2) AND ({x} >= 3 AND {x} <= 4)"],
+    ],
+    &[
+        &["{x} IS DISTINCT FROM 1", "{x} IS DISTINCT FROM '1'"],
+        &[
+            "{x} IS NOT DISTINCT FROM 1",
+            "NOT {x} IS DISTINCT FROM 1",
+            "NOT ({x} IS DISTINCT FROM 1)",
+        ],
+        &[
+            "NOT {x} IS NOT DISTINCT FROM 1",
+            "NOT NOT ({x} IS DISTINCT FROM 1)",
+        ],
+        &[
+            "{x} IS NOT NULL",
+            "{x} IS DISTINCT FROM NULL",
+            "NULL IS DISTINCT FROM {x}",
+        ],
+        &[
+            "{x} IS NULL",
+            "{x} IS NOT DISTINCT FROM NULL",
+            "NULL IS NOT DISTINCT FROM {x}",
+        ],
+        &["NOT {x} IS NULL"],
+        &["{x} IS NOT DISTINCT FROM c", "NOT {x} IS DISTINCT FROM c"],
+    ],
+    &[
+        &[
+            "CASE {x} WHEN 1 THEN 2 END",
+            "CASE {x} WHEN '1' THEN 2 END",
+            "CASE ({x}) WHEN (1) THEN (2) END",
+            "CASE {x} WHEN 1 THEN 2 ELSE NULL END",
+        ],
+        &[
+            "CASE WHEN {x} = 1 THEN 2 END",
+            "CASE WHEN {x} = 1 THEN 2 ELSE NULL END",
+            "CASE WHEN {x} = 1 THEN 2 ELSE NULL::int4 END",
+            "CASE WHEN {x} = 1 THEN 2 ELSE CAST(NULL AS integer) END",
+        ],
+        &["CASE {x} WHEN 1 THEN 2 ELSE 3 END"],
+        &[
+            "CASE {x} WHEN 1 THEN 2 WHEN 3 THEN 4 END",
+            "CASE {x} WHEN 1 THEN 2 WHEN 3 THEN 4 ELSE NULL END",
+        ],
+        &["CASE WHEN {x} = 1 THEN 2 WHEN {x} = 3 THEN 4 END"],
+        &["CASE WHEN {x} = 1 THEN 2 ELSE CASE WHEN {x} = 3 THEN 4 END END"],
+        &["CASE 1 WHEN {x} THEN 2 END"],
+        &[
+            "CASE {x} WHEN 1 THEN 2::int8 END",
+            "CASE {x} WHEN 1 THEN 2 ELSE NULL::int8 END",
+        ],
+        &[
+            "CASE {x} WHEN 1 THEN NULL END",
+            "CASE {x} WHEN 1 THEN NULL::text END",
+            "CASE {x} WHEN 1 THEN NULL ELSE NULL END",
+        ],
+        &[
+            "CASE {x} WHEN 1 THEN 'x' END",
+            "CASE {x} WHEN 1 THEN 'x'::text END",
+            "CASE {x} WHEN 1 THEN 'x' ELSE NULL END",
+        ],
+    ],
+    &[
+        &[
+            "{x} IN (SELECT a FROM u)",
+            "{x} IN ((SELECT a FROM u))",
+            "{x} IN (SELECT u.a FROM u)",
+            "{x} = ANY (SELECT a FROM u)",
+        ],
+        &[
+            "{x} NOT IN (SELECT a FROM u)",
+            "NOT {x} IN (SELECT a FROM u)",
+            "NOT ({x} IN (SELECT a FROM u))",
+            "NOT {x} = ANY (SELECT a FROM u)",
+        ],
+        &["{x} <> ALL (SELECT a FROM u)"],
+        &["{x} <> ANY (SELECT a FROM u)"],
+        &["{x} = ALL (SELECT a FROM u)"],
+        &["{x} = (SELECT a FROM u)"],
+        &[
+            "{x} NOT IN (VALUES (1), (2))",
+            "NOT {x} IN (VALUES (1), (2))",
+        ],
+    ],
+    &[
+        &[
+            "int8(a + 1)",
+            "(a + 1)::int8",
+            "\"int8\"(a + 1)",
+            "int8((a + 1))",
+        ],
+        &["a + 1::bigint"],
+        &[
+            "coalesce(a + 1, 1::int8)",
+            "coalesce(int8(a + 1), 1)",
+            "coalesce(a + 1, int8(1))",
+            "coalesce((a + 1)::int8, 1::int8)",
+        ],
+        &["coalesce(a + 1, 1)"],
+        &["a + 1", "int4(a + 1)", "(a + 1)::int4"],
+        &["+ a + 1"],
+        &["float8(a + 1)", "(a + 1)::float8"],
+        &["\"numeric\"(a + 1)", "(a + 1)::numeric"],
+        &["(a + 1)::numeric(5,2)", "(a + 1)::numeric::numeric(5,2)"],
+        &["(a + 1)::numeric(5,2)::numeric"],
+        &["bool(a + 1)", "(a + 1)::bool"],
+        &["int2(a + 1)", "(a + 1)::int2"],
+        &["int4(int8(a + 1))", "(a + 1)::int8::int4"],
+    ],
+    &[
+        &[
+            "v IN ('x', 'y')",
+            "v IN ('x'::varchar, 'y')",
+            "v IN ('x'::varchar, 'y'::varchar)",
+            "v = ANY (ARRAY['x', 'y']::varchar[])",
+        ],
+        &[
+            "v = ANY (ARRAY['x', 'y'])",
+            "v = ANY (ARRAY['x', 'y']::text[])",
+        ],
+        &["v = ANY ('{x,y}'::text[])"],
+        &["v = 'x' OR v = 'y'"],
+        &["v IN ('x'::text, 'y')"],
+        &["v NOT IN ('x', 'y')"],
+        &["NOT v IN ('x', 'y')"],
+        &["v = 'x'", "v IN ('x')", "v = 'x'::text", "v::text = 'x'"],
+        &["v::varchar(3)"],
+        &["v::text", "text(v)", "v::text::text", "v::varchar(3)::text"],
+        &["v::varchar"],
+        &["v::varchar::text"],
+        &["v IS NOT DISTINCT FROM 'x'", "NOT v IS DISTINCT FROM 'x'"],
+    ],
+    &[
+        &["ARRAY[a, 1]", "ARRAY[a, '1']", "ARRAY[a, 1]::int4[]"],
+        &[
+            "ARRAY[a::int8, 1]",
+            "ARRAY[int8(a), 1]",
+            "ARRAY[a, 1::int8]",
+            "ARRAY[a, 1]::int8[]",
+        ],
+        &["ARRAY[a, 1]::text[]", "ARRAY[a::text, 1::text]"],
+        &["ARRAY[a::text, '1']"],
+        &["ARRAY[a, NULL]", "ARRAY[a, NULL::int4]"],
+        &[
+            "ARRAY[b, 'x']",
+            "ARRAY[b, 'x'::text]",
+            "ARRAY[b, 'x']::text[]",
+        ],
+        &[
+            "ARRAY[b, 'x']::varchar[]",
+            "ARRAY[b::varchar, 'x'::varchar]",
+        ],
+        &[
+            "ARRAY[b, 'x']::varchar(3)[]",
+            "ARRAY[b::varchar(3), 'x'::varchar(3)]",
+        ],
+        &["ARRAY[b, 'x']::text[]::varchar[]"],
+        &["ARRAY[a, 1]::int4[]::int8[]"],
+    ],
+    &[
+        &["n = 1", "n = 01", "n = (1)", "n = 0x1"],
+        &["n = +1", "n = + 1"],
+        &["n = -1", "n = - 1", "n = (-1)", "n = -(1)"],
+        &["n = -1::int4", "n = -'1'::int4"],
+        &[
+            "n = 1::int8",
+            "n = int8(1)",
+            "n = 1::int4::int8",
+            "n = CAST(1 AS bigint)",
+        ],
+        &["n = int8 '1'", "n = '1'::int8"],
+        &["n = numeric '1'", "n = '1'::numeric"],
+        &[
+            "coalesce(n, 1)",
+            "coalesce(n, 01)",
+            "coalesce(n, (1))",
+            "coalesce(n, 0x1)",
+        ],
+        &[
+            "coalesce(n, 1::int8)",
+            "coalesce(n, int8(1))",
+            "coalesce(n, 1::int4::int8)",
+            "coalesce(n, CAST(1 AS bigint))",
+        ],
+        &["coalesce(n, numeric '1')", "coalesce(n, '1'::numeric)"],
+    ],
+    &[
+        &["(SELECT a FROM u)"],
+        &[
+            "(SELECT a FROM u LIMIT 1)",
+            "(SELECT a FROM u LIMIT (1))",
+            "(SELECT a FROM u LIMIT 1::int8)",
+            "(SELECT a FROM u LIMIT int8(1))",
+        ],
+        &[
+            "(SELECT a FROM u LIMIT '1')",
+            "(SELECT a FROM u LIMIT '1'::int8)",
+            "(SELECT a FROM u FETCH FIRST '1' ROW ONLY)",
+        ],
+        &["(SELECT a FROM u LIMIT + 1)"],
+        &[
+            "(SELECT a FROM u LIMIT ALL)",
+            "(SELECT a FROM u LIMIT NULL)",
+            "(SELECT a FROM u LIMIT NULL::int8)",
+        ],
+        &["(SELECT a FROM u LIMIT NULL::int4)"],
+        &[
+            "(SELECT a FROM u LIMIT 1 OFFSET 0)",
+            "(SELECT a FROM u OFFSET 0 LIMIT 1)",
+            "(SELECT a FROM u LIMIT 1 OFFSET 0::int8)",
+            "(SELECT a FROM u OFFSET 0 ROWS FETCH FIRST ROW ONLY)",
+        ],
+        &[
+            "(SELECT a FROM u OFFSET 0)",
+            "(SELECT a FROM u OFFSET 0 ROW)",
+            "(SELECT a FROM u OFFSET 0 ROWS)",
+            "(SELECT a FROM u OFFSET 0::int8)",
+        ],
+        &[
+            "(SELECT a FROM u LIMIT 1.0)",
+            "(SELECT a FROM u LIMIT 1.0::int8)",
+        ],
+    ],
+    &[
+        &["(SELECT DISTINCT a FROM u)"],
+        &[
+            "(SELECT a FROM u)",
+            "((SELECT a FROM u))",
+            "(SELECT u.a FROM u)",
+            "(SELECT ALL a FROM u)",
+        ],
+        &["(SELECT a AS x FROM u)"],
+        &[
+            "(SELECT a FROM u GROUP BY a)",
+            "(SELECT a FROM u GROUP BY 1)",
+            "(SELECT a FROM u GROUP BY (a))",
+            "(SELECT a FROM u GROUP BY u.a)",
+        ],
+        &[
+            "(SELECT a FROM u WHERE a IN (1, 2))",
+            "(SELECT a FROM u WHERE a = ANY (ARRAY[1, 2]))",
+        ],
+        &["(SELECT a FROM u WHERE a = 1 OR a = 2)"],
+    ],
+    &[
+        &["'x' IN ('x', 'y')"],
+        &["1 IN (1, 2)", "'1' IN (1, 2)", "'1'::int4 IN (1, 2)"],
+        &["1 IN (a, 2, 3)", "1 = ANY (ARRAY[2, 3]) OR 1 = a"],
+        &["NULL IN (1, 2)"],
+        &["NULL IN (a, 1)"],
+        &[
+            "a IN (1.0, 2)",
+            "a::numeric IN (1.0, 2)",
+            "a = ANY (ARRAY[1.0, 2])",
+            "a::numeric = ANY (ARRAY[1.0, 2])",
+        ],
+        &[
+            "a IN (1, 2, 3) OR a IN (4, 5)",
+            "a = ANY (ARRAY[1,2,3]) OR a = ANY (ARRAY[4,5])",
+        ],
+        &[
+            "date '2020-01-01' IN ('2020-01-01', '2020-01-02')",
+            "date '2020-01-01' = ANY (ARRAY['2020-01-01', '2020-01-02']::date[])",
+        ],
+    ],
+    &[
+        &[
+            "a = 1 AND c = 2 AND a = 3",
+            "(a = 1 AND c = 2) AND a = 3",
+            "((a = 1 AND c = 2)) AND a = 3",
+        ],
+        &[
+            "a = 1 AND (c = 2 AND a = 3)",
+            "a = 1 AND ((c = 2) AND a = 3)",
+        ],
+        &["a = 1 OR c = 2 OR a = 3", "(a = 1 OR c = 2) OR a = 3"],
+        &["a = 1 OR (c = 2 OR a = 3)"],
+        &["a IN (c, a) OR a = 2"],
+        &["a = c OR a = a OR a = 2"],
+    ],
+];
+
+/// `t_equal_spellings` (card C-2u; QUEUE rows C-2m-F3, C-2m-F4 and C-2m-F6): two
+/// expressions are one where PG17 makes one tree of them, and two where it makes two. The
+/// table is 17.11's own partition; every pair of a family is asked of DISTINCT with ORDER
+/// BY, in the open and inside a subquery, and every equal pair of GROUP BY both ways round (17.11:
+/// `~/.cache/nv3-review/C-2u-probes/`, `te`).
+#[test]
+fn t_equal_spellings() {
+    let c = MemCatalog::new();
+    let mut asked = [0usize; 2];
+    for (family, classes) in SPELLINGS.iter().enumerate() {
+        // The first six are of an operand, `{x}`.
+        let operands = if family < 6 {
+            &["abs(a)", "(a + 1)"][..]
+        } else {
+            &[""][..]
+        };
+        for operand in operands {
+            let spellings: Vec<(usize, String)> = classes
+                .iter()
+                .enumerate()
+                .flat_map(|(class, spellings)| spellings.iter().map(move |s| (class, s)))
+                .map(|(class, spelling)| (class, spelling.replace("{x}", operand)))
+                .collect();
+            for (at, (class, a)) in spellings.iter().enumerate() {
+                for (other, b) in &spellings[at..] {
+                    let one = class == other;
+                    // A key groups what holds it, so GROUP BY tells equal ones only.
+                    for (grouped, sql) in [
+                        (
+                            false,
+                            format!("SELECT DISTINCT {a} FROM t, tv ORDER BY {b}"),
+                        ),
+                        (
+                            false,
+                            format!(
+                                "SELECT DISTINCT (SELECT {a} AS q FROM t, tv LIMIT 1) FROM u ORDER BY (SELECT {b} AS q FROM t, tv LIMIT 1)"
+                            ),
+                        ),
+                        (true, format!("SELECT {a} FROM t, tv GROUP BY {b}")),
+                        (true, format!("SELECT {b} FROM t, tv GROUP BY {a}")),
+                    ] {
+                        if grouped && !one {
+                            continue;
+                        }
+                        asked[usize::from(one)] += 1;
+                        match support::bind(&c, "postgres", DEFAULT_PATH, &sql) {
+                            Ok(_) => assert!(one, "two trees, and it binds: {sql}"),
+                            Err(error) => {
+                                let (code, _, _, _) = support::parts(&error);
+                                assert!(!one, "one tree, and {code}: {sql}");
+                                assert_eq!(code, "42P10", "{sql}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(asked, [10_778, 3_380]);
+    for (sql, expected) in [
+        // One name for two output columns that are one expression, or are not (C-2t, D-3).
+        (
+            "SELECT DISTINCT a::int8 AS x, int8(a) AS x FROM t ORDER BY x",
+            "",
+        ),
+        ("SELECT a IN (1) AS x, a = 1 AS x FROM t GROUP BY x", ""),
+        (
+            "SELECT a::numeric(5,2) AS x, a::numeric(5,2)::numeric AS x FROM t ORDER BY x",
+            "42702 ORDER BY \"x\" is ambiguous",
+        ),
+        (
+            "SELECT a = 1 OR a = 2 AS x, a IN (1, 2) AS x FROM t ORDER BY x",
+            "42702 ORDER BY \"x\" is ambiguous",
+        ),
+        // Parts of a list and of a BETWEEN that are keys.
+        (
+            "SELECT (abs(a) BETWEEN 1 AND 2) AND c = 3 FROM t GROUP BY abs(a) BETWEEN 1 AND 2, c",
+            "",
+        ),
+        (
+            "SELECT abs(a) IN (a, 1, 2, c) FROM t GROUP BY abs(a) IN (1, 2), abs(a), a, c",
+            "",
+        ),
+        (
+            "SELECT abs(a) IN (a, c, 3) FROM t GROUP BY abs(a) = a, abs(a) = c, abs(a) = 3",
+            "",
+        ),
+        (
+            "SELECT abs(a) IN (a, c, 3) FROM t GROUP BY abs(a) = a, a, c",
+            "",
+        ),
+        (
+            "SELECT ((a::int8) IN (a, c)) AND c = 3 FROM t GROUP BY ((a::int8) = a), (c)",
+            "t.a",
+        ),
+        (
+            "SELECT abs(a) IN (a, 1, 2, c) FROM t GROUP BY (abs(a) IN (1, 2) OR abs(a) = a) OR abs(a) = c",
+            "t.a",
+        ),
+        // Below an AND of other operands (verdict C-2m, mutants G01 and G18b).
+        (
+            "SELECT DISTINCT b = 'x' AND (abs(c) BETWEEN 1 AND 2) FROM t ORDER BY b = 'x' AND (abs(c) >= 1 AND abs(c) <= 2)",
+            "",
+        ),
+        (
+            "SELECT b = 'x' AND (abs(c) BETWEEN 1 AND 2) FROM t GROUP BY b = 'x' AND (abs(c) >= 1 AND abs(c) <= 2)",
+            "",
+        ),
+        // A simple CASE compares a value of its own, no operand that was written; the
+        // operand itself is (G02).
+        (
+            "SELECT CASE abs(a) WHEN 1 THEN 2 END FROM t GROUP BY abs(a)",
+            "",
+        ),
+        (
+            "SELECT CASE abs(a) WHEN a THEN 1 END FROM t GROUP BY abs(a), a",
+            "",
+        ),
+        (
+            "SELECT CASE abs(a) WHEN a THEN 1 END FROM t GROUP BY abs(a), abs(a) = a",
+            "t.a",
+        ),
+        (
+            "SELECT CASE a WHEN 1 THEN 2 END FROM t GROUP BY a = 1",
+            "t.a",
+        ),
+        // A parameter in a list is one of its constants.
+        (
+            "SELECT a IN ($1, 2) FROM t GROUP BY a = ANY (ARRAY[$1, 2])",
+            "",
+        ),
+        ("SELECT a IN ($1, 2) FROM t GROUP BY a = $1 OR a = 2", "t.a"),
+        // A length coercion's flag; the number of a parameter past an int4 (G07).
+        (
+            "SELECT DISTINCT v::varchar(7) FROM tv ORDER BY \"varchar\"(v, 11, true)",
+            "",
+        ),
+        (
+            "SELECT DISTINCT v::varchar(7) FROM tv ORDER BY \"varchar\"(v, 11, false)",
+            "42P10 for SELECT DISTINCT, ORDER BY expressions must appear in select list",
+        ),
+        (
+            "SELECT DISTINCT v::varchar(7) FROM tv ORDER BY \"varchar\"(v, 12, true)",
+            "42P10 for SELECT DISTINCT, ORDER BY expressions must appear in select list",
+        ),
+        (
+            "SELECT $18446744073709551617::int4",
+            "42P02 there is no parameter $-1",
+        ),
+        // Every element of an `ARRAY[…]` under a cast is cast alone.
+        ("SELECT ARRAY[1, 'x']::text[]", ""),
+        ("SELECT ARRAY[1, true]::text[]", ""),
+        ("SELECT ARRAY[a, b]::text[] FROM t", ""),
+        // What a merged column reads and the same written out: one where the grouping check
+        // looks through the join, two everywhere else.
+        (
+            "SELECT a, coalesce(p.a, q.a) AS a FROM t p FULL JOIN u q USING (a) ORDER BY a",
+            "42702 ORDER BY \"a\" is ambiguous",
+        ),
+        (
+            "SELECT a, coalesce(p.a, q.a) AS a FROM t p FULL JOIN u q USING (a) GROUP BY a",
+            "",
+        ),
+        (
+            "SELECT a AS x, coalesce(p.a, q.a) AS x FROM t p FULL JOIN u q USING (a) ORDER BY x",
+            "42702 ORDER BY \"x\" is ambiguous",
+        ),
+        (
+            "SELECT a AS x, coalesce(p.a, q.a) AS x FROM t p FULL JOIN u q USING (a) GROUP BY x",
+            "42702 GROUP BY \"x\" is ambiguous",
+        ),
+        (
+            "SELECT a AS x, a AS x FROM t p FULL JOIN u q USING (a) GROUP BY x ORDER BY x",
+            "",
+        ),
+        (
+            "SELECT DISTINCT a FROM t p FULL JOIN u q USING (a) ORDER BY coalesce(p.a, q.a)",
+            "42P10 for SELECT DISTINCT, ORDER BY expressions must appear in select list",
+        ),
+        (
+            "SELECT a FROM t p FULL JOIN u q USING (a) GROUP BY coalesce(p.a, q.a)",
+            "",
+        ),
+        (
+            "SELECT DISTINCT a FROM (SELECT a::int8 AS a FROM u) s RIGHT JOIN t USING (a) ORDER BY t.a::int8",
+            "42P10 for SELECT DISTINCT, ORDER BY expressions must appear in select list",
+        ),
+        (
+            "SELECT a FROM (SELECT a::int8 AS a FROM u) s RIGHT JOIN t USING (a) GROUP BY t.a::int8",
+            "",
+        ),
+        (
+            "SELECT n FROM tv p FULL JOIN (SELECT n::numeric(4,1) AS n FROM tv) q USING (n) GROUP BY coalesce(p.n::numeric, q.n::numeric)",
+            "",
+        ),
+        (
+            "SELECT (SELECT i + a FROM tv GROUP BY i + coalesce(p.a, q.a) LIMIT 1) FROM t p FULL JOIN u q USING (a)",
+            "42803 column \"tv.i\" must appear in the GROUP BY clause or be used in an aggregate function",
+        ),
+        (
+            "SELECT DISTINCT c IN (SELECT a FROM (SELECT a::int8 AS a FROM u) s RIGHT JOIN (SELECT a + 0 AS a FROM t) w USING (a)) FROM t ORDER BY c IN (SELECT w.a FROM (SELECT a::int8 AS a FROM u) s RIGHT JOIN (SELECT a + 0 AS a FROM t) w USING (a))",
+            "42P10 for SELECT DISTINCT, ORDER BY expressions must appear in select list",
+        ),
+        (
+            "SELECT DISTINCT (SELECT a FROM (SELECT a::int8 AS a FROM u) s RIGHT JOIN t USING (a) ORDER BY t.a LIMIT 1) FROM u ORDER BY (SELECT a FROM (SELECT a::int8 AS a FROM u) s RIGHT JOIN t USING (a) ORDER BY a LIMIT 1)",
+            "42P10 for SELECT DISTINCT, ORDER BY expressions must appear in select list",
+        ),
+        // A conversion made over a query's output is no cast that was written in it; over
+        // the rows of a VALUES it is one.
+        (
+            "SELECT DISTINCT n IN (SELECT a + 1 AS x FROM u) FROM tv ORDER BY n IN (SELECT (a + 1)::numeric AS x FROM u)",
+            "42P10 for SELECT DISTINCT, ORDER BY expressions must appear in select list",
+        ),
+        (
+            "SELECT DISTINCT n IN (VALUES (1), (2)) FROM tv ORDER BY n IN (VALUES (1::numeric), (2))",
+            "42P10 for SELECT DISTINCT, ORDER BY expressions must appear in select list",
+        ),
+        (
+            "SELECT DISTINCT n IN (VALUES (a), (n)) FROM t, tv ORDER BY n IN (VALUES (a::numeric), (n))",
+            "",
+        ),
+        (
+            "SELECT DISTINCT (SELECT a FROM u UNION SELECT c FROM t LIMIT 1) FROM tv ORDER BY (SELECT a::int8 AS a FROM u UNION SELECT c FROM t LIMIT 1)",
+            "42P10 for SELECT DISTINCT, ORDER BY expressions must appear in select list",
+        ),
+        (
+            "SELECT DISTINCT tx IN (SELECT v::varchar(2) AS x FROM tv i) FROM tv ORDER BY tx IN (SELECT \"varchar\"(v, 6, true) AS x FROM tv i)",
+            "42P10 for SELECT DISTINCT, ORDER BY expressions must appear in select list",
+        ),
+        (
+            "SELECT DISTINCT tx IN (VALUES (b::varchar(3))) FROM t, tv ORDER BY tx IN (VALUES (\"varchar\"(\"varchar\"(b), 7, true)))",
+            "42P10 for SELECT DISTINCT, ORDER BY expressions must appear in select list",
+        ),
+        // To a VALUES list an outer query's column is a constant of a list.
+        (
+            "SELECT DISTINCT i IN (VALUES (CASE WHEN i IN (a, 1) THEN 1 END)) FROM t, tv ORDER BY i IN (VALUES (CASE WHEN i = ANY (ARRAY[a, 1]) THEN 1 END))",
+            "",
+        ),
+        (
+            "SELECT DISTINCT i IN (VALUES (CASE WHEN i IN (a, 1) THEN 1 END)) FROM t, tv ORDER BY i IN (VALUES (CASE WHEN i = a OR i = 1 THEN 1 END))",
+            "42P10 for SELECT DISTINCT, ORDER BY expressions must appear in select list",
+        ),
+        // A cast written as a call to the value's own type is the value; `::` drops its typmod.
+        ("SELECT DISTINCT v FROM tv ORDER BY \"varchar\"(v)", ""),
+        (
+            "SELECT DISTINCT \"varchar\"(v) FROM tv ORDER BY v::varchar",
+            "42P10 for SELECT DISTINCT, ORDER BY expressions must appear in select list",
+        ),
+        (
+            "SELECT DISTINCT n::numeric FROM tv ORDER BY \"numeric\"(n)",
+            "42P10 for SELECT DISTINCT, ORDER BY expressions must appear in select list",
+        ),
+        // An array value's cast to a typmod holds no cast of the array alone (rework 2,
+        // R4): the key is not in the item.
+        (
+            "SELECT ARRAY[v]::text[]::varchar(3)[] FROM tv GROUP BY ARRAY[v]::text[]::varchar[], i",
+            "42803 column \"tv.v\" must appear in the GROUP BY clause or be used in an aggregate function",
+        ),
+        (
+            "SELECT ARRAY[v]::text[]::varchar(3)[] FROM tv GROUP BY ARRAY[v]::text[], i",
+            "",
+        ),
+        // The one constant of a list is compared as it is, in a LIMIT that has a column of
+        // its own; with an outer query's it is an array of one type.
+        (
+            "SELECT 1 FROM tv LIMIT CASE WHEN '1.5' IN (n, 1) THEN 1 END",
+            "22P02 invalid input syntax for type integer: \"1.5\"",
+        ),
+        (
+            "SELECT (SELECT 1 UNION SELECT 2 LIMIT CASE WHEN '1.5' IN (n, 1) THEN 1 END) FROM tv",
+            "",
+        ),
+        (
+            "SELECT 1 FROM tv LIMIT (SELECT 1 UNION SELECT 2 LIMIT CASE WHEN '1.5' IN (n, 1) THEN 1 END)",
+            "42P10 argument of LIMIT must not contain variables",
+        ),
+    ] {
+        let expected = match expected {
+            "t.a" => {
+                "42803 column \"t.a\" must appear in the GROUP BY clause or be used in an aggregate function"
+            }
+            other => other,
+        };
+        let found = match support::bind(&c, "postgres", DEFAULT_PATH, sql) {
+            Ok(_) => String::new(),
+            Err(error) => {
+                let (code, message, _, _) = support::parts(&error);
+                format!("{code} {message}")
+            }
+        };
+        assert_eq!(found, expected, "{sql}");
+    }
+    // Pairs asked both ways round, whether they are one (rework 1; 17.11:
+    // `~/.cache/nv3-review/C-2u-impl/set/rows.in`, `out/rows.pg.gz`).
+    let mut pairs: Vec<(String, String, &str, bool)> = Vec::new();
+    // The LIMIT and OFFSET of a set operation have no column of their own: an outer
+    // query's is a constant of a list there, as in a VALUES list (R1).
+    for clause in ["LIMIT", "OFFSET"] {
+        let count = |condition: &str| {
+            format!("(SELECT 1 UNION SELECT 2 {clause} CASE WHEN {condition} THEN 1 ELSE 2 END)")
+        };
+        for (list, other, one) in [
+            ("t.a IN (t.c, 1)", "t.a = ANY (ARRAY[t.c, 1])", true),
+            ("t.a IN (t.c, 1)", "t.a = t.c OR t.a = 1", false),
+            ("t.a NOT IN (t.c, 1)", "t.a <> ALL (ARRAY[t.c, 1])", true),
+            ("t.a NOT IN (t.c, 1)", "t.a <> t.c AND t.a <> 1", false),
+        ] {
+            pairs.push((count(list), count(other), "t", one));
+        }
+    }
+    for (a, b, one) in [
+        // A cast of a NULL that has a typmod to another is a node over it; an interval's
+        // NULL has a typmod from its input alone (R2).
+        ("NULL::varchar(3)::varchar(4)", "NULL::varchar(4)", false),
+        (
+            "NULL::numeric(3,1)::numeric(5,2)",
+            "NULL::numeric(5,2)",
+            false,
+        ),
+        ("NULL::interval(1)::interval(3)", "NULL::interval(3)", false),
+        (
+            "NULL::timestamp(1)::timestamp(3)",
+            "NULL::timestamp(3)",
+            false,
+        ),
+        (
+            "ARRAY[v, NULL::varchar(2)::varchar(3)]",
+            "ARRAY[v, NULL]::varchar(3)[]",
+            false,
+        ),
+        ("NULL::varchar::varchar(3)", "NULL::varchar(3)", true),
+        ("NULL::interval::interval(3)", "NULL::interval(3)", false),
+        ("NULL::interval(3)::interval", "NULL::interval", true),
+        (
+            "NULL::varchar(2)::varchar(3)",
+            "\"varchar\"(NULL::varchar(2), 7, true)",
+            true,
+        ),
+        ("NULL::varchar(3)::varchar", "NULL::varchar", false),
+        // An array value cast to another element type with a typmod is one node, whose
+        // elements are converted and cut; in two steps it is two. A scalar's I/O
+        // conversion to an array is two either way (rework 2, R4 and R5; 17.11:
+        // `~/.cache/nv3-review/C-2u-impl/set/r5.in`, `out/r5.pg.gz`).
+        (
+            "NULL::int4[]::varchar(3)[]",
+            "NULL::int4[]::varchar[]::varchar(3)[]",
+            false,
+        ),
+        (
+            "'{1}'::int4[]::numeric(5,2)[]",
+            "'{1}'::int4[]::numeric[]::numeric(5,2)[]",
+            false,
+        ),
+        (
+            "(SELECT ARRAY[i])::numeric(5,2)[]",
+            "(SELECT ARRAY[i])::numeric[]::numeric(5,2)[]",
+            false,
+        ),
+        (
+            "ARRAY[i]::text[]::varchar(3)[]",
+            "ARRAY[i]::text[]::varchar(4)[]",
+            false,
+        ),
+        ("v::varchar(3)[]", "v::varchar[]::varchar(3)[]", true),
+        // One conversion of a VALUES' cell beside two.
+        ("v IN (VALUES (v::text))", "v IN (VALUES (v))", false),
+    ] {
+        pairs.push((a.to_owned(), b.to_owned(), "tv", one));
+    }
+    for (a, b, from, one) in &pairs {
+        for (a, b) in [(a, b), (b, a)] {
+            let sql = format!("SELECT DISTINCT {a} FROM {from} ORDER BY {b}");
+            let found = support::bind(&c, "postgres", DEFAULT_PATH, &sql)
+                .map_err(|error| support::parts(&error).0);
+            let expected = if *one { None } else { Some("42P10".to_owned()) };
+            assert_eq!(found.err(), expected, "{sql}");
+        }
+    }
+    // Two long lists that differ at their end are told apart by their length first: at
+    // every element of the one the other's would be compared again, 200 million pairs of
+    // nodes (D-9). No clock: with that this row does not end in the time of the others.
+    let columns = "a, c, ".repeat(10_000);
+    let sql = format!(
+        "SELECT abs(a) IN ({columns}1) FROM t GROUP BY abs(a), a, c, abs(a) IN ({columns}2)"
+    );
+    assert!(support::bind(&c, "postgres", DEFAULT_PATH, &sql).is_ok());
+}
+
+/// The tree of an expression in short, for `t_operand_reads`: `it` is a later use of an
+/// operand, conversions are left out.
+fn shape(expr: &nucleus_sql::Expr) -> String {
+    use nucleus_sql::Head;
+    let args = || expr.args.iter().map(shape).collect::<Vec<_>>().join(", ");
+    match &expr.head {
+        Head::Column { name, .. } => name.clone(),
+        Head::Const { text: Some(text) } => text.clone(),
+        Head::Const { text: None } => "NULL".to_owned(),
+        Head::Operand => "it".to_owned(),
+        Head::Func(call) => format!("{}({})", call.function.name, args()),
+        Head::Op(op) => format!(
+            "({} {} {})",
+            shape(&expr.args[0]),
+            op.operator,
+            shape(&expr.args[1])
+        ),
+        Head::Quantified { quantifier, op } => {
+            let word = format!("{quantifier:?}").to_uppercase();
+            let right = expr.args.get(1).map_or("SELECT".to_owned(), shape);
+            format!("({} {} {word} {right})", shape(&expr.args[0]), op.operator)
+        }
+        Head::Array => format!("[{}]", args()),
+        Head::And => format!("AND({})", args()),
+        Head::Or => format!("OR({})", args()),
+        Head::Not => format!("NOT {}", args()),
+        Head::IsDistinctFrom { .. } => format!("DISTINCT({})", args()),
+        Head::Exists => "EXISTS".to_owned(),
+        Head::Case { .. } => format!("CASE({})", args()),
+        Head::Cast(_) => args(),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// `t_operand_reads` (card C-2u, D-8; QUEUE row C-2m-F3): what an executor reads off the
+/// bound tree is how often 17.11 evaluates each part. A node evaluates its arguments
+/// once, AND and OR stop at the first that decides, and `it` is the operand evaluated
+/// again, but under a CASE, where it is its value. The number is 17.11's count for a
+/// volatile operand no comparison decides on (`~/.cache/nv3-review/C-2u-probes/out/eval.out`).
+#[test]
+fn t_operand_reads() {
+    let c = MemCatalog::new();
+    let bind = |sql: &str| {
+        support::bind(&c, "postgres", DEFAULT_PATH, sql)
+            .unwrap_or_else(|error| panic!("{sql}: {:?}", support::parts(&error)))
+    };
+    for (expression, tree, evaluated) in [
+        ("abs(a) IN (1, 2, 3)", "(abs(a) = ANY [1, 2, 3])", 1),
+        (
+            "abs(a) = ANY (ARRAY[1, 2, 3])",
+            "(abs(a) = ANY [1, 2, 3])",
+            1,
+        ),
+        ("abs(a) NOT IN (1, 2, 3)", "(abs(a) <> ALL [1, 2, 3])", 1),
+        ("NOT abs(a) IN (1, 2, 3)", "NOT (abs(a) = ANY [1, 2, 3])", 1),
+        (
+            "abs(a) = 1 OR abs(a) = 2 OR abs(a) = 3",
+            "OR((abs(a) = 1), (abs(a) = 2), (abs(a) = 3))",
+            3,
+        ),
+        (
+            "abs(a) IN (a, c, 3)",
+            "OR(OR((abs(a) = a), (it = c)), (it = 3))",
+            3,
+        ),
+        (
+            "abs(a) IN (a, 1, 2, c)",
+            "OR(OR((abs(a) = ANY [1, 2]), (it = a)), (it = c))",
+            3,
+        ),
+        (
+            "abs(a) NOT IN (a, 1, 2, c)",
+            "AND(AND((abs(a) <> ALL [1, 2]), (it <> a)), (it <> c))",
+            3,
+        ),
+        ("abs(a) IN (1)", "(abs(a) = 1)", 1),
+        ("abs(a) BETWEEN 1 AND 2", "AND((abs(a) >= 1), (it <= 2))", 2),
+        (
+            "abs(a) NOT BETWEEN 1 AND 2",
+            "OR((abs(a) < 1), (it > 2))",
+            2,
+        ),
+        (
+            "CASE abs(a) WHEN 1 THEN 1 WHEN 2 THEN 2 WHEN 3 THEN 3 END",
+            "CASE(abs(a), (it = 1), 1, (it = 2), 2, (it = 3), 3, NULL)",
+            1,
+        ),
+        (
+            "CASE WHEN abs(a) = 1 THEN 1 WHEN abs(a) = 2 THEN 2 WHEN abs(a) = 3 THEN 3 END",
+            "CASE((abs(a) = 1), 1, (abs(a) = 2), 2, (abs(a) = 3), 3, NULL)",
+            3,
+        ),
+        (
+            "abs(a) IS NOT DISTINCT FROM 1",
+            "NOT DISTINCT(abs(a), 1)",
+            1,
+        ),
+        (
+            "abs(a) NOT IN (SELECT a FROM u)",
+            "NOT (abs(a) = ANY SELECT)",
+            1,
+        ),
+        ("NOT EXISTS (SELECT 1 FROM u)", "NOT EXISTS", 0),
+        // A CASE's operand that is a leaf is its value too.
+        ("CASE a WHEN 1 THEN 1 END", "CASE(a, (it = 1), 1, NULL)", 0),
+        // AND and OR written are one node; a BETWEEN's and a list's are none of them.
+        (
+            "a = 1 AND c = 2 AND a = 3",
+            "AND((a = 1), (c = 2), (a = 3))",
+            0,
+        ),
+        (
+            "(a = 1 AND c = 2) AND a = 3",
+            "AND((a = 1), (c = 2), (a = 3))",
+            0,
+        ),
+        (
+            "a = 1 AND (c = 2 AND a = 3)",
+            "AND((a = 1), AND((c = 2), (a = 3)))",
+            0,
+        ),
+        (
+            "a BETWEEN 1 AND 2 AND c = 3",
+            "AND(AND((a >= 1), (a <= 2)), (c = 3))",
+            0,
+        ),
+        (
+            "a BETWEEN 1 AND 2 AND c = 3 AND c = 4",
+            "AND(AND((a >= 1), (a <= 2)), (c = 3), (c = 4))",
+            0,
+        ),
+        (
+            "a IN (a, c) OR c = 3",
+            "OR(OR((a = a), (a = c)), (c = 3))",
+            0,
+        ),
+    ] {
+        let s = bind(&format!("SELECT {expression} FROM t"));
+        let found = shape(&one_select(&s).select_list[0].expr);
+        assert_eq!(found, tree, "{expression}");
+        let again = !tree.starts_with("CASE") && tree.contains("abs(a)");
+        let reads = found.matches("abs(a)").count()
+            + if again {
+                found.matches("it ").count()
+            } else {
+                0
+            };
+        assert_eq!(reads, evaluated, "{expression}: evaluated on 17.11");
+    }
+    // In the LIMIT of a set operation an outer query's column is a constant of the list,
+    // and the operand is evaluated once (rework 1, R1).
+    let s = bind(
+        "SELECT (SELECT 1 UNION SELECT 2 LIMIT CASE WHEN abs(t.a) IN (t.c, 1) THEN 1 END) FROM t",
+    );
+    let count = &one_select(&s).select_list[0].expr.subqueries[0].query;
+    let limit = count.limit.as_ref().unwrap();
+    assert_eq!(shape(limit), "CASE((abs(a) = ANY [c, 1]), 1, NULL)");
+    // The record of a CASE whose operand holds a subquery is the comparison's, a USING
+    // join's columns among them (card C-2m, D-8).
+    let operand = "(SELECT count(*) FROM t JOIN u USING (a))";
+    let record = |sql: String| {
+        let mut record = bind(&sql).privileges;
+        record.functions.sort_by_key(|function| function.id.0);
+        record
+    };
+    let case = record(format!("SELECT CASE {operand} WHEN 1 THEN 2 END FROM tv"));
+    assert_eq!(
+        case,
+        record(format!("SELECT CASE WHEN {operand} = 1 THEN 2 END FROM tv"))
+    );
+    assert_eq!(case.relations.len(), 3);
 }

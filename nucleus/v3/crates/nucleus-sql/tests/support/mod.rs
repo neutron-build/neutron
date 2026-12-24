@@ -366,7 +366,6 @@ fn is_call(head: &Head) -> bool {
             | Head::Op(_)
             | Head::IsDistinctFrom { .. }
             | Head::Nullif { .. }
-            | Head::InSubquery { .. }
             | Head::Quantified { .. }
             | Head::Cast(_)
             | Head::LengthCoercion { .. }
@@ -747,6 +746,35 @@ impl MemCatalog {
         self.defaults.insert((dd, 3), default_dd_c);
         self.generated.insert((gc, 3), generated_gc_g);
         self.bodies.extend(bodies);
+    }
+
+    /// Add a function of the schema `public` with an SQL body, which is one expression
+    /// (card C-2u, rework R3).
+    pub fn add_sql_function(&mut self, id: u64, name: &str, args: &[u32], body: &str) {
+        let bound = bind_with(
+            self,
+            "postgres",
+            DEFAULT_PATH,
+            &format!("SELECT {body}"),
+            args,
+        )
+        .unwrap_or_else(|error| panic!("{body}: {error:?}"));
+        let Some(SetExpr::Select(select)) = bound.query.as_ref().map(|query| &query.body) else {
+            panic!("{body}: not one SELECT");
+        };
+        let expression = &select.select_list[0].expr;
+        let row = FunctionRow {
+            id: CatalogId(id),
+            name: name.to_owned(),
+            args: args.to_vec(),
+            result: expression.ty.oid,
+            aggregate: false,
+            polymorphic: false,
+            variadic: None,
+            has_defaults: false,
+        };
+        self.functions.push((SchemaId(PUBLIC), row));
+        self.bodies.insert(CatalogId(id), call_nodes(expression));
     }
 
     /// The function a cast or operator row names: its `FuncRef`.

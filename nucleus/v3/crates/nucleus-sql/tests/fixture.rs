@@ -594,7 +594,6 @@ fn t_fixture_pg17_families() {
             Head::Func(call) => Some(call.function.id.0),
             Head::Op(op)
             | Head::IsDistinctFrom { operator: op, .. }
-            | Head::InSubquery { op, .. }
             | Head::Quantified { op, .. } => Some(op.function.id.0),
             Head::Nullif { function } | Head::LengthCoercion { function, .. } => {
                 Some(function.id.0)

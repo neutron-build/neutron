@@ -12,7 +12,8 @@
 //! columns and both inputs; INSERT's target columns and UPDATE's SET
 //! columns; the locking clauses with their modes and relations; ON
 //! CONFLICT's parts and `excluded`; AND and OR as n-ary nodes (§1.3); and
-//! each length coercion as its node, with its function, target typmod and
+//! each length coercion as its node, or in the array-to-array cast it is a part
+//! of (card C-2u, rework R4), with its function, target typmod and
 //! explicit flag (§3.4); and each USING or NATURAL join's comparison, `l = r`
 //! for each common column, an operator call recorded with its implementing
 //! function (§2.4, §5.1); and each reference to a join's merged column, a column
@@ -314,8 +315,17 @@ pub struct OpHead {
     /// The function that implements it, by id and name.
     pub function: crate::catalog::FuncRef,
     /// The implementing function of the negator operator, when it has one
-    /// (§1.2's operators row; §5.1's step 4 and a NOT IN list).
+    /// (§1.2's operators row; §5.1's step 4).
     pub negator: Option<crate::catalog::FuncRef>,
+}
+
+/// The length coercion of the elements inside an array-to-array cast ([`CastHead::length`]).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ElementLength {
+    /// The function of the element type's same-type `pg_cast` row, by id and name.
+    pub function: crate::catalog::FuncRef,
+    /// Whether the context is explicit, when the function takes a third argument.
+    pub explicit: bool,
 }
 
 /// A cast node (§3.4). The node's type is the target.
@@ -326,6 +336,11 @@ pub struct CastHead {
     /// The cast's function, when the row has one; of an array-to-array cast,
     /// the element cast's (§5.1: a cast's function included; card C-2d).
     pub function: Option<crate::catalog::FuncRef>,
+    /// Of an array-to-array cast to a target with a typmod (the node's type's): the length
+    /// coercion that follows the element's cast. PG17 has one node for both, an
+    /// `ArrayCoerceExpr` whose element expression holds the two calls (card C-2u, rework
+    /// R4). `None` for every other cast, whose length coercion is a node over it.
+    pub length: Option<ElementLength>,
     /// The context the cast was made in.
     pub context: CoercionContext,
 }
@@ -383,27 +398,26 @@ pub enum Head {
         /// The parameter's number, from 1.
         index: usize,
     },
-    /// The operand again: a use after the first of the operand of a BETWEEN,
-    /// of an IN list or of a simple CASE (§4), which is bound once and held
-    /// once, by its first use (card C-2m, D-3). It is a leaf, of the type of
-    /// the operand as bound, below the coercion this use takes. An operand
-    /// that is itself a leaf (a constant, a parameter, a column reference) is
-    /// copied instead, one node for one node.
+    /// The operand again: a use after the first of the operand of a BETWEEN, of an IN
+    /// list or of a simple CASE (§4), which is bound once and held once, by its first use
+    /// (card C-2m, D-3). It is a leaf, of the type of the operand as bound, below the
+    /// coercion this use takes. An operand of a BETWEEN or an IN list that is itself a
+    /// leaf (a constant, a parameter, a column reference) is copied instead, one node for
+    /// one node; every use of a CASE's is this (card C-2u, D-5).
     ///
-    /// It reads the operand as bound that the first use holds. That is found
-    /// from the node the use belongs to, the nearest `Case` with an operand,
-    /// `And` or `Or` above it: of a `Case` its first argument; of the `And` or
-    /// `Or` of a BETWEEN or an IN list the left operand of its first argument,
-    /// which is the first comparison; and from there down through the coercion
-    /// nodes above the operand as bound, to the first node whose type is this
-    /// node's.
+    /// It reads the operand as bound that the first use holds, found from the nearest
+    /// `Case` with an operand, `And` or `Or` above it. Of a `Case` that is its first
+    /// argument. Of an `And` or `Or` it is the left operand of its first comparison: down
+    /// the first arguments, through the `And`s and `Or`s two comparisons of a list are
+    /// joined by, to the first node that is neither, whose first argument it is. From
+    /// there down through the coercion nodes above the operand as bound, to the first node
+    /// whose type is this node's.
     ///
-    /// How often the operand is evaluated is the construct's (PG 17.11, with a
-    /// volatile operand). The operand of a simple CASE is evaluated once, and
-    /// each `Operand` reads that value. Under a BETWEEN's or an IN list's
-    /// `And` or `Or` each `Operand` that is reached evaluates the operand
-    /// again, as 17.11's copies do: a BETWEEN twice, an IN list with a column
-    /// in it once per element reached.
+    /// How often the operand is evaluated is the construct's (PG 17.11, with a volatile
+    /// operand). The operand of a simple CASE is evaluated once, and each `Operand` reads
+    /// that value. Under a BETWEEN's or an IN list's `And` or `Or` each `Operand` that is
+    /// reached evaluates the operand again, as 17.11's copies do: a BETWEEN twice, an IN
+    /// list once for its constants together and once for each other element reached.
     Operand,
     /// `DEFAULT`, in a VALUES row or an UPDATE's SET: the target column's default.
     Default,
@@ -422,8 +436,6 @@ pub enum Head {
     /// `IS [NOT] DISTINCT FROM` of its two arguments, through their type's
     /// equality operator's function.
     IsDistinctFrom {
-        /// Whether `NOT` was written.
-        negated: bool,
         /// The equality operator, by id and name.
         operator: OpHead,
     },
@@ -442,14 +454,12 @@ pub enum Head {
         explicit: bool,
     },
     /// CASE. Arguments: the operand when `has_operand`, then each WHEN's
-    /// condition and result, then the ELSE result when `has_else`.
+    /// condition and result, then the ELSE result, NULL where none was written.
     Case {
         /// Whether an operand was written.
         has_operand: bool,
         /// How many WHEN clauses there are.
         whens: usize,
-        /// Whether an ELSE was written.
-        has_else: bool,
     },
     /// COALESCE of its arguments.
     Coalesce,
@@ -463,19 +473,6 @@ pub enum Head {
         /// The `=` operator's implementing function.
         function: crate::catalog::FuncRef,
     },
-    /// `[NOT] IN` a list. Arguments: the expression, then the list.
-    InList {
-        /// Whether `NOT` was written.
-        negated: bool,
-    },
-    /// `[NOT] IN` a subquery, through the `=` operator. Arguments: the
-    /// expression. Subqueries: one.
-    InSubquery {
-        /// Whether `NOT` was written.
-        negated: bool,
-        /// The comparison operator.
-        op: OpHead,
-    },
     /// `expr op ANY|ALL (array or subquery)`. Arguments: the expression and,
     /// for an array operand, the array. Subqueries: one for a subquery.
     Quantified {
@@ -484,11 +481,8 @@ pub enum Head {
         /// The comparison operator.
         op: OpHead,
     },
-    /// `[NOT] EXISTS`. Subqueries: one.
-    Exists {
-        /// Whether `NOT` was written.
-        negated: bool,
-    },
+    /// `EXISTS`. Subqueries: one.
+    Exists,
     /// A scalar subquery. Subqueries: one.
     ScalarSubquery,
     /// An array constructor; the node's type is the array type. A constructor's
@@ -528,6 +522,18 @@ pub struct Expr {
     pub args: Vec<Expr>,
     /// Its subqueries, in order.
     pub subqueries: Vec<Subquery>,
+    /// How many ANDs and ORs stand one in the first argument of the other from this node
+    /// down, 0 for every other node: the comparisons of an IN list are joined so, two at a
+    /// time, and two lists of different length are told apart here (card C-2u, D-9).
+    joined: u32,
+    /// Whether the node is what a USING or NATURAL join's merged column reads, put in where
+    /// the column was named: to PG17 that is a variable of the join, no expression that was
+    /// written, until the grouping check flattens it (card C-2u, D-1).
+    merged: bool,
+    /// Whether the node is an INSERT source's coercion to its column, put on a NULL of the
+    /// source (card C-2i, D-1): PG17 holds it over the source's output column, where it
+    /// does not fold (card C-2u, rework R2).
+    of_source: bool,
 }
 
 impl Expr {
@@ -542,6 +548,9 @@ impl Expr {
             head,
             args: Vec::new(),
             subqueries: Vec::new(),
+            joined: 0,
+            merged: false,
+            of_source: false,
         }
     }
 
@@ -557,6 +566,32 @@ impl Expr {
     /// A typed NULL: the placeholder a node leaves behind while it is moved.
     pub(crate) fn placeholder() -> Expr {
         Expr::leaf(crate::types::unknown(), Head::Const { text: None })
+    }
+
+    /// Whether the node is a length coercion, or a cast that changes the type alone, to a
+    /// type that is no array: over a NULL constant PG17's planner folds each to a NULL
+    /// constant, the coercion's strict function not checked (card C-2u, rework R2). An
+    /// array's coercion is a node for its elements, which is not folded, and an INSERT
+    /// source's is over a column.
+    pub(crate) fn length_or_type_alone(&self) -> bool {
+        let kind = match &self.head {
+            Head::LengthCoercion { .. } => true,
+            Head::Cast(cast) => cast.method == CastMethod::Binary,
+            _ => false,
+        };
+        kind && !self.of_source && crate::types::array_element(self.ty.oid).is_none()
+    }
+
+    /// Whether the expression is a NULL constant, alone or under a run of nodes of
+    /// [`Expr::length_or_type_alone`]. By iteration (B6).
+    pub(crate) fn folds_to_null(&self) -> bool {
+        let mut node = self;
+        while node.length_or_type_alone()
+            && let [arg] = node.args.as_slice()
+        {
+            node = arg;
+        }
+        matches!(node.head, Head::Const { text: None })
     }
 
     /// A column reference of the given level.
@@ -579,6 +614,9 @@ impl Expr {
             },
             args: Vec::new(),
             subqueries: Vec::new(),
+            joined: 0,
+            merged: false,
+            of_source: false,
         }
     }
 
@@ -591,13 +629,36 @@ impl Expr {
         for subquery in &subqueries {
             var_level = var_level.min(subquery_level(&subquery.query));
         }
+        let joined = match head {
+            Head::And | Head::Or => args
+                .first()
+                .map_or(0, |first| first.joined)
+                .saturating_add(1),
+            _ => 0,
+        };
         Expr {
             ty,
             var_level,
             head,
             args,
             subqueries,
+            joined,
+            merged: false,
+            of_source: false,
         }
+    }
+
+    /// This expression as what a join's merged column reads. A reference to a column stays
+    /// what it is: the variable of the entry it names.
+    pub(crate) fn into_merged(mut self) -> Expr {
+        self.merged = !matches!(self.head, Head::Column { .. });
+        self
+    }
+
+    /// This expression as an INSERT source's coercion to its column.
+    pub(crate) fn into_of_source(mut self) -> Expr {
+        self.of_source = true;
+        self
     }
 
     /// The node's type.
@@ -657,33 +718,15 @@ impl Expr {
         Pairs::new(table).expr(self, other)
     }
 
-    /// Whether a later use of an operand below this node reads it here
-    /// ([`Head::Operand`]'s rule; card C-2m): a CASE with an operand, an AND
-    /// or an OR.
-    pub(crate) fn holds_operand(&self) -> bool {
-        matches!(
-            self.head,
-            Head::And
-                | Head::Or
-                | Head::Case {
-                    has_operand: true,
-                    ..
-                }
-        )
-    }
-
-    /// The operand this node reads, when it is a later use of one under
-    /// `holder`, by the rule of [`Head::Operand`]'s doc (card C-2m); `None`
-    /// for every other node, and under no holder.
-    pub(crate) fn operand_read<'a>(&self, holder: Option<&'a Expr>) -> Option<&'a Expr> {
+    /// The operand this node reads, when it is a later use of one ([`Head::Operand`]) and
+    /// `held` is what the walk has for it; `None` for every other node. The operand of a
+    /// simple CASE is never read: PG17 has a node of its own for it, equal to no
+    /// written operand.
+    pub(crate) fn operand_read<'a>(&self, held: Held<'a>) -> Option<&'a Expr> {
         if !matches!(self.head, Head::Operand) {
             return None;
         }
-        let first = holder?.args.first()?;
-        let mut node = match holder?.head {
-            Head::Case { .. } => first,
-            _ => first.args.first()?,
-        };
+        let mut node = held.operand?;
         while node.ty != self.ty {
             match node.head {
                 Head::Cast(_) | Head::LengthCoercion { .. } => node = node.args.first()?,
@@ -698,28 +741,56 @@ impl Expr {
     /// arguments and subqueries, these compared by [`Pairs`] (card C-2s, D-9). The
     /// binder steps `same_as` through it where
     /// it reads a reference to a join's merged column as that column's
-    /// expansion (§2.6; verdict C-2k, R1).
-    pub(crate) fn same_node(&self, other: &Expr, table: &[Rte]) -> bool {
-        Pairs::new(table).node(self, other)
+    /// expansion (§2.6; verdict C-2k, R1): one of the level `level` is the expression it
+    /// reads.
+    pub(crate) fn same_node(&self, other: &Expr, table: &[Rte], level: usize) -> bool {
+        let mut pairs = Pairs::new(table);
+        pairs.flattened = Some(level);
+        pairs.node(self, other)
+    }
+}
+
+/// What a walk down an expression holds for the later uses of an operand below it
+/// ([`Head::Operand`]).
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Held<'a> {
+    /// The operand, from the first use.
+    operand: Option<&'a Expr>,
+    /// Whether the node is the first argument of an AND or an OR, whose first
+    /// comparison is its own then, so that a list's is looked for once.
+    first: bool,
+}
+
+impl<'a> Held<'a> {
+    /// What the arguments of `node` have, `self` being what it has.
+    pub(crate) fn below(self, node: &'a Expr) -> Held<'a> {
+        let operand = match node.head {
+            Head::Case {
+                has_operand: true, ..
+            } => None,
+            Head::And | Head::Or if self.first => self.operand,
+            Head::And | Head::Or => {
+                let mut first = node.args.first();
+                while let Some(next) = first
+                    && matches!(next.head, Head::And | Head::Or)
+                {
+                    first = next.args.first();
+                }
+                first.and_then(|comparison| comparison.args.first())
+            }
+            _ => self.operand,
+        };
+        Held {
+            operand,
+            first: matches!(node.head, Head::And | Head::Or),
+        }
     }
 
-    /// Whether this node is a NOT IN over a subquery and `other` the IN it denies, their
-    /// arguments aside: to PG17 the one is a NOT over the other, so a GROUP BY key that
-    /// is the IN groups it (card C-2s, D-9).
-    pub(crate) fn denies(&self, other: &Expr, table: &[Rte]) -> bool {
-        match (&self.head, &other.head) {
-            (
-                Head::InSubquery { negated: true, op },
-                Head::InSubquery {
-                    negated: false,
-                    op: denied,
-                },
-            ) => {
-                op == denied
-                    && self.args.len() == other.args.len()
-                    && Pairs::new(table).subqueries(self, other)
-            }
-            _ => false,
+    /// [`Held::below`]'s, for the argument at `place`.
+    pub(crate) fn of_argument(self, place: usize) -> Held<'a> {
+        Held {
+            first: self.first && place == 0,
+            ..self
         }
     }
 }
@@ -759,6 +830,9 @@ struct Pairs<'t> {
     to: BTreeMap<usize, usize>,
     /// The same map read backwards, so that it is one to one.
     from: BTreeMap<usize, usize>,
+    /// The level whose merged columns are the expressions they read, where the grouping
+    /// check compares; none elsewhere.
+    flattened: Option<usize>,
 }
 
 /// A query as PG17's one Query has it: the body in its parentheses, and the clauses
@@ -940,17 +1014,42 @@ impl<'q> Whole<'q> {
     }
 }
 
-/// A select item as a key of type `ty` was compared with it: without the conversion to
-/// a set operation's common type, which came after (§3.6).
-fn as_sorted(item: &Expr, ty: PgType) -> &Expr {
+/// Whether `call` is a call of the function of the length coercion `cast`, its typmod and
+/// flag written as constants: one node to PG17. The value is the first argument of both.
+fn length_call(cast: &Expr, call: &Expr) -> bool {
+    let (Head::LengthCoercion { function, explicit }, Head::Func(head)) = (&cast.head, &call.head)
+    else {
+        return false;
+    };
+    let constant = |at: usize, value: String| matches!(call.args.get(at).map(|arg| &arg.head), Some(Head::Const { text: Some(text) }) if *text == value);
+    *function == head.function
+        && cast.ty.oid == call.ty.oid
+        && constant(1, cast.ty.typmod.to_string())
+        && (call.args.len() == 2 || call.args.len() == 3 && constant(2, explicit.to_string()))
+}
+
+/// What the binder converted, where it put `item`, an output of a query, under an implicit
+/// conversion: to a set operation's common type, or to what an IN or ANY compares (§3.6).
+/// PG17 leaves the output as it was written and holds the conversion beside the query. No
+/// item is written as an implicit conversion, but a merged column can read one.
+fn converted(item: &Expr) -> Option<&Expr> {
     match (&item.head, item.args.first()) {
         (Head::Cast(cast), Some(arg))
-            if item.ty != ty && cast.context == CoercionContext::Implicit =>
+            if cast.context == CoercionContext::Implicit && !item.merged =>
         {
-            arg
+            Some(arg)
         }
-        _ => item,
+        _ => None,
     }
+}
+
+/// A select item as a key was compared with it: as it was written, without the conversions
+/// that came after.
+fn as_sorted(mut item: &Expr) -> &Expr {
+    while let Some(arg) = converted(item) {
+        item = arg;
+    }
+    item
 }
 
 impl<'t> Pairs<'t> {
@@ -960,6 +1059,7 @@ impl<'t> Pairs<'t> {
             table,
             to: BTreeMap::new(),
             from: BTreeMap::new(),
+            flattened: None,
         }
     }
 
@@ -986,16 +1086,12 @@ impl<'t> Pairs<'t> {
         // below it. The two are a pair the walk met, so where both nodes are
         // later uses their operands were paired by it too, as the first uses,
         // and the operand below is not compared again.
-        let mut stack = vec![(a, b, None, None)];
+        let mut stack = vec![(a, b, Held::default(), Held::default())];
         while let Some((a, b, a_holder, b_holder)) = stack.pop() {
             if self.node(a, b) {
-                let (a_holder, b_holder) = if a.holds_operand() {
-                    (Some(a), Some(b))
-                } else {
-                    (a_holder, b_holder)
-                };
-                for (x, y) in a.args.iter().zip(b.args.iter()) {
-                    stack.push((x, y, a_holder, b_holder));
+                let (a_holder, b_holder) = (a_holder.below(a), b_holder.below(b));
+                for (at, (x, y)) in a.args.iter().zip(b.args.iter()).enumerate() {
+                    stack.push((x, y, a_holder.of_argument(at), b_holder.of_argument(at)));
                 }
                 continue;
             }
@@ -1011,9 +1107,13 @@ impl<'t> Pairs<'t> {
     /// [`Expr::same_node`].
     fn node(&mut self, a: &'t Expr, b: &'t Expr) -> bool {
         a.ty == b.ty
+            && a.joined == b.joined
+            && (a.merged == b.merged || self.flattened == Some(a.var_level.min(b.var_level)))
             && self.head(&a.head, &b.head)
             && a.args.len() == b.args.len()
             && self.subqueries(a, b)
+            || length_call(a, b)
+            || length_call(b, a)
     }
 
     /// Whether two nodes hold the same subqueries.
@@ -1041,8 +1141,63 @@ impl<'t> Pairs<'t> {
                     clause: _,
                 },
             ) => self.entry(*rte, *rte_b) && attno == attno_b && name == name_b,
+            // How a conversion was written is not compared (PG17's `CoercionForm`): a
+            // cast, one the binder put in, and a call of the cast's function. Nor is its
+            // method: the two types and the function decide it, and what a merged column
+            // relabels is what a cast to no typmod is.
+            // The length coercion of an array's elements is: it is a call in the element's
+            // expression.
+            (Head::Cast(a), Head::Cast(b)) => a.function == b.function && a.length == b.length,
+            (Head::Cast(cast), Head::Func(call)) | (Head::Func(call), Head::Cast(cast)) => {
+                cast.method == CastMethod::Function
+                    && cast.function.as_ref() == Some(&call.function)
+            }
             (x, y) => x == y,
         }
+    }
+
+    /// Whether an output column of two bodies is the same expression, `a` and `b` giving
+    /// its cells by row: a SELECT's one item, or a VALUES list's one a row. A conversion of
+    /// the output stands over every cell; the one to a VALUES column's own type is written
+    /// in the cells, to PG17 too, and never over all of them. The column's typmod, the one
+    /// its cells share, is compared as well: a call of a length coercion's function has
+    /// none, and the conversion beside the query is of a value with that typmod. What each
+    /// conversion is to, the outputs and the common types of the bodies say.
+    fn output_column(
+        &mut self,
+        rows: usize,
+        a: impl Fn(usize) -> Option<&'t Expr>,
+        b: impl Fn(usize) -> Option<&'t Expr>,
+    ) -> bool {
+        // How many conversions stand over every cell of the column.
+        fn over<'t>(cells: impl Iterator<Item = &'t Expr>) -> usize {
+            cells
+                .map(|cell| std::iter::successors(converted(cell), |cell| converted(cell)).count())
+                .min()
+                .unwrap_or(0)
+        }
+        fn written(mut cell: &Expr, over: usize) -> &Expr {
+            for _ in 0..over {
+                cell = converted(cell).unwrap_or(cell);
+            }
+            cell
+        }
+        fn shared<'t>(mut cells: impl Iterator<Item = &'t Expr>) -> i32 {
+            let first = cells.next().map_or(-1, |cell| cell.ty.typmod);
+            if cells.all(|cell| cell.ty.typmod == first) {
+                first
+            } else {
+                -1
+            }
+        }
+        let layers = over((0..rows).filter_map(&a));
+        if layers != over((0..rows).filter_map(&b)) {
+            return false;
+        }
+        let a = |row| a(row).map(|cell| written(cell, layers));
+        let b = |row| b(row).map(|cell| written(cell, layers));
+        shared((0..rows).filter_map(a)) == shared((0..rows).filter_map(b))
+            && (0..rows).all(|row| self.option(a(row), b(row)))
     }
 
     /// Whether both sides have an expression, the same, or neither has.
@@ -1072,8 +1227,13 @@ impl<'t> Pairs<'t> {
                 !a.rows.is_empty()
                     && a.rows.len() == b.rows.len()
                     && a.outputs == b.outputs
-                    && a.rows.iter().zip(&b.rows).all(|(a, b)| {
-                        a.len() == b.len() && a.iter().zip(b).all(|(a, b)| self.expr(a, b))
+                    && a.rows.iter().zip(&b.rows).all(|(a, b)| a.len() == b.len())
+                    && (0..a.outputs.len()).all(|at| {
+                        let cell = |rows: &'t [Vec<Expr>], row: usize| {
+                            rows.get(row).and_then(|cells| cells.get(at))
+                        };
+                        let (x, y) = (&a.rows, &b.rows);
+                        self.output_column(x.len(), |row| cell(x, row), |row| cell(y, row))
                     })
             }
             (SetExpr::SetOperation { .. }, SetExpr::SetOperation { .. }) => {
@@ -1173,7 +1333,7 @@ impl<'t> Pairs<'t> {
         let joins = a.from.iter().zip(&b.from);
         items
             .map(|(a, b)| (&a.expr, &b.expr))
-            .all(|(a, b)| self.expr(a, b))
+            .all(|(a, b)| self.output_column(1, |_| Some(a), |_| Some(b)))
             && self.option(a.where_clause.as_ref(), b.where_clause.as_ref())
             && self.option(a.having.as_ref(), b.having.as_ref())
             && joins
@@ -1266,7 +1426,7 @@ impl<'t> Pairs<'t> {
         *key.numbered.output.get_or_init(|| {
             outputs
                 .iter()
-                .position(|output| self.siblings(as_sorted(output, of.ty), of))
+                .position(|output| self.siblings(as_sorted(output), of))
         })
     }
 
@@ -1312,9 +1472,15 @@ impl PartialEq for Expr {
                 head,
                 args,
                 subqueries,
+                joined,
+                merged,
+                of_source,
             } = a;
             if *ty != b.ty
                 || *var_level != b.var_level
+                || *joined != b.joined
+                || *merged != b.merged
+                || *of_source != b.of_source
                 || *head != b.head
                 || args.len() != b.args.len()
                 || *subqueries != b.subqueries
@@ -1349,6 +1515,9 @@ impl Clone for Expr {
                 head: node.head.clone(),
                 args,
                 subqueries: node.subqueries.clone(),
+                joined: node.joined,
+                merged: node.merged,
+                of_source: node.of_source,
             });
         }
         copies.pop_front().unwrap_or_else(Expr::placeholder)
