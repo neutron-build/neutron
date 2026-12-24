@@ -385,11 +385,13 @@ impl Vector {
 
     /// Make the row's value NULL, or not.
     pub fn set_null(&mut self, row: usize, null: bool) -> Result<(), ExecError> {
-        if self.valid.is_none() && null {
-            self.valid = Some(filled(true, self.len(), 0, &mut self.memory)?);
-        }
-        if self.valid.is_none() && row >= self.len() {
-            return Err(no_row());
+        if self.valid.is_none() {
+            if row >= self.len() {
+                return Err(no_row());
+            }
+            if null {
+                self.valid = Some(filled(true, self.len(), 0, &mut self.memory)?);
+            }
         }
         self.mark(row, null)
     }
@@ -520,10 +522,11 @@ impl Vector {
         }
     }
 
-    /// Write a [`Kind::Bytes`] value.
+    /// Write a [`Kind::Bytes`] value. When it is refused the vector is as it was.
     pub fn set_bytes(&mut self, row: usize, bytes: &[u8]) -> Result<(), ExecError> {
-        if !matches!(self.data, Data::Bytes(_)) {
-            return Err(wrong_form());
+        // First, for what is in the heap is not taken out again.
+        if row >= self.cells::<Span>()?.len() {
+            return Err(no_row());
         }
         let span = self.store(bytes)?;
         self.set_span(row, span)
@@ -550,9 +553,13 @@ impl Vector {
     }
 
     /// Add `more` rows at the end, none NULL. When it is refused the vector has the rows it had.
+    /// A constant has one row for all, and takes none.
     pub fn extend(&mut self, more: usize) -> Result<(), ExecError> {
         fn fill<T: Copy + Default>(cells: &mut Vec<T>, len: usize) {
             cells.resize(len, T::default());
+        }
+        if self.constant {
+            return Err(ExecError::Internal("a constant with more than its row"));
         }
         let len = self.len().checked_add(more).ok_or_else(|| full(more))?;
         let memory = &mut self.memory;
@@ -579,7 +586,7 @@ impl Vector {
 
     /// Add these rows of `from`, NULLs included, at the end: how an operator copies what it
     /// keeps into a vector of its own account. When it is refused the vector has the rows it
-    /// had.
+    /// had. Values of another form are refused, though there be none of them.
     pub fn append<R>(&mut self, from: &Vector, rows: R) -> Result<(), ExecError>
     where
         R: ExactSizeIterator<Item = usize> + Clone,
@@ -593,6 +600,9 @@ impl Vector {
                 *to = *of.get(at).ok_or_else(no_row)?;
             }
             Ok(())
+        }
+        if self.form() != from.form() {
+            return Err(wrong_form());
         }
         let (first, step) = (self.len(), from.stride());
         let (bytes, elements) = (self.heap.len(), self.elements_mut().map(|e| e.len()));
@@ -668,6 +678,7 @@ impl Vector {
             }
             (Data::Numeric(_), Data::Numeric(of)) => {
                 let cell = match *of.get(at).ok_or_else(no_row)? {
+                    Num::Big(_) if row >= self.len() => return Err(no_row()),
                     Num::Big(span) => Num::Big(self.store(from.bytes(span)?)?),
                     other => other,
                 };
@@ -684,7 +695,7 @@ impl Vector {
     }
 
     /// Write an array: the elements at `of` in `elements`, and its shape's bytes
-    /// ([`ArrayCell::shape`]).
+    /// ([`ArrayCell::shape`]). When it is refused the vector has the values it had.
     pub fn set_array(
         &mut self,
         row: usize,
@@ -692,22 +703,26 @@ impl Vector {
         of: Span,
         shape: &[u8],
     ) -> Result<(), ExecError> {
-        if !matches!(self.data, Data::Array(..)) {
-            return Err(wrong_form());
-        }
-        let shape = self.store(shape)?;
-        let Data::Array(arrays, mine) = &mut self.data else {
+        let Data::Array(arrays, mine) = &self.data else {
             return Err(wrong_form());
         };
-        let cell = arrays.get_mut(row).ok_or_else(no_row)?;
+        if row >= arrays.len() {
+            return Err(no_row());
+        }
         // As a heap's bytes: the elements of all the arrays are counted by a u32.
         let (first, len) = (mine.len(), of.len as usize);
         let start = u32::try_from(first).map_err(|_| full(len))?;
         u32::try_from(first.saturating_add(len)).map_err(|_| full(len))?;
+        let bytes = self.heap.len();
+        let shape = self.store(shape)?;
+        let Data::Array(arrays, mine) = &mut self.data else {
+            return Err(wrong_form());
+        };
         let from = of.start as usize;
-        mine.append(elements, from..from.saturating_add(len))?;
+        mine.append(elements, from..from.saturating_add(len))
+            .inspect_err(|_| self.heap.truncate(bytes))?;
         let elements = Span { start, len: of.len };
-        *cell = ArrayCell { elements, shape };
+        arrays[row] = ArrayCell { elements, shape };
         self.has_value(row)
     }
 
@@ -725,8 +740,9 @@ impl Vector {
 /// from many. Its pieces go into the vector's heap at once, so nothing is held twice and
 /// nothing uncharged. Dropped before it is finished, it leaves nothing behind.
 ///
-/// It takes `write!` too, which cannot say why it failed: [`Writer::finish`] and
-/// [`Writer::span`] then give the refusal.
+/// A piece that was refused is never passed over: [`Writer::finish`] and [`Writer::span`] give
+/// the refusal again, so that no value has a hole. That is how `write!` is used, which cannot
+/// say why it failed.
 #[derive(Debug)]
 pub struct Writer<'v> {
     vector: &'v mut Vector,
@@ -739,7 +755,9 @@ impl Writer<'_> {
     /// Add a piece.
     #[inline]
     pub fn push(&mut self, piece: &[u8]) -> Result<(), ExecError> {
-        self.vector.put(piece)
+        self.vector
+            .put(piece)
+            .inspect_err(|refused| self.refused = Some(refused.clone()))
     }
 
     /// What is written so far.
@@ -749,31 +767,30 @@ impl Writer<'_> {
 
     /// End the value and give its span, for a cell that holds one, as [`Num::Big`].
     pub fn span(mut self) -> Result<Span, ExecError> {
-        self.end()
+        let span = self.end()?;
+        self.finished = true;
+        Ok(span)
     }
 
     /// End the value: it is the row's of a [`Kind::Bytes`] vector.
     pub fn finish(mut self, row: usize) -> Result<(), ExecError> {
         let span = self.end()?;
-        self.vector.set_span(row, span)
+        self.vector.set_span(row, span)?;
+        self.finished = true;
+        Ok(())
     }
 
     fn end(&mut self) -> Result<Span, ExecError> {
-        if let Some(refused) = self.refused.take() {
-            return Err(refused);
+        match self.refused.take() {
+            Some(refused) => Err(refused),
+            None => self.vector.since(self.start),
         }
-        let span = self.vector.since(self.start)?;
-        self.finished = true;
-        Ok(span)
     }
 }
 
 impl std::fmt::Write for Writer<'_> {
     fn write_str(&mut self, piece: &str) -> std::fmt::Result {
-        self.push(piece.as_bytes()).map_err(|refused| {
-            self.refused = Some(refused);
-            std::fmt::Error
-        })
+        self.push(piece.as_bytes()).map_err(|_| std::fmt::Error)
     }
 }
 

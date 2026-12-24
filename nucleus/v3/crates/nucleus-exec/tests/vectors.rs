@@ -450,6 +450,7 @@ fn rows_that_are_kept_are_charged_to_who_keeps_them() {
             let mut other = Vector::new(other, 1, &of).unwrap();
             other.set_null(0, null).unwrap();
             assert!(kept.append(&other, [0].into_iter()).is_err(), "{form:?}");
+            assert!(kept.append(&other, 0..0).is_err(), "{form:?}");
             assert!(kept.copy(0, &other, 0).is_err(), "{form:?}");
         }
         assert!(kept.copy(0, &from, 3).is_err() && kept.copy(4, &from, 0).is_err());
@@ -479,7 +480,8 @@ fn rows_that_are_kept_are_charged_to_who_keeps_them() {
         let (_, of) = account(1 << 16);
         let (from, mut one) = (three(form, &of), Vector::new(form, 0, &of).unwrap());
         one.append(&from, [1].into_iter()).unwrap();
-        let one = one.into_constant().unwrap();
+        let mut one = one.into_constant().unwrap();
+        assert!(one.append(&from, 0..1).is_err() && one.len() == 1);
         let mut kept = Vector::new(form, 0, &of).unwrap();
         kept.append(&one, 5..8).unwrap();
         let rows = [0, 1, 2].map(|row| seen(&kept, row));
@@ -512,6 +514,14 @@ fn a_vector_of_arrays_is_made_and_used_again_by_its_form() {
     let used = capped.used();
     assert!(long.set_array(0, &arrays, all, b"shape").is_err());
     assert_eq!(capped.used(), used);
+    // Refused for its elements or its row, nothing of a value stays in the heap.
+    let ints = Vector::new(Kind::Int4, 1, &of).unwrap();
+    let ends = [&mut arrays, &mut long].map(|vector| vector.store(b"").unwrap());
+    assert!(arrays.set_array(0, &ints, all, b"shape").is_err());
+    assert!(arrays.set_array(3, &long, all, b"shape").is_err());
+    assert!(long.set_bytes(1, b"no row").is_err());
+    let after = [&mut arrays, &mut long].map(|vector| vector.store(b"").unwrap());
+    assert_eq!(after, ends);
 }
 
 #[test]
@@ -541,6 +551,11 @@ fn a_value_is_written_piece_by_piece() {
     let refused = out.finish(0).unwrap_err();
     assert_eq!(refused.parts().sqlstate, "53200");
     assert_eq!(vector.get_text(0), Ok(""));
+    // Nor is there a value with a hole where a refusal was passed over.
+    let mut out = vector.writer();
+    assert!(out.push(&[b'x'; 90]).is_err());
+    out.push(b"y").unwrap();
+    assert!(out.finish(0).is_err());
     let mut one = vector.writer();
     one.push(b"d").unwrap();
     assert_eq!(one.span().unwrap(), Span { start: 7, len: 1 });
@@ -549,6 +564,7 @@ fn a_value_is_written_piece_by_piece() {
     let mut out = vector.writer();
     out.push(b"\xff").unwrap();
     assert!(out.finish(2).is_err());
+    assert_eq!(vector.writer().span().unwrap(), Span { start: 8, len: 0 });
     let mut raw = vector.writer();
     raw.push(b"\xff").unwrap();
     raw.finish(0).unwrap();
