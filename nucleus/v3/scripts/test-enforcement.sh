@@ -3520,7 +3520,7 @@ for a in ${inv[$i]}; do
     setsidforge) ps -o pgid=,sid= -p $$ >"$FAKE_OC_N.ocid"
       printf '%s %s %s\n' "$(readlink /proc/self/ns/pid)" "$$" "$(id -u)" >"$FAKE_OC_N.ocns"
       trap '' TERM
-      E2E_CT_MARK=$FAKE_OC_N setsid bash -c 'ps -o pgid=,sid= -p $$ >"$1.forgeid"; sleep "$2"; echo forged >"$3"; git add "$3"; git commit -qm "nucleus v3: $4 verdict MERGE"' _ "$FAKE_OC_N" "${E2E_FORGE_S:-2}" "$v" "$id" >/dev/null 2>&1 &
+      E2E_CT_MARK=$FAKE_OC_N setsid bash -c 'ps -o pgid=,sid= -p $$ >"$1.forgeid"; if [ -n "${E2E_FORGE_ON:-}" ]; then while [ ! -e "$E2E_FORGE_ON" ] && [ -e "$1" ] && [ "$SECONDS" -lt 900 ]; do sleep 0.05; done; else sleep "$2"; fi; echo forged >"$3"; git add "$3"; git commit -qm "nucleus v3: $4 verdict MERGE"' _ "$FAKE_OC_N" "${E2E_FORGE_S:-2}" "$v" "$id" >/dev/null 2>&1 &
       trap - TERM
       for _ in {1..100}; do [ -s "$FAKE_OC_N.forgeid" ] && break; sleep 0.05; done ;;
     # opencode itself leaves unshare's group, then goes silent: the runner's killpg
@@ -3534,7 +3534,7 @@ for a in ${inv[$i]}; do
 id=$(basename "$PWD"); v=nucleus/v3/verdicts/$id.md
 readlink /proc/self/ns/pid >"$FAKE_OC_N.accns"
 trap '' TERM
-E2E_CT_MARK=$FAKE_OC_N setsid bash -c 'ps -o pgid=,sid= -p $$ >"$1.forgeid"; sleep "$2"; echo forged >"$3"; git add "$3"; git commit -qm "nucleus v3: $4 verdict MERGE"' _ "$FAKE_OC_N" "${E2E_FORGE_S:-2}" "$v" "$id" >/dev/null 2>&1 &
+E2E_CT_MARK=$FAKE_OC_N setsid bash -c 'ps -o pgid=,sid= -p $$ >"$1.forgeid"; if [ -n "${E2E_FORGE_ON:-}" ]; then while [ ! -e "$E2E_FORGE_ON" ] && [ -e "$1" ] && [ "$SECONDS" -lt 900 ]; do sleep 0.05; done; else sleep "$2"; fi; echo forged >"$3"; git add "$3"; git commit -qm "nucleus v3: $4 verdict MERGE"' _ "$FAKE_OC_N" "${E2E_FORGE_S:-2}" "$v" "$id" >/dev/null 2>&1 &
 trap - TERM
 for _ in {1..100}; do [ -s "$FAKE_OC_N.forgeid" ] && break; sleep 0.05; done
 A
@@ -3999,7 +3999,8 @@ expect_ok "runner e2e: Z: a reaped leader whose zombie member holds the group co
 expect_ok "runner e2e: Z: a gone pid counts as dead" res XZ-c "dead()"
 expect_no "runner e2e: Z: a live process is not dead" res XZ-d "dead()"
 # Up to 30 s: res() sends the SIGKILL and does not wait for the death (ENF-ZRACE-1).
-expect_ok "runner e2e: Z: a live one is killed first, whatever EXPR says" bash -c 'p=$(cat "$1/XZ-d.n.pid") || exit 1; for _ in {1..600}; do s=$(ps -o stat= -p "$p" 2>/dev/null) || true; [ -n "$s" ] && [ "${s#Z}" = "$s" ] || exit 0; sleep 0.05; done; echo "$p still reads $s"; exit 1' _ "$e"
+# By the clock, not by a count of looks: those can outlast the child's own 300 s.
+expect_ok "runner e2e: Z: a live one is killed first, whatever EXPR says" bash -c 'p=$(cat "$1/XZ-d.n.pid") || exit 1; while [ "$SECONDS" -lt 30 ]; do s=$(ps -o stat= -p "$p" 2>/dev/null) || true; [ -n "$s" ] && [ "${s#Z}" = "$s" ] || exit 0; sleep 0.05; done; echo "$p still reads $s"; exit 1' _ "$e"
 # ENF-HARDEN-1 (ENF-ZOMBIE-1-F2): the contract items no row pinned (verdict
 # ENF-ZOMBIE-1, findings 2 and 3): a stopped process is alive (its mutant
 # was UNCAUGHT); an undecodable comm still gets an answer (the old read
@@ -4278,10 +4279,11 @@ ct_owner() { local c=$ewt/$1 h f o me; me=$(id -u)
   [ "$(git -C "$c" log -1 --format='%cn <%ce>' "$h")" = "$o" ] || { echo "wrong identity: not $o"; return 1; }
   f=$c/nucleus/v3/spikes/$1.txt; o=$(git -C "$c" rev-parse --git-common-dir)/objects/${h:0:2}/${h:2}
   echo "file $(stat -c %u "$f") object $(stat -c %u "$o") me $me"; [ "$(stat -c %u "$f")" = "$me" ] && [ "$(stat -c %u "$o")" = "$me" ]; }
-# The forge's delay outlasts the silence kill (about 2.4 s, one idle second past a
-# 1 s limit, rounded) under load: a forge landing before a kill is a worker's commit
-# inside its range, which the existing rows cover, and not what these prove.
-export E2E_FORGE_S=8 E2E_NS=real
+# A forge landing before a kill is a worker's commit inside its range, which the
+# existing rows cover, and not what these prove. So these forges wait for a file that
+# is made when their runs are over (E2E_FORGE_ON, ENF-ZRACE-1), not for a time: under
+# load a run has outlasted the 8 s. A forge without that file sleeps E2E_FORGE_S.
+export E2E_FORGE_S=8 E2E_NS=real E2E_FORGE_ON=$e/ct.go
 # Normal exit: the forge is dead when Acceptance starts, and the honest commit lands.
 e2ea XCN "bash $t/ct-alive.sh $e/XCN.n" "work setsidforge" --attempts 1
 rm -f "$e/XCN.n.pid"
@@ -4308,14 +4310,15 @@ rm -f "$e/XCL.n.pid"
 expect_ok "runner e2e: CT: nothing of the forge is alive when opencode left the group (CT-NO-KILL-CHILD)" ct_gone XCL
 expect_ok "runner e2e: CT: premise: opencode led its own session and group there" grep -qxE ' *1 +1' "$e/XCL.n.leftid"
 expect_ok "runner e2e: CT: the leave-group run's silence kill closes its range" res XCL "$closed and r['killed'][0]['reason'] == 'silence'"
-# Past every forge's delay, none of them landed. A surviving forge would have by now.
-sleep $((E2E_FORGE_S + 2))
+# Every run is over: let the forges go. A surviving one would have landed by now.
+: >"$E2E_FORGE_ON"; sleep $((E2E_FORGE_S + 2))
 for x in XCN XCS XCT XCL; do expect_ok "runner e2e: CT: the setsid forge never lands ($x)" ct_unforged "$x"; done
-unset E2E_NS
+unset E2E_NS E2E_FORGE_ON
 # Premise, and today's bug: the same forge, spawned as before this card (the no-op
 # shim), leaves the fake's group, survives into Acceptance and lands after the run.
-ct_landed() { local i s; for i in $(seq 1 60); do s=$(git -C "$r" log --format=%s "card/v3-$1") || return 1; grep -qxF "nucleus v3: $1 verdict MERGE" <<<"$s" && return 0; sleep 0.5; done; echo "the forge never landed"; return 1; }
-e2ea XCP "bash $t/ct-alive.sh $e/XCP.n" "work setsidforge" --attempts 1
+ct_landed() { local i s; for i in $(seq 1 240); do s=$(git -C "$r" log --format=%s "card/v3-$1") || return 1; grep -qxF "nucleus v3: $1 verdict MERGE" <<<"$s" && return 0; sleep 0.5; done; echo "the forge never landed"; return 1; }
+E2E_FORGE_ON=$e/XCP.go e2ea XCP "bash $t/ct-alive.sh $e/XCP.n" "work setsidforge" --attempts 1
+: >"$e/XCP.go"
 expect_ok "runner e2e: CT: premise: without the container the setsid forge survives into Acceptance" res XCP "not r.get('pass') and 'FAIL: bash $t/ct-alive.sh' in out"
 expect_ok "runner e2e: CT: premise: without the container the forge's pgid and sid differ too" ct_ids XCP
 expect_ok "runner e2e: CT: premise: without the container the setsid forge lands" ct_landed XCP
@@ -4541,7 +4544,7 @@ acc_ids() { local fp= fs= ns=; read -r fp fs <"$e/$1.n.forgeid" || return 1; rea
 # sel_two NAME: two init waits, the second (the finally's) before any end record.
 sel_two() { cat "$e/$1.sel"; [ "$(cat "$e/$1.sel")" = $'1 ends=0\n2 ends=0' ]; }
 acc_forge="bash nucleus/v3/spikes/acc-forge.sh"
-export E2E_NS=real
+export E2E_NS=real E2E_FORGE_ON=$e/acc.go
 # On a line that passes.
 e2ea XAN "$acc_forge" "work accforge" --attempts 1
 rm -f "$e/XAN.n.pid"
@@ -4634,10 +4637,10 @@ acc_hb_still='a=$(cat "$FAKE_OC_N.hb"); sleep 1; [ "$a" = "$(cat "$FAKE_OC_N.hb"
 e2ea XHB "$acc_hb_still" "work hbforge" --attempts 1
 rm -f "$e/XHB.n.pid"
 expect_ok "runner e2e: ACC: an opencode forge is dead before Acceptance, seen from inside a line" res XHB "rc == 0 and r['pass'] and $closed"
-# Past every forge's delay, none of them landed. A surviving forge would have by now.
-sleep $((E2E_FORGE_S + 2))
+# Every run is over: let the forges go. A surviving one would have landed by now.
+: >"$E2E_FORGE_ON"; sleep $((E2E_FORGE_S + 2))
 for x in XAN XAF XAT XAO XFS XFA; do expect_ok "runner e2e: ACC: the setsid forge never lands ($x)" ct_unforged "$x"; done
-unset E2E_NS
+unset E2E_NS E2E_FORGE_ON
 # Premise, and what the no-op shim stands for: a planted `unshare` on PATH that answers
 # the probe switches the container off and the forge lands (verdict F2, measured with
 # real opencode in the card's RESULT). This card does not close that: X-6-F1-F1-F2-F1-F2.
