@@ -28,7 +28,7 @@
 //! EXECUTE only on the calls left in its plan (§8 O-8): stricter than PG17,
 //! as the doc says, since the record is made at binding, before any plan.
 //! It does not hold what PG17 never checks (§5.1, §8 O-8): ORDER BY's
-//! ordering, UNION ALL, the ON CONFLICT arbiter's equality, the hash functions
+//! ordering (WITH TIES' equality it does, card C-2w), UNION ALL, the ON CONFLICT arbiter's equality, the hash functions
 //! of a hashed grouping or subquery, the input of an unknown constant, or the
 //! output of a value to the client (card C-2h, draft 4).
 
@@ -262,6 +262,8 @@ pub fn record(statement: &BoundStatement, catalog: &dyn Catalog) -> PrivRecord {
         types: Vec::new(),
         negators: Vec::new(),
         expanded: Vec::new(),
+        followed: HashSet::new(),
+        compared: HashSet::new(),
     }
     .run();
     record
@@ -282,9 +284,9 @@ struct Place {
     /// Whether the node is among a body's calls: no list and no subquery
     /// side is judged there (D-12).
     in_body: bool,
-    /// Whether the node is in one of the catalog's expressions (rule j): the
-    /// closure's step 4 reads the statement's operator calls alone.
-    cataloged: bool,
+    /// Whether the node is a top-level AND-term of a WHERE or an ON: where PG17
+    /// makes a join of an ANY subquery (`pull_up_sublinks`; card C-2w).
+    joins: bool,
     /// Below a node of [`Expr::length_or_type_alone`]: whether the run it is in stands
     /// over a NULL constant ([`Expr::folds_to_null`]).
     folded: Option<bool>,
@@ -304,6 +306,11 @@ struct Walk<'a> {
     negators: Vec<FuncRef>,
     /// The functions whose body the record expanded, once each (D-12).
     expanded: Vec<CatalogId>,
+    /// The columns `outer_columns` followed, by entry and place in it, once each.
+    followed: HashSet<(usize, usize)>,
+    /// The queries whose equalities the record holds, once each: a query between
+    /// parentheses and the query it stands in have the same roots (card C-2w).
+    compared: HashSet<*const BoundQuery>,
 }
 
 impl Walk<'_> {
@@ -338,6 +345,7 @@ impl Walk<'_> {
                 expr,
                 Place {
                     in_qual: true,
+                    joins: true,
                     ..target
                 },
             );
@@ -378,6 +386,7 @@ impl Walk<'_> {
                     on,
                     Place {
                         in_qual: true,
+                        joins: true,
                         ..target
                     },
                 );
@@ -499,11 +508,12 @@ impl Walk<'_> {
         if !place.in_body {
             self.subquery_side_equality(node, place);
         }
-        // Step 4's negator, in the walk's order: the statement's calls alone.
-        if !place.in_body
-            && !place.cataloged
-            && let Some(negator) = op_head(&node.head).and_then(|op| op.negator.clone())
-        {
+        if place.joins {
+            self.outer_columns(node, place);
+        }
+        // Step 4's negator, in the walk's order: every call's, the catalog's
+        // expressions' and a body's too, which PG17 negates alike (card C-2w).
+        if let Some(negator) = op_head(&node.head).and_then(|op| op.negator.clone()) {
             self.negators.push(negator);
         }
         // Step 1's types (D-10): the node's own before its body's calls'.
@@ -524,7 +534,7 @@ impl Walk<'_> {
             },
             in_body: place.in_body,
             level: place.level,
-            cataloged: place.cataloged,
+            joins: place.joins && matches!(node.head, Head::And),
             folded,
         }
     }
@@ -671,6 +681,89 @@ impl Walk<'_> {
         }
     }
 
+    /// The equality of the type of every enclosing query's column that an ANY
+    /// subquery standing as a top-level AND-term of a WHERE or an ON reads (card
+    /// C-2w). PG17 makes such a subquery a lateral FROM item and may keep its rows
+    /// in a Memoize node, keyed by those columns with their types' equality, which
+    /// it checks (`convert_ANY_sublink_to_join`, `paraminfo_get_equal_hashops`,
+    /// `ExecBuildParamSetEqual`). A column of a FROM subquery stands there as its
+    /// expression once PG17 pulls that subquery up, so the columns below it count
+    /// too, and so does the copy a merged column reads. A FULL join's COALESCE keeps
+    /// its copies whole there, and their types' equality is the USING comparison's.
+    /// The columns of a set operation or a VALUES list stay columns; of a set
+    /// operation this follows the first operand's all the same. By iteration, the
+    /// subquery's own subqueries and FROM subqueries included.
+    fn outer_columns(&mut self, node: &Expr, place: Place) {
+        let (Head::Quantified { quantifier, .. }, Some(outer)) = (&node.head, place.level) else {
+            return;
+        };
+        if *quantifier != Quantifier::Any {
+            return;
+        }
+        let statement = self.statement;
+        let mut queries: Vec<&BoundQuery> = Vec::new();
+        queries.extend(
+            node.subqueries
+                .iter()
+                .map(|subquery| subquery.query.as_ref()),
+        );
+        let mut found: Vec<(usize, u16, &str)> = Vec::new();
+        while let Some(query) = queries.pop() {
+            let mut roots = Vec::new();
+            push_query_roots(query, &mut roots);
+            columns_within(&roots, outer, &mut found, &mut queries);
+            let mut entries = Vec::new();
+            push_from_entries(query, &mut entries);
+            while let Some(rte) = entries.pop() {
+                match statement.range_table.get(rte).map(|entry| &entry.kind) {
+                    Some(RteKind::Subquery { query }) => queries.push(query),
+                    Some(RteKind::Join { left, right, .. }) => entries.extend([*right, *left]),
+                    _ => {}
+                }
+            }
+        }
+        // Each column once, and then what it stands for in its own entry.
+        found.reverse();
+        while let Some((rte, attno, name)) = found.pop() {
+            let Some(entry) = statement.range_table.get(rte) else {
+                continue;
+            };
+            let Some((at, column)) =
+                entry
+                    .columns
+                    .iter()
+                    .enumerate()
+                    .find(|(_, column)| match entry.kind {
+                        RteKind::Join { .. } => column.name == name,
+                        _ => column.attno == attno,
+                    })
+            else {
+                continue;
+            };
+            if !self.followed.insert((rte, at)) {
+                continue;
+            }
+            self.push_equality(column.r#type.oid);
+            match &entry.kind {
+                RteKind::Subquery { query } => {
+                    let mut inner = Vec::new();
+                    if let Some(item) = select_item_at(&query.body, attno) {
+                        columns_within(&[item], Expr::NO_LEVEL - 1, &mut found, &mut inner);
+                    }
+                    while let Some(query) = inner.pop() {
+                        let mut roots = Vec::new();
+                        push_query_roots(query, &mut roots);
+                        columns_within(&roots, Expr::NO_LEVEL - 1, &mut found, &mut inner);
+                    }
+                }
+                RteKind::Join { .. } => {
+                    found.extend(column.source.map(|source| (source, column.attno, name)));
+                }
+                _ => {}
+            }
+        }
+    }
+
     /// The calls of the body of the function `id` (card C-2h, D-12), once per
     /// record whatever times its function is called: each call node as a node
     /// of the statement at the function's place, among a body's calls, where
@@ -787,10 +880,15 @@ impl Walk<'_> {
         }
     }
 
-    /// One query's equalities: its body's, then the expression subqueries of
-    /// its roots, in `push_query_roots`' order.
+    /// One query's equalities: its body's, then under WITH TIES its ORDER BY
+    /// items', then the expression subqueries of its roots, in
+    /// `push_query_roots`' order.
     fn query_equalities(&mut self, query: &BoundQuery) {
+        if !self.compared.insert(std::ptr::from_ref(query)) {
+            return;
+        }
         self.body_equalities(&query.body, Some(query));
+        self.ties_equalities(query);
         let mut roots = Vec::new();
         push_query_roots(query, &mut roots);
         for root in roots {
@@ -805,6 +903,28 @@ impl Walk<'_> {
             for subquery in subqueries {
                 self.query_equalities(subquery);
             }
+        }
+    }
+
+    /// The equality of each ORDER BY item's type, as the item was bound, of a
+    /// query with FETCH FIRST … WITH TIES (card C-2w): PG17's Limit node finds the
+    /// ties with it (`create_limit_plan`, `ExecInitLimit`). WITH TIES and the ORDER
+    /// BY may stand on different parentheses of one query (§2.6).
+    fn ties_equalities(&mut self, query: &BoundQuery) {
+        let (mut ties, mut keys, mut query) = (false, Vec::new(), query);
+        loop {
+            ties |= query.with_ties;
+            keys.extend(&query.order_by);
+            match &query.body {
+                SetExpr::Query(inner) => query = inner,
+                _ => break,
+            }
+        }
+        for key in keys.into_iter().filter(|_| ties) {
+            self.push_equality(match &key.key {
+                OrderKey::SelectItem { ty, .. } => ty.oid,
+                OrderKey::Expr(expr) => expr.ty.oid,
+            });
         }
     }
 
@@ -870,10 +990,8 @@ impl Walk<'_> {
                 }
             });
         }
-        if select.distinct {
-            for output in &select.outputs {
-                self.push_equality(output.r#type.oid);
-            }
+        for r#type in &select.distinct_types {
+            self.push_equality(r#type.oid);
         }
     }
 
@@ -903,16 +1021,12 @@ impl Walk<'_> {
             if relation.id != *id {
                 continue;
             }
-            let cataloged = Place {
-                cataloged: true,
-                ..Place::default()
-            };
             for check in &relation.checks {
                 self.tree(
                     check,
                     Place {
                         in_qual: true,
-                        ..cataloged
+                        ..Place::default()
                     },
                 );
             }
@@ -922,13 +1036,13 @@ impl Walk<'_> {
                     if self.takes_default(column.attno)
                         && let Some(default) = &column.default
                     {
-                        self.tree(default, cataloged);
+                        self.tree(default, Place::default());
                     }
                 }
                 if !matches!(statement.kind, StatementKind::Delete) {
                     for column in &relation.columns {
                         if let Some(generated) = &column.generated {
-                            self.tree(generated, cataloged);
+                            self.tree(generated, Place::default());
                         }
                     }
                 }
@@ -1149,6 +1263,54 @@ fn select_item_at(body: &SetExpr, attno: u16) -> Option<&Expr> {
     }
 }
 
+/// Push the range-table entry of each FROM item of a query's body, parentheses and
+/// set operations gone through: the item's relation, or its last join (card C-2w).
+fn push_from_entries(query: &BoundQuery, entries: &mut Vec<usize>) {
+    let mut bodies = vec![&query.body];
+    while let Some(body) = bodies.pop() {
+        match body {
+            SetExpr::Select(select) => entries.extend(
+                select
+                    .from
+                    .iter()
+                    .map(|item| item.joins.last().map_or(item.base, |join| join.rte)),
+            ),
+            SetExpr::Values(_) => {}
+            SetExpr::Query(query) => bodies.push(&query.body),
+            SetExpr::SetOperation { first, rest } => {
+                bodies.push(first);
+                bodies.extend(rest.iter().map(|step| step.right.as_ref()));
+            }
+        }
+    }
+}
+
+/// The column references at or below the expressions, of a level at or outside
+/// `outer`, and the queries of the subqueries in them (card C-2w). By iteration.
+fn columns_within<'a>(
+    exprs: &[&'a Expr],
+    outer: usize,
+    columns: &mut Vec<(usize, u16, &'a str)>,
+    queries: &mut Vec<&'a BoundQuery>,
+) {
+    for expr in exprs {
+        for_each_node(expr, &mut |node| {
+            if let Head::Column {
+                rte, attno, name, ..
+            } = &node.head
+                && node.var_level <= outer
+            {
+                columns.push((*rte, *attno, name));
+            }
+            queries.extend(
+                node.subqueries
+                    .iter()
+                    .map(|subquery| subquery.query.as_ref()),
+            );
+        });
+    }
+}
+
 /// The level of the output references (`rte == usize::MAX`) in a root, when
 /// it has one (D-9).
 fn output_ref_level(root: &Expr) -> Option<usize> {
@@ -1201,10 +1363,12 @@ fn collect_body_roots<'a>(
                     SelectRoot::Where => Place {
                         in_qual: true,
                         side: side.then_some(select.level),
+                        joins: true,
                         ..place
                     },
                     SelectRoot::Having | SelectRoot::JoinOn => Place {
                         in_qual: true,
+                        joins: matches!(root, SelectRoot::JoinOn),
                         ..place
                     },
                     SelectRoot::GroupKey

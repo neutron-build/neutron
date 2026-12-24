@@ -1833,6 +1833,10 @@ pub struct BoundSelect {
     pub select_list: Vec<SelectItem>,
     /// `DISTINCT`.
     pub distinct: bool,
+    /// The type of each output column as DISTINCT compares it, empty without
+    /// DISTINCT: the select list's own, before a set operation (§3.6) or an INSERT
+    /// (§3.8) coerces the outputs, as [`GroupKey::SelectItem`]'s `ty` is (card C-2w).
+    pub distinct_types: Vec<PgType>,
     /// The level's index in the statement's stack of levels.
     pub level: usize,
     /// The output columns, in order (§1.1 item 4).
