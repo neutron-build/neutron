@@ -249,10 +249,7 @@ fn attempt<'o, H: File, P: Primitives>(
         let named = leaf.page.key();
         let (_, held) =
             page::leaf_cell(&leaf.page, first.pos).map_err(|err| damaged(named, err))?;
-        if chain::of(held)
-            .map_err(|err| damaged(named, err))?
-            .is_some()
-        {
+        if chain::of_held(op, named, held)?.is_some() {
             return Err(internal(
                 "delete: the entry holds an overflow chain, which card A-5-C frees (S-STORE §6.7)",
             ));

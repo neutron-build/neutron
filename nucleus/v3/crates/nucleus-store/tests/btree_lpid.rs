@@ -25,6 +25,7 @@ use nucleus_store::btree::{BTree, GcStep, Marks, Position, SweepPos, Swept};
 use nucleus_store::buf::{
     CreateOutcome, Hold, HookPoint, PageKey, Pool, PoolConfig, WriteBackConfig,
 };
+use nucleus_store::entry::{self, Tag};
 use nucleus_store::map::max_fanout;
 use nucleus_store::meta::PAGE_SIZES;
 use nucleus_store::overflow;
@@ -149,8 +150,14 @@ const FANOUT: u64 = 4;
 /// The LPID of a store's overflow page.
 const OVERFLOW: u64 = 2;
 
-/// A store, the tree's root and a freed LPID; LPID [`OVERFLOW`] is a chain's.
+/// [`store_of`] the tree of height 4.
 fn store(ps: u32, fanout: u64) -> Result<(WbPool, u64, u64), StoreError> {
+    store_of(ps, fanout, &shape(1, LEAVES)?)
+}
+
+/// A store, the root of its tree of `shape` and a freed LPID; LPID
+/// [`OVERFLOW`] is a chain's.
+fn store_of(ps: u32, fanout: u64, shape: &Shape) -> Result<(WbPool, u64, u64), StoreError> {
     let file = Arc::new(WbFile::new().map_err(StoreError::Env)?);
     file.set_len(SLOTS * u64::from(ps))
         .map_err(StoreError::Env)?;
@@ -165,7 +172,7 @@ fn store(ps: u32, fanout: u64) -> Result<(WbPool, u64, u64), StoreError> {
     if fresh_page(&pool)? != OVERFLOW {
         return Err(invalid("the second LPID is another"));
     }
-    let root = build(&pool, &shape(1, LEAVES)?)?;
+    let root = build(&pool, shape)?;
     free_lpid(&pool, OVERFLOW, fanout)?;
     make_overflow(&pool, OVERFLOW, fanout)?;
     free_lpid(&pool, freed, fanout)?;
@@ -613,4 +620,38 @@ fn frame_kind_follows_the_page() {
     assert_eq!(kind(x).unwrap(), Some(Kind::Overflow), "loaded");
     let leaf = pin(&pool, PageKey::MapLeaf(0), &Hold::nothing()).unwrap();
     assert_eq!(leaf.seen().kind, Some(Kind::MapLeaf), "a map page");
+}
+
+/// N1 and N2 of an entry's chain, asked by the operations that follow none: a
+/// re-insert and a delete of an entry whose first LPID is null, past the map
+/// or its own leaf's (S-STORE §6.7 "Format") meet damage, XX001, not an entry
+/// whose chain they may not touch.
+#[test]
+fn a_chain_reference_is_checked_by_its_writers() {
+    let len = 9000u64;
+    let given = live(&vec![7; len as usize]).unwrap();
+    let leaf = |first: u64| {
+        let body = [len.to_le_bytes(), first.to_le_bytes()].concat();
+        Shape::leaf(vec![Cell {
+            key: ek(1, 9),
+            value: entry::encode_value(Tag::Chain, &body).unwrap(),
+        }])
+    };
+    let (_, own, _) = store_of(4096, FANOUT, &leaf(0)).unwrap();
+    for first in [0, FANOUT << 56, u64::MAX, own] {
+        for what in ["insert", "delete"] {
+            let (pool, root, _) = store_of(4096, FANOUT, &leaf(first)).unwrap();
+            assert_eq!(root, own);
+            let tree = BTree::at(&pool, root);
+            let e = match what {
+                "insert" => tree.insert(&ek(1, 9), &given, 0).map(|_| ()),
+                _ => tree.delete(&ek(1, 9)).map(|_| ()),
+            }
+            .unwrap_err();
+            assert!(matches!(e, StoreError::Corrupt(_)), "{what} {first}: {e:?}");
+            let that = format!("reference names LPID {first}, which");
+            assert!(format!("{e:?}").contains(&that), "{what}: {e:?}");
+            assert_eq!(pool.poison().class(), Some(Sqlstate::DataCorrupted));
+        }
+    }
 }

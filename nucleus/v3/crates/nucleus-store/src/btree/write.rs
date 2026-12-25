@@ -439,7 +439,7 @@ fn leaf_step<'o, H: File, P: Primitives>(
                 // everything and fires `GateReleased { mutated: false }`.
                 return Ok(Progress::Done(Inserted::Identical));
             }
-            let old = chain::of(held).map_err(|err| damaged(named, err))?;
+            let old = chain::of_held(op, named, held)?;
             let refs = held.len().saturating_sub(8);
             if old.is_some()
                 && args.data.is_some()

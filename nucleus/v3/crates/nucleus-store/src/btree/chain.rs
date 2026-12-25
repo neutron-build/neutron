@@ -111,7 +111,8 @@ const REFERENCE: usize = 16;
 ///
 /// # Errors
 /// [`StoreError::Corrupt`] (XX001) for a value that does not decode.
-/// Its first LPID is checked where it is followed ([`lpid::key`]).
+/// Its first LPID is checked where it is followed ([`lpid::key`]), and by
+/// [`of_held`].
 pub(super) fn of(value: &[u8]) -> Result<Option<ChainRef>, StoreError> {
     let view = entry::decode_value(value)?;
     if !view.holds_chain() {
@@ -123,6 +124,27 @@ pub(super) fn of(value: &[u8]) -> Result<Option<ChainRef>, StoreError> {
     let len = codec::get_u64(view.body, at)?;
     let first = codec::get_u64(view.body, at.saturating_add(8))?;
     Ok(Some(ChainRef { len, first }))
+}
+
+/// The chain that `value`, an entry of the page `named` on `op`'s path, names,
+/// as [`of`], its first LPID checked for an operation that holds that path
+/// ([`Op::named`]): what the operation then answers of a chain-bearing entry
+/// it may not answer of damage.
+///
+/// # Errors
+/// As [`of`] and [`lpid::key`], XX001.
+pub(super) fn of_held<H: File, P: Primitives>(
+    op: &Op<'_, H, P>,
+    named: PageKey,
+    value: &[u8],
+) -> Result<Option<ChainRef>, StoreError> {
+    let chain = of(value).map_err(|e| read::damaged(named, e))?;
+    if let Some(chain) = &chain {
+        op.named(chain.first, || {
+            format!("page {named:?}: an entry's chain reference")
+        })?;
+    }
+    Ok(chain)
 }
 
 /// How an insert stores the value it was given (S-STORE §6.7: "An entry whose
