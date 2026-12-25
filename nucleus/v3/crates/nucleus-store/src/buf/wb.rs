@@ -410,7 +410,9 @@ impl<P: Primitives> WriteBack<P> {
             crate::meta::reserved_slots(page_size)?,
             wb.slots.clone(),
             Arc::clone(poison),
-        )?;
+        )?
+        // The epoch after image `k`'s is `k + 1` (§1).
+        .opened_from(wb.epoch.saturating_sub(1));
         let buffers = MapBuffers::new(page_len, geom.fanout(), &sizing, image?)?;
         let map_buf = Mutex::new(buffers);
         Ok(Built {

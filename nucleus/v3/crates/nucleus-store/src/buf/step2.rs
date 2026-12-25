@@ -134,6 +134,15 @@
 //!   its page in the last image to those it writes. That page is read, holding
 //!   nothing and with §3.3's checks, unless it was the source; a read that
 //!   fails is a checkpoint step's failure.
+//! - **The current homes follow the image** (card A-7b-E; §4.4 "No current home
+//!   is freed under its page"). A page changed again after every flip is never
+//!   adopted, and step 6 goes by the images alone: it would free the slot the
+//!   page's entry still names, for another page to take. So after the walk the
+//!   entry of each page whose epoch copy was written is set to the slot image
+//!   `k` names, if it still names a home of an earlier epoch. Tests
+//!   `hot_pages_keep_no_stale_home`, `current_home_kept` in
+//!   `tests/free_set.rs`; mutants STALE-HOME-KEPT, STALE-CLAIM-KEPT,
+//!   HOME-OVER-NEWER, HOME-OVER-FREED.
 //! - **M5, which MapLeafs are written.** "each MapLeaf whose epoch-`k`
 //!   content has content epoch `k`, or for one of whose entries the list
 //!   holds a record": built "from its epoch-`k` content, with the list's
@@ -146,13 +155,14 @@
 //!   whose parent ref that write has yet to set ... the map phase decides
 //!   this under the MapInner's latch, which that write takes to set the ref,
 //!   and frees no such home (mutant PENDING-HOME-FREED)": every record of the
-//!   key whose slot is neither the current ref nor pending is released
+//!   key that is neither the current ref, as a whole ref, nor pending is released
 //!   through [`SlotAlloc::free_rewritten`]. Mutants IMAGE-REF-UNSET,
 //!   MAP-LIST-SLOT-NOT-FREED, MAP-HOME-SLOT-FREED, M5-FREES-ONE-RECORD,
 //!   PENDING-HOME-FREED.
 //! - **M6, the end.** "The map phase never makes a slot a map page's current
-//!   home: only a write of the page's live frame does": no current ref, no
-//!   frame's dirtiness and no LPID entry is changed. The recorded root's ref
+//!   home: only a write of the page's live frame does": no map page's current
+//!   ref is changed, and up to here no frame's dirtiness and no LPID entry;
+//!   the current homes, set last, change both. The recorded root's ref
 //!   is its written ref or its image ref ("image `k` has no root" is an
 //!   engine invariant violation), the list is closed, and
 //!   [`ImageMapRoot`] is returned. The map phase "holds at most one latch at
@@ -570,7 +580,7 @@ impl<H: File, P: Primitives> Pool<H, P> {
         let old = self.set_entry_locked(x, home, e)?;
         // Ends the page's §4.1 pin.
         g.mark_written(home)?;
-        // S4: the old home's epoch is `≤ ce < e`, so it is kept.
+        // S4: the old home's epoch is `≤ ce < e`, so it is held in doubt.
         self.own(self.slots())?.supersede(old, e)?;
         out.adopted = out.adopted.saturating_add(1);
         drop(g);
@@ -654,10 +664,11 @@ impl<H: File, P: Primitives> Pool<H, P> {
     /// epoch-`k` content in flight, M1 sorts the list, M2 finds the root
     /// step 0 recorded, M3 walks it in post-order (M4 decides each MapLeaf's
     /// source, M5 writes the MapLeafs and M3.3 the MapInners, setting image
-    /// refs), and M6 returns the root's ref and closes the list. The module
-    /// doc states each step with its quote. The map phase never changes a
-    /// current ref, a frame's dirtiness or an LPID entry, and holds at most
-    /// one latch at a time.
+    /// refs), and M6 sets the current homes, closes the list and returns the
+    /// root's ref. The module doc states each step with its quote. The map
+    /// phase never changes a map page's current ref; only the current homes
+    /// change an LPID entry, and with it its MapLeaf's dirtiness (card
+    /// A-7b-E). It holds at most one latch at a time.
     ///
     /// Card A-3c-B, Work 3.5: the thin wrapper over
     /// [`Pool::step2_map_inner`]; a call that fails on a marked store
@@ -816,6 +827,7 @@ impl<H: File, P: Primitives> Pool<H, P> {
                  has no image ref (S-STORE §13 step 2)"
             ))));
         }
+        self.set_current_homes(e)?;
         wb.list.close(&self.poison).map_err(raise)?;
         Self::free_image_built(&mut buffers.free, k);
         Ok(ImageMapRoot {
@@ -823,6 +835,27 @@ impl<H: File, P: Primitives> Pool<H, P> {
             level,
             root,
         })
+    }
+
+    /// The current homes (card A-7b-E; S-STORE §4.4 "No current home is freed
+    /// under its page"), once image `k = e − 1`'s root is written: a page that
+    /// changed again after the flip kept its old home in its entry, while image
+    /// `k` names the slot its epoch copy went to. Each such entry is set to
+    /// that slot, which the image-record list holds, and the old home is
+    /// superseded. The list is complete and sorted, and is emptied after this.
+    /// Not at the copy's write: a claim takes no map latch (§5.6).
+    fn set_current_homes(&self, e: u32) -> Result<(), StoreError> {
+        let list = &self.own(self.writeback())?.list;
+        for pos in list.lpid_records(&self.poison, 0, u64::MAX)? {
+            let record = list.record_at(&self.poison, pos)?;
+            let ImageKey::Lpid(x) = record.key else {
+                continue;
+            };
+            if let Some(old) = self.set_older_entry(x, record.home, e)? {
+                self.own(self.slots())?.supersede(old, e)?;
+            }
+        }
+        Ok(())
     }
 
     /// M3 on the MapInner `node` at `(level, index)` (card A-3c-C-C, Work 6;
@@ -1081,7 +1114,11 @@ impl<H: File, P: Primitives> Pool<H, P> {
                 let n = list.map_records(&self.poison, i, &mut recorded)?;
                 let current = body.refs.get(c).copied().unwrap_or(Ref::NULL);
                 for (home, pending) in recorded.iter().take(n) {
-                    if home.slot != current.slot && !*pending {
+                    // The whole ref, not the slot: the home the open gave stays
+                    // in `refs` after step 6 has freed its slot, and a record's
+                    // write may since have taken that slot (card A-7b-E;
+                    // mutant LISTED-HOME-BY-SLOT).
+                    if *home != current && !*pending {
                         slots.free_rewritten(home.slot)?;
                     }
                 }

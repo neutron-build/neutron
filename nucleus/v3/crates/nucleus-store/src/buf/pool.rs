@@ -360,6 +360,10 @@ pub enum HookPoint {
     /// Card A-3c, Work 7 (E4): before a dirty eviction's `write_at`; the
     /// victim's exclusive latch and the gate, no map latch.
     EvictWrite,
+    /// Card A-7b-E (E5, E6): after the victim's entry or ref names its new
+    /// home and before the old home is superseded, where the checkpointer may
+    /// run the rest of its checkpoint; held as at [`Self::EvictEntrySet`].
+    EvictOldHome,
     /// Card A-3c, Work 7 (E5 step 4, E6): after the victim's entry or ref
     /// names its new home and before its frame leaves the table. E5: the
     /// victim's exclusive latch and the gate, no map latch; E6: a pin on the

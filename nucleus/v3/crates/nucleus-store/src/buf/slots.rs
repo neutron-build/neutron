@@ -23,7 +23,13 @@
 //!   referenced is reusable as soon as the page's new home is written ...
 //!   a writer tells by its ref's epoch, the current one"): a superseded home
 //!   is freed iff its entry's epoch is `e`. Every other home may be
-//!   referenced by an image and only step 6 frees it. **S4's MapLeaf clause**
+//!   referenced by an image: it is held in doubt until step 2 has built an
+//!   image, when [`SlotAlloc::settle`] frees it if no image names it and else
+//!   leaves it to step 6 (§4.4 "Homes in doubt"; card A-7b-E, tests
+//!   `homes_no_image_took`, `hot_pages_keep_no_stale_home` in
+//!   `tests/free_set.rs`; mutants DOUBT-NEVER-FREED, DOUBT-FREES-NAMED,
+//!   DOUBT-FREES-SUPERSEDED, and DOUBT-FREES-PENDING, LISTED-HOME-LOOKED-AT
+//!   in `tests/home_race.rs`). **S4's MapLeaf clause**
 //!   (card A-3c-C-C, Work 5; §4.4's last paragraph: "or an eviction home of a
 //!   MapLeaf that no image-record list names, whatever epoch its ref carries,
 //!   since no image names one"): [`SlotAlloc::supersede_mapleaf`] also frees
@@ -135,6 +141,9 @@ struct SlotState {
     slot_count: u64,
     free: Bitmap,
     pending: Bitmap,
+    /// The homes in doubt (§4.4): superseded in a later epoch than their own,
+    /// so an image may name them or not ([`SlotAlloc::settle`]).
+    doubt: Bitmap,
     growths: u64,
 }
 
@@ -145,6 +154,10 @@ pub struct SlotAlloc<P: Primitives = StdPrimitives> {
     page_size: u32,
     /// The reserved slots of the replica region (§2.4), never free.
     reserved: Range<u64>,
+    /// The image the file was opened from (§14 step 2), 0 for a new file: a
+    /// MapLeaf's home of an epoch up to it is that image's slot, not an
+    /// eviction's (§4.4; card A-7b-E).
+    opened: u32,
     state: Mutex<P, SlotState>,
     /// The pool's poison mark (card A-3c-B, Work 3.1): the pool's own, or
     /// one a test hands a standalone allocator.
@@ -152,6 +165,18 @@ pub struct SlotAlloc<P: Primitives = StdPrimitives> {
     /// The slot hook (card A-3c, `test-hooks`).
     #[cfg(feature = "test-hooks")]
     hook: Mutex<P, Option<SlotHook>>,
+}
+
+/// What becomes of a superseded home whose epoch is below the current one.
+#[derive(Debug, Clone, Copy)]
+enum Kept {
+    /// An LPID page's: in doubt until [`SlotAlloc::settle`].
+    Doubt,
+    /// A MapLeaf's that is another's to free: the map phase frees one that the
+    /// image-record list names, step 6 one that the open gave.
+    Elsewhere,
+    /// A MapLeaf's that no list names: no image does either.
+    Never,
 }
 
 /// The error a poisoned mutex gives.
@@ -196,6 +221,7 @@ impl<P: Primitives> SlotAlloc<P> {
         }
         let mut free = Bitmap::with_len(slot_count)?;
         let mut pending = Bitmap::with_len(slot_count)?;
+        let doubt = Bitmap::with_len(slot_count)?;
         match init {
             SlotInit::Fresh => {
                 for s in FIRST_PAGE_SLOT..slot_count {
@@ -237,16 +263,27 @@ impl<P: Primitives> SlotAlloc<P> {
         Ok(SlotAlloc {
             page_size,
             reserved,
+            opened: 0,
             state: Mutex::new(SlotState {
                 slot_count,
                 free,
                 pending,
+                doubt,
                 growths: 0,
             }),
             poison,
             #[cfg(feature = "test-hooks")]
             hook: Mutex::new(None),
         })
+    }
+
+    /// The allocator of a file opened from image `k` (card A-7b-E; §4.4 "The
+    /// home a MapLeaf had from the open"); 0 for a new file. `k` is the image
+    /// the open ends on: after a fall-back to image `k−1` (§14 step 4a), with
+    /// `k` left here, no eviction home of epoch `k` would be freed.
+    pub(crate) fn opened_from(mut self, k: u32) -> SlotAlloc<P> {
+        self.opened = k;
+        self
     }
 
     /// The state, under its mutex.
@@ -300,6 +337,7 @@ impl<P: Primitives> SlotAlloc<P> {
         // only clear bits past `slot_count`, which no reader can see.
         s.free.grow_to(new_count)?;
         s.pending.grow_to(new_count)?;
+        s.doubt.grow_to(new_count)?;
         file.set_len(new_len).map_err(StoreError::Env)?;
         // None of the new slots is reserved, since `reserved.end` was at or
         // below the old `slot_count`.
@@ -371,8 +409,8 @@ impl<P: Primitives> SlotAlloc<P> {
     /// epoch of the bytes at that home, and image `k` holds only epoch-`≤ k`
     /// content (§1, §13 step 2), so a home whose entry carries the current
     /// epoch was written in this epoch with this epoch's content and no
-    /// image references it. Every other home may be referenced by an image,
-    /// and only step 6 frees it (§13 step 6).
+    /// image references it. Every other home may be referenced by an image:
+    /// it is held in doubt until [`Self::settle`].
     ///
     /// # Errors
     /// [`StoreError::Invalid`] if `old.slot` is fixed, reserved, past
@@ -382,14 +420,13 @@ impl<P: Primitives> SlotAlloc<P> {
     /// `refusals_poison`); [`StoreError::Stopped`] once a failure was
     /// marked, before anything is read or after the mutex is held.
     pub fn supersede(&self, old: Ref, e: u32) -> Result<(), StoreError> {
-        self.supersede_home(old, e, false)
+        self.supersede_home(old, e, Kept::Doubt)
     }
 
     /// [`Self::supersede`] and [`Self::supersede_mapleaf`]'s body: the four
-    /// refusals, then the slot is freed iff its entry's epoch is `e` or, with
-    /// `unlisted_frees` (S4's MapLeaf clause for a home no list names), the
-    /// caller found it unlisted.
-    fn supersede_home(&self, old: Ref, e: u32, unlisted_frees: bool) -> Result<(), StoreError> {
+    /// refusals, then the slot is freed if its entry's epoch is `e`, and else
+    /// goes by `kept`.
+    fn supersede_home(&self, old: Ref, e: u32, kept: Kept) -> Result<(), StoreError> {
         // Work 5: before.
         self.poison.check()?;
         if old.slot == 0 {
@@ -404,6 +441,13 @@ impl<P: Primitives> SlotAlloc<P> {
         }
         if old.slot >= s.slot_count {
             return Err(self.raise(bad("its slot is past slot_count")));
+        }
+        // Another frees this one, and may have done so by now: M5 a listed
+        // home since the caller asked the list, step 6 the open's while the
+        // MapLeaf stayed resident, dirty or clean. The slot may be free, or
+        // another page's, so it is not looked at.
+        if matches!(kept, Kept::Elsewhere) && old.epoch < e {
+            return Ok(());
         }
         if s.free.get(old.slot) {
             return Err(self.raise(bad("its slot is already free")));
@@ -425,8 +469,14 @@ impl<P: Primitives> SlotAlloc<P> {
             core::cmp::Ordering::Equal => free(&mut s),
             // S4's MapLeaf clause: a home no list names, whatever epoch its
             // ref carries.
-            core::cmp::Ordering::Less if unlisted_frees => free(&mut s),
-            core::cmp::Ordering::Less => Ok(()),
+            core::cmp::Ordering::Less => match kept {
+                Kept::Never => free(&mut s),
+                Kept::Elsewhere => Ok(()),
+                Kept::Doubt => s
+                    .doubt
+                    .set(old.slot, true)
+                    .map_err(|_| self.raise(bad("not a slot"))),
+            },
         }
     }
 
@@ -448,18 +498,25 @@ impl<P: Primitives> SlotAlloc<P> {
     /// each MapLeaf it changes to a slot of its own). A listed home is kept
     /// for the map phase's M5, which decides its release under that same
     /// latch, so a slot is freed once (Notes OP-C3). The refusals and the
-    /// poison rules are [`Self::supersede`]'s. At this card no open exists,
-    /// so every MapLeaf home is an eviction home; A-7d's open must keep a
-    /// home it set from an image out of this clause (§4.4: "The home a
-    /// MapLeaf had from the open is an image's slot, which step 6 frees").
-    /// Tests `mapleaf_home_freed`, `listed_home_kept` (`tests/ck_map.rs`);
-    /// mutants S4-MAPLEAF-NEVER, S4-MAPLEAF-IGNORES-LIST.
+    /// poison rules are [`Self::supersede`]'s. A home that the open gave
+    /// is never freed here (§4.4: "The home a MapLeaf had from the open is an
+    /// image's slot, which step 6 frees"; card A-7b-E): its epoch is at most
+    /// the opened image's, and every eviction home's is above it. Tests
+    /// `mapleaf_home_freed`, `listed_home_kept` (`tests/ck_map.rs`),
+    /// `open_home_left_to_step6` (`tests/home_race.rs`); mutants
+    /// S4-MAPLEAF-NEVER, S4-MAPLEAF-IGNORES-LIST, OPEN-HOME-FREED.
     ///
     /// # Errors
     ///
     /// As [`Self::supersede`].
     pub fn supersede_mapleaf(&self, old: Ref, e: u32, listed: bool) -> Result<(), StoreError> {
-        self.supersede_home(old, e, !listed)
+        let elsewhere = listed || old.epoch <= self.opened;
+        let kept = if elsewhere {
+            Kept::Elsewhere
+        } else {
+            Kept::Never
+        };
+        self.supersede_home(old, e, kept)
     }
 
     /// A slot the image-record list recorded for a map page that the map
@@ -512,6 +569,47 @@ impl<P: Primitives> SlotAlloc<P> {
         s.free
             .set(slot, true)
             .map_err(|_| self.raise(bad("not a slot")))
+    }
+
+    /// Settle the homes in doubt (card A-7b-E; S-STORE §4.4 "Homes in doubt"):
+    /// free each that neither the image just built nor the one before it names,
+    /// as `named` answers; step 6 frees the others in its turn. None stays in
+    /// doubt.
+    ///
+    /// The answer is final: a home in doubt has an epoch of at most that
+    /// image's, so no later image takes it.
+    ///
+    /// **A home in doubt may be pending**, and step 6 frees that one too. A
+    /// writer replaces a page's entry first and supersedes the old home after
+    /// it, and the settling and step 6 of checkpoint `k` can run between the
+    /// two: image `k−1` names the slot, image `k` does not, so step 6 makes it
+    /// pending, and the writer then puts it in doubt. Checkpoint `k+1` settles
+    /// before its step 6, and image `k−1` is protected until that step 6
+    /// (I-TWO-GEN). The writer holds the gate throughout, so no second flip,
+    /// and no second step 6, falls into its window: the slot is not free yet.
+    ///
+    /// # Errors
+    /// [`StoreError::Internal`] (XX000) if a home in doubt is free;
+    /// [`StoreError::Poisoned`] if the mutex was poisoned; both raised.
+    /// [`StoreError::Stopped`] once a failure was marked.
+    pub(crate) fn settle(&self, named: impl Fn(u64) -> bool) -> Result<(), StoreError> {
+        self.poison.check()?;
+        let mut s = self.own(self.lock())?;
+        self.poison.check()?;
+        let mut at = s.doubt.first_set_in(0, s.slot_count);
+        while let Some(slot) = at {
+            if s.free.get(slot) {
+                return Err(self.raise(StoreError::Internal(format!(
+                    "slot {slot} is in doubt and free (S-STORE §4.4 I-FREE-SAFE)"
+                ))));
+            }
+            s.doubt.set(slot, false).map_err(|e| self.raise(e))?;
+            if !named(slot) && !s.pending.get(slot) {
+                s.free.set(slot, true).map_err(|e| self.raise(e))?;
+            }
+            at = s.doubt.first_set_in(slot.saturating_add(1), s.slot_count);
+        }
+        Ok(())
     }
 
     /// S5: step 6's release, the call A-7c's checkpoint makes with "the slots
