@@ -28,9 +28,10 @@
 //! EXECUTE only on the calls left in its plan (§8 O-8): stricter than PG17,
 //! as the doc says, since the record is made at binding, before any plan.
 //! It does not hold what PG17 never checks (§5.1, §8 O-8): ORDER BY's
-//! ordering (WITH TIES' equality it does, card C-2w), UNION ALL, the ON CONFLICT arbiter's equality, the hash functions
-//! of a hashed grouping or subquery, the input of an unknown constant, or the
-//! output of a value to the client (card C-2h, draft 4).
+//! ordering (WITH TIES' equality it does, card C-2w), UNION ALL, the ON
+//! CONFLICT arbiter's equality, the hash functions of a hashed grouping or
+//! subquery, the input of an unknown constant, or the output of a value to the
+//! client (card C-2h, draft 4).
 
 use std::collections::{BTreeSet, HashSet};
 
@@ -38,8 +39,8 @@ use crate::catalog::{AccessMethod, Catalog, CatalogId, FuncRef, Object, Privileg
 use crate::error::BindError;
 use crate::statement::{
     Assignment, BoundQuery, BoundSelect, BoundStatement, CastMethod, ConflictAction, Expr,
-    GroupKey, Head, Join, OpHead, OrderKey, Quantifier, RteKind, SelectRoot, SetExpr, SetOperator,
-    StatementKind, UsingCopy, for_each_select_root, push_query_roots,
+    GroupKey, Head, Join, OpHead, OrderKey, Quantifier, Rte, RteKind, SelectRoot, SetExpr,
+    SetOperator, StatementKind, UsingCopy, for_each_select_root, push_query_roots,
 };
 use crate::types;
 
@@ -264,6 +265,8 @@ pub fn record(statement: &BoundStatement, catalog: &dyn Catalog) -> PrivRecord {
         expanded: Vec::new(),
         followed: HashSet::new(),
         compared: HashSet::new(),
+        read: HashSet::new(),
+        distinct_levels: HashSet::new(),
     }
     .run();
     record
@@ -311,6 +314,12 @@ struct Walk<'a> {
     /// The queries whose equalities the record holds, once each: a query between
     /// parentheses and the query it stands in have the same roots (card C-2w).
     compared: HashSet<*const BoundQuery>,
+    /// The queries below an output column that `outer_columns` read whole, once
+    /// each: the output columns of one lead to nothing it did not meet there.
+    read: HashSet<*const BoundQuery>,
+    /// The levels of the aggregates written with DISTINCT over two or more
+    /// arguments: rule i looks for one of a SELECT where its level has any.
+    distinct_levels: HashSet<usize>,
 }
 
 impl Walk<'_> {
@@ -516,6 +525,9 @@ impl Walk<'_> {
         if let Some(negator) = op_head(&node.head).and_then(|op| op.negator.clone()) {
             self.negators.push(negator);
         }
+        if let Some(level) = distinct_arguments(node) {
+            self.distinct_levels.insert(level);
+        }
         // Step 1's types (D-10): the node's own before its body's calls'.
         self.node_types(node, place);
         // The node's functions' bodies' calls (D-12), depth first: each call
@@ -654,14 +666,21 @@ impl Walk<'_> {
         if op.operator != "=" || node.args.len() != 2 {
             return;
         }
+        // A side's own columns and those of its subqueries, a FROM's not included: what
+        // this decides is where in the record the equality stands, not whether it does,
+        // since the closure holds the function of every operator called (C-2j-F1).
         let own = |arg: &Expr| {
             let mut own = 0usize;
             let mut other = 0usize;
-            for_each_column(arg, &mut |column| {
-                if column.var_level == level {
-                    own += 1;
-                } else {
-                    other += 1;
+            let mut count = |node: &Expr| match node.head {
+                Head::Column { .. } if node.var_level == level => own += 1,
+                Head::Column { .. } => other += 1,
+                _ => {}
+            };
+            for_each_node(arg, &mut |node| {
+                count(node);
+                for subquery in &node.subqueries {
+                    subquery.query.for_each_expr(&mut count);
                 }
             });
             match (own, other) {
@@ -692,7 +711,7 @@ impl Walk<'_> {
     /// its copies whole there, and their types' equality is the USING comparison's.
     /// The columns of a set operation or a VALUES list stay columns; of a set
     /// operation this follows the first operand's all the same. By iteration, the
-    /// subquery's own subqueries and FROM subqueries included.
+    /// subqueries of either, those in a FROM included ([`for_each_below`]).
     fn outer_columns(&mut self, node: &Expr, place: Place) {
         let (Head::Quantified { quantifier, .. }, Some(outer)) = (&node.head, place.level) else {
             return;
@@ -701,26 +720,13 @@ impl Walk<'_> {
             return;
         }
         let statement = self.statement;
-        let mut queries: Vec<&BoundQuery> = Vec::new();
-        queries.extend(
-            node.subqueries
-                .iter()
-                .map(|subquery| subquery.query.as_ref()),
-        );
+        let table = &statement.range_table;
         let mut found: Vec<(usize, u16, &str)> = Vec::new();
-        while let Some(query) = queries.pop() {
-            let mut roots = Vec::new();
-            push_query_roots(query, &mut roots);
-            columns_within(&roots, outer, &mut found, &mut queries);
-            let mut entries = Vec::new();
-            push_from_entries(query, &mut entries);
-            while let Some(rte) = entries.pop() {
-                match statement.range_table.get(rte).map(|entry| &entry.kind) {
-                    Some(RteKind::Subquery { query }) => queries.push(query),
-                    Some(RteKind::Join { left, right, .. }) => entries.extend([*right, *left]),
-                    _ => {}
-                }
-            }
+        for subquery in &node.subqueries {
+            let below = Below::Query(&subquery.query);
+            for_each_below(table, below, &mut |_| true, &mut |node| {
+                found.extend(column_read(node).filter(|_| node.var_level <= outer));
+            });
         }
         // Each column once, and then what it stands for in its own entry.
         found.reverse();
@@ -746,14 +752,14 @@ impl Walk<'_> {
             self.push_equality(column.r#type.oid);
             match &entry.kind {
                 RteKind::Subquery { query } => {
-                    let mut inner = Vec::new();
-                    if let Some(item) = select_item_at(&query.body, attno) {
-                        columns_within(&[item], Expr::NO_LEVEL - 1, &mut found, &mut inner);
-                    }
-                    while let Some(query) = inner.pop() {
-                        let mut roots = Vec::new();
-                        push_query_roots(query, &mut roots);
-                        columns_within(&roots, Expr::NO_LEVEL - 1, &mut found, &mut inner);
+                    if !self.read.contains(&std::ptr::from_ref(query))
+                        && let Some(item) = select_item_at(&query.body, attno)
+                    {
+                        let read = &mut self.read;
+                        let mut enters = |query: &_| read.insert(std::ptr::from_ref(query));
+                        for_each_below(table, Below::Node(item), &mut enters, &mut |node| {
+                            found.extend(column_read(node));
+                        });
                     }
                 }
                 RteKind::Join { .. } => {
@@ -971,19 +977,18 @@ impl Walk<'_> {
             self.push_equality(r#type.oid);
         }
         let mut roots = Vec::new();
-        match query {
-            Some(query) => push_query_roots(query, &mut roots),
-            None => push_select_roots(select, &mut roots),
+        if self.distinct_levels.contains(&select.level) {
+            match query {
+                Some(query) => push_query_roots(query, &mut roots),
+                None => push_select_roots(select, &mut roots),
+            }
         }
+        let table = &self.statement.range_table;
         for root in roots {
-            // The walk's order over the SELECT's roots and their subqueries.
-            for_each_with_subqueries(root, &mut |node| {
-                if let Head::Func(call) = &node.head
-                    && call.aggregate
-                    && call.distinct
-                    && node.args.len() >= 2
-                    && call.level == select.level
-                {
+            // The walk's order over the SELECT's roots and their subqueries, those
+            // in a FROM included: an aggregate of this SELECT may stand there.
+            for_each_below(table, Below::Node(root), &mut |_| true, &mut |node| {
+                if distinct_arguments(node) == Some(select.level) {
                     for arg in &node.args {
                         self.push_equality(arg.ty.oid);
                     }
@@ -1285,29 +1290,25 @@ fn push_from_entries(query: &BoundQuery, entries: &mut Vec<usize>) {
     }
 }
 
-/// The column references at or below the expressions, of a level at or outside
-/// `outer`, and the queries of the subqueries in them (card C-2w). By iteration.
-fn columns_within<'a>(
-    exprs: &[&'a Expr],
-    outer: usize,
-    columns: &mut Vec<(usize, u16, &'a str)>,
-    queries: &mut Vec<&'a BoundQuery>,
-) {
-    for expr in exprs {
-        for_each_node(expr, &mut |node| {
-            if let Head::Column {
-                rte, attno, name, ..
-            } = &node.head
-                && node.var_level <= outer
-            {
-                columns.push((*rte, *attno, name));
-            }
-            queries.extend(
-                node.subqueries
-                    .iter()
-                    .map(|subquery| subquery.query.as_ref()),
-            );
-        });
+/// The column a node refers to, when it is a reference: its entry, attribute number and
+/// name (card C-2w).
+fn column_read(node: &Expr) -> Option<(usize, u16, &str)> {
+    match &node.head {
+        Head::Column {
+            rte, attno, name, ..
+        } => Some((*rte, *attno, name)),
+        _ => None,
+    }
+}
+
+/// The level of the SELECT an aggregate written with DISTINCT over two or more arguments
+/// belongs to; `None` for every other node (rule i).
+fn distinct_arguments(node: &Expr) -> Option<usize> {
+    match &node.head {
+        Head::Func(call) if call.aggregate && call.distinct && node.args.len() >= 2 => {
+            Some(call.level)
+        }
+        _ => None,
     }
 }
 
@@ -1444,7 +1445,7 @@ fn collect_query_roots<'a>(
 
 /// Visit every node at or below the expression, each once, parent before
 /// children, by iteration (B6). The subqueries' own expressions are not
-/// visited here: [`for_each_with_subqueries`] descends into them.
+/// visited here: [`for_each_below`] descends into them.
 fn for_each_node<'a>(expr: &'a Expr, f: &mut dyn FnMut(&'a Expr)) {
     let mut stack = vec![expr];
     while let Some(node) = stack.pop() {
@@ -1453,30 +1454,58 @@ fn for_each_node<'a>(expr: &'a Expr, f: &mut dyn FnMut(&'a Expr)) {
     }
 }
 
-/// Visit every node of a query's expressions, as [`BoundQuery::for_each_expr`]
-/// does: the roots in [`push_query_roots`]' order, each node once, a node's
-/// subqueries' own nodes right after it, then its children's.
-fn for_each_with_subqueries<'a>(expr: &'a Expr, f: &mut dyn FnMut(&'a Expr)) {
-    for_each_node(expr, &mut |node| {
-        f(node);
-        for subquery in &node.subqueries {
-            let mut roots = Vec::new();
-            push_query_roots(&subquery.query, &mut roots);
-            for root in roots {
-                for_each_with_subqueries(root, f);
-            }
-        }
-    });
+/// Where [`for_each_below`] starts, and what it has still to visit.
+enum Below<'a> {
+    /// An expression.
+    Node(&'a Expr),
+    /// A query, whole.
+    Query(&'a BoundQuery),
 }
 
-/// Visit every column reference at or below the expression, those of its
-/// subqueries' queries included.
-fn for_each_column<'a>(expr: &'a Expr, f: &mut dyn FnMut(&'a Expr)) {
-    for_each_with_subqueries(expr, &mut |node| {
-        if matches!(node.head, Head::Column { .. }) {
-            f(node);
+/// Visit every node at or below an expression or a query, each once, parent before
+/// children: a node, the queries of its subqueries, then its children; of a query its
+/// roots in [`push_query_roots`]' order, then the subqueries in its FROM. Those are
+/// entries of the range table and no part of an expression, so a walk that goes from an
+/// expression into its subqueries misses them: every such walk that decides what the
+/// record holds is this one (card C-2w, rework 1). The walks over the whole statement
+/// ([`Walk::walk_statement`], [`Walk::equalities`], [`for_each_query`]) take them from
+/// the range table instead. `enters` says of each query met whether to visit it. By
+/// iteration (B6).
+fn for_each_below<'a>(
+    table: &'a [Rte],
+    start: Below<'a>,
+    enters: &mut dyn FnMut(&'a BoundQuery) -> bool,
+    f: &mut dyn FnMut(&'a Expr),
+) {
+    let mut stack = vec![start];
+    while let Some(next) = stack.pop() {
+        let query = match next {
+            Below::Node(node) => {
+                f(node);
+                stack.extend(node.args.iter().rev().map(Below::Node));
+                let subqueries = node.subqueries.iter().rev();
+                stack.extend(subqueries.map(|subquery| Below::Query(&subquery.query)));
+                continue;
+            }
+            Below::Query(query) => query,
+        };
+        if !enters(query) {
+            continue;
         }
-    });
+        // The stack is LIFO: the FROM first, to be visited last.
+        let mut entries = Vec::new();
+        push_from_entries(query, &mut entries);
+        while let Some(rte) = entries.pop() {
+            match table.get(rte).map(|entry| &entry.kind) {
+                Some(RteKind::Subquery { query }) => stack.push(Below::Query(query)),
+                Some(RteKind::Join { left, right, .. }) => entries.extend([*left, *right]),
+                _ => {}
+            }
+        }
+        let mut roots = Vec::new();
+        push_query_roots(query, &mut roots);
+        stack.extend(roots.into_iter().rev().map(Below::Node));
+    }
 }
 
 /// Check a bound statement's record against `role`, through the catalog
