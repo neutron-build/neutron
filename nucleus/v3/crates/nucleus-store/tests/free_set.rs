@@ -16,6 +16,10 @@
 //!
 //! Card A-7b-F1 adds the kept homes of the MapLeafs (§4.4 "Kept homes"):
 //! `clean_mapleafs_past_f`, `kept_home_places` and `home_replaced_after_take`.
+//!
+//! Card A-7b-F2 adds cases that the gates of A-7b and A-7b-E asked for:
+//! `free_set_writes_beside_growth`, `stop_between_image_writes` and
+//! `doubt_in_the_grown_file`.
 
 mod wb_support;
 
@@ -1081,4 +1085,105 @@ fn home_replaced_after_take() {
     let geom = MapGeometry::with_fanout(PS as usize, 4).unwrap();
     let image = s2_read_image(&file, root, &geom).unwrap();
     assert_eq!(image.markers.get(&x), Some(&1));
+}
+
+/// §13 step 2 "Sizing": the file grows while the free set's pages are written,
+/// after its size was settled. Six slots are free: a page's, its MapLeaf's, the
+/// MapInner's and the three FreeSet pages'. An eviction in the first FreeSet
+/// page's write finds none and grows the file. The answer keeps the count that
+/// the bitmap covers. Mutant COUNT-READ-AFTER-LOOP.
+#[test]
+fn free_set_writes_beside_growth() {
+    let mut rig = wide(4, 600, (300..306).collect(), 1).unwrap();
+    let x = rig.make(7).unwrap();
+    let root = rig.until_map(|_| Ok(())).unwrap();
+    rig.touch(x, 8).unwrap();
+    let rig = Arc::new(rig);
+    let (weak, begun) = (Arc::downgrade(&rig), Arc::new(Mutex::new(false)));
+    rig.file.set_on_write(Some(Arc::new(move |_, _| {
+        let first = !std::mem::replace(&mut *lock(&begun), true);
+        if let (true, Some(rig)) = (first, weak.upgrade()) {
+            evict_if_resident(&rig.pool, PageKey::Lpid(x)).map_err(said)?;
+        }
+        Ok(())
+    })));
+    let free = rig.pool.step2_free().unwrap();
+    rig.file.set_on_write(None);
+    assert!(
+        rig.file.violations().is_empty(),
+        "{:?}",
+        rig.file.violations()
+    );
+    let grown = rig.pool.slot_stats().unwrap().slot_count;
+    assert_eq!((grown, free.slot_count), (856, 600));
+    let image = s2_read_image(&rig.file, root, &rig.geom).unwrap();
+    rig.exact(&image, &free).unwrap();
+}
+
+/// §9.2 item 5: the store is stopped during one of step 2's image writes, by a
+/// failure elsewhere, and no further one is made: in the map phase and in the
+/// free set, at each write. Mutant WRITE-NO-MARK-CHECK
+/// (PRE-WRITE-CHECK-MISSING on this path).
+#[test]
+fn stop_between_image_writes() {
+    for at in 1.. {
+        let mut rig = Rig::new(min_f(3), 4, 600).unwrap();
+        for m in 1..=9 {
+            let x = rig.make(m).unwrap();
+            rig.evict(x, false).unwrap();
+        }
+        s1_flip(&rig.pool).unwrap();
+        rig.pool.step2_data().unwrap();
+        let poison = Arc::clone(rig.pool.poison());
+        let before = rig.file.writes().len();
+        let count = Arc::new(Mutex::new(0));
+        let seen = Arc::clone(&count);
+        rig.file.set_on_write(Some(Arc::new(move |_, _| {
+            *lock(&seen) += 1;
+            if *lock(&seen) == at {
+                poison.mark(Sqlstate::IoError);
+            }
+            Ok(())
+        })));
+        let got = rig.pool.step2_map().and_then(|_| rig.pool.step2_free());
+        let made = rig.file.writes().len() - before;
+        if let Ok(free) = got {
+            // Three MapLeafs, the MapInner, and three FreeSet pages: no write
+            // follows the last one, and step 4 checks before its own.
+            assert_eq!((free.image, made, at), (1, 7, 7));
+            return;
+        }
+        assert_eq!(made, at, "a write after the stop");
+        assert_stopped("step 2", &got, Sqlstate::IoError).unwrap();
+    }
+}
+
+/// §4.4 "Homes in doubt", in a part of the file that did not exist at the
+/// start: page `x`'s home is the file's last slot, after a growth. It is
+/// superseded after the flip, no image took it, and the settling frees it.
+/// Mutants DOUBT-NO-GROW, SETTLE-SKIPS-LAST.
+#[test]
+fn doubt_in_the_grown_file() {
+    let mut rig = wide(64, 600, Vec::new(), 1).unwrap();
+    let mut others = Vec::new();
+    let (x, last) = loop {
+        let x = rig.make(1).unwrap();
+        rig.evict(x, false).unwrap();
+        let home = rig.pool.entry_of(x).unwrap().slot;
+        if home + 1 == rig.pool.slot_stats().unwrap().slot_count {
+            break (x, home);
+        }
+        others.push(x);
+        assert!(others.len() < 1000, "no page came to the last slot");
+    };
+    assert!(last >= 600);
+    // Free slots below, so that the checkpoint need not grow the file.
+    for y in others.drain(..40) {
+        rig.free(y).unwrap();
+    }
+    rig.touch(x, 2).unwrap();
+    let free = rig.checkpoint(|_| Ok(())).unwrap();
+    assert_eq!(free.slot_count, last + 1);
+    assert_eq!(rig.pool.slot_use(last).unwrap(), SlotUse::Free);
+    rig.end(&[(x, 2)]).unwrap();
 }

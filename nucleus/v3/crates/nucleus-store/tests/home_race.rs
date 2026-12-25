@@ -21,7 +21,7 @@ mod harness;
 mod wb_support;
 
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use harness::{Bounds, Explore, FLOOR_EXECUTIONS, FLOOR_PCT_DEPTH, Harness, Shuttle, check};
@@ -227,7 +227,7 @@ impl<H: Backend> World<H> {
 /// thread that evicts X, makes a page and evicts it, and one that frees Y. The
 /// new page takes Y's LPID or makes the map grow; the few free slots make the
 /// file grow.
-fn scenario<H: Harness>(seen: &[AtomicU32; 2]) -> Result<(), String> {
+fn scenario<H: Harness>(seen: &[AtomicU32; 3]) -> Result<(), String> {
     let w = Arc::new(World::<H>::new(22)?);
     let mut oracle = EpochOracle::new();
     for x in [X, Y, Z] {
@@ -257,9 +257,24 @@ fn scenario<H: Harness>(seen: &[AtomicU32; 2]) -> Result<(), String> {
     // How many step 6 ran inside one writer's window.
     let ran = Arc::new(AtomicU32::new(0));
     let window = Arc::new(Mutex::new((0, 0)));
+    // Set while the map phase is past MapLeaf 0. The current homes are set then,
+    // and only that and X's evictor latch MapLeaf 0, which maps X alone: one of
+    // them queues on it if the two meet.
+    let past = Arc::new(AtomicBool::new(false));
+    let met = Arc::new(AtomicBool::new(false));
     w.pool.set_hook(Some(Arc::new({
         let (ran, window) = (Arc::clone(&ran), Arc::clone(&window));
+        let (past, met) = (Arc::clone(&past), Arc::clone(&met));
         move |point, key, _| {
+            match (point, key) {
+                (HookPoint::MapSourceFrame, PageKey::MapLeaf(1)) => {
+                    past.store(true, Ordering::SeqCst);
+                }
+                (HookPoint::LatchQueued, PageKey::MapLeaf(0)) if past.load(Ordering::SeqCst) => {
+                    met.store(true, Ordering::SeqCst);
+                }
+                _ => {}
+            }
             let mut at = window.lock().unwrap_or_else(PoisonError::into_inner);
             let now = ran.load(Ordering::SeqCst);
             match (point, key) {
@@ -270,9 +285,10 @@ fn scenario<H: Harness>(seen: &[AtomicU32; 2]) -> Result<(), String> {
         }
     })));
     let ckpt = H::spawn({
-        let (w, ran) = (Arc::clone(&w), Arc::clone(&ran));
+        let (w, ran, past) = (Arc::clone(&w), Arc::clone(&ran), Arc::clone(&past));
         move || -> Result<_, StoreError> {
             let root = w.build()?;
+            past.store(false, Ordering::SeqCst);
             w.step6()?;
             ran.fetch_add(1, Ordering::SeqCst);
             w.flip()?;
@@ -302,6 +318,7 @@ fn scenario<H: Harness>(seen: &[AtomicU32; 2]) -> Result<(), String> {
         return Err(format!("{most} step 6 in one writer's window"));
     }
     seen[most as usize].fetch_add(1, Ordering::SeqCst);
+    seen[2].fetch_add(u32::from(met.load(Ordering::SeqCst)), Ordering::SeqCst);
 
     let read = s2_read_image(&w.file, two, &w.geom)?;
     s2_check(&read, two, &oracle, 2, &w.pool, two.level)?;
@@ -336,7 +353,8 @@ fn scenario<H: Harness>(seen: &[AtomicU32; 2]) -> Result<(), String> {
 
 /// Row I-FREE-SAFE (§4.4 "No current home is freed under its page", "Homes in
 /// doubt"), beside an eviction, a free, a new page and growths. At most one
-/// step 6 falls between a writer's two steps, and in some executions one does.
+/// step 6 falls between a writer's two steps, and in some executions one does; in
+/// some, X's evictor meets the setting of X's home at the MapLeaf's latch.
 #[test]
 fn current_homes_race() {
     let bounds = Bounds {
@@ -347,13 +365,18 @@ fn current_homes_race() {
         },
         max_steps: 100_000,
     };
-    let seen: Arc<[AtomicU32; 2]> = Arc::default();
+    let seen: Arc<[AtomicU32; 3]> = Arc::default();
     let counts = Arc::clone(&seen);
     if let Err(failure) = check(bounds, move || scenario::<Shuttle>(&counts)) {
         panic!("{failure}");
     }
-    let [none, one] = [0, 1].map(|n: usize| seen[n].load(Ordering::SeqCst));
+    let [none, one, met] = [0, 1, 2].map(|n: usize| seen[n].load(Ordering::SeqCst));
     println!("executions with no step 6 in X's window: {none}; with one: {one}");
+    println!("executions where X's evictor met the setting of its home: {met}");
+    // Nothing else catches HOME-CHECK-UNLATCHED, and the seed is fixed. A count
+    // of 0 after a change of the schedule asks for another seed with hits, never
+    // for a lower assertion.
+    assert!(one > 0 && met > 0, "{one} and {met}");
 }
 
 /// Run `then` once, the first time the hook `EvictOldHome` fires for `key`,
