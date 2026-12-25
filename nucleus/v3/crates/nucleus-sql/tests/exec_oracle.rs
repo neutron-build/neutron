@@ -17,7 +17,7 @@ use nucleus_exec::functions::{Call, Function, Stop, Volatility};
 use nucleus_exec::memory::Account;
 use nucleus_exec::pipeline::{Given, Operator, Pipeline};
 use nucleus_exec::program::Program;
-use nucleus_exec::scan::Storage;
+use nucleus_exec::scan::{Source, Storage};
 use nucleus_exec::{Batch, Context, ExecError, Kind};
 use nucleus_exec_testkit::table::{Limit, MemStorage, Table, drain};
 use nucleus_exec_testkit::values::{Value, context, text};
@@ -65,6 +65,9 @@ impl Operator for Compute {
             ..Given::default()
         })
     }
+
+    /// Nothing of a run is in it: the evaluator keeps buffers alone.
+    fn reset(&mut self) {}
 }
 
 thread_local!(static CALLS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) });
@@ -229,15 +232,21 @@ fn run(plan: &Plan, size: usize, cap: usize, hidden: usize) -> (Vec<String>, Vec
             Compute::filter(Arc::clone(program))
         });
         for (_, (skip, take)) in plan.limits.iter().filter(|(after, _)| *after == n + 1) {
-            operators.push(Box::new(Limit {
-                skip: *skip,
-                take: *take,
-            }));
+            operators.push(Box::new(Limit::of(*skip, *take)));
         }
     }
     let scan = storage(plan.relation, hidden).scan(&cx, plan.relation, &[1, 2, 3, 4]);
     let (rows, error) = match scan {
-        Ok(scan) => drain(&mut Pipeline::new(scan, operators), &cx),
+        Ok(scan) => {
+            let mut pipeline = Pipeline::new(scan, operators);
+            let run = drain(&mut pipeline, &cx);
+            if !volatile && cap >= 1 << 20 {
+                // Put back to its start it gives the same once more.
+                pipeline.reset();
+                assert_eq!(drain(&mut pipeline, &cx), run);
+            }
+            run
+        }
         Err(error) => (Vec::new(), Some(error)),
     };
     let error = error.map_or(String::new(), |error| {
