@@ -820,6 +820,23 @@ fn values_that_were_written_over_are_given_back() {
         let wanted = if looked { 4000 } else { 1000 };
         assert_eq!(lies(&mut four), (wanted, 0));
     }
+    // A vector that is used again has not been looked at.
+    let (_, of) = account(1 << 20);
+    let mut four = Vector::new(Kind::Bytes, 4, &of).unwrap();
+    for _ in 0..2 {
+        assert!(four.reuse(Kind::Bytes, 4));
+        for row in 0..4 {
+            four.set_bytes(row, &[b'x'; 1000]).unwrap();
+        }
+        four.set_null(0, true).unwrap();
+        four.tidy().unwrap();
+        assert_eq!(lies(&mut four), (4000, 0));
+    }
+    assert!(four.reuse(Kind::Bytes, 4));
+    four.set_bytes(0, &[b'x'; 1000]).unwrap();
+    four.set_bytes(0, &[b'x'; 1000]).unwrap();
+    four.tidy().unwrap();
+    assert_eq!(lies(&mut four), (1000, 0));
     // One that was only added to is never copied; and a constant stays one.
     let (capped, of) = account(1 << 20);
     let mut rows = Vector::new(Kind::Bytes, 0, &of).unwrap();
@@ -838,6 +855,44 @@ fn values_that_were_written_over_are_given_back() {
     one.tidy().unwrap();
     assert_eq!((one.is_constant(), lies(&mut one)), (true, (14, 0)));
     assert_eq!(one.get_text(9), Ok("value 00000004"));
+}
+
+/// One group of many whose value is long and written over: an array's texts, digits and shape
+/// count by their bytes, as a text's do.
+#[test]
+fn long_values_that_were_written_over_are_given_back() {
+    let long = [b'x'; 100_000];
+    let array = |vector: &mut Vector, elements: &Vector, shape: &[u8]| {
+        vector.set_array(7, elements, Span { start: 0, len: 1 }, shape)
+    };
+    let (_, of) = account(1 << 20);
+    let mut text = Vector::new(Kind::Bytes, 1, &of).unwrap();
+    text.set_bytes(0, &long).unwrap();
+    let mut digits = Vector::new(Kind::Numeric, 1, &of).unwrap();
+    let span = digits.store(&long).unwrap();
+    digits.cells_mut::<Num>().unwrap()[0] = Num::Big(span);
+    let bool = Vector::new(Kind::Bool, 1, &of).unwrap();
+    type Write<'a> = &'a dyn Fn(&mut Vector) -> Result<(), ExecError>;
+    let ways: [(Form, Write<'_>); 4] = [
+        (Kind::Bytes.into(), &|to| to.set_bytes(7, &long)),
+        (Form::Array(Kind::Bytes), &|to| array(to, &text, b"")),
+        (Form::Array(Kind::Numeric), &|to| array(to, &digits, b"")),
+        (Form::Array(Kind::Bool), &|to| array(to, &bool, &long)),
+    ];
+    for (form, write) in ways {
+        let (capped, of) = account(1 << 26);
+        let mut most = Vector::new(form, 1000, &of).unwrap();
+        let mut copies = 0;
+        for _ in 0..100 {
+            write(&mut most).unwrap();
+            let before = capped.used();
+            most.tidy().unwrap();
+            copies += usize::from(capped.used() < before);
+        }
+        println!("{form:?}: {copies} copies, peak {}", capped.peak());
+        assert!(capped.peak() < 800_000, "{form:?} {}", capped.peak());
+        assert!((10..=50).contains(&copies), "{form:?} {copies}");
+    }
 }
 
 #[test]
@@ -917,8 +972,12 @@ fn the_kit_has_a_value_of_every_form() {
         ),
         (
             Kind::Float8.into(),
-            &[Value::Float8(0.1), Value::Float8(f64::NAN)],
-            "0.1 NaN",
+            &[
+                Value::Float8(0.1),
+                Value::Float8(f64::NAN),
+                Value::Float8(-0.0),
+            ],
+            "0.1 NaN -0",
         ),
         (
             Kind::Numeric.into(),
@@ -998,6 +1057,20 @@ fn the_kit_tells_values_apart(of: &Arc<dyn Account>) {
             assert_ne!(values::read(&mine, 0), values::read(&one(Array(others)), 0));
         }
     }
+    // The same elements in two shapes.
+    let one_of = one(Text("a"));
+    let mut shapes = Vector::new(Form::Array(Kind::Bytes), 3, of).unwrap();
+    for (row, shape) in [&b""[..], &[2], &[3]].into_iter().enumerate() {
+        shapes
+            .set_array(row, &one_of, Span { start: 0, len: 1 }, shape)
+            .unwrap();
+    }
+    let [plain, two, three] = [0, 1, 2].map(|row| values::read(&shapes, row));
+    assert!(plain != two && two != three);
+    assert_eq!(
+        [two, three].map(|got| got.to_string()),
+        ["02={a}", "03={a}"]
+    );
     for (left, right, words) in [
         (Text("NULL"), Null, "NULL"),
         (Text("\\xff"), Bytes(&[0xff]), "\\xff"),
