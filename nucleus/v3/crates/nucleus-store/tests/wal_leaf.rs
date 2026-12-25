@@ -3,6 +3,12 @@
 //! section, per entry, and of the `Env` calls a reservation makes. Both must
 //! be 0: a wait is one call, so any slack would hide one (APPEND-SECTION-IO).
 //!
+//! The section is a leaf for every entry, not only for a reservation (§12.4;
+//! card A-6c-B-F1): `every_entry_is_a_leaf` counts over the claim, the
+//! publish, `position` and `snapshot` too, by one thread and by an appender
+//! that makes its own room, over an `Env` whose calls count like the sync
+//! layer's.
+//!
 //! [`Tracked`] is the platform's primitives with the count in front. The
 //! writer runs on one thread. The tracker itself is judged last, by every
 //! kind of call made under a real guard of a type it takes for the section:
@@ -19,13 +25,13 @@ use std::any::type_name;
 use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::ops::{Deref, DerefMut};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
-use nucleus_env::MemEnv;
+use nucleus_env::{Env, EnvError, File, MemEnv, OpenMode};
 use nucleus_store::store::StoreError;
 use nucleus_store::sync::{Condvar, Mutex, Poisoned, Primitives, StdPrimitives as Std, WaitEnd};
-use nucleus_store::wal::append::Resume;
+use nucleus_store::wal::append::{Appended, Resume};
 use nucleus_store::wal::segment::create_wal;
 use nucleus_store::wal::writer::{CommitMode, Writer};
 use nucleus_store::wal::{Body, Op, Record, TxnId};
@@ -36,7 +42,7 @@ thread_local! {
     static ENTRIES: Cell<usize> = const { Cell::new(0) };
     /// Whether this thread is inside it.
     static INSIDE: Cell<bool> = const { Cell::new(false) };
-    /// The sync layer's calls this thread made inside it.
+    /// The sync layer's calls this thread made inside it, and [`Flagged`]'s.
     static CALLS: Cell<usize> = const { Cell::new(0) };
 }
 
@@ -56,7 +62,7 @@ fn is_section<T>() -> bool {
     type_name::<T>().ends_with("wal::writer::Section")
 }
 
-/// One call into the sync layer.
+/// One call into the sync layer, or into [`Flagged`].
 fn call() {
     if INSIDE.get() {
         CALLS.set(CALLS.get() + 1);
@@ -182,6 +188,126 @@ impl Primitives for Tracked {
     }
 }
 
+/// What the next `write_at` does first, and whether it fails.
+type During = Arc<StdMutex<Option<Box<dyn FnOnce() -> Result<(), EnvError> + Send>>>>;
+
+/// An `Env` that looks at the flag: a call of its made inside the section
+/// counts like one of the sync layer's.
+struct Flagged {
+    inner: MemEnv,
+    during: During,
+}
+
+struct FlaggedFile {
+    inner: <MemEnv as Env>::File,
+    during: During,
+}
+
+impl Flagged {
+    /// With `wal/` and its first segment.
+    fn new(seed: u64) -> Arc<Self> {
+        let inner = MemEnv::new(seed);
+        create_wal(&inner, S).expect("create_wal");
+        Arc::new(Self {
+            inner,
+            during: During::default(),
+        })
+    }
+
+    /// Runs `f` inside the next `write_at`, before it writes.
+    fn during(&self, f: impl FnOnce() -> Result<(), EnvError> + Send + 'static) {
+        *self.during.lock().unwrap() = Some(Box::new(f));
+    }
+}
+
+impl Env for Flagged {
+    type File = FlaggedFile;
+    fn open(&self, path: &str, mode: OpenMode) -> Result<FlaggedFile, EnvError> {
+        call();
+        Ok(FlaggedFile {
+            inner: self.inner.open(path, mode)?,
+            during: Arc::clone(&self.during),
+        })
+    }
+    fn create_dir(&self, path: &str) -> Result<(), EnvError> {
+        call();
+        self.inner.create_dir(path)
+    }
+    fn sync_dir(&self, path: &str) -> Result<(), EnvError> {
+        call();
+        self.inner.sync_dir(path)
+    }
+    fn rename(&self, from: &str, to: &str) -> Result<(), EnvError> {
+        call();
+        self.inner.rename(from, to)
+    }
+    fn remove(&self, path: &str) -> Result<(), EnvError> {
+        call();
+        self.inner.remove(path)
+    }
+    fn exists(&self, path: &str) -> Result<bool, EnvError> {
+        call();
+        self.inner.exists(path)
+    }
+    fn list_dir(&self, path: &str) -> Result<Vec<String>, EnvError> {
+        call();
+        self.inner.list_dir(path)
+    }
+    fn now(&self) -> Duration {
+        call();
+        self.inner.now()
+    }
+    fn sleep(&self, d: Duration) {
+        call();
+        self.inner.sleep(d);
+    }
+    fn rand(&self) -> u64 {
+        call();
+        self.inner.rand()
+    }
+}
+
+impl File for FlaggedFile {
+    fn read_at(&self, off: u64, buf: &mut [u8]) -> Result<usize, EnvError> {
+        call();
+        self.inner.read_at(off, buf)
+    }
+    fn write_at(&self, off: u64, bytes: &[u8]) -> Result<(), EnvError> {
+        call();
+        let first = self.during.lock().unwrap().take();
+        first.map_or(Ok(()), |f| f())?;
+        self.inner.write_at(off, bytes)
+    }
+    fn sync_data(&self) -> Result<(), EnvError> {
+        call();
+        self.inner.sync_data()
+    }
+    fn sync_all(&self) -> Result<(), EnvError> {
+        call();
+        self.inner.sync_all()
+    }
+    fn set_len(&self, len: u64) -> Result<(), EnvError> {
+        call();
+        self.inner.set_len(len)
+    }
+    fn len(&self) -> Result<u64, EnvError> {
+        call();
+        self.inner.len()
+    }
+    fn lock_exclusive(&self) -> Result<(), EnvError> {
+        call();
+        self.inner.lock_exclusive()
+    }
+    fn lock_shared(&self) -> Result<(), EnvError> {
+        call();
+        self.inner.lock_shared()
+    }
+    fn unlock(&self) -> Result<(), EnvError> {
+        call();
+        self.inner.unlock()
+    }
+}
+
 fn record(n: u64, body: Body<'_>) -> Record<'_> {
     Record {
         txn: TxnId { boot: 1, n },
@@ -211,7 +337,9 @@ fn tracker_is_live() {
     let other = Tracked::mutex_new(0u8);
     let word = Tracked::atomic_u64_new(0);
     let cell = Tracked::rwcell_new(0u8);
-    let kinds: [(&str, &dyn Fn()); 12] = [
+    let env = Flagged::new(44);
+    let file = env.open(&seg_name(0), OpenMode::ReadWrite).expect("made");
+    let kinds: [(&str, &dyn Fn()); 16] = [
         ("lock", &|| drop(Tracked::mutex_lock(&other))),
         ("try_lock", &|| drop(Tracked::mutex_try_lock(&other))),
         ("notify_one", &|| turned.notify_one()),
@@ -232,6 +360,14 @@ fn tracker_is_live() {
         ("try_read", &|| drop(Tracked::rwcell_try_read(&cell))),
         ("try_write", &|| drop(Tracked::rwcell_try_write(&cell))),
         ("yield", &Tracked::yield_now),
+        ("a look at the Env's clock", &|| {
+            let _ = env.now();
+        }),
+        ("an open", &|| {
+            drop(env.open(&seg_name(0), OpenMode::ReadWrite).expect("made"));
+        }),
+        ("a file's length", &|| drop(file.len())),
+        ("a write", &|| file.write_at(0, &[0]).expect("written")),
     ];
     for (kind, run) in kinds {
         assert_eq!(counted(run), 0, "{kind} outside the section");
@@ -274,6 +410,14 @@ fn tracker_is_live() {
     assert_eq!(calls, 2, "a lock and a yield");
 }
 
+/// Where a new WAL's writer begins.
+const FRESH: Resume = Resume {
+    append_pos: 0,
+    prev_lsn: u64::MAX,
+    prev_crc: 0,
+    durable_end: 0,
+};
+
 /// Every kind of record, hopping and not, with no segment made but segment 0:
 /// no reservation makes an `Env` call, none enters the section twice, and
 /// none calls the sync layer inside it (§12.4 "Append"; APPEND-SECTION-IO).
@@ -281,14 +425,8 @@ fn tracker_is_live() {
 fn t_append_section_leaf() {
     let env = Arc::new(HookEnv::new(MemEnv::new(43)));
     create_wal(&*env, S).expect("create_wal");
-    let fresh = Resume {
-        append_pos: 0,
-        prev_lsn: u64::MAX,
-        prev_crc: 0,
-        durable_end: 0,
-    };
     let w: Writer<_, Tracked> =
-        Writer::new(Arc::clone(&env), S, 1, fresh, 0, u64::MAX).expect("new");
+        Writer::new(Arc::clone(&env), S, 1, FRESH, 0, u64::MAX).expect("new");
     env.forget();
     // (kind, hopped) of every append.
     let mut met = BTreeSet::new();
@@ -338,7 +476,114 @@ fn t_append_section_leaf() {
         }
     }
     assert_eq!(met.len(), 8, "every kind hopped and did not: {met:?}");
-    // What was reserved is a stream the writer can write.
-    w.commit(w.position().unwrap(), CommitMode::On).unwrap();
+    // What was reserved is a stream the writer can write: 240 claims and as
+    // many publishes, each an entry of its own.
+    let end = entered("position", 1, || w.position().unwrap());
+    entered("a commit of 240 flights", 480, || {
+        w.commit(end, CommitMode::On).unwrap();
+    });
     tracker_is_live();
+}
+
+/// Runs `f`, which enters the section `entries` times and calls nothing in it.
+fn entered<T>(what: &str, entries: usize, f: impl FnOnce() -> T) -> T {
+    let (e, c) = (ENTRIES.get(), CALLS.get());
+    let out = f();
+    assert_eq!(CALLS.get() - c, 0, "{what}: calls inside the section");
+    assert_eq!(ENTRIES.get() - e, entries, "{what}: entries to the section");
+    out
+}
+
+type W = Writer<Arc<Flagged>, Tracked>;
+
+fn writer(env: &Arc<Flagged>, w_buf: u64) -> Arc<W> {
+    Arc::new(Writer::new(Arc::clone(env), S, 1, FRESH, 0, w_buf).expect("new"))
+}
+
+/// Appends the `n`-th commit, `len` bytes long.
+fn put(w: &W, n: u64, len: u64) -> Result<Appended, StoreError> {
+    let payload = ddl_payload(len, n);
+    w.append_commit(&commit(1, n, 1, &payload), || Ok(n))
+        .map(|(done, _)| done)
+}
+
+/// §12.4: the section "is a leaf lock", whoever enters it. One thread makes
+/// every entry that is not a reservation, on each of its paths: the claim, of a
+/// flight and of nothing; the publish, over a hole, of two flights and of one;
+/// `position`; `snapshot`; and the entries of `commit`, of a stopped writer and
+/// of an appender that has to make its own room. No sync-layer call and no
+/// `Env` call falls inside any of them.
+#[test]
+fn every_entry_is_a_leaf() {
+    let env = Flagged::new(45);
+    let w = writer(&env, u64::MAX);
+    entered("a claim of nothing", 1, || {
+        assert!(!w.write_ready().unwrap());
+    });
+    let ends = [1, 2, 3].map(|n| {
+        let done = entered("a reservation", 1, || put(&w, n, 100).unwrap());
+        done.end
+    });
+    entered("position", 1, || assert_eq!(w.position().unwrap(), 300));
+    entered("snapshot", 1, || {
+        assert_eq!(w.snapshot().unwrap().position, 300);
+    });
+    entered("a claim and its publish", 2, || {
+        assert!(w.write_ready().unwrap());
+    });
+    // The third flight is written while the second one's write runs, so its
+    // publish frees nothing, and the second's frees both.
+    let by = Arc::clone(&w);
+    env.during(move || {
+        entered("a publish over a hole", 2, || {
+            assert!(by.write_ready().unwrap());
+        });
+        assert_eq!(by.frontiers().unwrap(), (100, 0));
+        Ok(())
+    });
+    entered("a publish of two flights", 4, || {
+        assert!(w.write_ready().unwrap());
+    });
+    assert_eq!(w.frontiers().unwrap(), (ends[2], 0));
+    entered("a sync", 0, || assert!(w.sync_ready().unwrap()));
+    // Two more in segment 0, and one that hops.
+    let done = [4, 5, 6].map(|n| put(&w, n, 250).unwrap());
+    let end = done[2].end;
+    assert!(done[2].segment_end.is_some(), "{done:?}");
+    entered("a commit of three flights", 6, || {
+        w.commit(end, CommitMode::On).unwrap();
+    });
+    assert_eq!(w.frontiers().unwrap(), (end, end));
+    entered("an ack that needs nothing", 0, || {
+        w.commit(end, CommitMode::On).unwrap();
+    });
+    entered("a wait for what nobody appended", 2, || {
+        let r = w.commit(end + 1, CommitMode::On);
+        assert!(matches!(r, Err(StoreError::Invalid(_))), "{r:?}");
+    });
+
+    // The stop: the flight stays unpublished, and later calls still enter.
+    put(&w, 7, 100).unwrap();
+    env.during(|| Err(io_error("write_at", "wal/")));
+    let stopped = |r: Result<bool, StoreError>| {
+        assert!(matches!(r, Err(StoreError::Env(_))), "{r:?}");
+    };
+    entered("a write that fails", 1, || stopped(w.write_ready()));
+    entered("a claim after the stop", 1, || stopped(w.write_ready()));
+    entered("a snapshot after the stop", 1, || {
+        assert_eq!(w.snapshot().unwrap().position, end + 100);
+    });
+
+    // The least buffer: every append but the first finds it full, and writes
+    // the flight that fills it before it reserves.
+    let w = writer(&Flagged::new(46), 309);
+    let mut hops = 0;
+    for n in 1..=40 {
+        let entries = if n == 1 { 1 } else { 3 };
+        let done = entered("an append that makes room", entries, || {
+            put(&w, n, 250).unwrap()
+        });
+        hops += usize::from(done.segment_end.is_some());
+    }
+    assert!(hops > 5, "{hops} hops");
 }
