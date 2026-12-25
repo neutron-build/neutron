@@ -19,6 +19,9 @@
 //! - `latch_mark_two`: two waiters, both asleep when the mark is made; the
 //!   broadcast wakes both, and they withdraw in either order. Mutant
 //!   BROADCAST-ONE.
+//! - `latch_mark_withdrawn` (card A-4c-F1): a request that comes between the
+//!   mark and the broadcast empties the queue while a waiter sleeps, and the
+//!   broadcast wakes it all the same. Mutant BROADCAST-IF-WAITING.
 //! - `latch_mark_handed`: a shared batch granted by one member, which makes
 //!   the mark and is gone before the other looks: the other still takes its
 //!   hold. Mutant MARK-BEFORE-GRANT.
@@ -280,6 +283,35 @@ fn two<H: Harness>() -> Result<(), String> {
     m.idle()
 }
 
+/// Main asleep behind its own exclusive hold; then the mark; a second request,
+/// which finds the mark and withdraws the whole queue; then the broadcast.
+fn withdrawn<H: Harness>() -> Result<(), String> {
+    let m = Marked::<H>::new(2)?;
+    let hold = said(m.latch.latch(Mode::Exclusive))?;
+    let poisoner = RefCell::new(None);
+    let mine = m.request(
+        Mode::Exclusive,
+        || {},
+        || {
+            let p = Arc::clone(&m);
+            *poisoner.borrow_mut() = Some(H::spawn(move || -> Result<bool, String> {
+                p.mark.store(1);
+                let granted = p.request(Mode::Shared, || {}, || {})?.is_some();
+                p.latch.broadcast();
+                Ok(granted)
+            }));
+        },
+    )?;
+    require(mine.is_none(), "main was granted under its own hold")?;
+    let poisoner = poisoner.take().ok_or("main never slept")?;
+    require(
+        !H::join(poisoner)??,
+        "the second request was granted under main's hold",
+    )?;
+    said(hold.release())?;
+    m.idle()
+}
+
 /// Main holds the latch exclusively, queues a shared request, lets the hold
 /// go and looks at its request only once another reader has come and gone.
 /// That reader's grant makes both of them holders, and it makes the mark.
@@ -331,6 +363,11 @@ fn latch_mark_wakeup() {
 #[test]
 fn latch_mark_two() {
     exhaustive("latch_mark_two", two::<Shuttle>).unwrap();
+}
+
+#[test]
+fn latch_mark_withdrawn() {
+    exhaustive("latch_mark_withdrawn", withdrawn::<Shuttle>).unwrap();
 }
 
 #[test]
