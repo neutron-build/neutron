@@ -1,0 +1,616 @@
+Null display is "NULL".
+CREATE TABLE z(id int, a int, b int, s text);
+CREATE TABLE
+INSERT INTO z VALUES (1,1,1,'1'),(2,1,0,'x'),(3,0,1,'3'),(4,NULL,0,'4'),(5,0,0,'y');
+INSERT 0 5
+CREATE FUNCTION e(t text, x int) RETURNS int VOLATILE COST 1 LANGUAGE plpgsql AS $$ BEGIN RAISE NOTICE '% %', t, x; RETURN x; END $$;
+CREATE FUNCTION
+CREATE FUNCTION es(t text, x int) RETURNS int STRICT VOLATILE COST 1 LANGUAGE plpgsql AS $$ BEGIN RAISE NOTICE '% %', t, x; RETURN x; END $$;
+CREATE FUNCTION
+CREATE FUNCTION eb(t text, x bool) RETURNS bool VOLATILE COST 1 LANGUAGE plpgsql AS $$ BEGIN RAISE NOTICE '% %', t, x; RETURN x; END $$;
+CREATE FUNCTION
+VACUUM ANALYZE z;
+VACUUM
+SELECT 1/a, s::int FROM z;
+psql:/work/exec.sql:13: ERROR:  22P02: invalid input syntax for type integer: "x"
+LOCATION:  pg_strtoint32_safe, numutils.c:616
+SELECT s::int, 1/a FROM z;
+psql:/work/exec.sql:14: ERROR:  22P02: invalid input syntax for type integer: "x"
+LOCATION:  pg_strtoint32_safe, numutils.c:616
+SELECT 1/a + 1/b FROM z WHERE id = 5;
+psql:/work/exec.sql:15: ERROR:  22012: division by zero
+LOCATION:  int4div, int.c:870
+SELECT 1/b, s::int FROM z WHERE id = 5;
+psql:/work/exec.sql:16: ERROR:  22012: division by zero
+LOCATION:  int4div, int.c:870
+SELECT s::int, 1/b FROM z WHERE id = 5;
+psql:/work/exec.sql:17: ERROR:  22P02: invalid input syntax for type integer: "y"
+LOCATION:  pg_strtoint32_safe, numutils.c:616
+SELECT 1/a FROM z WHERE s::int > 0;
+psql:/work/exec.sql:18: ERROR:  22P02: invalid input syntax for type integer: "x"
+LOCATION:  pg_strtoint32_safe, numutils.c:616
+SELECT s::int FROM z WHERE 1/a > 0;
+psql:/work/exec.sql:19: ERROR:  22P02: invalid input syntax for type integer: "x"
+LOCATION:  pg_strtoint32_safe, numutils.c:616
+SELECT s::int FROM z WHERE s::bool;
+psql:/work/exec.sql:20: ERROR:  22P02: invalid input syntax for type boolean: "x"
+LOCATION:  boolin, bool.c:147
+SELECT 2147483647 + id FROM z;
+psql:/work/exec.sql:21: ERROR:  22003: integer out of range
+LOCATION:  int4pl, int.c:827
+SELECT (-2147483648)::int4 / (id - 2) FROM z;
+psql:/work/exec.sql:22: ERROR:  22003: integer out of range
+LOCATION:  int4div, int.c:886
+SELECT (-2147483648)::int4 % (id - 2) FROM z WHERE id <> 2;
+0
+0
+0
+-2
+SELECT id * 1073741824 FROM z;
+psql:/work/exec.sql:24: ERROR:  22003: integer out of range
+LOCATION:  int4mul, int.c:855
+SELECT -2147483647 - id FROM z;
+psql:/work/exec.sql:25: ERROR:  22003: integer out of range
+LOCATION:  int4mi, int.c:841
+SELECT 1/a FROM z WHERE a <> 0;
+1
+1
+SELECT 1/b FROM z WHERE a = 1 AND b = 1;
+1
+SELECT id, 1/b FROM z LIMIT 1;
+1|1
+SELECT id, 1/b FROM z LIMIT 2;
+psql:/work/exec.sql:30: ERROR:  22012: division by zero
+LOCATION:  int4div, int.c:870
+SELECT id, 1/b FROM z LIMIT 0;
+SELECT 1/a FROM z WHERE id = 3 LIMIT 0;
+SELECT e('A',id) FROM z LIMIT 0;
+SELECT 1/b FROM z OFFSET 2 LIMIT 1;
+psql:/work/exec.sql:34: ERROR:  22012: division by zero
+LOCATION:  int4div, int.c:870
+SELECT id FROM z WHERE (a <> 0 AND 1/a > 0) IS TRUE;
+1
+2
+SELECT id FROM z WHERE (1/a > 0 AND a <> 0) IS TRUE;
+psql:/work/exec.sql:36: ERROR:  22012: division by zero
+LOCATION:  int4div, int.c:870
+SELECT id FROM z WHERE a = 1 AND 1/b = 1;
+psql:/work/exec.sql:37: ERROR:  22012: division by zero
+LOCATION:  int4div, int.c:870
+SELECT id FROM z WHERE id > 1 AND a > 0 AND b >= 0 AND id <= 4;
+2
+SELECT id FROM z WHERE id = 4 AND eb('A',a = 1) AND eb('B',b = 0);
+psql:/work/exec.sql:40: NOTICE:  00000: A <NULL>
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+SELECT id FROM z WHERE id = 4 AND (eb('A',a = 1) AND eb('B',b = 0)) IS TRUE;
+psql:/work/exec.sql:41: NOTICE:  00000: A <NULL>
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:41: NOTICE:  00000: B t
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+SELECT id FROM z WHERE id < 3 AND eb('A',id = 2) AND e('B',id) > 1;
+psql:/work/exec.sql:42: NOTICE:  00000: A f
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:42: NOTICE:  00000: A t
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:42: NOTICE:  00000: B 2
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+2
+SELECT a + 1/b FROM z WHERE id = 4;
+psql:/work/exec.sql:44: ERROR:  22012: division by zero
+LOCATION:  int4div, int.c:870
+SELECT es('S', a) FROM z WHERE id > 2;
+psql:/work/exec.sql:45: NOTICE:  00000: S 0
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:45: NOTICE:  00000: S 0
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+0
+NULL
+0
+SELECT e('A',a) + e('B',b) FROM z WHERE id = 4;
+psql:/work/exec.sql:46: NOTICE:  00000: A <NULL>
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:46: NOTICE:  00000: B 0
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+NULL
+SELECT es('A',a) + es('B',b) FROM z WHERE id = 4;
+psql:/work/exec.sql:47: NOTICE:  00000: B 0
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+NULL
+SELECT a = 1 AND 1/b = 1 FROM z WHERE id = 4;
+psql:/work/exec.sql:49: ERROR:  22012: division by zero
+LOCATION:  int4div, int.c:870
+SELECT a = 1 OR 1/b = 1 FROM z WHERE id = 4;
+psql:/work/exec.sql:50: ERROR:  22012: division by zero
+LOCATION:  int4div, int.c:870
+SELECT b = 1 AND 1/b = 1 FROM z;
+t
+f
+t
+f
+f
+SELECT b = 0 OR 1/b = 1 FROM z;
+t
+t
+t
+t
+t
+SELECT eb('A',a = 1) AND eb('B',b = 1) AND eb('C',id < 3) FROM z;
+psql:/work/exec.sql:53: NOTICE:  00000: A t
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:53: NOTICE:  00000: B t
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:53: NOTICE:  00000: C t
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:53: NOTICE:  00000: A t
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:53: NOTICE:  00000: B f
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:53: NOTICE:  00000: A f
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:53: NOTICE:  00000: A <NULL>
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:53: NOTICE:  00000: B f
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:53: NOTICE:  00000: A f
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+t
+f
+f
+f
+f
+SELECT eb('A',a = 0) OR eb('B',b = 1) OR eb('C',id < 3) FROM z;
+psql:/work/exec.sql:54: NOTICE:  00000: A f
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:54: NOTICE:  00000: B t
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:54: NOTICE:  00000: A f
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:54: NOTICE:  00000: B f
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:54: NOTICE:  00000: C t
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:54: NOTICE:  00000: A t
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:54: NOTICE:  00000: A <NULL>
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:54: NOTICE:  00000: B f
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:54: NOTICE:  00000: C f
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:54: NOTICE:  00000: A t
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+t
+t
+t
+NULL
+t
+SELECT NOT (a = 1), a = 1 IS NOT FALSE, (a = 1) IS NOT TRUE, a IS NULL, a IS NOT NULL FROM z;
+f|t|f|f|t
+f|t|f|f|t
+t|f|t|f|t
+NULL|t|t|t|f
+t|f|t|f|t
+SELECT NOT (eb('A',a = 1) AND eb('B',b = 1)) FROM z;
+psql:/work/exec.sql:56: NOTICE:  00000: A t
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:56: NOTICE:  00000: B t
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:56: NOTICE:  00000: A t
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:56: NOTICE:  00000: B f
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:56: NOTICE:  00000: A f
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:56: NOTICE:  00000: A <NULL>
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:56: NOTICE:  00000: B f
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:56: NOTICE:  00000: A f
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+f
+t
+t
+t
+t
+SELECT CASE WHEN b = 0 THEN 0 ELSE 1/b END FROM z;
+1
+0
+1
+0
+0
+SELECT CASE WHEN b <> 0 THEN 1/b END FROM z;
+1
+NULL
+1
+NULL
+NULL
+SELECT CASE WHEN a = 1 THEN 1/b WHEN a = 0 THEN s::int ELSE 7 END FROM z;
+psql:/work/exec.sql:60: ERROR:  22012: division by zero
+LOCATION:  int4div, int.c:870
+SELECT CASE WHEN a = 0 THEN s::int WHEN a = 1 THEN 1/b ELSE 7 END FROM z;
+psql:/work/exec.sql:61: ERROR:  22012: division by zero
+LOCATION:  int4div, int.c:870
+SELECT CASE e('A',a) WHEN e('B',2) THEN 1 WHEN e('C',1) THEN 2 WHEN e('D',1) THEN 3 END FROM z WHERE id < 5;
+psql:/work/exec.sql:62: NOTICE:  00000: A 1
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:62: NOTICE:  00000: B 2
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:62: NOTICE:  00000: C 1
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:62: NOTICE:  00000: A 1
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:62: NOTICE:  00000: B 2
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:62: NOTICE:  00000: C 1
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:62: NOTICE:  00000: A 0
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:62: NOTICE:  00000: B 2
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:62: NOTICE:  00000: C 1
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:62: NOTICE:  00000: D 1
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:62: NOTICE:  00000: A <NULL>
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:62: NOTICE:  00000: B 2
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:62: NOTICE:  00000: C 1
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:62: NOTICE:  00000: D 1
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+2
+2
+NULL
+NULL
+SELECT CASE a WHEN 1 THEN CASE b WHEN 1 THEN 'x' ELSE 'y' END WHEN 0 THEN 'z' ELSE s END FROM z;
+x
+y
+z
+4
+z
+SELECT CASE a WHEN CASE b WHEN 0 THEN 1 ELSE 0 END THEN 'x' ELSE 'y' END FROM z;
+y
+x
+x
+y
+y
+SELECT CASE WHEN a = 1 AND (b = 0 OR 1/b = 2) THEN e('T',id) ELSE e('E',id) END FROM z;
+psql:/work/exec.sql:65: NOTICE:  00000: E 1
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:65: NOTICE:  00000: T 2
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:65: NOTICE:  00000: E 3
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:65: NOTICE:  00000: E 4
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:65: NOTICE:  00000: E 5
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+1
+2
+3
+4
+5
+SELECT coalesce(a, 1/b) FROM z;
+psql:/work/exec.sql:66: ERROR:  22012: division by zero
+LOCATION:  int4div, int.c:870
+SELECT coalesce(b, 1/a) FROM z;
+1
+0
+1
+0
+0
+SELECT coalesce(e('A',a), e('B',a), e('C',id)) FROM z;
+psql:/work/exec.sql:68: NOTICE:  00000: A 1
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:68: NOTICE:  00000: A 1
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:68: NOTICE:  00000: A 0
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:68: NOTICE:  00000: A <NULL>
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:68: NOTICE:  00000: B <NULL>
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:68: NOTICE:  00000: C 4
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:68: NOTICE:  00000: A 0
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+1
+1
+0
+4
+0
+SELECT nullif(e('A',a), e('B',b)) FROM z;
+psql:/work/exec.sql:69: NOTICE:  00000: A 1
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:69: NOTICE:  00000: B 1
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:69: NOTICE:  00000: A 1
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:69: NOTICE:  00000: B 0
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:69: NOTICE:  00000: A 0
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:69: NOTICE:  00000: B 1
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:69: NOTICE:  00000: A <NULL>
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:69: NOTICE:  00000: B 0
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:69: NOTICE:  00000: A 0
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:69: NOTICE:  00000: B 0
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+NULL
+1
+0
+NULL
+NULL
+SELECT nullif(a, b) FROM z;
+NULL
+1
+0
+NULL
+NULL
+SELECT e('A',a) IS DISTINCT FROM e('B',b), a IS NOT DISTINCT FROM NULL FROM z;
+psql:/work/exec.sql:71: NOTICE:  00000: A 1
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:71: NOTICE:  00000: B 1
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:71: NOTICE:  00000: A 1
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:71: NOTICE:  00000: B 0
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:71: NOTICE:  00000: A 0
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:71: NOTICE:  00000: B 1
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:71: NOTICE:  00000: A <NULL>
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:71: NOTICE:  00000: B 0
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:71: NOTICE:  00000: A 0
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:71: NOTICE:  00000: B 0
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+f|f
+t|f
+t|f
+t|t
+f|f
+SELECT e('A',id) BETWEEN e('B',2) AND e('C',3) FROM z;
+psql:/work/exec.sql:72: NOTICE:  00000: A 1
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:72: NOTICE:  00000: B 2
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:72: NOTICE:  00000: A 2
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:72: NOTICE:  00000: B 2
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:72: NOTICE:  00000: A 2
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:72: NOTICE:  00000: C 3
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:72: NOTICE:  00000: A 3
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:72: NOTICE:  00000: B 2
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:72: NOTICE:  00000: A 3
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:72: NOTICE:  00000: C 3
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:72: NOTICE:  00000: A 4
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:72: NOTICE:  00000: B 2
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:72: NOTICE:  00000: A 4
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:72: NOTICE:  00000: C 3
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:72: NOTICE:  00000: A 5
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:72: NOTICE:  00000: B 2
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:72: NOTICE:  00000: A 5
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:72: NOTICE:  00000: C 3
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+f
+t
+t
+f
+f
+SELECT e('A',id) NOT BETWEEN e('B',2) AND e('C',3) FROM z;
+psql:/work/exec.sql:73: NOTICE:  00000: A 1
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:73: NOTICE:  00000: B 2
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:73: NOTICE:  00000: A 2
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:73: NOTICE:  00000: B 2
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:73: NOTICE:  00000: A 2
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:73: NOTICE:  00000: C 3
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:73: NOTICE:  00000: A 3
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:73: NOTICE:  00000: B 2
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:73: NOTICE:  00000: A 3
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:73: NOTICE:  00000: C 3
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:73: NOTICE:  00000: A 4
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:73: NOTICE:  00000: B 2
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:73: NOTICE:  00000: A 4
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:73: NOTICE:  00000: C 3
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:73: NOTICE:  00000: A 5
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:73: NOTICE:  00000: B 2
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:73: NOTICE:  00000: A 5
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:73: NOTICE:  00000: C 3
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+t
+f
+f
+t
+t
+SELECT id FROM z WHERE id BETWEEN a AND 3;
+1
+2
+3
+SELECT e('A',id) IN (e('B',1), e('C',a), e('D',b)) FROM z;
+psql:/work/exec.sql:75: NOTICE:  00000: A 1
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:75: NOTICE:  00000: B 1
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:75: NOTICE:  00000: A 2
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:75: NOTICE:  00000: B 1
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:75: NOTICE:  00000: A 2
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:75: NOTICE:  00000: C 1
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:75: NOTICE:  00000: A 2
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:75: NOTICE:  00000: D 0
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:75: NOTICE:  00000: A 3
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:75: NOTICE:  00000: B 1
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:75: NOTICE:  00000: A 3
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:75: NOTICE:  00000: C 0
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:75: NOTICE:  00000: A 3
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:75: NOTICE:  00000: D 1
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:75: NOTICE:  00000: A 4
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:75: NOTICE:  00000: B 1
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:75: NOTICE:  00000: A 4
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:75: NOTICE:  00000: C <NULL>
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:75: NOTICE:  00000: A 4
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:75: NOTICE:  00000: D 0
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:75: NOTICE:  00000: A 5
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:75: NOTICE:  00000: B 1
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:75: NOTICE:  00000: A 5
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:75: NOTICE:  00000: C 0
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:75: NOTICE:  00000: A 5
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:75: NOTICE:  00000: D 0
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+t
+f
+f
+NULL
+f
+SELECT id FROM z WHERE id IN (a, b, 3);
+1
+3
+SELECT CASE WHEN (CASE a WHEN 1 THEN 2 ELSE 3 END) BETWEEN b AND 2 THEN 1/a END FROM z;
+1
+1
+NULL
+NULL
+NULL
+SELECT CASE a WHEN 1 THEN id + 3 BETWEEN b AND 3 ELSE id BETWEEN 1 AND 3 END FROM z;
+f
+f
+t
+f
+f
+SELECT e('A',id), e('B',id) FROM z WHERE id < 4;
+psql:/work/exec.sql:80: NOTICE:  00000: A 1
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:80: NOTICE:  00000: B 1
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:80: NOTICE:  00000: A 2
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:80: NOTICE:  00000: B 2
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:80: NOTICE:  00000: A 3
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:80: NOTICE:  00000: B 3
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+1|1
+2|2
+3|3
+SELECT e('A',id), e('B',id) FROM z LIMIT 2;
+psql:/work/exec.sql:81: NOTICE:  00000: A 1
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:81: NOTICE:  00000: B 1
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:81: NOTICE:  00000: A 2
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:81: NOTICE:  00000: B 2
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+1|1
+2|2
+SELECT e('O',x) FROM (SELECT e('I',id) AS x FROM z OFFSET 0) q LIMIT 2;
+psql:/work/exec.sql:82: NOTICE:  00000: I 1
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:82: NOTICE:  00000: O 1
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:82: NOTICE:  00000: I 2
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:82: NOTICE:  00000: O 2
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+1
+2
+SELECT e('O',x) FROM (SELECT e('I',id) AS x FROM z OFFSET 0) q WHERE x > 1 LIMIT 1;
+psql:/work/exec.sql:83: NOTICE:  00000: I 1
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:83: NOTICE:  00000: I 2
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:83: NOTICE:  00000: O 2
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+2
+SELECT e('O',x) FROM (SELECT e('I',id) AS x FROM z LIMIT 2) q;
+psql:/work/exec.sql:84: NOTICE:  00000: I 1
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:84: NOTICE:  00000: O 1
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:84: NOTICE:  00000: I 2
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/exec.sql:84: NOTICE:  00000: O 2
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+1
+2
+SELECT 1/(x-1) FROM (SELECT 1/b AS x FROM z OFFSET 0) q;
+psql:/work/exec.sql:85: ERROR:  22012: division by zero
+LOCATION:  int4div, int.c:870
+SELECT 1/(x-1) FROM (SELECT 1/b AS x, id FROM z OFFSET 0) q WHERE id > 1;
+psql:/work/exec.sql:86: ERROR:  22012: division by zero
+LOCATION:  int4div, int.c:870
+SELECT 1/x FROM (SELECT s::int - 1 AS x, id FROM z OFFSET 0) q WHERE id = 1;
+psql:/work/exec.sql:87: ERROR:  22012: division by zero
+LOCATION:  int4div, int.c:870
+SELECT id::text, a::text, s::text FROM z;
+1|1|1
+2|1|x
+3|0|3
+4|NULL|4
+5|0|y
+SELECT s::text::int FROM z WHERE id <> 2;
+psql:/work/exec.sql:90: ERROR:  22P02: invalid input syntax for type integer: "y"
+LOCATION:  pg_strtoint32_safe, numutils.c:616

@@ -1,0 +1,420 @@
+//! The evaluator and the lowering against PG 17.11: every statement of
+//! `support/pg17_exec.sql` gives, at every batch size, the rows, the calls of volatile
+//! functions in their order and the error that `support/pg17_exec.out` recorded.
+//!
+//! How an operator card proves itself: a file of statements, the recording of the pinned
+//! image, and [`check`]. The table is the double's (`nucleus-exec-testkit`), so this
+//! counts towards no phase criterion.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+mod support;
+
+use std::cell::RefCell;
+use std::sync::Arc;
+
+use nucleus_exec::eval::Evaluator;
+use nucleus_exec::functions::{Call, Function, Stop, Volatility};
+use nucleus_exec::memory::Account;
+use nucleus_exec::pipeline::{Given, Operator, Pipeline};
+use nucleus_exec::program::Program;
+use nucleus_exec::scan::Storage;
+use nucleus_exec::{Batch, Context, ExecError, Kind};
+use nucleus_exec_testkit::table::{Limit, MemStorage, Table, drain};
+use nucleus_exec_testkit::values::{Value, context, text};
+use nucleus_sql::lower::{Lowering, lower};
+use nucleus_sql::{BoundQuery, BoundSelect, BoundStatement, Expr, Head, RteKind, SetExpr};
+use support::MemCatalog;
+
+/// A program as an operator: a filter, which hands its input's columns on, or a projection.
+#[derive(Debug)]
+struct Compute {
+    program: Program,
+    evaluator: Evaluator,
+    project: bool,
+}
+
+impl Compute {
+    fn filter(program: Program) -> Box<dyn Operator> {
+        Box::new(Compute {
+            program,
+            evaluator: Evaluator::new(),
+            project: false,
+        })
+    }
+
+    fn project(program: Program) -> Box<dyn Operator> {
+        Box::new(Compute {
+            program,
+            evaluator: Evaluator::new(),
+            project: true,
+        })
+    }
+}
+
+impl Operator for Compute {
+    fn push(&mut self, cx: &Context, batch: &Batch) -> Result<Given, ExecError> {
+        let done = self.evaluator.run(&self.program, batch, cx)?;
+        let given = if self.project {
+            batch.with_columns(done.columns)?
+        } else {
+            batch.clone()
+        };
+        Ok(Given {
+            batch: Some(given.select(&done.rows)?),
+            fault: done.fault.map(|fault| fault.error),
+            ..Given::default()
+        })
+    }
+}
+
+thread_local!(static CALLS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) });
+
+/// `e`, `es` and `eb`: RAISE NOTICE '% %', t, x; RETURN x.
+fn traced(call: &mut Call<'_>) -> Result<(), Stop> {
+    for row in call.rows.iter().map(|row| usize::from(*row)) {
+        let value = match text(&call.args[1], row).as_str() {
+            "NULL" => "<NULL>".to_owned(),
+            value => value.to_owned(),
+        };
+        CALLS.with_borrow_mut(|calls| calls.push(format!("{} {value}", text(&call.args[0], row))));
+        call.out.copy(row, &call.args[1], row)?;
+    }
+    Ok(())
+}
+
+static TRACED: [Function; 3] = [
+    Function {
+        oid: 90_001,
+        name: "e",
+        strict: false,
+        volatility: Volatility::Volatile,
+        kernel: traced,
+    },
+    Function {
+        oid: 90_002,
+        name: "es",
+        strict: true,
+        volatility: Volatility::Volatile,
+        kernel: traced,
+    },
+    Function {
+        oid: 90_003,
+        name: "eb",
+        strict: false,
+        volatility: Volatility::Volatile,
+        kernel: traced,
+    },
+];
+
+fn function(oid: u32) -> Option<&'static Function> {
+    TRACED
+        .iter()
+        .find(|f| f.oid == oid)
+        .or_else(|| nucleus_exec::functions::function(oid))
+}
+
+const Z: [(i32, Option<i32>, i32, &str); 5] = [
+    (1, Some(1), 1, "1"),
+    (2, Some(1), 0, "x"),
+    (3, Some(0), 1, "3"),
+    (4, None, 0, "4"),
+    (5, Some(0), 0, "y"),
+];
+
+fn catalog() -> MemCatalog {
+    let mut catalog = MemCatalog::new();
+    catalog.add_table("z", &[("id", 23), ("a", 23), ("b", 23), ("s", 25)]);
+    catalog.add_function(90_001, "e", &[25, 23], 23);
+    catalog.add_function(90_002, "es", &[25, 23], 23);
+    catalog.add_function(90_003, "eb", &[25, 16], 16);
+    catalog
+}
+
+/// Rows that are not visible lie between `z`'s: each would raise in most statements.
+fn storage(relation: u64, hidden: usize) -> MemStorage {
+    let int = |value: Option<i32>| value.map_or(Value::Null, Value::Int);
+    let row = |(id, a, b, s): &(i32, Option<i32>, i32, &'static str)| {
+        vec![Value::Int(*id), int(*a), Value::Int(*b), Value::Text(s)]
+    };
+    let table = Table {
+        kinds: vec![Kind::Int4, Kind::Int4, Kind::Int4, Kind::Bytes],
+        rows: Z.iter().map(row).collect(),
+        hidden: (hidden > 0).then(|| (row(&(0, Some(0), 0, "poison")), hidden)),
+        broken: false,
+    };
+    MemStorage {
+        tables: [(relation, table)].into(),
+    }
+}
+
+struct Plan {
+    relation: u64,
+    programs: Vec<(bool, Program)>,
+    limits: Vec<(usize, (usize, usize))>,
+}
+
+/// The plan as the statement is written: one item in each FROM, no sort, no aggregate.
+fn plan(
+    catalog: &MemCatalog,
+    statement: &BoundStatement,
+    account: &Arc<dyn Account>,
+) -> Result<Plan, ExecError> {
+    let mut plan = Plan {
+        relation: 0,
+        programs: Vec::new(),
+        limits: Vec::new(),
+    };
+    query(
+        catalog,
+        statement,
+        statement.query.as_ref().unwrap(),
+        account,
+        &mut plan,
+    )?;
+    Ok(plan)
+}
+
+fn select(query: &BoundQuery) -> &BoundSelect {
+    let SetExpr::Select(select) = &query.body else {
+        panic!("not one SELECT")
+    };
+    select
+}
+
+fn query(
+    catalog: &MemCatalog,
+    statement: &BoundStatement,
+    query_: &BoundQuery,
+    account: &Arc<dyn Account>,
+    plan: &mut Plan,
+) -> Result<(), ExecError> {
+    let select = select(query_);
+    let [from] = select.from.as_slice() else {
+        panic!("not one FROM item")
+    };
+    match &statement.range_table[from.base].kind {
+        RteKind::Relation { id, .. } => plan.relation = id.0,
+        RteKind::Subquery { query: inner, .. } => query(catalog, statement, inner, account, plan)?,
+        other => panic!("{other:?}"),
+    }
+    let column = |rte: usize, attno: u16| (rte == from.base).then(|| usize::from(attno) - 1);
+    let input = Lowering {
+        catalog,
+        column: &column,
+        functions: &function,
+        account,
+    };
+    if let Some(condition) = &select.where_clause {
+        plan.programs
+            .push((false, lower(input, &[condition], &[])?));
+    }
+    let outputs: Vec<&Expr> = select.select_list.iter().map(|item| &item.expr).collect();
+    plan.programs.push((true, lower(input, &[], &outputs)?));
+    if query_.limit.is_some() || query_.offset.is_some() {
+        let limits = (
+            number(query_.offset.as_ref()).unwrap_or(0),
+            number(query_.limit.as_ref()).unwrap_or(usize::MAX),
+        );
+        plan.limits.push((plan.programs.len(), limits));
+    }
+    Ok(())
+}
+
+fn number(expr: Option<&Expr>) -> Option<usize> {
+    let mut expr = expr?;
+    while let Some(arg) = expr.args().first() {
+        expr = arg;
+    }
+    let Head::Const { text } = expr.head() else {
+        panic!("not a constant")
+    };
+    text.as_ref()?.parse().ok()
+}
+
+/// A run: the calls, the rows and the error, as the recording has them.
+fn run(plan: &Plan, size: usize, cap: usize, hidden: usize) -> (Vec<String>, Vec<String>, String) {
+    let volatile = plan
+        .programs
+        .iter()
+        .any(|(_, program)| program.is_volatile());
+    let (cx, account) = context(cap, if volatile { 1 } else { size });
+    let mut operators: Vec<Box<dyn Operator>> = Vec::new();
+    for (n, (project, program)) in plan.programs.iter().enumerate() {
+        operators.push(if *project {
+            Compute::project(program.clone())
+        } else {
+            Compute::filter(program.clone())
+        });
+        for (_, (skip, take)) in plan.limits.iter().filter(|(after, _)| *after == n + 1) {
+            operators.push(Box::new(Limit {
+                skip: *skip,
+                take: *take,
+            }));
+        }
+    }
+    let scan = storage(plan.relation, hidden)
+        .scan(plan.relation, &[1, 2, 3, 4])
+        .unwrap();
+    let mut pipeline = Pipeline::new(scan, operators);
+    let (rows, error) = drain(&mut pipeline, &cx);
+    drop(pipeline);
+    assert_eq!(account.used(), 0);
+    let error = error.map_or(String::new(), |error| {
+        let parts = error.parts();
+        format!("{}: {}", parts.sqlstate, parts.message)
+    });
+    (CALLS.take(), rows, error)
+}
+
+/// The recording: each statement as `psql -e` echoes it, and what came of it.
+fn recording(text: &str) -> Vec<(&str, Vec<String>, Vec<String>, String)> {
+    let mut all: Vec<(&str, Vec<String>, Vec<String>, String)> = Vec::new();
+    for line in text.lines() {
+        if line.starts_with("SELECT ") && line.ends_with(';') {
+            all.push((line, Vec::new(), Vec::new(), String::new()));
+        } else if let Some((_, calls, rows, error)) = all.last_mut() {
+            if let Some((_, call)) = line.split_once("NOTICE:  00000: ") {
+                calls.push(call.to_owned());
+            } else if let Some((_, message)) = line.split_once("ERROR:  ") {
+                message.clone_into(error);
+            } else if !["LOCATION:  ", "CONTEXT:  "]
+                .iter()
+                .any(|head| line.starts_with(head))
+            {
+                rows.push(line.to_owned());
+            }
+        }
+    }
+    all
+}
+
+/// Every statement of a recording, at every batch size, with rows that are not visible and
+/// without, and with less and less memory: how many there are, and what differs.
+fn check(recorded: &str) -> (usize, Vec<String>) {
+    let catalog = catalog();
+    let statements = recording(recorded);
+    let mut differ = Vec::new();
+    for (sql, calls, rows, error) in &statements {
+        let bound = support::bind(&catalog, "postgres", support::DEFAULT_PATH, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+        let (_, account) = context(1 << 20, 1);
+        let account: Arc<dyn Account> = account;
+        let plan = plan(&catalog, &bound, &account).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let wanted = (calls.clone(), rows.clone(), error.clone());
+        for (size, hidden) in [(1, 0), (2, 1), (3, 0), (1024, 0), (1024, 5)] {
+            // `psql` shows no row of a statement that failed.
+            let (calls, rows, error) = run(&plan, size, 1 << 20, hidden);
+            let got = (
+                calls,
+                if error.is_empty() { rows } else { Vec::new() },
+                error,
+            );
+            if got != wanted {
+                differ.push(format!(
+                    "{sql} batches of {size}, {hidden} hidden\n  17.11 {wanted:?}\n  here  {got:?}"
+                ));
+            }
+        }
+        for cap in (4..13).map(|n| 1 << n) {
+            let (_, rows, error) = run(&plan, 1024, cap, 1);
+            let refused = error == "53200: out of memory";
+            if !refused && (error != wanted.2 || (error.is_empty() && rows != wanted.1)) {
+                differ.push(format!(
+                    "{sql} in {cap} bytes\n  17.11 {wanted:?}\n  here  {rows:?} {error}"
+                ));
+            }
+        }
+    }
+    (statements.len(), differ)
+}
+
+#[test]
+fn the_recorded_statements() {
+    let (count, differ) = check(include_str!("support/pg17_exec.out"));
+    assert!(differ.is_empty(), "{}", differ.join("\n"));
+    assert_eq!(count, 71);
+}
+
+/// A recording outside the repository: how a generated set is compared.
+#[test]
+fn another_recording() {
+    if let Ok(path) = std::env::var("NUCLEUS_EXEC_RECORDING") {
+        let (count, differ) = check(&std::fs::read_to_string(path).unwrap());
+        println!(
+            "{}\n{count} statements, {} differences",
+            differ.join("\n"),
+            differ.len()
+        );
+    }
+}
+
+#[test]
+fn what_is_not_lowered_yet_says_so() {
+    let catalog = catalog();
+    for (sql, what) in [
+        ("SELECT greatest(a, b) FROM z", "GREATEST and LEAST"),
+        ("SELECT a = ANY (ARRAY[b]) FROM z", "ANY and ALL"),
+        ("SELECT ARRAY[a] FROM z", "ARRAY[]"),
+        ("SELECT (SELECT 1) FROM z", "a subquery in an expression"),
+        ("SELECT a::int8 FROM z", "the function with OID 481"),
+    ] {
+        let bound = support::bind(&catalog, "postgres", support::DEFAULT_PATH, sql).unwrap();
+        let (_, account) = context(1 << 20, 1);
+        let account: Arc<dyn Account> = account;
+        let refused = plan(&catalog, &bound, &account).err().unwrap();
+        assert_eq!(refused, ExecError::NotSupported(what.to_owned()), "{sql}");
+        assert_eq!(refused.parts().sqlstate, "0A000");
+    }
+}
+
+/// B6: no nesting of an expression recurses, in lowering, running or dropping; and a list of
+/// n columns, n nodes deep, takes no more memory than a short one.
+#[test]
+fn a_deep_expression_takes_no_stack() {
+    let sum = format!("SELECT {}a FROM z", "a + ".repeat(9_000));
+    let list = format!("SELECT a IN ({}id) FROM z", "id, ".repeat(9_000));
+    let filter = format!(
+        "SELECT id FROM z WHERE {}b = 1",
+        "id > 0 AND ".repeat(4_500)
+    );
+    for (sql, wanted) in [
+        (sum, &["9001", "9001", "0", "NULL", "0"][..]),
+        (list, &["t", "f", "f", "NULL", "f"]),
+        (filter, &["1", "3"]),
+    ] {
+        let (bound, catalog) = support::on_stack(64 << 20, move || {
+            let catalog = catalog();
+            let bound = support::bind(&catalog, "postgres", support::DEFAULT_PATH, &sql).unwrap();
+            (bound, catalog)
+        });
+        support::on_stack(256 << 10, move || {
+            let (_, account) = context(64 << 20, 1);
+            let account: Arc<dyn Account> = account;
+            let plan = plan(&catalog, &bound, &account).unwrap();
+            assert_eq!(run(&plan, 1024, 80 << 10, 0).1, wanted);
+        });
+    }
+}
+
+#[test]
+fn a_constant_is_read_by_its_types_input_function() {
+    let catalog = catalog();
+    let bound = support::bind(
+        &catalog,
+        "postgres",
+        support::DEFAULT_PATH,
+        "SELECT 7, true, 'x', NULL::int4 FROM z",
+    )
+    .unwrap();
+    let (cx, account) = context(1 << 20, 1);
+    let of: Arc<dyn Account> = Arc::clone(&account) as _;
+    let plan = plan(&catalog, &bound, &of).unwrap();
+    let got = run(&plan, 1, 1 << 20, 0);
+    assert_eq!(got.1[0], "7|t|x|NULL");
+    assert!(
+        account.used() > 0,
+        "constants are charged to the plan's account"
+    );
+    drop((plan, cx));
+    assert_eq!(account.used(), 0);
+}

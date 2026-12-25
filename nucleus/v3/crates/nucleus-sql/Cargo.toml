@@ -16,7 +16,11 @@ publish.workspace = true
 # applies and the crate is a plain `std` crate.
 [dependencies]
 sqlparser = { version = "=0.64.0", default-features = false, features = ["std"] }
+nucleus-exec = { path = "../nucleus-exec" }
 thiserror = { workspace = true }
+
+[dev-dependencies]
+nucleus-exec-testkit = { path = "../nucleus-exec-testkit" }
 
 [lints]
 workspace = true

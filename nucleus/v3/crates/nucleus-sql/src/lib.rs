@@ -57,6 +57,8 @@ pub mod reuse;
 /// The privilege record and its check (card C-2b; docs/C-2-binder.md §5).
 /// The module's name is `priv`, a keyword of the language, so its file is
 /// `priv.rs`, and it is reached as [`privileges`] or by its raw identifier.
+pub mod lower;
+
 pub mod r#priv;
 
 pub use r#priv as privileges;
