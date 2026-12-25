@@ -19,12 +19,19 @@
 //!   A batch that it was given and holds on to is charged to somebody else: its own cap would
 //!   never be reached, and it would never spill.
 //!
+//! Whoever makes the plan makes that account, a [`Capped`] of `op_mem` below the statement's,
+//! one for each operator that keeps rows, and gives it to the operator's constructor. It lives
+//! as long as the operator: a [`crate::pipeline::Operator::reset`] keeps it, with the charges of
+//! the buffers that stay. A cap that is reached is a refusal like any other, which the operator
+//! answers by spilling when it can.
+//!
 //! **Not charged**, and bounded without looking at the data:
 //! - objects of a fixed size, of which a plan has so many for each of its nodes: an operator, a
 //!   pipeline, an evaluator, an account, an `Arc`'s or a `Box`'s own words;
 //! - an error's own struct and a text that is a literal of this crate;
-//! - the one batch that an operator has in hand between a `push` and the last `more` for it,
-//!   which stays charged to the statement.
+//! - by an operator to its own account, the one batch of each input that it has in hand, which
+//!   stays charged to the statement: one it was given until the last `more` for it, one it
+//!   pulled until it pulls the next.
 //!
 //! R-1's ledger implements [`Account`] for a statement. [`Capped`] is the node below it
 //! that an operator with a budget of its own (`op_mem`) uses.

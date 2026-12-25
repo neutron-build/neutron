@@ -176,8 +176,8 @@ pub fn read(vector: &Vector, row: usize) -> Got {
 
 /// The text of a value: bool, the integers, text, uuid and a numeric without bytes as
 /// `psql -At` prints them, NULL as `NULL`, and an array of one dimension with lower bound 1 as
-/// `array_out` of 17.11 puts its elements' texts together. The others are in words of this
-/// file's own, for PG's need the type and the session, and are the type's output function's to
+/// `array_out` of 17.11 puts its elements' texts together. The others, an array of any
+/// other shape among them, are in words of this file's own, for PG's need the type and the session, and are the type's output function's to
 /// give.
 ///
 /// As in `psql`, two values may look alike: the text `NULL` and a NULL that is no element, and

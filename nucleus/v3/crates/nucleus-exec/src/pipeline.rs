@@ -62,12 +62,23 @@ pub enum Start {
 ///
 /// An `Err` is of the whole call. [`ExecError::OutOfMemory`] from [`Operator::push`] must
 /// leave the operator as it was, for it is given the batch again in halves (D3); one that
-/// cannot be undone goes in [`Given::fault`], which is raised as it is. A row's own error
-/// goes there too, with the rows before it in [`Given::batch`].
+/// cannot be undone goes in [`Given::fault`], which is raised as it is. **Memory refused while a
+/// `push` reads another input is one of these**: the batch pulled there is gone and halves of
+/// its own do not bring it back, so an `Err` would be an answer that lacks rows. A row's own
+/// error goes there too, with the rows before it in [`Given::batch`].
+///
+/// Only a `push` has halves. Memory refused in `start`, `more` or `finish` is the statement's
+/// 53200, though one row might have fitted: there the operator itself makes fewer rows, half
+/// as many and half of that, and gives the refusal on only for one.
+///
+/// Its card proves it with the testkit's `Proof`.
 pub trait Operator: std::fmt::Debug + Send {
-    /// Before the first row of a run (D6), with this run's parameters: evaluate what is one
-    /// value for the whole run, as LIMIT's count, and pull the other side of a join where the
-    /// plan has PG 17 read that first. A join that PG 17 has ask for a row of its input first
+    /// Before the first row of a run (D6), with this run's parameters: evaluate what PG 17
+    /// evaluates before it asks for a row (LIMIT's and OFFSET's counts, a filter that reads no
+    /// column, a window frame's offset), and pull the other side of a join where the plan has
+    /// PG 17 read that first. **Not a sub-select**, though it be one value for the whole run or
+    /// a table made once: that is evaluated when the first row comes to where it stands, and
+    /// never when none does, so an error in it shows then or not at all. A join that PG 17 has ask for a row of its input first
     /// pulls it at the first `push` instead, so that the error of that row comes first and none
     /// of the other side's comes when there is no row. Which it is, the plan says, as 17.11
     /// does it:
@@ -79,8 +90,14 @@ pub trait Operator: std::fmt::Debug + Send {
     ///   other side is dear;
     /// - a merge join and a nested loop read their own first row first, whichever rows they keep.
     ///
-    /// An `Err` is the run's: there are no rows to give in halves, so memory that is refused
-    /// here is 53200, unless the operator spills.
+    /// A join that keeps the other side's unmatched rows and has seen none of its own by the end
+    /// reads that side in [`Operator::finish`], whose errors come then.
+    ///
+    /// **Not as 17.11**: a hash join that has run before and keeps no unmatched rows reads its
+    /// other side first there from the second run on. Here every run is as the first (D7), so
+    /// when both sides have an error it may tell the other one of the two.
+    ///
+    /// An `Err` is the run's: memory that is refused here is 53200, unless the operator spills.
     fn start(&mut self, _cx: &Context) -> Result<Start, ExecError> {
         Ok(Start::Input)
     }
@@ -90,24 +107,30 @@ pub trait Operator: std::fmt::Debug + Send {
 
     /// Back to before the start, from wherever the run is: in the middle of `more`, after an
     /// error, or never begun. The next run gives what a new operator would. It keeps the
-    /// buffers it can use again and charges nothing, so it cannot fail; it resets the sources it
-    /// pulls from.
+    /// buffers it can use again, and its own account, and charges nothing, so it cannot fail; it
+    /// drops the batches it has in hand and resets the sources it pulls from. What it holds
+    /// after any number of runs is what it holds after two.
     ///
     /// The next run is of the same statement, but may have other parameters: those of the
     /// outer row, in a nested loop. What was made from rows that read no parameter may be kept,
-    /// as a hash table; what read one may be kept with the values it read, and be thrown away
-    /// at the start when they are others. There is no default, so that nobody forgets it: an
+    /// as a hash table, but not what a run has marked in it, as the rows that had a match; what
+    /// read one may be kept with the values it read, and be thrown away at the start when they
+    /// are others. There is no default, so that nobody forgets it: an
     /// operator with nothing of a run in it says so with an empty body.
     fn reset(&mut self);
 
-    /// Go on with what [`Given::more`] promised.
+    /// Go on with what [`Given::more`] promised. An `Err` is final: see the trait's docs on
+    /// memory that is refused here.
     fn more(&mut self, _cx: &Context) -> Result<Given, ExecError> {
         Err(ExecError::Internal("an operator promised more than it has"))
     }
 
     /// The input is at its end. An operator is not told of it once it has had enough
     /// ([`Given::enough`]): what it owes then it promises by [`Given::more`], and rows kept for
-    /// here would be lost without an error. Nor is it told after [`Start::Enough`].
+    /// here would be lost without an error. Nor is it told after [`Start::Enough`]. This may be
+    /// the first call after the start, when there was no row: what a first `push` would have
+    /// done and is still owed (a FULL JOIN's other side) is done here. An `Err` is final, as
+    /// that of `more`.
     fn finish(&mut self, _cx: &Context) -> Result<Given, ExecError> {
         Ok(Given::default())
     }
