@@ -441,6 +441,11 @@ fn leaf_step<'o, H: File, P: Primitives>(
         let cells = leaf_cells(&leaf.page).map_err(|err| damaged(leaf.page.key(), err))?;
         prune::marks(&cells, args.w).map_err(|err| damaged(leaf.page.key(), err))?
     };
+    // A GC mutation at `w` follows: the next image's watermark covers it
+    // (§10.5 I-GCW; card A-7c).
+    if !marks.is_empty() {
+        op.gate()?.raise_gc_w(args.w)?;
+    }
     let fits = {
         let leaf = top(op)?;
         let mut copy = leaf.page.to_vec();

@@ -353,9 +353,6 @@ impl<P: Primitives> WriteBack<P> {
         sums: Result<Sums, StoreError>,
     ) -> Result<Built<P>, StoreError> {
         let invalid = |what: &str| StoreError::Invalid(format!("write-back pool: {what}"));
-        if wb.epoch == 0 {
-            return Err(invalid("the epoch is 0 (S-STORE §1: it starts at 1)"));
-        }
         let ps = u64::from(page_size);
         let want = wb
             .slot_count
@@ -459,6 +456,37 @@ impl<H: File, P: Primitives> Pool<H, P> {
     /// [`Pool::new`] gives; [`StoreError::Env`] if the file's length cannot
     /// be read; [`StoreError::OutOfMemory`] (53200) if an allocation fails.
     pub fn with_writeback(
+        file: Arc<H>,
+        cfg: PoolConfig,
+        wb: WriteBackConfig,
+    ) -> Result<Pool<H, P>, StoreError> {
+        if wb.epoch == 0 {
+            return Err(StoreError::Invalid(
+                "write-back pool: the epoch is 0 (S-STORE §1: it starts at 1)".into(),
+            ));
+        }
+        Self::with_writeback_from(file, cfg, wb)
+    }
+
+    /// The pool in which a file is created (card A-7c; S-STORE §2.3 step 3):
+    /// at epoch 0, whose closing image is image 0, over a file of `slot_count`
+    /// slots that holds page 0 only. Epoch 1 begins at its first flip.
+    ///
+    /// # Errors
+    /// As [`Pool::with_writeback`].
+    pub(crate) fn for_creation(
+        file: Arc<H>,
+        cfg: PoolConfig,
+        fanout: u64,
+        slot_count: u64,
+    ) -> Result<Pool<H, P>, StoreError> {
+        let mut wb = WriteBackConfig::fresh(cfg.page_size, fanout, slot_count);
+        wb.epoch = 0;
+        Self::with_writeback_from(file, cfg, wb)
+    }
+
+    /// [`Pool::with_writeback`]'s body, at any epoch.
+    fn with_writeback_from(
         file: Arc<H>,
         cfg: PoolConfig,
         wb: WriteBackConfig,
@@ -619,17 +647,15 @@ impl<H: File, P: Primitives> Pool<H, P> {
         self.own(self.slots())?.supersede(old, g.epoch())
     }
 
-    /// Step 6's release (S-STORE §13 step 6; Work 4, S5), the call A-7c's
-    /// checkpoint makes with "the slots that image `k−1` references and
-    /// image `k` does not". Card A-3c-B: the mark is checked before anything
-    /// is read.
+    /// Step 6's release with a list ([`SlotAlloc::release_step6`]; `test-hooks`
+    /// only). The checkpoint calls [`Pool::release_superseded`].
     ///
     /// # Errors
     /// As [`SlotAlloc::release_step6`]; [`StoreError::Invalid`] on a pool
     /// without write-back, raised; [`StoreError::Stopped`] once a failure was
     /// marked.
+    #[cfg(feature = "test-hooks")]
     pub fn release_step6(&self, newly_pending: &[u64]) -> Result<(), StoreError> {
-        // Work 5: before.
         self.poison.check()?;
         self.own(self.slots())?.release_step6(newly_pending)
     }

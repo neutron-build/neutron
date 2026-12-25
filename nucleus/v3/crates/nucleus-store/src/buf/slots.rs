@@ -613,80 +613,84 @@ impl<P: Primitives> SlotAlloc<P> {
         Ok(())
     }
 
-    /// S5: step 6's release, the call A-7c's checkpoint makes with "the slots
-    /// that image `k−1` references and image `k` does not" (S-STORE §13
-    /// step 6): first every slot pending since the previous step 6 becomes
-    /// free, then `newly_pending` is exactly what is pending.
+    /// S5 with a list in place of a bitmap, for the tests that stand in for a
+    /// checkpoint (`test-hooks` only).
     ///
     /// # Errors
-    /// [`StoreError::Invalid`], changing nothing, if a slot of
-    /// `newly_pending` is fixed, reserved, past `slot_count`, free, already
-    /// pending or listed twice. The call allocates nothing. A pending slot
-    /// is one image `k−2` referenced and image `k−1` does not, so it is
-    /// never among those image `k−1` references; taking it would leave it
-    /// both free (the old generation's move) and pending, and `alloc` could
-    /// hand it out while an image may still read it. Card A-3c-B: each
-    /// refusal is an engine invariant violation (XX000), raised under the
-    /// mutex before it is released, so it poisons (test `refusals_poison`);
-    /// the mark is checked before the call and after the mutex is held.
+    /// As [`Self::release_superseded`], and [`StoreError::Invalid`], raised, for a
+    /// slot listed twice or past the file.
+    #[cfg(feature = "test-hooks")]
     pub fn release_step6(&self, newly_pending: &[u64]) -> Result<(), StoreError> {
-        // Work 5: before.
         self.poison.check()?;
-        let bad = |what: String| StoreError::Invalid(format!("step 6's release: {what}"));
-        let mut s = self.own(self.lock())?;
-        // Work 5: after the mutex is held.
-        self.poison.check()?;
+        let mut set = Bitmap::with_len(self.slot_count()?)?;
         for &slot in newly_pending {
-            if !is_page_slot(slot, &self.reserved) {
-                return Err(self.raise(bad(format!(
-                    "slot {slot} is fixed or reserved, and a reserved slot is never free (S-STORE §2.4)"
+            if set.get(slot) || slot >= set.len() {
+                return Err(self.raise(StoreError::Invalid(format!(
+                    "step 6's release: slot {slot} is listed twice, or past slot_count"
                 ))));
             }
-            if slot >= s.slot_count {
-                return Err(self.raise(bad(format!("slot {slot} is past slot_count"))));
-            }
-            if s.free.get(slot) {
-                return Err(self.raise(bad(format!("slot {slot} is free"))));
-            }
-            if s.pending.get(slot) {
-                return Err(self.raise(bad(format!(
-                    "slot {slot} is already pending, and this release frees it"
-                ))));
-            }
+            self.own(set.set(slot, true))?;
         }
-        // A duplicate is told with the free bitmap as a scratch set, which
-        // allocates nothing: every listed slot was just found not free, so
-        // setting each in turn finds a repeat, and clearing them all
-        // restores the bitmap exactly. All of this is under the mutex.
-        let mut twice = false;
-        for &slot in newly_pending {
-            if s.free.get(slot) {
-                twice = true;
-                break;
+        self.release_superseded(&mut set)
+    }
+
+    /// S5: step 6's release (S-STORE §13 step 6; card A-7c). `superseded` holds
+    /// the slots that image `k−1` names and image `k` does not. The slots pending
+    /// since the last step 6 become free, those of `superseded` become pending,
+    /// and `superseded` comes back empty: the two bitmaps change places, so no
+    /// third one is needed (R-1-memory §5.2).
+    ///
+    /// **A pending slot may have been in doubt** ([`Self::settle`]): superseded
+    /// after the step 6 that made it pending. The settling of the checkpoint that
+    /// calls this ended the doubt and left the slot pending, so it is freed
+    /// here, and only here. No slot this frees is still in doubt: an entry is
+    /// replaced and its old home superseded in one hold of the gate, and no
+    /// entry named the slot any more at the last flip (§4.4 "No current home is
+    /// freed under its page"), which the settling followed.
+    ///
+    /// # Errors
+    /// [`StoreError::Invalid`], changing nothing, if a slot of `superseded` is
+    /// fixed, reserved, past the file, free or pending: an image names it, so
+    /// each is an engine invariant violation (XX000); [`StoreError::OutOfMemory`]
+    /// if `superseded` cannot cover the file, which others may have grown;
+    /// [`StoreError::Poisoned`]; each raised. [`StoreError::Stopped`] once a
+    /// failure was marked, looked at before the mutex and under it.
+    pub(crate) fn release_superseded(&self, superseded: &mut Bitmap) -> Result<(), StoreError> {
+        self.poison.check()?;
+        let mut held = self.own(self.lock())?;
+        self.poison.check()?;
+        let s = &mut *held;
+        let bad = |slot: u64, what: &str| {
+            StoreError::Invalid(format!(
+                "step 6's release: slot {slot} {what} (S-STORE §13)"
+            ))
+        };
+        self.own(superseded.grow_to(s.slot_count))?;
+        let mut at = superseded.first_set_in(0, superseded.len());
+        while let Some(slot) = at {
+            let wrong = if !is_page_slot(slot, &self.reserved) {
+                Some("is fixed or reserved")
+            } else if slot >= s.slot_count {
+                Some("is past slot_count")
+            } else if s.free.get(slot) {
+                Some("is free")
+            } else if s.pending.get(slot) {
+                Some("is already pending")
+            } else {
+                None
+            };
+            if let Some(what) = wrong {
+                return Err(self.raise(bad(slot, what)));
             }
-            s.free
-                .set(slot, true)
-                .map_err(|_| self.raise(bad("a slot past the bitmap".into())))?;
+            at = superseded.first_set_in(slot.saturating_add(1), superseded.len());
         }
-        for &slot in newly_pending {
-            s.free
-                .set(slot, false)
-                .map_err(|_| self.raise(bad("a slot past the bitmap".into())))?;
-        }
-        if twice {
-            return Err(self.raise(bad("a slot is listed twice".into())));
-        }
-        // Move the old generation to free, then make `newly_pending` the
-        // pending generation: one bit per slot (R-1-memory §5.2).
         let mut at = s.pending.first_set_in(0, s.slot_count);
         while let Some(slot) = at {
-            s.pending.set(slot, false).map_err(|e| self.raise(e))?;
-            s.free.set(slot, true).map_err(|e| self.raise(e))?;
+            self.own(s.free.set(slot, true))?;
             at = s.pending.first_set_in(slot.saturating_add(1), s.slot_count);
         }
-        for &slot in newly_pending {
-            s.pending.set(slot, true).map_err(|e| self.raise(e))?;
-        }
+        s.pending.clear();
+        core::mem::swap(&mut s.pending, superseded);
         Ok(())
     }
 

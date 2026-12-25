@@ -55,6 +55,11 @@
 //!   `flip_refuses_open_list`; mutants FLIP-NO-LIST,
 //!   ADVANCE-EPOCH-OVER-RECORDS.
 //!
+//! - **G8, the image's watermark** (card A-7c; §10.5): `gc_w_used` only rises,
+//!   and only under a shared hold ([`GateHold::raise_gc_w`]), so the value that
+//!   the flip reads ([`FlipGuard::gc_w`]) bounds every GC mutation in the image
+//!   it closes.
+//!
 //! Tests `gate_rules`, `s1_records_root`, `gate_try_table`, `evict_holds_gate`,
 //! `t_pin_load_race_k`; mutants WB-GATE-WRITER-STARVE, WB-EPOCH-NOT-ADVANCED,
 //! WB-ROOT-NOT-RECORDED, WB-GATE-BLOCKING, FLIP-NO-LIST,
@@ -93,6 +98,8 @@ pub(crate) struct GateState {
     pub(crate) epoch: u32,
     /// The root the last flip recorded for its image (G6).
     pub(crate) image_root: Option<ImageRoot>,
+    /// `gc_w_used` (§10.5; G8).
+    pub(crate) gc_w: u64,
 }
 
 /// The gate: its state and the variable every waiter sleeps on.
@@ -118,6 +125,7 @@ impl<P: Primitives> Gate<P> {
                 waiting_exclusive: 0,
                 epoch,
                 image_root: None,
+                gc_w: 0,
             }),
             changed: Condvar::new(),
             poison,
@@ -367,6 +375,18 @@ impl<H: File, P: Primitives> GateHold<'_, H, P> {
     pub fn epoch(&self) -> u32 {
         self.epoch
     }
+
+    /// G8: this gated operation is a GC mutation or a DropTree mark at `w`
+    /// (S-STORE §10.5): called before its first mutation. An open calls it with
+    /// the `gc_w` of the meta it opened.
+    ///
+    /// # Errors
+    /// [`StoreError::Poisoned`] if the gate's mutex was poisoned.
+    pub fn raise_gc_w(&self, w: u64) -> Result<(), StoreError> {
+        let mut s = self.pool.gate_lock()?;
+        s.gc_w = s.gc_w.max(w);
+        Ok(())
+    }
 }
 
 impl<H: File, P: Primitives> Drop for GateHold<'_, H, P> {
@@ -404,6 +424,14 @@ impl<H: File, P: Primitives> FlipGuard<'_, H, P> {
     /// [`StoreError::Poisoned`] if the gate's mutex was poisoned.
     pub fn epoch(&self) -> Result<u32, StoreError> {
         self.pool.gate_lock().map(|s| s.epoch)
+    }
+
+    /// G8: `gc_w_used` at the flip, meta `k`'s `gc_w` (S-STORE §10.5).
+    ///
+    /// # Errors
+    /// [`StoreError::Poisoned`] if the gate's mutex was poisoned.
+    pub fn gc_w(&self) -> Result<u64, StoreError> {
+        self.pool.gate_lock().map(|s| s.gc_w)
     }
 
     /// G5: `e := e + 1` (S-STORE §13 step 0 item 2, "set `e := k+1`"), and

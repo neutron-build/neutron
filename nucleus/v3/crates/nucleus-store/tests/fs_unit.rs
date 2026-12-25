@@ -139,6 +139,7 @@ fn sqlstate_table() {
         (HeightBound { depth: 6, bound: 5 }, "53200"),
         (Restart(nucleus_store::buf::Restart::FlipPending), "XX000"),
         (Internal("x".into()), "XX000"),
+        (Parameter("x".into()), "22023"),
         (Stopped(S::InternalError), "XX000"),
         (Stopped(S::DataCorrupted), "XX001"),
         (Stopped(S::IoError), "58030"),
@@ -165,6 +166,7 @@ fn sqlstate_table() {
             | HeightBound { .. }
             | Restart(_)
             | Internal(_)
+            | Parameter(_)
             | Stopped(_) => true,
         };
         assert!(listed);
