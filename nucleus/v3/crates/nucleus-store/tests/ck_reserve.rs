@@ -564,43 +564,21 @@ fn wg_first_touch_copies_and_marks() {
         "(c): a frame at e is not copied again"
     );
     assert_eq!(pool.poison().class(), None, "(c): no error");
-    // (d) MapLeafs: S3 pre-touches MapLeaf 1, whose copy is S3's; the
-    // store's call on it copies nothing, and on MapLeaf 0, clean at `e − 1`
-    // and untaken, makes one.
+    // (d) MapLeafs 0 and 1, clean at `e − 1` and untaken: neither S3's touch
+    // nor the store's copies one (card A-7b-F1), and each is then at `e`. A
+    // dirty one's copy: `eviction_copies_the_mapleaf_before_the_entry_changes`.
     s3_touch_leaves(&pool, &[1]).unwrap();
-    assert_eq!(
-        pool.reserve_info().unwrap().copies,
-        2,
-        "S3's copy of MapLeaf 1"
-    );
     wg_first_touch(&pool, mapleaf(1), 0).unwrap();
-    assert_eq!(
-        pool.reserve_info().unwrap().copies,
-        2,
-        "(d): the store's write_guard on a page S3 touched copies nothing"
-    );
     wg_first_touch(&pool, mapleaf(0), 0).unwrap();
     assert_eq!(
         pool.reserve_info().unwrap().copies,
-        3,
-        "(d): a clean MapLeaf at e − 1 is copied"
+        1,
+        "(d): a clean MapLeaf at e − 1 is not copied"
     );
     for i in [0u64, 1] {
-        let s = pool
-            .reserve_find(ImageKey::map(0, i))
-            .unwrap()
-            .unwrap_or_else(|| panic!("(d): MapLeaf {i}'s epoch copy is not indexed"));
-        assert!(
-            matches!(
-                pool.reserve_slot(s).unwrap(),
-                ReserveSlotInfo::Copy {
-                    key: ImageKey::Map { level: 0, index },
-                    content_epoch: 1,
-                    ..
-                } if index == i
-            ),
-            "(d): MapLeaf {i}'s copy is indexed as its map position, at content epoch 1"
-        );
+        assert_eq!(pool.reserve_find(ImageKey::map(0, i)).unwrap(), None);
+        let (dirty, epoch, _) = state(mapleaf(i));
+        assert_eq!((dirty, epoch), (true, 2), "(d): MapLeaf {i}");
     }
     assert_eq!(pool.poison().class(), None, "(d): the store is unmarked");
     // The checkpoint, then the image through the file: the markers of
@@ -1531,10 +1509,9 @@ fn t_epoch_reserve_floor() {
 /// pages are mutated through `write_guard` like every other page (§5.6)";
 /// §5.6 "When it copies": "It copies only if the frame's content epoch
 /// `< e`, **and** that content is not yet at a slot the image map
-/// references (the page is dirty with respect to image `k`)" and "A MapLeaf
-/// whose content epoch is `e − 1` is copied at its first mutation in epoch
-/// `e`, whether or not its frame is dirty and whatever slot it was loaded
-/// from, unless the map phase has taken that content for image `e − 1`";
+/// references (the page is dirty with respect to image `k`)", a MapLeaf's
+/// frame included (card A-7b-F1: a clean MapLeaf is not copied, so MapLeaf 0
+/// is dirty at the flip here);
 /// R-1-memory §4.3 item 3: "A dirty eviction sets its victim's map entry
 /// through `write_guard` on the victim's MapLeaf". Page 1 is first touched
 /// in epoch 2, through the store's `write_guard`, under a MapLeaf at
@@ -1543,14 +1520,15 @@ fn t_epoch_reserve_floor() {
 /// entry in MapLeaf 0: `write_guard` copies MapLeaf 0's content-epoch-1
 /// bytes, the entry still naming page 1's old home, into a free reserve
 /// frame, and only then is the entry moved. S1's checkpoint and S2's image
-/// read: image 1 holds page 1 at its epoch-1 content, `0x11`, while the
+/// read: image 1 holds page 1 at its epoch-1 content, `0x40`, while the
 /// pool answers the epoch-2 marker. Mutant COPY-AFTER-ENTRY (the copy made
 /// after the entry changed): the copy then holds the new home, and image 1
 /// reads `0xC1`.
 #[test]
 fn eviction_copies_the_mapleaf_before_the_entry_changes() {
-    // A1: every page and every MapLeaf clean at content epoch 1, e = 2.
-    let (file, pool, oracle, _f_n) = fixture::<StdPrimitives>(&[], &[]).unwrap();
+    // A1: every page and every MapLeaf but MapLeaf 0 clean at content epoch
+    // 1, e = 2.
+    let (file, pool, oracle, _f_n) = fixture::<StdPrimitives>(&[], &[0]).unwrap();
     assert_eq!(pool.epoch().unwrap(), 2, "the fixture's flip");
     // A2: page 1's first touch in epoch 2, through the store's write_guard;
     // a clean LPID page is at its home, so no copy.
@@ -1592,7 +1570,7 @@ fn eviction_copies_the_mapleaf_before_the_entry_changes() {
     let read = s2_read_image(&file, root, &geom().unwrap()).unwrap();
     assert_eq!(
         read.markers.get(&1),
-        Some(&0x11),
+        Some(&0x40),
         "image 1's page 1 is its epoch-1 content, not the epoch-2 marker the \
          eviction wrote: the entry set copied MapLeaf 0 after it changed the entry \
          (COPY-AFTER-ENTRY)"

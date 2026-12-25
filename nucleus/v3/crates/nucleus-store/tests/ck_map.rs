@@ -22,14 +22,14 @@
 //! MapLeaf's M4 has made more source looks than a correct one needs, the
 //! test fails, where a loop that restarts on nothing would else hang it.
 //!
-//! Mutants (the card's rows): TAKEN-NEVER, TOUCH-CHECK-DIRTY-ONLY,
+//! Mutants (the card's rows): TAKEN-NEVER, COPY-CLEAN-MAPLEAF,
 //! TAKEN-BEFORE-READ, SLOT-NO-RECHECK (`taken_rules`, `taken_after_read`);
 //! EPOCH-K-HOME-CURRENT (`map_dirty_mapleaf_home`); S4-MAPLEAF-NEVER,
 //! S4-MAPLEAF-IGNORES-LIST (`mapleaf_home_freed`, `listed_home_kept`);
 //! IMAGE-REF-UNSET, ROOT-IMAGE-NOT-MOVED, GROW-NO-MOVE (`image_refs_set`,
 //! `root_image_moves`); INNER-FROM-CURRENT (`map_inner_from_image_refs`);
 //! MAP-ABANDON-UNCHECKED (`map_refuses_after_abandon`);
-//! MAP-LIST-SLOT-NOT-FREED, MAP-HOME-SLOT-FREED, M5-FREES-ONE-RECORD
+//! MAP-LIST-SLOT-NOT-FREED, MAP-HOME-SLOT-FREED, COPY-CLEAN-MAPLEAF
 //! (`map_frees_rewritten_list_slot`); E2-TAKEN-RECORDED (`taken_rules`);
 //! RECHECK-IGNORES-RECORD (`recheck_sees_record`); RECHECK-RECORD-FIRST
 //! (`recheck_order`); NULL-BASE-UNCHECKED (`null_base_rechecked`);
@@ -113,7 +113,7 @@ use nucleus_store::poison::Sqlstate;
 use nucleus_store::sync::StdPrimitives;
 use wb_support::ckpt::{
     EpochOracle, ImageRead, ckpt_fixture, first_touch, s1_checkpoint, s2_check, s2_read_image,
-    s3_touch_leaves,
+    s3_touch_leaves, slot_taken,
 };
 use wb_support::drive::{
     evict, evict_out, s1_flip, s3_make_mapleaf, s3_new_page, s3_touch, slot_bytes,
@@ -445,20 +445,29 @@ fn image_refs_set_case() -> Result<(), String> {
 /// in epoch `e`, ... unless the map phase has taken that content for image
 /// `e − 1`"; §13 step 2: "A map page whose epoch-`k` content it has taken
 /// counts as written for image `k`"). Mutants TAKEN-NEVER,
-/// TOUCH-CHECK-DIRTY-ONLY, E2-TAKEN-RECORDED.
+/// COPY-CLEAN-MAPLEAF, E2-TAKEN-RECORDED.
 #[test]
 fn taken_rules() {
     taken_rules_case().unwrap_or_else(|e| panic!("{e}"));
 }
 
-/// `taken_rules`'s body: three fixtures.
+/// `taken_rules`'s body: four fixtures.
 fn taken_rules_case() -> Result<(), String> {
     let needs = |pool: &Pool<WbFile, StdPrimitives>, key: PageKey| -> Result<bool, String> {
         let p = pin(pool, key, &Hold::nothing()).map_err(said)?;
         let g = p.latch_exclusive().map_err(said)?;
         pool.needs_epoch_copy(&g).map_err(said)
     };
-    // (1) MapLeaf 0 clean at content epoch 1 after the flip: the copy is
+    // (0) MapLeaf 0 clean at content epoch 1 after the flip: no copy is
+    // needed, its home holding the content (card A-7b-F1). Mutant
+    // COPY-CLEAN-MAPLEAF.
+    {
+        let (_file, pool) = ckpt_fixture::<StdPrimitives>(31, &[], &[], false)?;
+        if needs(&pool, mapleaf(0))? {
+            return Err("a clean MapLeaf at content epoch e − 1 needs a copy".into());
+        }
+    }
+    // (1) MapLeaf 0 dirty at content epoch 1 after the flip: the copy is
     // needed, and the eviction that sets an entry in it makes it (card
     // A-7a, Work 3: the entry set goes through `Pool::write_guard`, where the
     // touch check used to refuse the eviction and poison the store). The
@@ -467,9 +476,9 @@ fn taken_rules_case() -> Result<(), String> {
     // epoch 2 and needs no copy. Mutants WRITE-GUARD-SKIP-MAP and
     // COPY-SKIPPED (no copy: `reserve_find` answers `None`).
     {
-        let (_file, pool) = ckpt_fixture::<StdPrimitives>(31, &[], &[], false)?;
+        let (_file, pool) = ckpt_fixture::<StdPrimitives>(31, &[], &[0], false)?;
         if !needs(&pool, mapleaf(0))? {
-            return Err("a clean MapLeaf at content epoch e − 1 needs no copy".into());
+            return Err("a dirty MapLeaf at content epoch e − 1 needs no copy".into());
         }
         {
             let p = pin(&pool, lpid(1), &Hold::nothing()).map_err(said)?;
@@ -517,9 +526,10 @@ fn taken_rules_case() -> Result<(), String> {
     }
     // (2) After a checkpoint the map phase took MapLeaf 0 for image 1: no
     // copy is needed, the eviction goes on, and after a second flip the
-    // MapLeaf at content epoch 1 is `e − 2`: no copy either.
+    // MapLeaf at content epoch 1 is `e − 2`: no copy either. It stays dirty
+    // in its frame throughout.
     {
-        let (_file, pool) = ckpt_fixture::<StdPrimitives>(31, &[], &[], false)?;
+        let (_file, pool) = ckpt_fixture::<StdPrimitives>(31, &[], &[0], false)?;
         checkpoint(&pool).map_err(said)?;
         if needs(&pool, mapleaf(0))? {
             return Err("MapLeaf 0 needs a copy after the map phase took it".into());
@@ -575,21 +585,33 @@ fn taken_rules_case() -> Result<(), String> {
 /// (§4.4), and image `k` would lose its epoch-`k` content (mutant
 /// TAKEN-BEFORE-READ); building from the slot without the re-check would read
 /// a home that a write had moved and freed meanwhile, and that a reuse may
-/// have overwritten (mutant SLOT-NO-RECHECK)").
+/// have overwritten (mutant SLOT-NO-RECHECK)"). Since card A-7b-F1 the home is
+/// kept, so its bytes are right either way: that the re-check found the move
+/// is judged by the map phase's second read, of the kept home.
 #[test]
 fn taken_after_read() {
     taken_after_read_case().unwrap_or_else(|e| panic!("{e}"));
 }
 
 /// `taken_after_read`'s controller: C is the map phase, paused after it chose
-/// MapLeaf 3's current home; X moves that home, frees it and overwrites it.
+/// MapLeaf 3's current home; X moves that home, which is kept, and writes to
+/// every slot that is free.
 fn taken_after_read_case() -> Result<(), String> {
     let (file, pool) = ckpt_fixture::<StdPrimitives>(31, &[], &[], false)?;
     let oracle = fixture_oracle(31, &[], &[])?;
     let pz = Pauser::new();
-    pool.set_hook(Some(m4_budget(pz.hook())));
+    let (inner, reads) = (pz.hook(), Arc::new(Mutex::new(0u32)));
+    pool.set_hook(Some(m4_budget(Arc::new({
+        let reads = Arc::clone(&reads);
+        move |point, key, frame| {
+            if (point, key) == (HookPoint::MapSourceSlot, mapleaf(3)) {
+                *reads.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+            }
+            inner(point, key, frame);
+        }
+    }))));
     pz.pause_at(HookPoint::MapSourceSlot, mapleaf(3));
-    let (first, freed, r_c) = thread::scope(|s| -> Result<_, String> {
+    let (first, kept, r_c) = thread::scope(|s| -> Result<_, String> {
         let c = spawn(s, &pz, "C", || s1_checkpoint(&pool).map_err(said));
         let first = pz.next_event();
         if !arrived(&first, HookPoint::MapSourceSlot, mapleaf(3)) {
@@ -611,32 +633,35 @@ fn taken_after_read_case() -> Result<(), String> {
             pz.release_all();
             return Err(format!("X's steps: {e:?}"));
         }
-        let freed = pool.slot_use(h3).map_err(said)? == SlotUse::Free;
-        // New pages made and evicted until one is written at `h3`: at most 8.
-        let mut written = false;
+        let kept = pool.slot_use(h3).map_err(said)? == SlotUse::Used;
+        // New pages made and evicted: none is written at `h3`, which C has
+        // yet to read (card A-7b-F1).
         for _ in 0..8u64 {
             let (x, p) = s3_new_page(&pool, 0xD0).map_err(said)?;
             drop(p);
             evict_out(&pool, lpid(x)).map_err(said)?;
             if last_write(&file, 3, x).is_some_and(|(slot, _)| slot == h3) {
-                written = true;
-                break;
+                pz.release_all();
+                return Err("a new page was written at h3, which C had chosen".into());
             }
         }
-        if !written {
-            pz.release_all();
-            return Err("no new page was written at h3 in 8 tries".into());
-        }
         pz.release(HookPoint::MapSourceSlot, mapleaf(3));
-        Ok((first, freed, c.join()))
+        Ok((first, kept, c.join()))
     })?;
     if !arrived(&first, HookPoint::MapSourceSlot, mapleaf(3)) {
         return Err(format!("C's first event was {first:?}"));
     }
-    if !freed {
-        return Err("h3, an eviction home no list names, was not freed".into());
+    if !kept {
+        return Err("h3, MapLeaf 3's home at the flip, was not kept".into());
     }
     let root = joined(r_c)?.map_err(|e| format!("C's checkpoint: {e}"))?;
+    let reads = *reads.lock().unwrap_or_else(PoisonError::into_inner);
+    if reads != 2 {
+        return Err(format!(
+            "C chose {reads} slot(s) for MapLeaf 3, not two: its re-check must find that the \
+             home had moved, and choose the kept one"
+        ));
+    }
     check_image(&file, root, &oracle, 1, &pool, 2)?;
     if pool.poison().class().is_some() {
         return Err("the store is poisoned".into());
@@ -724,7 +749,11 @@ fn mapleaf_home_freed_case() -> Result<(), String> {
             "MapLeaf 1's home is {h1:?}, not an eviction home at epoch 1"
         ));
     }
-    s3_touch_leaves(&pool, &[1]).map_err(said)?;
+    // While image 1 is pending the home would be kept (card A-7b-F1), so the
+    // checkpoint comes first. Its map phase moves no home.
+    let before = file.writes().len();
+    checkpoint(&pool).map_err(said)?;
+    let image = before..file.writes().len();
     touched_and_evicted(&pool, 5, 0x95)?;
     if !matches!(
         evict(&pool, mapleaf(1)).map_err(said)?,
@@ -739,11 +768,15 @@ fn mapleaf_home_freed_case() -> Result<(), String> {
     // give them; no home of a MapLeaf here is a record's slot, so each
     // MapLeaf's old home is unlisted.
     let mut oracle = WbOracle::new(PS, 600, 1);
-    for w in file.writes() {
+    for (n, w) in file.writes().iter().enumerate() {
+        let slot = w.offset / PS64;
+        if image.contains(&n) {
+            slot_taken(&mut oracle, slot);
+            continue;
+        }
         while oracle.e != w.epoch {
             oracle.flip();
         }
-        let slot = w.offset / PS64;
         match w.kind {
             3 => oracle.wrote(3, w.id, slot, w.epoch),
             6 => oracle.wrote_mapleaf(w.id, slot, w.epoch, false),
@@ -824,14 +857,13 @@ fn listed_home_kept_case() -> Result<(), String> {
 /// 9.8 `map_frees_rewritten_list_slot` (card A-3c-C-C, Work 9 and mutant 18;
 /// S-STORE §13 step 2 and §5.6 "Reserve"): the slot the list recorded for a
 /// MapLeaf the map phase rewrote is released, never the MapLeaf's current
-/// home; with two records for the key (a §5.2 write's and a claimed copy's,
-/// T-5) each is decided for itself. Mutants MAP-LIST-SLOT-NOT-FREED,
-/// MAP-HOME-SLOT-FREED, M5-FREES-ONE-RECORD.
+/// home; a MapLeaf reloaded clean and changed again adds no second record
+/// (card A-7b-F1). Mutants MAP-LIST-SLOT-NOT-FREED, MAP-HOME-SLOT-FREED,
+/// COPY-CLEAN-MAPLEAF.
 #[test]
 fn map_frees_rewritten_list_slot() {
     one_record_case().unwrap_or_else(|e| panic!("one record: {e}"));
-    two_record_case().unwrap_or_else(|e| panic!("two records: {e}"));
-    two_releasable_case().unwrap_or_else(|e| panic!("two releasable records: {e}"));
+    reloaded_record_case().unwrap_or_else(|e| panic!("reloaded: {e}"));
 }
 
 /// `map_frees_rewritten_list_slot`, the card's first case.
@@ -879,89 +911,28 @@ fn one_record_case() -> Result<(), String> {
     Ok(())
 }
 
-/// `map_frees_rewritten_list_slot`'s two-record case (mutant 18): MapLeaf 2
-/// evicted after the flip (record `s2`, which becomes its home), reloaded,
-/// first-touched (copy) and the copy claimed (record `s_c`); after
-/// `s1_checkpoint`, `s_c` is released and `s2` is `Used` while it is MapLeaf
-/// 2's current home.
-fn two_record_case() -> Result<(), String> {
+/// `map_frees_rewritten_list_slot`'s reload case (card A-7b-F1, in place of
+/// the two-record cases, which cannot arise; S-STORE §5.6 "When it copies",
+/// §5.7: one record per page): MapLeaf 2 evicted after the flip (record
+/// `s_a`, its home), reloaded clean and changed. That makes no copy, so no
+/// claim can add a second record. Its next eviction moves the home to `s_b`;
+/// the map phase releases `s_a` and leaves `s_b`.
+fn reloaded_record_case() -> Result<(), String> {
     let (file, pool) = ckpt_fixture::<StdPrimitives>(31, &[1, 2, 3, 4], &[2, 3, 5], false)?;
-    evict_out(&pool, mapleaf(2)).map_err(said)?;
-    let s2 = pool
-        .image_record(ImageKey::map(0, 2))
-        .map_err(said)?
-        .ok_or("MapLeaf 2's previous-epoch write left no record")?
-        .slot;
-    if pool.image_list_info().map_err(said)?.records != 1 {
-        return Err("the previous-epoch write did not leave exactly one record".into());
-    }
-    // MapLeaf 2's copy is the oldest; pages 1..4's fill the reserve (five
-    // frames); MapLeaf 3's first touch, which needs a copy too, claims the
-    // oldest, MapLeaf 2's, whose write is the last of the MapLeaf's page in
-    // the log.
-    first_touch(&pool, mapleaf(2), 0).map_err(said)?;
-    for x in 1..=4u64 {
-        first_touch(
-            &pool,
-            lpid(x),
-            u8::try_from(0xA0 + x).map_err(|_| "marker")?,
-        )
-        .map_err(said)?;
-    }
-    first_touch(&pool, mapleaf(3), 0).map_err(said)?;
-    let listed = pool.image_list_info().map_err(said)?.records;
-    if listed != 2 {
-        return Err(format!(
-            "the list holds {listed} records, not two: the claim's was refused"
-        ));
-    }
-    let (s_c, _) = last_write(&file, 6, 2).ok_or("the claim wrote no page for MapLeaf 2")?;
-    let first = pool
-        .image_record(ImageKey::map(0, 2))
-        .map_err(said)?
-        .map(|r| r.slot);
-    if s_c == s2 || first != Some(s2) {
-        return Err(format!(
-            "the key's first record is not the §5.2 write's {s2}: the claim's write is {s_c}"
-        ));
-    }
-    if pool.latch_leaf_parent(2).map_err(said)?.leaf_ref().slot != s2 {
-        return Err("MapLeaf 2's current home is not the §5.2 write's slot".into());
-    }
-    checkpoint(&pool).map_err(said)?;
-    if !released(&pool, &file, s_c, 2)? {
-        return Err("the claimed copy's record slot was not released".into());
-    }
-    if pool.slot_use(s2).map_err(said)? != SlotUse::Used {
-        return Err("MapLeaf 2's current home was freed".into());
-    }
-    // ... and it is still MapLeaf 2's home, holding its page.
-    home_intact(&file, &pool, 2, s2)?;
-    if pool.poison().class().is_some() {
-        return Err("the store is poisoned".into());
-    }
-    Ok(())
-}
-
-/// `map_frees_rewritten_list_slot`'s second two-record case (mutant 18, in
-/// its reading that frees one record of the key and no other): two records
-/// for MapLeaf 2, the §5.2 write's `s_a` and a claimed copy's `s_c`, neither
-/// its current home (a second eviction moved that to `s_b`) nor pending, so
-/// M5 must release both. A phase that frees only the first of them leaves
-/// the other `Used`, whatever order it reads them in.
-fn two_releasable_case() -> Result<(), String> {
-    let (file, pool) = ckpt_fixture::<StdPrimitives>(31, &[1, 2, 3, 4], &[2, 3, 5], false)?;
-    // The previous-epoch write: record `s_a`, which E6 makes the home.
     evict_out(&pool, mapleaf(2)).map_err(said)?;
     let s_a = pool
         .image_record(ImageKey::map(0, 2))
         .map_err(said)?
         .ok_or("MapLeaf 2's previous-epoch write left no record")?
         .slot;
-    // MapLeaf 2 reloaded and first-touched (its copy), then evicted in epoch
-    // 2: an ordinary write, no record; its home moves to `s_b`, and `s_a`,
-    // which the list names, is kept (S4's MapLeaf clause).
-    first_touch(&pool, mapleaf(2), 0).map_err(said)?;
+    s3_touch_leaves(&pool, &[2]).map_err(said)?;
+    if pool
+        .reserve_find(ImageKey::map(0, 2))
+        .map_err(said)?
+        .is_some()
+    {
+        return Err("the reloaded, clean MapLeaf 2 was copied".into());
+    }
     evict_out(&pool, mapleaf(2)).map_err(said)?;
     let s_b = pool.latch_leaf_parent(2).map_err(said)?.leaf_ref().slot;
     if s_b == s_a
@@ -970,31 +941,9 @@ fn two_releasable_case() -> Result<(), String> {
     {
         return Err("the second eviction did not move the home past the listed slot".into());
     }
-    // Pages 1..4's copies fill the reserve (five frames); MapLeaf 3's first
-    // touch claims the oldest, MapLeaf 2's: record `s_c`.
-    for x in 1..=4u64 {
-        first_touch(
-            &pool,
-            lpid(x),
-            u8::try_from(0xA0 + x).map_err(|_| "marker")?,
-        )
-        .map_err(said)?;
-    }
-    first_touch(&pool, mapleaf(3), 0).map_err(said)?;
-    if pool.image_list_info().map_err(said)?.records != 2 {
-        return Err("the list does not hold exactly the key's two records".into());
-    }
-    let (s_c, _) = last_write(&file, 6, 2).ok_or("the claim wrote no page for MapLeaf 2")?;
-    if s_c == s_a || s_c == s_b {
-        return Err(format!(
-            "the claim's slot {s_c} is the §5.2 write's {s_a} or the home {s_b}"
-        ));
-    }
     checkpoint(&pool).map_err(said)?;
-    for slot in [s_c, s_a] {
-        if !released(&pool, &file, slot, 2)? {
-            return Err(format!("record slot {slot} of MapLeaf 2 was not released"));
-        }
+    if !released(&pool, &file, s_a, 2)? {
+        return Err(format!("record slot {s_a} of MapLeaf 2 was not released"));
     }
     home_intact(&file, &pool, 2, s_b)?;
     if pool.poison().class().is_some() {
@@ -1205,11 +1154,11 @@ fn map_refuses_after_abandon_case() -> Result<(), String> {
 /// The fixture of `recheck_sees_record` and `recheck_order` (card A-3c-C-C,
 /// Work 9.12): `n` 2, `F` 32, fanout 4, `slot_count` 600; pages 1..20 made
 /// and evicted, MapLeafs 0..4 evicted, flip, checkpoint (image 1); in epoch
-/// 2 page 1 touched and evicted (MapLeaf 0 dirty at content epoch 2) and
-/// MapLeaf 0 evicted, pages 5, 9, 13 and 17 (under MapLeafs 1..4) touched
-/// and evicted and those MapLeafs evicted, so each is at content epoch 2
-/// with a home at epoch 2; then the flip that opens image 2 (`e` 3). The
-/// pool, its file and the oracle.
+/// 2 pages 1, 5, 9, 13 and 17 (under MapLeafs 0..4) touched and evicted, so
+/// each of those MapLeafs is resident and dirty at content epoch 2, which its
+/// first touch after the flip copies (card A-7b-F1: only a dirty one), its
+/// home and its image ref older; then the flip that opens image 2 (`e` 3).
+/// The pool, its file and the oracle.
 type RecheckFixture = (Arc<WbFile>, Pool<WbFile, StdPrimitives>, EpochOracle);
 
 fn recheck_fixture() -> Result<RecheckFixture, String> {
@@ -1235,11 +1184,9 @@ fn recheck_fixture() -> Result<RecheckFixture, String> {
     checkpoint(&pool).map_err(said)?;
     touched_and_evicted(&pool, 1, 0xB1)?;
     oracle.wrote(1, 0xB1);
-    evict_out(&pool, mapleaf(0)).map_err(said)?;
     for (x, m) in [(5u64, 0xB5u8), (9, 0xB9), (13, 0xBD), (17, 0xC1)] {
         touched_and_evicted(&pool, x, m)?;
         oracle.wrote(x, m);
-        evict_out(&pool, mapleaf(x / 4)).map_err(said)?;
     }
     if s1_flip(&pool).map_err(said)? != 3 {
         return Err("the second flip gave an epoch other than 3".into());
@@ -1249,7 +1196,7 @@ fn recheck_fixture() -> Result<RecheckFixture, String> {
 }
 
 /// X's steps in `recheck_sees_record` and `recheck_order`, run while C is
-/// paused: X loads MapLeaf 0, copies it (`s3_touch_leaves(&[0])`: the map
+/// paused: X pins MapLeaf 0, copies it (`s3_touch_leaves(&[0])`: the map
 /// phase has not taken it) and evicts it after touching page 2, so its home
 /// moves to epoch 3 and the home C will choose is not its current one.
 fn recheck_x(pool: &Pool<WbFile, StdPrimitives>) -> Result<(), String> {
@@ -1423,10 +1370,12 @@ fn recheck_case(y_first: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// The fixture of `null_base_rechecked`: `ckpt_fixture(31, [], [], false)`
-/// with a ninth MapLeaf, 8, made and evicted in epoch 1 before the flip, so
-/// that it is at content epoch 1 like the others and a sixth first touch in
-/// epoch 2 can exhaust the reserve and claim. It maps nothing.
+/// The fixture of `null_base_rechecked`: `ckpt_fixture(31, [], [], false)`,
+/// except that MapLeafs 3..7 are not evicted, with a ninth MapLeaf, 8, made in
+/// epoch 1 before the flip, which maps nothing. So those six are resident and
+/// dirty since their making, at content epoch 1 and with no home: each is
+/// copied at its first touch in epoch 2 (card A-7b-F1: only a dirty one), and
+/// the sixth finds the reserve full and claims.
 fn null_base_fixture() -> Result<(Arc<WbFile>, Pool<WbFile, StdPrimitives>), String> {
     let (file, pool) = wb_pool::<StdPrimitives>(46, 4, 600, 1, H_MIN_TEST)?;
     for x in 1..=31u64 {
@@ -1436,11 +1385,10 @@ fn null_base_fixture() -> Result<(Arc<WbFile>, Pool<WbFile, StdPrimitives>), Str
             u8::try_from(0x10 + x % 0x30).map_err(|_| "marker")?,
         )?;
     }
-    for i in 0..=7u64 {
+    for i in 0..=2u64 {
         evict_out(&pool, mapleaf(i)).map_err(said)?;
     }
     s3_make_mapleaf(&pool, 8).map_err(said)?;
-    evict_out(&pool, mapleaf(8)).map_err(said)?;
     if s1_flip(&pool).map_err(said)? != 2 {
         return Err("the flip gave an epoch other than 2".into());
     }
@@ -1477,16 +1425,16 @@ fn null_base_rechecked_case() -> Result<(), String> {
             pz.release_all();
             return Ok((first, String::new(), c.join(), Ok(Ok(()))));
         }
-        // C found no copy of MapLeaf 3 and holds nothing: X loads it, copies
-        // it and evicts it after touching page 13, so its home moves to
-        // epoch 2 and its old home, unlisted, is freed.
-        let h3 = pool.latch_leaf_parent(3).map_err(said)?.leaf_ref().slot;
+        // C found no copy of MapLeaf 3 and holds nothing: X copies it and
+        // evicts it after touching page 13, which gives it its first home, of
+        // epoch 2.
+        let h3 = pool.latch_leaf_parent(3).map_err(said)?.leaf_ref();
         s3_touch_leaves(&pool, &[3]).map_err(said)?;
         touched_and_evicted(&pool, 13, 0xCD)?;
         evict_out(&pool, mapleaf(3)).map_err(said)?;
-        if pool.slot_use(h3).map_err(said)? != SlotUse::Free {
+        if !h3.is_null() {
             pz.release_all();
-            return Err("h3, unlisted, was not freed".into());
+            return Err(format!("MapLeaf 3 had the home {h3:?} at the flip"));
         }
         // Y: MapLeafs 4..7 copied, the reserve full; MapLeaf 8's first touch
         // claims MapLeaf 3's copy, the oldest.
@@ -2394,15 +2342,15 @@ fn null_base_order_case() -> Result<(), String> {
             pz.release_all();
             return Ok((first, false, false, c.join(), Ok(Ok(()))));
         }
-        // X loads MapLeaf 3, copies it and evicts it after touching page 13:
-        // its home moves to epoch 2, and the MapLeaf has no base.
-        let h3 = pool.latch_leaf_parent(3).map_err(said)?.leaf_ref().slot;
+        // X copies MapLeaf 3 and evicts it after touching page 13: its first
+        // home is of epoch 2, and the MapLeaf has no base.
+        let h3 = pool.latch_leaf_parent(3).map_err(said)?.leaf_ref();
         s3_touch_leaves(&pool, &[3]).map_err(said)?;
         touched_and_evicted(&pool, 13, 0xCD)?;
         evict_out(&pool, mapleaf(3)).map_err(said)?;
-        if pool.slot_use(h3).map_err(said)? != SlotUse::Free {
+        if !h3.is_null() {
             pz.release_all();
-            return Err("h3, unlisted, was not freed".into());
+            return Err(format!("MapLeaf 3 had the home {h3:?} at the flip"));
         }
         // Y: MapLeafs 4..7 copied, the reserve full; MapLeaf 8's first touch
         // claims MapLeaf 3's copy, the oldest, paused before its append.
@@ -2558,11 +2506,9 @@ fn recheck_fixture_dirty() -> Result<RecheckFixture, String> {
     checkpoint(&pool).map_err(said)?;
     touched_and_evicted(&pool, 1, 0xB1)?;
     oracle.wrote(1, 0xB1);
-    evict_out(&pool, mapleaf(0)).map_err(said)?;
     for (x, m) in [(5u64, 0xB5u8), (9, 0xB9), (13, 0xBD), (17, 0xC1)] {
         touched_and_evicted(&pool, x, m)?;
         oracle.wrote(x, m);
-        evict_out(&pool, mapleaf(x / 4)).map_err(said)?;
     }
     // Page 20 pinned and touched in epoch 2, and left dirty in the pool.
     {
@@ -2938,17 +2884,17 @@ fn null_base_list_look_case() -> Result<(), String> {
                 joined(c.join()),
             ));
         }
-        // C found no copy of MapLeaf 3 and holds nothing: X loads it, copies
-        // it and evicts it after touching page 13, so its home moves to
-        // epoch 2, its old home, unlisted, is freed, and the MapLeaf has no
-        // base: no record, a current home at epoch 2 and no image ref.
-        let h3 = pool.latch_leaf_parent(3).map_err(said)?.leaf_ref().slot;
+        // C found no copy of MapLeaf 3 and holds nothing: X copies it and
+        // evicts it after touching page 13, so its first home is of epoch 2,
+        // and the MapLeaf has no base: no record, a current home at epoch 2
+        // and no image ref.
+        let h3 = pool.latch_leaf_parent(3).map_err(said)?.leaf_ref();
         s3_touch_leaves(&pool, &[3]).map_err(said)?;
         touched_and_evicted(&pool, 13, 0xCD)?;
         evict_out(&pool, mapleaf(3)).map_err(said)?;
-        if pool.slot_use(h3).map_err(said)? != SlotUse::Free {
+        if !h3.is_null() {
             pz.release_all();
-            return Err("h3, unlisted, was not freed".into());
+            return Err(format!("MapLeaf 3 had the home {h3:?} at the flip"));
         }
         // Y: MapLeafs 4..7 copied, the reserve full; MapLeaf 8's first touch
         // claims MapLeaf 3's copy, the oldest, paused before its append.

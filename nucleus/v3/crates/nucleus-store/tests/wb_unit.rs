@@ -2442,9 +2442,8 @@ fn touch_fixture() -> Result<(Pool<WbFile, StdPrimitives>, u64, u64), StoreError
 /// on its own fixture:
 /// (a) a clean MapLeaf at the old epoch, whose content the map phase has not
 /// taken: the eviction under it goes on, and the entry set's `write_guard`
-/// copies the MapLeaf first (card A-3c-C-C, Work 3 and Work 8: §5.6 copies a
-/// MapLeaf "whether or not its frame is dirty", which ended S1's A-3c
-/// clause); (a′) after `s3_touch_leaves(&[0])` made the copy, the eviction
+/// makes no copy (card A-7b-F1: its content is at its home); (a′) after
+/// `s3_touch_leaves(&[0])` made it of epoch 2, the eviction
 /// goes on and the store's `write_guard` makes no second copy (card A-7a,
 /// Notes Q3); (b) a dirty one is copied too, and the eviction goes on; (c)
 /// once mutated, it goes on with no copy. Where the touch check refused the
@@ -2454,7 +2453,7 @@ fn touch_fixture() -> Result<(Pool<WbFile, StdPrimitives>, u64, u64), StoreError
 /// Mutant WRITE-GUARD-SKIP-MAP (`set_entry_locked`'s call replaced by the
 /// mark alone, the Base's line, which copies nothing: (a) and (b) fail at
 /// `reserve_find`); through `write_guard`'s W2: TAKEN-NEVER,
-/// TOUCH-CHECK-DIRTY-ONLY, COPY-SKIPPED; WG-NO-MARK ((a), (b)).
+/// COPY-CLEAN-MAPLEAF, COPY-SKIPPED; WG-NO-MARK ((a), (b)).
 #[test]
 fn touch_check_table() {
     // (b) y touched under the dirty MapLeaf 1: the eviction goes on, and
@@ -2512,9 +2511,8 @@ fn touch_check_table() {
         assert_eq!(pool.poison().class(), None, "(b): the store is unmarked");
     }
     // (a) x touched under MapLeaf 0, clean at content epoch 1: the eviction
-    // goes on, and its entry set copied MapLeaf 0 first, its frame clean
-    // (§5.6: "whether or not its frame is dirty"); MapLeaf 0 is then dirty
-    // at content epoch 2.
+    // goes on, and its entry set makes no copy (card A-7b-F1: the content is
+    // at MapLeaf 0's home); MapLeaf 0 is then dirty at content epoch 2.
     {
         let (pool, x, _y) = touch_fixture().unwrap();
         {
@@ -2526,18 +2524,10 @@ fn touch_check_table() {
             "the eviction under the clean MapLeaf goes on"
         );
         assert_eq!(pool.poison().class(), None, "(a): the store is unmarked");
-        let i = pool
-            .reserve_find(ImageKey::map(0, 0))
-            .unwrap()
-            .expect("(a): MapLeaf 0's epoch copy, which the eviction made");
         assert_eq!(
-            pool.reserve_slot(i).unwrap(),
-            nucleus_store::buf::ReserveSlotInfo::Copy {
-                key: ImageKey::map(0, 0),
-                content_epoch: 1,
-                seq: 0,
-            },
-            "(a): the copy of a clean MapLeaf at content epoch 1"
+            pool.reserve_find(ImageKey::map(0, 0)).unwrap(),
+            None,
+            "(a): no copy of a clean MapLeaf"
         );
         {
             let p = pin(&pool, mapleaf(0), &Hold::nothing()).unwrap();
@@ -2553,16 +2543,16 @@ fn touch_check_table() {
         assert_eq!(pin_read(&pool, lpid(x)).unwrap(), 0x24, "(a): x reads back");
         assert_eq!(pool.poison().class(), None, "(a): the store is unmarked");
     }
-    // (a′) MapLeaf 0 pre-touched after the flip, its copy made: x touched and
-    // evicted under it goes on, the store's `write_guard` on the pre-touched
-    // MapLeaf 0 makes no second copy, and MapLeaf 0 is then dirty at content
+    // (a′) MapLeaf 0 pre-touched after the flip, clean, so without a copy: x
+    // touched and evicted under it goes on, the store's `write_guard` on the
+    // pre-touched MapLeaf 0 makes no copy either, and MapLeaf 0 is then dirty at content
     // epoch 2. Then (c) z under MapLeaf 0 (the freed LPID 2, the lowest
     // free): touched and evicted.
     {
         let (pool, x, _y) = touch_fixture().unwrap();
         s3_touch_leaves(&pool, &[0]).unwrap();
         let copies = pool.reserve_info().unwrap().copies;
-        assert_eq!(copies, 1, "(a′): the pre-touch made MapLeaf 0's copy");
+        assert_eq!(copies, 0, "(a′): the pre-touch copied a clean MapLeaf");
         {
             let p = pin(&pool, lpid(x), &Hold::nothing()).unwrap();
             s3_touch(&pool, &p, 0x24).unwrap();
@@ -2574,7 +2564,7 @@ fn touch_check_table() {
         assert_eq!(
             pool.reserve_info().unwrap().copies,
             copies,
-            "(a′): the store's write_guard on the pre-touched MapLeaf 0 made no second copy"
+            "(a′): the store's write_guard on the pre-touched MapLeaf 0 made no copy"
         );
         {
             let p = pin(&pool, mapleaf(0), &Hold::nothing()).unwrap();
@@ -2623,11 +2613,9 @@ fn map_mutation_after_flip() {
     evict_out(&pool, lpid(x)).unwrap();
     evict_out(&pool, mapleaf(0)).unwrap();
     assert_eq!(s1_flip(&pool).unwrap(), 2);
-    // Card A-3c-C-C, Work 8: x's entry is set in MapLeaf 0, which §5.6
-    // copies at content epoch `e − 1` "whether or not its frame is dirty
-    // and whatever slot it was loaded from", unless the map phase has taken
-    // it; the pre-touch makes the copy, and MapLeaf 0 is then dirty at
-    // content epoch 2.
+    // Card A-3c-C-C, Work 8: x's entry is set in MapLeaf 0, clean at content
+    // epoch `e − 1`, so without a copy (card A-7b-F1); the pre-touch leaves it
+    // dirty at content epoch 2.
     s3_touch_leaves(&pool, &[0]).unwrap();
     {
         let p = pin(&pool, lpid(x), &Hold::nothing()).unwrap();

@@ -47,13 +47,13 @@ use std::sync::Arc;
 
 use harness::{Bounds, Explore, FLOOR_EXECUTIONS, FLOOR_PCT_DEPTH, Harness, Shuttle, check};
 use nucleus_store::StoreError;
-use nucleus_store::buf::{FrameId, HookPoint, ImageKey, ImageMapRoot, PageKey, Pool};
+use nucleus_store::buf::{FrameId, Hold, HookPoint, ImageKey, ImageMapRoot, PageKey, Pool};
 use wb_support::ckpt::{
     EpochOracle, check_image, ckpt_fixture, first_touch, fixture_oracle, s1_checkpoint,
 };
 use wb_support::file::WbFile;
 use wb_support::model::{Event, ModelPauser};
-use wb_support::{min_f, said};
+use wb_support::{min_f, pin, said};
 
 use HookPoint::{DrawCandidate, LatchQueued, MapRecheckLooked, MapSourceSlot, Unpinned};
 
@@ -346,10 +346,11 @@ struct Recheck {
 /// of a slot base looks for a frame first, `step2.rs`'s re-check): every
 /// MapLeaf evicted at epoch 1, its current home its base, no copy, a free
 /// reserve. C's checkpoint is paused at `MapSourceSlot(MapLeaf(1))`, having
-/// chosen MapLeaf 1's current home with no frame seen, holding nothing. W's
-/// first touch of MapLeaf 1 then loads it, latches it, finds it untaken, and
-/// pauses at its draw, holding MapLeaf 1's exclusive latch with its copy not
-/// yet installed. Released, C's re-check sees the frame, and C's (ii) queues
+/// chosen MapLeaf 1's current home with no frame seen, holding nothing. W
+/// then loads MapLeaf 1, latches it, and pauses at a draw from the reserve,
+/// holding MapLeaf 1's exclusive latch, before it mutates it: the draw is only
+/// the point at which the harness can hold W, since a clean MapLeaf is not
+/// copied (card A-7b-F1). Released, C's re-check sees the frame, and C's (ii) queues
 /// on the latch W holds. Sweep edit SS11 (that look dropped) makes the
 /// re-check pass the frame, find no copy and fire `MapRecheckLooked`, the
 /// deciding event, in every execution.
@@ -389,10 +390,16 @@ fn map_recheck<H: Harness>() -> Result<(), String> {
     let mut w = None;
     let mut decided = None;
     if problem.is_none() {
-        // W: loads MapLeaf 1, latches it, finds it untaken, and draws.
+        // W: loads MapLeaf 1, latches it, and draws a frame that it gives
+        // back, before it mutates the MapLeaf.
         w = Some(spawn_as(&pz, "W", {
             let pool = Arc::clone(&pool);
-            move || first_touch(&pool, mapleaf(1), 0)
+            move || -> Result<(), StoreError> {
+                let p = pin(&pool, mapleaf(1), &Hold::nothing())?;
+                let mut g = p.latch_exclusive()?;
+                drop(pool.reserve_acquire()?);
+                g.mark_dirty(pool.epoch()?)
+            }
         }));
         if let Some(ev) = next(&pz, &mut problem) {
             w_at = Some(ev);
@@ -466,7 +473,7 @@ fn map_recheck<H: Harness>() -> Result<(), String> {
     }
     was_ok("W's first touch", got.r_w?)?;
     let root = was_ok("C's checkpoint", got.r_c?)?;
-    // C took W's copy, M4 (iii).
+    // No copy was made; C went back to the current home, M4 (v).
     let found = pool.reserve_find(ImageKey::map(0, 1)).map_err(said)?;
     if found.is_some() {
         return Err(format!(

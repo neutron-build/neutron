@@ -52,8 +52,7 @@
 //! (card A-3c-C-C, `tests/ck_map.rs`); mutants WB-SLOT-NOT-LOWEST,
 //! WB-GROW-ONE-SLOT, WB-SUPERSEDE-NEVER, WB-PENDING-NEVER-FREED, FREE-EARLY,
 //! FREE-ONE-GEN, REPLICA-SLOT-FREE, S4-MAPLEAF-NEVER,
-//! S4-MAPLEAF-IGNORES-LIST, MAP-LIST-SLOT-NOT-FREED, MAP-HOME-SLOT-FREED,
-//! M5-FREES-ONE-RECORD.
+//! S4-MAPLEAF-IGNORES-LIST, MAP-LIST-SLOT-NOT-FREED, MAP-HOME-SLOT-FREED.
 //!
 //! Card A-3c-B (fail-stop, S-STORE §9.2): the allocator shares the pool's
 //! poison mark. Every call that takes a slot or changes a set checks the
@@ -497,7 +496,9 @@ impl<P: Primitives> SlotAlloc<P> {
     /// never makes a slot a map page's current home, §13 step 2, and writes
     /// each MapLeaf it changes to a slot of its own). A listed home is kept
     /// for the map phase's M5, which decides its release under that same
-    /// latch, so a slot is freed once (Notes OP-C3). The refusals and the
+    /// latch, so a slot is freed once (Notes OP-C3). `listed` is `true` too for
+    /// a kept home ([`super::cmap::InnerBody::kept`], card A-7b-F1), which M5
+    /// frees likewise. The refusals and the
     /// poison rules are [`Self::supersede`]'s. A home that the open gave
     /// is never freed here (§4.4: "The home a MapLeaf had from the open is an
     /// image's slot, which step 6 frees"; card A-7b-E): its epoch is at most
@@ -534,7 +535,7 @@ impl<P: Primitives> SlotAlloc<P> {
     /// each recorded slot once, and only a slot the list's write allocated.
     /// Tests `map_frees_rewritten_list_slot`, `mapleaf_home_freed`
     /// (`tests/ck_map.rs`); mutants MAP-LIST-SLOT-NOT-FREED,
-    /// MAP-HOME-SLOT-FREED, M5-FREES-ONE-RECORD.
+    /// MAP-HOME-SLOT-FREED, KEPT-HOME-LOST.
     ///
     /// # Errors
     ///

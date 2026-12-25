@@ -1632,8 +1632,7 @@ fn data_phase_copies() {
     first_touch(&pool, lpid(2), 0xA2).unwrap();
     first_touch(&pool, mapleaf(2), 0).unwrap();
     // Card A-3c-C-C, Work 8: page 3's adoption sets an entry in MapLeaf 0,
-    // which the touch check refuses at content epoch `e − 1` until the map
-    // phase has taken it (§5.6); pre-touched last, its copy is the newest.
+    // pre-touched here; it is clean, so no copy is made (card A-7b-F1).
     s3_touch_leaves(&pool, &[0]).unwrap();
     let old1 = pool.entry_of(1).unwrap();
     let old2 = pool.entry_of(2).unwrap();
@@ -1662,18 +1661,11 @@ fn data_phase_copies() {
         assert_eq!(pool.entry_of(x).unwrap(), old, "page {x}'s entry");
         assert_eq!(pool.slot_use(r.slot).unwrap(), SlotUse::Used);
     }
-    // The copies' frames went back to the reserve; the last one was never
-    // drawn, and the one before it holds MapLeaf 0's pre-touch's copy.
+    // The copies' frames went back to the reserve; the last two were never
+    // drawn.
     assert_eq!(pool.reserve_slot(0).unwrap(), ReserveSlotInfo::Free);
     assert_eq!(pool.reserve_slot(1).unwrap(), ReserveSlotInfo::Free);
-    assert_eq!(
-        pool.reserve_slot(3).unwrap(),
-        ReserveSlotInfo::Copy {
-            key: ImageKey::map(0, 0),
-            content_epoch: 1,
-            seq: 3
-        }
-    );
+    assert_eq!(pool.reserve_slot(3).unwrap(), ReserveSlotInfo::Free);
     assert_eq!(pool.reserve_slot(4).unwrap(), ReserveSlotInfo::Free);
     // MapLeaf 2's copy is the map phase's.
     assert_eq!(
@@ -1745,13 +1737,13 @@ fn data_phase_copies() {
             "reserve frame {index}"
         );
     }
-    // Two copies are the map phase's: MapLeaf 2's and MapLeaf 0's.
+    // One copy is the map phase's: MapLeaf 2's.
     assert_eq!(
         pool.reserve_info().unwrap(),
         ReserveInfo {
             frames: 5,
-            free: 3,
-            copies: 2,
+            free: 4,
+            copies: 1,
             taken: 0,
             detached: 0
         }
@@ -1814,12 +1806,11 @@ fn data_phase_skips_listed() {
 /// A-3c-C-C, Work 8; S-STORE §5.6 "When it copies": "It copies only if the
 /// frame's content epoch `< e`, **and** that content is not yet at a slot the
 /// image map references (the page is dirty with respect to image `k`)", and
-/// its MapLeaf sentence: "A MapLeaf whose content epoch is `e − 1` is copied
-/// at its first mutation in epoch `e`, whether or not its frame is dirty"):
-/// after the flip, `needs_epoch_copy` answers by the page's dirtiness at
-/// content epoch 1 for an LPID page, `true` for a MapLeaf at content epoch 1
-/// dirty or clean, and `false` at the current epoch. Mutant
-/// COPY-PREDICATE-CLEAN-LPID (the clean page's row).
+/// its MapLeaf sentence as card A-7b-F1 has it: a dirty one is copied, a clean
+/// one is not): after the flip, `needs_epoch_copy` answers by the page's
+/// dirtiness at content epoch 1 for an LPID page and for a MapLeaf, and
+/// `false` at the current epoch. Mutants COPY-PREDICATE-CLEAN-LPID (the clean
+/// page's row), COPY-CLEAN-MAPLEAF (MapLeaf 0's).
 #[test]
 fn copy_predicate_table() {
     let (_file, pool) = ckpt_fixture::<StdPrimitives>(31, &[1], &[2], false).unwrap();
@@ -1835,11 +1826,11 @@ fn copy_predicate_table() {
         needs(mapleaf(2)),
         "MapLeaf 2: dirty at the flip, content epoch 1"
     );
-    // Card A-3c-C-C, Work 3 and Work 8: §5.6 copies a MapLeaf "whether or
-    // not its frame is dirty", so this row is `true`.
+    // Card A-7b-F1: a clean MapLeaf's content is at its home, which E6 keeps
+    // for the map phase, so this row is `false`.
     assert!(
-        needs(mapleaf(0)),
-        "MapLeaf 0: clean, content epoch 1, and the map phase has not taken it"
+        !needs(mapleaf(0)),
+        "MapLeaf 0: clean, content epoch 1: its home holds the content"
     );
     first_touch(&pool, lpid(1), 0xA1).unwrap();
     assert!(
@@ -2367,7 +2358,7 @@ fn reserve_index_data_phase_removes_head() {
 /// which releases its slot.
 #[test]
 fn data_phase_unlinks_middle_copy() {
-    let (file, pool) = ckpt_fixture::<StdPrimitives>(31, &[1, 2, 3, 4], &[], false).unwrap();
+    let (file, pool) = ckpt_fixture::<StdPrimitives>(31, &[1, 2, 3, 4], &[1], false).unwrap();
     // Indices 0 and 1 are held while page 1 is copied, and let go in turn
     // before pages 2 and 3 are.
     let h0 = pool.reserve_draw().unwrap().expect("the reserve is free");

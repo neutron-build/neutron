@@ -109,7 +109,9 @@
 //!   latch, at `k+1` noted (`seen_newer`: "every later frame of it is at
 //!   `k+1` or above"), a load in flight waited for holding nothing; (iii)
 //!   the copy again, only after (ii) found `k+1`; (iv) the list's record for
-//!   it; else (v) its epoch-`k` home (S-STORE 7.26, SF-C8): "its current
+//!   it; else (v) its epoch-`k` home (S-STORE 7.26, SF-C8): its kept home,
+//!   where a write of its frame has replaced the home it had at the flip
+//!   (card A-7b-F1; [`super::cmap::InnerBody::kept`]); else "its current
 //!   home, if that home's ref carries an epoch at most `k` and the MapLeaf
 //!   either has no image ref or has one whose epoch is lower than that home's
 //!   ref's; otherwise its image ref's slot (§4.1)". (iv) and (v) are chosen
@@ -125,7 +127,8 @@
 //!   `page::verify`ed with its position's id. A MapLeaf with no base is taken
 //!   in the hold of the latch that chose, once the reserve's and the list's
 //!   looks find nothing: "has no epoch-`k` content and is not part of image
-//!   `k`". Mutants TAKEN-BEFORE-READ, SLOT-NO-RECHECK, RECHECK-IGNORES-RECORD,
+//!   `k`". A kept home is freed by M5 alone, so its read needs no look at
+//!   the refs. Mutants KEPT-HOME-UNREAD, KEPT-UNDER-NEWER, TAKEN-BEFORE-READ, SLOT-NO-RECHECK, RECHECK-IGNORES-RECORD,
 //!   RECHECK-RECORD-FIRST, NULL-BASE-UNCHECKED, EPOCH-K-HOME-CURRENT.
 //! - **The image's bits** (card A-7b; §13 step 2: "Image `k`'s slot bitmap is
 //!   derived from its built map, not from the list (I-FREE-EXACT)"). For each
@@ -156,9 +159,10 @@
 //!   this under the MapInner's latch, which that write takes to set the ref,
 //!   and frees no such home (mutant PENDING-HOME-FREED)": every record of the
 //!   key that is neither the current ref, as a whole ref, nor pending is released
-//!   through [`SlotAlloc::free_rewritten`]. Mutants IMAGE-REF-UNSET,
-//!   MAP-LIST-SLOT-NOT-FREED, MAP-HOME-SLOT-FREED, M5-FREES-ONE-RECORD,
-//!   PENDING-HOME-FREED.
+//!   through [`SlotAlloc::free_rewritten`]; so is the kept home, whose place
+//!   is then null (card A-7b-F1). Mutants IMAGE-REF-UNSET,
+//!   MAP-LIST-SLOT-NOT-FREED, MAP-HOME-SLOT-FREED, PENDING-HOME-FREED,
+//!   KEPT-HOME-LOST, KEPT-NOT-CLEARED.
 //! - **M6, the end.** "The map phase never makes a slot a map page's current
 //!   home: only a write of the page's live frame does": no map page's current
 //!   ref is changed, and up to here no frame's dirtiness and no LPID entry;
@@ -375,6 +379,8 @@ enum Base {
     Current(Ref),
     /// Its image ref's slot (v).
     Image,
+    /// Its kept home (v; card A-7b-F1): only M5 clears it.
+    Kept,
 }
 
 /// The walk's fixed inputs (M3): the image being built and the level its
@@ -1110,7 +1116,7 @@ impl<H: File, P: Primitives> Pool<H, P> {
                     .ok_or_else(|| StoreError::Invalid("a map slot past the fanout".into()))?;
                 *place = r;
                 list.mark_built(&self.poison, 0, i)?;
-                let mut recorded = [(Ref::NULL, false); 2];
+                let mut recorded = [(Ref::NULL, false); 1];
                 let n = list.map_records(&self.poison, i, &mut recorded)?;
                 let current = body.refs.get(c).copied().unwrap_or(Ref::NULL);
                 for (home, pending) in recorded.iter().take(n) {
@@ -1121,6 +1127,13 @@ impl<H: File, P: Primitives> Pool<H, P> {
                     if *home != current && !*pending {
                         slots.free_rewritten(home.slot)?;
                     }
+                }
+                // The kept home has been read, and no image names it.
+                if let Some(kept) = body.kept.get_mut(c)
+                    && !kept.is_null()
+                {
+                    slots.free_rewritten(kept.slot)?;
+                    *kept = Ref::NULL;
                 }
                 Ok(())
             })
@@ -1237,8 +1250,12 @@ impl<H: File, P: Primitives> Pool<H, P> {
                     }
                     let cr = body.refs.get(c).copied().unwrap_or(Ref::NULL);
                     let ir = body.image_refs.get(c).copied().unwrap_or(Ref::NULL);
+                    let kept = body.kept.get(c).copied().unwrap_or(Ref::NULL);
                     let base = if let Some(home) = list.get(&self.poison, ikey)? {
                         Some((home, Base::Record))
+                    } else if kept.epoch == k && !kept.is_null() {
+                        // The home it had at the flip, replaced since.
+                        Some((kept, Base::Kept))
                     } else if !cr.is_null()
                         && cr.epoch <= k
                         && (ir.is_null() || ir.epoch < cr.epoch)

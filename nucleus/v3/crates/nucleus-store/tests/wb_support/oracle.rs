@@ -197,7 +197,7 @@ impl WbOracle {
         self.home.get(&(kind, id)).copied()
     }
 
-    fn set_use(&mut self, slot: u64, u: Use) {
+    pub fn set_use(&mut self, slot: u64, u: Use) {
         if let Some(place) = self.use_of_slot.get_mut(slot as usize) {
             *place = u;
         }

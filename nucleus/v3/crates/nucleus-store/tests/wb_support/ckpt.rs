@@ -30,12 +30,14 @@
 //! count. Nothing reads a clock. Outside `#[test]` functions the helpers
 //! return `Result` and never unwrap.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use nucleus_store::StoreError;
-use nucleus_store::buf::{Hold, ImageKey, ImageMapRoot, PageKey, Pin, Pool, SlotUse};
+use nucleus_store::buf::{
+    Hold, Hook, HookPoint, ImageKey, ImageMapRoot, PageKey, Pin, Pool, SlotUse,
+};
 use nucleus_store::map::{self, MapGeometry};
 use nucleus_store::meta::Ref;
 use nucleus_store::sync::{Primitives, StdPrimitives};
@@ -238,10 +240,10 @@ pub fn first_touch<P: Primitives>(
 }
 
 /// S3, the pre-touch of the S3 row PLAN-v3 names for A-3c (card A-3c-C-C,
-/// Work 7 and Work 8; S-STORE §5.6 "When it copies": "A MapLeaf whose content
-/// epoch is `e − 1` is copied at its first mutation in epoch `e`, whether or
-/// not its frame is dirty and whatever slot it was loaded from, unless the
-/// map phase has taken that content for image `e − 1`"): for each MapLeaf of
+/// Work 7 and Work 8; S-STORE §5.6 "When it copies": a dirty MapLeaf whose
+/// content epoch is `e − 1` is copied at its first mutation in epoch `e`,
+/// unless the map phase has taken that content; a clean one is not, card
+/// A-7b-F1): for each MapLeaf of
 /// `leaves`, ascending, pin it and give it [`s3_first_touch`]'s first touch,
 /// which makes the epoch copy where [`Pool::needs_epoch_copy`] says so. A
 /// test calls it right after its flip, before a mutation of those MapLeafs'
@@ -277,6 +279,21 @@ pub fn s1_checkpoint<P: Primitives>(
 ) -> Result<nucleus_store::buf::ImageMapRoot, StoreError> {
     pool.step2_data()?;
     pool.step2_map()
+}
+
+/// A hook that bounds the map phase's looks for one MapLeaf's content (card
+/// A-7b-F1), for a checkpoint on the test's own thread: a loop that restarts
+/// with nothing changed fails the test, where it would else hang it.
+pub fn looks_bounded() -> Hook {
+    let last = Mutex::new((None, 0u32));
+    Arc::new(move |point, key, _| {
+        if matches!(point, HookPoint::MapSourceSlot) {
+            let mut last = last.lock().unwrap_or_else(PoisonError::into_inner);
+            let n = if last.0 == Some(key) { last.1 + 1 } else { 1 };
+            *last = (Some(key), n);
+            assert!(n <= 16, "{n} looks for the content of {key:?}");
+        }
+    })
 }
 
 /// The oracle of the page map and every page at the end of each epoch (card
