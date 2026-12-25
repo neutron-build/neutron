@@ -396,6 +396,21 @@ pub enum BindError {
         /// The second type.
         second: String,
     },
+    /// 42846 `%s could not convert type %s to %s`: an input of a construct whose common
+    /// type it does not convert to (§3.6; card C-2y, D-3).
+    #[error("{construct} could not convert type {from} to {to}")]
+    CannotConvert {
+        /// The construct: `UNION`, `CASE`, `COALESCE`, ...
+        construct: String,
+        /// The input's type.
+        from: String,
+        /// The common type.
+        to: String,
+    },
+    /// 42809: the right operand of `op ANY` or `op ALL` is no array and no subquery (card
+    /// C-2y, D-4).
+    #[error("op ANY/ALL (array) requires array on right side")]
+    ArrayRequired,
     /// 42846 `cannot cast type %s to %s` (§3.4).
     #[error("cannot cast type {0} to {1}")]
     CannotCast(String, String),
@@ -728,7 +743,9 @@ impl BindError {
             BooleanArgument { .. } | LimitArgument { .. } | TypesCannotBeMatched { .. } => {
                 (DATATYPE_MISMATCH, self.to_string(), None, None)
             }
-            CannotCast(_, _) => (CANNOT_COERCE, self.to_string(), None, None),
+            CannotCast(_, _) | CannotConvert { .. } => {
+                (CANNOT_COERCE, self.to_string(), None, None)
+            }
             OperatorNotFound(_) => (
                 UNDEFINED_FUNCTION,
                 self.to_string(),
@@ -741,7 +758,7 @@ impl BindError {
                 None,
                 Some(HINT_NO_FUNCTION.to_owned()),
             ),
-            AggregateNeedsStar(_) | StarOnFunction(_) | DistinctOnFunction(_) => {
+            AggregateNeedsStar(_) | StarOnFunction(_) | DistinctOnFunction(_) | ArrayRequired => {
                 (WRONG_OBJECT_TYPE, self.to_string(), None, None)
             }
             OperatorNotUnique(_) => (

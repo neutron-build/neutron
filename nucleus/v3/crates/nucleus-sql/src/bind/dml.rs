@@ -13,7 +13,7 @@
 
 use sqlparser::ast::{
     AssignmentTarget, ConflictTarget, Insert, OnConflictAction, SelectItem, SetExpr as ASetExpr,
-    TableObject, Update,
+    TableObject, Update, Values,
 };
 
 use crate::bind::coerce;
@@ -85,34 +85,13 @@ impl Binder<'_> {
         // from a row bound in that level, by a bare column of it (§3.8; card
         // C-2i, D-7 (a)). What the source is: a VALUES list, which binds row
         // by row against the target's columns (§3.8), or a query.
-        // The row path is for a VALUES list that is the whole source, with no
-        // clause written on it (PG17 `transformInsertStmt`'s `isGeneralSelect`);
+        // The row path is for a VALUES list that is the whole source, in parentheses or
+        // not, with no clause written on it (PG17 `transformInsertStmt`'s
+        // `isGeneralSelect`; card C-2y, D-2);
         // a VALUES source with an ORDER BY, a LIMIT, an OFFSET, a FETCH or a
         // locking clause is a general query, bound as INSERT … SELECT's is,
         // its clauses bound into the statement and recorded (card C-2f, D-5).
-        let values_ast = match insert.source.as_ref().map(|source| source.body.as_ref()) {
-            Some(ASetExpr::Values(values))
-                if insert
-                    .source
-                    .as_ref()
-                    .is_some_and(|source| plain_values(source)) =>
-            {
-                Some(values)
-            }
-            // A VALUES list with a clause on the source: a general query.
-            Some(ASetExpr::Values(_)) => None,
-            Some(
-                ASetExpr::Select(_)
-                | ASetExpr::Query(_)
-                | ASetExpr::SetOperation { .. }
-                | ASetExpr::Table(_)
-                | ASetExpr::Insert(_)
-                | ASetExpr::Update(_)
-                | ASetExpr::Delete(_)
-                | ASetExpr::Merge(_),
-            )
-            | None => None,
-        };
+        let values_ast = insert.source.as_deref().and_then(plain_values);
         let mut query = None;
         let default_values = insert.source.is_none();
         if default_values {
@@ -172,12 +151,20 @@ impl Binder<'_> {
                 .as_ref()
                 .ok_or(BindError::NoStatement(usize::MAX))?;
             self.barriers.push((self.level(), Barrier::Subquery));
+            // The level of the SELECT that a source of another kind may be put under.
+            let outer = !is_select(source);
+            if outer {
+                self.push_level();
+            }
             let bound = self.bind_source_query(source);
             self.barriers.pop();
             let mut bound = bound?;
             take_targets(&mut target_columns, &columns, listed, bound.outputs.len())?;
             let targets = target_types(&target_columns, &columns);
             coerce_query_to_columns(&mut self, &mut bound, &targets)?;
+            if outer {
+                self.pop_level();
+            }
             query = Some(bound);
         }
         // The source is bound: the target's name is DO UPDATE's and RETURNING's to reach (§3.8).
@@ -656,14 +643,30 @@ struct StatementParts {
     delete: Option<Delete>,
 }
 
-/// Whether an INSERT's VALUES source is bound row by row (card C-2f, D-5):
-/// when the source query holds no WITH, no ORDER BY, no LIMIT or OFFSET, no
-/// FETCH and no locking clause. Each of them makes it a general query, as
-/// PG17's `transformInsertStmt` reads `isGeneralSelect`.
-fn plain_values(source: &sqlparser::ast::Query) -> bool {
-    source.with.is_none()
-        && source.order_by.is_none()
-        && source.limit_clause.is_none()
-        && source.fetch.is_none()
-        && source.locks.is_empty()
+/// The VALUES list of an INSERT that is bound row by row (card C-2f, D-5): when the
+/// source, and each query in parentheses down to the list, holds no WITH, no ORDER BY, no
+/// LIMIT or OFFSET, no FETCH and no locking clause. Each of them makes it a general
+/// query, as PG17's `transformInsertStmt` reads `isGeneralSelect`; its grammar leaves
+/// nothing of the parentheses (card C-2y, D-2).
+fn plain_values(mut source: &sqlparser::ast::Query) -> Option<&Values> {
+    loop {
+        let plain = source.with.is_none()
+            && source.order_by.is_none()
+            && source.limit_clause.is_none()
+            && source.fetch.is_none()
+            && source.locks.is_empty();
+        match source.body.as_ref() {
+            ASetExpr::Values(values) if plain => return Some(values),
+            ASetExpr::Query(inner) if plain => source = inner,
+            _ => return None,
+        }
+    }
+}
+
+/// Whether the query is one SELECT, through its parentheses.
+fn is_select(mut source: &sqlparser::ast::Query) -> bool {
+    while let ASetExpr::Query(inner) = source.body.as_ref() {
+        source = inner;
+    }
+    matches!(source.body.as_ref(), ASetExpr::Select(_))
 }

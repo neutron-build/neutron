@@ -115,7 +115,8 @@ pub(crate) enum Spine<'a> {
     Quantified {
         /// The comparison operator.
         op: &'a BinaryOperator,
-        /// The array or subquery.
+        /// The array or subquery, without the parentheses round it: a subquery in more
+        /// of them is the subquery (PG17's `select_with_parens`; card C-2y, D-4).
         right: &'a AExpr,
         /// `right` when it is a subquery, bound on the way down the chain,
         /// before the left operand (card C-2n, D-4); `None` for an array.
@@ -222,7 +223,7 @@ fn split(node: &AExpr) -> Option<(Spine<'_>, &AExpr)> {
         } => Some((
             Spine::Quantified {
                 op: compare_op,
-                right,
+                right: unparenthesized(right),
                 subquery: None,
                 all: false,
             },
@@ -235,7 +236,7 @@ fn split(node: &AExpr) -> Option<(Spine<'_>, &AExpr)> {
         } => Some((
             Spine::Quantified {
                 op: compare_op,
-                right,
+                right: unparenthesized(right),
                 subquery: None,
                 all: true,
             },
@@ -393,6 +394,14 @@ fn cast_over<'a>(chain: &[Spine<'a>]) -> Option<(usize, &'a DataType)> {
     }
 }
 
+/// An expression without the parentheses round it.
+fn unparenthesized(mut node: &AExpr) -> &AExpr {
+    while let AExpr::Nested(inner) = node {
+        node = inner;
+    }
+    node
+}
+
 /// Whether a bound operand is the literal NULL, which nothing has typed.
 fn is_null_literal(expr: &Expr) -> bool {
     expr.ty.is_unknown() && matches!(expr.head, Head::Const { text: None })
@@ -442,8 +451,13 @@ impl Binder<'_> {
         } else {
             match (current, cast_over(&chain)) {
                 (AExpr::Array(array), Some((at, data_type))) => {
+                    // The cast's type is read first, and the elements are cast to it (PG17
+                    // `transformTypeCast`); to a type that is no array the array is cast.
+                    let target = self.resolve_type(data_type)?;
+                    let cast = types::is_array(target.oid).then_some(target);
+                    let bound = self.bind_array(&array.elem, cast, clause)?;
                     chain.truncate(at);
-                    self.bind_cast_array(&array.elem, data_type, clause)?
+                    coerce::coerce(self, bound, target, Context::Explicit, &Failure::Explicit)?
                 }
                 (leaf, _) => self.bind_leaf(leaf, clause)?,
             }
@@ -712,48 +726,31 @@ impl Binder<'_> {
         clause: Clause,
     ) -> Result<Expr, BindError> {
         let name = binary_name(op);
-        let (rhs, array, subquery) = match subquery {
-            Some(bound) => {
-                if bound.outputs.len() != 1 {
-                    return Err(BindError::SubqueryTooManyColumns);
-                }
-                let ty = bound.outputs[0].r#type;
-                (
-                    Expr::leaf(ty, Head::Const { text: None }),
-                    None,
-                    Some(*bound),
-                )
-            }
-            None => {
-                let right = self.bind_expr(right, clause)?;
-                match types::array_element(right.ty.oid) {
-                    Some(elem) => (
-                        Expr::leaf(PgType::bare(elem), Head::Const { text: None }),
-                        Some(right),
-                        None,
-                    ),
-                    None => return Err(not_supported(format!("{name} ANY/ALL over a non-array"))),
-                }
-            }
-        };
         let quantifier = if all {
             Quantifier::All
         } else {
             Quantifier::Any
         };
-        if let Some(array) = array {
-            return self.array_comparison(left, &name, quantifier, array);
-        }
-        let resolved = resolve_operator(self, &name, &[left.ty.oid, rhs.ty.oid])?;
+        let mut bound = match subquery {
+            Some(bound) if bound.outputs.len() != 1 => {
+                return Err(BindError::SubqueryTooManyColumns);
+            }
+            Some(bound) => *bound,
+            None => {
+                let right = self.bind_expr(right, clause)?;
+                // An unknown operand stays one while the operator is resolved, and takes
+                // the array type of its right input (PG17 `make_scalar_array_op`; card
+                // C-2y, D-4).
+                if !right.ty.is_unknown() && !types::is_array(right.ty.oid) {
+                    return Err(BindError::ArrayRequired);
+                }
+                return self.array_comparison(left, &name, quantifier, right);
+            }
+        };
+        let resolved = resolve_operator(self, &name, &[left.ty.oid, bound.outputs[0].r#type.oid])?;
         let mut operands = self.coerce_operands(vec![left], &resolved)?;
         let left = operands.pop().unwrap_or_else(Expr::placeholder);
-        let subqueries = match subquery {
-            Some(mut bound) => {
-                self.coerce_subquery_output(&mut bound, &resolved)?;
-                vec![bound]
-            }
-            None => Vec::new(),
-        };
+        self.coerce_subquery_output(&mut bound, &resolved)?;
         let head = Head::Quantified {
             quantifier,
             op: self.op_head(&resolved),
@@ -762,7 +759,7 @@ impl Binder<'_> {
             PgType::bare(types::BOOL),
             head,
             vec![left],
-            subqueries,
+            vec![bound],
         ))
     }
 
@@ -891,7 +888,7 @@ impl Binder<'_> {
                     vec![bound],
                 ))
             }
-            AExpr::Array(array) => self.bind_array(&array.elem, clause),
+            AExpr::Array(array) => self.bind_array(&array.elem, None, clause),
             AExpr::Interval(interval) => {
                 // `interval('1 day')`: the pin nests the parenthesized constant, and
                 // PG17's grammar has no call of the keyword (§3.5; card C-2k, D-6).
@@ -1070,83 +1067,76 @@ impl Binder<'_> {
     /// typmod, else none (PG17 `exprTypmod`, the `ArrayExpr` case; card C-2e,
     /// follow-up C-2d-F1). Each element is bound in the clause the `ARRAY[…]`
     /// is written in, so that an aggregate inside one is placed as §2.6 says
-    /// (card C-2d, follow-up C-2c-F4).
-    fn bind_array(&mut self, elements: &[AExpr], clause: Clause) -> Result<Expr, BindError> {
-        if elements.is_empty() {
-            return Err(not_supported("ARRAY[]"));
-        }
-        let mut bound = Vec::with_capacity(elements.len());
-        for element in elements {
-            bound.push(self.bind_expr(element, clause)?);
-        }
-        self.array_node(bound)
-    }
-
-    /// `ARRAY[…]::T`. Where `T` is an array type every element is cast to `T`'s
-    /// element type, with its typmod, and the array is a `T`, as PG17's
-    /// `transformTypeCast` has it (card C-2n, D-8; card C-2u, D-7). An array of arrays
-    /// is outside the slice (§3.1).
-    fn bind_cast_array(
+    /// (card C-2d, follow-up C-2c-F4). `cast` is the array type of a cast written over it:
+    /// every element is then cast to its element type, with its typmod, and the array is of
+    /// that type (PG17 `transformArrayExpr`; card C-2n, D-8; card C-2u, D-7). Where one
+    /// element is an array the others are too, and the array, of one dimension more, is of
+    /// the same type; an `ARRAY[…]` written as an element is under the same cast (card
+    /// C-2y, D-5).
+    fn bind_array(
         &mut self,
         elements: &[AExpr],
-        data_type: &DataType,
+        cast: Option<PgType>,
         clause: Clause,
     ) -> Result<Expr, BindError> {
         if elements.is_empty() {
             return Err(not_supported("ARRAY[]"));
         }
+        // PG17's grammar lists rows in brackets alone, `[1]` with no ARRAY, or expressions
+        // alone (`array_expr`; card C-2y, D-5).
+        let row = |element: &AExpr| matches!(element, AExpr::Array(array) if !array.named);
+        let rows = elements.first().is_some_and(row);
+        if let Some(other) = elements.iter().find(|element| row(element) != rows) {
+            return Err(match other {
+                AExpr::Array(array) if array.named => near("ARRAY"),
+                AExpr::Nested(_) | AExpr::Subquery(_) => near("("),
+                AExpr::Value(value) => near(&value.to_string()),
+                _ if rows => near(","),
+                _ => near("["),
+            });
+        }
+        let mut nested = false;
         let mut bound = Vec::with_capacity(elements.len());
         for element in elements {
-            bound.push(self.bind_expr(element, clause)?);
+            let value = match unparenthesized(element) {
+                AExpr::Array(array) => self.bind_array(&array.elem, cast, clause)?,
+                _ => self.bind_expr(element, clause)?,
+            };
+            nested |= types::is_array(value.ty.oid);
+            bound.push(value);
         }
-        let pushed = !bound
-            .iter()
-            .any(|e| types::array_element(e.ty.oid).is_some());
-        if !pushed {
-            let array = self.array_node(bound)?;
-            let target = self.resolve_type(data_type)?;
-            return coerce::coerce(self, array, target, Context::Explicit, &Failure::Explicit);
-        }
-        let target = self.resolve_type(data_type)?;
-        let Some(element) = types::array_element(target.oid) else {
-            let array = self.array_node(bound)?;
-            return coerce::coerce(self, array, target, Context::Explicit, &Failure::Explicit);
+        let (element, context, failure) = match cast {
+            Some(cast) if nested => (cast, Context::Explicit, Failure::Explicit),
+            Some(cast) => {
+                let element = types::array_element(cast.oid).unwrap_or(types::UNKNOWN);
+                let element = PgType::with_typmod(element, cast.typmod);
+                (element, Context::Explicit, Failure::Explicit)
+            }
+            None => {
+                let types_in: Vec<PgType> = bound.iter().map(|e| e.ty).collect();
+                let common = common_type(self, &types_in, "ARRAY")?;
+                (common, Context::Implicit, Failure::Implicit)
+            }
         };
-        let element = PgType::with_typmod(element, target.typmod);
         let mut coerced = Vec::with_capacity(bound.len());
         for value in bound {
-            coerced.push(coerce::coerce(
-                self,
-                value,
-                element,
-                Context::Explicit,
-                &Failure::Explicit,
-            )?);
+            coerced.push(coerce::coerce(self, value, element, context, &failure)?);
         }
-        Ok(Expr::node(target, Head::Array, coerced, Vec::new()))
+        match cast {
+            Some(cast) => Ok(Expr::node(cast, Head::Array, coerced, Vec::new())),
+            None => Self::array_of(element, coerced),
+        }
     }
 
-    /// The `ARRAY[…]` node over its elements as bound.
-    fn array_node(&mut self, bound: Vec<Expr>) -> Result<Expr, BindError> {
-        let types_in: Vec<PgType> = bound.iter().map(|e| e.ty).collect();
-        let common = common_type(self, &types_in, "ARRAY")?;
-        let mut coerced = Vec::with_capacity(bound.len());
-        for element in bound {
-            coerced.push(coerce::coerce(
-                self,
-                element,
-                common,
-                Context::Implicit,
-                &Failure::Implicit,
-            )?);
-        }
-        Self::array_of(common, coerced)
-    }
-
-    /// The array of elements already of the type `common`.
+    /// The array of elements already of the type `common`; of arrays, an array of the
+    /// same type (card C-2y, D-5).
     fn array_of(common: PgType, coerced: Vec<Expr>) -> Result<Expr, BindError> {
-        let array = types::array_of(common.oid)
-            .ok_or_else(|| not_supported(format!("{}[]", types::format_type(common))))?;
+        let array = if types::is_array(common.oid) {
+            common.oid
+        } else {
+            types::array_of(common.oid)
+                .ok_or_else(|| not_supported(format!("{}[]", types::format_type(common))))?
+        };
         // The typmod is read off the elements as coerced: PG17's `exprTypmod` reads
         // the `ArrayExpr`'s elements, which are the coerced ones (card C-2e, D-2).
         let typmod = coerced.first().map_or(-1, |first| {

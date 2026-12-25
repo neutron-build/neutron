@@ -4176,7 +4176,7 @@ fn t_priv_check() {
             )
         },
         // Three lists of §5.2's hash bullet that 17.11 denies `hashint4`: an
-        // array of arrays is outside the slice (§3.1's message), and `||` and
+        // array of arrays, denied here too (card C-2y, D-5); `||` and
         // `=` over arrays are polymorphic and dropped (§8 O-3).
         Case {
             before: HASHINT4_REVOKED,
@@ -4184,10 +4184,7 @@ fn t_priv_check() {
                 "T-7 i = ANY (ARRAY[ARRAY[…]]) (T23: 17.11 denies hashint4)",
                 "r2",
                 "SELECT 1 FROM tv WHERE i = ANY (ARRAY[ARRAY[1, 2, 3], ARRAY[4, 5, 6], ARRAY[7, 8, 9]])",
-                Outcome::BindError {
-                    code: "0A000",
-                    message: "not supported yet: integer[][]",
-                },
+                denied("function", "hashint4"),
             )
         },
         Case {

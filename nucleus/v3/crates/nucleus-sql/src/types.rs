@@ -427,8 +427,6 @@ fn typmod_suffix(oid: u32, typmod: i32) -> String {
             let scale = (typmod - VARHDRSZ) & 0xFFFF;
             if precision == 0 {
                 String::new()
-            } else if scale == 0 {
-                format!("({precision})")
             } else {
                 let scale = if scale >= 0x8000 {
                     scale - 0x10000
