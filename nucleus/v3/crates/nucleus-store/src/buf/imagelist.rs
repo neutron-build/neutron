@@ -1460,17 +1460,17 @@ impl<P: Primitives> ListProbe<'_, P> {
 /// Its `Drop` leaves the register on every path: a success, an error that
 /// marked the store, or an unwinding. An error of the leaving is raised
 /// (XX000), never returned: a frame that was not registered is an engine
-/// invariant violation.
-pub(crate) struct InFlight<'a, P: Primitives> {
-    /// The list.
+/// invariant violation. So the broadcast is made here (card A-4c-F1).
+pub(crate) struct InFlight<'a, H: File, P: Primitives> {
+    /// The pool, whose mark the list's refusals are raised through.
+    pool: &'a Pool<H, P>,
+    /// The pool's list.
     list: &'a ImageList<P>,
-    /// The pool's mark, which the list's refusals are raised through.
-    poison: &'a Poison<P>,
     /// The frame whose write is in flight.
     frame: FrameId,
 }
 
-impl<'a, P: Primitives> InFlight<'a, P> {
+impl<'a, H: File, P: Primitives> InFlight<'a, H, P> {
     /// Enter `f` in the register and hold its entry (card A-3c-C-B): the
     /// list's `register`, with the mark checked before and under the mutex.
     ///
@@ -1479,22 +1479,25 @@ impl<'a, P: Primitives> InFlight<'a, P> {
     /// As the list's `register`: [`StoreError::Internal`], raised, if every
     /// entry is taken; [`StoreError::Stopped`] once a failure was marked.
     pub(crate) fn register(
+        pool: &'a Pool<H, P>,
         list: &'a ImageList<P>,
-        poison: &'a Poison<P>,
         f: FrameId,
-    ) -> Result<InFlight<'a, P>, StoreError> {
-        list.register(poison, f)?;
+    ) -> Result<InFlight<'a, H, P>, StoreError> {
+        list.register(&pool.poison, f)?;
         Ok(InFlight {
+            pool,
             list,
-            poison,
             frame: f,
         })
     }
 }
 
-impl<P: Primitives> Drop for InFlight<'_, P> {
+impl<H: File, P: Primitives> Drop for InFlight<'_, H, P> {
     /// Leave the register, as a release: with no check of the mark.
     fn drop(&mut self) {
-        let _ = self.list.deregister_release(self.poison, self.frame);
+        let left = self.list.deregister_release(&self.pool.poison, self.frame);
+        if left.is_err() {
+            self.pool.broadcast();
+        }
     }
 }

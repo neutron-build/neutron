@@ -112,7 +112,7 @@ struct MapLeafStep<'o, H: File, P: Primitives> {
     /// The MapLeaf the step made, born under its creator's latch.
     created: Option<CreatedPage<'o, H, P>>,
     /// The MapInner that holds the MapLeaf's ref, latched (§5.6 "Restart").
-    parent: Option<LeafParent<P>>,
+    parent: Option<LeafParent<'o, H, P>>,
     /// The frame obtained first, holding no latch (§5.6 "Restart").
     reserved: Option<FrameReservation<'o, H, P>>,
     /// The step's own gate.

@@ -453,9 +453,13 @@ struct DetachOnDrop<'p, H: File, P: Primitives> {
 }
 
 impl<H: File, P: Primitives> Drop for DetachOnDrop<'_, H, P> {
-    /// `Detached`, out of the copies' list and the index.
+    /// `Detached`, out of the copies' list and the index. An error was raised
+    /// and goes no further, so the broadcast is made here (card A-4c-F1): the
+    /// frame's latch is still held, and a broadcast takes no latch.
     fn drop(&mut self) {
-        let _ = self.pool.reserve_detach(self.index);
+        if self.pool.reserve_detach(self.index).is_err() {
+            self.pool.broadcast();
+        }
     }
 }
 
@@ -470,14 +474,17 @@ struct FreeOnDrop<'p, H: File, P: Primitives> {
 }
 
 impl<H: File, P: Primitives> Drop for FreeOnDrop<'_, H, P> {
-    /// `ReserveUnlatched`, then `Free`.
+    /// `ReserveUnlatched`, then `Free`; the broadcast after an error, as
+    /// [`DetachOnDrop`]'s.
     fn drop(&mut self) {
         self.pool.fire_wb(
             HookPoint::ReserveUnlatched,
             NO_KEY,
             self.pool.reserve_id(self.index),
         );
-        let _ = self.pool.reserve_free(self.index);
+        if self.pool.reserve_free(self.index).is_err() {
+            self.pool.broadcast();
+        }
     }
 }
 
@@ -694,14 +701,32 @@ impl<H: File, P: Primitives> Pool<H, P> {
     /// frame's return, made once its latch is released. A slot that is not
     /// `Detached` is an engine invariant violation, raised (XX000).
     pub(crate) fn reserve_free(&self, index: u32) -> Result<(), StoreError> {
+        let raise = |e: StoreError| self.raise(e, Context::Operation);
         let mut s = self.reserve_lock()?;
-        if !matches!(s.slot(index)?.state, SlotState::Detached) {
-            return Err(self.raise(
-                ReserveState::broken("a slot made free that is not Detached"),
-                Context::Operation,
-            ));
+        if !matches!(s.slot(index).map_err(raise)?.state, SlotState::Detached) {
+            return Err(raise(ReserveState::broken(
+                "a slot made free that is not Detached",
+            )));
         }
-        s.slot_mut(index)?.state = SlotState::Free;
+        s.slot_mut(index).map_err(raise)?.state = SlotState::Free;
+        Ok(())
+    }
+
+    /// Set slot `index`'s state to `Detached` or `Free`, whatever it was: fault
+    /// injection for a state no caller can reach (card A-4c-F1; test
+    /// `drop_marks_reach`; `test-hooks` only).
+    ///
+    /// # Errors
+    /// [`StoreError::Internal`], raised, if there is no such slot.
+    #[cfg(feature = "test-hooks")]
+    pub fn force_reserve_slot(&self, index: u32, detached: bool) -> Result<(), StoreError> {
+        let mut s = self.reserve_lock()?;
+        let slot = s.slot_mut(index).map_err(|e| self.raise_own(e))?;
+        slot.state = if detached {
+            SlotState::Detached
+        } else {
+            SlotState::Free
+        };
         Ok(())
     }
 
@@ -978,7 +1003,7 @@ impl<H: File, P: Primitives> Pool<H, P> {
         let raise = |e: StoreError| self.raise(e, Context::Operation);
         // K7.
         let list = &self.writeback()?.list;
-        let flight = InFlight::register(list, &self.poison, f)?;
+        let flight = InFlight::register(self, list, f)?;
         // K8.
         let id = page.header_id().map_err(raise)?;
         let h = page::read_header(&held.bytes).map_err(|err| {

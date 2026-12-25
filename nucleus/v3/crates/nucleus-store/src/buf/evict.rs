@@ -298,7 +298,7 @@ impl<H: File, P: Primitives> Pool<H, P> {
                          (S-STORE §5.2, §13 step 2)"
                     ))));
                 }
-                Some(InFlight::register(list, &self.poison, f)?)
+                Some(InFlight::register(self, list, f)?)
             }
         } else {
             None

@@ -414,25 +414,26 @@ pub struct MapShape {
 
 /// The level-1 MapInner that holds a MapLeaf's ref, latched (card A-3c,
 /// Work 3.8): the form §5.6's restart latches before it creates a MapLeaf.
-/// The holder owns the MapInner's body, so the latch needs no lifetime;
-/// dropping the guard gives the body back, which releases the latch. Hold no
+/// The holder owns the MapInner's body; dropping the guard gives the body
+/// back, which releases the latch. It borrows the pool for the broadcast its
+/// `Drop` may owe (card A-4c-F1). Hold no
 /// other map latch with it, and release it before any load or wait (§5.3,
 /// §5.4).
-pub struct LeafParent<P: Primitives = StdPrimitives> {
-    /// The cell the body goes back to; declared first, so it drops last.
+pub struct LeafParent<'p, H: File, P: Primitives = StdPrimitives> {
+    /// The pool whose map this is.
+    pool: &'p Pool<H, P>,
+    /// The cell the body goes back to, in `drop`.
     cell: Arc<BodyCell<P>>,
     /// The MapInner's body, held for the latch's life.
     body: InnerBody,
     level: u8,
     index: u64,
     j: usize,
-    /// The pool's probe and the MapLeaf the latch acts for (card A-4c): the
-    /// guard holds no pool, so it carries what it reports its release to.
-    #[cfg(feature = "test-hooks")]
-    probe: Option<(super::pool::Hook, PageKey)>,
+    /// The MapLeaf the latch acts for, which its reports name (card A-4c).
+    leaf: PageKey,
 }
 
-impl<P: Primitives> LeafParent<P> {
+impl<H: File, P: Primitives> LeafParent<'_, H, P> {
     /// The MapInner's level: 1.
     pub fn level(&self) -> u8 {
         self.level
@@ -450,37 +451,33 @@ impl<P: Primitives> LeafParent<P> {
     }
 }
 
-impl<P: Primitives> Drop for LeafParent<P> {
+impl<H: File, P: Primitives> Drop for LeafParent<'_, H, P> {
     /// Release the latch: the body returns to its cell, waking a waiter. On
     /// a mutex a panic poisoned it cannot, and the body is lost with the
     /// store (S-STORE §9.2). Never panics.
     ///
-    /// Card A-3c-B: a `LeafParent` holds no pool, so it marks through its
-    /// cell's [`Poison`] and leaves the broadcast to the operation that
-    /// holds it, which took the gate before its first latch (§5.6), so its
-    /// [`GateHold`](super::GateHold) drops after this, and which ends with
-    /// `fail_stop` once its next call is refused. A thread that is panicking
-    /// makes the mark before this release (Work 7); a give-back that fails,
-    /// the mutex a panic poisoned or a body already there, makes it too
-    /// (Work 3.8).
+    /// Card A-3c-B: a thread that is panicking makes the mark before this
+    /// release (Work 7); a give-back that fails, the mutex a panic poisoned or
+    /// a body already there, makes it too (Work 3.8). Card A-4c-F1: either is
+    /// followed by a broadcast, once the cell's mutex is free, since this
+    /// answers no error another could broadcast for.
     fn drop(&mut self) {
         let panicking = poison::thread_panicking();
         if panicking {
-            self.cell.poison.mark(ENGINE_INVARIANT);
+            self.pool.poison.mark(ENGINE_INVARIANT);
         }
         let body = core::mem::replace(&mut self.body, InnerBody::empty());
-        if self.cell.give_back(body).is_err() {
-            self.cell.poison.mark(ENGINE_INVARIANT);
-        }
-        // Card A-4c: the release, to the probe the grant was reported to.
-        #[cfg(feature = "test-hooks")]
-        if let Some((probe, leaf)) = self.probe.take() {
-            probe(HookPoint::MapUnlatched, leaf, NO_FRAME);
+        // Its error was raised where it was found, under the cell's mutex.
+        let failed = self.cell.give_back(body).is_err();
+        self.pool
+            .probe(HookPoint::MapUnlatched, self.leaf, NO_FRAME);
+        if panicking || failed {
+            self.pool.broadcast();
         }
     }
 }
 
-impl<P: Primitives> core::fmt::Debug for LeafParent<P> {
+impl<H: File, P: Primitives> core::fmt::Debug for LeafParent<'_, H, P> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("LeafParent")
             .field("level", &self.level)
@@ -911,7 +908,7 @@ impl<H: File, P: Primitives> Pool<H, P> {
     /// [`StoreError::Invalid`] on a pool without write-back or for a missing
     /// path; [`StoreError::Poisoned`] if a mutex was poisoned; each raised;
     /// [`StoreError::Stopped`] once a failure was marked.
-    pub fn latch_leaf_parent(&self, leaf: u64) -> Result<LeafParent<P>, StoreError> {
+    pub fn latch_leaf_parent(&self, leaf: u64) -> Result<LeafParent<'_, H, P>, StoreError> {
         // Work 5: before.
         self.poison.check()?;
         let cmap = self.cmap()?;
@@ -929,14 +926,32 @@ impl<H: File, P: Primitives> Pool<H, P> {
         let body = node.cell.take_then(key, before_wait, &parked)?;
         parked(HookPoint::MapLatched, key);
         Ok(LeafParent {
+            pool: self,
             cell: Arc::clone(&node.cell),
             body,
             level: node.level,
             index: node.index,
             j,
-            #[cfg(feature = "test-hooks")]
-            probe: self.probe_installed().map(|probe| (probe, key)),
+            leaf: key,
         })
+    }
+
+    /// Put an empty body into the cell of MapLeaf `leaf`'s MapInner while a
+    /// [`LeafParent`] holds its own: fault injection for a give-back that
+    /// finds a body there, which no caller can reach (card A-4c-F1; test
+    /// `drop_marks_reach`; `test-hooks` only).
+    ///
+    /// # Errors
+    /// As [`Pool::latch_leaf_parent`]'s before its latch.
+    #[cfg(feature = "test-hooks")]
+    pub fn fill_map_latch_for_tests(&self, leaf: u64) -> Result<(), StoreError> {
+        let parked = |point: HookPoint, at: PageKey| self.map_seam(point, at);
+        let node = self.cmap()?.leaf_parent(leaf, &parked, true)?;
+        if let Some(node) = node {
+            let slot = node.cell.slot.lock().map_err(|_| poisoned("map latch"));
+            self.own(slot)?.body = Some(InnerBody::empty());
+        }
+        Ok(())
     }
 
     /// Work 3.7, growth (S-STORE §4.1 "Growth", I-MAP-GROW): grow the map

@@ -74,11 +74,11 @@ use crate::sync::Primitives;
 /// guard and pin of the read is dropped, so an XX000, which the lower layer
 /// marked already, and a `Stopped` are followed by the broadcast now, after
 /// the release (§9.2 item 4: "the poisoner releases every latch, pin, the gate
-/// ... and **then** broadcasts"). Nothing is raised: a client read's `Corrupt`,
-/// `Env` and `HeightBound` mark nothing.
+/// ... and **then** broadcasts"), as [`Pool::wake_after`] says. Nothing is
+/// raised: a client read's `Corrupt`, `Env` and `HeightBound` mark nothing.
 pub(crate) fn read_error<H: File, P: Primitives>(pool: &Pool<H, P>, e: StoreError) -> StoreError {
     if matches!(e, StoreError::Stopped(_)) || e.sqlstate() == ENGINE_INVARIANT {
-        pool.broadcast();
+        pool.wake_after(&e);
     }
     e
 }

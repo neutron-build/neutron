@@ -365,9 +365,17 @@ impl<H: File, P: Primitives> Pool<H, P> {
     ///
     /// # Errors
     /// [`StoreError::Invalid`] on a pool without write-back;
-    /// [`StoreError::Poisoned`] if the buffers' mutex was poisoned; both raised.
+    /// [`StoreError::Poisoned`] if the buffers' mutex was poisoned; both raised,
+    /// and broadcast before this returns (card A-4c-F1).
     #[cfg(feature = "test-hooks")]
     pub fn image_slot(&self, slot: u64) -> Result<Option<ImageSlot>, StoreError> {
+        let out = self.image_slot_inner(slot);
+        self.after_nothing(&Hold::nothing(), out)
+    }
+
+    /// [`Pool::image_slot`]'s body.
+    #[cfg(feature = "test-hooks")]
+    fn image_slot_inner(&self, slot: u64) -> Result<Option<ImageSlot>, StoreError> {
         let wb = self.step(self.writeback())?;
         let held = wb
             .map_buf
