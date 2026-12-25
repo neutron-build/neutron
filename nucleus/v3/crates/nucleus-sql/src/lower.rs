@@ -47,9 +47,9 @@ enum Do<'e> {
     Output,
     /// A call with the values of these expressions, and its result.
     Call(CatalogId, &'e [Expr], Type),
-    /// The same of a length coercion, which takes the modifier and, some of them, whether the
-    /// cast is explicit as well.
-    Coerce(CatalogId, &'e [Expr], [i32; 2], Type),
+    /// The same of a length coercion, which takes the modifier, an int4, and, some of them,
+    /// whether the cast is explicit, a bool, as well.
+    Coerce(CatalogId, &'e [Expr], (i32, bool), Type),
     /// The type's input function, of the last value.
     Read(CatalogId, Type),
     Not,
@@ -122,6 +122,7 @@ fn unsupported(what: &str) -> ExecError {
 }
 
 const BOOL: Type = Type::of(16);
+const INT4: Type = Type::of(23);
 const TEXT: Type = Type::of(25);
 
 /// The type of an expression's values. An `unknown` literal that nothing gave a type is text
@@ -252,7 +253,7 @@ impl<'e> Walk<'_, 'e> {
                 }
             }
             Head::LengthCoercion { function, explicit } => {
-                let with = [expr.ty().typmod, i32::from(*explicit)];
+                let with = (expr.ty().typmod, *explicit);
                 let call = Do::Coerce(function.id, expr.args(), with, result(expr)?);
                 self.arguments(expr, held, [call]);
             }
@@ -348,15 +349,17 @@ impl<'e> Walk<'_, 'e> {
                 let types: Vec<Type> = args.iter().map(typed).collect();
                 self.builder.call(self.function(id)?, &types, result);
             }
-            Do::Coerce(id, args, with, result) => {
+            Do::Coerce(id, args, (typmod, explicit), result) => {
                 let function = self.function(id)?;
                 let mut types: Vec<Type> = args.iter().map(typed).collect();
-                for value in with {
+                let mut modifier = Vector::new(Kind::Int4, 1, self.input.account)?;
+                modifier.cells_mut::<i32>()?[0] = typmod;
+                let mut flag = Vector::new(Kind::Bool, 1, self.input.account)?;
+                flag.cells_mut::<bool>()?[0] = explicit;
+                for (cell, ty) in [(modifier, INT4), (flag, BOOL)] {
                     if types.len() < function.args {
-                        let mut cell = Vector::new(Kind::Int4, 1, self.input.account)?;
-                        cell.cells_mut::<i32>()?[0] = value;
                         self.builder.constant(Arc::new(cell.into_constant()?));
-                        types.push(if types.len() == 1 { Type::of(23) } else { BOOL });
+                        types.push(ty);
                     }
                 }
                 self.builder.call(function, &types, result);

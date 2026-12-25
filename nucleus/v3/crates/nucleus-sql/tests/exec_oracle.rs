@@ -18,9 +18,10 @@ use nucleus_exec::memory::Account;
 use nucleus_exec::pipeline::{Given, Operator, Pipeline};
 use nucleus_exec::program::Program;
 use nucleus_exec::scan::{Source, Storage};
-use nucleus_exec::{Batch, Context, ExecError, Kind};
+use nucleus_exec::vector::Num;
+use nucleus_exec::{Batch, Context, ExecError, Form, Kind};
 use nucleus_exec_testkit::table::{Limit, MemStorage, Table, drain};
-use nucleus_exec_testkit::values::{Value, context, text};
+use nucleus_exec_testkit::values::{self, Value, context, text, vector};
 use nucleus_sql::lower::{Lowering, lower};
 use nucleus_sql::{BoundQuery, BoundSelect, BoundStatement, Expr, Head, RteKind, SetExpr};
 use support::MemCatalog;
@@ -409,4 +410,97 @@ fn a_constant_is_read_by_its_types_input_function() {
     );
     drop((plan, cx));
     assert_eq!(account.used(), 0);
+}
+
+thread_local!(static COERCED: RefCell<Vec<Coerced>> = const { RefCell::new(Vec::new()) });
+
+/// What a call of a length coercion got: the types and forms, the modifier and the flag.
+#[derive(Debug, PartialEq)]
+struct Coerced {
+    types: Vec<u32>,
+    forms: Vec<Form>,
+    typmod: i32,
+    explicit: Option<bool>,
+}
+
+/// Read as a kernel reads them: each argument as a cell of the type it is called with.
+fn coerced(call: &mut Call<'_>) -> Result<(), Stop> {
+    let got = Coerced {
+        types: call.types.iter().map(|ty| ty.oid).collect(),
+        forms: call.args.iter().map(|arg| arg.form()).collect(),
+        typmod: call.args[1].cells::<i32>()?[0],
+        explicit: match call.args.get(2) {
+            Some(flag) => Some(flag.cells::<bool>()?[0]),
+            None => None,
+        },
+    };
+    COERCED.with_borrow_mut(|all| all.push(got));
+    for row in call.rows.iter().map(|row| usize::from(*row)) {
+        call.out.copy(row, &call.args[0], row)?;
+    }
+    Ok(())
+}
+
+static COERCIONS: [Function; 2] = [
+    Function::strict(669, "varchar", 3, coerced),
+    Function::strict(1703, "numeric", 2, coerced),
+];
+
+/// §3.4: the function of a length coercion gets the value, the modifier as an int4 and, when
+/// it takes a third, the explicit flag as a bool; each cell has the form of its type.
+#[test]
+fn a_length_coercion_hands_over_its_types() {
+    let catalog = catalog();
+    let functions = |oid: u32| COERCIONS.iter().find(|f| f.oid == oid);
+    let varchar = |typmod, explicit| Coerced {
+        types: vec![1043, 23, 16],
+        forms: [Kind::Bytes, Kind::Int4, Kind::Bool]
+            .map(Form::Scalar)
+            .into(),
+        typmod,
+        explicit: Some(explicit),
+    };
+    let numeric = Coerced {
+        types: vec![1700, 23],
+        forms: [Kind::Numeric, Kind::Int4].map(Form::Scalar).into(),
+        typmod: (5 << 16) + 1 + 4,
+        explicit: None,
+    };
+    // `tv` is (v varchar(3), n numeric(5,2), i int4, tx text).
+    for (sql, wanted) in [
+        ("SELECT v::varchar(9) FROM tv", varchar(13, true)),
+        ("SELECT tx::varchar(9) FROM tv", varchar(13, true)),
+        ("SELECT 'abc'::varchar(9) FROM tv", varchar(13, true)),
+        ("INSERT INTO tv(v) SELECT tx FROM tv", varchar(7, false)),
+        ("SELECT n::numeric(5,1) FROM tv", numeric),
+    ] {
+        let bound = support::bind(&catalog, "postgres", support::DEFAULT_PATH, sql).unwrap();
+        let (cx, account) = context(1 << 20, 1);
+        let account: Arc<dyn Account> = account;
+        let select = select(bound.query.as_ref().unwrap());
+        let input = Lowering {
+            catalog: &catalog,
+            column: &|_, attno| Some(usize::from(attno) - 1),
+            functions: &functions,
+            account: &account,
+        };
+        let program = lower(input, &[], &[&select.select_list[0].expr]).unwrap();
+        let row = [
+            (Kind::Bytes, Value::Text("ab")),
+            (
+                Kind::Numeric,
+                Value::Num(Num::Small {
+                    digits: 1,
+                    scale: 0,
+                }),
+            ),
+            (Kind::Int4, Value::Int(1)),
+            (Kind::Bytes, Value::Text("ab")),
+        ];
+        let row = row.map(|(kind, value)| Arc::new(vector(kind, &[value], &account).unwrap()));
+        let batch = values::batch(row.into(), None).unwrap();
+        let done = Evaluator::new().run(&program, &batch, &cx).unwrap();
+        assert!(done.fault.is_none(), "{sql}");
+        assert_eq!(COERCED.take(), [wanted], "{sql}");
+    }
 }
