@@ -28,20 +28,17 @@
 //!   changes no record's meaning". Test `image_list_rules`; mutant
 //!   MAP-KEY-AS-LPID (this card's evidence for S-STORE's MAP-POSITION-AS-LPID,
 //!   judged at A-3c-C-D).
-//! - **One record per LPID page, at most two per map page, at most `F`**
-//!   (§13 step 2: the data phase writes no page "the image-record list holds
-//!   no earlier record for"; §5.7: "≤ F records, one per page whose epoch-`k`
-//!   content was dirty at the flip"): `append` refuses, as an engine
-//!   invariant violation, a second record for an `Lpid` key and an `F + 1`st
-//!   record; the vector's capacity is `F` and nothing grows it. A map page's
-//!   records are at most two (card A-3c-C-C, Work 6's M5; S-OMICRON's T-5):
-//!   a §5.2 previous-epoch write's, which [`ImageList::append_pending`]
-//!   marks pending until E6 sets the ref, and a claimed copy's, which arises
-//!   when the MapLeaf is reloaded after that write and first-touched, since
-//!   §5.6 copies a MapLeaf "whether or not its frame is dirty and whatever
-//!   slot it was loaded from"; a third is refused. Tests `image_list_rules`,
-//!   `map_frees_rewritten_list_slot` (its two-record case);
-//!   mutants LIST-DUPLICATE-ALLOWED, LIST-OVERFLOW-ALLOWED, LIST-ALLOC-LAZY.
+//! - **One record per page, so at most `F`** (§5.7; card A-7b-F1): a record is
+//!   made only of a page that was dirty at the flip, by its frame's write or by
+//!   its one epoch copy's, and after either the page is clean or of epoch
+//!   `k + 1`, so it gives no second. Each such page had a frame of its own at
+//!   the flip. `append` refuses, as an engine invariant violation, a second
+//!   record for a key and an `F + 1`st record; the vector's capacity is `F` and
+//!   nothing grows it. A clean MapLeaf's first change makes no copy
+//!   ([`Pool::needs_copy`]): it would make a record for each MapLeaf that
+//!   passes through the pool during a checkpoint. Tests `image_list_rules`,
+//!   `clean_mapleafs_past_f`; mutants LIST-DUPLICATE-ALLOWED,
+//!   LIST-OVERFLOW-ALLOWED, LIST-ALLOC-LAZY, COPY-CLEAN-MAPLEAF.
 //! - **Reserved at open** (§5.7: "reserved at open (R-1), so a checkpoint
 //!   allocates none of it"): the list's arrays are made by the write-back
 //!   constructors through the allocation seam (`alloc`) and the list
@@ -391,8 +388,8 @@ impl State {
     }
 
     /// The position of the list's record for `key` if it holds one: the one
-    /// appended first, the lowest position, whether the key has one record
-    /// or two (a map page's), so that a read before [`Self::sort`] and the
+    /// appended first, the lowest position, though a key has one record at
+    /// most (card A-7b-F1), so that a read before [`Self::sort`] and the
     /// sorted prefix's binary search after it answer the same record.
     fn find(&self, key: ImageKey) -> Result<Option<u32>, StoreError> {
         let mut first = None;
@@ -403,16 +400,6 @@ impl State {
             Ok(())
         })?;
         Ok(first)
-    }
-
-    /// How many records the list holds for `key`.
-    fn count(&self, key: ImageKey) -> Result<u32, StoreError> {
-        let mut n = 0u32;
-        self.walk(key, |_| {
-            n = n.saturating_add(1);
-            Ok(())
-        })?;
-        Ok(n)
     }
 
     /// The leaf-range end of the map page at `(level, index)` (card
@@ -653,9 +640,8 @@ impl<P: Primitives> ImageList<P> {
     ///
     /// [`StoreError::Internal`], raised, if the list is not open, if it
     /// holds `F` records (§5.7: "≤ F records"), if the map phase started
-    /// and `key` is an `Lpid`'s or a map page's it took or built, if it holds a
-    /// record for an `Lpid` key (one record per page, §13 step 2), or if it
-    /// holds two for a map key (the module doc's rule);
+    /// and `key` is an `Lpid`'s or a map page's it took or built, or if it holds
+    /// a record for the key (one record per page, the module doc's rule);
     /// [`StoreError::Stopped`] once a failure was marked.
     pub(crate) fn append(
         &self,
@@ -719,29 +705,11 @@ impl<P: Primitives> ImageList<P> {
                     s.records.len()
                 )));
             }
-            match key {
-                // One record per LPID page (§13 step 2: the data phase writes
-                // no page "the image-record list holds no earlier record
-                // for").
-                ImageKey::Lpid(_) => {
-                    if s.find(key)?.is_some() {
-                        return Err(StoreError::Internal(format!(
-                            "a second record for {key:?} in the image-record list (S-STORE §13 \
-                             step 2: the list holds at most one record per page)"
-                        )));
-                    }
-                }
-                // A map page's: at most two, a §5.2 write's and a claimed
-                // copy's (the module doc's rule; S-OMICRON's T-5).
-                ImageKey::Map { .. } => {
-                    if s.count(key)? >= 2 {
-                        return Err(StoreError::Internal(format!(
-                            "a third record for {key:?} in the image-record list (S-STORE §13 \
-                             step 2, §5.6: a map page has a §5.2 write's record and a claimed \
-                             copy's)"
-                        )));
-                    }
-                }
+            if s.find(key)?.is_some() {
+                return Err(StoreError::Internal(format!(
+                    "a second record for {key:?} in the image-record list (S-STORE §13 \
+                     step 2: the list holds at most one record per page)"
+                )));
             }
             let pos = u32::try_from(s.records.len())
                 .map_err(|_| State::broken("a record position past u32"))?;
@@ -862,9 +830,8 @@ impl<P: Primitives> ImageList<P> {
     }
 
     /// Every record the list holds for MapLeaf `i` (card A-3c-C-C, Work 6's
-    /// M5; "for every record the list holds for the key (there may be two:
-    /// a §5.2 write's and a claimed copy's, T-5)"): each home and whether it
-    /// is pending, written into `out` in the list's order; how many were
+    /// M5; at most one, a §5.2 write's or a claimed copy's: §5.7, card
+    /// A-7b-F1): each home and whether it is pending, written into `out` in the list's order; how many were
     /// written. A report.
     ///
     /// # Errors
@@ -1184,6 +1151,27 @@ impl<P: Primitives> ImageList<P> {
         })
     }
 
+    /// Whether MapLeaf `i`'s superseded home `old` holds its content for the
+    /// image being built (card A-7b-F1; §4.4): the list is open for image
+    /// `k = old.epoch`, the map phase has not taken the MapLeaf, and no record
+    /// holds that content instead. The caller holds the MapInner's latch, under
+    /// which a take from a slot is made. A copy not yet written is not looked
+    /// for: the home is then kept for nothing until the map phase, which reads
+    /// the copy first. A report.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Internal`] of the index, raised; [`StoreError::Poisoned`]
+    /// if the mutex was poisoned, raised.
+    pub(crate) fn keeps(&self, poison: &Poison<P>, i: u64, old: Ref) -> Result<bool, StoreError> {
+        self.under(poison, Entry::Report, |s| {
+            Ok(!old.is_null()
+                && s.image == Some(old.epoch)
+                && !s.taken(i, old.epoch)
+                && s.find(ImageKey::map(0, i))?.is_none())
+        })
+    }
+
     /// Clear the pending mark of every record the list holds for MapLeaf `i`
     /// (card A-3c-C-C, Work 5; S-OMICRON-F1): E6 calls it in the hold of the
     /// MapInner's latch that sets the ref, so the home is the current one,
@@ -1194,8 +1182,8 @@ impl<P: Primitives> ImageList<P> {
     /// [`StoreError::Stopped`] once a failure was marked.
     pub(crate) fn clear_pending(&self, poison: &Poison<P>, i: u64) -> Result<(), StoreError> {
         self.under(poison, Entry::Acquire, |s| {
-            // Two records at most for a map page (the module doc's rule).
-            let mut positions = [0u32; 2];
+            // One record at most for a page (the module doc's rule).
+            let mut positions = [0u32; 1];
             let n = s.positions_of(ImageKey::map(0, i), &mut positions)?;
             for pos in positions.iter().take(n) {
                 if let Some(mark) = s.pending.get_mut(State::at(*pos)?) {
@@ -1405,6 +1393,17 @@ pub struct ListProbe<'p, P: Primitives = StdPrimitives> {
 }
 
 impl<P: Primitives> ListProbe<'_, P> {
+    /// The list's `open_for`, unchanged: a test opens it for image 0, which
+    /// no flip of a pool does, since a pool's epoch starts at 1 (card
+    /// A-7b-F1, S-CHI-F2).
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Internal`], raised, for a list that holds records.
+    pub fn open_for(&self, image: u32) -> Result<(), StoreError> {
+        self.list.open_for(self.poison, image)
+    }
+
     /// The list's `append`, unchanged.
     ///
     /// # Errors

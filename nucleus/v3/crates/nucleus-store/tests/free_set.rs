@@ -13,6 +13,9 @@
 //! Card A-7b-E adds row I-FREE-SAFE's form for the homes (§4.4 "Homes in
 //! doubt", "No current home is freed under its page"): `homes_no_image_took`,
 //! `hot_pages_keep_no_stale_home` and `current_home_kept`.
+//!
+//! Card A-7b-F1 adds the kept homes of the MapLeafs (§4.4 "Kept homes"):
+//! `clean_mapleafs_past_f`, `kept_home_places` and `home_replaced_after_take`.
 
 mod wb_support;
 
@@ -31,7 +34,9 @@ use nucleus_store::meta::Ref;
 use nucleus_store::page::{self, Kind};
 use nucleus_store::poison::Sqlstate;
 use nucleus_store::sync::StdPrimitives;
-use wb_support::ckpt::{EpochOracle, ImageRead, first_touch, s2_check, s2_read_image};
+use wb_support::ckpt::{
+    EpochOracle, ImageRead, first_touch, looks_bounded, s2_check, s2_read_image,
+};
 use wb_support::drive::{evict_if_resident, s1_flip, s3_free, s3_new_page, s3_release};
 use wb_support::fail::{assert_class, assert_stopped};
 use wb_support::file::WbFile;
@@ -224,7 +229,9 @@ impl Rig {
         between(self)?;
         self.pool.step2_data().map_err(said)?;
         between(self)?;
+        self.pool.set_hook(Some(looks_bounded()));
         let root = self.pool.step2_map().map_err(said)?;
+        self.pool.set_hook(None);
         between(self)?;
         Ok(root)
     }
@@ -920,4 +927,158 @@ fn current_home_kept() {
             rig.end(&[(x, 3)]).unwrap();
         }
     }
+}
+
+/// Row I-IMAGE-LIST (§5.7; from A-7b's gate): 40 MapLeafs, all written and out
+/// of the pool, and a pool of 18 frames. While image 1 is pending, a page of
+/// each is changed and evicted with its MapLeaf. Nothing was dirty at the flip,
+/// so the list stays empty; image 1 is exact, and the kept homes are free once
+/// it is built. Mutants COPY-CLEAN-MAPLEAF, KEPT-HOME-FREED, KEPT-HOME-UNREAD,
+/// KEPT-HOME-LOST, KEPT-NOT-CLEARED.
+#[test]
+fn clean_mapleafs_past_f() {
+    let frames = min_f(1);
+    let mut rig = Rig::new(frames, 4, 2000).unwrap();
+    for m in 0..160u8 {
+        let x = rig.make(m).unwrap();
+        rig.evict(x, false).unwrap();
+    }
+    for i in 0..=40 {
+        evict_if_resident(&rig.pool, PageKey::MapLeaf(i)).unwrap();
+    }
+    for round in 0..3u8 {
+        let mut phase = 0;
+        rig.checkpoint(|rig| {
+            phase += 1;
+            for i in 0..40u64 {
+                if phase == 1 {
+                    let x = 4 * i + 1 + u64::from(round);
+                    rig.touch(x, 200 + round)?;
+                    rig.evict(x, true)?;
+                }
+            }
+            let records = rig.pool.image_list_info().map_err(said)?.records;
+            if round == 0 && records != 0 || records > frames {
+                return Err(format!("{records} records in round {round}, phase {phase}"));
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(rig.orphans().unwrap(), Vec::<u64>::new(), "round {round}");
+    }
+    let last: Vec<(u64, u8)> = (0..40).map(|i| (4 * i + 3, 202)).collect();
+    rig.end(&last).unwrap();
+}
+
+/// §4.4 "Kept homes", one MapLeaf, whose home `h` is of epoch 1 at the flip:
+/// 0. its next home comes before the map phase: `h` is kept and read;
+/// 1. two homes come: the second moves nothing, since the first is of epoch 2;
+/// 2. it is changed and stays in its frame: `h` is still its current home;
+/// 3. its next home comes after the map phase: nobody needs `h`;
+/// 4. it was dirty at the flip: its record holds the content, not `h`;
+/// 5. it was dirty at the flip, and its epoch copy is not yet written when its
+///    next home comes: `h` is kept, but the copy is newer and is what the map
+///    phase takes.
+///
+/// Slot `h` is in use while image 1 may need it, and free afterwards.
+/// Mutants KEEPS-LISTED, KEPT-HOME-FREED, KEPT-UNDER-NEWER (case 5, preferred
+/// to the copy).
+#[test]
+fn kept_home_places() {
+    for case in 0..6 {
+        let mut rig = Rig::new(min_f(3), 4, 600).unwrap();
+        // Two more pages, whose homes take the slots that are free below.
+        let x = rig.make(1).unwrap();
+        let y = rig.make(2).unwrap();
+        rig.evict(x, false).unwrap();
+        rig.evict(y, true).unwrap();
+        let h = rig.pool.latch_leaf_parent(0).unwrap().leaf_ref();
+        assert_eq!(h.epoch, 1);
+        if case >= 4 {
+            rig.touch(y, 3).unwrap();
+            rig.evict(y, false).unwrap();
+        }
+        let mut phase = 0;
+        rig.checkpoint(|rig| {
+            phase += 1;
+            let used = rig.pool.slot_use(h.slot).map_err(said)?;
+            match (case, phase) {
+                (0 | 1 | 5, 1) | (3, 3) => {
+                    rig.touch(x, 5)?;
+                    rig.evict(x, true)?;
+                    if case == 1 {
+                        rig.touch(x, 6)?;
+                        rig.evict(x, true)?;
+                    }
+                }
+                (2, 1) => rig.touch(x, 5)?,
+                (4, 1) => rig.evict(y, true)?,
+                _ => {}
+            }
+            let after = rig.pool.slot_use(h.slot).map_err(said)?;
+            // Once the map phase has freed it, its next page may take it.
+            let want = match (case, phase) {
+                (0 | 1 | 3 | 5, 1 | 2) | (2, _) => Some(SlotUse::Used),
+                (3, 3) | (4, 1 | 2) => Some(SlotUse::Free),
+                _ => None,
+            };
+            if want.is_some_and(|want| after != want) {
+                return Err(format!(
+                    "case {case}, phase {phase}: slot {} was {used:?} and is {after:?}",
+                    h.slot
+                ));
+            }
+            Ok(())
+        })
+        .unwrap();
+        for _ in 0..3 {
+            assert_eq!(rig.orphans().unwrap(), Vec::<u64>::new(), "case {case}");
+            rig.checkpoint(|_| Ok(())).unwrap();
+        }
+        let m = [5, 6, 5, 5, 1, 5][case];
+        rig.end(&[(x, m), (y, if case >= 4 { 3 } else { 2 })])
+            .unwrap();
+    }
+}
+
+/// §4.4 "Kept homes": the map phase has taken the MapLeaf and set its image ref,
+/// and writes the MapInner with the list still open, when a write replaces the
+/// home the MapLeaf had at the flip. Nobody needs it: it is free at once. Kept,
+/// it would hold the place that the next image's kept home takes, and its slot
+/// would be lost. Mutant KEEPS-AFTER-TAKE.
+#[test]
+fn home_replaced_after_take() {
+    let (file, pool) = wb_pool::<StdPrimitives>(min_f(3), 4, 600, 1, H_MIN_TEST).unwrap();
+    let pool = Arc::new(pool);
+    let (x, p) = s3_new_page(&pool, 1).unwrap();
+    drop(p);
+    let evict = move |pool: &Pool<WbFile, StdPrimitives>| -> Result<(), StoreError> {
+        evict_if_resident(pool, PageKey::Lpid(x))?;
+        evict_if_resident(pool, PageKey::MapLeaf(0))?;
+        Ok(())
+    };
+    evict(&pool).unwrap();
+    let h = pool.latch_leaf_parent(0).unwrap().leaf_ref();
+    s1_flip(&pool).unwrap();
+    pool.step2_data().unwrap();
+    first_touch(&pool, PageKey::Lpid(x), 2).unwrap();
+    // The map phase's writes: MapLeaf 0, then the MapInner.
+    let (weak, writes) = (Arc::downgrade(&pool), Arc::new(Mutex::new(0)));
+    file.set_on_write(Some(Arc::new(move |_, _| {
+        *lock(&writes) += 1;
+        let second = *lock(&writes) == 2;
+        if let (true, Some(pool)) = (second, weak.upgrade()) {
+            evict(&pool).map_err(said)?;
+        }
+        Ok(())
+    })));
+    let root = pool.step2_map().unwrap();
+    file.set_on_write(None);
+    assert!(file.violations().is_empty(), "{:?}", file.violations());
+    let now = pool.latch_leaf_parent(0).unwrap().leaf_ref();
+    assert_eq!((h.epoch, now.epoch), (1, 2));
+    assert_eq!(pool.slot_use(h.slot).unwrap(), SlotUse::Free);
+    let geom = MapGeometry::with_fanout(PS as usize, 4).unwrap();
+    let image = s2_read_image(&file, root, &geom).unwrap();
+    assert_eq!(image.markers.get(&x), Some(&1));
 }

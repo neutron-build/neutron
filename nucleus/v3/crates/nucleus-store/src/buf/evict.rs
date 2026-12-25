@@ -79,7 +79,9 @@
 //!   the list still names it, read in the same hold that sets the ref and
 //!   clears the pending mark; [`SlotAlloc::supersede_mapleaf`] then frees
 //!   that home iff its epoch is `e` or no list names it, since no image
-//!   names one. What can still fail there is engine damage (a missing
+//!   names one; a home that holds the MapLeaf's content for the image being
+//!   built is kept there for the map phase instead (card A-7b-F1,
+//!   [`super::cmap::InnerBody::kept`]). What can still fail there is engine damage (a missing
 //!   MapInner path, a poisoned mutex), which card A-3c-B makes fail-stop, so
 //!   the half-written state is never used. Tests `mapleaf_home_freed`,
 //!   `listed_home_kept`, `pending_home_kept` (card A-3c-C-C); mutants

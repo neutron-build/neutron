@@ -2912,21 +2912,20 @@ impl<H: File, P: Primitives> Pool<H, P> {
     /// - [`StoreError::Internal`] if it is above `e`: engine damage;
     /// - an LPID page: whether it is dirty, since a dirty page's content is
     ///   at no slot the image map references;
-    /// - a MapLeaf: by §5.6's MapLeaf sentence, which card A-3c-C-C's Work 3
-    ///   builds (A-3c-F2 item 2): "A MapLeaf whose content epoch is `e − 1`
-    ///   is copied at its first mutation in epoch `e`, whether or not its
-    ///   frame is dirty and whatever slot it was loaded from, unless the map
-    ///   phase has taken that content for image `e − 1`". So `true` at
-    ///   content epoch `e − 1` unless the list says taken
+    /// - a MapLeaf: whether it is dirty with content of epoch `e − 1` that the
+    ///   map phase has not taken for image `e − 1`
     ///   ([`super::imagelist::ImageList::taken`]), read under the page's
-    ///   latch, `false` below it. S1's A-3c clause ended at card A-3c-C-C
-    ///   (§15; SF-C10).
+    ///   latch. A clean one needs no copy (card A-7b-F1): its content is at
+    ///   its home, or at the slot the list records for it, and a write that
+    ///   moves the home keeps the old one for the map phase
+    ///   ([`super::cmap::InnerBody::kept`]). So a copy, and with it a claim's
+    ///   record, is only ever of a page that was dirty at the flip, and the
+    ///   image-record list holds at most `F` records (§5.7).
     ///
     /// Tests `taken_rules` (`tests/ck_map.rs`),
     /// `copy_predicate_table` (`tests/ck_unit.rs`), `touch_check_table`
-    /// (`tests/wb_unit.rs`); mutants TAKEN-NEVER,
-    /// TOUCH-CHECK-DIRTY-ONLY, COPY-PREDICATE-CLEAN-LPID, COPY-ALWAYS,
-    /// COPY-SECOND.
+    /// (`tests/wb_unit.rs`); mutants TAKEN-NEVER, COPY-CLEAN-MAPLEAF,
+    /// COPY-PREDICATE-CLEAN-LPID, COPY-ALWAYS, COPY-SECOND.
     ///
     /// # Errors
     ///
@@ -2948,10 +2947,10 @@ impl<H: File, P: Primitives> Pool<H, P> {
         }
         Ok(match g.key() {
             PageKey::Lpid(_) => g.is_dirty(),
-            // §5.6's MapLeaf sentence: copied at `e − 1` unless the map
-            // phase took that content.
+            // A clean one's content is at its home or in the list.
             PageKey::MapLeaf(i) => {
-                e.checked_sub(1) == Some(ce)
+                g.is_dirty()
+                    && e.checked_sub(1) == Some(ce)
                     && !self.writeback()?.list.taken(&self.poison, i, ce)?
             }
         })

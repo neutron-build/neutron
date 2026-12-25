@@ -67,17 +67,16 @@
 //!   page's id (card A-2's `position_id`).
 //! - **Writes are copy-on-write** (§4.1: "Map pages are mutated through
 //!   `write_guard` like every other page"; card A-7a): a MapLeaf's entries
-//!   are mutated through [`Pool::write_guard`] (§4.1; §5.6 "When it copies":
-//!   "A MapLeaf whose content epoch is `e − 1` is copied at its first
-//!   mutation in epoch `e`, whether or not its frame is dirty and whatever
-//!   slot it was loaded from, unless the map phase has taken that content for
-//!   image `e − 1`", the map phase's take read under the MapLeaf's own latch,
-//!   [`ImageList::taken`]): a MapLeaf at content epoch `e − 1` whose content
-//!   the map phase has not taken is copied at its first mutation in `e`,
-//!   whether or not its frame is dirty; a MapInner is never copied ("It never
+//!   are mutated through [`Pool::write_guard`] (§4.1; §5.6 "When it
+//!   copies"): a dirty MapLeaf at content epoch `e − 1` whose content the map
+//!   phase has not taken, read under the MapLeaf's own latch
+//!   ([`ImageList::taken`]), is copied at its first mutation in `e`; a clean
+//!   one is not, since its home holds the content and
+//!   [`CurrentMap::set_mapleaf_ref`] keeps that home for the map phase (card
+//!   A-7b-F1, [`InnerBody::kept`]); a MapInner is never copied ("It never
 //!   copies a MapInner"), so its refs and children are set with no check.
 //!   Test `touch_check_table` (`tests/wb_unit.rs`); mutants
-//!   WRITE-GUARD-SKIP-MAP, TAKEN-NEVER, TOUCH-CHECK-DIRTY-ONLY (through
+//!   WRITE-GUARD-SKIP-MAP, TAKEN-NEVER, COPY-CLEAN-MAPLEAF (through
 //!   `write_guard`'s W2).
 //! - **A load reads the map holding no map latch while it pins or waits**
 //!   (§5.4: "No thread waits for a load while it holds a map latch"; §4.2).
@@ -87,7 +86,7 @@
 //! `touch_check_table` (`tests/wb_unit.rs`); mutants
 //! MAPINNER-CREATE-UNCONDITIONAL, LEVEL-GROW-UNCONDITIONAL,
 //! WB-GROW-INDEX-FROM-ROOT, WRITE-GUARD-SKIP-MAP, TAKEN-NEVER,
-//! TOUCH-CHECK-DIRTY-ONLY.
+//! COPY-CLEAN-MAPLEAF.
 //!
 //! Card A-3c-B (fail-stop, S-STORE §9.2): the map and every cell share the
 //! pool's poison mark. A map latch's wait has the mark in its predicate,
@@ -142,6 +141,16 @@ pub(crate) struct InnerBody {
     /// MapInner's making and set only by the map phase and the open; empty at
     /// level ≥ 2, where `refs` carries the children's image refs.
     pub(crate) image_refs: Box<[Ref]>,
+    /// At level 1, the kept homes of the MapLeafs it covers, one per slot
+    /// (card A-7b-F1; §4.1, §4.4; R-1-memory §5.2); empty at level ≥ 2. While
+    /// image `k` is being built, a MapLeaf's home of epoch `k` that a write of
+    /// its frame has replaced since the flip: it holds the epoch-`k` content
+    /// that no copy was made of. E6 sets it ([`CurrentMap::set_mapleaf_ref`]),
+    /// M4 reads the MapLeaf from it, and M5 frees its slot and clears it, so
+    /// each is null while no checkpoint runs. A place per MapLeaf, since more
+    /// MapLeafs than the pool has frames can pass through it during one
+    /// checkpoint.
+    pub(crate) kept: Box<[Ref]>,
     /// The children MapInners, set from each one's making; at level 1, all
     /// `None`.
     pub(crate) children: Box<[Option<InnerId>]>,
@@ -154,6 +163,7 @@ impl InnerBody {
         InnerBody {
             refs: Vec::new().into_boxed_slice(),
             image_refs: Vec::new().into_boxed_slice(),
+            kept: Vec::new().into_boxed_slice(),
             children: Vec::new().into_boxed_slice(),
         }
     }
@@ -598,7 +608,11 @@ impl<P: Primitives> CurrentMap<P> {
         refs.try_reserve_exact(f).map_err(|e| oom("refs", e))?;
         refs.resize(f, Ref::NULL);
         let mut image_refs = Vec::new();
+        let mut kept = Vec::new();
         if level == 1 {
+            kept.try_reserve_exact(f)
+                .map_err(|e| oom("kept homes", e))?;
+            kept.resize(f, Ref::NULL);
             image_refs
                 .try_reserve_exact(f)
                 .map_err(|e| oom("image refs", e))?;
@@ -619,6 +633,7 @@ impl<P: Primitives> CurrentMap<P> {
                 InnerBody {
                     refs,
                     image_refs: image_refs.into_boxed_slice(),
+                    kept: kept.into_boxed_slice(),
                     children,
                 },
                 poison,
@@ -755,7 +770,17 @@ impl<P: Primitives> CurrentMap<P> {
     /// MapLeaf ([`ImageList::clear_pending`]: the home a §5.2 write made and
     /// whose ref it had yet to set is now the current home, which §4.4 item
     /// 3 counts with the current map). The caller frees the old home by
-    /// [`SlotAlloc::supersede_mapleaf`]`(old, e, listed)`. `latching` is
+    /// [`SlotAlloc::supersede_mapleaf`]`(old, e, listed)`.
+    ///
+    /// Card A-7b-F1: in the same hold, if the superseded home holds the
+    /// MapLeaf's content for the image being built ([`ImageList::keeps`]), it
+    /// is put in [`InnerBody::kept`], and the answer is `true` as for a listed
+    /// one: the map phase frees both. A place that already holds a kept home,
+    /// of whatever epoch, is an engine invariant violation (§4.4; S-CHI-F2):
+    /// written over, that home's slot would be lost. The question is whether
+    /// the place is null, not its epoch, which a null ref has too: 0, that of
+    /// image 0's homes. Tests `kept_place_taken`, `kept_home_of_epoch_zero`;
+    /// mutants KEPT-WRITES-OVER, KEPT-EPOCH-COMPARED. `latching` is
     /// called once, after the MapInner is found and before its latch is
     /// taken (card A-3c-C-G: E6's `MapLeafRefLatching`).
     pub(crate) fn set_mapleaf_ref(
@@ -792,8 +817,23 @@ impl<P: Primitives> CurrentMap<P> {
                 .ok_or_else(|| StoreError::Invalid("a map ref past the fanout".into()))?;
             *place = r;
             let listed = list.names(poison, i, old.slot)?;
+            let keep = list.keeps(poison, i, old)?;
+            if keep {
+                let kept = body
+                    .kept
+                    .get_mut(j)
+                    .ok_or_else(|| StoreError::Invalid("a kept home past the fanout".into()))?;
+                // One MapLeaf has one home of the image's epoch at the flip,
+                // and M5 cleared the place for the image before.
+                if !kept.is_null() {
+                    return Err(StoreError::Internal(format!(
+                        "MapLeaf {i} has a second kept home: {kept:?} and {old:?} (S-STORE §4.4)"
+                    )));
+                }
+                *kept = old;
+            }
             list.clear_pending(poison, i)?;
-            Ok((old, listed))
+            Ok((old, listed || keep))
         })
     }
 }
