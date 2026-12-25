@@ -205,14 +205,15 @@ fn chain_reinsert_is_refused() {
     build_meets_a_live_page().unwrap();
 }
 
-/// The pages let go, each with the store's mark at that moment.
-type Released = Arc<Mutex<Vec<(PageKey, Option<Sqlstate>)>>>;
+/// The pages let go, each with the store's mark and the pool's reserved
+/// frames at that moment.
+type Released = Arc<Mutex<Vec<(PageKey, Option<Sqlstate>, Option<u32>)>>>;
 
 /// §5.4 "The load", §9.2: the bitmap calls the LPID of a live page free, the
 /// second a chain takes. Another thread's latch on that page (here this
 /// thread's own, which a request would wait for) is not asked for, and the
 /// mark comes before the build's first release after it met the page, and
-/// before the leaf's.
+/// before the leaf's. The frame the page was to have goes back after both.
 fn build_meets_a_live_page() -> Result<(), StoreError> {
     let w = wb(FANOUT)?;
     let tree = BTree::create(&w.1)?;
@@ -228,12 +229,16 @@ fn build_meets_a_live_page() -> Result<(), StoreError> {
     let met = AtomicBool::new(false);
     let released: Released = Arc::default();
     let (sink, poison) = (released.clone(), Arc::clone(w.1.poison()));
+    // The epoch-copy reserve's frames count as reserved too.
+    let stock = w.1.stats()?.reserved;
+    let peek = Arc::clone(&w.1);
     w.1.set_hook(Some(Arc::new(move |point, key, _frame| {
         if point == HookPoint::Pinned && key == PageKey::Lpid(x) {
             met.store(true, Relaxed);
         }
         if point == HookPoint::Unpinned && met.load(Relaxed) {
-            lock(&sink).push((key, poison.class()));
+            let reserved = peek.stats().ok().map(|s| s.reserved);
+            lock(&sink).push((key, poison.class(), reserved));
         }
     })));
     let out = tree.insert(&ek(1, 9), &live(&bytes(9000, 1))?, 0);
@@ -243,14 +248,19 @@ fn build_meets_a_live_page() -> Result<(), StoreError> {
     assert!(matches!(out, Err(StoreError::Corrupt(_))), "{out:?}");
     let released = lock(&released).clone();
     assert!(
-        released.iter().any(|(key, _)| *key == PageKey::Lpid(1)),
+        released.iter().any(|(key, _, _)| *key == PageKey::Lpid(1)),
         "the leaf: {released:?}"
     );
     let marked = Some(Sqlstate::DataCorrupted);
     assert!(
-        released.iter().all(|(_, class)| *class == marked),
+        released.iter().all(|(_, class, _)| *class == marked),
         "{released:?}"
     );
+    assert!(
+        released.iter().all(|(_, _, n)| *n == Some(stock + 1)),
+        "{stock} reserved before: {released:?}"
+    );
+    assert_eq!(w.1.stats()?.reserved, stock);
     Ok(())
 }
 
@@ -288,6 +298,66 @@ fn chain_build_after_flip_images() {
     assert_eq!(s1_flip(&w.1).unwrap(), 3);
     assert!(image(&w, FANOUT).unwrap() == after, "image 2");
     leak_check(&w.1, &[tree.root()]).unwrap();
+}
+
+/// §13 step 2: image `k`'s map phase walks from the root level the flip
+/// recorded. A build after the flip grows the map above it, so no walk of
+/// image 1 reaches the new MapLeafs, and their content must be epoch 2's: one
+/// of an earlier epoch would have an epoch copy installed for image 1 when an
+/// eviction sets an entry, which nobody takes. Image 2 is the tree, with
+/// every page of the chain evicted before checkpoint 1, or only those that
+/// the pool's size has pushed out.
+#[test]
+fn chain_image_after_map_growth() {
+    for all in [true, false] {
+        let w = wb(4).unwrap();
+        let tree = BTree::create(&w.1).unwrap();
+        tree.insert(&ek(1, 9), &live(&bytes(9000, 1)).unwrap(), 0)
+            .unwrap();
+        let was = raw(&w.1, tree.root()).unwrap();
+        assert_eq!(s1_flip(&w.1).unwrap(), 2);
+        let recorded = w.1.map_shape().unwrap().root_level;
+        let d = bytes(80 * 4056, 3);
+        tree.insert(&ek(2, 9), &live(&d).unwrap(), 0).unwrap();
+        assert!(w.1.map_shape().unwrap().root_level > recorded);
+        if all {
+            evict_everything(&w.1).unwrap();
+        }
+        assert!(image(&w, 4).unwrap() == was, "image 1, all: {all}");
+        assert_eq!(s1_flip(&w.1).unwrap(), 3);
+        let img = image(&w, 4).unwrap();
+        assert!(
+            img == raw(&w.1, tree.root()).unwrap(),
+            "image 2, all: {all}"
+        );
+        assert!(data_of(&tree, &ek(2, 9)).unwrap() == d);
+        leak_check(&w.1, &[tree.root()]).unwrap();
+    }
+}
+
+/// The same where a restart makes the MapLeafs, in gated operations of their
+/// own: creations of trees, no chain.
+#[test]
+fn created_pages_image_after_map_growth() {
+    let w = wb(4).unwrap();
+    let mut roots = vec![BTree::create(&w.1).unwrap().root()];
+    let was = raw(&w.1, roots[0]).unwrap();
+    assert_eq!(s1_flip(&w.1).unwrap(), 2);
+    let recorded = w.1.map_shape().unwrap().root_level;
+    for _ in 0..80 {
+        roots.push(BTree::create(&w.1).unwrap().root());
+    }
+    assert!(w.1.map_shape().unwrap().root_level > recorded);
+    evict_everything(&w.1).unwrap();
+    assert!(image(&w, 4).unwrap() == was, "image 1");
+    assert_eq!(s1_flip(&w.1).unwrap(), 3);
+    let img = image(&w, 4).unwrap();
+    let mut after = BTreeMap::new();
+    for root in &roots {
+        after.extend(raw(&w.1, *root).unwrap());
+    }
+    assert!(img == after, "image 2");
+    leak_check(&w.1, &roots).unwrap();
 }
 
 /// 120 inserts, a quarter of them chains, over cold pages: the splits' two
@@ -330,6 +400,31 @@ fn owner() -> Vec<u8> {
     entry::entry_key(KEY, u64::MAX)
 }
 
+/// Fill `leaf`, where keys from `01 02` on go, until it keeps `free` bytes:
+/// cells of 300 bytes of cost, then one of the rest.
+fn fill(
+    tree: &Tree<'_>,
+    pool: &Pool<WbFile, StdPrimitives>,
+    leaf: u64,
+    free: usize,
+) -> Result<(), StoreError> {
+    let has = {
+        let p = pin(pool, PageKey::Lpid(leaf), &Hold::nothing())?;
+        let g = p.latch_shared()?;
+        page::free_bytes(&g)?
+    };
+    let mut left = has - free;
+    let mut i = 0u8;
+    while left > 0 {
+        let cost = if left >= 700 { 300 } else { left.min(350) };
+        let c = btree_wb_support::cell_of_cost(&[0x01, 0x02, 1 + i], 5, cost)?;
+        tree.insert(&c.key, &c.value, 0)?;
+        left -= cost;
+        i += 1;
+    }
+    Ok(())
+}
+
 /// `free` is how many bytes `L` keeps free.
 fn shape(free: usize) -> Result<Shape2, StoreError> {
     let (file, pool) = store_at_floor(48, FANOUT, 1, 3)?;
@@ -350,21 +445,7 @@ fn shape(free: usize) -> Result<Shape2, StoreError> {
         .collect::<Result<Vec<u64>, StoreError>>()?;
     assert_eq!(spares, vec![4, 5, 6, 7]);
     let tree = BTree::at(pool, root);
-    let has = {
-        let p = pin(pool, PageKey::Lpid(1), &Hold::nothing())?;
-        let g = p.latch_shared()?;
-        page::free_bytes(&g)?
-    };
-    // Fill `L` with cells of 300 bytes of cost, then one of the rest.
-    let mut left = has - free;
-    let mut i = 0u8;
-    while left > 0 {
-        let cost = if left >= 700 { 300 } else { left.min(350) };
-        let c = btree_wb_support::cell_of_cost(&[0x01, 0x02, 1 + i], 5, cost)?;
-        tree.insert(&c.key, &c.value, 0)?;
-        left -= cost;
-        i += 1;
-    }
+    fill(&tree, pool, 1, free)?;
     // LPIDs 8 to 27 exist, whoever holds them.
     let mut later = Vec::new();
     while pool.lpid_stats()?.next_lpid < 28 {
@@ -486,7 +567,8 @@ fn under_flip(
 }
 
 /// §6.7 "Building", a flip waiting for the gate from the operation's start:
-/// a build whose insert split, one that fits, and one that makes MapLeafs.
+/// a build whose insert split, one that fits, one that makes MapLeafs, and
+/// one of more pages than the pool has frames, which evicts its own.
 /// `P` is released before the first allocation, no page is read under the
 /// root's latch, no pin set passes 4, and nothing restarts.
 #[test]
@@ -497,6 +579,7 @@ fn t_chain_build_shape() {
         ("fits", 200, 6, false, false),
         ("new MapLeafs", 200, 32, false, false),
         ("resident MapLeafs", 200, 20, false, true),
+        ("longer than the pool", 200, 60, false, false),
     ];
     for (name, free, n, splits, warm) in rows {
         let v = prov(1, 2, &bytes(n * 4056, 3)).unwrap();
@@ -530,7 +613,7 @@ fn t_chain_build_shape() {
         );
         assert_eq!(
             pool.map_shape().unwrap() != before,
-            n == 32,
+            n >= 32,
             "{name}: MapLeafs"
         );
         let tree = BTree::at(pool, s.root);
@@ -544,6 +627,46 @@ fn t_chain_build_shape() {
         let mut img = image(&s.w, FANOUT).unwrap();
         img.retain(|x, _| !s.spares.contains(x));
         assert!(img == after, "{name}: image 1");
+    }
+}
+
+/// §6.7 "Building": the build keeps the page the cell went to and lets the
+/// split's others go. The page is the leaf that was there, whose new right
+/// sibling is let go; then, where the root itself splits, the left and the
+/// right of the two leaves made.
+#[test]
+fn chain_split_keeps_the_left_leaf() {
+    let v = live(&bytes(9000, 3)).unwrap();
+    let low = entry::entry_key(&[0x01], 5);
+    let s = shape(4).unwrap();
+    let pool = &s.w.1;
+    let (events, bad, _) = under_flip(&s, |tree| {
+        assert_eq!(tree.insert(&low, &v, 0).unwrap(), Inserted::New);
+    })
+    .unwrap();
+    assert!(bad.is_empty(), "{bad:?}");
+    let split = |e: &TreeEvent| matches!(e, TreeEvent::PlanReady { .. });
+    assert!(events.iter().any(split), "{events:?}");
+    assert!(
+        events.contains(&TreeEvent::LeafOnly { leaf: 1 }),
+        "{events:?}"
+    );
+    let tree = BTree::at(pool, s.root);
+    assert!(data_of(&tree, &low).unwrap() == v[1..]);
+    tree.check().unwrap();
+    let mut all = vec![s.root];
+    all.extend(&s.spares);
+    leak_check(pool, &all).unwrap();
+
+    for key in [low, entry::entry_key(KEY, 5)] {
+        let w = wb(FANOUT).unwrap();
+        let tree = BTree::create(&w.1).unwrap();
+        fill(&tree, &w.1, tree.root(), 4).unwrap();
+        assert_eq!(tree.check().unwrap().height, 1);
+        tree.insert(&key, &v, 0).unwrap();
+        assert_eq!(tree.check().unwrap().height, 2);
+        assert!(data_of(&tree, &key).unwrap() == v[1..], "{key:?}");
+        leak_check(&w.1, &[tree.root()]).unwrap();
     }
 }
 
@@ -726,6 +849,81 @@ fn chain_waits_for_a_frame() {
         );
     }
     build_waits_for_a_load().unwrap();
+    build_keeps_no_frame().unwrap();
+}
+
+/// §6.7 "Building": the build holds no reserved frame but its next page's.
+/// An insert that must split finds no frame, and its restart reserves the
+/// split's; before its next attempt another thread's delete has made room, so
+/// it fits, and gives the frames back before it builds.
+fn build_keeps_no_frame() -> Result<(), StoreError> {
+    let w = wb(FANOUT)?;
+    let pool = &w.1;
+    let root = BTree::create(pool)?.root();
+    fill(&BTree::at(pool, root), pool, root, 4)?;
+    let gone = btree_wb_support::cell_of_cost(&[0x01, 0x02, 1], 5, 300)?.key;
+    let key = entry::entry_key(KEY, 5);
+    let stock = pool.stats()?.reserved;
+    // The leaf and its MapLeaf stay resident while every frame is taken.
+    let stay = (
+        pin(pool, PageKey::Lpid(root), &Hold::nothing())?,
+        pin(pool, PageKey::MapLeaf(root / FANOUT), &Hold::nothing())?,
+    );
+    let (full, ready) = mpsc::channel::<()>();
+    let (feed, restarted) = mpsc::channel::<()>();
+    let (fed, room) = mpsc::channel::<()>();
+    let (feed, room) = (Mutex::new(Some(feed)), Mutex::new(room));
+    let events: Arc<Mutex<Vec<TreeEvent>>> = Arc::default();
+    let held: Arc<Mutex<Vec<u32>>> = Arc::default();
+    let v = live(&bytes(9000, 3))?;
+    std::thread::scope(|scope| {
+        let thief = scope.spawn(move || -> Result<(), StoreError> {
+            let mut taken = Vec::new();
+            while let Some(frame) = pool.try_reserve()? {
+                taken.push(frame);
+            }
+            let lost = |_| invalid("the other thread is gone");
+            full.send(()).map_err(|_| invalid("nobody inserts"))?;
+            restarted.recv().map_err(lost)?;
+            drop(taken);
+            BTree::at(pool, root).delete(&gone)?;
+            fed.send(()).map_err(|_| invalid("nobody inserts"))
+        });
+        // An error of the thief ends its side of the channels, and is its
+        // join's answer.
+        let _ = ready.recv();
+        let (sink, reserved, peek) = (events.clone(), held.clone(), Arc::clone(pool));
+        let tree = BTree::at(pool, root).with_hook(Arc::new(move |e: &TreeEvent| {
+            if matches!(e, TreeEvent::Restart { .. })
+                && let Some(feed) = lock(&feed).take()
+            {
+                let met = feed.send(()).is_ok() && lock(&room).recv().is_ok();
+                assert!(met, "the delete did not run");
+            }
+            if matches!(e, TreeEvent::LeafOnly { .. }) {
+                lock(&reserved).extend(peek.stats().map(|s| s.reserved));
+            }
+            lock(&sink).push(e.clone());
+        }));
+        let out = tree.insert(&key, &v, 0);
+        // The thief ends even when nothing restarted.
+        drop(tree);
+        let ran = thief.join().map_err(|_| invalid("the thief panicked"))?;
+        // The insert's own error first: the thief's may follow from it.
+        assert_eq!(out?, Inserted::New);
+        ran
+    })?;
+    drop(stay);
+    let events = lock(&events).clone();
+    let count = |f: fn(&TreeEvent) -> bool| events.iter().filter(|e| f(e)).count();
+    // One plan, one restart for its frames, and then no plan.
+    let plans = count(|e| matches!(e, TreeEvent::PlanReady { .. }));
+    let restarts = count(|e| matches!(e, TreeEvent::Restart { .. }));
+    assert_eq!((plans, restarts), (1, 1), "{events:?}");
+    assert_eq!(*lock(&held), [stock], "{events:?}");
+    let tree = BTree::at(pool, root);
+    assert!(data_of(&tree, &key)? == v[1..]);
+    leak_check(pool, &[root])
 }
 
 /// §5.4 "The load": a stale name's pin is loading the LPID the chain's first

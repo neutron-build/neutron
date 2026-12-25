@@ -338,7 +338,8 @@
 //!   the length. [`BTree::check`] and [`BTree::pages`] walk every chain and
 //!   refuse a page reached twice. Tests `overflow_page_bodies`,
 //!   `overflow_page_refusals`, `chain_read_and_check`, `chain_damage_reads`,
-//!   `chain_walks_hold_one_page` (card A-5-B); mutants INDEX-UNCHECKED, USED-UNCHECKED, LAST-UNCHECKED, KIND-UNCHECKED,
+//!   `chain_walks_hold_one_page` (card A-5-B); mutants INDEX-UNCHECKED,
+//!   USED-UNCHECKED, LAST-UNCHECKED, KIND-UNCHECKED,
 //!   WILD-LPID-XX000, LENGTH-ZERO, FIRST-ZERO, PAGES-TRUNCATED,
 //!   CHECK-SKIPS-CHAINS, CHECK-NO-DUPLICATE, CHECK-CHAINS-AS-TREE-PAGES,
 //!   G1-PREVIOUS-PIN-KEPT, G2-CHECK-WALKS-UNDER-LEAF, G5-PAST-END-EMPTY,

@@ -400,9 +400,10 @@ fn chain_damage_reads() {
         ("a length of u64::MAX", chain(u64::MAX, 1), None),
         ("a length of 2^40", chain(1 << 40, 1), None),
         ("a first LPID of 0", chain(len, 0), None),
+        ("a first LPID past every map", chain(len, u64::MAX), None),
         ("a first LPID of page 2", chain(len, 2), None),
     ];
-    assert_eq!(rows.len(), 21);
+    assert_eq!(rows.len(), 22);
     for (name, value, damage) in rows {
         let (_file, pool) = chain_of_three(len, &value).unwrap();
         if let Some(damage) = &damage {
