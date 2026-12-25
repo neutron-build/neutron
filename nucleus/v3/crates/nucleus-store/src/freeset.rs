@@ -20,8 +20,14 @@
 //!   `slot_count` and `next_lpid`, so the meta names none. A FreeSetInner holds
 //!   its children's refs as a MapInner does (§4.1); a ref past the last leaf is
 //!   null and every other is not.
-//! - **No panic path**: every malformed byte sequence is XX001, and a size no
-//!   file can hold is refused before anything is allocated for it.
+//! - **No panic path**: every malformed byte sequence is XX001, a count of 0
+//!   read from a meta included. A size no file can hold is refused before
+//!   anything is allocated for it, and the root is read and checked before the
+//!   bitmaps are: its level and its refs fix the number of leaves to within
+//!   one child of the root, so counts that are not the root's own size
+//!   nothing. Tests `reader_refuses`, `counts_are_checked_against_the_root`
+//!   (mutants READER-SIZES-FIRST, READER-SIZES-BEFORE-ROOT,
+//!   ZERO-COUNT-AS-INVARIANT).
 
 use nucleus_env::File;
 
@@ -221,7 +227,7 @@ impl FreeSetImage {
 ///
 /// # Errors
 /// [`StoreError::Corrupt`] (XX001) for a page that fails a check, a short
-/// read, or counts no file of this length can have; [`StoreError::Env`] if a
+/// read, a count of 0, or counts no file of this length can have; [`StoreError::Env`] if a
 /// read fails; [`StoreError::OutOfMemory`] if an allocation does.
 pub fn read_free_set<H: File>(
     file: &H,
@@ -236,6 +242,12 @@ pub fn read_free_set<H: File>(
     let len = usize::try_from(page_size)
         .map_err(|_| StoreError::Invalid("a page size past usize".into()))?;
     let reserved = meta::reserved_slots(page_size)?;
+    // The counts are a meta's, so what the device returned (§9.2).
+    if slot_count == 0 || next_lpid == 0 {
+        return Err(corrupt(format!(
+            "it covers {slot_count} slots and {next_lpid} LPIDs"
+        )));
+    }
     let shape = shape(len, geom, slot_count, next_lpid)?;
     let have = file.len().map_err(StoreError::Env)?;
     let end = slot_count.checked_mul(u64::from(page_size));
@@ -246,11 +258,6 @@ pub fn read_free_set<H: File>(
     if shape.pages > slot_count || slot_count < reserved.end {
         return Err(corrupt(format!("{shape:?} does not fit its own file")));
     }
-    let mut out = FreeSetImage {
-        slots: Bitmap::with_len(slot_count)?,
-        lpids: Bitmap::with_len(next_lpid)?,
-        pages: Vec::new(),
-    };
     // The page last read at each level, with its index, the root's last.
     let mut path: Vec<(Option<u64>, Vec<u8>)> = Vec::new();
     path.try_reserve_exact(usize::from(shape.level) + 1)
@@ -261,6 +268,20 @@ pub fn read_free_set<H: File>(
         page.resize(len, 0);
         path.push((None, page));
     }
+    // The root first, before a bitmap is sized by counts that are not its own.
+    let mut pages = Vec::new();
+    pages.try_reserve(1).map_err(oom)?;
+    if let Some((at, page)) = path.last_mut() {
+        read_page(file, page_size, page, &root, shape.level, 0)?;
+        check_inner(page, geom, &shape, shape.level, 0)?;
+        *at = Some(0);
+        pages.push(root.slot);
+    }
+    let mut out = FreeSetImage {
+        slots: Bitmap::with_len(slot_count)?,
+        lpids: Bitmap::with_len(next_lpid)?,
+        pages,
+    };
     let words = leaf_bits(len) / WORD;
     for leaf in 0..shape.leaves() {
         // From the root down: at each level the page over `leaf`.

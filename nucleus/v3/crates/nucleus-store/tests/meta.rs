@@ -1,4 +1,4 @@
-//! Card A-2-0's tests (Work 6): page 0's and the meta record's codecs with
+//! Card A-2-0's tests (Work 6), and card A-2-0-F1's in the same tables: page 0's and the meta record's codecs with
 //! golden vectors, the replica region, the boot-id order, the open rule's
 //! table form `t_meta_copies` (S-STORE §2.2, §15.1) against an independent
 //! oracle, and the fuzz targets for the page-0 and meta decoders and the
@@ -17,13 +17,14 @@ use std::collections::BTreeMap;
 use nucleus_store::StoreError;
 use nucleus_store::crc::crc32c;
 use nucleus_store::meta::{
-    CHECKSUM_CRC32C, DEFAULT_PAGE_SIZE, DEFAULT_WAL_SEG_SIZE, FORMAT_VERSION, Identity, META_LEN,
-    META_MAGIC, Meta, MetaCopy, PAGE_SIZES, PAGE0_LEN, PAGE0_MAGIC, PAGE0_RECORD_LEN,
-    REPLICA_BLOCK_LEN, REPLICA_OFFSETS, Ref, boot_id_older, decode_meta, decode_page0, encode_meta,
-    encode_page0, is_page_size, meta_parity, meta_slot, min_file_slots, reserved_slots,
+    BadField, CHECKSUM_CRC32C, DEFAULT_PAGE_SIZE, DEFAULT_WAL_SEG_SIZE, FORMAT_VERSION, Identity,
+    META_LEN, META_MAGIC, Meta, MetaCopy, PAGE_SIZES, PAGE0_LEN, PAGE0_MAGIC, PAGE0_RECORD_LEN,
+    REPLICA_BLOCK_LEN, REPLICA_OFFSETS, Ref, boot_id_older, check_identity, check_meta,
+    decode_meta, decode_page0, encode_meta, encode_page0, intact_meta, intact_page0, is_page_size,
+    meta_parity, meta_slot, min_file_slots, reserved_slots,
 };
 use nucleus_store::open::{
-    Block, HeaderBlocks, OpenCorrupt, OpenDecision, locate_page_size, select_meta,
+    Block, HeaderBlocks, OpenCorrupt, OpenDecision, Place, locate_page_size, select_meta,
 };
 use proptest::prelude::*;
 use proptest::sample::Index;
@@ -255,11 +256,25 @@ fn page0_codec() {
             wal_seg_size: 0,
             ..own()
         },
+        // One below §2.2's floor (S-ZETA-F4).
+        Identity {
+            wal_seg_size: 211,
+            ..own()
+        },
     ];
+    for wal_seg_size in [212, u32::MAX] {
+        let id = Identity {
+            wal_seg_size,
+            ..own()
+        };
+        assert_eq!(decode_page0(&encode_page0(&id)).unwrap(), id);
+    }
     for id in bad {
         let b = encode_page0(&id);
         assert_eq!(u32_at(&b, PAGE0_CRC_AT), crc32c(0, &b[..PAGE0_CRC_AT]));
         assert!(is_corrupt(&decode_page0(&b)), "{id:?} decodes");
+        // It is intact all the same (§2.2): read as it was written.
+        assert_eq!(intact_page0(&b).unwrap(), id);
     }
 }
 
@@ -343,6 +358,9 @@ fn meta_malformed_fields() {
         b[COPY_AT] = copy;
         reseal(&mut b, META_CRC_AT);
         assert!(is_corrupt(&decode_meta(&b)), "copy byte {copy} decodes");
+        assert_eq!(intact_meta(&b).unwrap(), (v(10), copy));
+        let (field, value) = ("copy", u64::from(copy));
+        assert_eq!(check_meta(&v(10), copy), Err(BadField { field, value }));
     }
     // The magic, re-sealed with a correct crc so the magic check is what
     // refuses it (RW-2 of verdicts/A-2-0.md: otherwise only the random
@@ -453,6 +471,7 @@ fn meta_malformed_fields() {
             let b = encode_meta(&m, copy);
             assert_eq!(u32_at(&b, META_CRC_AT), crc32c(0, &b[..META_CRC_AT]));
             assert!(is_corrupt(&decode_meta(&b)), "{what} decodes");
+            assert_eq!(intact_meta(&b).unwrap(), (m.clone(), copy as u8), "{what}");
         }
     }
     // The epoch is the low 32 bits of ckpt_id: the high bits are not
@@ -465,21 +484,79 @@ fn meta_malformed_fields() {
         decode_meta(&encode_meta(&wide, MetaCopy::Primary)).unwrap(),
         (wide, MetaCopy::Primary)
     );
-    // The range check is the open's (§14 step 1, A-7d), not the decoder's.
-    let t_above = Meta { t: 2000, ..v(10) };
-    assert!(t_above.t > t_above.ts_ckpt_hi);
-    assert_eq!(
-        decode_meta(&encode_meta(&t_above, MetaCopy::Replica)).unwrap(),
-        (t_above, MetaCopy::Replica)
-    );
-    let start_above = Meta {
-        wal_start_lsn: v(10).wal_ckpt_end + 1,
-        ..v(10)
-    };
-    assert_eq!(
-        decode_meta(&encode_meta(&start_above, MetaCopy::Primary)).unwrap(),
-        (start_above, MetaCopy::Primary)
-    );
+}
+
+/// Card A-2-0-F1: both sides of every domain edge of §2.2's list, but for
+/// those that hold one value (`meta_malformed_fields`): the last value inside
+/// decodes, the first outside is refused by name. The three null roots are
+/// S-CHI's, the floor of 212 S-ZETA-F4's, the two ranges §14 step 1's.
+#[test]
+fn meta_domain_edges() {
+    type Set = fn(&mut Meta);
+    // (the field and its refused value, the last inside, the first outside)
+    let edges: [(&str, u64, Set, Set); 9] = [
+        (
+            "wal_seg_size",
+            211,
+            |m| m.identity.wal_seg_size = 212,
+            |m| m.identity.wal_seg_size = 211,
+        ),
+        ("map_level", 0, |m| m.map_level = 1, |m| m.map_level = 0),
+        (
+            "map_root",
+            0,
+            |m| m.map_root.slot = 1,
+            |m| m.map_root = Ref::NULL,
+        ),
+        // Null is the slot's alone, whatever the epoch and the crc hold.
+        (
+            "map_root",
+            0,
+            |m| m.map_root.crc = 0,
+            |m| m.map_root.slot = 0,
+        ),
+        (
+            "free_root",
+            0,
+            |m| m.free_root.slot = 1,
+            |m| m.free_root = Ref::NULL,
+        ),
+        (
+            "free_root",
+            0,
+            |m| m.free_root.crc = 0,
+            |m| m.free_root.slot = 0,
+        ),
+        ("dir_root", 0, |m| m.dir_root = 1, |m| m.dir_root = 0),
+        ("T", 1061, |m| m.t = 1060, |m| m.t = 1061),
+        (
+            "wal_start_lsn",
+            656_361,
+            |m| m.wal_start_lsn = 656_360,
+            |m| m.wal_start_lsn = 656_361,
+        ),
+    ];
+    assert_eq!((v(10).ts_ckpt_hi, v(10).wal_ckpt_end), (1060, 656_360));
+    for (field, value, inside, outside) in edges {
+        let (mut good, mut bad) = (v(10), v(10));
+        inside(&mut good);
+        outside(&mut bad);
+        for copy in [MetaCopy::Primary, MetaCopy::Replica] {
+            assert_eq!(
+                decode_meta(&encode_meta(&good, copy)).unwrap(),
+                (good.clone(), copy),
+                "{field}"
+            );
+            let b = encode_meta(&bad, copy);
+            let refused = decode_meta(&b);
+            assert!(is_corrupt(&refused), "{field} {value} decodes");
+            let said = refused.unwrap_err().to_string();
+            assert!(said.contains(&format!("{field} {value} ")), "{said}");
+            assert_eq!(intact_meta(&b).unwrap(), (bad.clone(), copy as u8));
+        }
+        let found = check_identity(&bad.identity).and_then(|()| check_meta(&bad, 0));
+        assert_eq!(found, Err(BadField { field, value }));
+    }
 }
 
 #[test]
@@ -656,10 +733,22 @@ enum Sym {
     Vn,
     /// `E(c)`: an equal `boot_id`, another field differing.
     E,
+    /// A foreign copy with a higher `ckpt_id` and `format_version` 2.
+    F2,
+    /// The file's `creation_uuid`, a higher `ckpt_id`, `format_version` 2.
+    L,
+    /// The file's `creation_uuid`, a higher `ckpt_id`, `T` above
+    /// `ts_ckpt_hi`.
+    R,
+    /// `V(c − 2)` with `map_level` 0.
+    N,
+    /// `V(c − 2)` with `page_size` 8192.
+    P,
 }
 
-/// The eleven symbols.
-const ALPHABET: [Sym; 11] = [
+/// The sixteen symbols: card A-2-0's eleven, and card A-2-0-F1's five, whose
+/// records are intact and never valid (§2.2, `t_meta_copies`).
+const ALPHABET: [Sym; 16] = [
     Sym::V,
     Sym::X,
     Sym::S,
@@ -671,6 +760,11 @@ const ALPHABET: [Sym; 11] = [
     Sym::F,
     Sym::Vn,
     Sym::E,
+    Sym::F2,
+    Sym::L,
+    Sym::R,
+    Sym::N,
+    Sym::P,
 ];
 
 /// Page 0's state in a case.
@@ -682,6 +776,16 @@ enum Page0 {
     Torn,
     /// Its read failed.
     Unreadable,
+    /// Intact, with this `format_version`: 2, a later one's, or 0, no
+    /// one's.
+    Version(u32),
+}
+
+/// `V(c)` with the static field that `set` changes.
+fn with_static(c: u64, set: fn(&mut Identity)) -> Meta {
+    let mut m = v(c);
+    set(&mut m.identity);
+    m
 }
 
 /// The four places in the spot cases' order: 0 = P0 (slot 1), 1 = R0
@@ -719,6 +823,23 @@ fn sym_meta(s: Sym, place: usize) -> Option<Meta> {
         Sym::F => Some(foreign(if q == 0 { 14 } else { 15 })),
         Sym::Vn => Some(vn(c)),
         Sym::E => Some(e(c)),
+        Sym::F2 => Some(Meta {
+            identity: Identity {
+                format_version: 2,
+                ..identity_with(FOREIGN_UUID)
+            },
+            ..foreign(c + 4)
+        }),
+        Sym::L => Some(with_static(c + 2, |id| id.format_version = 2)),
+        Sym::R => Some(Meta {
+            t: v(c + 2).ts_ckpt_hi + 1,
+            ..v(c + 2)
+        }),
+        Sym::N => Some(Meta {
+            map_level: 0,
+            ..v(c - 2)
+        }),
+        Sym::P => Some(with_static(c - 2, |id| id.page_size = 8192)),
     }
 }
 
@@ -736,9 +857,7 @@ fn sym_bytes(s: Sym, place: usize) -> Option<Vec<u8>> {
             b[TORN_META_BYTE] ^= 0xFF;
             Some(b.to_vec())
         }
-        Sym::V | Sym::S | Sym::Mh | Sym::Ml | Sym::F | Sym::Vn | Sym::E => {
-            sym_meta(s, place).map(|m| encode_meta(&m, own_copy).to_vec())
-        }
+        _ => sym_meta(s, place).map(|m| encode_meta(&m, own_copy).to_vec()),
     }
 }
 
@@ -750,6 +869,8 @@ struct Fixture {
     page0: Vec<u8>,
     /// Page 0 with byte 20 flipped.
     page0_torn: Vec<u8>,
+    /// Page 0 with `format_version` 0, and with 2.
+    page0_versions: [Vec<u8>; 2],
 }
 
 impl Fixture {
@@ -763,10 +884,18 @@ impl Fixture {
         let page0 = encode_page0(&own()).to_vec();
         let mut page0_torn = page0.clone();
         page0_torn[TORN_PAGE0_BYTE] ^= 0xFF;
+        let version = |format_version| {
+            encode_page0(&Identity {
+                format_version,
+                ..own()
+            })
+            .to_vec()
+        };
         Fixture {
             places,
             page0,
             page0_torn,
+            page0_versions: [version(0), version(2)],
         }
     }
 
@@ -781,6 +910,7 @@ impl Fixture {
             Page0::Valid => Block::Read(&self.page0),
             Page0::Torn => Block::Read(&self.page0_torn),
             Page0::Unreadable => Block::Unreadable,
+            Page0::Version(n) => Block::Read(&self.page0_versions[usize::from(n == 2)]),
         };
         let replicas = [block(1), block(3)];
         let slots = locate_page_size(&page0, &replicas).map(|_| [block(0), block(2)]);
@@ -803,6 +933,8 @@ enum Outcome {
     },
     /// 58030.
     AllUnreadable,
+    /// 55000.
+    Later,
     /// XX001; the reason is not compared.
     Corrupt,
 }
@@ -815,6 +947,10 @@ fn outcome_of(d: &OpenDecision) -> Outcome {
             previous: sel.previous.clone(),
         },
         OpenDecision::AllUnreadable => Outcome::AllUnreadable,
+        OpenDecision::LaterFormat { format_version, .. } => {
+            assert_eq!(*format_version, 2, "{d:?}");
+            Outcome::Later
+        }
         OpenDecision::Corrupt(_) => Outcome::Corrupt,
     }
 }
@@ -824,7 +960,7 @@ fn outcome_of(d: &OpenDecision) -> Outcome {
 fn identity_is_newest(d: &OpenDecision) -> bool {
     match d {
         OpenDecision::Open(sel) => sel.identity == sel.newest.identity,
-        OpenDecision::AllUnreadable | OpenDecision::Corrupt(_) => true,
+        _ => true,
     }
 }
 
@@ -840,46 +976,85 @@ fn older(a: u32, b: u32) -> bool {
 /// `boot_id` and content), from the fixture.
 fn oracle(syms: [Sym; 4], page0: Page0) -> Outcome {
     let held: [Option<Meta>; 4] = std::array::from_fn(|place| sym_meta(syms[place], place));
-    let page0_valid = page0 == Page0::Valid;
-    // "the replica copies give the page size, and so the offsets of slots 1
-    // and 2": every copy in the alphabet is at 4096-byte pages, foreign
-    // ones included, so a replica copy locates the slots.
-    let located = page0_valid || held[1].is_some() || held[3].is_some();
-    // "if every place's read fails, the open fails with 58030".
-    if located && syms.iter().all(|&s| s == Sym::U) {
-        return Outcome::AllUnreadable;
+    // "when page 0 is intact and of a later format version, the open fails
+    // with 55000, and when it is otherwise intact but not well-formed, with
+    // XX001, whatever the meta places hold".
+    match page0 {
+        Page0::Version(2) => return Outcome::Later,
+        Page0::Version(_) => return Outcome::Corrupt,
+        Page0::Valid | Page0::Torn | Page0::Unreadable => {}
     }
-    // The copies the open sees: a slot's only when the slots are located.
-    let seen: [Option<Meta>; 4] = std::array::from_fn(|place| {
-        if is_slot(place) && !located {
-            None
-        } else {
-            held[place].clone()
+    let later = |m: &&Meta| m.identity.format_version == 2;
+    let uuids = |ms: &[&Meta]| {
+        let mut all: Vec<_> = ms.iter().map(|m| m.identity.creation_uuid).collect();
+        all.sort_unstable();
+        all.dedup();
+        all.len()
+    };
+    let all: Vec<&Meta> = held.iter().flatten().collect();
+    let identity = if page0 == Page0::Valid {
+        // "if every place's read fails and page 0 is intact and well-formed,
+        // the open fails with 58030".
+        if syms.iter().all(|&s| s == Sym::U) {
+            return Outcome::AllUnreadable;
         }
-    });
-    // "The file's identity is page 0's fields ... when page 0's magic and
-    // CRC are valid. Otherwise ... if neither [replica block] holds a copy
-    // ..., the open fails with XX001; ... the identity is then the fields
-    // that every copy ... shares; if two of them differ ..., XX001."
-    let identity = if page0_valid {
         own()
     } else {
-        if seen[1].is_none() && seen[3].is_none() {
+        // "and so it does when page 0's read and both replica blocks' reads
+        // fail".
+        let unread = syms[1] == Sym::U && syms[3] == Sym::U;
+        if page0 == Page0::Unreadable && unread {
+            return Outcome::AllUnreadable;
+        }
+        // "if neither holds an intact copy, ... XX001; if the intact replica
+        // copies carry one creation_uuid and one of them is of a later format
+        // version, ... 55000, and reads neither slot 1 nor slot 2; if the
+        // page sizes of the intact replica copies differ ..., XX001".
+        let replicas: Vec<&Meta> = [&held[1], &held[3]].into_iter().flatten().collect();
+        if replicas.is_empty() {
             return Outcome::Corrupt;
         }
-        let mut ids: Vec<Identity> = seen.iter().flatten().map(|m| m.identity).collect();
-        ids.dedup();
-        match ids.as_slice() {
-            [one] => *one,
-            _ => return Outcome::Corrupt,
+        if uuids(&replicas) == 1 && replicas.iter().any(later) {
+            return Outcome::Later;
         }
+        let size = |m: &Meta| m.identity.page_size;
+        if replicas.iter().any(|m| size(m) != size(replicas[0])) {
+            return Outcome::Corrupt;
+        }
+        // "if two of them [every intact copy] differ in creation_uuid,
+        // XX001; else ... if one of them is of a later format version, 55000;
+        // else, if two of them differ in [a static field] ..., XX001".
+        if uuids(&all) > 1 {
+            return Outcome::Corrupt;
+        }
+        if all.iter().any(later) {
+            return Outcome::Later;
+        }
+        if all.iter().any(|m| m.identity != all[0].identity) {
+            return Outcome::Corrupt;
+        }
+        all[0].identity
     };
+    // "An intact copy with the file's creation_uuid that is of a later format
+    // version fails the open with 55000, and one that is otherwise not
+    // well-formed, or that differs from the file's identity in another static
+    // field, fails it with XX001, in any place", 55000 before XX001. R and N
+    // are the symbols with a field outside its domain.
+    let of_the_file = |m: &Meta| m.identity.creation_uuid == identity.creation_uuid;
+    if all.iter().any(|m| of_the_file(m) && later(m)) {
+        return Outcome::Later;
+    }
+    if all.iter().any(|m| of_the_file(m) && m.identity != identity)
+        || syms.iter().any(|s| matches!(s, Sym::R | Sym::N))
+    {
+        return Outcome::Corrupt;
+    }
     // "A valid copy has valid magic and CRC and the file's identity, and
     // sits in a place of its own parity"; another identity is foreign,
     // ignored; the other parity's place makes it misplaced.
     let mut misplaced = Vec::new();
     let mut valid: [Vec<Meta>; 2] = [Vec::new(), Vec::new()];
-    for (place, copy) in seen.iter().enumerate() {
+    for (place, copy) in held.iter().enumerate() {
         let Some(m) = copy else { continue };
         if m.identity != identity {
             continue;
@@ -945,7 +1120,7 @@ fn open(newest: Meta, previous: Option<Meta>) -> Outcome {
 
 #[test]
 fn t_meta_copies() {
-    use Sym::{E, F, Mh, Ml, S, T, U, V, Vn, X, Z};
+    use Sym::{E, F, F2, L, Mh, Ml, N, P, R, S, T, U, V, Vn, X, Z};
     let fx = Fixture::new();
 
     // Part 1: the spot cases ([P0, R0, P1, R1], page 0), each anchoring the
@@ -977,9 +1152,39 @@ fn t_meta_copies() {
         // PAGE0-REQUIRED's case.
         ([V, V, V, V], Page0::Torn, open(v(10), Some(v(9)))),
         ([V, V, V, V], Page0::Unreadable, open(v(10), Some(v(9)))),
-        // 58030; with page 0 torn the slots are not located (corner (b)).
+        // 58030. With page 0 invalid and both replica reads failed the slots
+        // are not located: 58030 if page 0's read failed too, since nothing
+        // was seen damaged (UNLOCATED-AS-CORRUPT), and XX001 if it was torn.
         ([U, U, U, U], Page0::Valid, Outcome::AllUnreadable),
         ([U, U, U, U], Page0::Torn, Outcome::Corrupt),
+        ([U, U, U, U], Page0::Unreadable, Outcome::AllUnreadable),
+        ([V, U, V, U], Page0::Unreadable, Outcome::AllUnreadable),
+        ([V, U, V, U], Page0::Torn, Outcome::Corrupt),
+        ([V, T, V, U], Page0::Unreadable, Outcome::Corrupt),
+        // Card A-2-0-F1. An intact copy of the file that is not usable fails
+        // the open beside a sound one, whatever its `ckpt_id`
+        // (MALFORMED-AS-TORN, STATICS-AS-FOREIGN), in the previous meta's
+        // parity and in the newest's; a foreign one never does.
+        ([V, R, V, V], Page0::Valid, Outcome::Corrupt),
+        ([V, V, N, V], Page0::Valid, Outcome::Corrupt),
+        ([V, N, V, V], Page0::Torn, Outcome::Corrupt),
+        ([V, V, V, P], Page0::Valid, Outcome::Corrupt),
+        ([V, F2, V, V], Page0::Valid, open(v(10), Some(v(9)))),
+        // 55000, before the XX001 of another copy.
+        ([V, L, V, V], Page0::Valid, Outcome::Later),
+        ([N, V, V, L], Page0::Valid, Outcome::Later),
+        ([L, V, V, V], Page0::Torn, Outcome::Later),
+        ([V, L, V, P], Page0::Torn, Outcome::Later),
+        ([V, V, V, V], Page0::Version(2), Outcome::Later),
+        ([U, U, U, U], Page0::Version(2), Outcome::Later),
+        ([L, L, L, L], Page0::Version(2), Outcome::Later),
+        ([V, V, V, V], Page0::Version(0), Outcome::Corrupt),
+        ([V, L, V, V], Page0::Version(0), Outcome::Corrupt),
+        ([U, U, U, U], Page0::Version(0), Outcome::Corrupt),
+        // Without page 0, two `creation_uuid`s name no file, so no copy is
+        // the file's later one.
+        ([V, F2, V, V], Page0::Torn, Outcome::Corrupt),
+        ([T, F2, T, T], Page0::Torn, Outcome::Later),
         // Corner (a): every decoding copy foreign to one identity.
         ([T, F, T, T], Page0::Torn, open(foreign(14), None)),
         ([Z, Z, Z, Z], Page0::Valid, Outcome::Corrupt),
@@ -1087,7 +1292,8 @@ fn t_meta_copies() {
         "part 4 (a): a foreign copy in the other parity's place is ignored"
     );
     // (b) A copy with the file's `creation_uuid` but another static field
-    // is foreign: G-IDENTITY-UUID-ONLY compares the uuid only.
+    // fails the open (§2.2 since card S-ZETA; STATICS-AS-FOREIGN ignores it):
+    // G-IDENTITY-UUID-ONLY compares the uuid only, and opens it.
     let uuid_page8k = Meta {
         identity: Identity {
             page_size: 8192,
@@ -1096,15 +1302,15 @@ fn t_meta_copies() {
         ..v(15)
     };
     assert_eq!(
-        outcome_of(&run4(
-            &v(10),
-            &v(10),
-            &v(9),
-            &uuid_page8k,
-            Block::Read(&page0)
-        )),
-        open(v(10), Some(v(9))),
-        "part 4 (b): the file's uuid with another page size is foreign"
+        run4(&v(10), &v(10), &v(9), &uuid_page8k, Block::Read(&page0)),
+        OpenDecision::Corrupt(OpenCorrupt::Refused {
+            place: Place::Replica(1),
+            bad: BadField {
+                field: "page_size",
+                value: 8192
+            },
+        }),
+        "part 4 (b): the file's uuid with another page size"
     );
     let uuid_wal32m = Meta {
         identity: Identity {
@@ -1114,15 +1320,15 @@ fn t_meta_copies() {
         ..v(15)
     };
     assert_eq!(
-        outcome_of(&run4(
-            &v(10),
-            &v(10),
-            &uuid_wal32m,
-            &v(9),
-            Block::Read(&page0)
-        )),
-        open(v(10), Some(v(9))),
-        "part 4 (b): the file's uuid with another wal_seg_size is foreign"
+        run4(&v(10), &v(10), &uuid_wal32m, &v(9), Block::Read(&page0)),
+        OpenDecision::Corrupt(OpenCorrupt::Refused {
+            place: Place::Slot(2),
+            bad: BadField {
+                field: "wal_seg_size",
+                value: 32 << 20
+            },
+        }),
+        "part 4 (b): the file's uuid with another wal_seg_size"
     );
     // The same with page 0 torn (byte 20): the identity is the copies',
     // and they conflict.
@@ -1202,7 +1408,7 @@ fn t_meta_copies() {
         boot_id: _,
     } = v(10);
     // Every field except `identity` (another static field makes the copy
-    // foreign: (b)), `ckpt_id` and `epoch` (whose change makes another
+    // refused: (b)), `ckpt_id` and `epoch` (whose change makes another
     // meta, or a malformed record: `epoch` is `ckpt_id`'s low 32 bits) and
     // `boot_id` (alone, below); each bump changes one field alone and stays
     // in the domain Work 3 pins. The array form, not a Vec: a
@@ -1288,10 +1494,110 @@ fn t_meta_copies() {
         "part 4 (d): a misplaced copy at the top of u64 fails nothing"
     );
 
-    // Part 3: the cross product, 11^4 symbol combinations with page 0
-    // valid, torn and unreadable, each against the oracle.
+    // (e) Card A-2-0-F1: what refuses is named, for every field of §2.2's
+    // list, in every place, beside three sound copies; with page 0 torn too,
+    // where the copies give the identity, and there a static field differs
+    // from the others' instead. IDENTITY-NO-FV-ALG compares neither
+    // `format_version` nor `checksum_alg`.
+    let bads: [(&str, u64, Bump); 13] = [
+        ("format_version", 0, |m| m.identity.format_version = 0),
+        ("page_size", 8192, |m| m.identity.page_size = 8192),
+        ("page_size", 12_288, |m| m.identity.page_size = 12_288),
+        ("checksum_alg", 2, |m| m.identity.checksum_alg = 2),
+        ("wal_seg_size", 212, |m| m.identity.wal_seg_size = 212),
+        ("wal_seg_size", 211, |m| m.identity.wal_seg_size = 211),
+        ("map_level", 0, |m| m.map_level = 0),
+        ("map_root", 0, |m| m.map_root = Ref::NULL),
+        ("free_root", 0, |m| m.free_root = Ref::NULL),
+        ("dir_root", 0, |m| m.dir_root = 0),
+        ("epoch", 77, |m| m.epoch = 77),
+        ("T", 5000, |m| m.t = 5000),
+        ("wal_start_lsn", 9_000_000, |m| m.wal_start_lsn = 9_000_000),
+    ];
+    let names = [
+        Place::Slot(1),
+        Place::Replica(0),
+        Place::Slot(2),
+        Place::Replica(1),
+    ];
+    for (field, value, forge) in &bads {
+        for (at, place) in names.into_iter().enumerate() {
+            // A stale copy, a newer one, and one of the other parity.
+            for c in [6, 12, 15] {
+                let mut m = [v(10), v(10), v(9), v(9)];
+                m[at] = v(c);
+                forge(&mut m[at]);
+                let [p0, r0, p1, r1] = &m;
+                let bad = BadField {
+                    field,
+                    value: *value,
+                };
+                let refused = OpenDecision::Corrupt(OpenCorrupt::Refused { place, bad });
+                let what = format!("{field} {value} at {place:?}, meta {c}");
+                assert_eq!(run4(p0, r0, p1, r1, Block::Read(&page0)), refused, "{what}");
+                let torn = run4(p0, r0, p1, r1, Block::Read(&page0_torn));
+                if m[at].identity != own() {
+                    let conflict = OpenDecision::Corrupt(OpenCorrupt::IdentityConflict);
+                    assert_eq!(torn, conflict, "{what}, page 0 torn");
+                } else {
+                    assert_eq!(torn, refused, "{what}, page 0 torn");
+                }
+            }
+        }
+    }
+    // A later format version is named too, the first place's; and with every
+    // copy sharing a static field outside its domain, that field.
+    let later = with_static(12, |id| id.format_version = 7);
+    for page0 in [&page0, &page0_torn] {
+        assert_eq!(
+            run4(&v(10), &v(10), &v(9), &later, Block::Read(page0)),
+            OpenDecision::LaterFormat {
+                place: Place::Replica(1),
+                format_version: 7
+            }
+        );
+    }
+    type Static = fn(&mut Identity);
+    let shared: [(&str, u64, Static); 5] = [
+        ("format_version", 0, |id| id.format_version = 0),
+        ("page_size", 12_288, |id| id.page_size = 12_288),
+        ("checksum_alg", 0, |id| id.checksum_alg = 0),
+        ("wal_seg_size", 0, |id| id.wal_seg_size = 0),
+        ("wal_seg_size", 211, |id| id.wal_seg_size = 211),
+    ];
+    for (field, value, set) in shared {
+        let (m10, m9) = (with_static(10, set), with_static(9, set));
+        let mut id = own();
+        set(&mut id);
+        let bad = BadField { field, value };
+        // With page 0 torn; with page 0 the same; and it alone.
+        let own_page0 = encode_page0(&id);
+        for (page0, a, b, place) in [
+            (&page0_torn, &m10, &m9, None),
+            (&own_page0, &m10, &m9, Some(Place::Page0)),
+            (&own_page0, &v(10), &v(9), Some(Place::Page0)),
+        ] {
+            let got = run4(a, a, b, b, Block::Read(page0));
+            let OpenDecision::Corrupt(OpenCorrupt::Refused { place: at, bad: is }) = got else {
+                panic!("{field} {value}: {got:?}");
+            };
+            assert_eq!(is, bad);
+            assert!(place.is_none_or(|p| p == at), "{field} {value}: {at:?}");
+        }
+    }
+
+    // Part 3: the cross product, 16^4 symbol combinations with page 0
+    // valid, torn, unreadable and intact with `format_version` 2 and 0, each
+    // against the oracle.
     let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
-    for page0 in [Page0::Valid, Page0::Torn, Page0::Unreadable] {
+    let states = [
+        Page0::Valid,
+        Page0::Torn,
+        Page0::Unreadable,
+        Page0::Version(2),
+        Page0::Version(0),
+    ];
+    for page0 in states {
         for a in ALPHABET {
             for b in ALPHABET {
                 for c in ALPHABET {
@@ -1311,6 +1617,7 @@ fn t_meta_copies() {
                         let class = match want {
                             Outcome::Open { .. } => "Open",
                             Outcome::AllUnreadable => "AllUnreadable",
+                            Outcome::Later => "Later",
                             Outcome::Corrupt => "Corrupt",
                         };
                         *counts.entry(class).or_default() += 1;
@@ -1321,8 +1628,8 @@ fn t_meta_copies() {
     }
     let total: usize = counts.values().sum();
     println!("t_meta_copies cross product: {total} cases, {counts:?}");
-    assert_eq!(total, 43_923);
-    for class in ["Open", "AllUnreadable", "Corrupt"] {
+    assert_eq!(total, 327_680);
+    for class in ["Open", "AllUnreadable", "Later", "Corrupt"] {
         assert!(
             counts.get(class).copied().unwrap_or(0) >= 1,
             "no {class} in the cross product"
@@ -1358,6 +1665,12 @@ fn fuzz_page0(data: &[u8]) -> Result<(), String> {
 /// The meta decoder: never panics, refuses with `Corrupt` only, and accepts
 /// only canonical records.
 fn fuzz_meta(data: &[u8]) -> Result<(), String> {
+    // Whatever decodes is intact, with the same fields.
+    if let Ok((m, c)) = decode_meta(data)
+        && intact_meta(data).ok() != Some((m, c as u8))
+    {
+        return Err(format!("{} decodes and is not intact", hex(data)));
+    }
     match decode_meta(data) {
         Ok((m, c)) => {
             let back = encode_meta(&m, c);
