@@ -55,6 +55,7 @@ use nucleus_env::File;
 use super::bitmap::Bitmap;
 use super::cmap::CurrentMap;
 use super::frame::FrameId;
+use super::freeimage::FreeImage;
 use super::gate::GateHold;
 use super::imagelist::ImageList;
 use super::key::PageKey;
@@ -287,7 +288,8 @@ pub(crate) struct WriteBack<P: Primitives> {
     /// made through the seam at the same point, and held by the map phase
     /// for its life, under this mutex, which it tries and never waits for:
     /// at most one checkpoint runs at a time (§13), so a second map phase is
-    /// an engine invariant violation. Nothing else takes it, so it is on no
+    /// an engine invariant violation. The free set's phase (card A-7b;
+    /// `freeimage`) tries it too, and nothing else takes it, so it is on no
     /// cycle whatever the map phase holds it across.
     pub(crate) map_buf: Mutex<P, MapBuffers>,
 }
@@ -399,7 +401,8 @@ impl<P: Primitives> WriteBack<P> {
         // The map phase's buffers (card A-3c-C-C, Limit 5): one page per
         // radix level and the drain's copy of the register, likewise made
         // before the pool exists, so the seam's flag cannot be set.
-        let map_buf = Mutex::new(MapBuffers::new(page_len, geom.fanout(), &sizing)?);
+        // Card A-7b: with them, the bits of the newest image; none yet.
+        let image = FreeImage::new(wb.slot_count, wb.next_lpid, reserved.clone());
         let cmap = CurrentMap::fresh(geom, Arc::clone(poison))?;
         let slots = SlotAlloc::new(
             page_size,
@@ -408,6 +411,8 @@ impl<P: Primitives> WriteBack<P> {
             wb.slots.clone(),
             Arc::clone(poison),
         )?;
+        let buffers = MapBuffers::new(page_len, geom.fanout(), &sizing, image?)?;
+        let map_buf = Mutex::new(buffers);
         Ok(Built {
             state: WriteBack {
                 cmap,

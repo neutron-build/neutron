@@ -251,10 +251,16 @@
 //! `Pool::needs_copy`) and at the store's two mutation sites, `btree::mutate`
 //! through [`HeldPage::write_guard`] and `cmap`'s `set_entry_locked`.
 //!
+//! # The free set, persisted (card A-7b)
+//!
+//! `freeimage`: the bits of the newest image, which the map phase moves as it
+//! writes, and [`Pool::step2_free`], step 2's last phase (§4.3, §13 step 2).
+//! Tests in `tests/free_set.rs`.
+//!
 //! # What later cards add (not here)
 //!
-//! Card A-7b: the free set, the slot bitmap and persistence (image `k`'s slot
-//! bitmap from the built map, and the free set after `step2_map`). Card A-7d:
+//! Card A-7c: step 6 from the slots `freeimage` holds as superseded. Card A-7d:
+//! the bits of the image it opens, in `freeimage`;
 //! the open, which sets every image ref and the root tuple's, and keeps a
 //! MapLeaf home it set from an image out of S4's MapLeaf clause (§4.4: "The
 //! home a MapLeaf had from the open is an image's slot, which step 6 frees").
@@ -264,11 +270,12 @@
 
 mod acquire;
 mod alloc;
-mod bitmap;
+pub(crate) mod bitmap;
 mod cmap;
 mod evict;
 mod fault;
 mod frame;
+mod freeimage;
 mod gate;
 mod imagelist;
 mod key;
@@ -289,6 +296,9 @@ pub use frame::{
     CreatedPage, ExclusiveGuard, FRAME_LATCH_BOUND, FrameId, FrameReservation, FrameState,
     HeldPage, Pin, Removal, SharedGuard, VictimGuard,
 };
+pub use freeimage::ImageFreeRoot;
+#[cfg(feature = "test-hooks")]
+pub use freeimage::ImageSlot;
 pub use gate::{FlipGuard, GateHold, ImageRoot};
 pub use imagelist::{ImageKey, ImageListInfo, ImageMapInfo, ListProbe, Record};
 pub use key::PageKey;

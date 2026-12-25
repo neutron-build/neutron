@@ -107,8 +107,10 @@ impl Bitmap {
         self.len
     }
 
-    /// Word `w`, or 0 for a word it does not hold (its bits are all clear).
-    fn word(&self, w: u64) -> u64 {
+    /// Word `w`, bits `[64·w, 64·w + 64)`, or 0 for a word it does not hold
+    /// (its bits are all clear). The free set's pages are written from it
+    /// (card A-7b).
+    pub(crate) fn word(&self, w: u64) -> u64 {
         usize::try_from(w)
             .ok()
             .and_then(|i| self.words.get(i))
@@ -144,6 +146,33 @@ impl Bitmap {
             *word &= !bit;
         }
         Ok(())
+    }
+
+    /// Set word `w`, bits `[64·w, 64·w + 64)`, to `bits`: the free set's
+    /// reader (card A-7b).
+    ///
+    /// # Errors
+    /// [`StoreError::Invalid`] if a set bit of `bits` is at or past `len`, or
+    /// the bitmap has no word `w`; nothing changes.
+    pub(crate) fn set_word(&mut self, w: u64, bits: u64) -> Result<(), StoreError> {
+        let past = || StoreError::Invalid(format!("bitmap word {w} is past its bits"));
+        let base = w.checked_mul(BITS).ok_or_else(past)?;
+        let room = self
+            .len
+            .checked_sub(base)
+            .filter(|r| *r > 0)
+            .ok_or_else(past)?;
+        if room < BITS && bits >> low(room) != 0 {
+            return Err(past());
+        }
+        let at = usize::try_from(w).map_err(|_| past_usize())?;
+        *self.words.get_mut(at).ok_or_else(past)? = bits;
+        Ok(())
+    }
+
+    /// Clear every bit, keeping the length: allocates nothing.
+    pub(crate) fn clear(&mut self) {
+        self.words.fill(0);
     }
 
     /// The lowest set bit in `[lo, min(hi, len))`: whole words are masked
