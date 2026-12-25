@@ -1902,3 +1902,34 @@ pub fn run(catalog: &MemCatalog, role: &str, path: &str, sql: &str, expected: Ex
         (found, expected) => panic!("{sql}: expected {expected}, found {found:?}"),
     }
 }
+
+impl MemCatalog {
+    /// Add a table of the schema `public` (card C-4-0f).
+    pub fn add_table(&mut self, name: &str, columns: &[(&str, u32)]) {
+        let column = |(place, (name, oid)): (usize, &(&str, u32))| Column {
+            attno: place as u16 + 1,
+            name: (*name).to_owned(),
+            r#type: PgType::bare(*oid),
+            has_default: false,
+            default: None,
+            generated: None,
+        };
+        let columns = columns.iter().enumerate().map(column).collect();
+        self.add_relation(PUBLIC, name, RelationKind::Table, columns, Vec::new());
+    }
+
+    /// Add a function of the schema `public` that is no SQL function (card C-4-0f).
+    pub fn add_function(&mut self, id: u64, name: &str, args: &[u32], result: u32) {
+        let row = FunctionRow {
+            id: CatalogId(id),
+            name: name.to_owned(),
+            args: args.to_vec(),
+            result,
+            aggregate: false,
+            polymorphic: false,
+            variadic: None,
+            has_defaults: false,
+        };
+        self.functions.push((SchemaId(PUBLIC), row));
+    }
+}
