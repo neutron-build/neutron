@@ -590,7 +590,7 @@ impl<H: File, P: Primitives> Pool<H, P> {
         let f = self.reserve_id(index);
         // A blocking request reports its queueing (card A-3c-B, Work 9), so a
         // test sees step 2 wait on a reserve frame.
-        let mut held = self.own(self.latch(f))?.exclusive(self, || {
+        let mut held = self.own(self.latch(f))?.exclusive(self, (NO_KEY, f), || {
             self.fire_wb(HookPoint::LatchQueued, NO_KEY, f);
         })?;
         self.fire_wb(HookPoint::ReserveLatched, NO_KEY, f);
@@ -739,7 +739,7 @@ impl<H: File, P: Primitives> Pool<H, P> {
                 )));
             }
         };
-        let parked = |at: PageKey| self.fire_wb(HookPoint::MapLatchParked, at, NO_FRAME);
+        let parked = |point: HookPoint, at: PageKey| self.map_seam(point, at);
 
         // M0, the drain: the register is copied, then each frame whose
         // write of epoch-`k` content was in flight is latched, blocking, so
@@ -762,7 +762,9 @@ impl<H: File, P: Primitives> Pool<H, P> {
                 let index = f.0 - reserve.start;
                 let held = self
                     .own(self.latch(*f))?
-                    .exclusive(self, || self.fire_wb(HookPoint::LatchQueued, NO_KEY, *f))
+                    .exclusive(self, (NO_KEY, *f), || {
+                        self.fire_wb(HookPoint::LatchQueued, NO_KEY, *f)
+                    })
                     .map_err(raise)?;
                 self.fire_wb(HookPoint::ReserveLatched, NO_KEY, *f);
                 self.reserve_unlatch(index, held)?;
@@ -1117,7 +1119,9 @@ impl<H: File, P: Primitives> Pool<H, P> {
                 let f = self.reserve_id(index);
                 let held = self
                     .own(self.latch(f))?
-                    .exclusive(self, || self.fire_wb(HookPoint::LatchQueued, key, f))
+                    .exclusive(self, (key, f), || {
+                        self.fire_wb(HookPoint::LatchQueued, key, f)
+                    })
                     .map_err(raise)?;
                 self.fire_wb(HookPoint::ReserveLatched, NO_KEY, f);
                 let copy = match self.reserve_slot(index)? {

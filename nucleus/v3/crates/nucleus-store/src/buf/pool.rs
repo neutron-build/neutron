@@ -563,6 +563,26 @@ pub enum HookPoint {
     /// no mutex: the one point at which the take is made and the latch is
     /// still held.
     MapFrameUnlatched,
+    /// Card A-4c: the frame latch's park report, under the latch's internal
+    /// mutex immediately before each of its condition-variable waits (S-STORE
+    /// §15 I-FAIL-STOP), with the page's key, or none, and the frame. The
+    /// hook takes nothing of the pool.
+    LatchParked,
+    /// Card A-4c, for the probe only ([`Pool::set_probe`]), as the next six:
+    /// a blocking frame-latch request is about to be made (§5.3).
+    LatchBlocking,
+    /// A frame latch was granted, to a blocking request or a try; it is held.
+    LatchGranted,
+    /// A frame latch was released.
+    LatchReleased,
+    /// A load ended: its frame is `Resident`, or left the table.
+    LoadEnded,
+    /// A MapInner's latch is about to be requested, for the MapLeaf named.
+    MapLatching,
+    /// A MapInner's latch was granted, for the MapLeaf named.
+    MapLatched,
+    /// A MapInner's latch was released, for the MapLeaf named.
+    MapUnlatched,
 }
 
 /// A test hook (card A-3a; S-STORE §15's hook-placed interleavings): called
@@ -616,6 +636,13 @@ pub struct Pool<H: File, P: Primitives = StdPrimitives> {
     /// The test hook (card A-3a, `test-hooks`).
     #[cfg(feature = "test-hooks")]
     hook: Mutex<P, Option<Hook>>,
+    /// The probe (card A-4c, `test-hooks`): [`Pool::set_probe`]. It is std's
+    /// cell and not the sync layer's (F2) for the reason `poison`'s panic
+    /// probe is: nothing waits on it or orders anything by it, and a facade
+    /// lock would add a scheduling point to every latch of every harness
+    /// test, for a value no schedule depends on.
+    #[cfg(feature = "test-hooks")]
+    probe: std::sync::OnceLock<Hook>,
     /// The poison mark (card A-3c-B, Work 3.1): one per pool, shared with
     /// the gate, the slot allocator, the LPID state and the current map.
     pub(crate) poison: Arc<Poison<P>>,
@@ -692,6 +719,24 @@ impl<H: File, P: Primitives, const FREESET: bool> Drop for FireOnDrop<'_, H, P, 
             NO_KEY,
             NO_FRAME,
         );
+    }
+}
+
+/// The half of the latch seams that comes after a release (card A-4c): the
+/// field declared after a frame latch's guard, so that
+/// [`HookPoint::LatchReleased`] reaches the probe once the latch is free.
+pub(crate) struct ProbeOnDrop<'a, H: File, P: Primitives> {
+    /// The pool whose probe is told.
+    pub(crate) pool: &'a Pool<H, P>,
+    /// The page's key, or none, and the frame.
+    pub(crate) at: (PageKey, FrameId),
+}
+
+impl<H: File, P: Primitives> Drop for ProbeOnDrop<'_, H, P> {
+    /// Report the release.
+    fn drop(&mut self) {
+        self.pool
+            .probe(HookPoint::LatchReleased, self.at.0, self.at.1);
     }
 }
 
@@ -1138,6 +1183,8 @@ impl<H: File, P: Primitives> Pool<H, P> {
             reserve,
             #[cfg(feature = "test-hooks")]
             hook: Mutex::new(None),
+            #[cfg(feature = "test-hooks")]
+            probe: std::sync::OnceLock::new(),
             poison,
             broadcasts: AtomicU64::new(0),
             #[cfg(feature = "test-hooks")]
@@ -1421,6 +1468,9 @@ impl<H: File, P: Primitives> Pool<H, P> {
     /// turn"), one queue at a time and one mutex at a time:
     /// - `settled`, then `unheld`, each under the page table's mutex;
     /// - the gate's `changed`, under the gate's mutex;
+    /// - every frame latch's queue, under that latch's internal mutex, never
+    ///   the latch itself (card A-4c; §9.2 item 4: "No waker holds a page
+    ///   latch while it takes a waiter's mutex");
     /// - in a write-back pool, every MapInner's map-latch condition variable,
     ///   under its cell's mutex, by index over the node list.
     ///
@@ -1443,6 +1493,9 @@ impl<H: File, P: Primitives> Pool<H, P> {
         self.settled.notify_all_under(&self.table);
         self.unheld.notify_all_under(&self.table);
         self.gate.changed.notify_all_under(&self.gate.state);
+        for latch in &self.latches {
+            latch.broadcast();
+        }
         if let Some(wb) = self.wb.as_ref() {
             wb.cmap.broadcast_cells();
         }
@@ -1571,6 +1624,7 @@ impl<H: File, P: Primitives> Pool<H, P> {
             if poison::thread_panicking() {
                 return;
             }
+            self.probe(point, key, frame);
             let hook = self.hook.lock().ok().and_then(|slot| slot.clone());
             if let Some(hook) = hook {
                 hook(point, key, frame);
@@ -1578,6 +1632,34 @@ impl<H: File, P: Primitives> Pool<H, P> {
         }
         #[cfg(not(feature = "test-hooks"))]
         let _ = (point, key, frame);
+    }
+
+    /// Report `point` to the probe, if one is set ([`Pool::set_probe`]; card
+    /// A-4c). Compiles to nothing without the `test-hooks` feature.
+    pub(crate) fn probe(&self, point: HookPoint, key: PageKey, frame: FrameId) {
+        #[cfg(feature = "test-hooks")]
+        if let Some(probe) = self.probe.get() {
+            probe(point, key, frame);
+        }
+        #[cfg(not(feature = "test-hooks"))]
+        let _ = (point, key, frame);
+    }
+
+    /// The probe, if one is set (card A-4c): for a guard that outlives its
+    /// call and holds no pool, `LeafParent`.
+    #[cfg(feature = "test-hooks")]
+    pub(crate) fn probe_installed(&self) -> Option<Hook> {
+        self.probe.get().cloned()
+    }
+
+    /// A map latch's seam (card A-4c): its park report goes to the hook, as
+    /// card A-3c-B has it, and the rest to the probe.
+    pub(crate) fn map_seam(&self, point: HookPoint, at: PageKey) {
+        if point == HookPoint::MapLatchParked {
+            self.fire_wb(point, at, NO_FRAME);
+        } else {
+            self.probe(point, at, NO_FRAME);
+        }
     }
 
     /// Pin `key`'s page, loading it on a miss (S-STORE §5.4 "What a pin
@@ -1922,7 +2004,10 @@ impl<H: File, P: Primitives> Pool<H, P> {
 
         // P8: the read, under the frame's exclusive latch (only a
         // `try_victim`, which backs off from a Loading frame, can hold it).
-        let mut c = match self.latch(f).and_then(|l| l.exclusive(self, || {})) {
+        let mut c = match self
+            .latch(f)
+            .and_then(|l| l.exclusive(self, (key, f), || {}))
+        {
             Ok(c) => c,
             Err(e) => return self.abandon(f, key, false, raise(e)),
         };
@@ -1977,6 +2062,7 @@ impl<H: File, P: Primitives> Pool<H, P> {
         // (card A-3b-0, Work 3).
         m.referenced = true;
         t.reads = t.reads.saturating_add(1);
+        self.probe(HookPoint::LoadEnded, key, f);
         self.settled.notify_all();
         drop(t);
         let pin = Pin::counted(self, f, key);
@@ -2011,6 +2097,7 @@ impl<H: File, P: Primitives> Pool<H, P> {
             t.reads = t.reads.saturating_add(1);
         }
         t.remove(key, f).map_err(|e| self.raise_own(e))?;
+        self.probe(HookPoint::LoadEnded, key, f);
         if t.lower(f).map_err(|e| self.raise_own(e))? == 0 {
             t.release(f).map_err(|e| self.raise_own(e))?;
             // U3 (card A-3b-0, Work 4): the loader's was the last count.
@@ -2265,7 +2352,10 @@ impl<H: File, P: Primitives> Pool<H, P> {
         // the table mutex and before the frame is published, and given back
         // on a mark (below).
         let r = res.frame();
-        let mut c = self.own(self.latch(r).and_then(|l| l.exclusive(self, || {})))?;
+        let mut c = self.own(
+            self.latch(r)
+                .and_then(|l| l.exclusive(self, (NO_KEY, r), || {})),
+        )?;
         init_page(&mut c, kind, id, epoch).map_err(|e| self.raise_own(e))?;
 
         // C3.
@@ -2362,7 +2452,7 @@ impl<H: File, P: Primitives> Pool<H, P> {
                 // threads (§6.8) and `try_victim`.
                 let made = self
                     .latch(g)
-                    .and_then(|l| l.exclusive(self, || {}))
+                    .and_then(|l| l.exclusive(self, (key, g), || {}))
                     .and_then(|gc| self.stop_if_marked(gc))
                     .and_then(|mut gc| {
                         init_page(&mut gc, kind, id, epoch)
@@ -2480,7 +2570,7 @@ impl<H: File, P: Primitives> Pool<H, P> {
         // V1. The request announces itself first (card A-3c, Work 10).
         self.fire_wb(HookPoint::LatchTaking, NO_KEY, f);
         let latch = self.latch(f).map_err(|e| self.raise_own(e))?;
-        let Some(c) = self.own(latch.try_exclusive(self))? else {
+        let Some(c) = self.own(latch.try_exclusive(self, (NO_KEY, f)))? else {
             return Ok(None);
         };
         // V2. (Work 5's after-check is the latch's own, between its grant
@@ -3029,6 +3119,17 @@ impl<H: File, P: Primitives> Pool<H, P> {
             table_bytes: times(lens.buckets, size_of::<Option<FrameId>>())
                 .saturating_add(times(lens.free, size_of::<FrameId>())),
         }
+    }
+
+    /// Install the probe (card A-4c; `test-hooks` only; S-STORE §15 I-LATCH:
+    /// the latch-scope tracker). It is called on the acting thread at every
+    /// point a hook is, and at the seven points only a probe sees, some of
+    /// them under a latch or a mutex. It adds no scheduling point, so it must
+    /// make no pool call and use nothing of the sync layer. Set once, before
+    /// the pool is shared; a second call changes nothing.
+    #[cfg(feature = "test-hooks")]
+    pub fn set_probe(&self, probe: Hook) {
+        let _ = self.probe.set(probe);
     }
 
     /// Install or remove the test hook (`test-hooks` only; S-STORE §15's

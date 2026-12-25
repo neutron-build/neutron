@@ -111,17 +111,16 @@
 //! - latch scope (§5.3 "No latch escapes a call"; §5.6's restart rule):
 //!   `buf` leaves both to its callers (its blocking `pin` may read a page,
 //!   so a caller under latches uses it only where §5.3 allows a read), which
-//!   A-4c's tracker checks;
-//! - fail-stop (§9.2), beyond `buf` (card A-3c-B): the mark in a frame
-//!   latch's wait predicate: A-4c; the WAL writer's errors: A-7c; C-T0 v8's
-//!   waits: B-1b, B-1c;
+//!   A-4c-B's tracker will check;
+//! - fail-stop (§9.2), beyond `buf` (cards A-3c-B, A-4c): the WAL writer's
+//!   errors: A-7c; C-T0 v8's waits: B-1b, B-1c;
 //! - `btree`: the sweep's traversal (§10.4) is built, its GC rule and its
 //!   job (§10.2) are not: B-3; no
 //!   parked cursor or scan, only `seek_ge` (§6.6, §8): A-4e; no prefix
 //!   truncation: A-4d; overflow chains are read and checked, not built, so
 //!   tags 4, 5 and 8 and values over `V_INLINE` are refused at insert (§6.7):
 //!   A-5-B, A-5-C; the prune's `w` is its caller's argument (§10.1): B-1c; no
-//!   latch-scope tracker (§5.3): A-4c;
+//!   latch-scope tracker (§5.3): A-4c-B;
 //! - no tree directory or root table (§6.8): A-7b;
 //! - WAL: the record codec (§12.2, §12.3) is card A-6a's; segments, the
 //!   serial appender and the walk (§12.1, §12.5), card A-6b's;

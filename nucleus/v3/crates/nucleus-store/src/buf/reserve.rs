@@ -815,7 +815,10 @@ impl<H: File, P: Primitives> Pool<H, P> {
             }
             let f = self.reserve_id(i);
             self.fire_wb(HookPoint::DrawCandidate, NO_KEY, f);
-            let tried = self.own(self.latch(f).and_then(|l| l.try_exclusive(self)))?;
+            let tried = self.own(
+                self.latch(f)
+                    .and_then(|l| l.try_exclusive(self, (NO_KEY, f))),
+            )?;
             let Some(held) = tried else {
                 continue;
             };
@@ -892,7 +895,10 @@ impl<H: File, P: Primitives> Pool<H, P> {
             let page = page_of(key).map_err(raise)?;
             self.fire_wb(HookPoint::ClaimCandidate, page, f);
             // K4.
-            let tried = self.own(self.latch(f).and_then(|l| l.try_exclusive(self)))?;
+            let tried = self.own(
+                self.latch(f)
+                    .and_then(|l| l.try_exclusive(self, (NO_KEY, f))),
+            )?;
             let Some(held) = tried else {
                 last = Some(seq);
                 continue;
