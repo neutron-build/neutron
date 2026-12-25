@@ -18,6 +18,7 @@ use nucleus_exec::{Batch, Context, ExecError, Form, Kind, Type, Vector};
 
 use crate::catalog::{Catalog, CatalogId, FuncRef};
 use crate::statement::{CastMethod, Expr, Head, Held, IsTest};
+use crate::types::is_array;
 
 /// What lowering reads beside the expressions.
 #[derive(Clone, Copy)]
@@ -251,6 +252,10 @@ impl<'e> Walk<'_, 'e> {
                     }
                     _ => return Err(unsupported("this cast")),
                 }
+            }
+            // Of an array type the function is applied to each element (§3.4).
+            Head::LengthCoercion { .. } if is_array(expr.ty().oid) => {
+                return Err(unsupported("the length coercion of an array"));
             }
             Head::LengthCoercion { function, explicit } => {
                 let with = (expr.ty().typmod, *explicit);
