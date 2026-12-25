@@ -4916,6 +4916,16 @@ const GAPS_FAR: &[(&str, &[&str])] = &[
         "SELECT 1 FROM (SELECT i, CASE WHEN tx IS NULL THEN 1 ELSE 2 END AS y, (SELECT max(u.a) FROM u) AS x FROM tv) s WHERE i IN (SELECT DISTINCT CASE WHEN s.y IS NULL OR s.x IS NULL THEN 1 ELSE u.a END FROM u)",
         &["texteq"],
     ),
+    // DISTINCT aggregates of two arguments at two levels, each of a type of its own (follow-up
+    // C-2w-F2).
+    (
+        "SELECT string_agg(DISTINCT v, ','), (SELECT string_agg(DISTINCT '\\x01'::bytea, '\\x02'::bytea) FROM tv) FROM tv",
+        &["texteq", "byteaeq"],
+    ),
+    (
+        "SELECT string_agg(DISTINCT '\\x01'::bytea, '\\x02'::bytea), (SELECT string_agg(DISTINCT v, ',') FROM tv) FROM tv",
+        &["texteq", "byteaeq"],
+    ),
 ];
 
 /// Card C-2w: the functions 17.11 checks that no node of the statement calls: a negator

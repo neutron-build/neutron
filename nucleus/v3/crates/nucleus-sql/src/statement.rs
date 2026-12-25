@@ -1506,7 +1506,9 @@ impl<'t> Pairs<'t> {
     }
 }
 
-/// The innermost level of a query's column references, `Expr::NO_LEVEL` when none.
+/// The outermost level among the column references of a query's expressions and of their
+/// subqueries', `Expr::NO_LEVEL` when there are none. A reference written in a FROM subquery
+/// is not among them: it is of an entry of the range table ([`BoundQuery::for_each_expr`]).
 fn subquery_level(query: &BoundQuery) -> usize {
     let mut level = Expr::NO_LEVEL;
     query.for_each_expr(&mut |e| level = level.min(e.var_level));
