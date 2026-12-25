@@ -6,7 +6,7 @@
 //! operator call its implementing function, by id and name, and the
 //! implementing function of its negator when it has one (card C-2h, D-3);
 //! for each set operation step the common type of each output column after
-//! it (card C-2h, D-3); for each cast
+//! it (card C-2h, D-3) and the conversions of its two sides to it (card C-2z); for each cast
 //! its function when the `pg_cast` row has one; each range-table relation's
 //! catalog name and its columns' attribute numbers; each join's kind, USING
 //! columns and both inputs; INSERT's target columns and UPDATE's SET
@@ -492,10 +492,26 @@ pub enum Head {
     Array,
 }
 
+/// The conversion of an output column of a query, held beside the query (card C-2z): the
+/// query's own steps are over its values as they are written, and what reads its output
+/// converts each value first. PG17 holds a column's common type in a `SetOperationStmt`,
+/// and an ANY subquery's conversion over the `Param` that stands for its output.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutputCast {
+    /// The type converted to.
+    pub ty: PgType,
+    /// How it is reached. A conversion in the implicit context; `length` is `None`.
+    pub cast: CastHead,
+}
+
 /// A subquery inside an expression: its outputs and its bound query.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Subquery {
-    /// The subquery's output columns.
+    /// Of an IN, ANY or ALL subquery, the conversion of its one output to the operator's
+    /// right input type, which the comparison reads (§3.5; card C-2z); `None` where the
+    /// output has that type, and of every other subquery.
+    pub cast: Option<OutputCast>,
+    /// The subquery's output columns, of the types the query gives them.
     pub outputs: Vec<OutputColumn>,
     /// The subquery.
     pub query: Box<BoundQuery>,
@@ -971,7 +987,7 @@ impl<'q> Whole<'q> {
     /// UNION c` is `a UNION b UNION c`.
     fn chain(mut self) -> (Whole<'q>, Vec<&'q SetOp>) {
         let mut steps = Vec::new();
-        while let SetExpr::SetOperation { first, rest } = self.body {
+        while let SetExpr::SetOperation { first, rest, .. } = self.body {
             if !steps.is_empty() && !self.is_bare() {
                 break;
             }
@@ -1053,30 +1069,6 @@ fn length_call(cast: &Expr, call: &Expr) -> bool {
         && cast.ty.oid == call.ty.oid
         && constant(1, cast.ty.typmod.to_string())
         && (call.args.len() == 2 || call.args.len() == 3 && constant(2, explicit.to_string()))
-}
-
-/// What the binder converted, where it put `item`, an output of a query, under an implicit
-/// conversion: to a set operation's common type, or to what an IN or ANY compares (§3.6).
-/// PG17 leaves the output as it was written and holds the conversion beside the query. No
-/// item is written as an implicit conversion, but a merged column can read one.
-fn converted(item: &Expr) -> Option<&Expr> {
-    match (&item.head, item.args.first()) {
-        (Head::Cast(cast), Some(arg))
-            if cast.context == CoercionContext::Implicit && !item.merged =>
-        {
-            Some(arg)
-        }
-        _ => None,
-    }
-}
-
-/// A select item as a key was compared with it: as it was written, without the conversions
-/// that came after.
-fn as_sorted(mut item: &Expr) -> &Expr {
-    while let Some(arg) = converted(item) {
-        item = arg;
-    }
-    item
 }
 
 impl<'t> Pairs<'t> {
@@ -1186,7 +1178,9 @@ impl<'t> Pairs<'t> {
     fn subqueries(&mut self, a: &'t Expr, b: &'t Expr) -> bool {
         a.subqueries.len() == b.subqueries.len()
             && a.subqueries.iter().zip(&b.subqueries).all(|(a, b)| {
-                a.outputs == b.outputs && self.whole(Whole::query(&a.query), Whole::query(&b.query))
+                a.cast == b.cast
+                    && a.outputs == b.outputs
+                    && self.whole(Whole::query(&a.query), Whole::query(&b.query))
             })
     }
 
@@ -1222,50 +1216,6 @@ impl<'t> Pairs<'t> {
         }
     }
 
-    /// Whether an output column of two bodies is the same expression, `a` and `b` giving
-    /// its cells by row: a SELECT's one item, or a VALUES list's one a row. A conversion of
-    /// the output stands over every cell; the one to a VALUES column's own type is written
-    /// in the cells, to PG17 too, and never over all of them. The column's typmod, the one
-    /// its cells share, is compared as well: a call of a length coercion's function has
-    /// none, and the conversion beside the query is of a value with that typmod. What each
-    /// conversion is to, the outputs and the common types of the bodies say.
-    fn output_column(
-        &mut self,
-        rows: usize,
-        a: impl Fn(usize) -> Option<&'t Expr>,
-        b: impl Fn(usize) -> Option<&'t Expr>,
-    ) -> bool {
-        // How many conversions stand over every cell of the column.
-        fn over<'t>(cells: impl Iterator<Item = &'t Expr>) -> usize {
-            cells
-                .map(|cell| std::iter::successors(converted(cell), |cell| converted(cell)).count())
-                .min()
-                .unwrap_or(0)
-        }
-        fn written(mut cell: &Expr, over: usize) -> &Expr {
-            for _ in 0..over {
-                cell = converted(cell).unwrap_or(cell);
-            }
-            cell
-        }
-        fn shared<'t>(mut cells: impl Iterator<Item = &'t Expr>) -> i32 {
-            let first = cells.next().map_or(-1, |cell| cell.ty.typmod);
-            if cells.all(|cell| cell.ty.typmod == first) {
-                first
-            } else {
-                -1
-            }
-        }
-        let layers = over((0..rows).filter_map(&a));
-        if layers != over((0..rows).filter_map(&b)) {
-            return false;
-        }
-        let a = |row| a(row).map(|cell| written(cell, layers));
-        let b = |row| b(row).map(|cell| written(cell, layers));
-        shared((0..rows).filter_map(a)) == shared((0..rows).filter_map(b))
-            && (0..rows).all(|row| self.option(a(row), b(row)))
-    }
-
     /// Whether both sides have an expression, the same, or neither has.
     fn option(&mut self, a: Option<&'t Expr>, b: Option<&'t Expr>) -> bool {
         match (a, b) {
@@ -1296,11 +1246,8 @@ impl<'t> Pairs<'t> {
                     && a.outputs == b.outputs
                     && a.rows.iter().zip(&b.rows).all(|(a, b)| a.len() == b.len())
                     && (0..a.outputs.len()).all(|at| {
-                        let cell = |rows: &'t [Vec<Expr>], row: usize| {
-                            rows.get(row).and_then(|cells| cells.get(at))
-                        };
-                        let (x, y) = (&a.rows, &b.rows);
-                        self.output_column(x.len(), |row| cell(x, row), |row| cell(y, row))
+                        let mut rows = a.rows.iter().zip(&b.rows);
+                        rows.all(|(a, b)| self.option(a.get(at), b.get(at)))
                     })
             }
             (SetExpr::SetOperation { .. }, SetExpr::SetOperation { .. }) => {
@@ -1402,7 +1349,7 @@ impl<'t> Pairs<'t> {
         let joins = a.from.iter().zip(&b.from);
         items
             .map(|(a, b)| (&a.expr, &b.expr))
-            .all(|(a, b)| self.output_column(1, |_| Some(a), |_| Some(b)))
+            .all(|(a, b)| self.expr(a, b))
             && self.option(a.where_clause.as_ref(), b.where_clause.as_ref())
             && self.option(a.having.as_ref(), b.having.as_ref())
             && joins
@@ -1506,11 +1453,9 @@ impl<'t> Pairs<'t> {
             KeyOf::Output(output) => return Some(output),
             KeyOf::Expr(of) => of,
         };
-        *key.numbered.output.get_or_init(|| {
-            outputs
-                .iter()
-                .position(|output| self.siblings(as_sorted(output), of))
-        })
+        *key.numbered
+            .output
+            .get_or_init(|| outputs.iter().position(|output| self.siblings(output, of)))
     }
 
     /// Which of the keys that `order`, the ORDER BY of the key's query, adds to the output
@@ -1561,7 +1506,9 @@ impl<'t> Pairs<'t> {
     }
 }
 
-/// The innermost level of a query's column references, `Expr::NO_LEVEL` when none.
+/// The outermost level among the column references of a query's expressions and of their
+/// subqueries', `Expr::NO_LEVEL` when there are none. A reference written in a FROM subquery
+/// is not among them: it is of an entry of the range table ([`BoundQuery::for_each_expr`]).
 fn subquery_level(query: &BoundQuery) -> usize {
     let mut level = Expr::NO_LEVEL;
     query.for_each_expr(&mut |e| level = level.min(e.var_level));
@@ -1687,10 +1634,9 @@ pub struct SortKey {
 pub enum OrderKey {
     /// The select item at `item` of the SELECT's select list: every walk
     /// visits it there, and not here. `ty` is the type of the item's
-    /// expression as the select list bound it, the type the level sorts by.
-    /// It is kept because an INSERT coerces its query's outputs to the target
-    /// columns after they are bound (§3.8), and the level still sorts by the
-    /// expression as bound, as [`GroupKey::SelectItem`]'s does.
+    /// expression as the select list bound it, the type the level sorts by, as
+    /// [`GroupKey::SelectItem`]'s is of what it groups by: what converts the output
+    /// later stands outside this query (card C-2z).
     SelectItem {
         /// The select item's index.
         item: usize,
@@ -1788,11 +1734,10 @@ pub enum GroupKey {
     /// key and the output column are one expression, read by the walks once,
     /// at the group key's place. `ty` is the type the item's expression had
     /// when GROUP BY referred to it: the type the level groups by, whose equality
-    /// the record holds (§5.1). It is kept because a query's outputs are
-    /// coerced after they are bound, to a set operation's common types (§3.6)
-    /// or an INSERT's target columns (§3.8), and the level still groups by
-    /// the expression as bound: PG17's leaf groups by its own output column
-    /// and the coercion stands above it, so 17.11 checks the leaf's
+    /// the record holds (§5.1). A conversion of the output, to a set operation's common
+    /// type (§3.6) or an INSERT's target column (§3.8), stands outside this query (card
+    /// C-2z): PG17's leaf groups by its own output column and the coercion stands
+    /// above it, so 17.11 checks the leaf's
     /// `int4eq` for `SELECT i FROM tv GROUP BY 1 UNION SELECT c FROM t` and
     /// the step's `int8eq` besides.
     SelectItem {
@@ -1831,12 +1776,9 @@ pub struct BoundSelect {
     pub having: Option<Expr>,
     /// The select list.
     pub select_list: Vec<SelectItem>,
-    /// `DISTINCT`.
+    /// `DISTINCT`. It compares the outputs as the list has them, by their types' equality:
+    /// what converts them later stands outside this query (card C-2z).
     pub distinct: bool,
-    /// The type of each output column as DISTINCT compares it, empty without
-    /// DISTINCT: the select list's own, before a set operation (§3.6) or an INSERT
-    /// (§3.8) coerces the outputs, as [`GroupKey::SelectItem`]'s `ty` is (card C-2w).
-    pub distinct_types: Vec<PgType>,
     /// The level's index in the statement's stack of levels.
     pub level: usize,
     /// The output columns, in order (§1.1 item 4).
@@ -1876,10 +1818,16 @@ pub struct SetOp {
     pub all: bool,
     /// The step's right operand.
     pub right: Box<SetExpr>,
-    /// The common type of each output column after this step (§3.6), which
-    /// every operand so far was coerced to; the equality of a step that is
-    /// not UNION ALL is that of these (§5.1).
+    /// The common type of each output column of this step (§3.6): what the step compares
+    /// by that type's equality, unless it is UNION ALL (§5.1), and gives to the next.
     pub common_types: Vec<PgType>,
+    /// For each column, the conversion to its common type of the result so far, the first
+    /// operand's or the step before's; `None` where it has that type (card C-2z). The step
+    /// converts its inputs and then compares them, so an earlier step, and an operand's own
+    /// DISTINCT, ORDER BY and LIMIT, are over the values before this conversion.
+    pub left_casts: Vec<Option<OutputCast>>,
+    /// The same of the right operand's output.
+    pub right_casts: Vec<Option<OutputCast>>,
 }
 
 /// The body of a query.
@@ -1899,6 +1847,8 @@ pub enum SetExpr {
         first: Box<SetExpr>,
         /// The steps, left to right.
         rest: Vec<SetOp>,
+        /// The output columns: the first operand's names, the last step's common types.
+        outputs: Vec<OutputColumn>,
     },
 }
 
@@ -2103,7 +2053,7 @@ fn push_set_roots<'a>(body: &'a SetExpr, roots: &mut Vec<&'a Expr>) {
             }
         }
         SetExpr::Query(query) => push_query_roots(query, roots),
-        SetExpr::SetOperation { first, rest } => {
+        SetExpr::SetOperation { first, rest, .. } => {
             push_set_roots(first, roots);
             for step in rest {
                 push_set_roots(&step.right, roots);
