@@ -244,6 +244,14 @@ fn a_strict_function_is_called_with_nulls_and_makes_them() {
         }
     }
     assert_eq!(called, 120);
+    // The whole of `out` is the call's: a NULL behind the last row goes too.
+    let seven = [Arc::new(
+        vector(Kind::Int4, &[Int(7); 4], &cx.account).unwrap(),
+    )];
+    let mut out = vector(Kind::Int4, &[Int(1), Null, Int(3), Null], &cx.account).unwrap();
+    let done = PLUS_ONE.call(&seven, &[INT], some(&[0]), &mut out, INT, &cx);
+    assert_eq!((done, text(&out, 0)), (Ok(()), "8".to_owned()));
+    assert!((0..4).all(|row| !out.is_null(row)));
     // A constant NULL, and one that is not strict: it sees the NULL, and finds none in `out`.
     static OR_SEVEN: Function = Function::nullable(0, "or_seven", 2, |call| {
         for row in call.rows.iter().map(|row| usize::from(*row)) {
@@ -262,6 +270,24 @@ fn a_strict_function_is_called_with_nulls_and_makes_them() {
         assert_eq!(done, Ok(()));
         assert_eq!([0, 1].map(|row| text(&out, row)), [wanted; 2]);
     }
+    // One that gives NULL for a row alone and the text `NULL` for it beside another: the kit
+    // compares values, whose texts are the same here.
+    static SAYS_NULL: Function = Function::strict(0, "says_null", 1, |call| {
+        for row in call.rows.iter().map(|row| usize::from(*row)) {
+            if call.rows.len() == 1 {
+                call.out.set_null(row, true)?;
+            } else {
+                call.out.set_bytes(row, b"NULL")?;
+            }
+        }
+        Ok(())
+    });
+    let args = || vec![vector(Kind::Int4, &[Int(1); 8], &context(1 << 20, 1).0.account).unwrap()];
+    let types: (&[Type], Type) = (&[INT], TEXT);
+    let texts = |rows| answer(&SAYS_NULL, types, args(), 8, rows).unwrap();
+    assert_eq!([texts(&[1]), texts(&[2])].concat(), texts(&[1, 2]));
+    let noticed = std::panic::catch_unwind(|| every_selection(&SAYS_NULL, types, args));
+    assert!(noticed.is_err());
 }
 
 /// What a kernel gives as a row's error though it is none of a value, and what it gives for a
@@ -276,24 +302,41 @@ fn what_is_no_rows_is_the_whole_calls() {
             3 => ExecError::NotSupported("a form".into()),
             _ => ExecError::data("22012", "division by zero"),
         };
-        let row = if call.result.typmod == 5 { 2 } else { 1 };
+        // Row 2 is not given.
+        let row = if call.rows.len() == 3 { 1 } else { 2 };
         Err(Stop::Fault(Fault { row, error }))
     }
     static FAULT: Function = Function::strict(0, "fault", 0, fault);
     let (cx, _) = context(1 << 10, 1);
     let mut out = Vector::new(Kind::Int4, 4, &cx.account).unwrap();
-    let mut call = |typmod| {
+    let mut call_of = |typmod, rows: &[u16]| {
         let result = Type { typmod, ..INT };
-        FAULT.call(&[], &[], some(&[0, 1, 3]), &mut out, result, &cx)
+        FAULT.call(&[], &[], some(rows), &mut out, result, &cx)
     };
-    for (typmod, state) in [(0, "53200"), (1, "57014"), (2, "XX000"), (5, "XX000")] {
-        for stop in [call(typmod).map_err(|s| s.of_row(9)), stopped(call(typmod))] {
+    // Whose the error is comes first: a refusal and a cancel stay what they are, whichever row
+    // the kernel named. Only a row's own error is a broken kernel's when the row is not its.
+    let (given, other) = (&[0, 1, 3][..], &[0, 1][..]);
+    for (typmod, rows, state) in [
+        (0, given, "53200"),
+        (1, given, "57014"),
+        (2, given, "XX000"),
+        (0, other, "53200"),
+        (1, other, "57014"),
+        (2, other, "XX000"),
+        (3, other, "XX000"),
+        (4, other, "XX000"),
+    ] {
+        let mut call = || call_of(typmod, rows);
+        for stop in [call().map_err(|s| s.of_row(9)), stopped(call())] {
             let Err(Stop::Whole(error)) = stop else {
-                panic!("{typmod} {stop:?}")
+                panic!("{typmod} {rows:?} {stop:?}")
             };
-            assert_eq!(error.parts().sqlstate, state);
+            assert_eq!(error.parts().sqlstate, state, "{typmod} {rows:?}");
+            let of_the_timeout = ExecError::Canceled(Cause::StatementTimeout);
+            assert!(typmod != 1 || error == of_the_timeout);
         }
     }
+    let mut call = |typmod| call_of(typmod, given);
     for (typmod, state) in [(3, "0A000"), (4, "22012")] {
         for (stop, wanted) in [
             (call(typmod).map_err(|s| s.of_row(9)), 9),

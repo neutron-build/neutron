@@ -116,7 +116,8 @@ pub struct Call<'a> {
     pub types: &'a [Type],
     /// The rows to compute, never none.
     pub rows: Rows<'a>,
-    /// The result, a cell for every row of the batch.
+    /// The result, a cell for every row of the batch, and the call's whole: it holds no NULL, and
+    /// what is written in a row that is not given has no meaning.
     pub out: &'a mut Vector,
     /// The type of the result: of the value an input function reads, too.
     pub result: Type,
@@ -215,8 +216,10 @@ mod entry {
         /// of what comes out. The evaluator calls a program's functions so, and a kernel that
         /// of an element type, which it finds by [`Type::output`] and its like.
         ///
-        /// The rows may have NULLs, for a strict function as well (F2). `out` is the call's
-        /// alone up to the last row: no value and no NULL that was there means anything after.
+        /// The rows may have NULLs, for a strict function as well (F2). The whole of `out` is
+        /// the call's: no value and no NULL that was there means anything after, in a row that
+        /// is not given either. Two calls that each compute a part of a column write a vector
+        /// each, and the caller puts the parts together.
         /// No row is no call of the kernel (F1, F3). A column of more than [`MAX_ROWS`] values,
         /// as an array's elements, goes in several calls.
         pub fn call(
@@ -282,10 +285,18 @@ mod entry {
 
         fn run(&self, mut call: Call<'_>) -> Result<(), Stopped> {
             let rows = call.rows;
-            (self.kernel)(&mut call).map_err(|stop| match stop {
-                // F1. And what is no row's is not, however the kernel put it.
+            let Err(stop) = (self.kernel)(&mut call) else {
+                return Ok(());
+            };
+            // What is no row's is not, however the kernel put it, and whichever row it named.
+            let stop = match stop {
+                Stop::Fault(fault) => Stop::at(fault.row, fault.error),
+                whole => whole,
+            };
+            Err(match stop {
+                // F1.
                 Stop::Fault(fault) if rows.iter().any(|row| usize::from(*row) == fault.row) => {
-                    Stopped(Stop::at(fault.row, fault.error))
+                    Stopped(Stop::Fault(fault))
                 }
                 Stop::Fault(_) => broken("a fault of a row that a kernel was not given"),
                 whole => Stopped(whole),
