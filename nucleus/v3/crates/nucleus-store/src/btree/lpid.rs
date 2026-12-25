@@ -27,7 +27,10 @@
 //!   freed or of a kind other than Leaf and Inner, by what the pin was handed
 //!   ([`Pin::seen`]). Which of the two it says is no evidence, since a root
 //!   changes between them in place (§6.3): the page's own header decides,
-//!   under the latch. Test `t_damaged_child`; mutant CHILD-LOOK-AFTER-LATCH.
+//!   under the latch. Tests `t_damaged_child`,
+//!   `a_refused_look_marks_before_it_releases`,
+//!   `a_pin_that_waited_sees_the_kind`; mutants CHILD-LOOK-AFTER-LATCH,
+//!   GM-LOOK-MARKS-LATE, GM-LEFT-POP-BEFORE-LOOK, GM-WAITER-SEES-NOTHING.
 //! - **N4, a freed page is not served** (§4.2; §5.4 "What a pin finds"): a
 //!   pin finds a freed page while its frame is resident, and a page can be
 //!   freed between the look and the latch, so whoever has latched a named

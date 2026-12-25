@@ -13,7 +13,7 @@ mod btree_wb_support;
 mod wb_support;
 
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 
 use btree_support::{Cell, Shape, ek, live};
 use btree_wb_support::{
@@ -654,4 +654,90 @@ fn a_chain_reference_is_checked_by_its_writers() {
             assert_eq!(pool.poison().class(), Some(Sqlstate::DataCorrupted));
         }
     }
+}
+
+/// §9.2 item 1 for a refusal by the look (`Op::look`): the store is marked
+/// before the refused page's pin, or any page of the path, is let go; for a
+/// child, a right neighbour and a left one, each an overflow page or a freed
+/// one.
+#[test]
+fn a_refused_look_marks_before_it_releases() {
+    // One root over three leaves, of the user keys 1, 2 and 3.
+    let leaf = |u: u64| shape(u, 1).unwrap();
+    let sep = btree_support::prefix_of;
+    let three = Shape::inner(vec![(leaf(1), sep(2)), (leaf(2), sep(3))], leaf(3));
+    for what in ["child", "right neighbour", "left neighbour"] {
+        for freed_page in [false, true] {
+            let (pool, root, freed) = store_of(4096, FANOUT, &three).unwrap();
+            let to = if freed_page { freed } else { OVERFLOW };
+            forge(&pool, root, 1, to).unwrap();
+            // The pages let go, each with whether the store was marked.
+            let let_go: Arc<Mutex<Vec<(PageKey, bool)>>> = Arc::default();
+            let (sink, poison) = (Arc::clone(&let_go), Arc::clone(pool.poison()));
+            pool.set_hook(Some(Arc::new(move |point, key, _| {
+                if point == HookPoint::Unpinned && matches!(key, PageKey::Lpid(_)) {
+                    sink.lock().unwrap().push((key, poison.class().is_some()));
+                }
+            })));
+            let tree = BTree::at(&pool, root);
+            let r = match what {
+                "child" => tree.insert(&ek(2, 8), &live(b"w").unwrap(), 0).map(|_| ()),
+                "right neighbour" => tree.delete(&ek(1, 9)).map(|_| ()),
+                _ => tree.delete(&ek(3, 9)).map(|_| ()),
+            };
+            pool.set_hook(None);
+            assert!(matches!(r, Err(StoreError::Corrupt(_))), "{what}: {r:?}");
+            let let_go = let_go.lock().unwrap();
+            for page in [to, root] {
+                assert!(let_go.contains(&(PageKey::Lpid(page), true)), "{what}");
+            }
+            assert!(let_go.iter().all(|p| p.1), "{what} {to}: {let_go:?}");
+        }
+    }
+}
+
+/// `Pin::seen` of a pin that waited for another thread's load: the page's
+/// kind, as the loader's own. Two threads `check` one sound, cold tree; the
+/// first is stopped inside its load of a child until the second waits for it.
+#[test]
+fn a_pin_that_waited_sees_the_kind() {
+    let (pool, root, _) = store(4096, FANOUT).unwrap();
+    evict_everything(&pool).unwrap();
+    let (loading, met) = mpsc::channel();
+    let (go, gate) = mpsc::channel();
+    let gate = Mutex::new(gate);
+    let child: Mutex<Option<PageKey>> = Mutex::new(None);
+    let waited = Arc::new(AtomicBool::new(false));
+    let (seen, wake) = (Arc::clone(&waited), go.clone());
+    pool.set_hook(Some(Arc::new(move |point, key, _| {
+        if !matches!(key, PageKey::Lpid(x) if x != root) {
+            return;
+        }
+        match point {
+            HookPoint::LoadRead => {
+                let first = child.lock().unwrap().is_none();
+                if first {
+                    *child.lock().unwrap() = Some(key);
+                    loading.send(()).unwrap();
+                    gate.lock().unwrap().recv().unwrap();
+                }
+            }
+            HookPoint::LoadWaiting if *child.lock().unwrap() == Some(key) => {
+                seen.store(true, SeqCst);
+                wake.send(()).unwrap();
+            }
+            _ => {}
+        }
+    })));
+    let (one, two) = std::thread::scope(|s| {
+        let one = s.spawn(|| BTree::at(&pool, root).check().map(|_| ()));
+        met.recv().unwrap();
+        let two = BTree::at(&pool, root).check().map(|_| ());
+        // Whatever became of the second, the first goes on.
+        go.send(()).unwrap();
+        (one.join().unwrap(), two)
+    });
+    pool.set_hook(None);
+    assert!(waited.load(SeqCst), "no pin waited for the load");
+    assert_eq!((one, two), (Ok(()), Ok(())));
 }
