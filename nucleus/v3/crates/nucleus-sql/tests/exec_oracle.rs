@@ -28,13 +28,13 @@ use support::MemCatalog;
 /// A program as an operator: a filter, which hands its input's columns on, or a projection.
 #[derive(Debug)]
 struct Compute {
-    program: Program,
+    program: Arc<Program>,
     evaluator: Evaluator,
     project: bool,
 }
 
 impl Compute {
-    fn filter(program: Program) -> Box<dyn Operator> {
+    fn filter(program: Arc<Program>) -> Box<dyn Operator> {
         Box::new(Compute {
             program,
             evaluator: Evaluator::new(),
@@ -42,7 +42,7 @@ impl Compute {
         })
     }
 
-    fn project(program: Program) -> Box<dyn Operator> {
+    fn project(program: Arc<Program>) -> Box<dyn Operator> {
         Box::new(Compute {
             program,
             evaluator: Evaluator::new(),
@@ -60,7 +60,7 @@ impl Operator for Compute {
             batch.clone()
         };
         Ok(Given {
-            batch: Some(given.select(&done.rows)?),
+            batch: Some(given.select(done.rows)?),
             fault: done.fault.map(|fault| fault.error),
             ..Given::default()
         })
@@ -83,27 +83,9 @@ fn traced(call: &mut Call<'_>) -> Result<(), Stop> {
 }
 
 static TRACED: [Function; 3] = [
-    Function {
-        oid: 90_001,
-        name: "e",
-        strict: false,
-        volatility: Volatility::Volatile,
-        kernel: traced,
-    },
-    Function {
-        oid: 90_002,
-        name: "es",
-        strict: true,
-        volatility: Volatility::Volatile,
-        kernel: traced,
-    },
-    Function {
-        oid: 90_003,
-        name: "eb",
-        strict: false,
-        volatility: Volatility::Volatile,
-        kernel: traced,
-    },
+    Function::nullable(90_001, "e", 2, traced).with(Volatility::Volatile),
+    Function::strict(90_002, "es", 2, traced).with(Volatility::Volatile),
+    Function::nullable(90_003, "eb", 2, traced).with(Volatility::Volatile),
 ];
 
 fn function(oid: u32) -> Option<&'static Function> {
@@ -149,7 +131,7 @@ fn storage(relation: u64, hidden: usize) -> MemStorage {
 
 struct Plan {
     relation: u64,
-    programs: Vec<(bool, Program)>,
+    programs: Vec<(bool, Arc<Program>)>,
     limits: Vec<(usize, (usize, usize))>,
 }
 
@@ -206,10 +188,11 @@ fn query(
     };
     if let Some(condition) = &select.where_clause {
         plan.programs
-            .push((false, lower(input, &[condition], &[])?));
+            .push((false, Arc::new(lower(input, &[condition], &[])?)));
     }
     let outputs: Vec<&Expr> = select.select_list.iter().map(|item| &item.expr).collect();
-    plan.programs.push((true, lower(input, &[], &outputs)?));
+    plan.programs
+        .push((true, Arc::new(lower(input, &[], &outputs)?)));
     if query_.limit.is_some() || query_.offset.is_some() {
         let limits = (
             number(query_.offset.as_ref()).unwrap_or(0),
@@ -241,9 +224,9 @@ fn run(plan: &Plan, size: usize, cap: usize, hidden: usize) -> (Vec<String>, Vec
     let mut operators: Vec<Box<dyn Operator>> = Vec::new();
     for (n, (project, program)) in plan.programs.iter().enumerate() {
         operators.push(if *project {
-            Compute::project(program.clone())
+            Compute::project(Arc::clone(program))
         } else {
-            Compute::filter(program.clone())
+            Compute::filter(Arc::clone(program))
         });
         for (_, (skip, take)) in plan.limits.iter().filter(|(after, _)| *after == n + 1) {
             operators.push(Box::new(Limit {
@@ -252,17 +235,17 @@ fn run(plan: &Plan, size: usize, cap: usize, hidden: usize) -> (Vec<String>, Vec
             }));
         }
     }
-    let scan = storage(plan.relation, hidden)
-        .scan(plan.relation, &[1, 2, 3, 4])
-        .unwrap();
-    let mut pipeline = Pipeline::new(scan, operators);
-    let (rows, error) = drain(&mut pipeline, &cx);
-    drop(pipeline);
-    assert_eq!(account.used(), 0);
+    let scan = storage(plan.relation, hidden).scan(&cx, plan.relation, &[1, 2, 3, 4]);
+    let (rows, error) = match scan {
+        Ok(scan) => drain(&mut Pipeline::new(scan, operators), &cx),
+        Err(error) => (Vec::new(), Some(error)),
+    };
     let error = error.map_or(String::new(), |error| {
         let parts = error.parts();
         format!("{}: {}", parts.sqlstate, parts.message)
     });
+    // An error holds the charge of its text, so it goes first.
+    assert_eq!(account.used(), 0);
     (CALLS.take(), rows, error)
 }
 

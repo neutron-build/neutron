@@ -12,9 +12,9 @@ use std::sync::Arc;
 
 use nucleus_exec::eval::Evaluator;
 use nucleus_exec::functions::Function;
-use nucleus_exec::memory::Account;
+use nucleus_exec::memory::{Account, List};
 use nucleus_exec::program::{Builder, Keep, Program, Reg, Test};
-use nucleus_exec::{Batch, Context, ExecError, Kind, Vector};
+use nucleus_exec::{Batch, Context, ExecError, Form, Kind, Type, Vector};
 
 use crate::catalog::{Catalog, CatalogId, FuncRef};
 use crate::statement::{CastMethod, Expr, Head, Held, IsTest};
@@ -39,15 +39,19 @@ enum Task<'e> {
     /// Drop the rows where a condition is not true.
     Where(&'e Expr, Held<'e>),
     /// Do this to the builder.
-    Do(Do),
+    Do(Do<'e>),
 }
 
-enum Do {
+enum Do<'e> {
     Filter,
     Output,
-    Call(CatalogId, usize, Kind),
-    /// A call with the integer constants a coercion or an input function takes as well.
-    CallWith(CatalogId, [i32; 2], Kind),
+    /// A call with the values of these expressions, and its result.
+    Call(CatalogId, &'e [Expr], Type),
+    /// The same of a length coercion, which takes the modifier and, some of them, whether the
+    /// cast is explicit as well.
+    Coerce(CatalogId, &'e [Expr], [i32; 2], Type),
+    /// The type's input function, of the last value.
+    Read(CatalogId, Type),
     Not,
     Is(Test),
     Distinct,
@@ -78,7 +82,7 @@ pub fn lower(
 ) -> Result<Program, ExecError> {
     let mut walk = Walk {
         input,
-        builder: Builder::new(),
+        builder: Builder::new(input.account),
         tasks: Vec::new(),
         results: Vec::new(),
         operands: Vec::new(),
@@ -117,9 +121,30 @@ fn unsupported(what: &str) -> ExecError {
     ExecError::NotSupported(what.to_owned())
 }
 
+const BOOL: Type = Type::of(16);
+const TEXT: Type = Type::of(25);
+
+/// The type of an expression's values. An `unknown` literal that nothing gave a type is text
+/// to PG 17.
+fn typed(expr: &Expr) -> Type {
+    if expr.ty().oid == crate::types::unknown().oid {
+        return TEXT;
+    }
+    Type {
+        oid: expr.ty().oid,
+        typmod: expr.ty().typmod,
+    }
+}
+
 /// The form of a type's values.
-fn kind(oid: u32) -> Result<Kind, ExecError> {
-    Kind::of(oid).ok_or_else(|| unsupported(&format!("values of the type with OID {oid}")))
+fn form(ty: Type) -> Result<Form, ExecError> {
+    let refused = || unsupported(&format!("values of the type with OID {}", ty.oid));
+    ty.form().ok_or_else(refused)
+}
+
+/// The type of a call's result, when values of it have a form.
+fn result(expr: &Expr) -> Result<Type, ExecError> {
+    form(typed(expr)).map(|_| typed(expr))
 }
 
 impl<'e> Walk<'_, 'e> {
@@ -145,7 +170,12 @@ impl<'e> Walk<'_, 'e> {
     }
 
     /// Put the arguments of `expr` before what is on the list already.
-    fn arguments(&mut self, expr: &'e Expr, held: Held<'e>, then: impl IntoIterator<Item = Do>) {
+    fn arguments(
+        &mut self,
+        expr: &'e Expr,
+        held: Held<'e>,
+        then: impl IntoIterator<Item = Do<'e>>,
+    ) {
         let at = self.tasks.len();
         self.tasks.extend(then.into_iter().map(Task::Do));
         self.tasks[at..].reverse();
@@ -177,11 +207,11 @@ impl<'e> Walk<'_, 'e> {
                 return Err(ExecError::Internal("an aggregate in an expression"));
             }
             Head::Func(call) => {
-                let call = Do::Call(call.function.id, count, kind(expr.ty().oid)?);
+                let call = Do::Call(call.function.id, expr.args(), result(expr)?);
                 self.arguments(expr, held, [call]);
             }
             Head::Op(op) => {
-                let call = Do::Call(op.function.id, count, kind(expr.ty().oid)?);
+                let call = Do::Call(op.function.id, expr.args(), result(expr)?);
                 self.arguments(expr, held, [call]);
             }
             Head::Not => self.arguments(expr, held, [Do::Not]),
@@ -197,29 +227,25 @@ impl<'e> Walk<'_, 'e> {
                 self.arguments(expr, held, [Do::Is(test)]);
             }
             Head::IsDistinctFrom { operator } => {
-                let equal = Do::Call(operator.function.id, 2, Kind::Bool);
+                let equal = Do::Call(operator.function.id, expr.args(), BOOL);
                 self.arguments(expr, held, [Do::AgainBoth, equal, Do::Distinct]);
             }
             Head::Nullif { function } => {
-                let equal = Do::Call(function.id, 2, Kind::Bool);
+                let equal = Do::Call(function.id, expr.args(), BOOL);
                 self.arguments(expr, held, [Do::AgainBoth, equal, Do::NullIf]);
             }
             Head::Cast(cast) => {
-                let to = kind(expr.ty().oid)?;
+                let to = result(expr)?;
                 match (&cast.method, &cast.function) {
                     (CastMethod::Binary | CastMethod::Relabel, _) => self.arguments(expr, held, []),
                     (CastMethod::Function, Some(function)) => {
-                        self.arguments(expr, held, [Do::Call(function.id, count, to)]);
+                        self.arguments(expr, held, [Do::Call(function.id, expr.args(), to)]);
                     }
                     (CastMethod::Io, _) => {
                         let from = expr.args().first().map_or(0, |arg| arg.ty().oid);
                         let output = self.type_function(from, false)?;
                         let input = self.type_function(expr.ty().oid, true)?;
-                        let with = [expr.ty().oid.cast_signed(), expr.ty().typmod];
-                        let steps = [
-                            Do::Call(output, 1, Kind::Bytes),
-                            Do::CallWith(input, with, to),
-                        ];
+                        let steps = [Do::Call(output, expr.args(), TEXT), Do::Read(input, to)];
                         self.arguments(expr, held, steps);
                     }
                     _ => return Err(unsupported("this cast")),
@@ -227,15 +253,12 @@ impl<'e> Walk<'_, 'e> {
             }
             Head::LengthCoercion { function, explicit } => {
                 let with = [expr.ty().typmod, i32::from(*explicit)];
-                self.arguments(
-                    expr,
-                    held,
-                    [Do::CallWith(function.id, with, kind(expr.ty().oid)?)],
-                );
+                let call = Do::Coerce(function.id, expr.args(), with, result(expr)?);
+                self.arguments(expr, held, [call]);
             }
             Head::And | Head::Or => self.gather(expr, held),
             Head::Coalesce => {
-                self.open(kind(expr.ty().oid)?, None);
+                self.open(form(typed(expr))?, None);
                 let held = held.below(expr);
                 self.tasks.push(Task::Do(Do::Close));
                 for (place, arg) in expr.args().iter().enumerate().rev() {
@@ -259,8 +282,8 @@ impl<'e> Walk<'_, 'e> {
     }
 
     /// The register of a construct's result, and the selection it narrows.
-    fn open(&mut self, kind: Kind, value: Option<bool>) {
-        self.builder.blank(kind, value);
+    fn open(&mut self, form: Form, value: Option<bool>) {
+        self.builder.blank(form, value);
         self.results.push(self.builder.last());
         self.builder.open();
     }
@@ -270,7 +293,7 @@ impl<'e> Walk<'_, 'e> {
     /// nodes deep, takes one result and one selection, not n.
     fn gather(&mut self, expr: &'e Expr, held: Held<'e>) {
         let and = matches!(expr.head(), Head::And);
-        self.open(Kind::Bool, Some(and));
+        self.open(Kind::Bool.into(), Some(and));
         let at = self.tasks.len();
         let mut nodes = vec![(expr, held)];
         while let Some((node, held)) = nodes.pop() {
@@ -292,7 +315,7 @@ impl<'e> Walk<'_, 'e> {
     }
 
     fn case(&mut self, expr: &'e Expr, held: Held<'e>, has_operand: bool) -> Result<(), ExecError> {
-        self.open(kind(expr.ty().oid)?, None);
+        self.open(form(typed(expr))?, None);
         let held = held.below(expr);
         let (operand, rest) = expr.args().split_at(usize::from(has_operand));
         let (whens, otherwise) = rest.as_chunks::<2>();
@@ -315,25 +338,30 @@ impl<'e> Walk<'_, 'e> {
         Ok(())
     }
 
-    fn step(&mut self, step: Do) -> Result<(), ExecError> {
+    fn step(&mut self, step: Do<'e>) -> Result<(), ExecError> {
         let result = self.results.last().copied();
         let result = || result.ok_or(ExecError::Internal("a result of nothing"));
         match step {
             Do::Filter => self.builder.filter(),
             Do::Output => self.builder.output(),
-            Do::Call(id, count, kind) => {
-                let function = self.function(id)?;
-                self.builder.call(function, count, kind);
+            Do::Call(id, args, result) => {
+                let types: Vec<Type> = args.iter().map(typed).collect();
+                self.builder.call(self.function(id)?, &types, result);
             }
-            Do::CallWith(id, with, kind) => {
+            Do::Coerce(id, args, with, result) => {
                 let function = self.function(id)?;
+                let mut types: Vec<Type> = args.iter().map(typed).collect();
                 for value in with {
-                    let mut cell = Vector::new(Kind::Int4, 1, self.input.account)?;
-                    cell.cells_mut::<i32>()?[0] = value;
-                    self.builder.constant(Arc::new(cell.into_constant()?));
+                    if types.len() < function.args {
+                        let mut cell = Vector::new(Kind::Int4, 1, self.input.account)?;
+                        cell.cells_mut::<i32>()?[0] = value;
+                        self.builder.constant(Arc::new(cell.into_constant()?));
+                        types.push(if types.len() == 1 { Type::of(23) } else { BOOL });
+                    }
                 }
-                self.builder.call(function, 3, kind);
+                self.builder.call(function, &types, result);
             }
+            Do::Read(id, to) => self.builder.call(self.function(id)?, &[TEXT], to),
             Do::Not => self.builder.not(),
             Do::Is(test) => self.builder.is(test),
             Do::Distinct => self.builder.distinct(),
@@ -386,13 +414,8 @@ impl<'e> Walk<'_, 'e> {
     /// A constant's value, which its type's input function reads from its text. The binder
     /// has checked the text (`Catalog::input`), so an error here is no row's.
     fn constant(&self, expr: &Expr, text: Option<&str>) -> Result<Arc<Vector>, ExecError> {
-        // An `unknown` literal that nothing gave a type is text to PG 17.
-        let oid = if expr.ty().oid == crate::types::unknown().oid {
-            25
-        } else {
-            expr.ty().oid
-        };
-        let form = kind(oid)?;
+        let ty = typed(expr);
+        let form = form(ty)?;
         let Some(text) = text else {
             let mut null = Vector::new(form, 1, self.input.account)?;
             null.set_all_null()?;
@@ -400,34 +423,26 @@ impl<'e> Walk<'_, 'e> {
         };
         let mut bytes = Vector::new(Kind::Bytes, 1, self.input.account)?;
         bytes.set_bytes(0, text.as_bytes())?;
-        if form == Kind::Bytes && matches!(oid, 25 | 1043) {
+        if matches!(ty.oid, 25 | 1043) {
             return Ok(Arc::new(bytes.into_constant()?));
         }
-        let mut program = Builder::new();
+        let mut program = Builder::new(self.input.account);
         program.column(0);
-        for value in [oid.cast_signed(), expr.ty().typmod] {
-            let mut cell = Vector::new(Kind::Int4, 1, self.input.account)?;
-            cell.cells_mut::<i32>()?[0] = value;
-            program.constant(Arc::new(cell.into_constant()?));
-        }
-        program.call(self.function(self.type_function(oid, true)?)?, 3, form);
+        let input = self.function(self.type_function(ty.oid, true)?)?;
+        program.call(input, &[TEXT], ty);
         program.output();
-        let batch = Batch::new(1, vec![Arc::new(bytes)])?;
-        let cx = Context {
-            account: Arc::clone(self.input.account),
-            interrupt: Arc::default(),
-            batch_rows: 1,
-            parameters: Vec::new(),
-        };
+        let columns = List::of([Arc::new(bytes)], self.input.account)?;
+        let batch = Batch::new(1, columns)?;
+        let cx = Context::new(Arc::clone(self.input.account));
         let done = Evaluator::new().run(&program.finish()?, &batch, &cx)?;
         if let Some(fault) = done.fault {
             return Err(fault.error);
         }
-        let value = done.columns.into_iter().next().and_then(Arc::into_inner);
-        Ok(Arc::new(
-            value
-                .ok_or(ExecError::Internal("a constant without a value"))?
-                .into_constant()?,
-        ))
+        let (mut columns, value) = (
+            done.columns,
+            ExecError::Internal("a constant without a value"),
+        );
+        let value = columns.pop().and_then(Arc::into_inner).ok_or(value)?;
+        Ok(Arc::new(value.into_constant()?))
     }
 }
