@@ -951,7 +951,7 @@ fn the_kit_has_a_value_of_every_form() {
         (
             Form::Array(Kind::Bytes),
             &[Value::Array(NESTED), Value::Array(&[]), Value::Null],
-            "{a,NULL,} {} NULL",
+            "{a,NULL,\"\"} {} NULL",
         ),
     ];
     let (_, of) = account(1 << 16);
@@ -962,4 +962,68 @@ fn the_kit_has_a_value_of_every_form() {
             .collect();
         assert_eq!((all.join(" "), vector.form()), (wanted.to_owned(), form));
     }
+    the_kit_tells_values_apart(&of);
+}
+
+/// What `array_out` of 17.11 gives for arrays of text, and that no two values are equal which
+/// `psql` may print alike.
+fn the_kit_tells_values_apart(of: &Arc<dyn Account>) {
+    use Value::{Array, Bytes, Null, Text};
+    let one = |value| {
+        let form = match value {
+            Array(_) => Form::Array(Kind::Bytes),
+            _ => Kind::Bytes.into(),
+        };
+        values::vector(form, &[value], of).unwrap()
+    };
+    let arrays: [(&[Value], &str); 19] = [
+        (&[Text("a,b")], r#"{"a,b"}"#),
+        (&[Text("a"), Text("b")], "{a,b}"),
+        (&[Text("NULL")], r#"{"NULL"}"#),
+        (&[Text("null"), Text("Nulls")], r#"{"null",Nulls}"#),
+        (&[Null], "{NULL}"),
+        (&[Text("")], r#"{""}"#),
+        (&[], "{}"),
+        (&[Text("a\"b")], r#"{"a\"b"}"#),
+        (&[Text("a\\b")], r#"{"a\\b"}"#),
+        (&[Text("{")], r#"{"{"}"#),
+        (&[Text("}")], r#"{"}"}"#),
+        (&[Text("a b")], r#"{"a b"}"#),
+        (&[Text("a\tb")], "{\"a\tb\"}"),
+        (&[Text("a\nb")], "{\"a\nb\"}"),
+        (&[Text("a\rb")], "{\"a\rb\"}"),
+        (&[Text("a\x0bb")], "{\"a\x0bb\"}"),
+        (&[Text("a\x0cb")], "{\"a\x0cb\"}"),
+        (&[Text("a\u{a0}b")], "{a\u{a0}b}"),
+        (&[Text("x'y;z|w"), Bytes(&[0xff])], r#"{x'y;z|w,"\\xff"}"#),
+    ];
+    for (n, (elements, wanted)) in arrays.into_iter().enumerate() {
+        let mine = one(Array(elements));
+        assert_eq!(values::text(&mine, 0), wanted);
+        for (_, (others, _)) in arrays.into_iter().enumerate().filter(|(m, _)| *m != n) {
+            assert_ne!(values::read(&mine, 0), values::read(&one(Array(others)), 0));
+        }
+    }
+    for (left, right, words) in [
+        (Text("NULL"), Null, "NULL"),
+        (Text("\\xff"), Bytes(&[0xff]), "\\xff"),
+        (
+            Array(&[Text("\\xff")]),
+            Array(&[Bytes(&[0xff])]),
+            r#"{"\\xff"}"#,
+        ),
+    ] {
+        let (left, right) = (one(left), one(right));
+        assert_eq!([&left, &right].map(|v| values::text(v, 0)), [words; 2]);
+        assert_eq!(values::read(&left, 0), values::read(&left, 0));
+        assert_ne!(values::read(&left, 0), values::read(&right, 0));
+    }
+    // The form counts: a 7 of one type is no 7 of another.
+    let seven = |form: Kind, value| values::vector(form, &[value], of).unwrap();
+    let (int, short) = (
+        seven(Kind::Int4, Value::Int(7)),
+        seven(Kind::Int2, Value::Int2(7)),
+    );
+    assert_eq!(values::text(&int, 0), values::text(&short, 0));
+    assert_ne!(values::read(&int, 0), values::read(&short, 0));
 }

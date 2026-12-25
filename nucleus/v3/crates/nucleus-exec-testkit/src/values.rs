@@ -104,62 +104,124 @@ pub fn batch(columns: Vec<Arc<Vector>>, rows: Option<&[u16]>) -> Result<Batch, E
     }
 }
 
-/// A value for a test to compare, NULL as `NULL`: no two that differ look alike. bool, the
-/// integers, text, uuid and a numeric without bytes are as `psql -At` prints them. The others
-/// are in words of this file's own, for PG's need the type and the session, and are the type's
-/// output function's to give.
-pub fn text(vector: &Vector, row: usize) -> String {
+/// A value as it stands in a vector, for the kit to compare one answer with another: two are
+/// equal when their forms are, both are NULL or neither, and so is what they hold.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Got {
+    form: Form,
+    cell: Cell,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Cell {
+    Null,
+    /// One without bytes in the heap, in words of which each value has its own.
+    Fixed(String),
+    Bytes(Vec<u8>),
+    Big(Vec<u8>),
+    Array(Vec<u8>, Vec<Got>),
+}
+
+/// The value of a row.
+pub fn read(vector: &Vector, row: usize) -> Got {
+    let form = vector.form();
     if vector.is_null(row) {
-        return "NULL".to_owned();
+        let cell = Cell::Null;
+        return Got { form, cell };
     }
     let at = row * vector.stride();
-    match vector.data() {
-        Data::Bool(cells) => if cells[at] { "t" } else { "f" }.to_owned(),
-        Data::Int2(cells) => cells[at].to_string(),
-        Data::Int4(cells) => cells[at].to_string(),
-        Data::Int8(cells) => cells[at].to_string(),
-        Data::Float4(cells) => cells[at].to_string(),
-        Data::Float8(cells) => cells[at].to_string(),
+    let bytes = |span: Span| vector.bytes(span).unwrap().to_vec();
+    let cell = match vector.data() {
+        Data::Bool(cells) => Cell::Fixed(if cells[at] { "t" } else { "f" }.to_owned()),
+        Data::Int2(cells) => Cell::Fixed(cells[at].to_string()),
+        Data::Int4(cells) => Cell::Fixed(cells[at].to_string()),
+        Data::Int8(cells) => Cell::Fixed(cells[at].to_string()),
+        Data::Float4(cells) => Cell::Fixed(cells[at].to_string()),
+        Data::Float8(cells) => Cell::Fixed(cells[at].to_string()),
         Data::Numeric(cells) => match cells[at] {
-            Num::Small { digits, scale } => decimal(digits, usize::from(scale)),
-            Num::Big(span) => format!("big {}", hex(vector.bytes(span).unwrap())),
-            other => format!("{other:?}"),
+            Num::Small { digits, scale } => Cell::Fixed(decimal(digits, usize::from(scale))),
+            Num::Big(span) => Cell::Big(bytes(span)),
+            other => Cell::Fixed(format!("{other:?}")),
         },
         Data::Interval(cells) => {
             let of = cells[at];
-            format!("{} mons {} days {} us", of.months, of.days, of.micros)
+            Cell::Fixed(format!(
+                "{} mons {} days {} us",
+                of.months, of.days, of.micros
+            ))
         }
         Data::Uuid(cells) => {
             let hex = hex(&cells[at]);
             let part = |from: usize, to: usize| &hex[from..to];
-            [
+            let parts = [
                 part(0, 8),
                 part(8, 12),
                 part(12, 16),
                 part(16, 20),
                 part(20, 32),
-            ]
-            .join("-")
+            ];
+            Cell::Fixed(parts.join("-"))
         }
-        Data::Bytes(_) => {
-            let bytes = vector.get_bytes(row).unwrap();
-            let text = std::str::from_utf8(bytes);
-            text.map_or_else(|_| format!("\\x{}", hex(bytes)), str::to_owned)
-        }
+        Data::Bytes(cells) => Cell::Bytes(bytes(cells[at])),
         Data::Array(cells, elements) => {
             let of = cells[at].elements;
             let all = of.start as usize..(of.start + of.len) as usize;
-            let all: Vec<String> = all.map(|at| text(elements, at)).collect();
-            let shape = vector.bytes(cells[at].shape).unwrap();
-            let shape = if shape.is_empty() {
-                String::new()
-            } else {
-                format!("{}=", hex(shape))
-            };
-            format!("{shape}{{{}}}", all.join(","))
+            let all = all.map(|at| read(elements, at)).collect();
+            Cell::Array(bytes(cells[at].shape), all)
         }
         other => panic!("no text for {other:?}"),
+    };
+    Got { form, cell }
+}
+
+/// The text of a value: bool, the integers, text, uuid and a numeric without bytes as
+/// `psql -At` prints them, NULL as `NULL`, and an array of one dimension with lower bound 1 as
+/// `array_out` of 17.11 puts its elements' texts together. The others are in words of this
+/// file's own, for PG's need the type and the session, and are the type's output function's to
+/// give.
+///
+/// As in `psql`, two values may look alike: the text `NULL` and a NULL that is no element, and
+/// bytes that are no UTF-8 and the text of their digits. What must tell these apart compares
+/// [`Got`]s.
+impl std::fmt::Display for Got {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.cell {
+            Cell::Null => f.write_str("NULL"),
+            Cell::Fixed(words) => f.write_str(words),
+            Cell::Big(bytes) => write!(f, "big {}", hex(bytes)),
+            Cell::Bytes(bytes) => match std::str::from_utf8(bytes) {
+                Ok(text) => f.write_str(text),
+                Err(_) => write!(f, "\\x{}", hex(bytes)),
+            },
+            Cell::Array(shape, elements) => {
+                if !shape.is_empty() {
+                    write!(f, "{}=", hex(shape))?;
+                }
+                let all: Vec<String> = elements.iter().map(Got::element).collect();
+                write!(f, "{{{}}}", all.join(","))
+            }
+        }
     }
+}
+
+impl Got {
+    /// As an array's element: in quotes when the text would else read as something other than
+    /// itself, by the rules of `array_out`.
+    fn element(&self) -> String {
+        let text = self.to_string();
+        let special = |c: char| matches!(c, '{' | '}' | ',' | '"' | '\\' | ' ' | '\t'..='\r');
+        let plain = !text.is_empty() && !text.eq_ignore_ascii_case("null");
+        if self.cell == Cell::Null || (plain && !text.contains(special)) {
+            return text;
+        }
+        let escaped = text.replace('\\', "\\\\").replace('"', "\\\"");
+        format!("\"{escaped}\"")
+    }
+}
+
+/// The text of a row's value, as [`Got`] prints it.
+pub fn text(vector: &Vector, row: usize) -> String {
+    read(vector, row).to_string()
 }
 
 fn hex(bytes: &[u8]) -> String {
