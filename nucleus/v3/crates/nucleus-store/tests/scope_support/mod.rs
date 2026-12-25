@@ -24,6 +24,11 @@
 //! - **wait:** no wait for a load or for an unpin while it holds a page being
 //!   loaded or a map latch (§5.3: map latches' "holders wait for no frame or
 //!   load"), none for the gate under any latch.
+//! - **gate** (card SCALE-3A; §5.6 "Acquisition"): a thread that holds the gate
+//!   does not take it again, and gives it back only after the last latch it
+//!   took under it; a latch it held before, as an evictor holds its victim's
+//!   before it tries the gate, may stay. At a storage call's return it holds
+//!   no gate (the rule *scope*).
 //!
 //! A try is never judged as a request (§5.3's `try_latch` exception), and what
 //! it granted is held like any other latch.
@@ -50,6 +55,9 @@ struct Held {
     inners: u32,
     loading: Vec<(PageKey, FrameId)>,
     pins: Vec<PageKey>,
+    /// The gate, if it holds it: the frames it had latched, and the MapInners,
+    /// when it was granted.
+    gate: Option<(Vec<FrameId>, u32)>,
 }
 
 #[derive(Default)]
@@ -144,6 +152,7 @@ impl Tracker {
             if !held.latches.is_empty()
                 || held.inners > 0
                 || !held.loading.is_empty()
+                || held.gate.is_some()
                 || held.pins.len() != pins
             {
                 violations.push(format!(
@@ -212,10 +221,20 @@ impl Tracker {
                     }
                 }
                 At::LatchGranted => held.latches.push((key, frame)),
-                At::LatchReleased => forget(&mut held.latches, |&(_, f)| f == frame),
+                At::LatchReleased => {
+                    forget(&mut held.latches, |&(_, f)| f == frame);
+                    if let Some((before, _)) = &mut held.gate {
+                        before.retain(|&f| f != frame);
+                    }
+                }
                 At::MapLatching if held.inners > 0 || map_leaf(held) => broken("map", held),
                 At::MapLatched => held.inners += 1,
-                At::MapUnlatched => held.inners = held.inners.saturating_sub(1),
+                At::MapUnlatched => {
+                    held.inners = held.inners.saturating_sub(1);
+                    if let Some((_, before)) = &mut held.gate {
+                        *before = held.inners.min(*before);
+                    }
+                }
                 At::MapLeafRefSetting if held.latches.iter().any(|&(_, f)| f == frame) => {
                     broken("map", held);
                 }
@@ -233,6 +252,25 @@ impl Tracker {
                     if !held.latches.is_empty() || held.inners > 0 =>
                 {
                     broken("wait", held);
+                }
+                At::GateSharedBlocking | At::GateExclusiveWaiting if held.gate.is_some() => {
+                    broken("gate", held);
+                }
+                At::GateGranted => {
+                    if held.gate.is_some() {
+                        broken("gate", held);
+                    }
+                    let before = held.latches.iter().map(|&(_, f)| f).collect();
+                    held.gate = Some((before, held.inners));
+                }
+                At::GateReleased => {
+                    if let Some((before, inners)) = &held.gate
+                        && (held.inners > *inners
+                            || held.latches.iter().any(|(_, f)| !before.contains(f)))
+                    {
+                        broken("gate", held);
+                    }
+                    held.gate = None;
                 }
                 At::Pinned => held.pins.push(key),
                 At::Unpinned => forget(&mut held.pins, |&k| k == key),
