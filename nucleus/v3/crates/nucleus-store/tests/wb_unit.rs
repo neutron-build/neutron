@@ -2452,8 +2452,9 @@ fn touch_fixture() -> Result<(Pool<WbFile, StdPrimitives>, u64, u64), StoreError
 ///
 /// Mutant WRITE-GUARD-SKIP-MAP (`set_entry_locked`'s call replaced by the
 /// mark alone, the Base's line, which copies nothing: (a) and (b) fail at
-/// `reserve_find`); through `write_guard`'s W2: TAKEN-NEVER,
-/// COPY-CLEAN-MAPLEAF, COPY-SKIPPED; WG-NO-MARK ((a), (b)).
+/// `reserve_find`); through `write_guard`'s W2: COPY-CLEAN-MAPLEAF,
+/// COPY-SKIPPED; WG-NO-MARK ((a), (b)). No map phase runs here, so nothing is
+/// taken: TAKEN-NEVER is `taken_rules`'s (`tests/ck_map.rs`).
 #[test]
 fn touch_check_table() {
     // (b) y touched under the dirty MapLeaf 1: the eviction goes on, and

@@ -1393,6 +1393,17 @@ pub struct ListProbe<'p, P: Primitives = StdPrimitives> {
 }
 
 impl<P: Primitives> ListProbe<'_, P> {
+    /// The list's `open_for`, unchanged: a test opens it for image 0, which
+    /// no flip of a pool does, since a pool's epoch starts at 1 (card
+    /// A-7b-F1, S-CHI-F2).
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Internal`], raised, for a list that holds records.
+    pub fn open_for(&self, image: u32) -> Result<(), StoreError> {
+        self.list.open_for(self.poison, image)
+    }
+
     /// The list's `append`, unchanged.
     ///
     /// # Errors

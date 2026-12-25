@@ -3684,3 +3684,52 @@ fn frame_take_after_latch_case() -> Result<(), String> {
     }
     Ok(())
 }
+
+/// `kept_place_taken` (S-CHI-F2; S-STORE §4.4 "Kept homes": a second kept home
+/// of one MapLeaf is XX000): the place still holds image 1's kept home when
+/// image 2's comes, since a flip over an open, empty list abandoned image 1
+/// and no map phase cleared it. Written over, the first one's slot would be
+/// lost without a word. Mutant KEPT-WRITES-OVER.
+#[test]
+fn kept_place_taken() {
+    let (_file, pool) = wb_pool::<StdPrimitives>(min_f(3), 4, 600, 1, H_MIN_TEST).unwrap();
+    made_and_evicted(&pool, 1, 0x11).unwrap();
+    evict_out(&pool, mapleaf(0)).unwrap();
+    let h = pool.latch_leaf_parent(0).unwrap().leaf_ref();
+    assert_eq!(s1_flip(&pool).unwrap(), 2);
+    touched_and_evicted(&pool, 1, 0x12).unwrap();
+    evict_out(&pool, mapleaf(0)).unwrap();
+    assert_eq!(pool.slot_use(h.slot).unwrap(), SlotUse::Used, "h is kept");
+    assert_eq!(s1_flip(&pool).unwrap(), 3);
+    touched_and_evicted(&pool, 1, 0x13).unwrap();
+    let refused = evict_out(&pool, mapleaf(0));
+    assert!(
+        matches!(refused, Err(StoreError::Internal(_))),
+        "a second kept home, of a later epoch than the first, gave {refused:?}"
+    );
+    assert_eq!(pool.poison().class(), Some(Sqlstate::InternalError));
+    assert_eq!(pool.slot_use(h.slot).unwrap(), SlotUse::Used);
+}
+
+/// `kept_home_of_epoch_zero` (S-CHI-F2): a null place takes a first kept home
+/// of epoch 0, the epoch that a null ref carries too, and refuses a second. By
+/// the seams alone: a pool's epoch starts at 1, so no flip opens image 0.
+/// Mutant KEPT-EPOCH-COMPARED.
+#[test]
+fn kept_home_of_epoch_zero() {
+    let (_file, pool) = wb_pool::<StdPrimitives>(min_f(3), 4, 600, 1, H_MIN_TEST).unwrap();
+    made_and_evicted(&pool, 1, 0x11).unwrap();
+    evict_out(&pool, mapleaf(0)).unwrap();
+    let h = pool.latch_leaf_parent(0).unwrap().leaf_ref();
+    let zero = Ref { epoch: 0, ..h };
+    pool.image_list_probe().unwrap().open_for(0).unwrap();
+    pool.set_open_home_for_tests(0, zero).unwrap();
+    let first = pool.set_open_home_for_tests(0, h);
+    assert!(first.is_ok(), "a first kept home gave {first:?}");
+    pool.set_open_home_for_tests(0, zero).unwrap();
+    let second = pool.set_open_home_for_tests(0, h);
+    assert!(
+        matches!(second, Err(StoreError::Internal(_))),
+        "a second kept home gave {second:?}"
+    );
+}

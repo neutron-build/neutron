@@ -128,7 +128,9 @@
 //!   in the hold of the latch that chose, once the reserve's and the list's
 //!   looks find nothing: "has no epoch-`k` content and is not part of image
 //!   `k`". A kept home is freed by M5 alone, so its read needs no look at
-//!   the refs. Mutants KEPT-HOME-UNREAD, KEPT-UNDER-NEWER, TAKEN-BEFORE-READ, SLOT-NO-RECHECK, RECHECK-IGNORES-RECORD,
+//!   the refs; the looks for a frame, a copy and a record stay (S-CHI-F1).
+//!   Mutants KEPT-HOME-UNREAD, KEPT-UNDER-NEWER, KEPT-NO-RECHECK,
+//!   TAKEN-BEFORE-READ, SLOT-NO-RECHECK, RECHECK-IGNORES-RECORD,
 //!   RECHECK-RECORD-FIRST, NULL-BASE-UNCHECKED, EPOCH-K-HOME-CURRENT.
 //! - **The image's bits** (card A-7b; §13 step 2: "Image `k`'s slot bitmap is
 //!   derived from its built map, not from the list (I-FREE-EXACT)"). For each

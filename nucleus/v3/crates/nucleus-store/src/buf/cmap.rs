@@ -775,7 +775,12 @@ impl<P: Primitives> CurrentMap<P> {
     /// Card A-7b-F1: in the same hold, if the superseded home holds the
     /// MapLeaf's content for the image being built ([`ImageList::keeps`]), it
     /// is put in [`InnerBody::kept`], and the answer is `true` as for a listed
-    /// one: the map phase frees both. `latching` is
+    /// one: the map phase frees both. A place that already holds a kept home,
+    /// of whatever epoch, is an engine invariant violation (§4.4; S-CHI-F2):
+    /// written over, that home's slot would be lost. The question is whether
+    /// the place is null, not its epoch, which a null ref has too: 0, that of
+    /// image 0's homes. Tests `kept_place_taken`, `kept_home_of_epoch_zero`;
+    /// mutants KEPT-WRITES-OVER, KEPT-EPOCH-COMPARED. `latching` is
     /// called once, after the MapInner is found and before its latch is
     /// taken (card A-3c-C-G: E6's `MapLeafRefLatching`).
     pub(crate) fn set_mapleaf_ref(
@@ -818,11 +823,11 @@ impl<P: Primitives> CurrentMap<P> {
                     .kept
                     .get_mut(j)
                     .ok_or_else(|| StoreError::Invalid("a kept home past the fanout".into()))?;
-                // One MapLeaf has one home of the image's epoch at the flip.
-                if kept.epoch == old.epoch {
+                // One MapLeaf has one home of the image's epoch at the flip,
+                // and M5 cleared the place for the image before.
+                if !kept.is_null() {
                     return Err(StoreError::Internal(format!(
-                        "MapLeaf {i} has two homes of epoch {}: {kept:?} and {old:?} (S-STORE §4.4)",
-                        old.epoch
+                        "MapLeaf {i} has a second kept home: {kept:?} and {old:?} (S-STORE §4.4)"
                     )));
                 }
                 *kept = old;

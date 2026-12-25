@@ -3311,9 +3311,17 @@ struct RecordRun {
 /// claim appends its record before it makes its copy unfindable"): C chose
 /// M's image ref, and its re-check finds the claim's record. Mutant
 /// RECHECK-IGNORES-RECORD.
+///
+/// Both cases of S-CHI-F1: M's home at the flip is from before epoch `k`, and
+/// C's choice is M's image ref; or it is of epoch `k`, older than M's content
+/// all the same, so that M's eviction keeps it and C's choice is that kept
+/// home, which the re-check must refuse too. Mutant KEPT-NO-RECHECK (no
+/// re-check when the base is a kept home).
 #[test]
 fn t_step2_record() {
-    record_case(false).unwrap_or_else(|e| panic!("{e}"));
+    for kept in [false, true] {
+        record_case(false, kept).unwrap_or_else(|e| panic!("kept home {kept}: {e}"));
+    }
 }
 
 /// 17 `t_step2_record_order` (Work 17; S-STORE §15 I-CKPT-AT-T: "Its order
@@ -3323,15 +3331,18 @@ fn t_step2_record() {
 /// looks at the list. Mutant RECHECK-RECORD-FIRST.
 #[test]
 fn t_step2_record_order() {
-    record_case(true).unwrap_or_else(|e| panic!("{e}"));
+    for kept in [false, true] {
+        record_case(true, kept).unwrap_or_else(|e| panic!("kept home {kept}: {e}"));
+    }
 }
 
 /// The record variant's controller (`order_run` false: Work 16, C paused at
 /// its choice of M's slot; `order_run` true: Work 17, C paused at the first
-/// look of its re-check): C the checkpoint, paused after its look for a copy
+/// look of its re-check; `kept`: M's home at the flip is of epoch 2, so C's
+/// base is that kept home): C the checkpoint, paused after its look for a copy
 /// of M; W's steps on the controller; Y the claim of M's copy, paused at its
 /// write.
-fn record_case(order_run: bool) -> Result<(), String> {
+fn record_case(order_run: bool, kept: bool) -> Result<(), String> {
     let TwoCkpt {
         file,
         pool,
@@ -3342,6 +3353,13 @@ fn record_case(order_run: bool) -> Result<(), String> {
     // epoch 2); pages 5, 9 and 13 touched and evicted (MapLeafs 1–3 dirty at
     // content epoch 2, resident); M stays resident too, dirty, its home `h0`
     // older than its content (card A-7b-F1: only a dirty MapLeaf is copied).
+    // With `kept`, M is written once before that, its home then of epoch 2.
+    if kept {
+        touched_and_evicted(&pool, 1, 0xA0)?;
+        slots.page_evicted(&file, 1)?;
+        evicted(&pool, mapleaf(0))?;
+        slots.mapleaf_evicted(&file, 0, false)?;
+    }
     touched_and_evicted(&pool, 1, 0xA1)?;
     slots.page_evicted(&file, 1)?;
     oracle.wrote(1, 0xA1);
@@ -3350,7 +3368,17 @@ fn record_case(order_run: bool) -> Result<(), String> {
         slots.page_evicted(&file, x)?;
         oracle.wrote(x, m);
     }
-    let h0 = pool.latch_leaf_parent(0).map_err(said)?.leaf_ref().slot;
+    let at_flip = pool.latch_leaf_parent(0).map_err(said)?.leaf_ref();
+    if (at_flip.epoch == 2) != kept {
+        return Err(format!("M's home at the flip is {at_flip:?}"));
+    }
+    let h0 = at_flip.slot;
+    // The slot C must choose first.
+    let base = if kept {
+        h0
+    } else {
+        pool.image_ref(0, 0).map_err(said)?.slot
+    };
     if pool.frame_of(mapleaf(0)).map_err(said)?.is_none() {
         return Err("M is not resident at the flip".into());
     }
@@ -3379,6 +3407,7 @@ fn record_case(order_run: bool) -> Result<(), String> {
     // or on M's build, rather than on an event that never comes.
     pz.report(HookPoint::LatchQueued, mapleaf(3));
     pz.report(HookPoint::MapBuilt, mapleaf(0));
+    let mut reads_before = 0;
     let run = thread::scope(|s| -> Result<RecordRun, String> {
         let _release = ReleaseAllOnDrop(&pz);
         let c = spawn(s, &pz, "C", || s1_checkpoint(&pool).map_err(said));
@@ -3444,6 +3473,7 @@ fn record_case(order_run: bool) -> Result<(), String> {
             });
         }
         let at_pause = claim_pause(&pool, mapleaf(3), ImageKey::map(0, 0), f_n)?;
+        reads_before = file.reads().len();
         pz.release(HookPoint::MapSourceFrame, mapleaf(0));
         // A-3c-C-D-F1 (b): the wait also ends on C's queueing on MapLeaf 3's
         // latch, which the paused Y holds, and on M's build (C took M with no
@@ -3587,6 +3617,10 @@ fn record_case(order_run: bool) -> Result<(), String> {
         return Err(format!(
             "C's first event after its release was {first_after:?}, not one of {expected:?}"
         ));
+    }
+    let read = file.reads().get(reads_before).map(|r| r.0 / PS64);
+    if read != Some(base) {
+        return Err(format!("C read slot {read:?} first, not its base {base}"));
     }
     r_y.map_err(|e| format!("Y's first touch: {e}"))?;
     if !order_run && (after_y.0 != Ok(None) || after_y.1.as_ref().ok().is_none_or(|r| r.is_none()))
