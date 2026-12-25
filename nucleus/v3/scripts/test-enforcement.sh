@@ -3620,6 +3620,10 @@ if os.environ.get("E2E_NO_UNSHARE"):
     rc.UNSHARE = None
 if os.environ.get("E2E_NO_GIT"):
     rc.GIT = None
+# The runner gives its containment probe 30 s. Beside whole gates it has needed more,
+# and the runner refused to start (row GF). 300 s here, as for the limits below.
+real_run = rc.subprocess.run
+rc.subprocess.run = lambda *a, timeout=None, **k: real_run(*a, timeout=timeout and max(timeout, 300), **k)
 rc.NO_OUTPUT_S, rc.STALL_S = int(os.environ.get("E2E_NO_OUTPUT_S", 300)), int(os.environ.get("E2E_STALL_S", 1))
 class Recorded:  # a no-output limit of 1 s that waits for a new line in the file
     path, lines = pathlib.Path(os.environ.get("E2E_NO_OUTPUT_ON", "/nonexistent")), 0
