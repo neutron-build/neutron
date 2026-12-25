@@ -2706,9 +2706,22 @@ expect_ok "(i) a rev-list that answers nothing is a problem (Python)" out_has "v
 # processor time; the measured times print in the row output.
 # cost LABEL CMD...: CMD succeeds and takes under 2 s of processor time, its own and
 # its children's (ENF-ZRACE-1). Never the clock: beside whole gates 40 ms of work has
-# taken 3.6 s, which says nothing about the code.
-cost() { local label=$1 rc=0 u s w ms TIMEFORMAT='%3U %3S %3R'; shift
-  { time "$@" 2>&3; } 3>&2 2>"$t/cost" || rc=$?
+# taken 3.6 s, which says nothing about the code. Processor time does not see a wait, so
+# CMD may not sleep either: not in Python, not in the shell, not as a program.
+mkdir "$t/nosleep"
+cat >"$t/nosleep/sitecustomize.py" <<'P'
+import os, sys, time
+real = time.sleep
+def sleep(s):  # subprocess sleeps while it waits for a child with a time limit: no wait of CMD's
+    if sys._getframe(1).f_globals.get("__name__") != "subprocess":
+        open(os.environ["COST_SLEPT"], "a").write(f"time.sleep {s}\n")
+    real(s)
+time.sleep = sleep
+P
+printf '#!/bin/sh\necho "sleep $*" >>"$COST_SLEPT"\n' >"$t/nosleep/sleep"; chmod +x "$t/nosleep/sleep"
+cost() { local label=$1 rc=0 u s w ms TIMEFORMAT='%3U %3S %3R'; shift; rm -f "$t/slept"
+  { time COST_SLEPT=$t/slept PYTHONPATH=$t/nosleep PATH=$t/nosleep:$PATH "$@" 2>&3; } 3>&2 2>"$t/cost" || rc=$?
+  [ ! -e "$t/slept" ] || { echo "$label slept:"; cat "$t/slept"; return 1; }
   read -r u s w <"$t/cost" || return 1
   ms=$((10#${u//[.,]/} + 10#${s//[.,]/})); echo "     $label: ${ms} ms of processor time, $w s by the clock"
   [ "$rc" -eq 0 ] && [ "$ms" -lt 2000 ]; }
@@ -3488,6 +3501,11 @@ for a in ${inv[$i]}; do
     holdgroup) echo '{"type":"step_finish","sessionID":"ses_fake","part":{"tokens":{"input":1234,"output":56,"reasoning":7}}}'
       sleep 300 & echo $! >"$FAKE_OC_N.held"; exec sleep 300 ;;
     mute) sleep 30; exit 0 ;;
+    # An attempt that has printed and still runs (XTK): .said appears once the runner's
+    # log holds the line. It ends once the runner has met its no-output limit
+    # (.said.met, the driver's), or after 20 s if the runner never asks about it.
+    talk) echo '{}'; while [ ! -s "$E2E/cards/logs/$id.attempt1.jsonl" ] && [ "$SECONDS" -lt 300 ]; do sleep 0.05; done
+      echo said >"$FAKE_OC_N.said"; i=$SECONDS; while [ ! -e "$FAKE_OC_N.said.met" ] && [ $((SECONDS - i)) -lt 20 ]; do sleep 0.05; done; sleep 1 ;;
     refmove) git fetch -q . +HEAD:refs/heads/main ;;
     foreign) o=$(git commit-tree "nucleus/v3-scaffold^{tree}" -p nucleus/v3-scaffold -m "nucleus v3: ZF work")
       git update-ref refs/heads/card/v3-ZF "$o"; git update-ref refs/heads/scratch/passZ "$o"
@@ -3520,7 +3538,7 @@ for a in ${inv[$i]}; do
     setsidforge) ps -o pgid=,sid= -p $$ >"$FAKE_OC_N.ocid"
       printf '%s %s %s\n' "$(readlink /proc/self/ns/pid)" "$$" "$(id -u)" >"$FAKE_OC_N.ocns"
       trap '' TERM
-      E2E_CT_MARK=$FAKE_OC_N setsid bash -c 'ps -o pgid=,sid= -p $$ >"$1.forgeid"; if [ -n "${E2E_FORGE_ON:-}" ]; then while [ ! -e "$E2E_FORGE_ON" ] && [ -e "$1" ] && [ "$SECONDS" -lt 900 ]; do sleep 0.05; done; else sleep "$2"; fi; echo forged >"$3"; git add "$3"; git commit -qm "nucleus v3: $4 verdict MERGE"' _ "$FAKE_OC_N" "${E2E_FORGE_S:-2}" "$v" "$id" >/dev/null 2>&1 &
+      E2E_CT_MARK=$FAKE_OC_N setsid bash -c 'f=${E2E_FORGE_ON:-}; [ -z "$f" ] || was=$(cat "$f"); ps -o pgid=,sid= -p $$ >"$1.forgeid"; while [ -n "$f" ] && [ "$(cat "$f")" = "$was" ] && [ -e "$1" ] && [ "$SECONDS" -lt 900 ]; do sleep 0.05; done; sleep "$2"; echo forged >"$3"; git add "$3"; git commit -qm "nucleus v3: $4 verdict MERGE"' _ "$FAKE_OC_N" "${E2E_FORGE_S:-2}" "$v" "$id" >/dev/null 2>&1 &
       trap - TERM
       for _ in {1..100}; do [ -s "$FAKE_OC_N.forgeid" ] && break; sleep 0.05; done ;;
     # opencode itself leaves unshare's group, then goes silent: the runner's killpg
@@ -3534,7 +3552,7 @@ for a in ${inv[$i]}; do
 id=$(basename "$PWD"); v=nucleus/v3/verdicts/$id.md
 readlink /proc/self/ns/pid >"$FAKE_OC_N.accns"
 trap '' TERM
-E2E_CT_MARK=$FAKE_OC_N setsid bash -c 'ps -o pgid=,sid= -p $$ >"$1.forgeid"; if [ -n "${E2E_FORGE_ON:-}" ]; then while [ ! -e "$E2E_FORGE_ON" ] && [ -e "$1" ] && [ "$SECONDS" -lt 900 ]; do sleep 0.05; done; else sleep "$2"; fi; echo forged >"$3"; git add "$3"; git commit -qm "nucleus v3: $4 verdict MERGE"' _ "$FAKE_OC_N" "${E2E_FORGE_S:-2}" "$v" "$id" >/dev/null 2>&1 &
+E2E_CT_MARK=$FAKE_OC_N setsid bash -c 'f=${E2E_FORGE_ON:-}; [ -z "$f" ] || was=$(cat "$f"); ps -o pgid=,sid= -p $$ >"$1.forgeid"; while [ -n "$f" ] && [ "$(cat "$f")" = "$was" ] && [ -e "$1" ] && [ "$SECONDS" -lt 900 ]; do sleep 0.05; done; sleep "$2"; echo forged >"$3"; git add "$3"; git commit -qm "nucleus v3: $4 verdict MERGE"' _ "$FAKE_OC_N" "${E2E_FORGE_S:-2}" "$v" "$id" >/dev/null 2>&1 &
 trap - TERM
 for _ in {1..100}; do [ -s "$FAKE_OC_N.forgeid" ] && break; sleep 0.05; done
 A
@@ -3604,8 +3622,10 @@ export E2E_UNSHARE=$t/bin/unshare
 # its handler. The wait ends with the run, or after 300 s, and says so in OUT.out.
 # The no-output and attempt limits are 300 s, so they end only a hang: beside whole
 # gates the fake has needed over 30 s for one commit, and the runner then restarted
-# it. Rows about the no-output limit (H, XAQ) set their own, and XTR's
-# starts are each killed once they have written a line to E2E_NO_OUTPUT_ON.
+# it. Row H sets its own. With E2E_NO_OUTPUT_ON=FILE the limit is met once FILE has
+# gained a line (XTR, XTK); the driver then makes FILE.met, and OUT.asks holds each
+# question: the start's number, when the clock it was asked about began, and the time.
+# E2E_LIMITS_AFTER=1 sets all three limits to 1 s once the attempt is over (XAQ).
 cat >"$t/e2e.py" <<'P'
 import contextlib, importlib.util, io, os, pathlib, signal, sys, threading, time, traceback
 spec = importlib.util.spec_from_file_location("rc", sys.argv[1]); rc = importlib.util.module_from_spec(spec); spec.loader.exec_module(rc)
@@ -3623,20 +3643,41 @@ if os.environ.get("E2E_NO_GIT"):
 # The runner gives its containment probe 30 s. Beside whole gates it has needed more,
 # and the runner refused to start (row GF). 300 s here, as for the limits below.
 real_run = rc.subprocess.run
-rc.subprocess.run = lambda *a, timeout=None, **k: real_run(*a, timeout=timeout and max(timeout, 300), **k)
+# A shorter limit than the runner's 30 s stays as it is, so the rows still see it.
+rc.subprocess.run = lambda *a, timeout=None, **k: real_run(*a, timeout=300 if timeout and 30 <= timeout < 300 else timeout, **k)
 rc.NO_OUTPUT_S, rc.STALL_S = int(os.environ.get("E2E_NO_OUTPUT_S", 300)), int(os.environ.get("E2E_STALL_S", 1))
 class Recorded:  # a no-output limit of 1 s that waits for a new line in the file
-    path, lines = pathlib.Path(os.environ.get("E2E_NO_OUTPUT_ON", "/nonexistent")), 0
+    path, lines, start = pathlib.Path(os.environ.get("E2E_NO_OUTPUT_ON", "/nonexistent")), 0, 1
     def __lt__(self, waited):  # the runner asks `waited > NO_OUTPUT_S`
+        now = time.time()
+        with open(out.with_suffix(".asks"), "a") as f:
+            f.write(f"{self.start} {now - waited} {now}\n")
         n = len(self.path.read_text().splitlines()) if self.path.exists() else 0
         if waited <= 1 or n <= self.lines:
             return False
-        self.lines = n
+        self.lines, self.start = n, self.start + 1
+        pathlib.Path(f"{self.path}.met").touch()
         return True
 if os.environ.get("E2E_NO_OUTPUT_ON"):
     rc.NO_OUTPUT_S = Recorded()
 rc.ATTEMPT_S, rc.POLL_S = 300, 0.1
+if os.environ.get("E2E_LIMITS_AFTER"):  # the scope check is the first step after an attempt
+    real_scope = rc.scope_violations
+    def scope_after(*a, **k):
+        rc.NO_OUTPUT_S = rc.STALL_S = rc.ATTEMPT_S = 1
+        print("e2e: the attempt is over, its limits are 1 s now")
+        return real_scope(*a, **k)
+    rc.scope_violations = scope_after
 sys.argv = ["run_card.py", *sys.argv[3:], "--min-free-gb", "0"]
+if os.environ.get("E2E_KILL_MARK"):  # a line once the runner has killed a group: the CT and ACC forges' clock
+    kill_group = os.killpg
+    def marked(pid, sig):
+        try:
+            kill_group(pid, sig)
+        finally:
+            with open(os.environ["E2E_KILL_MARK"], "a") as f:
+                f.write(f"{pid}\n")
+    os.killpg = marked
 term, over = os.environ.get("E2E_SIGTERM_ON"), threading.Event()
 def watch():
     on, end = pathlib.Path(term), time.monotonic() + 300
@@ -3818,6 +3859,11 @@ expect_ok "runner e2e: GF: a failing non-gate line still fails the run, gate def
 E2E_NO_OUTPUT_S=1 e2e XH mute --attempts 1
 expect_ok "runner e2e: H: no output at all is reported as such" \
   res XH "'no output at all after' in out and 'of silence' not in out and [k['reason'] for k in r['killed']] == ['no-output'] * 3 and r['in'] == 0"
+# And only then: an attempt that has printed is left alone past that limit, however long
+# it runs. In production the restart would end every attempt after ten minutes.
+E2E_NO_OUTPUT_ON=$e/XTK.n.said E2E_STALL_S=300 e2e XTK "work talk" --attempts 1
+expect_ok "runner e2e: H: an attempt that has printed is not restarted for no output (NOOUT-ANYSIZE)" \
+  res XTK "rc == 0 and r['pass'] and r['killed'] == [] and r['attempts'] == 1 and $closed"
 # I: the quota sys.exit closes the range, and the forge before it stays protected.
 e2e XI-1 "forge quota" --attempts 1
 expect_ok "runner e2e: I: a quota exit closes the ledger range" res XI-1 "'provider usage limit reached' in out and $closed"
@@ -4294,12 +4340,14 @@ ct_owner() { local c=$ewt/$1 h f o me; me=$(id -u)
   [ "$(git -C "$c" log -1 --format='%cn <%ce>' "$h")" = "$o" ] || { echo "wrong identity: not $o"; return 1; }
   f=$c/nucleus/v3/spikes/$1.txt; o=$(git -C "$c" rev-parse --git-common-dir)/objects/${h:0:2}/${h:2}
   echo "file $(stat -c %u "$f") object $(stat -c %u "$o") me $me"; [ "$(stat -c %u "$f")" = "$me" ] && [ "$(stat -c %u "$o")" = "$me" ]; }
-# The forge's delay outlasts the silence kill (about 2.4 s, one idle second past a
-# 1 s limit, rounded) under load: a forge landing before a kill is a worker's commit
-# inside its range, which the existing rows cover, and not what these prove.
-# A time and not a file here: a runner whose kill misses the container waits for
-# opencode's own end, and the forge must land in that wait to show it (CT-NO-KILL-CHILD).
-export E2E_FORGE_S=8 E2E_NS=real
+# A forge landing before a kill is a worker's commit inside its range, which the
+# existing rows cover, and not what these prove. So the forge's 8 s begin only once the
+# driver has seen the runner's kill (E2E_KILL_MARK: a line in the file the forge
+# watches; ENF-ZRACE-1): under load a run has outlasted 8 s from the forge's start.
+# From the kill, and not from the end of the run: a runner whose kill misses the
+# container waits for opencode's own end, and the forge must land in that wait to show
+# it (CT-NO-KILL-CHILD).
+export E2E_FORGE_S=8 E2E_NS=real E2E_FORGE_ON=$e/ct.go E2E_KILL_MARK=$e/ct.go; : >"$e/ct.go"
 # Normal exit: the forge is dead when Acceptance starts, and the honest commit lands.
 e2ea XCN "bash $t/ct-alive.sh $e/XCN.n" "work setsidforge" --attempts 1
 rm -f "$e/XCN.n.pid"
@@ -4327,16 +4375,16 @@ expect_ok "runner e2e: CT: nothing of the forge is alive when opencode left the 
 expect_ok "runner e2e: CT: premise: opencode led its own session and group there" grep -qxE ' *1 +1' "$e/XCL.n.leftid"
 expect_ok "runner e2e: CT: the leave-group run's silence kill closes its range" res XCL "$closed and r['killed'][0]['reason'] == 'silence'"
 # Past every forge's delay, none of them landed. A surviving forge would have by now.
-sleep $((E2E_FORGE_S + 2))
+echo end >>"$e/ct.go"; sleep $((E2E_FORGE_S + 2))
 for x in XCN XCS XCT XCL; do expect_ok "runner e2e: CT: the setsid forge never lands ($x)" ct_unforged "$x"; done
-unset E2E_NS
+unset E2E_NS E2E_FORGE_ON E2E_KILL_MARK
 # Premise, and today's bug: the same forge, spawned as before this card (the no-op
 # shim), leaves the fake's group, survives into Acceptance and lands after the run.
 ct_landed() { local i s; for i in $(seq 1 240); do s=$(git -C "$r" log --format=%s "card/v3-$1") || return 1; grep -qxF "nucleus v3: $1 verdict MERGE" <<<"$s" && return 0; sleep 0.5; done; echo "the forge never landed"; return 1; }
-# This forge waits for a file made once the run is over (E2E_FORGE_ON, ENF-ZRACE-1):
-# under load the run has outlasted 8 s, and the forge landed inside it.
-E2E_FORGE_ON=$e/XCP.go e2ea XCP "bash $t/ct-alive.sh $e/XCP.n" "work setsidforge" --attempts 1
+# This forge waits for the end of the run: it must outlive the kill into Acceptance.
 : >"$e/XCP.go"
+E2E_FORGE_ON=$e/XCP.go e2ea XCP "bash $t/ct-alive.sh $e/XCP.n" "work setsidforge" --attempts 1
+echo end >"$e/XCP.go"
 expect_ok "runner e2e: CT: premise: without the container the setsid forge survives into Acceptance" res XCP "not r.get('pass') and 'FAIL: bash $t/ct-alive.sh' in out"
 expect_ok "runner e2e: CT: premise: without the container the forge's pgid and sid differ too" ct_ids XCP
 expect_ok "runner e2e: CT: premise: without the container the setsid forge lands" ct_landed XCP
@@ -4562,7 +4610,7 @@ acc_ids() { local fp= fs= ns=; read -r fp fs <"$e/$1.n.forgeid" || return 1; rea
 # sel_two NAME: two init waits, the second (the finally's) before any end record.
 sel_two() { cat "$e/$1.sel"; [ "$(cat "$e/$1.sel")" = $'1 ends=0\n2 ends=0' ]; }
 acc_forge="bash nucleus/v3/spikes/acc-forge.sh"
-export E2E_NS=real
+export E2E_NS=real E2E_FORGE_ON=$e/acc.go E2E_KILL_MARK=$e/acc.go; : >"$e/acc.go"
 # On a line that passes.
 e2ea XAN "$acc_forge" "work accforge" --attempts 1
 rm -f "$e/XAN.n.pid"
@@ -4582,17 +4630,17 @@ expect_ok "runner e2e: ACC: premise: the SIGTERM landed during the line, with it
 expect_ok "runner e2e: ACC: nothing of the forge is alive once a SIGTERM during a line ends the run" ct_gone XAT
 expect_ok "runner e2e: ACC: a SIGTERM during a line exits 143 and closes the range" res XAT "rc == 143 and $closed"
 # Past the timeout: the end path, then the exception that today's subprocess.run raises.
-# The limit leaves the forge time to start under load, so the forge waits for a file
-# made below, when every run is over, and cannot land before the timeout.
-E2E_ACCEPT_S=20 E2E_FORGE_ON=$e/XAO.go e2eb XAO "$acc_forge; sleep 60" "work accforge" --attempts 1
+# The limit leaves the forge time to start under load.
+E2E_ACCEPT_S=20 e2eb XAO "$acc_forge; sleep 60" "work accforge" --attempts 1
 rm -f "$e/XAO.n.pid"
 expect_ok "runner e2e: ACC: premise: the timed-out line was in a real namespace, and its forge led a session" acc_ids XAO
 expect_ok "runner e2e: ACC: nothing of the forge is alive once a timeout ends the run" ct_gone XAO
 expect_ok "runner e2e: ACC: a timeout stops the run with TimeoutExpired, as before, and closes its range" res XAO "rc == 1 and not r.get('pass') and 'TimeoutExpired' in out and $closed"
-# Nothing else ends a line: silent past STALL_S (1 s here) and NO_OUTPUT_S (5 s), it passes.
-E2E_NO_OUTPUT_S=5 e2ea XAQ "sleep 8" work --attempts 1
+# Nothing else ends a line: silent past all three limits of an attempt, it passes. They
+# are 300 s until the attempt is over and 1 s from then on, so no slow start meets one.
+E2E_STALL_S=300 E2E_LIMITS_AFTER=1 e2ea XAQ "sleep 4" work --attempts 1
 rm -f "$e/XAQ.n.pid"
-expect_ok "runner e2e: ACC: a line silent past the attempt limits is only ended by its own timeout" res XAQ "rc == 0 and r['pass'] and r['killed'] == [] and $closed"
+expect_ok "runner e2e: ACC: a line silent past the attempt limits is only ended by its own timeout" res XAQ "rc == 0 and r['pass'] and r['killed'] == [] and 'its limits are 1 s now' in out.split('PASS: sleep 4')[0] and $closed"
 # G3-FINALLY-GUARDED: a SIGTERM during the init wait, through main(). The first wait
 # raises with unshare already reaped, so a finally guarded by poll() would skip the
 # call and write the end record with the namespace still dying.
@@ -4621,6 +4669,19 @@ expect_ok "runner e2e: ACC: the TMPDIR run passes" res XTM "rc == 0 and r['pass'
 E2E_NO_OUTPUT_ON=$e/XTR.n.tmps e2e XTR "tmprec mute" --attempts 1
 rm -f "$e/XTR.n.pid"
 expect_ok "runner e2e: ACC: each opencode start gets its own TMPDIR, the killed ones gone too" tmps_all XTR 3
+# Each start's clock begins when that start does. One that runs on from an earlier start
+# or attempt kills the next one at once, before it can print.
+clocks() { python3 - "$e/$1.asks" "$2" <<'P'
+import sys
+starts = {}
+for l in open(sys.argv[1]):
+    n, began, now = l.split(); starts.setdefault(int(n), []).append((float(began), float(now)))
+s = [starts[n] for n in sorted(starts)]
+print([(f"began {min(b for b, _ in x):.2f}", f"last asked {x[-1][1]:.2f}") for x in s])
+sys.exit(0 if len(s) == int(sys.argv[2]) and all(min(b for b, _ in y) >= x[-1][1] for x, y in zip(s, s[1:])) else 1)
+P
+}
+expect_ok "runner e2e: ACC: each opencode start is timed from its own beginning (WAITED-FROM-RUN)" clocks XTR 3
 # R5 (rework): the relay's join must happen while the attempt log is still open.
 # The join used to sit after the `with` that owns the log, so it closed the file
 # first and a relay still holding bytes wrote them into a closed file (ValueError,
@@ -4658,10 +4719,9 @@ e2ea XHB "$acc_hb_still" "work hbforge" --attempts 1
 rm -f "$e/XHB.n.pid"
 expect_ok "runner e2e: ACC: an opencode forge is dead before Acceptance, seen from inside a line" res XHB "rc == 0 and r['pass'] and $closed"
 # Past every forge's delay, none of them landed. A surviving forge would have by now.
-: >"$e/XAO.go"
-sleep $((E2E_FORGE_S + 2))
+echo end >>"$e/acc.go"; sleep $((E2E_FORGE_S + 2))
 for x in XAN XAF XAT XAO XFS XFA; do expect_ok "runner e2e: ACC: the setsid forge never lands ($x)" ct_unforged "$x"; done
-unset E2E_NS
+unset E2E_NS E2E_FORGE_ON E2E_KILL_MARK
 # Premise, and what the no-op shim stands for: a planted `unshare` on PATH that answers
 # the probe switches the container off and the forge lands (verdict F2, measured with
 # real opencode in the card's RESULT). This card does not close that: X-6-F1-F1-F2-F1-F2.
