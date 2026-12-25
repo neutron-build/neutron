@@ -367,6 +367,7 @@ fn chain_compare_waits_for_no_tree_page() {
         (4, 1, 0),
         (1, 0, 1),
         (5, 0, 0),
+        (0, 0, 0),
         (99, 0, 0),
         (u64::MAX, 0, 0),
     ] {
