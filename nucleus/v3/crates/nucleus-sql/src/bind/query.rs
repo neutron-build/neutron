@@ -1422,6 +1422,12 @@ impl Binder<'_> {
             }
             self.resolve_items(&mut select_list, &mut outputs)?;
         }
+        // What DISTINCT compares, kept before the outputs are coerced (card C-2w).
+        let distinct_types = outputs
+            .iter()
+            .filter(|_| distinct)
+            .map(|output| output.r#type)
+            .collect();
         let has_aggregate = self.levels[level].has_aggregate;
         // The joins go into the statement; what a name can reach stays in the level,
         // for the query's OFFSET and LIMIT (card C-2p, D-2).
@@ -1446,6 +1452,7 @@ impl Binder<'_> {
             having,
             select_list,
             distinct,
+            distinct_types,
             level,
             outputs,
             has_aggregate,

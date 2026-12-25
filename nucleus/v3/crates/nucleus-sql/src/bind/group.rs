@@ -395,6 +395,7 @@ mod tests {
                 .map(|expr| SelectItem { expr, alias: None })
                 .collect(),
             distinct: false,
+            distinct_types: Vec::new(),
             level: 0,
             outputs: Vec::new(),
             has_aggregate: false,

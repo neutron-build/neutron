@@ -108,6 +108,8 @@ pub enum Grant {
 /// The in-memory catalog double.
 #[derive(Debug, Clone)]
 pub struct MemCatalog {
+    /// How many times `type_of` was asked (card C-2w: work by a count, never a clock).
+    pub type_reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     schemas: Vec<(&'static str, SchemaId)>,
     types: Vec<TypeRow>,
     /// §3.1's array types' rows, for `type_of` alone ([`array_type_rows`]).
@@ -411,6 +413,7 @@ impl MemCatalog {
             checks: HashMap::new(),
             defaults: HashMap::new(),
             generated: HashMap::new(),
+            type_reads: std::sync::Arc::default(),
             bodies: HashMap::new(),
         };
         for (name, id) in [
@@ -748,21 +751,27 @@ impl MemCatalog {
         self.bodies.extend(bodies);
     }
 
-    /// Add a function of the schema `public` with an SQL body, which is one expression
-    /// (card C-2u, rework R3).
-    pub fn add_sql_function(&mut self, id: u64, name: &str, args: &[u32], body: &str) {
+    /// The one select item of `SELECT expression` or `SELECT expression FROM table`, bound
+    /// on the catalog as it stands, its parameters of these types (cards C-2u and C-2w).
+    fn bound_item(&self, item: &str, args: &[u32]) -> Expr {
         let bound = bind_with(
             self,
             "postgres",
             DEFAULT_PATH,
-            &format!("SELECT {body}"),
+            &format!("SELECT {item}"),
             args,
         )
-        .unwrap_or_else(|error| panic!("{body}: {error:?}"));
+        .unwrap_or_else(|error| panic!("{item}: {error:?}"));
         let Some(SetExpr::Select(select)) = bound.query.as_ref().map(|query| &query.body) else {
-            panic!("{body}: not one SELECT");
+            panic!("{item}: not one SELECT");
         };
-        let expression = &select.select_list[0].expr;
+        select.select_list[0].expr.clone()
+    }
+
+    /// Add a function of the schema `public` with an SQL body, which is one expression
+    /// (card C-2u, rework R3).
+    pub fn add_sql_function(&mut self, id: u64, name: &str, args: &[u32], body: &str) {
+        let expression = self.bound_item(body, args);
         let row = FunctionRow {
             id: CatalogId(id),
             name: name.to_owned(),
@@ -774,7 +783,53 @@ impl MemCatalog {
             has_defaults: false,
         };
         self.functions.push((SchemaId(PUBLIC), row));
-        self.bodies.insert(CatalogId(id), call_nodes(expression));
+        self.bodies.insert(CatalogId(id), call_nodes(&expression));
+    }
+
+    /// Card C-2w's fixture, which 17.11 was asked over: `ng (c text CHECK (NOT (c LIKE
+    /// 'a%')), d bool DEFAULT (NOT ('b' ~ now()::text)), g bool GENERATED ALWAYS AS (NOT (c
+    /// ~* 'z')) STORED)`; `ty (i int4, x0 …)`, a column of each of `types`; the SQL functions
+    /// `nl`, `nl2`, which calls it, and `pl`; and `r2` holding SELECT, INSERT, UPDATE and
+    /// DELETE on `ng`, `ty`, `t` and `u`.
+    pub fn add_gaps(&mut self, types: &[u32]) {
+        let column = |attno: u16, name: &str, oid: u32| Column {
+            attno,
+            name: name.to_owned(),
+            r#type: PgType::bare(oid),
+            has_default: attno == 2,
+            default: None,
+            generated: None,
+        };
+        let columns = vec![column(1, "c", 25), column(2, "d", 16), column(3, "g", 16)];
+        self.add_relation(PUBLIC, "ng", RelationKind::Table, columns, Vec::new());
+        let id = relation_id(self, PUBLIC, "ng");
+        let check = self.bound_item("NOT (c LIKE 'a%') FROM ng", &[]);
+        let default = self.bound_item("NOT ('b' ~ now()::text)", &[]);
+        let generated = self.bound_item("NOT (c ~* 'z') FROM ng", &[]);
+        let mut columns = vec![column(1, "i", 23)];
+        for (attno, oid) in (2..).zip(types) {
+            columns.push(Column {
+                has_default: false,
+                ..column(attno, &format!("x{}", attno - 2), *oid)
+            });
+        }
+        self.add_relation(PUBLIC, "ty", RelationKind::Table, columns, Vec::new());
+        self.checks.insert(id, vec![check]);
+        self.defaults.insert((id, 2), default);
+        self.generated.insert((id, 3), generated);
+        self.add_sql_function(61_101, "nl", &[25], "NOT ($1 ILIKE 'a%')");
+        self.add_sql_function(61_102, "nl2", &[25], "nl($1)");
+        self.add_sql_function(61_103, "pl", &[25], "$1 ILIKE 'a%'");
+        for relation in ["ng", "ty", "t", "u"] {
+            for privilege in [
+                Privilege::Select,
+                Privilege::Insert,
+                Privilege::Update,
+                Privilege::Delete,
+            ] {
+                self.grant("r2", relation, privilege, Some(Grant::Table));
+            }
+        }
     }
 
     /// The function a cast or operator row names: its `FuncRef`.
@@ -1195,6 +1250,16 @@ impl MemCatalog {
         self.changed();
     }
 
+    /// EXECUTE revoked from PUBLIC on every function of that name: how many there are
+    /// (card C-2w).
+    pub fn revoke_by_name(&mut self, name: &str) -> usize {
+        let rows = self.functions.iter().filter(|(_, row)| row.name == name);
+        let ids: Vec<CatalogId> = rows.map(|(_, row)| row.id).collect();
+        self.revoked_public_execute.extend(&ids);
+        self.changed();
+        ids.len()
+    }
+
     /// `REVOKE USAGE ON SCHEMA schema FROM role` (card C-2b, Work 5). The
     /// version grows by one.
     pub fn revoke_usage(&mut self, role: &str, schema: SchemaId) {
@@ -1420,6 +1485,8 @@ impl Catalog for MemCatalog {
     }
 
     fn type_of(&self, oid: u32) -> Option<TypeRow> {
+        self.type_reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.types
             .iter()
             .chain(self.array_types.iter())
