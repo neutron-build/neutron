@@ -23,6 +23,7 @@ use sqlparser::ast::{
     Values, WildcardAdditionalOptions,
 };
 
+use crate::bind::query::is_default;
 use crate::error::BindError;
 
 /// 0A000 for a form outside the slice.
@@ -37,6 +38,159 @@ fn refuse(form: &str) -> BindError {
 /// bracket its grammar refuses where the pin takes it (card C-2o, D-4, D-5).
 pub(crate) fn near(token: &str) -> BindError {
     BindError::Syntax(format!("syntax error at or near \"{token}\""))
+}
+
+/// The words that PG17's grammar takes for no column's and no relation's name unless they
+/// are quoted, stand after a period or are an output column's alias after AS:
+/// `pg_get_keywords()` with catcode R or T, observed, in order (card C-2x, D-3).
+const NO_NAME: &[&str] = &[
+    "all",
+    "analyse",
+    "analyze",
+    "and",
+    "any",
+    "array",
+    "as",
+    "asc",
+    "asymmetric",
+    "authorization",
+    "binary",
+    "both",
+    "case",
+    "cast",
+    "check",
+    "collate",
+    "collation",
+    "column",
+    "concurrently",
+    "constraint",
+    "create",
+    "cross",
+    "current_catalog",
+    "current_date",
+    "current_role",
+    "current_schema",
+    "current_time",
+    "current_timestamp",
+    "current_user",
+    "default",
+    "deferrable",
+    "desc",
+    "distinct",
+    "do",
+    "else",
+    "end",
+    "except",
+    "false",
+    "fetch",
+    "for",
+    "foreign",
+    "freeze",
+    "from",
+    "full",
+    "grant",
+    "group",
+    "having",
+    "ilike",
+    "in",
+    "initially",
+    "inner",
+    "intersect",
+    "into",
+    "is",
+    "isnull",
+    "join",
+    "lateral",
+    "leading",
+    "left",
+    "like",
+    "limit",
+    "localtime",
+    "localtimestamp",
+    "natural",
+    "not",
+    "notnull",
+    "null",
+    "offset",
+    "on",
+    "only",
+    "or",
+    "order",
+    "outer",
+    "overlaps",
+    "placing",
+    "primary",
+    "references",
+    "returning",
+    "right",
+    "select",
+    "session_user",
+    "similar",
+    "some",
+    "symmetric",
+    "system_user",
+    "table",
+    "tablesample",
+    "then",
+    "to",
+    "trailing",
+    "true",
+    "union",
+    "unique",
+    "user",
+    "using",
+    "variadic",
+    "verbose",
+    "when",
+    "where",
+    "window",
+    "with",
+];
+
+/// Those of [`NO_NAME`] that are an expression by themselves, a call of a function (PG17's
+/// `SQLValueFunction`; card C-2x, D-3).
+const VALUE_WORDS: &[&str] = &[
+    "current_catalog",
+    "current_date",
+    "current_role",
+    "current_schema",
+    "current_time",
+    "current_timestamp",
+    "current_user",
+    "localtime",
+    "localtimestamp",
+    "session_user",
+    "system_user",
+    "user",
+];
+
+/// Whether an unquoted name is one of `words`, which are in order, in any case.
+fn is_one_of(id: &Ident, words: &[&str]) -> bool {
+    id.quote_style.is_none()
+        && words
+            .binary_search_by(|word| {
+                let written = id.value.bytes().map(|byte| byte.to_ascii_lowercase());
+                word.bytes().cmp(written)
+            })
+            .is_ok()
+}
+
+/// A name where PG17's grammar has a `ColId`: a column, the first part of a qualified name,
+/// a relation, a table's alias.
+fn check_name(id: &Ident) -> Result<(), BindError> {
+    if is_one_of(id, NO_NAME) {
+        return Err(near(&id.value));
+    }
+    Ok(())
+}
+
+/// A name that stands where an expression may: a word that is a function there is refused as
+/// one, and never read as a column (card C-2x, D-3).
+fn check_reference(id: &Ident) -> Result<(), BindError> {
+    if is_one_of(id, VALUE_WORDS) {
+        return Err(refuse(&id.value.to_ascii_lowercase()));
+    }
+    check_name(id)
 }
 
 // Each function below that reads a struct of the parser takes it apart naming
@@ -352,7 +506,10 @@ fn check_set_expr(body: &SetExpr) -> Result<(), BindError> {
                 } in rows
                 {
                     for expr in content {
-                        check_expr(expr)?;
+                        // The binder takes or refuses a DEFAULT, by where the list stands.
+                        if !is_default(expr) {
+                            check_expr(expr)?;
+                        }
                     }
                 }
             }
@@ -413,6 +570,9 @@ fn check_select(select: &Select) -> Result<(), BindError> {
     }
     if let Some(distinct) = distinct {
         match distinct {
+            // The word before an empty list is DISTINCT and no column of that name; PG17's
+            // grammar has no such SELECT (card C-2x, D-3).
+            Distinct::Distinct if projection.is_empty() => return Err(near("DISTINCT")),
             Distinct::All | Distinct::Distinct => {}
             Distinct::On(_) => return Err(refuse("DISTINCT ON")),
         }
@@ -494,7 +654,17 @@ fn check_select(select: &Select) -> Result<(), BindError> {
     Ok(())
 }
 
+/// A column's or a relation's name, qualified or not.
 fn check_object_name(name: &ObjectName) -> Result<(), BindError> {
+    if let ObjectName(parts) = name
+        && let Some(ObjectNamePart::Identifier(first)) = parts.first()
+    {
+        check_name(first)?;
+    }
+    check_name_parts(name)
+}
+
+fn check_name_parts(name: &ObjectName) -> Result<(), BindError> {
     let ObjectName(parts) = name;
     for part in parts {
         match part {
@@ -678,7 +848,12 @@ fn check_table_factor(factor: &TableFactor) -> Result<(), BindError> {
             if let Some(alias) = alias {
                 check_table_alias(alias)?;
             }
-            if args.is_some() {
+            // So is a word that is a call by itself: `FROM current_user`.
+            let word = match name.0.as_slice() {
+                [ObjectNamePart::Identifier(id)] => is_one_of(id, VALUE_WORDS),
+                _ => false,
+            };
+            if args.is_some() || word {
                 return Err(refuse("set-returning functions in FROM"));
             }
             check_object_name(name)
@@ -795,11 +970,11 @@ fn check_table_alias(alias: &TableAlias) -> Result<(), BindError> {
     let TableAlias {
         // Spelling only: whether AS is written.
         explicit: _,
-        // The binder reads it: the item's exposed name.
-        name: _,
+        name,
         columns,
         at,
     } = alias;
+    check_name(name)?;
     if !columns.is_empty() {
         return Err(refuse("column aliases"));
     }
@@ -815,8 +990,13 @@ fn check_expr(root: &Expr) -> Result<(), BindError> {
     while let Some(expr) = stack.pop() {
         check_grouping(expr)?;
         match expr {
-            // The binder reads them.
-            Expr::Identifier(_) | Expr::CompoundIdentifier(_) => {}
+            Expr::Identifier(id) => check_reference(id)?,
+            // What follows a period is a name whatever it spells.
+            Expr::CompoundIdentifier(parts) => {
+                if let Some(first) = parts.first() {
+                    check_name(first)?;
+                }
+            }
             // What parentheses hold is an expression like another (card C-2o, D-1).
             Expr::Nested(inner) => stack.push(inner),
             Expr::IsNull(e)
@@ -1505,7 +1685,7 @@ fn check_function(function: &Function) -> Result<(), BindError> {
     if word.is_some_and(|word| word.eq_ignore_ascii_case("row")) {
         return Err(refuse("row constructors"));
     }
-    check_object_name(name)?;
+    check_name_parts(name)?;
     match parameters {
         FunctionArguments::None => {}
         FunctionArguments::Subquery(_) | FunctionArguments::List(_) => {
@@ -1668,11 +1848,10 @@ fn check_insert(insert: &Insert) -> Result<(), BindError> {
             }) => {
                 match conflict_target {
                     None => {}
-                    Some(ConflictTarget::Columns {
-                        // The binder reads it: the target's columns.
-                        columns: _,
-                        predicate,
-                    }) => {
+                    Some(ConflictTarget::Columns { columns, predicate }) => {
+                        for column in columns {
+                            check_reference(column)?;
+                        }
                         if predicate.is_some() {
                             return Err(refuse("ON CONFLICT WHERE"));
                         }
@@ -1745,6 +1924,10 @@ fn check_assignment(assignment: &Assignment) -> Result<(), BindError> {
     match target {
         AssignmentTarget::ColumnName(name) => check_object_name(name)?,
         AssignmentTarget::Tuple(_) => return Err(refuse("multiple-column SET")),
+    }
+    // A DEFAULT is the column's, which the binder reads.
+    if is_default(value) {
+        return Ok(());
     }
     check_expr(value)
 }

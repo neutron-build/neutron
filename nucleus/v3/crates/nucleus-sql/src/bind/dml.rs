@@ -267,6 +267,10 @@ impl Binder<'_> {
                 return Err(not_supported("multiple-column SET"));
             };
             let name = crate::bind::name::single_part(name, &mut self.notices)?;
+            // `transformUpdateTargetList` finds it by `attnameAttNum`; card C-2x, D-1.
+            if crate::bind::name::is_system_column(&name) {
+                return Err(crate::bind::name::system_column());
+            }
             let attno = self.target_column(target_rte, &name, exposed)?;
             let ty = self.column_type(target_rte, attno);
             let value = self.assign(value, ty, &name)?;
@@ -308,6 +312,9 @@ impl Binder<'_> {
             }) => {
                 for ident in names {
                     let name = crate::bind::name::identifier(ident, &mut self.notices);
+                    if crate::bind::name::is_system_column(&name) {
+                        return Err(crate::bind::name::system_column());
+                    }
                     let attno = self.target_column(target_rte, &name, exposed)?;
                     target_columns.push(attno);
                 }

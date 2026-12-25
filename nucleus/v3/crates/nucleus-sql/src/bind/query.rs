@@ -31,6 +31,7 @@ use sqlparser::ast::{
 use crate::bind::coerce::{self, Context, Failure};
 use crate::bind::common::common_type;
 use crate::bind::expr::argument_levels;
+use crate::bind::name::{is_system_column, system_column};
 use crate::bind::{
     Barrier, Binder, ColumnSource, Item, JoinColumn, Level, MAX_TARGET_LIST, MergedColumn,
     MergedRead, NamedInput, OrderRefusal, not_supported,
@@ -1360,12 +1361,22 @@ impl Binder<'_> {
                 Some(coerce::to_boolean(self, bound, "HAVING")?)
             }
         };
-        // ORDER BY (§2.6): a bare name an output column's name first.
+        // ORDER BY (§2.6): a bare name an output column's name first. With DISTINCT each
+        // expression must be one of the select list, as the list stands when the
+        // expression is bound: a later key or GROUP BY may still make an unknown item
+        // text (card C-2x, D-4; PG17 marks the entry `resjunk` there).
+        let distinct = matches!(select.distinct, Some(Distinct::Distinct));
+        let mut unlisted = false;
         let mut order_by = Vec::new();
         if let Some(items) = order_items {
             for item in items {
                 let key =
                     self.bind_order_by(&mut projections, &mut select_list, &mut outputs, item)?;
+                unlisted = unlisted
+                    || distinct
+                        && matches!(&key, OrderKey::Expr(key) if !select_list
+                        .iter()
+                        .any(|entry| entry.expr.same_as(key, &self.rte)));
                 order_by.push(SortKey {
                     key,
                     desc: is_desc(item),
@@ -1409,16 +1420,9 @@ impl Binder<'_> {
         // DISTINCT, after GROUP BY (card C-2n, D-4): an ORDER BY expression is one of
         // the select list (§2.6; a reference is in it as it stands), and then
         // every item still unknown is text (D-5).
-        let distinct = matches!(select.distinct, Some(Distinct::Distinct));
         if distinct {
-            for key in &order_by {
-                if let OrderKey::Expr(key) = &key.key
-                    && !select_list
-                        .iter()
-                        .any(|entry| entry.expr.same_as(key, &self.rte))
-                {
-                    return Err(BindError::DistinctOrderBy);
-                }
+            if unlisted {
+                return Err(BindError::DistinctOrderBy);
             }
             self.resolve_items(&mut select_list, &mut outputs)?;
         }
@@ -2590,7 +2594,7 @@ impl Binder<'_> {
         let folded = self.folded(parts);
         let column = folded.parts.last().cloned().unwrap_or_default();
         let two_parts = folded.parts.len() == 2;
-        let cols = match folded.parts.as_slice() {
+        let input = match folded.parts.as_slice() {
             [name] => return self.find_bare(name, clause),
             [qualifier, _] => self.find_named(qualifier)?,
             [schema, relation, _] => self.find_relation(schema, relation)?,
@@ -2609,7 +2613,7 @@ impl Binder<'_> {
             .get(folded.parts.len().saturating_sub(2))
             .cloned()
             .unwrap_or_default();
-        let found = self.item_column(&cols, &qualifier, &column, clause);
+        let found = self.item_column(&input, &qualifier, &column, clause);
         match found {
             // PG17's DETAIL when another item of that name in the statement
             // has the column (`errorMissingColumn` scans the range table).
@@ -2628,7 +2632,9 @@ impl Binder<'_> {
     fn column_elsewhere(&self, qualifier: &str, column: &str) -> bool {
         self.levels.iter().any(|level| {
             level.names.iter().any(|input| {
-                input.exposed == qualifier && input.cols.iter().any(|col| col.name == column)
+                input.exposed == qualifier
+                    && (input.cols.iter().any(|col| col.name == column)
+                        || (input.relation.is_some() && is_system_column(column)))
             })
         })
     }
@@ -2640,13 +2646,13 @@ impl Binder<'_> {
         parts: &crate::bind::name::NameParts,
     ) -> Result<Vec<JoinColumn>, BindError> {
         match parts.parts.as_slice() {
-            [qualifier] => self.find_named(qualifier),
-            [schema, relation] => self.find_relation(schema, relation),
+            [qualifier] => Ok(self.find_named(qualifier)?.cols),
+            [schema, relation] => Ok(self.find_relation(schema, relation)?.cols),
             [database, schema, relation] => {
                 if *database != self.input.database {
                     return Err(BindError::CrossDatabaseReference(parts.written.clone()));
                 }
-                self.find_relation(schema, relation)
+                Ok(self.find_relation(schema, relation)?.cols)
             }
             _ => Err(BindError::ImproperQualifiedName(parts.written.clone())),
         }
@@ -2669,17 +2675,24 @@ impl Binder<'_> {
         }
     }
 
-    /// The item's column of that name, as a reference reads it (§2.4).
+    /// The input's column of that name, as a reference reads it (§2.4): two of the
+    /// name are 42702, and a relation's system column is refused (card C-2x, D-1, D-2;
+    /// PG17 `scanRTEForColumn`).
     fn item_column(
         &mut self,
-        cols: &[JoinColumn],
+        input: &NamedInput,
         qualifier: &str,
         column: &str,
         clause: Clause,
     ) -> Result<Expr, BindError> {
-        match cols.iter().find(|c| c.name == column) {
-            Some(col) => self.column_expr(&col.source, clause),
-            None => Err(BindError::QualifiedColumnNotFound {
+        let mut named = input.cols.iter().filter(|col| col.name == column);
+        match (named.next(), named.next()) {
+            (Some(col), None) => self.column_expr(&col.source, clause),
+            (Some(_), Some(_)) => Err(BindError::AmbiguousColumn(column.to_owned())),
+            (None, _) if input.relation.is_some() && is_system_column(column) => {
+                Err(system_column())
+            }
+            (None, _) => Err(BindError::QualifiedColumnNotFound {
                 qualifier: qualifier.to_owned(),
                 column: column.to_owned(),
             }),
@@ -2753,18 +2766,30 @@ impl Binder<'_> {
             }
             (None, _) => {}
         }
+        let system = is_system_column(name);
         let mut found = None;
-        let mut twice = false;
+        let mut matches = 0;
         for item in &open.items {
-            for col in &item.cols {
-                if col.name == name {
-                    twice |= found.is_some();
-                    found = Some(col.source);
-                }
+            let before = matches;
+            for col in item.cols.iter().filter(|col| col.name == name) {
+                matches += 1;
+                found = Some(col.source);
+            }
+            // A relation has the system columns too, which `cols` does not hold (card
+            // C-2x, D-1); a join shows none, and an INSERT's source does not see its target.
+            if system
+                && matches == before
+                && item.relation.is_some()
+                && self.insert_target != Some(item.rte)
+            {
+                matches += 1;
             }
         }
-        if twice {
+        if matches > 1 {
             return Err(BindError::AmbiguousColumn(name.to_owned()));
+        }
+        if matches == 1 && found.is_none() {
+            return Err(system_column());
         }
         if let Some(source) = found {
             // The column is the INSERT target's, which its source cannot
@@ -2790,10 +2815,7 @@ impl Binder<'_> {
     pub(crate) fn column_not_found(&self, name: &str) -> BindError {
         let unreachable = self.insert_target.and_then(|rte| {
             let entry = self.rte.get(rte)?;
-            entry
-                .columns
-                .iter()
-                .any(|column| column.name == name)
+            (is_system_column(name) || entry.columns.iter().any(|column| column.name == name))
                 .then(|| entry.exposed.clone())
                 .flatten()
         });
@@ -2809,7 +2831,7 @@ impl Binder<'_> {
     /// name); with no input of that name, one whose relation it is the name
     /// of gives PG17's hint, else the entry is missing. With no query level
     /// open, the entry is missing (card C-2e, follow-up C-2d-F3).
-    fn find_named(&mut self, qualifier: &str) -> Result<Vec<JoinColumn>, BindError> {
+    fn find_named(&mut self, qualifier: &str) -> Result<NamedInput, BindError> {
         let mut level = self.level();
         // Each open level from the innermost out; with none open, the loop does not
         // run and `levels` is never indexed (card C-2e, follow-up C-2d-F3).
@@ -2839,7 +2861,7 @@ impl Binder<'_> {
                         Err(BindError::UnreachableFromEntry(qualifier.to_owned()))
                     }
                     None if found.len() > 1 => Err(BindError::AmbiguousTable(qualifier.to_owned())),
-                    None => Ok(found[0].cols.clone()),
+                    None => Ok(found[0].clone()),
                 };
             }
             if level == 0 {
@@ -2889,11 +2911,7 @@ impl Binder<'_> {
     /// an item that is the relation or is named `q` its DETAIL, and else the
     /// entry is missing. With no query level open, there is no match (card
     /// C-2e, follow-up C-2d-F3).
-    fn find_relation(
-        &mut self,
-        schema: &str,
-        relation: &str,
-    ) -> Result<Vec<JoinColumn>, BindError> {
+    fn find_relation(&mut self, schema: &str, relation: &str) -> Result<NamedInput, BindError> {
         let schema_id = self.cat.namespace(schema);
         let wanted = schema_id.map(|id| (id, relation.to_owned()));
         let mut level = self.level();
@@ -2922,7 +2940,7 @@ impl Binder<'_> {
                         Some(Barrier::JoinOn) => {
                             Err(BindError::UnreachableFromEntry(relation.to_owned()))
                         }
-                        None => Ok(input.cols.clone()),
+                        None => Ok((*input).clone()),
                     };
                 }
             }

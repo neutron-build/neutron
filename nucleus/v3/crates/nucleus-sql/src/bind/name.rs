@@ -39,6 +39,22 @@ pub(crate) fn identifier(id: &Ident, notices: &mut Vec<Notice>) -> String {
     truncate_identifier(folded, notices)
 }
 
+/// Whether PG17 has a system column of that name in every table (`specialAttNum`).
+pub(crate) fn is_system_column(name: &str) -> bool {
+    matches!(
+        name,
+        "tableoid" | "xmin" | "cmin" | "xmax" | "cmax" | "ctid"
+    )
+}
+
+/// §4's 0A000 for a name PG17 takes for a system column (card C-2x, D-1).
+pub(crate) fn system_column() -> BindError {
+    BindError::NotSupported {
+        form: "system columns".to_owned(),
+        hint: None,
+    }
+}
+
 /// §2.1's length rule, with its NOTICE.
 pub(crate) fn truncate_identifier(name: String, notices: &mut Vec<Notice>) -> String {
     if name.len() < NAMEDATALEN {

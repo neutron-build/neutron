@@ -497,6 +497,9 @@ pub fn parse(sql: &str) -> Result<Parsed, BindError> {
     if most_open_brackets(&tokens) > MAX_OPEN_BRACKETS {
         return Err(BindError::NestingDepth);
     }
+    if let Some(error) = refuse_identifier(&tokens) {
+        return Err(error);
+    }
     // §4's staged forms are looked for in the tokens as written.
     let for_detection = tokens;
     let tokens = group_joins(keep_words(&for_detection));
@@ -518,6 +521,35 @@ pub fn parse(sql: &str) -> Result<Parsed, BindError> {
             None => BindError::Syntax(text),
         }),
     }
+}
+
+/// The refusal of the first quoted identifier the pin's tokens do not hold as PG17's lexer
+/// reads it (card C-2x, D-3): `U&"…"`, which they hold as the name `U`, the operator `&` and
+/// a name, 0A000; and the empty `""`, which is 42601.
+fn refuse_identifier(tokens: &[TokenWithSpan]) -> Option<BindError> {
+    let mut before: [Option<&Token>; 2] = [None, None];
+    for TokenWithSpan { token, .. } in tokens {
+        if let Token::Word(word) = token
+            && word.quote_style.is_some()
+        {
+            if let [Some(Token::Word(prefix)), Some(Token::Ampersand)] = before
+                && prefix.quote_style.is_none()
+                && prefix.value.eq_ignore_ascii_case("U")
+            {
+                return Some(BindError::NotSupported {
+                    form: "Unicode-escaped identifiers".to_owned(),
+                    hint: None,
+                });
+            }
+            if word.value.is_empty() {
+                return Some(BindError::Syntax(
+                    "zero-length delimited identifier at or near \"\"\"\"".to_owned(),
+                ));
+            }
+        }
+        before = [before[1], Some(token)];
+    }
+    None
 }
 
 // ---------------------------------------------------------------------------
