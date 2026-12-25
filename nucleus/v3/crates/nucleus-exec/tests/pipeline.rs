@@ -1,4 +1,4 @@
-//! D1–D5 and C1–C5, with the double's operators.
+//! D1–D7 and C1–C7, with the double's operators.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::collections::VecDeque;
@@ -7,11 +7,12 @@ use std::sync::{Arc, Mutex};
 
 use nucleus_exec::context::{Cause, Interrupt};
 use nucleus_exec::memory::{Account, Capped, List};
-use nucleus_exec::pipeline::{Given, Operator, Pipeline};
+use nucleus_exec::pipeline::{Given, Operator, Pipeline, Start};
 use nucleus_exec::scan::{Source, Storage};
 use nucleus_exec::{Batch, Context, ExecError, Kind, Vector};
-use nucleus_exec_testkit::table::{Checked, Limit, MemStorage, Table, drain};
-use nucleus_exec_testkit::values::{Value, Value::Int, context, vector};
+use nucleus_exec_testkit::table::Run;
+use nucleus_exec_testkit::table::{Checked, Limit, MemStorage, Nth, Table, drain, every_run};
+use nucleus_exec_testkit::values::{Value, Value::Int, context, list, vector};
 
 /// OFFSET and LIMIT.
 type Limits = Option<(usize, usize)>;
@@ -43,6 +44,8 @@ impl Source for Refused {
     fn next(&mut self, _: &Context) -> Result<Option<Batch>, ExecError> {
         Err(self.0.clone())
     }
+
+    fn reset(&mut self) {}
 }
 
 /// An operator of one row at a time: `f` gives a row's value, none to drop the row, or 22012.
@@ -81,6 +84,8 @@ impl Operator for Rows {
             ..Given::default()
         })
     }
+
+    fn reset(&mut self) {}
 }
 
 fn answer(
@@ -93,11 +98,15 @@ fn answer(
     let (cx, account) = context(cap, size);
     let mut operators: Vec<Box<dyn Operator>> = vec![Box::new(NOT_THREE), Box::new(DIVIDE)];
     if let Some((skip, take)) = limit {
-        operators.push(Box::new(Limit { skip, take }));
+        operators.push(Box::new(Limit::of(skip, take)));
     }
     let scan = open(rows, broken, &[1, 2], &cx);
     let operators = operators.into_iter().map(Checked::of).collect();
     let mut pipeline = Pipeline::new(scan, operators);
+    if cap == 1 << 20 {
+        // Where memory is short, less may fit beside what is kept from the run before.
+        every_run(&mut pipeline, &cx);
+    }
     let (lines, error) = drain(&mut pipeline, &cx);
     let again = pipeline.next(&cx).map(|batch| batch.map(|b| b.count()));
     let last = error.clone().map_or(Ok(None), Err);
@@ -166,7 +175,7 @@ fn limit_zero_evaluates_nothing() {
         log: Arc::clone(&log),
         name,
     };
-    let zero = || Box::new(Limit { skip: 0, take: 0 });
+    let zero = || Box::new(Limit::of(0, 0));
     let operators: Vec<Box<dyn Operator>> =
         vec![zero(), Box::new(repeat("a")), zero(), Box::new(repeat("b"))];
     let (cx, _) = context(1 << 20, 2);
@@ -227,8 +236,8 @@ fn a_batch_that_does_not_fit_goes_through_in_halves() {
     let mut refused = 0;
     for bare in [true, false] {
         for nth in 1..200 {
-            let account = Nth::new(nth);
-            let mut cx = context(0, 2).0;
+            let (mut cx, _) = context(1 << 20, 2);
+            let account = Nth::new(nth, Arc::clone(&cx.account));
             cx.account = Arc::<Nth>::clone(&account);
             let scan = |rows| open(rows, false, &[1, 2], &cx);
             let input = if bare {
@@ -269,42 +278,6 @@ fn a_batch_that_does_not_fit_goes_through_in_halves() {
     assert!(refused > 10, "{refused}");
 }
 
-/// Refuses the n-th charge, and no other.
-#[derive(Debug)]
-struct Nth {
-    left: AtomicUsize,
-    used: AtomicUsize,
-}
-
-impl Nth {
-    fn new(nth: usize) -> Arc<Nth> {
-        Arc::new(Nth {
-            left: AtomicUsize::new(nth),
-            used: AtomicUsize::new(0),
-        })
-    }
-
-    fn hit(&self) -> bool {
-        self.left.load(Ordering::Relaxed) == 0
-    }
-}
-
-impl Account for Nth {
-    fn charge(&self, bytes: usize) -> Result<(), ExecError> {
-        let left = self.left.load(Ordering::Relaxed);
-        self.left.store(left.saturating_sub(1), Ordering::Relaxed);
-        if left == 1 {
-            return Err(ExecError::OutOfMemory { wanted: bytes });
-        }
-        self.used.fetch_add(bytes, Ordering::Relaxed);
-        Ok(())
-    }
-
-    fn credit(&self, bytes: usize) {
-        self.used.fetch_sub(bytes, Ordering::Relaxed);
-    }
-}
-
 /// Pulls all of another input at the first batch, as a hash join its build side, and gives
 /// the number of its rows for each row.
 #[derive(Debug)]
@@ -329,6 +302,12 @@ impl Operator for Build {
             batch: Some(batch.with_columns(List::of([Arc::new(one)], &cx.account)?)?),
             ..Given::default()
         })
+    }
+
+    fn reset(&mut self) {
+        self.input.reset();
+        self.held.clear();
+        self.pulled = false;
     }
 }
 
@@ -381,6 +360,10 @@ impl Operator for Repeat {
             ..Given::default()
         })
     }
+
+    fn reset(&mut self) {
+        self.left = None;
+    }
 }
 
 /// Needs no more input from 3 on and has 100 and 101 to give then, as a merge join whose other
@@ -389,6 +372,7 @@ impl Operator for Repeat {
 struct Owes {
     promises: bool,
     owed: Vec<Value>,
+    paid: bool,
 }
 
 impl Operator for Owes {
@@ -406,9 +390,10 @@ impl Operator for Owes {
     }
 
     fn more(&mut self, cx: &Context) -> Result<Given, ExecError> {
-        let owed = std::mem::take(&mut self.owed);
-        let column = Arc::new(vector(Kind::Int4, &owed, &cx.account)?);
+        let owed = if self.paid { &[][..] } else { &self.owed };
+        let column = Arc::new(vector(Kind::Int4, owed, &cx.account)?);
         let batch = Batch::new(owed.len(), List::of([column], &cx.account)?)?;
+        self.paid = true;
         Ok(Given {
             batch: Some(batch),
             ..Given::default()
@@ -418,14 +403,23 @@ impl Operator for Owes {
     fn finish(&mut self, cx: &Context) -> Result<Given, ExecError> {
         self.more(cx)
     }
+
+    fn reset(&mut self) {
+        self.paid = false;
+    }
 }
 
 fn owes(size: usize, promises: bool, look: fn(Box<dyn Operator>) -> Box<dyn Operator>) -> String {
     let (cx, _) = context(1 << 20, size);
     let scan = open(&[(1, 0), (2, 0), (3, 0), (4, 0)], false, &[1], &cx);
     let owed = vec![Int(100), Int(101)];
-    let operator = look(Box::new(Owes { promises, owed }));
-    let (lines, error) = drain(&mut Pipeline::new(scan, vec![operator]), &cx);
+    let paid = false;
+    let operator = look(Box::new(Owes {
+        promises,
+        owed,
+        paid,
+    }));
+    let (lines, error) = every_run(&mut Pipeline::new(scan, vec![operator]), &cx);
     assert_eq!(error, None);
     lines.join(" ")
 }
@@ -450,8 +444,8 @@ fn what_an_operator_owes_and_did_not_promise_is_noticed() {
     #[derive(Debug)]
     struct Idle(Vec<Value>);
     impl Operator for Idle {
-        fn wants_input(&self) -> bool {
-            false
+        fn start(&mut self, _: &Context) -> Result<Start, ExecError> {
+            Ok(Start::Enough)
         }
         fn push(&mut self, _: &Context, _: &Batch) -> Result<Given, ExecError> {
             Err(ExecError::Internal("a row that it does not want"))
@@ -464,10 +458,24 @@ fn what_an_operator_owes_and_did_not_promise_is_noticed() {
                 ..Given::default()
             })
         }
+        fn reset(&mut self) {}
     }
-    Checked::of(Box::new(Idle(Vec::new())));
-    let owes = std::panic::catch_unwind(|| Checked::of(Box::new(Idle(vec![Int(1)]))));
-    assert!(owes.is_err());
+    let start = |owed| {
+        let (cx, _) = context(1 << 20, 4);
+        Checked::of(Box::new(Idle(owed))).start(&cx)
+    };
+    assert_eq!(start(Vec::new()), Ok(Start::Enough));
+    // One that is not looked at: what it would say at its end is never asked for.
+    let (cx, _) = context(1 << 20, 4);
+    let scan = open(&[(1, 0)], false, &[1], &cx);
+    let mut idle = Pipeline::new(scan, vec![Box::new(Idle(vec![Int(1)]))]);
+    assert_eq!(every_run(&mut idle, &cx), (Vec::new(), None));
+    let said = std::panic::catch_unwind(|| start(vec![Int(1)])).unwrap_err();
+    assert!(
+        said.downcast_ref::<&str>()
+            .unwrap()
+            .contains("did not promise")
+    );
 }
 
 /// A source that gives all it has at once, whatever it is asked for.
@@ -479,6 +487,10 @@ impl Source for Greedy {
         let mut cx = cx.clone();
         cx.batch_rows = 1024;
         self.0.next(&cx)
+    }
+
+    fn reset(&mut self) {
+        self.0.reset();
     }
 }
 
@@ -495,7 +507,7 @@ fn repeats(size: usize, most: usize, take: Option<usize>) -> (String, String) {
     };
     let mut operators = vec![repeat("a", most, 2)];
     if let Some(take) = take {
-        operators.push(Box::new(Limit { skip: 0, take }));
+        operators.push(Box::new(Limit::of(0, take)));
     }
     operators.push(repeat("b", 9, 1));
     let (cx, _) = context(1 << 20, size);
@@ -680,6 +692,11 @@ impl Operator for Say {
         self.take(self.end.clone());
         self.piece(cx, self.pack.rows)
     }
+
+    fn reset(&mut self) {
+        self.left.clear();
+        self.take(Answer::default());
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -692,7 +709,7 @@ impl Plan {
     fn operator(&self) -> Box<dyn Operator> {
         match self.clone() {
             Plan::Say(say) => Box::new(say),
-            Plan::Limit(skip, take) => Box::new(Limit { skip, take }),
+            Plan::Limit(skip, take) => Box::new(Limit::of(skip, take)),
         }
     }
 }
@@ -766,12 +783,18 @@ fn one_by_one(plan: &[Plan], rows: &[i32], broken: bool) -> (Vec<i32>, &'static 
     (out, "")
 }
 
-fn through(plan: &[Plan], rows: &[i32], broken: bool, cx: &Context) -> (Vec<i32>, String) {
+fn through(
+    plan: &[Plan],
+    rows: &[i32],
+    broken: bool,
+    cx: &Context,
+    run: fn(&mut Pipeline, &Context) -> Run,
+) -> (Vec<i32>, String) {
     let rows: Vec<(i32, i32)> = rows.iter().map(|row| (*row, 0)).collect();
     let scan = open(&rows, broken, &[1], cx);
     let operators = plan.iter().map(Plan::operator).collect();
     let mut pipeline = Pipeline::new(scan, operators);
-    let (lines, error) = drain(&mut pipeline, cx);
+    let (lines, error) = run(&mut pipeline, cx);
     let error = error.map_or(String::new(), |e| e.parts().sqlstate.into_owned());
     (
         lines.iter().map(|line| line.parse().unwrap()).collect(),
@@ -779,29 +802,46 @@ fn through(plan: &[Plan], rows: &[i32], broken: bool, cx: &Context) -> (Vec<i32>
     )
 }
 
-/// The plan at every batch size, and with each of its charges refused once.
+/// The plan at every batch size, and run again after every way a run can end, with each of its
+/// charges refused once and what it gives then.
 fn check(plan: &[Plan], rows: &[i32], broken: bool, refusals: bool) {
     let wanted = one_by_one(plan, rows, broken);
     let wanted = (wanted.0, wanted.1.to_owned());
-    for size in [1, 2, 3, 1024] {
-        let (cx, account) = context(1 << 20, size);
-        let got = through(plan, rows, broken, &cx);
-        assert_eq!(got, wanted, "batches of {size}: {plan:?}");
-        assert_eq!(account.used(), 0);
-        for nth in 1.. {
-            let mut cx = context(0, size).0;
-            let account = Nth::new(nth);
-            cx.account = Arc::<Nth>::clone(&account);
-            if !refusals {
-                break;
-            }
-            let got = through(plan, rows, broken, &cx);
-            let gone = got.1 == "53200" && wanted.0.starts_with(&got.0);
-            assert!(got == wanted || gone, "charge {nth}: {got:?} {plan:?}");
-            assert_eq!(account.used.load(Ordering::Relaxed), 0);
-            if !account.hit() {
-                break;
-            }
+    // Side by side: a size's run shares nothing with another's.
+    std::thread::scope(|sizes| {
+        for size in [1, 2, 3, 1024] {
+            let wanted = &wanted;
+            sizes.spawn(move || check_at(size, plan, rows, broken, refusals, wanted));
+        }
+    });
+}
+
+fn check_at(
+    size: usize,
+    plan: &[Plan],
+    rows: &[i32],
+    broken: bool,
+    refusals: bool,
+    wanted: &(Vec<i32>, String),
+) {
+    let (cx, account) = context(1 << 20, size);
+    let run = if refusals { every_run } else { drain };
+    let got = through(plan, rows, broken, &cx, run);
+    assert_eq!(&got, wanted, "batches of {size}: {plan:?}");
+    assert_eq!(account.used(), 0);
+    for nth in 1.. {
+        let (mut cx, own) = context(1 << 20, size);
+        let account = Nth::new(nth, Arc::clone(&cx.account));
+        cx.account = Arc::<Nth>::clone(&account);
+        if !refusals {
+            break;
+        }
+        let got = through(plan, rows, broken, &cx, drain);
+        let gone = got.1 == "53200" && wanted.0.starts_with(&got.0);
+        assert!(got == *wanted || gone, "charge {nth}: {got:?} {plan:?}");
+        assert_eq!(own.used(), 0);
+        if !account.hit() {
+            break;
         }
     }
 }
@@ -1016,4 +1056,412 @@ fn a_batch_that_is_kept_is_paid_for_by_who_keeps_it() {
     let batch = scan.next(&cx).unwrap().unwrap();
     let small: Arc<dyn Account> = Capped::new(100, None);
     assert_eq!(batch.keep(&small).unwrap_err().parts().sqlstate, "53200");
+}
+
+/// One side of a hash join on the first column: the other side is pulled at the start, or at the
+/// first batch, and for an inner join there is an end when it is empty.
+#[derive(Debug)]
+struct Joins {
+    other: Pipeline,
+    at_start: bool,
+    held: Option<Vec<i32>>,
+}
+
+impl Joins {
+    fn build(&mut self, cx: &Context) -> Result<bool, ExecError> {
+        if self.held.is_none() {
+            let mut held = Vec::new();
+            while let Some(batch) = self.other.next(cx)? {
+                let cells = batch.columns()[0].cells::<i32>()?;
+                held.extend(batch.rows().map(|row| cells[usize::from(row)]));
+            }
+            self.held = Some(held);
+        }
+        Ok(self.held.iter().all(Vec::is_empty))
+    }
+}
+
+impl Operator for Joins {
+    fn start(&mut self, cx: &Context) -> Result<Start, ExecError> {
+        let empty = self.at_start && self.build(cx)?;
+        Ok(if empty { Start::Enough } else { Start::Input })
+    }
+
+    fn push(&mut self, cx: &Context, batch: &Batch) -> Result<Given, ExecError> {
+        if self.build(cx)? {
+            return Ok(Given {
+                enough: true,
+                ..Given::default()
+            });
+        }
+        let held = self.held.iter().flatten().collect::<Vec<_>>();
+        let cells = batch.columns()[0].cells::<i32>()?;
+        let rows = batch
+            .rows()
+            .filter(|row| held.contains(&&cells[usize::from(*row)]));
+        let rows: Vec<u16> = rows.collect();
+        Ok(Given {
+            batch: Some(batch.clone().select(List::of(rows, &cx.account)?)?),
+            ..Given::default()
+        })
+    }
+
+    fn reset(&mut self) {
+        self.other.reset();
+        self.held = None;
+    }
+}
+
+/// D6 with 17.11's answers: a join whose other side is read first gives neither row nor error
+/// when that is empty; one that asks for its own first row has that row's error, and none of the
+/// other side's when it has no row; and LIMIT 0 above keeps both from being asked.
+#[test]
+fn a_join_reads_its_other_side_before_a_row_or_after_the_first() {
+    let bad = &[(2, 0), (4, 1)][..];
+    let good = &[(4, 2), (3, 1), (5, 1)][..];
+    let cases: [(&[_], &[_], bool, &str, &str); 9] = [
+        (bad, &[], true, "", ""),
+        (bad, &[], false, "", "22012"),
+        (good, &[], false, "", ""),
+        (&[], bad, true, "", "22012"),
+        (&[], bad, false, "", ""),
+        (good, bad, true, "", "22012"),
+        (good, good, true, "2 3 5", ""),
+        (good, good, false, "2 3 5", ""),
+        (bad, good, true, "", "22012"),
+    ];
+    for size in SIZES {
+        for (mine, others, at_start, lines, state) in cases {
+            for take in [None, Some(9), Some(0)] {
+                let (cx, account) = context(1 << 20, size);
+                let side = |rows| (open(rows, false, &[1, 2], &cx), Box::new(DIVIDE));
+                let (scan, divide) = side(others);
+                let joins = Joins {
+                    other: Pipeline::new(scan, vec![divide]),
+                    at_start,
+                    held: None,
+                };
+                let (scan, divide) = side(mine);
+                let mut operators: Vec<Box<dyn Operator>> = vec![divide, Box::new(joins)];
+                operators.extend(take.map(|take| Box::new(Limit::of(0, take)) as Box<_>));
+                let operators = operators.into_iter().map(Checked::of).collect();
+                let mut pipeline = Pipeline::new(scan, operators);
+                let (got, error) = every_run(&mut pipeline, &cx);
+                let got: Vec<&str> = got.iter().map(|l| l.split('|').next().unwrap()).collect();
+                let error = error.map_or(String::new(), |e| e.parts().sqlstate.into_owned());
+                let wanted = if take == Some(0) {
+                    ("", "")
+                } else {
+                    (lines, state)
+                };
+                let which = format!("{size} {mine:?} {others:?} {at_start} {take:?}");
+                assert_eq!((&*got.join(" "), &*error), wanted, "{which}");
+                drop(pipeline);
+                assert_eq!(account.used(), 0);
+            }
+        }
+    }
+}
+
+/// LIMIT by a parameter that it reads at its start, and says in a log that it did.
+#[derive(Debug)]
+struct By {
+    parameter: usize,
+    limit: Limit,
+    log: Arc<Mutex<Vec<String>>>,
+}
+
+impl Operator for By {
+    fn start(&mut self, cx: &Context) -> Result<Start, ExecError> {
+        let count = cx.parameters[self.parameter].cells::<i32>()?[0];
+        self.log
+            .lock()
+            .unwrap()
+            .push(format!("{}: {count}", self.parameter));
+        let count = usize::try_from(count);
+        let negative = |_| ExecError::data("2201W", "LIMIT must not be negative");
+        self.limit = Limit::of(0, count.map_err(negative)?);
+        self.limit.start(cx)
+    }
+
+    fn push(&mut self, cx: &Context, batch: &Batch) -> Result<Given, ExecError> {
+        self.limit.push(cx, batch)
+    }
+
+    fn reset(&mut self) {
+        self.limit.reset();
+    }
+}
+
+/// D6: the last operator first; an error is the statement's before any row is asked for; and
+/// what lies above one that wants no input does not start. And a nested loop: the next run has
+/// the parameters of the next outer row, in the vectors of the one before.
+#[test]
+fn a_run_starts_from_the_last_operator_with_its_own_parameters() {
+    let (cx, _) = context(1 << 20, 2);
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let by = |parameter| -> Box<dyn Operator> {
+        Box::new(By {
+            parameter,
+            limit: Limit::of(0, 0),
+            log: Arc::clone(&log),
+        })
+    };
+    // The scan would fail behind its rows, and does when it is asked for them all.
+    let scan = open(&[(1, 0), (2, 0), (3, 0)], true, &[1], &cx);
+    let mut pipeline = Pipeline::new(scan, vec![by(0), by(1)]);
+    let parameter = || Arc::new(Vector::new(Kind::Int4, 1, &cx.account).unwrap());
+    let mut mine = cx.clone();
+    mine.parameters = Arc::new(list(vec![parameter(), parameter()]).unwrap());
+    for ([first, last], rows, state, started) in [
+        ([9, 9], 3, "XX001", "1: 9,0: 9"),
+        ([3, 9], 3, "", "1: 9,0: 3"),
+        ([1, 2], 1, "", "1: 2,0: 1"),
+        ([-1, 0], 0, "", "1: 0"),
+        ([-1, 2], 0, "2201W", "1: 2,0: -1"),
+        ([2, 1], 1, "", "1: 1,0: 2"),
+        ([2, -1], 0, "2201W", "1: -1"),
+        ([2, 2], 2, "", "1: 2,0: 2"),
+    ] {
+        let parameters = Arc::get_mut(&mut mine.parameters).unwrap();
+        for (place, value) in parameters.iter_mut().zip([first, last]) {
+            let place = Arc::get_mut(place).unwrap();
+            assert!(place.reuse(Kind::Int4, 1));
+            place.cells_mut::<i32>().unwrap()[0] = value;
+            place.make_constant().unwrap();
+        }
+        let (lines, error) = drain(&mut pipeline, &mine);
+        let error = error.map_or(String::new(), |e| e.parts().sqlstate.into_owned());
+        assert_eq!((lines.len(), &*error), (rows, state), "{first} {last}");
+        assert_eq!(std::mem::take(&mut *log.lock().unwrap()).join(","), started);
+        pipeline.reset();
+    }
+    // A cancel is seen between two starts, too.
+    mine.interrupt.set(Cause::Request);
+    let error = pipeline.next(&mine).unwrap_err();
+    assert_eq!(
+        (error, log.lock().unwrap().len()),
+        (ExecError::Canceled(Cause::Request), 0)
+    );
+}
+
+/// An operator that goes on for ever, and is stopped by the session at its third answer.
+#[derive(Debug)]
+struct Endless(usize);
+
+impl Operator for Endless {
+    fn push(&mut self, cx: &Context, _: &Batch) -> Result<Given, ExecError> {
+        self.more(cx)
+    }
+
+    fn more(&mut self, cx: &Context) -> Result<Given, ExecError> {
+        self.0 += 1;
+        if self.0 == 3 {
+            cx.interrupt.set(Cause::Request);
+        }
+        assert!(self.0 < 10, "a cancel that nobody sees");
+        Ok(Given {
+            more: true,
+            ..Given::default()
+        })
+    }
+
+    fn reset(&mut self) {
+        self.0 = 0;
+    }
+}
+
+#[test]
+fn a_cancel_is_seen_while_an_operator_goes_on_without_a_row() {
+    let (cx, _) = context(1 << 20, 1);
+    let scan = open(&[(1, 0)], false, &[1], &cx);
+    let mut pipeline = Pipeline::new(scan, vec![Box::new(Endless(0))]);
+    let error = pipeline.next(&cx).unwrap_err();
+    assert_eq!(error, ExecError::Canceled(Cause::Request));
+}
+
+/// What a `reset` can forget.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Forgets {
+    Nothing,
+    /// The number of rows so far, which it gives at its end.
+    Count,
+    /// That it was refused memory.
+    Refusal,
+    /// Rows that it had still to give, when the run ends between two batches.
+    Rest,
+    /// Memory of every run.
+    Memory,
+}
+
+/// Gives every row twice and the number of them at its end.
+#[derive(Debug)]
+struct Forgetful {
+    forgets: Forgets,
+    count: i32,
+    rest: Option<Batch>,
+    refused: bool,
+    held: Vec<Vector>,
+}
+
+impl Operator for Forgetful {
+    fn push(&mut self, cx: &Context, batch: &Batch) -> Result<Given, ExecError> {
+        if self.refused {
+            return Err(ExecError::Internal("asked again after a refusal"));
+        }
+        if let Some(rest) = self.rest.take() {
+            return Ok(Given {
+                batch: Some(rest),
+                ..Given::default()
+            });
+        }
+        let held = Vector::new(Kind::Int4, 1, &cx.account);
+        // It cannot be undone, so it says so in `fault` (D3).
+        match held {
+            Ok(held) => self.held.push(held),
+            Err(error) => {
+                self.refused = true;
+                return Ok(Given {
+                    fault: Some(error),
+                    ..Given::default()
+                });
+            }
+        }
+        self.count += i32::try_from(batch.count()).unwrap();
+        self.rest = Some(batch.clone());
+        Ok(Given {
+            batch: Some(batch.clone()),
+            more: true,
+            ..Given::default()
+        })
+    }
+
+    fn more(&mut self, _: &Context) -> Result<Given, ExecError> {
+        Ok(Given {
+            batch: self.rest.take(),
+            ..Given::default()
+        })
+    }
+
+    fn finish(&mut self, cx: &Context) -> Result<Given, ExecError> {
+        let count = vector(Kind::Int4, &[Int(self.count)], &cx.account)?;
+        let columns = List::of([Arc::new(count)], &cx.account)?;
+        Ok(Given {
+            batch: Some(Batch::new(1, columns)?),
+            ..Given::default()
+        })
+    }
+
+    fn reset(&mut self) {
+        let does = |what| self.forgets != what;
+        if does(Forgets::Count) {
+            self.count = 0;
+        }
+        if does(Forgets::Refusal) {
+            self.refused = false;
+        }
+        if does(Forgets::Rest) {
+            self.rest = None;
+        }
+        if does(Forgets::Memory) {
+            self.held.clear();
+        }
+    }
+}
+
+/// Gives one row at its end, in the buffer that it made ready in the run before, and makes the
+/// next one ready: what a run writes is charged to the account of the run before.
+#[derive(Debug)]
+struct Ahead(Option<Vector>);
+
+impl Operator for Ahead {
+    fn push(&mut self, _: &Context, _: &Batch) -> Result<Given, ExecError> {
+        Ok(Given::default())
+    }
+
+    fn finish(&mut self, cx: &Context) -> Result<Given, ExecError> {
+        let ready = || Vector::new(Kind::Int4, 1, &cx.account);
+        let mut row = match self.0.take() {
+            Some(row) => row,
+            None => ready()?,
+        };
+        row.set_null(0, true)?;
+        self.0 = Some(ready()?);
+        Ok(Given {
+            batch: Some(Batch::new(1, List::of([Arc::new(row)], &cx.account)?)?),
+            ..Given::default()
+        })
+    }
+
+    fn reset(&mut self) {}
+}
+
+/// Gives a NULL in its first run and in every later one the text that looks like it.
+#[derive(Debug)]
+struct Alike(Value);
+
+impl Operator for Alike {
+    fn push(&mut self, _: &Context, _: &Batch) -> Result<Given, ExecError> {
+        Ok(Given::default())
+    }
+
+    fn finish(&mut self, cx: &Context) -> Result<Given, ExecError> {
+        let row = Arc::new(vector(Kind::Bytes, &[self.0], &cx.account)?);
+        Ok(Given {
+            batch: Some(Batch::new(1, List::of([row], &cx.account)?)?),
+            ..Given::default()
+        })
+    }
+
+    fn reset(&mut self) {
+        self.0 = Value::Text("NULL");
+    }
+}
+
+/// D7, and that the kit sees it where it is not kept, and does not where it is.
+#[test]
+fn an_operator_that_forgets_to_go_back_is_noticed() {
+    let run = |forgets| {
+        move || {
+            let (cx, _) = context(1 << 20, 2);
+            let scan = open(&[(1, 0), (2, 0), (3, 0)], false, &[1], &cx);
+            let operator = Forgetful {
+                forgets,
+                count: 0,
+                rest: None,
+                refused: false,
+                held: Vec::new(),
+            };
+            let mut pipeline = Pipeline::new(scan, vec![Box::new(operator)]);
+            every_run(&mut pipeline, &cx)
+        }
+    };
+    let rows = ["1", "2", "1", "2", "3", "3", "3"].map(str::to_owned);
+    assert_eq!(run(Forgets::Nothing)(), (rows.into(), None));
+    for (forgets, words) in [
+        (Forgets::Count, "run again after its end"),
+        (Forgets::Refusal, "run again after a refusal"),
+        (Forgets::Rest, "run again after an early end"),
+        (Forgets::Memory, "it holds more"),
+    ] {
+        let said = std::panic::catch_unwind(run(forgets)).unwrap_err();
+        let said = said.downcast_ref::<String>().cloned().unwrap_or_else(|| {
+            let said = said.downcast_ref::<&str>().unwrap();
+            (*said).to_owned()
+        });
+        assert!(said.contains(words), "{forgets:?} {said}");
+    }
+    let one = |operator: fn() -> Box<dyn Operator>| {
+        move || {
+            let (cx, _) = context(1 << 20, 2);
+            let scan = open(&[(1, 0)], false, &[1], &cx);
+            every_run(&mut Pipeline::new(scan, vec![operator()]), &cx)
+        }
+    };
+    // It keeps D7, and what it charges to an account of a run that is over is not refused.
+    let null = (vec!["NULL".to_owned()], None);
+    assert_eq!(one(|| Box::new(Ahead(None)))(), null);
+    // Another value with the same text is another answer.
+    let alike = one(|| Box::new(Alike(Value::Null)));
+    assert!(std::panic::catch_unwind(alike).is_err());
 }

@@ -8,8 +8,16 @@
 //!   through all operators below, and not at all when one of these has had enough.
 //! - **D3** — an operator that is refused memory for a batch is given its halves, and 53200 is
 //!   the statement's only when one row is refused.
-//! - **D4** — a cancel is seen before each step.
+//! - **D4** — a cancel is seen before each step. An operator that goes through more than a
+//!   batch of small values in one call (it sorts, it reads back what it spilled, it looks for a
+//!   row that fits in a long list) asks [`Context::interrupted`] as it goes, about once for a
+//!   batch's worth of it; what it pulls from a [`Source`] looks for itself.
 //! - **D5** — an error is final: asked again, a pipeline gives it again and never the end.
+//! - **D6** — before a row is asked for, every operator starts, the last one first, as PG 17
+//!   goes down from the top of a plan. One that wants no input ends the start: what lies above
+//!   it in the rows' way is neither started nor told of the end.
+//! - **D7** — put back to its start, a pipeline gives what a new one would, whatever the run
+//!   before came to: the end, an error or a caller that wanted no more.
 //!
 //! The driver holds what is left to do in a list, so its depth of calls does not grow with
 //! the number of operators, and charges the list, which does; and it stops between two
@@ -36,21 +44,61 @@ pub struct Given {
     pub enough: bool,
 }
 
+/// What an operator says at its start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Start {
+    /// It takes rows.
+    Input,
+    /// It needs none, as LIMIT 0 or an inner join with nothing on its other side. It is given no
+    /// batch and is not told of the end, so it gives nothing; those below it end after it.
+    Enough,
+}
+
 /// An operator of a pipeline.
+///
+/// A run is [`Operator::start`], then a `push` for each batch and `more` as often as it was
+/// promised, then `finish`; or a part of this, for a run may end anywhere. Between two runs is
+/// a [`Operator::reset`].
 ///
 /// An `Err` is of the whole call. [`ExecError::OutOfMemory`] from [`Operator::push`] must
 /// leave the operator as it was, for it is given the batch again in halves (D3); one that
 /// cannot be undone goes in [`Given::fault`], which is raised as it is. A row's own error
 /// goes there too, with the rows before it in [`Given::batch`].
 pub trait Operator: std::fmt::Debug + Send {
+    /// Before the first row of a run (D6), with this run's parameters: evaluate what is one
+    /// value for the whole run, as LIMIT's count, and pull the other side of a join where the
+    /// plan has PG 17 read that first. A join that PG 17 has ask for a row of its input first
+    /// pulls it at the first `push` instead, so that the error of that row comes first and none
+    /// of the other side's comes when there is no row. Which it is, the plan says, as 17.11
+    /// does it:
+    ///
+    /// - a hash join that keeps the unmatched rows of the other side (RIGHT, FULL, RIGHT ANTI)
+    ///   reads that side here, whatever the costs;
+    /// - one that keeps those of its own input alone (LEFT, ANTI) reads its own first row first;
+    /// - any other hash join, a semijoin too, goes by the costs: its own first row first when the
+    ///   other side is dear;
+    /// - a merge join and a nested loop read their own first row first, whichever rows they keep.
+    ///
+    /// An `Err` is the run's: there are no rows to give in halves, so memory that is refused
+    /// here is 53200, unless the operator spills.
+    fn start(&mut self, _cx: &Context) -> Result<Start, ExecError> {
+        Ok(Start::Input)
+    }
+
     /// Take a batch, which has a row.
     fn push(&mut self, cx: &Context, batch: &Batch) -> Result<Given, ExecError>;
 
-    /// Whether it needs any input at all. It is asked once, before the first row: LIMIT 0
-    /// evaluates nothing.
-    fn wants_input(&self) -> bool {
-        true
-    }
+    /// Back to before the start, from wherever the run is: in the middle of `more`, after an
+    /// error, or never begun. The next run gives what a new operator would. It keeps the
+    /// buffers it can use again and charges nothing, so it cannot fail; it resets the sources it
+    /// pulls from.
+    ///
+    /// The next run is of the same statement, but may have other parameters: those of the
+    /// outer row, in a nested loop. What was made from rows that read no parameter may be kept,
+    /// as a hash table; what read one may be kept with the values it read, and be thrown away
+    /// at the start when they are others. There is no default, so that nobody forgets it: an
+    /// operator with nothing of a run in it says so with an empty body.
+    fn reset(&mut self);
 
     /// Go on with what [`Given::more`] promised.
     fn more(&mut self, _cx: &Context) -> Result<Given, ExecError> {
@@ -58,8 +106,8 @@ pub trait Operator: std::fmt::Debug + Send {
     }
 
     /// The input is at its end. An operator is not told of it once it has had enough
-    /// ([`Given::enough`]) or when it wants no input: what it owes then it promises by
-    /// [`Given::more`], and rows kept for here would be lost without an error.
+    /// ([`Given::enough`]): what it owes then it promises by [`Given::more`], and rows kept for
+    /// here would be lost without an error. Nor is it told after [`Start::Enough`].
     fn finish(&mut self, _cx: &Context) -> Result<Given, ExecError> {
         Ok(Given::default())
     }
@@ -155,9 +203,12 @@ impl Pipeline {
             return Err(ExecError::Internal("batches of no row"));
         }
         if !std::mem::replace(&mut self.started, true) {
-            let mut operators = self.operators.iter();
-            if let Some(at) = operators.rposition(|operator| !operator.wants_input()) {
-                self.end(cx, at + 1)?;
+            for at in (0..self.operators.len()).rev() {
+                cx.interrupted()?;
+                if self.operators[at].start(cx)? == Start::Enough {
+                    self.end(cx, at + 1)?;
+                    break;
+                }
             }
         }
         loop {
@@ -226,5 +277,17 @@ impl Source for Pipeline {
             self.failed = Some(error.clone());
         }
         next
+    }
+
+    fn reset(&mut self) {
+        self.source.reset();
+        for operator in &mut self.operators {
+            operator.reset();
+        }
+        if let Some(work) = &mut self.work {
+            // The batches go; the list's room stays.
+            work.truncate(0);
+        }
+        (self.started, self.ended, self.failed) = (false, false, None);
     }
 }
