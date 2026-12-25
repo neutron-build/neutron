@@ -389,6 +389,7 @@ impl<H: File, P: Primitives> Pool<H, P> {
             PageKey::Lpid(x) => {
                 let old = self.set_entry_locked(x, home, e)?;
                 v.mark_written(home)?;
+                self.fire(HookPoint::EvictOldHome, key, f);
                 self.own(self.slots())?.supersede(old, e)?;
                 self.fire(HookPoint::EvictEntrySet, key, f);
                 Ok(match v.remove_from_table()? {
@@ -421,6 +422,7 @@ impl<H: File, P: Primitives> Pool<H, P> {
                 let (old, listed) =
                     wb.cmap
                         .set_mapleaf_ref(i, home, &parked, &latching, &wb.list, &self.poison)?;
+                self.fire(HookPoint::EvictOldHome, key, f);
                 self.own(self.slots())?.supersede_mapleaf(old, e, listed)?;
                 self.fire(HookPoint::EvictEntrySet, key, f);
                 drop(p);

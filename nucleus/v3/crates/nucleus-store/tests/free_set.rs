@@ -9,6 +9,10 @@
 //! FreeSet page of the image lies there, and it is not reserved; an LPID is
 //! free exactly when that read-back does not map it. The FreeSet pages are read
 //! by this file's own walk ([`raw_free_set`]); the store's reader must agree.
+//!
+//! Card A-7b-E adds row I-FREE-SAFE's form for the homes (§4.4 "Homes in
+//! doubt", "No current home is freed under its page"): `homes_no_image_took`,
+//! `hot_pages_keep_no_stale_home` and `current_home_kept`.
 
 mod wb_support;
 
@@ -344,6 +348,31 @@ impl Rig {
         }
         Ok(())
     }
+
+    /// Every slot in use that nothing names: neither of the last two images nor
+    /// a current home.
+    fn orphans(&self) -> Result<Vec<u64>, String> {
+        let next = self.pool.lpid_stats().map_err(said)?.next_lpid;
+        let leaves = next.div_ceil(self.geom.fanout());
+        let mut held: BTreeSet<u64> = self.images.iter().flatten().copied().collect();
+        for i in 0..leaves {
+            let home = self.pool.latch_leaf_parent(i).map_err(said)?.leaf_ref();
+            held.insert(home.slot);
+            let p = pin(&self.pool, PageKey::MapLeaf(i), &Hold::nothing()).map_err(said)?;
+            let g = p.latch_shared().map_err(said)?;
+            for c in 0..self.geom.fanout() {
+                held.insert(map::map_ref(&g, &self.geom, c).map_err(said)?.slot);
+            }
+        }
+        let count = self.pool.slot_stats().map_err(said)?.slot_count;
+        let mut out = Vec::new();
+        for s in 3..count {
+            if self.pool.slot_use(s).map_err(said)? == SlotUse::Used && !held.contains(&s) {
+                out.push(s);
+            }
+        }
+        Ok(out)
+    }
 }
 
 /// Row I-FREE-EXACT (§4.3; "full: FreeSet pages read back"), and I-NO-INPLACE's
@@ -398,6 +427,7 @@ fn row_i_free_exact() {
             stir(rig, phase > 1)
         })
         .unwrap();
+        assert_eq!(rig.orphans().unwrap(), Vec::<u64>::new());
         assert!(
             rig.file.violations().is_empty(),
             "{:?}",
@@ -747,4 +777,147 @@ fn shapes() {
     }
     assert!(shape(4096, &geom, 0, 1).is_err() && shape(4096, &geom, 1, 0).is_err());
     assert!(shape(4096, &geom, u64::MAX, u64::MAX).is_ok());
+}
+
+/// Row I-FREE-SAFE (§4.4 "Homes in doubt"): a home that no image took is free
+/// once the map is built, and one that an image took is not. In each case page
+/// `x` has home `a`, of epoch 1, when the flip comes, and `a` is superseded
+/// after it:
+/// 0. changed again in epoch 1 and written by the data phase;
+/// 1. the same, written by an eviction after the flip;
+/// 2. the same, changed in epoch 2 too: image 1 takes the epoch copy;
+/// 3. clean at the flip, changed in epoch 2 and evicted: image 1 takes `a`;
+/// 4. the same and freed in epoch 2.
+///
+/// `a` is the lowest slot, so in cases 0 to 2 image 1's own free set, which
+/// takes its slots next and the lowest first, has a page there.
+#[test]
+fn homes_no_image_took() {
+    for case in 0..5 {
+        let mut rig = Rig::new(min_f(3), 4, 600).unwrap();
+        let x = rig.make(1).unwrap();
+        rig.evict(x, false).unwrap();
+        let a = rig.pool.entry_of(x).unwrap();
+        assert_eq!((a.slot, a.epoch), (3, 1));
+        if case < 3 {
+            rig.touch(x, 2).unwrap();
+        }
+        let mut phase = 0;
+        let free = rig
+            .checkpoint(|rig| {
+                phase += 1;
+                match (case, phase) {
+                    (1, 1) => rig.evict(x, false),
+                    (2 | 3, 1) => {
+                        rig.touch(x, 3)?;
+                        rig.evict(x, false)
+                    }
+                    (4, 2) => rig.free(x),
+                    _ => Ok(()),
+                }
+            })
+            .unwrap();
+        let pages = raw_free_set(&rig.file, &free, &rig.geom).unwrap().pages;
+        assert_eq!(pages.contains(&a.slot), case < 3, "case {case}");
+        assert!(rig.images[0].contains(&a.slot), "case {case}");
+        for _ in 0..3 {
+            assert_eq!(rig.orphans().unwrap(), Vec::<u64>::new(), "case {case}");
+            rig.checkpoint(|_| Ok(())).unwrap();
+        }
+        assert_eq!(rig.orphans().unwrap(), Vec::<u64>::new(), "case {case}");
+        assert!(rig.file.violations().is_empty());
+    }
+}
+
+/// Row I-FREE-SAFE (§4.4 "No current home is freed under its page"): pages
+/// changed again after every flip, more of them than the reserve has frames, so
+/// that claims write some of the copies. After each of seven checkpoints with
+/// step 6, every page's current home is in use, by that page alone, and no
+/// slot is lost.
+#[test]
+fn hot_pages_keep_no_stale_home() {
+    let mut rig = Rig::new(min_f(3), 4, 900).unwrap();
+    let mut pages: Vec<(u64, u8)> = Vec::new();
+    for m in 1..=14 {
+        let x = rig.make(m).unwrap();
+        rig.evict(x, false).unwrap();
+        pages.push((x, m));
+    }
+    assert!(pages.len() > rig.pool.reserve_frames().len());
+    rig.checkpoint(|_| Ok(())).unwrap();
+    for round in 0..7u8 {
+        for (x, m) in &mut pages {
+            *m += 14;
+            rig.touch(*x, *m).unwrap();
+        }
+        let mut phase = 0;
+        rig.checkpoint(|rig| {
+            phase += 1;
+            for &(x, m) in &pages {
+                if phase == 1 {
+                    rig.touch(x, m)?;
+                } else if phase == 3 && round >= 2 && x % 5 == u64::from(round) % 5 {
+                    rig.evict(x, false)?;
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+        let mut homes = BTreeSet::new();
+        for &(x, _) in &pages {
+            let home = rig.pool.entry_of(x).unwrap().slot;
+            let is = rig.pool.slot_use(home).unwrap();
+            assert_eq!(is, SlotUse::Used, "round {round}: page {x}'s home {home}");
+            assert!(homes.insert(home), "round {round}: two pages at {home}");
+        }
+        assert_eq!(rig.orphans().unwrap(), Vec::<u64>::new(), "round {round}");
+        rig.end(&pages).unwrap();
+    }
+}
+
+/// §13 step 2, the current homes: page `x`, whose epoch copy the data phase
+/// wrote for image 2, is then left in its frame, evicted, or freed, before the
+/// map is built. Its entry becomes image 2's slot only in the first case; else
+/// it stays the newer home, or null.
+#[test]
+fn current_home_kept() {
+    for case in 0..3 {
+        let mut rig = Rig::new(min_f(3), 4, 600).unwrap();
+        let x = rig.make(1).unwrap();
+        rig.checkpoint(|_| Ok(())).unwrap();
+        let old = rig.pool.entry_of(x).unwrap();
+        rig.touch(x, 2).unwrap();
+        let mut phase = 0;
+        let mut newer = old;
+        rig.checkpoint(|rig| {
+            phase += 1;
+            match (case, phase) {
+                (_, 1) => rig.touch(x, 3)?,
+                (1, 2) => rig.evict(x, false)?,
+                (2, 2) => rig.free(x)?,
+                _ => {}
+            }
+            if phase == 2 {
+                newer = rig.pool.entry_of(x).map_err(said)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let home = rig.pool.entry_of(x).unwrap();
+        if case == 0 {
+            assert_eq!(newer, old);
+            assert!(home.slot != old.slot && home.epoch == 2, "{home:?}");
+            assert!(rig.images[0].contains(&home.slot));
+        } else {
+            assert_eq!(home, newer, "case {case}");
+            assert!(newer != old && newer.is_null() == (case == 2));
+        }
+        for _ in 0..3 {
+            assert_eq!(rig.orphans().unwrap(), Vec::<u64>::new(), "case {case}");
+            rig.checkpoint(|_| Ok(())).unwrap();
+        }
+        if case < 2 {
+            rig.end(&[(x, 3)]).unwrap();
+        }
+    }
 }

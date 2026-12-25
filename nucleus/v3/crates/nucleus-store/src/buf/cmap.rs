@@ -1078,6 +1078,49 @@ impl<H: File, P: Primitives> Pool<H, P> {
         Ok(())
     }
 
+    /// Set LPID `lpid`'s entry to `r`, the slot image `e − 1` names for it, iff
+    /// the entry names another slot with a ref of an epoch below `e` (card
+    /// A-7b-E; S-STORE §4.4 "No current home is freed under its page"): the
+    /// answer is the ref it replaced, whose slot the caller supersedes.
+    ///
+    /// The check and the change are one hold of the MapLeaf's latch, taken
+    /// with no other latch held. An entry that is null or of epoch `e` stays:
+    /// the page was freed, or written since the flip. Otherwise the page is
+    /// dirty in its frame, so nobody reads it through its entry, and its MapLeaf
+    /// is resident (§4.1); hence nothing is to be done if the MapLeaf is not.
+    /// Either it was changed since the flip, or an eviction has written its
+    /// epoch-`e − 1` content, listed it, and has yet to set the entry (§5.2):
+    /// that one then sets the entry to the same `r`, and supersedes `r`, which
+    /// is held in doubt, named by image `e − 1`, until a settling passes it by.
+    ///
+    /// # Errors
+    /// As [`Pool::set_entry_locked`], but for the MapLeaf that is not resident.
+    pub(crate) fn set_older_entry(
+        &self,
+        lpid: u64,
+        r: Ref,
+        e: u32,
+    ) -> Result<Option<Ref>, StoreError> {
+        let raise = |er: StoreError| self.raise(er, Context::Operation);
+        let cmap = self.cmap()?;
+        let (i, j) = cmap.geom.lpid_entry(lpid);
+        let Some(p) = self.pin_resident_internal(PageKey::MapLeaf(i))? else {
+            return Ok(None);
+        };
+        let mut g = p.latch_exclusive()?;
+        let entry = u64::try_from(j)
+            .map_err(|_| raise(StoreError::Invalid("a map entry past u64".into())))?;
+        let old = map::map_ref(&g, &cmap.geom, entry).map_err(raise)?;
+        if old.is_null() || old.epoch >= e || old.slot == r.slot {
+            return Ok(None);
+        }
+        // The map phase has taken the MapLeaf's content for image `e − 1`, so
+        // this makes no epoch copy.
+        self.write_guard(&mut g, e)?;
+        map::set_map_ref(&mut g, &cmap.geom, entry, r).map_err(raise)?;
+        Ok(Some(old))
+    }
+
     /// Work 3.6: set LPID `lpid`'s entry to `r` in its MapLeaf, in epoch
     /// `e`, and the entry it replaces. The caller holds the page's exclusive
     /// latch (the eviction's victim guard, Work 7, or the free's guard,
@@ -1313,6 +1356,22 @@ impl<H: File, P: Primitives> Pool<H, P> {
                 })
                 .map_err(raise);
         }
+    }
+
+    /// Give MapLeaf `i` the current home an open would (`test-hooks` only; card
+    /// A-7b-E): A-7d's open is the first code to set one (§14 step 2). The
+    /// MapLeaf's MapInner path exists.
+    ///
+    /// # Errors
+    /// [`StoreError::Invalid`] if the path does not exist, and the list's and
+    /// the map's own, each raised.
+    #[cfg(feature = "test-hooks")]
+    pub fn set_open_home_for_tests(&self, i: u64, home: Ref) -> Result<(), StoreError> {
+        let parked = |point: HookPoint, at: PageKey| self.map_seam(point, at);
+        let list = &self.own(self.writeback())?.list;
+        self.cmap()?
+            .set_mapleaf_ref(i, home, &parked, &|| {}, list, &self.poison)?;
+        Ok(())
     }
 
     /// [`Pool::set_entry_locked`] for A-4b's free (§4.2 "Freeing"; A-3a

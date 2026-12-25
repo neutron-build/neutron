@@ -25,6 +25,9 @@
 //!   eviction's, therefore only makes the loop longer, and each growth adds at
 //!   least 16 slots, far more than the pages that cover them. The
 //!   `slot_count` that ended the loop is image `k`'s.
+//! - **The homes in doubt are settled first** (§4.4 "Homes in doubt"; card
+//!   A-7b-E): what image `k` or image `k−1` names is exactly `used` and
+//!   `superseded` once the map is built.
 //! - **One latch at most**: the phase takes no frame and no map latch. It holds
 //!   the map phase's buffers, which no other thread waits for.
 //!
@@ -279,6 +282,12 @@ impl<H: File, P: Primitives> Pool<H, P> {
         // one allocated since the flip is not mapped in image `k`.
         let next_lpid = self.lock_freeset()?.next_lpid;
         self.step(buffers.free.mapped.grow_to(next_lpid))?;
+
+        // Image `k`'s map is final, so the homes that no image took are known
+        // (card A-7b-E; §4.4). First, so that this free set can use their slots.
+        let free = &buffers.free;
+        wb.slots
+            .settle(|s| free.used.get(s) || free.superseded.get(s))?;
 
         // A test can make the one allocation below fail, as the list's own.
         #[cfg(feature = "test-hooks")]
