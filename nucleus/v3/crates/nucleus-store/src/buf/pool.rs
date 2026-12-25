@@ -583,6 +583,14 @@ pub enum HookPoint {
     MapLatched,
     /// A MapInner's latch was released, for the MapLeaf named.
     MapUnlatched,
+    /// Card SCALE-3A, for the probe only, as the next two, each under the
+    /// gate's mutex: the gate was granted (S-STORE §5.6), shared with frame 0,
+    /// exclusively with frame 1; no key.
+    GateGranted,
+    /// A hold of the gate is being given back; the frame as in `GateGranted`.
+    GateReleased,
+    /// The gate's waiters are about to be woken; no key, no frame.
+    GateWaking,
 }
 
 /// A test hook (card A-3a; S-STORE §15's hook-placed interleavings): called
@@ -3148,7 +3156,7 @@ impl<H: File, P: Primitives> Pool<H, P> {
 
     /// Install the probe (card A-4c; `test-hooks` only; S-STORE §15 I-LATCH:
     /// the latch-scope tracker). It is called on the acting thread at every
-    /// point a hook is, and at the seven points only a probe sees, some of
+    /// point a hook is, and at the ten points only a probe sees, some of
     /// them under a latch or a mutex. It adds no scheduling point, so it must
     /// make no pool call and use nothing of the sync layer. Set once, before
     /// the pool is shared; a second call changes nothing.
