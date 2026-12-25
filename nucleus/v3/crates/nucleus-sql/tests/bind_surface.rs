@@ -9466,6 +9466,7 @@ fn t_set_conversions() {
         ),
         // An INSERT's assignment stands over the source's clauses, as over a set operation.
         ("INSERT INTO t (c) SELECT a FROM t", "bigint(a integer)"),
+        ("INSERT INTO t (c) (SELECT a FROM t)", "bigint(a integer)"),
         (
             "INSERT INTO t (c) SELECT DISTINCT a FROM t",
             "bigint(a integer) FROM a integer",

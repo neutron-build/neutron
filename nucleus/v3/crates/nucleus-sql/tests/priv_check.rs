@@ -5036,6 +5036,18 @@ fn t_priv_conversions() {
         };
         assert_eq!(found, want, "{sql}: {function}");
     }
+    // The record's own order (D-7): a side's conversion before what the side calls, and the
+    // family of the `+` operator (rule k) after both. It says which of two missing
+    // privileges `check` names, not whether one is missing; 17.11 names the side's own first.
+    for sql in [
+        "SELECT n FROM tv UNION ALL SELECT i + 1 FROM tv",
+        "SELECT i + 1 FROM tv UNION ALL SELECT n FROM tv",
+    ] {
+        let statement = bind(&c, "r2", DEFAULT_PATH, sql).unwrap();
+        let functions = statement.privileges.functions.iter();
+        let names: Vec<&str> = functions.map(|function| function.name.as_str()).collect();
+        assert_eq!(names[..2], ["numeric", "int4pl"], "{sql}");
+    }
 }
 
 /// A query between parentheses and the query it stands in have the same roots: the record

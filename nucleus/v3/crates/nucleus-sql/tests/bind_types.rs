@@ -871,6 +871,10 @@ fn t_bind_types() {
         assert_eq!(lists, vec![vec![own]; 3], "{sql}: the three output lists");
         let cast = subquery.cast.as_ref().map(|c| (c.ty.oid, c.ty.typmod));
         assert_eq!(cast, converted, "{sql}: the conversion of the output");
+        if let Some(cast) = &subquery.cast {
+            let context = format!("{:?}", cast.cast.context);
+            assert_eq!(context, "Implicit", "{sql}: the conversion's context");
+        }
     }
 
     // The three PREPARE statements: the statement each prepares binds.
