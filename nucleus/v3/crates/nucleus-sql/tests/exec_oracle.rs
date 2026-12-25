@@ -12,10 +12,12 @@ mod support;
 
 use std::cell::RefCell;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
+use nucleus_exec::context::{Cause, Interrupt};
 use nucleus_exec::eval::Evaluator;
 use nucleus_exec::functions::{Call, Function, Stop, Volatility};
-use nucleus_exec::memory::Account;
+use nucleus_exec::memory::{Account, Capped, List};
 use nucleus_exec::pipeline::{Given, Operator, Pipeline};
 use nucleus_exec::program::Program;
 use nucleus_exec::scan::{Source, Storage};
@@ -144,11 +146,13 @@ struct Plan {
 
 type Rows = Vec<Vec<Got>>;
 
-/// The plan as the statement is written: one item in each FROM, no sort, no aggregate.
+/// The plan as the statement is written: one item in each FROM, no sort, no aggregate. `one`
+/// puts a WHERE and the outputs above it into one program, else each has its own.
 fn plan(
     catalog: &MemCatalog,
     statement: &BoundStatement,
-    account: &Arc<dyn Account>,
+    cx: &Context,
+    one: bool,
 ) -> Result<Plan, ExecError> {
     let mut plan = Plan {
         relation: 0,
@@ -160,7 +164,7 @@ fn plan(
         catalog,
         statement,
         statement.query.as_ref().unwrap(),
-        account,
+        (cx, one),
         &mut plan,
     )?;
     Ok(plan)
@@ -177,7 +181,7 @@ fn query(
     catalog: &MemCatalog,
     statement: &BoundStatement,
     query_: &BoundQuery,
-    account: &Arc<dyn Account>,
+    (cx, one): (&Context, bool),
     plan: &mut Plan,
 ) -> Result<(), ExecError> {
     let select = select(query_);
@@ -186,7 +190,9 @@ fn query(
     };
     match &statement.range_table[from.base].kind {
         RteKind::Relation { id, .. } => plan.relation = id.0,
-        RteKind::Subquery { query: inner, .. } => query(catalog, statement, inner, account, plan)?,
+        RteKind::Subquery { query: inner, .. } => {
+            query(catalog, statement, inner, (cx, one), plan)?;
+        }
         other => panic!("{other:?}"),
     }
     let column = |rte: usize, attno: u16| (rte == from.base).then(|| usize::from(attno) - 1);
@@ -194,17 +200,19 @@ fn query(
         catalog,
         column: &column,
         functions: &function,
-        account,
+        cx,
     };
-    if let Some(condition) = &select.where_clause {
+    let mut conditions: Vec<&Expr> = select.where_clause.iter().collect();
+    if !one && !conditions.is_empty() {
         plan.programs
-            .push((false, Arc::new(lower(input, &[condition], &[])?)));
+            .push((false, Arc::new(lower(input, &conditions, &[])?)));
+        conditions.clear();
     }
     let outputs: Vec<&Expr> = select.select_list.iter().map(|item| &item.expr).collect();
     // The outermost query's are the last to be put here.
     plan.outputs = outputs.iter().map(|expr| expr.ty().oid).collect();
     plan.programs
-        .push((true, Arc::new(lower(input, &[], &outputs)?)));
+        .push((true, Arc::new(lower(input, &conditions, &outputs)?)));
     if query_.limit.is_some() || query_.offset.is_some() {
         let limits = (
             number(query_.offset.as_ref()).unwrap_or(0),
@@ -320,11 +328,17 @@ fn run(plan: &Plan, size: usize, cap: usize, hidden: usize) -> (Vec<String>, Row
     (CALLS.take(), rows, error)
 }
 
-/// The recording: each statement as `psql -e` echoes it, and what came of it.
+/// The recording: each statement as `psql -e` echoes it, and what came of it. What is neither
+/// is no recording that can be compared: a statement that this does not know would be read as
+/// a row of the one before it, or be missed.
 fn recording(text: &str) -> Vec<(&str, Vec<String>, Vec<String>, String)> {
     let mut all: Vec<(&str, Vec<String>, Vec<String>, String)> = Vec::new();
     for line in text.lines() {
-        if line.starts_with("SELECT ") && line.ends_with(';') {
+        if line.starts_with("SELECT ") || (!all.is_empty() && line.ends_with(';')) {
+            assert!(
+                line.starts_with("SELECT ") && line.ends_with(';'),
+                "no SELECT on a line of its own: {line}"
+            );
             all.push((line, Vec::new(), Vec::new(), String::new()));
         } else if let Some((_, calls, rows, error)) = all.last_mut() {
             if let Some((_, call)) = line.split_once("NOTICE:  00000: ") {
@@ -335,15 +349,26 @@ fn recording(text: &str) -> Vec<(&str, Vec<String>, Vec<String>, String)> {
                 .iter()
                 .any(|head| line.starts_with(head))
             {
+                assert!(
+                    !line.starts_with("psql:"),
+                    "neither a call nor an error: {line}"
+                );
                 rows.push(line.to_owned());
             }
+        } else {
+            let setup = ["Null display is ", "CREATE ", "INSERT ", "VACUUM"];
+            assert!(
+                setup.iter().any(|head| line.starts_with(head)),
+                "before the first SELECT: {line}"
+            );
         }
     }
     all
 }
 
-/// Every statement of a recording, at every batch size, with rows that are not visible and
-/// without, and with less and less memory: how many there are, and what differs.
+/// Every statement of a recording, with a program for its WHERE and with one for all, at every
+/// batch size, with rows that are not visible and without, and with less and less memory: how
+/// many there are, and what differs.
 fn check(recorded: &str) -> (usize, Vec<String>) {
     let catalog = catalog();
     let statements = recording(recorded);
@@ -351,13 +376,21 @@ fn check(recorded: &str) -> (usize, Vec<String>) {
     for (sql, calls, rows, error) in &statements {
         let bound = support::bind(&catalog, "postgres", support::DEFAULT_PATH, sql)
             .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
-        let (_, account) = context(1 << 20, 1);
-        let account: Arc<dyn Account> = account;
-        let plan = plan(&catalog, &bound, &account).unwrap_or_else(|e| panic!("{sql}: {e}"));
-        let wanted = (calls.clone(), values_of(&plan.outputs, rows), error.clone());
-        for (size, hidden) in [(1, 0), (2, 1), (3, 0), (1024, 0), (1024, 5)] {
+        assert!(
+            rows.is_empty() || error.is_empty(),
+            "{sql}: rows and an error"
+        );
+        let (cx, _) = context(1 << 20, 1);
+        let plans = [false, true]
+            .map(|one| plan(&catalog, &bound, &cx, one).unwrap_or_else(|e| panic!("{sql}: {e}")));
+        let types = &plans[0].outputs;
+        let wanted = (calls.clone(), values_of(types, rows), error.clone());
+        let sizes = [(1, 0), (2, 1), (3, 0), (1024, 0), (1024, 5)];
+        // A plan without a WHERE is the same twice.
+        let plans = &plans[..1 + usize::from(plans[0].programs.len() > plans[1].programs.len())];
+        for (plan, (size, hidden)) in plans.iter().flat_map(|p| sizes.map(|size| (p, size))) {
             // `psql` shows no row of a statement that failed.
-            let (calls, rows, error) = run(&plan, size, 1 << 20, hidden);
+            let (calls, rows, error) = run(plan, size, 1 << 20, hidden);
             let got = (
                 calls,
                 if error.is_empty() { rows } else { Vec::new() },
@@ -365,12 +398,13 @@ fn check(recorded: &str) -> (usize, Vec<String>) {
             );
             if got != wanted {
                 differ.push(format!(
-                    "{sql} batches of {size}, {hidden} hidden\n  17.11 {wanted:?}\n  here  {got:?}"
+                    "{sql} in {} programs, batches of {size}, {hidden} hidden\n  17.11 {wanted:?}\n  here  {got:?}",
+                    plan.programs.len()
                 ));
             }
         }
         for cap in (4..13).map(|n| 1 << n) {
-            let (_, rows, error) = run(&plan, 1024, cap, 1);
+            let (_, rows, error) = run(&plans[0], 1024, cap, 1);
             let refused = error == "53200: out of memory";
             if !refused && (error != wanted.2 || (error.is_empty() && rows != wanted.1)) {
                 differ.push(format!(
@@ -386,17 +420,42 @@ fn check(recorded: &str) -> (usize, Vec<String>) {
 fn the_recorded_statements() {
     let (count, differ) = check(include_str!("support/pg17_exec.out"));
     assert!(differ.is_empty(), "{}", differ.join("\n"));
-    assert_eq!(count, 71);
+    let asked = include_str!("support/pg17_exec.sql").lines();
+    let asked: Vec<&str> = asked.filter(|line| line.starts_with("SELECT ")).collect();
+    let recorded = recording(include_str!("support/pg17_exec.out"));
+    let recorded: Vec<&str> = recorded.iter().map(|(sql, ..)| *sql).collect();
+    assert_eq!(asked, recorded, "the recording is not of this file");
+    assert_eq!(count, asked.len());
+    assert_eq!(count, 84);
+}
+
+/// A file that is no recording from its first line to its last fails, and is not read as a
+/// shorter one.
+#[test]
+fn what_is_no_recording_is_refused() {
+    let read = |text: &str| recording(text).len();
+    assert_eq!(read("VACUUM\nSELECT 1;\n1\nSELECT 2;\n2\n"), 2);
+    for text in [
+        "TABLE z;\n1|1|1|1\nSELECT 1;\n1\n",
+        "SELECT 1;\n1\nWITH q AS (SELECT 1) TABLE q;\n1\n",
+        "SELECT 1;\n1\nSELECT 2\n  FROM z;\n",
+        "SELECT 1;\npsql:x.sql:1: WARNING:  01000: w\n",
+    ] {
+        let read = std::panic::catch_unwind(|| read(text));
+        assert!(read.is_err(), "{text}");
+    }
 }
 
 /// A recording outside the repository: how a generated set is compared. It is written so that
 /// no planner folds it (`id - id` for 0): what 17.11 folds is card C-3's, and differs here.
+/// Whoever gives one says how many statements it has: one cut short would agree as well.
 #[test]
 fn another_recording() {
     if let Ok(path) = std::env::var("NUCLEUS_EXEC_RECORDING") {
         let (count, differ) = check(&std::fs::read_to_string(path).unwrap());
         println!("{count} statements, {} differences", differ.len());
-        assert!(count > 0, "a recording of nothing");
+        let wanted = std::env::var("NUCLEUS_EXEC_STATEMENTS").expect("NUCLEUS_EXEC_STATEMENTS");
+        assert_eq!(count.to_string(), wanted, "statements in the recording");
         assert!(differ.is_empty(), "{}", differ.join("\n"));
     }
 }
@@ -416,9 +475,8 @@ fn what_is_not_lowered_yet_says_so() {
         ),
     ] {
         let bound = support::bind(&catalog, "postgres", support::DEFAULT_PATH, sql).unwrap();
-        let (_, account) = context(1 << 20, 1);
-        let account: Arc<dyn Account> = account;
-        let refused = plan(&catalog, &bound, &account).err().unwrap();
+        let (cx, _) = context(1 << 20, 1);
+        let refused = plan(&catalog, &bound, &cx, true).err().unwrap();
         assert_eq!(refused, ExecError::NotSupported(what.to_owned()), "{sql}");
         assert_eq!(refused.parts().sqlstate, "0A000");
     }
@@ -445,9 +503,8 @@ fn a_deep_expression_takes_no_stack() {
             (bound, catalog)
         });
         support::on_stack(256 << 10, move || {
-            let (_, account) = context(64 << 20, 1);
-            let account: Arc<dyn Account> = account;
-            let plan = plan(&catalog, &bound, &account).unwrap();
+            let (cx, _) = context(64 << 20, 1);
+            let plan = plan(&catalog, &bound, &cx, false).unwrap();
             let got = run(&plan, 1024, 80 << 10, 0);
             assert_eq!(got.1, values_of(&plan.outputs, wanted));
         });
@@ -465,8 +522,7 @@ fn a_constant_is_read_by_its_types_input_function() {
     )
     .unwrap();
     let (cx, account) = context(1 << 20, 1);
-    let of: Arc<dyn Account> = Arc::clone(&account) as _;
-    let plan = plan(&catalog, &bound, &of).unwrap();
+    let plan = plan(&catalog, &bound, &cx, false).unwrap();
     let got = run(&plan, 1, 1 << 20, 0);
     assert_eq!(got.1[..1], values_of(&plan.outputs, &["7|t|x|NULL"]));
     assert!(
@@ -547,7 +603,7 @@ fn a_length_coercion_hands_over_its_types() {
             catalog: &catalog,
             column: &|_, attno| Some(usize::from(attno) - 1),
             functions: &functions,
-            account: &account,
+            cx: &cx,
         };
         let program = lower(input, &[], &[&select.select_list[0].expr]).unwrap();
         let row = [
@@ -567,5 +623,217 @@ fn a_length_coercion_hands_over_its_types() {
         let done = Evaluator::new().run(&program, &batch, &cx).unwrap();
         assert!(done.fault.is_none(), "{sql}");
         assert_eq!(COERCED.take(), [wanted], "{sql}");
+    }
+}
+
+/// A function that does not take what the statement hands it is 0A000 by its name, wherever a
+/// call comes from: an operator, a cast, a length coercion, a constant's text.
+#[test]
+fn a_wrong_number_of_arguments_is_refused() {
+    fn never(_: &mut Call<'_>) -> Result<(), Stop> {
+        panic!("called")
+    }
+    static WRONG: [Function; 7] = [
+        Function::strict(669, "varchar", 1, never),
+        Function::strict(1703, "numeric", 4, never),
+        Function::strict(177, "int4pl", 3, never),
+        Function::strict(42, "int4in", 3, never),
+        Function::strict(1242, "boolin", 0, never),
+        Function::strict(43, "int4out", 2, never),
+        Function::strict(1258, "textcat", 3, never),
+    ];
+    let catalog = catalog();
+    let wrong = |oid: u32| WRONG.iter().find(|f| f.oid == oid);
+    let functions = |oid: u32| wrong(oid).or_else(|| nucleus_exec::functions::function(oid));
+    for (sql, wanted) in [
+        ("SELECT v::varchar(9) FROM tv", "varchar with 2"),
+        ("SELECT n::numeric(5,1) FROM tv", "numeric with 3"),
+        ("SELECT i + i FROM tv", "int4pl with 2"),
+        ("SELECT tx::int4 FROM tv", "int4in with 1"),
+        ("SELECT 7 FROM tv", "int4in with 1"),
+        ("SELECT true FROM tv", "boolin with 1"),
+        ("SELECT i::text FROM tv", "int4out with 1"),
+        ("SELECT tx || tx FROM tv", "textcat with 2"),
+    ] {
+        let bound = support::bind(&catalog, "postgres", support::DEFAULT_PATH, sql).unwrap();
+        let (cx, account) = context(1 << 20, 1);
+        let input = Lowering {
+            catalog: &catalog,
+            column: &|_, attno| Some(usize::from(attno) - 1),
+            functions: &functions,
+            cx: &cx,
+        };
+        let select = select(bound.query.as_ref().unwrap());
+        let refused = lower(input, &[], &[&select.select_list[0].expr]).unwrap_err();
+        assert_eq!(refused.parts().sqlstate, "0A000", "{sql}: {refused}");
+        assert_eq!(
+            refused,
+            ExecError::NotSupported(format!("the function {wanted} arguments")),
+            "{sql}"
+        );
+        assert_eq!(account.used(), 0);
+    }
+}
+
+/// `$1` and `$2` are the first and the second value.
+#[test]
+fn a_parameter_is_read_by_its_number() {
+    let catalog = catalog();
+    let sql = "SELECT $2 - $1, $1, $2 FROM z";
+    let path = support::DEFAULT_PATH;
+    let bound = support::bind_with(&catalog, "postgres", path, sql, &[23, 23]).unwrap();
+    let (mut cx, account) = context(1 << 20, 1);
+    let account: Arc<dyn Account> = account;
+    let one = |n| Arc::new(vector(Kind::Int4, &[Value::Int(n)], &account).unwrap());
+    let constant = |n| {
+        let one = Arc::into_inner(one(n)).unwrap();
+        Arc::new(one.into_constant().unwrap())
+    };
+    cx.parameters = Arc::new(List::of([constant(3), constant(10)], &account).unwrap());
+    let plan = plan(&catalog, &bound, &cx, false).unwrap();
+    let batch = values::batch(vec![one(0)], None).unwrap();
+    let done = Evaluator::new()
+        .run(&plan.programs[0].1, &batch, &cx)
+        .unwrap();
+    assert!(done.fault.is_none());
+    let got: Vec<Got> = done.columns.iter().map(|column| read(column, 0)).collect();
+    assert_eq!([got], *values_of(&plan.outputs, &["7|3|10"]));
+}
+
+/// Several conditions are asked in their order, each of the rows that the one before it left,
+/// and the outputs of those that are left at the end.
+#[test]
+fn conditions_are_asked_in_their_order() {
+    let catalog = catalog();
+    let sql = "SELECT a <> 0, 1/a > 0, id - 1 < 1/a, 1/b FROM z";
+    let bound = support::bind(&catalog, "postgres", support::DEFAULT_PATH, sql).unwrap();
+    let (cx, _) = context(1 << 20, 1);
+    let mut plan = plan(&catalog, &bound, &cx, false).unwrap();
+    let list = &select(bound.query.as_ref().unwrap()).select_list;
+    let exprs: Vec<&Expr> = list.iter().map(|item| &item.expr).collect();
+    let input = Lowering {
+        catalog: &catalog,
+        column: &|_, attno| Some(usize::from(attno) - 1),
+        functions: &function,
+        cx: &cx,
+    };
+    let program = lower(input, &exprs[..3], &exprs[3..]).unwrap();
+    plan.programs = vec![(true, Arc::new(program))];
+    for size in [1, 2, 1024] {
+        let (_, rows, error) = run(&plan, size, 1 << 20, 1);
+        assert_eq!((rows, error), (values_of(&[23], &["1"]), String::new()));
+    }
+}
+
+/// An account that at its `at`-th charge, and at each after it, refuses or cancels.
+#[derive(Debug)]
+struct Turn {
+    below: Arc<Capped>,
+    charges: AtomicUsize,
+    at: usize,
+    cancels: Option<Arc<Interrupt>>,
+}
+
+impl Account for Turn {
+    fn charge(&self, bytes: usize) -> Result<(), ExecError> {
+        if self.charges.fetch_add(1, Ordering::Relaxed) >= self.at {
+            match &self.cancels {
+                Some(interrupt) => interrupt.set(Cause::Request),
+                None => return Err(ExecError::OutOfMemory { wanted: bytes }),
+            }
+        }
+        self.below.charge(bytes)
+    }
+
+    fn credit(&self, bytes: usize) {
+        self.below.credit(bytes);
+    }
+}
+
+/// Lower a statement with such an account: what came of it, and how many charges there were.
+fn lower_until(
+    catalog: &MemCatalog,
+    bound: &BoundStatement,
+    at: usize,
+    cancels: bool,
+) -> (Option<ExecError>, usize) {
+    let interrupt = Arc::new(Interrupt::default());
+    let account = Arc::new(Turn {
+        below: Capped::new(1 << 20, None),
+        charges: AtomicUsize::new(0),
+        at,
+        cancels: cancels.then(|| Arc::clone(&interrupt)),
+    });
+    let mut cx = Context::new(Arc::clone(&account) as Arc<dyn Account>);
+    cx.interrupt = interrupt;
+    let error = plan(catalog, bound, &cx, true).err();
+    drop(cx);
+    assert_eq!(account.below.used(), 0, "what was charged went back");
+    (error, account.charges.load(Ordering::Relaxed))
+}
+
+/// A statement of a few kilobytes whose program would have 2^40 steps, for PG 17 evaluates the
+/// operand of a BETWEEN for each of its comparisons: it ends with the memory, or with a cancel.
+#[test]
+fn a_program_without_an_end_stops() {
+    let mut tower = "id".to_owned();
+    for _ in 0..40 {
+        tower = format!("CASE WHEN {tower} BETWEEN 0 AND a THEN 1 END");
+    }
+    support::on_stack(64 << 20, move || {
+        let catalog = catalog();
+        let sql = format!("SELECT {tower} FROM z");
+        let bound = support::bind(&catalog, "postgres", support::DEFAULT_PATH, &sql).unwrap();
+        let (error, charges) = lower_until(&catalog, &bound, usize::MAX, false);
+        assert_eq!(error.unwrap().parts().sqlstate, "53200");
+        // From the first cancel on nothing more is begun.
+        for at in [0, 1, charges / 2] {
+            let (error, all) = lower_until(&catalog, &bound, at, true);
+            assert_eq!(error, Some(ExecError::Canceled(Cause::Request)));
+            assert!(all < at + 20, "{all} charges, canceled at {at}");
+        }
+    });
+}
+
+/// Whichever charge is the first to be refused, the statement fails with 53200 and nothing
+/// stays charged.
+#[test]
+fn every_refusal_is_the_statements_error() {
+    let catalog = catalog();
+    let sql = "SELECT CASE a WHEN 1 THEN id BETWEEN b AND 3 ELSE s::int IN (a, b, 3) END, \
+               coalesce(nullif(a, b), id), a IS DISTINCT FROM b, s::varchar \
+               FROM z WHERE (a = 1 OR b = 0 OR id > 2) AND NOT (a IS NULL AND b = 1)";
+    let bound = support::bind(&catalog, "postgres", support::DEFAULT_PATH, sql).unwrap();
+    let (error, charges) = lower_until(&catalog, &bound, usize::MAX, false);
+    assert_eq!(error, None);
+    assert!(charges > 40, "{charges} charges");
+    for at in 0..charges {
+        let (error, _) = lower_until(&catalog, &bound, at, false);
+        let error = error.unwrap_or_else(|| panic!("charge {at} of {charges} was not missed"));
+        assert_eq!(error.parts().sqlstate, "53200");
+    }
+}
+
+/// The walk's lists are charged: a statement that is refused at its first leaf has no program
+/// yet, and what was charged by then is what there was left to do.
+#[test]
+fn what_is_left_to_do_is_charged() {
+    let deep = format!("SELECT greatest(a, b){} FROM z", " + a".repeat(9_000));
+    let wide = format!(
+        "SELECT a = greatest(a, b){} FROM z",
+        " AND a = 1".repeat(4_500)
+    );
+    for sql in [deep, wide] {
+        support::on_stack(64 << 20, move || {
+            let catalog = catalog();
+            let path = support::DEFAULT_PATH;
+            let bound = support::bind(&catalog, "postgres", path, &sql).unwrap();
+            let (cx, account) = context(64 << 20, 1);
+            let refused = plan(&catalog, &bound, &cx, true).err().unwrap();
+            assert_eq!(refused.parts().sqlstate, "0A000");
+            // Of the AND the tasks alone are 983,184.
+            assert!(account.peak() > 1_000_000, "{} bytes", account.peak());
+            assert_eq!(account.used(), 0);
+        });
     }
 }
