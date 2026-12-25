@@ -7,7 +7,9 @@
 //!   through [`Vector::stride`].
 //! - **V2** — the cell under a NULL, and the cell of a row outside the selection, hold a
 //!   value of the type and no meaning. No function may raise for one or read it as data.
-//! - **V3** — a span lies inside the heap of its own vector. A heap only grows.
+//! - **V3** — a span lies inside the heap of its own vector. Values that are written over one
+//!   another leave their bytes behind: who replaces values, as `max(text)` does for its
+//!   groups, calls [`Vector::tidy`] as it goes.
 //! - **V4** — every buffer was charged before it was allocated, capacity included, and the
 //!   vector's own struct with them ([`crate::memory`]).
 //! - **V5** — a finite numeric whose digits fit an `i64` and whose scale fits a `u16` is
@@ -82,6 +84,7 @@ pub struct ArrayCell {
 
 /// The physical form of a type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Kind {
     /// bool.
     Bool,
@@ -126,6 +129,7 @@ impl Kind {
 
 /// The physical form of a type or of an array type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Form {
     /// A scalar type's.
     Scalar(Kind),
@@ -141,6 +145,7 @@ impl From<Kind> for Form {
 
 /// The cells of a vector.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum Data {
     /// [`Kind::Bool`].
     Bool(Vec<bool>),
@@ -215,6 +220,8 @@ pub struct Vector {
     /// Which cells are not NULL; `None` when none is.
     valid: Option<Vec<bool>>,
     heap: Vec<u8>,
+    /// What [`Vector::written`] was when [`Vector::tidy`] last looked at the values.
+    settled: u32,
     constant: bool,
     memory: Reservation,
 }
@@ -242,6 +249,16 @@ fn no_row() -> ExecError {
 #[cold]
 fn full(wanted: usize) -> ExecError {
     ExecError::OutOfMemory { wanted }
+}
+
+impl Span {
+    /// Where it lies. Counted as a `u32`, so that one that has no end is none on wasm32 too,
+    /// where a `usize` is no wider.
+    #[inline]
+    fn range(self) -> Option<std::ops::Range<usize>> {
+        let end = self.start.checked_add(self.len)?;
+        Some(self.start as usize..end as usize)
+    }
 }
 
 impl Vector {
@@ -292,6 +309,7 @@ impl Vector {
             data,
             valid: None,
             heap: Vec::new(),
+            settled: 0,
             constant: false,
             memory,
         }
@@ -321,6 +339,7 @@ impl Vector {
                 self.memory.shrink(valid.capacity());
             }
             self.heap.clear();
+            self.settled = 0;
             self.constant = false;
         }
         room
@@ -328,11 +347,18 @@ impl Vector {
 
     /// This vector of one row as the value of every row of any batch.
     pub fn into_constant(mut self) -> Result<Vector, ExecError> {
+        self.make_constant()?;
+        Ok(self)
+    }
+
+    /// [`Vector::into_constant`] where it is, so that one behind an `Arc` that nobody else
+    /// holds is written again and again: `reuse`, the value, `make_constant`.
+    pub fn make_constant(&mut self) -> Result<(), ExecError> {
         if self.len() != 1 {
             return Err(no_row());
         }
         self.constant = true;
-        Ok(self)
+        Ok(())
     }
 
     /// Whether its one cell is every row's.
@@ -476,10 +502,9 @@ impl Vector {
     /// The bytes of a span of this vector.
     #[inline]
     pub fn bytes(&self, span: Span) -> Result<&[u8], ExecError> {
-        let start = span.start as usize;
-        // Checked: on wasm32 the sum of two u32 may not fit.
-        let end = start.checked_add(span.len as usize);
-        end.and_then(|end| self.heap.get(start..end))
+        let range = span.range();
+        range
+            .and_then(|range| self.heap.get(range))
             .ok_or_else(no_row)
     }
 
@@ -572,16 +597,91 @@ impl Vector {
         Ok(())
     }
 
-    /// Drop the rows from `len` on. The buffers stay, and their charge.
-    fn truncate(&mut self, len: usize) {
+    /// Drop the rows from `len` on, and what lies in the heap behind the values that are left.
+    /// The buffers stay, and their charge. So an operator that keeps rows in several vectors
+    /// takes back those that one of them was granted when the next is refused. It goes through
+    /// the rows that are left.
+    pub fn truncate(&mut self, len: usize) {
+        if len >= self.len() {
+            return;
+        }
+        fn end(spans: impl Iterator<Item = Span>) -> usize {
+            let ends = spans.map(|span| span.range().map_or(0, |range| range.end));
+            ends.max().unwrap_or(0)
+        }
+        self.cut(len);
+        let heap = match &self.data {
+            Data::Bytes(cells) => end(cells.iter().copied()),
+            Data::Numeric(cells) => end(cells.iter().filter_map(|cell| match cell {
+                Num::Big(span) => Some(*span),
+                _ => None,
+            })),
+            Data::Array(cells, _) => end(cells.iter().map(|cell| cell.shape)),
+            _ => 0,
+        };
+        self.heap.truncate(heap);
+        if let Data::Array(cells, elements) = &mut self.data {
+            elements.truncate(end(cells.iter().map(|cell| cell.elements)));
+        }
+        // One that has no row left is a column again.
+        self.constant &= len > 0;
+    }
+
+    /// The rows from `len` on go, and what they point to stays.
+    fn cut(&mut self, len: usize) {
         each!(&mut self.data, cells => cells.truncate(len));
         if let Some(valid) = &mut self.valid {
             valid.truncate(len);
         }
-        if len == 0 {
-            // No cell is left that points into it.
-            self.heap.clear();
+    }
+
+    /// What values have taken of the heap, or for arrays how many elements.
+    fn written(&self) -> usize {
+        match &self.data {
+            Data::Array(_, elements) => elements.len(),
+            _ => self.heap.len(),
         }
+    }
+
+    /// Give back the memory of values that were written over, when that is more than half of
+    /// what is there. An operator calls it after every batch, or after every value where one
+    /// may be long: it compares two numbers, and looks at the values only when twice as much
+    /// is there as when it last did. No span of before is good after it. When it is refused the
+    /// vector is as it was.
+    pub fn tidy(&mut self) -> Result<(), ExecError> {
+        fn sum(lens: impl Iterator<Item = u32>) -> usize {
+            lens.fold(0, |sum, len| sum.saturating_add(len as usize))
+        }
+        let written = self.written();
+        // It fits: a span counts it.
+        let settled = |count| u32::try_from(count).unwrap_or(u32::MAX);
+        if written / 2 <= (self.settled as usize).max(self.len()) {
+            return Ok(());
+        }
+        let there = |row: &usize| !self.is_null(*row);
+        let living = match &self.data {
+            Data::Bytes(cells) => sum((0..cells.len()).filter(there).map(|row| cells[row].len)),
+            Data::Numeric(cells) => {
+                sum((0..cells.len()).filter(there).map(|row| match cells[row] {
+                    Num::Big(span) => span.len,
+                    _ => 0,
+                }))
+            }
+            Data::Array(cells, _) => sum((0..cells.len())
+                .filter(there)
+                .map(|row| cells[row].elements.len)),
+            _ => 0,
+        };
+        if living > written / 2 {
+            self.settled = settled(written);
+            return Ok(());
+        }
+        let account = Arc::clone(self.memory.account());
+        let mut new = Vector::new(self.form(), 0, &account)?;
+        new.append(self, 0..self.len())?;
+        (new.settled, new.constant) = (settled(living), self.constant);
+        *self = new;
+        Ok(())
     }
 
     /// Add these rows of `from`, NULLs included, at the end: how an operator copies what it
@@ -631,7 +731,7 @@ impl Vector {
             nulls.try_for_each(|(_, to)| self.set_null(to, true))
         });
         if done.is_err() {
-            self.truncate(first);
+            self.cut(first);
             self.heap.truncate(bytes);
             if let (Some(mine), Some(len)) = (self.elements_mut(), elements) {
                 mine.truncate(len);
@@ -718,9 +818,11 @@ impl Vector {
         let Data::Array(arrays, mine) = &mut self.data else {
             return Err(wrong_form());
         };
-        let from = of.start as usize;
-        mine.append(elements, from..from.saturating_add(len))
-            .inspect_err(|_| self.heap.truncate(bytes))?;
+        let done = match of.range() {
+            Some(rows) => mine.append(elements, rows),
+            None => Err(no_row()),
+        };
+        done.inspect_err(|_| self.heap.truncate(bytes))?;
         let elements = Span { start, len: of.len };
         arrays[row] = ArrayCell { elements, shape };
         self.has_value(row)

@@ -17,6 +17,7 @@ use crate::vector::Vector;
 /// before anybody looked, the stronger is told. PG 17 tells of a statement's timeout before a
 /// request, and one that ends the session must not be lost behind one that does not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[non_exhaustive]
 pub enum Cause {
     /// A cancel request.
     Request,
@@ -116,8 +117,9 @@ pub enum ByteaOutput {
 }
 
 /// The session's settings that change a function's answer, PG 17's defaults at first. The
-/// time zone comes with its family, card C-4b-F4.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// time zone comes with its family, card C-4b-F4; it is no word or two, so the settings are
+/// borrowed or cloned and never copied unseen.
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Settings {
     /// `DateStyle`, how dates are written.
