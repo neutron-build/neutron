@@ -37,8 +37,9 @@
 //! - **Every page is a tree page named by its LPID** (§3.1, §3.3; new): each
 //!   page is read through the pool, so a load is checked (I-INTEGRITY), and a
 //!   resident page's header `kind` is Leaf or Inner and its `id` is the LPID it
-//!   was reached by. Test `check_rejects_wrong_kind_or_id`; mutant
-//!   CHECK-NO-HEADER.
+//!   was reached by. What a cell names goes through `lpid.rs` first: before
+//!   the pool is asked for it, before its latch is, and under the latch. Test
+//!   `check_rejects_wrong_kind_or_id`; mutant CHECK-NO-HEADER.
 //! - **Every entry decodes** (§7.2 "Decoding": "A key that does not decode is
 //!   XX001"; §7.3: a reserved tag is XX001; new). Tests
 //!   `check_rejects_undecodable_entry`, `check_rejects_reserved_tag`; mutant
@@ -64,13 +65,14 @@
 //!   as well (card A-5). It is a client read: a device error gives `Err`,
 //!   never poison (§9.2).
 //!
-//! Tests are in `tests/btree_check.rs`, `tests/btree_read.rs` and
-//! `tests/btree_chain.rs`.
+//! Tests are in `tests/btree_check.rs`, `tests/btree_read.rs`,
+//! `tests/btree_chain.rs` and `tests/btree_lpid.rs`.
 
 use nucleus_env::File;
 
 use super::TreeStats;
 use super::chain::{self, ChainRef};
+use super::lpid;
 use super::read::{damaged, pin};
 use crate::buf::{PageKey, Pool};
 use crate::entry;
@@ -78,6 +80,7 @@ use crate::page::{self, Kind, PageKind};
 use crate::store::StoreError;
 use crate::sync::Primitives;
 
+use core::iter;
 use std::collections::HashSet;
 
 /// A page the walk has still to visit (the seed's `CheckEntry`): the bounds
@@ -85,6 +88,8 @@ use std::collections::HashSet;
 struct Visit {
     /// The page's LPID.
     id: u64,
+    /// Its key, checked where it was named ([`lpid::key`]).
+    named: PageKey,
     /// The least key the page may hold, if bounded.
     lo: Option<Vec<u8>>,
     /// The key past the greatest the page may hold, if bounded.
@@ -114,6 +119,7 @@ pub(super) fn walk<H: File, P: Primitives>(
     let mut chained: Vec<u64> = Vec::new();
     let mut stack: Vec<Visit> = vec![Visit {
         id: root,
+        named: lpid::key(pool, root, iter::empty(), || "the tree's root".into())?,
         lo: None,
         hi: None,
         depth: 1,
@@ -122,13 +128,13 @@ pub(super) fn walk<H: File, P: Primitives>(
     let mut occupied = 0usize;
     let mut leaf_depth: Option<u32> = None;
     while let Some(visit) = stack.pop() {
-        let Visit { id, lo, hi, depth } = visit;
-        let named = PageKey::Lpid(id);
-        if id == 0 {
-            return Err(StoreError::Corrupt(
-                "the walk reached LPID 0, which is null and names no page (S-STORE §1)".to_string(),
-            ));
-        }
+        let Visit {
+            id,
+            named,
+            lo,
+            hi,
+            depth,
+        } = visit;
         if !seen.insert(id) {
             return Err(StoreError::Corrupt(format!(
                 "page {named:?} is reachable more than once"
@@ -139,7 +145,13 @@ pub(super) fn walk<H: File, P: Primitives>(
         // One page at a time: pinned holding nothing (the load is checked,
         // §3.3), latched shared, read, and both released before the next.
         let pin = pin(pool, named, "page")?;
+        // What names the root is not an inner page (§6.8).
+        let by = || "the page that led here".to_string();
+        if depth > 1 {
+            lpid::look(&pin, by)?;
+        }
         let g = pin.latch_shared()?;
+        lpid::live(depth > 1 && g.is_freed(), named, by)?;
         // The header: a tree page named by the LPID it was reached by.
         let page_header = page::read_header(&g).map_err(|e| damaged(named, e))?;
         match page_header.kind {
@@ -288,13 +300,11 @@ pub(super) fn walk<H: File, P: Primitives>(
                     // check above just established.
                     let child_lo = prev_sep.clone().or_else(|| lo.clone());
                     let child_hi = Some(sep.to_vec());
-                    if child.0 == 0 {
-                        return Err(StoreError::Corrupt(format!(
-                            "page {named:?}: cell {i} names LPID 0, which is null (S-STORE §1)"
-                        )));
-                    }
                     stack.push(Visit {
                         id: child.0,
+                        named: lpid::key(pool, child.0, iter::once(named), || {
+                            format!("page {named:?}: cell {i}")
+                        })?,
                         lo: child_lo,
                         hi: child_hi,
                         depth: next_depth,
@@ -305,14 +315,11 @@ pub(super) fn walk<H: File, P: Primitives>(
                 // bound: the checks above already proved that separator
                 // `>= lo`, so taking the max with `lo` would add nothing
                 // (X-0-F3).
-                if h.right_child.0 == 0 {
-                    return Err(StoreError::Corrupt(format!(
-                        "page {named:?}: its right-most child is LPID 0, which is null (S-STORE \
-                         §1)"
-                    )));
-                }
                 stack.push(Visit {
                     id: h.right_child.0,
+                    named: lpid::key(pool, h.right_child.0, iter::once(named), || {
+                        format!("page {named:?}: its right-most child")
+                    })?,
                     lo: prev_sep,
                     hi,
                     depth: next_depth,

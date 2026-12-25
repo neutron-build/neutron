@@ -467,9 +467,9 @@ impl<H: File, P: Primitives> Pool<H, P> {
         if t.meta(f).map_err(|e| self.raise_own(e))?.state != super::frame::FrameState::Resident {
             return Ok(None);
         }
-        self.raise_count(&mut t, f)?;
+        let seen = self.raise_count(&mut t, f)?;
         drop(t);
-        Ok(Some(Pin::quiet(self, f, key)))
+        Ok(Some(Pin::quiet(self, f, key, seen)))
     }
 
     /// Work 6.5: E6's pin on the MapLeaf victim, a crate-private twin of
@@ -484,8 +484,8 @@ impl<H: File, P: Primitives> Pool<H, P> {
     ) -> Result<Pin<'_, H, P>, StoreError> {
         self.poison.check()?;
         let mut t = self.own(self.lock_table())?;
-        self.raise_count(&mut t, f)?;
+        let seen = self.raise_count(&mut t, f)?;
         drop(t);
-        Ok(Pin::quiet(self, f, key))
+        Ok(Pin::quiet(self, f, key, seen))
     }
 }

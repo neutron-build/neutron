@@ -72,7 +72,7 @@ use super::key::PageKey;
 use super::lpids::LpidState;
 use super::slots::SlotAlloc;
 use super::sync::{Arc, AtomicU64, Condvar, Mutex, MutexGuard, Primitives, StdPrimitives};
-use super::table::{FrameMeta, Table, bucket_index};
+use super::table::{FrameMeta, Seen, Table, bucket_index};
 use super::wb::{Hold, MAX_CALLERS, NO_FRAME, NO_KEY, WriteBack};
 use crate::latch::LatchInfo;
 use crate::meta::{self, Ref};
@@ -1413,10 +1413,10 @@ impl<H: File, P: Primitives> Pool<H, P> {
     /// mark was made after the entry's check the count is given back under
     /// the same hold, the frame being then exactly as it was, and the answer
     /// is [`StoreError::Stopped`].
-    pub(crate) fn raise_count(&self, t: &mut Table, f: FrameId) -> Result<(), StoreError> {
-        t.raise(f).map_err(|e| self.raise_own(e))?;
+    pub(crate) fn raise_count(&self, t: &mut Table, f: FrameId) -> Result<Seen, StoreError> {
+        let seen = t.raise(f).map_err(|e| self.raise_own(e))?;
         match self.poison.check() {
-            Ok(()) => Ok(()),
+            Ok(()) => Ok(seen),
             Err(stopped) => match t.lower(f) {
                 Ok(_) => Err(stopped),
                 // Not reachable: the count was raised under this same hold.
@@ -1784,11 +1784,11 @@ impl<H: File, P: Primitives> Pool<H, P> {
                                 "injected in a pin (t_poison_before_unlatch)".into(),
                             )));
                         }
-                        self.raise_count(&mut t, f)?;
+                        let seen = self.raise_count(&mut t, f)?;
                         // A user pin sets the clock's bit (card A-3b-0, Work 3).
                         t.meta_mut(f).map_err(raise)?.referenced = true;
                         drop(t);
-                        let pin = Pin::counted(self, f, key);
+                        let pin = Pin::counted(self, f, key, seen);
                         self.fire(HookPoint::Pinned, key, f);
                         return Ok(PinOutcome::Pinned(pin));
                     }
@@ -1839,9 +1839,11 @@ impl<H: File, P: Primitives> Pool<H, P> {
                             // The waiter is served: a user pin sets the
                             // clock's bit (card A-3b-0, Work 3).
                             FrameState::Resident => {
-                                t.meta_mut(f).map_err(raise)?.referenced = true;
+                                let m = t.meta_mut(f).map_err(raise)?;
+                                m.referenced = true;
+                                let seen = m.seen();
                                 drop(t);
-                                let pin = Pin::counted(self, f, key);
+                                let pin = Pin::counted(self, f, key, seen);
                                 self.fire(HookPoint::Pinned, key, f);
                                 return Ok(PinOutcome::Pinned(pin));
                             }
@@ -2036,7 +2038,7 @@ impl<H: File, P: Primitives> Pool<H, P> {
         // served unless both pass.
         let checked = page::verify(&c.bytes, &r, id).and_then(|h| {
             if key.admits(h.kind) {
-                Ok(())
+                Ok(h.kind)
             } else {
                 Err(StoreError::Corrupt(format!(
                     "a {:?} page read for {key:?} (S-STORE §3.1)",
@@ -2044,11 +2046,14 @@ impl<H: File, P: Primitives> Pool<H, P> {
                 )))
             }
         });
-        if let Err(e) = checked {
-            drop(c);
-            let e = raise(e);
-            return self.abandon(f, key, true, e);
-        }
+        let kind = match checked {
+            Ok(kind) => kind,
+            Err(e) => {
+                drop(c);
+                let e = raise(e);
+                return self.abandon(f, key, true, e);
+            }
+        };
         c.dirty = false;
         c.freed = false;
         c.content_epoch = r.epoch;
@@ -2058,14 +2063,16 @@ impl<H: File, P: Primitives> Pool<H, P> {
         let mut t = self.lock_table().map_err(raise)?;
         let m = t.meta_mut(f).map_err(raise)?;
         m.state = FrameState::Resident;
+        m.kind = Some(kind);
         // The loader is served a page: a user pin sets the clock's bit
         // (card A-3b-0, Work 3).
         m.referenced = true;
+        let seen = m.seen();
         t.reads = t.reads.saturating_add(1);
         self.probe(HookPoint::LoadEnded, key, f);
         self.settled.notify_all();
         drop(t);
-        let pin = Pin::counted(self, f, key);
+        let pin = Pin::counted(self, f, key, seen);
         self.fire(HookPoint::Pinned, key, f);
         Ok(PinOutcome::Pinned(pin))
     }
@@ -2133,11 +2140,11 @@ impl<H: File, P: Primitives> Pool<H, P> {
         if t.meta(f).map_err(|e| self.raise_own(e))?.state != FrameState::Resident {
             return Ok(None);
         }
-        self.raise_count(&mut t, f)?;
+        let seen = self.raise_count(&mut t, f)?;
         // A user pin sets the clock's bit (card A-3b-0, Work 3).
         t.meta_mut(f).map_err(|e| self.raise_own(e))?.referenced = true;
         drop(t);
-        let pin = Pin::counted(self, f, key);
+        let pin = Pin::counted(self, f, key, seen);
         self.fire(HookPoint::Pinned, key, f);
         Ok(Some(pin))
     }
@@ -2163,9 +2170,9 @@ impl<H: File, P: Primitives> Pool<H, P> {
             .key
             .ok_or_else(|| StoreError::Invalid(format!("resident frame {} has no key", f.0)))
             .map_err(|e| self.raise_own(e))?;
-        self.raise_count(&mut t, f)?;
+        let seen = self.raise_count(&mut t, f)?;
         drop(t);
-        let pin = Pin::counted(self, f, key);
+        let pin = Pin::counted(self, f, key, seen);
         self.fire(HookPoint::Pinned, key, f);
         Ok(Some(pin))
     }
@@ -2393,12 +2400,14 @@ impl<H: File, P: Primitives> Pool<H, P> {
             m.key = Some(key);
             m.pins = 1;
             m.freed = false;
+            m.kind = Some(kind);
             m.holds_dirty_pin = leaf.is_some();
             // A user pin sets the clock's bit (card A-3b-0, Work 3).
             m.referenced = true;
+            let seen = m.seen();
             drop(t);
             let r = res.consume();
-            let pin = Pin::counted(self, r, key);
+            let pin = Pin::counted(self, r, key, seen);
             let guard = ExclusiveGuard::held(c, self, key, r);
             if let (Some(lf), PageKey::Lpid(x)) = (leaf, key) {
                 self.fire(HookPoint::DirtyPinned, PageKey::MapLeaf(x / fanout), lf);
@@ -2440,11 +2449,13 @@ impl<H: File, P: Primitives> Pool<H, P> {
                 // the page over this one's.
                 let m = t.meta_mut(g).map_err(|e| self.raise_own(e))?;
                 m.freed = false;
+                m.kind = Some(kind);
                 m.holds_dirty_pin = leaf.is_some();
                 // A user pin sets the clock's bit (card A-3b-0, Work 3).
                 m.referenced = true;
+                let seen = m.seen();
                 drop(t);
-                let pin = Pin::counted(self, g, key);
+                let pin = Pin::counted(self, g, key, seen);
                 drop(c);
                 drop(res);
                 self.fire(HookPoint::FreedClaimed, key, g);
@@ -2492,12 +2503,12 @@ impl<H: File, P: Primitives> Pool<H, P> {
                 Ok(CreateOutcome::Created(CreatedPage::new(guard, pin)))
             }
             FrameState::Resident => {
-                self.raise_count(&mut t, g)?;
+                let seen = self.raise_count(&mut t, g)?;
                 // A user pin sets the clock's bit (card A-3b-0, Work 3).
                 t.meta_mut(g).map_err(|e| self.raise_own(e))?.referenced = true;
                 drop(t);
                 drop(c);
-                let pin = Pin::counted(self, g, key);
+                let pin = Pin::counted(self, g, key, seen);
                 self.fire(HookPoint::Pinned, key, g);
                 Ok(CreateOutcome::Exists(pin, res))
             }
@@ -2599,9 +2610,9 @@ impl<H: File, P: Primitives> Pool<H, P> {
     ) -> Result<Pin<'_, H, P>, StoreError> {
         self.poison.check()?;
         let mut t = self.own(self.lock_table())?;
-        self.raise_count(&mut t, f)?;
+        let seen = self.raise_count(&mut t, f)?;
         drop(t);
-        let pin = Pin::counted(self, f, key);
+        let pin = Pin::counted(self, f, key, seen);
         self.fire(HookPoint::Pinned, key, f);
         Ok(pin)
     }
@@ -2632,6 +2643,7 @@ impl<H: File, P: Primitives> Pool<H, P> {
             m.state = FrameState::Reserved;
             m.key = None;
             m.freed = false;
+            m.kind = None;
             // A `Reserved` frame's reference bit is clear (card A-3b-0,
             // Work 3): a load or a creation into it sets the bit afresh.
             m.referenced = false;

@@ -11,9 +11,10 @@
 //!   made with no latch held; §5.4 "What a pin finds": "a pin that finds a
 //!   referenced LPID unmapped has found damage (XX001, §9.2)"). The height
 //!   bound `H` is read at each descent from the root, and the root is depth
-//!   1: a tree of exactly `H` levels reads under it. An inner cell that names
-//!   LPID 0, which is null (§1), and a child a pin finds unmapped are each
-//!   `Corrupt`, before any pin of the child. Tests `get_seek_on_built_trees`,
+//!   1: a tree of exactly `H` levels reads under it. A child is
+//!   checked where a cell names it, looked at once it is pinned, and asked
+//!   again under its latch (`lpid.rs`); a child a pin finds unmapped is
+//!   `Corrupt`. Tests `get_seek_on_built_trees`,
 //!   `reader_height_bound`, `height_bound_admits_a_tree_of_h_levels`,
 //!   `read_rejects_cell_naming_lpid_zero`, `read_rejects_unmapped_child`
 //!   (the last three from card A-4a-B's rework).
@@ -60,9 +61,11 @@
 //!   after the release), `read_rejects_cell_naming_lpid_zero`,
 //!   `read_rejects_unmapped_child`; mutant READ-POISONS.
 
+use core::iter;
+
 use nucleus_env::File;
 
-use super::{EntryPair, Events, fire};
+use super::{EntryPair, Events, fire, lpid};
 use crate::buf::{Hold, PageKey, Pin, PinOutcome, Pool, SharedGuard};
 use crate::page::{Body, PageKind};
 use crate::poison::ENGINE_INVARIANT;
@@ -205,7 +208,8 @@ fn once<H: File, P: Primitives>(
             b.start();
         }
         let found = {
-            let root_pin = pin(pool, PageKey::Lpid(root), "root")?;
+            let root_key = lpid::key(pool, root, iter::empty(), || "the tree's root".into())?;
+            let root_pin = pin(pool, root_key, "root")?;
             match root_pin.latch_shared() {
                 Ok(root_latch) => level(root_latch, pool, key, 1, h_max, bound.as_deref_mut()),
                 Err(e) => Err(e),
@@ -277,20 +281,21 @@ fn level<H: File, P: Primitives>(
                     bound: h_max,
                 });
             }
-            if child.0 == 0 {
-                // LPID 0 is null (§1): a page that names it is damaged.
-                return Err(StoreError::Corrupt(format!(
-                    "page {named:?}: cell {cell_index} names LPID 0, which is null (S-STORE §1)"
-                )));
-            }
-            let child_key = PageKey::Lpid(child.0);
+            // The parent is the one page this thread holds latched.
+            let child_key = lpid::key(pool, child.0, iter::once(named), || {
+                format!("page {named:?}: cell {cell_index}")
+            })?;
             match pool.pin_resident(child_key)? {
                 // The child is resident: it is latched while its parent still
                 // is, and only then is the parent's latch released (§6.2: "They
                 // hold the parent while they latch the child"). The parent's
                 // pin stays with the caller until the child's call returns.
                 Some(child_pin) => {
+                    lpid::look(&child_pin, || format!("page {named:?}: cell {cell_index}"))?;
                     let child_latch = child_pin.latch_shared()?;
+                    lpid::live(child_latch.is_freed(), child_key, || {
+                        format!("page {named:?}: cell {cell_index}")
+                    })?;
                     drop(g);
                     level(child_latch, pool, key, next_depth, h_max, bound)
                 }

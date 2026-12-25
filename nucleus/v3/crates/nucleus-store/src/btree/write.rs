@@ -27,7 +27,8 @@
 //!   failing operation makes [the mark] before it releases its first latch,
 //!   the gate or a pin"; `op.rs`'s release order): W4 puts the child on the
 //!   path before `page::is_safe` reads its header, and L8 (1) puts each
-//!   created page in the context before `page::init_body`. Test
+//!   created page in the context before `page::init_body`. A child's
+//!   pin is a local while it is looked at, so [`Op::look`] marks at once. Test
 //!   `insert_marks_before_releasing_a_damaged_child` (card A-4a-C's
 //!   rework); mutant W4-SAFE-ON-A-LOCAL.
 //! - **I-ROOT-STABLE** (§6.3: "A tree's root LPID is fixed when the tree is
@@ -306,7 +307,7 @@ pub(super) fn descend<'o, H: File, P: Primitives>(
     let pool = op.pool;
 
     // W3: the root, pinned only if resident (§5.3), latched exclusively.
-    let root_key = PageKey::Lpid(root);
+    let root_key = op.named(root, || "the tree's root".into())?;
     let Some(pin) = pool.pin_resident(root_key)? else {
         return op.restart(
             events,
@@ -344,15 +345,10 @@ pub(super) fn descend<'o, H: File, P: Primitives>(
                     bound: h_max,
                 });
             }
-            if child.0 == 0 {
-                return Err(StoreError::Corrupt(format!(
-                    "page {named:?}: a cell routes to LPID 0, which is null (S-STORE §1)"
-                )));
-            }
-            (child.0, next)
+            let key = op.named(child.0, || format!("page {named:?}: the cell routed to"))?;
+            (child.0, key, next)
         };
-        let (child_lpid, next) = step;
-        let child_key = PageKey::Lpid(child_lpid);
+        let (child_lpid, child_key, next) = step;
         // §5.3: no I/O under an inner page's exclusive latch, and a page
         // being loaded is not resident (§5.4 "The load").
         let Some(pin) = pool.pin_resident(child_key)? else {
@@ -364,12 +360,14 @@ pub(super) fn descend<'o, H: File, P: Primitives>(
                 },
             );
         };
+        op.look(&pin, || "the cell routed to".into())?;
         let page = pin.into_exclusive()?;
         op.path.push(Held {
             page,
             lpid: child_lpid,
             depth: next,
         });
+        op.named_live(child_key)?;
         // The safety test reads a guard the context holds (§9.2 item 1): a
         // child whose header it refuses stays latched and pinned there until
         // `fail_stop` has marked the store (card A-4a-C's rework, R2).

@@ -14,10 +14,9 @@
 //!   may find a page freed, which is XX001, or taken by another chain.
 //! - **C2, every damage is XX001 and ends the walk** (§9.2; §3.1; §5.4 "What
 //!   a pin finds"): a page that is unmapped, freed, or of another kind or id;
-//!   a field [`overflow::read`] refuses; a length no chain has; a first LPID
-//!   of 0; and an LPID past every map position, which the pool alone would
-//!   call `Invalid`. That is XX000, which would poison the store from a
-//!   client's read, though what failed is a check of the device's bytes.
+//!   a field [`overflow::read`] refuses; a length no chain has. An
+//!   LPID that an entry or a page names is checked before the pool is asked
+//!   for it ([`lpid::key`]).
 //! - **C3, it ends, in memory the pages paid for**: at most
 //!   [`overflow::pages`] steps, no recursion, and a chain that turns back
 //!   fails at its first repeated page, whose `index` is not the one due. The
@@ -30,7 +29,7 @@
 //!
 //! Tests `chain_read_and_check`, `chain_damage_reads`
 //! (`tests/btree_chain.rs`); mutants KIND-UNCHECKED, WILD-LPID-XX000,
-//! FIRST-ZERO, ID-UNCHECKED, FREED-UNCHECKED, PROV-HEAD-READ, READ-MARKS, and
+//! ID-UNCHECKED, FREED-UNCHECKED, PROV-HEAD-READ, READ-MARKS, and
 //! `overflow`'s. C1's own test is `chain_walks_hold_one_page` (card A-5-B);
 //! mutants G1-PREVIOUS-PIN-KEPT, G2-CHECK-WALKS-UNDER-LEAF.
 //!
@@ -73,9 +72,12 @@
 //!
 //! [`ChainHeld`]: super::op::ChainHeld
 
+use core::iter;
+
 use nucleus_env::File;
 
 use super::alloc;
+use super::lpid;
 use super::op::{Op, internal};
 use super::read;
 use super::{Events, fire};
@@ -94,7 +96,8 @@ pub(super) struct ChainRef {
     /// The bytes the chain holds, as the entry says: [`overflow::pages`]
     /// refuses a length no chain has, 0 among them.
     len: u64,
-    /// The LPID of its first page; not 0.
+    /// The LPID of its first page, as the entry says: unchecked until
+    /// [`lpid::key`] takes it.
     first: u64,
 }
 
@@ -107,8 +110,8 @@ const REFERENCE: usize = 16;
 /// that names none.
 ///
 /// # Errors
-/// [`StoreError::Corrupt`] (XX001) for a value that does not decode and for
-/// a first LPID of 0 (C2).
+/// [`StoreError::Corrupt`] (XX001) for a value that does not decode.
+/// Its first LPID is checked where it is followed ([`lpid::key`]).
 pub(super) fn of(value: &[u8]) -> Result<Option<ChainRef>, StoreError> {
     let view = entry::decode_value(value)?;
     if !view.holds_chain() {
@@ -119,12 +122,6 @@ pub(super) fn of(value: &[u8]) -> Result<Option<ChainRef>, StoreError> {
     let at = view.body.len().saturating_sub(REFERENCE);
     let len = codec::get_u64(view.body, at)?;
     let first = codec::get_u64(view.body, at.saturating_add(8))?;
-    if first == 0 {
-        return Err(StoreError::Corrupt(format!(
-            "an entry names an overflow chain of {len} bytes whose first page is LPID 0, which \
-             is null (S-STORE §1, §6.7)"
-        )));
-    }
     Ok(Some(ChainRef { len, first }))
 }
 
@@ -208,10 +205,9 @@ fn follow<H: File, P: Primitives>(
     let raise = |e: StoreError| pool.raise(e, Context::from(hold));
     let mut x = chain.first;
     for index in 0..overflow::pages(chain.len, size)? {
-        // `x` is not 0: `of` refused a first page of 0, and `overflow::read`
-        // a next page of 0 before the last.
-        mappable(pool, x, index)?;
-        let key = PageKey::Lpid(x);
+        let key = lpid::key(pool, x, iter::empty(), || {
+            format!("page {index} of a chain")
+        })?;
         let pin = match pool.pin_page(key, hold)? {
             PinOutcome::Pinned(pin) => pin,
             PinOutcome::Unmapped => return Err(unmapped(x, index)),
@@ -242,20 +238,6 @@ fn named_overflow(page: &[u8], x: u64) -> Result<(), StoreError> {
         )));
     }
     Ok(())
-}
-
-/// C2: LPID `x`, which page `index` of a chain is to be, has a MapLeaf
-/// position (§3.1). One that has none cannot be mapped.
-fn mappable<H: File, P: Primitives>(
-    pool: &Pool<H, P>,
-    x: u64,
-    index: u32,
-) -> Result<(), StoreError> {
-    let leaf = x / pool.cmap()?.fanout();
-    PageKey::MapLeaf(leaf)
-        .header_id()
-        .map(|_| ())
-        .map_err(|_| unmapped(x, index))
 }
 
 /// C2: the XX001 of a chain page that is not there.

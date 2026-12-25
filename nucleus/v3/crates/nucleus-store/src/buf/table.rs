@@ -41,6 +41,7 @@
 
 use super::frame::{FrameId, FrameState};
 use super::key::PageKey;
+use crate::page::Kind;
 use crate::store::StoreError;
 
 /// One frame's entry in the page table's bookkeeping, guarded by the table
@@ -60,6 +61,16 @@ pub(crate) struct FrameMeta {
     /// The frame's freed flag, mirrored here (from the frame's content,
     /// under its latch) so that `create` can read it under the mutex.
     pub(crate) freed: bool,
+    /// The kind of the page a `Resident` frame holds, for the look a pin's
+    /// holder makes before it asks for the latch (S-STORE §5.3 "A child that
+    /// damage names"): set where a load ends and where a creation publishes or
+    /// remakes the page, in the table-lock hold that makes the frame `Resident`
+    /// or claims it, so before anyone can pin the page; `None` on a frame that
+    /// holds none. A freed page's stays until its frame
+    /// is remade or leaves, and [`FrameMeta::seen`] hides it. A root's may say
+    /// Leaf for Inner, or the reverse, since a root changes between the two in
+    /// place (§6.3).
+    pub(crate) kind: Option<Kind>,
     /// The clock's reference bit (S-STORE §5.2: a frame used since the hand
     /// last passed it gets a second chance; card A-3b-0, Work 3): set only
     /// where a user pin raises the count, never by `pin_frame`, and cleared
@@ -79,7 +90,23 @@ pub(crate) struct FrameMeta {
     pub(crate) next: Option<FrameId>,
 }
 
+/// What the page table says of a page, read in the lock hold that counted a
+/// pin on it and handed out with the pin ([`Pin::seen`](super::Pin::seen)):
+/// what a thread may know of a page before it asks for its latch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Seen {
+    /// The page's kind, `None` if it is freed (S-STORE §5.3).
+    pub kind: Option<Kind>,
+}
+
 impl FrameMeta {
+    /// What a pin taken in this hold is handed.
+    pub(crate) fn seen(&self) -> Seen {
+        Seen {
+            kind: self.kind.filter(|_| !self.freed),
+        }
+    }
+
     /// A frame on the free list: no key, no pins, not freed, not referenced,
     /// on no chain.
     pub(crate) const FREE: FrameMeta = FrameMeta {
@@ -87,6 +114,7 @@ impl FrameMeta {
         key: None,
         pins: 0,
         freed: false,
+        kind: None,
         referenced: false,
         dirty_pins: 0,
         holds_dirty_pin: false,
@@ -399,12 +427,13 @@ impl Table {
         Ok(())
     }
 
-    /// Raise frame `f`'s pin count by one (BUF-NO-WRAP).
+    /// Raise frame `f`'s pin count by one (BUF-NO-WRAP), and answer what the
+    /// pin is handed of the page.
     ///
     /// # Errors
     /// [`StoreError::Invalid`] if the count is already `u64::MAX`; the count
     /// is then unchanged.
-    pub(crate) fn raise(&mut self, f: FrameId) -> Result<(), StoreError> {
+    pub(crate) fn raise(&mut self, f: FrameId) -> Result<Seen, StoreError> {
         let m = self.meta_mut(f)?;
         m.pins = m.pins.checked_add(1).ok_or_else(|| {
             StoreError::Invalid(format!(
@@ -412,7 +441,7 @@ impl Table {
                 f.0
             ))
         })?;
-        Ok(())
+        Ok(m.seen())
     }
 
     /// Lower frame `f`'s pin count by one and return what is left.
