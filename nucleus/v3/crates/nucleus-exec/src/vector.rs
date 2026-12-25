@@ -640,11 +640,38 @@ impl Vector {
         }
     }
 
-    /// What values have taken of the heap, or for arrays how many elements.
+    /// What values have taken of the heap, and for arrays how many elements and what those have
+    /// taken.
     fn written(&self) -> usize {
+        self.heap.len()
+            + match &self.data {
+                Data::Array(_, elements) => elements.len() + elements.written(),
+                _ => 0,
+            }
+    }
+
+    /// What the value of a row has of what is [`Vector::written`]: nothing when it is NULL.
+    fn living(&self, row: usize) -> usize {
+        if self.is_null(row) {
+            return 0;
+        }
         match &self.data {
-            Data::Array(_, elements) => elements.len(),
-            _ => self.heap.len(),
+            Data::Bytes(cells) => cells[row].len as usize,
+            Data::Numeric(cells) => match cells[row] {
+                Num::Big(span) => span.len as usize,
+                _ => 0,
+            },
+            Data::Array(cells, elements) => {
+                let ArrayCell {
+                    elements: of,
+                    shape,
+                } = cells[row];
+                let own = (of.len as usize).saturating_add(shape.len as usize);
+                let all = of.range().into_iter().flatten();
+                let all = all.filter(|at| *at < elements.len());
+                all.fold(own, |sum, at| sum.saturating_add(elements.living(at)))
+            }
+            _ => 0,
         }
     }
 
@@ -654,29 +681,13 @@ impl Vector {
     /// is there as when it last did. No span of before is good after it. When it is refused the
     /// vector is as it was.
     pub fn tidy(&mut self) -> Result<(), ExecError> {
-        fn sum(lens: impl Iterator<Item = u32>) -> usize {
-            lens.fold(0, |sum, len| sum.saturating_add(len as usize))
-        }
         let written = self.written();
-        // It fits: a span counts it.
         let settled = |count| u32::try_from(count).unwrap_or(u32::MAX);
         if written / 2 <= (self.settled as usize).max(self.len()) {
             return Ok(());
         }
-        let there = |row: &usize| !self.is_null(*row);
-        let living = match &self.data {
-            Data::Bytes(cells) => sum((0..cells.len()).filter(there).map(|row| cells[row].len)),
-            Data::Numeric(cells) => {
-                sum((0..cells.len()).filter(there).map(|row| match cells[row] {
-                    Num::Big(span) => span.len,
-                    _ => 0,
-                }))
-            }
-            Data::Array(cells, _) => sum((0..cells.len())
-                .filter(there)
-                .map(|row| cells[row].elements.len)),
-            _ => 0,
-        };
+        let living =
+            (0..self.len()).fold(0, |sum: usize, row| sum.saturating_add(self.living(row)));
         if living > written / 2 {
             self.settled = settled(written);
             return Ok(());

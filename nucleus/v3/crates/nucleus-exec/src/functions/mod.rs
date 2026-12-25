@@ -4,7 +4,10 @@
 //! Invariants owned:
 //! - **F1** — a kernel writes the cells of the rows it is given, or reports the fault of the
 //!   *first* of them that has one, with every row before it written. It never reports one
-//!   for another row; what it leaves in the cells of others has no meaning (V2).
+//!   for another row; what it leaves in the cells of others has no meaning (V2). An error of a
+//!   value that does not say whose it is ([`Stop::Whole`] with [`ExecError::Data`] or
+//!   [`ExecError::NotSupported`]) is the kernel's mistake, and XX000: the rows before it would
+//!   be lost.
 //! - **F2** — a strict function's kernel is given only rows where no argument is NULL, and
 //!   its result is NULL for the others. A kernel finds no row NULL in its result, whatever was
 //!   there before.
@@ -54,7 +57,8 @@ pub struct Fault {
 pub enum Stop {
     /// A row's own error (F1).
     Fault(Fault),
-    /// What belongs to no row: memory, a cancel, a broken invariant.
+    /// What belongs to no row: memory, a cancel, a broken invariant. Never a value's error, which
+    /// a `?` would put here: [`Stop::at`] says whose it is (F1).
     Whole(ExecError),
 }
 
@@ -299,6 +303,9 @@ mod entry {
                     Stopped(Stop::Fault(fault))
                 }
                 Stop::Fault(_) => broken("a fault of a row that a kernel was not given"),
+                Stop::Whole(ExecError::Data(_) | ExecError::NotSupported(_)) => {
+                    broken("a value's error from a kernel that does not say which row's")
+                }
                 whole => Stopped(whole),
             })
         }

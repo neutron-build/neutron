@@ -221,7 +221,8 @@ fn a_strict_function_is_called_with_nulls_and_makes_them() {
     let (cx, account) = context(1 << 20, 1);
     let mut called = 0;
     for len in [1, 2, 63, 64, 65, 66, 1000, MAX_ROWS] {
-        for every in [1, 2, 3, 64, 5000] {
+        // 65: of so many rows the last alone.
+        for every in [1, 2, 3, 64, 65, 5000] {
             let null = |row: usize| (row + 1).is_multiple_of(every);
             let values: Vec<Value> = (0..len)
                 .map(|row| if null(row) { Null } else { Int(7) })
@@ -243,7 +244,7 @@ fn a_strict_function_is_called_with_nulls_and_makes_them() {
             assert_eq!(account.used(), args[0].charged() + out.charged());
         }
     }
-    assert_eq!(called, 120);
+    assert_eq!(called, 144);
     // The whole of `out` is the call's: a NULL behind the last row goes too.
     let seven = [Arc::new(
         vector(Kind::Int4, &[Int(7); 4], &cx.account).unwrap(),
@@ -299,9 +300,13 @@ fn what_is_no_rows_is_the_whole_calls() {
             0 => ExecError::OutOfMemory { wanted: 7 },
             1 => ExecError::Canceled(Cause::StatementTimeout),
             2 => ExecError::Internal("a plan"),
-            3 => ExecError::NotSupported("a form".into()),
+            3 | 5 => ExecError::NotSupported("a form".into()),
             _ => ExecError::data("22012", "division by zero"),
         };
+        // A value's error, and whose is not said.
+        if call.result.typmod > 4 {
+            return Err(error.into());
+        }
         // Row 2 is not given.
         let row = if call.rows.len() == 3 { 1 } else { 2 };
         Err(Stop::Fault(Fault { row, error }))
@@ -325,6 +330,8 @@ fn what_is_no_rows_is_the_whole_calls() {
         (2, other, "XX000"),
         (3, other, "XX000"),
         (4, other, "XX000"),
+        (5, given, "XX000"),
+        (6, given, "XX000"),
     ] {
         let mut call = || call_of(typmod, rows);
         for stop in [call().map_err(|s| s.of_row(9)), stopped(call())] {
