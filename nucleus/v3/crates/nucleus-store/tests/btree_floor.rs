@@ -785,6 +785,156 @@ struct Report {
     problems: Vec<String>,
 }
 
+/// One look of an allocation at the free set: the places in the log of the
+/// `FreesetLocking` before it and the `FreesetUnlocked` after it. Both are
+/// logged outside the lock, so the look lies between them, and one look may
+/// have come before another iff its `locking` lies before the other's
+/// `unlocked`. [`TreeEvent::Allocated`] and [`TreeEvent::Restart`] are logged
+/// later still, so their order says nothing (card A-4a-F-F3).
+#[derive(Debug, Clone, Copy)]
+struct Look {
+    locking: usize,
+    unlocked: usize,
+}
+
+/// A look that took LPIDs.
+struct Taking {
+    look: Look,
+    /// The MapLeafs the LPIDs lie under.
+    under: std::collections::BTreeSet<u64>,
+}
+
+/// What [`charge_restarts`] found for one insert.
+struct Account {
+    /// The distinct cold pages and cold MapLeafs it restarted for.
+    keys: usize,
+    /// The takings of the other threads.
+    takings: usize,
+    /// The restarts with no cause.
+    uncharged: Vec<RestartCause>,
+}
+
+/// For each thread's allocation events in `log`, the look the attempt made:
+/// `Some` at the place of an `Allocated`, or of a `Restart` that follows a
+/// `BeforeAlloc` whose attempt looked.
+fn looks(log: &[Msg<Tag>]) -> Vec<Option<Look>> {
+    // Each thread's attempt since its `BeforeAlloc`: the two places.
+    let mut open: std::collections::HashMap<Tag, (Option<usize>, Option<usize>)> =
+        Default::default();
+    let mut out = vec![None; log.len()];
+    for (at, msg) in log.iter().enumerate() {
+        match msg {
+            Msg::Tree {
+                tag,
+                event: TreeEvent::BeforeAlloc { .. },
+            } => {
+                open.insert(*tag, (None, None));
+            }
+            Msg::Tree {
+                tag,
+                event: TreeEvent::Allocated { .. } | TreeEvent::Restart { .. },
+            } => {
+                if let Some((Some(locking), Some(unlocked))) = open.remove(tag) {
+                    out[at] = Some(Look { locking, unlocked });
+                }
+            }
+            Msg::Pool { tag, point, .. } => {
+                if let Some(places) = open.get_mut(tag) {
+                    match point {
+                        HookPoint::FreesetLocking => places.0 = places.0.or(Some(at)),
+                        HookPoint::FreesetUnlocked => places.1 = places.1.or(Some(at)),
+                        _ => {}
+                    }
+                }
+            }
+            Msg::Tree { .. } => {}
+        }
+    }
+    out
+}
+
+/// Charge each restart of the insert `mine` to its cause (S-STORE §5.6
+/// "Restart"; card A-4a-F-F3):
+/// - a `ColdPage` or a `ColdMapLeaf` to its key, which it restarts for once;
+/// - its allocation's first `NeedMapLeaf` to the allocation, whose one restart
+///   pins every MapLeaf it needs;
+/// - every further restart of the allocation "to LPIDs another operation took":
+///   to one taking of another thread that may have come after this insert's look
+///   before and did not come after its look now, and for `EmptiedMapLeaf(M)`
+///   took an LPID under `M`. A taking is one hold of the free-set lock: the next
+///   look sees all of it, and its restart drops every pin it emptied, so it is
+///   charged once. Each of `Z`'s inserts is an operation of its own, so a round
+///   can cost an insert that runs beside it as many restarts as it has splits.
+///
+/// No LPID is freed while the inserts run. A `NoFrame`, or a restart of an
+/// attempt that did not look, has no cause here. So the restarts are at most the
+/// keys, one, and the takings of the others.
+fn charge_restarts(log: &[Msg<Tag>], mine: Tag, fanout: u64) -> Account {
+    let looks = looks(log);
+    let takings: Vec<Taking> = log
+        .iter()
+        .zip(&looks)
+        .filter(|(msg, _)| msg.tag() != mine)
+        .filter_map(|(msg, look)| match msg.tree() {
+            Some(TreeEvent::Allocated { lpids }) => Some(Taking {
+                look: (*look)?,
+                under: lpids.iter().map(|x| x / fanout).collect(),
+            }),
+            _ => None,
+        })
+        .collect();
+    let mut keys = std::collections::HashSet::new();
+    let mut spent = vec![false; takings.len()];
+    let mut before: Option<Look> = None;
+    let mut uncharged = Vec::new();
+    for (msg, look) in log.iter().zip(&looks) {
+        let Some(TreeEvent::Restart { cause, .. }) = msg.tree() else {
+            continue;
+        };
+        if msg.tag() != mine {
+            continue;
+        }
+        let charged = match cause {
+            RestartCause::ColdPage(key) => keys.insert(*key),
+            RestartCause::ColdMapLeaf(m) => keys.insert(mapleaf(*m)),
+            RestartCause::NoFrame => false,
+            RestartCause::NeedMapLeaf(_) | RestartCause::EmptiedMapLeaf(_) => {
+                match (look, before) {
+                    (None, _) => false,
+                    (Some(_), None) => matches!(cause, RestartCause::NeedMapLeaf(_)),
+                    (Some(now), Some(then)) => {
+                        let cause = takings.iter().zip(&mut spent).find(|(t, spent)| {
+                            !**spent
+                                && t.look.locking < now.unlocked
+                                && then.locking < t.look.unlocked
+                                && match cause {
+                                    RestartCause::EmptiedMapLeaf(m) => t.under.contains(m),
+                                    _ => true,
+                                }
+                        });
+                        match cause {
+                            Some((_, spent)) => {
+                                *spent = true;
+                                true
+                            }
+                            None => false,
+                        }
+                    }
+                }
+            }
+        };
+        if !charged {
+            uncharged.push(*cause);
+        }
+        before = look.or(before);
+    }
+    Account {
+        keys: keys.len(),
+        takings: takings.len(),
+        uncharged,
+    }
+}
+
 /// The next event of `t_alloc_restart_pool_floor`'s controller: the one door
 /// every wait of its script takes its events through (card A-4a-F-F1). The
 /// watchdog's [`DEADLINE`] note is an error that names the wait `what`, so
@@ -1001,7 +1151,7 @@ impl Drop for FinishOnDrop<'_> {
 /// all the MapLeafs that restart pinned, which form the round. A pin tracker
 /// bounds each thread's own pins at `h + 2` MapLeafs and `2 × (h + 2)` tree
 /// pages, marking the store on a violation. Pass: no violation; both inserts
-/// `New`; every `Restart` charged to a cause; the three trees `check()`; no
+/// `New`; every `Restart` charged to a cause ([`charge_restarts`]); the three trees `check()`; no
 /// leak; at each round's end no more MapLeafs held by §4.1's pins than
 /// `R_MAP`. Mutant RESTART-KEEPS-EMPTY-MAPLEAF fails it through the tracker:
 /// at its second restart a thread keeps the `h + 1` emptied pins and pins `h
@@ -1108,73 +1258,16 @@ fn pool_floor() -> Result<(), String> {
             .problems
             .push(format!("the tracker recorded: {violations:?}"));
     }
-    // The restart accounting (Work 3): one walk of the one log, which orders
-    // both inserts and Z. A `ColdPage`, `ColdMapLeaf` or `NeedMapLeaf` is
-    // charged to a key not met before in its insert's log; an
-    // `EmptiedMapLeaf(M)` to a hooked round in which Z took LPIDs under `M`
-    // or to the other insert's `Allocated` naming an LPID under `M`, each
-    // logged before it.
-    let mut met = [
-        std::collections::BTreeSet::new(),
-        std::collections::BTreeSet::new(),
-    ];
-    let mut charged = [0usize; 2];
-    let mut z_took: std::collections::BTreeSet<u64> = Default::default();
-    let mut alloc_took: [std::collections::BTreeSet<u64>; 2] = Default::default();
-    for msg in &log {
-        if let Some(TreeEvent::Allocated { lpids }) = msg.tree() {
-            let under: std::collections::BTreeSet<u64> = lpids.iter().map(|x| x / fanout).collect();
-            match msg.tag() {
-                Tag::Z => z_took.extend(under),
-                Tag::I1 => alloc_took[0].extend(under),
-                Tag::I2 => alloc_took[1].extend(under),
-                _ => {}
-            }
-            continue;
-        }
-        let Some(TreeEvent::Restart { cause, .. }) = msg.tree() else {
-            continue;
-        };
-        let i = match msg.tag() {
-            Tag::I1 => 0,
-            Tag::I2 => 1,
-            _ => continue,
-        };
-        let key = match cause {
-            RestartCause::ColdPage(key) => Some(format!("cold page {key:?}")),
-            RestartCause::ColdMapLeaf(m) | RestartCause::NeedMapLeaf(m) => {
-                Some(format!("mapleaf {m}"))
-            }
-            RestartCause::EmptiedMapLeaf(m) => {
-                if z_took.contains(m) || alloc_took[1 - i].contains(m) {
-                    charged[i] += 1;
-                }
-                None
-            }
-            RestartCause::NoFrame => None,
-        };
-        if let Some(key) = key
-            && met[i].insert(key)
-        {
-            charged[i] += 1;
-        }
-    }
-    for i in 0..2 {
-        let other_allocs = usize::from(log.iter().any(|msg| {
-            msg.tag() == INSERTS[1 - i] && matches!(msg.tree(), Some(TreeEvent::Allocated { .. }))
-        }));
-        let bound = met[i].len() + report.rounds[0] + report.rounds[1] + other_allocs;
-        if report.restarts[i].len() != charged[i] || report.restarts[i].len() > bound {
+    // The restart accounting (Work 3; card A-4a-F-F3), by `charge_restarts`.
+    for (i, mine) in INSERTS.iter().enumerate() {
+        let account = charge_restarts(&log, *mine, fanout);
+        let made = report.restarts[i].len();
+        let bound = account.keys + 1 + account.takings;
+        if !account.uncharged.is_empty() || made > bound {
             report.problems.push(format!(
-                "{:?}: {} restarts, {} charged, the bound {bound} ({} keys, {} hooked rounds, {} of \
-                 the other insert's allocations); the restarts are {:?}",
-                INSERTS[i],
-                report.restarts[i].len(),
-                charged[i],
-                met[i].len(),
-                report.rounds[0] + report.rounds[1],
-                other_allocs,
-                report.restarts[i]
+                "{mine:?}: {made} restarts, uncharged {:?}, the bound {bound} ({} keys, 1 for its \
+                 allocation, {} takings of others); the restarts are {:?}",
+                account.uncharged, account.keys, account.takings, report.restarts[i]
             ));
         }
     }
