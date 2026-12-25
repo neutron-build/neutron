@@ -62,6 +62,12 @@
 //!   no frame is reserved and no LPID is taken; the MapLeafs pinned for the
 //!   pages it frees are §5.4's third term. Test `row_i_lpid_exact_s2`
 //!   (`leak_check` at each delete).
+//! - **A chain-bearing entry is refused** (§6.7 "Freeing": "A chain is freed
+//!   **in the same gated operation** that deletes its entry"; card A-5-B,
+//!   ruling 7): until card A-5-C frees it, such a delete is `Internal`
+//!   (XX000) once the entry is found and before any mutation, since the
+//!   removal alone would strand the chain. Test
+//!   `chain_bearing_removals_are_refused`; mutant DELETE-STRANDS-CHAIN.
 //! - **The inner re-descent** (§6.5 "Who calls pack", inner pages: those
 //!   "whose `used` falls below `U/4` after a pack removed a child are packed
 //!   under their parent, by a **re-descent** that latches the parent first.
@@ -87,6 +93,7 @@
 
 use nucleus_env::File;
 
+use super::chain;
 use super::op::{Cause, Held, Op, Progress, internal};
 use super::pack::{self, Sides};
 use super::write::{Safe, damaged, descend, mutate, pin_mapleafs};
@@ -233,6 +240,24 @@ fn attempt<'o, H: File, P: Primitives>(
             height,
         }));
     };
+    // An entry with a chain is refused, nothing mutated yet (card A-5-B).
+    {
+        let leaf = op
+            .path
+            .get(leaf_at)
+            .ok_or_else(|| internal("the descent left no leaf on the path"))?;
+        let named = leaf.page.key();
+        let (_, held) =
+            page::leaf_cell(&leaf.page, first.pos).map_err(|err| damaged(named, err))?;
+        if chain::of(held)
+            .map_err(|err| damaged(named, err))?
+            .is_some()
+        {
+            return Err(internal(
+                "delete: the entry holds an overflow chain, which card A-5-C frees (S-STORE §6.7)",
+            ));
+        }
+    }
 
     // D5: the neighbour, nothing mutated yet. A pack is due iff the parent
     // is held and the copy, the removal made, is under `U/4` (SF-2).
