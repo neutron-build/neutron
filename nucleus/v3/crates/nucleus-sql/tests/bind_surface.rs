@@ -9202,6 +9202,7 @@ fn t_set_shapes() {
 /// its columns are assigned over it, so that its parameters have its types.
 #[test]
 fn t_insert_source() {
+    use nucleus_sql::{PgType, types};
     let c = MemCatalog::new();
     for (sql, params, expected) in [
         ("INSERT INTO t (a) VALUES ('1')", "", "VALUES ('1' integer)"),
@@ -9399,6 +9400,51 @@ fn t_insert_source() {
             panic!("{sql}: no SELECT");
         };
         assert_eq!(select.level, 1, "{sql}");
+    }
+    // Each target column takes the source's column of its own place, and every list of outputs,
+    // through the parentheses, is of the target's types (follow-up C-2y-F2). The source's two
+    // columns are of one type, so that a read of the wrong one shows in its number alone.
+    let targets = [types::INT8, types::INT4].map(PgType::bare);
+    for (source, over) in [
+        ("SELECT i, i + 1 FROM tv", false),
+        ("((SELECT i, i + 1 FROM tv))", false),
+        ("SELECT 1, 2 UNION SELECT 3, 4", true),
+        ("SELECT DISTINCT i, i + 1 FROM tv", true),
+        ("SELECT i, i + 1 FROM tv ORDER BY 2 LIMIT 1", true),
+        ("(SELECT i, count(*)::int4 FROM tv GROUP BY i)", true),
+        ("VALUES (1, 2), (3, 4) LIMIT 1", true),
+    ] {
+        let sql = format!("INSERT INTO t (c, a) {source}");
+        let statement = support::bind(&c, "postgres", DEFAULT_PATH, &sql).unwrap();
+        let typed = |outputs: &[nucleus_sql::OutputColumn]| {
+            let found: Vec<PgType> = outputs.iter().map(|output| output.r#type).collect();
+            assert_eq!(found, targets, "{sql}");
+        };
+        let mut query = statement.query.as_ref().unwrap();
+        typed(&query.outputs);
+        while let nucleus_sql::SetExpr::Query(inner) = &query.body {
+            query = inner;
+            typed(&query.outputs);
+        }
+        let nucleus_sql::SetExpr::Select(select) = &query.body else {
+            panic!("{sql}: no SELECT");
+        };
+        typed(&select.outputs);
+        if over {
+            let mut reads = Vec::new();
+            for item in &select.select_list {
+                let mut expr = &item.expr;
+                while let nucleus_sql::Head::Cast(_) = &expr.head {
+                    expr = &expr.args[0];
+                }
+                let nucleus_sql::Head::Column { rte, attno, .. } = &expr.head else {
+                    panic!("{sql}: no column");
+                };
+                reads.push((*rte, *attno, expr.var_level));
+            }
+            let (base, level) = (select.from[0].base, select.level);
+            assert_eq!(reads, [(base, 1, level), (base, 2, level)], "{sql}");
+        }
     }
     // The statement's own level is the innermost one again after its source: an aggregate
     // of RETURNING's level is found in RETURNING.
@@ -9670,6 +9716,12 @@ fn t_array_operands() {
             "SELECT (ARRAY[(ARRAY['1'])])::int8[]",
             "bigint[][bigint[]['1' bigint]]",
         ),
+        // An element that is an array takes the cast's type explicitly: text[] to integer[] is
+        // no implicit conversion.
+        (
+            "SELECT ARRAY[ARRAY['1']::text[]]::int4[]",
+            "integer[][integer[](text[]['1' text])]",
+        ),
         (
             "SELECT ARRAY[ARRAY[1]]::int4",
             "42846 cannot cast type integer[] to integer",
@@ -9699,6 +9751,10 @@ fn t_array_operands() {
         (
             "SELECT ARRAY[[1], (ARRAY[2])]",
             "42601 syntax error at or near \"(\"",
+        ),
+        (
+            "SELECT ARRAY[[1], [2], ARRAY[3]]",
+            "42601 syntax error at or near \"ARRAY\"",
         ),
         (
             "SELECT ARRAY[[1], NULL]",
