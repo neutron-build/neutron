@@ -37,8 +37,9 @@
 //!   does not decode, whose suffix is `0` ("`ts = 0` and `ts = u64::MAX`
 //!   are never commit timestamps"), whose value does not decode, whose tag
 //!   is provisional (6–8) without the suffix `u64::MAX` or ordinary (0–5)
-//!   with it, or whose tag holds an overflow chain (4, 5, 8: "overflow
-//!   chains are card A-5's").
+//!   with it, or whose tag holds an overflow chain (4, 5, 8): the caller
+//!   gives the logical value, and the tree stores an overflow chain itself
+//!   (§6.7).
 //!
 //! Tests `row_i_enc_order` and `row_i_enc_roundtrip` (tests/entry_codec.rs),
 //! S-STORE §15.1's rows I-ENC-ORDER (A-4a, full) and I-ENC-ROUNDTRIP (A-4a,
@@ -192,6 +193,10 @@ pub fn same_group(a: &[u8], b: &[u8]) -> bool {
     };
     prefixes.0 == prefixes.1
 }
+
+/// The bytes of a provisional value's header (S-STORE §7.3): `txn (u32, u64),
+/// seq u32, data_seq u32, flags u8`.
+pub const PROV_HEAD: usize = 21;
 
 /// The tag of an entry value: what the one byte before the body says the
 /// entry is (S-STORE §7.3's table).
@@ -382,8 +387,9 @@ pub fn encode_value(tag: Tag, body: &[u8]) -> Result<Vec<u8>, StoreError> {
 /// - its value decodes (§7.3);
 /// - its tag is provisional (6–8) exactly when its suffix is `u64::MAX`
 ///   (§7.3: "Tags 6–8 ... occur only with the ts suffix `u64::MAX`");
-/// - its tag is not 4, 5 or 8: a value in an overflow chain is refused
-///   "until then" (§7.3, §6.7), since overflow chains are card A-5's.
+/// - its tag is not 4, 5 or 8: the caller gives the logical value, whatever
+///   its length, and the tree stores an overflow chain itself (§6.7), so
+///   nobody hands it an LPID.
 ///
 /// # Errors
 /// [`StoreError::Invalid`] (XX000: a write the engine itself made wrong,
@@ -413,8 +419,8 @@ pub fn validate_entry(key: &[u8], value: &[u8]) -> Result<(), StoreError> {
     }
     if view.holds_chain() {
         return Err(StoreError::Invalid(format!(
-            "an entry value of tag {} holds an overflow chain: overflow chains are card A-5's \
-             (S-STORE §6.7)",
+            "an entry value of tag {} holds an overflow chain: the caller gives the logical \
+             value; the tree stores an overflow chain itself (S-STORE §6.7)",
             view.tag as u8
         )));
     }
