@@ -121,8 +121,10 @@ use crate::store::StoreError;
 /// The report a map latch's wait makes under its cell's mutex immediately
 /// before each of its condition-variable waits (card A-3c-B, Work 11): the
 /// pool's hook for [`HookPoint::MapLatchParked`], which every caller of a
-/// cell passes down with the MapLeaf it acts for.
-pub(crate) type Parked<'a> = &'a dyn Fn(PageKey);
+/// cell passes down with the MapLeaf it acts for. Card A-4c: the same closure
+/// carries the latch's request, grant and release to the pool's probe, so it
+/// takes the point too ([`Pool::map_seam`]).
+pub(crate) type Parked<'a> = &'a dyn Fn(HookPoint, PageKey);
 
 /// An index into the map's node list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -270,6 +272,7 @@ impl<P: Primitives> BodyCell<P> {
         before_wait: impl FnOnce(),
         parked: Parked<'_>,
     ) -> Result<InnerBody, StoreError> {
+        parked(HookPoint::MapLatching, leaf);
         let mut s = self.own(self.slot.lock().map_err(|_| poisoned("map latch")))?;
         if s.body.is_some() {
             // Work 5: after the body is here.
@@ -297,7 +300,7 @@ impl<P: Primitives> BodyCell<P> {
             if s.body.is_some() {
                 break;
             }
-            parked(leaf);
+            parked(HookPoint::MapLatchParked, leaf);
             s = self.own(self.wake.wait(s).map_err(|_| poisoned("map latch")))?;
         }
         s.waiters = s.waiters.saturating_sub(1);
@@ -348,8 +351,11 @@ impl<P: Primitives> BodyCell<P> {
         } else {
             self.take_unchecked()?
         };
+        parked(HookPoint::MapLatched, leaf);
         let answer = f(&mut body).map_err(|e| self.raise(e));
-        match (self.give_back(body), answer) {
+        let back = self.give_back(body);
+        parked(HookPoint::MapUnlatched, leaf);
+        match (back, answer) {
             (Ok(()), answer) => answer,
             (Err(e), _) => Err(e),
         }
@@ -420,6 +426,10 @@ pub struct LeafParent<P: Primitives = StdPrimitives> {
     level: u8,
     index: u64,
     j: usize,
+    /// The pool's probe and the MapLeaf the latch acts for (card A-4c): the
+    /// guard holds no pool, so it carries what it reports its release to.
+    #[cfg(feature = "test-hooks")]
+    probe: Option<(super::pool::Hook, PageKey)>,
 }
 
 impl<P: Primitives> LeafParent<P> {
@@ -461,6 +471,11 @@ impl<P: Primitives> Drop for LeafParent<P> {
         let body = core::mem::replace(&mut self.body, InnerBody::empty());
         if self.cell.give_back(body).is_err() {
             self.cell.poison.mark(ENGINE_INVARIANT);
+        }
+        // Card A-4c: the release, to the probe the grant was reported to.
+        #[cfg(feature = "test-hooks")]
+        if let Some((probe, leaf)) = self.probe.take() {
+            probe(HookPoint::MapUnlatched, leaf, NO_FRAME);
         }
     }
 }
@@ -795,7 +810,7 @@ impl<H: File, P: Primitives> CurrentRef<H, P> for CurrentMap<P> {
         hold: &Hold<'_, '_, H, P>,
     ) -> Result<Ref, StoreError> {
         // The map's park reports go through the pool's hook (card A-3c-B).
-        let parked = |leaf: PageKey| pool.fire_wb(HookPoint::MapLatchParked, leaf, NO_FRAME);
+        let parked = |point: HookPoint, leaf: PageKey| pool.map_seam(point, leaf);
         match key {
             // A MapLeaf's ref is in its parent, always resident: no frame is
             // pinned for it.
@@ -870,7 +885,7 @@ impl<H: File, P: Primitives> Pool<H, P> {
     pub fn leaf_parent_id(&self, leaf: u64) -> Result<Option<u32>, StoreError> {
         let cmap = self.cmap()?;
         Ok(cmap
-            .leaf_parent(leaf, &|_| {}, false)?
+            .leaf_parent(leaf, &|_, _| {}, false)?
             .map(|node| u32::try_from(node.index).unwrap_or(u32::MAX)))
     }
 
@@ -900,7 +915,7 @@ impl<H: File, P: Primitives> Pool<H, P> {
         // Work 5: before.
         self.poison.check()?;
         let cmap = self.cmap()?;
-        let parked = |at: PageKey| self.fire_wb(HookPoint::MapLatchParked, at, NO_FRAME);
+        let parked = |point: HookPoint, at: PageKey| self.map_seam(point, at);
         let node = cmap.leaf_parent(leaf, &parked, true)?.ok_or_else(|| {
             self.raise_own(StoreError::Invalid(format!(
                 "the page map has no MapInner above MapLeaf {leaf}"
@@ -912,12 +927,15 @@ impl<H: File, P: Primitives> Pool<H, P> {
         let before_wait = || self.fire(HookPoint::MapLatchWaiting, key, NO_FRAME);
         // Work 5's after-check is the cell's own, once it holds the body.
         let body = node.cell.take_then(key, before_wait, &parked)?;
+        parked(HookPoint::MapLatched, key);
         Ok(LeafParent {
             cell: Arc::clone(&node.cell),
             body,
             level: node.level,
             index: node.index,
             j,
+            #[cfg(feature = "test-hooks")]
+            probe: self.probe_installed().map(|probe| (probe, key)),
         })
     }
 
@@ -966,7 +984,7 @@ impl<H: File, P: Primitives> Pool<H, P> {
         let raise = |e: StoreError| self.raise(e, Context::Operation);
         let cmap = self.cmap()?;
         let key = PageKey::MapLeaf(leaf);
-        let parked = |at: PageKey| self.fire_wb(HookPoint::MapLatchParked, at, NO_FRAME);
+        let parked = |point: HookPoint, at: PageKey| self.map_seam(point, at);
 
         // A new level, repeated until the root covers `leaf`.
         loop {
@@ -1134,7 +1152,7 @@ impl<H: File, P: Primitives> Pool<H, P> {
     /// past a `u64`; [`StoreError::Poisoned`] if a mutex was poisoned; each
     /// raised.
     pub fn image_ref(&self, level: u8, index: u64) -> Result<Ref, StoreError> {
-        let none = |_at: PageKey| {};
+        let none = |_point: HookPoint, _at: PageKey| {};
         self.image_ref_with(level, index, &none, false)
     }
 
@@ -1142,7 +1160,7 @@ impl<H: File, P: Primitives> Pool<H, P> {
     /// M3.3 and M6): checked against the mark by every map latch it takes,
     /// with the pool's park report, and raised as a checkpoint step's.
     pub(crate) fn image_ref_checked(&self, level: u8, index: u64) -> Result<Ref, StoreError> {
-        let parked = |at: PageKey| self.fire_wb(HookPoint::MapLatchParked, at, NO_FRAME);
+        let parked = |point: HookPoint, at: PageKey| self.map_seam(point, at);
         self.image_ref_with(level, index, &parked, true)
             .map_err(|e| self.raise(e, Context::Operation))
     }
@@ -1152,7 +1170,7 @@ impl<H: File, P: Primitives> Pool<H, P> {
         &self,
         level: u8,
         index: u64,
-        none: &dyn Fn(PageKey),
+        none: Parked<'_>,
         checked: bool,
     ) -> Result<Ref, StoreError> {
         let raise = |er: StoreError| self.raise_own(er);
@@ -1227,7 +1245,7 @@ impl<H: File, P: Primitives> Pool<H, P> {
     pub(crate) fn set_image_ref(&self, level: u8, index: u64, r: Ref) -> Result<(), StoreError> {
         let raise = |er: StoreError| self.raise(er, Context::Operation);
         let cmap = self.cmap()?;
-        let parked = |at: PageKey| self.fire_wb(HookPoint::MapLatchParked, at, NO_FRAME);
+        let parked = |point: HookPoint, at: PageKey| self.map_seam(point, at);
         loop {
             let (rid, root_level, _) = cmap.root().map_err(raise)?;
             if level == root_level {

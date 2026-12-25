@@ -1305,7 +1305,7 @@ fn footprint_at_production_sizes() {
 /// 2 callers and X's root. Main takes X shared and reads byte `MARK`. W pins
 /// X, takes it exclusive, calls `mark_dirty(1)`, writes byte `MARK`, and
 /// releases. Main releases and joins W. Both must return `Ok`, and main must
-/// read W's byte afterwards. The scenario runs twice, once with main
+/// read W's byte afterwards. The scenario is searched twice, once with main
 /// releasing by a drop and once by `release`: both paths must free the cell
 /// before the latch, or W's grant finds the cell read-held (mutant
 /// CELL-RELEASE-ORDER), in some schedule of the search.
@@ -1358,20 +1358,23 @@ fn cell_handoff<H: Harness>(explicit: bool) -> Result<(), String> {
 
 #[test]
 fn harness_cell_handoff() {
-    let report = check(EXHAUSTIVE, move || {
-        cell_handoff::<Shuttle>(false)?;
-        cell_handoff::<Shuttle>(true)
-    })
-    .map_err(|f| format!("harness_cell_handoff: {f}"))
-    .unwrap();
-    println!(
-        "harness_cell_handoff: EXHAUSTIVE, {} executions (cap {EXHAUSTIVE_CAP})",
-        report.executions
-    );
-    assert!(
-        report.executions < EXHAUSTIVE_CAP,
-        "the search reached the cap"
-    );
+    // Two searches, not one of both scenarios in a row, whose executions
+    // multiply: since card A-4c a queued request reads the poison mark before
+    // it waits, a scheduling point, and that product passes the cap.
+    for explicit in [false, true] {
+        let report = check(EXHAUSTIVE, move || cell_handoff::<Shuttle>(explicit))
+            .map_err(|f| format!("harness_cell_handoff, explicit {explicit}: {f}"))
+            .unwrap();
+        println!(
+            "harness_cell_handoff, explicit {explicit}: EXHAUSTIVE, {} executions (cap \
+             {EXHAUSTIVE_CAP})",
+            report.executions
+        );
+        assert!(
+            report.executions < EXHAUSTIVE_CAP,
+            "the search reached the cap"
+        );
+    }
 }
 
 // ----------------------------------------------------------------- the pool's waits

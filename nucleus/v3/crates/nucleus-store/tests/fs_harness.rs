@@ -57,6 +57,12 @@
 //! of the rows that `Pin::drop`'s and `FrameReservation::drop`'s own lines
 //! are masked by `TableGuard`'s protocol; LOAD-WAIT-STOP-NO-LOWER
 //! (`poison_wait_load`).
+//!
+//! Card A-4c adds the frame latch's forms: `poison_wait_latch` (the waiter
+//! parked, by the hook in the latch's wait, before the mark; mutants
+//! WAIT-NO-MARK-LATCH, BROADCAST-SKIPS-LATCH, BROADCAST-FIRST-LATCH) and
+//! `t_poison_wakeup_race`'s latch and gate forms, in which nothing orders the
+//! waiter against the poisoner (BROADCAST-BEFORE-MARK).
 
 mod harness;
 mod wb_support;
@@ -79,8 +85,8 @@ use wb_support::model::{Event, ModelPauser};
 use wb_support::{H_MIN_TEST, MARK, PS, min_f, pin, said, wb_pool};
 
 use HookPoint::{
-    GateExclusiveWaiting, GateParked, LoadParked, LoadPublished, LoadWaiting, MapLatchParked,
-    MissReserved, Restarting, UnpinParked,
+    GateExclusiveWaiting, GateParked, LatchParked, LoadParked, LoadPublished, LoadWaiting,
+    MapLatchParked, MissReserved, Restarting, UnpinParked,
 };
 use Sqlstate::{DataCorrupted, InternalError};
 
@@ -643,6 +649,142 @@ fn wait_unpin<H: Harness>() -> Result<(), String> {
     }
     // The controller then drops its pins.
     drop(pins);
+    Ok(())
+}
+
+/// `poison_wait_latch` (card A-4c; seeds `0xA4C0_0101` and `0xA4C0_0102`):
+/// a frame latch's wait, in either mode, ends on the mark while the holder
+/// keeps the latch. Mutants WAIT-NO-MARK-LATCH and BROADCAST-SKIPS-LATCH: a
+/// `Deadlock` in every execution.
+#[test]
+fn poison_wait_latch() {
+    for (seed, shared) in [(0xA4C0_0101, true), (0xA4C0_0102, false)] {
+        let report = check(bounds(seed), move || wait_latch::<Shuttle>(shared))
+            .map_err(|f| format!("poison_wait_latch, shared {shared}: {f}"))
+            .unwrap();
+        assert_eq!(report.executions, EXECUTIONS, "PCT's executions");
+    }
+}
+
+/// The scenario of [`poison_wait_latch`]: main holds page `L`'s latch
+/// exclusively until W, whose park report it waits for before it poisons,
+/// has returned.
+fn wait_latch<H: Harness>(shared: bool) -> Result<(), String> {
+    let pool = open_pool::<H>(18)?;
+    let (x, p) = s3_new_page(&*pool, M_L).map_err(said)?;
+    let l = lpid(x);
+    let held = p.latch_exclusive().map_err(said)?;
+    let pz = Arc::new(ModelPauser::<H>::new());
+    pool.set_hook(Some(pz.hook()));
+    pz.report(LatchParked, l)?;
+    let w = spawn_as(&pz, "W", latch_l(&pool, l, shared));
+    let ev = pz.next_event()?;
+    if !seen(&ev, LatchParked, l) {
+        return Err(format!("W's first event was {ev:?}, not its park report"));
+    }
+    let _ = poison(&pool);
+    // A wake-up of W's between the report and the broadcast parks it again.
+    loop {
+        let ev = pz.next_event()?;
+        if ended(&ev, &["W"]) {
+            break;
+        }
+        if !seen(&ev, LatchParked, l) {
+            return Err(format!("after the mark W reported {ev:?}"));
+        }
+    }
+    assert_stopped("W", &H::join(w).map_err(said)?, DataCorrupted)?;
+    let info = pool.latch_info(held.frame()).map_err(said)?;
+    if info.waiting != 0 {
+        return Err(format!("W left its request queued: {info:?}"));
+    }
+    drop(held);
+    Ok(())
+}
+
+/// A thread's body: pin `l` and latch it in the mode asked for.
+fn latch_l<H: Harness>(
+    pool: &Shared<H>,
+    l: PageKey,
+    shared: bool,
+) -> impl FnOnce() -> Result<(), StoreError> + Send + 'static {
+    let pool = Arc::clone(pool);
+    move || {
+        let PinOutcome::Pinned(p) = pool.pin_page(l, &Hold::nothing())? else {
+            return Err(invalid("L is unmapped"));
+        };
+        if shared {
+            p.latch_shared().map(drop)
+        } else {
+            p.latch_exclusive().map(drop)
+        }
+    }
+}
+
+/// `t_poison_wakeup_race`, the latch form (card A-4c; seed `0xA4C0_0103`;
+/// §15 I-FAIL-STOP: "a waiter tests its predicate concurrently with the
+/// poisoner's mark and broadcast; under every schedule it returns the
+/// error"): two waiters of either mode against the poisoner, no order placed,
+/// under main's latch, which goes only once both have returned.
+#[test]
+fn t_poison_wakeup_race_latch() {
+    let report = check(bounds(0xA4C0_0103), race_latch::<Shuttle>)
+        .map_err(|f| format!("t_poison_wakeup_race_latch: {f}"))
+        .unwrap();
+    assert_eq!(report.executions, EXECUTIONS, "PCT's executions");
+}
+
+/// The scenario of [`t_poison_wakeup_race_latch`].
+fn race_latch<H: Harness>() -> Result<(), String> {
+    let pool = open_pool::<H>(46)?;
+    let (x, p) = s3_new_page(&*pool, M_L).map_err(said)?;
+    let held = p.latch_exclusive().map_err(said)?;
+    let waiters = [true, false].map(|shared| H::spawn(latch_l(&pool, lpid(x), shared)));
+    let _ = poison(&pool);
+    for w in waiters {
+        assert_stopped("a waiter", &H::join(w).map_err(said)?, DataCorrupted)?;
+    }
+    drop(held);
+    Ok(())
+}
+
+/// `t_poison_wakeup_race`, the gate form (card A-4c; seed `0xA4C0_0104`): a
+/// shared request under main's flip, and a flip under main's shared hold,
+/// each against the poisoner, no order placed; main's hold goes only once the
+/// waiter has returned.
+#[test]
+fn t_poison_wakeup_race_gate() {
+    let report = check(bounds(0xA4C0_0104), || {
+        race_gate::<Shuttle>(true)?;
+        race_gate::<Shuttle>(false)
+    })
+    .map_err(|f| format!("t_poison_wakeup_race_gate: {f}"))
+    .unwrap();
+    assert_eq!(report.executions, EXECUTIONS, "PCT's executions");
+}
+
+/// The scenario of [`t_poison_wakeup_race_gate`], for a shared waiter or a
+/// flip.
+fn race_gate<H: Harness>(shared: bool) -> Result<(), String> {
+    let pool = open_pool::<H>(18)?;
+    let (flip, hold) = if shared {
+        (Some(pool.gate_exclusive().map_err(said)?), None)
+    } else {
+        (None, Some(pool.gate_shared().map_err(said)?))
+    };
+    let w = {
+        let pool = Arc::clone(&pool);
+        H::spawn(move || -> Result<(), StoreError> {
+            if shared {
+                pool.gate_shared().map(drop)
+            } else {
+                pool.gate_exclusive().map(drop)
+            }
+        })
+    };
+    let _ = poison(&pool);
+    assert_stopped("the waiter", &H::join(w).map_err(said)?, DataCorrupted)?;
+    drop((flip, hold));
     Ok(())
 }
 
