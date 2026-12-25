@@ -48,6 +48,11 @@ impl Source for Refused {
     fn reset(&mut self) {}
 }
 
+/// The int4 of a row, of a constant too.
+fn int(column: &Vector, row: usize) -> Result<i32, ExecError> {
+    Ok(column.cells::<i32>()?[row * column.stride()])
+}
+
 /// An operator of one row at a time: `f` gives a row's value, none to drop the row, or 22012.
 #[derive(Debug)]
 struct Rows(fn(i32, i32) -> Result<Option<i32>, ()>);
@@ -64,7 +69,7 @@ impl Operator for Rows {
         let (mut rows, mut fault) = (Vec::new(), None);
         for row in batch.rows() {
             let at = usize::from(row);
-            match (self.0)(a.cells::<i32>()?[at], b.cells::<i32>()?[at]) {
+            match (self.0)(int(a, at)?, int(b, at)?) {
                 Ok(None) => {}
                 Ok(Some(value)) => {
                     out.cells_mut::<i32>()?[at] = value;
@@ -377,8 +382,13 @@ struct Owes {
 
 impl Operator for Owes {
     fn push(&mut self, cx: &Context, batch: &Batch) -> Result<Given, ExecError> {
-        let cells = batch.columns()[0].cells::<i32>()?;
-        let rows = batch.rows().filter(|row| cells[usize::from(*row)] < 3);
+        let (cells, step) = (
+            batch.columns()[0].cells::<i32>()?,
+            batch.columns()[0].stride(),
+        );
+        let rows = batch
+            .rows()
+            .filter(|row| cells[usize::from(*row) * step] < 3);
         let rows: Vec<u16> = rows.collect();
         let enough = rows.len() < batch.count();
         Ok(Given {
@@ -671,7 +681,7 @@ impl Operator for Say {
             return Err(ExecError::OutOfMemory { wanted: 1 });
         }
         for row in batch.rows() {
-            let row = batch.columns()[0].cells::<i32>()?[usize::from(row)];
+            let row = int(&batch.columns()[0], usize::from(row))?;
             if !self.take(self.to(row)) {
                 break;
             }
@@ -1072,8 +1082,9 @@ impl Joins {
         if self.held.is_none() {
             let mut held = Vec::new();
             while let Some(batch) = self.other.next(cx)? {
-                let cells = batch.columns()[0].cells::<i32>()?;
-                held.extend(batch.rows().map(|row| cells[usize::from(row)]));
+                for row in batch.rows() {
+                    held.push(int(&batch.columns()[0], usize::from(row))?);
+                }
             }
             self.held = Some(held);
         }
@@ -1095,10 +1106,13 @@ impl Operator for Joins {
             });
         }
         let held = self.held.iter().flatten().collect::<Vec<_>>();
-        let cells = batch.columns()[0].cells::<i32>()?;
+        let (cells, step) = (
+            batch.columns()[0].cells::<i32>()?,
+            batch.columns()[0].stride(),
+        );
         let rows = batch
             .rows()
-            .filter(|row| held.contains(&&cells[usize::from(*row)]));
+            .filter(|row| held.contains(&&cells[usize::from(*row) * step]));
         let rows: Vec<u16> = rows.collect();
         Ok(Given {
             batch: Some(batch.clone().select(List::of(rows, &cx.account)?)?),

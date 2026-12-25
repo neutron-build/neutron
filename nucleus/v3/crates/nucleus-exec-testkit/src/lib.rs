@@ -3,6 +3,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 pub mod kernels;
+pub mod proof;
 pub mod table;
-
 pub mod values;

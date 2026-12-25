@@ -6,14 +6,14 @@
 //! C-4g's.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Weak};
 
 use nucleus_exec::context::{Cause, Interrupt};
 use nucleus_exec::memory::{Account, Capped, List};
 use nucleus_exec::pipeline::{Given, Operator, Pipeline, Start};
 use nucleus_exec::scan::{RelationId, Source, Storage};
-use nucleus_exec::{Batch, Context, ExecError, Kind};
+use nucleus_exec::{Batch, Context, ExecError, Kind, MAX_ROWS, Vector};
 
 use crate::values::{Got, Value, read, vector};
 
@@ -188,11 +188,17 @@ impl Operator for Limit {
 /// for [`Operator::finish`] loses them, at every batch size alike and without an error; so it
 /// is asked for its end here all the same, and the test fails when it gives something there.
 /// So is one that wants no input, which the driver tells of no end either, at its start.
-/// Every operator's own tests run it in this, and by [`every_run`].
+///
+/// It gives the operator a copy of each batch in a shape that an author may not think of
+/// ([`Disguised`]), which has to be gone when the operator is called for the next: one that
+/// keeps it pays for its rows from the statement's account and never spills (docs of
+/// `nucleus_exec::memory`, "Who pays"). Every operator's own tests run it in this, by
+/// [`crate::proof::Proof`].
 #[derive(Debug)]
 pub struct Checked {
     operator: Box<dyn Operator>,
     enough: bool,
+    given: Vec<Weak<Vector>>,
 }
 
 impl Checked {
@@ -201,7 +207,14 @@ impl Checked {
         Box::new(Checked {
             operator,
             enough: false,
+            given: Vec::new(),
         })
+    }
+
+    /// The batch before is gone: the operator has none in hand, and what it gave on is through.
+    fn gone(&mut self) {
+        let kept = self.given.drain(..).any(|column| column.strong_count() > 0);
+        assert!(!kept, "keeps a batch that it was given");
     }
 
     fn look(&mut self, cx: &Context, given: Given) -> Given {
@@ -225,6 +238,7 @@ fn nothing_owed(operator: &mut dyn Operator, cx: &Context) {
 
 impl Operator for Checked {
     fn start(&mut self, cx: &Context) -> Result<Start, ExecError> {
+        self.gone();
         let start = self.operator.start(cx)?;
         if start == Start::Enough {
             nothing_owed(&mut *self.operator, cx);
@@ -233,7 +247,12 @@ impl Operator for Checked {
     }
 
     fn push(&mut self, cx: &Context, batch: &Batch) -> Result<Given, ExecError> {
-        let given = self.operator.push(cx, batch)?;
+        self.gone();
+        let odd = disguised(cx, batch);
+        if let Some(odd) = &odd {
+            self.given = odd.columns().iter().map(Arc::downgrade).collect();
+        }
+        let given = self.operator.push(cx, odd.as_ref().unwrap_or(batch))?;
         Ok(self.look(cx, given))
     }
 
@@ -243,6 +262,7 @@ impl Operator for Checked {
     }
 
     fn finish(&mut self, cx: &Context) -> Result<Given, ExecError> {
+        self.gone();
         self.operator.finish(cx)
     }
 
@@ -252,15 +272,59 @@ impl Operator for Checked {
     }
 }
 
+/// A source whose batches have shapes that a scan's seldom have and a plan's often: for what an
+/// operator pulls itself. A batch of one row is of constants, its row not the first; any other
+/// has a row outside the selection before each of its rows, a NULL or a copy of it.
+#[derive(Debug)]
+pub struct Disguised(pub Box<dyn Source>);
+
+impl Source for Disguised {
+    fn next(&mut self, cx: &Context) -> Result<Option<Batch>, ExecError> {
+        let next = self.0.next(cx)?;
+        Ok(next.map(|batch| disguised(cx, &batch).unwrap_or(batch)))
+    }
+
+    fn reset(&mut self) {
+        self.0.reset();
+    }
+}
+
+/// The same rows in another shape, when there is memory for them.
+fn disguised(cx: &Context, batch: &Batch) -> Option<Batch> {
+    let count = batch.count();
+    if count == 0 || 2 * count > MAX_ROWS {
+        return None;
+    }
+    let twice: Vec<usize> = batch.rows().flat_map(|row| [usize::from(row); 2]).collect();
+    let mut columns = List::new(&cx.account);
+    for from in batch.columns() {
+        let mut to = Vector::new(from.form(), 0, &cx.account).ok()?;
+        if count == 1 {
+            to.append(from, twice[1..].iter().copied()).ok()?;
+            to.make_constant().ok()?;
+        } else {
+            to.append(from, twice.iter().copied()).ok()?;
+            for row in (0..2 * count).step_by(2).filter(|_| count % 2 == 1) {
+                to.set_null(row, true).ok()?;
+            }
+        }
+        columns.push(Arc::new(to)).ok()?;
+    }
+    let rows = (0..count).map(|row| u16::try_from(2 * row + 1).unwrap());
+    let odd = Batch::new(2 * count, columns).ok()?;
+    odd.select(List::of(rows, &cx.account).ok()?).ok()
+}
+
 /// What a run gives: its rows, and the error it ends with.
 pub type Run = (Vec<String>, Option<ExecError>);
 
-/// [`drain`], and the proof that the plan runs again from wherever a run ends (D7): put back
-/// after its end, after each number of batches a caller may have taken, after a cancel at each
-/// of them, and after each of its charges was refused, it gives the same values once more; and the
-/// memory it holds between two runs does not grow with their number. Every operator's own
-/// tests run it by this. A plan whose answer is another at every run (a volatile function, a
-/// log) goes by [`drain`].
+/// [`drain`], and a look at one plan that was made already, for a test of the driver or of many
+/// plans. **An operator's own proof is [`crate::proof::Proof`]**, which sees more. The plan runs
+/// again from wherever a run ends (D7): put back after its end, after each number of batches a
+/// caller may have taken, after a cancel at each of them, and after each of its charges was
+/// refused, it gives the same values once more; and the memory it holds between two runs does
+/// not grow with their number. A plan whose answer is another at every run (a volatile function,
+/// a log) goes by [`drain`].
 pub fn every_run(pipeline: &mut Pipeline, cx: &Context) -> Run {
     let own = Capped::new(usize::MAX, Some(Arc::clone(&cx.account)));
     let mut mine = cx.clone();
@@ -349,9 +413,9 @@ impl Account for Nth {
 }
 
 /// The rows a pipeline gives, as values, and the error it ends with.
-type Rows = (Vec<Vec<Got>>, Option<ExecError>);
+pub(crate) type Rows = (Vec<Vec<Got>>, Option<ExecError>);
 
-fn rows(pipeline: &mut Pipeline, cx: &Context) -> Rows {
+pub(crate) fn rows(pipeline: &mut Pipeline, cx: &Context) -> Rows {
     let mut rows = Vec::new();
     loop {
         match pipeline.next(cx) {
@@ -369,7 +433,7 @@ fn rows(pipeline: &mut Pipeline, cx: &Context) -> Rows {
     }
 }
 
-fn lines((rows, error): Rows) -> Run {
+pub(crate) fn lines((rows, error): Rows) -> Run {
     let line = |row: &Vec<Got>| row.iter().map(Got::to_string).collect::<Vec<_>>().join("|");
     (rows.iter().map(line).collect(), error)
 }
