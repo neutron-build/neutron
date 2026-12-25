@@ -1,6 +1,7 @@
 //! The evaluator and the lowering against PG 17.11: every statement of
 //! `support/pg17_exec.sql` gives, at every batch size, the rows, the calls of volatile
-//! functions in their order and the error that `support/pg17_exec.out` recorded.
+//! functions in their order and the error that `support/pg17_exec.out` recorded. Rows are
+//! compared as values, the recorded text read by its column's type.
 //!
 //! How an operator card proves itself: a file of statements, the recording of the pinned
 //! image, and [`check`]. The table is the double's (`nucleus-exec-testkit`), so this
@@ -19,9 +20,9 @@ use nucleus_exec::pipeline::{Given, Operator, Pipeline};
 use nucleus_exec::program::Program;
 use nucleus_exec::scan::{Source, Storage};
 use nucleus_exec::vector::Num;
-use nucleus_exec::{Batch, Context, ExecError, Form, Kind};
-use nucleus_exec_testkit::table::{Limit, MemStorage, Table, drain};
-use nucleus_exec_testkit::values::{self, Value, context, text, vector};
+use nucleus_exec::{Batch, Context, ExecError, Form, Kind, Vector};
+use nucleus_exec_testkit::table::{Limit, MemStorage, Table};
+use nucleus_exec_testkit::values::{self, Got, Value, context, read, text, vector};
 use nucleus_sql::lower::{Lowering, lower};
 use nucleus_sql::{BoundQuery, BoundSelect, BoundStatement, Expr, Head, RteKind, SetExpr};
 use support::MemCatalog;
@@ -137,7 +138,11 @@ struct Plan {
     relation: u64,
     programs: Vec<(bool, Arc<Program>)>,
     limits: Vec<(usize, (usize, usize))>,
+    /// The types of the output's columns.
+    outputs: Vec<u32>,
 }
+
+type Rows = Vec<Vec<Got>>;
 
 /// The plan as the statement is written: one item in each FROM, no sort, no aggregate.
 fn plan(
@@ -149,6 +154,7 @@ fn plan(
         relation: 0,
         programs: Vec::new(),
         limits: Vec::new(),
+        outputs: Vec::new(),
     };
     query(
         catalog,
@@ -195,6 +201,8 @@ fn query(
             .push((false, Arc::new(lower(input, &[condition], &[])?)));
     }
     let outputs: Vec<&Expr> = select.select_list.iter().map(|item| &item.expr).collect();
+    // The outermost query's are the last to be put here.
+    plan.outputs = outputs.iter().map(|expr| expr.ty().oid).collect();
     plan.programs
         .push((true, Arc::new(lower(input, &[], &outputs)?)));
     if query_.limit.is_some() || query_.offset.is_some() {
@@ -205,6 +213,59 @@ fn query(
         plan.limits.push((plan.programs.len(), limits));
     }
     Ok(())
+}
+
+fn kind(oid: u32) -> Kind {
+    match oid {
+        16 => Kind::Bool,
+        23 => Kind::Int4,
+        // An `unknown` literal is text.
+        25 | 705 => Kind::Bytes,
+        other => panic!("no recorded values of the type with OID {other}"),
+    }
+}
+
+/// The rows that `psql -At` printed as these lines. A text that holds a `|` or is `NULL`
+/// cannot be told from other rows in them; read so, it differs from what it was.
+fn values_of(types: &[u32], lines: &[impl AsRef<str>]) -> Rows {
+    let (_, account) = context(1 << 20, 1);
+    let account: Arc<dyn Account> = account;
+    let value = |(oid, text): (&u32, &str)| {
+        let kind = kind(*oid);
+        let mut cell = Vector::new(kind, 1, &account).unwrap();
+        match (kind, text) {
+            (_, "NULL") => cell.set_null(0, true).unwrap(),
+            (Kind::Bool, "t" | "f") => cell.cells_mut::<bool>().unwrap()[0] = text == "t",
+            (Kind::Int4, _) => cell.cells_mut::<i32>().unwrap()[0] = text.parse().unwrap(),
+            (Kind::Bytes, _) => cell.set_bytes(0, text.as_bytes()).unwrap(),
+            _ => panic!("{text} as a {kind:?}"),
+        }
+        read(&cell, 0)
+    };
+    let row = |line: &str| {
+        let texts: Vec<&str> = line.split('|').collect();
+        assert_eq!(texts.len(), types.len(), "the columns of {line}");
+        types.iter().zip(texts).map(value).collect()
+    };
+    lines.iter().map(|line| row(line.as_ref())).collect()
+}
+
+/// Every row a pipeline gives and the error it ends with.
+fn drain(pipeline: &mut Pipeline, cx: &Context) -> (Rows, Option<ExecError>) {
+    let mut rows = Vec::new();
+    loop {
+        match pipeline.next(cx) {
+            Ok(None) => return (rows, None),
+            Err(error) => return (rows, Some(error)),
+            Ok(Some(batch)) => {
+                assert!(batch.count() <= cx.batch_rows && !batch.is_empty());
+                rows.extend(batch.rows().map(|row| {
+                    let columns = batch.columns().iter();
+                    columns.map(|c| read(c, usize::from(row))).collect()
+                }));
+            }
+        }
+    }
 }
 
 fn number(expr: Option<&Expr>) -> Option<usize> {
@@ -219,7 +280,7 @@ fn number(expr: Option<&Expr>) -> Option<usize> {
 }
 
 /// A run: the calls, the rows and the error, as the recording has them.
-fn run(plan: &Plan, size: usize, cap: usize, hidden: usize) -> (Vec<String>, Vec<String>, String) {
+fn run(plan: &Plan, size: usize, cap: usize, hidden: usize) -> (Vec<String>, Rows, String) {
     let volatile = plan
         .programs
         .iter()
@@ -293,7 +354,7 @@ fn check(recorded: &str) -> (usize, Vec<String>) {
         let (_, account) = context(1 << 20, 1);
         let account: Arc<dyn Account> = account;
         let plan = plan(&catalog, &bound, &account).unwrap_or_else(|e| panic!("{sql}: {e}"));
-        let wanted = (calls.clone(), rows.clone(), error.clone());
+        let wanted = (calls.clone(), values_of(&plan.outputs, rows), error.clone());
         for (size, hidden) in [(1, 0), (2, 1), (3, 0), (1024, 0), (1024, 5)] {
             // `psql` shows no row of a statement that failed.
             let (calls, rows, error) = run(&plan, size, 1 << 20, hidden);
@@ -328,16 +389,15 @@ fn the_recorded_statements() {
     assert_eq!(count, 71);
 }
 
-/// A recording outside the repository: how a generated set is compared.
+/// A recording outside the repository: how a generated set is compared. It is written so that
+/// no planner folds it (`id - id` for 0): what 17.11 folds is card C-3's, and differs here.
 #[test]
 fn another_recording() {
     if let Ok(path) = std::env::var("NUCLEUS_EXEC_RECORDING") {
         let (count, differ) = check(&std::fs::read_to_string(path).unwrap());
-        println!(
-            "{}\n{count} statements, {} differences",
-            differ.join("\n"),
-            differ.len()
-        );
+        println!("{count} statements, {} differences", differ.len());
+        assert!(count > 0, "a recording of nothing");
+        assert!(differ.is_empty(), "{}", differ.join("\n"));
     }
 }
 
@@ -388,7 +448,8 @@ fn a_deep_expression_takes_no_stack() {
             let (_, account) = context(64 << 20, 1);
             let account: Arc<dyn Account> = account;
             let plan = plan(&catalog, &bound, &account).unwrap();
-            assert_eq!(run(&plan, 1024, 80 << 10, 0).1, wanted);
+            let got = run(&plan, 1024, 80 << 10, 0);
+            assert_eq!(got.1, values_of(&plan.outputs, wanted));
         });
     }
 }
@@ -407,7 +468,7 @@ fn a_constant_is_read_by_its_types_input_function() {
     let of: Arc<dyn Account> = Arc::clone(&account) as _;
     let plan = plan(&catalog, &bound, &of).unwrap();
     let got = run(&plan, 1, 1 << 20, 0);
-    assert_eq!(got.1[0], "7|t|x|NULL");
+    assert_eq!(got.1[..1], values_of(&plan.outputs, &["7|t|x|NULL"]));
     assert!(
         account.used() > 0,
         "constants are charged to the plan's account"
