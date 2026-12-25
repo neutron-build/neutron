@@ -19,6 +19,9 @@
 //!   packing deletes. Mutant COUPLING-EARLY-RELEASE.
 //! - `row_i_latch_paths`: every write path of one thread. Mutants
 //!   PACK-RIGHT-FIRST, DELETE-LEFT-FIRST, FINISH-HOLD-DEEPER.
+//! - `row_reservations_are_seen`: what the probe says of reserved frames, against
+//!   the pool's own count. Mutants RESERVE-SILENT, RESERVE-END-SILENT. The rule
+//!   it feeds is judged by the tests above: FRAME-ESCAPES.
 //! - `t_poison_before_unlatch_reader`: a reader queued on a failing split's
 //!   root. Mutant POISON-AFTER-UNLATCH.
 
@@ -28,7 +31,7 @@ mod harness;
 mod scope_support;
 mod wb_support;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use btree_support::{Shape, f_min};
 use btree_wb_support::{
@@ -40,7 +43,7 @@ use nucleus_store::StoreError;
 use nucleus_store::btree::{
     BTree, Deleted, GcStep, Inserted, Marks, RestartCause, SweepPos, Swept, TreeEvent,
 };
-use nucleus_store::buf::{CreateOutcome, Hold, HookPoint, PageKey, Pool};
+use nucleus_store::buf::{CreateOutcome, FrameId, Hold, HookPoint, PageKey, Pool};
 use nucleus_store::meta::Ref;
 use nucleus_store::page::Kind;
 use nucleus_store::poison::Sqlstate::DataCorrupted;
@@ -484,7 +487,7 @@ fn floor_variant<H: Harness>() -> Result<(), String> {
             let out = BTree::at(&*pool, root)
                 .with_hook(hook)
                 .insert(&cell.key, &cell.value, 0);
-            tracker.returned(0);
+            tracker.returned_with(0, own.len());
             drop(own);
             out
         })
@@ -663,6 +666,133 @@ fn paths() -> Result<(), String> {
         }
     }
     Err("the sweep does not end in 64 steps".into())
+}
+
+/// The probe hears of every reservation and of its end (card A-4c-B-F2): after
+/// each step the frames it was told of are as many as the pool counts. One
+/// thread; the steps take a frame off the free list and from a victim, and end
+/// a reservation by its drop, by a load, by a creation and by a creation that
+/// finds its page there.
+#[test]
+fn row_reservations_are_seen() {
+    reservations().unwrap();
+}
+
+#[derive(Default)]
+struct Reservations {
+    held: Vec<FrameId>,
+    /// How many were made, and how many of a frame that a victim had just left.
+    made: usize,
+    victims: usize,
+    left: Option<FrameId>,
+    wrong: Option<String>,
+}
+
+impl Reservations {
+    fn see(&mut self, point: HookPoint, frame: FrameId) {
+        match point {
+            HookPoint::RemoveLatched => self.left = Some(frame),
+            HookPoint::FrameReserved => {
+                self.made += 1;
+                self.victims += usize::from(self.left.take() == Some(frame));
+                if self.held.contains(&frame) {
+                    self.wrong = Some(format!("{frame:?} is reserved twice"));
+                }
+                self.held.push(frame);
+            }
+            HookPoint::FrameUnreserved => match self.held.iter().position(|&f| f == frame) {
+                Some(at) => drop(self.held.remove(at)),
+                None => self.wrong = Some(format!("{frame:?} ends and was not reserved")),
+            },
+            // The load holds a page now, no reservation.
+            HookPoint::LoadPublished if self.held.contains(&frame) => {
+                self.wrong = Some(format!("{frame:?} is loaded into and still reserved"));
+            }
+            _ => {}
+        }
+    }
+}
+
+fn locked(seen: &Mutex<Reservations>) -> MutexGuard<'_, Reservations> {
+    seen.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn reservations() -> Result<(), String> {
+    let (_file, pool) = store_at_floor::<StdPrimitives>(f_min(4, 3), 4, 4, 3).map_err(said)?;
+    let base = pool.stats().map_err(said)?.reserved;
+    let seen = Arc::new(Mutex::new(Reservations::default()));
+    let to = Arc::clone(&seen);
+    pool.set_probe(Arc::new(move |point, _, frame| {
+        locked(&to).see(point, frame);
+    }));
+    // After a step: `held` reservations live, `made` of them made in it.
+    let step = |what: &str, held: usize, made: usize| -> Result<(), String> {
+        let counted = pool.stats().map_err(said)?.reserved - base;
+        let mut s = locked(&seen);
+        if let Some(wrong) = s.wrong.take() {
+            return Err(format!("{what}: {wrong}"));
+        }
+        let told = (s.held.len(), counted as usize, std::mem::take(&mut s.made));
+        if told == (held, held, made) {
+            Ok(())
+        } else {
+            Err(format!(
+                "{what}: (told of, counted, made) is {told:?}, not {:?}",
+                (held, held, made)
+            ))
+        }
+    };
+    let reserve = || pool.reserve_with(&Hold::nothing()).map_err(said);
+
+    let one = reserve()?;
+    step("a reservation", 1, 1)?;
+    let two = pool.try_reserve().map_err(said)?.ok_or("no free frame")?;
+    step("a second, by the form that never waits", 2, 1)?;
+    drop(one);
+    step("the first one's drop", 1, 0)?;
+    drop(two);
+    step("the second one's drop", 0, 0)?;
+
+    // A tree of one leaf, and its MapLeaf, which the first creation makes.
+    let root = BTree::create(&pool).map_err(said)?.root();
+    let made = std::mem::take(&mut locked(&seen).made);
+    if made < 2 {
+        return Err(format!("a creation reserved {made} frames"));
+    }
+    step("a creation", 0, 0)?;
+    let res = reserve()?;
+    let g = pool.gate_shared().map_err(said)?;
+    match pool.create(res, lpid(root), Kind::Leaf, g.epoch()) {
+        Ok(CreateOutcome::Exists(there, res)) => {
+            step("a creation that finds its page", 1, 1)?;
+            drop((there, res));
+        }
+        Ok(_) => return Err("the root was made twice".into()),
+        Err(e) => return Err(said(e)),
+    }
+    drop(g);
+    step("the frame that found its page", 0, 0)?;
+
+    evict_out(&pool, lpid(root)).map_err(said)?;
+    locked(&seen).made = 0;
+    step("an eviction", 0, 0)?;
+    drop(pin(&pool, lpid(root), &Hold::nothing()).map_err(said)?);
+    step("a load", 0, 1)?;
+
+    // Every free frame, and one more, which a victim leaves.
+    let mut held = Vec::new();
+    while pool.stats().map_err(said)?.free > 0 {
+        held.push(reserve()?);
+        step("the free list", held.len(), 1)?;
+    }
+    locked(&seen).victims = 0;
+    held.push(reserve()?);
+    step("a victim's frame", held.len(), 1)?;
+    if locked(&seen).victims != 1 {
+        return Err("the last frame came from no victim".into());
+    }
+    drop(held);
+    step("the end", 0, 0)
 }
 
 // ------------------------------------------ t_poison_before_unlatch, reader

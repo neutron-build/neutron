@@ -1253,6 +1253,7 @@ impl<'p, H: File, P: Primitives> FrameReservation<'p, H, P> {
     /// A reservation of `frame`, which the caller set `Reserved` under the
     /// table mutex.
     pub(crate) fn reserved(pool: &'p Pool<H, P>, frame: FrameId) -> FrameReservation<'p, H, P> {
+        pool.probe(HookPoint::FrameReserved, NO_KEY, frame);
         FrameReservation { pool, frame }
     }
 
@@ -1269,7 +1270,14 @@ impl<'p, H: File, P: Primitives> FrameReservation<'p, H, P> {
     /// Hand the frame to the page table: the caller has just inserted it, so
     /// the reservation no longer owns it and its `Drop` does not run.
     pub(crate) fn consume(self) -> FrameId {
+        self.ends();
         ManuallyDrop::new(self).frame
+    }
+
+    /// Tell the probe that the reservation ends (card A-4c-B-F2).
+    fn ends(&self) {
+        self.pool
+            .probe(HookPoint::FrameUnreserved, NO_KEY, self.frame);
     }
 }
 
@@ -1291,6 +1299,7 @@ impl<H: File, P: Primitives> Drop for FrameReservation<'_, H, P> {
         if panicking {
             self.pool.poison.mark(ENGINE_INVARIANT);
         }
+        self.ends();
         let mut failed = false;
         {
             let mut t = match self.pool.lock_table_or_stop() {

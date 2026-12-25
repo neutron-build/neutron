@@ -7,11 +7,13 @@
 //!
 //! The rules, each named at the start of its violation's text:
 //! - **scope:** at a storage call's return the thread holds no latch, no page
-//!   being loaded and no pin but the ones its test says ([`Tracker::returned`]).
+//!   being loaded, and no pin and no reserved frame but the ones its test says
+//!   ([`Tracker::returned`], [`Tracker::returned_with`]; the frames are card
+//!   A-4c-B-F2's: §5.4 counts a reservation's pages for one gated operation).
 //! - **yield:** at a yield it holds no latch and no page being loaded
 //!   ("a storage call never yields ... while it holds a latch, nor while it
-//!   holds a page being loaded"). Finished pins are allowed there: a
-//!   restarted allocation keeps the ones §5.4 counts.
+//!   holds a page being loaded"). Finished pins and reserved frames are
+//!   allowed there: a restarted allocation keeps the ones §5.4 counts.
 //! - **recursive:** no blocking request for a frame it already holds.
 //! - **tree:** no blocking request for one tree's page under another's.
 //! - **order:** a blocking request ranks after every latch held: a tree's
@@ -55,6 +57,8 @@ struct Held {
     inners: u32,
     loading: Vec<(PageKey, FrameId)>,
     pins: Vec<PageKey>,
+    /// The frames of the reservations it made and that have not ended.
+    reserved: Vec<FrameId>,
     /// The gate, if it holds it: the frames it had latched, and the MapInners,
     /// when it was granted.
     gate: Option<(Vec<FrameId>, u32)>,
@@ -139,8 +143,14 @@ impl Tracker {
     }
 
     /// A storage call of the calling thread has returned; it still holds
-    /// `pins` pins, which the test took itself.
+    /// `pins` pins, which the test took itself, and no reserved frame.
     pub fn returned(&self, pins: usize) {
+        self.returned_with(pins, 0);
+    }
+
+    /// [`Tracker::returned`] on a thread whose test also reserved `frames`
+    /// frames itself.
+    pub fn returned_with(&self, pins: usize, frames: usize) {
         let tag = (self.tag)();
         self.with(|s| {
             let State {
@@ -154,10 +164,11 @@ impl Tracker {
                 || !held.loading.is_empty()
                 || held.gate.is_some()
                 || held.pins.len() != pins
+                || held.reserved.len() != frames
             {
                 violations.push(format!(
-                    "scope: thread {tag}'s call returned holding {held:?}, where {pins} pins are \
-                     its own"
+                    "scope: thread {tag}'s call returned holding {held:?}, where {pins} pins and \
+                     {frames} frames are its own"
                 ));
             }
         });
@@ -274,6 +285,8 @@ impl Tracker {
                 }
                 At::Pinned => held.pins.push(key),
                 At::Unpinned => forget(&mut held.pins, |&k| k == key),
+                At::FrameReserved => held.reserved.push(frame),
+                At::FrameUnreserved => forget(&mut held.reserved, |&f| f == frame),
                 _ => {}
             }
         });
