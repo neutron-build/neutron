@@ -1,111 +1,98 @@
 Card: C-2w
 Class: core
 Card-gate: P
-Verdict: REWORK
+Verdict: MERGE-WITH-FOLLOWUPS
 Gate-tier: P
 Gate-model: claude-opus-5-6
-Gate-session: C-2w first gate (Claude Code session 57fddc7d-985c-411d-8f57-875b373bd0d7, parent thread 45584af2-e651-490e-862c-3402320cffa3; it wrote neither the card nor the code)
-Date: 2026-12-24
+Gate-session: C-2w second gate (Claude Code session 89686f3f-b434-4850-a0b5-84d195d11ce1, parent thread 45584af2-e651-490e-862c-3402320cffa3; it wrote neither the card nor the code)
+Date: 2026-12-25
 Gate-exit: GATE EXIT=0
-Commit: 010ee7b5343e1ded510f0fa6379b3b9a55931565
-Mutants: BODY-NEGATOR-LOST -> t_priv_gaps, DISTINCT-COERCED -> t_priv_gaps, TIES-OF-ONE-PARENTHESIS -> t_priv_gaps, OUTER-OWN-LEVEL-ONLY -> t_priv_gaps, OUTER-NOT-IN-DML-ON -> t_priv_gaps, MERGED-SOURCE-UNREAD -> t_priv_gaps, PARENTHESES-TWICE -> t_priv_nested, OWN-ITEM-SUBQUERY-UNSEEN -> t_priv_gaps, OWN-MERGED-BY-NUMBER -> UNCAUGHT, G-DISTINCT-FIRST-TYPE -> t_priv_check+t_priv_gaps, G-TIES-INNERMOST -> t_priv_gaps, G-TIES-NOT-IN-SETOP -> t_priv_gaps, G-JOINS-UNDER-NOT -> t_priv_gaps, G-TIES-OUTERMOST-KEYS -> UNCAUGHT, G-NEGATOR-OF-OP-ALONE -> UNCAUGHT, G-ANY-OF-EQUALITY-ALONE -> UNCAUGHT, G-FROM-FIRST-ITEM -> UNCAUGHT, G-VALUE-SUBQUERY-ROOT-ONLY -> UNCAUGHT
-Followups: none
+Commit: a40464457adca8f8d47d5599c91389d150628bed
+Mutants: G-NEGATOR-OF-OP-ALONE -> t_priv_gaps, G-ANY-OF-EQUALITY-ALONE -> t_priv_gaps, G-FROM-FIRST-ITEM -> t_priv_gaps, G-VALUE-SUBQUERY-ROOT-ONLY -> t_priv_gaps, S-ITEM-SUBQUERIES-UNSEEN -> t_priv_gaps, S-FROM-NEVER-ENTERED -> t_priv_gaps, S-JOIN-RIGHT-UNSEEN -> t_priv_gaps, S-JOIN-LEFT-UNSEEN -> t_priv_gaps, S-NODE-SUBQUERIES-UNSEEN -> t_priv_gaps, S-FIRST-SUBQUERY-ROOT-ONLY -> t_priv_gaps, S-LEVELS-NOT-GATHERED -> t_priv_check+t_priv_gaps+t_priv_record, S-AGGREGATE-OWN-CLAUSES-ONLY -> t_priv_gaps, S-AGGREGATE-ANY-LEVEL-LOST -> t_priv_check, S-ANY-LEVEL-EXACT -> t_priv_gaps, S-ITEM-COLUMNS-OF-LEVEL -> t_priv_gaps, S-READ-MARKED-ALWAYS -> t_priv_gaps, S-READ-BY-THE-ANY -> t_priv_gaps, S-MERGED-SOURCE-UNREAD -> t_priv_gaps, S-FOLLOWED-BY-ENTRY -> t_priv_gaps, S-SETOP-REST-FROM-UNSEEN -> t_priv_gaps, K-CLASS4 -> t_priv_gaps, K-NEGATOR -> t_priv_check+t_priv_gaps+t_priv_record, LIST-FUNCTIONS-LEFT-TO-THE-CLOSURE -> t_priv_record, S-LEVEL-MINIMUM-ALONE -> UNCAUGHT, OWN-MERGED-BY-NUMBER -> UNCAUGHT, G-TIES-OUTERMOST-KEYS -> UNCAUGHT, S-LEVELS-LATE -> UNCAUGHT, S-SIDE-SUBQUERIES-UNSEEN -> UNCAUGHT, S-AGGREGATE-FIRST-ARG -> UNCAUGHT, S-READ-NEVER -> UNCAUGHT, F1-LEVEL-IGNORES-SUBQUERIES -> UNCAUGHT, F1-LEVEL-ALWAYS-ZERO -> UNCAUGHT
+Followups: C-2w-F1, C-2w-F2
 
-The four classes of the card are closed for every statement its author and implementer asked. They are
-not closed as classes: two kinds of statement run here that 17.11 denies. Both have one cause, a walk
-that enters a subquery and not the subqueries in its FROM. A trial repair brings both to zero.
-Evidence: `~/.cache/nv3-review/gate-C-2w/` (NOTES.md; `mine.py`, `mine2.py`, `set/`, `out/`).
-
-## The rework
-
-**R1. Class 4: what an outer column stands for, when a FROM subquery lies below it.** `outer_columns`
-follows a FROM subquery's output to its expression, and reads the subqueries of that expression by
-their roots alone. Its first loop calls `push_from_entries` for the ANY's own queries; its second loop,
-over `inner`, does not. So an outer column that stands below such a FROM, and that no output read
-from outside leads to, is lost: in a WHERE, LIMIT, GROUP BY or ON, in a second arm of a set operation,
-in a VALUES list.
-
-    SELECT 1 FROM (SELECT i, (SELECT q.x FROM (SELECT 1 AS x WHERE tv.tx IS NOT NULL) q) AS y FROM tv) s
-      WHERE i IN (SELECT DISTINCT CASE WHEN s.y IS NULL THEN 1 ELSE u.a END FROM u)
-
-17.11, DEFAULT settings, `texteq` revoked: `permission denied for function texteq`; the plan holds
-`Memoize`, `Cache Key: tv.i, tv.tx`. The record here lacks `texteq` and the statement passes. The same
-for UPDATE … FROM, DELETE … USING, INSERT … SELECT, a merged column, and every type asked.
-
-**R2. An outer query's DISTINCT aggregate of two or more arguments, written in a FROM subquery of a
-sublink** (rule i; it predates the card, which claims every function). `for_each_with_subqueries`, which
-`select_equalities` uses, enters a subquery's roots and not its FROM.
-
-    SELECT a, (SELECT q.c FROM (SELECT string_agg(DISTINCT u.d, ',') AS c) q) FROM u GROUP BY a
-
-17.11, default settings: denied `texteq`. The record holds `string_agg` and `int4eq` alone. §5.1 already
-asks for it ("each argument of an aggregate call written with DISTINCT and two or more arguments").
-
-| Set, all of the gate's own | Compared | Missing at C-2v | Missing here | With the trial |
-|---|---|---|---|---|
-| g1: hidden outer columns, FULL and other USING joins, conversions, forms of the grammar in statement, CHECK, generated column and body | 3,742 | 1,270 | 111 (107 R1, 4 R2) | 0 |
-| g2: aimed at R1 and R2; two merged keys; arrays of 16 types | 627 | 435 | 149 (144 R1, 5 R2) | 0 |
-| g3: random, FROM subqueries inside every expression | 3,836 | 553 | 0 | 0 |
-| rw: rows for the repair, default settings only | 15 | 14 | 13 | 0 |
-
-g1 to g3 were asked under the drafter's five planner settings. The trial (`fixpatch.py`, on a scratch
-copy) walks `push_from_entries` in both places; no record loses a function by it. The suite, the cost
-and the stack were NOT run on the trial. Any other form is as good if the counts are.
-
-**R3. Rows,** 17.11's answers first; `set/rw.in` with `out/rw1.def.pg` can serve.
-- R1: below a FROM, one each of WHERE, LIMIT, GROUP BY, VALUES, a second UNION ALL arm and a join's
-  second item; one of them as an UPDATE. R2: in the select list, HAVING and ORDER BY.
-- Four mutants of the present code are wrong and pass both privilege binaries. A row for each; 17.11
-  needs the function in all four:
-  - G-NEGATOR-OF-OP-ALONE (no negator for ANY and ALL): `NOT (tx ~ ANY (ARRAY['a', 'b']))`, `textregexne`.
-  - G-ANY-OF-EQUALITY-ALONE (class 4 for `=` alone): `a >= SOME (SELECT max(CASE WHEN t.b IS NULL …) …)`.
-    The row there is, `a < ANY (… WHERE u.d = 'x' LIMIT 9)`, compares text itself, so `texteq` is in the
-    record without class 4.
-  - G-FROM-FIRST-ITEM (only the first item of a FROM list is entered): `IN (SELECT DISTINCT q.x FROM u,
-    (SELECT CASE WHEN t.b IS NULL THEN 1 ELSE 2 END AS x) q)`.
-  - G-VALUE-SUBQUERY-ROOT-ONLY (a subquery in a subquery of the output): `(SELECT max(u.a) FROM u WHERE
-    u.a = (SELECT CASE WHEN tv.tx IS NULL THEN 1 ELSE 2 END)) AS y`.
+R1, R2 and R3 are repaired, and as a class: one walker now enters subqueries and their FROM. No record of
+8,846 random statements of the gate's own lacks a function that 17.11 checks; at 010ee7b5, 215 did. One
+wrong mutant of the repair is not caught by the tests (F2); the code itself is right there.
+Evidence: `~/.cache/nv3-review/gate-C-2w-r2/` (NOTES.md; `r2.py`, `r4.py`, `kinds.py`, `set/`, `out/`, `log/`).
 
 ## The points asked
 
-1. **Missing:** R1 and R2. Neither the author nor the implementer asked a FROM subquery inside a
-   subquery of an output column (GAPS_FAR's third row stops one step before it), nor an outer query's
-   aggregate in one. Asked here with nothing missing: outer columns below 23 kinds of nesting inside the
-   ANY itself; USING and NATURAL of all kinds with an expression in each copy, two and three joins, two
-   merged keys; DISTINCT, UNION, EXCEPT and WITH TIES below INSERT's and a set operation's conversion,
-   unknown literals, VALUES; LIMIT and OFFSET conversions; the admitted operator and function forms
-   negated, in a CHECK, a generated column and an SQL body; EXISTS over `NOT (a <> b)` and over OR; joins
-   on LIKE, `~`, `@>`, `?`, `^@`.
-2. **Recorded and not needed, added by the card:** 240 of g1's 3,742 and 34 of g2's 627: class 4 (most of
-   them FULL joins' merged columns, or an output below an outer join) and negators of expressions 17.11
-   does not negate. The card states both kinds and its open point 1 accepts them. An upper bound: "not
-   needed" is under the settings asked. 15 of g1 lose the coerced type's equality, as class 2 says.
-3. **C-2-SPEC-6-F1: closed. C-2l-F2: closed. C-2g:** its sweep's work is done by these generators, but it
-   should close with the rework, not before.
-4. **Tests.** GAPS_FAR is right and needed: without it OWN-ITEM-SUBQUERY-UNSEEN survives. Seven of the
-   card's 24 mutants run again on the final tip, all caught by the test named. OWN-MERGED-BY-NUMBER,
-   called equivalent: 120 statements of mine with two merged keys that have the same number in different
-   entries give the same records; no difference found. G-TIES-OUTERMOST-KEYS is equivalent too, as one
-   query has one ORDER BY. The other four survivors are R3's.
-5. **Cost and stack: as claimed.** User CPU, least of 7 interleaved, 11 shapes of my own, base -> tip:
-   2,000 INs 0.233 -> 0.213 s, 14 INs deep over a wide leaf 0.201 -> 0.210, 9,000 reads 0.438 -> 0.460,
-   1,500 TIES keys 0.089 -> 0.085. Stack the same to 8 KiB in release and debug on 7 shapes. Both on the
-   implementer's binaries, whose records for my sets are byte for byte those of my own build of the tip.
-   The host was shared.
-6. **Scope:** six files, all in Touch only. No `unsafe`, `unwrap`, `expect` or panic outside tests.
-   Acceptance, on a fresh clone: 1 to 7 and 9 to 11 pass (12 result lines, 50 passed); 8 passes in 98 s
-   on the second try. The first ended with rc=124, the line's own 300 s limit, on a target directory with
-   no release dependencies and a host at load 74 to 99; the second had what the first had built.
-   Comments: one is not true as it stands, `outer_columns`' "the columns below it count too" (R1).
+1. **The walks.** All read. One is missing from the implementer's table: `own_column`/`exempt_array`
+   (`priv.rs`), which enters a FROM subquery and reads the first arm alone of a set operation. Harmless:
+   it only leaves an array's functions to the closure, which holds them; taking them all out of it changes no
+   function in the gate's four sets asked, only the order (`t_priv_record`). The four "no" rows are right:
+   `subquery_side_equality` decides order alone (0 records changed), the two `for_each_expr` walks have a
+   caller that takes the range table, and `subquery_level` is F1 (point 4).
+2. **Missing records: none.** Two generators, new seeds and shapes: SELECT, INSERT with ON CONFLICT, UPDATE,
+   DELETE, RETURNING, HAVING, set operations, VALUES, joins and USING, 2 to 4 levels deep. 17.11 was asked
+   first, under five planner settings.
 
-NIT: `priv.rs`'s module comment has one line of 120 characters.
+   | Set | Compared | Missing at 010ee7b5 | Missing here |
+   |---|---|---|---|
+   | a1k, b1k: random, seed 777013 | 2,443 | 17 | 0 |
+   | a2k: random, seed 777014 | 2,218 | 15 | 0 |
+   | a3k: random, seed 777015 | 2,214 | 15 | 0 |
+   | c4k: class 4 by force, seed 4711 | 1,224 | 143 | 0 |
+   | d1k: timeouts of a2k, a3k and c4k, on small tables | 747 | 25 | 0 |
+   | Total | 8,846 | 215 | 0 |
 
-**Before C-5:** the rework. The chain C-2x to C-2z on this tip can go on; it takes the repair by a merge.
+   Two statements (a1k 941, a3k 1990) first looked missing, the plan having changed between two questions. A
+   role that holds exactly the recorded functions runs both, under all five settings. 329 statements stayed
+   unanswered by the 15 s limit; they are not counted. The slice refuses LATERAL, WITH and window functions.
+3. **Recorded and not needed** (upper bound: "not needed" is under the settings asked). The rework adds one to 28
+   statements of a2k, 34 of a3k and 737 of c4k. Each function was put to its cause by taking class 4, the
+   negators and rule i's aggregates out in turn: 796 of the 799 are class 4, and 3 are a DISTINCT aggregate in a
+   column no one reads, the divergence ruled on (read: a2k 705, a3k 386 and 669). In one of the 796 (c4k 947)
+   `byteaeq` is recorded by both paths. No other kind from the rework. Of the card as a whole, 62 functions
+   more are neither: every one of those statements holds WITH TIES, and in the nine shortest, read, it stands in an
+   EXISTS or in an output no one reads, whose limit 17.11 drops. The card names the EXISTS form (19 of `en`) but its
+   order that nothing grows "beyond the two kinds" does not: the spec's list should name both forms.
+4. **F1 is harmless.** `var_level` is read of column nodes alone, or by `statement.rs` of merged columns,
+   which hold no subquery; the operand copy in `bind/expr.rs` is not read as a level. Shown too: with
+   `subquery_level` ignoring subqueries, or always 0, all 12 test binaries pass and not one record of a2k, a3k,
+   c4k and d1k changes. The doc comment stays untrue: C-2w-F1.
+5. **Mutants,** 32 switches on one fresh extract, pristine before and after. Round 1's four survivors are
+   caught. The implementer's three "equivalent" ones hold: OWN-MERGED-BY-NUMBER, G-TIES-OUTERMOST-KEYS and
+   R-LEVELS-LATE (here S-LEVELS-LATE) change no record of the four sets; the fourth, R-SIDE-NOT-BELOW (here
+   S-SIDE-SUBQUERIES-UNSEEN), is order only, and changed none either. S-AGGREGATE-FIRST-ARG is equivalent in the
+   slice (`string_agg`'s two arguments have one type), S-READ-NEVER costs time alone. **S-LEVEL-MINIMUM-ALONE
+   is wrong and uncaught:** it changes the functions of 39 statements, and 17.11 needs one lost in 27.
+6. **Cost and stack.** User CPU, least of 3 by turns, 010ee7b5 -> tip: FROMs 16 deep over 6,000 calls 0.348
+   -> 0.373 s; 2,000 FROM items in an output 0.142 -> 0.107; the same in the ANY 0.137 -> 0.099; 400 joined
+   subqueries 0.146 -> 0.117; 1,200 outer aggregates 0.092 -> 0.121; 1,200 UNION ALL arms 0.326 -> 0.354; 800
+   ANYs 0.327 -> 0.360. Doubling the size shows no square. Stack the same on nine shapes, in release. Both
+   on the implementer's release binaries, whose sources are those of the commits. The host was shared, load 60 to 120.
+7. **The chain.** With C-2x (6be0b89e) and C-2y (4b46c3fe) the merge is clean. With C-2z (3ee8a5e4) there are
+   **two conflicts in `priv.rs`**: the import list (take the union, `Rte` included), and C-2z's new `compared_type`
+   beside the deleted `columns_within` (keep `compared_type`, `column_read` and `distinct_arguments`; drop
+   `columns_within`). On all three trees all 12 test binaries pass, the rows of round 1 and of the rework
+   included. With C-2z, a2k and c4k compared again: 3,442, none missing.
+8. **Scope and Acceptance.** The branch over C-2v's 3db795ff touches only files in Touch only; no `unsafe`,
+   `unwrap`, `expect` or panic in the added source. Acceptance on a fresh clone at the
+   tip: lines 1 to 11 pass at the first try (line 2: 12 result lines, 50 passed, 0 not ok; line 3: 3 passed; line
+   4: 1 passed; line 8: 243 s, its release dependencies built in the same run). Line 12 is the gate run below.
 
-**The gate run:** the scaffold's fresh-gate.sh (taken at 9c7dcbe1, the same file at the base below).
-`fresh-gate: base 097efb725054d0f55b31e291cf28854c48e211fc`; last line `GATE EXIT=0`. It is the second
-run: the first was killed by the session's two-hour limit, with no failure and no `GATE EXIT`, and the
-second used its target directory.
+## Follow-ups
 
-**Not run:** the other 17 card mutants on this tip; the 2,467,921 saved statements; parallel plans and
-tables of other sizes; prepared statements with parameters on 17.11; the author's sets again.
+- **C-2w-F1** (the implementer's finding): `subquery_level` (`statement.rs`) misses an outer column that stands
+  in a FROM subquery alone, against its doc. Correct the comment or enter the FROM. Before any code reads the
+  `var_level` of a node that is not a column.
+- **C-2w-F2** (tests only): a row with DISTINCT aggregates of two arguments at two levels and of two types, for
+  S-LEVEL-MINIMUM-ALONE (rule i looks for its aggregates only at the outermost level that has one). a2k 1034 can
+  be cut down: `string_agg(DISTINCT q3.ctext, ',')` in a FROM subquery's HAVING, `string_agg(DISTINCT
+  q5.cbytea, q5.cbytea)` in the HAVING of an ANY's subquery beside it; the mutant loses `texteq`. With the next
+  card that changes `select_equalities`, and before C-5.
+
+NIT: the four rework commits' trailers read `Claude Code`, not the model COMMON asks for.
+
+**Outside the card:** 115 of 6,000 statements of a first draft set, EXCEPT ALL or UNION ALL with an INTERSECT of
+parenthesized queries, get `XX000 no statement 18446744073709551615 in the query string` here. It is older than
+the card (the same 115 on a build from before C-2v) and gone on the merge with C-2z. A refusal, not a gap.
+
+**The gate run:** the scaffold's fresh-gate.sh, taken at c9083254da67f7e534f9905a87cc4b89b7e225ec.
+`fresh-gate: base c9083254da67f7e534f9905a87cc4b89b7e225ec`; last line `GATE EXIT=0`. First run.
+
+**Not run:** the implementer's 51 mutants and his and the author's sets again; the 2,467,921 saved statements;
+parallel plans and tables of other sizes, the small ones of d1k excepted; the stack in debug; release builds
+of the gate's own for the cost.
