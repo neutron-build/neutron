@@ -1,8 +1,9 @@
-//! Overflow chains (S-STORE §6.7; card A-5): the chain an entry names, and
-//! the one walk along its pages. This card reads; the build is card A-5-B's
-//! and the free card A-5-C's. The page body is [`crate::overflow`]'s.
+//! Overflow chains (S-STORE §6.7; cards A-5 and A-5-B): the chain an entry
+//! names, the one walk along its pages, and the build, inside an insert's
+//! gated operation that holds only the entry's leaf. The compare is card
+//! A-5-E's and the free card A-5-C's. The page body is [`crate::overflow`]'s.
 //!
-//! Invariants owned here:
+//! Invariants owned here, the walk's:
 //! - **C1, what a walk holds** (§6.7 "Reading without the leaf latch"; §5.3):
 //!   one pin and its shared latch while it takes one page's payload, and
 //!   nothing between two pages. A read takes no gate and holds nothing else,
@@ -30,15 +31,57 @@
 //! Tests `chain_read_and_check`, `chain_damage_reads`
 //! (`tests/btree_chain.rs`); mutants KIND-UNCHECKED, WILD-LPID-XX000,
 //! FIRST-ZERO, ID-UNCHECKED, FREED-UNCHECKED, PROV-HEAD-READ, READ-MARKS, and
-//! `overflow`'s.
+//! `overflow`'s. C1's own test is `chain_walks_hold_one_page` (card A-5-B);
+//! mutants G1-PREVIOUS-PIN-KEPT, G2-CHECK-WALKS-UNDER-LEAF.
+//!
+//! The build's (card A-5-B; its tests are in `tests/btree_chain_write.rs`
+//! and `tests/btree_chain_harness.rs`):
+//! - **B1, what a build holds** (§6.7 "Building": "The build holds only the
+//!   leaf"): the gate and the leaf's exclusive latch, which its caller has
+//!   held since it placed the cell, and in [`ChainHeld`] at most one chain
+//!   page and the pins of two MapLeafs, that of the page still to be made and
+//!   that of its successor. Test `t_chain_build_shape`; mutants
+//!   CHAIN-BUILD-UNDER-P, PINS-KEPT.
+//! - **B2, no restart** (§5.6 "Restart": "After its first mutation an
+//!   operation never restarts"): every frame the build asks for is asked for
+//!   with [`Hold::mutated`], which waits; a MapLeaf that is not resident is
+//!   read in place, and one that does not exist is made in place, under the
+//!   operation's own gate ([`alloc::pin_mapleaf_in_place`]); and the MapLeaf
+//!   of the page still to be made stays pinned whatever the allocator says of
+//!   it. Tests `t_chain_build_shape`, `chain_build_makes_mapleafs`,
+//!   `chain_waits_for_a_frame`, `chain_two_builds_one_mapleaf`; mutants
+//!   OWN-GATE, MAPLEAF-CREATE-UNCONDITIONAL, CURRENT-MAP-DROPPED.
+//! - **B3, a page is written once, in the operation's epoch** (§6.7
+//!   "Immutability"; §5.6): a page's successor has its LPID before the page
+//!   is made, and the page is born dirty at the gate's epoch, so it has no
+//!   content of an earlier one and needs no epoch copy. Tests
+//!   `chain_build_after_flip_images`, `chain_build_against_flip`; mutant
+//!   BUILD-OLD-EPOCH.
+//! - **B4, the build latches only pages it has just made**, by LPIDs the
+//!   allocator gave. A frame that holds such an LPID's page live is damage
+//!   (§5.4 "The load"), XX001, and no latch is asked for, so the build never
+//!   waits for another thread's tree page. Test `chain_reinsert_is_refused`
+//!   (its last part); mutant BUILD-EXISTS-LATCHED. A
+//!   page that is being loaded is waited for, with no page latch but the
+//!   leaf's. Test `chain_waits_for_a_frame` (its last part); mutant
+//!   BUILD-LOADING-AS-DAMAGE.
+//! - **B5, the mark comes before the release** (§9.2 item 1): every guard and
+//!   pin of the build is in [`Op`] before the next call that can fail, so an
+//!   error finds it there and `fail_stop` marks first. A cell whose first
+//!   LPID is still 0 is therefore met by nobody (§6.7 "Building"). The same
+//!   test; mutant BUILD-RELEASES-FIRST.
+//!
+//! [`ChainHeld`]: super::op::ChainHeld
 
 use nucleus_env::File;
 
-use super::op::internal;
+use super::alloc;
+use super::op::{Op, internal};
 use super::read;
-use crate::buf::{Hold, PageKey, PinOutcome, Pool};
+use super::{Events, fire};
+use crate::buf::{CreateOutcome, Hold, LpidAlloc, PageKey, PinOutcome, Pool};
 use crate::codec;
-use crate::entry;
+use crate::entry::{self, Tag};
 use crate::overflow;
 use crate::page::{self, Kind};
 use crate::poison::Context;
@@ -83,6 +126,70 @@ pub(super) fn of(value: &[u8]) -> Result<Option<ChainRef>, StoreError> {
         )));
     }
     Ok(Some(ChainRef { len, first }))
+}
+
+/// How an insert stores the value it was given (S-STORE §6.7: "An entry whose
+/// value exceeds `V_INLINE` stores a reference"; card A-5-B, ruling 1).
+pub(super) enum Stored<'v> {
+    /// The value is the cell's, as given.
+    Inline(&'v [u8]),
+    /// The value's data goes into a chain.
+    Chained {
+        /// The entry value the leaf's cell takes: tag 4, 5 or 8, the
+        /// provisional header of a tag 8, the data's length, and 0 where the
+        /// chain's first LPID goes.
+        cell: Vec<u8>,
+        /// The data, borrowed from the caller's value.
+        data: &'v [u8],
+    },
+}
+
+impl<'v> Stored<'v> {
+    /// The form `value`, which [`entry::validate_entry`] has admitted, takes
+    /// on a page whose `V_INLINE` is `v_inline`: inline up to it, and past it
+    /// tag 0, 2 or 6 becomes 4, 5 or 8 (§7.3).
+    ///
+    /// # Errors
+    /// `Invalid` for a value past `V_INLINE` whose tag holds no data.
+    pub(super) fn of(value: &'v [u8], v_inline: usize) -> Result<Stored<'v>, StoreError> {
+        if value.len() <= v_inline {
+            return Ok(Stored::Inline(value));
+        }
+        let view = entry::decode_value(value)
+            .map_err(|e| StoreError::Invalid(format!("the entry value does not decode: {e}")))?;
+        let (tag, head) = match view.tag {
+            Tag::Live => (Tag::Chain, 0),
+            Tag::LiveKeyChanged => (Tag::ChainKeyChanged, 0),
+            Tag::ProvLive => (Tag::ProvChain, entry::PROV_HEAD),
+            other => {
+                return Err(StoreError::Invalid(format!(
+                    "a value of {} bytes with tag {} has no data for a chain (S-STORE §7.3)",
+                    value.len(),
+                    other as u8
+                )));
+            }
+        };
+        let (head, data) = view
+            .body
+            .split_at_checked(head)
+            .ok_or_else(|| internal("a provisional value shorter than its header"))?;
+        let len = u64::try_from(data.len()).map_err(|_| internal("a value past u64"))?;
+        let mut body = head.to_vec();
+        body.extend_from_slice(&len.to_le_bytes());
+        body.extend_from_slice(&0u64.to_le_bytes());
+        Ok(Stored::Chained {
+            cell: entry::encode_value(tag, &body)?,
+            data,
+        })
+    }
+
+    /// The bytes the leaf's cell takes.
+    pub(super) fn cell(&self) -> &[u8] {
+        match self {
+            Stored::Inline(value) => value,
+            Stored::Chained { cell, .. } => cell,
+        }
+    }
 }
 
 /// The one walk along a chain (C1–C4): each page of `chain` in order is
@@ -182,4 +289,122 @@ pub(super) fn walk<H: File, P: Primitives>(
     mut visit: impl FnMut(u64) -> Result<(), StoreError>,
 ) -> Result<(), StoreError> {
     follow(pool, chain, &Hold::nothing(), |x, _| visit(x))
+}
+
+/// Build the chain that holds `data` (S-STORE §6.7 "Building"; B1–B5), front
+/// to back, at the gate's epoch `e`, and answer its first LPID. The operation
+/// holds only its leaf and is past its first mutation.
+///
+/// # Errors
+/// What the pool raises, and [`StoreError::Corrupt`] (XX001) for a frame that
+/// holds a live page under an LPID the allocator gave. The caller's operation
+/// ends with it (§9.2).
+pub(super) fn build<H: File, P: Primitives>(
+    op: &mut Op<'_, H, P>,
+    events: Events<'_>,
+    e: u32,
+    data: &[u8],
+) -> Result<u64, StoreError> {
+    let pool = op.pool;
+    let fanout = pool.cmap()?.fanout();
+    let size = usize::try_from(pool.page_size()).map_err(|_| internal("a page size past usize"))?;
+    let len = u64::try_from(data.len()).map_err(|_| internal("a value past u64"))?;
+    let n = overflow::pages(len, size)?;
+    let first = allocate(op, None)?;
+    let mut x = first;
+    for index in 0..n {
+        let next = if index.saturating_add(1) < n {
+            allocate(op, Some(x / fanout))?
+        } else {
+            0
+        };
+        make(op, x, e)?;
+        let page = op
+            .chain
+            .made
+            .as_mut()
+            .ok_or_else(|| internal("the build made no page"))?;
+        overflow::write(page, data, index, next)?;
+        op.chain.made = None;
+        x = next;
+    }
+    op.chain.maps.clear();
+    fire!(events, ChainBuilt { first, pages: n });
+    Ok(first)
+}
+
+/// Take one LPID, its MapLeaf pinned in `op.chain.maps` (§5.6 "Restart": an
+/// allocation "made after the operation's first mutation" pins a MapLeaf in
+/// place and looks again). `current` is the MapLeaf of the page still to be
+/// made: its LPIDs go first, and its pin stays even when the allocator finds
+/// it with no free LPID left. The pin of any other such MapLeaf goes before
+/// another is pinned.
+fn allocate<H: File, P: Primitives>(
+    op: &mut Op<'_, H, P>,
+    current: Option<u64>,
+) -> Result<u64, StoreError> {
+    let pool = op.pool;
+    let fanout = pool.cmap()?.fanout();
+    let mut held: Vec<u64> = current.into_iter().collect();
+    loop {
+        match pool.alloc_lpids(1, &held, op.gate()?)? {
+            LpidAlloc::Taken { lpids, pins } => {
+                // The LPID is taken, and the pins are the operation's before
+                // anything can fail (B5). It is one LPID, so its MapLeaf is
+                // every pin's.
+                op.mutated = true;
+                let x = lpids.first().copied();
+                let leaf = x.unwrap_or_default() / fanout;
+                op.chain
+                    .maps
+                    .extend(pins.into_iter().map(|pin| (leaf, pin)));
+                return x.ok_or_else(|| {
+                    internal("the LPID allocator answered Taken with no LPID (S-STORE §4.2)")
+                });
+            }
+            LpidAlloc::Restart(r) => {
+                held.retain(|leaf| !r.emptied.contains(leaf));
+                op.chain
+                    .maps
+                    .retain(|(leaf, _)| Some(*leaf) == current || held.contains(leaf));
+                for leaf in r.leaves {
+                    let pin = alloc::pin_mapleaf_in_place(pool, leaf, op.gate()?)?;
+                    op.chain.maps.push((leaf, pin));
+                    held.push(leaf);
+                }
+            }
+        }
+    }
+}
+
+/// Make LPID `x`'s Overflow page, born dirty at `e` and latched, into
+/// `op.chain.made` (§5.4 "The load"; B3, B4).
+fn make<H: File, P: Primitives>(op: &mut Op<'_, H, P>, x: u64, e: u32) -> Result<(), StoreError> {
+    let pool = op.pool;
+    let key = PageKey::Lpid(x);
+    loop {
+        let res = pool.reserve_with(&Hold::mutated(op.gate()?))?;
+        match pool.create(res, key, Kind::Overflow, e)? {
+            CreateOutcome::Created(page) => {
+                op.chain.made = Some(page);
+                return Ok(());
+            }
+            // A frame holds an allocated LPID's page live: damage, met
+            // without a request for that page's latch (B4).
+            CreateOutcome::Exists(pin, res) => {
+                op.alloc_pins.push(pin);
+                op.reserved.push(res);
+                return Err(StoreError::Corrupt(format!(
+                    "a frame holds LPID {x}'s page live where the allocator called the LPID free \
+                     (S-STORE §5.4, §9.2)"
+                )));
+            }
+            // Being loaded: wait for that load with no page latch but the
+            // leaf's, no map latch and no frame of its own, then look again.
+            CreateOutcome::Loading(res) => {
+                drop(res);
+                pool.wait_settled(key)?;
+            }
+        }
+    }
 }

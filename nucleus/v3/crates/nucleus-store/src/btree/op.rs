@@ -18,7 +18,10 @@
 //!   `insert_marks_before_releasing_a_damaged_child` (the same, with
 //!   `write.rs`'s W4), `insert_refuses_a_cell_naming_lpid_zero` (the same);
 //!   mutants POISON-AFTER-RELEASE, RESTART-GATE-BEFORE-PATH,
-//!   W4-SAFE-ON-A-LOCAL.
+//!   W4-SAFE-ON-A-LOCAL. A chain's build keeps its page and its MapLeaf pins
+//!   here too ([`ChainHeld`], card A-5-B), between the pages the split made
+//!   and the path: test `chain_reinsert_is_refused`; mutant
+//!   BUILD-RELEASES-FIRST.
 //! - **A restart only before the first mutation** (§5.6 "Restart": "An
 //!   operation restarts only before its first mutation; an LPID allocation
 //!   counts as one"; "After its first mutation an operation never restarts and
@@ -195,15 +198,34 @@ pub(super) fn internal(what: &str) -> StoreError {
     StoreError::Internal(what.to_string())
 }
 
+/// What a chain's build holds (S-STORE §6.7 "Building"; card A-5-B), in
+/// release order: at most one chain page, then the pins of the MapLeafs its
+/// LPIDs lie under.
+pub(crate) struct ChainHeld<'o, H: File, P: Primitives> {
+    /// The page the build is writing.
+    pub(super) made: Option<CreatedPage<'o, H, P>>,
+    /// The MapLeafs pinned, by index.
+    pub(super) maps: Vec<(u64, Pin<'o, H, P>)>,
+}
+
+impl<H: File, P: Primitives> ChainHeld<'_, H, P> {
+    /// Release everything, in the fields' order.
+    fn release(&mut self) {
+        self.made = None;
+        self.maps.clear();
+    }
+}
+
 /// What one gated operation of the tree holds (card A-4a-B, Work 4; card
 /// A-4a-C, Work 2), its fields in release order: the page `create` made (its
-/// exclusive latch, then its pin), the pages the writer made, the latched
-/// path, top-down, the restart's cold pin, the MapLeaf pins of the pages the
-/// writer will dirty, the MapLeaf pins the arm keeps from its restarts, the
-/// MapLeaf pins the allocation took, the reserved frames, and the gate; then
-/// what it has done. A struct's fields drop in declaration order, so dropping
-/// an `Op`, or giving it to [`Pool::fail_stop`], releases every latch before
-/// its pin, every pin before the reserved frames, and the gate last.
+/// exclusive latch, then its pin), the pages the writer made, what a chain's
+/// build holds (card A-5-B), the latched path, top-down, the restart's cold
+/// pin, the MapLeaf pins of the pages the writer will dirty, the MapLeaf pins
+/// the arm keeps from its restarts, the MapLeaf pins the allocation took, the
+/// reserved frames, and the gate; then what it has done. A struct's fields
+/// drop in declaration order, so dropping an `Op`, or giving it to
+/// [`Pool::fail_stop`], releases every latch before its pin, every pin before
+/// the reserved frames, and the gate last.
 pub(crate) struct Op<'o, H: File, P: Primitives> {
     /// The pool the operation runs on.
     pub(crate) pool: &'o Pool<H, P>,
@@ -213,6 +235,8 @@ pub(crate) struct Op<'o, H: File, P: Primitives> {
     /// The pages the writer's split made, in the order their LPIDs were
     /// taken (card A-4a-C): each its exclusive latch, then its pin.
     pub(super) new_pages: Vec<CreatedPage<'o, H, P>>,
+    /// What a chain's build holds (S-STORE §6.7; card A-5-B).
+    pub(super) chain: ChainHeld<'o, H, P>,
     /// The writer's latched path, top-down; its last page is the leaf.
     pub(super) path: Vec<Held<'o, H, P>>,
     /// The page a restart pinned cold, kept until the retry's descent
@@ -249,6 +273,10 @@ impl<'o, H: File, P: Primitives> Op<'o, H, P> {
             pool,
             created: None,
             new_pages: Vec::new(),
+            chain: ChainHeld {
+                made: None,
+                maps: Vec::new(),
+            },
             path: Vec::new(),
             cold: None,
             dirty_pins: Vec::new(),
@@ -362,6 +390,7 @@ impl<'o, H: File, P: Primitives> Op<'o, H, P> {
     fn finish(mut self, events: Events<'_>) {
         self.created = None;
         self.new_pages.clear();
+        self.chain.release();
         self.path.clear();
         self.cold = None;
         self.dirty_pins.clear();
