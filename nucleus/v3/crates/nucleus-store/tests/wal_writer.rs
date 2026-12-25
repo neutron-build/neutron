@@ -402,3 +402,162 @@ fn wal_open_chunk_set() {
     w.commit(m.end, CommitMode::On).unwrap();
     assert_eq!(stream(&e), (m.end, vec![101, 141]));
 }
+
+/// A segment's making fails inside a sync of an earlier boot's bytes in it.
+/// The sync's own `sync_data` then succeeds, perhaps over what the making's
+/// `sync_all` lost: it witnesses nothing, and `durable_end` stays.
+#[test]
+fn wal_sync_ends_after_failed_making() {
+    let file = seg_name(0);
+    for (op, path, panics) in [
+        ("sync_all", file.as_str(), false),
+        ("sync_dir", "wal", false),
+        ("sync_all", file.as_str(), true),
+    ] {
+        let e = env();
+        let w = writer(&e, FRESH, u64::MAX);
+        let a = put_commit(&w, 1, 200);
+        w.commit(a.end, CommitMode::Off).unwrap();
+        drop(w);
+        let at = Resume {
+            append_pos: a.end,
+            prev_lsn: a.lsn,
+            prev_crc: a.crc,
+            durable_end: 0,
+        };
+        let w = writer(&e, at, u64::MAX);
+        put_commit(&w, 2, 100);
+        if panics {
+            e.during(op, path, 0, || panic!("the test's"));
+        } else {
+            e.arm(Arm::once(op, path, 0, io_error(op, path)));
+        }
+        let w2 = Arc::clone(&w);
+        e.during("sync_data", &file, 0, move || {
+            let r = catch_unwind(AssertUnwindSafe(|| w2.write_ready()));
+            assert!(!matches!(r, Ok(Ok(_))), "the making fails");
+        });
+        let r = w.sync_ready().expect_err("the sync proves nothing");
+        assert_eq!(r.to_string().contains("injected"), !panics, "{r}");
+        assert_eq!(w.frontiers().unwrap(), (a.end, 0), "{op}");
+        assert!(w.commit(a.end, CommitMode::On).is_err());
+        assert_eq!(syncs(&e).len(), 1, "no sync is tried again");
+    }
+}
+
+/// The stop is looked at before each of a flight's writes and each of a
+/// sync's segments, and the first one stays.
+#[test]
+fn wal_stop_between_steps() {
+    // A sync fails inside the write of a hop's SegmentEnd: the record behind
+    // it is not written, nor its segment made.
+    let e = env();
+    let w = writer(&e, FRESH, u64::MAX);
+    for n in 1..=4 {
+        put_commit(&w, n, 200);
+    }
+    w.commit(800, CommitMode::Off).unwrap();
+    assert_eq!(put_commit(&w, 5, 256).lsn, S);
+    e.forget();
+    e.arm(Arm::once(
+        "sync_data",
+        &seg_name(0),
+        0,
+        io_error("sync_data", "first"),
+    ));
+    let w2 = Arc::clone(&w);
+    e.during("write_at", &seg_name(0), 800, move || {
+        assert!(w2.sync_ready().is_err());
+    });
+    let first = w.write_ready().expect_err("stopped").to_string();
+    assert!(first.contains("first"), "{first}");
+    assert_eq!(
+        e.ops(),
+        [("write_at", seg_name(0)), ("sync_data", seg_name(0))]
+    );
+    assert_eq!(w.frontiers().unwrap(), (800, 0));
+
+    // A write fails inside the sync of the first of two segments: the second
+    // is not synced.
+    let e = env();
+    let w = writer(&e, FRESH, u64::MAX);
+    for n in 1..=5 {
+        put_commit(&w, n, 200);
+    }
+    let end = put_commit(&w, 6, 200).end;
+    w.commit(end, CommitMode::Off).unwrap();
+    put_commit(&w, 7, 100);
+    e.forget();
+    e.arm(Arm::once(
+        "write_at",
+        &seg_name(S),
+        0,
+        io_error("write_at", "first"),
+    ));
+    // The sync's own error comes second, and does not replace the stop.
+    let w2 = Arc::clone(&w);
+    e.during("sync_data", &seg_name(0), 0, move || {
+        assert!(w2.write_ready().is_err());
+    });
+    assert!(w.sync_ready().is_err());
+    assert_eq!(syncs(&e), [seg_name(0)]);
+    assert_eq!(w.frontiers().unwrap(), (end, 0));
+
+    // Two errors: the write's comes after the sync's.
+    let e = env();
+    let w = writer(&e, FRESH, u64::MAX);
+    let a = put_commit(&w, 1, 100);
+    w.commit(a.end, CommitMode::Off).unwrap();
+    put_commit(&w, 2, 100);
+    for op in ["sync_data", "write_at"] {
+        e.arm(Arm::once(op, &seg_name(0), 0, io_error(op, op)));
+    }
+    let w2 = Arc::clone(&w);
+    e.during("write_at", &seg_name(0), a.end, move || {
+        assert!(w2.sync_ready().is_err());
+    });
+    let own = w.write_ready().expect_err("its own error").to_string();
+    assert!(own.contains("write_at"), "{own}");
+    let kept = w.commit(0, CommitMode::Off).expect_err("the stop");
+    assert!(kept.to_string().contains("sync_data"), "{kept}");
+}
+
+/// A panic in `next_ts` poisons the commits and gives the room back: chunks
+/// go on in all of the buffer.
+#[test]
+fn wal_next_ts_panics() {
+    let e = env();
+    let w = writer(&e, FRESH, 618);
+    let p = ddl_payload(256, 1);
+    let r = catch_unwind(AssertUnwindSafe(|| {
+        w.append_commit(&commit(1, 1, 1, &p), || panic!("the test's"))
+    }));
+    assert!(r.is_err());
+    let r = w.append_commit(&commit(1, 1, 1, &p), || Ok(200));
+    assert!(matches!(r, Err(StoreError::Poisoned(_))), "{r:?}");
+    assert!(matches!(w.snapshot(), Err(StoreError::Poisoned(_))));
+    let long = || Body::Chunk {
+        seq: 0,
+        ops: vec![Op::Ddl { bytes: &[7; 194] }],
+    };
+    // 256 and 309 bytes are under 618; 309 more, never given back, are not.
+    for n in 1..=2 {
+        assert_eq!(w.append_chunk(&body(n, long())).unwrap().end, n * 256);
+    }
+    assert!(e.log().is_empty(), "no write made room: {:?}", e.log());
+    w.commit(512, CommitMode::On).unwrap();
+}
+
+/// A first `Chunk` that hops is a member from its own LSN, not from its
+/// hop's `SegmentEnd` (§12.6).
+#[test]
+fn wal_first_chunk_hops() {
+    let e = env();
+    let w = writer(&e, FRESH, u64::MAX);
+    for n in 1..=5 {
+        put_commit(&w, n, 180);
+    }
+    let c = w.append_chunk(&chunk(7, 0)).unwrap();
+    assert_eq!((c.lsn, c.segment_end.map(|s| s.0)), (S, Some(900)));
+    assert_eq!(w.snapshot().unwrap().open[&7].first_lsn, S);
+}

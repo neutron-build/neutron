@@ -21,7 +21,7 @@
 //! | `order` | `ts_hi`, the last commit ts (I-WAL-TS-ORDER) | the caller's `next_ts`, and the append critical section inside it |
 //! | `section` | the append position, the chain head, the open-chunk set, the flights | nothing: a leaf |
 //! | `queue`, with `progressed` | the two frontiers, the bytes in flight, the running sync, the stop | nothing; every wait is made under it |
-//! | `handles` | the open segments, which of them this boot made usable, and a creation's failure | one segment's [`ensure_segment`], or one `open` for a sync |
+//! | `handles` | the open segments, which of them this boot made usable, and a making's failure | one segment's [`ensure_segment`], or one `open` for a sync |
 //!
 //! `order` then `section` is the only nesting. A thread waits only in
 //! [`Writer::commit`] and in an append that finds the buffer full, holding
@@ -46,7 +46,8 @@
 //! - **I-WAL-TS-ORDER** (§12.4). A `Commit` or a `CommitMarker` draws its ts
 //!   and its position in one hold of `order`, and a ts not above the last
 //!   one is refused; [`Writer::append_commit`] is the only way to append
-//!   either (mutant TS-AFTER-APPEND).
+//!   either (mutant TS-AFTER-APPEND). The one exception is `append_as_is`,
+//!   the serial driver's, which takes a record at the ts it carries.
 //! - **The frontiers cover a contiguous prefix** (§12.4 "The two
 //!   frontiers"). Flights are contiguous in LSN order. `written_end` is the
 //!   end of the longest prefix of them whose writes have all returned; a
@@ -58,7 +59,11 @@
 //!   `[durable_end, written_end)`, whether or not this boot wrote it: after
 //!   recovery `durable_end` starts below `written_end` (I-BOOT-DURABLE). It
 //!   never goes to the append position, which may stand in a segment that
-//!   does not exist yet. One sync runs at a time.
+//!   does not exist yet. One sync runs at a time. A sync that ends after a
+//!   making has failed witnesses nothing: its `sync_data` may have succeeded
+//!   over what the making's `sync_all` lost. So the last thing before
+//!   `durable_end` moves is a look at `handles`, which also waits out a
+//!   making that is running (mutant SYNC-IGNORES-FAILED-MAKING).
 //! - **The write rule** (§12.5). This boot's first write into a segment
 //!   comes after [`ensure_segment`] has returned for it. One that failed is
 //!   never run again, not even by a thread that was waiting for it.
@@ -276,15 +281,16 @@ struct Handles<F> {
     /// The segments [`ensure_segment`] has returned for in this boot: only
     /// these are written to (§12.5).
     ensured: BTreeSet<u64>,
-    /// The error a segment's creation failed with. The creating thread
-    /// releases this lock before it sets the writer's stop, and a thread that
-    /// takes the lock in between must not create the segment again: a second
-    /// `sync_all` may succeed over what the first one lost.
+    /// The error a segment's making failed with. The making thread releases
+    /// this lock before it sets the writer's stop, and a thread that takes
+    /// the lock in between must neither make the segment again nor count a
+    /// sync of its own: a later `sync_all` or `sync_data` may succeed over
+    /// what the failed one lost.
     failed: Option<EnvError>,
 }
 
 impl<F> Handles<F> {
-    /// The failed creation, as an error.
+    /// The failed making, as an error.
     fn check(&self) -> Result<(), StoreError> {
         self.failed
             .as_ref()
@@ -696,11 +702,13 @@ where
     /// `false` when all that is written is durable already or a sync is
     /// running. `durable_end` becomes `written_end` as it was when the sync
     /// started. Like [`Writer::write_ready`] it never waits for another
-    /// thread's write or sync.
+    /// thread's write or sync, only for the environment and for a segment
+    /// that another thread is making usable.
     ///
     /// An error, or a panic of the environment's, stops the writer (§9.2): a
-    /// failed `sync_data` is never tried again. Once the writer has stopped,
-    /// the stop is returned.
+    /// failed `sync_data` is never tried again. So does a segment's making
+    /// that failed before this sync ended: `durable_end` stays. Once the
+    /// writer has stopped, the stop is returned.
     pub fn sync_ready(&self) -> Result<bool, StoreError> {
         let (from, to) = {
             let mut q = self.queue.lock()?;
@@ -725,16 +733,20 @@ where
                 seg = seg.saturating_add(self.seg_size);
             }
             {
-                let mut q = self.queue.lock()?;
-                q.durable = to;
-                q.syncing = false;
-                self.progress(q);
+                // After the last `sync_data`: a making holds this lock from
+                // before its `sync_all` until its failure is kept, so none
+                // that failed before a `sync_data` above ended is missed.
+                let mut h = self.handles.lock()?;
+                h.check()?;
+                // Nothing below `to`'s segment is written or synced again.
+                let keep = segment_first(to, self.seg_size);
+                h.files.retain(|s, _| *s >= keep);
+                h.ensured.retain(|s| *s >= keep);
             }
-            // Nothing below `to`'s segment is written or synced again.
-            let keep = segment_first(to, self.seg_size);
-            let mut h = self.handles.lock()?;
-            h.files.retain(|s, _| *s >= keep);
-            h.ensured.retain(|s| *s >= keep);
+            let mut q = self.queue.lock()?;
+            q.durable = to;
+            q.syncing = false;
+            self.progress(q);
             Ok(())
         })?;
         Ok(true)
@@ -860,10 +872,10 @@ where
     }
 
     /// The handle a sync goes through: a segment an earlier boot wrote, and
-    /// this one has not, is opened for it.
+    /// this one has not, is opened for it. A failed making is not looked for
+    /// here: the look that counts comes after the sync.
     fn syncable(&self, seg: u64) -> Result<Arc<FileOf<D>>, StoreError> {
         let mut h = self.handles.lock()?;
-        h.check()?;
         if let Some(f) = h.files.get(&seg) {
             return Ok(Arc::clone(f));
         }
