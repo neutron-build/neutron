@@ -18,7 +18,6 @@ use sqlparser::ast::{
 
 use crate::bind::coerce::{self, Context, Failure};
 use crate::bind::common::common_type;
-use crate::bind::query::{coerce_set_outputs, set_outputs};
 use crate::bind::resolve::{Resolved, binary_name, resolve_function, resolve_operator, unary_name};
 use crate::bind::{Barrier, Binder, not_supported};
 use crate::catalog::PgType;
@@ -812,13 +811,11 @@ impl Binder<'_> {
     }
 
     /// A subquery operand's one output (of `op ANY|ALL (subquery)` and of `IN
-    /// (subquery)`) coerced, in the implicit context, to the resolved
-    /// operator's right input type, by a cast node over the output expression
-    /// inside the subquery's own query, wherever that one output is written;
-    /// the output's type follows, in the query's outputs and in the subquery's
-    /// (card C-2d, D-3). PG17 `transformSubLink` and `make_row_comparison_op`
-    /// cast the operand the sublink's output type stands for. The operator was
-    /// resolved over the output's type, so the conversion exists: the
+    /// (subquery)`) converted, in the implicit context, to the resolved operator's right
+    /// input type (card C-2d, D-3): beside the subquery, over what it gives, as PG17's
+    /// `make_row_comparison_op` casts the `Param` that stands for the sublink's output. The
+    /// subquery's own steps are over the values as they are written (card C-2z). The
+    /// operator was resolved over the output's type, so the conversion exists: the
     /// construct's failure is unreachable here.
     fn coerce_subquery_output(
         &mut self,
@@ -826,14 +823,10 @@ impl Binder<'_> {
         resolved: &Resolved,
     ) -> Result<(), BindError> {
         let target = PgType::bare(resolved.args[1]);
-        coerce_set_outputs(self, &mut subquery.query.body, 0, &[target], &|_| {
-            Failure::Common(resolved.name.clone())
-        })?;
-        let outputs = set_outputs(&subquery.query.body).to_vec();
-        // The three lists are one: the body's, the query's and the subquery's
-        // (card C-2e, follow-up C-2d-F2).
-        subquery.query.outputs = outputs.clone();
-        subquery.outputs = outputs;
+        let failure = Failure::Common(resolved.name.clone());
+        if let Some(output) = subquery.outputs.first() {
+            subquery.cast = coerce::conversion(self, output.r#type, target, &failure)?;
+        }
         Ok(())
     }
 
@@ -1293,6 +1286,7 @@ impl Binder<'_> {
         self.keep_place(clause);
         let bound = self.bind_query(query)?;
         Ok(Subquery {
+            cast: None,
             outputs: bound.outputs.clone(),
             query: Box::new(bound),
         })

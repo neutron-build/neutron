@@ -4981,6 +4981,63 @@ fn t_priv_gaps() {
     }
 }
 
+/// `t_priv_conversions` (card C-2z): the functions of the conversions that stand beside a
+/// query, over a set operation's sides and an IN subquery's output, are recorded, and each
+/// step compares by the equality of its own common type. 17.11's answers, one function
+/// revoked at a time.
+#[test]
+fn t_priv_conversions() {
+    let c = MemCatalog::new();
+    let union = "SELECT i FROM tv UNION ALL SELECT n FROM tv";
+    let in_list = "SELECT 1 FROM tv WHERE n IN (SELECT i FROM tv)";
+    let nested = "(SELECT i FROM tv UNION SELECT i FROM tv) UNION ALL SELECT n FROM tv";
+    let three = format!("{union} UNION ALL SELECT '1'::float8");
+    for (sql, function, denied) in [
+        (union, "numeric", true),
+        (&three, "numeric", true),
+        (&three, "float8", true),
+        (union, "float8", false),
+        (
+            "SELECT n FROM tv UNION ALL SELECT i FROM tv",
+            "numeric",
+            true,
+        ),
+        (
+            "SELECT i FROM tv UNION ALL SELECT i FROM tv",
+            "numeric",
+            false,
+        ),
+        (in_list, "numeric", true),
+        (in_list, "numeric_eq", true),
+        (in_list, "int4eq", false),
+        (nested, "int4eq", true),
+        (nested, "numeric_eq", false),
+        (
+            "SELECT i FROM tv UNION SELECT n FROM tv",
+            "numeric_eq",
+            true,
+        ),
+        ("SELECT i FROM tv UNION SELECT n FROM tv", "int4eq", false),
+        ("INSERT INTO t (c) SELECT DISTINCT a FROM t", "int8", true),
+        ("INSERT INTO t (c) SELECT a FROM t LIMIT 1", "int8", true),
+    ] {
+        let role = if sql.starts_with("INSERT") {
+            "r8"
+        } else {
+            "r2"
+        };
+        let statement = bind(&c, role, DEFAULT_PATH, sql).unwrap();
+        let mut c = c.clone();
+        assert!(c.revoke_by_name(function) > 0, "no function {function}");
+        let found = check(&statement.privileges, role, &c).map_err(|error| parts(&error).1);
+        let want = match denied {
+            true => Err(format!("permission denied for function {function}")),
+            false => Ok(()),
+        };
+        assert_eq!(found, want, "{sql}: {function}");
+    }
+}
+
 /// A query between parentheses and the query it stands in have the same roots: the record
 /// takes each once (card C-2w). A DISTINCT below eight operands, three pairs of parentheses
 /// each: its equality was asked of the catalog 65,536 times, four times as often a level;

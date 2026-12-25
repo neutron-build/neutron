@@ -35,12 +35,14 @@
 
 use std::collections::{BTreeSet, HashSet};
 
-use crate::catalog::{AccessMethod, Catalog, CatalogId, FuncRef, Object, Privilege};
+use crate::bind::query::set_outputs;
+use crate::catalog::{AccessMethod, Catalog, CatalogId, FuncRef, Object, PgType, Privilege};
 use crate::error::BindError;
 use crate::statement::{
-    Assignment, BoundQuery, BoundSelect, BoundStatement, CastMethod, ConflictAction, Expr,
-    GroupKey, Head, Join, OpHead, OrderKey, Quantifier, Rte, RteKind, SelectRoot, SetExpr,
-    SetOperator, StatementKind, UsingCopy, for_each_select_root, push_query_roots,
+    Assignment, BoundQuery, BoundSelect, BoundStatement, CastHead, CastMethod, ConflictAction,
+    Expr, GroupKey, Head, Join, OpHead, OrderKey, OutputCast, Quantifier, Rte, RteKind, SelectRoot,
+    SetExpr, SetOp, SetOperator, StatementKind, Subquery, UsingCopy, for_each_select_root,
+    push_query_roots,
 };
 use crate::types;
 
@@ -417,7 +419,7 @@ impl Walk<'_> {
     /// judge a comparison with the enclosing query (D-8); `in_body`, that the
     /// query is written in a body's calls (D-12).
     fn query(&mut self, query: &BoundQuery, side: bool, in_body: bool) {
-        let mut roots: Vec<(&Expr, Place)> = Vec::new();
+        let mut roots: Vec<Root> = Vec::new();
         collect_body_roots(&query.body, side, in_body, &mut roots);
         // The query's own clauses, over its body: of the SELECT's level when
         // the body is that SELECT, else (a set operation, a VALUES list or a
@@ -434,14 +436,48 @@ impl Walk<'_> {
                 continue;
             };
             let level = select.or_else(|| output_ref_level(expr));
-            roots.push((expr, Place { level, ..over }));
+            roots.push(Root::Expr(expr, Place { level, ..over }));
         }
         for expr in query.limit.iter().chain(query.offset.iter()) {
             let level = select.or_else(|| output_ref_level(expr));
-            roots.push((expr, Place { level, ..over }));
+            roots.push(Root::Expr(expr, Place { level, ..over }));
         }
-        for (root, place) in roots {
-            self.tree(root, place);
+        for root in roots {
+            match root {
+                Root::Expr(expr, place) => self.tree(expr, place),
+                Root::Cast(cast, source) => self.output_cast(cast, source),
+            }
+        }
+    }
+
+    /// The conversion of a query's output column of type `source`, held beside the query: the
+    /// functions a cast node over it has, in [`Walk::node`]'s order (card C-2z).
+    fn output_cast(&mut self, cast: &OutputCast, source: u32) {
+        self.io_functions(&cast.cast, source, cast.ty.oid);
+        if let Some(function) = &cast.cast.function {
+            self.push(function.clone());
+            self.body_calls(function.id);
+        }
+    }
+
+    /// Q-2 (D-13): a conversion by I/O records the source type's output function, then the
+    /// target type's input function; between two array types, the element types' functions.
+    fn io_functions(&mut self, cast: &CastHead, source: u32, target: u32) {
+        let pair = match &cast.method {
+            CastMethod::Io => Some((source, target)),
+            CastMethod::ArrayElement(inner) if **inner == CastMethod::Io => Some((
+                types::array_element(source).unwrap_or_default(),
+                types::array_element(target).unwrap_or_default(),
+            )),
+            _ => None,
+        };
+        if let Some((source, target)) = pair {
+            if let Some(output) = self.catalog.type_of(source).and_then(|t| t.output) {
+                self.push(output);
+            }
+            if let Some(input) = self.catalog.type_of(target).and_then(|t| t.input) {
+                self.push(input);
+            }
         }
     }
 
@@ -453,8 +489,11 @@ impl Walk<'_> {
         let mut stack = vec![(root, place)];
         while let Some((node, place)) = stack.pop() {
             let children = self.node(node, place);
-            // The node's subqueries, right after it.
+            // The node's subqueries, right after it, each after the conversion of its output.
             for subquery in &node.subqueries {
+                if let (Some(cast), Some(output)) = (&subquery.cast, subquery.outputs.first()) {
+                    self.output_cast(cast, output.r#type.oid);
+                }
                 self.query(&subquery.query, subquery_side(node), place.in_body);
             }
             for arg in node.args.iter().rev() {
@@ -478,26 +517,8 @@ impl Walk<'_> {
         if let Some(function) = &length {
             self.push(function.clone());
         }
-        // Q-2 (D-13): a conversion by I/O records the source type's output
-        // function, then the target type's input function; between two array
-        // types, the element types' functions.
         if let Head::Cast(cast) = &node.head {
-            let pair = match &cast.method {
-                CastMethod::Io => Some((node.args[0].ty.oid, node.ty.oid)),
-                CastMethod::ArrayElement(inner) if **inner == CastMethod::Io => Some((
-                    types::array_element(node.args[0].ty.oid).unwrap_or_default(),
-                    types::array_element(node.ty.oid).unwrap_or_default(),
-                )),
-                _ => None,
-            };
-            if let Some((source, target)) = pair {
-                if let Some(output) = self.catalog.type_of(source).and_then(|t| t.output) {
-                    self.push(output);
-                }
-                if let Some(input) = self.catalog.type_of(target).and_then(|t| t.input) {
-                    self.push(input);
-                }
-            }
+            self.io_functions(cast, node.args[0].ty.oid, node.ty.oid);
         }
         // Rule g: the function the node calls, but for a length coercion that PG17 folds
         // away. The first node of a run of them answers for the run, which is so read once.
@@ -647,12 +668,8 @@ impl Walk<'_> {
     fn subquery_side_equality(&mut self, node: &Expr, place: Place) {
         match &node.head {
             Head::Quantified { op, .. } if op.operator == "=" => {
-                if let Some(output) = node
-                    .subqueries
-                    .first()
-                    .and_then(|subquery| subquery.outputs.first())
-                {
-                    self.push_equality(output.r#type.oid);
+                if let Some(ty) = node.subqueries.first().and_then(compared_type) {
+                    self.push_equality(ty);
                 }
             }
             _ => {}
@@ -812,9 +829,7 @@ impl Walk<'_> {
                 let mut types_in = vec![node.args[0].ty.oid];
                 match (node.subqueries.first(), node.args.get(1)) {
                     (Some(subquery), _) => {
-                        if let Some(output) = subquery.outputs.first() {
-                            types_in.push(output.r#type.oid);
-                        }
+                        types_in.extend(compared_type(subquery));
                     }
                     (None, Some(array)) => types_in.extend(types::array_element(array.ty.oid)),
                     (None, None) => {}
@@ -945,7 +960,7 @@ impl Walk<'_> {
             SetExpr::Select(select) => self.select_equalities(select, query),
             SetExpr::Values(_) => {}
             SetExpr::Query(query) => self.query_equalities(query),
-            SetExpr::SetOperation { first, rest } => {
+            SetExpr::SetOperation { first, rest, .. } => {
                 self.body_equalities(first, None);
                 for step in rest {
                     self.body_equalities(&step.right, None);
@@ -995,8 +1010,8 @@ impl Walk<'_> {
                 }
             });
         }
-        for r#type in &select.distinct_types {
-            self.push_equality(r#type.oid);
+        for output in select.outputs.iter().filter(|_| select.distinct) {
+            self.push_equality(output.r#type.oid);
         }
     }
 
@@ -1282,12 +1297,19 @@ fn push_from_entries(query: &BoundQuery, entries: &mut Vec<usize>) {
             ),
             SetExpr::Values(_) => {}
             SetExpr::Query(query) => bodies.push(&query.body),
-            SetExpr::SetOperation { first, rest } => {
+            SetExpr::SetOperation { first, rest, .. } => {
                 bodies.push(first);
                 bodies.extend(rest.iter().map(|step| step.right.as_ref()));
             }
         }
     }
+}
+
+/// The type an IN, ANY or ALL compares its subquery's output by: the one the output is
+/// converted to, else its own (card C-2z).
+fn compared_type(subquery: &Subquery) -> Option<u32> {
+    let own = || subquery.outputs.first().map(|output| output.r#type.oid);
+    (subquery.cast.as_ref().map(|cast| cast.ty.oid)).or_else(own)
 }
 
 /// The column a node refers to, when it is a reference: its entry, attribute number and
@@ -1336,16 +1358,31 @@ fn push_select_roots<'a>(select: &'a BoundSelect, roots: &mut Vec<&'a Expr>) {
     for_each_select_root(select, &mut |_, expr| roots.push(expr));
 }
 
-/// A body's expression roots, as [`BoundStatement::for_each_expr`] visits
-/// them, each with its place (rule h). A SELECT's roots are of its level; its
-/// WHERE stands as a qual, and as the top-level WHERE of a side subquery when
-/// `side` is set, as is each arm's of a set operation.
-fn collect_body_roots<'a>(
-    body: &'a SetExpr,
-    side: bool,
-    in_body: bool,
-    roots: &mut Vec<(&'a Expr, Place)>,
+/// What the walk visits of a query: an expression at its place, or the conversion of a
+/// column of a set operation's operand from the type given (card C-2z).
+enum Root<'a> {
+    Expr(&'a Expr, Place),
+    Cast(&'a OutputCast, u32),
+}
+
+/// The conversions of one side of a set operation's step, whose columns are `outputs`.
+fn push_casts<'a>(
+    casts: &'a [Option<OutputCast>],
+    outputs: impl Iterator<Item = &'a PgType>,
+    roots: &mut Vec<Root<'a>>,
 ) {
+    for (cast, source) in casts.iter().zip(outputs) {
+        roots.extend(cast.iter().map(|cast| Root::Cast(cast, source.oid)));
+    }
+}
+
+/// A body's expression roots, as [`BoundStatement::for_each_expr`] visits
+/// them, each with its place (rule h). Of a set operation, the conversions of a side of a
+/// step come before that side's roots, as a cast comes before what it is over, and those
+/// of the result so far before the step's right side (card C-2z). A SELECT's roots are of
+/// its level; its WHERE stands as a qual, and as the top-level WHERE of a side subquery
+/// when `side` is set, as is each arm's of a set operation.
+fn collect_body_roots<'a>(body: &'a SetExpr, side: bool, in_body: bool, roots: &mut Vec<Root<'a>>) {
     match body {
         SetExpr::Select(select) => {
             let place = Place {
@@ -1377,27 +1414,37 @@ fn collect_body_roots<'a>(
                     | SelectRoot::OrderKey
                     | SelectRoot::Using => place,
                 };
-                roots.push((expr, at));
+                roots.push(Root::Expr(expr, at));
             });
         }
         SetExpr::Values(values) => {
             for row in &values.rows {
                 for expr in row {
-                    roots.push((
-                        expr,
-                        Place {
-                            level: output_ref_level(expr),
-                            in_body,
-                            ..Place::default()
-                        },
-                    ));
+                    let level = output_ref_level(expr);
+                    let place = Place {
+                        level,
+                        in_body,
+                        ..Place::default()
+                    };
+                    roots.push(Root::Expr(expr, place));
                 }
             }
         }
         SetExpr::Query(query) => collect_query_roots(query, side, in_body, roots),
-        SetExpr::SetOperation { first, rest } => {
+        SetExpr::SetOperation { first, rest, .. } => {
+            if let Some(step) = rest.first() {
+                let columns = set_outputs(first).iter().map(|output| &output.r#type);
+                push_casts(&step.left_casts, columns, roots);
+            }
             collect_body_roots(first, side, in_body, roots);
+            let mut before: Option<&SetOp> = None;
             for step in rest {
+                if let Some(before) = before {
+                    push_casts(&step.left_casts, before.common_types.iter(), roots);
+                }
+                before = Some(step);
+                let columns = set_outputs(&step.right).iter().map(|output| &output.r#type);
+                push_casts(&step.right_casts, columns, roots);
                 collect_body_roots(&step.right, side, in_body, roots);
             }
         }
@@ -1411,7 +1458,7 @@ fn collect_query_roots<'a>(
     query: &'a BoundQuery,
     side: bool,
     in_body: bool,
-    roots: &mut Vec<(&'a Expr, Place)>,
+    roots: &mut Vec<Root<'a>>,
 ) {
     collect_body_roots(&query.body, side, in_body, roots);
     let over = Place {
@@ -1424,22 +1471,12 @@ fn collect_query_roots<'a>(
         let OrderKey::Expr(expr) = &key.key else {
             continue;
         };
-        roots.push((
-            expr,
-            Place {
-                level: over.level.or_else(|| output_ref_level(expr)),
-                ..over
-            },
-        ));
+        let level = over.level.or_else(|| output_ref_level(expr));
+        roots.push(Root::Expr(expr, Place { level, ..over }));
     }
     for expr in query.limit.iter().chain(query.offset.iter()) {
-        roots.push((
-            expr,
-            Place {
-                level: over.level.or_else(|| output_ref_level(expr)),
-                ..over
-            },
-        ));
+        let level = over.level.or_else(|| output_ref_level(expr));
+        roots.push(Root::Expr(expr, Place { level, ..over }));
     }
 }
 
@@ -1660,7 +1697,7 @@ fn comparison_columns(body: &SetExpr, compared: &mut HashSet<usize>) {
             }
         }
         SetExpr::Query(query) => comparison_columns(&query.body, compared),
-        SetExpr::SetOperation { first, rest } => {
+        SetExpr::SetOperation { first, rest, .. } => {
             comparison_columns(first, compared);
             for step in rest {
                 comparison_columns(&step.right, compared);
@@ -1794,7 +1831,7 @@ fn visit_parenthesized(body: &SetExpr, f: &mut dyn FnMut(&BoundQuery)) {
             visit_parenthesized(&query.body, f);
         }
         SetExpr::Select(_) | SetExpr::Values(_) => {}
-        SetExpr::SetOperation { first, rest } => {
+        SetExpr::SetOperation { first, rest, .. } => {
             visit_parenthesized(first, f);
             for step in rest {
                 visit_parenthesized(&step.right, f);

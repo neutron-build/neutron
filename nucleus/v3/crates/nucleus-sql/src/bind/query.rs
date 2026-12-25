@@ -41,8 +41,8 @@ use crate::error::BindError;
 use crate::statement::{
     BoundQuery, BoundSelect, BoundValues, CastHead, CastMethod, Clause, CoercionContext, Expr,
     FromItem, GroupKey, Head, Join, JoinKind, LockMark, LockMode, NonBlock, Numbered, OrderKey,
-    OutputColumn, RowLock, Rte, RteColumn, RteKind, SelectItem as BoundItem, SetExpr, SetOp,
-    SortKey, UsingColumn, UsingCopy,
+    OutputCast, OutputColumn, RowLock, Rte, RteColumn, RteKind, SelectItem as BoundItem, SetExpr,
+    SetOp, SortKey, UsingColumn, UsingCopy,
 };
 use crate::types;
 
@@ -86,7 +86,7 @@ pub(crate) fn set_outputs(body: &SetExpr) -> &[OutputColumn] {
         SetExpr::Select(select) => &select.outputs,
         SetExpr::Values(values) => &values.outputs,
         SetExpr::Query(query) => &query.outputs,
-        SetExpr::SetOperation { first, .. } => set_outputs(first),
+        SetExpr::SetOperation { outputs, .. } => outputs,
     }
 }
 
@@ -1120,6 +1120,12 @@ impl Binder<'_> {
             return Ok(first);
         }
         steps.reverse();
+        // The outputs of the steps so far: the leftmost operand's names, and no relation's
+        // columns, since a set operation's column is none (PG17 `resorigtbl` 0; card C-2z).
+        let mut outputs = set_outputs(&first).to_vec();
+        for output in &mut outputs {
+            (output.relation, output.attno) = (None, None);
+        }
         let mut rest: Vec<SetOp> = Vec::with_capacity(steps.len());
         for (op, quantifier, right) in steps {
             // Each right operand is checked before it is bound, as the leftmost was.
@@ -1144,41 +1150,68 @@ impl Binder<'_> {
             };
             let mut right = self.bind_set_leaf(right, None)?;
             self.check_operand(&right)?;
-            let left_types: Vec<PgType> = set_outputs(&first).iter().map(|o| o.r#type).collect();
             let right_types: Vec<PgType> = set_outputs(&right).iter().map(|o| o.r#type).collect();
-            if left_types.len() != right_types.len() {
+            if outputs.len() != right_types.len() {
                 return Err(BindError::SetOperationColumnCount(
                     operator_name(op).to_owned(),
                 ));
             }
-            // Column by column, the common type and then every operand's coercion to it, so
+            // Column by column, the common type and then the two sides' conversions to it, so
             // that a column's fault comes before the next one's (PG17
-            // `transformSetOperationTree`; card C-2v).
-            let failure = |_: usize| Failure::Common(operator_name(op).to_owned());
-            let mut common = Vec::with_capacity(left_types.len());
-            for (at, (l, r)) in left_types.iter().zip(right_types.iter()).enumerate() {
-                let ty = common_type(self, &[*l, *r], operator_name(op))?;
-                coerce_set_outputs(self, &mut first, at, &[ty], &failure)?;
-                for step in &mut rest {
-                    coerce_set_outputs(self, &mut step.right, at, &[ty], &failure)?;
-                }
-                coerce_set_outputs(self, &mut right, at, &[ty], &failure)?;
+            // `transformSetOperationTree`; card C-2v). A conversion stands in the step, over
+            // the side's rows, and no operand is looked at again: PG17 does not change a
+            // child's expression either, and its planner converts the child's output
+            // (`generate_setop_tlist`; card C-2z). An output still unknown is an operand's
+            // own constant or parameter, which takes the type where it stands; the result
+            // of a step is typed.
+            let mut common = Vec::with_capacity(outputs.len());
+            let mut left_casts = Vec::with_capacity(outputs.len());
+            let mut right_casts = Vec::with_capacity(outputs.len());
+            for (at, (output, r)) in outputs.iter_mut().zip(right_types).enumerate() {
+                let l = output.r#type;
+                let ty = common_type(self, &[l, r], operator_name(op))?;
+                left_casts.push(self.convert_operand(&mut first, at, l, ty, op)?);
+                right_casts.push(self.convert_operand(&mut right, at, r, ty, op)?);
+                output.r#type = ty;
                 common.push(ty);
             }
             rest.push(SetOp {
                 operator,
                 all,
                 right: Box::new(right),
-                // The step's common type of each output column, which every
-                // operand so far now has (§5.1's equality of a step that is
-                // not UNION ALL; card C-2h, D-3).
-                common_types: common.clone(),
+                // The step's common type of each output column (§5.1's equality of a
+                // step that is not UNION ALL; card C-2h, D-3).
+                common_types: common,
+                left_casts,
+                right_casts,
             });
         }
         Ok(SetExpr::SetOperation {
             first: Box::new(first),
             rest,
+            outputs,
         })
+    }
+
+    /// The conversion of the column `at` of one side of a step, of type `from`, to the
+    /// step's common type (card C-2z). An unknown column is an operand's own item, which
+    /// takes the type in its list; `operand` is read for such a one alone.
+    fn convert_operand(
+        &mut self,
+        operand: &mut SetExpr,
+        at: usize,
+        from: PgType,
+        ty: PgType,
+        op: &SetOperator,
+    ) -> Result<Option<OutputCast>, BindError> {
+        let failure = Failure::Common(operator_name(op).to_owned());
+        if !from.is_unknown() {
+            return coerce::conversion(self, from, ty, &failure);
+        }
+        type_unknown_item(operand, at, &mut |expr| {
+            coerce::coerce(self, expr, ty, Context::Implicit, &failure)
+        })?;
+        Ok(None)
     }
 
     /// The end of an operand of a set operation, a query of its own: the grouping check of
@@ -1435,12 +1468,6 @@ impl Binder<'_> {
             }
             self.resolve_items(&mut select_list, &mut outputs)?;
         }
-        // What DISTINCT compares, kept before the outputs are coerced (card C-2w).
-        let distinct_types = outputs
-            .iter()
-            .filter(|_| distinct)
-            .map(|output| output.r#type)
-            .collect();
         let has_aggregate = self.levels[level].has_aggregate;
         // The joins go into the statement; what a name can reach stays in the level,
         // for the query's OFFSET and LIMIT (card C-2p, D-2).
@@ -1465,7 +1492,6 @@ impl Binder<'_> {
             having,
             select_list,
             distinct,
-            distinct_types,
             level,
             outputs,
             has_aggregate,
@@ -3076,70 +3102,77 @@ impl Item {
     }
 }
 
-/// Coerce a body's output expressions, from the column at `from` on, to the given types, a
-/// set operation's common types. `failure` answers for the output column at an index.
-pub(crate) fn coerce_set_outputs(
-    b: &mut Binder<'_>,
+/// Give the unknown item `at` of a SELECT, through its parentheses, the type and
+/// expression that `typed` makes of it, and each list of outputs its type (§3.3). A VALUES
+/// list's outputs and a set operation's are typed, so neither is met.
+fn type_unknown_item(
     body: &mut SetExpr,
-    from: usize,
-    types_in: &[PgType],
-    failure: &dyn Fn(usize) -> Failure,
+    at: usize,
+    typed: &mut dyn FnMut(Expr) -> Result<Expr, BindError>,
 ) -> Result<(), BindError> {
-    let mut one = |expr: &mut Expr, at: usize, ty: PgType| -> Result<(), BindError> {
-        let moved = std::mem::replace(expr, Expr::placeholder());
-        *expr = coerce::coerce(b, moved, ty, Context::Implicit, &failure(at))?;
-        Ok(())
+    let Some(item) = the_select_mut(body).and_then(|select| select.select_list.get_mut(at)) else {
+        return Ok(());
     };
-    match body {
-        SetExpr::Select(select) => {
-            let items = select.select_list.iter_mut().enumerate().skip(from);
-            for ((at, item), ty) in items.zip(types_in) {
-                one(&mut item.expr, at, *ty)?;
-            }
-            set_output_types(&mut select.outputs, from, types_in);
+    let moved = std::mem::replace(&mut item.expr, Expr::placeholder());
+    item.expr = typed(moved)?;
+    let ty = item.expr.ty;
+    let mut body = body;
+    loop {
+        let (outputs, inner) = match body {
+            SetExpr::Select(select) => (&mut select.outputs, None),
+            SetExpr::Query(query) => (&mut query.outputs, Some(&mut query.body)),
+            SetExpr::Values(_) | SetExpr::SetOperation { .. } => return Ok(()),
+        };
+        if let Some(output) = outputs.get_mut(at) {
+            output.r#type = ty;
         }
-        SetExpr::Values(values) => {
-            for row in &mut values.rows {
-                for ((at, expr), ty) in row.iter_mut().enumerate().skip(from).zip(types_in) {
-                    one(expr, at, *ty)?;
-                }
-            }
-            set_output_types(&mut values.outputs, from, types_in);
-        }
-        SetExpr::Query(query) => {
-            coerce_set_outputs(b, &mut query.body, from, types_in, failure)?;
-            set_output_types(&mut query.outputs, from, types_in);
-        }
-        SetExpr::SetOperation { first, rest } => {
-            coerce_set_outputs(b, first, from, types_in, failure)?;
-            for step in rest {
-                coerce_set_outputs(b, &mut step.right, from, types_in, failure)?;
-            }
-        }
-    }
-    Ok(())
-}
-
-fn set_output_types(outputs: &mut [OutputColumn], from: usize, types_in: &[PgType]) {
-    for (output, ty) in outputs.iter_mut().skip(from).zip(types_in) {
-        output.r#type = *ty;
+        let Some(inner) = inner else {
+            return Ok(());
+        };
+        body = inner;
     }
 }
 
 /// An INSERT's source query coerced to its target columns in the assignment context
-/// (§3.8): 42804 `column "%s" is of type %s but expression is of type %s`. A SELECT,
-/// through its parentheses, takes the coercions in its select list, where an unknown item
-/// takes its column's type (card C-2n, D-5), and a typed NULL of a column with a
-/// typmod its length-coercion node ([`coerce_null_item`]). A set operation or a VALUES
-/// list whose outputs need one is the FROM subquery of a SELECT of the coerced columns, as
-/// PG17's `transformInsertStmt` makes it: its own steps and clauses are over the values
-/// as they are written (card C-2y, D-2). That SELECT is of the innermost level.
+/// (§3.8): 42804 `column "%s" is of type %s but expression is of type %s`. A SELECT with
+/// no clause that reads its outputs (`plain`; [`crate::bind::dml`]), through its parentheses,
+/// takes the coercions in its select list, where an unknown item takes its column's type
+/// (card C-2n, D-5), and a typed NULL of a column with a typmod its length-coercion node
+/// ([`coerce_null_item`]). Any other source whose outputs need one, a set operation, a VALUES
+/// list or a SELECT with DISTINCT, GROUP BY, ORDER BY, LIMIT or OFFSET, is the FROM subquery of
+/// a SELECT of the coerced columns, as PG17's `transformInsertStmt` makes every source: its
+/// own steps and clauses are over the values as they are written, and only the rows it
+/// gives are converted (cards C-2y, D-2, and C-2z). That SELECT is of the innermost level.
 pub(crate) fn coerce_query_to_columns(
     b: &mut Binder<'_>,
     query: &mut BoundQuery,
     targets: &[(PgType, String)],
+    plain: bool,
 ) -> Result<(), BindError> {
-    if the_select(&query.body).is_none() {
+    if !plain {
+        // An unknown output is an item of the SELECT, a constant or a parameter that no
+        // clause reads: it takes its column's type where it stands. The other columns'
+        // assignments, which [`select_from`] makes, are checked between, so that a column's
+        // fault comes before the next one's (PG17 `transformInsertRow`).
+        for (at, (ty, name)) in targets.iter().enumerate() {
+            let Some(output) = query.outputs.get_mut(at) else {
+                break;
+            };
+            if output.r#type.is_unknown() {
+                output.r#type = *ty;
+                type_unknown_item(&mut query.body, at, &mut |expr| {
+                    let mut typed = coerce::to_column(b, expr, *ty, name)?;
+                    if ty.typmod >= 0 {
+                        coerce_null_item(b, &mut typed, *ty);
+                    }
+                    Ok(typed)
+                })?;
+            } else if output.r#type.oid != ty.oid {
+                let (from, level) = (output.r#type, b.level());
+                let read = Expr::column(from, 0, 0, String::new(), Clause::SelectList, level);
+                coerce::to_column(b, read, *ty, name)?;
+            }
+        }
         let same = |(output, (ty, _)): (&OutputColumn, &(PgType, String))| {
             output.r#type.oid == ty.oid && (ty.typmod < 0 || output.r#type.typmod == ty.typmod)
         };
@@ -3173,7 +3206,7 @@ pub(crate) fn coerce_query_to_columns(
                 return Ok(());
             }
             SetExpr::Query(_) => {}
-            // `the_select` found the SELECT.
+            // A plain source is one SELECT.
             SetExpr::Values(_) | SetExpr::SetOperation { .. } => return Ok(()),
         }
         for (output, (ty, _)) in query.outputs.iter_mut().zip(targets) {
@@ -3240,7 +3273,6 @@ fn select_from(
         having: None,
         select_list,
         distinct: false,
-        distinct_types: Vec::new(),
         level,
         outputs: outputs.clone(),
         has_aggregate: false,
@@ -3394,6 +3426,18 @@ fn the_select(body: &SetExpr) -> Option<&BoundSelect> {
         match body {
             SetExpr::Select(select) => return Some(select),
             SetExpr::Query(query) => body = &query.body,
+            SetExpr::Values(_) | SetExpr::SetOperation { .. } => return None,
+        }
+    }
+}
+
+/// [`the_select`], to change.
+fn the_select_mut(body: &mut SetExpr) -> Option<&mut BoundSelect> {
+    let mut body = body;
+    loop {
+        match body {
+            SetExpr::Select(select) => return Some(select),
+            SetExpr::Query(query) => body = &mut query.body,
             SetExpr::Values(_) | SetExpr::SetOperation { .. } => return None,
         }
     }

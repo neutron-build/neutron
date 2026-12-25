@@ -2772,13 +2772,20 @@ fn t_order_reference() {
         ]
     );
     // The type is the one the select list bound: the INSERT's coercion of the
-    // item to `t.c`'s bigint comes after it (17.11 runs the statement:
+    // item to `t.c`'s bigint stands over the ordered query, its FROM subquery
+    // (card C-2z; 17.11 runs the statement:
     // `~/.cache/nv3-review/C-2m-probes/q1.out` @@19).
     let s = bind("INSERT INTO t(c) SELECT i FROM tv ORDER BY 1");
-    assert_eq!(key(&s), OrderKey::SelectItem { item: 0, ty: int4 });
+    let select = one_select(&s);
+    assert_eq!(select.select_list[0].expr.ty, PgType::bare(types::INT8));
+    let nucleus_sql::RteKind::Subquery { query } = &s.range_table[select.from[0].base].kind else {
+        panic!("the source is no FROM subquery")
+    };
+    assert_eq!(query.outputs[0].r#type, int4);
+    assert_eq!(query.order_by.len(), 1);
     assert_eq!(
-        one_select(&s).select_list[0].expr.ty,
-        PgType::bare(types::INT8)
+        query.order_by[0].key,
+        OrderKey::SelectItem { item: 0, ty: int4 }
     );
 }
 
@@ -9006,6 +9013,17 @@ fn typed(expr: &nucleus_sql::Expr) -> String {
     }
 }
 
+/// An operand of a set operation and what its columns are converted to: `=> numeric`, or `=>
+/// _, numeric` for the second of two (card C-2z).
+fn converted(operand: &str, to: &[Option<nucleus_sql::PgType>]) -> String {
+    if to.iter().all(Option::is_none) {
+        return operand.to_owned();
+    }
+    let name = |ty: &Option<_>| ty.map_or_else(|| "_".to_owned(), nucleus_sql::types::format_type);
+    let names: Vec<String> = to.iter().map(name).collect();
+    format!("{operand} => {}", names.join(", "))
+}
+
 /// The tree of a query: its operands and set operations, a subquery in FROM after its SELECT.
 fn tree(statement: &nucleus_sql::BoundStatement, body: &nucleus_sql::SetExpr) -> String {
     use nucleus_sql::{RteKind, SetExpr};
@@ -9031,11 +9049,23 @@ fn tree(statement: &nucleus_sql::BoundStatement, body: &nucleus_sql::SetExpr) ->
             format!("VALUES {}", rows.join(", "))
         }
         SetExpr::Query(query) => tree(statement, &query.body),
-        SetExpr::SetOperation { first, rest } => {
+        SetExpr::SetOperation { first, rest, .. } => {
             rest.iter().fold(tree(statement, first), |left, step| {
                 let operator = format!("{:?}", step.operator).to_uppercase();
                 let all = if step.all { " ALL" } else { "" };
-                format!("({left} {operator}{all} {})", tree(statement, &step.right))
+                let left_to: Vec<_> = step
+                    .left_casts
+                    .iter()
+                    .map(|c| c.as_ref().map(|c| c.ty))
+                    .collect();
+                let right_to: Vec<_> = step
+                    .right_casts
+                    .iter()
+                    .map(|c| c.as_ref().map(|c| c.ty))
+                    .collect();
+                let left = converted(&left, &left_to);
+                let right = converted(&tree(statement, &step.right), &right_to);
+                format!("({left} {operator}{all} {right})")
             })
         }
     }
@@ -9112,7 +9142,7 @@ fn t_set_shapes() {
     for (sql, expected) in [
         (
             "SELECT 1 UNION SELECT 2.5 INTERSECT SELECT NULL",
-            "(numeric('1' integer) UNION ('2.5' numeric INTERSECT NULL numeric))",
+            "('1' integer => numeric UNION ('2.5' numeric INTERSECT NULL numeric))",
         ),
         (
             "SELECT NULL UNION SELECT NULL INTERSECT SELECT 1",
@@ -9148,7 +9178,7 @@ fn t_set_shapes() {
         ),
         (
             "SELECT a FROM t UNION VALUES (1) INTERSECT VALUES (2.5)",
-            "(numeric(a integer) UNION (VALUES (numeric('1' integer)) INTERSECT VALUES ('2.5' numeric)))",
+            "(a integer => numeric UNION (VALUES ('1' integer) => numeric INTERSECT VALUES ('2.5' numeric)))",
         ),
         (
             "SELECT 1 UNION SELECT 2 INTERSECT (SELECT 3 ORDER BY 1 LIMIT 1)",
@@ -9248,7 +9278,7 @@ fn t_insert_source() {
         (
             "INSERT INTO t (a) SELECT 1.5 UNION ALL SELECT 2",
             "",
-            "integer(?column? numeric) FROM ('1.5' numeric UNION ALL numeric('2' integer))",
+            "integer(?column? numeric) FROM ('1.5' numeric UNION ALL '2' integer => numeric)",
         ),
         (
             "INSERT INTO t (b) SELECT 1 UNION SELECT 2",
@@ -9294,7 +9324,7 @@ fn t_insert_source() {
         (
             "INSERT INTO tv (n) SELECT 1 UNION SELECT 2.555",
             "",
-            "numeric(5,2)!(?column? numeric) FROM (numeric('1' integer) UNION '2.555' numeric)",
+            "numeric(5,2)!(?column? numeric) FROM ('1' integer => numeric UNION '2.555' numeric)",
         ),
         (
             "INSERT INTO t (a, b) SELECT 1, 2 UNION SELECT 3, 4",
@@ -9382,6 +9412,131 @@ fn t_insert_source() {
         let sql = format!("INSERT INTO t (c) {source} RETURNING (SELECT max(t.a))");
         let expected = "42803 aggregate functions are not allowed in RETURNING";
         assert_eq!(answer(&c, &sql), expected, "{sql}");
+    }
+}
+
+/// `t_set_conversions` (card C-2z): a set operation compares the values its operands give in
+/// the types they have there. A later step's type converts the result so far, never the
+/// operands of an earlier step; an operand's own DISTINCT, ORDER BY and LIMIT stand below its
+/// conversion. Only an unknown item takes its type where it is written.
+#[test]
+fn t_set_conversions() {
+    let c = MemCatalog::new();
+    for (sql, expected) in [
+        (
+            "(SELECT 9007199254740993 UNION SELECT 9007199254740992) UNION ALL SELECT 1.5::float8",
+            "(('9007199254740993' bigint UNION '9007199254740992' bigint) => double precision \
+             UNION ALL double precision('1.5' numeric))",
+        ),
+        (
+            "SELECT 1.5::float8 UNION ALL (SELECT 9007199254740993 UNION SELECT 9007199254740992)",
+            "(double precision('1.5' numeric) UNION ALL \
+             ('9007199254740993' bigint UNION '9007199254740992' bigint) => double precision)",
+        ),
+        (
+            "SELECT 1 UNION SELECT 2.5 UNION ALL SELECT 1.5::float8",
+            "(('1' integer => numeric UNION '2.5' numeric) => double precision \
+             UNION ALL double precision('1.5' numeric))",
+        ),
+        (
+            "SELECT 1.5::float8 EXCEPT SELECT 2.5 INTERSECT SELECT 1",
+            "(double precision('1.5' numeric) EXCEPT \
+             ('2.5' numeric INTERSECT '1' integer => numeric) => double precision)",
+        ),
+        (
+            "SELECT 1, 'x' UNION SELECT 2.5, 'y' EXCEPT SELECT 3, v FROM tv",
+            "(('1' integer, 'x' text => numeric, _ UNION '2.5' numeric, 'y' text) EXCEPT \
+             '3' integer, v character varying(3) => numeric, text)",
+        ),
+        (
+            "(SELECT DISTINCT a FROM t ORDER BY a LIMIT 1) UNION ALL SELECT 2.5",
+            "(a integer => numeric UNION ALL '2.5' numeric)",
+        ),
+        (
+            "VALUES (1), (2) UNION VALUES (2.5)",
+            "(VALUES ('1' integer), ('2' integer) => numeric UNION VALUES ('2.5' numeric))",
+        ),
+        (
+            "SELECT '3' UNION ALL (SELECT 1 UNION SELECT 2.5)",
+            "('3' numeric UNION ALL ('1' integer => numeric UNION '2.5' numeric))",
+        ),
+        (
+            "SELECT NULL UNION SELECT '1' UNION SELECT 2",
+            "42804 UNION types text and integer cannot be matched",
+        ),
+        // An INSERT's assignment stands over the source's clauses, as over a set operation.
+        ("INSERT INTO t (c) SELECT a FROM t", "bigint(a integer)"),
+        (
+            "INSERT INTO t (c) SELECT DISTINCT a FROM t",
+            "bigint(a integer) FROM a integer",
+        ),
+        (
+            "INSERT INTO t (c) (SELECT DISTINCT a FROM t)",
+            "bigint(a integer) FROM a integer",
+        ),
+        (
+            "INSERT INTO t (c) SELECT a FROM t GROUP BY a",
+            "bigint(a integer) FROM a integer",
+        ),
+        (
+            "INSERT INTO t (c) SELECT a FROM t ORDER BY a",
+            "bigint(a integer) FROM a integer",
+        ),
+        (
+            "INSERT INTO t (a) SELECT c FROM t LIMIT 1",
+            "integer(c bigint) FROM c bigint",
+        ),
+        (
+            "INSERT INTO t (a) SELECT c FROM t OFFSET 1",
+            "integer(c bigint) FROM c bigint",
+        ),
+        (
+            "INSERT INTO t (a) SELECT c FROM t FETCH FIRST 1 ROW ONLY",
+            "integer(c bigint) FROM c bigint",
+        ),
+        ("INSERT INTO t (a) SELECT DISTINCT a FROM t", "a integer"),
+        (
+            "INSERT INTO tv (v) SELECT DISTINCT tx FROM tv",
+            "character varying(3)!(character varying(tx text)) FROM tx text",
+        ),
+        (
+            "INSERT INTO t (a) SELECT DISTINCT '1'",
+            "42804 column \"a\" is of type integer but expression is of type text",
+        ),
+        // The first column's fault: `$1` is text by the sort key, and no bigint either.
+        (
+            "INSERT INTO t (a, c) SELECT $1, $1 ORDER BY 1",
+            "42804 column \"a\" is of type integer but expression is of type text",
+        ),
+    ] {
+        assert_eq!(query_tree(&c, sql), expected, "{sql}");
+    }
+    // An operand's outputs are of the type its unknown item took.
+    let sql = "(SELECT NULL) UNION ALL SELECT 1";
+    let statement = support::bind(&c, "postgres", DEFAULT_PATH, sql).unwrap();
+    let body = &statement.query.as_ref().unwrap().body;
+    let nucleus_sql::SetExpr::SetOperation { first, .. } = body else {
+        panic!("no set operation")
+    };
+    let nucleus_sql::SetExpr::Query(operand) = first.as_ref() else {
+        panic!("no parentheses")
+    };
+    let nucleus_sql::SetExpr::Select(select) = &operand.body else {
+        panic!("no SELECT")
+    };
+    let int4 = nucleus_sql::PgType::bare(nucleus_sql::types::INT4);
+    assert_eq!(operand.outputs[0].r#type, int4);
+    assert_eq!(select.outputs[0].r#type, int4);
+    // A set operation's column is no relation's: RowDescription names no table for it.
+    for (sql, plain) in [
+        ("SELECT a FROM t", true),
+        ("SELECT a FROM t UNION SELECT a FROM t", false),
+        ("(SELECT a FROM t UNION ALL SELECT a FROM t) LIMIT 1", false),
+    ] {
+        let statement = support::bind(&c, "postgres", DEFAULT_PATH, sql).unwrap();
+        let output = &statement.outputs[0];
+        let found = (output.relation.is_some(), output.attno.is_some());
+        assert_eq!(found, (plain, plain), "{sql}");
     }
 }
 

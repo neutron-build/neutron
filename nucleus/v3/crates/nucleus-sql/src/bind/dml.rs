@@ -12,8 +12,8 @@
 //! item keeps its joins, their ON conditions and USING comparisons (§5.1).
 
 use sqlparser::ast::{
-    AssignmentTarget, ConflictTarget, Insert, OnConflictAction, SelectItem, SetExpr as ASetExpr,
-    TableObject, Update, Values,
+    AssignmentTarget, ConflictTarget, GroupByExpr, Insert, OnConflictAction, SelectItem,
+    SetExpr as ASetExpr, TableObject, Update, Values,
 };
 
 use crate::bind::coerce;
@@ -152,8 +152,8 @@ impl Binder<'_> {
                 .ok_or(BindError::NoStatement(usize::MAX))?;
             self.barriers.push((self.level(), Barrier::Subquery));
             // The level of the SELECT that a source of another kind may be put under.
-            let outer = !is_select(source);
-            if outer {
+            let plain = is_plain_select(source);
+            if !plain {
                 self.push_level();
             }
             let bound = self.bind_source_query(source);
@@ -161,8 +161,8 @@ impl Binder<'_> {
             let mut bound = bound?;
             take_targets(&mut target_columns, &columns, listed, bound.outputs.len())?;
             let targets = target_types(&target_columns, &columns);
-            coerce_query_to_columns(&mut self, &mut bound, &targets)?;
-            if outer {
+            coerce_query_to_columns(&mut self, &mut bound, &targets, plain)?;
+            if !plain {
                 self.pop_level();
             }
             query = Some(bound);
@@ -663,10 +663,21 @@ fn plain_values(mut source: &sqlparser::ast::Query) -> Option<&Values> {
     }
 }
 
-/// Whether the query is one SELECT, through its parentheses.
-fn is_select(mut source: &sqlparser::ast::Query) -> bool {
-    while let ASetExpr::Query(inner) = source.body.as_ref() {
-        source = inner;
+/// Whether the query is one SELECT, through its parentheses, with no clause that reads its
+/// outputs or counts its rows: DISTINCT, GROUP BY, ORDER BY, OFFSET, LIMIT or FETCH. Its
+/// items may be converted where they stand; those of another may not (card C-2z).
+fn is_plain_select(mut source: &sqlparser::ast::Query) -> bool {
+    loop {
+        if source.order_by.is_some() || source.limit_clause.is_some() || source.fetch.is_some() {
+            return false;
+        }
+        match source.body.as_ref() {
+            ASetExpr::Query(inner) => source = inner,
+            ASetExpr::Select(select) => {
+                return select.distinct.is_none()
+                    && matches!(&select.group_by, GroupByExpr::Expressions(keys, _) if keys.is_empty());
+            }
+            _ => return false,
+        }
     }
-    matches!(source.body.as_ref(), ASetExpr::Select(_))
 }

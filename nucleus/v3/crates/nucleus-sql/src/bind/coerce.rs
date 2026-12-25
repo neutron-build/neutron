@@ -16,7 +16,9 @@
 use crate::bind::{Binder, not_supported};
 use crate::catalog::{CastContext, FuncRef, PgType};
 use crate::error::BindError;
-use crate::statement::{CastHead, CastMethod, CoercionContext, ElementLength, Expr, Head};
+use crate::statement::{
+    CastHead, CastMethod, CoercionContext, ElementLength, Expr, Head, OutputCast,
+};
 use crate::types;
 
 pub use crate::statement::CoercionContext as Context;
@@ -245,6 +247,34 @@ pub(crate) fn coerce(
             same_type(b, cast, target, ctx)
         }
     }
+}
+
+/// The implicit conversion of an output column of type `from` to the common type or the
+/// operator's input type `to`, held beside the query (card C-2z): `None` where the types
+/// are one. PG17 casts no value already of the type, whatever its typmod, and a target of
+/// another type has none (`select_common_typmod`; an operator's input type has none).
+pub(crate) fn conversion(
+    b: &Binder<'_>,
+    from: PgType,
+    to: PgType,
+    failure: &Failure,
+) -> Result<Option<OutputCast>, BindError> {
+    if from.oid == to.oid {
+        return Ok(None);
+    }
+    let context = Context::Implicit;
+    let Some((method, function)) = method(b, from.oid, to.oid, context) else {
+        return Err(failure.error(from, to));
+    };
+    Ok(Some(OutputCast {
+        ty: PgType::bare(to.oid),
+        cast: CastHead {
+            method,
+            function,
+            length: None,
+            context,
+        },
+    }))
 }
 
 /// §3.4's typmod step for a value already of the target type: another typmod

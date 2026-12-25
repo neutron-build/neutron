@@ -945,7 +945,7 @@ pub(crate) fn body_parts<'a>(
             limits(parts);
             push_from_subqueries(&select.from, range_table, parts);
         }
-        SetExpr::SetOperation { first, rest } => {
+        SetExpr::SetOperation { first, rest, .. } => {
             sort_keys(parts);
             limits(parts);
             parts.push(Part::Body(first));

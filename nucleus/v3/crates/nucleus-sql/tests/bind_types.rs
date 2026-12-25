@@ -758,12 +758,13 @@ fn t_bind_types() {
     }
 
     // A coerced ANY/ALL or `IN` subquery operand (card C-2e, follow-up
-    // C-2d-F2; the C-2d gate's `probe/tip.out`, P3e and A19): the output
-    // takes the operator's type inside the subquery's query, and the three
+    // C-2d-F2; the C-2d gate's `probe/tip.out`, P3e and A19): the three
     // output lists are one: the subquery's, its query's, and the body's own
     // (a SELECT's or a VALUES list's, or through parentheses and a set
-    // operation's first operand). The body's rule names the bare type, as
-    // `numeric` and not `numeric(5,2)`, where no cast is needed.
+    // operation's first operand). They are of the type the query gives, and
+    // the conversion to the operator's right input type stands on the
+    // subquery, over its query's DISTINCT, set operations, ORDER BY and LIMIT,
+    // as PG17's stands over the sublink's `Param` (card C-2z).
     let body_types = |query: &nucleus_sql::BoundQuery| -> Vec<nucleus_sql::PgType> {
         let mut body = &query.body;
         loop {
@@ -779,17 +780,58 @@ fn t_bind_types() {
             }
         }
     };
-    for sql in [
-        "SELECT 1 FROM tv WHERE n = ANY (SELECT i FROM tv)",
-        "SELECT 1 FROM tv WHERE n IN (SELECT i FROM tv)",
-        "SELECT 1 FROM tv WHERE n NOT IN (SELECT i FROM tv)",
-        "SELECT 1 FROM tv WHERE n = ANY (SELECT i FROM tv ORDER BY 1 LIMIT 1)",
-        "SELECT 1 FROM tv WHERE n IN ((SELECT i FROM tv))",
-        "SELECT 1 FROM tv WHERE n IN (SELECT i FROM tv UNION SELECT i FROM tv)",
-        "SELECT 1 FROM tv WHERE n IN (VALUES (1), (2))",
-        "SELECT 1 FROM tv WHERE n > ANY (SELECT i FROM tv GROUP BY i)",
-        "SELECT 1 FROM tv WHERE i = ANY (SELECT n FROM tv)",
-        "SELECT 1 FROM tv WHERE n = ANY (SELECT n FROM tv)",
+    let (int, numeric, to_numeric) = ((23, -1), (1700, (5 << 16 | 2) + 4), Some((1700, -1)));
+    for (sql, own, converted) in [
+        (
+            "SELECT 1 FROM tv WHERE n = ANY (SELECT i FROM tv)",
+            int,
+            to_numeric,
+        ),
+        (
+            "SELECT 1 FROM tv WHERE n IN (SELECT i FROM tv)",
+            int,
+            to_numeric,
+        ),
+        (
+            "SELECT 1 FROM tv WHERE n NOT IN (SELECT i FROM tv)",
+            int,
+            to_numeric,
+        ),
+        (
+            "SELECT 1 FROM tv WHERE n = ANY (SELECT i FROM tv ORDER BY 1 LIMIT 1)",
+            int,
+            to_numeric,
+        ),
+        (
+            "SELECT 1 FROM tv WHERE n IN ((SELECT i FROM tv))",
+            int,
+            to_numeric,
+        ),
+        (
+            "SELECT 1 FROM tv WHERE n IN (SELECT i FROM tv UNION SELECT i FROM tv)",
+            int,
+            to_numeric,
+        ),
+        (
+            "SELECT 1 FROM tv WHERE n IN (VALUES (1), (2))",
+            int,
+            to_numeric,
+        ),
+        (
+            "SELECT 1 FROM tv WHERE n > ANY (SELECT i FROM tv GROUP BY i)",
+            int,
+            to_numeric,
+        ),
+        (
+            "SELECT 1 FROM tv WHERE i = ANY (SELECT n FROM tv)",
+            numeric,
+            None,
+        ),
+        (
+            "SELECT 1 FROM tv WHERE n = ANY (SELECT n FROM tv)",
+            numeric,
+            None,
+        ),
     ] {
         let s = bind(&c, "postgres", DEFAULT_PATH, sql).unwrap();
         let SetExpr::Select(select) = &s.query.as_ref().unwrap().body else {
@@ -826,11 +868,9 @@ fn t_bind_types() {
                 .map(|t| (t.oid, t.typmod))
                 .collect(),
         ];
-        assert_eq!(
-            lists,
-            vec![vec![(1700, -1)]; 3],
-            "{sql}: the three output lists"
-        );
+        assert_eq!(lists, vec![vec![own]; 3], "{sql}: the three output lists");
+        let cast = subquery.cast.as_ref().map(|c| (c.ty.oid, c.ty.typmod));
+        assert_eq!(cast, converted, "{sql}: the conversion of the output");
     }
 
     // The three PREPARE statements: the statement each prepares binds.
