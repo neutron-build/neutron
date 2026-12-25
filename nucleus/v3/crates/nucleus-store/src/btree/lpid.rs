@@ -40,8 +40,10 @@
 //!
 //! A root is asked N1 alone: one that is freed or of another kind is a name
 //! to be read again (§6.8 "Root names").
-//! A page of a chain is asked N1 alone too: a walk holds nothing when it goes
-//! to the next page, and checks that page under its latch (`chain.rs`).
+//! A page of a chain is asked N1 alone too. A walk holds no page of the chain
+//! when it goes to the next, and checks that page under its latch; one that
+//! holds the entry's leaf looks at the kind first, by a rule of its own: the
+//! page must be an Overflow page (`chain.rs`, C5).
 //!
 //! Left open (§5.3 "Left open"):
 //! - A wrong name that leads back to a page the descent has released is

@@ -100,12 +100,19 @@
 //!   the cell was placed. So every restart lies before the chain's first
 //!   page, no inner page is latched while a MapLeaf is read, and no reader
 //!   and no image meets the 0, not even after an error, whose mark precedes
-//!   the latch's release (§9.2). An entry that is there already with its
-//!   chain is refused until card A-5-E compares it, before any mutation.
+//!   the latch's release (§9.2).
 //!   Tests `t_chain_build_shape`, `chain_round_trip`,
 //!   `chain_build_after_splits`, `chain_reinsert_is_refused`; mutants
 //!   CHAIN-BUILD-UNDER-P, PINS-KEPT, PATCH-SKIPPED, PATCH-LEFT-LEAF,
-//!   REINSERT-ADMITTED, LEAF-RELEASED.
+//!   LEAF-RELEASED.
+//! - **An entry that is there with its chain** (§6.7 "Comparing", §9.1; card
+//!   A-5-E): L1 mutates nothing. A cell that differs in its tag, provisional
+//!   header or length is XX001 at once. Otherwise every ancestor is released
+//!   and [`chain::same`] compares the data under the leaf's latch alone.
+//!   Tests `chain_identical_and_different`,
+//!   `chain_compare_stops_at_a_difference`, `t_chain_build_shape`; mutants
+//!   IDENTICAL-UNCOMPARED, IDENTICAL-LEN-ONLY, NO-EARLY-STOP,
+//!   IDENTICAL-UNDER-P.
 //! - **L10, one mutation entry point** (§5.6; card A-7a): a page's first
 //!   mutation in epoch `e` goes through `write_guard` — its epoch-`k`
 //!   content copied into the reserve where §5.6 "When it copies" says so, by
@@ -440,17 +447,16 @@ fn leaf_step<'o, H: File, P: Primitives>(
                 return Ok(Progress::Done(Inserted::Identical));
             }
             let old = chain::of_held(op, named, held)?;
+            // §9.1: for tags 4, 5 and 8 the chain's bytes are compared, not
+            // its LPID, holding only the leaf.
             let refs = held.len().saturating_sub(8);
-            if old.is_some()
-                && args.data.is_some()
-                && held.len() == args.value.len()
-                && held.get(..refs) == args.value.get(..refs)
-            {
-                // §9.1 compares the chain's bytes, not its LPID.
-                return Err(internal(
-                    "insert: the entry is there with an overflow chain, which card A-5-E \
-                     compares (S-STORE §6.7, §9.1)",
-                ));
+            let alike =
+                held.len() == args.value.len() && held.get(..refs) == args.value.get(..refs);
+            if let (Some(old), Some(data), true) = (old, args.data, alike) {
+                release_above_child(op);
+                if chain::same(op, old, data)? {
+                    return Ok(Progress::Done(Inserted::Identical));
+                }
             }
             return Err(StoreError::Corrupt(format!(
                 "page {named:?}: §9.1: the entry key holds a different value (I-ENTRY-UNIQUE)"
