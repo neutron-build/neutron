@@ -73,12 +73,19 @@
 //!   background step": "it releases its latches, pins and the gate and ends
 //!   without the mark"; card A-4b-B-F1): the step's one operation runs
 //!   through `op.rs`'s `Op::run_skipping`, which answers a
-//!   `StoreError::HeightBound` met before any mutation as it is, marks
-//!   nothing and leaves the token as it was; every other error ends through
+//!   `StoreError::HeightBound` met by the step's own descent before any
+//!   mutation as it is, marks nothing and leaves the token as it was; every
+//!   other error, a `HeightBound` of the rule's own among them, ends through
 //!   `Pool::fail_stop`. The job that skips the tree is card B-3's. Tests
 //!   `sweep_step_skips_a_tree_past_the_height_bound`,
 //!   `sweep_step_marks_on_its_rules_error`; mutants HEIGHT-SKIP-POISONS,
-//!   SWEEP-ERRORS-UNMARKED, HEIGHT-SKIP-BY-CLASS.
+//!   SWEEP-ERRORS-UNMARKED, HEIGHT-SKIP-BY-CLASS, HEIGHT-SKIP-ANY-ORIGIN.
+//! - **A step frees no chain** (§10.4 step 3 "Chains first": a chain-bearing
+//!   entry is deleted with its chain in a gated operation of its own; card
+//!   A-5-B, ruling 7): a rule that marks one in `L` or `R` is `Invalid`
+//!   before any mutation, since the removal would strand the chain. Test
+//!   `sweep_refuses_a_chain_mark`; mutants SWEEP-FREES-NO-CHAIN,
+//!   SWEEP-RIGHT-CHAIN.
 //!
 //! # Why the cascade reaches every page, at every height
 //!
@@ -332,6 +339,8 @@ fn leaf_step<'o, H: File, P: Primitives>(
             .inspect_err(|_| rule_failed.set(true))?;
         check_marks(&l, l_past.len(), "L")?;
         check_marks(&r, r_all.len(), "R")?;
+        no_chain(&l, &l_past, "L")?;
+        no_chain(&r, &r_all, "R")?;
         let slots = l
             .iter()
             .map(|&i| {
@@ -837,6 +846,22 @@ fn remove_marks<H: File, P: Primitives>(
     mutate(mutated, events, &mut page.page, e)?;
     for &i in marks.iter().rev() {
         page::leaf_remove(&mut page.page, i).map_err(|err| damaged(named, err))?;
+    }
+    Ok(())
+}
+
+/// A step frees no chain (S-STORE §10.4 "Chains first"; card A-5-B, ruling
+/// 7): `marks`, which [`check_marks`] has passed, name no chain-bearing entry
+/// of `cells`, the list `name`, or the step is `Invalid` before any mutation.
+fn no_chain(marks: &[usize], cells: &[(&[u8], &[u8])], name: &str) -> Result<(), StoreError> {
+    for &i in marks {
+        let value = cells.get(i).map(|(_, value)| *value).unwrap_or_default();
+        if crate::entry::decode_value(value).is_ok_and(|view| view.holds_chain()) {
+            return Err(StoreError::Invalid(format!(
+                "sweep_step: the rule marked {name}[{i}], which holds an overflow chain (S-STORE \
+                 §10.4 step 3)"
+            )));
+        }
     }
     Ok(())
 }

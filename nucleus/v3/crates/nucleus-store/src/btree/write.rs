@@ -86,10 +86,25 @@
 //!   DUP-OVERWRITES, INSERT-ERR-NO-POISON, POISON-AFTER-RELEASE.
 //! - **The write-side check is XX000** (§3.2: "Apply never sees it"; §9.2: an
 //!   error of another class inside a gated operation "is an engine invariant
-//!   violation"; A-2-F3): W1 refuses a key past `K_MAX`, a value past
-//!   `V_INLINE` and an entry [`entry::validate_entry`] refuses, through
-//!   `fail_stop`, before the gate. Tests `tree_size_checks_every_page_size`
+//!   violation"; A-2-F3): W1 refuses a key past `K_MAX` and an entry
+//!   [`entry::validate_entry`] refuses, one whose value names a chain among
+//!   them, through `fail_stop`, before the gate. A value past `V_INLINE` is
+//!   no error: its data goes into a chain (below). Tests `tree_size_checks_every_page_size`
 //!   (G4-TREE-KMAX-PLUS1), `insert_validates_entries` (VALIDATE-OFF).
+//! - **I-LINK-ATOMIC's chain half** (§6.7 "Building"; card A-5-B): a value
+//!   past `V_INLINE` runs L1–L9 with the 17- or 38-byte cell of its
+//!   reference, whose first LPID is 0. Then [`settle_chain`] releases
+//!   everything but the page that holds the cell, builds the chain and writes
+//!   its first LPID into the cell, under the latch and the gate held since
+//!   the cell was placed. So every restart lies before the chain's first
+//!   page, no inner page is latched while a MapLeaf is read, and no reader
+//!   and no image meets the 0, not even after an error, whose mark precedes
+//!   the latch's release (§9.2). An entry that is there already with its
+//!   chain is refused until card A-5-E compares it, before any mutation.
+//!   Tests `t_chain_build_shape`, `chain_round_trip`,
+//!   `chain_build_after_splits`, `chain_reinsert_is_refused`; mutants
+//!   CHAIN-BUILD-UNDER-P, PINS-KEPT, PATCH-SKIPPED, PATCH-LEFT-LEAF,
+//!   REINSERT-ADMITTED, LEAF-RELEASED.
 //! - **L10, one mutation entry point** (§5.6; card A-7a): a page's first
 //!   mutation in epoch `e` goes through `write_guard` — its epoch-`k`
 //!   content copied into the reserve where §5.6 "When it copies" says so, by
@@ -101,6 +116,7 @@
 
 use nucleus_env::File;
 
+use super::chain::{self, Stored};
 use super::op::{Cause, Held, Op, Progress, internal};
 use super::plan::{self, InnerCells, Plan};
 use super::{Events, Inserted, fire};
@@ -117,12 +133,17 @@ struct Args<'a> {
     root: u64,
     /// The entry key.
     key: &'a [u8],
-    /// The entry value.
+    /// The entry value the leaf's cell takes: the caller's, or the reference
+    /// to the chain that takes its data (S-STORE §6.7).
     value: &'a [u8],
     /// The prune's watermark (§10.1, §10.3).
     w: u64,
     /// The test hook's shape: W4 reports every child safe.
     early_release: bool,
+    /// The entry value the caller gave (§9.1 compares it with a held one).
+    given: &'a [u8],
+    /// The data a chain takes (S-STORE §6.7); `None` for an inline value.
+    data: Option<&'a [u8]>,
 }
 
 /// [`BTree::insert`](super::BTree::insert)'s operation (card A-4a-C, Work
@@ -141,13 +162,19 @@ pub(super) fn insert<H: File, P: Primitives>(
     // entry's validity, each an engine invariant violation since "Apply never
     // sees it" (§3.2), raised before the gate is acquired.
     pool.poison().check()?;
-    if let Err(refused) = entry_checks(pool, key, value) {
-        return Err(pool.fail_stop(refused, ()));
-    }
+    let stored = match entry_checks(pool, key, value) {
+        Ok(stored) => stored,
+        Err(refused) => return Err(pool.fail_stop(refused, ())),
+    };
     let args = Args {
         root,
         key,
-        value,
+        value: stored.cell(),
+        given: value,
+        data: match &stored {
+            Stored::Inline(_) => None,
+            Stored::Chained { data, .. } => Some(data),
+        },
         w,
         early_release,
     };
@@ -156,14 +183,15 @@ pub(super) fn insert<H: File, P: Primitives>(
 }
 
 /// W1's checks (card A-4a-C, Work 1; A-2-F3; §3.2, §7.2, §7.3): the entry
-/// key is at most [`page::k_max`] of the pool's page size, the entry value at
-/// most [`page::v_inline`], and [`entry::validate_entry`] admits the entry.
-/// Each refusal is `Invalid` naming the check.
-fn entry_checks<H: File, P: Primitives>(
+/// key is at most [`page::k_max`] of the pool's page size, and
+/// [`entry::validate_entry`] admits the entry. Each refusal is `Invalid`
+/// naming the check. Answers how the value is stored: inline up to
+/// [`page::v_inline`], and with its data in a chain past it (card A-5-B).
+fn entry_checks<'v, H: File, P: Primitives>(
     pool: &Pool<H, P>,
     key: &[u8],
-    value: &[u8],
-) -> Result<(), StoreError> {
+    value: &'v [u8],
+) -> Result<Stored<'v>, StoreError> {
     let page_size = usize::try_from(pool.page_size())
         .map_err(|_| internal("a page size past usize (S-STORE §2.1)"))?;
     let k_max = page::k_max(page_size);
@@ -173,17 +201,12 @@ fn entry_checks<H: File, P: Primitives>(
             key.len()
         )));
     }
-    let v_inline = page::v_inline(page_size);
-    if value.len() > v_inline {
-        return Err(StoreError::Invalid(format!(
-            "insert: the entry value is {} bytes, past V_INLINE {v_inline} (S-STORE §3.2, §7.3)",
-            value.len()
-        )));
-    }
-    entry::validate_entry(key, value).map_err(|e| match e {
-        StoreError::Invalid(what) => StoreError::Invalid(format!("insert: {what}")),
-        other => other,
-    })
+    entry::validate_entry(key, value)
+        .and_then(|()| Stored::of(value, page::v_inline(page_size)))
+        .map_err(|e| match e {
+            StoreError::Invalid(what) => StoreError::Invalid(format!("insert: {what}")),
+            other => other,
+        })
 }
 
 /// One attempt of `insert` (card A-4a-C, Work 3–4): W2, the shared descent
@@ -413,10 +436,23 @@ fn leaf_step<'o, H: File, P: Primitives>(
             .map_err(|err| damaged(named, err))?
         {
             let (_, held) = body.leaf_cell(i).map_err(|err| damaged(named, err))?;
-            if held == args.value {
+            if held == args.given && args.data.is_none() {
                 // Identical: no mutation; `run`'s `finish` releases
                 // everything and fires `GateReleased { mutated: false }`.
                 return Ok(Progress::Done(Inserted::Identical));
+            }
+            let old = chain::of(held).map_err(|err| damaged(named, err))?;
+            let refs = held.len().saturating_sub(8);
+            if old.is_some()
+                && args.data.is_some()
+                && held.len() == args.value.len()
+                && held.get(..refs) == args.value.get(..refs)
+            {
+                // §9.1 compares the chain's bytes, not its LPID.
+                return Err(internal(
+                    "insert: the entry is there with an overflow chain, which card A-5-E \
+                     compares (S-STORE §6.7, §9.1)",
+                ));
             }
             return Err(StoreError::Corrupt(format!(
                 "page {named:?}: §9.1: the entry key holds a different value (I-ENTRY-UNIQUE)"
@@ -529,6 +565,7 @@ fn leaf_step<'o, H: File, P: Primitives>(
 
     // L8–L9: from here no restart; every error fails the operation.
     split(op, events, args, e, &plan, &marks, &lpids)?;
+    settle_chain(op, events, args, e)?;
     // L11: `run`'s `finish` releases every latch, pin and unused frame and
     // fires `GateReleased { mutated: true }`.
     Ok(Progress::Done(Inserted::New))
@@ -691,7 +728,67 @@ fn fit<'o, H: File, P: Primitives>(
     {
         return Err(drift("the leaf refused the cell its copy took"));
     }
+    settle_chain(op, events, args, e)?;
     Ok(Progress::Done(Inserted::New))
+}
+
+/// The end of an insert whose value takes a chain, once its cell is placed
+/// (S-STORE §6.7 "Building"; card A-5-B, ruling 2); nothing for an inline
+/// value. It releases everything but the page that holds the cell: `P` and
+/// the other ancestors, a split's other pages, and the pins and frames of the
+/// reservation. Then it builds the chain and writes its first LPID into the
+/// cell. The cell's latch is not released from the cell's placing to the
+/// operation's end.
+fn settle_chain<H: File, P: Primitives>(
+    op: &mut Op<'_, H, P>,
+    events: Events<'_>,
+    args: &Args<'_>,
+    e: u32,
+) -> Result<(), StoreError> {
+    let Some(data) = args.data else {
+        return Ok(());
+    };
+    // The cell's page: the path's leaf, or a page the split made.
+    let mut at = None;
+    for (j, page) in op.new_pages.iter().enumerate() {
+        if page::header(page)?.kind == PageKind::Leaf && page::leaf_find(page, args.key)?.is_ok() {
+            at = Some(j);
+        }
+    }
+    let lpid = match at {
+        Some(j) => {
+            op.path.clear();
+            op.new_pages.truncate(j.saturating_add(1));
+            op.new_pages.drain(..j);
+            match op.new_pages.first().map(CreatedPage::key) {
+                Some(PageKey::Lpid(x)) => x,
+                _ => return Err(internal("the split's leaf has no LPID")),
+            }
+        }
+        None => {
+            op.new_pages.clear();
+            release_above_child(op);
+            top(op)?.lpid
+        }
+    };
+    op.cold = None;
+    op.dirty_pins.clear();
+    op.held.clear();
+    op.alloc_pins.clear();
+    op.reserved.clear();
+    fire!(events, LeafOnly { leaf: lpid });
+    // Only the event names the page.
+    #[cfg(not(feature = "test-hooks"))]
+    let _ = lpid;
+    let first = chain::build(op, events, e, data)?;
+    let page: &mut [u8] = match (op.new_pages.first_mut(), op.path.last_mut()) {
+        (Some(page), _) => page,
+        (None, Some(leaf)) => &mut leaf.page,
+        (None, None) => return Err(internal("the insert holds no leaf")),
+    };
+    let i = page::leaf_find(page, args.key)?
+        .map_err(|_| internal("the leaf lost the cell the insert placed"))?;
+    page::leaf_patch_tail(page, i, &first.to_le_bytes())
 }
 
 /// The page kind a new page of the plan is created as.

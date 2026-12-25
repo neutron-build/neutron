@@ -1511,23 +1511,23 @@ fn tree_size_checks_every_page_size() {
                 Some(value),
                 "the entry at {ps}"
             );
+            // One byte past `V_INLINE`: taken, its data in a chain (§6.7).
+            let key = entry::entry_key(&user_key(0x41, 8), 5);
+            let data = vec![0x42; v_inline];
+            let out = tree.insert(&key, &live(&data).expect("a value"), 0);
+            assert!(matches!(out, Ok(Inserted::New)), "past V_INLINE at {ps}");
+            let raw = tree.get(&key).expect("a read").expect("the entry");
+            assert_eq!(raw.len(), 17, "tag 4, len, first LPID at {ps}");
+            assert_eq!(tree.read_chain(&raw).expect("the chain"), data, "at {ps}");
             tree.check().expect("the tree checks");
             leak_check(&pool, &[tree]).expect("no leak");
         }
-        let cases: Vec<(&str, Vec<u8>, Vec<u8>, &str)> = vec![
-            (
-                "the key",
-                entry::entry_key(&user_key(0x41, k_max - 9), 5),
-                live(&[0x42]).expect("a value"),
-                "K_MAX",
-            ),
-            (
-                "the value",
-                entry::entry_key(&user_key(0x41, 8), 5),
-                live(&vec![0x42; v_inline]).expect("a value"),
-                "V_INLINE",
-            ),
-        ];
+        let cases: Vec<(&str, Vec<u8>, Vec<u8>, &str)> = vec![(
+            "the key",
+            entry::entry_key(&user_key(0x41, k_max - 9), 5),
+            live(&[0x42]).expect("a value"),
+            "K_MAX",
+        )];
         for (named, key, value, said_check) in cases {
             let (_file, pool) = store(ps, 34, FANOUT, 1).expect("a fresh store");
             let steer = Steer::new();

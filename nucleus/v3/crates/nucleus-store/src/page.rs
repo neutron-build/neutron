@@ -952,6 +952,32 @@ pub fn leaf_cell(buf: &[u8], i: usize) -> Result<(&[u8], &[u8]), StoreError> {
     Body::parse(buf)?.leaf_cell(i)
 }
 
+/// Overwrite the last `tail.len()` bytes of leaf cell `i`'s value, the
+/// cell's length unchanged (S-STORE §6.7 "Building": the insert writes its
+/// chain's first LPID into the cell it has placed; card A-5-B).
+///
+/// # Errors
+/// `Corrupt` for a cell that does not decode; `Invalid` for a value shorter
+/// than `tail`.
+pub fn leaf_patch_tail(buf: &mut [u8], i: usize, tail: &[u8]) -> Result<(), StoreError> {
+    // Only the offset outlives the parsed body: the page is written after it.
+    let end = {
+        let body = Body::parse(buf)?;
+        let (off, len) = body.slot(i)?;
+        let (_, value) = body.leaf_cell(i)?;
+        if value.len() < tail.len() {
+            return Err(StoreError::Invalid(
+                "leaf_patch_tail: the value is shorter than the patch".into(),
+            ));
+        }
+        off + len
+    };
+    buf.get_mut(end - tail.len()..end)
+        .ok_or_else(|| corrupt("cell out of bounds"))?
+        .copy_from_slice(tail);
+    Ok(())
+}
+
 /// [`Body::inner_cell`] on a page parsed here.
 pub fn inner_cell(buf: &[u8], i: usize) -> Result<(PageId, &[u8]), StoreError> {
     Body::parse(buf)?.inner_cell(i)

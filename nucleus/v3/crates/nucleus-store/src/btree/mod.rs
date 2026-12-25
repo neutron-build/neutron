@@ -19,8 +19,9 @@
 //! `tests/btree_prune.rs` (card A-4a-D), `tests/btree_restart.rs`,
 //! `tests/btree_edges.rs`, `tests/btree_race.rs`, `tests/btree_floor.rs`,
 //! `tests/btree_harness.rs`, `tests/btree_delete.rs` (card A-4b),
-//! `tests/btree_space.rs` (card A-4b-B) and `tests/btree_chain.rs` (card
-//! A-5).
+//! `tests/btree_space.rs` (card A-4b-B), `tests/btree_chain.rs` (card A-5),
+//! `tests/btree_chain_write.rs` and `tests/btree_chain_harness.rs` (card
+//! A-5-B).
 //!
 //! - **I-TREE's read side** (§6.1: "Every key below child `i` lies in
 //!   `[sep(i−1), sep(i))`"; "Leaves hold entries with strictly ascending
@@ -186,8 +187,9 @@
 //! - **The write-side check is XX000** (§3.2 "Apply never sees it"; §9.2: an
 //!   error of another class inside a gated operation is an engine invariant
 //!   violation; A-2-F3; open point OP-C4): `insert` refuses a key past
-//!   `K_MAX`, a value past `V_INLINE` and an entry `validate_entry` refuses
-//!   with `Invalid`, through `fail_stop`, before the gate. Tests
+//!   `K_MAX` and an entry `validate_entry` refuses, one whose value names a
+//!   chain among them, with `Invalid`, through `fail_stop`, before the gate; a
+//!   value past `V_INLINE` goes into a chain (card A-5-B). Tests
 //!   `tree_size_checks_every_page_size`, `insert_validates_entries`; mutants
 //!   G4-TREE-KMAX-PLUS1, VALIDATE-OFF.
 //! - **One mutation entry point** (§5.6: a page is marked dirty before its
@@ -335,10 +337,34 @@
 //!   out of its place ends it, and memory grows by the pages read, never by
 //!   the length. [`BTree::check`] and [`BTree::pages`] walk every chain and
 //!   refuse a page reached twice. Tests `overflow_page_bodies`,
-//!   `overflow_page_refusals`, `chain_read_and_check`, `chain_damage_reads`;
-//!   mutants INDEX-UNCHECKED, USED-UNCHECKED, LAST-UNCHECKED, KIND-UNCHECKED,
+//!   `overflow_page_refusals`, `chain_read_and_check`, `chain_damage_reads`,
+//!   `chain_walks_hold_one_page` (card A-5-B); mutants INDEX-UNCHECKED,
+//!   USED-UNCHECKED, LAST-UNCHECKED, KIND-UNCHECKED,
 //!   WILD-LPID-XX000, LENGTH-ZERO, FIRST-ZERO, PAGES-TRUNCATED,
-//!   CHECK-SKIPS-CHAINS, CHECK-NO-DUPLICATE, CHECK-CHAINS-AS-TREE-PAGES.
+//!   CHECK-SKIPS-CHAINS, CHECK-NO-DUPLICATE, CHECK-CHAINS-AS-TREE-PAGES,
+//!   G1-PREVIOUS-PIN-KEPT, G2-CHECK-WALKS-UNDER-LEAF, G5-PAST-END-EMPTY,
+//!   G7-READ-NO-BROADCAST.
+//! - **I-LINK-ATOMIC's chain half: the build** (§5.6: "An LPID becomes mapped
+//!   in the same gated operation that inserts its first reference"; §6.7
+//!   "Building"; card A-5-B, `write.rs`'s `settle_chain` and `chain.rs`'s
+//!   `build`): [`BTree::insert`] takes a value past `V_INLINE`, places the
+//!   cell of its reference with first LPID 0, any split included, releases
+//!   everything but that cell's page, builds the chain front to back and
+//!   writes the first LPID into the cell, in one gated operation and one hold
+//!   of the page's latch. The build restarts nothing: it waits for a frame,
+//!   and reads or makes a MapLeaf in place under the operation's gate
+//!   (`alloc.rs`). An entry that is there with its chain is not compared
+//!   (card A-5-E), and one that has a chain is neither deleted nor swept (card
+//!   A-5-C): each is refused before any mutation, so no chain is stranded.
+//!   Tests `chain_round_trip`, `chain_reinsert_is_refused`,
+//!   `chain_build_makes_mapleafs`, `chain_build_after_flip_images`,
+//!   `chain_build_after_splits`, `t_chain_build_shape`,
+//!   `chain_waits_for_a_frame`, `chain_bearing_removals_are_refused`,
+//!   `sweep_refuses_a_chain_mark`, `chain_two_builds_one_mapleaf`,
+//!   `chain_build_against_flip`; mutants CHAIN-BUILD-UNDER-P,
+//!   BUILD-OLD-EPOCH, PATCH-SKIPPED, PATCH-LEFT-LEAF, INLINE-BOUND, OWN-GATE,
+//!   MAPLEAF-CREATE-UNCONDITIONAL, CURRENT-MAP-DROPPED, PINS-KEPT,
+//!   REINSERT-ADMITTED, DELETE-STRANDS-CHAIN, SWEEP-FREES-NO-CHAIN.
 //! - **Fail-stop** (§9.2; the table below). Tests `read_faults_never_poison`,
 //!   `create_exists_is_damage`, `create_restart_meets_poison`; and, from card
 //!   A-4a-B's rework, `read_broadcasts_after_releasing` (a read's XX000 is
@@ -354,9 +380,9 @@
 //! | Call | Error | Poisons |
 //! |---|---|---|
 //! | any call on a poisoned store | `Stopped(class)`, from the entry check ([`Poison::check`]) before anything | no: it is marked already |
-//! | [`BTree::create`], [`BTree::insert`], from the gate's first acquisition to its end, restarts included; and `insert`'s sizes and validity, before the gate | every error, a lower layer's included: an entry `insert` refuses is XX000, since "Apply never sees it" (§3.2) | yes: [`Pool::fail_stop`] with the whole context, which marks with [`Context::Operation`] before the context is dropped and broadcasts after (an error of a class outside §9.2's five becomes XX000) |
-//! | [`BTree::delete`], and each re-descent it makes after a merging pack (§6.5 "Inner pages") | as [`BTree::insert`]'s operation, before the gate and from its first acquisition to its end | yes, as above |
-//! | [`BTree::sweep_step`], from the gate's first acquisition to its end, restarts included; and a token whose cascade names level 1 or none, before the gate | every error, a lower layer's included; an index the rule's [`Marks`] names past its list, or a list not ascending, is `Invalid` (XX000), as "Apply never sees it" (§3.2) | yes, as above, with one exception: a [`StoreError::HeightBound`] met before the operation's first mutation marks nothing, since the step "has changed nothing: it releases its latches, pins and the gate and ends without the mark" (§9.2 "A tree too tall for a background step"; card A-4b-B-F1) |
+//! | [`BTree::create`], [`BTree::insert`], from the gate's first acquisition to its end, restarts included; and `insert`'s sizes and validity, before the gate | every error, a lower layer's included: an entry `insert` refuses is XX000, since "Apply never sees it" (§3.2), and so is, until card A-5-E, an entry that is there already with its chain; a chain's build adds one error of its own, XX001 for a frame that holds a live page under an LPID the allocator called free, and passes on everything else as the pool raises it (card A-5-B) | yes: [`Pool::fail_stop`] with the whole context, which marks with [`Context::Operation`] before the context is dropped and broadcasts after (an error of a class outside §9.2's five becomes XX000) |
+//! | [`BTree::delete`], and each re-descent it makes after a merging pack (§6.5 "Inner pages") | as [`BTree::insert`]'s operation, before the gate and from its first acquisition to its end; an entry that holds an overflow chain is `Internal` (XX000) until card A-5-C | yes, as above |
+//! | [`BTree::sweep_step`], from the gate's first acquisition to its end, restarts included; and a token whose cascade names level 1 or none, before the gate | every error, a lower layer's included; an index the rule's [`Marks`] names past its list, a list not ascending, or a mark on an entry that holds an overflow chain (§10.4 "Chains first"; card A-5-B), is `Invalid` (XX000), as "Apply never sees it" (§3.2) | yes, as above, with one exception: a [`StoreError::HeightBound`] met by the step's own descent before the operation's first mutation marks nothing, and one that the rule itself answers marks, since the step "has changed nothing: it releases its latches, pins and the gate and ends without the mark" (§9.2 "A tree too tall for a background step"; card A-4b-B-F1) |
 //! | [`BTree::get`], [`BTree::seek_ge`], [`BTree::read_chain`], [`BTree::check`], [`BTree::pages`] | `Corrupt` (XX001), `Env` (58030), [`StoreError::HeightBound`] (53200), and `read_chain`'s `OutOfMemory` (53200) for data memory has no room for | no ("Client reads never poison"; §5.4: "which a client read returns to its caller") |
 //! | the same | an XX000 a lower layer raised, which marked already | the read drops what it holds, then calls [`Pool::broadcast`] (§9.2 item 4: the poisoner releases, **then** broadcasts) |
 //! | [`BTree::read_chain`] of a value that names no chain | `Invalid` (XX000), the caller's mistake and not damage | yes ("wherever it is raised, a client read included"), then the broadcast |
@@ -368,9 +394,10 @@
 //! broadcast (BUF-WAIT-MARK, BUF-BROADCAST). Every error the tree itself makes
 //! inside `create` (`Corrupt` for a creation that finds its LPID live,
 //! `Internal` for a restart after a mutation) and inside `insert` (`Corrupt`
-//! for a re-insert with a different value or a pin that finds a referenced
-//! LPID unmapped, `HeightBound`, and `Internal` for a plan/apply drift or a
-//! restart after a mutation) is raised through `fail_stop` while the context
+//! for a re-insert with a different value, a pin that finds a referenced
+//! LPID unmapped or a creation that finds its LPID live, `HeightBound`, and
+//! `Internal` for a plan/apply drift, a restart after a mutation or a
+//! re-insert of an entry with a chain) is raised through `fail_stop` while the context
 //! is still held. A restart makes no mark (§9.2: "A restart is no failure").
 //! A read raises nothing of its own above XX001 and 53200: an LPID a page
 //! references that a pin finds unmapped is `Corrupt` ("a pin that finds a
@@ -571,8 +598,9 @@ pub trait GcStep {
     ///
     /// What the rule's own checks give; an error ends the step's operation
     /// through [`Pool::fail_stop`] (§9.2), a [`StoreError::HeightBound`] too:
-    /// only the step's own descent ends without the mark. An index past its list, or a list
-    /// that is not ascending, is `Invalid` (XX000) by the step.
+    /// only the step's own descent ends without the mark. An index past its
+    /// list, a list that is not ascending, or a mark on an entry that holds an
+    /// overflow chain (§10.4 "Chains first") is `Invalid` (XX000) by the step.
     ///
     /// [`Pool::fail_stop`]: crate::buf::Pool::fail_stop
     fn marks(&mut self, l: &[(&[u8], &[u8])], r: &[(&[u8], &[u8])]) -> Result<Marks, StoreError>;
@@ -709,6 +737,22 @@ pub enum TreeEvent {
     Freed {
         /// The LPID freed.
         lpid: u64,
+    },
+    /// Before a chain's build (card A-5-B; §6.7 "Building"): the cell that
+    /// will name the chain is placed, its first LPID still 0, and everything
+    /// else is released. The thread holds the gate and `leaf` exclusively.
+    LeafOnly {
+        /// The page that holds the entry's cell.
+        leaf: u64,
+    },
+    /// After a chain's last page was written, before its first LPID goes into
+    /// the cell (card A-5-B). The thread holds as for
+    /// [`TreeEvent::LeafOnly`].
+    ChainBuilt {
+        /// The chain's first page.
+        first: u64,
+        /// The chain's page count.
+        pages: u32,
     },
     /// After a root collapse copied the child's content into the root, under
     /// the root's own LPID, and freed the child (card A-4b, Work 8; §6.3
@@ -969,18 +1013,28 @@ impl<'p, H: File, P: Primitives> BTree<'p, H, P> {
     /// mutation, or splits, the root under its own LPID (§6.3). An entry the
     /// tree already holds with the same value changes nothing.
     ///
+    /// `value` is the logical value, whatever its length. Past `V_INLINE` of
+    /// the pool's page size the tree stores its data in an overflow chain,
+    /// which it builds in the same gated operation, and tag 0, 2 or 6 becomes
+    /// 4, 5 or 8 (§6.7, §7.3; card A-5-B); [`BTree::read_chain`] gives the
+    /// data back. The build holds the leaf's latch and the gate for the
+    /// chain's length.
+    ///
     /// # Errors
     ///
     /// The first error of the operation, a lower layer's included, after
     /// [`Pool::fail_stop`] marked the store with it and released everything
     /// the operation held (§9.2); [`StoreError::Corrupt`] for a tree page
     /// that fails to decode, a referenced LPID a pin finds unmapped, or an
-    /// entry the tree holds with a different value (§9.1);
+    /// entry the tree holds with a different value (§9.1), or a frame that
+    /// holds a live page under an LPID the allocator called free;
     /// [`StoreError::HeightBound`] for a descent or a root split past the
     /// pool's height bound (§5.4); [`StoreError::Invalid`] for an entry key
-    /// past `K_MAX`, an entry value past `V_INLINE` or an entry
-    /// `entry::validate_entry` refuses, each an engine invariant violation
+    /// past `K_MAX` or an entry `entry::validate_entry` refuses, one whose
+    /// value names a chain among them, each an engine invariant violation
     /// since "Apply never sees it" (§3.2), raised before the gate;
+    /// [`StoreError::Internal`], until card A-5-E compares it, for an entry
+    /// the tree already holds with a chain of the same length;
     /// [`StoreError::Stopped`] once a failure was marked.
     pub fn insert(&self, key: &[u8], value: &[u8], w: u64) -> Result<Inserted, StoreError> {
         write::insert(self.pool, self.root, key, value, w, false, self.events())
@@ -1021,8 +1075,9 @@ impl<'p, H: File, P: Primitives> BTree<'p, H, P> {
     /// [`StoreError::HeightBound`] for a descent past the pool's height
     /// bound (§5.4); [`StoreError::Invalid`] for an entry key past `K_MAX`,
     /// an engine invariant violation since "Apply never sees it" (§3.2),
-    /// raised before the gate; [`StoreError::Stopped`] once a failure was
-    /// marked.
+    /// raised before the gate; [`StoreError::Internal`] for an entry that
+    /// holds an overflow chain, which card A-5-C frees (§6.7), raised before
+    /// any mutation; [`StoreError::Stopped`] once a failure was marked.
     pub fn delete(&self, key: &[u8]) -> Result<Deleted, StoreError> {
         delete::delete(self.pool, self.root, key, self.events())
     }
@@ -1055,7 +1110,8 @@ impl<'p, H: File, P: Primitives> BTree<'p, H, P> {
     /// [`StoreError::HeightBound`] (no mark: below) for a descent past the pool's height
     /// bound (§5.4); [`StoreError::Invalid`] (XX000, before the gate) for a
     /// token whose cascade names level 1 or none, and, inside, for
-    /// [`Marks`] with an index past its list or a list not ascending;
+    /// [`Marks`] with an index past its list, a list not ascending or a mark
+    /// on an entry that holds an overflow chain (§10.4 "Chains first");
     /// [`StoreError::Stopped`] once a failure was marked.
     ///
     /// One error marks nothing: [`StoreError::HeightBound`] for a descent

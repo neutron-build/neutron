@@ -9,12 +9,12 @@ mod btree_wb_support;
 mod wb_support;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use btree_support::{Cell, FANOUT, Shape, ek};
 use btree_wb_support::{
-    PS, build, evict_everything, free_lpid, fresh_page, invalid, leak_check, pages_of, pin,
-    rewrite, store_at_floor,
+    PS, build, evict_everything, evict_out, free_lpid, fresh_page, invalid, leak_check, pages_of,
+    pin, rewrite, store_at_floor,
 };
 use nucleus_store::StoreError;
 use nucleus_store::btree::BTree;
@@ -259,6 +259,11 @@ fn overflow_page_refusals() {
         read(&p, most, u32::MAX - 1).unwrap();
         corrupt(read(&p, most, u32::MAX), "past the longest chain");
         corrupt(read(&p, most + 1, u32::MAX - 1), "a longer chain");
+        // One page past a chain whose last page is full: nothing is due.
+        let mut p = vec![0; ps];
+        p[NEXT..INDEX].copy_from_slice(&9u64.to_le_bytes());
+        p[INDEX..USED].copy_from_slice(&2u32.to_le_bytes());
+        corrupt(read(&p, 2 * room as u64, 2), "one page past a full end");
     }
 
     let ps = PS as usize;
@@ -345,8 +350,10 @@ fn chain_read_and_check() {
     assert_eq!(pool.poison().class(), None);
     // A value that names no chain is the caller's mistake, XX000, which
     // poisons wherever it is raised (§9.2 "Engine invariant violations").
+    let told = pool.broadcast_count();
     let e = tree.read_chain(&inline).unwrap_err();
     assert!(matches!(e, StoreError::Invalid(_)), "{e:?}");
+    assert!(pool.broadcast_count() > told, "§9.2 item 4: the mark wakes");
     assert_eq!(pool.poison().class(), Some(Sqlstate::InternalError));
     let e = tree.read_chain(&values[0]).unwrap_err();
     assert!(matches!(e, StoreError::Stopped(_)), "{e:?}");
@@ -374,6 +381,12 @@ fn chain_damage_reads() {
             NEXT,
             lpid(u64::MAX),
         ),
+        page(
+            "page 2 names the first LPID past every map",
+            2,
+            NEXT,
+            lpid(254 << 56),
+        ),
         page("page 2 names a freed page", 2, NEXT, lpid(4)),
         page("page 2 names another tree's leaf", 2, NEXT, lpid(5)),
         page("the last page names page 1", 3, NEXT, lpid(1)),
@@ -387,9 +400,10 @@ fn chain_damage_reads() {
         ("a length of u64::MAX", chain(u64::MAX, 1), None),
         ("a length of 2^40", chain(1 << 40, 1), None),
         ("a first LPID of 0", chain(len, 0), None),
+        ("a first LPID past every map", chain(len, u64::MAX), None),
         ("a first LPID of page 2", chain(len, 2), None),
     ];
-    assert_eq!(rows.len(), 20);
+    assert_eq!(rows.len(), 22);
     for (name, value, damage) in rows {
         let (_file, pool) = chain_of_three(len, &value).unwrap();
         if let Some(damage) = &damage {
@@ -441,4 +455,49 @@ fn chain_damage_reads() {
     assert!(matches!(tree.pages(), Err(StoreError::Corrupt(_))));
     assert!(tree.check().is_err());
     assert_eq!(pool.poison().class(), None);
+}
+
+/// C1 of `chain.rs`: at each page's pin, hot and cold, a read holds nothing
+/// of the page before it, which can leave the pool there; and `check`, at
+/// the first chain page's pin, holds nothing of the leaf.
+#[test]
+fn chain_walks_hold_one_page() {
+    let (_file, pool) = store().unwrap();
+    let pool = Arc::new(pool);
+    let data = bytes(9 * ROOM as usize + 5, 1);
+    let lpids = plant(&pool, &data).unwrap();
+    let value = named(Tag::Chain, data.len() as u64, lpids[0]).unwrap();
+    let root = leaf_of(&pool, std::slice::from_ref(&value)).unwrap();
+    // Evicts what the walk had before each chain page it pins.
+    let watch = |before: Vec<u64>| {
+        let gone = Arc::new(AtomicUsize::new(0));
+        let (hook_pool, sum, lpids) = (Arc::clone(&pool), Arc::clone(&gone), lpids.clone());
+        pool.set_hook(Some(Arc::new(move |point, key, _frame| {
+            let at = lpids.iter().position(|x| key == PageKey::Lpid(*x));
+            if let (HookPoint::Pinned, Some(i)) = (point, at)
+                && let Some(x) = before.get(i)
+                && *x != 0
+                && evict_out(&hook_pool, PageKey::Lpid(*x)).is_ok()
+            {
+                sum.fetch_add(1, Ordering::SeqCst);
+            }
+        })));
+        gone
+    };
+    let tree = BTree::at(&pool, root);
+    for cold in [false, true] {
+        if cold {
+            evict_everything(&pool).unwrap();
+        }
+        let mut before = vec![0];
+        before.extend(&lpids[..9]);
+        let gone = watch(before);
+        assert!(tree.read_chain(&value).unwrap() == data);
+        pool.set_hook(None);
+        assert_eq!(gone.load(Ordering::SeqCst), 9, "cold: {cold}");
+    }
+    let gone = watch(vec![root]);
+    tree.pages().unwrap();
+    pool.set_hook(None);
+    assert_eq!(gone.load(Ordering::SeqCst), 1, "the leaf");
 }

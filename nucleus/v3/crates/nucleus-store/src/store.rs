@@ -26,7 +26,8 @@ pub enum StoreError {
     /// (PLAN-v3 §6.1); `XX001` territory in the future engine.
     #[error("corrupt page: {0}")]
     Corrupt(String),
-    /// A value longer than `V_INLINE` (S-STORE §3.2); overflow chains are card A-5's.
+    /// A value longer than `V_INLINE` (S-STORE §3.2). The tree never answers
+    /// it: it stores such a value's data in an overflow chain (§6.7).
     #[error("value of {0} bytes exceeds V_INLINE (S-STORE §3.2)")]
     ValueTooLarge(usize),
     /// A key longer than `K_MAX` (S-STORE §3.2, I-KEY-SIZE): SQLSTATE 54000.
