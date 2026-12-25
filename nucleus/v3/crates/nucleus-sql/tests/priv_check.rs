@@ -4896,6 +4896,29 @@ const GAPS_FAR: &[(&str, &[&str])] = &[
         "SELECT 1 FROM (SELECT i, (SELECT q.x FROM (SELECT (SELECT r.x FROM (SELECT 1 AS x WHERE tv.tx IS NOT NULL) r) AS x) q) AS y FROM tv) s WHERE i IN (SELECT DISTINCT CASE WHEN s.y IS NULL THEN 1 ELSE u.a END FROM u)",
         &["texteq"],
     ),
+    // The first item of a join in such a FROM; an outer aggregate in a subquery's WHERE.
+    (
+        "SELECT 1 FROM (SELECT i, (SELECT q.x FROM (SELECT 1 AS x WHERE tv.tx IS NOT NULL) q JOIN (SELECT 2 AS z) r ON true) AS y FROM tv) s WHERE i IN (SELECT DISTINCT CASE WHEN s.y IS NULL THEN 1 ELSE u.a END FROM u)",
+        &["texteq"],
+    ),
+    (
+        "SELECT a FROM u GROUP BY a HAVING EXISTS (SELECT 1 FROM tv WHERE length(string_agg(DISTINCT u.d, ',')) > tv.i)",
+        &["texteq"],
+    ),
+    // An output of a query that an ANY around it has read; a second output after one whose
+    // subquery was read, and the other way round.
+    (
+        "SELECT 1 FROM t WHERE a IN (SELECT s.i FROM (SELECT i, CASE WHEN tx IS NULL THEN 1 ELSE 2 END AS y FROM tv) s WHERE s.i IN (SELECT DISTINCT CASE WHEN s.y IS NULL THEN 1 ELSE u.a END FROM u))",
+        &["texteq"],
+    ),
+    (
+        "SELECT 1 FROM (SELECT i, (SELECT max(u.a) FROM u) AS x, CASE WHEN tx IS NULL THEN 1 ELSE 2 END AS y FROM tv) s WHERE i IN (SELECT DISTINCT CASE WHEN s.x IS NULL OR s.y IS NULL THEN 1 ELSE u.a END FROM u)",
+        &["texteq"],
+    ),
+    (
+        "SELECT 1 FROM (SELECT i, CASE WHEN tx IS NULL THEN 1 ELSE 2 END AS y, (SELECT max(u.a) FROM u) AS x FROM tv) s WHERE i IN (SELECT DISTINCT CASE WHEN s.y IS NULL OR s.x IS NULL THEN 1 ELSE u.a END FROM u)",
+        &["texteq"],
+    ),
 ];
 
 /// Card C-2w: the functions 17.11 checks that no node of the statement calls: a negator
