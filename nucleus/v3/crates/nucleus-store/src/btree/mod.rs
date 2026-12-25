@@ -358,8 +358,8 @@
 //!   "Comparing"; card A-5-E: `chain_identical_and_different`,
 //!   `chain_compare_stops_at_a_difference`,
 //!   `chain_compare_waits_for_no_tree_page`,
-//!   `chain_compare_sees_a_page_freed_after_the_look`). One that has a chain is neither deleted nor
-//!   swept (card A-5-C): each is refused before any mutation, so no chain is
+//!   `chain_compare_sees_a_page_freed_after_the_look`). One that has
+//!   a chain is neither deleted nor swept (card A-5-C): each is refused before any mutation, so no chain is
 //!   stranded. Tests `chain_round_trip`, `chain_reinsert_is_refused`,
 //!   `chain_build_makes_mapleafs`, `chain_build_after_flip_images`,
 //!   `chain_build_after_splits`, `t_chain_build_shape`,

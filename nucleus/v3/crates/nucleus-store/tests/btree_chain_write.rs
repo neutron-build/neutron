@@ -331,7 +331,9 @@ fn against_holder(
 
 /// A tree of two leaves, LPIDs 1 and 2 under the root 3, whose first leaf
 /// holds at `ek(1, 9)` a chain of `len` bytes that names LPID `first`; LPID
-/// 4 is another tree's leaf, and 5 is free with its frame resident.
+/// 4 is another tree's leaf, and 5 is free with its frame resident. The leaf
+/// has room for any cell and stays over `U/4` without one, so that a writer
+/// has released the root when it holds the leaf.
 fn crossed(len: u64, first: u64) -> Result<Wb, StoreError> {
     let w = wb(FANOUT)?;
     let mut body = len.to_le_bytes().to_vec();
@@ -341,7 +343,13 @@ fn crossed(len: u64, first: u64) -> Result<Wb, StoreError> {
         key: ek(u, 9),
         value,
     };
-    let left = Shape::leaf(vec![cell(1, chain), cell(2, live(b"l")?)]);
+    let fat = || live(&[0x5A; 600]);
+    let left = Shape::leaf(vec![
+        cell(1, chain),
+        cell(2, fat()?),
+        cell(3, fat()?),
+        cell(4, fat()?),
+    ]);
     let right = Shape::leaf(vec![cell(9, live(b"r")?), cell(10, live(b"r")?)]);
     let root = build(&w.1, &Shape::inner(vec![(left, ek(9, u64::MAX))], right))?;
     assert_eq!(root, 3);
@@ -352,35 +360,72 @@ fn crossed(len: u64, first: u64) -> Result<Wb, StoreError> {
     Ok(w)
 }
 
+/// Who refuses a damaged reference, by its words: `chain::of_held`, while the
+/// path is held and before a pin; or the walk, by the look at a page of
+/// another kind or freed, or by a pin that finds none.
+const NAMED: &str = "reference names LPID";
+const LOOKED: &str = "page or another page's image";
+const GONE: &str = "is unmapped or freed";
+
+/// What `crossed`'s reference names; the caller's pin of it that the walk
+/// makes, 0 for no other thread; the descent's own pins of it; the refusal.
+const CROSSED: [(u64, usize, usize, &str); 8] = [
+    (3, 2, 1, LOOKED),
+    (2, 1, 0, LOOKED),
+    (4, 1, 0, LOOKED),
+    (5, 0, 0, GONE),
+    (99, 0, 0, GONE),
+    (1, 0, 1, NAMED),
+    (0, 0, 0, NAMED),
+    (u64::MAX, 0, 0, NAMED),
+];
+
+/// `e` is XX001 in the words `by`.
+fn refused(e: &StoreError, by: &str) -> bool {
+    matches!(e, StoreError::Corrupt(why) if why.contains(by))
+}
+
+/// A tree of one leaf, LPID 1, whose entry at `ek(1, 9)` holds `v` in a chain
+/// of the pages 2, 3 and 4, of which the first names the leaf as the next.
+fn turned_to_its_leaf(v: &[u8]) -> Result<Wb, StoreError> {
+    let w = wb(FANOUT)?;
+    let tree = BTree::create(&w.1)?;
+    tree.insert(&ek(1, 9), v, 0)?;
+    assert_eq!(pages_of(&w.1, tree.root())?.len(), 4);
+    btree_wb_support::rewrite(&w.1, 2, |page| {
+        page[page::PAGE_HEADER..][..8].copy_from_slice(&1u64.to_le_bytes());
+        Ok(())
+    })?;
+    Ok(w)
+}
+
 /// §6.7 "Format", §15's CHAIN-KIND-AFTER-LATCH, the compare's half: a
 /// reference that names a tree page is refused under the leaf's latch with no
 /// request for that page's, whoever holds it: XX001, and the store is
-/// poisoned. So it is for the entry's own leaf, whose latch it holds.
+/// poisoned. So it is for the entry's own leaf, whose latch it holds, named
+/// by the entry or by a page of its chain.
 #[test]
 fn chain_compare_waits_for_no_tree_page() {
     let v = live(&bytes(5000, 1)).unwrap();
-    // The page; the inserter's pin of it that the compare makes, 0 for no
-    // other thread; the descent's own pins of it.
-    for (x, nth, own) in [
-        (3, 2, 1),
-        (2, 1, 0),
-        (4, 1, 0),
-        (1, 0, 1),
-        (5, 0, 0),
-        (0, 0, 0),
-        (99, 0, 0),
-        (u64::MAX, 0, 0),
-    ] {
+    for (x, nth, own, by) in CROSSED {
         let w = crossed(5000, x).unwrap();
         let tree = BTree::at(&w.1, 3);
         against_holder(&w.1, x, nth, own, || {
             let e = tree.insert(&ek(1, 9), &v, 0).unwrap_err();
-            assert!(matches!(e, StoreError::Corrupt(_)), "{x}: {e:?}");
+            assert!(refused(&e, by), "{x}: {e:?}");
         })
         .unwrap();
         assert_eq!(w.1.poison().class(), Some(Sqlstate::DataCorrupted), "{x}");
         assert!(tree.get(&ek(9, 9)).is_err(), "{x}: the store is stopped");
     }
+    let v = live(&bytes(9000, 1)).unwrap();
+    let w = turned_to_its_leaf(&v).unwrap();
+    against_holder(&w.1, 1, 0, 1, || {
+        let e = BTree::at(&w.1, 1).insert(&ek(1, 9), &v, 0).unwrap_err();
+        assert!(refused(&e, LOOKED), "{e:?}");
+    })
+    .unwrap();
+    assert_eq!(w.1.poison().class(), Some(Sqlstate::DataCorrupted));
 }
 
 /// A chain page freed between the compare's look and its latch, which only a

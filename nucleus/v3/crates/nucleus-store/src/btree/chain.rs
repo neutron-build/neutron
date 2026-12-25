@@ -33,7 +33,8 @@
 //!   leaf's latch may never end. A first LPID that names a page the
 //!   operation holds, its own leaf above all, was refused before
 //!   ([`of_held`]); a later page's link to that leaf is the look's to refuse.
-//!   A read holds nothing while it waits, so it does not look. Tests `chain_compare_waits_for_no_tree_page`,
+//!   A read holds nothing while it waits, so it does not look.
+//!   Tests `chain_compare_waits_for_no_tree_page`,
 //!   `chain_compare_sees_a_page_freed_after_the_look`; mutants
 //!   CHAIN-KIND-AFTER-LATCH, LOOK-UNMARKED, PART-UNMARKED (C4).
 //!
