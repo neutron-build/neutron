@@ -2,7 +2,8 @@
 
 use std::sync::Arc;
 
-use nucleus_exec::functions::{Call, Function, Stop};
+use nucleus_exec::batch::Rows;
+use nucleus_exec::functions::{Function, Stop, Stopped};
 use nucleus_exec::{Type, Vector};
 
 use crate::values::{context, text};
@@ -33,8 +34,9 @@ fn written(
     let (cx, _) = context(1 << 24, 1);
     let args: Vec<Arc<Vector>> = args.into_iter().map(Arc::new).collect();
     let mut out = Vector::new(result.form().unwrap(), len, &cx.account).unwrap();
-    let mut call = Call::new(&args, types, rows, &mut out, result, &cx);
-    let fault = match function.call(&mut call) {
+    let given = Rows::new(rows).unwrap();
+    let done = function.call(&args, types, given, &mut out, result, &cx);
+    let fault = match done.map_err(Stopped::of_same_rows) {
         Ok(()) => None,
         Err(Stop::Fault(fault)) => {
             let parts = fault.error.parts();
@@ -50,7 +52,7 @@ fn written(
 
 /// Every selection of eight rows gives what its rows give one by one, and the fault of the
 /// first of them that has one, with the rows before it written (F1). Gives how many selections
-/// had a fault. For a strict function no argument may be NULL (F2).
+/// had a fault. The arguments may have NULLs, for a strict function too (F2).
 pub fn every_selection(
     function: &Function,
     types: (&[Type], Type),

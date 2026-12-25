@@ -6,12 +6,18 @@
 //!   *first* of them that has one, with every row before it written. It never reports one
 //!   for another row; what it leaves in the cells of others has no meaning (V2).
 //! - **F2** — a strict function's kernel is given only rows where no argument is NULL, and
-//!   its result is NULL for the others. The evaluator does this, no kernel.
+//!   its result is NULL for the others. A kernel finds no row NULL in its result, whatever was
+//!   there before.
 //! - **F3** — a volatile function's kernel runs once for each row given, in their order.
-//! - **F4** — a call has as many arguments and types as its function says
-//!   ([`Function::args`]), and its vectors a cell for each row, so a kernel may read `args[n]`
-//!   below that number and the cell of every row it is given. [`Function::call`], the only way
-//!   to a kernel, refuses any other, and the builder of a program another number.
+//! - **F4** — a call has as many arguments as its function takes ([`Function::takes`]) and a
+//!   type for each, and its vectors a cell for each row, so a kernel may read `args[n]` below
+//!   [`Function::args`] and the cell of every row it is given.
+//! - **F5** — a cancel is seen before every call. A kernel whose work for one row grows with the
+//!   row's value (the elements of an array, the letters of a long text, the digits of a power)
+//!   asks [`Context::interrupted`] as it goes, about once for a batch's worth of it.
+//!
+//! [`Function::call`] keeps F2 to F5 up to the kernel, for the evaluator and for a kernel that
+//! calls another alike. There is no other way to a kernel, so no caller does any of it itself.
 //!
 //! A family of functions is one file with one table. No two families share a file, so the
 //! cards that fill them run side by side. A cast's function is of its result's family.
@@ -28,7 +34,7 @@ pub mod uuid;
 
 use std::sync::Arc;
 
-use crate::batch::{Rows, bound};
+use crate::batch::Rows;
 use crate::context::Context;
 use crate::error::ExecError;
 use crate::types::Type;
@@ -52,13 +58,43 @@ pub enum Stop {
     Whole(ExecError),
 }
 
+/// Why a call stopped, for who made it. A kernel that calls another cannot hand this on with
+/// `?`: the row of the fault is one of *that* call's rows, an element's number and not the
+/// array's, so the kernel says whose fault it is of its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stopped(Stop);
+
+impl Stopped {
+    /// A row's own error there is one of the row `row` here.
+    #[must_use]
+    pub fn of_row(self, row: usize) -> Stop {
+        match self.0 {
+            Stop::Fault(fault) => Stop::at(row, fault.error),
+            whole => whole,
+        }
+    }
+
+    /// The rows of that call are rows of this one, by the same numbers.
+    #[must_use]
+    pub fn of_same_rows(self) -> Stop {
+        self.0
+    }
+}
+
+impl From<ExecError> for Stopped {
+    fn from(error: ExecError) -> Stopped {
+        Stopped(Stop::Whole(error))
+    }
+}
+
 impl Stop {
-    /// The row's own error. One that is a refusal of memory, as [`ExecError::quoting`] gives
-    /// for a text that does not fit, is the whole call's: fewer rows may leave the room.
+    /// The row's own error. What is no value's stays the whole call's: a refusal of memory, as
+    /// [`ExecError::quoting`] gives for a text that does not fit, for which fewer rows may
+    /// leave the room; a cancel; a broken invariant.
     pub fn at(row: usize, error: ExecError) -> Stop {
         match error {
-            ExecError::OutOfMemory { .. } => Stop::Whole(error),
-            error => Stop::Fault(Fault { row, error }),
+            ExecError::Data(_) | ExecError::NotSupported(_) => Stop::Fault(Fault { row, error }),
+            error => Stop::Whole(error),
         }
     }
 }
@@ -69,11 +105,12 @@ impl From<ExecError> for Stop {
     }
 }
 
-/// One call of a kernel.
+/// One call of a kernel, as [`Function::call`] makes it.
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct Call<'a> {
-    /// The arguments. Read a cell by the row number times [`Vector::stride`].
+    /// The arguments, at least [`Function::args`] of them. Read a cell by the row number times
+    /// [`Vector::stride`].
     pub args: &'a [Arc<Vector>],
     /// The type of each argument.
     pub types: &'a [Type],
@@ -85,30 +122,6 @@ pub struct Call<'a> {
     pub result: Type,
     /// What the statement's run has from outside.
     pub cx: &'a Context,
-}
-
-impl<'a> Call<'a> {
-    /// A call that computes `rows` of `out`: what the evaluator makes for a program's step,
-    /// and a kernel for the function of an element type, which it finds by [`Type::output`]
-    /// and its like. A strict function is given only rows where no argument is NULL (F2). A
-    /// row number is a `u16`, so more elements than that go in several calls.
-    pub fn new(
-        args: &'a [Arc<Vector>],
-        types: &'a [Type],
-        rows: Rows<'a>,
-        out: &'a mut Vector,
-        result: Type,
-        cx: &'a Context,
-    ) -> Call<'a> {
-        Call {
-            args,
-            types,
-            rows,
-            out,
-            result,
-            cx,
-        }
-    }
 }
 
 /// A function's body.
@@ -128,11 +141,15 @@ pub enum Volatility {
 pub use entry::Function;
 
 /// A module of its own, so that the families, which are inside this one, cannot reach a
-/// kernel either but through [`Function::call`] (F4).
+/// kernel either but through [`Function::call`].
 mod entry {
-    use super::{Call, Kernel, Stop, Volatility};
-    use crate::batch::bound;
+    use std::sync::Arc;
+
+    use super::{Call, Kernel, Stop, Stopped, Volatility};
+    use crate::batch::{MAX_ROWS, Rows};
+    use crate::context::Context;
     use crate::error::ExecError;
+    use crate::types::Type;
     use crate::vector::Vector;
 
     /// A function: its row in a family's table.
@@ -143,8 +160,11 @@ mod entry {
         pub oid: u32,
         /// Its name, for a message to a developer.
         pub name: &'static str,
-        /// How many arguments it reads: `pronargs`, but 1 for a type's input function
-        /// ([`crate::types::Type::input`]).
+        /// The least number of arguments it takes, all of which its kernel may read: `pronargs`,
+        /// but 1 for a type's input function ([`crate::types::Type::input`]). It takes no more
+        /// either, until there is one for `VARIADIC "any"`, which says so in a field of its
+        /// own: whether a number is right is [`Function::takes`]'s to say, and how many a call
+        /// has is [`Call::args`]'s.
         pub args: usize,
         /// `proisstrict`: a NULL argument makes the result NULL without a call (F2).
         pub strict: bool,
@@ -186,29 +206,99 @@ mod entry {
             Function { volatility, ..self }
         }
 
-        /// Run its kernel (F4). No row is no call (F1, F3).
-        pub fn call(&self, call: &mut Call<'_>) -> Result<(), Stop> {
-            if call.args.len() != self.args || call.types.len() != self.args {
-                return Err(Stop::Whole(ExecError::Internal(
-                    "a call with another number of arguments than its function has",
-                )));
+        /// Whether it can be called with this many arguments.
+        pub fn takes(&self, args: usize) -> bool {
+            args == self.args
+        }
+
+        /// Compute `rows` of `out` from `args`, whose types are `types`; `result` is the type
+        /// of what comes out. The evaluator calls a program's functions so, and a kernel that
+        /// of an element type, which it finds by [`Type::output`] and its like.
+        ///
+        /// The rows may have NULLs, for a strict function as well (F2). `out` is the call's
+        /// alone up to the last row: no value and no NULL that was there means anything after.
+        /// No row is no call of the kernel (F1, F3). A column of more than [`MAX_ROWS`] values,
+        /// as an array's elements, goes in several calls.
+        pub fn call(
+            &self,
+            args: &[Arc<Vector>],
+            types: &[Type],
+            rows: Rows<'_>,
+            out: &mut Vector,
+            result: Type,
+            cx: &Context,
+        ) -> Result<(), Stopped> {
+            cx.interrupted()?;
+            if !self.takes(args.len()) || types.len() != args.len() {
+                return Err(broken("a call with a number of arguments it does not take"));
             }
-            if call.rows.is_empty() {
+            if rows.is_empty() {
                 return Ok(());
             }
-            let end = bound(call.rows);
+            let end = rows.bound();
             let short = |arg: &Vector| arg.len() < end && !arg.is_constant();
-            if call.out.len() < end || call.args.iter().any(|arg| short(arg)) {
-                return Err(Stop::Whole(ExecError::Internal(
-                    "a call for rows that its vectors do not have",
-                )));
+            if out.len() < end || args.iter().any(|arg| short(arg)) {
+                return Err(broken("a call for rows that its vectors do not have"));
             }
-            (self.kernel)(call).map_err(|stop| match stop {
-                // A refusal is no row's, however the kernel put it.
-                Stop::Fault(fault) => Stop::at(fault.row, fault.error),
-                whole => whole,
+            out.forget_nulls();
+            let call = Call {
+                args,
+                types,
+                rows,
+                out,
+                result,
+                cx,
+            };
+            if !self.strict || args.iter().all(|arg| arg.valid().is_none()) {
+                self.run(call)
+            } else if rows.len() <= FEW {
+                self.where_present::<FEW>(call)
+            } else {
+                self.where_present::<MAX_ROWS>(call)
+            }
+        }
+
+        /// F2. The rows that are left lie on the stack, at most 4 KiB of it (S3): they cost no
+        /// charge, so that no caller has to bring a list.
+        #[inline(never)]
+        fn where_present<const N: usize>(&self, call: Call<'_>) -> Result<(), Stopped> {
+            // A column at a time, then one look for each row.
+            call.out.set_nulls_of(call.args, call.rows.bound())?;
+            let (mut present, mut count) = ([0_u16; N], 0);
+            let valid = call.out.valid().unwrap_or_default();
+            for row in call.rows {
+                present[count] = *row;
+                count += usize::from(valid[usize::from(*row)]);
+            }
+            if count == call.rows.len() {
+                call.out.forget_nulls();
+            }
+            if count == 0 {
+                return Ok(());
+            }
+            let rows = Rows::of_batch(&present[..count]);
+            self.run(Call { rows, ..call })
+        }
+
+        fn run(&self, mut call: Call<'_>) -> Result<(), Stopped> {
+            let rows = call.rows;
+            (self.kernel)(&mut call).map_err(|stop| match stop {
+                // F1. And what is no row's is not, however the kernel put it.
+                Stop::Fault(fault) if rows.iter().any(|row| usize::from(*row) == fault.row) => {
+                    Stopped(Stop::at(fault.row, fault.error))
+                }
+                Stop::Fault(_) => broken("a fault of a row that a kernel was not given"),
+                whole => Stopped(whole),
             })
         }
+    }
+
+    /// Up to so many rows are not worth a whole batch's room.
+    const FEW: usize = 64;
+
+    #[cold]
+    fn broken(what: &'static str) -> Stopped {
+        ExecError::Internal(what).into()
     }
 }
 
@@ -245,7 +335,7 @@ fn argument<'a>(call: &Call<'a>, place: usize) -> Result<&'a Vector, Stop> {
 
 /// Whether a pass over every cell up to the last row costs less than one by row number.
 fn whole(rows: Rows<'_>) -> bool {
-    rows.len() * 2 >= bound(rows)
+    rows.len() * 2 >= rows.bound()
 }
 
 /// The kernel of an immutable function of one fixed-size argument. `f` gives the result
@@ -265,7 +355,7 @@ pub fn unary<A: Cell, R: Cell>(
     let out = call.out.cells_mut::<R>()?;
     if whole(rows) && step == 1 {
         let mut failed = false;
-        for (out, a) in out.iter_mut().zip(cells).take(bound(rows)) {
+        for (out, a) in out.iter_mut().zip(cells).take(rows.bound()) {
             let (value, bad) = f(*a);
             *out = value;
             failed |= bad;
@@ -297,7 +387,7 @@ pub fn binary<A: Cell, B: Cell, R: Cell>(
     let rows = call.rows;
     let out = call.out.cells_mut::<R>()?;
     if whole(rows) {
-        let end = bound(rows);
+        let end = rows.bound();
         let mut failed = false;
         match (left_step, right_step) {
             (1, 1) => {

@@ -3,9 +3,11 @@
 
 use std::sync::Arc;
 
-use nucleus_exec::functions::{Call, Fault, Function, Stop, families, function, unary};
+use nucleus_exec::batch::Rows;
+use nucleus_exec::context::Cause;
+use nucleus_exec::functions::{Call, Fault, Function, Stop, Stopped, families, function, unary};
 use nucleus_exec::vector::{Data, Span};
-use nucleus_exec::{ExecError, Form, Kind, Type, Vector};
+use nucleus_exec::{Context, ExecError, Form, Kind, MAX_ROWS, Type, Vector};
 use nucleus_exec_testkit::kernels::{Answer, answer, every_selection};
 use nucleus_exec_testkit::values::{
     Value, Value::Bool, Value::Int, Value::Null, context, text, vector,
@@ -17,6 +19,21 @@ const TEXT: Type = Type::of(25);
 
 fn call(oid: u32, types: (&[Type], Type), args: Vec<Vector>, len: usize, rows: &[u16]) -> Answer {
     answer(function(oid).unwrap(), types, args, len, rows)
+}
+
+/// These rows of a call, as a caller of one's own has them.
+fn some(rows: &[u16]) -> Rows<'_> {
+    Rows::new(rows).unwrap()
+}
+
+/// The first `len` rows.
+fn first(len: usize) -> Vec<u16> {
+    (0..u16::try_from(len).unwrap()).collect()
+}
+
+/// What stopped a call, its rows being the caller's.
+fn stopped(done: Result<(), Stopped>) -> Result<(), Stop> {
+    done.map_err(Stopped::of_same_rows)
 }
 
 /// Every int4 operator over every selection of eight rows, with columns and constants, some
@@ -114,6 +131,7 @@ fn a_call_with_another_number_of_arguments_is_refused() {
     let mut all = 0;
     for function in families().flatten() {
         assert!((1..=2).contains(&function.args), "{}", function.name);
+        assert!((0..4).all(|n| function.takes(n) == (n == function.args)));
         for (args, types) in (0..4).flat_map(|n| [(n, n), (function.args, n), (n, function.args)]) {
             if (args, types) == (function.args, function.args) {
                 continue;
@@ -122,8 +140,8 @@ fn a_call_with_another_number_of_arguments_is_refused() {
             let args = vec![column; args];
             let types = vec![INT; types];
             let mut out = Vector::new(Kind::Int4, 1, &cx.account).unwrap();
-            let mut call = Call::new(&args, &types, &[0], &mut out, INT, &cx);
-            match function.call(&mut call) {
+            let done = function.call(&args, &types, some(&[0]), &mut out, INT, &cx);
+            match stopped(done) {
                 Err(Stop::Whole(error)) => assert_eq!(error.parts().sqlstate, "XX000"),
                 other => panic!("{} {other:?}", function.name),
             }
@@ -145,25 +163,163 @@ fn a_call_with_another_number_of_arguments_is_refused() {
     ] {
         let mut out = Vector::new(Kind::Int4, out, &cx.account).unwrap();
         let args = [left, right];
-        let mut call = Call::new(&args, &[INT; 2], &[0, 2], &mut out, INT, &cx);
-        let done = function(177).unwrap().call(&mut call);
+        let plus = function(177).unwrap();
+        let done = plus.call(&args, &[INT; 2], some(&[0, 2]), &mut out, INT, &cx);
         assert!(matches!(
-            (fits, done),
+            (fits, stopped(done)),
             (true, Ok(())) | (false, Err(Stop::Whole(ExecError::Internal(_))))
         ));
     }
-    // A refusal that a kernel gives for a row is the call's, for which fewer rows are tried.
-    static REFUSED: Function = Function::strict(0, "refused", 0, |call| {
-        let row = usize::from(call.rows[0]);
-        let error = ExecError::OutOfMemory { wanted: 7 };
-        Err(Stop::Fault(Fault { row, error }))
+    // No row is no call: this kernel would look for the first.
+    static FIRST: Function = Function::strict(0, "first", 0, |call| {
+        call.out.cells_mut::<i32>()?[usize::from(call.rows[0])] = 1;
+        Ok(())
     });
     let mut out = Vector::new(Kind::Int4, 1, &cx.account).unwrap();
-    let done = REFUSED.call(&mut Call::new(&[], &[], &[0], &mut out, INT, &cx));
-    assert_eq!(done, Err(Stop::Whole(ExecError::OutOfMemory { wanted: 7 })));
-    // No row is no call: this kernel would look for the first.
-    let done = REFUSED.call(&mut Call::new(&[], &[], &[], &mut out, INT, &cx));
-    assert_eq!(done, Ok(()));
+    for rows in [&[][..], &[0]] {
+        let done = FIRST.call(&[], &[], some(rows), &mut out, INT, &cx);
+        assert_eq!(done, Ok(()));
+        assert_eq!(text(&out, 0), rows.len().to_string());
+    }
+}
+
+/// Rows out of their order, twice or behind the longest batch are none: "the first row that
+/// fails" would not be the first, and the last would not say how far the vectors must go.
+#[test]
+fn rows_are_ascending_or_there_are_none() {
+    let last = u16::try_from(MAX_ROWS).unwrap() - 1;
+    for wrong in [
+        &[7, 1][..],
+        &[1, 1],
+        &[0, 2, 1],
+        &[last + 1],
+        &[0, u16::MAX],
+    ] {
+        let error = Rows::new(wrong).unwrap_err();
+        assert_eq!(error.parts().sqlstate, "XX000", "{wrong:?}");
+    }
+    for right in [&[][..], &[0], &[1, 7], &[last]] {
+        let rows = some(right);
+        assert!(rows.iter().eq(right) && rows.into_iter().eq(right));
+    }
+}
+
+/// A strict function called from outside a program: its NULLs, and what the result held
+/// before, are the call's to see to, for few rows and for many.
+#[test]
+fn a_strict_function_is_called_with_nulls_and_makes_them() {
+    static PLUS_ONE: Function = Function::strict(0, "plus_one", 1, |call| {
+        let mut before = None;
+        for row in call.rows.iter().map(|row| usize::from(*row)) {
+            assert!(!call.args[0].is_null(row) && !call.out.is_null(row));
+            assert!(before.is_none_or(|before| before < row));
+            before = Some(row);
+            call.out.cells_mut::<i32>()?[row] = call.args[0].cells::<i32>()?[row] + 1;
+        }
+        Ok(())
+    });
+    let (cx, account) = context(1 << 20, 1);
+    let mut called = 0;
+    for len in [1, 2, 63, 64, 65, 66, 1000, MAX_ROWS] {
+        for every in [1, 2, 3, 64, 5000] {
+            let null = |row: usize| (row + 1).is_multiple_of(every);
+            let values: Vec<Value> = (0..len)
+                .map(|row| if null(row) { Null } else { Int(7) })
+                .collect();
+            let args = [Arc::new(vector(Kind::Int4, &values, &cx.account).unwrap())];
+            let mut out = Vector::new(Kind::Int4, len, &cx.account).unwrap();
+            // Every other row, and all of them; twice, over the NULLs of the time before.
+            for step in [2, 1, 1] {
+                let rows: Vec<u16> = first(len).into_iter().step_by(step).collect();
+                out.set_null(len / 2, true).unwrap();
+                let done = PLUS_ONE.call(&args, &[INT], some(&rows), &mut out, INT, &cx);
+                assert_eq!(done, Ok(()));
+                for row in rows.into_iter().map(usize::from) {
+                    let wanted = if null(row) { "NULL" } else { "8" };
+                    assert_eq!(text(&out, row), wanted, "{len} {every} {step} {row}");
+                }
+                called += 1;
+            }
+            assert_eq!(account.used(), args[0].charged() + out.charged());
+        }
+    }
+    assert_eq!(called, 120);
+    // A constant NULL, and one that is not strict: it sees the NULL, and finds none in `out`.
+    static OR_SEVEN: Function = Function::nullable(0, "or_seven", 2, |call| {
+        for row in call.rows.iter().map(|row| usize::from(*row)) {
+            assert!(!call.out.is_null(row));
+            let null = call.args.iter().any(|arg| arg.is_null(row));
+            call.out.cells_mut::<i32>()?[row] = if null { 7 } else { 1 };
+        }
+        Ok(())
+    });
+    let column = Arc::new(vector(Kind::Int4, &[Int(1), Int(2)], &cx.account).unwrap());
+    let one = vector(Kind::Int4, &[Null], &cx.account).unwrap();
+    let args = [column, Arc::new(one.into_constant().unwrap())];
+    let mut out = vector(Kind::Int4, &[Null, Null], &cx.account).unwrap();
+    for (function, wanted) in [(&OR_SEVEN, "7"), (function(177).unwrap(), "NULL")] {
+        let done = function.call(&args, &[INT; 2], some(&[0, 1]), &mut out, INT, &cx);
+        assert_eq!(done, Ok(()));
+        assert_eq!([0, 1].map(|row| text(&out, row)), [wanted; 2]);
+    }
+}
+
+/// What a kernel gives as a row's error though it is none of a value, and what it gives for a
+/// row that is not its own.
+#[test]
+fn what_is_no_rows_is_the_whole_calls() {
+    fn fault(call: &mut Call<'_>) -> Result<(), Stop> {
+        let error = match call.result.typmod {
+            0 => ExecError::OutOfMemory { wanted: 7 },
+            1 => ExecError::Canceled(Cause::StatementTimeout),
+            2 => ExecError::Internal("a plan"),
+            3 => ExecError::NotSupported("a form".into()),
+            _ => ExecError::data("22012", "division by zero"),
+        };
+        let row = if call.result.typmod == 5 { 2 } else { 1 };
+        Err(Stop::Fault(Fault { row, error }))
+    }
+    static FAULT: Function = Function::strict(0, "fault", 0, fault);
+    let (cx, _) = context(1 << 10, 1);
+    let mut out = Vector::new(Kind::Int4, 4, &cx.account).unwrap();
+    let mut call = |typmod| {
+        let result = Type { typmod, ..INT };
+        FAULT.call(&[], &[], some(&[0, 1, 3]), &mut out, result, &cx)
+    };
+    for (typmod, state) in [(0, "53200"), (1, "57014"), (2, "XX000"), (5, "XX000")] {
+        for stop in [call(typmod).map_err(|s| s.of_row(9)), stopped(call(typmod))] {
+            let Err(Stop::Whole(error)) = stop else {
+                panic!("{typmod} {stop:?}")
+            };
+            assert_eq!(error.parts().sqlstate, state);
+        }
+    }
+    for (typmod, state) in [(3, "0A000"), (4, "22012")] {
+        for (stop, wanted) in [
+            (call(typmod).map_err(|s| s.of_row(9)), 9),
+            (stopped(call(typmod)), 1),
+        ] {
+            let Err(Stop::Fault(Fault { row, error })) = stop else {
+                panic!("{typmod} {stop:?}")
+            };
+            assert_eq!((row, &*error.parts().sqlstate), (wanted, state));
+        }
+    }
+}
+
+/// F5: no kernel runs for a statement that is to stop, whoever calls it.
+#[test]
+fn a_cancel_is_seen_before_every_call() {
+    static STOPS: Function = Function::strict(0, "stops", 0, |call| {
+        call.cx.interrupt.set(Cause::Request);
+        Ok(())
+    });
+    let (cx, _) = context(1 << 10, 1);
+    let mut out = Vector::new(Kind::Int4, 1, &cx.account).unwrap();
+    let mut call = || STOPS.call(&[], &[], some(&[0]), &mut out, INT, &cx);
+    assert_eq!(call(), Ok(()));
+    let error = ExecError::Canceled(Cause::Request);
+    assert_eq!(stopped(call()), Err(Stop::Whole(error)));
 }
 
 /// `array_out` without its quotes: what an element prints as is its type's to say.
@@ -183,20 +339,15 @@ fn elements(call: &mut Call<'_>) -> Result<(), Stop> {
         // The elements of one array, as a column of their own.
         let mut column = Vector::new(values.form(), 0, &call.cx.account)?;
         column.append(values, from..from + len)?;
-        let present: Vec<u16> = (0..u16::MAX)
-            .take(len)
-            .filter(|n| !column.is_null(usize::from(*n)))
-            .collect();
         let args = [Arc::new(column)];
         let mut texts = Vector::new(Kind::Bytes, len, &call.cx.account)?;
-        let (types, cx) = ([element], call.cx);
-        output.call(&mut Call::new(
-            &args, &types, &present, &mut texts, TEXT, cx,
-        ))?;
+        let all = first(len);
+        let done = output.call(&args, &[element], some(&all), &mut texts, TEXT, call.cx);
+        done.map_err(|stopped| stopped.of_row(row))?;
         let mut out = call.out.writer();
         for n in 0..len {
             out.push(if n > 0 { b"," } else { b"" })?;
-            let null = args[0].is_null(n);
+            let null = texts.is_null(n);
             out.push(if null { b"NULL" } else { texts.get_bytes(n)? })?;
         }
         out.finish(row)?;
@@ -241,11 +392,63 @@ fn a_function_finds_that_of_an_element_by_its_type() {
     let args = [Arc::new(array(Kind::Int4, &[Int(7305)]))];
     let mut out = Vector::new(Kind::Bytes, 1, &cx.account).unwrap();
     let types = [Type::of(1182)];
-    let mut call = Call::new(&args, &types, &[0], &mut out, TEXT, &cx);
-    let done = ELEMENTS.call(&mut call);
+    let done = ELEMENTS.call(&args, &types, some(&[0]), &mut out, TEXT, &cx);
     let date = Type::of(1082).output();
     assert_eq!(done.is_ok(), date.is_some());
     assert!(done.is_ok() || text(&out, 0).is_empty());
+}
+
+/// An element's error is its array's, by the array's row and not by the element's number,
+/// which may be another array's.
+#[test]
+fn a_fault_of_an_element_is_its_arrays() {
+    fn halves(call: &mut Call<'_>) -> Result<(), Stop> {
+        let Data::Array(arrays, values) = call.args[0].data() else {
+            return Err(Stop::Whole(ExecError::Internal("no array")));
+        };
+        let cx: &Context = call.cx;
+        for row in call.rows.iter().map(|row| usize::from(*row)) {
+            let of = arrays[row].elements;
+            let (from, len) = (of.start as usize, of.len as usize);
+            let mut column = Vector::new(values.form(), 0, &cx.account)?;
+            column.append(values, from..from + len)?;
+            let four = vector(Kind::Int4, &[Int(4)], &cx.account)?.into_constant()?;
+            let args = [Arc::new(four), Arc::new(column)];
+            let mut out = Vector::new(Kind::Int4, len, &cx.account)?;
+            let divide = function(154).ok_or(ExecError::Internal("no int4div"))?;
+            let done = divide.call(&args, &[INT; 2], some(&first(len)), &mut out, INT, cx);
+            done.map_err(|stopped| stopped.of_row(row))?;
+            let values = (0..len).filter(|n| !out.is_null(*n));
+            let sum: i32 = values.map(|n| out.cells::<i32>().unwrap()[n]).sum();
+            call.out.cells_mut::<i32>()?[row] = sum;
+        }
+        Ok(())
+    }
+    static HALVES: Function = Function::strict(0, "halves", 1, halves);
+    let (cx, _) = context(1 << 20, 1);
+    let args = || {
+        let arrays = [
+            Value::Array(&[Int(1), Int(2)]),
+            Value::Array(&[Null, Int(4)]),
+            Null,
+            Value::Array(&[Int(1), Int(0)]),
+            Value::Array(&[Int(1)]),
+            Value::Array(&[Int(0)]),
+            Value::Array(&[]),
+            Value::Array(&[Null]),
+        ];
+        vec![vector(Form::Array(Kind::Int4), &arrays, &cx.account).unwrap()]
+    };
+    let types: (&[Type], Type) = (&[Type::of(1007)], INT);
+    let got = answer(&HALVES, types, args(), 8, &[0, 1, 2, 4, 6, 7]);
+    let wanted = ["6", "1", "NULL", "4", "0", "0"].map(str::to_owned);
+    assert_eq!(got, Ok(wanted.into()));
+    // Element 1 of row 3, and element 0 of row 5.
+    for (rows, row) in [(&[0, 1, 3, 5][..], 3), (&[0, 1, 5], 5)] {
+        let error = "22012 division by zero".to_owned();
+        assert_eq!(answer(&HALVES, types, args(), 8, rows), Err((row, error)));
+    }
+    assert!(every_selection(&HALVES, types, args) > 100);
 }
 
 /// `pg_type` of 17.11 for the types of the slice and their arrays.
@@ -349,9 +552,9 @@ fn an_error_quotes_a_long_value_or_is_53200() {
         for (cap, fits) in [(1000 + words.len(), true), (words.len(), false)] {
             let (cx, account) = context(cap, 1);
             let mut out = Vector::new(ty.form().unwrap(), 1, &cx.account).unwrap();
-            let mut call = Call::new(&args, &[TEXT], &[0], &mut out, ty, &cx);
-            let stop = function(oid).unwrap().call(&mut call).unwrap_err();
-            match stop {
+            let input = function(oid).unwrap();
+            let done = input.call(&args, &[TEXT], some(&[0]), &mut out, ty, &cx);
+            match stopped(done).unwrap_err() {
                 Stop::Fault(fault) => {
                     assert!(fits);
                     let parts = fault.error.parts();

@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use nucleus_exec::batch::{before, bound, is_dense};
+use nucleus_exec::batch::Rows;
 use nucleus_exec::memory::{Account, Capped, List};
 use nucleus_exec::vector::{ArrayCell, Data, Form, Interval, Num, Span};
 use nucleus_exec::{Batch, ExecError, Kind, MAX_ROWS, Vector};
@@ -415,16 +415,10 @@ fn a_selection_is_ascending_and_inside_its_batch() {
     let columns = || List::of([Arc::clone(&column)], &of).unwrap();
     assert!(Batch::new(5, columns()).is_err());
     assert!(Batch::new(MAX_ROWS + 1, List::new(&of)).is_err());
-    assert_eq!(
-        (
-            is_dense(&[0, 1, 2]),
-            is_dense(&[0, 2]),
-            bound(&[0, 2]),
-            bound(&[])
-        ),
-        (true, false, 3, 0)
-    );
-    assert_eq!(before(&[1, 3, 5], 3), [1]);
+    let some = |rows| Rows::new(rows).unwrap();
+    assert!(some(&[0, 1, 2]).is_dense() && !some(&[0, 2]).is_dense());
+    assert_eq!((some(&[0, 2]).bound(), some(&[]).bound()), (3, 0));
+    assert_eq!(*some(&[1, 3, 5]).before(3), [1]);
 }
 
 /// Three rows of every form, the last NULL and the second with bytes or elements of its own.

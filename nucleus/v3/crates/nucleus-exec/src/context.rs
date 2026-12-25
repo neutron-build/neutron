@@ -216,12 +216,21 @@ impl Context {
         }
     }
 
-    /// The error of the cause when the statement is to stop.
+    /// The error of the cause when the statement is to stop. While it is not, this is one load
+    /// and one comparison: cheap enough to be asked before every call of a kernel, and in every
+    /// loop that a batch of small values does not bound.
     #[inline]
     pub fn interrupted(&self) -> Result<(), ExecError> {
-        match self.interrupt.cause() {
-            None => Ok(()),
-            Some(cause) => Err(ExecError::Canceled(cause)),
+        if self.interrupt.0.load(Ordering::Relaxed) == 0 {
+            return Ok(());
         }
+        self.stopped()
+    }
+
+    #[cold]
+    fn stopped(&self) -> Result<(), ExecError> {
+        self.interrupt
+            .cause()
+            .map_or(Ok(()), |cause| Err(ExecError::Canceled(cause)))
     }
 }
