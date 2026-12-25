@@ -90,7 +90,7 @@ use super::{Events, PackOutcome, fire};
 #[cfg(feature = "test-hooks")]
 use crate::buf::Pool;
 use crate::buf::{HeldPage, PageKey};
-use crate::page::{self, PageKind};
+use crate::page::{self, Body, PageKind};
 use crate::store::{PageId, StoreError};
 use crate::sync::Primitives;
 
@@ -196,10 +196,11 @@ fn damage(what: &str, e: StoreError) -> StoreError {
 
 /// A leaf's cells, each owned.
 fn leaf_cells(buf: &[u8]) -> Result<LeafCells, StoreError> {
-    let h = page::header(buf).map_err(|e| damage("a leaf", e))?;
-    let mut cells = Vec::with_capacity(h.nslots);
-    for i in 0..h.nslots {
-        let (key, value) = page::leaf_cell(buf, i).map_err(|e| damage("a leaf", e))?;
+    let body = Body::parse(buf).map_err(|e| damage("a leaf", e))?;
+    let nslots = body.header().nslots;
+    let mut cells = Vec::with_capacity(nslots);
+    for i in 0..nslots {
+        let (key, value) = body.leaf_cell(i).map_err(|e| damage("a leaf", e))?;
         cells.push((key.to_vec(), value.to_vec()));
     }
     Ok(cells)
@@ -207,10 +208,11 @@ fn leaf_cells(buf: &[u8]) -> Result<LeafCells, StoreError> {
 
 /// An inner page's cells, each owned, and its right-most child.
 fn inner_cells(buf: &[u8]) -> Result<(InnerCells, PageId), StoreError> {
-    let h = page::header(buf).map_err(|e| damage("an inner page", e))?;
+    let body = Body::parse(buf).map_err(|e| damage("an inner page", e))?;
+    let h = body.header();
     let mut cells = Vec::with_capacity(h.nslots);
     for i in 0..h.nslots {
-        let (child, sep) = page::inner_cell(buf, i).map_err(|e| damage("an inner page", e))?;
+        let (child, sep) = body.inner_cell(i).map_err(|e| damage("an inner page", e))?;
         cells.push((child, sep.to_vec()));
     }
     Ok((cells, h.right_child))
@@ -228,16 +230,18 @@ fn parent_after_merge(
     right: PageId,
     merged: PageId,
 ) -> Result<(InnerCells, PageId), StoreError> {
+    let body = Body::parse(p).map_err(|e| damage("the parent", e))?;
     let mut cells: InnerCells = Vec::with_capacity(n.saturating_sub(1));
     for j in 0..n {
         if j < i || j > i.saturating_add(1) {
-            let (child, sep) = page::inner_cell(p, j).map_err(|e| damage("the parent", e))?;
+            let (child, sep) = body.inner_cell(j).map_err(|e| damage("the parent", e))?;
             cells.push((child, sep.to_vec()));
         }
     }
     if i.saturating_add(1) < n {
-        let (_, sep) =
-            page::inner_cell(p, i.saturating_add(1)).map_err(|e| damage("the parent", e))?;
+        let (_, sep) = body
+            .inner_cell(i.saturating_add(1))
+            .map_err(|e| damage("the parent", e))?;
         cells.insert(i, (merged, sep.to_vec()));
         Ok((cells, right))
     } else {

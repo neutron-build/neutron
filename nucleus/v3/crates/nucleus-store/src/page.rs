@@ -61,6 +61,9 @@
 //!   and returns [`StoreError::Corrupt`] on bad bytes — no indexing panic
 //!   is possible anywhere in this module (`clippy::indexing_slicing` is
 //!   denied at module level, PLAN-v3 §6.1).
+//!   The header's checks are made once for each look at a page, by [`Body`],
+//!   which borrows the page's bytes: they cannot change while it lives (card
+//!   SCALE-1). The slot's and the cell's checks are made at every read.
 //! - P-LAYOUT: `HEADER + SLOT*nslots <= free_start <= free_end <= len`,
 //!   every cell lies inside `[free_end, len)` and cells never overlap.
 //!   Every in-page offset field addresses the whole page at every allowed
@@ -500,6 +503,19 @@ fn u64_wr(buf: &mut [u8], off: usize, v: u64) -> Result<(), StoreError> {
     Ok(())
 }
 
+#[cfg(any(test, feature = "test-hooks"))]
+thread_local! {
+    /// How many times this thread ran [`header`] (card SCALE-1).
+    static PARSES: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+}
+
+/// How many times the calling thread has run [`header`], for the tests that
+/// count one parse for each page visit (card SCALE-1).
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn header_parses() -> u64 {
+    PARSES.with(core::cell::Cell::get)
+}
+
 /// The validated header of a page.
 #[derive(Debug, Clone, Copy)]
 pub struct Header {
@@ -523,6 +539,8 @@ pub struct Header {
 /// not 0 is `Corrupt`. The B+tree header's table says "right-most child
 /// page id (inner pages; 0 in a leaf)", and nothing reads a leaf's field.
 pub fn header(buf: &[u8]) -> Result<Header, StoreError> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    PARSES.with(|n| n.set(n.get().wrapping_add(1)));
     let len = buf.len();
     let kind = match read_header(buf)?.kind {
         Kind::Leaf => PageKind::Leaf,
@@ -696,6 +714,229 @@ pub fn shortest_separator(a: &[u8], b: &[u8]) -> Result<Vec<u8>, StoreError> {
     Ok(b.iter().take(p + 1).copied().collect())
 }
 
+/// The body of a Leaf or Inner page, its header parsed and validated **once**
+/// (card SCALE-1; P-PARSE, P-LAYOUT): the bytes, borrowed, with the
+/// [`Header`] [`header`] accepted for them. Every read of a slot or a cell
+/// goes through it, the free functions of the same names included, so a
+/// search checks the header at the page's first look and each slot and cell
+/// at each probe.
+///
+/// **Why the header need not be read again.** Its checks speak about bytes
+/// 0..44 and the page's length. `Body` borrows the page's bytes, so while it
+/// lives nothing can change them: a writer needs `&mut` of the same bytes,
+/// and a latch's release needs its guard, which the borrow holds. A page read
+/// again after its latch was released is therefore parsed again, by the
+/// compiler's rule and not by a convention:
+///
+/// ```compile_fail,E0502
+/// # use nucleus_store::page::{self, Body, PageKind};
+/// # fn main() -> Result<(), nucleus_store::StoreError> {
+/// let mut page = vec![0u8; 8192];
+/// page::init(&mut page, PageKind::Leaf)?;
+/// let body = Body::parse(&page)?;
+/// page::leaf_insert(&mut page, 0, b"k", b"v")?; // the page changes ...
+/// body.header(); // ... under a header read before
+/// # Ok(())
+/// # }
+/// ```
+///
+/// The same lines compile once the page is parsed after the change. This
+/// twin is what makes the refusal above mean the borrow: a stable compiler
+/// does not compare the error's code, so any other mistake in those lines
+/// would pass there and fails here. (`standalone_crate` keeps the two in one
+/// run of the doc tests, which is one result line for `tools/run_tests.py`.)
+///
+/// ```standalone_crate
+/// # use nucleus_store::page::{self, Body, PageKind};
+/// # fn main() -> Result<(), nucleus_store::StoreError> {
+/// let mut page = vec![0u8; 8192];
+/// page::init(&mut page, PageKind::Leaf)?;
+/// page::leaf_insert(&mut page, 0, b"k", b"v")?;
+/// let body = Body::parse(&page)?;
+/// body.header();
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Debug, Clone, Copy)]
+pub struct Body<'a> {
+    buf: &'a [u8],
+    h: Header,
+}
+
+impl<'a> Body<'a> {
+    /// Parse and validate `buf`'s header ([`header`]).
+    pub fn parse(buf: &'a [u8]) -> Result<Self, StoreError> {
+        Ok(Self {
+            buf,
+            h: header(buf)?,
+        })
+    }
+
+    /// The header.
+    pub fn header(&self) -> &Header {
+        &self.h
+    }
+
+    /// Raw slot `i` as `(offset, len)` within the cell area (P-LAYOUT).
+    pub fn slot(&self, i: usize) -> Result<(usize, usize), StoreError> {
+        if i >= self.h.nslots {
+            return Err(corrupt("slot index out of range"));
+        }
+        let off = u16_rd(self.buf, HEADER + SLOT * i)? as usize;
+        let len = u16_rd(self.buf, HEADER + SLOT * i + 2)? as usize;
+        if off < self.h.free_end || off + len > self.buf.len() {
+            return Err(corrupt("cell outside the cell area"));
+        }
+        Ok((off, len))
+    }
+
+    /// Leaf cell `i` as `(key, value)` byte strings.
+    ///
+    /// Card A-4a (A-2-F2): the cell's length sum is checked, so that on a 32-bit
+    /// target, where a `vlen` near `u32::MAX` could pass `usize`, the sum is
+    /// `Corrupt` and never an arithmetic overflow.
+    pub fn leaf_cell(&self, i: usize) -> Result<(&'a [u8], &'a [u8]), StoreError> {
+        let (off, len) = self.slot(i)?;
+        let cell = self
+            .buf
+            .get(off..off + len)
+            .ok_or_else(|| corrupt("cell out of bounds"))?;
+        let klen = u16_rd(cell, 0)? as usize;
+        let vlen = u32_rd(cell, 2)? as usize;
+        let key_end = LEAF_HDR
+            .checked_add(klen)
+            .ok_or_else(|| corrupt("leaf cell length mismatch"))?;
+        let total = key_end
+            .checked_add(vlen)
+            .ok_or_else(|| corrupt("leaf cell length mismatch"))?;
+        if total != len {
+            return Err(corrupt("leaf cell length mismatch"));
+        }
+        let key = cell
+            .get(LEAF_HDR..key_end)
+            .ok_or_else(|| corrupt("key out of bounds"))?;
+        let val = cell
+            .get(key_end..total)
+            .ok_or_else(|| corrupt("value out of bounds"))?;
+        Ok((key, val))
+    }
+
+    /// Inner cell `i` as `(child page id, separator key)`.
+    pub fn inner_cell(&self, i: usize) -> Result<(PageId, &'a [u8]), StoreError> {
+        let (off, len) = self.slot(i)?;
+        let cell = self
+            .buf
+            .get(off..off + len)
+            .ok_or_else(|| corrupt("cell out of bounds"))?;
+        let klen = u16_rd(cell, 0)? as usize;
+        let child = PageId(u64_rd(cell, 2)?);
+        if INNER_HDR + klen != len {
+            return Err(corrupt("inner cell length mismatch"));
+        }
+        let key = cell
+            .get(INNER_HDR..)
+            .ok_or_else(|| corrupt("key out of bounds"))?;
+        Ok((child, key))
+    }
+
+    /// Binary-search a leaf for `key`: `Ok(i)` if it equals slot `i`'s key,
+    /// `Err(pos)` with the insertion position otherwise (P-ORDER).
+    pub fn leaf_find(&self, key: &[u8]) -> Result<Result<usize, usize>, StoreError> {
+        if self.h.kind != PageKind::Leaf {
+            return Err(corrupt("leaf_find on an inner page"));
+        }
+        let mut lo = 0usize;
+        let mut hi = self.h.nslots;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let (midkey, _) = self.leaf_cell(mid)?;
+            if midkey < key {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if lo < self.h.nslots {
+            let (k, _) = self.leaf_cell(lo)?;
+            if k == key {
+                return Ok(Ok(lo));
+            }
+        }
+        Ok(Err(lo))
+    }
+
+    /// Route `key` through an inner page: returns the child index
+    /// (`0..=nslots`; `nslots` means the right-most child) and the child id.
+    ///
+    /// Routing rule: the first cell whose separator is strictly greater than
+    /// the key wins; a key equal to a separator belongs to the subtree at or
+    /// right of it, because separators are always the first key of the page to
+    /// their right (P-SPLIT).
+    pub fn inner_route(&self, key: &[u8]) -> Result<(usize, PageId), StoreError> {
+        if self.h.kind != PageKind::Inner {
+            return Err(corrupt("inner_route on a leaf"));
+        }
+        let mut lo = 0usize;
+        let mut hi = self.h.nslots;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let (_, midsep) = self.inner_cell(mid)?;
+            if midsep > key {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        if lo < self.h.nslots {
+            let (child, _) = self.inner_cell(lo)?;
+            Ok((lo, child))
+        } else {
+            Ok((lo, self.h.right_child))
+        }
+    }
+
+    /// Find the cell whose child pointer is `child`, if present. Inner pages
+    /// point at each child at most once.
+    pub fn inner_child_index(&self, child: PageId) -> Result<Option<usize>, StoreError> {
+        if self.h.kind != PageKind::Inner {
+            return Err(corrupt("inner_child_index on a leaf"));
+        }
+        for i in 0..self.h.nslots {
+            if self.inner_cell(i)?.0 == child {
+                return Ok(Some(i));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Binary-search an inner page for `sep`: `Ok(i)` if cell `i`'s separator
+    /// equals it, `Err(pos)` with the insertion position otherwise. The tree
+    /// uses this to place a new child pointer after a split.
+    pub fn inner_cell_position(&self, sep: &[u8]) -> Result<Result<usize, usize>, StoreError> {
+        if self.h.kind != PageKind::Inner {
+            return Err(corrupt("inner_cell_position on a leaf"));
+        }
+        let mut lo = 0usize;
+        let mut hi = self.h.nslots;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let (_, msep) = self.inner_cell(mid)?;
+            if msep < sep {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if lo < self.h.nslots {
+            let (_, s) = self.inner_cell(lo)?;
+            if s == sep {
+                return Ok(Ok(lo));
+            }
+        }
+        Ok(Err(lo))
+    }
+}
+
 /// The page kind.
 pub fn kind(buf: &[u8]) -> Result<PageKind, StoreError> {
     Ok(header(buf)?.kind)
@@ -703,63 +944,17 @@ pub fn kind(buf: &[u8]) -> Result<PageKind, StoreError> {
 
 /// Raw slot `i` as `(offset, len)` within the cell area (P-LAYOUT).
 pub fn slot(buf: &[u8], i: usize) -> Result<(usize, usize), StoreError> {
-    let h = header(buf)?;
-    if i >= h.nslots {
-        return Err(corrupt("slot index out of range"));
-    }
-    let off = u16_rd(buf, HEADER + SLOT * i)? as usize;
-    let len = u16_rd(buf, HEADER + SLOT * i + 2)? as usize;
-    if off < h.free_end || off + len > buf.len() {
-        return Err(corrupt("cell outside the cell area"));
-    }
-    Ok((off, len))
+    Body::parse(buf)?.slot(i)
 }
 
-/// Leaf cell `i` as `(key, value)` byte strings.
-///
-/// Card A-4a (A-2-F2): the cell's length sum is checked, so that on a 32-bit
-/// target, where a `vlen` near `u32::MAX` could pass `usize`, the sum is
-/// `Corrupt` and never an arithmetic overflow.
+/// [`Body::leaf_cell`] on a page parsed here.
 pub fn leaf_cell(buf: &[u8], i: usize) -> Result<(&[u8], &[u8]), StoreError> {
-    let (off, len) = slot(buf, i)?;
-    let cell = buf
-        .get(off..off + len)
-        .ok_or_else(|| corrupt("cell out of bounds"))?;
-    let klen = u16_rd(cell, 0)? as usize;
-    let vlen = u32_rd(cell, 2)? as usize;
-    let key_end = LEAF_HDR
-        .checked_add(klen)
-        .ok_or_else(|| corrupt("leaf cell length mismatch"))?;
-    let total = key_end
-        .checked_add(vlen)
-        .ok_or_else(|| corrupt("leaf cell length mismatch"))?;
-    if total != len {
-        return Err(corrupt("leaf cell length mismatch"));
-    }
-    let key = cell
-        .get(LEAF_HDR..key_end)
-        .ok_or_else(|| corrupt("key out of bounds"))?;
-    let val = cell
-        .get(key_end..total)
-        .ok_or_else(|| corrupt("value out of bounds"))?;
-    Ok((key, val))
+    Body::parse(buf)?.leaf_cell(i)
 }
 
-/// Inner cell `i` as `(child page id, separator key)`.
+/// [`Body::inner_cell`] on a page parsed here.
 pub fn inner_cell(buf: &[u8], i: usize) -> Result<(PageId, &[u8]), StoreError> {
-    let (off, len) = slot(buf, i)?;
-    let cell = buf
-        .get(off..off + len)
-        .ok_or_else(|| corrupt("cell out of bounds"))?;
-    let klen = u16_rd(cell, 0)? as usize;
-    let child = PageId(u64_rd(cell, 2)?);
-    if INNER_HDR + klen != len {
-        return Err(corrupt("inner cell length mismatch"));
-    }
-    let key = cell
-        .get(INNER_HDR..)
-        .ok_or_else(|| corrupt("key out of bounds"))?;
-    Ok((child, key))
+    Body::parse(buf)?.inner_cell(i)
 }
 
 /// Bytes free between the slot array and the cell area (holes not included).
@@ -782,10 +977,11 @@ pub fn free_bytes(buf: &[u8]) -> Result<usize, StoreError> {
 /// lengths sum past the cell area are [`StoreError::Corrupt`], never an
 /// arithmetic panic (P-PARSE).
 pub fn hole_bytes(buf: &[u8]) -> Result<usize, StoreError> {
-    let h = header(buf)?;
+    let body = Body::parse(buf)?;
+    let h = body.header();
     let mut live = 0usize;
     for i in 0..h.nslots {
-        let (_, len) = slot(buf, i)?;
+        let (_, len) = body.slot(i)?;
         live += len;
     }
     buf.len()
@@ -822,77 +1018,19 @@ pub fn is_safe(buf: &[u8]) -> Result<bool, StoreError> {
     Ok(free >= need)
 }
 
-/// Binary-search a leaf for `key`: `Ok(i)` if it equals slot `i`'s key,
-/// `Err(pos)` with the insertion position otherwise (P-ORDER).
+/// [`Body::leaf_find`] on a page parsed here.
 pub fn leaf_find(buf: &[u8], key: &[u8]) -> Result<Result<usize, usize>, StoreError> {
-    let h = header(buf)?;
-    if h.kind != PageKind::Leaf {
-        return Err(corrupt("leaf_find on an inner page"));
-    }
-    let mut lo = 0usize;
-    let mut hi = h.nslots;
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        let (midkey, _) = leaf_cell(buf, mid)?;
-        if midkey < key {
-            lo = mid + 1;
-        } else {
-            hi = mid;
-        }
-    }
-    if lo < h.nslots {
-        let (k, _) = leaf_cell(buf, lo)?;
-        if k == key {
-            return Ok(Ok(lo));
-        }
-    }
-    Ok(Err(lo))
+    Body::parse(buf)?.leaf_find(key)
 }
 
-/// Route `key` through an inner page: returns the child index
-/// (`0..=nslots`; `nslots` means the right-most child) and the child id.
-///
-/// Routing rule: the first cell whose separator is strictly greater than
-/// the key wins; a key equal to a separator belongs to the subtree at or
-/// right of it, because separators are always the first key of the page to
-/// their right (P-SPLIT).
+/// [`Body::inner_route`] on a page parsed here.
 pub fn inner_route(buf: &[u8], key: &[u8]) -> Result<(usize, PageId), StoreError> {
-    let h = header(buf)?;
-    if h.kind != PageKind::Inner {
-        return Err(corrupt("inner_route on a leaf"));
-    }
-    let mut lo = 0usize;
-    let mut hi = h.nslots;
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        let (_, midsep) = inner_cell(buf, mid)?;
-        if midsep > key {
-            hi = mid;
-        } else {
-            lo = mid + 1;
-        }
-    }
-    if lo < h.nslots {
-        let (child, _) = inner_cell(buf, lo)?;
-        Ok((lo, child))
-    } else {
-        Ok((lo, h.right_child))
-    }
+    Body::parse(buf)?.inner_route(key)
 }
 
-/// Find the cell whose child pointer is `child`, if present. Inner pages
-/// point at each child at most once.
+/// [`Body::inner_child_index`] on a page parsed here.
 pub fn inner_child_index(buf: &[u8], child: PageId) -> Result<Option<usize>, StoreError> {
-    let h = header(buf)?;
-    if h.kind != PageKind::Inner {
-        return Err(corrupt("inner_child_index on a leaf"));
-    }
-    for i in 0..h.nslots {
-        if inner_cell(buf, i)?.0 == child {
-            return Ok(Some(i));
-        }
-    }
-    Ok(None)
+    Body::parse(buf)?.inner_child_index(child)
 }
 
 /// Replace the separator of cell `i`, keeping its position and child. The
@@ -916,32 +1054,9 @@ pub fn inner_replace_sep(buf: &mut [u8], i: usize, sep: &[u8]) -> Result<bool, S
     Ok(false)
 }
 
-/// Binary-search an inner page for `sep`: `Ok(i)` if cell `i`'s separator
-/// equals it, `Err(pos)` with the insertion position otherwise. The tree
-/// uses this to place a new child pointer after a split.
+/// [`Body::inner_cell_position`] on a page parsed here.
 pub fn inner_cell_position(buf: &[u8], sep: &[u8]) -> Result<Result<usize, usize>, StoreError> {
-    let h = header(buf)?;
-    if h.kind != PageKind::Inner {
-        return Err(corrupt("inner_cell_position on a leaf"));
-    }
-    let mut lo = 0usize;
-    let mut hi = h.nslots;
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        let (_, msep) = inner_cell(buf, mid)?;
-        if msep < sep {
-            lo = mid + 1;
-        } else {
-            hi = mid;
-        }
-    }
-    if lo < h.nslots {
-        let (_, s) = inner_cell(buf, lo)?;
-        if s == sep {
-            return Ok(Ok(lo));
-        }
-    }
-    Ok(Err(lo))
+    Body::parse(buf)?.inner_cell_position(sep)
 }
 
 /// Write leaf cell `(key, value)` at `pos` (its sorted position; the key
@@ -1095,11 +1210,12 @@ fn has_room(buf: &[u8], need: usize) -> Result<bool, StoreError> {
 /// overlap fill at most the cell area, so their compacted top `cur` is never
 /// below `free_end`; `cur < free_end` is the overlap.
 pub fn compact(buf: &mut [u8]) -> Result<(), StoreError> {
-    let h = header(buf)?;
+    let body = Body::parse(buf)?;
+    let h = *body.header();
     let ps = buf.len();
     let mut cells: Vec<(usize, usize)> = Vec::with_capacity(h.nslots);
     for i in 0..h.nslots {
-        cells.push(slot(buf, i)?);
+        cells.push(body.slot(i)?);
     }
     // Place the cells from the page end downwards, in slot order, through a
     // scratch copy: source and target ranges may overlap.
@@ -1166,16 +1282,17 @@ fn leaf_cells_with_pending(
     left: &[u8],
     pending: (&[u8], &[u8]),
 ) -> Result<Vec<LeafBytes>, StoreError> {
-    if header(left)?.kind != PageKind::Leaf {
+    let body = Body::parse(left)?;
+    let h = body.header();
+    if h.kind != PageKind::Leaf {
         return Err(corrupt("leaf_split on an inner page"));
     }
     let mut cells: Vec<LeafBytes> = Vec::new();
-    let h = header(left)?;
     for i in 0..h.nslots {
-        let (k, v) = leaf_cell(left, i)?;
+        let (k, v) = body.leaf_cell(i)?;
         cells.push((k.to_vec(), v.to_vec()));
     }
-    let pos = match leaf_find(left, pending.0)? {
+    let pos = match body.leaf_find(pending.0)? {
         Ok(_) => return Err(corrupt("pending insert already present")),
         Err(p) => p,
     };
@@ -1283,13 +1400,14 @@ pub fn inner_split(
     right: &mut [u8],
     pending: (PageId, &[u8]),
 ) -> Result<Vec<u8>, StoreError> {
-    let h = header(left)?;
+    let body = Body::parse(left)?;
+    let h = *body.header();
     if h.kind != PageKind::Inner {
         return Err(corrupt("inner_split on a leaf"));
     }
     let mut cells: Vec<InnerBytes> = Vec::new();
     for i in 0..h.nslots {
-        let (child, key) = inner_cell(left, i)?;
+        let (child, key) = body.inner_cell(i)?;
         cells.push((child, key.to_vec()));
     }
     let mut pos = cells.len();

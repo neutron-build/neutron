@@ -106,7 +106,7 @@ use super::plan::{self, InnerCells, Plan};
 use super::{Events, Inserted, fire};
 use crate::buf::{CreateOutcome, CreatedPage, HeldPage, Hold, LpidAlloc, PageKey, Pool};
 use crate::entry;
-use crate::page::{self, Kind, PageKind};
+use crate::page::{self, Body, Kind, PageKind};
 use crate::prune;
 use crate::store::{PageId, StoreError};
 use crate::sync::Primitives;
@@ -309,12 +309,11 @@ pub(super) fn descend<'o, H: File, P: Primitives>(
         let step = {
             let cur = top(op)?;
             let named = cur.page.key();
-            let h = page::header(&cur.page).map_err(|err| damaged(named, err))?;
-            if h.kind == PageKind::Leaf {
+            let body = Body::parse(&cur.page).map_err(|err| damaged(named, err))?;
+            if body.header().kind == PageKind::Leaf {
                 break;
             }
-            let (_, child) =
-                page::inner_route(&cur.page, key).map_err(|err| damaged(named, err))?;
+            let (_, child) = body.inner_route(key).map_err(|err| damaged(named, err))?;
             let next = depth.saturating_add(1);
             if next > h_max {
                 return Err(StoreError::HeightBound {
@@ -408,8 +407,12 @@ fn leaf_step<'o, H: File, P: Primitives>(
     {
         let leaf = top(op)?;
         let named = leaf.page.key();
-        if let Ok(i) = page::leaf_find(&leaf.page, args.key).map_err(|err| damaged(named, err))? {
-            let (_, held) = page::leaf_cell(&leaf.page, i).map_err(|err| damaged(named, err))?;
+        let body = Body::parse(&leaf.page).map_err(|err| damaged(named, err))?;
+        if let Ok(i) = body
+            .leaf_find(args.key)
+            .map_err(|err| damaged(named, err))?
+        {
+            let (_, held) = body.leaf_cell(i).map_err(|err| damaged(named, err))?;
             if held == args.value {
                 // Identical: no mutation; `run`'s `finish` releases
                 // everything and fires `GateReleased { mutated: false }`.
@@ -564,10 +567,11 @@ type BorrowedCells<'a> = Vec<(&'a [u8], &'a [u8])>;
 
 /// The cells of a leaf, as [`prune::marks`] takes them.
 fn leaf_cells(buf: &[u8]) -> Result<BorrowedCells<'_>, StoreError> {
-    let h = page::header(buf)?;
-    let mut cells: BorrowedCells<'_> = Vec::with_capacity(h.nslots);
-    for i in 0..h.nslots {
-        cells.push(page::leaf_cell(buf, i)?);
+    let body = Body::parse(buf)?;
+    let nslots = body.header().nslots;
+    let mut cells: BorrowedCells<'_> = Vec::with_capacity(nslots);
+    for i in 0..nslots {
+        cells.push(body.leaf_cell(i)?);
     }
     Ok(cells)
 }
