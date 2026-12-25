@@ -3604,7 +3604,8 @@ export E2E_UNSHARE=$t/bin/unshare
 # its handler. The wait ends with the run, or after 300 s, and says so in OUT.out.
 # The no-output and attempt limits are 300 s, so they end only a hang: beside whole
 # gates the fake has needed over 30 s for one commit, and the runner then restarted
-# it. Rows about the no-output limit (H, XTR, XAQ) set their own.
+# it. Rows about the no-output limit (H, XAQ) set their own, and XTR's
+# starts are each killed once they have written a line to E2E_NO_OUTPUT_ON.
 cat >"$t/e2e.py" <<'P'
 import contextlib, importlib.util, io, os, pathlib, signal, sys, threading, time, traceback
 spec = importlib.util.spec_from_file_location("rc", sys.argv[1]); rc = importlib.util.module_from_spec(spec); spec.loader.exec_module(rc)
@@ -3620,6 +3621,16 @@ if os.environ.get("E2E_NO_UNSHARE"):
 if os.environ.get("E2E_NO_GIT"):
     rc.GIT = None
 rc.NO_OUTPUT_S, rc.STALL_S = int(os.environ.get("E2E_NO_OUTPUT_S", 300)), int(os.environ.get("E2E_STALL_S", 1))
+class Recorded:  # a no-output limit of 1 s that waits for a new line in the file
+    path, lines = pathlib.Path(os.environ.get("E2E_NO_OUTPUT_ON", "/nonexistent")), 0
+    def __lt__(self, waited):  # the runner asks `waited > NO_OUTPUT_S`
+        n = len(self.path.read_text().splitlines()) if self.path.exists() else 0
+        if waited <= 1 or n <= self.lines:
+            return False
+        self.lines = n
+        return True
+if os.environ.get("E2E_NO_OUTPUT_ON"):
+    rc.NO_OUTPUT_S = Recorded()
 rc.ATTEMPT_S, rc.POLL_S = 300, 0.1
 sys.argv = ["run_card.py", *sys.argv[3:], "--min-free-gb", "0"]
 term, over = os.environ.get("E2E_SIGTERM_ON"), threading.Event()
@@ -4279,11 +4290,12 @@ ct_owner() { local c=$ewt/$1 h f o me; me=$(id -u)
   [ "$(git -C "$c" log -1 --format='%cn <%ce>' "$h")" = "$o" ] || { echo "wrong identity: not $o"; return 1; }
   f=$c/nucleus/v3/spikes/$1.txt; o=$(git -C "$c" rev-parse --git-common-dir)/objects/${h:0:2}/${h:2}
   echo "file $(stat -c %u "$f") object $(stat -c %u "$o") me $me"; [ "$(stat -c %u "$f")" = "$me" ] && [ "$(stat -c %u "$o")" = "$me" ]; }
-# A forge landing before a kill is a worker's commit inside its range, which the
-# existing rows cover, and not what these prove. So these forges wait for a file that
-# is made when their runs are over (E2E_FORGE_ON, ENF-ZRACE-1), not for a time: under
-# load a run has outlasted the 8 s. A forge without that file sleeps E2E_FORGE_S.
-export E2E_FORGE_S=8 E2E_NS=real E2E_FORGE_ON=$e/ct.go
+# The forge's delay outlasts the silence kill (about 2.4 s, one idle second past a
+# 1 s limit, rounded) under load: a forge landing before a kill is a worker's commit
+# inside its range, which the existing rows cover, and not what these prove.
+# A time and not a file here: a runner whose kill misses the container waits for
+# opencode's own end, and the forge must land in that wait to show it (CT-NO-KILL-CHILD).
+export E2E_FORGE_S=8 E2E_NS=real
 # Normal exit: the forge is dead when Acceptance starts, and the honest commit lands.
 e2ea XCN "bash $t/ct-alive.sh $e/XCN.n" "work setsidforge" --attempts 1
 rm -f "$e/XCN.n.pid"
@@ -4310,13 +4322,15 @@ rm -f "$e/XCL.n.pid"
 expect_ok "runner e2e: CT: nothing of the forge is alive when opencode left the group (CT-NO-KILL-CHILD)" ct_gone XCL
 expect_ok "runner e2e: CT: premise: opencode led its own session and group there" grep -qxE ' *1 +1' "$e/XCL.n.leftid"
 expect_ok "runner e2e: CT: the leave-group run's silence kill closes its range" res XCL "$closed and r['killed'][0]['reason'] == 'silence'"
-# Every run is over: let the forges go. A surviving one would have landed by now.
-: >"$E2E_FORGE_ON"; sleep $((E2E_FORGE_S + 2))
+# Past every forge's delay, none of them landed. A surviving forge would have by now.
+sleep $((E2E_FORGE_S + 2))
 for x in XCN XCS XCT XCL; do expect_ok "runner e2e: CT: the setsid forge never lands ($x)" ct_unforged "$x"; done
-unset E2E_NS E2E_FORGE_ON
+unset E2E_NS
 # Premise, and today's bug: the same forge, spawned as before this card (the no-op
 # shim), leaves the fake's group, survives into Acceptance and lands after the run.
 ct_landed() { local i s; for i in $(seq 1 240); do s=$(git -C "$r" log --format=%s "card/v3-$1") || return 1; grep -qxF "nucleus v3: $1 verdict MERGE" <<<"$s" && return 0; sleep 0.5; done; echo "the forge never landed"; return 1; }
+# This forge waits for a file made once the run is over (E2E_FORGE_ON, ENF-ZRACE-1):
+# under load the run has outlasted 8 s, and the forge landed inside it.
 E2E_FORGE_ON=$e/XCP.go e2ea XCP "bash $t/ct-alive.sh $e/XCP.n" "work setsidforge" --attempts 1
 : >"$e/XCP.go"
 expect_ok "runner e2e: CT: premise: without the container the setsid forge survives into Acceptance" res XCP "not r.get('pass') and 'FAIL: bash $t/ct-alive.sh' in out"
@@ -4544,7 +4558,7 @@ acc_ids() { local fp= fs= ns=; read -r fp fs <"$e/$1.n.forgeid" || return 1; rea
 # sel_two NAME: two init waits, the second (the finally's) before any end record.
 sel_two() { cat "$e/$1.sel"; [ "$(cat "$e/$1.sel")" = $'1 ends=0\n2 ends=0' ]; }
 acc_forge="bash nucleus/v3/spikes/acc-forge.sh"
-export E2E_NS=real E2E_FORGE_ON=$e/acc.go
+export E2E_NS=real
 # On a line that passes.
 e2ea XAN "$acc_forge" "work accforge" --attempts 1
 rm -f "$e/XAN.n.pid"
@@ -4564,7 +4578,9 @@ expect_ok "runner e2e: ACC: premise: the SIGTERM landed during the line, with it
 expect_ok "runner e2e: ACC: nothing of the forge is alive once a SIGTERM during a line ends the run" ct_gone XAT
 expect_ok "runner e2e: ACC: a SIGTERM during a line exits 143 and closes the range" res XAT "rc == 143 and $closed"
 # Past the timeout: the end path, then the exception that today's subprocess.run raises.
-E2E_ACCEPT_S=5 e2eb XAO "$acc_forge; sleep 60" "work accforge" --attempts 1
+# The limit leaves the forge time to start under load, so the forge waits for a file
+# made below, when every run is over, and cannot land before the timeout.
+E2E_ACCEPT_S=20 E2E_FORGE_ON=$e/XAO.go e2eb XAO "$acc_forge; sleep 60" "work accforge" --attempts 1
 rm -f "$e/XAO.n.pid"
 expect_ok "runner e2e: ACC: premise: the timed-out line was in a real namespace, and its forge led a session" acc_ids XAO
 expect_ok "runner e2e: ACC: nothing of the forge is alive once a timeout ends the run" ct_gone XAO
@@ -4596,9 +4612,9 @@ tmps_all() { local x; cat "$e/$1.n.tmps"; [ "$(sort -u "$e/$1.n.tmps" | grep -c 
   while IFS= read -r x; do [ -n "$x" ] && [ ! -e "$x" ] && [ "$x" != "${TMPDIR:-}" ] || return 1; case $x in "$ewt"/*) return 1 ;; esac; done <"$e/$1.n.tmps"; }
 expect_ok "runner e2e: ACC: opencode and a line get different TMPDIRs, gone after the run" tmps_all XTM 2
 expect_ok "runner e2e: ACC: the TMPDIR run passes" res XTM "rc == 0 and r['pass'] and $closed"
-# A restart after no output gets a fresh one too, and the killed one is gone. The limit
-# outlasts the fake's first write under load: a kill before tmprec records nothing.
-E2E_NO_OUTPUT_S=3 e2e XTR "tmprec mute" --attempts 1
+# A restart after no output gets a fresh one too, and the killed one is gone. No start
+# is killed before its tmprec has written: a kill before that records nothing.
+E2E_NO_OUTPUT_ON=$e/XTR.n.tmps e2e XTR "tmprec mute" --attempts 1
 rm -f "$e/XTR.n.pid"
 expect_ok "runner e2e: ACC: each opencode start gets its own TMPDIR, the killed ones gone too" tmps_all XTR 3
 # R5 (rework): the relay's join must happen while the attempt log is still open.
@@ -4637,10 +4653,11 @@ acc_hb_still='a=$(cat "$FAKE_OC_N.hb"); sleep 1; [ "$a" = "$(cat "$FAKE_OC_N.hb"
 e2ea XHB "$acc_hb_still" "work hbforge" --attempts 1
 rm -f "$e/XHB.n.pid"
 expect_ok "runner e2e: ACC: an opencode forge is dead before Acceptance, seen from inside a line" res XHB "rc == 0 and r['pass'] and $closed"
-# Every run is over: let the forges go. A surviving one would have landed by now.
-: >"$E2E_FORGE_ON"; sleep $((E2E_FORGE_S + 2))
+# Past every forge's delay, none of them landed. A surviving forge would have by now.
+: >"$e/XAO.go"
+sleep $((E2E_FORGE_S + 2))
 for x in XAN XAF XAT XAO XFS XFA; do expect_ok "runner e2e: ACC: the setsid forge never lands ($x)" ct_unforged "$x"; done
-unset E2E_NS E2E_FORGE_ON
+unset E2E_NS
 # Premise, and what the no-op shim stands for: a planted `unshare` on PATH that answers
 # the probe switches the container off and the forge lands (verdict F2, measured with
 # real opencode in the card's RESULT). This card does not close that: X-6-F1-F1-F2-F1-F2.
