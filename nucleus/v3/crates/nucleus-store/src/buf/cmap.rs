@@ -1367,7 +1367,7 @@ impl<H: File, P: Primitives> Pool<H, P> {
     /// the map's own, each raised.
     #[cfg(feature = "test-hooks")]
     pub fn set_open_home_for_tests(&self, i: u64, home: Ref) -> Result<(), StoreError> {
-        let parked = |at: PageKey| self.fire_wb(HookPoint::MapLatchParked, at, NO_FRAME);
+        let parked = |point: HookPoint, at: PageKey| self.map_seam(point, at);
         let list = &self.own(self.writeback())?.list;
         self.cmap()?
             .set_mapleaf_ref(i, home, &parked, &|| {}, list, &self.poison)?;
