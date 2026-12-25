@@ -53,8 +53,8 @@
 //! (`t_prune_split_shape`); here it has this function and its test.
 //!
 //! The cells are entries as the tree wrote them, each one `validate_entry`
-//! admits (tags 4, 5 and 8 included, which the tree will hold once card A-5
-//! builds chains). What another cell gets is not specified, beyond this: a
+//! admits, or a chain-bearing one (tags 4, 5 and 8), which the tree holds
+//! since card A-5-B. What another cell gets is not specified, beyond this: a
 //! cell whose key or value does not decode is [`StoreError::Corrupt`].
 //!
 //! Test `prune_marks_exhaustive` (tests/prune_marks.rs), with its proptest
