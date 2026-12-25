@@ -43,6 +43,17 @@
 //!   `AllocRestart::leaves` (card A-4a-F). Tests `restart_finds_mapleaf_made`,
 //!   `create_grows_map`; mutants MAPLEAF-CREATE-AGAIN (S-STORE's
 //!   MAPLEAF-CREATE-UNCONDITIONAL in this form), A4-NO-GROWTH.
+//! - **A4 in place** (§5.6 "Restart": an allocation made after the
+//!   operation's first mutation "pins it **in place**, under its own
+//!   operation's gate hold and with no latch held but its leaf's ... it reads
+//!   a MapLeaf that is not resident, and makes one that does not exist yet by
+//!   the restart's steps above, in their order ... It takes no gate of its
+//!   own"; card A-5-B): [`pin_mapleaf_in_place`], for a chain's build, runs
+//!   A4 under the gate it is given, with [`Hold::mutated`] at its frame
+//!   requests. Nothing else of A4 differs. Tests `chain_build_makes_mapleafs`,
+//!   `t_chain_build_shape`, `chain_waits_for_a_frame`,
+//!   `chain_two_builds_one_mapleaf`; mutants OWN-GATE,
+//!   MAPLEAF-CREATE-UNCONDITIONAL.
 //! - **A5, the bound** (§5.6, S-STORE 7.28: "with no concurrent allocation
 //!   and no change to its path, an allocation restarts at most once in all,
 //!   however many MapLeafs its LPIDs lie under, since its one restart pins
@@ -96,17 +107,39 @@ pub(super) fn pin_mapleaf<'o, H: File, P: Primitives>(
     pool: &'o Pool<H, P>,
     leaf: u64,
 ) -> Result<Pin<'o, H, P>, StoreError> {
-    let mut step = MapLeafStep::new(pool);
+    let mut step = MapLeafStep::new(pool, None);
     match step.run(leaf) {
         Ok(pin) => Ok(pin),
         Err(e) => Err(pool.fail_stop(e, step)),
     }
 }
 
-/// What A4 holds, in release order (card A-4a-B, Work 6): the MapLeaf it made
+/// [`pin_mapleaf`] in place (S-STORE §5.6 "Restart"; card A-5-B): for a gated
+/// operation past its first mutation, whose gate is `gate` and which holds no
+/// latch but its leaf's (§6.7 "Building"). The same steps in the same order
+/// read a MapLeaf that is not resident and make one that does not exist yet,
+/// with two differences: the step takes no gate of its own, which would wait
+/// behind a flip that waits for the operation's, and its frame requests never
+/// ask it to restart. An error marks the store here, before the step's own
+/// latches go; the operation's leaf and gate are its caller's, which ends
+/// with the error.
+pub(super) fn pin_mapleaf_in_place<'o, H: File, P: Primitives>(
+    pool: &'o Pool<H, P>,
+    leaf: u64,
+    gate: &GateHold<'o, H, P>,
+) -> Result<Pin<'o, H, P>, StoreError> {
+    let mut step = MapLeafStep::new(pool, Some(gate));
+    match step.run(leaf) {
+        Ok(pin) => Ok(pin),
+        Err(e) => Err(pool.fail_stop(e, step)),
+    }
+}
+
+/// What A4 holds, in release order (card A-4a-B, Work 6; `under` is the
+/// caller's and is not released): the MapLeaf it made
 /// (its exclusive latch, then its pin), the MapInner's latch, the frame it
 /// reserved, and the gate of its own.
-struct MapLeafStep<'o, H: File, P: Primitives> {
+struct MapLeafStep<'g, 'o, H: File, P: Primitives> {
     /// The pool.
     pool: &'o Pool<H, P>,
     /// The MapLeaf the step made, born under its creator's latch.
@@ -115,27 +148,40 @@ struct MapLeafStep<'o, H: File, P: Primitives> {
     parent: Option<LeafParent<P>>,
     /// The frame obtained first, holding no latch (§5.6 "Restart").
     reserved: Option<FrameReservation<'o, H, P>>,
-    /// The step's own gate.
+    /// The step's own gate; `None` in place.
     gate: Option<GateHold<'o, H, P>>,
+    /// The gate of the operation the step runs inside, past its first
+    /// mutation; the step then takes and releases none.
+    under: Option<&'g GateHold<'o, H, P>>,
 }
 
-impl<'o, H: File, P: Primitives> MapLeafStep<'o, H, P> {
+impl<'g, 'o, H: File, P: Primitives> MapLeafStep<'g, 'o, H, P> {
     /// A step that holds nothing.
-    fn new(pool: &'o Pool<H, P>) -> Self {
+    fn new(pool: &'o Pool<H, P>, under: Option<&'g GateHold<'o, H, P>>) -> Self {
         MapLeafStep {
             pool,
             created: None,
             parent: None,
             reserved: None,
             gate: None,
+            under,
         }
     }
 
     /// The step's gate: an engine invariant violation if it holds none.
     fn gate(&self) -> Result<&GateHold<'o, H, P>, StoreError> {
-        self.gate
-            .as_ref()
+        self.under
+            .or(self.gate.as_ref())
             .ok_or_else(|| internal("the restart's MapLeaf step holds no gate (S-STORE §5.6)"))
+    }
+
+    /// What the step's frame acquisitions hold: past a first mutation they
+    /// never restart (S-STORE §5.6).
+    fn hold(&self) -> Result<Hold<'_, 'o, H, P>, StoreError> {
+        Ok(match self.under {
+            Some(gate) => Hold::mutated(gate),
+            None => Hold::gated(self.gate()?),
+        })
     }
 
     /// A4 on MapLeaf `leaf`. Every fallible call is made with what the step
@@ -143,10 +189,13 @@ impl<'o, H: File, P: Primitives> MapLeafStep<'o, H, P> {
     fn run(&mut self, leaf: u64) -> Result<Pin<'o, H, P>, StoreError> {
         let pool = self.pool;
         let key = PageKey::MapLeaf(leaf);
-        // A gated operation of its own, holding no other latch: the gate, then
+        // A gated operation of its own, holding no other latch, or in place
+        // under its caller's gate and leaf latch: the gate, then
         // the frame, holding no latch, since obtaining one may evict (§5.2).
-        self.gate = Some(pool.gate_shared()?);
-        let res = pool.reserve_with(&Hold::gated(self.gate()?))?;
+        if self.under.is_none() {
+            self.gate = Some(pool.gate_shared()?);
+        }
+        let res = pool.reserve_with(&self.hold()?)?;
         self.reserved = Some(res);
         // Any missing level or MapInner above the MapLeaf, in this same
         // operation (§4.1 "Growth").
@@ -198,7 +247,7 @@ impl<'o, H: File, P: Primitives> MapLeafStep<'o, H, P> {
                 // the MapLeaf or wait for another thread's load of it"
                 // (§5.3, §5.4): the frame goes back with the latch.
                 self.release_latches();
-                match pool.pin_page(key, &Hold::gated(self.gate()?))? {
+                match pool.pin_page(key, &self.hold()?)? {
                     PinOutcome::Pinned(p) => p,
                     PinOutcome::Unmapped => {
                         return Err(internal(
