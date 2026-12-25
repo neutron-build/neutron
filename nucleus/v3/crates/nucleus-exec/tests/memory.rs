@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use nucleus_exec::context::Cause;
 use nucleus_exec::memory::{Account, Capped, List, Reservation};
-use nucleus_exec::{ExecError, Kind, Vector};
+use nucleus_exec::{BATCH_ROWS, Context, ExecError, Kind, Vector};
 
 #[test]
 fn a_refused_charge_changes_nothing_at_any_level() {
@@ -275,4 +275,17 @@ fn what_the_allocator_refuses_is_out_of_memory() {
         let mut list: List<u64> = List::new(&of);
         assert_eq!(refused(list.room(bytes / 8).unwrap_err()), before);
     }
+}
+
+/// A context that was given nothing has PG 17's settings, and refuses what it cannot know.
+#[test]
+fn a_context_that_was_given_nothing() {
+    let cx = Context::new(Capped::new(1 << 10, None));
+    assert_eq!((cx.batch_rows, cx.parameters.len()), (BATCH_ROWS, 0));
+    assert_eq!((cx.settings.extra_float_digits, cx.times), (1, None));
+    let mut bytes = [7; 3];
+    for asked in [cx.host.now().map(|_| ()), cx.host.random(&mut bytes)] {
+        assert_eq!(asked.unwrap_err().parts().sqlstate, "XX000");
+    }
+    assert_eq!((bytes, cx.interrupted()), ([7; 3], Ok(())));
 }

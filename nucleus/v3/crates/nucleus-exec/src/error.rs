@@ -118,6 +118,7 @@ impl fmt::Display for Raised {
 
 /// Everything the executor can refuse.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum ExecError {
     /// A value's own error, raised by a function or by the storage behind the scan seam.
     #[error("{0}")]
