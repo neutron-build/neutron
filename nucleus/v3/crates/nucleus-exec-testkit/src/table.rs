@@ -7,13 +7,15 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-use nucleus_exec::memory::List;
-use nucleus_exec::pipeline::{Given, Operator, Pipeline};
+use nucleus_exec::context::{Cause, Interrupt};
+use nucleus_exec::memory::{Account, Capped, List};
+use nucleus_exec::pipeline::{Given, Operator, Pipeline, Start};
 use nucleus_exec::scan::{RelationId, Source, Storage};
-use nucleus_exec::{BATCH_ROWS, Batch, Context, ExecError, Kind};
+use nucleus_exec::{Batch, Context, ExecError, Kind};
 
-use crate::values::{Value, context, text, vector};
+use crate::values::{Value, text, vector};
 
 /// A table of the double.
 #[derive(Debug, Clone)]
@@ -75,6 +77,10 @@ impl Source for MemScan {
         self.failed = next.as_ref().err().cloned();
         next
     }
+
+    fn reset(&mut self) {
+        (self.at, self.failed) = (0, None);
+    }
 }
 
 impl MemScan {
@@ -135,35 +141,54 @@ impl MemScan {
 /// OFFSET and LIMIT.
 #[derive(Debug)]
 pub struct Limit {
-    /// How many rows are still to be left out.
-    pub skip: usize,
-    /// How many are still to be given.
-    pub take: usize,
+    skip: usize,
+    take: usize,
+    /// How many rows of this run it was given.
+    seen: usize,
+}
+
+impl Limit {
+    /// Leave `skip` rows out and give `take`.
+    pub fn of(skip: usize, take: usize) -> Limit {
+        Limit {
+            skip,
+            take,
+            seen: 0,
+        }
+    }
 }
 
 impl Operator for Limit {
-    fn wants_input(&self) -> bool {
-        self.take > 0
+    fn start(&mut self, _: &Context) -> Result<Start, ExecError> {
+        Ok(if self.take > 0 {
+            Start::Input
+        } else {
+            Start::Enough
+        })
     }
 
     fn push(&mut self, _: &Context, batch: &Batch) -> Result<Given, ExecError> {
-        let from = self.skip.min(batch.count());
-        let given = batch.part(from, self.take);
-        self.skip -= from;
-        self.take -= given.count();
+        let end = self.skip.saturating_add(self.take);
+        let from = self.skip.saturating_sub(self.seen);
+        let count = end - self.seen.max(self.skip);
+        self.seen += batch.count();
         Ok(Given {
-            batch: Some(given),
-            enough: self.take == 0,
+            batch: Some(batch.part(from, count)),
+            enough: self.seen >= end,
             ..Given::default()
         })
+    }
+
+    fn reset(&mut self) {
+        self.seen = 0;
     }
 }
 
 /// An operator that is looked at when it says that it has had enough. One that then keeps rows
 /// for [`Operator::finish`] loses them, at every batch size alike and without an error; so it
 /// is asked for its end here all the same, and the test fails when it gives something there.
-/// So is one that wants no input, which the driver tells of no end either, when it is put in.
-/// Every operator's own tests run it in this.
+/// So is one that wants no input, which the driver tells of no end either, at its start.
+/// Every operator's own tests run it in this, and by [`every_run`].
 #[derive(Debug)]
 pub struct Checked {
     operator: Box<dyn Operator>,
@@ -172,10 +197,7 @@ pub struct Checked {
 
 impl Checked {
     /// This operator, looked at.
-    pub fn of(mut operator: Box<dyn Operator>) -> Box<dyn Operator> {
-        if !operator.wants_input() {
-            nothing_owed(&mut *operator, &context(1 << 30, BATCH_ROWS).0);
-        }
+    pub fn of(operator: Box<dyn Operator>) -> Box<dyn Operator> {
         Box::new(Checked {
             operator,
             enough: false,
@@ -202,8 +224,12 @@ fn nothing_owed(operator: &mut dyn Operator, cx: &Context) {
 }
 
 impl Operator for Checked {
-    fn wants_input(&self) -> bool {
-        self.operator.wants_input()
+    fn start(&mut self, cx: &Context) -> Result<Start, ExecError> {
+        let start = self.operator.start(cx)?;
+        if start == Start::Enough {
+            nothing_owed(&mut *self.operator, cx);
+        }
+        Ok(start)
     }
 
     fn push(&mut self, cx: &Context, batch: &Batch) -> Result<Given, ExecError> {
@@ -219,10 +245,102 @@ impl Operator for Checked {
     fn finish(&mut self, cx: &Context) -> Result<Given, ExecError> {
         self.operator.finish(cx)
     }
+
+    fn reset(&mut self) {
+        self.enough = false;
+        self.operator.reset();
+    }
+}
+
+/// What a run gives: its rows, and the error it ends with.
+pub type Run = (Vec<String>, Option<ExecError>);
+
+/// [`drain`], and the proof that the plan runs again from wherever a run ends (D7): put back
+/// after its end, after each number of batches a caller may have taken, after a cancel at each
+/// of them, and after each of its charges was refused, it gives the same once more; and the
+/// memory it holds between two runs does not grow with their number. Every operator's own
+/// tests run it by this. A plan whose answer is another at every run (a volatile function, a
+/// log) goes by [`drain`].
+pub fn every_run(pipeline: &mut Pipeline, cx: &Context) -> Run {
+    let own = Capped::new(usize::MAX, Some(Arc::clone(&cx.account)));
+    let mut mine = cx.clone();
+    mine.account = Arc::<Capped>::clone(&own);
+    let first = drain(pipeline, &mine);
+    let again = |pipeline: &mut Pipeline, after: &str| {
+        pipeline.reset();
+        assert_eq!(drain(pipeline, &mine), first, "run again after {after}");
+        pipeline.reset();
+        own.used()
+    };
+    let held = again(pipeline, "its end");
+    assert!(again(pipeline, "its second end") <= held, "it holds more");
+    for stop in 0.. {
+        // The caller that wants no more, and the one that is stopped.
+        let taken = (0..stop).all(|_| matches!(pipeline.next(&mine), Ok(Some(_))));
+        again(pipeline, "an early end");
+        if !taken {
+            break;
+        }
+        (0..stop).for_each(|_| drop(pipeline.next(&mine)));
+        let mut stopped = mine.clone();
+        stopped.interrupt = Arc::new(Interrupt::default());
+        stopped.interrupt.set(Cause::Request);
+        let canceled = Err(ExecError::Canceled(Cause::Request));
+        assert_eq!(pipeline.next(&stopped).map(|_| ()), canceled);
+        again(pipeline, "a cancel");
+    }
+    for nth in 1.. {
+        let account = Nth::new(nth, Arc::<Capped>::clone(&own));
+        let mut short = mine.clone();
+        short.account = Arc::<Nth>::clone(&account);
+        drain(pipeline, &short);
+        again(pipeline, "a refusal");
+        if !account.hit() {
+            break;
+        }
+    }
+    first
+}
+
+/// An account that refuses its n-th charge, and no other.
+#[derive(Debug)]
+pub struct Nth {
+    left: AtomicUsize,
+    above: Arc<dyn Account>,
+}
+
+impl Nth {
+    /// Refuse the `nth` charge, from 1; the others are the account's `above`.
+    pub fn new(nth: usize, above: Arc<dyn Account>) -> Arc<Nth> {
+        Arc::new(Nth {
+            left: AtomicUsize::new(nth),
+            above,
+        })
+    }
+
+    /// Whether there were so many.
+    pub fn hit(&self) -> bool {
+        self.left.load(Ordering::Relaxed) == 0
+    }
+}
+
+impl Account for Nth {
+    fn charge(&self, bytes: usize) -> Result<(), ExecError> {
+        let left = self.left.load(Ordering::Relaxed);
+        self.left.store(left.saturating_sub(1), Ordering::Relaxed);
+        if left == 1 {
+            return Err(ExecError::OutOfMemory { wanted: bytes });
+        }
+        self.above.charge(bytes)
+    }
+
+    fn credit(&self, bytes: usize) {
+        self.above.credit(bytes);
+    }
 }
 
 /// Every row a pipeline gives, as `psql -At` prints them, and the error it ends with.
-pub fn drain(pipeline: &mut Pipeline, cx: &Context) -> (Vec<String>, Option<ExecError>) {
+pub fn drain(pipeline: &mut Pipeline, cx: &Context) -> Run {
     let mut lines = Vec::new();
     loop {
         match pipeline.next(cx) {

@@ -14,6 +14,9 @@
 //! - **C6** — a scan that is refused memory for a batch gives fewer rows, at least one; it is
 //!   53200 only when one row does not fit. Nothing above it can cut a batch that was never
 //!   made (D3 cuts those that were).
+//! - **C7** — a source that is put back to its start gives its first row next, as a new one
+//!   would, in the same snapshot, whatever the run before came to: an error is final for its
+//!   run and no longer.
 //!
 //! One scan is one reader. A scan that several workers share comes as a method of its own
 //! beside [`Storage::scan`], which gives a source for each of them, with the card that brings
@@ -37,6 +40,11 @@ pub trait Source: std::fmt::Debug + Send {
     /// an operator that pulls from it and was refused memory is given its own rows once more,
     /// and rows behind those that were lost, or `None`, would pass for all there are.
     fn next(&mut self, cx: &Context) -> Result<Option<Batch>, ExecError>;
+
+    /// Back to before the first row (C7), from wherever it is. It keeps the buffers it can use
+    /// again and charges nothing, so it cannot fail. What the next run gives may depend on the
+    /// parameters that [`Source::next`] is then given.
+    fn reset(&mut self);
 }
 
 /// The storage as the executor reads it, in the snapshot the caller gave it.
