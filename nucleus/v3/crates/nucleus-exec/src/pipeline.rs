@@ -68,9 +68,16 @@ pub trait Operator: std::fmt::Debug + Send {
     /// Before the first row of a run (D6), with this run's parameters: evaluate what is one
     /// value for the whole run, as LIMIT's count, and pull the other side of a join where the
     /// plan has PG 17 read that first. A join that PG 17 has ask for a row of its input first
-    /// (an outer join, a merge join, a hash join whose other side is dear) pulls it at the first
-    /// `push` instead, so that the error of that row comes first and none of the other side's
-    /// comes when there is no row.
+    /// pulls it at the first `push` instead, so that the error of that row comes first and none
+    /// of the other side's comes when there is no row. Which it is, the plan says, as 17.11
+    /// does it:
+    ///
+    /// - a hash join that keeps the unmatched rows of the other side (RIGHT, FULL, RIGHT ANTI)
+    ///   reads that side here, whatever the costs;
+    /// - one that keeps those of its own input alone (LEFT, ANTI) reads its own first row first;
+    /// - any other hash join, a semijoin too, goes by the costs: its own first row first when the
+    ///   other side is dear;
+    /// - a merge join and a nested loop read their own first row first, whichever rows they keep.
     ///
     /// An `Err` is the run's: there are no rows to give in halves, so memory that is refused
     /// here is 53200, unless the operator spills.

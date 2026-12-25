@@ -807,26 +807,41 @@ fn through(
 fn check(plan: &[Plan], rows: &[i32], broken: bool, refusals: bool) {
     let wanted = one_by_one(plan, rows, broken);
     let wanted = (wanted.0, wanted.1.to_owned());
-    for size in [1, 2, 3, 1024] {
-        let (cx, account) = context(1 << 20, size);
-        let run = if refusals { every_run } else { drain };
-        let got = through(plan, rows, broken, &cx, run);
-        assert_eq!(got, wanted, "batches of {size}: {plan:?}");
-        assert_eq!(account.used(), 0);
-        for nth in 1.. {
-            let (mut cx, own) = context(1 << 20, size);
-            let account = Nth::new(nth, Arc::clone(&cx.account));
-            cx.account = Arc::<Nth>::clone(&account);
-            if !refusals {
-                break;
-            }
-            let got = through(plan, rows, broken, &cx, drain);
-            let gone = got.1 == "53200" && wanted.0.starts_with(&got.0);
-            assert!(got == wanted || gone, "charge {nth}: {got:?} {plan:?}");
-            assert_eq!(own.used(), 0);
-            if !account.hit() {
-                break;
-            }
+    // Side by side: a size's run shares nothing with another's.
+    std::thread::scope(|sizes| {
+        for size in [1, 2, 3, 1024] {
+            let wanted = &wanted;
+            sizes.spawn(move || check_at(size, plan, rows, broken, refusals, wanted));
+        }
+    });
+}
+
+fn check_at(
+    size: usize,
+    plan: &[Plan],
+    rows: &[i32],
+    broken: bool,
+    refusals: bool,
+    wanted: &(Vec<i32>, String),
+) {
+    let (cx, account) = context(1 << 20, size);
+    let run = if refusals { every_run } else { drain };
+    let got = through(plan, rows, broken, &cx, run);
+    assert_eq!(&got, wanted, "batches of {size}: {plan:?}");
+    assert_eq!(account.used(), 0);
+    for nth in 1.. {
+        let (mut cx, own) = context(1 << 20, size);
+        let account = Nth::new(nth, Arc::clone(&cx.account));
+        cx.account = Arc::<Nth>::clone(&account);
+        if !refusals {
+            break;
+        }
+        let got = through(plan, rows, broken, &cx, drain);
+        let gone = got.1 == "53200" && wanted.0.starts_with(&got.0);
+        assert!(got == *wanted || gone, "charge {nth}: {got:?} {plan:?}");
+        assert_eq!(own.used(), 0);
+        if !account.hit() {
+            break;
         }
     }
 }
@@ -1354,7 +1369,56 @@ impl Operator for Forgetful {
     }
 }
 
-/// D7, and that the kit sees it where it is not kept.
+/// Gives one row at its end, in the buffer that it made ready in the run before, and makes the
+/// next one ready: what a run writes is charged to the account of the run before.
+#[derive(Debug)]
+struct Ahead(Option<Vector>);
+
+impl Operator for Ahead {
+    fn push(&mut self, _: &Context, _: &Batch) -> Result<Given, ExecError> {
+        Ok(Given::default())
+    }
+
+    fn finish(&mut self, cx: &Context) -> Result<Given, ExecError> {
+        let ready = || Vector::new(Kind::Int4, 1, &cx.account);
+        let mut row = match self.0.take() {
+            Some(row) => row,
+            None => ready()?,
+        };
+        row.set_null(0, true)?;
+        self.0 = Some(ready()?);
+        Ok(Given {
+            batch: Some(Batch::new(1, List::of([Arc::new(row)], &cx.account)?)?),
+            ..Given::default()
+        })
+    }
+
+    fn reset(&mut self) {}
+}
+
+/// Gives a NULL in its first run and in every later one the text that looks like it.
+#[derive(Debug)]
+struct Alike(Value);
+
+impl Operator for Alike {
+    fn push(&mut self, _: &Context, _: &Batch) -> Result<Given, ExecError> {
+        Ok(Given::default())
+    }
+
+    fn finish(&mut self, cx: &Context) -> Result<Given, ExecError> {
+        let row = Arc::new(vector(Kind::Bytes, &[self.0], &cx.account)?);
+        Ok(Given {
+            batch: Some(Batch::new(1, List::of([row], &cx.account)?)?),
+            ..Given::default()
+        })
+    }
+
+    fn reset(&mut self) {
+        self.0 = Value::Text("NULL");
+    }
+}
+
+/// D7, and that the kit sees it where it is not kept, and does not where it is.
 #[test]
 fn an_operator_that_forgets_to_go_back_is_noticed() {
     let run = |forgets| {
@@ -1387,4 +1451,17 @@ fn an_operator_that_forgets_to_go_back_is_noticed() {
         });
         assert!(said.contains(words), "{forgets:?} {said}");
     }
+    let one = |operator: fn() -> Box<dyn Operator>| {
+        move || {
+            let (cx, _) = context(1 << 20, 2);
+            let scan = open(&[(1, 0)], false, &[1], &cx);
+            every_run(&mut Pipeline::new(scan, vec![operator()]), &cx)
+        }
+    };
+    // It keeps D7, and what it charges to an account of a run that is over is not refused.
+    let null = (vec!["NULL".to_owned()], None);
+    assert_eq!(one(|| Box::new(Ahead(None)))(), null);
+    // Another value with the same text is another answer.
+    let alike = one(|| Box::new(Alike(Value::Null)));
+    assert!(std::panic::catch_unwind(alike).is_err());
 }

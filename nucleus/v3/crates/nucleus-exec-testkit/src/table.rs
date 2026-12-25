@@ -15,7 +15,7 @@ use nucleus_exec::pipeline::{Given, Operator, Pipeline, Start};
 use nucleus_exec::scan::{RelationId, Source, Storage};
 use nucleus_exec::{Batch, Context, ExecError, Kind};
 
-use crate::values::{Value, text, vector};
+use crate::values::{Got, Value, read, vector};
 
 /// A table of the double.
 #[derive(Debug, Clone)]
@@ -257,7 +257,7 @@ pub type Run = (Vec<String>, Option<ExecError>);
 
 /// [`drain`], and the proof that the plan runs again from wherever a run ends (D7): put back
 /// after its end, after each number of batches a caller may have taken, after a cancel at each
-/// of them, and after each of its charges was refused, it gives the same once more; and the
+/// of them, and after each of its charges was refused, it gives the same values once more; and the
 /// memory it holds between two runs does not grow with their number. Every operator's own
 /// tests run it by this. A plan whose answer is another at every run (a volatile function, a
 /// log) goes by [`drain`].
@@ -265,10 +265,10 @@ pub fn every_run(pipeline: &mut Pipeline, cx: &Context) -> Run {
     let own = Capped::new(usize::MAX, Some(Arc::clone(&cx.account)));
     let mut mine = cx.clone();
     mine.account = Arc::<Capped>::clone(&own);
-    let first = drain(pipeline, &mine);
+    let first = rows(pipeline, &mine);
     let again = |pipeline: &mut Pipeline, after: &str| {
         pipeline.reset();
-        assert_eq!(drain(pipeline, &mine), first, "run again after {after}");
+        assert_eq!(rows(pipeline, &mine), first, "run again after {after}");
         pipeline.reset();
         own.used()
     };
@@ -294,12 +294,16 @@ pub fn every_run(pipeline: &mut Pipeline, cx: &Context) -> Run {
         let mut short = mine.clone();
         short.account = Arc::<Nth>::clone(&account);
         drain(pipeline, &short);
+        let refused = account.hit();
+        // What the operator keeps of this run may be charged to it in the next, which is
+        // counted for nothing.
+        account.disarm();
         again(pipeline, "a refusal");
-        if !account.hit() {
+        if !refused {
             break;
         }
     }
-    first
+    lines(first)
 }
 
 /// An account that refuses its n-th charge, and no other.
@@ -316,6 +320,11 @@ impl Nth {
             left: AtomicUsize::new(nth),
             above,
         })
+    }
+
+    /// Refuse none from now on.
+    pub fn disarm(&self) {
+        self.left.store(0, Ordering::Relaxed);
     }
 
     /// Whether there were so many.
@@ -339,24 +348,33 @@ impl Account for Nth {
     }
 }
 
-/// Every row a pipeline gives, as `psql -At` prints them, and the error it ends with.
-pub fn drain(pipeline: &mut Pipeline, cx: &Context) -> Run {
-    let mut lines = Vec::new();
+/// The rows a pipeline gives, as values, and the error it ends with.
+type Rows = (Vec<Vec<Got>>, Option<ExecError>);
+
+fn rows(pipeline: &mut Pipeline, cx: &Context) -> Rows {
+    let mut rows = Vec::new();
     loop {
         match pipeline.next(cx) {
-            Ok(None) => return (lines, None),
-            Err(error) => return (lines, Some(error)),
+            Ok(None) => return (rows, None),
+            Err(error) => return (rows, Some(error)),
             Ok(Some(batch)) => {
                 assert!(batch.count() <= cx.batch_rows && !batch.is_empty());
-                for row in batch.rows() {
-                    let cells: Vec<String> = batch
-                        .columns()
-                        .iter()
-                        .map(|column| text(column, usize::from(row)))
-                        .collect();
-                    lines.push(cells.join("|"));
-                }
+                rows.extend(batch.rows().map(|row| {
+                    let columns = batch.columns().iter();
+                    let row = columns.map(|column| read(column, usize::from(row)));
+                    row.collect::<Vec<_>>()
+                }));
             }
         }
     }
+}
+
+fn lines((rows, error): Rows) -> Run {
+    let line = |row: &Vec<Got>| row.iter().map(Got::to_string).collect::<Vec<_>>().join("|");
+    (rows.iter().map(line).collect(), error)
+}
+
+/// Every row a pipeline gives, as `psql -At` prints them, and the error it ends with.
+pub fn drain(pipeline: &mut Pipeline, cx: &Context) -> Run {
+    lines(rows(pipeline, cx))
 }
