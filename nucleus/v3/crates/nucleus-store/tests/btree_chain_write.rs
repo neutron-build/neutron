@@ -332,8 +332,8 @@ fn against_holder(
 /// A tree of two leaves, LPIDs 1 and 2 under the root 3, whose first leaf
 /// holds at `ek(1, 9)` a chain of `len` bytes that names LPID `first`; LPID
 /// 4 is another tree's leaf, and 5 is free with its frame resident. The leaf
-/// has room for any cell and stays over `U/4` without one, so that a writer
-/// has released the root when it holds the leaf.
+/// has room for the largest cell and stays over `U/4` without one, so that an
+/// insert and a delete release the root when they latch the leaf.
 fn crossed(len: u64, first: u64) -> Result<Wb, StoreError> {
     let w = wb(FANOUT)?;
     let mut body = len.to_le_bytes().to_vec();
@@ -349,6 +349,7 @@ fn crossed(len: u64, first: u64) -> Result<Wb, StoreError> {
         cell(2, fat()?),
         cell(3, fat()?),
         cell(4, fat()?),
+        cell(5, fat()?),
     ]);
     let right = Shape::leaf(vec![cell(9, live(b"r")?), cell(10, live(b"r")?)]);
     let root = build(&w.1, &Shape::inner(vec![(left, ek(9, u64::MAX))], right))?;
