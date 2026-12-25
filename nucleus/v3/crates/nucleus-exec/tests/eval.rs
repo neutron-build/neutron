@@ -1,10 +1,11 @@
-//! E1–E3, F1–F3 and P1–P2 on programs made by hand. The answers of PG 17.11 to whole
+//! E1–E4, F1–F3 and P1–P2 on programs made by hand. The answers of PG 17.11 to whole
 //! statements are `nucleus-sql`'s test `exec_oracle`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::cell::RefCell;
 use std::sync::Arc;
 
+use nucleus_exec::context::Cause;
 use nucleus_exec::eval::{Evaluator, Outcome};
 use nucleus_exec::functions::{Call, Function, Stop, Volatility, function};
 use nucleus_exec::program::{Builder, Keep, Program, Test};
@@ -470,6 +471,13 @@ fn a_volatile_function_runs_once_for_each_row_and_not_for_a_null() {
         p.call(&VOLATILE, &[INT4], INT4);
     });
     assert!(program.is_volatile() && !build(ratio).is_volatile());
+    // `now()` is one time for the whole statement: its rows need not come one by one.
+    static STABLE: Function = Function::strict(0, "seen", 1, seen).with(Volatility::Stable);
+    let stable = build(|p| {
+        p.column(0);
+        p.call(&STABLE, &[INT4], INT4);
+    });
+    assert!(!stable.is_volatile());
     let done = run(
         &program,
         &[&[Int(5), Int(6), Null, Int(8), Int(9)]],
@@ -557,7 +565,7 @@ fn memory_is_refused_for_the_batch_and_not_for_a_row() {
     let (cx, _) = context(1 << 20, 1024);
     let column = Arc::new(vector(Kind::Int4, &vec![Int(1); 1000], &cx.account).unwrap());
     let ones = batch(vec![Arc::clone(&column), column], None).unwrap();
-    let (small, account) = context(7999, 1024);
+    let (small, account) = context(5999, 1024);
     let refused = Evaluator::new().run(&program, &ones, &small).unwrap_err();
     assert_eq!(
         (refused, account.used()),
@@ -920,4 +928,87 @@ fn a_kernel_is_told_the_types_of_its_own_step() {
         (given(0), given(1)),
         (23 + 1082 + 20 - 1, 16 + 25 + 20 + 1000)
     );
+}
+
+/// E4: a program of many calls ends at the one before which the cancel came, not after the
+/// last, and gives nothing for its rows.
+#[test]
+fn a_cancel_is_seen_between_two_calls_of_a_program() {
+    thread_local!(static CALLS: RefCell<usize> = const { RefCell::new(0) });
+    static THIRD: Function = Function::strict(0, "third", 1, |call| {
+        CALLS.with_borrow_mut(|calls| *calls += 1);
+        if CALLS.with_borrow(|calls| *calls == 3) {
+            call.cx.interrupt.set(Cause::Request);
+        }
+        Ok(())
+    });
+    let program = build(|p| {
+        p.column(0);
+        for _ in 0..1000 {
+            p.call(&THIRD, &[INT4], INT4);
+        }
+    });
+    let (cx, account) = context(1 << 20, 1024);
+    let input = Arc::new(vector(Kind::Int4, &[Int(1); 3], &cx.account).unwrap());
+    let input = batch(vec![input], None).unwrap();
+    let before = account.used();
+    let mut evaluator = Evaluator::new();
+    let stopped = evaluator.run(&program, &input, &cx).unwrap_err();
+    assert_eq!(stopped, ExecError::Canceled(Cause::Request));
+    assert_eq!((CALLS.take(), account.used()), (3, before));
+}
+
+/// What an evaluator keeps from batch to batch: its lists are the statement's memory; an
+/// output that it lent comes back; a buffer that fits nothing goes before a new one is made.
+#[test]
+fn what_an_evaluator_keeps_is_charged_and_used_again() {
+    let (outer, _) = context(1 << 24, 1024);
+    let ints = |len: usize| {
+        let ints = vector(Kind::Int4, &vec![Int(1); len], &outer.account).unwrap();
+        batch(vec![Arc::new(ints)], None).unwrap()
+    };
+    // A program of many registers, each a column of the input that it gives: nothing but the
+    // lists is held of it.
+    let mut wide = builder();
+    for _ in 0..1000 {
+        wide.column(0);
+        wide.output();
+    }
+    let wide = wide.finish().unwrap();
+    let (cx, account) = context(1 << 24, 1024);
+    let mut evaluator = Evaluator::new();
+    drop(evaluator.run(&wide, &ints(1), &cx).unwrap());
+    // The registers, which of them are its own, and room to use a vector again for each of
+    // them, for each output, and for each output that is lent.
+    let lists = 1000 * (4 * size_of::<Arc<Vector>>() + size_of::<bool>());
+    let used = account.used();
+    assert!((lists..lists + 1000).contains(&used), "{used} {lists}");
+    // The output of the batch before is written again, when nobody holds it.
+    let twice = build(|p| {
+        p.column(0);
+        p.column(0);
+        call(p, PLUS, INT4);
+    });
+    let mut evaluator = Evaluator::new();
+    let mut before = None;
+    for n in 0..5 {
+        let done = evaluator.run(&twice, &ints(1000), &cx).unwrap();
+        let mine = Arc::as_ptr(&done.columns[0]);
+        assert!(before.is_none_or(|before| before == mine), "{n}");
+        before = Some(mine);
+    }
+    // For longer batches the shorter vector goes: one alone is held, whatever came before.
+    let (cx, account) = context(1 << 24, 1024);
+    let mut evaluator = Evaluator::new();
+    let mut held = Vec::new();
+    for len in [100, 200, 400, 800] {
+        drop(evaluator.run(&twice, &ints(len), &cx).unwrap());
+        held.push(account.used());
+    }
+    let mut fresh = Evaluator::new();
+    let before = account.used();
+    drop(fresh.run(&twice, &ints(800), &cx).unwrap());
+    let alone = account.used() - before;
+    // The list of rows may have doubled where a new one is as long as it must be.
+    assert!(held[3] <= alone + 2 * 800, "{held:?} {alone}");
 }

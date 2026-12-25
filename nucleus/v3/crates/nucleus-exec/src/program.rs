@@ -70,6 +70,8 @@ pub(crate) enum Step {
         function: &'static Function,
         /// Where the types of its arguments begin in [`Program::types`].
         types: usize,
+        /// How many it is called with ([`Function::takes`]).
+        args: usize,
         result: Type,
         form: Form,
     },
@@ -289,10 +291,10 @@ impl Builder {
     }
 
     /// Call a function with the values pushed last, one for each of `types`, which are as
-    /// many as the function reads (F4).
+    /// many as the function takes (F4).
     pub fn call(&mut self, function: &'static Function, types: &[Type], result: Type) {
         self.volatile |= function.volatility == Volatility::Volatile;
-        self.broken |= types.len() != function.args;
+        self.broken |= !function.takes(types.len());
         let Some(form) = result.form() else {
             self.broken = true;
             return;
@@ -305,6 +307,7 @@ impl Builder {
             to,
             function,
             types: first,
+            args: types.len(),
             result,
             form,
         });

@@ -335,9 +335,7 @@ impl Vector {
                 // The elements of the arrays that were here go with them.
                 elements.truncate(0);
             }
-            if let Some(valid) = self.valid.take() {
-                self.memory.shrink(valid.capacity());
-            }
+            self.forget_nulls();
             self.heap.clear();
             self.settled = 0;
             self.constant = false;
@@ -436,6 +434,13 @@ impl Vector {
             *valid.get_mut(row).ok_or_else(no_row)? = !null;
         }
         Ok(())
+    }
+
+    /// Every value there is one, whatever was said of it. The list goes, and its charge.
+    pub(crate) fn forget_nulls(&mut self) {
+        if let Some(valid) = self.valid.take() {
+            self.memory.shrink(valid.capacity());
+        }
     }
 
     /// Make every row before `end` NULL where one of `args` is.

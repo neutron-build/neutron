@@ -1,12 +1,13 @@
 //! A batch of rows: columns of one length, and which of its rows are there.
 //!
 //! Invariants owned:
-//! - **S1** — a selection is strictly ascending and inside the batch. A row outside it is not
+//! - **S1** — a selection is strictly ascending ([`Rows`]) and inside the batch. A row outside it is not
 //!   a row: it was filtered out, or its version is not visible. Nothing evaluates it, raises
 //!   for it or counts it (V2).
 //! - **S2** — the rows of a batch are in the order the row-at-a-time executor of PG 17 would
 //!   meet them, so "the first row that fails" means the same in both.
-//! - **S3** — a batch holds at most [`MAX_ROWS`] physical rows, so a row number fits a `u16`.
+//! - **S3** — a batch holds at most [`MAX_ROWS`] physical rows, so a row number fits a `u16`
+//!   and a list of them has a longest.
 
 use std::sync::Arc;
 
@@ -20,22 +21,62 @@ pub const MAX_ROWS: usize = 2048;
 /// The rows a scan is asked for at a time, when nothing asks for fewer (card C-4-0b, D-4).
 pub const BATCH_ROWS: usize = 1024;
 
-/// Rows by number, strictly ascending (S1).
-pub type Rows<'a> = &'a [u16];
+/// Rows by number: strictly ascending, each below [`MAX_ROWS`] (S1, S3). There is no other way
+/// to one than [`Rows::new`], which looks, and this crate's evaluator, whose rows are a batch's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rows<'a>(&'a [u16]);
 
-/// Whether `rows` are all the rows from 0 to the last of them.
-pub fn is_dense(rows: Rows<'_>) -> bool {
-    bound(rows) == rows.len()
+impl<'a> Rows<'a> {
+    /// These rows, when they are ascending and none too great.
+    pub fn new(rows: &'a [u16]) -> Result<Rows<'a>, ExecError> {
+        let rows = Rows(rows);
+        if !rows.0.is_sorted_by(|a, b| a < b) || rows.bound() > MAX_ROWS {
+            return Err(ExecError::Internal("rows that are not ascending"));
+        }
+        Ok(rows)
+    }
+
+    /// Rows that are some of a batch's, in their order.
+    pub(crate) fn of_batch(rows: &'a [u16]) -> Rows<'a> {
+        Rows(rows)
+    }
+
+    /// The rows, one by one, for as long as the list lives and not only this handle of it.
+    pub fn iter(self) -> std::slice::Iter<'a, u16> {
+        self.0.iter()
+    }
+
+    /// One more than the last: how many cells a pass over them reads.
+    pub fn bound(self) -> usize {
+        self.0.last().map_or(0, |last| usize::from(*last) + 1)
+    }
+
+    /// Whether they are all the rows from 0 to the last.
+    pub fn is_dense(self) -> bool {
+        self.bound() == self.0.len()
+    }
+
+    /// Those before `end`.
+    #[must_use]
+    pub fn before(self, end: usize) -> Rows<'a> {
+        let count = self.0.partition_point(|row| usize::from(*row) < end);
+        Rows(&self.0[..count])
+    }
 }
 
-/// One more than the last of `rows`: how many cells a pass over them reads.
-pub fn bound(rows: Rows<'_>) -> usize {
-    rows.last().map_or(0, |last| usize::from(*last) + 1)
+impl std::ops::Deref for Rows<'_> {
+    type Target = [u16];
+    fn deref(&self) -> &[u16] {
+        self.0
+    }
 }
 
-/// The rows before `end`.
-pub fn before(rows: Rows<'_>, end: usize) -> Rows<'_> {
-    &rows[..rows.partition_point(|row| usize::from(*row) < end)]
+impl<'a> IntoIterator for Rows<'a> {
+    type Item = &'a u16;
+    type IntoIter = std::slice::Iter<'a, u16>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
 }
 
 /// A batch of rows. Cloning one, or taking a [`Batch::part`] of it, shares its columns and its
@@ -88,9 +129,9 @@ impl Batch {
         } else {
             self.len
         };
-        if !rows.is_sorted_by(|a, b| a < b) || bound(&rows) > last || !there {
+        if Rows::new(&rows)?.bound() > last || !there {
             return Err(ExecError::Internal(
-                "a selection that is not ascending, or not of its batch's rows",
+                "a selection of rows that its batch does not have",
             ));
         }
         Ok(Batch {

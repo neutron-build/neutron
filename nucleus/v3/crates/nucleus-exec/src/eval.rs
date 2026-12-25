@@ -8,13 +8,15 @@
 //! - **E2** — a step computes the rows of the selection and raises for no other.
 //! - **E3** — an argument of a strict function that is NULL keeps the row from the kernel
 //!   and from nothing before it: all the arguments were evaluated.
+//! - **E4** — a cancel is seen before every call of a function (F5); what lies between two of
+//!   them is bounded by a batch.
 
 use std::sync::Arc;
 
-use crate::batch::{Batch, before, bound};
+use crate::batch::{Batch, Rows};
 use crate::context::Context;
 use crate::error::ExecError;
-use crate::functions::{Call, Fault, Function, Stop};
+use crate::functions::{Fault, Function, Stop, Stopped};
 use crate::memory::{Account, List};
 use crate::program::{Keep, NOWHERE, Program, Reg, Shape, Step, Test};
 use crate::types::Type;
@@ -22,6 +24,7 @@ use crate::vector::{Form, Kind, Vector};
 
 /// What a program gave for a batch.
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct Outcome {
     /// The rows that passed every filter and stand before the fault.
     pub rows: List<u16>,
@@ -51,8 +54,6 @@ struct Held {
     selections: List<List<u16>>,
     /// How many of them are in use.
     depth: usize,
-    /// The rows of a call where no argument is NULL.
-    present: List<u16>,
     /// Vectors nobody else holds, to be written again: as many as there is room for.
     spare: List<Arc<Vector>>,
     /// The outputs given that it made, taken back when nobody holds them any more.
@@ -128,7 +129,6 @@ impl Held {
             made: List::of((0..registers).map(|_| false), account)?,
             selections: List::of((0..program.saves + 1).map(|_| List::new(account)), account)?,
             depth: 0,
-            present: List::new(account),
             spare: List::new(account),
             lent: List::new(account),
             fault: None,
@@ -143,7 +143,7 @@ impl Held {
         while let Some(vector) = self.lent.pop() {
             self.keep(vector);
         }
-        for rows in self.selections.iter_mut().chain([&mut self.present]) {
+        for rows in self.selections.iter_mut() {
             // The room for every row, so that no step is refused it.
             rows.truncate(0);
             rows.room(batch.len())?;
@@ -210,7 +210,7 @@ impl Held {
     /// E1: from now on there are no rows from the fault's on.
     fn stop_at(&mut self, fault: Fault) {
         for rows in &mut self.selections[..=self.depth] {
-            let left = before(rows, fault.row).len();
+            let left = Rows::of_batch(rows).before(fault.row).len();
             rows.truncate(left);
         }
         self.fault = Some(fault);
@@ -238,13 +238,15 @@ impl Held {
                     to,
                     function,
                     types,
+                    args,
                     result,
                     form,
                 } => {
-                    let types = program.types.get(*types..*types + function.args);
+                    let types = program.types.get(*types..*types + *args);
                     let types = types.ok_or(EMPTY)?;
                     let mut out = self.fresh(*form, len, cx)?;
-                    match self.call(*to, function, types, writable(&mut out)?, *result, cx) {
+                    let done = self.call(*to, function, types, writable(&mut out)?, *result, cx);
+                    match done.map_err(Stopped::of_same_rows) {
                         Ok(()) => {}
                         Err(Stop::Fault(fault)) => self.stop_at(fault),
                         Err(Stop::Whole(error)) => return Err(error),
@@ -364,21 +366,10 @@ impl Held {
         out: &mut Vector,
         result: Type,
         cx: &Context,
-    ) -> Result<(), Stop> {
+    ) -> Result<(), Stopped> {
         let args = self.registers.get(to..to + types.len()).ok_or(EMPTY)?;
-        let mut rows = &self.selections[self.depth][..];
-        if function.strict && args.iter().any(|arg| arg.valid().is_some()) {
-            self.present.truncate(0);
-            let present = |row: &u16| !args.iter().any(|arg| arg.is_null(usize::from(*row)));
-            for row in rows.iter().copied().filter(present) {
-                self.present.push(row)?;
-            }
-            if self.present.len() < rows.len() {
-                out.set_nulls_of(args, bound(rows))?;
-            }
-            rows = &self.present;
-        }
-        function.call(&mut Call::new(args, types, rows, out, result, cx))
+        let rows = Rows::of_batch(&self.selections[self.depth]);
+        function.call(args, types, rows, out, result, cx)
     }
 
     /// Three-valued AND or OR of `to + 1` into `to`, where a NULL stays
