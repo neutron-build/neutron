@@ -127,7 +127,7 @@ relbuild() (
 
 # The crates that must build for the browser (PLAN-v3 §1.6). A crate is added
 # here by the card that makes it wasm-safe.
-wasm_crates=(-p nucleus-env -p nucleus-store -p nucleus-sql -p nucleus-exec)
+wasm_crates=(-p nucleus-env -p nucleus-store -p nucleus-sql -p nucleus-exec -p nucleus-txn -p nucleus-mem)
 
 # TOOL-GATE-PAR-1: tools/run_tests.py runs what `cargo test -q --workspace` runs,
 # the test binaries side by side, and fails unless each one of cargo's own list
