@@ -12,6 +12,9 @@ clippy.toml
 rust-toolchain.toml
 crates/nucleus-store/
 crates/nucleus-env/
+crates/nucleus-txn/
+crates/nucleus-mem/
+crates/nucleus-store-testkit/
 # The API-surface lint (card A-1a; PLAN-v3 §6.1): its allowlist and parser.
 api-allowlist.txt
 xtask/
