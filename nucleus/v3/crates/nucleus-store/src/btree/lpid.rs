@@ -37,6 +37,21 @@
 //!   page asks [`live`]. In a sound tree no child is freed while its parent
 //!   is latched. Test `t_damaged_child_freed_after_the_look`; mutant
 //!   CHILD-FREED-SERVED.
+//! - **N5, an unmapped child is damage only under its parent** (§5.3: "Pins
+//!   guarantee residency, not identity, so validation re-reads the parent under
+//!   its latch"; card A-7b-N-COLD): a restart pins a cold page holding nothing,
+//!   and by then a merge may have freed it. So [`Cold::pin`] answers that it
+//!   was unmapped, and only the next descent judges ([`Cold::judge`]): damage
+//!   is a parent that still names the page, latched, over an entry that is
+//!   null. A page that has the LPID again, of whatever kind or tree, is met
+//!   only through a parent that names it, and is looked at there (N3, N4).
+//!   What the restart keeps is the one pin of §5.4's path term, the page's or
+//!   its MapLeaf's. It ends: a descent that meets the same name over a null
+//!   entry stops, so each further restart for this cause is owed to a free by
+//!   another operation since the last look. A root is judged by its name
+//!   instead (§6.8). Tests in `tests/cold_child.rs` and
+//!   `tests/cold_race.rs`; mutants COLD-UNMAPPED-FATAL, COLD-UNMAPPED-SPIN,
+//!   COLD-JUDGE-BY-PIN, COLD-JUDGE-UNLATCHED, COLD-KEPT-FOR-ANOTHER.
 //!
 //! A root is asked N1 alone: one that is freed or of another kind is a name
 //! to be read again (§6.8 "Root names").
@@ -57,7 +72,7 @@
 
 use nucleus_env::File;
 
-use crate::buf::{PageKey, Pin, Pool};
+use crate::buf::{Hold, PageKey, Pin, PinOutcome, Pool};
 use crate::map;
 use crate::page::Kind;
 use crate::store::StoreError;
@@ -125,6 +140,87 @@ pub(super) fn live(
         ));
     }
     Ok(())
+}
+
+/// What a restart keeps of the page it found cold, for its next descent
+/// (S-STORE §5.4's path term: one pin). Whoever asks for a cold page holds
+/// nothing, so meanwhile another operation may merge the page away and free it,
+/// and its LPID may go to any page, of this tree too (N5).
+pub(super) enum Cold<'p, H: File, P: Primitives> {
+    /// The page was mapped, and this is its pin. It keeps the page resident and
+    /// says nothing of what the page is: the parent names it again, or not.
+    Page(Pin<'p, H, P>),
+    /// The LPID was unmapped: no evidence yet. The pin is its MapLeaf's, so that
+    /// [`Cold::judge`] can read the entry with no load.
+    Unmapped {
+        /// The page.
+        key: PageKey,
+        /// The pin of the MapLeaf that holds its entry.
+        leaf: Pin<'p, H, P>,
+    },
+}
+
+impl<'p, H: File, P: Primitives> Cold<'p, H, P> {
+    /// Pin the page `key`, which a page below the root or the root of a tree
+    /// named, for a caller that holds no latch and no gate, and no cold pin.
+    ///
+    /// # Errors
+    /// What the pins give, and [`StoreError::Corrupt`] (XX001), unmarked, for a
+    /// page whose MapLeaf was never made: a MapLeaf that was made stays, so no
+    /// page ever had this LPID.
+    pub(super) fn pin(pool: &'p Pool<H, P>, key: PageKey) -> Result<Self, StoreError> {
+        if let PinOutcome::Pinned(page) = pool.pin_page(key, &Hold::nothing())? {
+            return Ok(Cold::Page(page));
+        }
+        let PageKey::Lpid(x) = key else {
+            return Err(unmapped(key));
+        };
+        let leaf = PageKey::MapLeaf(x / pool.cmap()?.fanout());
+        match pool.pin_page(leaf, &Hold::nothing())? {
+            PinOutcome::Pinned(leaf) => Ok(Cold::Unmapped { key, leaf }),
+            PinOutcome::Unmapped => Err(unmapped(key)),
+        }
+    }
+
+    /// The page the restart was for.
+    pub(super) fn key(&self) -> PageKey {
+        match self {
+            Cold::Page(pin) => pin.key(),
+            Cold::Unmapped { key, .. } => *key,
+        }
+    }
+
+    /// The page `key` is named again, by a parent the caller holds latched, and
+    /// is again not resident. If a pin has found it unmapped and its entry is
+    /// null now, it is damage: while the parent is latched and names it, no
+    /// operation frees it, and a page leaves its frame only once its entry is
+    /// set (§5.4 "What a pin finds").
+    ///
+    /// # Errors
+    /// [`StoreError::Corrupt`] (XX001) for that, unmarked, and what reading the
+    /// entry gives.
+    pub(super) fn judge(&self, pool: &Pool<H, P>, key: PageKey) -> Result<(), StoreError> {
+        match self {
+            Cold::Unmapped { key: was, leaf } if *was == key => {
+                let PageKey::Lpid(x) = key else {
+                    return Ok(());
+                };
+                if pool.entry_in(leaf, x)?.is_null() {
+                    return Err(unmapped(key));
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+/// The damage: `key`, which the tree names, is unmapped.
+pub(super) fn unmapped(key: PageKey) -> StoreError {
+    StoreError::Corrupt(format!(
+        "the tree names {key:?}, which is unmapped: a referenced LPID that is unmapped is damage \
+         (S-STORE §5.4, §9.2)"
+    ))
 }
 
 /// The refusal, out of the path a sound name takes.
