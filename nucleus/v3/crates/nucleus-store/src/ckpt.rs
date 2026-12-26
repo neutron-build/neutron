@@ -38,7 +38,8 @@
 //! # What it does not own
 //!
 //! What the WAL and the commit path do at a checkpoint: [`CommitSide`], whose
-//! one implementation over the group-commit writer is the next card's; when a
+//! implementation over the group-commit writer is
+//! [`StoreWal`](crate::wal::store::StoreWal); when a
 //! checkpoint runs, since nothing here starts one by itself; the open, which
 //! makes a [`Checkpointer`] from the meta it opened and calls
 //! [`Checkpointer::boot_checkpoint`] (A-7d).
@@ -312,13 +313,15 @@ enum Point {
 /// Whatever the error, the mark is made: one of a class that poisons nowhere,
 /// or a restart that escaped, is an engine invariant violation inside a
 /// checkpoint step (§9.2 "No logical failures"), and a commit side that says it
-/// has stopped stops the pool too.
+/// has stopped stops the pool too, with its class if that is one that marks.
 fn step<H: File, P: Primitives, T>(
     pool: &Pool<H, P>,
     out: Result<T, StoreError>,
 ) -> Result<T, StoreError> {
     out.map_err(|e| {
-        if let StoreError::Stopped(class) = e {
+        if let StoreError::Stopped(class) = e
+            && class.poisons_in_operation()
+        {
             pool.poison().mark(class);
             return e;
         }

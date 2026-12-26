@@ -317,3 +317,5 @@ pub use slots::{SlotAlloc, SlotHook, SlotInit, SlotStats, SlotUse};
 pub use step2::{DataPhase, ImageMapRoot};
 pub use table::Seen;
 pub use wb::{Hold, MapPinInfo, Restart, WriteBackConfig};
+
+pub(crate) use pool::{BroadcastOnDrop, MarkOnDrop, Waiters};

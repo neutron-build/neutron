@@ -670,6 +670,10 @@ pub struct Pool<H: File, P: Primitives = StdPrimitives> {
     /// 1 once a broadcast that began after the mark was made has ended (card
     /// A-4c-F1; [`Pool::wake_after`]).
     told: AtomicU64<P>,
+    /// The wait queues outside the pool that the broadcast reaches too (card
+    /// A-7c-B; [`Pool::join_broadcast`]). Set once, as the store is put
+    /// together, so nothing waits for it or is ordered by it.
+    joined: std::sync::OnceLock<Arc<dyn Waiters>>,
     /// The one-shot fault (card A-3c-B, Work 10, `test-hooks`).
     #[cfg(feature = "test-hooks")]
     pub(crate) fault: Mutex<P, Option<super::fault::Fault>>,
@@ -679,6 +683,13 @@ pub struct Pool<H: File, P: Primitives = StdPrimitives> {
     /// [`Pool::height_bound`] answers in place of `sizing.height`.
     #[cfg(feature = "test-hooks")]
     height_override: AtomicU64<P>,
+}
+
+/// A wait queue of the store outside the pool, whose waits have the pool's mark
+/// in their predicates (card A-7c-B).
+pub(crate) trait Waiters: Send + Sync {
+    /// Wake every waiter, taking the queue's mutex and no other.
+    fn wake(&self);
 }
 
 /// The first half of the panic protocol (card A-3c-B, Work 7; S-STORE §9.2:
@@ -1210,6 +1221,7 @@ impl<H: File, P: Primitives> Pool<H, P> {
             poison,
             broadcasts: AtomicU64::new(0),
             told: AtomicU64::new(0),
+            joined: std::sync::OnceLock::new(),
             #[cfg(feature = "test-hooks")]
             fault: Mutex::new(None),
             #[cfg(feature = "test-hooks")]
@@ -1495,7 +1507,8 @@ impl<H: File, P: Primitives> Pool<H, P> {
     ///   the latch itself (card A-4c; §9.2 item 4: "No waker holds a page
     ///   latch while it takes a waiter's mutex");
     /// - in a write-back pool, every MapInner's map-latch condition variable,
-    ///   under its cell's mutex, by index over the node list.
+    ///   under its cell's mutex, by index over the node list;
+    /// - the WAL writer's, under its own mutex, if one has joined.
     ///
     /// Each notify goes through the sync layer's
     /// [`Condvar::notify_all_under`](crate::sync::Condvar::notify_all_under),
@@ -1531,6 +1544,9 @@ impl<H: File, P: Primitives> Pool<H, P> {
         if let Some(wb) = self.wb.as_ref() {
             wb.cmap.broadcast_cells();
         }
+        if let Some(joined) = self.joined.get() {
+            joined.wake();
+        }
         if marked {
             self.told.store(1);
         }
@@ -1547,6 +1563,17 @@ impl<H: File, P: Primitives> Pool<H, P> {
             return;
         }
         self.broadcast();
+    }
+
+    /// Have every later broadcast reach `waiters` too (card A-7c-B; S-STORE
+    /// §9.2 items 3 and 4: the waits on `written_end` and `durable_end`).
+    ///
+    /// # Errors
+    /// [`StoreError::Invalid`] if some have joined already.
+    pub(crate) fn join_broadcast(&self, waiters: Arc<dyn Waiters>) -> Result<(), StoreError> {
+        self.joined
+            .set(waiters)
+            .map_err(|_| StoreError::Invalid("a second WAL writer joins the pool".into()))
     }
 
     /// How many broadcasts the pool made (card A-3c-B, Work 3.6): a

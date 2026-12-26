@@ -511,8 +511,9 @@ fn put(w: &W, n: u64, len: u64) -> Result<Appended, StoreError> {
 /// every entry that is not a reservation, on each of its paths: the claim, of a
 /// flight and of nothing; the publish, over a hole, of two flights and of one;
 /// `position`; `snapshot`; and the entries of `commit`, of a stopped writer and
-/// of an appender that has to make its own room. No sync-layer call and no
-/// `Env` call falls inside any of them.
+/// of an appender that has to make its own room; and a reservation that the
+/// section refuses. No sync-layer call and no `Env` call falls inside any of
+/// them.
 #[test]
 fn every_entry_is_a_leaf() {
     let env = Flagged::new(45);
@@ -562,8 +563,65 @@ fn every_entry_is_a_leaf() {
         assert!(matches!(r, Err(StoreError::Invalid(_))), "{r:?}");
     });
 
+    // Card A-7c-B's entries: the flip, what the frontier passes, step 1, and
+    // a recycling, which reads the position in its turn.
+    w.flip_begins().unwrap();
+    let cut = entered("the flip", 1, || w.flip(3).unwrap());
+    assert_eq!((cut.ckpt_end, cut.start), (end, 300));
+    entered("applied", 1, || w.applied(6).unwrap());
+    entered("step 1", 0, || {
+        w.make_durable(&cut).unwrap();
+    });
+    // Nothing lies below 0: one turn, which renames nothing.
+    entered("a recycling", 1, || w.recycle_below(0).unwrap());
+
+    // What the section itself refuses (card A-6c-B-F1-F1): a `Chunk` after its
+    // transaction's marker, a marker of no open transaction, and a place in a
+    // segment that would end past u64::MAX.
+    let refused = |r: Result<Appended, StoreError>| {
+        assert!(matches!(r, Err(StoreError::Invalid(_))), "{r:?}");
+    };
+    let chunk = |seq| {
+        record(
+            50,
+            Body::Chunk {
+                seq,
+                ops: vec![Op::Ddl { bytes: &[7; 40] }],
+            },
+        )
+    };
+    let marker = |n| {
+        record(
+            n,
+            Body::CommitMarker {
+                commit_ts: 1,
+                nchunks: 1,
+            },
+        )
+    };
+    w.append_chunk(&chunk(0)).unwrap();
+    w.append_commit(&marker(50), || Ok(7)).unwrap();
+    entered("a Chunk after its marker", 1, || {
+        refused(w.append_chunk(&chunk(1)));
+    });
+    entered("a marker of nothing open", 1, || {
+        refused(w.append_commit(&marker(51), || Ok(8)).map(|(a, _)| a));
+    });
+    let last = Resume {
+        append_pos: u64::MAX - (S - 1),
+        ..FRESH
+    };
+    let full: W = Writer::new(Flagged::new(47), S, 1, last, 0, u64::MAX).expect("new");
+    entered("a place past u64::MAX", 1, || refused(put(&full, 1, 100)));
+    // They reserved nothing.
+    assert_eq!(full.position().unwrap(), last.append_pos);
+    let end = w.position().unwrap();
+    entered("a commit of the chunked one", 4, || {
+        w.commit(end, CommitMode::On).unwrap();
+    });
+
     // The stop: the flight stays unpublished, and later calls still enter.
-    put(&w, 7, 100).unwrap();
+    put(&w, 9, 100).unwrap();
     env.during(|| Err(io_error("write_at", "wal/")));
     let stopped = |r: Result<bool, StoreError>| {
         assert!(matches!(r, Err(StoreError::Env(_))), "{r:?}");

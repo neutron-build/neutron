@@ -15,6 +15,7 @@ use nucleus_env::{Env, EnvError, File, MemEnv, OpenMode};
 use nucleus_store::store::StoreError;
 use nucleus_store::sync::{Condvar, Mutex};
 use nucleus_store::wal::append::Resume;
+use nucleus_store::wal::segment::ensure_segment;
 use nucleus_store::wal::writer::{CommitMode, Writer};
 use nucleus_store::wal::{Body, Op, Record, TxnId};
 use wal_common::{S, Seen, collect, commit, ddl_payload, io_error, start};
@@ -54,6 +55,22 @@ impl Platter {
                 file[off as usize..][..b.len()].copy_from_slice(&b);
             }
         }
+    }
+    /// The file takes its bytes and its unsynced writes to the new name. The
+    /// old entry is gone at once and the new one counts as created, so a
+    /// `sync_dir` that fails loses it, and one that comes later cannot bring
+    /// it back.
+    fn renamed(&mut self, from: &str, to: &str) {
+        let bytes = self.bytes.remove(from);
+        self.bytes.remove(to);
+        self.bytes.extend(bytes.map(|b| (to.into(), b)));
+        let dirty = self.dirty.remove(from);
+        self.dirty.remove(to);
+        self.dirty.extend(dirty.map(|d| (to.into(), d)));
+        self.created.remove(from);
+        self.entries.remove(from);
+        self.entries.remove(to);
+        self.created.insert(to.into());
     }
 }
 type Images = Arc<StdMutex<Platter>>;
@@ -185,7 +202,12 @@ impl<H: Harness> Env for RaceEnv<H> {
         self.mem.sync_dir(p)
     }
     fn rename(&self, a: &str, b: &str) -> Result<(), EnvError> {
-        self.mem.rename(a, b)
+        // The platter first: no scheduling point lies between the two.
+        let mut d = lock(&self.durable);
+        enter(self.fail, &self.counts, "rename", a)?;
+        self.mem.rename(a, b)?;
+        d.renamed(a, b);
+        Ok(())
     }
     fn remove(&self, p: &str) -> Result<(), EnvError> {
         self.mem.remove(p)
@@ -511,6 +533,61 @@ fn sync_beside_making<H: Harness>() -> Result<(), String> {
     a?;
     b?;
     durable_is_true(&w, &durable, 0)
+}
+
+/// Step 6's rename beside a commit whose record begins the next segment. The
+/// rename fails in `op`. When it came first and its `sync_dir` was the one to
+/// fail, the next segment is the renamed file and its entry is lost, and a
+/// making's own `sync_dir` would succeed over that: no ack, and no
+/// `durable_end`, may cover the record there.
+fn sync_beside_rename<H: Harness>(op: &'static str) -> Result<(), String> {
+    let mut env = RaceEnv::<H>::new();
+    // A yield in the commit's sync would let the recycling go on to its stop.
+    env.quiet = true;
+    // Before the rename `wal/` is synced twice: for segment 0 and for S.
+    env.fail = Some((op, if op == "sync_dir" { 2 } else { 0 }));
+    ensure_segment(&env, S, 0).map_err(text)?;
+    let durable = Arc::clone(&env.durable);
+    let w = writer(env, S, 4096)?;
+    let put = |w: &W<H>, n| {
+        let p = ddl_payload(200, n);
+        let r = w.append_commit(&commit(1, n, 1, &p), || Ok(n));
+        r.map(|(a, _)| a.end)
+    };
+    for n in 1..=4 {
+        let end = put(&w, n).map_err(text)?;
+        w.commit(end, On).map_err(text)?;
+    }
+    let recycling = {
+        let w = Arc::clone(&w);
+        H::spawn(move || match w.recycle_below(S) {
+            Err(StoreError::Env(_)) => Ok(()),
+            other => Err(format!("{other:?} from a recycling that fails")),
+        })
+    };
+    let committing = {
+        let (w, durable) = (Arc::clone(&w), Arc::clone(&durable));
+        // The append is the thread's own: a recycling's target lies above the
+        // append position, so only a later record can reach it.
+        H::spawn(move || {
+            let r = put(&w, 5).and_then(|end| w.commit(end, On).map(|()| end));
+            let end = match r {
+                Err(StoreError::Env(_)) => return Ok(()),
+                r => r.map_err(text)?,
+            };
+            match walk_image(&durable, S)? {
+                (got, _) if got >= end => Ok(()),
+                (got, _) => Err(format!("acked at {end} with a stream to {got}")),
+            }
+        })
+    };
+    let (a, b) = (
+        H::join(recycling).and_then(|r| r),
+        H::join(committing).and_then(|r| r),
+    );
+    a?;
+    b?;
+    durable_is_true(&w, &durable, S)
 }
 
 /// Two threads sync one written record. One `sync_data` runs: a second is
@@ -873,7 +950,7 @@ const ALL: Bounds = Bounds {
     max_steps: 10_000,
 };
 
-fn run(name: &str, bounds: Bounds, body: fn() -> Result<(), String>) {
+fn run(name: &str, bounds: Bounds, body: impl Fn() -> Result<(), String> + Send + Sync + 'static) {
     match check(bounds, body) {
         Ok(r) => println!("{name}: {} executions", r.executions),
         Err(f) => panic!(
@@ -978,6 +1055,11 @@ fn wal_sync_beside_failed_making() {
         pct(0xA6C0_0011),
         sync_beside_making::<Shuttle>,
     );
+    // The failed call is a recycling's (§13 step 6), not a making's.
+    for (op, seed) in [("sync_dir", 0xA7C0_0011), ("rename", 0xA7C0_0012)] {
+        let name = format!("wal_sync_beside_failed_making, a recycling's {op}");
+        run(&name, pct(seed), move || sync_beside_rename::<Shuttle>(op));
+    }
 }
 #[test]
 fn wal_failed_sync_is_final() {

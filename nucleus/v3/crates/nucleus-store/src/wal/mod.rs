@@ -95,6 +95,7 @@ mod seal;
 
 pub mod append;
 pub mod segment;
+pub mod store;
 pub mod walk;
 pub mod writer;
 

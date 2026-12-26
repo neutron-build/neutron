@@ -1,0 +1,803 @@
+//! A checkpoint over the group-commit writer (card A-7c-B; S-STORE §13 steps 0,
+//! 1 and 6, §12.4, §12.6, §9.2): what the flip reads, what step 1 waits for,
+//! what a recycling shares with the makings, and one failure for the pool and
+//! the WAL.
+//!
+//! [`every_call_beside`] is the matrix: every call a run of checkpoints makes,
+//! times everything that another thread may do inside it. The interleavings
+//! that no call marks are `ckpt_wal_race`'s.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+mod ckpt_support;
+mod wal_common;
+
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, channel};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+use ckpt_support::disk::{LogEnv, Note, Op as Did, When};
+use ckpt_support::known::check_log;
+use ckpt_support::work::{BOOT, Ckpt, SEG, W_BUF, Work, oracle};
+use ckpt_support::{in_parallel, lock, said};
+use nucleus_env::{EnvError, MemEnv};
+use nucleus_store::StoreError;
+use nucleus_store::btree::BTree;
+use nucleus_store::buf::Hold;
+use nucleus_store::ckpt::{CkptPoint, CommitSide, WalCut};
+use nucleus_store::poison::Sqlstate;
+use nucleus_store::sync::StdPrimitives;
+use nucleus_store::wal::append::{Appended, Resume};
+use nucleus_store::wal::writer::{CommitMode, Writer};
+use nucleus_store::wal::{Body, Op, PREV_NONE, Record, RecordKind, TxnId};
+use wal_common::{S, collect, start, wal_dir};
+
+/// Longer than any step here takes; its end is a thread that never returns.
+const LONG: Duration = Duration::from_secs(60);
+
+/// Run `f` on a thread of its own; its answer comes through the channel.
+fn aside<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Receiver<T> {
+    let (to, from) = channel();
+    std::thread::spawn(move || to.send(f()));
+    from
+}
+
+/// What a thread of [`aside`] answers.
+fn answer<T>(what: &str, from: &Receiver<T>) -> T {
+    from.recv_timeout(LONG)
+        .unwrap_or_else(|e| panic!("{what}: {e}"))
+}
+
+fn store(callers: u32) -> (LogEnv, Arc<Work<LogEnv>>, Ckpt<LogEnv>) {
+    let env = LogEnv::new(None);
+    let to = env.clone();
+    let (work, ckpt) = Work::create_for(&env, callers, Arc::new(move |n| to.note(n))).unwrap();
+    (env, work, ckpt)
+}
+
+fn chunk(n: u64, bytes: &[u8]) -> Record<'_> {
+    Record {
+        txn: TxnId { boot: BOOT, n },
+        body: Body::Chunk {
+            seq: 0,
+            ops: vec![Op::Ddl { bytes }],
+        },
+    }
+}
+
+fn commit(n: u64, bytes: &[u8]) -> Record<'_> {
+    Record {
+        txn: TxnId { boot: BOOT, n },
+        body: Body::Commit {
+            commit_ts: 1,
+            ops: vec![Op::Ddl { bytes }],
+        },
+    }
+}
+
+// ---------------------------------------------------------------------
+// The flip
+// ---------------------------------------------------------------------
+
+/// A record of the model's stream.
+#[derive(Debug, Clone, Copy)]
+struct Rec {
+    lsn: u64,
+    /// The record before it.
+    prev: (u64, u32),
+    kind: RecordKind,
+    n: u64,
+    ts: u64,
+}
+
+/// §12.6's replay start, from the whole stream: the lowest of the first commit
+/// above `t`, the first `Chunk` of each transaction that has no marker at or
+/// below `t`, and the append position, with the record before it.
+fn start_of(stream: &[Rec], end: (u64, (u64, u32)), t: u64) -> (u64, (u64, u32)) {
+    let decided = |n: u64| {
+        stream
+            .iter()
+            .any(|r| r.kind == RecordKind::CommitMarker && r.n == n && r.ts <= t)
+    };
+    stream
+        .iter()
+        .find(|r| match r.kind {
+            RecordKind::Chunk => !decided(r.n),
+            RecordKind::SegmentEnd => false,
+            _ => r.ts > t,
+        })
+        .map_or(end, |r| (r.lsn, r.prev))
+}
+
+/// §13 step 0 item 2 and §12.6: random streams of chunked and whole commits,
+/// with flips between them at frontiers that lag, each held to [`start_of`];
+/// and the walk from each start finds the chain unbroken.
+#[test]
+fn flip_against_a_model() {
+    let mut rng = 0x0A7C_B001_u64;
+    let mut next = move |n: u64| {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng % n
+    };
+    let (mut flips, mut chunks_first, mut commits_first, mut at_end) = (0, 0, 0, 0);
+    for round in 0..400 {
+        let env = MemEnv::new(7);
+        wal_dir(&env);
+        let at = Resume {
+            append_pos: 0,
+            prev_lsn: PREV_NONE.0,
+            prev_crc: PREV_NONE.1,
+            durable_end: 0,
+        };
+        let w: Writer<_, StdPrimitives> = Writer::new(&env, S, BOOT, at, 0, 1 << 20).unwrap();
+        let mut stream: Vec<Rec> = Vec::new();
+        let mut end = (0, PREV_NONE);
+        let (mut ts, mut frontier, mut txn) = (0, 0, 0);
+        let mut open: Vec<u64> = Vec::new();
+        let mut cuts: Vec<WalCut> = Vec::new();
+        let bytes = [7; 200];
+        for _ in 0..40 {
+            let len = 10 + next(180) as usize;
+            let mut put = |kind, n, ts, a: Appended| {
+                if let Some(hop) = a.segment_end {
+                    stream.push(Rec {
+                        lsn: hop.0,
+                        prev: end.1,
+                        kind: RecordKind::SegmentEnd,
+                        n: 0,
+                        ts: 0,
+                    });
+                    end.1 = hop;
+                }
+                stream.push(Rec {
+                    lsn: a.lsn,
+                    prev: end.1,
+                    kind,
+                    n,
+                    ts,
+                });
+                end = (a.end, (a.lsn, a.crc));
+            };
+            match next(8) {
+                0..=2 => {
+                    txn += 1;
+                    ts += 1 + next(3);
+                    let (a, _) = w
+                        .append_commit(&commit(txn, &bytes[..len]), || Ok(ts))
+                        .unwrap();
+                    put(RecordKind::Commit, txn, ts, a);
+                }
+                3 => {
+                    // A transaction's first chunk, or another of one that is open.
+                    let n = if open.is_empty() || next(2) == 0 {
+                        txn += 1;
+                        open.push(txn);
+                        txn
+                    } else {
+                        open[next(open.len() as u64) as usize]
+                    };
+                    put(
+                        RecordKind::Chunk,
+                        n,
+                        0,
+                        w.append_chunk(&chunk(n, &bytes[..len])).unwrap(),
+                    );
+                }
+                4 if !open.is_empty() => {
+                    let n = open.remove(next(open.len() as u64) as usize);
+                    ts += 1;
+                    let marker = Record {
+                        txn: TxnId { boot: BOOT, n },
+                        body: Body::CommitMarker {
+                            commit_ts: 1,
+                            nchunks: 1,
+                        },
+                    };
+                    let (a, _) = w.append_commit(&marker, || Ok(ts)).unwrap();
+                    put(RecordKind::CommitMarker, n, ts, a);
+                }
+                5 => {
+                    frontier += next(ts - frontier + 1);
+                    w.applied(frontier).unwrap();
+                }
+                6 | 7 => {
+                    // The frontier may move between the read of T and the flip.
+                    w.flip_begins().unwrap();
+                    let t = frontier;
+                    frontier += next(ts - frontier + 1);
+                    w.applied(frontier).unwrap();
+                    let cut = w.flip(t).unwrap();
+                    let want = start_of(&stream, end, t);
+                    let got = (cut.start, (cut.start_prev, cut.start_prev_crc));
+                    assert_eq!(got, want, "round {round}, T = {t}: {stream:#?}");
+                    assert_eq!((cut.ckpt_end, cut.ts_hi), (end.0, ts), "round {round}");
+                    let first = stream.iter().find(|r| r.lsn == cut.start).map(|r| r.kind);
+                    match first {
+                        Some(RecordKind::Chunk) => chunks_first += 1,
+                        Some(_) => commits_first += 1,
+                        None => at_end += 1,
+                    }
+                    flips += 1;
+                    cuts.push(cut);
+                }
+                _ => {}
+            }
+        }
+        w.commit(end.0, CommitMode::Off).unwrap();
+        for c in cuts {
+            let from = start(c.start, (c.start_prev, c.start_prev_crc), BOOT);
+            let (walk, _) = collect(&env, &from).unwrap();
+            assert_eq!(walk.valid_end(), Some(end.0), "{c:?}: {:?}", walk.end);
+        }
+    }
+    println!(
+        "{flips} flips: {chunks_first} at a chunk, {commits_first} at a commit, {at_end} at the end"
+    );
+    assert!(chunks_first > 500 && commits_first > 500 && at_end > 100);
+}
+
+/// A commit that was forgotten though the flip's `T` is below it is an engine
+/// bug, never a start past it.
+#[test]
+fn a_forgotten_commit_is_an_error() {
+    let (_, work, _) = store(1);
+    for _ in 0..3 {
+        work.commit(false).unwrap();
+    }
+    work.side.wal.applied(2).unwrap();
+    let e = work.side.wal.cut(1).unwrap_err();
+    assert_eq!(e.sqlstate(), Sqlstate::InternalError, "{e:?}");
+}
+
+// ---------------------------------------------------------------------
+// The matrix
+// ---------------------------------------------------------------------
+
+/// What another thread does inside a call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Beside {
+    /// A flip: under every call it returns at once, whatever that call is part
+    /// of (§12.4: the append section is a leaf, and nobody holds the
+    /// I-WAL-TS-ORDER section over a call; `t_append_section_leaf`'s flip form).
+    Flip,
+    /// A commit, acknowledged: it may wait for the call to end.
+    Commit,
+    /// A gated operation that appends a chunk, as a materialise step does.
+    Chunk,
+    /// A failure of the pool's: nothing is begun after it.
+    Fail,
+}
+
+/// The calls that go on with a making or a rename that has begun, and the ones
+/// that follow each in its turn (§12.4 "The stop": the turn is one step).
+fn ends_the_turn(first: &Did, op: &Did) -> bool {
+    let making = matches!(first, Did::Quiet(_) | Did::Create(..) | Did::SetLen(..));
+    match op {
+        Did::Create(..) => matches!(first, Did::Quiet(_)),
+        Did::SetLen(..) | Did::SyncAll(..) => making,
+        Did::SyncDir(d, _) => {
+            d == "wal" && (making || matches!(first, Did::SyncAll(..) | Did::Rename(..)))
+        }
+        _ => false,
+    }
+}
+
+/// How the thread beside ends.
+type Answer = Receiver<Result<(), String>>;
+
+/// One run of the matrix.
+fn beside(n: usize, what: Beside) -> Result<(), String> {
+    let env = LogEnv::new(None);
+    let made: Arc<OnceLock<Arc<Work<LogEnv>>>> = Arc::default();
+    let done: Arc<Mutex<Option<Answer>>> = Arc::default();
+    let logged: Arc<Mutex<usize>> = Arc::default();
+    {
+        let (made, done, disk) = (Arc::clone(&made), Arc::clone(&done), env.clone());
+        let logged = Arc::clone(&logged);
+        env.during(When::Call(n), move || {
+            let Some(work) = made.get().cloned() else {
+                return;
+            };
+            let act = aside(move || match what {
+                Beside::Flip => {
+                    let t = CommitSide::applied(&work.side.wal).map_err(said)?;
+                    let cut = work.side.wal.cut(t).map_err(said)?;
+                    (cut.start <= cut.ckpt_end)
+                        .then_some(())
+                        .ok_or(format!("{cut:?}"))
+                }
+                Beside::Commit => work.commit(true).map_err(said),
+                Beside::Chunk => {
+                    let gate = work.pool.gate_shared().map_err(said)?;
+                    let rec = chunk(1_000_000, &[1; 100]);
+                    let r = work.side.wal.append_chunk(&rec, &Hold::gated(&gate));
+                    r.map(|_| ()).map_err(said)
+                }
+                Beside::Fail => {
+                    let e = EnvError::Io {
+                        op: "read_at",
+                        path: "the test's".into(),
+                        kind: std::io::ErrorKind::Other,
+                        detail: String::new(),
+                    };
+                    work.pool.fail_stop(StoreError::Env(e), ());
+                    Ok(())
+                }
+            });
+            // A flip and a failure wait for nothing that a call can hold up.
+            let at_once = matches!(what, Beside::Flip | Beside::Fail);
+            let wait = if at_once {
+                LONG
+            } else {
+                Duration::from_millis(4)
+            };
+            let early = act.recv_timeout(wait);
+            *lock(&logged) = disk.ops().len();
+            *lock(&done) = Some(match early {
+                Ok(r) => aside(move || r),
+                Err(_) if at_once => aside(move || Err(format!("{what:?} waits"))),
+                Err(_) => act,
+            });
+        });
+    }
+    let run = {
+        let (env, to) = (env.clone(), env.clone());
+        aside(move || {
+            let say = Arc::new(move |n| to.note(n));
+            Work::run_beside(&env, 2, 3, say, |w| {
+                made.set(Arc::clone(w)).ok().unwrap();
+            })
+            .map_err(said)
+        })
+    };
+    let out = run.recv_timeout(LONG).map_err(|_| "the run hangs")?;
+    let Some(act) = lock(&done).take() else {
+        // The call is of the store's creation, which nothing runs beside.
+        return out;
+    };
+    let act = act
+        .recv_timeout(LONG)
+        .map_err(|_| "the thread beside hangs")?;
+    act?;
+    let (ops, from) = (env.ops(), *lock(&logged));
+    if what == Beside::Fail {
+        if out.is_ok() {
+            return Err("the run goes on".into());
+        }
+        let mut after = ops[from..].iter().filter(|o| !matches!(o, Did::Note(_)));
+        // The call itself, whose thread had looked before the failure.
+        let first = after.next().ok_or("the call is not there")?;
+        if let Some(op) = after.find(|o| o.acts() && !ends_the_turn(first, o)) {
+            let short = |o: &Did| format!("{o:?}").chars().take(40).collect::<String>();
+            return Err(format!(
+                "{} after a failure inside {}",
+                short(op),
+                short(first)
+            ));
+        }
+    } else {
+        out?;
+    }
+    let oracle = oracle(200);
+    check_log(&ops, &oracle, |i, op| {
+        (from..from + 6).contains(&i)
+            || matches!(op, Did::Note(Note::Point(CkptPoint::MetaSynced, _)))
+    })
+}
+
+fn matrix_of(what: Beside) {
+    let env = LogEnv::new(None);
+    Work::run_beside(&env, 2, 3, Arc::new(|_| {}), |_| {}).unwrap();
+    let calls = env.calls();
+    // A wrong one may be a wait to its limit: a few are enough.
+    let many = AtomicUsize::new(0);
+    let found = in_parallel(calls, |n| {
+        if many.load(Ordering::Relaxed) >= 8 {
+            return Ok(());
+        }
+        beside(n, what).map_err(|e| {
+            many.fetch_add(1, Ordering::Relaxed);
+            format!("call {n}: {e}")
+        })
+    });
+    let wrong: Vec<String> = found.into_iter().filter_map(Result::err).collect();
+    println!(
+        "{what:?} inside each of {calls} calls: {} wrong",
+        wrong.len()
+    );
+    assert!(wrong.is_empty(), "{:#?}", &wrong[..wrong.len().min(8)]);
+}
+
+#[test]
+fn every_call_beside_a_flip() {
+    matrix_of(Beside::Flip);
+}
+
+#[test]
+fn every_call_beside_a_commit() {
+    matrix_of(Beside::Commit);
+}
+
+#[test]
+fn every_call_beside_a_chunk() {
+    matrix_of(Beside::Chunk);
+}
+
+#[test]
+fn every_call_beside_a_failure() {
+    matrix_of(Beside::Fail);
+}
+
+// ---------------------------------------------------------------------
+// Step 1
+// ---------------------------------------------------------------------
+
+/// `t_wal_start` on step 1: the flip lies at a segment's first LSN, all of the
+/// WAL is applied, and a power cut after step 5 loses all that was not synced:
+/// the start segment is there, with its length.
+#[test]
+fn t_wal_start() {
+    let (env, work, ckpt) = store(1);
+    let seg = u64::from(SEG);
+    // A record's bytes around its op's.
+    let (_, at) = work.append(100).unwrap();
+    let around = at.end - at.lsn - 100;
+    loop {
+        let room = seg - work.side.wal.writer().position().unwrap() % seg;
+        if room > around && room - around <= 140 {
+            work.append((room - around) as usize).unwrap();
+            break;
+        }
+        // Not so long that what is left is shorter than a SegmentEnd.
+        work.append(100).unwrap();
+    }
+    let pos = work.side.wal.writer().position().unwrap();
+    assert_eq!(pos % seg, 0, "the test's own arithmetic");
+    while work.apply().unwrap() {}
+    let to = env.clone();
+    ckpt.set_hook(Some(Arc::new(move |at, m| {
+        to.note(Note::Point(at, m.clone()))
+    })));
+    ckpt.checkpoint().unwrap();
+    let ops = env.ops();
+    let meta = ops.iter().rev().find_map(|o| match o {
+        Did::Note(Note::Point(CkptPoint::Done, m)) => Some(m.clone()),
+        _ => None,
+    });
+    let meta = meta.unwrap();
+    assert_eq!((meta.wal_start_lsn, meta.wal_ckpt_end), (pos, pos));
+    check_log(&ops, &oracle(200), |_, _| true).unwrap();
+}
+
+/// `t_ckpt_sync_prefix`: one batch is written and not synced, the next one is
+/// not written, and a third is written past it. Step 1 waits for the hole, and
+/// what it covers is durable at step 5.
+#[test]
+fn t_ckpt_sync_prefix() {
+    let (env, work, ckpt) = store(3);
+    work.commit(false).unwrap();
+    let synced = Arc::new(Mutex::new(false));
+    let to = env.clone();
+    let seen = Arc::clone(&synced);
+    ckpt.set_hook(Some(Arc::new(move |at, m| {
+        to.note(Note::Point(at, m.clone()));
+        *lock(&seen) |= at == CkptPoint::WalSynced;
+    })));
+    let ckpt = Arc::new(ckpt);
+    let run = Arc::new(Mutex::new(None));
+    {
+        let (work, run, synced) = (Arc::clone(&work), Arc::clone(&run), Arc::clone(&synced));
+        env.during(env.next("write_at", 0), move || {
+            // The hole: this batch's write has not happened.
+            let (_, third) = work.append(130).unwrap();
+            let w = work.side.wal.writer();
+            assert!(w.write_ready().unwrap());
+            assert!(w.frontiers().unwrap().0 < third.lsn);
+            *lock(&run) = Some(aside(move || ckpt.checkpoint()));
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(!*lock(&synced), "step 1 has passed a hole");
+        });
+    }
+    work.commit(false).unwrap();
+    let run = lock(&run).take().unwrap();
+    answer("the checkpoint", &run).unwrap();
+    assert!(*lock(&synced));
+    check_log(&env.ops(), &oracle(200), |_, _| true).unwrap();
+}
+
+// ---------------------------------------------------------------------
+// The turn
+// ---------------------------------------------------------------------
+
+/// Commit until the first `n` segments are full, and make all of it durable.
+fn fill(work: &Work<LogEnv>, n: u64) {
+    while work.side.wal.writer().position().unwrap() < n * u64::from(SEG) + 200 {
+        work.commit(true).unwrap();
+    }
+}
+
+fn renames(ops: &[Did]) -> usize {
+    ops.iter().filter(|o| matches!(o, Did::Rename(..))).count()
+}
+
+/// `t_gated_xx001_poisons`' turn variant, its first half: while a making has
+/// not synced `wal/`, no recycling renames.
+#[test]
+fn a_rename_waits_for_a_making() {
+    let (env, work, _) = store(2);
+    fill(&work, 3);
+    // The next record that crosses into a segment makes it.
+    let (disk, by) = (env.clone(), Arc::clone(&work));
+    let run = Arc::new(Mutex::new(None));
+    let to = Arc::clone(&run);
+    let end = Arc::new(Mutex::new(0));
+    let reached = Arc::clone(&end);
+    env.during(env.next("sync_dir", 0), move || {
+        let bound = 2 * u64::from(SEG);
+        let goes = Arc::clone(&by);
+        *lock(&to) = Some(aside(move || goes.side.wal.recycle_below(bound)));
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(renames(&disk.ops()), 0, "a rename beside a making");
+        // Meanwhile the append position passes two segments nobody has made.
+        while by.side.wal.writer().position().unwrap() < 6 * u64::from(SEG) {
+            by.append(130).unwrap();
+        }
+        *lock(&reached) = by.side.wal.writer().position().unwrap();
+    });
+    fill(&work, 4);
+    let run = lock(&run).take().unwrap();
+    answer("the recycling", &run).unwrap();
+    assert_eq!(renames(&env.ops()), 2);
+    // §12.1: a target lies above the append position's segment.
+    for op in env.ops() {
+        if let Did::Rename(_, to) = op {
+            let at = to.trim_start_matches("wal/").trim_end_matches(".log");
+            let at = u64::from_str_radix(at, 16).unwrap();
+            assert!(at > *lock(&end), "{to} is not above {}", lock(&end));
+        }
+    }
+    // The writer goes on into the segments that were recycled.
+    fill(&work, 8);
+}
+
+/// Its second half: a rename's sync of `wal/` fails while a batch waits to make
+/// its segment. Nothing is made after that, and the batch's commit fails.
+#[test]
+fn no_making_after_a_failed_rename() {
+    for op in ["rename", "sync_dir"] {
+        let (env, work, _) = store(2);
+        fill(&work, 3);
+        // Up to where the next commit crosses into a segment.
+        while work.side.wal.writer().position().unwrap() % u64::from(SEG) < 850 {
+            work.commit(true).unwrap();
+        }
+        let when = env.fail_next(op, 0);
+        let by = Arc::clone(&work);
+        let run = Arc::new(Mutex::new(None));
+        let to = Arc::clone(&run);
+        env.during(when, move || {
+            *lock(&to) = Some(aside(move || by.commit(true)));
+            std::thread::sleep(Duration::from_millis(100));
+        });
+        let e = work.side.wal.recycle_below(2 * u64::from(SEG)).unwrap_err();
+        assert!(matches!(e, StoreError::Env(_)), "{op}: {e:?}");
+        let run = lock(&run).take().unwrap();
+        answer("the batch", &run).unwrap_err();
+        let ops = env.ops();
+        let failed = ops.iter().position(|o| matches!(o, Did::Failed(..)));
+        let after = ops[failed.unwrap()..].iter().find(|o| o.acts());
+        assert!(matches!(after, Some(Did::Failed(..))), "{op}: {after:?}");
+        let more = ops[failed.unwrap() + 1..].iter().find(|o| o.acts());
+        assert_eq!(more, None, "{op}");
+    }
+}
+
+/// Step 6 recycles below a durable meta's start, which `durable_end` has
+/// passed: a bound above it is an engine bug, and nothing is renamed.
+#[test]
+fn no_recycling_above_durable_end() {
+    let (env, work, _) = store(1);
+    while work.side.wal.writer().position().unwrap() < 2 * u64::from(SEG) + 200 {
+        work.commit(false).unwrap();
+    }
+    let from = env.ops().len();
+    let e = work.side.wal.recycle_below(u64::from(SEG)).unwrap_err();
+    assert_eq!(e.sqlstate(), Sqlstate::InternalError, "{e:?}");
+    assert!(!env.ops()[from..].iter().any(Did::acts));
+}
+
+// ---------------------------------------------------------------------
+// One failure
+// ---------------------------------------------------------------------
+
+/// Every later call into the store fails, with the class of the first failure.
+fn all_refused(work: &Arc<Work<LogEnv>>, ckpt: &Ckpt<LogEnv>, class: Sqlstate, what: &str) {
+    assert_eq!(work.pool.poison().class(), Some(class), "{what}: the mark");
+    let wal = &work.side.wal;
+    // The read comes first: nothing of the checkpoint's has run since.
+    let read = BTree::at(&work.pool, work.root).pages().map(|_| ());
+    let calls = [
+        ("a read", read),
+        (
+            "an append",
+            wal.append_commit(&commit(999, &[1; 9]), || Ok(u64::MAX - 1))
+                .map(|_| ()),
+        ),
+        (
+            "a chunk",
+            wal.append_chunk(&chunk(998, &[1; 9]), &Hold::nothing())
+                .map(|_| ()),
+        ),
+        ("an ack of what was durable", wal.commit(0, CommitMode::On)),
+        ("an ack of what was written", wal.commit(0, CommitMode::Off)),
+        ("step 1", wal.writer().sync_ready().map(|_| ())),
+        ("step 6", wal.recycle_below(0)),
+        ("a checkpoint", ckpt.checkpoint().map(|_| ())),
+    ];
+    for (call, r) in calls {
+        match r {
+            Err(e) if e.sqlstate() == class => {}
+            other => panic!("{what}: {call} answers {other:?}"),
+        }
+    }
+}
+
+/// `t_gated_xx001_poisons`, the WAL variant, for each call of the WAL path: it
+/// fails with 58030 under a commit or a checkpoint; every thread that waits for
+/// a frontier or for room returns, every later call into the store fails, and
+/// nothing is written.
+#[test]
+fn t_gated_xx001_poisons() {
+    // What fails, and whether a checkpoint's step 6 makes the call.
+    let rows = [
+        ("write_at", false),
+        ("sync_data", false),
+        ("open", false),
+        ("set_len", false),
+        ("sync_all", false),
+        ("sync_dir", false),
+        ("list_dir", true),
+        ("rename", true),
+        ("sync_dir", true),
+    ];
+    for (op, step_6) in rows {
+        let what = format!("{op}, step 6: {step_6}");
+        let (env, work, ckpt) = store(5);
+        fill(&work, 3);
+        while work.apply().unwrap() {}
+        let to = env.clone();
+        let note = move |at, m: &_| to.note(Note::Point(at, nucleus_store::meta::Meta::clone(m)));
+        let say = note.clone();
+        ckpt.set_hook(Some(Arc::new(move |at, m| say(at, m))));
+        if step_6 {
+            // The next checkpoint's step 6 recycles below this one's start.
+            ckpt.checkpoint().unwrap();
+        }
+        // Up to where the next commit crosses into a segment, which it makes.
+        while !step_6 && work.side.wal.writer().position().unwrap() % u64::from(SEG) < 850 {
+            work.commit(true).unwrap();
+        }
+        let waiters = Arc::new(Mutex::new(Vec::new()));
+        let hold = {
+            let (work, waiters) = (Arc::clone(&work), Arc::clone(&waiters));
+            move || {
+                let by = Arc::clone(&work);
+                lock(&waiters).push(("a commit", aside(move || by.commit(true))));
+                // Appends until the buffer has no room.
+                let by = Arc::clone(&work);
+                let fills = move || {
+                    for _ in 0..2 * W_BUF / 130 {
+                        by.append(130)?;
+                    }
+                    by.commit(true)
+                };
+                lock(&waiters).push(("an append", aside(fills)));
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        };
+        if step_6 {
+            // Armed at step 6, past the calls of the steps before it.
+            let hold = Mutex::new(Some(hold));
+            let to = env.clone();
+            ckpt.set_hook(Some(Arc::new(move |at, m| {
+                note(at, m);
+                if at == CkptPoint::SlotsReleased
+                    && let Some(hold) = lock(&hold).take()
+                {
+                    to.during(to.fail_next(op, 0), hold);
+                }
+            })));
+            ckpt.checkpoint().unwrap_err();
+            ckpt.set_hook(None);
+        } else {
+            env.during(env.fail_next(op, 0), hold);
+            work.commit(true).unwrap_err();
+        }
+        for (who, w) in lock(&waiters).drain(..) {
+            let r = answer(&format!("{what}: {who}"), &w);
+            assert_eq!(
+                r.unwrap_err().sqlstate(),
+                Sqlstate::IoError,
+                "{what}: {who}"
+            );
+        }
+        all_refused(&work, &ckpt, Sqlstate::IoError, &what);
+        let ops = env.ops();
+        let at = ops
+            .iter()
+            .position(|o| matches!(o, Did::Failed(..)))
+            .unwrap();
+        // What another thread had begun may end: a write, a sync, or a making,
+        // unless it is a turn that has failed.
+        let of = |k: fn(&Did) -> bool| ops[at + 1..].iter().filter(|o| k(o)).count();
+        let turn = !matches!(op, "write_at" | "sync_data");
+        let makings = [
+            of(|o| matches!(o, Did::Create(..))),
+            of(|o| matches!(o, Did::SetLen(..))),
+            of(|o| matches!(o, Did::SyncAll(..))),
+            of(|o| matches!(o, Did::SyncDir(..))),
+        ];
+        assert!(makings.iter().all(|n| *n <= usize::from(!turn)), "{what}");
+        assert_eq!(of(|o| matches!(o, Did::Rename(..))), 0, "{what}");
+        assert!(of(|o| matches!(o, Did::SyncData(..))) <= 1, "{what}");
+        assert!(of(|o| matches!(o, Did::Write(..))) <= 2, "{what}");
+        check_log(&ops, &oracle(400), |i, _| i == at).unwrap();
+    }
+}
+
+/// A failure of the pool's stops the writer, and a commit that waits for a
+/// batch still being written returns before that write does.
+#[test]
+fn a_failure_of_the_pool_reaches_the_waiters() {
+    let (env, work, ckpt) = store(4);
+    let by = Arc::clone(&work);
+    env.during(env.next("write_at", 0), move || {
+        let (w, x) = (Arc::clone(&by), Arc::clone(&by));
+        let waits = aside(move || w.commit(true));
+        std::thread::sleep(Duration::from_millis(50));
+        let e = StoreError::Internal("the test's".into());
+        x.pool.fail_stop(e, ());
+        let r = answer("a commit behind a held write", &waits);
+        assert_eq!(r.unwrap_err().sqlstate(), Sqlstate::InternalError);
+    });
+    work.commit(true).unwrap_err();
+    all_refused(&work, &ckpt, Sqlstate::InternalError, "the pool's failure");
+    assert!(!env.ops().iter().any(|o| matches!(o, Did::SyncData(..))));
+}
+
+/// Card S-TAU: a panic that leaves a call of the WAL, in the environment or in the
+/// ts source, leaves the mark.
+#[test]
+fn a_panic_leaves_the_mark() {
+    for op in ["next_ts", "write_at", "sync_data"] {
+        let (env, work, ckpt) = store(1);
+        work.commit(true).unwrap();
+        let from = env.ops().len();
+        let r = catch_unwind(AssertUnwindSafe(|| match op {
+            "next_ts" => {
+                let rec = commit(99, &[1; 9]);
+                let r = work.side.wal.append_commit(&rec, || panic!("the test's"));
+                drop(r);
+            }
+            _ => {
+                env.during(env.next(op, 0), || panic!("the test's"));
+                drop(work.commit(true));
+            }
+        }));
+        assert!(r.is_err(), "{op}");
+        assert_eq!(
+            work.pool.poison().class(),
+            Some(Sqlstate::InternalError),
+            "{op}"
+        );
+        assert!(work.pool.broadcast_count() > 0, "{op}: no broadcast");
+        work.commit(true).unwrap_err();
+        ckpt.checkpoint().unwrap_err();
+        let more = env.ops()[from..].iter().filter(|o| o.acts()).count();
+        assert!(more <= 1, "{op}: {more} calls after a panic");
+    }
+}
