@@ -28,7 +28,7 @@
 //!
 //! Every search ends within the cap, so every form is exhaustive (§15).
 
-mod harness;
+use nucleus_store_testkit as harness;
 
 use std::cell::RefCell;
 use std::sync::Arc;

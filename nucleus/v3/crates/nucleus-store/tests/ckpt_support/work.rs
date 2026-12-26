@@ -293,7 +293,8 @@ where
                 ops: vec![Op::Ddl { bytes: &bytes }],
             },
         };
-        let (at, ts) = self.side.wal.append_commit(&record, || {
+        let room = self.side.wal.admit(&record)?;
+        let (at, ts, ()) = self.side.wal.append_commit(room, (), |()| {
             let mut b = lock(&self.side.book);
             b.given += 1;
             (self.say)(Note::Appended(b.given));

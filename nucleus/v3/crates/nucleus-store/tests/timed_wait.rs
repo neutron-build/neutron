@@ -67,7 +67,7 @@
 //! Every helper returns `Result`: the workspace lints deny `unwrap`, `expect`
 //! and `panic!` outside `#[test]` functions.
 
-mod harness;
+use nucleus_store_testkit as harness;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -120,7 +120,7 @@ const SLEEP_D: Duration = Duration::from_millis(5);
 /// the first step has moved the clock to 4 ms, so its deadline is 14 ms.
 const AGAIN_LEFT: Duration = Duration::from_millis(10);
 /// RW-1: T1's text in `Shuttle::condvar_wait_timeout`
-/// (`tests/harness/mod.rs`), which the no-clock case pins.
+/// (`nucleus-store-testkit`), which the no-clock case pins.
 const NO_CLOCK: &str =
     "a Shuttle timed wait with no live clock: ModelEnv::new() runs inside the execution first (T1)";
 

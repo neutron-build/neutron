@@ -1,10 +1,11 @@
-#![allow(dead_code)]
-// The two test binaries (latch and harness_selftest) each include this
-// module and use a subset of it, so the rest would warn as dead code in
-// each (the precedent is crates/nucleus-env/tests/common/mod.rs).
-
 //! The interleaving harness (card A-4c0; S-STORE §15 "The interleaving
-//! harness").
+//! harness"), for tests alone: a dev-dependency of the crates whose tests use
+//! it, and of nothing else.
+//!
+//! **It re-exports no item of the store**, by `pub use`, by a type alias or by a
+//! macro. The API lint (`scripts/check-api-surface.sh`) does not look at paths
+//! through this crate yet (TOOL-CORE-TXN-1-F1), so such an item would reach a crate
+//! that may not name it, and the lint would not say so.
 //!
 //! S-STORE §15: "A test that runs under it runs the store's own code under a
 //! model checker that chooses which thread runs at every lock, wait,
@@ -784,7 +785,6 @@ impl Record {
 struct Noted {
     index: usize,
     class: Class,
-    message: String,
 }
 
 /// The state one exploration shares between its runs (card A-4c0 Work 5).
@@ -932,11 +932,7 @@ impl Exploration {
     /// Notes a failing execution: in the list, and as the first if no
     /// earlier one was noted.
     fn note(&self, index: usize, class: Class, message: String, record: &Record) {
-        self.failures.borrow_mut().push(Noted {
-            index,
-            class,
-            message: message.clone(),
-        });
+        self.failures.borrow_mut().push(Noted { index, class });
         let earlier = self
             .first
             .borrow()

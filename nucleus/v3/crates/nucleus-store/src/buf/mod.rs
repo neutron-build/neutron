@@ -303,8 +303,8 @@ pub use key::PageKey;
 pub use lpids::{AllocRestart, LpidAlloc, LpidStats};
 pub use open::{NotOpened, Opened, Previous};
 pub use pool::{
-    CreateOutcome, CurrentRef, FrameInfo, Hook, HookPoint, PinOutcome, Pool, PoolConfig,
-    PoolFootprint, PoolStats,
+    CreateOutcome, CurrentRef, FrameInfo, Hook, HookPoint, Joiner, PinOutcome, Pool, PoolConfig,
+    PoolFootprint, PoolStats, Waiters,
 };
 pub use reserve::{ReserveFrame, ReserveInfo, ReserveSlotInfo};
 pub use sizing::{
@@ -315,4 +315,4 @@ pub use step2::{DataPhase, ImageMapRoot};
 pub use table::Seen;
 pub use wb::{Hold, MapPinInfo, Restart, WriteBackConfig};
 
-pub(crate) use pool::{BroadcastOnDrop, MarkOnDrop, Waiters};
+pub(crate) use pool::{BroadcastOnDrop, MarkOnDrop};

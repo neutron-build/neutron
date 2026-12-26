@@ -2,7 +2,7 @@
 #![allow(dead_code)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-mod harness;
+use nucleus_store_testkit as harness;
 mod wal_common;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -938,6 +938,81 @@ fn wake_room<H: Harness>() -> Result<(), String> {
     b
 }
 
+/// Two rooms are held and fill the buffer, and a chunk needs one of them. A
+/// checkpoint's flip and its sync wait for neither. The first room then goes, by a
+/// drop or by its append, and the chunk goes through though the other room is held
+/// until it has.
+fn held_rooms<H: Harness>(drops: bool) -> Result<(), String> {
+    let w = writer(RaceEnv::<H>::new(), 0, 2 * LEAST)?;
+    let p = [1, 2, 3].map(|n| ddl_payload(256, n));
+    let one = w.admit(&commit(1, 1, 1, &p[0])).map_err(text)?;
+    let two = w.admit(&commit(1, 2, 1, &p[1])).map_err(text)?;
+    let c = {
+        let (w, p) = (Arc::clone(&w), p[2].clone());
+        H::spawn(move || {
+            let done = w.append_chunk(&chunk(3, 0, &p[9..]));
+            done.map(|_| ()).map_err(text)
+        })
+    };
+    w.flip_begins().map_err(text)?;
+    let cut = w.flip(0).map_err(text)?;
+    w.make_durable(&cut).map_err(text)?;
+    if drops {
+        drop(one);
+    } else {
+        w.append_admitted(one, || Ok(1)).map_err(text)?;
+    }
+    H::join(c).and_then(|r| r)?;
+    let (done, _) = w.append_admitted(two, || Ok(2)).map_err(text)?;
+    w.commit(done.end, CommitMode::On).map_err(text)
+}
+
+/// Commits that hold rooms and then queue for one mutex, as C-T0 §3.1 step 1 has
+/// them: `n` that append and one that is found doomed there. The buffer has room for
+/// two of them, and a chunk asks for room beside.
+fn rooms_and_a_mutex<H: Harness>(n: u64) -> Result<(), String> {
+    let w = writer(RaceEnv::<H>::new(), 0, 2 * LEAST)?;
+    let last = Arc::new(Mutex::<H, u64>::new(0));
+    let mut threads: Vec<_> = (0..=n)
+        .map(|i| {
+            let (w, last) = (Arc::clone(&w), Arc::clone(&last));
+            H::spawn(move || {
+                let p = ddl_payload(256, i);
+                let room = w.admit(&commit(1, 1 + i, 1, &p)).map_err(text)?;
+                let mut last = last.lock().map_err(|e| e.to_string())?;
+                if i == 0 {
+                    return Ok(());
+                }
+                let done = w.append_admitted(room, || {
+                    *last += 1;
+                    Ok(*last)
+                });
+                drop(last);
+                let end = done.map_err(text)?.0.end;
+                w.commit(end, CommitMode::On).map_err(text)
+            })
+        })
+        .collect();
+    threads.push({
+        let w = Arc::clone(&w);
+        H::spawn(move || {
+            let p = ddl_payload(256, 9);
+            let done = w.append_chunk(&chunk(9, 0, &p[9..]));
+            done.map(|_| ()).map_err(text)
+        })
+    });
+    for t in threads {
+        H::join(t).and_then(|r| r)?;
+    }
+    let end = w.position().map_err(text)?;
+    // Each record is 256 bytes, four to a segment, and none hops.
+    if end == (n + 1) * 256 {
+        Ok(())
+    } else {
+        Err(format!("the WAL ends at {end}"))
+    }
+}
+
 /// The next segment's creation is held until the append that hopped into it
 /// has returned (§15.1, `t_append_section_leaf`), while a writer thread
 /// writes whatever is reserved.
@@ -1076,6 +1151,19 @@ fn wal_wake_room() {
     // the flight come.
     run("wal_wake_room, two appenders", pct(0xA6C0_000C), || {
         room::<Shuttle>(2, 1)
+    });
+}
+/// Card T-0. Mutants ROOM-KEPT-ON-DROP, ROOM-DROP-SILENT, APPEND-WAITS-FOR-ROOM.
+#[test]
+fn wal_held_rooms() {
+    run("wal_held_rooms, a drop", pct(0xA6C0_0016), || {
+        held_rooms::<Shuttle>(true)
+    });
+    run("wal_held_rooms, an append", pct(0xA6C0_0017), || {
+        held_rooms::<Shuttle>(false)
+    });
+    run("wal_held_rooms, a mutex", pct(0xA6C0_0015), || {
+        rooms_and_a_mutex::<Shuttle>(2)
     });
 }
 #[test]

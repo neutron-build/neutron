@@ -26,7 +26,7 @@
 //! Every helper returns `Result`: the workspace lints deny `unwrap`, `expect`
 //! and `panic!` outside `#[test]` functions.
 
-mod harness;
+use nucleus_store_testkit as harness;
 
 use std::collections::HashSet;
 use std::sync::Arc;

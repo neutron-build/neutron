@@ -5,7 +5,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod ckpt_support;
-mod harness;
+use nucleus_store_testkit as harness;
 mod wb_support;
 
 use std::panic::{AssertUnwindSafe, catch_unwind};

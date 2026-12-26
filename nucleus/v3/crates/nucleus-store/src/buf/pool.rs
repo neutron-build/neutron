@@ -670,10 +670,11 @@ pub struct Pool<H: File, P: Primitives = StdPrimitives> {
     /// 1 once a broadcast that began after the mark was made has ended (card
     /// A-4c-F1; [`Pool::wake_after`]).
     told: AtomicU64<P>,
-    /// The wait queues outside the pool that the broadcast reaches too (card
-    /// A-7c-B; [`Pool::join_broadcast`]). Set once, as the store is put
-    /// together, so nothing waits for it or is ordered by it.
-    joined: std::sync::OnceLock<Arc<dyn Waiters>>,
+    /// The wait queues outside the pool that the broadcast reaches too (cards
+    /// A-7c-B and T-0; [`Pool::join_broadcast`]), by [`Joiner`]. Each is set
+    /// once, as the store is put together and before anyone waits there, so
+    /// nothing waits for it or is ordered by it.
+    joined: [std::sync::OnceLock<Arc<dyn Waiters>>; Joiner::COUNT],
     /// The one-shot fault (card A-3c-B, Work 10, `test-hooks`).
     #[cfg(feature = "test-hooks")]
     pub(crate) fault: Mutex<P, Option<super::fault::Fault>>,
@@ -685,11 +686,44 @@ pub struct Pool<H: File, P: Primitives = StdPrimitives> {
     height_override: AtomicU64<P>,
 }
 
-/// A wait queue of the store outside the pool, whose waits have the pool's mark
-/// in their predicates (card A-7c-B).
-pub(crate) trait Waiters: Send + Sync {
-    /// Wake every waiter, taking the queue's mutex and no other.
+/// The wait queues of a part of the store outside the pool, whose waits have the
+/// pool's mark in their predicates (card A-7c-B): each waiter tests
+/// [`Pool::poison`]'s mark under its queue's mutex, in the same hold that lets it
+/// sleep.
+pub trait Waiters: Send + Sync {
+    /// Wake every waiter of the joiner's: for each of its queues, one at a time,
+    /// [`Condvar::notify_all_under`](crate::sync::Condvar::notify_all_under) with
+    /// the queue's own mutex. That one reaches the sleepers under a mutex that a
+    /// panic poisoned too.
+    ///
+    /// It reads nothing that a mutex guards, so it walks a fixed set of queues. It
+    /// takes no other lock, calls nothing of the pool's, does not wait and does not
+    /// panic: a thread that is panicking already may be the one that runs it.
     fn wake(&self);
+}
+
+/// Who joins the pool's broadcast (card T-0): the two parts of the store that
+/// have wait queues of their own (S-STORE §9.2 item 3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Joiner {
+    /// The WAL writer, which [`StoreWal::new`](crate::wal::store::StoreWal::new)
+    /// has join.
+    Wal,
+    /// The transaction layer (C-T0 §6.3 "A poisoned store").
+    Txn,
+}
+
+impl Joiner {
+    /// How many there are.
+    const COUNT: usize = 2;
+
+    /// The joiner's place in [`Pool::joined`].
+    fn place(self) -> usize {
+        match self {
+            Joiner::Wal => 0,
+            Joiner::Txn => 1,
+        }
+    }
 }
 
 /// The first half of the panic protocol (card A-3c-B, Work 7; S-STORE §9.2:
@@ -1221,7 +1255,7 @@ impl<H: File, P: Primitives> Pool<H, P> {
             poison,
             broadcasts: AtomicU64::new(0),
             told: AtomicU64::new(0),
-            joined: std::sync::OnceLock::new(),
+            joined: std::array::from_fn(|_| std::sync::OnceLock::new()),
             #[cfg(feature = "test-hooks")]
             fault: Mutex::new(None),
             #[cfg(feature = "test-hooks")]
@@ -1508,7 +1542,8 @@ impl<H: File, P: Primitives> Pool<H, P> {
     ///   latch while it takes a waiter's mutex");
     /// - in a write-back pool, every MapInner's map-latch condition variable,
     ///   under its cell's mutex, by index over the node list;
-    /// - the WAL writer's, under its own mutex, if one has joined.
+    /// - the WAL writer's and then the transaction layer's, each under its own
+    ///   mutex, of the two that have joined ([`Joiner`]).
     ///
     /// Each notify goes through the sync layer's
     /// [`Condvar::notify_all_under`](crate::sync::Condvar::notify_all_under),
@@ -1544,7 +1579,7 @@ impl<H: File, P: Primitives> Pool<H, P> {
         if let Some(wb) = self.wb.as_ref() {
             wb.cmap.broadcast_cells();
         }
-        if let Some(joined) = self.joined.get() {
+        for joined in self.joined.iter().filter_map(|j| j.get()) {
             joined.wake();
         }
         if marked {
@@ -1565,15 +1600,22 @@ impl<H: File, P: Primitives> Pool<H, P> {
         self.broadcast();
     }
 
-    /// Have every later broadcast reach `waiters` too (card A-7c-B; S-STORE
-    /// §9.2 items 3 and 4: the waits on `written_end` and `durable_end`).
+    /// Have every later broadcast reach `waiters` too (cards A-7c-B and T-0;
+    /// S-STORE §9.2 items 3 and 4: the WAL's waits on `written_end` and
+    /// `durable_end`, and those of C-T0 §6.3). Called before the first wait
+    /// there: such a wait sees each earlier mark, whose broadcast missed it.
+    ///
+    /// The pool keeps `waiters` for its life, so they do not own the pool: they
+    /// have its mark by [`Pool::poison`].
     ///
     /// # Errors
-    /// [`StoreError::Invalid`] if some have joined already.
-    pub(crate) fn join_broadcast(&self, waiters: Arc<dyn Waiters>) -> Result<(), StoreError> {
+    /// [`StoreError::Invalid`] if `who` has joined already.
+    pub fn join_broadcast(&self, who: Joiner, waiters: Arc<dyn Waiters>) -> Result<(), StoreError> {
+        let taken = || StoreError::Invalid(format!("{who:?} has joined the broadcast already"));
         self.joined
-            .set(waiters)
-            .map_err(|_| StoreError::Invalid("a second WAL writer joins the pool".into()))
+            .get(who.place())
+            .and_then(|place| place.set(waiters).ok())
+            .ok_or_else(taken)
     }
 
     /// How many broadcasts the pool made (card A-3c-B, Work 3.6): a

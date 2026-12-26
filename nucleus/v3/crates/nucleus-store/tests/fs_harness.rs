@@ -69,7 +69,7 @@
 //! hold of the queue's mutex (LOAD-, SETTLED-, UNHELD- and
 //! CELL-MARK-OUTSIDE).
 
-mod harness;
+use nucleus_store_testkit as harness;
 mod wb_support;
 
 use std::cell::Cell;

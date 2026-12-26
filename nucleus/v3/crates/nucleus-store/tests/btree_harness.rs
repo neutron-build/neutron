@@ -22,7 +22,7 @@
 
 mod btree_support;
 mod btree_wb_support;
-mod harness;
+use nucleus_store_testkit as harness;
 mod wb_support;
 
 use std::sync::Arc;

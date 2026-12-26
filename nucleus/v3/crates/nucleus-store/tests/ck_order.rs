@@ -40,7 +40,7 @@
 //! after an unexpected one. Every wait is on an event a hook or a thread
 //! sends; every bound is a count.
 
-mod harness;
+use nucleus_store_testkit as harness;
 mod wb_support;
 
 use std::sync::Arc;

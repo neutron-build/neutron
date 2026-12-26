@@ -558,7 +558,7 @@ where
             },
         };
         let wal = self.store.checkpointer.side();
-        let (at, ts) = wal.append_commit(&record, || {
+        let (at, ts, ()) = wal.append_commit(wal.admit(&record)?, (), |()| {
             let mut b = lock(&self.book);
             b.history.push(Arc::clone(&acts));
             let ts = b.history.len() as u64;
@@ -592,7 +592,8 @@ where
     pub fn raw(&self, n: u64, body: Body<'_>) -> Result<u64, StoreError> {
         let wal = self.store.checkpointer.side();
         let txn = self.txn(n);
-        let (at, ts) = wal.append_commit(&Record { txn, body }, || {
+        let room = wal.admit(&Record { txn, body })?;
+        let (at, ts, ()) = wal.append_commit(room, (), |()| {
             let mut b = lock(&self.book);
             b.history.push(Arc::default());
             Ok(b.history.len() as u64)

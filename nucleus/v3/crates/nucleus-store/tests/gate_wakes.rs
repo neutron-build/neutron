@@ -19,7 +19,7 @@
 //!   FLIPGUARD-NO-NOTIFY.
 //! - `t_gate_wakes_pair`: one operation beside one flip, exhaustively.
 
-mod harness;
+use nucleus_store_testkit as harness;
 mod wb_support;
 
 use std::sync::Arc;

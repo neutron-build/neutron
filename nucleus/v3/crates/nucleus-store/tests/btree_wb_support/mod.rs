@@ -2,7 +2,7 @@
 // Why: the three test binaries (btree_race, btree_floor and btree_harness)
 // each declare `mod btree_wb_support;` and use a subset of it, so the rest
 // would warn as dead code in each (card A-4a-E-B, Limit 7; the precedent is
-// tests/wb_support/mod.rs, tests/btree_support/mod.rs and tests/harness).
+// tests/wb_support/mod.rs and tests/btree_support/mod.rs).
 
 //! The fixtures of card A-4a-E-B's tests of `btree` on `WbFile` (Work 5):
 //! the store over a backend `P` at a height floor the test states, the pool

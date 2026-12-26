@@ -97,7 +97,7 @@
 //!   release is 2, not 1; in the other three the count once both calls had
 //!   ended is 2, not 1.
 
-mod harness;
+use nucleus_store_testkit as harness;
 mod wb_support;
 
 use std::cell::Cell;
