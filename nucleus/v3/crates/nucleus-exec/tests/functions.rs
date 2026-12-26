@@ -130,9 +130,9 @@ fn a_call_with_another_number_of_arguments_is_refused() {
     let (cx, _) = context(1 << 20, 1);
     let mut all = 0;
     for function in families().flatten() {
-        assert!((1..=2).contains(&function.args), "{}", function.name);
-        assert!((0..4).all(|n| function.takes(n) == (n == function.args)));
-        for (args, types) in (0..4).flat_map(|n| [(n, n), (function.args, n), (n, function.args)]) {
+        assert!((0..=4).contains(&function.args), "{}", function.name);
+        assert!((0..6).all(|n| function.takes(n) == (n == function.args)));
+        for (args, types) in (0..6).flat_map(|n| [(n, n), (function.args, n), (n, function.args)]) {
             if (args, types) == (function.args, function.args) {
                 continue;
             }
@@ -505,8 +505,20 @@ fn a_fault_of_an_element_is_its_arrays() {
 #[test]
 fn a_type_has_the_form_and_the_functions_of_postgres() {
     let names = [
-        "int2in", "int2out", "int4in", "int4out", "int8in", "int8out", "boolin", "boolout",
-        "textin", "textout",
+        "int2in",
+        "int2out",
+        "int4in",
+        "int4out",
+        "int8in",
+        "int8out",
+        "boolin",
+        "boolout",
+        "textin",
+        "textout",
+        "float4in",
+        "float4out",
+        "float8in",
+        "float8out",
     ];
     let mut found = 0;
     for line in include_str!("support/pg17_types.txt").lines() {
@@ -534,7 +546,7 @@ fn a_type_has_the_form_and_the_functions_of_postgres() {
             found += usize::from(function.is_some());
         }
     }
-    assert_eq!(found, 10);
+    assert_eq!(found, 14);
     assert_eq!(
         (Type::of(26).form(), Type::of(26).output().is_none()),
         (None, true)

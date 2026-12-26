@@ -8,61 +8,24 @@ use std::sync::{Arc, Mutex};
 
 use nucleus_exec::batch::Rows;
 use nucleus_exec::context::{Cause, Host, Interrupt};
-use nucleus_exec::functions::{Function, Stopped, Volatility, boolean, function, int};
+use nucleus_exec::functions::{Stopped, Volatility, boolean, function, int};
 use nucleus_exec::memory::Account;
 use nucleus_exec::{Context, ExecError, Kind, Type, Vector};
-use nucleus_exec_testkit::kernels::{Answer, answer, every_selection};
+use nucleus_exec_testkit::kernels::every_selection;
 use nucleus_exec_testkit::values::{
     Value, Value::Bool, Value::Int, Value::Int2, Value::Int8, Value::Null, context, read, vector,
 };
 
+#[path = "support/words.rs"]
+mod words;
+
+use words::{TEXT, call, told, type_of};
+
 const RECORDED: &str = include_str!("support/pg17_int.txt");
-const TEXT: Type = Type::of(25);
 
 fn rows_of(kind: &str) -> impl Iterator<Item = Vec<&'static str>> {
     let lines = RECORDED.lines().map(|line| line.split('|').collect());
     lines.filter(move |row: &Vec<&str>| row[0] == kind)
-}
-
-fn type_of(oid: &str) -> Type {
-    Type::of(oid.parse().unwrap())
-}
-
-fn call(function: &Function, types: (&[Type], Type), args: Vec<Vector>, len: usize) -> Answer {
-    let rows: Vec<u16> = (0..u16::try_from(len).unwrap()).collect();
-    answer(function, types, args, len, &rows)
-}
-
-/// The value that the type's input function reads, as a column of one row.
-fn typed(word: &'static str, ty: Type) -> Vector {
-    let (cx, _) = context(1 << 20, 1);
-    let args = [Arc::new(
-        vector(Kind::Bytes, &[Value::Text(word)], &cx.account).unwrap(),
-    )];
-    let mut out = Vector::new(ty.form().unwrap(), 1, &cx.account).unwrap();
-    let rows = Rows::new(&[0]).unwrap();
-    let done = ty.input().unwrap();
-    done.call(&args, &[TEXT], rows, &mut out, ty, &cx).unwrap();
-    out
-}
-
-/// What the function gives for these words, by the output function of its result.
-fn told(function: &Function, types: (&[Type], Type), words: &[&'static str]) -> String {
-    let (cx, _) = context(1 << 20, 1);
-    let typed = words.iter().zip(types.0).map(|(word, ty)| typed(word, *ty));
-    let args: Vec<Arc<Vector>> = typed.map(Arc::new).collect();
-    let rows = Rows::new(&[0]).unwrap();
-    let mut out = Vector::new(types.1.form().unwrap(), 1, &cx.account).unwrap();
-    let done = function.call(&args, types.0, rows, &mut out, types.1, &cx);
-    if let Err(stopped) = done.map_err(Stopped::of_same_rows) {
-        let nucleus_exec::functions::Stop::Fault(fault) = stopped else {
-            panic!("{stopped:?}")
-        };
-        let parts = fault.error.parts();
-        return format!("{} {}", parts.sqlstate, parts.message);
-    }
-    let output = types.1.output().unwrap();
-    call(output, (&[types.1], TEXT), vec![out], 1).unwrap()[0].clone()
 }
 
 /// What only aggregates, windows, indexes and hashes call: their cards bring what they need of it.
@@ -76,7 +39,7 @@ fn is_support(name: &str) -> bool {
         "_sum",
         "_statefunc",
     ];
-    name.starts_with("hashint") || name == "in_range" || ends.iter().any(|end| name.ends_with(end))
+    name == "in_range" || ends.iter().any(|end| name.ends_with(end))
 }
 
 /// Every function of 17.11 over these types alone: its row in the table, and its answer for each
@@ -139,15 +102,21 @@ fn every_function_answers_as_postgres_does() {
     }
     // No function of the two tables was left out of the recording but the input and output ones.
     let tables = int::FUNCTIONS.iter().chain(boolean::FUNCTIONS);
+    // Those that take a float are in `floats.rs`.
+    let float = |oid: u32| {
+        let of = format!("F|{oid}|");
+        let mut rows = include_str!("support/pg17_float.txt").lines();
+        rows.any(|row| row.starts_with(&of))
+    };
     let left: Vec<&str> = tables
-        .filter(|f| !seen.contains(&f.oid))
+        .filter(|f| !seen.contains(&f.oid) && !float(f.oid))
         .map(|f| f.name)
         .collect();
     let io = [
         "int2in", "int2out", "int4in", "int4out", "int8in", "int8out", "boolin", "boolout",
     ];
     assert_eq!(left, io);
-    assert_eq!((answers, errors), (7963, 479));
+    assert_eq!((answers, errors), (8188, 479));
 }
 
 /// 84 words read as each of the three.

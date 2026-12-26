@@ -221,7 +221,7 @@ fn what_is_not_lowered_yet_says_so() {
         ("SELECT a = ANY (ARRAY[b]) FROM z", "ANY and ALL"),
         ("SELECT ARRAY[a] FROM z", "ARRAY[]"),
         ("SELECT (SELECT 1) FROM z", "a subquery in an expression"),
-        ("SELECT a::float4 FROM z", "the function with OID 318"),
+        ("SELECT a::numeric FROM z", "the function with OID 1740"),
         (
             "SELECT NULL::varchar[]::varchar(3)[] FROM z",
             "the length coercion of an array",
@@ -233,6 +233,14 @@ fn what_is_not_lowered_yet_says_so() {
         assert_eq!(refused, ExecError::NotSupported(what.to_owned()), "{sql}");
         assert_eq!(refused.parts().sqlstate, "0A000");
     }
+    // Nothing repeats the random numbers, which are the host's.
+    let sql = "SELECT setseed('0.5')";
+    let refused = support::bind(&catalog, "postgres", support::DEFAULT_PATH, sql).err();
+    let refused = format!("{:?}", refused.unwrap());
+    assert!(
+        refused.contains("NotSupported") && refused.contains("setseed"),
+        "{refused}"
+    );
 }
 
 /// B6: no nesting of an expression recurses, in lowering, running or dropping; and a list of

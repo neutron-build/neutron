@@ -261,6 +261,14 @@ impl Dialect for PgDialect {
     /// tighter than `^`, NOT looser than every operator but AND and OR, and every
     /// other one is of the level of the operators with none of their own.
     fn parse_prefix(&self, parser: &mut Parser) -> Option<Result<Expr, ParserError>> {
+        // The pin has a grammar of its own for these two names, `CEIL(x TO DAY)`; to PG17 they
+        // are functions like any other.
+        let called = parser.peek_nth_token_ref(1).token == Token::LParen;
+        let word = Some(&parser.peek_token_ref().token);
+        if called && (is_word(word, Keyword::CEIL) || is_word(word, Keyword::FLOOR)) {
+            let name = parser.parse_identifier();
+            return Some(name.and_then(|name| parser.parse_function(vec![name].into())));
+        }
         let other = self.prec_value(Precedence::PgOther);
         let (op, level) = match &parser.peek_token_ref().token {
             Token::Minus => (UnaryOperator::Minus, SIGN),

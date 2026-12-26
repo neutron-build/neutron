@@ -1,12 +1,13 @@
 //! int2, int4 and int8: comparison, arithmetic, bits, the casts between them, input and output
-//! (PG 17 `int.c`, `int8.c`, `numutils.c`). Those that take a float are card C-4b-F1b's.
+//! (PG 17 `int.c`, `int8.c`, `numutils.c`), and the casts from the floats and `width_bucket`
+//! (`float.c`).
 //!
 //! One kernel stands for all widths. An operator of two widths computes in the wider one, which is
 //! its result's, so a value of the narrower never overflows by itself.
 
 use std::fmt::{Display, Write};
 
-use super::{Call, Function, Pace, Stop, Volatility, binary, mapped, total, unary, word};
+use super::{Call, Function, Pace, Stop, Volatility, binary, mapped, total, unary, word, zero};
 use crate::error::ExecError;
 use crate::vector::Cell;
 
@@ -60,8 +61,13 @@ pub const FUNCTIONS: &[Function] = &[
     Function::strict(183, "int42mi", 2, subtract::<i32, i16, i32>),
     Function::strict(212, "int4um", 1, negate::<i32>),
     Function::strict(213, "int2um", 1, negate::<i16>),
+    Function::strict(237, "int2", 1, rounded::<f64, i16>),
+    Function::strict(238, "int2", 1, rounded::<f32, i16>),
     Function::strict(313, "int4", 1, cast::<i16, i32>),
     Function::strict(314, "int2", 1, cast::<i32, i16>),
+    Function::strict(317, "int4", 1, rounded::<f64, i32>),
+    Function::strict(319, "int4", 1, rounded::<f32, i32>),
+    Function::strict(320, "width_bucket", 4, bucket),
     Function::strict(460, "int8in", 1, input::<i64>),
     Function::strict(461, "int8out", 1, output::<i64>),
     Function::strict(462, "int8um", 1, negate::<i64>),
@@ -83,6 +89,8 @@ pub const FUNCTIONS: &[Function] = &[
     Function::strict(479, "int84ge", 2, at_least::<i64, i32>),
     Function::strict(480, "int4", 1, cast::<i64, i32>),
     Function::strict(481, "int8", 1, cast::<i32, i64>),
+    Function::strict(483, "int8", 1, rounded::<f64, i64>),
+    Function::strict(653, "int8", 1, rounded::<f32, i64>),
     Function::strict(714, "int2", 1, cast::<i64, i16>),
     Function::strict(754, "int8", 1, cast::<i16, i64>),
     Function::strict(837, "int82pl", 2, add::<i64, i16, i64>),
@@ -242,10 +250,6 @@ fn range<R: Int>() -> ExecError {
     ExecError::data("22003", R::RANGE)
 }
 
-fn zero() -> ExecError {
-    ExecError::data("22012", "division by zero")
-}
-
 type Done = Result<(), Stop>;
 
 fn equal<A: Int, B: Int>(call: &mut Call<'_>) -> Done {
@@ -379,6 +383,66 @@ fn magnitude<R: Int>(call: &mut Call<'_>) -> Done {
 
 fn cast<A: Int, R: Int>(call: &mut Call<'_>) -> Done {
     unary(call, |a: A| fitting::<R>(Some(a.into())), |_| range::<R>())
+}
+
+/// A float's nearest whole number, the even one of two.
+#[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+fn rounded<A: Cell + Into<f64>, R: Int>(call: &mut Call<'_>) -> Done {
+    // Two to the 63rd, the least value's size and just too great for the greatest.
+    let end = -(i64::MIN as f64);
+    let of = |a: A| {
+        let whole = a.into().round_ties_even();
+        fitting::<R>((-end..end).contains(&whole).then_some(whole as i64))
+    };
+    unary(call, of, |_| range::<R>())
+}
+
+/// `width_bucket(value, first, last, count)`: which of `count` parts of one width between the
+/// bounds the value is in, 0 before them and `count + 1` behind them.
+#[allow(clippy::cast_possible_truncation)]
+fn bucket(call: &mut Call<'_>) -> Done {
+    for row in call.rows.iter().map(|row| usize::from(*row)) {
+        let float = |place: usize| -> Result<f64, ExecError> {
+            let arg = &call.args[place];
+            Ok(arg.cells::<f64>()?[row * arg.stride()])
+        };
+        let (mut value, mut first, mut last) = (float(0)?, float(1)?, float(2)?);
+        let count = call.args[3].cells::<i32>()?[row * call.args[3].stride()];
+        let refused = |message| Err(Stop::at(row, ExecError::data("2201G", message)));
+        if count <= 0 {
+            return refused("count must be greater than zero");
+        }
+        if value.is_nan() || first.is_nan() || last.is_nan() {
+            return refused("operand, lower bound, and upper bound cannot be NaN");
+        }
+        if first.is_infinite() || last.is_infinite() {
+            return refused("lower and upper bounds must be finite");
+        }
+        if first == last {
+            return refused("lower bound cannot equal upper bound");
+        }
+        if first > last {
+            // Bounds that go down are those that go up of what is below zero for above.
+            (value, first, last) = (-value, -first, -last);
+        }
+        let at = if value < first {
+            0
+        } else if value >= last {
+            let behind = count.checked_add(1);
+            behind.ok_or_else(|| Stop::at(row, range::<i32>()))?
+        } else {
+            let share = if (last - first).is_infinite() {
+                (value / 2.0 - first / 2.0) / (last / 2.0 - first / 2.0)
+            } else {
+                (value - first) / (last - first)
+            };
+            // The share may be rounded up to 1.
+            let before = (f64::from(count) * share) as i32;
+            before.min(count - 1) + 1
+        };
+        call.out.cells_mut::<i32>()?[row] = at;
+    }
+    Ok(())
 }
 
 /// The value in this width, and whether it has none there.

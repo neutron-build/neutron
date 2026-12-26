@@ -6,5 +6,8 @@ SELECT 'func', p.oid, n.nspname, p.proname, p.prokind, p.pronargs,
   p.prorettype::regtype, CASE WHEN p.provariadic = 0 THEN '-' ELSE p.provariadic::regtype::text END,
   (p.proargdefaults IS NOT NULL)::text
 FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
-WHERE n.nspname = 'pg_catalog' AND p.proname IN ('mod', 'gcd', 'lcm', 'random')
+WHERE n.nspname = 'pg_catalog' AND p.proname IN ('mod', 'gcd', 'lcm', 'random', 'dround', 'dtrunc',
+  'abs', 'ceil', 'ceiling', 'degrees', 'floor', 'pi', 'radians', 'round', 'setseed', 'sign', 'sqrt', 'trunc', 'width_bucket',
+  'hashfloat4', 'hashfloat4extended', 'hashfloat8', 'hashfloat8extended', 'hashint2', 'hashint2extended', 'hashint4',
+  'hashint4extended', 'hashint8', 'hashint8extended')
 ORDER BY p.oid;

@@ -110,6 +110,12 @@ pub fn judge(recorded: &Recorded, ours: &Result<Answer, String>) -> Verdict {
                     .all(|code| code.starts_with("22"))
                     && intended::holds(case, part)
             }
+            When::Overflow => {
+                let theirs = recorded.fenced.error.as_ref();
+                our.starts_with("22")
+                    && theirs.is_some_and(|(_, words)| words == "value out of range: overflow")
+                    && intended::sums_before(&case.plain.sql)
+            }
             When::Codes(a, b, part) => our == a && their == b && intended::holds(case, part),
         });
     line.map_or(Verdict::Differs, Verdict::Meant)

@@ -99,6 +99,16 @@ fn t_bind_common() {
                 "",
             ),
         ),
+        // The candidate that the inputs before made: an integer, though ELSE comes first.
+        (
+            "SELECT CASE 1 WHEN 1 THEN 1 WHEN 2 THEN 'a'::text ELSE 2::smallint END",
+            Expect::Err(
+                "42804",
+                "CASE types integer and text cannot be matched",
+                "",
+                "",
+            ),
+        ),
         (
             "SELECT 1 UNION SELECT 'a'",
             Expect::Err(
