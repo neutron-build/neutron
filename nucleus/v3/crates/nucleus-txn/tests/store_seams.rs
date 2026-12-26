@@ -68,7 +68,7 @@ impl<P: Primitives> Waiters for Parking<P> {
 
 /// A store, or as much of one as holds a WAL.
 enum Base<P: Primitives> {
-    Opened(Store<MemEnv, P>),
+    Opened(Box<Store<MemEnv, P>>),
     Small(Arc<Pool<<MemEnv as Env>::File, P>>, StoreWal<MemEnv, P>),
 }
 
@@ -92,7 +92,8 @@ impl<P: Primitives> Base<P> {
             table_bytes: 1 << 20,
             wal_buffer: buffer(SEG),
         };
-        open(&env, &opts, |ts| Arc::new(move || Ok(ts))).map(Base::Opened)
+        let store = open(&env, &opts, |ts| Arc::new(move || Ok(ts)))?;
+        Ok(Base::Opened(Box::new(store)))
     }
 
     fn small() -> Result<Self, StoreError> {

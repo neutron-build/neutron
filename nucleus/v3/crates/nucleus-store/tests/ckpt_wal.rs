@@ -939,6 +939,24 @@ fn an_append_releases_between_mark_and_broadcast() {
     }
 }
 
+/// Card T-0: an admission that is refused has failed the store, as an append that is
+/// refused has. Mutant ADMIT-UNRAISED.
+#[test]
+fn a_refused_admission_stops_the_store() {
+    let (_env, work, ckpt) = store(1);
+    let before = work.pool.broadcast_count();
+    let long = vec![1; SEG as usize / 4];
+    let e = work
+        .side
+        .wal
+        .admit(&commit(1, &long))
+        .map(drop)
+        .unwrap_err();
+    assert_eq!(e.sqlstate(), Sqlstate::InternalError);
+    assert!(work.pool.broadcast_count() > before, "no broadcast");
+    all_refused(&work, &ckpt, Sqlstate::InternalError, "an admission");
+}
+
 /// Card T-0; S-STORE §9.2 item 2: a room does not outlive the store's mark: no ts is
 /// drawn and nothing is reserved. Mutant ROOM-PAST-MARK.
 #[test]
