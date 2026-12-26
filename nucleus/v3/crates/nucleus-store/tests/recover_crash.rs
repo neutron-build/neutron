@@ -552,7 +552,7 @@ fn damage_is_named_or_behind_the_flip() {
     let (mut refused, mut short, mut same) = (0u64, 0u64, 0u64);
     // Damages behind the flip that lost an acked commit: named, and silent.
     let mut acks = [0u64; 2];
-    let mut lost = 0u64;
+    let (mut lost, mut healed) = (0u64, 0u64);
     let mut kinds: BTreeMap<&'static str, u64> = BTreeMap::new();
     let worlds = number();
     for seed in 0..worlds {
@@ -570,7 +570,8 @@ fn damage_is_named_or_behind_the_flip() {
             let name = &names[w.rng.below(names.len() as u64) as usize];
             let (at, len) = (w.rng.below(S) as usize, 1 + w.rng.below(200) as usize);
             let from = w.rng.below(S) as usize;
-            match w.rng.below(6) {
+            let how = w.rng.below(6);
+            match how {
                 0 => disk.lose(name),
                 1 => disk.forge(name, |b| b.truncate(at)),
                 2 => disk.forge(name, |b| {
@@ -599,7 +600,17 @@ fn damage_is_named_or_behind_the_flip() {
             let p = pass1(&disk, &good.meta, &[], u64::MAX).unwrap();
             assert_eq!(disk.snapshot(), before);
             assert_eq!(disk.acts(), Vec::<String>::new());
-            assert!(p.end <= good.end, "damage made the WAL longer");
+            if p.end > good.end {
+                // A power cut had torn the last record and left old bytes where it has
+                // zeros: zeros there complete it. It is the writer's own, and no ack
+                // was given for it.
+                let last = p.last.map(|l| l.lsn);
+                let what = format!("seed {seed}, damage {how}: from {} to {}", good.end, p.end);
+                assert_eq!((how, last), (2, Some(good.end)), "{what}");
+                assert_eq!(p.records, good.records + 1, "{what}");
+                healed += 1;
+                continue;
+            }
             for c in p.causes() {
                 let kind = match c {
                     Cause::StartSegmentMissing => "start",
@@ -639,7 +650,7 @@ fn damage_is_named_or_behind_the_flip() {
     }
     println!(
         "{refused} refused {kinds:?}, {short} cut behind the flip, {same} untouched; behind the \
-         flip, with an acked commit lost: {} named by a witness, {} in silence",
+         flip, with an acked commit lost: {} named by a witness, {} in silence; {healed} torn records completed",
         acks[0], acks[1]
     );
     assert!(refused > worlds && short + lost > worlds / 10);
