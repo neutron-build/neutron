@@ -23,6 +23,7 @@ pub mod program;
 
 pub mod keys;
 pub mod rows;
+pub mod table;
 
 pub mod ops;
 pub mod pipeline;

@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use nucleus_exec::keys::{Direction, Keys, Side};
 use nucleus_exec::memory::{Account, Capped, List};
 use nucleus_exec::rows::RowStore;
+use nucleus_exec::table::{HashTable, Nulls};
 use nucleus_exec::vector::{Interval, Num, Span};
 use nucleus_exec::{Batch, ExecError, Form, Kind, Type, Vector};
 use nucleus_exec_testkit::values::{self, Value, read};
@@ -174,6 +175,21 @@ fn value(ty: &str, dice: &mut Dice) -> Made {
         }
         "interval" => {
             let ends = [(i32::MAX, i64::MAX), (i32::MIN, i64::MIN)];
+            if dice.below(3) == 0 {
+                // Each field at an end of its type or near 0: their sum needs more than 64 bits.
+                let months = dice.one_of(&[i32::MIN, i32::MIN + 1, -1, 0, 1, i32::MAX - 1]);
+                let days = dice.one_of(&[i32::MIN, -30, 0, 30, i32::MAX]);
+                let micros = dice.one_of(&[i64::MIN, -1, 0, 1, i64::MAX]);
+                let value = Interval {
+                    months,
+                    days,
+                    micros,
+                };
+                let sql = format!("{months} mons {days} days {micros} us");
+                let endless = (months, days, micros) == (i32::MIN, i32::MIN, i64::MIN);
+                let sql = if endless { "-infinity" } else { &sql };
+                return made(sql, Value::Interval(value));
+            }
             if dice.below(12) == 0 {
                 let (days, micros) = dice.one_of(&ends);
                 let sql = if days > 0 { "infinity" } else { "-infinity" };
@@ -373,6 +389,13 @@ fn sorts() -> Vec<Vec<(usize, Direction)>> {
     sorts
 }
 
+/// The keys of the groupings and the joins: those of some of the sorts.
+fn groupings() -> Vec<Vec<usize>> {
+    let sorts = sorts().into_iter().take(16);
+    let columns = |keys: Vec<(usize, Direction)>| keys.into_iter().map(|key| key.0).collect();
+    sorts.map(columns).collect()
+}
+
 fn statements() -> String {
     let mut sql = "-- Card C-4-1: what PostgreSQL 17.11 (docker.io/library/postgres:17@sha256:2d2b8998d31037bf721cfdf764d76ba74171b4fab3431b7f72c27c56ddbdf9e3)\n\
         -- answers. tests/keys.rs writes these statements: psql -X -q -At -f pg17_keys.sql > pg17_keys.out 2>&1.\n"
@@ -429,6 +452,26 @@ fn statements() -> String {
         )
         .unwrap();
     }
+    for keys in groupings() {
+        let list = |text: &dyn Fn(usize) -> String, between: &str| {
+            let texts: Vec<String> = keys.iter().map(|column| text(*column)).collect();
+            texts.join(between)
+        };
+        let named = |column: usize| format!("c{column}{}", collate(TYPES[TABLE[column]].0));
+        writeln!(
+            sql,
+            "SELECT string_agg(m || ' ' || c, ' ' ORDER BY m) FROM (SELECT min(n) AS m, count(*) AS c FROM t GROUP BY {}) AS q;",
+            list(&named, ", ")
+        )
+        .unwrap();
+        let equal = |column| format!("a.{} = b.c{column}", named(column));
+        writeln!(
+            sql,
+            "SELECT string_agg(c || ' ' || s, ' ' ORDER BY n) FROM (SELECT a.n, count(b.n) AS c, coalesce(sum(b.n), 0) AS s FROM t AS a LEFT JOIN t AS b ON {} GROUP BY a.n) AS q;",
+            list(&equal, " AND ")
+        )
+        .unwrap();
+    }
     sql
 }
 
@@ -446,7 +489,8 @@ fn the_recorded_statements_are_these() {
         return;
     }
     assert!(statements() == include_str!("support/pg17_keys.sql"));
-    assert_eq!(answers().len(), TYPES.len() + sorts().len());
+    let wanted = TYPES.len() + sorts().len() + 2 * groupings().len();
+    assert_eq!(answers().len(), wanted);
 }
 
 fn hashes<V: std::borrow::Borrow<Vector>>(keys: &Keys, side: Side<'_, V>, rows: usize) -> Vec<u64> {
@@ -568,6 +612,68 @@ fn rows_are_sorted_as_17_sorts_them() {
     }
 }
 
+/// T1 to T4 of the hash table over every type of key in the table: the groups, each by its
+/// first row, and the partners of each row, as 17.11 has them.
+#[test]
+fn groups_and_partners_are_those_of_17() {
+    let account = account();
+    let (cx, _) = values::context(1 << 30, 64);
+    let answers = answers().split_off(TYPES.len() + sorts().len());
+    for (keys, wanted) in groupings().into_iter().zip(answers.chunks(2)) {
+        let types = keys.iter().map(|column| Type::of(TYPES[TABLE[*column]].1));
+        let forms = types.clone().map(|ty| ty.form().unwrap());
+        let new = || Keys::new(types.clone().map(|ty| (ty, Direction::ASC)), &account).unwrap();
+        for size in [1, 64, ROWS] {
+            let all = store(size, &account);
+            let picked = all.take(0..ROWS, &account).unwrap();
+            let picked: Vec<Arc<Vector>> = keys.iter().map(|n| Arc::clone(&picked[*n])).collect();
+            let rows = RowStore::new(forms.clone(), &account).unwrap();
+            let at = List::of(0..keys.len(), &account).unwrap();
+            let mut groups = HashTable::new(rows, new(), at, Nulls::Same, &account).unwrap();
+            let mut into = List::new(&account);
+            let (mut first, mut count) = (Vec::new(), Vec::new());
+            for from in (0..ROWS).step_by(size) {
+                let rows = from..ROWS.min(from + size);
+                groups.group(&cx, &picked, rows.clone(), &mut into).unwrap();
+                for (row, group) in rows.zip(into.iter()) {
+                    if *group == first.len() {
+                        first.push(row);
+                        count.push(0);
+                    }
+                    count[*group] += 1;
+                }
+            }
+            assert_eq!(groups.rows().len(), first.len());
+            let got = first.iter().zip(&count).flat_map(|(m, c)| [*m, *c]);
+            assert_eq!(got.collect::<Vec<_>>(), wanted[0], "{keys:?}");
+
+            let forms = TABLE.map(|n| Type::of(TYPES[n].1).form().unwrap());
+            let rows = RowStore::new(forms, &account).unwrap();
+            let at = List::of(keys.iter().copied(), &account).unwrap();
+            let mut side = HashTable::new(rows, new(), at, Nulls::Never, &account).unwrap();
+            let batch = Batch::new(ROWS, all.take(0..ROWS, &account).unwrap()).unwrap();
+            for from in (0..ROWS).step_by(size) {
+                let part = batch.part(from, size.min(ROWS - from));
+                side.add(&cx, &part).unwrap();
+            }
+            let places: Vec<usize> = (0..keys.len()).collect();
+            let probe = Side {
+                columns: &picked,
+                at: &places,
+            };
+            let mut found = List::new(&account);
+            side.find(&cx, probe, 0..ROWS, &mut found).unwrap();
+            let got = found.iter().flat_map(|newest| {
+                let rows = std::iter::successors(*newest, |row| side.older(*row));
+                let rows: Vec<usize> = rows.collect();
+                assert!(rows.windows(2).all(|two| two[0] > two[1]), "{rows:?}");
+                [rows.len(), rows.iter().sum()]
+            });
+            assert_eq!(got.collect::<Vec<_>>(), wanted[1], "{keys:?}");
+        }
+    }
+}
+
 /// K2 where SQL has no text for it: a NaN with a sign and bits of its own.
 #[test]
 fn one_nan_is_as_good_as_another() {
@@ -662,6 +768,36 @@ fn what_has_no_order_and_what_is_broken() {
         assert!(matches!(broken, ExecError::Internal(_)), "{broken}");
         let mut into = List::new(&account);
         let broken = keys.hash(side, row..row + 1, &mut into).unwrap_err();
+        assert!(matches!(broken, ExecError::Internal(_)), "{broken}");
+    }
+}
+
+/// A row that is not there is an error, though the column has a NULL and its list of them would
+/// say that this is one more; in an array's elements too.
+#[test]
+fn a_row_that_is_not_there_is_no_null() {
+    let account = account();
+    let some = values::vector(Kind::Int4, &[Value::Int(1), Value::Null], &account).unwrap();
+    let mut array = Vector::new(Form::Array(Kind::Int4), 2, &account).unwrap();
+    array.set_null(0, true).unwrap();
+    let shape = Span { start: 0, len: 2 };
+    array.set_array(1, &some, shape, &[]).unwrap();
+    for (oid, column) in [(23, some), (1007, array)] {
+        let keys = Keys::new([(Type::of(oid), Direction::ASC)], &account).unwrap();
+        let side = Side {
+            columns: &[column],
+            at: &[0],
+        };
+        for there in [0, 1] {
+            assert!(keys.compare((side, there), (side, there)).unwrap().is_eq());
+            for (a, b) in [(there, 2), (2, there), (2, 3)] {
+                let broken = keys.same((side, a), (side, b)).unwrap_err();
+                assert!(matches!(broken, ExecError::Internal(_)), "{broken}");
+            }
+        }
+        let broken = keys.has_null(side, 2).unwrap_err();
+        assert!(matches!(broken, ExecError::Internal(_)), "{broken}");
+        let broken = keys.hash(side, 1..3, &mut List::new(&account)).unwrap_err();
         assert!(matches!(broken, ExecError::Internal(_)), "{broken}");
     }
 }
@@ -789,6 +925,52 @@ fn a_batch_is_added_whole_or_not_at_all() {
         }
     }
     assert!(refusals > 2 * TABLE.len(), "{refusals}");
+}
+
+/// R1 where the last column has had no NULL: it is refused after its cells have grown, at the
+/// list that says which are NULL.
+#[test]
+fn a_last_column_without_a_null_is_cut_back_too() {
+    let mut refusals = 0;
+    for at in 0.. {
+        let turn = Arc::new(Turn {
+            below: Capped::new(1 << 30, None),
+            left: AtomicUsize::new(usize::MAX),
+        });
+        let of: Arc<dyn Account> = Arc::<Turn>::clone(&turn);
+        let mut store = RowStore::new([Kind::Int4.into(), Kind::Int8.into()], &of).unwrap();
+        let mine = account();
+        let ints = values::vector(Kind::Int4, &[Value::Int(1); 3], &mine).unwrap();
+        let longs = values::vector(Kind::Int8, &[Value::Int8(2); 3], &mine).unwrap();
+        store.add_rows(&[ints, longs], 0..3).unwrap();
+        let before = texts(&store);
+        turn.left.store(at, Relaxed);
+        let added = store.add_nulls(4);
+        turn.left.store(usize::MAX, Relaxed);
+        if added.is_ok() {
+            break;
+        }
+        refusals += 1;
+        assert_eq!(texts(&store), before, "refused at charge {at}");
+        assert_eq!(store.add_nulls(4).unwrap(), 3..7);
+        assert_eq!(texts(&store).concat().matches("Null").count(), 8);
+    }
+    assert!(refusals >= 4, "{refusals}");
+}
+
+/// R3 for what is taken out: each column's bytes are the taker's, and go back with the columns.
+#[test]
+fn who_takes_rows_pays_for_every_column() {
+    let theirs = account();
+    let store = store(64, &theirs);
+    let taker = Capped::new(1 << 30, None);
+    let of: Arc<dyn Account> = Arc::<Capped>::clone(&taker);
+    let columns = store.take(0..ROWS, &of).unwrap();
+    let held: usize = columns.iter().map(|column| column.charged()).sum();
+    assert!(columns.iter().all(|column| column.charged() > ROWS));
+    assert_eq!(taker.used(), held + columns.charged());
+    drop(columns);
+    assert_eq!(taker.used(), 0);
 }
 
 #[test]
