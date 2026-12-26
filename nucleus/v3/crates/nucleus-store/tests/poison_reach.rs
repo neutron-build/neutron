@@ -592,10 +592,12 @@ fn broadcast_reaches_reserve() {
 
 /// The map phase asleep on the latch of MapLeaf 1's MapInner, which it takes
 /// for the MapLeaf's page in the last image, once it has the MapLeaf's content
-/// (the second gate of A-4c's `image_ref_stop`). The content is the reserve's
-/// copy or the frame's, so the phase is met where it returns either.
+/// (the second gate of A-4c's `image_ref_stop`). MapLeaf 1 is dirty at the
+/// flip and page 6's entry in it changes after: its content is the reserve's
+/// copy or the frame's, so the phase is met where it returns either. A clean
+/// MapLeaf's would come from its slot (card A-7b-F1), past both points.
 fn map_phase<H: Harness>() -> Result<(), String> {
-    let (_file, pool) = ckpt_fixture::<H>(31, &[5], &[], false)?;
+    let (_file, pool) = ckpt_fixture::<H>(31, &[6], &[1], false)?;
     let pool = Arc::new(pool);
     let leaf = PageKey::MapLeaf(1);
     let taken = [HookPoint::MapReturned, HookPoint::MapFrameUnlatched];
