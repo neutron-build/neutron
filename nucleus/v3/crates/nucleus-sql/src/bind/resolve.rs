@@ -565,9 +565,10 @@ pub(crate) fn resolve_function(
         && let Some(to) = b.type_at(&target)
     {
         let arg = &args[0];
-        let is_string_constant = arg.ty.oid == types::UNKNOWN
-            && matches!(&arg.head, crate::statement::Head::Const { text: Some(_) });
-        if is_string_constant || relabel_path(b, arg.ty.oid, to) {
+        // A string, or a NULL without a type.
+        let is_literal = arg.ty.oid == types::UNKNOWN
+            && matches!(&arg.head, crate::statement::Head::Const { .. });
+        if is_literal || relabel_path(b, arg.ty.oid, to) {
             return Ok(None);
         }
     }

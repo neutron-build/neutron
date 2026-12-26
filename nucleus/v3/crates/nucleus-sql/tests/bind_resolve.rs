@@ -53,6 +53,10 @@ fn t_bind_resolve() {
         ("SELECT \"uuid\"('00000000-0000-0000-0000-000000000000')", Expect::Outputs(&[("uuid", "uuid")])),
         ("SELECT public.int4(1)", Expect::Err("42883", "function public.int4(integer) does not exist", "", NO_FUNCTION)),
         ("SELECT public.text(1)", Expect::Err("42883", "function public.text(integer) does not exist", "", NO_FUNCTION)),
+        // A NULL without a type is a literal and so a cast; a typed constant is none (PG 17.11).
+        ("SELECT int4(NULL), bool(NULL)", Expect::Outputs(&[("int4", "integer"), ("bool", "boolean")])),
+        ("SELECT int2(true)", Expect::Err("42883", "function int2(boolean) does not exist", "", NO_FUNCTION)),
+        ("SELECT float8(true)", Expect::Err("42883", "function float8(boolean) does not exist", "", NO_FUNCTION)),
         ("SELECT pg_catalog.int4(1, 2)", Expect::Err("42883", "function pg_catalog.int4(integer, integer) does not exist", "", NO_FUNCTION)),
         // A type outside §3.1 is refused as a function-style cast as by `::`.
         ("SELECT \"bpchar\"('x')", Expect::Err("0A000", "not supported yet: type character", "", "")),

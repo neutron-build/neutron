@@ -11,6 +11,8 @@
 use std::fmt::Write;
 use std::sync::Arc;
 
+use crate::grammar::{is_bad, short};
+
 /// A value's text, `None` for NULL.
 pub type Text = Option<String>;
 
@@ -308,7 +310,7 @@ impl Printer {
     }
 
     fn literal(&mut self, value: &Text, ty: u32, style: Style) {
-        if style == Style::Param || (self.fenced && !crate::grammar::is_bad(ty, value)) {
+        if style == Style::Param || (self.fenced && !is_bad(ty, value)) {
             // 17.11 finds the type of an `unknown` one as it does that of an untyped literal.
             let ty = if style == Style::Bare { 705 } else { ty };
             // A cast gives a column its name, in this text as well.
@@ -351,8 +353,16 @@ impl Printer {
                 // Nothing about `$1 IS NULL` gives a parameter its type: the literal is a text.
                 let open = self.fenced
                     && ["({T} IS NULL)", "({T} IS NOT NULL)"].contains(&rule.tag.as_str());
+                // `int4('0')` is a cast of the text, and `int4($1)` one of a parameter of its type:
+                // for one of an unknown type 17.11 looks for a function.
+                let cast = self.fenced
+                    && args.len() == 1
+                    && rule.pieces[0].strip_suffix('(') == Some(short(rule.ty));
                 for (n, arg) in args.iter().enumerate() {
                     match arg {
+                        Expr::Literal(value, _, Style::Bare) if cast && !is_bad(rule.ty, value) => {
+                            self.param(rule.ty, value);
+                        }
                         // Of a shape's text.
                         arg if rule.pieces[n].ends_with(" WHERE ") => self.condition(arg),
                         Expr::Literal(value, _, Style::Bare)

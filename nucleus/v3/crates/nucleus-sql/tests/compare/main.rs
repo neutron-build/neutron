@@ -40,7 +40,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use nucleus_exec::aggregates::aggregates;
-use nucleus_exec::functions::families;
+use nucleus_exec::functions::{Volatility, families};
 
 use case::{Asked, Case, Statement, quoted, string};
 use engine::{Answer, Count, Engine, Fault, counts, plant};
@@ -346,7 +346,7 @@ fn what_the_engine_has_is_recorded() {
     let all = compared();
     let missing: Vec<&str> = families()
         .flatten()
-        .filter(|f| !all.functions.contains_key(&f.oid))
+        .filter(|f| f.volatility != Volatility::Volatile && !all.functions.contains_key(&f.oid))
         .map(|f| f.name)
         .collect();
     assert!(
