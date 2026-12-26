@@ -13,11 +13,13 @@
 //! rows that are not visible, and little memory change nothing (`engine.rs`). It counts towards
 //! no phase criterion (PLAN-v3 §8), for the tables are the double's.
 //!
-//! **A card that brings a function, an operator or a cast** has nothing to write: until there is
-//! a recording with it `what_the_engine_has_is_recorded` fails. It makes one with
-//! `NUCLEUS_COMPARE_WORLDS=1 NUCLEUS_COMPARE_EACH=100 NUCLEUS_COMPARE_OUT=…/recorded/<card>.txt`,
-//! which leaves out what the others hold. One that brings a type or a form adds its line in
-//! `grammar.rs`. One that ends a difference takes its line from `intended.rs`.
+//! **What a card does that makes the engine run more** (a function, a form, a join, a clause):
+//! 1. A new type, form, shape or clause gets its line in `grammar.rs`; a function needs none.
+//! 2. A difference that it ends loses its line in `intended.rs`.
+//! 3. `what_the_engine_has_is_recorded` now fails and names what no recording has enough of.
+//! 4. Record it: `NUCLEUS_COMPARE_WORLDS=2 NUCLEUS_COMPARE_EACH=60
+//!    NUCLEUS_COMPARE_OUT=…/recorded/<card>.txt`, which asks for what the other files lack.
+//! 5. Commit that one file, named after the card, and change no other: each card has its own.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 #[path = "../support/mod.rs"]
@@ -39,12 +41,12 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use nucleus_exec::functions::families;
 
-use case::{Case, Statement, quoted, string};
+use case::{Asked, Case, Statement, quoted, string};
 use engine::{Answer, Count, Engine, Fault, counts, plant};
-use grammar::{FORMS, Generator, Grammar, SHAPES, WRONG, World};
-use intended::INTENDED;
+use grammar::{CLAUSES, FIXED, FORMS, Generator, Grammar, Had, SHAPES, WRONG, World};
+use intended::{INTENDED, When};
 use postgres::Postgres;
-use recording::{Recorded, Verdict, judge, read, write};
+use recording::{Recorded, Verdict, end, judge, read, write};
 use reduce::{Differing, recorded, reduce, way};
 
 type Worlds = Vec<(World, Vec<Recorded>)>;
@@ -58,12 +60,12 @@ struct Outcome {
     statements: usize,
     /// By line of the list.
     meant: BTreeMap<&'static str, usize>,
-    /// Those that gave rows here, and those that gave the same error.
+    /// Those that showed a row here, and those that gave an error.
     rows: usize,
     errors: BTreeMap<String, usize>,
     functions: BTreeMap<u32, Count>,
-    /// The forms of the statements that gave rows or an error of a value, and those of all.
-    ran: BTreeMap<String, usize>,
+    /// The forms of the statements that showed a row here, and those of all.
+    shown: BTreeMap<String, usize>,
     written: BTreeSet<String>,
     differ: Vec<(usize, usize, Result<Answer, String>)>,
     /// The statements that differ by a line of the list, and the line.
@@ -83,9 +85,9 @@ impl Outcome {
             .into_iter()
             .for_each(|(k, n)| *self.errors.entry(k).or_default() += n);
         other
-            .ran
+            .shown
             .into_iter()
-            .for_each(|(k, n)| *self.ran.entry(k).or_default() += n);
+            .for_each(|(k, n)| *self.shown.entry(k).or_default() += n);
         self.written.extend(other.written);
         self.differ.extend(other.differ);
         self.lines.extend(other.lines);
@@ -157,16 +159,20 @@ fn compare(worlds: &Worlds, known: bool, fault: Option<Fault>) -> Outcome {
                     outcome.differ.push((n, at, ours.clone()));
                 }
             }
-            let error = ours.ok().and_then(|ours| ours.error).map(|(code, _)| code);
-            // An error of class 22 or a bound of LIMIT is one of a value: the statement ran.
-            if error.as_ref().is_none_or(|code| code.starts_with("22")) {
+            // One that was refused as it was recorded may run by now. It does not count: what
+            // begins to run brings a recording of its own.
+            let ran = recorded
+                .meant
+                .as_deref()
+                .is_none_or(|line| line == "as written");
+            if ran && ours.as_ref().is_ok_and(Answer::shows) {
+                outcome.rows += 1;
                 for tag in &recorded.case.tags {
-                    *outcome.ran.entry(tag.clone()).or_default() += 1;
+                    *outcome.shown.entry(tag.clone()).or_default() += 1;
                 }
             }
-            match error {
-                None => outcome.rows += 1,
-                Some(code) => *outcome.errors.entry(code).or_default() += 1,
+            if let Some((code, _)) = ours.ok().and_then(|ours| ours.error) {
+                *outcome.errors.entry(code).or_default() += 1;
             }
         }
         plant(None);
@@ -218,6 +224,16 @@ fn grammar() -> &'static Grammar {
     })
 }
 
+/// What the engine runs today, and what these recordings have of it.
+fn had(shown: BTreeMap<String, usize>, written: BTreeSet<String>) -> Had {
+    let wanted = each(1, |_| Some(grammar().wanted())).remove(0);
+    Had {
+        wanted,
+        shown,
+        written,
+    }
+}
+
 /// A difference as a person repeats it.
 fn told(world: &World, recorded: &Recorded, ours: &Result<Answer, String>) -> String {
     let mut out = String::new();
@@ -260,7 +276,7 @@ fn summary(outcome: &Outcome) -> String {
     let (all, rows) = (outcome.statements, outcome.rows);
     let _ = writeln!(
         out,
-        "{all} statements: {rows} with rows, errors {:?}",
+        "{all} statements: {rows} show a row, errors {:?}",
         outcome.errors
     );
     let _ = writeln!(
@@ -281,16 +297,16 @@ fn summary(outcome: &Outcome) -> String {
             "function {name}: {calls} calls, {rows} rows, raised {raised:?}"
         );
     }
-    for (tag, count) in &outcome.ran {
-        let _ = writeln!(out, "form {tag}: in {count} statements that ran");
+    for (tag, count) in &outcome.shown {
+        let _ = writeln!(out, "form {tag}: in {count} statements that show a row");
     }
     let never = outcome
         .written
         .iter()
-        .filter(|tag| !outcome.ran.contains_key(*tag));
+        .filter(|tag| !outcome.shown.contains_key(*tag));
     let _ = writeln!(
         out,
-        "written and never run: {:?}",
+        "written and never with a row: {:?}",
         never.collect::<Vec<_>>()
     );
     out
@@ -312,18 +328,18 @@ fn the_recorded_answers() {
         differ.join("\n")
     );
     assert!(all.statements > 1500, "{} statements", all.statements);
-    // Most must give rows, or errors hide what is wrong with the values.
+    // Errors and empty answers hide what is wrong with the values.
     assert!(
-        all.rows * 2 > all.statements,
-        "{} of {} with rows",
+        all.rows * 3 > all.statements,
+        "{} of {} show a row",
         all.rows,
         all.statements
     );
 }
 
-/// Every function that the engine has was called, every form that is written has run or is
-/// refused by name, and each statement that must fail is there: a card that brings one brings a
-/// recording.
+/// Every function that the engine has was called; every form, shape and clause that it runs shows
+/// a row in enough statements, and what it does not run is written; and each statement that must
+/// fail is there. So a card that makes one of them run brings a recording.
 #[test]
 fn what_the_engine_has_is_recorded() {
     let all = compared();
@@ -342,15 +358,28 @@ fn what_the_engine_has_is_recorded() {
         "in the catalog and without a kernel: {}",
         grammar.without_kernel.len()
     );
-    let of_catalog = grammar.tags();
+    let had = had(all.shown.clone(), all.written.clone());
+    let few = |(tag, least): (&String, &usize)| {
+        let shown = all.shown.get(tag).unwrap_or(&0);
+        had.lacks(tag).then(|| format!("{tag}: {shown} of {least}"))
+    };
+    let few: Vec<String> = had.wanted.iter().filter_map(few).collect();
+    assert!(
+        few.is_empty(),
+        "the engine runs these, and too few recorded statements with them show a row: {few:#?}; \
+         make a recording of your card (see the head of this file)"
+    );
     let forms = FORMS.iter().map(|(_, text, _)| (*text).to_owned());
     let shapes = SHAPES.iter().map(|(tag, ..)| (*tag).to_owned());
     let wrong = WRONG.iter().map(|(tag, ..)| format!("wrong: {tag}"));
-    let missing: Vec<String> = of_catalog
-        .into_iter()
-        .chain(forms)
+    let others = CLAUSES
+        .iter()
+        .chain(FIXED)
+        .map(|(tag, _)| (*tag).to_owned());
+    let missing: Vec<String> = forms
         .chain(shapes)
         .chain(wrong)
+        .chain(others)
         .filter(|tag| !all.written.contains(tag))
         .collect();
     assert!(missing.is_empty(), "in no recording: {missing:?}");
@@ -393,11 +422,147 @@ fn a_recording_is_read_as_it_is_written() {
             .to_owned();
         assert!(write(&head, &read(&text)) == text);
     }
+    let fails = |text: &str| std::panic::catch_unwind(|| read(text)).is_err();
+    let whole = |text: &str, statements| text.to_owned() + &end(text, statements);
+    let one = "W\nQ\tSELECT 1\t-\t\\N\t\nC\ta\tinteger\nr\t1\n";
+    assert!(!fails(&whole(one, 1)));
+    assert!(fails(&whole(one, 2)));
     for broken in ["W\nX\t1\n", "W\nQ\tSELECT 1\t-\t\\N\t\nr\t\\x\n"] {
         assert!(
-            std::panic::catch_unwind(|| read(broken)).is_err(),
+            fails(&whole(broken, broken.matches('Q').count())),
             "{broken}"
         );
+    }
+}
+
+/// A recording that lost its end, or whose text was changed anywhere, is noticed.
+#[test]
+fn a_recording_that_was_changed_is_none() {
+    let cases = ["SELECT 1", "SELECT 2"].map(|sql| {
+        let asked = Asked {
+            sql: sql.to_owned(),
+            params: Vec::new(),
+        };
+        let columns = vec![("?column?".to_owned(), "integer".to_owned())];
+        let answer = Answer {
+            columns,
+            rows: vec![vec![Some(sql[7..].to_owned())]],
+            ..Answer::default()
+        };
+        Recorded {
+            case: Case {
+                plain: asked.clone(),
+                fenced: asked,
+                ordered: true,
+                after: None,
+                tags: vec!["no FROM".to_owned()],
+            },
+            plain: answer.clone(),
+            fenced: answer,
+            meant: Some("ANY".to_owned()),
+        }
+    });
+    let text = write("PostgreSQL 17.11", &[(World(Vec::new()), cases.to_vec())]);
+    let fails = |text: &str| std::panic::catch_unwind(|| read(text)).is_err();
+    assert!(!fails(&text));
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    for count in 0..lines.len() {
+        assert!(fails(&lines[..count].concat()), "{count} lines were enough");
+        let without = [&lines[..count], &lines[count + 1..]].concat().concat();
+        assert!(fails(&without), "without {}", lines[count]);
+    }
+    for (from, to) in [
+        ("# PostgreSQL 17.11", "# PostgreSQL 17.10"),
+        ("M\tANY", "M\tWITH"),
+        ("r\t2", "r\t3"),
+        ("Z\t2", "Z\t1"),
+    ] {
+        assert!(text.contains(from));
+        assert!(fails(&text.replacen(from, to, 1)), "{from} as {to}");
+    }
+}
+
+/// A refusal by name is meant for a statement that has what is named, and for no other; and the
+/// rows of a shape with an ORDER BY compare in their order.
+#[test]
+fn a_line_excuses_only_what_it_names() {
+    let of = |sql: &str, tag: &str, ordered| {
+        let asked = Asked {
+            sql: sql.to_owned(),
+            params: Vec::new(),
+        };
+        let rows = ["1", "2"].map(|n| vec![Some(n.to_owned())]);
+        let answer = Answer {
+            columns: vec![("a".to_owned(), "integer".to_owned())],
+            rows: rows.to_vec(),
+            ..Answer::default()
+        };
+        Recorded {
+            case: Case {
+                plain: asked.clone(),
+                fenced: asked,
+                ordered,
+                after: None,
+                tags: vec![tag.to_owned()],
+            },
+            plain: answer.clone(),
+            fenced: answer,
+            meant: None,
+        }
+    };
+    let error = |code: &str, message: &str| {
+        Ok(Answer {
+            error: Some((code.to_owned(), message.to_owned())),
+            ..Answer::default()
+        })
+    };
+    let four = "SELECT a, b, id, s FROM g1 WHERE (s IS DISTINCT FROM s)";
+    let case = "SELECT CASE a WHEN 1 THEN 2 WHEN b THEN 3 ELSE 4 END FROM (SELECT * FROM g1) v";
+    let insert = "INSERT INTO g1 SELECT * FROM g2";
+    for line in INTENDED {
+        let When::Refuses(code, message, _) = line.when else {
+            continue;
+        };
+        let writes = line.name == "writes";
+        for sql in [four, case, insert]
+            .into_iter()
+            .filter(|sql| !writes || *sql != insert)
+        {
+            let told = judge(&of(sql, "FROM table", true), &error(code, message));
+            assert_eq!(told, Verdict::Differs, "{}: {sql}", line.name);
+        }
+    }
+    let join = of("SELECT 1 FROM g1 JOIN g2 ON true", "inner join", false);
+    let told = judge(&join, &error("0A000", "not supported yet: a join"));
+    assert!(matches!(told, Verdict::Meant(n) if INTENDED[n].name == "a join"));
+    // A function without a kernel, and `SELECT *` where a table is.
+    let text = error("0A000", "not supported yet: the function with OID 999999");
+    assert_eq!(
+        judge(&of(four, "FROM table", true), &text),
+        Verdict::Differs
+    );
+    let mut star = of("SELECT * FROM g1", "*", false);
+    let ours = Ok(star.plain.clone());
+    star.plain = error("42601", "syntax error").unwrap();
+    star.fenced = star.plain.clone();
+    assert_eq!(judge(&star, &ours), Verdict::Differs);
+    // The order of the rows.
+    let mut turned = of("", "", true).plain;
+    turned.rows.reverse();
+    let made = each(1, |_| {
+        let mut generator = Generator::new(grammar(), 3);
+        let world = generator.world(false);
+        let shapes = SHAPES
+            .iter()
+            .map(|shape| generator.shape(shape, &world).case());
+        Some(shapes.collect::<Vec<_>>())
+    });
+    for ((name, _, text), made) in SHAPES.iter().zip(&made[0]) {
+        assert_eq!(made.ordered, text.contains("ORDER BY"), "{name}");
+        let mut one = of(&made.plain.sql, name, made.ordered);
+        one.fenced = Answer::default();
+        let same = judge(&one, &Ok(turned.clone())) == Verdict::Same;
+        assert_eq!(same, !made.ordered, "{name}");
     }
 }
 
@@ -430,12 +595,12 @@ fn live() {
     let worlds = number("NUCLEUS_COMPARE_WORLDS", 8);
     let count = number("NUCLEUS_COMPARE_EACH", 250);
     let grammar = grammar();
-    // A new recording is of what no other has.
-    let mut known = BTreeSet::new();
-    if std::env::var_os("NUCLEUS_COMPARE_OUT").is_some() {
-        let cases = recordings().iter().flat_map(|(_, all)| all);
-        known.extend(cases.flat_map(|one| one.case.tags.iter().cloned()));
-    }
+    // A new recording is of what the others lack.
+    let had = if std::env::var_os("NUCLEUS_COMPARE_OUT").is_some() {
+        had(compared().shown.clone(), compared().written.clone())
+    } else {
+        had(BTreeMap::new(), BTreeSet::new())
+    };
     let mut postgres = Postgres::start(&script);
     let begun = std::time::Instant::now();
     let version = postgres.version();
@@ -447,12 +612,13 @@ fn live() {
         let made: Vec<(World, Vec<(Statement, Case)>)> = each(size, |n| {
             let n = part + n;
             let mut generator = Generator::new(grammar, (seed * 100_000 + n) as u64);
-            let world = generator.world(n % 8 == 1);
+            let long = n % 4 == 1;
+            let world = generator.world(long);
             let engine = Engine::new(&world);
-            let mut all: Vec<_> = if n == 0 {
-                generator.tour(&engine, &world, &known)
-            } else {
-                Vec::new()
+            let mut all = match n {
+                0 => generator.tour(&engine, &world, &had),
+                _ if long => generator.long(&world, &had),
+                _ => Vec::new(),
             };
             all.extend((0..count).map(|_| generator.next(&engine, &world)));
             Some((world, all))

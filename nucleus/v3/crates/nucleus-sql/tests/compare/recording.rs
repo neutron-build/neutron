@@ -6,16 +6,16 @@
 //! its parameters, `M` the line of `intended.rs` by which the engine's answer was another when it
 //! was recorded. Then the answer: `E` with SQLSTATE and message, or `C` with the columns and an
 //! `r` for each row, and `A` with an `a` for each row of the table after it. `F` is the fenced
-//! text, where 17.11 answers it otherwise, with its own `P` and answer.
+//! text, where 17.11 answers it otherwise, with its own `P` and answer. The last line is `Z` with
+//! the number of statements and a sum of all the text before it, so that a file that has lost its
+//! end, or that was written in, is no recording.
 
 use std::fmt::Write;
-
-use nucleus_exec::functions::function;
 
 use crate::case::{Asked, Case, Table, Text};
 use crate::engine::Answer;
 use crate::grammar::World;
-use crate::intended::{INTENDED, When};
+use crate::intended::{self, INTENDED, When};
 
 /// A statement and what 17.11 gives for both its texts.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,6 +42,13 @@ pub enum Verdict {
     Differs,
 }
 
+/// FNV-1a.
+fn sum(bytes: impl Iterator<Item = u8>) -> u64 {
+    bytes.fold(0xcbf2_9ce4_8422_2325, |sum, byte| {
+        (sum ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3)
+    })
+}
+
 /// Rows in the form in which they are compared: sorted when their order is open, and the count
 /// and a sum of them when they are long.
 fn brief(rows: &[Vec<Text>], ordered: bool) -> Vec<Vec<Text>> {
@@ -56,11 +63,7 @@ fn brief(rows: &[Vec<Text>], ordered: bool) -> Vec<Vec<Text>> {
     if lines.iter().map(String::len).sum::<usize>() < 500 {
         return rows;
     }
-    // FNV-1a.
-    let bytes = lines.iter().flat_map(|line| line.bytes());
-    let sum = bytes.fold(0xcbf2_9ce4_8422_2325_u64, |sum, byte| {
-        (sum ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3)
-    });
+    let sum = sum(lines.iter().flat_map(|line| line.bytes()));
     let row = [
         "\u{1}rows".to_owned(),
         rows.len().to_string(),
@@ -92,21 +95,17 @@ pub fn judge(recorded: &Recorded, ours: &Result<Answer, String>) -> Verdict {
     if our.is_empty() && their.is_empty() {
         return Verdict::Differs;
     }
-    let sql = &recorded.case.plain.sql;
-    let line = INTENDED.iter().position(|line| match line.when {
-        When::AsWritten => ours == recorded.fenced,
-        When::Refuses(code, start, part) => {
-            let refused = |(c, m): &(String, String)| c == code && m.starts_with(start);
-            ours.error.as_ref().is_some_and(refused) && sql.contains(part)
-        }
-        When::NoKernel => {
-            let error = ours.error.as_ref().filter(|(code, _)| code == "0A000");
-            let oid = error
-                .and_then(|(_, m)| m.strip_prefix("not supported yet: the function with OID "));
-            oid.is_some_and(|oid| oid.parse().is_ok_and(|oid| function(oid).is_none()))
-        }
-        When::Codes(a, b, part) => our == a && their == b && sql.contains(part),
-    });
+    let case = &recorded.case;
+    let refused = ours.error.as_ref();
+    let refused = refused.and_then(|error| intended::refusal(error, case));
+    let line = INTENDED
+        .iter()
+        .enumerate()
+        .position(|(n, line)| match line.when {
+            When::AsWritten => ours == recorded.fenced,
+            When::Refuses(..) | When::NoKernel(..) => refused == Some(n),
+            When::Codes(a, b, part) => our == a && their == b && intended::holds(case, part),
+        });
     line.map_or(Verdict::Differs, Verdict::Meant)
 }
 
@@ -239,11 +238,32 @@ pub fn write(head: &str, worlds: &[(World, Vec<Recorded>)]) -> String {
             }
         }
     }
-    out
+    let statements = worlds.iter().map(|(_, all)| all.len()).sum();
+    let end = end(&out, statements);
+    out + &end
 }
 
-/// Read a recording; a line that is none of its kinds is an error, not a shorter recording.
+/// The last line of a recording whose other lines are this text.
+pub fn end(text: &str, statements: usize) -> String {
+    format!("Z\t{statements}\t{:016x}\n", sum(text.bytes()))
+}
+
+/// Read a recording; one without its last line, or with a line that is none of its kinds, is an
+/// error, not a shorter recording.
 pub fn read(text: &str) -> Vec<(World, Vec<Recorded>)> {
+    let last = text
+        .trim_end_matches('\n')
+        .rfind('\n')
+        .map_or(0, |at| at + 1);
+    let (text, last) = text.split_at(last);
+    assert!(last.starts_with("Z\t"), "a recording without its end");
+    let worlds = read_lines(text);
+    let statements = worlds.iter().map(|(_, all)| all.len()).sum();
+    assert_eq!(last, end(text, statements), "a recording that was changed");
+    worlds
+}
+
+fn read_lines(text: &str) -> Vec<(World, Vec<Recorded>)> {
     let mut worlds: Vec<(World, Vec<Recorded>)> = Vec::new();
     let mut forms: Vec<String> = Vec::new();
     let mut in_fence = false;
