@@ -39,7 +39,7 @@
 //!   only with its right neighbour and only under `U/4`; a pack that moved
 //!   cells into a page starts the junction walk, one page per call, which
 //!   ends at the leaf with the position unchanged; every other end sets the
-//!   position to the step's fence, the lowest separator right of the path;
+//!   position to the fence the token carries (below);
 //!   a one-child root is collapsed through `pack::collapse` alone, one
 //!   collapse per call. Tests `sweep_visits_every_leaf_once` (tree (ii) for
 //!   the fence and the right neighbour), `sweep_resumes_mid_cascade`,
@@ -47,6 +47,17 @@
 //!   `sweep_collapse_after_flip_copies_the_root`, `row_i_space_height_4`;
 //!   mutants SWEEP-PACK-LEFT, CASCADE-ONE-LEVEL, JUNCTION-SKIP, FENCE-WRONG,
 //!   SWEEP-NO-COLLAPSE, COLLAPSE-ROOT-NO-COPY.
+//! - **I-GC-COMPLETE's traversal half** (§10.2; card A-4b-SWEEP): between any
+//!   two calls, the rule has seen every entry before the token's place, and
+//!   sees every other one later: the place is the position or, while a
+//!   cascade is under way, its fence. The place is a key and never a page, so
+//!   what others do between two calls (merges and redistributes either way,
+//!   splits, a page freed and its LPID given again) moves entries between
+//!   pages and none across it. The leaf step reads the fence while it holds
+//!   the leaf, and nothing reads it again: the fence of the path of a later
+//!   descent is past every entry that a merge has brought below that path.
+//!   Tests `sweep_beside.rs`, `sweep_race.rs`; mutants FENCE-REREAD,
+//!   FENCE-REREAD-JUNCTION, FENCE-DONE-BY-PATH.
 //! - **I-LATCH** (§10.4 "Per step": "latches only top-down and left to
 //!   right"; "Latching. Each pack is its own gated operation, reached by a
 //!   fresh descent toward `x` that latches the parent first"; §5.3 "Order":
@@ -413,6 +424,7 @@ fn leaf_step<'o, H: File, P: Primitives>(
                 cascade: Some(Cascade {
                     level: 2,
                     junction: false,
+                    fence,
                 }),
                 skipped: false,
                 done: false,
@@ -478,8 +490,8 @@ fn leaf_step<'o, H: File, P: Primitives>(
 
 /// The cascade's step (card A-4b-B, Work 3; §10.4 step 5 and "The junction
 /// walk"), run when a cascade is under way: the same descent toward the
-/// position's key and the same fence, then `finish(X)` or the junction walk
-/// from `X`, `X` the page at the cascade's level on the path.
+/// position's key, then `finish(X)` or the junction walk from `X`, `X` the
+/// page at the cascade's level on the path.
 fn cascade_step<'o, H: File, P: Primitives>(
     op: &mut Op<'o, H, P>,
     events: Events<'_>,
@@ -496,23 +508,18 @@ fn cascade_step<'o, H: File, P: Primitives>(
     let cold_depth = u32::try_from(h)
         .map_err(|_| internal("a path longer than u32::MAX pages (S-STORE §5.4)"))?
         .saturating_add(1);
-    let descent = Descent {
-        e,
-        h,
-        cold_depth,
-        fence: fence(op, &key)?,
-    };
+    let descent = Descent { e, h, cold_depth };
     if cascade.junction {
-        junction(op, events, position, cascade.level, &descent)
+        junction(op, events, position, cascade, &descent)
     } else {
-        finish(op, events, position, cascade.level, &descent)
+        finish(op, events, position, cascade, &descent)
     }
 }
 
 /// What a cascade step's descent found (card A-4b-B, Work 3: "One operation
-/// per call: the same descent toward the position's key, the same fence;
-/// with `h` the path's length, the page at level `ℓ` is the path's page
-/// number `h − ℓ` from the top").
+/// per call: the same descent toward the position's key"; "with `h` the path's
+/// length, the page at level `ℓ` is the path's page number `h − ℓ` from the
+/// top").
 struct Descent {
     /// The gate's epoch.
     e: u32,
@@ -521,14 +528,13 @@ struct Descent {
     /// The depth a restart for a cold sibling reports, the path's length
     /// plus one, so the kept pin lasts until the sibling is latched (§5.4).
     cold_depth: u32,
-    /// The fence `f` of this descent (§10.4 step 1).
-    fence: Option<Vec<u8>>,
 }
 
-impl Descent {
+impl Cascade {
     /// "End" (card A-4b-B, Work 3): "the cascade is `None`, the position
     /// becomes `From(f)`, and the answer is `Done` if `f` is `None`, else
-    /// `Step`"; `skipped` when the step's pack was `Skipped`.
+    /// `Step`", `f` the fence the token carries; `skipped` when the step's pack
+    /// was `Skipped`.
     fn end(&self, skipped: bool) -> Answer {
         Answer {
             position: Position::From(self.fence.clone()),
@@ -537,16 +543,21 @@ impl Descent {
             done: self.fence.is_none(),
         }
     }
-}
 
-/// The position stays and the cascade goes on (card A-4b-B, Work 3: a step
-/// that changes the cascade and nothing else).
-fn stays(position: &Position, cascade: Cascade) -> Answer {
-    Answer {
-        position: position.clone(),
-        cascade: Some(cascade),
-        skipped: false,
-        done: false,
+    /// The cascade goes on at `level`, with a junction walk or without; the
+    /// position and the fence stay (card A-4b-B, Work 3: a step that changes
+    /// the cascade and nothing else).
+    fn goes_on(&self, position: &Position, level: u32, junction: bool) -> Answer {
+        Answer {
+            position: position.clone(),
+            cascade: Some(Cascade {
+                level,
+                junction,
+                fence: self.fence.clone(),
+            }),
+            skipped: false,
+            done: false,
+        }
     }
 }
 
@@ -560,27 +571,23 @@ fn level_index(level: u32, h: usize) -> usize {
     }
 }
 
-/// `finish(X)` at `level` (card A-4b-B, Work 3; §10.4 step 5: "runs on an
-/// inner page `X` whose children are all done"), its three items in their
-/// order, over `descent`, what the step's descent found.
+/// `finish(X)` at the cascade's level (card A-4b-B, Work 3; §10.4 step 5:
+/// "runs on an inner page `X` whose children are all done"), its three items
+/// in their order, over `descent`, what the step's descent found.
 fn finish<'o, H: File, P: Primitives>(
     op: &mut Op<'o, H, P>,
     events: Events<'_>,
     position: &Position,
-    level: u32,
+    cascade: &Cascade,
     descent: &Descent,
 ) -> Result<Progress<Answer>, StoreError> {
-    let Descent {
-        e,
-        h,
-        cold_depth,
-        fence: _,
-    } = descent;
+    let Descent { e, h, cold_depth } = descent;
+    let level = cascade.level;
     let x_at = level_index(level, *h);
     // 1. Root: collapse it while it is an inner page with one child (§6.3).
     if x_at == 0 {
         if !one_child_root(op)? {
-            return Ok(Progress::Done(descent.end(false)));
+            return Ok(Progress::Done(cascade.end(false)));
         }
         // The root and its only child stay on the path; the MapLeafs of both
         // are pinned before the root's first mutation (§5.6 "Restart").
@@ -596,15 +603,9 @@ fn finish<'o, H: File, P: Primitives>(
             let below = level.checked_sub(1).ok_or_else(|| {
                 internal("an inner root at level 1, where §6.3 puts a leaf (S-STORE §6.3)")
             })?;
-            return Ok(Progress::Done(stays(
-                position,
-                Cascade {
-                    level: below,
-                    junction: false,
-                },
-            )));
+            return Ok(Progress::Done(cascade.goes_on(position, below, false)));
         }
-        return Ok(Progress::Done(descent.end(false)));
+        return Ok(Progress::Done(cascade.end(false)));
     }
     let g_at = x_at
         .checked_sub(1)
@@ -615,17 +616,11 @@ fn finish<'o, H: File, P: Primitives>(
         let above = level
             .checked_add(1)
             .ok_or_else(|| internal("a cascade level past u32::MAX (S-STORE §10.4 step 5)"))?;
-        return Ok(Progress::Done(stays(
-            position,
-            Cascade {
-                level: above,
-                junction: false,
-            },
-        )));
+        return Ok(Progress::Done(cascade.goes_on(position, above, false)));
     }
     // 3. Otherwise, pack right, and only under `U/4`.
     if !under_quarter(op, x_at)? {
-        return Ok(Progress::Done(descent.end(false)));
+        return Ok(Progress::Done(cascade.end(false)));
     }
     // `[G, X]`: nothing above `G`, nothing below `X`, then `X_r` after `X`.
     op.path.drain(..g_at);
@@ -633,44 +628,34 @@ fn finish<'o, H: File, P: Primitives>(
     match pack_right(op, events, *e, *cold_depth)? {
         Progress::Retry => Ok(Progress::Retry),
         Progress::Gone => Ok(Progress::Gone),
-        Progress::Done(None | Some(PackOutcome::Full)) => Ok(Progress::Done(descent.end(false))),
-        Progress::Done(Some(PackOutcome::Skipped)) => Ok(Progress::Done(descent.end(true))),
+        Progress::Done(None | Some(PackOutcome::Full)) => Ok(Progress::Done(cascade.end(false))),
+        Progress::Done(Some(PackOutcome::Skipped)) => Ok(Progress::Done(cascade.end(true))),
         // "If the pack moved cells from `X_r` into `X` (a merge or a
         // redistribute), run the junction walk from `X`."
         Progress::Done(Some(PackOutcome::Merged | PackOutcome::Redistributed { .. })) => {
-            Ok(Progress::Done(stays(
-                position,
-                Cascade {
-                    level,
-                    junction: true,
-                },
-            )))
+            Ok(Progress::Done(cascade.goes_on(position, level, true)))
         }
     }
 }
 
-/// The junction walk from `X` at `level` (card A-4b-B, Work 3; §10.4 "The
-/// junction walk", "from an inner page `X` that has just gained cells from
-/// its right neighbour"), its three items in their order; `c` is the page at
+/// The junction walk from `X` at the cascade's level (card A-4b-B, Work 3;
+/// §10.4 "The junction walk", "from an inner page `X` that has just gained
+/// cells from its right neighbour"), its three items in their order; `c` is the page at
 /// `level − 1` on the path, `X`'s former rightmost child.
 fn junction<'o, H: File, P: Primitives>(
     op: &mut Op<'o, H, P>,
     events: Events<'_>,
     position: &Position,
-    level: u32,
+    cascade: &Cascade,
     descent: &Descent,
 ) -> Result<Progress<Answer>, StoreError> {
-    let Descent {
-        e,
-        h,
-        cold_depth,
-        fence: _,
-    } = descent;
+    let Descent { e, h, cold_depth } = descent;
+    let level = cascade.level;
     let x_at = level_index(level, *h);
     let c_at = x_at.saturating_add(1);
     if c_at >= *h {
         // No child of `X` is on the path: nothing is left to re-check.
-        return Ok(Progress::Done(descent.end(false)));
+        return Ok(Progress::Done(cascade.end(false)));
     }
     // 1. "`c` is the leaf `L`: stop. The leaf step that follows packs `L`
     // with `c_r`" (§10.4 "After the cascade": "the position stays 'after
@@ -694,7 +679,7 @@ fn junction<'o, H: File, P: Primitives>(
     // 3. Otherwise: End. (`c` not under `U/4`, or with no right sibling
     // under `X`.)
     if !under_quarter(op, c_at)? || rightmost_child(op, x_at, c_at)? {
-        return Ok(Progress::Done(descent.end(false)));
+        return Ok(Progress::Done(cascade.end(false)));
     }
     // 2. "`c` is an inner page with `used(c) < U/4`": `pack(X, c, c_r)`,
     // with `[X, c]` on the path and `c_r` after `c`.
@@ -706,18 +691,12 @@ fn junction<'o, H: File, P: Primitives>(
     match pack_right(op, events, *e, *cold_depth)? {
         Progress::Retry => Ok(Progress::Retry),
         Progress::Gone => Ok(Progress::Gone),
-        Progress::Done(None | Some(PackOutcome::Full)) => Ok(Progress::Done(descent.end(false))),
-        Progress::Done(Some(PackOutcome::Skipped)) => Ok(Progress::Done(descent.end(true))),
+        Progress::Done(None | Some(PackOutcome::Full)) => Ok(Progress::Done(cascade.end(false))),
+        Progress::Done(Some(PackOutcome::Skipped)) => Ok(Progress::Done(cascade.end(true))),
         // "If that pack moved cells into `c`, continue the walk from `c`,
         // one level down."
         Progress::Done(Some(PackOutcome::Merged | PackOutcome::Redistributed { .. })) => {
-            Ok(Progress::Done(stays(
-                position,
-                Cascade {
-                    level: below,
-                    junction: true,
-                },
-            )))
+            Ok(Progress::Done(cascade.goes_on(position, below, true)))
         }
     }
 }

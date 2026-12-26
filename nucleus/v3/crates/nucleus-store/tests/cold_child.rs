@@ -14,10 +14,11 @@
 //!
 //! Mutants, `-R` in the reader and `-W` in the writers' restart where there are
 //! two: COLD-UNMAPPED-FATAL, COLD-JUDGE-UNLATCHED, COLD-UNMAPPED-SPIN,
-//! COLD-JUDGE-BY-PIN, COLD-KEPT-FOR-ANOTHER. The races are `cold_race.rs`'s.
+//! COLD-JUDGE-BY-PIN, COLD-KEPT-FOR-ANOTHER, COLD-PIN-KEPT (card A-4b-SWEEP). The races are `cold_race.rs`'s.
 
 mod btree_support;
 mod btree_wb_support;
+mod merge_support;
 mod root_support;
 mod wb_support;
 
@@ -27,13 +28,14 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 
 use btree_support::live;
-use btree_wb_support::{Cells, cells_of, evict_out, invalid, pages_of, pin, store_at_floor};
+use btree_wb_support::{Cells, cells_of, evict_out, invalid, pin, pins_on, store_at_floor};
+use merge_support::{chill, merge_away, way};
 use nucleus_store::StoreError;
 use nucleus_store::btree::{
     BTree, Directory, GcStep, LiveTree, Marks, Over, RestartCause, Rooted, SweepPos, Swept,
     TreeEvent, TreeHook,
 };
-use nucleus_store::buf::{Hold, PageKey, Pool};
+use nucleus_store::buf::{Hold, Hook, HookPoint, PageKey, Pool};
 use nucleus_store::entry;
 use nucleus_store::meta::Ref;
 use nucleus_store::page::{self, Kind};
@@ -89,7 +91,7 @@ fn world() -> Res<Arc<World>> {
         root,
         at,
     });
-    let way = way(&w, &key(AT))?;
+    let way = way(&w.pool, w.root, &key(AT))?;
     for pair in way.windows(2) {
         if !matches!(cells_of(&w.pool, pair[0])?, Cells::Inner(kids, _) if kids[0].0 != pair[1]) {
             return Err(invalid("the way to the key goes by a first child"));
@@ -99,19 +101,6 @@ fn world() -> Res<Arc<World>> {
         return Err(invalid(&format!("X has {} levels", way.len())));
     }
     Ok(w)
-}
-
-/// Evict every page that nobody has pinned.
-fn chill(pool: &StdPool) -> Res {
-    for x in 1..pool.lpid_stats()?.next_lpid {
-        let at = PageKey::Lpid(x);
-        if let Some(f) = pool.frame_of(at)?
-            && pool.frame_info(f)?.pins == 0
-        {
-            evict_out(pool, at)?;
-        }
-    }
-    Ok(())
 }
 
 /// The pages that are resident.
@@ -226,20 +215,11 @@ impl What {
     }
 }
 
-/// The pages on the way to `k`, the root first.
-fn way(w: &World, k: &[u8]) -> Res<Vec<u64>> {
-    let mut way = vec![w.root];
-    let mut x = w.root;
-    while let Cells::Inner(kids, right) = cells_of(&w.pool, x)? {
-        x = kids.iter().find(|c| k < &c.1[..]).map_or(right, |c| c.0);
-        way.push(x);
-    }
-    Ok(way)
-}
-
 /// The last key of the leaf that holds [`AT`].
 fn last_beside(w: &World) -> Res<Vec<u8>> {
-    let leaf = way(w, &key(AT))?.pop().ok_or_else(|| invalid("no way"))?;
+    let leaf = way(&w.pool, w.root, &key(AT))?
+        .pop()
+        .ok_or_else(|| invalid("no way"))?;
     let Cells::Leaf(cells) = cells_of(&w.pool, leaf)? else {
         return Err(invalid("an inner page"));
     };
@@ -248,62 +228,6 @@ fn last_beside(w: &World) -> Res<Vec<u8>> {
         .ok_or_else(|| invalid("an empty leaf"))?
         .0
         .clone())
-}
-
-/// Every key under page `x`.
-fn under(w: &World, x: u64) -> Res<Vec<Vec<u8>>> {
-    match cells_of(&w.pool, x)? {
-        Cells::Leaf(cells) => Ok(cells.into_iter().map(|c| c.0).collect()),
-        Cells::Inner(kids, right) => {
-            let mut keys = Vec::new();
-            for kid in kids.iter().map(|c| c.0).chain([right]) {
-                keys.extend(under(w, kid)?);
-            }
-            Ok(keys)
-        }
-    }
-}
-
-/// The page before `x` under its parent, if there is one.
-fn before(w: &World, x: u64) -> Res<Option<u64>> {
-    for p in pages_of(&w.pool, w.root)? {
-        if let Cells::Inner(kids, right) = cells_of(&w.pool, p)? {
-            let kids: Vec<u64> = kids.iter().map(|c| c.0).chain([right]).collect();
-            if let Some(i) = kids.iter().position(|kid| *kid == x) {
-                return Ok(i.checked_sub(1).map(|i| kids[i]));
-            }
-        }
-    }
-    Err(invalid("no page names it"))
-}
-
-/// Merge page `x` away: delete the keys under the page before it until that one
-/// takes `x`'s entries and frees it. The keys deleted; `None` if `x` is the
-/// first child of its parent, which no merge frees.
-fn merge_away(w: &World, x: u64) -> Res<Option<Vec<Vec<u8>>>> {
-    let Some(left) = before(w, x)? else {
-        return Ok(None);
-    };
-    let tree = BTree::at(&w.pool, w.root);
-    let mut keys = Vec::new();
-    // A pack that moves entries instead makes `x` smaller, and the next fits.
-    for _ in 0..4 {
-        for k in under(w, left)? {
-            if !pages_of(&w.pool, w.root)?.contains(&x) {
-                break;
-            }
-            tree.delete(&k)?;
-            keys.push(k);
-        }
-    }
-    if pages_of(&w.pool, w.root)?.contains(&x) {
-        return Ok(None);
-    }
-    chill(&w.pool)?;
-    if w.pool.frame_of(PageKey::Lpid(x))?.is_some() || !w.pool.entry_of(x)?.is_null() {
-        return Err(invalid("a page that was merged away is there"));
-    }
-    Ok(Some(keys))
 }
 
 /// Clear the map entry of `x`, which no frame holds.
@@ -424,7 +348,7 @@ fn reuse(w: &World, x: u64, then: Then) -> Res {
 
 /// Whether the next insert past every key splits a leaf and the page above it.
 fn splits_inner(w: &World) -> Res<bool> {
-    let way = way(w, &key(99_999))?;
+    let way = way(&w.pool, w.root, &key(99_999))?;
     let [.., above, leaf] = way[..] else {
         return Err(invalid("X has one level"));
     };
@@ -455,7 +379,7 @@ fn run(w: &Arc<World>, what: What, nth: usize, then: Then) -> Res<Ran> {
         let at = key(of.at.load(Ordering::SeqCst));
         let role = Role {
             inner: matches!(cells_of(&of.pool, x)?, Cells::Inner(..)),
-            beside: !way(&of, &at)?.contains(&x),
+            beside: !way(&of.pool, of.root, &at)?.contains(&x),
         };
         // Only what this look loaded goes: an operation whose pages all went at
         // each restart would never end.
@@ -472,7 +396,8 @@ fn run(w: &Arc<World>, what: What, nth: usize, then: Then) -> Res<Ran> {
                 state.1 = Some(Vec::new());
                 return unmap(&of, x);
             }
-            state.1 = merge_away(&of, x)?;
+            let (keys, went) = merge_away(&of.pool, of.root, x)?;
+            state.1 = went.then_some(keys);
             if state.1.is_some() {
                 reuse(&of, x, then)?;
             }
@@ -549,13 +474,8 @@ fn gone(what: What, nth: usize, then: Then) -> Res<bool> {
         let user = |k: &[u8]| (1..=2 * N + 1).find(|u| key(*u) == k);
         list.iter().filter_map(|e| user(&e.0)).collect()
     };
-    // A cascade ends at the fence of the pages it finds, so a sweep may pass
-    // over entries that a merge moved under a page it had done: then it leaves
-    // entries, and takes none it should not.
-    let left = |e: &(Vec<u8>, Vec<u8>)| want.contains(e) || !went.contains(&e.0);
-    let swept = what == What::Sweep && want.iter().all(|e| held.contains(e));
     assert!(
-        held == want || (swept && held.iter().all(left)),
+        held == want,
         "{what:?} {nth}: {:?}, not {:?}; went {}",
         of(&held),
         of(&want),
@@ -656,7 +576,7 @@ fn a_page_that_comes_back_is_found() {
             let tree = BTree::at(&of.pool, of.root);
             match (state.0, named) {
                 (0, Some(x)) if matches!(cells_of(&of.pool, x)?, Cells::Leaf(_)) => {
-                    if merge_away(&of, x)?.is_none() {
+                    if !merge_away(&of.pool, of.root, x)?.1 {
                         return Err(invalid("the leaf stayed"));
                     }
                     *state = (1, x);
@@ -670,7 +590,7 @@ fn a_page_that_comes_back_is_found() {
                         }
                         tree.put(&key(u), &live(&[4])?, 0, Over::Any)?;
                     }
-                    if way(&of, &key(AT))?.last() != Some(&x) {
+                    if way(&of.pool, of.root, &key(AT))?.last() != Some(&x) {
                         return Err(invalid("the key is not on the page that came back"));
                     }
                     state.0 = 2;
@@ -678,7 +598,7 @@ fn a_page_that_comes_back_is_found() {
                     return evict_out(&of.pool, PageKey::Lpid(x));
                 }
                 (2, Some(x)) if x == state.1 => {
-                    if merge_away(&of, x)?.is_none() {
+                    if !merge_away(&of.pool, of.root, x)?.1 {
                         return Err(invalid("the leaf stayed"));
                     }
                     state.0 = 3;
@@ -708,5 +628,65 @@ fn a_page_that_comes_back_is_found() {
         assert_eq!(state.lock().unwrap().0, 3, "{what:?}");
         assert_eq!(w.pool.poison().class(), None, "{what:?}");
         BTree::at(&w.pool, w.root).check().unwrap();
+    }
+}
+
+/// §5.4's path term counts one page that a restart pinned cold: the pin of the
+/// last one goes before the next is taken (card A-4b-SWEEP; A-7b-N-COLD's
+/// ruling 5). The operation restarts for its key's leaf; the page above the
+/// leaf leaves its frame there, so the next descent restarts for that page
+/// while the leaf's pin is still the one kept. While that page is being loaded
+/// the leaf has no pin.
+#[test]
+fn the_last_cold_pin_goes_before_the_next() {
+    for what in [
+        What::Get,
+        What::Seek,
+        What::Insert,
+        What::Put,
+        What::Delete,
+        What::DeleteSame,
+    ] {
+        let w = world().unwrap();
+        let [_, above, leaf] = way(&w.pool, w.root, &key(AT)).unwrap()[..] else {
+            panic!("X has three levels");
+        };
+        // Set once the page above the leaf has gone.
+        let gone = Arc::new(AtomicU64::new(0));
+        let pins = Arc::new(Mutex::new(Vec::new()));
+        let loads: Hook = {
+            let (of, gone, pins) = (Arc::downgrade(&w), Arc::clone(&gone), Arc::clone(&pins));
+            Arc::new(move |point, page, _| {
+                if point == HookPoint::LoadPublished
+                    && page == PageKey::Lpid(above)
+                    && gone.load(Ordering::SeqCst) == 1
+                    && let Some(of) = of.upgrade()
+                {
+                    let mut pins = pins.lock().unwrap_or_else(PoisonError::into_inner);
+                    pins.push(pins_on(&of.pool, PageKey::Lpid(leaf)).map_err(|e| e.to_string()));
+                }
+            })
+        };
+        w.pool.set_hook(Some(loads));
+        let of = Arc::clone(&w);
+        let hook: TreeHook = Arc::new(move |e: &TreeEvent| {
+            let cold = match e {
+                TreeEvent::ReaderRestart { cold } => *cold,
+                TreeEvent::Restart {
+                    cause: RestartCause::ColdPage(cold),
+                    ..
+                } => *cold,
+                _ => return,
+            };
+            if cold == PageKey::Lpid(leaf) && gone.fetch_add(1, Ordering::SeqCst) == 0 {
+                let out = || evict_out(&of.pool, PageKey::Lpid(above));
+                let done = thread::scope(|s| s.spawn(out).join());
+                assert!(matches!(done, Ok(Ok(()))), "{done:?}");
+            }
+        });
+        let got = what.run(&w, hook);
+        assert!(got.is_ok(), "{what:?}: {got:?}");
+        assert_eq!(*pins.lock().unwrap(), vec![Ok(0)], "{what:?}");
+        w.pool.set_hook(None);
     }
 }
