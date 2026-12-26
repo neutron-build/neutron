@@ -161,6 +161,7 @@ impl StoreError {
     /// - [`StoreError::Restart`] is [`ENGINE_INVARIANT`]: it is never
     ///   returned to a client (card A-3c), so one that reaches a caller is an
     ///   engine bug. [`Poison::raise`] marks nothing for it.
+    /// - [`StoreError::Parameter`] is 22023 (§2.3).
     /// - [`StoreError::Stopped`] carries the mark's class.
     pub fn sqlstate(&self) -> Sqlstate {
         match self {
@@ -170,6 +171,7 @@ impl StoreError {
                 Sqlstate::ProgramLimitExceeded
             }
             StoreError::OutOfRange(_) => ENGINE_INVARIANT,
+            StoreError::Parameter(_) => Sqlstate::InvalidParameterValue,
             StoreError::PoolStarved => Sqlstate::OutOfMemory,
             StoreError::Invalid(_) | StoreError::Poisoned(_) | StoreError::Internal(_) => {
                 ENGINE_INVARIANT

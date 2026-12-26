@@ -139,6 +139,7 @@
 
 pub mod btree;
 pub mod buf;
+pub mod ckpt;
 mod codec;
 pub mod crc;
 pub mod entry;

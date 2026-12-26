@@ -671,6 +671,68 @@ fn free_set_failures_poison() {
     }
 }
 
+/// A page is made during the free set's first write: the `next_lpid` the meta gets
+/// is the one the LPID bitmap covers, not the one of the end (§2.2, §4.3). Mutant
+/// H-NEXT-LPID-AFTER-LOOP.
+#[test]
+fn new_page_beside_the_free_set() {
+    let mut rig = wide(4, 600, (300..340).collect(), 1).unwrap();
+    rig.make(7).unwrap();
+    let root = rig.until_map(|_| Ok(())).unwrap();
+    let rig = Arc::new(rig);
+    let (weak, begun) = (Arc::downgrade(&rig), Arc::new(Mutex::new(false)));
+    rig.file.set_on_write(Some(Arc::new(move |_, _| {
+        let first = !std::mem::replace(&mut *lock(&begun), true);
+        if let (true, Some(rig)) = (first, weak.upgrade()) {
+            drop(s3_new_page(&rig.pool, 9).map_err(said)?);
+        }
+        Ok(())
+    })));
+    let free = rig.pool.step2_free().unwrap();
+    rig.file.set_on_write(None);
+    assert!(
+        rig.file.violations().is_empty(),
+        "{:?}",
+        rig.file.violations()
+    );
+    let now = rig.pool.lpid_stats().unwrap().next_lpid;
+    assert_eq!((now, free.next_lpid), (3, 2));
+    let image = s2_read_image(&rig.file, root, &rig.geom).unwrap();
+    rig.exact(&image, &free).unwrap();
+}
+
+/// §9.2 item 5: a failure elsewhere stops the store after a map page's slot was
+/// taken, past the allocator's last look at the mark, and before the page's
+/// write: it is not made. Mutant H-MARK-FREESET-ONLY.
+#[test]
+fn stop_after_a_map_pages_slot() {
+    for at in 1..=4 {
+        let mut rig = Rig::new(min_f(3), 4, 600).unwrap();
+        for m in 1..=9 {
+            let x = rig.make(m).unwrap();
+            rig.evict(x, false).unwrap();
+        }
+        s1_flip(&rig.pool).unwrap();
+        rig.pool.step2_data().unwrap();
+        let poison = Arc::clone(rig.pool.poison());
+        let before = rig.file.writes().len();
+        let count = Arc::new(Mutex::new(0));
+        rig.pool.set_slot_hook(Some(Arc::new(move |_| {
+            *lock(&count) += 1;
+            if *lock(&count) == at {
+                poison.mark(Sqlstate::IoError);
+            }
+        })));
+        let got = rig.pool.step2_map();
+        assert_eq!(
+            rig.file.writes().len() - before,
+            at - 1,
+            "a write after the stop"
+        );
+        assert_stopped("step 2", &got, Sqlstate::IoError).unwrap();
+    }
+}
+
 /// A free set of one slot leaf, one LPID leaf and a root, and its file.
 fn small() -> Result<(Rig, ImageFreeRoot), String> {
     let mut rig = Rig::new(min_f(1), 4, 600)?;

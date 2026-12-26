@@ -367,6 +367,32 @@ impl<H: File, P: Primitives> Pool<H, P> {
         })
     }
 
+    /// Step 6's slots (card A-7c; S-STORE §13 step 6), once meta `k` is synced:
+    /// what image `k−2` named and image `k−1` does not becomes free, and what
+    /// image `k−1` names and image `k` does not becomes pending.
+    ///
+    /// # Errors
+    /// As [`super::slots::SlotAlloc::release_superseded`]; also
+    /// [`StoreError::Internal`] while a phase of step 2 holds the bits or image
+    /// `k`'s free set is not written.
+    pub(crate) fn release_superseded(&self) -> Result<(), StoreError> {
+        self.poison.check()?;
+        let wb = self.step(self.writeback())?;
+        let held = wb
+            .map_buf
+            .try_lock()
+            .map_err(|p| StoreError::Poisoned(format!("the map phase's buffers: {p}")));
+        let mut held = self.step(self.step(held)?.ok_or_else(|| {
+            StoreError::Internal("step 6 runs while step 2 writes an image".into())
+        }))?;
+        if held.free.built.is_some() {
+            return Err(
+                self.raise_step(broken("step 6 runs before the free set is written".into()))
+            );
+        }
+        wb.slots.release_superseded(&mut held.free.superseded)
+    }
+
     /// What `slot` is to the newest image step 2 has built: what step 6 makes
     /// pending is [`ImageSlot::Superseded`] (§13 step 6). `None` while a phase
     /// of step 2 holds the bits. For tests only: a phase that starts while this

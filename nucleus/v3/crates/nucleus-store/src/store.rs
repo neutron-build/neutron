@@ -44,6 +44,10 @@ pub enum StoreError {
     /// A pool or store was constructed with unusable parameters.
     #[error("invalid configuration: {0}")]
     Invalid(String),
+    /// A caller's parameter that no file can have, refused by the creation of
+    /// a file before it writes anything (S-STORE §2.3; card A-7c): 22023.
+    #[error("invalid parameter: {0}")]
+    Parameter(String),
     /// A mutex needed for correctness was poisoned by a panic elsewhere.
     #[error("poisoned lock: {0}")]
     Poisoned(String),
