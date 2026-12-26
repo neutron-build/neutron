@@ -1,0 +1,14 @@
+func	940	pg_catalog	mod	f	2	smallint,smallint	smallint	-	false
+func	941	pg_catalog	mod	f	2	integer,integer	integer	-	false
+func	947	pg_catalog	mod	f	2	bigint,bigint	bigint	-	false
+func	1598	pg_catalog	random	f	0		double precision	-	false
+func	1728	pg_catalog	mod	f	2	numeric,numeric	numeric	-	false
+func	5044	pg_catalog	gcd	f	2	integer,integer	integer	-	false
+func	5045	pg_catalog	gcd	f	2	bigint,bigint	bigint	-	false
+func	5046	pg_catalog	lcm	f	2	integer,integer	integer	-	false
+func	5047	pg_catalog	lcm	f	2	bigint,bigint	bigint	-	false
+func	5048	pg_catalog	gcd	f	2	numeric,numeric	numeric	-	false
+func	5049	pg_catalog	lcm	f	2	numeric,numeric	numeric	-	false
+func	6339	pg_catalog	random	f	2	integer,integer	integer	-	false
+func	6340	pg_catalog	random	f	2	bigint,bigint	bigint	-	false
+func	6341	pg_catalog	random	f	2	numeric,numeric	numeric	-	false

@@ -87,6 +87,9 @@ const FAMILIES_QUERY: &str = include_str!("pg17_families.sql");
 
 /// The rows of the aggregates that neither file has (card C-4e-1), by `pg17_aggregates.sql`.
 const AGGREGATES: &str = include_str!("pg17_aggregates.tsv");
+/// The third file's rows (card C-4b-F1), as `pg17_functions.sql` gives them: what no operator, cast
+/// or type names.
+pub const FUNCTIONS: &str = include_str!("pg17_functions.tsv");
 
 /// `pg_catalog`.
 pub const PG_CATALOG: u64 = 60_005;
@@ -441,7 +444,8 @@ impl MemCatalog {
         // already holds repeats it, and the double keeps one; a row naming a
         // type the double has no OID for is not loaded (the module doc says which).
         let mut loaded: HashSet<u64> = functions.iter().map(|(_, row)| row.id.0).collect();
-        for line in FAMILIES.lines().chain(AGGREGATES.lines()) {
+        let more = AGGREGATES.lines().chain(FUNCTIONS.lines());
+        for line in FAMILIES.lines().chain(more) {
             if let Some(rest) = line.strip_prefix("func\t") {
                 let f: Vec<&str> = rest.split('\t').collect();
                 let oid: u64 = f[0].parse().unwrap();

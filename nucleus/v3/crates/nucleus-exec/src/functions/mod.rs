@@ -40,6 +40,7 @@ use std::sync::Arc;
 use crate::batch::Rows;
 use crate::context::Context;
 use crate::error::ExecError;
+use crate::memory::Account;
 use crate::types::Type;
 use crate::vector::{Cell, Vector};
 
@@ -344,6 +345,66 @@ pub fn function(oid: u32) -> Option<&'static Function> {
     families.find_map(|family| Some(&family[family.binary_search_by_key(&oid, |f| f.oid).ok()?]))
 }
 
+/// F5 for a kernel that goes through a value piece by piece: it says how much it is about to do,
+/// and the look at the cancel comes once for a batch's worth, over all rows of the call.
+#[derive(Debug)]
+pub struct Pace<'a> {
+    /// The call's.
+    pub cx: &'a Context,
+    done: usize,
+}
+
+impl<'a> Pace<'a> {
+    /// The most to do between two calls of [`Pace::work`].
+    pub const PIECE: usize = crate::BATCH_ROWS;
+
+    /// For one call of a kernel.
+    pub fn new(cx: &'a Context) -> Pace<'a> {
+        Pace { cx, done: 0 }
+    }
+
+    /// Before so many bytes, digits or elements more.
+    pub fn work(&mut self, pieces: usize) -> Result<(), ExecError> {
+        self.done += pieces;
+        if self.done >= Pace::PIECE {
+            self.done = 0;
+            self.cx.interrupted()?;
+        }
+        Ok(())
+    }
+}
+
+/// An input function's text without the spaces around it, which are those of PG 17's `isspace`
+/// in the C locale.
+fn word<'a>(pace: &mut Pace<'_>, text: &'a str) -> Result<&'a str, ExecError> {
+    let space = |byte: &&u8| matches!(**byte, b' ' | b'\t' | b'\n' | b'\r' | b'\x0b' | b'\x0c');
+    let (mut start, mut end) = (0, text.len());
+    for some in text.as_bytes().chunks(Pace::PIECE) {
+        let spaces = some.iter().take_while(space).count();
+        pace.work(spaces)?;
+        start += spaces;
+        if spaces < some.len() {
+            break;
+        }
+    }
+    for some in text.as_bytes()[start..].rchunks(Pace::PIECE) {
+        let spaces = some.iter().rev().take_while(space).count();
+        pace.work(spaces)?;
+        end -= spaces;
+        if spaces < some.len() {
+            break;
+        }
+    }
+    // A space is one byte and no part of another letter.
+    Ok(text.get(start..end).unwrap_or_default())
+}
+
+/// 22P02.
+fn invalid(account: &Arc<dyn Account>, name: &str, text: &str) -> ExecError {
+    let message = format_args!("invalid input syntax for type {name}: \"{text}\"");
+    ExecError::quoting("22P02", message, account)
+}
+
 fn argument<'a>(call: &Call<'a>, place: usize) -> Result<&'a Vector, Stop> {
     let args: &'a [Arc<Vector>] = call.args;
     Ok(args
@@ -455,5 +516,14 @@ pub fn total<A: Cell, B: Cell, R: Cell>(
         call,
         |a, b| (f(a, b), false),
         |_: A, _: B| ExecError::Internal("a total function failed"),
+    )
+}
+
+/// [`unary`], for a function that fails for no value.
+pub fn mapped<A: Cell, R: Cell>(call: &mut Call<'_>, f: impl Fn(A) -> R) -> Result<(), Stop> {
+    unary(
+        call,
+        |a| (f(a), false),
+        |_: A| ExecError::Internal("a total function failed"),
     )
 }

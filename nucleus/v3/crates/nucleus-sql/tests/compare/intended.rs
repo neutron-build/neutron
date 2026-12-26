@@ -122,19 +122,6 @@ pub const INTENDED: &[Line] = &[
                  raise an error that 17.11 never comes to, or miss one that it raises as it \
                  folds. Cards C-3-1, C-3-2, C-3-3 and C-3-5 end it.",
     },
-    waits(
-        "a literal of a bigint",
-        "not supported yet: the function with OID 460",
-        &[
-            "int8(",
-            "::bigint",
-            " AS bigint)",
-            " LIMIT '",
-            " OFFSET '",
-            " FETCH FIRST '",
-        ],
-        "int8in has no kernel: the card of C-4b that brings bigint.",
-    ),
     Line {
         name: "a function without a kernel",
         when: When::NoKernel(&[
@@ -262,11 +249,6 @@ pub const INTENDED: &[Line] = &[
         name: "SELECT * without FROM",
         when: When::Codes("", "42601", "SELECT *$"),
         reason: "Found by G3-0 (F2): one row without columns here, where 17.11 refuses.",
-    },
-    Line {
-        name: "int8(NULL)",
-        when: When::Refuses("42725", "function int8(unknown) is not unique", &["int8("]),
-        reason: "Found by G3-0 (F3): 17.11 reads a type's name before an untyped NULL as a cast, as it does before '1'.",
     },
     Line {
         name: "INSERT of a set operation",

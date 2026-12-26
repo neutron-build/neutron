@@ -308,6 +308,9 @@ const BAD: &[(u32, &str)] = &[
     (INT4, "1 2"),
     (BOOL, "maybe"),
     (BOOL, ""),
+    (21, "32768"),
+    (20, "9223372036854775808"),
+    (20, "1.0"),
 ];
 
 /// The forms that are no function and no operator of the catalog: the type of the value, the
@@ -349,6 +352,9 @@ pub const FORMS: &[(&str, &str, usize)] = &[
     ("bool", "({T} IN ({T}, {T}))", 2),
     ("bool", "({T} NOT IN ({T}, {T}, {T}))", 2),
     ("bool", "({T} = ANY (ARRAY[{T}, {T}]))", 1),
+    ("int4", "lcm(mod({int4}, 7), gcd({int4}, 12))", 1),
+    ("int8", "abs(gcd({int8}, mod({int8}, 1000)))", 1),
+    ("int2", "abs(mod({int2}, 100::smallint))", 1),
 ];
 
 /// Whole statements that the tree of `case.rs` has no part for: the name, the tables whose columns
@@ -400,7 +406,7 @@ pub const SHAPES: &[(&str, &[&str], &str)] = &[
     (
         "a type's name before NULL",
         &["g1"],
-        "SELECT int8(NULL), {int4} FROM g1",
+        "SELECT int8(NULL), int4(NULL), {int4} FROM g1",
     ),
     (
         "cross join",
@@ -840,7 +846,7 @@ fn type_named(name: &str) -> u32 {
     row.unwrap_or_else(|| panic!("no type {name}")).0
 }
 
-fn short(ty: u32) -> &'static str {
+pub fn short(ty: u32) -> &'static str {
     TYPES.iter().find(|row| row.0 == ty).map_or("", |row| row.1)
 }
 
@@ -1139,6 +1145,7 @@ fn catalog_names() -> BTreeSet<(&'static str, &'static str)> {
         include_str!("../support/pg17_fixture.tsv"),
         include_str!("../support/pg17_families.tsv"),
         include_str!("../support/pg17_aggregates.tsv"),
+        support::FUNCTIONS,
     ];
     let line = |line: &'static str| {
         let mut fields = line.split('\t');
