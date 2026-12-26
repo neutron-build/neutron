@@ -29,7 +29,7 @@
 //!   [`encode`] does the O(len) work, the CRC of the payload;
 //!   [`Unsealed::seal`] writes the chain fields, and for the group-commit
 //!   writer (`writer`) the `commit_ts` too, and finishes the CRC with a
-//!   41-byte CRC and a CRC32C combine, taking no lock, starting no I/O and
+//!   45-byte CRC, a CRC32C combine and a keyed hash, taking no lock, starting no I/O and
 //!   waiting for nothing (§12.4).
 //! - **Records never span segments** (§12.2): [`place`] puts a record at
 //!   the append position only if it ends exactly at its segment's end or
@@ -51,21 +51,24 @@
 //!
 //! | offset | size | field |
 //! |---|---|---|
-//! | 0 | 4 | magic `NWAL` |
+//! | 0 | 4 | magic: the first four bytes of `h(lsn)`, a zero byte as 1 |
 //! | 4 | 4 | `len`: bytes of the whole record |
-//! | 8 | 4 | `crc`: CRC32C of bytes 12..`len` |
+//! | 8 | 4 | `crc`: CRC32C of bytes 12..`len`, xor the last four bytes of `h(lsn)` |
 //! | 12 | 8 | `lsn` |
 //! | 20 | 8 | `prev_lsn` (all-ones if none) |
 //! | 28 | 4 | `prev_crc` (0 if none) |
-//! | 32 | 1 | `kind`: 1 Commit, 2 Chunk, 3 CommitMarker, 4 SegmentEnd |
-//! | 33 | 4 | `txn.boot` |
-//! | 37 | 8 | `txn.n` |
-//! | 45 | 8 | `commit_ts` |
-//! | 53 | … | payload |
+//! | 32 | 4 | `stamp`: `lsn` − `durable_end` at the seal (all-ones: not said) |
+//! | 36 | 1 | `kind`: 1 Commit, 2 Chunk, 3 CommitMarker, 4 SegmentEnd |
+//! | 37 | 4 | `txn.boot` |
+//! | 41 | 8 | `txn.n` |
+//! | 49 | 8 | `commit_ts` |
+//! | 57 | … | payload |
+//!
+//! `h` is the keyed hash of the file's `wal_key` ([`crate::key`]).
 //!
 //! Payloads: a Commit, its ops; a Chunk, `seq` u32 then its ops; a
 //! CommitMarker, `nchunks` u32 (exactly 4 bytes); a SegmentEnd, nothing. A
-//! `SegmentEnd` is therefore a bare 53-byte header.
+//! `SegmentEnd` is therefore a bare 57-byte header.
 //!
 //! # The ops (§12.3; card A-6a's pin)
 //!
@@ -102,7 +105,7 @@ pub mod writer;
 pub use op::Op;
 pub use place::{Placement, max_record_len, place};
 pub use record::{
-    Body, Frame, FrameError, PREV_NONE, RECORD_HEADER_LEN, RECORD_MAGIC, Record, RecordKind,
+    Body, Frame, FrameError, PREV_NONE, RECORD_HEADER_LEN, RECORD_MAGIC_LEN, Record, RecordKind,
     SEGMENT_END_LEN, TxnId, decode_body, encode, read_frame,
 };
 pub use seal::{Chain, Sealed, Unsealed};

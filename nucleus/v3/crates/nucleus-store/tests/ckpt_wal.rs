@@ -485,7 +485,9 @@ fn t_wal_start() {
     let around = at.end - at.lsn - 100;
     loop {
         let room = seg - work.side.wal.writer().position().unwrap() % seg;
-        if room > around && room - around <= 140 {
+        // Another record of 100 bytes must leave more than `around`, or the next
+        // one hops and the search never ends.
+        if room > around && room - around <= 100 + around {
             work.append((room - around) as usize).unwrap();
             break;
         }

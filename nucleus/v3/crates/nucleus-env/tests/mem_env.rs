@@ -127,6 +127,25 @@ fn mem_clock_and_rand() {
     assert_eq!(common::clock_and_rand(&env), Ok(()));
 }
 
+/// E-SECRET on MemEnv: its own stream, which repeats for a seed, and which no
+/// `rand` moves nor is moved by.
+#[test]
+fn mem_secrets() {
+    assert_eq!(common::secrets(&MemEnv::new(1)), Ok(()));
+    let draw = |seed: u64, rands: usize| {
+        let env = MemEnv::new(seed);
+        for _ in 0..rands {
+            env.rand();
+        }
+        let mut buf = [0u8; 32];
+        env.secret(&mut buf).unwrap();
+        (buf, env.rand())
+    };
+    assert_eq!(draw(1, 0).0, draw(1, 5).0);
+    assert_ne!(draw(1, 0).0, draw(2, 0).0);
+    assert_eq!(draw(1, 0).1, MemEnv::new(1).rand());
+}
+
 /// MemEnv-only: one `MemEnv` per seed draws eight `rand` values
 /// (E-CLOCK/RAND; card A-1a Work 6, strengthened in A-1b-0 Work 2):
 /// the same seed twice gives equal sequences, seeds 1 and 2 differ at

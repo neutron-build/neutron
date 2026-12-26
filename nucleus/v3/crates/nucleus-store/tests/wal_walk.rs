@@ -24,6 +24,7 @@ mod wal_common;
 
 use nucleus_env::{Env, EnvError, File, MemEnv, OpenMode};
 use nucleus_store::StoreError;
+use nucleus_store::key::WalKey;
 use nucleus_store::meta::{Identity, Meta, Ref};
 use nucleus_store::wal::append::{Appender, Resume};
 use nucleus_store::wal::segment::{
@@ -450,6 +451,59 @@ fn wal_lsn_stop() {
     }
 }
 
+/// Where the marks of a record are not those of its file and place, the walk ends
+/// there (S-STORE §12.2, §15 I-WAL-KEY; card A-7d-W1). MAGIC-CONSTANT and
+/// STAMP-UNSEEDED fail it.
+#[test]
+fn wal_marks_stop() {
+    // The first record, and the one behind it, which nothing but its marks stops.
+    let a = put_commit(&MemEnv::new(1), 0, PREV_NONE, 5, 1, 101, 100, 1);
+    let payload = ddl_payload(100, 2);
+    let good = make(100, a.pair(), RecordKind::Commit, 5, 2, 102, &payload).0;
+    let ours = marks(&KEY, 100);
+    let theirs = marks(b"another file's k", 100);
+    assert_ne!(ours, theirs);
+    let mut cases = vec![
+        // Another file's record of this very place, whole in its own WAL.
+        (marked(&good, theirs), StopReason::Magic),
+        (marked(&good, (ours.0, theirs.1)), StopReason::Crc),
+        // The right magic with a CRC that anybody can compute.
+        (marked(&good, (ours.0, 0)), StopReason::Crc),
+        // The marks of another place in this file.
+        (marked(&good, marks(&KEY, 1124)), StopReason::Magic),
+        (marked(&good, (*b"NWAL", ours.1)), StopReason::Magic),
+    ];
+    for zeroed in 1..16u8 {
+        let mut b = good.clone();
+        for (i, x) in b[..4].iter_mut().enumerate() {
+            *x *= u8::from(zeroed >> i & 1 == 0);
+        }
+        cases.push((b, StopReason::Magic));
+    }
+    for (bytes, reason) in cases {
+        let env = MemEnv::new(1);
+        assert_eq!(put_commit(&env, 0, PREV_NONE, 5, 1, 101, 100, 1), a);
+        put_at(&env, 0, 100, &bytes);
+        let end = |reason| WalkEnd::Stop {
+            valid_end: 100,
+            segment: 0,
+            reason,
+        };
+        let accepted = std::slice::from_ref(&a);
+        check(
+            &env,
+            &start(0, PREV_NONE, 0),
+            end(reason),
+            accepted,
+            Some(5),
+        );
+        // The fixture: with its own marks it is accepted.
+        put_at(&env, 0, 100, &good);
+        let (walk, _) = collect(&env, &start(0, PREV_NONE, 0)).expect("the walk returns");
+        assert_eq!(walk.accepted, 2);
+    }
+}
+
 // ---------------------------------------------------------------------
 // t_wal_splice (§15.1, I-WAL-CHAIN)
 // ---------------------------------------------------------------------
@@ -819,9 +873,9 @@ fn wal_walk_table() {
                                             }
                                             Ctx::AfterSegmentEnd => {
                                                 let a = put_commit(
-                                                    &env, 1924, PAIR, FLOOR, 1, 301, 71, 2,
+                                                    &env, 1924, PAIR, FLOOR, 1, 301, 67, 2,
                                                 );
-                                                let se = put_end(&env, 1995, a.pair(), FLOOR);
+                                                let se = put_end(&env, 1991, a.pair(), FLOOR);
                                                 (1924, se.pair(), vec![a, se], SEG)
                                             }
                                             Ctx::AfterExactEnd => {
@@ -864,13 +918,13 @@ fn wal_walk_table() {
                                         if bad_magic {
                                             bytes[0] ^= 1;
                                         }
-                                        // `len`: right; 52, below a header; `room + 1`, one
+                                        // `len`: right; 56, below a header; `room + 1`, one
                                         // byte past what the target's position leaves in its
                                         // segment (949 after a 100-byte record; 1025 at a
                                         // segment's first LSN).
                                         let room = S + SEG - p;
                                         match len_dim {
-                                            1 => bytes[4..8].copy_from_slice(&52u32.to_le_bytes()),
+                                            1 => bytes[4..8].copy_from_slice(&56u32.to_le_bytes()),
                                             2 => bytes[4..8].copy_from_slice(
                                                 &u32::try_from(room + 1)
                                                     .expect("a room in a segment")
@@ -879,7 +933,7 @@ fn wal_walk_table() {
                                             _ => {}
                                         }
                                         if bad_crc {
-                                            bytes[45] ^= 1;
+                                            bytes[49] ^= 1;
                                         }
                                         put_at(&env, SEG, p - SEG, &bytes);
                                         // The sentinel: where an accepted target's
@@ -1482,7 +1536,7 @@ fn wal_walk_ends() {
         );
         assert_eq!(
             env.read_offsets(),
-            vec![0, 53, 256, 309, 512, 565, 768, 821],
+            vec![0, 57, 256, 313, 512, 569, 768, 825],
             "the walk read past the segment's end"
         );
         let env = HookEnv::new(MemEnv::new(19));
@@ -1494,21 +1548,21 @@ fn wal_walk_ends() {
         assert_eq!(outcome(&walk.end), stop(1000, 0, StopReason::Length));
         assert_eq!(
             env.read_offsets(),
-            vec![900, 953],
+            vec![900, 957],
             "a read where no record fits"
         );
     }
     // (g) and (h): the read errors of `t_wal_read_error`.
     read_error_cases();
-    // (j) `seg_size` 211 is `Invalid` before any Env call; 212 walks.
+    // (j) `seg_size` 227 is `Invalid` before any Env call; 228 walks.
     {
         let env = HookEnv::new(MemEnv::new(23));
-        put_commit(&env, 0, PREV_NONE, 1, 1, 101, 58, 1);
+        put_commit(&env, 0, PREV_NONE, 1, 1, 101, 62, 1);
         env.forget();
         let err = walk(
             &env,
             WalDir::PLAIN,
-            211,
+            227,
             &start(0, PREV_NONE, 0),
             &mut |_| Ok(()),
         )
@@ -1519,19 +1573,19 @@ fn wal_walk_ends() {
         let walk = walk(
             &env,
             WalDir::PLAIN,
-            212,
+            228,
             &start(0, PREV_NONE, 0),
             &mut |_| {
                 visits += 1;
                 Ok(())
             },
         )
-        .expect("212 walks");
+        .expect("228 walks");
         assert_eq!(visits, 1);
         assert_eq!(
             outcome(&walk.end),
-            stop(58, 0, StopReason::Magic),
-            "the same file, read in 212-byte segments"
+            stop(62, 0, StopReason::Magic),
+            "the same file, read in 228-byte segments"
         );
     }
     // (k) A visitor that fails at the third record: the walk returns its
@@ -1558,7 +1612,7 @@ fn wal_walk_ends() {
         let offsets = env.read_offsets();
         assert_eq!(
             offsets.last().copied(),
-            Some(records[2].lsn + 53),
+            Some(records[2].lsn + 57),
             "a read after it"
         );
         assert_eq!(offsets.len(), 6);
@@ -1583,6 +1637,8 @@ fn wal_walk_ends() {
                 checksum_alg: 1,
                 wal_seg_size: 1024,
                 creation_uuid: [7; 16],
+                key_check: 0,
+                wal_key: WalKey::new([0; 16]),
             },
             ckpt_id: 3,
             t: 900,
@@ -1641,8 +1697,8 @@ fn read_error_cases() {
             ),
             1 => (
                 "read_at",
-                53,
-                Arm::always("read_at", &path, 53, io_error("read_at", &path)),
+                57,
+                Arm::always("read_at", &path, 57, io_error("read_at", &path)),
             ),
             _ => (
                 "open",
@@ -1830,8 +1886,8 @@ fn wal_segment_names() {
     for bad in BAD_NAMES {
         assert_eq!(parse_segment_name(bad), None, "{bad:?}");
     }
-    assert_eq!(SEGMENT_END_LEN, 53);
-    assert_eq!(MIN_WAL_SEG_SIZE, 212);
+    assert_eq!(SEGMENT_END_LEN, 57);
+    assert_eq!(MIN_WAL_SEG_SIZE, 228);
     assert_eq!(
         (
             segment_first(0, S),
@@ -1842,16 +1898,16 @@ fn wal_segment_names() {
     );
     assert_eq!(
         (
-            segment_first(211, 212),
-            segment_first(212, 212),
-            segment_first(213, 212)
+            segment_first(227, 228),
+            segment_first(228, 228),
+            segment_first(229, 228)
         ),
-        (0, 212, 212)
+        (0, 228, 228)
     );
-    for good in [212u64, 1024, u64::from(u32::MAX)] {
+    for good in [228u64, 1024, u64::from(u32::MAX)] {
         assert!(check_seg_size(good).is_ok(), "{good}");
     }
-    for bad in [0u64, 211, u64::from(u32::MAX) + 1, u64::MAX] {
+    for bad in [0u64, 227, u64::from(u32::MAX) + 1, u64::MAX] {
         assert!(
             is_invalid(&check_seg_size(bad).expect_err("refused")),
             "{bad}"
@@ -1879,14 +1935,14 @@ fn wal_segment_names() {
     // A size below the floor is refused before any I/O.
     let hooked = HookEnv::new(MemEnv::new(1));
     assert!(is_invalid(
-        &list_segments(&hooked, WalDir::PLAIN, 211).expect_err("refused")
+        &list_segments(&hooked, WalDir::PLAIN, 227).expect_err("refused")
     ));
     assert!(hooked.log().is_empty());
     // The same of `create_wal`, `ensure_segment` and `recycle_below`: an
     // out-of-range size is `Invalid` and nothing reaches the `Env`.
     {
         let env = HookEnv::new(MemEnv::new(1));
-        for bad in [0u64, 211, u64::from(u32::MAX) + 1, u64::MAX] {
+        for bad in [0u64, 227, u64::from(u32::MAX) + 1, u64::MAX] {
             let what = format!("wal_seg_size {bad}");
             assert!(
                 is_invalid(&create_wal(&env, WalDir::PLAIN, bad).expect_err(&what)),
@@ -1980,20 +2036,20 @@ fn read_at<E: Env>(env: &E, seg: u64, off: u64, len: usize) -> Vec<u8> {
 // ---------------------------------------------------------------------
 
 /// The writer's tail in every room (card A-6b, Work 11; §12.2 "Records
-/// never span segments"): for each record length in {58, 256} and every
-/// room from 53 to 330, one appended `Commit` lands where the oracle puts
+/// never span segments"): for each record length in {62, 256} and every
+/// room from 57 to 330, one appended `Commit` lands where the oracle puts
 /// it, a hop writes a `SegmentEnd` of the boot that names the chain head,
 /// the record names its true predecessor, and a walk from the old position
 /// accepts exactly those records and stops on the zeros after them. A room
-/// of 1 to 52 is `Invalid` at `new`. 556 cases. SEG-TAIL-SHORT (on A-6a's
-/// `place`) fails the rooms `L + 1` to `L + 52`; PREV-HOP-WRONG (a) fails
-/// every hopped case, (b) every hopped case but room 53.
+/// of 1 to 56 is `Invalid` at `new`. 548 cases. SEG-TAIL-SHORT (on A-6a's
+/// `place`) fails the rooms `L + 1` to `L + 56`; PREV-HOP-WRONG (a) fails
+/// every hopped case, (b) every hopped case but room 57.
 #[test]
 fn wal_append_tails() {
     let mut cases = 0u64;
     let mut hopped = 0u64;
-    for len in [58u64, 256] {
-        for room in 53..=330u64 {
+    for len in [62u64, 256] {
+        for room in 57..=330u64 {
             cases += 1;
             let env = MemEnv::new(41);
             zeros(&env, 1024);
@@ -2028,10 +2084,11 @@ fn wal_append_tails() {
                     // The room left after it is 0 or at least a `SegmentEnd`'s.
                     let left = 2048 - end;
                     assert!(
-                        left == 0 || left >= 53,
+                        left == 0 || left >= 57,
                         "len {len}, room {room}: {left} left"
                     );
-                    let want = assemble(
+                    let want = stamped(
+                        0,
                         pos,
                         7,
                         7,
@@ -2061,9 +2118,11 @@ fn wal_append_tails() {
                 Some(q) => {
                     hopped += 1;
                     assert_eq!((q, lsn), (pos, 2048), "len {len}, room {room}");
-                    let want_end = assemble(q, 7, 7, RecordKind::SegmentEnd.byte(), 1, 0, 0, &[]);
+                    let want_end = stamped(0, q, 7, 7, RecordKind::SegmentEnd.byte(), 1, 0, 0, &[]);
                     assert_eq!(read_at(&env, 1024, q - 1024, HEADER), want_end);
-                    let want = assemble(
+                    // `pos` is durable and nothing after it is.
+                    let want = stamped(
+                        room as u32,
                         2048,
                         q,
                         crc_of(&want_end),
@@ -2082,7 +2141,7 @@ fn wal_append_tails() {
                     );
                     accepted.push(Seen {
                         lsn: q,
-                        len: 53,
+                        len: 57,
                         kind: RecordKind::SegmentEnd,
                         boot: 1,
                         n: 0,
@@ -2125,12 +2184,12 @@ fn wal_append_tails() {
             assert_eq!(walk.accepted, accepted.len() as u64);
         }
     }
-    assert_eq!(cases, 556);
-    // By the oracle: 57 hopped rooms for a 58-byte record (53 to 110 but
-    // 58) and 255 for a 256-byte one (53 to 308 but 256).
-    assert_eq!(hopped, 57 + 255);
-    // Every room of 1 to 52 is refused at `new`, before any I/O.
-    for room in 1..=52u64 {
+    assert_eq!(cases, 548);
+    // By the oracle: 61 hopped rooms for a 62-byte record (57 to 118 but
+    // 62) and 255 for a 256-byte one (57 to 312 but 256).
+    assert_eq!(hopped, 61 + 255);
+    // Every room of 1 to 56 is refused at `new`, before any I/O.
+    for room in 1..=56u64 {
         let env = HookEnv::new(MemEnv::new(41));
         assert!(is_invalid(
             &Appender::new(
@@ -2268,7 +2327,7 @@ fn wal_append_errors() {
     // (c) `set_len` fails with `NoSpace` while a new segment is made usable.
     {
         let env = fresh_wal(43);
-        let pos = 1024 - 53;
+        let pos = 1024 - 57;
         let mut app = Appender::new(
             &env,
             WalDir::PLAIN,
@@ -2359,7 +2418,7 @@ fn wal_append_errors() {
             &Appender::new(
                 &env,
                 WalDir::PLAIN,
-                211,
+                227,
                 1,
                 Resume {
                     append_pos: 100,
@@ -2565,10 +2624,10 @@ fn wal_op_order() {
             S,
             1,
             Resume {
-                append_pos: 5120 - 53,
+                append_pos: 5120 - 57,
                 prev_lsn: 7,
                 prev_crc: 7,
-                durable_end: 5120 - 53,
+                durable_end: 5120 - 57,
             },
         )
         .expect("new");
@@ -2583,7 +2642,7 @@ fn wal_op_order() {
                 call_a("set_len", &p4, S),
                 call("sync_all", &p4),
                 call("sync_dir", "wal"),
-                call_ab("write_at", &p4, 971, 53),
+                call_ab("write_at", &p4, 967, 57),
                 call_a("open", &p5, RW),
                 call("len", &p5),
                 call("sync_all", &p5),
@@ -2601,10 +2660,10 @@ fn wal_op_order() {
             S,
             1,
             Resume {
-                append_pos: 6144 - 53,
+                append_pos: 6144 - 57,
                 prev_lsn: 7,
                 prev_crc: 7,
-                durable_end: 6144 - 53,
+                durable_end: 6144 - 57,
             },
         )
         .expect("new");
@@ -2617,7 +2676,7 @@ fn wal_op_order() {
                 call("len", &p5),
                 call("sync_all", &p5),
                 call("sync_dir", "wal"),
-                call_ab("write_at", &p5, 971, 53),
+                call_ab("write_at", &p5, 967, 57),
                 call_a("open", &p6, RW),
                 call("len", &p6),
                 call_a("set_len", &p6, S),

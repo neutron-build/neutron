@@ -58,13 +58,23 @@ use crate::meta::{
 
 /// One header place's bytes as read, or the failure of its read (§2.2: "A
 /// place whose read fails holds an invalid copy").
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Block<'a> {
     /// The bytes read: page 0's first 4096 bytes, a replica block or a
     /// slot. Only the record at their start is examined.
     Read(&'a [u8]),
     /// The read failed.
     Unreadable,
+}
+
+/// No byte of the block: a header record holds the file's `wal_key` (I-WAL-KEY).
+impl fmt::Debug for Block<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Block::Read(bytes) => write!(f, "Read({} bytes)", bytes.len()),
+            Block::Unreadable => f.write_str("Unreadable"),
+        }
+    }
 }
 
 /// The five header blocks an open reads (§2.2, §14 step 1).
@@ -190,11 +200,11 @@ impl fmt::Display for OpenCorrupt {
                 f.write_str("page 0 is damaged and the metas are of two files")
             }
             OpenCorrupt::Refused { place, bad } => {
-                write!(
-                    f,
-                    "{place} is intact, but its {} is {}",
-                    bad.field, bad.value
-                )
+                write!(f, "{place} is intact, but its {} is ", bad.field)?;
+                match bad.value {
+                    Some(value) => write!(f, "{value}"),
+                    None => f.write_str("not the file's"),
+                }
             }
             OpenCorrupt::EqualBootIds { parity } => write!(
                 f,
@@ -372,7 +382,7 @@ fn locate(page0: &Block<'_>, replicas: &[Block<'_>; 2]) -> Result<u32, OpenDecis
         return Err(OpenDecision::Corrupt(OpenCorrupt::IdentityConflict));
     }
     if !is_page_size(first.page_size) {
-        let value = u64::from(first.page_size);
+        let value = Some(u64::from(first.page_size));
         let field = "page_size";
         return Err(refused(place, BadField { field, value }));
     }
@@ -429,7 +439,8 @@ fn refuse_later<'a>(
 }
 
 /// The first static field of `id` that is not `of`'s (§2.2 "A valid copy").
-/// The `creation_uuid`s are compared by the caller.
+/// The `creation_uuid`s are compared by the caller, and the `wal_key`s by their
+/// checks, since both records are intact (mutant KEY-CHECK-SKIP, second form).
 fn other_static(id: &Identity, of: &Identity) -> Option<BadField> {
     [
         ("format_version", id.format_version, of.format_version),
@@ -445,7 +456,13 @@ fn other_static(id: &Identity, of: &Identity) -> Option<BadField> {
     .find(|(_, is, want)| is != want)
     .map(|(field, is, _)| BadField {
         field,
-        value: u64::from(is),
+        value: Some(u64::from(is)),
+    })
+    .or_else(|| {
+        (id.key_check != of.key_check).then_some(BadField {
+            field: "key_check",
+            value: None,
+        })
     })
 }
 

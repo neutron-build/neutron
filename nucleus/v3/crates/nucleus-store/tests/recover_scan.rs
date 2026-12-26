@@ -12,7 +12,9 @@ use nucleus_store::recover::scan::{Cause, Pass1, pass1};
 use nucleus_store::recover::truncate::WriterStart;
 use nucleus_store::wal::Op;
 use nucleus_store::wal::append::Resume;
-use recover_support::{Disk, Kept, Kind, Put, Rng, S, Stream, dir, filler, meta0, seg};
+use recover_support::{
+    Disk, FILE, KEY, Kept, Kind, Put, Rng, S, Stream, dir, filler, meta0, reseal, seg,
+};
 
 const NO_LIMIT: u64 = u64::MAX;
 
@@ -193,8 +195,8 @@ fn the_read_cut() {
         ("open", seg(after), 0, after),
         ("read_at", seg(after), 0, after),
         // The header of a record, and its body.
-        ("read_at", seg(after), mid.lsn % S + 52, mid.lsn),
-        ("read_at", seg(after), mid.lsn % S + 53, mid.lsn),
+        ("read_at", seg(after), mid.lsn % S + 56, mid.lsn),
+        ("read_at", seg(after), mid.lsn % S + 57, mid.lsn),
         ("read_at", seg(0), s.puts[hop].lsn % S, s.puts[hop].lsn),
     ] {
         let disk = s.disk.restart();
@@ -301,8 +303,7 @@ fn a_splice_and_its_cut() {
         let at = (s.puts[6].lsn % S) as usize;
         forged.forge(&seg(0), |b| {
             b[at + 20..at + 28].copy_from_slice(&prev_lsn.to_le_bytes());
-            let crc = nucleus_store::crc::crc32c(0, &b[at + 12..at + 100]);
-            b[at + 8..at + 12].copy_from_slice(&crc.to_le_bytes());
+            reseal(&mut b[at..at + 100], &FILE);
         });
         forged
     };
@@ -353,8 +354,7 @@ fn a_marker_past_the_cut() {
     let at = (s.puts[5].lsn % S) as usize;
     disk.forge(&seg(0), |b| {
         b[at + 20..at + 28].copy_from_slice(&cut.lsn.to_le_bytes());
-        let crc = nucleus_store::crc::crc32c(0, &b[at + 12..at + 100]);
-        b[at + 8..at + 12].copy_from_slice(&crc.to_le_bytes());
+        reseal(&mut b[at..at + 100], &FILE);
     });
     let p = pass1(&disk, &m, NO_LIMIT).unwrap();
     assert!(
@@ -375,9 +375,8 @@ fn malformed_records() {
         let r = s.puts[i];
         disk.forge(&seg(0), |b| {
             let at = r.lsn as usize;
-            b[at + 53] = 77; // no op has this tag
-            let crc = nucleus_store::crc::crc32c(0, &b[at + 12..at + 100]);
-            b[at + 8..at + 12].copy_from_slice(&crc.to_le_bytes());
+            b[at + 57] = 77; // no op has this tag
+            reseal(&mut b[at..at + 100], &FILE);
         });
         let p = pass1(&disk, &m, NO_LIMIT).unwrap();
         assert!(matches!(p.causes()[0], Cause::Malformed { lsn, .. } if lsn == r.lsn));
@@ -448,7 +447,7 @@ fn short_segments() {
         }
     }
     // An end: a segment entered by a hop that is not there or holds no header.
-    for len in [None, Some(0), Some(52)] {
+    for len in [None, Some(0), Some(56)] {
         let disk = s.disk.restart();
         match len {
             None => disk.lose(&seg(next)),
@@ -681,19 +680,26 @@ enum End {
     Crc,
     /// Its zeros are missing: old bytes stand there.
     Torn,
+    /// The same in the high bytes of its `lsn`.
+    TornLsn,
     Length,
     OldPlace,
     OldBoot,
 }
 
-const ENDS: [End; 6] = [
+const ENDS: [End; 7] = [
     End::Zeros,
     End::Crc,
     End::Torn,
+    End::TornLsn,
     End::Length,
     End::OldPlace,
     End::OldBoot,
 ];
+
+/// The bytes of a record that [`End::TornLsn`] leaves old: of an `lsn` this small
+/// they are zero.
+const TORN_LSN: std::ops::Range<usize> = 14..20;
 
 /// A WAL whose valid end is behind `n` commits, for reason `end`, with `later`
 /// segments of old bytes above it. The answer is the valid end.
@@ -716,16 +722,15 @@ fn cut_wal(n: u64, end: End, later: u64) -> (Stream, u64) {
             End::Zeros => b[o..].fill(0),
             End::Crc => b[o + 60] ^= 1,
             End::Torn => b[o + 100..o + 148].fill(0x33),
+            End::TornLsn => b[o + TORN_LSN.start..o + TORN_LSN.end].fill(0x33),
             End::Length => b[o + 4..o + 8].copy_from_slice(&5000u32.to_le_bytes()),
             End::OldPlace => {
                 b[o + 12..o + 20].copy_from_slice(&(valid + 5 * S).to_le_bytes());
-                let crc = nucleus_store::crc::crc32c(0, &b[o + 12..o + len]);
-                b[o + 8..o + 12].copy_from_slice(&crc.to_le_bytes());
+                reseal(&mut b[o..o + len], &FILE);
             }
             End::OldBoot => {
-                b[o + 33..o + 37].copy_from_slice(&u32::MAX.to_le_bytes());
-                let crc = nucleus_store::crc::crc32c(0, &b[o + 12..o + len]);
-                b[o + 8..o + 12].copy_from_slice(&crc.to_le_bytes());
+                b[o + 37..o + 41].copy_from_slice(&u32::MAX.to_le_bytes());
+                reseal(&mut b[o..o + len], &FILE);
             }
         }
     });
@@ -905,7 +910,6 @@ fn keep(rng: &mut Rng, turn: u64) -> Kept {
     }
 }
 
-/// Any act fails: the truncation says so and gives no start.
 /// A record torn over old bytes, where it has zeros of its own: the zeros of
 /// the truncation, if just those reach the device, complete it.
 #[test]
@@ -931,6 +935,55 @@ fn zeros_complete_no_torn_record() {
     }
 }
 
+/// A record that is whole and has the magic of its place, but for the high bytes
+/// of its `lsn`, where old bytes stand and it has zeros: the walk takes its magic
+/// for a wrong one, and zeros on those bytes alone would complete it (§14 step 5,
+/// ruling 6 of card A-7d-W1; mutant TRUNC-MAGIC-TRUSTED).
+#[test]
+fn zeros_mend_no_torn_lsn() {
+    let mut rng = Rng(0xA7D);
+    for cut in 0.. {
+        let (s, valid) = cut_wal(2, End::TornLsn, 2);
+        let o = valid % S;
+        // The fixture: a wrong magic by the walk's measure, and those zeros alone
+        // make it a record.
+        let bytes = s.disk.snapshot()[&seg(valid - o)].clone();
+        let own = KEY.marks(valid).magic;
+        assert_eq!(bytes[o as usize..o as usize + 4], own);
+        assert!(
+            nucleus_store::wal::read_frame(&bytes[o as usize..], &KEY)
+                .is_err_and(|e| { e == nucleus_store::wal::FrameError::Magic })
+        );
+        let whole = s.disk.restart();
+        whole.forge(&seg(valid - o), |b| {
+            b[o as usize + TORN_LSN.start..o as usize + TORN_LSN.end].fill(0);
+        });
+        assert!(pass1(&whole, &meta0(), NO_LIMIT).unwrap().end > valid);
+
+        s.disk.die_in(cut);
+        let p = pass1(&s.disk, &meta0(), NO_LIMIT).unwrap();
+        let done = p.whole().unwrap().truncate_for_tests(&s.disk);
+        // Of what is not synced the device keeps those bytes, then any choice of
+        // the header's.
+        let torn = TORN_LSN.fold(0, |bits, i| bits | 1u64 << i);
+        for turn in 0..200 {
+            let bits = match turn {
+                0 => torn,
+                1..100 => torn | rng.next(),
+                _ => rng.next(),
+            };
+            let left = s.disk.cut(|_, _| Kept::Bytes(o, bits));
+            let p = pass1(&left, &meta0(), NO_LIMIT).unwrap();
+            assert_eq!(p.end, valid, "cut {cut}, bytes {bits:#x}");
+            judge(&p, &s.puts, valid);
+        }
+        if done.is_ok() {
+            break;
+        }
+    }
+}
+
+/// Any act fails: the truncation says so and gives no start.
 #[test]
 fn a_failed_act_gives_no_start() {
     for end in [End::Zeros, End::Crc] {
@@ -942,7 +995,8 @@ fn a_failed_act_gives_no_start() {
             let acts = s.disk.acts();
             if acts.len() <= n {
                 assert!(done.is_ok());
-                assert_eq!(n, if end == End::Zeros { 5 } else { 7 }, "{acts:?}");
+                // The magic goes first, with a sync of its own, after zeros too.
+                assert_eq!(n, 7, "{acts:?}");
                 break;
             }
             assert_eq!(done.unwrap_err().sqlstate(), Sqlstate::IoError);
@@ -978,15 +1032,14 @@ fn a_tail_too_short_for_a_record() {
     for ts in 1..=3 {
         s.commit(1, ts, 256);
     }
-    let r = s.commit(1, 4, 203);
-    // Its length grows by 13 with zeros that belong to it.
+    let r = s.commit(1, 4, 199);
+    // Its length grows by 17 with zeros that belong to it.
     s.disk.forge(&seg(0), |b| {
         let at = r.lsn as usize;
         b[at + 4..at + 8].copy_from_slice(&216u32.to_le_bytes());
-        b[at + 54..at + 58].copy_from_slice(&158u32.to_le_bytes());
-        b[at + 203..at + 216].fill(0);
-        let crc = nucleus_store::crc::crc32c(0, &b[at + 12..at + 216]);
-        b[at + 8..at + 12].copy_from_slice(&crc.to_le_bytes());
+        b[at + 58..at + 62].copy_from_slice(&154u32.to_le_bytes());
+        b[at + 199..at + 216].fill(0);
+        reseal(&mut b[at..at + 216], &FILE);
     });
     let (before, acts) = (s.disk.snapshot(), s.disk.acts());
     let p = pass1(&s.disk, &meta0(), NO_LIMIT).unwrap();

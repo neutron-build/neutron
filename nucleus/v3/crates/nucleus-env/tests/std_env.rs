@@ -87,6 +87,7 @@ std_test!(
 std_test!(std_kind_mismatches, kind_mismatches);
 std_test!(std_io_edges, io_edges);
 std_test!(std_clock_and_rand, clock_and_rand);
+std_test!(std_secrets, secrets);
 
 /// StdEnv-only: the root must exist and be a directory. A missing path
 /// gives `NotFound`; a file gives `InvalidPath` ("root is not a

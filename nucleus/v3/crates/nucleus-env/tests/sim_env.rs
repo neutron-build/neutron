@@ -127,6 +127,11 @@ fn sim_clock_and_rand() {
     conformance(common::clock_and_rand);
 }
 
+#[test]
+fn sim_secrets() {
+    conformance(common::secrets);
+}
+
 // ---- Conformance: A-1b-0's six (the A-1a-F1/F2/F3 fold) ----
 
 #[test]

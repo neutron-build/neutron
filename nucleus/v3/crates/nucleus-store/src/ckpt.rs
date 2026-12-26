@@ -42,6 +42,9 @@
 //!   and the store it returns has meta 1. It removes nothing (mutants
 //!   CREATE-IN-PLACE, CREATE-NAME-EARLY, CREATE-TAKES-OVER, CREATE-DIR-UNSYNCED,
 //!   CREATE-NO-LOCK, CREATE-NO-BOOT).
+//! - **I-WAL-KEY, where the key comes from** (§2.1; card A-7d-W1). A creation
+//!   draws the file's `wal_key` from [`Env::secret`], before it makes a file of
+//!   the store's; never from `Env::rand` (mutant KEY-FROM-RAND).
 //! - **I-ONE-OWNER, the creation's side** (§14.1; card A-7d-B). The page file's
 //!   exclusive lock is taken on the handle that the pool keeps, before a byte is
 //!   written.
@@ -62,6 +65,7 @@ use crate::btree::Directory;
 use crate::buf::{
     H_MIN, Hold, OWN_PINNING_THREADS, Pool, PoolConfig, PoolSizing, STEP2_RESERVE_FRAMES,
 };
+use crate::key::WalKey;
 use crate::map;
 use crate::meta::{
     self, CHECKSUM_CRC32C, FORMAT_VERSION, Identity, Meta, MetaCopy, REPLICA_BLOCK_LEN,
@@ -543,8 +547,9 @@ pub const CREATING_BOOT: u32 = 1;
 /// [`StoreError::Parameter`] (22023) for a page size or a segment size that a
 /// file cannot have, and [`StoreError::BelowMinimum`] for a pool below its
 /// minimum, each before anything is written; [`StoreError::Env`], among them
-/// `AlreadyExists` if there is a page file, and `Locked` (55006) if another
-/// creation, or a first open, runs.
+/// `AlreadyExists` if there is a page file, `Locked` (55006) if another
+/// creation, or a first open, runs, and the failure of the generator for secrets,
+/// before a file of the store is made.
 pub fn create<E: Env, P: Primitives>(
     env: &E,
     opts: &CreateOptions,
@@ -557,7 +562,7 @@ pub fn create<E: Env, P: Primitives>(
     create_with(env, opts, lowered)
 }
 
-/// [`create`] with §12.1's floor of 212 for a segment, the map fanout `fanout`,
+/// [`create`] with §12.1's floor of 228 for a segment, the map fanout `fanout`,
 /// and, if given, a page size that page 0 gets behind the parameters' check
 /// (`test-hooks` only).
 ///
@@ -616,12 +621,15 @@ fn create_with<E: Env, P: Primitives>(
             path: PAGE_FILE.into(),
         }));
     }
+    let wal_key = draw_key(env)?;
     let (file, identity) = own_page_file(env, |creation_uuid| Identity {
         format_version: FORMAT_VERSION,
         page_size: lowered.forged_page_size.unwrap_or(opts.page_size),
         checksum_alg: CHECKSUM_CRC32C,
         wal_seg_size: opts.wal_seg_size,
         creation_uuid,
+        key_check: wal_key.check(),
+        wal_key,
     })?;
     file.lock_exclusive()?;
     let file = Arc::new(file);
@@ -688,6 +696,22 @@ pub(crate) fn creation_lock<E: Env>(env: &E) -> Result<E::File, StoreError> {
     }?;
     file.lock_exclusive()?;
     Ok(file)
+}
+
+/// A new file's `wal_key` (§2.1 "Where it comes from"). 16 zero bytes are what a
+/// generator gives that does not work, so they are its failure.
+fn draw_key<E: Env>(env: &E) -> Result<WalKey, StoreError> {
+    let mut bytes = [0; WalKey::LEN];
+    env.secret(&mut bytes)?;
+    if bytes == [0; WalKey::LEN] {
+        return Err(StoreError::Env(EnvError::Io {
+            op: "secret",
+            path: String::new(),
+            kind: std::io::ErrorKind::InvalidData,
+            detail: "the generator for secrets gave zeros alone".into(),
+        }));
+    }
+    Ok(WalKey::new(bytes))
 }
 
 /// How many names a creation tries. Only an `Env` whose random values repeat

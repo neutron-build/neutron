@@ -107,7 +107,7 @@ fn creation_refuses() {
         ),
         (
             CreateOptions {
-                wal_seg_size: 212,
+                wal_seg_size: 228,
                 ..real
             },
             Sqlstate::InvalidParameterValue,
@@ -146,7 +146,7 @@ fn creation_refuses() {
     judge::commits(&files, &meta).unwrap();
     // §12.1's floor holds under the lowered one.
     let small = CreateOptions {
-        wal_seg_size: 211,
+        wal_seg_size: 227,
         ..OPTIONS
     };
     let env = LogEnv::new(None);

@@ -241,7 +241,7 @@ fn timed(dir: &Path, seg: u32, mib: u32) -> (Real, Duration) {
         callers: 1,
         recovery_bytes: 64 << 20,
         table_bytes: 1 << 20,
-        wal_buffer: u64::from(seg / 4 + 53),
+        wal_buffer: u64::from(seg / 4 + 57),
     };
     let t = Instant::now();
     let s = open(&env, &opts, |c| Arc::new(move || Ok(c))).unwrap();

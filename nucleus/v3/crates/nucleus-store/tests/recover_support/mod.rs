@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use nucleus_env::{Env, EnvError, File, OpenMode};
+use nucleus_store::key::WalKey;
 use nucleus_store::meta::{CHECKSUM_CRC32C, FORMAT_VERSION, Identity, Meta, Ref};
 use nucleus_store::wal::append::{Appender, Resume};
 use nucleus_store::wal::segment::{WalDir, segment_path};
@@ -30,7 +31,11 @@ pub const FILE: Identity = Identity {
     checksum_alg: CHECKSUM_CRC32C,
     wal_seg_size: S as u32,
     creation_uuid: [7; 16],
+    key_check: KEY.check(),
+    wal_key: KEY,
 };
+/// Its `wal_key`.
+pub const KEY: WalKey = WalKey::new([0x5E; 16]);
 
 pub fn dir() -> WalDir {
     WalDir::of(&FILE)
@@ -83,6 +88,8 @@ pub enum Kept {
     Yes,
     /// Of a write, the 16-byte pieces whose bit is set, by turns.
     Pieces(u64),
+    /// Of a write, the bytes from this offset on whose bit is set, one bit each.
+    Bytes(u64, u64),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -215,8 +222,12 @@ impl Disk {
         for (i, change) in std::mem::take(&mut l.loose).iter().enumerate() {
             match keep(i, change) {
                 Kept::No => {}
-                Kept::Yes => l.persist(change, u64::MAX),
-                Kept::Pieces(bits) => l.persist(change, bits),
+                Kept::Yes => l.persist(change, |_| true),
+                Kept::Pieces(bits) => l.persist(change, |at| bits >> ((at / 16) % 64) & 1 == 1),
+                Kept::Bytes(from, bits) => l.persist(change, |at| {
+                    let i = (at as u64).checked_sub(from).filter(|i| *i < 64);
+                    i.is_some_and(|i| bits >> i & 1 == 1)
+                }),
             }
         }
         for (seen, held) in &mut l.files {
@@ -261,14 +272,14 @@ impl Disk {
 }
 
 impl Inner {
-    fn persist(&mut self, change: &Loose, bits: u64) {
+    fn persist(&mut self, change: &Loose, keeps: impl Fn(usize) -> bool) {
         match change {
             Loose::Write(id, off, bytes) => {
                 let held = &mut self.files[*id].1;
                 let off = *off as usize;
                 for (i, b) in bytes.iter().enumerate() {
                     let at = off + i;
-                    if bits >> ((at / 16) % 64) & 1 == 1 {
+                    if keeps(at) {
                         if held.len() <= at {
                             held.resize(at + 1, 0);
                         }
@@ -302,7 +313,7 @@ impl Inner {
                 }
             };
             match (covered, ok) {
-                (true, true) => self.persist(&change, u64::MAX),
+                (true, true) => self.persist(&change, |_| true),
                 (true, false) => {}
                 (false, _) => self.loose.push(change),
             }
@@ -381,6 +392,11 @@ impl Env for Disk {
 
     fn rand(&self) -> u64 {
         4
+    }
+
+    /// No recovery asks for a secret (S-STORE §2.1).
+    fn secret(&self, _: &mut [u8]) -> Result<(), EnvError> {
+        panic!("a recovery asked for a secret")
     }
 }
 
@@ -545,7 +561,7 @@ impl Stream {
         if let Some((lsn, crc)) = done.segment_end {
             self.puts.push(Put {
                 lsn,
-                end: lsn + 53,
+                end: lsn + 57,
                 crc,
                 next: lsn - lsn % S + S,
                 boot,
@@ -595,11 +611,21 @@ impl Stream {
     }
 }
 
+/// Gives `record`, changed by hand, the marks of its `lsn` field and the CRC that
+/// belongs to its bytes (§12.2), in the WAL of the file `of`.
+pub fn reseal(record: &mut [u8], of: &Identity) {
+    let lsn = u64::from_le_bytes(record[12..20].try_into().unwrap());
+    let marks = of.wal_key.marks(lsn);
+    record[..4].copy_from_slice(&marks.magic);
+    let crc = nucleus_store::crc::crc32c(0, &record[12..]) ^ marks.pad;
+    record[8..12].copy_from_slice(&crc.to_le_bytes());
+}
+
 static BYTES: [u8; 512] = [0xa5; 512];
 
-/// A `Ddl` op that makes a `Commit` of `len` bytes: 53 and 5 are the headers'.
+/// A `Ddl` op that makes a `Commit` of `len` bytes: 57 and 5 are the headers'.
 pub fn filler(len: usize, _ts: u64) -> Op<'static> {
     Op::Ddl {
-        bytes: &BYTES[..len - 58],
+        bytes: &BYTES[..len - 62],
     }
 }

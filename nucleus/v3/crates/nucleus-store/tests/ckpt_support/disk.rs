@@ -371,6 +371,10 @@ impl Env for LogEnv {
     fn rand(&self) -> u64 {
         self.inner.rand()
     }
+
+    fn secret(&self, buf: &mut [u8]) -> Result<(), EnvError> {
+        self.inner.secret(buf)
+    }
 }
 
 impl LogFile {

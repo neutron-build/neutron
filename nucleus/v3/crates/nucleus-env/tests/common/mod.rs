@@ -1297,3 +1297,37 @@ pub fn clock_and_rand<E: Env>(env: &E) -> Result<(), String> {
     }
     Ok(())
 }
+
+/// **E-SECRET.** Every byte asked for is filled, at any length; no two draws
+/// agree, and none gives a value of `rand`'s.
+pub fn secrets<E: Env>(env: &E) -> Result<(), String> {
+    let mut seen = Vec::new();
+    for _ in 0..64 {
+        seen.push(env.rand());
+    }
+    for _ in 0..64 {
+        let mut buf = [0u8; 16];
+        env.secret(&mut buf).map_err(|e| format!("secret: {e:?}"))?;
+        let n = u128::from_le_bytes(buf);
+        seen.extend([n as u64, (n >> 64) as u64]);
+    }
+    let drawn = seen.len();
+    seen.sort_unstable();
+    seen.dedup();
+    if seen.len() != drawn {
+        return Err(format!("{} of {drawn} values repeat", drawn - seen.len()));
+    }
+    for len in [0usize, 1, 7, 9, 100] {
+        // A byte that is zero in each of 32 draws was not filled.
+        let mut any = vec![0u8; len];
+        for _ in 0..32 {
+            let mut buf = vec![0u8; len];
+            env.secret(&mut buf).map_err(|e| format!("secret: {e:?}"))?;
+            any.iter_mut().zip(buf).for_each(|(a, b)| *a |= b);
+        }
+        if any.contains(&0) {
+            return Err(format!("a byte of {len} is never filled"));
+        }
+    }
+    Ok(())
+}

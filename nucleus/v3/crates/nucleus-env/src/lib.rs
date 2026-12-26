@@ -132,6 +132,10 @@
 //!   platform time (§3.2's rule that no engine code touches the
 //!   platform's filesystem or time APIs directly; only `std_env.rs`
 //!   may name them, and that rule's lint is not this card's).
+//! - **E-SECRET** (S-STORE §2.1 "Where it comes from") — `secret` gives
+//!   bytes of the platform's generator for secrets, or an error; never a
+//!   weaker value, and never one of `rand`'s. MemEnv and SimEnv, which
+//!   hold no secret, draw from a seeded stream beside `rand`'s.
 #![deny(clippy::indexing_slicing)]
 
 mod env;

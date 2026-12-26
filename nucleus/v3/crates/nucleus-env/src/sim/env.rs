@@ -30,7 +30,7 @@
 //!   the final clock from `now`, nothing from `sleep` and `wake` — and
 //!   never parks (S-LIVE; Work 10).
 //! - **Yield then step** (E4 card 1.2, kept). Every `Env` and `File`
-//!   method except `now`, `rand`, [`SimFile::accepted`] and `Drop`
+//!   method except `now`, `rand`, `secret`, [`SimFile::accepted`] and `Drop`
 //!   first calls `yield_baton_at(task, "env:<method>")`, where the
 //!   armed crash may fire — so **a crashed operation never executes**
 //!   (`env_calls_yield_and_crash`) — then acquires the world with
@@ -122,6 +122,7 @@
 //!   `TAG` constants, so adding or removing a stream never perturbs
 //!   the others (rng.rs's rule): the schedule per life
 //!   (`TAG_SCHED + life`), `rand` per life (`TAG_RAND + life`),
+//!   `secret` per life (`TAG_SECRET + life`),
 //!   F-CRASH once across lives (`TAG_CRASH`), media once across
 //!   lives (`TAG_MEDIA`), failed syncs once across lives
 //!   (`TAG_SYNC`). The same seed and body give the same
@@ -176,6 +177,7 @@ const TAG_RAND: u64 = 0x00A1_7B02;
 const TAG_CRASH: u64 = 0x00A1_7B03;
 const TAG_MEDIA: u64 = 0x00A1_7B04;
 const TAG_SYNC: u64 = 0x00A1_7B05;
+const TAG_SECRET: u64 = 0x00A1_7B06;
 
 // The calling task, recorded by `run_life` in each task thread
 // before the body runs (S-ENV "Tasks"). Thread-locals are not
@@ -423,6 +425,8 @@ struct SimWorld {
     empty: SimDisk,
     clock_ns: u64,
     rand: Rng,
+    /// The per-life stream behind `secret`.
+    secret: Rng,
     locks: LockTable,
     /// Every `Halted` the layer raised in this life, in order
     /// (A-1b-F1 (f)); `run_life` moves it into [`LifeOutcome::halts`].
@@ -822,6 +826,7 @@ impl Sim {
             empty: SimDisk::default(),
             clock_ns: self.clock_ns,
             rand: Rng::new(rng::derive(self.seed, TAG_RAND.wrapping_add(life))),
+            secret: Rng::new(rng::derive(self.seed, TAG_SECRET.wrapping_add(life))),
             locks: LockTable::default(),
             halts: Vec::new(),
             syncs: 0,
@@ -1259,6 +1264,24 @@ impl Env for SimEnv {
                 0
             }
         }
+    }
+
+    /// Like `rand` a gated step and no yield point, so a draw moves no
+    /// schedule; unlike `rand` it can say that the world refused it.
+    fn secret(&self, buf: &mut [u8]) -> Result<(), EnvError> {
+        life_ended(&self.ended)?;
+        let task = current_task(&self.sched)?;
+        let mut guard = self
+            .sched
+            .acquire(task, "env:secret")
+            .map_err(|f| fail(&self.sched, f))?;
+        for chunk in buf.chunks_mut(8) {
+            let word = guard.secret.next_u64().to_le_bytes();
+            for (to, from) in chunk.iter_mut().zip(word) {
+                *to = from;
+            }
+        }
+        Ok(())
     }
 }
 

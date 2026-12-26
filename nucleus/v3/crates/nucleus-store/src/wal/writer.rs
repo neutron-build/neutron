@@ -44,6 +44,12 @@
 //!   final when its reservation ends, so the head the next one reads is
 //!   final too, and no batch waits on another's I/O (mutant
 //!   SEAL-STALE-HEAD).
+//! - **No stamp claims too much** (§12.2 "The durable stamp"; I-WAL-WITNESS). A
+//!   record's stamp names the `durable_end` that its admission read under `queue`,
+//!   before the reservation that seals it. `durable_end` only grows, and never
+//!   passes the append position, so the claim was true, and lies at or below the
+//!   record. A hop's `SegmentEnd` makes the same claim (mutants
+//!   STAMP-ABOVE-DURABLE, STAMP-HOP-UNSTAMPED).
 //! - **I-WAL-TS-ORDER** (§12.4). A `Commit` or a `CommitMarker` draws its ts
 //!   and its position in one hold of `order`, and a ts not above the last
 //!   one is refused; [`Writer::append_commit`] is the only way to append
@@ -118,7 +124,7 @@
 //!
 //! An append encodes the record and takes the CRC of its payload before it
 //! enters any section; inside `section` it does one placement, one or two
-//! 41-byte CRCs and as many O(log len) combines. A commit alone costs one
+//! 45-byte CRCs, and as many O(log len) combines and keyed hashes. A commit alone costs one
 //! `write_at` and one `sync_data`. One condition variable wakes every
 //! waiter at each move. Memory: `w_buf` bounds the records' bytes, each
 //! flight and each member of the open-chunk set adds a small constant, and
@@ -408,7 +414,7 @@ where
     ///
     /// `Invalid` unless `seg_size` is a `wal_seg_size` (§12.1),
     /// `at.durable_end ≤ at.append_pos`, the append position leaves a tail
-    /// of at least 53 bytes (§12.2), and `w_buf` holds one record of the
+    /// of at least 57 bytes (§12.2), and `w_buf` holds one record of the
     /// largest size and its hop's `SegmentEnd`: under a smaller buffer that
     /// record could never be admitted.
     pub fn new(
@@ -527,7 +533,7 @@ where
         }
         let bytes = self.encode(rec)?;
         let charge = self.admit(&bytes)?;
-        let done = self.reserve(bytes, None, SetEntry::Chunk(rec.txn.n))?;
+        let done = self.reserve(bytes, charge.durable, None, SetEntry::Chunk(rec.txn.n))?;
         charge.settle(&done);
         Ok(done)
     }
@@ -570,7 +576,7 @@ where
                     *ts_hi
                 )));
             }
-            let done = self.reserve(bytes, Some(ts), set)?;
+            let done = self.reserve(bytes, charge.durable, Some(ts), set)?;
             *ts_hi = ts;
             (done, ts)
         };
@@ -600,7 +606,7 @@ where
         }
         let bytes = self.encode(rec)?;
         let charge = self.admit(&bytes)?;
-        let done = self.reserve(bytes, None, SetEntry::None)?;
+        let done = self.reserve(bytes, charge.durable, None, SetEntry::None)?;
         charge.settle(&done);
         Ok(done)
     }
@@ -637,6 +643,7 @@ where
                     return Ok(Charge {
                         writer: self,
                         left: need,
+                        durable: q.durable,
                     });
                 }
                 q.epoch
@@ -660,10 +667,12 @@ where
     }
 
     /// The reservation: one entry to the append critical section, which
-    /// takes no lock, does no I/O and waits for nothing (§12.4).
+    /// takes no lock, does no I/O and waits for nothing (§12.4). `durable` is the
+    /// `durable_end` that the admission read, for the stamps.
     fn reserve(
         &self,
         rec: Unsealed,
+        durable: u64,
         ts: Option<u64>,
         set: SetEntry,
     ) -> Result<Appended, StoreError> {
@@ -692,13 +701,14 @@ where
         let first = s.pos;
         let mut writes = Vec::with_capacity(2);
         let mut segment_end = None;
+        let key = self.dir.key();
         if let Some(q) = placed.segment_end {
-            let sealed = self.segment_end.clone().seal(s.chain(q));
+            let sealed = self.segment_end.clone().seal(s.chain(q, durable), key);
             s.head = (q, sealed.crc());
             segment_end = Some(s.head);
             writes.push((q, sealed.into_bytes()));
         }
-        let chain = s.chain(placed.lsn);
+        let chain = s.chain(placed.lsn, durable);
         let prev = s.head;
         if let SetEntry::Chunk(n) = set {
             s.open.entry(n).or_insert(Member {
@@ -717,8 +727,8 @@ where
             });
         }
         let sealed = match ts {
-            Some(ts) => rec.seal_at(chain, ts),
-            None => rec.seal(chain),
+            Some(ts) => rec.seal_at(chain, key, ts),
+            None => rec.seal(chain, key),
         };
         let crc = sealed.crc();
         s.head = (placed.lsn, crc);
@@ -1151,12 +1161,14 @@ impl Section {
         }
     }
 
-    /// The chain fields of a record reserved at `lsn` now.
-    fn chain(&self, lsn: u64) -> Chain {
+    /// The chain fields of a record reserved at `lsn` now, and the `durable_end`
+    /// that it is stamped with.
+    fn chain(&self, lsn: u64, durable_end: u64) -> Chain {
         Chain {
             lsn,
             prev_lsn: self.head.0,
             prev_crc: self.head.1,
+            durable_end,
         }
     }
 }
@@ -1173,6 +1185,8 @@ where
     writer: &'w Writer<D, P>,
     /// How much of it no flight holds.
     left: u64,
+    /// `durable_end` at the admission.
+    durable: u64,
 }
 
 impl<D, P: Primitives> Charge<'_, D, P>

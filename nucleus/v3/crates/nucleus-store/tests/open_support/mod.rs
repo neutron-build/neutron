@@ -42,7 +42,7 @@ pub fn options(seg: u32) -> OpenOptions {
         callers: 1,
         recovery_bytes: 1 << 20,
         table_bytes: 1 << 20,
-        wal_buffer: u64::from(seg / 4 + 53).max(4096),
+        wal_buffer: u64::from(seg / 4 + 57).max(4096),
     }
 }
 
@@ -713,7 +713,7 @@ pub fn draw(shape: Shape, mut trees: Vec<u64>, rng: &mut Rng, n: u64) -> Vec<Act
         acts.push(Act::Make(id));
         trees.push(id);
     }
-    let room = (shape.seg / 4) as usize - 53;
+    let room = (shape.seg / 4) as usize - 57;
     let mut len = 32;
     let mut keys = BTreeSet::new();
     for i in 0..1 + rng.below(shape.writes) {

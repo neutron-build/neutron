@@ -623,6 +623,6 @@ fn a_valid_end_near_the_end_of_a_segment() {
         left.first(),
         left.last()
     );
-    assert!(left.contains(&53) && left.contains(&0) && !(1..53).any(|d| left.contains(&d)));
-    assert!((54..100).all(|d| left.contains(&d)), "{left:?}");
+    assert!(left.contains(&57) && left.contains(&0) && !(1..57).any(|d| left.contains(&d)));
+    assert!((58..100).all(|d| left.contains(&d)), "{left:?}");
 }

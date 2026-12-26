@@ -19,13 +19,14 @@ use nucleus_store::btree::{BTree, ROOT_ENTRY_BYTES, ROOT_TABLE_BYTES};
 use nucleus_store::buf::Previous;
 use nucleus_store::ckpt::PAGE_FILE;
 use nucleus_store::entry::{Tag, encode_value, entry_key};
+use nucleus_store::meta::Identity;
 use nucleus_store::poison::Sqlstate;
 use nucleus_store::recover::open::OpenOptions;
 use nucleus_store::wal::segment::{WalDir, segment_path};
 use nucleus_store::wal::writer::CommitMode;
 use nucleus_store::wal::{Body, Op};
 use open_support::{Act, Past, Session, Shape, disk_of, new_store, options};
-use recover_support::{Disk, Kept};
+use recover_support::{Disk, Kept, reseal};
 
 const SHAPE: Shape = Shape {
     seg: 4096,
@@ -37,6 +38,14 @@ const ON: Option<CommitMode> = Some(CommitMode::On);
 
 fn open(disk: &Disk, past: &Past) -> Result<Session<Disk>, StoreError> {
     Session::open(&Arc::new(disk.clone()), SHAPE, &options(SHAPE.seg), past)
+}
+
+/// Whether a record of the file `of` starts at `at` of the segment `seg`, whose
+/// bytes are `wal`: its `lsn` is the place, and its magic that of the place.
+fn starts(wal: &[u8], at: usize, seg: u64, of: &Identity) -> bool {
+    let lsn = seg + at as u64;
+    wal.get(at..at + 4) == Some(&of.wal_key.marks(lsn).magic[..])
+        && wal.get(at + 12..at + 20) == Some(&lsn.to_le_bytes()[..])
 }
 
 fn put(tree: u64, key: u8, value: u8) -> Act {
@@ -135,8 +144,8 @@ fn rewrite(file: &mut [u8], from: Vec<u8>, to: Vec<u8>) {
             };
             page[at..at + to.len()].copy_from_slice(&to);
             if page.starts_with(b"NUCMETA\0") {
-                let crc = nucleus_store::crc::crc32c(0, &page[..163]);
-                page[163..167].copy_from_slice(&crc.to_le_bytes());
+                let crc = nucleus_store::crc::crc32c(0, &page[..171]);
+                page[171..175].copy_from_slice(&crc.to_le_bytes());
                 metas += 1;
                 continue;
             }
@@ -214,7 +223,7 @@ fn options_and_memory() {
     for (o, code, what) in [
         (
             OpenOptions {
-                wal_buffer: 1024 + 52,
+                wal_buffer: 1024 + 56,
                 ..base
             },
             "22023",
@@ -257,7 +266,7 @@ fn options_and_memory() {
         refused(&disk, with(o), code, what);
     }
     let least = OpenOptions {
-        wal_buffer: 1024 + 53,
+        wal_buffer: 1024 + 57,
         table_bytes,
         ..base
     };
@@ -383,20 +392,19 @@ fn a_tail_too_short_for_a_record() {
         s.raw(n, Body::Commit { commit_ts: 1, ops }).unwrap();
     };
     for n in 1..=3 {
-        ddl(n, &[5; 198]);
+        ddl(n, &[5; 194]);
     }
-    ddl(4, &[5; 145]);
+    ddl(4, &[5; 137]);
     let (m, past) = (s.store.report.meta.identity, s.past());
     drop((s, env));
     let disk = disk.restart();
     disk.forge(&segment_path(WalDir::of(&m), 0), |b| {
         let at = 768;
-        assert_eq!(b[at + 4..at + 8], 203u32.to_le_bytes());
+        assert_eq!(b[at + 4..at + 8], 199u32.to_le_bytes());
         b[at + 4..at + 8].copy_from_slice(&216u32.to_le_bytes());
-        b[at + 54..at + 58].copy_from_slice(&158u32.to_le_bytes());
-        b[at + 203..at + 216].fill(0);
-        let crc = nucleus_store::crc::crc32c(0, &b[at + 12..at + 216]);
-        b[at + 8..at + 12].copy_from_slice(&crc.to_le_bytes());
+        b[at + 58..at + 62].copy_from_slice(&154u32.to_le_bytes());
+        b[at + 199..at + 216].fill(0);
+        reseal(&mut b[at..at + 216], &m);
     });
     let env = Arc::new(disk.clone());
     let r = Session::open(&env, shape, &options(1024), &past);
@@ -414,12 +422,12 @@ fn a_record_of_an_older_boot() {
     });
     let whole = open(&disk.restart(), &past).unwrap().store.report;
     let id = whole.meta.identity;
-    // The last record ends at the valid end; its first bytes are found by its LSN.
+    // The last record ends at the valid end; its first bytes are found by its marks.
     let seg = (whole.valid_end - 1) / 4096 * 4096;
     let path = segment_path(WalDir::of(&id), seg);
     let bytes = disk.snapshot()[&path].clone();
     let end = (whole.valid_end - seg) as usize;
-    let at = (0..end).rev().find(|i| &bytes[*i..*i + 4] == b"NWAL");
+    let at = (0..end).rev().find(|i| starts(&bytes, *i, seg, &id));
     let at = at.unwrap();
     disk.forge(&path, |b| b[at + 60] ^= 1);
     // An open gives it up, and closes without a commit of its own.
@@ -526,6 +534,9 @@ impl Env for Turning {
     fn rand(&self) -> u64 {
         self.disk.rand()
     }
+    fn secret(&self, buf: &mut [u8]) -> Result<(), EnvError> {
+        self.disk.secret(buf)
+    }
 }
 
 impl File for TurningFile {
@@ -590,7 +601,7 @@ fn a_second_pass_that_ends_elsewhere() {
     loop {
         let at = *lsns.last().unwrap();
         let len = u32::from_le_bytes(wal[at + 4..at + 8].try_into().unwrap());
-        if &wal[at..at + 4] != b"NWAL" || at + len as usize + 53 > 4096 {
+        if !starts(wal, at, seg, &m.identity) || at + len as usize + 57 > 4096 {
             break;
         }
         lsns.push(at + len as usize);
@@ -628,16 +639,19 @@ fn a_second_pass_that_ends_elsewhere() {
     // It ends at the same place, after another record: the last one, whole, says
     // something else than in pass 1.
     let end = open(&disk.restart(), &past).unwrap().store.report.valid_end;
-    let last_path = segment_path(WalDir::of(&m.identity), (end - 1) / 4096 * 4096);
+    let last_seg = (end - 1) / 4096 * 4096;
+    let last_path = segment_path(WalDir::of(&m.identity), last_seg);
     let end = ((end - 1) % 4096 + 1) as usize;
     let d = disk.restart();
     let turn = move |d: &Disk| {
         d.forge(&last_path, |b| {
-            let at = (0..end).rev().find(|i| &b[*i..*i + 4] == b"NWAL").unwrap();
+            let at = (0..end)
+                .rev()
+                .find(|i| starts(b, *i, last_seg, &m.identity))
+                .unwrap();
             // The last byte says that no before-image follows.
             b[end - 2] ^= 1;
-            let crc = nucleus_store::crc::crc32c(0, &b[at + 12..end]);
-            b[at + 8..at + 12].copy_from_slice(&crc.to_le_bytes());
+            reseal(&mut b[at..end], &m.identity);
         });
     };
     let (_, e) = attempt(&d, Box::new(turn));
