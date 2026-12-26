@@ -60,7 +60,8 @@
 //! `copy_predicate_two_images` (the predicate below `e − 1`; SP01);
 //! `full_level_two_root` (a level-2 MapInner with all its children walked;
 //! SW01). A-3c-C-C-F2 is the step budget, `m4_budget` (SS12, SS15 and SS25
-//! fail where they hung).
+//! fail where they hung). A-7b-F1-F1: `keep_decided_under_latch`, the order in
+//! which E6 decides whether it keeps the old home.
 //!
 //! A-3c-C-E-F1 (card A-3c-C-G): the map phase's contention-only orders that
 //! only a new test-only pause point places (verdict A-3c-C-E §9). Each point
@@ -2304,6 +2305,77 @@ fn e6_after_map_built_case() -> Result<(), String> {
     }
     if pool.poison().class().is_some() {
         return Err("the store is poisoned".into());
+    }
+    Ok(())
+}
+
+/// A-7b-F1-F1 (the gate's test, verdict A-7b-F1; S-STORE §4.4 "Kept homes": a
+/// write "decides, in the hold of the MapInner's latch that sets the new ref,
+/// whether to keep the old home"). W's eviction of MapLeaf 0 stands before that
+/// latch; meanwhile C's map phase takes the MapLeaf and M5 sets its image ref;
+/// then W decides, and ends before C goes on. Nobody needs the old home, so it
+/// is free, or already the slot of C's MapInner, which takes the lowest free
+/// one. Kept, it would outlive the checkpoint, and its slot would be lost.
+/// Mutants G-KEEP-LOOKS-EARLY ("not taken" read before the latch) and
+/// KEEPS-AFTER-TAKE.
+#[test]
+fn keep_decided_under_latch() {
+    keep_decided_under_latch_case().unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// `keep_decided_under_latch`'s controller.
+fn keep_decided_under_latch_case() -> Result<(), String> {
+    let (_file, pool) = wb_pool::<StdPrimitives>(min_f(3), 4, 600, 1, H_MIN_TEST)?;
+    let (x, p) = s3_new_page(&pool, 1).map_err(said)?;
+    drop(p);
+    evict_out(&pool, lpid(x)).map_err(said)?;
+    evict_out(&pool, mapleaf(0)).map_err(said)?;
+    let old = pool.latch_leaf_parent(0).map_err(said)?.leaf_ref();
+    s1_flip(&pool).map_err(said)?;
+    pool.step2_data().map_err(said)?;
+    // MapLeaf 0, changed in epoch 2 with no copy: its content for image 1 is
+    // the page at `old`.
+    first_touch(&pool, lpid(x), 2).map_err(said)?;
+    evict_out(&pool, lpid(x)).map_err(said)?;
+    let pz = Pauser::new();
+    pool.set_hook(Some(m4_budget(pz.hook())));
+    pz.pause_at(HookPoint::MapLeafRefLatching, mapleaf(0));
+    pz.pause_at(HookPoint::MapBuilt, mapleaf(0));
+    let (seen, r_w, r_c) = thread::scope(|s| {
+        let w = spawn(s, &pz, "W", || evict_out(&pool, mapleaf(0)).map_err(said));
+        let mut seen = vec![pz.next_event()];
+        let at_latch = arrived(&seen[0], HookPoint::MapLeafRefLatching, mapleaf(0));
+        if !at_latch {
+            pz.release_all();
+        }
+        let c = spawn(s, &pz, "C", || pool.step2_map().map_err(said));
+        if at_latch {
+            seen.push(pz.next_event());
+            if arrived(&seen[1], HookPoint::MapBuilt, mapleaf(0)) {
+                // W ends while C stands after M5.
+                pz.release(HookPoint::MapLeafRefLatching, mapleaf(0));
+                seen.push(pz.next_event());
+            }
+            pz.release_all();
+        }
+        (seen, w.join(), c.join())
+    });
+    pool.set_hook(None);
+    if !matches!(seen[..], [_, _, Event::Done("W")]) {
+        return Err(format!("the events were {seen:?}"));
+    }
+    joined(r_w)??;
+    let root = joined(r_c)??.root;
+    let now = pool.latch_leaf_parent(0).map_err(said)?.leaf_ref();
+    if (old.epoch, now.epoch) != (1, 2) {
+        return Err(format!("the homes are {old:?} and {now:?}"));
+    }
+    let is = pool.slot_use(old.slot).map_err(said)?;
+    if is != SlotUse::Free && root.slot != old.slot {
+        return Err(format!(
+            "slot {}, a home that nobody needs, is {is:?} and lost",
+            old.slot
+        ));
     }
     Ok(())
 }
