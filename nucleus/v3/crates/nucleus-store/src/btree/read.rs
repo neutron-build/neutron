@@ -18,6 +18,8 @@
 //!   `reader_height_bound`, `height_bound_admits_a_tree_of_h_levels`,
 //!   `read_rejects_cell_naming_lpid_zero`, `read_rejects_unmapped_child`
 //!   (the last three from card A-4a-B's rework).
+//!   The root's name comes from [`Root`], anew at each descent, and is read
+//!   again under the root's latch (§6.8 "Root names"; card A-7b-N).
 //! - **R3, coupling and the cold-page restart** (§6.2; §5.3: "A reader that
 //!   needs a non-resident page releases its latches, pins the page and
 //!   re-descends"; §5.4 "A page being loaded is not resident"): an Inner page
@@ -65,6 +67,7 @@ use core::iter;
 
 use nucleus_env::File;
 
+use super::roots::{self, Root, Rooted};
 use super::{EntryPair, Events, fire, lpid};
 use crate::buf::{Hold, PageKey, Pin, PinOutcome, Pool, SharedGuard};
 use crate::page::{Body, PageKind};
@@ -96,11 +99,33 @@ pub(super) fn pin<'p, H: File, P: Primitives>(
 ) -> Result<Pin<'p, H, P>, StoreError> {
     match pool.pin_page(key, &Hold::nothing())? {
         PinOutcome::Pinned(p) => Ok(p),
-        PinOutcome::Unmapped => Err(StoreError::Corrupt(format!(
-            "the tree's {named} {key:?} is unmapped: a pin that finds a referenced LPID \
-             unmapped has found damage (S-STORE §5.4, §9.2)"
-        ))),
+        PinOutcome::Unmapped => Err(unmapped(key, named)),
     }
+}
+
+/// [`pin`] of a page of the tree whose root's name `root` gave the LPID `x`:
+/// a drop may have freed the page meanwhile, so one that is unmapped is damage
+/// only if the name still holds (§6.8 "Root names"; card A-7b-N). `None` if it
+/// does not: the next descent finds the tree gone.
+fn pin_named<'p, H: File, P: Primitives>(
+    pool: &'p Pool<H, P>,
+    key: PageKey,
+    named: &str,
+    (root, x): (Root<'_, P>, u64),
+) -> Result<Option<Pin<'p, H, P>>, StoreError> {
+    match pool.pin_page(key, &Hold::nothing())? {
+        PinOutcome::Pinned(p) => Ok(Some(p)),
+        PinOutcome::Unmapped if !root.still(x) => Ok(None),
+        PinOutcome::Unmapped => Err(unmapped(key, named)),
+    }
+}
+
+/// The damage a pin found: `key`, which the tree references, is unmapped.
+fn unmapped(key: PageKey, named: &str) -> StoreError {
+    StoreError::Corrupt(format!(
+        "the tree's {named} {key:?} is unmapped: a pin that finds a referenced LPID unmapped has \
+         found damage (S-STORE §5.4, §9.2)"
+    ))
 }
 
 /// A page-parsing error, named by the page it was found in (PLAN-v3 §6.1:
@@ -150,13 +175,13 @@ impl Bound {
 /// handle made the entry check).
 pub(super) fn get<H: File, P: Primitives>(
     pool: &Pool<H, P>,
-    root: u64,
+    root: Root<'_, P>,
     key: &[u8],
     events: Events<'_>,
-) -> Result<Option<Vec<u8>>, StoreError> {
+) -> Result<Rooted<Option<Vec<u8>>>, StoreError> {
     // R4 for `get`: the exact key, or none; the bound is not used.
     match once(pool, root, key, events, None) {
-        Ok(found) => Ok(found.map(|(_, value)| value)),
+        Ok(found) => Ok(found.map(|entry| entry.map(|(_, value)| value))),
         Err(e) => Err(read_error(pool, e)),
     }
 }
@@ -165,21 +190,22 @@ pub(super) fn get<H: File, P: Primitives>(
 /// handle made the entry check).
 pub(super) fn seek_ge<H: File, P: Primitives>(
     pool: &Pool<H, P>,
-    root: u64,
+    root: Root<'_, P>,
     from: &[u8],
     events: Events<'_>,
-) -> Result<Option<EntryPair>, StoreError> {
+) -> Result<Rooted<Option<EntryPair>>, StoreError> {
     let mut from = from.to_vec();
     let mut bound = Bound::default();
     loop {
         match once(pool, root, &from, events, Some(&mut bound)) {
-            Ok(Some(entry)) => return Ok(Some(entry)),
+            Ok(Rooted::Gone) => return Ok(Rooted::Gone),
+            Ok(Rooted::Live(Some(entry))) => return Ok(Rooted::Live(Some(entry))),
             // R4: no slot at or after `from` in its leaf: none when the leaf
             // is under no bound, else the next descent starts at the bound.
             // An entry equal to the bound belongs to the right subtree (§6.1),
             // so the bound itself is the new `from`.
-            Ok(None) if !bound.known => return Ok(None),
-            Ok(None) => core::mem::swap(&mut from, &mut bound.key),
+            Ok(Rooted::Live(None)) if !bound.known => return Ok(Rooted::Live(None)),
+            Ok(Rooted::Live(None)) => core::mem::swap(&mut from, &mut bound.key),
             Err(e) => return Err(read_error(pool, e)),
         }
     }
@@ -192,11 +218,11 @@ pub(super) fn seek_ge<H: File, P: Primitives>(
 /// none).
 fn once<H: File, P: Primitives>(
     pool: &Pool<H, P>,
-    root: u64,
+    root: Root<'_, P>,
     key: &[u8],
     events: Events<'_>,
     mut bound: Option<&mut Bound>,
-) -> Result<Option<EntryPair>, StoreError> {
+) -> Result<Rooted<Option<EntryPair>>, StoreError> {
     // The page a restart pinned cold, kept until the next descent has pinned
     // that page again or passed it (§5.4's path term).
     let mut cold: Option<Pin<H, P>> = None;
@@ -207,24 +233,33 @@ fn once<H: File, P: Primitives>(
         if let Some(b) = bound.as_deref_mut() {
             b.start();
         }
+        // The name anew at each descent (§6.8 "Root names").
+        let Some(x) = root.read(events) else {
+            return Ok(Rooted::Gone);
+        };
         let found = {
-            let root_key = lpid::key(pool, root, iter::empty(), || "the tree's root".into())?;
-            let root_pin = pin(pool, root_key, "root")?;
-            match root_pin.latch_shared() {
-                Ok(root_latch) => level(root_latch, pool, key, 1, h_max, bound.as_deref_mut()),
-                Err(e) => Err(e),
+            let root_key = lpid::key(pool, x, iter::empty(), || "the tree's root".into())?;
+            let Some(root_pin) = pin_named(pool, root_key, "root", (root, x))? else {
+                continue;
+            };
+            let root_latch = root_pin.latch_shared()?;
+            // The entry again, before anything of the page is read.
+            if !root.still(x) {
+                continue;
             }
+            roots::sound(&root_latch, root_latch.is_freed(), root_key)?;
+            level(root_latch, pool, key, 1, h_max, bound.as_deref_mut())
         };
         // The descent has ended, and with it every latch and pin of it but the
         // cold page's: that pin goes before any other is taken.
         drop(cold.take());
         match found? {
-            Descent::Leaf(found) => return Ok(found),
+            Descent::Leaf(found) => return Ok(Rooted::Live(found)),
             Descent::Cold(cold_page) => {
                 // R3: every latch and pin of the descent is released, and
                 // nothing is held when the page is read: the event says so.
                 fire!(events, ReaderRestart { cold: cold_page });
-                cold = Some(pin(pool, cold_page, "child")?);
+                cold = pin_named(pool, cold_page, "child", (root, x))?;
             }
         }
     }

@@ -112,6 +112,7 @@ use nucleus_env::File;
 
 use super::op::{Held, Op, Progress, internal};
 use super::pack::{self, Sides};
+use super::roots::{Root, Rooted};
 use super::write::{damaged, descend, mutate, pin_mapleafs};
 use super::{Cascade, Events, GcStep, Marks, PackOutcome, Position, SweepPos, Swept, fire};
 use crate::buf::Pool;
@@ -142,18 +143,18 @@ struct Answer {
 /// operation has ended.
 pub(super) fn step<H: File, P: Primitives>(
     pool: &Pool<H, P>,
-    root: u64,
+    root: Root<'_, P>,
     pos: &mut SweepPos,
     gc: &mut dyn GcStep,
     events: Events<'_>,
-) -> Result<Swept, StoreError> {
+) -> Result<Rooted<Swept>, StoreError> {
     // The entry check (the module's fail-stop table): a step takes no entry,
     // so the poison's check is all of it.
     pool.poison().check()?;
     // "Tree end" with no cascade under way: the sweep is complete, and no
     // gate is taken (card A-4b-B, Work 2).
     if pos.cascade.is_none() && pos.position == Position::From(None) {
-        return Ok(Swept::Done { skips: pos.skips });
+        return Ok(Rooted::Live(Swept::Done { skips: pos.skips }));
     }
     // A cascade runs on an inner page, at level 2 or above (§10.4 step 5:
     // "count levels from the leaves (a leaf is level 1)"; `finish` "runs on
@@ -181,7 +182,7 @@ pub(super) fn step<H: File, P: Primitives>(
     // and the error is answered (§9.2 "A tree too tall for a background step").
     // Only the descent's: an error of the rule's own marks, whatever it is.
     let rule_failed = Cell::new(false);
-    let answer = op.run_skipping(
+    let ended = op.run_skipping(
         events,
         |op, events| match cascade {
             Some(c) => cascade_step(op, events, root, position, c),
@@ -189,17 +190,21 @@ pub(super) fn step<H: File, P: Primitives>(
         },
         |e| matches!(e, StoreError::HeightBound { .. }) && !rule_failed.get(),
     )?;
+    // A sweep of a dropped tree stops, its token as it was (§6.8 "Root names").
+    let Rooted::Live(answer) = ended else {
+        return Ok(Rooted::Gone);
+    };
     let skips = pos.skips.saturating_add(u64::from(answer.skipped));
     *pos = SweepPos {
         position: answer.position,
         cascade: answer.cascade,
         skips,
     };
-    Ok(if answer.done {
+    Ok(Rooted::Live(if answer.done {
         Swept::Done { skips }
     } else {
         Swept::Step
-    })
+    }))
 }
 
 /// The start of every step's attempt (card A-4b's D2 as `delete.rs` writes
@@ -268,7 +273,7 @@ fn fence<H: File, P: Primitives>(
 fn leaf_step<'o, H: File, P: Primitives>(
     op: &mut Op<'o, H, P>,
     events: Events<'_>,
-    root: u64,
+    root: Root<'o, P>,
     position: &Position,
     gc: &mut dyn GcStep,
     rule_failed: &Cell<bool>,
@@ -278,11 +283,8 @@ fn leaf_step<'o, H: File, P: Primitives>(
     // S1: the descent, the whole path (nothing is released on the way), and
     // the fence read from it.
     let key = route_key(position, op.pool.page_size())?;
-    if matches!(
-        descend(op, events, root, &key, None, u32::MAX, h_max)?,
-        Progress::Retry
-    ) {
-        return Ok(Progress::Retry);
+    if let Some(end) = descend(op, events, root, &key, None, u32::MAX, h_max)?.ends() {
+        return Ok(end);
     }
     let h = path_height(op)?;
     let cold_depth = u32::try_from(h)
@@ -315,6 +317,7 @@ fn leaf_step<'o, H: File, P: Primitives>(
         None => None,
         Some(p_at) => match latch_right_after(op, events, p_at, l_at, cold_depth)? {
             Progress::Retry => return Ok(Progress::Retry),
+            Progress::Gone => return Ok(Progress::Gone),
             Progress::Done(r_at) => r_at,
         },
     };
@@ -461,6 +464,7 @@ fn leaf_step<'o, H: File, P: Primitives>(
         },
     )? {
         Progress::Retry => return Ok(Progress::Retry),
+        Progress::Gone => return Ok(Progress::Gone),
         Progress::Done(outcome) => outcome,
     };
     // S6, with `R`: `Step`. A parent-overflow skip is counted (§6.5).
@@ -479,17 +483,14 @@ fn leaf_step<'o, H: File, P: Primitives>(
 fn cascade_step<'o, H: File, P: Primitives>(
     op: &mut Op<'o, H, P>,
     events: Events<'_>,
-    root: u64,
+    root: Root<'o, P>,
     position: &Position,
     cascade: &Cascade,
 ) -> Result<Progress<Answer>, StoreError> {
     let (e, h_max) = begin(op, events)?;
     let key = route_key(position, op.pool.page_size())?;
-    if matches!(
-        descend(op, events, root, &key, None, u32::MAX, h_max)?,
-        Progress::Retry
-    ) {
-        return Ok(Progress::Retry);
+    if let Some(end) = descend(op, events, root, &key, None, u32::MAX, h_max)?.ends() {
+        return Ok(end);
     }
     let h = path_height(op)?;
     let cold_depth = u32::try_from(h)
@@ -631,6 +632,7 @@ fn finish<'o, H: File, P: Primitives>(
     op.path.truncate(2);
     match pack_right(op, events, *e, *cold_depth)? {
         Progress::Retry => Ok(Progress::Retry),
+        Progress::Gone => Ok(Progress::Gone),
         Progress::Done(None | Some(PackOutcome::Full)) => Ok(Progress::Done(descent.end(false))),
         Progress::Done(Some(PackOutcome::Skipped)) => Ok(Progress::Done(descent.end(true))),
         // "If the pack moved cells from `X_r` into `X` (a merge or a
@@ -703,6 +705,7 @@ fn junction<'o, H: File, P: Primitives>(
         .ok_or_else(|| internal("a junction walk from a page at level 1 (S-STORE §10.4)"))?;
     match pack_right(op, events, *e, *cold_depth)? {
         Progress::Retry => Ok(Progress::Retry),
+        Progress::Gone => Ok(Progress::Gone),
         Progress::Done(None | Some(PackOutcome::Full)) => Ok(Progress::Done(descent.end(false))),
         Progress::Done(Some(PackOutcome::Skipped)) => Ok(Progress::Done(descent.end(true))),
         // "If that pack moved cells into `c`, continue the walk from `c`,
@@ -734,6 +737,7 @@ fn pack_right<'o, H: File, P: Primitives>(
 ) -> Result<Progress<Option<PackOutcome>>, StoreError> {
     let r_at = match latch_right_after(op, events, 0, 1, cold_depth)? {
         Progress::Retry => return Ok(Progress::Retry),
+        Progress::Gone => return Ok(Progress::Gone),
         Progress::Done(r_at) => r_at,
     };
     let Some(r_at) = r_at else {
@@ -759,6 +763,7 @@ fn pack_right<'o, H: File, P: Primitives>(
         |_op, _events| Ok(()),
     )? {
         Progress::Retry => Ok(Progress::Retry),
+        Progress::Gone => Ok(Progress::Gone),
         Progress::Done(outcome) => Ok(Progress::Done(Some(outcome))),
     }
 }

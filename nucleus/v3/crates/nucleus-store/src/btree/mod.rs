@@ -442,6 +442,7 @@ mod delete;
 mod dir;
 mod free;
 mod lpid;
+mod named;
 mod op;
 mod pack;
 mod plan;
@@ -451,7 +452,9 @@ mod sweep;
 mod write;
 
 pub use dir::{Created, Directory};
-pub use roots::{ROOT_ENTRY_BYTES, ROOT_TABLE_BYTES, RootName, Tree, TreeKind, TreeState};
+pub use named::LiveTree;
+use roots::Root;
+pub use roots::{ROOT_ENTRY_BYTES, ROOT_TABLE_BYTES, RootName, Rooted, Tree, TreeKind, TreeState};
 
 use core::fmt;
 
@@ -685,7 +688,8 @@ pub enum Swept {
 
 /// A B+tree (S-STORE §6) over a write-back [`Pool`]: every page is read
 /// through the pool (§3.3 checked on every load), and the tree is named by its
-/// root LPID, which is fixed at creation (§6.3).
+/// root LPID, which is fixed at creation (§6.3). A tree of the directory is
+/// reached through [`LiveTree`] instead, since it can be dropped (§6.8).
 ///
 /// `H` is the pool's page file and `P` the pool's sync-layer backend, so the
 /// tree runs under the interleaving harness wherever the pool does (S-STORE
@@ -830,6 +834,13 @@ pub enum TreeEvent {
     RootCollapsed {
         /// The child the root took its cells from, now freed.
         child: u64,
+    },
+    /// An operation read its tree's entry in the root table and is about to pin
+    /// the root it names (card A-7b-N; §6.8 "Root names" (1)). The thread holds
+    /// no latch; a writer holds the gate and what a restart kept.
+    RootRead {
+        /// The root's LPID.
+        root: u64,
     },
     /// CreateTree put the new tree into the root table (card A-7b-B; §6.8):
     /// after its root page was initialised and its directory entry inserted.
@@ -1002,6 +1013,11 @@ impl<'p, H: File, P: Primitives> BTree<'p, H, P> {
         self.root
     }
 
+    /// The root as an operation names it.
+    fn fixed(&self) -> Root<'static, P> {
+        Root::Fixed(self.root)
+    }
+
     /// The entry check of every call (the fail-stop table): on a marked store
     /// every call answers `Stopped`, before anything is touched (§9.2 item 2).
     fn entry(&self) -> Result<(), StoreError> {
@@ -1023,7 +1039,8 @@ impl<'p, H: File, P: Primitives> BTree<'p, H, P> {
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
         let out = self
             .entry()
-            .and_then(|()| read::get(self.pool, self.root, key, self.events()));
+            .and_then(|()| read::get(self.pool, self.fixed(), key, self.events()))
+            .and_then(|found| found.fixed(self.pool));
         match out {
             Ok(found) => Ok(found),
             Err(e) => Err(read::read_error(self.pool, e)),
@@ -1040,7 +1057,8 @@ impl<'p, H: File, P: Primitives> BTree<'p, H, P> {
     pub fn seek_ge(&self, from: &[u8]) -> Result<Option<EntryPair>, StoreError> {
         let out = self
             .entry()
-            .and_then(|()| read::seek_ge(self.pool, self.root, from, self.events()));
+            .and_then(|()| read::seek_ge(self.pool, self.fixed(), from, self.events()))
+            .and_then(|found| found.fixed(self.pool));
         match out {
             Ok(found) => Ok(found),
             Err(e) => Err(read::read_error(self.pool, e)),
@@ -1071,14 +1089,20 @@ impl<'p, H: File, P: Primitives> BTree<'p, H, P> {
     /// [`ValueView::holds_chain`](crate::entry::ValueView::holds_chain)
     /// first; [`StoreError::Stopped`] once a failure was marked.
     pub fn read_chain(&self, value: &[u8]) -> Result<Vec<u8>, StoreError> {
-        self.entry()
+        Self::chain_data(self.pool, value)
+    }
+
+    /// [`BTree::read_chain`], which needs no root.
+    fn chain_data(pool: &Pool<H, P>, value: &[u8]) -> Result<Vec<u8>, StoreError> {
+        pool.poison()
+            .check()
             .and_then(|()| match chain::of(value)? {
-                Some(chain) => chain::data(self.pool, chain),
-                None => Err(self.pool.raise_own(StoreError::Invalid(
+                Some(chain) => chain::data(pool, chain),
+                None => Err(pool.raise_own(StoreError::Invalid(
                     "read_chain: the entry value names no overflow chain".into(),
                 ))),
             })
-            .map_err(|e| read::read_error(self.pool, e))
+            .map_err(|e| read::read_error(pool, e))
     }
 
     /// Put one entry into the tree (card A-4a-C, Work 1; S-STORE §9.1 "one
@@ -1131,13 +1155,14 @@ impl<'p, H: File, P: Primitives> BTree<'p, H, P> {
     pub fn put(&self, key: &[u8], value: &[u8], w: u64, over: Over<'_>) -> Result<Put, StoreError> {
         write::insert(
             self.pool,
-            self.root,
+            self.fixed(),
             (key, value),
             w,
             over,
             false,
             self.events(),
-        )
+        )?
+        .fixed(self.pool)
     }
 
     /// Remove one entry from the tree (card A-4b, Work 7; S-STORE §6.1,
@@ -1181,7 +1206,7 @@ impl<'p, H: File, P: Primitives> BTree<'p, H, P> {
     /// raised before the gate; [`StoreError::Stopped`] once a failure was
     /// marked.
     pub fn delete(&self, key: &[u8]) -> Result<Deleted, StoreError> {
-        delete::delete(self.pool, self.root, key, None, self.events())
+        delete::delete(self.pool, self.fixed(), key, None, self.events())?.fixed(self.pool)
     }
 
     /// [`BTree::delete`] if the entry's value is exactly `was`, as `get`
@@ -1193,7 +1218,7 @@ impl<'p, H: File, P: Primitives> BTree<'p, H, P> {
     ///
     /// As [`BTree::delete`].
     pub fn delete_same(&self, key: &[u8], was: &[u8]) -> Result<Deleted, StoreError> {
-        delete::delete(self.pool, self.root, key, Some(was), self.events())
+        delete::delete(self.pool, self.fixed(), key, Some(was), self.events())?.fixed(self.pool)
     }
 
     /// One step of §10.4's sweep (card A-4b-B, Work 4; S-STORE §10.4 "Per
@@ -1237,7 +1262,7 @@ impl<'p, H: File, P: Primitives> BTree<'p, H, P> {
     /// keeps its resume position, for the caller's job to skip the tree
     /// (card B-3).
     pub fn sweep_step(&self, pos: &mut SweepPos, gc: &mut dyn GcStep) -> Result<Swept, StoreError> {
-        sweep::step(self.pool, self.root, pos, gc, self.events())
+        sweep::step(self.pool, self.fixed(), pos, gc, self.events())?.fixed(self.pool)
     }
 
     /// [`Self::insert`] with W4's safety test reporting every child safe
@@ -1261,15 +1286,16 @@ impl<'p, H: File, P: Primitives> BTree<'p, H, P> {
         value: &[u8],
         w: u64,
     ) -> Result<Inserted, StoreError> {
-        inserted(write::insert(
+        let put = write::insert(
             self.pool,
-            self.root,
+            self.fixed(),
             (key, value),
             w,
             Over::Nothing,
             true,
             self.events(),
-        )?)
+        )?;
+        inserted(put.fixed(self.pool)?)
     }
 
     /// One pack step on the tree, for a test (card A-4b, Work 5; `test-hooks`
@@ -1295,7 +1321,7 @@ impl<'p, H: File, P: Primitives> BTree<'p, H, P> {
     /// which has no right neighbour (§6.5: "`R` immediately right of `L`").
     #[cfg(feature = "test-hooks")]
     pub fn pack_for_tests(&self, key: &[u8], left_depth: u32) -> Result<PackOutcome, StoreError> {
-        pack::for_tests(self.pool, self.root, key, left_depth, self.events())
+        pack::for_tests(self.pool, self.fixed(), key, left_depth, self.events())?.fixed(self.pool)
     }
 
     /// Validate the whole tree and return its shape (card A-4a-B, Work 7; the

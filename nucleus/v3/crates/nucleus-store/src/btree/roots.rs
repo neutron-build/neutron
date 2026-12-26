@@ -10,18 +10,37 @@
 //!   reader retry"): a tree's root and kind never change, so an entry's object
 //!   holds them as plain values and its state in one atomic. A [`Tree`] is a
 //!   handle on that object. Test `directory_model`; mutant
-//!   ROOT-TABLE-GLOBAL-GEN is judged with the root names (card A-7b-N).
+//!   ROOT-TABLE-GLOBAL-GEN, on `a_name_holds_beside_other_trees`.
 //! - **A root-name read stores nothing** (§6.8: "A root-name read performs no
 //!   store to memory common to all trees"): [`Tree::name`] is one atomic load
 //!   of the tree's own object. Taking the handle by id takes the lock of one
 //!   shard, once for a handle and not for each operation.
+//! - **A root name is good for one latch hold** (§6.8 "Root names"; card
+//!   A-7b-N): [`Root::read`] names the root, or the tree is [`Rooted::Gone`];
+//!   the page is pinned and latched; [`Root::still`] reads the entry again
+//!   before anything of the page is read; and what a pin or the page then shows
+//!   is damage only if the entry is unchanged ([`sound`]). A changed entry
+//!   starts at the read again, which finds the tree gone, since an entry never
+//!   comes back to `live`. The reader's and the writers' descents
+//!   (`read.rs`, `write.rs`) and the restart for a cold page (`op.rs`) ask it.
+//!   Tests in `tests/root_names.rs` and `tests/root_race.rs`; mutants
+//!   ROOT-NAME-UNVALIDATED, ROOT-DECODE-BEFORE-VALIDATE,
+//!   ROOT-HEADER-MISMATCH-FATAL, ROOT-PIN-UNMAPPED-FATAL,
+//!   ROOT-PIN-UNMAPPED-SPIN, ROOT-TABLE-GLOBAL-GEN, DROPPING-ADMITTED,
+//!   COLD-CHILD-FATAL, ROOT-DAMAGE-SERVED.
 //! - **The shards' locks are leaf locks** (§6.8: "nothing is acquired under
 //!   it"): no function here takes anything else while it holds one.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use nucleus_env::File;
+
 use super::op::internal;
+use super::read::damaged;
+use super::{Events, fire};
+use crate::buf::{PageKey, Pool};
+use crate::page;
 use crate::store::StoreError;
 use crate::sync::{AtomicU64, Mutex, Primitives, StdPrimitives};
 
@@ -150,6 +169,105 @@ impl<P: Primitives> Clone for Tree<P> {
     }
 }
 
+/// What an operation on a tree named through the root table answers (S-STORE
+/// §6.8 "Root names"; card A-7b-N).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub enum Rooted<T> {
+    /// The tree was `live`: the operation's answer.
+    Live(T),
+    /// The tree is `dropping` or absent. The operation read and changed no
+    /// page of it and marked nothing. It is no error of the store's: a sweep
+    /// and a cleanup delete stop here (C-T6-rehost §7.5), and a caller to
+    /// which no such tree may come, an apply or a replay, makes it XX001.
+    Gone,
+}
+
+impl<T> Rooted<T> {
+    /// The answer on a [`Root::Fixed`], which is never gone.
+    pub(super) fn fixed<H: File, P: Primitives>(self, pool: &Pool<H, P>) -> Result<T, StoreError> {
+        match self {
+            Rooted::Live(answer) => Ok(answer),
+            Rooted::Gone => Err(pool.raise_own(internal("a tree with a fixed root is gone"))),
+        }
+    }
+
+    /// `f` of the answer.
+    pub(super) fn map<U>(self, f: impl FnOnce(T) -> U) -> Rooted<U> {
+        match self {
+            Rooted::Live(answer) => Rooted::Live(f(answer)),
+            Rooted::Gone => Rooted::Gone,
+        }
+    }
+}
+
+/// How an operation names its tree's root (S-STORE §6.8 "Root names"; card
+/// A-7b-N). It is asked anew at each descent, so no root LPID outlives one.
+pub(super) enum Root<'t, P: Primitives> {
+    /// The LPID itself: the directory's root, which no entry names (§6.3), and
+    /// §15's stand-in S5.
+    Fixed(u64),
+    /// A tree's entry, whose state must be `live`.
+    Named(&'t Tree<P>),
+}
+
+impl<P: Primitives> Clone for Root<'_, P> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<P: Primitives> Copy for Root<'_, P> {}
+
+impl<P: Primitives> Root<'_, P> {
+    /// Step (1): the root's LPID, or `None` if the tree is not `live`: one
+    /// read gives the state and the root.
+    fn lpid(self) -> Option<u64> {
+        match self {
+            Root::Fixed(x) => Some(x),
+            Root::Named(tree) => tree
+                .name()
+                .filter(|name| name.state == TreeState::Live)
+                .map(|name| name.root),
+        }
+    }
+
+    /// Step (1) of a descent, which the test hook sees.
+    pub(super) fn read(self, events: Events<'_>) -> Option<u64> {
+        let x = self.lpid()?;
+        if matches!(self, Root::Named(_)) {
+            fire!(events, RootRead { root: x });
+        }
+        Some(x)
+    }
+
+    /// Step (3): whether the entry still says what gave `x`. The root and the
+    /// kind of an entry never change, so its state decides.
+    pub(super) fn still(self, x: u64) -> bool {
+        self.lpid() == Some(x)
+    }
+}
+
+/// The page latched for the root `key`, once the entry was read again under
+/// its latch and is unchanged: a freed page, or one whose header names another
+/// LPID, is damage now and not before (§6.8 "Root names" (2), (3)).
+///
+/// # Errors
+/// [`StoreError::Corrupt`] (XX001), unmarked: the caller's context decides.
+pub(super) fn sound(page: &[u8], freed: bool, key: PageKey) -> Result<(), StoreError> {
+    let id = page::read_header(page).map_err(|e| damaged(key, e))?.id;
+    if freed || PageKey::Lpid(id) != key {
+        return Err(damaged(
+            key,
+            StoreError::Corrupt(format!(
+                "the tree's root, which its unchanged entry names, is freed ({freed}) or has the \
+                 header id {id} (S-STORE §6.8)"
+            )),
+        ));
+    }
+    Ok(())
+}
+
 /// One shard: the entries whose id it takes.
 type Shard<P> = Mutex<P, BTreeMap<u64, Arc<RootEntry<P>>>>;
 
@@ -210,6 +328,21 @@ impl<P: Primitives> RootTable<P> {
     ) -> Result<(), StoreError> {
         charge()?;
         self.install(id, name)
+    }
+
+    /// Set the state of tree `id`'s entry, or with `None` remove the entry, as
+    /// DropTree will (card A-7b-C). Whether the entry was there.
+    #[cfg(feature = "test-hooks")]
+    pub(super) fn set(&self, id: u64, state: Option<TreeState>) -> Result<bool, StoreError> {
+        let mut shard = self.shard(id)?.lock()?;
+        let Some(entry) = shard.get(&id) else {
+            return Ok(false);
+        };
+        entry.state.store(state.map_or(0, |s| u64::from(s as u8)));
+        if state.is_none() {
+            shard.remove(&id);
+        }
+        Ok(true)
     }
 
     /// An entry whose name `is` accepts, if there is one, found with no list of

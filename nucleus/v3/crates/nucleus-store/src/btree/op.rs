@@ -111,6 +111,7 @@
 
 use nucleus_env::File;
 
+use super::roots::{Root, Rooted};
 use super::{Events, fire};
 use super::{alloc, lpid};
 use crate::buf::{
@@ -129,6 +130,20 @@ pub(crate) enum Progress<T = u64> {
     Done(T),
     /// It restarted, and starts again at its gate acquisition.
     Retry,
+    /// Its tree is not `live`: it ends having mutated nothing (S-STORE §6.8
+    /// "Root names"; card A-7b-N).
+    Gone,
+}
+
+impl<T> Progress<T> {
+    /// What an attempt answers when this step of it did not end `Done`.
+    pub(super) fn ends<U>(&self) -> Option<Progress<U>> {
+        match self {
+            Progress::Done(_) => None,
+            Progress::Retry => Some(Progress::Retry),
+            Progress::Gone => Some(Progress::Gone),
+        }
+    }
 }
 
 /// One page of the writer's latched path (card A-4a-C, Work 2): the page's
@@ -257,6 +272,9 @@ pub(crate) struct Op<'o, H: File, P: Primitives> {
     /// The frames the operation reserved (§5.4's second term), kept across a
     /// restart.
     pub(super) reserved: Vec<FrameReservation<'o, H, P>>,
+    /// The root's name that the attempt's descent goes by, and the LPID it gave
+    /// (S-STORE §6.8 "Root names"; card A-7b-N).
+    pub(super) root: Option<(Root<'o, P>, u64)>,
     /// The gate, from the attempt's acquisition to its end or its restart.
     pub(super) gate: Option<GateHold<'o, H, P>>,
     /// Whether the operation has mutated: its first mutation is its
@@ -288,6 +306,7 @@ impl<'o, H: File, P: Primitives> Op<'o, H, P> {
             held: Vec::new(),
             alloc_pins: Vec::new(),
             reserved: Vec::new(),
+            root: None,
             gate: None,
             mutated: false,
             frames_wanted,
@@ -375,12 +394,16 @@ impl<'o, H: File, P: Primitives> Op<'o, H, P> {
         mut self,
         events: Events<'_>,
         mut attempt: impl FnMut(&mut Self, Events<'_>) -> Result<Progress<T>, StoreError>,
-    ) -> Result<T, StoreError> {
+    ) -> Result<Rooted<T>, StoreError> {
         loop {
             match attempt(&mut self, events) {
                 Ok(Progress::Done(made)) => {
                     self.finish(events);
-                    return Ok(made);
+                    return Ok(Rooted::Live(made));
+                }
+                Ok(Progress::Gone) => {
+                    self.finish(events);
+                    return Ok(Rooted::Gone);
                 }
                 Ok(Progress::Retry) => {}
                 Err(e) => {
@@ -403,12 +426,16 @@ impl<'o, H: File, P: Primitives> Op<'o, H, P> {
         events: Events<'_>,
         mut attempt: impl FnMut(&mut Self, Events<'_>) -> Result<Progress<T>, StoreError>,
         skip: impl Fn(&StoreError) -> bool,
-    ) -> Result<T, StoreError> {
+    ) -> Result<Rooted<T>, StoreError> {
         loop {
             match attempt(&mut self, events) {
                 Ok(Progress::Done(made)) => {
                     self.finish(events);
-                    return Ok(made);
+                    return Ok(Rooted::Live(made));
+                }
+                Ok(Progress::Gone) => {
+                    self.finish(events);
+                    return Ok(Rooted::Gone);
                 }
                 Ok(Progress::Retry) => {}
                 Err(e) if skip(&e) && !self.mutated => {
@@ -466,7 +493,8 @@ impl<'o, H: File, P: Primitives> Op<'o, H, P> {
     /// - `ColdPage`: the page is pinned with [`Pool::pin_page`] made holding
     ///   nothing, which may load it or wait for a pending flip itself, and
     ///   the pin is kept as the cold pin, replacing any it kept; an unmapped
-    ///   LPID is damage (XX001);
+    ///   LPID is damage (XX001) if the root's name still holds, and otherwise
+    ///   the retry finds the tree gone (§6.8 "Root names"; card A-7b-N);
     /// - `ColdMapLeaf(i)`: the same for `MapLeaf(i)`, its pin kept with the
     ///   dirty-MapLeaf pins; a MapLeaf of an existing page that was never
     ///   made is an engine invariant violation.
@@ -539,6 +567,11 @@ impl<'o, H: File, P: Primitives> Op<'o, H, P> {
                 // pending flip itself (§5.4 "The load").
                 let pin = match self.pool.pin_page(key, &Hold::nothing())? {
                     PinOutcome::Pinned(p) => p,
+                    // A drop may have freed the page since the path was let
+                    // go, the root or a child: the name first (§6.8).
+                    PinOutcome::Unmapped if self.root.is_some_and(|(r, x)| !r.still(x)) => {
+                        return Ok(Progress::Retry);
+                    }
                     PinOutcome::Unmapped => {
                         return Err(StoreError::Corrupt(format!(
                             "the tree's page {key:?}, which its parent names, is unmapped: a \

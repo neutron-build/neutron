@@ -84,6 +84,8 @@ use super::free;
 use super::op::{Cause, Held, Op, Progress, internal};
 use super::plan::{Cells as LeafCells, InnerCells};
 #[cfg(feature = "test-hooks")]
+use super::roots::{Root, Rooted};
+#[cfg(feature = "test-hooks")]
 use super::write::descend;
 use super::write::{drift, mutate, pin_mapleafs};
 use super::{Events, PackOutcome, fire};
@@ -803,11 +805,11 @@ pub(super) fn latch_after<'o, H: File, P: Primitives>(
 #[cfg(feature = "test-hooks")]
 pub(super) fn for_tests<H: File, P: Primitives>(
     pool: &Pool<H, P>,
-    root: u64,
+    root: Root<'_, P>,
     key: &[u8],
     left_depth: u32,
     events: Events<'_>,
-) -> Result<PackOutcome, StoreError> {
+) -> Result<Rooted<PackOutcome>, StoreError> {
     pool.poison().check()?;
     if left_depth < 2 {
         return Err(pool.fail_stop(
@@ -824,11 +826,8 @@ pub(super) fn for_tests<H: File, P: Primitives>(
         fire!(events, GateAcquired);
         let e = op.gate()?.epoch();
         let h_max = op.pool.height_bound();
-        if matches!(
-            descend(op, events, root, key, None, left_depth, h_max)?,
-            Progress::Retry
-        ) {
-            return Ok(Progress::Retry);
+        if let Some(end) = descend(op, events, root, key, None, left_depth, h_max)?.ends() {
+            return Ok(end);
         }
         let l_at = usize::try_from(left_depth)
             .ok()

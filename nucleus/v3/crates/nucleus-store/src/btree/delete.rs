@@ -97,6 +97,7 @@ use nucleus_env::File;
 use super::chain;
 use super::op::{Cause, Held, Op, Progress, internal};
 use super::pack::{self, Sides};
+use super::roots::{Root, Rooted};
 use super::write::{Safe, damaged, descend, mutate, pin_mapleafs};
 use super::{Deleted, Events, PackOutcome, fire};
 use crate::buf::{PageKey, Pool};
@@ -111,11 +112,11 @@ use crate::sync::Primitives;
 /// `U/4` (§6.5 "Inner pages").
 pub(super) fn delete<H: File, P: Primitives>(
     pool: &Pool<H, P>,
-    root: u64,
+    root: Root<'_, P>,
     key: &[u8],
     was: Option<&[u8]>,
     events: Events<'_>,
-) -> Result<Deleted, StoreError> {
+) -> Result<Rooted<Deleted>, StoreError> {
     // D1: the entry check (the fail-stop table), then the key's size, an
     // engine invariant violation since "Apply never sees it" (§3.2), raised
     // before the gate is acquired.
@@ -124,7 +125,10 @@ pub(super) fn delete<H: File, P: Primitives>(
         return Err(pool.fail_stop(refused, ()));
     }
     let op = Op::new(pool, 0);
-    let first = op.run(events, |op, events| attempt(op, events, root, key, was))?;
+    let first = match op.run(events, |op, events| attempt(op, events, root, key, was))? {
+        Rooted::Live(first) => first,
+        Rooted::Gone => return Ok(Rooted::Gone),
+    };
     // §6.5 "Inner pages": "Inner pages whose `used` falls below `U/4` after
     // a pack removed a child are packed under their parent, by a re-descent
     // that latches the parent first". A merge is the one outcome that
@@ -140,14 +144,19 @@ pub(super) fn delete<H: File, P: Primitives>(
     while merged && level < height && rounds < h_max {
         rounds = rounds.saturating_add(1);
         let op = Op::new(pool, 0);
-        let packed = op.run(events, |op, events| {
+        // A tree dropped since the entry went needs no packing, and the entry
+        // is removed whatever became of the tree (card A-7b-N).
+        let Rooted::Live(packed) = op.run(events, |op, events| {
             pack_under(op, events, root, key, level)
-        })?;
+        })?
+        else {
+            break;
+        };
         merged = packed.merged;
         height = packed.height;
         level = level.saturating_add(1);
     }
-    Ok(first.deleted)
+    Ok(Rooted::Live(first.deleted))
 }
 
 /// What the first operation answers (card A-4b-B, Work 5): D4–D7's
@@ -206,7 +215,7 @@ struct Removed {
 fn attempt<'o, H: File, P: Primitives>(
     op: &mut Op<'o, H, P>,
     events: Events<'_>,
-    root: u64,
+    root: Root<'o, P>,
     key: &[u8],
     was: Option<&[u8]>,
 ) -> Result<Progress<First>, StoreError> {
@@ -217,11 +226,8 @@ fn attempt<'o, H: File, P: Primitives>(
     let h_max = op.pool.height_bound();
 
     // D3: the descent under `delete`'s coupling.
-    if matches!(
-        descend(op, events, root, key, Some(Safe::Delete), u32::MAX, h_max)?,
-        Progress::Retry
-    ) {
-        return Ok(Progress::Retry);
+    if let Some(end) = descend(op, events, root, key, Some(Safe::Delete), u32::MAX, h_max)?.ends() {
+        return Ok(end);
     }
     // The tree's height is the leaf's depth (card A-4b-B, Work 5).
     let height = op
@@ -294,6 +300,7 @@ fn attempt<'o, H: File, P: Primitives>(
             .depth;
         match latch_neighbour(op, events, page_depth, page_depth.saturating_add(1))? {
             Progress::Retry => return Ok(Progress::Retry),
+            Progress::Gone => return Ok(Progress::Gone),
             Progress::Done(None) => None,
             Progress::Done(Some(packed)) => {
                 // The leaf may have been released and latched again (the
@@ -360,6 +367,7 @@ fn attempt<'o, H: File, P: Primitives>(
                 |op, events| remove(op, events, e, packed.page, pos),
             )? {
                 Progress::Retry => Ok(Progress::Retry),
+                Progress::Gone => Ok(Progress::Gone),
                 Progress::Done(outcome) => Ok(Progress::Done(First {
                     deleted: Deleted::Removed,
                     merged: outcome == PackOutcome::Merged,
@@ -389,7 +397,7 @@ fn attempt<'o, H: File, P: Primitives>(
 fn pack_under<'o, H: File, P: Primitives>(
     op: &mut Op<'o, H, P>,
     events: Events<'_>,
-    root: u64,
+    root: Root<'o, P>,
     key: &[u8],
     level: u32,
 ) -> Result<Progress<Redescent>, StoreError> {
@@ -400,11 +408,8 @@ fn pack_under<'o, H: File, P: Primitives>(
     let h_max = op.pool.height_bound();
 
     // The whole path toward the deleted key, nothing released on the way.
-    if matches!(
-        descend(op, events, root, key, None, u32::MAX, h_max)?,
-        Progress::Retry
-    ) {
-        return Ok(Progress::Retry);
+    if let Some(end) = descend(op, events, root, key, None, u32::MAX, h_max)?.ends() {
+        return Ok(end);
     }
     let h = u32::try_from(op.path.len())
         .map_err(|_| internal("a path longer than u32::MAX pages (S-STORE §5.4)"))?;
@@ -461,6 +466,7 @@ fn pack_under<'o, H: File, P: Primitives>(
         .depth;
     let packed = match latch_neighbour(op, events, page_depth, cold_depth)? {
         Progress::Retry => return Ok(Progress::Retry),
+        Progress::Gone => return Ok(Progress::Gone),
         Progress::Done(None) => return Ok(nothing),
         Progress::Done(Some(packed)) => packed,
     };
@@ -483,6 +489,7 @@ fn pack_under<'o, H: File, P: Primitives>(
         |_op, _events| Ok(()),
     )? {
         Progress::Retry => Ok(Progress::Retry),
+        Progress::Gone => Ok(Progress::Gone),
         Progress::Done(outcome) => Ok(Progress::Done(Redescent {
             merged: outcome == PackOutcome::Merged,
             height: h,
