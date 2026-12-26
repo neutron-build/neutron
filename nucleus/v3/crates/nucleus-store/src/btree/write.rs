@@ -134,6 +134,7 @@ use nucleus_env::File;
 use super::chain::{self, ChainRef, Stored};
 use super::op::{Cause, Held, Op, Progress, internal};
 use super::plan::{self, InnerCells, Plan};
+use super::roots::{self, Root, Rooted};
 use super::{Events, Over, Put, fire};
 use crate::buf::{CreateOutcome, CreatedPage, HeldPage, Hold, LpidAlloc, PageKey, Pool};
 use crate::entry;
@@ -144,8 +145,6 @@ use crate::sync::Primitives;
 
 /// What one `insert` operates on.
 struct Args<'a> {
-    /// The tree's root LPID.
-    root: u64,
     /// The entry key.
     key: &'a [u8],
     /// The entry value the leaf's cell takes: the caller's, or the reference
@@ -168,13 +167,13 @@ struct Args<'a> {
 /// one ends the leaf step.
 pub(super) fn insert<H: File, P: Primitives>(
     pool: &Pool<H, P>,
-    root: u64,
+    root: Root<'_, P>,
     (key, value): (&[u8], &[u8]),
     w: u64,
     over: Over<'_>,
     early_release: bool,
     events: Events<'_>,
-) -> Result<Put, StoreError> {
+) -> Result<Rooted<Put>, StoreError> {
     // W1: the entry check (the fail-stop table), then the sizes and the
     // entry's validity, each an engine invariant violation since "Apply never
     // sees it" (§3.2), raised before the gate is acquired.
@@ -184,7 +183,6 @@ pub(super) fn insert<H: File, P: Primitives>(
         Err(refused) => return Err(pool.fail_stop(refused, ())),
     };
     let args = Args {
-        root,
         key,
         value: stored.cell(),
         given: value,
@@ -197,7 +195,7 @@ pub(super) fn insert<H: File, P: Primitives>(
         early_release,
     };
     let op = Op::new(pool, 0);
-    op.run(events, |op, events| attempt(op, events, &args))
+    op.run(events, |op, events| attempt(op, events, root, &args))
 }
 
 /// W1's checks (card A-4a-C, Work 1; A-2-F3; §3.2, §7.2, §7.3): the entry
@@ -232,6 +230,7 @@ fn entry_checks<'v, H: File, P: Primitives>(
 fn attempt<'o, H: File, P: Primitives>(
     op: &mut Op<'o, H, P>,
     events: Events<'_>,
+    root: Root<'o, P>,
     args: &Args<'_>,
 ) -> Result<Progress<Put>, StoreError> {
     // W2: the gate, its epoch and the height bound.
@@ -248,19 +247,8 @@ fn attempt<'o, H: File, P: Primitives>(
     } else {
         Safe::Insert
     };
-    if matches!(
-        descend(
-            op,
-            events,
-            args.root,
-            args.key,
-            Some(policy),
-            u32::MAX,
-            h_max
-        )?,
-        Progress::Retry
-    ) {
-        return Ok(Progress::Retry);
+    if let Some(end) = descend(op, events, root, args.key, Some(policy), u32::MAX, h_max)?.ends() {
+        return Ok(end);
     }
 
     // W5: the leaf step.
@@ -307,7 +295,8 @@ pub(super) enum Safe {
 /// whole path down to the leaf). A `Retry` is the one `op.restart` answered,
 /// for the root or a child that is not resident (§5.3: no I/O under an inner
 /// page's exclusive latch; §5.4 "The load": "a page being loaded is not
-/// resident"), which the caller returns as it is.
+/// resident"), which the caller returns as it is. So it does a `Gone`: the tree
+/// `root` names is not `live`, and nothing of it is held (§6.8 "Root names").
 ///
 /// `stop` is an argument and "release nothing" is `None`, not a fourth
 /// [`Safe`] variant: only `pack_for_tests` uses them here, and a variant
@@ -315,7 +304,7 @@ pub(super) enum Safe {
 pub(super) fn descend<'o, H: File, P: Primitives>(
     op: &mut Op<'o, H, P>,
     events: Events<'_>,
-    root: u64,
+    root: Root<'o, P>,
     key: &[u8],
     policy: Option<Safe>,
     stop: u32,
@@ -323,23 +312,39 @@ pub(super) fn descend<'o, H: File, P: Primitives>(
 ) -> Result<Progress<()>, StoreError> {
     let pool = op.pool;
 
-    // W3: the root, pinned only if resident (§5.3), latched exclusively.
-    let root_key = op.named(root, || "the tree's root".into())?;
-    let Some(pin) = pool.pin_resident(root_key)? else {
-        return op.restart(
-            events,
-            Cause::ColdPage {
-                key: root_key,
-                depth: 1,
-            },
-        );
+    // W3: the root, named anew at each attempt (§6.8 "Root names"), pinned
+    // only if resident (§5.3), latched exclusively.
+    let root_key = loop {
+        let Some(x) = root.read(events) else {
+            return Ok(Progress::Gone);
+        };
+        op.root = Some((root, x));
+        let root_key = op.named(x, || "the tree's root".into())?;
+        let Some(pin) = pool.pin_resident(root_key)? else {
+            return op.restart(
+                events,
+                Cause::ColdPage {
+                    key: root_key,
+                    depth: 1,
+                },
+            );
+        };
+        let page = pin.into_exclusive()?;
+        op.path.push(Held {
+            page,
+            lpid: x,
+            depth: 1,
+        });
+        // The entry again, before anything of the page is read.
+        if root.still(x) {
+            break root_key;
+        }
+        op.path.clear();
     };
-    let page = pin.into_exclusive()?;
-    op.path.push(Held {
-        page,
-        lpid: root,
-        depth: 1,
-    });
+    {
+        let page = &top(op)?.page;
+        roots::sound(page, page.is_freed(), root_key)?;
+    }
     op.passed(root_key, 1);
 
     // W4: while the latched page is Inner and the descent has not reached

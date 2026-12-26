@@ -287,7 +287,8 @@ pub(super) fn create_root<H: File, P: Primitives>(
     // The entry check, before anything (the fail-stop table).
     pool.poison().check()?;
     let op = Op::new(pool, NEW_PAGES);
-    op.run(events, |op, events| attempt(op, events))
+    op.run(events, |op, events| attempt(op, events))?
+        .fixed(pool)
 }
 
 /// One attempt of `create` (card A-4a-B, Work 6): `g = gate_shared()`, fire

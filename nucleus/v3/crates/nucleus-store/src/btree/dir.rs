@@ -41,7 +41,7 @@ use nucleus_env::File;
 
 use super::check::{self, Entries};
 use super::op::{Op, Progress, internal};
-use super::roots::{RootName, RootTable, Tree, TreeKind, TreeState};
+use super::roots::{Root, RootName, RootTable, Tree, TreeKind, TreeState};
 use super::write::{self, Safe};
 use super::{Events, alloc, fire, lpid, plan, read};
 use crate::buf::{PageKey, Pool};
@@ -178,6 +178,23 @@ impl<P: Primitives> Directory<P> {
         self.table.tree(id)
     }
 
+    /// Set the state of tree `id` in the root table alone, or with `None` take
+    /// its entry out, as DropTree will (card A-7b-C): a stand-in for tests, which
+    /// leaves the directory's pages as they are. Whether the entry was there.
+    /// Never call outside tests.
+    ///
+    /// # Errors
+    ///
+    /// As [`Directory::tree`].
+    #[cfg(feature = "test-hooks")]
+    pub fn set_state_for_tests(
+        &self,
+        id: u64,
+        state: Option<TreeState>,
+    ) -> Result<bool, StoreError> {
+        self.table.set(id, state)
+    }
+
     /// Every tree, by ascending id: what §14 step 6 looks through for
     /// `dropping` entries. Beside a directory change the list may hold that
     /// change or not.
@@ -205,9 +222,11 @@ impl<P: Primitives> Directory<P> {
         kind: TreeKind,
     ) -> Result<Created, StoreError> {
         pool.poison().check()?;
-        Op::new(pool, 0).run(self.events(), |op, events| {
-            self.attempt(op, events, id, kind)
-        })
+        Op::new(pool, 0)
+            .run(self.events(), |op, events| {
+                self.attempt(op, events, id, kind)
+            })?
+            .fixed(pool)
     }
 
     /// One attempt of CreateTree: the descent, the look for the id, the plan
@@ -225,11 +244,9 @@ impl<P: Primitives> Directory<P> {
         let h_max = op.pool.height_bound();
         let key = id.to_be_bytes();
         let safe = Some(Safe::Insert);
-        if matches!(
-            write::descend(op, events, self.root, &key, safe, u32::MAX, h_max)?,
-            Progress::Retry
-        ) {
-            return Ok(Progress::Retry);
+        let root = Root::Fixed(self.root);
+        if let Some(end) = write::descend(op, events, root, &key, safe, u32::MAX, h_max)?.ends() {
+            return Ok(end);
         }
 
         // The id, in the directory and in the table, which change together.
