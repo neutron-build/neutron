@@ -62,12 +62,13 @@
 //!   no frame is reserved and no LPID is taken; the MapLeafs pinned for the
 //!   pages it frees are §5.4's third term. Test `row_i_lpid_exact_s2`
 //!   (`leak_check` at each delete).
-//! - **A chain-bearing entry is refused** (§6.7 "Freeing": "A chain is freed
-//!   **in the same gated operation** that deletes its entry"; card A-5-B,
-//!   ruling 7): until card A-5-C frees it, such a delete is `Internal`
-//!   (XX000) once the entry is found and before any mutation, since the
-//!   removal alone would strand the chain. Test
-//!   `chain_bearing_removals_are_refused`; mutant DELETE-STRANDS-CHAIN.
+//! - **A chain-bearing entry** (§6.7 "Freeing": "A chain is freed **in the
+//!   same gated operation** that deletes its entry"; card A-5-C): such a
+//!   delete never packs. It releases every ancestor, pins the leaf's
+//!   MapLeaf, which may restart, removes the cell and frees the chain
+//!   ([`chain::free`]) under the leaf's latch alone. Tests
+//!   `t_replace_free_shape`, `chain_after_flip_images`; mutants
+//!   DELETE-FREE-UNDER-P, DELETE-CHAIN-LEFT.
 //! - **The inner re-descent** (§6.5 "Who calls pack", inner pages: those
 //!   "whose `used` falls below `U/4` after a pack removed a child are packed
 //!   under their parent, by a **re-descent** that latches the parent first.
@@ -112,6 +113,7 @@ pub(super) fn delete<H: File, P: Primitives>(
     pool: &Pool<H, P>,
     root: u64,
     key: &[u8],
+    was: Option<&[u8]>,
     events: Events<'_>,
 ) -> Result<Deleted, StoreError> {
     // D1: the entry check (the fail-stop table), then the key's size, an
@@ -122,7 +124,7 @@ pub(super) fn delete<H: File, P: Primitives>(
         return Err(pool.fail_stop(refused, ()));
     }
     let op = Op::new(pool, 0);
-    let first = op.run(events, |op, events| attempt(op, events, root, key))?;
+    let first = op.run(events, |op, events| attempt(op, events, root, key, was))?;
     // §6.5 "Inner pages": "Inner pages whose `used` falls below `U/4` after
     // a pack removed a child are packed under their parent, by a re-descent
     // that latches the parent first". A merge is the one outcome that
@@ -206,6 +208,7 @@ fn attempt<'o, H: File, P: Primitives>(
     events: Events<'_>,
     root: u64,
     key: &[u8],
+    was: Option<&[u8]>,
 ) -> Result<Progress<First>, StoreError> {
     // D2: the gate, its epoch and the height bound.
     op.take_gate()?;
@@ -233,15 +236,17 @@ fn attempt<'o, H: File, P: Primitives>(
         .len()
         .checked_sub(1)
         .ok_or_else(|| internal("the descent left no page on the path"))?;
-    let Some(first) = removed_copy(op, leaf_at, key)? else {
-        return Ok(Progress::Done(First {
-            deleted: Deleted::Absent,
-            merged: false,
-            height,
-        }));
+    let absent = First {
+        deleted: Deleted::Absent,
+        merged: false,
+        height,
     };
-    // An entry with a chain is refused, nothing mutated yet (card A-5-B).
-    {
+    let Some(first) = removed_copy(op, leaf_at, key)? else {
+        return Ok(Progress::Done(absent));
+    };
+    // The entry's chain, if it has one, and whether the entry is the one asked
+    // for (card A-5-C); nothing is mutated yet.
+    let (old, leaf) = {
         let leaf = op
             .path
             .get(leaf_at)
@@ -249,11 +254,33 @@ fn attempt<'o, H: File, P: Primitives>(
         let named = leaf.page.key();
         let (_, held) =
             page::leaf_cell(&leaf.page, first.pos).map_err(|err| damaged(named, err))?;
-        if chain::of_held(op, named, held)?.is_some() {
-            return Err(internal(
-                "delete: the entry holds an overflow chain, which card A-5-C frees (S-STORE §6.7)",
-            ));
+        let old = chain::of_held(op, named, held)?;
+        if was.is_some_and(|was| was != held) {
+            return Ok(Progress::Done(absent));
         }
+        (old, leaf.lpid)
+    };
+    if let Some(old) = old {
+        // §6.7 "Freeing": "Such a delete never packs: it releases `P` and
+        // every other ancestor before it deletes".
+        op.path.drain(..leaf_at);
+        if !pin_mapleafs(op, events, &[0])? {
+            return Ok(Progress::Retry);
+        }
+        op.cold = None;
+        remove(op, events, e, 0, first.pos)?;
+        // The leaf is dirty, which keeps its MapLeaf (§4.1 "Residency").
+        op.dirty_pins.clear();
+        fire!(events, LeafOnly { leaf });
+        // Only the event names the page.
+        #[cfg(not(feature = "test-hooks"))]
+        let _ = leaf;
+        chain::free(op, events, e, old)?;
+        return Ok(Progress::Done(First {
+            deleted: Deleted::Removed,
+            merged: false,
+            height,
+        }));
     }
 
     // D5: the neighbour, nothing mutated yet. A pack is due iff the parent

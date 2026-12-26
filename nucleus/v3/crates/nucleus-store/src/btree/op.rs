@@ -199,12 +199,14 @@ pub(super) fn internal(what: &str) -> StoreError {
     StoreError::Internal(what.to_string())
 }
 
-/// What a chain's build holds (S-STORE §6.7 "Building"; card A-5-B), in
+/// What a chain's build or free holds (S-STORE §6.7; cards A-5-B, A-5-C), in
 /// release order: at most one chain page, then the pins of the MapLeafs its
 /// LPIDs lie under.
 pub(crate) struct ChainHeld<'o, H: File, P: Primitives> {
     /// The page the build is writing.
     pub(super) made: Option<CreatedPage<'o, H, P>>,
+    /// The page the free is freeing.
+    pub(super) freeing: Option<HeldPage<'o, H, P>>,
     /// The MapLeafs pinned, by index.
     pub(super) maps: Vec<(u64, Pin<'o, H, P>)>,
 }
@@ -213,6 +215,7 @@ impl<H: File, P: Primitives> ChainHeld<'_, H, P> {
     /// Release everything, in the fields' order.
     fn release(&mut self) {
         self.made = None;
+        self.freeing = None;
         self.maps.clear();
     }
 }
@@ -236,7 +239,7 @@ pub(crate) struct Op<'o, H: File, P: Primitives> {
     /// The pages the writer's split made, in the order their LPIDs were
     /// taken (card A-4a-C): each its exclusive latch, then its pin.
     pub(super) new_pages: Vec<CreatedPage<'o, H, P>>,
-    /// What a chain's build holds (S-STORE §6.7; card A-5-B).
+    /// What a chain's build or free holds (S-STORE §6.7; cards A-5-B, A-5-C).
     pub(super) chain: ChainHeld<'o, H, P>,
     /// The writer's latched path, top-down; its last page is the leaf.
     pub(super) path: Vec<Held<'o, H, P>>,
@@ -255,7 +258,7 @@ pub(crate) struct Op<'o, H: File, P: Primitives> {
     /// restart.
     pub(super) reserved: Vec<FrameReservation<'o, H, P>>,
     /// The gate, from the attempt's acquisition to its end or its restart.
-    gate: Option<GateHold<'o, H, P>>,
+    pub(super) gate: Option<GateHold<'o, H, P>>,
     /// Whether the operation has mutated: its first mutation is its
     /// allocation, or the first page it dirties (§5.6).
     pub(super) mutated: bool,
@@ -276,6 +279,7 @@ impl<'o, H: File, P: Primitives> Op<'o, H, P> {
             new_pages: Vec::new(),
             chain: ChainHeld {
                 made: None,
+                freeing: None,
                 maps: Vec::new(),
             },
             path: Vec::new(),

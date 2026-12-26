@@ -1,8 +1,8 @@
 //! The free of an LPID (card A-4b, Work 6; S-STORE §4.2 "Freeing" and §5.6
 //! I-LINK-ATOMIC; A-3a's OBL-1 and OBL-5; card A-3c's free order): the one
 //! tree operation that removes a page's last reference's other half, called
-//! by the pack step on the merged page and by the root collapse on the
-//! child, in the gated operation that removed the reference and after it.
+//! by the pack step on the merged page, by the root collapse on the child and
+//! by `chain.rs`'s `free` on each page of a chain (card A-5-C), in the gated operation that removed the reference and after it.
 //!
 //! Invariants owned here:
 //! - **I-LINK-ATOMIC's free half** (§5.6: "An LPID becomes mapped in the
@@ -34,9 +34,10 @@
 //! - **The MapLeafs are pinned first** (§5.6 "Restart": "whatever it would
 //!   otherwise read under an inner page's exclusive latch (§5.3), such as
 //!   the MapLeaf of an LPID it frees, it pins before that mutation"; §4.1
-//!   "Residency"): the caller (`pack.rs`'s `step`) pins the MapLeaf of each
+//!   "Residency"): the caller (`pack.rs`'s `step`; for a chain's page, whose
+//!   operation holds no inner page, `chain.rs`'s `free`) pins the MapLeaf of each
 //!   page this free will dirty, the freed page's included, before the
-//!   operation's first mutation, so F1's §4.1 pin and F2's MapLeaf find it
+//!   operation's first mutation (a chain's: before the page's), so F1's §4.1 pin and F2's MapLeaf find it
 //!   resident under the latches. Tests `t_delete_pins_freed_mapleaf_first`,
 //!   `row_i_lpid_exact_s2`; mutant DELETE-RESTART-AFTER-MUTATION.
 //! - **Nothing mutates a freed page** (§4.2): the free is the page's last
@@ -51,6 +52,7 @@ use super::op::Op;
 use super::op::internal;
 use super::write::mutate;
 use super::{Events, fire};
+use crate::buf::{GateHold, HeldPage, Pool};
 use crate::meta::Ref;
 use crate::store::StoreError;
 use crate::sync::Primitives;
@@ -90,31 +92,40 @@ pub(super) fn lpid<'o, H: File, P: Primitives>(
     at: usize,
 ) -> Result<(), StoreError> {
     let pool = op.pool;
-    let x = op
-        .path
-        .get(at)
-        .ok_or_else(|| internal("the free names no page of the path"))?
-        .lpid;
+    let Op {
+        mutated,
+        path,
+        gate,
+        ..
+    } = op;
+    let held = path
+        .get_mut(at)
+        .ok_or_else(|| internal("the free names no page of the path"))?;
+    let gate = gate
+        .as_ref()
+        .ok_or_else(|| internal("the free holds no gate"))?;
+    page(pool, gate, mutated, events, e, &mut held.page, held.lpid)
+}
+
+/// Free `x`, whose page the operation holds in `held` (S-STORE §5.6 "the
+/// free"): F1 to F5.
+pub(super) fn page<H: File, P: Primitives>(
+    pool: &Pool<H, P>,
+    gate: &GateHold<'_, H, P>,
+    mutated: &mut bool,
+    events: Events<'_>,
+    e: u32,
+    held: &mut HeldPage<'_, H, P>,
+    x: u64,
+) -> Result<(), StoreError> {
     // F1: the page's half, through `write_guard` where §5.6 says so.
-    {
-        let Op { mutated, path, .. } = op;
-        let held = path
-            .get_mut(at)
-            .ok_or_else(|| internal("the free names no page of the path"))?;
-        mutate(mutated, events, &mut held.page, e)?;
-    }
+    mutate(mutated, events, held, e)?;
     // F2: the entry's half.
-    let old = pool.set_entry(x, Ref::NULL, op.gate()?)?;
+    let old = pool.set_entry(x, Ref::NULL, gate)?;
     // F3: the frame, clean and freed, after the entry is unmapped.
-    {
-        let held = op
-            .path
-            .get_mut(at)
-            .ok_or_else(|| internal("the free names no page of the path"))?;
-        held.page.mark_freed()?;
-    }
+    held.mark_freed()?;
     // F4: the home, then F5: the LPID.
-    pool.supersede(old, op.gate()?)?;
+    pool.supersede(old, gate)?;
     pool.release_lpid(x)?;
     fire!(events, Freed { lpid: x });
     Ok(())

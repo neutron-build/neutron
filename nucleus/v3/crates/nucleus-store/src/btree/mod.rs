@@ -346,7 +346,7 @@
 //!   G7-READ-NO-BROADCAST.
 //! - **I-LINK-ATOMIC's chain half: the build** (§5.6: "An LPID becomes mapped
 //!   in the same gated operation that inserts its first reference"; §6.7
-//!   "Building"; card A-5-B, `write.rs`'s `settle_chain` and `chain.rs`'s
+//!   "Building"; card A-5-B, `write.rs`'s `settle_chains` and `chain.rs`'s
 //!   `build`): [`BTree::insert`] takes a value past `V_INLINE`, places the
 //!   cell of its reference with first LPID 0, any split included, releases
 //!   everything but that cell's page, builds the chain front to back and
@@ -358,18 +358,33 @@
 //!   "Comparing"; card A-5-E: `chain_identical_and_different`,
 //!   `chain_compare_stops_at_a_difference`,
 //!   `chain_compare_waits_for_no_tree_page`,
-//!   `chain_compare_sees_a_page_freed_after_the_look`). One that has
-//!   a chain is neither deleted nor swept (card A-5-C): each is refused before any mutation, so no chain is
-//!   stranded. Tests `chain_round_trip`, `chain_reinsert_is_refused`,
+//!   `chain_compare_sees_a_page_freed_after_the_look`). A sweep that marks an
+//!   entry with a chain is refused before any mutation (§10.4 "Chains
+//!   first"). Tests `chain_round_trip`, `chain_reinsert_is_refused`,
 //!   `chain_build_makes_mapleafs`, `chain_build_after_flip_images`,
 //!   `chain_build_after_splits`, `t_chain_build_shape`,
-//!   `chain_waits_for_a_frame`, `chain_bearing_removals_are_refused`,
-//!   `sweep_refuses_a_chain_mark`, `chain_two_builds_one_mapleaf`,
+//!   `chain_waits_for_a_frame`, `sweep_refuses_a_chain_mark`, `chain_two_builds_one_mapleaf`,
 //!   `chain_build_against_flip`; mutants CHAIN-BUILD-UNDER-P,
 //!   BUILD-OLD-EPOCH, PATCH-SKIPPED, PATCH-LEFT-LEAF, INLINE-BOUND, OWN-GATE,
 //!   MAPLEAF-CREATE-UNCONDITIONAL, CURRENT-MAP-DROPPED, PINS-KEPT,
 //!   IDENTICAL-UNCOMPARED, IDENTICAL-LEN-ONLY, NO-EARLY-STOP,
-//!   IDENTICAL-UNDER-P, DELETE-STRANDS-CHAIN, SWEEP-FREES-NO-CHAIN.
+//!   IDENTICAL-UNDER-P, SWEEP-FREES-NO-CHAIN.
+//! - **I-LINK-ATOMIC's chain half: the free** (§5.6: "and unmapped in the same
+//!   gated operation that removes its last, after removing it"; §6.7
+//!   "Freeing"; card A-5-C, `chain.rs`'s `free`): [`BTree::put`] over an entry
+//!   and [`BTree::delete`] free the chain the entry named once the cell is
+//!   replaced or gone, holding only the entry's leaf; each page goes through
+//!   `free.rs`'s order, so an open image keeps its content. A put frees the
+//!   old chain before it builds the new one; a delete of such an entry never
+//!   packs. [`Over::Same`] and [`BTree::delete_same`] change nothing unless
+//!   the entry is the one the caller read. Tests `chain_put_and_delete_forms`,
+//!   `chain_after_flip_images`, `chain_put_and_delete_many`,
+//!   `t_replace_free_shape`, `chain_damage_frees`,
+//!   `chain_free_refuses_a_wrong_length`, `chain_replace_is_no_gc_mutation`,
+//!   `chain_free_waits_for_no_tree_page`,
+//!   `chain_free_sees_a_page_freed_after_the_look`,
+//!   `chain_replace_against_flip`, `chain_read_against_replace`; mutants in
+//!   `chain.rs`, SAME-UNCHECKED, SAME-ABSENT-INSERTS, DELETE-SAME-UNCHECKED.
 //! - **An LPID that bytes name** (§5.3 "A child that damage names"; card
 //!   A-5-D, `lpid.rs`): refused with XX001 if it is null, past every map
 //!   position or a page the operation holds, before the pool is asked for it;
@@ -392,8 +407,8 @@
 //! | Call | Error | Poisons |
 //! |---|---|---|
 //! | any call on a poisoned store | `Stopped(class)`, from the entry check ([`Poison::check`]) before anything | no: it is marked already |
-//! | [`BTree::create`], [`BTree::insert`], from the gate's first acquisition to its end, restarts included; and `insert`'s sizes and validity, before the gate | every error, a lower layer's included: an entry `insert` refuses is XX000, since "Apply never sees it" (§3.2); an entry that is there already is compared with its chain, and a chain page that is wrong or data that differ is XX001 (§9.1; card A-5-E); a chain's build adds one error of its own, XX001 for a frame that holds a live page under an LPID the allocator called free, and passes on everything else as the pool raises it (card A-5-B) | yes: [`Pool::fail_stop`] with the whole context, which marks with [`Context::Operation`] before the context is dropped and broadcasts after (an error of a class outside §9.2's five becomes XX000) |
-//! | [`BTree::delete`], and each re-descent it makes after a merging pack (§6.5 "Inner pages") | as [`BTree::insert`]'s operation, before the gate and from its first acquisition to its end; an entry that holds an overflow chain is `Internal` (XX000) until card A-5-C | yes, as above |
+//! | [`BTree::create`], [`BTree::insert`], [`BTree::put`], from the gate's first acquisition to its end, restarts included; and the writes' sizes and validity, before the gate | every error, a lower layer's included: an entry `insert` refuses is XX000, since "Apply never sees it" (§3.2); an entry that is there already is compared with its chain, and a chain page that is wrong or data that differ is XX001 (§9.1; card A-5-E); a chain's build adds one error of its own, XX001 for a frame that holds a live page under an LPID the allocator called free, and passes on everything else as the pool raises it (card A-5-B); a page of the replaced chain that is wrong is XX001 (card A-5-C) | yes: [`Pool::fail_stop`] with the whole context, which marks with [`Context::Operation`] before the context is dropped and broadcasts after (an error of a class outside §9.2's five becomes XX000) |
+//! | [`BTree::delete`], [`BTree::delete_same`], and each re-descent it makes after a merging pack (§6.5 "Inner pages") | as [`BTree::insert`]'s operation, before the gate and from its first acquisition to its end; a page of the entry's chain that is wrong is XX001 (card A-5-C) | yes, as above |
 //! | [`BTree::sweep_step`], from the gate's first acquisition to its end, restarts included; and a token whose cascade names level 1 or none, before the gate | every error, a lower layer's included; an index the rule's [`Marks`] names past its list, a list not ascending, or a mark on an entry that holds an overflow chain (§10.4 "Chains first"; card A-5-B), is `Invalid` (XX000), as "Apply never sees it" (§3.2) | yes, as above, with one exception: a [`StoreError::HeightBound`] met by the step's own descent before the operation's first mutation marks nothing, and one that the rule itself answers marks, since the step "has changed nothing: it releases its latches, pins and the gate and ends without the mark" (§9.2 "A tree too tall for a background step"; card A-4b-B-F1) |
 //! | [`BTree::get`], [`BTree::seek_ge`], [`BTree::read_chain`], [`BTree::check`], [`BTree::pages`] | `Corrupt` (XX001; for an LPID the bytes name: `lpid.rs`), `Env` (58030), [`StoreError::HeightBound`] (53200), and `read_chain`'s `OutOfMemory` (53200) for data memory has no room for | no ("Client reads never poison"; §5.4: "which a client read returns to its caller") |
 //! | the same | an XX000 a lower layer raised, which marked already | the read drops what it holds, then calls [`Pool::broadcast`] (§9.2 item 4: the poisoner releases, **then** broadcasts) |
@@ -464,6 +479,33 @@ pub struct TreeStats {
 /// An entry as [`BTree::seek_ge`] answers it: its entry key and its entry
 /// value, copied out of the leaf (S-STORE §6.1; §7).
 pub type EntryPair = (Vec<u8>, Vec<u8>);
+
+/// What [`BTree::put`] may find at its key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Over<'a> {
+    /// Nothing, or the identical entry (S-STORE §9.1, I-ENTRY-UNIQUE).
+    Nothing,
+    /// Exactly the entry value `.0`, as `get` answered it; else nothing
+    /// changes (C-T0 v8 §2.4: a settle is conditional on the entry's
+    /// identity).
+    Same(&'a [u8]),
+    /// Whatever is there, which the put replaces (S-STORE §14, "Chunk
+    /// supersede").
+    Any,
+}
+
+/// What a [`BTree::put`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Put {
+    /// The key was absent; its entry is there now.
+    New,
+    /// The identical entry was there; nothing changed.
+    Identical,
+    /// The entry was replaced and its chain, if any, freed.
+    Replaced,
+    /// [`Over::Same`] did not hold; nothing changed.
+    Changed,
+}
 
 /// What [`BTree::insert`] did (card A-4a-C, Work 1; S-STORE §9.1
 /// I-ENTRY-UNIQUE).
@@ -750,9 +792,11 @@ pub enum TreeEvent {
         /// The LPID freed.
         lpid: u64,
     },
-    /// Before a chain's build (card A-5-B; §6.7 "Building"): the cell that
-    /// will name the chain is placed, its first LPID still 0, and everything
-    /// else is released. The thread holds the gate and `leaf` exclusively.
+    /// Before a chain's build (card A-5-B; §6.7 "Building"), or before the
+    /// free of the chain an entry named (card A-5-C; §6.7 "Freeing"): the
+    /// cell that will name the new chain is placed, its first LPID still 0,
+    /// or a delete's cell is gone, and everything else is released.
+    /// The thread holds the gate and `leaf` exclusively.
     LeafOnly {
         /// The page that holds the entry's cell.
         leaf: u64,
@@ -764,6 +808,13 @@ pub enum TreeEvent {
         /// The chain's first page.
         first: u64,
         /// The chain's page count.
+        pages: u32,
+    },
+    /// A chain was freed.
+    ChainFreed {
+        /// Its first page.
+        first: u64,
+        /// Its page count.
         pages: u32,
     },
     /// After a root collapse copied the child's content into the root, under
@@ -1048,7 +1099,29 @@ impl<'p, H: File, P: Primitives> BTree<'p, H, P> {
     /// since "Apply never sees it" (§3.2), raised before the gate;
     /// [`StoreError::Stopped`] once a failure was marked.
     pub fn insert(&self, key: &[u8], value: &[u8], w: u64) -> Result<Inserted, StoreError> {
-        write::insert(self.pool, self.root, key, value, w, false, self.events())
+        inserted(self.put(key, value, w, Over::Nothing)?)
+    }
+
+    /// Insert or replace one entry in one gated operation (card A-5-C;
+    /// S-STORE §6.7, §9.1): [`BTree::insert`], and what [`Over`] says of an
+    /// entry that is there already. The chain a replaced entry named is freed
+    /// before the new one is built. A chain is compared under
+    /// [`Over::Nothing`] only; the others replace it.
+    ///
+    /// # Errors
+    ///
+    /// As [`BTree::insert`]; an entry with a different value is one under
+    /// [`Over::Nothing`] only.
+    pub fn put(&self, key: &[u8], value: &[u8], w: u64, over: Over<'_>) -> Result<Put, StoreError> {
+        write::insert(
+            self.pool,
+            self.root,
+            (key, value),
+            w,
+            over,
+            false,
+            self.events(),
+        )
     }
 
     /// Remove one entry from the tree (card A-4b, Work 7; S-STORE §6.1,
@@ -1064,7 +1137,9 @@ impl<'p, H: File, P: Primitives> BTree<'p, H, P> {
     /// and a merge that leaves the root one child collapses the root under
     /// its own LPID (§6.3). An entry the tree does not hold changes nothing.
     /// A delete allocates nothing: no frame is reserved and no LPID is
-    /// taken.
+    /// taken. An entry with an overflow chain is removed with its chain,
+    /// under the leaf's latch alone, and its leaf is not packed (§6.7
+    /// "Freeing"; card A-5-C).
     ///
     /// A delete may run several gated operations (card A-4b-B, Work 5;
     /// §6.5 "Who calls pack", inner pages: those "whose `used` falls below
@@ -1087,11 +1162,22 @@ impl<'p, H: File, P: Primitives> BTree<'p, H, P> {
     /// [`StoreError::HeightBound`] for a descent past the pool's height
     /// bound (§5.4); [`StoreError::Invalid`] for an entry key past `K_MAX`,
     /// an engine invariant violation since "Apply never sees it" (§3.2),
-    /// raised before the gate; [`StoreError::Internal`] for an entry that
-    /// holds an overflow chain, which card A-5-C frees (§6.7), raised before
-    /// any mutation; [`StoreError::Stopped`] once a failure was marked.
+    /// raised before the gate; [`StoreError::Stopped`] once a failure was
+    /// marked.
     pub fn delete(&self, key: &[u8]) -> Result<Deleted, StoreError> {
-        delete::delete(self.pool, self.root, key, self.events())
+        delete::delete(self.pool, self.root, key, None, self.events())
+    }
+
+    /// [`BTree::delete`] if the entry's value is exactly `was`, as `get`
+    /// answered it (C-T0 v8 §2.4, S-STORE §10.4: a settle or a chain's
+    /// delete is conditional on the entry's identity); else `Absent`, and
+    /// nothing changed.
+    ///
+    /// # Errors
+    ///
+    /// As [`BTree::delete`].
+    pub fn delete_same(&self, key: &[u8], was: &[u8]) -> Result<Deleted, StoreError> {
+        delete::delete(self.pool, self.root, key, Some(was), self.events())
     }
 
     /// One step of §10.4's sweep (card A-4b-B, Work 4; S-STORE §10.4 "Per
@@ -1159,7 +1245,15 @@ impl<'p, H: File, P: Primitives> BTree<'p, H, P> {
         value: &[u8],
         w: u64,
     ) -> Result<Inserted, StoreError> {
-        write::insert(self.pool, self.root, key, value, w, true, self.events())
+        inserted(write::insert(
+            self.pool,
+            self.root,
+            (key, value),
+            w,
+            Over::Nothing,
+            true,
+            self.events(),
+        )?)
     }
 
     /// One pack step on the tree, for a test (card A-4b, Work 5; `test-hooks`
@@ -1238,5 +1332,16 @@ impl<H: File, P: Primitives> fmt::Debug for BTree<'_, H, P> {
             .field("pool", self.pool)
             .field("root", &self.root)
             .finish_non_exhaustive()
+    }
+}
+
+/// A put over nothing, as [`BTree::insert`] answers it.
+fn inserted(put: Put) -> Result<Inserted, StoreError> {
+    match put {
+        Put::New => Ok(Inserted::New),
+        Put::Identical => Ok(Inserted::Identical),
+        Put::Replaced | Put::Changed => {
+            Err(op::internal("an insert over nothing replaced an entry"))
+        }
     }
 }

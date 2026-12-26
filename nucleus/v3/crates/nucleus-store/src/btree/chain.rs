@@ -1,7 +1,7 @@
-//! Overflow chains (S-STORE §6.7; cards A-5, A-5-B and A-5-E): the chain an
-//! entry names, the one walk along its pages, and, inside a writer's gated
-//! operation that holds only the entry's leaf, the compare and the build. The
-//! free is card A-5-C's. The page body is [`crate::overflow`]'s.
+//! Overflow chains (S-STORE §6.7; cards A-5, A-5-B, A-5-E and A-5-C): the
+//! chain an entry names, the one walk along its pages, and, inside a writer's
+//! gated operation that holds only the entry's leaf, the compare, the build
+//! and the free. The page body is [`crate::overflow`]'s.
 //!
 //! Invariants owned here, the walk's:
 //! - **C1, what a walk holds** (§6.7 "Reading without the leaf latch"; §5.3):
@@ -81,6 +81,26 @@
 //!   LPID is still 0 is therefore met by nobody (§6.7 "Building"). The same
 //!   test; mutant BUILD-RELEASES-FIRST.
 //!
+//! The free's (card A-5-C; the same test files):
+//! - **F-A, the reference goes first** (§5.6 I-LINK-ATOMIC; §6.7 "Freeing"):
+//!   the caller has replaced or removed the cell, and holds the gate and the
+//!   cell's leaf only. In [`ChainHeld`] there are at most one chain page and
+//!   one MapLeaf's pin. Test `t_replace_free_shape`; mutants
+//!   REPLACE-FREE-UNDER-P, DELETE-FREE-UNDER-P, FREE-MAPS-KEPT.
+//! - **F-B, an open image keeps the chain** (§5.6 "When it copies"): each
+//!   page is freed by `free.rs`'s [`free::page`], which copies a page with
+//!   the last epoch's content before it changes. Tests
+//!   `chain_after_flip_images`, `chain_replace_against_flip`; mutants
+//!   FREE-NO-COPY, CHAIN-FREE-NO-COPY, FREE-FIRST-ONLY, CHAIN-NOT-FREED.
+//! - **F-C, no page is freed unchecked**: C2 and C5 hold for it, its
+//!   successor is read before it is freed, and an error finds its guard in
+//!   [`Op`] (C4). The entry's length is checked here and not by [`of_held`]:
+//!   the page count, and each page against it. Tests `chain_damage_frees`,
+//!   `chain_free_refuses_a_wrong_length`,
+//!   `chain_free_waits_for_no_tree_page`,
+//!   `chain_free_sees_a_page_freed_after_the_look`; mutants
+//!   CHAIN-KIND-AFTER-LATCH, FREE-FREED-UNCHECKED, FREE-INDEX-ZERO.
+//!
 //! [`ChainHeld`]: super::op::ChainHeld
 
 use core::iter;
@@ -89,7 +109,7 @@ use nucleus_env::File;
 
 use super::op::{Op, internal};
 use super::{Events, fire};
-use super::{alloc, lpid, read};
+use super::{alloc, free, lpid, read};
 use crate::buf::{CreateOutcome, Hold, LpidAlloc, PageKey, Pin, PinOutcome, Pool};
 use crate::codec;
 use crate::entry::{self, Tag};
@@ -483,4 +503,61 @@ fn make<H: File, P: Primitives>(op: &mut Op<'_, H, P>, x: u64, e: u32) -> Result
             }
         }
     }
+}
+
+/// Free `chain` (§6.7 "Freeing"), for an operation that holds only the leaf
+/// from which it has removed the reference, and is past its first mutation.
+/// Every page is reached and checked as the compare does before it is
+/// freed, its MapLeaf pinned first (§5.6); at most one chain page and one
+/// MapLeaf are held.
+pub(super) fn free<H: File, P: Primitives>(
+    op: &mut Op<'_, H, P>,
+    events: Events<'_>,
+    e: u32,
+    chain: ChainRef,
+) -> Result<(), StoreError> {
+    let pool = op.pool;
+    let fanout = pool.cmap()?.fanout();
+    let size = usize::try_from(pool.page_size()).map_err(|_| internal("a page size past usize"))?;
+    let n = overflow::pages(chain.len, size)?;
+    let mut x = chain.first;
+    for index in 0..n {
+        let key = lpid::key(pool, x, iter::empty(), || {
+            format!("page {index} of a chain")
+        })?;
+        let map = x / fanout;
+        op.chain.maps.retain(|(held, _)| *held == map);
+        if op.chain.maps.is_empty() {
+            let pin = match pool.pin_page(PageKey::MapLeaf(map), &Hold::mutated(op.gate()?))? {
+                PinOutcome::Pinned(pin) => pin,
+                PinOutcome::Unmapped => return Err(unmapped(key, index)),
+            };
+            op.chain.maps.push((map, pin));
+        }
+        let pin = reach(pool, key, index, &Hold::mutated(op.gate()?))?;
+        let Op {
+            mutated,
+            chain: held,
+            gate,
+            ..
+        } = op;
+        let gate = gate
+            .as_ref()
+            .ok_or_else(|| internal("the free holds no gate"))?;
+        // From here the page's guard is the operation's (C4).
+        let page = held.freeing.insert(pin.into_exclusive()?);
+        let (next, _) = part(page, page.is_freed(), key, chain.len, index)?;
+        free::page(pool, gate, mutated, events, e, page, x)?;
+        held.freeing = None;
+        x = next;
+    }
+    op.chain.maps.clear();
+    fire!(
+        events,
+        ChainFreed {
+            first: chain.first,
+            pages: n,
+        }
+    );
+    Ok(())
 }

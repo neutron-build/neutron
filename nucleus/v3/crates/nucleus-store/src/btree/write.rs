@@ -94,7 +94,7 @@
 //!   (G4-TREE-KMAX-PLUS1), `insert_validates_entries` (VALIDATE-OFF).
 //! - **I-LINK-ATOMIC's chain half** (§6.7 "Building"; card A-5-B): a value
 //!   past `V_INLINE` runs L1–L9 with the 17- or 38-byte cell of its
-//!   reference, whose first LPID is 0. Then [`settle_chain`] releases
+//!   reference, whose first LPID is 0. Then [`settle_chains`] releases
 //!   everything but the page that holds the cell, builds the chain and writes
 //!   its first LPID into the cell, under the latch and the gate held since
 //!   the cell was placed. So every restart lies before the chain's first
@@ -113,6 +113,13 @@
 //!   `chain_compare_stops_at_a_difference`, `t_chain_build_shape`; mutants
 //!   IDENTICAL-UNCOMPARED, IDENTICAL-LEN-ONLY, NO-EARLY-STOP,
 //!   IDENTICAL-UNDER-P.
+//! - **A put over an entry** (§6.7 "Freeing"; §9.1; card A-5-C): L1 answers
+//!   for [`Over`], mutating nothing; L2 and L3 count the replaced slot as
+//!   removed, and its cell goes in the step that places the new one. Then
+//!   [`settle_chains`] frees the chain it named, before it builds. Tests
+//!   `chain_put_and_delete_forms`, `t_replace_free_shape`; mutants
+//!   REPLACE-FREE-UNDER-P, CHAIN-NOT-FREED, SAME-UNCHECKED,
+//!   SAME-ABSENT-INSERTS.
 //! - **L10, one mutation entry point** (§5.6; card A-7a): a page's first
 //!   mutation in epoch `e` goes through `write_guard` — its epoch-`k`
 //!   content copied into the reserve where §5.6 "When it copies" says so, by
@@ -124,10 +131,10 @@
 
 use nucleus_env::File;
 
-use super::chain::{self, Stored};
+use super::chain::{self, ChainRef, Stored};
 use super::op::{Cause, Held, Op, Progress, internal};
 use super::plan::{self, InnerCells, Plan};
-use super::{Events, Inserted, fire};
+use super::{Events, Over, Put, fire};
 use crate::buf::{CreateOutcome, CreatedPage, HeldPage, Hold, LpidAlloc, PageKey, Pool};
 use crate::entry;
 use crate::page::{self, Body, Kind, PageKind};
@@ -152,6 +159,8 @@ struct Args<'a> {
     given: &'a [u8],
     /// The data a chain takes (S-STORE §6.7); `None` for an inline value.
     data: Option<&'a [u8]>,
+    /// What the key may already hold.
+    over: Over<'a>,
 }
 
 /// [`BTree::insert`](super::BTree::insert)'s operation (card A-4a-C, Work
@@ -160,12 +169,12 @@ struct Args<'a> {
 pub(super) fn insert<H: File, P: Primitives>(
     pool: &Pool<H, P>,
     root: u64,
-    key: &[u8],
-    value: &[u8],
+    (key, value): (&[u8], &[u8]),
     w: u64,
+    over: Over<'_>,
     early_release: bool,
     events: Events<'_>,
-) -> Result<Inserted, StoreError> {
+) -> Result<Put, StoreError> {
     // W1: the entry check (the fail-stop table), then the sizes and the
     // entry's validity, each an engine invariant violation since "Apply never
     // sees it" (§3.2), raised before the gate is acquired.
@@ -183,6 +192,7 @@ pub(super) fn insert<H: File, P: Primitives>(
             Stored::Inline(_) => None,
             Stored::Chained { data, .. } => Some(data),
         },
+        over,
         w,
         early_release,
     };
@@ -223,7 +233,7 @@ fn attempt<'o, H: File, P: Primitives>(
     op: &mut Op<'o, H, P>,
     events: Events<'_>,
     args: &Args<'_>,
-) -> Result<Progress<Inserted>, StoreError> {
+) -> Result<Progress<Put>, StoreError> {
     // W2: the gate, its epoch and the height bound.
     op.take_gate()?;
     fire!(events, GateAcquired);
@@ -430,8 +440,10 @@ fn leaf_step<'o, H: File, P: Primitives>(
     args: &Args<'_>,
     e: u32,
     h_max: u32,
-) -> Result<Progress<Inserted>, StoreError> {
-    // L1: an existing key (§9.1, I-ENTRY-UNIQUE).
+) -> Result<Progress<Put>, StoreError> {
+    // L1: an existing key (§9.1, I-ENTRY-UNIQUE; §6.7 "Freeing"): the slot
+    // the operation replaces and the chain it frees.
+    let mut replaced: Option<(usize, Option<ChainRef>)> = None;
     {
         let leaf = top(op)?;
         let named = leaf.page.key();
@@ -444,55 +456,69 @@ fn leaf_step<'o, H: File, P: Primitives>(
             if held == args.given && args.data.is_none() {
                 // Identical: no mutation; `run`'s `finish` releases
                 // everything and fires `GateReleased { mutated: false }`.
-                return Ok(Progress::Done(Inserted::Identical));
+                return Ok(Progress::Done(Put::Identical));
             }
             let old = chain::of_held(op, named, held)?;
-            // §9.1: for tags 4, 5 and 8 the chain's bytes are compared, not
-            // its LPID, holding only the leaf.
-            let refs = held.len().saturating_sub(8);
-            let alike =
-                held.len() == args.value.len() && held.get(..refs) == args.value.get(..refs);
-            if let (Some(old), Some(data), true) = (old, args.data, alike) {
-                release_above_child(op);
-                if chain::same(op, old, data)? {
-                    return Ok(Progress::Done(Inserted::Identical));
+            match args.over {
+                Over::Same(was) if was != held => return Ok(Progress::Done(Put::Changed)),
+                Over::Same(_) | Over::Any => replaced = Some((i, old)),
+                Over::Nothing => {
+                    // §9.1: for tags 4, 5 and 8 the chain's bytes are compared,
+                    // not its LPID, holding only the leaf.
+                    let refs = held.len().saturating_sub(8);
+                    let alike = held.len() == args.value.len()
+                        && held.get(..refs) == args.value.get(..refs);
+                    if let (Some(old), Some(data), true) = (old, args.data, alike) {
+                        release_above_child(op);
+                        if chain::same(op, old, data)? {
+                            return Ok(Progress::Done(Put::Identical));
+                        }
+                    }
+                    return Err(StoreError::Corrupt(format!(
+                        "page {named:?}: §9.1: the entry key holds a different value \
+                         (I-ENTRY-UNIQUE)"
+                    )));
                 }
             }
-            return Err(StoreError::Corrupt(format!(
-                "page {named:?}: §9.1: the entry key holds a different value (I-ENTRY-UNIQUE)"
-            )));
+        } else if matches!(args.over, Over::Same(_)) {
+            return Ok(Progress::Done(Put::Changed));
         }
     }
+    let gone: Vec<usize> = replaced.iter().map(|(i, _)| *i).collect();
+    let old = replaced.and_then(|(_, old)| old);
 
     // L2: the fit test, on an owned copy of the leaf.
     let fits = {
         let leaf = top(op)?;
         let mut copy = leaf.page.to_vec();
-        accepts(&mut copy, args.key, args.value, &[])?
+        accepts(&mut copy, args.key, args.value, &gone)?
     };
     if fits {
-        return fit(op, events, args, e, &[]);
+        return fit(op, events, args, e, &gone, &gone, old);
     }
 
-    // L3: the prune's marks (§10.3), then the fit test with them counted as
-    // gone (§6.4 "Atomicity").
-    let marks = {
+    // L3: the prune's marks (§10.3), then the fit test with them, and the
+    // slot the put replaces, counted as gone (§6.4 "Atomicity").
+    let mut marks = {
         let leaf = top(op)?;
         let cells = leaf_cells(&leaf.page).map_err(|err| damaged(leaf.page.key(), err))?;
         prune::marks(&cells, args.w).map_err(|err| damaged(leaf.page.key(), err))?
     };
     // A GC mutation at `w` follows: the next image's watermark covers it
-    // (§10.5 I-GCW; card A-7c).
+    // (§10.5 I-GCW; card A-7c). The replaced slot is none.
     if !marks.is_empty() {
         op.gate()?.raise_gc_w(args.w)?;
     }
+    marks.extend(&gone);
+    marks.sort_unstable();
+    marks.dedup();
     let fits = {
         let leaf = top(op)?;
         let mut copy = leaf.page.to_vec();
         accepts(&mut copy, args.key, args.value, &marks)?
     };
     if fits {
-        return fit(op, events, args, e, &marks);
+        return fit(op, events, args, e, &marks, &gone, old);
     }
 
     // L4: the split, planned on owned copies of the path.
@@ -574,10 +600,10 @@ fn leaf_step<'o, H: File, P: Primitives>(
 
     // L8–L9: from here no restart; every error fails the operation.
     split(op, events, args, e, &plan, &marks, &lpids)?;
-    settle_chain(op, events, args, e)?;
+    settle_chains(op, events, args, e, old)?;
     // L11: `run`'s `finish` releases every latch, pin and unused frame and
     // fires `GateReleased { mutated: true }`.
-    Ok(Progress::Done(Inserted::New))
+    Ok(Progress::Done(done(&gone)))
 }
 
 /// The last page of the path.
@@ -714,7 +740,9 @@ fn fit<'o, H: File, P: Primitives>(
     args: &Args<'_>,
     e: u32,
     marks: &[usize],
-) -> Result<Progress<Inserted>, StoreError> {
+    gone: &[usize],
+    old: Option<ChainRef>,
+) -> Result<Progress<Put>, StoreError> {
     let leaf_at = op.path.len().saturating_sub(1);
     if !pin_mapleafs(op, events, &[leaf_at])? {
         return Ok(Progress::Retry);
@@ -737,26 +765,27 @@ fn fit<'o, H: File, P: Primitives>(
     {
         return Err(drift("the leaf refused the cell its copy took"));
     }
-    settle_chain(op, events, args, e)?;
-    Ok(Progress::Done(Inserted::New))
+    settle_chains(op, events, args, e, old)?;
+    Ok(Progress::Done(done(gone)))
 }
 
-/// The end of an insert whose value takes a chain, once its cell is placed
-/// (S-STORE §6.7 "Building"; card A-5-B, ruling 2); nothing for an inline
-/// value. It releases everything but the page that holds the cell: `P` and
-/// the other ancestors, a split's other pages, and the pins and frames of the
-/// reservation. Then it builds the chain and writes its first LPID into the
-/// cell. The cell's latch is not released from the cell's placing to the
-/// operation's end.
-fn settle_chain<H: File, P: Primitives>(
+/// The end of a put whose value takes a chain, or that replaced an entry
+/// with one, once its cell is placed (S-STORE §6.7; cards A-5-B and A-5-C);
+/// nothing otherwise. It releases everything but the page that holds the
+/// cell: `P` and every other page once, before both. Then it frees the old
+/// chain, builds the new one ("it frees the old chain before it builds the
+/// new one") and patches its first LPID into the cell. The cell's latch is
+/// not released from the cell's placing to the operation's end.
+fn settle_chains<H: File, P: Primitives>(
     op: &mut Op<'_, H, P>,
     events: Events<'_>,
     args: &Args<'_>,
     e: u32,
+    old: Option<ChainRef>,
 ) -> Result<(), StoreError> {
-    let Some(data) = args.data else {
+    if old.is_none() && args.data.is_none() {
         return Ok(());
-    };
+    }
     // The cell's page: the path's leaf, or a page the split made.
     let mut at = None;
     for (j, page) in op.new_pages.iter().enumerate() {
@@ -789,6 +818,12 @@ fn settle_chain<H: File, P: Primitives>(
     // Only the event names the page.
     #[cfg(not(feature = "test-hooks"))]
     let _ = lpid;
+    if let Some(old) = old {
+        chain::free(op, events, e, old)?;
+    }
+    let Some(data) = args.data else {
+        return Ok(());
+    };
     let first = chain::build(op, events, e, data)?;
     let page: &mut [u8] = match (op.new_pages.first_mut(), op.path.last_mut()) {
         (Some(page), _) => page,
@@ -798,6 +833,16 @@ fn settle_chain<H: File, P: Primitives>(
     let i = page::leaf_find(page, args.key)?
         .map_err(|_| internal("the leaf lost the cell the insert placed"))?;
     page::leaf_patch_tail(page, i, &first.to_le_bytes())
+}
+
+/// What a put that placed its cell answers: `gone` holds the slot it
+/// replaced.
+fn done(gone: &[usize]) -> Put {
+    if gone.is_empty() {
+        Put::New
+    } else {
+        Put::Replaced
+    }
 }
 
 /// The page kind a new page of the plan is created as.
