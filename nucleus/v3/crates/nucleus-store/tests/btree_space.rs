@@ -688,7 +688,8 @@ fn check_one_child_sweep(calls: &[Call]) -> Result<(), StoreError> {
             position: Position::After(side_key(0x01, 0)?),
             cascade: Some(Cascade {
                 level: 2,
-                junction: false
+                junction: false,
+                fence: None,
             }),
             skips: 0
         },
@@ -698,7 +699,8 @@ fn check_one_child_sweep(calls: &[Call]) -> Result<(), StoreError> {
         calls[1].pos.cascade,
         Some(Cascade {
             level: 3,
-            junction: false
+            junction: false,
+            fence: None,
         }),
         "finish goes up to the root"
     );
@@ -706,7 +708,8 @@ fn check_one_child_sweep(calls: &[Call]) -> Result<(), StoreError> {
         calls[2].pos.cascade,
         Some(Cascade {
             level: 2,
-            junction: false
+            junction: false,
+            fence: None,
         }),
         "the root is again an inner page with one child: one level down"
     );
@@ -902,7 +905,8 @@ fn sweep_step_shape() -> Result<(), StoreError> {
         pos.cascade,
         Some(Cascade {
             level: 2,
-            junction: false
+            junction: false,
+            fence: None,
         })
     );
     assert_eq!(pos.position, Position::After(side_key(0x03, 19)?));
@@ -1117,7 +1121,8 @@ fn sweep_visits_every_leaf_once() -> Result<(), StoreError> {
             calls[3].pos.cascade,
             Some(Cascade {
                 level: 2,
-                junction: false
+                junction: false,
+                fence: Some(sep(6)),
             }),
             "(ii): leaf 4 is page 5's rightmost child"
         );
@@ -1134,14 +1139,16 @@ fn sweep_visits_every_leaf_once() -> Result<(), StoreError> {
             calls[8].pos.cascade,
             Some(Cascade {
                 level: 2,
-                junction: false
+                junction: false,
+                fence: None,
             })
         );
         assert_eq!(
             calls[9].pos.cascade,
             Some(Cascade {
                 level: 3,
-                junction: false
+                junction: false,
+                fence: None,
             }),
             "(ii): page 10 is the root's rightmost child: finish goes up"
         );
@@ -1202,7 +1209,8 @@ fn sweep_resumes_mid_cascade() -> Result<(), StoreError> {
             position: at_leaf_4.clone(),
             cascade: Some(Cascade {
                 level: 2,
-                junction: false
+                junction: false,
+                fence: Some(sep(6)),
             }),
             skips: 0
         },
@@ -1214,7 +1222,8 @@ fn sweep_resumes_mid_cascade() -> Result<(), StoreError> {
             position: at_leaf_4.clone(),
             cascade: Some(Cascade {
                 level: 2,
-                junction: true
+                junction: true,
+                fence: Some(sep(6)),
             }),
             skips: 0
         },
@@ -1432,7 +1441,8 @@ fn sweep_passes_an_empty_leaf() -> Result<(), StoreError> {
             calls[2].pos.cascade,
             Some(Cascade {
                 level: 2,
-                junction: false
+                junction: false,
+                fence: None,
             })
         );
         assert_eq!(calls[3].answered, Swept::Done { skips: 0 });
@@ -1483,7 +1493,8 @@ fn sweep_passes_an_empty_leaf() -> Result<(), StoreError> {
                 position: Position::From(Some(sep(2))),
                 cascade: Some(Cascade {
                     level: 2,
-                    junction: false
+                    junction: false,
+                    fence: None,
                 }),
                 skips: 0
             },
@@ -1581,7 +1592,8 @@ fn sweep_step_restarts_on_cold_page() -> Result<(), StoreError> {
             pos.cascade,
             Some(Cascade {
                 level: 2,
-                junction: false
+                junction: false,
+                fence: Some(sep(6)),
             }),
             "four calls in: finish(page 5) is due"
         );
@@ -1915,11 +1927,17 @@ fn row_i_space_height_4() -> Result<(), StoreError> {
             ],
             "(a): the packs, call by call"
         );
-        let cascade = |level: u32, junction: bool| Some(Cascade { level, junction });
-        assert_eq!(calls[1].pos.cascade, cascade(2, false), "after call 2");
+        let cascade = |level: u32, junction: bool, fence: u8| {
+            Some(Cascade {
+                level,
+                junction,
+                fence: (fence > 0).then(|| sep(fence)),
+            })
+        };
+        assert_eq!(calls[1].pos.cascade, cascade(2, false, 4), "after call 2");
         assert_eq!(
             calls[2].pos.cascade,
-            cascade(2, true),
+            cascade(2, true, 4),
             "after call 3: the inner pack (3,6) moved cells into 3"
         );
         assert_eq!(
@@ -1928,20 +1946,20 @@ fn row_i_space_height_4() -> Result<(), StoreError> {
         );
         assert_eq!(calls[4].pos.cascade, None, "after call 5");
         assert_eq!(calls[5].pos.cascade, None, "after call 6");
-        assert_eq!(calls[6].pos.cascade, cascade(2, false), "after call 7");
+        assert_eq!(calls[6].pos.cascade, cascade(2, false, 8), "after call 7");
         assert_eq!(
             calls[7].pos.cascade,
-            cascade(3, false),
+            cascade(3, false, 8),
             "after call 8: 3 is 7's rightmost child"
         );
         assert_eq!(
             calls[8].pos.cascade,
-            cascade(3, true),
+            cascade(3, true, 8),
             "after call 9: (7,14) merged and the root collapsed"
         );
         assert_eq!(
             calls[9].pos.cascade,
-            cascade(2, true),
+            cascade(2, true, 8),
             "after call 10: the junction walk's inner pack (3,10)"
         );
         assert_eq!(
@@ -1950,10 +1968,14 @@ fn row_i_space_height_4() -> Result<(), StoreError> {
         );
         assert_eq!(calls[11].pos.cascade, None, "after call 12");
         assert_eq!(calls[12].pos.cascade, None, "after call 13");
-        assert_eq!(calls[13].pos.cascade, cascade(2, false), "after call 14");
+        assert_eq!(
+            calls[13].pos.cascade,
+            cascade(2, false, 11),
+            "after call 14"
+        );
         assert_eq!(
             calls[14].pos.cascade,
-            cascade(2, true),
+            cascade(2, true, 11),
             "after call 15: (3,13) merged and the root collapsed"
         );
         assert_eq!(
@@ -1962,7 +1984,7 @@ fn row_i_space_height_4() -> Result<(), StoreError> {
         );
         assert_eq!(calls[16].pos.cascade, None, "after call 17");
         assert_eq!(calls[17].pos.cascade, None, "after call 18");
-        assert_eq!(calls[18].pos.cascade, cascade(2, false), "after call 19");
+        assert_eq!(calls[18].pos.cascade, cascade(2, false, 0), "after call 19");
         assert_eq!(
             calls[19].pos.cascade, None,
             "after call 20: the root has two children"
@@ -2129,7 +2151,8 @@ fn row_i_space_height_4() -> Result<(), StoreError> {
             calls[35].pos.cascade,
             Some(Cascade {
                 level: 2,
-                junction: false
+                junction: false,
+                fence: Some(long_sep(37, 32)),
             }),
             "(b): after c, the leaf step, finish(Big) is due"
         );
@@ -2146,7 +2169,8 @@ fn row_i_space_height_4() -> Result<(), StoreError> {
             calls[38].pos.cascade,
             Some(Cascade {
                 level: 2,
-                junction: false
+                junction: false,
+                fence: None,
             }),
             "(b): after X's last leaf"
         );
@@ -2154,7 +2178,8 @@ fn row_i_space_height_4() -> Result<(), StoreError> {
             calls[39].pos.cascade,
             Some(Cascade {
                 level: 3,
-                junction: false
+                junction: false,
+                fence: None,
             }),
             "(b): X is the root's rightmost child: finish goes up"
         );
@@ -2282,7 +2307,8 @@ fn row_i_space_forced_skip() -> Result<(), StoreError> {
         calls[11].pos.cascade,
         Some(Cascade {
             level: 2,
-            junction: false
+            junction: false,
+            fence: None,
         }),
         "after call 13"
     );
@@ -2734,6 +2760,7 @@ fn sweep_step_skips_a_tree_past_the_height_bound() -> Result<(), StoreError> {
         let cascade = Some(Cascade {
             level: 2,
             junction: false,
+            fence: None,
         });
         // B1: the leaf step, which has no `R` and no mark: nothing is done.
         let mut pos = SweepPos::start();
@@ -3343,6 +3370,7 @@ fn sweep_step_refuses_a_cascade_at_level_one() -> Result<(), StoreError> {
             cascade: Some(Cascade {
                 level,
                 junction: false,
+                fence: None,
             }),
             skips: 0,
         };
@@ -3479,7 +3507,8 @@ fn sweep_resumes_at_the_lowest_fence() -> Result<(), StoreError> {
         calls[3].pos.cascade,
         Some(Cascade {
             level: 2,
-            junction: false
+            junction: false,
+            fence: Some(sep(6)),
         }),
         "after call 4: finish(C) is due"
     );
@@ -3640,7 +3669,8 @@ fn sweep_junction_walk_ends_at_a_page_not_under_quarter() -> Result<(), StoreErr
             position: Position::After(side_key(4, 33)?),
             cascade: Some(Cascade {
                 level: 3,
-                junction: true
+                junction: true,
+                fence: Some(sep(6)),
             }),
             skips: 0
         },
@@ -3775,7 +3805,8 @@ fn sweep_finish_counts_an_inner_packs_skip() -> Result<(), StoreError> {
         calls[2].pos.cascade,
         Some(Cascade {
             level: 2,
-            junction: false
+            junction: false,
+            fence: Some(sep(0x02)),
         }),
         "after call 3: finish(x) is due"
     );
@@ -4154,6 +4185,7 @@ fn sweep_pins_a_cold_mapleaf_before_it_mutates() -> Result<(), StoreError> {
         cascade: Some(Cascade {
             level: 3,
             junction: false,
+            fence: None,
         }),
         skips: 0,
     };

@@ -292,6 +292,7 @@ fn collapse_pins_the_roots_cold_mapleaf_before_it_mutates() -> Result<(), StoreE
         cascade: Some(Cascade {
             level: 3,
             junction: false,
+            fence: None,
         }),
         skips: 0,
     };

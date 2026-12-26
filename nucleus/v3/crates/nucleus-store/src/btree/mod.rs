@@ -586,8 +586,8 @@ pub enum Position {
 /// "Addressing": "count levels from the leaves (a leaf is level 1). Each
 /// page of the cascade is addressed by `x` and its level: the page at that
 /// level on the path to `x`"; "The token records the cascade's progress
-/// (`x`, the current level, and whether a junction walk is under way)").
-/// `x` is the position's own key ([`SweepPos::position`]) and is not stored
+/// (`x`, the current level, and whether a junction walk is under way)"), and by
+/// the fence the sweep goes on from. `x` is the position's own key ([`SweepPos::position`]) and is not stored
 /// twice (card A-4b-B, Notes Q1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cascade {
@@ -601,6 +601,12 @@ pub struct Cascade {
     /// junction walk": it "has just gained cells from its right neighbour")
     /// rather than its `finish` (§10.4 step 5).
     pub junction: bool,
+    /// The fence `f` of the leaf step that started the cascade (§10.4 step 1),
+    /// `None` for "tree end": that step saw every entry below it, so the sweep
+    /// goes on from it when the cascade ends. It is not read again: beside the
+    /// sweep a merge may bring entries at or above `f` below a page of the
+    /// path, and the path's fence is then past them (card A-4b-SWEEP).
+    pub fence: Option<Vec<u8>>,
 }
 
 /// The traversal half of §10.4's token (card A-4b-B, Work 1; §10.4 "Fixed
