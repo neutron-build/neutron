@@ -46,7 +46,10 @@ WITH f AS (
 SELECT concat_ws('|', 'F', oid, proname, array_to_string(types, ' '), prorettype, n, provolatile, proisstrict,
  coalesce(answers, '-'))
 FROM done ORDER BY oid;
-WITH words AS (
+WITH RECURSIVE five(n, v) AS (SELECT 0, 1::numeric UNION ALL SELECT n + 1, v * 5 FROM five WHERE n < 1075),
+ -- Halfway between two float8 in 768 digits, the even one above and below; between two float4 in 113.
+ half(eight, below, four) AS (SELECT (18014398509481983 * a.v)::text, (18014398509481981 * a.v)::text, (33554431 * b.v)::text
+  FROM five a, five b WHERE a.n = 1075 AND b.n = 150), words AS (
  SELECT w, n FROM unnest(ARRAY['0','-0','+7',' 12 ',E'\t5\n',E'\x0b5\x0c',E'\r5\r','- 5','--5','+-5','+','-','','  ','.','-.','1.','.5','+.5e1','.e1','1 2','007','1.5x','x1.5',
   '1e3','1E+3','1e-3','1e','1e+','1e-','1e 3','1e3.5','1ee3','1e03','1_000','1.5_0','1,5',
   'nan','NaN','NAN','+nan','-nan','nan(','nan()','nan(abc_1)','nan(a-b)','nanx','na',' NaN ','nan nan',
@@ -59,10 +62,13 @@ WITH words AS (
   '0x','0x1','0X1F','-0x1.8','0x.8','0x.','0x1.','0x1p3','0x1P-3','0x1p','0x1p+','0x1p-','0x1.8p1x','0x1g','0x1e3','+0x1p+1','0x1p1024','0x1.fffffffffffffp1023','0x1.fffffffffffff7p1023','0x1.fffffffffffff8p1023','0x1.fffffep127','0x1.ffffffp127','0x1.fffffefffffffp127','0x1p128',
   '0x1p-1074','0x1p-1075','0x1.8p-1075','0x1.00000000000001p-1075','0x1p-1076','0x1p-149','0x1p-150','0x1.8p-150','0x1.000001p0','0x1.000003p0','0x1.00000100000000000000000001p0','0x1.00000000000008p0','0x1.00000000000018p0','0x1.000000000000080000000000000000001p0','0x0p99999','0x1p99999999999999999999','0x1p-99999999999999999999','0x00000000000000000000000000000001','0x123456789abcdef0123456789',
   '0x0.00000000000000000000000000000001p128','0b1','0o7','1f','1d','1.5L','abc','١',U&'\00a01','1e5 ',U&'1\00a0','e5','E','0x1.8p1.5','1..5','1.5.','0.','-.0','00.10'])
- WITH ORDINALITY u(w, n)), long(w, n) AS (VALUES
+ WITH ORDINALITY u(w, n)), long(w, n) AS (SELECT w, n FROM half, LATERAL (VALUES
  (1, repeat('0', 800) || '1'), (2, '1' || repeat('0', 400)), (3, '0.' || repeat('0', 400) || '1'), (4, '0.' || repeat('0', 400) || '1e401'), (5, '1' || repeat('0', 400) || 'e-400'),
  (6, '9007199254740993.' || repeat('0', 900)), (7, '9007199254740993.' || repeat('0', 900) || '1'), (8, '16777217.' || repeat('0', 900) || '1'), (9, '0x1.00000000000008' || repeat('0', 900) || '1p0'),
- (10, '1e' || repeat('0', 400) || '5'), (11, repeat('9', 309)), (12, repeat('1', 900) || 'e-899'))
+ (10, '1e' || repeat('0', 400) || '5'), (11, repeat('9', 309)), (12, repeat('1', 900) || 'e-899'),
+ (13, eight || 'e-1075'), (14, eight || '0e-1076'), (15, eight || '1e-1076'), (16, below || 'e-1075'), (17, below || repeat('0', 900) || '1e-1976'),
+ (18, substr(below, 1, 767) || '4' || repeat('9', 40) || 'e-1115'), (19, '0.' || repeat('0', 900) || eight || 'e593'), (20, '-0.' || repeat('0', 900) || below || '1e593'),
+ (21, four || 'e-150'), (22, four || repeat('0', 900) || '1e-1051'), (23, '0.' || repeat('0', 900) || four || 'e863')) all_long(w, n))
 SELECT concat_ws('|', 'I', ty::oid, replace(replace(replace(replace(replace(w, E'\t', '\t'), E'\n', '\n'), E'\x0b', '\v'), E'\x0c', '\f'), E'\r', '\r'),
  replace(replace(replace(replace(replace(answer(format('SELECT %L::%s', w, ty)), E'\t', '\t'), E'\n', '\n'), E'\x0b', '\v'), E'\x0c', '\f'), E'\r', '\r'))
 FROM (SELECT w, n FROM words UNION ALL SELECT n, 1000 + w FROM long) all_words, unnest('{float4,float8}'::regtype[]) t(ty) ORDER BY ty::oid, n;

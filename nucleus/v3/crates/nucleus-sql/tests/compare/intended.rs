@@ -178,24 +178,6 @@ pub const INTENDED: &[Line] = &[
         "Card C-4d-1.",
     ),
     waits(
-        "sum of numeric",
-        "not supported yet: the aggregate with OID 2114",
-        &[
-            "aggregate sum(numeric)",
-            "SELECT sum(v.x) FROM (SELECT avg(",
-        ],
-        "numeric's arithmetic: after card C-4b-F2.",
-    ),
-    waits(
-        "avg of numeric",
-        "not supported yet: the aggregate with OID 2103",
-        &[
-            "aggregate avg(numeric)",
-            "SELECT avg(v.x) FROM (SELECT avg(",
-        ],
-        "numeric's arithmetic: after card C-4b-F2.",
-    ),
-    waits(
         "FILTER",
         "not supported yet: FILTER",
         &[") FILTER (WHERE "],

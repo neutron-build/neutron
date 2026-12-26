@@ -38,6 +38,8 @@ func	1711	pg_catalog	ceil	f	1	numeric	numeric	-	false
 func	1712	pg_catalog	floor	f	1	numeric	numeric	-	false
 func	1728	pg_catalog	mod	f	2	numeric,numeric	numeric	-	false
 func	1730	pg_catalog	sqrt	f	1	numeric	numeric	-	false
+func	1973	pg_catalog	div	f	2	numeric,numeric	numeric	-	false
+func	1980	pg_catalog	numeric_div_trunc	f	2	numeric,numeric	numeric	-	false
 func	2167	pg_catalog	ceiling	f	1	numeric	numeric	-	false
 func	2170	pg_catalog	width_bucket	f	4	numeric,numeric,numeric,integer	integer	-	false
 func	2308	pg_catalog	ceil	f	1	double precision	double precision	-	false
@@ -45,7 +47,10 @@ func	2309	pg_catalog	floor	f	1	double precision	double precision	-	false
 func	2310	pg_catalog	sign	f	1	double precision	double precision	-	false
 func	2320	pg_catalog	ceiling	f	1	double precision	double precision	-	false
 func	3218	pg_catalog	width_bucket	f	2	anycompatible,anycompatiblearray	integer	-	false
+func	3281	pg_catalog	scale	f	1	numeric	integer	-	false
 func	4112	pg_catalog	trunc	f	1	macaddr8	macaddr8	-	false
+func	5042	pg_catalog	min_scale	f	1	numeric	integer	-	false
+func	5043	pg_catalog	trim_scale	f	1	numeric	numeric	-	false
 func	5044	pg_catalog	gcd	f	2	integer,integer	integer	-	false
 func	5045	pg_catalog	gcd	f	2	bigint,bigint	bigint	-	false
 func	5046	pg_catalog	lcm	f	2	integer,integer	integer	-	false

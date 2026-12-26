@@ -417,7 +417,11 @@ macro_rules! digits {
     }};
 }
 
-fn numerics((x, a): (Num, &Vector), (y, b): (Num, &Vector)) -> Result<Ordering, ExecError> {
+/// The order of two numerics.
+pub(crate) fn numerics(
+    (x, a): (Num, &Vector),
+    (y, b): (Num, &Vector),
+) -> Result<Ordering, ExecError> {
     if let (
         Num::Small { digits: x, scale },
         Num::Small {

@@ -154,7 +154,7 @@ fn width_bucket_answers_as_postgres_does() {
     assert_eq!(count, 144);
 }
 
-/// 187 words read as each of the two.
+/// 198 words read as each of the two.
 #[test]
 fn texts_are_read_as_postgres_does() {
     let mut count: BTreeMap<&str, usize> = BTreeMap::new();
@@ -170,7 +170,7 @@ fn texts_are_read_as_postgres_does() {
         assert_eq!(got, plain(row[3]), "{word:?}");
         *count.entry(row[1]).or_default() += 1;
     }
-    assert_eq!(count.into_values().collect::<Vec<_>>(), [187; 2]);
+    assert_eq!(count.into_values().collect::<Vec<_>>(), [198; 2]);
 }
 
 /// A cell of a number.
@@ -197,6 +197,64 @@ fn written(ty: Type, value: Value, digits: i32) -> String {
     let done = output.call(&[Arc::new(arg)], &[ty], rows, &mut out, TEXT, &cx);
     done.unwrap();
     out.get_text(0).unwrap().to_owned()
+}
+
+/// Why the kernel keeps 768 digits of a long text: so many has the longest number halfway between
+/// two float8, and one between two float4 has 113.
+#[test]
+fn no_number_halfway_has_more_than_768_digits() {
+    let digits_of = |bits: u32, twos: usize| {
+        // 2^bits - 1, the greatest odd one, times 5 for each division by 2, in digits.
+        let mut digits: Vec<u32> = (2_u64.pow(bits) - 1)
+            .to_string()
+            .bytes()
+            .rev()
+            .map(|digit| u32::from(digit - b'0'))
+            .collect();
+        for _ in 0..twos {
+            let mut carry = 0;
+            for digit in &mut digits {
+                let five = *digit * 5 + carry;
+                (*digit, carry) = (five % 10, five / 10);
+            }
+            digits.extend((carry > 0).then_some(carry));
+        }
+        digits.len()
+    };
+    assert_eq!((digits_of(54, 1075), digits_of(25, 150)), (768, 113));
+}
+
+/// Every NaN has the hash of the others, whatever its sign.
+#[test]
+fn a_negative_nan_hashes_as_nan() {
+    let hash = |function: u32, value: Value| {
+        let (cx, _) = context(1 << 20, 1);
+        let ty = Type::of(if matches!(value, Value::Float4(_)) {
+            700
+        } else {
+            701
+        });
+        let arg = vector(ty.form().unwrap(), &[value], &cx.account).unwrap();
+        let types = (&[ty][..], Type::of(23));
+        words::call(
+            nucleus_exec::functions::function(function).unwrap(),
+            types,
+            vec![arg],
+            1,
+        )
+    };
+    assert_eq!(
+        hash(451, Value::Float4(-f32::NAN)),
+        hash(451, Value::Float4(f32::NAN))
+    );
+    assert_eq!(
+        hash(452, Value::Float8(-f64::NAN)),
+        hash(452, Value::Float8(f64::NAN))
+    );
+    assert_ne!(
+        hash(452, Value::Float8(f64::NAN)),
+        hash(452, Value::Float8(1.0))
+    );
 }
 
 /// `extra_float_digits` from -15 to 3, and the shortest text of values whose neighbours are near it.

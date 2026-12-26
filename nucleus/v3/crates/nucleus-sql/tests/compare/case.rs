@@ -357,7 +357,10 @@ impl Printer {
                 // for one of an unknown type 17.11 looks for a function.
                 let cast = self.fenced
                     && args.len() == 1
-                    && rule.pieces[0].strip_suffix('(') == Some(short(rule.ty));
+                    && rule.pieces[0]
+                        .strip_suffix('(')
+                        .map(|name| name.trim_matches('"'))
+                        == Some(short(rule.ty));
                 for (n, arg) in args.iter().enumerate() {
                     match arg {
                         Expr::Literal(value, _, Style::Bare) if cast && !is_bad(rule.ty, value) => {

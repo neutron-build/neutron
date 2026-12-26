@@ -3310,6 +3310,14 @@ fn t_surface_parenthesized() {
         let error = support::bind(&c, "postgres", DEFAULT_PATH, sql).expect_err(sql);
         assert_eq!(support::parts(&error).0, "42601", "{sql}");
     }
+    // Without a parenthesis they are names.
+    run(
+        &c,
+        "postgres",
+        DEFAULT_PATH,
+        "SELECT ceil, q.floor FROM (SELECT 1 AS ceil, 'x'::text AS floor) q WHERE ceil > 0",
+        Expect::Outputs(&[("ceil", "integer"), ("floor", "text")]),
+    );
     all_fail(
         &c,
         unsupported("wildcards in expressions"),

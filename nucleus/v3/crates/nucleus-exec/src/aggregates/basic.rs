@@ -5,14 +5,15 @@ use std::cmp::Ordering;
 use std::ops::Range;
 use std::sync::Arc;
 
-use super::{Aggregate, Input, States};
+use super::{Aggregate, Input, Made, States, numeric};
 use crate::error::ExecError;
 use crate::functions::Fault;
+use crate::functions::numeric::write;
 use crate::keys::{Direction, Keys, Side};
 use crate::memory::{Account, List};
 use crate::rows::RowStore;
 use crate::types::Type;
-use crate::vector::{Cell, Form, Kind, Num, Vector};
+use crate::vector::{Cell, Form, Kind, Vector};
 
 /// In the order of the names. The OIDs are those of 17.11's `pg_proc`.
 pub(super) const AGGREGATES: &[Aggregate] = &[
@@ -21,11 +22,13 @@ pub(super) const AGGREGATES: &[Aggregate] = &[
     Aggregate::new(2109, "sum", 1, fold::<SumInt<i16>>),
     Aggregate::new(2108, "sum", 1, fold::<SumInt<i32>>),
     Aggregate::new(2107, "sum", 1, fold::<SumNumeric>),
+    Aggregate::new(2114, "sum", 1, numeric::sum),
     Aggregate::new(2110, "sum", 1, fold::<SumFloat4>),
     Aggregate::new(2111, "sum", 1, fold::<SumFloat8>),
     Aggregate::new(2102, "avg", 1, fold::<AvgInt<i16>>),
     Aggregate::new(2101, "avg", 1, fold::<AvgInt<i32>>),
     Aggregate::new(2100, "avg", 1, fold::<AvgInt<i64>>),
+    Aggregate::new(2103, "avg", 1, numeric::average),
     Aggregate::new(2104, "avg", 1, fold::<AvgFloat<f32>>),
     Aggregate::new(2105, "avg", 1, fold::<AvgFloat<f64>>),
     Aggregate::new(2517, "bool_and", 1, fold::<Bools<true>>),
@@ -61,14 +64,12 @@ pub(super) const AGGREGATES: &[Aggregate] = &[
     Aggregate::new(2051, "min", 1, smallest),
 ];
 
-type Made = Result<Box<dyn States>, ExecError>;
-
 fn no_group() -> ExecError {
     ExecError::Internal("a group that its aggregate does not have")
 }
 
 /// `items` to `len` of them, the new ones empty.
-fn resize<T: Default>(items: &mut List<T>, len: usize) -> Result<(), ExecError> {
+pub(super) fn resize<T: Default>(items: &mut List<T>, len: usize) -> Result<(), ExecError> {
     items.room(len.saturating_sub(items.len()))?;
     while items.len() < len {
         items.push(T::default())?;
@@ -237,7 +238,7 @@ impl Step for SumNumeric {
         if state.count == 0 {
             return out.set_null(row, true);
         }
-        numeric(
+        write(
             out,
             row,
             state.sum.is_negative(),
@@ -278,7 +279,7 @@ where
         }
         // Half goes away from 0.
         digits += u128::from(left * 2 >= count);
-        numeric(out, row, state.sum.is_negative(), digits, scale)
+        write(out, row, state.sum.is_negative(), digits, scale)
     }
 }
 
@@ -297,41 +298,6 @@ fn quotient_scale(sum: u128, count: u128) -> u16 {
     let weight: i32 = over - under - i32::from(a <= b);
     // From 0 to 36.
     u16::try_from(16 - weight * 4).unwrap_or(0)
-}
-
-/// Write a finite numeric of these digits, so many of them after the point: as [`Num::Small`]
-/// whenever it is one (V5 of [`crate::vector`]), else with a byte for each digit.
-fn numeric(
-    out: &mut Vector,
-    row: usize,
-    negative: bool,
-    digits: u128,
-    scale: u16,
-) -> Result<(), ExecError> {
-    let small = i128::try_from(digits).map(|digits| if negative { -digits } else { digits });
-    let small = small.ok().and_then(|digits| i64::try_from(digits).ok());
-    let cell = match small {
-        Some(digits) => Num::Small { digits, scale },
-        None => {
-            // The sign, the scale and the count in 9 bytes, then at most 39 digits.
-            let mut bytes = [0; 48];
-            let (mut left, mut from) = (digits, bytes.len());
-            while left > 0 {
-                from -= 1;
-                // Below 10.
-                bytes[from] = (left % 10) as u8;
-                left /= 10;
-            }
-            let count = (bytes.len() - from) as u32;
-            let head = from - 9;
-            bytes[head] = u8::from(negative);
-            bytes[head + 1..head + 5].copy_from_slice(&u32::from(scale).to_be_bytes());
-            bytes[head + 5..from].copy_from_slice(&count.to_be_bytes());
-            Num::Big(out.store(&bytes[head..])?)
-        }
-    };
-    out.cells_mut::<Num>()?[row] = cell;
-    Ok(())
 }
 
 #[cold]

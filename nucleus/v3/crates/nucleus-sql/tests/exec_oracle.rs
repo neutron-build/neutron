@@ -221,7 +221,7 @@ fn what_is_not_lowered_yet_says_so() {
         ("SELECT a = ANY (ARRAY[b]) FROM z", "ANY and ALL"),
         ("SELECT ARRAY[a] FROM z", "ARRAY[]"),
         ("SELECT (SELECT 1) FROM z", "a subquery in an expression"),
-        ("SELECT a::numeric FROM z", "the function with OID 1740"),
+        ("SELECT a::float8 ^ 2 FROM z", "the function with OID 232"),
         (
             "SELECT NULL::varchar[]::varchar(3)[] FROM z",
             "the length coercion of an array",

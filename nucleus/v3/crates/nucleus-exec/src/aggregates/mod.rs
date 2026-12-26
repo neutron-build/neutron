@@ -11,9 +11,10 @@
 //!   is NULL. A group that was given none is NULL, and 0 for `count`.
 //!
 //! An aggregate that is not here has no row: its caller says so by its OID, 0A000. `sum` and `avg`
-//! of numeric want the arithmetic of card C-4b-F2, those of interval that of card C-4b-F4.
+//! of interval want the arithmetic of card C-4b-F4.
 
 pub mod basic;
+mod numeric;
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -58,7 +59,8 @@ pub trait States: std::fmt::Debug + Send {
 }
 
 /// The states of one call in a plan, for an argument of this type.
-type Make = fn(Option<Type>, &Arc<dyn Account>) -> Result<Box<dyn States>, ExecError>;
+type Make = fn(Option<Type>, &Arc<dyn Account>) -> Made;
+type Made = Result<Box<dyn States>, ExecError>;
 
 /// An aggregate.
 #[derive(Debug)]
