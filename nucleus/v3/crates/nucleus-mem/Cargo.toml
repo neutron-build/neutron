@@ -1,0 +1,16 @@
+[package]
+name = "nucleus-mem"
+description = "The memory accounts of Nucleus v3 (docs/R-1-memory.md): a charge is granted before the allocation or refused at once"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+# Every layer that keeps something of a size that data decide charges it here, so this
+# crate knows none of them.
+[dependencies]
+thiserror = { workspace = true }
+
+[lints]
+workspace = true
