@@ -514,8 +514,12 @@ impl<'a> Number<'a> {
 
     /// The nearest value of the type, the even one of two; infinite when it is beyond the greatest.
     fn value<R: Float>(&self, pace: &mut Pace<'_>) -> Result<f64, ExecError> {
-        /// A number halfway between two values has at most 767 digits.
-        const MOST: usize = 767;
+        /// The most digits of a number halfway between two values. Of float8 it is m × 2^-k with m
+        /// below 2^54 and k at most 1075, so its digits are those of m × 5^k, which is below
+        /// 10^768; of float4, below 2^25 × 5^150, they are 113. So with this many digits kept, and
+        /// a mark that more came, a text is on the side of every such number that it was on: none
+        /// lies between two neighbours of so many digits.
+        const MOST: usize = 768;
         if self.zero {
             return Ok(0.0);
         }
