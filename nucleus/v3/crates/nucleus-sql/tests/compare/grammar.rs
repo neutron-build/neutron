@@ -1,0 +1,1234 @@
+//! What the generator writes. **A card adds its lines here:** a type to [`TYPES`], a form to
+//! [`FORMS`], a statement that must fail to [`WRONG`]. A function, an operator or a cast needs no
+//! line: those of the catalog are written as soon as the engine has their kernels.
+
+use crate::support;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use nucleus_exec::functions::{Volatility, function};
+use nucleus_sql::{Catalog, SchemaId};
+
+use crate::case::{Body, Case, Expr, From, Query, Rule, Statement, Style, Table, Text, quoted};
+use crate::engine::{Engine, Probe};
+
+const BOOL: u32 = 16;
+const INT4: u32 = 23;
+
+/// A type and its short name, how many of its values are tame, and its values, the tame ones first. A tame value is
+/// one that seldom makes a statement fail; the others are the edges. A type is written as soon as
+/// the engine reads its literals. Values that a mistake could take for the same stand together.
+pub const TYPES: &[(u32, &str, usize, &[&str])] = &[
+    (BOOL, "bool", 2, &["t", "f"]),
+    (
+        INT4,
+        "int4",
+        6,
+        &[
+            "1",
+            "0",
+            "2",
+            "-1",
+            "3",
+            "7",
+            "10",
+            "46341",
+            "2147483646",
+            "2147483647",
+            "-2147483647",
+            "-2147483648",
+        ],
+    ),
+    (
+        25,
+        "text",
+        5,
+        &[
+            "1",
+            "0",
+            "42",
+            "-7",
+            " 3 ",
+            "",
+            "A",
+            "a",
+            "a ",
+            " a",
+            "ab",
+            "b",
+            "2147483647",
+            "2147483648",
+            "-2147483648",
+            "-2147483649",
+            "0x1F",
+            "-0b11",
+            "0o17",
+            "0x",
+            "1_000",
+            "1__0",
+            "_1",
+            "+5",
+            "- 5",
+            "1.0",
+            "1e3",
+            "t",
+            "TRUE",
+            "tr",
+            "no",
+            "of",
+            "o",
+            "on",
+            "NULL",
+            "null",
+            "'",
+            "\"",
+            "\\",
+            "\\N",
+            "a\tb",
+            "a\nb",
+            "3\n",
+            "%",
+            "_",
+            "é",
+            "e\u{301}",
+            "ß",
+            "İ",
+            "٣",
+            "😀",
+            "\u{feff}1",
+            "\u{a0}1",
+            "a long text, longer than any that a cell would hold beside its length: 0123456789",
+        ],
+    ),
+    (
+        1043,
+        "varchar",
+        3,
+        &["1", "x", "42", "", " ", "x ", "é😀", "'\\\"", "NULL"],
+    ),
+    (
+        21,
+        "int2",
+        4,
+        &["1", "0", "-1", "2", "181", "182", "32767", "-32768"],
+    ),
+    (
+        20,
+        "int8",
+        4,
+        &[
+            "1",
+            "0",
+            "-1",
+            "2",
+            "2147483648",
+            "-2147483649",
+            "3037000500",
+            "9223372036854775807",
+            "-9223372036854775808",
+        ],
+    ),
+    (
+        700,
+        "float4",
+        4,
+        &[
+            "1",
+            "0",
+            "-1.5",
+            "0.1",
+            "-0",
+            "NaN",
+            "Infinity",
+            "-Infinity",
+            "3.4028235e38",
+            "1e-45",
+            "16777217",
+        ],
+    ),
+    (
+        701,
+        "float8",
+        4,
+        &[
+            "1",
+            "0",
+            "-1.5",
+            "0.1",
+            "-0",
+            "NaN",
+            "Infinity",
+            "-Infinity",
+            "1.7976931348623157e308",
+            "5e-324",
+            "9007199254740993",
+            "0.30000000000000004",
+        ],
+    ),
+    (
+        1700,
+        "numeric",
+        5,
+        &[
+            "1",
+            "0",
+            "-1.5",
+            "0.1",
+            "1.00",
+            "0.00",
+            "NaN",
+            "Infinity",
+            "-Infinity",
+            "9223372036854775808",
+            "0.0000000000000000001",
+            "99999999999999999999.99999",
+            "1e40",
+        ],
+    ),
+    (
+        17,
+        "bytea",
+        3,
+        &[
+            "\\x",
+            "\\x00",
+            "\\x61",
+            "\\xff00ff",
+            "\\x6162636465666768696a6b6c6d6e6f70",
+        ],
+    ),
+    (
+        1082,
+        "date",
+        3,
+        &[
+            "2000-01-01",
+            "2024-02-29",
+            "1999-12-31",
+            "0001-01-01 BC",
+            "5874897-12-31",
+            "infinity",
+            "-infinity",
+        ],
+    ),
+    (
+        1083,
+        "time",
+        3,
+        &[
+            "00:00:00",
+            "12:34:56.789",
+            "01:00:00",
+            "24:00:00",
+            "23:59:59.999999",
+        ],
+    ),
+    (
+        1114,
+        "timestamp",
+        3,
+        &[
+            "2000-01-01 00:00:00",
+            "2024-02-29 12:34:56.789",
+            "1999-12-31 23:59:59",
+            "infinity",
+            "-infinity",
+            "294276-12-31 23:59:59.999999",
+        ],
+    ),
+    (
+        1184,
+        "timestamptz",
+        3,
+        &[
+            "2000-01-01 00:00:00+00",
+            "2024-02-29 12:34:56.789+00",
+            "1999-12-31 23:59:59+05:30",
+            "infinity",
+            "-infinity",
+        ],
+    ),
+    (
+        1186,
+        "interval",
+        3,
+        &[
+            "0",
+            "1 day",
+            "1 mon -2 days 03:04:05.6",
+            "30 days",
+            "1 mon",
+            "-1 year",
+            "infinity",
+            "-infinity",
+            "178000000 years",
+        ],
+    ),
+    (
+        2950,
+        "uuid",
+        2,
+        &[
+            "00000000-0000-0000-0000-000000000000",
+            "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11",
+            "ffffffff-ffff-ffff-ffff-ffffffffffff",
+        ],
+    ),
+    (
+        3802,
+        "jsonb",
+        3,
+        &[
+            "1",
+            "null",
+            "{\"a\": 1}",
+            "[]",
+            "{}",
+            "[1, \"x\", null]",
+            "\"é\"",
+            "1.0",
+        ],
+    ),
+];
+
+/// Texts that are no value of a type: 22P02 or 22003 as the statement is bound.
+const BAD: &[(u32, &str)] = &[
+    (INT4, "abc"),
+    (INT4, ""),
+    (INT4, "2147483648"),
+    (INT4, "1 2"),
+    (BOOL, "maybe"),
+    (BOOL, ""),
+];
+
+/// The forms that are no function and no operator of the catalog: the type of the value, the
+/// text, and how often. `{T}` and `{U}` are any type, the same one in the whole form; every
+/// other `{…}` is the type of that name.
+pub const FORMS: &[(&str, &str, usize)] = &[
+    ("T", "CASE WHEN {bool} THEN {T} ELSE {T} END", 3),
+    ("T", "CASE WHEN {bool} THEN {T} WHEN {bool} THEN {T} END", 2),
+    (
+        "T",
+        "CASE {U} WHEN {U} THEN {T} WHEN {U} THEN {T} ELSE {T} END",
+        2,
+    ),
+    ("T", "coalesce({T}, {T})", 2),
+    ("T", "coalesce({T}, {T}, {T})", 1),
+    ("T", "nullif({T}, {T})", 2),
+    ("T", "greatest({T}, {T})", 1),
+    ("T", "least({T}, {T}, {T})", 1),
+    ("T", "(SELECT {T})", 1),
+    ("bool", "({bool} AND {bool})", 8),
+    ("bool", "({bool} OR {bool})", 8),
+    ("bool", "({bool} AND {bool} AND {bool})", 3),
+    ("bool", "({bool} OR {bool} OR {bool})", 3),
+    ("bool", "(NOT {bool})", 6),
+    ("bool", "({T} IS NULL)", 4),
+    ("bool", "({T} IS NOT NULL)", 3),
+    ("bool", "({bool} IS TRUE)", 2),
+    ("bool", "({bool} IS NOT TRUE)", 2),
+    ("bool", "({bool} IS FALSE)", 2),
+    ("bool", "({bool} IS NOT FALSE)", 2),
+    ("bool", "({bool} IS UNKNOWN)", 2),
+    ("bool", "({bool} IS NOT UNKNOWN)", 2),
+    ("bool", "({T} IS DISTINCT FROM {T})", 2),
+    ("bool", "({T} IS NOT DISTINCT FROM {T})", 2),
+    ("bool", "({T} BETWEEN {T} AND {T})", 2),
+    ("bool", "({T} NOT BETWEEN {T} AND {T})", 2),
+    ("bool", "({T} BETWEEN SYMMETRIC {T} AND {T})", 1),
+    ("bool", "({T} IN ({T}))", 1),
+    ("bool", "({T} IN ({T}, {T}))", 2),
+    ("bool", "({T} NOT IN ({T}, {T}, {T}))", 2),
+    ("bool", "({T} = ANY (ARRAY[{T}, {T}]))", 1),
+];
+
+/// Whole statements that the tree of `case.rs` has no part for: the name, the tables whose columns
+/// their expressions read, and the text. A `{type}` is an expression of that type. The rows
+/// compare without their order.
+pub const SHAPES: &[(&str, &[&str], &str)] = &[
+    ("*", &["g1"], "SELECT * FROM g1 WHERE {bool}"),
+    (
+        "a table's *",
+        &["g1"],
+        "SELECT {int4}, g1.*, {text} AS last FROM g1",
+    ),
+    (
+        "queries in parentheses",
+        &["g3"],
+        "((SELECT {int4}, {bool} FROM g3 WHERE {bool}) LIMIT 3) OFFSET 1",
+    ),
+    (
+        "LIMIT in a subquery",
+        &["g3"],
+        "SELECT n FROM (SELECT {int4} AS n FROM g3 LIMIT 4) v OFFSET 1 LIMIT ALL",
+    ),
+    (
+        "columns named by an alias",
+        &["g1"],
+        "SELECT q.y, q.x FROM (SELECT {int4}, {text} FROM g1) AS q (x, y)",
+    ),
+    (
+        "a value read twice",
+        &["g1"],
+        "SELECT v.x, v.x, v.x IS NULL FROM (SELECT {int4} AS x FROM g1 WHERE {bool}) v",
+    ),
+    (
+        "WITH",
+        &["g1"],
+        "WITH w AS (SELECT {int4} AS n FROM g1) SELECT n FROM w",
+    ),
+    (
+        "BETWEEN SYMMETRIC, a parenthesis",
+        &["g1"],
+        "SELECT a BETWEEN SYMMETRIC (b) AND {int4} FROM g1",
+    ),
+    (
+        "FETCH FIRST, a parenthesis",
+        &["g3"],
+        "SELECT {int4} FROM g3 FETCH FIRST (1 + 1) ROWS ONLY",
+    ),
+    (
+        "a type's name before NULL",
+        &["g1"],
+        "SELECT int8(NULL), {int4} FROM g1",
+    ),
+    (
+        "a NULL condition ends the row",
+        &["g1"],
+        "SELECT {int4} FROM g1 WHERE a > NULL AND b / 0 > 1",
+    ),
+    (
+        "inner join",
+        &["g1", "g2"],
+        "SELECT {int4}, {bool} FROM g1 JOIN g2 ON g1.a = g2.a AND {bool}",
+    ),
+    (
+        "left join",
+        &["g1", "g2"],
+        "SELECT {int4}, {int4} FROM g1 LEFT JOIN g2 ON g1.a = g2.a WHERE {bool}",
+    ),
+    (
+        "full join",
+        &["g1", "g2"],
+        "SELECT {int4}, {text} FROM g1 FULL JOIN g2 ON g1.a = g2.a",
+    ),
+    (
+        "cross join",
+        &["g1", "g2"],
+        "SELECT {int4}, {bool} FROM g1, g2 WHERE {bool}",
+    ),
+    ("count(*)", &["g3"], "SELECT count(*) FROM g3 WHERE {bool}"),
+    (
+        "GROUP BY",
+        &["g3"],
+        "SELECT count(*), {int4} FROM g3 WHERE {bool} GROUP BY 2",
+    ),
+    (
+        "HAVING",
+        &["g3"],
+        "SELECT a FROM g3 GROUP BY a HAVING count({int4}) > 1",
+    ),
+    (
+        "EXISTS",
+        &["g1"],
+        "SELECT {int4} FROM g1 WHERE EXISTS (SELECT 1 FROM g2 WHERE g2.a = {int4})",
+    ),
+    (
+        "IN of a query",
+        &["g1"],
+        "SELECT {int4} FROM g1 WHERE {int4} IN (SELECT a FROM g2)",
+    ),
+    (
+        "a correlated value",
+        &["g1"],
+        "SELECT (SELECT g2.a FROM g2 WHERE g2.id = {int4} LIMIT 1) FROM g1",
+    ),
+];
+
+/// What must fail while it is bound: the name, where it stands (`item`, `where`, or `all` for the
+/// whole statement) and the text. `{t}` is a table and `{c}` a column of it.
+pub const WRONG: &[(&str, &str, &str)] = &[
+    ("unknown column", "item", "nosuch"),
+    ("unknown column of a table", "item", "{t}.nosuch"),
+    ("unknown function", "item", "nosuch(1)"),
+    ("wrong number of arguments", "item", "int4pl(1)"),
+    ("unknown schema", "item", "nosuch.{t}.{c}"),
+    ("no operator", "where", "(true > 1)"),
+    ("no cast", "item", "CAST(true AS date)"),
+    (
+        "CASE of two types",
+        "item",
+        "CASE WHEN true THEN 1 ELSE true END",
+    ),
+    ("coalesce of two types", "item", "coalesce(1, true)"),
+    ("WHERE of an integer", "where", "1"),
+    ("AND of an integer", "where", "(1 AND true)"),
+    ("NOT of a text", "where", "(NOT 'a'::text)"),
+    ("aggregate in WHERE", "where", "(count(*) > 0)"),
+    ("syntax", "item", "(1 + )"),
+    ("syntax of a clause", "all", "SELECT {c} FROM WHERE true"),
+    ("unknown table", "all", "SELECT 1 FROM nosuch"),
+    (
+        "a table behind its alias",
+        "all",
+        "SELECT {t}.{c} FROM {t} AS q",
+    ),
+    (
+        "ambiguous column",
+        "all",
+        "SELECT x FROM (SELECT 1 AS x, 2 AS x) v",
+    ),
+    ("VALUES of two lengths", "all", "VALUES (1), (2, 3)"),
+    ("column in LIMIT", "all", "SELECT 1 FROM {t} LIMIT {c}"),
+    ("text in LIMIT", "all", "SELECT 1 FROM {t} LIMIT 'a'::text"),
+    (
+        "aggregate of an aggregate",
+        "all",
+        "SELECT count(count(*)) FROM {t}",
+    ),
+    ("ungrouped column", "all", "SELECT {c}, count(*) FROM {t}"),
+    ("star without FROM", "all", "SELECT *"),
+];
+
+/// Whether a literal is no value of its type: it fails while the statement is bound.
+pub fn is_bad(ty: u32, value: &Text) -> bool {
+    let bad = |text: &str| BAD.contains(&(ty, text));
+    value.as_deref().is_some_and(bad)
+}
+
+/// SplitMix64: any statement is made again from its seed.
+#[derive(Debug, Clone)]
+pub struct Rng(pub u64);
+
+impl Rng {
+    /// The next number below `n`.
+    pub fn below(&mut self, n: usize) -> usize {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        usize::try_from((z ^ (z >> 31)) % n.max(1) as u64).unwrap()
+    }
+
+    /// True so many times in a hundred.
+    pub fn percent(&mut self, n: usize) -> bool {
+        self.below(100) < n
+    }
+
+    fn pick<'a, T>(&mut self, all: &'a [T]) -> &'a T {
+        &all[self.below(all.len())]
+    }
+}
+
+/// The types and forms that the engine runs.
+#[derive(Debug, Default)]
+pub struct Grammar {
+    /// The types whose literals it reads.
+    pub types: Vec<u32>,
+    /// By result: the forms, and then the functions, operators and casts.
+    rules: BTreeMap<u32, [Vec<Arc<Rule>>; 2]>,
+    /// What the binder refuses of the catalog: written seldom, for 17.11 to say whether it does.
+    odd: Vec<Arc<Rule>>,
+    /// The [`FORMS`] that the engine refuses today, by result: written seldom.
+    refused: BTreeMap<u32, Vec<Arc<Rule>>>,
+    /// Each function of the catalog once, and the casts: asked for every pair of their values.
+    sweep: Vec<Arc<Rule>>,
+    swept: BTreeSet<u64>,
+    /// What the catalog has and the engine has no kernel for.
+    pub without_kernel: BTreeSet<String>,
+}
+
+fn type_named(name: &str) -> u32 {
+    let row = TYPES.iter().find(|row| row.1 == name);
+    row.unwrap_or_else(|| panic!("no type {name}")).0
+}
+
+fn short(ty: u32) -> &'static str {
+    TYPES.iter().find(|row| row.0 == ty).map_or("", |row| row.1)
+}
+
+/// A form's text cut at its arguments.
+fn rule(tag: String, ty: u32, text: &str, weight: usize, (t, u): (u32, u32)) -> Arc<Rule> {
+    let mut parts = text.split('{');
+    let mut pieces = vec![parts.next().unwrap().to_owned()];
+    let mut args = Vec::new();
+    for part in parts {
+        let (name, piece) = part.split_once('}').expect("{type}");
+        args.push(match name {
+            "T" => t,
+            "U" => u,
+            name => type_named(name),
+        });
+        pieces.push(piece.to_owned());
+    }
+    Arc::new(Rule {
+        tag,
+        ty,
+        pieces,
+        args,
+        weight,
+    })
+}
+
+fn with_nulls(rule: &Arc<Rule>) -> Expr {
+    let args = rule
+        .args
+        .iter()
+        .map(|ty| Expr::Literal(None, *ty, Style::Plain));
+    Expr::Form(Arc::clone(rule), args.collect())
+}
+
+/// The words among function names that SQL reads as something else.
+const WORDS: &[&str] = &[
+    "varchar",
+    "numeric",
+    "time",
+    "timestamp",
+    "interval",
+    "overlay",
+    "position",
+    "substring",
+];
+
+impl Grammar {
+    /// Ask the engine what it runs.
+    pub fn new(engine: &Engine) -> Grammar {
+        let mut grammar = Grammar::default();
+        for (ty, _, _, values) in TYPES {
+            let one = Expr::Literal(Some(values[0].to_owned()), *ty, Style::Plain);
+            if engine.probe(&one) == Probe::Runs {
+                grammar.types.push(*ty);
+            }
+        }
+        let types = grammar.types.clone();
+        for (ty, text, weight) in FORMS {
+            let us: &[u32] = if text.contains("{U}") { &types } else { &[0] };
+            for (t, u) in types.iter().flat_map(|t| us.iter().map(|u| (*t, *u))) {
+                if !text.contains("{T}") && t != types[0] {
+                    continue;
+                }
+                let ty = if *ty == "T" { t } else { type_named(ty) };
+                let rule = rule((*text).to_owned(), ty, text, *weight, (t, u));
+                if engine.probe(&with_nulls(&rule)) == Probe::Runs {
+                    grammar.add(0, rule);
+                } else {
+                    grammar.refused.entry(ty).or_default().push(rule);
+                }
+            }
+        }
+        grammar.catalog(engine);
+        for (from, to) in types.iter().flat_map(|a| types.iter().map(|b| (*a, *b))) {
+            let name = nucleus_sql::types::format_type(nucleus_sql::PgType::bare(to));
+            let of = short(from);
+            let tag = format!("{of}::{name}");
+            let rule = rule(tag.clone(), to, &format!("{{{of}}}::{name}"), 1, (0, 0));
+            if from != to && engine.probe(&with_nulls(&rule)) == Probe::Runs {
+                grammar.sweep.push(Arc::clone(&rule));
+            }
+            grammar.probed(engine, rule, tag);
+        }
+        grammar
+    }
+
+    fn add(&mut self, list: usize, rule: Arc<Rule>) {
+        self.rules.entry(rule.ty).or_default()[list].push(rule);
+    }
+
+    fn probed(&mut self, engine: &Engine, rule: Arc<Rule>, tag: String) {
+        match engine.probe(&with_nulls(&rule)) {
+            Probe::Runs => self.add(1, rule),
+            Probe::Waits => _ = self.without_kernel.insert(tag),
+            Probe::Fails => self.odd.push(rule),
+        }
+    }
+
+    /// The functions and operators of the catalog.
+    fn catalog(&mut self, engine: &Engine) {
+        let known = |ty: u32| TYPES.iter().any(|(oid, ..)| *oid == ty);
+        let schema = SchemaId(support::PG_CATALOG);
+        for (kind, name) in catalog_names() {
+            if kind == "func" {
+                for row in engine.catalog.functions(schema, name) {
+                    let plain = !row.aggregate && !row.polymorphic && row.variadic.is_none();
+                    let known = known(row.result) && row.args.iter().all(|arg| known(*arg));
+                    if !plain || !known {
+                        continue;
+                    }
+                    let args = row.args.iter().map(|arg| format!("{{{}}}", short(*arg)));
+                    let args = args.collect::<Vec<_>>().join(", ");
+                    let named = if WORDS.contains(&name) {
+                        format!("\"{name}\"")
+                    } else {
+                        quoted(name)
+                    };
+                    let tag = format!("{name}({})", args.replace(['{', '}'], ""));
+                    let rule = rule(
+                        tag.clone(),
+                        row.result,
+                        &format!("{named}({args})"),
+                        1,
+                        (0, 0),
+                    );
+                    self.of_catalog(engine, row.id.0, rule, tag);
+                }
+                continue;
+            }
+            for arity in [1, 2] {
+                for row in engine.catalog.operators(schema, name, arity) {
+                    if !known(row.right)
+                        || !known(row.result)
+                        || row.left.is_some_and(|ty| !known(ty))
+                    {
+                        continue;
+                    }
+                    let left = row.left.map(|ty| format!("{{{}}} ", short(ty)));
+                    let word = match name {
+                        "~~" => "LIKE",
+                        "!~~" => "NOT LIKE",
+                        "~~*" => "ILIKE",
+                        "!~~*" => "NOT ILIKE",
+                        name => name,
+                    };
+                    let text = format!(
+                        "({}{word} {{{}}})",
+                        left.unwrap_or_default(),
+                        short(row.right)
+                    );
+                    let tag = text.replace(['{', '}', '(', ')'], "");
+                    let rule = rule(tag.clone(), row.result, &text, 3, (0, 0));
+                    self.of_catalog(engine, row.function.id.0, rule, tag);
+                }
+            }
+        }
+    }
+
+    fn of_catalog(&mut self, engine: &Engine, id: u64, rule: Arc<Rule>, tag: String) {
+        match u32::try_from(id).ok().and_then(function) {
+            // Two calls may give two answers: the card's own tests compare those.
+            Some(kernel) if kernel.volatility == Volatility::Volatile => {}
+            Some(_) => {
+                if self.swept.insert(id) {
+                    self.sweep.push(Arc::clone(&rule));
+                }
+                self.probed(engine, rule, tag);
+            }
+            None => _ = self.without_kernel.insert(tag),
+        }
+    }
+}
+
+impl Grammar {
+    /// The names of the functions, operators and casts that are written.
+    pub fn tags(&self) -> BTreeSet<String> {
+        self.rules
+            .values()
+            .flat_map(|lists| &lists[1])
+            .map(|rule| rule.tag.clone())
+            .collect()
+    }
+}
+
+/// Each name of a function or operator in the committed rows, once.
+fn catalog_names() -> BTreeSet<(&'static str, &'static str)> {
+    let files = [
+        include_str!("../support/pg17_fixture.tsv"),
+        include_str!("../support/pg17_families.tsv"),
+    ];
+    let line = |line: &'static str| {
+        let mut fields = line.split('\t');
+        let kind = fields
+            .next()
+            .filter(|kind| ["func", "oper"].contains(kind))?;
+        Some((kind, fields.nth(2)?))
+    };
+    files
+        .iter()
+        .flat_map(|file| file.lines())
+        .filter_map(line)
+        .collect()
+}
+
+type Scope = Vec<(String, u32)>;
+
+fn select(items: Vec<(Expr, Option<String>)>, from: From, filter: Option<Expr>) -> Statement {
+    let body = Body::Select {
+        distinct: false,
+        items,
+        from,
+        filter,
+    };
+    Statement::Query(Query {
+        body,
+        order: Vec::new(),
+        limit: None,
+        offset: None,
+    })
+}
+
+/// The tables of a world, and what they are read by.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct World(pub Vec<Table>);
+
+/// One stream of tables and statements.
+#[derive(Debug)]
+pub struct Generator<'a> {
+    grammar: &'a Grammar,
+    rng: Rng,
+}
+
+impl<'a> Generator<'a> {
+    /// The stream of a seed.
+    pub fn new(grammar: &'a Grammar, seed: u64) -> Generator<'a> {
+        let rng = Rng(seed.wrapping_mul(0x2545_F491_4F6C_DD1D));
+        Generator { grammar, rng }
+    }
+
+    fn value(&mut self, ty: u32, tame: bool) -> Text {
+        if self.rng.percent(12) {
+            return None;
+        }
+        let row = TYPES.iter().find(|row| row.0 == ty);
+        let (_, _, calm, values) = row.filter(|_| self.grammar.types.contains(&ty))?;
+        let of = if tame { &values[..*calm] } else { values };
+        Some((*self.rng.pick(of)).to_owned())
+    }
+
+    /// Tables: one without a row, small ones, and one of more rows than a batch when `big`.
+    pub fn world(&mut self, big: bool) -> World {
+        let mut tables = Vec::new();
+        for (name, least, more) in [("g0", 0, 1), ("g1", 3, 5), ("g2", 1, 12), ("g3", 5, 4)] {
+            let mut columns = vec![
+                ("id", INT4, true),
+                ("a", INT4, true),
+                ("b", INT4, false),
+                ("s", 25, true),
+            ];
+            let names = ["Mixed Case", "select", "f", "h"];
+            for name in &names[..self.rng.below(5)] {
+                let ty = *self.rng.pick(&self.grammar.types);
+                columns.push((name, ty, self.rng.percent(40)));
+            }
+            let count = if big && name == "g3" {
+                1100
+            } else {
+                least + self.rng.below(more)
+            };
+            let row = |n: usize| {
+                let id = Some((n + 1).to_string());
+                let rest = columns[1..]
+                    .iter()
+                    .map(|(_, ty, tame)| self.value(*ty, *tame));
+                std::iter::once(id).chain(rest).collect()
+            };
+            tables.push(Table {
+                name: name.to_owned(),
+                rows: (0..count).map(row).collect(),
+                columns: columns
+                    .iter()
+                    .map(|(name, ty, _)| ((*name).to_owned(), *ty))
+                    .collect(),
+            });
+        }
+        World(tables)
+    }
+
+    fn leaf(&mut self, ty: u32, scope: &Scope) -> Expr {
+        let columns: Vec<_> = scope.iter().filter(|(_, of)| *of == ty).collect();
+        if !columns.is_empty() && self.rng.percent(72) {
+            let (name, ty) = (*self.rng.pick(&columns)).clone();
+            return Expr::Column(name, ty);
+        }
+        let style = match self.rng.below(20) {
+            0..11 => Style::Plain,
+            11..13 => Style::Cast,
+            13..15 => Style::Bare,
+            _ => Style::Param,
+        };
+        let tame = self.rng.percent(75);
+        Expr::Literal(self.value(ty, tame), ty, style)
+    }
+
+    fn expr(&mut self, ty: u32, depth: usize, scope: &Scope) -> Expr {
+        if depth == 0 || self.rng.percent(20) {
+            return self.leaf(ty, scope);
+        }
+        let grammar = self.grammar;
+        if let Some(rules) = grammar.refused.get(&ty).filter(|_| self.rng.percent(1)) {
+            let rule = self.rng.pick(rules);
+            return self.form(rule, depth, scope);
+        }
+        let none = [Vec::new(), Vec::new()];
+        let rules = grammar.rules.get(&ty).unwrap_or(&none);
+        let list = &rules[usize::from(self.rng.percent(55))];
+        if list.is_empty() {
+            return self.leaf(ty, scope);
+        }
+        let mut at = self.rng.below(list.iter().map(|rule| rule.weight).sum());
+        let rule = list.iter().find(|rule| {
+            let here = at < rule.weight;
+            at = at.saturating_sub(rule.weight);
+            here
+        });
+        self.form(rule.unwrap(), depth, scope)
+    }
+
+    fn form(&mut self, rule: &Arc<Rule>, depth: usize, scope: &Scope) -> Expr {
+        let args = rule.args.iter().map(|ty| self.expr(*ty, depth - 1, scope));
+        Expr::Form(Arc::clone(rule), args.collect())
+    }
+
+    fn any_type(&mut self) -> u32 {
+        let results: Vec<u32> = self.grammar.rules.keys().copied().collect();
+        if self.rng.percent(60) {
+            return *self.rng.pick(&[INT4, INT4, BOOL, 25]);
+        }
+        *self.rng.pick(&results)
+    }
+
+    /// The count of a LIMIT or an OFFSET, which reads no column.
+    fn number(&mut self) -> Expr {
+        let small = self.rng.below(5).to_string();
+        match self.rng.below(20) {
+            0 => Expr::Literal(Some("-1".to_owned()), INT4, Style::Plain),
+            1 => Expr::Literal(None, INT4, Style::Plain),
+            2..5 => self.expr(INT4, 2, &Vec::new()),
+            5..9 => Expr::Literal(Some(small), INT4, Style::Param),
+            _ => Expr::Literal(Some(small), INT4, Style::Plain),
+        }
+    }
+
+    /// A query and its columns; of the types that are `wanted`, when they are given.
+    fn query(&mut self, world: &World, depth: usize, wanted: Option<&[u32]>) -> (Query, Scope) {
+        let chosen: Vec<u32> = match wanted {
+            Some(types) => types.to_vec(),
+            None => (0..1 + self.rng.below(4))
+                .map(|_| self.any_type())
+                .collect(),
+        };
+        let nested = depth < 3;
+        let deep = 1 + self.rng.below(3);
+        let mut columns: Scope = Vec::new();
+        let body = if self.rng.percent(4) && depth > 0 {
+            let word = *self
+                .rng
+                .pick(&["UNION", "UNION ALL", "INTERSECT", "EXCEPT"]);
+            let (left, scope) = self.query(world, depth - 1, Some(&chosen));
+            let (right, _) = self.query(world, 0, Some(&chosen));
+            columns = scope;
+            Body::Set(word, Box::new(left), Box::new(right))
+        } else if self.rng.percent(9) {
+            let none = Vec::new();
+            let mut row = |_| {
+                chosen
+                    .iter()
+                    .map(|ty| self.expr(*ty, deep - 1, &none))
+                    .collect()
+            };
+            let rows = (0..4).map(&mut row).collect::<Vec<_>>();
+            let count = 1 + self.rng.below(4);
+            let name = |(n, ty): (usize, &u32)| (format!("column{}", n + 1), *ty);
+            columns.extend(chosen.iter().enumerate().map(name));
+            Body::Values(rows.into_iter().take(count).collect())
+        } else {
+            let (from, scope) = self.from(world, depth);
+            let mut items = Vec::new();
+            for (n, ty) in chosen.iter().enumerate() {
+                let alias = nested || self.rng.percent(50);
+                let names = ["x", "a", "id", "Mixed Case", "y"];
+                let alias = alias.then(|| format!("{}{n}", names[self.rng.below(5)]));
+                if let Some(alias) = &alias {
+                    columns.push((alias.clone(), *ty));
+                }
+                items.push((self.expr(*ty, deep, &scope), alias));
+            }
+            let none = Vec::new();
+            let scope = if self.rng.percent(8) { &none } else { &scope };
+            let deep = 1 + self.rng.below(3);
+            let filter = self.rng.percent(55).then(|| self.expr(BOOL, deep, scope));
+            let distinct = self.rng.percent(3);
+            Body::Select {
+                distinct,
+                items,
+                from,
+                filter,
+            }
+        };
+        let mut query = Query {
+            body,
+            order: Vec::new(),
+            limit: None,
+            offset: None,
+        };
+        if self.rng.percent(4) {
+            let words = ["", " DESC", " NULLS FIRST", " DESC NULLS LAST"];
+            query.order = chosen.iter().map(|_| *self.rng.pick(&words)).collect();
+        }
+        // What the ends leave is open where the order is.
+        if query.ordered() {
+            if self.rng.percent(25) {
+                let limit = self.number();
+                // Of the counts in parentheses, which the parser refuses today, a few.
+                let plain = matches!(&limit, Expr::Literal(Some(n), _, Style::Plain) if n != "-1");
+                let fetch = self.rng.percent(if plain { 25 } else { 3 });
+                query.limit = Some((limit, fetch));
+            }
+            query.offset = self.rng.percent(15).then(|| self.number());
+        }
+        (query, columns)
+    }
+
+    fn from(&mut self, world: &World, depth: usize) -> (From, Scope) {
+        let named = |scope: Scope, of: &str, rng: &mut Rng| {
+            let name = |(name, ty): (String, u32)| {
+                let name = quoted(&name);
+                let long = rng.percent(30);
+                (if long { format!("{of}.{name}") } else { name }, ty)
+            };
+            scope.into_iter().map(name).collect::<Scope>()
+        };
+        match self.rng.below(10) {
+            0 => (From::Nothing, Vec::new()),
+            1..4 if depth > 0 => {
+                let (query, scope) = self.query(world, depth - 1, None);
+                let scope = named(scope, "v", &mut self.rng);
+                (From::Query(Box::new(query), "v".to_owned()), scope)
+            }
+            _ => {
+                let table = self.rng.pick(&world.0);
+                let alias = self.rng.percent(30).then(|| "q".to_owned());
+                let of = alias.as_ref().unwrap_or(&table.name);
+                let scope = named(table.columns.clone(), of, &mut self.rng);
+                (From::Table(table.name.clone(), alias), scope)
+            }
+        }
+    }
+
+    fn raw(text: &str, tag: &str, table: &Table) -> Expr {
+        let text = text
+            .replace("{t}", &table.name)
+            .replace("{c}", &quoted(&table.columns[1].0));
+        let (tag, pieces) = (format!("wrong: {tag}"), vec![text]);
+        Expr::Form(
+            Arc::new(Rule {
+                tag,
+                ty: 0,
+                pieces,
+                args: Vec::new(),
+                weight: 0,
+            }),
+            Vec::new(),
+        )
+    }
+
+    fn wrong((tag, place, text): &(&str, &str, &str), table: &Table) -> Statement {
+        let raw = Self::raw(text, tag, table);
+        let one = Expr::Literal(Some("1".to_owned()), INT4, Style::Plain);
+        let from = From::Table(table.name.clone(), None);
+        match *place {
+            "all" => Statement::Raw(raw),
+            "where" => select(vec![(one, None)], from, Some(raw)),
+            _ => select(vec![(one, None), (raw, None)], from, None),
+        }
+    }
+
+    fn shape(&mut self, (tag, tables, text): &(&str, &[&str], &str), world: &World) -> Statement {
+        let mut scope: Scope = Vec::new();
+        for table in world
+            .0
+            .iter()
+            .filter(|table| tables.contains(&table.name.as_str()))
+        {
+            let name =
+                |(name, ty): &(String, u32)| (format!("{}.{}", table.name, quoted(name)), *ty);
+            scope.extend(table.columns.iter().map(name));
+        }
+        let rule = rule((*tag).to_owned(), 0, text, 0, (0, 0));
+        Statement::Raw(self.form(&rule, 3, &scope))
+    }
+
+    /// One statement, whatever the engine makes of it.
+    pub fn statement(&mut self, world: &World) -> Statement {
+        let table = self.rng.pick(&world.0).clone();
+        let scope: Scope = table
+            .columns
+            .iter()
+            .map(|(name, ty)| (quoted(name), *ty))
+            .collect();
+        match self.rng.below(200) {
+            0..10 => {
+                let wrong = self.rng.pick(WRONG);
+                Self::wrong(wrong, self.rng.pick(&world.0))
+            }
+            10..13 => {
+                let row = self.rng.below(BAD.len());
+                let (ty, text) = BAD[row];
+                let style = *self.rng.pick(&[Style::Plain, Style::Cast]);
+                let bad = Expr::Literal(Some(text.to_owned()), ty, style);
+                select(vec![(bad, None)], From::Nothing, None)
+            }
+            13..15 if !self.grammar.odd.is_empty() => {
+                let rule = Arc::clone(self.rng.pick(&self.grammar.odd));
+                let items = vec![(self.form(&rule, 1, &scope), None)];
+                select(items, From::Table(table.name, None), None)
+            }
+            15..18 => {
+                let types: Vec<u32> = table.columns.iter().map(|column| column.1).collect();
+                Statement::Insert(table.name, self.query(world, 1, Some(&types)).0)
+            }
+            18..21 => {
+                let (name, ty) = self.rng.pick(&table.columns).clone();
+                let set = vec![(name, self.expr(ty, 2, &scope))];
+                let filter = self.rng.percent(70).then(|| self.expr(BOOL, 2, &scope));
+                Statement::Update(table.name, set, filter)
+            }
+            21..23 => {
+                let filter = self.rng.percent(80).then(|| self.expr(BOOL, 2, &scope));
+                Statement::Delete(table.name, filter)
+            }
+            23..30 => {
+                let shape = self.rng.pick(SHAPES);
+                self.shape(shape, world)
+            }
+            _ => Statement::Query(self.query(world, 3, None).0),
+        }
+    }
+
+    /// One statement for each form, function, operator, cast and wrong statement there is.
+    /// None of whose forms are all `known`: those that a recording has already.
+    pub fn tour(
+        &mut self,
+        engine: &Engine,
+        world: &World,
+        known: &BTreeSet<String>,
+    ) -> Vec<(Statement, Case)> {
+        let grammar = self.grammar;
+        let table = &world.0[1];
+        let scope: Scope = table
+            .columns
+            .iter()
+            .map(|(name, ty)| (quoted(name), *ty))
+            .collect();
+        let refused = grammar.refused.values().flatten();
+        let rules = grammar
+            .rules
+            .values()
+            .flatten()
+            .flatten()
+            .chain(&grammar.odd)
+            .chain(refused);
+        let mut all = Vec::new();
+        for rule in rules {
+            let items = vec![(self.form(rule, 1, &scope), None)];
+            let from = From::Table(table.name.clone(), None);
+            all.push(select(items, from, None));
+        }
+        all.extend(SHAPES.iter().map(|shape| self.shape(shape, world)));
+        let one = |n: &str| Expr::Literal(Some(n.to_owned()), INT4, Style::Plain);
+        let values = |n: &str| {
+            let row = vec![
+                one(n),
+                one(n),
+                one(n),
+                Expr::Literal(None, 25, Style::Plain),
+            ];
+            let body = Body::Values(vec![row]);
+            Box::new(Query {
+                body,
+                order: Vec::new(),
+                limit: None,
+                offset: None,
+            })
+        };
+        let body = Body::Set("UNION ALL", values("1"), values("2"));
+        let query = Query {
+            body,
+            order: Vec::new(),
+            limit: None,
+            offset: None,
+        };
+        all.push(Statement::Insert(table.name.clone(), query));
+        for rule in &grammar.sweep {
+            all.extend(self.sweep(engine, rule));
+        }
+        all.extend(WRONG.iter().map(|wrong| Self::wrong(wrong, table)));
+        for (ty, text) in BAD {
+            let bad = Expr::Literal(Some((*text).to_owned()), *ty, Style::Plain);
+            all.push(select(vec![(bad, None)], From::Nothing, None));
+        }
+        all.into_iter()
+            .map(|statement| (statement.clone(), statement.case()))
+            .filter(|(_, case)| !case.tags.iter().all(|tag| known.contains(tag)))
+            .collect()
+    }
+
+    /// A function with every pair of its arguments' values, or about 400 of them: one statement for all
+    /// that raise nothing here, and one for each that does.
+    fn sweep(&mut self, engine: &Engine, rule: &Arc<Rule>) -> Vec<Statement> {
+        let mut pairs: Vec<(Vec<usize>, Vec<Expr>)> = vec![Default::default()];
+        for ty in &rule.args {
+            let row = TYPES.iter().find(|row| row.0 == *ty);
+            let values = row.map_or(&[][..], |row| row.3).iter();
+            let texts = values.map(|text| Some((*text).to_owned())).chain([None]);
+            let texts: Vec<Text> = texts.collect();
+            let with = |(places, pair): &(Vec<usize>, Vec<Expr>)| {
+                let one = |(n, text): (usize, &Text)| {
+                    let value = Expr::Literal(text.clone(), *ty, Style::Plain);
+                    let places = places.iter().copied().chain([n]).collect();
+                    (places, pair.iter().cloned().chain([value]).collect())
+                };
+                texts.iter().enumerate().map(one).collect::<Vec<_>>()
+            };
+            pairs = pairs.iter().flat_map(with).collect();
+            // Values that are nearly the same stand together in their list: those pairs stay.
+            let near = |(places, _): &(Vec<usize>, Vec<Expr>)| {
+                places.iter().max().unwrap() - places.iter().min().unwrap() <= 2
+            };
+            let (near, mut far): (Vec<_>, Vec<_>) = pairs.into_iter().partition(near);
+            while near.len() + far.len() > 400 && !far.is_empty() {
+                let at = self.rng.below(far.len());
+                far.swap_remove(at);
+            }
+            pairs = near.into_iter().chain(far).collect();
+        }
+        let call = |args| vec![(Expr::Form(Arc::clone(rule), args), None)];
+        let (mut all, mut quiet) = (Vec::new(), Vec::new());
+        for (_, pair) in pairs {
+            let alone = select(call(pair.clone()), From::Nothing, None);
+            let raises = engine
+                .ask(&alone.case())
+                .map_or(true, |ours| ours.error.is_some());
+            if raises || pair.is_empty() {
+                all.push(alone);
+            } else {
+                quiet.push(pair);
+            }
+        }
+        if !quiet.is_empty() {
+            let name = |(n, ty): (usize, &u32)| Expr::Column(format!("column{}", n + 1), *ty);
+            let args = rule.args.iter().enumerate().map(name).collect();
+            let body = Body::Values(quiet);
+            let values = Query {
+                body,
+                order: Vec::new(),
+                limit: None,
+                offset: None,
+            };
+            let from = From::Query(Box::new(values), "v".to_owned());
+            all.push(select(call(args), from, None));
+        }
+        all
+    }
+
+    /// The next statement for a comparison: of those that the engine refuses by name, few.
+    pub fn next(&mut self, engine: &Engine, world: &World) -> (Statement, Case) {
+        loop {
+            let statement = self.statement(world);
+            let case = statement.case();
+            let long = case.plain.sql.len() > 700;
+            let waits = !long && engine.waits(&case.plain);
+            if !long && (!waits || self.rng.percent(8)) {
+                return (statement, case);
+            }
+        }
+    }
+}
