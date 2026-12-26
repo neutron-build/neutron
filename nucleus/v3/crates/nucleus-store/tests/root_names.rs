@@ -16,6 +16,7 @@
 
 mod btree_support;
 mod btree_wb_support;
+mod root_ops;
 mod root_support;
 mod wb_support;
 
@@ -38,7 +39,8 @@ use nucleus_store::meta::Ref;
 use nucleus_store::page::{self, Kind};
 use nucleus_store::poison::Sqlstate;
 use nucleus_store::sync::StdPrimitives;
-use root_support::{Do, FANOUT, Only, make, take_down};
+use root_ops::{Do, Only};
+use root_support::{FANOUT, make, take_down};
 use wb_support::WbFile;
 
 type Res<T = ()> = Result<T, StoreError>;

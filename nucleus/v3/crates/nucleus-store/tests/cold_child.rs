@@ -674,6 +674,8 @@ fn a_page_that_comes_back_is_found() {
                         return Err(invalid("the key is not on the page that came back"));
                     }
                     state.0 = 2;
+                    // The pages above stay, so that the next descent gets to it.
+                    return evict_out(&of.pool, PageKey::Lpid(x));
                 }
                 (2, Some(x)) if x == state.1 => {
                     if merge_away(&of, x)?.is_none() {

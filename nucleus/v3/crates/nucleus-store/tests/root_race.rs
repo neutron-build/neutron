@@ -4,7 +4,8 @@
 //! last step (`root_support::take_down`) and a thread that gives the root's LPID
 //! to another tree. Each answer is the live tree's or `Gone`, and after the
 //! first `Gone` always `Gone`; no call fails; the other trees are as if alone.
-//! No thread is paused: the schedule alone places them. The cases one by one are
+//! No thread is paused: the schedule alone places them, helped in the cold cases
+//! by a yield after each read of the name and after the drop. The cases one by one are
 //! `root_names.rs`'s; the race with the real drop, and case B, are card A-7b-C's.
 //!
 //! - `a_drop_and_a_create`: the LPID becomes another tree's root (case A).
@@ -13,11 +14,12 @@
 //!   the start, so the writers restart.
 //!
 //! All run under A-4c's latch-scope tracker (§5.3). Mutants
-//! ROOT-NAME-UNVALIDATED, ROOT-HEADER-MISMATCH-FATAL.
+//! ROOT-NAME-UNVALIDATED, ROOT-HEADER-MISMATCH-FATAL, ROOT-PIN-UNMAPPED-FATAL.
 
 mod btree_support;
 mod btree_wb_support;
 mod harness;
+mod root_ops;
 mod root_support;
 mod scope_support;
 mod wb_support;
@@ -33,7 +35,8 @@ use harness::{
 use nucleus_store::btree::{BTree, Directory, LiveTree, Rooted, TreeEvent, TreeHook};
 use nucleus_store::buf::{PageKey, Pool};
 use nucleus_store::page;
-use root_support::{Do, FANOUT, make, take_down};
+use root_ops::Do;
+use root_support::{FANOUT, make, take_down};
 use scope_support::Tracker;
 use wb_support::WbFile;
 
@@ -116,7 +119,7 @@ fn ask<H: Harness>(
     dir: &Directory<H>,
     tracker: &Tracker,
     late: &Late,
-    ops: &[(Do, u64, &str)],
+    (cold, ops): (bool, &[(Do, u64, &str)]),
 ) -> Result<(), String> {
     let mut gone = false;
     for (op, u, want) in ops {
@@ -128,6 +131,10 @@ fn ask<H: Harness>(
         let hook: TreeHook = Arc::new(move |e: &TreeEvent| {
             if matches!(e, TreeEvent::RootRead { .. }) {
                 n.fetch_add(1, Ordering::Relaxed);
+                // So that the drop often falls between the name and the pin.
+                if cold {
+                    H::yield_now();
+                }
             }
         });
         let got = op.run(&LiveTree::new(pool, &tree).with_hook(hook), *u);
@@ -165,11 +172,12 @@ fn race<H: Harness>(case: Case, late: &Late) -> Result<(), String> {
             .insert(&ek(u, 5), &long, 0)
             .map_err(said)?;
     }
+    let tracker = Tracker::new(shuttle_tag);
+    tracker.learn(&pool, &[dir.root(), r, y]).map_err(said)?;
+    // After the tracker, which reads every page.
     if case.cold {
         evict_out(&pool, PageKey::Lpid(r)).map_err(said)?;
     }
-    let tracker = Tracker::new(shuttle_tag);
-    tracker.learn(&pool, &[dir.root(), r, y]).map_err(said)?;
     pool.set_probe(tracker.probe());
     let yields = tracker.clone();
     at_yield(Arc::new(move || yields.yields()));
@@ -190,12 +198,22 @@ fn race<H: Harness>(case: Case, late: &Late) -> Result<(), String> {
     ];
     let users = scripts.map(|ops| {
         let (w, tracker, late) = (Arc::clone(&w), tracker.clone(), Arc::clone(late));
-        H::spawn(move || ask(&w.0, &w.1, &tracker, &late, ops))
+        H::spawn(move || ask(&w.0, &w.1, &tracker, &late, (case.cold, ops)))
     });
     let dropper = {
         let (w, tracker, long) = (Arc::clone(&w), tracker.clone(), long.clone());
         H::spawn(move || -> Result<(), String> {
             take_down(&w.0, &w.1, X).map_err(said)?;
+            // Unmapped and in no frame, unless somebody has it pinned.
+            if case.cold {
+                let at = PageKey::Lpid(r);
+                if let Some(f) = w.0.frame_of(at).map_err(said)?
+                    && w.0.frame_info(f).map_err(said)?.pins == 0
+                {
+                    let _kept = evict_out(&w.0, at);
+                }
+                H::yield_now();
+            }
             if case.split {
                 let y = BTree::at(&w.0, y);
                 y.insert(&ek(before + 1, 5), &long, 0).map_err(said)?;
