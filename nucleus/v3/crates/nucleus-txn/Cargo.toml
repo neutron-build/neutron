@@ -13,6 +13,8 @@ nucleus-store = { path = "../nucleus-store" }
 thiserror = { workspace = true }
 
 [dev-dependencies]
+nucleus-env = { path = "../nucleus-env", features = ["sim"] }
+nucleus-store-testkit = { path = "../nucleus-store-testkit" }
 proptest = "1.12"
 
 [lints]

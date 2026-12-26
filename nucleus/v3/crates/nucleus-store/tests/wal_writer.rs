@@ -584,6 +584,37 @@ fn wal_next_ts_panics() {
     w.commit(512, CommitMode::On).unwrap();
 }
 
+/// A held room (card T-0): it is for a commit alone and for its own writer; an append
+/// that fails reserves nothing and gives it back.
+#[test]
+fn wal_room_refusals() {
+    let e = env();
+    let (w, other) = (writer(&e, FRESH, 313), writer(&e, FRESH, 313));
+    assert!(is_invalid(w.admit(&chunk(1, 0))));
+    let p = ddl_payload(256, 1);
+    let rec = commit(1, 1, 1, &p);
+    for _ in 0..2 {
+        let no_ts = || panic!("a ts for another writer's room");
+        let room = other.admit(&rec).unwrap();
+        assert!(is_invalid(w.append_admitted(room, no_ts)));
+        let room = w.admit(&rec).unwrap();
+        let r = w.append_admitted(room, || Err(StoreError::Internal("x".into())));
+        assert!(matches!(r, Err(StoreError::Internal(_))));
+        assert!(is_invalid(
+            w.append_admitted(w.admit(&rec).unwrap(), || Ok(100))
+        ));
+        let none = w.append_admitted(w.admit(&marker(9)).unwrap(), || Ok(200));
+        assert!(is_invalid(none), "a marker of no chunk");
+        assert_eq!(w.position().unwrap(), 0);
+    }
+    // The commit's ts is the one given, not the placeholder.
+    let (done, ts) = w
+        .append_admitted(w.admit(&rec).unwrap(), || Ok(101))
+        .unwrap();
+    assert_eq!((done.lsn, done.end, ts), (0, 256, 101));
+    assert_eq!(w.snapshot().unwrap().ts_hi, 101);
+}
+
 /// A first `Chunk` that hops is a member from its own LSN, not from its
 /// hop's `SegmentEnd` (§12.6).
 #[test]

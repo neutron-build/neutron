@@ -10,10 +10,15 @@
 //! - **One broadcast** (§9.2 item 4). The pool's broadcast reaches the writer's
 //!   waiters. A call here that fails broadcasts once it holds nothing, as a
 //!   call of the pool's does; under a gate the caller's
-//!   [`Pool::fail_stop`] does it.
+//!   [`Pool::fail_stop`] does it. [`StoreWal::append_commit`], which a caller makes
+//!   inside its own critical section, is given what the caller holds, and drops it
+//!   between the mark and the broadcast (mutant BROADCAST-WHILE-HELD).
 //! - **A panic leaves the mark** (card S-TAU). One that leaves a call here, in
 //!   the caller's `next_ts` included, makes the mark, and the broadcast if the
 //!   caller holds nothing.
+//! - **Room first** (C-T0 §2.6, §3.1 step 1; card T-0). A commit's record gets its
+//!   room in the buffer from [`StoreWal::admit`], before the caller takes a mutex;
+//!   [`StoreWal::append_commit`] takes only a room, so it waits for none.
 //! - **`T` before the cut, and no commit forgotten between them** (§13 step 0,
 //!   §12.6): [`Writer::flip_begins`] precedes the read of the frontier.
 //!
@@ -35,12 +40,16 @@ use crate::sync::{Primitives, StdPrimitives};
 use crate::wal::Record;
 use crate::wal::append::{Appended, Resume};
 use crate::wal::segment::WalDir;
-use crate::wal::writer::{CommitMode, Writer};
+use crate::wal::writer::{self, CommitMode, Writer};
 
 /// The commit path's apply frontier, C-T0's `M`: every commit at or below it is
 /// applied (S-STORE §13 step 0). It never goes back, and it is read under the
 /// epoch gate, so it waits for no gated operation.
 pub type Frontier = Arc<dyn Fn() -> Result<u64, StoreError> + Send + Sync>;
+
+/// The room of a commit's record in the buffer of a store's WAL
+/// ([`StoreWal::admit`]). What its holder may do is told at [`writer::Room`].
+pub type Room<'w, E, P = StdPrimitives> = writer::Room<'w, Arc<E>, P>;
 
 /// How a store's WAL is opened: [`Writer::new`]'s arguments.
 #[derive(Debug, Clone, Copy)]
@@ -131,18 +140,44 @@ where
         self.call(hold, || self.writer.append_chunk(rec))
     }
 
-    /// Append a `Commit` or a `CommitMarker` ([`Writer::append_commit`]). The
-    /// caller holds no gate and no latch: a checkpoint's flip takes the
-    /// I-WAL-TS-ORDER section while it holds the gate exclusively.
+    /// Get the record of a commit, a `Commit` or a `CommitMarker`, its room in the
+    /// buffer ([`Writer::admit`]). It may write to the device and wait, so the
+    /// caller holds nothing: no gate, no latch, no mutex and no other [`Room`]. A
+    /// transaction that is found doomed afterwards drops the room.
     ///
     /// # Errors
-    /// As [`Writer::append_commit`]'s; the store has failed after any of them.
-    pub fn append_commit(
+    /// As [`Writer::admit`]'s; the store has failed after any of them.
+    pub fn admit(&self, rec: &Record<'_>) -> Result<Room<'_, E, P>, StoreError> {
+        self.call(&Hold::nothing(), || self.writer.admit(rec))
+    }
+
+    /// Append the record that `room` was given for ([`Writer::append_admitted`]). It
+    /// waits for nothing but the WAL's own two critical sections.
+    ///
+    /// `held` is what the caller holds around the call, its critical section's guards
+    /// (C-T0 §3.1 step 1), or `()`. `next_ts` is lent it, and it comes back with the
+    /// commit. If the append fails or `next_ts` panics, `held` is dropped after the
+    /// mark and before the broadcast, as S-STORE §9.2 item 4 orders them. It holds no
+    /// gate and no latch: a checkpoint's flip takes the I-WAL-TS-ORDER section while
+    /// it holds the gate exclusively.
+    ///
+    /// # Errors
+    /// As [`Writer::append_admitted`]'s; the store has failed after any of them.
+    pub fn append_commit<G>(
         &self,
-        rec: &Record<'_>,
-        next_ts: impl FnOnce() -> Result<u64, StoreError>,
-    ) -> Result<(Appended, u64), StoreError> {
-        self.call(&Hold::nothing(), || self.writer.append_commit(rec, next_ts))
+        room: Room<'_, E, P>,
+        held: G,
+        next_ts: impl FnOnce(&mut G) -> Result<u64, StoreError>,
+    ) -> Result<(Appended, u64, G), StoreError> {
+        let nothing = Hold::nothing();
+        self.call(&nothing, || {
+            let mut held = held;
+            // Dropped before `held`, if `next_ts` panics.
+            let _first = MarkOnDrop { pool: &*self.pool };
+            let out = self.writer.append_admitted(room, || next_ts(&mut held));
+            let (done, ts) = out.map_err(|e| self.fail(e))?;
+            Ok((done, ts, held))
+        })
     }
 
     /// Wait for the ack of the commit whose record ends at `end`

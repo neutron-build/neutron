@@ -666,11 +666,7 @@ fn all_refused(work: &Arc<Work<LogEnv>>, ckpt: &Ckpt<LogEnv>, class: Sqlstate, w
     let read = BTree::at(&work.pool, work.root).pages().map(|_| ());
     let calls = [
         ("a read", read),
-        (
-            "an append",
-            wal.append_commit(&commit(999, &[1; 9]), || Ok(u64::MAX - 1))
-                .map(|_| ()),
-        ),
+        ("an append", wal.admit(&commit(999, &[1; 9])).map(drop)),
         (
             "a chunk",
             wal.append_chunk(&chunk(998, &[1; 9]), &Hold::nothing())
@@ -824,7 +820,11 @@ fn a_panic_leaves_the_mark() {
         let r = catch_unwind(AssertUnwindSafe(|| match op {
             "next_ts" => {
                 let rec = commit(99, &[1; 9]);
-                let r = work.side.wal.append_commit(&rec, || panic!("the test's"));
+                let room = work.side.wal.admit(&rec).unwrap();
+                let r = work
+                    .side
+                    .wal
+                    .append_commit(room, (), |()| panic!("the test's"));
                 drop(r);
             }
             _ => {
@@ -875,7 +875,8 @@ fn any_error_of_the_ts_source_stops_the_store() {
         work.commit(true).unwrap();
         let (from, before) = (env.ops().len(), work.pool.broadcast_count());
         let rec = commit(99, &[1; 9]);
-        let e = work.side.wal.append_commit(&rec, || Err(error()));
+        let room = work.side.wal.admit(&rec).unwrap();
+        let e = work.side.wal.append_commit(room, (), |()| Err(error()));
         let e = e.expect_err("the ts source failed");
         assert_eq!(e.sqlstate(), class, "{e:?}");
         assert_eq!(work.pool.poison().class(), Some(class), "{e:?}");
@@ -884,4 +885,75 @@ fn any_error_of_the_ts_source_stops_the_store() {
         let acts = env.ops()[from..].iter().filter(|o| o.acts()).count();
         assert_eq!(acts, 0, "{e:?}: calls after the failure");
     }
+}
+
+/// What a caller holds around an append: it notes the mark and the broadcasts there
+/// are when it is dropped.
+struct Held<'a> {
+    work: &'a Work<LogEnv>,
+    seen: &'a Mutex<Vec<(Option<Sqlstate>, u64)>>,
+}
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        let pool = &self.work.pool;
+        lock(self.seen).push((pool.poison().class(), pool.broadcast_count()));
+    }
+}
+
+/// Card T-0; S-STORE §9.2 item 4: what the caller holds around a commit's append is
+/// released after the mark and before the broadcast, by an error and by a panic, and
+/// is the caller's again after a success. Mutants BROADCAST-WHILE-HELD,
+/// RELEASE-BEFORE-MARK, RELEASE-BEFORE-MARK-PANIC.
+#[test]
+fn an_append_releases_between_mark_and_broadcast() {
+    for fails in ["no", "error", "panic"] {
+        let (_env, work, _ckpt) = store(1);
+        let seen = Mutex::new(Vec::new());
+        let before = work.pool.broadcast_count();
+        let room = work.side.wal.admit(&commit(1, &[1; 9])).unwrap();
+        let held = Held {
+            work: &work,
+            seen: &seen,
+        };
+        let r = catch_unwind(AssertUnwindSafe(|| {
+            let next_ts = |_: &mut Held<'_>| match fails {
+                "no" => Ok(1),
+                "error" => Err(StoreError::Internal("the test's".into())),
+                _ => panic!("the test's"),
+            };
+            work.side.wal.append_commit(room, held, next_ts)
+        }));
+        let after = work.pool.broadcast_count();
+        if fails == "no" {
+            let (_, ts, held) = r.unwrap().unwrap();
+            assert_eq!((ts, after), (1, before));
+            assert!(lock(&seen).is_empty(), "dropped behind the caller's back");
+            drop(held);
+            continue;
+        }
+        assert!(!matches!(r, Ok(Ok(_))), "{fails}");
+        let marked = (Some(Sqlstate::InternalError), before);
+        assert_eq!(*lock(&seen), [marked], "{fails}");
+        assert!(after > before, "{fails}: no broadcast");
+    }
+}
+
+/// Card T-0; S-STORE §9.2 item 2: a room does not outlive the store's mark: no ts is
+/// drawn and nothing is reserved. Mutant ROOM-PAST-MARK.
+#[test]
+fn a_room_is_refused_after_the_mark() {
+    let (_env, work, ckpt) = store(1);
+    let wal = &work.side.wal;
+    let room = wal.admit(&commit(1, &[1; 9])).unwrap();
+    let e = StoreError::Internal("the test's".into());
+    work.pool.fail_stop(e, ());
+    let pos = wal.writer().position().unwrap();
+    let r = wal.append_commit(room, (), |()| panic!("a ts after the mark"));
+    assert!(matches!(
+        r,
+        Err(StoreError::Stopped(Sqlstate::InternalError))
+    ));
+    assert_eq!(wal.writer().position().unwrap(), pos);
+    all_refused(&work, &ckpt, Sqlstate::InternalError, "a held room");
 }

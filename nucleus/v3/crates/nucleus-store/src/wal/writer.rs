@@ -53,7 +53,8 @@
 //! - **I-WAL-TS-ORDER** (§12.4). A `Commit` or a `CommitMarker` draws its ts
 //!   and its position in one hold of `order`, and a ts not above the last
 //!   one is refused; [`Writer::append_commit`] is the only way to append
-//!   either (mutant TS-AFTER-APPEND). The one exception is `append_as_is`,
+//!   either, and [`Writer::append_admitted`] is its second half (mutant
+//!   TS-AFTER-APPEND). The one exception is `append_as_is`,
 //!   the serial driver's, which takes a record at the ts it carries.
 //! - **The frontiers cover a contiguous prefix** (§12.4 "The two
 //!   frontiers"). Flights are contiguous in LSN order. `written_end` is the
@@ -84,6 +85,15 @@
 //!   every one is claimed. Admitted bytes go back exactly once: with the
 //!   flight that holds them, when `written_end` passes it, or by a drop
 //!   guard, for what no flight took.
+//! - **A held room** (card T-0). [`Writer::admit`] hands the admission out as a
+//!   [`Room`], so that a caller's critical section around the append waits for no
+//!   room (C-T0 §2.6, §3.1 step 1). At most `w_buf` bytes are held so, and an
+//!   appender that finds no room may wait for one of them. What bounds that wait is
+//!   the holder's rule, [`Room`]'s doc: it waits for mutexes only, whose holders
+//!   wait for no room, so it always gets to its append or its drop, and either
+//!   wakes the waiter (mutants ROOM-KEPT-ON-DROP, APPEND-WAITS-FOR-ROOM). A held
+//!   room holds up no flight, no frontier and no flip: it is no reservation, and a
+//!   checkpoint asks for no room.
 //! - **The stop** (§9.2). A claimed flight and a running sync can be
 //!   finished by nobody but the thread that has them, and no ack can pass
 //!   them. So one that ends in an error or a panic stops the writer for good
@@ -532,41 +542,67 @@ where
             return Err(invalid("append_chunk takes a Chunk"));
         }
         let bytes = self.encode(rec)?;
-        let charge = self.admit(&bytes)?;
+        let charge = self.charge(&bytes)?;
         let done = self.reserve(bytes, charge.durable, None, SetEntry::Chunk(rec.txn.n))?;
         charge.settle(&done);
         Ok(done)
     }
 
-    /// Appends a `Commit` or a `CommitMarker` at the ts `next_ts` gives, and
-    /// returns where it went and that ts (§12.4, I-WAL-TS-ORDER). The ts and
-    /// the position are taken in one critical section. The body's own
-    /// `commit_ts` is a placeholder: any valid one will do.
+    /// The first half of [`Writer::append_commit`], for a caller that must not wait
+    /// inside a critical section of its own (C-T0 §3.1 step 1; card T-0): encodes
+    /// `rec`, a `Commit` or a `CommitMarker`, and gets it its room in the buffer.
+    /// [`Writer::append_admitted`] takes the [`Room`]; dropped, it gives the room
+    /// back. The body's own `commit_ts` is a placeholder: any valid one will do.
     ///
-    /// `next_ts` runs inside that section, at most once, after every check
-    /// that needs no ts and after the record has its room in the buffer. It
-    /// must neither wait on the WAL nor call this writer. If it fails, its
-    /// error is returned and nothing is reserved; if it panics, the section
-    /// is poisoned and every later commit and snapshot is refused.
+    /// When the buffer is full this call writes flights itself and may wait for
+    /// others' writes and for others' rooms. So the caller holds no lock that a
+    /// write to the `Env` or the holder of a `Room` needs, and no `Room`.
     ///
-    /// Errors as [`Writer::append_chunk`]'s, and `Invalid` for a ts of
-    /// `u64::MAX`, a ts not above the last one, and a marker of a
-    /// transaction with no `Chunk` or with a marker already. A ts drawn by an
-    /// append that is then refused is a gap: no record carries it.
-    ///
-    /// The commit is acked by [`Writer::commit`] on the returned `end`.
-    pub fn append_commit(
-        &self,
-        rec: &Record<'_>,
-        next_ts: impl FnOnce() -> Result<u64, StoreError>,
-    ) -> Result<(Appended, u64), StoreError> {
+    /// Errors as [`Writer::append_chunk`]'s. That a marker's transaction has a
+    /// `Chunk`, and no marker yet, is judged at the append.
+    pub fn admit(&self, rec: &Record<'_>) -> Result<Room<'_, D, P>, StoreError> {
         let set = match rec.body {
             Body::Commit { .. } => SetEntry::None,
             Body::CommitMarker { .. } => SetEntry::Marker(rec.txn.n),
-            _ => return Err(invalid("append_commit takes a Commit or a CommitMarker")),
+            _ => return Err(invalid("a Room is for a Commit or a CommitMarker")),
         };
         let bytes = self.encode(rec)?;
-        let charge = self.admit(&bytes)?;
+        let charge = self.charge(&bytes)?;
+        Ok(Room { charge, bytes, set })
+    }
+
+    /// Appends the record that `room` was given for, at the ts `next_ts` gives, and
+    /// returns where it went and that ts (§12.4, I-WAL-TS-ORDER). The ts and the
+    /// position are taken in one critical section.
+    ///
+    /// It waits for no room, no write, no sync and no frontier: only for that
+    /// section and the append critical section inside it, whose holders wait for
+    /// nothing either. Whatever the outcome, what the record does not fill of the
+    /// room goes back.
+    ///
+    /// `next_ts` runs inside the section, at most once. It must neither wait on the
+    /// WAL nor call this writer. If it fails, its error is returned and nothing is
+    /// reserved; if it panics, the section is poisoned and every later commit and
+    /// snapshot is refused.
+    ///
+    /// `Invalid` for another writer's room, a ts of `u64::MAX`, a ts not above the
+    /// last one, a marker of a transaction with no `Chunk` or with a marker already,
+    /// and a position whose segment would end past `u64::MAX`. A ts drawn by an
+    /// append that is then refused is a gap: no record carries it. The store's mark
+    /// first of all, if it was made since the admission (§9.2 item 2); the writer's
+    /// own stop is the admission's and the ack's to see, since it is under `queue`.
+    ///
+    /// The commit is acked by [`Writer::commit`] on the returned `end`.
+    pub fn append_admitted(
+        &self,
+        room: Room<'_, D, P>,
+        next_ts: impl FnOnce() -> Result<u64, StoreError>,
+    ) -> Result<(Appended, u64), StoreError> {
+        let Room { charge, bytes, set } = room;
+        if !std::ptr::eq(self, charge.writer) {
+            return Err(invalid("the room of another writer"));
+        }
+        self.marked()?;
         let (done, ts) = {
             let mut ts_hi = self.order.lock()?;
             let ts = next_ts()?;
@@ -582,6 +618,19 @@ where
         };
         charge.settle(&done);
         Ok((done, ts))
+    }
+
+    /// [`Writer::admit`] and [`Writer::append_admitted`] in one, for a caller that
+    /// holds nothing. `next_ts` runs after every check that needs no ts and after
+    /// the record has its room.
+    ///
+    /// Errors as those two's.
+    pub fn append_commit(
+        &self,
+        rec: &Record<'_>,
+        next_ts: impl FnOnce() -> Result<u64, StoreError>,
+    ) -> Result<(Appended, u64), StoreError> {
+        self.append_admitted(self.admit(rec)?, next_ts)
     }
 
     /// Appends `rec` as it is, at its own `commit_ts`: the append of the
@@ -605,7 +654,7 @@ where
             ));
         }
         let bytes = self.encode(rec)?;
-        let charge = self.admit(&bytes)?;
+        let charge = self.charge(&bytes)?;
         let done = self.reserve(bytes, charge.durable, None, SetEntry::None)?;
         charge.settle(&done);
         Ok(done)
@@ -631,7 +680,7 @@ where
     /// Admits a record and its possible hop into `W_buf`, writing claimable
     /// flights itself while there is no room. The stop is returned here,
     /// before anything of the caller's happens.
-    fn admit(&self, rec: &Unsealed) -> Result<Charge<'_, D, P>, StoreError> {
+    fn charge(&self, rec: &Unsealed) -> Result<Charge<'_, D, P>, StoreError> {
         let need = (rec.len() as u64).saturating_add(SEGMENT_END_LEN);
         loop {
             let seen = {
@@ -1171,6 +1220,29 @@ impl Section {
             durable_end,
         }
     }
+}
+
+/// A `Commit` or a `CommitMarker` that has its room in the buffer, and no ts and no
+/// position yet ([`Writer::admit`]). Dropped, it gives the room back and wakes who
+/// waits for it.
+///
+/// Whoever finds the buffer full may wait for this room. So its holder goes on to
+/// [`Writer::append_admitted`] or drops it, and until then waits for nothing but a
+/// mutex whose holder waits for no room, and asks for no second one: that wait
+/// could be for the first. A `Room` that is leaked is lost to the buffer.
+#[must_use = "dropped, it gives the room back"]
+pub struct Room<'w, D, P: Primitives = StdPrimitives>
+where
+    D: Deref,
+    D::Target: Env + Sized,
+    FileOf<D>: Send + Sync,
+{
+    /// The room.
+    charge: Charge<'w, D, P>,
+    /// The record.
+    bytes: Unsealed,
+    /// What its reservation does to the open-chunk set.
+    set: SetEntry,
 }
 
 /// Bytes admitted into `W_buf` and not yet a flight's. Dropped on every way

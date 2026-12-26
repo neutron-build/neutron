@@ -296,7 +296,8 @@ fn time_an_open() {
                 n: ts,
             };
             let body = Body::Commit { commit_ts: 1, ops };
-            let (at, _) = wal.append_commit(&Record { txn, body }, || Ok(ts)).unwrap();
+            let room = wal.admit(&Record { txn, body }).unwrap();
+            let (at, ..) = wal.append_commit(room, (), |()| Ok(ts)).unwrap();
             let from = *from.get_or_insert(at.lsn);
             let full = at.end - from >= mib << 20;
             if full || ts.is_multiple_of(500) {
