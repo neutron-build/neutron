@@ -795,7 +795,7 @@ fn latch_right_after<'o, H: File, P: Primitives>(
         return Ok(Progress::Done(None));
     };
     if matches!(
-        pack::latch_after(op, events, r_lpid, depth, cold_depth)?,
+        pack::latch_after(op, events, r_lpid, depth, cold_depth, pack::BESIDE)?,
         Progress::Retry
     ) {
         return Ok(Progress::Retry);

@@ -3,8 +3,8 @@
 //! changes under them, each case of `t_root_name_reuse` that needs no real drop
 //! (A, C, D, E, F and the churn), for each operation. A hook stands between the
 //! read of the entry and the pin of the root. The races are `root_race.rs`'s;
-//! the drop is `root_support::take_down`, a stand-in: the real one and case
-//! B are card A-7b-C's.
+//! the drop is `root_support::take_down`, DropTree and its whole walk (card
+//! A-7b-C). Case B is `drop_tree.rs`'s.
 //!
 //! Mutants, `-R` in the reader and `-W` in the writers where there are two:
 //! ROOT-NAME-UNVALIDATED, ROOT-DECODE-BEFORE-VALIDATE,

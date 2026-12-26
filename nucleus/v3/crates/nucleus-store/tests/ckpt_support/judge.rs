@@ -112,22 +112,42 @@ pub struct Image {
     pub tree_pages: usize,
     /// Every slot it names, FreeSet pages included.
     pub slots: BTreeSet<u64>,
+    /// The bytes of every page it maps, by LPID.
+    pub pages: BTreeMap<u64, Vec<u8>>,
+}
+
+/// What the tree at `dir_root` is to [`read_image`].
+#[derive(Clone, Copy, PartialEq)]
+enum Is {
+    /// A tree by itself.
+    Tree,
+    /// The directory, over new trees.
+    OfNew,
+    /// The directory, over any trees.
+    OfAny,
 }
 
 /// Read the image `m` names: every map page and every page the map names passes
 /// §3.3's checks; the tree at `dir_root` is whole and holds every mapped page;
 /// the free set is exact (I-FREE-EXACT).
 pub fn image(files: &Files, m: &Meta, fanout: u64) -> Result<Image, String> {
-    read_image(files, m, fanout, false)
+    read_image(files, m, fanout, Is::Tree)
 }
 
 /// As [`image`], where the tree at `dir_root` is the directory (§6.8) and every
 /// tree in it is new: each entry's root is mapped, an empty leaf and named once.
 pub fn directory(files: &Files, m: &Meta, fanout: u64) -> Result<Image, String> {
-    read_image(files, m, fanout, true)
+    read_image(files, m, fanout, Is::OfNew)
 }
 
-fn read_image(files: &Files, m: &Meta, fanout: u64, trees: bool) -> Result<Image, String> {
+/// As [`directory`], where the trees have pages: every page the image maps is the
+/// directory's or one of its trees', reached once (card A-7b-C). No entry names a
+/// chain.
+pub fn trees(files: &Files, m: &Meta, fanout: u64) -> Result<Image, String> {
+    read_image(files, m, fanout, Is::OfAny)
+}
+
+fn read_image(files: &Files, m: &Meta, fanout: u64, is: Is) -> Result<Image, String> {
     let file = files.get(PAGE_FILE).ok_or("no page file")?;
     let ps = m.identity.page_size as usize;
     let geom = MapGeometry::with_fanout(ps, fanout).map_err(said)?;
@@ -160,6 +180,7 @@ fn read_image(files: &Files, m: &Meta, fanout: u64, trees: bool) -> Result<Image
             }
         }
     }
+    let lpids_all = lpids.clone();
     // The tree.
     let mut tree = Tree::new();
     let mapped: BTreeSet<u64> = lpids.keys().copied().collect();
@@ -174,7 +195,7 @@ fn read_image(files: &Files, m: &Meta, fanout: u64, trees: bool) -> Result<Image
         if h.kind == page::PageKind::Leaf {
             for i in 0..h.nslots {
                 let (k, v) = page::leaf_cell(bytes, i).map_err(said)?;
-                if trees {
+                if is != Is::Tree {
                     let root = v.first_chunk().ok_or("an entry with no root")?;
                     roots.push(u64::from_le_bytes(*root));
                 }
@@ -189,11 +210,31 @@ fn read_image(files: &Files, m: &Meta, fanout: u64, trees: bool) -> Result<Image
             todo.push(h.right_child.0);
         }
     }
-    for x in roots {
+    let mut pages = BTreeMap::new();
+    for (x, r) in &lpids_all {
+        let at = r.slot as usize * ps;
+        pages.insert(
+            *x,
+            file.get(at..at + ps)
+                .ok_or("a page past the file")?
+                .to_vec(),
+        );
+    }
+    while let Some(x) = roots.pop() {
         let r = lpids
             .remove(&x)
             .ok_or_else(|| format!("root {x} is unmapped, or reached twice"))?;
         let h = page::header(page_at(r, x)?).map_err(said)?;
+        if is == Is::OfAny {
+            if h.kind == page::PageKind::Inner {
+                let bytes = pages.get(&x).ok_or("a page not kept")?;
+                for i in 0..h.nslots {
+                    roots.push(page::inner_cell(bytes, i).map_err(said)?.0.0);
+                }
+                roots.push(h.right_child.0);
+            }
+            continue;
+        }
         if h.kind != page::PageKind::Leaf || h.nslots != 0 {
             return Err(format!("root {x} is no empty leaf"));
         }
@@ -232,6 +273,7 @@ fn read_image(files: &Files, m: &Meta, fanout: u64, trees: bool) -> Result<Image
         tree,
         tree_pages,
         slots,
+        pages,
     })
 }
 

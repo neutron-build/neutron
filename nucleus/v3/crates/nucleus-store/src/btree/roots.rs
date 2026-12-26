@@ -117,18 +117,23 @@ pub struct RootName {
     pub state: TreeState,
 }
 
+/// The bit of an entry's state that a `dropping` tree's one walk sets (S-STORE
+/// §6.8 "One walk per tree"; card A-7b-C). No name shows it.
+const WALKING: u64 = 1 << 8;
+
 /// One tree's entry: its root and kind, which never change, and its state.
 struct RootEntry<P: Primitives> {
     root: u64,
     kind: TreeKind,
-    /// The [`TreeState`]'s byte; any other value is an entry removed.
+    /// The [`TreeState`]'s byte, with [`WALKING`] while a walk has its claim; 0
+    /// is an entry removed.
     state: AtomicU64<P>,
 }
 
 impl<P: Primitives> RootEntry<P> {
     /// The entry as it is now, or `None` once it is removed.
     fn name(&self) -> Option<RootName> {
-        let state = u8::try_from(self.state.load())
+        let state = u8::try_from(self.state.load() & !WALKING)
             .ok()
             .and_then(TreeState::from_byte)?;
         Some(RootName {
@@ -157,6 +162,20 @@ impl<P: Primitives> Tree<P> {
     /// nothing is stored.
     pub fn name(&self) -> Option<RootName> {
         self.entry.name()
+    }
+
+    /// Take the claim on the tree's walk (§6.8 "One walk per tree"): false if
+    /// the tree is not `dropping` or its walk has been claimed.
+    pub(super) fn claim(&self) -> bool {
+        let free = u64::from(TreeState::Dropping as u8);
+        let taken = self.entry.state.compare_exchange(free, free | WALKING);
+        taken.is_ok()
+    }
+
+    /// Give the claim back; nothing if the entry is gone.
+    pub(super) fn unclaim(&self) {
+        let free = u64::from(TreeState::Dropping as u8);
+        let _gone = self.entry.state.compare_exchange(free | WALKING, free);
     }
 }
 
@@ -209,6 +228,9 @@ pub(super) enum Root<'t, P: Primitives> {
     Fixed(u64),
     /// A tree's entry, whose state must be `live`.
     Named(&'t Tree<P>),
+    /// A tree's entry, whose state must be `dropping`: the drop's walk (§6.8
+    /// step 2; card A-7b-C).
+    Dropping(&'t Tree<P>),
 }
 
 impl<P: Primitives> Clone for Root<'_, P> {
@@ -220,22 +242,22 @@ impl<P: Primitives> Clone for Root<'_, P> {
 impl<P: Primitives> Copy for Root<'_, P> {}
 
 impl<P: Primitives> Root<'_, P> {
-    /// Step (1): the root's LPID, or `None` if the tree is not `live`: one
-    /// read gives the state and the root.
+    /// Step (1): the root's LPID, or `None` if the tree is not in the state the
+    /// operation needs: one read gives the state and the root.
     fn lpid(self) -> Option<u64> {
-        match self {
-            Root::Fixed(x) => Some(x),
-            Root::Named(tree) => tree
-                .name()
-                .filter(|name| name.state == TreeState::Live)
-                .map(|name| name.root),
-        }
+        let (tree, state) = match self {
+            Root::Fixed(x) => return Some(x),
+            Root::Named(tree) => (tree, TreeState::Live),
+            Root::Dropping(tree) => (tree, TreeState::Dropping),
+        };
+        let name = tree.name().filter(|name| name.state == state)?;
+        Some(name.root)
     }
 
     /// Step (1) of a descent, which the test hook sees.
     pub(super) fn read(self, events: Events<'_>) -> Option<u64> {
         let x = self.lpid()?;
-        if matches!(self, Root::Named(_)) {
+        if !matches!(self, Root::Fixed(_)) {
             fire!(events, RootRead { root: x });
         }
         Some(x)
@@ -330,9 +352,8 @@ impl<P: Primitives> RootTable<P> {
         self.install(id, name)
     }
 
-    /// Set the state of tree `id`'s entry, or with `None` remove the entry, as
-    /// DropTree will (card A-7b-C). Whether the entry was there.
-    #[cfg(feature = "test-hooks")]
+    /// Set the state of tree `id`'s entry, or with `None` remove the entry: the
+    /// drop's mark and last step (card A-7b-C). Whether the entry was there.
     pub(super) fn set(&self, id: u64, state: Option<TreeState>) -> Result<bool, StoreError> {
         let mut shard = self.shard(id)?.lock()?;
         let Some(entry) = shard.get(&id) else {

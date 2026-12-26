@@ -1,6 +1,6 @@
 //! The tree directory (S-STORE §6.8; card A-7b-B): the system tree that maps
 //! `tree_id (u64 BE) → (root LPID u64, kind u8, state u8)`, its open, and
-//! CreateTree.
+//! CreateTree. DropTree is `droptree.rs`'s.
 //!
 //! What is on disk is the directory's pages and, in the meta, `dir_root`, which
 //! [`Directory::create`] answers once for a file and which never changes
@@ -142,7 +142,7 @@ impl<P: Primitives> Directory<P> {
         }
     }
 
-    /// Report the events of [`Directory::create_tree`] to `hook`
+    /// Report the events of the directory's operations to `hook`
     /// (`test-hooks` only).
     #[cfg(feature = "test-hooks")]
     pub fn with_hook(mut self, hook: super::TreeHook) -> Self {
@@ -152,14 +152,19 @@ impl<P: Primitives> Directory<P> {
 
     /// The events of the directory's operations.
     #[cfg(feature = "test-hooks")]
-    fn events(&self) -> Events<'_> {
+    pub(super) fn events(&self) -> Events<'_> {
         Events(self.hook.as_ref())
     }
 
     /// The events of the directory's operations: none, without the feature.
     #[cfg(not(feature = "test-hooks"))]
-    fn events(&self) -> Events<'_> {
+    pub(super) fn events(&self) -> Events<'_> {
         Events::none()
+    }
+
+    /// The root table.
+    pub(super) fn table(&self) -> &RootTable<P> {
+        &self.table
     }
 
     /// The directory's root LPID: the meta's `dir_root`, fixed for the file's
@@ -179,8 +184,8 @@ impl<P: Primitives> Directory<P> {
     }
 
     /// Set the state of tree `id` in the root table alone, or with `None` take
-    /// its entry out, as DropTree will (card A-7b-C): a stand-in for tests, which
-    /// leaves the directory's pages as they are. Whether the entry was there.
+    /// its entry out: a stand-in for tests, which leaves the directory's pages as
+    /// they are. Whether the entry was there.
     /// Never call outside tests.
     ///
     /// # Errors
@@ -250,15 +255,7 @@ impl<P: Primitives> Directory<P> {
         }
 
         // The id, in the directory and in the table, which change together.
-        let found = entry_in(op, &key)?;
-        let named = self.table.tree(id)?.and_then(|tree| tree.name());
-        if found != named {
-            return Err(StoreError::Corrupt(format!(
-                "tree {id}: the directory holds {found:?} and the root table {named:?} \
-                 (S-STORE §6.8)"
-            )));
-        }
-        if found.is_some() {
+        if self.entry(op, id)?.is_some() {
             return Ok(Progress::Done(Created::Exists));
         }
 
@@ -316,24 +313,42 @@ impl<P: Primitives> Directory<P> {
         );
         Ok(Progress::Done(Created::New))
     }
+
+    /// The entry of tree `id` in the directory leaf the operation holds: its
+    /// slot and its name. The root table must say the same: the two change
+    /// together, under this leaf's exclusive latch (§6.8).
+    pub(super) fn entry<H: File>(
+        &self,
+        op: &Op<'_, H, P>,
+        id: u64,
+    ) -> Result<Option<(usize, RootName)>, StoreError> {
+        let found = entry_in(op, &id.to_be_bytes())?;
+        let named = self.table.tree(id)?.and_then(|tree| tree.name());
+        if found.map(|(_, name)| name) != named {
+            return Err(StoreError::Corrupt(format!(
+                "tree {id}: the directory holds {found:?} and the root table {named:?} \
+                 (S-STORE §6.8)"
+            )));
+        }
+        Ok(found)
+    }
 }
 
-/// The entry of `key` in the directory leaf the operation holds.
+/// The entry of `key` in the directory leaf the operation holds, and its slot.
 fn entry_in<H: File, P: Primitives>(
     op: &Op<'_, H, P>,
     key: &[u8],
-) -> Result<Option<RootName>, StoreError> {
+) -> Result<Option<(usize, RootName)>, StoreError> {
     let leaf = write::top(op)?;
     let named = leaf.page.key();
     let body = Body::parse(&leaf.page).map_err(|e| write::damaged(named, e))?;
     let found = match body.leaf_find(key) {
         Ok(Err(_)) => return Ok(None),
-        Ok(Ok(i)) => body.leaf_cell(i),
+        Ok(Ok(i)) => body.leaf_cell(i).map(|cell| (i, cell)),
         Err(e) => Err(e),
     };
     found
-        .and_then(|(k, v)| decode(k, v))
-        .map(|(_, name)| Some(name))
+        .and_then(|(i, (k, v))| Ok(Some((i, decode(k, v)?.1))))
         .map_err(|e| write::damaged(named, e))
 }
 

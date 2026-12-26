@@ -440,6 +440,7 @@ mod chain;
 mod check;
 mod delete;
 mod dir;
+mod droptree;
 mod free;
 mod lpid;
 mod named;
@@ -452,6 +453,7 @@ mod sweep;
 mod write;
 
 pub use dir::{Created, Directory};
+pub use droptree::{DropWalk, Dropped, Walked};
 pub use named::LiveTree;
 use roots::Root;
 pub use roots::{ROOT_ENTRY_BYTES, ROOT_TABLE_BYTES, RootName, Rooted, Tree, TreeKind, TreeState};
