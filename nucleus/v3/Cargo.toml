@@ -27,3 +27,17 @@ expect_used = "deny"
 panic = "deny"
 todo = "deny"
 dbg_macro = "deny"
+
+# Tests spend their time running, not building: nucleus-store's took 899 s of
+# 978 unoptimised, and 116 s of 348 at opt-level 1 (four cores, 2026-12-26).
+# Debug assertions and overflow checks stay on, as this profile has them.
+[profile.dev]
+opt-level = 1
+debug = "line-tables-only"
+debug-assertions = true
+overflow-checks = true
+
+# LLVM's inliner has made builds of this crate run out of memory (gate.sh,
+# relbuild), and its tests are fast without it.
+[profile.dev.package.nucleus-sql]
+opt-level = 0
