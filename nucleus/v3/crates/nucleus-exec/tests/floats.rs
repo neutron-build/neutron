@@ -133,7 +133,13 @@ fn every_function_answers_as_postgres_does() {
     let tables = float::FUNCTIONS.iter().chain(hash::FUNCTIONS);
     let left = tables.filter(|f| !seen.contains(&f.oid)).map(|f| f.name);
     let left: Vec<&str> = left.collect();
-    assert_eq!(left, ["float4in", "float4out", "float8in", "float8out"]);
+    // What hashes a numeric is asked in `numerics.rs`.
+    let of_numeric = ["hash_numeric", "hash_numeric_extended"];
+    assert_eq!(
+        left[..4],
+        ["float4in", "float4out", "float8in", "float8out"]
+    );
+    assert_eq!(left[4..], of_numeric);
     assert_eq!((answers, errors), (10163, 392));
 }
 

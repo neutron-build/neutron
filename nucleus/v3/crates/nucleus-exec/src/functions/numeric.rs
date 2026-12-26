@@ -4,7 +4,8 @@
 //!
 //! Two that are [`Num::Small`] are computed in an `i128`; what does not fit there, and a
 //! [`Num::Big`], goes through [`crate::decimal`]. Both give the same value and the same scale, which
-//! is 17.11's in every case. The roots, the powers and the logarithms are card C-4b-F2b's.
+//! is 17.11's in every case. The powers and the logarithms, whose steps are rounded, are in
+//! [`super::powers`].
 
 use std::cmp::Ordering;
 use std::sync::Arc;
@@ -19,6 +20,7 @@ use crate::vector::{Cell, Num, Vector};
 
 /// The family's table.
 pub const FUNCTIONS: &[Function] = &[
+    Function::strict(1376, "factorial", 1, factorial),
     Function::strict(1701, "numeric_in", 1, input),
     Function::strict(1702, "numeric_out", 1, output),
     Function::strict(1703, "numeric", 2, fit),
@@ -43,6 +45,8 @@ pub const FUNCTIONS: &[Function] = &[
     Function::strict(1727, "numeric_div", 2, |c| compute(c, &DIVIDE)),
     Function::strict(1728, "mod", 2, |c| compute(c, &REMAINDER)),
     Function::strict(1729, "numeric_mod", 2, |c| compute(c, &REMAINDER)),
+    Function::strict(1730, "sqrt", 1, square_root),
+    Function::strict(1731, "numeric_sqrt", 1, square_root),
     Function::strict(1740, "numeric", 1, |c| mapped(c, of_int::<i32>)),
     Function::strict(1742, "numeric", 1, of_float::<f32>),
     Function::strict(1743, "numeric", 1, of_float::<f64>),
@@ -59,11 +63,14 @@ pub const FUNCTIONS: &[Function] = &[
     Function::strict(1973, "div", 2, |c| compute(c, &QUOTIENT)),
     Function::strict(1980, "numeric_div_trunc", 2, |c| compute(c, &QUOTIENT)),
     Function::strict(2167, "ceiling", 1, |c| whole(c, false)),
+    Function::strict(2170, "width_bucket", 4, bucket),
     Function::strict(3281, "scale", 1, |c| scales(c, |_, scale| scale)),
     Function::strict(5042, "min_scale", 1, |c| {
         scales(c, |value, _| value.needs())
     }),
     Function::strict(5043, "trim_scale", 1, trim_scale),
+    Function::strict(5048, "gcd", 2, |c| compute(c, &DIVISOR)),
+    Function::strict(5049, "lcm", 2, |c| compute(c, &MULTIPLE)),
 ];
 
 type Done = Result<(), Stop>;
@@ -96,7 +103,7 @@ impl<'a> Work<'a> {
 }
 
 /// The cell of a row.
-fn cell(of: &Vector, row: usize) -> Result<Num, ExecError> {
+pub(super) fn cell(of: &Vector, row: usize) -> Result<Num, ExecError> {
     let none = ExecError::Internal("a numeric that is not there");
     of.cells::<Num>()?
         .get(row * of.stride())
@@ -104,7 +111,7 @@ fn cell(of: &Vector, row: usize) -> Result<Num, ExecError> {
         .ok_or(none)
 }
 
-fn set(out: &mut Vector, row: usize, num: Num) -> Result<(), ExecError> {
+pub(super) fn set(out: &mut Vector, row: usize, num: Num) -> Result<(), ExecError> {
     out.cells_mut::<Num>()?[row] = num;
     Ok(())
 }
@@ -164,7 +171,7 @@ pub(crate) fn give(
 }
 
 /// -1, 0 or 1; 0 for NaN.
-fn sign_of(num: Num, of: &Vector) -> Result<i8, ExecError> {
+pub(super) fn sign_of(num: Num, of: &Vector) -> Result<i8, ExecError> {
     Ok(match num {
         Num::Small { digits, .. } => digits.signum() as i8,
         // It is not 0 (V5).
@@ -175,7 +182,7 @@ fn sign_of(num: Num, of: &Vector) -> Result<i8, ExecError> {
     })
 }
 
-fn is_finite(num: Num) -> bool {
+pub(super) fn is_finite(num: Num) -> bool {
     matches!(num, Num::Small { .. } | Num::Big(_))
 }
 
@@ -427,6 +434,90 @@ const QUOTIENT: Operator = Operator {
     divides: true,
 };
 
+/// The greatest number that divides both.
+fn divisor(mut a: u128, mut b: u128) -> u128 {
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a
+}
+
+/// The sizes of both in units of the finer scale's last digit.
+fn sizes((a, x): Scaled<i64>, (b, y): Scaled<i64>) -> Option<Scaled<Both<u128>>> {
+    let scale = x.max(y);
+    let size = |digits, from| Some(aligned(digits, from, scale)?.unsigned_abs());
+    Some(((size(a, x)?, size(b, y)?), scale))
+}
+
+const DIVISOR: Operator = Operator {
+    small: |a, b| {
+        let ((a, b), scale) = sizes(a, b)?;
+        Some((i128::try_from(divisor(a, b)).ok()?, scale))
+    },
+    long: |work, (x, y)| {
+        long_divisor(work)?;
+        std::mem::swap(&mut work.a, &mut work.c);
+        Ok(x.max(y))
+    },
+    infinite: |_, _| Ok(Special::Is(Num::NaN)),
+    divides: false,
+};
+
+/// Euclid's, as PG 17 `gcd_var`: into `a`, and `b` is 0 then.
+fn long_divisor(work: &mut Work<'_>) -> Result<(), ExecError> {
+    let Work {
+        a,
+        b,
+        c,
+        rest,
+        room,
+        pace,
+        ..
+    } = work;
+    while !b.is_empty() {
+        c.divide(rest, (a, b), 0, room, &mut |limbs| pace.work(limbs))?;
+        std::mem::swap(a, b);
+        std::mem::swap(b, rest);
+    }
+    a.negative = false;
+    Ok(())
+}
+
+const MULTIPLE: Operator = Operator {
+    small: |a, b| {
+        let ((a, b), scale) = sizes(a, b)?;
+        let once = if a == 0 { 0 } else { a / divisor(a, b) };
+        Some((i128::try_from(once.checked_mul(b)?).ok()?, scale))
+    },
+    long: |work, (x, y)| {
+        let account = &work.pace.cx.account;
+        let (mut first, mut second) = (Decimal::new(account), Decimal::new(account));
+        first.copy(&work.a)?;
+        second.copy(&work.b)?;
+        long_divisor(work)?;
+        let Work {
+            a,
+            b,
+            c,
+            rest,
+            sums,
+            room,
+            pace,
+        } = work;
+        c.clear();
+        if !first.is_empty() && !second.is_empty() {
+            let mut each = |limbs| pace.work(limbs);
+            // The divisor goes into it without a rest.
+            b.divide(rest, (&first, a), 0, room, &mut each)?;
+            c.product(b, &second, sums, &mut each)?;
+            c.negative = false;
+        }
+        Ok(x.max(y))
+    },
+    infinite: DIVISOR.infinite,
+    divides: false,
+};
+
 fn compute(call: &mut Call<'_>, operator: &Operator) -> Done {
     let (left, right) = (&*call.args[0], &*call.args[1]);
     let mut work = Work::new(call);
@@ -497,7 +588,7 @@ type Short = Option<Scaled<i64>>;
 fn each(
     call: &mut Call<'_>,
     short: impl Fn(i64, u16, i32) -> Short,
-    long: impl Fn(&mut Decimal, i64, i32) -> Result<i64, ExecError>,
+    mut long: impl FnMut(&mut Decimal, i64, i32) -> Result<i64, ExecError>,
     other: impl Fn(Num, i32) -> Result<Num, ExecError>,
 ) -> Done {
     let of = &*call.args[0];
@@ -653,6 +744,167 @@ fn sign(call: &mut Call<'_>) -> Done {
         set(call.out, row, sign)?;
     }
     Ok(())
+}
+
+/// PG 17 `numeric_sqrt`: 16 digits that count at least, and as many behind the point as there were.
+fn square_root(call: &mut Call<'_>) -> Done {
+    let account = &call.cx.account;
+    let mut root = Decimal::new(account);
+    let (mut sums, mut room) = (List::new(account), Room::new(account));
+    let mut pace = Pace::new(call.cx);
+    let scale_of = |weight: i64, scale: i64| (15 - weight * 2).max(scale).clamp(0, 1000);
+    let negative = || ExecError::data("2201F", "cannot take square root of a negative number");
+    each(
+        call,
+        |digits, scale, _| {
+            let to = scale_of(leading(digits, scale).0, scale.into());
+            let ten = 10_u128.checked_pow(u32::try_from(2 * to - i64::from(scale)).ok()?)?;
+            let square = u128::try_from(digits).ok()?.checked_mul(ten)?;
+            let root = square.isqrt();
+            // `(root + ½)² = root² + root + ¼`.
+            let root = root + u128::from(square - root * root > root);
+            // At most 1000.
+            Some((i64::try_from(root).ok()?, to as u16))
+        },
+        |value, scale, _| {
+            if value.negative {
+                return Err(negative());
+            }
+            let scale = scale_of(value.leading().0, scale);
+            let lowest = (-scale - 1).div_euclid(crate::decimal::PLACES);
+            let mut work = |limbs| pace.work(limbs);
+            root.root(value, lowest, (&mut sums, &mut room), &mut work)?;
+            root.cut(-scale, Cut::Half)?;
+            std::mem::swap(value, &mut root);
+            Ok(scale)
+        },
+        |num, _| {
+            if num == Num::NegInfinity {
+                return Err(negative());
+            }
+            Ok(num)
+        },
+    )
+}
+
+fn factorial(call: &mut Call<'_>) -> Done {
+    let of = &*call.args[0];
+    let mut pace = Pace::new(call.cx);
+    let mut value = Decimal::new(&call.cx.account);
+    let out = &mut *call.out;
+    for row in call.rows.iter().map(|row| usize::from(*row)) {
+        let last = of.cells::<i64>()?[row * of.stride()];
+        let mut one = || {
+            if last < 0 {
+                let message = "factorial of a negative number is undefined";
+                return Err(ExecError::data("22003", message));
+            }
+            // PG 17's bound: the next one is longer than the format.
+            let last = u32::try_from(last).ok().filter(|last| *last <= 32_177);
+            let last = last.ok_or_else(overflow)?;
+            if last <= 34 {
+                return write(out, row, false, (1..=u128::from(last)).product(), 0);
+            }
+            value.set_small(1, 0)?;
+            let mut some = 1_u32;
+            for factor in 2..=last {
+                // As many factors at a time as a u32 holds.
+                some = match some.checked_mul(factor) {
+                    Some(more) => more,
+                    None => {
+                        pace.work(value.len())?;
+                        value.shift_in(some, 0)?;
+                        factor
+                    }
+                };
+            }
+            value.shift_in(some, 0)?;
+            value.settle(false);
+            give(out, row, &value, 0)
+        };
+        one().map_err(|error| Stop::at(row, error))?;
+    }
+    Ok(())
+}
+
+/// PG 17 `width_bucket_numeric`: which of `count` parts of one width between the bounds the value is
+/// in, 0 before them and `count + 1` behind them.
+fn bucket(call: &mut Call<'_>) -> Done {
+    let (value, first, last) = (&*call.args[0], &*call.args[1], &*call.args[2]);
+    let (count, stride) = (call.args[3].cells::<i32>()?, call.args[3].stride());
+    let mut work = Work::new(call);
+    for row in call.rows.iter().map(|row| usize::from(*row)) {
+        let refused = |message| Err(ExecError::data("2201G", message));
+        let mut one = || {
+            let count = count[row * stride];
+            if count <= 0 {
+                return refused("count must be greater than zero");
+            }
+            let sides = [
+                (cell(value, row)?, value),
+                (cell(first, row)?, first),
+                (cell(last, row)?, last),
+            ];
+            for (num, _) in sides {
+                if let Num::Big(span) = num {
+                    // They are compared below.
+                    work.pace.work(span.len as usize)?;
+                }
+            }
+            if sides.iter().any(|(num, _)| *num == Num::NaN) {
+                return refused("operand, lower bound, and upper bound cannot be NaN");
+            }
+            let [value, first, last] = sides;
+            if !is_finite(first.0) || !is_finite(last.0) {
+                return refused("lower and upper bounds must be finite");
+            }
+            let bounds = keys::numerics(first, last)?;
+            if bounds.is_eq() {
+                return refused("lower bound cannot equal upper bound");
+            }
+            let before = keys::numerics(value, first)?;
+            if before.is_ne() && before != bounds.reverse() {
+                return Ok(0);
+            }
+            if keys::numerics(value, last)? != bounds {
+                let out_of_range = || ExecError::data("22003", i32::RANGE);
+                return count.checked_add(1).ok_or_else(out_of_range);
+            }
+            within(&mut work, [value, first, last], count)
+        };
+        let part = one().map_err(|error| Stop::at(row, error))?;
+        call.out.cells_mut::<i32>()?[row] = part;
+    }
+    Ok(())
+}
+
+/// PG 17 `compute_bucket`, for a value between the bounds: its share is rounded as a quotient is.
+fn within(work: &mut Work<'_>, sides: [(Num, &Vector); 3], count: i32) -> Result<i32, ExecError> {
+    let Work {
+        a,
+        b,
+        c,
+        rest,
+        sums,
+        room,
+        pace,
+    } = work;
+    let mut each = |limbs| pace.work(limbs);
+    let [value, first, last] = sides;
+    let x = a.load(value.0, value.1, &mut each)?;
+    let y = b.load(first.0, first.1, &mut each)?;
+    let z = rest.load(last.0, last.1, &mut each)?;
+    // Both are below 0 when the bounds go down.
+    c.sum(a, b, true, &mut each)?;
+    a.sum(rest, b, true, &mut each)?;
+    rest.set_small(count.into(), 0)?;
+    b.product(c, rest, sums, &mut each)?;
+    let scale = quotient_scale((b.leading(), x.max(y)), (a.leading(), z.max(y)));
+    quotient(c, rest, (b, a), (scale, Cut::Half), room, &mut each)?;
+    c.cut(0, Cut::Down)?;
+    // Below 2^31, for the share is at most 1.
+    let before = c.whole(0).and_then(|before| i32::try_from(before).ok());
+    Ok(before.unwrap_or(count).min(count - 1) + 1)
 }
 
 /// The precision and the scale of `numeric(precision, scale)`.

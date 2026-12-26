@@ -34,6 +34,7 @@ pub mod hash;
 pub mod int;
 pub mod json;
 pub mod numeric;
+pub mod powers;
 pub mod text;
 pub mod uuid;
 
@@ -333,6 +334,7 @@ const FAMILIES: &[&[Function]] = &[
     int::FUNCTIONS,
     json::FUNCTIONS,
     numeric::FUNCTIONS,
+    powers::FUNCTIONS,
     text::FUNCTIONS,
     uuid::FUNCTIONS,
 ];

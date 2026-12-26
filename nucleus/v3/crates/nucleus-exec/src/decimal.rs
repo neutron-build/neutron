@@ -152,6 +152,45 @@ impl Decimal {
         }
     }
 
+    /// Its digits of base 10,000 from the first to the last that is not 0, as PG 17 keeps them, and how
+    /// many there are. The first one's weight is [`Decimal::leading`]'s.
+    #[allow(clippy::cast_possible_truncation)] // Below 10,000.
+    pub fn fours(&self) -> (usize, impl Iterator<Item = u16>) {
+        let before = usize::from(self.limbs.last().is_some_and(|limb| *limb < 10_000));
+        let after = usize::from(self.limbs.first().is_some_and(|limb| limb % 10_000 == 0));
+        let count = 2 * self.limbs.len() - before - after;
+        let halves = |limb: &u32| [(limb / 10_000) as u16, (limb % 10_000) as u16];
+        let fours = self.limbs.iter().rev().flat_map(halves);
+        (count, fours.skip(before).take(count))
+    }
+
+    /// Of digits of base 10,000, the first of which has this weight.
+    pub fn set_fours(&mut self, fours: &[u16], weight: i64) -> Result<(), ExecError> {
+        self.clear();
+        let four = |place: i64| {
+            let at = usize::try_from(weight - place).ok();
+            at.and_then(|at| fours.get(at))
+                .map_or(0, |four| u32::from(*four))
+        };
+        self.limbs.room(fours.len() / 2 + 1)?;
+        let low = (weight + 1 - fours.len() as i64).div_euclid(2);
+        for place in low..=weight.div_euclid(2) {
+            self.limbs
+                .push(four(2 * place + 1) * 10_000 + four(2 * place))?;
+        }
+        self.low = low;
+        self.trim();
+        Ok(())
+    }
+
+    /// What `other` is.
+    pub fn copy(&mut self, other: &Decimal) -> Result<(), ExecError> {
+        self.clear();
+        self.limbs.extend(other.limbs.iter().copied())?;
+        (self.negative, self.low) = (other.negative, other.low);
+        Ok(())
+    }
+
     /// Of `digits × 10^-scale`.
     #[allow(clippy::cast_possible_truncation)] // Remainders of BASE.
     pub fn set_small(&mut self, digits: i64, scale: u16) -> Result<(), ExecError> {
@@ -509,6 +548,95 @@ impl Decimal {
         rest.negative = a.negative;
         rest.trim();
         Ok(())
+    }
+
+    /// The square root of `a`, which is not below 0, without its digits below the limb `lowest`.
+    ///
+    /// What is known of the root is doubled, less one limb, by each step (P. Zimmermann, "Karatsuba
+    /// Square Root", 1999, as PG 17's `sqrt_var` does it). As that is no less than the base to the
+    /// power of the limbs that a step adds, a root is at most 1 too great.
+    pub fn root(
+        &mut self,
+        a: &Decimal,
+        lowest: i64,
+        (sums, room): (&mut List<u64>, &mut Room),
+        work: &mut impl FnMut(usize) -> Result<(), ExecError>,
+    ) -> Result<(), ExecError> {
+        self.clear();
+        let account = Arc::clone(self.limbs.account());
+        let new = || Decimal::new(&account);
+        let top = (a.top() + 1).div_euclid(2);
+        let size = top - lowest;
+        if a.is_empty() || size <= 0 {
+            return Ok(());
+        }
+        // The lengths of the root behind the first step, the last one first: no list has 2^64 limbs.
+        let (mut sizes, mut steps, mut known) = ([0; 64], 0, size);
+        while known > 2 {
+            sizes[steps] = known;
+            steps += 1;
+            known = known / 2 + 1;
+        }
+        let first = (2 * (top - known)..2 * top).rev();
+        // At most four limbs.
+        let first = first.fold(0, |all: u128, place| {
+            all * u128::from(BASE) + u128::from(a.at(place))
+        });
+        let of = |mut number: u128| -> Result<Decimal, ExecError> {
+            let mut whole = new();
+            while number > 0 {
+                whole.limbs.push((number % u128::from(BASE)) as u32)?;
+                number /= u128::from(BASE);
+            }
+            whole.trim();
+            Ok(whole)
+        };
+        let one = of(1)?;
+        let (mut root, mut left) = (of(first.isqrt())?, of(first - first.isqrt().pow(2))?);
+        // The limbs of `a` below this place are still to be read.
+        let mut read = 2 * (top - known);
+        for size in sizes[..steps].iter().rev() {
+            let more = size - known;
+            known = *size;
+            let mut next = || -> Result<Decimal, ExecError> {
+                let mut some = new();
+                some.limbs
+                    .extend((0..more as usize).map(|at| a.at(read - more + at as i64)))?;
+                read -= more;
+                some.trim();
+                Ok(some)
+            };
+            let (high, low) = (next()?, next()?);
+            let (mut over, mut twice, mut digits) = (new(), new(), new());
+            left.shift(more);
+            over.sum(&left, &high, false, work)?;
+            twice.sum(&root, &root, false, work)?;
+            digits.divide(&mut left, (&over, &twice), 0, room, work)?;
+            root.shift(more);
+            over.sum(&root, &digits, false, work)?;
+            std::mem::swap(&mut root, &mut over);
+            left.shift(more);
+            over.sum(&left, &low, false, work)?;
+            twice.product(&digits, &digits, sums, work)?;
+            left.sum(&over, &twice, true, work)?;
+            while left.negative {
+                over.sum(&root, &one, true, work)?;
+                twice.sum(&root, &over, false, work)?;
+                std::mem::swap(&mut root, &mut over);
+                over.sum(&left, &twice, false, work)?;
+                std::mem::swap(&mut left, &mut over);
+            }
+        }
+        root.shift(lowest);
+        std::mem::swap(self, &mut root);
+        Ok(())
+    }
+
+    /// Times the base to that power.
+    fn shift(&mut self, limbs: i64) {
+        if !self.is_empty() {
+            self.low += limbs;
+        }
     }
 
     /// Of the limbs of a sum, which may be negative and longer than [`BASE`], from the place `low`

@@ -1,7 +1,7 @@
 -- 17.11's answers for numeric, recorded as pg17_numeric.txt: psql -X -At -f pg17_numeric.sql >pg17_numeric.txt.
 -- V: the values of an argument; a type modifier's are of the kind 'mod'. F: each function of pg_proc that takes or
 -- gives a numeric and otherwise bool, integers and floats, with its answer for each combination of the values, the
--- first argument's slowest; '-' for those of card C-4b-F2b. I: a word read with a type modifier. L: two long
+-- first argument's slowest; '-' for those of pg17_powers.sql. I: a word read with a type modifier. L: two long
 -- numbers and what + - * / % and div make of them. A: numbers, and their sum, avg, min and max.
 -- 20 zeros or nines and more in a row are {0*20}. An answer that is long even so is its first 100 letters, its last
 -- 100, and how often it has each digit.
@@ -84,6 +84,9 @@ UPDATE l SET a = b + CASE WHEN n % 2 = 0 THEN 0 ELSE scale(b) * 1e-20 END WHERE 
 INSERT INTO l VALUES (261, 2999, 2097152), (262, -2999, 2097152), (263, 2999e20, 2097152e20), (264, 2999e20, -2097152e20);
 -- A quotient's limb that is guessed 2 too great from the first limb alone.
 INSERT INTO l VALUES (265, 49999996499999905000000449999999, 500000009999999950000000), (266, 4999999649999990500000044999999900000000, 500000009999999950000000), (267, -49999996499999905000000449999999, 500000009999999950000000.00000001);
+-- Numbers that begin with a limb of 10000, of 1, or just below: PG 17's first digit of base 10,000 and its weight choose a quotient's scale.
+INSERT INTO l SELECT 300 + row_number() OVER (), a, b FROM unnest('{1.0000000000000000000001,10000.0000000000000000001,-9999.9999999999999999999,1000000000000.00000000000000000005,0.00010000000000000000000001,0.00019999999999999999999999}'::numeric[]) a,
+ unnest('{1.0000000000000000000003,10000.0000000000000000001,9999.9999999999999999997,1000000000000.00000000000000000001,-0.0001000000000000000000000001}'::numeric[]) b;
 SELECT concat_ws('|', 'L', runs(a::text), runs(b::text), answer(format('SELECT %L::numeric + %L', a, b)), answer(format('SELECT %L::numeric - %L', a, b)), answer(format('SELECT %L::numeric * %L', a, b)),
  answer(format('SELECT %L::numeric / %L', a, b)), answer(format('SELECT %L::numeric %% %L', a, b)), answer(format('SELECT div(%L::numeric, %L)', a, b))) FROM l ORDER BY n;
 CREATE FUNCTION all_of(w text) RETURNS text LANGUAGE sql AS $$ SELECT concat_ws('|', 'A', w, answer(format('SELECT sum(x::numeric) FROM unnest(string_to_array(%L, '' '', ''NULL'')) x', w)),

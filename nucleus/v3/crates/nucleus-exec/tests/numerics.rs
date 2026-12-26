@@ -1,4 +1,5 @@
-//! numeric against 17.11 (`support/pg17_numeric.sql`): its functions, its input, long numbers and the
+//! numeric against 17.11 (`support/pg17_numeric.sql`, and `support/pg17_powers.sql` for the roots, the
+//! powers, the logarithms and the rest of card C-4b-F2b): its functions, its input, long numbers and the
 //! aggregates; F1 for each of its kernels, the cancel in a long number (F5), and that each value has
 //! the one form that it may have (V5).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -11,7 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use nucleus_exec::aggregates::{Input, States, aggregate};
 use nucleus_exec::batch::Rows;
 use nucleus_exec::context::{Cause, Interrupt};
-use nucleus_exec::functions::{Function, Stop, Stopped, Volatility, function, numeric};
+use nucleus_exec::functions::{Function, Stop, Stopped, Volatility, function, numeric, powers};
 use nucleus_exec::memory::{Account, Capped};
 use nucleus_exec::vector::Num;
 use nucleus_exec::{Context, ExecError, Type, Vector};
@@ -19,11 +20,13 @@ use nucleus_exec_testkit::kernels::every_selection;
 use nucleus_exec_testkit::values::{Value, context, vector};
 
 const RECORDED: &str = include_str!("support/pg17_numeric.txt");
+const POWERS: &str = include_str!("support/pg17_powers.txt");
 const TEXT: Type = Type::of(25);
 const NUMERIC: Type = Type::of(1700);
 
 fn rows_of(kind: &str) -> impl Iterator<Item = Vec<&'static str>> {
-    let lines = RECORDED.lines().map(|line| line.split('|').collect());
+    let lines = RECORDED.lines().chain(POWERS.lines());
+    let lines = lines.map(|line| line.split('|').collect());
     lines.filter(move |row: &Vec<&str>| row[0] == kind)
 }
 
@@ -179,28 +182,8 @@ fn value(of: &Vector, row: usize) -> Value {
     }
 }
 
-/// Those that PG 17 computes by steps of their own, and the rest of card C-4b-F2b.
-const LATER: &[&str] = &[
-    "exp",
-    "factorial",
-    "gcd",
-    "hash_numeric",
-    "hash_numeric_extended",
-    "lcm",
-    "ln",
-    "log",
-    "log10",
-    "numeric_exp",
-    "numeric_ln",
-    "numeric_log",
-    "numeric_power",
-    "numeric_sqrt",
-    "pow",
-    "power",
-    "random",
-    "sqrt",
-    "width_bucket",
-];
+/// That needs a host's random bytes, which no session gives yet (C-4b-F1-F2).
+const LATER: &[&str] = &["random"];
 
 /// What only aggregates, windows and range types call.
 const SUPPORT: &[&str] = &[
@@ -227,10 +210,15 @@ fn every_function_answers_as_postgres_does() {
         values.insert((row[1], row[2]), of.collect());
     }
     let none = vec![("-", word("-"))];
+    let others: BTreeSet<&str> = rows_of("G").map(|row| row[1]).collect();
     let (mut later, mut support) = (BTreeSet::new(), BTreeSet::new());
     let (mut seen, mut answers, mut errors) = (BTreeSet::new(), 0, 0);
     for row in rows_of("F") {
         let (oid, name): (u32, &str) = (row[1].parse().unwrap(), row[2]);
+        if others.contains(row[1]) {
+            assert_eq!(row[8], "-");
+            continue;
+        }
         let Some(function) = function(oid) else {
             if LATER.contains(&name) {
                 later.insert(name);
@@ -270,10 +258,114 @@ fn every_function_answers_as_postgres_does() {
     }
     assert_eq!(later, LATER.iter().copied().collect());
     assert_eq!(support, SUPPORT.iter().copied().collect());
-    let left = numeric::FUNCTIONS.iter().filter(|f| !seen.contains(&f.oid));
+    let left = numeric::FUNCTIONS.iter().chain(powers::FUNCTIONS);
+    let left = left.filter(|f| !seen.contains(&f.oid) && !others.contains(&f.oid.to_string()[..]));
     let left: Vec<&str> = left.map(|f| f.name).collect();
     assert_eq!(left, ["numeric_in", "numeric_out"]);
     assert_eq!((answers, errors), (16_419, 988));
+}
+
+/// The functions of card C-4b-F2b: their rows in the table, and their answers for each combination of
+/// the values.
+#[test]
+fn powers_and_roots_answer_as_postgres_does() {
+    let mut counts = Vec::new();
+    for row in rows_of("G") {
+        let function = function(row[1].parse().unwrap()).unwrap();
+        let of = (function.name, function.args.to_string());
+        assert_eq!(of, (row[2], row[5].to_owned()));
+        assert!(function.strict && row[7] == "t");
+        assert!(function.volatility == Volatility::Immutable && row[6] == "i");
+        let types: Vec<Type> = row[3].split_whitespace().map(type_of).collect();
+        let lists = row[8].split('~').zip(&types);
+        let lists = lists.map(|(list, ty)| list.split(' ').map(|text| (text, typed(text, *ty))));
+        let lists: Vec<Vec<Word>> = lists.map(Iterator::collect).collect();
+        let mut wanted = row[9].split(';');
+        let (mut at, mut answers, mut errors) = (vec![0; lists.len()], 0, 0);
+        'all: loop {
+            let words: Vec<&Word> = lists.iter().zip(&at).map(|(list, at)| &list[*at]).collect();
+            let args: Vec<Arc<Vector>> = words.iter().map(|word| Arc::clone(&word.1)).collect();
+            let got = told(function, (&types, type_of(row[4])), &args);
+            let texts: Vec<&str> = words.iter().map(|word| word.0).collect();
+            assert_eq!(got, wanted.next().unwrap(), "{} {texts:?}", row[2]);
+            answers += 1;
+            errors += usize::from(got.contains(' '));
+            for (at, list) in at.iter_mut().zip(&lists).rev() {
+                *at += 1;
+                if *at < list.len() {
+                    continue 'all;
+                }
+                *at = 0;
+            }
+            break;
+        }
+        assert_eq!(wanted.next(), None);
+        counts.push(format!("{} {answers} {errors}", row[1]));
+    }
+    assert_eq!(
+        counts.join(", "),
+        "432 80 0, 780 560 0, 1376 25 5, 1481 80 13, 1730 80 11, 1731 11 2, 1732 80 19, 1733 11 1, 1734 80 13, \
+         1735 11 3, 1736 456 152, 1737 121 57, 1738 121 12, 1739 121 12, 1741 80 13, 2169 8 3, 2169 4 0, 2169 25 0, \
+         2169 1305 187, 2169 4 0, 2169 4 0, 2169 3 0, 2170 6804 4808, 5048 576 0, 5049 576 6"
+    );
+}
+
+/// Two numbers, and what each of ten functions makes of them.
+#[test]
+fn random_powers_and_roots_are_computed_as_postgres_does() {
+    // The function, and which of the numbers it is given.
+    const ASKED: [(u32, &[usize]); 11] = [
+        (1730, &[1]),
+        (1732, &[1]),
+        (1732, &[2]),
+        (1734, &[1]),
+        (1741, &[1]),
+        (432, &[1]),
+        (1736, &[1, 2]),
+        (2169, &[1, 2]),
+        (5048, &[1, 2]),
+        (5049, &[1, 2]),
+        (780, &[1]),
+    ];
+    // A longer recording, to be asked beside the one that is kept.
+    let more = std::env::var("NUCLEUS_POWERS").map(|path| std::fs::read_to_string(path).unwrap());
+    let more: &str = more.unwrap_or_default().leak();
+    let more = more.lines().filter(|line| line.starts_with("P|"));
+    let rows = rows_of("P").chain(more.map(|line| line.split('|').collect()));
+    let (mut count, mut wrong) = (0, Vec::new());
+    for row in rows {
+        let numbers = [typed(row[1], NUMERIC), typed(row[2], NUMERIC)];
+        for ((oid, places), wanted) in ASKED.iter().zip(&row[3..]) {
+            let args = places.iter().map(|place| Arc::clone(&numbers[place - 1]));
+            let mut args: Vec<Arc<Vector>> = args.collect();
+            let mut types = vec![NUMERIC; args.len()];
+            let result = Type::of(match oid {
+                432 => 23,
+                780 => 20,
+                _ => 1700,
+            });
+            if *oid == 780 {
+                args.push(typed(row[14], Type::of(20)));
+                types.push(Type::of(20));
+            }
+            let function = function(*oid).unwrap();
+            let got = told(function, (&types, result), &args);
+            if got != *wanted {
+                wrong.push(format!(
+                    "{} {} {}\n {got}\n {wanted}",
+                    function.name, row[1], row[2]
+                ));
+            }
+            count += 1;
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} of {count}:\n{}",
+        wrong.len(),
+        wrong[..wrong.len().min(20)].join("\n")
+    );
+    assert!(count >= 300 * 11, "{count}");
 }
 
 /// Words read with type modifiers.
@@ -309,7 +401,7 @@ fn long_numbers_are_computed_as_postgres_does() {
             count += 1;
         }
     }
-    assert_eq!(count, 267 * 6);
+    assert_eq!(count, 297 * 6);
 }
 
 const SUM: u32 = 2114;
@@ -453,7 +545,7 @@ fn a_refused_batch_changes_nothing() {
     assert!(account.used() < 1 << 15, "{}", account.used());
 }
 
-/// Eight values of a type, with its edges and a NULL, for the left and the right of an operator.
+/// Eight values of a type, with its edges and a NULL, for one place and for the next.
 fn eight(ty: Type, right: bool, name: &str) -> [Value; 8] {
     let words = match (ty.oid, right) {
         (1700, false) => [
@@ -493,7 +585,7 @@ fn a_kernel_answers_as_its_rows_do_one_by_one() {
         let values: Vec<[Value; 8]> = types
             .iter()
             .enumerate()
-            .map(|(place, ty)| eight(*ty, place > 0, function.name))
+            .map(|(place, ty)| eight(*ty, place % 2 == 1, function.name))
             .collect();
         let shapes = match types.len() {
             1 => vec![None, Some((0, 1))],
@@ -613,7 +705,9 @@ fn a_cancel_is_seen_within_a_long_number() {
             .collect();
         let result = row[4].parse().unwrap();
         assert!(seen(oid, &types, result, &words), "{}", row[2]);
-        if types.len() == 1 || types[1] == NUMERIC {
+        // The steps of a power are many for a short one too.
+        let long = powers::FUNCTIONS.iter().any(|f| f.oid == oid);
+        if !long && types.len() < 3 && types.last() == Some(&NUMERIC) {
             assert!(
                 !seen(oid, &types, result, &["1.5", "2.5"][..types.len()]),
                 "{}",
@@ -622,6 +716,99 @@ fn a_cancel_is_seen_within_a_long_number() {
         }
     }
     assert!(seen(1702, &[NUMERIC], 25, &[long]));
+    // Short numbers with long answers: wherever the cancel comes on the way, there is a look at it
+    // behind.
+    let two = &[NUMERIC; 2][..];
+    let int8 = Type::of(20);
+    let asked: [(u32, &[Type], &[&str]); 9] = [
+        (1376, &[int8], &["10000"]),
+        (1730, &[NUMERIC], &["2.{0*999}1"]),
+        (1732, &[NUMERIC], &["5000.{0*900}1"]),
+        (1734, &[NUMERIC], &["1.5{0*900}1"]),
+        (1736, two, &["1.5{0*300}1", "7"]),
+        (2169, two, &["2", "40000"]),
+        (2169, two, &["1.5{0*300}1", "0.5"]),
+        (2169, two, &["1.5", "-4001"]),
+        (
+            5048,
+            two,
+            &[&"1234567".repeat(2000)[..], &"7654321".repeat(1999)[..]],
+        ),
+    ];
+    for (oid, types, words) in asked {
+        let words: Vec<String> = words.iter().map(|text| whole(text)).collect();
+        let words: Vec<&str> = words.iter().map(|text| &text[..]).collect();
+        // The last charges are for the text of the answer.
+        let half = charges(oid, types, &words) / 2;
+        for steps in (0..half).step_by(half / 8 + 1) {
+            assert!(seen_after(steps, oid, types, 1700, &words), "{oid} {steps}");
+        }
+    }
+}
+
+/// How often a call is charged.
+fn charges(oid: u32, types: &[Type], words: &[&str]) -> usize {
+    let account = Arc::new(Stops {
+        armed: AtomicBool::new(false),
+        before: AtomicUsize::new(usize::MAX),
+        interrupt: Arc::default(),
+    });
+    let cx = Context::new(Arc::<Stops>::clone(&account));
+    let args = words.iter().zip(types).map(|(text, ty)| typed(text, *ty));
+    let args: Vec<Arc<Vector>> = args.collect();
+    let mut out = Vector::new(NUMERIC.form().unwrap(), 1, &cx.account).unwrap();
+    account.armed.store(true, Ordering::Relaxed);
+    let rows = Rows::new(&[0]).unwrap();
+    let done = function(oid)
+        .unwrap()
+        .call(&args, types, rows, &mut out, NUMERIC, &cx);
+    assert!(done.is_ok());
+    usize::MAX - account.before.load(Ordering::Relaxed)
+}
+
+/// What a long answer is made in is charged, and given back when there is not enough.
+#[test]
+fn a_long_answer_is_charged() {
+    let two = &[NUMERIC; 2][..];
+    let asked: [(u32, &[Type], &[&str], usize); 6] = [
+        // The digits of the answer, a byte each, and more than one number of two bytes for four.
+        (1376, &[Type::of(20)], &["10000"], 35_660 * 3 / 2),
+        (2169, two, &["2", "100000"], 30_103 * 2),
+        (1732, &[NUMERIC], &["5000.5"], 2_172 * 2),
+        (1734, &[NUMERIC], &["1.5{0*1000}1"], 1_001 * 2),
+        (1730, &[NUMERIC], &["{9*20000}"], 10_000 * 2),
+        (5049, two, &["{9*20000}", "7"], 20_000 * 2),
+    ];
+    for (oid, types, words, least) in asked {
+        let args: Vec<Arc<Vector>> = words
+            .iter()
+            .zip(types)
+            .map(|(text, ty)| typed(text, *ty))
+            .collect();
+        let answered = |most: usize| {
+            let account = Capped::new(most, None);
+            let paid: Arc<dyn Account> = Arc::<Capped>::clone(&account);
+            let mut out = Vector::new(NUMERIC.form().unwrap(), 1, &paid).unwrap();
+            let rows = Rows::new(&[0]).unwrap();
+            let cx = Context::new(paid);
+            let done = function(oid)
+                .unwrap()
+                .call(&args, types, rows, &mut out, NUMERIC, &cx);
+            let done = done.map_err(Stopped::of_same_rows);
+            drop((out, cx));
+            assert_eq!(account.used(), 0);
+            match done {
+                Ok(()) => true,
+                Err(Stop::Whole(ExecError::OutOfMemory { .. })) => false,
+                Err(Stop::Fault(fault)) if matches!(fault.error, ExecError::OutOfMemory { .. }) => {
+                    false
+                }
+                Err(other) => panic!("{other:?}"),
+            }
+        };
+        assert!(!answered(least), "{oid}");
+        assert!(answered(least * 12 + 20_000), "{oid}");
+    }
 }
 
 /// `(10^n - 1)² = 10^2n - 2 × 10^n + 1`: of all numbers of this length its limbs' products are the

@@ -58,6 +58,8 @@ impl Sum {
 /// So many values are added at most before the carries are taken. Each adds less than 10^8 to a limb,
 /// which an i64 holds far longer.
 const BETWEEN: u32 = 1 << 16;
+/// So many, and what the last carries left, fit it a million times over.
+const _: () = assert!((BETWEEN as i64 + 1) * BASE as i64 <= i64::MAX / 1_000_000);
 
 pub(super) fn sum(_: Option<Type>, account: &Arc<dyn Account>) -> super::Made {
     make::<false>(account)

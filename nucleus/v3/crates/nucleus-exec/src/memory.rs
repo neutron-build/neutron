@@ -248,6 +248,11 @@ impl<T> List<T> {
         Ok(Arc::new(self))
     }
 
+    /// Who is charged.
+    pub(crate) fn account(&self) -> &Arc<dyn Account> {
+        &self.memory.account
+    }
+
     /// The bytes it has charged.
     pub fn charged(&self) -> usize {
         self.memory.bytes()

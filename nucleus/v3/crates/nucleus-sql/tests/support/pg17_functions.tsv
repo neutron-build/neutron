@@ -2,6 +2,7 @@ func	228	pg_catalog	dround	f	1	double precision	double precision	-	false
 func	229	pg_catalog	dtrunc	f	1	double precision	double precision	-	false
 func	320	pg_catalog	width_bucket	f	4	double precision,double precision,double precision,integer	integer	-	false
 func	425	pg_catalog	hashint4extended	f	2	integer,bigint	bigint	-	false
+func	432	pg_catalog	hash_numeric	f	1	numeric	integer	-	false
 func	441	pg_catalog	hashint2extended	f	2	smallint,bigint	bigint	-	false
 func	442	pg_catalog	hashint8extended	f	2	bigint,bigint	bigint	-	false
 func	443	pg_catalog	hashfloat4extended	f	2	real,bigint	bigint	-	false
@@ -11,18 +12,27 @@ func	450	pg_catalog	hashint4	f	1	integer	integer	-	false
 func	451	pg_catalog	hashfloat4	f	1	real	integer	-	false
 func	452	pg_catalog	hashfloat8	f	1	double precision	integer	-	false
 func	753	pg_catalog	trunc	f	1	macaddr	macaddr	-	false
+func	780	pg_catalog	hash_numeric_extended	f	2	numeric,bigint	bigint	-	false
 func	940	pg_catalog	mod	f	2	smallint,smallint	smallint	-	false
 func	941	pg_catalog	mod	f	2	integer,integer	integer	-	false
 func	947	pg_catalog	mod	f	2	bigint,bigint	bigint	-	false
 func	949	pg_catalog	hashint8	f	1	bigint	integer	-	false
+func	1194	pg_catalog	log10	f	1	double precision	double precision	-	false
+func	1340	pg_catalog	log	f	1	double precision	double precision	-	false
+func	1341	pg_catalog	ln	f	1	double precision	double precision	-	false
 func	1342	pg_catalog	round	f	1	double precision	double precision	-	false
 func	1343	pg_catalog	trunc	f	1	double precision	double precision	-	false
 func	1344	pg_catalog	sqrt	f	1	double precision	double precision	-	false
+func	1346	pg_catalog	pow	f	2	double precision,double precision	double precision	-	false
+func	1347	pg_catalog	exp	f	1	double precision	double precision	-	false
+func	1368	pg_catalog	power	f	2	double precision,double precision	double precision	-	false
+func	1376	pg_catalog	factorial	f	1	bigint	numeric	-	false
 func	1394	pg_catalog	abs	f	1	real	real	-	false
 func	1395	pg_catalog	abs	f	1	double precision	double precision	-	false
 func	1396	pg_catalog	abs	f	1	bigint	bigint	-	false
 func	1397	pg_catalog	abs	f	1	integer	integer	-	false
 func	1398	pg_catalog	abs	f	1	smallint	smallint	-	false
+func	1481	pg_catalog	log10	f	1	numeric	numeric	-	false
 func	1598	pg_catalog	random	f	0		double precision	-	false
 func	1599	pg_catalog	setseed	f	1	double precision	void	-	false
 func	1608	pg_catalog	degrees	f	1	double precision	double precision	-	false
@@ -38,9 +48,20 @@ func	1711	pg_catalog	ceil	f	1	numeric	numeric	-	false
 func	1712	pg_catalog	floor	f	1	numeric	numeric	-	false
 func	1728	pg_catalog	mod	f	2	numeric,numeric	numeric	-	false
 func	1730	pg_catalog	sqrt	f	1	numeric	numeric	-	false
+func	1731	pg_catalog	numeric_sqrt	f	1	numeric	numeric	-	false
+func	1732	pg_catalog	exp	f	1	numeric	numeric	-	false
+func	1733	pg_catalog	numeric_exp	f	1	numeric	numeric	-	false
+func	1734	pg_catalog	ln	f	1	numeric	numeric	-	false
+func	1735	pg_catalog	numeric_ln	f	1	numeric	numeric	-	false
+func	1736	pg_catalog	log	f	2	numeric,numeric	numeric	-	false
+func	1737	pg_catalog	numeric_log	f	2	numeric,numeric	numeric	-	false
+func	1738	pg_catalog	pow	f	2	numeric,numeric	numeric	-	false
+func	1739	pg_catalog	numeric_power	f	2	numeric,numeric	numeric	-	false
+func	1741	pg_catalog	log	f	1	numeric	numeric	-	false
 func	1973	pg_catalog	div	f	2	numeric,numeric	numeric	-	false
 func	1980	pg_catalog	numeric_div_trunc	f	2	numeric,numeric	numeric	-	false
 func	2167	pg_catalog	ceiling	f	1	numeric	numeric	-	false
+func	2169	pg_catalog	power	f	2	numeric,numeric	numeric	-	false
 func	2170	pg_catalog	width_bucket	f	4	numeric,numeric,numeric,integer	integer	-	false
 func	2308	pg_catalog	ceil	f	1	double precision	double precision	-	false
 func	2309	pg_catalog	floor	f	1	double precision	double precision	-	false
