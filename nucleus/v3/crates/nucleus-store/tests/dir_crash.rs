@@ -7,7 +7,11 @@
 //!
 //! From the card's gate, which wrote it as its own check.
 //!
-//! Mutants: CREATE-TREE-SPLIT, ROOT-NOT-LAST.
+//! One thread makes the trees and takes the checkpoints, so no flip falls inside
+//! a CreateTree: that the operation is one (mutant CREATE-TREE-SPLIT, which
+//! passes here) is judged by `dir_race.rs`.
+//!
+//! Mutant: ROOT-NOT-LAST.
 
 mod ckpt_support;
 
