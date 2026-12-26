@@ -87,6 +87,16 @@ pub fn position_id(radix: Radix, level: u8, index: u64) -> Result<u64, StoreErro
     Ok((r << RADIX_SHIFT) | (u64::from(level) << LEVEL_SHIFT) | index)
 }
 
+/// Whether LPID `lpid` has a MapLeaf position in a map of `fanout`: whether
+/// [`position_id`] takes level 0, index `lpid / fanout` (S-STORE §3.1). By a
+/// product, not that quotient: a descent asks at every level. A product past
+/// `u64` means that every LPID has one.
+pub(crate) fn has_position(lpid: u64, fanout: u64) -> bool {
+    INDEX_LIMIT
+        .checked_mul(fanout)
+        .is_none_or(|limit| lpid < limit)
+}
+
 /// The position an `id` encodes: the inverse of [`position_id`], total
 /// over `u64`.
 pub fn position_of(id: u64) -> (Radix, u8, u64) {
@@ -392,4 +402,37 @@ pub fn check_map_page(
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::meta::PAGE_SIZES;
+
+    /// [`has_position`] answers what [`position_id`] does of the quotient, at
+    /// the edge of the map and at both ends of `u64`, for small fanouts, for
+    /// those around 256, where the product leaves `u64`, and for each page
+    /// size's own.
+    #[test]
+    fn has_position_agrees_with_position_id() {
+        let own = PAGE_SIZES.iter().map(|ps| max_fanout(*ps as usize));
+        for fanout in [1, 4, 254, 255, 256].into_iter().chain(own) {
+            let mut lpids = vec![0, 1, u64::MAX];
+            match INDEX_LIMIT.checked_mul(fanout) {
+                Some(limit) => {
+                    assert!(has_position(limit - 1, fanout), "fanout {fanout}");
+                    assert!(!has_position(limit, fanout), "fanout {fanout}");
+                    lpids.extend([limit - 1, limit, limit + 1]);
+                }
+                None => assert!(has_position(u64::MAX, fanout), "fanout {fanout}"),
+            }
+            for lpid in lpids {
+                assert_eq!(
+                    has_position(lpid, fanout),
+                    position_id(Radix::Map, 0, lpid / fanout).is_ok(),
+                    "LPID {lpid:#x}, fanout {fanout}"
+                );
+            }
+        }
+    }
 }

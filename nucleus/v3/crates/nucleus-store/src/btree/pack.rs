@@ -87,9 +87,9 @@ use super::plan::{Cells as LeafCells, InnerCells};
 use super::write::descend;
 use super::write::{drift, mutate, pin_mapleafs};
 use super::{Events, PackOutcome, fire};
+use crate::buf::HeldPage;
 #[cfg(feature = "test-hooks")]
 use crate::buf::Pool;
-use crate::buf::{HeldPage, PageKey};
 use crate::page::{self, Body, PageKind};
 use crate::store::{PageId, StoreError};
 use crate::sync::Primitives;
@@ -753,7 +753,8 @@ pub(super) fn step<'o, H: File, P: Primitives>(
 /// reports, one past the depth `depth` the page is latched at, so that the
 /// retry's own descent does not drop the pin before the page is reached
 /// ([`Op::passed`]: the cold pin goes once a page of that depth or its own
-/// is latched); latched, put on the path at `depth`. The `Retry` is
+/// is latched); looked at before its latch is asked for (`lpid.rs`);
+/// latched, put on the path at `depth`. The `Retry` is
 /// `op.restart`'s, which the caller returns.
 pub(super) fn latch_after<'o, H: File, P: Primitives>(
     op: &mut Op<'o, H, P>,
@@ -762,7 +763,7 @@ pub(super) fn latch_after<'o, H: File, P: Primitives>(
     depth: u32,
     cold_depth: u32,
 ) -> Result<Progress<()>, StoreError> {
-    let key = PageKey::Lpid(l_lpid);
+    let key = op.named(l_lpid, || "the parent's cell beside a page to pack".into())?;
     let Some(pin) = op.pool.pin_resident(key)? else {
         return op.restart(
             events,
@@ -772,12 +773,14 @@ pub(super) fn latch_after<'o, H: File, P: Primitives>(
             },
         );
     };
+    op.look(&pin, || "the parent's cell beside a page to pack".into())?;
     let page = pin.into_exclusive()?;
     op.path.push(Held {
         page,
         lpid: l_lpid,
         depth,
     });
+    op.named_live(key)?;
     op.passed(key, depth);
     Ok(Progress::Done(()))
 }
@@ -843,7 +846,7 @@ pub(super) fn for_tests<H: File, P: Primitives>(
         }
         // Under P's latch: L is one of P's cells' children, and R the child
         // after it.
-        let (r_lpid, p_key) = {
+        let r_lpid = {
             let parent = op
                 .path
                 .get(p_at)
@@ -865,22 +868,15 @@ pub(super) fn for_tests<H: File, P: Primitives>(
                             .to_string(),
                     )
                 })?;
-            let r = if i.saturating_add(1) < h.nslots {
+            if i.saturating_add(1) < h.nslots {
                 page::inner_cell(bytes, i.saturating_add(1))
                     .map_err(|err| super::write::damaged(named, err))?
                     .0
                     .0
             } else {
                 h.right_child.0
-            };
-            (r, named)
+            }
         };
-        if r_lpid == 0 {
-            return Err(StoreError::Corrupt(format!(
-                "page {p_key:?}: the cell after the left page's names LPID 0, which is null \
-                 (S-STORE §1)"
-            )));
-        }
         if matches!(
             latch_after(op, events, r_lpid, left_depth, left_depth.saturating_add(1))?,
             Progress::Retry

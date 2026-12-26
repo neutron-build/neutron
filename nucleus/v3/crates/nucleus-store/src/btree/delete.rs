@@ -86,7 +86,7 @@
 //!   operation, from the gate's first acquisition to its end, ends it
 //!   through `Pool::fail_stop`, which marks before the context's release;
 //!   `delete`'s own are `Corrupt` for a tree page that fails to decode or a
-//!   cell naming LPID 0, `HeightBound` for a descent past the pool's bound,
+//!   cell that names a page `lpid.rs` refuses, `HeightBound` for a descent past the pool's bound,
 //!   and `Internal` for a plan/apply drift or a restart after a mutation.
 //!   Tests `delete_size_checks_every_page_size` (the mark),
 //!   `delete_removes_and_absent_is_nothing` (no mark on a clean path).
@@ -249,10 +249,7 @@ fn attempt<'o, H: File, P: Primitives>(
         let named = leaf.page.key();
         let (_, held) =
             page::leaf_cell(&leaf.page, first.pos).map_err(|err| damaged(named, err))?;
-        if chain::of(held)
-            .map_err(|err| damaged(named, err))?
-            .is_some()
-        {
+        if chain::of_held(op, named, held)?.is_some() {
             return Err(internal(
                 "delete: the entry holds an overflow chain, which card A-5-C frees (S-STORE §6.7)",
             ));
@@ -537,7 +534,8 @@ pub(super) struct Packed {
 ///
 /// A neighbour that is not resident restarts the operation with
 /// `ColdPage { key, depth: cold_depth }`, which pins it holding nothing;
-/// once latched, `passed` drops that pin.
+/// once latched, `passed` drops that pin. Either neighbour is checked against
+/// the whole path, the page included, before the page leaves it (`lpid.rs`).
 pub(super) fn latch_neighbour<'o, H: File, P: Primitives>(
     op: &mut Op<'o, H, P>,
     events: Events<'_>,
@@ -611,12 +609,6 @@ pub(super) fn latch_neighbour<'o, H: File, P: Primitives>(
     match where_ {
         Where::Only => Ok(Progress::Done(None)),
         Where::Right(right_lpid) => {
-            if right_lpid == 0 {
-                return Err(StoreError::Corrupt(format!(
-                    "page {p_key:?}: the cell after the page's names LPID 0, which is null \
-                     (S-STORE §1)"
-                )));
-            }
             if matches!(
                 pack::latch_after(op, events, right_lpid, page_depth, cold_depth)?,
                 Progress::Retry
@@ -629,18 +621,14 @@ pub(super) fn latch_neighbour<'o, H: File, P: Primitives>(
             })))
         }
         Where::Left(left_lpid) => {
-            if left_lpid == 0 {
-                return Err(StoreError::Corrupt(format!(
-                    "page {p_key:?}: the cell before the page's names LPID 0, which is null \
-                     (S-STORE §1)"
-                )));
-            }
+            let left_key = op.named(left_lpid, || {
+                format!("page {p_key:?}: the cell before the page's")
+            })?;
             // The second pin on the page first: latched, so resident.
             let again = op
                 .pool
                 .pin_resident(PageKey::Lpid(page_lpid))?
                 .ok_or_else(|| internal("a latched page of the path is not resident"))?;
-            let left_key = PageKey::Lpid(left_lpid);
             let Some(pin) = op.pool.pin_resident(left_key)? else {
                 // The restart pins the neighbour holding nothing (§5.3), and
                 // keeps no pin but what it needs (§5.6 "Restart"): the second
@@ -654,6 +642,9 @@ pub(super) fn latch_neighbour<'o, H: File, P: Primitives>(
                     },
                 );
             };
+            op.look(&pin, || {
+                format!("page {p_key:?}: the cell before the page's")
+            })?;
             // Release the page, still holding the parent (§6.5).
             drop(op.path.pop());
             let page = pin.into_exclusive()?;
@@ -668,6 +659,8 @@ pub(super) fn latch_neighbour<'o, H: File, P: Primitives>(
                 lpid: page_lpid,
                 depth: page_depth,
             });
+            // Once the page's second pin is the path's, not a local.
+            op.named_live(left_key)?;
             op.passed(left_key, page_depth);
             Ok(Progress::Done(Some(Packed {
                 sides: sides(page_at),

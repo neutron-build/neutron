@@ -86,6 +86,7 @@ use nucleus_env::File;
 use super::key::PageKey;
 use super::pool::{BroadcastOnDrop, HookPoint, MarkOnDrop, Pool, ProbeOnDrop};
 use super::sync::StdPrimitives;
+use super::table::Seen;
 use super::wb::{NO_FRAME, NO_KEY};
 use crate::latch::{Latch, LatchGuard, Mode, TryLatch};
 use crate::meta::Ref;
@@ -553,29 +554,43 @@ pub struct Pin<'p, H: File, P: Primitives = StdPrimitives> {
     /// takes for the frame it obtains (card A-3c, Work 6.5), which fires
     /// neither: not an operation's pin in §5.4's count.
     hooks: bool,
+    /// See [`Pin::seen`].
+    seen: Seen,
 }
 
 impl<'p, H: File, P: Primitives> Pin<'p, H, P> {
     /// A pin for a count the caller raised on `frame`, a `Resident` frame of
     /// `key`, under the table mutex: an operation's own pin.
-    pub(crate) fn counted(pool: &'p Pool<H, P>, frame: FrameId, key: PageKey) -> Pin<'p, H, P> {
+    pub(crate) fn counted(
+        pool: &'p Pool<H, P>,
+        frame: FrameId,
+        key: PageKey,
+        seen: Seen,
+    ) -> Pin<'p, H, P> {
         Pin {
             pool,
             frame,
             key,
             hooks: true,
+            seen,
         }
     }
 
     /// A pin that fires nothing where it is taken or where it drops (card
     /// A-3c, Work 6.5): the eviction's, on a frame the victim's §4.1 pin
     /// already holds or on the frame the acquisition is obtaining.
-    pub(crate) fn quiet(pool: &'p Pool<H, P>, frame: FrameId, key: PageKey) -> Pin<'p, H, P> {
+    pub(crate) fn quiet(
+        pool: &'p Pool<H, P>,
+        frame: FrameId,
+        key: PageKey,
+        seen: Seen,
+    ) -> Pin<'p, H, P> {
         Pin {
             pool,
             frame,
             key,
             hooks: false,
+            seen,
         }
     }
 
@@ -645,6 +660,15 @@ impl<'p, H: File, P: Primitives> Pin<'p, H, P> {
             key: self.key,
             frame: self.frame,
         })
+    }
+
+    /// What the page table's lock showed of the page to this pin (S-STORE
+    /// §5.4), for a look at it before its latch is asked for (§5.3 "A child
+    /// that damage names"). It takes no lock and waits for no
+    /// latch. The page can be freed since, which the latch shows
+    /// ([`SharedGuard::is_freed`]).
+    pub fn seen(&self) -> Seen {
+        self.seen
     }
 
     /// Latch the frame shared, blocking (§5.3).
@@ -1058,6 +1082,12 @@ impl<H: File, P: Primitives> HeldPage<'_, H, P> {
     /// Whether the page is dirty (§5.2).
     pub fn is_dirty(&self) -> bool {
         self.latch.is_dirty()
+    }
+
+    /// Whether the page is freed (S-STORE §4.2), as
+    /// [`ExclusiveGuard::is_freed`].
+    pub fn is_freed(&self) -> bool {
+        self.latch.is_freed()
     }
 
     /// As [`ExclusiveGuard::mark_dirty`] (§5.6).

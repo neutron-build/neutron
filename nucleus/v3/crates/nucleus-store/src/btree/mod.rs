@@ -340,7 +340,7 @@
 //!   `overflow_page_refusals`, `chain_read_and_check`, `chain_damage_reads`,
 //!   `chain_walks_hold_one_page` (card A-5-B); mutants INDEX-UNCHECKED,
 //!   USED-UNCHECKED, LAST-UNCHECKED, KIND-UNCHECKED,
-//!   WILD-LPID-XX000, LENGTH-ZERO, FIRST-ZERO, PAGES-TRUNCATED,
+//!   WILD-LPID-XX000, LENGTH-ZERO, PAGES-TRUNCATED,
 //!   CHECK-SKIPS-CHAINS, CHECK-NO-DUPLICATE, CHECK-CHAINS-AS-TREE-PAGES,
 //!   G1-PREVIOUS-PIN-KEPT, G2-CHECK-WALKS-UNDER-LEAF, G5-PAST-END-EMPTY,
 //!   G7-READ-NO-BROADCAST.
@@ -365,6 +365,13 @@
 //!   BUILD-OLD-EPOCH, PATCH-SKIPPED, PATCH-LEFT-LEAF, INLINE-BOUND, OWN-GATE,
 //!   MAPLEAF-CREATE-UNCONDITIONAL, CURRENT-MAP-DROPPED, PINS-KEPT,
 //!   REINSERT-ADMITTED, DELETE-STRANDS-CHAIN, SWEEP-FREES-NO-CHAIN.
+//! - **An LPID that bytes name** (§5.3 "A child that damage names"; card
+//!   A-5-D, `lpid.rs`): refused with XX001 if it is null, past every map
+//!   position or a page the operation holds, before the pool is asked for it;
+//!   if the page is freed or no tree page, before its latch is waited for;
+//!   and if it is freed, again under the latch. Tests `t_damaged_child`,
+//!   `t_damaged_child_freed_after_the_look`, `a_root_that_names_no_tree`,
+//!   `frame_kind_follows_the_page`; mutants in `lpid.rs`.
 //! - **Fail-stop** (§9.2; the table below). Tests `read_faults_never_poison`,
 //!   `create_exists_is_damage`, `create_restart_meets_poison`; and, from card
 //!   A-4a-B's rework, `read_broadcasts_after_releasing` (a read's XX000 is
@@ -383,7 +390,7 @@
 //! | [`BTree::create`], [`BTree::insert`], from the gate's first acquisition to its end, restarts included; and `insert`'s sizes and validity, before the gate | every error, a lower layer's included: an entry `insert` refuses is XX000, since "Apply never sees it" (§3.2), and so is, until card A-5-E, an entry that is there already with its chain; a chain's build adds one error of its own, XX001 for a frame that holds a live page under an LPID the allocator called free, and passes on everything else as the pool raises it (card A-5-B) | yes: [`Pool::fail_stop`] with the whole context, which marks with [`Context::Operation`] before the context is dropped and broadcasts after (an error of a class outside §9.2's five becomes XX000) |
 //! | [`BTree::delete`], and each re-descent it makes after a merging pack (§6.5 "Inner pages") | as [`BTree::insert`]'s operation, before the gate and from its first acquisition to its end; an entry that holds an overflow chain is `Internal` (XX000) until card A-5-C | yes, as above |
 //! | [`BTree::sweep_step`], from the gate's first acquisition to its end, restarts included; and a token whose cascade names level 1 or none, before the gate | every error, a lower layer's included; an index the rule's [`Marks`] names past its list, a list not ascending, or a mark on an entry that holds an overflow chain (§10.4 "Chains first"; card A-5-B), is `Invalid` (XX000), as "Apply never sees it" (§3.2) | yes, as above, with one exception: a [`StoreError::HeightBound`] met by the step's own descent before the operation's first mutation marks nothing, and one that the rule itself answers marks, since the step "has changed nothing: it releases its latches, pins and the gate and ends without the mark" (§9.2 "A tree too tall for a background step"; card A-4b-B-F1) |
-//! | [`BTree::get`], [`BTree::seek_ge`], [`BTree::read_chain`], [`BTree::check`], [`BTree::pages`] | `Corrupt` (XX001), `Env` (58030), [`StoreError::HeightBound`] (53200), and `read_chain`'s `OutOfMemory` (53200) for data memory has no room for | no ("Client reads never poison"; §5.4: "which a client read returns to its caller") |
+//! | [`BTree::get`], [`BTree::seek_ge`], [`BTree::read_chain`], [`BTree::check`], [`BTree::pages`] | `Corrupt` (XX001; for an LPID the bytes name: `lpid.rs`), `Env` (58030), [`StoreError::HeightBound`] (53200), and `read_chain`'s `OutOfMemory` (53200) for data memory has no room for | no ("Client reads never poison"; §5.4: "which a client read returns to its caller") |
 //! | the same | an XX000 a lower layer raised, which marked already | the read drops what it holds, then calls [`Pool::broadcast`] (§9.2 item 4: the poisoner releases, **then** broadcasts) |
 //! | [`BTree::read_chain`] of a value that names no chain | `Invalid` (XX000), the caller's mistake and not damage | yes ("wherever it is raised, a client read included"), then the broadcast |
 //!
@@ -401,8 +408,8 @@
 //! is still held. A restart makes no mark (§9.2: "A restart is no failure").
 //! A read raises nothing of its own above XX001 and 53200: an LPID a page
 //! references that a pin finds unmapped is `Corrupt` ("a pin that finds a
-//! referenced LPID unmapped has found damage (XX001, §9.2)"), and so is an
-//! inner cell that names LPID 0.
+//! referenced LPID unmapped has found damage (XX001, §9.2)"), and so is
+//! an LPID the bytes name that `lpid.rs` refuses.
 //!
 //! [`Poison::check`]: crate::poison::Poison::check
 //! [`Context::Operation`]: crate::poison::Context::Operation
@@ -412,6 +419,7 @@ mod chain;
 mod check;
 mod delete;
 mod free;
+mod lpid;
 mod op;
 mod pack;
 mod plan;
@@ -873,8 +881,8 @@ impl<'p, H: File, P: Primitives> BTree<'p, H, P> {
 
     /// A handle on the tree whose root page is `root`: no I/O, no check that
     /// `root` names a Leaf page. A root that is not a tree page is `Corrupt`
-    /// at the first read; LPID 0, which is null (§1), is the pool's own
-    /// `Invalid`, as for any key that names no page.
+    /// at the first read, and so is one that is null (§1) or has no map
+    /// position (§3.1).
     pub fn at(pool: &'p Pool<H, P>, root: u64) -> Self {
         #[cfg(not(feature = "test-hooks"))]
         return BTree { pool, root };
@@ -1071,7 +1079,8 @@ impl<'p, H: File, P: Primitives> BTree<'p, H, P> {
     /// The first error of any of its operations, a lower layer's included,
     /// after [`Pool::fail_stop`] marked the store with it and released
     /// everything the operation held (§9.2); [`StoreError::Corrupt`] for a
-    /// tree page that fails to decode or a cell that names LPID 0;
+    /// tree page that fails to decode or a cell that names a page it may not
+    /// (§5.3 "A child that damage names");
     /// [`StoreError::HeightBound`] for a descent past the pool's height
     /// bound (§5.4); [`StoreError::Invalid`] for an entry key past `K_MAX`,
     /// an engine invariant violation since "Apply never sees it" (§3.2),
@@ -1106,7 +1115,8 @@ impl<'p, H: File, P: Primitives> BTree<'p, H, P> {
     /// The first error of the operation, a lower layer's included, after
     /// [`Pool::fail_stop`] marked the store with it and released everything
     /// the operation held (§9.2); [`StoreError::Corrupt`] for a tree page
-    /// that fails to decode or a cell that names LPID 0;
+    /// that fails to decode or a cell that names a page it may not (§5.3 "A
+    /// child that damage names");
     /// [`StoreError::HeightBound`] (no mark: below) for a descent past the pool's height
     /// bound (§5.4); [`StoreError::Invalid`] (XX000, before the gate) for a
     /// token whose cascade names level 1 or none, and, inside, for

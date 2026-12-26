@@ -802,12 +802,6 @@ fn latch_right_after<'o, H: File, P: Primitives>(
                 } else {
                     h.right_child.0
                 };
-                if after == 0 {
-                    return Err(StoreError::Corrupt(format!(
-                        "page {named:?}: the cell after the page {page_lpid}'s names LPID 0, \
-                         which is null (S-STORE §1)"
-                    )));
-                }
                 Some(after)
             }
             None => None,

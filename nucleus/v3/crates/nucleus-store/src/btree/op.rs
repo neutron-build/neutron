@@ -111,12 +111,13 @@
 
 use nucleus_env::File;
 
-use super::alloc;
 use super::{Events, fire};
+use super::{alloc, lpid};
 use crate::buf::{
     AllocRestart, CreatedPage, FrameReservation, GateHold, HeldPage, Hold, PageKey, Pin,
     PinOutcome, Pool,
 };
+use crate::poison::Context;
 use crate::store::StoreError;
 use crate::sync::Primitives;
 
@@ -288,6 +289,41 @@ impl<'o, H: File, P: Primitives> Op<'o, H, P> {
             frames_wanted,
             restarts: 0,
         }
+    }
+
+    /// N3 of [`lpid`] for the page under `pin`, which `by` named. A refusal is
+    /// raised here: `pin` is the caller's local, and the mark comes before
+    /// its release (§9.2 item 1).
+    pub(super) fn look(
+        &self,
+        pin: &Pin<'_, H, P>,
+        by: impl FnOnce() -> String,
+    ) -> Result<(), StoreError> {
+        match lpid::look(pin, by) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                let hold = Hold::gated_latched(self.gate()?);
+                Err(self.pool.raise(e, Context::from(&hold)))
+            }
+        }
+    }
+
+    /// N4 of [`lpid`] for `key`, a named page that is on the path now.
+    pub(super) fn named_live(&self, key: PageKey) -> Result<(), StoreError> {
+        let named = self
+            .path
+            .iter()
+            .rfind(|h| h.page.key() == key)
+            .ok_or_else(|| internal("a named page that was latched is not on the path"))?;
+        lpid::live(named.page.is_freed(), key, || {
+            "a cell beside or above it".into()
+        })
+    }
+
+    /// The key of the page `x` that `by`, bytes from the device, names, for
+    /// this operation, which holds its path latched ([`lpid::key`]).
+    pub(super) fn named(&self, x: u64, by: impl FnOnce() -> String) -> Result<PageKey, StoreError> {
+        lpid::key(self.pool, x, self.path.iter().map(|h| h.page.key()), by)
     }
 
     /// Take the gate shared (§5.6 "Acquisition"): the first thing an attempt
