@@ -21,6 +21,9 @@ pub mod types;
 pub mod eval;
 pub mod program;
 
+pub mod keys;
+pub mod rows;
+
 pub mod ops;
 pub mod pipeline;
 pub mod scan;
