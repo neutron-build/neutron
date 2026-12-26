@@ -780,7 +780,6 @@ impl Record {
 struct Noted {
     index: usize,
     class: Class,
-    message: String,
 }
 
 /// The state one exploration shares between its runs (card A-4c0 Work 5).
@@ -928,11 +927,7 @@ impl Exploration {
     /// Notes a failing execution: in the list, and as the first if no
     /// earlier one was noted.
     fn note(&self, index: usize, class: Class, message: String, record: &Record) {
-        self.failures.borrow_mut().push(Noted {
-            index,
-            class,
-            message: message.clone(),
-        });
+        self.failures.borrow_mut().push(Noted { index, class });
         let earlier = self
             .first
             .borrow()
