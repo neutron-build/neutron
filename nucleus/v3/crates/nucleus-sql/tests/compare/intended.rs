@@ -144,6 +144,7 @@ pub const INTENDED: &[Line] = &[
             "{T} NOT IN (",
             "BETWEEN {T}",
             "DISTINCT FROM {T}",
+            " HAVING count(",
         ]),
         reason: "The function cards of C-4b, each for its functions.",
     },
@@ -178,10 +179,28 @@ pub const INTENDED: &[Line] = &[
         "Card C-4d-1.",
     ),
     waits(
-        "aggregates",
-        "not supported yet: GROUP BY and aggregates",
-        &["count(", "min(", "max(", "sum(", " GROUP BY "],
-        "Card C-4e-1.",
+        "sum of numeric",
+        "not supported yet: the aggregate with OID 2114",
+        &[
+            "aggregate sum(numeric)",
+            "SELECT sum(v.x) FROM (SELECT avg(",
+        ],
+        "numeric's arithmetic: after card C-4b-F2.",
+    ),
+    waits(
+        "avg of numeric",
+        "not supported yet: the aggregate with OID 2103",
+        &[
+            "aggregate avg(numeric)",
+            "SELECT avg(v.x) FROM (SELECT avg(",
+        ],
+        "numeric's arithmetic: after card C-4b-F2.",
+    ),
+    waits(
+        "FILTER",
+        "not supported yet: FILTER",
+        &[") FILTER (WHERE "],
+        "docs/C-2-binder.md, the forms refused by name; the operator has it.",
     ),
     waits(
         "a subquery",
@@ -269,6 +288,14 @@ pub const INTENDED: &[Line] = &[
         when: When::Another(" JOIN "),
         reason: "SQL leaves the order of a join's rows open, and the first row that raises an error \
                  ends the statement. An answer on one side only is a difference.",
+    },
+    Line {
+        name: "another error of groups",
+        when: When::Another(" GROUP BY "),
+        reason: "17.11 may sort the rows to group them, and has then evaluated the keys of all rows \
+                 before an argument of the first. Which of two errors ends the statement is its \
+                 plan's. An answer on one side only is a difference, and the order within one row is \
+                 recorded in support/pg17_groups.sql.",
     },
     Line {
         name: "the words of a syntax error",

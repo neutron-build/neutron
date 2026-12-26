@@ -224,6 +224,31 @@ pub fn text(vector: &Vector, row: usize) -> String {
     read(vector, row).to_string()
 }
 
+/// The text of a numeric that is not NULL as `numeric_out` of 17.11 has it, also of one with bytes,
+/// which [`Got`] shows by these.
+pub fn numeric_text(vector: &Vector, row: usize) -> String {
+    let cell = vector.cells::<Num>().unwrap()[row * vector.stride()];
+    let span = match cell {
+        Num::Small { digits, scale } => return decimal(digits, usize::from(scale)),
+        Num::NegInfinity => return "-Infinity".to_owned(),
+        Num::Big(span) => span,
+        other => return format!("{other:?}"),
+    };
+    // The sign, the scale and the count of the digits, and a byte for each.
+    let bytes = vector.bytes(span).unwrap();
+    let (head, digits) = bytes.split_at(9);
+    let scale = u32::from_be_bytes(head[1..5].try_into().unwrap()) as usize;
+    let digits: String = digits
+        .iter()
+        .map(|digit| char::from(b'0' + digit))
+        .collect();
+    let mut all = format!("{digits:0>0$}", scale + 1);
+    if scale > 0 {
+        all.insert(all.len() - scale, '.');
+    }
+    format!("{}{all}", if head[0] == 0 { "" } else { "-" })
+}
+
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().fold(String::new(), |mut hex, byte| {
         write!(hex, "{byte:02x}").unwrap();

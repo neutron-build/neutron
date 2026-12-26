@@ -1073,7 +1073,7 @@ fn length_call(cast: &Expr, call: &Expr) -> bool {
 
 impl<'t> Pairs<'t> {
     /// No entry paired yet.
-    fn new(table: &'t [Rte]) -> Pairs<'t> {
+    pub(crate) fn new(table: &'t [Rte]) -> Pairs<'t> {
         Pairs {
             table,
             to: BTreeMap::new(),

@@ -102,7 +102,7 @@ fn whole_statements() {
 #[test]
 fn joins() {
     let out = include_str!("support/pg17_join.out");
-    is_of(out, include_str!("support/pg17_join.sql"), 343);
+    is_of(out, include_str!("support/pg17_join.sql"), 367);
     let (_, differ) = check_in_any_order(out, &ways);
     assert!(
         differ.is_empty(),
@@ -165,9 +165,14 @@ fn what_has_no_operator_yet_says_so() {
             "SELECT z.id FROM z JOIN z y ON z.a = y.a JOIN z w ON w.id = 1",
             "a join without an equality of its two sides",
         ),
-        ("SELECT a FROM z GROUP BY a", "GROUP BY and aggregates"),
-        ("SELECT count(*) FROM z", "GROUP BY and aggregates"),
-        ("SELECT 1 FROM z HAVING true", "GROUP BY and aggregates"),
+        (
+            "SELECT sum(NULL::numeric) FROM z",
+            "the aggregate with OID 2114",
+        ),
+        (
+            "SELECT count(*) FROM z ORDER BY max(a)",
+            "ORDER BY, DISTINCT and WITH TIES",
+        ),
         (
             "SELECT a FROM z ORDER BY a",
             "ORDER BY, DISTINCT and WITH TIES",

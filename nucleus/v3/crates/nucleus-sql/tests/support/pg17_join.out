@@ -2250,3 +2250,139 @@ SELECT t1.id, t2.id, t1.a FROM z t1 LEFT JOIN (SELECT id, a, b, s FROM z WHERE 2
 3|NULL|0
 4|NULL|NULL
 5|NULL|0
+SELECT id, xa, ya, wa, va FROM (SELECT id AS id, a AS xa FROM z) x FULL JOIN (SELECT (id + 2)::bigint AS id, a AS ya FROM z) y USING (id) JOIN (SELECT id + 1 AS id, a AS wa FROM z) w USING (id) JOIN (SELECT id AS id, a AS va FROM z) v USING (id);
+3|0|1|1|0
+4|NULL|1|0|NULL
+5|0|0|NULL|0
+2|1|NULL|1|1
+SELECT id, xa, ya, wa, va FROM (SELECT id + 1 AS id, a AS wa FROM z) w JOIN ((SELECT id AS id, a AS xa FROM z) x FULL JOIN (SELECT (id + 2)::bigint AS id, a AS ya FROM z) y USING (id)) USING (id) JOIN (SELECT id AS id, a AS va FROM z) v USING (id);
+3|0|1|1|0
+4|NULL|1|0|NULL
+5|0|0|NULL|0
+2|1|NULL|1|1
+SELECT id, xa, ya, wa, va FROM (SELECT id AS id, a AS xa FROM z) x FULL JOIN (SELECT (id + 2)::bigint AS id, a AS ya FROM z) y USING (id) LEFT JOIN (SELECT id + 1 AS id, a AS wa FROM z) w USING (id) JOIN (SELECT id AS id, a AS va FROM z) v USING (id);
+3|0|1|1|0
+4|NULL|1|0|NULL
+5|0|0|NULL|0
+2|1|NULL|1|1
+1|1|NULL|NULL|1
+SELECT id, xa, ya, wa, va FROM (SELECT id + 1 AS id, a AS wa FROM z) w LEFT JOIN ((SELECT id AS id, a AS xa FROM z) x FULL JOIN (SELECT (id + 2)::bigint AS id, a AS ya FROM z) y USING (id)) USING (id) JOIN (SELECT id AS id, a AS va FROM z) v USING (id);
+3|0|1|1|0
+4|NULL|1|0|NULL
+5|0|0|NULL|0
+2|1|NULL|1|1
+SELECT id, xa, ya, wa, va FROM (SELECT id AS id, a AS xa FROM z) x FULL JOIN (SELECT (id + 2)::bigint AS id, a AS ya FROM z) y USING (id) RIGHT JOIN (SELECT id + 1 AS id, a AS wa FROM z) w USING (id) JOIN (SELECT id AS id, a AS va FROM z) v USING (id);
+3|0|1|1|0
+4|NULL|1|0|NULL
+5|0|0|NULL|0
+2|1|NULL|1|1
+SELECT id, xa, ya, wa, va FROM (SELECT id + 1 AS id, a AS wa FROM z) w RIGHT JOIN ((SELECT id AS id, a AS xa FROM z) x FULL JOIN (SELECT (id + 2)::bigint AS id, a AS ya FROM z) y USING (id)) USING (id) JOIN (SELECT id AS id, a AS va FROM z) v USING (id);
+3|0|1|1|0
+4|NULL|1|0|NULL
+5|0|0|NULL|0
+2|1|NULL|1|1
+1|1|NULL|NULL|1
+SELECT id, xa, ya, wa, va FROM (SELECT id AS id, a AS xa FROM z) x FULL JOIN (SELECT (id + 2)::bigint AS id, a AS ya FROM z) y USING (id) FULL JOIN (SELECT id + 1 AS id, a AS wa FROM z) w USING (id) JOIN (SELECT id AS id, a AS va FROM z) v USING (id);
+3|0|1|1|0
+4|NULL|1|0|NULL
+5|0|0|NULL|0
+2|1|NULL|1|1
+1|1|NULL|NULL|1
+SELECT id, xa, ya, wa, va FROM (SELECT id + 1 AS id, a AS wa FROM z) w FULL JOIN ((SELECT id AS id, a AS xa FROM z) x FULL JOIN (SELECT (id + 2)::bigint AS id, a AS ya FROM z) y USING (id)) USING (id) JOIN (SELECT id AS id, a AS va FROM z) v USING (id);
+3|0|1|1|0
+4|NULL|1|0|NULL
+5|0|0|NULL|0
+2|1|NULL|1|1
+1|1|NULL|NULL|1
+SELECT id, xa, ya, wa, va FROM (SELECT (id)::bigint AS id, a AS xa FROM z) x FULL JOIN (SELECT id + 2 AS id, a AS ya FROM z) y USING (id) JOIN (SELECT id + 1 AS id, a AS wa FROM z) w USING (id) JOIN (SELECT id AS id, a AS va FROM z) v USING (id);
+2|1|NULL|1|1
+3|0|1|1|0
+4|NULL|1|0|NULL
+5|0|0|NULL|0
+SELECT id, xa, ya, wa, va FROM (SELECT id + 1 AS id, a AS wa FROM z) w JOIN ((SELECT (id)::bigint AS id, a AS xa FROM z) x FULL JOIN (SELECT id + 2 AS id, a AS ya FROM z) y USING (id)) USING (id) JOIN (SELECT id AS id, a AS va FROM z) v USING (id);
+2|1|NULL|1|1
+3|0|1|1|0
+4|NULL|1|0|NULL
+5|0|0|NULL|0
+SELECT id, xa, ya, wa, va FROM (SELECT (id)::bigint AS id, a AS xa FROM z) x FULL JOIN (SELECT id + 2 AS id, a AS ya FROM z) y USING (id) LEFT JOIN (SELECT id + 1 AS id, a AS wa FROM z) w USING (id) JOIN (SELECT id AS id, a AS va FROM z) v USING (id);
+1|1|NULL|NULL|1
+2|1|NULL|1|1
+3|0|1|1|0
+4|NULL|1|0|NULL
+5|0|0|NULL|0
+SELECT id, xa, ya, wa, va FROM (SELECT id + 1 AS id, a AS wa FROM z) w LEFT JOIN ((SELECT (id)::bigint AS id, a AS xa FROM z) x FULL JOIN (SELECT id + 2 AS id, a AS ya FROM z) y USING (id)) USING (id) JOIN (SELECT id AS id, a AS va FROM z) v USING (id);
+2|1|NULL|1|1
+3|0|1|1|0
+4|NULL|1|0|NULL
+5|0|0|NULL|0
+SELECT id, xa, ya, wa, va FROM (SELECT (id)::bigint AS id, a AS xa FROM z) x FULL JOIN (SELECT id + 2 AS id, a AS ya FROM z) y USING (id) RIGHT JOIN (SELECT id + 1 AS id, a AS wa FROM z) w USING (id) JOIN (SELECT id AS id, a AS va FROM z) v USING (id);
+2|1|NULL|1|1
+3|0|1|1|0
+4|NULL|1|0|NULL
+5|0|0|NULL|0
+SELECT id, xa, ya, wa, va FROM (SELECT id + 1 AS id, a AS wa FROM z) w RIGHT JOIN ((SELECT (id)::bigint AS id, a AS xa FROM z) x FULL JOIN (SELECT id + 2 AS id, a AS ya FROM z) y USING (id)) USING (id) JOIN (SELECT id AS id, a AS va FROM z) v USING (id);
+1|1|NULL|NULL|1
+2|1|NULL|1|1
+3|0|1|1|0
+4|NULL|1|0|NULL
+5|0|0|NULL|0
+SELECT id, xa, ya, wa, va FROM (SELECT (id)::bigint AS id, a AS xa FROM z) x FULL JOIN (SELECT id + 2 AS id, a AS ya FROM z) y USING (id) FULL JOIN (SELECT id + 1 AS id, a AS wa FROM z) w USING (id) JOIN (SELECT id AS id, a AS va FROM z) v USING (id);
+1|1|NULL|NULL|1
+2|1|NULL|1|1
+3|0|1|1|0
+4|NULL|1|0|NULL
+5|0|0|NULL|0
+SELECT id, xa, ya, wa, va FROM (SELECT id + 1 AS id, a AS wa FROM z) w FULL JOIN ((SELECT (id)::bigint AS id, a AS xa FROM z) x FULL JOIN (SELECT id + 2 AS id, a AS ya FROM z) y USING (id)) USING (id) JOIN (SELECT id AS id, a AS va FROM z) v USING (id);
+1|1|NULL|NULL|1
+2|1|NULL|1|1
+3|0|1|1|0
+4|NULL|1|0|NULL
+5|0|0|NULL|0
+SELECT id, xa, ya, pa, qa, va FROM ((SELECT id AS id, a AS xa FROM z) x FULL JOIN (SELECT id + 2 AS id, a AS ya FROM z) y USING (id)) JOIN ((SELECT id AS id, a AS pa FROM z) p LEFT JOIN (SELECT (id + 1)::bigint AS id, a AS qa FROM z) q USING (id)) USING (id) JOIN (SELECT id AS id, a AS va FROM z) v USING (id);
+3|0|1|0|1|0
+4|NULL|1|NULL|0|NULL
+5|0|0|0|NULL|0
+2|1|NULL|1|1|1
+1|1|NULL|1|NULL|1
+SELECT id, xa, ya, pa, qa, va FROM ((SELECT id AS id, a AS pa FROM z) p LEFT JOIN (SELECT (id + 1)::bigint AS id, a AS qa FROM z) q USING (id)) JOIN ((SELECT id AS id, a AS xa FROM z) x FULL JOIN (SELECT id + 2 AS id, a AS ya FROM z) y USING (id)) USING (id) JOIN (SELECT id AS id, a AS va FROM z) v USING (id);
+3|0|1|0|1|0
+4|NULL|1|NULL|0|NULL
+5|0|0|0|NULL|0
+2|1|NULL|1|1|1
+1|1|NULL|1|NULL|1
+SELECT id, xa, ya, pa, qa, va FROM ((SELECT id AS id, a AS xa FROM z) x FULL JOIN (SELECT id + 2 AS id, a AS ya FROM z) y USING (id)) JOIN ((SELECT id AS id, a AS pa FROM z) p LEFT JOIN (SELECT (id + 1)::bigint AS id, a AS qa FROM z) q USING (id)) USING (id) LEFT JOIN (SELECT id AS id, a AS va FROM z) v USING (id);
+3|0|1|0|1|0
+4|NULL|1|NULL|0|NULL
+5|0|0|0|NULL|0
+2|1|NULL|1|1|1
+1|1|NULL|1|NULL|1
+SELECT id, xa, ya, pa, qa, va FROM ((SELECT id AS id, a AS pa FROM z) p LEFT JOIN (SELECT (id + 1)::bigint AS id, a AS qa FROM z) q USING (id)) JOIN ((SELECT id AS id, a AS xa FROM z) x FULL JOIN (SELECT id + 2 AS id, a AS ya FROM z) y USING (id)) USING (id) LEFT JOIN (SELECT id AS id, a AS va FROM z) v USING (id);
+3|0|1|0|1|0
+4|NULL|1|NULL|0|NULL
+5|0|0|0|NULL|0
+2|1|NULL|1|1|1
+1|1|NULL|1|NULL|1
+SELECT id, xa, ya, pa, qa, va FROM ((SELECT id AS id, a AS xa FROM z) x FULL JOIN (SELECT id + 2 AS id, a AS ya FROM z) y USING (id)) JOIN ((SELECT id AS id, a AS pa FROM z) p LEFT JOIN (SELECT (id + 1)::bigint AS id, a AS qa FROM z) q USING (id)) USING (id) RIGHT JOIN (SELECT id AS id, a AS va FROM z) v USING (id);
+1|1|NULL|1|NULL|1
+2|1|NULL|1|1|1
+3|0|1|0|1|0
+4|NULL|1|NULL|0|NULL
+5|0|0|0|NULL|0
+SELECT id, xa, ya, pa, qa, va FROM ((SELECT id AS id, a AS pa FROM z) p LEFT JOIN (SELECT (id + 1)::bigint AS id, a AS qa FROM z) q USING (id)) JOIN ((SELECT id AS id, a AS xa FROM z) x FULL JOIN (SELECT id + 2 AS id, a AS ya FROM z) y USING (id)) USING (id) RIGHT JOIN (SELECT id AS id, a AS va FROM z) v USING (id);
+1|1|NULL|1|NULL|1
+2|1|NULL|1|1|1
+3|0|1|0|1|0
+4|NULL|1|NULL|0|NULL
+5|0|0|0|NULL|0
+SELECT id, xa, ya, pa, qa, va FROM ((SELECT id AS id, a AS xa FROM z) x FULL JOIN (SELECT id + 2 AS id, a AS ya FROM z) y USING (id)) JOIN ((SELECT id AS id, a AS pa FROM z) p LEFT JOIN (SELECT (id + 1)::bigint AS id, a AS qa FROM z) q USING (id)) USING (id) FULL JOIN (SELECT id AS id, a AS va FROM z) v USING (id);
+3|0|1|0|1|0
+4|NULL|1|NULL|0|NULL
+5|0|0|0|NULL|0
+2|1|NULL|1|1|1
+1|1|NULL|1|NULL|1
+SELECT id, xa, ya, pa, qa, va FROM ((SELECT id AS id, a AS pa FROM z) p LEFT JOIN (SELECT (id + 1)::bigint AS id, a AS qa FROM z) q USING (id)) JOIN ((SELECT id AS id, a AS xa FROM z) x FULL JOIN (SELECT id + 2 AS id, a AS ya FROM z) y USING (id)) USING (id) FULL JOIN (SELECT id AS id, a AS va FROM z) v USING (id);
+3|0|1|0|1|0
+4|NULL|1|NULL|0|NULL
+5|0|0|0|NULL|0
+2|1|NULL|1|1|1
+1|1|NULL|1|NULL|1

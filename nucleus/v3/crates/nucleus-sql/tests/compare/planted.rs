@@ -146,6 +146,21 @@ fn error_is_no_row(answer: &mut Answer) {
     answer.error = answer.error.take().filter(|(code, _)| code != "2201W");
 }
 
+fn numeric_without_its_scale(answer: &mut Answer) {
+    for (at, _) in answer
+        .columns
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, ty))| ty == "numeric")
+    {
+        for cell in answer.rows.iter_mut().filter_map(|row| row[at].as_mut()) {
+            if cell.contains('.') {
+                *cell = cell.trim_end_matches('0').trim_end_matches('.').to_owned();
+            }
+        }
+    }
+}
+
 /// The faults by their names.
 pub const FAULTS: &[(&str, Fault)] = &[
     ("a sum that wraps", Fault::Kernel(&WRAPS)),
@@ -189,6 +204,10 @@ pub const FAULTS: &[(&str, Fault)] = &[
         Fault::Answer(two_rows_changed_about),
     ),
     ("NULL as an empty text", Fault::Answer(null_is_empty)),
+    (
+        "a numeric without the zeros at its end",
+        Fault::Answer(numeric_without_its_scale),
+    ),
     ("varchar told as text", Fault::Answer(varchar_is_text)),
     ("another name of a column", Fault::Answer(case_has_no_name)),
     (

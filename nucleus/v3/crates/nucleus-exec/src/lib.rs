@@ -15,6 +15,7 @@ pub mod batch;
 pub mod context;
 pub mod vector;
 
+pub mod aggregates;
 pub mod functions;
 pub mod types;
 

@@ -39,6 +39,7 @@ use std::fmt::Write;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use nucleus_exec::aggregates::aggregates;
 use nucleus_exec::functions::families;
 
 use case::{Asked, Case, Statement, quoted, string};
@@ -358,6 +359,18 @@ fn what_the_engine_has_is_recorded() {
         "in the catalog and without a kernel: {}",
         grammar.without_kernel.len()
     );
+    // An aggregate that no statement comes to today is demanded as soon as its type has a literal.
+    let comes = |oid: u32| grammar.aggregates.values().any(|of| of.0 == oid);
+    let never = aggregates().filter(|of| !comes(of.oid));
+    let never: Vec<u32> = never.map(|of| of.oid).collect();
+    println!("aggregates of types without a value: {never:?}");
+    let least = [
+        2100, 2101, 2107, 2108, 2115, 2116, 2129, 2130, 2131, 2132, 2145, 2146, 2147, 2517, 2518,
+        2519, 2803,
+    ];
+    for oid in least {
+        assert!(comes(oid), "no statement has the aggregate {oid}");
+    }
     let had = had(all.shown.clone(), all.written.clone());
     let few = |(tag, least): (&String, &usize)| {
         let shown = all.shown.get(tag).unwrap_or(&0);
@@ -378,6 +391,7 @@ fn what_the_engine_has_is_recorded() {
         .map(|(tag, _)| (*tag).to_owned());
     let missing: Vec<String> = forms
         .chain(shapes)
+        .chain(grammar.aggregates.keys().cloned())
         .chain(wrong)
         .chain(others)
         .filter(|tag| !all.written.contains(tag))
@@ -546,6 +560,10 @@ fn a_line_excuses_only_what_it_names() {
         ("SELECT 1 FROM g1 JOIN g2 ON g1.a = g2.a", 0, Some(1), true),
         ("SELECT 1 FROM g1 JOIN g2 ON g1.a = g2.a", 0, None, false),
         ("SELECT 1 FROM g1 JOIN g2 ON g1.a = g2.a", 0, Some(2), false),
+        ("SELECT max(a) FROM g1 GROUP BY b", 0, Some(1), true),
+        ("SELECT max(a) FROM g1 GROUP BY b", 0, None, false),
+        ("SELECT max(a) FROM g1 GROUP BY b", 0, Some(2), false),
+        ("SELECT max(a) FROM g1", 0, Some(1), false),
         ("SELECT 1 FROM g1", 0, Some(1), false),
     ] {
         let case = of(sql, "", false);

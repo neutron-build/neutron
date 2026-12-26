@@ -183,6 +183,45 @@ fn t_fixture_pg17_rows() {
     );
 }
 
+/// The third file (card C-4e-1): it has `min`, `bool_and`, `bool_or` and `every`, whose rows neither of the
+/// others has, and the double answers them.
+#[test]
+fn t_fixture_pg17_aggregates() {
+    let tsv = include_str!("support/pg17_aggregates.tsv");
+    assert_eq!(
+        hex(&sha256(tsv.as_bytes())),
+        "58e1af20454183a7d0d0515d037a71bda95c7d9f2fdce0aa42401707e9b1a4c5"
+    );
+    let others = [
+        include_str!("support/pg17_fixture.tsv"),
+        include_str!("support/pg17_families.tsv"),
+    ];
+    let c = MemCatalog::new();
+    let rows: Vec<Vec<&str>> = tsv
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .map(|line| line.split('\t').collect())
+        .collect();
+    assert_eq!(rows.len(), 17);
+    for row in rows {
+        let [kind, oid, schema, name, "a", ..] = row[..] else {
+            panic!("{row:?}");
+        };
+        let head = format!("{kind}\t{oid}\t");
+        assert!(
+            !others
+                .iter()
+                .any(|file| file.lines().any(|line| line.starts_with(&head)))
+        );
+        let schema = c.namespace(schema).unwrap();
+        let found = c.functions(schema, name);
+        let found = found
+            .iter()
+            .any(|f| f.id.0.to_string() == oid && f.aggregate);
+        assert!(found, "{row:?}");
+    }
+}
+
 /// `t_fixture_pg17_families` (card C-2h, Work 5): the second file is the
 /// drafter's, with its counts; for every type of §3.1 and every array type
 /// the type row's input, output, equality and hash functions are §1.2's

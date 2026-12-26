@@ -96,6 +96,7 @@ pub type Rows = Vec<Vec<Got>>;
 fn kind(oid: u32) -> Kind {
     match oid {
         16 => Kind::Bool,
+        20 => Kind::Int8,
         23 => Kind::Int4,
         // An `unknown` literal is text.
         25 | 705 => Kind::Bytes,
@@ -115,6 +116,7 @@ pub fn values_of(types: &[u32], lines: &[impl AsRef<str>]) -> Rows {
             (_, "NULL") => cell.set_null(0, true).unwrap(),
             (Kind::Bool, "t" | "f") => cell.cells_mut::<bool>().unwrap()[0] = text == "t",
             (Kind::Int4, _) => cell.cells_mut::<i32>().unwrap()[0] = text.parse().unwrap(),
+            (Kind::Int8, _) => cell.cells_mut::<i64>().unwrap()[0] = text.parse().unwrap(),
             (Kind::Bytes, _) => cell.set_bytes(0, text.as_bytes()).unwrap(),
             _ => panic!("{text} as a {kind:?}"),
         }
@@ -175,6 +177,13 @@ pub struct Asked<'a> {
     calls: Vec<String>,
     rows: Vec<String>,
     error: String,
+}
+
+impl Asked<'_> {
+    /// What 17.11 answered: the calls, the rows as `psql` printed them, and the error.
+    pub fn answer(&self) -> (Vec<String>, Vec<String>, String) {
+        (self.calls.clone(), self.rows.clone(), self.error.clone())
+    }
 }
 
 /// `EXECUTE name(1, NULL)`: the name and the values.

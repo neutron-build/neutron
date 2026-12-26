@@ -94,8 +94,23 @@ pub fn lower(
     conditions: &[&Expr],
     outputs: &[&Expr],
 ) -> Result<Program, ExecError> {
+    lower_over(input, &|_, _| None, conditions, outputs)
+}
+
+/// The place in the batch of an expression whose value is a column already, by the expression and
+/// what the walk down to it holds. It is asked before the parts of the expression are looked at.
+pub(crate) type Computed<'a> = &'a dyn Fn(&Expr, Held<'_>) -> Option<usize>;
+
+/// [`lower`] over rows that have the values of whole expressions, as those of a grouping do.
+pub(crate) fn lower_over(
+    input: Lowering<'_>,
+    computed: Computed<'_>,
+    conditions: &[&Expr],
+    outputs: &[&Expr],
+) -> Result<Program, ExecError> {
     let mut walk = Walk {
         input,
+        computed,
         builder: Builder::new(&input.cx.account),
         tasks: List::new(&input.cx.account),
         results: List::new(&input.cx.account),
@@ -125,6 +140,7 @@ pub fn lower(
 
 struct Walk<'a, 'e> {
     input: Lowering<'a>,
+    computed: Computed<'a>,
     builder: Builder,
     tasks: List<Task<'e>>,
     /// The registers of the results being gathered, of AND, OR, CASE and COALESCE.
@@ -221,6 +237,10 @@ impl<'e> Walk<'_, 'e> {
     }
 
     fn value(&mut self, expr: &'e Expr, held: Held<'e>) -> Result<(), ExecError> {
+        if let Some(column) = (self.computed)(expr, held) {
+            self.builder.column(column);
+            return Ok(());
+        }
         let count = expr.args().len();
         match expr.head() {
             Head::Column { rte, attno, .. } => match (self.input.column)(*rte, *attno) {
