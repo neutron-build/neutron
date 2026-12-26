@@ -9,6 +9,9 @@
 //!   are compared whole, the errors' texts included.
 //! - `header_damage_is_seen_at_the_next_latch`: the header, a slot and a cell
 //!   of the root, an inner page and the leaf damaged between two reads.
+//! - `writers_name_the_damaged_page_they_route_through`: a slot of the root
+//!   and of an inner page damaged before an insert and a delete. Mutant
+//!   WRITER-ROUTE-UNNAMED.
 //! - `header_damage_while_unlatched_is_seen`: the root damaged while a reader
 //!   that has released it loads a cold leaf; the restart parses it again.
 //! - `one_parse_for_each_page_visit`: the count.
@@ -355,6 +358,39 @@ fn header_damage_is_seen_at_the_next_latch() {
             }
         }
         assert_eq!(pool.poison().class(), None);
+    }
+}
+
+/// An insert and a delete that meet a damaged slot while they route name the
+/// page (SCALE-1-F1 (b)): the root and the inner page under it, their headers
+/// sound. The error marks the store, so each case has its own.
+#[test]
+fn writers_name_the_damaged_page_they_route_through() {
+    for ps in PS {
+        for depth in [0, 1] {
+            for insert in [true, false] {
+                let (_file, pool) = store(ps, 34, FANOUT, 1).expect("a store");
+                let root = build(&pool, &tree3(None).expect("the shape")).expect("the tree");
+                let tree = BTree::at(&pool, root);
+                // Key 1's search probes slot 0 of every page of its path.
+                let key = ek(1, TS);
+                let x = path_to(&pool, root, &key).expect("the path")[depth];
+                rewrite(&pool, x, |g| g[HEADER..HEADER + 2].fill(0)).expect("the damage");
+                let err = if insert {
+                    let value = value_of(1).expect("the value");
+                    tree.insert(&key, &value, 0).map(|_| ())
+                } else {
+                    tree.delete(&key).map(|_| ())
+                }
+                .expect_err("damage a writer passed over");
+                let want = format!("page Lpid({x}): ");
+                assert!(
+                    matches!(&err, StoreError::Corrupt(m)
+                        if m.contains(&want) && m.contains("cell outside the cell area")),
+                    "{ps}, page {x}, insert {insert}: {err:?}"
+                );
+            }
+        }
     }
 }
 

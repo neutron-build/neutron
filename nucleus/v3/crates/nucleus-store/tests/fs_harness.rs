@@ -63,6 +63,11 @@
 //! WAIT-NO-MARK-LATCH, BROADCAST-SKIPS-LATCH, BROADCAST-FIRST-LATCH) and
 //! `t_poison_wakeup_race`'s latch and gate forms, in which nothing orders the
 //! waiter against the poisoner (BROADCAST-BEFORE-MARK).
+//!
+//! Card A-4c-F1-F2 adds that race's other four forms, `_load`, `_settled`,
+//! `_unheld` and `_map_latch`: the mark's test and the sleep lie under one
+//! hold of the queue's mutex (LOAD-, SETTLED-, UNHELD- and
+//! CELL-MARK-OUTSIDE).
 
 mod harness;
 mod wb_support;
@@ -73,9 +78,10 @@ use std::sync::Arc;
 use harness::{Bounds, Explore, Harness, Shuttle, check};
 use nucleus_store::StoreError;
 use nucleus_store::buf::{
-    Fault, FaultPoint, FrameId, Hold, HookPoint, PageKey, Pin, PinOutcome, Pool,
+    Fault, FaultPoint, FrameId, Hold, Hook, HookPoint, PageKey, Pin, PinOutcome, Pool,
 };
 use nucleus_store::poison::Sqlstate;
+use nucleus_store::sync::{Condvar, Mutex};
 use wb_support::drive::{evict_out, s1_flip, s3_make_mapleaf, s3_new_page};
 use wb_support::fail::{
     Holds, PauseOnDrop, RELEASED, TablePoison, Tell, assert_stopped, class_of, hold_here,
@@ -86,7 +92,7 @@ use wb_support::{H_MIN_TEST, MARK, PS, min_f, pin, said, wb_pool};
 
 use HookPoint::{
     GateExclusiveWaiting, GateParked, LatchParked, LoadParked, LoadPublished, LoadWaiting,
-    MapLatchParked, MissReserved, Restarting, UnpinParked,
+    MapLatchParked, MapLatchWaiting, MissReserved, Restarting, UnpinParked, UnpinWait,
 };
 use Sqlstate::{DataCorrupted, InternalError};
 
@@ -785,6 +791,201 @@ fn race_gate<H: Harness>(shared: bool) -> Result<(), String> {
     let _ = poison(&pool);
     assert_stopped("the waiter", &H::join(w).map_err(said)?, DataCorrupted)?;
     drop((flip, hold));
+    Ok(())
+}
+
+/// The bounds of the four races below (card A-4c-F1-F2). Between a waiter's
+/// test and its sleep the poisoner must make its mark and walk past the
+/// waiter's queue, the map latches' after every frame's: PCT's few
+/// preemptions reach that where a random choice at each step does not. Each
+/// form's waiters and depth are those at which its mutant fails in at least
+/// the harness's share of the executions (`harness::SHARE_PERCENT`).
+fn race_bounds(seed: u64, depth: usize) -> Bounds {
+    Bounds {
+        explore: Explore::Pct {
+            seed,
+            depth,
+            executions: EXECUTIONS,
+        },
+        max_steps: MAX_STEPS,
+    }
+}
+
+/// One wait of the pool, as a thread of a race makes it.
+type Wait<H> = fn(&Shared<H>) -> Result<(), StoreError>;
+
+/// Where the waiters of a race line up: how many have come, and whether they
+/// may go.
+struct Line<H: Harness> {
+    state: Mutex<H, (usize, bool)>,
+    wake: Condvar<H>,
+}
+
+impl<H: Harness> Line<H> {
+    /// A waiter's stop: it counts itself and sleeps until all may go.
+    fn stop(&self) -> Result<(), StoreError> {
+        let mut st = self.state.lock()?;
+        st.0 += 1;
+        self.wake.notify_all();
+        while !st.1 {
+            st = self.wake.wait(st)?;
+        }
+        Ok(())
+    }
+}
+
+/// `n` threads that make `wait` against the poisoner. Each stops first in the
+/// hook at `at`, which it fires holding nothing before it takes its queue's
+/// mutex to test the mark and sleep; all are let go at once, and from there no
+/// order is placed. The caller holds what they wait for until this returns, so
+/// a broadcast wakes them or nothing does. `also` is the pool's other hook.
+///
+/// Main sleeps while a waiter comes to its stop: PCT places its preemptions
+/// where two threads can run, so all of them fall into the race.
+fn race<H: Harness>(
+    pool: &Shared<H>,
+    n: usize,
+    at: HookPoint,
+    also: Hook,
+    wait: Wait<H>,
+) -> Result<(), String> {
+    let line = Arc::new(Line::<H> {
+        state: Mutex::new((0, false)),
+        wake: Condvar::new(),
+    });
+    let stop = Arc::clone(&line);
+    pool.set_hook(Some(Arc::new(move |point, key, frame| {
+        also(point, key, frame);
+        if point == at {
+            // An error leaves main asleep: the harness's `Deadlock`.
+            let _ = stop.stop();
+        }
+    })));
+    let mut waiters = Vec::new();
+    let mut st = line.state.lock().map_err(said)?;
+    for came in 1..=n {
+        let (pool, turn) = (Arc::clone(pool), Arc::clone(&line));
+        waiters.push(H::spawn(move || {
+            drop(turn.state.lock()?);
+            wait(&pool)
+        }));
+        while st.0 < came {
+            st = line.wake.wait(st).map_err(said)?;
+        }
+    }
+    st.1 = true;
+    line.wake.notify_all();
+    drop(st);
+    let _ = poison(pool);
+    for w in waiters {
+        assert_stopped("a waiter", &H::join(w).map_err(said)?, DataCorrupted)?;
+    }
+    Ok(())
+}
+
+/// [`race`] for `wait` on LPID 1, whose loader is paused inside its load.
+fn race_loading<H: Harness>(wait: Wait<H>) -> Result<(), String> {
+    let pool = open_pool::<H>(18)?;
+    let l = lpid(1);
+    drop(s3_new_page(&*pool, M_X).map_err(said)?);
+    evict_out(&pool, l).map_err(said)?;
+    let pz = Arc::new(ModelPauser::<H>::new());
+    pool.set_hook(Some(pz.hook()));
+    pz.pause_at(LoadPublished, l)?;
+    let loader = {
+        let pool = Arc::clone(&pool);
+        H::spawn(move || pool.pin_page(l, &Hold::nothing()).map(|_| ()))
+    };
+    let ev = pz.next_event()?;
+    if !arrived(&ev, LoadPublished, l) {
+        return Err(format!("the loader's first event was {ev:?}"));
+    }
+    race(&pool, 3, LoadWaiting, pz.hook(), wait)?;
+    pz.release(LoadPublished, l)?;
+    assert_stopped("the loader", &H::join(loader).map_err(said)?, DataCorrupted)
+}
+
+/// `t_poison_wakeup_race`, the load wait's form (card A-4c-F1-F2; seed
+/// `0xA4C2_0001`). Mutant LOAD-MARK-OUTSIDE.
+#[test]
+fn t_poison_wakeup_race_load() {
+    let report = check(race_bounds(0xA4C2_0001, 6), || {
+        race_loading::<Shuttle>(|p| p.pin_page(lpid(1), &Hold::nothing()).map(|_| ()))
+    })
+    .map_err(|f| format!("t_poison_wakeup_race_load: {f}"))
+    .unwrap();
+    assert_eq!(report.executions, EXECUTIONS, "PCT's executions");
+}
+
+/// `t_poison_wakeup_race`, `wait_settled`'s form (card A-4c-F1-F2; seed
+/// `0xA4C2_0002`). Mutant SETTLED-MARK-OUTSIDE.
+#[test]
+fn t_poison_wakeup_race_settled() {
+    let report = check(race_bounds(0xA4C2_0002, 6), || {
+        race_loading::<Shuttle>(|p| p.wait_settled(lpid(1)))
+    })
+    .map_err(|f| format!("t_poison_wakeup_race_settled: {f}"))
+    .unwrap();
+    assert_eq!(report.executions, EXECUTIONS, "PCT's executions");
+}
+
+/// `t_poison_wakeup_race`, the unpin wait's form (card A-4c-F1-F2; seed
+/// `0xA4C2_0003`): every ordinary frame is pinned by main. Mutant
+/// UNHELD-MARK-OUTSIDE.
+#[test]
+fn t_poison_wakeup_race_unheld() {
+    let report = check(race_bounds(0xA4C2_0003, 6), race_unheld::<Shuttle>)
+        .map_err(|f| format!("t_poison_wakeup_race_unheld: {f}"))
+        .unwrap();
+    assert_eq!(report.executions, EXECUTIONS, "PCT's executions");
+}
+
+/// The scenario of [`t_poison_wakeup_race_unheld`].
+fn race_unheld<H: Harness>() -> Result<(), String> {
+    let pool = open_pool::<H>(18)?;
+    // Pages until one frame is left, then MapLeafs, which take one each.
+    let mut leaf = LAST_LEAF;
+    loop {
+        match pool.stats().map_err(said)?.free {
+            0 => break,
+            1 => {
+                s3_make_mapleaf(&*pool, leaf).map_err(said)?;
+                leaf += 1;
+            }
+            _ => drop(s3_new_page(&*pool, M_X).map_err(said)?),
+        }
+    }
+    let mut pins = Vec::new();
+    for f in 0..pool.reserve_frames().start {
+        let p = pool.pin_frame(FrameId(f)).map_err(said)?;
+        pins.push(p.ok_or_else(|| format!("frame {f} holds no page"))?);
+    }
+    race(&pool, 3, UnpinWait, Arc::new(|_, _, _| {}), |p| {
+        let gate = p.gate_shared()?;
+        p.reserve_with(&Hold::mutated(&gate)).map(drop)
+    })?;
+    drop(pins);
+    Ok(())
+}
+
+/// `t_poison_wakeup_race`, the map latch's form (card A-4c-F1-F2; seed
+/// `0xA4C2_0004`): main holds MapLeaf 0's parent. Mutant CELL-MARK-OUTSIDE.
+#[test]
+fn t_poison_wakeup_race_map_latch() {
+    let report = check(race_bounds(0xA4C2_0004, 8), race_map_latch::<Shuttle>)
+        .map_err(|f| format!("t_poison_wakeup_race_map_latch: {f}"))
+        .unwrap();
+    assert_eq!(report.executions, EXECUTIONS, "PCT's executions");
+}
+
+/// The scenario of [`t_poison_wakeup_race_map_latch`].
+fn race_map_latch<H: Harness>() -> Result<(), String> {
+    let pool = open_pool::<H>(18)?;
+    let lp = pool.latch_leaf_parent(0).map_err(said)?;
+    race(&pool, 20, MapLatchWaiting, Arc::new(|_, _, _| {}), |p| {
+        p.latch_leaf_parent(0).map(drop)
+    })?;
+    drop(lp);
     Ok(())
 }
 

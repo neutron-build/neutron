@@ -17,9 +17,9 @@
 //! - `told_race`: that mark made while another thread's walk is under way.
 //!   Mutant TOLD-READ-LATE.
 //! - `refused_calls_walk_once`: after one whole walk no refused call walks
-//!   again; and `image_slot` tells the mark it makes, and the memory report the
-//!   one it meets. Mutants REFUSED-ALWAYS, TOLD-NEVER, REFUSED-NEVER,
-//!   IMAGE-SLOT-SILENT, PAGE-LEN-SILENT.
+//!   again; and `image_slot` and `set_slot_hook` tell the mark they make, and
+//!   the memory report the one it meets. Mutants REFUSED-ALWAYS, TOLD-NEVER,
+//!   REFUSED-NEVER, IMAGE-SLOT-SILENT, SLOT-HOOK-SILENT, PAGE-LEN-SILENT.
 //! - `broadcast_reaches_ordinary`, `broadcast_reaches_plain_pool`,
 //!   `broadcast_reaches_reserve`: a sleeper on the first and the last ordinary
 //!   frame's latch with write-back, on every frame's without, and step 2
@@ -408,6 +408,14 @@ fn walk_once<H: Harness>() -> Result<(), String> {
         "image_slot did not mark a pool without write-back",
     )?;
     walks(&pool, 1, "image_slot")?;
+    // And the slot hook's setter, which answers no error (A-4c-F1-F1).
+    let pool = Arc::new(plain_pool::<H>()?);
+    pool.set_slot_hook(None);
+    require(
+        pool.poison().class().is_some(),
+        "set_slot_hook did not mark a pool without write-back",
+    )?;
+    walks(&pool, 1, "set_slot_hook")?;
     // The memory report, which answers no error: refused at a latch it would
     // have to wait for, it owes the silent mark its broadcast, once.
     let pool = small::<H>()?;
@@ -584,10 +592,12 @@ fn broadcast_reaches_reserve() {
 
 /// The map phase asleep on the latch of MapLeaf 1's MapInner, which it takes
 /// for the MapLeaf's page in the last image, once it has the MapLeaf's content
-/// (the second gate of A-4c's `image_ref_stop`). The content is the reserve's
-/// copy or the frame's, so the phase is met where it returns either.
+/// (the second gate of A-4c's `image_ref_stop`). MapLeaf 1 is dirty at the
+/// flip and page 6's entry in it changes after: its content is the reserve's
+/// copy or the frame's, so the phase is met where it returns either. A clean
+/// MapLeaf's would come from its slot (card A-7b-F1), past both points.
 fn map_phase<H: Harness>() -> Result<(), String> {
-    let (_file, pool) = ckpt_fixture::<H>(31, &[5], &[], false)?;
+    let (_file, pool) = ckpt_fixture::<H>(31, &[6], &[1], false)?;
     let pool = Arc::new(pool);
     let leaf = PageKey::MapLeaf(1);
     let taken = [HookPoint::MapReturned, HookPoint::MapFrameUnlatched];

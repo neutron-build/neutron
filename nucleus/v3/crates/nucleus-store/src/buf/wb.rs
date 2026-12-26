@@ -660,12 +660,14 @@ impl<H: File, P: Primitives> Pool<H, P> {
         self.own(self.slots())?.release_step6(newly_pending)
     }
 
-    /// Install or remove the slot hook (Work 10; `test-hooks` only).
+    /// Install or remove the slot hook (Work 10; `test-hooks` only). A pool
+    /// without write-back has no slots: that refusal marks the store, and the
+    /// mark is broadcast before this returns (card A-4c-F1-F2), since the
+    /// caller is given no error to tell it by.
     #[cfg(feature = "test-hooks")]
     pub fn set_slot_hook(&self, hook: Option<super::slots::SlotHook>) {
-        if let Ok(slots) = self.slots() {
-            slots.set_hook(hook);
-        }
+        let out = self.slots().map(|slots| slots.set_hook(hook));
+        let _ = self.after_nothing(&Hold::nothing(), out);
     }
 
     /// What slot `s` is (the diagnostics of Work 9).
