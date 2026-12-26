@@ -420,7 +420,6 @@ fn merge(
     rows: &mut Rows,
 ) -> Result<(), ExecError> {
     let read = build.read.get(&rte).cloned().unwrap_or_default();
-    let missing = ExecError::Internal("a common column that its join does not have");
     for attno in read {
         let columns = build.statement.range_table.get(rte).map_or(&[][..], common);
         let mut named = columns.iter().zip(using).filter(|(c, _)| c.attno == attno);
@@ -431,35 +430,46 @@ fn merge(
             ));
         };
         let ty = merged.r#type;
-        let (left, right) = (
-            copy(build, &rows.built.layout, &using.left, &using.name)?,
-            copy(build, &rows.built.layout, &using.right, &using.name)?,
-        );
-        let (Some(left), Some(right)) = (left, right) else {
-            return Err(missing);
-        };
+        let is = |copy: &UsingCopy| copy_type(build, copy, &using.name) == Some(ty);
         // As the binder chose (docs/C-2-binder.md §2.4): an inner join reads the one that is no
-        // conversion.
-        let from_right = match kind {
-            JoinKind::Right => true,
-            JoinKind::Inner => left.ty() != ty && right.ty() == ty,
-            _ => false,
+        // conversion. The one that is not read may have no column: nothing asked for it.
+        let reads = match kind {
+            JoinKind::Full => vec![&using.left, &using.right],
+            JoinKind::Right => vec![&using.right],
+            JoinKind::Inner if !is(&using.left) && is(&using.right) => vec![&using.right],
+            _ => vec![&using.left],
         };
-        let one = if from_right {
-            right.clone()
-        } else {
-            left.clone()
-        };
-        let mut value = convert(build.planner.catalog, one, ty)?;
-        if kind == JoinKind::Full {
-            let both = vec![value, convert(build.planner.catalog, right, ty)?];
-            value = Expr::node(ty, Head::Coalesce, both, Vec::new());
+        let mut values = Vec::new();
+        for of in reads {
+            let one = copy(build, &rows.built.layout, of, &using.name)?;
+            let one = one.ok_or(ExecError::Internal(
+                "a common column that its join does not have",
+            ))?;
+            values.push(convert(build.planner.catalog, one, ty)?);
         }
+        let value = match <[Expr; 1]>::try_from(values) {
+            Ok([value]) => value,
+            Err(both) => Expr::node(ty, Head::Coalesce, both, Vec::new()),
+        };
         append(build, rows, &[&value])?;
         let place = rows.built.layout.len();
         rows.built.layout.insert((rte, attno), place);
     }
     Ok(())
+}
+
+/// The type of one side's copy of a common column, whether it has a place or not.
+fn copy_type(build: &Build<'_, '_>, copy: &UsingCopy, name: &str) -> Option<PgType> {
+    let (rte, attno) = match copy {
+        UsingCopy::Column { rte, attno } => (*rte, Some(*attno)),
+        UsingCopy::Merged { join } => (*join, None),
+    };
+    let mut columns = common(build.statement.range_table.get(rte)?).iter();
+    let column = columns.find(|column| match attno {
+        Some(attno) => column.attno == attno,
+        None => column.name == name,
+    });
+    column.map(|column| column.r#type)
 }
 
 /// One side's copy of a common column.

@@ -102,7 +102,7 @@ fn whole_statements() {
 #[test]
 fn joins() {
     let out = include_str!("support/pg17_join.out");
-    is_of(out, include_str!("support/pg17_join.sql"), 343);
+    is_of(out, include_str!("support/pg17_join.sql"), 367);
     let (_, differ) = check_in_any_order(out, &ways);
     assert!(
         differ.is_empty(),
