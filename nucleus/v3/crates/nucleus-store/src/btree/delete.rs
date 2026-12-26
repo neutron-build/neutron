@@ -94,11 +94,11 @@
 
 use nucleus_env::File;
 
-use super::chain;
+use super::chain::{self, ChainRef};
 use super::op::{Cause, Held, Op, Progress, internal};
 use super::pack::{self, Sides};
 use super::roots::{Root, Rooted};
-use super::write::{Safe, damaged, descend, mutate, pin_mapleafs};
+use super::write::{self, Safe, damaged, descend, mutate, pin_mapleafs};
 use super::{Deleted, Events, PackOutcome, fire};
 use crate::buf::{PageKey, Pool};
 use crate::page::{self, PageKind};
@@ -252,7 +252,7 @@ fn attempt<'o, H: File, P: Primitives>(
     };
     // The entry's chain, if it has one, and whether the entry is the one asked
     // for (card A-5-C); nothing is mutated yet.
-    let (old, leaf) = {
+    let old = {
         let leaf = op
             .path
             .get(leaf_at)
@@ -264,29 +264,20 @@ fn attempt<'o, H: File, P: Primitives>(
         if was.is_some_and(|was| was != held) {
             return Ok(Progress::Done(absent));
         }
-        (old, leaf.lpid)
+        old
     };
     if let Some(old) = old {
         // §6.7 "Freeing": "Such a delete never packs: it releases `P` and
         // every other ancestor before it deletes".
-        op.path.drain(..leaf_at);
-        if !pin_mapleafs(op, events, &[0])? {
-            return Ok(Progress::Retry);
-        }
-        op.cold = None;
-        remove(op, events, e, 0, first.pos)?;
-        // The leaf is dirty, which keeps its MapLeaf (§4.1 "Residency").
-        op.dirty_pins.clear();
-        fire!(events, LeafOnly { leaf });
-        // Only the event names the page.
-        #[cfg(not(feature = "test-hooks"))]
-        let _ = leaf;
-        chain::free(op, events, e, old)?;
-        return Ok(Progress::Done(First {
-            deleted: Deleted::Removed,
-            merged: false,
-            height,
-        }));
+        return Ok(match remove_with_chain(op, events, e, first.pos, old)? {
+            Progress::Retry => Progress::Retry,
+            Progress::Gone => Progress::Gone,
+            Progress::Done(()) => Progress::Done(First {
+                deleted: Deleted::Removed,
+                merged: false,
+                height,
+            }),
+        });
     }
 
     // D5: the neighbour, nothing mutated yet. A pack is due iff the parent
@@ -536,6 +527,36 @@ pub(super) fn remove<H: File, P: Primitives>(
     let named = leaf.page.key();
     mutate(mutated, events, &mut leaf.page, e)?;
     page::leaf_remove(&mut leaf.page, pos).map_err(|err| damaged(named, err))
+}
+
+/// The removal of an entry with its chain (§6.7 "Freeing"; card A-5-C): the path's
+/// last page is the leaf, `pos` the entry's slot and `chain` what it names. Every
+/// ancestor is let go before anything changes, then the entry goes, then its
+/// chain, in the one gated operation. A delete's and the drop's walk's
+/// (`droptree.rs`).
+pub(super) fn remove_with_chain<'o, H: File, P: Primitives>(
+    op: &mut Op<'o, H, P>,
+    events: Events<'_>,
+    e: u32,
+    pos: usize,
+    chain: ChainRef,
+) -> Result<Progress<()>, StoreError> {
+    let above = op.path.len().saturating_sub(1);
+    op.path.drain(..above);
+    if !pin_mapleafs(op, events, &[0])? {
+        return Ok(Progress::Retry);
+    }
+    op.cold = None;
+    remove(op, events, e, 0, pos)?;
+    // The leaf is dirty, which keeps its MapLeaf (§4.1 "Residency").
+    op.dirty_pins.clear();
+    let leaf = write::top(op)?.lpid;
+    fire!(events, LeafOnly { leaf });
+    // Only the event names the page.
+    #[cfg(not(feature = "test-hooks"))]
+    let _ = leaf;
+    chain::free(op, events, e, chain)?;
+    Ok(Progress::Done(()))
 }
 
 /// D5's answer: the three pages of the pack step on the path, and which of

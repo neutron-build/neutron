@@ -1,17 +1,18 @@
 //! A drop under checkpoints and a crash (S-STORE §6.8, §13, §14 steps 2 and 6;
-//! card A-7b-C). A tree is marked and walked with a checkpoint before, between
-//! and inside the steps, and the run is cut at every call it makes of the disk.
-//! What each cut leaves is judged by `ckpt_support::judge`, which is written
-//! from the spec: the image an open selects, and the one before it, lead to
-//! exactly the pages they map, and hold what the store held at their flips. The
-//! selected image is then opened, and a walk of its `dropping` tree goes on to
-//! the end, a checkpoint after it is whole, and nothing but the drop is gone.
+//! cards A-7b-C and A-7b-D). A tree with long values among its short ones is
+//! marked and walked with a checkpoint before, between and inside the steps,
+//! and the run is cut at every call it makes of the disk. What each cut leaves
+//! is judged by `ckpt_support::judge`, which is written from the spec: the
+//! image an open selects, and the one before it, lead to exactly the pages they
+//! map, and hold what the store held at their flips. The selected image is then
+//! opened, and a walk of its `dropping` tree goes on to the end, a checkpoint
+//! after it is whole, and nothing but the drop is gone.
 //!
 //! The replay of the log over the image is card A-7d-E's and A-7d-G's.
 //!
-//! Mutants DROP-ENTRY-SPLIT and DROP-UNLINK-SPLIT pass here, since one thread
-//! takes the steps and the checkpoints: `drop_race.rs` judges them.
-//! MARK-TABLE-ONLY fails.
+//! Mutants DROP-ENTRY-SPLIT, DROP-UNLINK-SPLIT and DROP-CHAIN-SPLIT pass here,
+//! since one thread takes the steps and the checkpoints: `drop_race.rs` judges
+//! them. MARK-TABLE-ONLY and DROP-CHAIN-LEAKED fail.
 
 mod btree_support;
 mod btree_wb_support;
@@ -23,11 +24,11 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use btree_support::{ek, live};
-use btree_wb_support::{cells_in, invalid};
+use btree_wb_support::invalid;
 use ckpt_support::disk::{Crash, Files, Keep, LogEnv, Note, Op, disk};
 use ckpt_support::work::{BOOT, FANOUT, FRAMES, OPTIONS, PS};
 use ckpt_support::{Idle, in_parallel, judge, lock, said};
-use drop_support::{DROPPING, LIVE, Whole, exact, whole};
+use drop_support::{DROPPING, LIVE, Whole, exact, lengthen, whole};
 use nucleus_env::{Env, OpenMode};
 use nucleus_store::StoreError;
 use nucleus_store::btree::{BTree, Directory, Dropped, TreeKind, Walked};
@@ -43,8 +44,9 @@ const Y: u64 = 8;
 /// What the store held at each image's flip.
 type AtFlip = Arc<Mutex<BTreeMap<u64, Whole>>>;
 
-/// X of two levels, Y beside it, the mark, and the walk to its end: a checkpoint
-/// after every other step, a step after the flip and one after the map in it.
+/// X of two levels, with five long values in chains, Y beside it, the mark, and
+/// the walk to its end: a checkpoint after every other step, a step after the
+/// flip and one after the map in it.
 fn life(env: &LogEnv, at_flip: &AtFlip) -> Result<(), StoreError> {
     let store = create_for_tests::<_, StdPrimitives>(env, &OPTIONS, FANOUT, None)?;
     env.note(Note::Created(store.meta.clone()));
@@ -62,6 +64,9 @@ fn life(env: &LogEnv, at_flip: &AtFlip) -> Result<(), StoreError> {
             BTree::at(&pool, root).insert(&ek(u, id), &live(&[3; 480])?, 0)?;
         }
         roots.push(root);
+    }
+    for (u, len) in [(1, 5000), (2, 13_000), (20, 5000), (41, 9000), (45, 4057)] {
+        lengthen(&pool, roots[0], &[u], len)?;
     }
     // One step of the walk, if there is one to take, and an entry for Y, whose
     // splits take what the walk frees.
@@ -149,7 +154,7 @@ fn image(files: &Files, m: &Meta, at_flip: &BTreeMap<u64, Whole>) -> Result<Whol
     let k = m.ckpt_id;
     let read = judge::trees(files, m, FANOUT).map_err(|e| format!("image {k}: {e}"))?;
     let got = whole(m.dir_root, |x| match read.pages.get(&x) {
-        Some(bytes) => cells_in(bytes),
+        Some(bytes) => Ok(bytes.clone()),
         None => Err(invalid(&format!("image {k} does not map {x}"))),
     });
     let got = got.map_err(said)?;
@@ -242,6 +247,13 @@ fn every_cut_goes_on() {
         .map(|w| w.trees.get(&X).map(|x| (x.state, x.pages.len())))
         .collect();
     println!("{states:?}");
+    // Images with some of its chains gone, and with none left.
+    let chains: Vec<_> = at_flip
+        .values()
+        .filter_map(|w| w.trees.get(&X).map(|x| x.chains.len()))
+        .collect();
+    println!("{chains:?} chains");
+    assert!([5, 0].iter().all(|n| chains.contains(n)) && chains.iter().any(|n| (1..5).contains(n)));
     assert!(states.iter().flatten().any(|s| s.0 == LIVE));
     let walked: Vec<_> = states
         .iter()

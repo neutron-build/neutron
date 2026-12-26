@@ -1,8 +1,8 @@
 //! The drop beside everything else, on the interleaving harness (S-STORE §6.8,
-//! §15 "The interleaving harness"; card A-7b-C): DropTree and its whole walk
-//! run beside readers, writers and a sweep of the tree, a tree that takes the
-//! freed pages, a second drop of the same tree, and a checkpoint. At the end,
-//! and in the image, the pages in use are exactly what `drop_support`'s model
+//! §15 "The interleaving harness"; cards A-7b-C and A-7b-D): DropTree and
+//! its whole walk run beside readers, writers and a sweep of the tree, a tree
+//! that takes the freed pages, a second drop of the same tree, and a checkpoint.
+//! At the end, and in the image, the pages in use are exactly what `drop_support`'s model
 //! says. Before the first `Gone` an operation answers as on a tree nobody
 //! drops, and after it always `Gone`.
 //!
@@ -13,11 +13,19 @@
 //! - `a_dropping_name`: §15's stand-in, a root-name read that accepts
 //!   `dropping`, beside the drop and a split that can take the root
 //!   (`t_root_name_reuse`'s exploration; its other mode is `root_race.rs`).
+//! - `long_values`, `long_values_cold`: X has overflow chains. A registered reader
+//!   is in the middle of one of them when the drop is asked for, which waits for
+//!   it as §10.5 says; an unregistered one goes on beside the walk; and a writer
+//!   replaces another tree's long value on the pages the walk frees, beside its
+//!   reader.
+//! - `long_values_beside_a_checkpoint`: a flip among the steps that free chains.
 //! - `t_dir_root_no_stall` (I-LATCH).
 //!
-//! All but the last run under A-4c's latch-scope tracker, at the least pool.
+//! All but the cold long values and the last run under A-4c's latch-scope
+//! tracker, at the least pool.
+//!
 //! Mutants DROP-UNLINK-SPLIT, DROP-ENTRY-SPLIT, DROP-SECOND-WALK,
-//! ROOT-UNPUBLISH-LATE, DIR-LATCH-ON-READ.
+//! ROOT-UNPUBLISH-LATE, DROP-CHAIN-SPLIT, DROP-CHAIN-LEAKED, DIR-LATCH-ON-READ.
 
 mod btree_support;
 mod btree_wb_support;
@@ -32,15 +40,19 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use btree_support::{ek, f_min, live};
 use btree_wb_support::{
-    Cells, cells_in, evict_out, geometry, invalid, s2_tree_pages, said, shuttle_tag, store_at_floor,
+    Cells, cells_in, evict_everything, evict_out, geometry, invalid, s2_tree_pages, said,
+    shuttle_tag, store_at_floor,
 };
-use drop_support::{DROPPING, FANOUT, LIVE, Pages, even, exact, leaf, make, plant, whole};
+use drop_support::{
+    DROPPING, FANOUT, LIVE, Pages, even, exact, leaf, lengthen, long, make, plant, whole,
+};
 use harness::{
     Bounds, Explore, FLOOR_EXECUTIONS, FLOOR_PCT_DEPTH, Harness, Shuttle, at_yield, check,
 };
 use nucleus_store::StoreError;
 use nucleus_store::btree::{
-    BTree, Directory, DropWalk, Dropped, LiveTree, Rooted, TreeEvent, TreeHook, TreeKind, Walked,
+    BTree, Directory, DropWalk, Dropped, LiveTree, Over, Put, Rooted, TreeEvent, TreeHook,
+    TreeKind, Walked,
 };
 use nucleus_store::buf::{Hold, HookPoint, PageKey, Pool};
 use root_ops::Do;
@@ -105,7 +117,11 @@ fn y_value() -> Result<Vec<u8>, StoreError> {
 }
 
 fn store<H: Harness>(callers: u32) -> Result<Store<H>, StoreError> {
-    let (file, pool) = store_at_floor::<H>(f_min(callers, 3), FANOUT, callers, 3)?;
+    store_in(callers, f_min(callers, 3))
+}
+
+fn store_in<H: Harness>(callers: u32, frames: u32) -> Result<Store<H>, StoreError> {
+    let (file, pool) = store_at_floor::<H>(frames, FANOUT, callers, 3)?;
     let dir = Directory::create(&pool)?;
     let x = make(&pool, &dir, X)?;
     plant(&pool, x, &even(&mut 1, 2, 3)?)?;
@@ -231,7 +247,7 @@ fn settled<H: Harness>(s: &Store<H>, tracker: &Tracker, n: u64) -> Result<(), St
         return Err(format!("the store is marked {class:?}"));
     }
     let got = exact(&s.pool, &s.dir).map_err(said)?;
-    if got.trees.keys().any(|id| *id != Y) {
+    if got.trees.keys().any(|id| *id == X) {
         return Err(format!("trees {:?}", got.trees.keys()));
     }
     let y = got.trees.get(&Y).ok_or("Y is gone")?;
@@ -329,7 +345,10 @@ fn a_drop_beside_a_checkpoint() {
 /// The image is judged by the bytes on the file. It counts when the flip fell
 /// between the mark and the end.
 fn checkpoint<H: Harness>(met: &Met) -> Result<(), String> {
-    let s = store::<H>(3).map_err(said)?;
+    checkpoint_of(store::<H>(3).map_err(said)?, met)
+}
+
+fn checkpoint_of<H: Harness>(s: Store<H>, met: &Met) -> Result<(), String> {
     let tracker = tracked(&s).map_err(said)?;
     let before = exact(&s.pool, &s.dir).map_err(said)?;
     watch(&s, &tracker);
@@ -358,7 +377,7 @@ fn checkpoint<H: Harness>(met: &Met) -> Result<(), String> {
     let geom = geometry(FANOUT).map_err(said)?;
     let pages = s2_tree_pages(&s.file, at, &geom)?;
     let got = whole(s.dir.root(), |x| match pages.get(&x) {
-        Some(bytes) => cells_in(bytes),
+        Some(bytes) => Ok(bytes.clone()),
         None => Err(invalid(&format!("the image does not map {x}"))),
     });
     let got = got.map_err(said)?;
@@ -376,6 +395,175 @@ fn checkpoint<H: Harness>(met: &Met) -> Result<(), String> {
         Some(x) => return Err(format!("the image holds X as {x:?}")),
     }
     settled(&s, &tracker, 2)
+}
+
+#[test]
+fn long_values_beside_a_checkpoint() {
+    explore(0xA7BD_0003, |met| {
+        checkpoint_of(chained::<Shuttle>(3, 200).map_err(said)?, met)
+    })
+    .unwrap();
+}
+
+/// The tree whose long values are read and replaced beside the drop of X.
+const Z: u64 = 9;
+
+/// The data of a long value of `pages` pages, the last not full.
+fn data(u: u64, pages: usize) -> Vec<u8> {
+    long(u, 4056 * pages - 100)
+}
+
+/// [`store`], in `frames` frames, where X has three long values of two pages
+/// and Z two of three.
+fn chained<H: Harness>(callers: u32, frames: u32) -> Result<Store<H>, StoreError> {
+    let s = store_in::<H>(callers, frames)?;
+    for u in [1, 2, 5] {
+        lengthen(&s.pool, s.x, &[u], data(u, 2).len())?;
+    }
+    let z = make(&s.pool, &s.dir, Z)?;
+    for u in [1, 2] {
+        lengthen(&s.pool, z, &[u], data(u, 3).len())?;
+    }
+    Ok(s)
+}
+
+#[test]
+fn long_values() {
+    explore(0xA7BD_0001, |met| long_race::<Shuttle>(false, met)).unwrap();
+}
+
+#[test]
+fn long_values_cold() {
+    explore(0xA7BD_0002, |met| long_race::<Shuttle>(true, met)).unwrap();
+}
+
+/// The long value of user key `u` in tree `id`, read as a reader does: the entry,
+/// then its chain with nothing held.
+fn read_long<H: Harness>(
+    s: &Store<H>,
+    id: u64,
+    u: u64,
+) -> Result<Rooted<Result<Vec<u8>, StoreError>>, String> {
+    let Some(tree) = s.dir.tree(id).map_err(said)? else {
+        return Ok(Rooted::Gone);
+    };
+    let t = LiveTree::new(&s.pool, &tree);
+    match t.get(&ek(u, 4)).map_err(said)? {
+        Rooted::Gone => Ok(Rooted::Gone),
+        Rooted::Live(None) => Err(format!("tree {id} has no long value {u}")),
+        Rooted::Live(Some(v)) => {
+            H::yield_now();
+            Ok(Rooted::Live(t.read_chain(&v)))
+        }
+    }
+}
+
+/// It counts when the unregistered reader lost its chain in the middle.
+fn long_race<H: Harness>(cold: bool, met: &Met) -> Result<(), String> {
+    let frames = if cold { f_min(5, 3) } else { 200 };
+    let s = chained::<H>(5, frames).map_err(said)?;
+    let tracker = tracked(&s).map_err(said)?;
+    if cold {
+        // No tracker: a load that waits for another's load of its page's MapLeaf
+        // breaks its rule *wait*.
+        evict_everything(&s.pool).map_err(said)?;
+    } else {
+        watch(&s, &tracker);
+    }
+    let s = Arc::new(s);
+    // One reader's snapshot, registered.
+    let registered = Arc::new(AtomicU64::new(1));
+    let reader = {
+        let (s, tracker) = (Arc::clone(&s), tracker.clone());
+        let registered = Arc::clone(&registered);
+        H::spawn(move || -> Result<(), String> {
+            let got = read_long(&s, X, 1)?;
+            tracker.returned(0);
+            registered.store(0, Ordering::Relaxed);
+            match got {
+                Rooted::Live(Ok(v)) if v == data(1, 2) => Ok(()),
+                other => Err(format!("a registered reader got {other:?}")),
+            }
+        })
+    };
+    let stranger = {
+        let (s, tracker, met) = (Arc::clone(&s), tracker.clone(), Arc::clone(met));
+        H::spawn(move || -> Result<(), String> {
+            for u in [5, 2] {
+                match read_long(&s, X, u)? {
+                    Rooted::Live(Ok(v)) if v == data(u, 2) => {}
+                    Rooted::Live(Err(StoreError::Corrupt(_))) => {
+                        met.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Rooted::Gone => return Ok(()),
+                    other => return Err(format!("an unregistered reader got {other:?}")),
+                }
+                tracker.returned(0);
+            }
+            Ok(())
+        })
+    };
+    let other = {
+        let (s, tracker) = (Arc::clone(&s), tracker.clone());
+        H::spawn(move || -> Result<(), String> {
+            for _ in 0..2 {
+                match read_long(&s, Z, 2)? {
+                    Rooted::Live(Ok(v)) if v == data(2, 3) => {}
+                    got => return Err(format!("beside a drop, Z's reader got {got:?}")),
+                }
+                tracker.returned(0);
+            }
+            Ok(())
+        })
+    };
+    let writer = {
+        let (s, tracker) = (Arc::clone(&s), tracker.clone());
+        H::spawn(move || -> Result<(), String> {
+            // X's own long value, before or after the mark; then Z's, twice.
+            for (id, u, new) in [(X, 5, data(5, 2)), (Z, 1, data(7, 3)), (Z, 1, data(8, 3))] {
+                let Some(tree) = s.dir.tree(id).map_err(said)? else {
+                    continue;
+                };
+                let v = live(&new).map_err(said)?;
+                let got = LiveTree::new(&s.pool, &tree).put(&ek(u, 4), &v, 0, Over::Any);
+                tracker.returned(0);
+                match got.map_err(said)? {
+                    Rooted::Live(Put::Replaced) => {}
+                    Rooted::Gone if id == X => {}
+                    got => return Err(format!("a put into {id} gave {got:?}")),
+                }
+            }
+            Ok(())
+        })
+    };
+    let dropper = {
+        let (s, tracker) = (Arc::clone(&s), tracker.clone());
+        H::spawn(move || {
+            while registered.load(Ordering::Relaxed) != 0 {
+                H::yield_now();
+            }
+            drop_all(&s, &tracker, &AtomicU64::new(0))
+        })
+    };
+    for t in [reader, stranger, other, writer, dropper] {
+        H::join(t).map_err(said)??;
+    }
+    tracker.check()?;
+    if let Some(class) = s.pool.poison().class() {
+        return Err(format!("the store is marked {class:?}"));
+    }
+    let got = exact(&s.pool, &s.dir).map_err(said)?;
+    if got.trees.keys().ne(&[Y, Z]) {
+        return Err(format!("trees {:?}", got.trees.keys()));
+    }
+    let mut want = Vec::new();
+    for (u, v) in [(1, data(8, 3)), (2, data(2, 3))] {
+        want.push((ek(u, 4), live(&v).map_err(said)?));
+    }
+    match got.trees.get(&Z) {
+        Some(z) if z.entries == want => Ok(()),
+        z => Err(format!("Z has {:?} pages", z.map(|z| &z.pages))),
+    }
 }
 
 #[test]
