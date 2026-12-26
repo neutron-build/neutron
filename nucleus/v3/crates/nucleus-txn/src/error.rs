@@ -1,6 +1,9 @@
 //! What the transaction layer refuses, each with PostgreSQL's SQLSTATE.
 
 use nucleus_mem::Refused;
+use nucleus_store::poison::Sqlstate;
+
+use crate::wait::Cancel;
 
 /// An error of the transaction layer. Whoever returns one has changed nothing.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -33,9 +36,27 @@ pub enum TxnError {
     /// 54000: more commands than a [`crate::Seq`] can number (C-T0 §2.1).
     #[error("cannot have more than 2^32-2 commands in a transaction")]
     Commands,
-    /// 22023: limits that contradict each other or the file.
-    #[error("invalid limits of a write set: {0}")]
+    /// 22023: limits that contradict each other, the file or the store.
+    #[error("invalid limits: {0}")]
     Limits(&'static str),
+    /// 53300: every session that may be, is.
+    #[error("sorry, too many clients already")]
+    TooManySessions,
+    /// 25001: the session has a transaction already.
+    #[error("there is already a transaction in progress")]
+    Begun,
+    /// 40P01: the wait closed a cycle, and this member of it is the one to give way.
+    #[error("deadlock detected")]
+    Deadlock,
+    /// 55P03: the acquire has waited for `lock_timeout`.
+    #[error("canceling statement due to lock timeout")]
+    LockTimeout,
+    /// The session's cancel flag is set (C-T0 §6.3 "Cancellation").
+    #[error("{}", .0.message())]
+    Canceled(Cancel),
+    /// The class of the failure that poisoned the store (S-STORE §9.2).
+    #[error("the store has stopped after an error of class {}", .0.code())]
+    Stopped(Sqlstate),
 }
 
 impl TxnError {
@@ -48,6 +69,12 @@ impl TxnError {
             }
             TxnError::Large => "0A000",
             TxnError::Limits(_) => "22023",
+            TxnError::TooManySessions => "53300",
+            TxnError::Begun => "25001",
+            TxnError::Deadlock => "40P01",
+            TxnError::LockTimeout => "55P03",
+            TxnError::Canceled(why) => why.sqlstate(),
+            TxnError::Stopped(class) => class.code(),
         }
     }
 }

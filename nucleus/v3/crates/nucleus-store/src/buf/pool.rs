@@ -1602,8 +1602,9 @@ impl<H: File, P: Primitives> Pool<H, P> {
 
     /// Have every later broadcast reach `waiters` too (cards A-7c-B and T-0;
     /// S-STORE §9.2 items 3 and 4: the WAL's waits on `written_end` and
-    /// `durable_end`, and those of C-T0 §6.3). Called before the first wait
-    /// there: such a wait sees each earlier mark, whose broadcast missed it.
+    /// `durable_end`, and those of C-T0 §6.3). Called where the store is
+    /// opened, before any other thread has the pool, so no broadcast can miss
+    /// `waiters`.
     ///
     /// The pool keeps `waiters` for its life, so they do not own the pool: they
     /// have its mark by [`Pool::poison`].
