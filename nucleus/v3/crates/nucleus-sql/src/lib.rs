@@ -57,6 +57,9 @@ pub mod reuse;
 /// From a bound statement's expressions to the programs of `nucleus-exec` (card C-4-0f).
 pub mod lower;
 
+/// The physical plan of a bound statement and its run (card C-3-0).
+pub mod plan;
+
 /// The privilege record and its check (card C-2b; docs/C-2-binder.md §5).
 /// The module's name is `priv`, a keyword of the language, so its file is
 /// `priv.rs`, and it is reached as [`privileges`] or by its raw identifier.
