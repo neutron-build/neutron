@@ -595,6 +595,13 @@ pub enum HookPoint {
     GateReleased,
     /// The gate's waiters are about to be woken; no key, no frame.
     GateWaking,
+    /// Card A-4c-B-F2, for the probe only, as the next one: a
+    /// [`FrameReservation`] was made (S-STORE §5.4, §6.4), of the frame named;
+    /// no key. The acting thread holds no mutex.
+    FrameReserved,
+    /// A reservation ends: a page took its frame, or it was dropped and gives
+    /// the frame back just after this.
+    FrameUnreserved,
 }
 
 /// A test hook (card A-3a; S-STORE §15's hook-placed interleavings): called
@@ -3171,7 +3178,7 @@ impl<H: File, P: Primitives> Pool<H, P> {
 
     /// Install the probe (card A-4c; `test-hooks` only; S-STORE §15 I-LATCH:
     /// the latch-scope tracker). It is called on the acting thread at every
-    /// point a hook is, and at the ten points only a probe sees, some of
+    /// point a hook is, and at the twelve points only a probe sees, some of
     /// them under a latch or a mutex. It adds no scheduling point, so it must
     /// make no pool call and use nothing of the sync layer. Set once, before
     /// the pool is shared; a second call changes nothing.
