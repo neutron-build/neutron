@@ -206,14 +206,16 @@ fn chain_reinsert_is_refused() {
 }
 
 /// §9.1: the identical entry is compared by its chain's bytes, cold, and
-/// changes nothing, plain and provisional; one byte of the last page
+/// changes nothing, under tags 4, 5 and 8; one byte of the last page
 /// different is XX001.
 #[test]
 fn chain_identical_and_different() {
     let (d, mut other) = (bytes(9000, 1), bytes(9000, 1));
     other[8999] ^= 1;
+    let moved = |data: &[u8]| entry::encode_value(Tag::LiveKeyChanged, data);
     for (key, value, different) in [
         (ek(1, 9), live(&d).unwrap(), live(&other).unwrap()),
+        (ek(1, 9), moved(&d).unwrap(), moved(&other).unwrap()),
         (
             owner(),
             prov(1, 2, &d).unwrap(),
