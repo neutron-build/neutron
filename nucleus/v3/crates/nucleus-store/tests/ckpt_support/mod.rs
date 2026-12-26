@@ -11,6 +11,7 @@
 
 use nucleus_store::StoreError;
 use nucleus_store::ckpt::{CommitSide, WalCut};
+use nucleus_store::key::WalKey;
 use nucleus_store::meta::{CHECKSUM_CRC32C, FORMAT_VERSION, Identity, Meta, Ref};
 
 pub mod disk;
@@ -84,6 +85,8 @@ pub fn meta_0() -> Meta {
             checksum_alg: CHECKSUM_CRC32C,
             wal_seg_size: 8 << 20,
             creation_uuid: [1; 16],
+            key_check: WalKey::new([2; 16]).check(),
+            wal_key: WalKey::new([2; 16]),
         },
         ckpt_id: 0,
         t: 0,

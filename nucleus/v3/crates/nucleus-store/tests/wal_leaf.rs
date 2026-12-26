@@ -265,6 +265,10 @@ impl Env for Flagged {
         call();
         self.inner.rand()
     }
+    fn secret(&self, buf: &mut [u8]) -> Result<(), EnvError> {
+        call();
+        self.inner.secret(buf)
+    }
 }
 
 impl File for FlaggedFile {
@@ -432,7 +436,7 @@ fn t_append_section_leaf() {
     let mut met = BTreeSet::new();
     let mut ts = 0u64;
     for n in 1..=60u64 {
-        // Lengths of 57 to 242 bytes: a `Commit` and a first `Chunk` that
+        // Lengths of 61 to 246 bytes: a `Commit` and a first `Chunk` that
         // grow, a `Chunk` of one length, a marker of its own.
         for (kind, bytes) in [
             ("commit", n * 3),
@@ -635,7 +639,7 @@ fn every_entry_is_a_leaf() {
 
     // The least buffer: every append but the first finds it full, and writes
     // the flight that fills it before it reserves.
-    let w = writer(&Flagged::new(46), 309);
+    let w = writer(&Flagged::new(46), 313);
     let mut hops = 0;
     for n in 1..=40 {
         let entries = if n == 1 { 1 } else { 3 };

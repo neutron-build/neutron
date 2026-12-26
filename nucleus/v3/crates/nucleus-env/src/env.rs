@@ -2,8 +2,8 @@
 //! every engine call goes through (PLAN-v3 §3.2; card A-1a Work 2).
 //!
 //! Invariants owned here: **E-OPEN**, **E-IO**, **E-DURABLE**,
-//! **E-NAMESPACE**, **E-LOCK**, **E-HANDLE**, **E-KIND** and
-//! **E-CLOCK/RAND**, stated per item below and restated in the crate
+//! **E-NAMESPACE**, **E-LOCK**, **E-HANDLE**, **E-KIND**,
+//! **E-CLOCK/RAND** and **E-SECRET**, stated per item below and restated in the crate
 //! root. E-PATH lives in [`crate::path`]. Every implementation — [`crate::MemEnv`],
 //! [`crate::StdEnv`], and A-1b's SimEnv — offers the same semantics, so
 //! engine code is written once and tested against each backend
@@ -272,4 +272,16 @@ pub trait Env {
     /// serves ids such as S-STORE §2.1's `creation_uuid`. MemEnv is
     /// seeded, so test sequences replay.
     fn rand(&self) -> u64;
+
+    /// Fills `buf` with bytes for a secret, S-STORE §2.1's `wal_key`
+    /// (E-SECRET): on a real platform, bytes of its generator for
+    /// secrets. A backend that cannot reach one returns
+    /// [`EnvError::Io`], never a weaker value, and `buf` then holds
+    /// nothing of use. The backends for tests take the bytes from a
+    /// seeded stream of their own, so runs replay and no value of
+    /// [`Env::rand`] depends on them.
+    ///
+    /// There is no default: a backend that forgot this one would hand
+    /// out whatever the default gives.
+    fn secret(&self, buf: &mut [u8]) -> Result<(), EnvError>;
 }

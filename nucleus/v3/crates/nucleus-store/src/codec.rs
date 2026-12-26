@@ -36,8 +36,9 @@ fn past_end(n: usize, off: usize, len: usize) -> StoreError {
     ))
 }
 
-/// A bounded little-endian reader over a byte slice, with a position.
-#[derive(Debug, Clone)]
+/// A bounded little-endian reader over a byte slice, with a position. It has no
+/// debug form: the bytes may be a header record's, with the `wal_key` (I-WAL-KEY).
+#[derive(Clone)]
 pub(crate) struct Reader<'a> {
     /// The bytes being read.
     buf: &'a [u8],
@@ -126,7 +127,8 @@ impl<'a> Reader<'a> {
 }
 
 /// A little-endian writer that appends to a growing `Vec<u8>`; infallible.
-#[derive(Debug, Clone, Default)]
+/// No debug form, as [`Reader`].
+#[derive(Clone, Default)]
 pub(crate) struct Writer {
     /// The bytes written so far.
     buf: Vec<u8>,

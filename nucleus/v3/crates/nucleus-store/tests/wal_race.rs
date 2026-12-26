@@ -7,6 +7,7 @@ mod wal_common;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::marker::PhantomData;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use std::time::Duration;
 
@@ -15,10 +16,10 @@ use nucleus_env::{Env, EnvError, File, MemEnv, OpenMode};
 use nucleus_store::store::StoreError;
 use nucleus_store::sync::{Condvar, Mutex};
 use nucleus_store::wal::append::Resume;
-use nucleus_store::wal::segment::{WalDir, ensure_segment};
+use nucleus_store::wal::segment::{WalDir, ensure_segment, segment_first, segment_path};
 use nucleus_store::wal::writer::{CommitMode, Writer};
 use nucleus_store::wal::{Body, Op, Record, TxnId};
-use wal_common::{S, Seen, collect, commit, ddl_payload, io_error, start};
+use wal_common::{S, Seen, collect, commit, ddl_payload, io_error, stamp_of, start};
 
 /// What a power cut leaves. A failed sync loses what it covered, and a later
 /// one succeeds over the loss, whichever handle it goes through: the least
@@ -35,6 +36,8 @@ struct Platter {
     created: BTreeSet<String>,
     /// Entries of `wal/` that are durable.
     entries: BTreeSet<String>,
+    /// The first record that says more was durable than its syncs had made so.
+    above: Option<String>,
 }
 impl Platter {
     /// The writes a sync that starts now covers.
@@ -125,6 +128,8 @@ struct RaceEnv<H: Harness> {
     /// No scheduling point inside `sync_data`. A yield there puts the thread
     /// behind the others, which hides what follows its return.
     quiet: bool,
+    /// Where the WAL starts: from there on each record's stamp is judged.
+    from: Option<u64>,
     _h: PhantomData<fn() -> H>,
 }
 struct RaceFile<H: Harness> {
@@ -134,6 +139,7 @@ struct RaceFile<H: Harness> {
     fail: Fail,
     counts: Counts,
     quiet: bool,
+    from: Option<u64>,
     _h: PhantomData<fn() -> H>,
 }
 fn lock<T>(m: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -150,11 +156,43 @@ impl<H: Harness> RaceEnv<H> {
             counts: Arc::default(),
             create_gate: None,
             quiet: false,
+            from: None,
             _h: PhantomData,
         }
     }
 }
+/// Records whose stamp names a place past the WAL's start: what was judged is not
+/// nothing.
+static CLAIMS: AtomicUsize = AtomicUsize::new(0);
+
 impl<H: Harness> RaceFile<H> {
+    /// I-WAL-WITNESS, the writer's half: of the records in `batch`, none has a
+    /// stamped end above what the syncs that have returned made durable.
+    fn judge_stamps(&self, mut batch: &[u8]) -> Result<(), String> {
+        let Some(from) = self.from else {
+            return Ok(());
+        };
+        // The hop's flight may be written before the first segment is made: until
+        // that one's name is durable, nothing past the start is.
+        let first = segment_path(WalDir::PLAIN, segment_first(from, S));
+        let durable = if lock(&self.durable).entries.contains(&first) {
+            walk_image(&self.durable, from)?.0
+        } else {
+            from
+        };
+        while !batch.is_empty() {
+            let (lsn, claim) = stamp_of(batch);
+            let end = claim.map(|d| lsn - d);
+            CLAIMS.fetch_add(usize::from(end > Some(from)), Relaxed);
+            if end > Some(durable) {
+                return Err(format!(
+                    "the record at {lsn} says {end:?} is durable, and {durable} is"
+                ));
+            }
+            batch = &batch[u32::from_le_bytes([batch[4], batch[5], batch[6], batch[7]]) as usize..];
+        }
+        Ok(())
+    }
     fn enter(&self, op: &'static str) -> Result<(), EnvError> {
         enter(self.fail, &self.counts, op, &self.path)
     }
@@ -188,6 +226,7 @@ impl<H: Harness> Env for RaceEnv<H> {
             fail: self.fail,
             counts: Arc::clone(&self.counts),
             quiet: self.quiet,
+            from: self.from,
             _h: PhantomData,
         })
     }
@@ -227,6 +266,9 @@ impl<H: Harness> Env for RaceEnv<H> {
     fn rand(&self) -> u64 {
         self.mem.rand()
     }
+    fn secret(&self, b: &mut [u8]) -> Result<(), EnvError> {
+        self.mem.secret(b)
+    }
 }
 impl<H: Harness> File for RaceFile<H> {
     fn read_at(&self, o: u64, b: &mut [u8]) -> Result<usize, EnvError> {
@@ -243,6 +285,10 @@ impl<H: Harness> File for RaceFile<H> {
     }
     fn write_at(&self, o: u64, b: &[u8]) -> Result<(), EnvError> {
         self.enter("write_at")?;
+        let judged = self.judge_stamps(b);
+        if let Err(e) = judged {
+            lock(&self.durable).above.get_or_insert(e);
+        }
         self.inner.write_at(o, b)?;
         let mut d = lock(&self.durable);
         d.writes += 1;
@@ -368,6 +414,7 @@ fn acks<H: Harness>(
 ) -> Result<(), String> {
     let mut env = RaceEnv::<H>::new();
     env.fail = fail;
+    env.from = Some(pos);
     let (durable, mem) = (Arc::clone(&env.durable), env.mem.clone());
     let w = writer(env, pos, w_buf)?;
     let ts = Ts::default();
@@ -390,7 +437,7 @@ fn acks<H: Harness>(
                     .append_commit(&commit(1, n, 1, &p), || ts.next())
                     .and_then(|(a, _)| {
                         if w_buf == LEAST && fail.is_none() {
-                            let hop = a.segment_end.map_or(0, |_| 53);
+                            let hop = a.segment_end.map_or(0, |_| 57);
                             lock(&reserved).push((a.end, *len + hop));
                             let mine = lock(&reserved).clone();
                             let (written, _) = w.frontiers()?;
@@ -431,6 +478,9 @@ fn acks<H: Harness>(
     }
     all?;
     durable_is_true(&w, &durable, pos)?;
+    if let Some(above) = lock(&durable).above.take() {
+        return Err(above);
+    }
     if fail.is_some() {
         return match w.commit(w.position().map_err(text)?, CommitMode::On) {
             Err(StoreError::Env(_)) => Ok(()),
@@ -752,7 +802,7 @@ fn head<H: Harness>() -> Result<(), String> {
 fn room<H: Harness>(threads: u64, each: u64) -> Result<(), String> {
     let env = RaceEnv::<H>::new();
     let mem = env.mem.clone();
-    let w = writer(env, 0, 309)?;
+    let w = writer(env, 0, 313)?;
     let handles: Vec<_> = (1..=threads)
         .map(|n| {
             let w = Arc::clone(&w);
@@ -930,9 +980,12 @@ use CommitMode::{Off, On};
 /// Three committers, four commits across a hop, both modes.
 const MIXED: &[&[(u64, CommitMode)]] = &[&[(100, On)], &[(200, Off), (100, On)], &[(100, On)]];
 const PAIR: &[&[(u64, CommitMode)]] = &[&[(100, On)], &[(100, On)]];
+/// Two committers that wait for their first ack before the second commit, whose
+/// stamp then names more than the start.
+const ACKED: &[&[(u64, CommitMode)]] = &[&[(100, On), (100, On)], &[(100, On), (100, On)]];
 /// A position from which t_ack_prefix's four records reach the next segment.
 const NEAR_END: u64 = 1024 - 250;
-const LEAST: u64 = 309;
+const LEAST: u64 = 313;
 
 const fn pct(seed: u64) -> Bounds {
     Bounds {
@@ -968,6 +1021,22 @@ fn t_ack_prefix() {
     run("t_ack_prefix", pct(0xA6C0_0001), || {
         acks::<Shuttle>(NEAR_END, 4096, MIXED, None)
     });
+}
+/// `t_wal_witness`, the writer's form (§15.1; card A-7d-W1): what a stamp says was
+/// durable was so, under every interleaving, on both sides of a hop.
+#[test]
+fn t_wal_witness() {
+    let before = CLAIMS.load(Relaxed);
+    run("t_wal_witness", pct(0xA7D0_0001), || {
+        acks::<Shuttle>(NEAR_END, 4096, MIXED, None)
+    });
+    run("t_wal_witness, from a hop", pct(0xA7D0_0002), || {
+        acks::<Shuttle>(HOPS, 4096, ACKED, None)
+    });
+    run("t_wal_witness, to a hop", pct(0xA7D0_0003), || {
+        acks::<Shuttle>(NEAR_END, 4096, ACKED, None)
+    });
+    assert!(CLAIMS.load(Relaxed) > before + 1000);
 }
 #[test]
 fn wal_ack_room() {

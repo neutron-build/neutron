@@ -145,6 +145,7 @@ mod codec;
 pub mod crc;
 pub mod entry;
 pub mod freeset;
+pub mod key;
 pub mod map;
 pub mod meta;
 pub mod open;

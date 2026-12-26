@@ -39,6 +39,7 @@
 //!
 //! Tests in `tests/header.rs`.
 
+use std::fmt;
 use std::sync::Arc;
 
 use nucleus_env::{Env, EnvError, File, OpenMode};
@@ -94,12 +95,21 @@ struct MetaPlace {
 }
 
 /// What the read of a header place gave.
-#[derive(Debug)]
 enum Found {
     /// The bytes; those past the file's end are zero.
     Bytes(Box<[u8; PLACE_LEN]>),
     /// The read failed: "A place whose read fails holds an invalid copy" (§2.2).
     Failed(EnvError),
+}
+
+/// No byte of the place: a header record holds the file's `wal_key` (I-WAL-KEY).
+impl fmt::Debug for Found {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Found::Bytes(_) => f.write_str("Bytes"),
+            Found::Failed(e) => f.debug_tuple("Failed").field(e).finish(),
+        }
+    }
 }
 
 impl Found {

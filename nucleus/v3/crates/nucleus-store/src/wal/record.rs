@@ -1,5 +1,5 @@
 //! The record framing (S-STORE §12.2; card A-6a, Work 2, 4 and 5): the
-//! 53-byte header, the four kinds and their rules, [`encode`], the frame
+//! 57-byte header, the four kinds and their rules, [`encode`], the frame
 //! reader [`read_frame`] and the body decoder [`decode_body`].
 //!
 //! Invariants this file owns (the module doc has the table):
@@ -15,26 +15,31 @@
 //!   empty;
 //! - [`read_frame`] reads no byte at or after `len` and checks only the
 //!   length, the magic, `len` and the CRC, in that order (§12.5's frame
-//!   checks; the `lsn`, boot-id and chain checks are the walk's, card A-6b).
+//!   checks; the `lsn`, boot-id and chain checks are the walk's, card A-6b);
+//! - magic and `crc` are judged by the marks of the record's **own** `lsn` field
+//!   under the file's key (§12.2; card A-7d-W1), so whether that field is the
+//!   record's position stays a check of its own (mutant LSN-CHECK-SKIP), and no
+//!   record passes without the key (mutants MAGIC-CONSTANT, STAMP-UNSEEDED).
 
 use crate::codec::{Reader, Writer, put_u32};
 use crate::crc::crc32c;
+use crate::key::{Marks, WalKey};
 use crate::store::StoreError;
 use crate::wal::op::{self, Op};
 use crate::wal::seal::Unsealed;
 
-/// The record magic, the four bytes `NWAL` in file order (§12.2: `magic u32
-/// "NWAL"`).
-pub const RECORD_MAGIC: [u8; 4] = *b"NWAL";
+/// The length of a record's magic, which is its place's own
+/// ([`WalKey::marks`]; §12.2).
+pub const RECORD_MAGIC_LEN: usize = 4;
 
 /// The length of the record header, from the magic through `commit_ts`
 /// (§12.2; the module doc's table). Every record is at least this long.
-pub const RECORD_HEADER_LEN: usize = 53;
+pub const RECORD_HEADER_LEN: usize = 57;
 
 /// The length of a `SegmentEnd`, a bare header (§12.2): the least room a
 /// segment's tail may leave after a record (§12.2, "Records never span
 /// segments"; §12.5, SEG-TAIL-SHORT).
-pub const SEGMENT_END_LEN: u64 = 53;
+pub const SEGMENT_END_LEN: u64 = 57;
 
 /// The chain fields of a record with no predecessor (§12.2: `prev_lsn`
 /// "all-ones if none", `prev_crc` "0 if none"), as `(prev_lsn, prev_crc)`.
@@ -50,21 +55,25 @@ pub(crate) const LSN_AT: usize = 12;
 pub(crate) const PREV_LSN_AT: usize = 20;
 /// Where `prev_crc` sits.
 pub(crate) const PREV_CRC_AT: usize = 28;
-/// Where `kind` sits: the first byte after the chain fields.
-const KIND_AT: usize = 32;
+/// Where `stamp` sits: how far the log was durable, which the seal writes
+/// (§12.2 "The durable stamp").
+pub(crate) const STAMP_AT: usize = 32;
+/// Where `kind` sits: the first byte after the seal's fields.
+const KIND_AT: usize = 36;
 /// Where `commit_ts` sits: the header's last field, which a commit's seal
 /// sets (§12.4, I-WAL-TS-ORDER; card A-6c).
-pub(crate) const COMMIT_TS_AT: usize = 45;
+pub(crate) const COMMIT_TS_AT: usize = 49;
 
 // The table, checked at compile time: each field starts where the one
 // before it ends, and the header ends after `kind` (1), `txn.boot` (4),
 // `txn.n` (8) and `commit_ts` (8).
-const _: () = assert!(LEN_AT == RECORD_MAGIC.len());
+const _: () = assert!(LEN_AT == RECORD_MAGIC_LEN);
 const _: () = assert!(CRC_AT == LEN_AT + 4);
 const _: () = assert!(LSN_AT == CRC_AT + 4);
 const _: () = assert!(PREV_LSN_AT == LSN_AT + 8);
 const _: () = assert!(PREV_CRC_AT == PREV_LSN_AT + 8);
-const _: () = assert!(KIND_AT == PREV_CRC_AT + 4);
+const _: () = assert!(STAMP_AT == PREV_CRC_AT + 4);
+const _: () = assert!(KIND_AT == STAMP_AT + 4);
 const _: () = assert!(COMMIT_TS_AT == KIND_AT + 1 + 4 + 8);
 const _: () = assert!(RECORD_HEADER_LEN == COMMIT_TS_AT + 8);
 const _: () = assert!(SEGMENT_END_LEN == RECORD_HEADER_LEN as u64);
@@ -186,15 +195,15 @@ impl Body<'_> {
 /// list, a classification for the walk (card A-6b), not an error type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FrameError {
-    /// The first four bytes are not [`RECORD_MAGIC`] (§12.5: "a bad
-    /// magic").
+    /// The first four bytes are not the magic of the record's `lsn` under the
+    /// file's key (§12.5: "a bad magic").
     Magic,
     /// The buffer is shorter than a header, or `len` is shorter than a
     /// header or runs past the buffer (§12.5: "`len` running past the
     /// segment").
     Length,
-    /// `crc` is not the CRC32C of bytes 12..`len` (§12.5: "a bad ...
-    /// CRC").
+    /// `crc` is not the CRC32C of bytes 12..`len` under the pad of the record's
+    /// `lsn` (§12.5: "a bad ... CRC").
     Crc,
 }
 
@@ -206,7 +215,7 @@ pub enum FrameError {
 pub struct Frame<'a> {
     /// Bytes of the whole record (§12.2).
     pub len: u32,
-    /// CRC32C of bytes 12..`len` (§12.2).
+    /// The `crc` field as written, pad included (§12.2).
     pub crc: u32,
     /// The record's own start position (§12.2).
     pub lsn: u64,
@@ -215,6 +224,9 @@ pub struct Frame<'a> {
     pub prev_lsn: u64,
     /// The `crc` field of that record; 0 if none (§12.2).
     pub prev_crc: u32,
+    /// How far below `lsn` the log was durable when the record was sealed;
+    /// all-ones if that is not said (§12.2 "The durable stamp").
+    pub stamp: u32,
     /// The kind byte as written, not yet checked (§12.2).
     pub kind: u8,
     /// The transaction id as written, not yet checked (§12.2).
@@ -291,14 +303,14 @@ fn encoded_len(body: &Body<'_>) -> Result<usize, StoreError> {
         .ok_or_else(too_long)
 }
 
-/// Encodes `record` with its `crc` and chain fields zero, the O(len) half
+/// Encodes `record` with its magic, `crc`, chain fields and stamp zero, the O(len) half
 /// of sealing, done before the record's position is reserved (S-STORE
 /// §12.2's order of sealing and design note; card A-6a, Work 4).
 ///
 /// Checks the kinds' rules, the op order rule and every length first, each
 /// failure `StoreError::Invalid` (a caller's bug): a byte string or a
 /// record longer than `u32::MAX` included. The returned [`Unsealed`]
-/// carries the CRC32C of every byte after the chain fields; its
+/// carries the CRC32C of its payload; its
 /// [`Unsealed::seal`] finishes the record in O(log len).
 pub fn encode(record: &Record<'_>) -> Result<Unsealed, StoreError> {
     let kind = record.body.kind();
@@ -313,14 +325,10 @@ pub fn encode(record: &Record<'_>) -> Result<Unsealed, StoreError> {
         Body::SegmentEnd => {}
     }
     let mut out = Writer::with_capacity(encoded_len(&record.body)?);
-    out.bytes(&RECORD_MAGIC);
-    // `len` is set below from the bytes written, so it always counts them.
-    out.u32(0);
-    // `crc`, `lsn`, `prev_lsn` and `prev_crc` are the seal's (§12.2).
-    out.u32(0);
-    out.u64(0);
-    out.u64(0);
-    out.u32(0);
+    // The magic, `crc`, `lsn`, `prev_lsn`, `prev_crc` and `stamp` are the
+    // seal's (§12.2); `len` is set below from the bytes written, so it always
+    // counts them.
+    out.bytes(&[0; KIND_AT]);
     out.u8(kind.byte());
     out.u32(record.txn.boot);
     out.u64(record.txn.n);
@@ -347,19 +355,31 @@ pub fn encode(record: &Record<'_>) -> Result<Unsealed, StoreError> {
 
 /// Reads the record at the start of `buf`, which runs from the record's
 /// expected start to the end of its segment (§12.5's frame checks; card
-/// A-6a, Work 5). In this order: fewer than 53 bytes is
-/// [`FrameError::Length`]; a magic other than `NWAL` is
-/// [`FrameError::Magic`]; `len` below 53 or above `buf.len()` is
-/// [`FrameError::Length`]; a `crc` other than the CRC32C of bytes
-/// 12..`len` is [`FrameError::Crc`]. It checks nothing else and reads no
-/// byte at or after `len`.
-pub fn read_frame(buf: &[u8]) -> Result<Frame<'_>, FrameError> {
+/// A-6a, Work 5) of the file whose key is `key`. In this order: fewer than 57
+/// bytes is [`FrameError::Length`]; a magic other than that of the record's own
+/// `lsn` field is [`FrameError::Magic`]; `len` below 57 or above `buf.len()` is
+/// [`FrameError::Length`]; a `crc` other than the CRC32C of bytes 12..`len`
+/// xor the pad of that `lsn` is [`FrameError::Crc`]. It checks nothing else and
+/// reads no byte at or after `len`.
+pub fn read_frame<'a>(buf: &'a [u8], key: &WalKey) -> Result<Frame<'a>, FrameError> {
+    read_marked(buf, &header_marks(buf, key).ok_or(FrameError::Length)?)
+}
+
+/// The marks that the record at the start of `buf` must have: those of its own
+/// `lsn` field. `None` if `buf` ends before that field does.
+pub(crate) fn header_marks(buf: &[u8], key: &WalKey) -> Option<Marks> {
+    let lsn = buf.get(LSN_AT..PREV_LSN_AT)?.first_chunk()?;
+    Some(key.marks(u64::from_le_bytes(*lsn)))
+}
+
+/// [`read_frame`] for a caller that has the record's [`header_marks`].
+pub(crate) fn read_marked<'a>(buf: &'a [u8], marks: &Marks) -> Result<Frame<'a>, FrameError> {
     let header = buf
         .first_chunk::<RECORD_HEADER_LEN>()
         .ok_or(FrameError::Length)?;
-    // Reading a whole 53-byte header field by field cannot fail.
+    // Reading a whole 57-byte header field by field cannot fail.
     let (magic, mut frame) = read_header(header).map_err(|_| FrameError::Length)?;
-    if magic != RECORD_MAGIC {
+    if magic != marks.magic {
         return Err(FrameError::Magic);
     }
     let record = usize::try_from(frame.len)
@@ -368,7 +388,7 @@ pub fn read_frame(buf: &[u8]) -> Result<Frame<'_>, FrameError> {
         .and_then(|len| buf.get(..len))
         .ok_or(FrameError::Length)?;
     let covered = record.get(LSN_AT..).ok_or(FrameError::Length)?;
-    if crc32c(0, covered) != frame.crc {
+    if crc32c(0, covered) ^ marks.pad != frame.crc {
         return Err(FrameError::Crc);
     }
     frame.payload = record.get(RECORD_HEADER_LEN..).ok_or(FrameError::Length)?;
@@ -385,6 +405,7 @@ fn read_header<'a>(header: &[u8; RECORD_HEADER_LEN]) -> Result<([u8; 4], Frame<'
     let lsn = r.u64()?;
     let prev_lsn = r.u64()?;
     let prev_crc = r.u32()?;
+    let stamp = r.u32()?;
     let kind = r.u8()?;
     let boot = r.u32()?;
     let n = r.u64()?;
@@ -396,6 +417,7 @@ fn read_header<'a>(header: &[u8; RECORD_HEADER_LEN]) -> Result<([u8; 4], Frame<'
         lsn,
         prev_lsn,
         prev_crc,
+        stamp,
         kind,
         txn: TxnId { boot, n },
         commit_ts,

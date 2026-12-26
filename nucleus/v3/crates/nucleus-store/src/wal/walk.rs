@@ -57,9 +57,11 @@
 use crate::codec::Reader;
 use crate::meta::{Meta, boot_id_older};
 use crate::store::StoreError;
-use crate::wal::record::{Body, CRC_AT, LEN_AT, RECORD_HEADER_LEN, RECORD_MAGIC};
+use crate::wal::record::{
+    Body, CRC_AT, LEN_AT, RECORD_HEADER_LEN, RECORD_MAGIC_LEN, header_marks, read_marked,
+};
 use crate::wal::segment::{WalDir, check_seg_size, segment_first, segment_path};
-use crate::wal::{Frame, FrameError, Record, decode_body, read_frame};
+use crate::wal::{Frame, FrameError, Record, decode_body};
 use nucleus_env::{Env, EnvError, File, OpenMode};
 
 /// Where a walk starts (§14 step 3): the opened meta's `wal_start_lsn`, the
@@ -108,12 +110,15 @@ pub struct Accepted<'a> {
 /// hop's next segment ends it).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum StopReason {
-    /// The first four bytes are not `NWAL` (§12.5: "a bad magic").
+    /// The first four bytes are not the magic of the record's own `lsn` field
+    /// under the file's key (§12.5: "a bad magic"; §12.2). A record of another
+    /// file, or one whose `lsn` was torn, stops the walk here.
     Magic,
-    /// No record fits in the rest of the segment, fewer than 53 bytes, or
+    /// No record fits in the rest of the segment, fewer than 57 bytes, or
     /// `len` is below a header or runs past the segment (§12.5).
     Length,
-    /// `crc` is not the CRC32C of the bytes it covers (§12.5: "a bad CRC").
+    /// `crc` is not the CRC32C of the bytes it covers, xor the pad of the
+    /// record's `lsn` (§12.5: "a bad CRC").
     Crc,
     /// The record's `lsn` is not the position it lies at (§12.5: "which
     /// catches a recycled segment's old content").
@@ -294,16 +299,17 @@ fn file_len(at: u64, got: usize) -> u64 {
 ///    at once as [`WalkEnd::StartSegmentMissing`] (detected damage, §14 step
 ///    3, never a valid end); any other error is returned.
 /// 2. At the position `p`, in the segment `s` whose end is `seg_end`: with
-///    `room = seg_end − p`, no record fits when `room < 53`: a stop, `Length`.
-/// 3. 53 bytes are read at `p − s`. A read error is returned. A short read
+///    `room = seg_end − p`, no record fits when `room < 57`: a stop, `Length`.
+/// 3. 57 bytes are read at `p − s`. A read error is returned. A short read
 ///    is a stop, `ShortSegment`, only when `p` is the first LSN of a segment
 ///    the walk entered by a hop; anywhere else it is
 ///    [`WalkEnd::ShortRead`]: damage.
-/// 4. A magic other than `NWAL`: a stop, `Magic`.
-/// 5. A `len` below 53 or above `room`: a stop, `Length`.
-/// 6. The other `len − 53` bytes are read. A read error is returned. A short
+/// 4. A magic other than that of the header's `lsn` field: a stop, `Magic`.
+/// 5. A `len` below 57 or above `room`: a stop, `Length`.
+/// 6. The other `len − 57` bytes are read. A read error is returned. A short
 ///    read is damage, [`WalkEnd::ShortRead`], wherever it lies.
-/// 7. A CRC other than the CRC32C of bytes 12..`len`: a stop, `Crc`.
+/// 7. A `crc` other than the CRC32C of bytes 12..`len`, xor the pad of that
+///    `lsn`: a stop, `Crc`.
 /// 8. An `lsn` other than `p`: a stop, `Lsn`.
 /// 9. A boot id older than the floor, in serial order: a stop, `OlderBoot`.
 ///    A newer or equal id passes.
@@ -413,8 +419,10 @@ pub fn walk<E: Env>(
             return Ok(finished(end, accepted, last, newest));
         }
         // 4. The magic.
-        let magic: Option<[u8; RECORD_MAGIC.len()]> = buf.first_chunk().copied();
-        if magic != Some(RECORD_MAGIC) {
+        let marks = header_marks(&buf, dir.key()).ok_or_else(|| {
+            StoreError::Invalid("WAL walk: a record header without its lsn".into())
+        })?;
+        if buf.first_chunk::<RECORD_MAGIC_LEN>() != Some(&marks.magic) {
             return Ok(stop(p, s, StopReason::Magic, accepted, last, newest));
         }
         // 5. `len`.
@@ -431,7 +439,7 @@ pub fn walk<E: Env>(
             StoreError::Invalid("WAL walk: a record shorter than its header".into())
         })?;
         let want_body = body.len();
-        // `off + 53` lies inside the segment, since `room ≥ 53` (step 2);
+        // `off + 57` lies inside the segment, since `room ≥ 57` (step 2);
         // the sum stays checked like every one on a position.
         let body_at = off
             .checked_add(header_len_bytes)
@@ -452,7 +460,7 @@ pub fn walk<E: Env>(
             ));
         }
         // 7. The CRC, and the frame.
-        let frame = match read_frame(buf.as_slice()) {
+        let frame = match read_marked(buf.as_slice(), &marks) {
             Ok(frame) => frame,
             // `Magic` and `Length` cannot occur after steps 4 and 5; if one
             // does, it is that stop.

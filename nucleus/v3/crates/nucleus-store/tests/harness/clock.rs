@@ -530,4 +530,8 @@ impl Env for ModelEnv {
     fn rand(&self) -> u64 {
         self.files.rand()
     }
+
+    fn secret(&self, buf: &mut [u8]) -> Result<(), EnvError> {
+        self.files.secret(buf)
+    }
 }

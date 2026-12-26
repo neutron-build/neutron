@@ -4,11 +4,11 @@
 //!
 //! Invariants this file owns:
 //! - a placed record lies inside one segment, and after it its segment has
-//!   a room of 0 or at least a `SegmentEnd`'s 53 bytes, so no segment ends
+//!   a room of 0 or at least a `SegmentEnd`'s 57 bytes, so no segment ends
 //!   with a shorter gap (§12.2; §12.5's SEG-TAIL-SHORT is a mutant of
 //!   [`place`]);
 //! - a record is at most `wal_seg_size / 4` ([`max_record_len`]), so a
-//!   segment of fewer than 212 bytes holds none;
+//!   segment of fewer than 228 bytes holds none;
 //! - every sum is checked, and a record is placed only in a segment whose
 //!   end, its first LSN plus `wal_seg_size`, is a `u64`: a position near
 //!   `u64::MAX` is `Invalid`, never an overflow.
@@ -45,9 +45,9 @@ pub fn max_record_len(seg_size: u64) -> u64 {
 /// `append_pos` in segments of `seg_size` bytes (§12.2, "Records never span
 /// segments"; card A-6a, Work 6).
 ///
-/// `Invalid` unless `53 ≤ record_len ≤ max_record_len(seg_size)` (so
-/// `seg_size ≥ 212`). With `room` the bytes from `append_pos` to its
-/// segment's end (1 to `seg_size`), `Invalid` when `room < 53`: a tail
+/// `Invalid` unless `57 ≤ record_len ≤ max_record_len(seg_size)` (so
+/// `seg_size ≥ 228`). With `room` the bytes from `append_pos` to its
+/// segment's end (1 to `seg_size`), `Invalid` when `room < 57`: a tail
 /// shorter than a `SegmentEnd` means an earlier placement broke this rule.
 /// The record goes at `append_pos` when it ends exactly at the segment's
 /// end or leaves room for a `SegmentEnd` after it; otherwise a `SegmentEnd`
@@ -62,7 +62,7 @@ pub fn place(append_pos: u64, record_len: u64, seg_size: u64) -> Result<Placemen
              wal_seg_size / 4 = {max} (S-STORE §12.2)"
         )));
     }
-    // `seg_size ≥ 4 × 53` here, so the remainder is defined; `checked_rem`
+    // `seg_size ≥ 4 × 57` here, so the remainder is defined; `checked_rem`
     // keeps that visible.
     let offset = append_pos
         .checked_rem(seg_size)

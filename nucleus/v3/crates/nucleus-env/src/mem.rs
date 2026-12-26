@@ -52,6 +52,8 @@ struct State {
     clock_ns: u64,
     /// The splitmix64 state behind [`MemEnv::rand`].
     rand: u64,
+    /// The splitmix64 state behind [`MemEnv::secret`].
+    secret: u64,
 }
 
 /// One in-memory file: its bytes, its lock holders (E-LOCK), how many
@@ -97,6 +99,10 @@ pub struct MemFile {
 
 /// The splitmix64 gamma: the constant each `rand` state advances by.
 pub(crate) const SPLITMIX64_GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
+
+/// What sets the seed of a [`MemEnv`]'s `secret` stream apart from that of its
+/// `rand` stream.
+const SECRET_STREAM: u64 = 0x5EC2_E700_0A7D_0001;
 
 /// The splitmix64 output function over an already-advanced state. The
 /// same function backs both backends' `rand`, so a seed means the same
@@ -173,7 +179,8 @@ impl State {
 impl MemEnv {
     /// Creates an empty namespace whose virtual clock starts at zero
     /// and whose `rand` is seeded with `seed` (E-CLOCK/RAND): the same
-    /// seed yields the same random sequence, so tests replay.
+    /// seed yields the same random sequence, so tests replay. `secret`
+    /// (E-SECRET) has a stream of its own, of the same seed.
     pub fn new(seed: u64) -> MemEnv {
         let mut dirs = BTreeSet::new();
         dirs.insert(String::new());
@@ -186,6 +193,7 @@ impl MemEnv {
                 next_handle: 1,
                 clock_ns: 0,
                 rand: seed,
+                secret: splitmix64_output(seed ^ SECRET_STREAM),
             })),
         }
     }
@@ -432,6 +440,18 @@ impl Env for MemEnv {
             }
             Err(_) => 0,
         }
+    }
+
+    fn secret(&self, buf: &mut [u8]) -> Result<(), EnvError> {
+        let mut state = lock_state(&self.state, "secret", "")?;
+        for chunk in buf.chunks_mut(8) {
+            state.secret = state.secret.wrapping_add(SPLITMIX64_GAMMA);
+            let word = splitmix64_output(state.secret).to_le_bytes();
+            for (to, from) in chunk.iter_mut().zip(word) {
+                *to = from;
+            }
+        }
+        Ok(())
     }
 }
 

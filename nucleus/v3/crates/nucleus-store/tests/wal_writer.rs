@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
-use nucleus_env::MemEnv;
+use nucleus_env::{Env, File, MemEnv, OpenMode};
 use nucleus_store::store::StoreError;
 use nucleus_store::wal::append::{Appended, Resume};
 use nucleus_store::wal::segment::{WalDir, create_wal};
@@ -122,6 +122,41 @@ fn wal_frontiers_are_prefixes() {
     w.commit(a2.end, CommitMode::On).unwrap();
     assert_eq!(w.frontiers().unwrap(), (a2.end, a2.end));
     assert_eq!(stream(&e), (a2.end, vec![101, 102, 103]));
+}
+
+/// Every record says how far the log was durable when it was reserved (§12.2,
+/// I-WAL-WITNESS; card A-7d-W1): neither how far it was written, nor where it is.
+/// STAMP-ABOVE-DURABLE and STAMP-HOP-UNSTAMPED fail it.
+#[test]
+fn wal_stamps_name_durable_end() {
+    let e = env();
+    let w = writer(&e, FRESH, u64::MAX);
+    let mut want = vec![(put_commit(&w, 1, 100).lsn, 0)];
+    want.push((put_commit(&w, 2, 100).lsn, 0));
+    let durable = 200;
+    w.commit(durable, CommitMode::On).unwrap();
+    // Right after a sync, and behind a batch that is only reserved.
+    want.push((put_commit(&w, 3, 100).lsn, durable));
+    want.push((put_commit(&w, 4, 100).lsn, durable));
+    // Behind one that is written and not synced.
+    w.commit(400, CommitMode::Off).unwrap();
+    assert_eq!(w.frontiers().unwrap(), (400, durable));
+    want.push((put_commit(&w, 5, 200).lsn, durable));
+    want.push((put_commit(&w, 6, 200).lsn, durable));
+    // Both records of a hop.
+    let hop = put_commit(&w, 7, 256);
+    want.extend([(hop.segment_end.unwrap().0, durable), (hop.lsn, durable)]);
+    w.commit(hop.end, CommitMode::On).unwrap();
+    assert_eq!(want.last(), Some(&(1024, durable)));
+    // After the hop's sync.
+    want.push((put_commit(&w, 8, 100).lsn, hop.end));
+    w.commit(w.position().unwrap(), CommitMode::On).unwrap();
+    for (lsn, durable) in want {
+        let file = e.open(&seg_name(seg_of(lsn)), OpenMode::Read).unwrap();
+        let mut header = [0; HEADER];
+        file.read_at(lsn % S, &mut header).unwrap();
+        assert_eq!(stamp_of(&header), (lsn, Some(lsn - durable)));
+    }
 }
 
 /// A sync covers what was written when it started, and one runs at a time.
@@ -282,7 +317,7 @@ fn wal_writer_abandoned() {
 #[test]
 fn wal_buffer_bound() {
     let e = env();
-    let least = S / 4 + 53;
+    let least = S / 4 + 57;
     assert!(is_invalid(Writer::<_>::new(
         Arc::clone(&e),
         WalDir::PLAIN,
@@ -293,12 +328,12 @@ fn wal_buffer_bound() {
         least - 1
     )));
     let w = writer(&e, FRESH, least);
-    // 100 + 53 bytes twice is 306, at the bound's 309.
-    put_commit(&w, 1, 100);
-    put_commit(&w, 2, 100);
+    // 99 + 57 bytes twice is 312, at the bound's 313.
+    put_commit(&w, 1, 99);
+    put_commit(&w, 2, 99);
     assert!(e.log().is_empty());
     let c = put_commit(&w, 3, 256);
-    assert_eq!(w.frontiers().unwrap(), (200, 0), "both writes made room");
+    assert_eq!(w.frontiers().unwrap(), (198, 0), "both writes made room");
     w.commit(c.end, CommitMode::Off).unwrap();
     e.forget();
     // Refusals, each with the whole buffer in its hands.
@@ -315,7 +350,7 @@ fn wal_buffer_bound() {
         "the refusals held no room: {:?}",
         e.log()
     );
-    // 100 bytes held and 200 more are under 309, 53 for a hop are not: this
+    // 100 bytes held and 200 more are under 313, 57 for a hop are not: this
     // append, which does hop, writes the first.
     w.commit(w.position().unwrap(), CommitMode::Off).unwrap();
     let held = put_commit(&w, 5, 100);
@@ -325,7 +360,7 @@ fn wal_buffer_bound() {
     assert_eq!(w.frontiers().unwrap().0, held.end);
 }
 
-/// A hop charges the buffer its `SegmentEnd`'s 53 bytes, never the gap it
+/// A hop charges the buffer its `SegmentEnd`'s 57 bytes, never the gap it
 /// leaves in the LSNs: a charge of the gap is given back out of others' room.
 #[test]
 fn wal_buffer_hop() {
@@ -335,13 +370,13 @@ fn wal_buffer_hop() {
         put_commit(&w, n, 200);
     }
     w.commit(800, CommitMode::Off).unwrap();
-    // Hops at 800, 171 bytes of gap behind the SegmentEnd: 309 bytes held.
+    // Hops at 800, 167 bytes of gap behind the SegmentEnd: 313 bytes held.
     assert_eq!(put_commit(&w, 5, 256).lsn, S);
     put_commit(&w, 6, 200);
     assert!(w.write_ready().unwrap());
     put_commit(&w, 7, 256);
     e.forget();
-    // 456 bytes are held; 309 more pass 600, so this append writes one.
+    // 456 bytes are held; 313 more pass 600, so this append writes one.
     put_commit(&w, 8, 256);
     assert_eq!(e.log().len(), 1, "{:?}", e.log());
     assert_eq!(w.frontiers().unwrap().0, S + 456);
@@ -539,9 +574,9 @@ fn wal_next_ts_panics() {
     assert!(matches!(w.snapshot(), Err(StoreError::Poisoned(_))));
     let long = || Body::Chunk {
         seq: 0,
-        ops: vec![Op::Ddl { bytes: &[7; 194] }],
+        ops: vec![Op::Ddl { bytes: &[7; 190] }],
     };
-    // 256 and 309 bytes are under 618; 309 more, never given back, are not.
+    // 256 and 313 bytes are under 618; 313 more, never given back, are not.
     for n in 1..=2 {
         assert_eq!(w.append_chunk(&body(n, long())).unwrap().end, n * 256);
     }

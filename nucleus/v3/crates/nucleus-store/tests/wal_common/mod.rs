@@ -30,15 +30,21 @@ use nucleus_store::wal::segment::WalDir;
 use nucleus_store::wal::walk::{Walk, WalkStart, walk};
 use nucleus_store::wal::{Body, Op, PREV_NONE, Record, RecordKind, TxnId};
 
+#[path = "../marks/mod.rs"]
+mod marks;
+pub use marks::marks;
+
 // ---------------------------------------------------------------------
 // The bytes: A-6a's pinned layout (S-STORE §12.2, §12.3)
 // ---------------------------------------------------------------------
 
-/// The segment size of every test: above the 212 floor, so the largest
+/// The segment size of every test: above the 228 floor, so the largest
 /// record is 256 bytes.
 pub const S: u64 = 1024;
 /// The record header's length.
-pub const HEADER: usize = 53;
+pub const HEADER: usize = 57;
+/// The key of `WalDir::PLAIN`, whose WAL these tests read and write.
+pub const KEY: [u8; 16] = *b"a test's WAL key";
 /// The kind byte of a `Commit`.
 pub const KIND_COMMIT: u8 = 1;
 /// The kind byte of a `SegmentEnd`.
@@ -63,11 +69,11 @@ pub fn seg_file(first: u64) -> String {
 }
 
 /// The payload that makes a `Commit` exactly `len` bytes long (Work 10):
-/// one `Ddl` op of `len − 58` bytes (tag 3, a `u32` length, the bytes; A-6a's
+/// one `Ddl` op of `len − 62` bytes (tag 3, a `u32` length, the bytes; A-6a's
 /// op encoding), for record `i`, whose bytes are `(31 × i + j) mod 251` at
-/// byte `j`. `58 ≤ len ≤ 256`.
+/// byte `j`. `62 ≤ len ≤ 256`.
 pub fn ddl_payload(len: u64, record: u64) -> Vec<u8> {
-    let n = len - 58;
+    let n = len - 62;
     let mut p = Vec::with_capacity(5 + n as usize);
     p.push(TAG_DDL);
     p.extend_from_slice(&(n as u32).to_le_bytes());
@@ -78,10 +84,11 @@ pub fn ddl_payload(len: u64, record: u64) -> Vec<u8> {
 }
 
 /// A record assembled byte by byte with a correct CRC, independent of the
-/// crate's encoder: A-6a's 53-byte header (magic, `len`, `crc`, `lsn`,
-/// `prev_lsn`, `prev_crc`, `kind`, `txn.boot`, `txn.n`, `commit_ts`, all
-/// little-endian) and `payload`, with `crc = crc32c(0, &bytes[12..])` at
-/// bytes 8..12. One argument per header field: the card's signature.
+/// crate's encoder: S-STORE §12.2's 57-byte header (magic, `len`, `crc`, `lsn`,
+/// `prev_lsn`, `prev_crc`, `stamp`, `kind`, `txn.boot`, `txn.n`, `commit_ts`,
+/// all little-endian) and `payload`, with `crc32c(0, &bytes[12..])` xor the pad
+/// at bytes 8..12, for the file of [`KEY`]. Its stamp claims nothing. One
+/// argument per header field: the card's signature.
 #[allow(clippy::too_many_arguments)]
 pub fn assemble(
     lsn: u64,
@@ -93,21 +100,66 @@ pub fn assemble(
     commit_ts: u64,
     payload: &[u8],
 ) -> Vec<u8> {
+    stamped(
+        u32::MAX,
+        lsn,
+        prev_lsn,
+        prev_crc,
+        kind,
+        boot,
+        n,
+        commit_ts,
+        payload,
+    )
+}
+
+/// [`assemble`] with a stamp.
+#[allow(clippy::too_many_arguments)]
+pub fn stamped(
+    stamp: u32,
+    lsn: u64,
+    prev_lsn: u64,
+    prev_crc: u32,
+    kind: u8,
+    boot: u32,
+    n: u64,
+    commit_ts: u64,
+    payload: &[u8],
+) -> Vec<u8> {
+    let (magic, pad) = marks(&KEY, lsn);
     let mut b = Vec::with_capacity(HEADER + payload.len());
-    b.extend_from_slice(b"NWAL");
+    b.extend_from_slice(&magic);
     b.extend_from_slice(&((HEADER + payload.len()) as u32).to_le_bytes());
     b.extend_from_slice(&0u32.to_le_bytes());
     b.extend_from_slice(&lsn.to_le_bytes());
     b.extend_from_slice(&prev_lsn.to_le_bytes());
     b.extend_from_slice(&prev_crc.to_le_bytes());
+    b.extend_from_slice(&stamp.to_le_bytes());
     b.push(kind);
     b.extend_from_slice(&boot.to_le_bytes());
     b.extend_from_slice(&n.to_le_bytes());
     b.extend_from_slice(&commit_ts.to_le_bytes());
     b.extend_from_slice(payload);
-    let crc = crc32c(0, &b[12..]);
+    let crc = crc32c(0, &b[12..]) ^ pad;
     b[8..12].copy_from_slice(&crc.to_le_bytes());
     b
+}
+
+/// `record` with this magic and with this pad over its CRC.
+pub fn marked(record: &[u8], (magic, pad): ([u8; 4], u32)) -> Vec<u8> {
+    let mut b = record.to_vec();
+    b[..4].copy_from_slice(&magic);
+    let crc = crc32c(0, &b[12..]) ^ pad;
+    b[8..12].copy_from_slice(&crc.to_le_bytes());
+    b
+}
+
+/// The `lsn` an assembled record carries and how far below it its stamp says the
+/// log was durable; `None` if it makes no claim (§12.2).
+pub fn stamp_of(record: &[u8]) -> (u64, Option<u64>) {
+    let stamp = u32::from_le_bytes([record[32], record[33], record[34], record[35]]);
+    let claim = (stamp != u32::MAX).then(|| u64::from(stamp));
+    (lsn_of(record), claim)
 }
 
 /// A `Commit` record value for the appender (the code under test's input,
@@ -236,12 +288,12 @@ pub fn snapshot<E: Env>(env: &E) -> Vec<(String, Vec<u8>)> {
 
 /// §12.2's sentence, written from the spec and never from A-6a's `place`:
 /// with `room = S − pos % S`, a record of `len` bytes stays at `pos` iff
-/// `len == room` or `len + 53 ≤ room`; otherwise a `SegmentEnd` goes at
+/// `len == room` or `len + 57 ≤ room`; otherwise a `SegmentEnd` goes at
 /// `pos` and the record at the next segment's first LSN. The result is
 /// (the `SegmentEnd`'s start, the record's LSN).
 pub fn oracle_place(pos: u64, len: u64) -> (Option<u64>, u64) {
     let room = S - pos % S;
-    if len == room || len + 53 <= room {
+    if len == room || len + 57 <= room {
         (None, pos)
     } else {
         (Some(pos), pos + room)
@@ -251,7 +303,7 @@ pub fn oracle_place(pos: u64, len: u64) -> (Option<u64>, u64) {
 /// One record of a plan: a `Commit` of `len` bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Plan {
-    /// The record's length in bytes, 58 to 256.
+    /// The record's length in bytes, 62 to 256.
     pub len: u64,
     /// The writing boot's id.
     pub boot: u32,
@@ -290,7 +342,7 @@ impl OracleRecord {
 /// The oracle stream (Work 12): the plan placed by [`oracle_place`] from
 /// `start`, `SegmentEnd`s included, in LSN order. It never calls the code
 /// under test, nor A-6a's `place`. A `Commit` of one `Ddl` of `n` bytes is
-/// `58 + n` long and a `SegmentEnd` 53 (A-6a's pinned bytes).
+/// `62 + n` long and a `SegmentEnd` 57 (§12.2).
 pub fn oracle_stream(start: u64, plan: &[Plan]) -> Vec<OracleRecord> {
     let mut out = Vec::new();
     let mut pos = start;
@@ -344,7 +396,7 @@ pub fn after(stream: &[OracleRecord], m: usize, start: u64) -> u64 {
 pub fn fixture_f() -> Vec<Plan> {
     const LENGTHS: [u64; 22] = [
         200, 200, 200, 200, 224, 100, 100, 100, 200, 216, 256, 200, 200, 167, 200, 200, 200, 200,
-        71, 100, 58, 58,
+        67, 100, 62, 62,
     ];
     LENGTHS
         .iter()
@@ -869,6 +921,16 @@ impl<E: Env> Env for HookEnv<E> {
         })
         .ok();
         v
+    }
+
+    fn secret(&self, buf: &mut [u8]) -> Result<(), EnvError> {
+        self.enter(Call {
+            op: "secret",
+            path: String::new(),
+            a: 0,
+            b: buf.len() as u64,
+        })?;
+        self.inner.secret(buf)
     }
 }
 

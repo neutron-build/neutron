@@ -14,7 +14,7 @@
 //!   header: a segment's first record starts at its first byte, and each
 //!   record's own `lsn` tells a recycled segment's old content from its new
 //!   (the walk's `lsn` check, §12.5).
-//! - **The size floor** (§12.1): `wal_seg_size` is at least 212, four record
+//! - **The size floor** (§12.1): `wal_seg_size` is at least 228, four record
 //!   headers, so the largest record, `wal_seg_size / 4`, holds a header.
 //!   Every public function here that takes a `seg_size` refuses a smaller
 //!   one, or one above `u32::MAX` (§2.1's field is a `u32`), before any I/O.
@@ -47,6 +47,7 @@
 //! (A-7e measures); the store's poison mark, to which A-7c wires an
 //! `Env` error (§9.2).
 
+use crate::key::WalKey;
 use crate::meta::Identity;
 use crate::store::StoreError;
 use crate::wal::record::SEGMENT_END_LEN;
@@ -56,9 +57,13 @@ use nucleus_env::{Env, EnvError, File, OpenMode};
 /// `wal-` and the page file's `creation_uuid` as 32 lowercase hexadecimal
 /// digits, so that no two creations share one (I-CREATE-WHOLE; mutant
 /// CREATE-TAKES-OVER). It comes from the page file's identity alone, never
-/// from a listing.
+/// from a listing, and has the file's `wal_key`, so whoever reaches a segment
+/// can tell its records (I-WAL-KEY).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct WalDir(DirName);
+pub struct WalDir {
+    name: DirName,
+    key: WalKey,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DirName {
@@ -68,19 +73,30 @@ enum DirName {
 }
 
 impl WalDir {
-    /// `wal`, for a test's WAL that belongs to no page file (`test-hooks`
-    /// only).
+    /// `wal`, for a test's WAL that belongs to no page file, with a key of its
+    /// own (`test-hooks` only).
     #[cfg(feature = "test-hooks")]
-    pub const PLAIN: WalDir = WalDir(DirName::Plain);
+    pub const PLAIN: WalDir = WalDir {
+        name: DirName::Plain,
+        key: WalKey::new(*b"a test's WAL key"),
+    };
 
     /// The WAL directory of the file that `identity` describes.
     pub fn of(identity: &Identity) -> WalDir {
-        WalDir(DirName::Of(identity.creation_uuid))
+        WalDir {
+            name: DirName::Of(identity.creation_uuid),
+            key: identity.wal_key,
+        }
+    }
+
+    /// The key of the file's records.
+    pub fn key(&self) -> &WalKey {
+        &self.key
     }
 
     /// The directory's path in the store's `Env`.
     pub fn path(&self) -> String {
-        match &self.0 {
+        match &self.name {
             DirName::Of(uuid) => format!("wal-{}", hex_id(uuid)),
             #[cfg(feature = "test-hooks")]
             DirName::Plain => "wal".into(),
@@ -105,7 +121,7 @@ const NAME_HEX_LEN: usize = 16;
 /// The segment name's suffix.
 const NAME_SUFFIX: &str = ".log";
 
-const _: () = assert!(MIN_WAL_SEG_SIZE == 212);
+const _: () = assert!(MIN_WAL_SEG_SIZE == 228);
 
 /// The `Invalid` error of this module, naming what was refused.
 fn invalid(what: impl std::fmt::Display) -> StoreError {

@@ -117,7 +117,7 @@ where
     ///
     /// `Invalid` for what [`Writer::new`] refuses: a `seg_size` that is no
     /// `wal_seg_size` (§12.1), a `durable_end` above the append position, and
-    /// an append position that leaves a tail shorter than 53 bytes (§12.2).
+    /// an append position that leaves a tail shorter than 57 bytes (§12.2).
     pub fn new(
         env: &'e E,
         dir: WalDir,

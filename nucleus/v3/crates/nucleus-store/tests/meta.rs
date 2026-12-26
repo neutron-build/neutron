@@ -8,7 +8,7 @@
 //! 6): page size 4096, `wal_seg_size` 64 MiB, `format_version` 1,
 //! `checksum_alg` 1, the own `creation_uuid` sixteen bytes of 0x11 and the
 //! foreign one sixteen bytes of 0x22. The offsets this file uses (the CRCs
-//! at 37 and 163, the `copy` byte at 12, the torn bytes 20 and 50) are its
+//! at 45 and 171, the key behind each, the `copy` byte at 12, the torn bytes 20 and 58) are its
 //! own, from the card's tables, and not read from the crate, so the golden
 //! vectors and the re-sealed cases pin the layout independently.
 
@@ -16,6 +16,7 @@ use std::collections::BTreeMap;
 
 use nucleus_store::StoreError;
 use nucleus_store::crc::crc32c;
+use nucleus_store::key::WalKey;
 use nucleus_store::meta::{
     BadField, CHECKSUM_CRC32C, DEFAULT_PAGE_SIZE, DEFAULT_WAL_SEG_SIZE, FORMAT_VERSION, Identity,
     META_LEN, META_MAGIC, Meta, MetaCopy, PAGE_SIZES, PAGE0_LEN, PAGE0_MAGIC, PAGE0_RECORD_LEN,
@@ -37,24 +38,25 @@ use proptest::sample::Index;
 const OWN_UUID: [u8; 16] = [0x11; 16];
 /// Another file's `creation_uuid`.
 const FOREIGN_UUID: [u8; 16] = [0x22; 16];
-/// Page 0's CRC field: after bytes 0..37 (§2.1, the card's table).
-const PAGE0_CRC_AT: usize = 37;
-/// The meta record's CRC field: after bytes 0..163 (§2.2, the card's table).
-const META_CRC_AT: usize = 163;
+/// The file's `wal_key`.
+const KEY: WalKey = WalKey::new(*b"@ABCDEFGHIJKLMNO");
+/// Page 0's CRC field: after bytes 0..45 (§2.1, the card's table).
+const PAGE0_CRC_AT: usize = 45;
+/// The meta record's CRC field: after bytes 0..171 (§2.2, the card's table).
+const META_CRC_AT: usize = 171;
 /// The meta record's `copy` byte.
 const COPY_AT: usize = 12;
 /// The byte flipped in a torn copy (inside `T`).
-const TORN_META_BYTE: usize = 50;
+const TORN_META_BYTE: usize = 58;
 /// The byte flipped in a torn page 0 (inside `wal_seg_size`).
 const TORN_PAGE0_BYTE: usize = 20;
 
 /// The golden page-0 record of the fixture identity (card A-2-0 Work 6,
 /// computed by the card's author with an independent bitwise CRC32C).
-const PAGE0_GOLDEN: &str =
-    "4e55434c4555530001000000001000000100000004111111111111111111111111111111114548abf4";
+const PAGE0_GOLDEN: &str = "4e55434c45555300010000000010000001000000041111111111111111111111111111111171caa72d9d0a44f8dfe28cac404142434445464748494a4b4c4d4e4f";
 
 /// The golden meta record of `V(10)`, primary copy (card A-2-0 Work 6).
-const META_GOLDEN: &str = "4e55434d455441000100000000001000000100000004111111111111111111111111111111110a00000000000000f203000000000000fe010000000000000a0000006e000000000000000a0000000a0000a001d2000000000000000a0000000a0000b007000000000000004a00000000000000001000000000000000000a0000000000cbff0900000000000a0000c0e8030a0000000000240400000000000005000000affb9a2f";
+const META_GOLDEN: &str = "4e55434d4554410001000000000010000001000000041111111111111111111111111111111171caa72d9d0a44f80a00000000000000f203000000000000fe010000000000000a0000006e000000000000000a0000000a0000a001d2000000000000000a0000000a0000b007000000000000004a00000000000000001000000000000000000a0000000000c7ff0900000000000a0000c0e8030a0000000000240400000000000005000000a2ec1542404142434445464748494a4b4c4d4e4f";
 
 /// The fixture identity with `uuid`.
 fn identity_with(uuid: [u8; 16]) -> Identity {
@@ -64,6 +66,8 @@ fn identity_with(uuid: [u8; 16]) -> Identity {
         checksum_alg: 1,
         wal_seg_size: 67_108_864,
         creation_uuid: uuid,
+        key_check: KEY.check(),
+        wal_key: KEY,
     }
 }
 
@@ -95,7 +99,7 @@ fn base(c: u64, boot: u32, t_bump: u64) -> Meta {
         next_lpid: 64 + c,
         slot_count: 4096,
         wal_start_lsn: 65536 * c,
-        wal_start_prev: 65536 * c - 53,
+        wal_start_prev: 65536 * c - 57,
         wal_start_prev_crc: 0xC000_0000 + c as u32,
         wal_ckpt_end: 65536 * c + 1000,
         ts_ckpt_hi: 1050 + c,
@@ -163,7 +167,7 @@ fn is_invalid<T>(r: &Result<T, StoreError>) -> bool {
 fn page0_codec() {
     assert_eq!(
         (PAGE0_MAGIC, PAGE0_LEN, PAGE0_RECORD_LEN),
-        (*b"NUCLEUS\0", 4096, 41)
+        (*b"NUCLEUS\0", 4096, 65)
     );
     assert_eq!(
         (
@@ -177,14 +181,14 @@ fn page0_codec() {
     let id = own();
     let block = encode_page0(&id);
     assert_eq!(decode_page0(&block).unwrap(), id);
-    // The golden vector: the record's 41 bytes, crc 0xF4AB4845; zeros after.
-    assert_eq!(hex(&block[..41]), PAGE0_GOLDEN);
-    assert_eq!(u32_at(&block, PAGE0_CRC_AT), 0xF4AB_4845);
-    assert!(block[41..].iter().all(|&b| b == 0));
+    // The golden vector: the record's 65 bytes, crc 0xAC8CE2DF; zeros after.
+    assert_eq!(hex(&block[..65]), PAGE0_GOLDEN);
+    assert_eq!(u32_at(&block, PAGE0_CRC_AT), 0xAC8C_E2DF);
+    assert!(block[65..].iter().all(|&b| b == 0));
     // The record alone decodes, and so does a block with any tail.
-    assert_eq!(decode_page0(&block[..41]).unwrap(), id);
+    assert_eq!(decode_page0(&block[..65]).unwrap(), id);
     let mut tailed = block.to_vec();
-    tailed[41..].fill(0xA5);
+    tailed[65..].fill(0xA5);
     assert_eq!(decode_page0(&tailed).unwrap(), id);
     // Every allowed page size round-trips.
     for ps in PAGE_SIZES {
@@ -199,7 +203,7 @@ fn page0_codec() {
         );
     }
     // A block shorter than the record.
-    for len in 0..41 {
+    for len in 0..65 {
         assert!(is_corrupt(&decode_page0(&block[..len])), "{len} bytes");
     }
     // A wrong magic, with the crc left and re-sealed: the magic refuses it.
@@ -213,8 +217,8 @@ fn page0_codec() {
         &v(10),
         MetaCopy::Primary
     ))));
-    // A flipped byte in each of the 41 positions.
-    for i in 0..41 {
+    // A flipped byte in each of the 65 positions: the key's 16 are under its check.
+    for i in 0..65 {
         let mut b = block;
         b[i] ^= 0xFF;
         assert!(is_corrupt(&decode_page0(&b)), "byte {i} flipped decodes");
@@ -258,11 +262,11 @@ fn page0_codec() {
         },
         // One below §2.2's floor (S-ZETA-F4).
         Identity {
-            wal_seg_size: 211,
+            wal_seg_size: 227,
             ..own()
         },
     ];
-    for wal_seg_size in [212, u32::MAX] {
+    for wal_seg_size in [228, u32::MAX] {
         let id = Identity {
             wal_seg_size,
             ..own()
@@ -280,27 +284,27 @@ fn page0_codec() {
 
 #[test]
 fn meta_codec() {
-    assert_eq!((META_MAGIC, META_LEN), (*b"NUCMETA\0", 167));
+    assert_eq!((META_MAGIC, META_LEN), (*b"NUCMETA\0", 191));
     let primary = encode_meta(&v(10), MetaCopy::Primary);
     assert_eq!(decode_meta(&primary).unwrap(), (v(10), MetaCopy::Primary));
-    // The golden vector, crc 0x2F9AFBAF.
+    // The golden vector, crc 0x4215ECA2.
     assert_eq!(hex(&primary), META_GOLDEN);
-    assert_eq!(u32_at(&primary, META_CRC_AT), 0x2F9A_FBAF);
-    // The replica copy: crc 0x416E891A, and it differs from the primary in
+    assert_eq!(u32_at(&primary, META_CRC_AT), 0x4215_ECA2);
+    // The replica copy: crc 0x000A8629, and it differs from the primary in
     // the copy byte and the crc only.
     let replica = encode_meta(&v(10), MetaCopy::Replica);
     assert_eq!(decode_meta(&replica).unwrap(), (v(10), MetaCopy::Replica));
-    assert_eq!(u32_at(&replica, META_CRC_AT), 0x416E_891A);
+    assert_eq!(u32_at(&replica, META_CRC_AT), 0x000A_8629);
     let differ: Vec<usize> = (0..META_LEN)
         .filter(|&i| primary[i] != replica[i])
         .collect();
-    assert_eq!(differ, [COPY_AT, 163, 164, 165, 166]);
+    assert_eq!(differ, [COPY_AT, 171, 172, 173, 174]);
     assert_eq!((primary[COPY_AT], replica[COPY_AT]), (0, 1));
     // Vn(10)'s primary copy.
     let newer = encode_meta(&vn(10), MetaCopy::Primary);
-    assert_eq!(u32_at(&newer, META_CRC_AT), 0xD91A_73C5);
+    assert_eq!(u32_at(&newer, META_CRC_AT), 0xB495_64C8);
     assert_eq!(decode_meta(&newer).unwrap(), (vn(10), MetaCopy::Primary));
-    // A 4096-byte block whose first 167 bytes are the record decodes the
+    // A 4096-byte block whose first 191 bytes are the record decodes the
     // same, whatever its tail holds.
     for tail in [0x00u8, 0xFF, 0x5A] {
         let mut b = vec![tail; 4096];
@@ -331,12 +335,12 @@ fn meta_codec() {
     assert!(Ref::NULL.is_null());
     assert!(Ref { slot: 0, ..r }.is_null());
     assert!(!r.is_null());
-    assert_eq!(primary[66..82], v(10).map_root.encode());
-    assert_eq!(primary[83..99], v(10).free_root.encode());
+    assert_eq!(primary[74..90], v(10).map_root.encode());
+    assert_eq!(primary[91..107], v(10).free_root.encode());
 }
 
 #[test]
-fn meta_every_byte_under_crc() {
+fn meta_every_byte_under_crc_or_check() {
     let rec = encode_meta(&v(10), MetaCopy::Primary);
     for i in 0..META_LEN {
         for bit in 0..8 {
@@ -344,7 +348,7 @@ fn meta_every_byte_under_crc() {
             b[i] ^= 1 << bit;
             assert!(
                 is_corrupt(&decode_meta(&b)),
-                "byte {i} with bit {bit} flipped decodes: the crc does not cover it"
+                "byte {i} with bit {bit} flipped decodes: neither the crc nor the key_check covers it"
             );
         }
     }
@@ -359,7 +363,7 @@ fn meta_malformed_fields() {
         reseal(&mut b, META_CRC_AT);
         assert!(is_corrupt(&decode_meta(&b)), "copy byte {copy} decodes");
         assert_eq!(intact_meta(&b).unwrap(), (v(10), copy));
-        let (field, value) = ("copy", u64::from(copy));
+        let (field, value) = ("copy", Some(u64::from(copy)));
         assert_eq!(check_meta(&v(10), copy), Err(BadField { field, value }));
     }
     // The magic, re-sealed with a correct crc so the magic check is what
@@ -490,21 +494,21 @@ fn meta_malformed_fields() {
         let wide = at(value);
         let bytes = encode_meta(&wide, MetaCopy::Primary);
         assert!(is_corrupt(&decode_meta(&bytes)), "ckpt_id {value} decodes");
-        let field = "ckpt_id";
+        let (field, value) = ("ckpt_id", Some(value));
         assert_eq!(check_meta(&wide, 0), Err(BadField { field, value }));
     }
     // Mutant GCW-DOMAIN-SKIP: `gc_w ≤ T` (§10.5).
     let floor = |gc_w: u64| Meta { gc_w, ..v(10) };
     let t = v(10).t;
     assert_eq!(check_meta(&floor(t), 0), Ok(()));
-    let (field, value) = ("gc_w", t + 1);
+    let (field, value) = ("gc_w", Some(t + 1));
     assert_eq!(check_meta(&floor(t + 1), 0), Err(BadField { field, value }));
 }
 
 /// Card A-2-0-F1: both sides of every domain edge of §2.2's list, but for
 /// those that hold one value (`meta_malformed_fields`): the last value inside
 /// decodes, the first outside is refused by name. The three null roots are
-/// S-CHI's, the floor of 212 S-ZETA-F4's, the two ranges §14 step 1's.
+/// S-CHI's, the floor of 228 S-ZETA-F4's and S-OMEGA's, the two ranges §14 step 1's.
 #[test]
 fn meta_domain_edges() {
     type Set = fn(&mut Meta);
@@ -512,9 +516,9 @@ fn meta_domain_edges() {
     let edges: [(&str, u64, Set, Set); 9] = [
         (
             "wal_seg_size",
-            211,
-            |m| m.identity.wal_seg_size = 212,
-            |m| m.identity.wal_seg_size = 211,
+            227,
+            |m| m.identity.wal_seg_size = 228,
+            |m| m.identity.wal_seg_size = 227,
         ),
         ("map_level", 0, |m| m.map_level = 1, |m| m.map_level = 0),
         (
@@ -570,6 +574,7 @@ fn meta_domain_edges() {
             assert_eq!(intact_meta(&b).unwrap(), (bad.clone(), copy as u8));
         }
         let found = check_identity(&bad.identity).and_then(|()| check_meta(&bad, 0));
+        let value = Some(value);
         assert_eq!(found, Err(BadField { field, value }));
     }
 }
@@ -732,9 +737,9 @@ enum Sym {
     X,
     /// `V(c − 2)`: a valid stale copy.
     S,
-    /// `V(c)`'s bytes with byte 50 flipped: torn, the crc fails.
+    /// `V(c)`'s bytes with byte 58 flipped: torn, the crc fails.
     T,
-    /// 167 zero bytes.
+    /// 191 zero bytes.
     Z,
     /// An unreadable place.
     U,
@@ -1322,7 +1327,7 @@ fn t_meta_copies() {
             place: Place::Replica(1),
             bad: BadField {
                 field: "page_size",
-                value: 8192
+                value: Some(8192)
             },
         }),
         "part 4 (b): the file's uuid with another page size"
@@ -1340,7 +1345,7 @@ fn t_meta_copies() {
             place: Place::Slot(2),
             bad: BadField {
                 field: "wal_seg_size",
-                value: 32 << 20
+                value: Some(32 << 20)
             },
         }),
         "part 4 (b): the file's uuid with another wal_seg_size"
@@ -1518,7 +1523,7 @@ fn t_meta_copies() {
         );
         let bad = BadField {
             field: "ckpt_id",
-            value: past,
+            value: Some(past),
         };
         let place = Place::Slot(2);
         let refused = OpenDecision::Corrupt(OpenCorrupt::Refused { place, bad });
@@ -1535,8 +1540,8 @@ fn t_meta_copies() {
         ("page_size", 8192, |m| m.identity.page_size = 8192),
         ("page_size", 12_288, |m| m.identity.page_size = 12_288),
         ("checksum_alg", 2, |m| m.identity.checksum_alg = 2),
-        ("wal_seg_size", 212, |m| m.identity.wal_seg_size = 212),
-        ("wal_seg_size", 211, |m| m.identity.wal_seg_size = 211),
+        ("wal_seg_size", 228, |m| m.identity.wal_seg_size = 228),
+        ("wal_seg_size", 227, |m| m.identity.wal_seg_size = 227),
         ("map_level", 0, |m| m.map_level = 0),
         ("map_root", 0, |m| m.map_root = Ref::NULL),
         ("free_root", 0, |m| m.free_root = Ref::NULL),
@@ -1565,7 +1570,7 @@ fn t_meta_copies() {
                 let [p0, r0, p1, r1] = &m;
                 let bad = BadField {
                     field,
-                    value: *value,
+                    value: Some(*value),
                 };
                 let refused = OpenDecision::Corrupt(OpenCorrupt::Refused { place, bad });
                 let what = format!("{field} {value} at {place:?}, meta {c}");
@@ -1598,13 +1603,16 @@ fn t_meta_copies() {
         ("page_size", 12_288, |id| id.page_size = 12_288),
         ("checksum_alg", 0, |id| id.checksum_alg = 0),
         ("wal_seg_size", 0, |id| id.wal_seg_size = 0),
-        ("wal_seg_size", 211, |id| id.wal_seg_size = 211),
+        ("wal_seg_size", 227, |id| id.wal_seg_size = 227),
     ];
     for (field, value, set) in shared {
         let (m10, m9) = (with_static(10, set), with_static(9, set));
         let mut id = own();
         set(&mut id);
-        let bad = BadField { field, value };
+        let bad = BadField {
+            field,
+            value: Some(value),
+        };
         // With page 0 torn; with page 0 the same; and it alone.
         let own_page0 = encode_page0(&id);
         for (page0, a, b, place) in [
@@ -1725,7 +1733,7 @@ fn fuzz_meta(data: &[u8]) -> Result<(), String> {
 }
 
 /// The open rule: a flags byte (bit `i` set: block `i` is unreadable) and
-/// five 167-byte blocks, zero-padded, in the order page 0, parity 0's
+/// five 191-byte blocks, zero-padded, in the order page 0, parity 0's
 /// replica, parity 1's replica, slot 1, slot 2; `slots` from
 /// `locate_page_size`. On `Open`: a previous meta is `newest − 1`, the
 /// newest is held in a place of its own parity, and the identity is the
@@ -1843,7 +1851,7 @@ fn meta_corpus() -> Vec<Vec<u8>> {
         .collect()
 }
 
-/// The first 167 bytes of `rec`, zero-padded.
+/// The first 191 bytes of `rec`, zero-padded.
 fn padded(rec: &[u8]) -> Vec<u8> {
     let mut out = vec![0u8; META_LEN];
     for (d, s) in out.iter_mut().zip(rec) {

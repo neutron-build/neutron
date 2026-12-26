@@ -17,8 +17,10 @@
 //! - **Cut anywhere, the next walk ends at the same place.** Some of the zeros
 //!   alone could complete the record at the valid end: one that a crash tore
 //!   over old bytes, where it had zeros of its own. So its magic goes first,
-//!   with a sync of its own, unless the walk stopped at the magic: no mix of
-//!   zeros and a wrong magic is a right one (mutant TRUNC-MAGIC-LATE).
+//!   with a sync of its own, whatever the walk stopped at: a magic belongs to the
+//!   record's `lsn` field (§12.2), so a torn `lsn` makes a right magic look wrong,
+//!   and the zeros could mend it. No magic has a zero byte, so one that is zeroed,
+//!   in part or whole, is none (mutants TRUNC-MAGIC-LATE, TRUNC-MAGIC-TRUSTED).
 //!
 //! The fence (§14 step 1) comes first: [`Whole::truncate`] asks for the
 //! [`Fenced`] that only it gives out (A-7d-B2R-F1). The retire write after a
@@ -32,8 +34,7 @@ use crate::meta::boot_id_older;
 use crate::store::StoreError;
 use crate::wal::append::Resume;
 use crate::wal::segment::{WalDir, list_segments, segment_first, segment_path};
-use crate::wal::walk::StopReason;
-use crate::wal::{RECORD_MAGIC, SEGMENT_END_LEN};
+use crate::wal::{RECORD_MAGIC_LEN, SEGMENT_END_LEN};
 
 /// Zeros, written a piece at a time.
 static ZEROS: [u8; 1 << 16] = [0; 1 << 16];
@@ -110,10 +111,8 @@ impl Whole<'_> {
         if at > 0 || segment == start_segment {
             let file = env.open(&segment_path(dir, segment), OpenMode::ReadWrite)?;
             let len = file.len()?;
-            if self.stop != StopReason::Magic {
-                zero(&file, at, len.min(at + RECORD_MAGIC.len() as u64))?;
-                file.sync_data()?;
-            }
+            zero(&file, at, len.min(at + RECORD_MAGIC_LEN as u64))?;
+            file.sync_data()?;
             zero(&file, at, len)?;
             file.sync_data()?;
         }

@@ -373,14 +373,14 @@ fn a_refused_open_changes_nothing() {
             "page 0 is intact, but its format_version is 0",
         ),
         (
-            "segments of 211 bytes",
+            "segments of 227 bytes",
             vec![],
             with(
-                everywhere(&|m| m.identity.wal_seg_size = 211),
-                forged_page0(&|i| i.wal_seg_size = 211),
+                everywhere(&|m| m.identity.wal_seg_size = 227),
+                forged_page0(&|i| i.wal_seg_size = 227),
             ),
             both("XX001"),
-            "wal_seg_size is 211",
+            "wal_seg_size is 227",
         ),
         (
             "map_level 0",

@@ -2,8 +2,8 @@
 //! (PLAN-v3 §3.2; card A-1a Work 5).
 //!
 //! Invariants owned, on the real filesystem: **E-OPEN**, **E-IO**,
-//! **E-DURABLE**, **E-NAMESPACE**, **E-LOCK**, **E-HANDLE**, **E-KIND**
-//! and **E-CLOCK/RAND** as stated in the crate root. S-STORE §2 routes
+//! **E-DURABLE**, **E-NAMESPACE**, **E-LOCK**, **E-HANDLE**, **E-KIND**,
+//! **E-CLOCK/RAND** and **E-SECRET** as stated in the crate root. S-STORE §2 routes
 //! every store I/O here; §12.5's writer rule (the segment `sync_all`
 //! and its `wal/` directory entry synced) rests on [`StdEnv::sync_dir`]
 //! and [`crate::File::sync_all`]; §14.1's "No writer" rests on the
@@ -29,8 +29,8 @@ use crate::{Env, File, OpenMode};
 use std::collections::hash_map::RandomState;
 use std::fs::{File as StdFsFile, OpenOptions, TryLockError};
 use std::hash::{BuildHasher, Hasher};
-use std::io::ErrorKind;
-use std::os::unix::fs::FileExt;
+use std::io::{ErrorKind, Read};
+use std::os::unix::fs::{FileExt, FileTypeExt};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
@@ -341,6 +341,38 @@ impl Env for StdEnv {
             .fetch_add(SPLITMIX64_GAMMA, Ordering::Relaxed)
             .wrapping_add(SPLITMIX64_GAMMA);
         splitmix64_output(state)
+    }
+
+    fn secret(&self, buf: &mut [u8]) -> Result<(), EnvError> {
+        // `/dev/random` gives its first byte only once the system's generator
+        // is seeded; `/dev/urandom` alone would answer before that.
+        read_generator("/dev/random", &mut [0])?;
+        read_generator("/dev/urandom", buf)
+    }
+}
+
+/// Fills `buf` from the system's generator at `path` (E-SECRET). A plain file
+/// that stands in its place, in a root directory made by hand say, is no
+/// generator.
+fn read_generator(path: &'static str, buf: &mut [u8]) -> Result<(), EnvError> {
+    let failed = |kind, detail| EnvError::Io {
+        op: "secret",
+        path: path.to_string(),
+        kind,
+        detail,
+    };
+    let mut read = || {
+        let mut file = StdFsFile::open(path)?;
+        let is_device = file.metadata()?.file_type().is_char_device();
+        if is_device {
+            file.read_exact(buf)?;
+        }
+        Ok(is_device)
+    };
+    match read() {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(failed(ErrorKind::InvalidInput, "not a device".into())),
+        Err(e) => Err(failed(std::io::Error::kind(&e), e.to_string())),
     }
 }
 

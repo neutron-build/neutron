@@ -216,8 +216,6 @@ pub struct Pass1 {
 pub struct Whole<'a> {
     /// The facts.
     pub(super) facts: &'a Pass1,
-    /// The check that ended the walk.
-    pub(super) stop: StopReason,
 }
 
 impl Pass1 {
@@ -260,8 +258,8 @@ impl Pass1 {
     /// valid end that leaves a tail in which no record fits.
     pub fn whole(&self) -> Result<Whole<'_>, StoreError> {
         match (self.causes.first(), self.stop) {
-            (None, Some(stop)) => {
-                let whole = Whole { facts: self, stop };
+            (None, Some(_)) => {
+                let whole = Whole { facts: self };
                 whole.check_tail()?;
                 Ok(whole)
             }

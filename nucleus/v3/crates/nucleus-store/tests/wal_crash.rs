@@ -482,7 +482,7 @@ fn sweep_rounds(
 fn t_wal_chain_crash() {
     let plan = fixture_f();
     let oracle = seen_stream(&oracle_stream(0, &plan));
-    assert_eq!(oracle.len(), 25, "the stream ends at 4212 with 25 records");
+    assert_eq!(oracle.len(), 25, "the stream ends at 4220 with 25 records");
     let life = append_life(CREATING, 1, &plan, &[5, 11, 15, 22]);
     let mut setup = |sim: &mut Sim| create_life(sim);
     let mut rounds = 0usize;
@@ -500,7 +500,7 @@ fn t_wal_chain_crash() {
             }
             if k == 0 {
                 assert_eq!(m, 25, "{what}: every no-crash round accepts all 25");
-                assert_eq!(round.progress.reports.last(), Some(&4212));
+                assert_eq!(round.progress.reports.last(), Some(&4220));
             }
             // Non-vacuity: some P0 round loses a record that was written
             // and not reported.
@@ -578,13 +578,16 @@ fn batches_life(
 }
 
 /// Whether a whole record of `list` lies on the device: read there, with its
-/// own `lsn` and a `crc` that holds.
+/// own `lsn`, the marks of that place and a `crc` that holds.
 fn whole_on_disk(sim: &Sim, r: &Seen) -> bool {
     let Some(id) = sim.file_id(&seg_name(seg_of(r.lsn))).ok().flatten() else {
         return false;
     };
     let bytes = sim.disk().durable_read(id, r.lsn % S, u64::from(r.len));
-    lsn_of(&bytes) == r.lsn && crc_of(&bytes) == crc32c(0, &bytes[12..])
+    let (magic, pad) = marks(&KEY, r.lsn);
+    bytes[..4] == magic
+        && lsn_of(&bytes) == r.lsn
+        && crc_of(&bytes) == crc32c(0, &bytes[12..]) ^ pad
 }
 
 /// Batches in flight, written and synced out of order, under power cuts
@@ -600,7 +603,7 @@ fn whole_on_disk(sim: &Sim, r: &Seen) -> bool {
 fn t_wal_chain_crash_batches() {
     let plan = fixture_f();
     let oracle = seen_stream(&oracle_stream(0, &plan));
-    assert_eq!(oracle.len(), 25, "the stream ends at 4212 with 25 records");
+    assert_eq!(oracle.len(), 25, "the stream ends at 4220 with 25 records");
     let ends: Vec<u64> = oracle
         .iter()
         .filter(|r| r.kind == RecordKind::Commit)
@@ -663,7 +666,7 @@ fn t_wal_chain_crash_batches() {
                 if k == 0 {
                     assert_eq!(m, 25, "{what}: the whole stream");
                     assert_eq!(made, &reports, "{what}: two syncs a group, in this order");
-                    assert_eq!(made.last(), Some(&4212));
+                    assert_eq!(made.last(), Some(&4220));
                 }
                 // The walk stopped where record `m` would be: the hole.
                 let mut behind = oracle.iter().skip(m + 1);
@@ -856,7 +859,7 @@ fn t_seg_ack_durable() {
 /// 1024, and syncs once; at every crash point in P0, P1 and P2, whenever
 /// the report was recorded the valid end is at least 1324. (b) Without a
 /// crash, a P0 cut: the walk accepts all 25 records, stops on the zeros at
-/// 4212, and in every segment it leaves the last record it accepted is a
+/// 4220, and in every segment it leaves the last record it accepted is a
 /// `SegmentEnd` or ends exactly at the segment's end.
 #[test]
 fn t_wal_exact_segment_end() {
@@ -899,14 +902,14 @@ fn t_wal_exact_segment_end() {
             &life,
             &start0(),
         );
-        assert_eq!(round.progress.reports.last(), Some(&4212));
+        assert_eq!(round.progress.reports.last(), Some(&4220));
         let m = check_prefix(&round.walk, &round.seen, &oracle, 0, "(b)");
         assert_eq!(m, 25);
         let walk = round.walk.as_ref().expect("the walk returns");
         assert_eq!(
             walk.end,
             WalkEnd::Stop {
-                valid_end: 4212,
+                valid_end: 4220,
                 segment: 4096,
                 reason: StopReason::Magic
             }
@@ -929,7 +932,7 @@ fn t_wal_exact_segment_end() {
                 );
             } else {
                 assert!(
-                    room == 0 || room >= 53,
+                    room == 0 || room >= 57,
                     "the tail of segment {seg} is {room} bytes"
                 );
             }
@@ -1027,9 +1030,9 @@ fn t_wal_start() {
     }
     let appended = fixture_appended();
     assert_eq!(appended.len(), 22);
-    // The `SegmentEnd` before record 21, at 4043: F's last.
+    // The `SegmentEnd` before record 21, at 4039: F's last.
     let (last_end_lsn, last_end_crc) = appended[20].segment_end.expect("record 21 hopped");
-    assert_eq!(last_end_lsn, 4043);
+    assert_eq!(last_end_lsn, 4039);
     // (b) The recycling order.
     let plan = fixture_f();
     let oracle = seen_stream(&oracle_stream(0, &plan));
@@ -1049,7 +1052,7 @@ fn t_wal_start() {
         create_life(sim);
         let hist = boot_and_check(sim, None, None, CREATING, 1, &plan, &[22]);
         assert_eq!(hist.appended, appended);
-        assert_eq!(hist.reports.last(), Some(&4212));
+        assert_eq!(hist.reports.last(), Some(&4220));
         // The four old segments' bytes, as the setup left them.
         let mut bytes = Vec::new();
         for first in old {
@@ -1064,7 +1067,7 @@ fn t_wal_start() {
         *recorded.lock().unwrap() = bytes;
     };
     let life = |env: &SimEnv, _: &Arc<Mutex<Progress>>| {
-        let pairs = recycle_below(env, WalDir::PLAIN, S, 4096, 4212).map_err(to_env_error)?;
+        let pairs = recycle_below(env, WalDir::PLAIN, S, 4096, 4220).map_err(to_env_error)?;
         assert_eq!(
             pairs,
             vec![(0, 5120), (1024, 6144), (2048, 7168), (3072, 8192)]
@@ -1210,7 +1213,7 @@ fn t_wal_start() {
         for seg in [0u64, 1024, 2048, 3072, 4096] {
             zeros(&env, seg);
         }
-        let first = recycle_below(&env, WalDir::PLAIN, S, 4096, 4212).expect("the first run");
+        let first = recycle_below(&env, WalDir::PLAIN, S, 4096, 4220).expect("the first run");
         assert_eq!(
             first,
             vec![(0, 5120), (1024, 6144), (2048, 7168), (3072, 8192)]
@@ -1326,9 +1329,9 @@ fn sync_points(n: usize) -> Vec<usize> {
 }
 
 const P2_LENS: [u64; 16] = [
-    150, 256, 58, 200, 120, 256, 90, 180, 230, 61, 256, 140, 77, 210, 199, 64,
+    150, 256, 62, 200, 120, 256, 90, 180, 230, 65, 256, 140, 77, 210, 199, 64,
 ];
-const P3_LENS: [u64; 10] = [256, 100, 256, 100, 58, 58, 230, 170, 256, 123];
+const P3_LENS: [u64; 10] = [256, 100, 256, 100, 62, 62, 230, 170, 256, 123];
 
 /// The four sweep modes of boots 1 and 2.
 const FOUR: [Mode; 4] = [P0, P1, P2, C];
@@ -1389,7 +1392,7 @@ fn wal_model() {
             }
             if k == 0 {
                 assert_eq!(m, 25, "{what}");
-                assert_eq!(round.progress.reports.last(), Some(&4212));
+                assert_eq!(round.progress.reports.last(), Some(&4220));
             }
             if mode.name == "P0" && m < round.progress.appended.len() {
                 lost_unreported += 1;
@@ -1400,7 +1403,7 @@ fn wal_model() {
     }
     // The card's two derived crash points: "⌊Y1 / 2⌋" and "Y1 − 1, the
     // first `sync_data` of its final sync, which leaves the `SegmentEnd` at
-    // 4043 in segment 3072 and records 21–22 in segment 4096 unsynced".
+    // 4039 in segment 3072 and records 21–22 in segment 4096 unsynced".
     let half1 = y1 / 2;
     let last1 = y1 - 1;
 
@@ -1454,11 +1457,11 @@ fn wal_model() {
             let h = boot_and_check(sim, Some(mode1), *crash1, CREATING, 1, &plan1, &sync1);
             // What each crash point means, from the reports it left.
             match *crash1 {
-                None => assert_eq!(h.reports.last(), Some(&4212)),
+                None => assert_eq!(h.reports.last(), Some(&4220)),
                 Some(k) if k == half1 => assert_eq!(h.reports, vec![800, 1324], "⌊Y1 / 2⌋"),
                 Some(k) if k == last1 => {
                     assert_eq!(h.reports.len(), 5, "Y1 − 1: before the final sync");
-                    assert_eq!(h.reports.last(), Some(&4043));
+                    assert_eq!(h.reports.last(), Some(&4039));
                 }
                 Some(_) => unreachable!("a crash point of the six histories"),
             }
