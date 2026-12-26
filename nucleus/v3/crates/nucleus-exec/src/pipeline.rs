@@ -76,12 +76,17 @@ pub trait Operator: std::fmt::Debug + Send {
     /// Before the first row of a run (D6), with this run's parameters: evaluate what PG 17
     /// evaluates before it asks for a row (LIMIT's and OFFSET's counts, a filter that reads no
     /// column, a window frame's offset), and pull the other side of a join where the plan has
-    /// PG 17 read that first. **Not a sub-select**, though it be one value for the whole run or
-    /// a table made once: that is evaluated when the first row comes to where it stands, and
-    /// never when none does, so an error in it shows then or not at all. A join that PG 17 has ask for a row of its input first
-    /// pulls it at the first `push` instead, so that the error of that row comes first and none
-    /// of the other side's comes when there is no row. Which it is, the plan says, as 17.11
-    /// does it:
+    /// PG 17 read that first.
+    ///
+    /// **A sub-select goes with the expression that it stands in.** In one of those it is
+    /// evaluated here, when the evaluation comes to it, and its error comes though there is no
+    /// row. Anywhere else (a filter that reads a column, an output, a sort key, HAVING) it
+    /// waits for the first row that comes to it, though it be one value for the whole run or a
+    /// table made once, and when none does, its error never shows.
+    ///
+    /// A join that PG 17 has ask for a row of its input first pulls the other side at the first
+    /// `push` instead, so that the error of that row comes first and none of the other side's
+    /// comes when there is no row. Which it is, the plan says, as 17.11 does it:
     ///
     /// - a hash join that keeps the unmatched rows of the other side (RIGHT, FULL, RIGHT ANTI)
     ///   reads that side here, whatever the costs;

@@ -1,14 +1,17 @@
 //! The proof of an operator ([`Proof`]): it lets pass a join, a sort and a sub-plan that are
-//! right, and notices each thing that an author can forget.
+//! right, and a projection whose kernel makes a vector, and notices each thing that an author can forget.
 #![allow(clippy::unwrap_used, clippy::panic, missing_docs)]
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
+use nucleus_exec::eval::Evaluator;
+use nucleus_exec::functions::{Call, Function, Stop};
 use nucleus_exec::memory::{Account, Capped, List};
 use nucleus_exec::pipeline::{Given, Operator, Pipeline, Start};
+use nucleus_exec::program::{Builder, Program};
 use nucleus_exec::scan::{Source, Storage};
-use nucleus_exec::{Batch, Context, ExecError, Kind, Vector};
+use nucleus_exec::{Batch, Context, ExecError, Kind, Type, Vector};
 use nucleus_exec_testkit::proof::{Below, Parameters, Proof};
 use nucleus_exec_testkit::table::{Checked, Disguised, MemStorage, Run, Table};
 use nucleus_exec_testkit::values::Value::{self, Int, Null, Text};
@@ -26,14 +29,18 @@ enum Slip {
     LosesABatch,
     KeepsMatched,
     KeepsTheTable,
+    KeepsTheTableOnError,
     StartsAllTheSame,
     ErrorIsTheEnd,
+    TellsAnotherError,
     AsksForEver,
     // Of the sort.
     LeaksWhenRefused,
     LeaksWhenCanceled,
     LeaksWhenBroken,
     ResetCharges,
+    LeaksOnce,
+    OtherRowsThenRefused,
     OtherOrderWhenShort,
     TwiceWhenShort,
     KeepsRowsWhenCanceled,
@@ -142,6 +149,8 @@ struct Join {
     side: Side,
     matched: List<bool>,
     built: Option<Option<i32>>,
+    /// The run before ended with an error.
+    failed: bool,
     /// The batch in hand; none when the rows of the other side come that had no match.
     hand: Option<Batch>,
     /// The next row, and the next match of it.
@@ -155,7 +164,8 @@ impl Join {
     fn build(&mut self, cx: &Context) -> Result<(), ExecError> {
         let slip = self.side.slip;
         let for_this = key(&cx.parameters[1], 0);
-        if self.built == Some(for_this) || (self.built.is_some() && slip == KeepsTheTable) {
+        let keeps = slip == KeepsTheTable || (slip == KeepsTheTableOnError && self.failed);
+        if self.built == Some(for_this) || (self.built.is_some() && keeps) {
             return Ok(());
         }
         if self.built.take().is_some() {
@@ -165,6 +175,9 @@ impl Join {
             match self.other.next(cx) {
                 Ok(Some(batch)) => self.side.add(&batch)?,
                 Err(ExecError::Data(_)) if slip == ErrorIsTheEnd => break,
+                Err(ExecError::Data(_)) if slip == TellsAnotherError => {
+                    return Err(ExecError::Internal("no other side"));
+                }
                 end => break end.map(|_| ())?,
             }
         }
@@ -208,6 +221,7 @@ impl Join {
     }
 
     fn give(&mut self, cx: &Context) -> Result<Given, ExecError> {
+        self.failed = true;
         let (batch, theirs, next) = fewer(cx, cx.batch_rows, |most| {
             let ((mine, theirs), next) = self.pairs(most);
             let mut all = List::new(&cx.account);
@@ -217,6 +231,7 @@ impl Join {
             columns([&self.side.keys, &self.side.texts], &theirs, &mut all, cx)?;
             Ok((Batch::new(mine.len(), all)?, theirs, next))
         })?;
+        self.failed = false;
         for row in theirs.into_iter().flatten() {
             self.matched[row] = true;
         }
@@ -344,7 +359,17 @@ impl Operator for Sort {
     fn finish(&mut self, cx: &Context) -> Result<Given, ExecError> {
         let sorted = self.sort();
         if ![OtherOrderWhenShort, TwiceWhenShort].contains(&self.side.slip) {
-            sorted?;
+            match sorted {
+                Err(error) if self.side.slip == OtherRowsThenRefused => {
+                    let given = self.give(cx)?;
+                    return Ok(Given {
+                        more: false,
+                        fault: Some(error),
+                        ..given
+                    });
+                }
+                sorted => sorted?,
+            }
         }
         self.give(cx)
     }
@@ -449,6 +474,35 @@ impl Operator for Exists {
     }
 }
 
+/// The own side's texts, by a program.
+#[derive(Debug)]
+struct Project(Program, Evaluator);
+
+impl Operator for Project {
+    fn push(&mut self, cx: &Context, batch: &Batch) -> Result<Given, ExecError> {
+        let done = self.1.run(&self.0, batch, cx)?;
+        Ok(Given {
+            batch: Some(Batch::new(batch.len(), done.columns)?.select(done.rows)?),
+            fault: done.fault.map(|fault| fault.error),
+            ..Given::default()
+        })
+    }
+
+    fn reset(&mut self) {}
+}
+
+/// A right kernel with a vector of its own, as one over an array's elements has.
+fn by_a_vector(call: &mut Call<'_>) -> Result<(), Stop> {
+    let mut mine = Vector::new(Kind::Bytes, call.out.len(), &call.cx.account)?;
+    for row in call.rows.iter().map(|row| usize::from(*row)) {
+        mine.copy(row, &call.args[0], row)?;
+        call.out.copy(row, &mine, row)?;
+    }
+    Ok(())
+}
+
+static BY_A_VECTOR: Function = Function::strict(46, "by_a_vector", 1, by_a_vector);
+
 const OWN: &[(Value, &str)] = &[
     (Int(1), "a"),
     (Int(2), "b"),
@@ -498,13 +552,20 @@ fn own(cx: &Context) -> Arc<dyn Account> {
 fn join(at_start: bool, slip: Slip) -> impl Fn(&Context) -> Pipeline {
     move |cx| {
         let own = own(cx);
-        let other = Disguised(Box::new(below(OTHER, 1, cx)));
+        let other: Box<dyn Source> = Box::new(below(OTHER, 1, cx));
+        // What is pulled looks at its batches itself, or a filter's `Checked` does: not both.
+        let (other, filter) = if at_start {
+            (Disguised::of(other), vec![])
+        } else {
+            (other, vec![Checked::of(Box::new(Below(1)))])
+        };
         let join = Join {
-            other: Pipeline::new(Box::new(other), vec![]),
+            other: Pipeline::new(other, filter),
             at_start,
             side: Side::new(&own, slip),
             matched: List::new(&own),
             built: None,
+            failed: false,
             hand: None,
             at: (0, 0),
         };
@@ -515,6 +576,9 @@ fn join(at_start: bool, slip: Slip) -> impl Fn(&Context) -> Pipeline {
 fn sort(slip: Slip) -> impl Fn(&Context) -> Pipeline {
     move |cx| {
         let own = own(cx);
+        if slip == LeaksOnce {
+            std::mem::forget(Vector::new(Kind::Int8, 9, &own));
+        }
         let sort = Sort {
             side: Side::new(&own, slip),
             order: List::new(&own),
@@ -545,6 +609,15 @@ fn exists(slip: Slip) -> impl Fn(&Context) -> Pipeline {
     move |cx| over(Box::new(Exists(below(OTHER, 0, cx), slip)), cx)
 }
 
+fn project(cx: &Context) -> Pipeline {
+    let mut program = Builder::new(&cx.account);
+    program.column(1);
+    program.call(&BY_A_VECTOR, &[Type::of(25)], Type::of(25));
+    program.output();
+    let program = program.finish().unwrap();
+    over(Box::new(Project(program, Evaluator::new())), cx)
+}
+
 fn run(rows: &[&str]) -> Run {
     (rows.iter().map(|row| (*row).to_owned()).collect(), None)
 }
@@ -571,6 +644,8 @@ fn operators_that_are_right_pass() {
     assert_eq!(answers[0], run(&["1|a", "2|b", "9|", "3|NULL"]));
     let answers = Proof::of(&exists(Nothing), RUNS).run();
     assert_eq!(answers[0], run(&["9|", "3|NULL"]));
+    let answers = Proof::of(&project, RUNS).run();
+    assert_eq!(answers[0], run(&["a", "b", "c", "", "NULL"]));
 }
 
 /// What the proof says of a plan that is wrong.
@@ -598,13 +673,23 @@ fn each_thing_that_is_forgotten_is_noticed() {
         (LosesABatch, "at charge"),
         (KeepsMatched, "after another run"),
         (KeepsTheTable, "after another run"),
+        (KeepsTheTableOnError, "after Refuse(1) at charge"),
         (ErrorIsTheEnd, "Error at charge"),
+        (TellsAnotherError, "Error at charge"),
+        // Held while it pulls the next, over a filter.
+        (KeepsTheBatch, "or its puller does"),
         (AsksForEver, "asks for ever"),
         (ReadsUnselected, "not"),
         (ReadsConstantByRow, "no such cell"),
     ] {
         wrong(&join(false, slip), slip, words);
     }
+    // The same over a source.
+    wrong(
+        &join(true, KeepsTheBatch),
+        KeepsTheBatch,
+        "or its puller does",
+    );
     wrong(&join(true, StartsAllTheSame), StartsAllTheSame, "at charge");
     for (slip, words) in [
         (TakesOneColumnBack, "Refuse(2) at charge"),
@@ -613,6 +698,8 @@ fn each_thing_that_is_forgotten_is_noticed() {
         (LeaksWhenCanceled, "holds more after Some(Cancel"),
         (LeaksWhenBroken, "holds more after Some(Error"),
         (ResetCharges, "a reset that charges"),
+        (LeaksOnce, "charged after the plan is gone"),
+        (OtherRowsThenRefused, "Refuse("),
         (OtherOrderWhenShort, "Refuse("),
         (KeepsRowsWhenCanceled, "after Cancel at charge"),
     ] {

@@ -184,6 +184,25 @@ impl Operator for Limit {
     }
 }
 
+/// The columns of the batch that was made last for an operator.
+#[derive(Debug, Default)]
+struct Lent(Vec<Weak<Vector>>);
+
+impl Lent {
+    fn lend(&mut self, batch: &Batch) {
+        self.0 = batch.columns().iter().map(Arc::downgrade).collect();
+    }
+
+    /// The batch before is gone: the operator has none in hand, and what it gave on is through.
+    fn gone(&mut self) {
+        let kept = self.0.drain(..).any(|column| column.strong_count() > 0);
+        assert!(
+            !kept,
+            "keeps a batch, or its puller does as it asks for the next"
+        );
+    }
+}
+
 /// An operator that is looked at when it says that it has had enough. One that then keeps rows
 /// for [`Operator::finish`] loses them, at every batch size alike and without an error; so it
 /// is asked for its end here all the same, and the test fails when it gives something there.
@@ -192,13 +211,14 @@ impl Operator for Limit {
 /// It gives the operator a copy of each batch in a shape that an author may not think of
 /// ([`Disguised`]), which has to be gone when the operator is called for the next: one that
 /// keeps it pays for its rows from the statement's account and never spills (docs of
-/// `nucleus_exec::memory`, "Who pays"). Every operator's own tests run it in this, by
-/// [`crate::proof::Proof`].
+/// `nucleus_exec::memory`, "Who pays"). A filter gives those columns on, so whoever pulls from
+/// one has to drop its batch too before it asks for the next. Every operator's own tests run it
+/// in this, by [`crate::proof::Proof`].
 #[derive(Debug)]
 pub struct Checked {
     operator: Box<dyn Operator>,
     enough: bool,
-    given: Vec<Weak<Vector>>,
+    given: Lent,
 }
 
 impl Checked {
@@ -207,14 +227,8 @@ impl Checked {
         Box::new(Checked {
             operator,
             enough: false,
-            given: Vec::new(),
+            given: Lent::default(),
         })
-    }
-
-    /// The batch before is gone: the operator has none in hand, and what it gave on is through.
-    fn gone(&mut self) {
-        let kept = self.given.drain(..).any(|column| column.strong_count() > 0);
-        assert!(!kept, "keeps a batch that it was given");
     }
 
     fn look(&mut self, cx: &Context, given: Given) -> Given {
@@ -238,7 +252,7 @@ fn nothing_owed(operator: &mut dyn Operator, cx: &Context) {
 
 impl Operator for Checked {
     fn start(&mut self, cx: &Context) -> Result<Start, ExecError> {
-        self.gone();
+        self.given.gone();
         let start = self.operator.start(cx)?;
         if start == Start::Enough {
             nothing_owed(&mut *self.operator, cx);
@@ -247,10 +261,10 @@ impl Operator for Checked {
     }
 
     fn push(&mut self, cx: &Context, batch: &Batch) -> Result<Given, ExecError> {
-        self.gone();
+        self.given.gone();
         let odd = disguised(cx, batch);
         if let Some(odd) = &odd {
-            self.given = odd.columns().iter().map(Arc::downgrade).collect();
+            self.given.lend(odd);
         }
         let given = self.operator.push(cx, odd.as_ref().unwrap_or(batch))?;
         Ok(self.look(cx, given))
@@ -262,7 +276,7 @@ impl Operator for Checked {
     }
 
     fn finish(&mut self, cx: &Context) -> Result<Given, ExecError> {
-        self.gone();
+        self.given.gone();
         self.operator.finish(cx)
     }
 
@@ -274,18 +288,37 @@ impl Operator for Checked {
 
 /// A source whose batches have shapes that a scan's seldom have and a plan's often: for what an
 /// operator pulls itself. A batch of one row is of constants, its row not the first; any other
-/// has a row outside the selection before each of its rows, a NULL or a copy of it.
+/// has a row outside the selection before each of its rows, a NULL or a copy of it. Each has to
+/// be gone when the next is asked for.
 #[derive(Debug)]
-pub struct Disguised(pub Box<dyn Source>);
+pub struct Disguised {
+    source: Box<dyn Source>,
+    given: Lent,
+}
+
+impl Disguised {
+    /// This source, in other shapes.
+    pub fn of(source: Box<dyn Source>) -> Box<dyn Source> {
+        let given = Lent::default();
+        Box::new(Disguised { source, given })
+    }
+}
 
 impl Source for Disguised {
     fn next(&mut self, cx: &Context) -> Result<Option<Batch>, ExecError> {
-        let next = self.0.next(cx)?;
-        Ok(next.map(|batch| disguised(cx, &batch).unwrap_or(batch)))
+        self.given.gone();
+        let Some(batch) = self.source.next(cx)? else {
+            return Ok(None);
+        };
+        let odd = disguised(cx, &batch);
+        if let Some(odd) = &odd {
+            self.given.lend(odd);
+        }
+        Ok(Some(odd.unwrap_or(batch)))
     }
 
     fn reset(&mut self) {
-        self.0.reset();
+        self.source.reset();
     }
 }
 

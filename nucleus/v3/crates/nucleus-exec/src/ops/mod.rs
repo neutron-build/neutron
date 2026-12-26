@@ -1,7 +1,9 @@
 //! The operators, one file each, by the cards of plan row C-4. A card puts its `pub mod` in the
 //! place of its own line below and no other, so that cards that run side by side merge.
 
-// filter, project, values: card C-4b
+pub mod filter;
+pub mod project;
+pub mod values;
 
 // hash_join: card C-4c
 
@@ -11,4 +13,5 @@
 
 // sort: card C-4f
 
-// limit, window, modify: card C-4g
+pub mod limit;
+// window, modify: card C-4g
