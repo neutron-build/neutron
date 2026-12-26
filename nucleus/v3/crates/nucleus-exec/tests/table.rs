@@ -394,7 +394,9 @@ fn no_walk_is_long_for_rows_of_one_key_or_of_many() {
         let one = |n: usize| (Some(if many { n as i32 } else { 1 }), Some("a"));
         let rows: Vec<Key> = (0..ROWS).map(one).collect();
         let mut side = table(Nulls::Never, &account).unwrap();
-        for part in rows.chunks(1000) {
+        // One row first: the places it gets are far too few for the others.
+        side.add(&cx, &batch(&rows[..1], &account)).unwrap();
+        for part in rows[1..].chunks(1000) {
             side.add(&cx, &batch(part, &account)).unwrap();
         }
         let keys = [one(5), one(ROWS - 1), (Some(-1), Some("a"))];
@@ -427,6 +429,34 @@ fn a_table_that_is_cleared_is_a_new_one() {
     side.add(&cx, &all).unwrap();
     assert_eq!(found(&mut side, &cx, &keys), wanted(&rows, &keys));
     assert_eq!(below.used(), held);
+}
+
+/// T1: when there is memory for the rows and only more places for the hashes are refused, the
+/// batch is added, and found along longer chains.
+#[test]
+fn more_places_are_only_a_wish() {
+    const ROWS: usize = 900;
+    let turn = Arc::new(Turn {
+        below: Capped::new(1 << 30, None),
+        left: AtomicUsize::new(0),
+        most: AtomicUsize::new(0),
+    });
+    let of: Arc<dyn Account> = Arc::<Turn>::clone(&turn);
+    let (cx, account) = context();
+    let mut side = table(Nulls::Never, &of).unwrap();
+    // Room for the rows, one by one, and for their hashes at once, but places for one key.
+    let one_key = vec![(Some(1), Some("a")); ROWS];
+    for row in &one_key {
+        side.add(&cx, &batch(&[*row], &account)).unwrap();
+    }
+    found(&mut side, &cx, &one_key);
+    side.clear();
+    let rows: Vec<Key> = (0..ROWS).map(|n| (Some(n as i32), Some("a"))).collect();
+    let all = batch(&rows, &account);
+    turn.most.store(usize::MAX, Relaxed);
+    side.add(&cx, &all).unwrap();
+    assert!(turn.most.load(Relaxed) < usize::MAX, "nothing was refused");
+    assert_eq!(found(&mut side, &cx, &rows), wanted(&rows, &rows));
 }
 
 #[test]
