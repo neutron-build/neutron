@@ -150,6 +150,7 @@ pub mod overflow;
 pub mod page;
 pub mod poison;
 pub mod prune;
+pub mod recover;
 pub mod store;
 pub mod wal;
 
