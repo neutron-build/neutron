@@ -96,7 +96,7 @@ pub const FUNCTIONS: &[Function] = &[
 ];
 
 /// One of the two widths.
-trait Float:
+pub(super) trait Float:
     Cell
     + Into<f64>
     + PartialEq
@@ -118,6 +118,8 @@ trait Float:
     const PRECISION: u32;
     /// The exponent of the lowest bit that there is.
     const LOWEST: i32;
+    /// It has every power of ten up to this one.
+    const TENS: u16;
     const ZERO: Self;
     fn is_infinite(self) -> bool;
     fn is_nan(self) -> bool;
@@ -129,13 +131,14 @@ trait Float:
 }
 
 macro_rules! float {
-    ($float:ident, $name:literal, $digits:literal, $enough:literal) => {
+    ($float:ident, $name:literal, $digits:literal, $enough:literal, $tens:literal) => {
         impl Float for $float {
             const NAME: &'static str = $name;
             const DIGITS: i32 = $digits;
             const ENOUGH: usize = $enough;
             const PRECISION: u32 = $float::MANTISSA_DIGITS;
             const LOWEST: i32 = $float::MIN_EXP - $float::MANTISSA_DIGITS.cast_signed();
+            const TENS: u16 = $tens;
             const ZERO: $float = 0.0;
             fn is_infinite(self) -> bool {
                 self.is_infinite()
@@ -165,8 +168,9 @@ macro_rules! float {
     };
 }
 
-float!(f32, "real", 6, 9);
-float!(f64, "double precision", 15, 17);
+float!(f32, "real", 6, 9, 10);
+// Up to 22, but no u64 has more than 19.
+float!(f64, "double precision", 15, 17, 19);
 
 fn overflow() -> ExecError {
     ExecError::data("22003", "value out of range: overflow")
@@ -394,7 +398,7 @@ fn starts(text: &[u8], with: &str) -> bool {
 /// PG 17 `float8in` and `float4in` upon glibc's `strtod`: spaces, a sign, and a decimal or a
 /// hexadecimal number, `inf`, `infinity`, `nan` or `nan(letters)`, whatever the case. A number out
 /// of range is one before what follows it is looked at.
-fn parse<R: Float>(pace: &mut Pace<'_>, text: &str) -> Result<R, ExecError> {
+pub(super) fn parse<R: Float>(pace: &mut Pace<'_>, text: &str) -> Result<R, ExecError> {
     let account = &pace.cx.account;
     let invalid = || super::invalid(account, R::NAME, text);
     let word = word(pace, text)?;
@@ -730,7 +734,7 @@ fn is_same((decimal, ten): (u64, i32), (binary, two): (u64, i32)) -> bool {
 /// PG 17 `float8out` and `float4out`: with `extra_float_digits` above 0 the fewest digits that tell
 /// the value from its neighbours, the nearest to it; else so many more or fewer than
 /// [`Float::DIGITS`], as `%g` writes them.
-fn written<A: Float>(value: A, extra: i32, room: &mut [u8; 40]) -> &[u8] {
+pub(super) fn written<A: Float>(value: A, extra: i32, room: &mut [u8; 40]) -> &[u8] {
     let number: f64 = value.into();
     if number.is_nan() {
         return b"NaN";

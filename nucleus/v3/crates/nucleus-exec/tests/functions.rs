@@ -519,6 +519,8 @@ fn a_type_has_the_form_and_the_functions_of_postgres() {
         "float4out",
         "float8in",
         "float8out",
+        "numeric_in",
+        "numeric_out",
     ];
     let mut found = 0;
     for line in include_str!("support/pg17_types.txt").lines() {
@@ -546,7 +548,7 @@ fn a_type_has_the_form_and_the_functions_of_postgres() {
             found += usize::from(function.is_some());
         }
     }
-    assert_eq!(found, 14);
+    assert_eq!(found, 16);
     assert_eq!(
         (Type::of(26).form(), Type::of(26).output().is_none()),
         (None, true)

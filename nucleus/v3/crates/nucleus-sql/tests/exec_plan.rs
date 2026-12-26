@@ -166,8 +166,8 @@ fn what_has_no_operator_yet_says_so() {
             "a join without an equality of its two sides",
         ),
         (
-            "SELECT sum(NULL::numeric) FROM z",
-            "the aggregate with OID 2114",
+            "SELECT sum(NULL::interval) FROM z",
+            "the aggregate with OID 2113",
         ),
         (
             "SELECT count(*) FROM z ORDER BY max(a)",

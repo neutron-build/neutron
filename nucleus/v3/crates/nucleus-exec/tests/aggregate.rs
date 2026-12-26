@@ -439,11 +439,11 @@ fn the_aggregates_are_postgres_17s() {
             assert_eq!(got, [[read(&wanted, 0)]], "{oid}");
         }
     }
-    // avg and sum of numeric (card C-4b-F2) and of interval (card C-4b-F4).
-    assert_eq!(missing, [2103, 2106, 2113, 2114]);
+    // avg and sum of interval (card C-4b-F4).
+    assert_eq!(missing, [2106, 2113]);
     let recorded = |oid| rows.iter().any(|row| row.0 == oid);
     assert!(aggregates().all(|one| recorded(one.oid)));
-    assert_eq!(aggregates().count(), 41);
+    assert_eq!(aggregates().count(), 43);
 }
 
 const ROWS: &[[Value; 3]] = &[
