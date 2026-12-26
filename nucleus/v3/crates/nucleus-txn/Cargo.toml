@@ -1,0 +1,19 @@
+[package]
+name = "nucleus-txn"
+description = "The transaction layer of Nucleus v3 (docs/C-T0-txn-protocol.md): the write set, and card by card locks, waits, the commit path and SSI"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+nucleus-mem = { path = "../nucleus-mem" }
+nucleus-store = { path = "../nucleus-store" }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+proptest = "1.12"
+
+[lints]
+workspace = true
