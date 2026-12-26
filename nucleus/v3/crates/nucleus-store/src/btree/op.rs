@@ -420,8 +420,9 @@ impl<'o, H: File, P: Primitives> Op<'o, H, P> {
     /// ends it as a `Done` does (through `finish`, `GateReleased` fired),
     /// marks nothing and is answered to the caller as it is (§9.2 "A tree
     /// too tall for a background step"; card A-4b-B-F1). Every other error
-    /// ends it through [`Pool::fail_stop`]. Only `BTree::sweep_step` passes
-    /// a predicate that can answer true, for a [`StoreError::HeightBound`].
+    /// ends it through [`Pool::fail_stop`]. Only `BTree::sweep_step` and
+    /// `DropWalk::step` pass a predicate that can answer true, for a
+    /// [`StoreError::HeightBound`].
     pub(crate) fn run_skipping<T>(
         mut self,
         events: Events<'_>,

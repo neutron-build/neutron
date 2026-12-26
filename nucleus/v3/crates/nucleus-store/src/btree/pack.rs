@@ -748,10 +748,13 @@ pub(super) fn step<'o, H: File, P: Primitives>(
     Ok(Progress::Done(plan.outcome))
 }
 
-/// Latch the page `l_lpid` at the end of the path, after the pages there
-/// (`delete`'s D5 and `pack_for_tests`): pinned only if resident, since the
-/// caller holds an inner page's exclusive latch (§5.3), else the restart
-/// that pins it holding nothing, with `cold_depth` the depth its cause
+/// What names the page that [`latch_after`] is given, for a step that packs.
+pub(super) const BESIDE: &str = "the parent's cell beside a page to pack";
+
+/// Latch the page `l_lpid`, which `by` named, at the end of the path, after the
+/// pages there (`delete`'s D5, `pack_for_tests`, and the drop's last step):
+/// pinned only if resident, since the caller holds an inner page's exclusive
+/// latch (§5.3), else the restart that pins it holding nothing, with `cold_depth` the depth its cause
 /// reports, one past the depth `depth` the page is latched at, so that the
 /// retry's own descent does not drop the pin before the page is reached
 /// ([`Op::passed`]: the cold pin goes once a page of that depth or its own
@@ -764,8 +767,9 @@ pub(super) fn latch_after<'o, H: File, P: Primitives>(
     l_lpid: u64,
     depth: u32,
     cold_depth: u32,
+    by: &'static str,
 ) -> Result<Progress<()>, StoreError> {
-    let key = op.named(l_lpid, || "the parent's cell beside a page to pack".into())?;
+    let key = op.named(l_lpid, || by.into())?;
     let Some(pin) = op.pool.pin_resident(key)? else {
         return op.restart(
             events,
@@ -775,7 +779,7 @@ pub(super) fn latch_after<'o, H: File, P: Primitives>(
             },
         );
     };
-    op.look(&pin, || "the parent's cell beside a page to pack".into())?;
+    op.look(&pin, || by.into())?;
     let page = pin.into_exclusive()?;
     op.path.push(Held {
         page,
@@ -877,7 +881,14 @@ pub(super) fn for_tests<H: File, P: Primitives>(
             }
         };
         if matches!(
-            latch_after(op, events, r_lpid, left_depth, left_depth.saturating_add(1))?,
+            latch_after(
+                op,
+                events,
+                r_lpid,
+                left_depth,
+                left_depth.saturating_add(1),
+                BESIDE
+            )?,
             Progress::Retry
         ) {
             return Ok(Progress::Retry);

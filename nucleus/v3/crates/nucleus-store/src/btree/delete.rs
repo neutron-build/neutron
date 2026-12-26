@@ -520,8 +520,9 @@ fn removed_copy<H: File, P: Primitives>(
 }
 
 /// The removal itself (Work 7's D6–D7): `mutate` the leaf at `at`, then
-/// `leaf_remove` of slot `pos`, the one removal of the operation.
-fn remove<H: File, P: Primitives>(
+/// `leaf_remove` of slot `pos`, the one removal of the operation. DropTree's
+/// last step takes the directory's entry out with it (`droptree.rs`).
+pub(super) fn remove<H: File, P: Primitives>(
     op: &mut Op<'_, H, P>,
     events: Events<'_>,
     e: u32,
@@ -644,7 +645,7 @@ pub(super) fn latch_neighbour<'o, H: File, P: Primitives>(
         Where::Only => Ok(Progress::Done(None)),
         Where::Right(right_lpid) => {
             if matches!(
-                pack::latch_after(op, events, right_lpid, page_depth, cold_depth)?,
+                pack::latch_after(op, events, right_lpid, page_depth, cold_depth, pack::BESIDE)?,
                 Progress::Retry
             ) {
                 return Ok(Progress::Retry);

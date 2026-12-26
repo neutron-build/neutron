@@ -281,6 +281,13 @@ pub(super) enum Safe {
     /// inner child never keeps its parent, because inner pages pack by a
     /// re-descent that latches the parent first (§6.5), in a later card.
     Delete,
+    /// A directory change that splits no page and packs none, DropTree's mark
+    /// and last step (§6.5, §6.8; card A-7b-C): every ancestor, always.
+    Alone,
+    /// The drop's walk (§6.8 step 2; card A-7b-C): every ancestor above an inner
+    /// child that has two children or more, so the path is the page that loses a
+    /// child and the pages which that leaves empty.
+    Unlink,
 }
 
 /// The writer's descent, W3–W4 of card A-4a-C's Work 3–4 as one function
@@ -400,7 +407,13 @@ pub(super) fn descend<'o, H: File, P: Primitives>(
                     release_above_child(op);
                 }
             }
-            Some(Safe::InsertEarlyRelease) => release_above_child(op),
+            Some(Safe::InsertEarlyRelease | Safe::Alone) => release_above_child(op),
+            Some(Safe::Unlink) => {
+                let h = page::header(&top(op)?.page)?;
+                if h.kind == PageKind::Inner && h.nslots > 0 {
+                    release_above_child(op);
+                }
+            }
             Some(Safe::Delete) => {
                 // Every ancestor above the child's parent: the path keeps at
                 // most those two.

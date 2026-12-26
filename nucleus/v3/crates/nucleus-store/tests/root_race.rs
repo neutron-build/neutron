@@ -1,12 +1,12 @@
 //! The races of a tree's operations with its drop on the interleaving harness
 //! (S-STORE §6.8 "Root names"; §15 "The interleaving harness"; card A-7b-N). A
-//! reader, a writer and a sweep of a tree run beside the stand-in for its drop's
-//! last step (`root_support::take_down`) and a thread that gives the root's LPID
-//! to another tree. Each answer is the live tree's or `Gone`, and after the
+//! reader, a writer and a sweep of a tree run beside its drop
+//! (`root_support::take_down`, card A-7b-C's) and a thread that gives the root's
+//! LPID to another tree. Each answer is the live tree's or `Gone`, and after the
 //! first `Gone` always `Gone`; no call fails; the other trees are as if alone.
 //! No thread is paused: the schedule alone places them, helped in the cold cases
-//! by a yield after each read of the name and after the drop. The cases one by one are
-//! `root_names.rs`'s; the race with the real drop, and case B, are card A-7b-C's.
+//! by a yield after each read of the name and after the drop. The cases one by
+//! one are `root_names.rs`'s, but for case B, which is `drop_tree.rs`'s.
 //!
 //! - `a_drop_and_a_create`: the LPID becomes another tree's root (case A).
 //! - `a_drop_and_a_split`: it becomes a leaf below another root (case D).
@@ -174,6 +174,7 @@ fn race<H: Harness>(case: Case, late: &Late) -> Result<(), String> {
     }
     let tracker = Tracker::new(shuttle_tag);
     tracker.learn(&pool, &[dir.root(), r, y]).map_err(said)?;
+    tracker.directory(dir.root());
     // After the tracker, which reads every page.
     if case.cold {
         evict_out(&pool, PageKey::Lpid(r)).map_err(said)?;

@@ -106,6 +106,7 @@ fn race<H: Harness>(reused: bool, late: &Late) -> Result<(), String> {
     doomed.extend(doomed_later);
     let tracker = Tracker::new(shuttle_tag);
     tracker.learn(&pool, &[dir.root(), root]).map_err(said)?;
+    tracker.directory(dir.root());
     // After the tracker, which reads every page.
     evict_out(&pool, PageKey::Lpid(cold)).map_err(said)?;
     pool.set_probe(tracker.probe());

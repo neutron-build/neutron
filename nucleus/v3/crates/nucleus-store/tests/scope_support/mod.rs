@@ -15,7 +15,10 @@
 //!   holds a page being loaded"). Finished pins and reserved frames are
 //!   allowed there: a restarted allocation keeps the ones §5.4 counts.
 //! - **recursive:** no blocking request for a frame it already holds.
-//! - **tree:** no blocking request for one tree's page under another's.
+//! - **tree:** no blocking request for one tree's page under another's, but for
+//!   a tree's under the directory's, once a test has named the directory
+//!   ([`Tracker::directory`]): "directory pages only by a directory change, then
+//!   one tree's pages" (§5.3 "Order"; card A-7b-C).
 //! - **order:** a blocking request ranks after every latch held: a tree's
 //!   pages by depth, then left to right; then map pages, a MapInner before a
 //!   MapLeaf, MapLeafs by index. A page made by a running operation has no
@@ -67,6 +70,8 @@ struct Held {
 #[derive(Default)]
 struct State {
     places: BTreeMap<u64, Place>,
+    /// The directory's root, once named.
+    directory: Option<u64>,
     threads: HashMap<usize, Held>,
     violations: Vec<String>,
 }
@@ -118,6 +123,12 @@ impl Tracker {
         }
         self.with(|s| s.places = places);
         Ok(())
+    }
+
+    /// `root` is the directory's: the rule *tree* lets a tree's page follow one
+    /// of its pages.
+    pub fn directory(&self, root: u64) {
+        self.with(|s| s.directory = Some(root));
     }
 
     /// The probe to install with [`Pool::set_probe`].
@@ -188,6 +199,7 @@ impl Tracker {
         self.with(|s| {
             let State {
                 places,
+                directory,
                 threads,
                 violations,
             } = s;
@@ -225,7 +237,7 @@ impl Tracker {
                         broken("order", held);
                     }
                     for (above, _) in &held.latches {
-                        match judged(places, *above, key) {
+                        match judged(places, *directory, *above, key) {
                             Ok(()) => {}
                             Err(rule) => broken(rule, held),
                         }
@@ -301,9 +313,15 @@ fn forget<T>(list: &mut Vec<T>, is: impl Fn(&T) -> bool) {
 }
 
 /// Whether a thread that holds `above` may block on `key`: the rule it breaks.
-fn judged(places: &BTreeMap<u64, Place>, above: PageKey, key: PageKey) -> Result<(), &'static str> {
+fn judged(
+    places: &BTreeMap<u64, Place>,
+    directory: Option<u64>,
+    above: PageKey,
+    key: PageKey,
+) -> Result<(), &'static str> {
     match (above, key) {
         (PageKey::Lpid(a), PageKey::Lpid(b)) => match (places.get(&a), places.get(&b)) {
+            (Some(a), Some(b)) if a.0 != b.0 && directory == Some(a.0) => Ok(()),
             (Some(a), Some(b)) if a.0 != b.0 => Err("tree"),
             (Some(a), Some(b)) if a >= b => Err("order"),
             _ => Ok(()),
