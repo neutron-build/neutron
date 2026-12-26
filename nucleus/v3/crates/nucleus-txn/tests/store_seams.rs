@@ -6,6 +6,8 @@
 #![allow(missing_docs)]
 
 use std::sync::Arc;
+use std::sync::mpsc::channel;
+use std::time::Duration;
 
 use nucleus_env::{Env, MemEnv, OpenMode};
 use nucleus_store::StoreError;
@@ -277,7 +279,12 @@ fn seams<H: Harness>(base: fn() -> Result<Base<H>, StoreError>) -> Result<(), St
 
 #[test]
 fn the_seams_of_an_opened_store() {
-    seams::<StdPrimitives>(Base::opened).unwrap();
+    // A thread that nobody wakes ends the test, not the test run.
+    let (to, from) = channel();
+    std::thread::spawn(move || to.send(seams::<StdPrimitives>(Base::opened)));
+    from.recv_timeout(Duration::from_secs(60))
+        .expect("the calls end")
+        .unwrap();
 }
 
 #[test]
