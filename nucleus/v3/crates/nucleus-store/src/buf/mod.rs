@@ -189,7 +189,9 @@
 //!   RESERVATION-DROP-NO-NOTIFY, CLEANUP-NO-NOTIFY, each a `Deadlock`;
 //!   `gate_wait_wakeups` and `map_latch_wakeups` (card A-3c-B, follow-up
 //!   A-3c-F4): G4's two waits and the map latch's re-test on every wake and
-//!   wake on both kinds of release. Mutants GATE-SHARED-NO-RETEST,
+//!   wake on both kinds of release, and `tests/gate_wakes.rs` (card
+//!   SCALE-3A): only a release that can let a waiter in wakes the gate's
+//!   waiters. Mutants GATE-SHARED-NO-RETEST,
 //!   GATE-EXCL-NO-RETEST, GATEHOLD-NO-NOTIFY, FLIPGUARD-NO-NOTIFY,
 //!   MAPLATCH-NO-RETEST, MAPLATCH-UNCOUNTED, MAPLATCH-NO-NOTIFY,
 //!   MAPLATCH-NOTIFY-PAST-ONE.

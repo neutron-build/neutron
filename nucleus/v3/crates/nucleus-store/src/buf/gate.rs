@@ -15,8 +15,21 @@
 //!   operation is now in flight" (§13 step 0 item 1) and "At most one
 //!   checkpoint runs at a time" (§13): an exclusive request registers at
 //!   once and is granted iff `shared == 0 && !exclusive`.
-//! - **G3, release.** Each release changes the state under the mutex and
-//!   then wakes every waiter.
+//! - **G3, release** (card SCALE-3A; S-STORE §5.6 "The epoch gate"). Each
+//!   release changes the state under the mutex, and wakes the waiters, in the
+//!   same hold, only if it can let one in: "A shared holder that leaves wakes
+//!   the waiters only if it is the last one and an exclusive request waits",
+//!   since a shared request waits only for a flip (G1); a flip that leaves
+//!   wakes them all, as does an exclusive request that leaves on the mark.
+//!   Tests `t_gate_wakes_steered`, `t_gate_wakes_ops`, `t_gate_wakes_flips`,
+//!   `t_gate_wakes_pair`; mutants GATE-LAST-OUT-SILENT, GATE-WAKES-ALWAYS.
+//! - **G8, the probe** (card SCALE-3A; §5.6 "Acquisition"): the probe hears of
+//!   every grant ([`HookPoint::GateGranted`]), release
+//!   ([`HookPoint::GateReleased`]) and wake-up ([`HookPoint::GateWaking`]),
+//!   each under the gate's mutex, so in the order the state changed. The
+//!   latch-scope tracker judges by them that a thread never takes the gate
+//!   twice, "releases it after its last latch" and keeps none past its call;
+//!   mutants GATE-BEFORE-LATCHES, GATE-TWICE, GATE-ESCAPES.
 //! - **G4, waits.** "Every wait releases its mutex and sleeps in one step
 //!   ... and re-tests its predicate on every wake" (§9.2 item 3): each wait
 //!   is a facade condition-variable loop. A-3c-B adds the poison mark to
@@ -106,7 +119,7 @@ pub(crate) struct GateState {
 pub(crate) struct Gate<P: Primitives> {
     /// The state, under one mutex.
     pub(crate) state: Mutex<P, GateState>,
-    /// Signalled whenever the state changes (G3).
+    /// Signalled when a change of the state may let a waiter in (G3).
     pub(crate) changed: Condvar<P>,
     /// The pool's poison mark (card A-3c-B, Work 3.1): the pool's own, handed
     /// to the gate at construction. The gate's acquisitions and waits read
@@ -141,6 +154,12 @@ impl<P: Primitives> Gate<P> {
     pub(crate) fn exclusive_grantable(s: &GateState) -> bool {
         s.shared == 0 && !s.exclusive
     }
+
+    /// G3: whether a shared holder that has just left may have let a waiter
+    /// in: it was the last, and an exclusive request waits.
+    fn last_out(s: &GateState) -> bool {
+        s.shared == 0 && s.waiting_exclusive > 0
+    }
 }
 
 /// A shared hold of the gate (S-STORE §5.6: a gated operation "holds the
@@ -170,6 +189,12 @@ impl<H: File, P: Primitives> Pool<H, P> {
         })
     }
 
+    /// Wake every waiter of the gate (G3). The caller holds the gate's mutex.
+    fn gate_wake(&self) {
+        self.probe(HookPoint::GateWaking, NO_KEY, NO_FRAME);
+        self.gate().changed.notify_all();
+    }
+
     /// Grant a shared hold of the state `s` (G1), which the caller holds.
     /// Card A-3c-B, Work 5: once the hold is taken the mark is checked again,
     /// under the same hold of the mutex, and the hold is given back on a
@@ -186,6 +211,7 @@ impl<H: File, P: Primitives> Pool<H, P> {
             s.shared = s.shared.saturating_sub(1);
             return Err(stopped);
         }
+        self.probe(HookPoint::GateGranted, NO_KEY, FrameId(0));
         Ok(GateHold {
             pool: self,
             epoch: s.epoch,
@@ -214,9 +240,10 @@ impl<H: File, P: Primitives> Pool<H, P> {
         s.exclusive = true;
         if let Err(stopped) = self.gate().poison.check() {
             s.exclusive = false;
-            self.gate().changed.notify_all();
+            self.gate_wake();
             return Err(stopped);
         }
+        self.probe(HookPoint::GateGranted, NO_KEY, FrameId(1));
         Ok(FlipGuard { pool: self })
     }
 
@@ -324,7 +351,7 @@ impl<H: File, P: Primitives> Pool<H, P> {
                 // The exclusive waiter deregisters and wakes every waiter:
                 // G1 reads that count.
                 s.waiting_exclusive = s.waiting_exclusive.saturating_sub(1);
-                self.gate().changed.notify_all();
+                self.gate_wake();
                 return Err(StoreError::Stopped(class));
             }
             self.fire_wb(HookPoint::GateParked, NO_KEY, FrameId(1));
@@ -390,7 +417,9 @@ impl<H: File, P: Primitives> GateHold<'_, H, P> {
 }
 
 impl<H: File, P: Primitives> Drop for GateHold<'_, H, P> {
-    /// G3: lower the shared count under the mutex, then wake every waiter.
+    /// G3: lower the shared count under the mutex and, if this hold was the
+    /// last and an exclusive request waits, wake every waiter.
+    ///
     /// On a mutex a panic poisoned nothing can be released: the count stays
     /// and the gate stays blocked. Card A-3c-B: that poison's error is
     /// raised (XX000, the mark made if none was: §9.2's mutex clause) and
@@ -404,8 +433,11 @@ impl<H: File, P: Primitives> Drop for GateHold<'_, H, P> {
         }
         match self.pool.gate_lock() {
             Ok(mut s) => {
+                self.pool.probe(HookPoint::GateReleased, NO_KEY, FrameId(0));
                 s.shared = s.shared.saturating_sub(1);
-                self.pool.gate().changed.notify_all();
+                if Gate::<P>::last_out(&s) {
+                    self.pool.gate_wake();
+                }
             }
             Err(_raised) => self.pool.broadcast(),
         }
@@ -506,8 +538,9 @@ impl<H: File, P: Primitives> Drop for FlipGuard<'_, H, P> {
         }
         match self.pool.gate_lock() {
             Ok(mut s) => {
+                self.pool.probe(HookPoint::GateReleased, NO_KEY, FrameId(1));
                 s.exclusive = false;
-                self.pool.gate().changed.notify_all();
+                self.pool.gate_wake();
             }
             Err(_raised) => self.pool.broadcast(),
         }

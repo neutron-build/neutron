@@ -1351,10 +1351,12 @@ impl Harness for TablePoison {
 // ------------------------------------------------ the re-tests and wake-ups
 
 /// `gate_wait_wakeups` (seed `0xA3CB_0301`; follow-up A-3c-F4: G4's re-test
-/// on both gate waits, and G3's wake on both kinds of release). Mutants
-/// GATE-SHARED-NO-RETEST and GATE-EXCL-NO-RETEST: in (1) `Done("W")` or
-/// `Done("X holds")` comes in place of the second park report, in every
-/// execution; GATEHOLD-NO-NOTIFY: `Deadlock` in (1); FLIPGUARD-NO-NOTIFY:
+/// on both gate waits, and G3's wake on both kinds of release; card SCALE-3A:
+/// a shared holder wakes only as the last one out, so the exclusive wait's
+/// re-test is met by a second flip). Mutants GATE-EXCL-NO-RETEST: the flip
+/// that wakes to a gate already held ends in an error, in every execution;
+/// GATE-SHARED-NO-RETEST: `Done("W")` while a flip holds the gate or waits
+/// for it; GATEHOLD-NO-NOTIFY: `Deadlock` in (1); FLIPGUARD-NO-NOTIFY:
 /// `Deadlock` in (2).
 #[test]
 fn gate_wait_wakeups() {
@@ -1364,12 +1366,36 @@ fn gate_wait_wakeups() {
     assert_eq!(report.executions, EXECUTIONS, "PCT's executions");
 }
 
-/// Count a gate park report of `ev`: X's (frame 1) or W's (frame 0).
-fn count_parks(ev: &Event, park_x: &mut usize, park_w: &mut usize) {
-    if gate_parked(ev, EXCLUSIVE_WAIT) {
-        *park_x += 1;
-    } else if gate_parked(ev, SHARED_WAIT) {
-        *park_w += 1;
+/// A flip of [`gate_wakeups`] named `name`: once granted, it holds the gate
+/// at `held` until the controller lets it go.
+fn spawn_flip<H: Harness>(
+    pz: &Arc<ModelPauser<H>>,
+    pool: &Shared<H>,
+    holds: &Arc<Holds<H>>,
+    name: &'static str,
+    held: &'static str,
+) -> <H as Harness>::Handle<Result<(), StoreError>> {
+    let (pz, pool, holds) = (Arc::clone(pz), Arc::clone(pool), Arc::clone(holds));
+    let tell = teller(&pz);
+    H::spawn(move || -> Result<(), StoreError> {
+        let _done = DoneOnDrop { pz, name };
+        let flip = pool.gate_exclusive()?;
+        hold_here(&holds, &tell, held)?;
+        drop(flip);
+        Ok(())
+    })
+}
+
+/// The next event, which must be a park report of the wait `frame` names.
+fn next_parked<H: Harness>(pz: &ModelPauser<H>, who: &str, frame: FrameId) -> Result<(), String> {
+    let ev = pz.next_event()?;
+    if gate_parked(&ev, frame) {
+        Ok(())
+    } else {
+        Err(format!(
+            "{who}'s first event was {ev:?}, not its park report GateParked with frame {}",
+            frame.0
+        ))
     }
 }
 
@@ -1383,30 +1409,11 @@ fn gate_wakeups<H: Harness>() -> Result<(), String> {
     let pz = Arc::new(ModelPauser::<H>::new());
     pool.set_hook(Some(pz.hook()));
     pz.report(GateParked, NO_KEY)?;
-    // X: its registration; once granted, it holds the gate until the
-    // controller lets it go.
-    let x = {
-        let pool = Arc::clone(&pool);
-        let pz = Arc::clone(&pz);
-        let holds = Arc::clone(&holds);
-        let tell = teller(&pz);
-        H::spawn(move || -> Result<(), StoreError> {
-            let _done = DoneOnDrop { pz, name: "X" };
-            let flip = pool.gate_exclusive()?;
-            hold_here(&holds, &tell, "X holds")?;
-            drop(flip);
-            Ok(())
-        })
-    };
-    let went_on = ["X", "W", "X holds"];
-    // X registers before W asks: W's wait needs X's request, so the
-    // controller has X's park report first.
-    let ev = pz.next_event()?;
-    if !gate_parked(&ev, EXCLUSIVE_WAIT) {
-        return Err(format!(
-            "X's first event was {ev:?}, not its park report GateParked with frame 1"
-        ));
-    }
+    // X and Y, two flips, register before W asks: W's wait needs a request.
+    let x = spawn_flip(&pz, &pool, &holds, "X", "X holds");
+    next_parked(&pz, "X", EXCLUSIVE_WAIT)?;
+    let y = spawn_flip(&pz, &pool, &holds, "Y", "Y holds");
+    next_parked(&pz, "Y", EXCLUSIVE_WAIT)?;
     // W: no part of the gate.
     let w = {
         let pool = Arc::clone(&pool);
@@ -1418,78 +1425,47 @@ fn gate_wakeups<H: Harness>() -> Result<(), String> {
             Ok(())
         })
     };
-    let ev = pz.next_event()?;
-    if !gate_parked(&ev, SHARED_WAIT) {
-        return Err(format!(
-            "W's first event was {ev:?}, not its park report GateParked with frame 0"
-        ));
-    }
-    // (1) The controller has X's and W's park reports: frames 1 and 0.
-    let (mut park_x, mut park_w) = (1, 1);
-    // `h2` is dropped: X woke with a shared holder left and W with a flip
-    // registered; each re-tested and parked again, and neither went on.
+    next_parked(&pz, "W", SHARED_WAIT)?;
+    // (1) `h2` is dropped, which lets nobody in, then `h1`, the last hold: one
+    // flip is granted, and the other and W wake, re-test and park again.
     drop(h2);
-    let (base_x, base_w) = (park_x, park_w);
-    for _ in 0..BOUND {
-        let ev = pz.next_event()?;
-        if ended(&ev, &went_on) {
-            return Err(format!("in (1) a thread went on: {ev:?}"));
-        }
-        count_parks(&ev, &mut park_x, &mut park_w);
-        if park_x > base_x && park_w > base_w {
-            break;
-        }
-    }
-    if park_x != base_x + 1 || park_w != base_w + 1 {
-        return Err(format!(
-            "in (1) the controller saw {} park reports from X and {} from W past the first, not one from each",
-            park_x - base_x,
-            park_w - base_w
-        ));
-    }
-    // (2) `h1` is dropped: X is granted and holds the gate, and W, woken by
-    // the same release, finds the gate held or a flip registered and parks
-    // a third time, in either order.
     drop(h1);
-    let mut x_held = false;
-    let mut parks = 0;
-    for _ in 0..BOUND {
+    let (mut held, mut park_x, mut park_w) = (None, 0, 0);
+    while held.is_none() || park_x < 1 || park_w < 1 {
+        match pz.next_event()? {
+            Event::Done(name @ ("X holds" | "Y holds")) if held.is_none() => held = Some(name),
+            ev if gate_parked(&ev, EXCLUSIVE_WAIT) && park_x < 1 => park_x += 1,
+            ev if gate_parked(&ev, SHARED_WAIT) && park_w < 1 => park_w += 1,
+            ev => return Err(format!("in (1), with {held:?}: {ev:?}")),
+        }
+    }
+    let first = held.ok_or("no flip was granted")?;
+    let second = if first == "X holds" {
+        "Y holds"
+    } else {
+        "X holds"
+    };
+    // (2) The first flip ends: the second is granted, and W, if it looks
+    // before that one has ended, parks once more.
+    holds.release(first).map_err(said)?;
+    let ends = ["X", "Y", "W"];
+    let (mut dones, mut parks, mut second_held) = (0, 0, false);
+    while dones < 3 {
         let ev = pz.next_event()?;
-        if ev == Event::Done("X holds") {
-            x_held = true;
-        } else if gate_parked(&ev, SHARED_WAIT) {
+        if ev == Event::Done(second) {
+            second_held = true;
+            holds.release(second).map_err(said)?;
+        } else if gate_parked(&ev, SHARED_WAIT) && parks < 1 {
             parks += 1;
-        } else if ended(&ev, &["X", "W"]) {
-            return Err(format!(
-                "in (2), before X was released, a thread ended: {ev:?}"
-            ));
-        }
-        if x_held && parks >= 1 {
-            break;
-        }
-    }
-    if !x_held || parks != 1 {
-        return Err(format!(
-            "in (2) X held the gate {x_held} and W parked {parks} times, not once"
-        ));
-    }
-    // The controller releases X: W is granted once X's FlipGuard drops.
-    holds.release("X holds").map_err(said)?;
-    let mut dones = 0;
-    for _ in 0..BOUND {
-        let ev = pz.next_event()?;
-        if ended(&ev, &["X", "W"]) {
+        } else if ended(&ev, &ends) && (second_held || ev != Event::Done("W")) {
             dones += 1;
-        }
-        if dones == 2 {
-            break;
+        } else {
+            return Err(format!("in (2), after {dones} ends: {ev:?}"));
         }
     }
-    if dones != 2 {
-        return Err(format!("in (2) {dones} threads ended, not two"));
+    for handle in [x, y, w] {
+        H::join(handle).map_err(said)?.map_err(said)?;
     }
-    H::join(x).map_err(said)?.map_err(said)?;
-    H::join(w).map_err(said)?.map_err(said)?;
     Ok(())
 }
 
