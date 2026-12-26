@@ -2,6 +2,11 @@
 //! harness"), for tests alone: a dev-dependency of the crates whose tests use
 //! it, and of nothing else.
 //!
+//! **It re-exports no item of the store**, by `pub use`, by a type alias or by a
+//! macro. The API lint (`scripts/check-api-surface.sh`) does not look at paths
+//! through this crate yet (TOOL-CORE-TXN-1-F1), so such an item would reach a crate
+//! that may not name it, and the lint would not say so.
+//!
 //! S-STORE §15: "A test that runs under it runs the store's own code under a
 //! model checker that chooses which thread runs at every lock, wait,
 //! wake-up, atomic and yield of that code." This module is the store's use of
