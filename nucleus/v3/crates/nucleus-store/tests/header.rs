@@ -625,8 +625,8 @@ fn an_open_beside_a_creation() {
     println!("{} calls", answers.len());
 }
 
-/// The calls of the fence: the opened meta's copies again, as they were read; and
-/// only if a place failed or gave zeros, a sync, zeros there and another sync.
+/// The calls of the fence: the opened meta's copies again, as they were read, and a
+/// sync; and only if a place failed or gave zeros, zeros there and another sync.
 #[test]
 fn the_fence() {
     let (now, _) = stages();
@@ -686,7 +686,9 @@ fn the_fence() {
             .filter(|i| matches!(ops[*i], Op::SyncAll(1, _)))
             .collect();
         if zeros.is_empty() {
-            assert_eq!(ops, *first, "case {i}");
+            assert_eq!(syncs, [first.len()], "case {i}");
+            assert_eq!(ops.len(), first.len() + 1, "case {i}");
+            assert_eq!(ops[..first.len()], first[..], "case {i}");
         } else {
             assert_eq!(syncs, [first.len(), first.len() + 1 + zeros.len()]);
             assert_eq!(ops.len(), syncs[1] + 1, "case {i}");
@@ -698,7 +700,7 @@ fn the_fence() {
     // call that acts after it (mutant G-FENCE-ERROR-LOST).
     let mut failed = 0;
     for (i, (files, blind, from, first, zeros)) in cases.iter().enumerate() {
-        let syncs = if zeros.is_empty() { 0 } else { 2 };
+        let syncs = if zeros.is_empty() { 1 } else { 2 };
         let writes = (0..first.len() + zeros.len()).map(|n| ("write_at", n));
         for (op, n) in writes.chain((0..syncs).map(|n| ("sync_all", n))) {
             let env = disk(files);

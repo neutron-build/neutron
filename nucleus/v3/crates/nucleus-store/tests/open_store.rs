@@ -13,10 +13,10 @@ mod recover_support;
 use std::sync::Arc;
 
 use ckpt_support::disk::Files;
-use ckpt_support::in_parallel;
+use ckpt_support::{in_parallel, judge};
 use nucleus_store::wal::writer::CommitMode;
 use open_support::{Act, Past, Session, Shape, both_whole, disk_of, new_store, options};
-use recover_support::{Disk, Kept, Rng};
+use recover_support::{Disk, Kept, Loose, Rng};
 
 /// An act that no run reaches.
 const NEVER: usize = 1 << 40;
@@ -500,6 +500,85 @@ fn cut_at(w: &World, i: u64, acts: u64) -> Result<[u64; 5], String> {
         }
     }
     Ok(n)
+}
+
+/// Whether a loose change writes a meta place.
+fn is_meta(l: &Loose) -> bool {
+    matches!(l, Loose::Write(_, at, bytes) if bytes.len() == 4096
+        && [4096, 8192, 1_048_576, 1_052_672].contains(at))
+}
+
+/// A process dies between the writes of meta `k + 1` and their sync, so the next
+/// open reads it from the page cache alone. That open is cut at every act, and the
+/// device keeps every page it wrote, and no meta that was not synced: the image
+/// before the newest meta there is whole all the same (I-FREE-SAFE, I-TWO-GEN;
+/// mutant FENCE-COPIES-UNSYNCED).
+#[test]
+fn a_newest_meta_that_was_only_read() {
+    let shape = Shape {
+        seg: 16384,
+        users: 60,
+        writes: 12,
+        prune: false,
+    };
+    let files = new_store(shape.seg);
+    let life = |dies: usize| {
+        let disk = disk_of(&files);
+        let s = Arc::new(open(&disk, shape, &Past::default()).unwrap());
+        let mut rng = Rng(3);
+        for n in 0..160 {
+            s.commit(s.draw(&mut rng, n), Some(CommitMode::On)).unwrap();
+            // The last ones are above `T`: the next open replays them.
+            if n < 100 {
+                s.apply(false).unwrap();
+            }
+            if n < 100 && n % 20 == 19 {
+                s.checkpoint(|_, _| Ok(())).unwrap();
+            }
+        }
+        s.apply(false).unwrap();
+        let from = disk.acts().len();
+        disk.die_in(dies.saturating_sub(from));
+        assert_eq!(s.checkpoint(|_, _| Ok(())).is_ok(), dies == NEVER);
+        (disk, s.past(), from)
+    };
+    let (whole, _, from) = life(NEVER);
+    let is_sync = |a: &String| a == "sync_all pages";
+    let sync = from + 1 + whole.acts()[from + 1..].iter().rposition(is_sync).unwrap();
+    let (disk, past, _) = life(sync);
+    let newest = |files: &Files| judge::select(files).unwrap().0.ckpt_id;
+    let k = newest(&held(&disk));
+    assert_eq!(newest(&disk.snapshot()), k + 1);
+    let second = disk.restart();
+    let s = open(&second, shape, &past).unwrap();
+    assert_eq!(s.store.report.meta.ckpt_id, k + 1);
+    let evicted = second
+        .acts()
+        .into_iter()
+        .take_while(|a| !a.contains(".log"));
+    let evicted = evicted.count();
+    assert!(evicted > 20, "{evicted}");
+    let acts = second.acts().len();
+    let found = in_parallel(acts, |i| {
+        let d = disk.restart();
+        d.die_in(i);
+        assert!(open(&d, shape, &past).is_err());
+        let left = d.cut(|_, l| if is_meta(l) { Kept::No } else { Kept::Yes });
+        let k = newest(&left.snapshot());
+        both_whole(&left.snapshot()).map_err(|e| format!("act {i} of {acts}: {e}"))?;
+        let s = open(&left, shape, &past).map_err(|e| format!("act {i}: {e}"))?;
+        s.judge(&past, false)?;
+        Ok::<_, String>(k)
+    });
+    let wrong: Vec<_> = found.iter().filter_map(|f| f.as_ref().err()).collect();
+    println!(
+        "only read: {acts} acts, {evicted} before the WAL's; wrong {}",
+        wrong.len()
+    );
+    assert!(wrong.is_empty(), "{:#?}", &wrong[..wrong.len().min(8)]);
+    // The first cuts leave meta `k`, the later ones `k + 1`.
+    let old = found.iter().filter(|f| **f == Ok(k)).count();
+    assert!(0 < old && old < 5, "{old}");
 }
 
 /// The last record before the end of a segment ends at every distance from it that
