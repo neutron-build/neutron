@@ -52,6 +52,11 @@ pub const H_MIN: u32 = 5;
 /// card, and there are none in N10's cooperative mode; the card that adds one
 /// raises this. [`PoolSizing::compute`] takes it as an argument all the same,
 /// so a test can add threads as S-STORE §5.4's `t_pool_minimum` asks.
+///
+/// A checkpoint pins pages (card A-7c-B). Run by a calling thread, as the
+/// cooperative mode does, it is counted in `n_c`; a thread that the store
+/// starts to run checkpoints is counted here, by the card that starts it.
+/// Uncounted, it can fill a latch's waiter queue, which stops a healthy store.
 pub const OWN_PINNING_THREADS: u32 = 0;
 
 /// `s`: the reserve frames S-STORE §13 step 2 holds at once (R-1-memory §4.3,

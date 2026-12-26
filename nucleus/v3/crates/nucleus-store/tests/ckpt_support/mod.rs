@@ -15,6 +15,7 @@ use nucleus_store::meta::{CHECKSUM_CRC32C, FORMAT_VERSION, Identity, Meta, Ref};
 
 pub mod disk;
 pub mod judge;
+pub mod known;
 pub mod work;
 
 /// An error as text.

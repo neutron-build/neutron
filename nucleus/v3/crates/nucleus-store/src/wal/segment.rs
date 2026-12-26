@@ -26,10 +26,11 @@
 //!   behind it, and nothing a writer can read tells it so.
 //! - **Segment 0 exists before any meta does** (§2.3 step 2): [`create_wal`]
 //!   returns only once `wal/` and segment 0, preallocated, are durable.
-//! - **Recycling** (§12.1, §13 step 6): [`recycle_below`] renames the
-//!   segments wholly below a bound lowest first and makes each rename
-//!   durable before the next, so while a segment is present, no higher
-//!   segment has been recycled; and no target lies below the append
+//! - **Recycling** (§12.1, §13 step 6): [`recycle_below`], and the writer one
+//!   at a time through `recycle_lowest`, rename the segments wholly below a
+//!   bound lowest first and make each rename durable before the next, so
+//!   while a segment is present, no higher segment has been recycled; and no
+//!   target lies below the append
 //!   position, at or above any present segment's name, or past `u64::MAX`
 //!   (mutant RECYCLE-TARGET-LOW, S-STORE 7.17).
 //!
@@ -216,8 +217,12 @@ pub fn ensure_segment<E: Env>(
 /// So while a segment is present, no higher segment has been recycled.
 ///
 /// `Invalid`, before any I/O, when `bound > append_pos` (a bound is a
-/// meta's `wal_start_lsn`, never above the append position), and when a
-/// target would end past `u64::MAX`.
+/// meta's `wal_start_lsn`, never above the append position), and, before its
+/// rename, when a target would end past `u64::MAX`.
+///
+/// It is for a caller that has `wal/` to itself, and lists the directory once.
+/// A store's recycling shares `wal/` with the makings of segments and goes
+/// through [`Writer::recycle_below`](super::writer::Writer::recycle_below).
 ///
 /// It returns the `(source, target)` pairs, in order. It never reads,
 /// writes or syncs a segment's content. On an error it returns the error:
@@ -231,47 +236,84 @@ pub fn recycle_below<E: Env>(
     bound: u64,
     append_pos: u64,
 ) -> Result<Vec<(u64, u64)>, StoreError> {
+    check_bound(seg_size, bound, append_pos)?;
+    let mut present = list_segments(env, seg_size)?;
+    let mut done = Vec::new();
+    while let Some((source, target)) = next_recycling(&present, seg_size, bound, append_pos)? {
+        rename_segment(env, source, target)?;
+        present.remove(0);
+        present.push(target);
+        done.push((source, target));
+    }
+    Ok(done)
+}
+
+/// One step of a recycling: the lowest segment, if it is wholly below `bound`,
+/// is renamed as [`recycle_below`] says and the rename made durable. `None`
+/// when no segment is wholly below the bound. Source and target follow from
+/// what `wal/` holds now, so the caller keeps every other making and rename
+/// out from before the call until it has returned (§12.4 "The stop").
+///
+/// `look` runs after the listing, immediately before the rename; its error is
+/// returned with nothing renamed (§9.2 item 5).
+pub(crate) fn recycle_lowest<E: Env>(
+    env: &E,
+    seg_size: u64,
+    bound: u64,
+    append_pos: u64,
+    look: impl FnOnce() -> Result<(), StoreError>,
+) -> Result<Option<(u64, u64)>, StoreError> {
+    check_bound(seg_size, bound, append_pos)?;
+    let present = list_segments(env, seg_size)?;
+    let next = next_recycling(&present, seg_size, bound, append_pos)?;
+    if let Some((source, target)) = next {
+        look()?;
+        rename_segment(env, source, target)?;
+    }
+    Ok(next)
+}
+
+/// The refusals of a recycling that need no I/O.
+fn check_bound(seg_size: u64, bound: u64, append_pos: u64) -> Result<(), StoreError> {
     check_seg_size(seg_size)?;
     if bound > append_pos {
         return Err(invalid(format!(
             "bound {bound} is above the append position {append_pos}"
         )));
     }
-    let listed = list_segments(env, seg_size)?;
-    let sources: Vec<u64> = listed
-        .iter()
-        .copied()
-        .filter(|first| first.checked_add(seg_size).is_some_and(|end| end <= bound))
-        .collect();
-    if sources.is_empty() {
-        return Ok(Vec::new());
-    }
-    // The highest name a segment file holds, or 0 when none does, and the
-    // append position's segment: the first target lies above both.
-    let highest = listed.last().copied().unwrap_or(0);
-    let above = highest.max(segment_first(append_pos, seg_size));
-    // Every target is fixed, and checked, before the first rename, so an
-    // impossible name refuses the whole recycling with nothing renamed.
-    let count = sources.len();
-    let no_name = || {
-        invalid(format!(
-            "no segment name above {above} for {count} segments that ends inside a u64"
-        ))
+    Ok(())
+}
+
+/// The next recycling, `(source, target)`, among the segments `present`, in
+/// ascending order: the lowest of them, if it is wholly below `bound`, and one
+/// segment above the highest of them and above `append_pos`'s.
+fn next_recycling(
+    present: &[u64],
+    seg_size: u64,
+    bound: u64,
+    append_pos: u64,
+) -> Result<Option<(u64, u64)>, StoreError> {
+    let (Some(&source), Some(&highest)) = (present.first(), present.last()) else {
+        return Ok(None);
     };
-    let mut target = above.checked_add(seg_size).ok_or_else(no_name)?;
-    let mut plan = Vec::with_capacity(count);
-    for source in sources {
-        // The target must be a segment: one that ends inside a `u64`.
-        if target.checked_add(seg_size).is_none() {
-            return Err(no_name());
-        }
-        plan.push((source, target));
-        target = target.checked_add(seg_size).ok_or_else(no_name)?;
+    if source.checked_add(seg_size).is_none_or(|end| end > bound) {
+        return Ok(None);
     }
-    for (source, target) in &plan {
-        env.rename(&segment_path(*source), &segment_path(*target))?;
-        // Durable before the next rename (I-WAL-START).
-        env.sync_dir(WAL_DIR)?;
+    let above = highest.max(segment_first(append_pos, seg_size));
+    let target = above
+        .checked_add(seg_size)
+        .filter(|t| t.checked_add(seg_size).is_some());
+    match target {
+        Some(target) => Ok(Some((source, target))),
+        None => Err(invalid(format!(
+            "no segment name above {above} ends inside a u64"
+        ))),
     }
-    Ok(plan)
+}
+
+/// Renames a segment and makes the rename durable (I-WAL-START).
+fn rename_segment<E: Env>(env: &E, source: u64, target: u64) -> Result<(), StoreError> {
+    env.rename(&segment_path(source), &segment_path(target))?;
+    env.sync_dir(WAL_DIR)?;
+    Ok(())
 }

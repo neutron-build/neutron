@@ -17,10 +17,10 @@ use nucleus_store::ckpt::{
     Checkpointer, CkptPoint, CommitSide, CreateOptions, WalCut, create_for_tests,
 };
 use nucleus_store::entry::{Tag, encode_value, entry_key};
-use nucleus_store::poison::Context;
-use nucleus_store::sync::StdPrimitives;
-use nucleus_store::wal::append::{Appender, Resume};
-use nucleus_store::wal::segment::{ensure_segment, recycle_below, segment_first};
+use nucleus_store::sync::{Primitives, StdPrimitives};
+use nucleus_store::wal::append::{Appended, Resume};
+use nucleus_store::wal::store::{StoreWal, WalOptions};
+use nucleus_store::wal::writer::CommitMode;
 use nucleus_store::wal::{Body, Op, PREV_NONE, Record, TxnId};
 
 use super::disk::Note;
@@ -40,6 +40,9 @@ const LIFE: u64 = 16;
 pub const BOOT: u32 = 3;
 /// The frames of a one-caller pool at its minimum.
 pub const FRAMES: u32 = 34;
+
+/// The WAL buffer of the tests.
+pub const W_BUF: u64 = 4096;
 
 /// What the tests create a store with.
 pub const OPTIONS: CreateOptions = CreateOptions {
@@ -92,78 +95,72 @@ pub fn replay(tree: &mut Tree, ts: u64) {
     }
 }
 
-/// The WAL's state in a [`Side`].
-struct Wal<E: Env + 'static>
-where
-    E::File: Send + Sync,
-{
-    app: Appender<'static, E>,
-    /// The last ts appended.
-    hi: u64,
-    /// Where each commit not yet covered by a flip starts, and the record
-    /// before it.
-    starts: BTreeMap<u64, (u64, (u64, u32))>,
+/// What the workload counts for itself.
+#[derive(Default)]
+struct Book {
+    /// The transactions begun.
+    txns: u64,
+    /// The last ts given.
+    given: u64,
+    /// The end of each commit's record, once its append has returned.
+    ends: BTreeMap<u64, u64>,
+    /// The apply frontier, the commits applied above it, and those that a
+    /// thread applies now.
+    frontier: u64,
+    above: BTreeSet<u64>,
+    busy: BTreeSet<u64>,
 }
 
-/// The commit side of the tests, over card A-6b's serial appender: the real
-/// record bytes, segments, syncs and recycling.
-pub struct Side<E: Env + 'static>
+/// The commit side of the tests: the store's WAL over the group-commit writer
+/// (card A-7c-B), and the workload's own count of commits and applies.
+pub struct Side<E, P: Primitives = StdPrimitives>
 where
+    E: Env + Send + Sync + 'static,
     E::File: Send + Sync,
 {
-    env: &'static E,
-    wal: Mutex<Wal<E>>,
-    /// The apply frontier, and the commits applied above it.
-    applied: Mutex<(u64, BTreeSet<u64>)>,
+    pub wal: StoreWal<E, P>,
+    book: Arc<Mutex<Book>>,
     /// Asked at each call under the gate.
     pub under_gate: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
 }
 
-impl<E: Env + 'static> Side<E>
+impl<E, P: Primitives> Side<E, P>
 where
+    E: Env + Clone + Send + Sync + 'static,
     E::File: Send + Sync,
 {
-    fn new(env: &'static E) -> Result<Self, StoreError> {
-        let at = Resume {
-            append_pos: 0,
-            prev_lsn: PREV_NONE.0,
-            prev_crc: PREV_NONE.1,
-            durable_end: 0,
+    fn new(env: &E, pool: &Arc<Pool<E::File, P>>) -> Result<Self, StoreError> {
+        let opts = WalOptions {
+            seg_size: u64::from(SEG),
+            boot: BOOT,
+            at: Resume {
+                append_pos: 0,
+                prev_lsn: PREV_NONE.0,
+                prev_crc: PREV_NONE.1,
+                durable_end: 0,
+            },
+            frontier: 0,
+            w_buf: W_BUF,
         };
+        let book: Arc<Mutex<Book>> = Arc::default();
+        let from = Arc::clone(&book);
+        let frontier = Arc::new(move || Ok(lock(&from).frontier));
         Ok(Side {
-            env,
-            wal: Mutex::new(Wal {
-                app: Appender::new(env, u64::from(SEG), BOOT, at)?,
-                hi: 0,
-                starts: BTreeMap::new(),
-            }),
-            applied: Mutex::default(),
+            wal: StoreWal::new(Arc::new(env.clone()), Arc::clone(pool), &opts, frontier)?,
+            book,
             under_gate: Mutex::new(None),
         })
     }
+}
 
-    /// Append commit `ts`.
-    fn append(&self, ts: u64) -> Result<(), StoreError> {
-        let mut w = lock(&self.wal);
-        let mut prev = w.app.chain_head();
-        let bytes = [ts as u8; 130];
-        let at = w.app.append(&Record {
-            txn: TxnId { boot: BOOT, n: ts },
-            body: Body::Commit {
-                commit_ts: ts,
-                ops: vec![Op::Ddl { bytes: &bytes }],
-            },
-        })?;
-        if let Some(end) = at.segment_end {
-            prev = end;
-        }
-        w.starts.insert(ts, (at.lsn, prev));
-        w.hi = ts;
-        Ok(())
-    }
-
-    fn sync(&self) -> Result<u64, StoreError> {
-        lock(&self.wal).app.sync()
+impl<E, P: Primitives> Side<E, P>
+where
+    E: Env + Send + Sync + 'static,
+    E::File: Send + Sync,
+{
+    /// The apply frontier.
+    pub fn frontier(&self) -> u64 {
+        lock(&self.book).frontier
     }
 
     fn asked(&self) {
@@ -174,68 +171,54 @@ where
 }
 
 /// A shared [`Side`], as the checkpointer owns it.
-pub struct Shared<E: Env + 'static>(pub Arc<Side<E>>)
+pub struct Shared<E, P: Primitives>(pub Arc<Side<E, P>>)
 where
+    E: Env + Send + Sync + 'static,
     E::File: Send + Sync;
 
-impl<E: Env + 'static> CommitSide for Shared<E>
+impl<E, P: Primitives> CommitSide for Shared<E, P>
 where
+    E: Env + Send + Sync + 'static,
     E::File: Send + Sync,
 {
     fn applied(&self) -> Result<u64, StoreError> {
         self.0.asked();
-        Ok(lock(&self.0.applied).0)
+        CommitSide::applied(&self.0.wal)
     }
 
     fn cut(&self, t: u64) -> Result<WalCut, StoreError> {
         self.0.asked();
-        let mut w = lock(&self.0.wal);
-        w.starts.retain(|ts, _| *ts > t);
-        let end = w.app.position();
-        let (start, prev) = match w.starts.values().next() {
-            Some(first) => *first,
-            None => (end, w.app.chain_head()),
-        };
-        Ok(WalCut {
-            ckpt_end: end,
-            ts_hi: w.hi,
-            start,
-            start_prev: prev.0,
-            start_prev_crc: prev.1,
-        })
+        self.0.wal.cut(t)
     }
 
     fn make_durable(&self, cut: &WalCut) -> Result<u64, StoreError> {
-        let size = u64::from(SEG);
-        let done = self.0.sync()?;
-        ensure_segment(self.0.env, size, segment_first(cut.start, size))?;
-        Ok(done)
+        self.0.wal.make_durable(cut)
     }
 
     fn recycle_below(&self, bound: u64) -> Result<(), StoreError> {
-        let at = lock(&self.0.wal).app.position();
-        recycle_below(self.0.env, u64::from(SEG), bound, at).map(|_| ())
+        self.0.wal.recycle_below(bound)
     }
 }
 
 /// A store under the workload.
-pub struct Work<E: Env + 'static>
+pub struct Work<E, P: Primitives = StdPrimitives>
 where
+    E: Env + Send + Sync + 'static,
     E::File: Send + Sync,
 {
-    pub pool: Arc<Pool<E::File, StdPrimitives>>,
-    pub side: Arc<Side<E>>,
+    pub pool: Arc<Pool<E::File, P>>,
+    pub side: Arc<Side<E, P>>,
     pub root: u64,
     say: Arc<dyn Fn(Note) + Send + Sync>,
 }
 
 /// The checkpointer of a [`Work`].
-pub type Ckpt<E> = Checkpointer<<E as Env>::File, Shared<E>, StdPrimitives>;
+pub type Ckpt<E, P = StdPrimitives> = Checkpointer<<E as Env>::File, Shared<E, P>, P>;
 
-impl<E: Env + Clone + 'static> Work<E>
+impl<E> Work<E>
 where
+    E: Env + Clone + Send + Sync + 'static,
     E::File: Send + Sync,
-    E: Send + Sync,
 {
     /// Create a store in `env` and a checkpointer over it, for one thread.
     pub fn create(
@@ -251,18 +234,31 @@ where
         callers: u32,
         say: Arc<dyn Fn(Note) + Send + Sync>,
     ) -> Result<(Arc<Work<E>>, Ckpt<E>), StoreError> {
+        Self::create_in(env, callers, say)
+    }
+}
+
+impl<E, P: Primitives> Work<E, P>
+where
+    E: Env + Clone + Send + Sync + 'static,
+    E::File: Send + Sync,
+{
+    /// [`Work::create_for`] over any primitives.
+    pub fn create_in(
+        env: &E,
+        callers: u32,
+        say: Arc<dyn Fn(Note) + Send + Sync>,
+    ) -> Result<(Arc<Self>, Ckpt<E, P>), StoreError> {
         let opts = CreateOptions {
             frames: FRAMES * callers,
             callers,
             ..OPTIONS
         };
-        let made = create_for_tests::<E, StdPrimitives>(env, &opts, FANOUT, None)?;
+        let made = create_for_tests::<E, P>(env, &opts, FANOUT, None)?;
         say(Note::Created(made.meta.clone()));
-        // A test's few environments may stay for its whole run.
-        let env: &'static E = Box::leak(Box::new(env.clone()));
         let work = Arc::new(Work {
             pool: Arc::clone(&made.pool),
-            side: Arc::new(Side::new(env)?),
+            side: Arc::new(Side::new(env, &made.pool)?),
             root: made.meta.dir_root,
             say,
         });
@@ -271,25 +267,45 @@ where
         Ok((work, ckpt))
     }
 
-    /// Raise a failure of the test's own commit path as the store's would be.
-    fn raised<T>(&self, out: Result<T, StoreError>) -> Result<T, StoreError> {
-        out.map_err(|e| {
-            let e = self.pool.raise(e, Context::Operation);
-            self.pool.broadcast();
-            e
-        })
+    /// Append the next commit and write it; make it durable with `ack`.
+    pub fn commit(&self, ack: bool) -> Result<(), StoreError> {
+        let (ts, at) = self.append(130)?;
+        self.side.wal.commit(at.end, CommitMode::Off)?;
+        if ack {
+            self.ack(ts, at.end)?;
+        }
+        Ok(())
     }
 
-    /// Append the next commit, and make every appended one durable with `ack`.
-    pub fn commit(&self, ack: bool) -> Result<(), StoreError> {
-        self.pool.poison().check()?;
-        let ts = lock(&self.side.wal).hi + 1;
-        (self.say)(Note::Appended(ts));
-        self.raised(self.side.append(ts))?;
-        if ack {
-            self.raised(self.side.sync())?;
-            (self.say)(Note::Acked(ts));
-        }
+    /// Append the next commit, with `len` bytes in its one op.
+    pub fn append(&self, len: usize) -> Result<(u64, Appended), StoreError> {
+        let n = {
+            let mut b = lock(&self.side.book);
+            b.txns += 1;
+            b.txns
+        };
+        let bytes = vec![n as u8; len];
+        let record = Record {
+            txn: TxnId { boot: BOOT, n },
+            body: Body::Commit {
+                commit_ts: 1,
+                ops: vec![Op::Ddl { bytes: &bytes }],
+            },
+        };
+        let (at, ts) = self.side.wal.append_commit(&record, || {
+            let mut b = lock(&self.side.book);
+            b.given += 1;
+            (self.say)(Note::Appended(b.given));
+            Ok(b.given)
+        })?;
+        lock(&self.side.book).ends.insert(ts, at.end);
+        Ok((ts, at))
+    }
+
+    /// Wait until commit `ts`, whose record ends at `end`, is durable.
+    pub fn ack(&self, ts: u64, end: u64) -> Result<(), StoreError> {
+        self.side.wal.commit(end, CommitMode::On)?;
+        (self.say)(Note::Acked(ts));
         Ok(())
     }
 
@@ -300,13 +316,24 @@ where
 
     /// Apply the oldest commit not applied yet, or the `newest`.
     fn apply_one(&self, newest: bool) -> Result<bool, StoreError> {
-        let hi = lock(&self.side.wal).hi;
-        let open: Vec<u64> = {
-            let a = lock(&self.side.applied);
-            (a.0 + 1..=hi).filter(|ts| !a.1.contains(ts)).collect()
-        };
-        let Some(&ts) = (if newest { open.last() } else { open.first() }) else {
-            return Ok(false);
+        let ts = {
+            let mut b = lock(&self.side.book);
+            let mut open = b.ends.range(b.frontier + 1..).map(|(ts, _)| *ts);
+            let done = |ts: u64| ts <= b.frontier || b.above.contains(&ts);
+            // A commit takes away what the one `LIFE` before it put, so it
+            // waits for that one, as a conflicting apply does.
+            let free =
+                |ts: &u64| !done(*ts) && !b.busy.contains(ts) && (*ts <= LIFE || done(*ts - LIFE));
+            let ts = if newest {
+                open.rfind(free)
+            } else {
+                open.find(free)
+            };
+            let Some(ts) = ts else {
+                return Ok(false);
+            };
+            b.busy.insert(ts);
+            ts
         };
         let tree = BTree::at(&self.pool, self.root);
         for (k, v) in puts(ts) {
@@ -317,12 +344,17 @@ where
                 tree.delete(&k)?;
             }
         }
-        let mut a = lock(&self.side.applied);
-        a.1.insert(ts);
-        while let Some(next) = Some(a.0 + 1).filter(|n| a.1.contains(n)) {
-            a.1.remove(&next);
-            a.0 = next;
-        }
+        let upto = {
+            let mut b = lock(&self.side.book);
+            b.busy.remove(&ts);
+            b.above.insert(ts);
+            while let Some(next) = Some(b.frontier + 1).filter(|n| b.above.contains(n)) {
+                b.above.remove(&next);
+                b.frontier = next;
+            }
+            b.frontier
+        };
+        self.side.wal.applied(upto)?;
         Ok(true)
     }
 
@@ -364,7 +396,13 @@ where
             }
         }
     }
+}
 
+impl<E> Work<E>
+where
+    E: Env + Clone + Send + Sync + 'static,
+    E::File: Send + Sync,
+{
     /// The whole run: `ckpts` checkpoints, each with commits between. At each
     /// flip the last commit is applied and the one before it is not, so the
     /// image holds entries above `T` (I-CKPT-AT-T (b)).
@@ -373,7 +411,20 @@ where
         ckpts: u64,
         say: Arc<dyn Fn(Note) + Send + Sync>,
     ) -> Result<(), StoreError> {
-        let (work, ckpt) = Work::create(env, say)?;
+        Self::run_beside(env, 1, ckpts, say, |_| {})
+    }
+
+    /// [`Work::run`] with `callers` threads in the pool, after telling `made`
+    /// of the store.
+    pub fn run_beside(
+        env: &E,
+        callers: u32,
+        ckpts: u64,
+        say: Arc<dyn Fn(Note) + Send + Sync>,
+        made: impl FnOnce(&Arc<Work<E>>),
+    ) -> Result<(), StoreError> {
+        let (work, ckpt) = Work::create_for(env, callers, say)?;
+        made(&work);
         let failed = Arc::new(Mutex::new(None));
         {
             let (work, failed) = (Arc::clone(&work), Arc::clone(&failed));

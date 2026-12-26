@@ -6,6 +6,11 @@
 //! `sync_data` covers written bytes, `sync_all` a `set_len` too, `sync_dir` a
 //! directory's entries). Each crash state is the durable part and some of the
 //! unsynced operations, one of which may be torn.
+//!
+//! A sync covers what was there when it began, and one that fails loses it: no
+//! later sync makes it durable, though a crash may still keep it (the least
+//! ENV-SYNCFAIL-1 promises). A test may run something inside a call, and may
+//! yield in each call that acts, for a harness.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -38,13 +43,16 @@ pub enum Op {
     CreateDir(String),
     Create(String, usize),
     Rename(String, String),
-    SyncDir(String),
+    /// The syncs, each with the length of the log when it began.
+    SyncDir(String, usize),
     Write(usize, u64, Vec<u8>),
     SetLen(usize, u64),
-    SyncData(usize),
-    SyncAll(usize),
-    /// A call that changes nothing: a read, a length, an open, a listing.
-    Quiet,
+    SyncData(usize, usize),
+    SyncAll(usize, usize),
+    /// The sync that failed: what it covered is lost.
+    Lost(Box<Op>),
+    /// A call that changes nothing, by name: a read, a length, an open, a listing.
+    Quiet(&'static str),
     /// The call that was made to fail, and whether it could change anything.
     Failed(&'static str, bool),
     Note(Note),
@@ -53,7 +61,10 @@ pub enum Op {
 impl Op {
     /// A call that can change the disk or make a change durable.
     pub fn acts(&self) -> bool {
-        !matches!(self, Op::Quiet | Op::Note(_) | Op::Failed(_, false))
+        !matches!(
+            self,
+            Op::Quiet(_) | Op::Note(_) | Op::Lost(_) | Op::Failed(_, false)
+        )
     }
 }
 
@@ -65,6 +76,21 @@ struct Log {
     files: usize,
     calls: usize,
     fail: Option<usize>,
+    /// The calls of each name.
+    of: BTreeMap<&'static str, usize>,
+    /// The calls to fail, by name and count.
+    fail_of: Vec<(&'static str, usize)>,
+    /// What runs inside a call, by its number, or by its name and count.
+    during: Vec<(When, Box<dyn FnOnce() + Send>)>,
+    /// Called inside each call that acts.
+    pause: Option<fn()>,
+}
+
+/// A call to run something in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum When {
+    Call(usize),
+    Of(&'static str, usize),
 }
 
 /// A `MemEnv` that logs.
@@ -81,12 +107,31 @@ pub struct LogFile {
     log: Arc<Mutex<Log>>,
 }
 
-/// Count a call; fail it if it is the one.
-fn enter(log: &Mutex<Log>, op: &'static str, acts: bool) -> Result<(), EnvError> {
+/// Count a call, run what the test placed in it, and fail it if it is the one.
+/// The answer is the length of the log when it began.
+fn enter(log: &Mutex<Log>, op: &'static str, acts: bool) -> Result<usize, EnvError> {
+    let (from, n, of, run, pause) = {
+        let mut l = lock(log);
+        let n = l.calls;
+        l.calls += 1;
+        let count = l.of.entry(op).or_insert(0);
+        let of = *count;
+        *count += 1;
+        let at = l
+            .during
+            .iter()
+            .position(|(w, _)| [When::Call(n), When::Of(op, of)].contains(w));
+        let run = at.map(|i| l.during.remove(i).1);
+        (l.ops.len(), n, of, run, l.pause.filter(|_| acts))
+    };
+    if let Some(run) = run {
+        run();
+    }
+    if let Some(pause) = pause {
+        pause();
+    }
     let mut l = lock(log);
-    let n = l.calls;
-    l.calls += 1;
-    if l.fail == Some(n) {
+    if l.fail == Some(n) || l.fail_of.contains(&(op, of)) {
         l.ops.push(Op::Failed(op, acts));
         return Err(EnvError::Io {
             op,
@@ -95,7 +140,25 @@ fn enter(log: &Mutex<Log>, op: &'static str, acts: bool) -> Result<(), EnvError>
             detail: format!("call {n}"),
         });
     }
-    Ok(())
+    if !acts {
+        l.ops.push(Op::Quiet(op));
+    }
+    Ok(from)
+}
+
+/// A sync: logged with where it began, or lost.
+fn sync(log: &Mutex<Log>, name: &'static str, op: impl Fn(usize) -> Op) -> Result<(), EnvError> {
+    let from = lock(log).ops.len();
+    match enter(log, name, true) {
+        Ok(_) => {
+            lock(log).ops.push(op(from));
+            Ok(())
+        }
+        Err(e) => {
+            lock(log).ops.push(Op::Lost(Box::new(op(from))));
+            Err(e)
+        }
+    }
 }
 
 impl LogEnv {
@@ -125,6 +188,30 @@ impl LogEnv {
         lock(&self.log).calls
     }
 
+    /// Run `f` inside the call `when`, before it does anything.
+    pub fn during(&self, when: When, f: impl FnOnce() + Send + 'static) {
+        lock(&self.log).during.push((when, Box::new(f)));
+    }
+
+    /// Fail the `n`-th call of `op` from now on, counted from 0. The answer is
+    /// that call, for [`LogEnv::during`].
+    pub fn fail_next(&self, op: &'static str, n: usize) -> When {
+        let mut l = lock(&self.log);
+        let at = l.of.get(op).copied().unwrap_or(0) + n;
+        l.fail_of.push((op, at));
+        When::Of(op, at)
+    }
+
+    /// The `n`-th call of `op` from now on, counted from 0.
+    pub fn next(&self, op: &'static str, n: usize) -> When {
+        When::Of(op, lock(&self.log).of.get(op).copied().unwrap_or(0) + n)
+    }
+
+    /// Yield inside each call that acts, from now on.
+    pub fn pausing(&self, pause: fn()) {
+        lock(&self.log).pause = Some(pause);
+    }
+
     fn push(&self, op: Op) {
         lock(&self.log).ops.push(op);
     }
@@ -145,7 +232,6 @@ impl Env for LogEnv {
             l.ops.push(Op::Create(path.into(), id));
             id
         } else {
-            l.ops.push(Op::Quiet);
             l.names[path]
         };
         drop(l);
@@ -164,10 +250,8 @@ impl Env for LogEnv {
     }
 
     fn sync_dir(&self, path: &str) -> Result<(), EnvError> {
-        enter(&self.log, "sync_dir", true)?;
-        self.inner.sync_dir(path)?;
-        self.push(Op::SyncDir(path.into()));
-        Ok(())
+        sync(&self.log, "sync_dir", |from| Op::SyncDir(path.into(), from))?;
+        self.inner.sync_dir(path)
     }
 
     fn rename(&self, from: &str, to: &str) -> Result<(), EnvError> {
@@ -175,7 +259,8 @@ impl Env for LogEnv {
         self.inner.rename(from, to)?;
         let mut l = lock(&self.log);
         let id = l.names.remove(from).unwrap();
-        l.names.insert(to.into(), id);
+        // S-STORE §12.1: a recycling takes a name that no segment file holds.
+        assert!(l.names.insert(to.into(), id).is_none(), "{to} is taken");
         l.ops.push(Op::Rename(from.into(), to.into()));
         Ok(())
     }
@@ -227,13 +312,11 @@ impl File for LogFile {
     }
 
     fn sync_data(&self) -> Result<(), EnvError> {
-        enter(&self.log, "sync_data", true)?;
-        self.did(Op::SyncData(self.id))
+        sync(&self.log, "sync_data", |from| Op::SyncData(self.id, from))
     }
 
     fn sync_all(&self) -> Result<(), EnvError> {
-        enter(&self.log, "sync_all", true)?;
-        self.did(Op::SyncAll(self.id))
+        sync(&self.log, "sync_all", |from| Op::SyncAll(self.id, from))
     }
 
     fn len(&self) -> Result<u64, EnvError> {
@@ -295,6 +378,9 @@ pub struct Crash {
     entries: BTreeMap<String, usize>,
     dirs: Vec<String>,
     loose: Vec<Loose>,
+    /// When each of `loose` was logged; `usize::MAX` once a sync lost it.
+    when: Vec<usize>,
+    steps: usize,
     /// The name each file has now.
     names: BTreeMap<String, usize>,
 }
@@ -317,9 +403,27 @@ fn put(file: &mut Vec<u8>, off: u64, bytes: &[u8], torn: bool) {
     }
 }
 
+/// Whether `sync` covers `l`, logged at `when`.
+fn covers(sync: &Op, l: &Loose, when: usize) -> bool {
+    let (of, from) = match (sync, l) {
+        (Op::SyncData(id, from), Loose::Write(i, ..)) => (i == id, from),
+        (Op::SyncAll(id, from), Loose::Write(i, ..) | Loose::SetLen(i, _)) => (i == id, from),
+        (Op::SyncDir(d, from), Loose::Entry(_, _, to)) => (parent(to) == d, from),
+        (Op::SyncDir(d, from), Loose::Dir(name)) => (parent(name) == d, from),
+        _ => return false,
+    };
+    of && when < *from
+}
+
 impl Crash {
     /// The next operation of the log happened.
     pub fn step(&mut self, op: &Op) {
+        self.happened(op);
+        self.when.resize(self.loose.len(), self.steps);
+        self.steps += 1;
+    }
+
+    fn happened(&mut self, op: &Op) {
         match op {
             Op::CreateDir(d) => self.loose.push(Loose::Dir(d.clone())),
             Op::Create(name, id) => {
@@ -335,27 +439,27 @@ impl Crash {
             }
             Op::Write(id, off, bytes) => self.loose.push(Loose::Write(*id, *off, bytes.clone())),
             Op::SetLen(id, len) => self.loose.push(Loose::SetLen(*id, *len)),
-            Op::SyncData(id) => self.settle(|l| matches!(l, Loose::Write(i, ..) if i == id)),
-            Op::SyncAll(id) => {
-                self.settle(|l| matches!(l, Loose::Write(i, ..) | Loose::SetLen(i, _) if i == id))
+            Op::SyncData(..) | Op::SyncAll(..) | Op::SyncDir(..) => self.settle(op),
+            Op::Lost(sync) => {
+                for (l, when) in self.loose.iter().zip(&mut self.when) {
+                    if covers(sync, l, *when) {
+                        *when = usize::MAX;
+                    }
+                }
             }
-            Op::SyncDir(d) => self.settle(|l| match l {
-                Loose::Entry(_, _, to) => parent(to) == d,
-                Loose::Dir(name) => parent(name) == d,
-                _ => false,
-            }),
-            Op::Quiet | Op::Failed(..) | Op::Note(_) => {}
+            Op::Quiet(_) | Op::Failed(..) | Op::Note(_) => {}
         }
     }
 
-    /// The loose operations that `which` picks become durable.
-    fn settle(&mut self, which: impl Fn(&Loose) -> bool) {
+    /// The loose operations that `sync` covers become durable.
+    fn settle(&mut self, sync: &Op) {
         let loose = std::mem::take(&mut self.loose);
-        for l in loose {
-            if which(&l) {
+        for (l, when) in loose.into_iter().zip(std::mem::take(&mut self.when)) {
+            if covers(sync, &l, when) {
                 self.apply(&l, false);
             } else {
                 self.loose.push(l);
+                self.when.push(when);
             }
         }
     }

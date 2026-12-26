@@ -19,13 +19,14 @@
 //! | Lock | Guards | Held across |
 //! |---|---|---|
 //! | `order` | `ts_hi`, the last commit ts (I-WAL-TS-ORDER) | the caller's `next_ts`, and the append critical section inside it |
-//! | `section` | the append position, the chain head, the open-chunk set, the flights | nothing: a leaf |
+//! | `section` | the append position, the chain head, the open-chunk set, the commits above the frontier, the flights | nothing: a leaf |
 //! | `queue`, with `progressed` | the two frontiers, the bytes in flight, the running sync, the stop | nothing; every wait is made under it |
-//! | `handles` | the open segments, which of them this boot made usable, and a making's failure | one segment's [`ensure_segment`], or one `open` for a sync |
+//! | `handles` | the open segments, which of them this boot made usable, and the failure of a making or a rename: the **turn** of `wal/` | one segment's [`ensure_segment`], one recycling rename with its directory sync, or one `open` for a sync |
 //!
-//! `order` then `section` is the only nesting. A thread waits only in
-//! [`Writer::commit`] and in an append that finds the buffer full, holding
-//! no lock of the writer.
+//! Two nestings: `order` then `section`, and `handles` then `section` (a
+//! rename reads the append position inside its turn). `section` is a leaf, so
+//! neither closes a ring. A thread waits only in [`Writer::commit`] and in an
+//! append that finds the buffer full, holding no lock of the writer.
 //!
 //! # Invariants this module owns
 //!
@@ -90,7 +91,28 @@
 //! - **No lost wake-up.** A waiter reads `epoch` with the state it judged,
 //!   and waits only if `epoch` has not moved since. Whatever could end a
 //!   wait, a frontier's move, a stop, and room or a new flight for an
-//!   appender, moves `epoch` under `queue` and then notifies.
+//!   appender, moves `epoch` under `queue` and then notifies. The store's
+//!   mark (below) moves no `epoch`: a waiter looks at it under `queue` in the
+//!   same hold that lets it sleep, and the broadcast ([`Writer::wake`]) takes
+//!   `queue` before it notifies.
+//! - **The flip's one entry** (§13 step 0 item 2, §12.6). [`Writer::flip`]
+//!   reads `ts_hi`, the append position, the chain head and both terms of the
+//!   replay start in one hold of `order` and, inside it, one of `section`,
+//!   and in that hold drops every commit and every member whose ts is at or
+//!   below `T`. It waits for nothing of the WAL there (mutants
+//!   CKPT-PAIR-SPLIT-READ, START-LSN-SPLIT-READ).
+//! - **One turn for `wal/`** (§12.4 "The stop"). Makings and recycling
+//!   renames run one at a time, each in one hold of `handles` from its first
+//!   change to the end of its `wal/` sync. One that fails is kept in
+//!   `Handles::failed` before the hold ends, and none is begun after it;
+//!   a panic poisons `handles`, which does the same. A rename chooses its
+//!   source and its target inside its turn (mutant WAL-DIR-TURN-SKIPPED).
+//! - **The stop and the store's mark** (§9.2). In a store
+//!   ([`Writer::in_store`]) every look at the stop looks at the poison mark
+//!   too: before an admission, in both waits, immediately before each write,
+//!   making, rename and `sync_data`. The mark from a stop, and the broadcast to
+//!   the store's other queues, are the caller's ([`crate::wal::store`],
+//!   [`crate::ckpt`]; mutant WAL-ERR-NOT-POISON).
 //!
 //! # Cost
 //!
@@ -105,10 +127,9 @@
 //!
 //! # What it does not own
 //!
-//! The ts source (B-2a), which is `next_ts`; when a transaction leaves the
-//! open-chunk set, and the replay start (A-6d; the flip's drop, A-7c); the
-//! store's poison mark, which A-7c makes from the stop and adds to the two
-//! waits; the start state at open, [`Resume`] and `frontier` (A-7d); a
+//! The ts source (B-2a), which is `next_ts`; the entry by which a transaction
+//! that ends with no marker leaves the open-chunk set (A-6d); `T` and the gate
+//! ([`crate::wal::store`], [`crate::ckpt`]); the start state at open, [`Resume`] and `frontier` (A-7d); a
 //! background flusher: an `off` commit becomes durable only with a later
 //! sync, and flights not yet written are lost when the writer is dropped;
 //! `W_buf`'s value, which has no default here.
@@ -117,11 +138,15 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::Deref;
 use std::sync::Arc;
 
+use crate::ckpt::WalCut;
+use crate::poison::{Poison, Sqlstate};
 use crate::store::StoreError;
 use crate::sync::{Condvar, Mutex, MutexGuard, Primitives, StdPrimitives};
 use crate::wal::append::{Appended, Resume};
 use crate::wal::record::SEGMENT_END_LEN;
-use crate::wal::segment::{check_seg_size, ensure_segment, segment_first, segment_path};
+use crate::wal::segment::{
+    check_seg_size, ensure_segment, recycle_lowest, segment_first, segment_path,
+};
 use crate::wal::{Body, Chain, Record, TxnId, Unsealed, encode, max_record_len, place};
 use nucleus_env::{Env, EnvError, File, OpenMode};
 
@@ -177,6 +202,29 @@ pub struct Snapshot {
     pub open: BTreeMap<u64, OpenChunk>,
 }
 
+/// The start and the `crc` of the record before another: that one's own
+/// `prev_lsn` and `prev_crc` (§12.2).
+type Prev = (u64, u32);
+
+/// A member of the open-chunk set as the section keeps it.
+struct Member {
+    /// What [`Snapshot`] shows of it.
+    chunk: OpenChunk,
+    /// The record before its first `Chunk`.
+    prev: Prev,
+}
+
+/// A `Commit` or `CommitMarker` above the apply frontier, as far as the
+/// section knows it (§12.6's first term).
+struct Above {
+    /// Its `commit_ts`.
+    ts: u64,
+    /// Its LSN.
+    lsn: u64,
+    /// The record before it.
+    prev: Prev,
+}
+
 /// One reservation's bytes on their way to the file.
 struct Flight {
     /// The append position before the reservation: the previous flight's
@@ -200,7 +248,14 @@ struct Section {
     /// The chain head.
     head: (u64, u32),
     /// The open-chunk set, by `txn.n`.
-    open: BTreeMap<u64, OpenChunk>,
+    open: BTreeMap<u64, Member>,
+    /// The commits that no flip and no [`Writer::applied`] has dropped, in ts
+    /// order, which is LSN order (I-WAL-TS-ORDER).
+    above: VecDeque<Above>,
+    /// The highest ts that was dropped from `above`.
+    dropped: u64,
+    /// A flip is taking `T`: nothing but it drops from `above`.
+    flipping: bool,
     /// Reserved and not yet below `written_end`, contiguous, in LSN order.
     flights: VecDeque<Flight>,
     /// How many of `flights`, from the front, are claimed: a claim takes
@@ -227,6 +282,8 @@ enum Stop {
     /// A write or a sync ended without a result: a panic, or an error that
     /// is not the environment's.
     Abandoned,
+    /// Another part of the store failed, with this class.
+    Store(Sqlstate),
 }
 
 impl Stop {
@@ -237,6 +294,7 @@ impl Stop {
             Stop::Abandoned => {
                 StoreError::Internal("a WAL write or sync was abandoned (S-STORE §9.2)".into())
             }
+            Stop::Store(class) => StoreError::Stopped(*class),
         }
     }
 }
@@ -281,8 +339,8 @@ struct Handles<F> {
     /// The segments [`ensure_segment`] has returned for in this boot: only
     /// these are written to (§12.5).
     ensured: BTreeSet<u64>,
-    /// The error a segment's making failed with. The making thread releases
-    /// this lock before it sets the writer's stop, and a thread that takes
+    /// The error a segment's making or a recycling rename failed with. The
+    /// failing thread releases this lock before it sets the writer's stop, and a thread that takes
     /// the lock in between must neither make the segment again nor count a
     /// sync of its own: a later `sync_all` or `sync_data` may succeed over
     /// what the failed one lost.
@@ -290,7 +348,7 @@ struct Handles<F> {
 }
 
 impl<F> Handles<F> {
-    /// The failed making, as an error.
+    /// The failed making or rename, as an error.
     fn check(&self) -> Result<(), StoreError> {
         self.failed
             .as_ref()
@@ -328,6 +386,8 @@ where
     progressed: Condvar<P>,
     /// The segments' files.
     handles: Mutex<P, Handles<FileOf<D>>>,
+    /// The store's poison mark (§9.2), or none for a writer of its own.
+    mark: Option<Arc<Poison<P>>>,
 }
 
 impl<D, P: Primitives> Writer<D, P>
@@ -393,6 +453,9 @@ where
                 pos: at.append_pos,
                 head: (at.prev_lsn, at.prev_crc),
                 open: BTreeMap::new(),
+                above: VecDeque::new(),
+                dropped: 0,
+                flipping: false,
                 flights: VecDeque::new(),
                 claimed: 0,
             }),
@@ -411,7 +474,34 @@ where
                 ensured: BTreeSet::new(),
                 failed: None,
             }),
+            mark: None,
         })
+    }
+
+    /// The writer of a store whose poison mark is `mark` (§9.2): the mark stops
+    /// the writer. Called before the writer is shared. Whoever does so has the
+    /// store's broadcast reach [`Writer::wake`], and raises each error a call
+    /// here returns, before it releases anything: that makes the mark.
+    pub fn in_store(mut self, mark: Arc<Poison<P>>) -> Self {
+        self.mark = Some(mark);
+        self
+    }
+
+    /// The stop, or the store's mark if some other part of it failed.
+    fn look(&self, q: &Queue) -> Result<(), StoreError> {
+        q.check()?;
+        self.marked()
+    }
+
+    /// The store's mark, as an error.
+    fn marked(&self) -> Result<(), StoreError> {
+        self.mark.as_ref().map_or(Ok(()), |m| m.check())
+    }
+
+    /// Wakes every waiter, which looks at the stop and at the store's mark:
+    /// the writer's part of the store's broadcast (§9.2 item 4).
+    pub fn wake(&self) {
+        self.progressed.notify_all_under(&self.queue);
     }
 
     /// Appends a `Chunk` and returns where it went (§12.4 "Append"). Its
@@ -536,7 +626,7 @@ where
         loop {
             let seen = {
                 let mut q = self.queue.lock()?;
-                q.check()?;
+                self.look(&q)?;
                 let after = q.in_flight.saturating_add(need);
                 if after <= self.w_buf {
                     q.in_flight = after;
@@ -556,7 +646,7 @@ where
             // reserved yet: a publish, a new flight, a returned admission or
             // a stop moves `epoch`.
             let mut q = self.queue.lock()?;
-            q.check()?;
+            self.look(&q)?;
             if q.epoch == seen {
                 q.hungry += 1;
                 let mut q = self.progressed.wait(q)?;
@@ -584,17 +674,12 @@ where
         match set {
             SetEntry::None => {}
             SetEntry::Chunk(n) => {
-                let member = s.open.entry(n).or_insert(OpenChunk {
-                    first_lsn: placed.lsn,
-                    marker_ts: None,
-                });
-                // Only a member that was there already can be refused.
-                if member.marker_ts.is_some() {
+                if s.open.get(&n).is_some_and(|m| m.chunk.marker_ts.is_some()) {
                     return Err(invalid("a Chunk after its transaction's CommitMarker"));
                 }
             }
             SetEntry::Marker(n) => match s.open.get_mut(&n) {
-                Some(member) if member.marker_ts.is_none() => member.marker_ts = ts,
+                Some(m) if m.chunk.marker_ts.is_none() => m.chunk.marker_ts = ts,
                 _ => return Err(invalid("a CommitMarker of no open chunked transaction")),
             },
         }
@@ -610,6 +695,23 @@ where
             writes.push((q, sealed.into_bytes()));
         }
         let chain = s.chain(placed.lsn);
+        let prev = s.head;
+        if let SetEntry::Chunk(n) = set {
+            s.open.entry(n).or_insert(Member {
+                chunk: OpenChunk {
+                    first_lsn: placed.lsn,
+                    marker_ts: None,
+                },
+                prev,
+            });
+        }
+        if let Some(ts) = ts {
+            s.above.push_back(Above {
+                ts,
+                lsn: placed.lsn,
+                prev,
+            });
+        }
         let sealed = match ts {
             Some(ts) => rec.seal_at(chain, ts),
             None => rec.seal(chain),
@@ -662,7 +764,11 @@ where
             for (lsn, bytes) in writes {
                 self.check()?;
                 let seg = segment_first(lsn, self.seg_size);
-                self.usable(seg)?.write_at(lsn - seg, &bytes)?;
+                let file = self.usable(seg)?;
+                // The making may have been long: §9.2 item 5's look comes
+                // immediately before the write.
+                self.marked()?;
+                file.write_at(lsn - seg, &bytes)?;
             }
             self.publish(first)
         })?;
@@ -712,7 +818,7 @@ where
     pub fn sync_ready(&self) -> Result<bool, StoreError> {
         let (from, to) = {
             let mut q = self.queue.lock()?;
-            q.check()?;
+            self.look(&q)?;
             if q.syncing || q.written <= q.durable {
                 return Ok(false);
             }
@@ -727,7 +833,9 @@ where
             let mut seg = segment_first(from, self.seg_size);
             while seg <= last {
                 self.check()?;
-                self.syncable(seg)?.sync_data()?;
+                let file = self.syncable(seg)?;
+                self.marked()?;
+                file.sync_data()?;
                 // `last` is below `u64::MAX`, so a saturated sum ends the
                 // loop.
                 seg = seg.saturating_add(self.seg_size);
@@ -767,7 +875,7 @@ where
         loop {
             let (seen, written) = {
                 let q = self.queue.lock()?;
-                q.check()?;
+                self.look(&q)?;
                 if q.reached(end, mode) {
                     return Ok(());
                 }
@@ -787,7 +895,7 @@ where
             // Others hold what this waits for, claimed or syncing; each ends
             // in a move of `epoch`.
             let q = self.queue.lock()?;
-            q.check()?;
+            self.look(&q)?;
             if q.epoch == seen {
                 drop(self.progressed.wait(q)?);
             }
@@ -806,8 +914,143 @@ where
             position: s.pos,
             head: s.head,
             ts_hi: *ts_hi,
-            open: s.open.clone(),
+            open: s.open.iter().map(|(n, m)| (*n, m.chunk)).collect(),
         })
+    }
+
+    /// Every commit at or below `upto` is applied: the section forgets them,
+    /// so that it keeps no more of them than there are commits between their
+    /// append and their apply. The commit path calls it as its apply frontier
+    /// moves; `upto` is never above that frontier. It frees memory and decides
+    /// nothing: between [`Writer::flip_begins`] and [`Writer::flip`] it does
+    /// nothing.
+    ///
+    /// # Errors
+    /// `Poisoned` alone.
+    pub fn applied(&self, upto: u64) -> Result<(), StoreError> {
+        let mut s = self.section.lock()?;
+        if !s.flipping {
+            s.drop_through(upto);
+        }
+        Ok(())
+    }
+
+    /// Before a flip reads `T`: from here on nothing is forgotten above the `T`
+    /// it will read, though the frontier may move again before
+    /// [`Writer::flip`].
+    ///
+    /// # Errors
+    /// `Poisoned` alone.
+    pub fn flip_begins(&self) -> Result<(), StoreError> {
+        self.section.lock()?.flipping = true;
+        Ok(())
+    }
+
+    /// The WAL at a flip whose apply frontier is `t` (§13 step 0 item 2), read
+    /// in one entry to the I-WAL-TS-ORDER section and, inside it, one to the
+    /// append critical section. The caller holds the epoch gate exclusively.
+    ///
+    /// `start` is §12.6's: the first commit above `t`, or the first `Chunk` of
+    /// a transaction with no marker or one above `t`, or the append position,
+    /// whichever is lowest, with the record before it. The same entry drops
+    /// what is at or below `t`. Like [`Writer::snapshot`] it reports, and does
+    /// not look at the stop; nor does it wait for anything of the WAL.
+    ///
+    /// # Errors
+    /// `Internal` if a commit above `t` was forgotten: the caller of
+    /// [`Writer::applied`] named one that was not applied.
+    pub fn flip(&self, t: u64) -> Result<WalCut, StoreError> {
+        let ts_hi = self.order.lock()?;
+        let mut s = self.section.lock()?;
+        s.flipping = false;
+        if s.dropped > t {
+            return Err(StoreError::Internal(format!(
+                "commit {} is forgotten and the flip's T is {t} (S-STORE §12.6)",
+                s.dropped
+            )));
+        }
+        s.drop_through(t);
+        s.open
+            .retain(|_, m| m.chunk.marker_ts.is_none_or(|ts| ts > t));
+        let mut first = (s.pos, s.head);
+        if let Some(a) = s.above.front() {
+            first = (a.lsn, a.prev);
+        }
+        for m in s.open.values() {
+            if m.chunk.first_lsn < first.0 {
+                first = (m.chunk.first_lsn, m.prev);
+            }
+        }
+        Ok(WalCut {
+            ckpt_end: s.pos,
+            ts_hi: *ts_hi,
+            start: first.0,
+            start_prev: first.1.0,
+            start_prev_crc: first.1.1,
+        })
+    }
+
+    /// Step 1 (§13): returns once every byte below `cut.ckpt_end` is written
+    /// and synced, and the segment that holds `cut.start` exists durably with
+    /// its length. The answer is `durable_end`.
+    ///
+    /// A start below the append position lies in a segment that holds a
+    /// record, so it was made before that record was written. One at the
+    /// append position, at a segment's first LSN, may have no segment yet: it
+    /// is made here, in the turn and by the write rule's own path (mutant
+    /// START-SEG-NOT-ENSURED).
+    ///
+    /// # Errors
+    /// As [`Writer::commit`]'s.
+    pub fn make_durable(&self, cut: &WalCut) -> Result<u64, StoreError> {
+        self.commit(cut.ckpt_end, CommitMode::On)?;
+        let seg = segment_first(cut.start, self.seg_size);
+        if cut.start == cut.ckpt_end && cut.start == seg {
+            self.guarded(|| {
+                self.check()?;
+                self.usable(seg).map(|_| ())
+            })?;
+        }
+        Ok(self.frontiers()?.1)
+    }
+
+    /// Step 6 (§13; §12.1): recycles the segments wholly below `bound`, a
+    /// durable meta's `wal_start_lsn`, lowest first. Each rename takes one turn
+    /// of `handles`, with the makings: inside it the source and the target are
+    /// chosen, the rename and its directory sync are made, and a failure of
+    /// either is kept where a sync looks for a failed making, before the turn
+    /// ends (A-6c-F3).
+    ///
+    /// # Errors
+    /// The stop; an environment's failure, which stops the writer; `Internal`
+    /// for a `bound` above `durable_end`.
+    pub fn recycle_below(&self, bound: u64) -> Result<(), StoreError> {
+        let durable = self.frontiers()?.1;
+        if bound > durable {
+            return Err(StoreError::Internal(format!(
+                "recycling below {bound}, above durable_end {durable} (S-STORE §13)"
+            )));
+        }
+        while self.recycle_one(bound)? {}
+        Ok(())
+    }
+
+    /// One turn of [`Writer::recycle_below`]: whether it renamed a segment.
+    fn recycle_one(&self, bound: u64) -> Result<bool, StoreError> {
+        let mut renamed = false;
+        self.guarded(|| {
+            self.check()?;
+            let mut h = self.handles.lock()?;
+            h.check()?;
+            let pos = self.position()?;
+            let one = recycle_lowest(&*self.env, self.seg_size, bound, pos, || self.marked());
+            if let Err(StoreError::Env(e)) = &one {
+                h.failed = Some(e.clone());
+            }
+            renamed = one?.is_some();
+            Ok(())
+        })?;
+        Ok(renamed)
     }
 
     /// The append position (§12.4). It reports, and does not look at the
@@ -823,9 +1066,9 @@ where
         Ok((q.written, q.durable))
     }
 
-    /// The error the writer stopped with, if it has.
+    /// The error the writer stopped with, if it has, or the store's mark.
     fn check(&self) -> Result<(), StoreError> {
-        self.queue.lock()?.check()
+        self.look(&*self.queue.lock()?)
     }
 
     /// Tells every waiter that `q` has changed.
@@ -847,6 +1090,7 @@ where
         guard.stop = match &r {
             Ok(()) => None,
             Err(StoreError::Env(e)) => Some(Stop::Env(e.clone())),
+            Err(StoreError::Stopped(class)) => Some(Stop::Store(*class)),
             Err(_) => Some(Stop::Abandoned),
         };
         r
@@ -857,6 +1101,9 @@ where
     fn usable(&self, seg: u64) -> Result<Arc<FileOf<D>>, StoreError> {
         let mut h = self.handles.lock()?;
         h.check()?;
+        // The wait for the turn may have been long: §9.2 item 5's look, for a
+        // failure elsewhere in the store.
+        self.marked()?;
         if !h.ensured.contains(&seg) {
             let made = ensure_segment(&*self.env, self.seg_size, seg);
             if let Err(StoreError::Env(e)) = &made {
@@ -886,6 +1133,15 @@ where
 }
 
 impl Section {
+    /// Forgets the commits at or below `ts`.
+    fn drop_through(&mut self, ts: u64) {
+        while self.above.front().is_some_and(|a| a.ts <= ts) {
+            if let Some(a) = self.above.pop_front() {
+                self.dropped = a.ts;
+            }
+        }
+    }
+
     /// The chain fields of a record reserved at `lsn` now.
     fn chain(&self, lsn: u64) -> Chain {
         Chain {

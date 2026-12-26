@@ -173,7 +173,7 @@ fn a_failed_checkpoint_is_the_last() {
     }
     use CkptPoint::{ImageSynced, ImageWritten, MetaWritten, SlotsReleased};
     // Step 3, both copies of step 4, step 5, and step 6's recycling of two
-    // segments.
+    // segments, each in a turn that lists first; the last turn finds none.
     assert_eq!(
         failed,
         [
@@ -184,8 +184,10 @@ fn a_failed_checkpoint_is_the_last() {
             (SlotsReleased, "list_dir"),
             (SlotsReleased, "rename"),
             (SlotsReleased, "sync_dir"),
+            (SlotsReleased, "list_dir"),
             (SlotsReleased, "rename"),
             (SlotsReleased, "sync_dir"),
+            (SlotsReleased, "list_dir"),
         ]
     );
 
@@ -281,11 +283,12 @@ impl CommitSide for Odd {
 
 /// §9.2 "No logical failures": an error of a class that poisons nowhere is an
 /// engine invariant violation inside a checkpoint step, and a commit side that
-/// has stopped stops the pool.
+/// has stopped stops the pool, with its class or, if that marks nothing, as an
+/// invariant violation (card A-7c-A-F2; mutant STOPPED-UNMARKED).
 #[test]
 fn any_error_stops_the_store() {
     type Error = fn() -> StoreError;
-    let errors: [(Error, Sqlstate); 5] = [
+    let errors: [(Error, Sqlstate); 8] = [
         (
             || StoreError::Parameter("x".into()),
             Sqlstate::InternalError,
@@ -297,6 +300,18 @@ fn any_error_stops_the_store() {
         (
             || StoreError::Stopped(Sqlstate::DiskFull),
             Sqlstate::DiskFull,
+        ),
+        (
+            || StoreError::Stopped(Sqlstate::InvalidParameterValue),
+            Sqlstate::InternalError,
+        ),
+        (
+            || StoreError::Stopped(Sqlstate::ProgramLimitExceeded),
+            Sqlstate::InternalError,
+        ),
+        (
+            || StoreError::Stopped(Sqlstate::ObjectNotInPrerequisiteState),
+            Sqlstate::InternalError,
         ),
         (|| StoreError::Corrupt("x".into()), Sqlstate::DataCorrupted),
         (
@@ -375,4 +390,52 @@ fn a_mark_between_the_copies_stops_the_second() {
         "{out:?}"
     );
     assert_eq!(*lock(&made), [META_1[0]]);
+}
+
+/// A commit side that says what it was asked.
+struct Asked(Arc<Mutex<Vec<&'static str>>>);
+
+impl CommitSide for Asked {
+    fn applied(&self) -> Result<u64, StoreError> {
+        Idle.applied()
+    }
+    fn cut(&self, t: u64) -> Result<WalCut, StoreError> {
+        Idle.cut(t)
+    }
+    fn make_durable(&self, cut: &WalCut) -> Result<u64, StoreError> {
+        lock(&self.0).push("make_durable");
+        Idle.make_durable(cut)
+    }
+    fn recycle_below(&self, bound: u64) -> Result<(), StoreError> {
+        lock(&self.0).push("recycle_below");
+        Idle.recycle_below(bound)
+    }
+}
+
+/// §9.2 item 5: steps 1 and 6 look at the mark before they ask the WAL. The
+/// group-commit writer looks again by itself; here the side does not.
+#[test]
+fn a_marked_store_asks_the_wal_nothing() {
+    let all = ["make_durable", "recycle_below"];
+    for (at_point, asked) in [
+        (None, &all[..]),
+        (Some(CkptPoint::Flipped), &[]),
+        (Some(CkptPoint::SlotsReleased), &all[..1]),
+    ] {
+        let (_, pool) = wb_pool::<StdPrimitives>(min_f(1), 4, 300, 1, H_MIN_TEST).unwrap();
+        drop(s3_new_page(&pool, 1).unwrap());
+        let (pool, said) = (Arc::new(pool), Arc::new(Mutex::new(Vec::new())));
+        let ckpt = Checkpointer::new(Arc::clone(&pool), Asked(Arc::clone(&said)), &meta_0(), 0);
+        ckpt.set_hook(Some(Arc::new(move |at, _| {
+            if Some(at) == at_point {
+                pool.poison().mark(Sqlstate::IoError);
+            }
+        })));
+        assert_eq!(
+            ckpt.checkpoint().is_ok(),
+            at_point.is_none(),
+            "{at_point:?}"
+        );
+        assert_eq!(*lock(&said), asked, "{at_point:?}");
+    }
 }
