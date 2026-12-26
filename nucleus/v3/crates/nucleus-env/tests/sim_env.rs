@@ -193,19 +193,20 @@ fn sim_len_cap() {
     assert_life_ok(&out);
 }
 
-/// S-ENV "Namespace", the fold's query/creation rule: only root
-/// files, `wal`, and files in `wal/` exist. A creation outside them
-/// is `InvalidPath`; a query answers as missing; `wal/…` is
+/// S-ENV "Namespace", the fold's query/creation rule: only root files,
+/// directories in the root, and files in those exist. A creation outside
+/// them is `InvalidPath`; a query answers as missing; `wal/…` is
 /// `NotFound` until `create_dir("wal")`, and `list_dir("")` shows
-/// `wal` afterwards.
+/// `wal` afterwards. (Until card A-1-SIMDIR `wal` was the one directory,
+/// and `create_dir("data")` was the creation refused here.)
 #[test]
-fn sim_namespace_is_root_plus_wal() {
+fn sim_namespace_is_root_plus_one_level() {
     let mut sim = Sim::new(1, drop_all());
     let out = sim.run_life(1, None, |env, _t| {
-        let invalid = |e: &EnvError| matches!(e, EnvError::InvalidPath { why, .. } if *why == "SimEnv models the root and wal/ only");
+        let invalid = |e: &EnvError| matches!(e, EnvError::InvalidPath { why, .. } if *why == "SimEnv models the root and one level of directories");
         assert!(
-            invalid(&env.create_dir("data").unwrap_err()),
-            "create_dir(data) must be InvalidPath"
+            invalid(&env.create_dir("data/deeper").unwrap_err()),
+            "create_dir(data/deeper) must be InvalidPath"
         );
         match env.open("a/b/c", OpenMode::CreateNew) {
             Err(e) => assert!(
@@ -237,6 +238,11 @@ fn sim_namespace_is_root_plus_wal() {
         assert!(env.exists("wal")?);
         let root = env.list_dir("")?;
         assert!(root.iter().any(|n| n == "wal"), "root is {root:?}");
+        // Any other name works the same way, once it is made.
+        env.create_dir("data")?;
+        env.sync_dir("data")?;
+        assert_eq!(env.list_dir("data")?, [""; 0]);
+        assert_eq!(env.list_dir("")?, ["data", "wal"]);
         Ok(())
     });
     assert_life_ok(&out);
@@ -448,6 +454,7 @@ fn sim_life_is_deterministic() {
         f.sync_all()?;
         if t == 1 {
             env.create_dir("wal")?;
+            env.sync_dir("")?;
             let w = env.open("wal/seg", OpenMode::CreateNew)?;
             w.write_at(0, &[0xA5u8; 32])?;
             w.sync_all()?;

@@ -160,7 +160,9 @@ where
 
     /// Run a call of the writer's for a caller that holds `hold`: an error is
     /// raised as the WAL path's (§9.2) and followed by the broadcast, a panic
-    /// by both.
+    /// by both. Whatever the error, the store has failed: one of a class that
+    /// marks nothing, or a restart, is an engine invariant violation here
+    /// (§9.2 "No logical failures"; mutant TS-ERROR-UNMARKED).
     fn call<T>(
         &self,
         hold: &Hold<'_, '_, E::File, P>,
@@ -171,8 +173,26 @@ where
             .is_nothing()
             .then(|| BroadcastOnDrop { pool: &*self.pool });
         let _first = MarkOnDrop { pool: &*self.pool };
-        let out = f().map_err(|e| self.pool.raise(e, Context::Operation));
+        let out = f().map_err(|e| self.fail(e));
         self.pool.after_nothing(hold, out)
+    }
+
+    /// Marks the store for `e`, as a checkpoint's step does: a caller's
+    /// `next_ts` can give any error, a stop of its own among them.
+    fn fail(&self, e: StoreError) -> StoreError {
+        let class = e.sqlstate();
+        let e = match e {
+            StoreError::Stopped(_) if class.poisons_in_operation() => {
+                self.pool.poison().mark(class);
+                return e;
+            }
+            StoreError::Restart(_) => StoreError::Internal(format!("the WAL path restarted: {e}")),
+            e if !class.poisons_in_operation() => {
+                StoreError::Internal(format!("{} on the WAL path: {e}", class.code()))
+            }
+            e => e,
+        };
+        self.pool.raise(e, Context::Operation)
     }
 }
 

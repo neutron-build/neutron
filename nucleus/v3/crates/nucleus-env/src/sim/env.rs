@@ -3,8 +3,8 @@
 //! Work 4; PLAN-v3 §3.2's SimEnv bullet; S-STORE §15's SimEnv rows).
 //!
 //! [`Sim`] owns one seed's machine across lives: the [`SimDisk`], the
-//! fault knobs, the crash and media streams, the virtual clock, the
-//! wal-directory flag and the life count. [`Sim::run_life`] follows
+//! fault knobs, the crash and media streams, the virtual clock and the
+//! life count. [`Sim::run_life`] follows
 //! E4's `run_world` (spike `tests/sim.rs` lines 45–84): one
 //! [`SchedCore`] with the harness as task 0, one OS thread per
 //! workload task under the baton, `catch_unwind`, then `finish`.
@@ -52,19 +52,24 @@
 //!   [`LifeOutcome::halts`], and so is a refused `rand`, which still
 //!   answers 0: a body that swallows one still fails the life
 //!   (A-1b-F1 (f); `sim_halted_off_task`). A crash is not a halt.
-//! - **Namespace** (S-STORE §2's layout: root files, `wal`, files in
-//!   `wal/`). Env path `x` maps to disk `/x`, `wal/x` to `/wal/x`;
-//!   directories `""` → `/` and `wal` → `/wal/`. The E-KIND checks
-//!   come first (under a file: `exists` `Ok(false)`, the rest
-//!   `NotFound`; `wal` as a directory once the flag is set; a file as
-//!   a directory: `NotADirectory`), then the query/creation rule: a
-//!   query of a path that cannot exist here answers as missing, and
-//!   only a creation the model cannot hold is `InvalidPath`
-//!   (`sim_namespace_is_root_plus_wal`, `sim_kind_mismatches`,
-//!   `sim_sync_dir_root_and_subdir`). `create_dir("wal")` sets the
-//!   `Sim`'s wal flag — durable at once, a stated limit: a lost
-//!   `mkdir` is not simulated (E4 had the same pre-existing
-//!   directories), which is stronger than E-DURABLE, never weaker.
+//! - **Namespace** (S-STORE §2 and §2.3: root files, and directories in
+//!   the root under any name, `wal` or `wal-<id>`, with files in them).
+//!   Env path `x` maps to disk `/x`, `d/x` to `/d/x`; directories `""` →
+//!   `/` and `d` → `/d/`. The E-KIND checks come first (under a file:
+//!   `exists` `Ok(false)`, the rest `NotFound`; a directory as a file; a
+//!   file as a directory: `NotADirectory`), then the query/creation rule:
+//!   a query of a path that cannot exist here answers as missing, a file
+//!   in a missing directory is `NotFound`, and only a creation the model
+//!   cannot hold, deeper than one level, is `InvalidPath`
+//!   (`sim_namespace_is_root_plus_one_level`, `sim_kind_mismatches`,
+//!   `sim_sync_dir_root_and_subdir`).
+//! - **A directory's own entry** (E-DURABLE; card A-1-SIMDIR). A
+//!   `create_dir` is one of the root's unsynced operations, like a
+//!   `CreateNew` there, until `sync_dir("")`. A power cut or a failed
+//!   `sync_dir("")` can lose it, and the power cut then takes the
+//!   directory with every file in it, however well those were synced. The
+//!   trait can neither remove nor rename a directory, so one that a failed
+//!   sync lost is never durable again (`tests/sim_dirs.rs`).
 //! - **File ops.** `read_at` reads `min(buf.len(), cur_len − off)`
 //!   bytes through `SimDisk::read_at` so the read is recorded for
 //!   taint, and returns 0, with no disk read, at or past the end at
@@ -144,7 +149,7 @@ use crate::error::EnvError;
 use crate::path;
 use crate::rng::{self, Rng};
 use crate::sim::HasDisk;
-use crate::sim::disk::{DirLoss, FaultKnobs, MediaFault, SimDisk};
+use crate::sim::disk::{DirLoss, FaultKnobs, MediaFault, ROOT_DIR, SimDisk};
 use crate::sim::sched::{Sched, SchedCore, SchedHost, SimFail, TaskId, WaitKey, world_held_by_me};
 use crate::{Env, File, OpenMode};
 use std::collections::{BTreeMap, BTreeSet};
@@ -289,7 +294,7 @@ fn already_exists(p: &str) -> EnvError {
 fn invalid_model(p: &str) -> EnvError {
     EnvError::InvalidPath {
         path: p.to_string(),
-        why: "SimEnv models the root and wal/ only",
+        why: "SimEnv models the root and one level of directories",
     }
 }
 
@@ -343,24 +348,18 @@ fn sync_failure(op: &'static str, p: &str) -> EnvError {
     }
 }
 
-/// Whether `p` is a file path in the wal directory (`wal/<name>`).
-fn in_wal(p: &str) -> bool {
-    p.starts_with("wal/")
+/// The disk path `p` maps to as a **file** (S-ENV "Namespace"): `x`
+/// → `/x`, `d/x` → `/d/x`. `None` for a deeper path.
+fn disk_file_path(p: &str) -> Option<String> {
+    (!parent_of(p).contains('/')).then(|| format!("/{p}"))
 }
 
-/// The disk path `p` maps to as a **file** (S-ENV "Namespace"): `x`
-/// → `/x`, `wal/x` → `/wal/x`. `None` for a path deeper than one
-/// component outside `wal/` — the model holds only root files, `wal`,
-/// and files in `wal/`.
-fn disk_file_path(p: &str) -> Option<String> {
-    match p.rsplit_once('/') {
-        // A root name (`x`, or `wal` itself where no directory exists
-        // there yet).
-        None => Some(format!("/{p}")),
-        // A name in the one modelled directory.
-        Some(("wal", _)) => Some(format!("/{p}")),
-        Some(_) => None,
+/// The disk path `p` maps to as a **directory**: the root, or one in it.
+fn disk_dir_path(p: &str) -> Option<String> {
+    if p.is_empty() {
+        return Some(ROOT_DIR.to_string());
     }
+    (!p.contains('/')).then(|| format!("/{p}/"))
 }
 
 /// The lock mode a handle holds (S-ENV "Locks"; E-LOCK's same-handle
@@ -413,8 +412,8 @@ impl LockTable {
 
 /// The scheduler host of one life (S-ENV): the scheduling core, the
 /// disk — moved in from [`Sim`] for the life and back out after — the
-/// virtual clock, the per-life `rand` stream, the wal-directory flag,
-/// the per-life lock table and the life's halt record.
+/// virtual clock, the per-life `rand` stream, the per-life lock table
+/// and the life's halt record.
 struct SimWorld {
     sched: SchedCore,
     disk: Option<SimDisk>,
@@ -424,7 +423,6 @@ struct SimWorld {
     empty: SimDisk,
     clock_ns: u64,
     rand: Rng,
-    wal_dir: bool,
     locks: LockTable,
     /// Every `Halted` the layer raised in this life, in order
     /// (A-1b-F1 (f)); `run_life` moves it into [`LifeOutcome::halts`].
@@ -462,7 +460,7 @@ impl SimWorld {
         Ok(self.fail_syncs.contains(&self.syncs))
     }
 
-    /// `sync_dir` of one of the disk's two directories.
+    /// `sync_dir` of one of the disk's directories.
     fn sync_disk_dir(&mut self, dir: &str, p: &str) -> Result<(), EnvError> {
         let op = "sync_dir";
         let fails = self.sync_fails()?;
@@ -499,7 +497,7 @@ impl SimWorld {
     }
 
     /// E-KIND's under-a-file rule: whether a proper prefix of `p`
-    /// names an existing file (a root file, or `wal/<name>`).
+    /// names an existing file.
     fn under_file(&self, p: &str) -> bool {
         let comps: Vec<&str> = p.split('/').collect();
         let mut prefix = String::new();
@@ -517,28 +515,25 @@ impl SimWorld {
         false
     }
 
-    /// Whether the wal directory exists (its flag is durable at once).
-    fn wal_exists(&self) -> bool {
-        self.wal_dir
+    /// Whether `p` names a directory: the root, or one in it.
+    fn is_dir(&self, p: &str) -> bool {
+        match (disk_dir_path(p), self.disk.as_ref()) {
+            (Some(dir), Some(disk)) => disk.dir_exists(&dir),
+            _ => false,
+        }
+    }
+
+    /// Whether `p` names a file.
+    fn is_file(&self, p: &str) -> bool {
+        disk_file_path(p).is_some_and(|d| self.dstat(&d).is_some())
     }
 
     // ---- the namespace, per method (S-ENV "Namespace") ----
 
-    /// `exists`: under a file `Ok(false)`; `wal` the directory's flag
-    /// (or, in the corner no test reaches, a root file of that name);
-    /// `wal/…` only once the directory exists; a path the model
-    /// cannot hold is missing.
+    /// `exists`: a file or a directory. A path under a file, in a missing
+    /// directory or one the model cannot hold names neither.
     fn exists(&self, p: &str) -> bool {
-        if self.under_file(p) {
-            return false;
-        }
-        if p == "wal" {
-            return self.wal_exists() || self.dstat("/wal").is_some();
-        }
-        match disk_file_path(p) {
-            Some(d) if !in_wal(p) || self.wal_exists() => self.dstat(&d).is_some(),
-            _ => false,
-        }
+        self.is_dir(p) || self.is_file(p)
     }
 
     /// `open`: resolves the file id and draws a fresh per-life handle
@@ -547,17 +542,12 @@ impl SimWorld {
         if self.under_file(p) {
             return Err(not_found(p));
         }
-        if p == "wal" && self.wal_exists() {
-            // E-KIND 2: the wal directory, once it exists.
+        if self.is_dir(p) {
+            // E-KIND 2.
             return Err(match mode {
                 OpenMode::CreateNew => already_exists(p),
                 _ => is_a_directory("open", p),
             });
-        }
-        if in_wal(p) && !self.wal_exists() {
-            // Every `wal/…` path is NotFound before the directory
-            // exists (E-OPEN: the missing parent).
-            return Err(not_found(p));
         }
         let Some(d) = disk_file_path(p) else {
             // A creation the model cannot hold is InvalidPath; a
@@ -567,6 +557,10 @@ impl SimWorld {
                 _ => not_found(p),
             });
         };
+        if !self.is_dir(parent_of(p)) {
+            // E-OPEN: the missing parent.
+            return Err(not_found(p));
+        }
         match mode {
             OpenMode::Read | OpenMode::ReadWrite => {
                 let id = self.dstat(&d).ok_or_else(|| not_found(p))?;
@@ -583,91 +577,58 @@ impl SimWorld {
         }
     }
 
-    /// `create_dir`: only `wal` can be created; an existing name —
-    /// the wal directory, or a file — is `AlreadyExists`, checked
-    /// first (E-KIND); anything else is a creation the model cannot
-    /// hold. Setting the flag is durable at once (stated limit).
+    /// `create_dir`: a directory in the root, unsynced there like a new
+    /// file's name. An existing name is `AlreadyExists`, checked first
+    /// (E-KIND); a directory in a directory is a creation the model
+    /// cannot hold.
     fn create_dir(&mut self, p: &str) -> Result<(), EnvError> {
         if self.under_file(p) {
             return Err(not_found(p));
         }
-        if p == "wal" {
-            if self.wal_exists() || self.dstat("/wal").is_some() {
-                return Err(already_exists(p));
-            }
-            self.wal_dir = true;
-            return Ok(());
-        }
-        if disk_file_path(p).is_some_and(|d| self.dstat(&d).is_some()) {
+        if self.exists(p) {
             return Err(already_exists(p));
         }
-        Err(invalid_model(p))
+        if p.contains('/') {
+            return Err(invalid_model(p));
+        }
+        let disk = self.disk_mut()?;
+        disk.mkdir(&format!("/{p}"))
+            .map_err(|e| disk_internal("create_dir", p, e))
     }
 
-    /// `sync_dir`: `""` is the root, `wal` the wal directory once it
-    /// exists; a file where a directory is required is
-    /// `NotADirectory` (E-KIND 3); anything else — a missing
-    /// directory of any other name included — is `NotFound`, the
+    /// The disk path of the directory `p`, for `sync_dir` and `list_dir`: a
+    /// file there is `NotADirectory` (E-KIND 3), and anything else, a path
+    /// under a file or too deep for the model included, is `NotFound`, the
     /// query rule (never `InvalidPath`).
+    fn directory(&self, op: &'static str, p: &str) -> Result<String, EnvError> {
+        if self.is_file(p) {
+            return Err(not_a_directory(op, p));
+        }
+        disk_dir_path(p)
+            .filter(|_| self.is_dir(p))
+            .ok_or_else(|| not_found(p))
+    }
+
+    /// `sync_dir`: that directory's entries, and never its own.
     fn sync_dir(&mut self, p: &str) -> Result<(), EnvError> {
-        if self.under_file(p) {
-            return Err(not_found(p));
-        }
-        if p == "wal" {
-            if self.wal_exists() {
-                return self.sync_disk_dir(crate::sim::disk::WAL_DIR, p);
-            }
-            if self.dstat("/wal").is_some() {
-                return Err(not_a_directory("sync_dir", p));
-            }
-            return Err(not_found(p));
-        }
-        if p.is_empty() {
-            return self.sync_disk_dir(crate::sim::disk::ROOT_DIR, p);
-        }
-        if disk_file_path(p).is_some_and(|d| self.dstat(&d).is_some()) {
-            return Err(not_a_directory("sync_dir", p));
-        }
-        Err(not_found(p))
+        let dir = self.directory("sync_dir", p)?;
+        self.sync_disk_dir(&dir, p)
     }
 
     /// `rename`: E-PATH and the cross-directory rule are checked
     /// before the yield; here E-KIND's order — the source (`NotFound`
-    /// under a file or missing, `IsADirectory` for `wal`), then the
+    /// under a file or missing, `IsADirectory` for a directory), then the
     /// target (`AlreadyExists`) — then the disk's rename, which only
     /// rebinds the name (E-HANDLE).
     fn rename(&mut self, from: &str, to: &str) -> Result<(), EnvError> {
-        if self.under_file(from) {
-            return Err(not_found(from));
-        }
-        if from == "wal" && self.wal_exists() {
+        if self.is_dir(from) {
             return Err(is_a_directory("rename", from));
         }
-        if in_wal(from) && !self.wal_exists() {
-            return Err(not_found(from));
-        }
-        let Some(fd) = disk_file_path(from) else {
+        let Some(fd) = disk_file_path(from).filter(|d| self.dstat(d).is_some()) else {
             return Err(not_found(from));
         };
-        if self.dstat(&fd).is_none() {
-            return Err(not_found(from));
-        }
-        // The target: a name that cannot exist (under a file, or in
-        // the wal directory before it exists) is `NotFound` naming
-        // it, as StdEnv's path-resolution refusal; an existing name —
-        // a file, or `wal` the directory — is `AlreadyExists`.
-        if self.under_file(to) {
-            return Err(not_found(to));
-        }
-        if in_wal(to) && !self.wal_exists() {
-            return Err(not_found(to));
-        }
-        if to == "wal" && self.wal_exists() {
-            return Err(already_exists(to));
-        }
-        if let Some(td) = disk_file_path(to)
-            && self.dstat(&td).is_some()
-        {
+        // The source exists, so its directory does, which is the target's.
+        if self.exists(to) {
             return Err(already_exists(to));
         }
         let td = disk_file_path(to).ok_or_else(|| not_found(to))?;
@@ -676,57 +637,30 @@ impl SimWorld {
             .map_err(|e| disk_internal("rename", from, e))
     }
 
-    /// `remove`: a file by name; `wal` the directory is
-    /// `IsADirectory` (E-KIND 2); under a file or missing `NotFound`.
+    /// `remove`: a file by name; a directory is `IsADirectory`
+    /// (E-KIND 2); under a file or missing `NotFound`.
     fn remove(&mut self, p: &str) -> Result<(), EnvError> {
-        if self.under_file(p) {
-            return Err(not_found(p));
-        }
-        if p == "wal" && self.wal_exists() {
+        if self.is_dir(p) {
             return Err(is_a_directory("remove", p));
         }
-        if in_wal(p) && !self.wal_exists() {
-            return Err(not_found(p));
-        }
-        let Some(d) = disk_file_path(p) else {
+        let Some(d) = disk_file_path(p).filter(|d| self.dstat(d).is_some()) else {
             return Err(not_found(p));
         };
-        if self.dstat(&d).is_none() {
-            return Err(not_found(p));
-        }
         let disk = self.disk_mut()?;
         disk.unlink(&d).map_err(|e| disk_internal("remove", p, e))
     }
 
-    /// `list_dir`: `""` merges `wal` (once it exists) into the disk's
-    /// root names, sorted; `wal` lists the directory; a file is
-    /// `NotADirectory` (E-KIND 3); anything else is `NotFound`.
+    /// `list_dir`: the directory's files, and for the root its
+    /// directories too, sorted.
     fn list_dir(&self, p: &str) -> Result<Vec<String>, EnvError> {
-        if self.under_file(p) {
-            return Err(not_found(p));
-        }
-        if p == "wal" {
-            if self.wal_exists() {
-                return Ok(self.disk_ref()?.dir_names(crate::sim::disk::WAL_DIR));
-            }
-            if self.dstat("/wal").is_some() {
-                return Err(not_a_directory("list_dir", p));
-            }
-            return Err(not_found(p));
-        }
+        let dir = self.directory("list_dir", p)?;
+        let disk = self.disk_ref()?;
+        let mut names = disk.dir_names(&dir);
         if p.is_empty() {
-            let disk = self.disk_ref()?;
-            let mut names = disk.dir_names(crate::sim::disk::ROOT_DIR);
-            if self.wal_exists() {
-                names.push("wal".to_string());
-            }
+            names.extend(disk.root_dirs());
             names.sort();
-            return Ok(names);
         }
-        if disk_file_path(p).is_some_and(|d| self.dstat(&d).is_some()) {
-            return Err(not_a_directory("list_dir", p));
-        }
-        Err(not_found(p))
+        Ok(names)
     }
 
     // ---- file ops on an open handle's FileId (S-ENV "File ops") ----
@@ -797,8 +731,8 @@ impl SimWorld {
 }
 
 /// One seed's simulated machine, across lives (crashes): the disk,
-/// the knobs, the crash and media streams, the virtual clock, the
-/// wal-directory flag and the life count (S-ENV).
+/// the knobs, the crash and media streams, the virtual clock and the
+/// life count (S-ENV).
 pub struct Sim {
     seed: u64,
     knobs: FaultKnobs,
@@ -806,7 +740,6 @@ pub struct Sim {
     crash_rng: Rng,
     media_rng: Rng,
     clock_ns: u64,
-    wal_dir: bool,
     lives: u32,
     /// How [`Sim::power_cut`] resolves each directory's unsynced ops
     /// (D4, card A-6b-0): [`DirLoss::Prefix`], E4's rule, unless
@@ -827,11 +760,10 @@ impl Sim {
         Sim {
             seed,
             knobs,
-            disk: SimDisk::new(),
+            disk: SimDisk::bare(),
             crash_rng: Rng::new(rng::derive(seed, TAG_CRASH)),
             media_rng: Rng::new(rng::derive(seed, TAG_MEDIA)),
             clock_ns: 0,
-            wal_dir: false,
             lives: 0,
             dir_loss: DirLoss::Prefix,
             sync_rng: Rng::new(rng::derive(seed, TAG_SYNC)),
@@ -858,8 +790,8 @@ impl Sim {
     /// shape). Each task's body starts only once the baton first
     /// reaches it (`Sched::await_first_baton`, A-1b-F1 (a)); a task
     /// whose world failed before that never runs its body, and its
-    /// result is the failure (`Crashed` for a crash). The disk, the
-    /// clock and the wal flag move into the life's world and back out
+    /// result is the failure (`Crashed` for a crash). The disk and the
+    /// clock move into the life's world and back out
     /// when every task has ended; a fresh lock table and a fresh `rand`
     /// stream come with each life, so **a crash releases every lock**
     /// (S-ENV "Locks"). Each life begins a new disk round (the
@@ -890,7 +822,6 @@ impl Sim {
             empty: SimDisk::default(),
             clock_ns: self.clock_ns,
             rand: Rng::new(rng::derive(self.seed, TAG_RAND.wrapping_add(life))),
-            wal_dir: self.wal_dir,
             locks: LockTable::default(),
             halts: Vec::new(),
             syncs: 0,
@@ -989,7 +920,6 @@ impl Sim {
             self.sync_rng = std::mem::replace(&mut w.sync_rng, Rng::new(0));
             self.disk = w.disk.take().unwrap_or_default();
             self.clock_ns = w.clock_ns;
-            self.wal_dir = self.wal_dir || w.wal_dir;
             out
         };
         self.lives += 1;

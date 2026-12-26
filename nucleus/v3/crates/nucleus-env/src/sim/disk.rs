@@ -5,6 +5,7 @@
 // D3 (card A-6b-0, A-1b-F2): a synced shrink drops the durable bytes past the new length, and a power cut keeps a length only to the end of the surviving written data, not to the end of its sector.
 // D4 (card A-6b-0): DirLoss::Independent, a power cut that keeps each unsynced directory op independently (S-STORE §12.5, t_wal_start); DirLoss::Prefix, the default, keeps the E4 rule and the E4 draws.
 // D5 (card ENV-SYNCFAIL-1): a sync that fails: the device keeps a drawn part of the unsynced state, the current view keeps all of it, and a later sync covers only what was changed after the failure. Without a failed sync it changes no byte and makes no draw.
+// D6 (card A-1-SIMDIR): directories by name, one level below the root. A directory is an entry of the root like a file's name: making one is volatile until the root's `sync_dir`, and a power cut or a failed sync loses it with everything in it. `SimDisk::new` keeps E4's `/wal/`, durable from the start and with E4's draws; `SimDisk::bare` has the root alone.
 #![deny(clippy::indexing_slicing)]
 //! The simulated disk (card X-5 Work 1.1) and the pre-registered fault
 //! model (1.3) with taint tracking and the accept hook (1.4).
@@ -17,8 +18,9 @@
 //! - `sync_data` makes the file's data durable plus the length growth
 //!   needed to read it back (POSIX `fdatasync`); `sync_all` also makes the
 //!   length and metadata durable; a sync covers only its own file;
-//! - directory operations (`create`, `rename`, `unlink`) are volatile until
-//!   `sync_dir` of their directory;
+//! - directory operations (`create`, `mkdir`, `rename`, `unlink`) are
+//!   volatile until `sync_dir` of their directory; a directory's own
+//!   `sync_dir` says nothing about its entry in the root (D6);
 //! - reads return the current (volatile-inclusive) view; bytes beyond the
 //!   length read as zeros;
 //! - the sector size is 512 B for tearing (pessimistic for NVMe's usual
@@ -58,6 +60,10 @@
 //!   durable one of the same file, the device keeps the oldest name beside
 //!   the newest, as if hard-linked.
 //!
+//! No operation removes or renames a directory, so a directory whose entry a
+//! failed `sync_dir` of the root lost can never be made durable again: every
+//! later sync succeeds, and a power cut takes it with all it holds (D6).
+//!
 //! Taint (1.4): bytes returned by a read are **tainted** if they differ
 //! from the last bytes the store issued to that range in any life of this
 //! seed — including writes dropped by F-CRASH and bytes damaged by media
@@ -95,7 +101,7 @@ pub const SECTOR: u64 = 512;
 
 /// The page-file path (in `/`).
 pub const PAGE_FILE: &str = "/pages";
-/// The WAL directory.
+/// E4's WAL directory, the one [`SimDisk::new`] makes.
 pub const WAL_DIR: &str = "/wal/";
 /// The root directory.
 pub const ROOT_DIR: &str = "/";
@@ -158,6 +164,8 @@ pub struct ReadRec {
 pub enum DirOp {
     /// Create a file by name in the directory.
     Create(String, FileId),
+    /// Make a directory by name (D6).
+    Mkdir(String),
     /// Rename within the directory.
     Rename(String, String, FileId),
     /// Unlink by name.
@@ -226,7 +234,7 @@ pub enum DirLoss {
     /// Each unsynced op is kept **independently**, with one draw per
     /// op in issue order (`keep_latest_pm`), and a kept op is applied
     /// to the durable bindings as they stand at that point only if it
-    /// still applies: a `Create` when its name is unbound, a `Rename`
+    /// still applies: a `Create` or a `Mkdir` when its name is unbound, a `Rename`
     /// when its source is bound to its file and its target is unbound,
     /// an `Unlink` when its name is bound to its file. An op not kept,
     /// or kept but no longer applicable, is dropped. So with
@@ -546,6 +554,9 @@ pub struct SimDisk {
     inodes: Vec<Inode>,
     cur_bindings: BTreeMap<String, BTreeMap<String, FileId>>,
     durable_bindings: BTreeMap<String, BTreeMap<String, FileId>>,
+    /// D6: the directories whose own entry the device has. Those of the
+    /// current view are `cur_bindings`' keys, always at least these.
+    durable_dirs: BTreeSet<String>,
     volatile_ops: BTreeMap<String, Vec<DirOp>>,
     /// D5: the directories in which a failed sync covered an operation:
     /// their current names may differ from the device's until a power cut.
@@ -573,18 +584,57 @@ pub struct SimDisk {
 impl SimDisk {
     /// An empty disk with the two directories present.
     pub fn new() -> Self {
+        Self::with_dirs(&[ROOT_DIR, WAL_DIR])
+    }
+
+    /// An empty disk with no directory but the root (D6).
+    pub fn bare() -> Self {
+        Self::with_dirs(&[ROOT_DIR])
+    }
+
+    fn with_dirs(dirs: &[&str]) -> Self {
         let mut d = Self::default();
-        d.cur_bindings.insert(ROOT_DIR.to_owned(), BTreeMap::new());
-        d.cur_bindings.insert(WAL_DIR.to_owned(), BTreeMap::new());
+        for &dir in dirs {
+            d.cur_bindings.insert(dir.to_owned(), BTreeMap::new());
+            d.durable_dirs.insert(dir.to_owned());
+        }
         d.durable_bindings = d.cur_bindings.clone();
         d
+    }
+
+    /// Make a directory in the root (D6; volatile until the root's
+    /// `sync_dir`). Fails if the name exists in the current view, and for a
+    /// path deeper than one level.
+    pub fn mkdir(&mut self, path: &str) -> Result<(), String> {
+        let (dir, name) = split_path(path)?;
+        if dir != ROOT_DIR {
+            return Err(format!("mkdir: {path} is not in the root"));
+        }
+        let own = dir_path(&name);
+        if self.lookup(path).is_some() || self.dir_exists(&own) {
+            return Err(format!("mkdir: {path} exists"));
+        }
+        self.cur_bindings.insert(own.clone(), BTreeMap::new());
+        self.durable_bindings.insert(own, BTreeMap::new());
+        self.volatile_ops
+            .entry(dir.clone())
+            .or_default()
+            .push(DirOp::Mkdir(name));
+        self.events.push(DiskEvent::DirOpIssued {
+            dir,
+            what: format!("mkdir {path}"),
+        });
+        Ok(())
     }
 
     /// Create a file (volatile until `sync_dir` of its directory). Fails if
     /// the name exists in the current view.
     pub fn create(&mut self, path: &str) -> Result<FileId, String> {
         let (dir, name) = split_path(path)?;
-        if self.lookup(path).is_some() {
+        if !self.dir_exists(&dir) {
+            return Err(format!("create: no dir {dir}"));
+        }
+        if self.lookup(path).is_some() || self.dir_exists(&format!("{path}/")) {
             return Err(format!("create: {path} exists"));
         }
         let id = self.inodes.len();
@@ -617,7 +667,7 @@ impl SimDisk {
         let id = self
             .lookup(from)
             .ok_or_else(|| format!("rename: {from} missing"))?;
-        if self.lookup(to).is_some() {
+        if self.lookup(to).is_some() || self.dir_exists(&format!("{to}/")) {
             return Err(format!("rename: {to} exists"));
         }
         self.volatile_ops
@@ -660,13 +710,13 @@ impl SimDisk {
             .ok_or_else(|| format!("sync_dir: no dir {dir}"))?
             .clone();
         let ops = self.volatile_ops.insert(dir.to_owned(), Vec::new());
-        if self.lost_dirs.contains(dir) {
-            // D5: only the operations issued since the failure.
-            let durable = self.durable_bindings.entry(dir.to_owned()).or_default();
-            for op in ops.unwrap_or_default() {
-                apply_op(durable, op);
-            }
-        } else {
+        // The operations issued since the last sync, or since the failure
+        // that lost some before them (D5).
+        let durable = self.durable_bindings.entry(dir.to_owned()).or_default();
+        for op in ops.unwrap_or_default() {
+            apply_op(durable, &mut self.durable_dirs, op);
+        }
+        if !self.lost_dirs.contains(dir) {
             self.durable_bindings.insert(dir.to_owned(), cur);
         }
         self.events.push(DiskEvent::SyncDirReturned {
@@ -730,11 +780,12 @@ impl SimDisk {
         }
         self.volatile_ops.insert(dir.to_owned(), Vec::new());
         let durable = self.durable_bindings.entry(dir.to_owned()).or_default();
+        let dirs = &mut self.durable_dirs;
         if dir_loss == DirLoss::Independent {
             // D4 (card A-6b-0): each op kept independently, in issue
             // order, where it still applies; the Prefix path below is
             // E4's, untouched, with its draws.
-            return keep_independently(durable, ops, rng, knobs);
+            return keep_independently(durable, dirs, ops, rng, knobs);
         }
         let keep = rng.below(1000) < knobs.keep_latest_pm as u64;
         let nkeep = if keep {
@@ -744,7 +795,7 @@ impl SimDisk {
         };
         let dropped = (ops.len() - nkeep) as u64;
         for op in ops.into_iter().take(nkeep) {
-            apply_op(durable, op);
+            apply_op(durable, dirs, op);
         }
         dropped
     }
@@ -991,7 +1042,8 @@ impl SimDisk {
     /// every directory's volatile ops as a prefix (card 1.3). Clears
     /// volatile state; keeps taint references, durable-write history, read
     /// and accept logs (1.4: "in any life of this seed"). Returns the
-    /// number of dropped directory ops.
+    /// number of dropped directory ops; what a lost directory held (D6) is
+    /// not counted beside its own `mkdir`.
     pub fn apply_crash(&mut self, rng: &mut Rng, knobs: &FaultKnobs) -> u64 {
         self.apply_crash_with(rng, knobs, DirLoss::Prefix)
     }
@@ -1035,6 +1087,10 @@ impl SimDisk {
             dropped_ops += self.resolve_dir(&dir, rng, knobs, dir_loss);
         }
         self.lost_dirs.clear();
+        // D6: a directory whose own entry is not on the device is gone, with
+        // the names in it, whatever its own syncs covered.
+        let dirs = &self.durable_dirs;
+        self.durable_bindings.retain(|dir, _| dirs.contains(dir));
         // Rebuild the current namespace from the durable bindings.
         self.cur_bindings = self.durable_bindings.clone();
         // Files no longer bound are gone; their state is discarded (their
@@ -1081,13 +1137,15 @@ impl SimDisk {
     /// loop faulted only the lowest-id `/wal/` file that had candidates,
     /// so in multi-segment seeds the active segment was never hit (gate
     /// REWORK item 6c). MISDIRECTED stays within `/wal/` files (the same
-    /// segment; declared simplification, see README).
+    /// segment; declared simplification, see README). Every directory below
+    /// the root counts as a WAL directory (D6): a store has no other.
     pub fn apply_media_wal(&mut self, rng: &mut Rng) -> Vec<MediaFault> {
         let mut wal_ids: Vec<FileId> = self
             .cur_bindings
-            .get(WAL_DIR)
-            .map(|m| m.values().copied().collect())
-            .unwrap_or_default();
+            .iter()
+            .filter(|(dir, _)| dir.as_str() != ROOT_DIR)
+            .flat_map(|(_, m)| m.values().copied())
+            .collect();
         wal_ids.sort_unstable();
         let mut cands: Vec<(FileId, DWrite)> = Vec::new();
         for id in wal_ids {
@@ -1385,11 +1443,32 @@ impl SimDisk {
             .unwrap_or_default()
     }
 
+    /// D6: whether the current view has the directory `dir` (`/`, `/wal/`).
+    pub fn dir_exists(&self, dir: &str) -> bool {
+        self.cur_bindings.contains_key(dir)
+    }
+
+    /// D6: whether the device has the entry of the directory `dir`, so that a
+    /// power cut now would leave it (observer view).
+    pub fn dir_is_durable(&self, dir: &str) -> bool {
+        self.durable_dirs.contains(dir)
+    }
+
+    /// D6: the names of the directories in the root, sorted (current view).
+    pub fn root_dirs(&self) -> Vec<String> {
+        self.cur_bindings
+            .keys()
+            .filter_map(|dir| dir.strip_prefix('/')?.strip_suffix('/'))
+            .map(str::to_owned)
+            .collect()
+    }
+
     /// **X5-R34 (b) 3** — the one read-only observer accessor this card
     /// adds to `src/sim/`: the **durable** directory bindings of `dir`
     /// (the name → inode map a `sync_dir` last made durable; a binding
     /// made by a create or rename that no later `sync_dir` graduated is
-    /// absent, exactly as a crash would leave it). The harness's acked
+    /// absent, exactly as a crash would leave it, unless the directory
+    /// itself goes: [`SimDisk::dir_is_durable`]). The harness's acked
     /// derivation (`harness::derive_written_acked`) reads it at the end
     /// of the workload pass; nothing else in `src/sim/` changes, and the
     /// store never may call it.
@@ -1512,13 +1591,14 @@ impl SimDisk {
 /// D4 (card A-6b-0): [`DirLoss::Independent`]'s directory step for one
 /// directory. Each unsynced op, in issue order, is kept with one draw
 /// (`keep_latest_pm`), and a kept op is applied to `durable` as it
-/// stands at that point only if it still applies: a `Create` when its
+/// stands at that point only if it still applies: a `Create` or a `Mkdir` when its
 /// name is unbound, a `Rename` when its source is bound to its file and
 /// its target is unbound, an `Unlink` when its name is bound to its
 /// file. Returns the ops dropped: not kept, or kept but no longer
 /// applicable.
 fn keep_independently(
     durable: &mut BTreeMap<String, FileId>,
+    dirs: &mut BTreeSet<String>,
     ops: Vec<DirOp>,
     rng: &mut Rng,
     knobs: &FaultKnobs,
@@ -1527,7 +1607,7 @@ fn keep_independently(
     for op in ops {
         let kept = rng.below(1000) < knobs.keep_latest_pm as u64;
         let applies = match &op {
-            DirOp::Create(name, _) => !durable.contains_key(name),
+            DirOp::Create(name, _) | DirOp::Mkdir(name) => !durable.contains_key(name),
             DirOp::Rename(from, to, id) => {
                 durable.get(from) == Some(id) && !durable.contains_key(to)
             }
@@ -1537,18 +1617,7 @@ fn keep_independently(
             dropped += 1;
             continue;
         }
-        match op {
-            DirOp::Create(name, id) => {
-                durable.insert(name, id);
-            }
-            DirOp::Rename(from, to, id) => {
-                durable.remove(&from);
-                durable.insert(to, id);
-            }
-            DirOp::Unlink(name, _) => {
-                durable.remove(&name);
-            }
-        }
+        apply_op(durable, dirs, op);
     }
     dropped
 }
@@ -1615,11 +1684,18 @@ fn resolve_writes(inode: &mut Inode, rng: &mut Rng, knobs: &FaultKnobs) {
     inode.volatile.clear();
 }
 
-/// Apply one directory operation to a directory's names.
-fn apply_op(names: &mut BTreeMap<String, FileId>, op: DirOp) {
+/// Apply one directory operation to a directory's names, and a `Mkdir`, which
+/// only the root has (D6), to the directories. A directory's name never goes
+/// back to a file: nothing removes one but a power cut, after which the view
+/// is the device's. A file's may go to a directory, when its unlink was lost.
+fn apply_op(names: &mut BTreeMap<String, FileId>, dirs: &mut BTreeSet<String>, op: DirOp) {
     match op {
         DirOp::Create(name, id) => {
             names.insert(name, id);
+        }
+        DirOp::Mkdir(name) => {
+            names.remove(&name);
+            dirs.insert(dir_path(&name));
         }
         DirOp::Rename(from, to, id) => {
             names.remove(&from);
@@ -1705,12 +1781,15 @@ fn apply_write_to(img: &mut [u8], sec: u64, w: &VWrite) {
     }
 }
 
+/// The disk path of the root's directory `name`.
+fn dir_path(name: &str) -> String {
+    format!("/{name}/")
+}
+
+/// A disk path's directory and name: `/a/b` is `b` in `/a/`, `/b` is `b` in `/`.
 fn split_path(path: &str) -> Result<(String, String), String> {
-    if let Some(name) = path.strip_prefix(WAL_DIR) {
-        Ok((WAL_DIR.to_owned(), name.to_owned()))
-    } else if let Some(name) = path.strip_prefix('/') {
-        Ok((ROOT_DIR.to_owned(), name.to_owned()))
-    } else {
-        Err(format!("bad path {path}"))
+    match path.rfind('/').map(|i| path.split_at(i + 1)) {
+        Some((dir, name)) if path.starts_with('/') => Ok((dir.to_owned(), name.to_owned())),
+        _ => Err(format!("bad path {path}")),
     }
 }

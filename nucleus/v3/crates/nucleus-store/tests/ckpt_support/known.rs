@@ -18,7 +18,8 @@ pub struct Known {
     pub sure: Option<u64>,
     /// Whether a byte of the meta after it was written.
     pub begun: bool,
-    /// The last commit reported durable, and the last one appended.
+    /// The highest commit reported durable (two committers' reports may come in
+    /// either order), and the last one appended.
     pub acked: u64,
     pub appended: u64,
     /// The last point passed.
@@ -53,7 +54,7 @@ impl Known {
             }
             Op::Note(Note::Returned(_)) => self.at = None,
             Op::Note(Note::Appended(ts)) => self.appended = *ts,
-            Op::Note(Note::Acked(ts)) => self.acked = *ts,
+            Op::Note(Note::Acked(ts)) => self.acked = self.acked.max(*ts),
             _ => {}
         }
     }
