@@ -25,9 +25,10 @@
 //!   not read is zero on the device before anything else is written, so that no
 //!   later open selects what it held. Mutant FENCE-SKIP.
 //! - **I-OPEN-TRUST, the metas** (§14): the copies of the meta that the open
-//!   recovers from are written again, and synced before another place is zeroed;
+//!   recovers from are written again, and synced before anything else is written;
 //!   and a place that reads as zeros is zeroed as an unreadable one is. Mutants
-//!   META-NOT-REWRITTEN, FENCE-ONE-SYNC, FENCE-ZEROS-TRUSTED.
+//!   META-NOT-REWRITTEN, FENCE-ONE-SYNC, FENCE-ZEROS-TRUSTED,
+//!   FENCE-COPIES-UNSYNCED.
 //! - **I-CREATE-WHOLE, the open's side** (§2.3, §14 step 1): an open that selected
 //!   meta 0 and finds segment 0 whole and all zero makes the page file's name
 //!   again, under the creation lock, after the fence. No other open touches the
@@ -245,6 +246,17 @@ fn choose<F: File>(file: Arc<F>) -> Result<(Header<F>, [MetaPlace; 4]), StoreErr
 }
 
 impl<F: File> ReadWrite<F> {
+    /// The meta places that this open could not read, by offset, with the error of
+    /// each. [`ReadWrite::begin_writes`] zeroes them, and what they held is gone: a
+    /// newer meta, perhaps.
+    pub fn unread(&self) -> Vec<(u64, EnvError)> {
+        let failed = |p: &MetaPlace| match &p.found {
+            Found::Failed(e) => Some((p.at, e.clone())),
+            Found::Bytes(_) => None,
+        };
+        self.places.iter().filter_map(failed).collect()
+    }
+
     /// What a read-write open does "immediately before its first other write"
     /// (§14 step 1), when it recovers from `from`, the newest meta or, in a
     /// fall-back from an image that failed before any write, the previous one: the
@@ -276,8 +288,13 @@ impl<F: File> ReadWrite<F> {
     }
 }
 
-/// The fence (§14 step 1): `from`'s copies again, each as it was read; then,
-/// between two syncs, zeros where a read failed or gave zeros.
+/// The fence (§14 step 1): `from`'s copies again, each as it was read, and a sync;
+/// then zeros where a read failed or gave zeros, and another sync.
+///
+/// `from` may be on no device: an earlier life ended before its sync, or the sync
+/// failed. The device then holds the meta before it, whose own image before is the
+/// one that this open counts as free. So `from` is made durable before anything
+/// else is written (I-FREE-SAFE, I-TWO-GEN; mutant FENCE-COPIES-UNSYNCED).
 fn fence<F: File>(file: &F, places: &[MetaPlace; 4], from: &Meta) -> Result<(), StoreError> {
     for place in places.iter().filter(|p| holds(p, from)) {
         if let Found::Bytes(bytes) = &place.found {
@@ -288,10 +305,8 @@ fn fence<F: File>(file: &F, places: &[MetaPlace; 4], from: &Meta) -> Result<(), 
         Found::Bytes(bytes) => is_zero(&bytes[..]),
         Found::Failed(_) => true,
     };
+    file.sync_all()?;
     if places.iter().any(|p| blank(&p)) {
-        // `from` may be on no device yet, if its own sync failed in an earlier
-        // life, and the places below may be all that the device has besides.
-        file.sync_all()?;
         zero(file, places.iter().filter(blank))?;
     }
     Ok(())

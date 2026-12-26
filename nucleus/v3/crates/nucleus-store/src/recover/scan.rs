@@ -200,6 +200,8 @@ pub struct Pass1 {
     /// The tree ids of the `CreateTree`s that pass 2 applies, for the charge of
     /// their root-table entries (§14 step 3b).
     pub creates: Vec<u64>,
+    /// The record of a `DropTree` that pass 2 applies, if there is one.
+    pub drops: Option<u64>,
     /// The bytes of `M`: what pass 1 collected, and its longest record.
     pub charged: u64,
     /// In the order they were found.
@@ -254,10 +256,15 @@ impl Pass1 {
     ///
     /// # Errors
     /// A read-write open's refusal: the read error (58030) if the first cause is
-    /// one, else [`StoreError::Corrupt`] (XX001) with every cause.
+    /// one, else [`StoreError::Corrupt`] (XX001) with every cause; XX001 too for a
+    /// valid end that leaves a tail in which no record fits.
     pub fn whole(&self) -> Result<Whole<'_>, StoreError> {
         match (self.causes.first(), self.stop) {
-            (None, Some(stop)) => Ok(Whole { facts: self, stop }),
+            (None, Some(stop)) => {
+                let whole = Whole { facts: self, stop };
+                whole.check_tail()?;
+                Ok(whole)
+            }
             (Some(Cause::ReadError { error, .. }), _) => Err(StoreError::Env(error.clone())),
             _ => Err(StoreError::Corrupt(self.report())),
         }
@@ -388,6 +395,7 @@ pub fn pass1<E: Env>(env: &E, meta: &Meta, limit: u64) -> Result<Pass1, StoreErr
             markers: facts.markers,
             largest_ts: facts.largest_ts,
             creates: facts.creates,
+            drops: facts.drops,
             charged: facts.charged,
             causes,
             stop,
@@ -439,6 +447,7 @@ struct Facts {
     markers: BTreeMap<(u32, u64), u64>,
     largest_ts: Option<u64>,
     creates: Vec<u64>,
+    drops: Option<u64>,
     /// Chunked transactions with no marker yet that step 3b may have to judge.
     pending: BTreeMap<(u32, u64), Needs>,
     /// The first transaction that step 3b refuses, and its commit record.
@@ -469,6 +478,7 @@ impl Facts {
             markers: BTreeMap::new(),
             largest_ts: None,
             creates: Vec::new(),
+            drops: None,
             pending: BTreeMap::new(),
             failing: None,
             longest: 0,
@@ -599,6 +609,7 @@ impl Facts {
         commit_lsn: u64,
     ) -> Result<(), StoreError> {
         self.creates.append(&mut needs.creates);
+        self.drops = self.drops.or(needs.drop.map(|(lsn, _)| lsn));
         let cause = if let Some((lsn, ckpt_id)) = needs.ckpt {
             Cause::Dependency {
                 lsn,

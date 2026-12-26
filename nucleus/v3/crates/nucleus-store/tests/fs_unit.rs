@@ -149,6 +149,7 @@ fn sqlstate_table() {
             "55000",
         ),
         (LastImage(9), "54000"),
+        (NotBuilt("x".into()), "0A000"),
         (Stopped(S::InternalError), "XX000"),
         (Stopped(S::DataCorrupted), "XX001"),
         (Stopped(S::IoError), "58030"),
@@ -179,11 +180,12 @@ fn sqlstate_table() {
             | NoStore(_)
             | LaterFormat { .. }
             | LastImage(_)
+            | NotBuilt(_)
             | Stopped(_) => true,
         };
         assert!(listed);
     }
-    let classes: [(Sqlstate, &'static str, bool, bool); 9] = [
+    let classes: [(Sqlstate, &'static str, bool, bool); 10] = [
         (S::InternalError, "XX000", true, true),
         (S::DataCorrupted, "XX001", false, true),
         (S::IoError, "58030", false, true),
@@ -193,6 +195,7 @@ fn sqlstate_table() {
         (S::ObjectNotInPrerequisiteState, "55000", false, false),
         (S::ObjectInUse, "55006", false, false),
         (S::InvalidParameterValue, "22023", false, false),
+        (S::FeatureNotSupported, "0A000", false, false),
     ];
     for (class, code, anywhere, in_operation) in classes {
         assert_eq!(class.code(), code, "{class:?}");

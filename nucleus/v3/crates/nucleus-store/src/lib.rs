@@ -101,7 +101,9 @@
 //!   `Pool::step2_free`, card A-7b), which no meta names yet: A-7c;
 //! - the file header is encoded and selected (`meta`, `open`), written
 //!   by the checkpoint (`ckpt`, card A-7c) and read by the open's first step
-//!   (`recover::header`, card A-7d-B2); the open's other steps: A-7d-C to A-7d-H;
+//!   (`recover::header`, card A-7d-B2); the read-write open (`recover::open`,
+//!   card A-7d-E) has no fall-back (A-7d-F) and replays no `Chunk` and no
+//!   `DropTree` (A-7d-G); no read-only open: A-7d-H;
 //! - `buf` (card A-3c): in a pool built with `Pool::new`, dirty victims are
 //!   not evicted, so a pool whose unpinned frames are all dirty answers
 //!   `PoolStarved` (§5.2), for good: such a pool writes none (a write-back
@@ -120,12 +122,11 @@
 //!   truncation: A-4d; the prune's `w` is its caller's argument (§10.1): B-1c;
 //! - the tree directory and the root table (§6.8, card A-7b-B) hold no page's
 //!   root against a drop: ordinary operations take their root from a caller:
-//!   A-7b-N; no DropTree: A-7b-C; no open builds the table: A-7d;
+//!   A-7b-N; no DropTree: A-7b-C;
 //! - WAL: the record codec (§12.2, §12.3) is card A-6a's; segments, the
 //!   serial appender and the walk (§12.1, §12.5), card A-6b's;
 //!   the group-commit writer (§12.4), card A-6c's; chunked transactions
-//!   (§12.6, §12.7): A-6d; the checkpoint (§13) past its step 2: A-7c;
-//!   recovery (§14): A-7d.
+//!   (§12.6, §12.7): A-6d.
 //!
 //! Every later A-card that removes a departure deletes or narrows its line.
 #![deny(clippy::indexing_slicing)]
