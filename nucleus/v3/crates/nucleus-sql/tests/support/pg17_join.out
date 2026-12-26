@@ -1,0 +1,2252 @@
+Null display is "NULL".
+SET plan_cache_mode = force_generic_plan;
+SET
+CREATE TABLE z(id int, a int, b int, s text);
+CREATE TABLE
+INSERT INTO z VALUES (1,1,1,'1'),(2,1,0,'x'),(3,0,1,'3'),(4,NULL,0,'4'),(5,0,0,'y');
+INSERT 0 5
+CREATE FUNCTION e(t text, x int) RETURNS int VOLATILE COST 1 LANGUAGE plpgsql AS $$ BEGIN RAISE NOTICE '% %', t, x; RETURN x; END $$;
+CREATE FUNCTION
+CREATE FUNCTION es(t text, x int) RETURNS int STRICT VOLATILE COST 1 LANGUAGE plpgsql AS $$ BEGIN RAISE NOTICE '% %', t, x; RETURN x; END $$;
+CREATE FUNCTION
+CREATE FUNCTION eb(t text, x bool) RETURNS bool VOLATILE COST 1 LANGUAGE plpgsql AS $$ BEGIN RAISE NOTICE '% %', t, x; RETURN x; END $$;
+CREATE FUNCTION
+VACUUM ANALYZE z;
+VACUUM
+SELECT l.id, l.a, r.id, r.a FROM z l JOIN z r ON l.a = r.a;
+1|1|2|1
+1|1|1|1
+2|1|2|1
+2|1|1|1
+3|0|5|0
+3|0|3|0
+5|0|5|0
+5|0|3|0
+SELECT l.id, r.id FROM z l JOIN z r ON r.a = l.b;
+1|2
+1|1
+2|5
+2|3
+3|2
+3|1
+4|5
+4|3
+5|5
+5|3
+SELECT l.id, r.id, r.s FROM z l JOIN z r ON l.a = r.a AND l.b = r.b;
+1|1|1
+2|2|x
+3|3|3
+5|5|y
+SELECT l.id, r.id FROM z l JOIN z r ON l.a = r.a AND l.id < r.id;
+1|2
+3|5
+SELECT l.id, r.id FROM z l JOIN z r ON l.id = r.id AND l.a = 1 AND r.b = 0;
+2|2
+SELECT l.id, r.id FROM z l JOIN z r ON l.a = r.a AND r.a IS NULL;
+SELECT l.s, r.s FROM z l JOIN z r ON l.s = r.s;
+1|1
+x|x
+3|3
+4|4
+y|y
+SELECT l.id, r.id FROM z l JOIN z r ON (l.b = 1) = (r.a = 1);
+1|2
+1|1
+2|5
+2|3
+3|2
+3|1
+4|5
+4|3
+5|5
+5|3
+SELECT l.id, l.a, r.id, r.a FROM z l LEFT JOIN z r ON l.a = r.a;
+1|1|2|1
+1|1|1|1
+2|1|2|1
+2|1|1|1
+3|0|5|0
+3|0|3|0
+4|NULL|NULL|NULL
+5|0|5|0
+5|0|3|0
+SELECT l.id, r.id FROM z l LEFT JOIN z r ON r.a = l.b;
+1|2
+1|1
+2|5
+2|3
+3|2
+3|1
+4|5
+4|3
+5|5
+5|3
+SELECT l.id, r.id, r.s FROM z l LEFT JOIN z r ON l.a = r.a AND l.b = r.b;
+1|1|1
+2|2|x
+3|3|3
+4|NULL|NULL
+5|5|y
+SELECT l.id, r.id FROM z l LEFT JOIN z r ON l.a = r.a AND l.id < r.id;
+1|2
+2|NULL
+3|5
+4|NULL
+5|NULL
+SELECT l.id, r.id FROM z l LEFT JOIN z r ON l.id = r.id AND l.a = 1 AND r.b = 0;
+1|NULL
+2|2
+3|NULL
+4|NULL
+5|NULL
+SELECT l.id, r.id FROM z l LEFT JOIN z r ON l.a = r.a AND r.a IS NULL;
+1|NULL
+2|NULL
+3|NULL
+4|NULL
+5|NULL
+SELECT l.s, r.s FROM z l LEFT JOIN z r ON l.s = r.s;
+1|1
+x|x
+3|3
+4|4
+y|y
+SELECT l.id, r.id FROM z l LEFT JOIN z r ON (l.b = 1) = (r.a = 1);
+1|2
+1|1
+2|5
+2|3
+3|2
+3|1
+4|5
+4|3
+5|5
+5|3
+SELECT l.id, l.a, r.id, r.a FROM z l RIGHT JOIN z r ON l.a = r.a;
+2|1|1|1
+1|1|1|1
+2|1|2|1
+1|1|2|1
+5|0|3|0
+3|0|3|0
+NULL|NULL|4|NULL
+5|0|5|0
+3|0|5|0
+SELECT l.id, r.id FROM z l RIGHT JOIN z r ON r.a = l.b;
+3|1
+1|1
+3|2
+1|2
+5|3
+4|3
+2|3
+NULL|4
+5|5
+4|5
+2|5
+SELECT l.id, r.id, r.s FROM z l RIGHT JOIN z r ON l.a = r.a AND l.b = r.b;
+1|1|1
+2|2|x
+3|3|3
+NULL|4|4
+5|5|y
+SELECT l.id, r.id FROM z l RIGHT JOIN z r ON l.a = r.a AND l.id < r.id;
+NULL|1
+1|2
+NULL|3
+NULL|4
+3|5
+SELECT l.id, r.id FROM z l RIGHT JOIN z r ON l.id = r.id AND l.a = 1 AND r.b = 0;
+NULL|1
+2|2
+NULL|3
+NULL|4
+NULL|5
+SELECT l.id, r.id FROM z l RIGHT JOIN z r ON l.a = r.a AND r.a IS NULL;
+NULL|1
+NULL|2
+NULL|3
+NULL|4
+NULL|5
+SELECT l.s, r.s FROM z l RIGHT JOIN z r ON l.s = r.s;
+1|1
+x|x
+3|3
+4|4
+y|y
+SELECT l.id, r.id FROM z l RIGHT JOIN z r ON (l.b = 1) = (r.a = 1);
+3|1
+1|1
+3|2
+1|2
+5|3
+4|3
+2|3
+NULL|4
+5|5
+4|5
+2|5
+SELECT l.id, l.a, r.id, r.a FROM z l FULL JOIN z r ON l.a = r.a;
+1|1|2|1
+1|1|1|1
+2|1|2|1
+2|1|1|1
+3|0|5|0
+3|0|3|0
+4|NULL|NULL|NULL
+5|0|5|0
+5|0|3|0
+NULL|NULL|4|NULL
+SELECT l.id, r.id FROM z l FULL JOIN z r ON r.a = l.b;
+1|2
+1|1
+2|5
+2|3
+3|2
+3|1
+4|5
+4|3
+5|5
+5|3
+NULL|4
+SELECT l.id, r.id, r.s FROM z l FULL JOIN z r ON l.a = r.a AND l.b = r.b;
+1|1|1
+2|2|x
+3|3|3
+4|NULL|NULL
+5|5|y
+NULL|4|4
+SELECT l.id, r.id FROM z l FULL JOIN z r ON l.a = r.a AND l.id < r.id;
+1|2
+2|NULL
+3|5
+4|NULL
+5|NULL
+NULL|4
+NULL|3
+NULL|1
+SELECT l.id, r.id FROM z l FULL JOIN z r ON l.id = r.id AND l.a = 1 AND r.b = 0;
+1|NULL
+2|2
+3|NULL
+4|NULL
+5|NULL
+NULL|5
+NULL|4
+NULL|1
+NULL|3
+SELECT l.id, r.id FROM z l FULL JOIN z r ON l.a = r.a AND r.a IS NULL;
+1|NULL
+2|NULL
+3|NULL
+4|NULL
+5|NULL
+NULL|4
+NULL|5
+NULL|3
+NULL|2
+NULL|1
+SELECT l.s, r.s FROM z l FULL JOIN z r ON l.s = r.s;
+1|1
+x|x
+3|3
+4|4
+y|y
+SELECT l.id, r.id FROM z l FULL JOIN z r ON (l.b = 1) = (r.a = 1);
+1|2
+1|1
+2|5
+2|3
+3|2
+3|1
+4|5
+4|3
+5|5
+5|3
+NULL|4
+SELECT l.id, r.id FROM z l JOIN z r ON l.id + 1 = r.id * 2;
+1|1
+3|2
+5|3
+SELECT l.id, r.a FROM z l JOIN z r ON l.id::bigint = r.a;
+1|1
+1|1
+SELECT l.a, r.id FROM z l JOIN z r ON l.a = r.id::bigint AND l.id > r.id;
+1|1
+SELECT l.id, r.id FROM z l JOIN z r ON l.id = r.id AND r.id BETWEEN l.a + 1 AND 4;
+2|2
+3|3
+SELECT l.id, r.id FROM z l JOIN z r ON coalesce(l.a, 0) = r.b AND l.id IN (r.id, 2, r.b);
+2|1
+1|1
+2|3
+1|3
+4|4
+5|5
+SELECT l.id, r.id FROM z l JOIN z r ON CASE WHEN l.a = 1 THEN l.id ELSE 3 END = r.id;
+1|1
+2|2
+3|3
+4|3
+5|3
+SELECT l.id, r.id FROM z l LEFT JOIN z r ON l.id + 1 = r.id * 2;
+1|1
+2|NULL
+3|2
+4|NULL
+5|3
+SELECT l.id, r.a FROM z l LEFT JOIN z r ON l.id::bigint = r.a;
+1|1
+1|1
+2|NULL
+5|NULL
+4|NULL
+3|NULL
+SELECT l.a, r.id FROM z l LEFT JOIN z r ON l.a = r.id::bigint AND l.id > r.id;
+1|NULL
+1|1
+0|NULL
+NULL|NULL
+0|NULL
+SELECT l.id, r.id FROM z l LEFT JOIN z r ON l.id = r.id AND r.id BETWEEN l.a + 1 AND 4;
+1|NULL
+2|2
+3|3
+4|NULL
+5|NULL
+SELECT l.id, r.id FROM z l LEFT JOIN z r ON coalesce(l.a, 0) = r.b AND l.id IN (r.id, 2, r.b);
+2|1
+1|1
+2|3
+1|3
+4|4
+5|5
+3|NULL
+SELECT l.id, r.id FROM z l LEFT JOIN z r ON CASE WHEN l.a = 1 THEN l.id ELSE 3 END = r.id;
+1|1
+2|2
+3|3
+4|3
+5|3
+SELECT l.id, r.id FROM z l RIGHT JOIN z r ON l.id + 1 = r.id * 2;
+1|1
+3|2
+5|3
+NULL|4
+NULL|5
+SELECT l.id, r.a FROM z l RIGHT JOIN z r ON l.id::bigint = r.a;
+1|1
+1|1
+NULL|0
+NULL|NULL
+NULL|0
+SELECT l.a, r.id FROM z l RIGHT JOIN z r ON l.a = r.id::bigint AND l.id > r.id;
+1|1
+NULL|2
+NULL|5
+NULL|4
+NULL|3
+SELECT l.id, r.id FROM z l RIGHT JOIN z r ON l.id = r.id AND r.id BETWEEN l.a + 1 AND 4;
+NULL|1
+2|2
+3|3
+NULL|4
+NULL|5
+SELECT l.id, r.id FROM z l RIGHT JOIN z r ON coalesce(l.a, 0) = r.b AND l.id IN (r.id, 2, r.b);
+2|1
+1|1
+NULL|2
+2|3
+1|3
+4|4
+5|5
+SELECT l.id, r.id FROM z l RIGHT JOIN z r ON CASE WHEN l.a = 1 THEN l.id ELSE 3 END = r.id;
+1|1
+2|2
+5|3
+4|3
+3|3
+NULL|4
+NULL|5
+SELECT l.id, r.id FROM z l FULL JOIN z r ON l.id + 1 = r.id * 2;
+1|1
+2|NULL
+3|2
+4|NULL
+5|3
+NULL|5
+NULL|4
+SELECT l.id, r.a FROM z l FULL JOIN z r ON l.id::bigint = r.a;
+1|1
+1|1
+NULL|0
+NULL|NULL
+NULL|0
+2|NULL
+5|NULL
+4|NULL
+3|NULL
+SELECT l.a, r.id FROM z l FULL JOIN z r ON l.a = r.id::bigint AND l.id > r.id;
+1|NULL
+1|1
+0|NULL
+NULL|NULL
+0|NULL
+NULL|2
+NULL|5
+NULL|4
+NULL|3
+SELECT l.id, r.id FROM z l FULL JOIN z r ON l.id = r.id AND r.id BETWEEN l.a + 1 AND 4;
+1|NULL
+2|2
+3|3
+4|NULL
+5|NULL
+NULL|5
+NULL|4
+NULL|1
+SELECT l.id, r.id FROM z l FULL JOIN z r ON coalesce(l.a, 0) = r.b AND l.id IN (r.id, 2, r.b);
+2|1
+1|1
+NULL|2
+2|3
+1|3
+4|4
+5|5
+3|NULL
+SELECT l.id, r.id FROM z l FULL JOIN z r ON CASE WHEN l.a = 1 THEN l.id ELSE 3 END = r.id;
+1|1
+2|2
+3|3
+4|3
+5|3
+NULL|5
+NULL|4
+SELECT l.id, r.id FROM z l JOIN (SELECT id, a FROM z WHERE id > 9) r ON l.a = r.a;
+SELECT l.id, r.id FROM (SELECT id, a FROM z WHERE id > 9) l JOIN z r ON l.a = r.a;
+SELECT l.id, r.id FROM (SELECT id, a FROM z WHERE a IS NULL) l JOIN (SELECT id, a FROM z WHERE a IS NULL) r ON l.a = r.a;
+SELECT l.id, r.id FROM z l LEFT JOIN (SELECT id, a FROM z WHERE id > 9) r ON l.a = r.a;
+1|NULL
+2|NULL
+3|NULL
+4|NULL
+5|NULL
+SELECT l.id, r.id FROM (SELECT id, a FROM z WHERE id > 9) l LEFT JOIN z r ON l.a = r.a;
+SELECT l.id, r.id FROM (SELECT id, a FROM z WHERE a IS NULL) l LEFT JOIN (SELECT id, a FROM z WHERE a IS NULL) r ON l.a = r.a;
+4|NULL
+SELECT l.id, r.id FROM z l RIGHT JOIN (SELECT id, a FROM z WHERE id > 9) r ON l.a = r.a;
+SELECT l.id, r.id FROM (SELECT id, a FROM z WHERE id > 9) l RIGHT JOIN z r ON l.a = r.a;
+NULL|1
+NULL|2
+NULL|3
+NULL|4
+NULL|5
+SELECT l.id, r.id FROM (SELECT id, a FROM z WHERE a IS NULL) l RIGHT JOIN (SELECT id, a FROM z WHERE a IS NULL) r ON l.a = r.a;
+NULL|4
+SELECT l.id, r.id FROM z l FULL JOIN (SELECT id, a FROM z WHERE id > 9) r ON l.a = r.a;
+1|NULL
+2|NULL
+3|NULL
+4|NULL
+5|NULL
+SELECT l.id, r.id FROM (SELECT id, a FROM z WHERE id > 9) l FULL JOIN z r ON l.a = r.a;
+NULL|1
+NULL|2
+NULL|3
+NULL|4
+NULL|5
+SELECT l.id, r.id FROM (SELECT id, a FROM z WHERE a IS NULL) l FULL JOIN (SELECT id, a FROM z WHERE a IS NULL) r ON l.a = r.a;
+4|NULL
+NULL|4
+SELECT * FROM z l JOIN z r USING (id);
+1|1|1|1|1|1|1
+2|1|0|x|1|0|x
+3|0|1|3|0|1|3
+4|NULL|0|4|NULL|0|4
+5|0|0|y|0|0|y
+SELECT * FROM z l JOIN (SELECT id + 2 AS id, a AS x FROM z) r USING (id);
+3|0|1|3|1
+4|NULL|0|4|1
+5|0|0|y|0
+SELECT a, l.a, r.a, b FROM z l JOIN z r USING (a, b);
+1|1|1|1
+1|1|1|0
+0|0|0|1
+0|0|0|0
+SELECT * FROM (SELECT id, a AS x FROM z) l NATURAL JOIN (SELECT id + 3 AS id, b AS y FROM z) r;
+4|NULL|1
+5|0|0
+SELECT * FROM z l LEFT JOIN z r USING (id);
+1|1|1|1|1|1|1
+2|1|0|x|1|0|x
+3|0|1|3|0|1|3
+4|NULL|0|4|NULL|0|4
+5|0|0|y|0|0|y
+SELECT * FROM z l LEFT JOIN (SELECT id + 2 AS id, a AS x FROM z) r USING (id);
+1|1|1|1|NULL
+2|1|0|x|NULL
+3|0|1|3|1
+4|NULL|0|4|1
+5|0|0|y|0
+SELECT a, l.a, r.a, b FROM z l LEFT JOIN z r USING (a, b);
+1|1|1|1
+1|1|1|0
+0|0|0|1
+NULL|NULL|NULL|0
+0|0|0|0
+SELECT * FROM (SELECT id, a AS x FROM z) l NATURAL LEFT JOIN (SELECT id + 3 AS id, b AS y FROM z) r;
+1|1|NULL
+2|1|NULL
+3|0|NULL
+4|NULL|1
+5|0|0
+SELECT * FROM z l RIGHT JOIN z r USING (id);
+1|1|1|1|1|1|1
+2|1|0|x|1|0|x
+3|0|1|3|0|1|3
+4|NULL|0|4|NULL|0|4
+5|0|0|y|0|0|y
+SELECT * FROM z l RIGHT JOIN (SELECT id + 2 AS id, a AS x FROM z) r USING (id);
+3|0|1|3|1
+4|NULL|0|4|1
+5|0|0|y|0
+6|NULL|NULL|NULL|NULL
+7|NULL|NULL|NULL|0
+SELECT a, l.a, r.a, b FROM z l RIGHT JOIN z r USING (a, b);
+1|1|1|1
+1|1|1|0
+0|0|0|1
+NULL|NULL|NULL|0
+0|0|0|0
+SELECT * FROM (SELECT id, a AS x FROM z) l NATURAL RIGHT JOIN (SELECT id + 3 AS id, b AS y FROM z) r;
+4|NULL|1
+5|0|0
+6|NULL|1
+7|NULL|0
+8|NULL|0
+SELECT * FROM z l FULL JOIN z r USING (id);
+1|1|1|1|1|1|1
+2|1|0|x|1|0|x
+3|0|1|3|0|1|3
+4|NULL|0|4|NULL|0|4
+5|0|0|y|0|0|y
+SELECT * FROM z l FULL JOIN (SELECT id + 2 AS id, a AS x FROM z) r USING (id);
+3|0|1|3|1
+4|NULL|0|4|1
+5|0|0|y|0
+6|NULL|NULL|NULL|NULL
+7|NULL|NULL|NULL|0
+2|1|0|x|NULL
+1|1|1|1|NULL
+SELECT a, l.a, r.a, b FROM z l FULL JOIN z r USING (a, b);
+1|1|1|1
+1|1|1|0
+0|0|0|1
+NULL|NULL|NULL|0
+0|0|0|0
+NULL|NULL|NULL|0
+SELECT * FROM (SELECT id, a AS x FROM z) l NATURAL FULL JOIN (SELECT id + 3 AS id, b AS y FROM z) r;
+4|NULL|1
+5|0|0
+6|NULL|1
+7|NULL|0
+8|NULL|0
+2|1|NULL
+1|1|NULL
+3|0|NULL
+SELECT x.a, y.b, w.id, id IS NULL FROM (SELECT (id + 2)::bigint AS id, a FROM z) x JOIN (SELECT id, b FROM z) y USING (id) JOIN (SELECT id + 1 AS id FROM z) w USING (id);
+1|1|3|f
+1|0|4|f
+0|0|5|f
+SELECT x.a, y.b, w.id, id IS NULL FROM (SELECT id + 2 AS id, a FROM z) x JOIN (SELECT id::bigint AS id, b FROM z) y USING (id) JOIN (SELECT id + 1 AS id FROM z) w USING (id);
+1|1|3|f
+1|0|4|f
+0|0|5|f
+SELECT x.a, y.b, w.id, id IS NULL FROM (SELECT (id + 2)::bigint AS id, a FROM z) x JOIN (SELECT id, b FROM z) y USING (id) LEFT JOIN (SELECT id + 1 AS id FROM z) w USING (id);
+1|1|3|f
+1|0|4|f
+0|0|5|f
+SELECT x.a, y.b, w.id, id IS NULL FROM (SELECT id + 2 AS id, a FROM z) x JOIN (SELECT id::bigint AS id, b FROM z) y USING (id) LEFT JOIN (SELECT id + 1 AS id FROM z) w USING (id);
+1|1|3|f
+1|0|4|f
+0|0|5|f
+SELECT x.a, y.b, w.id, id IS NULL FROM (SELECT (id + 2)::bigint AS id, a FROM z) x LEFT JOIN (SELECT id, b FROM z) y USING (id) JOIN (SELECT id + 1 AS id FROM z) w USING (id);
+1|1|3|f
+1|0|4|f
+0|0|5|f
+NULL|NULL|6|f
+SELECT x.a, y.b, w.id, id IS NULL FROM (SELECT id + 2 AS id, a FROM z) x LEFT JOIN (SELECT id::bigint AS id, b FROM z) y USING (id) JOIN (SELECT id + 1 AS id FROM z) w USING (id);
+1|1|3|f
+1|0|4|f
+0|0|5|f
+NULL|NULL|6|f
+SELECT x.a, y.b, w.id, id IS NULL FROM (SELECT (id + 2)::bigint AS id, a FROM z) x LEFT JOIN (SELECT id, b FROM z) y USING (id) LEFT JOIN (SELECT id + 1 AS id FROM z) w USING (id);
+1|1|3|f
+1|0|4|f
+0|0|5|f
+NULL|NULL|6|f
+0|NULL|NULL|f
+SELECT x.a, y.b, w.id, id IS NULL FROM (SELECT id + 2 AS id, a FROM z) x LEFT JOIN (SELECT id::bigint AS id, b FROM z) y USING (id) LEFT JOIN (SELECT id + 1 AS id FROM z) w USING (id);
+1|1|3|f
+1|0|4|f
+0|0|5|f
+NULL|NULL|6|f
+0|NULL|NULL|f
+SELECT x.a, y.b, w.id, id IS NULL FROM (SELECT (id + 2)::bigint AS id, a FROM z) x RIGHT JOIN (SELECT id, b FROM z) y USING (id) JOIN (SELECT id + 1 AS id FROM z) w USING (id);
+NULL|0|2|f
+1|1|3|f
+1|0|4|f
+0|0|5|f
+SELECT x.a, y.b, w.id, id IS NULL FROM (SELECT id + 2 AS id, a FROM z) x RIGHT JOIN (SELECT id::bigint AS id, b FROM z) y USING (id) JOIN (SELECT id + 1 AS id FROM z) w USING (id);
+NULL|0|2|f
+1|1|3|f
+1|0|4|f
+0|0|5|f
+SELECT x.a, y.b, w.id, id IS NULL FROM (SELECT (id + 2)::bigint AS id, a FROM z) x RIGHT JOIN (SELECT id, b FROM z) y USING (id) LEFT JOIN (SELECT id + 1 AS id FROM z) w USING (id);
+NULL|1|NULL|f
+NULL|0|2|f
+1|1|3|f
+1|0|4|f
+0|0|5|f
+SELECT x.a, y.b, w.id, id IS NULL FROM (SELECT id + 2 AS id, a FROM z) x RIGHT JOIN (SELECT id::bigint AS id, b FROM z) y USING (id) LEFT JOIN (SELECT id + 1 AS id FROM z) w USING (id);
+NULL|1|NULL|f
+NULL|0|2|f
+1|1|3|f
+1|0|4|f
+0|0|5|f
+SELECT x.a, y.b, w.id, id IS NULL FROM (SELECT (id + 2)::bigint AS id, a FROM z) x FULL JOIN (SELECT id, b FROM z) y USING (id) JOIN (SELECT id + 1 AS id FROM z) w USING (id);
+1|1|3|f
+1|0|4|f
+0|0|5|f
+NULL|NULL|6|f
+NULL|0|2|f
+SELECT x.a, y.b, w.id, id IS NULL FROM (SELECT id + 2 AS id, a FROM z) x FULL JOIN (SELECT id::bigint AS id, b FROM z) y USING (id) JOIN (SELECT id + 1 AS id FROM z) w USING (id);
+1|1|3|f
+1|0|4|f
+0|0|5|f
+NULL|NULL|6|f
+NULL|0|2|f
+SELECT x.a, y.b, w.id, id IS NULL FROM (SELECT (id + 2)::bigint AS id, a FROM z) x FULL JOIN (SELECT id, b FROM z) y USING (id) LEFT JOIN (SELECT id + 1 AS id FROM z) w USING (id);
+1|1|3|f
+1|0|4|f
+0|0|5|f
+NULL|NULL|6|f
+0|NULL|NULL|f
+NULL|0|2|f
+NULL|1|NULL|f
+SELECT x.a, y.b, w.id, id IS NULL FROM (SELECT id + 2 AS id, a FROM z) x FULL JOIN (SELECT id::bigint AS id, b FROM z) y USING (id) LEFT JOIN (SELECT id + 1 AS id FROM z) w USING (id);
+1|1|3|f
+1|0|4|f
+0|0|5|f
+NULL|NULL|6|f
+0|NULL|NULL|f
+NULL|0|2|f
+NULL|1|NULL|f
+SELECT r.id FROM z l JOIN z r ON l.a = r.a WHERE l.b = 0;
+1
+2
+3
+5
+SELECT 1 FROM z l JOIN z r ON l.a = r.a;
+1
+1
+1
+1
+1
+1
+1
+1
+SELECT l.id FROM z l JOIN z r ON l.a = r.a WHERE r.id IS NULL;
+SELECT r.id FROM z l LEFT JOIN z r ON l.a = r.a WHERE l.b = 0;
+1
+2
+3
+5
+NULL
+SELECT 1 FROM z l LEFT JOIN z r ON l.a = r.a;
+1
+1
+1
+1
+1
+1
+1
+1
+1
+SELECT l.id FROM z l LEFT JOIN z r ON l.a = r.a WHERE r.id IS NULL;
+4
+SELECT r.id FROM z l RIGHT JOIN z r ON l.a = r.a WHERE l.b = 0;
+1
+2
+3
+5
+SELECT 1 FROM z l RIGHT JOIN z r ON l.a = r.a;
+1
+1
+1
+1
+1
+1
+1
+1
+1
+SELECT l.id FROM z l RIGHT JOIN z r ON l.a = r.a WHERE r.id IS NULL;
+SELECT r.id FROM z l FULL JOIN z r ON l.a = r.a WHERE l.b = 0;
+1
+2
+3
+5
+NULL
+SELECT 1 FROM z l FULL JOIN z r ON l.a = r.a;
+1
+1
+1
+1
+1
+1
+1
+1
+1
+1
+SELECT l.id FROM z l FULL JOIN z r ON l.a = r.a WHERE r.id IS NULL;
+4
+SELECT x.id, y.id, w.id FROM z x JOIN z y ON x.a = y.a JOIN z w ON y.id = w.b;
+2|1|1
+1|1|1
+2|1|3
+1|1|3
+SELECT x.id, y.id, w.id FROM z x JOIN (z y JOIN z w ON y.a = w.b) ON x.id = w.id;
+1|2|1
+1|1|1
+2|5|2
+2|3|2
+3|2|3
+3|1|3
+4|5|4
+4|3|4
+5|5|5
+5|3|5
+SELECT * FROM (SELECT id, a FROM z WHERE id < 4) x JOIN (SELECT id, b FROM z WHERE id > 2) y USING (id) JOIN (SELECT id + 1 AS id FROM z) w USING (id);
+3|0|1
+SELECT x.id, y.id, w.id FROM z x JOIN z y ON x.a = y.a LEFT JOIN z w ON y.id = w.b;
+2|1|1
+1|1|1
+2|1|3
+1|1|3
+2|2|NULL
+1|2|NULL
+5|5|NULL
+3|5|NULL
+5|3|NULL
+3|3|NULL
+SELECT x.id, y.id, w.id FROM z x JOIN (z y LEFT JOIN z w ON y.a = w.b) ON x.id = w.id;
+1|2|1
+1|1|1
+2|5|2
+2|3|2
+3|2|3
+3|1|3
+4|5|4
+4|3|4
+5|5|5
+5|3|5
+SELECT * FROM (SELECT id, a FROM z WHERE id < 4) x JOIN (SELECT id, b FROM z WHERE id > 2) y USING (id) LEFT JOIN (SELECT id + 1 AS id FROM z) w USING (id);
+3|0|1
+SELECT x.id, y.id, w.id FROM z x JOIN z y ON x.a = y.a RIGHT JOIN z w ON y.id = w.b;
+1|1|3
+1|1|1
+2|1|3
+2|1|1
+NULL|NULL|5
+NULL|NULL|4
+NULL|NULL|2
+SELECT x.id, y.id, w.id FROM z x JOIN (z y RIGHT JOIN z w ON y.a = w.b) ON x.id = w.id;
+1|2|1
+1|1|1
+2|5|2
+2|3|2
+3|2|3
+3|1|3
+4|5|4
+4|3|4
+5|5|5
+5|3|5
+SELECT * FROM (SELECT id, a FROM z WHERE id < 4) x JOIN (SELECT id, b FROM z WHERE id > 2) y USING (id) RIGHT JOIN (SELECT id + 1 AS id FROM z) w USING (id);
+2|NULL|NULL
+3|0|1
+4|NULL|NULL
+5|NULL|NULL
+6|NULL|NULL
+SELECT x.id, y.id, w.id FROM z x JOIN z y ON x.a = y.a FULL JOIN z w ON y.id = w.b;
+1|2|NULL
+1|1|3
+1|1|1
+2|2|NULL
+2|1|3
+2|1|1
+3|5|NULL
+3|3|NULL
+5|5|NULL
+5|3|NULL
+NULL|NULL|5
+NULL|NULL|4
+NULL|NULL|2
+SELECT x.id, y.id, w.id FROM z x JOIN (z y FULL JOIN z w ON y.a = w.b) ON x.id = w.id;
+1|2|1
+1|1|1
+2|5|2
+2|3|2
+3|2|3
+3|1|3
+4|5|4
+4|3|4
+5|5|5
+5|3|5
+SELECT * FROM (SELECT id, a FROM z WHERE id < 4) x JOIN (SELECT id, b FROM z WHERE id > 2) y USING (id) FULL JOIN (SELECT id + 1 AS id FROM z) w USING (id);
+2|NULL|NULL
+3|0|1
+4|NULL|NULL
+5|NULL|NULL
+6|NULL|NULL
+SELECT id, x.a, y.b FROM z x JOIN z y USING (id) JOIN (SELECT id AS i, a AS c FROM z) w ON w.i = id AND w.c = x.a;
+1|1|1
+2|1|0
+3|0|1
+5|0|0
+SELECT x.id, y.id, w.id FROM z x LEFT JOIN z y ON x.a = y.a JOIN z w ON y.id = w.b;
+2|1|1
+1|1|1
+2|1|3
+1|1|3
+SELECT x.id, y.id, w.id FROM z x LEFT JOIN (z y JOIN z w ON y.a = w.b) ON x.id = w.id;
+3|1|3
+1|1|1
+3|2|3
+1|2|1
+5|3|5
+4|3|4
+2|3|2
+5|5|5
+4|5|4
+2|5|2
+SELECT * FROM (SELECT id, a FROM z WHERE id < 4) x LEFT JOIN (SELECT id, b FROM z WHERE id > 2) y USING (id) JOIN (SELECT id + 1 AS id FROM z) w USING (id);
+2|1|NULL
+3|0|1
+SELECT x.id, y.id, w.id FROM z x LEFT JOIN z y ON x.a = y.a LEFT JOIN z w ON y.id = w.b;
+2|1|1
+1|1|1
+2|1|3
+1|1|3
+2|2|NULL
+1|2|NULL
+5|5|NULL
+3|5|NULL
+5|3|NULL
+3|3|NULL
+4|NULL|NULL
+SELECT x.id, y.id, w.id FROM z x LEFT JOIN (z y LEFT JOIN z w ON y.a = w.b) ON x.id = w.id;
+3|1|3
+1|1|1
+3|2|3
+1|2|1
+5|3|5
+4|3|4
+2|3|2
+5|5|5
+4|5|4
+2|5|2
+SELECT * FROM (SELECT id, a FROM z WHERE id < 4) x LEFT JOIN (SELECT id, b FROM z WHERE id > 2) y USING (id) LEFT JOIN (SELECT id + 1 AS id FROM z) w USING (id);
+2|1|NULL
+3|0|1
+1|1|NULL
+SELECT x.id, y.id, w.id FROM z x LEFT JOIN z y ON x.a = y.a RIGHT JOIN z w ON y.id = w.b;
+1|1|3
+1|1|1
+2|1|3
+2|1|1
+NULL|NULL|5
+NULL|NULL|4
+NULL|NULL|2
+SELECT x.id, y.id, w.id FROM z x LEFT JOIN (z y RIGHT JOIN z w ON y.a = w.b) ON x.id = w.id;
+1|2|1
+1|1|1
+2|5|2
+2|3|2
+3|2|3
+3|1|3
+4|5|4
+4|3|4
+5|5|5
+5|3|5
+SELECT * FROM (SELECT id, a FROM z WHERE id < 4) x LEFT JOIN (SELECT id, b FROM z WHERE id > 2) y USING (id) RIGHT JOIN (SELECT id + 1 AS id FROM z) w USING (id);
+3|0|1
+2|1|NULL
+5|NULL|NULL
+6|NULL|NULL
+4|NULL|NULL
+SELECT x.id, y.id, w.id FROM z x LEFT JOIN z y ON x.a = y.a FULL JOIN z w ON y.id = w.b;
+1|2|NULL
+1|1|3
+1|1|1
+2|2|NULL
+2|1|3
+2|1|1
+3|5|NULL
+3|3|NULL
+4|NULL|NULL
+5|5|NULL
+5|3|NULL
+NULL|NULL|5
+NULL|NULL|4
+NULL|NULL|2
+SELECT x.id, y.id, w.id FROM z x LEFT JOIN (z y FULL JOIN z w ON y.a = w.b) ON x.id = w.id;
+1|2|1
+1|1|1
+2|5|2
+2|3|2
+3|2|3
+3|1|3
+4|5|4
+4|3|4
+5|5|5
+5|3|5
+SELECT * FROM (SELECT id, a FROM z WHERE id < 4) x LEFT JOIN (SELECT id, b FROM z WHERE id > 2) y USING (id) FULL JOIN (SELECT id + 1 AS id FROM z) w USING (id);
+2|1|NULL
+3|0|1
+4|NULL|NULL
+5|NULL|NULL
+6|NULL|NULL
+1|1|NULL
+SELECT id, x.a, y.b FROM z x LEFT JOIN z y USING (id) JOIN (SELECT id AS i, a AS c FROM z) w ON w.i = id AND w.c = x.a;
+1|1|1
+2|1|0
+3|0|1
+5|0|0
+SELECT x.id, y.id, w.id FROM z x RIGHT JOIN z y ON x.a = y.a JOIN z w ON y.id = w.b;
+2|1|1
+1|1|1
+2|1|3
+1|1|3
+SELECT x.id, y.id, w.id FROM z x RIGHT JOIN (z y JOIN z w ON y.a = w.b) ON x.id = w.id;
+1|2|1
+1|1|1
+2|5|2
+2|3|2
+3|2|3
+3|1|3
+4|5|4
+4|3|4
+5|5|5
+5|3|5
+SELECT * FROM (SELECT id, a FROM z WHERE id < 4) x RIGHT JOIN (SELECT id, b FROM z WHERE id > 2) y USING (id) JOIN (SELECT id + 1 AS id FROM z) w USING (id);
+3|0|1
+4|NULL|0
+5|NULL|0
+SELECT x.id, y.id, w.id FROM z x RIGHT JOIN z y ON x.a = y.a LEFT JOIN z w ON y.id = w.b;
+2|1|1
+1|1|1
+2|1|3
+1|1|3
+2|2|NULL
+1|2|NULL
+5|5|NULL
+3|5|NULL
+NULL|4|NULL
+5|3|NULL
+3|3|NULL
+SELECT x.id, y.id, w.id FROM z x RIGHT JOIN (z y LEFT JOIN z w ON y.a = w.b) ON x.id = w.id;
+1|2|1
+1|1|1
+2|5|2
+2|3|2
+3|2|3
+3|1|3
+4|5|4
+4|3|4
+5|5|5
+5|3|5
+NULL|4|NULL
+SELECT * FROM (SELECT id, a FROM z WHERE id < 4) x RIGHT JOIN (SELECT id, b FROM z WHERE id > 2) y USING (id) LEFT JOIN (SELECT id + 1 AS id FROM z) w USING (id);
+3|0|1
+4|NULL|0
+5|NULL|0
+SELECT x.id, y.id, w.id FROM z x RIGHT JOIN z y ON x.a = y.a RIGHT JOIN z w ON y.id = w.b;
+2|1|1
+1|1|1
+NULL|NULL|2
+2|1|3
+1|1|3
+NULL|NULL|4
+NULL|NULL|5
+SELECT x.id, y.id, w.id FROM z x RIGHT JOIN (z y RIGHT JOIN z w ON y.a = w.b) ON x.id = w.id;
+1|2|1
+1|1|1
+2|5|2
+2|3|2
+3|2|3
+3|1|3
+4|5|4
+4|3|4
+5|5|5
+5|3|5
+SELECT * FROM (SELECT id, a FROM z WHERE id < 4) x RIGHT JOIN (SELECT id, b FROM z WHERE id > 2) y USING (id) RIGHT JOIN (SELECT id + 1 AS id FROM z) w USING (id);
+3|0|1
+4|NULL|0
+5|NULL|0
+2|NULL|NULL
+6|NULL|NULL
+SELECT x.id, y.id, w.id FROM z x RIGHT JOIN z y ON x.a = y.a FULL JOIN z w ON y.id = w.b;
+2|1|3
+2|1|1
+1|1|3
+1|1|1
+2|2|NULL
+1|2|NULL
+5|3|NULL
+3|3|NULL
+NULL|4|NULL
+5|5|NULL
+3|5|NULL
+NULL|NULL|5
+NULL|NULL|4
+NULL|NULL|2
+SELECT x.id, y.id, w.id FROM z x RIGHT JOIN (z y FULL JOIN z w ON y.a = w.b) ON x.id = w.id;
+3|1|3
+1|1|1
+3|2|3
+1|2|1
+5|3|5
+4|3|4
+2|3|2
+NULL|4|NULL
+5|5|5
+4|5|4
+2|5|2
+SELECT * FROM (SELECT id, a FROM z WHERE id < 4) x RIGHT JOIN (SELECT id, b FROM z WHERE id > 2) y USING (id) FULL JOIN (SELECT id + 1 AS id FROM z) w USING (id);
+3|0|1
+4|NULL|0
+5|NULL|0
+2|NULL|NULL
+6|NULL|NULL
+SELECT id, x.a, y.b FROM z x RIGHT JOIN z y USING (id) JOIN (SELECT id AS i, a AS c FROM z) w ON w.i = id AND w.c = x.a;
+1|1|1
+2|1|0
+3|0|1
+5|0|0
+SELECT x.id, y.id, w.id FROM z x FULL JOIN z y ON x.a = y.a JOIN z w ON y.id = w.b;
+2|1|1
+1|1|1
+2|1|3
+1|1|3
+SELECT x.id, y.id, w.id FROM z x FULL JOIN (z y JOIN z w ON y.a = w.b) ON x.id = w.id;
+3|1|3
+1|1|1
+3|2|3
+1|2|1
+5|3|5
+4|3|4
+2|3|2
+5|5|5
+4|5|4
+2|5|2
+SELECT * FROM (SELECT id, a FROM z WHERE id < 4) x FULL JOIN (SELECT id, b FROM z WHERE id > 2) y USING (id) JOIN (SELECT id + 1 AS id FROM z) w USING (id);
+3|0|1
+4|NULL|0
+5|NULL|0
+2|1|NULL
+SELECT x.id, y.id, w.id FROM z x FULL JOIN z y ON x.a = y.a LEFT JOIN z w ON y.id = w.b;
+1|2|NULL
+1|1|3
+1|1|1
+2|2|NULL
+2|1|3
+2|1|1
+3|5|NULL
+3|3|NULL
+4|NULL|NULL
+5|5|NULL
+5|3|NULL
+NULL|4|NULL
+SELECT x.id, y.id, w.id FROM z x FULL JOIN (z y LEFT JOIN z w ON y.a = w.b) ON x.id = w.id;
+3|1|3
+1|1|1
+3|2|3
+1|2|1
+5|3|5
+4|3|4
+2|3|2
+NULL|4|NULL
+5|5|5
+4|5|4
+2|5|2
+SELECT * FROM (SELECT id, a FROM z WHERE id < 4) x FULL JOIN (SELECT id, b FROM z WHERE id > 2) y USING (id) LEFT JOIN (SELECT id + 1 AS id FROM z) w USING (id);
+3|0|1
+4|NULL|0
+5|NULL|0
+2|1|NULL
+1|1|NULL
+SELECT x.id, y.id, w.id FROM z x FULL JOIN z y ON x.a = y.a RIGHT JOIN z w ON y.id = w.b;
+2|1|1
+1|1|1
+NULL|NULL|2
+2|1|3
+1|1|3
+NULL|NULL|4
+NULL|NULL|5
+SELECT x.id, y.id, w.id FROM z x FULL JOIN (z y RIGHT JOIN z w ON y.a = w.b) ON x.id = w.id;
+1|2|1
+1|1|1
+2|5|2
+2|3|2
+3|2|3
+3|1|3
+4|5|4
+4|3|4
+5|5|5
+5|3|5
+SELECT * FROM (SELECT id, a FROM z WHERE id < 4) x FULL JOIN (SELECT id, b FROM z WHERE id > 2) y USING (id) RIGHT JOIN (SELECT id + 1 AS id FROM z) w USING (id);
+3|0|1
+4|NULL|0
+5|NULL|0
+2|1|NULL
+6|NULL|NULL
+SELECT x.id, y.id, w.id FROM z x FULL JOIN z y ON x.a = y.a FULL JOIN z w ON y.id = w.b;
+1|2|NULL
+1|1|3
+1|1|1
+2|2|NULL
+2|1|3
+2|1|1
+3|5|NULL
+3|3|NULL
+4|NULL|NULL
+5|5|NULL
+5|3|NULL
+NULL|4|NULL
+NULL|NULL|5
+NULL|NULL|4
+NULL|NULL|2
+SELECT x.id, y.id, w.id FROM z x FULL JOIN (z y FULL JOIN z w ON y.a = w.b) ON x.id = w.id;
+3|1|3
+1|1|1
+3|2|3
+1|2|1
+5|3|5
+4|3|4
+2|3|2
+NULL|4|NULL
+5|5|5
+4|5|4
+2|5|2
+SELECT * FROM (SELECT id, a FROM z WHERE id < 4) x FULL JOIN (SELECT id, b FROM z WHERE id > 2) y USING (id) FULL JOIN (SELECT id + 1 AS id FROM z) w USING (id);
+3|0|1
+4|NULL|0
+5|NULL|0
+2|1|NULL
+1|1|NULL
+6|NULL|NULL
+SELECT id, x.a, y.b FROM z x FULL JOIN z y USING (id) JOIN (SELECT id AS i, a AS c FROM z) w ON w.i = id AND w.c = x.a;
+1|1|1
+2|1|0
+3|0|1
+5|0|0
+SELECT id FROM (SELECT id FROM z WHERE id < 3) a FULL JOIN (SELECT id + 1 AS id FROM z WHERE id < 3) b USING (id) FULL JOIN (SELECT id + 2 AS id FROM z WHERE id < 3) c USING (id) FULL JOIN (SELECT id + 5 AS id FROM z) d USING (id);
+6
+7
+8
+9
+10
+2
+4
+1
+3
+SELECT v.x + 1, v.y FROM (SELECT l.id AS x, r.id AS y FROM z l LEFT JOIN z r ON l.id = r.b) v WHERE v.x > 1;
+3|NULL
+6|NULL
+5|NULL
+4|NULL
+SELECT 1 FROM z l JOIN z r ON l.b = r.b LIMIT 4;
+1
+1
+1
+1
+SELECT 1 FROM z l FULL JOIN z r ON l.id = r.id + 3 OFFSET 2;
+1
+1
+1
+1
+1
+1
+SELECT l.id, r.y FROM z l LEFT JOIN (SELECT w.id AS y FROM z v JOIN z w ON v.id = w.id WHERE w.id > 1) r ON l.id = r.y;
+2|2
+3|3
+4|4
+5|5
+1|NULL
+SELECT l.id, r.id FROM z l JOIN z r ON l.id = r.id AND 1 / (l.id - 9) = r.b;
+2|2
+4|4
+5|5
+SELECT l.id, r.id FROM z l JOIN z r ON l.id = r.id AND 1 / (l.id - r.id) = 1;
+psql:/work/pg17_join.sql:191: ERROR:  22012: division by zero
+LOCATION:  int4div, int.c:870
+SELECT l.id, r.id FROM z l JOIN z r ON l.id = r.id AND 1 / (l.id - r.a - 4) = 1;
+5|5
+SELECT l.id, r.id FROM z l JOIN z r ON l.id = 1 / r.b;
+psql:/work/pg17_join.sql:193: ERROR:  22012: division by zero
+LOCATION:  int4div, int.c:870
+SELECT l.id, r.id FROM z l LEFT JOIN z r ON l.id = r.id AND 1 / (l.id - 9) = r.b;
+1|NULL
+2|2
+3|NULL
+4|4
+5|5
+SELECT l.id, r.id FROM z l LEFT JOIN z r ON l.id = r.id AND 1 / (l.id - r.id) = 1;
+psql:/work/pg17_join.sql:195: ERROR:  22012: division by zero
+LOCATION:  int4div, int.c:870
+SELECT l.id, r.id FROM z l LEFT JOIN z r ON l.id = r.id AND 1 / (l.id - r.a - 4) = 1;
+1|NULL
+2|NULL
+3|NULL
+4|NULL
+5|5
+SELECT l.id, r.id FROM z l LEFT JOIN z r ON l.id = 1 / r.b;
+psql:/work/pg17_join.sql:197: ERROR:  22012: division by zero
+LOCATION:  int4div, int.c:870
+SELECT l.id, r.id FROM z l RIGHT JOIN z r ON l.id = r.id AND 1 / (l.id - 9) = r.b;
+NULL|1
+2|2
+NULL|3
+4|4
+5|5
+SELECT l.id, r.id FROM z l RIGHT JOIN z r ON l.id = r.id AND 1 / (l.id - r.id) = 1;
+psql:/work/pg17_join.sql:199: ERROR:  22012: division by zero
+LOCATION:  int4div, int.c:870
+SELECT l.id, r.id FROM z l RIGHT JOIN z r ON l.id = r.id AND 1 / (l.id - r.a - 4) = 1;
+NULL|1
+NULL|2
+NULL|3
+NULL|4
+5|5
+SELECT l.id, r.id FROM z l RIGHT JOIN z r ON l.id = 1 / r.b;
+psql:/work/pg17_join.sql:201: ERROR:  22012: division by zero
+LOCATION:  int4div, int.c:870
+SELECT l.id, r.id FROM z l FULL JOIN z r ON l.id = r.id AND 1 / (l.id - 9) = r.b;
+1|NULL
+2|2
+3|NULL
+4|4
+5|5
+NULL|3
+NULL|1
+SELECT l.id, r.id FROM z l FULL JOIN z r ON l.id = r.id AND 1 / (l.id - r.id) = 1;
+psql:/work/pg17_join.sql:203: ERROR:  22012: division by zero
+LOCATION:  int4div, int.c:870
+SELECT l.id, r.id FROM z l FULL JOIN z r ON l.id = r.id AND 1 / (l.id - r.a - 4) = 1;
+1|NULL
+2|NULL
+3|NULL
+4|NULL
+5|5
+NULL|2
+NULL|4
+NULL|1
+NULL|3
+SELECT l.id, r.id FROM z l FULL JOIN z r ON l.id = 1 / r.b;
+psql:/work/pg17_join.sql:205: ERROR:  22012: division by zero
+LOCATION:  int4div, int.c:870
+SELECT l.id, r.id FROM z l JOIN z r ON l.a = r.a AND eb('C', l.b = r.b);
+psql:/work/pg17_join.sql:207: NOTICE:  00000: C f
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/pg17_join.sql:207: NOTICE:  00000: C t
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/pg17_join.sql:207: NOTICE:  00000: C t
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/pg17_join.sql:207: NOTICE:  00000: C f
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/pg17_join.sql:207: NOTICE:  00000: C f
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/pg17_join.sql:207: NOTICE:  00000: C t
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/pg17_join.sql:207: NOTICE:  00000: C t
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/pg17_join.sql:207: NOTICE:  00000: C f
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+1|1
+2|2
+3|3
+5|5
+SELECT e('L', l.id), e('R', r.id) FROM z l JOIN z r ON l.id = r.b;
+psql:/work/pg17_join.sql:208: NOTICE:  00000: L 1
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/pg17_join.sql:208: NOTICE:  00000: R 1
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/pg17_join.sql:208: NOTICE:  00000: L 1
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/pg17_join.sql:208: NOTICE:  00000: R 3
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+1|1
+1|3
+SELECT l.id, r.id FROM z l LEFT JOIN z r ON l.a = r.a AND eb('C', l.b = r.b);
+psql:/work/pg17_join.sql:209: NOTICE:  00000: C f
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/pg17_join.sql:209: NOTICE:  00000: C t
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/pg17_join.sql:209: NOTICE:  00000: C t
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/pg17_join.sql:209: NOTICE:  00000: C f
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/pg17_join.sql:209: NOTICE:  00000: C f
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/pg17_join.sql:209: NOTICE:  00000: C t
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/pg17_join.sql:209: NOTICE:  00000: C t
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/pg17_join.sql:209: NOTICE:  00000: C f
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+1|1
+2|2
+3|3
+4|NULL
+5|5
+SELECT e('L', l.id), e('R', r.id) FROM z l LEFT JOIN z r ON l.id = r.b;
+psql:/work/pg17_join.sql:210: NOTICE:  00000: L 1
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/pg17_join.sql:210: NOTICE:  00000: R 1
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/pg17_join.sql:210: NOTICE:  00000: L 1
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/pg17_join.sql:210: NOTICE:  00000: R 3
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/pg17_join.sql:210: NOTICE:  00000: L 2
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/pg17_join.sql:210: NOTICE:  00000: R <NULL>
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/pg17_join.sql:210: NOTICE:  00000: L 5
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/pg17_join.sql:210: NOTICE:  00000: R <NULL>
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/pg17_join.sql:210: NOTICE:  00000: L 4
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/pg17_join.sql:210: NOTICE:  00000: R <NULL>
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/pg17_join.sql:210: NOTICE:  00000: L 3
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/pg17_join.sql:210: NOTICE:  00000: R <NULL>
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+1|1
+1|3
+2|NULL
+5|NULL
+4|NULL
+3|NULL
+SELECT l.id, r.id FROM z l RIGHT JOIN z r ON l.a = r.a AND eb('C', l.b = r.b);
+psql:/work/pg17_join.sql:211: NOTICE:  00000: C f
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/pg17_join.sql:211: NOTICE:  00000: C t
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/pg17_join.sql:211: NOTICE:  00000: C t
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/pg17_join.sql:211: NOTICE:  00000: C f
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/pg17_join.sql:211: NOTICE:  00000: C f
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/pg17_join.sql:211: NOTICE:  00000: C t
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/pg17_join.sql:211: NOTICE:  00000: C t
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/pg17_join.sql:211: NOTICE:  00000: C f
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+1|1
+2|2
+3|3
+NULL|4
+5|5
+SELECT e('L', l.id), e('R', r.id) FROM z l RIGHT JOIN z r ON l.id = r.b;
+psql:/work/pg17_join.sql:212: NOTICE:  00000: L 1
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/pg17_join.sql:212: NOTICE:  00000: R 1
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/pg17_join.sql:212: NOTICE:  00000: L <NULL>
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/pg17_join.sql:212: NOTICE:  00000: R 2
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/pg17_join.sql:212: NOTICE:  00000: L 1
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/pg17_join.sql:212: NOTICE:  00000: R 3
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/pg17_join.sql:212: NOTICE:  00000: L <NULL>
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/pg17_join.sql:212: NOTICE:  00000: R 4
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/pg17_join.sql:212: NOTICE:  00000: L <NULL>
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/pg17_join.sql:212: NOTICE:  00000: R 5
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+1|1
+NULL|2
+1|3
+NULL|4
+NULL|5
+SELECT l.id, r.id FROM z l FULL JOIN z r ON l.a = r.a AND eb('C', l.b = r.b);
+psql:/work/pg17_join.sql:213: NOTICE:  00000: C f
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/pg17_join.sql:213: NOTICE:  00000: C t
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/pg17_join.sql:213: NOTICE:  00000: C t
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/pg17_join.sql:213: NOTICE:  00000: C f
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/pg17_join.sql:213: NOTICE:  00000: C f
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/pg17_join.sql:213: NOTICE:  00000: C t
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/pg17_join.sql:213: NOTICE:  00000: C t
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/pg17_join.sql:213: NOTICE:  00000: C f
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+1|1
+2|2
+3|3
+4|NULL
+5|5
+NULL|4
+SELECT e('L', l.id), e('R', r.id) FROM z l FULL JOIN z r ON l.id = r.b;
+psql:/work/pg17_join.sql:214: NOTICE:  00000: L 1
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/pg17_join.sql:214: NOTICE:  00000: R 1
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/pg17_join.sql:214: NOTICE:  00000: L <NULL>
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/pg17_join.sql:214: NOTICE:  00000: R 2
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/pg17_join.sql:214: NOTICE:  00000: L 1
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/pg17_join.sql:214: NOTICE:  00000: R 3
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/pg17_join.sql:214: NOTICE:  00000: L <NULL>
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/pg17_join.sql:214: NOTICE:  00000: R 4
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/pg17_join.sql:214: NOTICE:  00000: L <NULL>
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/pg17_join.sql:214: NOTICE:  00000: R 5
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/pg17_join.sql:214: NOTICE:  00000: L 2
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/pg17_join.sql:214: NOTICE:  00000: R <NULL>
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/pg17_join.sql:214: NOTICE:  00000: L 5
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/pg17_join.sql:214: NOTICE:  00000: R <NULL>
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/pg17_join.sql:214: NOTICE:  00000: L 4
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/pg17_join.sql:214: NOTICE:  00000: R <NULL>
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/pg17_join.sql:214: NOTICE:  00000: L 3
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+psql:/work/pg17_join.sql:214: NOTICE:  00000: R <NULL>
+LOCATION:  exec_stmt_raise, pl_exec.c:3897
+1|1
+NULL|2
+1|3
+NULL|4
+NULL|5
+2|NULL
+5|NULL
+4|NULL
+3|NULL
+SELECT t1.id, t2.id FROM z t1 LEFT JOIN (SELECT id, a, b, s FROM z WHERE 2 IS NULL) t2 ON t1.b * 2 = t2.id;
+1|NULL
+2|NULL
+3|NULL
+4|NULL
+5|NULL
+SELECT t1.id, t2.id, 3 FROM z t1 JOIN z t2 ON t2.a IS NULL AND (2 <> t1.id - t1.b OR t1.b = 0) AND t2.b = t1.a + 1;
+SELECT t1.id, t2.id FROM z t1 JOIN (SELECT id, a, b, s FROM z WHERE z.id IS NULL) t2 ON t2.b * 2 = t1.b * 2;
+SELECT t1.id, t2.id FROM (SELECT id, a, b, s FROM z WHERE (3 BETWEEN z.b * 2 AND 3 OR z.a + 1 <= z.a)) t1 FULL JOIN (SELECT id, a, b, s FROM z WHERE ((z.a + 1 IN (z.b * 2, z.a + 1) OR z.b IS NULL) AND z.a + 1 <= 3)) t2 ON t1.a = t2.b;
+2|1
+1|1
+5|2
+3|2
+2|3
+1|3
+5|5
+3|5
+4|NULL
+SELECT t1.id, t2.id, t3.id, t4.id FROM z t1 FULL JOIN z t2 ON t2.a = t1.b * 2 FULL JOIN z t3 ON t3.a + 1 BETWEEN 3 AND t2.b AND ((0 = t1.b AND 4 IS NULL) OR (t1.a NOT IN (t2.id, 0) AND 2 IS NOT NULL)) AND t3.b = t1.a + 1 JOIN z t4 ON 2 < t3.id AND t4.a + 1 = t2.a;
+SELECT t1.id, t2.id, 1 FROM (SELECT id, a, b, s FROM z WHERE (1 <= 2 AND z.id <> 2)) t1 RIGHT JOIN z t2 ON 1 > t2.a + 1 AND t1.b = t2.id - t2.b;
+NULL|1|1
+NULL|3|1
+NULL|2|1
+NULL|5|1
+NULL|4|1
+SELECT t1.id, t2.id, t3.id, t4.id FROM z t1 FULL JOIN (SELECT id, a, b, s FROM z WHERE 3 >= z.id - z.b) t2 ON t1.b * 2 = t2.id - t2.b FULL JOIN z t3 ON t3.id - t3.b = t1.a FULL JOIN z t4 ON t4.b = t2.a;
+1|3|NULL|5
+1|3|NULL|4
+1|3|NULL|2
+1|2|NULL|3
+1|2|NULL|1
+2|1|NULL|3
+2|1|NULL|1
+3|3|1|5
+3|3|1|4
+3|3|1|2
+3|2|1|3
+3|2|1|1
+4|1|NULL|3
+4|1|NULL|1
+5|1|1|3
+5|1|1|1
+NULL|NULL|3|NULL
+NULL|NULL|2|NULL
+NULL|NULL|5|NULL
+NULL|NULL|4|NULL
+SELECT t1.id, t2.id FROM (SELECT id, a, b, s FROM z WHERE ((3 >= z.a AND 2 IS NULL) AND (z.b IS NOT NULL AND z.b IS NULL))) t1 RIGHT JOIN z t2 ON t2.b = t1.a WHERE t1.b BETWEEN 2 AND 3;
+SELECT t1.id, t2.id, t3.id FROM (SELECT id, a, b, s FROM z WHERE z.a > 3) t1 LEFT JOIN (SELECT id, a, b, s FROM z WHERE 0 = 2) t2 ON t2.b = t1.a FULL JOIN (SELECT id, a, b, s FROM z WHERE 4 <> z.id - z.b) t3 ON t3.a = t2.b * 2 AND 3 BETWEEN 3 AND t2.b AND t2.a >= t3.b * 2;
+NULL|NULL|1
+NULL|NULL|2
+NULL|NULL|3
+NULL|NULL|5
+SELECT t1.id, t2.id, t3.id, t4.id, t1.a FROM z t1 FULL JOIN (SELECT id, a, b, s FROM z WHERE ((z.a + 1 IN (z.id - z.b, z.id) OR z.b * 2 IS NOT NULL) OR z.b = 0)) t2 ON t1.a + 1 IN (t1.b * 2, t1.a + 1) AND t1.id = t2.id JOIN (SELECT id, a, b, s FROM z WHERE z.a = z.id) t3 ON t3.b = t1.a + 1 RIGHT JOIN (SELECT id, a, b, s FROM z WHERE (z.b > 1 OR 3 >= 1)) t4 ON t1.b * 2 = t4.b * 2 AND 1 <= t2.a;
+NULL|NULL|NULL|5|NULL
+NULL|NULL|NULL|4|NULL
+NULL|NULL|NULL|2|NULL
+NULL|NULL|NULL|3|NULL
+NULL|NULL|NULL|1|NULL
+SELECT t1.id, t2.id FROM z t1 RIGHT JOIN z t2 ON t2.a + 1 = t1.id WHERE 4 = t1.a + 1;
+SELECT t1.id, t2.id FROM (SELECT id, a, b, s FROM z WHERE z.id <= 2) t1 RIGHT JOIN z t2 ON t2.b = t1.b * 2 WHERE 1 >= 1;
+NULL|1
+2|2
+NULL|3
+2|4
+2|5
+SELECT t1.id, t2.id, t1.b * 2 FROM (SELECT id, a, b, s FROM z WHERE z.id - z.b NOT IN (z.a + 1, z.id)) t1 JOIN (SELECT id, a, b, s FROM z WHERE z.id - z.b <= z.id - z.b) t2 ON t2.b * 2 = t1.id;
+SELECT t1.id, t2.id FROM (SELECT id, a, b, s FROM z WHERE 0 BETWEEN 1 AND 1) t1 LEFT JOIN (SELECT id, a, b, s FROM z WHERE z.id - z.b > z.id) t2 ON t2.id = t1.id;
+SELECT t1.id, t2.id, t3.id, t4.id FROM (SELECT id, a, b, s FROM z WHERE z.b IS NOT NULL) t1 FULL JOIN (SELECT id, a, b, s FROM z WHERE 0 IS NOT NULL) t2 ON t1.id - t1.b IS NOT NULL AND t2.id = t1.b * 2 FULL JOIN z t3 ON t3.a = t2.id LEFT JOIN (SELECT id, a, b, s FROM z WHERE 1 < 4) t4 ON t4.a = t1.b;
+1|2|NULL|2
+1|2|NULL|1
+2|NULL|NULL|5
+2|NULL|NULL|3
+3|2|NULL|2
+3|2|NULL|1
+4|NULL|NULL|5
+4|NULL|NULL|3
+5|NULL|NULL|5
+5|NULL|NULL|3
+NULL|5|NULL|NULL
+NULL|4|NULL|NULL
+NULL|1|2|NULL
+NULL|1|1|NULL
+NULL|3|NULL|NULL
+NULL|NULL|4|NULL
+NULL|NULL|5|NULL
+NULL|NULL|3|NULL
+SELECT t1.id, t2.id FROM z t1 FULL JOIN z t2 ON t1.a + 1 = t2.a;
+5|1
+3|1
+5|2
+3|2
+NULL|3
+NULL|4
+NULL|5
+4|NULL
+2|NULL
+1|NULL
+SELECT t1.id, t2.id FROM (SELECT id, a, b, s FROM z WHERE z.a > z.a) t1 LEFT JOIN z t2 ON t1.id - t1.b = t2.a;
+SELECT t1.id, t2.id, t3.id, t4.id FROM (SELECT id, a, b, s FROM z WHERE ((z.b * 2 <= z.a + 1 AND z.a + 1 < z.b) AND z.a + 1 >= z.a + 1)) t1 JOIN (SELECT id, a, b, s FROM z WHERE z.id BETWEEN z.a + 1 AND z.id) t2 ON t1.id - t1.b = t2.id LEFT JOIN (SELECT id, a, b, s FROM z WHERE z.id - z.b > 2) t3 ON t2.b = t3.a + 1 AND 3 >= 4 AND (t3.id BETWEEN t1.b * 2 AND t3.id - t3.b AND t1.a <= t3.b) FULL JOIN z t4 ON t4.id = t1.id - t1.b AND t4.b IS NOT NULL WHERE 2 <= 3;
+NULL|NULL|NULL|2
+NULL|NULL|NULL|5
+NULL|NULL|NULL|4
+NULL|NULL|NULL|1
+NULL|NULL|NULL|3
+SELECT t1.id, t2.id, t2.a FROM z t1 JOIN (SELECT id, a, b, s FROM z WHERE z.b < z.id) t2 ON t2.b * 2 = t1.a + 1;
+1|3|0
+2|3|0
+SELECT t1.id, t2.id FROM (SELECT id, a, b, s FROM z WHERE z.id IN (z.b, 1)) t1 JOIN z t2 ON t1.a = t2.a AND t1.b * 2 <= t2.a + 1 WHERE t1.a > 2;
+SELECT t1.id, t2.id FROM z t1 LEFT JOIN z t2 ON t2.a + 1 = t1.b;
+1|5
+1|3
+2|NULL
+3|5
+3|3
+4|NULL
+5|NULL
+SELECT t1.id, t2.id, t3.id, t4.id FROM (SELECT id, a, b, s FROM z WHERE 0 <= z.b) t1 FULL JOIN z t2 ON t1.a + 1 = t2.id LEFT JOIN z t3 ON t3.b * 2 > t3.a + 1 AND t1.b = t3.b AND (1 BETWEEN t1.b AND t2.a + 1 OR t2.b = t1.a) AND ((0 < 1 AND 3 <> t1.b) OR 1 <> 2) JOIN z t4 ON t4.a = t3.id AND (t2.id = t2.id OR t3.a + 1 IS NOT NULL);
+SELECT t1.id, t2.id, t3.id FROM (SELECT id, a, b, s FROM z WHERE 3 < 3) t1 RIGHT JOIN z t2 ON t1.id = t2.a JOIN z t3 ON t1.id - t1.b = t3.b WHERE t2.a + 1 < 2;
+SELECT t1.id, t2.id FROM (SELECT id, a, b, s FROM z WHERE z.a + 1 IN (z.a + 1, 2)) t1 JOIN z t2 ON 1 < 4 AND t2.id - t2.b = t1.id;
+2|2
+2|3
+5|5
+SELECT t1.id, t2.id, 0 FROM (SELECT id, a, b, s FROM z WHERE (2 <= z.a + 1 AND z.id - z.b BETWEEN 4 AND 0)) t1 FULL JOIN z t2 ON t1.a = t2.a AND 4 BETWEEN t1.b AND t1.b AND (3 NOT IN (t1.b * 2, 1) AND 1 BETWEEN t2.b AND t2.b);
+NULL|1|0
+NULL|2|0
+NULL|3|0
+NULL|4|0
+NULL|5|0
+SELECT t1.id, t2.id FROM (SELECT id, a, b, s FROM z WHERE ((1 <= 1 OR 4 < z.a) AND 2 > 0)) t1 FULL JOIN (SELECT id, a, b, s FROM z WHERE 0 BETWEEN 2 AND 0) t2 ON t2.b * 2 = t1.b AND ((t1.id IS NULL AND 0 IS NULL) AND (3 <> 4 AND t2.a IS NULL));
+1|NULL
+2|NULL
+3|NULL
+4|NULL
+5|NULL
+SELECT t1.id, t2.id FROM (SELECT id, a, b, s FROM z WHERE (2 BETWEEN z.a + 1 AND z.id - z.b AND (z.b * 2 IS NOT NULL AND z.b * 2 IS NULL))) t1 LEFT JOIN (SELECT id, a, b, s FROM z WHERE z.b BETWEEN 4 AND z.a + 1) t2 ON t2.id = t1.b * 2;
+SELECT t1.id, t2.id, t2.a FROM z t1 FULL JOIN (SELECT id, a, b, s FROM z WHERE z.id - z.b BETWEEN z.id AND z.id) t2 ON t1.a + 1 = t2.id WHERE 1 < t1.b * 2;
+1|2|1
+3|NULL|NULL
+SELECT t1.id, t2.id, t1.b * 2 FROM z t1 LEFT JOIN z t2 ON t1.b = t2.b * 2 AND t2.id - t2.b <= 0;
+1|NULL|2
+2|NULL|0
+3|NULL|2
+4|NULL|0
+5|NULL|0
+SELECT t1.id, t2.id, t3.id FROM z t1 FULL JOIN z t2 ON t2.b = t1.id - t1.b AND t2.a < t1.id - t1.b LEFT JOIN (SELECT id, a, b, s FROM z WHERE z.id - z.b <> 0) t3 ON t3.id - t3.b = t1.b AND (2 <= 4 AND t2.id - t2.b NOT IN (t1.b * 2, 3));
+NULL|1|NULL
+NULL|2|NULL
+NULL|3|NULL
+NULL|4|NULL
+NULL|5|NULL
+1|NULL|NULL
+3|NULL|NULL
+2|NULL|NULL
+5|NULL|NULL
+4|NULL|NULL
+SELECT t1.id, t2.id FROM z t1 RIGHT JOIN (SELECT id, a, b, s FROM z WHERE (2 > z.a + 1 OR (z.id >= 4 OR 4 IS NOT NULL))) t2 ON t1.a = t2.a + 1 AND t2.id - t2.b BETWEEN t1.a + 1 AND 0 AND (t1.a NOT IN (t1.id, t2.id) OR (4 IS NULL AND 3 IS NULL)) WHERE t2.a + 1 < 1;
+SELECT t1.id, t2.id, 2 FROM z t1 LEFT JOIN (SELECT id, a, b, s FROM z WHERE 0 IS NULL) t2 ON t2.id - t2.b = t1.id - t1.b;
+1|NULL|2
+2|NULL|2
+3|NULL|2
+4|NULL|2
+5|NULL|2
+SELECT t1.id, t2.id FROM (SELECT id, a, b, s FROM z WHERE (1 <> z.id - z.b OR z.a IS NULL)) t1 FULL JOIN (SELECT id, a, b, s FROM z WHERE (1 BETWEEN z.b AND 1 OR z.b IS NOT NULL)) t2 ON t1.a + 1 = t2.b * 2 WHERE 4 < t2.a + 1;
+SELECT t1.id, t2.id FROM z t1 LEFT JOIN z t2 ON t2.a = t1.id - t1.b AND 4 >= 1;
+1|3
+1|5
+3|NULL
+2|NULL
+5|NULL
+4|NULL
+SELECT t1.id, t2.id, t3.id, t4.id FROM z t1 JOIN z t2 ON t1.id - t1.b = t2.a RIGHT JOIN (SELECT id, a, b, s FROM z WHERE z.id - z.b IS NULL) t3 ON t3.id - t3.b = t2.a + 1 JOIN (SELECT id, a, b, s FROM z WHERE 1 BETWEEN z.id AND 0) t4 ON t1.a = t4.b WHERE t2.b * 2 IN (t4.b, t3.a);
+SELECT t1.id, t2.id, t3.id, t4.id FROM z t1 FULL JOIN (SELECT id, a, b, s FROM z WHERE (z.b * 2 <> 0 AND 3 IS NULL)) t2 ON t1.a = t2.id JOIN (SELECT id, a, b, s FROM z WHERE 2 BETWEEN 0 AND z.b * 2) t3 ON t3.a = t1.a + 1 RIGHT JOIN z t4 ON t3.b = t4.b;
+3|NULL|1|3
+3|NULL|1|1
+5|NULL|1|3
+5|NULL|1|1
+NULL|NULL|NULL|5
+NULL|NULL|NULL|4
+NULL|NULL|NULL|2
+SELECT t1.id, t2.id FROM (SELECT id, a, b, s FROM z WHERE 0 <> z.id) t1 RIGHT JOIN z t2 ON t2.id - t2.b BETWEEN t2.id - t2.b AND 3 AND t1.b * 2 < 3 AND 0 <= 0 AND (t2.a = t2.id - t2.b OR t1.id > t2.b * 2) AND t2.id - t2.b <= t1.a AND t2.b * 2 = t1.b * 2 WHERE (2 >= 1 AND (t2.a + 1 IS NULL AND 1 <= t2.a + 1));
+SELECT t1.id, t2.id, t1.b FROM (SELECT id, a, b, s FROM z WHERE (z.b * 2 <= z.b * 2 OR z.id - z.b IS NULL)) t1 JOIN z t2 ON t1.a = t2.b;
+2|1|0
+1|1|1
+5|2|0
+3|2|1
+2|3|0
+1|3|1
+5|4|0
+3|4|1
+5|5|0
+3|5|1
+SELECT t1.id, t2.id, 0 FROM z t1 LEFT JOIN (SELECT id, a, b, s FROM z WHERE z.a + 1 NOT IN (z.b, z.a + 1)) t2 ON t1.id - t1.b = t2.b AND 2 NOT IN (t2.id - t2.b, 0) AND t1.b = t2.id WHERE t1.b * 2 BETWEEN t1.b * 2 AND t2.id - t2.b;
+SELECT t1.id, t2.id FROM (SELECT id, a, b, s FROM z WHERE (z.id - z.b IS NULL AND (4 IS NULL OR 4 BETWEEN 0 AND z.a))) t1 FULL JOIN z t2 ON t2.a = t1.a + 1 AND t1.b NOT IN (t1.b * 2, t2.a + 1) WHERE 3 IN (t2.id - t2.b, t2.id);
+NULL|3
+SELECT t1.id, t2.id FROM z t1 FULL JOIN z t2 ON t1.id - t1.b = t2.a + 1 WHERE 4 NOT IN (t1.b * 2, t2.id);
+2|2
+2|1
+3|2
+3|1
+SELECT t1.id, t2.id FROM z t1 RIGHT JOIN (SELECT id, a, b, s FROM z WHERE z.a + 1 IS NOT NULL) t2 ON 2 <> t2.a AND t1.a + 1 = t2.id - t2.b AND 0 = t2.a + 1;
+NULL|1
+NULL|2
+NULL|3
+NULL|5
+SELECT t1.id, t2.id, 0 FROM z t1 LEFT JOIN z t2 ON t1.a + 1 = t2.a + 1;
+1|2|0
+1|1|0
+2|2|0
+2|1|0
+3|5|0
+3|3|0
+4|NULL|0
+5|5|0
+5|3|0
+SELECT t1.id, t2.id, t3.id, t3.b FROM z t1 FULL JOIN z t2 ON t2.id - t2.b = t1.b * 2 FULL JOIN z t3 ON t3.id - t3.b = t1.b * 2 AND (t1.id - t1.b NOT IN (t2.b, t2.a) AND (2 IS NULL OR t2.b IS NULL));
+1|3|NULL|NULL
+1|2|NULL|NULL
+2|1|NULL|NULL
+3|3|NULL|NULL
+3|2|NULL|NULL
+4|1|NULL|NULL
+5|1|NULL|NULL
+NULL|5|NULL|NULL
+NULL|4|NULL|NULL
+NULL|NULL|1|1
+NULL|NULL|3|1
+NULL|NULL|2|0
+NULL|NULL|5|0
+NULL|NULL|4|0
+SELECT t1.id, t2.id, t2.b FROM z t1 RIGHT JOIN (SELECT id, a, b, s FROM z WHERE 4 = 4) t2 ON t1.a + 1 = t2.b WHERE t2.a + 1 <> 3;
+5|1|1
+3|1|1
+NULL|2|0
+5|3|1
+3|3|1
+NULL|5|0
+SELECT t1.id, t2.id, t2.a FROM z t1 FULL JOIN z t2 ON t1.a + 1 = t2.a + 1;
+1|2|1
+1|1|1
+2|2|1
+2|1|1
+3|5|0
+3|3|0
+4|NULL|NULL
+5|5|0
+5|3|0
+NULL|4|NULL
+SELECT t1.id, t2.id FROM (SELECT id, a, b, s FROM z WHERE 1 >= 2) t1 FULL JOIN z t2 ON t1.id - t1.b = t2.b WHERE t1.a IN (t1.a + 1, 1);
+SELECT t1.id, t2.id FROM (SELECT id, a, b, s FROM z WHERE 2 < z.b * 2) t1 FULL JOIN (SELECT id, a, b, s FROM z WHERE 1 < z.a) t2 ON t1.b * 2 = t2.b * 2 AND 4 >= 3 AND t2.id IN (t1.id, 4);
+SELECT t1.id, t2.id FROM (SELECT id, a, b, s FROM z WHERE (z.a + 1 = 2 OR 0 IS NOT NULL)) t1 JOIN (SELECT id, a, b, s FROM z WHERE z.id - z.b BETWEEN 1 AND 2) t2 ON t2.id - t2.b = t1.id WHERE t2.a + 1 IS NOT NULL;
+2|3
+2|2
+SELECT t1.id, t2.id FROM (SELECT id, a, b, s FROM z WHERE ((z.id - z.b BETWEEN z.id AND 0 OR z.b <= z.b) OR 0 = z.id - z.b)) t1 RIGHT JOIN (SELECT id, a, b, s FROM z WHERE z.b = z.a) t2 ON 0 <= 0 AND (t1.id - t1.b = t1.a + 1 OR 4 IS NOT NULL) AND t1.b * 2 = t2.a WHERE (0 BETWEEN 4 AND 1 OR (3 NOT IN (t1.a + 1, 4) AND t1.id - t1.b IS NULL));
+SELECT t1.id, t2.id, t3.id, t4.id FROM (SELECT id, a, b, s FROM z WHERE (z.b * 2 NOT IN (z.id, z.a + 1) OR 0 IS NOT NULL)) t1 JOIN z t2 ON 2 NOT IN (t1.id - t1.b, t2.a + 1) AND t1.b = t2.b * 2 FULL JOIN z t3 ON t3.id = t2.a + 1 LEFT JOIN z t4 ON t2.id = t4.b * 2 WHERE t2.b > t3.id - t3.b;
+SELECT t1.id, t2.id, t3.id, t4.id, t1.b * 2 FROM (SELECT id, a, b, s FROM z WHERE (2 = z.id - z.b OR 1 IS NOT NULL)) t1 RIGHT JOIN z t2 ON t1.a = t2.b * 2 LEFT JOIN z t3 ON t1.a = t3.a AND (t2.b * 2 NOT IN (t2.b, t2.a + 1) OR (t2.b <= t2.b * 2 OR 4 IS NULL)) LEFT JOIN (SELECT id, a, b, s FROM z WHERE z.b * 2 BETWEEN z.a + 1 AND z.a + 1) t4 ON t4.id - t4.b = t2.b;
+3|5|5|1|2
+3|5|3|1|2
+3|4|5|1|2
+3|4|3|1|2
+3|2|5|1|2
+3|2|3|1|2
+5|5|5|1|0
+5|5|3|1|0
+5|4|5|1|0
+5|4|3|1|0
+5|2|5|1|0
+5|2|3|1|0
+NULL|3|NULL|NULL|NULL
+NULL|1|NULL|NULL|NULL
+SELECT t1.id, t2.id FROM (SELECT id, a, b, s FROM z WHERE z.a + 1 = 0) t1 JOIN (SELECT id, a, b, s FROM z WHERE z.b BETWEEN 1 AND z.a) t2 ON t1.id = t2.a AND 3 = t1.b;
+SELECT t1.id, t2.id FROM z t1 JOIN (SELECT id, a, b, s FROM z WHERE ((z.a IS NULL AND z.a + 1 IS NULL) AND 1 NOT IN (z.a, 1))) t2 ON t2.id = t1.a WHERE t1.id - t1.b BETWEEN 4 AND t1.id - t1.b;
+SELECT t1.id, t2.id, t3.id, t4.id, t3.id - t3.b FROM z t1 LEFT JOIN (SELECT id, a, b, s FROM z WHERE z.b NOT IN (z.id - z.b, 4)) t2 ON t1.b = t2.b * 2 RIGHT JOIN (SELECT id, a, b, s FROM z WHERE z.b >= z.b) t3 ON t1.id = t3.a JOIN (SELECT id, a, b, s FROM z WHERE z.id > z.id) t4 ON t4.b * 2 = t3.id WHERE t3.id > t3.id - t3.b;
+SELECT t1.id, t2.id, t3.id, t4.id FROM z t1 LEFT JOIN (SELECT id, a, b, s FROM z WHERE 3 <= z.a) t2 ON 0 BETWEEN t2.a + 1 AND t2.b AND t2.id = t1.id - t1.b LEFT JOIN z t3 ON t2.id = t3.b * 2 RIGHT JOIN (SELECT id, a, b, s FROM z WHERE z.b * 2 IS NOT NULL) t4 ON t3.a = t4.a + 1;
+NULL|NULL|NULL|1
+NULL|NULL|NULL|2
+NULL|NULL|NULL|3
+NULL|NULL|NULL|4
+NULL|NULL|NULL|5
+SELECT t1.id, t2.id, t3.id, t2.b FROM z t1 RIGHT JOIN z t2 ON t2.b = t1.a + 1 JOIN z t3 ON 1 IN (t3.b, 3) AND (t3.b = 3 AND 1 <> t2.a + 1) AND t3.id IS NOT NULL AND t3.id - t3.b = t2.b * 2 WHERE 2 <= t1.b;
+SELECT t1.id, t2.id FROM z t1 FULL JOIN z t2 ON 0 <> t2.a + 1 AND t1.a + 1 = t2.b * 2 AND 0 <> 2 AND t2.id - t2.b IS NOT NULL;
+1|3
+1|1
+2|3
+2|1
+3|NULL
+4|NULL
+5|NULL
+NULL|5
+NULL|4
+NULL|2
+SELECT t1.id, t2.id, 2 FROM (SELECT id, a, b, s FROM z WHERE z.id = 1) t1 LEFT JOIN z t2 ON 2 BETWEEN t2.b * 2 AND t1.id AND t2.a = t1.b;
+1|NULL|2
+SELECT t1.id, t2.id FROM z t1 RIGHT JOIN (SELECT id, a, b, s FROM z WHERE 3 <= z.id) t2 ON t1.a + 1 = t2.b * 2 WHERE ((3 BETWEEN t2.a AND 3 AND 2 IS NOT NULL) OR t2.a + 1 BETWEEN 4 AND 1);
+2|3
+1|3
+NULL|5
+SELECT t1.id, t2.id FROM (SELECT id, a, b, s FROM z WHERE 2 = 4) t1 JOIN z t2 ON t1.a = t2.a + 1 WHERE ((1 < t1.id - t1.b OR 4 >= t2.a + 1) OR (t1.id - t1.b IN (t1.id, 1) AND t1.a IS NULL));
+SELECT t1.id, t2.id, t3.id, t3.a FROM z t1 LEFT JOIN z t2 ON t2.a + 1 = t1.a + 1 AND ((t2.a IS NULL AND 2 IS NOT NULL) OR 1 < t1.id) JOIN (SELECT id, a, b, s FROM z WHERE z.a + 1 <> 2) t3 ON t3.id = t1.a;
+SELECT t1.id, t2.id FROM z t1 RIGHT JOIN z t2 ON t1.id - t1.b = t2.id WHERE (t2.a + 1 < t2.a + 1 AND 4 >= 1);
+SELECT t1.id, t2.id, t2.a + 1 FROM z t1 FULL JOIN z t2 ON t2.a = t1.id - t1.b;
+NULL|1|2
+NULL|2|2
+1|3|1
+NULL|4|NULL
+1|5|1
+3|NULL|NULL
+2|NULL|NULL
+5|NULL|NULL
+4|NULL|NULL
+SELECT t1.id, t2.id, t3.id, t2.id FROM z t1 FULL JOIN (SELECT id, a, b, s FROM z WHERE 4 <= z.a + 1) t2 ON t1.b = t2.id - t2.b LEFT JOIN z t3 ON t3.a = t1.b;
+1|NULL|2|NULL
+1|NULL|1|NULL
+2|NULL|5|NULL
+2|NULL|3|NULL
+3|NULL|2|NULL
+3|NULL|1|NULL
+4|NULL|5|NULL
+4|NULL|3|NULL
+5|NULL|5|NULL
+5|NULL|3|NULL
+SELECT t1.id, t2.id, t3.id FROM z t1 JOIN z t2 ON t1.b * 2 = t2.b RIGHT JOIN z t3 ON t2.a + 1 = t3.a + 1;
+5|2|2
+5|2|1
+4|2|2
+4|2|1
+2|2|2
+2|2|1
+5|5|5
+5|5|3
+4|5|5
+4|5|3
+2|5|5
+2|5|3
+NULL|NULL|4
+SELECT t1.id, t2.id, t3.id, t4.id FROM (SELECT id, a, b, s FROM z WHERE 2 < 0) t1 JOIN z t2 ON t1.id = t2.id LEFT JOIN (SELECT id, a, b, s FROM z WHERE 0 < z.id - z.b) t3 ON t3.b = t2.a + 1 AND t1.a + 1 IS NOT NULL FULL JOIN z t4 ON t4.a + 1 = t3.a + 1;
+NULL|NULL|NULL|1
+NULL|NULL|NULL|2
+NULL|NULL|NULL|3
+NULL|NULL|NULL|4
+NULL|NULL|NULL|5
+SELECT t1.id, t2.id, t1.b FROM z t1 FULL JOIN z t2 ON t2.b = t1.a AND (t1.id - t1.b > t1.b * 2 AND (1 > 3 OR t2.a >= 0)) AND 0 = 2;
+NULL|1|NULL
+NULL|2|NULL
+NULL|3|NULL
+NULL|4|NULL
+NULL|5|NULL
+1|NULL|1
+2|NULL|0
+3|NULL|1
+4|NULL|0
+5|NULL|0
+SELECT t1.id, t2.id, t3.id, t4.id FROM z t1 FULL JOIN (SELECT id, a, b, s FROM z WHERE 4 = 2) t2 ON 3 IN (t2.id, t1.b * 2) AND t2.a + 1 BETWEEN 3 AND t1.b AND (t1.id - t1.b <> 4 AND (4 <> 0 OR 2 > 0)) AND 0 IN (t1.id - t1.b, t1.b * 2) AND t2.b = t1.b * 2 LEFT JOIN z t3 ON t2.b * 2 = t3.a + 1 JOIN z t4 ON (t2.a + 1 <= t2.id OR t3.id - t3.b <> 4) AND t3.id - t3.b = t4.a AND 0 NOT IN (t4.b, t4.b * 2) WHERE t2.a IN (t1.b, t2.id);
+SELECT t1.id, t2.id FROM (SELECT id, a, b, s FROM z WHERE ((2 IS NOT NULL OR 3 = z.b) AND (1 < z.b * 2 OR z.a + 1 > 3))) t1 JOIN z t2 ON (t2.id - t2.b <= t1.id - t1.b AND 0 >= 3) AND t2.b * 2 = t1.id AND t2.a IN (t1.id, t2.a + 1) AND ((1 BETWEEN t2.a AND 2 AND 4 IS NULL) AND t2.b = t1.b) WHERE t2.b BETWEEN t1.b * 2 AND 3;
+SELECT t1.id, t2.id FROM z t1 JOIN z t2 ON t2.a + 1 = t1.id;
+1|5
+1|3
+2|2
+2|1
+SELECT t1.id, t2.id, t3.id, t4.id FROM (SELECT id, a, b, s FROM z WHERE z.a >= z.b * 2) t1 RIGHT JOIN z t2 ON t2.b = t1.a + 1 AND t1.b < t1.id LEFT JOIN (SELECT id, a, b, s FROM z WHERE (3 <> 4 AND z.b * 2 NOT IN (z.a + 1, 1))) t3 ON t3.b = 3 AND t1.id - t1.b = t3.b * 2 AND (t1.b * 2 IS NULL OR (3 IS NULL AND t1.b * 2 = 3)) AND 3 IS NULL AND 4 < 3 AND 2 IN (t2.id, 3) FULL JOIN z t4 ON 0 IS NULL AND 1 BETWEEN t3.a AND t4.b AND t4.id = t1.a + 1 AND t1.a + 1 IS NULL;
+NULL|NULL|NULL|1
+NULL|NULL|NULL|2
+NULL|NULL|NULL|3
+NULL|NULL|NULL|4
+NULL|NULL|NULL|5
+5|1|NULL|NULL
+NULL|2|NULL|NULL
+5|3|NULL|NULL
+NULL|4|NULL|NULL
+NULL|5|NULL|NULL
+SELECT t1.id, t2.id FROM z t1 RIGHT JOIN (SELECT id, a, b, s FROM z WHERE z.a + 1 <= 0) t2 ON t2.id = t1.a;
+SELECT t1.id, t2.id, t2.a + 1 FROM z t1 RIGHT JOIN (SELECT id, a, b, s FROM z WHERE 3 <> 4) t2 ON t1.b = t2.b * 2;
+2|5|1
+2|4|NULL
+2|2|2
+4|5|1
+4|4|NULL
+4|2|2
+5|5|1
+5|4|NULL
+5|2|2
+NULL|3|1
+NULL|1|2
+SELECT t1.id, t2.id FROM z t1 FULL JOIN (SELECT id, a, b, s FROM z WHERE (z.b IS NULL OR 3 = 4)) t2 ON 4 <= 2 AND ((t1.id IS NULL OR 2 < 2) AND 4 > 2) AND t1.a = t2.id AND 2 < 2;
+1|NULL
+2|NULL
+3|NULL
+4|NULL
+5|NULL
+SELECT t1.id, t2.id FROM z t1 JOIN (SELECT id, a, b, s FROM z WHERE z.id - z.b <= z.id - z.b) t2 ON t1.b * 2 = 1 AND t2.id = t1.a;
+SELECT t1.id, t2.id, 3 FROM (SELECT id, a, b, s FROM z WHERE z.b IS NOT NULL) t1 FULL JOIN z t2 ON t1.b * 2 >= 2 AND t1.a = t2.id - t2.b WHERE ((t1.b IS NULL OR t1.b * 2 IS NULL) AND t2.id NOT IN (t2.a + 1, t2.id));
+SELECT t1.id, t2.id FROM (SELECT id, a, b, s FROM z WHERE (1 < 1 OR (z.a BETWEEN 0 AND z.b AND 1 IS NOT NULL))) t1 JOIN (SELECT id, a, b, s FROM z WHERE z.id - z.b IS NULL) t2 ON t1.b * 2 = t2.id AND (t1.a + 1 <= t2.b * 2 OR t1.b <= t1.id - t1.b);
+SELECT t1.id, t2.id FROM z t1 RIGHT JOIN z t2 ON t1.id - t1.b IN (t1.b * 2, t1.id) AND 1 <= 2 AND t2.b = t1.id - t1.b;
+NULL|1
+NULL|2
+NULL|3
+NULL|4
+NULL|5
+SELECT t1.id, t2.id FROM z t1 JOIN z t2 ON t1.a = t2.a + 1;
+1|5
+1|3
+2|5
+2|3
+SELECT t1.id, t2.id FROM z t1 LEFT JOIN (SELECT id, a, b, s FROM z WHERE 3 >= z.b * 2) t2 ON (2 BETWEEN 2 AND t2.id - t2.b AND 0 <= 0) AND t1.b * 2 = t2.id - t2.b;
+1|3
+1|2
+2|NULL
+3|3
+3|2
+4|NULL
+5|NULL
+SELECT t1.id, t2.id, t3.id FROM (SELECT id, a, b, s FROM z WHERE z.b * 2 <> 3) t1 JOIN (SELECT id, a, b, s FROM z WHERE z.a + 1 = z.id) t2 ON t2.a = t1.a + 1 JOIN z t3 ON t1.a = t3.a + 1;
+SELECT t1.id, t2.id FROM z t1 FULL JOIN z t2 ON t1.a = t2.a WHERE (t2.id - t2.b IN (t1.b * 2, 1) AND (t2.id IS NULL AND 4 BETWEEN 0 AND 2));
+SELECT t1.id, t2.id, t3.id, t4.id, 1 FROM z t1 LEFT JOIN z t2 ON 2 BETWEEN 2 AND 3 AND 1 BETWEEN t1.b AND t2.id - t2.b AND t1.b = t2.id - t2.b RIGHT JOIN z t3 ON t2.id - t2.b = t3.b * 2 RIGHT JOIN z t4 ON (0 <= t3.a AND t3.b * 2 NOT IN (t3.id, 1)) AND t1.id = t4.id WHERE (0 NOT IN (t3.a + 1, t1.a) OR t4.id = t1.a + 1);
+SELECT t1.id, t2.id, t3.id, t1.b * 2 FROM (SELECT id, a, b, s FROM z WHERE 0 IS NOT NULL) t1 RIGHT JOIN z t2 ON t2.id - t2.b = t1.b * 2 AND t1.id - t1.b BETWEEN 4 AND 0 JOIN z t3 ON t3.id = 0 AND (t2.a + 1 BETWEEN 4 AND t1.b AND 0 IS NULL) AND t2.a + 1 = t3.b * 2 WHERE 2 BETWEEN t2.a AND 4;
+SELECT t1.id, t2.id FROM z t1 RIGHT JOIN (SELECT id, a, b, s FROM z WHERE 1 BETWEEN z.b AND 4) t2 ON t2.b * 2 = t1.a;
+3|5
+3|4
+3|2
+5|5
+5|4
+5|2
+NULL|3
+NULL|1
+SELECT t1.id, t2.id FROM (SELECT id, a, b, s FROM z WHERE 4 >= z.id - z.b) t1 JOIN z t2 ON 0 < 1 AND 1 >= 1 AND t2.b = t1.b;
+3|1
+1|1
+4|2
+2|2
+3|3
+1|3
+4|4
+2|4
+4|5
+2|5
+SELECT t1.id, t2.id, t2.b FROM z t1 LEFT JOIN z t2 ON 4 <> t1.id AND t1.id = t2.id WHERE t1.b < 1;
+2|2|0
+5|5|0
+4|NULL|NULL
+SELECT t1.id, t2.id, t3.id, t4.id FROM z t1 JOIN (SELECT id, a, b, s FROM z WHERE 4 IS NOT NULL) t2 ON 1 BETWEEN t2.a + 1 AND 0 AND t1.a = t2.id RIGHT JOIN z t3 ON t1.id - t1.b = t3.id RIGHT JOIN (SELECT id, a, b, s FROM z WHERE z.id - z.b < z.id) t4 ON (1 <> 4 AND (0 > t1.b AND 3 IS NULL)) AND 2 IS NULL AND t4.id = t2.id;
+NULL|NULL|NULL|1
+NULL|NULL|NULL|3
+SELECT t1.id, t2.id, t3.id, t4.id FROM (SELECT id, a, b, s FROM z WHERE 2 IS NULL) t1 JOIN z t2 ON t2.a + 1 = t1.b JOIN (SELECT id, a, b, s FROM z WHERE 0 >= z.id) t3 ON t2.a + 1 = t3.b * 2 AND t3.a + 1 > t1.b * 2 RIGHT JOIN z t4 ON t3.a > t1.id - t1.b AND t4.id - t4.b = t3.a + 1 AND (t3.b < t4.id - t4.b OR 3 BETWEEN 2 AND 1) AND 0 <> t4.id;
+NULL|NULL|NULL|1
+NULL|NULL|NULL|2
+NULL|NULL|NULL|3
+NULL|NULL|NULL|4
+NULL|NULL|NULL|5
+SELECT t1.id, t2.id FROM z t1 LEFT JOIN (SELECT id, a, b, s FROM z WHERE ((z.b * 2 IS NOT NULL OR 2 >= z.a + 1) OR 2 BETWEEN z.b * 2 AND 3)) t2 ON t2.id - t2.b = t1.id;
+2|2
+2|3
+4|4
+5|5
+1|NULL
+3|NULL
+SELECT t1.id, t2.id, t3.id, 3 FROM (SELECT id, a, b, s FROM z WHERE (1 <= 0 OR (z.a + 1 IS NOT NULL OR 2 IS NULL))) t1 LEFT JOIN z t2 ON t1.b = t2.id - t2.b LEFT JOIN (SELECT id, a, b, s FROM z WHERE (0 BETWEEN z.id AND 0 AND (3 IS NOT NULL AND 2 IN (z.a, z.a)))) t3 ON t3.a + 1 = t1.b * 2 AND 3 = 0 AND (t2.id - t2.b >= 1 AND 2 = 1) AND 2 >= t1.a + 1;
+1|NULL|NULL|3
+2|1|NULL|3
+3|NULL|NULL|3
+5|1|NULL|3
+SELECT t1.id, t2.id, t3.id, t4.id, 2 FROM z t1 LEFT JOIN (SELECT id, a, b, s FROM z WHERE 1 <> z.b * 2) t2 ON t2.b * 2 = t1.id RIGHT JOIN z t3 ON t2.a = t3.b * 2 LEFT JOIN z t4 ON (t1.b < 1 AND 1 IS NOT NULL) AND t4.a = t3.a;
+2|3|5|5|2
+2|3|5|3|2
+2|3|4|NULL|2
+2|3|2|2|2
+2|3|2|1|2
+NULL|NULL|3|NULL|2
+NULL|NULL|1|NULL|2
+SELECT t1.id, t2.id FROM (SELECT id, a, b, s FROM z WHERE z.b * 2 = 2) t1 LEFT JOIN (SELECT id, a, b, s FROM z WHERE 0 > z.b * 2) t2 ON ((0 IS NULL AND t1.a + 1 BETWEEN 0 AND 4) AND 1 = t2.b) AND t2.b = t1.id WHERE 0 IN (t1.a + 1, 1);
+SELECT t1.id, t2.id, t3.id FROM z t1 RIGHT JOIN z t2 ON t2.a + 1 = t1.b * 2 FULL JOIN z t3 ON (t2.a > t2.id - t2.b AND t3.a < t3.a + 1) AND t2.a + 1 = t3.b * 2;
+3|1|3
+3|1|1
+1|1|3
+1|1|1
+3|2|NULL
+1|2|NULL
+NULL|3|NULL
+NULL|4|NULL
+NULL|5|NULL
+NULL|NULL|5
+NULL|NULL|4
+NULL|NULL|2
+SELECT t1.id, t2.id, 3 FROM z t1 LEFT JOIN z t2 ON t1.b * 2 = t2.b * 2;
+1|3|3
+1|1|3
+2|5|3
+2|4|3
+2|2|3
+3|3|3
+3|1|3
+4|5|3
+4|4|3
+4|2|3
+5|5|3
+5|4|3
+5|2|3
+SELECT t1.id, t2.id FROM (SELECT id, a, b, s FROM z WHERE z.a < z.id - z.b) t1 RIGHT JOIN z t2 ON t1.b = t2.a + 1;
+NULL|1
+NULL|2
+3|3
+NULL|4
+3|5
+SELECT t1.id, t2.id, 0 FROM (SELECT id, a, b, s FROM z WHERE z.id IN (z.id - z.b, 0)) t1 FULL JOIN (SELECT id, a, b, s FROM z WHERE (4 BETWEEN z.a + 1 AND 4 AND 0 BETWEEN 1 AND 1)) t2 ON t1.a = t2.id - t2.b WHERE t2.a + 1 = 2;
+SELECT t1.id, t2.id FROM z t1 JOIN (SELECT id, a, b, s FROM z WHERE z.id < 1) t2 ON t1.id - t1.b = t2.b * 2 AND t2.id - t2.b < t1.a + 1;
+SELECT t1.id, t2.id, t3.id, 3 FROM z t1 JOIN z t2 ON t2.b * 2 = t1.id AND 1 BETWEEN 0 AND t2.id - t2.b JOIN z t3 ON t2.a + 1 = t3.a + 1 WHERE 1 BETWEEN 2 AND t3.b;
+SELECT t1.id, t2.id, t3.id FROM z t1 RIGHT JOIN (SELECT id, a, b, s FROM z WHERE ((1 IS NOT NULL AND z.id - z.b IS NOT NULL) AND (z.a IS NOT NULL AND 1 IS NOT NULL))) t2 ON t1.b * 2 = t2.id LEFT JOIN z t3 ON (4 >= t2.id - t2.b OR 0 NOT IN (t2.id, t2.id)) AND t2.id = t3.a + 1 WHERE t3.b >= 1;
+NULL|1|3
+1|2|1
+3|2|1
+SELECT t1.id, t2.id, t3.id FROM (SELECT id, a, b, s FROM z WHERE z.b IS NOT NULL) t1 RIGHT JOIN (SELECT id, a, b, s FROM z WHERE (z.id IS NULL OR z.a < 2)) t2 ON t2.id = t1.a + 1 JOIN (SELECT id, a, b, s FROM z WHERE z.a + 1 <= 4) t3 ON t3.id - t3.b = t1.a + 1;
+1|2|2
+1|2|3
+2|2|2
+2|2|3
+SELECT t1.id, t2.id, t3.id, t4.id FROM (SELECT id, a, b, s FROM z WHERE (2 BETWEEN z.a + 1 AND 0 AND 4 <= 3)) t1 LEFT JOIN z t2 ON t2.a = t1.a RIGHT JOIN (SELECT id, a, b, s FROM z WHERE z.a IS NULL) t3 ON t3.a + 1 = t1.id FULL JOIN (SELECT id, a, b, s FROM z WHERE 1 IS NOT NULL) t4 ON t4.a = t1.id WHERE 2 > t3.b * 2;
+NULL|NULL|4|NULL
+SELECT t1.id, t2.id FROM (SELECT id, a, b, s FROM z WHERE 1 IS NOT NULL) t1 FULL JOIN z t2 ON t1.b * 2 = t2.a + 1;
+1|2
+1|1
+2|NULL
+3|2
+3|1
+4|NULL
+5|NULL
+NULL|4
+NULL|5
+NULL|3
+SELECT t1.id, t2.id FROM (SELECT id, a, b, s FROM z WHERE z.b IS NULL) t1 RIGHT JOIN (SELECT id, a, b, s FROM z WHERE (z.id > 4 AND z.b IN (z.b, 2))) t2 ON t1.a = t2.a WHERE (0 NOT IN (t2.b, 3) AND (t1.b BETWEEN t2.id AND 3 AND 4 IS NOT NULL));
+SELECT t1.id, t2.id, t3.id, t4.id, t1.a FROM z t1 RIGHT JOIN (SELECT id, a, b, s FROM z WHERE z.a >= 1) t2 ON t1.a + 1 = t2.b * 2 AND 0 IS NOT NULL AND (4 BETWEEN t1.b * 2 AND t1.id - t1.b AND t1.id - t1.b = 2) FULL JOIN (SELECT id, a, b, s FROM z WHERE z.id <= z.id) t3 ON t3.a + 1 = t2.a + 1 RIGHT JOIN z t4 ON t1.id - t1.b = t4.a WHERE ((t4.id <> 3 AND 2 > t3.b) OR t1.b <> t3.id);
+SELECT t1.id, t2.id FROM (SELECT id, a, b, s FROM z WHERE z.id = z.id - z.b) t1 JOIN z t2 ON (t1.a IS NULL AND (2 IS NOT NULL OR 1 <> 0)) AND t2.a >= 3 AND t2.a = t1.a WHERE 2 <= 4;
+SELECT t1.id, t2.id, t3.id, t4.id, 2 FROM (SELECT id, a, b, s FROM z WHERE 4 BETWEEN z.id - z.b AND z.a + 1) t1 JOIN z t2 ON t2.a = t1.b * 2 AND (t1.a <> t1.id - t1.b OR 1 <> 4) LEFT JOIN z t3 ON 2 <= t1.b * 2 AND (2 > 4 OR t2.id - t2.b BETWEEN 3 AND 3) AND (2 <> 4 OR 2 <> t3.a + 1) AND 4 = 1 AND t3.b NOT IN (t3.b * 2, t2.b) AND t1.id - t1.b = t3.b LEFT JOIN z t4 ON t4.b = t2.b * 2;
+SELECT t1.id, t2.id, t2.b * 2 FROM (SELECT id, a, b, s FROM z WHERE (4 IS NOT NULL OR (3 <> z.b AND 0 IS NOT NULL))) t1 FULL JOIN (SELECT id, a, b, s FROM z WHERE 3 <> z.id) t2 ON t1.a = t2.b;
+1|1|2
+2|1|2
+3|5|0
+3|4|0
+3|2|0
+4|NULL|NULL
+5|5|0
+5|4|0
+5|2|0
+SELECT t1.id, t2.id, t3.id, t4.id FROM z t1 LEFT JOIN z t2 ON (3 <> t1.b OR (2 IS NULL AND 2 >= 3)) AND ((t2.a + 1 BETWEEN 2 AND t2.id - t2.b AND t2.id - t2.b < 2) AND 2 <= t1.b) AND t1.a + 1 = t2.id LEFT JOIN z t3 ON t3.id = t1.b * 2 AND 3 <= 1 AND (t2.id - t2.b BETWEEN t1.a + 1 AND t2.id AND (t2.a <> t3.id - t3.b OR t3.b IS NOT NULL)) AND t2.id NOT IN (t3.id - t3.b, 4) AND (t2.b IS NULL AND t1.b * 2 <> t3.id) AND 3 > 3 JOIN z t4 ON t4.a = t1.id;
+1|NULL|NULL|1
+1|NULL|NULL|2
+SELECT t1.id, t2.id, 3 FROM z t1 RIGHT JOIN z t2 ON t1.id - t1.b = t2.b WHERE (t2.id - t2.b <> 2 OR (t2.b * 2 IS NOT NULL OR 3 > t1.id));
+NULL|1|3
+1|2|3
+NULL|3|3
+1|4|3
+1|5|3
+SELECT t1.id, t2.id, t3.id, t4.id, t2.a FROM z t1 JOIN z t2 ON t1.id NOT IN (t2.a + 1, 2) AND t1.a + 1 <= 4 AND t2.id = t1.a + 1 RIGHT JOIN (SELECT id, a, b, s FROM z WHERE 4 BETWEEN 0 AND z.id) t3 ON t1.b = t3.b RIGHT JOIN (SELECT id, a, b, s FROM z WHERE 1 > z.id) t4 ON t4.b * 2 = t3.id;
+SELECT t1.id, t2.id, 0 FROM z t1 FULL JOIN z t2 ON t2.a + 1 = t1.a + 1;
+1|2|0
+1|1|0
+2|2|0
+2|1|0
+3|5|0
+3|3|0
+4|NULL|0
+5|5|0
+5|3|0
+NULL|4|0
+SELECT t1.id, t2.id, t2.id FROM (SELECT id, a, b, s FROM z WHERE z.id - z.b = z.a) t1 RIGHT JOIN (SELECT id, a, b, s FROM z WHERE z.a IS NULL) t2 ON t1.b = t2.a + 1;
+NULL|4|4
+SELECT t1.id, t2.id, 1 FROM (SELECT id, a, b, s FROM z WHERE 0 <= z.b) t1 JOIN z t2 ON t1.b = t2.id;
+1|1|1
+3|1|1
+SELECT t1.id, t2.id, t1.id - t1.b FROM z t1 RIGHT JOIN z t2 ON 4 NOT IN (t1.id, 3) AND t2.a + 1 = t1.a + 1;
+2|1|2
+1|1|0
+2|2|2
+1|2|0
+5|3|5
+3|3|2
+NULL|4|NULL
+5|5|5
+3|5|2
+SELECT t1.id, t2.id, t2.b FROM (SELECT id, a, b, s FROM z WHERE z.id - z.b >= z.b) t1 RIGHT JOIN z t2 ON (4 BETWEEN t2.a + 1 AND 2 OR t2.id - t2.b <> t1.id - t1.b) AND t1.b * 2 = t2.b WHERE t1.b * 2 <> t1.id - t1.b;
+5|2|0
+4|2|0
+5|4|0
+2|4|0
+4|5|0
+2|5|0
+SELECT t1.id, t2.id, 4 FROM z t1 FULL JOIN z t2 ON t1.id - t1.b = t2.a;
+NULL|1|4
+NULL|2|4
+1|3|4
+NULL|4|4
+1|5|4
+3|NULL|4
+2|NULL|4
+5|NULL|4
+4|NULL|4
+SELECT t1.id, t2.id FROM z t1 FULL JOIN (SELECT id, a, b, s FROM z WHERE (2 = 2 AND z.b <= z.b * 2)) t2 ON t2.a IN (t2.id, 1) AND t2.b * 2 = t1.b AND t2.b * 2 < 0;
+1|NULL
+2|NULL
+3|NULL
+4|NULL
+5|NULL
+NULL|5
+NULL|4
+NULL|2
+NULL|3
+NULL|1
+SELECT t1.id, t2.id, t3.id, t4.id, t1.a + 1 FROM (SELECT id, a, b, s FROM z WHERE 2 > z.b) t1 FULL JOIN z t2 ON t1.b * 2 = t2.b * 2 AND ((t2.a <> t1.id - t1.b AND 4 > t2.id) OR 4 < 4) AND (0 BETWEEN 4 AND 2 OR 0 <= 2) JOIN z t3 ON t3.id - t3.b = t1.b * 2 FULL JOIN z t4 ON t4.a + 1 = t3.b;
+1|1|3|5|2
+1|1|3|3|2
+1|1|2|NULL|2
+2|2|1|5|2
+2|2|1|3|2
+3|3|3|5|1
+3|3|3|3|1
+3|3|2|NULL|1
+3|1|3|5|1
+3|1|3|3|1
+3|1|2|NULL|1
+4|2|1|5|NULL
+4|2|1|3|NULL
+5|2|1|5|1
+5|2|1|3|1
+NULL|NULL|NULL|4|NULL
+NULL|NULL|NULL|2|NULL
+NULL|NULL|NULL|1|NULL
+SELECT t1.id, t2.id, 4 FROM z t1 JOIN z t2 ON t1.b = t2.b * 2 AND t1.b * 2 >= 4 AND (1 < t1.b OR t1.a + 1 <= 1) AND t2.a < 2 WHERE t2.a IS NOT NULL;
+SELECT t1.id, t2.id, t3.id, 4 FROM (SELECT id, a, b, s FROM z WHERE 1 <= 1) t1 RIGHT JOIN (SELECT id, a, b, s FROM z WHERE z.a + 1 <> 3) t2 ON 2 IS NOT NULL AND t2.a + 1 = t1.b * 2 JOIN z t3 ON t3.b = t2.id - t2.b;
+3|1|2|4
+1|1|2|4
+3|1|4|4
+1|1|4|4
+3|1|5|4
+1|1|5|4
+SELECT t1.id, t2.id FROM (SELECT id, a, b, s FROM z WHERE (z.b = z.b AND 1 <> 1)) t1 RIGHT JOIN z t2 ON t1.a + 1 = t2.id AND 2 < 1;
+NULL|1
+NULL|2
+NULL|3
+NULL|4
+NULL|5
+SELECT t1.id, t2.id FROM z t1 JOIN (SELECT id, a, b, s FROM z WHERE ((1 BETWEEN 4 AND z.id - z.b OR 1 < z.b * 2) AND 4 <= 3)) t2 ON 2 <= t1.b AND t2.id = t1.a AND t1.b * 2 >= t2.a + 1 AND 2 = 3 AND 3 < 1;
+SELECT t1.id, t2.id, t3.id, 3 FROM z t1 JOIN (SELECT id, a, b, s FROM z WHERE 0 IN (z.id - z.b, 1)) t2 ON (0 IN (t1.id, t1.a + 1) OR 2 <> 2) AND t2.id - t2.b = t1.b RIGHT JOIN (SELECT id, a, b, s FROM z WHERE ((1 IN (z.a + 1, z.id) AND 1 NOT IN (z.id, 1)) OR (z.id IS NOT NULL AND z.id - z.b < z.b * 2))) t3 ON t3.b = t2.id - t2.b;
+NULL|NULL|1|3
+SELECT t1.id, t2.id, t3.id, t4.id FROM z t1 FULL JOIN z t2 ON t1.id = t2.a AND (3 < 1 AND (0 = t2.id OR 4 IS NOT NULL)) LEFT JOIN z t3 ON t2.b * 2 = t3.a JOIN z t4 ON t4.id = t2.b * 2;
+NULL|3|NULL|2
+NULL|1|NULL|2
+SELECT t1.id, t2.id, t1.id - t1.b FROM z t1 RIGHT JOIN (SELECT id, a, b, s FROM z WHERE (2 IN (z.a + 1, z.b * 2) AND (z.id - z.b IS NULL OR z.a NOT IN (z.b * 2, 3)))) t2 ON t2.b = t1.a + 1;
+3|3|2
+3|1|2
+5|3|5
+5|1|5
+NULL|2|NULL
+SELECT t1.id, t2.id FROM z t1 FULL JOIN z t2 ON t1.id - t1.b = t2.id - t2.b;
+1|1
+2|3
+2|2
+3|3
+3|2
+4|4
+5|5
+SELECT t1.id, t2.id, t1.id FROM (SELECT id, a, b, s FROM z WHERE 3 < z.b * 2) t1 FULL JOIN z t2 ON t2.a = t1.a + 1 WHERE t1.a IS NULL;
+NULL|1|NULL
+NULL|2|NULL
+NULL|3|NULL
+NULL|4|NULL
+NULL|5|NULL
+SELECT t1.id, t2.id, t3.id, t3.b FROM (SELECT id, a, b, s FROM z WHERE z.id IS NULL) t1 RIGHT JOIN z t2 ON t2.b * 2 = t1.a + 1 LEFT JOIN z t3 ON t2.b = t3.a + 1;
+NULL|1|5|0
+NULL|1|3|1
+NULL|2|NULL|NULL
+NULL|3|5|0
+NULL|3|3|1
+NULL|4|NULL|NULL
+NULL|5|NULL|NULL
+SELECT t1.id, t2.id, t3.id, 2 FROM z t1 FULL JOIN z t2 ON t2.id = t1.id AND t2.b * 2 <> 3 RIGHT JOIN z t3 ON t3.a + 1 = t1.a + 1 WHERE 0 IS NOT NULL;
+2|2|1|2
+1|1|1|2
+2|2|2|2
+1|1|2|2
+5|5|3|2
+3|3|3|2
+NULL|NULL|4|2
+5|5|5|2
+3|3|5|2
+SELECT t1.id, t2.id, t3.id, t4.id, t4.id FROM (SELECT id, a, b, s FROM z WHERE z.b <> 3) t1 FULL JOIN z t2 ON t2.a < 1 AND t2.a + 1 >= 3 AND (t2.id - t2.b NOT IN (t1.id - t1.b, t2.b) AND t1.b = t1.b * 2) AND (t1.b IN (t1.a + 1, 1) AND 1 <> 1) AND t1.id - t1.b = t2.id RIGHT JOIN (SELECT id, a, b, s FROM z WHERE z.a + 1 NOT IN (z.b, z.id - z.b)) t3 ON t3.a + 1 NOT IN (t3.b, 3) AND t3.a = t2.id LEFT JOIN z t4 ON t2.a + 1 = t4.a;
+NULL|1|1|NULL|NULL
+NULL|NULL|5|NULL|NULL
+SELECT t1.id, t2.id, t1.a + 1 FROM (SELECT id, a, b, s FROM z WHERE 4 > z.a + 1) t1 JOIN (SELECT id, a, b, s FROM z WHERE z.id > z.b) t2 ON t1.id - t1.b = t2.b;
+1|5|2
+1|4|2
+1|2|2
+SELECT t1.id, t2.id, t3.id, t4.id, 0 FROM z t1 JOIN z t2 ON t2.b * 2 = t1.a + 1 RIGHT JOIN z t3 ON (0 < t2.id OR (1 IS NULL OR t3.id = 1)) AND t2.id = t3.id - t3.b AND (1 > t2.a OR (1 <> 2 OR t1.a IS NULL)) FULL JOIN (SELECT id, a, b, s FROM z WHERE (4 < z.a + 1 AND z.a NOT IN (z.b, 3))) t4 ON t2.b = t4.b * 2 WHERE (t1.b = t4.b * 2 OR 2 IS NOT NULL);
+NULL|NULL|1|NULL|0
+NULL|NULL|3|NULL|0
+NULL|NULL|2|NULL|0
+NULL|NULL|5|NULL|0
+NULL|NULL|4|NULL|0
+SELECT t1.id, t2.id, t3.id, 3 FROM z t1 JOIN z t2 ON t2.a = t1.b * 2 AND t2.id IN (t1.a, t1.id) LEFT JOIN z t3 ON t1.b * 2 = t3.a + 1;
+5|5|NULL|3
+SELECT t1.id, t2.id FROM (SELECT id, a, b, s FROM z WHERE 3 = 3) t1 JOIN z t2 ON t1.b * 2 = t2.id - t2.b;
+1|3
+1|2
+2|1
+3|3
+3|2
+4|1
+5|1
+SELECT t1.id, t2.id, t3.id, t4.id, t4.id - t4.b FROM (SELECT id, a, b, s FROM z WHERE 1 < z.a + 1) t1 RIGHT JOIN (SELECT id, a, b, s FROM z WHERE z.id - z.b <> z.b * 2) t2 ON t1.id - t1.b = t2.a FULL JOIN (SELECT id, a, b, s FROM z WHERE z.id >= z.b * 2) t3 ON t3.b * 2 = t2.id - t2.b FULL JOIN (SELECT id, a, b, s FROM z WHERE z.b * 2 BETWEEN 2 AND 0) t4 ON t4.a >= 3 AND t4.id = t1.a + 1 WHERE t2.b BETWEEN t4.b AND t4.a + 1;
+SELECT t1.id, t2.id, t3.id, t4.id FROM (SELECT id, a, b, s FROM z WHERE z.a + 1 BETWEEN z.a AND z.a + 1) t1 RIGHT JOIN z t2 ON t1.a + 1 = t2.a + 1 FULL JOIN z t3 ON t3.id - t3.b = t1.id AND 1 >= 3 LEFT JOIN z t4 ON t3.a + 1 = t4.a + 1;
+NULL|NULL|1|2
+NULL|NULL|1|1
+NULL|NULL|2|2
+NULL|NULL|2|1
+NULL|NULL|3|5
+NULL|NULL|3|3
+NULL|NULL|4|NULL
+NULL|NULL|5|5
+NULL|NULL|5|3
+2|1|NULL|NULL
+1|1|NULL|NULL
+2|2|NULL|NULL
+1|2|NULL|NULL
+5|3|NULL|NULL
+3|3|NULL|NULL
+NULL|4|NULL|NULL
+5|5|NULL|NULL
+3|5|NULL|NULL
+SELECT t1.id, t2.id FROM z t1 FULL JOIN z t2 ON t1.a IS NOT NULL AND (2 IS NULL AND (t2.id - t2.b < 0 AND 3 IS NOT NULL)) AND t1.a + 1 = t2.a AND t2.id - t2.b <> t1.b * 2 WHERE 0 < 1;
+NULL|1
+NULL|2
+NULL|3
+NULL|4
+NULL|5
+1|NULL
+2|NULL
+3|NULL
+4|NULL
+5|NULL
+SELECT t1.id, t2.id FROM (SELECT id, a, b, s FROM z WHERE z.a + 1 < z.id - z.b) t1 JOIN z t2 ON t1.id = t2.b WHERE (1 <> t1.b AND 3 IN (t1.b * 2, 2));
+SELECT t1.id, t2.id, 3 FROM z t1 JOIN (SELECT id, a, b, s FROM z WHERE 0 <> z.b) t2 ON t2.a + 1 = t1.b * 2 AND t1.b * 2 >= 4 AND (2 IS NOT NULL OR (0 < t1.a + 1 OR t2.a + 1 IS NULL)) AND t2.a + 1 IS NOT NULL AND 0 IN (t2.a, t1.a);
+SELECT t1.id, t2.id, t2.b * 2 FROM (SELECT id, a, b, s FROM z WHERE 3 NOT IN (z.b * 2, z.b)) t1 FULL JOIN z t2 ON (t1.a IS NULL OR t2.a BETWEEN t1.a AND 3) AND 2 > 4 AND t1.b = t2.a + 1;
+NULL|1|2
+NULL|2|0
+NULL|3|2
+NULL|4|0
+NULL|5|0
+1|NULL|NULL
+2|NULL|NULL
+3|NULL|NULL
+4|NULL|NULL
+5|NULL|NULL
+SELECT t1.id, t2.id, t3.id, t3.id - t3.b FROM z t1 LEFT JOIN z t2 ON t2.id = t1.a + 1 LEFT JOIN (SELECT id, a, b, s FROM z WHERE z.b * 2 < z.id - z.b) t3 ON t1.a + 1 = t3.b * 2;
+1|2|NULL|NULL
+2|2|NULL|NULL
+3|1|NULL|NULL
+4|NULL|NULL|NULL
+5|1|NULL|NULL
+SELECT t1.id, t2.id FROM (SELECT id, a, b, s FROM z WHERE 2 BETWEEN z.b AND 4) t1 LEFT JOIN z t2 ON t1.id = t2.b;
+1|3
+1|1
+2|NULL
+3|NULL
+4|NULL
+5|NULL
+SELECT t1.id, t2.id FROM (SELECT id, a, b, s FROM z WHERE z.b >= 4) t1 LEFT JOIN z t2 ON (t2.a + 1 > 4 AND t1.id - t1.b IN (t1.id, t2.id - t2.b)) AND t1.id = t2.a AND 4 < 1 WHERE 3 <= 1;
+SELECT t1.id, t2.id FROM z t1 FULL JOIN z t2 ON 3 IN (t1.a, 0) AND t2.a = t1.id - t1.b;
+NULL|1
+NULL|2
+NULL|3
+NULL|4
+NULL|5
+1|NULL
+3|NULL
+2|NULL
+5|NULL
+4|NULL
+SELECT t1.id, t2.id, 3 FROM (SELECT id, a, b, s FROM z WHERE 2 = 1) t1 FULL JOIN z t2 ON 1 IS NOT NULL AND t2.b = t1.a;
+NULL|1|3
+NULL|2|3
+NULL|3|3
+NULL|4|3
+NULL|5|3
+SELECT t1.id, t2.id, t3.id FROM (SELECT id, a, b, s FROM z WHERE z.b > 2) t1 RIGHT JOIN z t2 ON t1.b * 2 = t2.b JOIN z t3 ON t3.id - t3.b = t2.b WHERE 4 < t1.a;
+SELECT t1.id, t2.id, 3 FROM (SELECT id, a, b, s FROM z WHERE z.b * 2 > 3) t1 FULL JOIN (SELECT id, a, b, s FROM z WHERE z.b * 2 IS NOT NULL) t2 ON t2.a = t1.b;
+NULL|1|3
+NULL|2|3
+NULL|3|3
+NULL|4|3
+NULL|5|3
+SELECT t1.id, t2.id, t1.a FROM z t1 LEFT JOIN (SELECT id, a, b, s FROM z WHERE 2 IS NULL) t2 ON t1.a = t2.id;
+1|NULL|1
+2|NULL|1
+3|NULL|0
+4|NULL|NULL
+5|NULL|0

@@ -104,6 +104,12 @@ pub fn judge(recorded: &Recorded, ours: &Result<Answer, String>) -> Verdict {
         .position(|(n, line)| match line.when {
             When::AsWritten => ours == recorded.fenced,
             When::Refuses(..) | When::NoKernel(..) => refused == Some(n),
+            When::Another(part) => {
+                [&our, &code(&recorded.fenced)]
+                    .iter()
+                    .all(|code| code.starts_with("22"))
+                    && intended::holds(case, part)
+            }
             When::Codes(a, b, part) => our == a && their == b && intended::holds(case, part),
         });
     line.map_or(Verdict::Differs, Verdict::Meant)

@@ -5,7 +5,7 @@ pub mod filter;
 pub mod project;
 pub mod values;
 
-// hash_join: card C-4c
+pub mod hash_join;
 
 // merge_join, nested_loop: card C-4d
 

@@ -179,6 +179,33 @@ fn a_constant_finds_as_a_column_does() {
     assert_eq!(into.to_vec(), [Some(1); 3]);
 }
 
+/// Some of a batch's rows, as a filter leaves them, each with its own key's rows (C-4-1b-F1).
+#[test]
+fn some_rows_of_a_batch_find_their_own() {
+    let (cx, account) = context();
+    let rows: Vec<Key> = (0..9).map(|n| (Some(n), Some("a"))).collect();
+    let mut side = table(Nulls::Never, &account).unwrap();
+    side.add(&cx, &batch(&rows, &account)).unwrap();
+    let columns = columns(&rows, &account);
+    let probe = Side {
+        columns: &columns,
+        at: &AT,
+    };
+    let (some, mut into) = ([1, 4, 5, 8], List::new(&account));
+    side.find(&cx, probe, some.into_iter(), &mut into).unwrap();
+    assert_eq!(into.to_vec(), some.map(Some));
+    let mut groups = table(Nulls::Same, &account).unwrap();
+    let mut of = List::new(&account);
+    groups
+        .group(&cx, &columns, some.into_iter(), &mut of)
+        .unwrap();
+    groups
+        .group(&cx, &columns, [5, 8, 0].into_iter(), &mut of)
+        .unwrap();
+    assert_eq!(of.to_vec(), [2, 3, 4]);
+    assert_eq!(numbers(&groups), [1, 4, 5, 8, 0]);
+}
+
 /// An account that refuses `most` charges, from its `left`-th on.
 #[derive(Debug)]
 struct Turn {

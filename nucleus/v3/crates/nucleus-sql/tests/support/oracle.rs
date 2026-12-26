@@ -272,6 +272,27 @@ pub fn check(
     recorded: &str,
     ways: &dyn Fn(&Asked<'_>, BoundStatement) -> Vec<Way>,
 ) -> (usize, Vec<String>) {
+    check_by(recorded, ways, &|answer| answer)
+}
+
+/// [`check`] for statements whose rows 17.11 gives in no order that it promises, as those of a
+/// join: the calls and the rows may stand in any.
+pub fn check_in_any_order(
+    recorded: &str,
+    ways: &dyn Fn(&Asked<'_>, BoundStatement) -> Vec<Way>,
+) -> (usize, Vec<String>) {
+    check_by(recorded, ways, &|(mut calls, mut rows, error)| {
+        calls.sort_unstable();
+        rows.sort_by_cached_key(|row| format!("{row:?}"));
+        (calls, rows, error)
+    })
+}
+
+fn check_by(
+    recorded: &str,
+    ways: &dyn Fn(&Asked<'_>, BoundStatement) -> Vec<Way>,
+    order: &dyn Fn(Answer) -> Answer,
+) -> (usize, Vec<String>) {
     let catalog = catalog();
     let statements = recording(recorded);
     let mut differ = Vec::new();
@@ -287,16 +308,16 @@ pub fn check(
             .iter()
             .map(|output| output.r#type.oid)
             .collect();
-        let wanted = (
+        let wanted = order((
             asked.calls.clone(),
             values_of(&types, &asked.rows),
             asked.error.clone(),
-        );
+        ));
         let ways = ways(asked, bound);
         let sizes = [(1, 0), (2, 1), (3, 0), (1024, 0), (1024, 5)];
         for ((name, run), (size, hidden)) in ways.iter().flat_map(|way| sizes.map(|s| (way, s))) {
             // `psql` shows no row of a statement that failed.
-            let (calls, rows, error) = run(size, 1 << 20, hidden);
+            let (calls, rows, error) = order(run(size, 1 << 20, hidden));
             let rows = if error.is_empty() { rows } else { Vec::new() };
             let got = (calls, rows, error);
             if got != wanted {
@@ -306,7 +327,7 @@ pub fn check(
             }
         }
         for cap in (4..13).map(|n| 1 << n) {
-            let (_, rows, error) = ways[0].1(1024, cap, 1);
+            let (_, rows, error) = order(ways[0].1(1024, cap, 1));
             let refused = error == "53200: out of memory";
             if !refused && (error != wanted.2 || (error.is_empty() && rows != wanted.1)) {
                 differ.push(format!(

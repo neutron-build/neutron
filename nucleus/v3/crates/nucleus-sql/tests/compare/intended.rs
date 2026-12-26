@@ -32,6 +32,9 @@ pub enum When {
     /// The engine refuses with this SQLSTATE and a message that begins so, and the statement
     /// [`holds`] one of these. A refusal of any other statement is a difference.
     Refuses(&'static str, &'static str, &'static [&'static str]),
+    /// The engine and 17.11 for the fenced statement both raise an error of a value (class 22),
+    /// and the statement holds this.
+    Another(&'static str),
     /// The engine's SQLSTATE and 17.11's (`""` for an answer), and what the statement holds.
     Codes(&'static str, &'static str, &'static str),
 }
@@ -91,7 +94,7 @@ pub fn refusal((code, message): &(String, String), case: &Case) -> Option<usize>
             let none = |oid: &str| oid.parse().is_ok_and(|oid| function(oid).is_none());
             code == "0A000" && oid.is_some_and(none) && (any(parts) || untyped(&case.plain.sql))
         }
-        When::AsWritten | When::Codes(..) => false,
+        When::AsWritten | When::Another(_) | When::Codes(..) => false,
     })
 }
 
@@ -170,9 +173,9 @@ pub const INTENDED: &[Line] = &[
     ),
     waits(
         "a join",
-        "not supported yet: a join",
-        &[" JOIN ", " FROM g1, g2 "],
-        "Cards C-4c-1 and C-4d-1.",
+        "not supported yet: a join without an equality of its two sides",
+        &[" FROM g1, g2 "],
+        "Card C-4d-1.",
     ),
     waits(
         "aggregates",
@@ -260,6 +263,12 @@ pub const INTENDED: &[Line] = &[
         ),
         reason: "Found by G3-0 (F4): the parser reads `INSERT INTO t (VALUES (1)) UNION ...` as a \
                  list of columns. Card C-4g.",
+    },
+    Line {
+        name: "another error of a join",
+        when: When::Another(" JOIN "),
+        reason: "SQL leaves the order of a join's rows open, and the first row that raises an error \
+                 ends the statement. An answer on one side only is a difference.",
     },
     Line {
         name: "the words of a syntax error",

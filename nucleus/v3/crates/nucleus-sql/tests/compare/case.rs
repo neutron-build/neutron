@@ -5,7 +5,8 @@
 //! nobody reads. That changes no row, but it changes which errors a statement comes to. So 17.11
 //! is asked twice: for the statement, and for the same statement **fenced** against its planner:
 //! each literal is a parameter of a generic plan, the conditions of a WHERE stand in a CASE, and a
-//! subquery is a materialized one. The fenced answer is what the statement means as it stands.
+//! subquery is a materialized one. A condition over a join names every side of it, for else it is
+//! tested on the rows of one side before they are joined. The fenced answer is what the statement means as it stands.
 
 use std::fmt::Write;
 use std::sync::Arc;
@@ -53,6 +54,15 @@ pub enum Expr {
 }
 
 impl Expr {
+    /// Whether it reads a column.
+    pub fn reads(&self) -> bool {
+        match self {
+            Expr::Column(..) => true,
+            Expr::Literal(..) => false,
+            Expr::Form(_, args) => args.iter().any(Expr::reads),
+        }
+    }
+
     /// The type it is meant to have.
     pub fn ty(&self) -> u32 {
         match self {
@@ -71,6 +81,101 @@ pub enum From {
     Table(String, Option<String>),
     /// A subquery and its alias.
     Query(Box<Query>, String),
+    /// A join.
+    Join(Box<Join>),
+}
+
+/// Two sides and what joins them.
+#[derive(Debug, Clone)]
+pub struct Join {
+    /// `JOIN`, `LEFT JOIN`, `RIGHT JOIN` or `FULL JOIN`.
+    pub word: &'static str,
+    /// The left side.
+    pub left: From,
+    /// The right side.
+    pub right: From,
+    /// What joins them.
+    pub on: On,
+}
+
+/// What joins two sides.
+#[derive(Debug, Clone)]
+pub enum On {
+    /// ON, its conditions in their order: whether each is an equality of the two sides.
+    Conditions(Vec<(bool, Expr)>),
+    /// USING these columns.
+    Using(Vec<&'static str>),
+    /// NATURAL.
+    Natural,
+}
+
+impl From {
+    /// The names of the sides, of a join alone.
+    fn sides(&self) -> Vec<&str> {
+        match self {
+            From::Join(join) => [join.left.names(), join.right.names()].concat(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The conditions of the inner joins that it is made of, in their order, without the
+    /// equalities. 17.11 puts them together with those of the join or the WHERE above, and asks
+    /// the cheapest first; so those above are fenced with these before them.
+    fn inner(&self) -> Vec<&Expr> {
+        match self {
+            From::Join(join) if join.word == "JOIN" => {
+                let mut all = [join.left.inner(), join.right.inner()].concat();
+                if let On::Conditions(on) = &join.on {
+                    all.extend(on.iter().filter(|(key, _)| !key).map(|(_, one)| one));
+                }
+                all
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn names(&self) -> Vec<&str> {
+        match self {
+            From::Table(name, alias) => vec![alias.as_ref().unwrap_or(name)],
+            From::Query(_, alias) => vec![alias],
+            other => other.sides(),
+        }
+    }
+
+    fn tags(&self, tags: &mut Vec<String>) {
+        tags.push(match self {
+            From::Nothing => "no FROM".to_owned(),
+            From::Table(..) => "FROM table".to_owned(),
+            From::Query(..) => "FROM subquery".to_owned(),
+            From::Join(join) => join.word.to_owned(),
+        });
+        match self {
+            From::Nothing | From::Table(..) => {}
+            From::Query(query, _) => query.tags(tags),
+            From::Join(join) => {
+                let on = match &join.on {
+                    On::Conditions(all) => {
+                        all.iter().for_each(|(_, one)| tags_of(one, tags));
+                        let only = all.iter().all(|(key, _)| *key);
+                        if only {
+                            "ON keys"
+                        } else {
+                            "ON keys and conditions"
+                        }
+                    }
+                    On::Using(_) => "USING",
+                    On::Natural => "NATURAL",
+                };
+                tags.push(on.to_owned());
+                for side in [&join.left, &join.right] {
+                    if matches!(side, From::Join(_)) {
+                        tags.push("a join in a join".to_owned());
+                    }
+                    side.tags(tags);
+                }
+            }
+        }
+    }
 }
 
 /// A SELECT, a VALUES list, or two queries under a set operation.
@@ -255,23 +360,42 @@ impl Printer {
         }
     }
 
-    fn filter(&mut self, filter: Option<&Expr>) {
+    fn filter(&mut self, filter: Option<&Expr>, from: &From) {
         let Some(filter) = filter else {
             return;
         };
         self.push(" WHERE ");
-        self.condition(filter);
+        // Without a column it is asked once, before a row is joined, on both sides.
+        if !self.fenced || !filter.reads() {
+            return self.condition(filter);
+        }
+        self.fence(&[from.inner(), vec![filter]].concat(), &from.sides());
     }
 
     fn condition(&mut self, filter: &Expr) {
         if !self.fenced {
             return self.expr(filter);
         }
+        self.fence(&[filter], &[]);
+    }
+
+    fn fence(&mut self, filters: &[&Expr], sides: &[&str]) {
         // Both sides test the conditions under AND one after the other, and a NULL ends the row
         // as a false does. 17.11 sorts them by their cost, but not under a CASE.
         let mut all = Vec::new();
-        conjuncts(filter, &mut all);
-        let last = all.pop().unwrap();
+        for filter in filters {
+            conjuncts(filter, &mut all);
+        }
+        let Some(last) = all.pop() else {
+            return;
+        };
+        // True of every row, and 17.11 does not see it.
+        if !sides.is_empty() {
+            self.push(&format!(
+                "CASE WHEN num_nulls({}) >= 0 THEN ",
+                sides.join(", ")
+            ));
+        }
         for one in &all {
             self.push("CASE WHEN ");
             self.expr(one);
@@ -280,7 +404,65 @@ impl Printer {
         self.push("(");
         self.expr(&last);
         self.push(") IS TRUE");
-        self.push(&" ELSE false END".repeat(all.len()));
+        self.push(&" ELSE false END".repeat(all.len() + usize::from(!sides.is_empty())));
+    }
+
+    fn from(&mut self, from: &From) {
+        match from {
+            From::Nothing => {}
+            From::Table(name, alias) => {
+                self.push(name);
+                if let Some(alias) = alias {
+                    self.push(&format!(" AS {alias}"));
+                }
+            }
+            From::Query(query, alias) if self.fenced => {
+                self.ctes += 1;
+                let cte = format!("m{}", self.ctes);
+                self.push(&format!("(WITH {cte} AS MATERIALIZED ("));
+                self.query(query);
+                self.push(&format!(") SELECT * FROM {cte} OFFSET 0) {alias}"));
+            }
+            From::Query(query, alias) => {
+                self.push("(");
+                self.query(query);
+                self.push(&format!(") {alias}"));
+            }
+            From::Join(join) => {
+                self.from(&join.left);
+                let natural = matches!(join.on, On::Natural);
+                self.push(if natural { " NATURAL " } else { " " });
+                self.push(join.word);
+                let nested = matches!(join.right, From::Join(_));
+                self.push(if nested { " (" } else { " " });
+                self.from(&join.right);
+                self.push(if nested { ")" } else { "" });
+                match &join.on {
+                    On::Natural => {}
+                    On::Using(names) => self.push(&format!(" USING ({})", names.join(", "))),
+                    On::Conditions(all) => {
+                        // 17.11 needs the equalities bare for a FULL JOIN, and asks them first
+                        // whatever their place, as is done here.
+                        let fenced = self.fenced;
+                        let bare = all.iter().filter(|(key, _)| *key || !fenced);
+                        for (n, (_, one)) in bare.enumerate() {
+                            self.push(if n > 0 { " AND " } else { " ON " });
+                            self.expr(one);
+                        }
+                        let others = all.iter().filter(|(key, _)| !key && fenced);
+                        let others: Vec<&Expr> = others.map(|(_, one)| one).collect();
+                        if !others.is_empty() {
+                            self.push(" AND ");
+                            let below = match join.word {
+                                "JOIN" => [join.left.inner(), join.right.inner()].concat(),
+                                _ => Vec::new(),
+                            };
+                            self.fence(&[below, others].concat(), &from.sides());
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn query(&mut self, query: &Query) {
@@ -303,28 +485,11 @@ impl Printer {
                         self.push(&format!(" AS {}", quoted(alias)));
                     }
                 }
-                match from {
-                    From::Nothing => {}
-                    From::Table(name, alias) => {
-                        self.push(&format!(" FROM {name}"));
-                        if let Some(alias) = alias {
-                            self.push(&format!(" AS {alias}"));
-                        }
-                    }
-                    From::Query(query, alias) if self.fenced => {
-                        self.ctes += 1;
-                        let cte = format!("m{}", self.ctes);
-                        self.push(&format!(" FROM (WITH {cte} AS MATERIALIZED ("));
-                        self.query(query);
-                        self.push(&format!(") SELECT * FROM {cte} OFFSET 0) {alias}"));
-                    }
-                    From::Query(query, alias) => {
-                        self.push(" FROM (");
-                        self.query(query);
-                        self.push(&format!(") {alias}"));
-                    }
+                if !matches!(from, From::Nothing) {
+                    self.push(" FROM ");
+                    self.from(from);
                 }
-                self.filter(filter.as_ref());
+                self.filter(filter.as_ref(), from);
             }
             Body::Values(rows) => {
                 self.push("VALUES ");
@@ -382,25 +547,33 @@ impl Printer {
                     self.push(&format!("{} = ", quoted(column)));
                     self.expr(value);
                 }
-                self.filter(filter.as_ref());
+                self.filter(filter.as_ref(), &From::Nothing);
             }
             Statement::Delete(table, filter) => {
                 self.push(&format!("DELETE FROM {table}"));
-                self.filter(filter.as_ref());
+                self.filter(filter.as_ref(), &From::Nothing);
             }
             Statement::Raw(text) => self.expr(text),
         }
     }
 }
 
-/// The conditions of a WHERE, one after the other: an AND's, and the two of a BETWEEN.
-fn conjuncts(filter: &Expr, all: &mut Vec<Expr>) {
+/// The conditions of a WHERE, one after the other: an AND's, the two of a BETWEEN, and one for
+/// each value of a NOT IN.
+pub fn conjuncts(filter: &Expr, all: &mut Vec<Expr>) {
     match filter {
         Expr::Form(rule, args) if rule.tag.starts_with("({bool} AND ") => {
             args.iter().for_each(|arg| conjuncts(arg, all));
         }
-        Expr::Form(rule, args) if rule.tag.starts_with("({T} BETWEEN {T}") => {
-            for (word, end) in [(" >= ", &args[1]), (" <= ", &args[2])] {
+        Expr::Form(rule, args)
+            if rule.tag.starts_with("({T} BETWEEN {T}")
+                || rule.tag.starts_with("({T} NOT IN (") =>
+        {
+            let words = match args.len() {
+                3 if rule.tag.contains("BETWEEN") => vec![" >= ", " <= "],
+                _ => vec![" <> "; args.len() - 1],
+            };
+            for (word, end) in words.into_iter().zip(&args[1..]) {
                 let pieces = ["(", word, ")"].map(str::to_owned).to_vec();
                 let types = vec![args[0].ty(), end.ty()];
                 let rule = Rule {
@@ -427,7 +600,70 @@ fn tags_of(expr: &Expr, tags: &mut Vec<String>) {
     }
 }
 
+impl Join {
+    /// The query of each side alone, with its part of the equalities.
+    fn alone(&self) -> [Statement; 2] {
+        fn reads(expr: &Expr, names: &[&str]) -> bool {
+            match expr {
+                Expr::Column(name, _) => {
+                    let of = name.split_once('.').map(|(of, _)| of);
+                    of.is_some_and(|of| names.contains(&of))
+                }
+                Expr::Literal(..) => false,
+                Expr::Form(_, args) => args.iter().any(|arg| reads(arg, names)),
+            }
+        }
+        [&self.left, &self.right].map(|side| {
+            let one = Expr::Literal(Some("1".to_owned()), 23, Style::Plain);
+            let mut items = vec![(one, None)];
+            if let On::Conditions(all) = &self.on {
+                let names = side.names();
+                for (_, equal) in all.iter().filter(|(key, _)| *key) {
+                    if let Expr::Form(_, args) = equal {
+                        let of = args.iter().filter(|arg| reads(arg, &names));
+                        items.extend(of.map(|arg| (arg.clone(), None)));
+                    }
+                }
+            }
+            Statement::Query(Query {
+                body: Body::Select {
+                    distinct: false,
+                    items,
+                    from: side.clone(),
+                    filter: None,
+                },
+                order: Vec::new(),
+                limit: None,
+                offset: None,
+            })
+        })
+    }
+}
+
 impl Query {
+    /// Each side of each join in it, as a statement of its own.
+    fn sides(&self, all: &mut Vec<Statement>) {
+        fn from(of: &From, all: &mut Vec<Statement>) {
+            match of {
+                From::Nothing | From::Table(..) => {}
+                From::Query(query, _) => query.sides(all),
+                From::Join(join) => {
+                    all.extend(join.alone());
+                    from(&join.left, all);
+                    from(&join.right, all);
+                }
+            }
+        }
+        match &self.body {
+            Body::Select { from: of, .. } => from(of, all),
+            Body::Values(_) => {}
+            Body::Set(_, left, right) => {
+                left.sides(all);
+                right.sides(all);
+            }
+        }
+    }
+
     /// Whether the order of its rows is fixed (see [`Case::ordered`]).
     pub fn ordered(&self) -> bool {
         !self.order.is_empty()
@@ -437,6 +673,10 @@ impl Query {
                     from: From::Query(query, _),
                     ..
                 } => query.ordered(),
+                Body::Select {
+                    from: From::Join(_),
+                    ..
+                } => false,
                 _ => true,
             }
     }
@@ -460,20 +700,12 @@ impl Query {
                 from,
                 filter,
             } => {
-                let words = [
-                    (*distinct, "DISTINCT"),
-                    (filter.is_some(), "WHERE"),
-                    (matches!(from, From::Nothing), "no FROM"),
-                    (matches!(from, From::Table(..)), "FROM table"),
-                    (matches!(from, From::Query(..)), "FROM subquery"),
-                ];
+                let words = [(*distinct, "DISTINCT"), (filter.is_some(), "WHERE")];
                 let words = words.iter().filter(|(on, _)| *on);
                 tags.extend(words.map(|(_, word)| (*word).to_owned()));
                 let exprs = items.iter().map(|(item, _)| item).chain(filter);
                 exprs.for_each(|e| tags_of(e, tags));
-                if let From::Query(query, _) = from {
-                    query.tags(tags);
-                }
+                from.tags(tags);
             }
             Body::Values(rows) => {
                 tags.push("VALUES".to_owned());
@@ -489,6 +721,15 @@ impl Query {
 }
 
 impl Statement {
+    /// Each side of each join in it, as a statement of its own.
+    pub fn sides(&self) -> Vec<Statement> {
+        let mut all = Vec::new();
+        if let Statement::Query(query) | Statement::Insert(_, query) = self {
+            query.sides(&mut all);
+        }
+        all
+    }
+
     /// Both texts and what is known of the statement.
     pub fn case(&self) -> Case {
         let asked = |fenced| {
