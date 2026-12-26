@@ -150,12 +150,15 @@ fn every_function_answers_as_postgres_does() {
     assert_eq!((answers, errors), (7963, 479));
 }
 
-/// 80 words read as each of the three.
+/// 84 words read as each of the three.
 #[test]
 fn texts_are_read_as_postgres_does() {
     let mut count: BTreeMap<&str, usize> = BTreeMap::new();
     let plain = |text: &str| {
-        let text = text.replace("\\t", "\t").replace("\\n", "\n");
+        let text = text
+            .replace("\\t", "\t")
+            .replace("\\n", "\n")
+            .replace("\\r", "\r");
         text.replace("\\v", "\u{b}").replace("\\f", "\u{c}")
     };
     for row in rows_of("I") {
@@ -170,7 +173,7 @@ fn texts_are_read_as_postgres_does() {
         assert_eq!(got, plain(row[3]), "{word:?}");
         *count.entry(row[1]).or_default() += 1;
     }
-    assert_eq!(count.into_values().collect::<Vec<_>>(), [80; 3]);
+    assert_eq!(count.into_values().collect::<Vec<_>>(), [84; 3]);
 }
 
 /// Eight values of a type, with its edges and a NULL, for the left and the right of an operator.
@@ -360,22 +363,25 @@ impl Account for Stops {
 }
 
 /// F5: a cancel that comes once the call has begun is seen within one long text: among the
-/// spaces before it, those behind it, and its digits. The call is charged for its NULLs after its
+/// spaces before it, those behind it, and its digits; and within many short ones, which add up. The call is charged for its NULLs after its
 /// own look and before the kernel's.
 #[test]
 fn a_cancel_is_seen_within_a_long_text() {
     let long = |piece: &str, n: usize| piece.repeat(n);
     let (spaces, zeros) = (long(" ", 5000), long("0", 5000));
-    for (ty, text, seen) in [
-        (21, zeros.clone(), true),
-        (23, zeros.clone(), true),
-        (20, zeros, true),
-        (20, format!("{spaces}1"), true),
-        (23, format!("1{spaces}"), true),
-        (16, format!("{spaces}t"), true),
-        (16, format!("t{spaces}"), true),
-        (16, format!(" t{}", long(" ", 100)), false),
-        (21, long("0", 100), false),
+    for (ty, text, count, seen) in [
+        (21, zeros.clone(), 1, true),
+        (23, zeros.clone(), 1, true),
+        (20, zeros, 1, true),
+        (20, format!("{spaces}1"), 1, true),
+        (23, format!("1{spaces}"), 1, true),
+        (16, format!("{spaces}t"), 1, true),
+        (16, format!("t{spaces}"), 1, true),
+        (16, format!(" t{}", long(" ", 100)), 1, false),
+        (21, long("0", 100), 1, false),
+        (23, long("0", 300), 10, true),
+        (16, format!("{}t", long(" ", 300)), 10, true),
+        (20, long("0", 300), 3, false),
     ] {
         let interrupt = Arc::new(Interrupt::default());
         let account = Arc::new(Stops {
@@ -385,11 +391,12 @@ fn a_cancel_is_seen_within_a_long_text() {
         let mut cx = Context::new(Arc::<Stops>::clone(&account));
         cx.interrupt = interrupt;
         let ty = Type::of(ty);
-        let words = [Null, Value::Text(String::leak(text))];
+        let words = [vec![Null], vec![Value::Text(String::leak(text)); count]].concat();
         let args = [Arc::new(vector(Kind::Bytes, &words, &cx.account).unwrap())];
-        let mut out = Vector::new(ty.form().unwrap(), 2, &cx.account).unwrap();
+        let mut out = Vector::new(ty.form().unwrap(), words.len(), &cx.account).unwrap();
         account.armed.store(true, Ordering::Relaxed);
-        let rows = Rows::new(&[0, 1]).unwrap();
+        let rows: Vec<u16> = (0..=u16::try_from(count).unwrap()).collect();
+        let rows = Rows::new(&rows).unwrap();
         let input = ty.input().unwrap();
         let done = input.call(&args, &[TEXT], rows, &mut out, ty, &cx);
         assert!(cx.interrupted().is_err(), "the cancel did not come");

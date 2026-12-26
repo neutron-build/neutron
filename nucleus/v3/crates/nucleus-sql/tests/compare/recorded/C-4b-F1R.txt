@@ -1,0 +1,3193 @@
+# PostgreSQL 17.11 (Debian 17.11-1.pgdg13+2), seed 2, 2 worlds of 60
+W
+T	g0	id	23	a	23	b	23	s	25
+T	g1	id	23	a	23	b	23	s	25	Mixed Case	25	select	25	f	20	h	1043
+R	1	3	-2147483648	-7	42	\N	9223372036854775807	1
+R	2	3	-2147483647	0	-7	t	2	1
+R	3	-1	\N	 3 	1	2147483647	-1	x
+R	4	-1	2	 3 	42	\N	-9223372036854775808	x
+R	5	7	2	0	 3 	a\nb	-9223372036854775808	x
+T	g2	id	23	a	23	b	23	s	25
+R	1	0	46341	 3 
+R	2	0	1	-7
+R	3	7	7	1
+R	4	2	-1	-7
+R	5	\N	-2147483647	 3 
+R	6	-1	2147483646	0
+R	7	-1	-1	1
+R	8	7	2	1
+T	g3	id	23	a	23	b	23	s	25	Mixed Case	25	select	23	f	1043
+R	1	1	2147483647	 3 	0x	2	1
+R	2	0	2147483646	 3 	a long text, longer than any that a cell would hold beside its length: 0123456789	3	NULL
+R	3	0	\N	 3 	\N	2	NULL
+R	4	3	-2147483647	1	ye	2	'\\"
+R	5	3	3	\N	no	46341	42
+R	6	7	2147483647	 3 	ye	46341	
+R	7	3	2147483647	1	é	-1	é😀
+R	8	7	-1	 3 	a 	46341	'\\"
+G	HAVING
+Q	SELECT a FROM g3 GROUP BY a HAVING count(g3."select") > 1	-	\N	0
+C	a	integer
+r	0
+r	3
+r	7
+G	CASE {U} WHEN {U} THEN {T} WHEN {U} THEN {T} ELSE {T} END
+G	HAVING of a count
+G	int2 + int4
+G	int4 + int8
+G	int4up(int4)
+G	int84mul(int8, int4)
+Q	SELECT CASE int84mul('-1', 2) WHEN (g3.b + $1) THEN int4up(0) WHEN $2 THEN g3.id ELSE ('1'::smallint + g3."select") END, count(*) FROM g3 GROUP BY 1 HAVING count(*) > 1	-	\N	1 2 3 4 5 6
+P	20	\N	20	2
+C	case	integer	count	bigint
+r	3	3
+r	46342	3
+G	- int4
+G	arithmetic on a count and a sum
+G	int2 / int4
+G	int2 <> int2
+G	int2not(int2)
+G	int2or(int2, int2)
+G	int4 - int2
+G	nullif({T}, {T})
+Q	SELECT g3.a, count(*) + 1, sum((CASE '0'::smallint WHEN '-1'::smallint THEN g3."select" WHEN '181' THEN g3.a ELSE 1 END - int2not('2'::smallint))) * 2 - count('1'::text) FROM g3 GROUP BY g3.a HAVING sum((- ($1 / g3."select"))) + count(*) > 1 - count((int2or(CAST(NULL AS smallint), '1') <> nullif('-1'::smallint, CAST('182' AS smallint))))	-	\N	7 1 8 9 10 11 12 13 14
+P	21	1
+C	a	integer	?column?	bigint	?column?	bigint
+r	0	3	14
+r	3	4	21
+r	7	3	14
+G	@ int4
+G	HAVING of two aggregates
+G	int4 # int4
+G	int4 + int4
+Q	SELECT g3.b, max((@ 7)) FROM g3 GROUP BY g3.b HAVING count(($1 # CASE g3.b WHEN g3.id THEN g3."select" WHEN g3."select" THEN g3.b ELSE g3.a END)) <= count(*) AND sum(NULL) >= min((- ($2 + g3.a)))	-	\N	7 15 1 16 17 18
+P	23	1	23	\N
+E	42725	function sum(unknown) is not unique
+G	CASE WHEN {bool} THEN {T} ELSE {T} END
+G	FROM subquery
+G	FROM table
+G	FULL JOIN
+G	HAVING over a join
+G	ON keys and conditions
+G	WHERE
+G	a condition of a HAVING
+G	a key of a join
+G	abs(gcd({int8}, mod({int8}, 1000)))
+G	aggregate avg(smallint)
+G	aggregate count("any")
+G	coalesce({T}, {T})
+G	groups of a join
+G	int2 + int2
+G	int24lt(int2, int4)
+G	int4 % int4
+G	int4 + int2
+G	int4shl(int4, int4)
+G	int8 = int8
+Q	SELECT CASE j1.y2 WHEN (-2147483647) THEN j2.s WHEN j2.id THEN j2.s ELSE '1'::text END, count(('0'::smallint + $1)), avg(DISTINCT CAST('2' AS smallint)), count((CAST('0' AS smallint) + '-32768'::smallint)) FROM (SELECT coalesce(q.a, (3 + '0'::smallint)) AS "Mixed Case0", coalesce((id % b), int4shl($2, b)) AS x1, CASE WHEN true THEN nullif(q.a, id) ELSE coalesce(b, 2) END AS y2 FROM g2 AS q) j1 FULL JOIN g2 AS j2 ON true AND j1.y2 = j2.a WHERE (abs(gcd('0'::bigint, mod($3, 1000))) = CASE 2 WHEN $4 THEN NULL::bigint WHEN j1.y2 THEN '1'::bigint ELSE $5 END) GROUP BY 1 HAVING bool_or(int24lt($6, j1.x1))	-	\N	19 1 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 14
+P	21	\N	23	0	20	2147483648	23	7	20	0	21	1
+C	case	text	count	bigint	avg	numeric	count	bigint
+G	({T} IS NOT NULL)
+G	+ int2
+G	@ int8
+G	CASE WHEN {bool} THEN {T} WHEN {bool} THEN {T} END
+G	JOIN
+G	LIMIT
+G	ON keys
+G	a join in a join
+G	aggregate sum(smallint)
+G	aggregates of a join
+G	int2mul(int2, int2)
+G	int4 * int2
+G	int4 < int8
+G	int4 >= int2
+G	int4 | int4
+G	int48eq(int4, int8)
+G	int8 <= int4
+G	int8abs(int8)
+G	~ int4
+Q	SELECT sum(DISTINCT (+ '0'::smallint)), avg(int2mul('2'::smallint, '182'::smallint)) FROM g2 AS j1 JOIN (g2 AS j2 JOIN (SELECT nullif("select", q.b) AS id0, (a < '1'::bigint) AS x1, $1 AS "Mixed Case2" FROM g3 AS q WHERE int48eq(CASE CASE WHEN true THEN $2 WHEN $3 THEN '1'::smallint END WHEN '1'::smallint THEN ("select" % "select") WHEN '0' THEN (q.b * '-32768'::smallint) ELSE (a % q.id) END, int8abs(abs(gcd($4, mod('2'::bigint, 1000))))) LIMIT 1) j3 ON j2.b = j3.id0 AND ((j2.b | j2.a) >= CASE '1'::smallint WHEN '-1'::smallint THEN '2'::smallint WHEN $5 THEN NULL ELSE $6 END) AND (nullif('-1'::bigint, '0'::bigint) IS NOT NULL)) ON j1.b = j2.id WHERE ((@ '-1'::bigint) <= (~ j2.a))	-	\N	39 40 41 42 1 20 21 43 44 45 24 25 46 27 28 29 47 48 49 35 50 51 52 53 54 55 56 14 57
+P	23	\N	21	1	16	f	20	\N	21	\N	21	2
+C	sum	bigint	avg	numeric
+r	\N	\N
+G	({T} IS NULL)
+G	LEFT JOIN
+G	a count in a HAVING over a join
+G	aggregate max(smallint)
+G	int4pl(int4, int4)
+G	int8eq(int8, int8)
+G	text::character varying
+G	text::smallint
+Q	SELECT j2.b, count(DISTINCT j1.s::character varying), count(DISTINCT j1.s::smallint), max(DISTINCT CASE WHEN $1 THEN '2' ELSE CAST('1' AS smallint) END) FROM g0 AS j1 LEFT JOIN g0 AS j2 ON int8eq(NULL::bigint, CASE WHEN true THEN $2 ELSE '2'::bigint END) AND (j2.a IS NULL) AND j1.a = j2.id GROUP BY 1 HAVING (count(j2.s) <= count(DISTINCT int4pl(j1.a, j1.a)))	-	\N	58 19 21 23 59 24 60 27 30 61 32 62 63 64 65
+P	16	t	20	2
+C	b	integer	count	bigint	count	bigint	max	smallint
+G	NATURAL
+G	a merged column as a key
+Q	SELECT s, sum('2'::smallint) FROM g1 AS j1 NATURAL JOIN g1 AS j2 GROUP BY 1	-	\N	21 43 66 67 47 32
+C	s	text	sum	bigint
+r	0	4
+G	int2 / int2
+G	int2 >> int4
+Q	SELECT avg((($1 / NULL::smallint) >> (@ (-1)))), g3.b FROM g3 GROUP BY 2	-	\N	15 29 68 69
+P	21	0
+C	avg	numeric	b	integer
+r	\N	\N
+r	\N	-1
+r	\N	-2147483647
+r	\N	2147483646
+r	\N	2147483647
+r	\N	3
+G	int2 # int2
+G	int2 * int2
+Q	SELECT max(CASE $1 WHEN g3.a THEN CASE $2 WHEN CAST('0' AS bigint) THEN NULL::smallint WHEN CAST(NULL AS bigint) THEN '1'::smallint ELSE $3 END WHEN 0 THEN ('-32768'::smallint * '0'::smallint) ELSE ('-1'::smallint # CAST('2' AS smallint)) END), (CAST('0' AS integer) + (CAST('1' AS smallint) # $4)) FROM g3 GROUP BY 2	-	\N	1 61 70 71 36
+P	23	1	20	-1	21	\N	21	0
+C	max	smallint	?column?	integer
+r	-3	1
+G	aggregate min(smallint)
+G	greatest({T}, {T})
+G	int2xor(int2, int2)
+Q	SELECT min(DISTINCT greatest($1, int2xor('2'::smallint, NULL::smallint))), g3.a FROM g3 GROUP BY g3.a	-	\N	72 73 74
+P	21	\N
+M	GREATEST
+C	min	smallint	a	integer
+r	\N	0
+r	\N	1
+r	\N	3
+r	\N	7
+G	@ int2
+G	int2 & int2
+G	int2 | int2
+Q	SELECT g3.b, sum((@ ('-1'::smallint | $1))), count(*), sum(('1'::smallint & nullif($2, '0'::smallint))) FROM g3 GROUP BY g3.b	-	\N	75 47 76 77 14
+P	21	182	21	-1
+C	b	integer	sum	bigint	count	bigint	sum	bigint
+r	\N	1	1	1
+r	-1	1	1	1
+r	-2147483647	1	1	1
+r	2147483646	1	1	1
+r	2147483647	3	3	3
+r	3	1	1	1
+G	int4not(int4)
+Q	SELECT a FROM g3 GROUP BY a HAVING count(int4not(CASE $1 WHEN false THEN CAST('2147483647' AS integer) WHEN true THEN g3."select" ELSE g3.b END)) > 1	-	\N	1 0 78
+P	16	f
+C	a	integer
+r	0
+r	3
+r	7
+G	lcm(mod({int4}, 7), gcd({int4}, 12))
+Q	SELECT a FROM g3 GROUP BY a HAVING count(lcm(mod((~ g3."select"), 7), gcd(CASE '-1'::smallint WHEN '2'::smallint THEN g3.id WHEN '1' THEN '7' ELSE g3.a END, 12))) > 1	-	\N	1 0 79 57
+C	a	integer
+r	0
+r	3
+r	7
+G	({bool} OR {bool})
+Q	SELECT a FROM g3 GROUP BY a HAVING count(CASE WHEN true THEN g3.b WHEN (CAST('t' AS boolean) OR true) THEN CASE '0'::smallint WHEN '2'::smallint THEN 3 WHEN '2'::smallint THEN 2147483646 ELSE g3.id END END) > 1	-	\N	80 42 1 0
+C	a	integer
+r	3
+r	7
+Q	SELECT a FROM g3 GROUP BY a HAVING count(g3.id) > 1	-	\N	0
+C	a	integer
+r	0
+r	3
+r	7
+Q	SELECT a FROM g3 GROUP BY a HAVING count(g3."select") > 1	-	\N	0
+C	a	integer
+r	0
+r	3
+r	7
+Q	SELECT a FROM g3 GROUP BY a HAVING count(int4up($1)) > 1	-	\N	0 5
+P	23	-2147483647
+C	a	integer
+r	0
+r	3
+r	7
+G	int4 / int4
+Q	SELECT a FROM g3 GROUP BY a HAVING count(CASE g3."select" WHEN coalesce(g3.id, $1) THEN (3 / g3.b) WHEN nullif(CAST('0' AS integer), $2) THEN g3."select" ELSE CASE '2'::smallint WHEN $3 THEN g3.a WHEN $4 THEN g3.a ELSE g3."select" END END) > 1	-	\N	1 0 31 81 14
+P	23	0	23	0	21	-1	21	181
+C	a	integer
+r	0
+r	3
+r	7
+G	+ int4
+G	int4 > int2
+G	int4::integer
+Q	SELECT a FROM g3 GROUP BY a HAVING count(CASE CASE WHEN false THEN false ELSE NULL::boolean END WHEN (g3.a > '0'::smallint) THEN g3.a::integer WHEN 't' THEN (+ g3.b) ELSE coalesce(g3.a, g3.b) END) > 1	-	\N	82 19 1 0 31 83 84
+C	a	integer
+r	0
+r	3
+r	7
+Q	SELECT a FROM g3 GROUP BY a HAVING count(coalesce(CASE g3.id WHEN g3.b THEN g3.a WHEN g3.id THEN g3.a ELSE g3.id END, g3.a)) > 1	-	\N	1 0 31
+C	a	integer
+r	0
+r	3
+r	7
+G	bool::integer
+Q	SELECT a FROM g3 GROUP BY a HAVING count(($1 IS NOT NULL)::integer) > 1	-	\N	39 0 85
+P	20	\N
+C	a	integer
+r	0
+r	3
+r	7
+G	abs(int4)
+G	int4 >> int4
+Q	SELECT a FROM g3 GROUP BY a HAVING count((abs(g3.b) >> CASE WHEN true THEN g3.a ELSE g3.a END)) > 1	-	\N	19 0 86 87
+C	a	integer
+r	3
+r	7
+G	gcd(int4, int4)
+G	int4 - int4
+Q	SELECT a FROM g3 GROUP BY a HAVING count(CASE CASE $1 WHEN '-1'::bigint THEN g3.b WHEN '2'::bigint THEN g3.a ELSE g3."select" END WHEN gcd(g3.a, '0') THEN (2 # g3.id) WHEN g3.id THEN (g3.a | g3.a) ELSE (g3.id - CAST('2' AS integer)) END) > 1	-	\N	1 0 88 17 89 53
+P	20	0
+C	a	integer
+r	0
+r	3
+r	7
+Q	SELECT a FROM g3 GROUP BY a HAVING count((CASE WHEN true THEN g3.b ELSE g3."select" END % g3.b)) > 1	-	\N	19 0 35
+C	a	integer
+r	3
+r	7
+Q	SELECT a FROM g3 GROUP BY a HAVING count((~ CASE $1 WHEN true THEN '7' WHEN 't' THEN g3.a ELSE g3."select" END)) > 1	-	\N	1 0 57
+P	16	f
+C	a	integer
+r	0
+r	3
+r	7
+G	({T} IS NOT DISTINCT FROM {T})
+Q	SELECT a FROM g3 GROUP BY a HAVING count(CASE WHEN ('-2147483649'::bigint IS NOT NULL) THEN g3.id WHEN (false IS NOT DISTINCT FROM $1) THEN CASE WHEN true THEN g3."select" ELSE g3.id END END) > 1	-	\N	90 39 19 42 0
+P	16	t
+C	a	integer
+r	0
+r	3
+r	7
+G	text::integer
+Q	SELECT a FROM g3 GROUP BY a HAVING count((~ g3.s::integer)) > 1	-	\N	0 91 57
+C	a	integer
+r	0
+r	3
+r	7
+G	int4 * int4
+G	mod(int4, int4)
+Q	SELECT a FROM g3 GROUP BY a HAVING count(mod(3, (g3.id * g3."select"))) > 1	-	\N	0 92 93
+C	a	integer
+r	0
+r	3
+r	7
+G	int2 - int4
+Q	SELECT a FROM g3 GROUP BY a HAVING count((CAST('1' AS smallint) - CASE g3."select" WHEN 7 THEN g3.a WHEN g3.a THEN (-1) ELSE g3."select" END)) > 1	-	\N	1 0 94
+C	a	integer
+r	0
+r	3
+r	7
+Q	SELECT a FROM g3 GROUP BY a HAVING count('-1') > 1	-	\N	0
+C	a	integer
+r	0
+r	3
+r	7
+G	int4 / int2
+Q	SELECT CASE ('181'::smallint | '-1'::smallint) WHEN $1 THEN ($2 / '2'::smallint) WHEN ('0'::smallint & '2'::smallint) THEN (CAST('-32768' AS smallint) - g3.b) ELSE (1 + NULL::smallint) END, count(*) FROM g3 GROUP BY 1 HAVING count(*) > 1	-	\N	1 2 76 94 77 36 95
+P	21	1	23	1
+C	case	integer	count	bigint
+r	\N	8
+G	int24div(int2, int4)
+Q	SELECT int24div(('0'::smallint | '2'::smallint), gcd(g3.a, g3."select")), count(*) FROM g3 GROUP BY 1 HAVING count(*) > 1	-	\N	2 88 77 96
+C	int24div	integer	count	bigint
+r	0	2
+r	2	5
+Q	SELECT nullif((-2147483647), (~ g3.b)), count(*) FROM g3 GROUP BY 1 HAVING count(*) > 1	-	\N	2 14 57
+C	nullif	integer	count	bigint
+r	-2147483647	7
+Q	SELECT 3, count(*) FROM g3 GROUP BY 1 HAVING count(*) > 1	-	\N	2
+C	?column?	integer	count	bigint
+r	3	8
+Q	SELECT (-1), count(*) FROM g3 GROUP BY 1 HAVING count(*) > 1	-	\N	2
+C	?column?	integer	count	bigint
+r	-1	8
+Q	SELECT (- (NULL::smallint - $1)), count(*) FROM g3 GROUP BY 1 HAVING count(*) > 1	-	\N	7 2 94
+P	23	7
+C	?column?	integer	count	bigint
+r	\N	8
+Q	SELECT g3."select", count(*) FROM g3 GROUP BY 1 HAVING count(*) > 1	-	\N	2
+C	select	integer	count	bigint
+r	2	3
+r	46341	3
+Q	SELECT (int24div(CAST('0' AS smallint), g3."select") * (CAST('1' AS smallint) / $1)), count(*) FROM g3 GROUP BY 1 HAVING count(*) > 1	-	\N	2 9 96 92
+P	23	1
+C	?column?	integer	count	bigint
+r	0	8
+G	int8::integer
+G	mod(int2, int2)
+Q	SELECT CASE CASE g3."select" WHEN g3."select" THEN '-1'::smallint WHEN g3."select" THEN $1 ELSE '-1'::smallint END WHEN mod(NULL::smallint, '-1') THEN ('0' + '1'::smallint) WHEN '-1' THEN (3 | CAST('7' AS integer)) ELSE '-1'::bigint::integer END, count(*) FROM g3 GROUP BY 1 HAVING count(*) > 1	-	\N	1 2 36 53 97 98
+P	21	2
+C	case	integer	count	bigint
+r	7	8
+Q	SELECT nullif(($1 - g3.a), g3.id), count(*) FROM g3 GROUP BY 1 HAVING count(*) > 1	-	\N	2 94 14
+P	21	32767
+C	nullif	integer	count	bigint
+r	32760	2
+r	32764	3
+r	32767	2
+G	int4 <> int2
+G	int8 <> int8
+Q	SELECT CASE (2147483646 <> '2'::smallint) WHEN (CAST('-1' AS bigint) <> '0'::bigint) THEN (- g3.a) WHEN (g3."select" <> NULL::smallint) THEN CASE WHEN CAST('t' AS boolean) THEN g3.id WHEN false THEN g3.id END ELSE CASE true WHEN CAST('t' AS boolean) THEN g3.id WHEN false THEN g3.a ELSE g3.a END END, count(*) FROM g3 GROUP BY 1 HAVING count(*) > 1	-	\N	7 42 1 2 99 100
+C	a	integer	count	bigint
+r	-3	3
+r	-7	2
+r	0	2
+Q	SELECT CASE WHEN ('f' IS NULL) THEN CASE NULL::boolean WHEN true THEN g3."select" WHEN CAST('t' AS boolean) THEN g3.a ELSE g3.b END ELSE (g3.a - g3.a) END, count(*) FROM g3 GROUP BY 1 HAVING count(*) > 1	-	\N	58 19 1 2 89
+C	case	integer	count	bigint
+r	0	8
+Q	SELECT NULL::integer, count(*) FROM g3 GROUP BY 1 HAVING count(*) > 1	-	\N	2
+C	int4	integer	count	bigint
+r	\N	8
+Q	SELECT CASE CASE g3."select" WHEN $1 THEN '-1'::bigint WHEN g3.id THEN '3037000500'::bigint ELSE '-9223372036854775808'::bigint END WHEN '-1'::bigint THEN CASE NULL::bigint WHEN $2 THEN g3.b WHEN '2' THEN g3.id ELSE g3."select" END WHEN $3 THEN (g3.id / NULL::smallint) ELSE nullif(g3."select", g3.id) END, count(*) FROM g3 GROUP BY 1 HAVING count(*) > 1	-	\N	1 2 95 14
+P	23	0	20	2	20	0
+C	nullif	integer	count	bigint
+r	2	3
+r	46341	3
+Q	SELECT coalesce((3 * '-1'::smallint), CASE WHEN $1 THEN g3.a WHEN $2 THEN g3.id END), count(*) FROM g3 GROUP BY 1 HAVING count(*) > 1	-	\N	42 2 31 50
+P	16	t	16	f
+C	coalesce	integer	count	bigint
+r	-3	8
+G	coalesce({T}, {T}, {T})
+Q	SELECT lcm(mod(coalesce(7, NULL::integer, CAST(NULL AS integer)), 7), gcd(($1 # g3.b), 12)), count(*) FROM g3 GROUP BY 1 HAVING count(*) > 1	-	\N	2 101 17 79
+P	23	3
+C	lcm	integer	count	bigint
+r	0	7
+Q	SELECT lcm(mod(2, 7), gcd((1 - '-1'::smallint), 12)), count(*) FROM g3 GROUP BY 1 HAVING count(*) > 1	-	\N	2 13 79
+C	lcm	integer	count	bigint
+r	2	8
+Q	SELECT g3.b, count(*) FROM g3 GROUP BY 1 HAVING count(*) > 1	-	\N	2
+C	b	integer	count	bigint
+r	2147483647	3
+G	int2::integer
+Q	SELECT CASE WHEN (g3.b <> NULL::smallint) THEN CAST(NULL AS smallint)::integer ELSE lcm(mod(g3.id, 7), gcd(g3.a, 12)) END, count(*) FROM g3 GROUP BY 1 HAVING count(*) > 1	-	\N	19 2 102 99 79
+C	lcm	integer	count	bigint
+r	1	2
+r	12	3
+Q	SELECT g3.b, max(CASE WHEN CASE WHEN 'f' THEN NULL::boolean WHEN 't' THEN false END THEN CASE WHEN CAST('f' AS boolean) THEN g3.b ELSE g3.a END ELSE (CAST('-1' AS smallint) + g3.id) END) FROM g3 GROUP BY g3.b HAVING count(g3.a) <= count(*) AND sum((~ $1)) >= min(g3."select")	-	\N	19 42 16 3 57
+P	23	-1
+C	b	integer	max	integer
+r	2147483647	6
+G	int24pl(int2, int4)
+G	int2pl(int2, int2)
+Q	SELECT g3.b, max(CASE CASE 0 WHEN g3.id THEN '1'::smallint WHEN g3.a THEN '2'::smallint ELSE '0'::smallint END WHEN mod('0'::smallint, CAST('1' AS smallint)) THEN CASE WHEN false THEN g3.b WHEN false THEN g3.id END WHEN int2pl($1, '2'::smallint) THEN (g3."select" + g3."select") ELSE CASE '1'::smallint WHEN '-1'::smallint THEN g3.a WHEN $2 THEN (-1) ELSE '7' END END) FROM g3 GROUP BY g3.b HAVING count(int24pl('2', g3."select")) <= count(*) AND sum(g3.id) >= min(g3.b)	-	\N	42 1 16 103 104 18 98
+P	21	-1	21	2
+C	b	integer	max	integer
+r	-1	\N
+r	-2147483647	\N
+r	3	\N
+G	int2 = int8
+G	int4 << int4
+Q	SELECT g3.b, max(0) FROM g3 GROUP BY g3.b HAVING count(coalesce(g3."select", (g3."select" << g3.id), g3."select")) <= count(*) AND sum(CASE CASE '1'::bigint WHEN '1'::bigint THEN g3.b WHEN '2'::bigint THEN g3."select" ELSE g3.b END WHEN (- $1) THEN ($2 + g3.a) WHEN coalesce(g3.a, g3.b) THEN CASE $3 WHEN $4 THEN CAST('1' AS integer) WHEN $5 THEN g3.b ELSE NULL::integer END ELSE (g3.id | g3.id) END) >= min(CASE ($6 = CAST('1' AS bigint)) WHEN false THEN coalesce(g3.id, g3.id, g3.b) WHEN ('2' IS NOT NULL) THEN CASE $7 WHEN '7' THEN g3.b WHEN g3.a THEN g3.id ELSE g3.b END ELSE g3.a END)	-	\N	39 7 1 16 31 101 105 18 106 53
+P	23	2	23	\N	16	f	16	t	16	f	21	2	23	7
+C	b	integer	max	integer
+r	\N	0
+r	-1	0
+r	-2147483647	0
+r	2147483646	0
+r	2147483647	0
+G	int2 > int4
+G	int4div(int4, int4)
+G	int4mul(int4, int4)
+Q	SELECT g3.b, max(g3.b) FROM g3 GROUP BY g3.b HAVING count(CASE WHEN ('2'::smallint > g3.a) THEN CASE '-1'::smallint WHEN $1 THEN g3.b WHEN $2 THEN g3.b ELSE g3.b END ELSE nullif(g3.a, $3) END) <= count(*) AND sum((g3."select" / ('-1'::smallint | '0'::smallint))) >= min(coalesce(int4mul((-1), g3.id), '32767'::smallint::integer, int4div(g3.b, 46341)))	-	\N	19 1 16 101 107 77 102 95 108 109 14
+P	21	1	21	182	23	2
+C	b	integer	max	integer
+r	\N	\N
+r	-2147483647	-2147483647
+G	int4 & int4
+Q	SELECT g3.b, max(g3.a) FROM g3 GROUP BY g3.b HAVING count(abs((g3."select" & g3."select"))) <= count(*) AND sum(g3.a) >= min(g3.a)	-	\N	16 86 110
+C	b	integer	max	integer
+r	\N	0
+r	-1	7
+r	-2147483647	3
+r	2147483646	0
+r	2147483647	7
+r	3	3
+G	~ int2
+Q	SELECT g3.b, max(lcm(mod(g3.id, 7), gcd(('32767'::smallint / g3."select"), 12))) FROM g3 GROUP BY g3.b HAVING count(g3.a) <= count(*) AND sum(CASE (~ CAST('1' AS smallint)) WHEN coalesce($1, '0'::smallint, CAST('2' AS smallint)) THEN NULL::integer WHEN CAST('42' AS text)::smallint THEN g3."select" ELSE g3.a END) >= min($2)	-	\N	1 16 101 9 79 65 111
+P	21	2	23	0
+C	b	integer	max	integer
+r	\N	3
+r	-1	12
+r	-2147483647	12
+r	2147483646	2
+r	2147483647	12
+r	3	60
+G	int2 * int4
+Q	SELECT g3.b, max(g3.id) FROM g3 GROUP BY g3.b HAVING count(g3.a) <= count(*) AND sum(CASE coalesce(g3.id, $1) WHEN nullif(g3.id, g3.id) THEN ($2 * CAST('2' AS integer)) WHEN g3."select" THEN nullif(3, g3.a) ELSE CASE true WHEN false THEN g3.b WHEN false THEN (-1) ELSE g3.b END END) >= min(g3.a)	-	\N	1 16 31 112 14
+P	23	0	21	1
+C	b	integer	max	integer
+r	2147483646	2
+r	2147483647	7
+r	3	5
+Q	SELECT g3.b, max(g3.id) FROM g3 GROUP BY g3.b HAVING count(g3.a) <= count(*) AND sum(((g3.id & g3."select") % CASE g3.a WHEN g3.a THEN g3.id WHEN g3.b THEN g3.id ELSE CAST('1' AS integer) END)) >= min(g3.a)	-	\N	1 16 35 110
+C	b	integer	max	integer
+r	\N	3
+r	2147483646	2
+r	2147483647	7
+Q	SELECT g3.b, max(g3.id) FROM g3 GROUP BY g3.b HAVING count((~ g3."select")) <= count(*) AND sum((- CASE '-1'::bigint WHEN '1'::bigint THEN g3.b WHEN '1' THEN g3.a ELSE 3 END)) >= min(coalesce(g3.b, ($1 | g3."select"), (g3.b >> CAST('0' AS integer))))	-	\N	7 1 16 101 87 53 57
+P	23	-1
+C	b	integer	max	integer
+r	-2147483647	4
+G	int4 < int4
+G	int42mul(int4, int2)
+G	int48ne(int4, int8)
+G	int8 >= int2
+Q	SELECT g3.b, max(coalesce((g3.a - '0'::smallint), CASE '-1'::smallint WHEN $1 THEN NULL::integer WHEN $2 THEN g3.a ELSE g3.b END)) FROM g3 GROUP BY g3.b HAVING count(CASE WHEN (g3."select" < g3.b) THEN g3.a WHEN int48ne(g3.id, '2'::bigint) THEN g3.b END) <= count(*) AND sum(g3.b) >= min(CASE WHEN ('2'::bigint >= '-1'::smallint) THEN ('0'::smallint * g3.b) ELSE int42mul(g3.a, '0'::smallint) END)	-	\N	19 42 1 16 31 112 13 113 114 115 116
+P	21	0	21	\N
+C	b	integer	max	integer
+r	2147483646	0
+r	2147483647	7
+r	3	3
+Q	SELECT g3.b, max(CASE CASE WHEN $1 THEN '0' ELSE '1'::smallint END WHEN '-32768'::smallint THEN $2 WHEN coalesce($3, $4, '-1'::smallint) THEN int4not(g3.id) ELSE (1 * g3.a) END) FROM g3 GROUP BY g3.b HAVING count(g3."select") <= count(*) AND sum(int4pl(0, CASE WHEN 't' THEN 2 ELSE g3.b END)) >= min((g3.a << (g3.id * '0'::smallint)))	-	\N	19 1 16 101 50 92 106 78 62
+P	16	f	23	\N	21	0	21	32767
+C	b	integer	max	integer
+r	\N	0
+r	2147483646	0
+r	2147483647	7
+G	bool >= bool
+G	int4 <> int4
+Q	SELECT g3.b, max((~ g3.a)) FROM g3 GROUP BY g3.b HAVING count(g3.a) <= count(*) AND sum(coalesce((g3.id / $1), g3.a)) >= min(CASE WHEN ($2 >= true) THEN CASE $3 WHEN '2'::bigint THEN g3.id WHEN '2'::bigint THEN g3."select" ELSE g3."select" END WHEN (g3.id <> g3.a) THEN nullif(g3.a, g3.b) END)	-	\N	42 1 16 117 31 95 118 14 57
+P	21	1	16	\N	20	2
+C	b	integer	max	integer
+r	\N	-1
+r	-1	-8
+r	-2147483647	-4
+r	2147483646	-1
+r	2147483647	-2
+Q	SELECT g3.b, max(0) FROM g3 GROUP BY g3.b HAVING count(lcm(mod(int4not(g3.b), 7), gcd(CASE '1'::bigint WHEN $1 THEN '-1' WHEN $2 THEN g3.id ELSE g3.id END, 12))) <= count(*) AND sum(nullif('2'::bigint, $3)::integer) >= min(coalesce(CASE '1'::smallint WHEN '2'::smallint THEN g3."select" WHEN '1'::smallint THEN g3.b ELSE g3.id END, (@ g3.a)))	-	\N	15 1 16 31 78 97 79 14
+P	20	-1	20	\N	20	-2147483649
+C	b	integer	max	integer
+r	\N	0
+r	-1	0
+r	-2147483647	0
+G	int4abs(int4)
+Q	SELECT g3.b, max(g3.b) FROM g3 GROUP BY g3.b HAVING count(CASE g3.id WHEN (g3.a / g3.b) THEN NULL::boolean::integer WHEN coalesce(g3.id, g3.b) THEN CASE WHEN CAST('t' AS boolean) THEN g3.a WHEN $1 THEN $2 END ELSE CASE WHEN $3 THEN g3."select" WHEN CAST('f' AS boolean) THEN g3.id END END) <= count(*) AND sum((g3."select" % CASE WHEN false THEN g3.a ELSE g3.b END)) >= min(nullif(CASE WHEN $4 THEN g3.id WHEN $5 THEN '-1' END, int4abs(g3.b)))	-	\N	19 42 1 16 85 31 35 81 119 14
+P	16	t	23	-1	16	\N	16	t	16	f
+C	b	integer	max	integer
+r	2147483646	2147483646
+r	2147483647	2147483647
+G	int4and(int4, int4)
+G	int4mi(int4, int4)
+Q	SELECT g3.b, max(g3.b) FROM g3 GROUP BY g3.b HAVING count(CASE (@ g3.b) WHEN int4and(g3."select", CAST('2' AS integer)) THEN (g3."select" | g3.b) WHEN int4mi('2', CAST('7' AS integer)) THEN (CAST('1' AS smallint) * 7) ELSE CASE true WHEN false THEN 3 WHEN CAST('f' AS boolean) THEN g3.b ELSE g3."select" END END) <= count(*) AND sum(g3.a) >= min(CASE '32767'::smallint WHEN coalesce('1'::smallint, '2'::smallint, '1'::smallint) THEN (~ (-1)) WHEN CAST('0' AS smallint) THEN CASE WHEN $1 THEN g3.id ELSE 1 END ELSE CASE g3.id WHEN (-1) THEN g3.b WHEN g3.a THEN g3."select" ELSE g3.a END END)	-	\N	15 19 1 16 101 112 53 120 121 57
+P	16	t
+C	b	integer	max	integer
+r	\N	\N
+r	-1	-1
+r	-2147483647	-2147483647
+r	2147483646	2147483646
+r	2147483647	2147483647
+r	3	3
+Q	SELECT g3.b, max((int4abs(g3."select") | int24div(NULL, CAST('7' AS integer)))) FROM g3 GROUP BY g3.b HAVING count((int42mul($1, $2) * CAST(NULL AS smallint))) <= count(*) AND sum(nullif(nullif($3, g3.a), (g3.id >> g3.b))) >= min(g3.b)	-	\N	16 96 50 87 53 114 119 14
+P	23	0	21	2	23	2
+C	b	integer	max	integer
+r	-1	\N
+G	int2 = int2
+G	int28eq(int2, int8)
+G	int4(bool)
+G	int4(int8)
+Q	SELECT g3.b, max(int4((g3.s IS NULL))) FROM g3 GROUP BY g3.b HAVING count(CASE ('0'::smallint IS NOT DISTINCT FROM NULL::smallint) WHEN int28eq(CAST('0' AS smallint), $1) THEN coalesce(0, g3.a) WHEN ($2 = '2') THEN CASE WHEN true THEN g3.a ELSE g3.b END ELSE int4not(CAST('3' AS integer)) END) <= count(*) AND sum((+ int4('1'::bigint))) >= min(g3.id)	-	\N	90 58 82 19 1 16 31 122 123 124 125 78
+P	20	1	21	1
+C	b	integer	max	integer
+r	2147483647	0
+G	int4(int2)
+G	int42lt(int4, int2)
+G	int42mi(int4, int2)
+G	int8 & int8
+G	int8 = int2
+Q	SELECT g3.b, max(int42mi(($1 * 2), coalesce('-1'::smallint, $2))) FROM g3 GROUP BY g3.b HAVING count(CASE '2'::bigint WHEN '-2147483649'::bigint THEN g3.id WHEN '3037000500' THEN g3.b ELSE g3.id END::integer) <= count(*) AND sum(CASE $3 WHEN nullif('1'::bigint, '-1'::bigint) THEN int4('1'::smallint) WHEN ($4 & '-1') THEN 3 ELSE (g3.b + '-1'::smallint) END) >= min(CASE false WHEN int42lt($5, NULL::smallint) THEN CASE $6 WHEN g3.id THEN g3.id WHEN g3."select" THEN g3.a ELSE g3.id END WHEN ('1'::bigint = '-1'::smallint) THEN coalesce(g3.id, g3.a, g3."select") ELSE CASE '1'::smallint WHEN $7 THEN g3."select" WHEN '-1' THEN g3.b ELSE g3.id END END)	-	\N	1 16 31 101 112 36 126 127 128 84 129 130 14
+P	21	-1	21	-32768	20	\N	20	-1	23	-1	23	7	21	0
+C	b	integer	max	integer
+r	2147483646	-1
+r	2147483647	-1
+G	int8ne(int8, int8)
+Q	SELECT g3.b, max((3 | int4up(g3."select"))) FROM g3 GROUP BY g3.b HAVING count(coalesce(CASE NULL::integer WHEN g3.b THEN g3.a WHEN g3.id THEN g3."select" ELSE '7' END, int4(NULL::bigint), CASE WHEN false THEN g3.b ELSE g3.id END)) <= count(*) AND sum(g3.b) >= min(CASE $1 WHEN int8ne(CAST('1' AS bigint), '-1'::bigint) THEN nullif(g3.a, 1) WHEN CASE '1'::smallint WHEN '181'::smallint THEN $2 WHEN $3 THEN false ELSE $4 END THEN coalesce(g3."select", g3.b) ELSE (g3."select" - '182'::smallint) END)	-	\N	19 1 16 31 101 13 53 125 5 131 14
+P	16	t	16	\N	21	-1	16	f
+C	b	integer	max	integer
+r	2147483646	3
+r	2147483647	46343
+r	3	46343
+G	boolne(bool, bool)
+G	int24mul(int2, int4)
+Q	SELECT g3.b, max((int24mul('2'::smallint, g3.id) - $1)) FROM g3 GROUP BY g3.b HAVING count(CASE WHEN boolne('t', CAST('t' AS boolean)) THEN CASE g3.b WHEN $2 THEN CAST('2' AS integer) WHEN g3."select" THEN g3."select" ELSE g3.id END ELSE ('2'::smallint + g3.a) END) <= count(*) AND sum(CASE CASE g3.b WHEN g3.b THEN CAST('-1' AS smallint) WHEN g3.b THEN '0'::smallint ELSE $3 END WHEN NULL::smallint THEN coalesce($4, g3."select") WHEN CASE (-1) WHEN g3.id THEN $5 WHEN g3.id THEN $6 ELSE '-1'::smallint END THEN CASE $7 WHEN '-1'::smallint THEN g3.id WHEN $8 THEN g3."select" ELSE (-1) END ELSE CASE WHEN NULL::boolean THEN g3.b WHEN CAST(NULL AS boolean) THEN g3."select" END END) >= min(g3.b)	-	\N	19 42 1 16 132 31 3 133 13
+P	21	181	23	3	21	1	23	\N	21	0	21	0	21	0	21	2
+C	b	integer	max	integer
+r	-1	-165
+r	-2147483647	-173
+G	({T} NOT BETWEEN {T} AND {T})
+G	RIGHT JOIN
+G	aggregate bool_and(boolean)
+G	aggregate min(text)
+Q	SELECT sum(nullif('2'::smallint, $1)), min(CASE $2 WHEN $3 THEN j3.s WHEN $4 THEN j2.s ELSE j3.s END), bool_and(DISTINCT (j2.b NOT BETWEEN j1.a AND j3.b)) FROM g3 AS j1 RIGHT JOIN (g0 AS j2 LEFT JOIN g3 AS j3 ON j2.id = j3.b) ON j3.a = j1.id WHERE $5 HAVING (count(CASE $6 WHEN '2' THEN j3.s WHEN '-1' THEN '1'::text ELSE j3.s END) <= count(DISTINCT ((-1) - '1')))	-	\N	134 1 21 23 59 45 135 25 60 46 27 136 137 47 48 13 14
+P	21	32767	21	2	21	2	21	0	16	f	20	1
+C	sum	bigint	min	text	bool_and	boolean
+r	\N	\N	\N
+G	aggregate max(text)
+G	text::text
+Q	SELECT j1.f, max(DISTINCT j2."select"::text), count(coalesce($1, 2147483646, 1)), count($2) FROM g3 AS j1 FULL JOIN g1 AS j2 ON j2.b = j1.a AND j1."select" = j2.id GROUP BY 1 HAVING (count(*) * 2 > count(CASE j2.b WHEN CAST('0' AS integer) THEN j1.id WHEN NULL::integer THEN j1.id ELSE j1.a END) + 1)	-	\N	1 21 22 23 45 60 27 30 138 101 32 139
+P	23	-1	25	0
+C	f	character varying	max	text	count	bigint	count	bigint
+r	\N	a\nb	5	5
+r	'\\"	\N	2	2
+r	NULL	\N	2	2
+G	VALUES
+G	aggregate avg(integer)
+G	aggregate every(boolean)
+Q	SELECT CASE j1.column1 WHEN j2.id THEN $1 WHEN j1.column1 THEN j2.s ELSE j2.s END, avg(DISTINCT coalesce(j1.column1, j2.a)), every(DISTINCT (NULL::smallint IS NULL)), max(DISTINCT CASE WHEN $2 THEN '1'::text ELSE ' 3 '::text END) FROM (VALUES (2147483646, 0, 1), ($3, 2, $4), (7, $5, 0), (CAST('2' AS integer), $6, (-1))) j1 JOIN g2 AS j2 ON (j2.a * j2.id) = j1.column3 GROUP BY 1 HAVING (count(*) >= max(coalesce(NULL::integer, j2.a)))	-	\N	58 19 1 20 21 23 43 45 140 60 27 141 142 138 31 32 92
+P	25	42	16	t	23	\N	23	-1	23	46341	23	7
+C	s	text	avg	numeric	every	boolean	max	text
+r	 3 	7.0000000000000000	t	1
+r	-7	7.0000000000000000	t	1
+G	aggregate sum(bigint)
+G	int2::smallint
+G	int8 - int2
+Q	SELECT j2.b, sum(DISTINCT ('-1'::bigint - '-1'::smallint)), sum(DISTINCT '182'::smallint::smallint) FROM g2 AS j1 RIGHT JOIN g2 AS j2 ON j1.b = j2.a GROUP BY 1 HAVING (count(*) >= max(coalesce(j2.b, j1.b)))	-	\N	21 23 45 135 60 27 143 47 31 32 144 145
+C	b	integer	sum	numeric	sum	bigint
+r	-1	0	182
+r	-2147483647	0	182
+r	1	0	182
+G	aggregate count(*)
+G	an aggregate of a merged column
+Q	SELECT s, a, count('-1'::bigint), min(DISTINCT s), count(*) FROM g2 AS j1 NATURAL JOIN g2 AS j2 GROUP BY 1, 2 HAVING (count(*) * 2 > count(nullif(NULL::integer, $1)) + 1)	-	\N	21 23 43 66 60 67 30 146 137 147 32 14
+P	23	\N
+C	s	text	a	integer	count	bigint	min	text	count	bigint
+r	 3 	0	1	 3 	1
+r	-7	0	1	-7	1
+r	-7	2	1	-7	1
+r	0	-1	1	0	1
+r	1	-1	1	1	1
+r	1	7	2	1	2
+G	(NOT {bool})
+Q	SELECT CASE WHEN $1 THEN j1.s ELSE j2.s END, count(DISTINCT CAST(NULL AS boolean)) FROM g2 AS j1 RIGHT JOIN g2 AS j2 ON j2.id = j1.b AND (NOT CASE $2 WHEN false THEN CAST('t' AS boolean) WHEN true THEN false ELSE $3 END) AND CASE WHEN false THEN $4 WHEN $5 THEN NULL::boolean END GROUP BY 1 HAVING (count(*) > 1)	-	\N	148 19 42 1 21 23 24 135 60 27 30 32
+P	16	f	16	f	16	t	16	t	16	f
+C	s	text	count	bigint
+r	 3 	0
+r	-7	0
+r	1	0
+Q	SELECT j1.id, min(CASE j2.id WHEN $1 THEN j2.s WHEN j2.b THEN j2."Mixed Case" ELSE j2.s END), count(DISTINCT CASE false WHEN true THEN j2."Mixed Case" WHEN true THEN j2."Mixed Case" ELSE j2."Mixed Case" END) FROM g2 AS j1 FULL JOIN g3 AS j2 ON false AND ($2::integer < '2'::bigint) AND j1.b = j2.id GROUP BY 1 HAVING (count(*) > 1)	-	\N	1 21 22 23 24 60 27 30 137 32 102 51
+P	23	7	21	\N
+C	id	integer	min	text	count	bigint
+r	\N	 3 	6
+G	({T} IN ({T}, {T}))
+G	aggregate max(integer)
+Q	SELECT j1.a, max(DISTINCT CASE '182'::smallint WHEN '2' THEN 'a'::text WHEN CAST('-1' AS smallint) THEN '1'::text ELSE j1."select" END), max((j2.id << j1.id)) FROM g1 AS j1 LEFT JOIN g0 AS j2 ON j1.id = nullif(j2.a, 7) AND (j2.b IN (CAST('2' AS integer), j1.b)) GROUP BY 1 HAVING (count(*) * 2 > count(nullif(j1.id, CAST('2' AS integer))) + 1)	-	\N	149 1 21 23 59 24 60 27 150 138 32 106 14
+C	a	integer	max	text	max	integer
+r	-1	2147483647	\N
+r	3	t	\N
+G	aggregate bool_or(boolean)
+Q	SELECT j1."select", avg(CASE WHEN j2.a1 THEN '2'::smallint ELSE '1' END), bool_or((j2.a1 OR j2.a1)) FROM g1 AS j1 FULL JOIN (SELECT CASE '-1'::bigint WHEN j1.f THEN j2.id WHEN $1 THEN j2.id ELSE j2.b END AS a0, CASE WHEN 't' THEN false WHEN CAST('t' AS boolean) THEN CAST('t' AS boolean) END AS a1 FROM g1 AS j1 FULL JOIN g2 AS j2 ON j1.id = j2.a WHERE false) j2 ON j1.b = CASE WHEN j2.a1 THEN '-1' ELSE $2 END GROUP BY 1 HAVING (count(*) > 1)	-	\N	80 19 42 1 20 21 22 23 45 25 60 27 29 151 32
+P	20	2	23	\N
+C	select	text	avg	numeric	bool_or	boolean
+r	\N	1.00000000000000000000	\N
+Q	SELECT j2."Mixed Case", count(DISTINCT CASE '2'::smallint WHEN '-1'::smallint THEN $1 WHEN CAST('0' AS smallint) THEN $2 ELSE j1.f END), count(DISTINCT (NULL::smallint >> 7)), every(DISTINCT ($3 >= $4)) FROM g1 AS j1 RIGHT JOIN g3 AS j2 ON j1.b = j2."select" AND boolne(true, $5) GROUP BY 1 HAVING (count(*) * 2 > count(CASE j1.f WHEN j1.f THEN j1.b WHEN j1.f THEN j1.b ELSE j1.id END) + 1)	-	\N	1 21 23 24 135 60 27 30 142 117 132 32 69
+P	20	2	20	2	16	t	16	f	16	f
+C	Mixed Case	text	count	bigint	count	bigint	every	boolean
+r	\N	1	0	t
+r	0x	1	0	t
+r	a 	0	0	t
+r	a long text, longer than any that a cell would hold beside its length: 0123456789	0	0	t
+r	no	0	0	t
+r	ye	1	0	t
+r	é	0	0	t
+G	aggregate max(bigint)
+Q	SELECT j2.s, j2.b, max($1) FROM g2 AS j1 LEFT JOIN g2 AS j2 ON j1.s = j2.s AND false GROUP BY 1, 2 HAVING (count(*) > 1)	-	\N	21 23 59 24 60 27 152 32
+P	20	2147483648
+C	s	text	b	integer	max	bigint
+r	\N	\N	2147483648
+G	({T} BETWEEN {T} AND {T})
+G	({T} IN ({T}))
+G	bool <= bool
+G	int2 = int4
+G	int2::text
+G	int8 >> int4
+Q	SELECT $1, ($2 >> $3), max(DISTINCT '2'::smallint::text) FROM g3 AS j1 LEFT JOIN g1 AS j2 ON j1.s = j2."Mixed Case" AND (CAST('f' AS boolean) BETWEEN NULL AND 'f') AND (($4 = j1.a) <= ('1'::smallint IN ('1'::smallint))) AND j2.b = j1.a GROUP BY 1, 2 HAVING (count(CASE true WHEN $5 THEN j2."Mixed Case" WHEN $6 THEN $7 ELSE j2."select" END) <= count(DISTINCT int4div(j2.b, j2.id)))	-	\N	153 154 1 21 23 59 24 60 27 138 155 32 156 157 108 158
+P	23	2	20	2	23	2	21	-1	16	t	16	f	25	 3 
+C	?column?	integer	?column?	bigint	max	text
+r	2	0	2
+G	bool > bool
+Q	SELECT count(DISTINCT (true > false)), bool_or(DISTINCT true) FROM g2 AS j1 FULL JOIN g3 AS j2 ON j1.s = j2.s AND false HAVING (count(*) > 1)	-	\N	21 22 23 24 60 27 151 30 48 159
+C	count	bigint	bool_or	boolean
+r	1	t
+G	OFFSET
+G	int4::text
+G	int4xor(int4, int4)
+G	int8 <= int2
+G	int8::text
+Q	SELECT every(DISTINCT ('1' IS NOT NULL)), every(DISTINCT ($1 <> $2)), count(DISTINCT ($3 >= '0'::smallint)) FROM (VALUES ((7 << $4), $5::text, CAST(NULL AS boolean)), (nullif(46341, 2), 1::text, false), (((-1) >> 7), $6::text, (0 NOT BETWEEN CAST('2' AS integer) AND '2')) OFFSET 4) j1 LEFT JOIN g3 AS j2 ON j2.id = j1.column1 AND j1.column1 = j2.b WHERE (coalesce('1'::bigint, $7, '1'::bigint) <= CASE j1.column3 WHEN false THEN $8 WHEN false THEN '-32768'::smallint ELSE $9 END) HAVING (count('2'::bigint::text) <= count(DISTINCT int4xor(j2."select", $10)))	-	\N	39 134 1 20 21 23 59 160 45 140 25 60 27 30 142 48 101 106 52 87 161 162 163 100 164 14
+P	20	9223372036854775807	20	0	23	3	23	1	20	1	20	\N	20	\N	21	1	21	\N	23	-1
+C	every	boolean	every	boolean	count	bigint
+r	\N	\N	0
+Q	SELECT 0::text, count(('1' > j1.id)) FROM g2 AS j1 LEFT JOIN ((SELECT (coalesce(CASE $1 WHEN '-1'::smallint THEN $2 WHEN '0'::smallint THEN j2.b ELSE j2.a END, ($3 & j1.a)) * (~ int4xor(j2.a, j1.b))) AS a0, (CASE WHEN (true >= false) THEN lcm(mod(j1.b, 7), gcd(j2.b, 12)) ELSE ($4 | j2.id) END IS NOT DISTINCT FROM (j2.id * '-1')) AS id1 FROM g1 AS j1 JOIN g0 AS j2 ON j2.s = j1.s AND CASE WHEN true THEN j2.b ELSE 7 END = j1.b) j2 JOIN g0 AS j3 ON (j2.id1 OR NULL::boolean) AND j3.id = j2.a0 AND j2.id1) ON j3.s = j1.s GROUP BY 1 HAVING (count(*) >= max(int42mul('7', '1'::smallint)))	-	\N	90 80 19 1 20 21 23 43 59 45 24 60 46 27 30 117 31 32 107 110 50 92 53 114 161 162 79 57
+P	21	2	23	7	23	2	23	2
+C	text	text	count	bigint
+r	0	8
+G	int2mod(int2, int2)
+Q	SELECT j2.b, sum(CASE '-1'::smallint WHEN '0'::smallint THEN $1 WHEN '-1'::smallint THEN $2 ELSE '0' END), min(j2.s::text), max(DISTINCT '2'::bigint) FROM g0 AS j1 RIGHT JOIN g2 AS j2 ON j1.id = j2.a AND ((CAST(NULL AS smallint) | '2'::smallint) IS NOT DISTINCT FROM int2mod('0'::smallint, $3)) AND $4 GROUP BY 1 HAVING (sum((~ 3)) - count(*) < 10)	-	\N	90 1 21 23 24 135 60 27 152 137 47 32 77 165 139 57
+P	21	0	21	1	21	1	16	f
+C	b	integer	sum	bigint	min	text	max	bigint
+r	-1	2	-7	2
+r	-2147483647	1	 3 	2
+r	1	1	-7	2
+r	2	1	1	2
+r	2147483646	1	0	2
+r	46341	1	 3 	2
+r	7	1	1	2
+Q	SELECT j1.f, bool_and(DISTINCT ('2' BETWEEN '2147483648'::bigint AND CAST('-1' AS bigint))), max('-1'::bigint) FROM g3 AS j1 FULL JOIN (g2 AS j2 RIGHT JOIN g3 AS j3 ON (CASE WHEN false THEN '-1'::bigint WHEN CAST('f' AS boolean) THEN '0'::bigint END IS NOT NULL) AND j2.s = j3."Mixed Case" AND j3.id = j2.b) ON j2.b = j1.a GROUP BY 1 HAVING (count(*) > 1)	-	\N	153 39 42 21 22 23 45 24 135 60 46 27 136 152 32
+C	f	character varying	bool_and	boolean	max	bigint
+r	\N	f	-1
+r	'\\"	f	-1
+r	NULL	f	-1
+G	abs(int8)
+G	int4 * int8
+G	int48ge(int4, int8)
+G	varchar::text
+Q	SELECT max(('0' * j1.id0)) FROM (SELECT coalesce(CASE WHEN true THEN id ELSE id END, lcm(mod(id, 7), gcd($1, 12))) AS id0, CASE id WHEN $2 THEN s WHEN b THEN s ELSE '-2147483649'::text END::text AS x1 FROM g2 WHERE int48ge(int4mul(CASE id WHEN $3 THEN b WHEN b THEN id ELSE id END, CASE WHEN false THEN a ELSE 1 END), (CASE b WHEN a THEN a WHEN $4 THEN a ELSE 0 END * abs($5)))) j1 LEFT JOIN g0 AS j2 ON j1.x1 = j2.s HAVING (count('x'::character varying::text) <= count(DISTINCT CASE j2.a WHEN j2.a THEN j2.a WHEN 1 THEN j2.a ELSE j1.id0 END))	-	\N	19 1 20 21 23 59 45 25 60 27 166 150 48 31 112 167 168 109 79 139 169
+P	23	0	23	\N	23	10	23	1	20	-2147483649
+C	max	integer
+r	0
+G	- int2
+G	aggregate min(integer)
+G	int28ne(int2, int8)
+G	int82le(int8, int2)
+Q	SELECT min(j1.b), min(nullif($1, 7)), count(CASE WHEN true THEN j2.a ELSE j1.id END) FROM g1 AS j1 LEFT JOIN g3 AS j2 ON j1.a = j2."select" AND CASE int4xor(j2."select", $2) WHEN nullif(j2.b, j1.a) THEN ($3 = (-1)) WHEN (j1.id - j2.id) THEN int28ne('2'::smallint, j1.f) ELSE int82le(j1.f, $4) END AND ((j1.b + $5) <= (- NULL::smallint)) HAVING (count(*) > 1)	-	\N	170 19 1 21 23 59 24 60 27 30 171 48 156 172 4 89 162 163 173 14
+P	23	3	23	\N	21	0	21	\N	20	0
+C	min	integer	min	integer	count	bigint
+r	-2147483648	3	0
+G	aggregate sum(integer)
+G	int8::smallint
+Q	SELECT min($1::smallint), sum(CASE '2'::smallint WHEN $2 THEN j1.b WHEN $3 THEN j1.id ELSE 7 END) FROM g2 AS j1 RIGHT JOIN g3 AS j2 ON j1.s = j2.s AND CAST('t' AS boolean) AND ('f' >= NULL::boolean) HAVING (count(*) * 2 > count(CASE j1.id WHEN j2.id THEN j2."select" WHEN j2.id THEN j2.id ELSE j2."select" END) + 1)	-	\N	1 21 23 24 135 60 27 72 174 48 117 175
+P	20	2	21	\N	21	0
+C	min	smallint	sum	bigint
+r	2	56
+G	int2 - int2
+Q	SELECT avg((coalesce('-1'::smallint, '0'::smallint, CAST('-1' AS smallint)) * ($1 - '0'))) FROM g3	-	\N	29 101 71 176
+P	21	-1
+C	avg	numeric
+r	1.00000000000000000000
+Q	SELECT g3.b, avg($1::smallint), count(*), avg(CASE WHEN (g3.b < 3) THEN '-1' ELSE (NULL::smallint + $2) END) FROM g3 GROUP BY g3.b	-	\N	19 29 33 144 113
+P	21	-1	21	-1
+C	b	integer	avg	numeric	count	bigint	avg	numeric
+r	\N	-1.00000000000000000000	1	\N
+r	-1	-1.00000000000000000000	1	-1.00000000000000000000
+r	-2147483647	-1.00000000000000000000	1	-1.00000000000000000000
+r	2147483646	-1.00000000000000000000	1	\N
+r	2147483647	-1.00000000000000000000	3	\N
+r	3	-1.00000000000000000000	1	\N
+Q	SELECT g3.b, avg((~ (@ '-1'::smallint))), count(*), avg($1) FROM g3 GROUP BY g3.b	-	\N	75 29 111
+P	21	\N
+C	b	integer	avg	numeric	count	bigint	avg	numeric
+r	\N	-2.0000000000000000	1	\N
+r	-1	-2.0000000000000000	1	\N
+r	-2147483647	-2.0000000000000000	1	\N
+r	2147483646	-2.0000000000000000	1	\N
+r	2147483647	-2.0000000000000000	3	\N
+r	3	-2.0000000000000000	1	\N
+Q	SELECT avg(DISTINCT (CASE WHEN false THEN '2'::smallint ELSE CAST('1' AS smallint) END | CASE WHEN true THEN '0' ELSE $1 END)), g3.a FROM g3 GROUP BY g3.a	-	\N	19 29 77
+P	21	2
+C	avg	numeric	a	integer
+r	1.00000000000000000000	0
+r	1.00000000000000000000	1
+r	1.00000000000000000000	3
+r	1.00000000000000000000	7
+G	int2 << int4
+Q	SELECT avg(DISTINCT int2pl(($1 # '1'::smallint), ($2 << g3."select"))), g3.a FROM g3 GROUP BY g3.a	-	\N	29 70 177 104
+P	21	-1	21	0
+C	avg	numeric	a	integer
+r	-2.0000000000000000	0
+r	-2.0000000000000000	1
+r	-2.0000000000000000	3
+r	-2.0000000000000000	7
+G	({bool} IS NOT TRUE)
+Q	SELECT avg(CASE WHEN ('f' IS NOT TRUE) THEN NULL::smallint WHEN true THEN CASE WHEN $1 THEN $2 WHEN true THEN $3 END END), count(*) FROM g3 WHERE (CASE WHEN CAST('f' AS boolean) THEN '2'::smallint ELSE '-1'::smallint END = g3.id)	-	\N	178 19 42 29 156
+P	16	t	21	\N	21	-1
+C	avg	numeric	count	bigint
+r	\N	0
+Q	SELECT avg(DISTINCT CASE WHEN ($1 <= $2) THEN $3 ELSE ('1'::smallint * CAST('-1' AS smallint)) END), g3.a FROM g3 GROUP BY g3.a	-	\N	19 29 155 71
+P	16	f	16	\N	21	0
+C	avg	numeric	a	integer
+r	-1.00000000000000000000	0
+r	-1.00000000000000000000	1
+r	-1.00000000000000000000	3
+r	-1.00000000000000000000	7
+G	int2(int4)
+Q	SELECT avg((CASE $1 WHEN '2'::smallint THEN $2 WHEN '1'::smallint THEN '0'::smallint ELSE $3 END * int2(g3.id))) FROM g3	-	\N	1 29 71 179
+P	21	1	21	2	21	\N
+C	avg	numeric
+r	0.00000000000000000000
+Q	SELECT g3.b, avg('1'::smallint), count(*), avg((('0'::smallint # $1) + CASE WHEN false THEN '181'::smallint WHEN true THEN $2 END)) FROM g3 GROUP BY g3.b	-	\N	42 29 70 33
+P	21	2	21	\N
+C	b	integer	avg	numeric	count	bigint	avg	numeric
+r	\N	1.00000000000000000000	1	\N
+r	-1	1.00000000000000000000	1	\N
+r	-2147483647	1.00000000000000000000	1	\N
+r	2147483646	1.00000000000000000000	1	\N
+r	2147483647	1.00000000000000000000	3	\N
+r	3	1.00000000000000000000	1	\N
+Q	SELECT avg(CASE WHEN $1 THEN int2pl('2'::smallint, CAST('1' AS smallint)) ELSE ($2 << CAST('2' AS integer)) END), g3.b FROM g3 GROUP BY 2	-	\N	19 29 177 104
+P	16	f	21	2
+C	avg	numeric	b	integer
+r	8.0000000000000000	\N
+r	8.0000000000000000	-1
+r	8.0000000000000000	-2147483647
+r	8.0000000000000000	2147483646
+r	8.0000000000000000	2147483647
+r	8.0000000000000000	3
+Q	SELECT avg(DISTINCT coalesce(coalesce('2'::smallint, '2'::smallint, '1'::smallint), CASE CAST('-1' AS smallint) WHEN CAST('0' AS smallint) THEN $1 WHEN '0'::smallint THEN $2 ELSE $3 END)), g3.a FROM g3 GROUP BY g3.a	-	\N	1 29 31 101
+P	21	2	21	182	21	1
+C	avg	numeric	a	integer
+r	2.0000000000000000	0
+r	2.0000000000000000	1
+r	2.0000000000000000	3
+r	2.0000000000000000	7
+G	bool = bool
+Q	SELECT avg(CASE WHEN (NULL::boolean = CAST('f' AS boolean)) THEN (@ '-1'::smallint) ELSE ('2'::smallint >> $1) END), g3.id FROM g3 GROUP BY 2	-	\N	75 19 29 180 69
+P	23	1
+C	avg	numeric	id	integer
+r	1.00000000000000000000	1
+r	1.00000000000000000000	2
+r	1.00000000000000000000	3
+r	1.00000000000000000000	4
+r	1.00000000000000000000	5
+r	1.00000000000000000000	6
+r	1.00000000000000000000	7
+r	1.00000000000000000000	8
+Q	SELECT avg((- coalesce($1, $2))), g3.b FROM g3 GROUP BY 2	-	\N	170 29 31
+P	21	1	21	181
+C	avg	numeric	b	integer
+r	-1.00000000000000000000	\N
+r	-1.00000000000000000000	-1
+r	-1.00000000000000000000	-2147483647
+r	-1.00000000000000000000	2147483646
+r	-1.00000000000000000000	2147483647
+r	-1.00000000000000000000	3
+G	({T} IS DISTINCT FROM {T})
+G	int2 < int4
+G	int2and(int2, int2)
+Q	SELECT avg(CASE false WHEN (false IS DISTINCT FROM true) THEN int2and('2'::smallint, '32767'::smallint) WHEN CAST('f' AS boolean) THEN CASE true WHEN $1 THEN '2' WHEN 't' THEN '181'::smallint ELSE '181' END ELSE CASE $2 WHEN $3 THEN $4 WHEN true THEN '-1'::smallint ELSE $5 END END), count(*) FROM g3 WHERE CASE $6 WHEN CASE WHEN $7 THEN $8 WHEN CAST('t' AS boolean) THEN NULL::bigint END THEN (true IS DISTINCT FROM true) WHEN CASE WHEN $9 THEN '-1'::bigint WHEN true THEN $10 END THEN ($11 < 7) ELSE (g3.a >= '-1'::smallint) END	-	\N	181 42 1 29 182 183 52
+P	16	f	16	f	16	\N	21	2	21	\N	20	-1	16	\N	20	2	16	t	20	0	21	1
+C	avg	numeric	count	bigint
+r	181.0000000000000000	8
+G	int2 > int2
+G	int8and(int8, int8)
+G	~ int8
+Q	SELECT avg(CASE WHEN ('0' > CAST('1' AS smallint)) THEN CASE WHEN CAST('f' AS boolean) THEN $1 ELSE '0'::smallint END ELSE $2 END), CASE (~ $3) WHEN int8and('-2147483649'::bigint, '-1') THEN int4mi(g3.id, 0) WHEN int84mul('2'::bigint, $4) THEN (g3.a # g3.b) ELSE (g3.id << g3.a) END FROM g3 GROUP BY 2	-	\N	19 1 29 184 17 106 121 6 185 186
+P	21	1	21	1	20	2	23	2
+C	avg	numeric	case	integer
+r	1.00000000000000000000	1024
+r	1.00000000000000000000	2
+r	1.00000000000000000000	3
+r	1.00000000000000000000	32
+r	1.00000000000000000000	40
+r	1.00000000000000000000	56
+r	1.00000000000000000000	768
+G	int8 / int4
+Q	SELECT avg(CASE WHEN (true OR 'f') THEN $1 WHEN (g3."select" IS NULL) THEN CASE WHEN CAST(NULL AS boolean) THEN '-1'::smallint WHEN true THEN '0'::smallint END END), count(*) FROM g3 WHERE (('-1'::bigint / g3.b) <= CASE false WHEN $2 THEN '1'::smallint WHEN NULL::boolean THEN CAST('1' AS smallint) ELSE '32767'::smallint END)	-	\N	58 80 42 1 29 187 163
+P	21	2	16	f
+C	avg	numeric	count	bigint
+r	2.0000000000000000	7
+G	int8 < int2
+G	int84mi(int8, int4)
+Q	SELECT avg((('182'::smallint << $1) * coalesce('1'::smallint, '2'::smallint, '-1'::smallint))), count(*) FROM g3 WHERE (int84mi(CAST('0' AS bigint), g3."select") < ('0'::smallint << g3.a))	-	\N	29 101 71 177 188 189
+P	23	\N
+C	avg	numeric	count	bigint
+r	\N	7
+G	int2 % int2
+Q	SELECT max(CASE coalesce($1, $2, $3) WHEN (g3.a IS NOT NULL) THEN ('2'::smallint % $4) WHEN ('-1'::bigint >= '2'::smallint) THEN (@ CAST('2' AS smallint)) ELSE ('-1'::smallint # $5) END), (@ CASE g3."select" WHEN g3.a THEN g3.b WHEN '7' THEN g3.b ELSE g3.a END) FROM g3 GROUP BY 2	-	\N	39 75 15 1 61 101 70 190 116
+P	16	\N	16	f	16	t	21	0	21	-1
+M	as written
+E	22012	division by zero
+F	SELECT max(CASE coalesce($1, $2, $3) WHEN (g3.a IS NOT NULL) THEN (CAST($4 AS smallint) % $5) WHEN (CAST($6 AS bigint) >= CAST($7 AS smallint)) THEN (@ CAST($8 AS smallint)) ELSE (CAST($9 AS smallint) # $10) END), (@ CASE g3."select" WHEN g3.a THEN g3.b WHEN $11 THEN g3.b ELSE g3.a END) FROM g3 GROUP BY 2
+P	16	\N	16	f	16	t	21	2	21	0	20	-1	21	2	21	2	21	-1	21	-1	705	7
+C	max	smallint	?column?	integer
+r	2	0
+r	2	1
+r	2	3
+r	2	7
+Q	SELECT max(NULL::smallint), g3.id FROM g3 GROUP BY 2	-	\N	61
+C	max	smallint	id	integer
+r	\N	1
+r	\N	2
+r	\N	3
+r	\N	4
+r	\N	5
+r	\N	6
+r	\N	7
+r	\N	8
+Q	SELECT max(DISTINCT (CASE false WHEN CAST('f' AS boolean) THEN CAST('2' AS smallint) WHEN false THEN '0'::smallint ELSE '182'::smallint END / nullif('1'::smallint, $1))), g3.a FROM g3 GROUP BY g3.a	-	\N	1 61 68 14
+P	21	-1
+C	max	smallint	a	integer
+r	2	0
+r	2	1
+r	2	3
+r	2	7
+Q	SELECT g3.b, max(CASE CAST('-1' AS integer) WHEN CASE CAST('32767' AS smallint) WHEN '-1' THEN g3.b WHEN '1'::smallint THEN g3.id ELSE (-2147483647) END THEN CASE WHEN $1 THEN '-1'::smallint ELSE '2'::smallint END WHEN CASE WHEN false THEN g3."select" ELSE g3.id END THEN $2 ELSE CASE false WHEN 'f' THEN '-1'::smallint WHEN NULL::boolean THEN '1'::smallint ELSE '-1'::smallint END END), count(*), max((@ (- '1'::smallint))) FROM g3 GROUP BY g3.b	-	\N	170 75 19 1 61
+P	16	f	21	0
+C	b	integer	max	smallint	count	bigint	max	smallint
+r	\N	-1	1	1
+r	-1	-1	1	1
+r	-2147483647	-1	1	1
+r	2147483646	-1	1	1
+r	2147483647	-1	3	1
+r	3	-1	1	1
+Q	SELECT max(DISTINCT $1), g3.a FROM g3 GROUP BY g3.a	-	\N	61
+P	21	1
+C	max	smallint	a	integer
+r	1	0
+r	1	1
+r	1	3
+r	1	7
+Q	SELECT max(coalesce(CASE g3.a WHEN CAST('0' AS integer) THEN '0'::smallint WHEN $1 THEN $2 ELSE '0'::smallint END, '0')), CASE 3 WHEN coalesce(g3.a, $3) THEN ('-1' - g3."select") WHEN g3.id THEN CASE '1'::bigint WHEN NULL THEN g3.b WHEN '-1'::bigint THEN g3.b ELSE 0 END ELSE gcd(g3."select", g3.id) END FROM g3 GROUP BY 2	-	\N	1 61 31 88 94
+P	23	-1	21	-1	23	7
+C	max	smallint	gcd	integer
+r	0	-3
+r	0	-46342
+r	0	0
+r	0	1
+r	0	3
+Q	SELECT g3.b, max($1), count(*), max((CASE $2 WHEN '1'::bigint THEN '2'::smallint WHEN $3 THEN '-1'::smallint ELSE $4 END # ($5 + CAST('-1' AS smallint)))) FROM g3 GROUP BY g3.b	-	\N	1 61 70 33
+P	21	2	20	0	20	\N	21	32767	21	182
+C	b	integer	max	smallint	count	bigint	max	smallint
+r	\N	2	1	32586
+r	-1	2	1	32586
+r	-2147483647	2	1	32586
+r	2147483646	2	1	32586
+r	2147483647	2	3	32586
+r	3	2	1	32586
+Q	SELECT max('-1'::smallint), nullif(g3."select", (g3.b # g3.id)) FROM g3 GROUP BY 2	-	\N	61 17 14
+C	max	smallint	nullif	integer
+r	-1	-1
+r	-1	2
+r	-1	3
+r	-1	46341
+Q	SELECT g3.b, max((+ '0'::smallint)), count(*), max('1'::smallint) FROM g3 GROUP BY g3.b	-	\N	40 61
+C	b	integer	max	smallint	count	bigint	max	smallint
+r	\N	0	1	1
+r	-1	0	1	1
+r	-2147483647	0	1	1
+r	2147483646	0	1	1
+r	2147483647	0	3	1
+r	3	0	1	1
+Q	SELECT max(((@ '2'::smallint) + CASE WHEN true THEN '-1'::smallint WHEN 't' THEN '0'::smallint END)), (mod($1, 7) % g3."select") FROM g3 GROUP BY 2	-	\N	75 42 61 33 35 93
+P	23	\N
+C	max	smallint	?column?	integer
+r	1	\N
+Q	SELECT max('0'::smallint), (3 + CASE g3.a WHEN 2 THEN '2'::smallint WHEN 2 THEN $1 ELSE '-32768'::smallint END) FROM g3 GROUP BY 2	-	\N	1 61 36
+P	21	\N
+C	max	smallint	?column?	integer
+r	0	-32765
+Q	SELECT max('0'::smallint), '2147483646' FROM g3 GROUP BY 2	-	\N	61
+C	max	smallint	?column?	text
+r	0	2147483646
+G	int48mi(int4, int8)
+G	int4::smallint
+Q	SELECT max(CASE '1'::bigint WHEN int48mi(g3.b, $1) THEN ('2'::smallint / '1'::smallint) WHEN coalesce(CAST(NULL AS bigint), '0'::bigint, '1'::bigint) THEN '-1'::smallint ELSE g3.a::smallint END) FROM g3	-	\N	1 61 101 68 191 192
+P	20	-1
+C	max	smallint
+r	7
+Q	SELECT max(DISTINCT '-1'::smallint), g3.a FROM g3 GROUP BY g3.a	-	\N	61
+C	max	smallint	a	integer
+r	-1	0
+r	-1	1
+r	-1	3
+r	-1	7
+G	({bool} IS FALSE)
+Q	SELECT max(nullif(($1 | '0'::smallint), (NULL::smallint | '-1'::smallint))), count(*) FROM g3 WHERE (($2 IS NULL) IS FALSE)	-	\N	58 193 61 77 14
+P	21	0	20	-2147483649
+C	max	smallint	count	bigint
+r	0	8
+Q	SELECT g3.b, max(('0'::smallint % ($1 + '-1'::smallint))), count(*), max(int2or(($2 - CAST(NULL AS smallint)), int2mul('1'::smallint, '1'::smallint))) FROM g3 GROUP BY g3.b	-	\N	61 190 33 176 49 12
+P	21	-1	21	-1
+C	b	integer	max	smallint	count	bigint	max	smallint
+r	\N	0	1	\N
+r	-1	0	1	\N
+r	-2147483647	0	1	\N
+r	2147483646	0	1	\N
+r	2147483647	0	3	\N
+r	3	0	1	\N
+G	({bool} AND {bool} AND {bool})
+G	int4 < int2
+G	int8 > int8
+Q	SELECT max($1), count(*) FROM g3 WHERE ((g3."Mixed Case" IS NOT NULL) AND ('0' > '2'::bigint) AND (g3."select" < $2))	-	\N	39 194 61 195 196
+P	21	2	21	\N
+C	max	smallint	count	bigint
+r	\N	0
+G	int2(int8)
+Q	SELECT g3.b, max(int2(coalesce($1, '2'))), count(*), max('0'::smallint) FROM g3 GROUP BY g3.b	-	\N	61 31 197
+P	20	\N
+C	b	integer	max	smallint	count	bigint	max	smallint
+r	\N	2	1	0
+r	-1	2	1	0
+r	-2147483647	2	1	0
+r	2147483646	2	1	0
+r	2147483647	2	3	0
+r	3	2	1	0
+Q	SELECT g3.b, max((@ ('0'::smallint - $1))), count(*), max(NULL) FROM g3 GROUP BY g3.b	-	\N	75 61 176
+P	21	1
+C	b	integer	max	smallint	count	bigint	max	text
+r	\N	1	1	\N
+r	-1	1	1	\N
+r	-2147483647	1	1	\N
+r	2147483646	1	1	\N
+r	2147483647	1	3	\N
+r	3	1	1	\N
+Q	SELECT min($1) FROM g3	-	\N	72
+P	21	1
+C	min	smallint
+r	1
+Q	SELECT min(DISTINCT (CASE $1 WHEN $2 THEN '32767'::smallint WHEN $3 THEN $4 ELSE '2'::smallint END % CASE WHEN false THEN '182' ELSE '2'::smallint END)), g3.a FROM g3 GROUP BY g3.a	-	\N	19 1 72 190
+P	16	f	16	\N	16	t	21	2
+C	min	smallint	a	integer
+r	0	0
+r	0	1
+r	0	3
+r	0	7
+G	int2 >= int8
+Q	SELECT g3.b, min(int2mod(CASE $1 WHEN CAST('9223372036854775807' AS bigint) THEN $2 WHEN '2'::bigint THEN CAST('-1' AS smallint) ELSE '-1'::smallint END, CASE '0'::bigint WHEN CAST('1' AS bigint) THEN CAST('1' AS smallint) WHEN CAST('2147483648' AS bigint) THEN '-1'::smallint ELSE '-1'::smallint END)), count(*), min(CASE WHEN ('0'::smallint >= '1'::bigint) THEN $3 ELSE CASE NULL::bigint WHEN '2147483648'::bigint THEN '181'::smallint WHEN '0' THEN $4 ELSE '-1'::smallint END END) FROM g3 GROUP BY g3.b	-	\N	19 1 72 198 165
+P	20	\N	21	-1	21	2	21	-1
+C	b	integer	min	smallint	count	bigint	min	smallint
+r	\N	0	1	-1
+r	-1	0	1	-1
+r	-2147483647	0	1	-1
+r	2147483646	0	1	-1
+r	2147483647	0	3	-1
+r	3	0	1	-1
+G	int28mi(int2, int8)
+G	int8mi(int8, int8)
+Q	SELECT min('1'::smallint), count(*) FROM g3 WHERE (abs(gcd('0'::bigint, mod('0'::bigint, 1000))) BETWEEN int8mi($1, '0'::bigint) AND int28mi('2'::smallint, $2))	-	\N	153 28 72 199 200
+P	20	1	20	0
+C	min	smallint	count	bigint
+r	\N	0
+Q	SELECT min($1), count(*) FROM g3 WHERE false	-	\N	72
+P	21	1
+C	min	smallint	count	bigint
+r	\N	0
+Q	SELECT min(DISTINCT (coalesce('-32768'::smallint, '0', '0'::smallint) - ('-1'::smallint >> g3."select"))), g3.a FROM g3 GROUP BY g3.a	-	\N	72 101 176 69
+C	min	smallint	a	integer
+r	-32767	0
+r	-32767	1
+r	-32767	3
+r	-32767	7
+G	abs(int2)
+Q	SELECT min(DISTINCT (abs('181'::smallint) / (~ $1))), g3.a FROM g3 GROUP BY g3.a	-	\N	201 72 68 111
+P	21	\N
+C	min	smallint	a	integer
+r	\N	0
+r	\N	1
+r	\N	3
+r	\N	7
+G	int4 = int4
+Q	SELECT g3.b, min(CASE CASE CAST('0' AS bigint) WHEN '1' THEN $1 WHEN CAST(NULL AS bigint) THEN '-1'::bigint ELSE CAST(NULL AS bigint) END WHEN CASE '0'::bigint WHEN CAST('2147483648' AS bigint) THEN '1'::bigint WHEN '1'::bigint THEN '2'::bigint ELSE '-9223372036854775808'::bigint END THEN CAST('1' AS smallint)::smallint WHEN abs(gcd('-1'::bigint, mod('0', 1000))) THEN $2 ELSE ('-1'::smallint << g3."select") END), count(*), min(CASE WHEN (g3."select" = $3) THEN coalesce($4, '-32768'::smallint) WHEN (g3."select" >= '1'::smallint) THEN '182'::smallint END) FROM g3 GROUP BY g3.b	-	\N	42 1 28 72 31 177 144 202 52
+P	20	\N	21	2	23	3	21	1
+C	b	integer	min	smallint	count	bigint	min	smallint
+r	\N	-4	1	182
+r	-1	-32	1	182
+r	-2147483647	-4	1	182
+r	2147483646	-8	1	1
+r	2147483647	-32	3	182
+r	3	-32	1	182
+Q	SELECT g3.b, min(NULL), count(*), min((('1'::smallint >> g3.b) & nullif('2'::smallint, '1'::smallint))) FROM g3 GROUP BY g3.b	-	\N	72 76 69 14
+C	b	integer	min	text	count	bigint	min	smallint
+r	\N	\N	1	\N
+r	-1	\N	1	0
+r	-2147483647	\N	1	0
+r	2147483646	\N	1	0
+r	2147483647	\N	3	0
+r	3	\N	1	0
+G	int42pl(int4, int2)
+Q	SELECT min(NULL::smallint), coalesce(int42pl('-1', '-1'::smallint), g3.b) FROM g3 GROUP BY 2	-	\N	72 31 203
+C	min	smallint	coalesce	integer
+r	\N	-2
+G	int2div(int2, int2)
+Q	SELECT min(int2div(CASE '0'::bigint WHEN '0'::bigint THEN '0'::smallint WHEN '-2147483649'::bigint THEN '-1'::smallint ELSE '1' END, CAST('-1' AS smallint))), count(*) FROM g3 WHERE $1	-	\N	1 72 204
+P	16	f
+C	min	smallint	count	bigint
+r	\N	0
+G	int2um(int2)
+Q	SELECT g3.b, min(CASE false WHEN ($1 >= '2'::smallint) THEN CAST('-1' AS smallint) WHEN (g3.a < g3.b) THEN CASE $2 WHEN $3 THEN CAST('1' AS smallint) WHEN '0'::smallint THEN CAST('0' AS smallint) ELSE '1'::smallint END ELSE int2um(NULL::smallint) END), count(*), min(coalesce($4, ($5 & $6), int2pl(CAST('1' AS smallint), '-1'))) FROM g3 GROUP BY g3.b	-	\N	1 72 101 76 104 205 113 116
+P	20	-9223372036854775808	21	-1	21	-1	21	-1	21	1	21	2
+C	b	integer	min	smallint	count	bigint	min	smallint
+r	\N	-1	1	-1
+r	-1	-1	1	-1
+r	-2147483647	-1	1	-1
+r	2147483646	-1	1	-1
+r	2147483647	-1	3	-1
+r	3	-1	1	-1
+Q	SELECT min('1'::smallint) FROM g3	-	\N	72
+C	min	smallint
+r	1
+Q	SELECT min(('1'::smallint / '-1'::smallint)), g3."select" FROM g3 GROUP BY 2	-	\N	72 68
+C	min	smallint	select	integer
+r	-1	-1
+r	-1	2
+r	-1	3
+r	-1	46341
+G	int2shl(int2, int4)
+Q	SELECT min(nullif(CASE '1'::smallint WHEN '1'::smallint THEN '0'::smallint WHEN '0'::smallint THEN '-1'::smallint ELSE $1 END, int2not($2))), (CASE NULL::integer WHEN g3.b THEN g3.id WHEN NULL::integer THEN 3 ELSE g3."select" END + int2shl($3, g3."select")) FROM g3 GROUP BY 2	-	\N	1 72 11 206 36 14
+P	21	-1	21	-1	21	-1
+C	min	smallint	?column?	integer
+r	\N	-1
+r	\N	-2
+r	\N	-5
+r	\N	46309
+Q	SELECT min('0'::smallint), count(*) FROM g3 WHERE $1	-	\N	72
+P	16	\N
+C	min	smallint	count	bigint
+r	\N	0
+Q	SELECT min($1), (CASE NULL::smallint WHEN '0'::smallint THEN '0'::smallint WHEN '1'::smallint THEN '2'::smallint ELSE '2'::smallint END + CASE CAST('f' AS boolean) WHEN $2 THEN g3.id WHEN false THEN g3.id ELSE g3.b END) FROM g3 GROUP BY 2	-	\N	1 72 3
+P	21	181	16	f
+C	min	smallint	?column?	integer
+r	181	10
+r	181	3
+r	181	4
+r	181	5
+r	181	6
+r	181	7
+r	181	8
+r	181	9
+Q	SELECT min(int2div(int2or('0'::smallint, NULL::smallint), int2not(CAST('0' AS smallint)))), (@ CASE WHEN 'f' THEN g3.a WHEN true THEN g3.id END) FROM g3 GROUP BY 2	-	\N	15 42 72 204 11 12
+C	min	smallint	?column?	integer
+r	\N	1
+r	\N	2
+r	\N	3
+r	\N	4
+r	\N	5
+r	\N	6
+r	\N	7
+r	\N	8
+Q	SELECT min((nullif('0'::smallint, '1'::smallint) | CASE CAST('t' AS boolean) WHEN true THEN NULL WHEN NULL::boolean THEN '-1'::smallint ELSE '1'::smallint END)), count(*) FROM g3 WHERE (CASE WHEN $1 THEN '2' WHEN false THEN g3.id END IS NOT NULL)	-	\N	39 42 1 72 77 14
+P	16	t
+C	min	smallint	count	bigint
+r	\N	8
+Q	SELECT sum(int2not((- '1'::smallint))), ((0 | $1) + ('-1'::smallint + g3."select")) FROM g3 GROUP BY 2	-	\N	170 47 3 11 18 53
+P	23	10
+C	sum	bigint	?column?	integer
+r	0	11
+r	0	12
+r	0	46350
+r	0	8
+Q	SELECT sum('1'::smallint), (int42mi(3, '0'::smallint) # '2'::smallint::integer) FROM g3 GROUP BY 2	-	\N	47 102 17 128
+C	sum	bigint	?column?	integer
+r	8	1
+G	abs(mod({int2}, 100::smallint))
+Q	SELECT sum(DISTINCT CASE CASE WHEN 'f' THEN g3."select" ELSE g3.b END WHEN coalesce(g3."select", g3.b) THEN abs(mod('1', 100::smallint)) WHEN coalesce(g3.id, 1) THEN CASE WHEN 'f' THEN $1 WHEN true THEN '-1'::smallint END ELSE '1'::smallint END), g3.a FROM g3 GROUP BY g3.a	-	\N	19 42 1 207 47 31
+P	21	-1
+C	sum	bigint	a	integer
+r	1	0
+r	1	1
+r	1	3
+r	1	7
+G	int42eq(int4, int2)
+Q	SELECT sum('2'::smallint), count(*) FROM g3 WHERE int42eq(g3."select", CAST('2' AS smallint))	-	\N	47 208
+C	sum	bigint	count	bigint
+r	6	3
+Q	SELECT sum(CASE WHEN $1 THEN $2::smallint WHEN ($3 IS NULL) THEN CASE g3."select" WHEN g3.a THEN '-1'::smallint WHEN g3."select" THEN '0'::smallint ELSE CAST('2' AS smallint) END END) FROM g3	-	\N	58 42 1 47 175
+P	16	t	20	-1	21	-1
+C	sum	bigint
+r	-8
+Q	SELECT g3.b, sum('0'::smallint), count(*), sum(((+ $1) - coalesce($2, '0'::smallint, '182'::smallint))) FROM g3 GROUP BY g3.b	-	\N	40 47 101 176
+P	21	32767	21	\N
+C	b	integer	sum	bigint	count	bigint	sum	bigint
+r	\N	0	1	32767
+r	-1	0	1	32767
+r	-2147483647	0	1	32767
+r	2147483646	0	1	32767
+r	2147483647	0	3	98301
+r	3	0	1	32767
+Q	SELECT sum(coalesce(('0'::smallint * '2'::smallint), (- $1), CASE g3.a WHEN g3.b THEN '-1'::smallint WHEN $2 THEN '0'::smallint ELSE $3 END)) FROM g3	-	\N	170 1 47 101 71
+P	21	-1	23	7	21	2
+C	sum	bigint
+r	0
+Q	SELECT sum('1'::smallint), ('2'::smallint IS DISTINCT FROM '-1'::smallint)::integer FROM g3 GROUP BY 2	-	\N	181 47 85
+C	sum	bigint	int4	integer
+r	8	1
+Q	SELECT g3.b, sum(coalesce(CASE true WHEN $1 THEN CAST('1' AS smallint) WHEN false THEN '-1'::smallint ELSE '0'::smallint END, NULL::smallint)), count(*), sum(coalesce((+ $2), (- '2'::smallint))) FROM g3 GROUP BY g3.b	-	\N	40 170 1 47 31
+P	16	f	21	0
+C	b	integer	sum	bigint	count	bigint	sum	bigint
+r	\N	0	1	0
+r	-1	0	1	0
+r	-2147483647	0	1	0
+r	2147483646	0	1	0
+r	2147483647	0	3	0
+r	3	0	1	0
+Q	SELECT sum(CASE (10 > '1'::smallint) WHEN (g3.f IS NULL) THEN ('2'::smallint << g3."select") WHEN ($1 = CAST('0' AS bigint)) THEN CASE NULL::bigint WHEN CAST('0' AS bigint) THEN '1'::smallint WHEN CAST('-1' AS bigint) THEN $2 ELSE '1'::smallint END ELSE coalesce('1'::smallint, '-32768'::smallint) END), count(*) FROM g3 WHERE $3	-	\N	58 1 47 31 177 105 83
+P	21	0	21	32767	16	f
+C	sum	bigint	count	bigint
+r	\N	0
+Q	SELECT sum((- int2div(NULL::smallint, CAST('1' AS smallint)))) FROM g3	-	\N	170 47 204
+C	sum	bigint
+r	\N
+G	int2 >= int2
+Q	SELECT g3.b, sum(CASE (g3.b < g3.b) WHEN (false IS DISTINCT FROM false) THEN CASE $1 WHEN NULL THEN '32767' WHEN '2'::bigint THEN '-1'::smallint ELSE CAST(NULL AS smallint) END WHEN ('0' >= '2'::smallint) THEN CASE WHEN 'f' THEN '1'::smallint ELSE $2 END ELSE ($3 % $4) END), count(*), sum($5) FROM g3 GROUP BY g3.b	-	\N	181 19 1 47 190 209 113
+P	20	-1	21	1	21	\N	21	-1	21	-1
+C	b	integer	sum	bigint	count	bigint	sum	bigint
+r	\N	\N	1	-1
+r	-1	\N	1	-1
+r	-2147483647	\N	1	-1
+r	2147483646	\N	1	-1
+r	2147483647	\N	3	-3
+r	3	\N	1	-1
+Q	SELECT g3.b, sum(abs(nullif($1, $2))), count(*), sum(CASE WHEN CAST('f' AS boolean) THEN g3.a ELSE g3.a END::smallint) FROM g3 GROUP BY g3.b	-	\N	19 201 47 192 14
+P	21	0	21	-1
+C	b	integer	sum	bigint	count	bigint	sum	bigint
+r	\N	0	1	0
+r	-1	0	1	7
+r	-2147483647	0	1	3
+r	2147483646	0	1	0
+r	2147483647	0	3	11
+r	3	0	1	3
+Q	SELECT sum(($1 + coalesce(CAST('-1' AS smallint), '1'::smallint))), count(*) FROM g3 WHERE $2	-	\N	47 31 33
+P	21	-1	16	f
+C	sum	bigint	count	bigint
+r	\N	0
+G	int24gt(int2, int4)
+G	int8 < int4
+Q	SELECT g3.a, count(*) + 1, sum(g3.b) * 2 - count(CASE '0'::smallint WHEN $1 THEN g3."select" WHEN $2 THEN g3."select" ELSE g3.a END::text) FROM g3 GROUP BY g3.a HAVING sum(CASE WHEN int24gt(NULL::smallint, g3.a) THEN ($3 + g3.id) ELSE coalesce(g3.id, $4) END) + count(*) > 1 - count((('3037000500'::bigint - '1'::smallint) < CASE true WHEN false THEN $5 WHEN $6 THEN g3.b ELSE g3."select" END))	-	\N	19 1 8 31 3 210 161 145 211
+P	21	0	21	-1	21	2	23	0	23	3	16	t
+C	a	integer	?column?	bigint	?column?	bigint
+r	0	3	4294967290
+r	1	2	4294967293
+r	3	4	3
+r	7	3	4294967290
+G	int48gt(int4, int8)
+Q	SELECT g3.a, count(*) + 1, sum(lcm(mod(int4abs(g3.id), 7), gcd((g3.b | g3.b), 12))) * 2 - count(CASE WHEN false THEN g3.a::text WHEN int48gt($1, $2) THEN g3.b::text END) FROM g3 GROUP BY g3.a HAVING sum(nullif(gcd(g3."select", g3.b), nullif(3, 3))) + count(*) > 1 - count((CASE CAST('-1' AS integer) WHEN g3.b THEN $3 WHEN g3.id THEN '-1' ELSE CAST(NULL AS bigint) END IS NOT NULL))	-	\N	39 42 1 8 88 53 212 161 119 79 14
+P	23	7	20	1	20	0
+C	a	integer	?column?	bigint	?column?	bigint
+r	0	3	11
+r	1	2	1
+r	3	4	35
+r	7	3	12
+G	int4 <= int2
+G	int8 < int8
+G	varchar::character varying
+Q	SELECT g3.a, count(*) + 1, sum(g3."select") * 2 - count('42'::character varying::character varying::text) FROM g3 GROUP BY g3.a HAVING sum(g3.b) + count(*) > 1 - count((('1'::bigint < '-1'::bigint) >= (g3.id <= CAST('2' AS smallint))))	-	\N	8 117 213 214 215 169
+C	a	integer	?column?	bigint	?column?	bigint
+r	0	3	8
+r	1	2	3
+r	3	4	92681
+r	7	3	185362
+Q	SELECT g3.a, count(*) + 1, sum(int24div(mod(CAST(NULL AS smallint), '32767'::smallint), nullif(g3.b, 7))) * 2 - count('42'::text) FROM g3 GROUP BY g3.a HAVING sum(nullif(int4abs(g3.b), (g3.a / $1))) + count(*) > 1 - count(true)	-	\N	8 96 95 119 98 14 169
+P	21	1
+C	a	integer	?column?	bigint	?column?	bigint
+r	0	3	\N
+r	1	2	\N
+r	3	4	\N
+r	7	3	\N
+G	int4 <> int8
+Q	SELECT g3.a, count(*) + 1, sum((coalesce('1', '2'::smallint) * ($1 - g3.a))) * 2 - count(CASE WHEN 't' THEN '1'::character varying ELSE g3.f END::text) FROM g3 GROUP BY g3.a HAVING sum(abs(coalesce(g3.id, g3.b))) + count(*) > 1 - count((('-1'::bigint IS NULL) OR (g3.a <> $2)))	-	\N	58 80 19 86 8 31 112 89 216 169
+P	23	-1	20	-1
+C	a	integer	?column?	bigint	?column?	bigint
+r	0	3	-6
+r	1	2	-5
+r	3	4	-27
+r	7	3	-34
+G	int84ne(int8, int4)
+Q	SELECT g3.a, count(*) + 1, sum(coalesce((g3.b & g3.id), CASE g3.a WHEN g3.id THEN g3.id WHEN g3."select" THEN g3.a ELSE 0 END, (g3.a * '1'::smallint))) * 2 - count($1) FROM g3 GROUP BY g3.a HAVING sum(g3.b) + count(*) > 1 - count(int84ne(('-1'::bigint - $2), (g3."select" / g3.id)))	-	\N	1 8 101 110 50 81 145 217
+P	25	1	21	-1
+C	a	integer	?column?	bigint	?column?	bigint
+r	0	3	2
+r	1	2	1
+r	3	4	13
+r	7	3	26
+G	int8 >= int8
+G	lcm(int4, int4)
+Q	SELECT g3.a, count(*) + 1, sum(lcm((@ 3), g3.a)) * 2 - count(CASE WHEN ($1 >= $2) THEN CASE WHEN $3 THEN g3."Mixed Case" ELSE g3.s END ELSE g3."Mixed Case" END) FROM g3 GROUP BY g3.a HAVING sum(CASE WHEN 'f' THEN (g3.a + '2'::smallint) ELSE CASE WHEN 't' THEN 3 ELSE g3."select" END END) + count(*) > 1 - count(true)	-	\N	15 19 8 36 218 219
+P	20	2	20	-1	16	t
+C	a	integer	?column?	bigint	?column?	bigint
+r	0	3	-1
+r	1	2	5
+r	3	4	15
+r	7	3	82
+G	boollt(bool, bool)
+G	int8 <> int4
+Q	SELECT g3.a, count(*) + 1, sum($1) * 2 - count(g3."Mixed Case") FROM g3 GROUP BY g3.a HAVING sum(lcm(mod('1', 7), gcd(CASE g3."select" WHEN g3."select" THEN 7 WHEN g3."select" THEN g3."select" ELSE g3."select" END, 12))) + count(*) > 1 - count(boollt(($2 = 2), ($3 <> g3.b)))	-	\N	1 8 220 202 221 79
+P	23	-2147483647	23	0	20	-1
+C	a	integer	?column?	bigint	?column?	bigint
+r	0	3	-8589934589
+r	1	2	-4294967295
+r	3	4	-12884901885
+r	7	3	-8589934590
+G	int4or(int4, int4)
+Q	SELECT g3.a, count(*) + 1, sum(nullif(int4(true), (g3.a # g3."select"))) * 2 - count(CASE WHEN false THEN g3.s WHEN false THEN '0' END::text) FROM g3 GROUP BY g3.a HAVING sum(CASE WHEN ($1 IS NOT NULL) THEN int4or(g3."select", $2) ELSE (2 * $3) END) + count(*) > 1 - count(false)	-	\N	39 19 42 8 17 50 124 222 14 139
+P	21	1	23	1	21	1
+C	a	integer	?column?	bigint	?column?	bigint
+r	0	3	4
+r	1	2	2
+r	3	4	4
+r	7	3	4
+Q	SELECT g3.a, count(*) + 1, sum(10) * 2 - count(coalesce(g3.s, g3."select"::text)) FROM g3 GROUP BY g3.a HAVING sum((0 | 46341)) + count(*) > 1 - count((CASE g3.id WHEN g3.id THEN g3.a WHEN 3 THEN $1 ELSE g3."select" END < '1'::smallint))	-	\N	1 8 31 195 53 161
+P	23	3
+C	a	integer	?column?	bigint	?column?	bigint
+r	0	3	38
+r	1	2	19
+r	3	4	57
+r	7	3	38
+Q	SELECT g3.a, count(*) + 1, sum(CASE CASE WHEN false THEN '-1'::smallint ELSE '181'::smallint END WHEN coalesce('181', '-1'::smallint) THEN (g3.id * CAST('-1' AS smallint)) WHEN int2um('0'::smallint) THEN coalesce(g3.id, $1) ELSE CASE WHEN true THEN g3.id WHEN true THEN g3.id END END) * 2 - count(g3."Mixed Case") FROM g3 GROUP BY g3.a HAVING sum((CASE WHEN false THEN '0'::smallint ELSE '0'::smallint END + (@ g3.a))) + count(*) > 1 - count((($2 AND NULL::boolean AND false) AND ('2'::smallint IS NOT NULL) AND $3))	-	\N	39 194 15 19 42 1 8 31 3 205 50
+P	23	1	16	t	16	t
+C	a	integer	?column?	bigint	?column?	bigint
+r	0	3	-11
+r	1	2	-3
+r	3	4	-35
+r	7	3	-30
+G	int2ge(int2, int2)
+Q	SELECT g3.a, count(*) + 1, sum(CASE WHEN true THEN (g3."select" # g3."select") ELSE g3.id END) * 2 - count($1) FROM g3 GROUP BY g3.a HAVING sum(coalesce(CASE true WHEN true THEN $2 WHEN false THEN CAST('2' AS integer) ELSE '3' END, int4not(g3."select"))) + count(*) > 1 - count(int2ge((+ '1'::smallint), CASE CAST('2' AS bigint) WHEN '9223372036854775807'::bigint THEN '181'::smallint WHEN '0'::bigint THEN '1' ELSE '2'::smallint END))	-	\N	40 19 1 8 31 223 17 78
+P	25	\N	23	1
+C	a	integer	?column?	bigint	?column?	bigint
+r	0	3	0
+r	1	2	0
+r	3	4	0
+r	7	3	0
+G	int4 >= int8
+G	int82div(int8, int2)
+Q	SELECT g3.a, count(*) + 1, sum(int82div('0'::bigint, $1)::integer) * 2 - count(CASE $2 WHEN (g3."select" >= CAST('1' AS bigint)) THEN coalesce(g3.s, g3."Mixed Case") WHEN (CAST('2' AS bigint) < '0'::smallint) THEN '2'::smallint::text ELSE $3 END) FROM g3 GROUP BY g3.a HAVING sum((CASE false WHEN true THEN g3.b WHEN NULL::boolean THEN g3.a ELSE g3."select" END >> (g3."select" * CAST('2' AS smallint)))) + count(*) > 1 - count((nullif(1, g3.id) NOT BETWEEN CASE WHEN true THEN '1' WHEN true THEN g3.a END AND CASE g3.id WHEN g3."select" THEN 0 WHEN 2147483646 THEN 1 ELSE g3.b END))	-	\N	134 42 1 8 31 157 50 224 87 188 225 97 14
+P	21	-1	16	t	25	-7
+C	a	integer	?column?	bigint	?column?	bigint
+r	0	3	-2
+r	3	4	-3
+r	7	3	-2
+Q	SELECT g3.a, count(*) + 1, sum(coalesce((g3.a + NULL::smallint), g3."select", CASE NULL::smallint WHEN '32767'::smallint THEN g3.a WHEN '-1'::smallint THEN g3.id ELSE g3.id END)) * 2 - count(CASE WHEN ($1 IS NOT DISTINCT FROM '0'::bigint) THEN g3.s WHEN $2 THEN CASE g3.id WHEN g3."select" THEN g3.s WHEN g3."select" THEN ' 3 '::text ELSE g3.s END END) FROM g3 GROUP BY g3.a HAVING sum(((- 0) + '2'::smallint)) + count(*) > 1 - count(true)	-	\N	90 7 42 1 8 101 36
+P	20	2	16	f
+C	a	integer	?column?	bigint	?column?	bigint
+r	0	3	10
+r	1	2	4
+r	3	4	92684
+r	7	3	185364
+G	int42div(int4, int2)
+Q	SELECT g3.a, count(*) + 1, sum(coalesce(g3.a, (~ g3.b), CASE NULL::bigint WHEN $1 THEN g3."select" WHEN '-1'::bigint THEN g3.id ELSE g3.b END)) * 2 - count(g3."Mixed Case") FROM g3 GROUP BY g3.a HAVING sum(int42div(int4xor(g3.b, g3.id), $2)) + count(*) > 1 - count(true)	-	\N	1 8 101 226 162 57
+P	20	3037000500	21	-1
+C	a	integer	?column?	bigint	?column?	bigint
+r	3	4	15
+Q	SELECT g3.a, count(*) + 1, sum(nullif((g3.id * $1), g3.a)) * 2 - count(CASE WHEN false THEN g3.s ELSE g3.s END::text) FROM g3 GROUP BY g3.a HAVING sum((- (~ g3.a))) + count(*) > 1 - count(true)	-	\N	7 19 8 50 14 139 57
+P	21	-32768
+C	a	integer	?column?	bigint	?column?	bigint
+r	0	3	-327682
+r	1	2	-65537
+r	3	4	-1048578
+r	7	3	-917506
+G	({bool} AND {bool})
+Q	SELECT g3.a, count(*) + 1, sum(int4div((g3.a & g3.id), g3."select")) * 2 - count(g3."Mixed Case") FROM g3 GROUP BY g3.a HAVING sum(CASE WHEN ($1 AND true) THEN (g3.a / $2) ELSE g3.b END) + count(*) > 1 - count(CAST('f' AS boolean))	-	\N	227 19 8 110 81 108
+P	16	f	23	7
+C	a	integer	?column?	bigint	?column?	bigint
+r	0	3	-1
+r	1	2	-1
+r	3	4	-9
+r	7	3	-2
+G	int4 = int2
+Q	SELECT g3.a, count(*) + 1, sum(CASE (g3.id = '1') WHEN (false = $1) THEN g3.a WHEN 'f' THEN (3 * '1'::smallint) ELSE (3 << CAST('-1' AS integer)) END) * 2 - count($2) FROM g3 GROUP BY g3.a HAVING sum((($3 * CAST('-1' AS smallint)) | int24mul('181'::smallint, g3.id))) + count(*) > 1 - count($4)	-	\N	1 8 180 133 50 106 228 53
+P	16	t	25	NULL	23	2	16	t
+C	a	integer	?column?	bigint	?column?	bigint
+r	3	4	15
+Q	SELECT g3.a, count(*) + 1, sum(int4not(g3.b)) * 2 - count(CASE WHEN CASE $1 WHEN $2 THEN CAST('f' AS boolean) WHEN '1'::bigint THEN 'f' ELSE true END THEN g3.b::text ELSE '1'::smallint::text END) FROM g3 GROUP BY g3.a HAVING sum((CASE WHEN NULL::boolean THEN NULL::integer ELSE 7 END + g3.id::integer)) + count(*) > 1 - count((int2mul($3, '181') IN (CASE $4 WHEN $5 THEN CAST('0' AS smallint) WHEN $6 THEN '-32768'::smallint ELSE '-1'::smallint END)))	-	\N	154 19 1 8 157 49 18 84 161 78
+P	20	2	20	0	21	181	20	0	20	0	20	1
+C	a	integer	?column?	bigint	?column?	bigint
+r	0	3	-4294967295
+r	1	2	-4294967297
+r	3	4	-15
+r	7	3	-4294967298
+G	int28div(int2, int8)
+G	int48div(int4, int8)
+G	int48le(int4, int8)
+G	no FROM
+Q	SELECT nullif((0 | 2), nullif($1, $2)) AS a0, ((@ "Mixed Case0") * int42div(2, "Mixed Case0")), CASE WHEN (NULL IS NULL) THEN CASE '-1'::bigint WHEN '1' THEN (-1) WHEN '9223372036854775807'::bigint THEN $3 ELSE 0 END ELSE coalesce($4, $5) END AS "Mixed Case2" FROM (SELECT nullif($6, '1'::smallint) AS "Mixed Case0" WHERE (int48div($7, $8) <= CASE $9 WHEN $10 THEN '1'::smallint WHEN CAST('t' AS boolean) THEN '1'::smallint ELSE '-1'::smallint END) OFFSET 3) v WHERE int48le(int4(nullif('0'::smallint, NULL::smallint)), int28div('-1'::smallint::smallint, int82div('2'::bigint, "Mixed Case0")))	o	\N	58 75 19 1 20 160 25 31 112 229 144 53 126 226 230 231 163 225 232 14
+P	23	7	23	2	23	\N	23	10	23	-1	21	2	23	\N	20	0	16	f	16	t
+C	a0	integer	?column?	integer	Mixed Case2	integer
+Q	SELECT min(CASE (true IS DISTINCT FROM false) WHEN (g3.a <= '1'::smallint) THEN CASE '1'::bigint WHEN '1'::bigint THEN g3.s WHEN $1 THEN NULL ELSE g3.s END WHEN false THEN CASE CAST('1' AS bigint) WHEN '2'::bigint THEN '42'::text WHEN '2'::bigint THEN g3."Mixed Case" ELSE g3.s END ELSE g3.s::text END) FROM g3	-	\N	181 1 137 213 139
+P	20	\N
+C	min	text
+r	 3 
+Q	VALUES ('-1'), ('1'::bigint)	o	\N	140
+C	column1	bigint
+r	-1
+r	1
+Q	SELECT sum(CASE WHEN (false AND $1) THEN '-1' ELSE g3.a::smallint END) FROM g3	-	\N	227 19 47 192
+P	16	f
+C	sum	bigint
+r	24
+Q	SELECT (id * '2'), s AS a1 FROM g0 WHERE true LIMIT 3 OFFSET $1	o	\N	21 44 160 25 50
+P	23	2
+C	?column?	integer	a1	text
+Q	SELECT 'x'::character varying::character varying, CASE WHEN $1 THEN j1.b ELSE j2.id END AS id1 FROM g0 AS j1 LEFT JOIN g0 AS j2 ON true AND CASE WHEN false THEN j1.b ELSE j1.a END = j2.a	-	\N	19 21 59 24 27 215
+P	16	t
+C	varchar	character varying	id1	integer
+G	int4::boolean
+Q	SELECT int4abs(int4pl(b, id)) AS id0, ('182'::smallint IS NOT DISTINCT FROM ($1 # $2)), CASE (@ '1'::smallint) WHEN abs(mod('-1'::smallint, 100::smallint)) THEN CASE NULL::boolean WHEN CAST('t' AS boolean) THEN b WHEN false THEN id ELSE a END WHEN '181'::smallint THEN int4(f) ELSE coalesce(b, $3) END, ((id IS NOT NULL) OR a::boolean) FROM g1	o	\N	90 39 80 75 1 21 207 31 70 125 233 119 62
+P	21	\N	21	0	23	0
+C	id0	integer	?column?	boolean	coalesce	integer	?column?	boolean
+r	2147483647	f	3	t
+r	2147483645	f	3	t
+r	\N	f	-1	t
+r	6	f	-1	t
+r	7	f	7	t
+Q	SELECT CASE $1 WHEN '-1'::bigint THEN ' 3 '::text WHEN $2 THEN g2.s ELSE g2.s END AS id0, g2.s::character varying FROM g2 WHERE (('1'::smallint - g2.b) NOT BETWEEN CASE $3 WHEN '-1'::bigint THEN g2.id WHEN $4 THEN a ELSE 3 END AND lcm(mod(a, 7), gcd($5, 12)))	o	\N	134 1 21 25 94 79 64
+P	20	2	20	2	20	0	20	2	23	0
+E	22003	integer out of range
+G	wrong: ambiguous column
+Q	SELECT x FROM (SELECT 1 AS x, 2 AS x) v	-	\N	234
+E	42702	column reference "x" is ambiguous
+Q	SELECT ((+ 0) IS NULL) AS "Mixed Case0", CAST(NULL AS boolean), (('1'::bigint = $1) IS NOT TRUE), CASE (NOT $2) WHEN ($3 BETWEEN 0 AND $4) THEN ('2' / '-1'::smallint) WHEN $5 THEN ('2'::smallint % '-1'::smallint) ELSE NULL::smallint END WHERE $6	o	\N	148 153 58 178 82 1 25 190 68 130 232
+P	21	2	16	t	23	1	23	10	16	t	16	t
+C	Mixed Case0	boolean	bool	boolean	?column?	boolean	case	smallint
+r	f	\N	t	\N
+Q	SELECT g1.b::text FROM g1	o	\N	21 161
+C	b	text
+r	-2147483648
+r	-2147483647
+r	\N
+r	2
+r	2
+G	int8 - int8
+Q	SELECT '1'::text AS id0, NULL::integer, (lcm((-1), NULL::integer) * ('1'::bigint - '0'::bigint)) AS a2 WHERE (false AND NULL::boolean AND $1) OFFSET 4	o	\N	194 160 25 167 235 219 232
+P	16	t
+C	id0	text	int4	integer	a2	bigint
+G	LIMIT in a subquery
+G	int4shr(int4, int4)
+Q	SELECT n FROM (SELECT CASE CASE WHEN false THEN CAST('0' AS integer) WHEN $1 THEN (-1) END WHEN int24mul(CAST('-1' AS smallint), g3."select") THEN int4shr(g3.b, g3.id) WHEN g3."Mixed Case"::integer THEN int4abs(g3.a) ELSE nullif($2, $3) END AS n FROM g3 LIMIT 4) v OFFSET 1 LIMIT ALL	-	\N	42 1 236 133 119 237 14 91
+P	16	f	23	\N	23	7
+M	as written
+C	n	integer
+r	\N
+r	\N
+r	\N
+F	SELECT n FROM (SELECT CASE CASE WHEN $1 THEN CAST($2 AS integer) WHEN $3 THEN $4 END WHEN int24mul(CAST($5 AS smallint), g3."select") THEN int4shr(g3.b, g3.id) WHEN g3."Mixed Case"::integer THEN int4abs(g3.a) ELSE nullif($6, $7) END AS n FROM g3 LIMIT 4) v OFFSET 1 LIMIT ALL
+P	16	f	23	0	16	f	23	-1	21	-1	23	\N	23	7
+E	22P02	invalid input syntax for type integer: "0x"
+Q	SELECT 'f' AS x0, nullif(q.id, b) AS a1, CASE WHEN $1 THEN '0'::smallint ELSE '0'::smallint END, ($2 IN ($3)) FROM g2 AS q OFFSET (-1)	o	\N	154 19 21 160 14
+P	16	t	20	2	20	-1
+E	2201X	OFFSET must not be negative
+Q	SELECT int42pl('2', $1) AS id0 FROM g2 AS j1 LEFT JOIN g1 AS j2 ON $2 AND j2.b = j1.id AND j1.id = j2.a	-	\N	21 59 24 27 203
+P	21	0	16	f
+C	id0	integer
+r	2
+r	2
+r	2
+r	2
+r	2
+r	2
+r	2
+r	2
+G	- int8
+G	int2 <> int4
+G	int8 > int4
+Q	SELECT b AS id0, ($1 <= $2), ('2'::bigint > b), g3."select" FROM g3 WHERE CASE (~ $3) WHEN (- $4) THEN ($5 <> b) WHEN CASE $6 WHEN '0'::bigint THEN '2'::bigint WHEN $7 THEN '1'::bigint ELSE $8 END THEN (CAST('3037000500' AS bigint) IS NOT NULL) ELSE ('0'::smallint NOT BETWEEN NULL::smallint AND '1'::smallint) END LIMIT '-1'	o	\N	39 134 238 1 21 44 25 239 163 240 186
+P	20	2	21	\N	20	1	20	1	21	2	20	-1	20	0	20	1
+E	2201W	LIMIT must not be negative
+Q	SELECT CASE true WHEN CAST('f' AS boolean) THEN $1 WHEN false THEN g1.b ELSE 2 END AS y0, CASE a WHEN g1.id THEN CAST('é' AS text) WHEN g1.id THEN g1."select" ELSE ' 3 '::text END AS x1, CASE $2 WHEN false THEN h WHEN true THEN h ELSE h END AS y2, int82le(f, CAST('-1' AS smallint)) AS "Mixed Case3" FROM g1	o	\N	1 21 173
+P	23	2	16	f
+C	y0	integer	x1	text	y2	character varying	Mixed Case3	boolean
+r	2	 3 	1	f
+r	2	 3 	1	f
+r	2	 3 	x	t
+r	2	 3 	x	t
+r	2	 3 	x	t
+G	int82ne(int8, int2)
+Q	SELECT CASE NULL::integer WHEN '1' THEN 't' WHEN 0 THEN 'f' ELSE true END FROM (SELECT column1::text::character varying::text AS "Mixed Case0" FROM (VALUES (($1 - $2), int82ne('2'::bigint, '0'::smallint))) v) v	o	\N	1 20 140 94 161 241 64 169
+P	21	-1	23	1
+C	case	boolean
+r	t
+G	wrong: unknown schema
+Q	SELECT 1, nosuch.g2.a FROM g2	o	\N	21 242
+E	42P01	invalid reference to FROM-clause entry for table "g2"
+Q	SELECT j1.f, j1."select" FROM g1 AS j1 LEFT JOIN g0 AS j2 ON j1.a = j2.id WHERE (abs(gcd(j1.f, mod(j1.f, 1000))) < ($1 - j1.f))	-	\N	21 59 45 25 27 28 235 214
+P	20	-1
+C	f	bigint	select	text
+r	-9223372036854775808	\N
+r	-9223372036854775808	a\nb
+G	DISTINCT
+Q	SELECT (CAST(NULL AS smallint) IS NULL), '1'::character varying::text, avg('2') FROM g3 AS j1 LEFT JOIN (SELECT DISTINCT (id * NULL::smallint) AS x0, coalesce(coalesce(g3.s, $1), f::text) AS id1 FROM g3 WHERE true) j2 ON 't' AND j1."select" = j2.x0 GROUP BY 1, 2	-	\N	58 243 20 21 59 24 25 27 29 31 32 50 169
+P	25	é
+E	42725	function avg(unknown) is not unique
+G	int8 * int4
+Q	SELECT coalesce((- '-1'::bigint), ('-1'::bigint * column1))::text AS x0, CASE WHEN $1 THEN column1::text ELSE CASE $2 WHEN 't' THEN column2 WHEN true THEN column2 ELSE column2 END::text END, column1 FROM (VALUES ((-1), '42'::character varying, $3), (2, 'x'::character varying, '2'::bigint) LIMIT (coalesce(3, (-1), 7) # CASE WHEN CAST('f' AS boolean) THEN CAST(NULL AS integer) ELSE (-1) END)) v WHERE false	o	\N	238 19 1 20 44 140 25 31 101 17 161 244 164 169
+P	16	f	16	t	20	-1
+C	x0	text	column2	text	column1	integer
+G	wrong: a table behind its alias
+Q	SELECT g1.a FROM g1 AS q	-	\N	245
+E	42P01	invalid reference to FROM-clause entry for table "g1"
+G	aggregate min(bigint)
+Q	SELECT g3.b, min(CAST('1' AS bigint)), count(*), min('1'::bigint) FROM g3 GROUP BY g3.b	-	\N	246
+C	b	integer	min	bigint	count	bigint	min	bigint
+r	\N	1	1	1
+r	-1	1	1	1
+r	-2147483647	1	1	1
+r	2147483646	1	1	1
+r	2147483647	1	3	1
+r	3	1	1	1
+Q	VALUES ($1::text, CASE NULL::smallint WHEN '-1'::smallint THEN $2 WHEN '-1'::smallint THEN $3 ELSE '42'::text END), ($4::text, $5::text)	o	\N	1 140 161 169
+P	1043	42	25	42	25	1	23	-2147483648	1043	x
+C	column1	text	column2	text
+r	42	42
+r	-2147483648	x
+Q	SELECT avg((CASE false WHEN $1 THEN $2 WHEN true THEN '2'::smallint ELSE '1' END >> (g3.a * g3.id))), (abs(mod('181', 100::smallint)) * CASE '-1' WHEN $3 THEN g3.id WHEN $4 THEN g3.id ELSE g3.id END) FROM g3 GROUP BY 2	-	\N	1 207 29 112 69 92
+P	16	t	21	\N	21	2	21	1
+E	42883	operator does not exist: text = smallint
+G	int8 / int2
+Q	SELECT min(DISTINCT CASE int48ge('2147483647', '0'::bigint) WHEN coalesce(false, $1) THEN CASE '3037000500'::bigint WHEN '0'::bigint THEN CAST('2' AS bigint) WHEN $2 THEN '1'::bigint ELSE CAST('-9223372036854775808' AS bigint) END WHEN (NOT false) THEN CASE true WHEN false THEN $3 WHEN false THEN '-2147483649'::bigint ELSE $4 END ELSE ('-1'::bigint / '-1'::smallint) END), g3.a FROM g3 GROUP BY g3.a	-	\N	148 1 246 31 168 247
+P	16	f	20	2	20	9223372036854775807	20	0
+C	min	bigint	a	integer
+r	0	0
+r	0	1
+r	0	3
+r	0	7
+G	int82eq(int8, int2)
+Q	SELECT CASE WHEN int82eq('-2147483649'::bigint, '2'::smallint) THEN CASE WHEN true THEN b WHEN CAST('t' AS boolean) THEN id END WHEN (a > '0'::smallint) THEN $1::integer END AS id0, (coalesce(2, 3, a) IS NOT DISTINCT FROM nullif((-1), id)) FROM g3 WHERE ($2 < a)	o	\N	90 42 21 25 101 83 84 211 248 14
+P	23	\N	20	0
+C	id0	integer	?column?	boolean
+r	\N	f
+r	\N	f
+r	\N	f
+r	\N	f
+r	\N	f
+r	\N	f
+G	int2 < int8
+Q	SELECT (- CASE $1 WHEN int2not($2) THEN int4and(a, 0) WHEN CASE NULL::integer WHEN g2.b THEN '1'::smallint WHEN g2.b THEN '1'::smallint ELSE '2'::smallint END THEN ($3 / 2) ELSE nullif(g2.b, g2.id) END) FROM g2 WHERE (($4 >> g2.b) < coalesce(NULL::bigint, '2'::bigint)) OFFSET 0	o	\N	7 1 21 160 25 31 9 249 69 11 120 14
+P	21	\N	21	2	21	0	21	\N
+C	?column?	integer
+G	int2 <> int8
+Q	SELECT j2.id0, max((CAST('2' AS integer) >> j2.id0)) FROM g1 AS j1 LEFT JOIN (SELECT 1 AS id0, ($1 = $2) AS x1 FROM g2 AS q WHERE ('32767'::smallint <> $3)) j2 ON j2.x1 AND j1.b = CASE WHEN j2.x1 THEN j2.id0 WHEN j2.x1 THEN j2.id0 END WHERE j2.x1 GROUP BY 1	-	\N	42 20 21 59 24 25 27 150 32 250 87 130
+P	20	-1	21	0	20	-1
+C	id0	integer	max	integer
+G	USING over joins
+Q	SELECT k, i0, i2, u1.k FROM (SELECT id AS i0, id::bigint AS k FROM g2) u0 FULL JOIN (SELECT id AS i1, b::bigint AS k FROM g1) u1 USING (k) FULL JOIN (SELECT id AS i2, b AS k FROM g1) u2 USING (k)	-	\N	251
+C	k	bigint	i0	integer	i2	integer	k	bigint
+r	\N	\N	\N	\N
+r	\N	\N	3	\N
+r	-2147483647	\N	2	-2147483647
+r	-2147483648	\N	1	-2147483648
+r	1	1	\N	\N
+r	2	2	4	2
+r	2	2	4	2
+r	2	2	5	2
+r	2	2	5	2
+r	3	3	\N	\N
+r	4	4	\N	\N
+r	5	5	\N	\N
+r	6	6	\N	\N
+r	7	7	\N	\N
+r	8	8	\N	\N
+Q	SELECT avg(DISTINCT CASE (g3.s IS NOT NULL) WHEN ($1 < $2) THEN lcm(mod(g3.a, 7), gcd(g3.b, 12)) WHEN (2 IS NULL) THEN (~ g3."select") ELSE CASE CAST('t' AS boolean) WHEN NULL::boolean THEN g3.a WHEN true THEN g3.a ELSE g3.a END END), g3.a FROM g3 GROUP BY g3.a	-	\N	39 58 1 141 249 79 57
+P	21	\N	20	3037000500
+C	avg	numeric	a	integer
+r	-23169.500000000000	3
+r	0.00000000000000000000	0
+r	1.00000000000000000000	1
+r	7.0000000000000000	7
+Q	SELECT '1'::smallint WHERE ('0'::bigint <= $1) OFFSET $2	o	\N	160 25 55 232
+P	23	1	23	4
+C	int2	smallint
+G	wrong: no cast
+Q	SELECT 1, CAST(true AS date) FROM g2	o	\N	21 252
+E	42846	cannot cast type boolean to date
+G	bool <> bool
+Q	SELECT (v.a1 <= x0) FROM (SELECT v.column3 AS x0, CASE WHEN NULL::boolean THEN $1 ELSE '2'::bigint END AS a1 FROM (VALUES ($2, CAST('f' AS boolean), 46341), (true, 't', (-1)), (CAST('t' AS boolean), false, 2), (false, NULL::boolean, 2) LIMIT 4) v) v WHERE (CAST('t' AS boolean) <> true)	o	\N	19 20 44 140 25 253 55
+P	20	0	16	t
+C	?column?	boolean
+G	aggregate avg(bigint)
+G	int8(int2)
+G	int8not(int8)
+Q	SELECT avg(CASE WHEN ($1 = false) THEN int8not('2'::bigint) ELSE int8abs(CAST(NULL AS bigint)) END), count(*) FROM g3 WHERE int48eq(int4(true), int8(CAST('2' AS smallint)))	-	\N	19 254 180 124 54 255 56 256
+P	16	f
+C	avg	numeric	count	bigint
+r	\N	0
+G	int8 <> int2
+G	int8 | int8
+Q	SELECT CASE j2.f WHEN CAST('-1' AS bigint) THEN j1."Mixed Case" WHEN '1'::bigint THEN '-7'::text ELSE CAST('1' AS text) END, (+ j2.a) AS id1, j1.f FROM g1 AS j1 LEFT JOIN g1 AS j2 ON j1.id = j2.id WHERE (CASE (j1.f IS NULL) WHEN (NULL::bigint = $1) THEN (j1.f | j1.f) WHEN ($2 IS NULL) THEN coalesce(j1.f, j1.f, j1.f) ELSE $3 END <> (~ int2(j1.id)))	-	\N	58 82 1 21 59 45 25 27 101 179 257 130 258 111
+P	21	2	23	-1	20	2
+C	case	text	id1	integer	f	bigint
+r	1	-1	-1
+r	1	-1	-9223372036854775808
+r	1	3	2
+r	1	3	9223372036854775807
+r	1	7	-9223372036854775808
+Q	SELECT s, ($1 + id) AS y1 FROM g2 AS q	o	\N	21 3
+P	21	181
+C	s	text	y1	integer
+r	 3 	182
+r	-7	183
+r	1	184
+r	-7	185
+r	 3 	186
+r	0	187
+r	1	188
+r	1	189
+Q	SELECT id, min(DISTINCT j2.a), bool_and(DISTINCT ('2'::bigint >= '0'::smallint)) FROM g3 AS j1 NATURAL RIGHT JOIN g3 AS j2 GROUP BY 1	-	\N	21 66 135 67 136 171 32 116
+C	id	integer	min	integer	bool_and	boolean
+r	1	1	t
+r	2	0	t
+r	3	0	t
+r	4	3	t
+r	5	3	t
+r	6	7	t
+r	7	3	t
+r	8	7	t
+G	bool::smallint
+Q	SELECT $1::smallint FROM g2	o	\N	21 259
+P	16	f
+E	42846	cannot cast type boolean to smallint
+Q	SELECT '1'::bigint FROM g2 AS q WHERE ($1 NOT BETWEEN $2 AND '1'::bigint)	o	\N	134 21 25
+P	20	2	20	0
+C	int8	bigint
+r	1
+r	1
+r	1
+r	1
+r	1
+r	1
+r	1
+r	1
+G	int4 > int4
+G	text::bigint
+Q	SELECT g3.b, min(CASE (7 > CAST('1' AS integer)) WHEN ('2'::bigint > g3.b) THEN g3.a WHEN (NOT NULL) THEN CASE '-1'::bigint WHEN $1 THEN g3.b WHEN '1'::bigint THEN g3.a ELSE g3.a END ELSE g3."select" END), count(*), min(CASE $2 WHEN g3.s::bigint THEN lcm(mod(g3.a, 7), gcd($3, 12)) WHEN int48div(g3."select", CAST(NULL AS bigint)) THEN int42mi(g3."select", '0') ELSE (- NULL::integer) END) FROM g3 GROUP BY g3.b	-	\N	148 7 1 171 260 128 230 240 79 261
+P	20	1	20	-1	23	3
+C	b	integer	min	integer	count	bigint	min	integer
+r	\N	2	1	\N
+r	-1	7	1	\N
+r	-2147483647	3	1	\N
+r	2147483646	3	1	\N
+r	2147483647	-1	3	\N
+r	3	46341	1	\N
+G	GROUP BY without an aggregate
+Q	SELECT CASE WHEN (g3.f IS NOT NULL) THEN CASE WHEN CAST('t' AS boolean) THEN g3.s ELSE '1'::text END ELSE '0'::smallint::text END FROM g3 WHERE ((false IN (false)) IS NULL) GROUP BY 1	-	\N	154 39 58 19 262 157
+C	case	text
+G	aggregates over USING over joins
+Q	SELECT count(k), count(DISTINCT k), sum(k), avg(DISTINCT k), min(k), max(i1) FROM (SELECT id AS i0, id::bigint AS k FROM g1) u0 FULL JOIN (SELECT id AS i1, a AS k FROM g2) u1 USING (k) JOIN (SELECT id AS i2, id AS k FROM g2) u2 USING (k)	-	\N	263
+C	count	bigint	count	bigint	sum	numeric	avg	numeric	min	bigint	max	integer
+r	7	6	29	3.6666666666666667	1	8
+Q	SELECT (- 2147483646) AS id0 FROM (SELECT CASE 'f' WHEN false THEN "Mixed Case" WHEN true THEN "Mixed Case" ELSE g1.s END AS id0, CASE g1.id WHEN b THEN NULL::text WHEN g1.id THEN "Mixed Case" ELSE g1."select" END AS "Mixed Case1" FROM g1 WHERE ('1'::bigint > 7) LIMIT 2) v WHERE ('f' OR true) LIMIT 1	o	\N	80 7 1 20 21 44 25 240
+E	42883	operator does not exist: text = boolean
+Q	SELECT lcm(mod(int4('1'), 7), gcd(abs(id), 12)) AS x0 FROM g1 WHERE true LIMIT 4	o	\N	21 44 25 86 126 79
+C	x0	integer
+r	1
+r	2
+r	3
+r	4
+Q	SELECT j1.b, avg(DISTINCT CASE WHEN $1 THEN j1.id ELSE j2.b END), sum(DISTINCT CASE WHEN 't' THEN NULL ELSE NULL::smallint END) FROM g3 AS j1 JOIN g3 AS j2 ON (false IS NULL) AND j1.b = j2.id GROUP BY 1	-	\N	58 19 21 43 24 27 141 47 32
+P	16	\N
+C	b	integer	avg	numeric	sum	bigint
+Q	VALUES (($1 > '1'::smallint), ('1'::character varying IS NOT NULL)) LIMIT 2 OFFSET 2	o	\N	39 44 160 140 184
+P	21	2
+C	column1	boolean	column2	boolean
+G	USING
+Q	SELECT NULL::smallint AS "Mixed Case0" FROM g0 AS j1 RIGHT JOIN g2 AS j2 USING (b)	-	\N	21 135 264
+C	Mixed Case0	smallint
+r	\N
+r	\N
+r	\N
+r	\N
+r	\N
+r	\N
+r	\N
+r	\N
+Q	SELECT DISTINCT CAST('1' AS bigint)::integer AS id0 FROM g0	-	\N	243 21 97
+M	ORDER BY
+C	id0	integer
+G	int8 = int4
+Q	SELECT $1 FROM (VALUES (' 3 '::text), (''::character varying::character varying::text), ($2::text)) v WHERE ('2147483648'::bigint = '0') LIMIT 2	o	\N	20 44 140 25 265 164 215 169
+P	23	-2147483647	20	9223372036854775807
+C	?column?	integer
+G	a value read twice
+G	int8 + int8
+G	int82pl(int8, int2)
+Q	SELECT v.x, v.x, v.x IS NULL FROM (SELECT (+ CAST('1' AS integer)) AS x FROM g1 WHERE ((g1.f + g1.f) IS NOT DISTINCT FROM int82pl(g1.f, $1))) v	-	\N	90 82 266 267 268
+P	21	1
+E	22003	bigint out of range
+G	FETCH FIRST
+Q	SELECT coalesce(s, s)::integer AS id0 FROM g0 FETCH FIRST 2 ROWS ONLY	o	\N	269 21 31 91
+C	id0	integer
+G	int4 <= int4
+G	int8 * int8
+G	lcm(int8, int8)
+Q	SELECT $1 AS a0, $2 AS y1, (int24div('0'::smallint, 2) <= (1 # j2.b)) FROM g2 AS j1 LEFT JOIN g0 AS j2 ON coalesce(10, j1.a, (-1)) = j2.id WHERE ((('-1'::bigint * '2'::bigint) IS NULL) > CASE ('1'::bigint - CAST('0' AS smallint)) WHEN '-1'::bigint THEN int24lt($3, $4) WHEN lcm($5, '1'::bigint) THEN (j2.a IS DISTINCT FROM j1.id) ELSE false END)	-	\N	181 58 1 21 59 45 25 27 159 101 96 34 17 270 271 145 272
+P	23	7	23	-1	21	2	23	1	20	1
+C	a0	integer	y1	integer	?column?	boolean
+Q	SELECT coalesce(coalesce(CASE '1'::smallint WHEN '181' THEN 0 WHEN '-1'::smallint THEN 7 ELSE CAST('-1' AS integer) END, CASE CAST('-1' AS integer) WHEN $1 THEN 2 WHEN 1 THEN $2 ELSE NULL::integer END), (+ int4not(CAST('1' AS integer))), 7)	o	\N	82 1 31 101 78 232
+P	23	7	23	0
+C	coalesce	integer
+r	-1
+G	int28lt(int2, int8)
+Q	SELECT CASE WHEN $1 THEN lcm('2', '1'::bigint)::text ELSE coalesce($2::text, '0'::text) END, (nullif(b, CASE id WHEN b THEN id WHEN b THEN b ELSE id END) + coalesce(mod(id, g2.a), 1, CASE WHEN false THEN (-1) ELSE b END)), CASE WHEN (('-1'::smallint * $3) = b::smallint) THEN NULL::character varying WHEN int28lt(nullif('2'::smallint, CAST('181' AS smallint)), $4) THEN '2'::smallint::text::character varying END AS x2 FROM g2 OFFSET 2	o	\N	19 42 1 21 160 31 101 112 273 157 18 228 192 164 272 93 14 64
+P	16	t	20	0	23	1	20	-1
+E	22012	division by zero
+G	wrong: AND of an integer
+Q	SELECT 1 FROM g3 WHERE (1 AND true)	o	\N	21 25 274
+E	42804	argument of AND must be type boolean, not type integer
+G	({bool} IS TRUE)
+G	int8 - int4
+Q	SELECT CASE WHEN false THEN 'x'::character varying WHEN v.a2 THEN $1 END AS x0, (id1 >> '-1') FROM (SELECT (CASE (f + f) WHEN nullif(f, '0'::bigint) THEN b WHEN coalesce($2, f, f) THEN mod(b, b) ELSE b END >> a) AS a0, $3 AS id1, int48le((($4 * '182'::smallint) % CASE CAST('-1' AS smallint) WHEN $5 THEN b WHEN '1'::smallint THEN g1.id ELSE g1.id END), (@ (f - g1.id))) AS a2 FROM g1 OFFSET 4) v WHERE ((v.a2 = v.a2) IS TRUE)	o	\N	275 41 42 1 20 21 160 25 180 101 35 50 87 231 267 276 93 14
+P	1043	42	20	2	23	-2147483648	23	7	21	0
+E	22003	bigint out of range
+G	int2 <= int2
+G	int8 > int2
+Q	SELECT j2."select", ('-1'::smallint <= CASE '1'::bigint WHEN j2.f THEN NULL::smallint WHEN j2.f THEN $1 ELSE $2 END), CASE $3 WHEN $4 THEN j2.f::text WHEN ($5 >> j2.b) THEN j2.f::text ELSE CASE j2.id WHEN j1."select" THEN j1.s WHEN j1.b THEN j2."Mixed Case" ELSE j1."Mixed Case" END END AS x2, j2."select" FROM g3 AS j1 JOIN g1 AS j2 ON j1.b = j2.b AND ('0'::bigint > '0'::smallint) AND j2.id = (j1.b * '0') WHERE nullif((j1."Mixed Case" IS NOT NULL), true)	-	\N	39 1 21 43 24 25 27 277 69 50 278 164 14
+P	21	0	21	-1	21	0	21	1	21	0
+C	select	text	?column?	boolean	x2	text	select	text
+Q	SELECT count(*), count(*) FROM g3 WHERE (g3.id IS DISTINCT FROM int24pl('1'::smallint, g3."select"))	-	\N	181 146 103
+C	count	bigint	count	bigint
+r	7	7
+W
+T	g0	id	23	a	23	b	23	s	25	Mixed Case	23	select	23	f	1043
+T	g1	id	23	a	23	b	23	s	25	Mixed Case	1043
+R	1	7	\N	-7	42
+R	2	7	\N	1	\N
+R	3	3	\N	1	é😀
+T	g2	id	23	a	23	b	23	s	25	Mixed Case	1043	select	16	f	16	h	21
+R	1	2	-2147483647	0	NULL	t	t	0
+R	2	0	-2147483647	42	\N	f	\N	181
+R	3	3	10	-7	é😀	t	\N	-32768
+R	4	-1	-2147483647	42	1	f	f	1
+R	5	3	2147483647	1	\N	f	f	182
+T	g3	id	23	a	23	b	23	s	25	Mixed Case	16	select	25	f	1043
+R	1	2	3	\N	f	1.0	1
+R	2	7	2147483647	\N	t	1_000	42
+R	3	7	\N	42	f	NULL	42
+R	4	7	46341	\N	\N	_1	1
+R	5	-1	-2147483647	1	t	2147483648	1
+R	6	2	2	-7	f	3	42
+R	7	1	10	 3 	t	a 	\N
+R	8	3	\N	1	t	_	1
+R	9	1	7	-7	f	- 5	\N
+R	10	\N	10	0	t	a\nb	1
+R	11	2	2	0	t	2147483648	x
+R	12	0	-2147483647	0	f	0o17	42
+R	13	3	2	\N	t		42
+R	14	3	-1	-7	\N	ye	42
+R	15	7	10	0	f	-2147483649	1
+R	16	2	-2147483648	0	f	0	1
+R	17	\N	3	-7	t	0x	1
+R	18	0	3	1	t	1	1
+R	19	-1	7	-7	f	"	42
+R	20	2	0	42	f	 3 	42
+R	21	3	3	42	f	_1	1
+R	22	7	2147483646	-7	\N	b	x
+R	23	0	3	0	t	ye	1
+R	24	2	0	-7	f	on	42
+R	25	2	-2147483648	 3 	t	٣	1
+R	26	-1	3	 3 	f	1.0	x
+R	27	-1	3	42	f	2147483647	1
+R	28	2	7	0	t	0o17	x
+R	29	0	\N	-7	f	no	x
+R	30	0	0	0	\N	on	1
+R	31	\N	\N	\N	t	1__0	1
+R	32	1	10	 3 	f	1.0	42
+R	33	1	10	-7	t	%	42
+R	34	2	\N	0	f	- 5	42
+R	35	\N	-2147483647	0	t	\N	x
+R	36	-1	2147483647	42	\N	\N	42
+R	37	7	3	 3 	f	a long text, longer than any that a cell would hold beside its length: 0123456789	1
+R	38	2	3	0	f	_1	x
+R	39	1	-2147483648	0	t		x
+R	40	-1	1	0	f	\N	1
+R	41	0	2	-7	t	A	1
+R	42	1	10	42	f	-7	x
+R	43	7	46341	0	f	of	x
+R	44	1	1	1	f	1e3	1
+R	45	0	-2147483647	\N	f	tr	42
+R	46	1	2	 3 	f	\N	x
+R	47	3	46341	42	t	+5	x
+R	48	-1	-1	42	f	a	42
+R	49	\N	2	1	t	😀	\N
+R	50	-1	-2147483647	 3 	f	\N	x
+R	51	0	2	\N	t	é	x
+R	52	1	46341	1	t	NULL	1
+R	53	3	-2147483647	-7	t	-2147483648	1
+R	54	-1	1	0	\N	of	x
+R	55	1	-2147483647	1	f	0o17	\N
+R	56	1	10	1	\N	_1	1
+R	57	7	3	1	t	_1	42
+R	58	7	7	42	f	0o17	42
+R	59	\N	2147483646	42	t	- 5	1
+R	60	7	-2147483648	42	f	_	42
+R	61	3	-1	42	f	\\	x
+R	62	3	10	-7	f	 3 	x
+R	63	-1	1	42	f	ye	42
+R	64	-1	3	1	f	2147483648	1
+R	65	3	3	1	t	 3 	x
+R	66	-1	2	 3 	t	3\n	42
+R	67	1	10	\N	\N	TRUE	x
+R	68	1	2	42	f	a\tb	x
+R	69	1	1	 3 	f	-7	x
+R	70	\N	46341	1	\N	\N	1
+R	71	2	-2147483648	-7	\N	n	1
+R	72	0	-2147483648	 3 	f	2147483647	1
+R	73	1	7	1	t	é	x
+R	74	\N	-2147483648	-7	t	0	1
+R	75	\N	46341	0	t	n	\N
+R	76	0	1	\N	f	_1	x
+R	77	2	2	1	f	2147483647	x
+R	78	-1	0	1	t	-2147483648	1
+R	79	1	0	1	f	\N	42
+R	80	\N	-2147483648	0	\N	t	x
+R	81	-1	2	42	t	3	1
+R	82	3	1	-7	f	%	\N
+R	83	0	2147483646	1	f	-7	42
+R	84	1	1	-7	t	\N	x
+R	85	1	7	0	f	﻿1	42
+R	86	7	3	-7	f	tr	42
+R	87	\N	-2147483648	42	t	2147483648	x
+R	88	1	10	0	f	0o17	1
+R	89	\N	2147483646	1	t	o	1
+R	90	2	-1	 3 	t	é	x
+R	91	-1	3	1	t	1	x
+R	92	1	10	\N	t	1__0	x
+R	93	1	-2147483648	\N	f	ye	1
+R	94	-1	-2147483647	0	\N	1__0	42
+R	95	7	1	-7	t	2147483648	1
+R	96	7	10	\N	f	%	x
+R	97	\N	2147483647	42	t	\N	\N
+R	98	2	46341	1	t	+5	42
+R	99	\N	2147483646	1	t	0o17	1
+R	100	\N	3	0	t	0x	42
+R	101	7	-2147483648	 3 	t	 3 	x
+R	102	3	-2147483648	\N	t	0x1F	x
+R	103	0	-1	-7	t	ye	42
+R	104	\N	46341	 3 	f	٣	x
+R	105	-1	46341	0	\N	-2147483649	x
+R	106	7	\N	 3 	f	a long text, longer than any that a cell would hold beside its length: 0123456789	x
+R	107	2	7	-7	f	t	42
+R	108	3	3	1	f	 3 	42
+R	109	7	\N	1	f	a\tb	x
+R	110	\N	2	-7	f	- 5	x
+R	111	2	2147483646	 3 	f	TRUE	42
+R	112	-1	0	\N	f	é	42
+R	113	3	3	\N	f	a\tb	42
+R	114	3	2147483647	0	t	0o17	1
+R	115	1	1	 3 	t	﻿1	\N
+R	116	-1	46341	\N	f	-2147483648	1
+R	117	1	10	-7	t	a\tb	42
+R	118	-1	3	1	t	٣	x
+R	119	1	2147483646	\N	f	a long text, longer than any that a cell would hold beside its length: 0123456789	1
+R	120	7	-2147483648	42	f	é	42
+R	121	2	2147483646	0	f	'	\N
+R	122	7	2	1	f	t	42
+R	123	3	\N	42	f	on	42
+R	124	0	2147483647	\N	f	a\tb	x
+R	125	2	-1	\N	f	\N	1
+R	126	3	-2147483648	42	t	-0b11	\N
+R	127	-1	-2147483647	 3 	t	-7	42
+R	128	0	-2147483647	 3 	f	0o17	1
+R	129	7	1	0	t	\\N	42
+R	130	0	-1	42	f	﻿1	\N
+R	131	2	1	-7	t	"	x
+R	132	\N	-2147483647	1	f	\N	1
+R	133	7	-2147483648	0	\N	2147483647	1
+R	134	0	2147483646	0	f	﻿1	x
+R	135	2	2147483646	42	t	_	x
+R	136	2	3	\N	f	\N	x
+R	137	-1	-1	 3 	t	ye	x
+R	138	-1	-2147483647	-7	t	o	1
+R	139	\N	2	 3 	t	٣	42
+R	140	0	7	42	t	ye	1
+R	141	0	2147483647	0	t	0x	\N
+R	142	-1	2	42	f	1.0	x
+R	143	-1	2147483646	\N	t	of	x
+R	144	7	2147483646	\N	f	İ	42
+R	145	7	3	 3 	t		42
+R	146	1	7	42	t	no	42
+R	147	1	2147483647	42	t	\\	1
+R	148	3	46341	\N	f	NULL	x
+R	149	-1	10	1	t	ye	x
+R	150	2	0	\N	t	﻿1	1
+R	151	7	46341	42	\N	0o17	x
+R	152	7	2147483647	\N	f	-0b11	42
+R	153	3	0	 3 	f	1	1
+R	154	\N	-1	42	f	-7	x
+R	155	0	7	-7	f		42
+R	156	-1	2147483646	0	t	\N	42
+R	157	1	3	0	f	_	42
+R	158	3	-2147483647	 3 	t	2147483647	1
+R	159	-1	-2147483648	\N	t	a	x
+R	160	0	2147483646	42	\N	TRUE	1
+R	161	2	0	1	f	of	1
+R	162	1	7	0	\N	- 5	x
+R	163	\N	1	1	\N	ye	42
+R	164	\N	-1	42	f	0	42
+R	165	-1	7	1	f	"	\N
+R	166	\N	2147483647	-7	t	a\tb	x
+R	167	2	3	 3 	f	-2147483648	1
+R	168	3	-2147483647	 3 	f	0x1F	x
+R	169	\N	2	42	t	﻿1	42
+R	170	\N	-2147483647	42	f	1	42
+R	171	0	2147483646	42	t	+5	x
+R	172	1	0	\N	t	t	42
+R	173	2	1	 3 	\N	\N	x
+R	174	3	7	1	\N	tr	42
+R	175	1	7	 3 	t	﻿1	42
+R	176	0	10	\N	f	'	42
+R	177	3	46341	0	f	+5	42
+R	178	7	1	-7	f		1
+R	179	1	-1	 3 	f	ß	1
+R	180	-1	46341	 3 	f	a\nb	1
+R	181	-1	-2147483648	 3 	t	tr	42
+R	182	\N	2147483646	-7	f	\N	42
+R	183	3	10	-7	f	1.0	x
+R	184	1	3	 3 	t	\N	42
+R	185	\N	10	1	t	0o17	1
+R	186	7	-2147483648	42	t	\\N	x
+R	187	1	2147483647	0	t	3	42
+R	188	2	2147483647	42	\N	t	\N
+R	189	1	-2147483647	0	f	 1	42
+R	190	0	2147483647	42	t	 3 	42
+R	191	\N	1	-7	t	NULL	x
+R	192	3	1	\N	f	t	42
+R	193	7	2147483647	42	\N	1.0	42
+R	194	7	-2147483647	1	f	tr	1
+R	195	-1	3	0	f	A	\N
+R	196	0	-1	\N	t	a\nb	42
+R	197	7	0	\N	t	t	1
+R	198	-1	7	1	f	on	1
+R	199	1	\N	\N	\N	0o17	x
+R	200	2	3	\N	\N	a\nb	x
+R	201	7	7	\N	\N	0	x
+R	202	\N	3	1	t	a\tb	1
+R	203	2	46341	 3 	f	1.0	1
+R	204	3	3	42	\N	 1	42
+R	205	2	1	-7	\N	ß	x
+R	206	2	7	0	f	2147483648	x
+R	207	1	10	42	f	3\n	1
+R	208	2	2147483646	 3 	f	\N	x
+R	209	\N	2147483646	-7	\N	3\n	x
+R	210	1	10	-7	f	1__0	\N
+R	211	7	7	\N	t	_1	\N
+R	212	7	46341	-7	f	of	\N
+R	213	\N	2147483647	0	f	_	1
+R	214	7	0	1	f	- 5	\N
+R	215	1	-1	-7	f	-7	42
+R	216	0	\N	 3 	t	😀	42
+R	217	2	\N	1	t	1	42
+R	218	7	-2147483648	0	\N	a\tb	1
+R	219	7	46341	42	\N	a\nb	42
+R	220	-1	2147483647	1	f	b	\N
+R	221	7	2147483647	 3 	t	﻿1	1
+R	222	-1	7	42	f	\\	x
+R	223	1	\N	-7	f	٣	42
+R	224	3	-2147483648	 3 	f	TRUE	42
+R	225	7	-2147483647	\N	\N	ye	x
+R	226	7	3	-7	t	on	42
+R	227	7	-2147483647	1	f	on	1
+R	228	1	3	 3 	f	42	1
+R	229	3	10	1	t	_	1
+R	230	2	10	0	t	﻿1	x
+R	231	3	2	0	t	a	42
+R	232	2	1	 3 	\N	\N	1
+R	233	3	1	-7	f	ß	1
+R	234	7	0	42	f	ß	x
+R	235	1	7	1	t	\N	1
+R	236	3	-2147483648	-7	f	\N	1
+R	237	\N	7	0	t	1__0	1
+R	238	2	7	42	t	1__0	x
+R	239	-1	1	-7	f	0x1F	42
+R	240	2	46341	1	f	 3 	\N
+R	241	3	10	0	f	A	42
+R	242	7	-1	1	f	0x1F	42
+R	243	0	-2147483648	42	\N	_	x
+R	244	-1	2147483646	 3 	\N	٣	\N
+R	245	-1	0	-7	f	ß	x
+R	246	\N	7	-7	\N	on	1
+R	247	7	\N	-7	t	a long text, longer than any that a cell would hold beside its length: 0123456789	x
+R	248	0	7	 3 	f	_1	42
+R	249	1	2147483647	-7	\N	2147483647	42
+R	250	2	46341	 3 	f	on	1
+R	251	-1	0	1	t	null	42
+R	252	-1	-2147483648	\N	f	3\n	42
+R	253	\N	10	-7	f	a 	\N
+R	254	7	1	0	t	no	\N
+R	255	2	0	0	f	2147483648	x
+R	256	2	3	0	t	0o17	\N
+R	257	1	2147483647	-7	t	NULL	1
+R	258	1	10	-7	f	t	\N
+R	259	0	0	\N	t	A	x
+R	260	2	\N	1	t	 1	\N
+R	261	2	2147483646	1	f	\N	\N
+R	262	1	-1	-7	t	0x1F	\N
+R	263	1	-2147483647	42	t	a\tb	x
+R	264	2	2	\N	f	\N	42
+R	265	1	3	42	f	TRUE	42
+R	266	-1	\N	-7	t	0	42
+R	267	3	2	42	t	é	1
+R	268	2	10	1	f	t	1
+R	269	0	-2147483648	0	f	_	42
+R	270	1	10	42	\N	\\	\N
+R	271	-1	0	42	\N	a 	42
+R	272	0	-2147483648	 3 	f	İ	x
+R	273	0	-2147483648	0	f	a\nb	\N
+R	274	2	46341	0	\N	2147483648	\N
+R	275	7	2147483647	0	t	b	42
+R	276	7	2147483646	1	t	b	42
+R	277	1	2147483646	\N	t	a\tb	42
+R	278	1	2147483646	-7	f	ye	42
+R	279	1	\N	-7	f	NULL	1
+R	280	0	0	42	f	İ	x
+R	281	2	1	1	f	3	42
+R	282	1	1	42	t	-2147483649	x
+R	283	7	-1	 3 	f	 a	42
+R	284	0	\N	\N	\N	1.0	x
+R	285	2	-2147483648	\N	t	+5	1
+R	286	2	10	42	f	a\nb	42
+R	287	2	46341	1	f	_1	42
+R	288	1	2147483647	0	t	a\nb	42
+R	289	\N	2	0	f		42
+R	290	-1	2147483647	0	t	1_000	1
+R	291	3	-2147483647	1	t		1
+R	292	-1	2	1	\N	n	1
+R	293	0	2147483646	0	\N	 a	42
+R	294	0	3	1	f	1_000	42
+R	295	-1	\N	 3 	f	3	1
+R	296	7	-1	0	f	2147483647	x
+R	297	1	0	\N	t	\N	\N
+R	298	0	7	1	f	42	1
+R	299	1	0	0	f	\N	x
+R	300	1	-1	1	\N	İ	42
+R	301	3	2	\N	f	t	x
+R	302	\N	46341	1	t	﻿1	42
+R	303	2	\N	 3 	t	0x	42
+R	304	1	2147483646	-7	t	- 5	\N
+R	305	7	-1	42	f	1e3	42
+R	306	\N	1	-7	t	3\n	42
+R	307	7	-1	-7	f	\N	\N
+R	308	0	-2147483647	1	f	on	\N
+R	309	7	\N	 3 	t	a\nb	42
+R	310	3	46341	 3 	f	\\	42
+R	311	7	-2147483647	\N	f	1	x
+R	312	1	7	-7	f	\N	1
+R	313	1	3	 3 	f	'	42
+R	314	0	46341	42	f	٣	1
+R	315	3	\N	-7	f	1.0	1
+R	316	0	-2147483647	 3 	t	 1	1
+R	317	0	2147483647	\N	f	t	x
+R	318	3	0	-7	f	- 5	1
+R	319	7	-1	 3 	f		x
+R	320	\N	46341	-7	t	-0b11	x
+R	321	7	7	 3 	f	٣	42
+R	322	2	7	42	\N	-2147483649	1
+R	323	1	-1	42	t	a long text, longer than any that a cell would hold beside its length: 0123456789	x
+R	324	1	2147483647	-7	f	 1	42
+R	325	3	-2147483647	-7	\N	\N	x
+R	326	1	-1	0	t	_1	1
+R	327	1	10	42	f	😀	42
+R	328	2	-2147483648	0	t	 a	42
+R	329	0	3	-7	\N	a long text, longer than any that a cell would hold beside its length: 0123456789	x
+R	330	2	1	 3 	t	no	42
+R	331	0	10	 3 	\N	b	\N
+R	332	1	0	1	t	no	1
+R	333	\N	0	\N	f	﻿1	x
+R	334	1	46341	42	t	😀	1
+R	335	3	2147483646	 3 	f	-2147483649	1
+R	336	-1	-2147483647	 3 	f	\\N	\N
+R	337	0	2147483646	 3 	t	-2147483648	x
+R	338	0	10	-7	f	٣	\N
+R	339	0	-2147483647	42	f	٣	1
+R	340	7	-2147483647	0	\N	1__0	x
+R	341	2	3	42	t	0o17	\N
+R	342	1	-2147483647	0	\N	😀	1
+R	343	-1	3	42	t	0o17	\N
+R	344	0	-2147483648	1	f	null	x
+R	345	1	2	1	f	1.0	1
+R	346	7	\N	0	f	o	1
+R	347	3	\N	1	t	tr	x
+R	348	\N	2	1	f	o	42
+R	349	2	\N	 3 	t	1e3	42
+R	350	3	2147483646	0	f	n	1
+R	351	0	10	\N	t	of	42
+R	352	3	\N	42	\N	0	x
+R	353	1	\N	\N	f	3\n	1
+R	354	2	-2147483647	-7	t	-2147483649	x
+R	355	-1	1	1	t	\N	\N
+R	356	-1	-1	 3 	t	1_000	1
+R	357	3	46341	42	f	0x1F	1
+R	358	7	2147483646	-7	t	t	42
+R	359	\N	\N	42	t	a\tb	42
+R	360	1	\N	-7	t	 a	42
+R	361	-1	\N	\N	f	42	x
+R	362	\N	\N	1	f	0o17	x
+R	363	2	-2147483647	-7	t	ye	1
+R	364	7	0	42	t	0x1F	42
+R	365	3	0	42	t	0x1F	\N
+R	366	1	\N	0	f	2147483648	x
+R	367	3	2	1	f		42
+R	368	2	\N	1	t	tr	42
+R	369	1	-1	 3 	t	t	42
+R	370	3	3	 3 	t	-7	42
+R	371	-1	-1	42	f	a	42
+R	372	2	2	-7	f	\N	1
+R	373	2	46341	1	t	\N	x
+R	374	-1	-1	 3 	f	2147483647	1
+R	375	\N	-2147483648	0	t	TRUE	42
+R	376	-1	7	-7	\N	 1	x
+R	377	3	3	1	t	of	1
+R	378	1	-1	-7	t	on	42
+R	379	\N	2147483646	-7	t	of	1
+R	380	-1	\N	0	t	null	1
+R	381	0	7	\N	t	\N	42
+R	382	0	-2147483647	-7	t	\N	x
+R	383	-1	-1	0	f	t	42
+R	384	-1	7	-7	t	\\	x
+R	385	7	\N	42	f		1
+R	386	2	3	1	t	t	x
+R	387	-1	\N	 3 	t	0	1
+R	388	\N	0	\N	\N	\N	42
+R	389	7	10	1	t	٣	1
+R	390	1	3	0	f	_	1
+R	391	0	10	 3 	t	İ	1
+R	392	-1	-2147483648	1	t	\N	42
+R	393	7	1	1	f	\N	42
+R	394	3	-2147483648	42	f	2147483648	\N
+R	395	7	2	42	f	- 5	1
+R	396	0	2	-7	f	\N	x
+R	397	7	\N	-7	\N	-2147483648	x
+R	398	1	1	42	f	 a	x
+R	399	-1	\N	 3 	f	٣	42
+R	400	-1	46341	0	f	\N	1
+R	401	2	10	42	f	\\	1
+R	402	1	7	1	t	İ	42
+R	403	1	10	1	f	ß	42
+R	404	3	3	1	\N	null	\N
+R	405	0	1	42	f	1	42
+R	406	1	-2147483647	-7	\N	0o17	x
+R	407	0	10	42	f	no	1
+R	408	7	1	 3 	\N	- 5	1
+R	409	7	\N	42	f	1__0	x
+R	410	3	3	 3 	f	﻿1	42
+R	411	-1	\N	 3 	f	3\n	42
+R	412	2	\N	-7	f	٣	\N
+R	413	0	46341	 3 	t	٣	42
+R	414	-1	-1	 3 	f	\N	42
+R	415	3	-2147483647	1	f	0	\N
+R	416	2	-1	 3 	\N	0	1
+R	417	2	46341	-7	f	😀	1
+R	418	3	2147483647	0	t	é	42
+R	419	1	1	42	f	2147483648	42
+R	420	\N	46341	1	t	\\	1
+R	421	7	2147483647	-7	f	-7	x
+R	422	2	\N	42	t	0o17	42
+R	423	3	2	 3 	f	%	1
+R	424	0	2	1	f	-2147483649	1
+R	425	\N	2	42	t	1__0	x
+R	426	1	0	-7	f	_	\N
+R	427	3	\N	 3 	t	-7	x
+R	428	3	0	\N	f	0x	1
+R	429	-1	10	 3 	f	o	1
+R	430	2	\N	1	t	n	1
+R	431	2	-1	0	t	é	\N
+R	432	\N	3	 3 	t	\\N	\N
+R	433	7	\N	42	f	İ	x
+R	434	\N	7	\N	t	é	1
+R	435	0	2147483646	-7	\N	NULL	1
+R	436	0	10	0	f	"	42
+R	437	1	-2147483648	1	f	n	x
+R	438	1	2147483647	42	f	\N	x
+R	439	2	1	-7	f	1e3	x
+R	440	7	3	0	t	no	1
+R	441	1	2147483647	-7	f	of	1
+R	442	3	1	42	\N	_1	42
+R	443	7	3	42	t	\N	1
+R	444	2	46341	1	\N	-0b11	1
+R	445	0	1	42	f	0	42
+R	446	0	10	-7	t	_	1
+R	447	0	0	42	\N	42	x
+R	448	7	\N	1	t	%	x
+R	449	1	46341	 3 	f	%	1
+R	450	2	-2147483647	 3 	f	\N	x
+R	451	-1	\N	 3 	t	a 	x
+R	452	7	-1	1	t	ye	\N
+R	453	0	1	0	f	\N	x
+R	454	7	-2147483648	1	f	0o17	\N
+R	455	1	1	-7	t	"	x
+R	456	2	2	0	t	of	x
+R	457	3	-2147483648	0	f	0x	x
+R	458	3	\N	42	t	 3 	1
+R	459	-1	1	1	f	0x1F	x
+R	460	-1	2147483646	\N	t	\N	x
+R	461	3	\N	0	t	1__0	42
+R	462	3	\N	\N	f	'	1
+R	463	3	10	\N	f	﻿1	1
+R	464	3	0	 3 	\N	1__0	x
+R	465	2	10	0	t	1__0	42
+R	466	2	1	\N	f	no	\N
+R	467	1	46341	42	f	TRUE	1
+R	468	7	3	42	t	é	1
+R	469	2	2147483647	 3 	t	0x1F	x
+R	470	2	1	\N	f	0o17	42
+R	471	-1	7	-7	f	\N	42
+R	472	0	46341	42	t	İ	x
+R	473	1	10	1	f	ye	x
+R	474	\N	\N	\N	t	-2147483648	x
+R	475	3	-2147483648	0	t	A	x
+R	476	1	2147483647	\N	\N	\\	42
+R	477	3	3	42	t	null	1
+R	478	7	3	 3 	f	 1	1
+R	479	-1	2147483647	 3 	f	﻿1	x
+R	480	3	0	42	\N	b	42
+R	481	7	2147483646	-7	t	ß	x
+R	482	2	3	 3 	f	t	42
+R	483	\N	\N	\N	\N	﻿1	x
+R	484	0	0	 3 	t	ß	x
+R	485	1	1	1	t	0x1F	x
+R	486	\N	\N	0	t	\N	1
+R	487	-1	2	1	f	b	42
+R	488	7	-2147483647	0	f	 a	x
+R	489	-1	-2147483648	\N	f	 a	42
+R	490	-1	-2147483648	-7	f	-2147483648	x
+R	491	7	0	42	t	﻿1	1
+R	492	\N	7	42	f	 a	\N
+R	493	0	7	\N	t	﻿1	x
+R	494	7	-2147483648	\N	t	\N	1
+R	495	0	3	42	t	t	42
+R	496	-1	3	 3 	t	İ	42
+R	497	7	10	1	t	t	42
+R	498	0	10	 3 	t	1	1
+R	499	0	10	42	t	t	x
+R	500	0	\N	-7	t	é	42
+R	501	0	-2147483647	0	t	1e3	42
+R	502	2	2147483647	-7	t	2147483647	1
+R	503	7	2	1	t	NULL	1
+R	504	7	7	-7	f	1	42
+R	505	3	-2147483647	\N	\N	on	x
+R	506	7	-2147483647	0	t	a long text, longer than any that a cell would hold beside its length: 0123456789	x
+R	507	-1	3	 3 	\N	٣	1
+R	508	1	7	42	f	İ	1
+R	509	3	2147483647	42	\N	ye	x
+R	510	0	46341	1	t	'	x
+R	511	-1	10	-7	f	"	42
+R	512	7	3	42	t	of	42
+R	513	7	10	0	f	٣	42
+R	514	3	-2147483647	42	t	b	1
+R	515	\N	7	1	t	42	x
+R	516	-1	0	0	f	42	\N
+R	517	-1	46341	\N	t	"	x
+R	518	2	1	1	\N	NULL	42
+R	519	1	46341	0	t	\N	x
+R	520	\N	-2147483648	\N	f	 1	1
+R	521	2	-1	\N	f	'	x
+R	522	2	-1	 3 	f	42	x
+R	523	2	7	42	\N	0x1F	42
+R	524	7	0	-7	\N	no	x
+R	525	2	-1	1	t	1	42
+R	526	2	-2147483647	0	f	-2147483648	42
+R	527	\N	7	 3 	f	2147483648	1
+R	528	-1	10	42	f	a\tb	42
+R	529	\N	3	42	f	1_000	1
+R	530	1	2147483647	 3 	t	NULL	42
+R	531	0	3	1	t	null	x
+R	532	7	\N	-7	f	_1	42
+R	533	\N	-1	1	f	-0b11	42
+R	534	\N	3	1	\N	İ	x
+R	535	3	2147483646	 3 	t	\N	1
+R	536	-1	46341	1	t	a\tb	1
+R	537	0	2147483647	\N	\N	 a	x
+R	538	\N	7	42	t	\N	42
+R	539	3	-2147483647	42	\N	2147483648	42
+R	540	0	7	0	t	3	1
+R	541	2	2	0	f	\\	1
+R	542	2	2	42	t	n	1
+R	543	0	1	0	t	o	x
+R	544	3	2147483647	 3 	\N	ab	1
+R	545	7	2147483647	1	f	ye	42
+R	546	0	\N	42	t	\N	42
+R	547	7	2147483647	0	f	"	42
+R	548	-1	-2147483648	 3 	t	\N	\N
+R	549	0	0	1	f	İ	\N
+R	550	3	10	1	t	0o17	1
+R	551	\N	2	\N	t	1__0	x
+R	552	1	46341	42	f	NULL	1
+R	553	0	2	 3 	t	a long text, longer than any that a cell would hold beside its length: 0123456789	x
+R	554	0	-1	\N	f	 1	x
+R	555	\N	-1	\N	t	no	x
+R	556	3	46341	0	f	"	x
+R	557	-1	-2147483647	 3 	t	42	\N
+R	558	-1	3	-7	t		42
+R	559	1	-2147483648	0	t	1.0	1
+R	560	-1	2147483647	1	\N	n	42
+R	561	1	10	1	f	\N	1
+R	562	0	2147483646	0	f	3\n	x
+R	563	7	\N	-7	\N	\N	\N
+R	564	3	2147483646	 3 	t	no	\N
+R	565	-1	-2147483647	1	\N	-2147483649	x
+R	566	0	3	 3 	f	 a	42
+R	567	7	\N	0	f	 1	1
+R	568	3	3	1	\N	a	42
+R	569	-1	46341	 3 	\N	-0b11	1
+R	570	3	2	-7	t	0	1
+R	571	0	2	\N	f	\N	42
+R	572	\N	-1	-7	f	0x	42
+R	573	-1	0	\N	f	t	x
+R	574	7	\N	-7	\N	0o17	42
+R	575	0	0	1	f	-2147483648	1
+R	576	3	7	 3 	f	\N	\N
+R	577	\N	0	-7	t	0o17	42
+R	578	7	10	-7	t	- 5	\N
+R	579	1	7	 3 	t	 1	1
+R	580	2	46341	42	\N	a 	x
+R	581	7	0	42	t	a 	42
+R	582	\N	2147483647	 3 	t	+5	1
+R	583	\N	1	1	t	1	1
+R	584	2	\N	42	t	😀	x
+R	585	0	10	0	t	t	1
+R	586	1	-2147483647	0	f	n	\N
+R	587	2	1	1	f	ab	1
+R	588	2	\N	1	f	😀	42
+R	589	0	\N	1	f	é	1
+R	590	1	-2147483648	0	t	0x1F	x
+R	591	1	1	1	f	0x1F	x
+R	592	\N	-2147483647	1	t	3\n	\N
+R	593	-1	2	-7	t	a long text, longer than any that a cell would hold beside its length: 0123456789	1
+R	594	0	-2147483648	 3 	t	a 	42
+R	595	1	0	1	\N	1.0	42
+R	596	-1	3	0	t	+5	\N
+R	597	2	3	1	f	\N	42
+R	598	\N	3	-7	f	\N	42
+R	599	1	46341	1	t	of	42
+R	600	3	2147483647	1	\N	3\n	1
+R	601	1	\N	 3 	t	0x	42
+R	602	1	2	0	f	TRUE	x
+R	603	3	\N	-7	t	a\tb	42
+R	604	1	2147483647	1	t	a long text, longer than any that a cell would hold beside its length: 0123456789	42
+R	605	3	\N	\N	t	-2147483649	42
+R	606	7	0	\N	f	_	1
+R	607	7	2147483647	 3 	f	é	\N
+R	608	0	2	\N	t	%	x
+R	609	7	10	-7	t	-0b11	x
+R	610	3	0	-7	t	TRUE	1
+R	611	2	2147483647	-7	t	1_000	42
+R	612	0	-2147483647	0	t	٣	x
+R	613	0	2147483647	-7	t	t	1
+R	614	1	7	\N	t	tr	x
+R	615	2	10	42	\N	a\tb	1
+R	616	1	10	42	f	 a	42
+R	617	3	0	-7	f	 a	1
+R	618	7	-2147483648	-7	f	1_000	x
+R	619	1	1	-7	f	1__0	x
+R	620	1	2147483646	0	t	1.0	1
+R	621	3	2147483646	-7	f	ye	x
+R	622	-1	3	 3 	t	_	\N
+R	623	3	-1	1	f	ß	x
+R	624	1	1	1	f	a\nb	42
+R	625	-1	\N	42	f	null	\N
+R	626	\N	10	-7	\N	\N	1
+R	627	2	2	42	t	-2147483648	1
+R	628	0	-1	1	f	null	x
+R	629	2	3	0	t	a	\N
+R	630	2	10	1	f	é	1
+R	631	\N	-2147483648	\N	t	2147483647	42
+R	632	\N	-2147483647	42	f	a long text, longer than any that a cell would hold beside its length: 0123456789	1
+R	633	3	1	\N	f	\N	1
+R	634	2	46341	0	\N	0o17	1
+R	635	-1	-1	\N	\N	﻿1	1
+R	636	1	10	1	t	1	x
+R	637	3	2	42	t	😀	x
+R	638	0	2147483646	0	f	- 5	x
+R	639	-1	3	\N	f	on	\N
+R	640	-1	0	1	t	tr	1
+R	641	\N	-2147483647	\N	f	1e3	42
+R	642	2	2	 3 	t	\N	x
+R	643	\N	1	0	f	- 5	1
+R	644	0	46341	-7	\N	0x1F	1
+R	645	3	-2147483648	 3 	t	42	1
+R	646	\N	-2147483648	1	t	1_000	42
+R	647	\N	2147483646	42	f	o	\N
+R	648	0	-2147483648	1	f	on	1
+R	649	3	2	0	f	1.0	x
+R	650	-1	46341	-7	f	😀	42
+R	651	3	\N	-7	f	1	x
+R	652	-1	10	-7	f	1e3	x
+R	653	7	\N	42	t	on	x
+R	654	\N	10	 3 	f	A	1
+R	655	1	2	-7	t	-2147483648	1
+R	656	-1	7	 3 	t	1	42
+R	657	7	46341	\N	t	3	x
+R	658	1	46341	42	f	t	\N
+R	659	7	-1	 3 	t	\N	42
+R	660	3	46341	1	f	ab	1
+R	661	0	-2147483648	0	\N	"	42
+R	662	3	\N	42	t	3\n	1
+R	663	2	2147483646	0	f	of	x
+R	664	3	3	42	t	1__0	42
+R	665	1	-2147483647	42	f	%	42
+R	666	\N	0	1	t	\\N	x
+R	667	2	-2147483648	1	f	 3 	x
+R	668	\N	7	-7	\N	_1	1
+R	669	3	10	 3 	t	A	42
+R	670	\N	-1	0	t	\N	1
+R	671	0	2147483646	\N	\N	NULL	x
+R	672	2	10	 3 	t	\\	x
+R	673	7	46341	 3 	f	o	1
+R	674	7	46341	 3 	f		1
+R	675	\N	\N	1	t	42	1
+R	676	1	-1	-7	t	٣	x
+R	677	0	1	42	\N	 a	1
+R	678	1	-1	\N	t	1e3	x
+R	679	0	3	-7	\N	on	x
+R	680	\N	-1	1	t	of	x
+R	681	1	\N	-7	t	0x1F	42
+R	682	3	2147483646	-7	\N	\N	1
+R	683	2	7	42	\N	ye	42
+R	684	\N	3	42	f	3\n	\N
+R	685	0	7	0	t	1.0	x
+R	686	7	-1	\N	t	\N	42
+R	687	3	\N	0	f	a\tb	x
+R	688	\N	0	-7	t	\N	42
+R	689	0	-1	-7	t	a\nb	1
+R	690	7	1	-7	f	%	42
+R	691	1	7	1	f	0	1
+R	692	\N	10	42	f	ye	1
+R	693	1	2147483646	1	t	-2147483648	42
+R	694	3	1	1	f	 3 	42
+R	695	2	1	1	t	-2147483648	1
+R	696	7	2147483647	1	t	İ	x
+R	697	7	\N	-7	f	\N	x
+R	698	-1	-1	-7	t	1_000	x
+R	699	0	0	1	f	 a	42
+R	700	0	\N	0	f	3\n	x
+R	701	\N	7	42	f	2147483648	1
+R	702	0	\N	 3 	t	no	42
+R	703	1	-1	 3 	t	 a	x
+R	704	\N	2	1	t	b	1
+R	705	3	\N	 3 	f	\N	42
+R	706	3	-2147483647	 3 	t	0x	1
+R	707	2	\N	42	f	1	x
+R	708	\N	2	 3 	f	a	1
+R	709	1	1	\N	\N	\N	42
+R	710	1	2147483646	0	t	3	42
+R	711	3	2147483647	\N	f	of	x
+R	712	7	-1	\N	\N	o	x
+R	713	7	2147483647	-7	t	\N	x
+R	714	0	3	 3 	t	3	x
+R	715	2	-2147483647	1	t	no	x
+R	716	7	46341	 3 	t	0x	\N
+R	717	0	-1	-7	\N	1.0	x
+R	718	0	2147483647	42	t	2147483647	1
+R	719	1	1	1	\N	a long text, longer than any that a cell would hold beside its length: 0123456789	1
+R	720	1	46341	0	t	+5	42
+R	721	2	1	42	t	\N	1
+R	722	7	2147483646	42	t	 a	1
+R	723	7	2147483647	42	f	\N	1
+R	724	0	2	42	t	1	\N
+R	725	-1	10	 3 	t	 a	42
+R	726	2	10	1	f	İ	\N
+R	727	-1	0	42	t	1.0	1
+R	728	\N	-1	0	t	ye	\N
+R	729	-1	1	0	f	\N	42
+R	730	1	0	1	f	A	1
+R	731	2	-2147483648	42	t	-2147483648	x
+R	732	2	\N	42	t	3\n	1
+R	733	0	\N	\N	t	-2147483649	42
+R	734	-1	2147483646	0	t	TRUE	x
+R	735	-1	\N	 3 	t	a\nb	1
+R	736	0	0	42	\N	\N	\N
+R	737	7	46341	 3 	f	😀	42
+R	738	\N	3	 3 	f	\N	1
+R	739	7	\N	 3 	t	NULL	1
+R	740	1	-2147483647	 3 	t	\N	x
+R	741	3	2147483647	42	f	of	x
+R	742	-1	\N	0	\N	\\N	42
+R	743	0	10	42	f	tr	x
+R	744	7	-2147483648	1	t	ye	42
+R	745	\N	2147483647	1	\N	t	42
+R	746	0	2147483646	 3 	t	NULL	42
+R	747	-1	-2147483648	1	t	\N	\N
+R	748	7	2147483647	0	f	٣	\N
+R	749	1	0	1	f	é	42
+R	750	0	46341	\N	f	\N	1
+R	751	2	2147483646	\N	f	1_000	x
+R	752	-1	-2147483647	-7	t	42	x
+R	753	3	-2147483647	 3 	t	-2147483648	42
+R	754	\N	2147483647	\N	f	A	x
+R	755	1	0	1	f	n	x
+R	756	2	-2147483648	42	f	a	42
+R	757	7	10	0	f	ß	42
+R	758	\N	1	-7	f	\N	\N
+R	759	-1	7	\N	f	a long text, longer than any that a cell would hold beside its length: 0123456789	\N
+R	760	7	0	0	t	no	42
+R	761	0	7	1	f	a 	x
+R	762	1	1	0	t	a long text, longer than any that a cell would hold beside its length: 0123456789	1
+R	763	1	3	-7	f	0x	x
+R	764	0	3	42	t	_1	42
+R	765	0	\N	-7	f	%	1
+R	766	\N	10	0	\N	0o17	x
+R	767	2	2147483646	-7	f	2147483647	\N
+R	768	2	1	 3 	t	İ	42
+R	769	3	2147483647	-7	t	-0b11	42
+R	770	2	1	-7	\N	1__0	\N
+R	771	7	7	0	f	é	42
+R	772	7	2147483647	 3 	f	3\n	42
+R	773	7	-2147483648	0	t	a 	1
+R	774	\N	-1	 3 	f	b	42
+R	775	-1	10	1	f	ab	x
+R	776	2	-1	 3 	f	 a	1
+R	777	3	3	-7	\N	 3 	x
+R	778	0	2	1	f	"	1
+R	779	1	\N	1	t	t	x
+R	780	\N	2	0	t	a	1
+R	781	3	10	0	f	1	\N
+R	782	3	2147483646	1	f		\N
+R	783	0	1	42	t	_1	42
+R	784	-1	-2147483647	\N	t	no	x
+R	785	7	-1	1	t	NULL	42
+R	786	3	0	42	t	é	\N
+R	787	\N	-2147483647	42	f	-2147483648	1
+R	788	3	\N	-7	f	0	1
+R	789	7	-2147483647	1	t	\N	x
+R	790	\N	-1	0	t	1	1
+R	791	0	-2147483648	42	f	0o17	x
+R	792	7	1	0	t	-2147483649	x
+R	793	2	10	42	t	0x	1
+R	794	1	\N	0	t	a\nb	1
+R	795	3	\N	\N	f	\N	x
+R	796	7	\N	42	f	 a	42
+R	797	7	2147483647	1	t	\N	1
+R	798	2	2147483646	\N	f	\N	1
+R	799	\N	2	-7	f	t	42
+R	800	0	1	1	f	\N	42
+R	801	\N	10	-7	t	\\	1
+R	802	3	7	42	f	﻿1	42
+R	803	2	10	-7	\N	_	1
+R	804	0	3	1	t	3	x
+R	805	0	46341	-7	t	a long text, longer than any that a cell would hold beside its length: 0123456789	\N
+R	806	2	1	1	f	1_000	x
+R	807	2	\N	 3 	f	no	x
+R	808	1	3	1	t	 3 	42
+R	809	2	1	0	f	é	42
+R	810	2	2147483647	0	f	tr	1
+R	811	7	10	 3 	f		1
+R	812	\N	7	-7	f	-2147483649	42
+R	813	0	3	0	f	3	\N
+R	814	0	2147483647	-7	\N	NULL	42
+R	815	0	46341	42	f	1.0	x
+R	816	0	2147483647	0	f	\N	1
+R	817	2	10	\N	t	\N	42
+R	818	-1	-2147483647	0	f	é	x
+R	819	3	1	42	\N	-0b11	x
+R	820	1	7	 3 	t	 a	x
+R	821	1	2147483647	1	f	-2147483648	x
+R	822	7	1	\N	\N	a	1
+R	823	3	2147483646	1	t	0x	42
+R	824	-1	-1	0	t	\\	1
+R	825	1	7	42	t	1.0	x
+R	826	\N	\N	0	t	t	x
+R	827	\N	46341	42	f	 1	x
+R	828	0	46341	\N	t	0x1F	42
+R	829	7	2147483646	1	f	- 5	42
+R	830	3	3	 3 	t	- 5	x
+R	831	0	1	1	f	\N	1
+R	832	-1	2147483647	1	t	_1	1
+R	833	7	3	\N	f	0x	\N
+R	834	0	2147483647	-7	\N	0x1F	1
+R	835	1	\N	42	t	٣	\N
+R	836	3	-1	0	f	%	\N
+R	837	1	46341	-7	f	t	1
+R	838	2	7	 3 	t	\N	1
+R	839	0	-2147483648	1	\N	no	1
+R	840	\N	0	-7	t	null	1
+R	841	7	\N	42	f	1__0	x
+R	842	7	46341	 3 	t	b	1
+R	843	-1	-1	-7	f	t	\N
+R	844	0	\N	\N	\N	A	42
+R	845	7	-2147483648	1	t	\\N	42
+R	846	2	7	42	f	\N	\N
+R	847	0	1	0	t	3\n	42
+R	848	-1	-2147483648	1	\N	\N	1
+R	849	2	-2147483647	1	f	0x1F	1
+R	850	1	0	42	f	٣	x
+R	851	3	\N	1	f	t	x
+R	852	2	-1	-7	t	a 	1
+R	853	-1	2	\N	t	﻿1	42
+R	854	1	-1	1	t	tr	1
+R	855	3	10	42	f	\N	x
+R	856	\N	2147483647	0	f	1	x
+R	857	7	2147483646	 3 	f	t	x
+R	858	0	\N	 3 	f	1.0	42
+R	859	\N	2	0	f	2147483647	42
+R	860	\N	3	42	f	٣	42
+R	861	7	46341	42	f	\N	x
+R	862	1	7	-7	t		42
+R	863	\N	2147483647	42	\N	0	x
+R	864	1	\N	0	t	b	x
+R	865	\N	2147483646	42	t	ab	1
+R	866	0	2147483646	1	t	tr	1
+R	867	-1	2147483646	42	f	-7	x
+R	868	2	-1	1	f	TRUE	42
+R	869	-1	2	0	f	1__0	1
+R	870	0	\N	42	t	"	x
+R	871	7	2147483646	-7	\N	-2147483649	42
+R	872	1	0	0	t	-7	\N
+R	873	3	-2147483647	0	t	1e3	42
+R	874	1	2147483647	42	t	-0b11	1
+R	875	3	46341	42	f	\N	x
+R	876	\N	0	\N	f	- 5	x
+R	877	1	2147483647	 3 	f	\N	42
+R	878	1	0	 3 	t	_1	x
+R	879	2	-2147483647	42	\N	2147483648	x
+R	880	\N	0	\N	f	t	42
+R	881	3	2147483646	-7	f	\N	42
+R	882	3	2147483646	0	f	NULL	42
+R	883	1	\N	0	f	a 	42
+R	884	2	3	-7	\N	"	x
+R	885	3	1	0	f	%	x
+R	886	0	1	-7	t	 1	42
+R	887	-1	0	42	f	\N	1
+R	888	\N	-2147483647	 3 	f	_	x
+R	889	0	3	42	t	a 	x
+R	890	3	10	-7	t	İ	\N
+R	891	7	2147483646	\N	t	o	42
+R	892	7	-2147483648	-7	t	a\tb	\N
+R	893	3	2147483646	42	t	+5	\N
+R	894	-1	1	 3 	t	1_000	42
+R	895	2	-2147483648	\N	t	_	1
+R	896	-1	-2147483648	\N	t	0x	42
+R	897	1	46341	42	t	\N	42
+R	898	2	-2147483648	1	t	 1	42
+R	899	0	0	0	f	😀	\N
+R	900	2	0	-7	f	0o17	42
+R	901	1	\N	42	t	a\tb	x
+R	902	-1	2147483647	0	f	\N	1
+R	903	3	7	\N	f	-0b11	x
+R	904	1	46341	0	t	_	\N
+R	905	3	-2147483648	-7	f	😀	x
+R	906	-1	10	0	f	é	x
+R	907	7	-2147483647	0	t	2147483648	x
+R	908	1	-2147483648	 3 	\N	42	x
+R	909	2	0	1	f	t	x
+R	910	2	2147483646	1	f	2147483647	x
+R	911	\N	\N	-7	t	t	42
+R	912	3	-2147483648	42	f	\N	\N
+R	913	2	3	\N	f	é	x
+R	914	3	-1	-7	f	no	42
+R	915	3	46341	42	t	1_000	42
+R	916	0	46341	42	f	42	42
+R	917	2	\N	0	t	0x1F	1
+R	918	7	2147483647	0	t	1_000	x
+R	919	3	-1	42	f	NULL	42
+R	920	7	46341	42	f	a	\N
+R	921	-1	-2147483648	1	t	_1	\N
+R	922	-1	-1	-7	t	é	42
+R	923	1	2147483646	0	\N	2147483647	42
+R	924	7	-2147483647	\N	f	\N	x
+R	925	0	2	0	f	TRUE	x
+R	926	1	2	42	f	0	x
+R	927	0	0	\N	t	t	x
+R	928	0	2	0	t	NULL	x
+R	929	-1	46341	-7	t	0x1F	42
+R	930	7	1	42	t	\N	42
+R	931	7	\N	1	t	a\tb	\N
+R	932	7	\N	 3 	f	0	\N
+R	933	3	-2147483647	-7	\N	a\tb	42
+R	934	\N	-2147483647	-7	f	'	x
+R	935	7	-2147483648	-7	t	a	x
+R	936	3	2147483646	\N	f	1.0	42
+R	937	7	\N	-7	t	\N	1
+R	938	\N	2	1	f	"	x
+R	939	3	-2147483648	0	\N	\\N	1
+R	940	0	2	-7	f	1	\N
+R	941	2	2147483646	\N	t	A	1
+R	942	\N	1	-7	t	3\n	1
+R	943	-1	3	42	f	2147483648	\N
+R	944	-1	0	\N	t	a	42
+R	945	7	-1	-7	\N	a	1
+R	946	3	2147483646	0	t	'	x
+R	947	0	2147483647	-7	f	no	42
+R	948	2	10	\N	f	٣	42
+R	949	7	-2147483647	0	f	 1	1
+R	950	-1	1	0	t	😀	\N
+R	951	\N	\N	-7	f	 1	42
+R	952	1	-2147483647	\N	f	\N	1
+R	953	0	\N	\N	\N	\N	x
+R	954	0	-2147483647	0	\N	\N	x
+R	955	2	-2147483648	1	t	1.0	x
+R	956	3	2147483647	42	f	-7	42
+R	957	2	0	42	f	 1	42
+R	958	-1	2147483647	 3 	\N	 1	\N
+R	959	2	2147483647	1	f	42	1
+R	960	-1	10	0	f	TRUE	1
+R	961	0	7	\N	f	\N	42
+R	962	1	0	0	t	\\	x
+R	963	2	2	 3 	t	a\tb	1
+R	964	0	\N	0	t	1e3	1
+R	965	2	-2147483648	 3 	t	_	1
+R	966	3	7	42	t	3\n	x
+R	967	-1	3	-7	f	no	x
+R	968	7	2147483646	0	t	1	x
+R	969	-1	2	42	f	o	x
+R	970	2	2	0	t	é	1
+R	971	-1	-2147483647	-7	f	a\nb	42
+R	972	1	-1	 3 	f	- 5	1
+R	973	-1	\N	-7	t	TRUE	x
+R	974	1	-2147483648	1	t	ß	1
+R	975	2	\N	-7	t	3\n	1
+R	976	7	3	-7	f	0	x
+R	977	7	2147483646	42	f	\\	x
+R	978	-1	46341	0	f	\N	42
+R	979	-1	2	0	t	é	42
+R	980	-1	2	-7	f	1.0	1
+R	981	2	-2147483647	42	f	 1	1
+R	982	\N	-1	0	f	\N	x
+R	983	1	\N	0	f	A	x
+R	984	3	\N	-7	t	NULL	42
+R	985	1	7	1	f	ye	1
+R	986	1	0	-7	\N	 3 	x
+R	987	\N	0	1	t	-2147483649	42
+R	988	\N	\N	42	\N	3\n	\N
+R	989	\N	2	 3 	f	%	1
+R	990	0	1	 3 	t	0	\N
+R	991	0	0	 3 	f	NULL	1
+R	992	-1	2147483646	42	f	2147483648	1
+R	993	2	-2147483648	1	t	1e3	1
+R	994	3	2	0	\N	\N	42
+R	995	2	3	-7	f	é	\N
+R	996	7	3	0	t	ß	1
+R	997	1	\N	1	t	no	x
+R	998	0	2	\N	t	\N	x
+R	999	-1	\N	42	t	n	1
+R	1000	1	2147483646	0	f	a\nb	1
+R	1001	\N	3	1	t	b	1
+R	1002	-1	-2147483647	1	t	a long text, longer than any that a cell would hold beside its length: 0123456789	\N
+R	1003	3	2147483646	\N	t	İ	x
+R	1004	2	7	1	f	1_000	42
+R	1005	1	7	42	t	- 5	1
+R	1006	-1	-2147483648	-7	t	\N	x
+R	1007	7	2147483646	0	t	-2147483648	\N
+R	1008	\N	3	 3 	f	a	\N
+R	1009	2	10	 3 	f	😀	x
+R	1010	\N	\N	0	f	-2147483648	42
+R	1011	3	10	 3 	\N	٣	x
+R	1012	1	-2147483647	0	f	t	42
+R	1013	1	\N	-7	t	no	\N
+R	1014	-1	\N	1	t	\N	42
+R	1015	2	-1	\N	f	\N	x
+R	1016	1	7	 3 	t	﻿1	1
+R	1017	\N	2	0	f	1_000	x
+R	1018	1	\N	-7	t	1.0	1
+R	1019	3	2	42	\N	٣	42
+R	1020	1	\N	\N	f	-0b11	1
+R	1021	1	0	42	\N	ye	42
+R	1022	1	46341	0	f	\\N	42
+R	1023	2	2147483646	1	t	ß	1
+R	1024	\N	2147483646	 3 	f	-7	1
+R	1025	1	3	-7	t	a\nb	42
+R	1026	0	\N	0	f	of	1
+R	1027	2	-2147483648	\N	\N	٣	\N
+R	1028	2	1	 3 	f	\N	42
+R	1029	7	\N	42	f	\N	42
+R	1030	7	0	42	\N	a	1
+R	1031	2	2147483647	\N	f	NULL	x
+R	1032	0	2147483646	-7	f	٣	1
+R	1033	1	1	0	f	b	1
+R	1034	-1	1	0	f		1
+R	1035	1	10	1	t	1__0	1
+R	1036	2	7	-7	t	ß	1
+R	1037	2	3	0	f	a 	42
+R	1038	-1	3	-7	f	\N	x
+R	1039	1	2147483647	-7	f	n	\N
+R	1040	-1	10	-7	t	n	42
+R	1041	1	46341	 3 	t	😀	x
+R	1042	2	2147483647	\N	t	'	1
+R	1043	-1	7	1	\N	b	x
+R	1044	0	2147483646	 3 	f	\N	x
+R	1045	2	10	\N	f	NULL	42
+R	1046	0	10	42	f	İ	1
+R	1047	3	-2147483647	42	t	of	1
+R	1048	-1	-2147483647	42	f	b	42
+R	1049	1	-2147483648	42	f	tr	1
+R	1050	0	0	 3 	\N	3	1
+R	1051	\N	-2147483648	\N	f	😀	42
+R	1052	1	1	-7	f	TRUE	x
+R	1053	7	\N	-7	f	\N	1
+R	1054	\N	\N	42	f	\N	1
+R	1055	3	10	0	t	1e3	42
+R	1056	-1	-1	 3 	\N	-2147483648	1
+R	1057	3	\N	 3 	t	3	\N
+R	1058	7	0	0	f	2147483647	42
+R	1059	2	2	42	f	NULL	\N
+R	1060	2	7	0	t	a\nb	\N
+R	1061	\N	-2147483648	 3 	t	\N	x
+R	1062	\N	46341	42	f	İ	42
+R	1063	2	-2147483648	0	\N	o	\N
+R	1064	-1	\N	42	\N	42	42
+R	1065	0	-2147483647	\N	\N	"	x
+R	1066	\N	-1	1	t	\N	x
+R	1067	\N	2147483647	-7	t	😀	42
+R	1068	2	10	 3 	f	t	42
+R	1069	3	1	42	f	ß	42
+R	1070	3	3	1	f	\N	x
+R	1071	3	2147483646	1	t	1.0	x
+R	1072	-1	2147483646	0	\N	'	x
+R	1073	-1	\N	\N	f	1.0	1
+R	1074	2	7	42	\N	of	x
+R	1075	3	\N	 3 	f	b	42
+R	1076	7	1	42	\N	\N	42
+R	1077	3	-1	-7	f	\N	1
+R	1078	1	\N	\N	t	\\N	1
+R	1079	-1	2	1	\N	b	x
+R	1080	0	10	0	\N	ye	x
+R	1081	7	2147483646	42	t	0x1F	42
+R	1082	\N	-2147483648	0	\N	n	x
+R	1083	7	2147483647	\N	\N	null	1
+R	1084	-1	0	0	t	\N	42
+R	1085	-1	-2147483647	-7	t	no	x
+R	1086	\N	3	\N	f	\N	42
+R	1087	7	2147483647	1	t	+5	x
+R	1088	\N	\N	 3 	f	n	1
+R	1089	3	-2147483647	-7	t	\N	1
+R	1090	-1	10	-7	t	\N	1
+R	1091	0	10	0	\N	"	42
+R	1092	7	10	42	t	\N	\N
+R	1093	1	0	0	f	1	42
+R	1094	\N	2147483647	 3 	f	\N	1
+R	1095	2	7	1	\N	-2147483649	42
+R	1096	7	46341	 3 	f	0x1F	1
+R	1097	3	-2147483647	42	t	NULL	42
+R	1098	-1	10	0	f	a\tb	x
+R	1099	-1	0	-7	\N	é	1
+R	1100	2	1	1	t	é	42
+Q	SELECT a FROM g3 GROUP BY a HAVING count((1 / CASE WHEN g3."Mixed Case" THEN $1 WHEN g3."Mixed Case" THEN $2 END)) > 1	-	\N	42 0 95
+P	21	2	21	0
+C	a	integer
+r	\N
+r	-1
+r	0
+r	1
+r	2
+r	3
+r	7
+Q	SELECT a FROM g3 GROUP BY a HAVING count(CASE WHEN g3."Mixed Case" THEN ('0'::smallint * g3.a) ELSE int24pl($1, NULL::integer) END) > 1	-	\N	19 0 112 103
+P	21	2
+C	a	integer
+r	-1
+r	0
+r	1
+r	2
+r	3
+r	7
+Q	SELECT a FROM g3 GROUP BY a HAVING count(g3.a) > 1	-	\N	0
+C	a	integer
+r	-1
+r	0
+r	1
+r	2
+r	3
+r	7
+Q	SELECT (nullif(g3.a, g3.id) # (g3.b | g3.a)), count(*) FROM g3 GROUP BY 1 HAVING count(*) > 1	-	\N	2 17 53 14
+C	?column?	integer	count	bigint
+r	\N	249
+r	-1	7
+r	-2	13
+r	-2147483647	19
+r	-2147483648	96
+r	-3	11
+r	-4	7
+r	-8	12
+r	0	295
+r	1	46
+r	10	35
+r	2	28
+r	2147483640	32
+r	2147483644	36
+r	2147483645	8
+r	2147483646	38
+r	2147483647	11
+r	3	13
+r	4	5
+r	46336	14
+r	46340	23
+r	46341	21
+r	5	14
+r	6	19
+r	7	10
+r	8	38
+G	int4 - int8
+Q	SELECT CASE coalesce(NULL::bigint, $1) WHEN (g3.id - '1'::bigint) THEN CASE WHEN g3."Mixed Case" THEN g3.b ELSE g3.a END WHEN '0' THEN g3.b ELSE CASE WHEN g3."Mixed Case" THEN g3.id WHEN false THEN g3.b END END, count(*) FROM g3 GROUP BY 1 HAVING count(*) > 1	-	\N	19 42 1 2 31 279
+P	20	1
+C	case	integer	count	bigint
+r	\N	644
+Q	SELECT g3.id, count(*) FROM g3 GROUP BY 1 HAVING count(*) > 1	-	\N	2
+C	id	integer	count	bigint
+Q	SELECT g3.a, count(*) + 1, sum(CASE ($1 / CAST('-1' AS smallint)) WHEN $2 THEN g3.b WHEN g3.id THEN g3.id ELSE ((-1) + 3) END) * 2 - count(coalesce(CASE g3."Mixed Case" WHEN g3."Mixed Case" THEN g3."select" WHEN g3."Mixed Case" THEN '-7'::text ELSE g3.s END, g3.s)) FROM g3 GROUP BY g3.a HAVING sum((int24pl($3, g3.b) + ('-1'::smallint # $4))) + count(*) > 1 - count((g3.b::smallint <> (NULL # '2'::smallint)))	-	\N	1 8 31 70 10 103 36 18 95 192
+P	23	-1	23	1	21	0	21	0
+M	as written
+E	22003	integer out of range
+F	SELECT g3.a, count(*) + 1, sum(CASE ($1 / CAST($2 AS smallint)) WHEN $3 THEN g3.b WHEN g3.id THEN g3.id ELSE ($4 + $5) END) * 2 - count(coalesce(CASE g3."Mixed Case" WHEN g3."Mixed Case" THEN g3."select" WHEN g3."Mixed Case" THEN CAST($6 AS text) ELSE g3.s END, g3.s)) FROM g3 GROUP BY g3.a HAVING sum((int24pl($7, g3.b) + (CAST($8 AS smallint) # $9))) + count(*) > 1 - count((g3.b::smallint <> ($10 # CAST($11 AS smallint))))
+P	23	-1	21	-1	23	1	23	-1	23	3	25	-7	21	0	21	-1	21	0	705	\N	21	2
+E	22003	smallint out of range
+Q	SELECT g3.a, count(*) + 1, sum((coalesce('2', '0', '-1'::smallint) + coalesce(g3.id, g3.id))) * 2 - count(coalesce(g3."select", $1::text, g3.f::text)) FROM g3 GROUP BY g3.a HAVING sum(g3.id) + count(*) > 1 - count((g3.b = CASE g3.a WHEN g3.b THEN g3.b WHEN g3.id THEN g3.id ELSE g3.b END))	-	\N	1 8 31 101 3 157 202 169
+P	21	2
+C	a	integer	?column?	bigint	?column?	bigint
+r	\N	136	153595
+r	-1	156	173349
+r	0	157	173572
+r	1	178	186957
+r	2	167	185442
+r	3	150	168569
+r	7	163	172916
+G	booleq(bool, bool)
+Q	SELECT g3.a, count(*) + 1, sum(g3.id) * 2 - count(g3.f::character varying::text) FROM g3 GROUP BY g3.a HAVING sum(g3.b) + count(*) > 1 - count(booleq(($1 < g3.a), ('-1'::smallint IS NOT NULL)))	-	\N	39 8 280 182 215 169
+P	21	2
+C	a	integer	?column?	bigint	?column?	bigint
+r	\N	136	153068
+r	0	157	172962
+r	1	178	186267
+r	7	163	172287
+Q	SELECT g3.b, max((~ (g3.a | 0))) FROM g3 GROUP BY g3.b HAVING count(g3.id) <= count(*) AND sum(g3.a) >= min((int42mi(g3.b, '1'::smallint) # int24div('2'::smallint, '2')))	-	\N	16 96 17 53 128 57
+E	22003	integer out of range
+Q	SELECT g3.b, max(int4mul(g3.b, (2147483646 / CAST('181' AS smallint)))) FROM g3 GROUP BY g3.b HAVING count(CASE WHEN g3."Mixed Case" THEN coalesce($1, g3.a) ELSE CASE g3."Mixed Case" WHEN false THEN NULL WHEN g3."Mixed Case" THEN NULL::integer ELSE g3.id END END) <= count(*) AND sum(g3.a) >= min(CAST('-1' AS integer))	-	\N	19 1 16 31 95 109
+P	23	10
+E	22003	integer out of range
+Q	SELECT g3.b, max(CASE int24pl($1, g3.b) WHEN (g3.a | g3.id) THEN CAST('2' AS smallint)::integer WHEN (2 / '-1'::smallint) THEN CASE WHEN g3."Mixed Case" THEN g3.a ELSE g3.id END ELSE int4abs((-1)) END) FROM g3 GROUP BY g3.b HAVING count(g3.id) <= count(*) AND sum(int24div('1'::smallint, g3.b)) >= min(g3.a)	-	\N	19 1 16 96 103 102 95 53 119
+P	21	2
+E	22003	integer out of range
+Q	SELECT avg(CASE WHEN ($1 IS NULL) THEN (@ '-1'::smallint) WHEN g3."Mixed Case" THEN ('0'::smallint >> g3.b) END), count(*) FROM g3 WHERE ((@ g3.a) IS NOT NULL)	-	\N	39 58 75 15 42 29 69
+P	16	f
+C	avg	numeric	count	bigint
+r	0.00000000000000000000	965
+Q	SELECT avg((~ g3.s::smallint)) FROM g3	-	\N	29 65 111
+C	avg	numeric
+r	-9.2704663212435233
+Q	SELECT avg($1::smallint), count(*) FROM g3 WHERE (false > CAST('t' AS boolean))	-	\N	29 159 175
+P	20	\N
+C	avg	numeric	count	bigint
+r	\N	0
+Q	SELECT g3.b, max($1), count(*), max((coalesce($2, '2'::smallint, '0') << int4not(NULL::integer))) FROM g3 GROUP BY g3.b	-	\N	61 101 177 78
+P	21	-32768	21	-1
+C	b	integer	max	smallint	count	bigint	max	smallint
+r	\N	-32768	128	\N
+r	-1	-32768	75	\N
+r	-2147483647	-32768	80	\N
+r	-2147483648	-32768	81	\N
+r	0	-32768	80	\N
+r	1	-32768	85	\N
+r	10	-32768	93	\N
+r	2	-32768	74	\N
+r	2147483646	-32768	81	\N
+r	2147483647	-32768	79	\N
+r	3	-32768	94	\N
+r	46341	-32768	76	\N
+r	7	-32768	74	\N
+G	int8 # int8
+Q	SELECT max((nullif('-1'::smallint, '1'::smallint) | ('1' << g3.id))), count(*) FROM g3 WHERE (('2'::bigint # NULL::bigint) <> coalesce('1', '1'::smallint))	-	\N	61 31 177 77 281 257 14
+C	max	integer	count	bigint
+r	\N	0
+Q	SELECT max(DISTINCT (~ int2um($1))), g3.a FROM g3 GROUP BY g3.a	-	\N	61 205 111
+P	21	1
+C	max	smallint	a	integer
+r	0	\N
+r	0	-1
+r	0	0
+r	0	1
+r	0	2
+r	0	3
+r	0	7
+Q	SELECT min(DISTINCT abs(('0'::smallint + NULL::smallint))), g3.a FROM g3 GROUP BY g3.a	-	\N	201 72 33
+C	min	smallint	a	integer
+r	\N	\N
+r	\N	-1
+r	\N	0
+r	\N	1
+r	\N	2
+r	\N	3
+r	\N	7
+Q	SELECT g3.b, min((CASE '0'::bigint WHEN $1 THEN '-1'::smallint WHEN $2 THEN '0'::smallint ELSE '0'::smallint END % CASE WHEN g3."Mixed Case" THEN '-1'::smallint WHEN true THEN CAST(NULL AS smallint) END)), count(*), min((CASE g3."Mixed Case" WHEN true THEN '2'::smallint WHEN g3."Mixed Case" THEN '2' ELSE '32767'::smallint END % (- '1'::smallint))) FROM g3 GROUP BY g3.b	-	\N	170 42 1 72 190
+P	20	0	20	1
+C	b	integer	min	smallint	count	bigint	min	smallint
+r	\N	0	128	0
+r	-1	0	75	0
+r	-2147483647	0	80	0
+r	-2147483648	0	81	0
+r	0	0	80	0
+r	1	0	85	0
+r	10	0	93	0
+r	2	0	74	0
+r	2147483646	0	81	0
+r	2147483647	0	79	0
+r	3	0	94	0
+r	46341	0	76	0
+r	7	0	74	0
+Q	SELECT min((abs(mod('0'::smallint, 100::smallint)) >> (0 - g3.a))), ('1'::smallint - ((-2147483647) << g3.id)) FROM g3 GROUP BY 2	-	\N	207 72 94 69 89 106
+E	22003	integer out of range
+Q	SELECT sum((- CASE '-1'::bigint WHEN $1 THEN NULL WHEN CAST('0' AS bigint) THEN $2 ELSE '32767'::smallint END)), g3.b FROM g3 GROUP BY 2	-	\N	170 1 47
+P	20	9223372036854775807	21	181
+C	sum	bigint	b	integer
+r	-2424758	2
+r	-2424758	7
+r	-2457525	-1
+r	-2490292	46341
+r	-2588593	2147483647
+r	-2621360	-2147483647
+r	-2621360	0
+r	-2654127	-2147483648
+r	-2654127	2147483646
+r	-2785195	1
+r	-3047331	10
+r	-3080098	3
+r	-4194176	\N
+Q	SELECT sum(g3.b::smallint) FROM g3	-	\N	47 192
+E	22003	smallint out of range
+Q	SELECT g3.b, sum((CASE WHEN true THEN '0'::smallint ELSE NULL::smallint END | CASE '-1'::bigint WHEN CAST(NULL AS bigint) THEN '181'::smallint WHEN $1 THEN CAST('2' AS smallint) ELSE '2'::smallint END)), count(*), sum('1'::smallint) FROM g3 GROUP BY g3.b	-	\N	19 1 47 77
+P	20	-1
+C	b	integer	sum	bigint	count	bigint	sum	bigint
+r	\N	256	128	128
+r	-1	150	75	75
+r	-2147483647	160	80	80
+r	-2147483648	162	81	81
+r	0	160	80	80
+r	1	170	85	85
+r	10	186	93	93
+r	2	148	74	74
+r	2147483646	162	81	81
+r	2147483647	158	79	79
+r	3	188	94	94
+r	46341	152	76	76
+r	7	148	74	74
+Q	SELECT ($1 <> $2) AS y0, ($3 | 46341) AS a1, (true AND false) AS a2, ($4 NOT BETWEEN '2' AND '2'::bigint) AS y3 FROM (VALUES (CAST('-7' AS text), 'x '::character varying, CAST('-7' AS text), '42'::text), ('on'::text, '42'::character varying, '-2147483648'::text, $5) OFFSET (-1)) v WHERE true	o	\N	134 227 20 160 140 25 53 221
+P	20	0	23	7	23	2	20	-1	25	_
+E	2201X	OFFSET must not be negative
+Q	SELECT CASE WHEN (CAST('0' AS smallint) >= '1'::smallint) THEN CASE $1 WHEN NULL THEN CAST('2' AS integer) WHEN $2 THEN 2147483647 ELSE $3 END ELSE (- 2) END::text FROM (SELECT coalesce(CASE j1.a WHEN j1.b THEN $4 WHEN j2.id THEN NULL::bigint ELSE '2'::bigint END, CASE true WHEN false THEN CAST('0' AS bigint) WHEN NULL::boolean THEN NULL::bigint ELSE '1'::bigint END) AS x0, j2.s AS id1 FROM g0 AS j1 RIGHT JOIN g1 AS j2 ON j1.b = j2.id) v WHERE int2ge(int2mod(nullif($5, '0'::smallint), (+ '0')), '-1'::smallint)	-	\N	40 7 19 1 20 21 45 135 25 27 31 209 223 165 161 14
+P	23	7	23	2	23	-1	20	3037000500	21	-1
+E	42883	function int2mod(smallint, double precision) does not exist
+Q	SELECT 1, nosuch.g1.a FROM g1	o	\N	21 242
+E	42P01	invalid reference to FROM-clause entry for table "g1"
+G	int2 <= int8
+G	int24le(int2, int4)
+G	int4 <= int8
+Q	SELECT (int4xor("Mixed Case1", "Mixed Case1") <= CASE '2'::bigint WHEN CAST('0' AS bigint) THEN $1 WHEN CAST('0' AS bigint) THEN $2 ELSE $3 END), CASE WHEN (NULL::smallint <= '1'::bigint) THEN CASE "Mixed Case1" WHEN "Mixed Case1" THEN CAST('42' AS text) WHEN "Mixed Case1" THEN $4 ELSE '1'::text END ELSE '2147483648'::bigint::text END, CASE WHEN (v.y0 AND v.y0) THEN '1' WHEN "Mixed Case1"::boolean THEN ("Mixed Case1" + "Mixed Case1") END AS "Mixed Case2" FROM (SELECT ('-9223372036854775808'::bigint IS NOT NULL) AS y0, $5 AS "Mixed Case1" WHERE int24le(int2mul('2'::smallint, $6), 46341)) v WHERE ("Mixed Case1" > $7)	o	\N	39 227 19 42 1 20 25 282 283 49 18 284 83 233 162 164 232
+P	20	1	20	2	20	1	25	42	23	\N	21	2	21	1
+C	?column?	boolean	case	text	Mixed Case2	integer
+Q	VALUES ('0'::bigint::text) LIMIT nullif(CASE 'f' WHEN $1 THEN $2 WHEN 't' THEN 7 ELSE 3 END, (NULL::smallint - 3))	o	\N	1 44 140 94 164 14
+P	16	t	23	2147483646
+E	42883	operator does not exist: text = boolean
+G	GROUP BY, two keys
+Q	SELECT abs(gcd('-1'::bigint, mod($1, 1000)))::text, max(CASE ('182' / g3.a) WHEN CASE WHEN g3."Mixed Case" THEN g3.id WHEN g3."Mixed Case" THEN g3.b END THEN nullif(g3.a, g3.id) WHEN g3.id THEN (g3.a # g3.a) ELSE coalesce((-1), g3.a) END), (CASE g3."Mixed Case" WHEN g3."Mixed Case" THEN '-7'::text WHEN g3."Mixed Case" THEN g3."select" ELSE g3.s END IS NULL) FROM g3 GROUP BY 3, 1	-	\N	58 42 1 285 28 31 9 17 164 14
+P	20	0
+E	22012	division by zero
+Q	SELECT count(k), count(DISTINCT k), sum(k), avg(DISTINCT k), min(k), max(i1) FROM (SELECT id AS i0, a AS k FROM g2) u0 RIGHT JOIN (SELECT id AS i1, a::bigint AS k FROM g0) u1 USING (k) FULL JOIN (SELECT id AS i2, b::bigint AS k FROM g2) u2 USING (k) FULL JOIN (SELECT id AS i3, b AS k FROM g1) u3 USING (k)	-	\N	263
+C	count	bigint	count	bigint	sum	numeric	avg	numeric	min	bigint	max	integer
+r	5	3	-4294967284	3.3333333333333333	-2147483647	\N
+Q	VALUES ($1), ($2) OFFSET 46341	o	\N	160 140
+P	21	0	21	2
+C	column1	smallint
+Q	SELECT j2.s, count($1) FROM g0 AS j1 RIGHT JOIN g0 AS j2 ON false AND j2.a = j1."select" AND (int4(false) <= (j2.id & j1."select")) GROUP BY 1	-	\N	21 24 135 27 30 32 110 270 124
+P	21	2
+C	s	text	count	bigint
+G	int2 > int8
+G	int8 <= int8
+Q	SELECT false AS id0, CASE (true IS NULL) WHEN int82le(CAST('1' AS bigint), v.x1) THEN ('-1' = x2) WHEN (v.x1 > '1'::bigint) THEN ($1 NOT BETWEEN '0'::bigint AND $2) ELSE ('-9223372036854775808'::bigint >= '0'::bigint) END, ($3 * x2)::text AS x2, coalesce(coalesce(v.x1, v.x1), (v.x1 / '0'::smallint)) AS y3 FROM (SELECT CASE ('1'::bigint <= '2'::bigint) WHEN $4 THEN j1.s::text WHEN ('t' = false) THEN '9223372036854775807'::bigint::text ELSE coalesce(j1.s, ' 3 '::text) END AS "Mixed Case0", $5 AS x1, (@ (j1."select" & j1.b)) AS x2 FROM g0 AS j1 RIGHT JOIN g1 AS j2 ON j1.b = j2.b) v	-	\N	58 134 15 1 20 21 45 135 27 180 31 112 68 286 110 161 287 265 218 173 164 139
+P	20	-1	20	0	21	2	16	t	21	0
+C	id0	boolean	case	boolean	x2	text	y3	smallint
+r	f	\N	\N	0
+r	f	\N	\N	0
+r	f	\N	\N	0
+Q	SELECT j1.a, count(DISTINCT CASE $1 WHEN j1.id THEN j2.b WHEN j2.b THEN j2."select" ELSE j2."select" END), sum(DISTINCT 2) FROM g3 AS j1 JOIN g0 AS j2 ON j1.a = CASE $2 WHEN $3 THEN 3 WHEN '1'::smallint THEN j2."Mixed Case" ELSE $4 END AND j1.b = j2."Mixed Case" WHERE ((NULL::bigint BETWEEN '2'::bigint AND $5) IS NOT NULL) GROUP BY 1 HAVING (bool_and(($6 > $7)) IS NOT TRUE)	-	\N	153 39 1 21 23 43 45 25 26 27 30 174 32 196
+P	23	-1	21	-1	21	-32768	23	3	20	1	20	2147483648	20	-1
+C	a	integer	count	bigint	sum	bigint
+Q	SELECT CASE $1 WHEN NULL::smallint THEN q."select" WHEN NULL THEN q.s ELSE q.s END AS x0, (NOT false), coalesce((-2147483647), b) AS "Mixed Case2", CASE "Mixed Case" WHEN "Mixed Case" THEN q.s WHEN "Mixed Case" THEN q.s ELSE $2 END AS a3 FROM g3 AS q	o	\N	148 1 21 31
+P	21	182	25	- 5
+C	x0	text	?column?	boolean	Mixed Case2	integer	a3	text
+r	rows	1100	f7fb965f0b508c96
+G	bool::boolean
+Q	SELECT NULL::bigint::text, NULL::smallint, v.x2::text, '42'::character varying::text FROM (SELECT int4(g2."select"::boolean) AS a0, CASE WHEN f THEN coalesce(g2.s, ' 3 '::text) WHEN int48le(b, '3037000500') THEN CASE '3037000500'::bigint WHEN '0'::bigint THEN g2.s WHEN '2' THEN NULL::text ELSE g2.s END END AS y1, CASE WHEN (1 IS NOT NULL) THEN CASE WHEN f THEN 2147483647 WHEN g2."select" THEN CAST('2147483647' AS integer) END WHEN (h >= '9223372036854775807'::bigint) THEN coalesce(a, b) END AS x2 FROM g2 WHERE ((abs(mod(h, 100::smallint)) # h) = h) LIMIT $1) v	o	\N	39 42 1 20 21 44 25 207 288 31 70 122 198 124 231 161 164 169
+P	23	3
+C	text	text	int2	smallint	x2	text	text	text
+r	\N	\N	2147483647	42
+Q	SELECT k, i0, i3, u1.k FROM (SELECT id AS i0, a::bigint AS k FROM g1) u0 RIGHT JOIN ((SELECT id AS i1, id::bigint AS k FROM g2) u1 FULL JOIN (SELECT id AS i2, a AS k FROM g2) u2 USING (k) RIGHT JOIN (SELECT id AS i3, b AS k FROM g1) u3 USING (k)) USING (k)	-	\N	251
+C	k	bigint	i0	integer	i3	integer	k	bigint
+r	\N	\N	1	\N
+r	\N	\N	2	\N
+r	\N	\N	3	\N
+Q	SELECT CASE WHEN ('1'::bigint = '0') THEN (b >> b) WHEN ('2'::bigint <> g3.id) THEN CASE WHEN 'f' THEN a ELSE b END END AS y0 FROM g3	o	\N	19 42 21 87 221 38
+C	y0	integer
+r	rows	1100	1e6595c1a7f52bf4
+G	int8 + int2
+Q	VALUES (CASE '0'::bigint WHEN '0'::bigint THEN $1 WHEN '0'::bigint THEN '42'::text ELSE NULL::text END, ' 3 '::text, CASE $2 WHEN $3 THEN '0' WHEN '-1'::smallint THEN '7' ELSE 1 END, ('-9223372036854775808'::bigint + NULL::smallint))	o	\N	1 140 289
+P	25	42	21	1	21	0
+C	column1	text	column2	text	column3	integer	column4	bigint
+r	42	 3 	1	\N
+G	int2 >= int4
+Q	SELECT (CASE WHEN (true <> true) THEN ('9223372036854775807'::bigint + '1'::smallint) WHEN (q.id < '0'::bigint) THEN CASE WHEN true THEN CAST('1' AS bigint) WHEN $1 THEN '-1'::bigint END END IS NULL) AS "Mixed Case0", (('0'::smallint >= CASE WHEN $2 THEN b WHEN CAST(NULL AS boolean) THEN b END) OR (CASE b WHEN b THEN '-1' WHEN (-2147483647) THEN $3 ELSE CAST('2' AS smallint) END > (1 - $4))) AS x1 FROM g1 AS q	o	\N	58 80 42 1 21 253 107 290 13 51 289
+P	16	\N	16	t	21	2	21	2
+C	Mixed Case0	boolean	x1	boolean
+r	t	t
+r	t	t
+r	t	t
+Q	SELECT abs(mod('-1'::smallint, 100::smallint)) FROM g3 WHERE (('0'::bigint + $1) >= (($2 % '0'::smallint) / int2um('-1'::smallint)))	o	\N	21 25 207 190 68 205 267 116
+P	20	2	21	0
+E	22012	division by zero
+Q	SELECT s, (j1.h + $1), avg(DISTINCT CASE WHEN j1."select" THEN j1.a ELSE 46341 END), sum((j1.h & j1.h)), avg(coalesce(j1.a, j2.b, j1.id)) FROM g2 AS j1 JOIN g1 AS j2 USING (s) WHERE ((true OR j1.f) IS NOT NULL) GROUP BY 1, 2 HAVING (count(*) >= max(CASE j1."select" WHEN j1."select" THEN $2 WHEN NULL::boolean THEN j2.b ELSE j2.b END))	-	\N	39 80 19 1 21 23 43 264 25 60 67 141 47 101 32 76 33
+P	21	32767	23	7
+E	22003	smallint out of range
+Q	SELECT ('0'::smallint << (-1)) FROM (SELECT v.y2 AS x0, (@ $1) AS a1 FROM (SELECT (CAST('7' AS integer) > '1'::smallint) AS id0, y2 AS y1, (NULL::smallint / id3) AS y2, coalesce(NULL, '1'::character varying) AS a3 FROM (SELECT (CAST('3' AS integer) / '1') AS a0, '1'::text AS x1, '181'::text AS y2, $2 AS id3 WHERE int48gt(CASE WHEN true THEN '42'::text ELSE '0'::text END::integer, $3)) v WHERE (($4 * coalesce(id3, id3)) < coalesce(CASE a0 WHEN a0 THEN '-1'::bigint WHEN 0 THEN '2'::bigint ELSE '2'::bigint END, CASE WHEN true THEN '1'::bigint ELSE '-1'::bigint END))) v WHERE (id0 <> CAST('t' AS boolean))) v	o	\N	75 19 1 20 25 253 31 9 177 157 95 83 212 244 214 232 91
+P	21	-1	23	2	20	2	20	-1
+C	?column?	smallint
+G	({bool} OR {bool} OR {bool})
+Q	SELECT ('-1'::smallint > g3.a), CASE $1 WHEN '-1'::bigint THEN s WHEN $2 THEN '42'::text ELSE "select" END FROM g3 WHERE ("Mixed Case" OR "Mixed Case" OR true) LIMIT 4 OFFSET (-1)	o	\N	291 1 21 44 160 25 107
+P	20	\N	20	0
+E	2201X	OFFSET must not be negative
+Q	SELECT (- int8(CAST('0' AS smallint))), (~ int4mi(("Mixed Case2" - "Mixed Case2"), coalesce("Mixed Case2", "Mixed Case2"))) AS id1, (- "Mixed Case2") AS x2 FROM (SELECT CASE WHEN true THEN NULL::character varying ELSE $1 END::character varying AS x0, $2 AS id1, (CASE CAST('0' AS integer) WHEN (-1) THEN NULL WHEN $3 THEN '2' ELSE CAST('182' AS smallint) END + CASE WHEN true THEN $4 WHEN $5 THEN 0 END) AS "Mixed Case2") v	o	\N	7 238 19 42 1 20 31 3 89 121 255 232 215 57
+P	1043	x	20	0	23	1	23	0	16	t
+C	?column?	bigint	id1	integer	x2	integer
+r	0	181	-182
+G	wrong: wrong number of arguments
+Q	SELECT 1, int4pl(1) FROM g2	o	\N	21 292
+E	42883	function int4pl(integer) does not exist
+Q	SELECT f::smallint FROM g2	o	\N	21 259
+E	42846	cannot cast type boolean to smallint
+Q	SELECT bool_or(((g3."Mixed Case" NOT BETWEEN g3."Mixed Case" AND g3."Mixed Case") OR ('1'::smallint IS DISTINCT FROM $1) OR ($2 > $3))), g3.a FROM g3 GROUP BY 2	-	\N	181 134 291 151 196
+P	21	2	20	\N	20	0
+C	bool_or	boolean	a	integer
+r	t	\N
+r	t	-1
+r	t	0
+r	t	1
+r	t	2
+r	t	3
+r	t	7
+Q	SELECT ('2'::bigint = '0'::bigint), $1 AS "Mixed Case1", (true IS NULL) FROM g2 WHERE (CASE "select" WHEN f THEN h WHEN CAST('t' AS boolean) THEN h ELSE h END IS NOT NULL)	o	\N	39 58 1 21 25 38
+P	25	0
+C	?column?	boolean	Mixed Case1	text	?column?	boolean
+r	f	0	f
+r	f	0	f
+r	f	0	f
+r	f	0	f
+r	f	0	f
+G	int2 < int2
+Q	SELECT j1.a AS id0, ($1 < NULL::smallint) AS "Mixed Case1", ('-1'::smallint - j2.a) AS id2, (- j1.b) AS y3 FROM g3 AS j1 RIGHT JOIN g1 AS j2 ON j1.id = int42div(j2.a, '-1') AND false AND CASE '-1'::smallint WHEN '-1'::smallint THEN true WHEN $2 THEN j1."Mixed Case" ELSE j1."Mixed Case" END WHERE (CASE WHEN (false IS NULL) THEN CASE WHEN j1."Mixed Case" THEN $3 ELSE '2'::bigint END ELSE ('1'::bigint - $4) END IS NULL)	-	\N	58 7 19 1 21 24 135 25 27 94 293 226 276
+P	21	1	21	1	20	9223372036854775807	23	7
+C	id0	integer	Mixed Case1	boolean	id2	integer	y3	integer
+Q	SELECT CAST('9223372036854775808' AS bigint)	o	\N	232
+E	22003	value "9223372036854775808" is out of range for type bigint
+G	int2abs(int2)
+G	int8 % int8
+Q	SELECT coalesce($1, v.y0), (NOT true) AS y1 FROM (SELECT (int2abs('1'::smallint) * CASE WHEN "Mixed Case" THEN g3.a WHEN "Mixed Case" THEN $2 END) AS y0, (- abs('3037000500'::bigint)) AS "Mixed Case1", (('2147483648'::bigint % $3) BETWEEN $4 AND CASE g3.a WHEN g3.id THEN '1'::bigint WHEN g3.id THEN $5 ELSE CAST('0' AS bigint) END) AS x2 FROM g3 OFFSET 3) v WHERE (nullif('7', 3) IS NOT DISTINCT FROM ($6 / v.y0))	o	\N	148 153 90 238 42 1 20 21 160 25 166 31 112 9 294 295 14
+P	23	1	23	0	20	-1	20	1	20	\N	21	-1
+E	22012	division by zero
+G	int2up(int2)
+G	int8shl(int8, int4)
+Q	SELECT (+ int4(int2shl($1, v.id1))) FROM (SELECT (@ (g0."Mixed Case" % g0."Mixed Case")) AS y0, CASE WHEN (NOT true) THEN b WHEN ($2 <= '2'::smallint) THEN b END AS id1, g0."Mixed Case" AS a2, CASE WHEN false THEN NULL::text ELSE s END::character varying AS "Mixed Case3" FROM g0 WHERE ((CASE '0'::smallint WHEN NULL::smallint THEN CAST('2' AS smallint) WHEN '2'::smallint THEN $3 ELSE '-1'::smallint END - int2up('0'::smallint)) IS DISTINCT FROM abs((- '32767')))) v WHERE (int8shl('1'::bigint, 2) > (+ '2'::smallint))	o	\N	148 181 40 82 170 15 19 42 1 20 21 25 201 176 277 206 296 35 126 278 297 64
+P	21	-1	21	0	21	0
+E	42725	operator is not unique: - unknown
+Q	SELECT NULL::text, s AS id1 FROM g1 WHERE true LIMIT 1 OFFSET 4	o	\N	21 44 160 25
+C	text	text	id1	text
+G	int4um(int4)
+G	int84lt(int8, int4)
+Q	SELECT ((id2 + 3) + int4um(id2)) AS x0, ((@ id2) NOT BETWEEN id2 AND id2) FROM (SELECT int84lt(NULL::bigint, '2147483647') AS a0, int2up($1) AS x1, CASE '1'::bigint WHEN $2 THEN "Mixed Case1" WHEN '2'::bigint THEN $3 ELSE "Mixed Case1" END AS id2 FROM (SELECT CAST('1' AS text) AS a0, coalesce(int24pl('2'::smallint, $4), CASE WHEN CAST('f' AS boolean) THEN '7' ELSE $5 END) AS "Mixed Case1", coalesce($6::text, '0'::text) AS y2, (((-1) & 7) | (-1)) AS id3 LIMIT (-1)) v WHERE $7 LIMIT 3) v WHERE (coalesce(id2, $8, id2) <> (+ (-1))) LIMIT 3 OFFSET (-1)	o	\N	134 82 15 19 1 20 44 160 25 31 101 103 296 110 18 118 53 298 299 232 139
+P	21	-1	20	2	23	7	23	-2147483647	23	2	25	\N	16	f	23	7
+E	2201X	OFFSET must not be negative
+Q	SELECT $1 AS y0, CASE CASE NULL::smallint WHEN CAST(NULL AS smallint) THEN 0 WHEN '0'::smallint THEN CAST('1' AS integer) ELSE 2 END WHEN coalesce(3, $2) THEN ($3 <> '0'::smallint) WHEN (~ (-2147483648)) THEN ('-9223372036854775808'::bigint = 0) ELSE $4 END, CASE int82le($5, '-1'::smallint) WHEN true THEN (NULL - $6) WHEN (1 IS NOT NULL) THEN '-1'::smallint::smallint ELSE (~ '1'::smallint) END, true AS x3	o	\N	39 1 31 176 144 99 265 173 232 111 57
+P	25	42	23	7	23	3	16	\N	20	2	21	-1
+C	y0	text	case	boolean	case	smallint	x3	boolean
+r	42	\N	-2	t
+Q	SELECT (j2.id / '0'::smallint) AS "Mixed Case0", (j2."select" AND $1), j1.s, CAST(NULL AS text) AS "Mixed Case3" FROM g1 AS j1 JOIN g2 AS j2 ON (NOT j2."select") AND j1.b = j2.b AND j2."select"	-	\N	148 227 21 43 24 27 95
+P	16	f
+C	Mixed Case0	integer	?column?	boolean	s	text	Mixed Case3	text
+Q	SELECT CAST('-1' AS integer) AS a0, CASE NULL::boolean WHEN true THEN s WHEN $1 THEN CAST(' 3 ' AS text) ELSE s END AS "Mixed Case1" FROM g1	o	\N	1 21
+P	16	f
+C	a0	integer	Mixed Case1	text
+r	-1	-7
+r	-1	1
+r	-1	1
+Q	SELECT (- 7)	o	\N	7 232
+C	?column?	integer
+r	-7
+G	int8 >= int4
+Q	SELECT (int4div(nullif(a2, a2), (a2 % 0)) & int2(a2)::integer) FROM (SELECT ('42'::character varying::character varying IS NULL) AS x0, $1::character varying::text AS a1, (CASE true WHEN false THEN '-1'::smallint WHEN 'f' THEN $2 ELSE '-1'::smallint END * 3) AS a2, (nullif($3, '2'::smallint) <> nullif(2147483646, $4)) AS x3 WHERE ('0'::bigint >= 10) OFFSET 4) v WHERE ('f' AND x3)	o	\N	58 227 1 20 160 25 112 239 179 102 35 110 108 300 232 14 215 169
+P	1043	42	21	1	21	2	23	-1
+C	?column?	integer
+Q	VALUES (coalesce(coalesce($1, $2, CAST('x' AS character varying)), '1'::character varying), '1'::character varying)	o	\N	140 31 101
+P	1043	42	1043	42
+C	column1	character varying	column2	character varying
+r	42	1
+Q	SELECT k, i0, i3, u1.k FROM (SELECT id AS i0, a AS k FROM g1) u0 FULL JOIN (SELECT id AS i1, a::bigint AS k FROM g2) u1 USING (k) JOIN ((SELECT id AS i2, a::bigint AS k FROM g1) u2 LEFT JOIN (SELECT id AS i3, id AS k FROM g1) u3 USING (k)) USING (k)	-	\N	251
+C	k	bigint	i0	integer	i3	integer	k	bigint
+r	3	3	3	3
+r	3	3	3	3
+r	7	1	\N	\N
+r	7	1	\N	\N
+r	7	2	\N	\N
+r	7	2	\N	\N
+G	int4 / int8
+G	int8gt(int8, int8)
+G	mod(int8, int8)
+Q	SELECT ((- NULL::bigint) / (0 / column3))::text AS id0, lcm(mod((CASE 't' WHEN $1 THEN column3 WHEN 't' THEN (-1) ELSE column3 END << nullif(column3, '-1')), 7), gcd(column3, 12)) AS y1, ((column3 / mod(NULL::bigint, $2)) IS NOT NULL) AS x2 FROM (VALUES ($3, '0'::smallint, 1), ('1'::text, $4, 2), ('1'::text, '0', $5), (CAST('no' AS text), '1'::smallint, NULL::integer) LIMIT 1 OFFSET $6) v WHERE int8gt(('9223372036854775807'::bigint - column3), ($7 - '-1'::bigint))	o	\N	39 238 1 20 44 160 140 25 81 301 106 276 235 187 164 302 79 303 14
+P	16	f	20	-1	25	-7	21	182	23	\N	23	1	20	\N
+E	42883	operator does not exist: text = boolean
+Q	SELECT '32768'::smallint	o	\N	232
+E	22003	value "32768" is out of range for type smallint
+G	int2ne(int2, int2)
+Q	SELECT j1."Mixed Case"::text AS x0 FROM g1 AS j1 LEFT JOIN g0 AS j2 ON j2.id = j1.a AND (coalesce($1, '1'::smallint) BETWEEN '0'::smallint AND CASE CAST('t' AS boolean) WHEN CAST('f' AS boolean) THEN '1'::smallint WHEN $2 THEN $3 ELSE '1'::smallint END) WHERE (int2ne(CASE j2.id WHEN j1.a THEN '0'::smallint WHEN j1.id THEN '1'::smallint ELSE $4 END, CASE false WHEN true THEN '1'::smallint WHEN true THEN $5 ELSE '1'::smallint END) IS NOT NULL)	-	\N	153 39 1 21 59 24 25 27 31 304 169
+P	21	1	16	t	21	2	21	-1	21	-1
+C	x0	text
+r	\N
+r	42
+r	é😀
+G	DELETE
+Q	DELETE FROM g2 WHERE ((- h) <> CASE '1' WHEN CAST('0' AS bigint) THEN $1 WHEN '0'::bigint THEN $2 ELSE '9223372036854775807'::bigint END)	-	g2	170 1 305 250
+P	20	2147483648	20	-1
+E	42883	operator does not exist: text = bigint
+Q	SELECT (id / CAST('-1' AS smallint)) AS "Mixed Case0", CASE WHEN false THEN "Mixed Case" WHEN true THEN "select" END FROM g0 WHERE ('2'::bigint BETWEEN $1 AND '1'::bigint) LIMIT (int2xor($2, $3) + ($4 - '2'))	o	\N	153 42 21 44 25 3 74 13 95
+P	20	1	21	0	21	\N	23	0
+C	Mixed Case0	integer	case	integer
+G	wrong: no operator
+Q	SELECT 1 FROM g2 WHERE (true > 1)	o	\N	21 25 306
+E	42883	operator does not exist: boolean > integer
+Q	SELECT $1 FROM g1	o	\N	21
+P	1043	1
+C	?column?	character varying
+r	1
+r	1
+r	1
+Q	SELECT j1.s AS "Mixed Case0", nullif(7, j2."Mixed Case"), '42'::text, 0 AS y3 FROM g2 AS j1 JOIN g0 AS j2 ON ((j2.f IS NULL) OR (j1.f <= j1.f)) AND j1.a = j2.a	-	\N	58 80 21 43 24 27 155 14
+C	Mixed Case0	text	nullif	integer	text	text	y3	integer
+G	UNION ALL
+Q	(SELECT CASE CASE '2' WHEN '0'::bigint THEN '1'::bigint WHEN '2' THEN '0'::bigint ELSE '1'::bigint END WHEN ('-9223372036854775808'::bigint & '2') THEN ($1 * $2) WHEN ('9223372036854775807'::bigint + $3) THEN ($4 >> $5) ELSE ('1'::bigint # $6) END AS "Mixed Case0" FROM g3 AS j1 LEFT JOIN g0 AS j2 ON (j1."Mixed Case" OR j1."Mixed Case") AND j1.a = j2."select" AND ((NOT j1."Mixed Case") > (false OR true))) UNION ALL (SELECT '2'::bigint AS id0 FROM g2)	-	\N	148 80 1 21 59 24 307 27 159 281 129 271 289 158
+P	20	-2147483649	20	-1	21	2	20	1	23	7	20	-1
+E	42883	operator does not exist: text = bigint
+Q	SELECT 'x'::character varying AS y0, true, true	o	\N	232
+C	y0	character varying	?column?	boolean	?column?	boolean
+r	x	t	t
+Q	SELECT CASE WHEN ('-7'::text IS NOT NULL) THEN ('-1'::bigint * '0'::bigint) ELSE coalesce('0', $1) END, ($2 IS NULL) AS y1 FROM g3 AS j1 LEFT JOIN g0 AS j2 ON (j1."Mixed Case" AND j1."Mixed Case") AND j1.b = (j2."Mixed Case" & j2."Mixed Case")	-	\N	39 58 227 19 21 59 24 27 31 110 271
+P	20	2	21	2
+C	coalesce	bigint	y1	boolean
+r	rows	1100	465a9b76d96a8f85
+Q	SELECT avg(DISTINCT (CASE NULL::bigint WHEN $1 THEN 2 WHEN $2 THEN 2 ELSE NULL::integer END << CASE WHEN g3."Mixed Case" THEN '2147483646' WHEN false THEN g3.a END)), g3.a FROM g3 GROUP BY g3.a	-	\N	42 1 141 106
+P	20	-1	20	-1
+C	avg	numeric	a	integer
+r	\N	\N
+r	\N	-1
+r	\N	0
+r	\N	1
+r	\N	2
+r	\N	3
+r	\N	7
+Q	SELECT abs(gcd(CAST('0' AS bigint), mod($1, 1000)))::text AS "Mixed Case0", (('2'::smallint <= '-1'::smallint) OR (b IS NULL)) FROM g3 AS q WHERE (CASE q."Mixed Case" WHEN false THEN '-1' WHEN q."Mixed Case" THEN '32767' ELSE $2 END IN (int2div($3, '-1'::smallint)))	o	\N	154 58 80 1 21 25 28 277 204 164
+P	20	-1	21	-1	21	-1
+C	Mixed Case0	text	?column?	boolean
+Q	SELECT (~ CASE (3 >> $1) WHEN int4(g2."select") THEN CASE a WHEN g2.b THEN id WHEN $2 THEN a ELSE id END WHEN (- a) THEN int4abs(a) ELSE g2.s::integer END), (NULL::bigint >> CASE WHEN g2.f THEN $3 ELSE id END)::text FROM g2 LIMIT NULL::integer OFFSET $4	o	\N	7 19 1 21 44 160 87 124 119 158 164 91 57
+P	23	\N	23	7	23	7	23	1
+C	?column?	integer	text	text
+r	-43	\N
+r	6	\N
+r	-43	\N
+r	-2	\N
+G	int4 > int8
+Q	SELECT CASE 2147483646 WHEN $1 THEN 1 WHEN 0 THEN 3 ELSE NULL::integer END FROM (SELECT CASE WHEN int8ne('0'::bigint, '-2147483649'::bigint) THEN j1.s::text ELSE 'A'::text::text END AS x0, coalesce(j1.h::text, CAST('0' AS bigint)::text) AS id1, ('1'::bigint < (~ j1.h)) AS x2, (int42eq(j2.a, '2'::smallint) <> (j1.a > CAST('1' AS bigint))) AS a3 FROM g2 AS j1 LEFT JOIN g0 AS j2 ON j1.id = j2."select") v WHERE x2	-	\N	19 1 20 21 59 45 25 27 253 31 157 308 208 188 164 131 139 111
+P	23	0
+C	case	integer
+r	\N
+Q	SELECT '42'::text::character varying WHERE (true OR true) OFFSET 2	o	\N	80 160 25 232 64
+C	varchar	character varying
+Q	SELECT ('2'::smallint IS NULL), int4pl(nullif(g3.b, id), CASE '0'::bigint WHEN '2'::bigint THEN NULL::integer WHEN CAST('1' AS bigint) THEN NULL ELSE (-1) END) FROM g3 LIMIT $1	o	\N	58 1 21 44 62 14
+P	23	1
+C	?column?	boolean	int4pl	integer
+r	f	2
+Q	VALUES (CAST('2' AS smallint)), ($1), ($2), ('0'::smallint)	o	\N	140
+P	21	\N	21	2
+C	column1	smallint
+r	2
+r	\N
+r	2
+r	0
+Q	SELECT s::text AS "Mixed Case0", s AS a1 FROM g1	o	\N	21 139
+C	Mixed Case0	text	a1	text
+r	-7	-7
+r	1	1
+r	1	1
+G	wrong: WHERE of an integer
+Q	SELECT 1 FROM g0 WHERE 1	o	\N	21 25 309
+E	42804	argument of WHERE must be type boolean, not type integer
+F	SELECT $1 FROM g0 WHERE (1) IS TRUE
+P	23	1
+E	42804	argument of IS TRUE must be type boolean, not type integer
+Q	SELECT s, s AS "Mixed Case1", a, b AS a3 FROM g0 WHERE true	o	\N	21 25
+C	s	text	Mixed Case1	text	a	integer	a3	integer
+Z	322	b2205b5f716dad39

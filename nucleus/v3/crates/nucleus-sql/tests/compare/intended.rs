@@ -75,8 +75,9 @@ fn untyped(sql: &str) -> bool {
         ends(words[0]) && (output || operator(words[1]) && begins(words[2]))
     };
     let before = |words: &[&str]| {
-        let alone = words[0].strip_prefix('(');
-        alone.is_some_and(|word| operator(word.trim_start_matches('('))) && begins(words[1])
+        // `(+ '2')`, and `max((+ '2'))`.
+        let alone = words[0].rsplit_once('(');
+        alone.is_some_and(|(_, word)| operator(word)) && begins(words[1])
     };
     words.windows(3).any(between)
         || words.windows(2).any(before)
@@ -131,7 +132,6 @@ pub const INTENDED: &[Line] = &[
             "{T} NOT IN (",
             "BETWEEN {T}",
             "DISTINCT FROM {T}",
-            " HAVING count(",
         ]),
         reason: "The function cards of C-4b, each for its functions.",
     },

@@ -195,6 +195,7 @@ I|20|+7|7
 I|20| 12 |12
 I|20|\t5\n|5
 I|20|\v5\f|5
+I|20|\r5\r|5
 I|20|- 5|22P02 invalid input syntax for type bigint: "- 5"
 I|20|--5|22P02 invalid input syntax for type bigint: "--5"
 I|20|+|22P02 invalid input syntax for type bigint: "+"
@@ -220,6 +221,9 @@ I|20|-9223372036854775808|-9223372036854775808
 I|20|-9223372036854775809|22003 value "-9223372036854775809" is out of range for type bigint
 I|20|9223372036854775809|22003 value "9223372036854775809" is out of range for type bigint
 I|20|9223372036854775807x|22P02 invalid input syntax for type bigint: "9223372036854775807x"
+I|20|32769x|22P02 invalid input syntax for type bigint: "32769x"
+I|20|2147483649x|22P02 invalid input syntax for type bigint: "2147483649x"
+I|20|9223372036854775809x|22P02 invalid input syntax for type bigint: "9223372036854775809x"
 I|20|32770x|22P02 invalid input syntax for type bigint: "32770x"
 I|20|2147483650x|22P02 invalid input syntax for type bigint: "2147483650x"
 I|20|9223372036854775810x|22003 value "9223372036854775810x" is out of range for type bigint
@@ -275,6 +279,7 @@ I|21|+7|7
 I|21| 12 |12
 I|21|\t5\n|5
 I|21|\v5\f|5
+I|21|\r5\r|5
 I|21|- 5|22P02 invalid input syntax for type smallint: "- 5"
 I|21|--5|22P02 invalid input syntax for type smallint: "--5"
 I|21|+|22P02 invalid input syntax for type smallint: "+"
@@ -300,6 +305,9 @@ I|21|-9223372036854775808|22003 value "-9223372036854775808" is out of range for
 I|21|-9223372036854775809|22003 value "-9223372036854775809" is out of range for type smallint
 I|21|9223372036854775809|22003 value "9223372036854775809" is out of range for type smallint
 I|21|9223372036854775807x|22003 value "9223372036854775807x" is out of range for type smallint
+I|21|32769x|22P02 invalid input syntax for type smallint: "32769x"
+I|21|2147483649x|22003 value "2147483649x" is out of range for type smallint
+I|21|9223372036854775809x|22003 value "9223372036854775809x" is out of range for type smallint
 I|21|32770x|22003 value "32770x" is out of range for type smallint
 I|21|2147483650x|22003 value "2147483650x" is out of range for type smallint
 I|21|9223372036854775810x|22003 value "9223372036854775810x" is out of range for type smallint
@@ -355,6 +363,7 @@ I|23|+7|7
 I|23| 12 |12
 I|23|\t5\n|5
 I|23|\v5\f|5
+I|23|\r5\r|5
 I|23|- 5|22P02 invalid input syntax for type integer: "- 5"
 I|23|--5|22P02 invalid input syntax for type integer: "--5"
 I|23|+|22P02 invalid input syntax for type integer: "+"
@@ -380,6 +389,9 @@ I|23|-9223372036854775808|22003 value "-9223372036854775808" is out of range for
 I|23|-9223372036854775809|22003 value "-9223372036854775809" is out of range for type integer
 I|23|9223372036854775809|22003 value "9223372036854775809" is out of range for type integer
 I|23|9223372036854775807x|22003 value "9223372036854775807x" is out of range for type integer
+I|23|32769x|22P02 invalid input syntax for type integer: "32769x"
+I|23|2147483649x|22P02 invalid input syntax for type integer: "2147483649x"
+I|23|9223372036854775809x|22003 value "9223372036854775809x" is out of range for type integer
 I|23|32770x|22P02 invalid input syntax for type integer: "32770x"
 I|23|2147483650x|22003 value "2147483650x" is out of range for type integer
 I|23|9223372036854775810x|22003 value "9223372036854775810x" is out of range for type integer

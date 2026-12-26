@@ -472,6 +472,23 @@ pub const SHAPES: &[(&str, &[&str], &str)] = &[
         "SELECT a FROM g3 GROUP BY a HAVING count({int4}) > 1",
     ),
     (
+        "HAVING of a count",
+        &["g3"],
+        "SELECT {int4}, count(*) FROM g3 GROUP BY 1 HAVING count(*) > 1",
+    ),
+    (
+        "arithmetic on a count and a sum",
+        &["g3"],
+        "SELECT g3.a, count(*) + 1, sum({int4}) * 2 - count({text}) FROM g3 GROUP BY g3.a \
+         HAVING sum({int4}) + count(*) > 1 - count({bool})",
+    ),
+    (
+        "HAVING of two aggregates",
+        &["g3"],
+        "SELECT g3.b, max({int4}) FROM g3 GROUP BY g3.b \
+         HAVING count({int4}) <= count(*) AND sum({int4}) >= min({int4})",
+    ),
+    (
         "HAVING of an int4",
         &["g3"],
         "SELECT g3.a, count(*) FROM g3 GROUP BY g3.a HAVING max({int4}) > 0",
@@ -653,6 +670,10 @@ pub const CLAUSES: &[(&str, &str)] = &[
     (
         "HAVING over a join",
         "SELECT count(*) FROM g1 JOIN g2 ON g1.a = g2.a HAVING max(g1.a) > 0",
+    ),
+    (
+        "a count in a HAVING over a join",
+        "SELECT count(*) FROM g1 JOIN g2 ON g1.a = g2.a HAVING count(*) > 0",
     ),
     (
         "a merged column as a key",
@@ -1037,7 +1058,7 @@ impl Grammar {
                         let values = self.types.iter().filter(of);
                         let values = values.map(|ty| (OF_A_VALUE, format!("{{{}}}", short(*ty))));
                         // Without a literal of these, there are those of an aggregate.
-                        let made = [(20, "sum({int4})"), (1700, "avg({int4})")];
+                        let made = [(1700, "avg({int4})")];
                         let made = made
                             .iter()
                             .filter(|(ty, _)| of(&ty) && !self.types.contains(ty))
@@ -1677,13 +1698,20 @@ impl<'a> Generator<'a> {
         }
         let filter = self.rng.percent(30).then(|| self.expr(BOOL, 2, &scope));
         let having = self.rng.percent(30).then(|| {
-            let text = *self.rng.pick(&[
-                "(max({int4}) > 0)",
-                "(min({text}) IS NOT NULL)",
-                "bool_or({bool})",
-                "(bool_and({bool}) IS NOT TRUE)",
+            let counts = "a count in a HAVING over a join";
+            let other = "a condition of a HAVING";
+            let (tag, text) = *self.rng.pick(&[
+                (other, "(max({int4}) > 0)"),
+                (other, "(min({text}) IS NOT NULL)"),
+                (other, "bool_or({bool})"),
+                (other, "(bool_and({bool}) IS NOT TRUE)"),
+                (counts, "(count(*) > 1)"),
+                (counts, "(count(*) * 2 > count({int4}) + 1)"),
+                (counts, "(sum({int4}) - count(*) < 10)"),
+                (counts, "(count({text}) <= count(DISTINCT {int4}))"),
+                (counts, "(count(*) >= max({int4}))"),
             ]);
-            let rule = rule("a condition of a HAVING".to_owned(), BOOL, text, 0, (0, 0));
+            let rule = rule(tag.to_owned(), BOOL, text, 0, (0, 0));
             self.form(&rule, 2, &scope)
         });
         let groups = Some(Groups { keys, having });
@@ -1820,6 +1848,7 @@ impl<'a> Generator<'a> {
                     "groups of a join"
                     | "aggregates of a join"
                     | "HAVING over a join"
+                    | "a count in a HAVING over a join"
                     | "a merged column as a key"
                     | "an aggregate of a merged column" => self.grouped(world),
                     "USING over joins" | "aggregates over USING over joins" => self.chain(world),
