@@ -5,14 +5,17 @@
 //! bool `t` `f`; integers and times as numbers; floats as their bits in hex; numeric `NaN`
 //! `inf` `-inf` `-150:2` for -1.50; text, bytea and uuid in hex; interval `months/days/micros`;
 //! jsonb `n` `t` `f` `#150:2` `"hex` `[a,b]` `{hex=a,hex=b}`; arrays `2@1*3@0|a;b;N;…`.
+//! A type is its name, `[]` for the array, `#n` for a modifier, `~n` for a collation.
 #![allow(dead_code)]
 
+use std::collections::BTreeMap;
+
 use nucleus_codec::{
-    Array, CodecError, Datum, Decimal, Dimension, Interval, NewColumn, Numeric, Scalar, Stored,
-    TableDef, ToastPointer, Type, Value, encode_array, unique_id,
+    Array, CodecError, Datum, Decimal, Declared, Dimension, Interval, NewColumn, Numeric, Scalar,
+    Stored, TableDef, ToastPointer, Type, Value, encode_array, unique_id,
 };
 
-pub const SCALARS: [(Scalar, &str); 16] = [
+pub const SCALARS: [(Scalar, &str); 17] = [
     (Scalar::Bool, "bool"),
     (Scalar::Int2, "int2"),
     (Scalar::Int4, "int4"),
@@ -21,6 +24,7 @@ pub const SCALARS: [(Scalar, &str); 16] = [
     (Scalar::Float8, "float8"),
     (Scalar::Numeric, "numeric"),
     (Scalar::Text, "text"),
+    (Scalar::Bpchar, "bpchar"),
     (Scalar::Bytea, "bytea"),
     (Scalar::Date, "date"),
     (Scalar::Time, "time"),
@@ -37,10 +41,38 @@ pub fn types() -> impl Iterator<Item = Type> {
     scalars.flat_map(|scalar| [Type::from(scalar), Type::array(scalar)])
 }
 
-pub fn ty(name: &str) -> Type {
+/// The type of a column.
+pub fn declared(name: &str) -> Declared {
+    let (name, collation) = name.split_once('~').unwrap_or((name, ""));
+    let (name, typmod) = name.split_once('#').unwrap_or((name, "-1"));
     let (name, array) = name.strip_suffix("[]").map_or((name, false), |n| (n, true));
-    let scalar = SCALARS.iter().find(|(_, known)| *known == name).unwrap().0;
-    Type { scalar, array }
+    let known = SCALARS.iter().find(|(_, known)| *known == name);
+    let ty = known.map_or(Scalar::Text, |known| known.0);
+    let own = Type { scalar: ty, array };
+    let oid = match (name, array) {
+        ("varchar", false) => 1043,
+        ("varchar", true) => 1015,
+        _ => oid(own),
+    };
+    let collates = matches!(ty, Scalar::Text | Scalar::Bpchar);
+    let collation = match collation {
+        "" if collates => 100,
+        "" => 0,
+        other => other.parse().unwrap(),
+    };
+    let declared = Declared::new(oid, typmod.parse().unwrap(), collation).unwrap();
+    assert_eq!(declared.ty(), own, "{name}");
+    declared
+}
+
+pub fn ty(name: &str) -> Type {
+    declared(name).ty()
+}
+
+/// Its OID; text's for text and varchar.
+pub fn oid(ty: Type) -> u32 {
+    let mut oids = (0..5000).filter(|oid| Type::of(*oid) == Some(ty));
+    oids.next().unwrap()
 }
 
 pub fn hex(bytes: &[u8]) -> String {
@@ -81,7 +113,7 @@ pub fn row_bytes(ty: Type, text: &str) -> Vec<u8> {
         encode_array(ty.scalar, &shape, values, &mut out).unwrap();
         return out;
     }
-    let digits;
+    let mut pairs = Vec::new();
     let bytes;
     let value = match ty.scalar {
         Scalar::Bool => Value::Bool(text == "t"),
@@ -98,19 +130,15 @@ pub fn row_bytes(ty: Type, text: &str) -> Vec<u8> {
             "NaN" => Numeric::NaN,
             "inf" => Numeric::Infinity,
             "-inf" => Numeric::NegInfinity,
-            _ => {
-                let (negative, scale, all) = decimal(text);
-                digits = all;
-                Numeric::Finite(Decimal {
-                    negative,
-                    scale,
-                    digits: &digits,
-                })
-            }
+            _ => Numeric::Finite(decimal(text, &mut pairs)),
         }),
         Scalar::Text => {
             bytes = unhex(text);
             Value::Text(std::str::from_utf8(&bytes).unwrap())
+        }
+        Scalar::Bpchar => {
+            bytes = unhex(text);
+            Value::Bpchar(std::str::from_utf8(&bytes).unwrap())
         }
         Scalar::Bytea => {
             bytes = unhex(text);
@@ -127,67 +155,74 @@ pub fn row_bytes(ty: Type, text: &str) -> Vec<u8> {
             })
         }
         Scalar::Jsonb => {
-            assert_eq!(json(text, &mut out), "");
-            return out;
+            let (node, rest) = json(text);
+            assert_eq!(rest, "");
+            return [vec![1], node].concat();
         }
     };
     value.encode(ty, &mut out).unwrap();
     out
 }
 
-fn decimal(text: &str) -> (bool, u16, Vec<u8>) {
+fn decimal<'b>(text: &str, pairs: &'b mut Vec<u8>) -> Decimal<'b> {
     let (digits, scale) = text.split_once(':').unwrap();
     let digits = digits.strip_prefix('-').unwrap_or(digits);
-    let digits = digits.bytes().map(|digit| digit - b'0').collect();
-    (text.starts_with('-'), scale.parse().unwrap(), digits)
+    let digits: Vec<u8> = digits.bytes().map(|digit| digit - b'0').collect();
+    let negative = text.starts_with('-');
+    Decimal::of_digits(negative, scale.parse().unwrap(), &digits, pairs).unwrap()
 }
 
-/// Write a node as `C-T6-rows-schema-indexes.md` 2.1 says, by hand; what follows it is left.
-fn json<'t>(text: &'t str, out: &mut Vec<u8>) -> &'t str {
+/// `len(x)` of docs/C-T6-rehost.md 3.1, by hand.
+fn length(len: usize) -> Vec<u8> {
+    match u8::try_from(len) {
+        Ok(len) if len <= 252 => vec![len],
+        _ => [&[0xFD], &u16::try_from(len).unwrap().to_be_bytes()[..]].concat(),
+    }
+}
+
+/// The bytes of a node as docs/C-T6-rehost.md 3.1 says, by hand, and what follows it. An input
+/// function's work is done too: the keys in their order, the last of those that are the same.
+fn json(text: &str) -> (Vec<u8>, &str) {
     let end = text.find([',', ']', '}', '=']).unwrap_or(text.len());
     let (word, rest) = text.split_at(end);
-    let sized = |bytes: &[u8], out: &mut Vec<u8>| {
-        out.extend(u32::try_from(bytes.len()).unwrap().to_be_bytes());
-        out.extend(bytes);
-    };
-    match text.as_bytes()[0] {
-        b'n' => out.push(0),
-        b'f' => out.push(1),
-        b't' => out.push(2),
-        b'#' => {
-            let (negative, scale, digits) = decimal(&word[1..]);
-            out.extend([3, u8::from(negative)]);
-            out.extend(u32::from(scale).to_be_bytes());
-            sized(&digits, out);
-        }
-        b'"' => {
-            out.push(4);
-            sized(&unhex(&word[1..]), out);
-        }
+    let sized = |bytes: Vec<u8>| [length(bytes.len()), bytes].concat();
+    let node = match text.as_bytes()[0] {
+        b'n' => vec![0],
+        b'f' => vec![1],
+        b't' => vec![2],
+        b'#' => [
+            vec![3],
+            sized(row_bytes(Scalar::Numeric.into(), &word[1..])),
+        ]
+        .concat(),
+        b'"' => [vec![4], sized(unhex(&word[1..]))].concat(),
         open => {
-            let object = open == b'{';
-            out.push(if object { 6 } else { 5 });
-            let place = out.len();
-            out.extend([0; 4]);
-            let (mut count, mut left) = (0_u32, &text[1..]);
+            let mut left = &text[1..];
+            let (mut elements, mut pairs) = (Vec::new(), BTreeMap::new());
             while !left.starts_with([']', '}']) {
                 left = left.strip_prefix(',').unwrap_or(left);
-                if object {
+                if open == b'[' {
+                    let (node, rest) = json(left);
+                    elements.push(node);
+                    left = rest;
+                } else {
                     let (key, value) = left.split_once('=').unwrap();
-                    sized(&unhex(key), out);
-                    left = value;
+                    let (node, rest) = json(value);
+                    pairs.insert((key.len(), unhex(key)), node);
+                    left = rest;
                 }
-                left = json(left, out);
-                count += 1;
             }
-            out[place..place + 4].copy_from_slice(&count.to_be_bytes());
-            return &left[1..];
+            let count = length(elements.len() + pairs.len());
+            let pairs = pairs.into_iter();
+            elements.extend(pairs.map(|((_, key), node)| [sized(key), node].concat()));
+            let tag = if open == b'[' { 5 } else { 6 };
+            return ([vec![tag], count, elements.concat()].concat(), &left[1..]);
         }
-    }
-    rest
+    };
+    (node, rest)
 }
 
-/// A value of a row in the notation: `N`, `@id/len/chunks` for one outside, or a value.
+/// A value of a row in the notation: `N`, `@id/len` for one outside, or a value.
 pub fn datum<'b>(ty: Type, text: &str, bytes: &'b mut Vec<u8>) -> Option<Datum<'b>> {
     if text == "N" {
         return None;
@@ -197,7 +232,6 @@ pub fn datum<'b>(ty: Type, text: &str, bytes: &'b mut Vec<u8>) -> Option<Datum<'
         return Some(Datum::Toast(ToastPointer {
             id: unhex(parts[0]).try_into().unwrap(),
             len: parts[1].parse().unwrap(),
-            chunks: parts[2].parse().unwrap(),
         }));
     }
     *bytes = row_bytes(ty, text);
@@ -381,7 +415,7 @@ impl Dice {
                 0 => self.one_of(&["NaN", "inf", "-inf"]).to_owned(),
                 _ => self.finite(),
             },
-            Scalar::Text => {
+            Scalar::Text | Scalar::Bpchar => {
                 self.bytes(&["61", "62", "42", "c3a9", "20", "7e", "e697a5", "00", "01"])
             }
             Scalar::Bytea => self.bytes(&["00", "01", "7f", "80", "ff"]),
@@ -426,7 +460,7 @@ pub fn apply(def: Option<&TableDef>, op: &str) -> Result<TableDef, CodecError> {
     let number = || words[1].parse().unwrap();
     let new = |name: &str, of: &str, not_null| NewColumn {
         name: name.to_owned(),
-        ty: ty(of),
+        ty: declared(of),
         not_null,
     };
     let Some(def) = def else {
@@ -479,7 +513,7 @@ pub fn encode_row(def: &TableDef, values: &str) -> Result<Vec<u8>, CodecError> {
 }
 
 /// What a row shows under a definition: for each column that is there `N`, `=` and its value's
-/// bytes, or `@id/len/chunks`; and `XX001` for one that is damaged. Every value is decoded.
+/// bytes, or `@id/len`; and `XX001` for one that is damaged. Every value is decoded.
 pub fn show_row(def: &TableDef, row: &[u8]) -> String {
     let read = || -> Result<String, CodecError> {
         let mut reader = def.read_row(row)?;
@@ -488,9 +522,7 @@ pub fn show_row(def: &TableDef, row: &[u8]) -> String {
             assert_eq!(def.columns()[usize::from(field.number) - 1], *field.column);
             shown.push(match field.stored {
                 None => "N".to_owned(),
-                Some(Stored::Toast(ToastPointer { id, len, chunks })) => {
-                    format!("@{}/{len}/{chunks}", hex(&id))
-                }
+                Some(Stored::Toast(ToastPointer { id, len })) => format!("@{}/{len}", hex(&id)),
                 Some(Stored::Inline(bytes)) => {
                     Value::decode(field.column.ty(), bytes)?;
                     format!("={}", hex(bytes))
@@ -508,6 +540,7 @@ impl Dice {
         let all: Vec<String> = SCALARS
             .iter()
             .flat_map(|(_, name)| [(*name).to_owned(), (*name).to_owned(), format!("{name}[]")])
+            .chain(["varchar#24", "numeric#786438", "text[]~950"].map(str::to_owned))
             .collect();
         let all: Vec<&str> = all.iter().map(String::as_str).collect();
         let most = self.one_of(&[5, 5, 5, 5, 5, 20]);
@@ -557,9 +590,9 @@ impl Dice {
             let may = planted || !column.not_null();
             match self.below(8) {
                 0 | 1 if may => "N".to_owned(),
-                2 if self.below(3) == 0 => {
+                2 if column.ty().width().is_none() => {
                     let id = unique_id(1, self.below(1000), 2, 3);
-                    format!("@{}/{}/{}", hex(&id), self.below(1 << 32), self.below(9))
+                    format!("@{}/{}", hex(&id), 1 + self.below((1 << 32) - 1))
                 }
                 _ => self.value(column.ty()),
             }

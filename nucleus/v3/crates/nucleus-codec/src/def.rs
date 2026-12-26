@@ -15,7 +15,7 @@
 
 use crate::bytes::{Reader, length, sized, text};
 use crate::error::{CodecError, Result};
-use crate::types::Type;
+use crate::types::{Declared, Type};
 use crate::value::Value;
 
 /// How many columns a table can have, dropped ones included.
@@ -25,7 +25,7 @@ pub const MAX_COLUMNS: usize = 1600;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Column {
     pub(crate) name: String,
-    pub(crate) ty: Type,
+    pub(crate) ty: Declared,
     pub(crate) not_null_since: u32,
     pub(crate) dropped: bool,
     pub(crate) missing: Option<Vec<u8>>,
@@ -37,7 +37,7 @@ pub struct NewColumn {
     /// Its name.
     pub name: String,
     /// Its type.
-    pub ty: Type,
+    pub ty: Declared,
     /// NOT NULL.
     pub not_null: bool,
 }
@@ -50,7 +50,9 @@ pub struct TableDef {
     primary_key: Vec<u16>,
 }
 
-const MAGIC: [u8; 2] = [0x54, 0x01];
+/// A definition's mark, its form, and the form of the row keys in its tree. The last stays when
+/// the definition is written anew.
+const MAGIC: [u8; 3] = [0x54, 0x02, 0x01];
 
 const NOT_NULL: u8 = 1;
 const DROPPED: u8 = 1 << 1;
@@ -63,8 +65,14 @@ impl Column {
         &self.name
     }
 
-    /// Its type.
+    /// What its values' bytes are.
+    #[inline]
     pub fn ty(&self) -> Type {
+        self.ty.ty()
+    }
+
+    /// Its type as the client declared it. A value has its modifier applied before it comes here.
+    pub fn declared(&self) -> Declared {
         self.ty
     }
 
@@ -153,7 +161,7 @@ impl TableDef {
         let missing = match missing {
             Some(value) => {
                 let mut bytes = Vec::new();
-                value.encode(column.ty, &mut bytes)?;
+                value.encode(column.ty.ty(), &mut bytes)?;
                 Some(bytes)
             }
             None => None,
@@ -316,7 +324,7 @@ impl TableDef {
 
     fn column(&self, from: &mut Reader<'_>) -> Result<Column> {
         let name = text(from.sized()?)?.to_owned();
-        let ty = Type::decode(from)?;
+        let ty = Declared::decode(from)?;
         let flags = from.u8()?;
         let (not_null, dropped) = (flags & NOT_NULL != 0, flags & DROPPED != 0);
         if flags & !(NOT_NULL | DROPPED | MISSING | SINCE) != 0 || dropped && flags != DROPPED {
@@ -337,7 +345,7 @@ impl TableDef {
         }
         let missing = if flags & MISSING != 0 {
             let bytes = from.sized()?;
-            Value::decode(ty, bytes)?;
+            Value::decode(ty.ty(), bytes)?;
             Some(bytes.to_vec())
         } else {
             None

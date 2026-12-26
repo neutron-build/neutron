@@ -14,18 +14,12 @@ use nucleus_exec::keys::{Direction, Keys, Side};
 use nucleus_exec::memory::{Account, Capped};
 use nucleus_exec::vector::{Interval, Num, Span};
 use nucleus_exec::{Kind, Vector};
-use support::{Dice, SCALARS, array_of, row_bytes, types};
+use support::{Dice, SCALARS, array_of, declared, oid, row_bytes, types};
 
 const JSONB: Type = Type {
     scalar: Scalar::Jsonb,
     array: false,
 };
-
-fn oid(ty: Type) -> u32 {
-    let mut oids = (0..5000).filter(|oid| Type::of(*oid) == Some(ty));
-    // text is varchar here too, and has the lower one.
-    oids.next().unwrap()
-}
 
 /// Put values, each by its bytes in a row, into a vector as a scan does.
 fn vector(scalar: Scalar, values: &[Option<Vec<u8>>], account: &Arc<dyn Account>) -> Vector {
@@ -56,7 +50,9 @@ fn vector(scalar: Scalar, values: &[Option<Vec<u8>>], account: &Arc<dyn Account>
                     micros: value.micros,
                 };
             }
-            Value::Text(value) => vector.set_bytes(row, value.as_bytes()).unwrap(),
+            Value::Text(value) | Value::Bpchar(value) => {
+                vector.set_bytes(row, value.as_bytes()).unwrap();
+            }
             Value::Bytea(value) => vector.set_bytes(row, value).unwrap(),
             Value::Jsonb(value) => vector.set_bytes(row, value.bytes()).unwrap(),
             Value::Numeric(value) => {
@@ -67,10 +63,18 @@ fn vector(scalar: Scalar, values: &[Option<Vec<u8>>], account: &Arc<dyn Account>
                     Numeric::Finite(decimal) => match decimal.to_small() {
                         Some(digits) => Num::Small {
                             digits,
-                            scale: decimal.scale,
+                            scale: decimal.scale(),
                         },
-                        // What the row has behind its tag.
-                        None => Num::Big(vector.store(&bytes[1..]).unwrap()),
+                        // As the executor has them: the sign, the scale, the count, the digits.
+                        None => {
+                            let digits: Vec<u8> = decimal.digits().collect();
+                            assert_eq!(digits.len(), decimal.len());
+                            let mut big = vec![u8::from(decimal.negative())];
+                            big.extend(u32::from(decimal.scale()).to_be_bytes());
+                            big.extend(u32::try_from(digits.len()).unwrap().to_be_bytes());
+                            big.extend(digits);
+                            Num::Big(vector.store(&big).unwrap())
+                        }
                     },
                 };
                 vector.cells_mut::<Num>().unwrap()[row] = num;
@@ -209,7 +213,9 @@ fn one(ty: Type, dice: &mut Dice) -> Option<Vec<u8>> {
 
 #[test]
 fn a_key_of_every_type_is_in_the_executors_order() {
-    for ty in types().filter(|ty| ty.scalar != Scalar::Jsonb) {
+    // char(n) is none that it has: below.
+    let none = [Scalar::Jsonb, Scalar::Bpchar];
+    for ty in types().filter(|ty| !none.contains(&ty.scalar)) {
         let mut dice = Dice(3);
         let rows: Vec<_> = (0..90).map(|_| vec![one(ty, &mut dice)]).collect();
         let same: usize = directions()
@@ -229,7 +235,9 @@ fn a_key_of_every_type_is_in_the_executors_order() {
 #[test]
 fn keys_of_several_columns_are_in_the_executors_order() {
     let mut dice = Dice(8);
-    let scalars: Vec<Scalar> = SCALARS[..15].iter().map(|one| one.0).collect();
+    let scalars = SCALARS.iter().map(|one| one.0);
+    let none = [Scalar::Jsonb, Scalar::Bpchar];
+    let scalars: Vec<Scalar> = scalars.filter(|one| !none.contains(one)).collect();
     let directions: Vec<Direction> = directions().collect();
     for _ in 0..60 {
         let columns: Vec<(Type, Direction)> = (0..2 + dice.below(3))
@@ -282,12 +290,31 @@ fn jsonb_is_in_the_order_of_postgresql() {
     }
 }
 
+/// PostgreSQL's `bpcharcmp`: the texts without the spaces at their ends, and no others.
+#[test]
+fn spaces_at_the_end_of_a_char_say_nothing() {
+    let key = |value: Value<'_>| {
+        let mut out = Vec::new();
+        let column = KeyColumn::ascending(value.ty());
+        column.encode(Some(&value), &mut out).unwrap();
+        out
+    };
+    for text in ["", " ", "a", "a  ", " a ", "a b ", "a\t", "a\t ", "a\0 "] {
+        let own = key(Value::Text(text.trim_end_matches(' ')));
+        assert_eq!(key(Value::Bpchar(text)), own, "{text:?}");
+        assert_eq!(
+            row_bytes(Scalar::Bpchar.into(), &support::hex(text.as_bytes())),
+            text.as_bytes()
+        );
+    }
+}
+
 /// The key of a row is that of its primary key's columns in the key's order, and needs them all.
 #[test]
 fn a_rows_key_is_its_primary_keys() {
     let new = |name: &str, scalar: Scalar| NewColumn {
         name: name.to_owned(),
-        ty: scalar.into(),
+        ty: declared(SCALARS.iter().find(|one| one.0 == scalar).unwrap().1),
         not_null: false,
     };
     let columns = vec![

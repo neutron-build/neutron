@@ -6,7 +6,7 @@ mod support;
 
 use nucleus_codec::{
     CodecError, Decimal, Dimension, Jsonb, KeyColumn, KeyReader, Numeric, Scalar, TableDef, Type,
-    Value, encode_array, toast_pointers,
+    Value, encode_array,
 };
 use support::{Dice, chain, encode_row, hex, row_bytes, show_row, ty, types, unhex};
 
@@ -127,7 +127,7 @@ fn damaged_bytes_are_an_error_and_nothing_else() {
         let row = encode_row(&defs[0], &dice.row(&defs[0], false)).unwrap();
         near(&row, &mut dice, |bytes| {
             count(3, show_row(last, bytes) != "XX001");
-            if let Err(error) = toast_pointers(bytes) {
+            if let Err(error) = last.toast_pointers(bytes) {
                 assert_eq!(error.sqlstate(), "XX001");
                 assert_eq!(show_row(last, bytes), "XX001");
             }
@@ -150,7 +150,7 @@ fn bytes_of_nothing_in_particular_are_an_error() {
             value(ty, &bytes);
             key(&KeyColumn::ascending(ty), &bytes);
         }
-        definition(&[&[0x54, 1, 0, 0, 0], &bytes[..]].concat());
+        definition(&[&[0x54, 2, 1, 0, 0, 0], &bytes[..]].concat());
     }
 }
 
@@ -164,53 +164,68 @@ fn each_damage_is_found() {
         ("text", "ff".to_owned()),
         ("time", "ffffffffffffffff".to_owned()),
         ("time", format!("{:016x}", 86_400_000_001_u64)),
-        ("numeric", "04".to_owned()),
-        ("numeric", "0000".to_owned()),
-        // A sign that is none, a digit above 9, a scale below 0, one too large, and 131,073 digits
-        // before the point.
-        ("numeric", "03020000000000000000".to_owned()),
-        ("numeric", "0300000000000000000 10a".replace(' ', "")),
-        ("numeric", "0300ffffffff0000000101".to_owned()),
-        ("numeric", "0300000040000000000101".to_owned()),
-        (
-            "numeric",
-            format!("0300000000000002000101{}", zeros(131_072)),
-        ),
+        ("bpchar", "ff".to_owned()),
+        ("numeric", String::new()),
+        ("numeric", "83".to_owned()),
+        ("numeric", "8000".to_owned()),
+        // A pair above 99, a first one of 0, a zero below 0, a scale that has a shorter form, one
+        // too large, and 131,073 digits before the point.
+        ("numeric", "0064".to_owned()),
+        ("numeric", "000001".to_owned()),
+        ("numeric", "40".to_owned()),
+        ("numeric", "3f003e01".to_owned()),
+        ("numeric", "3f400001".to_owned()),
+        ("numeric", format!("0001{}", zeros(65_536))),
         // A dimension of no length, one that ends above the last index, seven dimensions, more
-        // elements than they have, none in one dimension; a NULL behind the last.
-        ("int4[]", "0100000000000000010000000000".to_owned()),
-        ("int4[]", "01000000027fffffff0000000203".to_owned()),
-        (
-            "int4[]",
-            format!("07{}0000000101", "0000000100000001".repeat(7)),
-        ),
-        ("int4[]", "0100000001000000010000000203".to_owned()),
-        ("int4[]", "0000000000 00".replace(' ', "")),
-        ("int4[]", "0100000001000000010000000103".to_owned()),
-        // An element of another length, and one that is none.
-        (
-            "int4[]",
-            "0100000001000000010000000100000000020000".to_owned(),
-        ),
-        (
-            "bool[]",
-            "01000000010000000100000001000000000102".to_owned(),
-        ),
-        ("jsonb", "07".to_owned()),
+        // elements than they have, a bit that says nothing; a NULL behind the last.
+        ("int4[]", "0100000000".to_owned()),
+        ("int4[]", format!("11000000027fffffff{}", zeros(8))),
+        ("int4[]", format!("07{}{}", "00000001".repeat(7), zeros(4))),
+        ("int4[]", format!("0100000001{}", zeros(8))),
+        ("int4[]", format!("2100000001{}", zeros(4))),
+        ("int4[]", "090000000103".to_owned()),
+        // A null map without a NULL, lower bounds that are 1, and both without an element.
+        ("int4[]", format!("090000000100{}", zeros(4))),
+        ("int4[]", format!("110000000100000001{}", zeros(4))),
+        ("int4[]", "08".to_owned()),
+        ("int4[]", "10".to_owned()),
+        // An element that is none, one whose length has a shorter form, and one outside.
+        ("bool[]", "010000000102".to_owned()),
+        ("text[]", "0100000001fd000161".to_owned()),
+        ("text[]", "0100000001ff".to_owned()),
+        ("jsonb", String::new()),
         ("jsonb", "0000".to_owned()),
-        ("jsonb", "0400000001ff".to_owned()),
-        ("jsonb", "060000000100000001ff00".to_owned()),
-        ("jsonb", "05ffffffff00".to_owned()),
+        ("jsonb", "0200".to_owned()),
+        ("jsonb", "0107".to_owned()),
+        ("jsonb", "010000".to_owned()),
+        ("jsonb", "010401ff".to_owned()),
+        ("jsonb", "01060101ff00".to_owned()),
+        ("jsonb", "0105feffffffff00".to_owned()),
+        ("jsonb", "0104fd000161".to_owned()),
+        ("jsonb", "0104fe0000000161".to_owned()),
+        ("jsonb", "0105ff".to_owned()),
+        // NaN; keys out of their order, a longer one first, and one twice.
+        ("jsonb", "01030180".to_owned()),
+        ("jsonb", "010602016200016100".to_owned()),
+        ("jsonb", "01060202616100016200".to_owned()),
+        ("jsonb", "010602016100016100".to_owned()),
     ];
     for (name, bytes) in values {
         assert!(!value(ty(name), &unhex(&bytes)), "{name} {bytes}");
     }
-    assert!(value(ty("numeric"), &unhex("030000003fff0000000101")));
-    assert!(value(
-        ty("time"),
-        &unhex(&format!("{:016x}", 86_400_000_000_u64))
-    ));
-    assert!(value(ty("int4[]"), &unhex("0100000001000000010000000101")));
+    for (name, bytes) in [
+        ("numeric", "3f3fff01".to_owned()),
+        ("numeric", "3f003f01".to_owned()),
+        ("numeric", format!("000a{}", zeros(65_535))),
+        ("time", format!("{:016x}", 86_400_000_000_u64)),
+        ("int4[]", "00".to_owned()),
+        ("int4[]", "090000000101".to_owned()),
+        ("int4[]", format!("110000000100000002{}", zeros(4))),
+        ("jsonb", "010602016100016200".to_owned()),
+        ("jsonb", "01060201620002616100".to_owned()),
+    ] {
+        assert!(value(ty(name), &unhex(&bytes)), "{name} {bytes}");
+    }
 
     let keys = [
         // The marker of a NULL that stands first, and one that is none.
@@ -225,6 +240,7 @@ fn each_damage_is_found() {
         ("float8", "01fff8000000000001"),
         ("text", "01ff0001"),
         ("text", "01610002"),
+        ("bpchar", "0161200001"),
         ("time", "017fffffffffffffff"),
         ("time", "01800000141dd76001"),
         ("numeric", "0107"),
@@ -268,30 +284,38 @@ fn each_damage_is_found() {
     ));
 
     // `a int4 NOT NULL, b text`, the primary key a, version 2: a is NOT NULL since 1.
-    let good =
-        "5401 00000002 00 0002 0001 00000001 61 03 11 00000001 0002 00000001 62 0801 00 0001 0001";
-    assert!(definition(&unhex(&good.replace(' ', ""))));
+    let good = "540201 00000002 00 0002 \
+        0001 00000001 61 00000017 ffffffff 00000000 11 00000001 \
+        0002 00000001 62 00000019 ffffffff 00000064 00 0001 0001";
+    let packed = |text: &str| unhex(&text.replace(' ', ""));
+    assert!(definition(&packed(good)));
     for (from, to) in [
-        ("5401", "5402"),
+        ("540201", "530201"),
+        ("540201", "540101"),
+        ("540201", "540202"),
         ("00000002 00", "00000000 00"),
         // A table that says it has no primary key, and whose first column has the number 3.
         ("00000002 00 0002", "00000002 01 0002"),
         ("0001 00000001 61", "0003 00000001 61"),
-        ("61 03", "ff 03"),
-        ("61 03", "61 12"),
-        ("61 03", "61 1111 03"),
-        ("0801", "0802"),
+        ("61 00000017", "ff 00000017"),
+        // A type that is none, a modifier and a collation that it has not.
+        ("00000017", "00000072"),
+        ("00000017 ffffffff", "00000017 00000008"),
+        ("ffffffff 00000000", "ffffffff 00000064"),
+        ("00000019 ffffffff", "00000019 00000008"),
+        ("00000064 00", "00000000 00"),
+        ("00000064 00", "00000065 00"),
         // NOT NULL since 0, since a version to come, since this one, which is not written; a column
         // that may be NULL with such a word; a flag that is none.
         ("11 00000001", "11 00000000"),
         ("11 00000001", "11 00000003"),
         ("11 00000001", "11 00000002"),
-        ("0801 00", "0801 10 00000001"),
-        ("0801 00", "0801 08"),
+        ("00000064 00", "00000064 10 00000001"),
+        ("00000064 00", "00000064 08"),
         // A dropped column that is NOT NULL, or has a default; a default that is none.
-        ("0801 00", "0801 03"),
-        ("0801 00", "0801 06 00000001 61"),
-        ("0801 00", "0801 04 00000001 ff"),
+        ("00000064 00", "00000064 03"),
+        ("00000064 00", "00000064 06 00000001 61"),
+        ("00000064 00", "00000064 04 00000001 ff"),
         // A primary key of no column, of one that is not there, that may be NULL, and one twice.
         ("0001 0001", "0001 0000"),
         ("0001 0001", "0001 0003"),
@@ -300,28 +324,93 @@ fn each_damage_is_found() {
         ("0001 0001", "0001 0001 00"),
     ] {
         let (before, last) = good.rsplit_once(from).unwrap();
-        let bad = format!("{before}{to}{last}").replace(' ', "");
-        assert!(!definition(&unhex(&bad)), "{from} -> {to}");
+        assert!(
+            !definition(&packed(&format!("{before}{to}{last}"))),
+            "{from} -> {to}"
+        );
     }
 
     let table = chain("create a:int4! b:text").remove(0);
-    let good = "5201 00000001 0002 00 00 00000004 00000007 00 00000001 61";
-    let same = |row: &str| show_row(&table, &unhex(&row.replace(' ', "")));
+    let good = "01 01 02 00 00000007 01 61";
+    let same = |row: &str| show_row(&table, &packed(row));
     assert_eq!(same(good), "=00000007 =61");
+    let id = "00".repeat(20);
+    let outside = format!("ff 01 {id} 00000001");
+    assert_eq!(
+        same(&good.replace("01 61", &outside)),
+        format!("=00000007 @{id}/1")
+    );
     for (from, to) in [
-        ("5201", "5101"),
-        ("5201", "5202"),
-        ("00000001 0002", "00000002 0002"),
-        ("00000001 0002", "00000000 0002"),
-        ("0002 00", "0003 00"),
-        ("0002 00", "0002 04"),
-        ("00 00000004", "02 00000004"),
-        ("00000001 61", "00000001 ff"),
-        ("00000001 61", "00000001 61 00"),
-        ("00000001 61", "00000002 61"),
-        ("00 00 00000004 00000007", "01"),
+        ("01 01 02", "02 01 02"),
+        ("01 01 02", "01 02 02"),
+        ("01 01 02", "01 00 02"),
+        ("01 01 02", "01 ff 02"),
+        ("01 01 02", "01 01 03"),
+        ("01 01 02", "01 01 ff"),
+        // Lengths that have a shorter form.
+        ("01 01 02", "01 fd0001 02"),
+        ("01 01 02", "01 01 fe00000002"),
+        ("01 61", "fd0001 61"),
+        ("02 00", "02 04"),
+        ("00 00000007", "01"),
+        ("01 61", "01 ff"),
+        ("01 61", "01 61 00"),
+        ("01 61", "02 61"),
+        // A row without its last column.
+        ("02 00 00000007 01 61", "01 00 00000007"),
+        // A pointer of another form, and one to nothing.
+        ("01 61", &outside.replace("ff 01", "ff 02")),
+        ("01 61", &outside.replace("00000001", "00000000")),
     ] {
-        assert_eq!(same(&good.replace(from, to)), "XX001", "{from} -> {to}");
+        let bad = good.replacen(from, to, 1);
+        assert_ne!(bad, good);
+        assert_eq!(same(&bad), "XX001", "{from} -> {to}");
+        assert_eq!(table.toast_pointers(&packed(good)), Ok(vec![]));
+    }
+}
+
+/// docs/C-T6-rehost.md 3.3, "a row with too few columns".
+#[test]
+fn a_row_lacks_only_what_came_later() {
+    let table = chain("create a:int4 / add b int4 ! 7 / add c int4 - 8").remove(2);
+    for (row, shown) in [
+        ("01 01 01 00 00000001", "=00000001 =00000007 =00000008"),
+        (
+            "01 02 02 00 00000001 00000002",
+            "=00000001 =00000002 =00000008",
+        ),
+        // b was there and NOT NULL at version 2, and at 3 there was c.
+        ("01 02 01 00 00000001", "XX001"),
+        ("01 03 02 00 00000001 00000002", "XX001"),
+    ] {
+        assert_eq!(
+            show_row(&table, &unhex(&row.replace(' ', ""))),
+            shown,
+            "{row}"
+        );
+    }
+}
+
+/// The lengths of docs/C-T6-rehost.md 3.1 at their ends, and nothing past the end of the bytes.
+#[test]
+fn a_length_has_its_shortest_form() {
+    let table = chain("create a:bytea").remove(0);
+    for (len, head) in [
+        (0, "00"),
+        (252, "fc"),
+        (253, "fd00fd"),
+        (65_535, "fdffff"),
+        (65_536, "fe00010000"),
+    ] {
+        let value = vec![7; len];
+        let row = encode_row(&table, &hex(&value)).unwrap();
+        assert_eq!(row, [&unhex("01010100")[..], &unhex(head), &value].concat());
+        assert_eq!(show_row(&table, &row), format!("={}", hex(&value)));
+    }
+    // The longest that a shorter form has.
+    for (len, head) in [(252, "fd00fc"), (65_535, "fe0000ffff")] {
+        let row = [&unhex("01010100")[..], &unhex(head), &vec![7; len]].concat();
+        assert_eq!(show_row(&table, &row), "XX001", "{head}");
     }
 }
 
@@ -329,15 +418,15 @@ fn each_damage_is_found() {
 #[test]
 fn more_columns_than_a_table_has_are_damage() {
     let of = |count: u16| {
-        let mut def = unhex("54010000000101");
+        let mut def = unhex("5402010000000101");
         def.extend(count.to_be_bytes());
         for number in 1..=count {
             def.extend(number.to_be_bytes());
             def.extend(unhex("00000000"));
-            def.extend([0x01, 0x02]);
+            def.extend(unhex("00000010ffffffff0000000002"));
         }
         def.extend([0, 0]);
-        let mut row = unhex("520100000001");
+        let mut row = unhex("0101fd");
         row.extend(count.to_be_bytes());
         row.extend(vec![0xFF; usize::from(count) / 8]);
         row.extend([1].iter().filter(|_| count % 8 == 1));
@@ -345,18 +434,19 @@ fn more_columns_than_a_table_has_are_damage() {
     };
     let (def, row) = of(1600);
     assert!(definition(&def));
-    assert_eq!(show_row(&TableDef::decode(&def).unwrap(), &row), "");
-    assert_eq!(toast_pointers(&row), Ok(vec![]));
+    let table = TableDef::decode(&def).unwrap();
+    assert_eq!(show_row(&table, &row), "");
+    assert_eq!(table.toast_pointers(&row), Ok(vec![]));
     let (def, row) = of(1601);
     assert!(!definition(&def));
-    assert!(toast_pointers(&row).is_err());
+    assert!(table.toast_pointers(&row).is_err());
 }
 
 /// A jsonb of 1,001 nodes, one in another, is one, and its key too, on the 1 MiB of stack that a
 /// browser gives; one more is none.
 #[test]
 fn a_jsonb_is_a_thousand_deep() {
-    let deep = |containers: usize| [[5, 0, 0, 0, 1].repeat(containers), vec![0]].concat();
+    let deep = |containers: usize| [vec![1], [5, 1].repeat(containers), vec![0]].concat();
     let deep_key = |containers: usize| {
         let marks = [vec![1, 3], [5, 0, 0, 0, 1].repeat(containers)];
         [marks.concat(), vec![1]].concat()
@@ -380,25 +470,15 @@ fn a_jsonb_is_a_thousand_deep() {
 /// What no caller should give is refused before a byte is written.
 #[test]
 fn an_encoder_refuses_what_a_type_has_not() {
-    let decimal = |scale, digits| {
-        Value::Numeric(Numeric::Finite(Decimal {
-            negative: false,
-            scale,
-            digits,
-        }))
-    };
-    let many = vec![1; 131_073];
     let int = Type::from(Scalar::Int4);
     let mut out = vec![9];
     for (ty, value) in [
         (int, Value::Int8(1)),
         (int, Value::Date(1)),
+        (Scalar::Text.into(), Value::Bpchar("a")),
         (Type::array(Scalar::Int4), Value::Int4(1)),
         (Scalar::Time.into(), Value::Time(-1)),
         (Scalar::Time.into(), Value::Time(86_400_000_001)),
-        (Scalar::Numeric.into(), decimal(16_384, &[1])),
-        (Scalar::Numeric.into(), decimal(0, &[10])),
-        (Scalar::Numeric.into(), decimal(0, &many)),
     ] {
         let refused = value.encode(ty, &mut out).unwrap_err();
         assert_eq!(refused.sqlstate(), "XX000");
@@ -407,6 +487,13 @@ fn an_encoder_refuses_what_a_type_has_not() {
             .unwrap_err();
         assert_eq!(refused.sqlstate(), "XX000");
         assert_eq!(out, [9]);
+    }
+    // A fixed width is never outside, and nothing is.
+    let table = chain("create a:int4 b:text").remove(0);
+    for (values, refused) in [("@{}/1 61", true), ("1 @{}/0", true), ("1 @{}/1", false)] {
+        let values = values.replace("{}", &"00".repeat(20));
+        let row = encode_row(&table, &values);
+        assert_eq!(row.is_err_and(|e| e.sqlstate() == "XX000"), refused);
     }
     let two = [Dimension { len: 2, lower: 1 }];
     let (one, bool) = (Some(Value::Int4(1)), Some(Value::Bool(true)));
@@ -428,32 +515,50 @@ fn an_encoder_refuses_what_a_type_has_not() {
 #[test]
 fn small_numerics_are_an_i64() {
     for (digits, scale, bytes) in [
-        (150, 2, "0300000000020000000 3010500"),
-        (-7, 0, "0301000000000000000 107"),
-        (0, 3, "0300000000030000000 0"),
-        (
-            i64::MIN,
-            0,
-            "0301000000000000001 309020203030702000306080504070705080008",
-        ),
+        (150, 2, "020132"),
+        (-7, 0, "4007"),
+        (0, 3, "03"),
+        (5, 62, "3e05"),
+        (5, 63, "3f003f05"),
+        (999_999_999_999_999_999, 0, "00636363636363636363"),
+        (i64::MAX, 0, "0009162148034436 4d3a07"),
+        (i64::MIN, 0, "4009162148034436 4d3a08"),
     ] {
-        let mut buffer = [0; 19];
-        let decimal = Decimal::small(digits, scale, &mut buffer);
+        let mut buffer = [0; 10];
+        let decimal = Decimal::small(digits, scale, &mut buffer).unwrap();
         assert_eq!(decimal.to_small(), Some(digits));
         let mut out = Vec::new();
         let value = Value::Numeric(Numeric::Finite(decimal));
         value.encode(Scalar::Numeric, &mut out).unwrap();
         assert_eq!(hex(&out), bytes.replace(' ', ""));
     }
-    let above: Vec<u8> = "9223372036854775808"
-        .bytes()
-        .map(|digit| digit - b'0')
-        .collect();
-    let of = |negative| Decimal {
-        negative,
-        scale: 0,
-        digits: &above,
-    };
-    assert_eq!(of(false).to_small(), None);
-    assert_eq!(of(true).to_small(), Some(i64::MIN));
+    assert!(Decimal::small(1, 16_384, &mut [0; 10]).is_err());
+}
+
+/// Any other: digits from anywhere, of which PostgreSQL's numeric has no room for some.
+#[test]
+fn a_numeric_is_made_of_its_digits() {
+    let mut into = vec![7];
+    let above = [9, 2, 2, 3, 3, 7, 2, 0, 3, 6, 8, 5, 4, 7, 7, 5, 8, 0, 8];
+    for (negative, small) in [(false, None), (true, Some(i64::MIN))] {
+        let decimal = Decimal::of_digits(negative, 0, &above, &mut into).unwrap();
+        assert_eq!(decimal.to_small(), small);
+        assert_eq!(decimal.digits().collect::<Vec<_>>(), above);
+    }
+    let longer = [&above[..], &[0, 0]].concat();
+    let decimal = Decimal::of_digits(true, 2, &longer, &mut into).unwrap();
+    assert_eq!((decimal.to_small(), decimal.len()), (None, 21));
+    let decimal = Decimal::of_digits(true, 4, &[0, 0, 0], &mut into).unwrap();
+    assert!(decimal.is_empty() && !decimal.negative());
+    assert_eq!((decimal.scale(), decimal.to_small()), (4, Some(0)));
+    let decimal = Decimal::of_digits(true, 1, &[0, 0, 1, 5, 0], &mut into).unwrap();
+    assert_eq!(decimal.digits().collect::<Vec<_>>(), [1, 5, 0]);
+    assert_eq!((decimal.negative(), decimal.to_small()), (true, Some(-150)));
+
+    let many = vec![1; 131_073];
+    assert!(Decimal::of_digits(false, 1, &many, &mut into).is_ok());
+    for (scale, digits) in [(16_384, &[1][..]), (0, &[10]), (0, &many)] {
+        let refused = Decimal::of_digits(false, scale, digits, &mut into);
+        assert_eq!(refused.unwrap_err().sqlstate(), "XX000");
+    }
 }

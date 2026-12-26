@@ -6,14 +6,14 @@
 mod support;
 
 use nucleus_codec::{
-    CodecError, Datum, NewColumn, ROW_LIMIT, Scalar, Stored, TableDef, ToastPointer, Type, Value,
-    toast_pointers,
+    CodecError, Datum, Declared, NewColumn, ROW_LIMIT, Scalar, Stored, TableDef, ToastPointer,
+    Type, Value,
 };
-use support::{chain, encode_row, hex, show_row, unhex};
+use support::{chain, declared, encode_row, hex, show_row, unhex};
 
 /// The row `1, NULL` at this version, as no encoder writes it when b is NOT NULL.
 fn with_null(version: u32) -> Vec<u8> {
-    unhex(&format!("5201{version:08x}0002020000000004{:08x}", 1))
+    unhex(&format!("01{version:02x}0202{:08x}", 1))
 }
 
 fn since(def: &TableDef) -> Vec<bool> {
@@ -68,12 +68,12 @@ fn an_older_row_shows_what_came_later() {
     assert_eq!(show_row(last, &row(1, "1 N 8")), "N =00000008 N N");
     // Written again it has every column, the dropped one as a NULL, and the version at hand.
     let new = row(4, "61 7 N t");
-    assert_eq!(hex(&new[..9]), "520100000005000509");
+    assert_eq!(hex(&new[..4]), "01050509");
     assert_eq!(show_row(last, &new), "=61 =00000007 N =01");
     // A row that is newer than the definition, or has more columns.
     assert_eq!(show_row(&defs[3], &new), "XX001");
     let mut more = new.clone();
-    more[5] = 4;
+    more[1] = 4;
     assert_eq!(show_row(&defs[3], &more), "XX001");
 
     let names = last
@@ -90,13 +90,12 @@ fn an_older_row_shows_what_came_later() {
 
 /// What is outside a dropped column's row goes with the row too.
 #[test]
-fn the_pointers_of_a_row_are_found_without_its_definition() {
+fn the_pointers_of_a_row_are_those_of_dropped_columns_too() {
     let defs = chain("create a:text b:text c:text / drop 1");
     let id = |n: u8| [n; 20];
     let pointer = |n| ToastPointer {
         id: id(n),
         len: 300_000,
-        chunks: 2,
     };
     let mut row = Vec::new();
     let values = [
@@ -106,12 +105,12 @@ fn the_pointers_of_a_row_are_found_without_its_definition() {
     ];
     defs[0].encode_row(&values, &mut row).unwrap();
     assert_eq!(
-        toast_pointers(&row),
+        defs[1].toast_pointers(&row),
         Ok(vec![(1, pointer(1)), (3, pointer(3))])
     );
     let mut longer = row.clone();
     longer.push(0);
-    let damage = |row| toast_pointers(row).unwrap_err().sqlstate();
+    let damage = |row| defs[1].toast_pointers(row).unwrap_err().sqlstate();
     assert_eq!(damage(&longer), "XX001");
     assert_eq!(damage(&row[..row.len() - 1]), "XX001");
     let mut reader = defs[1].read_row(&row).unwrap();
@@ -133,8 +132,8 @@ fn the_pointers_of_a_row_are_found_without_its_definition() {
 #[test]
 fn a_row_is_at_most_a_mebibyte() {
     let table = chain("create a:bytea").remove(0);
-    // The header, the null map, the datum's tag and its length.
-    let most = vec![1; ROW_LIMIT - 8 - 1 - 5];
+    // The header, the null map, the datum's length.
+    let most = vec![1; ROW_LIMIT - 3 - 1 - 5];
     let mut out = vec![9];
     table
         .encode_row(&[Some(Datum::Inline(Value::Bytea(&most)))], &mut out)
@@ -173,7 +172,7 @@ fn a_row_is_refused_whole() {
 fn a_ddl_that_no_table_takes_is_refused() {
     let new = |name: &str| NewColumn {
         name: name.to_owned(),
-        ty: Scalar::Int4.into(),
+        ty: declared("int4"),
         not_null: false,
     };
     let table = TableDef::create(vec![new("a"), new("b"), new("c")], vec![2]).unwrap();
@@ -204,7 +203,7 @@ fn a_ddl_that_no_table_takes_is_refused() {
     assert_eq!(table.columns()[3].missing(), None);
 
     let mut last = table.encode().unwrap();
-    last[2..6].copy_from_slice(&u32::MAX.to_be_bytes());
+    last[3..7].copy_from_slice(&u32::MAX.to_be_bytes());
     refused(TableDef::decode(&last).unwrap().set_not_null(1, true));
 }
 
@@ -212,7 +211,7 @@ fn a_ddl_that_no_table_takes_is_refused() {
 fn a_table_has_1600_columns() {
     let new = |n: usize| NewColumn {
         name: n.to_string(),
-        ty: Type::array(Scalar::Text),
+        ty: declared("text[]"),
         not_null: false,
     };
     let table = TableDef::create((0..1600).map(new).collect(), vec![]).unwrap();
@@ -225,7 +224,7 @@ fn a_table_has_1600_columns() {
     assert_eq!(refused, Err(CodecError::TooManyColumns));
     let mut row = Vec::new();
     table.encode_row(&vec![None; 1599], &mut row).unwrap();
-    assert_eq!(row.len(), 8 + 200);
+    assert_eq!(row.len(), 5 + 200);
     assert_eq!(show_row(&table, &row), ["N"; 1599].join(" "));
 }
 
@@ -237,8 +236,111 @@ fn a_type_is_found_by_its_oid() {
     }
     assert_eq!(Type::of(1043), Type::of(25));
     assert_eq!(Type::of(1015), Type::of(1009));
-    // json, char(n), and none.
-    for oid in [114, 1042, 0] {
+    assert_eq!(Type::of(1042), Some(Scalar::Bpchar.into()));
+    // json, bit, and none.
+    for oid in [114, 1560, 0] {
         assert_eq!(Type::of(oid), None);
+    }
+    for (scalar, _) in support::SCALARS {
+        assert_eq!(Type::array(scalar).width(), None);
+    }
+}
+
+/// docs/C-T6-rehost.md 3.2: a type is kept with its modifier and its collation, which are of
+/// those that PostgreSQL has.
+#[test]
+fn a_type_is_kept_as_it_was_declared() {
+    let last = chain("create a:varchar#24 b:numeric[]#786438 / add c text~950 -").remove(1);
+    let again = TableDef::decode(&last.encode().unwrap()).unwrap();
+    let kept: Vec<_> = again.columns().iter().map(|c| c.declared()).collect();
+    let kept: Vec<_> = kept
+        .iter()
+        .map(|ty| (ty.oid(), ty.typmod(), ty.collation()))
+        .collect();
+    assert_eq!(kept, [(1043, 24, 100), (1231, 786_438, 0), (25, -1, 950)]);
+
+    let numeric = |precision: i32, scale: i32| (precision << 16 | (scale & 0x7FF)) + 4;
+    let interval = |fields: i32, precision: i32| fields << 16 | precision;
+    let there = [
+        (1043, 5, 100),
+        (1015, 10_485_764, 950),
+        (1042, 5, 100),
+        (1014, -1, 100),
+        (1700, numeric(1, 0), 0),
+        (1700, numeric(1000, 1000), 0),
+        (1700, numeric(1000, -1000), 0),
+        (1083, 0, 0),
+        (1114, 6, 0),
+        (1185, 3, 0),
+        (1186, interval(0x7FFF, 0), 0),
+        (1186, interval(0x7FFF, 6), 0),
+        (1186, interval(4, 0xFFFF), 0),
+        (1187, interval(7176, 6), 0),
+    ];
+    let none = [
+        (1043, 4, 100),
+        (1043, 0, 100),
+        (1043, 10_485_765, 100),
+        (1042, 4, 100),
+        (1043, 24, 0),
+        (1043, 24, 101),
+        (25, 24, 100),
+        (1009, 24, 100),
+        (17, 24, 0),
+        (17, -1, 100),
+        (23, 4, 0),
+        (1700, 3, 0),
+        (1700, numeric(0, 0), 0),
+        (1700, numeric(1001, 0), 0),
+        (1700, numeric(5, 1001), 0),
+        (1700, numeric(5, -1001), 0),
+        // A bit above the scale's eleven.
+        (1700, numeric(5, 0) + 2048, 0),
+        (1700, -2, 0),
+        (1083, 7, 0),
+        (1083, -2, 0),
+        (1186, interval(0x7FFF, 0xFFFF), 0),
+        (1186, interval(0x7FFF, 7), 0),
+        (1186, interval(4, 7), 0),
+        (1186, interval(1, 3), 0),
+        (1186, 3, 0),
+        (114, -1, 0),
+        (0, -1, 0),
+    ];
+    for (oid, typmod, collation) in there {
+        let ty = Declared::new(oid, typmod, collation).unwrap();
+        assert_eq!(
+            (ty.oid(), ty.typmod(), ty.collation()),
+            (oid, typmod, collation)
+        );
+    }
+    for (oid, typmod, collation) in none {
+        let refused = Declared::new(oid, typmod, collation);
+        assert!(
+            matches!(refused, Err(CodecError::Invalid(_))),
+            "{oid} {typmod} {collation}"
+        );
+    }
+    // PostgreSQL's masks: a unit alone and each range, by the bits of the units.
+    let (year, month, day) = (1 << 2, 1 << 1, 1 << 3);
+    let (hour, minute, second) = (1 << 10, 1 << 11, 1 << 12);
+    let ranges = [
+        year,
+        month,
+        day,
+        hour,
+        minute,
+        second,
+        year | month,
+        day | hour,
+        day | hour | minute,
+        day | hour | minute | second,
+        hour | minute,
+        hour | minute | second,
+        minute | second,
+    ];
+    for fields in 0..0x7FFF {
+        let ty = Declared::new(1186, interval(fields, 0xFFFF), 0);
+        assert_eq!(ty.is_ok(), ranges.contains(&fields), "{fields}");
     }
 }

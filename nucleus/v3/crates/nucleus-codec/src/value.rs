@@ -1,11 +1,11 @@
-//! The bytes of a value in a row (`C-T6-rows-schema-indexes.md` 2.1), and [`Value`], which
-//! borrows from them.
+//! The bytes of a value in a row (docs/C-T6-rehost.md 3.1), and [`Value`], which borrows
+//! from them.
 //!
 //! Invariant owned: **a value here is one of its type.** Bytes that hold a time of 25 hours, a
 //! numeric whose scale PostgreSQL has no room for, or a text that is not UTF-8 are damaged, and
-//! are found when they are decoded and not when they are used.
+//! are found when they are decoded and not when they are used. And it has one form there.
 
-use crate::bytes::{NullMap, Reader, length, set_null, sized, text, whole};
+use crate::bytes::{NullMap, Reader, counted, set_null, text};
 use crate::error::{CodecError, Result};
 use crate::jsonb::Jsonb;
 use crate::types::{Scalar, Type};
@@ -29,6 +29,8 @@ pub enum Value<'a> {
     Numeric(Numeric<'a>),
     /// text and varchar.
     Text(&'a str),
+    /// char(n), with the spaces that fill it.
+    Bpchar(&'a str),
     /// bytea.
     Bytea(&'a [u8]),
     /// date: days since 2000-01-01; the least and the greatest are the infinities.
@@ -62,15 +64,13 @@ pub enum Numeric<'a> {
     Finite(Decimal<'a>),
 }
 
-/// `± digits × 10^-scale`. Zeros in front change nothing, and the row keeps them.
+/// A finite numeric: `± n × 10^-scale`, `n` a whole number. Zero is not below 0.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Decimal<'a> {
-    /// Whether it is below 0.
-    pub negative: bool,
-    /// The display scale, at most 16,383.
-    pub scale: u16,
-    /// 0 to 9 each, the first the highest. Zero may have none.
-    pub digits: &'a [u8],
+    negative: bool,
+    scale: u16,
+    /// The digits of `n`, two in a byte from 0 to 99, the first not 0.
+    pairs: &'a [u8],
 }
 
 /// An interval's three fields; all least and all greatest are the infinities.
@@ -90,10 +90,12 @@ pub(crate) const DAY: i64 = 86_400_000_000;
 pub(crate) const MOST_BEFORE: usize = 131_072;
 pub(crate) const MOST_SCALE: u16 = 16_383;
 
-const NAN: u8 = 0;
-const INFINITY: u8 = 1;
-const NEG_INFINITY: u8 = 2;
-pub(crate) const FINITE: u8 = 3;
+const NAN: u8 = 0x80;
+const INFINITY: u8 = 0x81;
+const NEG_INFINITY: u8 = 0x82;
+/// The first byte of a finite numeric: whether it is below 0, and its scale, or that it follows.
+const BELOW_0: u8 = 0x40;
+const LONG_SCALE: u8 = 0x3F;
 
 const NOT_ITS_TYPE: CodecError = CodecError::Invalid("a value of another type than its column");
 
@@ -109,6 +111,7 @@ impl<'a> Value<'a> {
             Value::Float8(_) => Scalar::Float8,
             Value::Numeric(_) => Scalar::Numeric,
             Value::Text(_) => Scalar::Text,
+            Value::Bpchar(_) => Scalar::Bpchar,
             Value::Bytea(_) => Scalar::Bytea,
             Value::Date(_) => Scalar::Date,
             Value::Time(_) => Scalar::Time,
@@ -128,9 +131,6 @@ impl<'a> Value<'a> {
             Value::Time(micros) if !(0..=DAY).contains(micros) => {
                 Err(CodecError::Invalid("a time outside its day"))
             }
-            Value::Numeric(Numeric::Finite(decimal)) if !decimal.is_one() => {
-                Err(CodecError::Invalid("a numeric that PostgreSQL has not"))
-            }
             _ => Ok(()),
         }
     }
@@ -141,10 +141,19 @@ impl<'a> Value<'a> {
     /// [`CodecError::Invalid`] for a value that `ty` does not have.
     pub fn encode(&self, ty: impl Into<Type>, out: &mut Vec<u8>) -> Result<()> {
         self.check(ty.into())?;
-        whole(out, |out| self.put(out))
+        self.put(out);
+        Ok(())
     }
 
-    fn put(&self, out: &mut Vec<u8>) -> Result<()> {
+    /// [`Value::encode`], and behind its length where the type does not say that.
+    pub(crate) fn encode_among(&self, ty: Type, out: &mut Vec<u8>) -> Result<()> {
+        if ty.width().is_some() {
+            return self.encode(ty, out);
+        }
+        counted(out, |out| self.encode(ty, out))
+    }
+
+    fn put(&self, out: &mut Vec<u8>) {
         match self {
             Value::Bool(value) => out.push(u8::from(*value)),
             Value::Int2(value) => out.extend(value.to_be_bytes()),
@@ -158,11 +167,8 @@ impl<'a> Value<'a> {
             Value::Numeric(Numeric::NaN) => out.push(NAN),
             Value::Numeric(Numeric::Infinity) => out.push(INFINITY),
             Value::Numeric(Numeric::NegInfinity) => out.push(NEG_INFINITY),
-            Value::Numeric(Numeric::Finite(decimal)) => {
-                out.push(FINITE);
-                decimal.encode(out)?;
-            }
-            Value::Text(value) => out.extend(value.as_bytes()),
+            Value::Numeric(Numeric::Finite(decimal)) => decimal.encode(out),
+            Value::Text(value) | Value::Bpchar(value) => out.extend(value.as_bytes()),
             Value::Bytea(value) => out.extend(*value),
             Value::Interval(value) => {
                 out.extend(value.months.to_be_bytes());
@@ -173,13 +179,13 @@ impl<'a> Value<'a> {
             Value::Jsonb(value) => out.extend(value.bytes()),
             Value::Array(value) => out.extend(value.bytes),
         }
-        Ok(())
     }
 
     /// The value of `ty` that these bytes, all of them, are.
     ///
     /// # Errors
     /// [`CodecError::Corrupt`] when they are none.
+    #[inline]
     pub fn decode(ty: impl Into<Type>, bytes: &'a [u8]) -> Result<Value<'a>> {
         let ty = ty.into();
         if ty.array {
@@ -188,6 +194,7 @@ impl<'a> Value<'a> {
         let mut from = Reader(bytes);
         let value = match ty.scalar {
             Scalar::Text => return text(bytes).map(Value::Text),
+            Scalar::Bpchar => return text(bytes).map(Value::Bpchar),
             Scalar::Bytea => return Ok(Value::Bytea(bytes)),
             Scalar::Jsonb => return Jsonb::new(bytes).map(Value::Jsonb),
             Scalar::Bool => match from.u8()? {
@@ -217,85 +224,152 @@ impl<'a> Value<'a> {
                 micros: from.i64()?,
             }),
             Scalar::Uuid => Value::Uuid(from.array()?),
-            Scalar::Numeric => Value::Numeric(match from.u8()? {
-                NAN => Numeric::NaN,
-                INFINITY => Numeric::Infinity,
-                NEG_INFINITY => Numeric::NegInfinity,
-                FINITE => Numeric::Finite(Decimal::decode(&mut from)?),
-                _ => return Err(CodecError::Corrupt("a stored numeric has no such form")),
-            }),
+            Scalar::Numeric => {
+                return Ok(Value::Numeric(match bytes {
+                    [NAN] => Numeric::NaN,
+                    [INFINITY] => Numeric::Infinity,
+                    [NEG_INFINITY] => Numeric::NegInfinity,
+                    bytes => Numeric::Finite(Decimal::decode(bytes)?),
+                }));
+            }
         };
         from.end()?;
         Ok(value)
     }
 }
 
+const NO_NUMERIC: CodecError = CodecError::Corrupt("a stored numeric is none");
+
 impl<'a> Decimal<'a> {
-    /// `digits × 10^-scale`, its digits put in `into`: the numeric that most are.
-    pub fn small(digits: i64, scale: u16, into: &'a mut [u8; 19]) -> Decimal<'a> {
+    /// `digits × 10^-scale`, put into `into`: the numeric that most are.
+    ///
+    /// # Errors
+    /// [`CodecError::Invalid`] for a scale above 16,383.
+    pub fn small(digits: i64, scale: u16, into: &'a mut [u8; 10]) -> Result<Decimal<'a>> {
         let mut left = digits.unsigned_abs();
-        for digit in into.iter_mut().rev() {
-            // Below 10.
-            *digit = (left % 10) as u8;
-            left /= 10;
+        for pair in into.iter_mut().rev() {
+            // Below 100.
+            *pair = (left % 100) as u8;
+            left /= 100;
         }
-        Decimal {
-            negative: digits < 0,
-            scale,
-            digits: without_zeros(into),
+        let zeros = into.iter().take_while(|pair| **pair == 0).count();
+        Decimal::checked(digits < 0, scale, into.get(zeros..).unwrap_or_default())
+            .ok_or(NOT_A_NUMERIC)
+    }
+
+    /// `± digits × 10^-scale`, of digits from 0 to 9, the highest first, put into `into`. Zeros in
+    /// front and the sign of a zero are left out.
+    ///
+    /// # Errors
+    /// [`CodecError::Invalid`] for a digit above 9, and what PostgreSQL's numeric has no room for.
+    pub fn of_digits(
+        negative: bool,
+        scale: u16,
+        digits: &[u8],
+        into: &'a mut Vec<u8>,
+    ) -> Result<Decimal<'a>> {
+        let zeros = digits.iter().take_while(|digit| **digit == 0).count();
+        let digits = digits.get(zeros..).unwrap_or_default();
+        if digits.iter().any(|digit| *digit > 9) {
+            return Err(NOT_A_NUMERIC);
         }
+        let (first, pairs) = digits.as_rchunks::<2>();
+        into.clear();
+        into.extend(first);
+        into.extend(pairs.iter().map(|[high, low]| 10 * high + low));
+        Decimal::checked(negative && !into.is_empty(), scale, into).ok_or(NOT_A_NUMERIC)
+    }
+
+    /// Whether it is below 0.
+    pub fn negative(&self) -> bool {
+        self.negative
+    }
+
+    /// The display scale, at most 16,383.
+    pub fn scale(&self) -> u16 {
+        self.scale
+    }
+
+    /// How many digits there are, the first not 0; zero has none.
+    pub fn len(&self) -> usize {
+        let short = self.pairs.first().is_some_and(|pair| *pair < 10);
+        2 * self.pairs.len() - usize::from(short)
+    }
+
+    /// Whether it is zero.
+    pub fn is_empty(&self) -> bool {
+        self.pairs.is_empty()
+    }
+
+    /// Its digits, 0 to 9 each, the first not 0.
+    pub fn digits(&self) -> impl Iterator<Item = u8> + 'a {
+        let pairs = self.pairs.iter().flat_map(|pair| [pair / 10, pair % 10]);
+        pairs.skip(2 * self.pairs.len() - self.len())
     }
 
     /// Its digits with their sign as one number, when that is an `i64`.
     pub fn to_small(&self) -> Option<i64> {
-        let digits = without_zeros(self.digits);
-        let number = digits.iter().try_fold(0_i64, |number, digit| {
-            let digit = i64::from(*digit);
-            let digit = if self.negative { -digit } else { digit };
-            number.checked_mul(10)?.checked_add(digit)
-        })?;
-        Some(number)
+        // Nine pairs always fit.
+        if self.pairs.len() < 10 {
+            let all = |all: i64, pair: &u8| 100 * all + i64::from(*pair);
+            let all = self.pairs.iter().fold(0, all);
+            return Some(if self.negative { -all } else { all });
+        }
+        if self.pairs.len() > 10 {
+            return None;
+        }
+        self.pairs.iter().try_fold(0_i64, |all, pair| {
+            let pair = i64::from(*pair);
+            let pair = if self.negative { -pair } else { pair };
+            all.checked_mul(100)?.checked_add(pair)
+        })
     }
 
-    /// Whether PostgreSQL's numeric has it.
-    fn is_one(&self) -> bool {
-        self.scale <= MOST_SCALE
-            && self.digits.iter().all(|digit| *digit <= 9)
-            && without_zeros(self.digits).len() <= MOST_BEFORE + usize::from(self.scale)
-    }
-
-    pub(crate) fn encode(&self, out: &mut Vec<u8>) -> Result<()> {
-        let count = length(self.digits.len())?;
-        out.push(u8::from(self.negative));
-        out.extend(u32::from(self.scale).to_be_bytes());
-        out.extend(count);
-        out.extend(self.digits);
-        Ok(())
-    }
-
-    pub(crate) fn decode(from: &mut Reader<'a>) -> Result<Decimal<'a>> {
-        let no_numeric = CodecError::Corrupt("a stored numeric is none");
-        let negative = match from.u8()? {
-            0 => false,
-            1 => true,
-            _ => return Err(no_numeric),
-        };
-        let scale = u16::try_from(from.u32()?).map_err(|_| no_numeric)?;
-        let digits = from.sized()?;
+    /// The numeric of these parts, when there is one and this is its form.
+    fn checked(negative: bool, scale: u16, pairs: &'a [u8]) -> Option<Decimal<'a>> {
         let decimal = Decimal {
             negative,
             scale,
-            digits,
+            pairs,
         };
-        decimal.is_one().then_some(decimal).ok_or(no_numeric)
+        let one_form = match pairs.first() {
+            None => !negative,
+            Some(first) => *first != 0,
+        };
+        let fits = scale <= MOST_SCALE && decimal.len() <= MOST_BEFORE + usize::from(scale);
+        (one_form && fits && pairs.iter().all(|pair| *pair < 100)).then_some(decimal)
+    }
+
+    pub(crate) fn encode(&self, out: &mut Vec<u8>) {
+        let sign = if self.negative { BELOW_0 } else { 0 };
+        match u8::try_from(self.scale) {
+            Ok(scale) if scale < LONG_SCALE => out.push(sign | scale),
+            _ => {
+                out.push(sign | LONG_SCALE);
+                out.extend(self.scale.to_be_bytes());
+            }
+        }
+        out.extend(self.pairs);
+    }
+
+    pub(crate) fn decode(bytes: &'a [u8]) -> Result<Decimal<'a>> {
+        let mut from = Reader(bytes);
+        let head = from.u8()?;
+        if head & !(BELOW_0 | LONG_SCALE) != 0 {
+            return Err(NO_NUMERIC);
+        }
+        let scale = match head & LONG_SCALE {
+            LONG_SCALE => match from.u16()? {
+                0..0x3F => return Err(NO_NUMERIC),
+                scale => scale,
+            },
+            scale => u16::from(scale),
+        };
+        Decimal::checked(head & BELOW_0 != 0, scale, from.0).ok_or(NO_NUMERIC)
     }
 }
 
-/// The digits from the first that is not 0.
-pub(crate) fn without_zeros(digits: &[u8]) -> &[u8] {
-    let zeros = digits.iter().take_while(|digit| **digit == 0).count();
-    digits.get(zeros..).unwrap_or_default()
-}
+const NOT_A_NUMERIC: CodecError = CodecError::Invalid("a numeric that PostgreSQL has not");
 
 /// The length and the lower bound of one dimension of an array.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -319,7 +393,7 @@ pub struct Elements<'a> {
     scalar: Scalar,
     at: usize,
     count: usize,
-    nulls: NullMap<'a>,
+    nulls: Option<NullMap<'a>>,
     from: Reader<'a>,
 }
 
@@ -339,6 +413,14 @@ pub(crate) fn elements_of(dimensions: impl Iterator<Item = Dimension>) -> Option
     usize::try_from(u32::try_from(count).ok()?).ok()
 }
 
+/// The first byte of an array: how many dimensions, whether an element is NULL, and whether a
+/// lower bound is not 1. Only then are there a null map, and lower bounds.
+const DIMENSIONS: u8 = 7;
+const NULLS: u8 = 1 << 3;
+const LOWERS: u8 = 1 << 4;
+
+const NO_ARRAY: CodecError = CodecError::Corrupt("a stored array has another shape");
+
 impl<'a> Array<'a> {
     /// The array that these bytes, all of them, are, every element looked at.
     ///
@@ -347,9 +429,21 @@ impl<'a> Array<'a> {
     pub fn new(scalar: Scalar, bytes: &'a [u8]) -> Result<Array<'a>> {
         let array = Array { scalar, bytes };
         let mut elements = array.elements()?;
-        elements.try_for_each(|element| element.map(drop))?;
+        let mut nulls = false;
+        for element in elements.by_ref() {
+            nulls |= element?.is_none();
+        }
         elements.from.end()?;
+        let lowers = array.dimensions().any(|dimension| dimension.lower != 1);
+        // Neither the map nor the bounds without need.
+        if (array.head() & NULLS != 0) != nulls || (array.head() & LOWERS != 0) != lowers {
+            return Err(NO_ARRAY);
+        }
         Ok(array)
+    }
+
+    fn head(&self) -> u8 {
+        self.bytes.first().copied().unwrap_or(0)
     }
 
     /// Its elements' type.
@@ -359,13 +453,14 @@ impl<'a> Array<'a> {
 
     /// Its dimensions; an array without elements has none.
     pub fn dimensions(&self) -> impl ExactSizeIterator<Item = Dimension> + Clone + 'a {
-        let (count, rest) = self.bytes.split_first().unwrap_or((&0, &[]));
+        let (head, rest) = self.bytes.split_first().unwrap_or((&0, &[]));
         let (words, _) = rest.as_chunks::<4>();
-        let (pairs, _) = words.as_chunks::<2>();
-        let used = pairs.get(..usize::from(*count)).unwrap_or(pairs);
-        used.iter().map(|[len, lower]| Dimension {
+        let count = usize::from(head & DIMENSIONS);
+        let (lens, rest) = words.split_at_checked(count).unwrap_or((&[], &[]));
+        let lowers = if head & LOWERS != 0 { rest } else { &[] };
+        lens.iter().enumerate().map(|(at, len)| Dimension {
             len: i32::from_be_bytes(*len),
-            lower: i32::from_be_bytes(*lower),
+            lower: lowers.get(at).map_or(1, |lower| i32::from_be_bytes(*lower)),
         })
     }
 
@@ -375,13 +470,18 @@ impl<'a> Array<'a> {
     /// None for an array that was made by [`Array::new`].
     pub fn elements(&self) -> Result<Elements<'a>> {
         let mut from = Reader(self.bytes);
-        let dimensions = from.u8()?;
-        from.take(usize::from(dimensions) * 8)?;
-        let count = from.u32()? as usize;
-        if elements_of(self.dimensions()) != Some(count) {
-            return Err(CodecError::Corrupt("a stored array has another shape"));
+        let head = from.u8()?;
+        let words = if head & LOWERS != 0 { 8 } else { 4 };
+        from.take(usize::from(head & DIMENSIONS) * words)?;
+        if head & !(DIMENSIONS | NULLS | LOWERS) != 0 {
+            return Err(NO_ARRAY);
         }
-        let nulls = NullMap::read(count, &mut from)?;
+        let count = elements_of(self.dimensions()).ok_or(NO_ARRAY)?;
+        let nulls = if head & NULLS != 0 {
+            Some(NullMap::read(count, &mut from)?)
+        } else {
+            None
+        };
         Ok(Elements {
             scalar: self.scalar,
             at: 0,
@@ -399,17 +499,36 @@ impl<'a> Iterator for Elements<'a> {
         if self.at == self.count {
             return None;
         }
-        let null = self.nulls.is_null(self.at);
+        let null = self.nulls.is_some_and(|nulls| nulls.is_null(self.at));
         self.at += 1;
         if null {
             return Some(Ok(None));
         }
-        let element = self.from.sized();
+        let element = match self.scalar.width() {
+            Some(width) => self.from.take(width),
+            None => self.from.counted(),
+        };
         Some(element.and_then(|bytes| Value::decode(self.scalar, bytes).map(Some)))
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
         (self.count - self.at, Some(self.count - self.at))
+    }
+}
+
+/// Write what an array begins with; the null map comes behind it.
+pub(crate) fn array_head(
+    dimensions: impl ExactSizeIterator<Item = Dimension> + Clone,
+    nulls: bool,
+    out: &mut Vec<u8>,
+) {
+    let lowers = dimensions.clone().any(|dimension| dimension.lower != 1);
+    let flag = |is: bool, flag: u8| if is { flag } else { 0 };
+    // At most 6 dimensions.
+    out.push(dimensions.len() as u8 | flag(nulls, NULLS) | flag(lowers, LOWERS));
+    out.extend(dimensions.clone().flat_map(|one| one.len.to_be_bytes()));
+    if lowers {
+        out.extend(dimensions.flat_map(|one| one.lower.to_be_bytes()));
     }
 }
 
@@ -426,26 +545,26 @@ pub fn encode_array<'v>(
 ) -> Result<()> {
     let other_shape = CodecError::Invalid("an array with another shape than its elements");
     let count = elements_of(dimensions.iter().copied()).ok_or(other_shape)?;
-    whole(out, |out| {
-        out.push(dimensions.len() as u8); // At most 6.
-        for dimension in dimensions {
-            out.extend(dimension.len.to_be_bytes());
-            out.extend(dimension.lower.to_be_bytes());
+    let (mut nulls, mut bytes) = (None, Vec::new());
+    let mut at = 0;
+    for element in elements {
+        if at == count {
+            return Err(other_shape);
         }
-        out.extend(length(count)?);
-        let map = out.len();
-        out.resize(map + count.div_ceil(8), 0);
-        let mut at = 0;
-        for element in elements {
-            if at == count {
-                return Err(other_shape);
+        match element {
+            Some(element) => element.encode_among(scalar.into(), &mut bytes)?,
+            None => {
+                let nulls = nulls.get_or_insert_with(|| vec![0; count.div_ceil(8)]);
+                set_null(nulls, 0, at);
             }
-            match element {
-                Some(element) => sized(out, |out| element.encode(scalar, out))?,
-                None => set_null(out, map, at),
-            }
-            at += 1;
         }
-        (at == count).then_some(()).ok_or(other_shape)
-    })
+        at += 1;
+    }
+    if at != count {
+        return Err(other_shape);
+    }
+    array_head(dimensions.iter().copied(), nulls.is_some(), out);
+    out.extend(nulls.unwrap_or_default());
+    out.extend(bytes);
+    Ok(())
 }

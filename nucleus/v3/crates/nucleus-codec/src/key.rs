@@ -5,20 +5,21 @@
 //! - **O1, order**: the bytes of two keys compare as the keys do. The rules are those of
 //!   `nucleus_exec::keys` K1 and K2, and for jsonb, which has no order there yet, PostgreSQL's.
 //! - **O2, one form**: what is the same to K2 has the same bytes. So a key does not give back
-//!   what a row has: the scale of `1.50`, the sign of `-0`, the days of `1 mon`.
+//!   what a row has: the scale of `1.50`, the sign of `-0`, the days of `1 mon`, the spaces that
+//!   fill a char(n).
 //! - **O3, no key begins another**: the columns of a key follow one another, and a row's key
 //!   an index's, without a mark between them. DESC inverts every byte of a value.
 //!
-//! No key begins with a byte above 2, so a relation's chunks can lie behind its rows
-//! (docs/C-T6-rehost.md 2.1).
+//! No key begins with 0xFF, so a relation's chunks can lie behind its rows
+//! (docs/C-T6-rehost.md 2.1): one of columns begins with 0, 1 or 2, and a [`rowid_key`] with 1 to 5.
 
-use crate::bytes::{Reader, length, set_null, sized, text, whole};
+use crate::bytes::{Reader, counted, length, put_length, set_null, text, whole};
 use crate::error::{CodecError, Result};
 use crate::jsonb::{self, Jsonb, Node, Walk};
 use crate::types::{Scalar, Type};
 use crate::value::{
-    Array, DAY, Decimal, Dimension, FINITE, Interval, MOST_BEFORE, MOST_SCALE, Numeric, Value,
-    elements_of, without_zeros,
+    Array, DAY, Decimal, Dimension, Interval, MOST_BEFORE, MOST_SCALE, Numeric, Value, array_head,
+    elements_of,
 };
 
 /// One column of a key.
@@ -91,11 +92,44 @@ impl KeyColumn {
     }
 }
 
-/// The key of a row in a table without a primary key, whose `rowid` is
-/// [`crate::unique_id`]'s.
+/// The lengths of the numbers in a [`crate::unique_id`]: the boot, the transaction, the
+/// statement, the ordinal.
+const NUMBERS: [usize; 4] = [4, 8, 4, 4];
+
+/// Add the key of a row in a table without a primary key, whose `rowid` is
+/// [`crate::unique_id`]'s, to `out` (docs/C-T6-rehost.md 3.4). Each of the four numbers is a byte,
+/// 1 + how many bytes follow, and its bytes without the zeros in front.
 pub fn rowid_key(rowid: &[u8; 20], out: &mut Vec<u8>) {
-    out.push(PRESENT);
-    escaped(rowid, out);
+    let mut rest = &rowid[..];
+    for len in NUMBERS {
+        let (number, behind) = rest.split_at_checked(len).unwrap_or_default();
+        let zeros = number.iter().take_while(|byte| **byte == 0).count();
+        out.push((1 + len - zeros) as u8); // At most 9.
+        out.extend(number.iter().skip(zeros));
+        rest = behind;
+    }
+}
+
+/// The `rowid` whose [`rowid_key`] these bytes, all of them, are.
+///
+/// # Errors
+/// [`CodecError::Corrupt`] when they are none's.
+pub fn read_rowid_key(key: &[u8]) -> Result<[u8; 20]> {
+    let (mut from, mut rowid) = (Reader(key), [0; 20]);
+    let mut end = 0;
+    for len in NUMBERS {
+        end += len;
+        let some = usize::from(from.u8()?).checked_sub(1).ok_or(NO_KEY)?;
+        let number = from.take(some)?;
+        if some > len || number.first() == Some(&0) {
+            return Err(NO_KEY);
+        }
+        if let Some(place) = rowid.get_mut(end - some..end) {
+            place.copy_from_slice(number);
+        }
+    }
+    from.end()?;
+    Ok(rowid)
 }
 
 /// The bytes of a number with its sign the other way round, so that they compare as it does.
@@ -141,6 +175,7 @@ fn put(value: &Value<'_>, out: &mut Vec<u8>) -> Result<()> {
         Value::Numeric(Numeric::NaN) => out.push(NAN),
         Value::Numeric(Numeric::Finite(decimal)) => number(decimal, out),
         Value::Text(value) => escaped(value.as_bytes(), out),
+        Value::Bpchar(value) => escaped(value.trim_end_matches(' ').as_bytes(), out),
         Value::Bytea(value) => escaped(value, out),
         Value::Interval(value) => flipped!(span(value), out),
         Value::Uuid(value) => out.extend(value),
@@ -170,25 +205,31 @@ fn span(interval: &Interval) -> i128 {
 /// `0.d1 d2 … dn × 10^exponent`, neither the first nor the last digit 0: the exponent, then two
 /// digits in a byte from 1 to 100, then 0. Below 0 all of it is inverted.
 fn number(decimal: &Decimal<'_>, out: &mut Vec<u8>) {
-    let digits = without_zeros(decimal.digits);
-    let end = digits.iter().rposition(|digit| *digit != 0);
-    let Some(end) = end else {
+    if decimal.is_empty() {
         return out.push(ZERO);
-    };
-    // Both are below 2^18: `Value::check`.
-    let exponent = digits.len() as i32 - i32::from(decimal.scale);
-    out.push(if decimal.negative { NEGATIVE } else { POSITIVE });
+    }
+    // Both are below 2^18.
+    let exponent = decimal.len() as i32 - i32::from(decimal.scale());
+    out.push(if decimal.negative() {
+        NEGATIVE
+    } else {
+        POSITIVE
+    });
     let start = out.len();
     flipped!(exponent, out);
-    for pair in digits.get(..=end).unwrap_or_default().chunks(2) {
-        let (high, low) = match pair {
-            [high, low] => (*high, *low),
-            pair => (pair.first().copied().unwrap_or(0), 0),
-        };
-        out.push(10 * high + low + 1);
+    let mut digits = decimal.digits();
+    let mut used = out.len();
+    while let Some(high) = digits.next() {
+        let pair = 10 * high + digits.next().unwrap_or(0) + 1;
+        out.push(pair);
+        // Behind the last pair that is not 0 all goes.
+        if pair > 1 {
+            used = out.len();
+        }
     }
+    out.truncate(used);
     out.push(0);
-    if decimal.negative {
+    if decimal.negative() {
         out.iter_mut().skip(start).for_each(|byte| *byte = !*byte);
     }
 }
@@ -213,73 +254,20 @@ fn array(array: &Array<'_>, out: &mut Vec<u8>) -> Result<()> {
     Ok(())
 }
 
-/// A node, and how many nodes it is with those in it.
-struct Tree<'a> {
-    key: Option<&'a str>,
-    node: Node<'a>,
-    size: usize,
-}
-
-/// PostgreSQL's order of jsonb, two of whose rules want a look at the whole: an empty array is
-/// less than any scalar when it is outermost, and an object's keys are compared as sorted by
-/// length first, each with the last value it was given.
+/// PostgreSQL's order of jsonb, one of whose rules wants a look at the whole: an empty array is
+/// less than any scalar when it is outermost. The nodes and the keys stand in the row in the
+/// order in which they are compared.
 fn json(value: &Jsonb<'_>, out: &mut Vec<u8>) -> Result<()> {
-    let mut trees: Vec<Tree<'_>> = Vec::new();
-    let mut open: Vec<usize> = Vec::new();
-    let mut walk = Walk::new(value.bytes());
-    while let Some(place) = walk.next()? {
-        close(&mut trees, &mut open, place.depth);
-        open.push(trees.len());
-        trees.push(Tree {
-            key: place.key,
-            node: place.node,
-            size: 1,
-        });
-    }
-    close(&mut trees, &mut open, 0);
-    out.push(match trees.first().map(|tree| tree.node) {
-        Some(Node::Array(0)) => EMPTY_ARRAY,
-        Some(Node::Array(_) | Node::Object(_)) => CONTAINER,
-        _ => ONE_SCALAR,
-    });
-    node(&trees, out)
-}
-
-/// Every tree but the outermost `depth` that are open has all of its nodes.
-fn close(trees: &mut [Tree<'_>], open: &mut Vec<usize>, depth: usize) {
-    let nodes = trees.len();
-    for at in open.drain(depth..) {
-        if let Some(tree) = trees.get_mut(at) {
-            tree.size = nodes - at;
+    let mut walk = Walk::new(value.bytes())?;
+    let mut outermost = true;
+    while let Some((key, node)) = walk.next()? {
+        if std::mem::take(&mut outermost) {
+            out.push(class(&node));
         }
-    }
-}
-
-/// The trees that lie side by side in `within`.
-fn beside<'t, 'a>(mut within: &'t [Tree<'a>]) -> impl Iterator<Item = &'t [Tree<'a>]> {
-    std::iter::from_fn(move || {
-        let (tree, rest) = within.split_at_checked(within.first()?.size)?;
-        within = rest;
-        Some(tree)
-    })
-}
-
-/// What is still to be written of a jsonb's key: a pair's key, and a node with what is in it.
-type Part<'t, 'a> = (Option<&'a str>, &'t [Tree<'a>]);
-
-/// The first of `trees` with what is in it. What is to come waits in a list, not on the stack: a
-/// jsonb may be 1,000 deep, and a browser gives 1 MiB.
-fn node(trees: &[Tree<'_>], out: &mut Vec<u8>) -> Result<()> {
-    let mut parts: Vec<Part<'_, '_>> = vec![(None, trees)];
-    while let Some((key, trees)) = parts.pop() {
         if let Some(key) = key {
             escaped(key.as_bytes(), out);
         }
-        let Some((first, within)) = trees.split_first() else {
-            continue;
-        };
-        let begin = parts.len();
-        match first.node {
+        match node {
             Node::Null => out.push(1),
             Node::String(value) => {
                 out.push(2);
@@ -292,37 +280,24 @@ fn node(trees: &[Tree<'_>], out: &mut Vec<u8>) -> Result<()> {
             Node::Bool(value) => out.extend([4, u8::from(value)]),
             Node::Array(count) => {
                 out.push(5);
-                out.extend(count.to_be_bytes());
-                parts.extend(beside(within).map(|tree| (None, tree)));
+                out.extend(length(count)?);
             }
-            Node::Object(_) => {
-                let mut pairs: Vec<Part<'_, '_>> = beside(within)
-                    .map(|tree| (tree.first().and_then(|tree| tree.key), tree))
-                    .collect();
-                // The last of those with one key: a sort leaves them in their order.
-                pairs.sort_by(|a, b| storage_order(a.0, b.0));
-                for pair in pairs {
-                    match parts.get_mut(begin..).and_then(<[_]>::last_mut) {
-                        Some(before) if before.0 == pair.0 => *before = pair,
-                        _ => parts.push(pair),
-                    }
-                }
+            Node::Object(count) => {
                 out.push(6);
-                out.extend(length(parts.len() - begin)?);
+                out.extend(length(count)?);
             }
-        }
-        // The first is taken next.
-        if let Some(new) = parts.get_mut(begin..) {
-            new.reverse();
         }
     }
     Ok(())
 }
 
-/// The order in which PostgreSQL stores the keys of an object.
-fn storage_order(a: Option<&str>, b: Option<&str>) -> std::cmp::Ordering {
-    let len = |key: Option<&str>| key.map(str::len);
-    len(a).cmp(&len(b)).then_with(|| a.cmp(&b))
+/// What a jsonb is by its outermost node.
+fn class(node: &Node<'_>) -> u8 {
+    match node {
+        Node::Array(0) => EMPTY_ARRAY,
+        Node::Array(_) | Node::Object(_) => CONTAINER,
+        _ => ONE_SCALAR,
+    }
 }
 
 /// A key read column by column. An index's entry goes on behind its columns with the row's
@@ -422,13 +397,16 @@ impl<'a> KeyReader<'a> {
         }
     }
 
-    /// A text behind its length.
-    fn string(&mut self, out: &mut Vec<u8>) -> Result<()> {
-        sized(out, |out| {
+    /// A text behind its length, and where it is.
+    fn string(&mut self, out: &mut Vec<u8>) -> Result<std::ops::Range<usize>> {
+        let mut len = 0;
+        counted(out, |out| {
             let start = out.len();
             self.escaped(out)?;
+            len = out.len() - start;
             text(out.get(start..).unwrap_or_default()).map(drop)
-        })
+        })?;
+        Ok(out.len() - len..out.len())
     }
 
     fn scalar(&mut self, scalar: Scalar, out: &mut Vec<u8>) -> Result<()> {
@@ -471,17 +449,17 @@ impl<'a> KeyReader<'a> {
                     NEG_INFINITY => Numeric::NegInfinity,
                     INFINITY => Numeric::Infinity,
                     NAN => Numeric::NaN,
-                    tag => {
-                        out.push(FINITE);
-                        return self.finite(tag, out);
-                    }
+                    tag => return self.finite(tag, out),
                 };
                 Value::Numeric(special).encode(Scalar::Numeric, out)?;
             }
-            Scalar::Text => {
+            Scalar::Text | Scalar::Bpchar => {
                 let start = out.len();
                 self.escaped(out)?;
-                text(out.get(start..).unwrap_or_default())?;
+                let text = text(out.get(start..).unwrap_or_default())?;
+                if scalar == Scalar::Bpchar && text.ends_with(' ') {
+                    return Err(NO_KEY);
+                }
             }
             Scalar::Bytea => self.escaped(out)?,
             Scalar::Interval => {
@@ -529,12 +507,9 @@ impl<'a> KeyReader<'a> {
             digits.resize(digits.len() + usize::try_from(-behind).unwrap_or(0), 0);
             scale = u16::try_from(behind).unwrap_or(0);
         }
-        Decimal {
-            negative: tag == NEGATIVE,
-            scale,
-            digits: &digits,
-        }
-        .encode(out)
+        let mut pairs = Vec::new();
+        Decimal::of_digits(tag == NEGATIVE, scale, &digits, &mut pairs)?.encode(out);
+        Ok(())
     }
 
     fn elements(&mut self, scalar: Scalar, out: &mut Vec<u8>) -> Result<()> {
@@ -547,7 +522,8 @@ impl<'a> KeyReader<'a> {
             match self.u8()? {
                 END => break,
                 NULL_ELEMENT => set_null(&mut nulls, 0, count),
-                ELEMENT => sized(&mut elements, |out| self.scalar(scalar, out))?,
+                ELEMENT if scalar.width().is_some() => self.scalar(scalar, &mut elements)?,
+                ELEMENT => counted(&mut elements, |out| self.scalar(scalar, out))?,
                 _ => return Err(NO_KEY),
             }
             count += 1;
@@ -564,38 +540,34 @@ impl<'a> KeyReader<'a> {
         for dimension in dimensions.iter_mut().take(some) {
             dimension.lower = self.i32()?;
         }
-        let dimensions = dimensions.iter().take(some);
-        if elements_of(dimensions.clone().copied()) != Some(count) {
+        let dimensions = dimensions.iter().take(some).copied();
+        if elements_of(dimensions.clone()) != Some(count) {
             return Err(NO_KEY);
         }
-        out.push(some as u8); // At most 6.
-        for dimension in dimensions {
-            out.extend(dimension.len.to_be_bytes());
-            out.extend(dimension.lower.to_be_bytes());
+        let some = nulls.iter().any(|byte| *byte != 0);
+        array_head(dimensions, some, out);
+        if some {
+            out.extend(nulls);
         }
-        out.extend(length(count)?);
-        out.extend(nulls);
         out.extend(elements);
         Ok(())
     }
 
     fn json(&mut self, out: &mut Vec<u8>) -> Result<()> {
-        let class = self.u8()?;
-        let start = out.len();
+        let expected = self.u8()?;
+        out.push(jsonb::FORM);
         // For each open container how many nodes are to come, and in an object where its last
         // key is.
-        let mut open: Vec<(u32, bool, Option<std::ops::Range<usize>>)> = Vec::new();
+        let mut open: Vec<(usize, bool, Option<std::ops::Range<usize>>)> = Vec::new();
         loop {
             let depth = open.len();
             if let Some((left, object, last)) = open.last_mut() {
                 *left -= 1;
                 if *object {
-                    let at = out.len() + 4;
-                    self.string(out)?;
+                    let now = self.string(out)?;
                     let key = |range| text(out.get(range).unwrap_or_default());
-                    let now = at..out.len();
                     if let Some(before) = last.replace(now.clone())
-                        && storage_order(Some(key(before)?), Some(key(now)?)).is_ge()
+                        && !jsonb::before(key(before)?, key(now)?)
                     {
                         return Err(NO_KEY);
                     }
@@ -604,6 +576,7 @@ impl<'a> KeyReader<'a> {
             if depth > jsonb::DEEPEST {
                 return Err(NO_KEY);
             }
+            let mut found = ONE_SCALAR;
             match self.u8()? {
                 1 => out.push(jsonb::NULL),
                 2 => {
@@ -613,7 +586,7 @@ impl<'a> KeyReader<'a> {
                 3 => {
                     out.push(jsonb::NUMBER);
                     let tag = self.u8()?;
-                    self.finite(tag, out)?;
+                    counted(out, |out| self.finite(tag, out))?;
                 }
                 4 => out.push(match self.u8()? {
                     0 => jsonb::FALSE,
@@ -621,30 +594,29 @@ impl<'a> KeyReader<'a> {
                     _ => return Err(NO_KEY),
                 }),
                 tag @ 5..=6 => {
-                    let count = self.array()?;
-                    out.push(if tag == 5 {
-                        jsonb::ARRAY
+                    let object = tag == 6;
+                    let count = u32::from_be_bytes(self.array()?) as usize;
+                    out.push(if object { jsonb::OBJECT } else { jsonb::ARRAY });
+                    put_length(count, out)?;
+                    open.push((count, object, None));
+                    found = if count == 0 && !object {
+                        EMPTY_ARRAY
                     } else {
-                        jsonb::OBJECT
-                    });
-                    out.extend(count);
-                    open.push((u32::from_be_bytes(count), tag == 6, None));
+                        CONTAINER
+                    };
                 }
                 _ => return Err(NO_KEY),
+            }
+            if depth == 0 && found != expected {
+                return Err(NO_KEY);
             }
             while open.last().is_some_and(|(left, ..)| *left == 0) {
                 open.pop();
             }
             if open.is_empty() {
-                break;
+                return Ok(());
             }
         }
-        let expected = match out.get(start..).unwrap_or_default() {
-            [jsonb::ARRAY, 0, 0, 0, 0, ..] => EMPTY_ARRAY,
-            [jsonb::ARRAY | jsonb::OBJECT, ..] => CONTAINER,
-            _ => ONE_SCALAR,
-        };
-        (class == expected).then_some(()).ok_or(NO_KEY)
     }
 }
 

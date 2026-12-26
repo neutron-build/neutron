@@ -1,9 +1,12 @@
 //! Rows (docs/C-T6-rehost.md 3.1 and 3.3).
 //!
 //! ```text
-//! row     = 0x52 0x01 version(4) columns(2) null map, datum for each that is not NULL
-//! datum   = 0x00 length(4) value's bytes  |  0x01 toast id(20) length(4) chunks(4)
+//! row     = 0x01 len(version) len(columns) null map, datum for each that is not NULL
+//! datum   = the value's bytes, of a type of fixed width
+//!         | len(n) the value's bytes  |  0xFF 0x01 toast id(20) length(4)
 //! ```
+//!
+//! The definition says which types have a fixed width, so a row is read with one.
 //!
 //! Invariants owned:
 //! - **L1, lazy**: a row is written with every column of the definition at hand and its version,
@@ -12,10 +15,12 @@
 //! - **L2, NOT NULL**: a NULL in a column that is NOT NULL since the row's version, or longer,
 //!   is damage: no encoder let it through. In an older row it is what the client wrote, and is
 //!   served. [`RowReader::next_field`] is the one place that says so.
-//! - **L3** — a row is at most [`ROW_LIMIT`] long, so that a record of the WAL holds it.
+//! - **L3, whole**: a row of the definition's own version has all of its columns, and an older one
+//!   each that was NOT NULL then. One that lacks some is damage, not a row with their defaults.
+//! - **L4**: a row is at most [`ROW_LIMIT`] long, so that a record of the WAL holds it.
 
-use crate::bytes::{NullMap, Reader, set_null, sized, whole};
-use crate::def::{Column, MAX_COLUMNS, TableDef};
+use crate::bytes::{NullMap, OUTSIDE, Reader, put_length, set_null, whole};
+use crate::def::{Column, TableDef};
 use crate::error::{CodecError, Result};
 use crate::key::KeyColumn;
 use crate::value::Value;
@@ -23,19 +28,19 @@ use crate::value::Value;
 /// The most bytes that a row may have (docs/C-T6-rehost.md 4.1).
 pub const ROW_LIMIT: usize = 1 << 20;
 
-const MAGIC: [u8; 2] = [0x52, 0x01];
-const INLINE: u8 = 0;
-const TOAST: u8 = 1;
+/// The form of a row and of all that is in it.
+const FORM: u8 = 1;
+/// The form of a pointer: its chunks are the value's bytes of [`FORM`], in pieces of 256 KiB. It
+/// has its own, since a pointer goes from an old row into a new one and its chunks stay.
+const CHUNKS: u8 = 1;
 
 /// A value that lies outside its row, in chunks (docs/C-T6-rehost.md 4.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ToastPointer {
     /// Its id: [`unique_id`]'s.
     pub id: [u8; 20],
-    /// The length of the value's bytes.
+    /// The length of the value's bytes, at least 1.
     pub len: u32,
-    /// The number of its chunks.
-    pub chunks: u32,
 }
 
 /// A value of a row that is written.
@@ -93,9 +98,9 @@ impl TableDef {
         let mut values = values.iter();
         whole(out, |out| {
             let start = out.len();
-            out.extend(MAGIC);
-            out.extend(self.version.to_be_bytes());
-            out.extend((self.columns.len() as u16).to_be_bytes()); // At most 1,600.
+            out.push(FORM);
+            put_length(self.version as usize, out)?;
+            put_length(self.columns.len(), out)?;
             let map = out.len();
             out.resize(map + self.columns.len().div_ceil(8), 0);
             for (at, column) in self.columns.iter().enumerate() {
@@ -105,15 +110,14 @@ impl TableDef {
                     values.next().ok_or(OTHER_COLUMNS)?
                 };
                 match value {
-                    Some(Datum::Inline(value)) => {
-                        out.push(INLINE);
-                        sized(out, |out| value.encode(column.ty, out))?;
-                    }
+                    Some(Datum::Inline(value)) => value.encode_among(column.ty(), out)?,
                     Some(Datum::Toast(pointer)) => {
-                        out.push(TOAST);
+                        if column.ty().width().is_some() || pointer.len == 0 {
+                            return Err(CodecError::Invalid("a value that is never outside"));
+                        }
+                        out.extend([OUTSIDE, CHUNKS]);
                         out.extend(pointer.id);
                         out.extend(pointer.len.to_be_bytes());
-                        out.extend(pointer.chunks.to_be_bytes());
                     }
                     None if column.not_null() => return Err(CodecError::NotNull(at as u16 + 1)),
                     None => set_null(out, map, at),
@@ -143,7 +147,7 @@ impl TableDef {
                     .find(|((live, _), _)| live == number)
                     .ok_or(OTHER_COLUMNS)?;
                 let value = value.as_ref().ok_or(CodecError::NotNull(*number))?;
-                KeyColumn::ascending(column.ty).encode(Some(value), out)?;
+                KeyColumn::ascending(column.ty()).encode(Some(value), out)?;
             }
             Ok(())
         })
@@ -155,10 +159,7 @@ impl TableDef {
     /// [`CodecError::Corrupt`] for bytes that are no row, and for one that is newer or has more
     /// columns.
     pub fn read_row<'a>(&'a self, row: &'a [u8]) -> Result<RowReader<'a>> {
-        let (version, datums) = Datums::new(row)?;
-        if version == 0 || version > self.version || datums.count > self.columns.len() {
-            return Err(CodecError::Corrupt("a stored row is newer than its table"));
-        }
+        let (version, datums) = self.datums(row)?;
         Ok(RowReader {
             columns: self.columns.iter(),
             number: 0,
@@ -166,7 +167,51 @@ impl TableDef {
             datums,
         })
     }
+
+    /// The pointers to values outside a row, with their columns' numbers, those of dropped
+    /// columns too: what goes with the row.
+    ///
+    /// # Errors
+    /// [`CodecError::Corrupt`].
+    pub fn toast_pointers(&self, row: &[u8]) -> Result<Vec<(u16, ToastPointer)>> {
+        let (_, mut datums) = self.datums(row)?;
+        let mut pointers = Vec::new();
+        for (number, column) in (1..).zip(&self.columns).take(datums.count) {
+            if let Some(Stored::Toast(pointer)) = datums.next(column.ty().width())? {
+                pointers.push((number, pointer));
+            }
+        }
+        datums.from.end()?;
+        Ok(pointers)
+    }
+
+    /// A row's version, and what it has for each of its columns.
+    fn datums<'a>(&self, row: &'a [u8]) -> Result<(u32, Datums<'a>)> {
+        let mut from = Reader(row);
+        if from.u8()? != FORM {
+            return Err(CodecError::Corrupt("a stored row is none"));
+        }
+        let (version, count) = (from.count()? as u32, from.count()?);
+        let (newest, columns) = (self.version, self.columns.len());
+        if version == 0 || version > newest || count > columns {
+            return Err(CodecError::Corrupt("a stored row is newer than its table"));
+        }
+        if version == newest && count < columns {
+            return Err(TOO_SHORT);
+        }
+        let nulls = NullMap::read(count, &mut from)?;
+        let at = 0;
+        let datums = Datums {
+            at,
+            count,
+            nulls,
+            from,
+        };
+        Ok((version, datums))
+    }
 }
+
+const TOO_SHORT: CodecError = CodecError::Corrupt("a stored row lacks columns of its version");
 
 const OTHER_COLUMNS: CodecError = CodecError::Invalid("a row with other columns than its table");
 
@@ -192,12 +237,13 @@ impl<'a> RowReader<'a> {
     ///
     /// # Errors
     /// [`CodecError::Corrupt`].
+    #[inline]
     pub fn next_field(&mut self) -> Result<Option<Field<'a>>> {
         for column in self.columns.by_ref() {
             self.number += 1; // At most 1,600.
             let old = self.datums.at < self.datums.count;
             let stored = if old {
-                self.datums.next()?
+                self.datums.next(column.ty().width())?
             } else {
                 column.missing.as_deref().map(Stored::Inline)
             };
@@ -205,7 +251,10 @@ impl<'a> RowReader<'a> {
                 continue;
             }
             let bound = column.not_null() && self.version >= column.not_null_since;
-            if stored.is_none() && old && bound {
+            if bound && !old {
+                return Err(TOO_SHORT);
+            }
+            if bound && stored.is_none() {
                 return Err(CodecError::Corrupt(
                     "a stored row has a NULL that is NOT NULL",
                 ));
@@ -220,23 +269,6 @@ impl<'a> RowReader<'a> {
     }
 }
 
-/// The pointers to values outside a row, those of dropped columns too: what goes with the row.
-/// It needs no definition.
-///
-/// # Errors
-/// [`CodecError::Corrupt`].
-pub fn toast_pointers(row: &[u8]) -> Result<Vec<(u16, ToastPointer)>> {
-    let (_, mut datums) = Datums::new(row)?;
-    let mut pointers = Vec::new();
-    while datums.at < datums.count {
-        if let Some(Stored::Toast(pointer)) = datums.next()? {
-            pointers.push((datums.at as u16, pointer)); // At most 1,600.
-        }
-    }
-    datums.from.end()?;
-    Ok(pointers)
-}
-
 /// What a row has for each of its columns.
 #[derive(Debug, Clone)]
 struct Datums<'a> {
@@ -247,44 +279,31 @@ struct Datums<'a> {
 }
 
 impl<'a> Datums<'a> {
-    /// And the row's version.
-    fn new(row: &'a [u8]) -> Result<(u32, Datums<'a>)> {
-        let mut from = Reader(row);
-        if from.array()? != MAGIC {
-            return Err(CodecError::Corrupt("a stored row is none"));
-        }
-        let version = from.u32()?;
-        let count = usize::from(from.u16()?);
-        if count > MAX_COLUMNS {
-            return Err(CodecError::Corrupt("a stored row has too many columns"));
-        }
-        let nulls = NullMap::read(count, &mut from)?;
-        let at = 0;
-        Ok((
-            version,
-            Datums {
-                at,
-                count,
-                nulls,
-                from,
-            },
-        ))
-    }
-
-    fn next(&mut self) -> Result<Option<Stored<'a>>> {
+    /// The next, of a type of this width or of none.
+    #[inline]
+    fn next(&mut self, width: Option<usize>) -> Result<Option<Stored<'a>>> {
         let null = self.nulls.is_null(self.at);
         self.at += 1;
         if null {
             return Ok(None);
         }
-        Ok(Some(match self.from.u8()? {
-            INLINE => Stored::Inline(self.from.sized()?),
-            TOAST => Stored::Toast(ToastPointer {
-                id: self.from.array()?,
-                len: self.from.u32()?,
-                chunks: self.from.u32()?,
-            }),
-            _ => return Err(CodecError::Corrupt("a stored value is nowhere")),
-        }))
+        if let Some(width) = width {
+            return self
+                .from
+                .take(width)
+                .map(|bytes| Some(Stored::Inline(bytes)));
+        }
+        if let Some(len) = self.from.length()? {
+            return self.from.take(len).map(|bytes| Some(Stored::Inline(bytes)));
+        }
+        let form = self.from.u8()?;
+        let pointer = ToastPointer {
+            id: self.from.array()?,
+            len: self.from.u32()?,
+        };
+        if form != CHUNKS || pointer.len == 0 {
+            return Err(CodecError::Corrupt("a stored value is nowhere"));
+        }
+        Ok(Some(Stored::Toast(pointer)))
     }
 }

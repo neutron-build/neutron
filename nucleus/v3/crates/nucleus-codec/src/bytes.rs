@@ -17,12 +17,14 @@ macro_rules! number {
 }
 
 impl<'a> Reader<'a> {
+    #[inline]
     pub(crate) fn take(&mut self, len: usize) -> Result<&'a [u8]> {
         let (taken, rest) = self.0.split_at_checked(len).ok_or(SHORT)?;
         self.0 = rest;
         Ok(taken)
     }
 
+    #[inline]
     pub(crate) fn array<const N: usize>(&mut self) -> Result<[u8; N]> {
         let (taken, rest) = self.0.split_first_chunk().ok_or(SHORT)?;
         self.0 = rest;
@@ -37,6 +39,32 @@ impl<'a> Reader<'a> {
         self.take(len as usize)
     }
 
+    /// `len(x)` of docs/C-T6-rehost.md 3.1, in its shortest form; none for [`OUTSIDE`].
+    #[inline]
+    pub(crate) fn length(&mut self) -> Result<Option<usize>> {
+        let (len, least) = match self.u8()? {
+            OUTSIDE => return Ok(None),
+            TWO => (u32::from(self.u16()?), u32::from(TWO)),
+            FOUR => (self.u32()?, 1 << 16),
+            len => (u32::from(len), 0),
+        };
+        if len < least {
+            return Err(CodecError::Corrupt("a stored length has a shorter form"));
+        }
+        Ok(Some(len as usize))
+    }
+
+    /// A number that is no mark.
+    pub(crate) fn count(&mut self) -> Result<usize> {
+        self.length()?.ok_or(NO_LENGTH)
+    }
+
+    /// A length and that many bytes.
+    pub(crate) fn counted(&mut self) -> Result<&'a [u8]> {
+        let len = self.count()?;
+        self.take(len)
+    }
+
     /// The end is here.
     pub(crate) fn end(self) -> Result<()> {
         if self.0.is_empty() {
@@ -47,7 +75,50 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// A length, as the formats have it.
+/// In place of a length: the value is outside its row.
+pub(crate) const OUTSIDE: u8 = 0xFF;
+/// The length is in the next four bytes, or in the next two.
+const FOUR: u8 = 0xFE;
+const TWO: u8 = 0xFD;
+
+const NO_LENGTH: CodecError = CodecError::Corrupt("a stored length is none");
+
+/// Add `len(x)` to `out`.
+pub(crate) fn put_length(len: usize, out: &mut Vec<u8>) -> Result<()> {
+    let bytes = length(len)?;
+    let [_, _, high, low] = bytes;
+    match len {
+        0..0xFD => out.push(low),
+        0xFD..0x1_0000 => out.extend([TWO, high, low]),
+        _ => {
+            out.push(FOUR);
+            out.extend(bytes);
+        }
+    }
+    Ok(())
+}
+
+/// Write by `write` behind the `len(x)` of what it gives.
+pub(crate) fn counted(
+    out: &mut Vec<u8>,
+    write: impl FnOnce(&mut Vec<u8>) -> Result<()>,
+) -> Result<()> {
+    let at = out.len();
+    out.push(0);
+    write(out)?;
+    let len = out.len() - at - 1;
+    // Nearly always one byte, and what was written stays where it is.
+    if let (0..0xFD, Some(place)) = (len, out.get_mut(at)) {
+        *place = len as u8;
+        return Ok(());
+    }
+    let mut head = Vec::new();
+    put_length(len, &mut head)?;
+    out.splice(at..=at, head);
+    Ok(())
+}
+
+/// A length of four bytes.
 pub(crate) fn length(len: usize) -> Result<[u8; 4]> {
     let most = u32::MAX as usize;
     let len = u32::try_from(len).map_err(|_| CodecError::TooLong { size: len, most })?;
