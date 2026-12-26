@@ -404,3 +404,31 @@ impl<H: File, P: Primitives> Pool<H, P> {
         out.map_err(|e| self.raise_step(e))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// §4.3: one image names a slot once and drops only what it names; anything
+    /// else is an engine invariant violation (XX000) and changes no bit. No
+    /// correct step 2 comes here. Mutants NAMED-TWICE-ACCEPTED,
+    /// UNNAMED-DROP-ACCEPTED.
+    #[test]
+    fn a_slot_is_named_once() {
+        let mut free = FreeImage::new(64, 1, 10..12).unwrap();
+        let count = || Ok(64);
+        let refused = |got: Result<(), StoreError>| matches!(got, Err(StoreError::Internal(_)));
+        free.name(5, count).unwrap();
+        for taken in [0, 5, 10] {
+            assert!(refused(free.name(taken, count)), "slot {taken} named twice");
+            assert!(free.used.get(taken) && !free.superseded.get(taken));
+        }
+        for unnamed in [6, 63] {
+            assert!(refused(free.unname(unnamed)), "slot {unnamed} dropped");
+            assert!(!free.superseded.get(unnamed));
+        }
+        free.unname(5).unwrap();
+        assert!(refused(free.unname(5)), "slot 5 dropped twice");
+        assert!(!free.used.get(5) && free.superseded.get(5));
+    }
+}

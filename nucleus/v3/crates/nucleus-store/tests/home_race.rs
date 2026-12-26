@@ -16,12 +16,18 @@
 //! - `open_home_left_to_step6` and `open_home_slot_reused`: the home a MapLeaf
 //!   has from the open, which a test gives it, since A-7d writes the open.
 //!   Mutants OPEN-HOME-FREED, LISTED-HOME-BY-SLOT.
+//! - `current_homes_busy_latch` and `current_homes_keep_no_pin` (A-7b-E's
+//!   second gate, A-7b-E-F4): the setting of the current homes finds a MapLeaf
+//!   latched, by a holder that lets go or by one that a stop outlives; it comes
+//!   after the map walk, and leaves no pin. The first is under the harness, so
+//!   that a wait nobody ends is a failure and no hang. Mutants
+//!   G-HOMES-SKIP-BUSY, G-HOMES-BEFORE-WALK, G-HOMES-PIN-KEPT.
 
 mod harness;
 mod wb_support;
 
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use harness::{Bounds, Explore, FLOOR_EXECUTIONS, FLOOR_PCT_DEPTH, Harness, Shuttle, check};
@@ -33,10 +39,13 @@ use nucleus_store::buf::{
 };
 use nucleus_store::map::{self, MapGeometry};
 use nucleus_store::meta::Ref;
+use nucleus_store::poison::Sqlstate;
 use nucleus_store::sync::StdPrimitives;
 use wb_support::ckpt::{EpochOracle, first_touch, s2_check, s2_read_image, s3_touch_leaves};
 use wb_support::drive::{evict_if_resident, evict_out, s1_flip, s3_free, s3_new_page, s3_release};
+use wb_support::fail::assert_stopped;
 use wb_support::file::WbFile;
+use wb_support::model::{Event, ModelPauser};
 use wb_support::{H_MIN_TEST, PS, callers_for, min_f, pin, pin_read, said};
 
 /// The map's fanout: a root at level 1 covers LPIDs 0 to 3, so page 4 makes the
@@ -227,7 +236,7 @@ impl<H: Backend> World<H> {
 /// thread that evicts X, makes a page and evicts it, and one that frees Y. The
 /// new page takes Y's LPID or makes the map grow; the few free slots make the
 /// file grow.
-fn scenario<H: Harness>(seen: &[AtomicU32; 2]) -> Result<(), String> {
+fn scenario<H: Harness>(seen: &[AtomicU32; 3]) -> Result<(), String> {
     let w = Arc::new(World::<H>::new(22)?);
     let mut oracle = EpochOracle::new();
     for x in [X, Y, Z] {
@@ -257,9 +266,24 @@ fn scenario<H: Harness>(seen: &[AtomicU32; 2]) -> Result<(), String> {
     // How many step 6 ran inside one writer's window.
     let ran = Arc::new(AtomicU32::new(0));
     let window = Arc::new(Mutex::new((0, 0)));
+    // Set while the map phase is past MapLeaf 0. The current homes are set then,
+    // and only that and X's evictor latch MapLeaf 0, which maps X alone: one of
+    // them queues on it if the two meet.
+    let past = Arc::new(AtomicBool::new(false));
+    let met = Arc::new(AtomicBool::new(false));
     w.pool.set_hook(Some(Arc::new({
         let (ran, window) = (Arc::clone(&ran), Arc::clone(&window));
+        let (past, met) = (Arc::clone(&past), Arc::clone(&met));
         move |point, key, _| {
+            match (point, key) {
+                (HookPoint::MapSourceFrame, PageKey::MapLeaf(1)) => {
+                    past.store(true, Ordering::SeqCst);
+                }
+                (HookPoint::LatchQueued, PageKey::MapLeaf(0)) if past.load(Ordering::SeqCst) => {
+                    met.store(true, Ordering::SeqCst);
+                }
+                _ => {}
+            }
             let mut at = window.lock().unwrap_or_else(PoisonError::into_inner);
             let now = ran.load(Ordering::SeqCst);
             match (point, key) {
@@ -270,9 +294,10 @@ fn scenario<H: Harness>(seen: &[AtomicU32; 2]) -> Result<(), String> {
         }
     })));
     let ckpt = H::spawn({
-        let (w, ran) = (Arc::clone(&w), Arc::clone(&ran));
+        let (w, ran, past) = (Arc::clone(&w), Arc::clone(&ran), Arc::clone(&past));
         move || -> Result<_, StoreError> {
             let root = w.build()?;
+            past.store(false, Ordering::SeqCst);
             w.step6()?;
             ran.fetch_add(1, Ordering::SeqCst);
             w.flip()?;
@@ -302,6 +327,7 @@ fn scenario<H: Harness>(seen: &[AtomicU32; 2]) -> Result<(), String> {
         return Err(format!("{most} step 6 in one writer's window"));
     }
     seen[most as usize].fetch_add(1, Ordering::SeqCst);
+    seen[2].fetch_add(u32::from(met.load(Ordering::SeqCst)), Ordering::SeqCst);
 
     let read = s2_read_image(&w.file, two, &w.geom)?;
     s2_check(&read, two, &oracle, 2, &w.pool, two.level)?;
@@ -336,7 +362,8 @@ fn scenario<H: Harness>(seen: &[AtomicU32; 2]) -> Result<(), String> {
 
 /// Row I-FREE-SAFE (§4.4 "No current home is freed under its page", "Homes in
 /// doubt"), beside an eviction, a free, a new page and growths. At most one
-/// step 6 falls between a writer's two steps, and in some executions one does.
+/// step 6 falls between a writer's two steps, and in some executions one does; in
+/// some, X's evictor meets the setting of X's home at the MapLeaf's latch.
 #[test]
 fn current_homes_race() {
     let bounds = Bounds {
@@ -347,13 +374,18 @@ fn current_homes_race() {
         },
         max_steps: 100_000,
     };
-    let seen: Arc<[AtomicU32; 2]> = Arc::default();
+    let seen: Arc<[AtomicU32; 3]> = Arc::default();
     let counts = Arc::clone(&seen);
     if let Err(failure) = check(bounds, move || scenario::<Shuttle>(&counts)) {
         panic!("{failure}");
     }
-    let [none, one] = [0, 1].map(|n: usize| seen[n].load(Ordering::SeqCst));
+    let [none, one, met] = [0, 1, 2].map(|n: usize| seen[n].load(Ordering::SeqCst));
     println!("executions with no step 6 in X's window: {none}; with one: {one}");
+    println!("executions where X's evictor met the setting of its home: {met}");
+    // Nothing else catches HOME-CHECK-UNLATCHED, and the seed is fixed. A count
+    // of 0 after a change of the schedule asks for another seed with hits, never
+    // for a lower assertion.
+    assert!(one > 0 && met > 0, "{one} and {met}");
 }
 
 /// Run `then` once, the first time the hook `EvictOldHome` fires for `key`,
@@ -617,4 +649,127 @@ fn open_home_slot_reused() {
         w.step6().unwrap();
     }
     assert_eq!(pin_read(&w.pool, PageKey::Lpid(x)).unwrap(), 2);
+}
+
+/// Checkpoint 2 up to its map phase: X, Y and Z have homes that image 1 names,
+/// and were changed in epoch 2 and again after the flip to epoch 3, so the map
+/// phase sets their entries.
+fn hot<H: Backend>() -> Result<World<H>, String> {
+    let w = World::<H>::new(200)?;
+    for x in [X, Y, Z] {
+        w.make(mark(1, x)).map_err(said)?;
+    }
+    w.flip().map_err(said)?;
+    w.build().map_err(said)?;
+    w.step6().map_err(said)?;
+    for epoch in [2, 3] {
+        for x in [X, Y, Z] {
+            w.touch(x, mark(epoch, x))?;
+        }
+        if epoch == 2 {
+            s1_flip(&w.pool).map_err(said)?;
+        }
+    }
+    w.pool.step2_data().map_err(said)?;
+    Ok(w)
+}
+
+/// The scenario of [`current_homes_busy_latch`]: with `stop`, the holder never
+/// lets go and the store is stopped; else it lets go.
+fn busy_latch<H: Harness>(stop: bool) -> Result<(), String> {
+    let w = Arc::new(hot::<H>()?);
+    let old = w.pool.entry_of(X).map_err(said)?;
+    let leaf = PageKey::MapLeaf(X / FANOUT);
+    // The map walk ends with the root's page; a MapInner's report has no key.
+    let walked = (HookPoint::MapBuilt, PageKey::Lpid(0));
+    let pz = Arc::new(ModelPauser::<H>::new());
+    pz.pause_at(walked.0, walked.1)?;
+    w.pool.set_hook(Some(pz.hook()));
+    let ckpt = H::spawn({
+        let (w, pz) = (Arc::clone(&w), Arc::clone(&pz));
+        move || {
+            let got = w.pool.step2_map();
+            pz.done("the map phase");
+            got
+        }
+    });
+    let event = pz.next_event()?;
+    if !matches!(event, Event::Arrived(p, k, _) if (p, k) == walked) {
+        return Err(format!("{event:?}, not the root's page"));
+    }
+    let before = w.pool.entry_of(X).map_err(said)?;
+    let p = pin(&w.pool, leaf, &Hold::nothing()).map_err(said)?;
+    let held = p.latch_exclusive().map_err(said)?;
+    pz.report(HookPoint::LatchParked, leaf)?;
+    pz.release(walked.0, walked.1)?;
+    // Parked, the checkpointer sleeps on the latch; else its thread ends.
+    let event = pz.next_event()?;
+    if stop {
+        let _ = w
+            .pool
+            .fail_stop(StoreError::Corrupt("a stand-in".into()), ());
+    } else {
+        drop(held);
+    }
+    let got = H::join(ckpt)?;
+    w.pool.set_hook(None);
+    if before != old {
+        return Err(format!("{before:?} was set before the map walk ended"));
+    }
+    if !matches!(event, Event::Seen(HookPoint::LatchParked, k, _) if k == leaf) {
+        return Err(format!("{event:?}, not a wait for the MapLeaf's latch"));
+    }
+    if stop {
+        return assert_stopped("the map phase", &got, Sqlstate::DataCorrupted);
+    }
+    got.map_err(said)?;
+    let home = w.pool.entry_of(X).map_err(said)?;
+    let is = w.pool.image_slot(home.slot).map_err(said)?;
+    if home.slot == old.slot || home.epoch != 2 || is != Some(ImageSlot::Named) {
+        return Err(format!("X's home was {old:?} and is {home:?}, {is:?}"));
+    }
+    Ok(())
+}
+
+/// §4.4 "No current home is freed under its page", §13 step 2, §9.2: a thread
+/// holds MapLeaf 0's latch when the checkpointer, its map walk done, comes to
+/// set X's entry. The checkpointer waits. The holder lets go: the entry is image
+/// 2's slot. It never does, and the store stops: the wait ends. Mutants
+/// G-HOMES-SKIP-BUSY, G-HOMES-BEFORE-WALK.
+#[test]
+fn current_homes_busy_latch() {
+    for (stop, seed) in [(false, 0xA7BE_0002), (true, 0xA7BE_0003)] {
+        let bounds = Bounds {
+            explore: Explore::Pct {
+                seed,
+                depth: FLOOR_PCT_DEPTH,
+                executions: FLOOR_EXECUTIONS,
+            },
+            max_steps: 100_000,
+        };
+        if let Err(failure) = check(bounds, move || busy_latch::<Shuttle>(stop)) {
+            panic!("stop {stop}: {failure}");
+        }
+    }
+}
+
+/// §4.1 "Residency": the setting of the current homes keeps no pin. Once their
+/// pages are out, both MapLeafs can be evicted, and the pages read right.
+/// Mutant G-HOMES-PIN-KEPT.
+#[test]
+fn current_homes_keep_no_pin() {
+    let w = hot::<StdPrimitives>().unwrap();
+    let old = [X, Y, Z].map(|x| w.pool.entry_of(x).unwrap());
+    w.build().unwrap();
+    for (x, old) in [X, Y, Z].into_iter().zip(old) {
+        assert_ne!(w.pool.entry_of(x).unwrap(), old, "page {x}'s home");
+        evict_out(&w.pool, PageKey::Lpid(x)).unwrap();
+    }
+    for i in [X / FANOUT, Z / FANOUT] {
+        evict_out(&w.pool, PageKey::MapLeaf(i)).unwrap();
+    }
+    for x in [X, Y, Z] {
+        let got = pin_read(&w.pool, PageKey::Lpid(x)).unwrap();
+        assert_eq!(got, mark(3, x));
+    }
 }
