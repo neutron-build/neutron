@@ -550,12 +550,11 @@ pub(super) fn remove_with_chain<'o, H: File, P: Primitives>(
     remove(op, events, e, 0, pos)?;
     // The leaf is dirty, which keeps its MapLeaf (§4.1 "Residency").
     op.dirty_pins.clear();
-    fire!(
-        events,
-        LeafOnly {
-            leaf: write::top(op)?.lpid
-        }
-    );
+    let leaf = write::top(op)?.lpid;
+    fire!(events, LeafOnly { leaf });
+    // Only the event names the page.
+    #[cfg(not(feature = "test-hooks"))]
+    let _ = leaf;
     chain::free(op, events, e, chain)?;
     Ok(Progress::Done(()))
 }
