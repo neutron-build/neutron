@@ -694,6 +694,33 @@ fn the_fence() {
             assert_eq!(ops[syncs[0] + 1..syncs[1]], zeros[..], "case {i}");
         }
     }
+    // Whichever of its writes and syncs fails, the open fails with it, and makes no
+    // call that acts after it (mutant G-FENCE-ERROR-LOST).
+    let mut failed = 0;
+    for (i, (files, blind, from, first, zeros)) in cases.iter().enumerate() {
+        let syncs = if zeros.is_empty() { 0 } else { 2 };
+        let writes = (0..first.len() + zeros.len()).map(|n| ("write_at", n));
+        for (op, n) in writes.chain((0..syncs).map(|n| ("sync_all", n))) {
+            let env = disk(files);
+            env.blind(blind);
+            let open = open_read_write(&env).unwrap();
+            let s = &open.header.selection;
+            let from = if s.newest.ckpt_id == *from {
+                s.newest.clone()
+            } else {
+                s.previous.clone().unwrap()
+            };
+            env.fail_next(op, n);
+            let got = open.begin_writes(&env, &from);
+            assert_eq!(code(&got), Some("58030"), "case {i}: {op} {n}");
+            let ops = env.ops();
+            let at = ops.iter().rposition(|o| matches!(o, Op::Failed(..)));
+            let after = &ops[at.unwrap() + 1..];
+            assert!(!after.iter().any(Op::acts), "case {i}: {op} {n}: {after:?}");
+            failed += 1;
+        }
+    }
+    println!("{failed} failed calls");
     // A meta that this open did not choose.
     let env = disk(&now);
     let open = open_read_write(&env).unwrap();
@@ -836,6 +863,70 @@ fn no_meta_comes_back() {
     );
     assert!(wrong.is_empty(), "{:#?}", &wrong[..wrong.len().min(6)]);
     assert!(lives > 100 && states > 10_000);
+}
+
+/// I-OPEN-TRUST, form (c) of `t_sync_fail_restart`: the newest meta is on no
+/// device, since its own sync failed, and the next open reads it from the page cache
+/// but cannot read the one before it. Its fence is cut at every call, and every
+/// subset of what was not synced opens a whole store: without the sync between the
+/// copies and the zeros none may be left (mutant FENCE-ONE-SYNC).
+#[test]
+fn a_newest_meta_on_no_device() {
+    let (mut opens, mut states) = (0, 0);
+    for n in 0..12 {
+        let env = LogEnv::new(None);
+        env.fail_next("sync_all", n);
+        if make(&env).is_ok() || !env.now_there().contains_key(PAGE_FILE) {
+            continue;
+        }
+        let mut crash = replayed(&env.ops());
+        let env = env.again();
+        env.blind(&PLACES[..2]);
+        let Ok(open) = open_read_write(&env) else {
+            continue;
+        };
+        let from = open.header.selection.newest.clone();
+        assert_eq!(from.ckpt_id, 1);
+        let held = judge::select(&crash.files(Keep::None)).unwrap().0;
+        assert_eq!(held.ckpt_id, 0, "meta 1 is on the device");
+        let start = env.ops().len();
+        drop(open.begin_writes(&env, &from).unwrap());
+        opens += 1;
+        for op in &env.ops()[start..] {
+            crash.step(op);
+            for keep in crash.subsets() {
+                whole(&crash.files(keep), 0)
+                    .map_err(|e| format!("sync {n}, cut at {}, {keep:?}: {e}", short(op)))
+                    .unwrap();
+                states += 1;
+            }
+        }
+    }
+    println!("{opens} opens, {states} states");
+    assert!(opens > 0);
+}
+
+/// Image `2^32 - 2` is the last, and the one before it still opens for writing
+/// (§14 step 1): the last checkpoint follows it (mutant G-LAST-SHUT).
+#[test]
+fn the_image_before_the_last() {
+    let (now, _) = stages();
+    // The metas `newest` and the one before it, each in the places of its parity.
+    let store = |newest: u64| {
+        let mut files = now.clone();
+        for (i, at) in PLACES.iter().enumerate() {
+            let (mut m, copy) = decode_meta(&block(&now, *at)).unwrap();
+            let own = i as u64 / 2 == newest % 2;
+            m.ckpt_id = if own { newest } else { newest - 1 };
+            m.epoch = m.ckpt_id as u32;
+            put(&mut files, *at, &encode_meta(&m, copy));
+        }
+        disk(&files)
+    };
+    let last = LAST_CKPT_ID;
+    assert_eq!(code(&open_read_write(&store(last))), Some("54000"));
+    let open = open_read_write(&store(last - 1)).unwrap();
+    assert_eq!(chosen(&open.header), (last - 1, Some(last - 2)));
 }
 
 /// The retire write (§14 step 4a): at every cut and with every failed call, the
@@ -1065,7 +1156,7 @@ fn beside_a_first_open() {
 /// Mutants NAME-REMADE-USED, SHORT-SEGMENT-BLANK, LOOK-FIRST-BYTES-ONLY.
 #[test]
 fn whose_name_is_made_again() {
-    let made = |change: &dyn Fn(&mut Files, &str), blind: &[u64]| {
+    let made = |change: &dyn Fn(&mut Files, &str), blind: &[u64], back: bool| {
         let env = LogEnv::new(None);
         let id = make(&env).map_err(said).unwrap().meta.identity;
         let mut files = env.now_there();
@@ -1073,7 +1164,12 @@ fn whose_name_is_made_again() {
         let env = disk(&files);
         env.blind(blind);
         let open = open_read_write(&env).unwrap();
-        let from = open.header.selection.newest.clone();
+        let s = &open.header.selection;
+        let from = if back {
+            s.previous.clone().unwrap()
+        } else {
+            s.newest.clone()
+        };
         let start = env.ops().len();
         let _open = open.begin_writes(&env, &from).unwrap();
         let ops = env.ops();
@@ -1105,17 +1201,26 @@ fn whose_name_is_made_again() {
     };
     let hidden = &PLACES[2..];
     let byte = |at: usize| move |f: &mut Files, segment: &str| f.get_mut(segment).unwrap()[at] = 1;
-    assert!(made(&|_, _| {}, hidden));
-    assert!(!made(&|_, _| {}, &[]), "meta 1");
-    assert!(!made(&byte(0), hidden), "a record");
-    assert!(!made(&byte(SEG as usize - 1), hidden), "the last byte");
+    assert!(made(&|_, _| {}, hidden, false));
+    assert!(!made(&|_, _| {}, &[], false), "meta 1");
+    // A fall-back to meta 0: meta 1 says that the name is durable (mutant
+    // G-NAME-BY-FROM).
+    assert!(
+        !made(&|_, _| {}, &[], true),
+        "from meta 0 with meta 1 there"
+    );
+    assert!(!made(&byte(0), hidden, false), "a record");
+    assert!(
+        !made(&byte(SEG as usize - 1), hidden, false),
+        "the last byte"
+    );
     let short = |f: &mut Files, segment: &str| f.get_mut(segment).unwrap().truncate(1000);
-    assert!(!made(&short, hidden), "a short segment");
+    assert!(!made(&short, hidden, false), "a short segment");
     let gone = |f: &mut Files, segment: &str| {
         let bytes = f.remove(segment).unwrap();
         f.insert(segment.replace("0000.log", "0400.log"), bytes);
     };
-    assert!(!made(&gone, hidden), "no segment 0");
+    assert!(!made(&gone, hidden, false), "no segment 0");
 }
 
 /// On the operating system's files: readers beside each other and no writer; a
